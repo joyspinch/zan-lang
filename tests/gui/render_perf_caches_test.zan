@@ -1,0 +1,1233 @@
+// 渲染性能缓存回归（局部重绘默认开、文字串缓存、字形 tile LRU、CPU 缩放图缓存、
+// 模糊缓存、GPU 局部回读、半透明目标批处理）。所有缓存都必须"只省时间不改像素"：
+// 每项都拿命中缓存的结果和不走缓存/另一后端的结果逐像素比。
+// 没有可用 GL 上下文的机器（无头 CI）SetBackend(Gpu) 返回 0，GPU 项按通过打印。
+// golden: tests/conformance/gui_render_perf_caches.out
+using System;
+using System.Interop;
+using System.Threading;
+using System.IO;
+using System.Collections.Generic;
+using Zan.Gui.Graphics.Gl;
+using Zan.Drawing.Imaging;
+using Zan.Gui;
+using Zan.Gui.Engine;
+using Zan.Gui.Engine.Core;
+using Zan.Gui.Graphics;
+using Zan.Gui.Graphics.Cpu;
+using Zan.Gui.Graphics.Vector;
+
+#if !WASM32
+[ThreadSafe]
+class RenderQueueProbe {
+    private Semaphore entered = new Semaphore(0, 1);
+    private Semaphore resume = new Semaphore(0, 1);
+    private bool resumed;
+    private long worker;
+
+    private void Hold() {
+        worker = Thread.CurrentId();
+        entered.Release();
+        resumed = resume.WaitOne(5000);
+    }
+
+    public bool Run() {
+        Canvas c = new Canvas(4, 2);
+        bool started = GuiRuntime.SetRenderThreadEnabled(true);
+        try {
+            if (!started) { return false; }
+            GuiRuntime.ResetRenderThreadSyncCount();
+            c.Clear(0xff112233);
+            GuiRuntime.MeasureTextEx("Test", 16, "", true, false);
+            GuiRuntime.FontHeightEx(16, "", true, false);
+            GuiRuntime.FontAscentEx(16, "", true, false);
+            GuiRuntime.FontAscent(16);
+            if (GuiRuntime.RenderThreadSyncCount() != 0L) { return false; }
+            GuiRuntime.EnqueueRenderJob(this.Hold);
+            c.FillRect(0, 0, 2, 1, 0xff223344);
+            GuiRuntime.FlushCommandStream();
+            if (!entered.WaitOne(5000) || worker == Thread.CurrentId() || GuiRuntime.IsRenderQueueFull()) { return false; }
+            // 第一批仍停在 Hold。第二批必须能入队，第三批可以录制但不能覆盖前两批。
+            c.FillRect(1, 0, 2, 1, 0xff334455);
+            GuiRuntime.FlushCommandStream();
+            bool full = GuiRuntime.IsRenderQueueFull();
+            c.FillRect(2, 0, 1, 1, 0xff445566);
+            resume.Release();
+            return full && c.GetPixel(0, 0) == 0xff223344 && resumed && !GuiRuntime.IsRenderQueueFull()
+                && c.GetPixel(1, 0) == 0xff334455 && c.GetPixel(2, 0) == 0xff445566 && c.GetPixel(3, 0) == 0xff112233;
+        } finally {
+            if (started) { GuiRuntime.SetRenderThreadEnabled(false); }
+            c.Destroy();
+            entered.Dispose();
+            resume.Dispose();
+        }
+    }
+}
+#endif
+
+class RenderPerfCachesTest {
+#if !WASM32 && !ZAN_GUI_CPU_ONLY && !(WINDOWS && ZAN_GUI_D3D12_ONLY)
+    static int cleanupId;
+    static bool cleanupCurrent;
+
+    static void CheckCleanup(int id) {
+        if (id != cleanupId) { return; }
+        string version = GuiGlBindings.GetString(GuiGlBindings.GlVersion);
+        cleanupCurrent = version != null && version.Length > 0;
+    }
+
+    static bool ThreadedCleanup() {
+        Canvas c = new Canvas(16, 16);
+        cleanupId = c.SurfaceId();
+        GuiGpuFrame frame;
+        if (!GuiRuntime.TryGpuBegin(cleanupId, out frame)) { c.Destroy(); return true; }
+        GuiRuntime.GpuEnd(cleanupId);
+        if (!GuiRuntime.GpuRegisterCleanup(RenderPerfCachesTest.CheckCleanup) || !GuiRuntime.SetRenderThreadEnabled(true)) {
+            c.Destroy();
+            return false;
+        }
+        try {
+            // 必须从工作线程直接交还给销毁路径。先读像素会在主线程绑定 GL，掩盖漏删。
+            c.Clear(0xff123456);
+            GuiRuntime.FlushCommandStream();
+            c.Destroy();
+            return cleanupCurrent;
+        } finally {
+            GuiRuntime.SetRenderThreadEnabled(false);
+        }
+    }
+#endif
+
+    static long Hash(Canvas c) {
+        long h = 17L;
+        for (int y = 0; y < c.Height(); y = y + 1) {
+            for (int x = 0; x < c.Width(); x = x + 1) { h = h * 31L + (long)c.GetPixel(x, y); }
+        }
+        return h;
+    }
+
+    static string PartialDefault() {
+        App app = new App("perf-caches", 120, 80);
+        return app.PartialFrames() ? "PARTIAL_DEFAULT_ON" : "PARTIAL_DEFAULT_OFF";
+    }
+
+    static string GlyphLru() {
+        GuiGlyphTileCache cache = new GuiGlyphTileCache(3);
+        GuiGlyphTile t1 = new GuiGlyphTile(); GuiGlyphTile t2 = new GuiGlyphTile();
+        GuiGlyphTile t3 = new GuiGlyphTile(); GuiGlyphTile t4 = new GuiGlyphTile();
+        cache.Put(1L, t1, 1, 2); cache.Put(2L, t2, 0, 0); cache.Put(3L, t3, 0, 0);
+        int l = 0; int t = 0;
+        if (cache.TryGet(1L, out l, out t) != t1 || l != 1 || t != 2) { return "LRU_BAD_HIT"; }
+        cache.Put(4L, t4, 0, 0); // 最久未用的是 2，不是刚命中的 1
+        if (cache.TryGet(2L, out l, out t) != null) { return "LRU_BAD_EVICT_2_KEPT"; }
+        if (cache.TryGet(1L, out l, out t) != t1) { return "LRU_BAD_EVICT_1_LOST"; }
+        if (cache.TryGet(4L, out l, out t) != t4) { return "LRU_BAD_NEW_LOST"; }
+        if (cache.Count != 3 || cache.Evictions != 1L) { return "LRU_BAD_COUNT"; }
+        return "GLYPH_LRU_OK";
+    }
+
+    static string TextRunKeys() {
+        if (GuiTextRunCache.MakeKey(1, 13.5f, 0) < 0L) { return "TEXTKEY_BAD_EXACT"; }
+        if (GuiTextRunCache.MakeKey(1, 13.3f, 0) != -1L) { return "TEXTKEY_BAD_INEXACT"; }
+        if (GuiTextRunCache.MakeKey(1, 14.0f, 0) == GuiTextRunCache.MakeKey(1, 14.0f, 1)) { return "TEXTKEY_BAD_VARIANT"; }
+        return "TEXTKEY_OK";
+    }
+
+    static void TextScene(Canvas c) {
+        c.Clear(0xffffffff);
+        c.DrawText(6, 6, "Cache 缓存 text run", 0xff102030, 16);
+        c.DrawText(6, 30, "Cache 缓存 text run", 0x80c02040, 16);
+        c.DrawText(6, 54, "第二行 second line", 0xff000000, 13);
+    }
+
+    static void ClipLabels(Canvas c, int x) {
+        c.DrawTextStyled(x, 0, "jf 缓存 Ag\ngy 0123456789", 0xc0102850, 18, "", true, true);
+        c.DrawText(x, 47, "jgy 文字 | 0123456789", 0xff285703, 15);
+        c.DrawTextRot(126 + x, 4, "Agj", 0x90254080, 16, 74);
+    }
+
+    // 用整幅结果作为参照，换笔位并嵌套裁剪，覆盖多行、负起点、割字、空交集和恢复。
+    static bool TextClips() {
+        Canvas full = new Canvas(168, 80);
+        Canvas part = new Canvas(168, 80);
+        try {
+            for (int i = 0; i < 3; i++) {
+                int bg = i == 1 ? 0 : 0xfff8f9fa;
+                int origin = i == 0 ? -11 : 6;
+                int left = i == 0 ? 2 : (i == 1 ? 113 : 51);
+                int right = i == 0 ? 66 : (i == 1 ? 145 : 52);
+                full.Clear(bg);
+                ClipLabels(full, origin);
+                part.Clear(bg);
+                part.PushClip(0, 8, 168, 49);
+                part.PushClip(left, 0, right - left, 80);
+                part.PushClip(0, 65, 168, 10);
+                ClipLabels(part, origin);
+                part.PopClip();
+                ClipLabels(part, origin);
+                part.PopClip();
+                part.PopClip();
+                for (int y = 0; y < 80; y++) {
+                    for (int x = 0; x < 168; x++) {
+                        bool visible = x >= left && x < right && y >= 8 && y < 57;
+                        int expected = visible ? full.GetPixel(x, y) : bg;
+                        if (part.GetPixel(x, y) != expected) { return false; }
+                    }
+                }
+            }
+            return true;
+        } finally {
+            full.Destroy();
+            part.Destroy();
+        }
+    }
+
+    // 首帧未命中、后续帧命中：像素一致，命中帧零分配。
+    static string TextCache(string name) {
+        Canvas c = new Canvas(220, 80);
+        try {
+            TextScene(c);
+            long h1 = Hash(c);
+            TextScene(c); // 预热（MeasureText/布局等一次性分配）
+            long a0 = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 4; i = i + 1) { TextScene(c); }
+            long a1 = GC.GetAllocatedBytesForCurrentThread();
+            c.GetPixel(0, 0);
+            long h2 = Hash(c);
+            if (h1 != h2) { return "TEXT_CACHE_" + name + "_PIXELS_DIFFER"; }
+            if (a1 - a0 != 0L) { return "TEXT_CACHE_" + name + "_ALLOC " + Convert.ToString(a1 - a0); }
+            if (!TextClips()) { return "TEXT_CACHE_" + name + "_CLIP_DIFF"; }
+            return "TEXT_CACHE_" + name + "_OK";
+        } finally {
+            c.Destroy();
+        }
+    }
+
+    // 不含文字的确定性场景：整数混合 + 盒模糊 + 圆角覆盖率。CPU 后端结果是固定值，
+    // 换掉除法/改 memset 等内层优化必须逐位不变。
+    static void BlendBlurScene(Canvas c, bool full) {
+        if (full) {
+            c.Clear(0xfff0f0f0);
+            for (int i = 0; i < 12; i = i + 1) {
+                c.FillRoundRect(8 + (i % 4) * 46, 8 + (i / 4) * 40, 38, 32, 7, 0xff3070c0 + (uint)(i * 99971));
+            }
+        }
+        c.FillRect(70 + (full ? 0 : 3), 50, 40, 20, 0xc0ff8000);
+        c.BlurRoundCached(30, 20, 130, 90, 9, 5, full, 10, 15);
+        c.FillRoundRect(30, 20, 130, 90, 10, 0x60ffffff);
+        c.FillRect(0, 120, 190, 10, 0x40000000);
+    }
+
+    static long BlendBlur(int mode) {
+        Canvas c = new Canvas(190, 140);
+        try {
+            BlendBlurScene(c, true);
+            c.GetPixel(0, 0);
+            BlendBlurScene(c, false); // 第二帧：模糊命中缓存，只合成
+            return Hash(c);
+        } finally {
+            c.Destroy();
+        }
+    }
+
+    static void BusyBackdrop(Canvas c) {
+        c.Clear(0xff102030);
+        for (int i = 0; i < 40; i = i + 1) {
+            c.FillRect((i * 97) % 380, (i * 53) % 280, 30 + (i * 13) % 70, 16 + (i * 7) % 50, 0xff000000 | (uint)(i * 2654435761U >> 8));
+        }
+    }
+
+    // 毛玻璃卡片在外阴影之后会把同一槽位的缓存模糊再贴一次（dirty=false）。直角时贴回
+    // 覆盖率处处为 1，第二次贴回必须逐位不改像素。GPU 上缓存的末遍直接写进槽位纹理；
+    // 贴回若改走截断量化的着色器路径，双线性放大的样本会 ±1 漂移，这里会报 DRIFT。
+    static string BlurRecomposite() {
+        Canvas c = new Canvas(400, 300);
+        try {
+            BusyBackdrop(c);
+            c.BlurRoundCached(50, 50, 300, 180, 36, 6, true, 0, 15);
+            long once = Hash(c);
+            BusyBackdrop(c);
+            c.BlurRoundCached(50, 50, 300, 180, 36, 6, true, 0, 15);
+            c.BlurRoundCached(50, 50, 300, 180, 36, 6, false, 0, 15);
+            long twice = Hash(c);
+            return once == twice ? "BLUR_RECOMPOSITE_IDEMPOTENT" : "BLUR_RECOMPOSITE_DRIFT";
+        } finally {
+            c.Destroy();
+        }
+    }
+
+    static WeakReference<GuiBitmap> Thumbnail(CpuGuiBackend cpu, GuiSurface dst) {
+        GuiBitmap src = new GuiBitmap(64, 64);
+        src.ScaleCacheable = true;
+        cpu.BlitPixels(dst, src, 0, 0, 4, 4, 0, 0, 64, 64);
+        return new WeakReference<GuiBitmap>(src);
+    }
+
+    static bool ScaledLifetime() {
+        CpuGuiBackend cpu = new CpuGuiBackend();
+        GuiSurface dst = new GuiSurface(1, 4, 4, 0U);
+        WeakReference<GuiBitmap> released = Thumbnail(cpu, dst);
+        if (released.IsAlive) { return false; }
+
+        GuiBitmap src = new GuiBitmap(258, 8);
+        src.Clear(0xffffffffU);
+        src.ScaleCacheable = true;
+        for (int i = 0; i < 4; i++) { cpu.BlitPixels(dst, src, 0, 0, 4, 4, i, 0, 8, 8); }
+        // 复用旧缓冲时，源矩形左侧越界的目标像素仍须保持透明。
+        dst.SetPixelRaw(0, 0, 0x80443322U);
+        cpu.BlitPixels(dst, src, 0, 0, 4, 4, -2, 0, 8, 8);
+        if (dst.GetPixel(0, 0) != 0x80443322U || dst.GetPixel(1, 0) != 0xffffffffU) { return false; }
+        long builds = CpuGuiBackend.ScaledCacheBuilds;
+        cpu.BlitPixels(dst, src, 0, 0, 4, 4, -2, 0, 8, 8);
+        if (CpuGuiBackend.ScaledCacheBuilds != builds) { return false; }
+        cpu.TrimIdleMemory();
+        cpu.BlitPixels(dst, src, 0, 0, 4, 4, -2, 0, 8, 8);
+        if (CpuGuiBackend.ScaledCacheBuilds != builds + 1L) { return false; }
+
+        // 257 个全白样本恰好填满每个 16 位通道，再多一个须走宽累加。
+        for (int n = 257; n <= 258; n++) {
+            dst.SetPixelRaw(0, 0, 0U);
+            cpu.BlitPixels(dst, src, 0, 0, 1, 1, 0, 0, n, 1);
+            if (dst.GetPixel(0, 0) != 0xffffffffU) { return false; }
+        }
+        return true;
+    }
+
+    static string ScaledImage() {
+        int w = 64; int h = 48;
+        nint px = NativeMemory.Alloc(w * h * 4);
+        for (int y = 0; y < h; y = y + 1) {
+            for (int x = 0; x < w; x = x + 1) {
+                int v = (x * 7 + y * 13) & 255;
+                NativeMemory.At<int>(px, (long)(y * w + x)) = (255 << 24) | (v << 16) | ((x * 4) << 8) | (y * 5);
+            }
+        }
+        ImageCodec.RegisterArgb("mem:perf-caches-img", px, w, h, w);
+        NativeMemory.Free(px);
+        Canvas c = new Canvas(200, 160);
+        try {
+            long hits0 = CpuGuiBackend.ScaledCacheHits;
+            c.Clear(0xffffffff);
+            c.BlitImage("mem:perf-caches-img", 4, 4, 150, 110, 0, 0, 0, 0);
+            c.BlitImage("mem:perf-caches-img", 160, 120, 32, 24, 0, 0, 0, 0);
+            long h1 = Hash(c);
+            c.Clear(0xffffffff);
+            c.BlitImage("mem:perf-caches-img", 4, 4, 150, 110, 0, 0, 0, 0);
+            c.BlitImage("mem:perf-caches-img", 160, 120, 32, 24, 0, 0, 0, 0);
+            long h2 = Hash(c);
+            if (h1 != h2) { return "SCALED_PIXELS_DIFFER"; }
+            if (CpuGuiBackend.ScaledCacheHits - hits0 < 2L) { return "SCALED_NO_HITS"; }
+            return "SCALED_CACHE_OK hash=" + Convert.ToString(h1);
+        } finally {
+            c.Destroy();
+        }
+    }
+
+    // 无抗锯齿的轴对齐矩形：CPU 与 GPU 必须逐像素一致。GPU 帧之间只改一小块，
+    // 回读只取 GPU 脏区，剩下的靠影子缓冲——任何漏同步都会让哈希对不上。
+    static void RectScene(Canvas c, int f, bool translucentTarget) {
+        if (f == 0) { c.Clear(translucentTarget ? 0x00000000 : 0xffe8e8e8); }
+        for (int i = 0; i < 60; i = i + 1) {
+            int col = (i * 7) % 12; int row = i / 12;
+            c.FillRect(4 + col * 20, 4 + row * 20, 16, 16, 0x80204080 + (uint)(i * 1997 + f * 31));
+        }
+        // 与网格重叠的半透明条：同批内真重叠必须照旧分批取快照。
+        c.FillRect(10 + f, 30, 200, 12, 0x70ff2000);
+        c.FillRect(30, 10, 12, 90, 0x6000ff40);
+    }
+
+    // readbackEachFrame：每帧后回读一次（之后的回读只取 GPU 脏区，其余靠影子缓冲）；
+    // 否则只在最后整幅回读一次。两者必须逐像素一致。
+    static long RectFrames(bool translucentTarget, bool readbackEachFrame) {
+        Canvas c = new Canvas(250, 110);
+        try {
+            for (int f = 0; f < 3; f = f + 1) {
+                RectScene(c, f, translucentTarget);
+                if (readbackEachFrame) { c.GetPixel(0, 0); }
+            }
+            return Hash(c);
+        } finally {
+            c.Destroy();
+        }
+    }
+
+    static string SurfaceStorage() {
+        GuiHost host = new GuiHost(true);
+        try {
+            if (!host.IsGpuActive) { return "OK"; }
+            GuiGlBackend be = host.GpuBackend;
+            long start = GC.GetAllocatedBytesForCurrentThread();
+            int id = host.CreateSurface(1024, 1024);
+            if (!host.ResizeSurface(id, 1025, 1023)) { return "GPU_RESIZE"; }
+            GuiSurface s = host.GetSurface(id);
+            if (!s.IsValid() || s.Stride != 1025 || s.GetPixel(1024, 1022) != 0U) { return "GPU_DIMENSIONS"; }
+            be.ClearRect(s, 0, 0, 1025, 1023, 0xff113355U);
+            be.FillRect(s, 0, 0, 1025, 1, 0xff117733U);
+            be.FillRect(s, 0, 1022, 1025, 1, 0xff993322U);
+            be.Flush(s);
+            if (GC.GetAllocatedBytesForCurrentThread() - start >= 4194304L) { return "GPU_EAGER_PIXELS"; }
+            be.Context.DisallowRuntimeReadback = true;
+            if (be.TryAccessCpuPixels(s, false)) { return "GPU_BLOCKED_READ"; }
+            be.Context.DisallowRuntimeReadback = false;
+            start = GC.GetAllocatedBytesForCurrentThread();
+            be.ReadPixels(s);
+            if (GC.GetAllocatedBytesForCurrentThread() - start >= 6291456L) { return "GPU_DOUBLE_READ_BUFFER"; }
+            if (s.GetPixel(0, 0) != 0xff117733U || s.GetPixel(19, 511) != 0xff113355U ||
+                s.GetPixel(1024, 1022) != 0xff993322U) { return "GPU_ROW_ORDER"; }
+            be.FillRect(s, 0, 13, 1025, 1, 0xff227799U);
+            be.FillRect(s, 0, 16, 1025, 1, 0xff334466U);
+            GuiSurface blank = host.GetSurface(host.CreateSurface(11, 17));
+            host.DisableGpu();
+            if (s.GetPixel(10, 13) != 0xff227799U || s.GetPixel(12, 16) != 0xff334466U ||
+                s.GetPixel(12, 17) != 0xff113355U) { return "GPU_SWITCH_ROWS"; }
+            host.ActiveBackend.FillRect(blank, 1, 2, 1, 1, 0xff224466U);
+            if (blank.Pixels[23] != 0xff224466U || blank.Pixels[0] != 0U) { return "GPU_FALLBACK_PIXELS"; }
+            return "OK";
+        } finally { host.Dispose(); }
+    }
+
+    static string MovingBackground(GuiGlBackend backend) {
+        GuiSurface s = new GuiSurface(82, 96, 64, 0xff101820U);
+        GuiSurface copy = new GuiSurface(83, 96, 64, 0U);
+        backend.ClearRect(s, 0, 0, 96, 64, 0xff101820U);
+        for (int i = 0; i < 6; i++) {
+            uint bg = i < 4 ? 0xff203040U : 0xff405060U;
+            int top = i < 5 ? 12 : 8;
+            backend.SetClip(s, 0, top, 96, 64);
+            backend.ClearRect(s, 0, 0, 96, 64, bg);
+            backend.SetClip(s, 0, 0, 96, 64);
+            if (!backend.Batcher.PendingIntersects(0, top, 1, top + 1)) { return "BACKGROUND_PENDING"; }
+            if (i < 2) { backend.FillRect(s, 8 + i, 20, 11, 7, 0xffaa5500U); }
+            long before = backend.Context.ReadbackPixels;
+            backend.ReadPixels(s);
+            long area = backend.Context.ReadbackPixels - before;
+            if ((i == 1 && area != 84L) || (i == 2 && area != 77L) || (i == 3 && area != 0L)) {
+                return "BACKGROUND_AREA";
+            }
+            // 整幅复制到另一目标，防止局部回读掩盖实际纹理上遗漏的像素。
+            bool copied = backend.BlitSurface(copy, s, 0, 0, 0, 0, 96, 64);
+            if (copied) { backend.ReadPixels(copy); }
+            for (int y = 0; y < 64; y++) {
+                for (int x = 0; x < 96; x++) {
+                    uint color = y < top ? 0xff101820U : bg;
+                    if (i < 2 && x >= 8 + i && x < 19 + i && y >= 20 && y < 27) { color = 0xffaa5500U; }
+                    if (s.GetPixel(x, y) != color || (copied && copy.GetPixel(x, y) != color)) { return "BACKGROUND_PIXEL"; }
+                }
+            }
+        }
+        // 上传覆盖保留的背景后，同色清除也必须恢复该像素。
+        backend.SyncToCpu(s);
+        s.Pixels[25 * s.Stride + 19] = 0xff112233U;
+        s.MarkDirty(19, 25, 1, 1);
+        backend.SyncFromCpu(s);
+        backend.ClearRect(s, 0, 8, 96, 56, 0xff405060U);
+        backend.ReadPixels(s);
+        if (s.GetPixel(19, 25) != 0xff405060U) { return "BACKGROUND_UPLOAD"; }
+        return "OK";
+    }
+
+    // 同步回读时只取清屏后写过的矩形。改变底色和位置，验证边界、影子与 CPU 写回。
+    static string ClearReadback() {
+        GuiGlBackend backend = new GuiGlBackend(true);
+        try {
+            if (!backend.IsGpuActive) { return "OK"; }
+            string moving = MovingBackground(backend);
+            if (moving != "OK") { return moving; }
+            GuiSurface s = new GuiSurface(7, 137, 89, 0xff301020U);
+            s.MarkDirty(0, 0, 137, 89);
+            backend.SyncFromCpu(s);
+            for (int i = 0; i < 3; i++) {
+                int x0 = i == 0 ? 0 : (i == 1 ? 38 : 126);
+                int y0 = i == 0 ? 0 : (i == 1 ? 26 : 82);
+                uint bg = i == 0 ? 0x00112233U : (i == 1 ? 0x80443322U : 0xff426fa7U);
+                backend.ClearRect(s, 0, 0, 137, 89, bg);
+                backend.SetClip(s, x0, y0, x0 + 11, y0 + 7);
+                backend.ClearRect(s, 0, 0, 137, 89, 0xff116622U);
+                backend.SetClip(s, 0, 0, 137, 89);
+                long before = backend.Context.ReadbackPixels;
+                backend.ReadPixels(s);
+                if (backend.Context.ReadbackPixels != before + 77L) { return "CLEAR_AREA"; }
+                for (int y = 0; y < 89; y++) {
+                    for (int x = 0; x < 137; x++) {
+                        bool inside = x >= x0 && x < x0 + 11 && y >= y0 && y < y0 + 7;
+                        if (s.GetPixel(x, y) != (inside ? 0xff116622U : bg)) { return "CLEAR_BORDER"; }
+                    }
+                }
+                if (i == 1) { backend.TrimIdleMemory(); }
+            }
+            backend.ClearRect(s, 0, 0, 137, 89, 0xffccddeeU);
+            long reads = backend.Context.ReadbackCount;
+            backend.SyncToCpu(s);
+            if (backend.Context.ReadbackCount != reads || s.GetPixel(129, 85) != 0xffccddeeU) { return "CLEAR_ONLY"; }
+            long batches = backend.Batcher.FlushCount;
+            backend.FillRect(s, 0, 0, 137, 89, 0xff112233U);
+            backend.SyncToCpu(s);
+            if (backend.Batcher.FlushCount != batches || backend.Context.ReadbackCount != reads ||
+                s.GetPixel(136, 88) != 0xff112233U) { return "OPAQUE_FILL_READBACK"; }
+            long pixels = backend.Context.ReadbackPixels;
+            backend.FillRect(s, 0, 0, 137, 89, 0xffccddeeU);
+            backend.FillRect(s, 7, 3, 11, 7, 0xff116622U);
+            backend.SyncToCpu(s);
+            if (backend.Context.ReadbackPixels != pixels + 77L || s.GetPixel(7, 3) != 0xff116622U ||
+                s.GetPixel(6, 3) != 0xffccddeeU) { return "OPAQUE_FILL_AREA"; }
+            // 整块写回上次的底色。若影子仍是旧底色，上传会被跳过。只画邻点使回读覆盖原点。
+            for (int y = 0; y < 64; y++) { GuiColorOps.FillPx(s.Pixels, y * s.Stride, 64, 0xff426fa7U); }
+            s.MarkDirty(0, 0, 64, 64);
+            backend.SyncFromCpu(s);
+            backend.FillRect(s, 0, 1, 1, 1, 0xff000000U);
+            backend.FillRect(s, 1, 0, 1, 1, 0xff000000U);
+            backend.ReadPixels(s);
+            if (s.GetPixel(0, 0) != 0xff426fa7U || s.GetPixel(1, 0) != 0xff000000U) { return "CLEAR_STALE_SHADOW"; }
+            // 桌面 GL 大面积更新恢复整幅回读，其他设备仍可按局部读取。
+            backend.ClearRect(s, 0, 0, 137, 89, 0xff426fa7U);
+            backend.FillRect(s, 2, 3, 133, 83, 0xff663311U);
+            long largeStart = backend.Context.ReadbackPixels;
+            backend.ReadPixels(s);
+            long area = backend.IsGlDevice && !backend.Context.IsGles ? 137L * 89L : 133L * 83L;
+            if (backend.Context.ReadbackPixels != largeStart + area || s.GetPixel(0, 0) != 0xff426fa7U ||
+                s.GetPixel(134, 85) != 0xff663311U || s.GetPixel(135, 86) != 0xff426fa7U) { return "CLEAR_LARGE"; }
+            // 嵌入场景可在任意位置直接写 GL，不能沿用交接之前的清屏色或脏区。
+            if (backend.IsGlDevice) {
+                backend.ClearRect(s, 0, 0, 137, 89, 0xffccddeeU);
+                backend.FillRect(s, 3, 5, 7, 9, 0xff000000U);
+                GuiGpuFrame frame;
+                if (!backend.BeginGpuFrame(s, out frame)) { return "CLEAR_EMBED_BEGIN"; }
+                GuiGlBindings.Disable(GuiGlBindings.GlScissorTest);
+                GuiGlBindings.ClearColor(0.0f, 1.0f, 0.0f, 1.0f);
+                GuiGlBindings.Clear(GuiGlBindings.GlColorBufferBit);
+                backend.EndGpuFrameOpaque(s);
+                long prior = backend.Context.ReadbackPixels;
+                backend.ReadPixels(s);
+                if (backend.Context.ReadbackPixels != prior + 137L * 89L || s.GetPixel(136, 88) != 0xff00ff00U ||
+                    s.GetPixel(4, 6) != 0xff00ff00U) { return "CLEAR_EMBED_DAMAGE"; }
+            }
+            return "OK";
+        } finally { backend.Dispose(); }
+    }
+
+    // 检查绝对坐标入口。左边瓦片恰好贴边，右边瓦片仅 bearing 移入一列。
+    static bool GlyphUploadClip(GuiGlBackend backend, GuiSurface surf) {
+        byte[] coverage = new byte[4];
+        for (int i = 0; i < 4; i++) { coverage[i] = (byte)255; }
+        GuiGlyphTile hidden = new GuiGlyphTile(81U, 1U, 2, 2, 0, 0, 2, 1, 0, coverage);
+        GuiGlyphTile edge = new GuiGlyphTile(82U, 1U, 2, 2, -1, 1, 2, 1, 0, coverage);
+        GuiGlyphItem[] items = new GuiGlyphItem[2];
+        items[0] = new GuiGlyphItem(hidden, 6, 6);
+        items[1] = new GuiGlyphItem(edge, 12, 7);
+        backend.SetClip(surf, 8, 6, 12, 8);
+        backend.GlyphRun(surf, new GuiGlyphRun(0xffffffffU, items));
+        backend.SyncToCpu(surf);
+        return hidden.GpuAtlasEpoch == 0UL && edge.GpuAtlasEpoch != 0UL &&
+            (uint)surf.GetPixel(11, 6) == 0xffffffffU && (uint)surf.GetPixel(12, 6) == 0xff101820U;
+    }
+
+    // 额外的圆形使参照批次走完整程序。比较裁剪、光斑、细线和透明层的混合结果。
+    static bool BackdropBatch(GuiGlBackend backend) {
+        GuiSurface reference = new GuiSurface(3, 96, 64, 0xff102030U);
+        GuiSurface actual = new GuiSurface(4, 96, 64, 0xff102030U);
+        int regular = 0;
+        GuiSurface layer = new GuiSurface(5, 81, 45, 0U);
+        backend.ClearRect(layer, 0, 0, 81, 45, 0U);
+        backend.FillRect(layer, 3, 6, 55, 34, 0x93778abcU);
+        for (int i = 0; i < 2; i++) {
+            GuiSurface dst = i == 0 ? reference : actual;
+            backend.ClearRect(dst, 0, 0, 96, 64, 0xff102030U);
+            if (i == 0) { backend.FillCircle(dst, 6, 5, 2, 0xff102030U); }
+            backend.FillRect(dst, 5, 6, 40, 40, 0x55ffaa00U);
+            backend.FillRadial(dst, 39, 27, 28, 0x00ab68cdU, 145);
+            backend.FillRadial(dst, 82, 55, 38, 0x0000ff78U, 255);
+            backend.FillRadial(dst, 42, 31, 1, 0x00ff00ffU, 255);
+            backend.SetClip(dst, 21, 3, 22, 61);
+            backend.FillRadial(dst, 10, 27, 28, 0x00ffff00U, 210);
+            backend.SetClip(dst, 4, 16, 91, 23);
+            backend.FillRadial(dst, 41, 38, 30, 0x001140f5U, 231);
+            backend.SetClip(dst, 0, 0, 96, 64);
+            backend.DrawLine(dst, 7, 13, 78, 40, 0x92fffafeU, 3);
+            backend.DrawLine(dst, 7, 13, 78, 40, 0xaaffffffU, 1);
+            backend.Batcher.Flush();
+            int program = GuiGlBindings.GetInteger(0x8b8dU); // GL_CURRENT_PROGRAM
+            if (i == 0) { regular = program; }
+            else if (program == 0 || program == regular) { return false; }
+            backend.SetClip(dst, 8, 6, 80, 52);
+            backend.CompositeSurface(dst, layer, 4, 3, 81, 45, 1000, 0, 1000);
+            backend.SyncToCpu(dst);
+        }
+        for (int y = 0; y < 64; y++) {
+            for (int x = 0; x < 96; x++) {
+                if (reference.GetPixel(x, y) != actual.GetPixel(x, y)) { return false; }
+            }
+        }
+        return actual.GetPixel(34, 29) != actual.GetPixel(94, 62);
+    }
+
+    // 窄条裁剪让参照面板始终走完整圆角程序。跨过中心与四边的接缝验证半透明叠加。
+    static bool TranslucentPanel(GuiGlBackend backend) {
+        GuiSurface reference = new GuiSurface(84, 517, 367, 0U);
+        GuiSurface actual = new GuiSurface(85, 517, 367, 0U);
+        for (int i = 0; i < 2; i++) {
+            GuiSurface dst = i == 0 ? reference : actual;
+            backend.ClearRect(dst, 0, 0, 517, 367, 0xff102030U);
+            long draws = GuiGlBindings.DrawCalls;
+            backend.FillRadial(dst, 190, 190, 189, 0x0024c180U, 123);
+            int step = i == 0 ? 64 : 517;
+            for (int x = 4; x < 513; x += step) {
+                backend.SetClip(dst, x, 3, Math.Min(513, x + step), 365);
+                backend.SurfaceRound(dst, 1, 1, 515, 365, 17, 13, 0x98678aceU, 0xad5124cdU, 3);
+            }
+            if (i == 1 && backend.Batcher.PendingQuadCount != 6) { return false; }
+            for (int x = 0; x < 517; x += step) {
+                backend.SetClip(dst, x, 0, Math.Min(517, x + step), 367);
+                backend.SurfaceRound(dst, 19, 22, 492, 339, 4, 15, 0x6213cd75U, 0xb7ffd777U, 9);
+            }
+            backend.SetClip(dst, 0, 0, 517, 367);
+            backend.FillRect(dst, 12, 20, 490, 6, 0x7104ff50U);
+            backend.SyncToCpu(dst);
+            if (GuiGlBindings.DrawCalls != draws + 1L) { return false; }
+        }
+        for (int i = 0; i < 517 * 367; i++) {
+            if (reference.Pixels[i] != actual.Pixels[i]) { return false; }
+        }
+        backend.ClearRect(actual, 0, 0, 517, 367, 0x5023441aU);
+        backend.SurfaceRound(actual, 1, 1, 515, 365, 17, 15, 0x98678aceU, 0xad5124cdU, 3);
+        if (backend.Batcher.PendingOverCount != 1) { return false; }
+        backend.SyncToCpu(actual);
+        return actual.GetPixel(230, 210) != 0x5023441aU;
+    }
+
+    // 每行拆成大小两个批次，写满 1024 实例并绕过八个槽，再触发扩容和尾部追加。
+    // 全部提交后才回读，避免逐批同步掩盖仍在使用的实例被覆盖。
+    static bool ShapeStream(GuiGlBackend backend) {
+        GuiSurface surf = new GuiSurface(2, 1100, 11, 0xff000000U);
+        backend.ClearRect(surf, 0, 0, 1100, 11, 0xff000000U);
+        long draws = GuiGlBindings.DrawCalls;
+        int grownBuffer = 0;
+        for (int y = 0; y < 11; y++) {
+            int width = y == 10 ? 1100 : 1024;
+            for (int x = 0; x < width; x++) {
+                uint color = 0xff104000U + (uint)(y * 2048 + x);
+                backend.FillRect(surf, x, y, 1, 1, color);
+                if (x == width - 4) {
+                    backend.Batcher.Flush();
+                    if (y == 10) { grownBuffer = GuiGlBindings.GetInteger(0x8894U); } // GL_ARRAY_BUFFER_BINDING
+                }
+            }
+            backend.Batcher.Flush();
+        }
+        if (GuiGlBindings.DrawCalls - draws != 22L) { return false; }
+        // 支持实例基址时，末尾三个矩形应直接追加在刚扩容的缓冲里。
+        int major = GuiGlBindings.MajorVersion;
+        bool canAppend = !GuiGlBindings.IsGles && (major > 4 || (major == 4 && GuiGlBindings.MinorVersion >= 2)) &&
+            GuiGlBindings.GetProcAddress("glDrawArraysInstancedBaseInstance") != (nint)0;
+        if (canAppend && (GuiGlBindings.HasMapBufferRange || GuiGlBindings.HasBufferSubData) &&
+            (grownBuffer == 0 || GuiGlBindings.GetInteger(0x8894U) != grownBuffer)) { return false; }
+        backend.ReadPixels(surf);
+        for (int y = 0; y < 11; y++) {
+            for (int x = 0; x < 1100; x++) {
+                uint expected = y == 10 || x < 1024 ? 0xff104000U + (uint)(y * 2048 + x) : 0xff000000U;
+                if ((uint)surf.GetPixel(x, y) != expected) { return false; }
+            }
+        }
+        return true;
+    }
+
+    // 游戏内容区在 3D 接管前单独提交。保留标题栏和裁剪外像素，其他形状仍走原绘制程序。
+    static bool SolidRectBatch(GuiGlBackend backend) {
+        GuiSurface s = new GuiSurface(6, 97, 63, 0U);
+        backend.ClearRect(s, 0, 0, 97, 63, 0xff102030U);
+        long draws = GuiGlBindings.DrawCalls;
+        backend.SetClip(s, 3, 5, 94, 61);
+        backend.ClearRect(s, 0, 11, 97, 52, 0xff18181cU);
+        backend.SetClip(s, 0, 0, 97, 63);
+        backend.ReadPixels(s);
+        if (GuiGlBindings.DrawCalls != draws) { return false; }
+        for (int y = 0; y < 63; y++) {
+            for (int x = 0; x < 97; x++) {
+                bool inside = x >= 3 && x < 94 && y >= 11 && y < 61;
+                if (s.GetPixel(x, y) != (inside ? 0xff18181cU : 0xff102030U)) { return false; }
+            }
+        }
+        // 同一批的内容底色和前景分别按自己的裁剪区清除，标题栏和边缘保持原样。
+        backend.SetClip(s, 3, 5, 94, 61);
+        backend.ClearRect(s, 0, 11, 97, 52, 0xff204060U);
+        backend.FillRect(s, 80, 50, 20, 20, 0xff224466U);
+        backend.SetClip(s, 0, 0, 97, 63);
+        backend.ReadPixels(s);
+        if (GuiGlBindings.DrawCalls != draws) { return false; }
+        for (int y = 0; y < 63; y++) {
+            for (int x = 0; x < 97; x++) {
+                uint color = x >= 80 && y >= 50 ? 0xff224466U : 0xff204060U;
+                if (x < 3 || x >= 94 || y < 11 || y >= 61) { color = 0xff102030U; }
+                if (s.GetPixel(x, y) != color) { return false; }
+            }
+        }
+        // 跳过底色后，余下实例应从第一个圆角开始，保持相互覆盖次序。
+        backend.ClearRect(s, 0, 11, 97, 52, 0xff334455U);
+        backend.FillRound(s, 10, 20, 20, 20, 5, 15, 0xff336699U);
+        backend.FillRect(s, 20, 27, 15, 8, 0xffccaa88U);
+        backend.ReadPixels(s);
+        if (GuiGlBindings.DrawCalls != draws + 1L || s.GetPixel(10, 20) != 0xff334455U
+                || s.GetPixel(15, 27) != 0xff336699U || s.GetPixel(22, 28) != 0xffccaa88U
+                || s.GetPixel(31, 30) != 0xffccaa88U) { return false; }
+        draws = GuiGlBindings.DrawCalls;
+        backend.FillRect(s, 1, 1, 10, 10, 0xff224466U);
+        backend.Batcher.Flush();
+        if (GuiGlBindings.DrawCalls != draws) { return false; }
+        backend.FillRect(s, 1, 1, 10, 10, 0x80123456U);
+        backend.Batcher.Flush();
+        backend.FillRound(s, 1, 1, 10, 10, 3, 15, 0xff224466U);
+        backend.Batcher.Flush();
+        backend.DrawRound(s, 1, 1, 10, 10, 0, 15, 0xff224466U, 1);
+        backend.Batcher.Flush();
+        backend.FillVGrad(s, 1, 1, 10, 10, 0, 15, 0xff224466U, 0xff112233U);
+        backend.Batcher.Flush();
+        return GuiGlBindings.DrawCalls == draws + 4L;
+    }
+
+    static bool GlyphBlendSwitch(GuiGlBackend backend) {
+        GuiSurface s = new GuiSurface(71, 16, 8, 0xff000000U);
+        backend.ClearRect(s, 0, 0, 16, 8, 0xff000000U);
+        byte[] coverage = new byte[4];
+        coverage[1] = (byte)255;
+        GuiGlyphItem[] items = new GuiGlyphItem[1];
+        items[0] = new GuiGlyphItem(new GuiGlyphTile(91U, 1U, 1, 1, 0, 0, 1, 4, 0, coverage), 1, 1);
+        backend.GlyphRun(s, new GuiGlyphRun(0xffffffffU, items));
+        backend.Batcher.Flush();
+        backend.FillRect(s, 4, 0, 3, 1, 0xff112233U);
+        backend.FillRect(s, 5, 0, 1, 1, 0xff998877U);
+        backend.SyncToCpu(s);
+        uint text = GuiGlBindings.IsGles ? 0xffffffffU : 0xff00ff00U;
+        return s.GetPixel(1, 1) == text && s.GetPixel(4, 0) == 0xff112233U &&
+            s.GetPixel(5, 0) == 0xff998877U && s.GetPixel(6, 0) == 0xff112233U;
+    }
+
+    // 同一批内相邻、批次间重叠。第二张表面强制保留快照路径，与原位混合逐像素比对。
+    static bool DestinationBlend(GuiGlBackend backend) {
+        GuiSurface a = new GuiSurface(86, 139, 47, 0U);
+        GuiSurface b = new GuiSurface(87, 139, 47, 0U);
+        GlGpuDevice gl = backend.Context.Device as GlGpuDevice;
+        bool direct = gl.SupportsTextureBarrier();
+        int major = GuiGlBindings.MajorVersion;
+        if (!GuiGlBindings.IsGles && (major > 4 || (major == 4 && GuiGlBindings.MinorVersion >= 5))
+            && GuiGlBindings.GetProcAddress("glTextureBarrier") != (nint)0 && !direct) { return false; }
+        for (int pass = 0; pass < 2; pass++) {
+            GuiSurface s = pass == 0 ? a : b;
+            backend.ClearRect(s, 0, 0, 139, 47, 0x52314253U);
+            long before = backend.Batcher.DestinationSnapshotBlits;
+            for (int layer = 0; layer < 6; layer++) {
+                int step = layer % 2 == 0 ? 1 : 17;
+                for (int x = 0; x < 139; x += step) {
+                    // 第一列与上一层相交，必须在加入其余互不相交的列前提交。
+                    backend.Batcher.SkipOverOverlapCheck = pass == 1 && x != 0;
+                    uint color = 0x49213567U + (uint)(layer * 0x13010000 + x);
+                    if (step == 1) { backend.FillRect(s, x, 0, 1, 47, color); }
+                    else { backend.FillRound(s, x, 2, step, 39, 5, 15, color); }
+                }
+                backend.Batcher.SkipOverOverlapCheck = false;
+            }
+            backend.Batcher.Flush();
+            long blits = backend.Batcher.DestinationSnapshotBlits - before;
+            if (blits != (direct && pass == 0 ? 0L : 6L)) { return false; }
+            backend.ReadPixels(s);
+        }
+        for (int i = 0; i < 139 * 47; i++) {
+            if (a.Pixels[i] != b.Pixels[i]) { return false; }
+        }
+        return a.GetPixel(65, 23) != 0x52314253U;
+    }
+
+    static bool CoverageTransfer(GuiGlBackend backend) {
+        GuiSurface a = new GuiSurface(88, 97, 67, 0U);
+        GuiSurface b = new GuiSurface(89, 97, 67, 0U);
+        int[] up = new int[] { 5, 57, 91, 9 };
+        int[] down = new int[] { 5, 9, 91, 57 };
+        int mask = 0;
+        for (int i = 0; i < 4; i++) {
+            GuiSurface s = i % 2 == 0 ? a : b;
+            backend.ClearRect(s, 0, 0, 97, 67, 0U);
+            backend.Polyline(s, s == a ? up : down, 2, 0x98765432U, 6, 0);
+            GuiGlBindings.ActiveTexture(GuiGlBindings.GlTexture0);
+            int bound = GuiGlBindings.GetInteger(0x8069U); // GL_TEXTURE_BINDING_2D
+            if (bound == 0 || (i > 0 && bound != mask)) { return false; }
+            mask = bound;
+            if (i == 2) { backend.DropSurface(b); }
+        }
+        backend.DropSurface(a);
+        backend.ReadPixels(b);
+        if (b.GetPixel(5, 57) != 0U || b.GetPixel(5, 9) != 0x98765432U) { return false; }
+        // 同一编号换尺寸，旧遮罩和最近使用的目标引用都须失效。
+        GuiSurface resized = new GuiSurface(89, 53, 35, 0U);
+        backend.ResizeSurface(resized);
+        backend.ClearRect(a, 0, 0, 97, 67, 0U);
+        backend.Polyline(a, up, 2, 0x98765432U, 6, 0);
+        backend.ClearRect(resized, 0, 0, 53, 35, 0U);
+        backend.Polyline(resized, down, 2, 0x98765432U, 6, 0);
+        backend.ReadPixels(resized);
+        if (resized.GetPixel(5, 9) != 0x98765432U || resized.GetPixel(5, 30) != 0U) { return false; }
+        backend.DropSurface(resized);
+        backend.ReadPixels(a);
+        return a.GetPixel(5, 9) == 0U && a.GetPixel(5, 57) == 0x98765432U;
+    }
+
+    static string ShapeFrame() {
+        GuiGlBackend backend = new GuiGlBackend(true, new GlGpuDevice());
+        try {
+            if (!backend.IsGpuActive) { return "NO_GL"; }
+            bool es = GuiGlBindings.IsGles;
+            string vs = GuiGlShaders.GetShapeVertexSource(es);
+            string fs = GuiGlShaders.GetShapeFragmentSource(es);
+            int count = GuiGlShaders.CachedProgramCount;
+            uint shape = GuiGlShaders.GetOrCompileProgram(vs, fs);
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 8; i = i + 1) {
+                if (GuiGlShaders.GetOrCompileProgram(vs, fs) != shape) { return "UNSTABLE_ID"; }
+            }
+            if (GC.GetAllocatedBytesForCurrentThread() != before) { return "GL_HIT_ALLOC"; }
+            if (shape == 0U || GuiGlShaders.CachedProgramCount != count) { return "GL_RELINK"; }
+            GuiSurface surf = new GuiSurface(1, 32, 24, 0xFF101820U);
+            backend.FillRect(surf, 0, 0, 32, 24, 0xFF101820U);
+            backend.FillRect(surf, 4, 4, 8, 8, 0xFF336699U);
+            backend.Batcher.Flush();
+            backend.SyncToCpu(surf);
+            if ((uint)surf.GetPixel(6, 6) != 0xFF336699U || (uint)surf.GetPixel(3, 4) != 0xFF101820U) {
+                return "GL_BINARY_PIXELS";
+            }
+            if (!GlyphUploadClip(backend, surf)) { return "GL_GLYPH_CLIP"; }
+            if (!GlyphBlendSwitch(backend)) { return "GL_LCD_BLEND"; }
+            if (!BackdropBatch(backend)) { return "GL_BACKDROP_BATCH"; }
+            if (!TranslucentPanel(backend)) { return "GL_TRANSLUCENT_PANEL"; }
+            if (!DestinationBlend(backend)) { return "GL_DESTINATION_BLEND"; }
+            if (!CoverageTransfer(backend)) { return "GL_COVERAGE_TRANSFER"; }
+            if (!SolidRectBatch(backend)) { return "GL_SOLID_RECT"; }
+            if (!ShapeStream(backend)) { return "GL_SHAPE_STREAM"; }
+            return "OK";
+        } finally { backend.Dispose(); }
+    }
+
+    static string ProgramCache() {
+        string previous = Environment.GetEnvironmentVariable("ZAN_GL_PROGRAM_CACHE_DIR");
+        string dir = Path.GetFullPath("build/test-out/gl-program-" + Convert.ToString(Environment.ProcessId));
+        if (Directory.Exists(dir)) { return "GL_DIR_EXISTS"; }
+        Environment.SetEnvironmentVariable("ZAN_GL_PROGRAM_CACHE_DIR", dir);
+        try {
+            string first = ShapeFrame();
+            if (first == "NO_GL") { return "OK"; }
+            if (first != "OK") { return first; }
+            // Program export is optional even on GL implementations advertising formats.
+            if (!Directory.Exists(dir)) { return "OK"; }
+            List<string> files = Directory.GetFiles(dir, "*.bin");
+            if (files.Count == 0) { return "OK"; }
+            // 按驱动实际导出的程序计数（通用形状与按需启用的背景程序）。
+            long programs = (long)files.Count;
+            long hits = GuiGlShaders.ProgramBinaryHits;
+            string second = ShapeFrame();
+            if (second != "OK") { return second; }
+            if (GuiGlShaders.ProgramBinaryHits != hits + programs) { return "GL_BINARY_MISS"; }
+            byte[] data = File.ReadAllBytes(files[0]);
+            data[data.Length - 1] = (byte)(data[data.Length - 1] ^ 1);
+            File.WriteAllBytes(files[0], data);
+            string third = ShapeFrame();
+            if (third != "OK") { return third; }
+            if (GuiGlShaders.ProgramBinaryHits != hits + programs * 2L - 1L) { return "GL_CORRUPT_HIT"; }
+            if (ShapeFrame() != "OK" || GuiGlShaders.ProgramBinaryHits != hits + programs * 3L - 1L) { return "GL_NO_REPAIR"; }
+            return "OK";
+        } finally {
+            Environment.SetEnvironmentVariable("ZAN_GL_PROGRAM_CACHE_DIR", previous);
+            if (Directory.Exists(dir)) {
+                foreach (string path in Directory.GetFiles(dir, "zan-gl-*.bin")) { File.Delete(path); }
+                Directory.Delete(dir);
+            }
+        }
+    }
+
+    static bool SizeQueries() {
+        Canvas c = new Canvas(39, 5);
+        int id = c.SurfaceId();
+        bool threaded = GuiRuntime.SetRenderThreadEnabled(true);
+        bool ok = true;
+        try {
+            if (GuiRuntime.SurfacePainted(id) != 0) { return false; }
+            c.Clear(0xff102030);
+            if (GuiRuntime.SurfacePainted(id) != 1) { return false; }
+            GuiRuntime.ResetRenderThreadSyncCount();
+            for (int i = 0; i < 32; i++) {
+                c.FillRect(i, 1, 1, 2, 0xff556677);
+                int w; int h;
+                if (!GuiRuntime.TryGetSurfaceSize(id, out w, out h) || w != 39 || h != 5 ||
+                    c.Width() != w || c.Height() != h || GuiRuntime.SurfacePainted(id) != 1) { return false; }
+            }
+            ok = GuiRuntime.RenderThreadSyncCount() == 0L && c.GetPixel(31, 2) == 0xff556677;
+        } finally {
+            if (threaded) { GuiRuntime.SetRenderThreadEnabled(false); }
+            c.Destroy();
+        }
+        return ok && c.Width() == 0 && c.Height() == 0;
+    }
+
+#if !WASM32
+    // 录制时不得复制整图。释放文件槽位并复用同一个文件名后，旧指令仍能读取旧像素。
+    static bool RecordedFileImages(bool record) {
+        string path = Path.Combine(Path.GetTempPath(), "zan_file_blit_" + System.Diagnostics.Stopwatch.GetMicroseconds() + ".png");
+        Canvas c = new Canvas(3, 1);
+        uint[] src = new uint[256 * 256];
+        bool threaded = record && GuiRuntime.SetRenderThreadEnabled(true);
+        try {
+            c.Clear(0xff000000);
+            for (int k = 0; k < 3; k++) {
+                uint color = k == 0 ? 0xff112233U : (k == 1 ? 0xff556677U : 0xffabcdefU);
+                for (int j = 0; j < src.Length; j++) { src[j] = color; }
+                File.WriteAllBytes(path, ImageCodec.EncodeArgb((nint)src, 256, 256, 256, 1, 90));
+                nint view = ImageCodec.ViewMax(path, k == 2 ? 64 : 256);
+                if (view == 0) { return false; }
+                long start = GC.GetAllocatedBytesForCurrentThread();
+                GuiRuntime.BlitPixels(c.SurfaceId(), view, k, 0, 1, 1, 0, 0, 16, 16);
+                long bytes = GC.GetAllocatedBytesForCurrentThread() - start;
+                if (k == 1 && bytes >= 256L * 256L * 4L) { return false; }
+                int w; int h;
+                uint[] exported = GuiRuntime.ImagePixels(view, out w, out h);
+                if (w != (k == 2 ? 64 : 256) || h != w || exported == null || exported[0] != color) { return false; }
+                exported[0] = 0xff000000U;
+                if (ImageCodec.CopyArgb(path, (nint)src, 1) != 1 || src[0] != color) { return false; }
+                ImageCodec.Evict(path);
+            }
+            return c.GetPixel(0, 0) == 0xff112233 && c.GetPixel(1, 0) == 0xff556677 && c.GetPixel(2, 0) == 0xffabcdef;
+        } finally {
+            if (threaded) { GuiRuntime.SetRenderThreadEnabled(false); }
+            ImageCodec.Evict(path);
+            if (File.Exists(path)) { File.Delete(path); }
+            c.Destroy();
+        }
+    }
+#endif
+
+    // 回放前替换并驱逐原图，已录制的命令仍要按各自版本、裁剪和绘制顺序取样。
+    static bool RecordedImages() {
+        string key = "mem:recorded-images";
+        uint[] pixels = new uint[3];
+        Canvas c = new Canvas(8, 2);
+        bool threaded = GuiRuntime.SetRenderThreadEnabled(true);
+        try {
+            pixels[0] = 0xff112233U; pixels[1] = 0xff445566U; pixels[2] = 0xff778899U;
+            if (ImageCodec.RegisterArgb(key, (nint)pixels, 3, 1, 3) != 3) { return false; }
+            GuiRuntime.ResetRenderThreadSyncCount();
+            c.Clear(0xff010203);
+            c.PushClipRect(1, 0, 2, 1);
+            c.BlitImage(key, 0, 0, 3, 1, 0, 0, 3, 1);
+            c.PopClipRect();
+            c.BlitImage(key, 3, 0, 1, 1, 2, 0, 1, 1);
+            pixels[0] = 0xffabcdefU;
+            if (ImageCodec.RegisterArgb(key, (nint)pixels, 3, 1, 3) != 3) { return false; }
+            c.BlitImage(key, 4, 0, 3, 1, 0, 0, 3, 1);
+            ImageCodec.Evict(key);
+            c.FillRect(5, 0, 1, 1, 0xff998877);
+            if (GuiRuntime.RenderThreadSyncCount() != 0L) { return false; }
+            if (ImageCodec.RegisterArgb(key, (nint)pixels, 3, 1, 3) != 3) { return false; }
+            for (int i = 0; i < 130; i++) {
+                c.BlitImage(key, i % 8, 1, 1, 1, i < 125 ? 0 : 1, 0, 1, 1);
+            }
+            return GuiRuntime.RenderThreadSyncCount() == 0L && c.GetPixel(4, 1) == 0xffabcdef && c.GetPixel(5, 1) == 0xff445566 &&
+                c.GetPixel(0, 0) == 0xff010203 &&
+                c.GetPixel(1, 0) == 0xff445566 && c.GetPixel(2, 0) == 0xff778899 &&
+                c.GetPixel(3, 0) == 0xff778899 && c.GetPixel(4, 0) == 0xffabcdef &&
+                c.GetPixel(5, 0) == 0xff998877 && c.GetPixel(6, 0) == 0xff778899;
+        } finally {
+            if (threaded) { GuiRuntime.SetRenderThreadEnabled(false); }
+            ImageCodec.Evict(key);
+            c.Destroy();
+        }
+    }
+
+#if !WASM32
+    static void PaintEffects(int sid) {
+        GuiRuntime.ShadowInsetRect(sid, 0, 0, 48, 32, 6, 3, -1, 42, 29, 4, 3, 0xac294867);
+        VectorClipRegion outer = VectorDraw.BeginRoundCornerClip(sid, 3, 4, 40, 25, 7, 15, 0, 0, 48, 32);
+        GuiRuntime.PushClip(sid, 3, 4, 40, 25);
+        GuiRuntime.FillGradMask(sid, 0, 1, 34, 18, 4, 5, 2, 0xffde2134, 0x807899ab, 0xff1133ee);
+        VectorClipRegion inner = VectorDraw.BeginClip(sid, new Path2D().AddEllipse(28.5, 15.5, 8.5, 7.5),
+            FillRule.NonZero, null, 3, 4, 43, 29);
+        // 快照与还原分批提交，圆角与路径裁剪必须保持嵌套顺序。
+        GuiRuntime.FlushCommandStream();
+        GuiRuntime.FillRadial(sid, 26, 18, 10, 0x00ffdc12, 153);
+        GuiRuntime.FillSector(sid, 39, 18, 3, 9, -45, 180, 0xdde09922);
+        inner.Restore();
+        outer.Restore();
+        GuiRuntime.PopClip(sid);
+        GuiRuntime.FillRect(sid, 1, 1, 1, 1, 0xff112233);
+        GuiRuntime.BlitSurface(sid, sid, 2, 1, 1, 1, 15, 1);
+    }
+
+    static bool RedrawCandidates() {
+        GuiCommandStream stream = new GuiCommandStream();
+        try {
+            if (!stream.TryPush2(GuiCommandStream.OpClear, 1, 0) || !stream.IsRedrawCandidate(1)
+                || stream.IsRedrawCandidate(2)) { return false; }
+            if (!stream.TryPushJob(() => {}) || stream.IsRedrawCandidate(1)) { return false; }
+            stream.Reset();
+            if (!stream.TryPush6(GuiCommandStream.OpClearRect, 1, 0, 0, 2, 1, 0) || stream.IsRedrawCandidate(1)) { return false; }
+            stream.Reset();
+            if (!stream.TryPush2(GuiCommandStream.OpClear, 1, 0)
+                || !stream.TryPush8(GuiCommandStream.OpBlitSurface, 1, 1, 1, 0, 0, 0, 2, 1)
+                || !stream.IsCompleteRedraw(1, stream.Count)
+                || !stream.TryPush8(GuiCommandStream.OpBlitSurface, 1, 2, 1, 0, 0, 0, 2, 1)
+                || stream.IsCompleteRedraw(1, stream.Count)) { return false; }
+            stream.Reset();
+            // 首条清屏只用于准备分配器，跨画布操作仍须在实际替换时拦下。
+            return stream.TryPush2(GuiCommandStream.OpClear, 1, 0) && stream.TryPush2(GuiCommandStream.OpClear, 2, 0)
+                && stream.IsRedrawCandidate(1) && !stream.IsCompleteRedraw(1, stream.Count);
+        } finally { stream.Dispose(); }
+    }
+
+    static bool RecordedEffects() {
+        Canvas direct = new Canvas(48, 32);
+        Canvas queued = new Canvas(48, 32);
+        int refId = direct.SurfaceId();
+        int id = queued.SurfaceId();
+        string backend = Canvas.Backend();
+        bool started = GuiRuntime.SetRenderThreadEnabled(true);
+        try {
+            if (!started) { return false; }
+            GuiRuntime.ResetRenderThreadSyncCount();
+            direct.Clear(0xff87aaca);
+            // 工作线程直接执行后端调用，作为同一后端的逐像素参照。
+            GuiRuntime.EnqueueRenderJob(() => { PaintEffects(refId); });
+            GuiRuntime.FlushCommandStream();
+            // 留一个槽，内阴影必须完整地进入下一批，且后续命令不能错位。
+            for (int i = 0; i < GuiCommandStream.Capacity - 1; i++) { queued.Clear(0xff87aaca); }
+            PaintEffects(id);
+            if (Canvas.Backend() != backend || GuiRuntime.RenderThreadSyncCount() != 0L) { return false; }
+            GuiRuntime.SetRenderThreadEnabled(false);
+            started = false;
+            return queued.GetPixel(1, 1) == 0xff112233 && queued.GetPixel(2, 1) == 0xff112233 && Hash(direct) == Hash(queued);
+        } finally {
+            if (started) { GuiRuntime.SetRenderThreadEnabled(false); }
+            queued.Destroy();
+            direct.Destroy();
+        }
+    }
+
+    // 一边回放裁剪，一边录制不同尺寸的椭圆。两张画布分别与串行参照逐像素比较。
+    static void ClipLayers(int sid, int offset) {
+        for (int i = 0; i < 12; i++) {
+            int r = 8 + (i + offset) % 15;
+            VectorClipRegion corners = VectorDraw.BeginRoundCornerClip(sid, 0, 0, 96, 64, r, 15, 0, 0, 96, 64);
+            VectorClipRegion oval = VectorDraw.BeginClip(sid,
+                new Path2D().AddEllipse(46.5, 30.5, 48.0 - offset, 32.0 - i),
+                FillRule.NonZero, null, 0, 0, 96, 64);
+            GuiRuntime.FillRect(sid, 0, 0, 96, 64, 0x552476bd);
+            oval.Restore();
+            corners.Restore();
+        }
+    }
+
+    static bool ConcurrentClips() {
+        Canvas a = new Canvas(96, 64);
+        Canvas b = new Canvas(96, 64);
+        int first = a.SurfaceId();
+        int second = b.SurfaceId();
+        bool started = false;
+        try {
+            a.Clear(0xff321450);
+            b.Clear(0xff321450);
+            ClipLayers(first, 0);
+            ClipLayers(second, 17);
+            long refA = Hash(a);
+            long refB = Hash(b);
+            started = GuiRuntime.SetRenderThreadEnabled(true);
+            if (!started || refA == refB) { return false; }
+            a.Clear(0xff321450);
+            b.Clear(0xff321450);
+            GuiRuntime.EnqueueRenderJob(() => { ClipLayers(first, 0); });
+            GuiRuntime.FlushCommandStream();
+            ClipLayers(second, 17);
+            GuiRuntime.SetRenderThreadEnabled(false);
+            started = false;
+            return Hash(a) == refA && Hash(b) == refB;
+        } finally {
+            if (started) { GuiRuntime.SetRenderThreadEnabled(false); }
+            b.Destroy();
+            a.Destroy();
+        }
+    }
+#endif
+
+    static bool Backgrounds() {
+        Canvas c = new Canvas(39, 5);
+        Canvas other = new Canvas(39, 5);
+        try {
+            c.Clear(0xff010203);
+            c.ClearRect(0, 0, 39, 5, 0xffabcdef);
+            c.FillRect(0, 0, 39, 5, 0xff345678);
+            if (c.GetPixel(38, 4) != 0xff345678) { return false; }
+            c.Clear(0xff123456);
+            other.Clear(0xff345678);
+            if (c.GetPixel(0, 0) != 0xff123456) { return false; }
+            c.Clear(0xff345678);
+            c.FillRect(0, 0, 39, 5, 0x80664422);
+            other.FillRect(0, 0, 39, 5, 0x80664422);
+            if (Hash(c) != Hash(other)) { return false; }
+            c.Clear(0xff112233);
+            c.PushClipRect(1, 1, 35, 2);
+            c.Clear(0xff224466);
+            c.FillRect(0, 0, 39, 5, 0xff557799);
+            c.PopClipRect();
+            for (int y = 0; y < 5; y++) {
+                for (int x = 0; x < 39; x++) {
+                    bool inside = x >= 1 && x < 36 && y >= 1 && y < 3;
+                    if (c.GetPixel(x, y) != (inside ? 0xff557799 : 0xff112233)) { return false; }
+                }
+            }
+            c.Clear(0xff112233);
+            c.ClearRect(0, 1, 39, 4, 0xff224466);
+            c.FillRect(0, 1, 39, 4, 0xff557799);
+            if (c.GetPixel(0, 0) != 0xff112233 || c.GetPixel(38, 4) != 0xff557799) { return false; }
+            c.ClearRect(1, 0, 38, 5, 0xff224466);
+            c.FillRect(2, 0, 37, 5, 0xff557799);
+            return c.GetPixel(1, 0) == 0xff224466 && c.GetPixel(2, 0) == 0xff557799;
+        } finally {
+            other.Destroy();
+            c.Destroy();
+        }
+    }
+
+    // 竖列与转置后的横行逐像素对照，覆盖透明、半透明和不透明底色的切换。
+    static bool ColumnFills() {
+        Canvas a = new Canvas(7, 19);
+        Canvas b = new Canvas(19, 7);
+        try {
+            a.Clear(0); b.Clear(0);
+            a.FillRect(0, 5, 7, 5, 0x755599ee); b.FillRect(5, 0, 5, 7, 0x755599ee);
+            a.FillRect(0, 10, 7, 4, 0xff183254); b.FillRect(10, 0, 4, 7, 0xff183254);
+            a.PushClipRect(1, 2, 5, 15); b.PushClipRect(2, 1, 15, 5);
+            a.FillRect(0, 0, 2, 19, 0x4677cc33); b.FillRect(0, 0, 19, 2, 0x4677cc33);
+            a.DrawLine(3, 18, 3, 1, 0x9e44cc77, 1); b.DrawLine(18, 3, 1, 3, 0x9e44cc77, 1);
+            a.FillRect(5, 3, 1, 14, 0xff225599); b.FillRect(3, 5, 14, 1, 0xff225599);
+            a.PopClipRect(); b.PopClipRect();
+            for (int y = 0; y < 19; y++) {
+                for (int x = 0; x < 7; x++) {
+                    if (a.GetPixel(x, y) != b.GetPixel(y, x)) { return false; }
+                }
+            }
+            return a.GetPixel(1, 2) != 0 && a.GetPixel(1, 1) == 0;
+        } finally {
+            a.Destroy(); b.Destroy();
+        }
+    }
+
+    // 转置后窄列变为横向长线，逐像素对照常规扫描线求交路径。
+    static bool NarrowPolyline() {
+        Canvas a = new Canvas(32, 32);
+        Canvas b = new Canvas(32, 32);
+        // 同列往返覆盖、半像素列和非整数端帽，半透明描边仍只合成一次。
+        List<int> xs = new List<int>{ 1024, 1024, 1024, 1152, 1152, 1280, 1088, 1344, 1216 };
+        List<int> ys = new List<int>{ -512, 6000, 640, 7232, 864, 896, 7232, 3904, 8704 };
+        try {
+            for (int width = 1; width <= 5; width++) {
+                a.Clear(0xff17324d); b.Clear(0xff17324d);
+                a.DrawPolylineFx(xs, ys, 0x99eadc42, width);
+                b.DrawPolylineFx(ys, xs, 0x99eadc42, width);
+                if (a.GetPixel(4, 12) == 0xff17324d) { return false; }
+                for (int y = 0; y < 32; y++) {
+                    for (int x = 0; x < 32; x++) {
+                        if (a.GetPixel(x, y) != b.GetPixel(y, x)) { return false; }
+                    }
+                }
+            }
+            return true;
+        } finally {
+            a.Destroy(); b.Destroy();
+        }
+    }
+
+    // 转置作参考。首列两次折返后从区间内部连到下一列，末列越过裁剪边界。
+    // 两张图交替使用同一覆盖率缓冲，目标行尾留空，检查行距和清零。
+    static bool FoldedColumns() {
+        CpuGuiBackend cpu = new CpuGuiBackend();
+        GuiSurface a = new GuiSurface(1, 13, 31, 0U);
+        a.Stride = 17;
+        a.Pixels = new uint[17 * 31];
+        GuiSurface b = new GuiSurface(2, 31, 13, 0U);
+        a.PushClip(1, 3, 11, 25);
+        b.PushClip(3, 1, 25, 11);
+        int[] path = new int[]{ 3, 20, 3, 5, 3, 25, 3, 25, 3, 12, 4, 22, 4, 6, 4, 15, 10, 18, 10, -2, 10, 34 };
+        int[] transposed = new int[path.Length];
+        for (int i = 0; i < path.Length; i++) { transposed[i] = path[i ^ 1]; }
+        for (int w = 2; w <= 6; w += 2) {
+            cpu.Polyline(a, path, path.Length / 2, 0x99345678U, w, 0);
+            cpu.Polyline(b, transposed, path.Length / 2, 0x99345678U, w, 0);
+            for (int y = 0; y < 31; y++) {
+                for (int x = 0; x < 17; x++) {
+                    uint expected = x < 13 ? b.GetPixel(y, x) : 0U;
+                    if (a.Pixels[y * a.Stride + x] != expected) { return false; }
+                }
+            }
+        }
+        return a.GetPixel(3, 15) != 0U && a.GetPixel(10, 28) == 0U;
+    }
+
+    static void Main() {
+        Console.WriteLine(PartialDefault());
+        // 建 App 会按 Auto 选后端（有 GL 即切到 GPU）：后面的 CPU 项必须显式切回。
+        Canvas.SetBackend(RenderBackend.Cpu());
+        if (!ColumnFills()) { Console.WriteLine("CPU_COLUMN_FILL_FAILED"); }
+        if (!NarrowPolyline()) { Console.WriteLine("CPU_NARROW_POLYLINE_FAILED"); }
+        if (!FoldedColumns()) { Console.WriteLine("CPU_FOLDED_COLUMNS_FAILED"); }
+        if (!SizeQueries()) { Console.WriteLine("SIZE_QUERY_FAILED"); }
+        if (!RecordedImages()) { Console.WriteLine("CPU_RECORDED_IMAGE_FAILED"); }
+#if !WASM32
+        if (!RecordedFileImages(false) || !RecordedFileImages(true)) { Console.WriteLine("CPU_FILE_IMAGES_FAILED"); }
+        if (!(new RenderQueueProbe()).Run()) { Console.WriteLine("CPU_QUEUE_FAILED"); }
+        if (!RedrawCandidates()) { Console.WriteLine("REDRAW_CANDIDATE_FAILED"); }
+        if (!RecordedEffects() || !ConcurrentClips()) { Console.WriteLine("CPU_EFFECTS_FAILED"); }
+#endif
+        if (!Backgrounds()) { Console.WriteLine("CPU_BACKGROUND_FAILED"); }
+        Console.WriteLine(GlyphLru());
+        Console.WriteLine(TextRunKeys());
+        Console.WriteLine(TextCache("CPU"));
+        long cpuBlur = BlendBlur(RenderBackend.Cpu());
+        Console.WriteLine("BLEND_BLUR_CPU hash=" + Convert.ToString(cpuBlur));
+        Console.WriteLine("CPU " + BlurRecomposite());
+        if (!ScaledLifetime()) { Console.WriteLine("CPU_SCALED_LIFETIME_FAILED"); }
+        Console.WriteLine(ScaledImage());
+        long cpuOpaque = RectFrames(false, true);
+        long cpuLayer = RectFrames(true, true);
+        Console.WriteLine("RECTS_CPU opaque=" + Convert.ToString(cpuOpaque) + " layer=" + Convert.ToString(cpuLayer));
+
+        bool gpu = Canvas.SetBackend(RenderBackend.Gpu()) != 0;
+        if (gpu) {
+#if !WASM32 && !ZAN_GUI_CPU_ONLY && !(WINDOWS && ZAN_GUI_D3D12_ONLY)
+            if (!ThreadedCleanup()) { Console.WriteLine("GPU_CLEANUP_CONTEXT_FAILED"); }
+#endif
+            if (!RecordedImages()) { Console.WriteLine("GPU_RECORDED_IMAGE_FAILED"); }
+#if !WASM32
+            if (!RecordedFileImages(true)) { Console.WriteLine("GPU_FILE_IMAGES_FAILED"); }
+            if (!(new RenderQueueProbe()).Run()) { Console.WriteLine("GPU_QUEUE_FAILED"); }
+            if (!RecordedEffects()) { Console.WriteLine("GPU_EFFECTS_FAILED"); }
+#endif
+            if (!Backgrounds()) { Console.WriteLine("GPU_BACKGROUND_FAILED"); }
+            Console.WriteLine(TextCache("GPU"));
+            long gpuBlur1 = BlendBlur(RenderBackend.Gpu());
+            long gpuBlur2 = BlendBlur(RenderBackend.Gpu());
+            Console.WriteLine(gpuBlur1 == gpuBlur2 ? "BLUR_GPU_STABLE" : "BLUR_GPU_UNSTABLE");
+            Console.WriteLine("GPU " + BlurRecomposite());
+            // 不透明目标上 GL 固定管线混合按四舍五入、CPU 按截断（既有差异，不在本用例范围），
+            // 所以这里比 GPU 自身：逐帧局部回读 vs 末帧整幅回读。
+            long gpuOpaquePartial = RectFrames(false, true);
+            long gpuOpaqueFull = RectFrames(false, false);
+            Console.WriteLine(gpuOpaquePartial == gpuOpaqueFull ? "RECTS_GPU_READBACK_MATCH" : "RECTS_GPU_READBACK_DIFF");
+            // 半透明目标走 shader-over（与 CPU 同一整数公式）：与 CPU 逐像素一致，
+            // 网格中互不相交的小块同批绘制、与之相交的条带才分批。
+            Console.WriteLine(RectFrames(true, true) == cpuLayer ? "RECTS_GPU_LAYER_MATCH" : "RECTS_GPU_LAYER_DIFF");
+        } else {
+            Console.WriteLine("TEXT_CACHE_GPU_OK");
+            Console.WriteLine("BLUR_GPU_STABLE");
+            Console.WriteLine("GPU BLUR_RECOMPOSITE_IDEMPOTENT");
+            Console.WriteLine("RECTS_GPU_READBACK_MATCH");
+            Console.WriteLine("RECTS_GPU_LAYER_MATCH");
+        }
+        Canvas.SetBackend(RenderBackend.Cpu());
+        string storage = SurfaceStorage();
+        if (storage != "OK") { Console.WriteLine(storage); }
+        string readback = ClearReadback();
+        if (readback != "OK") { Console.WriteLine(readback); }
+        Console.WriteLine("GL_PROGRAM_CACHE_" + ProgramCache());
+    }
+}

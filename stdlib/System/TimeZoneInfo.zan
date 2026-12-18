@@ -1,0 +1,607 @@
+// TimeZoneInfo.zan -- IANA zoneinfo (RFC 8536), POSIX TZ 规则与跨平台时区转换
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Threading;
+
+namespace System;
+
+// 跨平台时区信息类：支持 IANA TZif (RFC 8536 v1/v2/v3)、POSIX TZ 规则与跨时区转换。
+public class TimeZoneInfo {
+    private string id;
+    private string displayName;
+    private string standardName;
+    private string daylightName;
+    private TimeSpan baseUtcOffset;
+    private bool supportsDaylightSavingTime;
+    private List<long> transitionTimes;
+    private List<int> transitionOffsets;
+    private List<bool> transitionIsDst;
+    private List<string> transitionAbbrevs;
+    private PosixRule posixRule;
+
+    public string Id { get { return this.id; } }
+    public string DisplayName { get { return this.displayName; } }
+    public string StandardName { get { return this.standardName; } }
+    public string DaylightName { get { return this.daylightName; } }
+    public TimeSpan BaseUtcOffset { get { return this.baseUtcOffset; } }
+    public bool SupportsDaylightSavingTime { get { return this.supportsDaylightSavingTime; } }
+
+    private static TimeZoneInfo utc;
+    private static TimeZoneInfo local;
+    private static nint tzLock = Mutex.Create();
+
+    public static TimeZoneInfo Utc {
+        get {
+            if (utc != null) { return utc; }
+            Mutex.Lock(TimeZoneInfo.tzLock);
+            try {
+                if (utc == null) {
+                    utc = CreateCustomTimeZone("UTC", TimeSpan.FromSeconds(0), "Coordinated Universal Time", "UTC");
+                }
+                return utc;
+            } finally {
+                Mutex.Unlock(TimeZoneInfo.tzLock);
+            }
+        }
+    }
+
+    public static TimeZoneInfo Local {
+        get {
+            if (local != null) { return local; }
+            Mutex.Lock(TimeZoneInfo.tzLock);
+            try {
+                if (local == null) {
+                    local = ResolveLocal();
+                }
+                return local;
+            } finally {
+                Mutex.Unlock(TimeZoneInfo.tzLock);
+            }
+        }
+    }
+
+    public TimeZoneInfo() {
+        this.id = "UTC";
+        this.displayName = "UTC";
+        this.standardName = "UTC";
+        this.daylightName = "UTC";
+        this.baseUtcOffset = TimeSpan.FromSeconds(0);
+        this.supportsDaylightSavingTime = false;
+        this.transitionTimes = new List<long>();
+        this.transitionOffsets = new List<int>();
+        this.transitionIsDst = new List<bool>();
+        this.transitionAbbrevs = new List<string>();
+        this.posixRule = null;
+    }
+
+    public static TimeZoneInfo CreateCustomTimeZone(string id, TimeSpan baseUtcOffset, string displayName, string standardDisplayName) {
+        return CreateCustomTimeZone(id, baseUtcOffset, displayName, standardDisplayName, standardDisplayName, TimeSpan.FromSeconds(0));
+    }
+
+    public static TimeZoneInfo CreateCustomTimeZone(string id, TimeSpan baseUtcOffset, string displayName, string standardDisplayName, string daylightDisplayName, TimeSpan daylightDelta) {
+        TimeZoneInfo tzi = new TimeZoneInfo();
+        tzi.id = id;
+        tzi.displayName = displayName;
+        tzi.standardName = standardDisplayName;
+        tzi.daylightName = daylightDisplayName;
+        tzi.baseUtcOffset = baseUtcOffset;
+        tzi.supportsDaylightSavingTime = daylightDelta.TotalSeconds() != 0;
+        return tzi;
+    }
+
+    public static TimeZoneInfo FromPosixString(string id, string posixTz) {
+        PosixRule rule = PosixRule.Parse(posixTz);
+        if (rule == null) { return null; }
+        TimeZoneInfo tzi = new TimeZoneInfo();
+        tzi.id = id;
+        tzi.displayName = id;
+        tzi.standardName = rule.stdName;
+        tzi.daylightName = rule.dstName;
+        tzi.baseUtcOffset = TimeSpan.FromSeconds(rule.stdOffsetSec);
+        tzi.supportsDaylightSavingTime = rule.hasDst;
+        tzi.posixRule = rule;
+        return tzi;
+    }
+
+    private static int ReadInt32BE(byte[] data, int offset) {
+        return BinaryPrimitives.ReadInt32BigEndian(data.AsSpan(offset, 4));
+    }
+
+    private static long ReadInt64BE(byte[] data, int offset) {
+        return BinaryPrimitives.ReadInt64BigEndian(data.AsSpan(offset, 8));
+    }
+
+    private static bool HasTzifMagic(byte[] data, int off) {
+        return data[off] == (byte)84 && data[off + 1] == (byte)90
+            && data[off + 2] == (byte)105 && data[off + 3] == (byte)102;
+    }
+
+    // 校验 TZif 头部计数合法性并返回主体字节长度（溢出或非法返回 -1）。
+    private static long TzifBodySize(int timecnt, int typecnt, int charcnt, int leapcnt, int ttisstdcnt, int ttisutccnt, bool use64) {
+        if (timecnt < 0 || timecnt > 65536) { return -1L; }
+        if (typecnt < 1 || typecnt > 256) { return -1L; }
+        if (charcnt < 0 || charcnt > 65536) { return -1L; }
+        if (leapcnt < 0 || leapcnt > 4096) { return -1L; }
+        if (ttisstdcnt < 0 || ttisstdcnt > 256) { return -1L; }
+        if (ttisutccnt < 0 || ttisutccnt > 256) { return -1L; }
+        long timeEntry = use64 ? 8L : 4L;
+        long leapEntry = use64 ? 12L : 8L;
+        return (long)timecnt * (timeEntry + 1L)
+            + (long)typecnt * 6L
+            + (long)charcnt
+            + (long)leapcnt * leapEntry
+            + (long)ttisstdcnt
+            + (long)ttisutccnt;
+    }
+
+    // 从 RFC 8536 TZif 二进制字节流解析时区信息（支持 v1/v2/v3，优先提取 64 位时间戳与 POSIX 规则）。
+    public static TimeZoneInfo FromTzData(string id, byte[] data) {
+        if (data == null || data.Length < 44 || !HasTzifMagic(data, 0)) { return null; }
+        byte ver = data[4];
+        int ttisutccnt = ReadInt32BE(data, 20);
+        int ttisstdcnt = ReadInt32BE(data, 24);
+        int leapcnt    = ReadInt32BE(data, 28);
+        int timecnt    = ReadInt32BE(data, 32);
+        int typecnt    = ReadInt32BE(data, 36);
+        int charcnt    = ReadInt32BE(data, 40);
+
+        long v1DataSize = TzifBodySize(timecnt, typecnt, charcnt, leapcnt, ttisstdcnt, ttisutccnt, false);
+        if (v1DataSize < 0L || 44L + v1DataSize > (long)data.Length) { return null; }
+
+        bool hasV2 = (ver == (byte)50 || ver == (byte)51 || ver == (byte)52) && ((long)data.Length >= 44L + v1DataSize + 44L);
+
+        int hdr = 0;
+        int p = 44;
+        bool use64 = false;
+
+        if (hasV2) {
+            hdr = 44 + (int)v1DataSize;
+            if (HasTzifMagic(data, hdr)) {
+                int v2Utc  = ReadInt32BE(data, hdr + 20);
+                int v2Std  = ReadInt32BE(data, hdr + 24);
+                int v2Leap = ReadInt32BE(data, hdr + 28);
+                int v2Time = ReadInt32BE(data, hdr + 32);
+                int v2Type = ReadInt32BE(data, hdr + 36);
+                int v2Char = ReadInt32BE(data, hdr + 40);
+                long v2DataSize = TzifBodySize(v2Time, v2Type, v2Char, v2Leap, v2Std, v2Utc, true);
+                if (v2DataSize < 0L || (long)hdr + 44L + v2DataSize > (long)data.Length) { return null; }
+                ttisutccnt = v2Utc;
+                ttisstdcnt = v2Std;
+                leapcnt    = v2Leap;
+                timecnt    = v2Time;
+                typecnt    = v2Type;
+                charcnt    = v2Char;
+                p = hdr + 44;
+                use64 = true;
+            }
+        }
+
+        List<long> times = new List<long>();
+        for (int i = 0; i < timecnt; i++) {
+            if (use64) {
+                times.Add(ReadInt64BE(data, p));
+                p += 8;
+            } else {
+                times.Add((long)ReadInt32BE(data, p));
+                p += 4;
+            }
+        }
+
+        List<int> typeIndices = new List<int>();
+        for (int i = 0; i < timecnt; i++) {
+            int ti = (int)data[p] & 0xFF;
+            if (ti >= typecnt) { return null; }
+            typeIndices.Add(ti);
+            p += 1;
+        }
+
+        List<int> utoffs = new List<int>();
+        List<bool> isdsts = new List<bool>();
+        List<int> desigidxs = new List<int>();
+        for (int i = 0; i < typecnt; i++) {
+            int utoff = ReadInt32BE(data, p); p += 4;
+            bool isdst = data[p] != 0; p += 1;
+            int desig = (int)data[p] & 0xFF; p += 1;
+            utoffs.Add(utoff);
+            isdsts.Add(isdst);
+            desigidxs.Add(desig);
+        }
+
+        int charStart = p;
+        p += charcnt;
+        p += (use64 ? (leapcnt * 12) : (leapcnt * 8)) + ttisstdcnt + ttisutccnt;
+
+        List<string> abbrevs = new List<string>();
+        for (int i = 0; i < typecnt; i++) {
+            int dIdx = desigidxs[i];
+            if (dIdx >= charcnt) {
+                abbrevs.Add("");
+                continue;
+            }
+            int s = charStart + dIdx;
+            int e = s;
+            while (e < charStart + charcnt && data[e] != 0) {
+                e++;
+            }
+            abbrevs.Add(Encoding.GetString(data, s, e - s));
+        }
+
+        PosixRule posix = null;
+        if (use64 && p < data.Length) {
+            int ruleStart = p;
+            int ruleEnd = data.Length;
+            while (ruleStart < ruleEnd && (data[ruleStart] == 10 || data[ruleStart] == 13 || data[ruleStart] == 32)) {
+                ruleStart++;
+            }
+            while (ruleEnd > ruleStart && (data[ruleEnd - 1] == 10 || data[ruleEnd - 1] == 13 || data[ruleEnd - 1] == 32)) {
+                ruleEnd--;
+            }
+            if (ruleEnd > ruleStart) {
+                string posixStr = Encoding.GetString(data, ruleStart, ruleEnd - ruleStart);
+                posix = PosixRule.Parse(posixStr);
+            }
+        }
+
+        List<int> transOffsets = new List<int>();
+        List<bool> transIsDst = new List<bool>();
+        List<string> transAbbrevs = new List<string>();
+        bool anyDst = false;
+        for (int i = 0; i < timecnt; i++) {
+            int tIdx = typeIndices[i];
+            if (tIdx >= 0 && tIdx < utoffs.Count) {
+                transOffsets.Add(utoffs[tIdx]);
+                bool d = isdsts[tIdx];
+                transIsDst.Add(d);
+                if (d) { anyDst = true; }
+                transAbbrevs.Add(abbrevs[tIdx]);
+            } else {
+                transOffsets.Add(0);
+                transIsDst.Add(false);
+                transAbbrevs.Add("");
+            }
+        }
+
+        int baseOffset = 0;
+        string stdName = id;
+        string dstName = id;
+        if (typecnt > 0) {
+            int stdIdx = -1;
+            for (int i = 0; i < typecnt; i++) {
+                if (!isdsts[i]) { stdIdx = i; break; }
+            }
+            if (stdIdx < 0) { stdIdx = 0; }
+            baseOffset = utoffs[stdIdx];
+            stdName = abbrevs[stdIdx];
+            for (int i = 0; i < typecnt; i++) {
+                if (isdsts[i]) { dstName = abbrevs[i]; break; }
+            }
+        }
+        if (posix != null) {
+            if (posix.hasDst) { anyDst = true; }
+            if (posix.stdName != null && posix.stdName.Length > 0) { stdName = posix.stdName; }
+            if (posix.dstName != null && posix.dstName.Length > 0) { dstName = posix.dstName; }
+        }
+
+        TimeZoneInfo tzi = new TimeZoneInfo();
+        tzi.id = id;
+        tzi.displayName = id;
+        tzi.standardName = stdName;
+        tzi.daylightName = dstName;
+        tzi.baseUtcOffset = TimeSpan.FromSeconds(baseOffset);
+        tzi.supportsDaylightSavingTime = anyDst;
+        tzi.transitionTimes = times;
+        tzi.transitionOffsets = transOffsets;
+        tzi.transitionIsDst = transIsDst;
+        tzi.transitionAbbrevs = transAbbrevs;
+        tzi.posixRule = posix;
+        return tzi;
+    }
+
+    // 返回 >=0 为命中的转换表下标，-1 表示无表或超出表尾走 posixRule，-2 表示早于首条转换记录。
+    private int TransitionIndex(long unixSeconds) {
+        if (this.transitionTimes == null || this.transitionTimes.Count == 0) { return -1; }
+        if (unixSeconds < this.transitionTimes[0]) { return -2; }
+        int lo = 0;
+        int hi = this.transitionTimes.Count - 1;
+        while (lo <= hi) {
+            int mid = (lo + hi) / 2;
+            if (this.transitionTimes[mid] <= unixSeconds) {
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        int idx = lo - 1;
+        if (idx == this.transitionTimes.Count - 1 && this.posixRule != null) { return -1; }
+        return idx;
+    }
+
+    public TimeSpan GetUtcOffset(long unixSeconds) {
+        int idx = TransitionIndex(unixSeconds);
+        if (idx == -2) {
+            for (int i = 0; i < this.transitionOffsets.Count; i++) {
+                if (!this.transitionIsDst[i]) {
+                    return TimeSpan.FromSeconds(this.transitionOffsets[i]);
+                }
+            }
+            return TimeSpan.FromSeconds(this.transitionOffsets[0]);
+        }
+        if (idx >= 0 && idx < this.transitionOffsets.Count) {
+            return TimeSpan.FromSeconds(this.transitionOffsets[idx]);
+        }
+        if (this.posixRule != null) {
+            return TimeSpan.FromSeconds(this.posixRule.GetUtcOffsetSeconds(unixSeconds));
+        }
+        return this.baseUtcOffset;
+    }
+
+    public TimeSpan GetUtcOffset(DateTime dateTime) {
+        return GetUtcOffset(dateTime.ToUnixSeconds());
+    }
+
+    public bool IsDaylightSavingTime(long unixSeconds) {
+        int idx = TransitionIndex(unixSeconds);
+        if (idx == -2) { return false; }
+        if (idx >= 0 && idx < this.transitionIsDst.Count) {
+            return this.transitionIsDst[idx];
+        }
+        if (this.posixRule != null) {
+            return this.posixRule.IsDaylightSavingTime(unixSeconds);
+        }
+        return false;
+    }
+
+    public bool IsDaylightSavingTime(DateTime dateTime) {
+        return IsDaylightSavingTime(dateTime.ToUnixSeconds());
+    }
+
+    public static DateTime ConvertTimeFromUtc(DateTime dateTime, TimeZoneInfo destinationTimeZone) {
+        if (destinationTimeZone == null) { return dateTime; }
+        long utcSec = dateTime.ToUnixSeconds();
+        TimeSpan offset = destinationTimeZone.GetUtcOffset(utcSec);
+        long destSec = utcSec + offset.TotalSeconds();
+        return DateTime.FromUnixMilliseconds(destSec * 1000 + (long)dateTime.Millisecond());
+    }
+
+    public static DateTime ConvertTimeToUtc(DateTime dateTime) {
+        return ConvertTimeToUtc(dateTime, TimeZoneInfo.Local);
+    }
+
+    public static DateTime ConvertTimeToUtc(DateTime dateTime, TimeZoneInfo sourceTimeZone) {
+        if (sourceTimeZone == null) { return dateTime; }
+        long localSec = dateTime.ToUnixSeconds();
+        TimeSpan baseOff = sourceTimeZone.BaseUtcOffset;
+        long approxUtc = localSec - baseOff.TotalSeconds();
+        TimeSpan exactOff = sourceTimeZone.GetUtcOffset(approxUtc);
+        long utcSec = localSec - exactOff.TotalSeconds();
+        return DateTime.FromUnixMilliseconds(utcSec * 1000 + (long)dateTime.Millisecond());
+    }
+
+    public static DateTime ConvertTime(DateTime dateTime, TimeZoneInfo destinationTimeZone) {
+        return ConvertTime(dateTime, TimeZoneInfo.Local, destinationTimeZone);
+    }
+
+    public static DateTime ConvertTime(DateTime dateTime, TimeZoneInfo sourceTimeZone, TimeZoneInfo destinationTimeZone) {
+        DateTime utc = ConvertTimeToUtc(dateTime, sourceTimeZone);
+        return ConvertTimeFromUtc(utc, destinationTimeZone);
+    }
+
+    private static string GetBuiltinPosixRule(string id) {
+        if (id == null) { return null; }
+        if (id == "UTC" || id == "Etc/UTC" || id == "GMT" || id == "Etc/GMT") {
+            return "UTC0";
+        }
+        if (id == "Asia/Shanghai" || id == "Asia/Chongqing" || id == "Asia/Hong_Kong" || id == "Asia/Taipei" || id == "PRC") {
+            return "CST-8";
+        }
+        if (id == "Asia/Tokyo" || id == "Japan") {
+            return "JST-9";
+        }
+        if (id == "Asia/Seoul" || id == "ROK") {
+            return "KST-9";
+        }
+        if (id == "Asia/Singapore") {
+            return "SGT-8";
+        }
+        if (id == "Asia/Kolkata" || id == "Asia/Calcutta") {
+            return "IST-5:30";
+        }
+        if (id == "Asia/Bangkok" || id == "Asia/Jakarta") {
+            return "ICT-7";
+        }
+        if (id == "Asia/Dubai") {
+            return "GST-4";
+        }
+        if (id == "Europe/London" || id == "GB" || id == "Europe/Belfast") {
+            return "GMT0BST,M3.5.0/1,M10.5.0/2";
+        }
+        if (id == "Europe/Paris" || id == "Europe/Berlin" || id == "Europe/Rome" || id == "Europe/Madrid" ||
+            id == "Europe/Amsterdam" || id == "Europe/Brussels" || id == "Europe/Vienna" || id == "Europe/Stockholm" || id == "CET") {
+            return "CET-1CEST,M3.5.0/2,M10.5.0/3";
+        }
+        if (id == "Europe/Athens" || id == "Europe/Helsinki" || id == "Europe/Kyiv" || id == "Europe/Bucharest" || id == "EET") {
+            return "EET-2EEST,M3.5.0/3,M10.5.0/4";
+        }
+        if (id == "Europe/Moscow") {
+            return "MSK-3";
+        }
+        if (id == "America/New_York" || id == "US/Eastern" || id == "EST5EDT") {
+            return "EST5EDT,M3.2.0,M11.1.0";
+        }
+        if (id == "America/Chicago" || id == "US/Central" || id == "CST6CDT") {
+            return "CST6CDT,M3.2.0,M11.1.0";
+        }
+        if (id == "America/Denver" || id == "US/Mountain" || id == "MST7MDT") {
+            return "MST7MDT,M3.2.0,M11.1.0";
+        }
+        if (id == "America/Los_Angeles" || id == "US/Pacific" || id == "PST8PDT") {
+            return "PST8PDT,M3.2.0,M11.1.0";
+        }
+        if (id == "America/Anchorage" || id == "US/Alaska") {
+            return "AKST9AKDT,M3.2.0,M11.1.0";
+        }
+        if (id == "America/Honolulu" || id == "US/Hawaii") {
+            return "HST10";
+        }
+        if (id == "America/Sao_Paulo") {
+            return "BRT3";
+        }
+        if (id == "America/Argentina/Buenos_Aires") {
+            return "ART3";
+        }
+        if (id == "Australia/Sydney" || id == "Australia/Melbourne") {
+            return "AEST-10AEDT,M10.1.0,M4.1.0/3";
+        }
+        if (id == "Australia/Brisbane") {
+            return "AEST-10";
+        }
+        if (id == "Australia/Perth") {
+            return "AWST-8";
+        }
+        if (id == "Pacific/Auckland") {
+            return "NZST-12NZDT,M9.5.0,M4.1.0/3";
+        }
+
+        if (id.StartsWith("UTC+") || id.StartsWith("GMT+") || id.StartsWith("+")) {
+            string numStr = id.Substring(id.IndexOf('+') + 1);
+            return "UTC-" + numStr;
+        }
+        if (id.StartsWith("UTC-") || id.StartsWith("GMT-") || id.StartsWith("-")) {
+            string numStr = id.Substring(id.IndexOf('-') + 1);
+            return "UTC+" + numStr;
+        }
+        return null;
+    }
+
+    private static Dictionary<string, TimeZoneInfo> s_tzCache = new Dictionary<string, TimeZoneInfo>();
+
+    // 校验用于文件系统查找的 IANA 时区 ID，杜绝目录遍历（".."、绝对路径、"\\"、控制字符与非法字符）。
+    private static bool IsSafeTzFileId(string id) {
+        if (id == null || id.Length == 0 || id.Length > 128) { return false; }
+        int len = id.Length;
+        if ((id[0] & 255) == 47 || (id[len - 1] & 255) == 47) { return false; }
+        int segStart = 0;
+        for (int i = 0; i <= len; i = i + 1) {
+            int c = (i < len) ? (id[i] & 255) : 47;
+            if (c == 47) { // '/'
+                int segLen = i - segStart;
+                if (segLen == 0) { return false; }
+                if (segLen == 1 && (id[segStart] & 255) == 46) { return false; }
+                if (segLen == 2 && (id[segStart] & 255) == 46 && (id[segStart + 1] & 255) == 46) { return false; }
+                segStart = i + 1;
+            } else {
+                bool ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+                    || (c >= 48 && c <= 57) || c == 95 || c == 45 || c == 43 || c == 46;
+                if (!ok) { return false; }
+            }
+        }
+        return true;
+    }
+
+    public static bool TryFindSystemTimeZoneById(string id, out TimeZoneInfo result) {
+        result = null;
+        if (id == null || id.Length == 0) { return false; }
+        if (id == "UTC" || id == "Etc/UTC") {
+            result = TimeZoneInfo.Utc;
+            return true;
+        }
+
+        lock (TimeZoneInfo.s_tzCache) {
+            TimeZoneInfo cached = null;
+            if (TimeZoneInfo.s_tzCache.TryGetValue(id, out cached)) {
+                result = cached;
+                return true;
+            }
+        }
+
+        if (IsSafeTzFileId(id)) {
+            List<string> zoneRoots = new List<string>();
+            string tzDir = Environment.GetEnvironmentVariable("TZDIR");
+            if (tzDir != null && tzDir.Length > 0) {
+                zoneRoots.Add(tzDir);
+            }
+            zoneRoots.Add("/usr/share/zoneinfo");
+            zoneRoots.Add("/usr/lib/zoneinfo");
+            zoneRoots.Add("/etc/zoneinfo");
+            zoneRoots.Add("/var/db/timezone/zoneinfo");
+            zoneRoots.Add("C:/Program Files/Git/usr/share/zoneinfo");
+
+            for (int i = 0; i < zoneRoots.Count; i++) {
+                string root = zoneRoots[i];
+                string path = root + "/" + id;
+                if (File.Exists(path)) {
+                    byte[] data = File.ReadAllBytes(path);
+                    if (data != null && data.Length >= 44) {
+                        TimeZoneInfo tzi = FromTzData(id, data);
+                        if (tzi != null) {
+                            lock (TimeZoneInfo.s_tzCache) {
+                                if (TimeZoneInfo.s_tzCache.Count < 512) {
+                                    TimeZoneInfo.s_tzCache[id] = tzi;
+                                }
+                            }
+                            result = tzi;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        string fallbackPosix = GetBuiltinPosixRule(id);
+        if (fallbackPosix != null) {
+            TimeZoneInfo tzi = FromPosixString(id, fallbackPosix);
+            if (tzi != null) {
+                lock (TimeZoneInfo.s_tzCache) {
+                    if (TimeZoneInfo.s_tzCache.Count < 512) {
+                        TimeZoneInfo.s_tzCache[id] = tzi;
+                    }
+                }
+                result = tzi;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static TimeZoneInfo FindSystemTimeZoneById(string id) {
+        TimeZoneInfo result;
+        if (TryFindSystemTimeZoneById(id, out result)) {
+            return result;
+        }
+        throw new Exception("Time zone not found: " + id);
+    }
+
+    private static TimeZoneInfo ResolveLocal() {
+        string tz = Environment.GetEnvironmentVariable("TZ");
+        if (tz != null && tz.Length > 0) {
+            if (tz.StartsWith(":")) {
+                tz = tz.Substring(1);
+            }
+            TimeZoneInfo fromId;
+            if (TryFindSystemTimeZoneById(tz, out fromId)) {
+                return fromId;
+            }
+            TimeZoneInfo fromPosix = FromPosixString("Local", tz);
+            if (fromPosix != null) {
+                return fromPosix;
+            }
+        }
+
+        if (File.Exists("/etc/localtime")) {
+            byte[] data = File.ReadAllBytes("/etc/localtime");
+            if (data != null && data.Length >= 44) {
+                TimeZoneInfo tzi = FromTzData("Local", data);
+                if (tzi != null) {
+                    return tzi;
+                }
+            }
+        }
+
+        int offsetMinutes = DateTime.LocalOffsetMinutes();
+        return CreateCustomTimeZone("Local", TimeSpan.FromMinutes(offsetMinutes), "Local Time", "Local Time");
+    }
+}

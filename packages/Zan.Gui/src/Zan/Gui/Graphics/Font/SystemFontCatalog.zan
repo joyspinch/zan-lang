@@ -1,0 +1,347 @@
+// SystemFontCatalog.zan: Pure-Zan system font discovery (replaces fontconfig / DirectWrite /
+// CoreText enumeration) — per-platform font directories, primary + fallback candidate lists,
+// lazily probed face catalog (name / weight / italic / cmap coverage) and family matching.
+//
+// 目录扫描与字面探针都只在第一次需要时进行（缺字走到链尾、或按字族名选字体时），结果缓存。
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+
+using Zan.Gui.Engine.Font;
+
+namespace Zan.Gui.Graphics.Font;
+
+public static class SystemFontCatalog {
+    private const int MaxFiles = 6000;
+    private const int MaxDepth = 6;
+
+    private static List<FallbackFace> catalog = null;
+    private static List<string> extraDirs = new List<string>();
+
+    // 宿主追加的字体目录（如 wasm 的 /fonts 预载目录、应用私有字体），参与发现与字族匹配。
+    public static void AddFontDirectory(string dir) {
+        if (dir == null || dir.Length == 0) { return; }
+        for (int i = 0; i < SystemFontCatalog.extraDirs.Count; i = i + 1) {
+            if (SystemFontCatalog.extraDirs[i] == dir) { return; }
+        }
+        SystemFontCatalog.extraDirs.Add(dir);
+        SystemFontCatalog.catalog = null;
+    }
+
+    private static string HomeDir() {
+        string h = Environment.GetEnvironmentVariable("HOME");
+        if (h == null || h.Length == 0) { h = Environment.GetEnvironmentVariable("USERPROFILE"); }
+        return h != null ? h : "";
+    }
+
+    public static List<string> FontDirectories() {
+        List<string> dirs = new List<string>();
+#if WASM32
+        dirs.Add("/fonts");
+#elif WINDOWS
+        string win = Environment.GetEnvironmentVariable("WINDIR");
+        if (win == null || win.Length == 0) { win = "C:\\Windows"; }
+        dirs.Add(win + "\\Fonts");
+        string local = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        if (local != null && local.Length > 0) { dirs.Add(local + "\\Microsoft\\Windows\\Fonts"); }
+#elif MACOS
+        dirs.Add("/System/Library/Fonts");
+        dirs.Add("/Library/Fonts");
+        string home = SystemFontCatalog.HomeDir();
+        if (home.Length > 0) { dirs.Add(home + "/Library/Fonts"); }
+#elif IOS
+        dirs.Add("/System/Library/Fonts");
+#elif ANDROID
+        dirs.Add("/system/fonts");
+        dirs.Add("/product/fonts");
+#elif OHOS
+        dirs.Add("/system/fonts");
+#elif LINUX
+        dirs.Add("/usr/share/fonts");
+        dirs.Add("/usr/local/share/fonts");
+        string home = SystemFontCatalog.HomeDir();
+        if (home.Length > 0) {
+            dirs.Add(home + "/.local/share/fonts");
+            dirs.Add(home + "/.fonts");
+        }
+#endif
+        for (int i = 0; i < SystemFontCatalog.extraDirs.Count; i = i + 1) {
+            dirs.Add(SystemFontCatalog.extraDirs[i]);
+        }
+        return dirs;
+    }
+
+    // 主字体候选（按优先级取第一个存在且有轮廓的）。拉丁界面字体在前，CJK/emoji 走回退链。
+    public static string[] PrimaryCandidates() {
+        List<string> c = new List<string>();
+#if WASM32
+        SystemFontCatalog.AddDirFonts(c, "/fonts", "ui.");
+        SystemFontCatalog.AddDirFonts(c, "/fonts", "");
+#elif WINDOWS
+        c.Add("C:\\Windows\\Fonts\\msyh.ttc");
+        c.Add("C:\\Windows\\Fonts\\segoeui.ttf");
+        c.Add("C:\\Windows\\Fonts\\arial.ttf");
+        c.Add("C:\\Windows\\Fonts\\tahoma.ttf");
+#elif MACOS
+        c.Add("/System/Library/Fonts/SFNS.ttf");
+        c.Add("/System/Library/Fonts/HelveticaNeue.ttc");
+        c.Add("/System/Library/Fonts/Helvetica.ttc");
+        c.Add("/System/Library/Fonts/Supplemental/Arial.ttf");
+#elif IOS
+        c.Add("/System/Library/Fonts/Core/SFUI.ttf");
+        c.Add("/System/Library/Fonts/Core/HelveticaNeue.ttc");
+        c.Add("/System/Library/Fonts/LanguageSupport/PingFang.ttc");
+#elif ANDROID
+        c.Add("/system/fonts/Roboto-Regular.ttf");
+        c.Add("/system/fonts/DroidSans.ttf");
+        c.Add("/system/fonts/NotoSansCJK-Regular.ttc");
+#elif OHOS
+        c.Add("/system/fonts/HarmonyOS_Sans_SC_Regular.ttf");
+        c.Add("/system/fonts/HarmonyOS_Sans_Regular.ttf");
+        c.Add("/system/fonts/NotoSansCJK-Regular.ttc");
+        c.Add("/system/fonts/Roboto-Regular.ttf");
+#elif LINUX
+        c.Add("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
+        c.Add("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf");
+        c.Add("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf");
+        c.Add("/usr/share/fonts/TTF/DejaVuSans.ttf");
+        c.Add("/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf");
+        c.Add("/usr/share/fonts/noto/NotoSans-Regular.ttf");
+        c.Add("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc");
+#endif
+        return c.ToArray();
+    }
+
+    // 回退链显式候选（FallbackFace.FromSpec 语法；"@asset:" = macOS 可下载字体资产目录里的文件）。
+    public static string[] FallbackSpecs() {
+        List<string> c = new List<string>();
+#if WASM32
+        SystemFontCatalog.AddDirFonts(c, "/fonts", "");
+#elif WINDOWS
+        string fonts = "C:\\Windows\\Fonts\\";
+        string win = Environment.GetEnvironmentVariable("WINDIR");
+        if (win != null && win.Length > 0) { fonts = win + "\\Fonts\\"; }
+        c.Add(fonts + "segoeui.ttf");
+        c.Add(fonts + "msyh.ttc");
+        c.Add(fonts + "seguiemj.ttf");
+        c.Add(fonts + "seguisym.ttf");
+        c.Add(fonts + "simsun.ttc");
+        c.Add(fonts + "YuGothM.ttc");
+        c.Add(fonts + "meiryo.ttc");
+        c.Add(fonts + "malgun.ttf");
+        c.Add(fonts + "Nirmala.ttf");
+        c.Add(fonts + "seguihis.ttf");
+#elif MACOS
+        c.Add("/System/Library/Fonts/PingFang.ttc|PingFang SC");
+        c.Add("@asset:PingFang.ttc|PingFang SC");
+        c.Add("/System/Library/Fonts/Hiragino Sans GB.ttc|Hiragino Sans GB");
+        c.Add("/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc#0");
+        c.Add("/System/Library/Fonts/STHeiti Light.ttc");
+        c.Add("/System/Library/Fonts/AppleSDGothicNeo.ttc#0");
+        c.Add("/System/Library/Fonts/Apple Color Emoji.ttc#0");
+        c.Add("/System/Library/Fonts/Apple Symbols.ttf");
+        c.Add("/System/Library/Fonts/Supplemental/Arial Unicode.ttf");
+#elif IOS
+        c.Add("/System/Library/Fonts/LanguageSupport/PingFang.ttc|PingFang SC");
+        c.Add("/System/Library/Fonts/Core/PingFang.ttc|PingFang SC");
+        c.Add("/System/Library/Fonts/Core/AppleColorEmoji.ttc#0");
+        c.Add("/System/Library/Fonts/Core/AppleColorEmoji@2x.ttc#0");
+        c.Add("/System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc#0");
+#elif ANDROID
+        c.Add("/system/fonts/NotoSansCJK-Regular.ttc|Noto Sans CJK SC");
+        c.Add("/system/fonts/NotoColorEmoji.ttf");
+        c.Add("/system/fonts/NotoColorEmojiFlags.ttf");
+        c.Add("/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf");
+        c.Add("/system/fonts/NotoSansSymbols-Regular-Subsetted2.ttf");
+        c.Add("/system/fonts/DroidSansFallback.ttf");
+#elif OHOS
+        c.Add("/system/fonts/HarmonyOS_Sans_SC_Regular.ttf");
+        c.Add("/system/fonts/HarmonyOS_Sans_TC_Regular.ttf");
+        c.Add("/system/fonts/NotoSansCJK-Regular.ttc|Noto Sans CJK SC");
+        c.Add("/system/fonts/HMOSColorEmojiCompat.ttf");
+        c.Add("/system/fonts/HMOSColorEmojiFlags.ttf");
+        c.Add("/system/fonts/NotoColorEmoji.ttf");
+        c.Add("/system/fonts/HarmonyOS_Sans_Naskh_Arabic_UI.ttf");
+#elif LINUX
+        c.Add("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc|Noto Sans CJK SC");
+        c.Add("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc|Noto Sans CJK SC");
+        c.Add("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc|Noto Sans CJK SC");
+        c.Add("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc#0");
+        c.Add("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf");
+        c.Add("/usr/share/fonts/noto/NotoColorEmoji.ttf");
+        c.Add("/usr/share/fonts/google-noto-emoji/NotoColorEmoji.ttf");
+        c.Add("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
+#endif
+        return c.ToArray();
+    }
+
+    private static bool IsFontFileName(string name) {
+        string n = name.ToLower();
+        return n.EndsWith(".ttf") || n.EndsWith(".otf") || n.EndsWith(".ttc") || n.EndsWith(".otc");
+    }
+
+    private static string BaseName(string path) {
+        int a = path.LastIndexOf("/");
+        int b = path.LastIndexOf("\\");
+        int at = a > b ? a : b;
+        return at >= 0 ? path.Substring(at + 1) : path;
+    }
+
+    private static void AddDirFonts(List<string> outp, string dir, string prefix) {
+        if (!Directory.Exists(dir)) { return; }
+        List<string> files = Directory.GetFiles(dir);
+        for (int i = 0; i < files.Count; i = i + 1) {
+            string name = SystemFontCatalog.BaseName(files[i]);
+            if (!SystemFontCatalog.IsFontFileName(name)) { continue; }
+            if (prefix.Length > 0 && !name.ToLower().StartsWith(prefix)) { continue; }
+            bool dup = false;
+            for (int k = 0; k < outp.Count; k = k + 1) {
+                if (outp[k] == files[i]) { dup = true; break; }
+            }
+            if (!dup) { outp.Add(files[i]); }
+        }
+    }
+
+    private static void CollectFiles(List<string> outp, string dir, int depth) {
+        if (depth > SystemFontCatalog.MaxDepth || outp.Count >= SystemFontCatalog.MaxFiles) { return; }
+        if (!Directory.Exists(dir)) { return; }
+        List<string> files = Directory.GetFiles(dir);
+        for (int i = 0; i < files.Count && outp.Count < SystemFontCatalog.MaxFiles; i = i + 1) {
+            if (SystemFontCatalog.IsFontFileName(SystemFontCatalog.BaseName(files[i]))) { outp.Add(files[i]); }
+        }
+        List<string> subs = Directory.GetDirectoryPaths(dir);
+        for (int i = 0; i < subs.Count; i = i + 1) {
+            SystemFontCatalog.CollectFiles(outp, subs[i], depth + 1);
+        }
+    }
+
+    // macOS 可下载字体（PingFang 等）在 /System/Library/AssetsV2/com_apple_MobileAsset_Font*/<hash>.asset/AssetData/ 下。
+    public static string ResolveAssetFont(string fileName) {
+#if MACOS
+        string root = "/System/Library/AssetsV2";
+        if (!Directory.Exists(root)) { return ""; }
+        List<string> kinds = Directory.GetDirectoryPaths(root);
+        for (int i = 0; i < kinds.Count; i = i + 1) {
+            if (!SystemFontCatalog.BaseName(kinds[i]).StartsWith("com_apple_MobileAsset_Font")) { continue; }
+            List<string> assets = Directory.GetDirectoryPaths(kinds[i]);
+            for (int k = 0; k < assets.Count; k = k + 1) {
+                string p = assets[k] + "/AssetData/" + fileName;
+                if (File.Exists(p)) { return p; }
+            }
+        }
+#endif
+        return "";
+    }
+
+    // LastResort 把所有码点映射到占位符字形，不能当回退。
+    public static bool IsExcludedFamily(string family) {
+        if (family == null) { return false; }
+        string f = family.ToLower();
+        return f.StartsWith("lastresort") || f.StartsWith("last resort");
+    }
+
+    // 系统字体目录里的全部字面（未探针，惰性枚举一次）。
+    public static List<FallbackFace> DiscoveredFaces() {
+        if (SystemFontCatalog.catalog != null) { return SystemFontCatalog.catalog; }
+        List<FallbackFace> faces = new List<FallbackFace>();
+        List<string> dirs = SystemFontCatalog.FontDirectories();
+        List<string> files = new List<string>();
+        for (int i = 0; i < dirs.Count; i = i + 1) {
+            SystemFontCatalog.CollectFiles(files, dirs[i], 0);
+        }
+#if MACOS
+        string pingFang = SystemFontCatalog.ResolveAssetFont("PingFang.ttc");
+        if (pingFang.Length > 0) { files.Add(pingFang); }
+#endif
+        for (int i = 0; i < files.Count; i = i + 1) {
+            int n = FontFileReader.FaceCount(files[i]);
+            if (n > 64) { n = 64; }
+            for (int k = 0; k < n; k = k + 1) {
+                faces.Add(new FallbackFace(files[i], k, "", true));
+            }
+        }
+        SystemFontCatalog.catalog = faces;
+        return faces;
+    }
+
+    private static TrueTypeFont EnsureProbe(FallbackFace face) {
+        if (face.State == FallbackFace.StateFailed) { return null; }
+        if (face.Font != null) { return face.Font; }
+        if (face.Probe == null) {
+            face.Probe = TrueTypeFont.LoadProbe(face.Path, face.FaceIndex);
+            if (face.Probe == null) {
+                face.State = FallbackFace.StateFailed;
+                return null;
+            }
+            face.State = FallbackFace.StateProbed;
+        }
+        return face.Probe;
+    }
+
+    private static bool NameEquals(string a, string b) {
+        if (a == null || b == null || a.Length == 0) { return false; }
+        return a.ToLower() == b.ToLower();
+    }
+
+    private static bool MatchesFamily(TrueTypeFont f, string family) {
+        return SystemFontCatalog.NameEquals(f.FamilyName, family)
+            || SystemFontCatalog.NameEquals(f.GetName(1), family)
+            || SystemFontCatalog.NameEquals(f.FullName, family);
+    }
+
+    private static int FaceScore(TrueTypeFont f, int weight, bool italic) {
+        int d = f.Weight - weight;
+        if (d < 0) { d = -d; }
+        if (f.IsItalic != italic) { d = d + 1000; }
+        return d;
+    }
+
+    // 集合文件里与字族最匹配的字面序号（字重最近、斜体一致优先）；无匹配返回 -1。
+    public static int FaceIndexForFamily(string path, string family, int weight, bool italic) {
+        int n = FontFileReader.FaceCount(path);
+        int best = -1;
+        int bestScore = 0;
+        for (int i = 0; i < n && i < 64; i = i + 1) {
+            TrueTypeFont p = TrueTypeFont.LoadProbe(path, i);
+            if (p == null || !SystemFontCatalog.MatchesFamily(p, family)) { continue; }
+            int s = SystemFontCatalog.FaceScore(p, weight, italic);
+            if (best < 0 || s < bestScore) {
+                best = i;
+                bestScore = s;
+            }
+        }
+        return best;
+    }
+
+    // 按字族名（name 表 16/1 号或全名，大小写不敏感）+ 字重 + 斜体在系统字体里选字面。
+    public static bool FindFace(string family, int weight, bool italic, out string path, out int faceIndex) {
+        path = "";
+        faceIndex = -1;
+        if (family == null || family.Length == 0) { return false; }
+        List<FallbackFace> faces = SystemFontCatalog.DiscoveredFaces();
+        int bestScore = 0;
+        for (int i = 0; i < faces.Count; i = i + 1) {
+            TrueTypeFont p = SystemFontCatalog.EnsureProbe(faces[i]);
+            if (p == null || !p.HasOutlines || !SystemFontCatalog.MatchesFamily(p, family)) { continue; }
+            int s = SystemFontCatalog.FaceScore(p, weight, italic);
+            if (faceIndex < 0 || s < bestScore) {
+                path = faces[i].Path;
+                faceIndex = faces[i].FaceIndex;
+                bestScore = s;
+            }
+        }
+        return faceIndex >= 0;
+    }
+
+    public static bool HasFamily(string family) {
+        string p = "";
+        int idx = -1;
+        return SystemFontCatalog.FindFace(family, 400, false, out p, out idx);
+    }
+
+    // 安装本平台默认回退链。
+    public static void InstallDefaultFallbacks() {
+        FontFallbackChain.Configure(SystemFontCatalog.FallbackSpecs());
+    }
+}

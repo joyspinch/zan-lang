@@ -1,0 +1,699 @@
+namespace Zan.IO.Compression.Zstd;
+
+// zstd 帧内块解码上下文（跨块延续最近三偏移、Huffman 表与 FSE 序列表，新帧重置）。
+public class ZstdBlockDecoder {
+    // 输出缓冲。
+    public ZstdBuffer sink;
+    // 本帧输出在缓冲里的起点（偏移不能越过它往回取）。
+    public int frameStart;
+    // 窗口大小：偏移的上限。
+    public long windowSize;
+    // 最近三个偏移（按新近程度排序）。
+    public int rep0;
+    public int rep1;
+    public int rep2;
+    // 上一块用的 Huffman 表（treeless 字面量块要用）。
+    public ZstdHuffmanTable huf;
+    public bool hufValid;
+    // 上一块用的 FSE 序列表（"重复模式"要用）。
+    public ZstdSeqTable llTab;
+    public ZstdSeqTable ofTab;
+    public ZstdSeqTable mlTab;
+    public bool seqTabValid;
+
+    byte[] literals;   // 当前块的字面量
+    int litLen;        // 字面量个数
+    int litPos;        // 已消耗的字面量位置
+
+    // 构造块解码上下文。
+    public ZstdBlockDecoder(ZstdBuffer sink, int frameStart, long windowSize) {
+        this.sink = sink;
+        this.frameStart = frameStart;
+        this.windowSize = windowSize;
+        this.rep0 = 1;
+        this.rep1 = 4;
+        this.rep2 = 8;
+        this.huf = null;
+        this.hufValid = false;
+        this.llTab = null;
+        this.ofTab = null;
+        this.mlTab = null;
+        this.seqTabValid = false;
+        this.literals = null;
+        this.litLen = 0;
+        this.litPos = 0;
+    }
+
+    void EnsureLiterals(int need) {
+        if (this.literals != null && this.literals.Length >= need) { return; }
+        int cap = need < 4096 ? 4096 : need;
+        if (cap > 131072) { cap = 131072; }
+        this.literals = new byte[cap];
+    }
+
+    // 解码一个块（块头已读过；type/size 见调用方）。
+    // type 0=原始 1=RLE 2=压缩 3=保留（非法）。
+    public void DecodeBlock(byte[] data, int start, int size, int type, int blockMax) {
+        if (type == 0) {
+            if (start + size > data.Length) {
+                throw new ZstdException(ZstdError.Truncated, "zstd: raw block truncated");
+            }
+            if (size > blockMax) {
+                throw new ZstdException(ZstdError.BadBlock, "zstd: block larger than the frame allows");
+            }
+            this.sink.PutBlock(data, start, size);
+            return;
+        }
+        if (type == 1) {
+            if (start + 1 > data.Length) {
+                throw new ZstdException(ZstdError.Truncated, "zstd: RLE block truncated");
+            }
+            if (size > blockMax) {
+                throw new ZstdException(ZstdError.BadBlock, "zstd: block larger than the frame allows");
+            }
+            this.sink.PutRepeat(data[start], size);
+            return;
+        }
+        if (type == 2) {
+            if (start + size > data.Length) {
+                throw new ZstdException(ZstdError.Truncated, "zstd: compressed block truncated");
+            }
+            this.DecodeCompressed(data, start, start + size, blockMax);
+            return;
+        }
+        throw new ZstdException(ZstdError.BadBlock, "zstd: reserved block type");
+    }
+
+    // 解码一个压缩块：字面量段 + 序列段。
+    void DecodeCompressed(byte[] data, int start, int end, int blockMax) {
+        int blockStart = this.sink.Length();
+        int used = this.DecodeLiterals(data, start, end, blockMax);
+        this.DecodeSequences(data, start + used, end, blockMax, blockStart);
+    }
+
+    // 解码字面量段。返回消耗的字节数。
+    int DecodeLiterals(byte[] data, int start, int end, int blockMax) {
+        if (start >= end) {
+            throw new ZstdException(ZstdError.Truncated, "zstd: literals section missing");
+        }
+        int b0 = data[start] & 255;
+        int litType = b0 & 3;
+        int szf = (b0 >> 2) & 3;
+        if (litType == 0 || litType == 1) {
+            int lh;
+            int regen;
+            if (szf == 0 || szf == 2) {
+                lh = 1;
+                regen = b0 >> 3;
+            } else if (szf == 1) {
+                lh = 2;
+                if (start + 2 > end) {
+                    throw new ZstdException(ZstdError.Truncated, "zstd: literals header truncated");
+                }
+                regen = (data[start] & 255) | ((data[start + 1] & 255) << 8);
+                regen = regen >> 4;
+            } else {
+                lh = 3;
+                if (start + 3 > end) {
+                    throw new ZstdException(ZstdError.Truncated, "zstd: literals header truncated");
+                }
+                regen = (data[start] & 255) | ((data[start + 1] & 255) << 8)
+                    | ((data[start + 2] & 255) << 16);
+                regen = regen >> 4;
+            }
+            if (regen > blockMax || regen > 131072) {
+                throw new ZstdException(ZstdError.BadLiterals, "zstd: literals larger than the block allows");
+            }
+            this.EnsureLiterals(regen);
+            this.litLen = regen;
+            this.litPos = 0;
+            if (litType == 0) {
+                if (start + lh + regen > end) {
+                    throw new ZstdException(ZstdError.Truncated, "zstd: raw literals truncated");
+                }
+                ZstdBuffer.Copy(data, start + lh, this.literals, 0, regen);
+                return lh + regen;
+            }
+            // RLE：一个字节重复 regen 次
+            if (start + lh + 1 > end) {
+                throw new ZstdException(ZstdError.Truncated, "zstd: RLE literals truncated");
+            }
+            if (regen > 0) {
+                NativeMemory.Fill((nint)this.literals, data[start + lh] & 255, regen);
+            }
+            return lh + 1;
+        }
+        // 压缩 / treeless 字面量
+        int lh2;
+        int regen2;
+        int csize;
+        bool single;
+        if (szf == 0 || szf == 1) {
+            lh2 = 3; single = szf == 0;
+            if (start + 3 > end) {
+                throw new ZstdException(ZstdError.Truncated, "zstd: literals header truncated");
+            }
+            int v = (data[start] & 255) | ((data[start + 1] & 255) << 8)
+                | ((data[start + 2] & 255) << 16);
+            regen2 = (v >> 4) & 0x3FF;
+            csize = (v >> 14) & 0x3FF;
+        } else if (szf == 2) {
+            lh2 = 4; single = false;
+            if (start + 4 > end) {
+                throw new ZstdException(ZstdError.Truncated, "zstd: literals header truncated");
+            }
+            int v = (data[start] & 255) | ((data[start + 1] & 255) << 8)
+                | ((data[start + 2] & 255) << 16) | ((data[start + 3] & 255) << 24);
+            regen2 = (v >> 4) & 0x3FFF;
+            csize = (v >> 18) & 0x3FFF;
+        } else {
+            lh2 = 5; single = false;
+            if (start + 5 > end) {
+                throw new ZstdException(ZstdError.Truncated, "zstd: literals header truncated");
+            }
+            int v = (data[start] & 255) | ((data[start + 1] & 255) << 8)
+                | ((data[start + 2] & 255) << 16) | ((data[start + 3] & 255) << 24);
+            regen2 = (v >> 4) & 0x3FFFF;
+            // Compressed_Size 占 18 位：低 10 位在 v 的 bit22..31，高 8 位在第 5 字节。
+            // v 是有符号 int，算术右移会把符号位带进来，**必须掩掉高 22 位**。
+            csize = ((v >> 22) & 0x3FF) | ((data[start + 4] & 255) << 10);
+        }
+        if (regen2 > blockMax || regen2 > 131072) {
+            throw new ZstdException(ZstdError.BadLiterals, "zstd: literals larger than the block allows");
+        }
+        this.EnsureLiterals(regen2);
+        int body = start + lh2;
+        if (body + csize > end) {
+            throw new ZstdException(ZstdError.Truncated, "zstd: literals section truncated");
+        }
+        int bodyEnd = body + csize;
+        int treeUsed = 0;
+        if (litType == 2) {
+            // 带树描述：读树并重建表
+            if (!this.hufValid) {
+                this.huf = new ZstdHuffmanTable(0);
+            }
+            treeUsed = ZstdHuffman.ReadTree(data, body, bodyEnd, this.huf);
+            this.hufValid = true;
+        } else {
+            // treeless：沿用上一块的树
+            if (!this.hufValid) {
+                throw new ZstdException(ZstdError.BadHuffman, "zstd: treeless literals without a previous Huffman tree");
+            }
+        }
+        int streams = body + treeUsed;
+        if (single) {
+            ZstdHuffman.DecodeStream(this.huf, data, streams, bodyEnd, regen2, this.literals, 0);
+        } else {
+            if (streams + 6 > bodyEnd) {
+                throw new ZstdException(ZstdError.Truncated, "zstd: literals jump table truncated");
+            }
+            int s1 = (data[streams] & 255) | ((data[streams + 1] & 255) << 8);
+            int s2 = (data[streams + 2] & 255) | ((data[streams + 3] & 255) << 8);
+            int s3 = (data[streams + 4] & 255) | ((data[streams + 5] & 255) << 8);
+            int total = bodyEnd - streams - 6;
+            if (s1 + s2 + s3 > total) {
+                throw new ZstdException(ZstdError.BadLiterals, "zstd: literals jump table inconsistent");
+            }
+            int s4 = total - s1 - s2 - s3;
+            int seg = (regen2 + 3) / 4;
+            int last = regen2 - 3 * seg;
+            if (last < 0) {
+                throw new ZstdException(ZstdError.BadLiterals, "zstd: literals size inconsistent");
+            }
+            int p = streams + 6;
+            ZstdHuffman.DecodeStream(this.huf, data, p, p + s1, seg, this.literals, 0);
+            p = p + s1;
+            ZstdHuffman.DecodeStream(this.huf, data, p, p + s2, seg, this.literals, seg);
+            p = p + s2;
+            ZstdHuffman.DecodeStream(this.huf, data, p, p + s3, seg, this.literals, 2 * seg);
+            p = p + s3;
+            ZstdHuffman.DecodeStream(this.huf, data, p, p + s4, last, this.literals, 3 * seg);
+        }
+        this.litLen = regen2;
+        this.litPos = 0;
+        return lh2 + csize;
+    }
+
+    // 解码序列段并执行。
+    void DecodeSequences(byte[] data, int start, int end, int blockMax, int blockStart) {
+        if (start >= end) {
+            throw new ZstdException(ZstdError.Truncated, "zstd: sequences section missing");
+        }
+        int b0 = data[start] & 255;
+        int nbSeq;
+        int pos = start + 1;
+        if (b0 == 0) {
+            nbSeq = 0;
+        } else if (b0 < 128) {
+            nbSeq = b0;
+        } else if (b0 < 255) {
+            if (pos >= end) {
+                throw new ZstdException(ZstdError.Truncated, "zstd: sequence count truncated");
+            }
+            nbSeq = ((b0 - 128) << 8) + (data[pos] & 255);
+            pos = pos + 1;
+        } else {
+            if (pos + 2 > end) {
+                throw new ZstdException(ZstdError.Truncated, "zstd: sequence count truncated");
+            }
+            nbSeq = (data[pos] & 255) + ((data[pos + 1] & 255) << 8) + 0x7F00;
+            pos = pos + 2;
+        }
+        if (nbSeq == 0) {
+            // 没有序列：整块内容就是字面量；FSE 表不更新
+            int remLit = this.litLen - this.litPos;
+            if ((this.sink.Length() - blockStart) + remLit > blockMax) {
+                throw new ZstdException(ZstdError.BadBlock, "zstd: decoded block exceeds blockMax");
+            }
+            this.CopyLiterals(remLit);
+            return;
+        }
+        if (pos >= end) {
+            throw new ZstdException(ZstdError.Truncated, "zstd: sequence modes missing");
+        }
+        int modes = data[pos] & 255;
+        if ((modes & 3) != 0) {
+            throw new ZstdException(ZstdError.BadSequences, "zstd: reserved bits set in sequence modes");
+        }
+        int llMode = (modes >> 6) & 3;
+        int ofMode = (modes >> 4) & 3;
+        int mlMode = (modes >> 2) & 3;
+        pos = pos + 1;
+        int used = 0;
+        this.llTab = this.BuildSeqTable(ZstdSequences.LL, llMode, data, pos, end, ref used);
+        pos = pos + used;
+        this.ofTab = this.BuildSeqTable(ZstdSequences.OF, ofMode, data, pos, end, ref used);
+        pos = pos + used;
+        this.mlTab = this.BuildSeqTable(ZstdSequences.ML, mlMode, data, pos, end, ref used);
+        pos = pos + used;
+        this.seqTabValid = true;
+        this.RunSequences(data, pos, end, nbSeq, blockMax, blockStart);
+    }
+
+    // 按模式建（或复用）一张序列码表；返回本次消耗的字节数。
+    ZstdSeqTable BuildSeqTable(int kind, int mode, byte[] data, int pos, int end, ref int used) {
+        if (mode == ZstdSequences.MODE_PREDEFINED) {
+            used = 0;
+            return ZstdSequences.Predefined(kind);
+        }
+        if (mode == ZstdSequences.MODE_RLE) {
+            if (pos >= end) {
+                throw new ZstdException(ZstdError.Truncated, "zstd: RLE sequence table truncated");
+            }
+            used = 1;
+            return ZstdSequences.Rle(kind, data[pos] & 255);
+        }
+        if (mode == ZstdSequences.MODE_FSE) {
+            int n = 0;
+            ZstdSeqTable t = ZstdSequences.Fse(kind, data, pos, end, ref n);
+            used = n;
+            return t;
+        }
+        // 重复模式：沿用上一块的表
+        if (!this.seqTabValid) {
+            throw new ZstdException(ZstdError.BadSequences, "zstd: repeat mode without a previous sequence table");
+        }
+        used = 0;
+        if (kind == ZstdSequences.LL) { return this.llTab; }
+        if (kind == ZstdSequences.OF) { return this.ofTab; }
+        return this.mlTab;
+    }
+
+    // 解码并执行 nbSeq 条序列（内联 64 位反向位流寄存器并严格守卫下溢、尾余位与 blockMax 上限）。
+    void RunSequences(byte[] data, int start, int end, int nbSeq, int blockMax, int blockStart) {
+        if (end <= start || end > data.Length || start < 0) {
+            throw new ZstdException(ZstdError.BadSequences, "zstd: empty sequence bitstream");
+        }
+        int lastByte = data[end - 1] & 255;
+        if (lastByte == 0) {
+            throw new ZstdException(ZstdError.BadSequences, "zstd: empty sequence bitstream");
+        }
+        int initP = ZstdBits.HighBit(lastByte);
+        ulong bitBuf = initP > 0 ? (((ulong)(lastByte & ((1 << initP) - 1))) << (64 - initP)) : 0UL;
+        int bitCount = initP;
+        int bp = end - 2;
+        while (bitCount <= 32 && bp - 3 >= start) {
+            ulong w = (((ulong)(data[bp] & 255)) << 24)
+                | (((ulong)(data[bp - 1] & 255)) << 16)
+                | (((ulong)(data[bp - 2] & 255)) << 8)
+                | ((ulong)(data[bp - 3] & 255));
+            bitBuf = bitBuf | (w << (32 - bitCount));
+            bitCount = bitCount + 32;
+            bp = bp - 4;
+        }
+        while (bitCount <= 56 && bp >= start) {
+            bitBuf = bitBuf | (((ulong)(data[bp] & 255)) << (56 - bitCount));
+            bitCount = bitCount + 8;
+            bp = bp - 1;
+        }
+
+        ZstdFseTable llFse = this.llTab.fse;
+        ZstdFseTable ofFse = this.ofTab.fse;
+        ZstdFseTable mlFse = this.mlTab.fse;
+        int[] llSym = llFse.symbol;
+        int[] llNb = llFse.nbBits;
+        int[] llNs = llFse.newState;
+        int[] ofSym = ofFse.symbol;
+        int[] ofNb = ofFse.nbBits;
+        int[] ofNs = ofFse.newState;
+        int[] mlSym = mlFse.symbol;
+        int[] mlNb = mlFse.nbBits;
+        int[] mlNs = mlFse.newState;
+        int[] llBase = this.llTab.baseVal;
+        int[] llAdd = this.llTab.addBits;
+        int[] ofBase = this.ofTab.baseVal;
+        int[] ofAdd = this.ofTab.addBits;
+        int[] mlBase = this.mlTab.baseVal;
+        int[] mlAdd = this.mlTab.addBits;
+        int r0 = this.rep0;
+        int r1 = this.rep1;
+        int r2 = this.rep2;
+
+        // 读初始三个 FSE 状态（总位宽 <= 26 <= 57）
+        int llState = 0;
+        int llLog = llFse.tableLog;
+        if (llLog > 0) {
+            if (llLog > bitCount) {
+                throw new ZstdException(ZstdError.Truncated, "zstd: sequence bitstream truncated");
+            }
+            llState = (int)(bitBuf >> (64 - llLog));
+            if (llLog < bitCount) { bitBuf = bitBuf << llLog; bitCount = bitCount - llLog; }
+            else { bitBuf = 0UL; bitCount = 0; }
+        }
+        int ofState = 0;
+        int ofLog = ofFse.tableLog;
+        if (ofLog > 0) {
+            if (ofLog > bitCount) {
+                throw new ZstdException(ZstdError.Truncated, "zstd: sequence bitstream truncated");
+            }
+            ofState = (int)(bitBuf >> (64 - ofLog));
+            if (ofLog < bitCount) { bitBuf = bitBuf << ofLog; bitCount = bitCount - ofLog; }
+            else { bitBuf = 0UL; bitCount = 0; }
+        }
+        int mlState = 0;
+        int mlLog = mlFse.tableLog;
+        if (mlLog > 0) {
+            if (mlLog > bitCount) {
+                throw new ZstdException(ZstdError.Truncated, "zstd: sequence bitstream truncated");
+            }
+            mlState = (int)(bitBuf >> (64 - mlLog));
+            if (mlLog < bitCount) { bitBuf = bitBuf << mlLog; bitCount = bitCount - mlLog; }
+            else { bitBuf = 0UL; bitCount = 0; }
+        }
+
+        // 提升 sink / literals 状态到局部变量
+        byte[] raw = this.sink.Raw();
+        int rawCap = raw.Length;
+        int dst = this.sink.Length();
+        byte[] lits = this.literals;
+        int lp = this.litPos;
+        int litTotal = this.litLen;
+        long winSize = this.windowSize;
+        int fStart = this.frameStart;
+        int lastSeq = nbSeq - 1;
+
+        for (int i = 0; i < nbSeq; i = i + 1) {
+            int llCode = llSym[llState];
+            int mlCode = mlSym[mlState];
+            int ofCode = ofSym[ofState];
+            int llBits = llAdd[llCode];
+            int mlBits = mlAdd[mlCode];
+            int ofBits = ofAdd[ofCode];
+            int llBaseV = llBase[llCode];
+            int ll0 = llBaseV == 0 ? 1 : 0;
+
+            // 单次装填保障 >= 57 位，覆盖 ofBits(<=31) + mlBits(<=16) + llBits(<=16) 之一或全部
+            if (bitCount < 32 && bp >= start) {
+                while (bitCount <= 32 && bp - 3 >= start) {
+                    ulong w = (((ulong)(data[bp] & 255)) << 24)
+                        | (((ulong)(data[bp - 1] & 255)) << 16)
+                        | (((ulong)(data[bp - 2] & 255)) << 8)
+                        | ((ulong)(data[bp - 3] & 255));
+                    bitBuf = bitBuf | (w << (32 - bitCount));
+                    bitCount = bitCount + 32;
+                    bp = bp - 4;
+                }
+                while (bitCount <= 56 && bp >= start) {
+                    bitBuf = bitBuf | (((ulong)(data[bp] & 255)) << (56 - bitCount));
+                    bitCount = bitCount + 8;
+                    bp = bp - 1;
+                }
+            }
+
+            int offset;
+            if (ofBits > 1) {
+                if (ofBits > bitCount) {
+                    throw new ZstdException(ZstdError.Truncated, "zstd: sequence bitstream truncated");
+                }
+                long ofExtra = (long)(bitBuf >> (64 - ofBits));
+                if (ofBits < bitCount) { bitBuf = bitBuf << ofBits; bitCount = bitCount - ofBits; }
+                else { bitBuf = 0UL; bitCount = 0; }
+                long offLong = (long)ofBase[ofCode] + ofExtra;
+                if (offLong <= 0L || offLong > 2147483647L) {
+                    throw new ZstdException(ZstdError.BadOffset, "zstd: offset overflow");
+                }
+                offset = (int)offLong;
+                r2 = r1;
+                r1 = r0;
+                r0 = offset;
+            } else if (ofBits == 0) {
+                offset = ll0 == 1 ? r1 : r0;
+                if (ll0 == 1) { r1 = r0; }
+                r0 = offset;
+            } else {
+                if (bitCount < 1) {
+                    throw new ZstdException(ZstdError.Truncated, "zstd: sequence bitstream truncated");
+                }
+                int b1 = (int)(bitBuf >> 63);
+                if (1 < bitCount) { bitBuf = bitBuf << 1; bitCount = bitCount - 1; }
+                else { bitBuf = 0UL; bitCount = 0; }
+                int v = ofBase[ofCode] + ll0 + b1;
+                int temp;
+                if (v == 3) {
+                    temp = r0 - 1;
+                } else if (v == 1) {
+                    temp = r1;
+                } else {
+                    temp = r2;
+                }
+                if (temp <= 0) {
+                    throw new ZstdException(ZstdError.BadOffset, "zstd: invalid repeat offset");
+                }
+                if (v != 1) { r2 = r1; }
+                r1 = r0;
+                r0 = temp;
+                offset = temp;
+            }
+            if (offset <= 0) {
+                throw new ZstdException(ZstdError.BadOffset, "zstd: invalid offset");
+            }
+
+            if (bitCount < 32 && bp >= start) {
+                while (bitCount <= 32 && bp - 3 >= start) {
+                    ulong w = (((ulong)(data[bp] & 255)) << 24)
+                        | (((ulong)(data[bp - 1] & 255)) << 16)
+                        | (((ulong)(data[bp - 2] & 255)) << 8)
+                        | ((ulong)(data[bp - 3] & 255));
+                    bitBuf = bitBuf | (w << (32 - bitCount));
+                    bitCount = bitCount + 32;
+                    bp = bp - 4;
+                }
+                while (bitCount <= 56 && bp >= start) {
+                    bitBuf = bitBuf | (((ulong)(data[bp] & 255)) << (56 - bitCount));
+                    bitCount = bitCount + 8;
+                    bp = bp - 1;
+                }
+            }
+
+            int matchLen = mlBase[mlCode];
+            if (mlBits > 0) {
+                if (mlBits > bitCount) {
+                    throw new ZstdException(ZstdError.Truncated, "zstd: sequence bitstream truncated");
+                }
+                matchLen = matchLen + (int)(bitBuf >> (64 - mlBits));
+                if (mlBits < bitCount) { bitBuf = bitBuf << mlBits; bitCount = bitCount - mlBits; }
+                else { bitBuf = 0UL; bitCount = 0; }
+            }
+            int litLen = llBaseV;
+            if (llBits > 0) {
+                if (llBits > bitCount) {
+                    throw new ZstdException(ZstdError.Truncated, "zstd: sequence bitstream truncated");
+                }
+                litLen = litLen + (int)(bitBuf >> (64 - llBits));
+                if (llBits < bitCount) { bitBuf = bitBuf << llBits; bitCount = bitCount - llBits; }
+                else { bitBuf = 0UL; bitCount = 0; }
+            }
+
+            if (i < lastSeq) {
+                if (bitCount < 26 && bp >= start) {
+                    while (bitCount <= 32 && bp - 3 >= start) {
+                        ulong w = (((ulong)(data[bp] & 255)) << 24)
+                            | (((ulong)(data[bp - 1] & 255)) << 16)
+                            | (((ulong)(data[bp - 2] & 255)) << 8)
+                            | ((ulong)(data[bp - 3] & 255));
+                        bitBuf = bitBuf | (w << (32 - bitCount));
+                        bitCount = bitCount + 32;
+                        bp = bp - 4;
+                    }
+                    while (bitCount <= 56 && bp >= start) {
+                        bitBuf = bitBuf | (((ulong)(data[bp] & 255)) << (56 - bitCount));
+                        bitCount = bitCount + 8;
+                        bp = bp - 1;
+                    }
+                }
+                int nb1 = llNb[llState];
+                if (nb1 > 0) {
+                    if (nb1 > bitCount) {
+                        throw new ZstdException(ZstdError.Truncated, "zstd: sequence bitstream truncated");
+                    }
+                    llState = llNs[llState] + (int)(bitBuf >> (64 - nb1));
+                    if (nb1 < bitCount) { bitBuf = bitBuf << nb1; bitCount = bitCount - nb1; }
+                    else { bitBuf = 0UL; bitCount = 0; }
+                } else {
+                    llState = llNs[llState];
+                }
+                int nb2 = mlNb[mlState];
+                if (nb2 > 0) {
+                    if (nb2 > bitCount) {
+                        throw new ZstdException(ZstdError.Truncated, "zstd: sequence bitstream truncated");
+                    }
+                    mlState = mlNs[mlState] + (int)(bitBuf >> (64 - nb2));
+                    if (nb2 < bitCount) { bitBuf = bitBuf << nb2; bitCount = bitCount - nb2; }
+                    else { bitBuf = 0UL; bitCount = 0; }
+                } else {
+                    mlState = mlNs[mlState];
+                }
+                int nb3 = ofNb[ofState];
+                if (nb3 > 0) {
+                    if (nb3 > bitCount) {
+                        throw new ZstdException(ZstdError.Truncated, "zstd: sequence bitstream truncated");
+                    }
+                    ofState = ofNs[ofState] + (int)(bitBuf >> (64 - nb3));
+                    if (nb3 < bitCount) { bitBuf = bitBuf << nb3; bitCount = bitCount - nb3; }
+                    else { bitBuf = 0UL; bitCount = 0; }
+                } else {
+                    ofState = ofNs[ofState];
+                }
+            }
+
+            // 合并容量检查与内联字面量 + 匹配拷贝，并严格校验 blockMax 解压输出上限。
+            if (litLen < 0 || lp + litLen > litTotal) {
+                throw new ZstdException(ZstdError.BadSequences, "zstd: literals exhausted");
+            }
+            int needOut = litLen + matchLen;
+            if ((long)(dst - blockStart) + (long)needOut > (long)blockMax) {
+                throw new ZstdException(ZstdError.BadBlock, "zstd: decoded block exceeds blockMax");
+            }
+            if (needOut > rawCap - dst) {
+                this.sink.SetLength(dst);
+                this.sink.Ensure(needOut);
+                raw = this.sink.Raw();
+                rawCap = raw.Length;
+            }
+            if (litLen > 0) {
+                if (litLen < 16) {
+                    for (int k = 0; k < litLen; k = k + 1) {
+                        raw[dst + k] = lits[lp + k];
+                    }
+                } else {
+                    NativeMemory.Copy((nint)raw + dst, (nint)lits + lp, litLen);
+                }
+                dst = dst + litLen;
+                lp = lp + litLen;
+            }
+            int srcPos = dst - offset;
+            if ((long)offset > winSize || srcPos < fStart) {
+                throw new ZstdException(ZstdError.BadOffset, "zstd: offset points outside the window");
+            }
+            if (matchLen < 16) {
+                for (int k = 0; k < matchLen; k = k + 1) {
+                    raw[dst + k] = raw[srcPos + k];
+                }
+            } else if (offset >= matchLen) {
+                NativeMemory.Copy((nint)raw + dst, (nint)raw + srcPos, matchLen);
+            } else if (offset == 1) {
+                NativeMemory.Fill((nint)raw + dst, raw[srcPos] & 255, matchLen);
+            } else {
+                nint p = (nint)raw;
+                NativeMemory.Copy(p + dst, p + srcPos, offset);
+                int done = offset;
+                while (done < matchLen) {
+                    int step = matchLen - done;
+                    if (step > done) { step = done; }
+                    NativeMemory.Copy(p + dst + done, p + dst, step);
+                    done = done + step;
+                }
+            }
+            dst = dst + matchLen;
+        }
+        if (bp >= start || bitCount != 0) {
+            throw new ZstdException(ZstdError.BadSequences, "zstd: sequence bitstream has trailing unread bits");
+        }
+        this.sink.SetLength(dst);
+        this.litPos = lp;
+        this.rep0 = r0;
+        this.rep1 = r1;
+        this.rep2 = r2;
+        // 剩下的字面量直接追加并再次校验 blockMax 上限
+        int remLit = this.litLen - this.litPos;
+        if ((long)(dst - blockStart) + (long)remLit > (long)blockMax) {
+            throw new ZstdException(ZstdError.BadBlock, "zstd: decoded block exceeds blockMax");
+        }
+        this.CopyLiterals(remLit);
+    }
+
+    // 从字面量缓冲复制 n 字节到输出（短片段内联拷贝，长片段走 NativeMemory.Copy）。
+    void CopyLiterals(int n) {
+        if (n < 0 || this.litPos + n > this.litLen) {
+            throw new ZstdException(ZstdError.BadSequences, "zstd: literals exhausted");
+        }
+        if (n > 0) {
+            this.sink.Ensure(n);
+            byte[] raw = this.sink.Raw();
+            int dst = this.sink.Length();
+            byte[] lits = this.literals;
+            int lp = this.litPos;
+            if (n < 16) {
+                for (int k = 0; k < n; k = k + 1) {
+                    raw[dst + k] = lits[lp + k];
+                }
+            } else {
+                NativeMemory.Copy((nint)raw + dst, (nint)lits + lp, n);
+            }
+            this.sink.Advance(n);
+            this.litPos = lp + n;
+        }
+    }
+
+    // 从输出里复制 matchLen 字节（源在 offset 之前，短匹配内联，长匹配走 NativeMemory.Copy/Fill/倍增）。
+    void CopyMatch(int offset, int matchLen) {
+        int dst = this.sink.Length();
+        int src = dst - offset;
+        if ((long)offset > this.windowSize || src < this.frameStart) {
+            throw new ZstdException(ZstdError.BadOffset, "zstd: offset points outside the window");
+        }
+        this.sink.Ensure(matchLen);
+        byte[] raw = this.sink.Raw();
+        if (matchLen < 16) {
+            for (int k = 0; k < matchLen; k = k + 1) {
+                raw[dst + k] = raw[src + k];
+            }
+        } else if (offset >= matchLen) {
+            NativeMemory.Copy((nint)raw + dst, (nint)raw + src, matchLen);
+        } else if (offset == 1) {
+            NativeMemory.Fill((nint)raw + dst, raw[src] & 255, matchLen);
+        } else {
+            nint p = (nint)raw;
+            NativeMemory.Copy(p + dst, p + src, offset);
+            int done = offset;
+            while (done < matchLen) {
+                int step = matchLen - done;
+                if (step > done) { step = done; }
+                NativeMemory.Copy(p + dst + done, p + dst, step);
+                done = done + step;
+            }
+        }
+        this.sink.Advance(matchLen);
+    }
+}

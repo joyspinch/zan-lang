@@ -1,0 +1,162 @@
+using System;
+
+namespace System.Threading;
+
+// 取消令牌源，用于发送取消请求、超时取消与级联联动取消。
+[ThreadSafe]
+public class CancellationTokenSource : IDisposable {
+    CancellationToken token;
+    bool isDisposed;
+    List<CancellationTokenRegistration> linkedRegistrations;
+    Timer cancelTimer;
+
+    public CancellationTokenSource(int millisecondsDelay) : this() {
+        this.CancelAfter(millisecondsDelay);
+    }
+
+    public CancellationTokenSource() {
+        this.token = new CancellationToken();
+        this.isDisposed = false;
+        this.linkedRegistrations = new List<CancellationTokenRegistration>();
+        this.cancelTimer = null;
+    }
+
+    // 创建在指定毫秒后自动触发取消的 CancellationTokenSource。
+    public static CancellationTokenSource CreateAfter(int delayMs) {
+        CancellationTokenSource cts = new CancellationTokenSource();
+        cts.CancelAfter(delayMs);
+        return cts;
+    }
+
+    private void StopTimerLocked() {
+        Timer t = this.cancelTimer;
+        if (t != null) {
+            this.cancelTimer = null;
+            t.Stop();
+        }
+    }
+
+    private void OnCancelTimer() {
+        Timer t = null;
+        lock (this) {
+            t = this.cancelTimer;
+            this.cancelTimer = null;
+        }
+        if (t != null) {
+            t.Stop();
+        }
+        this.Cancel();
+    }
+
+    private void AddLinked(CancellationTokenRegistration reg) {
+        if (reg == null) { return; }
+        bool disposeNow = false;
+        lock (this) {
+            if (this.isDisposed || this.linkedRegistrations == null || this.token.IsCancellationRequested) {
+                disposeNow = true;
+            } else {
+                this.linkedRegistrations.Add(reg);
+            }
+        }
+        if (disposeNow) {
+            reg.Dispose();
+        }
+    }
+
+    // 创建联动取消源：当两个指定令牌中任一被取消时，联动源立即取消。
+    public static CancellationTokenSource CreateLinkedTokenSource(CancellationToken token1, CancellationToken token2) {
+        CancellationTokenSource cts = new CancellationTokenSource();
+        if (token1 != null) {
+            cts.AddLinked(token1.Register(() => { cts.Cancel(); }));
+        }
+        if (token2 != null) {
+            cts.AddLinked(token2.Register(() => { cts.Cancel(); }));
+        }
+        return cts;
+    }
+
+    // 创建联动取消源：当指定令牌列表中的任一令牌被取消时，联动源立即取消。
+    public static CancellationTokenSource CreateLinkedTokenSource(List<CancellationToken> tokens) {
+        CancellationTokenSource cts = new CancellationTokenSource();
+        if (tokens != null) {
+            for (int i = 0; i < tokens.Count; i = i + 1) {
+                CancellationToken t = tokens[i];
+                if (t != null) {
+                    cts.AddLinked(t.Register(() => { cts.Cancel(); }));
+                }
+            }
+        }
+        return cts;
+    }
+
+    // 获取关联的 CancellationToken。
+    public CancellationToken Token {
+        get { return this.token; }
+    }
+
+    // 请求取消操作。
+    public void Cancel() {
+        List<CancellationTokenRegistration> regs = null;
+        lock (this) {
+            if (this.isDisposed) { return; }
+            this.StopTimerLocked();
+            if (this.linkedRegistrations != null && this.linkedRegistrations.Count > 0) {
+                regs = this.linkedRegistrations;
+                this.linkedRegistrations = new List<CancellationTokenRegistration>();
+            }
+        }
+        this.token.CancelInternal();
+        // 联动源触发取消后，立即注销向所有父级注册的回调句柄，解除环形依赖与闭包生命周期悬挂
+        if (regs != null) {
+            for (int i = 0; i < regs.Count; i = i + 1) {
+                regs[i].Dispose();
+            }
+            regs.Clear();
+        }
+    }
+
+    // 在指定毫秒后触发取消（复用共享 Timer，不派生额外协程；提前 Cancel/Dispose/重设时立即注销旧定时器）。
+    public void CancelAfter(int delayMs) {
+        if (delayMs < -1) { throw new ArgumentOutOfRangeException("delayMs"); }
+        if (delayMs == -1) {
+            lock (this) { this.StopTimerLocked(); }
+            return;
+        }
+        if (delayMs == 0) {
+            this.Cancel();
+            return;
+        }
+        lock (this) {
+            if (this.isDisposed || this.token.IsCancellationRequested) { return; }
+            this.StopTimerLocked();
+            CancellationTokenSource self = this;
+            Timer t = new Timer(delayMs, () => {
+                self.OnCancelTimer();
+            });
+            this.cancelTimer = t;
+            if (!t.Start()) {
+                this.cancelTimer = null;
+            }
+        }
+    }
+
+    // 释放关联资源。
+    public void Dispose() {
+        List<CancellationTokenRegistration> regs = null;
+        lock (this) {
+            if (this.isDisposed) { return; }
+            this.isDisposed = true;
+            this.StopTimerLocked();
+            regs = this.linkedRegistrations;
+            this.linkedRegistrations = null;
+        }
+        if (regs != null) {
+            for (int i = 0; i < regs.Count; i = i + 1) {
+                regs[i].Dispose();
+            }
+            regs.Clear();
+        }
+        this.token.Close();
+    }
+
+}

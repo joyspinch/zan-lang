@@ -1,0 +1,201 @@
+using System;
+
+namespace Zan.Office.Core;
+
+// 行记录：行级属性（行高/隐藏/行样式）+ 本行的列键控稀疏单元格表。
+// 行按行号键控挂在 Sheet.rows 上；结构位移（插入/删除行）整条记录换键，单元格原对象不动。
+public class Row {
+    // 行号（0 基）。与字典键冗余存放：位移后记录要能自证身份。
+    public int index;
+    // 行高（磅），仅 customHeight=true 时生效，否则用 Sheet.defaultRowHeight。
+    public double height;
+    // 是否自定义行高。
+    public bool customHeight;
+    // 是否隐藏。
+    public bool hidden;
+    public int outlineLevel;
+    public bool collapsed;
+    // 行级样式 id（0 = 默认）。
+    public int styleId;
+    // 两格以内直接保留任意列号。紧凑行以 firstCol 为数组起点，远距列使用字典。
+    private Cell first;
+    private Cell second;
+    private int firstCol;
+    private int secondCol;
+    private int count;
+    private Cell[] dense;
+    private Dictionary<int, Cell> map;
+
+    public Row(int index) {
+        this.index = index;
+    }
+
+    // 兼容原有可读写字段。字典一旦交给外部就始终作为该行的唯一数据源。
+    public Dictionary<int, Cell> cells {
+        get {
+            if (this.map == null) {
+                Dictionary<int, Cell> data = new Dictionary<int, Cell>();
+                if (this.dense != null) {
+                    for (int i = 0; i < this.dense.Length; i = i + 1) {
+                        Cell cell = this.dense[i];
+                        if (cell != null) { data.Add(this.firstCol + i, cell); }
+                    }
+                } else {
+                    if (this.count > 0) { data.Add(this.firstCol, this.first); }
+                    if (this.count > 1) { data.Add(this.secondCol, this.second); }
+                }
+                this.UseMap(data);
+            }
+            return this.map;
+        }
+        set { this.UseMap(value); }
+    }
+
+    private void UseMap(Dictionary<int, Cell> data) {
+        this.map = data;
+        this.first = null;
+        this.second = null;
+        this.dense = null;
+        this.count = 0;
+    }
+
+    public int CellCount {
+        get {
+            if (this.map != null) { return this.map.Count; }
+            return this.count;
+        }
+    }
+
+    public Cell GetCell(int col) {
+        if (this.map != null) {
+            Cell cell = null;
+            this.map.TryGetValue(col, out cell);
+            return cell;
+        }
+        if (this.dense != null) {
+            int offset = col - this.firstCol;
+            if (offset < 0 || offset >= this.dense.Length) { return null; }
+            return this.dense[offset];
+        }
+        if (col == this.firstCol) { return this.first; }
+        if (col == this.secondCol) { return this.second; }
+        return null;
+    }
+
+    public bool TryGetCell(int col, out Cell cell) {
+        cell = this.GetCell(col);
+        return cell != null;
+    }
+
+    public Cell EnsureCell(int col) {
+        Cell cell = this.GetCell(col);
+        if (cell == null) {
+            cell = new Cell();
+            this.AddCell(col, cell);
+        }
+        return cell;
+    }
+
+    // 调用方已确认列位空闲。结构命令在换键时重挂原对象，不能复制 Cell。
+    internal void AddCell(int col, Cell cell) {
+        if (this.map != null) {
+            this.map.Add(col, cell);
+            return;
+        }
+        if (this.count == 0) {
+            this.firstCol = col;
+            this.first = cell;
+        } else if (this.count == 1) {
+            this.secondCol = col;
+            this.second = cell;
+        } else {
+            int offset = col - this.firstCol;
+            // 按实际占用数限制跨距，避免在 XFD 等远端列分配整行。
+            if (offset < 0 || offset > this.count * 2 || (this.dense == null &&
+                (this.secondCol < this.firstCol || this.secondCol - this.firstCol >= 4))) {
+                this.cells.Add(col, cell);
+                return;
+            }
+            if (this.dense == null) {
+                this.dense = new Cell[4];
+                this.dense[0] = this.first;
+                this.dense[this.secondCol - this.firstCol] = this.second;
+                this.first = null;
+                this.second = null;
+            }
+            if (offset >= this.dense.Length) {
+                int size = this.dense.Length * 2;
+                while (size <= offset) { size = size * 2; }
+                Cell[] next = new Cell[size];
+                for (int i = 0; i < this.dense.Length; i = i + 1) { next[i] = this.dense[i]; }
+                this.dense = next;
+            }
+            this.dense[offset] = cell;
+        }
+        this.count = this.count + 1;
+    }
+
+    internal void RemoveCell(int col) {
+        if (this.map != null) {
+            this.map.Remove(col);
+            return;
+        }
+        if (this.GetCell(col) == null) { return; }
+        this.count = this.count - 1;
+        if (this.dense == null) {
+            if (col == this.firstCol) {
+                this.first = this.second;
+                this.firstCol = this.secondCol;
+            }
+            this.second = null;
+            return;
+        }
+        this.dense[col - this.firstCol] = null;
+        if (this.count == 2) {
+            int start = this.firstCol;
+            for (int i = 0; i < this.dense.Length; i = i + 1) {
+                Cell cell = this.dense[i];
+                if (cell == null) { continue; }
+                if (this.first == null) {
+                    this.first = cell;
+                    this.firstCol = start + i;
+                } else {
+                    this.second = cell;
+                    this.secondCol = start + i;
+                    break;
+                }
+            }
+            this.dense = null;
+        }
+    }
+
+    public List<int> ColumnIndexes() {
+        List<int> copy = new List<int>();
+        this.CopyColumnIndexes(copy);
+        return copy;
+    }
+
+    // 覆盖调用方的临时列表，逐行扫描只需要一个缓冲区。
+    public void CopyColumnIndexes(List<int> dest) {
+        if (this.map != null) {
+            List<int> keys = this.map.Keys;
+            if (dest == keys) { return; }
+            dest.Clear();
+            for (int i = 0; i < keys.Count; i = i + 1) { dest.Add(keys[i]); }
+            return;
+        }
+        dest.Clear();
+        if (this.dense != null) {
+            for (int i = 0; i < this.dense.Length; i = i + 1) {
+                if (this.dense[i] != null) { dest.Add(this.firstCol + i); }
+            }
+        } else {
+            if (this.count > 0) { dest.Add(this.firstCol); }
+            if (this.count > 1) { dest.Add(this.secondCol); }
+        }
+    }
+
+    public bool IsEmpty() {
+        return this.CellCount == 0;
+    }
+}

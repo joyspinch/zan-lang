@@ -1,0 +1,152 @@
+using System;
+using System.Collections.Generic;
+using Zan.Drawing.Imaging;
+using Zan.Game.Render3D;
+
+struct StudioVertex {
+    public double X,Y,InvZ, Nx,Ny,Nz, U,V,W;
+}
+
+// Perspective inspection camera with procedural studio lights. Interpolate
+// position and normal over depth; use the same mesh as the OBJ exporter.
+class Studio {
+    const int Width=3200, Height=1728;
+    int[] pixels=new int[Width*Height];
+    float[] depth=new float[Width*Height];
+    double c,s,a,b,distance,focus,cx,cy,span,baseY,centerZ;
+    double[] bounds;
+    static double Sat(double x) { return x<0 ? 0.0 : (x>1.0 ? 1.0 : x); }
+    static double Sq(double x) { return x*x; }
+    static double Bell(double x) { return 1.0/(1.0+x*x); }
+    static int Code(double x) { return (int)(Sat(x)*255.0); }
+    static int RGB(double r,double g,double blue) { return (Code(r)<<16)|(Code(g)<<8)|Code(blue); }
+    static double Smooth(double x) { double u=Sat(x); return u*u*(3.0-2.0*u); }
+    static double Strip(double x,double center,double radius,double softness) {
+        return Smooth((radius-Math.Abs(x-center))/softness+0.5);
+    }
+    static double Tone(double x) {
+        double v=Math.Max(0.0,x);
+        return Math.Sqrt((v*(2.51*v+0.03))/(v*(2.43*v+0.59)+0.14));
+    }
+    StudioVertex Project(float[] v,int i) {
+        double x=v[i]-bounds[3], y=v[i+1]-bounds[4], z=v[i+2]-centerZ;
+        double u=c*x+s*z, k=c*z-s*x;
+        StudioVertex q=new StudioVertex();
+        q.InvZ=1.0/(distance-b*y-a*k);
+        q.X=cx+focus*u*q.InvZ; q.Y=cy-focus*(a*y-b*k)*q.InvZ;
+        q.Nx=v[i+3]*q.InvZ; q.Ny=v[i+4]*q.InvZ; q.Nz=v[i+5]*q.InvZ;
+        q.U=x*q.InvZ; q.V=y*q.InvZ; q.W=z*q.InvZ;
+        return q;
+    }
+    int Shade(double nx,double ny,double nz,double x,double y,double z,int rgb) {
+        double inv=1.0/Math.Sqrt(nx*nx+ny*ny+nz*nz+1.0e-24);
+        nx*=inv; ny*=inv; nz*=inv;
+        double vx= -s*a*distance-x, vy=b*distance-y, vz=c*a*distance-z;
+        inv=1.0/Math.Sqrt(vx*vx+vy*vy+vz*vz); vx*=inv; vy*=inv; vz*=inv;
+        double nv=nx*vx+ny*vy+nz*vz;
+        if (nv<0.0) { nx= -nx; ny= -ny; nz= -nz; nv= -nv; }
+        double rx=2.0*nv*nx-vx, ry=2.0*nv*ny-vy, rz=2.0*nv*nz-vz;
+        double red=((rgb>>16)&255)/255.0, green=((rgb>>8)&255)/255.0, blue=(rgb&255)/255.0;
+        bool glass=red<0.14 && blue>red*1.5 && blue<0.39;
+        double soft=glass ? 0.018 : 0.087;
+        // Long overhead strip boxes, side windows, a dark rail and floor bounce.
+        double t=0.63/Math.Max(0.001,Math.Abs(rx));
+        double u=x/span+rx, v=y/span+ry*t, w=z/span+rz*t;
+        double windows=Strip(v,0.185,0.085,soft)*(0.36+0.64*Strip(Math.Sin(w*24.0),0,0.975,soft*0.58));
+        double sky=0.097+0.64*Sat(ry*0.9+0.32)+0.63*Bell((ry-0.018)*27.0);
+        double floor=0.22+0.54*Sq(ry);
+        double env=ry>0.0 ? sky : floor;
+        double ceiling=Strip(ry,0.84,0.033,soft)+0.6*Strip(ry,0.94,0.012,soft);
+        double spec=env+2.25*windows+ceiling*3.8+1.23*Bell((ry-0.44)*19.0)+0.52*Strip(u,-0.47,0.08,soft)*Sat(ry+0.26);
+        double f=1.0-Sat(nv);
+        double fresnel=(glass ? 0.145 : 0.048)+0.66*f*f*f*f*f;
+        double key=Sat(-nx*0.432+ny*0.864+nz*0.26);
+        double diffuse=0.092+0.79*key+0.26*Sat(nz*0.59+nx*0.815)+0.24*Sat(ny);
+        double height=Sat((y-baseY)/bounds[1]);
+        double ao=0.36+0.64*Smooth(height*3.76);
+        double light=ao*diffuse*(1.0-0.39*fresnel);
+        double glint=fresnel*spec*ao;
+        if (glass) { light*=0.49; glint*=0.49; }
+        if (red>0.84 && blue>0.99 && green>0.95) { glint+=2.3; }
+        return RGB(Tone(Sq(red)*light+glint*0.82),Tone(Sq(green)*light+glint*0.94),Tone(Sq(blue)*light+glint*1.1));
+    }
+    void Triangle(StudioVertex p,StudioVertex q,StudioVertex r,int rgb) {
+        double ax=q.X-p.X, ay=q.Y-p.Y, bx=r.X-p.X, by=r.Y-p.Y, det=ax*by-ay*bx;
+        if (Math.Abs(det)<1.0e-9) { return; }
+        int x0=(int)Math.Max(0.0,Math.Min(p.X,Math.Min(q.X,r.X))),x1=(int)Math.Min(Width-1,Math.Max(p.X,Math.Max(q.X,r.X)));
+        int y0=(int)Math.Max(0.0,Math.Min(p.Y,Math.Min(q.Y,r.Y))),y1=(int)Math.Min(Height-1,Math.Max(p.Y,Math.Max(q.Y,r.Y)));
+        double inv=1.0/det;
+        for (int y=y0; y<=y1; y++) {
+            for (int x=x0; x<=x1; x++) {
+                double dx=x+0.5-p.X,dy=y+0.5-p.Y;
+                double g=(dx*by-dy*bx)*inv,h=(dy*ax-dx*ay)*inv,e=1.0-g-h;
+                if (g< -0.0000001 || h< -0.0000001 || e< -0.0000001) { continue; }
+                int k=y*Width+x;
+                double d=e*p.InvZ+g*q.InvZ+h*r.InvZ;
+                if (d<=depth[k]) { continue; }
+                depth[k]=(float)d;
+                pixels[k]=Shade(e*p.Nx+g*q.Nx+h*r.Nx,e*p.Ny+g*q.Ny+h*r.Ny,e*p.Nz+g*q.Nz+h*r.Nz,
+                    (e*p.U+g*q.U+h*r.U)/d,(e*p.V+g*q.V+h*r.V)/d,(e*p.W+g*q.W+h*r.W)/d,rgb);
+            }
+        }
+    }
+    void Ground() {
+        double cameraY=distance*b-baseY;
+        for (int y=0; y<Height; y++) {
+            double v=(cy-y)/focus;
+            double k=cameraY/Math.Max(0.000001,b-a*v);
+            for (int x=0; x<Width; x++) {
+                double u=(x-cx)/focus;
+                double px=k*(c*u+s*(a+b*v))-distance*s*a;
+                double pz=k*(s*u-c*(a+b*v))+distance*c*a+centerZ-bounds[5];
+                double edge=Math.Max(0.0,Math.Abs(pz)-bounds[2]*0.431);
+                double w0=bounds[0]*0.49;
+                double shade=0.384*Bell(Sq(px/w0)+Sq(edge/w0))+0.23*Bell(Sq((px-0.47*w0)/(1.81*w0))+Sq(edge/(w0*2.05)));
+                double value=0.59+0.32*Bell((y-0.29*Height)/(0.43*Height))-shade;
+                value-=0.093*Sq((x-0.5*Width)/(0.5*Width));
+                pixels[y*Width+x]=RGB(value*0.957,value*0.991,value*1.05);
+            }
+        }
+    }
+    public byte[] Render(List<Mesh3D> parts,List<int> colors,double[] extent,bool detail,double yaw,double pitch) {
+        bounds=extent;
+        span=Math.Sqrt(Sq(bounds[0])+Sq(bounds[1])+Sq(bounds[2]));
+        c=Math.Cos(yaw); s=Math.Sin(yaw); a=Math.Cos(pitch); b=Math.Sin(pitch);
+        baseY= -bounds[1]*0.5;
+        centerZ=bounds[5]+(detail ? bounds[2]*0.332 : 0.0);
+        distance=span*(detail ? 0.603 : 1.18);
+        if (b*distance<=baseY) { throw new ArgumentException("invalid camera"); }
+        focus=1.0;
+        double x0=1.0e9,y0=1.0e9,x1= -1.0e9,y1= -1.0e9;
+        for (int k=0; k<parts.Count; k++) {
+            float[] v=parts[k].VertexArray();
+            for (int i=0; i<v.Length; i+=8) {
+                if (detail && v[i+2]<bounds[5]+bounds[2]*0.14) { continue; }
+                StudioVertex q=Project(v,i);
+                x0=Math.Min(x0,q.X); x1=Math.Max(x1,q.X); y0=Math.Min(y0,q.Y); y1=Math.Max(y1,q.Y);
+            }
+        }
+        focus=Math.Min(Width*0.911/(x1-x0),Height*0.805/(y1-y0));
+        cx=Width*0.5-0.5*(x1+x0)*focus; cy=Height*0.485-0.5*(y1+y0)*focus;
+        Ground();
+        for (int k=0; k<parts.Count; k++) {
+            float[] v=parts[k].VertexArray(); ushort[] ix=parts[k].IndexArray();
+            StudioVertex[] points=new StudioVertex[v.Length/8];
+            for (int i=0; i<points.Length; i++) { points[i]=Project(v,i*8); }
+            int rgb=colors[k]==0 ? 0xa0b6e2 : colors[k];
+            for (int i=0; i<ix.Length; i+=3) { Triangle(points[ix[i]],points[ix[i+1]],points[ix[i+2]],rgb); }
+        }
+        byte[] rgba=new byte[Width*Height];
+        for (int y=0; y<Height; y+=2) {
+            for (int x=0; x<Width; x+=2) {
+                int p=y*Width+x, j=p+x;
+                for (int channel=0; channel<3; channel++) {
+                    int shift=16-8*channel;
+                    rgba[j+channel]=(byte)((((pixels[p]>>shift)&255)+((pixels[p+1]>>shift)&255)+((pixels[p+Width]>>shift)&255)+((pixels[p+Width+1]>>shift)&255))/4);
+                }
+                rgba[j+3]=255;
+            }
+        }
+        return Png.Encode(Width/2,Height/2,rgba);
+    }
+}

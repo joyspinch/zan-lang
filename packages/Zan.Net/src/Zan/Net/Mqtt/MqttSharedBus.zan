@@ -1,0 +1,171 @@
+using System;
+using Zan.Diagnostics;
+using System.Threading;
+
+namespace Zan.Net.Mqtt;
+
+// 跨进程共享内存环形缓冲区。仅同步访问映射，投递与等待均在锁外。
+public class MqttSharedBus : IDisposable {
+    private SharedTable busTable;
+    private int ringCapacity;
+    private long lastReadSeq;
+    private object pollToken;
+    private weak MqttBroker broker;
+    private int pid;
+
+    public MqttSharedBus(MqttBroker broker, string name, int ringCapacity) {
+        if (broker == null || name == null || name.Length == 0 ||
+            ringCapacity <= 0 || ringCapacity > 1073741824 - 16) { return; }
+        this.broker = broker;
+        this.ringCapacity = ringCapacity;
+        this.pid = ProcessHost.Pid();
+        this.InitTable(name);
+    }
+
+    private bool OpenExisting(string name) {
+        SharedTable table = SharedTable.Open(name);
+        try {
+            if (!table.IsOpen()) { return false; }
+            if (table.Capacity() < this.ringCapacity + 1 || table.ColumnCount() != 5 || table.KeyBytes() != 32) {
+                return false;
+            }
+            this.busTable = table;
+            table = null;
+            return true;
+        } finally {
+            if (table != null) { table.Close(); }
+        }
+    }
+
+    private void InitTable(string name) {
+        if (this.OpenExisting(name)) { return; }
+        SharedTable table = new SharedTable(name, this.ringCapacity + 16);
+        try {
+            table.KeySize(32);
+            table.ColumnString("topic", 128);
+            table.ColumnString("payload", 2048);
+            table.ColumnInt("payloadLen");
+            table.ColumnInt("seq");
+            table.ColumnInt("srcPid");
+            if (table.Create()) {
+                this.busTable = table;
+                table = null;
+                return;
+            }
+        } finally {
+            if (table != null) { table.Close(); }
+        }
+        // 另一进程可能抢先建表。
+        this.OpenExisting(name);
+    }
+
+    public bool IsAvailable() {
+        lock (this) { return this.busTable != null; }
+    }
+
+    // 固定宽度字符串列必须留出结尾的 NUL。任意字段写失败都不提交该槽。
+    public void Broadcast(string topic, string payload, int payloadLen) {
+        if (topic == null || topic.Length == 0 || topic.Length >= 128 || payload == null ||
+            payloadLen < 0 || payloadLen > payload.Length || payload.Length >= 2048) { return; }
+        lock (this) {
+            SharedTable table = this.busTable;
+            if (table == null) { return; }
+            long seq = table.Increment("bus_meta", "seq", 1);
+            if (seq <= 0) { return; }
+            string key = "slot_" + Convert.ToString((int)(seq % (long)this.ringCapacity));
+            if (!table.SetInt(key, "seq", 0) || !table.SetString(key, "topic", topic) ||
+                !table.SetString(key, "payload", payload) || !table.SetInt(key, "payloadLen", (long)payloadLen) ||
+                !table.SetInt(key, "srcPid", (long)this.pid)) { return; }
+            table.SetInt(key, "seq", seq);
+        }
+    }
+
+    // 同步取得起始快照。每次重启使用独立标记，旧协程醒来时不能接管新轮询。
+    public void StartPolling() {
+        object token = new object();
+        lock (this) {
+            if (this.pollToken != null || this.busTable == null) { return; }
+            this.lastReadSeq = this.busTable.GetInt("bus_meta", "seq");
+            this.pollToken = token;
+        }
+        TaskScheduler.StartBackground(() => this.PollLoop(token));
+    }
+
+    // -1 停止，0 等下一轮，1 继续。读前读后核对槽序号，避免取到被覆盖的消息。
+    private int ReadNext(object token, out string topic, out string payload, out int length) {
+        topic = null;
+        payload = null;
+        length = 0;
+        lock (this) {
+            SharedTable table = this.busTable;
+            if (this.pollToken != token || table == null) { return -1; }
+            long head = table.GetInt("bus_meta", "seq");
+            if (head <= this.lastReadSeq) { return 0; }
+            long seq = this.lastReadSeq + 1;
+            if (head - seq >= (long)this.ringCapacity) { seq = head - (long)this.ringCapacity + 1; }
+            string key = "slot_" + Convert.ToString((int)(seq % (long)this.ringCapacity));
+            this.lastReadSeq = seq;
+            if (table.GetInt(key, "seq") != seq || table.GetInt(key, "srcPid") == (long)this.pid) { return 1; }
+            string t = table.GetString(key, "topic");
+            string data = table.GetString(key, "payload");
+            long size = table.GetInt(key, "payloadLen");
+            if (t == null || t.Length == 0 || data == null || size < 0 || size > (long)data.Length ||
+                table.GetInt(key, "seq") != seq) { return 1; }
+            topic = t;
+            payload = data;
+            length = (int)size;
+            return 1;
+        }
+    }
+
+    private async void PollLoop(object token) {
+        try {
+            while (true) {
+                for (int i = 0; i < this.ringCapacity; i = i + 1) {
+                    string topic;
+                    string payload;
+                    int length;
+                    int state = this.ReadNext(token, out topic, out payload, out length);
+                    if (state < 0) { return; }
+                    if (state == 0) {
+                        if (this.broker == null) { this.Dispose(); return; }
+                        break;
+                    }
+                    if (topic != null) { await this.Deliver(topic, payload, length); }
+                }
+                await Task.Delay(10);
+            }
+        } finally {
+            lock (this) {
+                if (this.pollToken == token) { this.pollToken = null; }
+            }
+        }
+    }
+
+    // 只在投递期间提升弱引用。单条失败由后台异常处理器记录，继续读取下一条。
+    private async void Deliver(string topic, string payload, int length) {
+        MqttBroker owner = this.broker;
+        if (owner == null) { this.Dispose(); return; }
+        try {
+            await owner.PublishLocal(topic, payload, length);
+        } catch (Exception ex) {
+            TaskScheduler.PublishUnobservedException(this, ex);
+        } catch {
+            TaskScheduler.PublishUnobservedException(this, new Exception("MQTT local delivery failed"));
+        }
+    }
+
+    public void Stop() {
+        lock (this) { this.pollToken = null; }
+    }
+
+    public void Dispose() {
+        SharedTable table = null;
+        lock (this) {
+            this.pollToken = null;
+            table = this.busTable;
+            this.busTable = null;
+        }
+        if (table != null) { table.Close(); }
+    }
+}

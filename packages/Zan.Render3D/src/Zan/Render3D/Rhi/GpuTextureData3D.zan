@@ -1,0 +1,276 @@
+// GpuTextureData3D.zan: 跨平台硬件压缩纹理描述（RGBA8 / BC1 / BC3 / BC5 / BC7）、标准 DDS（含 DX10 头与多级 Mip）
+// 纯 Zan 零依赖解析/打包器，以及 RGBA8 全 Mip 金字塔生成器。
+
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Render3D.Rhi;
+
+public enum GpuTextureFormat3D {
+    Rgba8Unorm = 0, // 32 bpp (4 B/px)
+    Bc1Unorm   = 1, // DXT1: 4 bpp (8 B / 4x4 block, 8:1 压缩)
+    Bc3Unorm   = 2, // DXT5: 8 bpp (16 B / 4x4 block, 4:1 压缩)
+    Bc5Unorm   = 3, // RGTC2/ATI2: 8 bpp (16 B / 4x4 block, 4:1 双通道法线贴图)
+    Bc7Unorm   = 4  // BPTC: 8 bpp (16 B / 4x4 block, 4:1 高质量 PBR 色彩/材质)
+}
+
+public sealed class GpuTextureMip3D {
+    public int Width;
+    public int Height;
+    public int RowBytes;
+    public int RowCount;
+    public int ByteSize;
+    public int DataOffset;
+}
+
+public sealed class GpuTextureData3D {
+    private const uint DdsMagic = 0x20534444u;   // "DDS "
+    private const uint FourCcDxt1 = 0x31545844u; // "DXT1"
+    private const uint FourCcDxt5 = 0x35545844u; // "DXT5"
+    private const uint FourCcAti2 = 0x32495441u; // "ATI2"
+    private const uint FourCcBc5u = 0x55354342u; // "BC5U"
+    private const uint FourCcDx10 = 0x30315844u; // "DX10"
+
+    public int Width;
+    public int Height;
+    public int MipCount;
+    public GpuTextureFormat3D Format;
+    public byte[] RawBytes;
+    public List<GpuTextureMip3D> Mips;
+
+    public GpuTextureData3D() {
+        this.Mips = new List<GpuTextureMip3D>();
+    }
+
+    public static bool IsBlockCompressed(GpuTextureFormat3D fmt) {
+        return fmt == GpuTextureFormat3D.Bc1Unorm
+            || fmt == GpuTextureFormat3D.Bc3Unorm
+            || fmt == GpuTextureFormat3D.Bc5Unorm
+            || fmt == GpuTextureFormat3D.Bc7Unorm;
+    }
+
+    public static int BlockByteSize(GpuTextureFormat3D fmt) {
+        if (fmt == GpuTextureFormat3D.Bc1Unorm) { return 8; }
+        if (fmt == GpuTextureFormat3D.Bc3Unorm || fmt == GpuTextureFormat3D.Bc5Unorm || fmt == GpuTextureFormat3D.Bc7Unorm) { return 16; }
+        return 4;
+    }
+
+    public static uint ToDxgiFormat(GpuTextureFormat3D fmt) {
+        if (fmt == GpuTextureFormat3D.Bc1Unorm) { return 71u; } // DXGI_FORMAT_BC1_UNORM
+        if (fmt == GpuTextureFormat3D.Bc3Unorm) { return 77u; } // DXGI_FORMAT_BC3_UNORM
+        if (fmt == GpuTextureFormat3D.Bc5Unorm) { return 83u; } // DXGI_FORMAT_BC5_UNORM
+        if (fmt == GpuTextureFormat3D.Bc7Unorm) { return 98u; } // DXGI_FORMAT_BC7_UNORM
+        return 28u; // DXGI_FORMAT_R8G8B8A8_UNORM
+    }
+
+    public static uint ToVkFormat(GpuTextureFormat3D fmt) {
+        if (fmt == GpuTextureFormat3D.Bc1Unorm) { return 131u; } // VK_FORMAT_BC1_RGBA_UNORM_BLOCK
+        if (fmt == GpuTextureFormat3D.Bc3Unorm) { return 137u; } // VK_FORMAT_BC3_UNORM_BLOCK
+        if (fmt == GpuTextureFormat3D.Bc5Unorm) { return 141u; } // VK_FORMAT_BC5_UNORM_BLOCK
+        if (fmt == GpuTextureFormat3D.Bc7Unorm) { return 145u; } // VK_FORMAT_BC7_UNORM_BLOCK
+        return 37u; // VK_FORMAT_R8G8B8A8_UNORM
+    }
+
+    public static int ComputeMaxMipCount(int width, int height) {
+        int m = width > height ? width : height;
+        int cnt = 1;
+        while (m > 1) { m = m >> 1; cnt = cnt + 1; }
+        return cnt;
+    }
+
+    public static void ComputeMipLayout(GpuTextureFormat3D fmt, int w, int h,
+                                        out int rowBytes, out int rowCount, out int byteSize) {
+        int cw = w > 1 ? w : 1;
+        int ch = h > 1 ? h : 1;
+        if (IsBlockCompressed(fmt)) {
+            int bx = (cw + 3) / 4;
+            int by = (ch + 3) / 4;
+            rowBytes = bx * BlockByteSize(fmt);
+            rowCount = by;
+            byteSize = rowBytes * rowCount;
+        } else {
+            rowBytes = cw * 4;
+            rowCount = ch;
+            byteSize = rowBytes * rowCount;
+        }
+    }
+
+    // 解析标准 Microsoft DDS（兼容传统 DXT1/DXT5/ATI2 FourCC 与 DX10 扩展头 BC7/BC5/RGBA8 及完整 Mip 链）。
+    public static GpuTextureData3D ParseDds(byte[] dds) {
+        if (dds == null || dds.Length < 128) { return null; }
+        if (ReadU32(dds, 0) != DdsMagic) { return null; }
+        if (ReadU32(dds, 4) != 124u) { return null; }
+
+        int height = (int)ReadU32(dds, 12);
+        int width  = (int)ReadU32(dds, 16);
+        int mipCnt = (int)ReadU32(dds, 28);
+        if (width <= 0 || height <= 0 || width > 16384 || height > 16384) { return null; }
+        if (mipCnt <= 0) { mipCnt = 1; }
+
+        uint pfFlags = ReadU32(dds, 80);
+        uint fourCc  = ReadU32(dds, 84);
+        int payloadOff = 128;
+        GpuTextureFormat3D fmt = GpuTextureFormat3D.Rgba8Unorm;
+
+        if ((pfFlags & 4u) != 0u) { // DDPF_FOURCC
+            if (fourCc == FourCcDx10) {
+                if (dds.Length < 148) { return null; }
+                uint dxgi = ReadU32(dds, 128);
+                payloadOff = 148;
+                if (dxgi == 71u || dxgi == 72u) { fmt = GpuTextureFormat3D.Bc1Unorm; }
+                else if (dxgi == 77u || dxgi == 78u) { fmt = GpuTextureFormat3D.Bc3Unorm; }
+                else if (dxgi == 83u) { fmt = GpuTextureFormat3D.Bc5Unorm; }
+                else if (dxgi == 98u || dxgi == 99u) { fmt = GpuTextureFormat3D.Bc7Unorm; }
+                else if (dxgi == 28u || dxgi == 29u) { fmt = GpuTextureFormat3D.Rgba8Unorm; }
+                else { return null; }
+            } else if (fourCc == FourCcDxt1) {
+                fmt = GpuTextureFormat3D.Bc1Unorm;
+            } else if (fourCc == FourCcDxt5) {
+                fmt = GpuTextureFormat3D.Bc3Unorm;
+            } else if (fourCc == FourCcAti2 || fourCc == FourCcBc5u) {
+                fmt = GpuTextureFormat3D.Bc5Unorm;
+            } else {
+                return null;
+            }
+        } else {
+            uint rgbBits = ReadU32(dds, 88);
+            if (rgbBits != 32u) { return null; }
+            fmt = GpuTextureFormat3D.Rgba8Unorm;
+        }
+
+        GpuTextureData3D tex = new GpuTextureData3D();
+        tex.Width = width;
+        tex.Height = height;
+        tex.Format = fmt;
+
+        int off = payloadOff;
+        int mw = width;
+        int mh = height;
+        int validMips = 0;
+        for (int m = 0; m < mipCnt; m = m + 1) {
+            int rb; int rc; int bs;
+            ComputeMipLayout(fmt, mw, mh, out rb, out rc, out bs);
+            if (off + bs > dds.Length) { break; }
+            GpuTextureMip3D mip = new GpuTextureMip3D();
+            mip.Width = mw;
+            mip.Height = mh;
+            mip.RowBytes = rb;
+            mip.RowCount = rc;
+            mip.ByteSize = bs;
+            mip.DataOffset = off - payloadOff;
+            tex.Mips.Add(mip);
+            off = off + bs;
+            validMips = validMips + 1;
+            mw = mw > 1 ? (mw >> 1) : 1;
+            mh = mh > 1 ? (mh >> 1) : 1;
+        }
+        if (validMips == 0) { return null; }
+
+        int totalPayload = off - payloadOff;
+        byte[] payload = new byte[totalPayload];
+        for (int i = 0; i < totalPayload; i = i + 1) { payload[i] = dds[payloadOff + i]; }
+        tex.MipCount = validMips;
+        tex.RawBytes = payload;
+        return tex;
+    }
+
+    // 构造带 DX10 扩展头的标准 DDS 字节流（支持 BC1/BC3/BC5/BC7/RGBA8 与多级 Mip）。
+    public static byte[] BuildDds(GpuTextureFormat3D fmt, int width, int height, int mipCount, byte[] payload) {
+        if (width <= 0 || height <= 0 || payload == null) { return null; }
+        int mips = mipCount > 0 ? mipCount : 1;
+        byte[] buf = new byte[148 + payload.Length];
+        WriteU32(buf, 0, DdsMagic);
+        WriteU32(buf, 4, 124u);
+        WriteU32(buf, 8, 0x00021007u); // CAPS | HEIGHT | WIDTH | PIXELFORMAT | MIPMAPCOUNT
+        WriteU32(buf, 12, (uint)height);
+        WriteU32(buf, 16, (uint)width);
+        int rb; int rc; int bs;
+        ComputeMipLayout(fmt, width, height, out rb, out rc, out bs);
+        WriteU32(buf, 20, (uint)bs);
+        WriteU32(buf, 28, (uint)mips);
+        WriteU32(buf, 76, 32u); // DDS_PIXELFORMAT size
+        WriteU32(buf, 80, 4u);  // DDPF_FOURCC
+        WriteU32(buf, 84, FourCcDx10);
+        WriteU32(buf, 108, 0x00401008u); // COMPLEX | TEXTURE | MIPMAP
+        // DDS_HEADER_DXT10 (20B @ 128)
+        WriteU32(buf, 128, ToDxgiFormat(fmt));
+        WriteU32(buf, 132, 3u); // D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        WriteU32(buf, 136, 0u);
+        WriteU32(buf, 140, 1u); // arraySize
+        WriteU32(buf, 144, 0u);
+        for (int i = 0; i < payload.Length; i = i + 1) { buf[148 + i] = payload[i]; }
+        return buf;
+    }
+
+    // 为 RGBA8 贴图自动生成完整 2×2 盒式滤波 Mipmap 金字塔（100% 跨平台，供 D3D12/Vulkan 一次性上传全部 Mip）。
+    public static GpuTextureData3D GenerateRgba8MipChain(int width, int height, byte[] baseRgba) {
+        if (width <= 0 || height <= 0 || baseRgba == null || baseRgba.Length < width * height * 4) { return null; }
+        int mipCnt = ComputeMaxMipCount(width, height);
+        int totalBytes = 0;
+        int mw = width; int mh = height;
+        List<GpuTextureMip3D> mips = new List<GpuTextureMip3D>();
+        for (int m = 0; m < mipCnt; m = m + 1) {
+            GpuTextureMip3D info = new GpuTextureMip3D();
+            info.Width = mw;
+            info.Height = mh;
+            info.RowBytes = mw * 4;
+            info.RowCount = mh;
+            info.ByteSize = mw * mh * 4;
+            info.DataOffset = totalBytes;
+            mips.Add(info);
+            totalBytes = totalBytes + info.ByteSize;
+            mw = mw > 1 ? (mw >> 1) : 1;
+            mh = mh > 1 ? (mh >> 1) : 1;
+        }
+
+        byte[] raw = new byte[totalBytes];
+        int baseLen = width * height * 4;
+        for (int i = 0; i < baseLen; i = i + 1) { raw[i] = baseRgba[i]; }
+
+        for (int m = 1; m < mipCnt; m = m + 1) {
+            GpuTextureMip3D prev = mips[m - 1];
+            GpuTextureMip3D cur  = mips[m];
+            int pw = prev.Width;
+            int ph = prev.Height;
+            int pOff = prev.DataOffset;
+            int cOff = cur.DataOffset;
+            for (int y = 0; y < cur.Height; y = y + 1) {
+                int sy0 = y * 2;
+                int sy1 = sy0 + 1 < ph ? sy0 + 1 : sy0;
+                for (int x = 0; x < cur.Width; x = x + 1) {
+                    int sx0 = x * 2;
+                    int sx1 = sx0 + 1 < pw ? sx0 + 1 : sx0;
+                    int i00 = pOff + (sy0 * pw + sx0) * 4;
+                    int i10 = pOff + (sy0 * pw + sx1) * 4;
+                    int i01 = pOff + (sy1 * pw + sx0) * 4;
+                    int i11 = pOff + (sy1 * pw + sx1) * 4;
+                    int dst = cOff + (y * cur.Width + x) * 4;
+                    raw[dst + 0] = (byte)(((int)raw[i00 + 0] + (int)raw[i10 + 0] + (int)raw[i01 + 0] + (int)raw[i11 + 0] + 2) >> 2);
+                    raw[dst + 1] = (byte)(((int)raw[i00 + 1] + (int)raw[i10 + 1] + (int)raw[i01 + 1] + (int)raw[i11 + 1] + 2) >> 2);
+                    raw[dst + 2] = (byte)(((int)raw[i00 + 2] + (int)raw[i10 + 2] + (int)raw[i01 + 2] + (int)raw[i11 + 2] + 2) >> 2);
+                    raw[dst + 3] = (byte)(((int)raw[i00 + 3] + (int)raw[i10 + 3] + (int)raw[i01 + 3] + (int)raw[i11 + 3] + 2) >> 2);
+                }
+            }
+        }
+
+        GpuTextureData3D tex = new GpuTextureData3D();
+        tex.Width = width;
+        tex.Height = height;
+        tex.MipCount = mipCnt;
+        tex.Format = GpuTextureFormat3D.Rgba8Unorm;
+        tex.RawBytes = raw;
+        tex.Mips = mips;
+        return tex;
+    }
+
+    private static uint ReadU32(byte[] b, int off) {
+        return (uint)b[off] | ((uint)b[off + 1] << 8) | ((uint)b[off + 2] << 16) | ((uint)b[off + 3] << 24);
+    }
+
+    private static void WriteU32(byte[] b, int off, uint v) {
+        b[off]     = (byte)(v & 0xFFu);
+        b[off + 1] = (byte)((v >> 8) & 0xFFu);
+        b[off + 2] = (byte)((v >> 16) & 0xFFu);
+        b[off + 3] = (byte)((v >> 24) & 0xFFu);
+    }
+}

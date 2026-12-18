@@ -1,0 +1,292 @@
+using System;
+using System.IO;
+using System.Diagnostics;
+using Zan.Net;
+using Zan.Net.Sockets;
+using Zan.Net.Http;
+using Zan.Net.Tls;
+using System.Threading;
+
+namespace Zan.Net.Http.Client;
+
+// HTTP/HTTPS 连接池。activeCount 同时计入建连许可与在途请求。
+public class HttpConnectionPool : IDisposable {
+    private int maxConnections;
+    private int maxIdleConnections;
+    private long idleTimeoutMs;
+    private long maxLifetimeMs;
+    // A stable monitor outlives all waiters and late returns, including after Dispose.
+    private object sync;
+    private long closedThroughUs;
+    private List<PooledHttpConnection> idleList;
+    private int activeCount;
+    private int waitCount;
+    private Gate gate;
+    private bool allowOverflow;
+    private bool disposed;
+    private long statRented;
+    private long statReused;
+    private long statCreated;
+    private long statWaitTimeouts;
+
+    public HttpConnectionPool(int maxConnections, int maxIdleConnections, long idleTimeoutMs, long maxLifetimeMs) {
+        this.maxConnections = maxConnections > 0 ? maxConnections : 32;
+        this.maxIdleConnections = maxIdleConnections > 0 ? maxIdleConnections : 16;
+        this.idleTimeoutMs = idleTimeoutMs > 0 ? idleTimeoutMs : (long)NetConstants.TimeoutTotalBudgetMs;
+        this.maxLifetimeMs = maxLifetimeMs > 0 ? maxLifetimeMs : (long)(5 * NetConstants.TimeoutTotalBudgetMs);
+        this.sync = new object();
+        this.closedThroughUs = -1;
+        this.idleList = new List<PooledHttpConnection>();
+        this.activeCount = 0;
+        this.waitCount = 0;
+        this.gate = new Gate();
+        this.allowOverflow = false;
+        this.disposed = false;
+        this.statRented = 0;
+        this.statReused = 0;
+        this.statCreated = 0;
+        this.statWaitTimeouts = 0;
+    }
+
+    public static HttpConnectionPool CreateDefault() {
+        return new HttpConnectionPool(32, 16, (long)NetConstants.TimeoutTotalBudgetMs, (long)(5 * NetConstants.TimeoutTotalBudgetMs));
+    }
+
+    public int MaxConnections() { lock (this.sync) { return this.maxConnections; } }
+    public int MaxIdleConnections() { lock (this.sync) { return this.maxIdleConnections; } }
+    public long IdleTimeoutMs() { lock (this.sync) { return this.idleTimeoutMs; } }
+    public long MaxLifetimeMs() { lock (this.sync) { return this.maxLifetimeMs; } }
+    public bool AllowsOverflow() { lock (this.sync) { return this.allowOverflow; } }
+    public void SetAllowOverflow(bool allow) { lock (this.sync) { this.allowOverflow = allow; } }
+
+    private static long ToMicros(long ms) {
+        return ms > long.MaxValue / 1000L ? long.MaxValue : ms * 1000L;
+    }
+
+    private static void DisposeList(List<PooledHttpConnection> list) {
+        if (list == null) { return; }
+        for (int i = 0; i < list.Count; i++) { list[i].Dispose(); }
+    }
+
+    public void SetLimits(int maxConnections, int maxIdleConnections, long idleTimeoutMs, long maxLifetimeMs) {
+        List<PooledHttpConnection> excess = null;
+        bool wake = false;
+        lock (this.sync) {
+            if (this.disposed) { return; }
+            if (maxConnections > 0) {
+                wake = maxConnections > this.maxConnections && this.waitCount > 0;
+                this.maxConnections = maxConnections;
+            }
+            if (maxIdleConnections > 0) { this.maxIdleConnections = maxIdleConnections; }
+            if (idleTimeoutMs > 0) { this.idleTimeoutMs = idleTimeoutMs; }
+            if (maxLifetimeMs > 0) { this.maxLifetimeMs = maxLifetimeMs; }
+            // Preserve in-flight requests and keep the most recently returned idle connections.
+            int keep = Math.Max(0, Math.Min(this.maxIdleConnections, this.maxConnections - this.activeCount));
+            int drop = this.idleList.Count - keep;
+            if (drop > 0) {
+                excess = new List<PooledHttpConnection>(drop);
+                for (int i = 0; i < drop; i++) { excess.Add(this.idleList[i]); }
+                this.idleList.RemoveRange(0, drop);
+            }
+        }
+        if (wake) { this.gate.SignalAll(); }
+        HttpConnectionPool.DisposeList(excess);
+    }
+
+    public PooledHttpConnection TryRentOrPermitSync(out bool hasPermit, bool skipProbe = false) {
+        return this.TryRent(true, skipProbe, out hasPermit);
+    }
+
+    public PooledHttpConnection TryRentIdle() {
+        bool unused;
+        return this.TryRent(false, false, out unused);
+    }
+
+    private PooledHttpConnection TryRent(bool allowCreate, bool skipProbe, out bool hasPermit) {
+        hasPermit = false;
+        while (true) {
+            List<PooledHttpConnection> expired = null;
+            PooledHttpConnection candidate = null;
+            bool wake = false;
+            lock (this.sync) {
+                if (this.disposed || this.activeCount >= this.maxConnections) { return null; }
+                if (this.idleList.Count > 0) {
+                    long nowUs = Socket.NativeMonotonicUs();
+                    long idleUs = HttpConnectionPool.ToMicros(this.idleTimeoutMs);
+                    long lifeUs = HttpConnectionPool.ToMicros(this.maxLifetimeMs);
+                    while (this.idleList.Count > 0) {
+                        int last = this.idleList.Count - 1;
+                        PooledHttpConnection conn = this.idleList[last];
+                        this.idleList.RemoveAt(last);
+                        if (!conn.IsExpiredAt(nowUs, idleUs, lifeUs) && conn.IsHealthyBase()) {
+                            conn.returnedToPool = false;
+                            candidate = conn;
+                            this.statReused++;
+                            break;
+                        }
+                        if (expired == null) { expired = new List<PooledHttpConnection>(); }
+                        expired.Add(conn);
+                    }
+                }
+                if (candidate == null && allowCreate) {
+                    this.statCreated++;
+                    hasPermit = true;
+                }
+                if (candidate != null || hasPermit) {
+                    this.activeCount++;
+                    this.statRented++;
+                }
+                wake = expired != null && this.waitCount > 0 && this.activeCount < this.maxConnections;
+            }
+            if (wake) { this.gate.SignalAll(); }
+            HttpConnectionPool.DisposeList(expired);
+            if (candidate == null || skipProbe || !Socket.IsReadable(candidate.conn.GetSocket())) {
+                return candidate;
+            }
+            lock (this.sync) {
+                if (this.activeCount > 0) { this.activeCount--; }
+                this.statReused--;
+                this.statRented--;
+                wake = this.waitCount > 0;
+            }
+            if (wake) { this.gate.Signal(); }
+            candidate.Dispose();
+        }
+    }
+
+    // 返回连接或创建许可（null）。调用方仅在等待超时且允许溢出时降级到单次请求。
+    public async PooledHttpConnection RentOrPermitAsync(int timeoutMs) {
+        long budget = timeoutMs > 0 ? (long)timeoutMs : (long)NetConstants.TimeoutConnectMs;
+        long startMs = Stopwatch.GetMilliseconds();
+        while (true) {
+            bool hasPermit;
+            PooledHttpConnection conn = this.TryRentOrPermitSync(out hasPermit);
+            if (conn != null || hasPermit) { return conn; }
+            long remain = budget - (Stopwatch.GetMilliseconds() - startMs);
+            bool wait = false;
+            lock (this.sync) {
+                if (this.disposed) {
+                    throw new InvalidOperationException("HttpConnectionPool is closed or disposed");
+                }
+                if (remain <= 0) {
+                    this.statWaitTimeouts++;
+                    throw new HttpRequestException("connection pool wait timeout: all "
+                        + Convert.ToString(this.maxConnections) + " connections are busy");
+                }
+                // Recheck after the failed rent. Gate retains a signal between registration and Wait.
+                if (this.activeCount >= this.maxConnections) {
+                    this.waitCount++;
+                    wait = true;
+                }
+            }
+            if (wait) {
+                try { await this.gate.Wait(remain > 2000L ? 2000 : (int)remain); }
+                finally { lock (this.sync) { this.waitCount--; } }
+            }
+        }
+    }
+
+    public bool TryAcquirePermit() {
+        lock (this.sync) {
+            if (this.disposed || this.activeCount >= this.maxConnections - this.idleList.Count) { return false; }
+            this.activeCount++;
+            this.statCreated++;
+            this.statRented++;
+            return true;
+        }
+    }
+
+    public void Return(PooledHttpConnection conn, bool reusable) {
+        if (conn == null) { return; }
+        bool keep = false;
+        bool wake = false;
+        lock (this.sync) {
+            if (conn.returnedToPool) { return; }
+            conn.returnedToPool = true;
+            if (this.activeCount > 0) { this.activeCount--; }
+            if (reusable && !this.disposed && conn.createdAtUs > this.closedThroughUs
+                && this.idleList.Count < this.maxIdleConnections
+                && this.activeCount < this.maxConnections - this.idleList.Count && conn.IsHealthyBase()) {
+                // Time spent processing a request does not count as idle time.
+                long nowUs = Socket.NativeMonotonicUs();
+                if (!conn.IsExpiredAt(nowUs, 0, HttpConnectionPool.ToMicros(this.maxLifetimeMs))) {
+                    conn.TouchAt(nowUs);
+                    this.idleList.Add(conn);
+                    keep = true;
+                }
+            }
+            wake = this.waitCount > 0 && this.activeCount < this.maxConnections;
+        }
+        if (wake) { this.gate.Signal(); }
+        if (!keep) { conn.Dispose(); }
+    }
+
+    public void ReleasePermit() {
+        bool wake = false;
+        lock (this.sync) {
+            if (this.activeCount <= 0) { return; }
+            this.activeCount--;
+            wake = this.waitCount > 0 && this.activeCount < this.maxConnections;
+        }
+        if (wake) { this.gate.Signal(); }
+    }
+
+    // Drain the idle generation. Active permits stay charged until their owners return them.
+    public void CloseAll() {
+        List<PooledHttpConnection> idle;
+        lock (this.sync) {
+            if (this.disposed) { return; }
+            this.closedThroughUs = Socket.NativeMonotonicUs();
+            if (this.idleList.Count == 0) { return; }
+            idle = this.idleList;
+            this.idleList = new List<PooledHttpConnection>();
+        }
+        HttpConnectionPool.DisposeList(idle);
+    }
+
+    public int ActiveCount() { lock (this.sync) { return this.activeCount; } }
+    public int IdleCount() { lock (this.sync) { return this.idleList.Count; } }
+    public long TotalRented() { lock (this.sync) { return this.statRented; } }
+    public long TotalReused() { lock (this.sync) { return this.statReused; } }
+    public long TotalCreated() { lock (this.sync) { return this.statCreated; } }
+    public long TotalWaitTimeouts() { lock (this.sync) { return this.statWaitTimeouts; } }
+
+    public int SweepExpired() {
+        List<PooledHttpConnection> expired = null;
+        lock (this.sync) {
+            if (this.disposed || this.idleList.Count == 0) { return 0; }
+            long nowUs = Socket.NativeMonotonicUs();
+            long idleUs = HttpConnectionPool.ToMicros(this.idleTimeoutMs);
+            long lifeUs = HttpConnectionPool.ToMicros(this.maxLifetimeMs);
+            int live = 0;
+            for (int i = 0; i < this.idleList.Count; i++) {
+                PooledHttpConnection conn = this.idleList[i];
+                if (conn.IsExpiredAt(nowUs, idleUs, lifeUs) || !conn.IsHealthy()) {
+                    if (expired == null) { expired = new List<PooledHttpConnection>(); }
+                    expired.Add(conn);
+                } else {
+                    if (live != i) { this.idleList[live] = conn; }
+                    live++;
+                }
+            }
+            if (expired == null) { return 0; }
+            this.idleList.RemoveRange(live, this.idleList.Count - live);
+        }
+        HttpConnectionPool.DisposeList(expired);
+        return expired.Count;
+    }
+
+    public void Dispose() {
+        List<PooledHttpConnection> idle;
+        lock (this.sync) {
+            if (this.disposed) { return; }
+            this.disposed = true;
+            this.activeCount = 0;
+            idle = this.idleList;
+            this.idleList = new List<PooledHttpConnection>();
+        }
+        this.gate.SignalAll();
+        this.gate.Close();
+        HttpConnectionPool.DisposeList(idle);
+    }
+}

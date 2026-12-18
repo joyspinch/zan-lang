@@ -1,0 +1,434 @@
+using System;
+using System.Text;
+using System.Threading;
+
+namespace Zan.Desktop.Input;
+
+// 后台输入模拟:向目标窗口的消息队列投递 WM_ 消息,不移动真实鼠标、
+// 不占用真实键盘,用户照常操作其他程序。Windows 实现,其他平台抛
+// PlatformNotSupportedException。
+// // 向记事本发送文本与按键(不抢焦点、不动鼠标)
+// nint hwnd = Background.FindWindowByTitle("无标题 - 记事本");
+// Background.SendText(hwnd, "后台输入,不影响鼠标键盘");
+// 实现分类(前台 vs 后台):
+// - 前台模拟(System.Input.Mouse / Keyboard):SendInput 注入,事件进入
+// 系统输入队列,会真实移动鼠标、占用键盘;
+// - 后台模拟(本类):PostMessage 投递 WM_KEYDOWN / WM_CHAR /
+// WM_LBUTTONDOWN 等到指定窗口。事件不进系统输入队列,目标窗口收到
+// 消息时按收到标准窗口消息处理(普通 Win32 / 控件 / UI 框架都响应)。
+// 注意:DirectInput / 低层输入的游戏通常不读窗口消息,后台模拟对它们
+// 无效;这是所有消息级注入的固有限制。
+// 窗口查找:按标题 / 类名 / 子窗口定位,坐标一律是目标窗口客户区坐标。
+public class Background {
+    #if WINDOWS
+    [DllImport("user32", EntryPoint = "PostMessageW")]
+    private static extern long WinPostMessage(nint hwnd, long msg, long wparam, long lparam);
+
+    [DllImport("user32", EntryPoint = "SendMessageW")]
+    private static extern long WinSendMessage(nint hwnd, long msg, long wparam, long lparam);
+
+    [DllImport("user32", EntryPoint = "FindWindowW")]
+    private static extern nint WinFindWindow(nint cls, nint title);
+
+    [DllImport("user32", EntryPoint = "FindWindowExW")]
+    private static extern nint WinFindWindowEx(nint parent, nint after, nint cls, nint title);
+
+    [DllImport("user32", EntryPoint = "MapVirtualKeyW")]
+    private static extern int WinMapVirtualKey(int vk, int mapType);
+
+    // WM_ 消息常量(winuser.h)。
+    // WM_KEYDOWN(0x100)。
+    private static long WM_KEYDOWN() { return 0x100; }
+    // WM_KEYUP(0x101)。
+    private static long WM_KEYUP() { return 0x101; }
+    // WM_CHAR(0x102)。
+    private static long WM_CHAR() { return 0x102; }
+    // WM_MOUSEMOVE(0x200)。
+    private static long WM_MOUSEMOVE() { return 0x200; }
+    // WM_LBUTTONDOWN(0x201)。
+    private static long WM_LBUTTONDOWN() { return 0x201; }
+    // WM_LBUTTONUP(0x202)。
+    private static long WM_LBUTTONUP() { return 0x202; }
+    // WM_LBUTTONDBLCLK(0x203)。
+    private static long WM_LBUTTONDBLCLK() { return 0x203; }
+    // WM_RBUTTONDOWN(0x204)。
+    private static long WM_RBUTTONDOWN() { return 0x204; }
+    // WM_RBUTTONUP(0x205)。
+    private static long WM_RBUTTONUP() { return 0x205; }
+    // WM_MBUTTONDOWN(0x207)。
+    private static long WM_MBUTTONDOWN() { return 0x207; }
+    // WM_MBUTTONUP(0x208)。
+    private static long WM_MBUTTONUP() { return 0x208; }
+    // WM_MOUSEWHEEL(0x20A)。
+    private static long WM_MOUSEWHEEL() { return 0x20A; }
+    // WM_XBUTTONDOWN(0x20B)。
+    private static long WM_XBUTTONDOWN() { return 0x20B; }
+    // WM_XBUTTONUP(0x20C)。
+    private static long WM_XBUTTONUP() { return 0x20C; }
+
+    // MAPVK_* 映射类型。
+    // MAPVK_VK_TO_VSC_EX(4)：虚拟键 → 扩展扫描码。
+    private static int MapVkToVscEx() { return 4; }
+
+    // 修饰键按下状态(鼠标消息 wParam)。
+    // MK_LBUTTON(0x1)：左键按下。
+    private static long MK_LBUTTON() { return 0x1; }
+    // MK_RBUTTON(0x2)：右键按下。
+    private static long MK_RBUTTON() { return 0x2; }
+    // MK_MBUTTON(0x10)：中键按下。
+    private static long MK_MBUTTON() { return 0x10; }
+    // MK_XBUTTON1(0x20)：第一个扩展键按下。
+    private static long MK_XBUTTON1() { return 0x20; }
+    // MK_XBUTTON2(0x40)：第二个扩展键按下。
+    private static long MK_XBUTTON2() { return 0x40; }
+    #else
+    private static void ThrowNotSupported() {
+        throw new PlatformNotSupportedException(
+            "Background window input injection via HWND message queue is only supported on Windows.");
+    }
+    #endif
+
+    // ---- 窗口查找 ----
+
+    // 顶层窗口句柄,标题匹配(大小写不敏感,子串/全串看系统);
+    // 0 = 未找到。标题为中文也可(内部转 UTF-16)。
+    public static nint FindWindowByTitle(string title) {
+        #if WINDOWS
+        nint wTitle = (title != null && title.Length > 0) ? Wide.Of(title) : (nint)0;
+        try {
+            return Background.WinFindWindow((nint)0, wTitle);
+        } finally {
+            if (wTitle != 0) { Wide.Free(wTitle); }
+        }
+        #else
+        Background.ThrowNotSupported();
+        return (nint)0;
+        #endif
+    }
+
+    // 顶层窗口句柄,按窗口类名匹配;0 = 未找到。
+    // 常用类名:"Notepad"、"ConsoleWindowClass"、"Chrome_WidgetWin_1"。
+    public static nint FindWindowByClass(string cls) {
+        #if WINDOWS
+        nint wCls = (cls != null && cls.Length > 0) ? Wide.Of(cls) : (nint)0;
+        try {
+            return Background.WinFindWindow(wCls, (nint)0);
+        } finally {
+            if (wCls != 0) { Wide.Free(wCls); }
+        }
+        #else
+        Background.ThrowNotSupported();
+        return (nint)0;
+        #endif
+    }
+
+    // `parent` 的直接子窗口(类名与标题都匹配才返回;传 "" 表示
+    // 不限定该项);0 = 未找到。
+    public static nint FindChild(nint parent, string cls, string title) {
+        #if WINDOWS
+        nint wCls = (cls != null && cls.Length > 0) ? Wide.Of(cls) : (nint)0;
+        nint wTitle = (title != null && title.Length > 0) ? Wide.Of(title) : (nint)0;
+        try {
+            return Background.WinFindWindowEx(parent, (nint)0, wCls, wTitle);
+        } finally {
+            if (wCls != 0) { Wide.Free(wCls); }
+            if (wTitle != 0) { Wide.Free(wTitle); }
+        }
+        #else
+        Background.ThrowNotSupported();
+        return (nint)0;
+        #endif
+    }
+
+    // ---- 键盘(PostMessage 异步投递) ----
+
+    // 向 `hwnd` 发送按键按下(WM_KEYDOWN,带扫描码)。
+    // 返回消息是否成功投递。
+    public static bool KeyDown(nint hwnd, int vk) {
+        #if WINDOWS
+        if (hwnd == 0) { return false; }
+        return Background.Post(hwnd, Background.WM_KEYDOWN(), (long)vk,
+            Background.KeyLParam(vk, false));
+        #else
+        Background.ThrowNotSupported();
+        return false;
+        #endif
+    }
+
+    // 向 `hwnd` 发送按键抬起(WM_KEYUP)。
+    public static bool KeyUp(nint hwnd, int vk) {
+        #if WINDOWS
+        if (hwnd == 0) { return false; }
+        return Background.Post(hwnd, Background.WM_KEYUP(), (long)vk,
+            Background.KeyLParam(vk, true));
+        #else
+        Background.ThrowNotSupported();
+        return false;
+        #endif
+    }
+
+    // 向 `hwnd` 发送一次按下+抬起。
+    public static bool KeyPress(nint hwnd, int vk) {
+        bool a = Background.KeyDown(hwnd, vk);
+        bool b = Background.KeyUp(hwnd, vk);
+        return a && b;
+    }
+
+    // 向 `hwnd` 连续发送 `n` 次按下+抬起。
+    public static bool Repeat(nint hwnd, int vk, int n) {
+        bool ok = true;
+        for (int i = 0; i < n; i = i + 1) {
+            if (!Background.KeyPress(hwnd, vk)) { ok = false; }
+        }
+        return ok;
+    }
+
+    // 向 `hwnd` 发送一个字符(WM_CHAR,Unicode 码点)。
+    // 支持中文等多字节 UTF-8 字符;一次一个字符。
+    public static bool SendChar(nint hwnd, string ch) {
+        #if WINDOWS
+        if (hwnd == 0 || ch == null || ch.Length == 0) { return false; }
+        long res = Encoding.DecodeCodePointFast(ch, 0);
+        int cp = (int)(res & 0xFFFFFFFFL);
+        return Background.SendCodePoint(hwnd, cp);
+        #else
+        Background.ThrowNotSupported();
+        return false;
+        #endif
+    }
+
+    // 向 `hwnd` 发送整段文本(逐字 WM_CHAR;BMP 单发,代理对拆
+    // 两个 UTF-16 单元)。返回是否全部投递成功。
+    public static bool SendText(nint hwnd, string text) {
+        #if WINDOWS
+        if (hwnd == 0 || text == null) { return false; }
+        bool ok = true;
+        int i = 0;
+        while (i < text.Length) {
+            long res = Encoding.DecodeCodePointFast(text, i);
+            int w = (int)(res >> 32);
+            if (w <= 0) { break; }
+            int cp = (int)(res & 0xFFFFFFFFL);
+            if (!Background.SendCodePoint(hwnd, cp)) { ok = false; }
+            i = i + w;
+        }
+        return ok;
+        #else
+        Background.ThrowNotSupported();
+        return false;
+        #endif
+    }
+
+    // 后台版按键宏,语法与 Keyboard.Send 相同:花括号按键名
+    // (修饰键保持按下直到宏结束,逆序释放)与字面文本;单字符可打印按键
+    // 按键发,其余文本按 WM_CHAR 发。
+    public static bool SendMacro(nint hwnd, string macro) {
+        #if WINDOWS
+        if (hwnd == 0 || macro == null) { return false; }
+        List<int> held = new List<int>();
+        bool ok = true;
+        int i = 0;
+        int len = macro.Length;
+        while (i < len) {
+            int b0 = macro[i] & 255;
+            if (b0 == 123) { // '{'
+                int close = macro.IndexOf("}", i + 1);
+                if (close < 0) { break; }  // 未闭合花括号:停止
+                string name = macro.Substring(i + 1, close - i - 1);
+                int vk = Keyboard.VK(name);
+                if (vk != 0) {
+                    if (!Background.KeyDown(hwnd, vk)) { ok = false; }
+                    held.Add(vk);
+                }
+                i = close + 1;
+            } else if (b0 == 125) { // '}'
+                i = i + 1;  // 孤立右花括号:忽略
+            } else {
+                int b = macro.IndexOf("{", i);
+                if (b < 0) { b = len; }
+                if (b - i == 1) {
+                    int c = macro[i] & 255;
+                    if ((c >= 0x61 && c <= 0x7A) || (c >= 0x41 && c <= 0x5A)
+                        || (c >= 0x30 && c <= 0x39)) {
+                        int vk = (c >= 0x61 && c <= 0x7A) ? (c - 0x20) : c;
+                        if (!Background.KeyPress(hwnd, vk)) { ok = false; }
+                        i = b;
+                        continue;
+                    }
+                }
+                string text = macro.Substring(i, b - i);
+                if (text != "") {
+                    if (!Background.SendText(hwnd, text)) { ok = false; }
+                }
+                i = b;
+            }
+        }
+        int j = held.Count - 1;
+        while (j >= 0) {
+            if (!Background.KeyUp(hwnd, held[j])) { ok = false; }
+            j = j - 1;
+        }
+        return ok;
+        #else
+        Background.ThrowNotSupported();
+        return false;
+        #endif
+    }
+
+    // ---- 鼠标(PostMessage 异步投递,坐标为客户区) ----
+
+    // 向 `hwnd` 客户区坐标 (x, y) 发送鼠标移动(WM_MOUSEMOVE)。
+    public static bool MouseMove(nint hwnd, int x, int y) {
+        #if WINDOWS
+        if (hwnd == 0) { return false; }
+        return Background.Post(hwnd, Background.WM_MOUSEMOVE(), 0,
+            Background.CoordLParam(x, y));
+        #else
+        Background.ThrowNotSupported();
+        return false;
+        #endif
+    }
+
+    // 向 `hwnd` 客户区坐标 (x, y) 发送按键按下(WM_*BUTTONDOWN)。
+    // `按钮` 用 Mouse.Left()/Middle()/Right()/XButton1()/XButton2()。
+    public static bool MouseDown(nint hwnd, int button, int x, int y) {
+        #if WINDOWS
+        if (hwnd == 0) { return false; }
+        long msg = Background.ButtonMsg(button, true);
+        if (msg == 0) { return false; }
+        return Background.Post(hwnd, msg, Background.ButtonWParam(button),
+            Background.CoordLParam(x, y));
+        #else
+        Background.ThrowNotSupported();
+        return false;
+        #endif
+    }
+
+    // 向 `hwnd` 客户区坐标 (x, y) 发送按键抬起(WM_*BUTTONUP)。
+    public static bool MouseUp(nint hwnd, int button, int x, int y) {
+        #if WINDOWS
+        if (hwnd == 0) { return false; }
+        long msg = Background.ButtonMsg(button, false);
+        if (msg == 0) { return false; }
+        return Background.Post(hwnd, msg, Background.ButtonWParam(button),
+            Background.CoordLParam(x, y));
+        #else
+        Background.ThrowNotSupported();
+        return false;
+        #endif
+    }
+
+    // 向 `hwnd` 客户区坐标 (x, y) 发送一次按下+抬起。
+    public static bool MouseClick(nint hwnd, int button, int x, int y) {
+        bool a = Background.MouseDown(hwnd, button, x, y);
+        bool b = Background.MouseUp(hwnd, button, x, y);
+        return a && b;
+    }
+
+    // 向 `hwnd` 发送滚轮(WM_MOUSEWHEEL)。`delta` 是滚动量,
+    // 正数向上,通常 ±120 或倍数;位置可选,0,0 用当前客户区(0,0)。
+    public static bool MouseWheel(nint hwnd, int delta, int x, int y) {
+        #if WINDOWS
+        if (hwnd == 0) { return false; }
+        long wparam = ((long)(delta & 0xFFFF)) << 16;
+        return Background.Post(hwnd, Background.WM_MOUSEWHEEL(), wparam,
+            Background.CoordLParam(x, y));
+        #else
+        Background.ThrowNotSupported();
+        return false;
+        #endif
+    }
+
+    // ---- 同步变体(SendMessage:等待目标处理完再返回) ----
+
+    // 同步发送一次按键(按下+抬起),等待目标窗口过程处理完。
+    // 适合需要确保目标先收到再继续的脚本;比 PostMessage 慢。
+    public static bool SyncKeyPress(nint hwnd, int vk) {
+        #if WINDOWS
+        if (hwnd == 0) { return false; }
+        Background.WinSendMessage(hwnd, Background.WM_KEYDOWN(), (long)vk,
+            Background.KeyLParam(vk, false));
+        Background.WinSendMessage(hwnd, Background.WM_KEYUP(), (long)vk,
+            Background.KeyLParam(vk, true));
+        return true;
+        #else
+        Background.ThrowNotSupported();
+        return false;
+        #endif
+    }
+
+    // 同步发送一次鼠标点击(按下+抬起),等待目标处理完。
+    public static bool SyncMouseClick(nint hwnd, int button, int x, int y) {
+        #if WINDOWS
+        if (hwnd == 0) { return false; }
+        long msgD = Background.ButtonMsg(button, true);
+        long msgU = Background.ButtonMsg(button, false);
+        if (msgD == 0 || msgU == 0) { return false; }
+        Background.WinSendMessage(hwnd, msgD, Background.ButtonWParam(button),
+            Background.CoordLParam(x, y));
+        Background.WinSendMessage(hwnd, msgU, Background.ButtonWParam(button),
+            Background.CoordLParam(x, y));
+        return true;
+        #else
+        Background.ThrowNotSupported();
+        return false;
+        #endif
+    }
+
+    #if WINDOWS
+    // PostMessage 包装；返回消息是否成功进入目标队列。
+    private static bool Post(nint hwnd, long msg, long wparam, long lparam) {
+        return Background.WinPostMessage(hwnd, msg, wparam, lparam) != 0;
+    }
+
+    // WM_KEYDOWN/UP 的 lParam:低位重复计数,扫描码(扩展键带
+    // 0x100 前缀,来自 MAPVK_VK_TO_VSC_EX),抬起置位 30/31 位。
+    private static long KeyLParam(int vk, bool up) {
+        int scan = Background.WinMapVirtualKey(vk, Background.MapVkToVscEx());
+        long lparam = ((long)(scan & 0xFF)) << 16;
+        if ((scan & 0x100) != 0) { lparam = lparam | 0x1000000; }
+        if (up) { lparam = lparam | (((long)1) << 30) | (((long)1) << 31); }
+        else { lparam = lparam | 1; }
+        return lparam;
+    }
+
+    // 客户区坐标 (x, y) → lParam(低 16 位 x,高 16 位 y)。
+    private static long CoordLParam(int x, int y) {
+        return (((long)y & 0xFFFF) << 16) | ((long)x & 0xFFFF);
+    }
+
+    // 鼠标按钮 → WM_*BUTTONDOWN/UP 消息;未知按钮返回 0。
+    private static long ButtonMsg(int button, bool down) {
+        if (button == 0) { return down ? Background.WM_LBUTTONDOWN() : Background.WM_LBUTTONUP(); }
+        if (button == 1) { return down ? Background.WM_MBUTTONDOWN() : Background.WM_MBUTTONUP(); }
+        if (button == 2) { return down ? Background.WM_RBUTTONDOWN() : Background.WM_RBUTTONUP(); }
+        if (button == 3) { return down ? Background.WM_XBUTTONDOWN() : Background.WM_XBUTTONUP(); }
+        if (button == 4) { return down ? Background.WM_XBUTTONDOWN() : Background.WM_XBUTTONUP(); }
+        return 0;
+    }
+
+    // 鼠标按钮 → 按下状态 wParam(修饰键位;X1/X2 高 16 位)。
+    private static long ButtonWParam(int button) {
+        if (button == 0) { return Background.MK_LBUTTON(); }
+        if (button == 1) { return Background.MK_MBUTTON(); }
+        if (button == 2) { return Background.MK_RBUTTON(); }
+        if (button == 3) { return Background.MK_XBUTTON1() | (1L << 16); }
+        if (button == 4) { return Background.MK_XBUTTON2() | (2L << 16); }
+        return 0;
+    }
+
+    // 码点 → WM_CHAR:BMP 单发,代理对拆两个 UTF-16 单元。
+    private static bool SendCodePoint(nint hwnd, int cp) {
+        if (cp <= 0) { return false; }
+        if (cp <= 0xFFFF) {
+            return Background.Post(hwnd, Background.WM_CHAR(), (long)cp, 1);
+        }
+        long cu = (long)cp - 0x10000;
+        long hi = 0xD800 + (cu >> 10);
+        long lo = 0xDC00 + (cu & 0x3FF);
+        bool a = Background.Post(hwnd, Background.WM_CHAR(), hi, 1);
+        bool b = Background.Post(hwnd, Background.WM_CHAR(), lo, 1);
+        return a && b;
+    }
+    #endif
+}

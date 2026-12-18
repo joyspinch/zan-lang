@@ -1,0 +1,122 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Compiler.Base;
+using Zan.Compiler.Packaging;
+
+namespace Zan.Compiler.Driver;
+
+// The link plan and the precompiler resolve the same units. Never enumerate
+// arbitrary archive paths from a manifest or search for old C objects in a sysroot.
+public class RuntimeBundle {
+    private const string ManifestName = "zan-runtime.sha256";
+
+    // Look only in the installed SDK or an explicitly selected collection.
+    // A developer build's pure-zan-rt/ output must never shadow edited sources.
+    internal static string Discover(TargetSpec target, CompileOptions opts) {
+        if (opts.CheckOnly || opts.CompileOnly || opts.EmitKind == "lib" || target.IsBareMetal ||
+            opts.RuntimeFromSource || opts.RuntimeObjPath.Length > 0 ||
+            (opts.Publish && !opts.RuntimeFromSourceSet)) { return ""; }
+        string[] overrides = new string[] { "ZAN_RUNTIME_OBJ", "ZAN_RUNTIME_EXTRA_OBJS", "ZAN_RUNTIME_SRC", "ZAN_ACCEL_SRC" };
+        for (int i = 0; i < overrides.Length; i++) {
+            string value = Environment.GetEnvironmentVariable(overrides[i]);
+            if (value != null && value.Length > 0) { return ""; }
+        }
+        // Aliases such as linux-musl and wasm32-wasi share their canonical kit.
+        // Raw triples with a different deployment floor need their own build.
+        string rid = target.IsWasm ? "wasm32" : TargetSpec.CanonicalAlias(target.Os, target.Arch, target.IsMusl, target.IsWasi);
+        TargetSpec standard = TargetSpec.Parse(rid);
+        if (standard == null || target.Triple != standard.Triple || target.Cpu != standard.Cpu ||
+            target.Features != standard.Features) { return ""; }
+        string root = Environment.GetEnvironmentVariable("ZAN_RUNTIME_BUNDLE_ROOT");
+        if (root == null || root.Length == 0) {
+            string exe = Environment.ProcessPath;
+            if (exe == null || exe.Length == 0) { return ""; }
+            string dir = Path.GetDirectoryName(exe);
+            if (dir == null || dir.Length == 0) { return ""; }
+            root = Path.Combine(dir, "runtime-bundles");
+        }
+        string candidate = Path.Combine(root, rid);
+        // A present but incomplete kit must reach Verify and fail closed.
+        return Directory.Exists(candidate) ? Path.GetFullPath(candidate) : "";
+    }
+
+    private static string FileName(string unit, TargetSpec target) {
+        if (unit == "core") { return "zanc2_zanrt_core" + target.ObjectExt; }
+        if (unit == "timer" || unit == "crash" || unit == "crypto") { return "libzan" + unit + ".a"; }
+        if (unit == "inflate") { return "zan_inflate" + target.ObjectExt; }
+        if (unit == "embed") { return "zan_embed_api" + target.ObjectExt; }
+        if (unit == "wasm_sync") { return "zanrt_wasm" + target.ObjectExt; }
+        return "zanrt_" + unit + target.ObjectExt;
+    }
+
+    internal static string Resolve(string unit, TargetSpec target, CompileOptions opts) {
+        if (opts != null && opts.RuntimeDir.Length > 0) {
+            return Path.Combine(opts.RuntimeDir, RuntimeBundle.FileName(unit, target));
+        }
+        if (unit == "core") { return RuntimeBuilder.EnsureCoreObj(target, opts); }
+        if (unit == "timer") { return RuntimeBuilder.EnsureTimerArchive(target, opts); }
+        if (unit == "crash") { return RuntimeBuilder.EnsureCrashArchive(target, opts); }
+        if (unit == "crypto") { return RuntimeBuilder.EnsureCryptoArchive(target, opts); }
+        return RuntimeBuilder.EnsureUnitObj(unit, target, opts);
+    }
+
+    private static string Manifest(TargetSpec target, CompileOptions opts) {
+        string[] common = new string[] { "core", "file", "decimal", "embed", "inflate", "co", "timer", "crash", "crypto" };
+        string[] nativeUnits = new string[] { "io", "io_mt", "sync", "mem" };
+        List<string> units = new List<string>();
+        for (int i = 0; i < common.Length; i++) { units.Add(common[i]); }
+        if (target.IsWasm) { units.Add("wasm_sync"); }
+        else {
+            for (int i = 0; i < nativeUnits.Length; i++) { units.Add(nativeUnits[i]); }
+        }
+        StringBuilder text = new StringBuilder();
+        text.Append("# zan-runtime-v1 " + target.Triple + " cpu=" + target.Cpu + " features=" + target.Features + "\n");
+        for (int i = 0; i < units.Count; i++) {
+            string path = RuntimeBundle.Resolve(units[i], target, opts);
+            string name = RuntimeBundle.FileName(units[i], target);
+            if (path.Length == 0 || !File.Exists(path) || FileInfo.GetLength(path) <= 0L || Path.GetFileName(path) != name) {
+                throw new Exception("missing pure-Zan runtime artifact " + name + " for " + target.Alias);
+            }
+            text.Append(ByteBuf.Hex(Sha256.Hash(File.ReadAllBytes(path))) + "  " + name + "\n");
+        }
+        return text.ToString();
+    }
+
+    public static int Build(CompileOptions opts) {
+        TargetSpec target = TargetSpec.Parse(opts.TargetTriple);
+        if (target == null) { Console.ErrorWriteLine("invalid runtime target: " + opts.TargetTriple); return 1; }
+        if (target.IsBareMetal) {
+            Console.ErrorWriteLine("unsupported runtime target: " + opts.TargetTriple);
+            return 1;
+        }
+        TargetSpec effective = opts.TargetCpu.Length > 0 ? target.WithCpu(opts.TargetCpu) : target;
+        string dir = Path.GetFullPath(opts.PrecompileRuntime);
+        opts.PrecompileRuntime = dir;
+        if (!Directory.Exists(dir)) { Directory.CreateDirectory(dir); }
+        string output = Path.Combine(dir, ManifestName);
+        // Only publish a complete manifest. Interrupted refreshes cannot pass verification.
+        string text = RuntimeBundle.Manifest(effective, opts);
+        string tmp = output + ".tmp." + Convert.ToString(Environment.ProcessId);
+        File.WriteAllText(tmp, text);
+        File.Move(tmp, output, true);
+        Console.WriteLine("[runtime] " + target.Alias + " -> " + output);
+        return 0;
+    }
+
+    public static bool Verify(TargetSpec target, CompileOptions opts, out string error) {
+        error = "";
+        try {
+            string path = Path.Combine(opts.RuntimeDir, ManifestName);
+            if (!File.Exists(path)) { error = "missing runtime manifest: " + path; return false; }
+            if (File.ReadAllText(path) != RuntimeBundle.Manifest(target, opts)) {
+                error = "runtime target or SHA-256 mismatch for " + target.Alias + ": " + path;
+                return false;
+            }
+            return true;
+        } catch (Exception e) {
+            error = "invalid runtime bundle: " + e.Message;
+            return false;
+        }
+    }
+}

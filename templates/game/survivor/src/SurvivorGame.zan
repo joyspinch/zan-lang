@@ -1,0 +1,631 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Game.Foundation;
+using Zan.Game.Kit;
+using Zan.Game.Graphics;
+
+namespace Survivor;
+
+// 纯逻辑核心（无窗口、无音频、无时钟、无存档）：玩家、经验与三选一升级、刷怪波次、相机。
+// 武器/怪物/伤害在 SurvivorGame.Combat.zan，绘制在 SurvivorGame.Render.zan（同一个 partial class）。
+// 所有随机都来自种子：rng 管玩法，fx 管纯表现的粒子（改特效不会让回放分叉）。
+public partial class SurvivorGame {
+    public long seed;
+    public int character;
+    DeterministicRandom rng;
+    DeterministicRandom fx;
+
+    // 玩家
+    public double playerX;
+    public double playerY;
+    public double baseSpeed;
+    public int baseMaxHp;
+    public int playerHp;
+    public int playerMaxHp;
+    public int facing;          // -1 朝左 / 1 朝右
+    public double walkPhase;    // 走路摆动相位
+    public bool moving;
+    public bool dead;
+    public double hurtTimer;    // 受击后的无敌时间
+    public double regenTimer;
+
+    // 成长
+    public int level;
+    public int exp;
+    public int expToNext;
+    public int killCount;
+    public double gameTime;
+    public int[] weaponLv;
+    public int[] passiveLv;
+    public List<int> weaponOrder;   // 获得顺序（HUD 图标行与结算按这个排）
+    public List<int> passiveOrder;
+    public int[] weaponDamage;      // 每把武器本局造成的总伤害（结算页展示）
+
+    // 三选一升级：choosing 时世界冻结，等界面调用 Choose(i)
+    public bool choosing;
+    public int pendingLevels;
+    public int[] options;
+    public int optionCount;
+    public double levelFlash;       // 选完卡后的光环爆发（表现）
+
+    // 表现层事件计数（只增不减）：外壳逐帧比对差值来播音效，仿真本身不碰音频
+    public int shotCount;
+    public int hitCount;
+    public int gemCount;
+    public int hurtCount;
+    public int zapCount;
+    public int blastCount;
+    public int pickupCount;
+    public int chooseCount;
+    public int bossKills;
+    public int eliteKills;
+
+    // 公告横幅（“首领苏醒”等），announceSerial 变化即新公告
+    public string announce;
+    public int announceSerial;
+    public double announceTimer;
+    public int bossIndex;           // 当前首领所在槽位，-1 = 无
+
+    // 输入移动轴向
+    public double moveX;
+    public double moveY;
+    bool[] held;
+
+    // 武器计时
+    double boltTimer;
+    double chainTimer;
+    double glaiveTimer;
+    double auraTimer;
+    public double bladeAngle;
+    public double auraPulse;
+    int chainSerial;
+
+    // 波次
+    double spawnTimer;
+    int eventsDone;
+    double nextPeriodic;
+    int periodicCount;
+
+    // 相机中心（世界坐标）
+    public double camX;
+    public double camY;
+
+    public List<Enemy> enemies;
+    public List<Shot> shots;
+    public List<EnemyShot> enemyShots;
+    public List<Gem> gems;
+    public List<Particle> particles;
+    public List<Zap> zaps;
+    public List<Blast> blasts;
+    int particleCursor;
+
+    // 手感与视觉组件
+    public GameFeel.ScreenShake shake;
+    public GameFeel.HitStop hitStop;
+    public FloatingTextPool floatingTexts;
+    public YSortQueue ySorter;
+
+    public SurvivorGame(long seed, int character) {
+        this.seed = seed;
+        this.character = character < 0 || character >= SurvivorData.CharacterCount ? 0 : character;
+        this.rng = new DeterministicRandom(seed * 7919 + 17);
+        this.fx = new DeterministicRandom(seed * 104729 + 3);
+        this.playerX = SurvivorData.WorldW * 0.5;
+        this.playerY = SurvivorData.WorldH * 0.5;
+        this.camX = this.playerX;
+        this.camY = this.playerY;
+        this.baseSpeed = SurvivorData.CharacterSpeed(this.character);
+        this.baseMaxHp = SurvivorData.CharacterHp(this.character);
+        this.playerMaxHp = this.baseMaxHp;
+        this.playerHp = this.baseMaxHp;
+        this.facing = 1;
+        this.level = 1;
+        this.exp = 0;
+        this.expToNext = SurvivorData.ExpForLevel(1);
+        this.weaponLv = new int[SurvivorData.WeaponCount];
+        this.passiveLv = new int[SurvivorData.PassiveCount];
+        this.weaponDamage = new int[SurvivorData.WeaponCount];
+        this.weaponOrder = new List<int>();
+        this.passiveOrder = new List<int>();
+        this.options = new int[3];
+        this.optionCount = 0;
+        this.announce = "";
+        this.bossIndex = -1;
+        this.held = new bool[8];
+        this.boltTimer = 0.4;
+        this.chainTimer = 1.0;
+        this.glaiveTimer = 0.8;
+        this.spawnTimer = 0.5;
+        this.nextPeriodic = 420.0;
+        this.enemies = new List<Enemy>();
+        this.shots = new List<Shot>();
+        this.enemyShots = new List<EnemyShot>();
+        this.gems = new List<Gem>();
+        this.particles = new List<Particle>();
+        for (int i = 0; i < 360; i = i + 1) { this.particles.Add(new Particle()); }
+        this.zaps = new List<Zap>();
+        this.blasts = new List<Blast>();
+        this.shake = new GameFeel.ScreenShake();
+        this.shake.maxOffsetX = 14.0;
+        this.shake.maxOffsetY = 14.0;
+        this.hitStop = new GameFeel.HitStop();
+        this.floatingTexts = new FloatingTextPool(64);
+        this.ySorter = new YSortQueue(512);
+        this.AddWeapon(SurvivorData.CharacterWeapon(this.character));
+    }
+
+    public static SurvivorGame Create() { return new SurvivorGame(1, 0); }
+    public static SurvivorGame Create(long seed, int character) { return new SurvivorGame(seed, character); }
+
+    // ---------------- 输入 ----------------
+
+    // 键码 → held 下标：0..3 = W S A D，4..7 = 上 下 左 右；其余 -1
+    static int KeySlot(int keyCode) {
+        if (keyCode == 87) { return 0; }
+        if (keyCode == 83) { return 1; }
+        if (keyCode == 65) { return 2; }
+        if (keyCode == 68) { return 3; }
+        if (keyCode == 38) { return 4; }
+        if (keyCode == 40) { return 5; }
+        if (keyCode == 37) { return 6; }
+        if (keyCode == 39) { return 7; }
+        return -1;
+    }
+
+    public static bool IsMoveKey(int keyCode) { return SurvivorGame.KeySlot(keyCode) >= 0; }
+
+    void ApplyHeld() {
+        bool up = held[0] || held[4];
+        bool down = held[1] || held[5];
+        bool left = held[2] || held[6];
+        bool right = held[3] || held[7];
+        moveX = (right ? 1.0 : 0.0) - (left ? 1.0 : 0.0);
+        moveY = (down ? 1.0 : 0.0) - (up ? 1.0 : 0.0);
+    }
+
+    public void OnKeyDown(int keyCode) {
+        int slot = SurvivorGame.KeySlot(keyCode);
+        if (slot < 0) { return; }
+        held[slot] = true;
+        ApplyHeld();
+    }
+
+    public void OnKeyUp(int keyCode) {
+        int slot = SurvivorGame.KeySlot(keyCode);
+        if (slot < 0) { return; }
+        held[slot] = false;
+        ApplyHeld();
+    }
+
+    public void ReleaseKeys() {
+        for (int i = 0; i < 8; i = i + 1) { held[i] = false; }
+        moveX = 0.0;
+        moveY = 0.0;
+    }
+
+    // ---------------- 派生属性 ----------------
+
+    public int HpPercent() { return playerMaxHp > 0 ? playerHp * 100 / playerMaxHp : 0; }
+    public double MoveSpeed() { return baseSpeed * (1.0 + 0.1 * (double)passiveLv[SurvivorData.PBoots]); }
+    public double MagnetRange() { return 90.0 * (1.0 + 0.4 * (double)passiveLv[SurvivorData.PMagnet]) + (character == 2 ? 24.0 : 0.0); }
+    public double CooldownMul() { return 1.0 - 0.08 * (double)passiveLv[SurvivorData.PHourglass]; }
+    public bool HasWeapon(int id) { return weaponLv[id] > 0; }
+
+    void AddWeapon(int id) {
+        if (weaponLv[id] == 0) { weaponOrder.Add(id); }
+        weaponLv[id] = weaponLv[id] + 1;
+    }
+
+    void AddPassive(int id) {
+        if (passiveLv[id] == 0) { passiveOrder.Add(id); }
+        passiveLv[id] = passiveLv[id] + 1;
+        if (id == SurvivorData.PHeart) {
+            playerMaxHp = baseMaxHp + 20 * passiveLv[id];
+            Heal(20);
+        }
+    }
+
+    public void Heal(int amount) {
+        if (dead || amount <= 0) { return; }
+        int before = playerHp;
+        playerHp = playerHp + amount;
+        if (playerHp > playerMaxHp) { playerHp = playerMaxHp; }
+        if (playerHp > before) { floatingTexts.SpawnHeal(playerX, playerY - 46.0, playerHp - before); }
+    }
+
+    // ---------------- 升级三选一 ----------------
+
+    public static bool OptionIsWeapon(int code) { return code >= 0 && code < 10; }
+    public static bool OptionIsPassive(int code) { return code >= 10 && code < 20; }
+
+    // 选项拿到后的等级（卡面上写“LV 3”或“NEW”）
+    public int OptionNextLevel(int code) {
+        if (SurvivorGame.OptionIsWeapon(code)) { return weaponLv[code] + 1; }
+        if (SurvivorGame.OptionIsPassive(code)) { return passiveLv[code - 10] + 1; }
+        return 0;
+    }
+
+    public static string OptionName(int code) {
+        if (SurvivorGame.OptionIsWeapon(code)) { return SurvivorData.WeaponName(code); }
+        if (SurvivorGame.OptionIsPassive(code)) { return SurvivorData.PassiveName(code - 10); }
+        return "Healing Draught";
+    }
+
+    public string OptionText(int code) {
+        int lv = this.OptionNextLevel(code);
+        if (SurvivorGame.OptionIsWeapon(code)) { return SurvivorData.WeaponText(code, lv); }
+        if (SurvivorGame.OptionIsPassive(code)) { return SurvivorData.PassiveText(code - 10, lv); }
+        return "Restore 40 HP. Everything is maxed out!";
+    }
+
+    void RollOptions() {
+        List<int> pool = new List<int>();
+        for (int w = 0; w < SurvivorData.WeaponCount; w = w + 1) {
+            if (weaponLv[w] > 0) {
+                if (weaponLv[w] < SurvivorData.WeaponMaxLevel(w)) { pool.Add(w); pool.Add(w); }
+            } else if (weaponOrder.Count < SurvivorData.MaxWeaponSlots) {
+                pool.Add(w);
+            }
+        }
+        for (int p = 0; p < SurvivorData.PassiveCount; p = p + 1) {
+            if (passiveLv[p] > 0) {
+                if (passiveLv[p] < SurvivorData.PassiveMaxLevel(p)) { pool.Add(10 + p); }
+            } else if (passiveOrder.Count < SurvivorData.MaxPassiveSlots) {
+                pool.Add(10 + p);
+            }
+        }
+        optionCount = 0;
+        while (optionCount < 3 && pool.Count > 0) {
+            int pick = pool[rng.NextBelow(pool.Count)];
+            options[optionCount] = pick;
+            optionCount = optionCount + 1;
+            // 同一项可能在池里出现两次（已有武器加权），选中后全部移除
+            for (int k = pool.Count - 1; k >= 0; k = k - 1) {
+                if (pool[k] == pick) { pool.RemoveAt(k); }
+            }
+        }
+        if (optionCount == 0) {
+            options[0] = SurvivorData.OptionHeal;
+            optionCount = 1;
+        }
+    }
+
+    void BeginChoice() {
+        if (choosing || pendingLevels <= 0) { return; }
+        choosing = true;
+        RollOptions();
+    }
+
+    // 选第 index 张卡（越界按第一张）
+    public void Choose(int index) {
+        if (!choosing) { return; }
+        if (index < 0 || index >= optionCount) { index = 0; }
+        int code = options[index];
+        if (SurvivorGame.OptionIsWeapon(code)) { AddWeapon(code); }
+        else if (SurvivorGame.OptionIsPassive(code)) { AddPassive(code - 10); }
+        else { Heal(40); }
+        chooseCount = chooseCount + 1;
+        pendingLevels = pendingLevels - 1;
+        levelFlash = 0.7;
+        shake.AddTrauma(0.2);
+        for (int i = 0; i < 18; i = i + 1) {
+            double a = (double)i / 18.0 * SurvivorData.Pi * 2.0;
+            SpawnParticle(1, playerX, playerY - 18.0, Math.Cos(a) * 260.0, Math.Sin(a) * 260.0,
+                0.45, unchecked((int)0xFFFFE082), 3.0);
+        }
+        choosing = false;
+        if (pendingLevels > 0) { BeginChoice(); }
+    }
+
+    void GainExp(int amount) {
+        exp = exp + amount;
+        while (exp >= expToNext) {
+            exp = exp - expToNext;
+            level = level + 1;
+            expToNext = SurvivorData.ExpForLevel(level);
+            pendingLevels = pendingLevels + 1;
+        }
+    }
+
+    // ---------------- 主步进 ----------------
+
+    public void Tick(double dt) {
+        if (choosing) { return; }   // 三选一时整个世界静止
+        if (dead) {
+            shake.Update(dt);
+            floatingTexts.Update(dt);
+            UpdateFx(dt);
+            return;
+        }
+        if (hitStop.Update(dt)) {
+            shake.Update(dt);
+            return;
+        }
+        shake.Update(dt);
+        floatingTexts.Update(dt);
+        gameTime = gameTime + dt;
+        if (hurtTimer > 0.0) { hurtTimer = hurtTimer - dt; }
+        if (levelFlash > 0.0) { levelFlash = levelFlash - dt; }
+        if (announceTimer > 0.0) { announceTimer = announceTimer - dt; }
+
+        UpdatePlayer(dt);
+        UpdateWaves(dt);
+        UpdateWeapons(dt);
+        UpdateShots(dt);
+        UpdateEnemies(dt);
+        if (dead) { return; }
+        UpdateEnemyShots(dt);
+        if (dead) { return; }
+        UpdateGems(dt);
+        UpdateFx(dt);
+        UpdateCamera(dt);
+        if (pendingLevels > 0) { BeginChoice(); }
+    }
+
+    void UpdatePlayer(double dt) {
+        double mx = moveX;
+        double my = moveY;
+        double len = Math.Sqrt(mx * mx + my * my);
+        moving = len > 0.01;
+        if (moving) {
+            double spd = MoveSpeed();
+            playerX = playerX + mx / len * spd * dt;
+            playerY = playerY + my / len * spd * dt;
+            walkPhase = walkPhase + dt * 11.0;
+            if (mx > 0.1) { facing = 1; } else if (mx < -0.1) { facing = -1; }
+        } else {
+            walkPhase = 0.0;
+        }
+        if (playerX < 40.0) { playerX = 40.0; }
+        if (playerX > SurvivorData.WorldW - 40.0) { playerX = SurvivorData.WorldW - 40.0; }
+        if (playerY < 40.0) { playerY = 40.0; }
+        if (playerY > SurvivorData.WorldH - 40.0) { playerY = SurvivorData.WorldH - 40.0; }
+    }
+
+    void UpdateCamera(double dt) {
+        double k = dt * 7.0;
+        if (k > 1.0) { k = 1.0; }
+        camX = camX + (playerX - camX) * k;
+        camY = camY + (playerY - camY) * k;
+        if (camX < 640.0) { camX = 640.0; }
+        if (camX > SurvivorData.WorldW - 640.0) { camX = SurvivorData.WorldW - 640.0; }
+        if (camY < 360.0) { camY = 360.0; }
+        if (camY > SurvivorData.WorldH - 360.0) { camY = SurvivorData.WorldH - 360.0; }
+    }
+
+    void Announce(string text) {
+        announce = text;
+        announceSerial = announceSerial + 1;
+        announceTimer = 2.8;
+    }
+
+    // ---------------- 波次 ----------------
+
+    // 怪物血量倍率：每 90 秒 +100%，6 分钟后陡增
+    public double HpScale() {
+        double s = 1.0 + gameTime / 90.0;
+        if (gameTime > 360.0) { s = s + (gameTime - 360.0) / 35.0; }
+        if (gameTime > 480.0) { s = s + (gameTime - 480.0) / 15.0; }
+        return s;
+    }
+
+    int ActiveEnemies() {
+        int n = 0;
+        for (int i = 0; i < enemies.Count; i = i + 1) { if (enemies[i].active) { n = n + 1; } }
+        return n;
+    }
+
+    // 按局时挑一种普通怪：组成随时间变化（先只有食尸鬼，再加蝙蝠、吐酸怪、蛮兵、自爆怪）
+    int PickKind() {
+        double t = gameTime;
+        int ghoul = 100;
+        int bat = 0;
+        int spit = 0;
+        int brute = 0;
+        int bomb = 0;
+        if (t >= 40.0) { ghoul = 70; bat = 30; }
+        if (t >= 90.0) { ghoul = 45; bat = 25; spit = 15; brute = 15; }
+        if (t >= 150.0) { ghoul = 30; bat = 20; spit = 15; brute = 20; bomb = 15; }
+        if (t >= 210.0) { ghoul = 20; bat = 20; spit = 15; brute = 25; bomb = 20; }
+        if (t >= 300.0) { ghoul = 15; bat = 20; spit = 20; brute = 25; bomb = 20; }
+        int r = rng.NextBelow(ghoul + bat + spit + brute + bomb);
+        if (r < ghoul) { return SurvivorData.KGhoul; }
+        r = r - ghoul;
+        if (r < bat) { return SurvivorData.KBat; }
+        r = r - bat;
+        if (r < spit) { return SurvivorData.KSpitter; }
+        r = r - spit;
+        if (r < brute) { return SurvivorData.KBrute; }
+        return SurvivorData.KBomber;
+    }
+
+    void UpdateWaves(double dt) {
+        bool bossAlive = bossIndex >= 0;
+        double interval = 0.72 - gameTime * 0.0024;
+        if (interval < 0.16) { interval = 0.16; }
+        if (bossAlive) { interval = interval * 1.8; }
+        spawnTimer = spawnTimer - dt;
+        if (spawnTimer <= 0.0) {
+            spawnTimer = interval;
+            int batch = 1 + (gameTime >= 8.0 ? 1 : 0) + (int)(gameTime / 75.0);
+            for (int b = 0; b < batch; b = b + 1) {
+                if (ActiveEnemies() >= (gameTime > 420.0 ? 340 : 280)) { break; }
+                double sx = 0.0;
+                double sy = 0.0;
+                SpawnPoint(out sx, out sy);
+                SpawnEnemy(PickKind(), 0, sx, sy);
+            }
+        }
+        // 固定事件：蝙蝠群、亡者合围、精英、首领
+        RunEvent(0, 55.0);
+        RunEvent(1, 120.0);
+        RunEvent(2, 150.0);
+        RunEvent(3, 180.0);
+        RunEvent(4, 240.0);
+        RunEvent(5, 270.0);
+        RunEvent(6, 300.0);
+        RunEvent(7, 330.0);
+        RunEvent(8, 360.0);
+        // 6 分钟后：每 50 秒轮流来精英 / 蝙蝠群 / 合围
+        if (gameTime >= nextPeriodic) {
+            nextPeriodic = nextPeriodic + 50.0;
+            int which = periodicCount % 3;
+            periodicCount = periodicCount + 1;
+            if (which == 0) { SpawnElite(); }
+            else if (which == 1) { SpawnRing(SurvivorData.KBat, 30, 540.0, "BAT SWARM!"); }
+            else { SpawnRing(SurvivorData.KBrute, 18, 560.0, "THE BRUTES CLOSE IN"); }
+        }
+    }
+
+    void RunEvent(int id, double at) {
+        int bit = 1 << id;
+        if ((eventsDone & bit) != 0 || gameTime < at) { return; }
+        eventsDone = eventsDone | bit;
+        if (id == 0) { SpawnRing(SurvivorData.KBat, 14, 520.0, "BAT SWARM!"); }
+        else if (id == 1 || id == 4 || id == 6) { SpawnElite(); }
+        else if (id == 2) { SpawnRing(SurvivorData.KGhoul, 22, 480.0, "THE DEAD ENCIRCLE YOU"); }
+        else if (id == 3) { SpawnBoss(0); }
+        else if (id == 5) { SpawnRing(SurvivorData.KBat, 24, 540.0, "BAT SWARM!"); }
+        else if (id == 7) { SpawnRing(SurvivorData.KBomber, 16, 520.0, "VOLATILE HORDE"); }
+        else if (id == 8) { SpawnBoss(1); }
+    }
+
+    // 刷在镜头外一圈（视野 1280x720 外沿 + 余量），钳在世界内
+    void SpawnPoint(out double sx, out double sy) {
+        int side = rng.NextBelow(4);
+        double u = rng.NextDouble();
+        double hw = 720.0;
+        double hh = 440.0;
+        if (side == 0) { sx = camX - hw + u * hw * 2.0; sy = camY - hh; }
+        else if (side == 1) { sx = camX + hw; sy = camY - hh + u * hh * 2.0; }
+        else if (side == 2) { sx = camX - hw + u * hw * 2.0; sy = camY + hh; }
+        else { sx = camX - hw; sy = camY - hh + u * hh * 2.0; }
+        if (sx < 30.0) { sx = 30.0; }
+        if (sx > SurvivorData.WorldW - 30.0) { sx = SurvivorData.WorldW - 30.0; }
+        if (sy < 30.0) { sy = 30.0; }
+        if (sy > SurvivorData.WorldH - 30.0) { sy = SurvivorData.WorldH - 30.0; }
+    }
+
+    void SpawnRing(int kind, int count, double radius, string text) {
+        Announce(text);
+        for (int i = 0; i < count; i = i + 1) {
+            double a = (double)i / (double)count * SurvivorData.Pi * 2.0;
+            double sx = playerX + Math.Cos(a) * radius;
+            double sy = playerY + Math.Sin(a) * radius;
+            if (sx < 30.0 || sy < 30.0 || sx > SurvivorData.WorldW - 30.0 || sy > SurvivorData.WorldH - 30.0) { continue; }
+            if (ActiveEnemies() >= 380) { break; }
+            SpawnEnemy(kind, 0, sx, sy);
+        }
+    }
+
+    void SpawnElite() {
+        double sx = 0.0;
+        double sy = 0.0;
+        SpawnPoint(out sx, out sy);
+        SpawnEnemy(SurvivorData.KElite, 0, sx, sy);
+        Announce("A DREAD KNIGHT APPROACHES");
+    }
+
+    void SpawnBoss(int variant) {
+        double sx = 0.0;
+        double sy = 0.0;
+        SpawnPoint(out sx, out sy);
+        int slot = SpawnEnemy(SurvivorData.KBoss, variant, sx, sy);
+        bossIndex = slot;
+        Announce(variant == 0 ? "THE BONE COLOSSUS AWAKENS" : "THE ABYSS WARDEN RISES");
+        shake.AddTrauma(0.5);
+    }
+
+    // 返回槽位；死槽复用，列表大小有上界
+    int SpawnEnemy(int kind, int variant, double x, double y) {
+        int slot = -1;
+        for (int i = 0; i < enemies.Count; i = i + 1) {
+            if (!enemies[i].active && i != bossIndex) { slot = i; break; }
+        }
+        if (slot < 0) {
+            enemies.Add(new Enemy());
+            slot = enemies.Count - 1;
+        }
+        Enemy e = enemies[slot];
+        e.kind = kind;
+        e.variant = variant;
+        e.x = x;
+        e.y = y;
+        e.kx = 0.0;
+        e.ky = 0.0;
+        e.active = true;
+        e.flash = 0.0;
+        e.phase = rng.NextDouble() * 6.0;
+        e.state = 0;
+        e.stateTimer = 0.0;
+        e.attackTimer = rng.NextDouble() * 1.5;
+        e.ringTimer = 0.0;
+        e.summonTimer = 0.0;
+        e.dirX = 0.0;
+        e.dirY = 0.0;
+        e.slow = 0.0;
+        e.bladeCd = 0.0;
+        e.glaiveCd = 0.0;
+        e.mark = 0;
+        double hpBase = 12.0;
+        double spd = 52.0;
+        double r = 12.0;
+        int dmg = 8;
+        int xp = 1;
+        if (kind == SurvivorData.KBat) { hpBase = 6.0; spd = 104.0; r = 10.0; dmg = 5; xp = 1; }
+        else if (kind == SurvivorData.KBrute) { hpBase = 70.0; spd = 36.0; r = 20.0; dmg = 16; xp = 5; }
+        else if (kind == SurvivorData.KSpitter) { hpBase = 20.0; spd = 50.0; r = 13.0; dmg = 6; xp = 2; }
+        else if (kind == SurvivorData.KBomber) { hpBase = 16.0; spd = 70.0; r = 13.0; dmg = 6; xp = 2; }
+        else if (kind == SurvivorData.KElite) { hpBase = 480.0; spd = 46.0; r = 24.0; dmg = 22; xp = 25; }
+        else if (kind == SurvivorData.KBoss) {
+            hpBase = variant == 0 ? 1000.0 : 1800.0;
+            spd = variant == 0 ? 64.0 : 72.0;
+            r = 40.0;
+            dmg = 25;
+            xp = 60;
+            e.attackTimer = 0.0;
+        }
+        double scale = HpScale();
+        if (kind == SurvivorData.KBoss) { scale = 1.0 + (scale - 1.0) * 0.35; }
+        e.maxHp = (int)(hpBase * scale);
+        e.hp = e.maxHp;
+        double t = gameTime > 480.0 ? 480.0 : gameTime;
+        e.speed = spd * (1.0 + t / 1200.0);
+        // 7 分钟后怪潮越跑越快：放风筝的打法也终有极限
+        if (gameTime > 420.0 && kind != SurvivorData.KBoss) { e.speed = e.speed * (1.0 + (gameTime - 420.0) / 300.0); }
+        e.radius = r;
+        e.damage = gameTime > 360.0 ? dmg + dmg / 2 : dmg;
+        e.xp = xp;
+        return slot;
+    }
+
+    // ---------------- 调试 / 测试捷径 ----------------
+
+    // 调试：立刻攒满本级经验（下一帧弹出三选一），用于截取升级界面
+    public void DebugLevelUp() { GainExp(expToNext - exp); }
+
+    // 直接快进到 seconds 秒、level 级（按随机选卡升级），已过的固定事件标记为已发生。
+    // 仿真用它让机器人摸到首领与后期怪；外壳只在设了调试环境变量时调用。
+    public void DebugWarp(double seconds, int targetLevel) {
+        gameTime = seconds;
+        double[] at = new double[]{ 55.0, 120.0, 150.0, 180.0, 240.0, 270.0, 300.0, 330.0, 360.0 };
+        for (int i = 0; i < at.Length; i = i + 1) {
+            if (at[i] < seconds) { eventsDone = eventsDone | (1 << i); }
+        }
+        if (seconds > 420.0) { nextPeriodic = seconds + 20.0; }
+        while (level < targetLevel) {
+            level = level + 1;
+            pendingLevels = 1;
+            choosing = false;
+            BeginChoice();
+            Choose(rng.NextBelow(optionCount));
+        }
+        expToNext = SurvivorData.ExpForLevel(level);
+        exp = 0;
+        playerHp = playerMaxHp;
+        levelFlash = 0.0;
+        for (int i = 0; i < particles.Count; i = i + 1) { particles[i].active = false; }
+        floatingTexts = new FloatingTextPool(64);
+    }
+}

@@ -1,0 +1,80 @@
+#if WINDOWS && ZAN_FRAME_TRACE && !ZAN_GUI_D3D12_ONLY && !ZAN_GUI_CPU_ONLY
+using System;
+using System.Runtime.InteropServices;
+
+namespace Zan.Gui.Graphics.D3D12;
+
+// Each command allocator owns three markers. Read them only after its normal fence wait.
+internal sealed class D3d12GpuTrace {
+    private nint heap;
+    private nint buffer;
+    private nint mapped;
+    private long frequency;
+    private long gpuBase;
+    private long cpuBase;
+    private int untilCalibration;
+    private long[][] rows;
+    private int[] offsets;
+
+    public D3d12GpuTrace(nint device, nint queue, int slots) {
+        this.offsets = new int[slots];
+        this.rows = new long[slots][];
+        long hz = 0L;
+        if (NativeMemory.Invoke<int>(D3d12Api.VtblSlot(queue, 16), queue, ref hz) < 0 || hz <= 0L) { return; }
+        this.frequency = hz;
+        int[] desc = new int[3];
+        desc[0] = 1; // D3D12_QUERY_HEAP_TYPE_TIMESTAMP
+        desc[1] = slots * 3;
+        nint queries = 0;
+        if (NativeMemory.Invoke<int>(D3d12Api.VtblSlot(device, 39), device, (nint)desc,
+                D3d12Api.IidD3D12QueryHeap, ref queries) < 0 || queries == 0) { return; }
+        this.heap = queries;
+        this.buffer = D3d12Api.CreateCommittedBuffer(device, 3u, (ulong)(slots * 24), 0x400u);
+        if (this.buffer == 0) { return; }
+        nint data = 0;
+        if (NativeMemory.Invoke<int>(D3d12Api.VtblSlot(this.buffer, 8), this.buffer, 0u, (nint)0, ref data) >= 0) {
+            this.mapped = data;
+        }
+    }
+
+    public void Mark(nint list, int slot, int marker) {
+        if (this.mapped == 0) { return; }
+        NativeMemory.InvokeVoid(D3d12Api.VtblSlot(list, 53), list, this.heap, 2u, (uint)(slot * 3 + marker));
+    }
+
+    public void Resolve(nint list, int slot, long[] trace, int offset) {
+        if (this.mapped == 0) { return; }
+        this.Mark(list, slot, 2);
+        NativeMemory.InvokeVoid(D3d12Api.VtblSlot(list, 54), list, this.heap, 2u, (uint)(slot * 3), 3u,
+            this.buffer, (ulong)(slot * 24));
+        this.rows[slot] = trace;
+        this.offsets[slot] = offset + 17;
+    }
+
+    public void Collect(nint queue, int slot) {
+        int at = this.offsets[slot];
+        if (at == 0) { return; }
+        this.offsets[slot] = 0;
+        if (this.untilCalibration == 0) {
+            long gpu = 0L;
+            long qpc = 0L;
+            if (NativeMemory.Invoke<int>(D3d12Api.VtblSlot(queue, 17), queue, ref gpu, ref qpc) < 0) { return; }
+            this.gpuBase = gpu;
+            this.cpuBase = (long)((double)qpc * 1000000.0 / (double)Stopwatch.Frequency());
+            this.untilCalibration = 60;
+        }
+        this.untilCalibration--;
+        for (int i = 0; i < 3; i++) {
+            long ticks = NativeMemory.Read<long>(this.mapped + (nint)(slot * 24 + i * 8));
+            this.rows[slot][at+i] = this.cpuBase + (long)((double)(ticks - this.gpuBase) * 1000000.0 / (double)this.frequency);
+        }
+        this.rows[slot] = null;
+    }
+
+    public void Release() {
+        if (this.mapped != 0) { NativeMemory.InvokeVoid(D3d12Api.VtblSlot(this.buffer, 9), this.buffer, 0u, (nint)0); }
+        D3d12Api.Release(ref this.buffer);
+        D3d12Api.Release(ref this.heap);
+    }
+}
+#endif

@@ -1,0 +1,135 @@
+using System;
+using System.Text;
+using Zan.Xml;
+
+namespace Zan.Xml;
+
+class XmlDocTests {
+    static void Check(bool cond, string msg) {
+        if (!cond) { throw new Exception("FAIL: " + msg); }
+    }
+
+    static void CheckScratchRecovery() {
+        XmlDoc saved = XmlDoc.Parse("<r a='a&amp;b'>x&lt;y</r>");
+        StringBuilder source = new StringBuilder();
+        source.Append("<r>");
+        for (int i = 0; i < 262145; i = i + 1) { source.Append("<v a='1'/>"); }
+        source.Append("&amp;");
+        bool failed = false;
+        try { XmlDoc.Parse(source.ToString()); } catch (XmlException) { failed = true; }
+        Check(failed, "missing close tag");
+        CheckReleased();
+        bool callbackFailed = false;
+        try {
+            XmlDoc.ParseScoped("<r>&amp;</r>", (XmlDoc outer) => {
+                int inner = XmlDoc.ParseScoped<int>("<i/>", (XmlDoc d) => { return d.slotCount; });
+                Check(inner == 1 && outer.TextAt(outer.RootElement()) == "&", "nested scope");
+                throw new XmlException("callback");
+            });
+        } catch (XmlException ex) { callbackFailed = ex.Message == "callback"; }
+        Check(callbackFailed, "callback propagated");
+        CheckReleased();
+        Check(saved.Attr(saved.RootElement(), "a") == "a&b" && saved.TextAt(saved.RootElement()) == "x<y", "owned escape pool");
+        Check(XmlDoc.Parse("<ok/>").slotCount == 1, "reuse after failure");
+    }
+
+    static void CheckReleased() {
+        XmlScratch sc = XmlDoc.RentScratch();
+        try {
+            XmlDoc d = sc.ScratchDoc;
+            Check(d != null && d.src == "" && d.slots == null && d.attrs == null
+                && d.slotCount == 0 && d.attrCount == 0 && (d.escPool == null || d.escPool.Count == 0), "released tape");
+            Check(sc.Slots.Length <= XmlScratch.MaxRetainedSlots && sc.Attrs.Length <= XmlScratch.MaxRetainedAttrs,
+                "retained capacity");
+        } finally { sc.Leased = false; }
+    }
+
+    static void Main() {
+        // 1. BOM + Decl + Comment + PI + CDATA + Entities + CR normalization
+        string bom = Encoding.Utf8FromCodePoint(0xFEFF);
+        string xml = bom
+            + "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n"
+            + "<!-- lead comment -->\n"
+            + "<?proc target-data?>\n"
+            + "<root env=\"prod\" dup=\"ok\">\r\n"
+            + "  <item id=\"1\" label=\"a&amp;b&lt;c&gt;&quot;d&quot;&#33;&#x41;\">hello\r\nworld</item>\r\n"
+            + "  <item id=\"2\" label=\"plain\"/><raw><![CDATA[<tag>&amp;keep]]></raw>\r\n"
+            + "</root>";
+
+        XmlDoc.ParseScoped(xml, (XmlDoc d) => {
+            int root = d.RootElement();
+            Check(root >= 0 && d.NameEquals(root, "root"), "root name");
+            Check(d.Attr(root, "env") == "prod", "root attr env");
+            Check(d.Attr(root, "missing") == null, "missing attr");
+
+            int n0 = d.Element(root, "item");
+            Check(n0 >= 0 && d.Attr(n0, "id") == "1", "item0 id");
+            Check(d.Attr(n0, "label") == "a&b<c>\"d\"!A", "attr entities");
+            Check(d.TextAt(n0) == "hello\nworld", "CR normalization");
+
+            int raw = d.Element(root, "raw");
+            Check(raw >= 0 && d.TextAt(raw) == "<tag>&amp;keep", "cdata raw");
+        });
+
+        XmlDoc.ParseScoped("<r xmlns:x='urn:x'><x:v>first</x:v><v>second</v><x:z x:key='attr'>la<![CDATA[s]]><b>t</b></x:z></r>", (XmlDoc d) => {
+            int root = d.RootElement();
+            Check(d.NodeAt(-1) == null && d.NodeAt(d.SlotCount()) == null, "node bounds");
+            XmlNode exact = d.NodeAt(d.ElementOrLocal(root, "v"));
+            XmlNode qualified = d.NodeAt(d.ElementOrLocal(root, "x:v"));
+            Check(exact != null && exact.InnerText() == "second", "exact name first");
+            Check(qualified != null && qualified.InnerText() == "first", "qualified name");
+            int z = d.ElementOrLocal(root, "z");
+            Check(d.AttrOrLocal(z, "key") == "attr" && d.AttrOrLocal(z, "missing") == null, "attribute lookup");
+            Check(d.InnerTextAt(z) == "last" && d.InnerTextAt(-1) == "", "nested text");
+            XmlNode view = d.NodeAt(z);
+            XmlNode parent = d.NodeAt(root);
+            if (view == null || parent == null) { throw new Exception("missing view"); }
+            XmlNode other = parent.Element("z");
+            view.SetAttr("k", "v");
+            Check(view.InnerText() == "last" && other != null && other.Attr("k") == null, "isolated view");
+        });
+
+        // 2. Persistent XmlDoc.Parse (isolated copy survives across another ParseScoped)
+        XmlDoc perm = XmlDoc.Parse("<a k=\"v\">text</a>");
+        XmlDoc.ParseScoped("<b>other</b>", (XmlDoc d2) => {
+            Check(d2.NameEquals(d2.RootElement(), "b"), "scoped other");
+        });
+        Check(perm.NameAt(perm.RootElement()) == "a" && perm.Attr(perm.RootElement(), "k") == "v", "persistent attrs");
+        Check(perm.TextAt(perm.RootElement()) == "text", "persistent text");
+
+        // 3. Security checks parity with XmlParser
+        // >16 attrs duplicate detection
+        StringBuilder big = new StringBuilder();
+        big.Append("<big");
+        for (int i = 0; i < 30; i = i + 1) { big.Append(" a" + Convert.ToString(i) + "=\"v\""); }
+        big.Append(" a5=\"dup\"/>");
+        bool dupCaught = false;
+        try { XmlDoc.Parse(big.ToString()); } catch (XmlException) { dupCaught = true; }
+        Check(dupCaught, "duplicate >16 attr rejected");
+
+        // RejectDoctype parity
+        bool savedDoc = XmlParser.RejectDoctype;
+        XmlParser.RejectDoctype = true;
+        bool dtCaught = false;
+        try { XmlDoc.Parse("<!DOCTYPE foo><a/>"); } catch (XmlException) { dtCaught = true; }
+        finally { XmlParser.RejectDoctype = savedDoc; }
+        Check(dtCaught, "RejectDoctype enforced");
+
+        // Illegal C0 char rejected
+        bool c0Caught = false;
+        try { XmlDoc.Parse("<a k=\"bad" + Encoding.CharFromCode(1) + "\"/>"); } catch (XmlException) { c0Caught = true; }
+        Check(c0Caught, "C0 control rejected");
+
+        // Mismatched tag & comment '--' rejected
+        bool mmCaught = false;
+        try { XmlDoc.Parse("<a></b>"); } catch (XmlException) { mmCaught = true; }
+        Check(mmCaught, "mismatched tag rejected");
+
+        bool cmCaught = false;
+        try { XmlDoc.Parse("<!-- a--b --><a/>"); } catch (XmlException) { cmCaught = true; }
+        Check(cmCaught, "comment -- rejected");
+
+        CheckScratchRecovery();
+        Console.WriteLine("XML_DOC_ALL_OK");
+    }
+}

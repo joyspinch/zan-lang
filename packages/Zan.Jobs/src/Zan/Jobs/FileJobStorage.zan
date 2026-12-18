@@ -1,0 +1,278 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading;
+
+namespace Zan.Jobs;
+
+// 文件任务存储：追加式事件日志 + 启动时重放成当前状态。
+//
+// **为什么用追加日志而不是"整表重写"**：整表重写在每次状态变更时都要
+// 读全量、折叠、写全量，任务多的时候是 O(n) 每次；而追加日志只写一行，
+// 崩溃时最多丢最后一行（前面的行都还在）。启动时重放一遍即可恢复——
+// 代价是文件会变长，所以提供 `Compact()` 把历史折叠掉。
+//
+// **并发边界**：
+// - 进程内：所有写操作走同一把静态互斥锁（`FileJobStorage` 的多个实例
+//   也共享），所以同一进程里的多个 worker 不会写坏文件。
+// - 跨进程：写之前用 `File.TryLock` 拿文件锁——拿不到说明别的进程正在
+//   写同一份存储，直接报 `StorageFailure`（**不做等待重试**：后台任务
+//   存储的另一个进程通常是另一个服务实例，宁可让这次入队失败重试，
+//   也不要两个进程互相覆盖数据）。
+public class FileJobStorage : JobStorage {
+    // 所有实例共享的进程内写锁（.rodata 常量监视器，零静态 OS Mutex 句柄泄漏）。
+    private static object writeLock = new object();
+
+    string path;
+    string lockPath;
+    Dictionary<string, JobRecord> index;
+    private bool cacheLoaded;
+    private long cachedSize;
+    private long cachedMtime;
+
+    // 用 `path` 作为存储文件；同目录下的 `path + ".lock"` 是跨进程锁文件。
+    public FileJobStorage(string path) {
+        if (path == null || path.Length == 0) {
+            throw new JobException(JobError.StorageFailure, "storage path is empty");
+        }
+        this.path = path;
+        this.lockPath = path + ".lock";
+        this.index = new Dictionary<string, JobRecord>();
+        this.cacheLoaded = false;
+        this.cachedSize = -2;
+        this.cachedMtime = -2;
+        this.Reload();
+    }
+
+    // 存储文件路径。
+    public string Path() {
+        return this.path;
+    }
+
+    long AcquireFileLock(string contextId) {
+        long handle = File.TryLock(this.lockPath);
+        if (handle == 0) {
+            if (contextId != null && contextId.Length > 0) {
+                throw new JobException(JobError.StorageFailure, contextId,
+                    "storage is locked by another process: " + this.path);
+            }
+            throw new JobException(JobError.StorageFailure,
+                "storage is locked by another process: " + this.path);
+        }
+        return handle;
+    }
+
+    // 重新读一遍存储文件（外部改了文件、或要丢弃内存状态时用）。
+    public void Reload() {
+        lock (FileJobStorage.writeLock) {
+            long handle = this.AcquireFileLock("");
+            try {
+                this.cacheLoaded = false;
+                this.ReloadInternal();
+            } finally {
+                File.Unlock(handle);
+            }
+        }
+    }
+
+    private void RefreshStatLocked() {
+        if (File.Exists(this.path)) {
+            this.cachedSize = File.GetSize64(this.path);
+            this.cachedMtime = File.GetLastWriteTime(this.path);
+        } else {
+            this.cachedSize = -1;
+            this.cachedMtime = -1;
+        }
+        this.cacheLoaded = true;
+    }
+
+    // 须同时持 writeLock 与跨进程文件锁调用：文件尺寸与修改时间未变时跳过全量重读。
+    void ReloadInternal() {
+        bool exists = File.Exists(this.path);
+        long sz = exists ? File.GetSize64(this.path) : -1;
+        long mt = exists ? File.GetLastWriteTime(this.path) : -1;
+        if (this.cacheLoaded && sz == this.cachedSize && mt == this.cachedMtime) {
+            return;
+        }
+        Dictionary<string, JobRecord> fresh = new Dictionary<string, JobRecord>();
+        if (exists) {
+            List<string> lines = File.ReadAllLines(this.path);
+            for (int i = 0; i < lines.Count; i++) {
+                JobRecord r = JobRecord.FromJson(lines[i]);
+                if (r == null) { continue; }
+                if (r.id == null || r.id.Length == 0) { continue; }
+                fresh[r.id] = r;
+            }
+        }
+        this.index = fresh;
+        this.cachedSize = sz;
+        this.cachedMtime = mt;
+        this.cacheLoaded = true;
+    }
+
+    // 须同时持 writeLock 与跨进程文件锁调用：追加一行并更新内存 index 与 stat 缓存。
+    void AppendLocked(JobRecord record) {
+        File.AppendAllText(this.path, record.ToJson() + "\n");
+        this.index[record.id] = record;
+        this.RefreshStatLocked();
+    }
+
+    public override void Append(JobRecord record) {
+        if (record == null || record.id == null || record.id.Length == 0) {
+            throw new JobException(JobError.InvalidArgs, "record or record id is empty");
+        }
+        lock (FileJobStorage.writeLock) {
+            long handle = this.AcquireFileLock(record.id);
+            try {
+                this.AppendLocked(record);
+            } finally {
+                File.Unlock(handle);
+            }
+        }
+    }
+
+    public override bool TryInsert(JobRecord record) {
+        if (record == null || record.id == null || record.id.Length == 0) {
+            throw new JobException(JobError.InvalidArgs, "record or record id is empty");
+        }
+        lock (FileJobStorage.writeLock) {
+            long handle = this.AcquireFileLock(record.id);
+            try {
+                this.ReloadInternal();
+                if (this.index.ContainsKey(record.id)) { return false; }
+                this.AppendLocked(record);
+                return true;
+            } finally {
+                File.Unlock(handle);
+            }
+        }
+    }
+
+    // 原子领取：在进程内写锁与跨进程文件锁内一次完成重放、校验与置 Processing。
+    public override JobRecord Claim(string id, long now, string workerId) {
+        if (id == null) { return null; }
+        lock (FileJobStorage.writeLock) {
+            long handle = this.AcquireFileLock(id);
+            try {
+                this.ReloadInternal();
+                JobRecord current = null;
+                if (!this.index.TryGetValue(id, out current)) { return null; }
+                if (!current.IsRunnableAt(now)) { return null; }
+                JobRecord rec = current.Copy();
+                rec.state = JobState.Processing;
+                rec.startAt = now;
+                rec.attempts = current.attempts + 1;
+                rec.worker = workerId;
+                rec.error = "";
+                this.AppendLocked(rec);
+                return rec;
+            } finally {
+                File.Unlock(handle);
+            }
+        }
+    }
+
+    public override bool Delete(string id) {
+        if (id == null) { return false; }
+        lock (FileJobStorage.writeLock) {
+            long handle = this.AcquireFileLock(id);
+            try {
+                this.ReloadInternal();
+                JobRecord current = null;
+                if (!this.index.TryGetValue(id, out current) || current == null) { return false; }
+                JobRecord rec = current.Copy();
+                rec.state = JobState.Deleted;
+                this.AppendLocked(rec);
+                return true;
+            } finally {
+                File.Unlock(handle);
+            }
+        }
+    }
+
+    public override bool CompleteUnlessDeleted(JobRecord record) {
+        if (record == null || record.id == null || record.id.Length == 0) { return false; }
+        lock (FileJobStorage.writeLock) {
+            long handle = this.AcquireFileLock(record.id);
+            try {
+                this.ReloadInternal();
+                JobRecord current = null;
+                if (this.index.TryGetValue(record.id, out current) && current != null && current.state == JobState.Deleted) {
+                    return false;
+                }
+                this.AppendLocked(record);
+                return true;
+            } finally {
+                File.Unlock(handle);
+            }
+        }
+    }
+
+    public override List<JobRecord> Snapshot() {
+        lock (FileJobStorage.writeLock) {
+            long handle = this.AcquireFileLock("");
+            try {
+                this.ReloadInternal();
+                return this.SnapshotInternal();
+            } finally {
+                File.Unlock(handle);
+            }
+        }
+    }
+
+    private List<JobRecord> SnapshotInternal() {
+        List<JobRecord> items = new List<JobRecord>();
+        List<string> keys = this.index.Keys;
+        for (int i = 0; i < keys.Count; i++) {
+            JobRecord r;
+            if (this.index.TryGetValue(keys[i], out r)) {
+                items.Add(r);
+            }
+        }
+        return items;
+    }
+
+    public override JobRecord Find(string id) {
+        if (id == null) { return null; }
+        lock (FileJobStorage.writeLock) {
+            long handle = this.AcquireFileLock(id);
+            try {
+                this.ReloadInternal();
+                JobRecord r = null;
+                if (this.index.TryGetValue(id, out r)) { return r; }
+                return null;
+            } finally {
+                File.Unlock(handle);
+            }
+        }
+    }
+
+    // 压实：把历史折叠成"每个 id 一行"，只保留当前状态。
+    // 写临时文件再原子替换，避免中途崩溃把存储写坏。
+    // 折叠前从文件重建 index：内存 index 可能落后（同进程其它实例或另
+    // 一进程已追加新任务），直接折叠内存态会把新任务从文件里抹掉。
+    public override void Compact() {
+        lock (FileJobStorage.writeLock) {
+            long handle = File.TryLock(this.lockPath);
+            if (handle == 0) {
+                throw new JobException(JobError.StorageFailure,
+                    "storage is locked by another process: " + this.path);
+            }
+            try {
+                this.ReloadInternal();
+                StringBuilder sb = new StringBuilder();
+                List<JobRecord> all = this.SnapshotInternal();
+                for (int i = 0; i < all.Count; i++) {
+                    sb.Append(all[i].ToJson());
+                    sb.Append("\n");
+                }
+                string tmp = this.path + ".tmp";
+                File.WriteAllText(tmp, sb.ToString());
+                File.Move(tmp, this.path);
+                this.RefreshStatLocked();
+            } finally {
+                File.Unlock(handle);
+            }
+        }
+    }
+}

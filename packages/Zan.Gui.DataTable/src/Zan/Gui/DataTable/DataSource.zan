@@ -1,0 +1,247 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Widget;
+
+namespace Zan.Gui.DataTable;
+
+// 对应源行和原始列，独立于当前排序及显示列序。
+public class SourceCell {
+    public int row;
+    public int col;
+    public SourceCell(int row, int col) { this.row = row; this.col = col; }
+}
+
+// DataTable 的虚拟数据源（DevExpress 风格的 ValueNeeded）。
+// 网格自身从不存储行——它按需为可见窗口拉取单元格，
+// 并通过类型化键（`CellNum`）排序/聚合，无需
+// 重新解析字符串。继承此类并用列式存储（每列
+// 一个数组）支撑，可以远少于 `List<DataRow>`
+// 字符串单元格的内存容纳数百万行，排序/汇总也无需
+// 逐单元格解析字符串。
+public class DataSource {
+    // 返回 true 表示本地源已接管本次重算。后台源通过 NeedsPoll 请求后续帧，直到交付完整视图。
+    public virtual bool PrepareLocalView(DataTableState st, List<DataColumn> columns) { return false; }
+
+    // 本地筛选后的源行号按原序传入。可选地一次完成分组列升序及组内多键稳定排序。
+    // 不修改输入，返回 null 时沿用默认排序。单层分组可同时给出每组排他结束位置，其余情况传 null。
+    public virtual List<int> OrderRows(List<int> order, List<DataColumn> columns, List<int> groups,
+                                     List<SortKey> keys, out List<int> ends) {
+        ends = null;
+        return null;
+    }
+
+    // 大表可仅保留 GroupRow.start/count，直接在排序结果上定位成员。
+    public virtual bool UsesGroupRanges() { return false; }
+
+    // 尚未交付查询结果的只读原序预览。此时不启动编辑，也不向外写回选择绑定。
+    public virtual bool Previewing() { return false; }
+
+    // 源行数。
+    public virtual int RowCount() { return 0; }
+    // 单元格的显示文本（row = 源索引，col = 列索引）。
+    public virtual string CellText(int row, int col) { return ""; }
+    // 编辑、填充和撤销使用能写回源的原值。带货币等显示格式的数据源可单独提供。
+    public virtual string CellEditText(int row, int col) { return this.CellText(row, col); }
+    // 单元格的数值键，用于数值列的排序/聚合。
+    // 非数值列返回 0。
+    public virtual int CellNum(int row, int col) { return 0; }
+
+    // MixedValues 列可直接提供可用的数值键，避免从格式化文本构造临时字符串。
+    public virtual bool TryCellNumber(int row, int col, out double number) {
+        return TableValue.TryNumber(this.CellText(row, col), out number);
+    }
+
+    // 单元格的小数键，用于声明了 `decimals > 0` 的列。
+    // 默认实现解析 CellText，现有数据源免费获得小数支持；
+    // 当底层存储已持有 double 时重写它。
+    public virtual double CellReal(int row, int col) {
+        return DataTable.ParseReal(this.CellText(row, col));
+    }
+
+    // 日期列单元格的天数键（自 1970-01-01 起的天数）。
+    // 默认实现按列声明的字段顺序解析 CellText，
+    // 现有数据源免费获得日期支持；
+    // 当底层存储已持有天数或时间戳时重写它。`order` 是
+    // 列的 `dateOrder`；空单元格返回 `DataTable.NoDate()`。
+    public virtual int CellDay(int row, int col, int order) {
+        return DataTable.ParseDate(this.CellText(row, col), order);
+    }
+
+    // bool 列单元格的真值。默认实现解析 CellText，
+    // 现有数据源免费获得复选框列；
+    // 当底层存储已持有标志位时重写它。
+    public virtual bool CellBool(int row, int col) {
+        return DataTable.ParseBool(this.CellText(row, col));
+    }
+
+    // 稳定行键入口。旧数据源默认使用仅当前源实例
+    // 有效的临时位置键；远程/领域源应重写为业务主键。
+    public virtual RowKey GetRowKey(int row) {
+        return RowKey.Legacy(row);
+    }
+
+    // 仅当所有行始终使用 RowKey.Legacy(row) 时启用。安装键提供器后仍建立业务键索引。
+    public virtual bool UsesPositionKeys() { return false; }
+
+    // 将单元格值写回底层数据（内联编辑）。
+    // 只读数据源忽略写入。
+    public virtual void SetCell(int row, int col, string v) { }
+
+    // 正数要求粘贴和填充通过一次 TryApplyCells 提交，并限制本次变更格数。0 保留逐格接受的行为。
+    public virtual int AtomicClipboardLimit() { return 0; }
+
+    // 同步原子批次：先核对全部 before，再一次性发布全部 after。拒绝时不得修改任何格。
+    // 异步提交和仅支持单格确认的源保持默认拒绝，禁止逐格尝试后再补偿。
+    public virtual bool TryApplyCells(List<RowEdit> edits) { return false; }
+
+    // 旧数据源可继续覆写 SetCell。异步提交或规范化写入的源可显式确认。
+    public virtual bool TrySetCell(int row, int col, string value) {
+        if (!this.CellReady(row, col)) { return false; }
+        string before = this.CellText(row, col);
+        this.SetCell(row, col, value);
+        string after = this.CellText(row, col);
+        return after == value || after != before;
+    }
+
+    // 该数据源支持 InsertRow / RemoveRow 时为 true。
+    public virtual bool CanInsert() { return false; }
+
+    // 插入空行使其落在索引 `at`（`at == RowCount()`
+    // 即追加）。实际插入时返回 true。
+    public virtual bool InsertRow(int at) { return false; }
+
+    // 移除 `at` 处的行。实际移除时返回 true。
+    public virtual bool RemoveRow(int at) { return false; }
+
+    // ---- 服务端 / 无限 / 视口协议 ----
+    // 无法一次性交出全部数据集的源（远程
+    // 数据库、文件流、计算结果）实现这五个钩子，
+    // 而不是预加载所有行。网格无需改动即可工作：
+    // 它拉取源声明存在的行，用户滚动时请求更多，
+    // 并且只要服务器掌控顺序，就绝不在本地排序或过滤。
+    // 参考实现见 ServerDataSource。
+
+    // 数据源自行管理行顺序时为 true。网格随后跳过本地
+    // 排序和过滤——传给 CellText/CellNum/... 的 `row` 索引
+    // 已是源最终（服务器排序/过滤后）的顺序，
+    // 显示顺序即服务器给出的顺序。数据不完整时仅使用服务器汇总。
+    public virtual bool ServerControlled() { return false; }
+
+    // 单元格所在行是否已获取、可读取。
+    // 未就绪的行渲染为加载占位符而非空文本，
+    // 网格调用 RequestBlock 拉取它们。默认为 true（本地
+    // 源按定义总是完整的）。
+    public virtual bool CellReady(int row, int col) { return true; }
+
+    // 请求数据源获取包含 `row` 的数据块。可以每帧调用：
+    // 实现必须合并重复/重叠的请求。
+    public virtual void RequestBlock(int row) { }
+
+    // 请求数据源获取当前已加载前缀之后的下一块
+    // （滚动到底持续拉取，直到 HasMore() 变为 false）。
+    // 与 RequestBlock(row) 不同：调用方不知道
+    // 未获取区域从哪一行开始，所以它请求“下一块是什么”。
+    public virtual void RequestNextBlock() { }
+
+    // 数据源是否可能还有 RowCount() 之外的行。
+    // 总数未知且仍在流式传输时为 true，
+    // 用户滚动到底部时网格会请求下一块。
+    // 未加载的页不能当作空字符串或零参与统计和导出。
+    public virtual bool CanExport() { return true; }
+    public virtual bool DataComplete() { return !this.HasMore(); }
+    public virtual QueryResult ReportResult() { return null; }
+    public virtual bool HasMore() { return false; }
+
+    // 仅在下帧仍需交付后台结果时返回 true，避免空闲控件持续重绘。
+    public virtual bool NeedsPoll() { return false; }
+
+    // 窗口事件循环结束时的轻量提示。只能检查是否有待处理的变化，不消费通知或发起 I/O。
+    // 返回 true 时已绑定的可见宿主会在下一帧前调用 PollSource，不会启动定时器。
+    public virtual bool HasPendingChanges() { return false; }
+
+    // 每帧轮询。每次重绘前、重算前调用一次；
+    // 有新数据到达（取回的数据块、服务器事务）时返回 true，
+    // 网格标记自身为脏并重绘。无数据到达时
+    // 开销极小且无副作用。
+    public virtual bool Poll() { return false; }
+
+    // 仅在最近一次 Poll 返回 true 且行列身份保证未变时返回 true。
+    public virtual bool PollKeepsCoordinates() { return false; }
+
+    // 最近一次 Poll 成功后，可选地返回所有受影响的显示值（含间接写入）。
+    // 仅限行数、行键和列定义都未变的本地源。无法给出完整坐标时返回 null。
+    public virtual List<SourceCell> PollChangedCells() { return null; }
+
+    // 仅在使用表格默认本地排序、且上述坐标涵盖所有类型化排序键和筛选值变化时启用。
+    public virtual bool SupportsIncrementalOrder() { return false; }
+
+    // 按稳定 RowKey 实时合并一批增量（upsert/remove/cell）。
+    // 默认不支持：返回 null。支持按键定位的源（本地列表源、
+    // 服务端缓存源）重写它；应用完成后源自行刷新页与缓存，
+    // 网格经由 Poll 感知变化。见 DataTable.Realtime.zan。
+    public virtual DeltaResult ApplyDeltas(DeltaBatch batch) { return null; }
+
+    protected virtual int ResolveDeltaRow(List<DataRow> list, string canonical) {
+        for (int r = 0; r < list.Count; r = r + 1) {
+            RowKey rk = this.GetRowKey(r);
+            if (rk != null && rk.Canonical() == canonical) { return r; }
+            if (RowKey.Legacy(r).Canonical() == canonical) { return r; }
+        }
+        return -1;
+    }
+
+    protected DeltaResult ApplyDeltasToRows(List<DataRow> list, DeltaBatch batch,
+                                            CellFieldLookup fieldLookup, bool numericFallback) {
+        if (batch == null) { return null; }
+        batch.Compress();
+        DeltaResult result = DeltaResult.Create();
+        for (int i = 0; i < batch.Count(); i = i + 1) {
+            DeltaOp op = batch.At(i);
+            int at = this.ResolveDeltaRow(list, op.Key());
+            if (op.Kind() == DeltaOp.Remove) {
+                if (at >= 0) {
+                    list.RemoveAt(at);
+                    result.removed = result.removed + 1;
+                }
+            } else if (op.Kind() == DeltaOp.Upsert) {
+                List<string> values = op.Cells();
+                if (at >= 0) {
+                    DataRow existing = list[at];
+                    for (int c = 0; c < values.Count; c = c + 1) { existing.Set(c, values[c]); }
+                    result.updated = result.updated + 1;
+                } else {
+                    DataRow fresh = new DataRow();
+                    for (int c = 0; c < values.Count; c = c + 1) { fresh.Set(c, values[c]); }
+                    list.Add(fresh);
+                    result.inserted = result.inserted + 1;
+                }
+            } else if (op.Kind() == DeltaOp.Cell) {
+                if (at < 0) { result.missing = result.missing + 1; continue; }
+                int col = -1;
+                int rowCols = list[at].Count();
+                if (fieldLookup != null) {
+                    int maxProbe = rowCols > 512 ? rowCols : 512;
+                    for (int c = 0; c < maxProbe; c = c + 1) {
+                        string fname = fieldLookup(c);
+                        if (fname == op.Field() && fname != null && fname.Length > 0) { col = c; break; }
+                        if (c >= rowCols && (fname == null || fname.Length == 0)) { break; }
+                    }
+                } else if (numericFallback) {
+                    string fld = op.Field();
+                    bool numeric = fld.Length > 0;
+                    for (int k = 0; k < fld.Length; k = k + 1) {
+                        int cc = (int)fld[k];
+                        if (cc < 48 || cc > 57) { numeric = false; break; }
+                    }
+                    if (numeric) {
+                        col = DataTable.ParseInt(fld);
+                    }
+                }
+                if (col < 0) { result.missing = result.missing + 1; continue; }
+                list[at].Set(col, op.Value());
+                result.cells = result.cells + 1;
+            }
+        }
+        return result;
+    }
+}

@@ -1,0 +1,327 @@
+using System;
+
+namespace Zan.Office.Format;
+
+// 十进制字符串核心：|v| 的精确十进制展开（每个 double 的十进制展开有限），
+// 承载"数字串 + 小数点位置"。value = 0.digits × 10^point
+// （digits 无前导零；零值 digits="0"、point=1）。
+//
+// 显示舍入口径（COM 差分定标，见 _scratch/w4-fmt/golden_fmt.txt）：
+//   1) 先按 15 位有效数字 half-up 舍入（Round15）——Excel 显示层把 16 位以后的
+//      深位噪声吸收掉（2.6749999999999995 → 15 位 → 2.675 → "0.00" → 2.68）；
+//   2) 再按目标小数位 half-up 舍入（RoundAt）。
+// percent（×100）与千分位缩放（÷1000^n）走 Shift（纯小数点位移，无浮点误差）。
+//
+// 提取纪律：整数段 long 直取（|v| < 9.2e18 精确），小数段逐位提取到 18 位后
+// 由 Round15 消掉深位漂移；≥9.2e18 走 ToString 科学形态解析（该量级 double
+// 必为整数、尾数 ≤17 位）。
+public class FmtDec {
+    public string digits;
+    public int point;
+    public bool zero;
+
+    // 从 |v| 构造（调用方保证 a ≥ 0；负号在渲染层处理）。
+    public static FmtDec FromDouble(double a) {
+        FmtDec d = new FmtDec();
+        if (a != a || a > 1.7976931348623157e+308 || a <= 0.0) {
+            d.digits = "0";
+            d.point = 1;
+            d.zero = true;
+            return d;
+        }
+        d.zero = false;
+        if (a >= 9.2e18 || a < 1.0e-10) {
+            // ToString 科学形态解析（"1E+20" / "1.23456E-50"）。
+            string s = a.ToString();
+            int e = s.IndexOf("E");
+            if (e < 0) { e = s.IndexOf("e"); }
+            if (e >= 0) {
+                string mant = s.Substring(0, e);
+                int exp = 0;
+                int.TryParse(s.Substring(e + 1), out exp);
+                int dot = mant.IndexOf(".");
+                if (dot >= 0) {
+                    d.digits = mant.Substring(0, dot) + mant.Substring(dot + 1);
+                    d.point = dot + exp;
+                } else {
+                    d.digits = mant;
+                    d.point = mant.Length + exp;
+                }
+            } else {
+                int dot = s.IndexOf(".");
+                if (dot >= 0) {
+                    d.digits = s.Substring(0, dot) + s.Substring(dot + 1);
+                    d.point = dot;
+                } else {
+                    d.digits = s;
+                    d.point = s.Length;
+                }
+            }
+            d.Normalize();
+            return d;
+        }
+        long ip = (long)a;
+        double frac = a - (double)ip;
+        string intStr = ip.ToString();
+        StringBuilder sb = new StringBuilder();
+        sb.Append(intStr);
+        int total = intStr.Length;
+        int iter = 0;
+        // 提取到 40 位（足够 17 位有效数字 + 前导零）；Normalize + 调用方 Round15
+        // 把深位噪声吸收到 15 位有效数字口径。
+        while (total < 40 && iter < 40) {
+            frac = frac * 10.0;
+            int dg = (int)frac;
+            if (dg > 9) { dg = 9; }
+            sb.Append(dg.ToString());
+            total = total + 1;
+            iter = iter + 1;
+            frac = frac - dg;
+            if (frac <= 0.0) { break; }
+        }
+        d.digits = sb.ToString();
+        d.point = intStr.Length;
+        d.Normalize();
+        return d;
+    }
+
+    // 去前导零 + 裁尾零（保持数值等价）。
+    public void Normalize() {
+        int lead = 0;
+        while (lead < this.digits.Length && this.digits[lead] == 48) { lead = lead + 1; }
+        if (lead > 0) {
+            this.digits = this.digits.Substring(lead);
+            this.point = this.point - lead;
+        }
+        if (this.digits.Length == 0) {
+            this.digits = "0";
+            this.point = 1;
+            this.zero = true;
+            return;
+        }
+        int end = this.digits.Length;
+        while (end > 0 && this.digits[end - 1] == 48) { end = end - 1; }
+        if (end < this.digits.Length) {
+            this.digits = this.digits.Substring(0, end);
+            if (end == 0) {
+                this.digits = "0";
+                this.point = 1;
+                this.zero = true;
+                return;
+            }
+        }
+        this.zero = false;
+    }
+
+    // 15 位有效数字 half-up 舍入 + 裁尾零。
+    public void Round15() {
+        if (this.zero) { return; }
+        int len = this.digits.Length;
+        if (len <= 15) { return; }
+        int dropped = this.digits[15];
+        string kept = this.digits.Substring(0, 15);
+        if (dropped >= 53) {                       // '5'
+            kept = FmtDec.IncString(kept);
+        }
+        this.digits = kept;
+        if (kept.Length > 15) {                    // 999..9 +1 进位加长
+            this.point = this.point + 1;
+        }
+        this.Normalize();
+        if (this.digits == "0") {
+            this.zero = true;
+            this.point = 1;
+        }
+    }
+
+    // 在小数点后 decimals 位 half-up 舍入（就地修改）。
+    public void RoundAt(int decimals) {
+        if (this.zero) { return; }
+        int cut = this.point + decimals;
+        if (cut < 0) {
+            // 整段丢弃：补前导零对齐（0.06 → digits "6" point -1 → RoundAt(1) cut=0）
+            int pad = 0 - cut;
+            this.digits = FmtDec.Zeros(pad) + this.digits;
+            this.point = this.point + pad;
+            cut = 0;
+        }
+        if (cut >= this.digits.Length) { return; }   // 全部保留
+        int dropped = this.digits[cut];
+        string kept = this.digits.Substring(0, cut);
+        if (dropped >= 53) {
+            kept = FmtDec.IncString(kept);
+            if (kept.Length > cut) {
+                this.point = this.point + (kept.Length - cut);
+            }
+        }
+        if (kept.Length == 0) {
+            this.digits = "0";
+            this.point = 1;
+            this.zero = true;
+            return;
+        }
+        this.digits = kept;
+        this.zero = false;
+    }
+
+    // 小数点位移（percent ×100 → +2；千分位缩放 ÷1000^n → -3n）。零值不动。
+    public void Shift(int k) {
+        if (this.zero) { return; }
+        this.point = this.point + k;
+        this.Normalize();
+    }
+
+    // 整数段数字串（无分组；point ≤ 0 或零值 → "0"）。
+    public string IntDigits() {
+        if (this.zero || this.point <= 0) { return "0"; }
+        if (this.digits.Length >= this.point) {
+            return this.digits.Substring(0, this.point);
+        }
+        return this.digits + FmtDec.Zeros(this.point - this.digits.Length);
+    }
+
+    // 小数点后第 j 位（0 基）的数字值；越界（超出精度或 point 之前）给 0。
+    public int FracDigitAt(int j) {
+        int idx = this.point + j;
+        if (idx < 0 || idx >= this.digits.Length) { return 0; }
+        return this.digits[idx] - 48;
+    }
+
+    // 小数部分（value - floor(value)）的独立 FmtDec（point ≤ 0 形态；零值 point 1）。
+    public FmtDec FracPart() {
+        FmtDec f = new FmtDec();
+        if (this.zero || this.point <= 0) {
+            f.digits = this.digits;
+            f.point = this.point;
+            f.zero = this.zero;
+            return f;
+        }
+        if (this.point >= this.digits.Length) {
+            f.digits = "0";
+            f.point = 1;
+            f.zero = true;
+            return f;
+        }
+        f.digits = this.digits.Substring(this.point);
+        f.point = 0;
+        f.Normalize();
+        return f;
+    }
+
+    // floor(value) 的整数串（超 long 用 FmtDec 自身展开，调用方保证 ≥0）。
+    public string FloorString() {
+        return this.IntDigits();
+    }
+
+    // 本值（0.digits × 10^point）→ double（分数收敛子算法用；15 位内无精度问题）。
+    public double ToD() {
+        if (this.zero) { return 0.0; }
+        string s = "0." + this.digits + "E" + this.point.ToString();
+        return s.ToDouble();
+    }
+
+    // 十进制字符串 +1（"999" → "1000"；"" → "1"）。
+    public static string IncString(string s) {
+        if (s.Length == 0) { return "1"; }
+        byte[] arr = new byte[s.Length];
+        for (int i = 0; i < s.Length; i = i + 1) { arr[i] = (byte)s[i]; }
+        int p = s.Length - 1;
+        bool overflow = false;
+        while (p >= 0) {
+            arr[p] = (byte)(arr[p] + 1);
+            if (arr[p] <= 57) { break; }
+            arr[p] = 48;
+            if (p == 0) { overflow = true; break; }
+            p = p - 1;
+        }
+        string body = arr.ToStr(0, s.Length);
+        return overflow ? "1" + body : body;
+    }
+
+    // 十进制字符串 × m + add（m/add 为非负 long；分数与亚秒时间均适用）。
+    public static string MulAddString(string digits, long m, long add) {
+        if (digits == "0") {
+            return add.ToString();
+        }
+        byte[] arr = new byte[digits.Length + 20];
+        int n = 0;                                  // 低位在前
+        long carry = add;
+        for (int i = digits.Length - 1; i >= 0; i = i - 1) {
+            long v = (digits[i] - 48) * m + carry;
+            arr[n] = (byte)(48 + (v % 10));
+            n = n + 1;
+            carry = v / 10;
+        }
+        while (carry > 0) {
+            arr[n] = (byte)(48 + (carry % 10));
+            n = n + 1;
+            carry = carry / 10;
+        }
+        // 反转
+        byte[] rp = new byte[n];
+        for (int i = 0; i < n; i = i + 1) { rp[i] = arr[n - 1 - i]; }
+        string s = rp.ToStr(0, n);
+        // 去前导零
+        int lead = 0;
+        while (lead < s.Length && s[lead] == 48) { lead = lead + 1; }
+        if (lead >= s.Length) { return "0"; }
+        return s.Substring(lead);
+    }
+
+    public static string Zeros(int n) {
+        if (n <= 0) { return ""; }
+        if (n > 400) { n = 400; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < n; i = i + 1) { sb.Append("0"); }
+        return sb.ToString();
+    }
+
+    // 十进制字符串 ÷ d（d > 0 long；商为整除语义 floor）。大数时长用。
+    public static string DivSmall(string digits, long d) {
+        // 去前导零
+        int lead = 0;
+        while (lead < digits.Length && digits[lead] == 48) { lead = lead + 1; }
+        if (lead >= digits.Length) { return "0"; }
+        string body = digits.Substring(lead);
+        StringBuilder sb = new StringBuilder();
+        long rem = 0;
+        for (int i = 0; i < body.Length; i = i + 1) {
+            rem = rem * 10 + (body[i] - 48);
+            long q = rem / d;
+            sb.Append(q.ToString());
+            rem = rem - q * d;
+        }
+        string s = sb.ToString();
+        int lead2 = 0;
+        while (lead2 < s.Length && s[lead2] == 48) { lead2 = lead2 + 1; }
+        if (lead2 >= s.Length) { return "0"; }
+        return s.Substring(lead2);
+    }
+
+    // 十进制字符串 + add（add ≥ 0）。
+    public static string AddSmall(string digits, long add) {
+        return FmtDec.MulAddString(digits, 1, add);
+    }
+
+    // 十进制字符串 ≥ limit（限 10 位以内比较；超长直接 true）。
+    public static bool GeLimit(string digits, long limit) {
+        int lead = 0;
+        while (lead < digits.Length && digits[lead] == 48) { lead = lead + 1; }
+        if (lead >= digits.Length) { return false; }  // 0
+        string s = digits.Substring(lead);
+        if (s.Length > 10) { return true; }
+        return long.Parse(s) >= limit;
+    }
+
+    // 右补零到 n 位（整数段渲染用）。
+    public static string PadRightZeros(string s, int n) {
+        if (s.Length >= n) { return s; }
+        return s + FmtDec.Zeros(n - s.Length);
+    }
+
+    // 左补 '0' 到 n 位。
+    public static string PadLeftZeros(string s, int n) {
+        if (s.Length >= n) { return s; }
+        return FmtDec.Zeros(n - s.Length) + s;
+    }
+}

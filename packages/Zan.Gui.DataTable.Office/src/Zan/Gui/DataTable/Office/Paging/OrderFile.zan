@@ -1,0 +1,154 @@
+using System;
+using System.IO;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+
+namespace Zan.Gui.DataTable.Office.Paging;
+
+// 每趟归并共享一个临时文件。段只记起点和记录数，文件偏移始终为 64 位。
+internal class OrderRun {
+    internal long offset;
+    internal int count;
+    internal OrderRun(long start, int rows) { this.offset = start; this.count = rows; }
+}
+
+internal class OrderFile : IDisposable {
+    internal FileStream file;
+    internal List<OrderRun> runs = new List<OrderRun>();
+    private byte[] buffer = new byte[65536];
+    private int used;
+    private long written;
+
+    // 只有出现完整排序段才打开文件。大表筛选后键很少时全程留在内存中。
+    private void Open() {
+        string path = Path.Combine(Path.GetTempPath(), "zan-order-" + Guid.New());
+        if (File.Exists(path)) { throw new IOException("DataTable: sort file already exists"); }
+        this.file = FileStream.OpenWrite(path);
+    }
+
+    internal void BeginRun(int count) {
+        if (this.file == null) { this.Open(); }
+        this.runs.Add(new OrderRun(this.written + this.used, count));
+    }
+
+    private void WriteBlock(nint data, int count) {
+        if (this.file.WriteFrom(data, count) != count) { throw new IOException("DataTable: cannot write sort run"); }
+        this.written += count;
+    }
+
+    internal void Flush() {
+        if (this.used == 0) { return; }
+        this.WriteBlock((nint)this.buffer, this.used);
+        this.used = 0;
+    }
+
+    private void WriteInt(int value) {
+        if (this.used + 4 > this.buffer.Length) { this.Flush(); }
+        BinaryPrimitives.WriteInt32LittleEndian(this.buffer.AsSpan(this.used, 4), value);
+        this.used += 4;
+    }
+
+    internal void Write(OrderRecord item) {
+        this.WriteInt(item.row);
+        for (int i = 0; i < item.numbers.Length; i++) {
+            if (this.used + 8 > this.buffer.Length) { this.Flush(); }
+            BinaryPrimitives.WriteDoubleLittleEndian(this.buffer.AsSpan(this.used, 8), item.numbers[i]);
+            this.used += 8;
+        }
+        for (int i = 0; i < item.texts.Length; i++) {
+            string text = item.texts[i];
+            int size = text.Length;
+            this.WriteInt(size);
+            if (size == 0) { continue; }
+            if (size > this.buffer.Length - this.used) { this.Flush(); }
+            if (size > this.buffer.Length) { this.WriteBlock((nint)text, size); }
+            else {
+                NativeMemory.PutString((nint)this.buffer, this.used, text, size);
+                this.used += size;
+            }
+        }
+    }
+
+    public void Dispose() {
+        if (this.file == null) { return; }
+        string path = this.file.Path();
+        this.file.Close();
+        this.file = null;
+        File.Delete(path);
+    }
+}
+
+// 每个活动段只保留一个键和一个读窗口，归并期间不再回到原工作表随机取值。
+internal class OrderCursor {
+    internal OrderRecord head;
+    private FileStream file;
+    private long end;
+    private long offset;
+    private int remaining;
+    private byte[] buffer = new byte[32768];
+    private int pos;
+    private int used;
+
+    internal OrderCursor(OrderFile input, int index, int numbers, int texts) {
+        this.file = input.file;
+        this.offset = input.runs[index].offset;
+        this.remaining = input.runs[index].count;
+        this.end = index + 1 < input.runs.Count ? input.runs[index + 1].offset : this.file.Length();
+        this.head = new OrderRecord(numbers, texts);
+        this.Advance();
+    }
+
+    private void ReadAt(nint dest, int size) {
+        if (this.offset > this.end - size || this.file.Seek(this.offset, 0) != this.offset
+            || this.file.ReadInto(dest, size) != size) { throw new IOException("DataTable: cannot read sort run"); }
+    }
+
+    // 记录可以跨窗口。短字段从当前位置重新填窗，超长文本只单独读一次。
+    private void Ensure(int size) {
+        if (this.used - this.pos >= size) { return; }
+        this.offset += this.pos;
+        this.pos = 0;
+        if (this.end - this.offset < size) { throw new IOException("DataTable: truncated sort run"); }
+        this.used = this.end - this.offset < this.buffer.Length ? (int)(this.end - this.offset) : this.buffer.Length;
+        this.ReadAt((nint)this.buffer, this.used);
+    }
+
+    private int ReadInt() {
+        this.Ensure(4);
+        int value = BitConverter.ToInt32(this.buffer, this.pos);
+        this.pos += 4;
+        return value;
+    }
+
+    private string ReadText() {
+        int size = this.ReadInt();
+        if (size < 0 || size > 16777216) { throw new IOException("DataTable: invalid sort key length"); }
+        if (size == 0) { return ""; }
+        if (size > this.buffer.Length) {
+            this.offset += this.pos;
+            this.pos = 0;
+            this.used = 0;
+            byte[] large = new byte[size];
+            this.ReadAt((nint)large, size);
+            this.offset += size;
+            return large.ToStr(0, size);
+        }
+        this.Ensure(size);
+        string text = this.buffer.ToStr(this.pos, size);
+        this.pos += size;
+        return text;
+    }
+
+    internal bool Advance() {
+        if (this.remaining == 0) { return false; }
+        this.remaining--;
+        this.head.row = this.ReadInt();
+        for (int i = 0; i < this.head.numbers.Length; i++) {
+            this.Ensure(8);
+            this.head.numbers[i] = BitConverter.ToDouble(this.buffer, this.pos);
+            this.pos += 8;
+        }
+        for (int i = 0; i < this.head.texts.Length; i++) { this.head.texts[i] = this.ReadText(); }
+        return true;
+    }
+}

@@ -1,0 +1,160 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Json;
+
+// JSON 值的深度比较。
+//
+// 数字按数值比较（1 与 1.0 相等——JSON Schema 的语义），其余按类型
+// 逐层比较。对象按"键集合相同且每个值相等"判定（键顺序不算）。
+public class JsonEqual {
+    public static bool DeepEquals(JsonValue a, JsonValue b) {
+        int budget = JsonValue.MaxExpandedNodes;
+        return JsonEqual.DeepEqualsDepth(a, b, 0, ref budget);
+    }
+
+    // numRaw 可能比 long 或 double 精度更高。按十进制有效位比较，指数不展开为零串。
+    private static bool EqualNumbers(JsonValue a, JsonValue b) {
+        if ((a.numRaw == null || a.numRaw.Length == 0) && (b.numRaw == null || b.numRaw.Length == 0)) {
+            if (a.numIsInt && b.numIsInt) { return a.numI == b.numI; }
+            if (!a.numIsInt && !b.numIsInt) { return a.numD == b.numD; }
+            long n = a.numIsInt ? a.numI : b.numI;
+            double d = a.numIsInt ? b.numD : a.numD;
+            return d >= -9223372036854775808.0 && d < 9223372036854775808.0 && (double)n == d && (long)d == n;
+        }
+        string x = JsonValue.NumText(a);
+        string y = JsonValue.NumText(b);
+        if (x == "null" || y == "null") { return false; }
+        if (x == y) { return true; }
+        int i = x[0] == 45 ? 1 : 0;
+        int j = y[0] == 45 ? 1 : 0;
+        bool sameSign = i == j;
+        int leftDot = -1;
+        int rightDot = -1;
+        while (i < x.Length && (x[i] == 48 || x[i] == 46)) {
+            if (x[i] == 46) { leftDot = i; }
+            i = i + 1;
+        }
+        while (j < y.Length && (y[j] == 48 || y[j] == 46)) {
+            if (y[j] == 46) { rightDot = j; }
+            j = j + 1;
+        }
+        bool zeroX = i == x.Length || x[i] == 101 || x[i] == 69;
+        bool zeroY = j == y.Length || y[j] == 101 || y[j] == 69;
+        if (zeroX || zeroY) { return zeroX && zeroY; }
+        if (!sameSign) { return false; }
+        int beginX = i;
+        int beginY = j;
+        while (true) {
+            if (i < x.Length && x[i] == 46) { leftDot = i; i = i + 1; }
+            if (j < y.Length && y[j] == 46) { rightDot = j; j = j + 1; }
+            bool moreX = i < x.Length && x[i] != 101 && x[i] != 69;
+            bool moreY = j < y.Length && y[j] != 101 && y[j] != 69;
+            if (!moreX && !moreY) { break; }
+            int dx = moreX ? (int)x[i] : 48;
+            int dy = moreY ? (int)y[j] : 48;
+            if (dx != dy) { return false; }
+            if (moreX) { i = i + 1; }
+            if (moreY) { j = j + 1; }
+        }
+        if (leftDot < 0) { leftDot = i; }
+        if (rightDot < 0) { rightDot = j; }
+        long scaleX = (long)leftDot - (long)beginX + (leftDot < beginX ? 1L : 0L);
+        long scaleY = (long)rightDot - (long)beginY + (rightDot < beginY ? 1L : 0L);
+        return JsonEqual.SameExponent(x, i, y, j, scaleX - scaleY);
+    }
+
+    // 从低位逐位抵消两个带符号指数。即使指数本身超过 64 位，也只保留进位。
+    private static bool SameExponent(string x, int i, string y, int j, long carry) {
+        int sx = 1;
+        int sy = 1;
+        if (i < x.Length) { i = i + 1; }
+        if (j < y.Length) { j = j + 1; }
+        if (i < x.Length && x[i] == 45) { sx = -1; i = i + 1; }
+        else if (i < x.Length && x[i] == 43) { i = i + 1; }
+        if (j < y.Length && y[j] == 45) { sy = -1; j = j + 1; }
+        else if (j < y.Length && y[j] == 43) { j = j + 1; }
+        int a = x.Length;
+        int b = y.Length;
+        while (a > i || b > j) {
+            if (a > i) { a = a - 1; carry = carry + (long)(sx * ((int)x[a] - 48)); }
+            if (b > j) { b = b - 1; carry = carry - (long)(sy * ((int)y[b] - 48)); }
+            if (carry % 10L != 0L) { return false; }
+            carry = carry / 10L;
+        }
+        return carry == 0L;
+    }
+
+    // 同名键按出现顺序逐个配对。每个子树只比较一次，避免乱序对象逐层重复递归。
+    private static bool EqualUnordered(JsonValue a, JsonValue b, int n, int depth, ref int budget) {
+        if (n <= 8) {
+            int used = 0;
+            for (int i = 0; i < n; i = i + 1) {
+                string key = a.KeyAt(i);
+                int j = 0;
+                while (j < n && ((used & (1 << j)) != 0 || b.KeyAt(j) != key)) { j = j + 1; }
+                if (j == n) { return false; }
+                used = used | (1 << j);
+                if (!JsonEqual.DeepEqualsDepth(a.ValAt(i), b.ValAt(j), depth + 1, ref budget)) { return false; }
+            }
+            return true;
+        }
+        Dict<string, int> heads = new Dict<string, int>();
+        int[] next = new int[n];
+        for (int i = n - 1; i >= 0; i = i - 1) {
+            string key = b.KeyAt(i);
+            int head = 0;
+            if (heads.TryGetValue(key, out head)) { next[i] = head; }
+            heads[key] = i + 1;
+        }
+        for (int i = 0; i < n; i = i + 1) {
+            string key = a.KeyAt(i);
+            int head = 0;
+            if (!heads.TryGetValue(key, out head) || head == 0) { return false; }
+            heads[key] = next[head - 1];
+            if (!JsonEqual.DeepEqualsDepth(a.ValAt(i), b.ValAt(head - 1), depth + 1, ref budget)) { return false; }
+        }
+        return true;
+    }
+
+    private static bool DeepEqualsDepth(JsonValue a, JsonValue b, int depth, ref int budget) {
+        if (depth > 512) {
+            throw new JsonException("JsonEqual.DeepEquals nesting depth exceeds 512");
+        }
+        if (budget <= 0) {
+            throw new JsonException("JsonEqual.DeepEquals node expansion limit exceeded");
+        }
+        budget = budget - 1;
+        if (a == null) { return b == null; }
+        if (b == null) { return false; }
+        if (a == b) { return true; }
+        if (a.IsNumber() && b.IsNumber()) {
+            return JsonEqual.EqualNumbers(a, b);
+        }
+        if (a.IsNull() || b.IsNull()) { return a.IsNull() && b.IsNull(); }
+        if (a.IsBool() && b.IsBool()) { return a.AsBool(false) == b.AsBool(false); }
+        if (a.IsString() && b.IsString()) { return a.AsString("") == b.AsString(""); }
+        if (a.IsArray() && b.IsArray()) {
+            int n = a.Count();
+            if (n != b.Count()) { return false; }
+            for (int i = 0; i < n; i = i + 1) {
+                if (!JsonEqual.DeepEqualsDepth(a.At(i), b.At(i), depth + 1, ref budget)) { return false; }
+            }
+            return true;
+        }
+        if (a.IsObject() && b.IsObject()) {
+            int n = a.Count();
+            if (n != b.Count()) { return false; }
+            for (int i = 0; i < n; i = i + 1) {
+                if (a.KeyAt(i) != b.KeyAt(i)) {
+                    return JsonEqual.EqualUnordered(a, b, n, depth, ref budget);
+                }
+            }
+            for (int i = 0; i < n; i = i + 1) {
+                if (!JsonEqual.DeepEqualsDepth(a.ValAt(i), b.ValAt(i), depth + 1, ref budget)) { return false; }
+            }
+            return true;
+        }
+        return false;
+    }
+}

@@ -1,0 +1,133 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui.DataTable;
+using Zan.Gui.DataTable.Office;
+using Zan.Json;
+using Zan.Office.Collab;
+using Zan.Office.Core;
+
+namespace Zan.Gui.DataTable.Office.Collab;
+
+// 一次成功只代表协作引擎已接受本地操作，服务端确认、拒绝和重连由会话处理。
+public class CollabSheetSource : WorkbookSource {
+    public CollabClientSession session;
+    int seenRemote;
+    int seenReject;
+    int seenLayout;
+    Sheet seenSheet;
+    bool keepCoordinates;
+    int seenRevision;
+    int seenFirstRow;
+    int seenLastRow;
+    int changedSince;
+    bool cellsAvailable;
+
+    private void RememberSheet(Sheet sheet) {
+        this.seenSheet = sheet;
+        this.seenFirstRow = this.firstRow;
+        this.seenLastRow = sheet == null ? -1 : sheet.maxRow;
+        this.seenRevision = sheet == null ? 0 : sheet.TrackCellEdits();
+    }
+
+    public CollabSheetSource(CollabClientSession client, int id, int start, List<DataColumn> cols)
+        : base(null, id, start, cols) {
+        this.session = client;
+        this.seenRemote = client.remoteChangeSeq;
+        this.seenReject = client.rejectCount;
+        this.seenLayout = client.remoteLayoutSeq;
+        this.RememberSheet(this.CurrentSheet());
+    }
+
+    public override Sheet CurrentSheet() {
+        if (!CollabPermissionEngine.CanView(this.session.userCtx) || !(this.session.driver is XlsxCollabDriver)) { return null; }
+        XlsxCollabDriver driver = (XlsxCollabDriver)this.session.driver;
+        this.book = driver.wb;
+        return base.CurrentSheet();
+    }
+
+    public override bool CanExport() {
+        return this.CurrentSheet() != null && CollabPermissionEngine.CanExport(this.session.userCtx);
+    }
+
+    private bool SameCoordinates(Sheet sheet) {
+        return sheet == this.seenSheet && this.firstRow == this.seenFirstRow
+            && this.seenLayout == this.session.remoteLayoutSeq && this.seenReject == this.session.rejectCount;
+    }
+
+    public override bool HasPendingChanges() {
+        return this.seenRemote != this.session.remoteChangeSeq || !this.SameCoordinates(this.CurrentSheet());
+    }
+
+    public override bool Poll() {
+        Sheet sheet = this.CurrentSheet();
+        this.cellsAvailable = false;
+        bool same = this.SameCoordinates(sheet);
+        this.keepCoordinates = same && sheet != null;
+        if (same && this.seenRemote == this.session.remoteChangeSeq) { return false; }
+        this.changedSince = this.seenRevision;
+        this.cellsAvailable = same && sheet != null && sheet.maxRow == this.seenLastRow
+            && sheet.Revision() != this.seenRevision;
+        this.RememberSheet(sheet);
+        this.seenLayout = this.session.remoteLayoutSeq;
+        this.seenRemote = this.session.remoteChangeSeq;
+        this.seenReject = this.session.rejectCount;
+        return true;
+    }
+
+    public override List<SourceCell> PollChangedCells() {
+        if (!this.cellsAvailable) { return null; }
+        Sheet sheet = this.CurrentSheet();
+        if (sheet == null || sheet != this.seenSheet || sheet.Revision() != this.seenRevision
+            || this.firstRow != this.seenFirstRow) { return null; }
+        List<long> keys = sheet.CellEditsSince(this.changedSince);
+        if (keys == null) { return null; }
+        List<SourceCell> cells = new List<SourceCell>();
+        foreach (long key in keys) {
+            int row = Sheet.UnpackCellRow(key) - this.firstRow;
+            int col = Sheet.UnpackCellCol(key);
+            if (row >= 0 && col < this.columns.Count) { cells.Add(new SourceCell(row, col)); }
+        }
+        return cells;
+    }
+
+    public override bool SupportsIncrementalOrder() { return true; }
+
+    public override bool PollKeepsCoordinates() { return this.keepCoordinates; }
+
+    public override int AtomicClipboardLimit() { return XlsxCellBatch.MaxCells; }
+
+    public override bool TryApplyCells(List<RowEdit> edits) {
+        if (edits == null || edits.Count == 0 || edits.Count > XlsxCellBatch.MaxCells) { return false; }
+        Sheet sh = this.CurrentSheet();
+        if (sh == null) { return false; }
+        XlsxCellBatch batch = new XlsxCellBatch();
+        foreach (RowEdit e in edits) {
+            if (e == null || e.kind != 0 || e.after == null) { return false; }
+            CellValue v = this.EditValue(sh, e.row, e.col, e.after);
+            if (v == null || this.CellEditText(e.row, e.col) != e.before
+                || !batch.Add(this.firstRow + e.row, e.col, v)) { return false; }
+        }
+        CollabOp op = batch.Build(sh.id);
+        return op != null && this.Submit(op);
+    }
+
+    protected override bool ApplyValue(Sheet sh, int row, int col, CellValue v) {
+        JsonValue payload = JsonValue.NewObject();
+        if (v.IsBlank()) { payload.PutStr("kind", "blank"); }
+        else if (v.kind == CellValueKind.Number) { payload.PutStr("kind", "num"); payload.PutDouble("num", v.number); }
+        else if (v.kind == CellValueKind.Bool) { payload.PutStr("kind", "bool"); payload.PutBool("flag", v.flag); }
+        else { payload.PutStr("kind", "text"); payload.PutStr("text", v.text); }
+        CollabOp op = new CollabOp();
+        op.opType = "xlsx.set_cell";
+        op.targetScope = sh.id.ToString();
+        op.targetId = A1.CellName(row, col);
+        op.payloadJson = payload.ToJson();
+        return this.Submit(op);
+    }
+
+    private bool Submit(CollabOp op) {
+        int rejects = this.session.rejectCount;
+        // 内存总线可以在 SendEnvelope 返回前就拒绝并回滚本次乐观修改。
+        return this.session.SubmitLocalOp(op) && this.session.rejectCount == rejects;
+    }
+}

@@ -1,0 +1,1182 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Charts;
+
+namespace Conf;
+
+// Zan.Gui.Charts 历史问题审计修复综合回归：
+// 1. 皮肤/主题自适应：暗色/亮色皮肤自动切换 echarts6-dark / echarts6，
+//    显式主题（macarons）不被换肤覆写，"default" 恢复自动跟随；
+//    PanelSurfaceBg / TitleColor / ChartColor.Palette 跟随宿主皮肤与 CSS。
+// 2. GUI 组件兼容：ChartHost Kind/PaintWithinBounds/Arrange/Dispose；
+//    ChartView 空闲时自动卸载 PresentTail；ChartLayoutRect.Shrink 窄容器不越界。
+// 3. 渲染正确性：暗色皮肤下暗底+亮字无白块刺眼；HBar 隐藏系列不漏画；
+//    全负值 StackedArea 正常出图；Gauge 指针抗锯齿出图。
+class Program {
+    static int fails;
+
+    static void Check(string what, bool ok) {
+        if (ok) { return; }
+        fails = fails + 1;
+        Console.WriteLine("FAIL " + what);
+    }
+
+    static int Luma(int argb) {
+        int r = (argb >> 16) & 255;
+        int g = (argb >> 8) & 255;
+        int b = argb & 255;
+        return (r * 299 + g * 587 + b * 114) / 1000;
+    }
+
+    static int CountRgb(Canvas c, int w, int h, int rgb) {
+        int n = 0;
+        for (int y = 0; y < h; y = y + 1) {
+            for (int x = 0; x < w; x = x + 1) {
+                if ((c.GetPixel(x, y) & 0x00FFFFFF) == rgb) { n = n + 1; }
+            }
+        }
+        return n;
+    }
+
+    static void CheckInitialLegend(App app) {
+        ChartOption pie = ChartOption.Of("", null, new List<ChartSeries>{
+            ChartSeries.Pie("P", new List<int>{ 10, 20 }) });
+        pie.iwid = 5934;
+        pie.series[0].data[0].hidden = true;
+        ResolvedChart resolved = ResolvedChart.Resolve(pie, app.theme, app, pie.iwid);
+        ChartView.ApplyDataLegend(app, pie);
+        Check("pie initial hidden slice", pie.series[0].data[0].hidden);
+        int before = ChartView.CacheFingerprint(app, pie, resolved, 0, 0, 420, 280);
+        app.StateSet(Chart.LegendSliceKey(pie.iwid, 0, 0), 0);
+        Check("showing initial hidden slice invalidates snapshot",
+            before != ChartView.CacheFingerprint(app, pie, resolved, 0, 0, 420, 280));
+        ChartView.ApplyDataLegend(app, pie);
+        Check("pie slice shown by legend", !pie.series[0].data[0].hidden);
+    }
+
+    static void Main() {
+        fails = 0;
+
+        // ---- 1. 皮肤与主题级联 ----
+        App app = new App("chart-audit", 420, 280);
+        app.BeginFrame();
+
+        // 暗色皮肤（obsidian）-> EnsureDefault 自动装 echarts6-dark
+        Check("use dark skin", app.UseSkin("obsidian"));
+        ChartTheme.EnsureDefault(app);
+        Check("dark auto installs echarts6-dark", app.ChartThemeName() == "echarts6-dark");
+        Check("dark auto flag true", app.ChartThemeAuto());
+
+        Chart.BeginFrame();
+        Chart.ActiveApp = app;
+        int darkSurf = Chart.PanelSurfaceBg();
+        int darkTitle = Chart.TitleColor();
+        int darkPal0 = ChartColor.Palette(app.theme, 0);
+        Chart.EndFrame();
+        Check("dark surface is dark", Luma(darkSurf) < 80);
+        Check("dark title is light", Luma(darkTitle) > 160);
+        // obsidian 声明 chart::series-1 为 var(--primary)，优先于主题包。
+        Check("obsidian overrides series-1 with primary", darkPal0 == app.theme.primary);
+
+        // 切回亮色皮肤（porcelain）-> 自动切回 echarts6
+        Check("use light skin", app.UseSkin("porcelain"));
+        ChartTheme.EnsureDefault(app);
+        Check("light auto installs echarts6", app.ChartThemeName() == "echarts6");
+        Chart.BeginFrame();
+        Chart.ActiveApp = app;
+        int lightSurf = Chart.PanelSurfaceBg();
+        int lightTitle = Chart.TitleColor();
+        int lightPal0 = ChartColor.Palette(app.theme, 0);
+        Chart.EndFrame();
+        Check("light surface is light", Luma(lightSurf) > 180);
+        Check("light title is dark", Luma(lightTitle) < 120);
+        Check("porcelain inherits echarts6 series-1", lightPal0 == ChartColor.Rgb(0x50, 0x70, 0xDD));
+
+        // 显式主题不被换肤覆写；"default" 恢复自动跟随
+        Check("use macarons", ChartTheme.Use(app, "macarons"));
+        Check("explicit theme clears auto", !app.ChartThemeAuto());
+        app.UseSkin("obsidian");
+        ChartTheme.EnsureDefault(app);
+        Check("explicit theme preserved on dark switch", app.ChartThemeName() == "macarons");
+        Check("use default restores auto", ChartTheme.Use(app, "default"));
+        Check("default on dark installs echarts6-dark", app.ChartThemeName() == "echarts6-dark");
+        Check("default sets auto true", app.ChartThemeAuto());
+
+        CheckInitialLegend(app);
+
+        // ChartSkin.SetCurrent 推进 generation
+        int gen0 = ChartSkin.generation;
+        ChartSkin.SetCurrent("shine");
+        Check("ChartSkin.SetCurrent bumps generation", ChartSkin.generation > gen0);
+        ChartSkin.SetCurrent("default");
+
+        // ---- 2. GUI 组件兼容 & 几何防御 ----
+        ChartOption hostOpt = ChartOption.Bar("Dark Title", new List<string>{ "A", "B", "C" });
+        hostOpt.Add("Val", new List<int>{ 30, 60, 45 });
+        hostOpt.animate = false;
+        ChartHost host = new ChartHost(hostOpt);
+        Check("ChartHost Kind", host.Kind() == "Chart");
+        Check("ChartHost PaintWithinBounds", host.PaintWithinBounds());
+        host.MeasureTree(app, 400);
+        host.Arrange(10, 10, 400, 260);
+        host.RenderTree(app);
+        // 暗色模式下背景角落应为暗像素，非刺眼白块
+        Check("dark ChartHost bg is dark", Luma(app.canvas.GetPixel(15, 15)) < 80);
+        host.Dispose();
+        Check("ChartHost Dispose disposes view", host.View.IsDisposed());
+
+        // ChartLayoutRect.Shrink 极端窄容器不越界、无负尺寸
+        ChartLayoutRect narrow = new ChartLayoutRect();
+        narrow.x = 10.0; narrow.y = 20.0; narrow.width = 30.0; narrow.height = 12.0;
+        narrow.Shrink(20.0, 40.0, 20.0, 40.0, 4.0, 4.0);
+        Check("Shrink non-negative", narrow.width >= 0.0 && narrow.height >= 0.0);
+        Check("Shrink inside container X", narrow.x >= 10.0 && narrow.x + narrow.width <= 40.0);
+        Check("Shrink inside container Y", narrow.y >= 20.0 && narrow.y + narrow.height <= 32.0);
+
+        // ---- 3. 渲染 Bug 回归 ----
+        // 3a. HBar 隐藏系列不漏画
+        App appH = new App("hbar-hide", 360, 240);
+        appH.BeginFrame();
+        ChartOption ho = ChartOption.Of("", new List<string>{ "X", "Y" },
+            new List<ChartSeries>{
+                ChartSeries.HBar("Hidden", new List<int>{ 80, 90 }),
+                ChartSeries.HBar("Shown", new List<int>{ 50, 70 })
+            });
+        ho.animate = false;
+        ho.showLegend = false;
+        ho.series[0].color = ChartColor.Rgb(255, 0, 128);
+        ho.series[0].hidden = true;
+        ho.series[1].color = ChartColor.Rgb(0, 180, 90);
+        ChartView hv = ChartView.KeyedStatic(ho, 8101);
+        hv.MeasureTree(appH, 360);
+        hv.Arrange(0, 0, 360, 240);
+        hv.RenderTree(appH);
+        Check("HBar hidden series 0 pixels", CountRgb(appH.canvas, 360, 240, 0xFF0080) == 0);
+        Check("HBar visible series rendered", CountRgb(appH.canvas, 360, 240, 0x00B45A) > 50);
+        hv.Dispose();
+
+        // 3b. 全负值 StackedArea 必须渲染，不得提前 return
+        App appA = new App("neg-area", 360, 240);
+        appA.BeginFrame();
+        ChartOption ao = ChartOption.Of("", new List<string>{ "M", "T", "W", "T2" },
+            new List<ChartSeries>{
+                ChartSeries.StackedArea("Neg", new List<int>{ -40, -90, -60, -80 })
+            });
+        ao.animate = false;
+        ao.showLegend = false;
+        ao.series[0].color = ChartColor.Rgb(220, 40, 40);
+        ChartView av = ChartView.KeyedStatic(ao, 8102);
+        av.MeasureTree(appA, 360);
+        av.Arrange(0, 0, 360, 240);
+        av.RenderTree(appA);
+        int redInk = 0;
+        for (int y = 0; y < 240; y = y + 1) {
+            for (int x = 0; x < 360; x = x + 1) {
+                int p = appA.canvas.GetPixel(x, y);
+                int r = (p >> 16) & 255; int g = (p >> 8) & 255; int b = p & 255;
+                if (r > g + 30 && r > b + 30) { redInk = redInk + 1; }
+            }
+        }
+        Check("negative StackedArea renders ink", redInk > 200);
+        av.Dispose();
+
+        // 3c. Gauge 在暗色皮肤下正常渲染指针与轨道
+        App appG = new App("dark-gauge", 300, 260);
+        appG.BeginFrame();
+        appG.UseSkin("obsidian");
+        ChartOption go = ChartOption.Of("Load", new List<string>{},
+            new List<ChartSeries>{ ChartSeries.Gauge("Load", 72) });
+        go.animate = false;
+        ChartView gv = ChartView.KeyedStatic(go, 8103);
+        gv.MeasureTree(appG, 300);
+        gv.Arrange(0, 0, 300, 260);
+        gv.RenderTree(appG);
+        int nonBg = 0;
+        int bgP = appG.canvas.GetPixel(4, 4) & 0x00FFFFFF;
+        for (int y = 20; y < 240; y = y + 2) {
+            for (int x = 20; x < 280; x = x + 2) {
+                if ((appG.canvas.GetPixel(x, y) & 0x00FFFFFF) != bgP) { nonBg = nonBg + 1; }
+            }
+        }
+        Check("dark Gauge renders dial and needle", nonBg > 300);
+        gv.Dispose();
+
+        // ---- 4. 深度治理回归（RenderAA / GaugeOption / MaxOfWindow / Controller / Cache / RadialBars / Error / Venn）----
+        // 4a. RenderAA.FillColumnAA 非渐变下缘抗锯齿（baseY < iy, topA=0, solidA=255）
+        App appAA = new App("render-aa", 60, 80);
+        appAA.BeginFrame();
+        appAA.canvas.Clear(ChartColor.Rgb(0, 0, 0));
+        RenderAA.FillColumnAA(appAA.canvas, 10, 40 * 256 + 128, 20, ChartColor.Rgb(255, 0, 0), false, 0, 0, 255);
+        int edgePx = appAA.canvas.GetPixel(10, 40);
+        int edgeR = (edgePx >> 16) & 255;
+        Check("RenderAA solid lower-edge AA blended", edgeR >= 100 && edgeR <= 160);
+
+        // 4b. GaugeOption 默认值不硬编码亮色字/刻度色（为 0 以继承暗色皮肤 token）
+        GaugeOption gdef = GaugeOption.Create();
+        Check("GaugeOption title default 0", gdef.title.textStyle.color == 0);
+        Check("GaugeOption tick default 0", gdef.axisTick.lineStyle.color == 0);
+        Check("GaugeOption splitLine default 0", gdef.splitLine.lineStyle.color == 0);
+        Check("GaugeOption detail border default 0", gdef.detail.borderColor == 0);
+
+        // 4c. Chart.MaxOfWindow 跳过 hidden 系列
+        ChartSeries hs0 = ChartSeries.Line("HiddenBig", new List<int>{ 9999, 8888 });
+        hs0.hidden = true;
+        ChartSeries hs1 = ChartSeries.Line("VisSmall", new List<int>{ 20, 50 });
+        Check("MaxOfWindow skips hidden series",
+            Chart.MaxOfWindow(new List<ChartSeries>{ hs0, hs1 }, 0, 1) == 50);
+
+        // 4d. ChartController SetStatus 去重后四态切换正常
+        ChartController ctrl = ChartController.Of(ChartOption.Bar("T", new List<string>{ "A" }));
+        ctrl.ShowLoading("Busy");
+        Check("Controller loading", ctrl.status == "loading" && ctrl.statusMessage == "Busy");
+        ctrl.SetEmptyMessage("None");
+        Check("Controller empty", ctrl.status == "empty" && ctrl.statusMessage == "None");
+        ctrl.SetErrorMessage("Boom");
+        Check("Controller error", ctrl.status == "error" && ctrl.statusMessage == "Boom");
+        ctrl.HideLoading();
+        Check("Controller ready", ctrl.status == "ready" && ctrl.statusMessage.Length == 0);
+
+        // 4e. ChartToolbox.Width 零分配计数与 Actions().Count 一致
+        ChartOption tbOpt = ChartOption.Bar("TB", new List<string>{ "A" });
+        tbOpt.Add("S", new List<int>{ 10 });
+        int tbN = ChartToolbox.Actions(tbOpt).Count;
+        int tbExpectedW = tbN * ChartToolbox.Btn(app) + (tbN - 1) * ChartToolbox.Gap(app)
+            + ChartToolbox.Chrome(app) * 2 + app.Scale(8);
+        Check("Toolbox Width matches Actions",
+            tbN == 6 && ChartToolbox.Width(app, tbOpt) == tbExpectedW);
+        ChartOption tbPie = ChartOption.Of("Pie", new List<string>{ "A" },
+            new List<ChartSeries>{ ChartSeries.Pie("P", new List<int>{ 10 }) });
+        int pieN = ChartToolbox.Actions(tbPie).Count;
+        int pieExpectedW = pieN * ChartToolbox.Btn(app) + (pieN - 1) * ChartToolbox.Gap(app)
+            + ChartToolbox.Chrome(app) * 2 + app.Scale(8);
+        Check("Toolbox non-cartesian skips magic",
+            pieN == 3 && ChartToolbox.Width(app, tbPie) == pieExpectedW);
+
+        // 4f. FingerprintCore FoldBoxParam 对 gridLeftRaw / obTopRaw 敏感
+        ChartOption fpOpt = ChartOption.Bar("FP", new List<string>{ "A" });
+        fpOpt.Add("S", new List<int>{ 10 });
+        ResolvedChart fpRes = ResolvedChart.Resolve(fpOpt, Theme.Light(), null, 9001);
+        int fp1 = ChartView.FingerprintCore(1, 0, 1000, fpOpt, fpRes);
+        fpOpt.gridLeftRaw = ChartBoxParam.Pct(22.0);
+        int fp2 = ChartView.FingerprintCore(1, 0, 1000, fpOpt, fpRes);
+        fpOpt.obDeclared = true;
+        fpOpt.obTopRaw = ChartBoxParam.Px(14.0);
+        int fp3 = ChartView.FingerprintCore(1, 0, 1000, fpOpt, fpRes);
+        Check("FingerprintCore reflects raw grid & outerBounds", fp1 != fp2 && fp2 != fp3);
+
+        // 4g. RadialBars 跳过 hidden 系列
+        App appRB = new App("rb-hide", 360, 240);
+        appRB.BeginFrame();
+        ChartSeries rb0 = ChartSeries.Of("Hid", ChartType.Custom, new List<int>{ 90 });
+        rb0.custom = "radialBars";
+        rb0.color = ChartColor.Rgb(255, 0, 128);
+        rb0.hidden = true;
+        ChartSeries rb1 = ChartSeries.Of("Vis", ChartType.Custom, new List<int>{ 75 });
+        rb1.custom = "radialBars";
+        rb1.color = ChartColor.Rgb(0, 170, 220);
+        ChartOption rbo = ChartOption.Of("", new List<string>{}, new List<ChartSeries>{ rb0, rb1 });
+        rbo.animate = false;
+        ChartView rbv = ChartView.KeyedStatic(rbo, 8104);
+        rbv.MeasureTree(appRB, 360);
+        rbv.Arrange(0, 0, 360, 240);
+        rbv.RenderTree(appRB);
+        Check("RadialBars hidden series 0 pixels", CountRgb(appRB.canvas, 360, 240, 0xFF0080) == 0);
+        Check("RadialBars visible series rendered", CountRgb(appRB.canvas, 360, 240, 0x00AADC) > 50);
+        rbv.Dispose();
+
+        // 4h. ErrorBar 支持负值范围且不坍缩
+        App appE = new App("err-neg", 360, 240);
+        appE.BeginFrame();
+        ChartSeries es = ChartSeries.Of("NegErr", ChartType.Custom, new List<int>{});
+        es.custom = "error";
+        es.errors.Add(ErrorItem.Of("A", -50, 10));
+        es.errors.Add(ErrorItem.Of("B", -20, 5));
+        es.errors.Add(ErrorItem.Of("C", -35, 8));
+        es.color = ChartColor.Rgb(220, 40, 40);
+        ChartOption eo = ChartOption.Of("", new List<string>{ "A", "B", "C" }, new List<ChartSeries>{ es });
+        eo.animate = false;
+        ChartView ev = ChartView.KeyedStatic(eo, 8105);
+        ev.MeasureTree(appE, 360);
+        ev.Arrange(0, 0, 360, 240);
+        ev.RenderTree(appE);
+        Check("ErrorBar negative values rendered", CountRgb(appE.canvas, 360, 240, 0xDC2828) > 30);
+        ev.Dispose();
+
+        // 4i. Venn 跳过 hidden 主系列
+        App appV = new App("venn-hide", 320, 220);
+        appV.BeginFrame();
+        ChartSeries vs = ChartSeries.Of("V", ChartType.Custom, new List<int>{});
+        vs.custom = "venn";
+        vs.hidden = true;
+        vs.data.Add(ChartData.Full(60, "A", ChartColor.Rgb(255, 0, 128)));
+        vs.data.Add(ChartData.Full(50, "B", ChartColor.Rgb(0, 180, 90)));
+        vs.data.Add(ChartData.Named(20, "AB"));
+        ChartOption vo = ChartOption.Of("", new List<string>{}, new List<ChartSeries>{ vs });
+        vo.animate = false;
+        ChartView vv = ChartView.KeyedStatic(vo, 8106);
+        vv.MeasureTree(appV, 320);
+        vv.Arrange(0, 0, 320, 220);
+        vv.RenderTree(appV);
+        Check("Venn hidden series 0 pixels", CountRgb(appV.canvas, 320, 220, 0xFF0080) == 0);
+        vv.Dispose();
+
+        CheckInteractiveCharts(app);
+        CheckChartState();
+        AuditPass8();
+
+        Console.WriteLine("chart-audit:" + (fails == 0 ? "1" : "0"));
+    }
+
+    static void AuditPass8() {
+        // 10a. FromJson null -> Gap parity + DataSpan skips gap + Height room
+        ChartOption gapOpt = ChartOption.FromJson("{\"xAxis\":{\"type\":\"category\",\"data\":[\"A\",\"B\",\"C\"]},\"series\":[{\"type\":\"line\",\"data\":[15,null,42]}]}");
+        Check("FromJson null maps to ChartData gap", gapOpt.series.Count == 1
+            && gapOpt.series[0].data.Count == 3);
+        int spanLo = 0; int spanHi = 0;
+        ChartViewDataRange.DataSpan(gapOpt, out spanLo, out spanHi);
+        Check("ChartViewDataRange.DataSpan skips gap items", spanLo == 15 && spanHi == 42);
+
+        App app8 = new App("pass8-reg", 360, 260);
+        app8.BeginFrame();
+        gapOpt.dataRangeShow = true;
+        int drH = ChartViewDataRange.Height(app8, gapOpt);
+        Check("ChartViewDataRange.Height accommodates bar and label",
+            drH >= app8.Scale(18) + Canvas.FontHeight(ChartFonts.SeriesLabel(app8)));
+
+        // 10b. ChartFrame fractional YOfFx & ZeroBase & 64-bit CatLeft
+        ChartFrame cf = new ChartFrame();
+        cf.plotX = 40; cf.plotY = 20; cf.plotW = 300; cf.plotH = 200;
+        cf.leftMin = -5; cf.leftMax = 0;
+        cf.leftMinF = -5000; cf.leftMaxF = -1000;
+        Check("ChartFrame.ZeroBase handles negative fractional range", cf.ZeroBase(0) == cf.plotY + cf.plotH);
+        cf.leftMinF = 0; cf.leftMaxF = 1000;
+        Check("ChartFrame.YOfFx matches fractional YOf scale",
+            cf.YOfFx(1, 0) == cf.plotY * 256);
+        cf.catBoundaryGap = true;
+        int hugeCatLeft = cf.CatLeft(10000000, 20000000);
+        Check("ChartFrame.CatLeft avoids 32-bit overflow", hugeCatLeft == cf.plotX + 150);
+
+        // 10c. CacheFingerprint non-negative 64-bit folding + gap/selected/TbCopy/MapRegionSel + Restore reset
+        ChartOption fpOpt8 = ChartOption.Bar("FP8", new List<string>{ "A", "B" });
+        fpOpt8.animate = false;
+        fpOpt8.dataRangeShow = true;
+        fpOpt8.dataRangeList.Add(ChartRangeSplit.Of("Low", 0, 50));
+        fpOpt8.Add("S", new List<int>{ 10, 40 });
+        ChartView fpV8 = ChartView.Keyed(fpOpt8, 8801);
+        fpV8.UseApp(app8);
+        app8.SetRootControl(fpV8);
+        fpV8.MeasureTree(app8, 360);
+        fpV8.Arrange(0, 0, 360, 260);
+        fpV8.RenderTree(app8);
+
+        int fpA = ChartView.CacheFingerprint(app8, fpOpt8, fpV8.resolved, 0, 0, 360, 260);
+        Check("CacheFingerprint is non-negative", fpA >= 0);
+        ChartData origD0 = fpOpt8.series[0].data[0];
+        fpOpt8.series[0].data[0] = ChartData.Gap();
+        int fpB = ChartView.CacheFingerprint(app8, fpOpt8, fpV8.resolved, 0, 0, 360, 260);
+        Check("CacheFingerprint senses data gap change", fpB >= 0 && fpB != fpA);
+        fpOpt8.series[0].data[0] = origD0;
+        app8.StateSet(Chart.TbCopyKey(fpV8.Wid()), 1);
+        int fpD = ChartView.CacheFingerprint(app8, fpOpt8, fpV8.resolved, 0, 0, 360, 260);
+        Check("CacheFingerprint senses TbCopyKey", fpD >= 0 && fpD != fpA);
+
+        ChartOption selOpt0 = ChartOption.FromJson("{\"series\":[{\"type\":\"pie\",\"data\":[{\"value\":10,\"selected\":false},{\"value\":20}]}]}");
+        ChartOption selOpt1 = ChartOption.FromJson("{\"series\":[{\"type\":\"pie\",\"data\":[{\"value\":10,\"selected\":true},{\"value\":20}]}]}");
+        int fpSel0 = ChartView.FingerprintCore(1, 0, 1000, selOpt0, ResolvedChart.Resolve(selOpt0, app8.theme, app8, 8804));
+        int fpSel1 = ChartView.FingerprintCore(1, 0, 1000, selOpt1, ResolvedChart.Resolve(selOpt1, app8.theme, app8, 8804));
+        Check("FingerprintCore senses data selected change", fpSel0 >= 0 && fpSel1 >= 0 && fpSel0 != fpSel1);
+
+        int drWid = fpV8.Wid();
+        app8.StateSet(Chart.DRangeLoKey(drWid), 250);
+        app8.StateSet(Chart.DRangeHiKey(drWid), 750);
+        app8.StateSet(Chart.DRangeHoverKey(drWid), 1);
+        app8.StateSet(Chart.DRangeBandKey(drWid, 0), 1);
+        ChartView.ToolboxRestore(app8, drWid, fpOpt8);
+        Check("ToolboxRestore resets dataRange keys",
+            app8.StateGet(Chart.DRangeLoKey(drWid), -1) == 0
+            && app8.StateGet(Chart.DRangeHiKey(drWid), -1) == 1000
+            && app8.StateGet(Chart.DRangeHoverKey(drWid), -1) == 0
+            && app8.StateGet(Chart.DRangeBandKey(drWid, 0), -1) == 0);
+        fpV8.Dispose();
+
+        // 10d. Dark skin + roma/macarons2/mint/sakura axis-title readability + ChartHost double Dispose
+        app8.UseSkin("obsidian");
+        string[] lightNeutralThemes = new string[]{ "roma", "macarons2", "mint", "sakura" };
+        for (int ti = 0; ti < lightNeutralThemes.Length; ti = ti + 1) {
+            ChartTheme.Use(app8, lightNeutralThemes[ti]);
+            int titleCol = Style.Part(app8, "chart", "axis-title", "", "", "", Style.SNormal()).FgOr(0);
+            Check("Dark mode axis-title readable under " + lightNeutralThemes[ti], Luma(titleCol) >= 120);
+        }
+        ChartTheme.Use(app8, "default");
+
+        ChartOption hOpt8 = ChartOption.Bar("Host8", new List<string>{ "X", "Y" });
+        hOpt8.toolboxShow = true;
+        hOpt8.Add("S", new List<int>{ 10, 20 });
+        ChartHost host8 = new ChartHost(hOpt8);
+        host8.SetWidgetToolbox(true);
+        host8.MeasureTree(app8, 360);
+        host8.Arrange(0, 0, 360, 260);
+        host8.Dispose();
+        host8.Dispose();
+        Check("ChartHost double Dispose safe", host8.View.Status() == "disposed");
+
+        // 10e. Horizontal Calendar dayPos=end + vertical right pie legend
+        ChartOption calOpt8 = ChartOption.Create();
+        calOpt8.animate = false;
+        ChartCalendarSpec cal8 = ChartCalendarSpec.Of();
+        cal8.rangeT0 = 20089;
+        cal8.rangeT1 = 20170;
+        cal8.leftPx = 20;
+        cal8.topPx = 30;
+        cal8.cellW = 16;
+        cal8.cellH = 16;
+        cal8.vertical = false;
+        cal8.dayPos = "end";
+        cal8.showDayLabel = true;
+        cal8.showMonthLabel = false;
+        cal8.showYearLabel = false;
+        cal8.dayColor = ChartColor.Rgb(250, 20, 140);
+        calOpt8.calendars.Add(cal8);
+        ChartSeries calS8 = ChartSeries.Of("C8", ChartType.Custom, new List<int>{});
+        calS8.custom = "calendar";
+        calOpt8.series.Add(calS8);
+        ChartView calV8 = ChartView.Keyed(calOpt8, 8802);
+        calV8.UseApp(app8);
+        app8.SetRootControl(calV8);
+        calV8.MeasureTree(app8, 360);
+        calV8.Arrange(0, 0, 360, 220);
+        calV8.RenderTree(app8);
+        int dayLabelHitX = -1;
+        for (int cy = 0; cy < 220; cy = cy + 1) {
+            for (int cx = 0; cx < 360; cx = cx + 1) {
+                if ((app8.canvas.GetPixel(cx, cy) & 0x00FFFFFF) == 0xFA148C) {
+                    if (cx > dayLabelHitX) { dayLabelHitX = cx; }
+                }
+            }
+        }
+        Check("Horizontal Calendar dayPos=end draws labels past 7 columns",
+            calV8.Status() == "ready" && dayLabelHitX > 20 + 7 * 16);
+        calV8.Dispose();
+
+        ChartOption pieOpt8 = ChartOption.Pie("Pie8",
+            new List<string>{ "AlphaItem", "BetaItem", "GammaItem", "DeltaItem", "EpsilonItem" });
+        pieOpt8.Add("P8", new List<int>{ 30, 25, 20, 15, 10 });
+        pieOpt8.animate = false;
+        pieOpt8.legendOrient = "vertical";
+        pieOpt8.legendLeft = "right";
+        pieOpt8.legendHasLeft = true;
+        ChartView pieV8 = ChartView.Keyed(pieOpt8, 8803);
+        pieV8.UseApp(app8);
+        app8.SetRootControl(pieV8);
+        pieV8.MeasureTree(app8, 360);
+        pieV8.Arrange(0, 0, 360, 240);
+        pieV8.RenderTree(app8);
+        Check("Vertical right-aligned pie legend renders cleanly", pieV8.Status() == "ready");
+        pieV8.Dispose();
+    }
+
+    static void CheckInteractiveCharts(App app) {
+        // ---- 5. 商业级性能 / 交互 / 审美深度治理回归 ----
+        // 5a. 标题字体层级与 HoverTint 暗/亮自适应对比
+        Check("ChartFonts Title > SubTitle", ChartFonts.Title(app) > ChartFonts.SubTitle(app) && ChartFonts.SubTitle(app) > 0);
+        int midCol = ChartColor.Rgb(84, 112, 198);
+        int darkHover = ChartColor.HoverTint(midCol, true);
+        int lightHover = ChartColor.HoverTint(midCol, false);
+        Check("HoverTint lightens on dark theme", Luma(darkHover) > Luma(midCol));
+        Check("HoverTint shifts on light theme", lightHover != midCol);
+
+        // 5b. 1200 点折线像素列抽稀渲染 + 非单调数值轴柱形 O(N log N) 间隙渲染
+        App appPerf = new App("perf-decim", 320, 200);
+        appPerf.BeginFrame();
+        List<string> bigCats = new List<string>();
+        List<int> bigVals = new List<int>();
+        for (int bi = 0; bi < 1200; bi = bi + 1) {
+            bigCats.Add("P" + Convert.ToString(bi));
+            bigVals.Add((bi * 17) % 100);
+        }
+        ChartOption bigLineOpt = ChartOption.Of("", bigCats, new List<ChartSeries>{ ChartSeries.Line("Big", bigVals) });
+        bigLineOpt.animate = false;
+        bigLineOpt.showLegend = false;
+        bigLineOpt.series[0].color = ChartColor.Rgb(230, 50, 50);
+        ChartView bigLineV = ChartView.KeyedStatic(bigLineOpt, 8201);
+        bigLineV.MeasureTree(appPerf, 320);
+        bigLineV.Arrange(0, 0, 320, 200);
+        bigLineV.RenderTree(appPerf);
+        int bigInk = 0;
+        for (int y = 0; y < 200; y = y + 1) {
+            for (int x = 0; x < 320; x = x + 1) {
+                int p = appPerf.canvas.GetPixel(x, y);
+                int r = (p >> 16) & 255; int g = (p >> 8) & 255; int b = p & 255;
+                if (r > g + 40 && r > b + 40) { bigInk = bigInk + 1; }
+            }
+        }
+        Check("1200-pt decimated Line renders ink", bigInk > 80);
+        bigLineV.Dispose();
+
+        // 非单调双数值轴柱形（触发堆排序 MinPointXGap）
+        App appVX = new App("valx-bar", 320, 200);
+        appVX.BeginFrame();
+        ChartSeries vxs = ChartSeries.Of("VX", ChartType.Bar, new List<int>{});
+        vxs.color = ChartColor.Rgb(20, 140, 220);
+        for (int vi = 0; vi < 60; vi = vi + 1) {
+            int ux = ((vi * 29) % 60) * 10;
+            vxs.points.Add(ChartPoint.Of(ux, 20 + (vi % 40)));
+        }
+        ChartOption vxo = ChartOption.Of("", new List<string>{}, new List<ChartSeries>{ vxs });
+        vxo.xAxes.Add(ChartAxis.Value());
+        vxo.animate = false;
+        vxo.showLegend = false;
+        ChartView vxv = ChartView.KeyedStatic(vxo, 8202);
+        vxv.MeasureTree(appVX, 320);
+        vxv.Arrange(0, 0, 320, 200);
+        vxv.RenderTree(appVX);
+        Check("unsorted ValueX bar renders", CountRgb(appVX.canvas, 320, 200, 0x148CDC) > 100);
+        vxv.Dispose();
+
+        // 5c. 堆叠柱形正负混合 samesign 渲染（零分配 StackTopAt/All）
+        App appStk = new App("stack-zeroalloc", 320, 200);
+        appStk.BeginFrame();
+        ChartSeries stA = ChartSeries.StackedBar("A", new List<int>{ 30, -20, 50 });
+        stA.stackName = "g1";
+        ChartSeries stB = ChartSeries.StackedBar("B", new List<int>{ 40, -35, 25 });
+        stB.stackName = "g1";
+        stA.color = ChartColor.Rgb(220, 60, 60);
+        stB.color = ChartColor.Rgb(40, 170, 90);
+        ChartOption sto = ChartOption.Of("", new List<string>{ "Q1", "Q2", "Q3" }, new List<ChartSeries>{ stA, stB });
+        sto.animate = false;
+        sto.showLegend = false;
+        ChartView stv = ChartView.KeyedStatic(sto, 8203);
+        stv.MeasureTree(appStk, 320);
+        stv.Arrange(0, 0, 320, 200);
+        stv.RenderTree(appStk);
+        Check("stacked bar A rendered", CountRgb(appStk.canvas, 320, 200, 0xDC3C3C) > 80);
+        Check("stacked bar B rendered", CountRgb(appStk.canvas, 320, 200, 0x28AA5A) > 80);
+        stv.Dispose();
+
+        // 5d. Inside 滚轮缩放 + 键盘缩放/平移/Esc 复位 + OptionTsv 导出
+        App appZoom = new App("inside-zoom", 360, 240);
+        appZoom.BeginFrame();
+        ChartOption zo = ChartOption.Bar("ZoomDemo", new List<string>{ "A", "B", "C", "D", "E", "F", "G", "H" });
+        zo.Add("S1", new List<int>{ 10, 20, 30, 40, 50, 60, 70, 80 });
+        zo.animate = false;
+        zo.zoom = true;
+        zo.zoomStart = 0;
+        zo.zoomEnd = 100;
+        ChartView zv = ChartView.Keyed(zo, 8204);
+        zv.UseApp(appZoom);
+        appZoom.SetRootControl(zv);
+        zv.MeasureTree(appZoom, 360);
+        zv.Arrange(0, 0, 360, 240);
+        zv.RenderTree(appZoom);
+        Check("zoom initial cursor default arrow", zv.PointerCursor() == -1);
+        RoutedEventArgs wheelIn = new RoutedEventArgs("Wheel");
+        wheelIn.originalSource = zv;
+        wheelIn.x = 180; wheelIn.y = 120; wheelIn.delta = 120;
+        zv.OnWheel(wheelIn);
+        int zKey = zv.Wid();
+        int zLo1 = appZoom.StateGet(Chart.ZoomLoKey(zKey), 0);
+        int zHi1 = appZoom.StateGet(Chart.ZoomHiKey(zKey), 1000);
+        Check("wheel zooms in", zHi1 - zLo1 < 1000);
+        RoutedEventArgs keyRight = new RoutedEventArgs("KeyDown");
+        keyRight.originalSource = zv;
+        keyRight.keyCode = 39;
+        zv.OnKeyDown(keyRight);
+        int zLo2 = appZoom.StateGet(Chart.ZoomLoKey(zKey), 0);
+        Check("Right arrow pans zoomed window", zLo2 > zLo1);
+        RoutedEventArgs keyEsc = new RoutedEventArgs("KeyDown");
+        keyEsc.originalSource = zv;
+        keyEsc.keyCode = 27;
+        zv.OnKeyDown(keyEsc);
+        int zLo3 = appZoom.StateGet(Chart.ZoomLoKey(zKey), 0);
+        int zHi3 = appZoom.StateGet(Chart.ZoomHiKey(zKey), 1000);
+        Check("Esc resets zoom to full span", zLo3 == 0 && zHi3 == 1000);
+        string tsv = ChartView.OptionTsv(zo);
+        Check("OptionTsv contains header and data", tsv.Contains("ZoomDemo") && tsv.Contains("category\tS1") && tsv.Contains("A\t10"));
+        zv.Dispose();
+
+        // 5e. Parallel 线段中点命中 + Sankey 节点命中 + K 线默认红涨绿跌配色
+        App appPar = new App("par-hit", 360, 220);
+        appPar.BeginFrame();
+        ChartSeries ps = ChartSeries.Of("Row", ChartType.Custom, new List<int>{});
+        ps.custom = "parallel";
+        ps.parRows.Add(new List<int>{ 0, 0 });
+        ps.parRows.Add(new List<int>{ 50, 50 });
+        ps.parRows.Add(new List<int>{ 100, 100 });
+        ChartOption po = ChartOption.Of("", new List<string>{}, new List<ChartSeries>{ ps });
+        po.animate = false;
+        ChartView pv = ChartView.KeyedStatic(po, 8205);
+        pv.UseApp(appPar);
+        appPar.SetRootControl(pv);
+        pv.MeasureTree(appPar, 360);
+        pv.Arrange(0, 0, 360, 220);
+        pv.RenderTree(appPar);
+        // 两条竖轴分别在 plot 左/右，水平中点在 x=180；竖向扫找命中线段
+        bool parMidHit = false;
+        for (int py = 40; py < 190; py = py + 4) {
+            RoutedEventArgs pm = new RoutedEventArgs("PointerMove");
+            pm.originalSource = pv;
+            pm.x = 180; pm.y = py;
+            pv.OnPointerMove(pm);
+            if (pv.LastHoverHit() != null) { parMidHit = true; break; }
+        }
+        Check("Parallel midpoint segment hit", parMidHit);
+        pv.Dispose();
+
+        App appSk = new App("sankey-node-hit", 360, 220);
+        appSk.BeginFrame();
+        ChartSeries sks = ChartSeries.Of("Flow", ChartType.Custom, new List<int>{});
+        sks.custom = "sankey";
+        sks.links.Add(ChartLink.Of("Src", "Dst", 40));
+        ChartOption sko = ChartOption.Of("", new List<string>{}, new List<ChartSeries>{ sks });
+        sko.animate = false;
+        ChartView skv = ChartView.KeyedStatic(sko, 8206);
+        skv.UseApp(appSk);
+        appSk.SetRootControl(skv);
+        skv.MeasureTree(appSk, 360);
+        skv.Arrange(0, 0, 360, 220);
+        skv.RenderTree(appSk);
+        bool skNodeHit = false;
+        for (int sx = 12; sx < 120; sx = sx + 6) {
+            RoutedEventArgs sm = new RoutedEventArgs("PointerMove");
+            sm.originalSource = skv;
+            sm.x = sx; sm.y = 110;
+            skv.OnPointerMove(sm);
+            ChartHit skh = skv.LastHoverHit();
+            if (skh != null && skh.elementType == ChartElementType.Node) { skNodeHit = true; break; }
+        }
+        Check("Sankey hits Node element", skNodeHit);
+        skv.Dispose();
+
+        App appCdl = new App("candle-modern", 340, 220);
+        appCdl.BeginFrame();
+        ChartSeries cs = ChartSeries.Of("K", ChartType.K, new List<int>{});
+        cs.candles.Add(Candle.Of(100, 125, 95, 120));
+        cs.candles.Add(Candle.Of(120, 122, 98, 102));
+        ChartOption co = ChartOption.Of("", new List<string>{ "D1", "D2" }, new List<ChartSeries>{ cs });
+        co.animate = false;
+        ChartView cv = ChartView.KeyedStatic(co, 8207);
+        cv.MeasureTree(appCdl, 340);
+        cv.Arrange(0, 0, 340, 220);
+        cv.RenderTree(appCdl);
+        Check("Candlestick modern up color rendered", CountRgb(appCdl.canvas, 340, 220, 0xEB5454) > 30);
+        Check("Candlestick modern down color rendered", CountRgb(appCdl.canvas, 340, 220, 0x26A69A) > 30);
+        cv.Dispose();
+
+        // ---- 6. 第 4 轮深度打磨回归（Timeline 键盘+Dispose / Sunburst 父环命中 / Treemap 暗肤+hidden / Chord 真 seriesIndex） ----
+        // 6a. ChartTimeline 键盘控制与 Dispose 生命周期
+        App appTl = new App("tl-kbd", 360, 80);
+        appTl.BeginFrame();
+        ChartTimeline tl = ChartTimeline.Of();
+        tl.Frame(ChartOption.Bar("F0", new List<string>{ "A" }));
+        tl.Frame(ChartOption.Bar("F1", new List<string>{ "B" }));
+        tl.Frame(ChartOption.Bar("F2", new List<string>{ "C" }));
+        tl.Labels(new List<string>{ "2024", "2025", "2026" });
+        tl.UseApp(appTl);
+        appTl.SetRootControl(tl);
+        tl.MeasureTree(appTl, 360);
+        tl.Arrange(0, 0, 360, 40);
+        tl.RenderTree(appTl);
+        int tlIdx0 = tl.CurrentIndex();
+        RoutedEventArgs tlRight = new RoutedEventArgs("KeyDown");
+        tlRight.originalSource = tl;
+        tlRight.keyCode = 39;
+        tl.OnKeyDown(tlRight);
+        Check("Timeline Right arrow advances frame", tl.CurrentIndex() == (tlIdx0 + 1) % 3);
+        RoutedEventArgs tlLeft = new RoutedEventArgs("KeyDown");
+        tlLeft.originalSource = tl;
+        tlLeft.keyCode = 37;
+        tl.OnKeyDown(tlLeft);
+        Check("Timeline Left arrow steps back", tl.CurrentIndex() == tlIdx0);
+        Check("Timeline not disposed initially", !tl.IsDisposed());
+        tl.Dispose();
+        Check("Timeline IsDisposed after Dispose", tl.IsDisposed());
+
+        // 6b. Sunburst 暗色皮肤与叶环命中（且 showTooltip=false 仍可命中）
+        App appSun = new App("sun-dark-hit", 320, 260);
+        appSun.UseSkin("obsidian");
+        ChartTheme.EnsureDefault(appSun);
+        appSun.BeginFrame();
+        ChartSeries suns = ChartSeries.Of("Sun", ChartType.Custom, new List<int>{});
+        suns.custom = "sunburst";
+        ChartNode grp = ChartNode.Group("ParentGrp", new List<ChartNode>{
+            ChartNode.Leaf("LeafA", 60),
+            ChartNode.Leaf("LeafB", 40)
+        });
+        suns.tree.Add(grp);
+        ChartOption suno = ChartOption.Of("", new List<string>{}, new List<ChartSeries>{ suns });
+        suno.animate = false;
+        suno.showTooltip = false;
+        ChartView sunv = ChartView.Keyed(suno, 8301);
+        sunv.UseApp(appSun);
+        appSun.SetRootControl(sunv);
+        sunv.MeasureTree(appSun, 320);
+        sunv.Arrange(0, 0, 320, 260);
+        sunv.RenderTree(appSun);
+        bool hitLeaf = false;
+        for (int dr = 10; dr < 120; dr = dr + 4) {
+            RoutedEventArgs sm = new RoutedEventArgs("PointerMove");
+            sm.originalSource = sunv;
+            sm.x = 160 + dr;
+            sm.y = 130 + dr / 4;
+            sunv.OnPointerMove(sm);
+            ChartHit sh = sunv.LastHoverHit();
+            if (sh != null && (sh.dataName == "LeafA" || sh.dataName == "LeafB")) { hitLeaf = true; break; }
+        }
+        Check("Sunburst hits leaf ring when showTooltip=false", hitLeaf);
+        sunv.Dispose();
+
+        // 6c. Treemap 暗色皮肤无硬编码纯白底/边 + hidden 不命中
+        App appTm = new App("tm-dark", 320, 220);
+        appTm.UseSkin("obsidian");
+        ChartTheme.EnsureDefault(appTm);
+        appTm.BeginFrame();
+        ChartSeries tms = ChartSeries.Of("TM", ChartType.Treemap, new List<int>{});
+        tms.tmBorderWidth = 2;
+        ChartNode tLeaf1 = ChartNode.Leaf("Alpha", 60);
+        tLeaf1.color = ChartColor.Rgb(40, 100, 180);
+        ChartNode tLeaf2 = ChartNode.Leaf("Beta", 40);
+        tLeaf2.color = ChartColor.Rgb(60, 140, 100);
+        tms.tree.Add(tLeaf1);
+        tms.tree.Add(tLeaf2);
+        ChartOption tmo = ChartOption.Of("", new List<string>{}, new List<ChartSeries>{ tms });
+        tmo.animate = false;
+        ChartView tmv = ChartView.Keyed(tmo, 8302);
+        tmv.UseApp(appTm);
+        appTm.SetRootControl(tmv);
+        tmv.MeasureTree(appTm, 320);
+        tmv.Arrange(0, 0, 320, 220);
+        tmv.RenderTree(appTm);
+        Chart.BeginFrame();
+        Chart.ActiveApp = appTm;
+        int darkTmBorder = ChartView.TmStyleOf(appTm, tms, 0).borderColor;
+        Chart.EndFrame();
+        Check("Dark Treemap default borderColor is dark surface", Luma(darkTmBorder) < 80);
+        tms.hidden = true;
+        ChartView tmvH = ChartView.Keyed(tmo, 8303);
+        tmvH.UseApp(appTm);
+        appTm.SetRootControl(tmvH);
+        tmvH.MeasureTree(appTm, 320);
+        tmvH.Arrange(0, 0, 320, 220);
+        tmvH.RenderTree(appTm);
+        RoutedEventArgs tmMove = new RoutedEventArgs("PointerMove");
+        tmMove.originalSource = tmvH;
+        tmMove.x = 160; tmMove.y = 110;
+        tmvH.OnPointerMove(tmMove);
+        Check("Hidden Treemap yields null hit", tmvH.LastHoverHit() == null);
+        tmv.Dispose();
+        tmvH.Dispose();
+
+        // 6d. Chord 真实 seriesIndex（非首位系列；同 z=2 的 Bar 占位保持 ZSort 后仍在下标 1）
+        App appCh = new App("chord-idx", 320, 240);
+        appCh.BeginFrame();
+        ChartSeries dummy0 = ChartSeries.Bar("Hidden0", new List<int>{ 1, 2 });
+        dummy0.hidden = true;
+        ChartSeries chs = ChartSeries.Of("FlowChord", ChartType.Chord, new List<int>{});
+        chs.links.Add(ChartLink.Of("A", "B", 30));
+        chs.links.Add(ChartLink.Of("B", "C", 20));
+        chs.links.Add(ChartLink.Of("C", "A", 15));
+        ChartOption cho = ChartOption.Of("", new List<string>{}, new List<ChartSeries>{ dummy0, chs });
+        cho.animate = false;
+        cho.showLegend = false;
+        ChartView chv = ChartView.Keyed(cho, 8304);
+        chv.UseApp(appCh);
+        appCh.SetRootControl(chv);
+        chv.MeasureTree(appCh, 320);
+        chv.Arrange(0, 0, 320, 240);
+        chv.RenderTree(appCh);
+        int chordHitSeriesIdx = -1;
+        for (int cy = 30; cy < 220 && chordHitSeriesIdx < 0; cy = cy + 6) {
+            for (int cx = 50; cx < 270; cx = cx + 6) {
+                RoutedEventArgs cm = new RoutedEventArgs("PointerMove");
+                cm.originalSource = chv;
+                cm.x = cx; cm.y = cy;
+                chv.OnPointerMove(cm);
+                ChartHit chh = chv.LastHoverHit();
+                if (chh != null) { chordHitSeriesIdx = chh.seriesIndex; break; }
+            }
+        }
+        Check("Chord hit reports real seriesIndex == 1", chordHitSeriesIdx == 1);
+        chv.Dispose();
+    }
+
+    static void CheckChartState() {
+        // ---- 7. 第 5 轮深度打磨回归（Cursor 枚举 / CachedOwner 清理 / silent&hidden / 除零 / DataView / Calendar / Empty） ----
+        // 7a. PointerCursor 契约：空闲 -1 (Arrow)，命中数据 0 (Hand)，DataView 打开时回落 -1
+        App appCur = new App("cursor-contract", 320, 220);
+        appCur.BeginFrame();
+        ChartOption curo = ChartOption.Bar("Cur", new List<string>{ "A", "B" });
+        curo.Add("S", new List<int>{ 80, 90 });
+        curo.animate = false;
+        curo.toolboxShow = true;
+        ChartView curv = ChartView.Keyed(curo, 8401);
+        curv.UseApp(appCur);
+        appCur.SetRootControl(curv);
+        curv.MeasureTree(appCur, 320);
+        curv.Arrange(0, 0, 320, 220);
+        curv.RenderTree(appCur);
+        Check("ChartView idle cursor is arrow (-1)", curv.PointerCursor() == -1);
+        int hitCursor = -99;
+        for (int hx = 60; hx < 260 && hitCursor < 0; hx = hx + 12) {
+            for (int hy = 80; hy < 180; hy = hy + 12) {
+                RoutedEventArgs hm = new RoutedEventArgs("PointerMove");
+                hm.originalSource = curv;
+                hm.x = hx; hm.y = hy;
+                curv.OnPointerMove(hm);
+                if (curv.LastHoverHit() != null) { hitCursor = curv.PointerCursor(); break; }
+            }
+        }
+        Check("ChartView hovered data cursor is hand (0)", hitCursor == 0);
+        appCur.StateSet(Chart.TbViewKey(curv.Wid()), 1);
+        curv.RenderTree(appCur);
+        Check("ChartView cursor returns arrow (-1) when DataView open", curv.PointerCursor() == -1);
+        curv.Dispose();
+
+        // 7b. CachedOwner 在 Dispose 后移除旧项，再次查询返回全新有效视图
+        ChartOption coCache = ChartOption.Bar("Cache", new List<string>{ "A" });
+        coCache.Add("S", new List<int>{ 10 });
+        ChartView cv1 = ChartView.CachedOwner(appCur.canvas, coCache, 8402, 0, 0, 200, 140);
+        cv1.Dispose();
+        ChartView cv2 = ChartView.CachedOwner(appCur.canvas, coCache, 8402, 0, 0, 200, 140);
+        Check("CachedOwner returns fresh non-disposed view after Dispose", cv2 != cv1 && !cv2.IsDisposed());
+        cv2.Dispose();
+
+        // 7c. QuantScaled 除零防卫 + Pie silent / Funnel&Sankey&Tree hidden 不命中
+        Check("QuantScaled scale<=0 safe", ChartGeoJson.QuantScaled(1234, 0) == 0 && ChartGeoJson.QuantScaled(1234, -5) == 0);
+
+        App appGuard = new App("guard-tests", 320, 220);
+        appGuard.BeginFrame();
+        ChartSeries pieSilS = ChartSeries.Of("SP", ChartType.Pie, new List<int>{ 50, 50 });
+        pieSilS.silent = true;
+        ChartOption pieSilOpt = ChartOption.Of("SilentPie", new List<string>{}, new List<ChartSeries>{ pieSilS });
+        pieSilOpt.animate = false;
+        ChartView pieSilV = ChartView.Keyed(pieSilOpt, 8403);
+        pieSilV.UseApp(appGuard);
+        appGuard.SetRootControl(pieSilV);
+        pieSilV.MeasureTree(appGuard, 320);
+        pieSilV.Arrange(0, 0, 320, 220);
+        pieSilV.RenderTree(appGuard);
+        bool pieSilHit = false;
+        for (int px = 110; px < 210; px = px + 10) {
+            RoutedEventArgs pm = new RoutedEventArgs("PointerMove");
+            pm.originalSource = pieSilV;
+            pm.x = px; pm.y = 120;
+            pieSilV.OnPointerMove(pm);
+            if (pieSilV.LastHoverHit() != null) { pieSilHit = true; break; }
+        }
+        Check("Silent Pie yields null hit", !pieSilHit);
+        pieSilV.Dispose();
+
+        ChartSeries funHidS = ChartSeries.Of("FH", ChartType.Funnel, new List<int>{ 100, 60, 20 });
+        funHidS.hidden = true;
+        List<ChartSeries> funHidList = new List<ChartSeries>{ funHidS };
+        Check("Hidden single-series Funnel GatherStages is empty", ChartView.GatherStages(appGuard, funHidList).Count == 0);
+
+        ChartSeries skHidS = ChartSeries.Of("SKH", ChartType.Custom, new List<int>{});
+        skHidS.custom = "sankey";
+        skHidS.hidden = true;
+        skHidS.links.Add(ChartLink.Of("A", "B", 30));
+        ChartOption skHidOpt = ChartOption.Of("", new List<string>{}, new List<ChartSeries>{ skHidS });
+        skHidOpt.animate = false;
+        ChartView skHidV = ChartView.Keyed(skHidOpt, 8404);
+        skHidV.UseApp(appGuard);
+        appGuard.SetRootControl(skHidV);
+        skHidV.MeasureTree(appGuard, 320);
+        skHidV.Arrange(0, 0, 320, 220);
+        skHidV.RenderTree(appGuard);
+        RoutedEventArgs skm = new RoutedEventArgs("PointerMove");
+        skm.originalSource = skHidV;
+        skm.x = 40; skm.y = 110;
+        skHidV.OnPointerMove(skm);
+        Check("Hidden Sankey yields null hit", skHidV.LastHoverHit() == null);
+        skHidV.Dispose();
+
+        // 7d. 空态胶囊 + 无色阶进度仪表盘 + 暗色 DataView 无异常渲染
+        App appEmpty = new App("empty-and-gauge", 320, 220);
+        appEmpty.UseSkin("obsidian");
+        ChartTheme.EnsureDefault(appEmpty);
+        appEmpty.BeginFrame();
+        ChartOption emptyOpt = ChartOption.Of("EmptyTitle", new List<string>{}, new List<ChartSeries>{});
+        emptyOpt.animate = false;
+        ChartView emptyV = ChartView.Keyed(emptyOpt, 8405);
+        emptyV.MeasureTree(appEmpty, 320);
+        emptyV.Arrange(0, 0, 320, 220);
+        emptyV.RenderTree(appEmpty);
+        Check("EmptyState rendered without crash", !emptyV.IsDisposed());
+        emptyV.Dispose();
+
+        ChartSeries gProg = ChartSeries.Of("CPU", ChartType.Gauge, new List<int>{ 68 });
+        gProg.gauge.axisLine.colors.Clear();
+        gProg.gauge.progress.show = true;
+        ChartOption gOpt = ChartOption.Of("GaugeFallback", new List<string>{}, new List<ChartSeries>{ gProg });
+        gOpt.animate = false;
+        ChartView gv = ChartView.Keyed(gOpt, 8406);
+        gv.MeasureTree(appEmpty, 320);
+        gv.Arrange(0, 0, 320, 220);
+        gv.RenderTree(appEmpty);
+        Check("Progress Gauge with empty axisLine.colors renders cleanly", !gv.IsDisposed());
+        gv.Dispose();
+
+        // ---- 8. 第 6 轮深度打磨回归（对数单调 / Dataset 空源与解析 / Controller 状态 / Cache 指纹 / Force / Pictorial / EventRiver） ----
+        // 8a. Log10F / Log10Fx 跨十进位严格单调且整数点同源
+        Check("Log10F strictly monotonic at 9 -> 10", ChartFrame.Log10F(9) < ChartFrame.Log10F(10));
+        Check("Log10Fx strictly monotonic at 9999 -> 10000", ChartFrame.Log10Fx(9999L) < ChartFrame.Log10Fx(10000L));
+        Check("Log10Fx matches Log10F at 8", ChartFrame.Log10Fx(8000L) == ChartFrame.Log10F(8));
+
+        // 8b. ParsePercentInt 对畸形串安全降级，不抛异常
+        Check("ParsePercentInt valid positive", ChartOption.ParsePercentInt("60%", -1) == 60);
+        Check("ParsePercentInt valid negative", ChartOption.ParsePercentInt("-50%", 0) == -50);
+        Check("ParsePercentInt malformed '%' safe", ChartOption.ParsePercentInt("%", -1) == -1);
+        Check("ParsePercentInt malformed 'abc%' safe", ChartOption.ParsePercentInt("abc%", -1) == -1);
+
+        // 8c. Dataset 空源 filter/sort 不越界，FilterRow 缺值不满足 < 10，JSON 畸形百分比不崩
+        ChartOption emptyDsOpt = ChartOption.FromJson(
+            "{\"dataset\":[{\"source\":[]},{\"transform\":{\"type\":\"filter\",\"config\":{\"dimension\":0,\">\":0}}},{\"transform\":{\"type\":\"sort\",\"config\":{\"dimension\":0}}}],\"xAxis\":{\"type\":\"category\"},\"yAxis\":{\"type\":\"value\"},\"series\":[{\"type\":\"bar\",\"barWidth\":\"abc%\",\"datasetIndex\":1}]}");
+        Check("Empty dataset filter/sort JSON parsed without crash", emptyDsOpt != null && emptyDsOpt.datasets.Count == 3);
+
+        ChartOption aggOpt = ChartOption.FromJson(
+            "{\"dataset\":[{\"dimensions\":[\"grp\",\"name\"],\"source\":[[\"A\",\"x\"],[\"A\",\"y\"],[\"B\",\"z\"]]},{\"transform\":{\"type\":\"ecSimpleTransform:aggregate\",\"config\":{\"resultDimensions\":[{\"from\":\"grp\",\"name\":\"grp\"},{\"from\":\"name\",\"method\":\"count\",\"name\":\"cnt\"}],\"groupBy\":\"grp\"}}}],\"xAxis\":{\"type\":\"category\"},\"yAxis\":{\"type\":\"value\"},\"series\":[{\"type\":\"bar\",\"datasetIndex\":1}]}");
+        Check("Aggregate count counts string rows in group", aggOpt != null && aggOpt.series.Count == 1 && aggOpt.series[0].Count() == 2 && aggOpt.series[0].Value(0) == 2 && aggOpt.series[0].Value(1) == 1);
+
+        ChartOption nullFiltOpt = ChartOption.FromJson(
+            "{\"dataset\":[{\"source\":[[\"k\",\"v\"],[\"a\",null],[\"b\",5]]},{\"transform\":{\"type\":\"filter\",\"config\":{\"dimension\":\"v\",\"<\":10}}}],\"xAxis\":{\"type\":\"category\"},\"yAxis\":{\"type\":\"value\"},\"series\":[{\"type\":\"bar\",\"datasetIndex\":1}]}");
+        Check("FilterRow null cell does not satisfy < 10", nullFiltOpt != null && nullFiltOpt.series.Count == 1 && nullFiltOpt.series[0].Count() == 1 && nullFiltOpt.series[0].Value(0) == 5);
+
+        // 8d. ChartController: SetOption(null) no-op + ClearData 多系列不假空态
+        ChartOption ctrlOpt = ChartOption.Bar("Ctrl", new List<string>{ "X", "Y" });
+        ctrlOpt.Add("S0", new List<int>{ 10, 20 });
+        ctrlOpt.Add("S1", new List<int>{ 30, 40 });
+        ChartController ctrl = ChartController.Of(ctrlOpt);
+        int vBeforeNull = ctrl.Version();
+        ctrl.SetOption(null);
+        Check("Controller SetOption(null) is no-op", ctrl.Version() == vBeforeNull);
+        ctrl.ClearData(0);
+        Check("Controller ClearData(0) keeps ready when S1 has data", ctrl.Status() == "ready");
+        ctrl.ClearData(1);
+        Check("Controller ClearData(1) sets empty when all series empty", ctrl.Status() == "empty");
+        ctrl.Dispose();
+
+        // 8e. CategoryTicks plotW=0 防除零 + ForceLayout.OfKNamed 保留孤立节点
+        ChartFrame zeroFrame = new ChartFrame();
+        zeroFrame.plotW = 0;
+        Check("CategoryTicks safe when plotW == 0",
+            Chart.CategoryTicks(zeroFrame, new List<string>{ "A", "B" }, 12, 0, 4, ChartAxis.Category(new List<string>{ "A", "B" })).Count == 0);
+        List<ChartLink> flLinks = new List<ChartLink>{ ChartLink.Of("N0", "N1", 10) };
+        List<string> flNames = new List<string>{ "N0", "N1", "Isolated" };
+        ForceLayout flNamed = ForceLayout.OfKNamed(flLinks, flNames, 60, 200, 200, 100, 100, 100, 0);
+        Check("ForceLayout.OfKNamed preserves isolated node and ordering", flNamed.nodes.Count == 3 && flNamed.nodes[2].name == "Isolated");
+
+        // 8f. CacheFingerprint 感知 ChartTheme 名称与 DataView 状态切换
+        App appFp = new App("fp-p6", 320, 220);
+        appFp.BeginFrame();
+        ChartOption fpOpt = ChartOption.Bar("FP", new List<string>{ "A", "B" });
+        fpOpt.Add("S", new List<int>{ 20, 40 });
+        fpOpt.animate = false;
+        ChartView fpV = ChartView.Keyed(fpOpt, 8501);
+        fpV.UseApp(appFp);
+        appFp.SetRootControl(fpV);
+        fpV.MeasureTree(appFp, 320);
+        fpV.Arrange(0, 0, 320, 220);
+        fpV.RenderTree(appFp);
+        int fpBase = ChartView.CacheFingerprint(appFp, fpOpt, fpV.resolved, 0, 0, 320, 220);
+        appFp.StateSet(Chart.TbViewKey(fpV.resolved.wid), 1);
+        int fpViewOn = ChartView.CacheFingerprint(appFp, fpOpt, fpV.resolved, 0, 0, 320, 220);
+        Check("CacheFingerprint changes on DataView toggle", fpViewOn != fpBase);
+        appFp.StateSet(Chart.TbViewKey(fpV.resolved.wid), 0);
+        ChartTheme.Use(appFp, "dark");
+        int fpDark = ChartView.CacheFingerprint(appFp, fpOpt, fpV.resolved, 0, 0, 320, 220);
+        Check("CacheFingerprint changes on ChartTheme switch", fpDark != fpBase);
+        fpV.Dispose();
+
+        // 8g. PictorialBar 负值零基线渲染与命中 + 隐藏 EventRiver 不命中
+        App appPic = new App("pic-neg", 320, 220);
+        appPic.BeginFrame();
+        ChartSeries picS = ChartSeries.Of("P", ChartType.Custom, new List<int>{ -40, 60 });
+        picS.custom = "pictorialBar";
+        ChartOption picOpt = ChartOption.Of("Pic", new List<string>{ "Neg", "Pos" }, new List<ChartSeries>{ picS });
+        picOpt.animate = false;
+        ChartView picV = ChartView.Keyed(picOpt, 8502);
+        picV.UseApp(appPic);
+        appPic.SetRootControl(picV);
+        picV.MeasureTree(appPic, 320);
+        picV.Arrange(0, 0, 320, 220);
+        picV.RenderTree(appPic);
+        bool picNegHit = false;
+        for (int py = 80; py < 200 && !picNegHit; py = py + 6) {
+            for (int px = 50; px < 170; px = px + 6) {
+                RoutedEventArgs pm2 = new RoutedEventArgs("PointerMove");
+                pm2.originalSource = picV;
+                pm2.x = px; pm2.y = py;
+                picV.OnPointerMove(pm2);
+                ChartHit ph = picV.LastHoverHit();
+                if (ph != null && ph.dataIndex == 0 && ph.value == -40) { picNegHit = true; break; }
+            }
+        }
+        Check("PictorialBar negative value renders and hits below zero baseline", picNegHit);
+        picV.Dispose();
+
+        ChartSeries erS = ChartSeries.Of("ER", ChartType.Custom, new List<int>{});
+        erS.custom = "eventRiver";
+        erS.hidden = true;
+        erS.events.Add(ChartEvent.Of("E1", 0, 10, 50));
+        ChartOption erOpt = ChartOption.Of("", new List<string>{}, new List<ChartSeries>{ erS });
+        erOpt.animate = false;
+        ChartView erV = ChartView.Keyed(erOpt, 8503);
+        erV.UseApp(appPic);
+        appPic.SetRootControl(erV);
+        erV.MeasureTree(appPic, 320);
+        erV.Arrange(0, 0, 320, 220);
+        erV.RenderTree(appPic);
+        RoutedEventArgs erm = new RoutedEventArgs("PointerMove");
+        erm.originalSource = erV;
+        erm.x = 120; erm.y = 110;
+        erV.OnPointerMove(erm);
+        Check("Hidden EventRiver yields null hit", erV.LastHoverHit() == null);
+        erV.Dispose();
+        CheckAxesAndSeries(appPic);
+    }
+
+    static void CheckAxesAndSeries(App appPic) {
+        // ---- 9. 第 7 轮深度打磨回归（大值对数/FracText/Rich换行/ValueRange/Clone/Timeline/Venn/WordCloud/Sunburst父环/DataView滚轮/指纹） ----
+        // 9a. Log10 / LogTicks 在 >=1e9 大值下 64 位防死循环与溢出
+        Check("Log10 1.5e9 == 9", Chart.Log10(1500000000) == 9);
+        List<int> bigLogTicks = Chart.LogTicks(1, 1500000000);
+        Check("LogTicks up to 1.5e9 finite and ordered", bigLogTicks.Count >= 10 && bigLogTicks[bigLogTicks.Count - 1] >= 1000000000);
+
+        // 9b. FracText 百分位补零与 int.MinValue 边界防溢
+        Check("FracText 50 == 0.05", Chart.FracText(50) == "0.05");
+        Check("FracText -50 == -0.05", Chart.FracText(-50) == "-0.05");
+        Check("FracText 5000500 == 5000.5", Chart.FracText(5000500) == "5000.5");
+        Check("Commas int.MinValue safe", Chart.Commas(-2147483648) == "-2,147,483,648");
+        Check("FracText int.MinValue safe", Chart.FracText(-2147483648).StartsWith("-2147483"));
+
+        // 9c. RichTokenize 样式段内部 \n 正确拆行
+        ChartTextStyle rSt = new ChartTextStyle();
+        ChartRichStyle rTag = new ChartRichStyle();
+        rTag.name = "a";
+        rTag.color = ChartColor.Rgb(255, 0, 0);
+        rSt.rich = new List<ChartRichStyle>{ rTag };
+        List<RichSeg> rSegs = Chart.RichTokenize("{a|Line1\nLine2}", rSt);
+        Check("RichTokenize splits newline inside styled span",
+            rSegs.Count == 2 && rSegs[0].line == 0 && rSegs[0].text == "Line1"
+            && rSegs[1].line == 1 && rSegs[1].text == "Line2" && rSegs[1].st == rTag);
+
+        // 9d. ChartAxis.ValueRange 同步 minD/maxD，ChartData.Clone 保留 cat/hasCat，ChartTheme.Use(null) 安全
+        ChartAxis vrAx = ChartAxis.ValueRange(10, 200);
+        Check("ValueRange syncs minD and maxD", vrAx.min == 10 && vrAx.max == 200 && vrAx.minD == 10.0 && vrAx.maxD == 200.0);
+        ChartData catD = new ChartData();
+        catD.val = 42;
+        catD.hasCat = true;
+        catD.cat = 3;
+        ChartData catD2 = catD.Clone();
+        Check("ChartData.Clone preserves hasCat and cat", catD2.hasCat && catD2.cat == 3);
+        Check("ChartTheme.Use(null) returns false safely", !ChartTheme.Use(null, "default"));
+
+        // 9e. ChartTimeline LabelAt 负索引防越界 + Merge 无名系列按位置合并
+        ChartTimeline tl7 = ChartTimeline.Of();
+        ChartOption tlBase = ChartOption.Bar("Base", new List<string>{ "A" });
+        tlBase.Add("", new List<int>{ 10 });
+        tlBase.Add("", new List<int>{ 20 });
+        ChartOption tlF0 = ChartOption.Bar("F0", new List<string>{ "A" });
+        tlF0.titleSub = "Sub0";
+        tlF0.Add("", new List<int>{ 100 });
+        tlF0.Add("", new List<int>{ 200 });
+        tl7.Frame(tlF0);
+        Check("ChartTimeline.LabelAt(-1) returns empty", tl7.LabelAt(-1) == "");
+        ChartOption tlMerged = ChartTimeline.Merge(tlBase, tlF0);
+        Check("ChartTimeline.Merge keeps unnamed series distinct and merges titleSub",
+            tlMerged.titleSub == "Sub0" && tlMerged.series.Count == 2
+            && tlMerged.series[0].Value(0) == 100 && tlMerged.series[1].Value(0) == 200);
+        tl7.Dispose();
+
+        // 9f. VennLayout.Rad 大值防溢 + PlaceWordCloud 畸形 wcRotateList 防崩溃与跳过 hidden
+        Check("VennLayout.Rad handles huge values without overflow",
+            VennLayout.Rad(200000000, 200000000, 100) == 100
+            && VennLayout.Rad(50000000, 200000000, 100) == 50);
+        ChartData wc0 = ChartData.Of(80); wc0.name = "Alpha";
+        ChartData wc1 = ChartData.Of(100); wc1.name = "HiddenWord"; wc1.hidden = true;
+        ChartData wc2 = ChartData.Of(50); wc2.name = "Beta";
+        List<ChartData> wcList = new List<ChartData>{ wc0, wc1, wc2 };
+        List<WordCloudItem> wcPlaced = ChartView.PlaceWordCloud(appPic, appPic.theme, wcList, 240, 160, 12, 24, 80, false, "abc, 45, -45");
+        bool wcHasHidden = false;
+        for (int wi = 0; wi < wcPlaced.Count; wi = wi + 1) {
+            if (wcPlaced[wi].data != null && wcPlaced[wi].data.name == "HiddenWord") { wcHasHidden = true; }
+        }
+        Check("PlaceWordCloud tolerates bad rotate list and skips hidden items", wcPlaced.Count >= 1 && !wcHasHidden);
+
+        // 9g. Sunburst 径向/切向标签对齐与叶环命中（不破坏 sunMissRing 契约）
+        App appSun7 = new App("sun-label-align", 320, 260);
+        appSun7.BeginFrame();
+        ChartSeries suns7 = ChartSeries.Of("Sun7", ChartType.Custom, new List<int>{});
+        suns7.custom = "sunburst";
+        suns7.sunLabelMode = 2;
+        suns7.tmBorderWidth = 2;
+        suns7.tree.Add(ChartNode.Group("ParentRing", new List<ChartNode>{
+            ChartNode.Leaf("ChildA", 50),
+            ChartNode.Leaf("ChildB", 50)
+        }));
+        ChartOption suno7 = ChartOption.Of("", new List<string>{}, new List<ChartSeries>{ suns7 });
+        suno7.animate = false;
+        ChartView sunv7 = ChartView.Keyed(suno7, 8601);
+        sunv7.UseApp(appSun7);
+        appSun7.SetRootControl(sunv7);
+        sunv7.MeasureTree(appSun7, 320);
+        sunv7.Arrange(0, 0, 320, 260);
+        sunv7.RenderTree(appSun7);
+        bool hitLeaf7 = false;
+        for (int dr = 50; dr < 120; dr = dr + 4) {
+            RoutedEventArgs sm7 = new RoutedEventArgs("PointerMove");
+            sm7.originalSource = sunv7;
+            sm7.x = 160 + dr; sm7.y = 130;
+            sunv7.OnPointerMove(sm7);
+            ChartHit sh7 = sunv7.LastHoverHit();
+            if (sh7 != null && (sh7.dataName == "ChildA" || sh7.dataName == "ChildB")) { hitLeaf7 = true; break; }
+        }
+        Check("Sunburst tangential labels render and leaf ring hits cleanly", hitLeaf7);
+        sunv7.Dispose();
+
+        // 9h. DataView 打开时拦截滚轮缩放 + FingerprintCore 感知 titleSub 与 axis.labelShow
+        App appDv7 = new App("dv-wheel-fp", 320, 220);
+        appDv7.BeginFrame();
+        ChartOption dvOpt = ChartOption.Bar("DV", new List<string>{ "A", "B", "C", "D" });
+        dvOpt.yAxes.Add(ChartAxis.Value());
+        dvOpt.Add("S", new List<int>{ 10, 20, 30, 40 });
+        dvOpt.animate = false;
+        dvOpt.zoom = true;
+        dvOpt.zoomStart = 0;
+        dvOpt.zoomEnd = 100;
+        ChartView dvV = ChartView.Keyed(dvOpt, 8602);
+        dvV.UseApp(appDv7);
+        appDv7.SetRootControl(dvV);
+        dvV.MeasureTree(appDv7, 320);
+        dvV.Arrange(0, 0, 320, 220);
+        dvV.RenderTree(appDv7);
+        int fpSub0 = ChartView.CacheFingerprint(appDv7, dvOpt, dvV.resolved, 0, 0, 320, 220);
+        dvOpt.titleSub = "NewSub";
+        int fpSub1 = ChartView.CacheFingerprint(appDv7, dvOpt, dvV.resolved, 0, 0, 320, 220);
+        Check("CacheFingerprint senses titleSub change", fpSub1 != fpSub0);
+        dvOpt.yAxes[0].labelShow = false;
+        int fpAxLbl = ChartView.CacheFingerprint(appDv7, dvOpt, dvV.resolved, 0, 0, 320, 220);
+        Check("CacheFingerprint senses axis labelShow change", fpAxLbl != fpSub1);
+        appDv7.StateSet(Chart.TbViewKey(dvV.Wid()), 1);
+        RoutedEventArgs dvWheel = new RoutedEventArgs("Wheel");
+        dvWheel.originalSource = dvV;
+        dvWheel.x = 160; dvWheel.y = 110; dvWheel.delta = 120;
+        dvV.OnWheel(dvWheel);
+        int dvLo = appDv7.StateGet(Chart.ZoomLoKey(dvV.Wid()), 0);
+        int dvHi = appDv7.StateGet(Chart.ZoomHiKey(dvV.Wid()), 1000);
+        Check("Wheel ignored while DataView modal is open", dvLo == 0 && dvHi == 1000);
+        dvV.Dispose();
+
+        // 9i. BrkTicks 跨连续断带不死循环、单调递增
+        ChartBreak cb0 = ChartBreak.Of(); cb0.startD = 20.0; cb0.endD = 45.0; cb0.gapVal = 5.0;
+        ChartBreak cb1 = ChartBreak.Of(); cb1.startD = 50.0; cb1.endD = 85.0; cb1.gapVal = 5.0;
+        List<ChartBreak> cBrks = new List<ChartBreak>{ cb0, cb1 };
+        List<double> cGrs = new List<double>{ 5.0, 5.0 };
+        List<double> bTicks = Chart.BrkTicks(cBrks, cGrs, 0.0, 100.0, 10.0);
+        bool bMono = bTicks.Count >= 4 && bTicks.Count < 40;
+        for (int bi = 1; bi < bTicks.Count; bi = bi + 1) {
+            if (bTicks[bi] <= bTicks[bi - 1]) { bMono = false; }
+        }
+        Check("BrkTicks strictly increasing across consecutive breaks", bMono);
+    }
+}

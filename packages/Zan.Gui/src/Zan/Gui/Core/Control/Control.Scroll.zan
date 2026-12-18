@@ -1,0 +1,393 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Core;
+namespace Zan.Gui;
+public partial class Control {
+    // 基类实现什么都不做，只登记"没有被覆写"：覆写（虚拟化行表、投影滚动到模型……）会改状态，
+    // 滚动就不再是布局中性的（见 NotifyScrollChanged）。
+    public virtual void OnScrollChanged() {
+        App app = this.app;
+        if (app != null) { app.scrollHookBase = true; }
+    }
+    public void StopScrollAnimation() {
+        if (scroll != null) { scroll.StopMotion(); }
+    }
+    // 阻尼弹簧平滑滚动：支持中途再次调用 Retarget 保持速度连贯。
+    public void SmoothScrollTo(int targetX, int targetY) {
+        if (!this.IsScrollContainer()) { return; }
+        if (scroll == null) { scroll = new ScrollState(); }
+        Rect view = this.ScrollViewport();
+        int clampedX = scroll.Clamp(targetX, scrollExtentX, view.width);
+        int clampedY = scroll.Clamp(targetY, scrollExtent, view.height);
+        scroll.flingX = null;
+        scroll.flingY = null;
+        if (clampedX != scrollX || scroll.smoothXActive) {
+            if (!scroll.smoothXActive) {
+                scroll.smoothXPos = (float)scrollX;
+                scroll.smoothXVel = 0.0f;
+            }
+            scroll.smoothXTarget = (float)clampedX;
+            scroll.smoothXActive = true;
+        }
+        if (clampedY != scrollY || scroll.smoothYActive) {
+            if (!scroll.smoothYActive) {
+                scroll.smoothYPos = (float)scrollY;
+                scroll.smoothYVel = 0.0f;
+            }
+            scroll.smoothYTarget = (float)clampedY;
+            scroll.smoothYActive = true;
+        }
+        if (scroll.HasMotion()) { scroll.AttachMotion(this); }
+    }
+    // 物理惯性滑行滚动（接入 ScrollPhysics.FlingState，触边自动衰减停止）。
+    public void FlingScroll(float velocityX, float velocityY) {
+        if (!this.IsScrollContainer()) { return; }
+        if (scroll == null) { scroll = new ScrollState(); }
+        scroll.StopMotion();
+        float absVx = velocityX < 0.0f ? -velocityX : velocityX;
+        float absVy = velocityY < 0.0f ? -velocityY : velocityY;
+        if (absVx < ScrollPhysics.MinVelocity && absVy < ScrollPhysics.MinVelocity) { return; }
+        scroll.flingX = absVx >= ScrollPhysics.MinVelocity ? new FlingState(velocityX) : null;
+        scroll.flingY = absVy >= ScrollPhysics.MinVelocity ? new FlingState(velocityY) : null;
+        scroll.flingPosX = (float)scrollX;
+        scroll.flingPosY = (float)scrollY;
+        scroll.AttachMotion(this);
+    }
+    void NotifyScrollChanged(int previousX, int previousY) {
+        if (previousX == scrollX && previousY == scrollY) { return; }
+        App app = this.app;
+        if (app == null) { this.OnScrollChanged(); return; }
+        app.scrollHookBase = false;
+        this.OnScrollChanged();
+        if (!app.scrollHookBase) {
+            app.wheelAccounting = false;
+            this.NoteLayoutChange(false);
+        }
+    }
+    // 排版外改滚动偏移（拖滚动条、平滑/惯性滚动、SetScrollTop……）：上次排版已按滚动位置平移过子树
+    // 时，按 ArrangeScrollTail 同一规则就地再平移，已提交布局保持成立；否则作废它，下一帧重排。
+    void CommitScrollOffset(int x, int y) {
+        int previousX = scrollX;
+        int previousY = scrollY;
+        scrollX = x;
+        scrollY = y;
+        if (previousX != scrollX || previousY != scrollY) {
+            App host = this.app;
+            if (host != null && bw > 0 && bh > 0) { this.ScrollDamage(host); }
+            if (scrollTailArranged) { this.ShiftScrolledChildren(previousX - scrollX, previousY - scrollY); }
+            else { this.NoteLayoutChange(false); }
+        }
+        this.NotifyScrollChanged(previousX, previousY);
+    }
+    // 把自身矩形滚进各级滚动祖先的可视区：键盘 Tab 把焦点移到折叠线以下的控件时，视图要跟过去。
+    // 控件比可视区还高时对齐顶边。每级滚动后按实际位移平移矩形再处理外一级。
+    internal void RevealInScrollAncestors() { this.RevealInScrollAncestors(false); }
+    internal void RevealInScrollAncestors(bool preservePadding) {
+        if (bw <= 0 || bh <= 0) { return; }
+        int x0 = bx;
+        int y0 = by;
+        int x1 = bx + bw;
+        int y1 = by + bh;
+        Control a = parent;
+        while (a != null) {
+            if (a.IsScrollContainer()) {
+                Rect v = a.ScrollViewport();
+                int nx = a.scrollX;
+                int ny = a.scrollY;
+                if (a.StyleOverflowY() != 0 && v.height > 0) {
+                    int top = v.y;
+                    int bottom = v.y + v.height;
+                    if (preservePadding && y1 - y0 + a.StylePadT() + a.StylePadB() <= v.height) {
+                        top = top + a.StylePadT();
+                        bottom = bottom - a.StylePadB();
+                    }
+                    if (y0 < top) { ny = ny - (top - y0); }
+                    else if (y1 > bottom) { ny = ny + Math.Min(y1 - bottom, y0 - top); }
+                    int maxY = a.scrollExtent - v.height;
+                    if (ny > maxY) { ny = maxY; }
+                    if (ny < 0) { ny = 0; }
+                }
+                if (a.StyleOverflowX() != 0 && v.width > 0) {
+                    if (x0 < v.x) { nx = nx - (v.x - x0); }
+                    else if (x1 > v.x + v.width) { nx = nx + Math.Min(x1 - (v.x + v.width), x0 - v.x); }
+                    int maxX = a.scrollExtentX - v.width;
+                    if (nx > maxX) { nx = maxX; }
+                    if (nx < 0) { nx = 0; }
+                }
+                int dx = nx - a.scrollX;
+                int dy = ny - a.scrollY;
+                if (dx != 0 || dy != 0) {
+                    if (a.scroll == null) { a.scroll = new ScrollState(); }
+                    a.CommitScrollOffset(nx, ny);
+                    x0 = x0 - dx; x1 = x1 - dx;
+                    y0 = y0 - dy; y1 = y1 - dy;
+                }
+                // 外一级只需把本级可视区内的部分露出来。
+                if (x0 < v.x) { x0 = v.x; }
+                if (y0 < v.y) { y0 = v.y; }
+                if (x1 > v.x + v.width) { x1 = v.x + v.width; }
+                if (y1 > v.y + v.height) { y1 = v.y + v.height; }
+            }
+            a = a.parent;
+        }
+    }
+    protected virtual bool UsesBaseScrollViewport() { return true; }
+    public virtual Rect ScrollViewport() { return this.InnerFrame(); }
+    internal void InnerFrameCoords(out int x, out int y, out int w, out int h) {
+        StyleBox cs = computedStyle;
+        int left = cs != null ? cs.BorderLeftPx() : 0;
+        int top = cs != null ? cs.BorderTopPx() : 0;
+        int right = cs != null ? cs.BorderRightPx() : 0;
+        int bottom = cs != null ? cs.BorderBottomPx() : 0;
+        x = bx + left;
+        y = by + top;
+        w = bw - left - right;
+        h = bh - top - bottom;
+    }
+    internal void GetScrollViewportCoords(out int x, out int y, out int w, out int h) {
+        if (this.UsesBaseScrollViewport()) {
+            this.InnerFrameCoords(out x, out y, out w, out h);
+            return;
+        }
+        Rect v = this.ScrollViewport();
+        x = v.x;
+        y = v.y;
+        w = v.width;
+        h = v.height;
+    }
+    // ScrollViewport can exclude fixed bands. Their descendants still live inside
+    // the same border and need pointer, keyboard and popup access.
+    internal Rect InnerFrame() {
+        int x; int y; int w; int h;
+        this.InnerFrameCoords(out x, out y, out w, out h);
+        return new Rect(x, y, w, h);
+    }
+    public virtual Rect ScrollWheelViewport() { return this.ScrollViewport(); }
+    public virtual int ScrollWheelModifiers(int modifiers) { return modifiers; }
+    public virtual Rect ScrollBarViewport(bool horizontal) { return this.ScrollViewport(); }
+    internal bool InsideScrollView(Rect view, int x, int y) {
+        return computedStyle != null && computedStyle.radius > 0
+            ? computedStyle.ContainsContentPoint(bx, by, bw, bh, view, x, y) : view.Contains(x, y);
+    }
+    int ScrollBarHit(int x, int y) {
+        App app = this.App;
+        if (app == null || !this.IsScrollContainer() || this.IsDisabled()) { return 0; }
+        int oxMode = this.StyleOverflowX();
+        int oyMode = this.StyleOverflowY();
+        if (oxMode < 2 && oyMode < 2) { return 0; }
+        Rect horizontalView = this.ScrollBarViewport(true);
+        Rect verticalView = this.ScrollBarViewport(false);
+        if (scroll == null) { scroll = new ScrollState(); }
+        int grab = app.Scale(5);
+        bool hasH = horizontalView.width > 0 && horizontalView.height > 0 && this.InsideScrollView(horizontalView, x, y)
+            && scroll.WantsBar(scrollExtentX, horizontalView.width, oxMode);
+        bool hasV = verticalView.width > 0 && verticalView.height > 0 && this.InsideScrollView(verticalView, x, y)
+            && scroll.WantsBar(scrollExtent, verticalView.height, oyMode);
+        Rect horizontal = hasH
+            ? scroll.TrackFor(this, app, horizontalView, true)
+            : new Rect(0, 0, 0, 0);
+        Rect vertical = hasV
+            ? scroll.TrackFor(this, app, verticalView, false)
+            : new Rect(0, 0, 0, 0);
+        // Direct track hits take precedence over the orthogonal axis's expanded grab margin.
+        if (hasH && horizontal.Contains(x, y)) { return 2; }
+        if (hasV && vertical.Contains(x, y)) { return 1; }
+        if (hasH) {
+            Rect hit = new Rect(horizontal.x, horizontal.y - grab,
+                horizontal.width, horizontal.height + grab);
+            if (hit.Contains(x, y)) { return 2; }
+        }
+        if (hasV) {
+            Rect hit = new Rect(vertical.x - grab, vertical.y,
+                vertical.width + grab, vertical.height);
+            if (hit.Contains(x, y)) { return 1; }
+        }
+        return 0;
+    }
+    internal bool IsHoverVisualAt(int x, int y) {
+        if (this.InputFocusCapabilities() != 0 || this.HasInputClick()
+                || this.PointerCursor() >= 0 || this.Tip != "") { return true; }
+        return this.IsScrollContainer() && this.ScrollBarHit(x, y) > 0;
+    }
+    void ScrollDamage(App app) { app.Damage.NoteScrollDamage(bx, by, bw, bh); }
+    void ScrollRoutedEvent(RoutedEventArgs e) {
+        if (e.handled) { return; }
+        string ev = e.eventName;
+        string notification = "";
+        if (ev == "PointerDown" || ev == "MouseDown") {
+            this.ScrollPointerDown(e);
+            if (e.handled) { notification = "MouseDown"; }
+        } else if (ev == "PointerMove" || ev == "MouseMove") {
+            this.ScrollPointerMove(e);
+            if (e.handled) { notification = "Move"; }
+        } else if (ev == "PointerUp" || ev == "MouseUp") {
+            this.ScrollPointerUp(e);
+            if (e.handled) { notification = "MouseUp"; }
+        } else if (ev == "PointerCancel" || ev == "MouseCancel") {
+            this.ScrollPointerCancel(e);
+            if (e.handled) { notification = "Cancel"; }
+        }
+        if (notification != "") { this.TriggerEvent(notification); }
+    }
+    void ScrollWheel(RoutedEventArgs e) {
+        App app = this.App;
+        if (e.handled || app == null || !this.StyleVisible() || this.IsDisabled()
+        || !this.IsScrollContainer()) { return; }
+        Rect view = this.ScrollViewport();
+        if (!this.InsideScrollView(this.ScrollWheelViewport(), e.x, e.y)) { return; }
+        if (scroll == null) { scroll = new ScrollState(); }
+        int previousX = scrollX;
+        int previousY = scrollY;
+        if (scroll.WheelDelta(app, e.delta, this.ScrollWheelModifiers(e.modifiers), view.width, view.height,
+        this, this.StyleOverflowX(), this.StyleOverflowY())) {
+            this.ScrollDamage(app);
+            e.Handle();
+            // 上次排版已按滚动位置平移过子树：就地再平移（沿用的布局/增量布局跳过的子树都随之成立）；
+            // 否则标脏，下一帧重排这个容器。
+            if (scrollTailArranged) { this.ShiftScrolledChildren(previousX - scrollX, previousY - scrollY); }
+            else {
+                app.wheelAccounting = false;
+                this.NoteLayoutChange(false);
+            }
+            this.NotifyScrollChanged(previousX, previousY);
+        }
+    }
+    // 输入记账期间（布局沿用上一帧）滚动位置变化：按 ArrangeScrollTail 同一规则就地平移子树，
+    // 使沿用的布局与新滚动位置一致；未发生平移的场合（越界被夹住）不动。
+    private void ShiftScrolledChildren(int dx, int dy) {
+        App app = this.App;
+        if (dx == 0 && dy == 0) { return; }
+        for (int i = 0; i < childNodes.Count; i = i + 1) {
+            if (childNodes[i].StylePosition() == 3) { continue; }
+            childNodes[i].ShiftTree(dx, dy);
+        }
+        if (app == null) { return; }
+        app.layoutFingerprintShifted = true;
+        if (app.wheelAccounting) { app.wheelScrolled = true; }
+    }
+    void ScrollPointerDown(RoutedEventArgs e) {
+        if (e.handled || e.originalSource != this) { return; }
+        App app = this.App;
+        if (app == null || app.window.EventButton() != 0) { return; }
+        int axis = this.ScrollBarHit(e.x, e.y);
+        if (axis == 0) { return; }
+        this.StopScrollAnimation();
+        Rect view = this.ScrollBarViewport(axis == 2);
+        Rect track = scroll.TrackFor(this, app, view, axis == 2);
+        int nextX = scrollX;
+        int nextY = scrollY;
+        if (axis == 2) {
+            nextX = scroll.BeginTrackDrag(app, true, e.x, track.x, view.width, scrollExtentX, scrollX, track.width);
+        } else {
+            nextY = scroll.BeginTrackDrag(app, false, e.y, track.y, view.height, scrollExtent, scrollY, track.height);
+        }
+        app.CapturePointer(this, true);
+        isPressed = true;
+        this.ScrollDamage(app);
+        e.Handle();
+        this.CommitScrollOffset(nextX, nextY);
+    }
+    void ScrollPointerMove(RoutedEventArgs e) {
+        App app = this.App;
+        if (e.handled || app == null || scroll == null || !scroll.Active()
+        || app.GetCapturedPointer() != this) { return; }
+        if (this.IsDisabled() || !this.StyleVisible() || !this.IsScrollContainer()) {
+            this.ScrollPointerCancel(e);
+            return;
+        }
+        Rect view = this.ScrollBarViewport(scroll.Horizontal());
+        Rect track = scroll.TrackFor(this, app, view, scroll.Horizontal());
+        int mode = scroll.Horizontal() ? this.StyleOverflowX() : this.StyleOverflowY();
+        int client = scroll.Horizontal() ? view.width : view.height;
+        int extent = scroll.Horizontal() ? scrollExtentX : scrollExtent;
+        int span = scroll.Horizontal() ? track.width : track.height;
+        if (mode < 2 || client <= 0 || extent <= client
+        || scroll.TrackThumbLength(app, client, extent, span) >= span) {
+            this.ScrollPointerCancel(e);
+            return;
+        }
+        int nextX = scrollX;
+        int nextY = scrollY;
+        if (scroll.Horizontal()) {
+            nextX = scroll.MoveTrackDrag(app, e.x, view.width, scrollExtentX, scrollX, track.width);
+        } else {
+            nextY = scroll.MoveTrackDrag(app, e.y, view.height, scrollExtent, scrollY, track.height);
+        }
+        this.ScrollDamage(app);
+        e.Handle();
+        this.CommitScrollOffset(nextX, nextY);
+    }
+    void ScrollPointerUp(RoutedEventArgs e) {
+        App app = this.App;
+        if (e.handled || app == null || app.window.EventButton() != 0
+        || app.GetCapturedPointer() != this || scroll == null || !scroll.Active()) { return; }
+        Rect view = this.ScrollBarViewport(scroll.Horizontal());
+        Rect track = scroll.TrackFor(this, app, view, scroll.Horizontal());
+        int nextX = scrollX;
+        int nextY = scrollY;
+        if (!this.IsDisabled() && this.StyleVisible() && this.IsScrollContainer()) {
+            if (scroll.Horizontal() && this.StyleOverflowX() >= 2) {
+                nextX = scroll.MoveTrackDrag(app, e.x, view.width, scrollExtentX, scrollX, track.width);
+            } else if (!scroll.Horizontal() && this.StyleOverflowY() >= 2) {
+                nextY = scroll.MoveTrackDrag(app, e.y, view.height, scrollExtent, scrollY, track.height);
+            }
+        }
+        this.ScrollPointerCancel(e);
+        this.CommitScrollOffset(nextX, nextY);
+    }
+    void ScrollPointerCancel(RoutedEventArgs e) {
+        if (scroll == null || !scroll.Active()) { return; }
+        scroll.Cancel();
+        isPressed = false;
+        isHovered = false;
+        App app = this.App;
+        if (app != null) {
+            if (app.GetCapturedPointer() == this) { app.ReleasePointerCapture(); }
+            this.ScrollDamage(app);
+        }
+        e.Handle();
+    }
+    int ScrollBarHoverAxis(App app) {
+        if (app == null || app.lastHoveredControl != this) { return 0; }
+        Control popup = app.overlayHost != null ? app.overlayHost.ActiveRoot() : null;
+        if (popup != null && !popup.ContainsInputControl(this)) { return 0; }
+        return this.ScrollBarHit(app.mouseX, app.mouseY);
+    }
+    void PaintScrollBars(App app) {
+        if (!this.IsScrollContainer()) { return; }
+        int oxMode = this.StyleOverflowX();
+        int oyMode = this.StyleOverflowY();
+        if (oxMode < 2 && oyMode < 2) { return; }
+        if (this.UsesBaseScrollViewport()) {
+            int vx; int vy; int vw; int vh;
+            this.InnerFrameCoords(out vx, out vy, out vw, out vh);
+            bool wantV = vw > 0 && vh > 0 && (oyMode == 3 || (oyMode == 2 && scrollExtent > vh));
+            bool wantH = vw > 0 && vh > 0 && (oxMode == 3 || (oxMode == 2 && scrollExtentX > vw));
+            if (!wantV && !wantH) { return; }
+            if (scroll == null) { scroll = new ScrollState(); }
+            int hoverAxisFast = this.ScrollBarHoverAxis(app);
+            Rect sharedView = new Rect(vx, vy, vw, vh);
+            if (wantV) {
+                scroll.PaintBarFor(this, app, sharedView,
+                    scrollY, scrollExtent, oyMode, false, hoverAxisFast == 1);
+            }
+            if (wantH) {
+                scroll.PaintBarFor(this, app, sharedView,
+                    scrollX, scrollExtentX, oxMode, true, hoverAxisFast == 2);
+            }
+            return;
+        }
+        if (scroll == null) { scroll = new ScrollState(); }
+        int hoverAxis = this.ScrollBarHoverAxis(app);
+        if (oyMode >= 2) {
+            Rect verticalView = this.ScrollBarViewport(false);
+            scroll.PaintBarFor(this, app, verticalView,
+                scrollY, scrollExtent, oyMode, false, hoverAxis == 1);
+        }
+        if (oxMode >= 2) {
+            Rect horizontalView = this.ScrollBarViewport(true);
+            scroll.PaintBarFor(this, app, horizontalView,
+                scrollX, scrollExtentX, oxMode, true, hoverAxis == 2);
+        }
+    }
+}

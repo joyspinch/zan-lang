@@ -1,0 +1,167 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Sema;
+
+// Lexical scope chain for local variables, parameters, and block scopes.
+// Uses 4 inline (nameId, symId) slots so <= 4-binding blocks (>95% of scopes) allocate zero
+// sub-objects and resolve via register/cache-hot scalar comparisons before spilling to a lazy Dictionary.
+public class Scope {
+    public Scope Parent;
+    public int OwnerSymId;
+    public int Depth;
+
+    private int inlineCount;
+    private int k0;
+    private int v0;
+    private int k1;
+    private int v1;
+    private int k2;
+    private int v2;
+    private int k3;
+    private int v3;
+
+    private Dictionary<int, int> overflow;
+    private List<int> overflowNames;
+
+    public Scope(Scope parent, int ownerSymId) {
+        this.Parent = parent;
+        this.OwnerSymId = ownerSymId;
+        this.Depth = parent != null ? parent.Depth + 1 : 0;
+        this.inlineCount = 0;
+        this.k0 = 0; this.v0 = 0;
+        this.k1 = 0; this.v1 = 0;
+        this.k2 = 0; this.v2 = 0;
+        this.k3 = 0; this.v3 = 0;
+        this.overflow = null;
+        this.overflowNames = null;
+    }
+
+    public int LookupLocal(int nameId) {
+        if (nameId <= 0) { return 0; }
+        int c = this.inlineCount;
+        if (c == 0) { return 0; }
+        if (this.k0 == nameId) { return this.v0; }
+        if (c > 1) {
+            if (this.k1 == nameId) { return this.v1; }
+            if (c > 2) {
+                if (this.k2 == nameId) { return this.v2; }
+                if (c > 3 && this.k3 == nameId) { return this.v3; }
+            }
+        }
+        if (this.overflow != null) {
+            int symId = 0;
+            if (this.overflow.TryGetValue(nameId, out symId)) {
+                return symId;
+            }
+        }
+        return 0;
+    }
+
+    public int LookupChain(int nameId) {
+        if (nameId <= 0) { return 0; }
+        Scope cur = this;
+        while (cur != null) {
+            int c = cur.inlineCount;
+            if (c > 0) {
+                if (cur.k0 == nameId) { return cur.v0; }
+                if (c > 1) {
+                    if (cur.k1 == nameId) { return cur.v1; }
+                    if (c > 2) {
+                        if (cur.k2 == nameId) { return cur.v2; }
+                        if (c > 3 && cur.k3 == nameId) { return cur.v3; }
+                    }
+                }
+                if (cur.overflow != null) {
+                    int symId = 0;
+                    if (cur.overflow.TryGetValue(nameId, out symId)) {
+                        return symId;
+                    }
+                }
+            }
+            cur = cur.Parent;
+        }
+        return 0;
+    }
+
+    public bool ContainsLocal(int nameId) {
+        return this.LookupLocal(nameId) > 0;
+    }
+
+    /// <summary>
+    /// Declares or rebinds a local name in this lexical scope.
+    /// Matches zanc0 (`checker_push_local` in `src/compiler_c/checker/checker_util.c`),
+    /// which allows same-scope local variable shadowing by rebinding the newer symbol.
+    /// </summary>
+    public bool Declare(int nameId, int symId) {
+        if (nameId <= 0 || symId <= 0) { return false; }
+        int c = this.inlineCount;
+        if (c > 0) {
+            if (this.k0 == nameId) { this.v0 = symId; return true; }
+            if (c > 1) {
+                if (this.k1 == nameId) { this.v1 = symId; return true; }
+                if (c > 2) {
+                    if (this.k2 == nameId) { this.v2 = symId; return true; }
+                    if (c > 3 && this.k3 == nameId) { this.v3 = symId; return true; }
+                }
+            }
+        }
+        if (c < 4) {
+            if (c == 0) { this.k0 = nameId; this.v0 = symId; }
+            else if (c == 1) { this.k1 = nameId; this.v1 = symId; }
+            else if (c == 2) { this.k2 = nameId; this.v2 = symId; }
+            else { this.k3 = nameId; this.v3 = symId; }
+            this.inlineCount = c + 1;
+            return true;
+        }
+        if (this.overflow == null) {
+            this.overflow = new Dictionary<int, int>();
+            this.overflowNames = new List<int>();
+        } else if (this.overflow.ContainsKey(nameId)) {
+            this.overflow[nameId] = symId;
+            return true;
+        }
+        this.overflowNames.Add(nameId);
+        this.overflow[nameId] = symId;
+        return true;
+    }
+
+    /// <summary>
+    /// Strictly declares a name in this scope, returning false if already bound here
+    /// (for callers such as formal parameter lists that forbid redeclaration).
+    /// </summary>
+    public bool DeclareStrict(int nameId, int symId) {
+        if (nameId <= 0 || symId <= 0) { return false; }
+        if (this.LookupLocal(nameId) > 0) {
+            return false;
+        }
+        return this.Declare(nameId, symId);
+    }
+
+    /// <summary>Collects all visible binding name IDs along this lexical scope chain.</summary>
+    public void CollectBindingNames(List<int> outNameIds) {
+        if (outNameIds == null) { return; }
+        Scope cur = this;
+        while (cur != null) {
+            int c = cur.inlineCount;
+            if (c > 0) {
+                outNameIds.Add(cur.k0);
+                if (c > 1) {
+                    outNameIds.Add(cur.k1);
+                    if (c > 2) {
+                        outNameIds.Add(cur.k2);
+                        if (c > 3) { outNameIds.Add(cur.k3); }
+                    }
+                }
+            }
+            if (cur.overflowNames != null) {
+                for (int i = 0; i < cur.overflowNames.Count; i = i + 1) {
+                    outNameIds.Add(cur.overflowNames[i]);
+                }
+            }
+            cur = cur.Parent;
+        }
+    }
+}

@@ -1,0 +1,801 @@
+using System;
+using System.Platform;
+using System.Threading;
+
+namespace System.IO;
+
+// 基于 C 运行时（Windows 为 msvcrt，POSIX 为 libc）的跨平台文件操作。
+// 所有方法均支持 Windows 与 Linux/macOS。
+public class File {
+    private const int TEXT_CHUNK_SIZE = 8192;
+    private const int BINARY_CHUNK_SIZE = 65536;
+    private const int COPY_BUFFER_SIZE = 1048576;
+
+    // C 运行时函数（所有平台均以 libc/msvcrt 形式提供，仅内部及 IO 模块安全访问）
+    [DllImport("crt", EntryPoint = "zan_file_fopen")]
+    internal static extern nint fopen(string path, string mode);
+
+    [DllImport("crt")]
+    internal static extern nint zan_pkg_fopen(string path, string mode);
+
+    [DllImport("crt")]
+    internal static extern int fclose(nint fp);
+
+    [DllImport("crt")]
+    internal static extern int ferror(nint fp);
+
+    [DllImport("crt")]
+    internal static extern int fseek(nint fp, int offset, int origin);
+
+    // 64 位文件位置：ftell 返回 long，避免 2GB 截断；
+    // Windows CRT 的 64 位形态是 _ftelli64，POSIX 是 ftello。
+    #if WINDOWS
+    [DllImport("crt", EntryPoint = "_ftelli64")]
+    internal static extern long ftell64(nint fp);
+    #else
+    [DllImport("crt", EntryPoint = "ftello")]
+    internal static extern long ftell64(nint fp);
+    #endif
+
+    [DllImport("crt")]
+    internal static extern long fread(string buf, long size, long count, nint fp);
+
+    [DllImport("crt", EntryPoint = "fread")]
+    internal static extern long fread_ptr(nint buf, long size, long count, nint fp);
+
+    [DllImport("crt")]
+    internal static extern long fwrite(string buf, long size, long count, nint fp);
+
+    [DllImport("crt", EntryPoint = "zan_file_remove")]
+    internal static extern int remove(string path);
+
+    [DllImport("crt", EntryPoint = "zan_file_rename")]
+    internal static extern int rename(string oldname, string newname);
+
+    [DllImport("crt")]
+    internal static extern int fputc(int ch, nint fp);
+
+    // 位 0 只读、位 1 隐藏、位 2 目录；路径不存在时为 -1。
+    [DllImport("crt")]
+    internal static extern long zan_file_attributes(string path);
+
+    // 文件 64 位字节长度；路径不存在时为 -1。
+    [DllImport("crt")]
+    internal static extern long zan_file_length(string path);
+
+    // 内嵌资源：发布时被编进可执行文件的只读文件，按项目相对路径寻址
+    // （zanc --embed）。磁盘上找不到时
+    // 才回退到内嵌副本，本地同名文件仍然优先，开发时改一改就能生效。
+    [DllImport("crt")]
+    public static extern int zan_embed_has(string name);
+
+    [DllImport("crt")]
+    public static extern string zan_embed_read(string name);
+
+    // 资源的原始字节：zan_embed_read 以 NUL 结尾，带 NUL 的二进制资源
+    // （图片、dll）必须走这里。返回资源在镜像里的地址，字节数写进
+    // outLen 指向的 int。
+    [DllImport("crt")]
+    public static extern nint zan_embed_bytes(string name, byte[] outLen);
+
+    [DllImport("crt")]
+    private static extern nint zan_embed_list_alloc(string prefix);
+
+    // 以某个前缀开头的全部资源名，用 '\n' 连接（前缀为空则是全部）。
+    public static string EmbedList(string prefix) {
+        nint names = zan_embed_list_alloc(prefix ?? "");
+        if (names == 0) { return ""; }
+        try {
+            return Marshal.PtrToStringUtf8(names);
+        } finally {
+            NativeMemory.Free(names);
+        }
+    }
+
+    // 历史兼容转发（packages/Zan.Gui 与 tests/conformance/embed_compress.zan 仍在调用）；
+    // 新代码请统一使用 File.EmbedList 或 File.EmbeddedNames。
+    static string zan_embed_list(string prefix) {
+        return EmbedList(prefix);
+    }
+
+    // 把路径规范成内嵌资源名：内嵌资源以项目相对路径命名，
+    // "./config/app.json" 与 "config\\app.json" 都指向
+    public static string EmbedName(string path) {
+        if (path == null) { return ""; }
+        string s = path.Replace("\\", "/");
+        while (s.Length >= 2 && s.Substring(0, 2) == "./") {
+            s = s.Substring(2, s.Length - 2);
+        }
+        if (s == ".") { return ""; }
+        return s;
+    }
+
+    // 列出以 <paramref name="prefix"/> 开头的内嵌资源名（"" 为
+    // 全部）。返回的名字可直接交给 <see cref="ExtractEmbedded"/> 或
+    public static List<string> EmbeddedNames(string prefix) {
+        List<string> names = new List<string>();
+        string joined = EmbedList(File.EmbedName(prefix));
+        if (joined == null || joined.Length == 0) { return names; }
+        int start = 0;
+        int len = joined.Length;
+        for (int i = 0; i <= len; i = i + 1) {
+            bool end = (i == len);
+            if (!end && (joined[i] & 255) != 10) { continue; }  // '\n'
+            if (i > start) { names.Add(joined.Substring(start, i - start)); }
+            start = i + 1;
+        }
+        return names;
+    }
+
+    // 该路径是否有内嵌副本。
+    public static bool EmbedExists(string path) {
+        return zan_embed_has(File.EmbedName(path)) != 0;
+    }
+
+    // 去掉开头的 UTF-8 BOM（EF BB BF）。BOM 是编码标记而不是
+    // 内容，.NET 的 File.ReadAllText 会据此识别编码并把它排除在结果之外；
+    // 这里也必须去掉，否则以 BOM 保存的文本首字符是三个不可见字节，
+    // 任何"看第一个字符"的解析都会整段失效（CSS 的 `:root` 变量块就是
+    // 一例：选择器变成 \uFEFF:root，不等于 ":root"，变量全部丢弃）。
+    public static string StripBom(string s) {
+        if (s.Length >= 3 && (int)s[0] == 0xEF && (int)s[1] == 0xBB && (int)s[2] == 0xBF) {
+            return s.Substring(3, s.Length - 3);
+        }
+        return s;
+    }
+
+    // 以字符串形式读取整个文件内容。
+    // 文件无法打开时抛出 FileNotFoundException。
+    public static string ReadAllText(string path) {
+        // 内嵌副本是权威（--embed 烤进 exe，发布后不落盘）：命中内嵌直接
+        // 返回，盘上同名文件盖不掉它 —— 发布出去的程序不会因为旁边躺了
+        // 一个明文副本就被替换或绕过。
+        string emb = File.EmbedName(path);
+        if (zan_embed_has(emb) != 0) { return File.StripBom(zan_embed_read(emb)); }
+        nint fp = zan_pkg_fopen(path, "rb");
+        if (fp == 0) {
+            throw new FileNotFoundException("Could not open file: " + path);
+        }
+        fseek(fp, 0, 2);
+        long fileLen = ftell64(fp);
+        fseek(fp, 0, 0);
+        if (fileLen > 0 && fileLen <= 2147483647) {
+            int len = (int)fileLen;
+            byte[] buf = new byte[len];
+            int total = 0;
+            while (total < len) {
+                int got = (int)fread_ptr((nint)buf + (nint)total, 1, len - total, fp);
+                if (got <= 0) { break; }
+                total = total + got;
+            }
+            fclose(fp);
+            if (total > 0) {
+                int off = (total >= 3 && (buf[0] & 255) == 0xEF && (buf[1] & 255) == 0xBB && (buf[2] & 255) == 0xBF) ? 3 : 0;
+                return buf.ToStr(off, total - off);
+            }
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        byte[] chunk = new byte[TEXT_CHUNK_SIZE];
+        int n = (int)fread(chunk, 1, TEXT_CHUNK_SIZE, fp);
+        while (n > 0) {
+            sb.Append(chunk.ToStr(0, n));
+            n = (int)fread(chunk, 1, TEXT_CHUNK_SIZE, fp);
+        }
+        fclose(fp);
+        return File.StripBom(sb.ToString());
+    }
+
+    // 原生平台由 blocking worker 完成文件调用。每次读取完成后再检查取消，
+    // 保证本次 IO 用到的缓冲区和文件句柄在操作结束前始终有效。
+    public static async string ReadAllTextAsync(string path, CancellationToken cancellationToken = null) {
+        if (cancellationToken != null) { cancellationToken.ThrowIfCancellationRequested(); }
+        string emb = File.EmbedName(path);
+        if (zan_embed_has(emb) != 0) { return File.StripBom(zan_embed_read(emb)); }
+        byte[] bytes = await File.ReadDiskAsync(path, cancellationToken);
+        return File.StripBom(bytes.ToStr(0, bytes.Length));
+    }
+
+    private static async byte[] ReadDiskAsync(string path, CancellationToken token) {
+        nint fp = await zan_pkg_fopen(path, "rb");
+        if (fp == 0) { throw new FileNotFoundException("Could not open file: " + path); }
+        try {
+            byte[] buf = new byte[BINARY_CHUNK_SIZE];
+            int used = 0;
+            while (true) {
+                if (token != null) { token.ThrowIfCancellationRequested(); }
+                if (used == buf.Length) {
+                    if (used == 2147483647) { throw new IOException("File too large: " + path); }
+                    int capacity = used > 1073741823 ? 2147483647 : used * 2;
+                    byte[] bigger = new byte[capacity];
+                    NativeMemory.Copy((nint)bigger, (nint)buf, used);
+                    buf = bigger;
+                }
+                int count = buf.Length - used;
+                if (count > BINARY_CHUNK_SIZE) { count = BINARY_CHUNK_SIZE; }
+                long got = await fread_ptr((nint)buf + (nint)used, 1L, (long)count, fp);
+                if (token != null) { token.ThrowIfCancellationRequested(); }
+                used += (int)got;
+                if (got < (long)count) {
+                    if (ferror(fp) != 0) { throw new IOException("Could not read file: " + path); }
+                    break;
+                }
+            }
+            byte[] result = new byte[used];
+            if (used > 0) { NativeMemory.Copy((nint)result, (nint)buf, used); }
+            return result;
+        } finally { await fclose(fp); }
+    }
+
+    // 将字符串写入文件，不存在则创建，已存在则覆盖。
+    // 文件无法以写入方式打开时抛出 IOException。
+    // 以二进制模式按显式长度写出：文本模式（"w"）会在 Windows 上
+    // 把 '\n' 翻成 "\r\n"，而 fputs 会在首个 NUL 处停止 —— 两者都会让
+    // 写回的内容与传入的字符串不一致（写文件再读回不等于原文）。
+    public static void WriteAllText(string path, string content) {
+        nint fp = fopen(path, "wb");
+        if (fp == 0) {
+            throw new IOException("Could not open file for writing: " + path);
+        }
+        int len = content.Length;
+        if (len > 0) {
+            int written = (int)fwrite(content, 1, len, fp);
+            if (written != len) {
+                fclose(fp);
+                throw new IOException("Could not write file: " + path);
+            }
+        }
+        // Small writes can stay buffered until close; fwrite success alone is
+        // insufficient to confirm that the complete file reached the OS.
+        if (fclose(fp) != 0) {
+            throw new IOException("Could not close written file: " + path);
+        }
+    }
+
+    public static async void WriteAllTextAsync(string path, string content, CancellationToken cancellationToken = null) {
+        await File.WriteDiskAsync(path, "wb", content, null, cancellationToken);
+    }
+
+    [DllImport("crt", EntryPoint = "fwrite")]
+    private static extern long WriteChunk(nint buffer, long size, long count, nint fp);
+
+    private static async void WriteDiskAsync(string path, string mode, string text, byte[] data, CancellationToken token) {
+        if (token != null) { token.ThrowIfCancellationRequested(); }
+        nint fp = await fopen(path, mode);
+        if (fp == 0) { throw new IOException("Could not open file for writing: " + path); }
+        int closeResult = 0;
+        try {
+            int length = data != null ? data.Length : text.Length;
+            int offset = 0;
+            while (offset < length) {
+                if (token != null) { token.ThrowIfCancellationRequested(); }
+                int count = length - offset;
+                if (count > BINARY_CHUNK_SIZE) { count = BINARY_CHUNK_SIZE; }
+                nint buffer = data != null ? (nint)data : (nint)text;
+                long written = await WriteChunk(buffer + (nint)offset, 1L, (long)count, fp);
+                if (written != (long)count) { throw new IOException("Could not write file: " + path); }
+                offset += count;
+            }
+        } finally { closeResult = await fclose(fp); }
+        if (closeResult != 0) { throw new IOException("Could not close written file: " + path); }
+        if (token != null) { token.ThrowIfCancellationRequested(); }
+    }
+
+    // 将字符串追加到文件末尾。
+    // 文件无法以追加方式打开时抛出 IOException。
+    // 与 WriteAllText 同理，用二进制模式按长度写出。
+    public static void AppendAllText(string path, string content) {
+        nint fp = fopen(path, "ab");
+        if (fp == 0) {
+            throw new IOException("Could not open file for appending: " + path);
+        }
+        int len = content.Length;
+        if (len > 0) {
+            int written = (int)fwrite(content, 1, len, fp);
+            if (written != len) {
+                fclose(fp);
+                throw new IOException("Could not append to file: " + path);
+            }
+        }
+        if (fclose(fp) != 0) {
+            throw new IOException("Could not close appended file: " + path);
+        }
+    }
+
+    public static async void AppendAllTextAsync(string path, string content, CancellationToken cancellationToken = null) {
+        await File.WriteDiskAsync(path, "ab", content, null, cancellationToken);
+    }
+
+    // 检查路径是否存在且为文件。目录返回 false
+    // （用 Directory.Exists 判断目录）。
+    // 不能用 fopen 判存在：POSIX 上 <c>fopen(dir, "rb")</c> 会成功，
+    // 于是目录会被当成文件（调用方紧接着就会去 remove/读它），
+    // 而 Windows 上同一调用失败 —— 同一份代码在两个平台行为相反。
+    public static bool Exists(string path) {
+        if (File.EmbedExists(path)) { return true; }
+        long a = zan_file_attributes(path);
+        if (a < 0) { return false; }
+        return ((a / 4) % 2) == 0;
+    }
+
+    [DllImport("crt")]
+    internal static extern long zan_file_try_lock(string path);
+
+    [DllImport("crt")]
+    internal static extern long zan_file_unlock(long handle);
+
+    // 抢占 <paramref name="path"/> 的跨进程独占锁（文件不存在
+    // 就创建），拿到返回非 0 句柄，已被别的进程占用返回 0，不等待。
+    // 锁就是那个打开的系统句柄：进程退出（含被杀、崩溃）时由内核释放，
+    // 因此不像 pid 文件那样会留下需要清理的陈旧标记。用途是「同一个程序
+    // 的第几份副本占用哪个数据目录」这类判断。
+    public static long TryLock(string path) {
+        return zan_file_try_lock(path);
+    }
+
+    // 释放 <see cref="TryLock"/> 拿到的锁；本来就没锁住返回
+    // false。进程退出时无需显式调用。
+    public static bool Unlock(long handle) {
+        return zan_file_unlock(handle) != 0;
+    }
+
+    // Flush OS-cached data for an existing regular file. Close/flush all writers
+    // first; Windows requires write access. This does not persist its directory
+    // entry or guarantee hardware behavior.
+    public static void FlushToDisk(string path) {
+        Pal.FileSystem.FlushFileToDisk(path);
+    }
+
+    // Flush directory entry changes to disk (POSIX fsync on directory fd;
+    // Windows throws PlatformNotSupportedException because directory barriers are unavailable).
+    public static void FlushDirectoryToDisk(string dirPath) {
+        Pal.FileSystem.FlushDirectoryToDisk(dirPath);
+    }
+
+    // 设置或清除文件的可执行位（委托 PAL 平台实现）。
+    public static bool SetExecutable(string path, bool on) {
+        return Pal.FileSystem.SetExecutable(path, on);
+    }
+
+    // 文件存在且当前用户可执行时返回 true（委托 PAL 平台实现）。
+    public static bool IsExecutable(string path) {
+        return Pal.FileSystem.IsExecutable(path);
+    }
+
+    // UTF-8 路径的文件属性；路径不存在与查询失败统一归 -1。
+    public static int AttrsOfUtf8(string path) {
+        return Pal.FileSystem.GetAttributes(path);
+    }
+
+    // 删除指定路径的文件。路径是 reparse point（目录
+    // junction、符号链接）时删链接本身（委托 PAL 平台实现）。
+    public static void Delete(string path) {
+        Pal.FileSystem.DeleteFile(path);
+    }
+
+    // 移动（重命名）文件。源不存在抛 FileNotFoundException；
+    // rename 失败（跨盘、权限、目标被锁）抛 IOException——曾忽略
+    // rename 返回值静默返回，调用方以为移动成功。注意跨盘移动
+    // CRT rename 不做复制回退，同样走 IOException（需要跨盘请用
+    // Copy + Delete 组合）。
+    public static void Move(string source, string dest) {
+        if (!File.Exists(source) && !Directory.ExistsOnDisk(source)) {
+            throw new FileNotFoundException("Could not find file: " + source);
+        }
+        if (rename(source, dest) != 0) {
+            throw new IOException("Could not move file: " + source + " -> " + dest);
+        }
+    }
+
+    // 带显式覆盖控制的原子移动（委托平台实现：Windows 走 MoveFileExW WRITE_THROUGH）。
+    public static void Move(string source, string dest, bool overwrite) {
+        Pal.FileSystem.Move(source, dest, overwrite);
+    }
+
+    // 将文件从源路径复制到目标路径。
+    // 源文件无法打开时抛出 FileNotFoundException，
+    // 目标无法写入时抛出 IOException。
+    // 按 1MB 块读写到 EOF：文件大小不经过 int，超 2GB 也能完整复制。
+    public static void Copy(string source, string dest) {
+        nint fpSrc = zan_pkg_fopen(source, "rb");
+        if (fpSrc == 0) {
+            throw new FileNotFoundException("Could not open file: " + source);
+        }
+        nint fpDst = fopen(dest, "wb");
+        if (fpDst == 0) {
+            fclose(fpSrc);
+            throw new IOException("Could not open file for writing: " + dest);
+        }
+        byte[] buf = new byte[COPY_BUFFER_SIZE];
+        while (true) {
+            int got = (int)fread(buf, 1, COPY_BUFFER_SIZE, fpSrc);
+            if (got <= 0) { break; }
+            if ((int)fwrite(buf, 1, got, fpDst) != got) {
+                fclose(fpSrc);
+                fclose(fpDst);
+                throw new IOException("Could not write file: " + dest);
+            }
+        }
+        int readError = ferror(fpSrc);
+        fclose(fpSrc);
+        int closeResult = fclose(fpDst);
+        if (readError != 0) {
+            throw new IOException("Could not read complete file: " + source);
+        }
+        if (closeResult != 0) {
+            throw new IOException("Could not close copied file: " + dest);
+        }
+    }
+
+    // 获取文件大小（字节）。
+    // 文件无法打开时抛出 FileNotFoundException。
+    // 内部走 64 位 ftell；返回类型受 int 签名所限，
+    // 超 2GB 的文件请用 <see cref="GetSize64"/>。
+    public static int GetSize(string path) {
+        // 与 ReadAllText 同口径：内嵌优先，命内嵌取副本长度。
+        string emb = File.EmbedName(path);
+        if (zan_embed_has(emb) != 0) {
+            byte[] lenBuf = new byte[8];
+            if (zan_embed_bytes(emb, lenBuf) == 0) {
+                throw new FileNotFoundException("Could not open file: " + path);
+            }
+            return (int)lenBuf[0] + (int)lenBuf[1] * 256
+                + (int)lenBuf[2] * 65536 + (int)lenBuf[3] * 16777216;
+        }
+        nint fp = zan_pkg_fopen(path, "rb");
+        if (fp == 0) {
+            throw new FileNotFoundException("Could not open file: " + path);
+        }
+        fseek(fp, 0, 2);
+        long size = ftell64(fp);
+        fclose(fp);
+        if (size > 2147483647) { return 2147483647; }
+        return (int)size;
+    }
+
+    // 获取文件大小（64 位长整型字节数）。
+    // 文件无法打开时抛出 FileNotFoundException。
+    public static long GetSize64(string path) {
+        long len = zan_file_length(path);
+        if (len >= 0) { return len; }
+        // 回退（内嵌文件等 zan_file_length 探不到的目标）ftell64 直测，
+        // 不经 GetSize——那里受 int 契约所限在 2GB 处截断，回退会把
+        // 大文件静默错报成 2147483647。
+        string emb = File.EmbedName(path);
+        if (zan_embed_has(emb) != 0) {
+            byte[] lenBuf = new byte[8];
+            if (zan_embed_bytes(emb, lenBuf) == 0) {
+                throw new FileNotFoundException("Could not open file: " + path);
+            }
+            return (long)lenBuf[0] + (long)lenBuf[1] * 256
+                + (long)lenBuf[2] * 65536 + (long)lenBuf[3] * 16777216;
+        }
+        nint fp = zan_pkg_fopen(path, "rb");
+        if (fp == 0) {
+            throw new FileNotFoundException("Could not open file: " + path);
+        }
+        fseek(fp, 0, 2);
+        long size = ftell64(fp);
+        fclose(fp);
+        return size;
+    }
+
+    // 将文件所有行读入 List。识别 LF 与 CRLF，
+    // 末尾空行不计入结果。
+    // 每行只做一次 Substring 切片，不逐字符复制，
+    // 因此十万行级别的索引文件也能秒级读入。
+    public static List<string> ReadAllLines(string path) {
+        return File.SplitLines(ReadAllText(path));
+    }
+
+    private static List<string> SplitLines(string content) {
+        List<string> lines = new List<string>();
+        int len = content.Length;
+        int start = 0;
+        for (int i = 0; i < len; i = i + 1) {
+            if ((content[i] & 255) == 10) {
+                int stop = i;
+                if (stop > start && (content[stop - 1] & 255) == 13) {
+                    stop = stop - 1;
+                }
+                lines.Add(content.Substring(start, stop - start));
+                start = i + 1;
+            }
+        }
+        if (start < len) {
+            int stop = len;
+            if ((content[stop - 1] & 255) == 13) { stop = stop - 1; }
+            if (stop > start) {
+                lines.Add(content.Substring(start, stop - start));
+            }
+        }
+        return lines;
+    }
+
+    // 将字符串列表逐行写入文件。
+    // 文件无法以写入方式打开时抛出 IOException。
+    // 二进制模式 + 按行长度 fwrite（与 WriteAllText 同一精确字节
+    // 语义）：文本模式 "w" 在 Windows 上把 '\n' 翻成
+    // "\r\n"，fputs 在首个 NUL 处停止——两者都会让写回内容偏离
+    // 传入的行（含 NUL 的行被截断、已带 \r\n 的行变成 \r\r\n）。
+    public static void WriteAllLines(string path, List<string> lines) {
+        nint fp = fopen(path, "wb");
+        if (fp == 0) {
+            throw new IOException("Could not open file for writing: " + path);
+        }
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string line = lines[i] != null ? lines[i] : "";
+            int len = line.Length;
+            bool bad = false;
+            if (len > 0 && (int)fwrite(line, 1, len, fp) != len) { bad = true; }
+            if (!bad && fputc(10, fp) < 0) { bad = true; }
+            if (bad) {
+                fclose(fp);
+                throw new IOException("Could not write file: " + path);
+            }
+        }
+        fclose(fp);
+    }
+
+    // 精确写入 <paramref name="count"/> 个字节，保留
+    // 内嵌的 NUL 字节。创建或覆盖目标文件。
+    public static void WriteBytes(string path, string data, int count) {
+        if (count < 0 || count > data.Length) {
+            throw new ArgumentException("count is outside the data buffer");
+        }
+        nint fp = fopen(path, "wb");
+        if (fp == 0) {
+            throw new IOException("Could not open file for writing: " + path);
+        }
+        int written = (int)fwrite(data, 1, count, fp);
+        fclose(fp);
+        if (written != count) {
+            throw new IOException("Could not write complete file: " + path);
+        }
+    }
+
+    // 从文件读取最多 <paramref name="count"/> 个字节。
+    // 返回的缓冲区由 ARC 管理并自带长度，因此内嵌 NUL 字节
+    // 得以保留，调用者也无需手动释放。文件比 count 短小时
+    // 返回实际读取的字节数；文件无法打开时抛出
+    // FileNotFoundException。
+    public static byte[] ReadBytes(string path, int offset, int count) {
+        if (offset < 0) {
+            throw new ArgumentException("File.ReadBytes: negative offset");
+        }
+        if (count <= 0) { return new byte[0]; }
+        // 内嵌优先：整份解到内存再切片（对齐 ReadAllBytes 的内嵌口径，
+        // 发布后对内嵌资源的片段读取不再落空）。
+        string emb = File.EmbedName(path);
+        if (zan_embed_has(emb) != 0) {
+            byte[] all = File.ReadAllBytes(path);
+            if (offset >= all.Length) { return new byte[0]; }
+            int avail = all.Length - offset;
+            int take = count < avail ? count : avail;
+            byte[] part = new byte[take];
+            if (take > 0) { NativeMemory.Copy((nint)part, (nint)all + (nint)offset, take); }
+            return part;
+        }
+        nint fp = zan_pkg_fopen(path, "rb");
+        if (fp == 0) {
+            throw new FileNotFoundException("Could not open file: " + path);
+        }
+        if (offset > 0) { fseek(fp, offset, 0); }
+        byte[] buf = new byte[count];
+        int total = 0;
+        while (total < count) {
+            int got = (int)fread_ptr((nint)buf + (nint)total, 1, count - total, fp);
+            if (got <= 0) { break; }
+            total = total + got;
+        }
+        fclose(fp);
+        if (total < count) {
+            byte[] actual = new byte[total];
+            if (total > 0) {
+                NativeMemory.Copy((nint)actual, (nint)buf, total);
+            }
+            return actual;
+        }
+        return buf;
+    }
+
+    // 读取整个文件为字节数组（二进制安全：内嵌 NUL
+    // 会被保留，因此可用于图片、可执行文件等任意内容）。
+    // 文件无法打开时抛出 FileNotFoundException。
+    public static byte[] ReadAllBytes(string path) {
+        // 内嵌优先（与 ReadAllText 同口径）：烤进 exe 的副本是权威。
+        string emb = File.EmbedName(path);
+        if (zan_embed_has(emb) != 0) {
+            byte[] lenBuf = new byte[8];
+            nint src = zan_embed_bytes(emb, lenBuf);
+            if (src == 0) {
+                throw new FileNotFoundException("Could not open file: " + path);
+            }
+            int len = (int)lenBuf[0] + (int)lenBuf[1] * 256
+                + (int)lenBuf[2] * 65536 + (int)lenBuf[3] * 16777216;
+            if (len <= 0) {
+                throw new FileNotFoundException("Could not open file: " + path);
+            }
+            byte[] copy = new byte[len];
+            EmbedCopyIn(copy, src, len);
+            return copy;
+        }
+        nint fp = zan_pkg_fopen(path, "rb");
+        if (fp == 0) {
+            throw new FileNotFoundException("Could not open file: " + path);
+        }
+        fseek(fp, 0, 2);
+        long fileLen = ftell64(fp);
+        fseek(fp, 0, 0);
+        if (fileLen < 0) {
+            fclose(fp);
+            throw new FileNotFoundException("Could not open file: " + path);
+        }
+        if (fileLen == 0) {
+            fclose(fp);
+            return new byte[0];
+        }
+        int size = fileLen > 2147483647 ? 2147483647 : (int)fileLen;
+        byte[] buf = new byte[size];
+        int total = 0;
+        while (total < size) {
+            int got = (int)fread_ptr((nint)buf + (nint)total, 1, size - total, fp);
+            if (got <= 0) { break; }
+            total = total + got;
+        }
+        fclose(fp);
+        if (total < size) {
+            byte[] actual = new byte[total];
+            if (total > 0) {
+                NativeMemory.Copy((nint)actual, (nint)buf, total);
+            }
+            return actual;
+        }
+        return buf;
+    }
+
+    [DllImport("crt", EntryPoint = "memcpy")]
+    public static extern nint EmbedCopyIn(byte[] dst, nint src, int n);
+
+    // 将原始字节写入文件（二进制安全，不同于
+    // 接收字符串、无法携带 NUL 字节的 WriteBytes）。
+    public static void WriteAllBytes(string path, byte[] data) {
+        nint fp = fopen(path, "wb");
+        if (fp == 0) {
+            throw new IOException("Could not open file for writing: " + path);
+        }
+        long written = fwrite(data, 1, data.Length, fp);
+        int closeResult = fclose(fp);
+        if (written != (long)data.Length) {
+            throw new IOException("Could not write complete file: " + path);
+        }
+        if (closeResult != 0) {
+            throw new IOException("Could not close written file: " + path);
+        }
+    }
+
+    public static async byte[] ReadAllBytesAsync(string path, CancellationToken cancellationToken = null) {
+        if (cancellationToken != null) { cancellationToken.ThrowIfCancellationRequested(); }
+        if (File.EmbedExists(path)) { return File.ReadAllBytes(path); }
+        return await File.ReadDiskAsync(path, cancellationToken);
+    }
+
+    public static async void WriteAllBytesAsync(string path, byte[] data, CancellationToken cancellationToken = null) {
+        if (data == null) { throw new ArgumentNullException("data"); }
+        await File.WriteDiskAsync(path, "wb", null, data, cancellationToken);
+    }
+
+    public static async List<string> ReadAllLinesAsync(string path, CancellationToken cancellationToken = null) {
+        return File.SplitLines(await File.ReadAllTextAsync(path, cancellationToken));
+    }
+
+    public static async void WriteAllLinesAsync(string path, List<string> lines, CancellationToken cancellationToken = null) {
+        if (lines == null) { throw new ArgumentNullException("lines"); }
+        StringBuilder content = new StringBuilder();
+        for (int i = 0; i < lines.Count; i++) {
+            if (cancellationToken != null) { cancellationToken.ThrowIfCancellationRequested(); }
+            content.Append(lines[i]);
+            content.Append("\n");
+        }
+        await File.WriteAllTextAsync(path, content.ToString(), cancellationToken);
+    }
+
+    // 把内嵌资源原样落盘（二进制安全），返回是否落盘成功。
+    // 没有这份内嵌资源返回 false。目标已存在且大小一致时直接成功，
+    // 不重复写——同一份资源每次进程启动都会走到这里。
+    // 用于必须以「真文件」形式存在才能用的资源：动态库要交给系统加载器
+    // （LoadLibrary/dlopen 只认路径），子进程可执行文件要交给 exec。
+    public static bool ExtractEmbedded(string path, string dest) {
+        string name = File.EmbedName(path);
+        if (zan_embed_has(name) == 0) { return false; }
+        byte[] lenBuf = new byte[8];
+        nint src = zan_embed_bytes(name, lenBuf);
+        if (src == 0) { return false; }
+        // 小端在目标平台上都成立（x86/ARM），这里按字节拼回长度而不是
+        // 引入一个只为读 int 的指针 API。
+        int len = (int)lenBuf[0] + (int)lenBuf[1] * 256
+        + (int)lenBuf[2] * 65536 + (int)lenBuf[3] * 16777216;
+        if (len <= 0) { return false; }
+        if (File.Exists(dest) && File.GetSize(dest) == len) { return true; }
+        // 先写临时文件再改名：另一个进程可能正好在加载这份资源，半个
+        // 文件被 LoadLibrary/dlopen 看到就是一次莫名的加载失败。
+        string part = dest + ".part";
+        FileStream fs = FileStream.OpenWrite(part);
+        int wrote = fs.WriteFrom(src, len);
+        fs.Close();
+        if (wrote != len) {
+            File.Delete(part);
+            return false;
+        }
+        File.Move(part, dest);
+        if (File.Exists(dest) && File.GetSize(dest) == len) {
+            File.Delete(part);
+            return true;
+        }
+        File.Delete(part);
+        return false;
+    }
+
+    // 将原始字节追加到文件末尾（二进制安全）。
+    // 文件不存在时创建。
+    public static void AppendAllBytes(string path, byte[] data) {
+        nint fp = fopen(path, "ab");
+        if (fp == 0) {
+            throw new IOException("Could not open file for appending: " + path);
+        }
+        long written = fwrite(data, 1, data.Length, fp);
+        fclose(fp);
+        if (written != (long)data.Length) {
+            throw new IOException("Could not append complete data to file: " + path);
+        }
+    }
+
+    [DllImport("crt")]
+    public static extern long zan_file_set_time(string path, int which, long unixSec);
+
+    // 读取文件时间戳（Unix 秒，不存在或平台不支持时返回 0）。
+    public static long GetLastWriteTime(string path) {
+        return Pal.FileSystem.GetTime(path, 0);
+    }
+
+    public static long GetCreationTime(string path) {
+        return Pal.FileSystem.GetTime(path, 1);
+    }
+
+    public static long GetLastAccessTime(string path) {
+        return Pal.FileSystem.GetTime(path, 2);
+    }
+
+    // 将最后写入时间设置为 Unix 时间戳（秒）。
+    // 文件不存在或平台无法设置时返回 false。
+    public static bool SetLastWriteTime(string path, long unixSec) {
+        return Pal.FileSystem.SetTime(path, 0, unixSec);
+    }
+
+    // 将最后访问时间设置为 Unix 时间戳（秒）。
+    public static bool SetLastAccessTime(string path, long unixSec) {
+        return Pal.FileSystem.SetTime(path, 2, unixSec);
+    }
+
+    // 设置创建时间（仅 Windows；其他平台返回 false）。
+    public static bool SetCreationTime(string path, long unixSec) {
+        return Pal.FileSystem.SetTime(path, 1, unixSec);
+    }
+
+    // 在 link 创建指向已有文件 target 的硬链接。
+    // 链接创建失败时返回 false（目标不存在、跨卷、权限不足）。
+    public static bool CreateHardLink(string link, string target) {
+        return Pal.FileSystem.CreateHardLink(link, target);
+    }
+
+    // Windows 检查 reparse point（junction、符号链接或占位文件）；POSIX 检查符号链接，含悬空链接。
+    // 只查询最后一个路径分量；安全路径检查仍须逐级检查祖先，并控制并发目录修改。
+    public static bool IsReparsePoint(string path) {
+        return Pal.FileSystem.IsReparsePoint(path);
+    }
+
+    // 根据文件扩展名（转小写）猜测 MIME 类型。未知扩展名回退为 application/octet-stream。
+    public static string GetMimeType(string path) {
+        return FileInfoEx.Mime(path);
+    }
+}

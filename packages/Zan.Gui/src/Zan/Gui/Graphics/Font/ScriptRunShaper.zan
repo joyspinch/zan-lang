@@ -1,0 +1,173 @@
+// ScriptRunShaper.zan: 复杂文字（阿拉伯、天城文）按“同文字连续段”整段 GSUB 整形。
+//
+// 排版循环是逐码点的；这里给每个码点一个“槽”：整段跑完 GSUB 后槽数不变，被连字吞掉的槽写 Deleted
+// （排版时零宽不画），天城文前置元音 i（U+093F）通过槽内字形轮换挪到辅音簇前。结果按（字体, 段文本）缓存，
+// 同一段里后续码点直接取槽，整段只整形一次。
+//   阿拉伯：脚本 arab；ccmp/locl → isol/fina/medi/init（按连接类型给槽掩码）→ rlig/calt/liga/clig/mset。
+//   天城文：脚本 dev2（缺则 deva）；nukt/akhn/rkrf/blwf/half/pstf/vatu/cjct/pres/abvs/blws/psts/haln/calt
+//          不分音节掩码整段套用（无 reph 重排、无 pref/blwf 的音节位置限定）。
+
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Engine.Font;
+
+namespace Zan.Gui.Graphics.Font;
+
+public static class ScriptRunShaper {
+    public const int ScriptNone = 0;
+    public const int ScriptArabic = 1;
+    public const int ScriptDevanagari = 2;
+
+    private static TrueTypeFont cacheFont;
+    private static string cacheRun;
+    private static int[] cacheGlyphs;
+
+    public static int ScriptOf(int cp) {
+        if ((cp >= 0x0600 && cp <= 0x08FF) || (cp >= 0xFB50 && cp <= 0xFDFF) || (cp >= 0xFE70 && cp <= 0xFEFE)) {
+            return ScriptRunShaper.ScriptArabic;
+        }
+        if ((cp >= 0x0900 && cp <= 0x097F) || (cp >= 0xA8E0 && cp <= 0xA8FF) || (cp >= 0x1CD0 && cp <= 0x1CFF)) {
+            return ScriptRunShaper.ScriptDevanagari;
+        }
+        return ScriptRunShaper.ScriptNone;
+    }
+
+    private static bool InRun(int script, int cp) {
+        return cp == 0x200D || cp == 0x200C || ScriptRunShaper.ScriptOf(cp) == script
+            || (script == ScriptRunShaper.ScriptDevanagari && (cp == 0x0951 || cp == 0x0952 || cp == 0x0964 || cp == 0x0965));
+    }
+
+    // 返回 true 时 shaped 为该码点槽里的本地字形（可能是 Deleted）。
+    public static bool Shape(TrueTypeFont owner, GsubTable gs, MorxTable mx, int script, string text,
+                             int charStart, int charEnd, int local, out int shaped) {
+        shaped = local;
+        int runStart = charStart;
+        while (runStart > 0) {
+            int q = runStart - 1;
+            while (q > 0 && (text[q] & 0xC0) == 0x80) { q = q - 1; }
+            int np = q;
+            if (!ScriptRunShaper.InRun(script, TextLayouter.DecodeNextUtf8(text, q, out np))) { break; }
+            runStart = q;
+        }
+        int runEnd = charEnd;
+        while (runEnd < text.Length) {
+            int np = runEnd;
+            int c = TextLayouter.DecodeNextUtf8(text, runEnd, out np);
+            if (np <= runEnd || !ScriptRunShaper.InRun(script, c)) { break; }
+            runEnd = np;
+        }
+        string run = text.Substring(runStart, runEnd - runStart);
+        int[] g = null;
+        if (ScriptRunShaper.cacheFont == owner && ScriptRunShaper.cacheRun != null && ScriptRunShaper.cacheRun == run) {
+            g = ScriptRunShaper.cacheGlyphs;
+        } else {
+            g = ScriptRunShaper.ShapeRun(owner, gs, mx, script, run);
+            ScriptRunShaper.cacheFont = owner;
+            ScriptRunShaper.cacheRun = run;
+            ScriptRunShaper.cacheGlyphs = g;
+        }
+        int idx = 0;
+        int pp = 0;
+        int target = charStart - runStart;
+        while (pp < target && pp < run.Length) {
+            int np = pp;
+            TextLayouter.DecodeNextUtf8(run, pp, out np);
+            pp = np > pp ? np : pp + 1;
+            idx = idx + 1;
+        }
+        if (idx >= g.Length || g[idx] == local) { return false; }
+        shaped = g[idx];
+        return true;
+    }
+
+    public static int[] ShapeRun(TrueTypeFont owner, GsubTable gs, MorxTable mx, int script, string run) {
+        List<int> cl = new List<int>();
+        int p = 0;
+        while (p < run.Length) {
+            int np = p;
+            int c = TextLayouter.DecodeNextUtf8(run, p, out np);
+            if (np <= p) { np = p + 1; }
+            cl.Add(c);
+            p = np;
+        }
+        int[] cps = cl.ToArray();
+        int n = cps.Length;
+        int[] g = new int[n];
+        for (int i = 0; i < n; i = i + 1) { g[i] = owner.FindLocalGlyphIndex(cps[i]); }
+        if (gs == null) {
+            if (mx != null) { mx.Shape(g, n, script == ScriptRunShaper.ScriptArabic); }
+            return g;
+        }
+        int[] masks = new int[n];
+        GsubPlan plan = null;
+        if (script == ScriptRunShaper.ScriptArabic) {
+            ScriptRunShaper.ArabicMasks(cps, n, masks);
+            plan = gs.Plan("arab", GsubTable.ScriptArab,
+                new uint[] { 0x63636D70U, 0x6C6F636CU, 0x69736F6CU, 0x66696E61U, 0x6D656469U, 0x696E6974U,
+                             0x726C6967U, 0x63616C74U, 0x6C696761U, 0x636C6967U, 0x6D736574U },
+                new int[] { 0, 0, 1, 8, 4, 2, 0, 0, 0, 0, 0 });
+        } else {
+            uint scr = gs.HasScript(GsubTable.ScriptDev2) ? GsubTable.ScriptDev2 : GsubTable.ScriptDeva;
+            plan = gs.Plan("deva", scr,
+                new uint[] { 0x6C6F636CU, 0x6E756B74U, 0x616B686EU, 0x726B7266U, 0x626C7766U, 0x68616C66U,
+                             0x70737466U, 0x76617475U, 0x636A6374U, 0x70726573U, 0x61627673U, 0x626C7773U,
+                             0x70737473U, 0x68616C6EU, 0x63616C74U, 0x63636D70U },
+                new int[] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+        }
+        gs.ApplyPlan(plan, g, masks, n);
+        if (script == ScriptRunShaper.ScriptDevanagari) { ScriptRunShaper.ReorderMatraI(cps, g, n); }
+        return g;
+    }
+
+    // 槽掩码：isol=1 init=2 medi=4 fina=8（只给 R/D 类字母）。
+    private static void ArabicMasks(int[] cps, int n, int[] masks) {
+        for (int i = 0; i < n; i = i + 1) {
+            int jt = GsubShaper.JoiningType(cps[i]);
+            if (jt != GsubShaper.JoinRight && jt != GsubShaper.JoinDual) { continue; }
+            bool prevJoins = false;
+            for (int k = i - 1; k >= 0; k = k - 1) {
+                int pt = GsubShaper.JoiningType(cps[k]);
+                if (pt == GsubShaper.JoinTransparent) { continue; }
+                prevJoins = pt == GsubShaper.JoinDual || pt == GsubShaper.JoinCausing;
+                break;
+            }
+            bool nextJoins = false;
+            if (jt == GsubShaper.JoinDual) {
+                for (int k = i + 1; k < n; k = k + 1) {
+                    int nt = GsubShaper.JoiningType(cps[k]);
+                    if (nt == GsubShaper.JoinTransparent) { continue; }
+                    nextJoins = nt == GsubShaper.JoinDual || nt == GsubShaper.JoinRight || nt == GsubShaper.JoinCausing;
+                    break;
+                }
+            }
+            int form = 1;
+            if (jt == GsubShaper.JoinRight) { form = prevJoins ? 8 : 1; }
+            else if (prevJoins && nextJoins) { form = 4; }
+            else if (prevJoins) { form = 8; }
+            else if (nextJoins) { form = 2; }
+            masks[i] = form;
+        }
+    }
+
+    private static bool IsDevaConsonant(int cp) {
+        return (cp >= 0x0915 && cp <= 0x0939) || (cp >= 0x0958 && cp <= 0x095F) || (cp >= 0x0978 && cp <= 0x097F);
+    }
+
+    // 前置元音 i：把它的字形轮换到所属辅音簇（C(N)(H C(N))*）的第一个槽。
+    private static void ReorderMatraI(int[] cps, int[] g, int n) {
+        for (int k = 1; k < n; k = k + 1) {
+            if (cps[k] != 0x093F) { continue; }
+            int s = k - 1;
+            if (cps[s] == 0x093C && s > 0) { s = s - 1; }
+            if (!ScriptRunShaper.IsDevaConsonant(cps[s])) { continue; }
+            while (true) {
+                if (s >= 2 && cps[s - 1] == 0x094D && ScriptRunShaper.IsDevaConsonant(cps[s - 2])) { s = s - 2; continue; }
+                if (s >= 3 && cps[s - 1] == 0x094D && cps[s - 2] == 0x093C && ScriptRunShaper.IsDevaConsonant(cps[s - 3])) { s = s - 3; continue; }
+                break;
+            }
+            int m = g[k];
+            for (int j = k; j > s; j = j - 1) { g[j] = g[j - 1]; }
+            g[s] = m;
+        }
+    }
+}

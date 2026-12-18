@@ -1,0 +1,536 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace Zan.Dap;
+
+// Recursive-descent GDB/MI and LLDB-MI output parser and argument escaping utilities.
+public class MiParser {
+    public const int MaxDepth = 128;
+
+    private byte[] data;
+    private int len;
+    private int pos;
+    private int depth;
+
+    private MiParser(byte[] data, int startPos) {
+        this.data = data;
+        this.len = data != null ? data.Length : 0;
+        this.pos = startPos;
+        this.depth = 0;
+    }
+
+    // Parses one MI output line (without trailing CR/LF) into an MiRecord.
+    public static MiRecord ParseLine(string line) {
+        if (line == null || line.Length == 0) {
+            return new MiRecord(MiRecordKind.RawOutput, "");
+        }
+        string trimmed = line;
+        if (trimmed.EndsWith("\r")) {
+            trimmed = trimmed.Substring(0, trimmed.Length - 1);
+        }
+        if (trimmed == "(gdb)" || trimmed == "(gdb) ") {
+            return new MiRecord(MiRecordKind.Prompt, trimmed);
+        }
+        if (trimmed.StartsWith("(gdb)")) {
+            bool onlySpaces = true;
+            for (int k = 5; k < trimmed.Length; k = k + 1) {
+                int ch = trimmed[k] & 255;
+                if (ch != 32 && ch != 9) {
+                    onlySpaces = false;
+                    break;
+                }
+            }
+            if (onlySpaces) {
+                return new MiRecord(MiRecordKind.Prompt, trimmed);
+            }
+        }
+
+        byte[] bytes = trimmed.ToBytes();
+        int n = bytes.Length;
+        int i = 0;
+
+        // Optional leading decimal token before ^, *, +, or =.
+        bool hasTok = false;
+        int tok = 0;
+        while (i < n) {
+            int b = bytes[i] & 255;
+            if (b >= 48 && b <= 57) {
+                hasTok = true;
+                tok = tok * 10 + (b - 48);
+                i = i + 1;
+            } else {
+                break;
+            }
+        }
+
+        if (i >= n) {
+            MiRecord rawNum = new MiRecord(MiRecordKind.RawOutput, trimmed);
+            rawNum.StreamText = trimmed;
+            return rawNum;
+        }
+
+        int prefix = bytes[i] & 255;
+
+        // Stream records (~, @, &) have no numeric token.
+        if (!hasTok && (prefix == 126 || prefix == 64 || prefix == 38)) {
+            MiRecordKind sk = MiRecordKind.ConsoleStream;
+            if (prefix == 64) { sk = MiRecordKind.TargetStream; }
+            else if (prefix == 38) { sk = MiRecordKind.LogStream; }
+            MiRecord srec = new MiRecord(sk, trimmed);
+            MiParser sp = new MiParser(bytes, i + 1);
+            sp.SkipSpaces();
+            if (sp.pos < sp.len && (sp.data[sp.pos] & 255) == 34) {
+                srec.StreamText = sp.ParseCString();
+            } else {
+                srec.StreamText = bytes.ToStr(sp.pos, sp.len - sp.pos);
+            }
+            return srec;
+        }
+
+        // Result and async records (^, *, +, =).
+        if (prefix == 94 || prefix == 42 || prefix == 43 || prefix == 61) {
+            MiRecordKind rk = MiRecordKind.Result;
+            if (prefix == 42) { rk = MiRecordKind.ExecAsync; }
+            else if (prefix == 43) { rk = MiRecordKind.StatusAsync; }
+            else if (prefix == 61) { rk = MiRecordKind.NotifyAsync; }
+
+            MiRecord rec = new MiRecord(rk, trimmed);
+            rec.HasToken = hasTok;
+            rec.Token = tok;
+
+            MiParser p = new MiParser(bytes, i + 1);
+            rec.RecordClass = p.ParseIdentifier();
+            p.SkipSpaces();
+            while (p.pos < p.len && (p.data[p.pos] & 255) == 44) { // ','
+                p.pos = p.pos + 1;
+                p.SkipSpaces();
+                string key = p.ParseIdentifier();
+                if (key.Length == 0) { break; }
+                p.SkipSpaces();
+                if (p.pos < p.len && (p.data[p.pos] & 255) == 61) { // '='
+                    p.pos = p.pos + 1;
+                    p.SkipSpaces();
+                    MiValue val = p.ParseValue();
+                    rec.Results.SetField(key, val);
+                } else {
+                    break;
+                }
+                p.SkipSpaces();
+            }
+            return rec;
+        }
+
+        MiRecord raw = new MiRecord(MiRecordKind.RawOutput, trimmed);
+        raw.StreamText = trimmed;
+        return raw;
+    }
+
+    // ---- Static helper extractors ----
+
+    public static string GetString(MiRecord rec, string key) {
+        return rec != null ? rec.GetString(key, "") : "";
+    }
+
+    public static string GetString(MiRecord rec, string key, string fallback) {
+        return rec != null ? rec.GetString(key, fallback) : fallback;
+    }
+
+    public static int GetInt(MiRecord rec, string key, int fallback) {
+        return rec != null ? rec.GetInt(key, fallback) : fallback;
+    }
+
+    public static MiValue GetTuple(MiRecord rec, string key) {
+        return rec != null ? rec.GetTuple(key) : null;
+    }
+
+    public static MiValue GetList(MiRecord rec, string key) {
+        return rec != null ? rec.GetList(key) : null;
+    }
+
+    // Quotes and escapes an argument for GDB/MI / LLDB-MI commands.
+    public static string QuoteMiArg(string arg) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("\"");
+        if (arg != null && arg.Length > 0) {
+            int n = arg.Length;
+            for (int i = 0; i < n; i = i + 1) {
+                int c = arg[i] & 255;
+                if (c == 92) { sb.Append("\\\\"); }
+                else if (c == 34) { sb.Append("\\\""); }
+                else if (c == 10) { sb.Append("\\n"); }
+                else if (c == 13) { sb.Append("\\r"); }
+                else if (c == 9) { sb.Append("\\t"); }
+                else { sb.Append(arg.Substring(i, 1)); }
+            }
+        }
+        sb.Append("\"");
+        return sb.ToString();
+    }
+
+    // Decodes a C-escaped string (with or without surrounding quotes).
+    public static string UnescapeCString(string raw) {
+        if (raw == null || raw.Length == 0) { return ""; }
+        byte[] bytes = raw.ToBytes();
+        MiParser p = new MiParser(bytes, 0);
+        if (bytes.Length > 0 && (bytes[0] & 255) == 34) {
+            return p.ParseCString();
+        }
+        return p.UnescapeUntilEnd();
+    }
+
+    // Parses decimal, 0x-prefixed hex, or 0-prefixed octal integers (e.g. MI exit-code="0377").
+    public static int ParseIntFlexible(string text, int fallback) {
+        if (text == null || text.Length == 0) { return fallback; }
+        int i = 0;
+        int n = text.Length;
+        while (i < n && ((text[i] & 255) == 32 || (text[i] & 255) == 9)) {
+            i = i + 1;
+        }
+        if (i >= n) { return fallback; }
+
+        bool neg = false;
+        int first = text[i] & 255;
+        if (first == 45) { neg = true; i = i + 1; }
+        else if (first == 43) { i = i + 1; }
+        if (i >= n) { return fallback; }
+
+        int rad = 10;
+        if ((text[i] & 255) == 48 && i + 1 < n) {
+            int next = text[i + 1] & 255;
+            if (next == 120 || next == 88) { // 0x / 0X
+                rad = 16;
+                i = i + 2;
+            } else if (next >= 48 && next <= 55) { // 0... octal
+                rad = 8;
+                i = i + 1;
+            }
+        }
+
+        if (i >= n) { return fallback; }
+        long acc = 0L;
+        int digits = 0;
+        while (i < n) {
+            int c = text[i] & 255;
+            int d = -1;
+            if (c >= 48 && c <= 57) { d = c - 48; }
+            else if (c >= 97 && c <= 102) { d = c - 97 + 10; }
+            else if (c >= 65 && c <= 70) { d = c - 65 + 10; }
+            if (d < 0 || d >= rad) { break; }
+            acc = acc * (long)rad + (long)d;
+            digits = digits + 1;
+            i = i + 1;
+        }
+        if (digits == 0) { return fallback; }
+        if (neg) { acc = 0L - acc; }
+        return (int)acc;
+    }
+
+    // ---- Internal recursive-descent parser ----
+
+    private void SkipSpaces() {
+        while (this.pos < this.len) {
+            int b = this.data[this.pos] & 255;
+            if (b == 32 || b == 9) { this.pos = this.pos + 1; }
+            else { break; }
+        }
+    }
+
+    private static bool IsIdentChar(int b) {
+        if (b >= 97 && b <= 122) { return true; }
+        if (b >= 65 && b <= 90) { return true; }
+        if (b >= 48 && b <= 57) { return true; }
+        return b == 45 || b == 95; // '-' or '_'
+    }
+
+    private string ParseIdentifier() {
+        int start = this.pos;
+        while (this.pos < this.len && MiParser.IsIdentChar(this.data[this.pos] & 255)) {
+            this.pos = this.pos + 1;
+        }
+        if (this.pos == start) { return ""; }
+        return this.data.ToStr(start, this.pos - start);
+    }
+
+    private MiValue ParseValue() {
+        this.SkipSpaces();
+        if (this.pos >= this.len) {
+            return MiValue.FromString("");
+        }
+        int b = this.data[this.pos] & 255;
+        if (b == 34) { // '"'
+            return MiValue.FromString(this.ParseCString());
+        }
+        if (b == 123) { // '{'
+            return this.ParseTuple();
+        }
+        if (b == 91) { // '['
+            return this.ParseList();
+        }
+        // Fallback for unquoted tokens emitted by some MI variants.
+        int start = this.pos;
+        while (this.pos < this.len) {
+            int c = this.data[this.pos] & 255;
+            if (c == 44 || c == 125 || c == 93) { break; }
+            this.pos = this.pos + 1;
+        }
+        return MiValue.FromString(this.data.ToStr(start, this.pos - start).Trim());
+    }
+
+    private MiValue ParseTuple() {
+        MiValue tuple = MiValue.Tuple();
+        if (this.depth >= MiParser.MaxDepth) {
+            this.SkipBalanced(123, 125);
+            return tuple;
+        }
+        this.depth = this.depth + 1;
+        this.pos = this.pos + 1; // skip '{'
+        this.SkipSpaces();
+        if (this.pos < this.len && (this.data[this.pos] & 255) == 125) { // '}'
+            this.pos = this.pos + 1;
+            this.depth = this.depth - 1;
+            return tuple;
+        }
+        while (this.pos < this.len) {
+            this.SkipSpaces();
+            if (this.pos >= this.len) { break; }
+            int b = this.data[this.pos] & 255;
+            if (b == 125) {
+                this.pos = this.pos + 1;
+                break;
+            }
+            string key = this.ParseIdentifier();
+            this.SkipSpaces();
+            if (key.Length > 0 && this.pos < this.len && (this.data[this.pos] & 255) == 61) {
+                this.pos = this.pos + 1;
+                MiValue val = this.ParseValue();
+                tuple.SetField(key, val);
+            } else if (key.Length == 0) {
+                // Skip unexpected token to guarantee forward progress.
+                this.pos = this.pos + 1;
+            }
+            this.SkipSpaces();
+            if (this.pos < this.len && (this.data[this.pos] & 255) == 44) {
+                this.pos = this.pos + 1;
+                continue;
+            }
+            if (this.pos < this.len && (this.data[this.pos] & 255) == 125) {
+                this.pos = this.pos + 1;
+                break;
+            }
+        }
+        this.depth = this.depth - 1;
+        return tuple;
+    }
+
+    private MiValue ParseList() {
+        MiValue list = MiValue.List();
+        if (this.depth >= MiParser.MaxDepth) {
+            this.SkipBalanced(91, 93);
+            return list;
+        }
+        this.depth = this.depth + 1;
+        this.pos = this.pos + 1; // skip '['
+        this.SkipSpaces();
+        if (this.pos < this.len && (this.data[this.pos] & 255) == 93) { // ']'
+            this.pos = this.pos + 1;
+            this.depth = this.depth - 1;
+            return list;
+        }
+        while (this.pos < this.len) {
+            this.SkipSpaces();
+            if (this.pos >= this.len) { break; }
+            int b = this.data[this.pos] & 255;
+            if (b == 93) {
+                this.pos = this.pos + 1;
+                break;
+            }
+            // Distinguish value-list item ({...}, [...], "...") from result-list item (name=value).
+            if (b == 34 || b == 123 || b == 91) {
+                MiValue item = this.ParseValue();
+                list.AddListItem("", item);
+            } else {
+                int saved = this.pos;
+                string fieldName = this.ParseIdentifier();
+                this.SkipSpaces();
+                if (fieldName.Length > 0 && this.pos < this.len && (this.data[this.pos] & 255) == 61) {
+                    this.pos = this.pos + 1;
+                    MiValue val = this.ParseValue();
+                    list.AddListItem(fieldName, val);
+                } else {
+                    this.pos = saved;
+                    MiValue item = this.ParseValue();
+                    list.AddListItem("", item);
+                }
+            }
+            this.SkipSpaces();
+            if (this.pos < this.len && (this.data[this.pos] & 255) == 44) {
+                this.pos = this.pos + 1;
+                continue;
+            }
+            if (this.pos < this.len && (this.data[this.pos] & 255) == 93) {
+                this.pos = this.pos + 1;
+                break;
+            }
+            if (this.pos < this.len) {
+                this.pos = this.pos + 1;
+            }
+        }
+        this.depth = this.depth - 1;
+        return list;
+    }
+
+    private void SkipBalanced(int openByte, int closeByte) {
+        if (this.pos >= this.len) { return; }
+        int level = 0;
+        bool inStr = false;
+        while (this.pos < this.len) {
+            int b = this.data[this.pos] & 255;
+            this.pos = this.pos + 1;
+            if (inStr) {
+                if (b == 92 && this.pos < this.len) { this.pos = this.pos + 1; }
+                else if (b == 34) { inStr = false; }
+            } else if (b == 34) {
+                inStr = true;
+            } else if (b == openByte) {
+                level = level + 1;
+            } else if (b == closeByte) {
+                level = level - 1;
+                if (level <= 0) { return; }
+            }
+        }
+    }
+
+    private static byte[] GrowBuf(byte[] buf, int used, int extra) {
+        if (used + extra <= buf.Length) { return buf; }
+        int cap = buf.Length;
+        while (cap < used + extra) {
+            cap = cap * 2;
+        }
+        byte[] grown = new byte[cap];
+        if (used > 0) {
+            Array.Copy(buf, 0, grown, 0, used);
+        }
+        return grown;
+    }
+
+    private static int HexVal(int b) {
+        if (b >= 48 && b <= 57) { return b - 48; }
+        if (b >= 97 && b <= 102) { return b - 97 + 10; }
+        if (b >= 65 && b <= 70) { return b - 65 + 10; }
+        return -1;
+    }
+
+    private int DecodeEscapeByte() {
+        if (this.pos >= this.len) { return 92; }
+        int esc = this.data[this.pos] & 255;
+        this.pos = this.pos + 1;
+        if (esc == 110) { return 10; } // \n
+        if (esc == 114) { return 13; } // \r
+        if (esc == 116) { return 9; }  // \t
+        if (esc == 92) { return 92; }  // \\
+        if (esc == 34) { return 34; }  // \"
+        if (esc == 39) { return 39; }  // \'
+        if (esc == 97) { return 7; }   // \a
+        if (esc == 98) { return 8; }   // \b
+        if (esc == 102) { return 12; } // \f
+        if (esc == 118) { return 11; } // \v
+        if (esc == 120) { // \xNN
+            int val = 0;
+            int count = 0;
+            while (count < 2 && this.pos < this.len) {
+                int h = MiParser.HexVal(this.data[this.pos] & 255);
+                if (h < 0) { break; }
+                val = (val << 4) | h;
+                this.pos = this.pos + 1;
+                count = count + 1;
+            }
+            return count > 0 ? val : 120;
+        }
+        if (esc >= 48 && esc <= 55) { // octal \0..\377
+            int val = esc - 48;
+            int count = 1;
+            while (count < 3 && this.pos < this.len) {
+                int d = this.data[this.pos] & 255;
+                if (d < 48 || d > 55) { break; }
+                val = (val << 3) | (d - 48);
+                this.pos = this.pos + 1;
+                count = count + 1;
+            }
+            return val & 255;
+        }
+        return esc;
+    }
+
+    private string ParseCString() {
+        this.pos = this.pos + 1; // skip opening '"'
+        int start = this.pos;
+
+        // Fast path: no backslash escapes.
+        while (this.pos < this.len) {
+            int b = this.data[this.pos] & 255;
+            if (b == 34) {
+                string plain = this.data.ToStr(start, this.pos - start);
+                this.pos = this.pos + 1;
+                return plain;
+            }
+            if (b == 92) {
+                break;
+            }
+            this.pos = this.pos + 1;
+        }
+        if (this.pos >= this.len) {
+            return this.data.ToStr(start, this.pos - start);
+        }
+
+        // Slow path: decode C escape sequences.
+        int prefixLen = this.pos - start;
+        byte[] outBuf = new byte[prefixLen + 64];
+        int outLen = 0;
+        if (prefixLen > 0) {
+            Array.Copy(this.data, start, outBuf, 0, prefixLen);
+            outLen = prefixLen;
+        }
+        while (this.pos < this.len) {
+            int b = this.data[this.pos] & 255;
+            if (b == 34) {
+                this.pos = this.pos + 1;
+                break;
+            }
+            if (b == 92) {
+                this.pos = this.pos + 1;
+                int decoded = this.DecodeEscapeByte();
+                outBuf = MiParser.GrowBuf(outBuf, outLen, 1);
+                outBuf[outLen] = (byte)decoded;
+                outLen = outLen + 1;
+            } else {
+                outBuf = MiParser.GrowBuf(outBuf, outLen, 1);
+                outBuf[outLen] = (byte)b;
+                outLen = outLen + 1;
+                this.pos = this.pos + 1;
+            }
+        }
+        return outBuf.ToStr(0, outLen);
+    }
+
+    private string UnescapeUntilEnd() {
+        byte[] outBuf = new byte[this.len + 16];
+        int outLen = 0;
+        while (this.pos < this.len) {
+            int b = this.data[this.pos] & 255;
+            if (b == 92) {
+                this.pos = this.pos + 1;
+                int decoded = this.DecodeEscapeByte();
+                outBuf = MiParser.GrowBuf(outBuf, outLen, 1);
+                outBuf[outLen] = (byte)decoded;
+                outLen = outLen + 1;
+            } else {
+                outBuf = MiParser.GrowBuf(outBuf, outLen, 1);
+                outBuf[outLen] = (byte)b;
+                outLen = outLen + 1;
+                this.pos = this.pos + 1;
+            }
+        }
+        return outBuf.ToStr(0, outLen);
+    }
+}

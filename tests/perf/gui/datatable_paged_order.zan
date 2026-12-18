@@ -1,0 +1,207 @@
+using System;
+using System.IO;
+using System.Threading;
+using System.Collections.Generic;
+using Zan.Gui.DataTable;
+using Zan.Gui.DataTable.Office.Paging;
+using Zan.Office.Core;
+using Zan.Xlsx;
+using Zan.Xlsx.Paging;
+
+// 对照组使用同一个磁盘快照，保留 DataTable 原有的内存排序算法。
+class MemoryOrderSource : PagedSheetSource {
+    public MemoryOrderSource(PagedSheet sheet, List<DataColumn> cols) : base(sheet, 0, cols) { }
+    public override List<int> OrderRows(List<int> rows, List<DataColumn> cols, List<int> groups,
+                                        List<SortKey> keys, out List<int> ends) {
+        ends = null;
+        return null;
+    }
+    public override bool UsesGroupRanges() { return false; }
+}
+
+class Program {
+    static int Rank(int i) { return (int)(((long)i * 7919L) % 1000000L); }
+    // 完成一轮降序后切到升序。每次轮询随机跳到旧视图的一行，检查行号、文本与导出门禁。
+    static void Refresh(AsyncPagedSheetSource source, DataTableState st, List<DataColumn> cols, bool grouped) {
+        List<int> previous = st.order;
+        int slots = DataTable.DispCount(st);
+        int polls = 0;
+        double longest = 0.0;
+        double readMax = 0.0;
+        Stopwatch watch = Stopwatch.StartNew();
+        DataTable.SortBy(st, 1, 1);
+        DataTable.Recompute(st, cols, source);
+        double submit = watch.ElapsedMilliseconds();
+        while (source.NeedsPoll()) {
+            if (watch.ElapsedMilliseconds() > 180000.0) { throw new Exception("refresh timeout"); }
+            if (!st.ShowingPreviousView || st.order != previous || DataTable.DispCount(st) != slots
+                || source.CanExport() || source.DataComplete()) { throw new Exception("lost previous view"); }
+            double read = watch.ElapsedMilliseconds();
+            int pos = Program.Rank(polls);
+            int slot = grouped ? pos + (pos / 62500) + 1 : pos;
+            st.scrollRow = slot;
+            int row = DataTable.DispRowOf(st, slot);
+            if (DataTable.DispKind(st, slot) != 0 || row != previous[pos]
+                || !source.CellText(row, 1).StartsWith((1000000 + Program.Rank(row)).ToString())) {
+                throw new Exception("previous view row");
+            }
+            readMax = Math.Max(readMax, watch.ElapsedMilliseconds() - read);
+            Thread.Sleep(5);
+            double start = watch.ElapsedMilliseconds();
+            DataTable.PollSource(st, source);
+            DataTable.EnsureInit(st, cols, source);
+            DataTable.Recompute(st, cols, source);
+            longest = Math.Max(longest, watch.ElapsedMilliseconds() - start);
+            polls++;
+        }
+        double total = watch.ElapsedMilliseconds();
+        if (polls == 0 || !source.CanExport() || st.ShowingPreviousView || st.order.Count != previous.Count
+            || DataTable.PrimarySelected(st) != 999999 || DataTable.DispCount(st) != slots) {
+            throw new Exception("refresh publication " + source.OrderError);
+        }
+        int width = grouped ? 62500 : 1000000;
+        for (int i = 0; i < 1000000; i++) {
+            int opposite = (i / width) * width + width - 1 - (i % width);
+            if (st.order[i] != previous[opposite]) { throw new Exception("refresh order"); }
+        }
+        Console.WriteLine("refreshMs=" + total.ToString() + " submitMs=" + submit.ToString()
+            + " maxPollMs=" + longest.ToString() + " maxReadMs=" + readMax.ToString() + " reads=" + polls.ToString());
+    }
+
+    static int Main(string[] args) {
+        if (args.Length != 2) { return 1; }
+        string mode = args[0];
+        string path = args[1];
+        if (mode == "generate") {
+            if (File.Exists(path)) { return 1; }
+            XlsxWriter writer = new XlsxWriter();
+            if (!writer.SaveRowsFile(new Workbook(), path, null, 1000000, 2, (XlsxRowWriter rows) => {
+                for (int i = 0; i < 1000000; i++) {
+                    rows.BeginRow(0, false, false);
+                    rows.WriteCell(CellValue.Number((double)(i % 16)), 0);
+                    rows.WriteCell(CellValue.Text((1000000 + Program.Rank(i)).ToString() + "-订单-abcdefghijklmnopqrstuvwxyz"), 0);
+                }
+            })) { throw new Exception(writer.error); }
+            return 0;
+        }
+        bool background = mode == "async" || mode == "async-group";
+        bool grouped = mode == "group" || mode == "async-group";
+        if (!background && !grouped && mode != "memory" && mode != "paged") { return 1; }
+        List<DataColumn> cols = new List<DataColumn>();
+        cols.Add(DataColumn.Numeric("Team", 80));
+        cols.Add(DataColumn.Text("Order", 150));
+        PagedSheet sheet = null;
+        AsyncPagedSheetSource loading = null;
+        Stopwatch opening = Stopwatch.StartNew();
+        try {
+            PagedSheetSource source = null;
+            if (background) {
+                loading = AsyncPagedSheetSource.OpenAsync(path, 0, 0, cols);
+                source = loading;
+            } else {
+                sheet = PagedSheet.Open(path, 0);
+                if (mode == "memory") { source = new MemoryOrderSource(sheet, cols); }
+                else { source = new PagedSheetSource(sheet, 0, cols); }
+            }
+            double startMs = opening.ElapsedMilliseconds();
+            DataTableState st = new DataTableState();
+            Stopwatch binding = Stopwatch.StartNew();
+            DataTable.EnsureInit(st, cols, source);
+            double bindMs = binding.ElapsedMilliseconds();
+            double maxOpenPoll = 0.0;
+            double firstPreview = -1.0;
+            int previewRows = 0;
+            int previews = 0;
+            int selectedPrefix = 0;
+            if (background) {
+                DataTable.Recompute(st, cols, source);
+                while (loading.Opening) {
+                    Thread.Sleep(5);
+                    double start = opening.ElapsedMilliseconds();
+                    DataTable.PollSource(st, source);
+                    DataTable.EnsureInit(st, cols, source);
+                    if (loading.Opening) { DataTable.Recompute(st, cols, source); }
+                    if (loading.Opening && st.ShowingPreview) {
+                        int count = DataTable.DispCount(st);
+                        if (count < previewRows || count != source.RowCount() || st.order.Count != 0 || !st.incomplete
+                            || source.PivotSheet() != null || source.CanExport() || source.DataComplete()) { return 11; }
+                        if (count > previewRows) {
+                            int row = DataTable.DispRowOf(st, count - 1);
+                            if (row != count - 1 || source.CellNum(row, 0) != row % 16 || source.CellNum(0, 0) != 0
+                                || source.CellText(row, 1) != (1000000 + Program.Rank(row)).ToString() + "-订单-abcdefghijklmnopqrstuvwxyz") { return 12; }
+                            if (previews == 0) {
+                                firstPreview = opening.ElapsedMilliseconds();
+                                selectedPrefix = count;
+                                DataTable.SelectAllRows(st, source, true);
+                                DataTable.SetSelected(st, source, 0, false);
+                            } else if (DataTable.PrimarySelected(st) != 1 || !DataTable.IsSelected(st, source, selectedPrefix - 1)
+                                || DataTable.IsSelected(st, source, selectedPrefix) || DataTable.IsSelected(st, source, row)) {
+                                throw new Exception("preview selection grew with data");
+                            }
+                            previewRows = count;
+                            previews++;
+                        }
+                    }
+                    double cost = opening.ElapsedMilliseconds() - start;
+                    if (cost > maxOpenPoll) { maxOpenPoll = cost; }
+                    if (opening.ElapsedMilliseconds() > 180000.0) { return 10; }
+                }
+                if (previews < 2) { throw new Exception("expected growing preview"); }
+                if (DataTable.PrimarySelected(st) != 1 || DataTable.IsSelected(st, source, selectedPrefix)) { return 14; }
+                DataTable.SelectAllRows(st, source, false);
+                if (loading.OpenError != "" || loading.OpenLastRow != 1000000) { throw new Exception(loading.OpenError); }
+            }
+            Console.WriteLine("openMs=" + opening.ElapsedMilliseconds().ToString() + " openCallMs=" + startMs.ToString()
+                + " bindMs=" + bindMs.ToString() + " maxOpenPollMs=" + maxOpenPoll.ToString()
+                + " firstPreviewMs=" + firstPreview.ToString() + " previews=" + previews.ToString() + " previewRows=" + previewRows.ToString()
+                + " boolSlots=" + st.selected.Count.ToString());
+            if (grouped) { DataTable.GroupBy(st, 0); }
+            DataTable.SortBy(st, 1, 2);
+            Stopwatch watch = Stopwatch.StartNew();
+            DataTable.Recompute(st, cols, source);
+            double submit = watch.ElapsedMilliseconds();
+            double longest = 0.0;
+            int polls = 0;
+            while (source.NeedsPoll()) {
+                if (!st.ShowingPreview || DataTable.DispCount(st) != 1000000 || st.order.Count != 0
+                    || source.CanExport() || DataTable.DispRowOf(st, 999999) != 999999) { return 13; }
+                Thread.Sleep(5);
+                double start = watch.ElapsedMilliseconds();
+                DataTable.PollSource(st, source);
+                DataTable.EnsureInit(st, cols, source);
+                DataTable.Recompute(st, cols, source);
+                double cost = watch.ElapsedMilliseconds() - start;
+                if (cost > longest) { longest = cost; }
+                polls++;
+                if (watch.ElapsedMilliseconds() > 180000.0) { return 6; }
+            }
+            Console.WriteLine("mode=" + mode + " sortMs=" + watch.ElapsedMilliseconds().ToString()
+                + " submitMs=" + submit.ToString() + " maxPollMs=" + longest.ToString() + " polls=" + polls.ToString());
+            if (background && (polls == 0 || !source.DataComplete() || st.ShowingPreview || source.Previewing())) { return 7; }
+            if (st.order.Count != 1000000 || (grouped && st.groups.Count != 16)) { return 2; }
+            bool all = false;
+            bool any = false;
+            Stopwatch selection = Stopwatch.StartNew();
+            DataTable.ResolveHeaderSelectState(st, source, out all, out any);
+            double emptyMs = selection.ElapsedMilliseconds();
+            if (all || any) { return 8; }
+            DataTable.SetPrimarySelected(st, source, 999999);
+            DataTable.ResolveHeaderSelectState(st, source, out all, out any);
+            if (all || !any || DataTable.PrimarySelected(st) != 999999) { return 9; }
+            double lastMs = selection.ElapsedMilliseconds() - emptyMs;
+            Console.WriteLine("emptyHeaderMs=" + emptyMs.ToString() + " lastSelectionMs=" + lastMs.ToString());
+            for (int i = 0; i < st.order.Count; i++) {
+                int row = st.order[i];
+                if (row < 0 || row >= 1000000) { return 3; }
+                if (!grouped && Program.Rank(row) != 999999 - i) { return 4; }
+                if (grouped && (row % 16 != i / 62500 || (i % 62500 != 0 && Program.Rank(row) >= Program.Rank(st.order[i - 1])))) { return 5; }
+            }
+            if (background) { Program.Refresh(loading, st, cols, grouped); }
+            Console.WriteLine("verified=1000000 groups=" + st.groups.Count.ToString());
+        } finally {
+            if (loading != null) { loading.Dispose(); }
+            if (sheet != null) { sheet.Dispose(); }
+        }
+        return 0;
+    }
+}

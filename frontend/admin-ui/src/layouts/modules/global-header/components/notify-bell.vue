@@ -1,0 +1,250 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { useRouter } from 'vue-router';
+import { NBadge, NButton, NEmpty, NPopover, NScrollbar, NSpin, NTag } from 'naive-ui';
+import { useAuthStore } from '@/store/modules/auth';
+import { useShellStore } from '@/store/modules/shell';
+import { getAuthorization } from '@/service/request/shared';
+import { request } from '@/service/request';
+
+defineOptions({
+  name: 'NotifyBell'
+});
+
+interface NotifyItem {
+  id: number;
+  kind: string;
+  content: string;
+  link: string;
+  createdAt: string;
+}
+
+const router = useRouter();
+const authStore = useAuthStore();
+const shellStore = useShellStore();
+
+const visible = ref(false);
+const loading = ref(false);
+const marking = ref(false);
+const unreadCount = ref(0);
+const items = ref<NotifyItem[]>([]);
+let eventSource: EventSource | null = null;
+let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+const cfg = computed(() => shellStore.notifyConfig);
+
+function kindLabel(kind: string): string {
+  if (kind === 'assign') return '派工';
+  if (kind === 'mention') return '提及';
+  if (kind === 'done') return '流程';
+  if (kind === 'alert') return '告警';
+  if (kind === 'message') return '私信';
+  return '通知';
+}
+
+function closeStream() {
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+}
+
+function stopPoll() {
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+async function fetchUnread(silent = true) {
+  const unreadUrl = cfg.value?.unreadUrl;
+  if (!unreadUrl || !authStore.isLogin) return;
+  if (!silent) loading.value = true;
+  try {
+    const headers: Record<string, string> = {};
+    const auth = getAuthorization();
+    if (auth) headers.Authorization = auth;
+    const res = await fetch(unreadUrl, {
+      method: 'GET',
+      headers,
+      credentials: 'same-origin'
+    });
+    if (!res.ok) return;
+    const raw = await res.json();
+    const body = raw && typeof raw === 'object' && 'data' in raw && raw.data && typeof raw.data === 'object' ? raw.data : raw;
+    unreadCount.value = Math.max(0, Number(body?.count ?? 0) || 0);
+    const list = Array.isArray(body?.items) ? body.items : [];
+    items.value = list.map((it: any, idx: number) => ({
+      id: Number(it?.id ?? idx + 1) || 0,
+      kind: String(it?.kind || ''),
+      content: String(it?.content || '').trim(),
+      link: String(it?.link || '').trim(),
+      createdAt: String(it?.createdAt || '').trim()
+    }));
+  } catch {
+    // ignore background polling errors
+  } finally {
+    if (!silent) loading.value = false;
+  }
+}
+
+function connectStream() {
+  closeStream();
+  const streamUrl = cfg.value?.streamUrl;
+  if (!streamUrl || !authStore.isLogin || typeof EventSource === 'undefined') return;
+  try {
+    const es = new EventSource(streamUrl, { withCredentials: true });
+    es.addEventListener('unread', (ev: MessageEvent) => {
+      try {
+        const parsed = JSON.parse(String(ev.data || '{}'));
+        const nextCount = Number(parsed?.count);
+        if (Number.isFinite(nextCount)) {
+          unreadCount.value = Math.max(0, nextCount);
+          if (visible.value) fetchUnread(true);
+        }
+      } catch {
+        // ignore malformed event payload
+      }
+    });
+    es.onerror = () => {
+      closeStream();
+    };
+    eventSource = es;
+  } catch {
+    // fallback to polling only
+  }
+}
+
+async function markRead(id = 0) {
+  const readUrl = cfg.value?.readUrl;
+  if (!readUrl || marking.value) return;
+  marking.value = true;
+  try {
+    await request({
+      url: readUrl,
+      method: 'post',
+      data: id > 0 ? { id } : {}
+    });
+    await fetchUnread(true);
+  } finally {
+    marking.value = false;
+  }
+}
+
+async function handleItemClick(item: NotifyItem) {
+  visible.value = false;
+  if (item.id > 0 && cfg.value?.readUrl) {
+    markRead(item.id).catch(() => {});
+  }
+  const target = item.link || cfg.value?.pagePath || '';
+  if (!target) return;
+  if (target.startsWith('/')) {
+    router.push(target);
+  } else if (target.startsWith('http://') || target.startsWith('https://')) {
+    window.open(target, '_blank', 'noopener,noreferrer');
+  }
+}
+
+function openNotifyCenter() {
+  visible.value = false;
+  if (cfg.value?.pagePath) {
+    router.push(cfg.value.pagePath);
+  }
+}
+
+watch(visible, show => {
+  if (show) fetchUnread(false);
+});
+
+watch(
+  () => cfg.value?.unreadUrl,
+  url => {
+    closeStream();
+    stopPoll();
+    if (url && authStore.isLogin) {
+      fetchUnread(true);
+      connectStream();
+      pollTimer = setInterval(() => fetchUnread(true), 60000);
+    } else {
+      unreadCount.value = 0;
+      items.value = [];
+    }
+  },
+  { immediate: true }
+);
+
+onMounted(() => {
+  if (cfg.value?.unreadUrl && authStore.isLogin) {
+    fetchUnread(true);
+  }
+});
+
+onBeforeUnmount(() => {
+  closeStream();
+  stopPoll();
+});
+</script>
+
+<template>
+  <NPopover
+    v-if="cfg?.unreadUrl && authStore.isLogin"
+    v-model:show="visible"
+    trigger="click"
+    placement="bottom-end"
+    :width="360"
+    raw
+  >
+    <template #trigger>
+      <div class="relative">
+        <ButtonIcon id="shell-notify-bell-btn" tooltip-content="消息通知">
+          <SvgIcon icon="mdi:bell-outline" class="text-icon-large" />
+        </ButtonIcon>
+        <NBadge
+          v-if="unreadCount > 0"
+          :value="unreadCount"
+          :max="99"
+          class="pointer-events-none absolute -right-1 -top-1"
+        />
+      </div>
+    </template>
+    <div class="rounded-8px bg-[var(--n-color)] p-12px shadow-lg border border-black/8 dark:border-white/10">
+      <div class="mb-10px flex items-center justify-between">
+        <span class="text-14px font-semibold">未读通知 ({{ unreadCount }})</span>
+        <div class="flex items-center gap-6px">
+          <NButton
+            v-if="unreadCount > 0 && cfg?.readUrl"
+            size="tiny"
+            quaternary
+            type="primary"
+            :loading="marking"
+            @click="markRead(0)"
+          >
+            全部已读
+          </NButton>
+          <NButton v-if="cfg?.pagePath" size="tiny" quaternary @click="openNotifyCenter">
+            全部消息
+          </NButton>
+        </div>
+      </div>
+      <NSpin :show="loading">
+        <NEmpty v-if="items.length === 0" size="small" description="暂无未读通知" class="py-20px" />
+        <NScrollbar v-else style="max-height: 300px">
+          <div class="flex flex-col gap-6px">
+            <div
+              v-for="item in items"
+              :key="`${item.id}-${item.content}`"
+              class="cursor-pointer rounded-6px px-10px py-8px transition-colors hover:bg-black/5 dark:hover:bg-white/8"
+              @click="handleItemClick(item)"
+            >
+              <div class="flex items-center justify-between gap-8px">
+                <NTag size="tiny" :bordered="false" type="info">{{ kindLabel(item.kind) }}</NTag>
+                <span v-if="item.createdAt" class="text-11px opacity-55">{{ item.createdAt }}</span>
+              </div>
+              <div class="mt-4px text-13px leading-snug break-all">{{ item.content }}</div>
+            </div>
+          </div>
+        </NScrollbar>
+      </NSpin>
+    </div>
+  </NPopover>
+</template>

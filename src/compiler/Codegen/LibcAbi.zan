@@ -1,0 +1,177 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Llvm;
+
+namespace Zan.Compiler.Codegen;
+
+// C-library ABI on 32-bit (ILP32) targets such as wasm32.
+//
+// Zan code declares libc entry points with 64-bit integers where C has size_t / ssize_t
+// (`[DllImport("crt", EntryPoint = "malloc")] static extern nint CMalloc(ulong n)`), and the
+// compiler's own helpers do the same. On a 64-bit target the two agree; on wasm32 size_t is
+// 32 bits and a call through the 64-bit view becomes a signature mismatch that wasm-ld links to
+// a trapping stub. The compiler knows the C prototypes of these functions (like LLVM's
+// TargetLibraryInfo): it declares the libc symbol with its real prototype and gives every
+// differing view an internal thunk that truncates size_t arguments and widens the result
+// (zero-extends size_t, sign-extends ssize_t). 64-bit targets never take this path.
+public class LibcAbi {
+    private LlvmContext ctx;
+    private LlvmModule mod;
+    private LlvmBuilder thunkBuilder;
+    private bool active;
+    private Dictionary<string, string> protos;
+    private Dictionary<string, nint> thunks;
+    private int thunkSeq;
+
+    public LibcAbi(LlvmContext ctx, LlvmModule mod, int pointerSizeBytes) {
+        this.ctx = ctx;
+        this.mod = mod;
+        this.thunkBuilder = null;
+        this.active = pointerSizeBytes == 4;
+        this.protos = new Dictionary<string, string>();
+        this.thunks = new Dictionary<string, nint>();
+        this.thunkSeq = 0;
+        if (this.active) {
+            this.FillProtos();
+        }
+    }
+
+    public void Dispose() {
+        if (this.thunkBuilder != null) {
+            this.thunkBuilder.Dispose();
+            this.thunkBuilder = null;
+        }
+    }
+
+    // Prototype codes: first char = return, rest = parameters. 'z' size_t / unsigned long,
+    // 's' ssize_t / long,
+    // '-' any other C type (kept as the caller declared it); a trailing '*' marks a variadic C
+    // function that Zan declares with its fixed parameters only (wasm passes the variadic
+    // part as an extra buffer pointer, so the two signatures differ there too).
+    private void FillProtos() {
+        this.protos["malloc"] = "-z";
+        this.protos["calloc"] = "-zz";
+        this.protos["realloc"] = "--z";
+        this.protos["aligned_alloc"] = "-zz";
+        this.protos["posix_memalign"] = "--zz";
+        this.protos["memcpy"] = "---z";
+        this.protos["memmove"] = "---z";
+        this.protos["memset"] = "---z";
+        this.protos["memcmp"] = "---z";
+        this.protos["memchr"] = "---z";
+        this.protos["strlen"] = "z-";
+        this.protos["strnlen"] = "z-z";
+        this.protos["strncmp"] = "---z";
+        this.protos["strncpy"] = "---z";
+        this.protos["read"] = "s--z";
+        this.protos["write"] = "s--z";
+        this.protos["pread"] = "s--z-";
+        this.protos["pwrite"] = "s--z-";
+        this.protos["readlink"] = "s--z";
+        this.protos["getcwd"] = "--z";
+        this.protos["getentropy"] = "--z";
+        this.protos["qsort"] = "--zz-";
+        this.protos["fread"] = "z-zz-";
+        this.protos["fwrite"] = "z-zz-";
+        this.protos["strftime"] = "z-z--";
+        this.protos["arc4random_buf"] = "--z";
+        this.protos["setvbuf"] = "----z";
+        this.protos["mmap"] = "--z---";
+        this.protos["munmap"] = "--z";
+        // C `long` is 32-bit on ILP32 too ('s': narrowed like ssize_t, sign-extended back).
+        this.protos["sysconf"] = "s-";
+        this.protos["ftell"] = "s-";
+        this.protos["fseek"] = "--s-";
+        this.protos["strtol"] = "s---";
+        this.protos["strtoul"] = "z---";
+        this.protos["atol"] = "s-";
+        this.protos["labs"] = "ss";
+        this.protos["snprintf"] = "--z-*";
+        this.protos["sprintf"] = "---*";
+        this.protos["printf"] = "--*";
+        this.protos["fprintf"] = "---*";
+        this.protos["dprintf"] = "---*";
+        this.protos["open"] = "---*";
+        this.protos["openat"] = "----*";
+        this.protos["fcntl"] = "---*";
+        this.protos["ioctl"] = "---*";
+    }
+
+    /// <summary>
+    /// Returns the callee for libc function `name` called through the view type
+    /// `retTy(paramTys)`: the libc declaration itself when the view already matches the C
+    /// prototype (always on 64-bit targets), else an internal thunk with the view type.
+    /// Returns 0 when `name` is not a known size_t libc function (the caller declares it).
+    /// </summary>
+    public nint Resolve(string name, nint retTy, nint[] paramTys, bool isVariadic) {
+        if (!this.active || isVariadic || name == null || !this.protos.ContainsKey(name)) { return 0; }
+        string proto = this.protos[name];
+        bool cVariadic = proto[proto.Length - 1] == '*';
+        int fixedCount = cVariadic ? proto.Length - 2 : proto.Length - 1;
+        // A variadic C function declared with extra fixed parameters passes them through the
+        // variadic part (e.g. open(path, flags, mode)).
+        if (paramTys.Length < fixedCount || (!cVariadic && paramTys.Length != fixedCount)) { return 0; }
+
+        nint i32Ty = this.ctx.Int32Type();
+        nint cRet = this.CType(proto[0], retTy);
+        nint[] cParams = new nint[fixedCount];
+        bool same = cRet == retTy && !cVariadic;
+        for (int i = 0; i < fixedCount; i = i + 1) {
+            cParams[i] = this.CType(proto[i + 1], paramTys[i]);
+            if (cParams[i] != paramTys[i]) { same = false; }
+        }
+        nint cFnTy = this.ctx.FunctionType(cRet, cParams, cVariadic);
+        nint cFn = this.mod.GetNamedFunction(name);
+        if (cFn == 0) {
+            cFn = this.mod.AddFunction(name, cFnTy);
+            this.mod.SetLinkage(cFn, LlvmLinkage.External);
+        }
+        if (same) { return cFn; }
+
+        nint viewTy = this.ctx.FunctionType(retTy, paramTys, false);
+        string key = name + "#" + Convert.ToString((long)viewTy);
+        if (this.thunks.ContainsKey(key)) { return this.thunks[key]; }
+
+        nint thunk = this.mod.AddFunction("zan.libc." + name + "." + Convert.ToString(this.thunkSeq), viewTy);
+        this.thunkSeq = this.thunkSeq + 1;
+        this.mod.SetLinkage(thunk, LlvmLinkage.Internal);
+        this.mod.AddFunctionAttr(thunk, "alwaysinline");
+        this.thunks[key] = thunk;
+
+        if (this.thunkBuilder == null) { this.thunkBuilder = LlvmBuilder.Create(this.ctx); }
+        LlvmBuilder b = this.thunkBuilder;
+        b.PositionAtEnd(this.mod.AppendBasicBlock(thunk, "entry"));
+        nint[] args = new nint[paramTys.Length];
+        for (int i = 0; i < paramTys.Length; i = i + 1) {
+            nint p = this.mod.GetParam(thunk, (uint)i);
+            nint want = i < fixedCount ? cParams[i] : paramTys[i];
+            args[i] = want == paramTys[i] ? p : this.Narrow(b, p, paramTys[i], want);
+        }
+        nint r = b.BuildCall2(cFnTy, cFn, args, cRet == this.ctx.VoidType() ? "" : "c");
+        if (retTy == this.ctx.VoidType()) {
+            b.BuildRetVoid();
+        } else if (cRet == retTy) {
+            b.BuildRet(r);
+        } else if (retTy == this.ctx.PtrType()) {
+            b.BuildRet(b.BuildIntToPtr(r, retTy, "p"));
+        } else if (proto[0] == 's') {
+            b.BuildRet(b.BuildSExt(r, retTy, "w"));
+        } else {
+            b.BuildRet(b.BuildZExt(r, retTy, "w"));
+        }
+        return thunk;
+    }
+
+    // C type of one prototype position: size_t/ssize_t are the 32-bit target int; other
+    // positions keep the declared type.
+    private nint CType(char code, nint declared) {
+        if (code == 'z' || code == 's') { return this.ctx.Int32Type(); }
+        return declared;
+    }
+
+    private nint Narrow(LlvmBuilder b, nint v, nint fromTy, nint toTy) {
+        if (fromTy == this.ctx.Int64Type()) { return b.BuildTrunc(v, toTy, "n"); }
+        if (fromTy == this.ctx.PtrType()) { return b.BuildPtrToInt(v, toTy, "n"); }
+        return b.BuildZExt(v, toTy, "n");
+    }
+}

@@ -1,0 +1,312 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+using Zan.Modeling.Industrial;
+using Zan.Modeling.Inspection;
+
+namespace Tests.ModelingIndustrial;
+
+class Program {
+    private const float Epsilon = 0.0001f;
+
+    static void Require(bool valid, string message) {
+        if (!valid) { throw new Exception(message); }
+    }
+
+    static void Near(float actual, float expected, string label) {
+        Require(Math.Abs(actual - expected) < Program.Epsilon,
+            label + ": expected " + expected.ToString() + ", got " + actual.ToString());
+    }
+
+    static MeshReport Inspect(IndustrialAssembly a, string label, int budget) {
+        MeshReport report = MeshInspector.Check(a.Meshes());
+        Require(report.Valid(), label + ": " + report.Error);
+        Require(report.NonUnitNormals == 0 && report.ReversedFaces == 0, label + " normals and winding");
+        Require(report.Triangles <= budget, label + " triangle budget");
+        return report;
+    }
+
+    static void Bounds(MeshReport report, float x0, float y0, float z0, float x1, float y1, float z1) {
+        Near(report.Min[0], x0, "min x"); Near(report.Max[0], x1, "max x");
+        Near(report.Min[1], y0, "min y"); Near(report.Max[1], y1, "max y");
+        Near(report.Min[2], z0, "min z"); Near(report.Max[2], z1, "max z");
+    }
+
+    // Continuous curtain strips cross the center line. Guide-only triangles are outside the opening.
+    static void CheckOpening(List<Mesh3D> meshes, float x, float baseY, float width, float headY, float clearY) {
+        float left = x - width * 0.5f;
+        float right = x + width * 0.5f;
+        float firstAcross = headY;
+        foreach (Mesh3D mesh in meshes) {
+            float[] vertices = mesh.VertexArray();
+            ushort[] indices = mesh.IndexArray();
+            int step = mesh.StrideFloats();
+            for (int i = 0; i < indices.Length; i = i + 3) {
+                int p = (int)indices[i] * step;
+                int q = (int)indices[i + 1] * step;
+                int r = (int)indices[i + 2] * step;
+                float x0 = (float)Math.Min(vertices[p], Math.Min(vertices[q], vertices[r]));
+                float x1 = (float)Math.Max(vertices[p], Math.Max(vertices[q], vertices[r]));
+                if (x1 <= left + Program.Epsilon || x0 >= right - Program.Epsilon) { continue; }
+                float y0 = (float)Math.Min(vertices[p + 1], Math.Min(vertices[q + 1], vertices[r + 1]));
+                Require(y0 >= clearY - Program.Epsilon && y0 >= baseY - Program.Epsilon, "shutter blocks the clear opening");
+                if (x0 < x - Program.Epsilon && x1 > x + Program.Epsilon && y0 < firstAcross) { firstAcross = y0; }
+            }
+        }
+        Near(firstAcross, clearY, "curtain lower edge");
+    }
+
+    static void CheckShutter(float open, float clear) {
+        IndustrialAssembly a = new IndustrialAssembly();
+        IndustrialKit.Shutter(a, 2, 1, 3, 3, 2.8f, open);
+        MeshReport report = Inspect(a, "shutter", 1500);
+        Bounds(report, 0.4f, 1, 2.978f, 3.6f, 4.16f, 3.30f);
+        CheckOpening(a.Meshes(), 2, 1, 3, 3.8f, 1 + clear * 2.8f);
+    }
+
+    static void CheckPanel() {
+        IndustrialAssembly a = new IndustrialAssembly();
+        IndustrialKit.Panel(a, -2, 1, 4, 1.2f, 2.4f);
+        MeshReport report = Inspect(a, "panel", 300);
+        Bounds(report, -2.6f, 1, 3.960f, -1.4f, 3.4f, 4);
+        int ramps = 0;
+        int valleys = 0;
+        int crests = 0;
+        foreach (Mesh3D mesh in a.Meshes()) {
+            int step = mesh.StrideFloats();
+            float[] vertices = mesh.VertexArray();
+            for (int i = 0; i < vertices.Length; i = i + step) {
+                float normalX = vertices[i + 3];
+                if (vertices[i + 5] <= 0.0f) { continue; }
+                if (Math.Abs(normalX) > 0.1f) { ramps = ramps + 1; }
+                else if (Math.Abs(vertices[i + 2] - 4.0f) < Program.Epsilon) { crests = crests + 1; }
+                else if (Math.Abs(vertices[i + 2] - 3.962f) < Program.Epsilon) { valleys = valleys + 1; }
+            }
+        }
+        Require(ramps >= 32 && crests >= 16 && valleys >= 16, "panel has repeated folded faces and flat peaks and valleys");
+    }
+
+    static void CheckBrickUv() {
+        IndustrialAssembly wall = new IndustrialAssembly();
+        const float tileWidth = 1.45f;
+        const float tileHeight = 1.30f;
+        for (int i = 0; i < 2; i = i + 1) {
+            wall.Box(Finish.Brick, (2.5f + (float)i) * tileWidth, 2.5f * tileHeight, 4,
+                tileWidth, tileHeight, 0.2f, -1);
+        }
+        List<Mesh3D> meshes = wall.Meshes();
+        Require(meshes.Count == 1 && wall.MaterialAt(0) == Finish.Brick, "brick boxes share one material batch");
+        Mesh3D mesh = meshes[0];
+        float[] vertices = mesh.VertexArray();
+        int step = mesh.StrideFloats();
+        int front = 0;
+        int seam = 0;
+        for (int i = 0; i < vertices.Length; i = i + step) {
+            if (vertices[i + 5] < 0.99f) { continue; }
+            float x = vertices[i];
+            float y = vertices[i + 1];
+            Near(vertices[i + 6], x / tileWidth, "brick horizontal UV repeat");
+            Near(vertices[i + 7], -y / tileHeight, "brick vertical UV repeat");
+            if (Math.Abs(x - 3.0f * tileWidth) < Program.Epsilon) { seam = seam + 1; }
+            front = front + 1;
+        }
+        Require(front == 8 && seam == 4, "brick UV includes both front faces and their common seam");
+    }
+
+    static void CheckAssemblyBatches() {
+        IndustrialAssembly a = new IndustrialAssembly();
+        a.Box(Finish.Steel, 4, 0, 0, 1, 1, 1, -1);
+        Vector2[] cone = new Vector2[] { new Vector2(1, 0), new Vector2(0, 2) };
+        // A 24-vertex box and this cone together reach the limit exactly.
+        Mesh3D fill = Shapes.Revolve(cone, 32754);
+        Require(fill.VertexCount() == 65535 - 24, "batch fixture reaches the exact limit after append");
+        int fullIndices = 36 + fill.IndexCount();
+        a.Place(Finish.Steel, fill, 0, 0, 0, -1);
+        a.Box(Finish.Brick, 10, 0, 0, 1, 1, 1, -1);
+        a.Box(Finish.Steel, 20, 0, 0, 1, 1, 1, -1);
+        a.Box(Finish.Brick, 12, 0, 0, 1, 1, 1, -1);
+        a.Box(Finish.Steel, 22, 0, 0, 1, 1, 1, -1);
+
+        List<Mesh3D> batches = a.Meshes();
+        Require(batches.Count == 3, "steel overflow creates one additional batch");
+        Require(a.MaterialAt(0) == Finish.Steel && a.MaterialAt(1) == Finish.Brick && a.MaterialAt(2) == Finish.Steel,
+            "material slots follow batch order through rollover");
+        Require(batches[0].VertexCount() == 65535 && batches[0].IndexCount() == fullIndices, "full batch stays intact");
+        int highest = 0;
+        foreach (ushort index in batches[0].IndexArray()) {
+            if ((int)index > highest) { highest = (int)index; }
+        }
+        Require(highest == 65534, "full batch retains its highest vertex index");
+        Require(batches[1].VertexCount() == 48 && batches[1].IndexCount() == 72, "brick stays in its existing batch");
+        Require(batches[2].VertexCount() == 48 && batches[2].IndexCount() == 72, "later steel pieces share the overflow batch");
+        ushort[] overflow = batches[2].IndexArray();
+        for (int i = 0; i < overflow.Length; i = i + 1) {
+            int offset = i < 36 ? 0 : 24;
+            Require((int)overflow[i] >= offset && (int)overflow[i] < offset + 24, "overflow indices address their own box");
+        }
+        int triangles = fullIndices / 3 + 48;
+        MeshReport report = Inspect(a, "material batches", triangles);
+        Require(report.Vertices == 65535 + 96 && report.Triangles == triangles,
+            "rollover preserves the complete mesh");
+    }
+
+    static void CheckPipeUv() {
+        IndustrialAssembly a = new IndustrialAssembly();
+        Vector3[] path = new Vector3[] { new Vector3(2, 3, 4), new Vector3(5, 3, 4), new Vector3(5, 7, 4) };
+        const float radius = 0.2f;
+        const int segments = 8;
+        a.Pipe(Finish.Painted, path, radius, -1, segments);
+        Inspect(a, "pipe", 48);
+        List<Mesh3D> meshes = a.Meshes();
+        Require(meshes.Count == 1 && a.MaterialAt(0) == Finish.Painted, "pipe material slot");
+        Mesh3D mesh = meshes[0];
+        float[] vertices = mesh.VertexArray();
+        int step = mesh.StrideFloats();
+        float uTile = Finish.Meters(Finish.Painted);
+        float vTile = Finish.MetersV(Finish.Painted);
+        float circumference = (float)(2.0 * Math.PI * radius);
+        float[] stations = new float[] { 0, 3, 3, 7 };
+        int ringSize = segments + 1;
+        // The capped sweep starts with a disk, followed by two side rings per segment.
+        Require(mesh.VertexCount() == (stations.Length + 2) * ringSize, "pipe side rings and caps");
+        for (int ring = 0; ring < stations.Length; ring = ring + 1) {
+            int start = (ring + 1) * ringSize * step;
+            int end = start + segments * step;
+            for (int axis = 0; axis < 3; axis = axis + 1) {
+                Near(vertices[end + axis], vertices[start + axis], "pipe seam closes in space");
+            }
+            for (int j = 0; j <= segments; j = j + 1) {
+                int i = start + j * step;
+                Near(vertices[i + 6] * uTile, circumference * (float)j / (float)segments, "pipe side circumference");
+                Near(vertices[i + 7] * vTile, stations[ring], "pipe side cumulative path length");
+            }
+        }
+    }
+
+    static Mesh3D UvTriangle(float u, float v) {
+        Mesh3D mesh = new Mesh3D();
+        mesh.Vertex(0, 0, 0, 0, 0, 1, 0, 0);
+        mesh.Vertex(1, 0, 0, 0, 0, 1, 1, 0);
+        mesh.Vertex(0, 1, 0, 0, 0, 1, u, v);
+        mesh.Triangle(0, 1, 2);
+        return mesh;
+    }
+
+    static void CheckPlaceUv(float infinity, float nan) {
+        IndustrialAssembly a = new IndustrialAssembly();
+        Mesh3D mesh = new Mesh3D();
+        mesh.VertexC(0, 0, 0, 0, 0, 1, -0.25f, 1.5f, 0.25f, 0.5f, 0.75f, 0.125f);
+        mesh.VertexC(1, 0, 0, 0, 0, 1, 0.5f, 1.5f, 0.5f, 0.75f, 0.25f, 0.5f);
+        mesh.VertexC(0, 1, 0, 0, 0, 1, -0.25f, 2.25f, 0.75f, 0.25f, 0.5f, 0.875f);
+        mesh.Triangle(0, 1, 2);
+        a.Box(Finish.Brick, 0, 0, 0, 1, 1, 1, -1);
+        a.PlaceUv(Finish.Brick, mesh, 2, 3, 4, 0x40804020);
+
+        List<Mesh3D> batches = a.Meshes();
+        Require(batches.Count == 1 && a.MaterialAt(0) == Finish.Brick, "authored UV mesh shares its material batch");
+        Mesh3D batch = batches[0];
+        Require(batch.VertexCount() == 27 && batch.IndexCount() == 39, "authored UV mesh appends one triangle");
+        float[] vertices = batch.VertexArray();
+        float[] source = mesh.VertexArray();
+        ushort[] indices = batch.IndexArray();
+        for (int i = 0; i < 3; i = i + 1) {
+            int src = i * mesh.StrideFloats();
+            int dst = (24 + i) * batch.StrideFloats();
+            Require(vertices[dst] == source[src] + 2 && vertices[dst + 1] == source[src + 1] + 3 && vertices[dst + 2] == source[src + 2] + 4,
+                "authored UV mesh uses the requested translation");
+            Require(vertices[dst + 6] == source[src + 6] && vertices[dst + 7] == source[src + 7], "authored UVs survive placement");
+            Near(vertices[dst + 8], source[src + 8] * (128.0f / 255.0f), "authored red is tinted");
+            Near(vertices[dst + 9], source[src + 9] * (64.0f / 255.0f), "authored green is tinted");
+            Near(vertices[dst + 10], source[src + 10] * (32.0f / 255.0f), "authored blue is tinted");
+            Require(vertices[dst + 11] == source[src + 11], "authored alpha survives placement");
+            Require((int)indices[36 + i] == 24 + i, "authored UV mesh indices are offset within the batch");
+        }
+
+        Mesh3D badU = UvTriangle(nan, 0);
+        Mesh3D badV = UvTriangle(0, infinity);
+        Reject(() => { a.PlaceUv(Finish.Brick, badU, 0, 0, 0, -1); });
+        Reject(() => { a.PlaceUv(Finish.Steel, badV, 0, 0, 0, -1); });
+        Require(a.Meshes().Count == 1 && batch.VertexCount() == 27 && batch.IndexCount() == 39,
+            "non-finite UVs leave the existing batch intact and create no new batch");
+    }
+
+    static void Reject(Action call) {
+        try {
+            call();
+        } catch (ArgumentException error) {
+            return;
+        }
+        throw new Exception("Expected ArgumentException for invalid industrial component arguments");
+    }
+
+    static void Main() {
+        IndustrialAssembly beam = new IndustrialAssembly();
+        IndustrialKit.Beam(beam, -1, 2, 3, 4.5f);
+        MeshReport column = Inspect(beam, "beam", 500);
+        Bounds(column, -1.13f, 2, 2.74f, -0.87f, 6.5f, 3);
+        Require(column.Triangles >= 300, "column includes anchor hardware");
+
+        IndustrialAssembly window = new IndustrialAssembly();
+        IndustrialKit.Window(window, 2, 0.9f, -3, 2.4f, 1.6f, 4, 3);
+        Bounds(Inspect(window, "window", 1100), 0.755f, 0.9f, -3.10f, 3.245f, 2.5f, -2.925f);
+        IndustrialAssembly smallWindow = new IndustrialAssembly();
+        IndustrialKit.Window(smallWindow, 0, 0, 0, 0.13f, 0.13f, 1, 1);
+        Bounds(Inspect(smallWindow, "minimum window", 200), -0.11f, 0, -0.1f, 0.11f, 0.13f, 0.075f);
+        Console.WriteLine("PASS column and window geometry");
+
+        CheckShutter(-1, 0);
+        CheckShutter(0, 0);
+        CheckShutter(0.43f, 0.43f);
+        CheckShutter(0.997f, 0.997f);
+        CheckShutter(1, 1);
+        CheckShutter(2, 1);
+        Console.WriteLine("PASS shutter envelope and clear opening");
+
+        IndustrialAssembly rack = new IndustrialAssembly();
+        IndustrialKit.Rack(rack, 7, -1, 2, 2.6f, 2.8f, 0.95f, 5);
+        Bounds(Inspect(rack, "rack", 1080), 5.7f, -1, 1.525f, 8.3f, 1.8f, 2.475f);
+        IndustrialAssembly single = new IndustrialAssembly();
+        IndustrialKit.Rack(single, 0, 0, 0, 0.6f, 0.5f, 0.35f, 1);
+        Bounds(Inspect(single, "minimum rack", 500), -0.3f, 0, -0.175f, 0.3f, 0.5f, 0.175f);
+        IndustrialAssembly tight = new IndustrialAssembly();
+        IndustrialKit.Rack(tight, 0, 0, 0, 0.6f, 0.52f, 0.35f, 2);
+        Bounds(Inspect(tight, "minimum two-level rack", 600), -0.3f, 0, -0.175f, 0.3f, 0.52f, 0.175f);
+        IndustrialAssembly tall = new IndustrialAssembly();
+        IndustrialKit.Rack(tall, 0, 0, 0, 12, 12, 4, 16);
+        MeshReport rackMax = Inspect(tall, "maximum rack", 12000);
+        Bounds(rackMax, -6, 0, -2, 6, 12, 2);
+        Require(rackMax.Triangles > 8000, "maximum rack keeps the intermediate frames and braces");
+        CheckPanel();
+        IndustrialAssembly wide = new IndustrialAssembly();
+        IndustrialKit.Panel(wide, 4096, -4096, 4096, 100, 30);
+        Bounds(Inspect(wide, "maximum panel", 17000), 4046, -4096, 4095.96f, 4146, -4066, 4096);
+        Console.WriteLine("PASS braced rack and folded sheet geometry");
+
+        IndustrialAssembly invalid = new IndustrialAssembly();
+        float huge = 3.0e38f;
+        float infinity = huge * 2.0f;
+        float nan = infinity - infinity;
+        Reject(() => { IndustrialKit.Beam(invalid, 0, 0, 0, 0); });
+        Reject(() => { IndustrialKit.Beam(invalid, 0, infinity, 0, 3); });
+        Reject(() => { IndustrialKit.Window(invalid, 0, 0, 0, 1, 1, 0, 2); });
+        Reject(() => { IndustrialKit.Window(invalid, 0, 0, 0, 1, 1, 8, 8); });
+        Reject(() => { IndustrialKit.Shutter(invalid, 0, 0, 0, 2, 2, nan); });
+        Reject(() => { IndustrialKit.Shutter(invalid, 0, 0, 0, 2, 9, 0); });
+        Reject(() => { IndustrialKit.Rack(invalid, 0, 0, 0, 1, 1, -1, 1); });
+        Reject(() => { IndustrialKit.Rack(invalid, 0, 0, 0, 1, 1, 1, 6); });
+        Reject(() => { IndustrialKit.Panel(invalid, 0, 0, 0, infinity, 1); });
+        Reject(() => { IndustrialKit.Panel(invalid, 4097, 0, 0, 1, 1); });
+        Require(invalid.Meshes().Count == 0, "invalid inputs must leave the assembly empty");
+        Console.WriteLine("PASS invalid arguments leave assembly unchanged");
+
+        CheckBrickUv();
+        Console.WriteLine("PASS brick UV repeats every 1.45 by 1.30 meters");
+        CheckAssemblyBatches();
+        Console.WriteLine("PASS 65535-vertex batch rollover and material slots");
+        CheckPlaceUv(infinity, nan);
+        CheckPipeUv();
+        Console.WriteLine("PASS pipe side UV follows path length and circumference");
+    }
+}

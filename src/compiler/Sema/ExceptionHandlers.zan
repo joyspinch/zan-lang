@@ -1,0 +1,109 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Sema;
+
+// Shared by call-graph diagnostics and MIR lowering. The caller intersects
+// Escaping with its own set of possible failures before propagating it.
+internal class ExceptionHandlers {
+    public const int Format = 1;
+    public const int Overflow = 2;
+    public const int ParseFailures = 3;
+    public const int ThrownString = 4;
+    public const int FirstObject = 8;
+    // The six object bits end at 256. Keep arithmetic-only failures outside
+    // the packed call-graph fields (bit 512 is reserved for reachability).
+    public const int DivideByZero = 1024;
+    private const int All = 511 | DivideByZero;
+    private AstArena arena;
+    private SemaResult sema;
+    private StringInterner interner;
+    private List<int> thrownTypes;
+    private Dictionary<int, int> tryMasks = new Dictionary<int, int>();
+    private HashSet<int> rethrows = new HashSet<int>();
+
+    public ExceptionHandlers(AstArena arena, SemaResult sema, StringInterner interner, List<int> thrownTypes) {
+        this.arena = arena;
+        this.sema = sema;
+        this.interner = interner;
+        this.thrownTypes = thrownTypes;
+    }
+
+    public bool IsRethrow(int id) { return this.rethrows.Contains(id); }
+
+    private int CatchMask(AstNode cc) {
+        if (cc.A < 0) { return All; }
+        int t = this.sema.GetNodeType(cc.A);
+        if (t <= 0) { return 0; }
+        if (t == this.sema.Types.TypeObject) { return All; }
+        if (t == this.sema.Types.TypeString) { return ThrownString; }
+        int sid = this.sema.Types.GetType(t).SymId;
+        if (sid <= 0) { return 0; }
+        if (this.interner == null) { return 0; }
+        string name = this.interner.Get(this.sema.Symbols.GetSymbol(sid).FullNameId);
+        int matches = 0;
+        if (name == "System.Exception") { matches = ParseFailures | DivideByZero; }
+        if (name == "System.DivideByZeroException") { matches = DivideByZero; }
+        if (name == "System.FormatException") { matches = Format; }
+        if (name == "System.OverflowException") { matches = Overflow; }
+        if (this.thrownTypes == null) { return matches; }
+        for (int i = 0; i < this.thrownTypes.Count; i = i + 1) {
+            // Catch dispatch tests the runtime type. Implicit conversions do not participate.
+            int thrown = this.thrownTypes[i];
+            if (this.sema.Symbols.IsSubclassType(thrown, t, this.sema.Types) ||
+                this.sema.Symbols.ImplementsInterfaceType(thrown, t, this.sema.Types)) {
+                matches = matches | (FirstObject << i);
+            }
+        }
+        return matches;
+    }
+
+    // Compute once per try, independent of the surrounding handler. A filtered
+    // catch can rethrow but cannot prevent the next catch from running.
+    public int Escaping(int id, AstNode n) {
+        int cached = 0;
+        if (this.tryMasks.TryGetValue(id, out cached)) { return cached; }
+        int remaining = All;
+        int rethrown = 0;
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int cid = this.arena.GetChild(id, i);
+            AstNode cc = this.arena.GetNode(cid);
+            int matches = this.CatchMask(cc) & remaining;
+            bool unconditional = cc.B < 0;
+            if (cc.B >= 0) {
+                AstNode filter = this.arena.GetNode(cc.B);
+                if (filter.Kind == AstKind.LitBool) {
+                    if (filter.IntVal == 0L) { matches = 0; }
+                    else { unconditional = true; }
+                }
+            }
+            rethrown = rethrown | (matches & this.Rethrows(cc.C, this.sema.GetNodeSymbol(cid)));
+            if (unconditional) { remaining = remaining & ~matches; }
+        }
+        this.tryMasks[id] = remaining | rethrown;
+        return remaining | rethrown;
+    }
+
+    private int Rethrows(int id, int caught) {
+        if (id < 0 || id >= this.arena.NodeCount()) { return 0; }
+        AstNode n = this.arena.GetNode(id);
+        if (n.Kind == AstKind.MethodDecl || n.Kind == AstKind.LambdaExpr || n.Kind == AstKind.CatchClause) { return 0; }
+        if (n.Kind == AstKind.ThrowStmt) {
+            if (n.A < 0) { return All; }
+            if (caught > 0 && this.sema.GetNodeSymbol(n.A) == caught) {
+                this.rethrows.Add(id);
+                return All;
+            }
+            return 0;
+        }
+        int mask = this.Rethrows(n.A, caught);
+        if (n.Kind == AstKind.TryStmt) { mask = mask & this.Escaping(id, n); }
+        mask = mask | this.Rethrows(n.B, caught) | this.Rethrows(n.C, caught) | this.Rethrows(n.D, caught);
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            mask = mask | this.Rethrows(this.arena.GetChild(id, i), caught);
+        }
+        return mask;
+    }
+}

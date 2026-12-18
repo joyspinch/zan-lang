@@ -1,0 +1,476 @@
+using System;
+using Zan.Gui.Widget;
+using Zan.Gui;
+
+namespace Zan.Gui.Charts;
+
+public partial class ChartView {
+    // ---- 热力图（两车道：表格 = 行/列由系列铺；直角 = [x类目, y类目,
+    // 值] 三元组定位格子，官方 heatmap-cartesian/large 族）----
+
+    // 热力图入口：同帧先画主体 DrawHeatmapCore（表格）或
+    // DrawHeatmapGridCore（直角），再画悬停覆盖层（主体可被缓存，
+    // 命中提示始终实时）。
+    public static void DrawHeatmap(App app, int x, int y, int w, int h,
+    ChartOption o, int g) {
+        ChartHeatmapGeometry prepared = ChartView.PreparedHeatmap(app, o, x, y, w, h);
+        if (prepared == null) { return; }
+        if (prepared.cartesian) {
+            ChartView.DrawHeatmapGridCore(app, x, y, w, h, o, g);
+            ChartView.HeatmapGridHover(app, x, y, w, h, o);
+        } else {
+            ChartView.DrawHeatmapCore(app, x, y, w, h, o, g);
+            ChartView.HeatmapHover(app, x, y, w, h, o);
+        }
+    }
+
+    // 直角坐标系热力图判定：series.data 是 [x类目, y类目, 值] 三元组
+    // （解析进 heatX/heatY，≥0 才是热力格）。与表格热力图（行=系列）
+    // 互斥。
+    public static bool HeatmapGridDetect(ChartOption o) {
+        for (int i = 0; i < o.series.Count; i = i + 1) {
+            ChartSeries s = o.series[i];
+            if (s.hidden || s.data == null) { continue; }
+            for (int di = 0; di < s.data.Count; di = di + 1) {
+                if (s.data[di].heatX >= 0) { return true; }
+            }
+        }
+        return false;
+    }
+
+    // 网格每列/行的累计像素边界。与 CatLeft 同样使用整数
+    // 累计除法，余数落在末端而不是被固定 cell 尺寸吞掉。
+    public static int HeatmapCellStart(int dimension, int index, int count) {
+        if (dimension < 1 || count < 1 || index < 0) { return 0; }
+        if (index > count) { index = count; }
+        return (int)((long)dimension * (long)index / (long)count);
+    }
+
+    // 第 index 行/列的像素厚度（HeatmapCellStart(index+1) -
+    // HeatmapCellStart(index)）。
+    public static int HeatmapCellSize(int dimension, int index, int count) {
+        int a = ChartView.HeatmapCellStart(dimension, index, count);
+        int b = ChartView.HeatmapCellStart(dimension, index + 1, count);
+        if (b < a) { return 0; }
+        return b - a;
+    }
+
+    // q 是相对网格左/上缘的像素坐标，按累计边界反解类目。
+    public static int HeatmapIndexAt(int q, int dimension, int count) {
+        if (dimension < 1 || count < 1 || q < 0 || q >= dimension) { return 0 - 1; }
+        // floor(i * dimension / count) <= q 的最大 i，含宽度为 0 的密集列。
+        return (int)((((long)q + 1L) * count - 1L) / dimension);
+    }
+
+    // 仅热力图主体（面板、表头、色块）—— 不含悬停覆盖层，
+    // 以便 RenderCached 缓存，指针反馈在
+    // 缓存命中后重绘于其上。
+    public static void DrawHeatmapCore(App app, int x, int y, int w, int h,
+    ChartOption o, int g) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int pad = t.paddingMedium;
+        int top = ChartView.PanelHead(app, x, y, w, h, o.title);
+
+        ChartHeatmapGeometry geometry = ChartView.PreparedHeatmap(app, o, x, y, w, h);
+        if (geometry == null) { return; }
+        HeatGridGeom grid = geometry.grid;
+        if (grid == null || grid.rows < 1 || grid.cols < 1) { return; }
+        int rows = grid.rows; int cols = grid.cols;
+
+        // 跳过空格，用 double 计算值域，避免大整数相减溢出和小数被取整。
+        double lo = 0.0; double hi = 0.0;
+        bool rangeSeen = false;
+        for (int ri = 0; ri < rows; ri = ri + 1) {
+            ChartSeries series = o.series[ri];
+            if (series.hidden) { continue; }
+            for (int cc = 0; cc < series.Count(); cc = cc + 1) {
+                if (cc < series.data.Count && series.data[cc].gap) { continue; }
+                double v = series.Number(cc);
+                if (!rangeSeen || v < lo) { lo = v; }
+                if (!rangeSeen || v > hi) { hi = v; }
+                rangeSeen = true;
+            }
+        }
+        ChartView.SetHeatDomain(grid, ChartView.VisualRampDomain(o, lo, hi));
+        int colHeadH = geometry.colHeadH;
+        int gridX = grid.gx; int gridY = grid.gy;
+        int gridW = grid.gw; int gridH = grid.gh;
+        int cellW = ChartView.HeatmapCellSize(gridW, 0, cols);
+        if (gridW < 1 || gridH < 1) { return; }
+        int cellGap = geometry.gap;
+
+        // 列表头（类别标签）；网格过密时跳过，
+        // 单元格太窄放不下文字（96 列热力图没有空间）。
+        int seriesFs = ChartFonts.SeriesLabel(app);
+        int axisFg = Style.Part(app, "chart", "axis", "", "", "", Style.SNormal()).FgOr(0);
+        int labelFg = Style.Part(app, "chart", "label", "", "", "", Style.SNormal()).FgOr(0);
+        int cellBg = Style.Part(app, "chart", "cell", "", "", "", Style.SNormal()).BgOr(0);
+        List<string> labels = o.XCategories();
+        if (cellW >= app.Scale(16)) {
+            for (int ci = 0; ci < cols; ci = ci + 1) {
+                if (ci < labels.Count) {
+                    int colX = gridX + ChartView.HeatmapCellStart(gridW, ci, cols);
+                    int colW = ChartView.HeatmapCellSize(gridW, ci, cols);
+                    c.DrawTextCentered(colX, top, colW, colHeadH,
+                    Ellipsis.Fit(labels[ci], colW - cellGap, seriesFs), axisFg, seriesFs);
+                }
+            }
+        }
+
+        for (int r = 0; r < rows; r = r + 1) {
+            // hidden 系列不绘制；保留其行槽位，避免其它行在
+            // 立即模式切换时发生整体跳位。命中层同样跳过该行。
+            ChartSeries series = o.series[r];
+            if (series.hidden) { continue; }
+            // 行标签（序列名）；行太薄放不下文字时跳过
+            // —— 密集网格靠颜色辨识，而非行名。
+            int rowY = gridY + ChartView.HeatmapCellStart(gridH, r, rows);
+            int rowH = ChartView.HeatmapCellSize(gridH, r, rows);
+            if (rowH < 1) { continue; }
+            if (rowH >= Canvas.FontHeight(seriesFs)) {
+                c.DrawText(x + pad, Canvas.CenterTextY(rowY, rowH, seriesFs),
+                Ellipsis.Fit(series.name, geometry.rowLabelW - cellGap, seriesFs), labelFg, seriesFs);
+            }
+            for (int cc = 0; cc < series.Count(); cc = cc + 1) {
+                if (cc < series.data.Count && series.data[cc].gap) { continue; }
+                int bx = gridX + ChartView.HeatmapCellStart(gridW, cc, cols);
+                int by = rowY;
+                int cellWidth = ChartView.HeatmapCellSize(gridW, cc, cols);
+                if (cellWidth < 1) { continue; }
+                int cellCol = ChartView.HeatColor(grid, series, cc, cellBg, g);
+                int drawW = cellWidth - cellGap;
+                int drawH = rowH - cellGap;
+                if (drawW < 1) { drawW = 1; }
+                if (drawH < 1) { drawH = 1; }
+                c.FillRoundRect(bx, by, drawW, drawH,
+                t.borderRadiusSmall, cellCol);
+            }
+        }
+    }
+
+    // 热力图悬停覆盖层：高亮指针下的单元格并
+    // 显示其值。在 DrawHeatmapCore（或 RenderCached
+    // 恢复）之后绘制，缓存主体在鼠标移动时无需重绘。
+    internal static ChartHeatmapGeometry PreparedHeatmap(App app, ChartOption o, int x, int y, int w, int h) {
+        ChartPreparedPanel panel = ChartView.PaintPanel(o, x, y, w, h);
+        ChartHeatmapGeometry geometry = panel != null ? panel.heatmapGeometry : null;
+        return geometry;
+    }
+
+    public static void HeatmapHover(App app, int x, int y, int w, int h, ChartOption o) {
+        ChartView.DrawPreparedHeatmapHover(app, o, ChartView.PreparedHeatmap(app, o, x, y, w, h), x + w);
+    }
+
+    static void DrawPreparedHeatmapHover(App app, ChartOption o, ChartHeatmapGeometry geometry, int right) {
+        int mx = ChartView.PointerX(app); int my = ChartView.PointerY(app);
+        ChartHit hit = ChartView.PaintHit(app, ChartElementType.HeatmapCell);
+        if (hit == null || hit.elementType != ChartElementType.HeatmapCell) { return; }
+        if (geometry == null || geometry.grid == null) { return; }
+        if (hit.seriesIndex < 0 || hit.seriesIndex >= o.series.Count) { return; }
+        HeatGridGeom grid = geometry.grid;
+        ChartSeries series = o.series[hit.seriesIndex];
+        if (hit.dataIndex < 0 || hit.dataIndex >= series.Count()) { return; }
+        if (geometry.cartesian && hit.dataIndex >= series.data.Count) { return; }
+        int col = geometry.cartesian ? series.data[hit.dataIndex].heatX : hit.dataIndex;
+        int row = geometry.cartesian ? series.data[hit.dataIndex].heatY : hit.seriesIndex;
+        int width = ChartView.HeatmapCellSize(grid.gw, col, grid.cols) - geometry.gap;
+        int height = ChartView.HeatmapCellSize(grid.gh, row, grid.rows) - geometry.gap;
+        if (width < 1) { width = 1; } if (height < 1) { height = 1; }
+        int borderCol = Style.Part(app, "chart", "cell", "", "", "", Style.SNormal()).BorderOr(0);
+        if (borderCol == 0) { borderCol = Style.Part(app, "chart", "value", "", "", "", Style.SNormal()).FgOr(0); }
+        app.canvas.DrawRoundRect(hit.pixelX, hit.pixelY, width, height,
+            app.theme.borderRadiusSmall, borderCol, app.Scale(2));
+        if (!o.showTooltip) { return; }
+        int cellBg = Style.Part(app, "chart", "cell", "", "", "", Style.SNormal()).BgOr(0);
+        int chip = ChartView.HeatColor(grid, series, hit.dataIndex, cellBg, 1000);
+        string valText = ChartView.HeatmapGridNumText(series.Number(hit.dataIndex));
+        string hdr = series.name + " · " + hit.dataName;
+        if (geometry.cartesian) {
+            string label = row < grid.yCats.Count ? grid.yCats[row] : "#" + Convert.ToString(row + 1);
+            hdr = hit.dataName + " · " + label;
+        }
+        List<TooltipRow> rows = new List<TooltipRow>();
+        rows.Add(TooltipRow.KeyVal(chip, hdr, valText));
+        ChartView.TooltipCard(app, mx, my, right, rows);
+    }
+
+    static void SetHeatDomain(HeatGridGeom grid, RampDomainResult rd) {
+        grid.ramp = rd.ramp; grid.split = rd.split;
+        grid.dLo = rd.dLo; grid.dHi = rd.dHi;
+    }
+
+    // 格子与提示色块共用逐项覆盖、显式色带和默认的主题渐变。
+    static int HeatColor(HeatGridGeom grid, ChartSeries series, int index, int bg, int growth) {
+        if (index < series.data.Count && series.data[index].color != 0) { return series.data[index].color; }
+        double value = series.Number(index);
+        if (grid.ramp != null && grid.ramp.Count >= 2) {
+            return ChartView.HeatmapGridColorAt(grid, value, growth);
+        }
+        double ratio = grid.dHi > grid.dLo ? (value - grid.dLo) / (grid.dHi - grid.dLo) : 1.0;
+        if (ratio < 0.0) { ratio = 0.0; }
+        if (ratio > 1.0) { ratio = 1.0; }
+        return ColorMath.LerpColor(bg, series.color, (int)(ratio * growth));
+    }
+
+    // 使用准备阶段的可见数据包络，一次确定网格与取色值域。
+    public static HeatGridGeom HeatmapGridGeomFromFacts(App app, int x, int y, int w, int h,
+    ChartOption o, int top,
+    int maxX, int maxY,
+    double eLo, double eHi) {
+        HeatGridGeom geo = HeatGridGeom.Of();
+        geo.xCats = o.xAxes.Count > 0
+        ? o.xAxes[0].categories : new List<string>();
+        geo.yCats = o.yAxes.Count > 0
+        ? o.yAxes[0].categories : new List<string>();
+        if (maxX < 0 || maxY < 0 || maxX == 2147483647 || maxY == 2147483647) { return null; }
+        geo.cols = geo.xCats.Count > 0 ? geo.xCats.Count : maxX + 1;
+        geo.rows = geo.yCats.Count > 0 ? geo.yCats.Count : maxY + 1;
+
+        // 取色带与值域：VisualRampDomain 统一推导（直角热力图/矩阵
+        // 同一车道，规则见 ChartView.Shared）。
+        ChartView.SetHeatDomain(geo, ChartView.VisualRampDomain(o, eLo, eHi));
+
+        // 布局：左侧留 y 轴标签带（最宽类目文本，封顶），底部留 x 轴
+        // 标签带——官方 category 轴标签都画在网格外。
+        Theme t = app.theme;
+        int pad = t.paddingMedium;
+        int axisFont = ChartFonts.AxisLabel(app);
+        int yLabelW = 0;
+        for (int ri = 0; ri < geo.rows && ri < geo.yCats.Count; ri = ri + 1) {
+            int lw = app.canvas.MeasureText(geo.yCats[ri], axisFont);
+            if (lw > yLabelW) { yLabelW = lw; }
+        }
+        if (yLabelW > app.Scale(72)) { yLabelW = app.Scale(72); }
+        yLabelW = yLabelW + app.Scale(6);
+        int xLabelH = Canvas.FontHeight(axisFont) + app.Scale(8);
+        geo.gx = x + pad + yLabelW;
+        geo.gw = (x + w - pad) - geo.gx;
+        geo.gy = top + app.Scale(4);
+        geo.gh = (y + h - pad - xLabelH) - geo.gy;
+        if (geo.gw < 1 || geo.gh < 1) { return null; }
+        return geo;
+    }
+
+    // 直角热力图与矩阵共享数据包络。空格不参与颜色范围。
+    public static void HeatFactsScan(ChartOption o, out int maxX, out int maxY,
+    out double eLo, out double eHi) {
+        maxX = 0 - 1;
+        maxY = 0 - 1;
+        eLo = 0.0;
+        eHi = 0.0;
+        bool seen = false;
+        int cols = o.xAxes.Count > 0 ? o.xAxes[0].categories.Count : 0;
+        int rows = o.yAxes.Count > 0 ? o.yAxes[0].categories.Count : 0;
+        for (int si = 0; si < o.series.Count; si = si + 1) {
+            ChartSeries s = o.series[si];
+            if (s.hidden) { continue; }
+            for (int di = 0; di < s.data.Count; di = di + 1) {
+                ChartData d = s.data[di];
+                if (d.heatX < 0 || d.heatY < 0 || d.gap) { continue; }
+                if (s.coordSys.Length == 0 && ((cols > 0 && d.heatX >= cols)
+                || (rows > 0 && d.heatY >= rows))) { continue; }
+                if (d.heatX > maxX) { maxX = d.heatX; }
+                if (d.heatY > maxY) { maxY = d.heatY; }
+                if (!seen) { eLo = d.number; eHi = d.number; seen = true; }
+                else {
+                    if (d.number < eLo) { eLo = d.number; }
+                    if (d.number > eHi) { eHi = d.number; }
+                }
+            }
+        }
+    }
+
+    // 热力格颜色：连续 visualMap 直接值→色带位置；piecewise 先把值
+    // 折进 splitNumber 等分桶、取桶中点位置（官方分片上色即色带
+    // 量化——分片版就是连续版的阶梯化）。g 是入场渐显系数。
+    public static int HeatmapGridColorAt(HeatGridGeom geo, double v, int g) {
+        return ChartView.MatColorAt(geo.ramp, geo.dLo, geo.dHi, geo.split,
+        v, g);
+    }
+
+    // 色带取色原语（直角与矩阵两条热力车道共用）：参数与语义同上，
+    // 与具体几何类解耦。
+    public static int MatColorAt(List<int> ramp, double dLo, double dHi, int split,
+    double v, int g) {
+        if (ramp == null || ramp.Count < 2) { return 0; }
+        double span = dHi - dLo;
+        if (span < 0.000001) { span = 1.0; }
+        double t = (v - dLo) / span;
+        if (t < 0.0) { t = 0.0; }
+        if (t > 1.0) { t = 1.0; }
+        int tF = (int)(t * 1000.0 + 0.5);
+        if (split > 1) {
+            int bucket = (int)((long)tF * split / 1000L);
+            if (bucket > split - 1) { bucket = split - 1; }
+            tF = (int)(((long)bucket * 2L + 1L) * 500L / split);
+        }
+        return ChartColor.RampAt(ramp, tF * g / 1000);
+    }
+
+    static int DenseLabelStep(int needs, int count, int pixels) {
+        long step = ((long)needs * count + pixels - 1L) / pixels;
+        return step >= count ? count : (int)step;
+    }
+
+    // 轴标签稀疏步长：needs = 标签所需最小像素厚，have = 单格像素
+    // 厚。从 1/2/5×10^k 档里取能放下的最小档（官方 category 轴
+    // interval:'auto' 取整十档的同意图）；have < 1 或全档放不下时
+    // 退到 1 / 最大档。
+    public static int HeatmapGridStep(int needs, int have) {
+        if (have < 1) { return 1; }
+        int raw = (needs + have - 1) / have;
+        int step = 1;
+        int[] nice = new int[] { 1, 2, 5, 10, 20, 50, 100, 200, 500 };
+        for (int i = 0; i < nice.Length; i = i + 1) {
+            step = nice[i];
+            if (step >= raw) { return step; }
+        }
+        return step;
+    }
+
+    // 热力格数值标签文本：整值出整数串（5 → "5"）；小数保留原值。
+    // large 族 label 默认关，不会走到长小数串的分支。
+    public static string HeatmapGridNumText(double v) {
+        int r = v >= 0.0 ? (int)(v + 0.5) : (int)(v - 0.5);
+        if ((double)r == v) { return Convert.ToString(r); }
+        return Convert.ToString(v);
+    }
+
+    // 直角坐标系热力图主体：列=x类目、行=y类目（声明序自上而下，
+    // 与官方类目 y 轴同向），格与格无缝相接（官方 heatmap itemStyle
+    // 缺省 borderWidth 0），visualMap 连续/分片上色。
+    // 帧内快照缓存（地图车道同款定式）：标题带以下整块按指纹快照，
+    // 命中帧一次像素拷贝恢复——20301 格逐帧重画（外加几何推导与
+    // 上百次文本测宽）就是大数据一次性同步加载后无响应的根因。
+    // 指纹覆盖全部取像素输入：几何/缩放、逐格数据与缺格、系列
+    // hidden/label 位、色带与值域声明、主题色。g<1000（直渲入场
+    // 渐显探针）不缓存，逐帧重画让渐显照常走。
+    public static void DrawHeatmapGridCore(App app, int x, int y, int w, int h,
+    ChartOption o, int g) {
+        Canvas c = app.canvas;
+        int top = ChartView.PanelHead(app, x, y, w, h, o.title);
+        ChartHeatmapGeometry hp = ChartView.PreparedHeatmap(app, o, x, y, w, h);
+        if (hp == null || hp.grid == null || hp.grid.cells == null) { return; }
+        HeatGridGeom geo = hp.grid;
+        int f = ChartView.VisualInputFold(geo.cells.fingerprint, o);
+        f = ChartView.FoldHash(f, geo.gx); f = ChartView.FoldHash(f, geo.gy);
+        f = ChartView.FoldHash(f, geo.gw); f = ChartView.FoldHash(f, geo.gh);
+        f = ChartView.FoldHash(f, app.Scale(100));
+        f = ChartView.FoldHash(f, o.backgroundColor);
+        f = ChartView.FoldHash(f, app.bgThemeGen);
+        f = ChartView.FoldHash(f, ChartSkin.generation);
+        f = ChartView.FoldHash(f, Style.Part(app, "chart", "cell", "", "", "", Style.SNormal()).BgOr(0));
+        f = ChartView.FoldLabels(f, geo.xCats);
+        f = ChartView.FoldLabels(f, geo.yCats);
+        f = ChartView.FoldHash(f, ChartFonts.SeriesLabel(app));
+        f = ChartView.FoldHash(f, ChartFonts.AxisLabel(app));
+        long fl = f;
+        fl = (fl * 31L + (long)(Style.Part(app, "chart", "axis", "", "", "",
+        Style.SNormal()).FgOr(0) & 2147483647)) % 2000000000L;
+        fl = (fl * 31L + (long)(Style.Part(app, "chart", "label", "", "", "",
+        Style.SNormal()).FgOr(0) & 2147483647)) % 2000000000L;
+        fl = (fl * 31L + (long)(Style.Full(app, "chart", "", "", Style.SNormal()).BgOr(0) & 2147483647)) % 2000000000L;
+        f = (int)((fl % 2000000000L + 2000000000L) % 2000000000L);
+        int slot = 250 + ((o.iwid % 20) + 20) % 20;
+        bool cached = g >= 1000
+        && app.StateGet(Chart.CacheKey(slot), 0) == f
+        && c.RestoreRect(x, top, w, (y + h) - top, slot);
+        c.PushClip(x, top, w, (y + h) - top);
+        if (!cached) {
+            ChartView.DrawHeatmapGridBody(app, o, geo, g, x, w);
+            if (g >= 1000) {
+                c.SnapshotRect(x, top, w, (y + h) - top, slot);
+                app.StateSet(Chart.CacheKey(slot), f);
+            }
+        }
+        c.PopClip();
+    }
+
+    // 直角热力图的轴标签与格子绘制（快照 miss 帧执行一次）。
+    public static void DrawHeatmapGridBody(App app, ChartOption o, HeatGridGeom geo,
+    int g, int x, int w) {
+        Canvas c = app.canvas;
+        int axisFont = ChartFonts.AxisLabel(app);
+        int axisColor = Style.Part(app, "chart", "axis", "", "", "",
+        Style.SNormal()).FgOr(0);
+
+        // 轴标签（网格下方/左侧，稀疏步长防重叠）。
+        int xLabW = 0;
+        for (int ci = 0; ci < geo.cols && ci < geo.xCats.Count; ci = ci + 1) {
+            int lw = c.MeasureText(geo.xCats[ci], axisFont);
+            if (lw > xLabW) { xLabW = lw; }
+        }
+        int xStep = ChartView.HeatmapGridStep(xLabW + app.Scale(2),
+        ChartView.HeatmapCellSize(geo.gw, 0, geo.cols));
+        if (geo.cols > geo.gw) { xStep = ChartView.DenseLabelStep(xLabW + app.Scale(2), geo.cols, geo.gw); }
+        int yLabH = axisFont + app.Scale(6);
+        int yStep = ChartView.HeatmapGridStep(yLabH,
+        ChartView.HeatmapCellSize(geo.gh, 0, geo.rows));
+        if (geo.rows > geo.gh) { yStep = ChartView.DenseLabelStep(yLabH, geo.rows, geo.gh); }
+        int xStripH = axisFont + app.Scale(8);
+        int xStripY = geo.gy + geo.gh + app.Scale(2);
+        for (int ci = 0; ci < geo.cols; ci = ci + xStep) {
+            if (ci >= geo.xCats.Count) { break; }
+            int cx0 = geo.gx + ChartView.HeatmapCellStart(geo.gw, ci, geo.cols);
+            int cw0 = ChartView.HeatmapCellSize(geo.gw, ci, geo.cols);
+            // 端点标签向内对齐，宽度超过绘图区时按字符边界省略。
+            string txt = Ellipsis.Fit(geo.xCats[ci], geo.gw, axisFont);
+            int tw = c.MeasureText(txt, axisFont);
+            int tx = cx0 + (cw0 - tw) / 2;
+            if (tx + tw > geo.gx + geo.gw) { tx = geo.gx + geo.gw - tw; }
+            if (tx < geo.gx) { tx = geo.gx; }
+            c.DrawText(tx, Canvas.CenterTextY(xStripY, xStripH, axisFont), txt, axisColor, axisFont);
+        }
+        for (int ri = 0; ri < geo.rows; ri = ri + yStep) {
+            if (ri >= geo.yCats.Count) { break; }
+            string txt = Ellipsis.Fit(geo.yCats[ri], app.Scale(72), axisFont);
+            int ry0 = geo.gy + ChartView.HeatmapCellStart(geo.gh, ri, geo.rows);
+            int rh0 = ChartView.HeatmapCellSize(geo.gh, ri, geo.rows);
+            int tw = c.MeasureText(txt, axisFont);
+            c.DrawText(geo.gx - app.Scale(6) - tw,
+            Canvas.CenterTextY(ry0, rh0, axisFont),
+            txt, axisColor, axisFont);
+        }
+
+        // 只遍历实际数据；空洞和被覆盖的格子都不绘制。与命中共用位置表。
+        HeatCellIndex cells = geo.cells != null ? geo.cells : HeatCellIndex.Build(o, geo);
+        int cellBg = Style.Part(app, "chart", "cell", "", "", "", Style.SNormal()).BgOr(0);
+        int fs = ChartFonts.SeriesLabel(app);
+        // 先留出两侧间隔再测字，避免窄格中的单个数字连成整串。
+        int gap = app.Scale(4);
+        int minLabelWidth = c.MeasureText("00", fs) + gap;
+        int textHeight = Canvas.FontHeight(fs) + gap;
+        for (int si = 0; si < o.series.Count; si = si + 1) {
+            ChartSeries s = o.series[si];
+            if (s.hidden) { continue; }
+            for (int di = 0; di < s.data.Count; di = di + 1) {
+                ChartData d = s.data[di];
+                int ci = d.heatX; int ri = d.heatY;
+                if (d.gap || ci < 0 || ri < 0 || ci >= geo.cols || ri >= geo.rows) { continue; }
+                if (cells.At(ci, ri) != HeatCellIndex.Entry(si, di)) { continue; }
+                int bw = ChartView.HeatmapCellSize(geo.gw, ci, geo.cols);
+                int bh = ChartView.HeatmapCellSize(geo.gh, ri, geo.rows);
+                if (bw < 1 || bh < 1) { continue; }
+                int bx = geo.gx + ChartView.HeatmapCellStart(geo.gw, ci, geo.cols);
+                int by = geo.gy + ChartView.HeatmapCellStart(geo.gh, ri, geo.rows);
+                int col = ChartView.HeatColor(geo, s, di, cellBg, g);
+                c.FillRect(bx, by, bw, bh, col);
+                if (s.labelShowT == 1 && !d.labelHide && bw >= minLabelWidth && bh >= textHeight) {
+                    string text = ChartView.HeatmapGridNumText(d.number);
+                    if (c.MeasureText(text, fs) + gap <= bw) {
+                        c.DrawTextCentered(bx, by, bw, bh, text, ChartColor.ContrastFg(col), fs);
+                    }
+                }
+            }
+        }
+    }
+
+    // 直角热力图悬停覆盖层：高亮指针下的格并显示 "x类目 · y类目
+    // 值"。几何从核心层的快照备忘复用（miss 才现算）；指针不在
+    // 本图面板内直接早退——悬停层每帧都会跑，几何推导与数据扫描
+    // 不能在这里付。
+    public static void HeatmapGridHover(App app, int x, int y, int w, int h, ChartOption o) {
+        ChartView.DrawPreparedHeatmapHover(app, o, ChartView.PreparedHeatmap(app, o, x, y, w, h), x + w);
+    }
+}

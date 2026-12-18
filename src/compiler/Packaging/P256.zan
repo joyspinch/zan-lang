@@ -1,0 +1,457 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Compiler.Packaging;
+
+/// <summary>
+/// Arithmetic modulo a 256-bit odd modulus in Montgomery form (8 little-endian 32-bit
+/// limbs, CIOS multiplication). Used for both the P-256 base field p and the group order n.
+/// </summary>
+public class ModField {
+    public uint[] M;
+    private uint m0inv;
+    private uint[] r2;
+    public uint[] OneMont;
+    private uint[] t;
+    private uint[] mMinus2;
+
+    public ModField(uint[] modulus) {
+        this.M = modulus;
+        this.t = new uint[10];
+        // -M^-1 mod 2^32 by Newton iteration on the low limb.
+        uint m0 = modulus[0];
+        uint inv = 1U;
+        for (int i = 0; i < 5; i = i + 1) { inv = inv * (2U - m0 * inv); }
+        this.m0inv = 0U - inv;
+        // R^2 mod M: start from 1 and double 512 times.
+        uint[] x = new uint[8];
+        x[0] = 1U;
+        for (int i = 0; i < 512; i = i + 1) { this.AddMod(x, x, x); }
+        this.r2 = x;
+        uint[] one = new uint[8];
+        one[0] = 1U;
+        this.OneMont = this.ToMont(one);
+        uint[] e = ModField.Copy(modulus);
+        ModField.SubSmall(e, 2U);
+        this.mMinus2 = e;
+    }
+
+    public static uint[] Copy(uint[] a) {
+        uint[] r = new uint[8];
+        for (int i = 0; i < 8; i = i + 1) { r[i] = a[i]; }
+        return r;
+    }
+
+    private static void SubSmall(uint[] a, uint v) {
+        ulong borrow = (ulong)v;
+        for (int i = 0; i < 8; i = i + 1) {
+            ulong d = (ulong)a[i] - borrow;
+            a[i] = (uint)(d & 0xFFFFFFFFUL);
+            borrow = (d >> 63) & 1UL;
+        }
+    }
+
+    public static bool IsZero(uint[] a) {
+        for (int i = 0; i < 8; i = i + 1) { if (a[i] != 0U) { return false; } }
+        return true;
+    }
+
+    public static bool Equal(uint[] a, uint[] b) {
+        for (int i = 0; i < 8; i = i + 1) { if (a[i] != b[i]) { return false; } }
+        return true;
+    }
+
+    /// <summary>a &gt;= b as unsigned 256-bit integers.</summary>
+    public static bool GreaterOrEqual(uint[] a, uint[] b) {
+        for (int i = 7; i >= 0; i = i - 1) {
+            if (a[i] != b[i]) { return a[i] > b[i]; }
+        }
+        return true;
+    }
+
+    /// <summary>r = a - b (mod 2^256); returns the final borrow.</summary>
+    private static uint SubRaw(uint[] r, uint[] a, uint[] b) {
+        ulong borrow = 0UL;
+        for (int i = 0; i < 8; i = i + 1) {
+            ulong d = (ulong)a[i] - (ulong)b[i] - borrow;
+            r[i] = (uint)(d & 0xFFFFFFFFUL);
+            borrow = (d >> 63) & 1UL;
+        }
+        return (uint)borrow;
+    }
+
+    /// <summary>r = (a + b) mod M for a, b &lt; M.</summary>
+    public void AddMod(uint[] r, uint[] a, uint[] b) {
+        ulong carry = 0UL;
+        uint[] s = new uint[8];
+        for (int i = 0; i < 8; i = i + 1) {
+            ulong v = (ulong)a[i] + (ulong)b[i] + carry;
+            s[i] = (uint)(v & 0xFFFFFFFFUL);
+            carry = v >> 32;
+        }
+        if (carry != 0UL || ModField.GreaterOrEqual(s, this.M)) {
+            ModField.SubRaw(s, s, this.M);
+        }
+        for (int i = 0; i < 8; i = i + 1) { r[i] = s[i]; }
+    }
+
+    /// <summary>r = (a - b) mod M for a, b &lt; M.</summary>
+    public void SubMod(uint[] r, uint[] a, uint[] b) {
+        uint[] s = new uint[8];
+        uint borrow = ModField.SubRaw(s, a, b);
+        if (borrow != 0U) {
+            ulong carry = 0UL;
+            for (int i = 0; i < 8; i = i + 1) {
+                ulong v = (ulong)s[i] + (ulong)this.M[i] + carry;
+                s[i] = (uint)(v & 0xFFFFFFFFUL);
+                carry = v >> 32;
+            }
+        }
+        for (int i = 0; i < 8; i = i + 1) { r[i] = s[i]; }
+    }
+
+    /// <summary>Montgomery product a*b*R^-1 mod M (inputs &lt; M).</summary>
+    public uint[] Mul(uint[] a, uint[] b) {
+        uint[] t = this.t;
+        for (int i = 0; i < 10; i = i + 1) { t[i] = 0U; }
+        uint[] m = this.M;
+        for (int i = 0; i < 8; i = i + 1) {
+            ulong bi = (ulong)b[i];
+            ulong c = 0UL;
+            for (int j = 0; j < 8; j = j + 1) {
+                ulong v = (ulong)t[j] + (ulong)a[j] * bi + c;
+                t[j] = (uint)(v & 0xFFFFFFFFUL);
+                c = v >> 32;
+            }
+            ulong v8 = (ulong)t[8] + c;
+            t[8] = (uint)(v8 & 0xFFFFFFFFUL);
+            t[9] = (uint)(v8 >> 32);
+            // q = t[0] * m' mod 2^32, widened in 64 bits: Stage0 zanc (which builds build/zanc2)
+            // sign-extends a uint product cast to ulong, so the product is never formed in uint.
+            ulong q = ((ulong)t[0] * (ulong)this.m0inv) & 0xFFFFFFFFUL;
+            ulong c2 = ((ulong)t[0] + q * (ulong)m[0]) >> 32;
+            for (int j = 1; j < 8; j = j + 1) {
+                ulong v = (ulong)t[j] + q * (ulong)m[j] + c2;
+                t[j - 1] = (uint)(v & 0xFFFFFFFFUL);
+                c2 = v >> 32;
+            }
+            ulong v7 = (ulong)t[8] + c2;
+            t[7] = (uint)(v7 & 0xFFFFFFFFUL);
+            t[8] = t[9] + (uint)(v7 >> 32);
+        }
+        uint[] r = new uint[8];
+        for (int i = 0; i < 8; i = i + 1) { r[i] = t[i]; }
+        if (t[8] != 0U || ModField.GreaterOrEqual(r, m)) {
+            ModField.SubRaw(r, r, m);
+        }
+        return r;
+    }
+
+    public uint[] Sqr(uint[] a) {
+        return this.Mul(a, a);
+    }
+
+    public uint[] ToMont(uint[] a) {
+        return this.Mul(a, this.r2);
+    }
+
+    public uint[] FromMont(uint[] a) {
+        uint[] one = new uint[8];
+        one[0] = 1U;
+        return this.Mul(a, one);
+    }
+
+    /// <summary>Inverse of a Montgomery-form element (Fermat: a^(M-2)); M must be prime.</summary>
+    public uint[] Inv(uint[] a) {
+        uint[] r = ModField.Copy(this.OneMont);
+        for (int i = 255; i >= 0; i = i - 1) {
+            r = this.Sqr(r);
+            if (((this.mMinus2[i >> 5] >> (i & 31)) & 1U) != 0U) {
+                r = this.Mul(r, a);
+            }
+        }
+        return r;
+    }
+
+    /// <summary>Reduces a value &lt; 2M (e.g. a 256-bit hash or an x coordinate mod n) into [0, M).</summary>
+    public uint[] ReduceOnce(uint[] a) {
+        uint[] r = ModField.Copy(a);
+        if (ModField.GreaterOrEqual(r, this.M)) { ModField.SubRaw(r, r, this.M); }
+        return r;
+    }
+
+    public static uint[] FromBytesBE(byte[] b, int off) {
+        uint[] r = new uint[8];
+        for (int i = 0; i < 8; i = i + 1) {
+            int p = off + (7 - i) * 4;
+            r[i] = ((uint)b[p] << 24) | ((uint)b[p + 1] << 16) | ((uint)b[p + 2] << 8) | (uint)b[p + 3];
+        }
+        return r;
+    }
+
+    public static byte[] ToBytesBE(uint[] a) {
+        byte[] r = new byte[32];
+        for (int i = 0; i < 8; i = i + 1) {
+            uint v = a[7 - i];
+            r[i * 4] = (byte)(v >> 24);
+            r[i * 4 + 1] = (byte)((v >> 16) & 255U);
+            r[i * 4 + 2] = (byte)((v >> 8) & 255U);
+            r[i * 4 + 3] = (byte)(v & 255U);
+        }
+        return r;
+    }
+
+    public static uint[] FromHex(string hex) {
+        return ModField.FromBytesBE(ByteBuf.FromHex(hex), 0);
+    }
+}
+
+/// <summary>Jacobian point over P-256 with coordinates in Montgomery form; Z = 0 is infinity.</summary>
+public class P256Point {
+    public uint[] X;
+    public uint[] Y;
+    public uint[] Z;
+
+    public P256Point(uint[] x, uint[] y, uint[] z) {
+        this.X = x;
+        this.Y = y;
+        this.Z = z;
+    }
+
+    public bool IsInfinity() {
+        return ModField.IsZero(this.Z);
+    }
+}
+
+/// <summary>
+/// NIST P-256 (secp256r1) ECDSA with SHA-256: deterministic nonces (RFC 6979), DER
+/// signatures, uncompressed public keys. Double-and-add scalar multiplication is not
+/// constant-time; it only signs packages with a local debug key.
+/// </summary>
+public class P256 {
+    static ModField fp;
+    static ModField fn;
+    static uint[] bMont;
+    static P256Point g;
+
+    private static void Init() {
+        if (P256.fp != null) { return; }
+        P256.fp = new ModField(ModField.FromHex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"));
+        P256.fn = new ModField(ModField.FromHex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"));
+        P256.bMont = P256.fp.ToMont(ModField.FromHex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"));
+        uint[] gx = P256.fp.ToMont(ModField.FromHex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"));
+        uint[] gy = P256.fp.ToMont(ModField.FromHex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"));
+        P256.g = new P256Point(gx, gy, ModField.Copy(P256.fp.OneMont));
+    }
+
+    public static uint[] Order() {
+        P256.Init();
+        return P256.fn.M;
+    }
+
+    private static P256Point Infinity() {
+        return new P256Point(new uint[8], new uint[8], new uint[8]);
+    }
+
+    private static P256Point Double(P256Point p) {
+        if (p.IsInfinity() || ModField.IsZero(p.Y)) { return P256.Infinity(); }
+        ModField f = P256.fp;
+        uint[] delta = f.Sqr(p.Z);
+        uint[] gamma = f.Sqr(p.Y);
+        uint[] beta = f.Mul(p.X, gamma);
+        uint[] xm = new uint[8];
+        uint[] xp = new uint[8];
+        f.SubMod(xm, p.X, delta);
+        f.AddMod(xp, p.X, delta);
+        uint[] alpha = f.Mul(xm, xp);
+        uint[] alpha3 = new uint[8];
+        f.AddMod(alpha3, alpha, alpha);
+        f.AddMod(alpha3, alpha3, alpha);
+        uint[] beta8 = new uint[8];
+        f.AddMod(beta8, beta, beta);
+        f.AddMod(beta8, beta8, beta8);
+        uint[] beta4 = ModField.Copy(beta8);
+        f.AddMod(beta8, beta8, beta8);
+        uint[] x3 = f.Sqr(alpha3);
+        f.SubMod(x3, x3, beta8);
+        uint[] yz = new uint[8];
+        f.AddMod(yz, p.Y, p.Z);
+        uint[] z3 = f.Sqr(yz);
+        f.SubMod(z3, z3, gamma);
+        f.SubMod(z3, z3, delta);
+        uint[] tmp = new uint[8];
+        f.SubMod(tmp, beta4, x3);
+        uint[] y3 = f.Mul(alpha3, tmp);
+        uint[] g2 = f.Sqr(gamma);
+        uint[] g8 = new uint[8];
+        f.AddMod(g8, g2, g2);
+        f.AddMod(g8, g8, g8);
+        f.AddMod(g8, g8, g8);
+        f.SubMod(y3, y3, g8);
+        return new P256Point(x3, y3, z3);
+    }
+
+    private static P256Point Add(P256Point p, P256Point q) {
+        if (p.IsInfinity()) { return q; }
+        if (q.IsInfinity()) { return p; }
+        ModField f = P256.fp;
+        uint[] z1z1 = f.Sqr(p.Z);
+        uint[] z2z2 = f.Sqr(q.Z);
+        uint[] u1 = f.Mul(p.X, z2z2);
+        uint[] u2 = f.Mul(q.X, z1z1);
+        uint[] s1 = f.Mul(f.Mul(p.Y, q.Z), z2z2);
+        uint[] s2 = f.Mul(f.Mul(q.Y, p.Z), z1z1);
+        uint[] h = new uint[8];
+        f.SubMod(h, u2, u1);
+        uint[] r = new uint[8];
+        f.SubMod(r, s2, s1);
+        if (ModField.IsZero(h)) {
+            if (ModField.IsZero(r)) { return P256.Double(p); }
+            return P256.Infinity();
+        }
+        f.AddMod(r, r, r);
+        uint[] h2 = new uint[8];
+        f.AddMod(h2, h, h);
+        uint[] i = f.Sqr(h2);
+        uint[] j = f.Mul(h, i);
+        uint[] v = f.Mul(u1, i);
+        uint[] x3 = f.Sqr(r);
+        f.SubMod(x3, x3, j);
+        f.SubMod(x3, x3, v);
+        f.SubMod(x3, x3, v);
+        uint[] tmp = new uint[8];
+        f.SubMod(tmp, v, x3);
+        uint[] y3 = f.Mul(r, tmp);
+        uint[] s1j = f.Mul(s1, j);
+        f.SubMod(y3, y3, s1j);
+        f.SubMod(y3, y3, s1j);
+        uint[] zs = new uint[8];
+        f.AddMod(zs, p.Z, q.Z);
+        uint[] z3 = f.Sqr(zs);
+        f.SubMod(z3, z3, z1z1);
+        f.SubMod(z3, z3, z2z2);
+        z3 = f.Mul(z3, h);
+        return new P256Point(x3, y3, z3);
+    }
+
+    /// <summary>k*P for a plain (non-Montgomery) scalar k.</summary>
+    private static P256Point ScalarMul(uint[] k, P256Point p) {
+        P256Point acc = P256.Infinity();
+        for (int i = 255; i >= 0; i = i - 1) {
+            acc = P256.Double(acc);
+            if (((k[i >> 5] >> (i & 31)) & 1U) != 0U) {
+                acc = P256.Add(acc, p);
+            }
+        }
+        return acc;
+    }
+
+    /// <summary>Affine (x, y) as plain integers; null for infinity.</summary>
+    private static List<uint[]> ToAffine(P256Point p) {
+        if (p.IsInfinity()) { return null; }
+        ModField f = P256.fp;
+        uint[] zi = f.Inv(p.Z);
+        uint[] zi2 = f.Sqr(zi);
+        uint[] x = f.FromMont(f.Mul(p.X, zi2));
+        uint[] y = f.FromMont(f.Mul(p.Y, f.Mul(zi2, zi)));
+        List<uint[]> r = new List<uint[]>();
+        r.Add(x);
+        r.Add(y);
+        return r;
+    }
+
+    /// <summary>True when 0 &lt; d &lt; n.</summary>
+    public static bool ValidScalar(byte[] d32) {
+        P256.Init();
+        uint[] d = ModField.FromBytesBE(d32, 0);
+        return !ModField.IsZero(d) && !ModField.GreaterOrEqual(d, P256.fn.M);
+    }
+
+    /// <summary>Uncompressed SEC1 public key 04 || X || Y for private scalar d (32 bytes big-endian).</summary>
+    public static byte[] PublicKey(byte[] d32) {
+        P256.Init();
+        List<uint[]> xy = P256.ToAffine(P256.ScalarMul(ModField.FromBytesBE(d32, 0), P256.g));
+        ByteBuf b = new ByteBuf(65);
+        b.AddByte(4);
+        b.AddBytes(ModField.ToBytesBE(xy[0]));
+        b.AddBytes(ModField.ToBytesBE(xy[1]));
+        return b.ToArray();
+    }
+
+    /// <summary>RFC 6979 deterministic nonce for (d, h1 = SHA-256(message)).</summary>
+    public static uint[] Rfc6979Nonce(byte[] d32, byte[] h1) {
+        P256.Init();
+        byte[] h1Mod = ModField.ToBytesBE(P256.fn.ReduceOnce(ModField.FromBytesBE(h1, 0)));
+        byte[] v = new byte[32];
+        byte[] k = new byte[32];
+        for (int i = 0; i < 32; i = i + 1) { v[i] = (byte)1; }
+        byte[] zero = new byte[1];
+        byte[] one = new byte[1];
+        one[0] = (byte)1;
+        ByteBuf seed = new ByteBuf(64);
+        seed.AddBytes(d32);
+        seed.AddBytes(h1Mod);
+        byte[] dh = seed.ToArray();
+        k = Sha256.Hmac(k, v, zero, dh);
+        v = Sha256.Hmac(k, v, null, null);
+        k = Sha256.Hmac(k, v, one, dh);
+        v = Sha256.Hmac(k, v, null, null);
+        while (true) {
+            v = Sha256.Hmac(k, v, null, null);
+            uint[] cand = ModField.FromBytesBE(v, 0);
+            if (!ModField.IsZero(cand) && !ModField.GreaterOrEqual(cand, P256.fn.M)) { return cand; }
+            k = Sha256.Hmac(k, v, zero, null);
+            v = Sha256.Hmac(k, v, null, null);
+        }
+        return null;
+    }
+
+    /// <summary>ECDSA-SHA256 signature (r, s) of message, each 32 bytes big-endian, concatenated.</summary>
+    public static byte[] SignRaw(byte[] d32, byte[] message) {
+        P256.Init();
+        byte[] h1 = Sha256.Hash(message);
+        ModField n = P256.fn;
+        uint[] e = n.ReduceOnce(ModField.FromBytesBE(h1, 0));
+        uint[] d = ModField.FromBytesBE(d32, 0);
+        uint[] k = P256.Rfc6979Nonce(d32, h1);
+        List<uint[]> rxy = P256.ToAffine(P256.ScalarMul(k, P256.g));
+        uint[] r = n.ReduceOnce(rxy[0]);
+        // s = k^-1 * (e + r*d) mod n, computed in Montgomery form.
+        uint[] rd = n.Mul(n.ToMont(r), n.ToMont(d));
+        uint[] sum = new uint[8];
+        n.AddMod(sum, n.ToMont(e), rd);
+        uint[] s = n.FromMont(n.Mul(n.Inv(n.ToMont(k)), sum));
+        ByteBuf b = new ByteBuf(64);
+        b.AddBytes(ModField.ToBytesBE(r));
+        b.AddBytes(ModField.ToBytesBE(s));
+        return b.ToArray();
+    }
+
+    /// <summary>Verifies a raw (r || s) ECDSA-SHA256 signature against an uncompressed public key.</summary>
+    public static bool VerifyRaw(byte[] pub65, byte[] message, byte[] rs) {
+        P256.Init();
+        if (pub65 == null || pub65.Length != 65 || pub65[0] != (byte)4 || rs == null || rs.Length != 64) { return false; }
+        ModField n = P256.fn;
+        uint[] r = ModField.FromBytesBE(rs, 0);
+        uint[] s = ModField.FromBytesBE(rs, 32);
+        if (ModField.IsZero(r) || ModField.IsZero(s) || ModField.GreaterOrEqual(r, n.M) || ModField.GreaterOrEqual(s, n.M)) { return false; }
+        uint[] e = n.ReduceOnce(ModField.FromBytesBE(Sha256.Hash(message), 0));
+        uint[] w = n.Inv(n.ToMont(s));
+        uint[] u1 = n.FromMont(n.Mul(n.ToMont(e), w));
+        uint[] u2 = n.FromMont(n.Mul(n.ToMont(r), w));
+        ModField f = P256.fp;
+        P256Point q = new P256Point(f.ToMont(ModField.FromBytesBE(pub65, 1)), f.ToMont(ModField.FromBytesBE(pub65, 33)), ModField.Copy(f.OneMont));
+        P256Point x = P256.Add(P256.ScalarMul(u1, P256.g), P256.ScalarMul(u2, q));
+        List<uint[]> xy = P256.ToAffine(x);
+        if (xy == null) { return false; }
+        return ModField.Equal(n.ReduceOnce(xy[0]), r);
+    }
+
+    /// <summary>DER ECDSA-Sig-Value SEQUENCE { INTEGER r, INTEGER s } from raw r || s.</summary>
+    public static byte[] SignatureToDer(byte[] rs) {
+        List<byte[]> parts = new List<byte[]>();
+        parts.Add(Der.UnsignedInteger(ByteBuf.Slice(rs, 0, 32)));
+        parts.Add(Der.UnsignedInteger(ByteBuf.Slice(rs, 32, 32)));
+        return Der.Sequence(parts);
+    }
+}

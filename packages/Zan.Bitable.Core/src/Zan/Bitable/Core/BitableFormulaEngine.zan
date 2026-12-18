@@ -1,0 +1,1265 @@
+using System;
+using System.Text;
+using Zan.Xlsx;
+
+namespace Zan.Bitable.Core;
+
+// 公式求值结果值（内部动态标量）。
+public class BfVal {
+    public int kind;      // 0=Blank, 1=Number, 2=Text, 3=Bool, 4=Error
+    public double num;
+    public string text;
+    public bool flag;
+
+    public BfVal(int kind) {
+        this.kind = kind;
+        this.num = 0.0;
+        this.text = "";
+        this.flag = false;
+    }
+
+    public static BfVal Blank() { return new BfVal(0); }
+
+    public static BfVal Num(double v) {
+        if (v != v || v - v != 0.0) { return BfVal.Err("#NUM!"); }
+        BfVal r = new BfVal(1);
+        r.num = v;
+        return r;
+    }
+
+    public static BfVal Str(string s) {
+        BfVal r = new BfVal(2);
+        r.text = s == null ? "" : s;
+        return r;
+    }
+
+    public static BfVal Bool(bool b) {
+        BfVal r = new BfVal(3);
+        r.flag = b;
+        return r;
+    }
+
+    public static BfVal Err(string code) {
+        BfVal r = new BfVal(4);
+        r.text = (code == null || code == "") ? "#ERR!" : code;
+        return r;
+    }
+
+    public bool IsErr() { return this.kind == 4; }
+    public bool IsBlank() { return this.kind == 0; }
+
+    public double AsNum() {
+        if (this.kind == 1) { return this.num; }
+        if (this.kind == 3) { return this.flag ? 1.0 : 0.0; }
+        if (this.kind == 2 && this.text != "") {
+            double d = 0.0;
+            if (NumText.TryParse(this.text, out d)) { return d; }
+        }
+        return 0.0;
+    }
+
+    public bool AsBool() {
+        if (this.kind == 3) { return this.flag; }
+        if (this.kind == 1) { return this.num != 0.0; }
+        if (this.kind == 2) {
+            string lo = this.text.Trim().ToLower();
+            return lo != "" && lo != "false" && lo != "0";
+        }
+        return false;
+    }
+
+    public string AsStr() {
+        if (this.kind == 0) { return ""; }
+        if (this.kind == 1) { return NumText.Encode(this.num); }
+        if (this.kind == 3) { return this.flag ? "true" : "false"; }
+        return this.text;
+    }
+
+    public CellData ToCellData() {
+        if (this.kind == 4) { return CellData.FromError(this.text); }
+        if (this.kind == 0) { return CellData.Empty(); }
+        if (this.kind == 1) {
+            CellData cd = CellData.FromNumber(this.num);
+            cd.text = "";
+            cd.resultKind = 1;
+            return cd;
+        }
+        if (this.kind == 3) {
+            CellData cd = CellData.FromBool(this.flag);
+            cd.text = this.flag ? "true" : "false";
+            cd.resultKind = 3;
+            return cd;
+        }
+        if (this.text == null || this.text == "") { return CellData.Empty(); }
+        CellData ts = CellData.FromText(this.text);
+        ts.resultKind = 2;
+        return ts;
+    }
+
+    public static BfVal FromCell(FieldDef f, CellData cd) {
+        if (cd == null) { return BfVal.Blank(); }
+        if (cd.err != null && cd.err != "") { return BfVal.Err(cd.err); }
+        if (!cd.hasValue) {
+            if (f != null && f.kind == FieldKind.Checkbox) { return BfVal.Bool(false); }
+            return BfVal.Blank();
+        }
+        if (f == null) { return BfVal.Str(cd.text); }
+        if (f.kind == FieldKind.Number || f.kind == FieldKind.Rating || f.kind == FieldKind.AutoNumber) {
+            return BfVal.Num(cd.number);
+        }
+        if (f.kind == FieldKind.Checkbox) {
+            return BfVal.Bool(cd.flag);
+        }
+        if (f.kind == FieldKind.Formula || f.kind == FieldKind.Rollup) {
+            if (cd.resultKind == 1) { return BfVal.Num(cd.number); }
+            if (cd.resultKind == 3) { return BfVal.Bool(cd.flag); }
+            if (cd.resultKind == 2) { return BfVal.Str(cd.text); }
+            if (cd.text == "") { return BfVal.Num(cd.number); }
+            return BfVal.Str(cd.text);
+        }
+        return BfVal.Str(cd.DisplayText(f));
+    }
+}
+
+// 编译后的公式 AST 节点（单向树结构，无回指，零 ARC 环，跨行复用零重复解析）。
+public class BfExpr {
+    public int kind;       // 0=Blank, 1=Lit, 2=FieldRef, 3=Unary, 4=Binary, 5=Call
+    public int op;         // Unary: 1=Neg,2=Pos,3=Not; Binary: 1=Or,2=And,3=Eq,4=Neq,5=Gte,6=Lte,7=Gt,8=Lt,9=Add,10=Sub,11=Mul,12=Div,13=Mod
+    public BfVal lit;
+    public string name;    // FieldRef 字段名 或 Call 函数名（已大写）
+    public BfExpr left;
+    public BfExpr right;
+    public List<BfExpr> args;
+
+    public BfExpr(int kind) {
+        this.kind = kind;
+        this.op = 0;
+        this.lit = null;
+        this.name = "";
+        this.left = null;
+        this.right = null;
+        this.args = null;
+    }
+
+    public static BfExpr Blank() { return new BfExpr(0); }
+
+    public static BfExpr Lit(BfVal v) {
+        BfExpr e = new BfExpr(1);
+        e.lit = v;
+        return e;
+    }
+
+    public static BfExpr FieldRef(string fname) {
+        BfExpr e = new BfExpr(2);
+        e.name = fname == null ? "" : fname;
+        return e;
+    }
+
+    public static BfExpr Unary(int op, BfExpr inner) {
+        BfExpr e = new BfExpr(3);
+        e.op = op;
+        e.left = inner;
+        return e;
+    }
+
+    public static BfExpr Binary(int op, BfExpr l, BfExpr r) {
+        BfExpr e = new BfExpr(4);
+        e.op = op;
+        e.left = l;
+        e.right = r;
+        return e;
+    }
+
+    public static BfExpr Call(string funcName, List<BfExpr> args) {
+        BfExpr e = new BfExpr(5);
+        e.name = funcName == null ? "" : funcName;
+        e.args = args;
+        return e;
+    }
+
+    public BfVal Eval(BitableTable tbl, BitableRecord rec) {
+        if (this.kind == 0) { return BfVal.Blank(); }
+        if (this.kind == 1) { return this.lit != null ? this.lit : BfVal.Blank(); }
+        if (this.kind == 2) {
+            if (tbl == null || rec == null) { return BfVal.Err("#REF!"); }
+            FieldDef f = tbl.FindFieldByName(this.name);
+            if (f == null) { return BfVal.Err("#FIELD!"); }
+            CellData cd = rec.GetCell(f.id);
+            return BfVal.FromCell(f, cd);
+        }
+        if (this.kind == 3) {
+            BfVal inner = this.left != null ? this.left.Eval(tbl, rec) : BfVal.Err("#SYNTAX!");
+            if (inner.IsErr()) { return inner; }
+            if (this.op == 1) { return BfVal.Num(0.0 - inner.AsNum()); }
+            if (this.op == 2) { return inner; }
+            return BfVal.Bool(!inner.AsBool());
+        }
+        if (this.kind == 4) {
+            BfVal lv = this.left != null ? this.left.Eval(tbl, rec) : BfVal.Err("#SYNTAX!");
+            if (lv.IsErr()) { return lv; }
+            // 逻辑或/与按短路语义求值：避免 FALSE && (1/0) 触发除零错误。
+            if (this.op == 1) {
+                if (lv.AsBool()) { return BfVal.Bool(true); }
+                BfVal rvOr = this.right != null ? this.right.Eval(tbl, rec) : BfVal.Err("#SYNTAX!");
+                if (rvOr.IsErr()) { return rvOr; }
+                return BfVal.Bool(rvOr.AsBool());
+            }
+            if (this.op == 2) {
+                if (!lv.AsBool()) { return BfVal.Bool(false); }
+                BfVal rvAnd = this.right != null ? this.right.Eval(tbl, rec) : BfVal.Err("#SYNTAX!");
+                if (rvAnd.IsErr()) { return rvAnd; }
+                return BfVal.Bool(rvAnd.AsBool());
+            }
+            BfVal rv = this.right != null ? this.right.Eval(tbl, rec) : BfVal.Err("#SYNTAX!");
+            if (rv.IsErr()) { return rv; }
+            if (this.op >= 3 && this.op <= 8) {
+                return BfVal.Bool(BitableFormulaParser.CompareValues(lv, rv, this.op - 2));
+            }
+            if (this.op == 9) {
+                if (lv.kind == 2 || rv.kind == 2) {
+                    string ls = lv.AsStr();
+                    string rs = rv.AsStr();
+                    if (ls.Length + rs.Length > 65536) { return BfVal.Err("#VALUE!"); }
+                    return BfVal.Str(ls + rs);
+                }
+                return BfVal.Num(lv.AsNum() + rv.AsNum());
+            }
+            if (this.op == 10) { return BfVal.Num(lv.AsNum() - rv.AsNum()); }
+            if (this.op == 11) { return BfVal.Num(lv.AsNum() * rv.AsNum()); }
+            if (this.op == 12) {
+                double den = rv.AsNum();
+                if (den == 0.0) { return BfVal.Err("#DIV/0!"); }
+                return BfVal.Num(lv.AsNum() / den);
+            }
+            if (this.op == 13) {
+                double den = rv.AsNum();
+                if (den == 0.0) { return BfVal.Err("#DIV/0!"); }
+                return BfVal.Num(lv.AsNum() % den);
+            }
+            return BfVal.Err("#SYNTAX!");
+        }
+        if (this.kind == 5) {
+            List<BfVal> vals = new List<BfVal>();
+            if (this.args != null) {
+                // IF 惰性分支求值，避免未选中分支除零报错
+                if (this.name == "IF" && this.args.Count >= 2) {
+                    BfVal cond = this.args[0].Eval(tbl, rec);
+                    if (cond.IsErr()) { return cond; }
+                    if (cond.AsBool()) { return this.args[1].Eval(tbl, rec); }
+                    if (this.args.Count >= 3) { return this.args[2].Eval(tbl, rec); }
+                    return BfVal.Blank();
+                }
+                for (int i = 0; i < this.args.Count; i = i + 1) {
+                    vals.Add(this.args[i].Eval(tbl, rec));
+                }
+            }
+            return BitableFormulaParser.CallFunc(this.name, vals);
+        }
+        return BfVal.Err("#SYNTAX!");
+    }
+}
+
+// 公式递归下降编译器：将表达式一次性编译为 BfExpr AST。
+public class BfCompiler {
+    private const int MaxAstNodes = 512;
+    private const int MaxBinChain = 64;
+    private string src;
+    private int pos;
+    private int depth;
+    private int nodeCount;
+    private bool overflowed;
+
+    public BfCompiler(string expr) {
+        this.src = expr == null ? "" : expr;
+        this.pos = 0;
+        this.depth = 0;
+        this.nodeCount = 0;
+        this.overflowed = false;
+    }
+
+    private bool ConsumeNode() {
+        this.nodeCount = this.nodeCount + 1;
+        if (this.nodeCount > BfCompiler.MaxAstNodes) {
+            this.overflowed = true;
+            return false;
+        }
+        return true;
+    }
+
+    private BfExpr MakeBinary(int op, BfExpr left, BfExpr right) {
+        if (!this.ConsumeNode()) {
+            return BfExpr.Lit(BfVal.Err("#SYNTAX!"));
+        }
+        return BfExpr.Binary(op, left, right);
+    }
+
+    public static BfExpr Compile(string expr) {
+        BfCompiler c = new BfCompiler(expr);
+        return c.ParseRoot();
+    }
+
+    public BfExpr ParseRoot() {
+        this.SkipWs();
+        if (this.pos >= this.src.Length) { return BfExpr.Blank(); }
+        if (this.PeekChar() == 61) { // 可选前导 '='
+            this.pos = this.pos + 1;
+            this.SkipWs();
+        }
+        BfExpr e = this.ParseOr();
+        if (this.overflowed) {
+            return BfExpr.Lit(BfVal.Err("#SYNTAX!"));
+        }
+        this.SkipWs();
+        if (this.pos < this.src.Length && !(e.kind == 1 && e.lit != null && e.lit.IsErr())) {
+            return BfExpr.Lit(BfVal.Err("#SYNTAX!"));
+        }
+        return e;
+    }
+
+    private void SkipWs() {
+        while (this.pos < this.src.Length) {
+            int c = this.src[this.pos] & 255;
+            if (c == 32 || c == 9 || c == 10 || c == 13) {
+                this.pos = this.pos + 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    private int PeekChar() {
+        if (this.pos >= this.src.Length) { return -1; }
+        return this.src[this.pos] & 255;
+    }
+
+    private bool MatchStr(string tok) {
+        this.SkipWs();
+        if (this.pos + tok.Length > this.src.Length) { return false; }
+        for (int i = 0; i < tok.Length; i = i + 1) {
+            if ((this.src[this.pos + i] & 255) != (tok[i] & 255)) { return false; }
+        }
+        this.pos = this.pos + tok.Length;
+        return true;
+    }
+
+    private BfExpr ParseOr() {
+        BfExpr left = this.ParseAnd();
+        int chain = 0;
+        while (!this.overflowed) {
+            this.SkipWs();
+            if (this.MatchStr("||")) {
+                chain = chain + 1;
+                if (chain > BfCompiler.MaxBinChain) { this.overflowed = true; return BfExpr.Lit(BfVal.Err("#SYNTAX!")); }
+                BfExpr right = this.ParseAnd();
+                left = this.MakeBinary(1, left, right);
+            } else {
+                break;
+            }
+        }
+        return left;
+    }
+
+    private BfExpr ParseAnd() {
+        BfExpr left = this.ParseCmp();
+        int chain = 0;
+        while (!this.overflowed) {
+            this.SkipWs();
+            if (this.MatchStr("&&")) {
+                chain = chain + 1;
+                if (chain > BfCompiler.MaxBinChain) { this.overflowed = true; return BfExpr.Lit(BfVal.Err("#SYNTAX!")); }
+                BfExpr right = this.ParseCmp();
+                left = this.MakeBinary(2, left, right);
+            } else {
+                break;
+            }
+        }
+        return left;
+    }
+
+    private BfExpr ParseCmp() {
+        BfExpr left = this.ParseAdd();
+        int chain = 0;
+        while (!this.overflowed) {
+            this.SkipWs();
+            int op = 0;
+            if (this.MatchStr("==")) { op = 3; }
+            else if (this.MatchStr("!=")) { op = 4; }
+            else if (this.MatchStr("<>")) { op = 4; }
+            else if (this.MatchStr(">=")) { op = 5; }
+            else if (this.MatchStr("<=")) { op = 6; }
+            else if (this.MatchStr("=")) { op = 3; }
+            else if (this.MatchStr(">")) { op = 7; }
+            else if (this.MatchStr("<")) { op = 8; }
+            if (op == 0) { break; }
+            chain = chain + 1;
+            if (chain > BfCompiler.MaxBinChain) { this.overflowed = true; return BfExpr.Lit(BfVal.Err("#SYNTAX!")); }
+            BfExpr right = this.ParseAdd();
+            left = this.MakeBinary(op, left, right);
+        }
+        return left;
+    }
+
+    private BfExpr ParseAdd() {
+        BfExpr left = this.ParseMul();
+        int chain = 0;
+        while (!this.overflowed) {
+            this.SkipWs();
+            int ch = this.PeekChar();
+            if (ch == 43) {
+                chain = chain + 1;
+                if (chain > BfCompiler.MaxBinChain) { this.overflowed = true; return BfExpr.Lit(BfVal.Err("#SYNTAX!")); }
+                this.pos = this.pos + 1;
+                BfExpr right = this.ParseMul();
+                left = this.MakeBinary(9, left, right);
+            } else if (ch == 45) {
+                chain = chain + 1;
+                if (chain > BfCompiler.MaxBinChain) { this.overflowed = true; return BfExpr.Lit(BfVal.Err("#SYNTAX!")); }
+                this.pos = this.pos + 1;
+                BfExpr right = this.ParseMul();
+                left = this.MakeBinary(10, left, right);
+            } else {
+                break;
+            }
+        }
+        return left;
+    }
+
+    private BfExpr ParseMul() {
+        BfExpr left = this.ParseUnary();
+        int chain = 0;
+        while (!this.overflowed) {
+            this.SkipWs();
+            int ch = this.PeekChar();
+            if (ch == 42) {
+                chain = chain + 1;
+                if (chain > BfCompiler.MaxBinChain) { this.overflowed = true; return BfExpr.Lit(BfVal.Err("#SYNTAX!")); }
+                this.pos = this.pos + 1;
+                BfExpr right = this.ParseUnary();
+                left = this.MakeBinary(11, left, right);
+            } else if (ch == 47) {
+                chain = chain + 1;
+                if (chain > BfCompiler.MaxBinChain) { this.overflowed = true; return BfExpr.Lit(BfVal.Err("#SYNTAX!")); }
+                this.pos = this.pos + 1;
+                BfExpr right = this.ParseUnary();
+                left = this.MakeBinary(12, left, right);
+            } else if (ch == 37) {
+                chain = chain + 1;
+                if (chain > BfCompiler.MaxBinChain) { this.overflowed = true; return BfExpr.Lit(BfVal.Err("#SYNTAX!")); }
+                this.pos = this.pos + 1;
+                BfExpr right = this.ParseUnary();
+                left = this.MakeBinary(13, left, right);
+            } else {
+                break;
+            }
+        }
+        return left;
+    }
+
+    private BfExpr ParseUnary() {
+        if (this.depth >= 64 || this.overflowed) { return BfExpr.Lit(BfVal.Err("#SYNTAX!")); }
+        this.SkipWs();
+        int ch = this.PeekChar();
+        if (ch == 45 || ch == 43 || ch == 33) {
+            if (!this.ConsumeNode()) { return BfExpr.Lit(BfVal.Err("#SYNTAX!")); }
+            this.pos = this.pos + 1;
+            int op = ch == 45 ? 1 : (ch == 43 ? 2 : 3);
+            this.depth = this.depth + 1;
+            BfExpr sub = this.ParseUnary();
+            this.depth = this.depth - 1;
+            return BfExpr.Unary(op, sub);
+        }
+        return this.ParsePrimary();
+    }
+
+    private BfExpr ParsePrimary() {
+        if (this.depth >= 64 || !this.ConsumeNode()) { return BfExpr.Lit(BfVal.Err("#SYNTAX!")); }
+        this.SkipWs();
+        int ch = this.PeekChar();
+        if (ch < 0) { return BfExpr.Lit(BfVal.Err("#SYNTAX!")); }
+
+        // '(' expr ')'
+        if (ch == 40) {
+            this.pos = this.pos + 1;
+            this.depth = this.depth + 1;
+            BfExpr inner = this.ParseOr();
+            this.depth = this.depth - 1;
+            this.SkipWs();
+            if (this.PeekChar() != 41) { return BfExpr.Lit(BfVal.Err("#SYNTAX!")); }
+            this.pos = this.pos + 1;
+            return inner;
+        }
+
+        // '[' field name ']'
+        if (ch == 91) {
+            this.pos = this.pos + 1;
+            int start = this.pos;
+            while (this.pos < this.src.Length && (this.src[this.pos] & 255) != 93) {
+                this.pos = this.pos + 1;
+            }
+            if (this.pos >= this.src.Length) { return BfExpr.Lit(BfVal.Err("#REF!")); }
+            string fname = this.src.Substring(start, this.pos - start).Trim();
+            this.pos = this.pos + 1;
+            return BfExpr.FieldRef(fname);
+        }
+
+        // String literal "..." or '...'
+        if (ch == 34 || ch == 39) {
+            int quote = ch;
+            this.pos = this.pos + 1;
+            StringBuilder sb = new StringBuilder();
+            while (this.pos < this.src.Length) {
+                int cur = this.src[this.pos] & 255;
+                if (cur == 92 && this.pos + 1 < this.src.Length) {
+                    this.pos = this.pos + 1;
+                    int esc = this.src[this.pos] & 255;
+                    if (esc == 110) { sb.Append("\n"); }
+                    else if (esc == 116) { sb.Append("\t"); }
+                    else { sb.Append(this.src.Substring(this.pos, 1)); }
+                    this.pos = this.pos + 1;
+                    continue;
+                }
+                if (cur == quote) {
+                    this.pos = this.pos + 1;
+                    return BfExpr.Lit(BfVal.Str(sb.ToString()));
+                }
+                sb.Append(this.src.Substring(this.pos, 1));
+                this.pos = this.pos + 1;
+            }
+            return BfExpr.Lit(BfVal.Err("#SYNTAX!"));
+        }
+
+        // Number literal
+        if ((ch >= 48 && ch <= 57) || ch == 46) {
+            int start = this.pos;
+            bool seenDot = false;
+            while (this.pos < this.src.Length) {
+                int cur = this.src[this.pos] & 255;
+                if (cur >= 48 && cur <= 57) {
+                    this.pos = this.pos + 1;
+                } else if (cur == 46 && !seenDot) {
+                    seenDot = true;
+                    this.pos = this.pos + 1;
+                } else {
+                    break;
+                }
+            }
+            string raw = this.src.Substring(start, this.pos - start);
+            double dv = 0.0;
+            if (!NumText.TryParse(raw, out dv)) { return BfExpr.Lit(BfVal.Err("#NUM!")); }
+            return BfExpr.Lit(BfVal.Num(dv));
+        }
+
+        // Identifier: boolean or function call FUNC(args...)
+        if (BitableFormulaParser.IsIdentStart(ch)) {
+            int start = this.pos;
+            while (this.pos < this.src.Length && BitableFormulaParser.IsIdentBody(this.src[this.pos] & 255)) {
+                this.pos = this.pos + 1;
+            }
+            string ident = this.src.Substring(start, this.pos - start);
+            string up = ident.ToUpper();
+            this.SkipWs();
+            if (this.PeekChar() == 40) {
+                if (this.depth >= 64) { return BfExpr.Lit(BfVal.Err("#SYNTAX!")); }
+                this.pos = this.pos + 1;
+                List<BfExpr> args = new List<BfExpr>();
+                this.depth = this.depth + 1;
+                this.SkipWs();
+                if (this.PeekChar() != 41) {
+                    while (!this.overflowed) {
+                        args.Add(this.ParseOr());
+                        if (this.overflowed || args.Count > 128) {
+                            this.overflowed = true;
+                            break;
+                        }
+                        this.SkipWs();
+                        if (this.PeekChar() == 44) {
+                            this.pos = this.pos + 1;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                this.depth = this.depth - 1;
+                if (this.overflowed || this.PeekChar() != 41) { return BfExpr.Lit(BfVal.Err("#SYNTAX!")); }
+                this.pos = this.pos + 1;
+                return BfExpr.Call(up, args);
+            }
+            if (up == "TRUE") { return BfExpr.Lit(BfVal.Bool(true)); }
+            if (up == "FALSE") { return BfExpr.Lit(BfVal.Bool(false)); }
+            return BfExpr.Lit(BfVal.Err("#NAME?"));
+        }
+
+        return BfExpr.Lit(BfVal.Err("#SYNTAX!"));
+    }
+}
+
+// 递归下降公式求值器（兼容入口，底层委托给编译型 BfCompiler + BfExpr）。
+public class BitableFormulaParser {
+    private string src;
+    private BitableTable tbl;
+    private BitableRecord rec;
+    public string error;
+
+    public BitableFormulaParser(string expr, BitableTable tbl, BitableRecord rec) {
+        this.src = expr == null ? "" : expr;
+        this.tbl = tbl;
+        this.rec = rec;
+        this.error = "";
+    }
+
+    public BfVal Evaluate() {
+        BfExpr ast = BfCompiler.Compile(this.src);
+        return ast.Eval(this.tbl, this.rec);
+    }
+
+    public static bool CompareValues(BfVal a, BfVal b, int op) {
+        bool bothNum = (a.kind == 1 || a.kind == 3 || a.kind == 0) && (b.kind == 1 || b.kind == 3 || b.kind == 0);
+        if (bothNum) {
+            double da = a.AsNum();
+            double db = b.AsNum();
+            if (op == 1) { return da == db; }
+            if (op == 2) { return da != db; }
+            if (op == 3) { return da >= db; }
+            if (op == 4) { return da <= db; }
+            if (op == 5) { return da > db; }
+            return da < db;
+        }
+        string sa = a.AsStr();
+        string sb = b.AsStr();
+        int c = BitableUtil.CompareStr(sa, sb);
+        if (op == 1) { return c == 0; }
+        if (op == 2) { return c != 0; }
+        if (op == 3) { return c >= 0; }
+        if (op == 4) { return c <= 0; }
+        if (op == 5) { return c > 0; }
+        return c < 0;
+    }
+
+    public static bool IsIdentStart(int c) {
+        return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+    }
+
+    public static bool IsIdentBody(int c) {
+        return BitableFormulaParser.IsIdentStart(c) || (c >= 48 && c <= 57);
+    }
+
+    public static BfVal CallFunc(string name, List<BfVal> args) {
+        if (name == "IF") {
+            if (args.Count < 2) { return BfVal.Err("#ARGS!"); }
+            if (args[0].IsErr()) { return args[0]; }
+            if (args[0].AsBool()) { return args[1]; }
+            if (args.Count >= 3) { return args[2]; }
+            return BfVal.Blank();
+        }
+        if (name == "AND") {
+            for (int i = 0; i < args.Count; i = i + 1) {
+                if (args[i].IsErr()) { return args[i]; }
+                if (!args[i].AsBool()) { return BfVal.Bool(false); }
+            }
+            return BfVal.Bool(true);
+        }
+        if (name == "OR") {
+            for (int i = 0; i < args.Count; i = i + 1) {
+                if (args[i].IsErr()) { return args[i]; }
+                if (args[i].AsBool()) { return BfVal.Bool(true); }
+            }
+            return BfVal.Bool(false);
+        }
+        if (name == "NOT") {
+            if (args.Count < 1) { return BfVal.Err("#ARGS!"); }
+            if (args[0].IsErr()) { return args[0]; }
+            return BfVal.Bool(!args[0].AsBool());
+        }
+        if (name == "SUM") {
+            double s = 0.0;
+            for (int i = 0; i < args.Count; i = i + 1) {
+                if (args[i].IsErr()) { return args[i]; }
+                s = s + args[i].AsNum();
+            }
+            return BfVal.Num(s);
+        }
+        if (name == "AVG" || name == "AVERAGE") {
+            if (args.Count == 0) { return BfVal.Num(0.0); }
+            double s = 0.0;
+            int cnt = 0;
+            for (int i = 0; i < args.Count; i = i + 1) {
+                if (args[i].IsErr()) { return args[i]; }
+                if (!args[i].IsBlank()) {
+                    s = s + args[i].AsNum();
+                    cnt = cnt + 1;
+                }
+            }
+            if (cnt == 0) { return BfVal.Num(0.0); }
+            return BfVal.Num(s / (double)cnt);
+        }
+        if (name == "MIN") {
+            if (args.Count == 0) { return BfVal.Num(0.0); }
+            bool hasAny = false;
+            double best = 0.0;
+            for (int i = 0; i < args.Count; i = i + 1) {
+                if (args[i].IsErr()) { return args[i]; }
+                if (!args[i].IsBlank()) {
+                    double v = args[i].AsNum();
+                    if (!hasAny || v < best) { best = v; hasAny = true; }
+                }
+            }
+            return BfVal.Num(hasAny ? best : 0.0);
+        }
+        if (name == "MAX") {
+            if (args.Count == 0) { return BfVal.Num(0.0); }
+            bool hasAny = false;
+            double best = 0.0;
+            for (int i = 0; i < args.Count; i = i + 1) {
+                if (args[i].IsErr()) { return args[i]; }
+                if (!args[i].IsBlank()) {
+                    double v = args[i].AsNum();
+                    if (!hasAny || v > best) { best = v; hasAny = true; }
+                }
+            }
+            return BfVal.Num(hasAny ? best : 0.0);
+        }
+        if (name == "COUNT") {
+            int cnt = 0;
+            for (int i = 0; i < args.Count; i = i + 1) {
+                if (!args[i].IsBlank() && args[i].AsStr() != "") { cnt = cnt + 1; }
+            }
+            return BfVal.Num((double)cnt);
+        }
+        if (name == "ROUND") {
+            if (args.Count < 1) { return BfVal.Err("#ARGS!"); }
+            if (args[0].IsErr()) { return args[0]; }
+            double v = args[0].AsNum();
+            double decD = 0.0;
+            if (args.Count >= 2) {
+                if (args[1].IsErr()) { return args[1]; }
+                if (args[1].kind == 2 && args[1].text != "") {
+                    double parsedDec = 0.0;
+                    if (!NumText.TryParse(args[1].text, out parsedDec)) { return BfVal.Err("#VALUE!"); }
+                    decD = parsedDec;
+                } else {
+                    decD = args[1].AsNum();
+                }
+            }
+            if ((decD - decD) != 0.0) { return BfVal.Err("#VALUE!"); }
+            if (decD < -15.0) { decD = -15.0; }
+            if (decD > 15.0) { decD = 15.0; }
+            int dec = (int)decD;
+            if (dec >= 0) {
+                double scale = 1.0;
+                for (int i = 0; i < dec; i = i + 1) { scale = scale * 10.0; }
+                return BfVal.Num(Math.Round(v * scale) / scale);
+            } else {
+                double scale = 1.0;
+                int neg = 0 - dec;
+                for (int i = 0; i < neg; i = i + 1) { scale = scale * 10.0; }
+                return BfVal.Num(Math.Round(v / scale) * scale);
+            }
+        }
+        if (name == "ABS") {
+            if (args.Count < 1) { return BfVal.Err("#ARGS!"); }
+            if (args[0].IsErr()) { return args[0]; }
+            double v = args[0].AsNum();
+            return BfVal.Num(v < 0.0 ? (0.0 - v) : v);
+        }
+        if (name == "CONCAT") {
+            StringBuilder sb = new StringBuilder();
+            int totalBytes = 0;
+            for (int i = 0; i < args.Count; i = i + 1) {
+                if (args[i].IsErr()) { return args[i]; }
+                string seg = args[i].AsStr();
+                if (totalBytes + seg.Length > 65536) { return BfVal.Err("#VALUE!"); }
+                totalBytes = totalBytes + seg.Length;
+                sb.Append(seg);
+            }
+            return BfVal.Str(sb.ToString());
+        }
+        if (name == "LEN") {
+            if (args.Count < 1) { return BfVal.Num(0.0); }
+            if (args[0].IsErr()) { return args[0]; }
+            return BfVal.Num((double)BitableFormulaParser.CpLen(args[0].AsStr()));
+        }
+        if (name == "UPPER") {
+            if (args.Count < 1) { return BfVal.Str(""); }
+            if (args[0].IsErr()) { return args[0]; }
+            return BfVal.Str(args[0].AsStr().ToUpper());
+        }
+        if (name == "LOWER") {
+            if (args.Count < 1) { return BfVal.Str(""); }
+            if (args[0].IsErr()) { return args[0]; }
+            return BfVal.Str(args[0].AsStr().ToLower());
+        }
+        if (name == "TRIM") {
+            if (args.Count < 1) { return BfVal.Str(""); }
+            if (args[0].IsErr()) { return args[0]; }
+            return BfVal.Str(args[0].AsStr().Trim());
+        }
+        if (name == "CONTAINS") {
+            if (args.Count < 2) { return BfVal.Bool(false); }
+            if (args[0].IsErr()) { return args[0]; }
+            if (args[1].IsErr()) { return args[1]; }
+            string hay = args[0].AsStr();
+            string needle = args[1].AsStr();
+            return BfVal.Bool(needle != "" && hay.IndexOf(needle, 0) >= 0);
+        }
+        if (name == "TODAY") {
+            return BfVal.Str(DateTime.LocalNow().ToDateString());
+        }
+        if (name == "NOW") {
+            return BfVal.Str(DateTime.LocalNow().ToString());
+        }
+        if (name == "YEAR" || name == "MONTH" || name == "DAY") {
+            if (args.Count < 1) { return BfVal.Err("#ARGS!"); }
+            if (args[0].IsErr()) { return args[0]; }
+            int yy = 0;
+            int mm = 0;
+            int dd = 0;
+            if (!BitableFormulaParser.TryParseFormulaDate(args[0].AsStr(), out yy, out mm, out dd)) {
+                return BfVal.Err("#VALUE!");
+            }
+            if (name == "YEAR") { return BfVal.Num((double)yy); }
+            if (name == "MONTH") { return BfVal.Num((double)mm); }
+            return BfVal.Num((double)dd);
+        }
+        if (name == "LEFT") {
+            if (args.Count < 1) { return BfVal.Err("#ARGS!"); }
+            if (args[0].IsErr()) { return args[0]; }
+            if (args.Count >= 2 && args[1].IsErr()) { return args[1]; }
+            string s = args[0].AsStr();
+            double nd = args.Count >= 2 ? args[1].AsNum() : 1.0;
+            if ((nd - nd) != 0.0 || nd < 0.0) { return BfVal.Err("#VALUE!"); }
+            if (nd == 0.0 || s == "") { return BfVal.Str(""); }
+            int n = nd > 2147483647.0 ? 2147483647 : (int)nd;
+            return BfVal.Str(BitableFormulaParser.CpSlice(s, 0, n));
+        }
+        if (name == "RIGHT") {
+            if (args.Count < 1) { return BfVal.Err("#ARGS!"); }
+            if (args[0].IsErr()) { return args[0]; }
+            if (args.Count >= 2 && args[1].IsErr()) { return args[1]; }
+            string s = args[0].AsStr();
+            double nd = args.Count >= 2 ? args[1].AsNum() : 1.0;
+            if ((nd - nd) != 0.0 || nd < 0.0) { return BfVal.Err("#VALUE!"); }
+            if (nd == 0.0 || s == "") { return BfVal.Str(""); }
+            int total = BitableFormulaParser.CpLen(s);
+            int n = nd > (double)total ? total : (int)nd;
+            int from = total - n;
+            if (from < 0) { from = 0; }
+            return BfVal.Str(BitableFormulaParser.CpSlice(s, from, total));
+        }
+        if (name == "MID") {
+            if (args.Count < 3) { return BfVal.Err("#ARGS!"); }
+            if (args[0].IsErr()) { return args[0]; }
+            if (args[1].IsErr()) { return args[1]; }
+            if (args[2].IsErr()) { return args[2]; }
+            string s = args[0].AsStr();
+            double startD = args[1].AsNum();
+            double lenD = args[2].AsNum();
+            if ((startD - startD) != 0.0 || (lenD - lenD) != 0.0 || startD < 1.0 || lenD < 0.0) { return BfVal.Err("#VALUE!"); }
+            if (lenD == 0.0 || s == "") { return BfVal.Str(""); }
+            int total = BitableFormulaParser.CpLen(s);
+            if (startD > (double)total) { return BfVal.Str(""); }
+            int from = (int)startD - 1;
+            int len = lenD > (double)(total - from) ? (total - from) : (int)lenD;
+            return BfVal.Str(BitableFormulaParser.CpSlice(s, from, from + len));
+        }
+        if (name == "SUBSTITUTE") {
+            if (args.Count < 3) { return BfVal.Err("#ARGS!"); }
+            if (args[0].IsErr()) { return args[0]; }
+            if (args[1].IsErr()) { return args[1]; }
+            if (args[2].IsErr()) { return args[2]; }
+            string s = args[0].AsStr();
+            string oldStr = args[1].AsStr();
+            string newStr = args[2].AsStr();
+            if (oldStr == "") { return BfVal.Str(s); }
+            StringBuilder sb = new StringBuilder();
+            int cur = 0;
+            int totalBytes = 0;
+            while (true) {
+                int hit = s.IndexOf(oldStr, cur);
+                if (hit < 0) {
+                    int tailLen = s.Length - cur;
+                    if (totalBytes + tailLen > 65536) { return BfVal.Err("#VALUE!"); }
+                    if (tailLen > 0) { sb.Append(s.Substring(cur)); }
+                    break;
+                }
+                int segLen = hit - cur;
+                if (totalBytes + segLen + newStr.Length > 65536) { return BfVal.Err("#VALUE!"); }
+                if (segLen > 0) { sb.Append(s.Substring(cur, segLen)); }
+                if (newStr.Length > 0) { sb.Append(newStr); }
+                totalBytes = totalBytes + segLen + newStr.Length;
+                cur = hit + oldStr.Length;
+            }
+            return BfVal.Str(sb.ToString());
+        }
+        if (name == "IFERROR") {
+            if (args.Count < 2) { return BfVal.Err("#ARGS!"); }
+            if (args[0].IsErr()) { return args[1]; }
+            return args[0];
+        }
+        if (name == "ISBLANK") {
+            if (args.Count < 1) { return BfVal.Err("#ARGS!"); }
+            return BfVal.Bool(args[0].IsBlank());
+        }
+        return BfVal.Err("#NAME?");
+    }
+
+    private static int CpLen(string s) {
+        if (s == null || s.Length == 0) { return 0; }
+        int n = 0;
+        int i = 0;
+        int[] cp = new int[1];
+        while (i < s.Length) {
+            int used = Encoding.DecodeCodePoint(s, i, cp);
+            if (used <= 0) { break; }
+            n = n + 1;
+            i = i + used;
+        }
+        return n;
+    }
+
+    private static int CpToByte(string s, int cpIndex) {
+        if (s == null || s.Length == 0 || cpIndex <= 0) { return 0; }
+        int n = 0;
+        int i = 0;
+        int[] cp = new int[1];
+        while (i < s.Length && n < cpIndex) {
+            int used = Encoding.DecodeCodePoint(s, i, cp);
+            if (used <= 0) { break; }
+            n = n + 1;
+            i = i + used;
+        }
+        return i;
+    }
+
+    private static string CpSlice(string s, int from, int to) {
+        if (s == null || s.Length == 0 || to <= from) { return ""; }
+        if (from < 0) { from = 0; }
+        int b0 = BitableFormulaParser.CpToByte(s, from);
+        int b1 = BitableFormulaParser.CpToByte(s, to);
+        if (b1 <= b0) { return ""; }
+        return s.Substring(b0, b1 - b0);
+    }
+
+    private static bool TryParseFormulaDate(string raw, out int year, out int month, out int day) {
+        year = 0;
+        month = 0;
+        day = 0;
+        if (raw == null) { return false; }
+        string s = raw.Trim();
+        if (s == "") { return false; }
+        DateTime dt = null;
+        if (DateTime.TryParse(s, out dt) && dt != null) {
+            year = dt.Year();
+            month = dt.Month();
+            day = dt.Day();
+            return true;
+        }
+        // 兼容 YYYY/M/D 或 YYYY-M-D（可带时间后缀）
+        int sp = s.IndexOf(" ", 0);
+        if (sp > 0) { s = s.Substring(0, sp); }
+        int tPos = s.IndexOf("T", 0);
+        if (tPos > 0) { s = s.Substring(0, tPos); }
+        int sep1 = s.IndexOf("-", 0);
+        int sepChar = 45;
+        if (sep1 < 0) {
+            sep1 = s.IndexOf("/", 0);
+            sepChar = 47;
+        }
+        if (sep1 <= 0) { return false; }
+        int sep2 = -1;
+        for (int i = sep1 + 1; i < s.Length; i = i + 1) {
+            if ((s[i] & 255) == sepChar) { sep2 = i; break; }
+        }
+        if (sep2 <= sep1 + 1 || sep2 + 1 >= s.Length) { return false; }
+        int y = DateTime.ParseDigits(s, 0, sep1);
+        int m = DateTime.ParseDigits(s, sep1 + 1, sep2 - sep1 - 1);
+        int d = DateTime.ParseDigits(s, sep2 + 1, s.Length - sep2 - 1);
+        if (y < 1 || m < 1 || m > 12 || d < 1 || d > DateTime.DaysInMonth(y, m)) {
+            return false;
+        }
+        year = y;
+        month = m;
+        day = d;
+        return true;
+    }
+}
+
+// 跨字段公式引擎：依赖提取 + 拓扑排序 + 环检测 + 批量重算。
+public static class BitableFormulaEngine {
+    public static string ReplaceFieldRef(string expr, string oldName, string newName) {
+        if (expr == null || expr == "" || oldName == null || oldName == "" || newName == null || oldName == newName) {
+            return expr == null ? "" : expr;
+        }
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        bool changed = false;
+        while (i < expr.Length) {
+            int c = expr[i] & 255;
+            if (c == 34 || c == 39) {
+                int q = c;
+                int startQ = i;
+                i = i + 1;
+                while (i < expr.Length) {
+                    if ((expr[i] & 255) == 92) {
+                        i = i + 2;
+                        if (i > expr.Length) { i = expr.Length; }
+                        continue;
+                    }
+                    if ((expr[i] & 255) == q) { i = i + 1; break; }
+                    i = i + 1;
+                }
+                sb.Append(expr.Substring(startQ, i - startQ));
+                continue;
+            }
+            if (c == 91) {
+                int start = i + 1;
+                int j = start;
+                while (j < expr.Length && (expr[j] & 255) != 93) { j = j + 1; }
+                if (j < expr.Length) {
+                    string refName = expr.Substring(start, j - start).Trim();
+                    if (refName == oldName) {
+                        sb.Append("[");
+                        sb.Append(newName);
+                        sb.Append("]");
+                        changed = true;
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+            sb.Append(expr.Substring(i, 1));
+            i = i + 1;
+        }
+        return changed ? sb.ToString() : expr;
+    }
+    public static List<string> ExtractFieldRefs(string expr) {
+        List<string> refs = new List<string>();
+        if (expr == null || expr == "") { return refs; }
+        int i = 0;
+        while (i < expr.Length) {
+            int c = expr[i] & 255;
+            if (c == 34 || c == 39) {
+                int q = c;
+                i = i + 1;
+                while (i < expr.Length) {
+                    if ((expr[i] & 255) == 92) { i = i + 2; continue; }
+                    if ((expr[i] & 255) == q) { i = i + 1; break; }
+                    i = i + 1;
+                }
+                continue;
+            }
+            if (c == 91) { // '['
+                int start = i + 1;
+                int j = start;
+                while (j < expr.Length && (expr[j] & 255) != 93) { j = j + 1; }
+                if (j < expr.Length) {
+                    string name = expr.Substring(start, j - start).Trim();
+                    if (name != "") { refs.Add(name); }
+                    i = j + 1;
+                    continue;
+                }
+            }
+            i = i + 1;
+        }
+        return refs;
+    }
+
+    public static BfExpr GetCompiled(FieldDef f) {
+        if (f == null) { return BfExpr.Blank(); }
+        string expr = f.formula == null ? "" : f.formula;
+        if (f.cachedAst != null && f.cachedFormulaSrc == expr) {
+            return f.cachedAst;
+        }
+        BfExpr ast = BfCompiler.Compile(expr);
+        f.cachedFormulaSrc = expr;
+        f.cachedAst = ast;
+        return ast;
+    }
+
+    private static string BuildFormulaSig(BitableTable tbl) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < tbl.fields.Count; i = i + 1) {
+            FieldDef f = tbl.fields[i];
+            sb.Append(f.id);
+            sb.Append(":");
+            sb.Append(((int)f.kind).ToString());
+            sb.Append(":");
+            sb.Append(f.name);
+            if (f.kind == FieldKind.Formula) {
+                sb.Append("=");
+                sb.Append(f.formula == null ? "" : f.formula);
+            }
+            sb.Append(";");
+        }
+        return sb.ToString();
+    }
+
+    private static long HashStrFnv(long h, string s) {
+        if (s == null) { return h; }
+        for (int i = 0; i < s.Length; i = i + 1) {
+            h = (h ^ (long)(s[i] & 255)) * 1099511628211L;
+        }
+        return h;
+    }
+
+    // 零堆分配公式拓扑指纹：避免每次单行 RecalcRecord 拼接 StringBuilder 字符串。
+    private static long ComputeFormulaSigHash(BitableTable tbl) {
+        long h = -3750763034362895579L;
+        for (int i = 0; i < tbl.fields.Count; i = i + 1) {
+            FieldDef f = tbl.fields[i];
+            h = BitableFormulaEngine.HashStrFnv(h, f.id);
+            h = (h ^ (long)((int)f.kind)) * 1099511628211L;
+            h = BitableFormulaEngine.HashStrFnv(h, f.name);
+            if (f.kind == FieldKind.Formula) {
+                h = BitableFormulaEngine.HashStrFnv(h, f.formula);
+            }
+            h = (h ^ 59L) * 1099511628211L;
+        }
+        return h;
+    }
+
+    private static void EnsureFormulaTopo(BitableTable tbl) {
+        long hash = BitableFormulaEngine.ComputeFormulaSigHash(tbl);
+        if (tbl.formulaTopoOrder != null && tbl.formulaCycleIndices != null
+            && tbl.formulaTopoFieldCount == tbl.fields.Count
+            && tbl.formulaTopoHash == hash) {
+            return;
+        }
+        string sig = BitableFormulaEngine.BuildFormulaSig(tbl);
+        if (tbl.formulaTopoSig == sig && tbl.formulaTopoOrder != null && tbl.formulaCycleIndices != null) {
+            tbl.formulaTopoHash = hash;
+            tbl.formulaTopoFieldCount = tbl.fields.Count;
+            return;
+        }
+        int n = tbl.fields.Count;
+        int[] state = new int[n];
+        Dictionary<string, int> nameToIdx = new Dictionary<string, int>();
+        for (int i = 0; i < n; i = i + 1) {
+            string fn = tbl.fields[i].name;
+            if (fn != null && !nameToIdx.ContainsKey(fn)) {
+                nameToIdx.Add(fn, i);
+            }
+        }
+        List<int> topoOrder = new List<int>();
+        List<int> cycles = new List<int>();
+        for (int i = 0; i < n; i = i + 1) {
+            if (tbl.fields[i].kind == FieldKind.Formula && state[i] == 0) {
+                BitableFormulaEngine.DfsOrder(tbl, i, state, topoOrder, nameToIdx, 0);
+            }
+        }
+        for (int i = 0; i < n; i = i + 1) {
+            if (tbl.fields[i].kind == FieldKind.Formula && state[i] == 3) {
+                cycles.Add(i);
+            }
+        }
+        tbl.formulaTopoSig = sig;
+        tbl.formulaTopoHash = hash;
+        tbl.formulaTopoFieldCount = n;
+        tbl.formulaTopoOrder = topoOrder;
+        tbl.formulaCycleIndices = cycles;
+    }
+
+    public static void RecalcAll(BitableTable tbl) {
+        if (tbl == null) { return; }
+        BitableFormulaEngine.EnsureFormulaTopo(tbl);
+        List<int> cycles = tbl.formulaCycleIndices;
+        List<int> topoOrder = tbl.formulaTopoOrder;
+        // 先标环字段为 #CYCLE!
+        for (int i = 0; i < cycles.Count; i = i + 1) {
+            int fi = cycles[i];
+            if (fi < 0 || fi >= tbl.fields.Count) { continue; }
+            string fid = tbl.fields[fi].id;
+            for (int r = 0; r < tbl.records.Count; r = r + 1) {
+                BitableRecord rec = tbl.records[r];
+                long prevUpd = rec.updatedAtMs;
+                rec.SetCell(fid, CellData.FromError("#CYCLE!"));
+                rec.updatedAtMs = prevUpd;
+            }
+        }
+        // 按拓扑序逐字段求值（跨行复用已编译 AST，零重复解析）
+        for (int k = 0; k < topoOrder.Count; k = k + 1) {
+            int fi = topoOrder[k];
+            if (fi < 0 || fi >= tbl.fields.Count) { continue; }
+            FieldDef f = tbl.fields[fi];
+            if (f.kind != FieldKind.Formula) { continue; }
+            BfExpr ast = BitableFormulaEngine.GetCompiled(f);
+            for (int r = 0; r < tbl.records.Count; r = r + 1) {
+                BitableRecord rec = tbl.records[r];
+                long prevUpd = rec.updatedAtMs;
+                BfVal res = ast.Eval(tbl, rec);
+                rec.SetCell(f.id, res.ToCellData());
+                rec.updatedAtMs = prevUpd;
+            }
+        }
+    }
+
+    // 单行精准重算（复用表级拓扑缓存，O(F) 重算该行全部公式字段，不再重复 DFS）。
+    public static void RecalcRecord(BitableTable tbl, BitableRecord rec) {
+        if (tbl == null || rec == null) { return; }
+        int n = tbl.fields.Count;
+        bool hasFormula = false;
+        for (int i = 0; i < n; i = i + 1) {
+            if (tbl.fields[i].kind == FieldKind.Formula) { hasFormula = true; break; }
+        }
+        if (!hasFormula) { return; }
+        BitableFormulaEngine.EnsureFormulaTopo(tbl);
+        List<int> cycles = tbl.formulaCycleIndices;
+        List<int> topoOrder = tbl.formulaTopoOrder;
+        long prevUpd = rec.updatedAtMs;
+        for (int i = 0; i < cycles.Count; i = i + 1) {
+            int fi = cycles[i];
+            if (fi >= 0 && fi < tbl.fields.Count) {
+                rec.SetCell(tbl.fields[fi].id, CellData.FromError("#CYCLE!"));
+            }
+        }
+        for (int k = 0; k < topoOrder.Count; k = k + 1) {
+            int fi = topoOrder[k];
+            if (fi < 0 || fi >= tbl.fields.Count) { continue; }
+            FieldDef f = tbl.fields[fi];
+            if (f.kind != FieldKind.Formula) { continue; }
+            BfExpr ast = BitableFormulaEngine.GetCompiled(f);
+            BfVal res = ast.Eval(tbl, rec);
+            rec.SetCell(f.id, res.ToCellData());
+        }
+        rec.updatedAtMs = prevUpd;
+    }
+
+    private const int MaxDfsDepth = 128;
+
+    private static bool DfsOrder(BitableTable tbl, int idx, int[] state, List<int> order, Dictionary<string, int> nameToIdx, int depth) {
+        if (state[idx] == 2) { return false; }
+        if (state[idx] == 1 || state[idx] == 3 || depth >= BitableFormulaEngine.MaxDfsDepth) {
+            state[idx] = 3;
+            return true;
+        }
+        state[idx] = 1;
+        FieldDef f = tbl.fields[idx];
+        bool hasCycle = false;
+        if (f.kind == FieldKind.Formula) {
+            List<string> refs = BitableFormulaEngine.ExtractFieldRefs(f.formula);
+            for (int i = 0; i < refs.Count; i = i + 1) {
+                int depIdx = 0 - 1;
+                if (nameToIdx != null && nameToIdx.TryGetValue(refs[i], out depIdx)) {
+                    if (depIdx >= 0 && depIdx < tbl.fields.Count && tbl.fields[depIdx].kind == FieldKind.Formula) {
+                        if (BitableFormulaEngine.DfsOrder(tbl, depIdx, state, order, nameToIdx, depth + 1)) {
+                            hasCycle = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (hasCycle) {
+            state[idx] = 3;
+            return true;
+        }
+        state[idx] = 2;
+        order.Add(idx);
+        return false;
+    }
+
+    private static int IndexOfField(BitableTable tbl, string fieldId) {
+        for (int i = 0; i < tbl.fields.Count; i = i + 1) {
+            if (tbl.fields[i].id == fieldId) { return i; }
+        }
+        return 0 - 1;
+    }
+}

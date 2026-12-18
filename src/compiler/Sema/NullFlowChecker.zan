@@ -1,0 +1,284 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Sema;
+
+/// <summary>
+/// S8 nullable-reference flow into non-nullable targets, beyond the local-variable
+/// initializer the type checker already covers (S0203): call / constructor arguments,
+/// `return` values, assignments (locals, fields, properties) and field / property
+/// initializers. A source is possibly null when its recorded type is a nullable reference
+/// (`Foo?`) that flow narrowing did not prove non-null -- the type checker records a
+/// guarded `Foo?` local as `Foo` -- and it carries no postfix `!`. Unannotated reference
+/// types are oblivious by default (null literals into them stay legal, as before); under
+/// --strict-null they are non-nullable in user code, so a `null` literal flowing into them
+/// is reported as well and every report is the error E3108 instead of the warning S0203.
+/// Generic parameters (`T`), `ref`/`out` arguments, `params` arrays and the parameters / fields
+/// of stdlib and package declarations (not annotated yet, so oblivious) are not checked.
+/// Runs after type checking over user (non-stdlib/package) code only.
+/// </summary>
+public class NullFlowChecker {
+    private AstArena arena;
+    private SemaResult sema;
+    private StringInterner interner;
+    private DiagEngine diag;
+    private SourceMap sourceMap;
+    private bool strict;
+    private Dictionary<int, bool> userFileCache;
+    private int curMethodSym;
+
+    private NullFlowChecker(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag,
+                            SourceMap sourceMap, bool strict) {
+        this.arena = arena;
+        this.sema = sema;
+        this.interner = interner;
+        this.diag = diag;
+        this.sourceMap = sourceMap;
+        this.strict = strict;
+        this.userFileCache = new Dictionary<int, bool>();
+        this.curMethodSym = 0;
+    }
+
+    public static void Check(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag,
+                             SourceMap sourceMap, bool strict) {
+        if (arena == null || sema == null || sema.Symbols == null || sema.Types == null || diag == null) {
+            return;
+        }
+        NullFlowChecker c = new NullFlowChecker(arena, sema, interner, diag, sourceMap, strict);
+        c.Run();
+    }
+
+    /// <summary>User code = a real source file outside stdlib/ and packages/ (not a builtin or generated unit).</summary>
+    public static bool IsUserFile(SourceMap sourceMap, int fileId) {
+        if (sourceMap == null || fileId < 0) { return false; }
+        SourceFile sf = sourceMap.GetFile(fileId);
+        if (sf == null || sf.Path == null || sf.Path.StartsWith("<") || sf.Path.EndsWith(".generated.zan")) {
+            return false;
+        }
+        string p = sf.Path.Replace("\\", "/");
+        return !p.Contains("/stdlib/") && !p.Contains("/packages/");
+    }
+
+    private bool IsUserNode(int nodeId) {
+        int fileId = this.arena.GetNode(nodeId).Span.FileId;
+        bool cached = false;
+        if (this.userFileCache.TryGetValue(fileId, out cached)) { return cached; }
+        bool user = NullFlowChecker.IsUserFile(this.sourceMap, fileId);
+        this.userFileCache[fileId] = user;
+        return user;
+    }
+
+    private void Run() {
+        int count = this.sema.Symbols.SymbolCount();
+        for (int sid = 1; sid < count; sid = sid + 1) {
+            Symbol s = this.sema.Symbols.GetSymbol(sid);
+            if (s.AstNodeId < 0 || s.AstNodeId >= this.arena.NodeCount()) { continue; }
+            if (!this.IsUserNode(s.AstNodeId)) { continue; }
+            AstNode decl = this.arena.GetNode(s.AstNodeId);
+            if (s.Kind == SymbolKind.Field && decl.Kind == AstKind.FieldDecl && decl.B >= 0) {
+                this.curMethodSym = 0;
+                this.CheckFlow(decl.B, s.TypeId, "field '" + this.interner.Get(s.NameId) + "'");
+                this.Walk(decl.B, 0);
+            } else if (s.Kind == SymbolKind.Property && decl.Kind == AstKind.PropertyDecl && decl.D >= 0) {
+                this.curMethodSym = 0;
+                this.CheckFlow(decl.D, s.TypeId, "property '" + this.interner.Get(s.NameId) + "'");
+                this.Walk(decl.D, 0);
+            } else if ((s.Kind == SymbolKind.Method || s.Kind == SymbolKind.Ctor) && decl.B >= 0 &&
+                       (decl.Kind == AstKind.MethodDecl || decl.Kind == AstKind.CtorDecl)) {
+                this.curMethodSym = sid;
+                int retTarget = s.Kind == SymbolKind.Method ? this.ReturnTarget(s) : 0;
+                AstNode body = this.arena.GetNode(decl.B);
+                if (body.Kind != AstKind.Block && retTarget > 0) {
+                    this.CheckFlow(decl.B, retTarget, "return value of '" + this.interner.Get(s.NameId) + "'");
+                }
+                this.Walk(decl.B, retTarget);
+            }
+        }
+    }
+
+    // Declared return type (the T of an async Task<T>); 0 when there is nothing to check.
+    private int ReturnTarget(Symbol m) {
+        SemaType ft = this.sema.Types.GetType(m.TypeId);
+        if (ft.Kind != TypeKind.Func || ft.ElemTypeId <= 0) { return 0; }
+        int rt = ft.ElemTypeId;
+        if ((m.Flags & AstFlags.Async()) != 0) {
+            SemaType tt = this.sema.Types.GetType(rt);
+            if (tt.Kind != TypeKind.Task) { return 0; }
+            rt = tt.ElemTypeId;
+        }
+        return rt;
+    }
+
+    // retTarget: the enclosing method's return target, 0 inside lambdas (their returns
+    // belong to the delegate) or for void / unknown.
+    private void Walk(int nodeId, int retTarget) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+        switch (n.Kind) {
+            case AstKind.MethodDecl:
+            case AstKind.ClassDecl:
+            case AstKind.StructDecl:
+                return; // local functions / nested types are their own symbols
+            case AstKind.LambdaExpr:
+                retTarget = 0;
+                break;
+            case AstKind.ReturnStmt:
+                if (retTarget > 0 && n.A >= 0) {
+                    string mn = this.curMethodSym > 0 ? this.interner.Get(this.sema.Symbols.GetSymbol(this.curMethodSym).NameId) : "method";
+                    this.CheckFlow(n.A, retTarget, "return value of '" + mn + "'");
+                }
+                break;
+            case AstKind.Assign:
+                if (n.Op == TokenKind.Eq && n.A >= 0 && n.B >= 0) {
+                    this.CheckAssign(n);
+                }
+                break;
+            case AstKind.VarDecl:
+                // Typed initializers from `T?` sources are S0203 in the type checker already;
+                // only the strict-mode null literal is new here.
+                if (this.strict && n.A >= 0 && n.B >= 0 && this.arena.GetNode(n.B).Kind == AstKind.LitNull) {
+                    int vSym = this.sema.GetNodeSymbol(nodeId);
+                    int vType = vSym > 0 ? this.sema.Symbols.GetSymbol(vSym).TypeId : this.sema.GetNodeType(nodeId);
+                    this.CheckFlow(n.B, vType, "variable '" + this.interner.Get(n.NameId) + "'");
+                }
+                break;
+            case AstKind.Call:
+            case AstKind.NewObj:
+                this.CheckArgs(nodeId, n);
+                break;
+            default:
+                break;
+        }
+        this.Walk(n.A, retTarget);
+        this.Walk(n.B, retTarget);
+        this.Walk(n.C, retTarget);
+        this.Walk(n.D, retTarget);
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            this.Walk(this.arena.GetChild(nodeId, i), retTarget);
+        }
+    }
+
+    private void CheckAssign(AstNode n) {
+        AstNode lhs = this.arena.GetNode(n.A);
+        int lhsSym = this.sema.GetNodeSymbol(n.A);
+        int target = 0;
+        string what = "";
+        if (lhsSym > 0) {
+            Symbol ls = this.sema.Symbols.GetSymbol(lhsSym);
+            bool member = ls.Kind == SymbolKind.Field || ls.Kind == SymbolKind.Property;
+            if (ls.Kind == SymbolKind.Local || ls.Kind == SymbolKind.Param || (member && this.IsUserDecl(ls))) {
+                target = ls.TypeId; // declared type, not the narrowed node type
+                string kind = ls.Kind == SymbolKind.Field ? "field" : ls.Kind == SymbolKind.Property ? "property" : "variable";
+                what = kind + " '" + this.interner.Get(ls.NameId) + "'";
+            }
+        }
+        if (target <= 0 || lhs.Kind == AstKind.IndexAccess) { return; }
+        this.CheckFlow(n.B, target, what);
+    }
+
+    private void CheckArgs(int nodeId, AstNode n) {
+        int called = this.sema.GetNodeSymbol(nodeId);
+        if (called <= 0 && n.Kind == AstKind.Call && n.A >= 0) { called = this.sema.GetNodeSymbol(n.A); }
+        if (called <= 0) { return; }
+        Symbol cs = this.sema.Symbols.GetSymbol(called);
+        if (cs.Kind != SymbolKind.Method && cs.Kind != SymbolKind.Ctor) { return; }
+        // stdlib/package signatures are not annotated yet: their parameters are oblivious.
+        if (!this.IsUserDecl(cs)) { return; }
+        int pc = this.sema.Symbols.GetParamCount(called);
+        if (pc == 0) { return; }
+        int shift = 0;
+        Symbol p0 = this.sema.Symbols.GetSymbol(this.sema.Symbols.GetParam(called, 0));
+        if ((p0.Flags & AstFlags.ThisParam()) != 0 && n.Kind == AstKind.Call && n.A >= 0) {
+            AstNode callee = this.arena.GetNode(n.A);
+            if (callee.Kind == AstKind.MemberAccess && !this.IsTypeExpr(callee.A)) { shift = 1; }
+        }
+        string mName = this.interner.Get(cs.Kind == SymbolKind.Ctor ? this.sema.Symbols.GetSymbol(cs.ParentSymId).NameId : cs.NameId);
+        for (int i = 0; i < n.ListLen && i + shift < pc; i = i + 1) {
+            int argId = this.arena.GetChild(nodeId, i);
+            if (argId < 0) { continue; }
+            AstNode arg = this.arena.GetNode(argId);
+            if (arg.Kind == AstKind.NamedArg || arg.Kind == AstKind.RefExpr) { continue; }
+            Symbol ps = this.sema.Symbols.GetSymbol(this.sema.Symbols.GetParam(called, i + shift));
+            if ((ps.Flags & (AstFlags.Params() | AstFlags.Ref() | AstFlags.Out())) != 0) { continue; }
+            this.CheckFlow(argId, ps.TypeId, "parameter '" + this.interner.Get(ps.NameId) + "' of '" + mName + "'");
+        }
+    }
+
+    private bool IsUserDecl(Symbol s) {
+        return s.AstNodeId >= 0 && s.AstNodeId < this.arena.NodeCount() && this.IsUserNode(s.AstNodeId);
+    }
+
+    private bool IsTypeExpr(int nodeId) {
+        if (nodeId < 0) { return false; }
+        int sym = this.sema.GetNodeSymbol(nodeId);
+        if (sym <= 0) { return false; }
+        return this.sema.Symbols.GetSymbol(sym).IsTypeSymbol();
+    }
+
+    // --- the flow rule -----------------------------------------------------------
+
+    private void CheckFlow(int exprId, int targetType, string what) {
+        if (exprId < 0 || targetType <= 0 || !this.IsNonNullableRef(targetType)) { return; }
+        AstNode e = this.arena.GetNode(exprId);
+        bool nullLit = e.Kind == AstKind.LitNull;
+        if (nullLit) {
+            if (!this.strict) { return; } // unannotated targets are oblivious by default
+        } else {
+            int st = this.sema.GetNodeType(exprId);
+            if (st <= 0 || !this.IsNullableRef(st) || this.HasPostfixBang(exprId)) { return; }
+        }
+        string target = this.sema.Types.FormatType(targetType, this.sema.Symbols, this.interner);
+        string msg = (nullLit ? "null" : "possibly null value") + " flows into non-nullable " + what + " of type '" + target + "'";
+        string hint = "declare the target as '" + target + "?' if null is a valid value; otherwise check for null first, use '??', or assert with a postfix '!'";
+        if (this.strict) {
+            this.diag.Error("E3108", msg + " (--strict-null)", e.Span, hint);
+        } else {
+            this.diag.Warning("S0203", msg, e.Span, hint);
+        }
+    }
+
+    private bool IsNullableRef(int typeId) {
+        SemaType t = this.sema.Types.GetType(typeId);
+        return t.Kind == TypeKind.Nullable && t.ElemTypeId > 0 && this.IsRefKind(t.ElemTypeId);
+    }
+
+    private bool IsNonNullableRef(int typeId) {
+        return this.IsRefKind(typeId);
+    }
+
+    private bool IsRefKind(int typeId) {
+        SemaType t = this.sema.Types.GetType(typeId);
+        switch (t.Kind) {
+            case TypeKind.Class:
+            case TypeKind.Interface:
+            case TypeKind.String:
+            case TypeKind.Array:
+            case TypeKind.Object:
+            case TypeKind.Delegate:
+                return true;
+            case TypeKind.GenericInst: {
+                if (t.SymId <= 0) { return false; }
+                SymbolKind k = this.sema.Symbols.GetSymbol(t.SymId).Kind;
+                return k == SymbolKind.Class || k == SymbolKind.Interface;
+            }
+            default:
+                return false;
+        }
+    }
+
+    // `expr!` (null-forgiving): the parser keeps no node for the postfix bang, so look at the
+    // source text right after the expression, as the type checker does.
+    private bool HasPostfixBang(int exprId) {
+        if (this.sourceMap == null) { return false; }
+        SourceSpan sp = this.arena.GetNode(exprId).Span;
+        if (sp.FileId < 0 || sp.Start < 0 || sp.Length <= 0) { return false; }
+        SourceFile sf = this.sourceMap.GetFile(sp.FileId);
+        if (sf == null || sf.Text == null) { return false; }
+        int pos = sp.Start + sp.Length;
+        int len = sf.Text.Length;
+        while (pos < len && (sf.Text[pos] == ' ' || sf.Text[pos] == '\t')) { pos = pos + 1; }
+        return pos < len && sf.Text[pos] == '!' && (pos + 1 >= len || sf.Text[pos + 1] != '=');
+    }
+}

@@ -1,0 +1,72 @@
+using System;
+using System.Threading;
+
+class Program {
+    static AtomicInt threadErrors = new AtomicInt(0);
+    static AtomicInt timerErrors = new AtomicInt(0);
+    static AtomicInt untyped = new AtomicInt(0);
+    static AtomicInt ticks = new AtomicInt(0);
+    static AtomicInt threads = new AtomicInt(0);
+    static AtomicInt timers = new AtomicInt(0);
+    static AtomicInt callbacks = new AtomicInt(0);
+
+    static void Global(object sender, UnhandledExceptionEventArgs e) {
+        if (e.Source == "thread") { threads.Increment(); }
+        if (e.Source == "timer" && sender is Timer) { timers.Increment(); }
+        if (e.Source == "task.callback") { callbacks.Increment(); }
+    }
+
+    static void BrokenObserver(object sender, UnobservedTaskExceptionEventArgs args) {
+        if (sender is Timer) { throw "observer failed"; }
+        throw new Exception("observer failed");
+    }
+
+    static void Observe(object sender, UnobservedTaskExceptionEventArgs args) {
+        if (args.Exception is FormatException) { threadErrors.Increment(); }
+        if (args.Exception is OverflowException && sender is Timer) { timerErrors.Increment(); }
+        if (args.Exception.Message.Contains("non-Exception value")) { untyped.Increment(); }
+        args.SetObserved();
+    }
+
+    static void Parse() { int value = Int32.Parse("bad"); }
+    static void Untyped() { throw "callback failed"; }
+    static void Tick() {
+        if (ticks.Increment() == 1) { int value = Int32.Parse("99999999999"); }
+        if (ticks.Load() == 2) { throw "tick failed"; }
+    }
+
+    static async void Main() {
+        ExceptionManager.OnUnhandled(Global);
+        TaskScheduler.AddUnobservedTaskException(BrokenObserver);
+        TaskScheduler.AddUnobservedTaskException(Observe);
+        Timer timer = new Timer(5, Tick);
+        try {
+            if (Thread.Start(null) || !Thread.Start(Parse) || !Thread.Start(Untyped) || !timer.Start()) {
+                throw new Exception("callback startup");
+            }
+            TaskScheduler.RunSafe(Untyped);
+            long deadline = Stopwatch.GetMilliseconds() + 3000;
+            while ((threadErrors.Load() == 0 || untyped.Load() < 3 || ticks.Load() < 3) && Stopwatch.GetMilliseconds() < deadline) {
+                await Task.Delay(5);
+            }
+            await timer.StopAsync();
+            if (threadErrors.Load() != 1 || timerErrors.Load() != 1 || ticks.Load() < 3) {
+                throw new Exception("missing exception, duplicate delivery, or pump stopped");
+            }
+            if (untyped.Load() != 3 || TaskScheduler.PublishedExceptionCount != 5 || TaskScheduler.HandlerFailureCount != 5 ||
+                TaskScheduler.UnobservedExceptionCount != 0) { throw new Exception("wrong scheduler counters"); }
+            TaskScheduler.ClearHandlers();
+            ExceptionManager.RemoveUnhandled(Global);
+            if (threads.Load() != 2 || timers.Load() != 2 || callbacks.Load() != 1) {
+                throw new Exception("global exception sources");
+            }
+            if (TaskScheduler.PublishUnobservedException(timer, new Exception("fallback")) ||
+                TaskScheduler.UnobservedExceptionCount != 1 || TaskScheduler.PublishedExceptionCount != 6 ||
+                TaskScheduler.HandlerFailureCount != 5) { throw new Exception("wrong fallback counts"); }
+            Console.WriteLine("background exceptions observed once");
+        } finally {
+            timer.Dispose();
+            TaskScheduler.ClearHandlers();
+        }
+    }
+}

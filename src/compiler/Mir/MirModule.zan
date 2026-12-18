@@ -1,0 +1,1005 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+// Root MIR module owning all lowered functions, string constants, and static global field references.
+public class MirModule {
+    public List<MirFunc> Funcs;
+    public int EntryFuncId;
+    public int StaticInitFuncId;
+    public List<int> StringPool;
+    public List<int> GlobalFields;
+    public List<MirGenericSpec> GenericSpecs;
+    public List<MirClosureInfo> Closures;
+    public List<MirGctxCallInstance> GenericGctxs;
+    public TypeInterner Types;
+    public SymbolTable Symbols;
+    public StringInterner Interner;
+    public TargetSpec Target;
+    public AstArena Arena;
+    public SemaResult Sema;
+
+    public bool HasReachabilityInfo;
+    public bool KeepUserDeclarations;
+    public bool UsesReflectCreateInstance;
+    public bool UsesReflectCreateInstanceDynamic;
+    public HashSet<int> ReflectCreateInstanceSyms;
+    public HashSet<int> ReflectCreateInstanceSpecs;
+    public List<int> TypeStaticInitOrder;
+    public Dictionary<int, int> TypeStaticInitFuncs;
+    public List<int> GenericStaticInitOrder;
+    public Dictionary<int, int> GenericStaticInitFuncs;
+    public HashSet<int> ReachableTypes;
+    public HashSet<int> InstantiatedTypes;
+    public HashSet<int> ReachableGenericSpecs;
+    public HashSet<int> ReachableStaticGlobals;
+    /// fileId -> RuntimeSourceFlags of the pure-Zan runtime sources compiled into this
+    /// module (--runtime-from-source); empty for ordinary builds.
+    public Dictionary<int, int> RuntimeSourceFiles;
+    /// <summary>Static initializer of the runtime sources compiled into the module, or -1.</summary>
+    public int RuntimeStaticInitFuncId;
+
+    private Dictionary<int, int> symToFuncId;
+    private Dictionary<int, int> propGetterFuncId;
+    private Dictionary<int, int> propSetterFuncId;
+    // Synthesized accessors of auto-properties that fill vtable/itable slots, keyed
+    // propSymId * 2 + (accessorKind - 1). Direct accesses keep using the backing field.
+    private Dictionary<int, int> propAutoAccessorFuncId;
+    private Dictionary<int, int> defaultCtorFuncId;
+    private Dictionary<int, int> genericTypeToSpecIdx;
+    private HashSet<int> stringPoolSet;
+    private Dictionary<string, int> tupleShapeSites;
+    private Dictionary<string, int> gctxKeyToId;
+    private Dictionary<long, int> gctxFastKeyToId;
+    public Dictionary<long, int> GenericFuncFastCache;
+
+    public MirModule(TypeInterner types, SymbolTable symbols, StringInterner interner, TargetSpec target) {
+        this.Funcs = new List<MirFunc>();
+        this.EntryFuncId = -1;
+        this.StaticInitFuncId = -1;
+        this.StringPool = new List<int>();
+        this.GlobalFields = new List<int>();
+        this.GenericSpecs = new List<MirGenericSpec>();
+        this.Closures = new List<MirClosureInfo>();
+        this.GenericGctxs = new List<MirGctxCallInstance>();
+        this.tupleShapeSites = new Dictionary<string, int>();
+        this.gctxKeyToId = new Dictionary<string, int>();
+        this.gctxFastKeyToId = new Dictionary<long, int>();
+        this.GenericFuncFastCache = new Dictionary<long, int>();
+        this.Types = types;
+        this.Symbols = symbols;
+        this.Interner = interner;
+        this.Target = target;
+        this.HasReachabilityInfo = false;
+        this.KeepUserDeclarations = false;
+        this.UsesReflectCreateInstance = false;
+        this.UsesReflectCreateInstanceDynamic = false;
+        this.ReflectCreateInstanceSyms = new HashSet<int>();
+        this.ReflectCreateInstanceSpecs = new HashSet<int>();
+        this.TypeStaticInitOrder = new List<int>();
+        this.TypeStaticInitFuncs = new Dictionary<int, int>();
+        this.GenericStaticInitOrder = new List<int>();
+        this.GenericStaticInitFuncs = new Dictionary<int, int>();
+        this.ReachableTypes = new HashSet<int>();
+        this.InstantiatedTypes = new HashSet<int>();
+        this.ReachableGenericSpecs = new HashSet<int>();
+        this.ReachableStaticGlobals = new HashSet<int>();
+        this.RuntimeSourceFiles = new Dictionary<int, int>();
+        this.RuntimeStaticInitFuncId = -1;
+        this.symToFuncId = new Dictionary<int, int>();
+        this.propGetterFuncId = new Dictionary<int, int>();
+        this.propSetterFuncId = new Dictionary<int, int>();
+        this.propAutoAccessorFuncId = new Dictionary<int, int>();
+        this.defaultCtorFuncId = new Dictionary<int, int>();
+        this.genericTypeToSpecIdx = new Dictionary<int, int>();
+        this.stringPoolSet = new HashSet<int>();
+    }
+
+    public int GetOrAddGctxInstance(
+        int canonFuncId,
+        int ownerGenericTypeId,
+        int[] methodTypeArgs,
+        int ownerSymId
+    ) {
+        if (canonFuncId < 0) { return -1; }
+        if (methodTypeArgs == null || methodTypeArgs.Length == 0) {
+            long fastKey = (((long)canonFuncId) << 32) | ((long)ownerGenericTypeId & 4294967295L);
+            int fastExisting = -1;
+            if (this.gctxFastKeyToId.TryGetValue(fastKey, out fastExisting)) {
+                return fastExisting;
+            }
+            int fastId = this.GenericGctxs.Count;
+            this.GenericGctxs.Add(new MirGctxCallInstance(fastId, canonFuncId, ownerGenericTypeId, null, ownerSymId));
+            this.gctxFastKeyToId[fastKey] = fastId;
+            return fastId;
+        }
+        string key = MirGenericGctx.BuildGctxInstanceKey(canonFuncId, ownerGenericTypeId, methodTypeArgs);
+        int existing = -1;
+        if (this.gctxKeyToId.TryGetValue(key, out existing)) {
+            return existing;
+        }
+        int id = this.GenericGctxs.Count;
+        this.GenericGctxs.Add(new MirGctxCallInstance(id, canonFuncId, ownerGenericTypeId, methodTypeArgs, ownerSymId));
+        this.gctxKeyToId[key] = id;
+        return id;
+    }
+
+    public void SetDefaultCtorFunc(int typeSymId, int funcId) {
+        if (typeSymId > 0 && funcId >= 0) {
+            this.defaultCtorFuncId[typeSymId] = funcId;
+        }
+    }
+
+    public int FindDefaultCtorFunc(int typeSymId) {
+        int fid = -1;
+        if (typeSymId > 0 && this.defaultCtorFuncId.TryGetValue(typeSymId, out fid)) {
+            return fid;
+        }
+        return -1;
+    }
+
+    public void SetPropGetterFunc(int propSymId, int funcId) {
+        if (propSymId > 0 && funcId >= 0) {
+            this.propGetterFuncId[propSymId] = funcId;
+        }
+    }
+
+    public int FindPropGetterFunc(int propSymId) {
+        int fid = -1;
+        if (propSymId > 0 && this.propGetterFuncId.TryGetValue(propSymId, out fid)) {
+            return fid;
+        }
+        return -1;
+    }
+
+    public void SetPropSetterFunc(int propSymId, int funcId) {
+        if (propSymId > 0 && funcId >= 0) {
+            this.propSetterFuncId[propSymId] = funcId;
+        }
+    }
+
+    public int FindPropSetterFunc(int propSymId) {
+        int fid = -1;
+        if (propSymId > 0 && this.propSetterFuncId.TryGetValue(propSymId, out fid)) {
+            return fid;
+        }
+        return -1;
+    }
+
+    /// <summary>Itable entry id of an interface property accessor (kind 1 = get, 2 = set): always negative.</summary>
+    public static int EncodeIfacePropAccessor(int propSymId, int accessorKind) {
+        return -(propSymId * 4 + accessorKind);
+    }
+
+    public void SetPropAutoAccessorFunc(int propSymId, int accessorKind, int funcId) {
+        if (propSymId > 0 && funcId >= 0) {
+            this.propAutoAccessorFuncId[propSymId * 2 + accessorKind - 1] = funcId;
+        }
+    }
+
+    public int FindPropAutoAccessorFunc(int propSymId, int accessorKind) {
+        int fid = -1;
+        if (propSymId > 0 && this.propAutoAccessorFuncId.TryGetValue(propSymId * 2 + accessorKind - 1, out fid)) {
+            return fid;
+        }
+        return -1;
+    }
+
+    /// <summary>Function filling a vtable/itable slot for a property accessor: the declared body, else the synthesized auto accessor.</summary>
+    public int FindPropSlotFunc(int propSymId, int accessorKind) {
+        int fid = accessorKind == 1 ? this.FindPropGetterFunc(propSymId) : this.FindPropSetterFunc(propSymId);
+        if (fid >= 0) { return fid; }
+        return this.FindPropAutoAccessorFunc(propSymId, accessorKind);
+    }
+
+    /// <summary>RuntimeSourceFlags of the runtime source file declaring fn, or 0 for program code.</summary>
+    public int RuntimeSourceFlagsOf(MirFunc fn) {
+        if (fn == null) { return 0; }
+        return this.RuntimeSourceFlagsOfSym(fn.SymId);
+    }
+
+    /// <summary>RuntimeSourceFlags of the runtime source file declaring symbol symId, or 0.</summary>
+    public int RuntimeSourceFlagsOfSym(int symId) {
+        if (this.RuntimeSourceFiles.Count == 0 || symId <= 0 || this.Symbols == null || this.Arena == null) {
+            return 0;
+        }
+        Symbol s = this.Symbols.GetSymbol(symId);
+        if (!s.IsValid() || s.AstNodeId < 0) { return 0; }
+        int fileId = this.Arena.GetNode(s.AstNodeId).Span.FileId;
+        int flags = 0;
+        if (this.RuntimeSourceFiles.TryGetValue(fileId, out flags)) { return flags; }
+        return 0;
+    }
+
+    /// <summary>
+    /// Closed-world link resolution for runtime sources compiled into the module: when several
+    /// definitions export the same symbol, a strong [Export] supersedes [Weak] fallbacks, which
+    /// become plain extern declarations of the winning definition (the linker's weak/strong rule).
+    /// Names in externallyDefined (strong definitions codegen emits itself) supersede weak ones too.
+    /// Returns the number of demoted weak definitions.
+    /// </summary>
+    public int ResolveWeakExportDefinitions(HashSet<string> externallyDefined) {
+        if (this.Symbols == null) { return 0; }
+        Dictionary<int, int> winner = new Dictionary<int, int>();
+        for (int f = 0; f < this.Funcs.Count; f = f + 1) {
+            MirFunc fn = this.Funcs[f];
+            if (fn == null || fn.IsExtern || fn.ExternSymbolId <= 0 || fn.SymId <= 0 || fn.Blocks.Count == 0) { continue; }
+            int prev = -1;
+            if (!winner.TryGetValue(fn.ExternSymbolId, out prev)) {
+                winner[fn.ExternSymbolId] = f;
+            } else if (this.IsWeakExportFunc(this.Funcs[prev]) && !this.IsWeakExportFunc(fn)) {
+                winner[fn.ExternSymbolId] = f;
+            }
+        }
+        int demoted = 0;
+        for (int f = 0; f < this.Funcs.Count; f = f + 1) {
+            MirFunc fn = this.Funcs[f];
+            if (fn == null || fn.IsExtern || fn.ExternSymbolId <= 0 || fn.SymId <= 0 || fn.Blocks.Count == 0) { continue; }
+            int w = -1;
+            bool superseded = winner.TryGetValue(fn.ExternSymbolId, out w) && w != f;
+            if (!superseded && externallyDefined != null && this.Interner != null) {
+                superseded = externallyDefined.Contains(this.Interner.Get(fn.ExternSymbolId));
+            }
+            if (superseded && this.IsWeakExportFunc(fn)) {
+                fn.IsExtern = true;
+                fn.Blocks.Clear();
+                demoted = demoted + 1;
+            }
+        }
+        return demoted;
+    }
+
+    /// <summary>
+    /// Removes runtime-source [ModuleInitializer] calls from the static initializer and prunes
+    /// those initializers (a runtime object the prebuilt link would not have pulled in must
+    /// not install itself). Returns the number of dropped initializers.
+    /// </summary>
+    public int DropRuntimeModuleInitializers() {
+        if (this.Symbols == null || this.StaticInitFuncId < 0 || this.StaticInitFuncId >= this.Funcs.Count) { return 0; }
+        HashSet<int> dropped = new HashSet<int>();
+        int droppedCount = 0;
+        for (int f = 0; f < this.Funcs.Count; f = f + 1) {
+            MirFunc fn = this.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.SymId <= 0 || this.RuntimeSourceFlagsOf(fn) == 0) { continue; }
+            Symbol s = this.Symbols.GetSymbol(fn.SymId);
+            if (s.IsValid() && (s.ExtraFlags & SymExtraFlags.ModuleInitializer()) != 0) {
+                dropped.Add(f);
+                droppedCount = droppedCount + 1;
+                fn.IsPruned = true;
+            }
+        }
+        if (droppedCount == 0) { return 0; }
+        MirFunc init = this.Funcs[this.StaticInitFuncId];
+        for (int b = 0; b < init.Blocks.Count; b = b + 1) {
+            MirBlock blk = init.Blocks[b];
+            for (int k = blk.Insts.Count - 1; k >= 0; k = k - 1) {
+                MirInst inst = blk.Insts[k];
+                if (inst.Op == MirOp.Call && (inst.Flags & MirInstFlags.DirectFuncId()) != 0 && dropped.Contains(inst.SymId)) {
+                    blk.Insts.RemoveAt(k);
+                }
+            }
+        }
+        return droppedCount;
+    }
+
+    /// <summary>
+    /// Moves the runtime sources' type initializers out of the program's static initializer
+    /// into their own function (RuntimeStaticInitFuncId), which main calls before it registers
+    /// the dtor/field-graph tables with the runtime. A prebuilt runtime has its statics set
+    /// before main; compiled in, its `s_dtorTable = 0`-style initializers would otherwise run
+    /// after the registration and wipe it. Returns the number of moved initializers.
+    /// </summary>
+    public int HoistRuntimeStaticInits() {
+        if (this.StaticInitFuncId < 0 || this.StaticInitFuncId >= this.Funcs.Count) { return 0; }
+        MirFunc init = this.Funcs[this.StaticInitFuncId];
+        if (init == null || init.Blocks.Count == 0) { return 0; }
+        MirBlock blk = init.Blocks[0];
+        List<MirInst> moved = new List<MirInst>();
+        for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+            MirInst inst = blk.Insts[k];
+            if (inst.Op != MirOp.Call || (inst.Flags & MirInstFlags.DirectFuncId()) == 0) { continue; }
+            if (inst.SymId < 0 || inst.SymId >= this.Funcs.Count) { continue; }
+            MirFunc callee = this.Funcs[inst.SymId];
+            if (callee == null || !callee.IsStaticInit) { continue; }
+            if (this.RuntimeSourceFlagsOfSym(callee.OwnerTypeSymId) == 0) { continue; }
+            moved.Add(inst);
+        }
+        if (moved.Count == 0) { return 0; }
+        for (int k = blk.Insts.Count - 1; k >= 0; k = k - 1) {
+            if (moved.Contains(blk.Insts[k])) { blk.Insts.RemoveAt(k); }
+        }
+        int nameId = this.Interner != null ? this.Interner.Intern("zan_runtime_static_init") : 0;
+        MirFunc rtInit = new MirFunc(0, 0, nameId, 0, this.Types.TypeVoid);
+        rtInit.IsStatic = true;
+        rtInit.IsStaticInit = true;
+        int fid = this.AddFunc(rtInit);
+        int bb = rtInit.AddBlock();
+        MirBlock rtBlk = rtInit.Blocks[bb];
+        for (int k = 0; k < moved.Count; k = k + 1) { rtBlk.AddInst(moved[k]); }
+        rtBlk.SetTerm(MirTerm.MakeReturn(-1, SourceSpan.Invalid()));
+        this.RuntimeStaticInitFuncId = fid;
+        return moved.Count;
+    }
+
+    private bool IsWeakExportFunc(MirFunc fn) {
+        if (fn == null || fn.SymId <= 0) { return false; }
+        Symbol s = this.Symbols.GetSymbol(fn.SymId);
+        return s.IsValid() && (s.ExtraFlags & SymExtraFlags.WeakExport()) != 0;
+    }
+
+    public int AddFunc(MirFunc fn) {
+        int id = this.Funcs.Count;
+        fn.FuncId = id;
+        this.Funcs.Add(fn);
+        if (fn.SymId > 0 && !fn.IsSpecialized && !fn.IsClosure && !this.symToFuncId.ContainsKey(fn.SymId)) {
+            this.symToFuncId[fn.SymId] = id;
+        }
+        if (fn.IsEntry) {
+            this.EntryFuncId = id;
+        }
+        return id;
+    }
+
+    public int AddGenericSpec(MirGenericSpec spec) {
+        int idx = this.GenericSpecs.Count;
+        spec.SpecId = idx + 1;
+        this.GenericSpecs.Add(spec);
+        if (spec.GenericTypeId > 0) {
+            this.genericTypeToSpecIdx[spec.GenericTypeId] = idx;
+        }
+        return spec.SpecId;
+    }
+
+    public MirGenericSpec FindGenericSpec(int genericTypeId) {
+        int idx = -1;
+        if (genericTypeId > 0 && this.genericTypeToSpecIdx.TryGetValue(genericTypeId, out idx)) {
+            if (idx >= 0 && idx < this.GenericSpecs.Count) {
+                return this.GenericSpecs[idx];
+            }
+        }
+        return null;
+    }
+
+    public MirGenericSpec GetGenericSpecById(int specId) {
+        int idx = specId - 1;
+        if (idx >= 0 && idx < this.GenericSpecs.Count) {
+            return this.GenericSpecs[idx];
+        }
+        return null;
+    }
+
+    public int AddClosure(MirClosureInfo info) {
+        int id = this.Closures.Count;
+        info.ClosureId = id;
+        this.Closures.Add(info);
+        return id;
+    }
+
+    // Raw tuple objects with ARC slots share the heap-env layout of closures: one env entry per
+    // distinct (slot offset, slot type) shape, whose site id (0x002xxxxx) selects a destructor
+    // that releases those slots and a field-graph entry for the cycle collector. `key` names the
+    // shape; returns the site id to stamp on the tuple allocation.
+    public int GetOrAddTupleShapeSite(string key, List<int> slotOffsets, List<int> slotTypes, int payloadSize, int objTypeId) {
+        int site = 0;
+        if (this.tupleShapeSites.TryGetValue(key, out site)) { return site; }
+        site = 0x00200000 + this.Closures.Count + 1;
+        MirClosureInfo info = new MirClosureInfo(0, -1, objTypeId, site);
+        info.EnvPayloadSize = payloadSize;
+        for (int i = 0; i < slotOffsets.Count; i = i + 1) {
+            info.CaptureOffsets.Add(slotOffsets[i]);
+            info.CaptureTypes.Add(slotTypes[i]);
+        }
+        this.AddClosure(info);
+        this.tupleShapeSites[key] = site;
+        return site;
+    }
+
+    public MirClosureInfo GetClosure(int closureId) {
+        if (closureId >= 0 && closureId < this.Closures.Count) {
+            return this.Closures[closureId];
+        }
+        return null;
+    }
+
+    public int LookupFuncBySym(int symId) {
+        if (symId <= 0) { return -1; }
+        int fid = -1;
+        if (this.symToFuncId.TryGetValue(symId, out fid)) {
+            return fid;
+        }
+        return -1;
+    }
+
+    public void RegisterString(int strId) {
+        if (strId <= 0) { return; }
+        if (this.stringPoolSet.Add(strId)) {
+            this.StringPool.Add(strId);
+        }
+    }
+
+    public void AddGlobalField(int fieldSymId) {
+        if (fieldSymId <= 0) { return; }
+        this.GlobalFields.Add(fieldSymId);
+    }
+
+    public void RegisterTypeStaticInit(int ownerTypeSymId, int funcId) {
+        if (ownerTypeSymId <= 0 || funcId < 0) { return; }
+        if (!this.TypeStaticInitFuncs.ContainsKey(ownerTypeSymId)) {
+            this.TypeStaticInitOrder.Add(ownerTypeSymId);
+        }
+        this.TypeStaticInitFuncs[ownerTypeSymId] = funcId;
+    }
+
+    public int GetTypeStaticInitFunc(int ownerTypeSymId) {
+        int fid = -1;
+        if (ownerTypeSymId > 0 && this.TypeStaticInitFuncs.TryGetValue(ownerTypeSymId, out fid)) {
+            return fid;
+        }
+        return -1;
+    }
+
+    public void RegisterGenericStaticInit(int specId, int funcId) {
+        if (specId <= 0 || funcId < 0) { return; }
+        if (!this.GenericStaticInitFuncs.ContainsKey(specId)) {
+            this.GenericStaticInitOrder.Add(specId);
+        }
+        this.GenericStaticInitFuncs[specId] = funcId;
+    }
+
+    public int GetGenericStaticInitFunc(int specId) {
+        int fid = -1;
+        if (specId > 0 && this.GenericStaticInitFuncs.TryGetValue(specId, out fid)) {
+            return fid;
+        }
+        return -1;
+    }
+
+    public bool IsTypeReachable(int typeSymId) {
+        if (!this.HasReachabilityInfo) { return true; }
+        return typeSymId > 0 && this.ReachableTypes.Contains(typeSymId);
+    }
+
+    public bool IsTypeInstantiated(int typeSymId) {
+        if (!this.HasReachabilityInfo) { return true; }
+        return typeSymId > 0 && this.InstantiatedTypes.Contains(typeSymId);
+    }
+
+    public bool IsGenericSpecReachable(int specId) {
+        if (!this.HasReachabilityInfo) { return true; }
+        return specId > 0 && this.ReachableGenericSpecs.Contains(specId);
+    }
+
+    public bool IsStaticGlobalReachable(int fieldSymId) {
+        if (!this.HasReachabilityInfo) { return true; }
+        return fieldSymId > 0 && this.ReachableStaticGlobals.Contains(fieldSymId);
+    }
+
+    public string Dump() {
+        return this.Dump(this.Interner);
+    }
+
+    public string Dump(StringInterner interner) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("; Zan MIR Module");
+        if (this.Target != null) {
+            sb.Append(" target=");
+            sb.Append(this.Target.Triple);
+        }
+        sb.Append(" funcs=");
+        sb.Append(Convert.ToString(this.Funcs.Count));
+        sb.Append(" entry=");
+        sb.Append(Convert.ToString(this.EntryFuncId));
+        sb.Append("\n");
+
+        if (this.GlobalFields.Count > 0) {
+            sb.Append("; globals: ");
+            for (int i = 0; i < this.GlobalFields.Count; i = i + 1) {
+                if (i > 0) { sb.Append(", "); }
+                sb.Append(this.FormatSymName(this.GlobalFields[i], interner));
+            }
+            sb.Append("\n");
+        }
+
+        for (int i = 0; i < this.Funcs.Count; i = i + 1) {
+            sb.Append("\n");
+            this.DumpFunc(sb, this.Funcs[i], interner);
+        }
+        return sb.ToString();
+    }
+
+    private void DumpFunc(StringBuilder sb, MirFunc fn, StringInterner interner) {
+        if (fn.IsEntry) { sb.Append("[entry] "); }
+        if (fn.IsExtern) { sb.Append("extern "); }
+        if (fn.IsAsync) { sb.Append("async "); }
+        if (fn.IsStatic) { sb.Append("static "); }
+        if (fn.SymId > 0 && this.Symbols != null && fn.SymId < this.Symbols.SymbolCount()) {
+            Symbol fsym = this.Symbols.GetSymbol(fn.SymId);
+            if (fsym.Kind == SymbolKind.Dtor) {
+                sb.Append("dtor ");
+            }
+        }
+        sb.Append("fn @");
+        sb.Append(this.FormatFuncName(fn, interner));
+        sb.Append("(");
+
+        bool firstParam = true;
+        for (int i = 0; i < fn.Locals.Count; i = i + 1) {
+            MirLocal loc = fn.Locals[i];
+            if (!loc.IsParam) { continue; }
+            if (!firstParam) { sb.Append(", "); }
+            firstParam = false;
+            sb.Append("%");
+            sb.Append(Convert.ToString(loc.Id));
+            sb.Append(": ");
+            sb.Append(this.FormatType(loc.TypeId, interner));
+        }
+
+        sb.Append(") -> ");
+        sb.Append(this.FormatType(fn.ReturnTypeId, interner));
+
+        if (fn.IsExtern || fn.Blocks.Count == 0) {
+            sb.Append(";\n");
+            return;
+        }
+
+        sb.Append(" {\n");
+        for (int i = 0; i < fn.Locals.Count; i = i + 1) {
+            MirLocal loc = fn.Locals[i];
+            if (loc.IsParam) { continue; }
+            sb.Append("  let ");
+            if (loc.IsMut) { sb.Append("mut "); }
+            sb.Append("%");
+            sb.Append(Convert.ToString(loc.Id));
+            if (loc.NameId > 0 && interner != null) {
+                sb.Append(" /*");
+                sb.Append(interner.Get(loc.NameId));
+                sb.Append("*/");
+            }
+            sb.Append(": ");
+            sb.Append(this.FormatType(loc.TypeId, interner));
+            if (loc.NeedsArc) { sb.Append(" [arc]"); }
+            if (loc.StackPromoted) { sb.Append(" [stack_promoted]"); }
+            sb.Append(";\n");
+        }
+
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            sb.Append("  bb");
+            sb.Append(Convert.ToString(blk.Id));
+            if (blk.IsUnwind) { sb.Append(" [unwind]"); }
+            sb.Append(":\n");
+            for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                sb.Append("    ");
+                this.DumpInst(sb, fn, blk.Insts[k], interner);
+                sb.Append("\n");
+            }
+            sb.Append("    ");
+            this.DumpTerm(sb, fn, blk.Term, interner);
+            sb.Append("\n");
+        }
+        sb.Append("}\n");
+    }
+
+    private void DumpInst(StringBuilder sb, MirFunc fn, MirInst inst, StringInterner interner) {
+        if (inst.DstLocal >= 0) {
+            sb.Append("%");
+            sb.Append(Convert.ToString(inst.DstLocal));
+            sb.Append(" = ");
+        }
+        sb.Append(MirModule.OpName(inst.Op));
+
+        switch (inst.Op) {
+            case MirOp.ConstInt:
+                sb.Append(" ");
+                sb.Append(Convert.ToString(inst.IntVal));
+                break;
+            case MirOp.ConstFloat:
+                sb.Append(" ");
+                sb.Append(Convert.ToString(inst.FloatVal));
+                break;
+            case MirOp.ConstBool:
+                sb.Append(inst.IntVal != 0L ? " true" : " false");
+                break;
+            case MirOp.ConstString:
+                sb.Append(" \"");
+                if (interner != null && inst.StrId > 0) {
+                    sb.Append(interner.Get(inst.StrId));
+                } else {
+                    sb.Append("str#");
+                    sb.Append(Convert.ToString(inst.StrId));
+                }
+                sb.Append("\"");
+                break;
+            case MirOp.ConstNull:
+                sb.Append(" : ");
+                sb.Append(this.FormatType(inst.TypeId, interner));
+                break;
+            case MirOp.Copy:
+            case MirOp.Move:
+            case MirOp.Load:
+            case MirOp.AddrOfLocal:
+            case MirOp.WeakLoad:
+            case MirOp.Retain:
+            case MirOp.Release:
+            case MirOp.WeakRetain:
+            case MirOp.WeakRelease:
+            case MirOp.Drop:
+                sb.Append(" %");
+                sb.Append(Convert.ToString(inst.SrcA));
+                break;
+            case MirOp.Store:
+                sb.Append(" *%");
+                sb.Append(Convert.ToString(inst.SrcA));
+                sb.Append(", %");
+                sb.Append(Convert.ToString(inst.SrcB));
+                break;
+            case MirOp.BoundsCheck:
+                sb.Append(" %");
+                sb.Append(Convert.ToString(inst.SrcA));
+                sb.Append("[");
+                sb.Append("%");
+                sb.Append(Convert.ToString(inst.SrcB));
+                sb.Append("]");
+                break;
+            case MirOp.GetField:
+            case MirOp.FieldAddr:
+                if (inst.SrcA >= 0) {
+                    sb.Append(" %");
+                    sb.Append(Convert.ToString(inst.SrcA));
+                } else {
+                    sb.Append(" static");
+                }
+                sb.Append(".");
+                if ((inst.Flags & MirInstFlags.ArrayLength()) != 0 || (inst.Flags & MirInstFlags.StringLength()) != 0) {
+                    sb.Append("Length");
+                } else if (inst.SymId > 0) {
+                    sb.Append(this.FormatSymName(inst.SymId, interner));
+                } else {
+                    sb.Append("#");
+                    sb.Append(Convert.ToString(inst.FieldIdx));
+                }
+                break;
+            case MirOp.SetField:
+                if (inst.SrcA >= 0) {
+                    sb.Append(" %");
+                    sb.Append(Convert.ToString(inst.SrcA));
+                } else {
+                    sb.Append(" static");
+                }
+                sb.Append(".");
+                sb.Append(inst.SymId > 0 ? this.FormatSymName(inst.SymId, interner) : ("#" + Convert.ToString(inst.FieldIdx)));
+                sb.Append(" = %");
+                sb.Append(Convert.ToString(inst.SrcB));
+                break;
+            case MirOp.GetElem:
+            case MirOp.IndexAddr:
+                sb.Append(" %");
+                sb.Append(Convert.ToString(inst.SrcA));
+                sb.Append("[%");
+                sb.Append(Convert.ToString(inst.SrcB));
+                sb.Append("]");
+                break;
+            case MirOp.SetElem:
+                sb.Append(" %");
+                sb.Append(Convert.ToString(inst.SrcA));
+                sb.Append("[%");
+                sb.Append(Convert.ToString(inst.SrcB));
+                sb.Append("] = %");
+                sb.Append(Convert.ToString(inst.SrcC));
+                break;
+            case MirOp.Unary:
+                sb.Append(" ");
+                sb.Append(TokenTable.KindName(inst.TokenOp));
+                sb.Append(" %");
+                sb.Append(Convert.ToString(inst.SrcA));
+                break;
+            case MirOp.Binary:
+            case MirOp.Cmp:
+                sb.Append(" ");
+                sb.Append(TokenTable.KindName(inst.TokenOp));
+                sb.Append(" %");
+                sb.Append(Convert.ToString(inst.SrcA));
+                sb.Append(", %");
+                sb.Append(Convert.ToString(inst.SrcB));
+                break;
+            case MirOp.Cast:
+            case MirOp.AsInst:
+                sb.Append(" %");
+                sb.Append(Convert.ToString(inst.SrcA));
+                sb.Append(" as ");
+                sb.Append(this.FormatType(inst.TypeId, interner));
+                break;
+            case MirOp.IsInst:
+                sb.Append(" %");
+                sb.Append(Convert.ToString(inst.SrcA));
+                sb.Append(" is ");
+                sb.Append(this.FormatType(inst.FieldIdx, interner));
+                break;
+            case MirOp.SizeOf:
+                sb.Append(" ");
+                sb.Append(this.FormatType(inst.FieldIdx, interner));
+                sb.Append(" (");
+                sb.Append(Convert.ToString(inst.IntVal));
+                sb.Append("B)");
+                break;
+            case MirOp.TypeOf:
+                sb.Append(" ");
+                sb.Append(this.FormatType(inst.FieldIdx, interner));
+                break;
+            case MirOp.NewObj:
+                sb.Append(" ");
+                sb.Append(this.FormatType(inst.TypeId, interner));
+                break;
+            case MirOp.NewArray:
+                sb.Append(" ");
+                sb.Append(this.FormatType(inst.FieldIdx, interner));
+                sb.Append("[%");
+                sb.Append(Convert.ToString(inst.SrcA));
+                sb.Append("]");
+                break;
+            case MirOp.Call:
+            case MirOp.CallVirtual:
+                sb.Append(" @");
+                if ((inst.Flags & MirInstFlags.DirectFuncId()) != 0) {
+                    sb.Append("fn#");
+                    sb.Append(Convert.ToString(inst.SymId));
+                } else {
+                    sb.Append(this.FormatSymName(inst.SymId, interner));
+                }
+                if (inst.Op == MirOp.CallVirtual && inst.FieldIdx >= 0) {
+                    sb.Append("[vslot=");
+                    sb.Append(Convert.ToString(inst.FieldIdx));
+                    sb.Append("]");
+                }
+                this.DumpArgs(sb, fn, inst.ArgStart, inst.ArgLen);
+                break;
+            case MirOp.CallIndirect:
+                sb.Append(" %");
+                sb.Append(Convert.ToString(inst.SrcA));
+                this.DumpArgs(sb, fn, inst.ArgStart, inst.ArgLen);
+                break;
+            case MirOp.MakeClosure:
+                sb.Append(" #");
+                sb.Append(Convert.ToString(inst.FieldIdx));
+                this.DumpArgs(sb, fn, inst.ArgStart, inst.ArgLen);
+                break;
+            case MirOp.EhPop:
+                sb.Append(" frame#");
+                sb.Append(Convert.ToString(inst.FieldIdx));
+                break;
+            case MirOp.StrConcat:
+                if (inst.ArgLen > 0) {
+                    sb.Append(" (");
+                    this.DumpArgs(sb, fn, inst.ArgStart, inst.ArgLen);
+                    sb.Append(")");
+                } else {
+                    sb.Append(" %");
+                    sb.Append(Convert.ToString(inst.SrcA));
+                    sb.Append(", %");
+                    sb.Append(Convert.ToString(inst.SrcB));
+                    if (inst.SrcC >= 0) {
+                        sb.Append(", %");
+                        sb.Append(Convert.ToString(inst.SrcC));
+                    }
+                }
+                break;
+            case MirOp.BlockingStatus:
+                sb.Append(" %");
+                sb.Append(Convert.ToString(inst.SrcA));
+                break;
+            case MirOp.Phi:
+                sb.Append(" (");
+                for (int pi = 0; pi + 1 < inst.ArgLen; pi = pi + 2) {
+                    if (pi > 0) { sb.Append(", "); }
+                    sb.Append("bb");
+                    sb.Append(Convert.ToString(fn.ArgPool[inst.ArgStart + pi]));
+                    sb.Append(": %");
+                    sb.Append(Convert.ToString(fn.ArgPool[inst.ArgStart + pi + 1]));
+                }
+                sb.Append(")");
+                break;
+            case MirOp.GctxSlot:
+                if (inst.SrcA < 0) {
+                    sb.Append(" const @gctx_");
+                    sb.Append(Convert.ToString(inst.FieldIdx));
+                } else {
+                    sb.Append(" %");
+                    sb.Append(Convert.ToString(inst.SrcA));
+                    sb.Append("[");
+                    sb.Append(Convert.ToString(inst.FieldIdx));
+                    sb.Append("]");
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    private void DumpTerm(StringBuilder sb, MirFunc fn, MirTerm term, StringInterner interner) {
+        switch (term.Kind) {
+            case MirTermKind.Unreachable:
+                sb.Append("unreachable");
+                break;
+            case MirTermKind.Goto:
+                sb.Append("goto -> bb");
+                sb.Append(Convert.ToString(term.TargetA));
+                break;
+            case MirTermKind.Branch:
+                sb.Append("branch %");
+                sb.Append(Convert.ToString(term.CondLocal));
+                sb.Append(" ? bb");
+                sb.Append(Convert.ToString(term.TargetA));
+                sb.Append(" : bb");
+                sb.Append(Convert.ToString(term.TargetB));
+                break;
+            case MirTermKind.Switch:
+                sb.Append("switch %");
+                sb.Append(Convert.ToString(term.CondLocal));
+                sb.Append(" [");
+                for (int i = 0; i < term.CaseLen; i = i + 1) {
+                    if (i > 0) { sb.Append(", "); }
+                    MirSwitchCase sc = fn.SwitchCases[term.CaseStart + i];
+                    sb.Append(Convert.ToString(sc.Value));
+                    sb.Append(": bb");
+                    sb.Append(Convert.ToString(sc.TargetBlock));
+                }
+                sb.Append(", default: bb");
+                sb.Append(Convert.ToString(term.TargetA));
+                sb.Append("]");
+                break;
+            case MirTermKind.Return:
+                sb.Append("return");
+                if (term.RetLocal >= 0) {
+                    sb.Append(" %");
+                    sb.Append(Convert.ToString(term.RetLocal));
+                }
+                break;
+            case MirTermKind.Throw:
+                sb.Append("throw");
+                if (term.RetLocal >= 0) {
+                    sb.Append(" %");
+                    sb.Append(Convert.ToString(term.RetLocal));
+                }
+                break;
+            case MirTermKind.Invoke:
+                if (term.RetLocal >= 0) {
+                    sb.Append("%");
+                    sb.Append(Convert.ToString(term.RetLocal));
+                    sb.Append(" = ");
+                }
+                sb.Append("invoke @");
+                sb.Append(this.FormatSymName(term.CallSymId, interner));
+                this.DumpArgs(sb, fn, term.ArgStart, term.ArgLen);
+                sb.Append(" -> normal bb");
+                sb.Append(Convert.ToString(term.TargetA));
+                sb.Append(" unwind bb");
+                sb.Append(Convert.ToString(term.TargetB));
+                break;
+            case MirTermKind.TryEnter:
+                sb.Append("try_enter frame#");
+                sb.Append(Convert.ToString(term.CallSymId));
+                sb.Append(" -> try bb");
+                sb.Append(Convert.ToString(term.TargetA));
+                sb.Append(" unwind bb");
+                sb.Append(Convert.ToString(term.TargetB));
+                break;
+        }
+    }
+
+    private void DumpArgs(StringBuilder sb, MirFunc fn, int argStart, int argLen) {
+        sb.Append("(");
+        for (int i = 0; i < argLen; i = i + 1) {
+            if (i > 0) { sb.Append(", "); }
+            sb.Append("%");
+            sb.Append(Convert.ToString(fn.ArgPool[argStart + i]));
+        }
+        sb.Append(")");
+    }
+
+    private string FormatType(int typeId, StringInterner interner) {
+        if (this.Types == null) { return "type#" + Convert.ToString(typeId); }
+        return this.Types.FormatType(typeId, this.Symbols, interner);
+    }
+
+    private string FormatFuncName(MirFunc fn, StringInterner interner) {
+        if (fn.SymId > 0 && this.Symbols != null) {
+            Symbol s = this.Symbols.GetSymbol(fn.SymId);
+            if (interner != null && s.FullNameId > 0) {
+                return interner.Get(s.FullNameId);
+            }
+            if (interner != null && fn.NameId > 0) {
+                return interner.Get(fn.NameId);
+            }
+        }
+        if (interner != null && fn.NameId > 0) {
+            return interner.Get(fn.NameId);
+        }
+        return "fn#" + Convert.ToString(fn.FuncId);
+    }
+
+    private string FormatSymName(int symId, StringInterner interner) {
+        if (symId <= 0 || this.Symbols == null) {
+            return "sym#" + Convert.ToString(symId);
+        }
+        Symbol s = this.Symbols.GetSymbol(symId);
+        if (interner != null) {
+            if (s.FullNameId > 0) { return interner.Get(s.FullNameId); }
+            if (s.NameId > 0) { return interner.Get(s.NameId); }
+        }
+        return "sym#" + Convert.ToString(symId);
+    }
+
+    public static string OpName(MirOp op) {
+        switch (op) {
+            case MirOp.Nop: return "nop";
+            case MirOp.ConstInt: return "const_int";
+            case MirOp.ConstFloat: return "const_float";
+            case MirOp.ConstBool: return "const_bool";
+            case MirOp.ConstString: return "const_str";
+            case MirOp.ConstNull: return "const_null";
+            case MirOp.Copy: return "copy";
+            case MirOp.Move: return "move";
+            case MirOp.Load: return "load";
+            case MirOp.Store: return "store";
+            case MirOp.AddrOfLocal: return "addr_of";
+            case MirOp.FieldAddr: return "field_addr";
+            case MirOp.IndexAddr: return "index_addr";
+            case MirOp.GetField: return "get_field";
+            case MirOp.SetField: return "set_field";
+            case MirOp.GetElem: return "get_elem";
+            case MirOp.SetElem: return "set_elem";
+            case MirOp.Unary: return "unary";
+            case MirOp.Binary: return "binary";
+            case MirOp.Cmp: return "cmp";
+            case MirOp.Cast: return "cast";
+            case MirOp.SizeOf: return "sizeof";
+            case MirOp.NewObj: return "new_obj";
+            case MirOp.NewArray: return "new_array";
+            case MirOp.IsInst: return "is_inst";
+            case MirOp.AsInst: return "as_inst";
+            case MirOp.Call: return "call";
+            case MirOp.CallVirtual: return "call_virtual";
+            case MirOp.CallIndirect: return "call_indirect";
+            case MirOp.Retain: return "retain";
+            case MirOp.Release: return "release";
+            case MirOp.WeakRetain: return "weak_retain";
+            case MirOp.WeakRelease: return "weak_release";
+            case MirOp.WeakLoad: return "weak_load";
+            case MirOp.Drop: return "drop";
+            case MirOp.LandingPad: return "landing_pad";
+            case MirOp.GetException: return "get_exception";
+            case MirOp.StrConcat: return "str_concat";
+            case MirOp.MakeClosure: return "make_closure";
+            case MirOp.EhPop: return "eh_pop";
+            case MirOp.BoundsCheck: return "bounds_check";
+            case MirOp.Await: return "await";
+            case MirOp.AsyncFrameAlloc: return "async_frame_alloc";
+            case MirOp.AsyncSuspend: return "async_suspend";
+            case MirOp.AsyncComplete: return "async_complete";
+            case MirOp.AsyncWait: return "async_wait";
+            case MirOp.TypeOf: return "typeof";
+            case MirOp.AsyncPreemptPoll: return "async_preempt_poll";
+            case MirOp.EhSetCurrent: return "eh_set_current";
+            case MirOp.BlockingStart: return "blocking_start";
+            case MirOp.BlockingStatus: return "blocking_status";
+            case MirOp.Phi: return "phi";
+            case MirOp.GctxSlot: return "gctx_slot";
+            default: return "op#" + Convert.ToString((int)op);
+        }
+    }
+}
+
+/// Per-file flags of pure-Zan runtime sources compiled into a program (--runtime-from-source),
+/// mirroring how CMake builds each prebuilt runtime object.
+public static class RuntimeSourceFlags {
+    /// The file is a runtime source (its exports are closed-world: internal linkage).
+    public const int Runtime = 1;
+    /// The prebuilt object is built at -O2; otherwise -Os (functions get `optsize`).
+    public const int SpeedOpt = 2;
+    /// The prebuilt object is built with --no-runtime-checks.
+    public const int NoChecks = 4;
+}

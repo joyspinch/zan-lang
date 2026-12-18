@@ -1,0 +1,423 @@
+using System;
+using Zan.Gui.Backend;
+namespace Zan.Gui;
+public partial class App {
+    void RenderFrameOverlays() {
+        if (!this.ContinuePreparedFrame()) { return; }
+        RunOverlays();
+        if (!this.ContinuePreparedFrame()) { return; }
+        this.MarkNativeOccluderPass();
+        Widget.Tooltip.Flush(this);
+        if (!this.ContinuePreparedFrame()) { return; }
+        List<AppHookFn> presentTails = App.PresentTails();
+        if (presentTails != null) {
+            for (int i = 0; i < presentTails.Count; i = i + 1) {
+                if (!this.ContinuePreparedFrame()) { return; }
+                this.MarkNativeOccluderPass();
+                presentTails[i](this);
+                if (!this.ContinuePreparedFrame()) { return; }
+            }
+        }
+        if (preparedHostFrameValid && preparedHostTicket == null) {
+            if (!this.WriteBackModelHosts()) { this.AbortPreparationFrame(); return; }
+            if (!this.ContinuePreparedFrame()) { return; }
+        }
+    }
+    void PresentFrame() {
+        this.DiagFramePresent();
+        this.TraceFullPresent(21, true);
+        if (!this.ContinuePreparedFrame()) {
+            this.TraceFullPresent(22, true);
+            return;
+        }
+        if (window.GetHandle() == 0) { this.EndOffscreenFrame(); return; }
+        this.TraceFullPresent(23, true);
+        this.RenderFrameOverlays();
+        this.TraceFullPresent(23, false);
+        if (!this.ContinuePreparedFrame()) {
+            this.TraceFullPresent(22, true);
+            return;
+        }
+        this.TraceFullPresent(24, true);
+        NativeLayer.Flush(this);
+        this.TraceFullPresent(24, false);
+        if (!this.ContinuePreparedFrame()) {
+            this.TraceFullPresent(22, true);
+            return;
+        }
+        this.TraceFullPresent(26, true);
+        int blurMiss = Canvas.TakeBlurPartialMiss();
+        if (Damage.partialFrame) {
+            canvas.PopClip();
+            if (blurMiss > 0) {
+                Damage.blurMissStreak = Damage.blurMissStreak + 1;
+                if (!this.Damage.WidenDamageToGlass() || Damage.blurMissStreak >= 2) {
+                    Damage.partialBlocked = true;
+                    Damage.forceFullNext = true;
+                    Damage.blurMissStreak = 0;
+                }
+                needsRedraw = true;
+            } else {
+                Damage.blurMissStreak = 0;
+            }
+            window.PresentDirty(Damage.presentX, Damage.presentY, Damage.presentW, Damage.presentH);
+            if (frameDiagnostics != null) {
+                frameDiagnostics.Partial(Damage.presentX, Damage.presentY, Damage.presentW, Damage.presentH, blurMiss);
+            }
+        } else {
+            window.PresentFull();
+            lastFullFrameMs = BackendWindow.GetTickMs();
+        }
+        this.Damage.SettleGlassRefresh();
+        this.TraceFullPresent(26, false);
+        if (!this.ContinuePreparedFrame()) {
+            this.TraceFullPresent(22, false);
+            return;
+        }
+        if (window.DpiRevision() != frameDpiRevision) {
+            this.SyncNativeDpi();
+            this.AbortPreparationFrame();
+            return;
+        }
+        this.TraceFullPresent(27, true);
+        window.PresentSurface(canvas.surfaceId, Damage.partialFrame ? -1 : frameDpiRevision);
+        long presentNowUs = Stopwatch.GetMicroseconds();
+        if (!Damage.partialFrame && !Damage.glassDeferred) {
+            this.ReuseBackdrop();
+        }
+        this.TraceFullPresent(27, false);
+        this.TraceFullPresent(21, false);
+        this.AutomationPresented();
+        frameCount = frameCount + 1;
+        this.DiagFrameEnd();
+        lastPresentMs = BackendWindow.GetTickMs();
+        lastPresentUs = presentNowUs;
+        focus.UpdateImeSession();
+        this.RefreshScrollHover();
+        if (!isChildWindow && window != null && window.GetHandle() != 0) { ChildWindows.FoldDeadlines(this); }
+    }
+    Widget.TooltipRequest offscreenTooltip;
+    App offscreenFrameParent;
+    bool offscreenFrameActive;
+    internal Action frameUpdate;
+    void BeginFrame() {
+        long now = Stopwatch.GetMicroseconds();
+        // SafeFrame 已接受本帧，尚未消费脏区。普通循环和系统拖动重绘都从这里进入。
+        if (frameUpdate != null) { frameUpdate(); }
+        this.BeginFrameAt(now);
+    }
+    void BeginFrameAt(long frameNowUs) {
+        this.DiagFrameBegin();
+        this.CheckPreparationFrameEntry();
+        displayAnimationPending = false;
+        if (window.GetHandle() == 0) { this.BeginOffscreenFrame(); return; }
+        frameCadence.SetRate(window.RefreshRate());
+        frameCadence.Begin(frameNowUs);
+        if (hasFrameCap) {
+            capCadence.Begin(frameNowUs);
+            capDeferredRedraw = false;
+        }
+        this.SyncNativeDpi();
+        frameDpiRevision = nativeDpiRevision;
+        if (window.DpiFramePending()) { Damage.forceFullNext = true; }
+        this.SyncSkin();
+        if (Anim.freezeAnimClock) {
+            lastFrameMs = nowMs;
+        } else {
+            lastFrameMs = nowMs;
+            nowMs = BackendWindow.GetTickMs();
+        }
+        needsRedraw = false;
+        bool onlyBackdrop = this.OnlyBackdropPending();
+        backdropOnlyFrame = paintOnlyFrameDue && onlyBackdrop;
+        // 背景会在局部绘制时按原相位和期限重新排帧。提前合并它会把前景脏区扩大到整个内容区。
+        bool backdropWaiting = onlyBackdrop && Anim.animNextMs > nowMs;
+        if (Damage.partialPending && !inputNeedsFrame && !Damage.forceFullNext && Anim.animNextMs >= 0
+            && !backdropWaiting) {
+            Damage.IncludeAnimation();
+        }
+        Anim.BeginFrameReset();
+        wakeNextMs = -1;
+        wakeFrameNextMs = -1;
+        this.TickRoutedLongPress();
+        blurSlotSeq = 0;
+        inputBlockPrevious = blocksInputBelow;
+        blocksInputBelow = false;
+        frameSeq = frameSeq + 1;
+        clickClaimed = false;
+        // pressOnBlocker 不在此复位：本帧的 BeginFrame 在
+        // ProcessEvent（按下置位）之后、释放帧的 ProcessEvent（读取）
+        // 之前各跑一次，复位会把跨帧手势状态抹掉。写入点只有
+        // kind==2 主键按下分支（每次按下无条件重写）。
+        Damage.glassRects.Clear();
+        focus.ResetIds();
+        nativeLayers.Clear();
+        nativeOccluders.Clear();
+        if (nativeOccluderMarks != null) { nativeOccluderMarks.Clear(); }
+        if (nativeClipStack != null) { nativeClipStack.Clear(); }
+        hitOnlyBlockers.Clear();
+        Damage.partialFrame = false;
+        Damage.partialBlocked = false;
+        Damage.glassDeferred = false;
+        if (inputNeedsFrame) { Damage.partialPending = false; }
+        if (Damage.partialPending && Damage.dmgW > 0 && Damage.dmgH > 0) {
+            Damage.partialFrame = true;
+        }
+        Damage.partialPending = false;
+        if (Damage.forceFullNext) {
+            Damage.partialFrame = false;
+            Damage.forceFullNext = false;
+        }
+        inputNeedsFrame = false;
+        wheelScrollInput = false;
+        if (!Damage.partialFrame) { Anim.animPrevValid = false; }
+        if (Damage.partialFrame) {
+            // 下方内容照常绘制；裁剪将其限制在
+            // 损坏条带内，上一帧未触及的像素得以保留。
+            canvas.PushClip(Damage.dmgX, Damage.dmgY, Damage.dmgW, Damage.dmgH);
+            Damage.presentX = Damage.dmgX;
+            Damage.presentY = Damage.dmgY;
+            Damage.presentW = Damage.dmgW;
+            Damage.presentH = Damage.dmgH;
+        }
+        if (shapeMode != 0 || isTransparent) {
+            int resizeBg = 0;
+            if (resizeBg != lastResizeBg) {
+                lastResizeBg = resizeBg;
+                BackendWindow.SetResizeBackground(resizeBg);
+            }
+            // 异形窗口：将整个表面清为完全透明，
+            // 轮廓仅由树绘制的像素定义（系统以逐像素 alpha
+            // 和抗锯齿边缘合成它）。
+            if (Damage.partialFrame) {
+                canvas.ClearRect(Damage.dmgX, Damage.dmgY, Damage.dmgW, Damage.dmgH, 0);
+            } else {
+                canvas.Clear(0);
+            }
+        } else {
+            StyleBox bgStyle = this.CachedWindowBgStyle();
+            int resizeBg = bgStyle.BgOr(0);
+            if (resizeBg != lastResizeBg) {
+                lastResizeBg = resizeBg;
+                BackendWindow.SetResizeBackground(resizeBg);
+            }
+            if (glassNative) {
+                StyleBox glassStyle = this.CachedWindowGlassStyle();
+                // 磨砂表面：将整个窗口清为*半透明*色调
+                // （而非完全透明），使系统背景均匀透出
+                // 模糊，同时窗口保持为实心带边框的玻璃面板。
+                // 完全透明的清除会让窗口在浅色背景上
+                // 显得通透/发白（且无边框）。
+                if (Damage.partialFrame) {
+                    canvas.ClearRect(Damage.dmgX, Damage.dmgY, Damage.dmgW, Damage.dmgH,
+                                     glassStyle.BgOr(0));
+                } else {
+                    canvas.Clear(glassStyle.BgOr(0));
+                }
+            } else {
+                if (Damage.partialFrame) {
+                    canvas.ClearRect(Damage.dmgX, Damage.dmgY, Damage.dmgW, Damage.dmgH, bgStyle.BgOr(0));
+                } else {
+                    canvas.Clear(bgStyle.BgOr(0));
+                }
+            }
+        }
+    }
+    // 当前绘制坐标系（离屏合成层内为层局部坐标）原点在窗口坐标中的位置：原生层登记、
+    // 遮挡与裁剪一律换算回窗口坐标（层平移部分；层缩放/旋转不计，按未缩放矩形保守处理）。
+    internal int nativeLayerOriginX;
+    internal int nativeLayerOriginY;
+    void PushNativeClip(int x, int y, int w, int h) {
+        if (nativeClipStack == null) { nativeClipStack = new List<int>(); }
+        int x0 = x + nativeLayerOriginX;
+        int y0 = y + nativeLayerOriginY;
+        int x1 = x0 + (w > 0 ? w : 0);
+        int y1 = y0 + (h > 0 ? h : 0);
+        int n = nativeClipStack.Count;
+        if (n >= 4) {
+            int px0 = nativeClipStack[n - 4];
+            int py0 = nativeClipStack[n - 3];
+            int px1 = nativeClipStack[n - 2];
+            int py1 = nativeClipStack[n - 1];
+            if (px0 > x0) { x0 = px0; }
+            if (py0 > y0) { y0 = py0; }
+            if (px1 < x1) { x1 = px1; }
+            if (py1 < y1) { y1 = py1; }
+            if (x1 < x0) { x1 = x0; }
+            if (y1 < y0) { y1 = y0; }
+        }
+        nativeClipStack.Add(x0);
+        nativeClipStack.Add(y0);
+        nativeClipStack.Add(x1);
+        nativeClipStack.Add(y1);
+    }
+    void PopNativeClip() {
+        if (nativeClipStack == null || nativeClipStack.Count < 4) { return; }
+        nativeClipStack.RemoveAt(nativeClipStack.Count - 1);
+        nativeClipStack.RemoveAt(nativeClipStack.Count - 1);
+        nativeClipStack.RemoveAt(nativeClipStack.Count - 1);
+        nativeClipStack.RemoveAt(nativeClipStack.Count - 1);
+    }
+    internal void ClipNativeRect(ref int x, ref int y, ref int w, ref int h) {
+        if (w <= 0 || h <= 0) { w = 0; h = 0; return; }
+        x = x + nativeLayerOriginX;
+        y = y + nativeLayerOriginY;
+        if (nativeClipStack == null || nativeClipStack.Count < 4) { return; }
+        int n = nativeClipStack.Count;
+        int cx0 = nativeClipStack[n - 4];
+        int cy0 = nativeClipStack[n - 3];
+        int cx1 = nativeClipStack[n - 2];
+        int cy1 = nativeClipStack[n - 1];
+        int x0 = x > cx0 ? x : cx0;
+        int y0 = y > cy0 ? y : cy0;
+        int x1 = (x + w) < cx1 ? (x + w) : cx1;
+        int y1 = (y + h) < cy1 ? (y + h) : cy1;
+        x = x0;
+        y = y0;
+        w = x1 > x0 ? x1 - x0 : 0;
+        h = y1 > y0 ? y1 - y0 : 0;
+    }
+    private Control retainedLayerWindows;
+    private Control retainedLayerQueue;
+    public void SetRetainedLayerRoots(Control windows, Control queue) {
+        retainedLayerWindows = windows;
+        retainedLayerQueue = queue;
+    }
+    internal void MarkNativeOccluderPass() {
+        if (nativeOccluderMarks == null) { nativeOccluderMarks = new List<int>(); }
+        int count = nativeOccluders.Count;
+        if (nativeOccluderMarks.Count == 0 || nativeOccluderMarks[nativeOccluderMarks.Count - 1] != count) {
+            nativeOccluderMarks.Add(count);
+        }
+    }
+    // A passive tooltip belongs above its own layer's siblings and below the next layer.
+    internal AppHookFn layerTooltip;
+    internal weak Control layerTooltipOwner;
+    internal int layerTooltipFrame;
+
+    internal void FlushLayerTooltip() {
+        AppHookFn paint = layerTooltip;
+        if (paint == null) { return; }
+        layerTooltip = null;
+        if (layerTooltipFrame == frameSeq && layerTooltipOwner != null) {
+            this.MarkNativeOccluderPass();
+            paint(this);
+        }
+        layerTooltipOwner = null;
+    }
+
+    void RunOverlays() {
+        if (!this.ContinuePreparedFrame()) { return; }
+        this.FlushLayerTooltip();
+        if (retainedLayerWindows != null) {
+            this.MarkNativeOccluderPass();
+            retainedLayerWindows.RenderTree(this);
+            if (!this.ContinuePreparedFrame()) { return; }
+            this.FlushLayerTooltip();
+            if (!this.ContinuePreparedFrame()) { return; }
+        }
+        if (retainedLayerQueue != null) {
+            this.MarkNativeOccluderPass();
+            retainedLayerQueue.RenderTree(this);
+            if (!this.ContinuePreparedFrame()) { return; }
+            this.FlushLayerTooltip();
+        }
+        if (!this.ContinuePreparedFrame()) { return; }
+        if (this.overlayHost != null) {
+            this.MarkNativeOccluderPass();
+            this.overlayHost.RenderAll(this);
+            if (!this.ContinuePreparedFrame()) { return; }
+        }
+    }
+
+    internal int backdropRequestFrame = -1;
+    internal bool backdropOnlyFrame;
+    private bool OnlyBackdropPending() {
+        return backdropRequestFrame == frameSeq && Anim.animRequestCount == 1;
+    }
+
+    // 仅合并可提前或延后少许的绘制。采样、输入和其他定时任务仍用原截止时间。
+    public int AlignWithBackdrop(int dueMs, int toleranceMs) {
+        int pending = Anim.animNextMs;
+        if (dueMs < 0 || pending < 0 || !this.OnlyBackdropPending()
+            || Math.Abs(pending - dueMs) > toleranceMs) { return dueMs; }
+        return pending;
+    }
+
+    private bool reuseBackdropForeground;
+    // 每个窗口至多一层，RGBA8 像素上限 8 MiB，后端还可能保留 CPU 副本。
+    private const long ForegroundPixelLimit = 2097152L;
+
+    // 仅供绘制无副作用、内容变化会主动失效的保留式 Form 使用。
+    public void SetReuseBackdropForeground(bool enabled) {
+        reuseBackdropForeground = enabled;
+        if (!enabled && canvas != null) { canvas.DropForeground(); }
+    }
+
+    private bool SingleBackdropRequest() {
+        return this.OnlyBackdropPending() && !needsRedraw
+            && !this.HasOverlays() && !blocksInputBelow && !pointerDown && !tooltipActiveLastFrame
+            && (tooltipText == null || tooltipText == "") && nativeLayers.Count == 0
+            && hitOnlyBlockers.Count == 0 && Damage.glassRects.Count == 0 && blurSlotSeq == 0
+            && retainedLayerWindows == null && retainedLayerQueue == null;
+    }
+
+    internal void RenderFormContent(Control root, int top) {
+        Canvas target = canvas;
+        if (backdropRequestFrame != frameSeq || shapeMode != 0
+            || isTransparent || glassNative || theme.glass != 0
+            || preparedHostTicket == null || preparedHostTicket != layoutReuseTicket) {
+            if (target.foreground != null) { target.DropForeground(); }
+            root.RenderTree(this);
+            return;
+        }
+        int w = target.Width();
+        int h = target.Height();
+        bool complete = !Damage.partialFrame || this.RectInDamage(0, top, w, h - top);
+        if (target.backdropW != w || target.backdropH != h || target.backdropTop != top) { target.DropForeground(); }
+        target.backdropW = w;
+        target.backdropH = h;
+        target.backdropTop = top;
+        // 先用正常绘制确认没有需要逐帧登记的内容。只有紧邻的背景帧可采集或复用。
+        bool eligible = reuseBackdropForeground && complete && backdropOnlyFrame && this.PaintOnlyLayoutReusable(layoutReuseTicket)
+            && this.SingleBackdropRequest() && target.stableFrame == frameSeq - 1
+            && target.foregroundLayout == layoutPassSerial && (long)w * h <= ForegroundPixelLimit
+            && Canvas.Backend() == "gl";
+        if (eligible) {
+            if (target.foreground == null) { target.foreground = new Canvas(w, h); }
+            Canvas layer = target.foreground;
+            if (layer.surfaceId >= 0) {
+                if (target.foregroundFrame != frameSeq - 1) {
+                    // 使用独立的透明画布，不把上一相位的底色、动效或窗口标题栏烘进前景。
+                    layer.ResetClip();
+                    layer.Clear(0);
+                    layer.PushClip(0, top, w, h - top);
+                    canvas = layer;
+                    try { root.RenderTree(this); }
+                    finally { canvas = target; layer.PopClip(); }
+                }
+                target.CompositeForeground();
+                if (this.SingleBackdropRequest() && this.ContinuePreparedFrame()) {
+                    target.foregroundFrame = frameSeq;
+                    target.stableFrame = frameSeq;
+                }
+                return;
+            }
+            target.DropForeground();
+        }
+        target.watchBackdrop = complete;
+        target.backdropCovered = false;
+        try { root.RenderTree(this); }
+        finally { target.watchBackdrop = false; }
+        if (complete && this.SingleBackdropRequest() && this.ContinuePreparedFrame()) {
+            if (target.backdropCovered) {
+                // 此时唯一的请求来自 PaintSkinFx。露出背景的输入、布局和样式变化会再次排帧。
+                Anim.BeginFrameReset();
+                target.DropForeground();
+            } else if (reuseBackdropForeground) {
+                target.foregroundLayout = layoutPassSerial;
+                target.stableFrame = frameSeq;
+            }
+        }
+    }
+}

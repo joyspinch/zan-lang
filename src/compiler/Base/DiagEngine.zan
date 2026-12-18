@@ -1,0 +1,371 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Compiler.Base;
+
+/// <summary>
+/// Central diagnostic collector supporting backward-compatible Error/Warning/Note calls
+/// as well as rich diagnostics with categories, machine-applicable fixits, and related spans.
+/// </summary>
+public class DiagEngine {
+    private List<Diagnostic> items;
+    private int errorCount;
+    private int warningCount;
+    private int maxErrors;
+    private int suppressedErrors;
+    private bool limitNoticeShown;
+    private int dupFileId;
+    private int dupLine;
+    private int dupLineErrors;
+    private bool dupLineNoticeShown;
+    private HashSet<string> dedupKeys;
+    private bool lastDropped;
+    private string warnLevel;
+    private HashSet<string> suppressCodes;
+    private SourceMap sourceMap;
+    private List<int> pragmaFileIds;
+    private List<int> pragmaFromLines;
+    private List<int> pragmaToLines;
+    private List<string> pragmaCodes;
+
+    public DiagEngine() {
+        this.items = new List<Diagnostic>();
+        this.errorCount = 0;
+        this.warningCount = 0;
+        this.maxErrors = 200;
+        this.suppressedErrors = 0;
+        this.limitNoticeShown = false;
+        this.dupFileId = -1;
+        this.dupLine = -1;
+        this.dupLineErrors = 0;
+        this.dupLineNoticeShown = false;
+        this.dedupKeys = new HashSet<string>();
+        this.lastDropped = false;
+        this.warnLevel = "default";
+        this.suppressCodes = new HashSet<string>();
+        this.sourceMap = null;
+        this.pragmaFileIds = new List<int>();
+        this.pragmaFromLines = new List<int>();
+        this.pragmaToLines = new List<int>();
+        this.pragmaCodes = new List<string>();
+    }
+
+    public DiagEngine(int maxErrors) {
+        this.items = new List<Diagnostic>();
+        this.errorCount = 0;
+        this.warningCount = 0;
+        this.maxErrors = maxErrors > 0 ? maxErrors : 200;
+        this.suppressedErrors = 0;
+        this.limitNoticeShown = false;
+        this.dupFileId = -1;
+        this.dupLine = -1;
+        this.dupLineErrors = 0;
+        this.dupLineNoticeShown = false;
+        this.dedupKeys = new HashSet<string>();
+        this.lastDropped = false;
+        this.warnLevel = "default";
+        this.suppressCodes = new HashSet<string>();
+        this.sourceMap = null;
+        this.pragmaFileIds = new List<int>();
+        this.pragmaFromLines = new List<int>();
+        this.pragmaToLines = new List<int>();
+        this.pragmaCodes = new List<string>();
+    }
+
+    public void SetSourceMap(SourceMap map) {
+        this.sourceMap = map;
+    }
+
+    public SourceMap GetSourceMap() {
+        return this.sourceMap;
+    }
+
+    public void SetMaxErrors(int limit) {
+        if (limit == 0) {
+            this.maxErrors = 2147483647;
+        } else if (limit > 0) {
+            this.maxErrors = limit;
+        }
+    }
+
+    public void SetWarnLevel(string level) {
+        if (level == "none" || level == "default" || level == "error") {
+            this.warnLevel = level;
+        }
+    }
+
+    public void SuppressCode(string rawCode) {
+        if (rawCode == null) { return; }
+        string norm = rawCode.Trim().ToUpper();
+        if (norm.Length > 0) {
+            this.suppressCodes.Add(norm);
+        }
+    }
+
+    public void AddPragmaWarning(int fileId, int line, bool isDisable, List<string> codes) {
+        if (isDisable) {
+            int n = (codes != null && codes.Count > 0) ? codes.Count : 1;
+            for (int k = 0; k < n; k = k + 1) {
+                string c = (codes != null && codes.Count > 0) ? codes[k].Trim().ToUpper() : "";
+                this.pragmaFileIds.Add(fileId);
+                this.pragmaFromLines.Add(line);
+                this.pragmaToLines.Add(2147483647);
+                this.pragmaCodes.Add(c);
+            }
+            return;
+        }
+        for (int i = 0; i < this.pragmaFileIds.Count; i = i + 1) {
+            if (this.pragmaToLines[i] != 2147483647 || this.pragmaFileIds[i] != fileId) { continue; }
+            string rc = this.pragmaCodes[i];
+            if (codes != null && codes.Count > 0 && rc.Length > 0) {
+                bool hit = false;
+                for (int k = 0; k < codes.Count; k = k + 1) {
+                    if (DiagEngine.CodeMatchesFilter(rc, codes[k].Trim().ToUpper())) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (!hit) { continue; }
+            }
+            this.pragmaToLines[i] = line;
+        }
+    }
+
+    private static bool CodeMatchesFilter(string diagCodeUpper, string filterUpper) {
+        if (filterUpper.Length == 0) { return true; }
+        if (diagCodeUpper == filterUpper) { return true; }
+        // Numeric shorthand (e.g. W0017 vs L0017 or 0003 vs W0003): match numeric tail when unambiguous.
+        if (diagCodeUpper.Length == 5 && filterUpper.Length == 5 &&
+            (filterUpper[0] == 'W' || filterUpper[0] == 'E') &&
+            diagCodeUpper.Substring(1, 4) == filterUpper.Substring(1, 4)) {
+            return true;
+        }
+        if (diagCodeUpper.Length == 5 && filterUpper.Length > 0 && filterUpper.Length <= 4) {
+            bool allDigits = true;
+            for (int i = 0; i < filterUpper.Length; i = i + 1) {
+                int c = filterUpper[i] & 255;
+                if (c < 48 || c > 57) { allDigits = false; break; }
+            }
+            if (allDigits) {
+                string padded = filterUpper;
+                while (padded.Length < 4) { padded = "0" + padded; }
+                if (diagCodeUpper.Substring(1, 4) == padded) { return true; }
+            }
+        }
+        return false;
+    }
+
+    private bool IsWarningSuppressed(string code, SourceSpan loc) {
+        if (this.warnLevel == "none") { return true; }
+        string cu = code != null ? code.Trim().ToUpper() : "";
+        if (cu.Length > 0 && !this.suppressCodes.IsEmpty()) {
+            if (this.suppressCodes.Contains(cu)) { return true; }
+            if (cu.Length == 5) {
+                string altW = "W" + cu.Substring(1, 4);
+                string altL = "L" + cu.Substring(1, 4);
+                if (this.suppressCodes.Contains(altW) || this.suppressCodes.Contains(altL)) { return true; }
+            }
+        }
+        if (this.pragmaFileIds.Count > 0 && loc.IsValid() && this.sourceMap != null) {
+            SourceFile sf = this.sourceMap.GetFile(loc.FileId);
+            if (sf != null) {
+                int line = sf.ResolveLineCol(loc.Start).Line;
+                for (int i = 0; i < this.pragmaFileIds.Count; i = i + 1) {
+                    if (this.pragmaFileIds[i] != loc.FileId) { continue; }
+                    if (line < this.pragmaFromLines[i] || line >= this.pragmaToLines[i]) { continue; }
+                    if (DiagEngine.CodeMatchesFilter(cu, this.pragmaCodes[i])) { return true; }
+                }
+            }
+        }
+        return false;
+    }
+
+    public int SuppressedErrorCount() {
+        return this.suppressedErrors;
+    }
+
+    public void Report(DiagSeverity severity, string code, string message, SourceSpan loc) {
+        this.Report(severity, code, message, loc, "");
+    }
+
+    public void Report(DiagSeverity severity, string code, string message, SourceSpan loc, string fixHint) {
+        this.ReportRich(severity, code, "", message, loc, fixHint, null, null);
+    }
+
+    public void ReportRich(
+        DiagSeverity severity,
+        string code,
+        string category,
+        string message,
+        SourceSpan loc,
+        string fixHint,
+        List<DiagFixit> fixits,
+        List<DiagRelatedSpan> relatedSpans
+    ) {
+        if (severity == DiagSeverity.Warning) {
+            if (this.warnLevel == "error") {
+                severity = DiagSeverity.Error;
+            } else if (this.IsWarningSuppressed(code, loc)) {
+                this.lastDropped = true;
+                return;
+            }
+        }
+        if ((severity == DiagSeverity.Error || severity == DiagSeverity.Warning) && this.dedupKeys.Count() < 4096) {
+            string dk = Convert.ToString(loc.FileId) + ":" + Convert.ToString(loc.Start) + ":" +
+                Convert.ToString((int)severity) + ":" + (message != null ? message : "");
+            if (!this.dedupKeys.Add(dk)) {
+                this.lastDropped = true;
+                return;
+            }
+        }
+        if (severity == DiagSeverity.Error) {
+            this.errorCount = this.errorCount + 1;
+            if (this.errorCount > this.maxErrors) {
+                this.suppressedErrors = this.suppressedErrors + 1;
+                if (!this.limitNoticeShown) {
+                    this.limitNoticeShown = true;
+                    string limMsg = "too many errors, stopping after " + Convert.ToString(this.maxErrors) +
+                        " (further errors are suppressed; use -ferror-limit=0 for all)";
+                    this.items.Add(new Diagnostic(DiagSeverity.Note, "", "general", limMsg, SourceSpan.Invalid(), "", null, null));
+                }
+                this.lastDropped = true;
+                return;
+            }
+            if (loc.IsValid() && this.sourceMap != null) {
+                SourceFile sf = this.sourceMap.GetFile(loc.FileId);
+                if (sf != null) {
+                    int line = sf.ResolveLineCol(loc.Start).Line;
+                    if (this.dupFileId != loc.FileId || this.dupLine != line) {
+                        this.dupFileId = loc.FileId;
+                        this.dupLine = line;
+                        this.dupLineErrors = 0;
+                        this.dupLineNoticeShown = false;
+                    }
+                    this.dupLineErrors = this.dupLineErrors + 1;
+                    if (this.dupLineErrors > 8) {
+                        if (!this.dupLineNoticeShown) {
+                            this.dupLineNoticeShown = true;
+                            string lnMsg = "line " + Convert.ToString(line) + ": more than 8 errors, rest of the line suppressed";
+                            this.items.Add(new Diagnostic(DiagSeverity.Note, "", "general", lnMsg, loc, "", null, null));
+                        }
+                        this.lastDropped = true;
+                        return;
+                    }
+                }
+            }
+        } else if (severity == DiagSeverity.Warning) {
+            this.warningCount = this.warningCount + 1;
+        }
+        this.lastDropped = false;
+        Diagnostic d = new Diagnostic(severity, code, category, message, loc, fixHint, fixits, relatedSpans);
+        this.items.Add(d);
+    }
+
+    /// <summary>Attaches a machine-applicable fixit to the most recently emitted diagnostic.</summary>
+    public void AddFixitToLast(DiagFixit fixit) {
+        if (this.lastDropped || this.items.Count == 0) { return; }
+        int idx = this.items.Count - 1;
+        Diagnostic d = this.items[idx];
+        if (d.Fixits == null) {
+            d.Fixits = new List<DiagFixit>();
+        }
+        d.Fixits.Add(fixit);
+        this.items[idx] = d;
+    }
+
+    /// <summary>Attaches a related source span to the most recently emitted diagnostic.</summary>
+    public void AddRelatedToLast(DiagRelatedSpan related) {
+        if (this.lastDropped || this.items.Count == 0) { return; }
+        int idx = this.items.Count - 1;
+        Diagnostic d = this.items[idx];
+        if (d.RelatedSpans == null) {
+            d.RelatedSpans = new List<DiagRelatedSpan>();
+        }
+        d.RelatedSpans.Add(related);
+        this.items[idx] = d;
+    }
+
+    public void Error(string code, string message, SourceSpan loc) {
+        this.Report(DiagSeverity.Error, code, message, loc, "");
+    }
+
+    public void Error(string code, string message, SourceSpan loc, string fixHint) {
+        this.Report(DiagSeverity.Error, code, message, loc, fixHint);
+    }
+
+    public void Warning(string code, string message, SourceSpan loc) {
+        this.Report(DiagSeverity.Warning, code, message, loc, "");
+    }
+
+    public void Warning(string code, string message, SourceSpan loc, string fixHint) {
+        this.Report(DiagSeverity.Warning, code, message, loc, fixHint);
+    }
+
+    public void Note(string code, string message, SourceSpan loc) {
+        this.Report(DiagSeverity.Note, code, message, loc, "");
+    }
+
+    public bool HasErrors() {
+        return this.errorCount > 0;
+    }
+
+    public int ErrorCount() {
+        return this.errorCount;
+    }
+
+    public int WarningCount() {
+        return this.warningCount;
+    }
+
+    public int Count() {
+        return this.items.Count;
+    }
+
+    public Diagnostic Get(int index) {
+        return this.items[index];
+    }
+
+    public void Clear() {
+        this.items.Clear();
+        this.errorCount = 0;
+        this.warningCount = 0;
+        this.suppressedErrors = 0;
+        this.limitNoticeShown = false;
+        this.dupFileId = -1;
+        this.dupLine = -1;
+        this.dupLineErrors = 0;
+        this.dupLineNoticeShown = false;
+        this.dedupKeys.Clear();
+    }
+
+    public static string SeverityLabel(DiagSeverity sev) {
+        switch (sev) {
+            case DiagSeverity.Error: return "error";
+            case DiagSeverity.Warning: return "warning";
+            case DiagSeverity.Note: return "note";
+            default: return "error";
+        }
+    }
+
+    public string FormatDiagnostic(Diagnostic d, SourceMap map) {
+        string loc = map != null && d.Location.IsValid() ? map.FormatSpan(d.Location) : "<unknown>:0:0";
+        string sev = DiagEngine.SeverityLabel(d.Severity);
+        string codePart = d.Code.Length > 0 ? "[" + d.Code + "]" : "";
+        string line = loc + ": " + sev + codePart + ": " + d.Message;
+        if (d.FixHint.Length > 0) {
+            line = line + "\n  hint: " + d.FixHint;
+        }
+        return line;
+    }
+
+    public void PrintAll(SourceMap map) {
+        for (int i = 0; i < this.items.Count; i = i + 1) {
+            Diagnostic d = this.items[i];
+            Console.ErrorWriteLine(this.FormatDiagnostic(d, map));
+        }
+        if (this.errorCount > this.maxErrors) {
+            int omitted = this.errorCount - this.maxErrors;
+            Console.ErrorWriteLine("... and " + Convert.ToString(omitted) + " more error(s) omitted");
+        }
+    }
+}

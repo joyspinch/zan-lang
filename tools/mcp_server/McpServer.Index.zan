@@ -1,0 +1,1114 @@
+using System;
+using System.IO;
+using Zan.Json;
+using System.Text;
+
+partial class McpServer {
+    static string ApiSearch(string query, int limit) {
+        if (query == "") { return "error: 'query' is required"; }
+        if (!File.Exists(McpServer.indexPath)) {
+            return "error: symbol index not found at " + McpServer.indexPath
+                + "; generate it with: powershell -File scripts/build_repomap.ps1 -Target stdlib";
+        }
+        List<string> lines = File.ReadAllLines(McpServer.indexPath);
+        string qLower = query.ToLower();
+        string qPrefix = qLower + ".";
+        int cap = McpServer.CandCap();
+        List<JsonValue> exactHits = new List<JsonValue>();
+        List<JsonValue> nameHits = new List<JsonValue>();
+        List<JsonValue> otherHits = new List<JsonValue>();
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            if (exactHits.Count >= cap) { break; }
+            string line = lines[i];
+            if (McpServer.Find(line, "\"name\"") < 0) { continue; }
+            if (!McpServer.TokensMatch(line, query)) { continue; }
+            string trimmed = line;
+            if (trimmed.Length > 0
+                && trimmed.Substring(trimmed.Length - 1, 1) == ",") {
+                trimmed = trimmed.Substring(0, trimmed.Length - 1);
+            }
+            JsonValue rec = McpServer.ParseBody(trimmed);
+            if (rec == null) { continue; }
+            string symName = rec.Str("name", "");
+            string symLower = symName.ToLower();
+            if (symLower == qLower || McpServer.Starts(symLower, qPrefix)) {
+                exactHits.Add(rec);
+                continue;
+            }
+            if (nameHits.Count < cap && McpServer.TokensMatch(symName, query)) {
+                nameHits.Add(rec);
+                continue;
+            }
+            if (otherHits.Count < limit) {
+                string searchable = symName + " " + rec.Str("ns", "")
+                    + " " + rec.Str("sig", "") + " " + rec.Str("file", "")
+                    + " " + rec.Str("doc", "");
+                if (McpServer.TokensMatch(searchable, query)) {
+                    otherHits.Add(rec);
+                }
+            }
+        }
+        JsonValue results = JsonValue.NewArray();
+        JsonValue r0 = McpServer.RankedTake(exactHits, limit);
+        for (int i = 0; i < r0.Count(); i = i + 1) { results.Append(r0.At(i)); }
+        if (results.Count() < limit) {
+            JsonValue r1 = McpServer.RankedTake(nameHits, limit - results.Count());
+            for (int i = 0; i < r1.Count(); i = i + 1) { results.Append(r1.At(i)); }
+        }
+        if (results.Count() < limit) {
+            JsonValue r2 = McpServer.RankedTake(otherHits, limit - results.Count());
+            for (int i = 0; i < r2.Count(); i = i + 1) { results.Append(r2.At(i)); }
+        }
+        int found = results.Count();
+        JsonValue o = JsonValue.NewObject();
+        o.Put("query", JsonValue.NewStr(query));
+        o.Put("count", JsonValue.NewNum(Convert.ToString(found)));
+        o.Put("results", results);
+        if (found == 0) {
+            o.Put("hint", JsonValue.NewStr(
+                "no match; try a shorter symbol fragment, e.g. 'Button'"));
+        }
+        return o.ToJson();
+    }
+
+    static string LookupSymbol(string name, int limit) {
+        if (name == "") { return "error: 'name' is required"; }
+        if (!File.Exists(McpServer.indexPath)) { return McpServer.NoIndex(); }
+        string lower = name.ToLower();
+        string dotted = "." + lower;
+        List<string> lines = File.ReadAllLines(McpServer.indexPath);
+        List<JsonValue> exactRecs = new List<JsonValue>();
+        List<JsonValue> memberRecs = new List<JsonValue>();
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            if (exactRecs.Count + memberRecs.Count >= McpServer.CandCap()) { break; }
+            string full = McpServer.NameField(lines[i]);
+            if (full == "") { continue; }
+            bool isExact = full == lower;
+            bool isMember = full.Length > dotted.Length
+                && full.Substring(full.Length - dotted.Length, dotted.Length) == dotted;
+            if (!isExact && !isMember) { continue; }
+            JsonValue rec = McpServer.IndexRecord(lines[i]);
+            if (rec == null) { continue; }
+            if (isExact) { exactRecs.Add(rec); } else { memberRecs.Add(rec); }
+        }
+        JsonValue exact = McpServer.RankedTake(exactRecs, limit);
+        JsonValue member = McpServer.RankedTake(memberRecs, limit);
+        int found = exact.Count() + member.Count();
+        JsonValue o = JsonValue.NewObject();
+        o.Put("name", JsonValue.NewStr(name));
+        o.Put("exact", exact);
+        o.Put("members", member);
+        o.Put("count", JsonValue.NewNum(Convert.ToString(found)));
+        if (found == 0) {
+            o.Put("hint", JsonValue.NewStr(
+                "no exact match; try zan_api_search for fuzzy fragments"));
+        }
+        return o.ToJson();
+    }
+
+    static string ListMembers(string type, string filter, int limit) {
+        if (type == "") { return "error: 'type' is required"; }
+        if (!File.Exists(McpServer.indexPath)) { return McpServer.NoIndex(); }
+        string owner = type.ToLower();
+        string prefix = owner + ".";
+        string want = filter.ToLower();
+        List<string> lines = File.ReadAllLines(McpServer.indexPath);
+        List<JsonValue> declCands = new List<JsonValue>();
+        List<JsonValue> memberCands = new List<JsonValue>();
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            if (memberCands.Count >= McpServer.CandCap()) { break; }
+            string lower = McpServer.NameField(lines[i]);
+            if (lower == "") { continue; }
+            bool isSelf = lower == owner;
+            if (!isSelf) {
+                if (lower.Length <= prefix.Length) { continue; }
+                if (lower.Substring(0, prefix.Length) != prefix) { continue; }
+                if (want != "" && McpServer.Find(lower, want) < 0) { continue; }
+            }
+            JsonValue rec = McpServer.IndexRecord(lines[i]);
+            if (rec == null) { continue; }
+            if (isSelf) { declCands.Add(rec); } else { memberCands.Add(rec); }
+        }
+        JsonValue decls = McpServer.RankedTake(declCands, 1);
+        bool haveDecl = decls.Count() > 0;
+        JsonValue decl = JsonValue.NewObject();
+        int best = McpServer.RANK_MAX();
+        if (haveDecl) {
+            decl = decls.At(0);
+            best = McpServer.SourceRank(decl.Str("file", ""));
+        } else {
+            for (int i = 0; i < memberCands.Count; i = i + 1) {
+                int r = McpServer.SourceRank(memberCands[i].Str("file", ""));
+                if (r < best) { best = r; }
+            }
+        }
+        JsonValue members = JsonValue.NewArray();
+        int total = 0;
+        for (int i = 0; i < memberCands.Count; i = i + 1) {
+            JsonValue rec = memberCands[i];
+            if (McpServer.SourceRank(rec.Str("file", "")) != best) { continue; }
+            total = total + 1;
+            if (members.Count() >= limit) { continue; }
+            JsonValue row = JsonValue.NewObject();
+            row.Put("name", JsonValue.NewStr(rec.Str("name", "")));
+            row.Put("kind", JsonValue.NewStr(rec.Str("kind", "")));
+            row.Put("sig", JsonValue.NewStr(rec.Str("sig", "")));
+            row.Put("file", JsonValue.NewStr(rec.Str("file", "")));
+            row.Put("line", JsonValue.NewNum(Convert.ToString(rec.Int("line", 0))));
+            string doc = rec.Str("doc", "");
+            if (doc != "") { row.Put("doc", JsonValue.NewStr(doc)); }
+            members.Append(row);
+        }
+        JsonValue o = JsonValue.NewObject();
+        o.Put("type", JsonValue.NewStr(type));
+        if (haveDecl) { o.Put("declaration", decl); }
+        o.Put("memberCount", JsonValue.NewNum(Convert.ToString(total)));
+        o.Put("returned", JsonValue.NewNum(Convert.ToString(members.Count())));
+        o.Put("members", members);
+        if (total == 0) {
+            o.Put("hint", JsonValue.NewStr(
+                "unknown type; call zan_api_search to find the exact name"));
+        } else if (members.Count() < total) {
+            o.Put("hint", JsonValue.NewStr(
+                "truncated; narrow with 'filter' or raise 'limit'"));
+        }
+        return o.ToJson();
+    }
+
+    static string ReferenceProject(string source, string workspace) {
+        int end = source.LastIndexOf("/");
+        while (end > workspace.Length) {
+            string dir = source.Substring(0, end);
+            string manifest = Path.Combine(dir, "zan.proj");
+            if (File.Exists(manifest) && !File.IsReparsePoint(manifest)) { return dir; }
+            end = dir.LastIndexOf("/");
+        }
+        string manifest = Path.Combine(workspace, "zan.proj");
+        if (File.Exists(manifest) && !File.IsReparsePoint(manifest)) { return workspace; }
+        return "";
+    }
+
+    static bool SkipReferenceDirectory(string name) {
+        #if WINDOWS
+        name = name.ToLower();
+        #endif
+        return name.StartsWith(".") || name == "bin" || name == "obj" || name == "build"
+            || name == "dist" || name == "publish" || name == "out" || name == "target"
+            || name == "node_modules" || name == "packages" || name == "vendor" || name == "_scratch";
+    }
+
+    static string ReferenceSourceList(string project, string source) {
+        List<string> sources = new List<string>();
+        List<string> dirs = new List<string>();
+        dirs.Add(project);
+        while (dirs.Count > 0) {
+            string dir = dirs[dirs.Count - 1];
+            dirs.RemoveAt(dirs.Count - 1);
+            List<string> children = Directory.GetDirectoryPaths(dir);
+            for (int i = 0; i < children.Count; i = i + 1) {
+                string child = children[i];
+                if (!McpServer.SkipReferenceDirectory(Path.GetFileName(child))
+                    && !File.IsReparsePoint(child) && !File.Exists(Path.Combine(child, "zan.proj"))) {
+                    dirs.Add(child);
+                }
+            }
+            List<string> files = Directory.GetFiles(dir, "*.zan");
+            for (int i = 0; i < files.Count; i = i + 1) {
+                string path = files[i];
+                if (!path.EndsWith(".zan") || File.IsReparsePoint(path)) { continue; }
+                path = Path.GetFullPath(path);
+                #if WINDOWS
+                path = path.Replace("\\", "/");
+                if (path.ToLower() == source.ToLower()) { continue; }
+                #else
+                if (path == source) { continue; }
+                #endif
+                sources.Add(path);
+            }
+        }
+        sources.Sort();
+        StringBuilder list = new StringBuilder();
+        for (int i = 0; i < sources.Count; i = i + 1) {
+            string path = sources[i];
+            if (path.Contains("\"")) {
+                throw new IOException("zanc response files cannot represent a double quote in a source path: " + path);
+            }
+            list.Append("\"" + path + "\"\n");
+        }
+        return list.ToString();
+    }
+
+    static async PendingJob RunReferenceQuery(string source, string project, List<string> argv,
+                                               string requestKey) {
+        string response = "";
+        try {
+            argv.Add(source);
+            if (project != "") {
+                string list = McpServer.ReferenceSourceList(project, source);
+                if (list != "") {
+                    string id = Guid.New();
+                    if (id == "") { throw new IOException("could not name the zanc source list"); }
+                    string temp = Path.GetTempPath();
+                    if (temp == "") { throw new IOException("system temporary directory is unavailable"); }
+                    response = Path.Combine(temp, "zan-mcp-refs-" + id + ".rsp");
+                    File.WriteAllText(response, list);
+                    argv.Add("@" + response);
+                }
+                argv.Add("--package-project");
+                argv.Add(project);
+            }
+            return await McpServer.RunProcessAsync(McpServer.zancPath, argv, "", requestKey,
+                McpServer.DEFAULT_PROCESS_TIMEOUT_MS, McpServer.DEFAULT_PROCESS_OUTPUT_BYTES, response);
+        } finally {
+            if (response != "" && File.Exists(response)) { File.Delete(response); }
+        }
+    }
+
+    static async string FindRefsAt(JsonValue args, string requestKey) {
+        if (!McpServer.Mutable()) { return McpServer.ReadOnlyMsg(); }
+        if (!McpServer.ZanToolsAvailable()) { return McpServer.NoZancMsg(); }
+        string file = args.Str("file", "");
+        int line = args.Int("line", 0);
+        int col = args.Int("col", 0);
+        int limit = args.Int("limit", 30);
+        if (!file.EndsWith(".zan") || line <= 0 || col <= 0 || limit <= 0) {
+            return "error: provide a workspace .zan file, a 1-based line and byte column, and a positive limit";
+        }
+        string source = McpServer.Resolve(file);
+        if (source == "" || !McpServer.PathInsideRoot(source)) {
+            return McpServer.OutsideMsg(file);
+        }
+        if (!File.Exists(source)) { return "error: file not found: " + file; }
+        int capabilities = await McpServer.CompilerCapabilities(requestKey);
+        if ((capabilities & McpServer.COMPILER_SEMANTIC_REFS) == 0) {
+            return "error: semantic reference queries require zanc with --semantic-refs";
+        }
+
+        string workspace = Path.GetFullPath(McpServer.root);
+        source = Path.GetFullPath(source);
+        #if WINDOWS
+        workspace = workspace.Replace("\\", "/");
+        source = source.Replace("\\", "/");
+        #endif
+        if (!workspace.EndsWith(":/")) { workspace = McpServer.TrimTrailingSep(workspace); }
+        string project = McpServer.ReferenceProject(source, workspace);
+        List<string> argv = new List<string>();
+        argv.Add("--stdlib-path");
+        argv.Add(McpServer.stdlibPath);
+        if ((capabilities & McpServer.COMPILER_JSON_DIAGNOSTICS) != 0) {
+            argv.Add(McpServer.JSON_DIAGNOSTICS_OPTION);
+        }
+        argv.Add(McpServer.SEMANTIC_REFS_OPTION);
+        argv.Add(source);
+        argv.Add(Convert.ToString(line));
+        argv.Add(Convert.ToString(col));
+        PendingJob job;
+        try {
+            job = await McpServer.RunReferenceQuery(source, project, argv, requestKey);
+        } catch (IOException e) {
+            return "error: could not prepare semantic reference query: " + e.Message;
+        }
+        if (job.status != "completed" || job.result.exitCode != 0 || job.outputTruncated) {
+            JsonValue error = JsonValue.NewObject();
+            error.Put("ok", JsonValue.NewBool(false));
+            error.Put("compiler", McpServer.ParseBody(McpServer.DiagResult(job)));
+            return error.ToJson();
+        }
+        for (int i = 0; i < job.result.lines.Count; i = i + 1) {
+            string row = job.result.lines[i];
+            if (!row.StartsWith("{")) { continue; }
+            JsonValue result = McpServer.ParseBody(row);
+            if (result == null || result.Str("format", "") != "zan.semantic-refs.v1") { continue; }
+            JsonValue refs = result.Get("references");
+            if (refs == null || !refs.IsArray() || !result.Has("symbol")) { break; }
+            result.Put("ok", JsonValue.NewBool(true));
+            result.Put("refCount", JsonValue.NewNum(Convert.ToString(refs.Count())));
+            bool truncated = refs.Count() > limit;
+            result.Put("truncated", JsonValue.NewBool(truncated));
+            if (truncated) {
+                JsonValue first = JsonValue.NewArray();
+                for (int j = 0; j < limit; j = j + 1) { first.Append(refs.At(j)); }
+                result.Put("references", first);
+            }
+            return result.ToJson();
+        }
+        return "error: zanc returned no valid semantic reference result";
+    }
+
+    static string FindRefs(string name, int limit) {
+        if (name == "") { return "error: 'name' is required"; }
+        if (!File.Exists(McpServer.refsPath)) {
+            return "error: reference index not found at " + McpServer.refsPath
+                + "; generate it with: powershell -File scripts/build_repomap.ps1";
+        }
+        string simple = McpServer.AfterLastDot(name).ToLower();
+        List<string> lines = File.ReadAllLines(McpServer.refsPath);
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            if (McpServer.NameField(lines[i]) != simple) { continue; }
+            JsonValue rec = McpServer.IndexRecord(lines[i]);
+            if (rec == null) { continue; }
+            JsonValue o = JsonValue.NewObject();
+            o.Put("name", JsonValue.NewStr(rec.Str("name", "")));
+            o.Put("kinds", rec.Get("kinds"));
+            o.Put("owners", rec.Get("owners"));
+            o.Put("defs", rec.Get("defs"));
+            o.Put("defCount", JsonValue.NewNum(
+                Convert.ToString(rec.Int("defCount", 0))));
+            o.Put("refCount", JsonValue.NewNum(
+                Convert.ToString(rec.Int("refCount", 0))));
+            o.Put("testRefs", JsonValue.NewNum(
+                Convert.ToString(rec.Int("testRefs", 0))));
+            o.Put("refs", McpServer.HeadOf(rec.Get("refs"), limit));
+            o.Put("subtypes", rec.Get("subtypes"));
+            o.Put("evidence", JsonValue.NewStr(
+                "text-level identifier matches minus declaration lines; not"
+                + " overload-resolved. 'subtypes' comes from declared bases."));
+            return o.ToJson();
+        }
+        JsonValue miss = JsonValue.NewObject();
+        miss.Put("name", JsonValue.NewStr(name));
+        miss.Put("refCount", JsonValue.NewNum("0"));
+        miss.Put("hint", JsonValue.NewStr(
+            "no indexed name matches; the index keys simple names"
+            + " (\"ReadAllText\", not \"File.ReadAllText\")"));
+        return miss.ToJson();
+    }
+
+    static JsonValue HeadOf(JsonValue arr, int limit) {
+        JsonValue outp = JsonValue.NewArray();
+        if (arr == null) { return outp; }
+        for (int i = 0; i < arr.Count(); i = i + 1) {
+            if (i >= limit) { break; }
+            outp.Append(JsonValue.NewStr(arr.At(i).AsString("")));
+        }
+        return outp;
+    }
+
+    static string AfterLastDot(string s) {
+        int cut = -1;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            if (s.Substring(i, 1) == ".") { cut = i; }
+        }
+        if (cut < 0) { return s; }
+        return s.Substring(cut + 1, s.Length - cut - 1);
+    }
+
+    static string NameField(string line) {
+        int key = McpServer.Find(line, "\"name\":\"");
+        if (key < 0) { return ""; }
+        int from = key + 8;
+        int end = from;
+        while (end < line.Length && (line[end] & 255) != 34) { end = end + 1; }
+        if (end >= line.Length) { return ""; }
+        return line.Substring(from, end - from).ToLower();
+    }
+
+    static JsonValue IndexRecord(string line) {
+        string t = line;
+        if (McpServer.Find(t, "\"name\"") < 0) { return null; }
+        if (t.Length > 0 && t.Substring(t.Length - 1, 1) == ",") {
+            t = t.Substring(0, t.Length - 1);
+        }
+        return McpServer.ParseBody(t);
+    }
+
+    static int SourceRank(string file) {
+        if (McpServer.Starts(file, "stdlib/")) { return 0; }
+        if (McpServer.Starts(file, "packages/")) { return 0; }
+        if (McpServer.Starts(file, "src/")) { return 0; }
+        if (McpServer.Starts(file, "tools/")) { return 1; }
+        if (McpServer.Starts(file, "templates/")) { return 2; }
+        if (McpServer.Starts(file, "examples/")) { return 2; }
+        if (McpServer.Starts(file, "tests/")) { return 3; }
+        return 2;
+    }
+
+    static int RANK_MAX() { return 3; }
+
+    static int CandCap() { return 400; }
+
+    static bool Starts(string s, string p) {
+        if (s.Length < p.Length) { return false; }
+        return s.Substring(0, p.Length) == p;
+    }
+
+    // rank.
+    static JsonValue RankedTake(List<JsonValue> recs, int limit) {
+        JsonValue outp = JsonValue.NewArray();
+        for (int r = 0; r <= McpServer.RANK_MAX(); r = r + 1) {
+            for (int i = 0; i < recs.Count; i = i + 1) {
+                if (outp.Count() >= limit) { return outp; }
+                JsonValue rec = recs[i];
+                if (McpServer.SourceRank(rec.Str("file", "")) != r) { continue; }
+                outp.Append(rec);
+            }
+        }
+        return outp;
+    }
+
+    static string NoIndex() {
+        return "error: symbol index not found at " + McpServer.indexPath
+            + "; generate it with: powershell -File scripts/build_repomap.ps1";
+    }
+
+    // record, case-insensitively.
+    static bool TokensMatch(string line, string query) {
+        string l = line.ToLower();
+        string q = query.ToLower();
+        int start = 0;
+        int i = 0;
+        while (i <= q.Length) {
+            bool end = i == q.Length;
+            bool space = false;
+            if (!end) {
+                int c = q[i] & 255;
+                space = c == 32 || c == 9;
+            }
+            if (end || space) {
+                if (i > start) {
+                    if (McpServer.Find(l, q.Substring(start, i - start)) < 0) {
+                        return false;
+                    }
+                }
+                start = i + 1;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+
+    static string IndexMissingMsg(string rel) {
+        return "error: " + rel + " has not been generated for this workspace;"
+            + " call zan_refresh_index or run zanindex on zanc --gen-meta output";
+    }
+
+    static bool FieldHas(JsonValue rec, string key, string needle) {
+        return McpServer.Find(rec.Str(key, "").ToLower(), needle) >= 0;
+    }
+
+    static string RouteLookup(JsonValue args) {
+        string path = McpServer.RoutesPath();
+        if (!File.Exists(path)) {
+            return McpServer.IndexMissingMsg(".zanmap/routes.json");
+        }
+        JsonValue all = McpServer.ParseBody(File.ReadAllText(path));
+        if (all == null || !all.IsArray()) {
+            return "error: .zanmap/routes.json is not a JSON array";
+        }
+        string q = args.Str("query", "").ToLower();
+        string verb = args.Str("method", "").ToUpper();
+        bool unmarked = args.Bool("unmarked_perm", false);
+        int limit = args.Int("limit", 40);
+        JsonValue hits = JsonValue.NewArray();
+        int total = 0;
+        for (int i = 0; i < all.Count(); i = i + 1) {
+            JsonValue r = all.At(i);
+            if (verb != "" && r.Str("method", "") != verb) { continue; }
+            if (unmarked && r.Str("perm", "") != "") { continue; }
+            if (q != "" && !McpServer.FieldHas(r, "path", q)
+                && !McpServer.FieldHas(r, "action", q)
+                && !McpServer.FieldHas(r, "controller", q)
+                && !McpServer.FieldHas(r, "module", q)
+                && !McpServer.FieldHas(r, "title", q)) {
+                continue;
+            }
+            total = total + 1;
+            if (hits.Count() < limit) { hits.Append(r); }
+        }
+        JsonValue o = JsonValue.NewObject();
+        o.Put("routes", hits);
+        o.Put("matched", JsonValue.NewNum(Convert.ToString(total)));
+        o.Put("indexed", JsonValue.NewNum(Convert.ToString(all.Count())));
+        o.Put("truncated", JsonValue.NewBool(total > hits.Count()));
+        return o.ToJson();
+    }
+
+    static string OrmLookup(JsonValue args) {
+        if (!File.Exists(McpServer.entitiesIndexPath)) {
+            return McpServer.IndexMissingMsg(".zanmap/entities.json");
+        }
+        JsonValue all = McpServer.ParseBody(
+            File.ReadAllText(McpServer.entitiesIndexPath));
+        if (all == null || !all.IsArray()) {
+            return "error: .zanmap/entities.json is not a JSON array";
+        }
+        string q = args.Str("query", "").ToLower();
+        string col = args.Str("column", "").ToLower();
+        int limit = args.Int("limit", 10);
+        JsonValue hits = JsonValue.NewArray();
+        JsonValue names = JsonValue.NewArray();
+        int total = 0;
+        for (int i = 0; i < all.Count(); i = i + 1) {
+            JsonValue e = all.At(i);
+            names.Append(JsonValue.NewStr(e.Str("name", "")
+                + " -> " + e.Str("table", "")));
+            if (q != "" && !McpServer.FieldHas(e, "name", q)
+                && !McpServer.FieldHas(e, "table", q)
+                && !McpServer.FieldHas(e, "ns", q)) {
+                continue;
+            }
+            if (col != "" && !McpServer.EntityHasColumn(e, col)) { continue; }
+            total = total + 1;
+            if (hits.Count() < limit) { hits.Append(e); }
+        }
+        JsonValue o = JsonValue.NewObject();
+        if (q == "" && col == "") {
+            o.Put("entities", names);
+            o.Put("usage", JsonValue.NewStr(
+                "pass query=<entity|table> for the full column list, or"
+                + " column=<name> to find which entities carry a column"));
+            return o.ToJson();
+        }
+        o.Put("entities", hits);
+        o.Put("matched", JsonValue.NewNum(Convert.ToString(total)));
+        o.Put("indexed", JsonValue.NewNum(Convert.ToString(all.Count())));
+        o.Put("truncated", JsonValue.NewBool(total > hits.Count()));
+        return o.ToJson();
+    }
+
+    static bool EntityHasColumn(JsonValue e, string needle) {
+        JsonValue cols = e.Get("columns");
+        if (cols == null) { return false; }
+        for (int i = 0; i < cols.Count(); i = i + 1) {
+            JsonValue c = cols.At(i);
+            if (McpServer.FieldHas(c, "column", needle)) { return true; }
+            if (McpServer.FieldHas(c, "field", needle)) { return true; }
+        }
+        return false;
+    }
+
+    static string ProjectOverview(int limit) {
+        if (!File.Exists(McpServer.indexManifestPath)) {
+            return McpServer.IndexMissingMsg(".zanmap/index.json");
+        }
+        JsonValue man = McpServer.ParseBody(
+            File.ReadAllText(McpServer.indexManifestPath));
+        JsonValue o = JsonValue.NewObject();
+        o.Put("root", JsonValue.NewStr(McpServer.root));
+        if (man != null) {
+            o.Put("generatedBy", man.Get("generatedBy"));
+            o.Put("sourceFiles", man.Get("sourceFiles"));
+        }
+        JsonValue routes = McpServer.IndexArray(McpServer.RoutesPath());
+        JsonValue ents = McpServer.IndexArray(McpServer.entitiesIndexPath);
+        JsonValue mods = JsonValue.NewObject();
+        JsonValue verbs = JsonValue.NewObject();
+        JsonValue unmarked = JsonValue.NewArray();
+        int unmarkedTotal = 0;
+        for (int i = 0; i < routes.Count(); i = i + 1) {
+            JsonValue r = routes.At(i);
+            if (r == null) { continue; }
+            McpServer.Bump(mods, r.Str("module", ""));
+            McpServer.Bump(verbs, r.Str("method", ""));
+            if (r.Str("perm", "") == "" && r.Str("auth", "") == "Grant") {
+                unmarkedTotal = unmarkedTotal + 1;
+                if (unmarked.Count() < limit) {
+                    unmarked.Append(JsonValue.NewStr(r.Str("action", "")));
+                }
+            }
+        }
+        JsonValue tables = JsonValue.NewArray();
+        for (int i = 0; i < ents.Count(); i = i + 1) {
+            JsonValue e = ents.At(i);
+            if (e == null) { continue; }
+            if (tables.Count() >= limit) { break; }
+            tables.Append(JsonValue.NewStr(e.Str("name", "") + " -> "
+                + e.Str("table", "")));
+        }
+        o.Put("routes", JsonValue.NewNum(Convert.ToString(routes.Count())));
+        o.Put("routesByModule", mods);
+        o.Put("routesByMethod", verbs);
+        o.Put("entities", JsonValue.NewNum(Convert.ToString(ents.Count())));
+        o.Put("tables", tables);
+        o.Put("authorizedWithoutPerm",
+            JsonValue.NewNum(Convert.ToString(unmarkedTotal)));
+        o.Put("authorizedWithoutPermSample", unmarked);
+        o.Put("next", JsonValue.NewStr(
+            "zan_route_lookup for an URL or action, zan_orm_lookup for an"
+            + " entity's columns and facades, zan_change_impact before"
+            + " editing a shared symbol, zan_read_context to see one"
+            + " definition"));
+        return o.ToJson();
+    }
+
+    static JsonValue IndexArray(string path) {
+        if (!File.Exists(path)) { return JsonValue.NewArray(); }
+        JsonValue all = McpServer.ParseBody(File.ReadAllText(path));
+        if (all == null || !all.IsArray()) { return JsonValue.NewArray(); }
+        return all;
+    }
+
+    static void Bump(JsonValue map, string key) {
+        string k = key;
+        if (k == "") { k = "(none)"; }
+        int n = 0;
+        if (map.Has(k)) {
+            JsonValue cur = map.Get(k);
+            if (cur != null) { n = cur.AsInt(0); }
+        }
+        map.Set(k, JsonValue.NewNum(Convert.ToString(n + 1)));
+    }
+
+    static string ChangeImpact(string name, int limit) {
+        if (name == "") { return "error: 'symbol' is required"; }
+        if (!File.Exists(McpServer.refsPath)) {
+            return "error: reference index not found at " + McpServer.refsPath
+                + "; generate it with: powershell -File scripts/build_repomap.ps1";
+        }
+        string simple = McpServer.AfterLastDot(name).ToLower();
+        List<string> lines = File.ReadAllLines(McpServer.refsPath);
+        JsonValue rec = null;
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            if (McpServer.NameField(lines[i]) != simple) { continue; }
+            rec = McpServer.IndexRecord(lines[i]);
+            if (rec != null) { break; }
+        }
+        JsonValue o = JsonValue.NewObject();
+        o.Put("symbol", JsonValue.NewStr(name));
+        if (rec == null) {
+            o.Put("hint", JsonValue.NewStr(
+                "no indexed name matches; the index keys simple names"
+                + " (\"OpenRouterKey\", not \"Model.OpenRouterKey\")"));
+            return o.ToJson();
+        }
+        JsonValue files = JsonValue.NewObject();
+        McpServer.CountSites(files, rec.Get("defs"));
+        McpServer.CountSites(files, rec.Get("refs"));
+        o.Put("defs", rec.Get("defs"));
+        o.Put("refCount", JsonValue.NewNum(
+            Convert.ToString(rec.Int("refCount", 0))));
+        o.Put("testRefs", JsonValue.NewNum(
+            Convert.ToString(rec.Int("testRefs", 0))));
+        o.Put("files", files);
+        o.Put("subtypes", rec.Get("subtypes"));
+
+        JsonValue routes = McpServer.IndexArray(McpServer.RoutesPath());
+        JsonValue hitRoutes = JsonValue.NewArray();
+        int routeTotal = 0;
+        for (int i = 0; i < routes.Count(); i = i + 1) {
+            JsonValue r = routes.At(i);
+            if (r == null || !files.Has(r.Str("file", ""))) { continue; }
+            routeTotal = routeTotal + 1;
+            if (hitRoutes.Count() >= limit) { continue; }
+            JsonValue row = JsonValue.NewObject();
+            row.Put("method", r.Get("method"));
+            row.Put("path", r.Get("path"));
+            row.Put("action", r.Get("action"));
+            row.Put("perm", r.Get("perm"));
+            hitRoutes.Append(row);
+        }
+        JsonValue ents = McpServer.IndexArray(McpServer.entitiesIndexPath);
+        JsonValue hitEnts = JsonValue.NewArray();
+        for (int i = 0; i < ents.Count(); i = i + 1) {
+            JsonValue e = ents.At(i);
+            if (e == null) { continue; }
+            bool byFile = files.Has(e.Str("file", ""));
+            bool byName = e.Str("name", "").ToLower() == simple;
+            if (!byFile && !byName) { continue; }
+            JsonValue row = JsonValue.NewObject();
+            row.Put("name", e.Get("name"));
+            row.Put("table", e.Get("table"));
+            row.Put("file", e.Get("file"));
+            hitEnts.Append(row);
+        }
+        o.Put("routes", hitRoutes);
+        o.Put("routesAffected", JsonValue.NewNum(
+            Convert.ToString(routeTotal)));
+        o.Put("entities", hitEnts);
+        o.Put("evidence", JsonValue.NewStr(
+            "'files' and 'refCount' are text-level identifier matches (review"
+            + " them); 'routes'/'entities' are exact, derived from the"
+            + " compiler's unit metadata for the files that mention the name"));
+        return o.ToJson();
+    }
+
+    static void CountSites(JsonValue map, JsonValue arr) {
+        if (arr == null || !arr.IsArray()) { return; }
+        for (int i = 0; i < arr.Count(); i = i + 1) {
+            string site = arr.At(i).AsString("");
+            int cut = site.LastIndexOf(":");
+            if (cut > 0) { site = site.Substring(0, cut); }
+            if (site == "") { continue; }
+            McpServer.Bump(map, site);
+        }
+    }
+
+    static string ReadContext(string name, int before, int lines) {
+        if (name == "") { return "error: 'symbol' is required"; }
+        if (!File.Exists(McpServer.indexPath)) { return McpServer.NoIndex(); }
+        string lower = name.ToLower();
+        string dotted = "." + lower;
+        List<string> idx = File.ReadAllLines(McpServer.indexPath);
+        List<JsonValue> cands = new List<JsonValue>();
+        for (int i = 0; i < idx.Count; i = i + 1) {
+            if (cands.Count >= McpServer.CandCap()) { break; }
+            string full = McpServer.NameField(idx[i]);
+            if (full == "") { continue; }
+            bool exact = full == lower;
+            bool member = full.Length > dotted.Length
+                && full.Substring(full.Length - dotted.Length,
+                                  dotted.Length) == dotted;
+            if (!exact && !member) { continue; }
+            JsonValue rec = McpServer.IndexRecord(idx[i]);
+            if (rec != null) { cands.Add(rec); }
+        }
+        JsonValue best = McpServer.RankedTake(cands, 1);
+        if (best.Count() == 0) {
+            JsonValue miss = JsonValue.NewObject();
+            miss.Put("symbol", JsonValue.NewStr(name));
+            miss.Put("hint", JsonValue.NewStr(
+                "no definition indexed for that name; try zan_api_search"));
+            return miss.ToJson();
+        }
+        JsonValue def = best.At(0);
+        string rel = def.Str("file", "");
+        int line = def.Int("line", 0);
+        string full2 = McpServer.Resolve(rel);
+        if ((full2 == "" || !File.Exists(full2))
+            && (McpServer.Starts(rel, "stdlib/") || McpServer.Starts(rel, "packages/"))
+            && McpServer.Find(rel, "..") < 0) {
+            string sdkCandidate = McpServer.sdkRoot + "/" + rel;
+            if (File.Exists(sdkCandidate)) { full2 = sdkCandidate; }
+        }
+        if (rel == "" || full2 == "" || !File.Exists(full2)) {
+            JsonValue miss = JsonValue.NewObject();
+            miss.Put("symbol", JsonValue.NewStr(name));
+            miss.Put("definition", def);
+            miss.Put("hint", JsonValue.NewStr(
+                "the definition lives outside this workspace ('" + rel
+                + "'); the index record above is all this server can show"));
+            return miss.ToJson();
+        }
+        int from = line - before;
+        if (from < 1) { from = 1; }
+        JsonValue args = JsonValue.NewObject();
+        args.Put("from_line", JsonValue.NewNum(Convert.ToString(from)));
+        args.Put("max_lines", JsonValue.NewNum(Convert.ToString(lines)));
+        JsonValue win = McpServer.ParseBody(
+            McpServer.ReadLinesDoc(rel, full2, args));
+        JsonValue o = JsonValue.NewObject();
+        o.Put("symbol", JsonValue.NewStr(name));
+        o.Put("definition", def);
+        if (win != null) {
+            o.Put("from_line", win.Get("from_line"));
+            o.Put("to_line", win.Get("to_line"));
+            o.Put("fileLines", win.Get("lines"));
+            o.Put("content", win.Get("content"));
+        }
+        return o.ToJson();
+    }
+
+
+    static string CleanJsonStr(string s) {
+        if (s.Length >= 2 && s.Substring(0, 1) == "\"" && s.Substring(s.Length - 1, 1) == "\"") {
+            return s.Substring(1, s.Length - 2);
+        }
+        return s;
+    }
+
+
+    static bool LoadCallGraph(Dictionary<string, JsonValue> byId, Dictionary<string, List<JsonValue>> byName) {
+        if (!File.Exists(McpServer.callGraphPath)) { return false; }
+        if (McpServer.callGraphPath.Length >= 6 && McpServer.callGraphPath.Substring(McpServer.callGraphPath.Length - 6, 6) == ".jsonl") {
+            List<string> lines = File.ReadAllLines(McpServer.callGraphPath);
+            for (int i = 0; i < lines.Count; i = i + 1) {
+                string l = lines[i];
+                if (l.Length == 0) { continue; }
+                JsonValue n = McpServer.ParseBody(l);
+                if (n == null) { continue; }
+                string id = n.Str("id", "");
+                string name = n.Str("name", "");
+                byId[id] = n;
+                if (!byName.ContainsKey(name)) { byName[name] = new List<JsonValue>(); }
+                byName[name].Add(n);
+            }
+            return true;
+        }
+        string raw = File.ReadAllText(McpServer.callGraphPath);
+        JsonValue doc = McpServer.ParseBody(raw);
+        if (doc == null) { return false; }
+        JsonValue nodes = doc.Get("nodes");
+        if (nodes == null || !nodes.IsArray()) { return false; }
+        for (int i = 0; i < nodes.Count(); i = i + 1) {
+            JsonValue n = nodes.At(i);
+            string id = n.Str("id", "");
+            string name = n.Str("name", "");
+            byId[id] = n;
+            if (!byName.ContainsKey(name)) { byName[name] = new List<JsonValue>(); }
+            byName[name].Add(n);
+        }
+        return true;
+    }
+
+    static string CallChain(string symbol, string direction, int maxDepth) {
+        if (symbol == "") { return "error: 'symbol' is required (e.g. 'Program.Main' or 'CallTool')"; }
+        if (!File.Exists(McpServer.callGraphPath)) {
+            return "error: call graph not found at " + McpServer.callGraphPath
+                + "; generate it with: repomap.exe .";
+        }
+        Dictionary<string, JsonValue> byId = new Dictionary<string, JsonValue>();
+        Dictionary<string, List<JsonValue>> byName = new Dictionary<string, List<JsonValue>>();
+        if (!McpServer.LoadCallGraph(byId, byName)) {
+            return "error: failed to load call graph from " + McpServer.callGraphPath;
+        }
+
+        JsonValue rootNode = null;
+        if (byId.ContainsKey(symbol)) {
+            rootNode = byId[symbol];
+        } else if (byName.ContainsKey(symbol)) {
+            List<JsonValue> cands = byName[symbol];
+            if (cands.Count == 1) {
+                rootNode = cands[0];
+            } else {
+                StringBuilder candMsg = new StringBuilder();
+                candMsg.Append("Ambiguous symbol '" + symbol + "', matches " + Convert.ToString(cands.Count) + " methods:\n");
+                for (int c = 0; c < cands.Count && c < 8; c = c + 1) {
+                    candMsg.Append("  - " + cands[c].Str("id", "") + " (" + cands[c].Str("file", "") + ":" + Convert.ToString(cands[c].Int("line", 0)) + ")\n");
+                }
+                candMsg.Append("Please specify full ID: ClassName.MethodName");
+                return candMsg.ToString();
+            }
+        }
+
+        if (rootNode == null) {
+            return "Symbol '" + symbol + "' not found in project call graph.";
+        }
+
+        bool outgoing = (direction != "incoming");
+        StringBuilder sb = new StringBuilder();
+        sb.Append("[Call Hierarchy (" + (outgoing ? "outgoing / Callee Tree" : "incoming / Caller Tree") + ", maxDepth=" + Convert.ToString(maxDepth) + ")]\n");
+
+        List<string> visited = new List<string>();
+        McpServer.FormatCallTree(rootNode, byId, outgoing, 0, maxDepth, visited, sb);
+        return sb.ToString();
+    }
+
+    static void FormatCallTree(JsonValue current, Dictionary<string, JsonValue> byId, bool outgoing, int depth, int maxDepth, List<string> visited, StringBuilder sb) {
+        string indent = "";
+        for (int i = 0; i < depth; i = i + 1) { indent = indent + "  "; }
+
+        string id = current.Str("id", "");
+        string file = current.Str("file", "");
+        int line = current.Int("line", 0);
+        string sig = current.Str("sig", "");
+
+        sb.Append(indent);
+        if (depth > 0) { sb.Append("├── "); }
+        sb.Append(id);
+        if (line > 0) {
+            sb.Append(" [");
+            sb.Append(file);
+            sb.Append(":");
+            sb.Append(Convert.ToString(line));
+            sb.Append("]");
+        }
+        if (sig.Length > 0 && depth == 0) {
+            sb.Append(" :: ");
+            sb.Append(sig);
+        }
+
+        for (int v = 0; v < visited.Count; v = v + 1) {
+            if (visited[v] == id) {
+                sb.Append(" (recursion)\n");
+                return;
+            }
+        }
+        sb.Append("\n");
+
+        if (depth >= maxDepth) { return; }
+
+        visited.Add(id);
+
+        JsonValue targets = outgoing ? current.Get("callees") : current.Get("callers");
+        if (targets != null && targets.IsArray()) {
+            for (int i = 0; i < targets.Count(); i = i + 1) {
+                string targetId = McpServer.CleanJsonStr(targets.At(i).ToJson());
+                if (byId.ContainsKey(targetId)) {
+                    McpServer.FormatCallTree(byId[targetId], byId, outgoing, depth + 1, maxDepth, visited, sb);
+                } else {
+                    sb.Append(indent + "  ├── " + targetId + " (external/stdlib)\n");
+                }
+            }
+        }
+
+        visited.RemoveAt(visited.Count - 1);
+    }
+
+    static string TypeHierarchy(string typeName) {
+        if (typeName == "") { return "error: 'type' is required"; }
+        if (!File.Exists(McpServer.refsPath)) {
+            return "error: refs.json not found at " + McpServer.refsPath;
+        }
+        List<string> lines = File.ReadAllLines(McpServer.refsPath);
+        string simple = McpServer.AfterLastDot(typeName).ToLower();
+        JsonValue targetRec = null;
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            if (McpServer.NameField(lines[i]) == simple) {
+                targetRec = McpServer.IndexRecord(lines[i]);
+                if (targetRec != null) { break; }
+            }
+        }
+
+        StringBuilder sb = new StringBuilder();
+        sb.Append("=== [Type Hierarchy for '" + typeName + "'] ===\n");
+        if (targetRec == null) {
+            sb.Append("Type '" + typeName + "' not found in reference index.\n");
+            return sb.ToString();
+        }
+
+        JsonValue defs = targetRec.Get("defs");
+        if (defs != null && defs.IsArray() && defs.Count() > 0) {
+            sb.Append("Declared at:\n");
+            for (int d = 0; d < defs.Count(); d = d + 1) {
+                sb.Append("  - " + defs.At(d).ToJson() + "\n");
+            }
+        }
+
+        JsonValue subtypes = targetRec.Get("subtypes");
+        if (subtypes != null && subtypes.IsArray() && subtypes.Count() > 0) {
+            sb.Append("Derived Classes / Implementations (" + Convert.ToString(subtypes.Count()) + "):\n");
+            for (int s = 0; s < subtypes.Count(); s = s + 1) {
+                sb.Append("  ├── " + subtypes.At(s).ToJson() + "\n");
+            }
+        } else {
+            sb.Append("No known derived classes or subtypes in this workspace.\n");
+        }
+        return sb.ToString();
+    }
+
+    static string BlastRadius(string symbol, int maxDepth) {
+        if (symbol == "") { return "error: 'symbol' is required"; }
+        if (!File.Exists(McpServer.callGraphPath)) {
+            return "error: call graph not found at " + McpServer.callGraphPath;
+        }
+        Dictionary<string, JsonValue> byId = new Dictionary<string, JsonValue>();
+        Dictionary<string, List<JsonValue>> byName = new Dictionary<string, List<JsonValue>>();
+        if (!McpServer.LoadCallGraph(byId, byName)) {
+            return "error: failed to load call graph from " + McpServer.callGraphPath;
+        }
+
+        JsonValue rootNode = null;
+        if (byId.ContainsKey(symbol)) { rootNode = byId[symbol]; }
+        else if (byName.ContainsKey(symbol)) {
+            List<JsonValue> cands = byName[symbol];
+            if (cands.Count == 1) { rootNode = cands[0]; }
+        }
+
+        if (rootNode == null) {
+            return "Symbol '" + symbol + "' not found in call graph.";
+        }
+
+        string rootId = rootNode.Str("id", "");
+        List<string> directCallers = new List<string>();
+        List<string> indirectCallers = new List<string>();
+        List<string> affectedFiles = new List<string>();
+        List<string> queue = new List<string>();
+        Dictionary<string, int> visited = new Dictionary<string, int>();
+
+        visited[rootId] = 1;
+        string rootFile = rootNode.Str("file", "");
+        if (rootFile.Length > 0) { affectedFiles.Add(rootFile); }
+
+        JsonValue callers = rootNode.Get("callers");
+        if (callers != null && callers.IsArray()) {
+            for (int i = 0; i < callers.Count(); i = i + 1) {
+                string cid = McpServer.CleanJsonStr(callers.At(i).ToJson());
+                directCallers.Add(cid);
+                queue.Add(cid);
+                visited[cid] = 1;
+            }
+        }
+
+        int curDepth = 1;
+        while (queue.Count > 0 && curDepth < maxDepth) {
+            int qLen = queue.Count;
+            for (int q = 0; q < qLen; q = q + 1) {
+                string nextId = queue[0];
+                queue.RemoveAt(0);
+                if (byId.ContainsKey(nextId)) {
+                    JsonValue n = byId[nextId];
+                    string f = n.Str("file", "");
+                    bool found = false;
+                    for (int fi = 0; fi < affectedFiles.Count; fi = fi + 1) {
+                        if (affectedFiles[fi] == f) { found = true; break; }
+                    }
+                    if (!found && f.Length > 0) { affectedFiles.Add(f); }
+
+                    JsonValue upCallers = n.Get("callers");
+                    if (upCallers != null && upCallers.IsArray()) {
+                        for (int u = 0; u < upCallers.Count(); u = u + 1) {
+                            string upId = McpServer.CleanJsonStr(upCallers.At(u).ToJson());
+                            if (!visited.ContainsKey(upId)) {
+                                visited[upId] = 1;
+                                indirectCallers.Add(upId);
+                                queue.Add(upId);
+                            }
+                        }
+                    }
+                }
+            }
+            curDepth = curDepth + 1;
+        }
+
+        StringBuilder sb = new StringBuilder();
+        sb.Append("=== [Blast Radius / Impact Matrix for " + rootId + "] ===\n");
+        sb.Append("Target: " + rootNode.Str("file", "") + ":" + Convert.ToString(rootNode.Int("line", 0)) + "\n");
+        sb.Append("Direct Callers (" + Convert.ToString(directCallers.Count) + "):\n");
+        for (int i = 0; i < directCallers.Count; i = i + 1) {
+            sb.Append("  - " + directCallers[i]);
+            if (byId.ContainsKey(directCallers[i])) {
+                sb.Append(" (" + byId[directCallers[i]].Str("file", "") + ")");
+            }
+            sb.Append("\n");
+        }
+        sb.Append("Indirect Callers (" + Convert.ToString(indirectCallers.Count) + "):\n");
+        for (int i = 0; i < indirectCallers.Count && i < 15; i = i + 1) {
+            sb.Append("  - " + indirectCallers[i]);
+            if (byId.ContainsKey(indirectCallers[i])) {
+                sb.Append(" (" + byId[indirectCallers[i]].Str("file", "") + ")");
+            }
+            sb.Append("\n");
+        }
+        if (indirectCallers.Count > 15) {
+            sb.Append("  ... and " + Convert.ToString(indirectCallers.Count - 15) + " more.\n");
+        }
+
+        sb.Append("Total Affected Files: " + Convert.ToString(affectedFiles.Count) + "\n");
+        string risk = "Low";
+        if (directCallers.Count > 10 || indirectCallers.Count > 25) { risk = "HIGH (Critical Hub Symbol)"; }
+        else if (directCallers.Count > 3 || indirectCallers.Count > 8) { risk = "MEDIUM"; }
+        sb.Append("Risk Rating: " + risk + "\n");
+        return sb.ToString();
+    }
+
+    static string ArchCheck() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("=== [Zan Architecture & Rules Check (Rules as Code)] ===\n");
+        int violations = 0;
+
+        string ctrlDir = McpServer.root + "/src/Controller";
+        if (Directory.Exists(ctrlDir)) {
+            List<string> ctrlFiles = new List<string>();
+            McpServer.Walk("src/Controller", ctrlDir, "*.zan", "", 1000, ctrlFiles, 0);
+            for (int i = 0; i < ctrlFiles.Count; i = i + 1) {
+                string rel = ctrlFiles[i];
+                string abs = McpServer.root + "/" + rel;
+                string content = File.ReadAllText(abs);
+                if (McpServer.Find(content, "DllImport(") >= 0) {
+                    violations = violations + 1;
+                    sb.Append("[FAIL - ArchRule-02: Controller Native Leak]\n");
+                    sb.Append("  File: " + rel + "\n");
+                    sb.Append("  Constraint: Web Controllers must delegate through Service layer and never invoke Native DllImport directly.\n");
+                }
+            }
+        }
+
+        if (violations == 0) {
+            sb.Append("All Architecture Rules PASSED (0 violations detected).\n");
+        } else {
+            sb.Append("Total Violations: " + Convert.ToString(violations) + ". Build gate BLOCKED.\n");
+        }
+        return sb.ToString();
+    }
+}

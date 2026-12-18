@@ -1,0 +1,256 @@
+using System;
+using System.Collections.Generic;
+using Zan.Mapping;
+
+// 运行期映射档案：显式成员规则 / 错误归因 / 值转换器 / 结构体目标。
+class Order {
+    public string code;
+    public int amount;
+    public string customerName;
+}
+
+class OrderDto {
+    public string code;
+    public int amount;
+    public string customerName;
+}
+
+// 结构体目标：值语义——规则必须"交还新值"（就地改会改在副本上）。
+struct Point {
+    public int x;
+    public int y;
+}
+
+struct PointDto {
+    public int x;
+    public int y;
+}
+
+public class Program {
+    private static bool TestFailureBoundary(Order o) {
+        MapProfile<Order, OrderDto> p = new MapProfile<Order, OrderDto>(() => new OrderDto());
+        MappingResult<OrderDto> empty = p.TryMapList(new List<Order>());
+        if (empty.IsError || empty.Targets.Count != 0 || empty.FailedIndex != -1) { return false; }
+        MappingResult<OrderDto> absent = p.TryMapList(null);
+        if (absent.Error != MappingError.InvalidSourceList || absent.Targets != null || absent.FailedIndex != -1) { return false; }
+        if (p.TryMap(o).Error != MappingError.NoRules) { return false; }
+        List<Order> rows = new List<Order>();
+        rows.Add(o);
+        rows.Add(null);
+        rows.Add(o);
+        MappingResult<OrderDto> first = p.TryMapList(rows);
+        if (first.Error != MappingError.NoRules || first.FailedIndex != 0 || first.Targets.Count != 0) { return false; }
+        p.Member("code", (Order s, OrderDto t) => { t.code = s.code; return t; });
+        MappingResult<OrderDto> second = p.TryMapList(rows);
+        if (second.Error != MappingError.SourceNull || second.FailedIndex != 1 || second.Target != null ||
+            second.Targets.Count != 1 || second.Targets[0].code != o.code || second.Cause != null) { return false; }
+        p.Member("drop", (Order s, OrderDto t) => { return null; });
+        MappingResult<OrderDto> dropped = p.TryMap(o);
+        if (dropped.Error != MappingError.MemberFailed || dropped.Member != "drop" || dropped.Target != null) { return false; }
+        MapProfile<Order, OrderDto> badFactory = new MapProfile<Order, OrderDto>(() => { throw new Exception("factory"); });
+        badFactory.Member("copy", (Order s, OrderDto t) => t);
+        MappingResult<OrderDto> failed = badFactory.TryMap(o);
+        if (failed.Error != MappingError.InvalidFactory || failed.Cause == null || failed.Cause.Message != "factory") { return false; }
+        MapProfile<Order, OrderDto> noTarget = new MapProfile<Order, OrderDto>(() => null);
+        noTarget.Member("copy", (Order s, OrderDto t) => t);
+        return noTarget.TryMap(o).Error == MappingError.InvalidFactory;
+    }
+
+    private static bool TestPartialBatch(Order o) {
+        MapProfile<Order, OrderDto> p = new MapProfile<Order, OrderDto>(() => new OrderDto());
+        int calls = 0;
+        p.Member("amount", (Order s, OrderDto t) => {
+            calls++;
+            if (s.amount < 0) { throw new Exception("negative"); }
+            t.amount = s.amount;
+            return t;
+        });
+        List<Order> rows = new List<Order>();
+        for (int i = 0; i < 300; i++) { rows.Add(o); }
+        Order invalid = new Order();
+        invalid.amount = -1;
+        rows.Add(invalid);
+        rows.Add(o);
+        MappingResult<OrderDto> failed = p.TryMapList(rows);
+        if (!failed.IsError || failed.Error != MappingError.MemberFailed || failed.Member != "amount" ||
+            failed.Message.IndexOf("item 300:") != 0 || failed.FailedIndex != 300 || calls != 301 ||
+            failed.Targets.Count != 300 || failed.Targets[299].amount != o.amount || failed.Target != null ||
+            failed.Cause == null || failed.Cause.Message != "negative") { return false; }
+        bool caught = false;
+        try { p.MapList(rows); }
+        catch (MappingException ex) {
+            caught = ex.FailedIndex == 300 && ex.member == "amount" && ex.InnerException != null &&
+                     ex.InnerException.Message == "negative";
+        }
+        if (!caught || calls != 602) { return false; }
+        invalid.amount = 21;
+        MappingResult<OrderDto> retry = p.TryMapList(rows);
+        return !retry.IsError && retry.Target == null && retry.FailedIndex == -1 && retry.Cause == null &&
+            retry.Targets.Count == 302 && retry.Targets[300].amount == 21 && failed.Targets.Count == 300;
+    }
+
+    private static MapProfile<Order, OrderDto> registering;
+
+    private static bool TestCallbackChanges(Order o) {
+        List<Order> rows = new List<Order>();
+        rows.Add(o);
+        rows.Add(o);
+        MapProfile<Order, OrderDto> grow = new MapProfile<Order, OrderDto>(() => new OrderDto());
+        grow.Member("add", (Order s, OrderDto t) => {
+            if (rows.Count == 2) { rows.Add(s); }
+            return t;
+        });
+        MappingResult<OrderDto> changed = grow.TryMapList(rows);
+        if (changed.Error != MappingError.InvalidSourceList || changed.FailedIndex != 0 || changed.Targets.Count != 0) { return false; }
+        MapProfile<Order, OrderDto> rotate = new MapProfile<Order, OrderDto>(() => new OrderDto());
+        rotate.Member("rotate", (Order s, OrderDto t) => {
+            rows.RemoveAt(0);
+            rows.Add(s);
+            return t;
+        });
+        MappingResult<OrderDto> rotated = rotate.TryMapList(rows);
+        if (rotated.Error != MappingError.InvalidSourceList || rotated.FailedIndex != 0 || rotated.Targets.Count != 0) { return false; }
+        registering = new MapProfile<Order, OrderDto>(() => new OrderDto());
+        registering.Member("first", (Order s, OrderDto t) => {
+            if (registering.RuleCount == 1) {
+                registering.Member("later", (Order x, OrderDto y) => { y.amount = x.amount; return y; });
+            }
+            return t;
+        });
+        List<OrderDto> initial = registering.MapList(rows);
+        List<OrderDto> next = registering.MapList(rows);
+        registering = null;
+        return initial.Count == 3 && initial[0].amount == 0 && initial[2].amount == 0 &&
+            next[0].amount == o.amount && next[2].amount == o.amount;
+    }
+
+    public static void Main() {
+        int fail = 0;
+
+        MapProfile<Order, OrderDto> p = new MapProfile<Order, OrderDto>(() => new OrderDto());
+        MapProfile<Order, OrderDto> chained = p.Member("code", (Order s, OrderDto d) => {
+            d.code = s.code; return d;
+        });
+        chained.Member("amount", (Order s, OrderDto d) => {
+            d.amount = s.amount; return d;
+        });
+        chained.Member("customerName", (Order s, OrderDto d) => {
+            d.customerName = s.customerName; return d;
+        });
+
+        if (chained.RuleCount != 3) {
+            Console.WriteLine("FAIL rule count: " + chained.RuleCount.ToString());
+            fail = fail + 1;
+        }
+        List<string> names = chained.MemberNames();
+        if (names.Count != 3 || names[0] != "code" || names[2] != "customerName") {
+            Console.WriteLine("FAIL member names");
+            fail = fail + 1;
+        }
+
+        Order o = new Order();
+        o.code = "A-1";
+        o.amount = 7;
+        o.customerName = "张三";
+        OrderDto d = p.Map(o);
+        if (d.code != "A-1" || d.amount != 7 || d.customerName != "张三") {
+            Console.WriteLine("FAIL map: " + d.code + "/" + d.amount.ToString() +
+                              "/" + d.customerName);
+            fail = fail + 1;
+        }
+
+        // 列表映射
+        List<Order> src = new List<Order>();
+        src.Add(o);
+        src.Add(o);
+        List<OrderDto> mapped = p.MapList(src);
+        if (mapped.Count != 2 || mapped[1].code != "A-1") {
+            Console.WriteLine("FAIL map list: n=" + mapped.Count.ToString());
+            fail = fail + 1;
+        }
+
+        // 源为 null
+        MappingResult<OrderDto> nullRes = p.TryMap(null);
+        if (!nullRes.IsError || nullRes.Error != MappingError.SourceNull) {
+            Console.WriteLine("FAIL null source");
+            fail = fail + 1;
+        }
+
+        // 成员规则失败：错误码 + 成员名（不抛的那条路）
+        MapProfile<Order, OrderDto> bad = new MapProfile<Order, OrderDto>(() => new OrderDto());
+        bad.Member("code", (Order s, OrderDto t) => { t.code = s.code; return t; });
+        bad.Member("boom", (Order s, OrderDto t) => { throw new Exception("kaboom"); });
+        MappingResult<OrderDto> badRes = bad.TryMap(o);
+        if (!badRes.IsError || badRes.Error != MappingError.MemberFailed ||
+            badRes.Member != "boom") {
+            Console.WriteLine("FAIL member failure attribution");
+            fail = fail + 1;
+        }
+
+        // 成员规则失败：抛的那条路
+        bool caught = false;
+        try {
+            bad.Map(o);
+        } catch (MappingException e) {
+            caught = e.error == MappingError.MemberFailed && e.member == "boom";
+        }
+        if (!caught) {
+            Console.WriteLine("FAIL member failure exception");
+            fail = fail + 1;
+        }
+
+        // 值转换器：成功 / 失败抛 / 失败不抛
+        ValueConverter<int, string> toText = new ValueConverter<int, string>(
+            "int2text", (int v) => v.ToString());
+        if (toText.Apply(42) != "42") {
+            Console.WriteLine("FAIL converter apply");
+            fail = fail + 1;
+        }
+        ValueConverter<int, string> broken = new ValueConverter<int, string>(
+            "int2text", (int v) => { throw new Exception("nope"); });
+        string convOut = "";
+        if (broken.TryConvert(1, out convOut)) {
+            Console.WriteLine("FAIL converter try should fail");
+            fail = fail + 1;
+        }
+        bool convCaught = false;
+        try {
+            broken.Apply(1);
+        } catch (MappingException e) {
+            convCaught = e.error == MappingError.ConvertFailed && e.member == "int2text";
+        }
+        if (!convCaught) {
+            Console.WriteLine("FAIL converter exception");
+            fail = fail + 1;
+        }
+
+        // 结构体目标：值语义，规则交还新值
+        MapProfile<Point, PointDto> sp = new MapProfile<Point, PointDto>(() => new PointDto());
+        sp.Member("x", (Point s, PointDto t) => { t.x = s.x; t.y = s.y; return t; });
+        Point pt = new Point();
+        pt.x = 3;
+        pt.y = 4;
+        PointDto pd = sp.Map(pt);
+        if (pd.x != 3 || pd.y != 4) {
+            Console.WriteLine("FAIL struct target: " + pd.x.ToString() + "," +
+                              pd.y.ToString());
+            fail = fail + 1;
+        }
+
+        List<Point> points = new List<Point>();
+        points.Add(new Point());
+        points.Add(pt);
+        MappingResult<PointDto> coordinates = sp.TryMapList(points);
+        if (coordinates.IsError || coordinates.Targets.Count != 2 || coordinates.Targets[0].x != 0 ||
+            coordinates.Targets[1].x != 3 || coordinates.Targets[1].y != 4) {
+            Console.WriteLine("FAIL struct batch");
+            fail++;
+        }
+        if (!TestFailureBoundary(o)) { Console.WriteLine("FAIL failure boundary"); fail++; }
+        if (!TestPartialBatch(o)) { Console.WriteLine("FAIL partial batch"); fail++; }
+        if (!TestCallbackChanges(o)) { Console.WriteLine("FAIL callback changes"); fail++; }
+        if (fail == 0) {
+            Console.WriteLine("ALL MAPPING PROFILE TESTS PASSED");
+        }
+    }
+}

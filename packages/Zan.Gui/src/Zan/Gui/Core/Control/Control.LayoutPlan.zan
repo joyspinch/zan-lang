@@ -1,0 +1,179 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Core.Control;
+namespace Zan.Gui;
+// A layout pass keeps both lists alive even if a child mutates the tree and
+// starts another pass. Child mutations detach the shared list, and Prepare
+// publishes a new slots list on order or visibility changes.
+internal struct FlowSnapshot {
+    internal List<Control> children;
+    internal List<int> slots;
+    internal List<FlowEntry> entries;
+    internal int Count() {
+        if (entries != null) { return entries.Count; }
+        if (slots != null) { return slots.Count; }
+        return children == null ? 0 : children.Count;
+    }
+    internal Control KidAt(int i) {
+        if (entries != null) {
+            FlowEntry e = entries[i];
+            return e == null ? null : e.kid;
+        }
+        return children[slots == null ? i : slots[i]];
+    }
+    // Only the inline line builder needs a wrapper. Block children are read
+    // directly from the snapshot. Never lend this storage to public callers.
+    internal FlowEntry InlineAt(int i, Control kid) {
+        if (entries != null) { return entries[i]; }
+        FlowEntry e = new FlowEntry();
+        e.kid = kid;
+        return e;
+    }
+}
+public partial class Control {
+    private ChildOrderPlan flowOrderPlan;
+    private ChildOrderPlan paintOrderPlan;
+    private GridLayoutPlan gridLayoutPlan;
+    private bool AreChildrenDefaultFlow(bool grid, out bool hasPos) {
+        hasPos = false;
+        int n = childNodes.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            Control c = childNodes[i];
+            if (c == null || !c.visible) { return false; }
+            StyleBox s = c.computedStyle;
+            int pos = 0;
+            if (s != null) {
+                if (s.display == 2 || s.visible == 0 || s.position >= 2 || s.order != 0) {
+                    return false;
+                }
+                pos = s.position;
+            }
+            if (pos == 1) { hasPos = true; }
+            if (!grid && pos == 0 && (c.mx != 0 || c.my != 0)) { return false; }
+        }
+        return true;
+    }
+    private bool AreChildrenDefaultPaint() {
+        int n = childNodes.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            Control c = childNodes[i];
+            if (c == null || (c.computedStyle != null && c.computedStyle.zIndex != 0)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    List<Control> FlexKidsAndPos(out bool anyPositioned) {
+        if (childNodes == null || childNodes.Count == 0) {
+            anyPositioned = false;
+            return childNodes;
+        }
+        anyPositioned = true;
+        ChildOrderPlan plan = flowOrderPlan;
+        if (plan == null) {
+            bool hasPos;
+            if (this.AreChildrenDefaultFlow(false, out hasPos)) {
+                anyPositioned = hasPos;
+                return childNodes;
+            }
+            plan = new ChildOrderPlan();
+            flowOrderPlan = plan;
+        }
+        plan.Prepare(this, false, false);
+        if (plan.isIdentity) { return childNodes; }
+        return plan.Project(this);
+    }
+    internal virtual FlowSnapshot CaptureFlow() {
+        if (this.UsesBaseFlowOnlyCore() || this.InheritsChildFlow()) { return this.CaptureChildFlow(); }
+        FlowSnapshot snapshot = new FlowSnapshot();
+        snapshot.entries = this.FlowEntries();
+        return snapshot;
+    }
+    internal FlowSnapshot CaptureChildFlow() {
+        FlowSnapshot snapshot = new FlowSnapshot();
+        if (childNodes == null || childNodes.Count == 0) { return snapshot; }
+        ChildOrderPlan plan = this.PrepareChildOrder(false, false);
+        snapshot.children = this.SnapshotChildrenCached();
+        if (plan != null && !plan.isIdentity) { snapshot.slots = plan.slots; }
+        return snapshot;
+    }
+    List<Control> PlannedChildren(bool paint, bool grid) {
+        if (childNodes == null || childNodes.Count == 0) { return childNodes; }
+        ChildOrderPlan plan = this.PrepareChildOrder(paint, grid);
+        if (plan == null || plan.isIdentity) { return childNodes; }
+        return plan.Project(this);
+    }
+    private ChildOrderPlan PrepareChildOrder(bool paint, bool grid) {
+        ChildOrderPlan plan = paint ? paintOrderPlan : flowOrderPlan;
+        if (plan == null) {
+            bool hasPos;
+            if (paint ? this.AreChildrenDefaultPaint() : this.AreChildrenDefaultFlow(grid, out hasPos)) {
+                return null;
+            }
+            plan = new ChildOrderPlan();
+            if (paint) { paintOrderPlan = plan; }
+            else { flowOrderPlan = plan; }
+        }
+        plan.Prepare(this, paint, grid);
+        return plan;
+    }
+    [AlwaysInline]
+    private List<Control> PaintChildren() { return this.PlannedChildren(true, false); }
+    [AlwaysInline]
+    List<Control> PaintChildrenFast() { return this.PlannedChildren(true, false); }
+    GridLayoutPlan PlanGrid(List<Control> items, int colAvail, int colGap) {
+        if (gridLayoutPlan == null) { gridLayoutPlan = new GridLayoutPlan(); }
+        gridLayoutPlan.Prepare(computedStyle, items, colAvail, colGap);
+        return gridLayoutPlan;
+    }
+    internal bool GridColumnsDefinite(GridLayoutPlan plan, int avail) {
+        if (plan == null || plan.placement == null || plan.colDefs == null || plan.autoCols == null) { return false; }
+        for (int i = 0; i < plan.placement.nCols; i = i + 1) {
+            GridTrack track = null;
+            if (i < plan.colDefs.Count) { track = plan.colDefs[i]; }
+            else if (plan.autoCols.Count > 0) {
+                track = plan.autoCols[(i - plan.colDefs.Count) % plan.autoCols.Count];
+            }
+            if (track == null) { return false; }
+            if (track.kind == 0 || (track.kind == 1 && avail >= 0)) { continue; }
+            if (track.kind != 4) { return false; }
+            bool definiteMin = track.minKind == 0 || (track.minKind == 1 && avail >= 0);
+            bool definiteMax = track.maxKind == 0 || track.maxKind == 3
+                || (track.maxKind == 1 && avail >= 0);
+            if (!definiteMin || !definiteMax) { return false; }
+        }
+        return true;
+    }
+    static StyleBox EmptyFlowStyle() {
+        GuiCoreState st = GuiCoreState.Current();
+        if (st.emptyFlowStyle == null) { st.emptyFlowStyle = new StyleBox(); }
+        return st.emptyFlowStyle;
+    }
+    [AlwaysInline]
+    static List<int> RentLayoutIntBuf() {
+        GuiCoreState st = GuiCoreState.Current();
+        if (st.layoutIntBufPool != null && st.layoutIntBufPool.Count > 0) {
+            int last = st.layoutIntBufPool.Count - 1;
+            List<int> buf = st.layoutIntBufPool[last];
+            st.layoutIntBufPool.RemoveAt(last);
+            buf.Clear();
+            return buf;
+        }
+        return new List<int>();
+    }
+    [AlwaysInline]
+    static void ReturnLayoutIntBuf(List<int> buf) {
+        if (buf == null) { return; }
+        buf.Clear();
+        GuiCoreState st = GuiCoreState.Current();
+        if (st.layoutIntBufPool == null) { st.layoutIntBufPool = new List<List<int>>(); }
+        if (st.layoutIntBufPool.Count < 16) { st.layoutIntBufPool.Add(buf); }
+    }
+    void GridColumnsInto(GridLayoutPlan plan, List<Control> items, int avail, int gap, List<int> outCols) {
+        GridLayoutEngine.GridColumnsInto(plan, items, avail, gap, outCols);
+    }
+    void GridRowsInto(App host, GridLayoutPlan plan, List<Control> items,
+                      List<int> colW, int avail, int colGap, int rowGap, List<int> outRows) {
+        GridLayoutEngine.GridRowsInto(this, host, plan, items, colW, avail, colGap, rowGap, outRows);
+    }
+}

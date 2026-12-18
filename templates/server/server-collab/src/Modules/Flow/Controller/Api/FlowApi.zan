@@ -1,0 +1,583 @@
+using System;
+using System.Collections;
+using Zan.Data.Orm;
+using Zan.Json;
+using Zan.Web;
+using Zan.Mvc.Model.Flow;
+using Zan.Mvc.Dao.Flow;
+using Zan.Mvc.Dao;
+using Zan.Mvc.Model;
+using Zan.Mvc.Modules.Flow;
+
+namespace Zan.Mvc.Api;
+
+/* 桌面客户端（gui-wechat）工作流接口：可定制可复用的
+   流程模板（flow_def + flow_node，多部门多人员按节点落责），实例走
+   认领（部门池）→ 提交 → 验收 → 驳回重来的成熟工作流闭环（ERPNext
+   Workflow 的 states/transitions 语义在节点粒度上的最小落地）。
+   口径：
+     - 全部端点 {code,msg,data}；模板/实例查无与跨租户同答 404；
+     - 节点待办三态人视角：我执行（assignee=me）/ 待我验收（inst.startedBy=me
+       且 status=3）/ 待我认领（池：assignee=0 且 deptId=我部门）；
+     - 验收门只有发起人能过；驳回重来由验收人当场定（原人返工 or 回池）；
+     - CAS 条件 UPDATE 管并发（认领恰好一人、验收只有一方生效），
+       幂等由状态门承担（重放得 409，不重复推进）。 */
+[Route("api/flow/[action]")]
+[Custom(Authorization = CustomAuthorization.ApiAuth)]
+[Description("工作流")]
+public class FlowApi : ApiController {
+    public FlowDefDao FlowDef { get { return new FlowDefDao(this.Held()); } }
+    public FlowNodeDao FlowNode { get { return new FlowNodeDao(this.Held()); } }
+    public FlowInstDao FlowInst { get { return new FlowInstDao(this.Held()); } }
+    public FlowTaskDao FlowTask { get { return new FlowTaskDao(this.Held()); } }
+    public FlowLogDao FlowLog { get { return new FlowLogDao(this.Held()); } }
+    public SysDepartmentDao SysDepartment { get { return new SysDepartmentDao(this.Held()); } }
+    public SysUserDao SysUser { get { return new SysUserDao(this.Held()); } }
+    /* 模板清单（启用中的）：附节点数。规模小，全量返回（分页归治理）。 */
+    [HttpGet]
+    [Description("流程模板清单")]
+    [Custom(Perm = PermBit.View)]
+    public async void FlowTemplates() {
+        List<FlowDef> defs = await this.FlowDef
+            .Where(a => a.tenantId == Tenant.Cur() && a.status == 1)
+            .ToListAsync();
+        List<FlowNode> nodes = await this.FlowNode
+            .Where(a => a.defId > 0).ToListAsync();
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WritePropertyName("defs");
+        w.WriteStartArray();
+        for (int i = 0; i < defs.Count; i = i + 1) {
+            FlowDef d = defs[i];
+            int count = 0;
+            for (int k = 0; k < nodes.Count; k = k + 1) {
+                if (nodes[k].defId == d.id) { count = count + 1; }
+            }
+            w.WriteStartObject();
+            w.WriteProperty("id", d.id.ToString());
+            w.WriteProperty("name", d.name);
+            w.WriteProperty("description", d.description);
+            w.WriteProperty("nodeCount", count.ToString());
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+        List<SysDepartment> depts = await this.SysDepartment
+            .Where(a => a.status == 1).ToListAsync();
+        w.WritePropertyName("depts");
+        w.WriteStartArray();
+        for (int i = 0; i < depts.Count; i = i + 1) {
+            w.WriteStartObject();
+            w.WriteProperty("id", depts[i].id.ToString());
+            w.WriteProperty("name", depts[i].name);
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+        w.WriteEndObject();
+        this.Ok(w.ToJson());
+    }
+
+    /* 模板详情（含节点链）：发起确认页与模板编辑回填用。 */
+    [HttpGet]
+    [Description("流程模板详情")]
+    [Custom(Perm = PermBit.View)]
+    public async void FlowTemplate() {
+        FlowDef def = await this.FlowDef
+            .Where(a => a.id == this.InInt("id", 0)
+                && a.tenantId == Tenant.Cur()).FirstAsync();
+        if (def == null) { this.Fail(404, "0404", "流程不存在"); return; }
+        List<FlowNode> nodes = await this.FlowNode
+            .Where(a => a.defId == def.id).ToListAsync();
+        List<FlowNode> ordered = Zan.Mvc.Modules.Flow.Engine.SortNodes(nodes);
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("id", def.id.ToString());
+        w.WriteProperty("name", def.name);
+        w.WriteProperty("description", def.description);
+        w.WriteProperty("status", def.status.ToString());
+        w.WritePropertyName("nodes");
+        w.WriteStartArray();
+        for (int i = 0; i < ordered.Count; i = i + 1) {
+            FlowNode n = ordered[i];
+            w.WriteStartObject();
+            w.WriteProperty("id", n.id.ToString());
+            w.WriteProperty("name", n.name);
+            w.WriteProperty("sort", n.sort.ToString());
+            w.WriteProperty("deptId", n.deptId.ToString());
+            w.WriteProperty("assignUserId", n.assignUserId.ToString());
+            w.WriteProperty("kind", n.kind);
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+        w.WriteEndObject();
+        this.Ok(w.ToJson());
+    }
+
+    /* 保存模板：id=0 新建，id>0 更新（节点整表替换）。有进行中实例的
+	       模板不可改——实例的 currentNodeId 指着旧节点 id，整表替换会让
+	       在途流程失去落点（比后台更严；后台直改的隐患在此收口）。 */
+    [HttpPost]
+    [Description("保存流程模板")]
+    [Custom(Perm = PermBit.Create)]
+    public async void FlowSave() {
+        string name = this.Need("name", "流程名称");
+        int id = this.InInt("id", 0);
+        string nodesRaw = Fmt.Text(this.In("nodes"), "[]");
+        List<FlowNode> parsedNodes = new List<FlowNode>();
+        try {
+            JsonDoc.ParseScoped(nodesRaw, (JsonDoc doc) => {
+                if (doc.KindAt(0) == 4) {
+                    int cur = doc.FirstChild(0);
+                    while (cur >= 0) {
+                        if (doc.KindAt(cur) == 5) {
+                            FlowNode n = new FlowNode();
+                            n.name = doc.Str(cur, "name", "");
+                            int pDept = doc.Get(cur, "deptId");
+                            if (pDept >= 0) {
+                                int k = doc.KindAt(pDept);
+                                if (k == 2) { n.deptId = (int)doc.LongAt(pDept, 0L); }
+                                else if (k == 3) { n.deptId = Filter.ToInt(doc.StrAt(pDept, ""), 0); }
+                            }
+                            int pUser = doc.Get(cur, "assignUserId");
+                            if (pUser >= 0) {
+                                int k = doc.KindAt(pUser);
+                                if (k == 2) { n.assignUserId = (int)doc.LongAt(pUser, 0L); }
+                                else if (k == 3) { n.assignUserId = Filter.ToInt(doc.StrAt(pUser, ""), 0); }
+                            }
+                            string kind = doc.Str(cur, "kind", "human");
+                            n.kind = kind == "ai" ? "ai" : "human";
+                            n.aiPrompt = doc.Str(cur, "aiPrompt", "");
+                            parsedNodes.Add(n);
+                        }
+                        cur = doc.NextSibling(cur);
+                    }
+                }
+            });
+        } catch (Exception) {
+            this.Fail(400, "0003", "nodes 需为 JSON 数组");
+            return;
+        }
+        int count = parsedNodes.Count;
+        if (count <= 0 || count > 32) {
+            this.Fail(400, "0003", "环节需 1..32 个");
+            return;
+        }
+        for (int i = 0; i < count; i = i + 1) {
+            if (parsedNodes[i].name.Length == 0) {
+                this.Fail(400, "0003", "第 "
+                    + (i + 1).ToString() + " 个环节缺名称");
+                return;
+            }
+        }
+        long now = WebApp.NowSeconds();
+        await this.Begin();
+        FlowDef def;
+        if (id > 0) {
+            def = await this.FlowDef
+                .Where(a => a.id == id && a.tenantId == Tenant.Cur())
+                .FirstAsync();
+            if (def == null) { this.Fail(404, "0404", "流程不存在"); return; }
+            int live = await this.FlowInst
+                .Where(a => a.defId == id && a.status == 1
+                    && a.tenantId == Tenant.Cur()).CountAsync();
+            if (live > 0) { this.Fail(409, "0409", "有进行中的实例，模板不可改"); return; }
+            int _u = await this.FlowDef.Update()
+                .Set(a => a.name, name)
+                .Set(a => a.description, this.In("description"))
+                .Set(a => a.updatedAt, now)
+                .Where(a => a.id == id && a.tenantId == Tenant.Cur())
+                .ExecuteAffrowsAsync();
+            int _d = await this.FlowNode.Delete()
+                .Where(a => a.defId == id).ExecuteAffrowsAsync();
+        } else {
+            def = new FlowDef();
+            def.tenantId = Tenant.Cur();
+            def.name = name;
+            def.description = this.In("description");
+            def.status = 1;
+            def.createdAt = now;
+            def.updatedAt = now;
+            id = await this.FlowDef.Insert(def).ExecuteIdentityAsync();
+        }
+        for (int i = 0; i < count; i = i + 1) {
+            FlowNode n = parsedNodes[i];
+            n.defId = id;
+            n.sort = i + 1;
+            n.createdAt = now;
+            await this.FlowNode.Insert(n).ExecuteIdentityAsync();
+        }
+        await this.Commit();
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("id", id.ToString());
+        w.WriteEndObject();
+        this.Ok(w.ToJson());
+    }
+
+    /* 发起实例：从启用模板创建一次运行，首个环节即落任务/入池。 */
+    [HttpPost]
+    [Description("发起流程")]
+    [Custom(Perm = PermBit.Create)]
+    public async void FlowStart() {
+        SysUser me = await this.Me();
+        string title = this.Need("title", "实例标题");
+        FlowDef def = await this.FlowDef
+            .Where(a => a.id == this.InInt("defId", 0)
+                && a.tenantId == Tenant.Cur()).FirstAsync();
+        if (def == null) { this.Fail(404, "0404", "流程不存在"); return; }
+        if (def.status != 1) { this.Fail(400, "0004", "流程已停用"); return; }
+        int instId = await Zan.Mvc.Modules.Flow.Engine.Start(
+            this.Held(), def, title, "", me.id);
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("instId", instId.ToString());
+        w.WriteEndObject();
+        this.Ok(w.ToJson());
+    }
+
+    /* 我的三态待办：mine=我执行 / pool=待我认领（部门池）/ accept=待我验收。 */
+    [HttpGet]
+    [Description("我的工作流待办")]
+    [Custom(Perm = PermBit.View)]
+    public async void FlowMine() {
+        SysUser me = await this.Me();
+        List<FlowTask> mine = await this.FlowTask
+            .Where(a => a.assignUserId == me.id
+                && (a.status == 0 || a.status == 3)).ToListAsync();
+        List<FlowTask> pool;
+        if (me.departmentId > 0) {
+            pool = await this.FlowTask
+                .Where(a => a.assignUserId == 0 && a.deptId == me.departmentId
+                    && a.status == 0).ToListAsync();
+        } else {
+            pool = new List<FlowTask>();
+        }
+        List<FlowInst> myInsts = await this.FlowInst
+            .Where(a => a.tenantId == Tenant.Cur() && a.startedBy == me.id
+                && a.status == 1).ToListAsync();
+        List<int> instIds = new List<int>();
+        for (int i = 0; i < myInsts.Count; i = i + 1) {
+            instIds.Add(myInsts[i].id);
+        }
+        List<FlowTask> accept;
+        if (instIds.Count > 0) {
+            accept = await this.FlowTask
+                .Where(a => a.status == 3 && instIds.Contains(a.instId))
+                .ToListAsync();
+        } else {
+            accept = new List<FlowTask>();
+        }
+        List<FlowInst> allInsts = await this.FlowInst
+            .Where(a => a.tenantId == Tenant.Cur()).ToListAsync();
+        List<FlowNode> allNodes = await this.FlowNode
+            .Where(a => a.defId > 0).ToListAsync();
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WritePropertyName("mine");
+        FlowApi.WriteTasks(w, mine, allInsts, allNodes);
+        w.WritePropertyName("pool");
+        FlowApi.WriteTasks(w, pool, allInsts, allNodes);
+        w.WritePropertyName("accept");
+        FlowApi.WriteTasks(w, accept, allInsts, allNodes);
+        w.WriteEndObject();
+        this.Ok(w.ToJson());
+    }
+
+    /* 行装组：任务 → {taskId,instId,title,nodeName,status,result,at}。 */
+    private static void WriteTasks(JsonWriter w, List<FlowTask> tasks, List<FlowInst> insts,
+                    List<FlowNode> nodes) {
+        w.WriteStartArray();
+        for (int i = 0; i < tasks.Count; i = i + 1) {
+            FlowTask t = tasks[i];
+            string title = "-";
+            for (int k = 0; k < insts.Count; k = k + 1) {
+                if (insts[k].id == t.instId) { title = insts[k].title; }
+            }
+            string node = "-";
+            for (int k = 0; k < nodes.Count; k = k + 1) {
+                if (nodes[k].id == t.nodeId) { node = nodes[k].name; }
+            }
+            w.WriteStartObject();
+            w.WriteProperty("taskId", t.id.ToString());
+            w.WriteProperty("instId", t.instId.ToString());
+            w.WriteProperty("title", title);
+            w.WriteProperty("nodeName", node);
+            w.WriteProperty("status", t.status.ToString());
+            w.WriteProperty("result", t.result);
+            w.WriteProperty("at", t.createdAt.ToString());
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+    }
+
+    /* 实例详情：节点链（各环节的任务历史）+ 流水。可见 = 发起人 /
+       任一环节执行人 / 任一环节部门成员。 */
+    [HttpGet]
+    [Route("/api/flow/flowinst")]
+    [Description("流程实例详情")]
+    [Custom(Perm = PermBit.View)]
+    public async void FlowInstDetail() {
+        SysUser me = await this.Me();
+        FlowInst inst = await this.FlowInst
+            .Where(a => a.id == this.InInt("id", 0)
+                && a.tenantId == Tenant.Cur()).FirstAsync();
+        if (inst == null) { this.Fail(404, "0404", "流程不存在"); return; }
+        FlowDef def = await this.FlowDef
+            .Where(a => a.id == inst.defId).FirstAsync();
+        List<FlowNode> nodes = await this.FlowNode
+            .Where(a => a.defId == inst.defId).ToListAsync();
+        List<FlowNode> ordered = Zan.Mvc.Modules.Flow.Engine.SortNodes(nodes);
+        List<FlowTask> tasks = await this.FlowTask
+            .Where(a => a.instId == inst.id).ToListAsync();
+        bool sees = inst.startedBy == me.id;
+        for (int i = 0; i < tasks.Count; i = i + 1) {
+            if (tasks[i].assignUserId == me.id) { sees = true; }
+            if (tasks[i].deptId > 0 && tasks[i].deptId == me.departmentId) {
+                sees = true;
+            }
+        }
+        if (!sees) { this.Fail(403, "0403", "无权查看该流程"); return; }
+
+        List<int> userIds = new List<int>();
+        userIds.Add(inst.startedBy);
+        for (int i = 0; i < tasks.Count; i = i + 1) {
+            if (tasks[i].assignUserId > 0
+                && !userIds.Contains(tasks[i].assignUserId)) {
+                userIds.Add(tasks[i].assignUserId);
+            }
+        }
+        List<FlowLog> logs;
+        List<int> taskIds = new List<int>();
+        for (int i = 0; i < tasks.Count; i = i + 1) {
+            taskIds.Add(tasks[i].id);
+        }
+        if (taskIds.Count > 0) {
+            logs = await this.FlowLog
+                .Where(a => taskIds.Contains(a.taskId))
+                .OrderBy(a => a.id).Take(50).ToListAsync();
+        } else {
+            logs = new List<FlowLog>();
+        }
+        for (int i = 0; i < logs.Count; i = i + 1) {
+            if (!userIds.Contains(logs[i].userId)) {
+                userIds.Add(logs[i].userId);
+            }
+        }
+        List<SysUser> users = await this.SysUser
+            .Where(a => userIds.Contains(a.id)).ToListAsync();
+
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("id", inst.id.ToString());
+        w.WriteProperty("title", inst.title);
+        w.WriteProperty("defName", def == null ? "-" : def.name);
+        w.WriteProperty("status", inst.status.ToString());
+        w.WriteProperty("startedBy", inst.startedBy.ToString());
+        w.WriteProperty("startedByName", this.NameOf(users, inst.startedBy));
+        w.WriteProperty("createdAt", inst.createdAt.ToString());
+        w.WritePropertyName("nodes");
+        w.WriteStartArray();
+        for (int i = 0; i < ordered.Count; i = i + 1) {
+            FlowNode n = ordered[i];
+            w.WriteStartObject();
+            w.WriteProperty("id", n.id.ToString());
+            w.WriteProperty("name", n.name);
+            w.WriteProperty("sort", n.sort.ToString());
+            w.WriteProperty("deptId", n.deptId.ToString());
+            w.WriteProperty("assignUserId", n.assignUserId.ToString());
+            w.WritePropertyName("tasks");
+            w.WriteStartArray();
+            for (int k = 0; k < tasks.Count; k = k + 1) {
+                if (tasks[k].nodeId != n.id) { continue; }
+                w.WriteStartObject();
+                w.WriteProperty("id", tasks[k].id.ToString());
+                w.WriteProperty("status", tasks[k].status.ToString());
+                w.WriteProperty("assignUserId", tasks[k].assignUserId.ToString());
+                w.WriteProperty("result", tasks[k].result);
+                w.WriteProperty("finishedAt", tasks[k].finishedAt.ToString());
+                w.WriteEndObject();
+            }
+            w.WriteEndArray();
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+        w.WritePropertyName("logs");
+        w.WriteStartArray();
+        for (int i = 0; i < logs.Count; i = i + 1) {
+            w.WriteStartObject();
+            w.WriteProperty("userName", this.NameOf(users, logs[i].userId));
+            w.WriteProperty("content", logs[i].content);
+            w.WriteProperty("at", logs[i].createdAt.ToString());
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+        w.WriteEndObject();
+        this.Ok(w.ToJson());
+    }
+
+    /* ---- helpers ---- */
+
+    /* 当前登录账号（ApiAuth 下 uid 必在；查不到即 401——token 版本失效等）。
+       与 CollabApi.Me 同款（基类无此件，各 Api 控制器自带）。 */
+    private async  SysUser Me() {
+        SysUser me = await this.SysUser
+            .Where(a => a.id == Filter.ToInt(this.uid, 0)).FirstAsync();
+        if (me == null || me.status != 1) {
+            this.Fail(401, "1001", "账号不可用，请重新登录");
+        }
+        return me;
+    }
+
+    private string NameOf(List<SysUser> users, int userId) {
+        for (int i = 0; i < users.Count; i = i + 1) {
+            if (users[i].id == userId) {
+                return Fmt.Text(users[i].nickname, users[i].username);
+            }
+        }
+        return "-";
+    }
+
+    /* 待办行装载（认领/提交/验收/驳回共用）：inst 在手、任务在手。 */
+    private async  FlowTask HeldTask() {
+        FlowTask t = await this.FlowTask
+            .Where(a => a.id == this.InInt("taskId", 0)).FirstAsync();
+        if (t == null) { this.Fail(404, "0404", "任务不存在"); }
+        FlowInst inst = await this.FlowInst
+            .Where(a => a.id == t.instId
+                && a.tenantId == Tenant.Cur()).FirstAsync();
+        if (inst == null) { this.Fail(404, "0404", "任务不存在"); }
+        return t;
+    }
+
+    /* 认领：部门成员把池中任务落到自己名下。 */
+    [HttpPost]
+    [Description("认领流程任务")]
+    [Custom(Perm = PermBit.Update)]
+    public async void FlowClaim() {
+        SysUser me = await this.Me();
+        FlowTask t = await this.HeldTask();
+        if (t.status != 0 || t.assignUserId != 0) {
+            this.Fail(409, "0409", "任务已被认领或不在待处理态");
+            return;
+        }
+        if (t.deptId > 0 && me.departmentId != t.deptId) {
+            this.Fail(403, "0403", "仅该部门成员可认领");
+            return;
+        }
+        if (!await Zan.Mvc.Modules.Flow.Engine.Claim(this.Held(), t, me)) {
+            this.Fail(409, "0409", "任务已被他人认领");
+            return;
+        }
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("ok", "1");
+        w.WriteEndObject();
+        this.Ok(w.ToJson());
+    }
+
+    /* 提交验收：执行人完成本环节，交发起人验收。 */
+    [HttpPost]
+    [Description("提交验收")]
+    [Custom(Perm = PermBit.Update)]
+    public async void FlowSubmit() {
+        SysUser me = await this.Me();
+        FlowTask t = await this.HeldTask();
+        if (t.assignUserId != me.id) { this.Fail(403, "0403", "仅执行人可提交"); return; }
+        if (t.status != 0) { this.Fail(409, "0409", "任务不在待处理态"); return; }
+        if (!await Zan.Mvc.Modules.Flow.Engine.Submit(this.Held(), t, me,
+                this.In("report"))) {
+            this.Fail(409, "0409", "任务状态已变化");
+            return;
+        }
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("ok", "1");
+        w.WriteEndObject();
+        this.Ok(w.ToJson());
+    }
+
+    /* 验收通过：发起人收口本环节并推进下一环（最后一环收口实例）。 */
+    [HttpPost]
+    [Description("验收通过")]
+    [Custom(Perm = PermBit.Update)]
+    public async void FlowAccept() {
+        SysUser me = await this.Me();
+        FlowTask t = await this.HeldTask();
+        FlowInst inst = await this.FlowInst
+            .Where(a => a.id == t.instId).FirstAsync();
+        if (inst.startedBy != me.id) {
+            this.Fail(403, "0403", "仅发起人可验收");
+            return;
+        }
+        if (t.status != 3) { this.Fail(409, "0409", "任务不在待验收态"); return; }
+        if (!await Zan.Mvc.Modules.Flow.Engine.Accept(this.Held(), t, me)) {
+            this.Fail(409, "0409", "任务状态已变化");
+            return;
+        }
+        FlowInst after = await this.FlowInst
+            .Where(a => a.id == t.instId).FirstAsync();
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("ok", "1");
+        w.WriteProperty("instStatus", after.status.ToString());
+        w.WriteEndObject();
+        this.Ok(w.ToJson());
+    }
+
+    /* 驳回重来：发起人把待验收打回待处理；repool=1 清人回部门池。 */
+    [HttpPost]
+    [Description("验收驳回")]
+    [Custom(Perm = PermBit.Update)]
+    public async void FlowReject() {
+        SysUser me = await this.Me();
+        FlowTask t = await this.HeldTask();
+        FlowInst inst = await this.FlowInst
+            .Where(a => a.id == t.instId).FirstAsync();
+        if (inst.startedBy != me.id) {
+            this.Fail(403, "0403", "仅发起人可驳回");
+            return;
+        }
+        if (t.status != 3) { this.Fail(409, "0409", "任务不在待验收态"); return; }
+        if (!await Zan.Mvc.Modules.Flow.Engine.Reject(this.Held(), t, me,
+                this.In("reason"), this.InInt("repool", 0) > 0)) {
+            this.Fail(409, "0409", "任务状态已变化");
+            return;
+        }
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("ok", "1");
+        w.WriteEndObject();
+        this.Ok(w.ToJson());
+    }
+
+    /* 终止实例：发起人收摊；在途待办（待处理/待验收）标记跳过。 */
+    [HttpPost]
+    [Description("终止流程")]
+    [Custom(Perm = PermBit.Update)]
+    public async void FlowCancel() {
+        SysUser me = await this.Me();
+        FlowInst inst = await this.FlowInst
+            .Where(a => a.id == this.InInt("instId", 0)
+                && a.tenantId == Tenant.Cur()).FirstAsync();
+        if (inst == null) { this.Fail(404, "0404", "流程不存在"); return; }
+        if (inst.startedBy != me.id) { this.Fail(403, "0403", "仅发起人可终止"); return; }
+        if (inst.status != 1) { this.Fail(409, "0409", "流程已结束"); return; }
+        long now = WebApp.NowSeconds();
+        int _u = await this.FlowInst.Update()
+            .Set(a => a.status, 3)
+            .Set(a => a.currentNodeId, 0)
+            .Set(a => a.updatedAt, now)
+            .Where(a => a.id == inst.id && a.status == 1)
+            .ExecuteAffrowsAsync();
+        if (_u == 0) { this.Fail(409, "0409", "流程状态已变化"); return; }
+        int _s = await this.FlowTask.Update()
+            .Set(a => a.status, 2)
+            .Where(a => a.instId == inst.id
+                && (a.status == 0 || a.status == 3))
+            .ExecuteAffrowsAsync();
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("ok", "1");
+        w.WriteEndObject();
+        this.Ok(w.ToJson());
+    }
+}

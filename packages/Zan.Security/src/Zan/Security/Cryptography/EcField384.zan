@@ -1,0 +1,555 @@
+using System;
+
+namespace Zan.Security.Cryptography;
+
+// NIST P-384 (secp384r1, FIPS 186-4 §D.2.4) 384-bit 素数域定长 12x32-bit Limb 运算与
+// Jacobian + 4-bit Shamir 双标量乘零大数分配核心引擎。
+// - 12x32-bit 定长 Limb 乘法（144 次 32x32->64 乘）与特化平方（78 次乘）；
+// - FIPS 186-4 Solinas 模约简（2^384 ≡ 2^128 + 2^96 - 2^32 + 1 mod p，零除法、零 BigInt 分配）；
+// - 固定基点 G 预计算 4-bit 仿射窗口表 Tg[1..15] + Montgomery 批量求逆；
+// - EFD dbl-2001-b (a = -3, 3M + 5S) 与 madd-2007-bl (7M + 4S) 联合 Shamir 双标量乘。
+internal class EcField384 {
+    private static long[] P;
+    private static long[] B;
+    private static long[] N;
+    private static long[] Gx;
+    private static long[] Gy;
+    private static long[] PMinus2;
+    private static long[][] TgX;
+    private static long[][] TgY;
+    private static bool ready = false;
+    private static object initLock = new object();
+
+    private static long[] Make12(
+        long l0, long l1, long l2, long l3, long l4, long l5,
+        long l6, long l7, long l8, long l9, long l10, long l11
+    ) {
+        long[] r = new long[12];
+        r[0] = l0; r[1] = l1; r[2] = l2; r[3] = l3;
+        r[4] = l4; r[5] = l5; r[6] = l6; r[7] = l7;
+        r[8] = l8; r[9] = l9; r[10] = l10; r[11] = l11;
+        return r;
+    }
+
+    private static long[][] AllocScratch() {
+        long[][] sc = new long[10][];
+        sc[0] = new long[24]; // Prod
+        sc[1] = new long[24]; // U (Solinas fold workspace)
+        for (int i = 2; i < 10; i = i + 1) {
+            sc[i] = new long[12];
+        }
+        return sc;
+    }
+
+    internal static void Copy(long[] dst, long[] src) {
+        for (int i = 0; i < 12; i = i + 1) { dst[i] = src[i]; }
+    }
+
+    internal static void SetZero(long[] dst) {
+        for (int i = 0; i < 12; i = i + 1) { dst[i] = 0L; }
+    }
+
+    internal static void SetOne(long[] dst) {
+        dst[0] = 1L;
+        for (int i = 1; i < 12; i = i + 1) { dst[i] = 0L; }
+    }
+
+    internal static bool IsZero(long[] a) {
+        long acc = 0L;
+        for (int i = 0; i < 12; i = i + 1) { acc = acc | a[i]; }
+        return acc == 0L;
+    }
+
+    internal static int Cmp(long[] a, long[] b) {
+        for (int i = 11; i >= 0; i = i - 1) {
+            if (a[i] != b[i]) { return a[i] > b[i] ? 1 : -1; }
+        }
+        return 0;
+    }
+
+    internal static void FromBytesBE(byte[] src, int off, long[] dst) {
+        for (int i = 0; i < 12; i = i + 1) {
+            int p = off + (11 - i) * 4;
+            dst[i] = (((long)(src[p] & 255)) << 24)
+                   | (((long)(src[p + 1] & 255)) << 16)
+                   | (((long)(src[p + 2] & 255)) << 8)
+                   | ((long)(src[p + 3] & 255));
+        }
+    }
+
+    internal static void FromBigInt(BigInt b, long[] dst) {
+        for (int i = 0; i < 12; i = i + 1) {
+            dst[i] = b.Limb(i);
+        }
+    }
+
+    internal static void ToBytesBE(long[] src, byte[] dst, int off) {
+        for (int i = 0; i < 12; i = i + 1) {
+            long w = src[11 - i];
+            int p = off + i * 4;
+            dst[p]     = (byte)((w >> 24) & 255L);
+            dst[p + 1] = (byte)((w >> 16) & 255L);
+            dst[p + 2] = (byte)((w >> 8) & 255L);
+            dst[p + 3] = (byte)(w & 255L);
+        }
+    }
+
+    internal static BigInt ToBigInt(long[] src) {
+        byte[] b = new byte[48];
+        ToBytesBE(src, b, 0);
+        return BigInt.FromBytesBE(b, 48);
+    }
+
+    private static int GetBit(long[] k, int bit) {
+        return (int)((k[bit >> 5] >> (bit & 31)) & 1L);
+    }
+
+    private static int GetNibble(long[] k, int nib) {
+        int limbIdx = nib >> 3;
+        int shift = (nib & 7) << 2;
+        return (int)((k[limbIdx] >> shift) & 15L);
+    }
+
+    internal static void FeAdd(long[] r, long[] a, long[] b, long[] p) {
+        long carry = 0L;
+        for (int i = 0; i < 12; i = i + 1) {
+            long s = a[i] + b[i] + carry;
+            r[i] = s & 4294967295L;
+            carry = s >> 32;
+        }
+        if (carry != 0L || Cmp(r, p) >= 0) {
+            long borrow = 0L;
+            for (int i = 0; i < 12; i = i + 1) {
+                long s = r[i] - p[i] - borrow;
+                if (s < 0L) { s = s + 4294967296L; borrow = 1L; } else { borrow = 0L; }
+                r[i] = s;
+            }
+        }
+    }
+
+    internal static void FeSub(long[] r, long[] a, long[] b, long[] p) {
+        long borrow = 0L;
+        for (int i = 0; i < 12; i = i + 1) {
+            long s = a[i] - b[i] - borrow;
+            if (s < 0L) { s = s + 4294967296L; borrow = 1L; } else { borrow = 0L; }
+            r[i] = s;
+        }
+        if (borrow != 0L) {
+            long carry = 0L;
+            for (int i = 0; i < 12; i = i + 1) {
+                long s = r[i] + p[i] + carry;
+                r[i] = s & 4294967295L;
+                carry = s >> 32;
+            }
+        }
+    }
+
+    internal static void FeDbl(long[] r, long[] a, long[] p) {
+        long carry = 0L;
+        for (int i = 0; i < 12; i = i + 1) {
+            long s = (a[i] << 1) | carry;
+            r[i] = s & 4294967295L;
+            carry = s >> 32;
+        }
+        if (carry != 0L || Cmp(r, p) >= 0) {
+            long borrow = 0L;
+            for (int i = 0; i < 12; i = i + 1) {
+                long s = r[i] - p[i] - borrow;
+                if (s < 0L) { s = s + 4294967296L; borrow = 1L; } else { borrow = 0L; }
+                r[i] = s;
+            }
+        }
+    }
+
+    internal static void FeMul3(long[] r, long[] a, long[] p, long[] tmp) {
+        FeDbl(tmp, a, p);
+        FeAdd(r, tmp, a, p);
+    }
+
+    private static void Mul384(long[] a, long[] b, long[] t) {
+        ulong b0 = (ulong)b[0];
+        ulong c = 0UL;
+        for (int i = 0; i < 12; i = i + 1) {
+            ulong cur = (ulong)a[i] * b0 + c;
+            t[i] = (long)(cur & 4294967295UL);
+            c = cur >> 32;
+        }
+        t[12] = (long)c;
+
+        for (int j = 1; j < 12; j = j + 1) {
+            ulong bj = (ulong)b[j];
+            c = 0UL;
+            for (int i = 0; i < 12; i = i + 1) {
+                ulong cur = (ulong)t[j + i] + (ulong)a[i] * bj + c;
+                t[j + i] = (long)(cur & 4294967295UL);
+                c = cur >> 32;
+            }
+            t[j + 12] = (long)c;
+        }
+    }
+
+    private static void Sqr384(long[] a, long[] t) {
+        for (int k = 0; k < 24; k = k + 1) { t[k] = 0L; }
+        for (int i = 0; i < 11; i = i + 1) {
+            ulong ai = (ulong)a[i];
+            ulong c = 0UL;
+            for (int j = i + 1; j < 12; j = j + 1) {
+                ulong cur = (ulong)t[i + j] + ai * (ulong)a[j] + c;
+                t[i + j] = (long)(cur & 4294967295UL);
+                c = cur >> 32;
+            }
+            t[i + 12] = (long)((ulong)t[i + 12] + c);
+        }
+        ulong sh = 0UL;
+        for (int k = 1; k < 24; k = k + 1) {
+            ulong v = ((ulong)t[k] << 1) | sh;
+            t[k] = (long)(v & 4294967295UL);
+            sh = v >> 32;
+        }
+        ulong carry = 0UL;
+        for (int i = 0; i < 12; i = i + 1) {
+            ulong ai = (ulong)a[i];
+            ulong sq = ai * ai;
+            ulong lo = (ulong)t[2 * i] + (sq & 4294967295UL) + carry;
+            t[2 * i] = (long)(lo & 4294967295UL);
+            ulong hi = (ulong)t[2 * i + 1] + (sq >> 32) + (lo >> 32);
+            t[2 * i + 1] = (long)(hi & 4294967295UL);
+            carry = hi >> 32;
+        }
+    }
+
+    // FIPS 186-4 §D.2.4 Solinas 快速约简：p = 2^384 - 2^128 - 2^96 + 2^32 - 1
+    // 利用 2^384 ≡ 2^128 + 2^96 - 2^32 + 1 (mod p) 将高位 u[23..12] 线性折叠回 u[0..11]。
+    private static void ReduceP384(long[] t, long[] u, long[] r, long[] p) {
+        for (int k = 0; k < 24; k = k + 1) { u[k] = t[k]; }
+        for (int i = 23; i >= 12; i = i - 1) {
+            long h = u[i];
+            u[i] = 0L;
+            u[i - 12] = u[i - 12] + h;
+            u[i - 11] = u[i - 11] - h;
+            u[i - 9]  = u[i - 9]  + h;
+            u[i - 8]  = u[i - 8]  + h;
+        }
+        long carry = 0L;
+        for (int j = 0; j < 12; j = j + 1) {
+            long v = u[j] + carry;
+            r[j] = v & 4294967295L;
+            carry = v >> 32;
+        }
+        while (carry != 0L) {
+            long k = carry;
+            long v0 = r[0] + k;         r[0] = v0 & 4294967295L; carry = v0 >> 32;
+            long v1 = r[1] - k + carry; r[1] = v1 & 4294967295L; carry = v1 >> 32;
+            long v2 = r[2] + carry;     r[2] = v2 & 4294967295L; carry = v2 >> 32;
+            long v3 = r[3] + k + carry; r[3] = v3 & 4294967295L; carry = v3 >> 32;
+            long v4 = r[4] + k + carry; r[4] = v4 & 4294967295L; carry = v4 >> 32;
+            for (int j = 5; j < 12; j = j + 1) {
+                long vj = r[j] + carry;
+                r[j] = vj & 4294967295L;
+                carry = vj >> 32;
+            }
+        }
+        while (Cmp(r, p) >= 0) {
+            long borrow = 0L;
+            for (int i = 0; i < 12; i = i + 1) {
+                long s = r[i] - p[i] - borrow;
+                if (s < 0L) { s = s + 4294967296L; borrow = 1L; } else { borrow = 0L; }
+                r[i] = s;
+            }
+        }
+    }
+
+    internal static void FeMul(long[] p, long[] r, long[] a, long[] b, long[][] sc) {
+        Mul384(a, b, sc[0]);
+        ReduceP384(sc[0], sc[1], r, p);
+    }
+
+    internal static void FeSqr(long[] p, long[] r, long[] a, long[][] sc) {
+        Sqr384(a, sc[0]);
+        ReduceP384(sc[0], sc[1], r, p);
+    }
+
+    // Fermat 模逆：r = x^(p - 2) mod p（固定指数 384 位扫描，零 BigInt 分配）
+    internal static void FeInv(long[] p, long[] pMinus2, long[] r, long[] x, long[][] sc) {
+        long[] acc = new long[12];
+        SetOne(acc);
+        for (int bit = 383; bit >= 0; bit = bit - 1) {
+            FeSqr(p, acc, acc, sc);
+            if (GetBit(pMinus2, bit) != 0) {
+                FeMul(p, acc, acc, x, sc);
+            }
+        }
+        Copy(r, acc);
+    }
+
+    // EFD dbl-2001-b (a = -3 mod p): 3M + 5S
+    private static void PointDouble(long[] p, long[] rx, long[] ry, long[] rz, long[][] sc) {
+        if (IsZero(rz)) { return; }
+        long[] delta = sc[2];
+        long[] gamma = sc[3];
+        long[] beta = sc[4];
+        long[] alpha = sc[5];
+        long[] t5 = sc[6];
+        long[] t6 = sc[7];
+        long[] t7 = sc[8];
+
+        FeSqr(p, delta, rz, sc);
+        FeSqr(p, gamma, ry, sc);
+        FeMul(p, beta, rx, gamma, sc);
+
+        FeSub(t5, rx, delta, p);
+        FeAdd(t6, rx, delta, p);
+        FeMul(p, t7, t5, t6, sc);
+        FeMul3(alpha, t7, p, t5);
+
+        FeAdd(t5, ry, rz, p);
+        FeSqr(p, rz, t5, sc);
+        FeSub(rz, rz, gamma, p);
+        FeSub(rz, rz, delta, p);
+
+        FeSqr(p, rx, alpha, sc);
+        FeDbl(t5, beta, p);
+        FeDbl(t5, t5, p);
+        FeDbl(t6, t5, p);
+        FeSub(rx, rx, t6, p);
+
+        FeSub(t5, t5, rx, p);
+        FeMul(p, ry, alpha, t5, sc);
+        FeSqr(p, t6, gamma, sc);
+        FeDbl(t6, t6, p);
+        FeDbl(t6, t6, p);
+        FeDbl(t6, t6, p);
+        FeSub(ry, ry, t6, p);
+    }
+
+    // EFD madd-2007-bl (7M + 4S): 混合 Jacobian-Affine 点加
+    private static void PointAddMixed(long[] p, long[] rx, long[] ry, long[] rz, long[] ax, long[] ay, long[][] sc) {
+        if (IsZero(rz)) {
+            Copy(rx, ax);
+            Copy(ry, ay);
+            SetOne(rz);
+            return;
+        }
+        long[] z1z1 = sc[2];
+        long[] u2 = sc[3];
+        long[] s2 = sc[4];
+        long[] h = sc[5];
+        long[] rr = sc[6];
+        long[] hh = sc[7];
+        long[] j = sc[8];
+        long[] v = sc[9];
+
+        FeSqr(p, z1z1, rz, sc);
+        FeMul(p, u2, ax, z1z1, sc);
+        FeMul(p, s2, rz, z1z1, sc);
+        FeMul(p, s2, ay, s2, sc);
+
+        FeSub(h, u2, rx, p);
+        FeSub(rr, s2, ry, p);
+        if (IsZero(h)) {
+            if (IsZero(rr)) {
+                PointDouble(p, rx, ry, rz, sc);
+                return;
+            }
+            SetOne(rx); SetOne(ry); SetZero(rz);
+            return;
+        }
+        FeDbl(rr, rr, p);
+        FeSqr(p, hh, h, sc);
+        FeDbl(u2, hh, p);
+        FeDbl(u2, u2, p);
+        FeMul(p, j, h, u2, sc);
+        FeMul(p, v, rx, u2, sc);
+
+        FeSqr(p, rx, rr, sc);
+        FeSub(rx, rx, j, p);
+        FeDbl(u2, v, p);
+        FeSub(rx, rx, u2, p);
+
+        FeSub(u2, v, rx, p);
+        FeMul(p, u2, rr, u2, sc);
+        FeMul(p, s2, ry, j, sc);
+        FeDbl(s2, s2, p);
+        FeSub(ry, u2, s2, p);
+
+        FeAdd(u2, rz, h, p);
+        FeSqr(p, rz, u2, sc);
+        FeSub(rz, rz, z1z1, p);
+        FeSub(rz, rz, hh, p);
+    }
+
+    private static void BatchToAffine(long[] p, long[] pMinus2, long[][] jx, long[][] jy, long[][] jz, int count, long[][] ax, long[][] ay, long[][] sc) {
+        long[][] pref = new long[count][];
+        long[] acc = new long[12];
+        SetOne(acc);
+        for (int i = 0; i < count; i = i + 1) {
+            pref[i] = new long[12];
+            Copy(pref[i], acc);
+            if (!IsZero(jz[i])) {
+                FeMul(p, acc, acc, jz[i], sc);
+            }
+        }
+        long[] invAll = new long[12];
+        FeInv(p, pMinus2, invAll, acc, sc);
+
+        long[] iz = sc[2];
+        long[] iz2 = sc[3];
+        long[] iz3 = sc[4];
+        for (int i = count - 1; i >= 0; i = i - 1) {
+            ax[i] = new long[12];
+            ay[i] = new long[12];
+            if (IsZero(jz[i])) { continue; }
+            FeMul(p, iz, invAll, pref[i], sc);
+            FeMul(p, invAll, invAll, jz[i], sc);
+            FeSqr(p, iz2, iz, sc);
+            FeMul(p, iz3, iz2, iz, sc);
+            FeMul(p, ax[i], jx[i], iz2, sc);
+            FeMul(p, ay[i], jy[i], iz3, sc);
+        }
+    }
+
+    private static void BuildWindow4Affine(long[] p, long[] pMinus2, long[] px, long[] py, long[][] outX, long[][] outY, long[][] sc) {
+        long[][] jx = new long[15][];
+        long[][] jy = new long[15][];
+        long[][] jz = new long[15][];
+
+        jx[0] = new long[12]; jy[0] = new long[12]; jz[0] = new long[12];
+        Copy(jx[0], px); Copy(jy[0], py); SetOne(jz[0]);
+
+        for (int m = 2; m <= 15; m = m + 1) {
+            jx[m - 1] = new long[12];
+            jy[m - 1] = new long[12];
+            jz[m - 1] = new long[12];
+            if ((m & 1) == 0) {
+                int half = (m >> 1) - 1;
+                Copy(jx[m - 1], jx[half]);
+                Copy(jy[m - 1], jy[half]);
+                Copy(jz[m - 1], jz[half]);
+                PointDouble(p, jx[m - 1], jy[m - 1], jz[m - 1], sc);
+            } else {
+                Copy(jx[m - 1], jx[m - 2]);
+                Copy(jy[m - 1], jy[m - 2]);
+                Copy(jz[m - 1], jz[m - 2]);
+                PointAddMixed(p, jx[m - 1], jy[m - 1], jz[m - 1], px, py, sc);
+            }
+        }
+        long[][] ax = new long[15][];
+        long[][] ay = new long[15][];
+        BatchToAffine(p, pMinus2, jx, jy, jz, 15, ax, ay, sc);
+        for (int m = 1; m <= 15; m = m + 1) {
+            outX[m] = ax[m - 1];
+            outY[m] = ay[m - 1];
+        }
+    }
+
+    internal static void EnsureInit() {
+        if (ready) { return; }
+        lock (initLock) {
+            if (ready) { return; }
+            long[] p = Make12(
+                0xFFFFFFFFL, 0x00000000L, 0x00000000L, 0xFFFFFFFFL,
+                0xFFFFFFFEL, 0xFFFFFFFFL, 0xFFFFFFFFL, 0xFFFFFFFFL,
+                0xFFFFFFFFL, 0xFFFFFFFFL, 0xFFFFFFFFL, 0xFFFFFFFFL
+            );
+            long[] pm2 = Make12(
+                0xFFFFFFFDL, 0x00000000L, 0x00000000L, 0xFFFFFFFFL,
+                0xFFFFFFFEL, 0xFFFFFFFFL, 0xFFFFFFFFL, 0xFFFFFFFFL,
+                0xFFFFFFFFL, 0xFFFFFFFFL, 0xFFFFFFFFL, 0xFFFFFFFFL
+            );
+            long[] b = Make12(
+                0xD3EC2AEFL, 0x2A85C8EDL, 0x8A2ED19DL, 0xC656398DL,
+                0x5013875AL, 0x0314088FL, 0xFE814112L, 0x181D9C6EL,
+                0xE3F82D19L, 0x988E056BL, 0xE23EE7E4L, 0xB3312FA7L
+            );
+            long[] n = Make12(
+                0xCCC52973L, 0xECEC196AL, 0x48B0A77AL, 0x581A0DB2L,
+                0xF4372DDFL, 0xC7634D81L, 0xFFFFFFFFL, 0xFFFFFFFFL,
+                0xFFFFFFFFL, 0xFFFFFFFFL, 0xFFFFFFFFL, 0xFFFFFFFFL
+            );
+            long[] gx = Make12(
+                0x72760AB7L, 0x3A545E38L, 0xBF55296CL, 0x5502F25DL,
+                0x82542A38L, 0x59F741E0L, 0x8BA79B98L, 0x6E1D3B62L,
+                0xF320AD74L, 0x8EB1C71EL, 0xBE8B0537L, 0xAA87CA22L
+            );
+            long[] gy = Make12(
+                0x90EA0E5FL, 0x7A431D7CL, 0x1D7E819DL, 0x0A60B1CEL,
+                0xB5F0B8C0L, 0xE9DA3113L, 0x289A147CL, 0xF8F41DBDL,
+                0x9292DC29L, 0x5D9E98BFL, 0x96262C6FL, 0x3617DE4AL
+            );
+            long[][] sc = AllocScratch();
+            long[][] tgx = new long[16][];
+            long[][] tgy = new long[16][];
+            BuildWindow4Affine(p, pm2, gx, gy, tgx, tgy, sc);
+            P = p;
+            PMinus2 = pm2;
+            B = b;
+            N = n;
+            Gx = gx;
+            Gy = gy;
+            TgX = tgx;
+            TgY = tgy;
+            ready = true;
+        }
+    }
+
+    internal static bool IsOnCurve(long[] x, long[] y) {
+        EnsureInit();
+        if (Cmp(x, P) >= 0 || Cmp(y, P) >= 0) { return false; }
+        long[][] sc = AllocScratch();
+        long[] lhs = new long[12];
+        long[] rhs = new long[12];
+        long[] tmp = new long[12];
+        long[] threeX = new long[12];
+        FeSqr(P, lhs, y, sc);
+        FeSqr(P, tmp, x, sc);
+        FeMul(P, rhs, tmp, x, sc);
+        FeMul3(threeX, x, P, tmp);
+        FeSub(rhs, rhs, threeX, P);
+        FeAdd(rhs, rhs, B, P);
+        return Cmp(lhs, rhs) == 0;
+    }
+
+    // Shamir 联合 4-bit 交错窗口双标量乘：u1 * G + u2 * Q -> (outX, outY)
+    internal static bool ShamirMul(long[] u1, long[] u2, long[] qx, long[] qy, long[] outX, long[] outY) {
+        EnsureInit();
+        long[][] sc = AllocScratch();
+        long[][] tqx = new long[16][];
+        long[][] tqy = new long[16][];
+        BuildWindow4Affine(P, PMinus2, qx, qy, tqx, tqy, sc);
+
+        long[] rx = new long[12];
+        long[] ry = new long[12];
+        long[] rz = new long[12];
+
+        for (int i = 95; i >= 0; i = i - 1) {
+            if (!IsZero(rz)) {
+                PointDouble(P, rx, ry, rz, sc);
+                PointDouble(P, rx, ry, rz, sc);
+                PointDouble(P, rx, ry, rz, sc);
+                PointDouble(P, rx, ry, rz, sc);
+            }
+            int n1 = GetNibble(u1, i);
+            if (n1 != 0) {
+                PointAddMixed(P, rx, ry, rz, TgX[n1], TgY[n1], sc);
+            }
+            int n2 = GetNibble(u2, i);
+            if (n2 != 0) {
+                PointAddMixed(P, rx, ry, rz, tqx[n2], tqy[n2], sc);
+            }
+        }
+        if (IsZero(rz)) {
+            SetZero(outX);
+            SetZero(outY);
+            return false;
+        }
+        long[] iz = sc[2];
+        long[] iz2 = sc[3];
+        long[] iz3 = sc[4];
+        FeInv(P, PMinus2, iz, rz, sc);
+        FeSqr(P, iz2, iz, sc);
+        FeMul(P, iz3, iz2, iz, sc);
+        FeMul(P, outX, rx, iz2, sc);
+        FeMul(P, outY, ry, iz3, sc);
+        return true;
+    }
+}

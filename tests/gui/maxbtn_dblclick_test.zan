@@ -1,0 +1,154 @@
+using System;
+using Zan.Gui;
+
+// 关闭了最大化按钮的窗口：双击标题栏与 SC_MAXIMIZE 不得放大窗口。
+// // 标题按钮画在客户区，外壳的 WndProc 看不到哪个按钮存在，而双击
+// 标题栏与 Win+Up（WM_SYSCOMMAND SC_MAXIMIZE）会被 DefWindowProc
+// 兜底成最大化——SetChromeButtons 隐藏最大化按钮后必须显式登记到
+// 外壳（SetMaximizable），放大通路才真正断掉。本用例开真实窗口，
+// PostMessage 投递非客户区消息，PumpGuarded 同步泵掉后用 IsZoomed
+// 断言窗口状态；消息派发在泵内同步完成，无时序依赖。仅限 Windows
+// 外壳（NC 消息与 SC 命令是 Win32 概念），用例在 CMakeLists 里按
+// 平台注册。
+class MaxBtnDblClickTest {
+    [DllImport("user32", EntryPoint = "PostMessageW")]
+    static extern int PostMessageW(nint hwnd, int msg, nint wp, nint lp);
+
+    [DllImport("user32", EntryPoint = "SendMessageW")]
+    static extern nint SendMessageW(nint hwnd, int msg, nint wp, nint lp);
+
+    [DllImport("user32", EntryPoint = "IsZoomed")]
+    static extern int IsZoomed(nint hwnd);
+
+    [DllImport("user32", EntryPoint = "GetWindowRect")]
+    static extern int GetWindowRect(nint hwnd, nint rect);
+
+    const int WM_SYSKEYDOWN = 0x0104;
+    const int WM_SYSKEYUP = 0x0105;
+    const int WM_SYSCHAR = 0x0106;
+    const int WM_SYSCOMMAND = 0x0112;
+    const int WM_CANCELMODE = 0x001F;
+    const int WM_CAPTURECHANGED = 0x0215;
+    const int WM_LBUTTONDOWN = 0x0201;
+    const int WM_LBUTTONUP = 0x0202;
+    const int WM_MBUTTONDOWN = 0x0207;
+    const int WM_MBUTTONUP = 0x0208;
+    const int WM_NCLBUTTONDBLCLK = 0x00A3;
+    const int SC_MAXIMIZE = 0xF030;
+    const int SC_KEYMENU = 0xF100;
+    const int SC_RESTORE = 0xF120;
+    const int VK_MENU = 0x12;
+    const int VK_F4 = 0x73;
+    const int VK_F10 = 0x79;
+    // NC 消息的 wParam 是 WM_NCHITTEST 的返回码；DefWindowProc 只对
+    // HTCAPTION(2) 响应双击（0 = HTERROR，直接忽略）。
+    const int HTCAPTION = 2;
+
+    static App app;
+    static int fails;
+    static int altF4CloseRequests;
+
+    static bool BlockCloseAndRecord() {
+        altF4CloseRequests = altF4CloseRequests + 1;
+        return false;
+    }
+
+    static void True(string what, bool got) {
+        if (got) { return; }
+        fails = fails + 1;
+        Console.WriteLine("FAIL " + what);
+    }
+
+    static nint Hwnd() { return app.WindowHandle(); }
+
+    static void Pump(int n) {
+        for (int i = 0; i < n; i = i + 1) { app.PumpGuarded(); }
+    }
+
+    static void Post(int msg, nint wp) {
+        PostMessageW(Hwnd(), msg, wp, 0);
+    }
+
+    // WM_NCLBUTTONDBLCLK 的 lp 是屏幕坐标（y<<16|x）。投在标题条
+    // 中点：左右边框与右侧按钮保留带都碰不上。
+    static void CaptionDblClick() {
+        nint rc = NativeMemory.Alloc(16);
+        GetWindowRect(Hwnd(), rc);
+        int left = new Span<int>(rc, 1)[0];
+        int top = new Span<int>(rc + 4, 1)[0];
+        int right = new Span<int>(rc + 8, 1)[0];
+        NativeMemory.Free(rc);
+        int x = left + (right - left) / 2;
+        int y = top + 20;
+        int lp = ((y & 0xFFFF) << 16) | (x & 0xFFFF);
+        PostMessageW(Hwnd(), WM_NCLBUTTONDBLCLK, (nint)HTCAPTION, (nint)lp);
+    }
+
+    static void Main() {
+        app = new App("maxbtn", 480, 320);
+        app.Show();
+        Pump(4);
+
+        // ---- 控制组：最大化按钮在，真实形态的双击标题栏放大窗口 ----
+        CaptionDblClick();
+        Pump(8);
+        True("control caption dblclick maximizes", IsZoomed(Hwnd()) != 0);
+        Post(WM_SYSCOMMAND, (nint)SC_RESTORE);
+        Pump(8);
+        True("control SC_RESTORE restores", IsZoomed(Hwnd()) == 0);
+
+        // ---- 隐藏最大化按钮：两条放大通路都断，还原仍可用 ----
+        app.SetChromeButtons(true, true, true, false);
+        Post(WM_SYSCOMMAND, (nint)SC_MAXIMIZE);
+        Pump(8);
+        True("hidden button blocks SC_MAXIMIZE", IsZoomed(Hwnd()) == 0);
+        CaptionDblClick();
+        Pump(8);
+        True("hidden button blocks caption dblclick", IsZoomed(Hwnd()) == 0);
+
+        // 编程式切换（标题按钮点击走的同一条路）不受影响；已最大的
+        // 无按钮窗口双击标题栏应能还原（DefWindowProc 走 SC_RESTORE）。
+        app.window.ToggleMaximize();
+        True("programmatic toggle still maximizes", IsZoomed(Hwnd()) != 0);
+        CaptionDblClick();
+        Pump(8);
+        True("dblclick restores maximized buttonless window",
+            IsZoomed(Hwnd()) == 0);
+
+        // ---- 重新启用：登记要能摘除，通路恢复 ----
+        app.SetChromeButtons(true, true, true, true);
+        Post(WM_SYSCOMMAND, (nint)SC_MAXIMIZE);
+        Pump(8);
+        True("re-enabled SC_MAXIMIZE maximizes", IsZoomed(Hwnd()) != 0);
+
+        // ---- Alt / F10 / SC_KEYMENU 不得进入模态系统菜单循环卡死界面；Alt+F4 仍走关闭 ----
+        True("WM_SYSKEYDOWN Alt handled without DefWindowProc menu trap",
+            SendMessageW(Hwnd(), WM_SYSKEYDOWN, (nint)VK_MENU, 0) == 0);
+        True("WM_SYSKEYUP Alt handled without SC_KEYMENU stall",
+            SendMessageW(Hwnd(), WM_SYSKEYUP, (nint)VK_MENU, 0) == 0);
+        True("WM_SYSKEYDOWN F10 handled without menu trap",
+            SendMessageW(Hwnd(), WM_SYSKEYDOWN, (nint)VK_F10, 0) == 0);
+        True("WM_SYSCHAR suppressed without beep",
+            SendMessageW(Hwnd(), WM_SYSCHAR, (nint)97, 0) == 0);
+        True("WM_SYSCOMMAND SC_KEYMENU returns 0 without modal freeze",
+            SendMessageW(Hwnd(), WM_SYSCOMMAND, (nint)SC_KEYMENU, 0) == 0);
+        Pump(4);
+        altF4CloseRequests = 0;
+        app.OnCloseGuard(BlockCloseAndRecord);
+        SendMessageW(Hwnd(), WM_SYSKEYDOWN, (nint)VK_F4, (nint)0x20000000);
+        Pump(8);
+        True("Alt+F4 still reaches close intercept path", altF4CloseRequests >= 1);
+
+        // ---- 鼠标中键与 WM_CAPTURECHANGED / WM_CANCELMODE 捕获取消 ----
+        True("WM_MBUTTONDOWN returns 0", SendMessageW(Hwnd(), WM_MBUTTONDOWN, (nint)0x0010, (nint)0x00200020) == 0);
+        True("WM_MBUTTONUP returns 0", SendMessageW(Hwnd(), WM_MBUTTONUP, 0, (nint)0x00200020) == 0);
+        True("WM_LBUTTONDOWN captures cleanly", SendMessageW(Hwnd(), WM_LBUTTONDOWN, (nint)0x0001, (nint)0x00200020) == 0);
+        True("WM_CAPTURECHANGED returns 0 on external theft", SendMessageW(Hwnd(), WM_CAPTURECHANGED, 0, 0) == 0);
+        True("WM_CANCELMODE returns 0 cleanly", SendMessageW(Hwnd(), WM_CANCELMODE, 0, 0) == 0);
+        True("WM_LBUTTONUP after cancel returns 0", SendMessageW(Hwnd(), WM_LBUTTONUP, 0, (nint)0x00200020) == 0);
+        Pump(4);
+
+        Console.WriteLine("maxbtn-dblclick:"
+            + Convert.ToString(fails == 0 ? 1 : 0));
+    }
+}

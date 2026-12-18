@@ -1,0 +1,207 @@
+// CoreMem.zan: Checked allocation, fatal panic routines, and zero-alloc stack buffer formatters.
+// 100% pure Zan, zero ARC heap allocation, zero inline assembly.
+
+namespace Zan.Runtime.Core;
+
+public static class CoreMem {
+    [NoAlloc]
+    internal static ulong BufAppendChar(nint buf, ulong cap, ulong pos, byte ch) {
+        if (cap == 0UL) return 0UL;
+        if (pos + 1UL < cap) {
+            NativeMemory.At<byte>(buf, (long)pos) = ch;
+            pos++;
+        }
+        NativeMemory.At<byte>(buf, (long)pos) = (byte)0;
+        return pos;
+    }
+
+    [NoAlloc]
+    internal static ulong BufAppendBytes(nint buf, ulong cap, ulong pos, nint src, ulong len) {
+        if (cap == 0UL || src == (nint)0 || len == 0UL) return pos;
+        ulong avail = (pos + 1UL < cap) ? (cap - 1UL - pos) : 0UL;
+        ulong take = (len < avail) ? len : avail;
+        if (take > 0UL) {
+            CoreCrt.CMemcpy(buf + (nint)pos, src, take);
+            pos += take;
+        }
+        NativeMemory.At<byte>(buf, (long)pos) = (byte)0;
+        return pos;
+    }
+
+    [NoAlloc]
+    internal static ulong BufAppendCStr(nint buf, ulong cap, ulong pos, nint s) {
+        if (s == (nint)0) return pos;
+        return BufAppendBytes(buf, cap, pos, s, CoreCrt.CStrlen(s));
+    }
+
+    [NoAlloc]
+    internal static ulong BufAppendU64(nint buf, ulong cap, ulong pos, ulong v) {
+        // Digits are written back to front into the scratch buffer, then appended in one copy.
+        CoreBuf32 tmp = new CoreBuf32();
+        nint tp = NativeMemory.AddressOf(ref tmp);
+        long k = 32L;
+        do {
+            k--;
+            NativeMemory.At<byte>(tp, k) = (byte)(48UL + (v % 10UL));
+            v /= 10UL;
+        } while (v > 0UL);
+        return BufAppendBytes(buf, cap, pos, tp + (nint)k, (ulong)(32L - k));
+    }
+
+    [NoAlloc]
+    internal static ulong BufAppendI64(nint buf, ulong cap, ulong pos, long v) {
+        if (v < 0L) {
+            pos = BufAppendChar(buf, cap, pos, (byte)45);
+            ulong uv = (ulong)(-(v + 1L)) + 1UL;
+            return BufAppendU64(buf, cap, pos, uv);
+        }
+        return BufAppendU64(buf, cap, pos, (ulong)v);
+    }
+
+    [NoAlloc]
+    internal static bool CStrEq(nint a, nint b) {
+        if (a == b) return true;
+        if (a == (nint)0 || b == (nint)0) return false;
+        return CoreCrt.CStrcmp(a, b) == 0;
+    }
+
+    static int s_strictRuntime = 0;
+
+    [Export("zan_core_set_strict")]
+    [NoAlloc]
+    public static void SetStrict(int enabled) {
+        Atomic.Store(ref s_strictRuntime, enabled != 0 ? 1 : 0, MemoryOrder.Release);
+    }
+
+    [Export("zan_core_guard_oob")]
+    [NoAlloc]
+    // isNull: 0 = index out of range, 1 = null array, 2 = null object receiver.
+    public static void GuardOob(int isNull) {
+        if (isNull == 2) {
+            GuardFail((nint)"null", (nint)"null reference: receiver is null");
+        } else if (isNull != 0) {
+            GuardFail((nint)"null", (nint)"null array reference");
+        } else {
+            GuardFail((nint)"bounds", (nint)"array index out of bounds");
+        }
+    }
+
+    [Export("zan_core_guard_report")]
+    [NoAlloc]
+    public static void GuardReport(nint message) {
+        GuardFail((nint)"runtime", message);
+    }
+
+    [NoAlloc]
+    internal static bool IsStrictRuntime() {
+        nint env = CoreCrt.CGetenv((nint)"ZAN_RT_HARD");
+        if (env != (nint)0) {
+            byte c0 = NativeMemory.At<byte>(env, 0L);
+            if (c0 == (byte)0) return Atomic.Load(ref s_strictRuntime, MemoryOrder.Acquire) != 0;
+            if (c0 == (byte)48 && NativeMemory.At<byte>(env, 1L) == (byte)0) return false;
+            return true;
+        }
+        return Atomic.Load(ref s_strictRuntime, MemoryOrder.Acquire) != 0;
+    }
+
+    [NoAlloc]
+    [NoInline]
+    [Cold]
+    internal static void GuardFail(nint tag, nint msg) {
+        CoreBuf256 buf = new CoreBuf256();
+        nint bp = NativeMemory.AddressOf(ref buf);
+        ulong pos = BufAppendCStr(bp, 256UL, 0UL, (nint)"[zan-rt] guard (");
+        pos = BufAppendCStr(bp, 256UL, pos, tag != (nint)0 ? tag : (nint)"core");
+        pos = BufAppendCStr(bp, 256UL, pos, (nint)"): ");
+        pos = BufAppendCStr(bp, 256UL, pos, msg != (nint)0 ? msg : (nint)"guard violation");
+        pos = BufAppendChar(bp, 256UL, pos, (byte)10);
+        CoreCrt.WriteStderrBytes(bp, pos);
+        if (IsStrictRuntime()) {
+            CoreCrt.CExit(70);
+        }
+    }
+
+    [NoAlloc]
+    [NoInline]
+    [Cold]
+    internal static void PanicMessage(nint tag, nint msg) {
+        CoreBuf256 buf = new CoreBuf256();
+        nint bp = NativeMemory.AddressOf(ref buf);
+        ulong pos = BufAppendCStr(bp, 256UL, 0UL, (nint)"[zan-rt] fatal (");
+        pos = BufAppendCStr(bp, 256UL, pos, tag != (nint)0 ? tag : (nint)"core");
+        pos = BufAppendCStr(bp, 256UL, pos, (nint)"): ");
+        pos = BufAppendCStr(bp, 256UL, pos, msg != (nint)0 ? msg : (nint)"abort");
+        pos = BufAppendChar(bp, 256UL, pos, (byte)10);
+        CoreCrt.WriteStderrBytes(bp, pos);
+        if (IsStrictRuntime()) {
+            CoreCrt.CExit(70);
+        }
+        CoreCrt.CAbort();
+    }
+
+    [NoAlloc]
+    [NoInline]
+    [Cold]
+    internal static void PanicOom() {
+        PanicMessage((nint)"oom", (nint)"out of memory");
+    }
+
+    [NoAlloc]
+    [NoInline]
+    [Cold]
+    internal static void PanicBounds(long idx, long len) {
+        CoreBuf256 buf = new CoreBuf256();
+        nint bp = NativeMemory.AddressOf(ref buf);
+        ulong pos = BufAppendCStr(bp, 256UL, 0UL, (nint)"[zan-rt] fatal (bounds): index ");
+        pos = BufAppendI64(bp, 256UL, pos, idx);
+        pos = BufAppendCStr(bp, 256UL, pos, (nint)" out of range for length ");
+        pos = BufAppendI64(bp, 256UL, pos, len);
+        pos = BufAppendChar(bp, 256UL, pos, (byte)10);
+        CoreCrt.WriteStderrBytes(bp, pos);
+        if (IsStrictRuntime()) {
+            CoreCrt.CExit(70);
+        }
+        CoreCrt.CAbort();
+    }
+
+    [NoAlloc]
+    [NoInline]
+    [Cold]
+    internal static void PanicNull() {
+        PanicMessage((nint)"null", (nint)"null reference dereference");
+    }
+
+    [NoAlloc]
+    internal static nint AllocRaw(ulong size) {
+        ulong req = (size == 0UL) ? 1UL : size;
+        nint p = CoreCrt.CMalloc(req);
+        if (p == (nint)0) PanicOom();
+        return p;
+    }
+
+    [NoAlloc]
+    internal static nint AllocZero(ulong count, ulong elemSize) {
+        if (count == 0UL || elemSize == 0UL) {
+            nint z = CoreCrt.CCalloc(1UL, 1UL);
+            if (z == (nint)0) PanicOom();
+            return z;
+        }
+        if (count > CoreAbi.SizeMaxU64 / elemSize) PanicOom();
+        nint p = CoreCrt.CCalloc(count, elemSize);
+        if (p == (nint)0) PanicOom();
+        return p;
+    }
+
+    [NoAlloc]
+    internal static nint ReallocRaw(nint ptr, ulong newSize) {
+        ulong req = (newSize == 0UL) ? 1UL : newSize;
+        nint p = CoreCrt.CRealloc(ptr, req);
+        if (p == (nint)0) PanicOom();
+        return p;
+    }
+
+    [NoAlloc]
+    internal static void FreeRaw(nint ptr) {
+        if (ptr != (nint)0) CoreCrt.CFree(ptr);
+    }
+}

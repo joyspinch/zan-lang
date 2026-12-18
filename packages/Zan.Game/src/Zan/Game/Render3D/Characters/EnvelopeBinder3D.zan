@@ -1,0 +1,90 @@
+using System;
+using System.Numerics;
+using Zan.Game.Animation;
+using Zan.Game.Render3D;
+
+namespace Zan.Game.Render3D.Characters;
+
+// Bind-pose bone envelopes. The caller selects the participating segments per
+// garment or body part, preventing nearby unrelated limbs from taking weights.
+public sealed class EnvelopeBinder3D {
+    private Vector3[] starts, axes;
+    private float[] invLength2, radii;
+    private int[] bones;
+
+    public EnvelopeBinder3D(Skeleton rig, int[] tips, float[] radius) {
+        if (rig == null || tips == null || tips.Length == 0 || radius == null || radius.Length != tips.Length) {
+            throw new ArgumentException("Expected one radius for each child joint");
+        }
+        int n = tips.Length;
+        starts = new Vector3[n]; axes = new Vector3[n];
+        invLength2 = new float[n]; radii = new float[n]; bones = new int[n];
+        bool[] used = new bool[rig.Count()];
+        for (int i = 0; i < n; i++) {
+            Bone child = rig.At(tips[i]);
+            if (child == null || child.Parent < 0 || used[tips[i]] || radius[i] <= 0.0f || !float.IsFinite(radius[i])) {
+                throw new ArgumentException("Invalid or duplicate envelope");
+            }
+            used[tips[i]] = true;
+            bones[i] = child.Parent;
+            starts[i] = rig.BindWorldPose(child.Parent).Position;
+            axes[i] = Vector3.Subtract(rig.BindWorldPose(tips[i]).Position, starts[i]);
+            float length2 = axes[i].LengthSquared();
+            if (!(length2 > 1.0e-12f && float.IsFinite(length2))) { throw new ArgumentException("Degenerate envelope"); }
+            invLength2[i] = 1.0f / length2;
+            radii[i] = radius[i];
+        }
+    }
+
+    // Reuse the caller's scratch arrays. Keep the strongest segment for each
+    // parent at a fork, sort descending, normalize the best four influences.
+    public void Weights(Vector3 position, int[] joints, float[] weights) {
+        if (joints == null || joints.Length < 4 || weights == null || weights.Length < 4
+            || !float.IsFinite(position.X) || !float.IsFinite(position.Y) || !float.IsFinite(position.Z)) {
+            throw new ArgumentException("Expected a finite point and four influence slots");
+        }
+        for (int k = 0; k < 4; k++) { joints[k] = 0; weights[k] = 0.0f; }
+        for (int i = 0; i < bones.Length; i++) {
+            Vector3 delta = Vector3.Subtract(position, starts[i]);
+            float u = AnimMath.Clamp01(Vector3.Dot(delta, axes[i]) * invLength2[i]);
+            Vector3 v = Vector3.Subtract(delta, Vector3.Multiply(axes[i], u));
+            double r = radii[i];
+            double falloff = 1.0 / (1.0 + v.LengthSquared() / (r*r));
+            float score = (float)(falloff*falloff);
+            int at = 3;
+            for (int k = 0; k < 4; k++) {
+                if (weights[k] > 0.0f && joints[k] == bones[i]) { at = k; break; }
+            }
+            if (score <= weights[at]) { continue; }
+            while (at > 0 && weights[at-1] < score) {
+                weights[at] = weights[at-1]; joints[at] = joints[at-1]; at--;
+            }
+            joints[at] = bones[i]; weights[at] = score;
+        }
+        float sum = weights[0]+weights[1]+weights[2]+weights[3];
+        if (!(sum > 0.0f)) { throw new ArgumentException("Point outside supported envelope range"); }
+        for (int k = 0; k < 4; k++) { weights[k] /= sum; }
+    }
+
+    public SkinnedMesh3D Bind(Mesh3D mesh) {
+        if (mesh == null || mesh.Colored() || mesh.VertexCount() > 65535 || mesh.IndexCount()%3 != 0) {
+            throw new ArgumentException("Expected an uncolored triangle mesh with 16-bit indices");
+        }
+        float[] v = mesh.VertexArray();
+        ushort[] triangles = mesh.IndexArray();
+        SkinnedMesh3D output = new SkinnedMesh3D();
+        int[] j = new int[4]; float[] w = new float[4];
+        for (int i = 0; i < v.Length; i += 8) {
+            Weights(new Vector3(v[i],v[i+1],v[i+2]), j, w);
+            output.Vertex(v[i],v[i+1],v[i+2],v[i+3],v[i+4],v[i+5],v[i+6],v[i+7],
+                          j[0],j[1],j[2],j[3],w[0],w[1],w[2],w[3]);
+        }
+        for (int i = 0; i < triangles.Length; i += 3) {
+            if (triangles[i] >= mesh.VertexCount() || triangles[i+1] >= mesh.VertexCount() || triangles[i+2] >= mesh.VertexCount()) {
+                throw new ArgumentException("Triangle references a missing vertex");
+            }
+            output.Triangle(triangles[i],triangles[i+1],triangles[i+2]);
+        }
+        return output;
+    }
+}

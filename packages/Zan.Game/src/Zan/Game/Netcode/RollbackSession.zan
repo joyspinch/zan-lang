@@ -1,0 +1,247 @@
+using System;
+
+namespace Zan.Game.Netcode;
+
+// 固定字节状态快照 + 沿用上次输入预测的回滚网络会话（主循环单线程调用）。
+public class RollbackSession {
+    private int playerCount;
+    private int localPlayerId;
+    private InputHistory inputs;
+    private SnapshotBuffer snapshots;
+    private byte[] scratch;
+    private byte[] checksumScratch;
+    private CaptureSizeFn sizeFn;
+    private CaptureFn captureFn;
+    private RestoreFn restoreFn;
+    private StepFn stepFn;
+    private int currentFrame;
+    private int pendingResim;
+    private int[] lastKnown;
+    private int[] resimPredicted;
+    private int[] checksumValues;
+    private int[] checksumFrames;
+    private bool[] checksumValid;
+    private int checksumCapacity;
+    private int mispredictions;
+    private int desyncs;
+
+    public RollbackSession(int playerCount, int historyCapacity, CaptureSizeFn sizeFn,
+                           CaptureFn captureFn, RestoreFn restoreFn, StepFn stepFn) {
+        int players = playerCount > 0 ? playerCount : 1;
+        int cap = historyCapacity > 1 ? historyCapacity : 8;
+        this.playerCount = players;
+        this.localPlayerId = 0;
+        this.sizeFn = sizeFn;
+        this.captureFn = captureFn;
+        this.restoreFn = restoreFn;
+        this.stepFn = stepFn;
+        int size = 1;
+        if (sizeFn != null) {
+            size = sizeFn();
+            if (size <= 0) { size = 1; }
+        }
+        this.scratch = new byte[size];
+        this.checksumScratch = new byte[size];
+        this.inputs = new InputHistory(cap, players);
+        this.snapshots = new SnapshotBuffer(cap, size);
+        this.currentFrame = -1;
+        this.pendingResim = -1;
+        this.lastKnown = new int[players];
+        this.resimPredicted = new int[players];
+        this.checksumCapacity = cap;
+        this.checksumValues = new int[cap];
+        this.checksumFrames = new int[cap];
+        this.checksumValid = new bool[cap];
+        for (int i = 0; i < cap; i = i + 1) {
+            this.checksumFrames[i] = -1;
+            this.checksumValid[i] = false;
+        }
+        this.mispredictions = 0;
+        this.desyncs = 0;
+    }
+
+    public int CurrentFrame() { return this.currentFrame; }
+    public int PlayerCount() { return this.playerCount; }
+    public int MispredictionCount() { return this.mispredictions; }
+    public int DesyncCount() { return this.desyncs; }
+
+    public int InputOf(int frameIndex, int playerId) {
+        InputFrame rec = this.inputs.Get(frameIndex);
+        if (rec == null) { return 0; }
+        return rec.InputOf(playerId);
+    }
+
+    public bool IsAuthoritative(int frameIndex, int playerId) {
+        InputFrame rec = this.inputs.Get(frameIndex);
+        if (rec == null) { return false; }
+        return rec.IsAuthoritative(playerId);
+    }
+
+    private void FillRemoteInputs(InputFrame rec, int frame, bool updateBaseline) {
+        for (int p = 0; p < this.playerCount; p = p + 1) {
+            if (p == this.localPlayerId) { continue; }
+            if (rec.IsAuthoritative(p)) {
+                if (updateBaseline) { this.lastKnown[p] = rec.InputOf(p); }
+                continue;
+            }
+            rec.SetPredicted(p, this.PredictInput(frame, p));
+        }
+    }
+
+    public int Advance(int localInput) {
+        int frame = this.currentFrame + 1;
+        InputFrame rec = this.inputs.GetOrCreate(frame);
+        if (rec == null) { return this.currentFrame; }
+
+        rec.SetAuthoritative(this.localPlayerId, localInput);
+        this.lastKnown[this.localPlayerId] = localInput;
+        this.FillRemoteInputs(rec, frame, true);
+
+        if (this.captureFn != null) {
+            byte[] slotBuf = this.snapshots.AcquireSlotBuffer(frame);
+            if (slotBuf != null) {
+                this.captureFn(slotBuf);
+                this.snapshots.CommitSlot(frame, slotBuf.Length);
+            }
+        }
+        if (this.stepFn != null) {
+            this.stepFn(frame, rec.inputs);
+        }
+        this.CaptureChecksum(frame);
+
+        this.currentFrame = frame;
+        return frame;
+    }
+
+    public bool SubmitRemoteInput(int frameIndex, int playerId, int input) {
+        if (frameIndex < 0) { return false; }
+        if (playerId < 0 || playerId >= this.playerCount) { return false; }
+        if (playerId == this.localPlayerId) { return false; }
+        int win = this.inputs.Capacity();
+        if (frameIndex >= this.currentFrame + win) { return false; }
+        // 已落出环形窗口的迟到帧：不覆盖当前缓冲槽位，直接标定硬同步回滚点
+        if (frameIndex <= this.currentFrame - win) {
+            if (this.pendingResim < 0 || frameIndex < this.pendingResim) {
+                this.pendingResim = frameIndex;
+            }
+            return true;
+        }
+
+        InputFrame rec = this.inputs.GetOrCreate(frameIndex);
+        if (rec == null || rec.IsAuthoritative(playerId)) { return false; }
+
+        bool wasPrediction = frameIndex <= this.currentFrame;
+        int old = rec.InputOf(playerId);
+        rec.SetAuthoritative(playerId, input);
+        if (wasPrediction) {
+            // 仅过去帧权威值更新预测基线，防止超前帧污染更早帧预测
+            this.lastKnown[playerId] = input;
+            if (old != input) {
+                this.mispredictions = this.mispredictions + 1;
+                if (this.pendingResim < 0 || frameIndex < this.pendingResim) {
+                    this.pendingResim = frameIndex;
+                }
+            }
+        }
+        return true;
+    }
+
+    public bool NeedsResimulation() { return this.pendingResim >= 0; }
+    public int PendingResimFrame() { return this.pendingResim; }
+
+    // 回滚重放；快照或输入被覆盖返回 -1 交由调用方硬同步。
+    public int Resimulate() {
+        if (this.pendingResim < 0) { return 0; }
+        int start = this.pendingResim;
+
+        if (!this.snapshots.CopyInto(start, this.scratch)) {
+            this.pendingResim = -1;
+            return -1;
+        }
+        if (this.restoreFn != null) {
+            this.restoreFn(this.scratch);
+        }
+
+        // 预热重放起点前各远端玩家最近权威输入，重放循环中 O(1) 增量前推，避免 O(W*P*Cap) 回扫。
+        for (int p = 0; p < this.playerCount; p = p + 1) {
+            if (p != this.localPlayerId) {
+                this.resimPredicted[p] = this.PredictInput(start, p);
+            }
+        }
+
+        int replayed = 0;
+        for (int f = start; f <= this.currentFrame; f = f + 1) {
+            InputFrame rec = this.inputs.Get(f);
+            if (rec == null) {
+                this.pendingResim = -1;
+                return -1;
+            }
+            for (int p = 0; p < this.playerCount; p = p + 1) {
+                if (p == this.localPlayerId) { continue; }
+                if (rec.IsAuthoritative(p)) {
+                    this.resimPredicted[p] = rec.InputOf(p);
+                } else {
+                    rec.SetPredicted(p, this.resimPredicted[p]);
+                }
+            }
+            // 同步更新重放中间帧的状态快照（直写环形槽位零拷贝）。
+            if (f > start && this.captureFn != null) {
+                byte[] slotBuf = this.snapshots.AcquireSlotBuffer(f);
+                if (slotBuf != null) {
+                    this.captureFn(slotBuf);
+                    this.snapshots.CommitSlot(f, slotBuf.Length);
+                }
+            }
+            if (this.stepFn != null) {
+                this.stepFn(f, rec.inputs);
+            }
+            this.CaptureChecksum(f);
+            replayed = replayed + 1;
+        }
+        this.pendingResim = -1;
+        return replayed;
+    }
+
+    public int StateChecksum() {
+        if (this.captureFn == null) { return 0; }
+        this.captureFn(this.checksumScratch);
+        return Checksum.Of(this.checksumScratch);
+    }
+
+    public bool VerifyChecksum(int frameIndex, int remoteChecksum) {
+        int mine = this.ChecksumOf(frameIndex);
+        if (mine < 0) { return false; }
+        if (mine != remoteChecksum) {
+            this.desyncs = this.desyncs + 1;
+            return false;
+        }
+        return true;
+    }
+
+    public int ChecksumOf(int frameIndex) {
+        if (frameIndex < 0) { return -1; }
+        int slot = frameIndex % this.checksumCapacity;
+        if (!this.checksumValid[slot] || this.checksumFrames[slot] != frameIndex) { return -1; }
+        return this.checksumValues[slot];
+    }
+
+    private void CaptureChecksum(int frameIndex) {
+        if (this.captureFn == null) { return; }
+        this.captureFn(this.checksumScratch);
+        int slot = frameIndex % this.checksumCapacity;
+        this.checksumValues[slot] = Checksum.Of(this.checksumScratch);
+        this.checksumFrames[slot] = frameIndex;
+        this.checksumValid[slot] = true;
+    }
+
+    private int PredictInput(int frameIndex, int playerId) {
+        int floorFrame = frameIndex - this.inputs.Capacity();
+        if (floorFrame < 0) { floorFrame = 0; }
+        for (int f = frameIndex - 1; f >= floorFrame; f = f - 1) {
+            InputFrame rec = this.inputs.Get(f);
+            if (rec == null) { continue; }
+            if (rec.IsAuthoritative(playerId)) { return rec.InputOf(playerId); }
+        }
+        return this.lastKnown[playerId];
+    }
+}

@@ -1,0 +1,549 @@
+using System;
+using System.Text;
+using System.Threading;
+using Zan.Linq;
+using Zan.Data;
+using Zan.Data.Orm;
+using Zan.Data.Sqlite;
+using Zan.Data.Postgres;
+
+class SafetyRow {
+    [Column(IsIdentity = true)] public int id;
+    public int score;
+}
+
+[Table("order")]
+class ScoreEntry {
+    [Column("group", IsPrimary = true)] public long tenant;
+    [Column("value")] public string label;
+    [Column(IsPrimary = true)] public int seq;
+    public bool active;
+}
+
+class UnkeyedEntry { public int id; public int score; }
+class KeyOnlyEntry { [Column(IsPrimary = true)] public int id; }
+
+class OversizedRows : IRows {
+    public int RowCount() { return 2147483647; }
+    public void BindCol(int row, Col c, DbParams ps) { throw new Exception("oversized insert reached binding"); }
+}
+
+class SafetyConnection : IDbConnection, IRowCountPolicy {
+    public bool unknownCount;
+    public bool IsUnknownRowCount(int rows) { return this.unknownCount && rows == -1; }
+    public int writes;
+    public List<string> statements = new List<string>();
+    public List<DbParams> bindings = new List<DbParams>();
+    public Action whileSuspended;
+    public int commits;
+    public int rollbacks;
+    public int failAt;
+    public int identityReads;
+    public bool throwWrite;
+    public bool connected = true;
+    public bool rollbackThrows;
+    public bool rollbackOk = true;
+    public bool commitOk = true;
+    public bool executeOk = true;
+    public int provider = DbProvider.SQLite;
+    public int commands;
+    public bool closeThrows;
+    public bool beginThrows;
+    public DbResult Query(string sql) { this.identityReads = this.identityReads + 1; return new DbResult(); }
+    public DbResult Query(string sql, DbParams p) { return new DbResult(); }
+    public int Execute(string sql) { this.commands++; return this.executeOk ? 0 : -1; }
+    public int Execute(string sql, DbParams p) {
+        this.statements.Add(sql);
+        this.bindings.Add(p);
+        this.writes = this.writes + 1;
+        if (this.writes == this.failAt) {
+            if (this.throwWrite) { throw new DbException("write failed", 42, DbProvider.SQLite); }
+            return -1;
+        }
+        return 1;
+    }
+    public string ExecuteScalar(string sql) { return ""; }
+    public string ExecuteScalar(string sql, DbParams p) { return ""; }
+    public async DbResult QueryAsync(string sql) { return this.Query(sql); }
+    public async DbResult QueryAsync(string sql, DbParams p) { return new DbResult(); }
+    public async int ExecuteAsync(string sql) { return this.Execute(sql); }
+    public async int ExecuteAsync(string sql, DbParams p) {
+        Action change = this.whileSuspended;
+        this.whileSuspended = null;
+        if (change != null) {
+            await Task.Delay(1);
+            change();
+        }
+        return this.Execute(sql, p);
+    }
+    public async string ExecuteScalarAsync(string sql) { return ""; }
+    public async string ExecuteScalarAsync(string sql, DbParams p) { return ""; }
+    public void BeginTransaction() {
+        if (this.beginThrows) { throw new DbException("begin failed", 123, DbProvider.SQLite); }
+    }
+    public void Commit() { }
+    public void Rollback() {
+        if (this.rollbackThrows) { throw new Exception("rollback failed"); }
+    }
+    public async bool BeginTransactionAsync() { return true; }
+    public async bool CommitAsync() { this.commits = this.commits + 1; return this.commitOk; }
+    public async bool RollbackAsync() {
+        this.rollbacks = this.rollbacks + 1;
+        if (this.rollbackThrows) { throw new Exception("rollback failed"); }
+        return this.rollbackOk;
+    }
+    public int GetProvider() { return this.provider; }
+    public bool IsConnected() { return this.connected; }
+    public void Close() {
+        this.connected = false;
+        if (this.closeThrows) { throw new Exception("close failed"); }
+    }
+    public void Dispose() { this.Close(); }
+}
+
+class SafetyConnector : IDbConnector {
+    public async IDbConnection ConnectAsync() { return new SafetyConnection(); }
+    public int GetProvider() { return DbProvider.SQLite; }
+}
+
+class Program {
+    static void Check(bool ok, string label) {
+        if (!ok) { throw new Exception(label); }
+    }
+
+    static bool Reject(ExprNode root) {
+        StringBuilder sb = new StringBuilder();
+        DbParams ps = new DbParams();
+        ps.AddInt(99);
+        bool rejected = false;
+        try { ExprSql.Build(root, sb, ps); }
+        catch (NotSupportedException) { rejected = true; }
+        Check(sb.ToString() == "" && ps.Count() == 1, "rejected expression mutated output");
+        return rejected;
+    }
+
+    static void Expressions() {
+        Check(Reject(ExprNode.Call("Unknown", ExprNode.Member("id"), ExprNode.Const(1))), "unknown method");
+        ExprNode unknown = new ExprNode();
+        unknown.Kind = 999;
+        Check(Reject(unknown), "unknown node");
+        Check(Reject(null), "null root");
+        Check(Reject(ExprNode.Binary("OR 1=1 --", ExprNode.Const(1), ExprNode.Const(2))), "operator injection");
+        Check(Reject(ExprNode.Binary("&&", ExprNode.Const(true), unknown)), "partial binding");
+        Check(Reject(ExprNode.Call("Contains", ExprNode.Member("name"), ExprNode.Member("other"))), "nonconstant LIKE");
+        SqliteConnection db = SqliteConnection.Open(":memory:");
+        db.Execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)");
+        db.Execute("INSERT INTO items VALUES (1, 'one'), (2, 'two')");
+        Meta meta = Meta.Of("SafetyItem", "items");
+        meta.Col("id", "Id", DbParams.KindInt, true, true, false, true, 0);
+        meta.Col("name", "Name", DbParams.KindText, false, false, false, true, 100);
+        meta.Seal();
+        Update update = Update.Create(db, meta);
+        update.SetS("name", "changed");
+        bool rejected = false;
+        try { update.WExpr(unknown); } catch (NotSupportedException) { rejected = true; }
+        Check(rejected && update.ExecuteAffrows() == 0, "update failed open");
+        Delete del = Delete.Create(db, meta);
+        rejected = false;
+        try { del.WExpr(unknown); } catch (NotSupportedException) { rejected = true; }
+        Check(rejected && del.ExecuteAffrows() == 0, "delete failed open");
+        Check(db.ExecuteScalar("SELECT COUNT(*) FROM items WHERE name IN ('one','two')") == "2", "rows changed");
+        db.Close();
+        Console.WriteLine("expressions fail closed");
+    }
+
+    static async void SharedExpressions() {
+        SqliteConnection db = SqliteConnection.Open(":memory:");
+        db.Execute("CREATE TABLE entries (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, title TEXT)");
+        db.Execute("INSERT INTO entries VALUES (1,3,30,NULL),(2,7,70,''),(3,4,40,'text')");
+        Meta m = Meta.Of("Entry", "entries").Col("a", "score", 0, false, false, false, false, 0)
+            .Col("b", "a", 0, false, false, false, false, 0).Col("title", "title", 3, false, false, false, false, 40).Seal();
+        Meta other = Meta.Of("Entry", "entries").Col("b", "score", 0, false, false, false, false, 0).Seal();
+        ExprNode field = ExprNode.Member("score");
+        ExprNode twice = ExprNode.Add(field, field);
+        ExprNode predicate = ExprNode.Gt(twice, ExprNode.Const(10));
+        Select q = Select.Create(db, m);
+        q.WExpr(predicate);
+        Select second = Select.Create(db, other);
+        second.WExpr(predicate);
+        Check(q.Count() == 1 && second.Count() == 3 && field.Name == "score", "shared column rebound");
+        Check(q.SumExprL(twice) == 14 && (await second.SumExprLAsync(twice)) == 280, "shared aggregate");
+        string original = q.BuildTail();
+        bool failed = false;
+        try { q.WExpr(ExprNode.And(predicate, ExprNode.Member("absent"))); }
+        catch (Exception e) { failed = e.Message.Contains("absent"); }
+        Check(failed && q.BuildTail() == original && q.Params().Count() == 1 && q.Count() == 1, "mapped failure rollback");
+        ExprNode manual = ExprNode.Member("score");
+        failed = false;
+        try { q.BindTreeCols(ExprNode.Add(manual, ExprNode.Member("absent"))); }
+        catch (Exception e) { failed = e.Message.Contains("absent"); }
+        Check(failed && manual.Name == "score", "explicit binding rollback");
+        q.BindTreeCols(ExprNode.Add(manual, manual));
+        Check(manual.Name == "a", "explicit binding shared member");
+        Select large = Select.Create(db, m);
+        ExprNode many = predicate;
+        for (int i = 0; i < 5; i++) { many = ExprNode.And(many, many); }
+        large.WExpr(many);
+        Check(large.BuildTail().Length > 512 && large.Params().Count() == 32 && large.Count() == 1, "large shared expression");
+
+        string absent = null;
+        ExprNode missing = ExprNode.Const(absent);
+        ExprNode title = ExprNode.Member("title");
+        Select isNull = Select.Create(db, m);
+        isNull.WExpr(ExprNode.Eq(title, missing));
+        Select present = Select.Create(db, m);
+        present.WExpr(ExprNode.Ne(missing, title));
+        Check(isNull.Count() == 1 && present.Count() == 2 && isNull.Params().Count() == 0
+            && present.Params().Count() == 0, "typed null comparison");
+        Select empty = Select.Create(db, m);
+        empty.WExpr(ExprNode.Eq(title, ExprNode.Const("")));
+        Check(empty.Count() == 1 && empty.Params().Count() == 1, "empty string comparison");
+        Check(Reject(ExprNode.StartsWith(title, missing)) && Reject(ExprNode.EndsWith(title, missing))
+            && Reject(ExprNode.Contains(title, missing)), "null pattern");
+        Delete del = Delete.Create(db, m);
+        failed = false;
+        try { del.WExpr(ExprNode.Contains(title, missing)); } catch (NotSupportedException) { failed = true; }
+        Check(failed && del.ExecuteAffrows() == 0, "null pattern changed rows");
+        Update update = Update.Create(db, m);
+        update.SetExpr("a", twice);
+        update.WExpr(predicate);
+        Check(update.ExecuteAffrows() == 1 && db.ExecuteScalar("SELECT a FROM entries WHERE id = 2") == "14", "shared assignment");
+        Update clamp = Update.Create(db, m);
+        clamp.SetClampMin0("a", -1);
+        clamp.WExpr(predicate);
+        Check(clamp.ExecuteAffrows() == 1 && db.ExecuteScalar("SELECT a FROM entries WHERE id = 2") == "13", "physical clamp column");
+        del.WExpr(predicate);
+        Check(del.ExecuteAffrows() == 1 && field.Name == "score" && q.Count() == 0, "shared delete");
+        db.Close();
+        Console.WriteLine("shared expressions and typed nulls");
+    }
+
+    static void ExpressionLimits() {
+        ExprNode tree = ExprNode.Const(true);
+        for (int i = 0; i < 15; i++) { tree = ExprNode.Or(tree, tree); }
+        ExprSql.Validate(tree);
+        ExprNode tooMany = ExprNode.Not(tree);
+        Check(Reject(tooMany), "expanded expression bound");
+        ExprNode deep = ExprNode.Const(true);
+        for (int i = 0; i < 129; i++) { deep = ExprNode.Not(deep); }
+        Check(Reject(deep), "expression depth");
+        Console.WriteLine("expression expansion bounded");
+    }
+
+    static async void BatchWrites() {
+        SafetyRow a = new SafetyRow(); a.id = 1; a.score = 10;
+        SafetyRow b = new SafetyRow(); b.id = 2; b.score = 20;
+        List<SafetyRow> rows = new List<SafetyRow> { a, b, a };
+        SafetyConnection c = new SafetyConnection();
+        c.commitOk = false;
+        BaseRepository<SafetyRow> repo = new BaseRepository<SafetyRow>(ZanSql.FromConnection(c));
+        bool rejected = false;
+        try { await repo.UpdateBatchAsync(rows); } catch (DbException) { rejected = true; }
+        Check(rejected && c.writes == 3 && c.commits == 1 && !c.connected, "false commit reported success");
+
+        c = new SafetyConnection();
+        c.failAt = 2; c.throwWrite = true; c.rollbackThrows = true; c.closeThrows = true;
+        repo = new BaseRepository<SafetyRow>(ZanSql.FromConnection(c));
+        rejected = false;
+        try { await repo.UpdateBatchAsync(rows); }
+        catch (DbException ex) { rejected = ex.Code == 42; }
+        Check(rejected && c.writes == 2 && c.commits == 0 && c.rollbacks == 1 && !c.connected,
+            "async rollback must preserve write error");
+
+        c = new SafetyConnection();
+        c.failAt = 2;
+        repo = new BaseRepository<SafetyRow>(ZanSql.FromConnection(c));
+        rejected = false;
+        try { await repo.UpdateBatchAsync(rows); } catch (DbException) { rejected = true; }
+        Check(rejected && c.writes == 2 && c.commits == 0 && c.rollbacks == 1 && c.connected,
+            "negative write result committed");
+        c.failAt = 3;
+        Check(repo.InsertIdentity(a) == 0 && c.identityReads == 0, "stale identity read");
+        c.failAt = 4;
+        Check(await repo.InsertIdentityAsync(a) == 0 && c.identityReads == 0, "async stale identity read");
+        c = new SafetyConnection();
+        c.failAt = 2; c.unknownCount = true;
+        repo = new BaseRepository<SafetyRow>(ZanSql.FromConnection(c));
+        Check(await repo.UpdateBatchAsync(rows) == -1 && c.writes == 3 && c.commits == 1,
+            "unknown row count must propagate without aborting");
+        c.failAt = 5;
+        Check(repo.InsertBatchChunked(rows, 1) == -1 && c.writes == 6, "unknown chunk count lost");
+        c.unknownCount = false;
+        c.failAt = 8;
+        rejected = false;
+        try { await repo.InsertBatchChunkedAsync(rows, 1); } catch (DbException) { rejected = true; }
+        Check(rejected && c.writes == 8, "chunk failure must stop subsequent writes");
+
+        List<SafetyRow> big = new List<SafetyRow>();
+        for (int i = 0; i < 1001; i = i + 1) { big.Add(a); }
+        c.failAt = 10;
+        rejected = false;
+        try { await repo.InsertBatchAsync(big); } catch (DbException) { rejected = true; }
+        Check(rejected && c.writes == 10, "automatic insert chunks masked failure");
+        List<int> ids = new List<int>();
+        for (int i = 0; i < 1001; i = i + 1) { ids.Add(i + 1); }
+        c.failAt = 12;
+        rejected = false;
+        try { repo.DeleteByIds(ids); } catch (DbException) { rejected = true; }
+        Check(rejected && c.writes == 12, "delete chunks masked failure");
+    }
+
+    static async void UpdateBatches() {
+        ScoreEntry a = new ScoreEntry();
+        a.tenant = 5000000000L; a.seq = 1; a.label = "first"; a.active = true;
+        ScoreEntry b = new ScoreEntry();
+        b.tenant = a.tenant; b.seq = 2; b.label = null;
+        ScoreEntry last = new ScoreEntry();
+        last.tenant = a.tenant; last.seq = 1; last.label = "last";
+        List<ScoreEntry> rows = new List<ScoreEntry> { a, null, b, last };
+        SafetyConnection c = new SafetyConnection();
+        c.provider = DbProvider.SqlServer;
+        IZanSql orm = ZanSql.FromConnection(c);
+        BaseRepository<ScoreEntry> repo = new BaseRepository<ScoreEntry>(orm);
+        c.whileSuspended = () => { rows.Clear(); rows.Add(b); };
+        Check(await repo.UpdateBatchAsync(rows) == 3 && rows.Count == 1 && c.writes == 3 && c.commits == 1,
+            "async update lost original membership");
+        Check(c.statements[0] == "UPDATE [order] SET [value] = ?, [active] = ? WHERE [group] = ? AND [seq] = ?"
+            && c.statements[0] == c.statements[2], "composite update shape");
+        DbParams first = c.bindings[0];
+        DbParams second = c.bindings[1];
+        Check(first != second && first.Count() == 4 && first.TextAt(0) == "first" && first.IntAt(1) == 1
+            && first.IntAt(2) == a.tenant && first.IntAt(3) == 1 && second.IsNull(0) && second.IntAt(1) == 0
+            && second.IntAt(3) == 2 && c.bindings[2].TextAt(0) == "last", "batch binding order or isolation");
+        c.provider = DbProvider.MySQL;
+        Check(repo.UpdateBatch(rows) == 1 && c.statements[3].StartsWith("UPDATE `order` SET `value`")
+            && c.bindings[3].IsNull(0), "stale update dialect");
+        BaseRepository<UnkeyedEntry> unkeyed = new BaseRepository<UnkeyedEntry>(orm);
+        BaseRepository<KeyOnlyEntry> keys = new BaseRepository<KeyOnlyEntry>(orm);
+        Check(unkeyed.UpdateBatch(new List<UnkeyedEntry> { new UnkeyedEntry() }) == 0
+            && await keys.UpdateBatchAsync(new List<KeyOnlyEntry> { new KeyOnlyEntry() }) == 0
+            && repo.UpdateBatch(new List<ScoreEntry> { null }) == 0 && c.writes == 4,
+            "empty update or missing primary key sent SQL");
+
+        SqliteConnection db = SqliteConnection.Open(":memory:");
+        db.Execute("CREATE TABLE [order] ([group] INTEGER, seq INTEGER, [value] TEXT, active INTEGER, PRIMARY KEY ([group], seq))");
+        db.Execute("INSERT INTO [order] VALUES (5000000000,1,'a',0),(5000000000,2,'b',1),(9,1,'other',1)");
+        IZanSql sqlite = ZanSql.FromConnection(db);
+        repo = new BaseRepository<ScoreEntry>(sqlite);
+        rows = new List<ScoreEntry> { a, null, b, last };
+        Check(repo.UpdateBatch(rows) == 3 && db.ExecuteScalar("SELECT [value] FROM [order] WHERE [group]=5000000000 AND seq=1") == "last"
+            && db.ExecuteScalar("SELECT COUNT(*) FROM [order] WHERE [value] IS NULL AND seq=2") == "1"
+            && db.ExecuteScalar("SELECT [value] FROM [order] WHERE [group]=9") == "other", "sqlite composite update");
+        IUnitOfWork tx = sqlite.CreateUnitOfWork();
+        repo.Attach(tx);
+        rows = new List<ScoreEntry> { b, a };
+        Check(await repo.UpdateBatchAsync(rows) == 2
+            && tx.ExecuteScalar("SELECT [value] FROM [order] WHERE [group]=5000000000 AND seq=1") == "first",
+            "external transaction was completed");
+        tx.Rollback();
+        tx.Dispose();
+        Check(db.ExecuteScalar("SELECT [value] FROM [order] WHERE [group]=5000000000 AND seq=1") == "last",
+            "caller rollback lost");
+        db.Close();
+    }
+
+    static async void InsertBatches() {
+        Meta meta = Meta.For<SafetyRow>();
+        SafetyConnection c = new SafetyConnection();
+        Insert ins = Insert.Create(c, meta);
+        ins.AsTable("scores");
+        ins.Skip("id");
+        for (int i = 0; i < 1001; i++) {
+            DbValues v = new DbValues();
+            if (i == 500) { v.Set("score", "501").Set("id", i); }
+            else if (i == 999) { v.Set("id", i); }
+            else { v.Set("id", i).Set("score", i + 1); }
+            ins.AddDict(v);
+        }
+        c.whileSuspended = () => {
+            ins.AsTable("other_scores");
+            ins.Only("id");
+        };
+        Check(await ins.ExecuteDictsAsync() == 3 && c.writes == 3, "projected batch size");
+        Check(c.statements[0] == c.statements[1] && c.statements[0].StartsWith("INSERT INTO \"scores\" (\"score\")")
+            && c.statements[2] == "INSERT INTO \"scores\" (\"score\") VALUES (?)" && ins.Sql() == c.statements[2],
+            "async batch changed table or column shape");
+        Check(c.bindings[0] != c.bindings[1] && c.bindings[0].Count() == 500 && c.bindings[0].IntAt(0) == 1
+            && c.bindings[1].Count() == 500 && c.bindings[1].IntAt(0) == 501 && c.bindings[1].IsNull(499)
+            && c.bindings[2].Count() == 1 && c.bindings[2].IntAt(0) == 1001, "independent batch parameters");
+        Check(ins.ExecuteDicts() == 3 && c.writes == 6 && c.bindings[5].IntAt(0) == 1000
+            && ins.Sql() == "INSERT INTO \"other_scores\" (\"id\") VALUES (?)", "later insert reused stale SQL");
+        Check(ins.BuildDictsRange(500, 501) == 1 && ins.Sql().Length > c.statements[3].Length
+            && ins.BuildDictsRange(501, 501) == 0, "explicit range was split or out of bounds");
+
+        c = new SafetyConnection();
+        Insert small = Insert.Create(c, meta);
+        small.Only("score");
+        for (int i = 0; i < 251; i++) { small.AddDict(new DbValues().Set("id", i).Set("score", i)); }
+        c.failAt = 1;
+        bool rejected = false;
+        try { small.ExecuteDicts(); } catch (DbException) { rejected = true; }
+        Check(rejected && c.writes == 1 && c.bindings[0].Count() == 251, "merged chunks hid a failure");
+        c.unknownCount = true; c.failAt = 2;
+        Check(await small.ExecuteDictsAsync() == -1 && c.writes == 2, "merged chunks lost unknown count");
+        small.OC("score"); small.NOP();
+        Check(small.ExecuteDicts() == 2 && c.bindings[2].Count() == 250 && c.bindings[3].Count() == 1
+            && small.Sql().Contains("ON CONFLICT"), "upsert changed chunk boundaries");
+
+        Insert oversized = Insert.Create(c, meta);
+        oversized.Only("id"); oversized.Only("score");
+        oversized.SetRows(new OversizedRows());
+        rejected = false;
+        try { oversized.BuildRows(); } catch (ArgumentException) { rejected = true; }
+        Check(rejected, "parameter count overflow");
+
+        SqliteConnection db = SqliteConnection.Open(":memory:");
+        db.Execute("CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER)");
+        EntityRows<SafetyRow> rows = new EntityRows<SafetyRow>();
+        for (int i = 0; i < 1001; i++) {
+            SafetyRow row = new SafetyRow(); row.score = i + 1;
+            rows.Add(row);
+        }
+        Insert entity = Insert.Create(db, meta);
+        entity.AsTable("scores");
+        entity.SetRows(rows);
+        Check(entity.ExecuteRows() == 1001 && db.ExecuteScalar("SELECT SUM(score) FROM scores") == "501501",
+            "sqlite full and tail batches");
+        entity.Skip("score");
+        Check(await entity.ExecuteRowsAsync() == 0 && db.ExecuteScalar("SELECT COUNT(*) FROM scores") == "1001",
+            "empty projection wrote rows");
+        db.Close();
+    }
+
+    static async void Transactions() {
+        SafetyConnection c = new SafetyConnection();
+        UnitOfWork u = UnitOfWork.Create(c, false);
+        u.CreateSavepoint("a"); u.CreateSavepoint("b"); u.CreateSavepoint("c");
+        u.RollbackToSavepoint("b");
+        Check(u.savepoints.Count == 2, "rollback descendants");
+        u.CreateSavepoint("c");
+        u.ReleaseSavepoint("b");
+        Check(u.savepoints.Count == 1 && u.savepoints[0] == "a", "release descendants");
+        await u.CreateSavepointAsync("b"); await u.CreateSavepointAsync("c");
+        await u.RollbackToSavepointAsync("b");
+        Check(u.savepoints.Count == 2, "async rollback descendants");
+        await u.CreateSavepointAsync("c"); await u.ReleaseSavepointAsync("b");
+        Check(u.savepoints.Count == 1, "async release descendants");
+        c.commitOk = false;
+        Check(!await u.CommitAsync() && !u.committed, "failed commit recorded success");
+        u.Dispose();
+
+        SafetyConnection savepointFailure = new SafetyConnection();
+        UnitOfWork sp = UnitOfWork.Create(savepointFailure, false);
+        sp.CreateSavepoint("a"); sp.CreateSavepoint("b");
+        savepointFailure.executeOk = false;
+        bool failedCommand = false;
+        try { sp.RollbackToSavepoint("a"); } catch (DbException) { failedCommand = true; }
+        Check(failedCommand && sp.savepoints.Count == 2, "failed savepoint rollback changed ledger");
+        failedCommand = false;
+        try { await sp.ReleaseSavepointAsync("a"); } catch (DbException) { failedCommand = true; }
+        Check(failedCommand && sp.savepoints.Count == 2, "failed release changed ledger");
+        savepointFailure.executeOk = true;
+        for (int i = 0; i < 12; i++) { sp.CreateSavepoint("Part_" + i); }
+        int before = savepointFailure.commands;
+        bool duplicate = false;
+        try { sp.CreateSavepoint("part_3"); } catch (Exception) { duplicate = true; }
+        Check(duplicate && before == savepointFailure.commands, "alias reached driver");
+        savepointFailure.executeOk = false;
+        int failedPoints = 0;
+        try { await sp.CreateSavepointAsync("new_point"); } catch (DbException) { failedPoints++; }
+        try { await sp.RollbackToSavepointAsync("Part_4"); } catch (DbException) { failedPoints++; }
+        try { sp.ReleaseSavepoint("Part_5"); } catch (DbException) { failedPoints++; }
+        Check(failedPoints == 3 && sp.savepoints.Count == 14, "failed indexed commands changed depth");
+        savepointFailure.executeOk = true;
+        sp.CreateSavepoint("NEW_POINT");
+        sp.RollbackToSavepoint("part_11");
+        await sp.ReleaseSavepointAsync("PART_5");
+        Check(sp.savepoints.Count == 7, "index not intact after driver failure");
+        sp.Dispose();
+        Check(sp.savepoints.Count == 0, "disposed unit retained savepoints");
+
+        SafetyConnection sqlServer = new SafetyConnection();
+        sqlServer.provider = DbProvider.SqlServer;
+        UnitOfWork sqlUnit = UnitOfWork.Create(sqlServer, false);
+        sqlUnit.CreateSavepoint("Batch");
+        await sqlUnit.CreateSavepointAsync("batch");
+        sqlUnit.ReleaseSavepoint("batch");
+        Check(sqlUnit.savepoints.Count == 1 && sqlUnit.savepoints[0] == "Batch" && sqlServer.commands == 2,
+            "SQL Server names must be case sensitive with local release");
+        sqlUnit.Dispose();
+        SafetyConnection rollbackFailure = new SafetyConnection();
+        UnitOfWork direct = UnitOfWork.Create(rollbackFailure, false);
+        rollbackFailure.rollbackThrows = true;
+        rollbackFailure.closeThrows = true;
+        bool rollbackRejected = false;
+        try { direct.Rollback(); }
+        catch (Exception ex) { rollbackRejected = ex.Message == "rollback failed"; }
+        Check(rollbackRejected && direct.GetConnection() == null, "rollback failure masked");
+        direct.Dispose();
+
+        SafetyConnection beginFailure = new SafetyConnection();
+        beginFailure.beginThrows = true;
+        beginFailure.closeThrows = true;
+        bool beginRejected = false;
+        try { UnitOfWork failedBegin = UnitOfWork.Create(beginFailure, false); }
+        catch (DbException ex) { beginRejected = ex.Message == "begin failed"; }
+        Check(beginRejected && !beginFailure.connected, "sync BEGIN failure masked or connection retained");
+
+        DbPool pool = new DbPool(new SafetyConnector(), 1);
+        SafetyConnection pooledBeginFailure = new SafetyConnection();
+        Check(pool.core.TryReserve() && pool.core.Borrow(pooledBeginFailure), "reserve BEGIN connection");
+        pooledBeginFailure.beginThrows = true;
+        pooledBeginFailure.closeThrows = true;
+        beginRejected = false;
+        try { UnitOfWork failedBegin = UnitOfWork.Create(pooledBeginFailure, pool, false); }
+        catch (DbException ex) { beginRejected = ex.Message == "begin failed"; }
+        Check(beginRejected && !pooledBeginFailure.connected, "pooled BEGIN failure masked or connection retained");
+        Check(pool.LiveCount() == 0 && pool.IdleCount() == 0, "failed BEGIN retained pool slot");
+        SafetyConnection failed = new SafetyConnection();
+        Check(pool.core.TryReserve() && pool.core.Borrow(failed), "reserve rollback connection");
+        UnitOfWork bad = UnitOfWork.Create(failed, pool, false);
+        failed.rollbackThrows = true;
+        bad.Dispose();
+        Check(!failed.connected && pool.LiveCount() == 0 && pool.IdleCount() == 0, "failed rollback pooled");
+        SafetyConnection asyncFailed = new SafetyConnection();
+        UnitOfWork asyncBad = UnitOfWork.Create(asyncFailed, false);
+        asyncFailed.rollbackOk = false;
+        Check(!await asyncBad.RollbackAsync() && !asyncFailed.connected, "false rollback retained session");
+        asyncBad.Dispose(); pool.Close();
+        PgConnection pg = new PgConnection();
+        bool threw = false;
+        try { pg.BeginTransaction(); } catch (DbException) { threw = true; }
+        Check(threw && !pg.inTxn, "disconnected PG begin succeeded");
+        Console.WriteLine("transaction failures and savepoints safe");
+    }
+
+    static void PoolOrdering() {
+        PoolCore<SafetyConnection> core = new PoolCore<SafetyConnection>(1);
+        SafetyConnection c = new SafetyConnection();
+        Check(core.TryReserve() && core.Borrow(c), "pool reserve");
+        core.MarkClosed();
+        Check(!core.Pool(c) && core.LiveCount() == 0 && core.IdleCount() == 0, "late return accepted");
+        Check(!core.TryReserve(), "closed reserve accepted");
+        PoolCore<SafetyConnection> opening = new PoolCore<SafetyConnection>(1);
+        Check(opening.TryReserve(), "opening reserve");
+        opening.MarkClosed();
+        Check(!opening.Borrow(c) && opening.LiveCount() == 0, "late open accepted");
+        PoolCore<SafetyConnection> idle = new PoolCore<SafetyConnection>(1);
+        Check(idle.TryReserve() && idle.Borrow(c) && idle.Pool(c), "idle setup");
+        Check(idle.Pool(c) && idle.LiveCount() == 1, "duplicate return changed count");
+        idle.MarkClosed();
+        Check(idle.TakeIdle() == null, "closed idle borrowed");
+        SafetyConnection closing = idle.TakeClosing();
+        Check(closing == c, "close lost idle session");
+        idle.Drop(closing);
+        Check(idle.LiveCount() == 0, "drain count");
+        Console.WriteLine("pool close ordering safe");
+    }
+
+    static async void Main() {
+        Program.Expressions();
+        await Program.SharedExpressions();
+        Program.ExpressionLimits();
+        await Program.Transactions();
+        await Program.BatchWrites();
+        await Program.InsertBatches();
+        await Program.UpdateBatches();
+        Program.PoolOrdering();
+    }
+}

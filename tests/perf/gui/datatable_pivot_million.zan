@@ -1,0 +1,128 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.IO;
+using Zan.Gui.DataTable.Office.Paging;
+using Zan.Xlsx;
+using Zan.Xlsx.Paging;
+using Zan.Gui.DataTable;
+using Zan.Gui.DataTable.Office.Sources;
+using Zan.Gui.DataTable.Office;
+using Zan.Gui.DataTable.Office.Pivot;
+using Zan.Gui.DataTable.Office.Pivot.Drill;
+using Zan.Gui.DataTable.Office.Pivot.Slicers;
+using Zan.Office.Core;
+
+// 百万行真实工作表。默认按批唤醒，--poll 对照旧的 Sleep(1) 轮询。分别报告提交、宿主单次最长耗时和端到端耗时。
+class Program {
+    // --paged <新文件路径> 用相同数据验证磁盘分页路径，调用方可保留输入做重复测试。
+    static int Paged(string path) {
+        if (File.Exists(path)) { return 1; }
+        Console.WriteLine("mode=paged");
+        Stopwatch timer = Stopwatch.StartNew();
+        XlsxWriter writer = new XlsxWriter();
+        if (!writer.SaveRowsFile(new Workbook(), path, null, 1000001, 2, (XlsxRowWriter rows) => {
+            rows.BeginRow(0, false, false);
+            rows.WriteCell(CellValue.Text("Team"), 0);
+            rows.WriteCell(CellValue.Text("Amount"), 0);
+            for (int i = 1; i <= 1000000; i++) {
+                rows.BeginRow(0, false, false);
+                rows.WriteCell(CellValue.Text(i % 2 == 0 ? "A" : "B"), 0);
+                rows.WriteCell(CellValue.Number((double)i), 0);
+            }
+        })) { throw new Exception(writer.error); }
+        Console.WriteLine("rows=1000000 generateMs=" + timer.ElapsedMilliseconds().ToString());
+        timer.Restart();
+        using (PagedSheet data = PagedSheet.Open(path, 0)) {
+            Console.WriteLine("openMs=" + timer.ElapsedMilliseconds().ToString() + " diskBytes=" + data.TemporaryBytes.ToString());
+            return Program.Measure(new PagedSheetSource(data, 1, new List<DataColumn>()), false);
+        }
+    }
+
+    static int Main(string[] args) {
+        if (args.Length > 0 && args[0] == "--paged") { return args.Length == 2 ? Program.Paged(args[1]) : 1; }
+        bool poll = args.Length > 0 && args[0] == "--poll";
+        Console.WriteLine(poll ? "mode=poll" : "mode=signal");
+        Stopwatch timer = Stopwatch.StartNew();
+        Workbook book = new Workbook();
+        Sheet sheet = book.SheetAt(0);
+        if (sheet == null) { return 1; }
+        sheet.SetCellValue(0, 0, CellValue.Text("Team"));
+        sheet.SetCellValue(0, 1, CellValue.Text("Amount"));
+        CellValue a = CellValue.Text("A");
+        CellValue b = CellValue.Text("B");
+        for (int i = 1; i <= 1000000; i = i + 1) {
+            sheet.SetCellValue(i, 0, i % 2 == 0 ? a : b);
+            sheet.SetCellValue(i, 1, CellValue.Number((double)i));
+        }
+        Console.WriteLine("rows=1000000 buildMs=" + timer.ElapsedMilliseconds().ToString());
+        WorkbookSource source = new WorkbookSource(book, sheet.id, 1, new List<DataColumn>());
+        return Program.Measure(source, poll);
+    }
+
+    static int Measure(OfficeSheetSource source, bool poll) {
+        Stopwatch timer = Stopwatch.StartNew();
+        PivotTableDef pt = new PivotTableDef("Sales", 1, 0, "", new RangeRef(0, 0, 1000000, 1), new RangeRef(0, 0, 0, 0));
+        pt.rowFields.Add(0);
+        pt.valueFields.Add(new PivotValueField(1, "Total", PivotAggKind.Sum));
+        Stopwatch tick = Stopwatch.StartNew();
+        timer.Restart();
+        OfficePivotTable table = new OfficePivotTable(source, pt, true);
+        double start = timer.ElapsedMilliseconds();
+        double longest = start;
+        while (table.PivotBusy && timer.ElapsedMilliseconds() < 180000.0) {
+            if (poll) { Thread.Sleep(1); } else { table.WaitForPivotBatch(1000); }
+            tick.Restart();
+            table.PollPivot();
+            double duration = tick.ElapsedMilliseconds();
+            if (duration > longest) { longest = duration; }
+        }
+        if (table.PivotBusy || table.PivotRowsScanned != 1000000 || table.source.CellReal(0, 1) != 250000000000.0) { return 2; }
+        Console.WriteLine("pivot submitMs=" + start.ToString() + " maxHostMs=" + longest.ToString() + " totalMs=" + timer.ElapsedMilliseconds().ToString());
+        Console.WriteLine("pivot batches=" + table.PivotBatches.ToString() + " workers=" + table.PivotWorkerStarts.ToString());
+        OfficePivotDetails lines = new OfficePivotDetails(table);
+        timer.Restart();
+        if (!lines.OpenCellAsync(0, 1)) { return 3; }
+        start = timer.ElapsedMilliseconds();
+        longest = start;
+        while (lines.DetailsBusy && timer.ElapsedMilliseconds() < 180000.0) {
+            if (poll) { Thread.Sleep(1); } else { lines.WaitForDetailsBatch(1000); }
+            tick.Restart();
+            lines.PollDetails();
+            double duration = tick.ElapsedMilliseconds();
+            if (duration > longest) { longest = duration; }
+        }
+        if (lines.DetailsBusy || lines.source.RowCount() != 500000 || lines.source.CellReal(499999, 1) != 999999.0) { return 4; }
+        Console.WriteLine("drill matches=500000 submitMs=" + start.ToString() + " maxHostMs=" + longest.ToString() + " totalMs=" + timer.ElapsedMilliseconds().ToString());
+        tick.Restart();
+        DataTable.EnsureInit(lines.state, lines.columns, lines.source);
+        DataTable.Recompute(lines.state, lines.columns, lines.source);
+        double display = tick.ElapsedMilliseconds();
+        if (DataTable.DispCount(lines.state) != 500000 || DataTable.DispRowOf(lines.state, 499999) != 499999) { return 6; }
+        Console.WriteLine("drill firstDisplayModelMs=" + display.ToString());
+        OfficePivotSlicer slicer = new OfficePivotSlicer(table, 1);
+        timer.Restart();
+        slicer.SearchAsync("999999");
+        start = timer.ElapsedMilliseconds();
+        longest = start;
+        while (slicer.ItemsBusy && timer.ElapsedMilliseconds() < 180000.0) {
+            if (poll) { Thread.Sleep(1); } else { slicer.WaitForItemsBatch(1000); }
+            tick.Restart();
+            slicer.PollItems();
+            double duration = tick.ElapsedMilliseconds();
+            if (duration > longest) { longest = duration; }
+        }
+        if (slicer.ItemsBusy || slicer.Items.SelectCount() != 1 || slicer.Items.OptionLabel(0) != "999999") { return 5; }
+        Console.WriteLine("search matches=1 submitMs=" + start.ToString() + " maxHostMs=" + longest.ToString() + " totalMs=" + timer.ElapsedMilliseconds().ToString());
+        PagedSheet data = source.PivotSheet() as PagedSheet;
+        if (data != null) {
+            timer.Restart();
+            data.SetValue(1, 1, CellValue.Number(2.0));
+            if (table.source.DataComplete() || lines.source.CanExport() || !table.RefreshPivot()
+                || table.PivotRowsScanned != 511 || table.PivotBlocksReused != 1953
+                || table.source.CellReal(0, 1) != 250000000001.0) { return 7; }
+            Console.WriteLine("edit rows=511 reused=1953 totalMs=" + timer.ElapsedMilliseconds().ToString());
+        }
+        return 0;
+    }
+}

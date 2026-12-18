@@ -1,0 +1,499 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+public partial class MirLowerer {
+    // ---- Scope, Cleanup & CFG Helpers ----
+
+    private MirBlock CurBlock() {
+        return this.curFunc.Blocks[this.curBlockId];
+    }
+
+    private bool IsCurTerminated() {
+        return this.curFunc.Blocks[this.curBlockId].HasTerminator;
+    }
+
+    private void SwitchToBlock(int blockId) {
+        this.curBlockId = blockId;
+    }
+
+    private bool CurFuncIsNoRuntime() {
+        if (this.curFunc == null || this.curFunc.SymId <= 0 || this.Sema == null || this.Sema.Symbols == null) {
+            return false;
+        }
+        return (this.Sema.Symbols.GetSymbol(this.curFunc.SymId).ExtraFlags & SymExtraFlags.NoRuntime()) != 0;
+    }
+
+    private void Emit(MirInst inst) {
+        if (this.IsCurTerminated()) { return; }
+        if (this.CurFuncIsNoRuntime() && (inst.Op == MirOp.Retain || inst.Op == MirOp.Release ||
+            inst.Op == MirOp.WeakRetain || inst.Op == MirOp.WeakRelease)) {
+            return;
+        }
+        bool isDivision = inst.Op == MirOp.Binary && (inst.TokenOp == TokenKind.Slash || inst.TokenOp == TokenKind.Percent);
+        // The unwind stack still distinguishes the try body from catch, finally,
+        // lock and using cleanup, including copies emitted on early exits.
+        if (isDivision || (inst.Flags & MirInstFlags.Checked()) != 0) {
+            for (int i = this.unwindStack.Count - 1; i >= 0; i = i - 1) {
+                inst.Flags = inst.Flags | this.unwindStack[i].ArithmeticHandlers;
+            }
+        }
+        if ((isDivision || (inst.Flags & MirInstFlags.Checked()) != 0) &&
+            (!this.EnableBoundsChecks || (this.NoCheckFileIds != null && this.NoCheckFileIds.Contains(inst.Span.FileId)))) {
+            inst.Flags = inst.Flags & ~MirInstFlags.Checked();
+            if (isDivision && this.Sema.Types.IsInteger(this.Sema.Types.UnwrapNullable(inst.TypeId))) {
+                inst.Flags = inst.Flags | MirInstFlags.NoArithmeticGuard();
+            }
+        }
+        // `~Copyable` values are moved, never duplicated: a retain that would create a second
+        // owner instead transfers ownership from where the value came from.
+        if (inst.Op == MirOp.Retain && this.IsDropStructType(inst.TypeId)) {
+            this.TransferNoncopyable(inst.SrcA, inst.Span);
+            return;
+        }
+        if ((inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect ||
+             inst.Op == MirOp.Await || this.InstMayRaiseInline(inst)) &&
+            this.ehCleanupSuppress == 0) {
+            inst.EhCleanup = this.ComputeCallEhCleanup(inst.DstLocal);
+        }
+        this.curFunc.Blocks[this.curBlockId].AddInst(inst);
+        // A store into a drop-flagged owner makes it own a live value.
+        if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) && inst.DstLocal >= 0 &&
+            this.curFunc.Locals[inst.DstLocal].DropFlag >= 0 && this.IsDropStructType(inst.TypeId)) {
+            this.curFunc.Blocks[this.curBlockId].AddInst(
+                MirInst.MakeConstBool(this.curFunc.Locals[inst.DstLocal].DropFlag, this.Sema.Types.TypeBool, true, inst.Span));
+        }
+    }
+
+    // Instructions whose codegen raises a builtin exception inline (InvalidCast, DivideByZero,
+    // Overflow, IndexOutOfRange): like calls they carry the statement's EH cleanup list so
+    // the owned temporaries and scope locals are released on that unwind edge.
+    private bool InstMayRaiseInline(MirInst inst) {
+        switch (inst.Op) {
+            case MirOp.NewArray:
+                return (inst.Flags & MirInstFlags.SoftBoundsCheck()) != 0;
+            case MirOp.Cast:
+            case MirOp.GetElem:
+            case MirOp.SetElem:
+            case MirOp.IndexAddr:
+            case MirOp.BoundsCheck:
+                return true;
+            case MirOp.Unary:
+                return (inst.Flags & MirInstFlags.Checked()) != 0;
+            case MirOp.Binary:
+                return (inst.Flags & MirInstFlags.Checked()) != 0 ||
+                    ((inst.TokenOp == TokenKind.Slash || inst.TokenOp == TokenKind.Percent) &&
+                     (inst.Flags & MirInstFlags.NoArithmeticGuard()) == 0);
+            default:
+                return false;
+        }
+    }
+
+    // ---- `~Copyable` ownership ----
+
+    private bool OwnsParameterCopy(int typeId) {
+        TypeKind kind = this.Sema.Types.GetType(typeId).Kind;
+        return kind == TypeKind.Struct || kind == TypeKind.Nullable || kind == TypeKind.InlineArray;
+    }
+
+    private bool IsDropStructType(int typeId) {
+        return MirLowerHelper.IsDropStructType(this.Sema, typeId);
+    }
+
+    // Gives `localId` (a user variable or by-value parameter of a `~Copyable` type) a drop
+    // flag: a bool that is set while the local owns a live value and cleared when it is
+    // moved from. Its release (scope exit, exceptional exit, overwrite) only drops while
+    // set, which makes conditional moves (`if (c) Consume(h);`) drop exactly once.
+    private int EnsureDropFlag(int localId, SourceSpan span) {
+        MirLocal loc = this.curFunc.Locals[localId];
+        if (loc.DropFlag >= 0) { return loc.DropFlag; }
+        int flag = this.curFunc.AddTemp(this.Sema.Types.TypeBool, false, span);
+        loc = this.curFunc.Locals[localId];
+        loc.DropFlag = flag;
+        this.curFunc.Locals[localId] = loc;
+        // Defined (not owning) on every path: entry block, ahead of everything else.
+        if (this.curFunc.Blocks.Count > 0) {
+            this.curFunc.Blocks[0].Insts.Insert(0, MirInst.MakeConstBool(flag, this.Sema.Types.TypeBool, false, span));
+        }
+        return flag;
+    }
+
+    // `src` gives up ownership of its `~Copyable` value (moved into a by-value parameter,
+    // a variable, a field, a return slot). An owned statement temporary stops being
+    // released at statement end; a flagged owner clears its drop flag. Returns false when
+    // `src` owns nothing (a borrow such as a field read or an `in` parameter).
+    private bool ConsumeNoncopyable(int src, SourceSpan span) {
+        if (src < 0 || src >= this.curFunc.Locals.Count) { return false; }
+        if (this.TryTakeOwnedTemp(src)) { return true; }
+        int flag = this.curFunc.Locals[src].DropFlag;
+        if (flag >= 0) {
+            this.Emit(MirInst.MakeConstBool(flag, this.Sema.Types.TypeBool, false, span));
+            return true;
+        }
+        return false;
+    }
+
+    // Retain of a `~Copyable` value: `Copy dst <- src; Retain dst` moves `src` into `dst`
+    // (a plain `Retain v` moves out of `v` itself). Copying out of a borrow cannot create
+    // an owner, so such a destination is demoted to a non-owning view.
+    private void TransferNoncopyable(int target, SourceSpan span) {
+        if (target < 0 || target >= this.curFunc.Locals.Count) { return; }
+        int src = target;
+        List<MirInst> insts = this.CurBlock().Insts;
+        int k = insts.Count - 1;
+        int targetFlag = this.curFunc.Locals[target].DropFlag;
+        if (k >= 0 && targetFlag >= 0 && insts[k].Op == MirOp.ConstBool && insts[k].DstLocal == targetFlag) { k = k - 1; }
+        if (k >= 0 && (insts[k].Op == MirOp.Copy || insts[k].Op == MirOp.Move) && insts[k].DstLocal == target && insts[k].SrcA >= 0) {
+            src = insts[k].SrcA;
+        }
+        if (this.ConsumeNoncopyable(src, span) || src == target) { return; }
+        MirLocal tl = this.curFunc.Locals[target];
+        tl.NeedsArc = false;
+        this.curFunc.Locals[target] = tl;
+    }
+
+    // What an exception leaving the call being emitted must release on its way to the
+    // innermost try frame (or out of the function): owned ARC/weak locals of the scopes
+    // opened inside that frame and the statement's owned temporaries. Mirrors what a
+    // `throw` at this point releases (LowerThrowStmt), minus defer/using/lock which have
+    // their own frames. Async bodies keep the lists too: AsyncLowerPass maps locals 1:1
+    // (+1) into the resume function, remaps the lists, keeps listed locals live across
+    // awaits, and releases an await's list on its fault (rethrow) path.
+    private int ComputeCallEhCleanup(int callDst) {
+        if (this.curFunc == null) { return 0; }
+        int frameDepth = this.unwindStack.Count > 0 ? this.unwindStack[this.unwindStack.Count - 1].ScopeDepth : 0;
+        if (frameDepth < 0) { frameDepth = 0; }
+        List<int> items = new List<int>();
+        for (int i = this.stmtOwnedTemps.Count - 1; i >= 0; i = i - 1) {
+            int t = this.stmtOwnedTemps[i];
+            if (t != callDst && t >= 0 && this.curFunc.Locals[t].NeedsArc && !items.Contains(t)) { items.Add(t); }
+        }
+        for (int s = this.savedStmtTemps.Count - 1; s >= 0; s = s - 1) {
+            if (this.savedStmtTempOwners[s] != this.curFunc) { continue; }
+            List<int> outer = this.savedStmtTemps[s];
+            for (int i = outer.Count - 1; i >= 0; i = i - 1) {
+                int t = outer[i];
+                if (t != callDst && t >= 0 && this.curFunc.Locals[t].NeedsArc && !items.Contains(t)) { items.Add(t); }
+            }
+        }
+        for (int d = this.scopes.Count - 1; d >= frameDepth; d = d - 1) {
+            CleanupScope sc = this.scopes[d];
+            for (int i = sc.ArcLocals.Count - 1; i >= 0; i = i - 1) {
+                int lid = sc.ArcLocals[i];
+                if (lid != callDst && lid >= 0 && this.curFunc.Locals[lid].NeedsArc && !items.Contains(lid)) { items.Add(lid); }
+            }
+            for (int i = sc.WeakLocals.Count - 1; i >= 0; i = i - 1) {
+                int wl = sc.WeakLocals[i];
+                if (wl >= 0 && wl != callDst) { items.Add(-(wl + 1)); }
+            }
+        }
+        // Keeps (a pending exception or pending return value carried through a finally)
+        // that an exception leaving this call's region discards: the same set a `throw`
+        // here releases (ReleasePendingExceptionKeeps with jumpDepth -1).
+        for (int i = this.pendingExceptionKeeps.Count - 1; i >= 0; i = i - 1) {
+            PendingExceptionKeep keep = this.pendingExceptionKeeps[i];
+            if (keep.Owner != this.curFunc || this.unwindStack.Count > keep.UnwindDepth) { continue; }
+            int kl = keep.Local;
+            if (kl >= 0 && kl != callDst && this.curFunc.Locals[kl].NeedsArc && !items.Contains(kl)) { items.Add(kl); }
+        }
+        if (items.Count == 0) { return 0; }
+        List<int[]> lists = this.curFunc.EhCleanups;
+        if (lists.Count > 0) {
+            int[] last = lists[lists.Count - 1];
+            bool same = last.Length == items.Count;
+            for (int i = 0; same && i < last.Length; i = i + 1) { same = last[i] == items[i]; }
+            if (same) { return lists.Count; }
+        }
+        int[] arr = new int[items.Count];
+        for (int i = 0; i < items.Count; i = i + 1) { arr[i] = items[i]; }
+        lists.Add(arr);
+        return lists.Count;
+    }
+
+    private void Terminate(MirTerm term) {
+        if (this.IsCurTerminated()) { return; }
+        this.curFunc.Blocks[this.curBlockId].SetTerm(term);
+    }
+
+    private void PushScope() {
+        this.scopes.Add(new CleanupScope());
+        this.scopeLockHandles.Add(-1);
+    }
+
+    private void PopScopeOnly() {
+        if (this.scopes.Count > 0) {
+            this.scopes.RemoveAt(this.scopes.Count - 1);
+        }
+        if (this.scopeLockHandles.Count > 0) {
+            this.scopeLockHandles.RemoveAt(this.scopeLockHandles.Count - 1);
+        }
+    }
+
+    private void RegisterArcLocal(int localId) {
+        if (this.scopes.Count == 0) { return; }
+        if (localId >= 0 && this.curFunc.Locals[localId].NeedsArc) {
+            this.scopes[this.scopes.Count - 1].ArcLocals.Add(localId);
+        }
+    }
+
+    private void EmitScopeCleanup(CleanupScope sc, int lockHandleLocal, int skipLocal, SourceSpan span) {
+        if (this.IsCurTerminated()) { return; }
+        // Calls made while running cleanup (Dispose, defer bodies, monitor exit) must not
+        // carry exceptional-exit lists: those would release what is being torn down here.
+        this.ehCleanupSuppress = this.ehCleanupSuppress + 1;
+        this.EmitScopeCleanupBody(sc, lockHandleLocal, skipLocal, span);
+        this.ehCleanupSuppress = this.ehCleanupSuppress - 1;
+    }
+
+    private void EmitScopeCleanupBody(CleanupScope sc, int lockHandleLocal, int skipLocal, SourceSpan span) {
+
+        // 0. Release active `lock (obj)` monitor BEFORE releasing the lock object's ARC reference.
+        if (lockHandleLocal >= 0) {
+            this.EmitMonitorCall(false, lockHandleLocal, span);
+        }
+
+        // 1. Run `defer` statements in LIFO order.
+        for (int i = sc.DeferStmts.Count - 1; i >= 0; i = i - 1) {
+            int deferBody = sc.DeferStmts[i];
+            if (deferBody >= 0) {
+                this.LowerStmt(deferBody);
+            }
+        }
+
+        // 2. Call Dispose() on `using` resources in LIFO order if type defines Dispose().
+        for (int i = sc.UsingDisposeTargets.Count - 1; i >= 0; i = i - 1) {
+            int resLocal = sc.UsingDisposeTargets[i];
+            this.TryEmitDisposeCall(resLocal, span);
+        }
+
+        // 3. Emit ARC Release for owned locals in LIFO order.
+        for (int i = sc.ArcLocals.Count - 1; i >= 0; i = i - 1) {
+            int lid = sc.ArcLocals[i];
+            if (lid == skipLocal) { continue; }
+            MirLocal loc = this.curFunc.Locals[lid];
+            if (loc.NeedsArc) {
+                this.Emit(MirInst.MakeArcOp(MirOp.Release, lid, loc.TypeId, span));
+                if (sc.NullAfterRelease) {
+                    this.Emit(MirInst.MakeConstNull(lid, loc.TypeId, span));
+                }
+            }
+        }
+        this.EmitWeakScopeCleanup(sc, skipLocal, span);
+    }
+
+    private void EmitCleanupToDepth(int targetDepth, int skipLocal, SourceSpan span) {
+        for (int d = this.scopes.Count - 1; d >= targetDepth; d = d - 1) {
+            int lockHandle = d < this.scopeLockHandles.Count ? this.scopeLockHandles[d] : -1;
+            this.EmitScopeCleanup(this.scopes[d], lockHandle, skipLocal, span);
+        }
+    }
+
+    // Releases the scopes that an exception leaving a catch clause body owns: the
+    // body block itself and the catch clause scope the caught exception is registered
+    // in. `LowerThrowStmt` cannot cover them because its target depth is the innermost
+    // unwind frame's scope depth, and any frame nested inside the catch body (a nested
+    // try, for instance) shadows the catch scopes from it. Only the region the
+    // exception really leaves is released, so a finally that still uses those locals
+    // keeps seeing them (this runs after the finally of this region completed).
+    private void EmitCatchExitCleanup(int skipLocal, SourceSpan span) {
+        if (this.curCatchEntryDepth < 0) { return; }
+        // A nested function has its own scope stack: never apply an outer function's
+        // recorded depth to it.
+        if (this.curCatchEntryFunc != this.curFunc) { return; }
+        // Only the propagation that really leaves the catch clause body releases what
+        // that body owns. While a frame opened inside the body (a nested try, say) still
+        // sits between this point and the clause, the exception has not left it yet: an
+        // outer propagation path does the release, and doing it here as well would run
+        // the same release twice on one path (an over-release, not just a leak).
+        int outerDepth = this.unwindStack.Count > 0 ? this.unwindStack[this.unwindStack.Count - 1].ScopeDepth : -1;
+        if (outerDepth > this.curCatchEntryDepth) { return; }
+        int depth = this.curCatchEntryDepth;
+        if (depth > this.scopes.Count) { depth = this.scopes.Count; }
+        if (depth >= this.scopes.Count) { return; }
+        this.EmitCleanupToDepth(depth, skipLocal, span);
+    }
+
+    // The exception re-raised after a finally leaves every scope down to the enclosing unwind
+    // frame (or the whole function), like a `throw` statement there: release them all. This
+    // covers what EmitCatchExitCleanup releases (the enclosing catch scopes are a suffix of
+    // that range) plus the plain locals declared before the try, which used to leak.
+    private void EmitRethrowCleanup(int exLocal, SourceSpan span) {
+        int outerDepth = this.unwindStack.Count > 0 ? this.unwindStack[this.unwindStack.Count - 1].ScopeDepth : 0;
+        if (outerDepth < 0) { outerDepth = 0; }
+        this.EmitCleanupToDepth(outerDepth, exLocal, span);
+    }
+
+    private void PopScopeWithCleanup(SourceSpan span) {
+        if (this.scopes.Count == 0) { return; }
+        CleanupScope top = this.scopes[this.scopes.Count - 1];
+        this.scopes.RemoveAt(this.scopes.Count - 1);
+        int lockHandle = -1;
+        if (this.scopeLockHandles.Count > 0) {
+            lockHandle = this.scopeLockHandles[this.scopeLockHandles.Count - 1];
+            this.scopeLockHandles.RemoveAt(this.scopeLockHandles.Count - 1);
+        }
+        this.EmitScopeCleanup(top, lockHandle, -1, span);
+    }
+
+    private void TrackOwnedTemp(int tempLocal) {
+        if (tempLocal >= 0 && this.curFunc.Locals[tempLocal].NeedsArc) {
+            this.stmtOwnedTemps.Add(tempLocal);
+        }
+    }
+
+    // ARC class arguments are passed +0 (borrowed), so the caller must keep
+    // them alive for the whole call.  A plain local already does; a value just
+    // read out of a field (static, instance, or a chain like `h.Next`) does
+    // not -- the callee can overwrite that field and free the object it is
+    // still using (`F(g)` where F sets `g = null` then reads its parameter).
+    // Pin such reads for the statement, mirroring the receiver pin in
+    // LowerCall.  Array/indexer/property reads already yield owned temps.
+    private int PinBorrowedFieldArg(int argNodeId, int argLoc, SourceSpan span) {
+        if (argLoc < 0 || argLoc >= this.curFunc.Locals.Count || argNodeId < 0) { return argLoc; }
+        int ty = this.curFunc.Locals[argLoc].TypeId;
+        if (!this.NeedsArcType(ty) || this.IsDropStructType(ty)) { return argLoc; }
+        AstNode an = this.Arena.GetNode(argNodeId);
+        if (an.Kind != AstKind.MemberAccess && an.Kind != AstKind.Ident) { return argLoc; }
+        int aSym = this.Sema.GetNodeSymbol(argNodeId);
+        if (aSym <= 0 || this.Sema.Symbols.GetSymbol(aSym).Kind != SymbolKind.Field) { return argLoc; }
+        for (int i = 0; i < this.stmtOwnedTemps.Count; i = i + 1) {
+            if (this.stmtOwnedTemps[i] == argLoc) { return argLoc; }
+        }
+        int pinLoc = this.AllocTemp(ty, span);
+        this.Emit(MirInst.MakeCopy(pinLoc, ty, argLoc, span));
+        this.Emit(MirInst.MakeArcOp(MirOp.Retain, pinLoc, ty, span));
+        this.TrackOwnedTemp(pinLoc);
+        return pinLoc;
+    }
+
+    private bool TryTakeOwnedTemp(int tempLocal) {
+        if (tempLocal < 0) { return false; }
+        for (int i = this.stmtOwnedTemps.Count - 1; i >= 0; i = i - 1) {
+            if (this.stmtOwnedTemps[i] == tempLocal) {
+                this.stmtOwnedTemps.RemoveAt(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void FlushStmtTemps(SourceSpan span) {
+        if (this.stmtOwnedTemps.Count == 0) { return; }
+        if (!this.IsCurTerminated()) {
+            for (int i = this.stmtOwnedTemps.Count - 1; i >= 0; i = i - 1) {
+                int lid = this.stmtOwnedTemps[i];
+                MirLocal loc = this.curFunc.Locals[lid];
+                if (loc.NeedsArc) {
+                    this.Emit(MirInst.MakeArcOp(MirOp.Release, lid, loc.TypeId, span));
+                }
+            }
+        }
+        this.stmtOwnedTemps.Clear();
+    }
+
+    // A branch-local temp list hides the enclosing statement's temps from FlushStmtTemps, but
+    // they stay live there: a call that throws inside the branch must still release them, so
+    // ComputeCallEhCleanup also walks the saved lists of the current function.
+    private List<int> SaveStmtTemps() {
+        List<int> saved = this.stmtOwnedTemps;
+        this.savedStmtTemps.Add(saved);
+        this.savedStmtTempOwners.Add(this.curFunc);
+        this.stmtOwnedTemps = new List<int>();
+        return saved;
+    }
+
+    private void RestoreStmtTemps(List<int> saved, SourceSpan span) {
+        this.FlushStmtTemps(span);
+        this.PopSavedStmtTemps(saved);
+    }
+
+    private void PopSavedStmtTemps(List<int> saved) {
+        // Drop the entry and anything saved above it (a terminated path may never restore its
+        // inner lists); an entry restored earlier on another path is simply absent.
+        for (int i = this.savedStmtTemps.Count - 1; i >= 0; i = i - 1) {
+            if (this.savedStmtTemps[i] != saved) { continue; }
+            while (this.savedStmtTemps.Count > i) {
+                this.savedStmtTemps.RemoveAt(this.savedStmtTemps.Count - 1);
+                this.savedStmtTempOwners.RemoveAt(this.savedStmtTempOwners.Count - 1);
+            }
+            break;
+        }
+        this.stmtOwnedTemps = saved;
+    }
+
+    private void TryEmitDisposeCall(int resLocal, SourceSpan span) {
+        if (resLocal < 0 || this.symDispose <= 0) { return; }
+        int tid = this.curFunc.Locals[resLocal].TypeId;
+        SemaType ti = this.Sema.Types.GetType(tid);
+        if (ti.SymId <= 0) { return; }
+        int disposeSym = this.FindDisposeSym(ti.SymId, 0);
+        if (disposeSym <= 0) { return; }
+        List<int> args = new List<int>();
+        args.Add(resLocal);
+        // The resource may be typed as an interface (`using (IDbConnection c = …)`, Dispose
+        // inherited from IDisposable) or a base class with a virtual Dispose: dispatch dynamically.
+        Symbol ds = this.Sema.Symbols.GetSymbol(disposeSym);
+        bool ownerIsIface = ds.ParentSymId > 0 && this.Sema.Symbols.GetSymbol(ds.ParentSymId).Kind == SymbolKind.Interface;
+        bool polyFlags = (ds.Flags & (AstFlags.Virtual() | AstFlags.Override() | AstFlags.Abstract())) != 0;
+        if (!this.Sema.Types.IsReferenceType(tid)) {
+            this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, disposeSym, args, false, false, -1, span);
+            return;
+        }
+        // A null resource skips Dispose for direct calls as well as virtual calls.
+        int isNonNull = this.EmitIsNonNullCheck(resLocal, tid, span);
+        int callBB = this.curFunc.AddBlock();
+        int doneBB = this.curFunc.AddBlock();
+        this.Terminate(MirTerm.MakeBranch(isNonNull, callBB, doneBB, span));
+        this.SwitchToBlock(callBB);
+        bool dynamicCall = polyFlags || ownerIsIface;
+        this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, disposeSym, args, dynamicCall, ownerIsIface, dynamicCall ? ds.SlotIndex : -1, span);
+        this.Terminate(MirTerm.MakeGoto(doneBB, span));
+        this.SwitchToBlock(doneBB);
+    }
+
+    // Parameterless Dispose() on the type, its base classes, then (for interfaces) its base interfaces.
+    private int FindDisposeSym(int typeSymId, int depth) {
+        if (typeSymId <= 0 || depth > 32) { return 0; }
+        int found = this.Sema.Symbols.ResolveOverload(typeSymId, this.symDispose, new List<int>(), this.Sema.Types);
+        if (found > 0) { return found; }
+        Symbol ts = this.Sema.Symbols.GetSymbol(typeSymId);
+        if (ts.BaseSymId > 0 && ts.BaseSymId != typeSymId) {
+            found = this.FindDisposeSym(ts.BaseSymId, depth + 1);
+            if (found > 0) { return found; }
+        }
+        if (ts.Kind == SymbolKind.Interface) {
+            int ic = this.Sema.Symbols.GetInterfaceCount(typeSymId);
+            for (int i = 0; i < ic; i = i + 1) {
+                int baseIfaceType = this.Sema.Symbols.GetInterface(typeSymId, i);
+                int baseIfaceSym = baseIfaceType > 0 ? this.Sema.Types.GetType(baseIfaceType).SymId : 0;
+                found = this.FindDisposeSym(baseIfaceSym, depth + 1);
+                if (found > 0) { return found; }
+            }
+        }
+        return 0;
+    }
+
+    private bool NeedsArcType(int typeId) {
+        if (this.CurFuncIsNoRuntime()) { return false; }
+        return MirLowerHelper.NeedsArcType(this.Sema, typeId);
+    }
+
+    private int AllocTemp(int typeId, SourceSpan span) {
+        if (typeId <= 0) { typeId = this.Sema.Types.TypeI32; }
+        return this.curFunc.AddTemp(typeId, this.NeedsArcType(typeId), span);
+    }
+
+    private int PrepareReturnValue(int valLocal, int retTypeId, SourceSpan span) {
+        valLocal = this.BoxIfNeeded(valLocal, retTypeId, span);
+        int retTmp = this.AllocTemp(retTypeId, span);
+        this.Emit(MirInst.MakeCopy(retTmp, retTypeId, valLocal, span));
+        if (this.NeedsArcType(retTypeId)) {
+            this.Emit(MirInst.MakeArcOp(MirOp.Retain, retTmp, retTypeId, span));
+        }
+        return retTmp;
+    }
+}

@@ -1,0 +1,249 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Game.Procgen;
+
+// 房间-走廊关卡生成器：随机撒不重叠房间 -> Prim 最小生成树连通 -> 可选额外回路 -> 邻接补墙。
+// 撒点与 MST 遍历顺序固定，同 seed 确定性生成同一张图。
+public class RoomCorridorGenerator {
+    // 瓦片 id。
+    public int floorTile;
+    public int wallTile;
+    public int emptyTile;
+    // 额外回路数量（-1 = 自动：房间数 / 4；只补地板不拆地板，不破坏连通性）。
+    public int extraLoopCount;
+
+    // 矩形（房间）。
+    public class Rect {
+        public int x;
+        public int y;
+        public int w;
+        public int h;
+
+        public Rect(int x, int y, int w, int h) {
+            this.x = x;
+            this.y = y;
+            this.w = w;
+            this.h = h;
+        }
+
+        // 右边界（含）。
+        public int Right() { return this.x + this.w - 1; }
+
+        // 下边界（含）。
+        public int Bottom() { return this.y + this.h - 1; }
+
+        // 中心。
+        public int CenterX() { return this.x + this.w / 2; }
+
+        // 中心。
+        public int CenterY() { return this.y + this.h / 2; }
+
+        // 面积。
+        public int Area() { return this.w * this.h; }
+
+        // 是否与 other 相交（含闭区间右/下边界，纯外接边不算）。
+        public bool Intersects(Rect other) {
+            return this.x <= other.Right() && other.x <= this.Right()
+                && this.y <= other.Bottom() && other.y <= this.Bottom();
+        }
+    }
+
+    public RoomCorridorGenerator(int floorTile, int wallTile, int emptyTile) {
+        this.floorTile = floorTile;
+        this.wallTile = wallTile;
+        this.emptyTile = emptyTile;
+        this.extraLoopCount = -1;
+    }
+
+    // 生成。
+    //
+    // roomCount 个房间，最小尺寸 minSize；maxAttempts 次撒点尝试。
+    // 返回的数组是 width*height，行优先；未开挖处是 emptyTile。
+    public int[] Generate(int width, int height, int roomCount, int minSize, int maxAttempts, long seed) {
+        if (width <= 0 || height <= 0) { return new int[0]; }
+        long area = (long)width * (long)height;
+        if (area <= 0L || area > 268435455L) { return new int[0]; }
+        int[] grid = new int[(int)area];
+        for (int i = 0; i < grid.Length; i = i + 1) { grid[i] = this.emptyTile; }
+
+        Rng rng = new Rng(seed);
+        List<Rect> rooms = new List<Rect>();
+        // MST 选中的边（成对存放：i, j）。用来避免额外回路与树边重复。
+        List<int> treeEdges = new List<int>();
+        int attempts = 0;
+        int maxTries = maxAttempts > 0 ? maxAttempts : 200;
+
+        while (rooms.Count < roomCount && attempts < maxTries) {
+            attempts = attempts + 1;
+            int w = rng.RangeInt(minSize, minSize + 6);
+            int h = rng.RangeInt(minSize, minSize + 6);
+            if (w > width) { w = width; }
+            if (h > height) { h = height; }
+            int x = rng.RangeInt(0, width - w);
+            int y = rng.RangeInt(0, height - h);
+            int right = x + w - 1;
+            int bottom = y + h - 1;
+            bool overlaps = false;
+            for (int i = 0; i < rooms.Count; i = i + 1) {
+                Rect o = rooms[i];
+                if (x <= o.Right() && o.x <= right && y <= o.Bottom() && o.y <= bottom) {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if (overlaps) { continue; }
+            Rect r = new Rect(x, y, w, h);
+            rooms.Add(r);
+            this.CarveRoom(grid, width, height, r);
+        }
+
+        if (rooms.Count > 1) {
+            this.ConnectMst(grid, width, height, rooms, rng, treeEdges);
+        }
+        this.AddLoops(grid, width, height, rooms, rng, treeEdges);
+        this.WallAround(grid, width, height);
+        return grid;
+    }
+
+    // 挖一个房间（内部铺地板）。
+    private void CarveRoom(int[] grid, int width, int height, Rect r) {
+        for (int y = r.y; y <= r.Bottom(); y = y + 1) {
+            for (int x = r.x; x <= r.Right(); x = x + 1) {
+                if (x < 0 || y < 0 || x >= width || y >= height) { continue; }
+                grid[y * width + x] = this.floorTile;
+            }
+        }
+    }
+
+    // O(R^2) Prim 最小生成树连通所有房间，并把树边成对记入 treeEdges 供 AddLoops 避重。
+    private void ConnectMst(int[] grid, int width, int height, List<Rect> rooms, Rng rng, List<int> treeEdges) {
+        int n = rooms.Count;
+        bool[] inTree = new bool[n];
+        long[] bestDist = new long[n];
+        int[] bestFrom = new int[n];
+        inTree[0] = true;
+        int r0x = rooms[0].CenterX();
+        int r0y = rooms[0].CenterY();
+        for (int i = 1; i < n; i = i + 1) {
+            long dx = r0x - rooms[i].CenterX();
+            long dy = r0y - rooms[i].CenterY();
+            bestDist[i] = dx * dx + dy * dy;
+            bestFrom[i] = 0;
+        }
+
+        for (int step = 1; step < n; step = step + 1) {
+            int bestB = -1;
+            long minDist = 0L;
+            for (int j = 0; j < n; j = j + 1) {
+                if (inTree[j]) { continue; }
+                if (bestB < 0 || bestDist[j] < minDist) {
+                    bestB = j;
+                    minDist = bestDist[j];
+                }
+            }
+            if (bestB < 0) { break; }
+            int bestA = bestFrom[bestB];
+            this.CarveCorridor(grid, width, height, rooms[bestA], rooms[bestB]);
+            treeEdges.Add(bestA);
+            treeEdges.Add(bestB);
+            inTree[bestB] = true;
+            int nbx = rooms[bestB].CenterX();
+            int nby = rooms[bestB].CenterY();
+            for (int j = 0; j < n; j = j + 1) {
+                if (inTree[j]) { continue; }
+                long dx = nbx - rooms[j].CenterX();
+                long dy = nby - rooms[j].CenterY();
+                long d = dx * dx + dy * dy;
+                if (d < bestDist[j]) {
+                    bestDist[j] = d;
+                    bestFrom[j] = bestB;
+                }
+            }
+        }
+    }
+
+    // 额外回路：随机连非树边只增地板（房间不足或挑不到不报错）。
+    private void AddLoops(int[] grid, int width, int height, List<Rect> rooms, Rng rng, List<int> treeEdges) {
+        int want = this.extraLoopCount;
+        if (want < 0) {
+            // 自动：房间数 / 4（至少要有 3 个房间才可能有回路）。
+            want = rooms.Count / 4;
+        }
+        if (want <= 0 || rooms.Count < 3) { return; }
+
+        List<int> added = new List<int>();
+        int tries = 0;
+        int maxTries = want * 20;
+        while (added.Count / 2 < want && tries < maxTries) {
+            tries = tries + 1;
+            int i = rng.RangeInt(0, rooms.Count - 1);
+            int j = rng.RangeInt(0, rooms.Count - 1);
+            if (i == j) { continue; }
+            if (i > j) { int t = i; i = j; j = t; }
+            if (this.IsEdge(treeEdges, i, j)) { continue; }
+            if (this.IsEdge(added, i, j)) { continue; }
+            this.CarveCorridor(grid, width, height, rooms[i], rooms[j]);
+            added.Add(i);
+            added.Add(j);
+        }
+    }
+
+    // 边表里是否已有 (i, j) 这条边（无向）。
+    private bool IsEdge(List<int> edges, int i, int j) {
+        for (int k = 0; k + 1 < edges.Count; k = k + 2) {
+            int a = edges[k];
+            int b = edges[k + 1];
+            if ((a == i && b == j) || (a == j && b == i)) { return true; }
+        }
+        return false;
+    }
+
+    // L 形走廊：先横后竖（方向固定，保证可复现）。
+    private void CarveCorridor(int[] grid, int width, int height, Rect a, Rect b) {
+        int x1 = a.CenterX();
+        int y1 = a.CenterY();
+        int x2 = b.CenterX();
+        int y2 = b.CenterY();
+        int xLo = x1 < x2 ? x1 : x2;
+        int xHi = x1 < x2 ? x2 : x1;
+        for (int x = xLo; x <= xHi; x = x + 1) {
+            if (x >= 0 && y1 >= 0 && x < width && y1 < height) {
+                grid[y1 * width + x] = this.floorTile;
+            }
+        }
+        int yLo = y1 < y2 ? y1 : y2;
+        int yHi = y1 < y2 ? y2 : y1;
+        for (int y = yLo; y <= yHi; y = y + 1) {
+            if (x2 >= 0 && y >= 0 && x2 < width && y < height) {
+                grid[y * width + x2] = this.floorTile;
+            }
+        }
+    }
+
+    // 仅在地板四邻空格补墙，不做整圈外扩。
+    private void WallAround(int[] grid, int width, int height) {
+        // 当 wallTile != floorTile 时，写入 wallTile 不会把格子变成 floorTile，可直接原地补墙零拷贝
+        int[] src = grid;
+        if (this.wallTile == this.floorTile) {
+            src = new int[grid.Length];
+            for (int i = 0; i < grid.Length; i = i + 1) { src[i] = grid[i]; }
+        }
+        for (int y = 0; y < height; y = y + 1) {
+            int rowBase = y * width;
+            for (int x = 0; x < width; x = x + 1) {
+                int idx = rowBase + x;
+                if (src[idx] != this.floorTile) { continue; }
+                for (int d = 0; d < 4; d = d + 1) {
+                    int nx = x + WfcDirs.Dx(d);
+                    int ny = y + WfcDirs.Dy(d);
+                    if (nx < 0 || ny < 0 || nx >= width || ny >= height) { continue; }
+                    int nidx = ny * width + nx;
+                    if (src[nidx] == this.emptyTile) {
+                        grid[nidx] = this.wallTile;
+                    }
+                }
+            }
+        }
+    }
+}

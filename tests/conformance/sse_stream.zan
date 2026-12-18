@@ -1,0 +1,98 @@
+using System;
+using Zan.Net;
+using Zan.Net.Sockets;
+using Zan.Net.Sse;
+using System.Threading;
+
+// SSE 端到端回归（loopback）：Worker("sse") + SseClient。
+// SseServer 类已退役——订阅者握手与分发的唯一实现是 Worker.HandleSse
+// （走 onSseSubscriber 回调）。本回归钉住的行为不变：
+// 1. event-stream 握手头正确、SseClient 能解析事件流；
+// 2. 具名事件 / 多行 data（\n 拆成多个 data: 行）/ 匿名事件 / Ping 注释行；
+// 3. 流关闭后 NextAsync 返回 null。
+class Program {
+    static Worker srv;
+    static List<SseConnection> subs;
+    // 订阅者回调在服务端的 IO 线程上跑，客户端那条线在协程里跑——两行
+    // stdout 谁先落地是**不确定的**。原来直接各打各的，golden 里又写死了
+    // "subscriber on" 在 "client connected" 之前，于是这条用例大约三次里
+    // 挂一次。
+    //
+    // 改法不是"调一调顺序碰运气"，而是**建立真实的先后关系**：订阅者
+    // 回调跑起来才 signal 这扇门，客户端等门开了再打 "client connected"。
+    // 这样那两行之间的顺序是**协议保证的**（握手完成必然早于连接回报），
+    // 不是碰运气。
+    static Gate subscribed;
+
+    static async void OnSubscriber(SseConnection c) {
+        if (c.Path() == "/invalid-string") { await Task.Yield(); throw "private subscription"; }
+        if (c.Path() == "/invalid") {
+            await Task.Yield();
+            throw new FormatException("bad subscription");
+        }
+        Console.WriteLine("subscriber on " + c.Path());
+        subs.Add(c);
+        subscribed.Signal();
+        await c.SendAsync("tick", "hello");
+        await c.PingAsync();
+        await c.SendAsync("multi", "line1\nline2");
+        await c.SendDataAsync("plain payload");
+        c.Close();
+    }
+
+    static async int Run() {
+        Socket.Initialize();
+        subs = new List<SseConnection>();
+        subscribed = new Gate();
+        srv = new Worker("sse", "127.0.0.1", 9510);
+        // sse 编解码按需编译，且回调移到分片静态字段
+        // （Worker.zan 的回调表注明 shard static）——装分片、挂静态。
+        WorkerSse.Install();
+        WorkerSse.onSseSubscriber = Program.OnSubscriber;
+        nint listenSock = srv.BindSocket(false);
+        if (listenSock < 0) { Console.WriteLine("accept failed"); return 0; }
+        List<nint> socks = new List<nint>();
+        socks.Add(listenSock);
+        Task.Spawn(Worker.RunAllLoopsOnSockets(socks));
+
+        for (int attempt = 0; attempt < 2; attempt = attempt + 1) {
+            SseClient failed = await SseClient.ConnectAsync("127.0.0.1", 9510, attempt == 0 ? "/invalid" : "/invalid-string");
+            SseEvent unexpected = await failed.NextAsync();
+            failed.Close();
+            long deadline = Stopwatch.GetMilliseconds() + 3000;
+            while (srv.GetConnectionCount() > 0 && Stopwatch.GetMilliseconds() < deadline) { await Task.Delay(2); }
+            if (unexpected != null || srv.GetConnectionCount() != 0 || srv.CallbackFailureCount() != attempt + 1) {
+                throw new Exception("subscriber failure was not isolated");
+            }
+        }
+        SseClient c = await SseClient.ConnectAsync("127.0.0.1", 9510, "/events");
+        // 等订阅者回调真的跑起来，再打 "client connected"——这样那两行的
+        // 先后是**协议保证**的（握手完成必然早于连接回报），不是两个线程
+        // 抢 stdout 的运气。
+        await subscribed.Wait(5000);
+        Console.WriteLine("client connected: " + Convert.ToString(c.IsConnected()));
+        int n = 0;
+        while (true) {
+            SseEvent e = await c.NextAsync();
+            if (e == null) { break; }
+            Console.WriteLine("event " + e.Name() + ": " + e.Data());
+            n = n + 1;
+        }
+        Console.WriteLine("total " + Convert.ToString(n));
+        c.Close();
+        srv.Stop();
+        // 关监听 fd 让停摆的 accept 以 -1 复位（Worker.Stop 只翻标志），
+        // RunAllLoopsOnSockets 帧完成释放 socks/Worker 对象链，退出时的
+        // 泄漏探测才不会把它们记为仍可达。
+        Socket.Close(listenSock);
+        // 拆静态分片与总线：sseEntry/onSseSubscriber/sharedBus/
+        // busConsumer 是泄漏探测里的保持根。
+        WorkerSse.Uninstall();
+        for (int i = 0; i < 20; i = i + 1) { await Task.Delay(10); }
+        return 0;
+    }
+
+    static void Main() {
+        int r = await Run();
+    }
+}

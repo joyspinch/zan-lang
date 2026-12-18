@@ -1,0 +1,92 @@
+using System;
+using Zan.Gui.Engine.Core;
+
+namespace Zan.Gui.Graphics.Gl;
+
+// Desktop GL timestamps measure the interval between two commands on the GPU timeline.
+// They include submission gaps, exclude swap, and do not occupy an active query target.
+internal sealed class GuiGlFrameTimer {
+    private const uint Timestamp = 0x8E28U;
+    private const uint CounterBits = 0x8864U;
+    private const uint Available = 0x8867U;
+    private const uint Result = 0x8866U;
+    private const int Slots = 4;
+    private nint counter;
+    private nint deleteQueries;
+    private nint getReady;
+    private nint getTime;
+    private uint[] queries = new uint[Slots * 2];
+    private GuiGpuSamples[] sinks = new GuiGpuSamples[Slots];
+    private int head;
+    private int pending;
+    private GuiGpuSamples active;
+    private bool enabled;
+
+    public GuiGlFrameTimer() {
+        if (GuiGlBindings.IsGles || GuiGlBindings.MajorVersion < 3 ||
+            (GuiGlBindings.MajorVersion == 3 && GuiGlBindings.MinorVersion < 3)) { return; }
+        nint gen = GuiGlBindings.GetProcAddress("glGenQueries");
+        nint info = GuiGlBindings.GetProcAddress("glGetQueryiv");
+        this.counter = GuiGlBindings.GetProcAddress("glQueryCounter");
+        this.deleteQueries = GuiGlBindings.GetProcAddress("glDeleteQueries");
+        this.getReady = GuiGlBindings.GetProcAddress("glGetQueryObjectiv");
+        this.getTime = GuiGlBindings.GetProcAddress("glGetQueryObjectui64v");
+        if (gen == 0 || info == 0 || this.counter == 0 || this.deleteQueries == 0 ||
+            this.getReady == 0 || this.getTime == 0) { return; }
+        int bits = 0;
+        NativeMemory.InvokeVoid(info, Timestamp, CounterBits, ref bits);
+        if (bits <= 0) { return; }
+        NativeMemory.InvokeVoid(gen, Slots * 2, (nint)this.queries);
+        this.enabled = this.queries[0] != 0U;
+    }
+
+    private bool Ready(uint id) {
+        int ready = 0;
+        NativeMemory.InvokeVoid(this.getReady, id, Available, ref ready);
+        return ready != 0;
+    }
+
+    private void Collect() {
+        while (this.pending > 0) {
+            uint first = this.queries[this.head * 2];
+            uint last = this.queries[this.head * 2 + 1];
+            if (!this.Ready(last) || !this.Ready(first)) { return; }
+            ulong a = 0UL; ulong b = 0UL;
+            NativeMemory.InvokeVoid(this.getTime, first, Result, ref a);
+            NativeMemory.InvokeVoid(this.getTime, last, Result, ref b);
+            if (b >= a) { this.sinks[this.head].Record((long)((b - a) / 1000UL)); }
+            this.sinks[this.head] = null;
+            this.head = (this.head + 1) % Slots;
+            this.pending = this.pending - 1;
+        }
+    }
+
+    public void Begin(GuiGpuSamples sink) {
+        if (!this.enabled) { return; }
+        // An aborted or nested frame can abandon a start timestamp. Never pair it with
+        // a different window's end. Skip sampling entirely when the GPU is behind.
+        this.active = null;
+        this.Collect();
+        if (this.pending == Slots) { return; }
+        int slot = (this.head + this.pending) % Slots;
+        NativeMemory.InvokeVoid(this.counter, this.queries[slot * 2], Timestamp);
+        this.active = sink;
+    }
+
+    public void End(GuiGpuSamples sink, GuiGlBatcher batcher) {
+        if (this.active != sink) { return; }
+        if (batcher != null) { batcher.Flush(); }
+        int slot = (this.head + this.pending) % Slots;
+        NativeMemory.InvokeVoid(this.counter, this.queries[slot * 2 + 1], Timestamp);
+        this.sinks[slot] = sink;
+        this.pending = this.pending + 1;
+        this.active = null;
+    }
+
+    public void Dispose() {
+        if (this.enabled) {
+            NativeMemory.InvokeVoid(this.deleteQueries, Slots * 2, (nint)this.queries);
+            this.enabled = false;
+        }
+    }
+}

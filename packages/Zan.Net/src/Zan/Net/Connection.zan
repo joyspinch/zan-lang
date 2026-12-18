@@ -1,0 +1,126 @@
+using System;
+using System.Collections.Generic;
+using Zan.Net.Sockets;
+
+namespace Zan.Net;
+
+public class Connection : IDisposable {
+    private int id;
+    private nint sock;
+    private string protocol;
+    private string userData;
+    private bool closed;
+    private bool nonBlocking;
+
+    public Connection(int id, nint sock, string protocol) {
+        this.id = id;
+        this.sock = sock;
+        this.protocol = protocol;
+        this.userData = "";
+        this.closed = false;
+        this.nonBlocking = false;
+    }
+
+    public Connection(int id, int sock, string protocol) {
+        this.id = id;
+        this.sock = (nint)sock;
+        this.protocol = protocol;
+        this.userData = "";
+        this.closed = false;
+        this.nonBlocking = false;
+    }
+
+    public void SetData(string data) {
+        this.userData = data;
+    }
+
+    // 取该连接的自定义应用数据（SetData 设置的值）。
+    public string GetData() {
+        return this.userData;
+    }
+
+    // 连接 id（进程内自增，唯一）。
+    public int GetId() {
+        return this.id;
+    }
+
+    // 底层 socket 句柄。
+    public nint GetSocket() {
+        return this.sock;
+    }
+
+    // 连接所属协议名（如 "http"、"websocket"、"tcp"）。
+    public string GetProtocol() {
+        return this.protocol;
+    }
+
+    // 直接非阻塞同步写入快路径，消除每次 Send 的 Task.Spawn 协程帧分配；
+    // 仅在内核发送缓冲满（EAGAIN/WSAEWOULDBLOCK，ReactorSendPtr 返回 -1）时
+    // 才异步派生协程刷出剩余字节。
+    public void Send(string data) {
+        if (this.closed || this.sock < 0 || data == null) { return; }
+        int len = data.Length;
+        if (len <= 0) {
+            Worker.BumpSent();
+            return;
+        }
+        if (!this.nonBlocking) {
+            Socket.SetNonBlocking(this.sock);
+            this.nonBlocking = true;
+        }
+        int totalSent = 0;
+        while (totalSent < len) {
+            int sent = (int)Socket.ReactorSendPtr(this.sock, (nint)data + (nint)totalSent, (long)(len - totalSent), 0);
+            if (sent > 0) {
+                totalSent = totalSent + sent;
+            } else if (sent == -1) {
+                Task.Spawn(Connection.SendRemainderAsync(this.sock, data, totalSent, len));
+                break;
+            } else {
+                break;
+            }
+        }
+        Worker.BumpSent();
+    }
+
+    private static async void SendRemainderAsync(nint sock, string data, int offset, int len) {
+        int totalSent = offset;
+        while (totalSent < len) {
+            await Socket.WriteReady(sock);
+            while (totalSent < len) {
+                int sent = (int)Socket.ReactorSendPtr(sock, (nint)data + (nint)totalSent, (long)(len - totalSent), 0);
+                if (sent > 0) {
+                    totalSent = totalSent + sent;
+                } else if (sent == -1) {
+                    break;
+                } else {
+                    return;
+                }
+            }
+        }
+    }
+
+    public async int SendAsync(string data) {
+        if (this.closed || this.sock < 0 || data == null) { return 0; }
+        if (!this.nonBlocking) {
+            Socket.SetNonBlocking(this.sock);
+            this.nonBlocking = true;
+        }
+        int n = await Socket.SendStringAsync(this.sock, data);
+        Worker.BumpSent();
+        return n;
+    }
+
+    public void Close() {
+        this.closed = true;
+    }
+
+    public void Dispose() {
+        this.Close();
+    }
+
+    // 连接是否已被标记关闭（实际关闭由 worker 循环执行）。
+    public bool IsClosed() {
+        return this.closed;
+    }
+}

@@ -1,0 +1,1152 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Mir;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Driver;
+
+/// Runtime dependencies of the final MIR, independent of the LLVM module and link target.
+public class RuntimeNeeds {
+    public bool Io;
+    public bool Sync;
+    public bool File;
+    public bool Decimal;
+    public bool Embed;
+    public bool Inflate;
+    public bool Co;
+    public bool Async;
+}
+
+/// <summary>
+/// Resolves verified prebuilt or on-demand pure-Zan micro-runtime objects/archives
+/// (zanc2_zanrt_core, libzantimer, libzancrash, and subsystem objects) plus minimal
+/// cross-target OS CRT/sysroot stub directories under toolchain/.
+/// </summary>
+public class RuntimeLocator {
+    /// <summary>Returns canonical driver RID directory name (e.g. win-x64, linux-x64, macos-arm64).</summary>
+    public static string TargetRid(TargetSpec target) {
+        TargetSpec t = target != null ? target : TargetSpec.Host();
+        string arch = t.Arch == TargetArch.Arm64 ? "arm64" : "x64";
+        if (t.IsWasm) { return "wasm32"; }
+        if (t.Os == TargetOs.Windows) { return "win-" + arch; }
+        if (t.Os == TargetOs.MacOS) { return "macos-" + arch; }
+        if (t.Os == TargetOs.IOS) { return "ios-arm64"; }
+        if (t.Os == TargetOs.Android) { return "android-" + arch; }
+        if (t.Os == TargetOs.Ohos) { return "ohos-" + arch; }
+        return "linux-" + arch;
+    }
+
+    /// <summary>Returns toolchain/&lt;subdir&gt; layout for cross-target runtime fallback.</summary>
+    public static string ToolchainSubdir(TargetSpec target) {
+        TargetSpec t = target != null ? target : TargetSpec.Host();
+        if (t.IsWasm) { return "wasm32"; }
+        if (t.Os == TargetOs.Windows) {
+            return t.Arch == TargetArch.Arm64 ? "win-arm64" : "win-x64";
+        }
+        if (t.Os == TargetOs.Linux) {
+            if (t.Arch == TargetArch.Arm64) { return "linux-arm64"; }
+            return "linux-musl";
+        }
+        if (t.Os == TargetOs.MacOS) {
+            return t.Arch == TargetArch.Arm64 ? "macos/arm64" : "macos/x64";
+        }
+        if (t.Os == TargetOs.IOS) { return "ios/arm64"; }
+        if (t.Os == TargetOs.Android) {
+            return t.Arch == TargetArch.Arm64 ? "android-arm64" : "android-x64";
+        }
+        if (t.Os == TargetOs.Ohos) {
+            return t.Arch == TargetArch.Arm64 ? "ohos-arm64" : "ohos-x64";
+        }
+        return "linux-musl";
+    }
+
+    /// <summary>Returns the minimal OS sysroot/CRT directory name under toolchain/.</summary>
+    public static string CrossSysrootSubdir(TargetSpec target) {
+        TargetSpec t = target != null ? target : TargetSpec.Host();
+        if (t.IsWasm) { return "wasm32"; }
+        if (t.Os == TargetOs.Windows) {
+            return t.Arch == TargetArch.Arm64 ? "win-arm64/mingw/lib" : "win-x64/mingw/lib";
+        }
+        if (t.Os == TargetOs.Linux) {
+            return t.Arch == TargetArch.Arm64 ? "linux-arm64" : "linux-musl";
+        }
+        if (t.Os == TargetOs.MacOS) { return "macos"; }
+        if (t.Os == TargetOs.IOS) { return "ios"; }
+        if (t.Os == TargetOs.Android) {
+            return t.Arch == TargetArch.Arm64 ? "android-arm64" : "android-x64";
+        }
+        if (t.Os == TargetOs.Ohos) {
+            return t.Arch == TargetArch.Arm64 ? "ohos-arm64" : "ohos-x64";
+        }
+        return "linux-musl";
+    }
+
+    /// <summary>Returns true when target matches the host OS and CPU architecture.</summary>
+    public static bool IsHostTarget(TargetSpec target) {
+        if (target == null) { return true; }
+        TargetSpec host = TargetSpec.Host();
+        return target.Os == host.Os && target.Arch == host.Arch;
+    }
+
+    // Only explicit core overrides can bypass the source builder or a verified runtime bundle.
+    public static string FindCoreRuntimeObj(string explicitPath, TargetSpec target, CompileOptions opts) {
+        TargetSpec eff = target != null ? target : TargetSpec.Host();
+        if (opts == null || opts.RuntimeDir.Length == 0) {
+            string overridePath = RuntimeLocator.FindRuntimeObjOverride(explicitPath);
+            if (overridePath.Length > 0) { return overridePath; }
+        }
+        return RuntimeBundle.Resolve("core", eff, opts);
+    }
+
+    internal static string FindRuntimeObjOverride(string explicitPath) {
+        if (explicitPath != null && explicitPath.Length > 0) { return explicitPath; }
+        string envRt = Environment.GetEnvironmentVariable("ZAN_RUNTIME_OBJ");
+        return envRt != null && envRt.Length > 0 && File.Exists(envRt) ? envRt : "";
+    }
+
+    /// <summary>
+    /// Discovers or builds on-demand companion pure-Zan runtime objects and archives
+    /// strictly based on MIR extern/async requirements for host and all cross targets.
+    /// </summary>
+    public static List<string> DiscoverCompanionArtifacts(
+        string coreObjPath,
+        CompileOptions opts,
+        TargetSpec target,
+        MirModule mir,
+        out List<string> extraSysLibs
+    ) {
+        return RuntimeLocator.DiscoverCompanionArtifacts(coreObjPath, opts, target, mir, null, out extraSysLibs);
+    }
+
+    public static List<string> DiscoverCompanionArtifacts(
+        string coreObjPath,
+        CompileOptions opts,
+        TargetSpec target,
+        MirModule mir,
+        RuntimeNeeds needs,
+        out List<string> extraSysLibs
+    ) {
+        List<string> found = new List<string>();
+        extraSysLibs = new List<string>();
+        HashSet<string> seen = new HashSet<string>();
+        if (coreObjPath != null && coreObjPath.Length > 0) {
+            seen.Add(RuntimeLocator.CanonicalKey(coreObjPath));
+        }
+
+        string envExtra = Environment.GetEnvironmentVariable("ZAN_RUNTIME_EXTRA_OBJS");
+        if ((opts == null || opts.RuntimeDir.Length == 0) && envExtra != null && envExtra.Length > 0) {
+            int sepChar = OperatingSystem.IsWindows() ? 59 : 58;
+            List<string> parts = RuntimeLocator.SplitByChar(envExtra, sepChar);
+            for (int i = 0; i < parts.Count; i = i + 1) {
+                string p = parts[i];
+                if (p.Length > 0 && File.Exists(p) && seen.Add(RuntimeLocator.CanonicalKey(p))) {
+                    found.Add(p);
+                }
+            }
+        }
+
+        TargetSpec effTarget = target != null ? target : TargetSpec.Host();
+        // A direct link or object cache hit may still carry the complete MIR.
+        if (needs == null) { needs = RuntimeLocator.ScanMirRuntimeNeeds(mir); }
+        bool needsIo = needs.Io;
+        bool needsSync = needs.Sync;
+        bool needsFile = needs.File;
+        bool needsDecimal = needs.Decimal;
+        bool needsEmbed = needs.Embed;
+        bool needsInflate = needs.Inflate;
+        bool needsCo = needs.Co;
+        bool needsAsync = needs.Async;
+        // EmbedPacker emits zan_embed_has/read/bytes/list_alloc/count directly into the
+        // compiled object whenever --embed or File.ReadEmbedded is used; zan_embed_api
+        // is only needed for explicit zan_embed_register callers.
+        if (opts != null && opts.Publish && !needsInflate) {
+            if ((opts.EmbedSpecs != null && opts.EmbedSpecs.Count > 0) ||
+                PackageEmbeds.ReferencesEmbedApi(mir)) {
+                needsInflate = true;
+            }
+        }
+
+        if (opts != null && opts.RuntimeFromSourceActive) {
+            // The pure-Zan runtime was compiled into the program object (--runtime-from-source):
+            // only the system libraries and the Zan acceleration archive are still linked.
+            if (effTarget.IsWindows) {
+                if (needsIo || needsAsync) { extraSysLibs.Add("ws2_32"); extraSysLibs.Add("bcrypt"); }
+                if (needsSync) { extraSysLibs.Add("advapi32"); }
+            }
+            RuntimeLocator.AddRequired("crypto", effTarget, opts, seen, found);
+            return found;
+        }
+
+        // WASM/WASI uses single-threaded rt_sync_wasm instead of POSIX/Win32 IO/Sync/Mem.
+        if (effTarget.IsWasm) {
+            if (needsFile) {
+                RuntimeLocator.AddRequired("file", effTarget, opts, seen, found);
+            }
+            if (needsEmbed) {
+                RuntimeLocator.AddRequired("embed", effTarget, opts, seen, found);
+            }
+            if (needsInflate) {
+                RuntimeLocator.AddRequired("inflate", effTarget, opts, seen, found);
+            }
+            if (needsDecimal) {
+                RuntimeLocator.AddRequired("decimal", effTarget, opts, seen, found);
+            }
+            if (needsSync || needsIo || needsAsync || needsCo) {
+                RuntimeLocator.AddRequired("wasm_sync", effTarget, opts, seen, found);
+                RuntimeLocator.AddRequired("co", effTarget, opts, seen, found);
+            }
+            RuntimeLocator.AddRequired("timer", effTarget, opts, seen, found);
+            RuntimeLocator.AddRequired("crash", effTarget, opts, seen, found);
+            RuntimeLocator.AddRequired("crypto", effTarget, opts, seen, found);
+            return found;
+        }
+
+        if (needsIo || needsAsync) {
+            RuntimeLocator.AddRequired("io_mt", effTarget, opts, seen, found);
+            needsCo = false;
+            if (effTarget.IsWindows) {
+                extraSysLibs.Add("ws2_32");
+                extraSysLibs.Add("bcrypt");
+            }
+        }
+        if (needsSync) {
+            RuntimeLocator.AddRequired("sync", effTarget, opts, seen, found);
+            if (effTarget.IsWindows) {
+                extraSysLibs.Add("advapi32");
+            }
+        }
+        if (needsFile) {
+            RuntimeLocator.AddRequired("file", effTarget, opts, seen, found);
+        }
+        if (needsDecimal) {
+            RuntimeLocator.AddRequired("decimal", effTarget, opts, seen, found);
+        }
+        if (needsEmbed) {
+            RuntimeLocator.AddRequired("embed", effTarget, opts, seen, found);
+        }
+        if (needsInflate) {
+            RuntimeLocator.AddRequired("inflate", effTarget, opts, seen, found);
+        }
+        if (needsCo) {
+            RuntimeLocator.AddRequired("co", effTarget, opts, seen, found);
+        }
+
+        // Fast slab allocator: enabled on host, Linux, and macOS/OHOS executables; skipped on
+        // Android/iOS/cross-Windows and shared DSOs (--emit-lib/--emit-hap) where CRT malloc wrapping is not used.
+        if (RuntimeLocator.SupportsFastAllocator(effTarget, opts)) {
+            RuntimeLocator.AddRequired("mem", effTarget, opts, seen, found);
+        }
+
+        // 2. Demand-loaded static archives.
+        RuntimeLocator.AddRequired("timer", effTarget, opts, seen, found);
+        RuntimeLocator.AddRequired("crash", effTarget, opts, seen, found);
+        RuntimeLocator.AddRequired("crypto", effTarget, opts, seen, found);
+
+        return found;
+    }
+
+    /// <summary>Reports whether the target supports linking the requested slab allocator.</summary>
+    public static bool SupportsFastAllocator(TargetSpec target, CompileOptions opts) {
+        return opts != null && opts.FastAlloc &&
+            (target.Os == TargetOs.Linux ||
+                ((target.Os == TargetOs.MacOS || target.Os == TargetOs.Ohos) && opts.EmitKind == "exe") ||
+                (target.IsWindows && RuntimeLocator.IsHostTarget(target)));
+    }
+
+    /// <summary>Locates the pure-Zan runtime source tree used by --runtime-from-source.</summary>
+    public static string FindRuntimeSourceDir() {
+        return RuntimeBuilder.FindRuntimeSourceRoot();
+    }
+
+    /// <summary>
+    /// Returns the first type the program declares in the global namespace whose name the
+    /// runtime sources use as a type (`Name.`, `Name<`, `Name(`), or "" when none does. Runtime
+    /// files resolve such names through the implicit System import, and a global program type
+    /// would win that lookup (C# scoping), so a runtime compiled into the program would bind to
+    /// the program's type. The caller links the prebuilt runtime instead.
+    /// </summary>
+    public static string FindRuntimeShadowingType(
+        AstArena arena,
+        StringInterner interner,
+        List<int> programUnits,
+        List<string> rtPaths,
+        int rtStart
+    ) {
+        List<string> globals = new List<string>();
+        for (int i = 0; i < programUnits.Count; i = i + 1) {
+            RuntimeLocator.CollectGlobalTypeNames(arena, interner, programUnits[i], false, globals);
+        }
+        if (globals.Count == 0) { return ""; }
+        for (int f = rtStart; f < rtPaths.Count; f = f + 1) {
+            string text = File.ReadAllText(rtPaths[f]);
+            for (int g = 0; g < globals.Count; g = g + 1) {
+                if (RuntimeLocator.UsesTypeName(text, globals[g])) { return globals[g]; }
+            }
+        }
+        return "";
+    }
+
+    private static void CollectGlobalTypeNames(AstArena arena, StringInterner interner, int nodeId, bool inNamespace, List<string> outNames) {
+        if (nodeId < 0) { return; }
+        AstNode n = arena.GetNode(nodeId);
+        if (!inNamespace &&
+            (n.Kind == AstKind.ClassDecl || n.Kind == AstKind.StructDecl ||
+             n.Kind == AstKind.InterfaceDecl || n.Kind == AstKind.EnumDecl) &&
+            n.NameId > 0) {
+            outNames.Add(interner.Get(n.NameId));
+            return;
+        }
+        if (n.Kind == AstKind.Unit || (n.Kind == AstKind.Namespace && !inNamespace)) {
+            bool curInNs = inNamespace || (n.Kind == AstKind.Namespace && n.NameId > 0);
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                int cid = arena.GetChild(nodeId, i);
+                AstNode cn = arena.GetNode(cid);
+                // File-scoped `namespace Foo;` is a childless sibling preceding the declarations.
+                if (cn.Kind == AstKind.Namespace && cn.ListLen == 0 && cn.NameId > 0) {
+                    curInNs = true;
+                    continue;
+                }
+                RuntimeLocator.CollectGlobalTypeNames(arena, interner, cid, curInNs, outNames);
+            }
+        }
+    }
+
+    private static bool UsesTypeName(string text, string name) {
+        int from = 0;
+        while (true) {
+            int at = text.IndexOf(name, from);
+            if (at < 0) { return false; }
+            int end = at + name.Length;
+            bool startOk = at == 0 || !RuntimeLocator.IsIdentChar(text[at - 1]);
+            if (startOk && end < text.Length) {
+                char c = text[end];
+                if (c == '.' || c == '<' || c == '(') { return true; }
+            }
+            from = at + 1;
+        }
+    }
+
+    private static bool IsIdentChar(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    }
+
+    private static void CollectUnitDeclaredTypes(AstArena arena, int nodeId, List<int> outTypeNameIds) {
+        if (nodeId < 0) { return; }
+        AstNode n = arena.GetNode(nodeId);
+        AstKind k = n.Kind;
+        if (k == AstKind.ClassDecl || k == AstKind.StructDecl || k == AstKind.InterfaceDecl ||
+            k == AstKind.EnumDecl || k == AstKind.DelegateDecl) {
+            if (n.NameId > 0) { outTypeNameIds.Add(n.NameId); }
+            return;
+        }
+        if (k == AstKind.Unit || k == AstKind.Namespace) {
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                RuntimeLocator.CollectUnitDeclaredTypes(arena, arena.GetChild(nodeId, i), outTypeNameIds);
+            }
+        }
+    }
+
+    private static void ClassifyRuntimeExternSymbol(
+        string sym,
+        ref bool needsIo,
+        ref bool needsSync,
+        ref bool needsFile,
+        ref bool needsDecimal,
+        ref bool needsEmbed,
+        ref bool needsInflate,
+        ref bool needsTimerSched,
+        ref bool needsGc,
+        ref bool needsCrash
+    ) {
+        if (sym == null || sym.Length == 0) { return; }
+        if (sym.StartsWith("zan_sock_") || sym.StartsWith("zan_gate_") ||
+            sym.StartsWith("zan_tcp_") || sym.StartsWith("zan_udp_") ||
+            sym.StartsWith("zan_tls_") || sym.StartsWith("zan_http_") ||
+            sym.StartsWith("zan_co_") || sym == "zan_cpu_count" ||
+            (sym.StartsWith("zan_io_") && !sym.StartsWith("zan_io_print"))) {
+            needsIo = true;
+        }
+        if (sym.StartsWith("zan_atomic_") || sym.StartsWith("zan_mutex_") ||
+            sym.StartsWith("zan_thread_") || sym.StartsWith("zan_sync_") ||
+            sym.StartsWith("zan_proc_") || sym.StartsWith("zan_shm_") ||
+            sym.StartsWith("zan_cond_") || sym.StartsWith("zan_rwlock_") ||
+            sym.StartsWith("zan_sem_") || sym.StartsWith("zan_dispatch_") ||
+            sym.StartsWith("zan_shared_") || sym.StartsWith("zan_mmap_") ||
+            sym.StartsWith("zan_monotonic_") || sym.StartsWith("zan_ui_") ||
+            sym.StartsWith("zan_parallel_") || sym.StartsWith("zan_monitor_") ||
+            sym.StartsWith("zan_stopwatch_") || sym.StartsWith("zan_backend_") ||
+            sym.StartsWith("zan_plat_") || sym.StartsWith("zan_exe_") ||
+            sym.StartsWith("zan_dir_") || sym == "zan_obj_slot_is_string") {
+            needsSync = true;
+        }
+        if (sym.StartsWith("zan_file_") || sym.StartsWith("zan_pkg_")) {
+            needsFile = true;
+        }
+        if (sym.StartsWith("zan_decimal_") || sym.Contains("zan_decimal_")) {
+            needsDecimal = true;
+        }
+        if (sym == "zan_embed_register") {
+            needsEmbed = true;
+        }
+        if (sym.StartsWith("zan_inflate") || sym.StartsWith("zan_embed_") ||
+            sym == "zan_embed_decode" || sym == "zan_embed_rawlen" || sym == "zan_embed_uncrypt") {
+            needsInflate = true;
+        }
+        if (sym.StartsWith("zan_timer_") || sym.StartsWith("zan_task_") || sym.StartsWith("zan_async_cfg_")) {
+            needsTimerSched = true;
+        }
+        if (sym.StartsWith("zan_gc_") || sym.StartsWith("zan_rt_live_") || sym.StartsWith("zan_rt_heap_")) {
+            needsGc = true;
+        }
+        if (sym.StartsWith("zan_crash_") || sym.StartsWith("zan__crash_")) {
+            needsCrash = true;
+        }
+    }
+
+    private static void ScanAstSubtreeNeeds(
+        AstArena arena,
+        StringInterner interner,
+        int nodeId,
+        HashSet<int> usedNames,
+        ref bool needsIo,
+        ref bool needsSync,
+        ref bool needsFile,
+        ref bool needsDecimal,
+        ref bool needsEmbed,
+        ref bool needsInflate,
+        ref bool needsTimerSched,
+        ref bool needsGc,
+        ref bool needsCrash
+    ) {
+        if (nodeId < 0) { return; }
+        AstNode n = arena.GetNode(nodeId);
+        AstKind k = n.Kind;
+        if (k == AstKind.Ident || k == AstKind.TypeNamed || k == AstKind.TypeGeneric || k == AstKind.MemberAccess) {
+            if (n.NameId > 0) {
+                usedNames.Add(n.NameId);
+                if (k == AstKind.TypeNamed || k == AstKind.TypeGeneric) {
+                    string tnFull = interner.Get(n.NameId);
+                    int dot = tnFull.LastIndexOf('.');
+                    if (dot >= 0 && dot + 1 < tnFull.Length) {
+                        usedNames.Add(interner.Intern(tnFull.Substring(dot + 1)));
+                    }
+                }
+            }
+        }
+        if (k == AstKind.AwaitExpr) {
+            needsIo = true;
+        } else if (k == AstKind.LockStmt) {
+            needsSync = true;
+        } else if (k == AstKind.MethodDecl) {
+            if ((n.Flags & AstFlags.Async()) != 0) { needsIo = true; }
+            if ((n.Flags & AstFlags.Extern()) != 0 && n.NameId > 0) {
+                RuntimeLocator.ClassifyRuntimeExternSymbol(
+                    interner.Get(n.NameId),
+                    ref needsIo, ref needsSync, ref needsFile, ref needsDecimal,
+                    ref needsEmbed, ref needsInflate, ref needsTimerSched, ref needsGc, ref needsCrash
+                );
+            }
+        } else if (k == AstKind.LambdaExpr && (n.Flags & AstFlags.Async()) != 0) {
+            needsIo = true;
+        } else if (k == AstKind.TypeNamed && n.NameId > 0) {
+            string tn = interner.Get(n.NameId);
+            if (tn == "Decimal" || tn == "decimal") { needsDecimal = true; }
+        } else if (k == AstKind.MemberAccess && n.NameId > 0) {
+            string mn = interner.Get(n.NameId);
+            if (mn == "ReadEmbedded" || mn == "ReadEmbeddedBytes" || mn == "ReadEmbeddedText") { needsInflate = true; }
+        } else if (k == AstKind.AttrNode && n.NameId > 0) {
+            string an = interner.Get(n.NameId);
+            bool isDllImport = an == "DllImport" || an == "DllImportAttribute";
+            bool isIntrinsic = an == "Intrinsic" || an == "IntrinsicAttribute";
+            if (isDllImport || isIntrinsic) {
+                for (int a = 0; a < n.ListLen; a = a + 1) {
+                    int cid = arena.GetChild(nodeId, a);
+                    if (cid < 0) { continue; }
+                    AstNode arg = arena.GetNode(cid);
+                    int litId = -1;
+                    if (arg.Kind == AstKind.LitString) {
+                        litId = arg.NameId;
+                    } else if (arg.Kind == AstKind.NamedArg || arg.Kind == AstKind.Assign) {
+                        if (arg.A >= 0 && arena.GetNode(arg.A).Kind == AstKind.LitString) { litId = arena.GetNode(arg.A).NameId; }
+                        else if (arg.B >= 0 && arena.GetNode(arg.B).Kind == AstKind.LitString) { litId = arena.GetNode(arg.B).NameId; }
+                    }
+                    if (litId <= 0) { continue; }
+                    string sym = interner.Get(litId);
+                    if (sym == null || sym.Length == 0) { continue; }
+                    if (isIntrinsic) {
+                        if (sym.StartsWith("task.") || sym.StartsWith("async.")) { needsIo = true; }
+                        else if (sym == "env.exe_dir") { needsSync = true; }
+                        else if (sym.StartsWith("decimal.")) { needsDecimal = true; }
+                        continue;
+                    }
+                    RuntimeLocator.ClassifyRuntimeExternSymbol(
+                        sym,
+                        ref needsIo, ref needsSync, ref needsFile, ref needsDecimal,
+                        ref needsEmbed, ref needsInflate, ref needsTimerSched, ref needsGc, ref needsCrash
+                    );
+                }
+            }
+        }
+        if (n.A >= 0) { RuntimeLocator.ScanAstSubtreeNeeds(arena, interner, n.A, usedNames, ref needsIo, ref needsSync, ref needsFile, ref needsDecimal, ref needsEmbed, ref needsInflate, ref needsTimerSched, ref needsGc, ref needsCrash); }
+        if (n.B >= 0) { RuntimeLocator.ScanAstSubtreeNeeds(arena, interner, n.B, usedNames, ref needsIo, ref needsSync, ref needsFile, ref needsDecimal, ref needsEmbed, ref needsInflate, ref needsTimerSched, ref needsGc, ref needsCrash); }
+        if (n.C >= 0) { RuntimeLocator.ScanAstSubtreeNeeds(arena, interner, n.C, usedNames, ref needsIo, ref needsSync, ref needsFile, ref needsDecimal, ref needsEmbed, ref needsInflate, ref needsTimerSched, ref needsGc, ref needsCrash); }
+        if (n.D >= 0) { RuntimeLocator.ScanAstSubtreeNeeds(arena, interner, n.D, usedNames, ref needsIo, ref needsSync, ref needsFile, ref needsDecimal, ref needsEmbed, ref needsInflate, ref needsTimerSched, ref needsGc, ref needsCrash); }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            RuntimeLocator.ScanAstSubtreeNeeds(arena, interner, arena.GetChild(nodeId, i), usedNames, ref needsIo, ref needsSync, ref needsFile, ref needsDecimal, ref needsEmbed, ref needsInflate, ref needsTimerSched, ref needsGc, ref needsCrash);
+        }
+    }
+
+    /// <summary>
+    /// Computes demanded pure-Zan kernel subsystems via a type-reference fixpoint starting from
+    /// user/package compilation units (so unused stdlib declarations pulled in by `using System;`
+    /// such as Decimal, GC, Stopwatch, or FileSystem do not drag in unused kernel subsystems).
+    /// </summary>
+    private static void ScanAstRuntimeNeeds(
+        AstArena arena,
+        StringInterner interner,
+        SourceMap sourceMap,
+        List<int> unitRoots,
+        CompileOptions opts,
+        out bool needsIo,
+        out bool needsSync,
+        out bool needsFile,
+        out bool needsDecimal,
+        out bool needsEmbed,
+        out bool needsInflate,
+        out bool needsTimerSched,
+        out bool needsGc,
+        out bool needsCrash
+    ) {
+        needsIo = false;
+        needsSync = false;
+        needsFile = false;
+        needsDecimal = false;
+        needsEmbed = false;
+        needsInflate = false;
+        needsTimerSched = false;
+        needsGc = opts != null && opts.CheckLeaks;
+        needsCrash = false;
+
+        if (opts != null && opts.Publish && opts.EmbedSpecs != null && opts.EmbedSpecs.Count > 0) {
+            needsInflate = true;
+        }
+        if (arena == null || interner == null || unitRoots == null || unitRoots.Count == 0) {
+            needsIo = true; needsSync = true; needsFile = true; needsDecimal = true;
+            needsEmbed = true; needsInflate = true; needsTimerSched = true; needsGc = true; needsCrash = true;
+            return;
+        }
+
+        HashSet<int> usedNames = new HashSet<int>();
+        List<int> lazyUnits = new List<int>();
+        List<List<int>> lazyTypes = new List<List<int>>();
+
+        for (int u = 0; u < unitRoots.Count; u = u + 1) {
+            int uid = unitRoots[u];
+            if (uid < 0) { continue; }
+            AstNode un = arena.GetNode(uid);
+            string path = "";
+            if (sourceMap != null && un.Span.IsValid()) {
+                SourceFile sf = sourceMap.GetFile(un.Span.FileId);
+                if (sf != null && sf.Path != null) { path = sf.Path.Replace("\\", "/"); }
+            }
+            bool isLazy = path.StartsWith("<builtin:") || path.IndexOf("/stdlib/") >= 0 || path.StartsWith("stdlib/");
+            if (isLazy) {
+                List<int> decls = new List<int>();
+                RuntimeLocator.CollectUnitDeclaredTypes(arena, uid, decls);
+                if (decls.Count > 0) {
+                    lazyUnits.Add(uid);
+                    lazyTypes.Add(decls);
+                    continue;
+                }
+            }
+            RuntimeLocator.ScanAstSubtreeNeeds(
+                arena, interner, uid, usedNames,
+                ref needsIo, ref needsSync, ref needsFile, ref needsDecimal,
+                ref needsEmbed, ref needsInflate, ref needsTimerSched, ref needsGc, ref needsCrash
+            );
+        }
+
+        bool[] scanned = new bool[lazyUnits.Count];
+        bool progress = true;
+        while (progress) {
+            progress = false;
+            for (int i = 0; i < lazyUnits.Count; i = i + 1) {
+                if (scanned[i]) { continue; }
+                List<int> decls = lazyTypes[i];
+                bool referenced = false;
+                for (int d = 0; d < decls.Count; d = d + 1) {
+                    if (usedNames.Contains(decls[d])) {
+                        referenced = true;
+                        break;
+                    }
+                }
+                if (referenced) {
+                    scanned[i] = true;
+                    progress = true;
+                    RuntimeLocator.ScanAstSubtreeNeeds(
+                        arena, interner, lazyUnits[i], usedNames,
+                        ref needsIo, ref needsSync, ref needsFile, ref needsDecimal,
+                        ref needsEmbed, ref needsInflate, ref needsTimerSched, ref needsGc, ref needsCrash
+                    );
+                }
+            }
+        }
+
+        // Transitive kernel DAG: io -> timer_sched + crash; base timer/diag/dbl is always included.
+        if (needsIo) {
+            needsTimerSched = true;
+            needsCrash = true;
+        }
+    }
+
+    /// <summary>
+    /// Selects only the pure-Zan kernel runtime sources demanded by the parsed program AST.
+    /// Base kernel (Core + base timer/diag/dbl) is always included; heavier subsystems
+    /// (IO reactor, timer scheduler, GC/leak collector, crash handler, sync/proc/shm, file,
+    /// decimal, inflate, embed, slab allocator) are loaded strictly when referenced.
+    /// </summary>
+    public static void CollectRuntimeSources(
+        string rtDir,
+        CompileOptions opts,
+        TargetSpec target,
+        AstArena arena,
+        StringInterner interner,
+        SourceMap sourceMap,
+        List<int> unitRoots,
+        List<string> paths,
+        List<int> flags,
+        List<string> fileDefines
+    ) {
+        TargetSpec t = target != null ? target : TargetSpec.Host();
+        int speedNoChecks = RuntimeSourceFlags.Runtime | RuntimeSourceFlags.SpeedOpt | RuntimeSourceFlags.NoChecks;
+        int sizeNoChecks = RuntimeSourceFlags.Runtime | RuntimeSourceFlags.NoChecks;
+
+        bool needsIo = false;
+        bool needsSync = false;
+        bool needsFile = false;
+        bool needsDecimal = false;
+        bool needsEmbed = false;
+        bool needsInflate = false;
+        bool needsTimerSched = false;
+        bool needsGc = false;
+        bool needsCrash = false;
+        RuntimeLocator.ScanAstRuntimeNeeds(
+            arena, interner, sourceMap, unitRoots, opts,
+            out needsIo, out needsSync, out needsFile, out needsDecimal,
+            out needsEmbed, out needsInflate, out needsTimerSched, out needsGc, out needsCrash
+        );
+
+        List<string> core = new List<string>();
+        List<string> coreFiles = Directory.GetFiles(rtDir + "/Core");
+        for (int i = 0; i < coreFiles.Count; i = i + 1) {
+            if (coreFiles[i].EndsWith(".zan")) { core.Add(coreFiles[i].Replace("\\", "/")); }
+        }
+        core.Sort();
+        for (int i = 0; i < core.Count; i = i + 1) {
+            RuntimeLocator.AddRtSource(core[i], RuntimeSourceFlags.Runtime | RuntimeSourceFlags.SpeedOpt, "", paths, flags, fileDefines);
+        }
+
+        // Base timer/diag/dbl kernel (supplies zan_rt_dbl_*, zan_rt_hdr_readable, zan_rt_fatal, zan_time_epoch_ms).
+        string[] timerBase = new string[6];
+        timerBase[0] = "timer/rt_timer_abi.zan";
+        timerBase[1] = "timer/rt_timer_plat.zan";
+        timerBase[2] = "timer/rt_timer_defer.zan";
+        timerBase[3] = "timer/rt_timer_diag.zan";
+        timerBase[4] = "timer/rt_timer_misc.zan";
+        timerBase[5] = "timer/rt_timer_dbl.zan";
+        for (int i = 0; i < timerBase.Length; i = i + 1) {
+            RuntimeLocator.AddRtSource(rtDir + "/" + timerBase[i], sizeNoChecks, "", paths, flags, fileDefines);
+        }
+
+        if (needsTimerSched) {
+            RuntimeLocator.AddRtSource(rtDir + "/timer/rt_timer_core.zan", sizeNoChecks, "", paths, flags, fileDefines);
+            RuntimeLocator.AddRtSource(rtDir + "/timer/rt_timer_co.zan", sizeNoChecks, "", paths, flags, fileDefines);
+            RuntimeLocator.AddRtSource(rtDir + "/timer/rt_timer_task.zan", sizeNoChecks, "", paths, flags, fileDefines);
+        }
+        if (needsGc) {
+            RuntimeLocator.AddRtSource(rtDir + "/timer/rt_timer_gc.zan", sizeNoChecks, "", paths, flags, fileDefines);
+            RuntimeLocator.AddRtSource(rtDir + "/timer/rt_timer_gc_collect.zan", sizeNoChecks, "", paths, flags, fileDefines);
+            RuntimeLocator.AddRtSource(rtDir + "/timer/rt_timer_leak.zan", sizeNoChecks, "", paths, flags, fileDefines);
+        }
+
+        if (t.IsWasm) {
+            if (needsCrash) {
+                RuntimeLocator.AddRtSource(rtDir + "/crash/rt_crash_posix.zan", sizeNoChecks, "", paths, flags, fileDefines);
+            }
+            if (needsIo || needsSync) {
+                RuntimeLocator.AddRtSource(rtDir + "/sync/rt_sync_wasm.zan", speedNoChecks, "", paths, flags, fileDefines);
+                RuntimeLocator.AddRtSource(rtDir + "/rt_co.zan", speedNoChecks, "", paths, flags, fileDefines);
+            }
+            if (needsFile) {
+                RuntimeLocator.AddRtSource(rtDir + "/file/rt_file_plat.zan", sizeNoChecks, "", paths, flags, fileDefines);
+                RuntimeLocator.AddRtSource(rtDir + "/file/rt_file_api.zan", sizeNoChecks, "", paths, flags, fileDefines);
+            }
+            if (needsDecimal) {
+                RuntimeLocator.AddRtSource(rtDir + "/rt_decimal.zan", sizeNoChecks, "", paths, flags, fileDefines);
+            }
+            if (needsInflate) {
+                RuntimeLocator.AddRtSource(rtDir + "/zan_inflate.zan", speedNoChecks, "", paths, flags, fileDefines);
+            }
+            if (needsEmbed) {
+                RuntimeLocator.AddRtSource(rtDir + "/zan_embed_api.zan", speedNoChecks, "", paths, flags, fileDefines);
+            }
+            return;
+        }
+
+        if (needsIo) {
+            string[] io = new string[8];
+            io[0] = "io/rt_io_plat.zan";
+            io[1] = "io/rt_io_addr.zan";
+            io[2] = "io/rt_io_gate.zan";
+            io[3] = "io/rt_io_dns.zan";
+            io[4] = "io/rt_io_reactor.zan";
+            io[5] = "io/rt_io_reactor_posix.zan";
+            io[6] = "io/rt_io_sched.zan";
+            io[7] = "io/rt_io_sched_worker.zan";
+            for (int i = 0; i < io.Length; i = i + 1) {
+                RuntimeLocator.AddRtSource(rtDir + "/" + io[i], speedNoChecks, "ZAN_CO_DRIVER", paths, flags, fileDefines);
+            }
+        }
+
+        if (needsCrash) {
+            RuntimeLocator.AddRtSource(rtDir + "/crash/rt_crash_win_io.zan", sizeNoChecks, "", paths, flags, fileDefines);
+            RuntimeLocator.AddRtSource(rtDir + "/crash/rt_crash_win_guard.zan", sizeNoChecks, "", paths, flags, fileDefines);
+            RuntimeLocator.AddRtSource(rtDir + "/crash/rt_crash_posix.zan", sizeNoChecks, "", paths, flags, fileDefines);
+        }
+
+        if (RuntimeLocator.SupportsFastAllocator(t, opts)) {
+            RuntimeLocator.AddRtSource(rtDir + "/mem/rt_mem_slab.zan", speedNoChecks, "", paths, flags, fileDefines);
+            RuntimeLocator.AddRtSource(rtDir + "/mem/rt_mem_alloc.zan", speedNoChecks, "", paths, flags, fileDefines);
+        }
+
+        if (needsSync) {
+            string[] sync = new string[9];
+            sync[0] = "sync/rt_sync_plat.zan";
+            sync[1] = "sync/rt_sync_time.zan";
+            sync[2] = "sync/rt_sync_shm.zan";
+            sync[3] = "sync/rt_sync_thread.zan";
+            sync[4] = "sync/rt_sync_table.zan";
+            sync[5] = "sync/rt_sync_table_life.zan";
+            sync[6] = "sync/rt_sync_table_ops.zan";
+            sync[7] = "sync/rt_sync_net_sandbox.zan";
+            sync[8] = "sync/rt_sync_proc.zan";
+            for (int i = 0; i < sync.Length; i = i + 1) {
+                RuntimeLocator.AddRtSource(rtDir + "/" + sync[i], sizeNoChecks, "", paths, flags, fileDefines);
+            }
+        }
+
+        if (needsFile) {
+            RuntimeLocator.AddRtSource(rtDir + "/file/rt_file_plat.zan", sizeNoChecks, "", paths, flags, fileDefines);
+            RuntimeLocator.AddRtSource(rtDir + "/file/rt_file_api.zan", sizeNoChecks, "", paths, flags, fileDefines);
+        }
+        if (needsDecimal) {
+            RuntimeLocator.AddRtSource(rtDir + "/rt_decimal.zan", sizeNoChecks, "", paths, flags, fileDefines);
+        }
+        if (needsInflate) {
+            RuntimeLocator.AddRtSource(rtDir + "/zan_inflate.zan", speedNoChecks, "", paths, flags, fileDefines);
+        }
+        if (needsEmbed) {
+            RuntimeLocator.AddRtSource(rtDir + "/zan_embed_api.zan", speedNoChecks, "", paths, flags, fileDefines);
+        }
+    }
+
+    private static void AddRtSource(
+        string path,
+        int flag,
+        string define,
+        List<string> paths,
+        List<int> flags,
+        List<string> fileDefines
+    ) {
+        if (!File.Exists(path)) { return; }
+        paths.Add(path);
+        flags.Add(flag);
+        fileDefines.Add(define);
+    }
+
+    /// <summary>
+    /// Locates the bundled minimal OS CRT / sysroot stub directory for cross-linking
+    /// (toolchain/linux-musl, linux-arm64, macos, ios, android-arm64/x64, ohos-arm64/x64,
+    /// win-x64/arm64/mingw/lib, wasm32).
+    /// </summary>
+    public static string FindCrossToolchainDir(TargetSpec target, string coreObjPath) {
+        TargetSpec eff = target != null ? target : TargetSpec.Host();
+        string sub = RuntimeLocator.CrossSysrootSubdir(eff);
+        List<string> candidates = new List<string>();
+
+        string envTc = Environment.GetEnvironmentVariable("ZAN_TOOLCHAIN_DIR");
+        if (envTc != null && envTc.Length > 0) {
+            string cleanTc = RuntimeLocator.TrimTrailingSlash(envTc.Replace("\\", "/"));
+            candidates.Add(cleanTc + "/" + sub);
+        }
+
+        string procPath = Environment.ProcessPath;
+        if (procPath != null && procPath.Length > 0) {
+            string exeDir = Path.GetDirectoryName(procPath);
+            if (exeDir != null && exeDir.Length > 0) {
+                string ed = RuntimeLocator.TrimTrailingSlash(exeDir.Replace("\\", "/"));
+                candidates.Add(ed + "/" + sub);
+                candidates.Add(ed + "/toolchain/" + sub);
+                candidates.Add(ed + "/../toolchain/" + sub);
+                candidates.Add(ed + "/../../toolchain/" + sub);
+            }
+        }
+
+        if (coreObjPath != null && coreObjPath.Length > 0) {
+            string cd = Path.GetDirectoryName(coreObjPath);
+            if (cd != null && cd.Length > 0) {
+                string cleanCd = RuntimeLocator.TrimTrailingSlash(cd.Replace("\\", "/"));
+                candidates.Add(cleanCd);
+                candidates.Add(cleanCd + "/../toolchain/" + sub);
+            }
+        }
+
+        candidates.Add("toolchain/" + sub);
+        candidates.Add("../toolchain/" + sub);
+        candidates.Add("../../toolchain/" + sub);
+
+        for (int i = 0; i < candidates.Count; i = i + 1) {
+            string dir = candidates[i];
+            if (RuntimeLocator.IsValidCrossToolchainDir(dir, eff)) {
+                return RuntimeLocator.TrimTrailingSlash(Path.GetFullPath(dir).Replace("\\", "/"));
+            }
+        }
+        return "";
+    }
+
+    private static bool IsValidCrossToolchainDir(string dir, TargetSpec target) {
+        if (dir == null || dir.Length == 0 || !Directory.Exists(dir)) { return false; }
+        if (target.IsWasm) {
+            return File.Exists(dir + "/libc.a") && File.Exists(dir + "/crt1.o");
+        }
+        if (target.IsWindows) {
+            return File.Exists(dir + "/crt2.o") && File.Exists(dir + "/libmingw32.a");
+        }
+        if (target.IsApple) {
+            return File.Exists(dir + "/libSystem.tbd") && File.Exists(dir + "/libc++abi.tbd");
+        }
+        if (target.Os == TargetOs.Android) {
+            return File.Exists(dir + "/libc.a") && File.Exists(dir + "/crtbegin_static.o");
+        }
+        if (target.Os == TargetOs.Ohos) {
+            return File.Exists(dir + "/libc.a") && File.Exists(dir + "/crt1.o") && File.Exists(dir + "/clang_rt.crtbegin.o");
+        }
+        return File.Exists(dir + "/libc.a") && File.Exists(dir + "/crt1.o");
+    }
+
+    private static void AddRequired(string unit, TargetSpec target, CompileOptions opts,
+        HashSet<string> seen, List<string> outPaths) {
+        string path = RuntimeBundle.Resolve(unit, target, opts);
+        if (path.Length == 0 || !File.Exists(path)) {
+            throw new Exception("cannot build pure-Zan runtime unit " + unit + " for " + target.Alias +
+                ". Check runtime/accel sources and llvm-ar, or specify --runtime-dir");
+        }
+        if (seen.Add(RuntimeLocator.CanonicalKey(path))) { outPaths.Add(path); }
+    }
+
+    /// <summary>
+    /// Locates bundled Windows x64 ld.lld.exe + mingw/lib CRT directory (same toolchain
+    /// layout as Stage-0 build/zanc.exe), enabling zero-Clang linking and full ABI parity
+    /// with prebuilt MinGW runtime objects and static driver archives.
+    /// </summary>
+    public static bool FindBundledMinGwLld(string coreObjPath, out string lldPath, out string mingwLibDir) {
+        lldPath = "";
+        mingwLibDir = "";
+        if (!OperatingSystem.IsWindows()) { return false; }
+
+        List<string> dirs = RuntimeLocator.CollectHostSearchDirs(coreObjPath);
+        for (int i = 0; i < dirs.Count; i = i + 1) {
+            string d = dirs[i];
+            string candLld = d == "." ? "ld.lld.exe" : (d + "/ld.lld.exe");
+            string candLib = d == "." ? "mingw/lib" : (d + "/mingw/lib");
+            if (File.Exists(candLld) &&
+                File.Exists(candLib + "/crt2.o") &&
+                File.Exists(candLib + "/libmingw32.a")) {
+                lldPath = candLld;
+                mingwLibDir = candLib;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Locates the bundled WASI sysroot (toolchain/wasm32: crt1.o + wasi-libc libc.a) next to
+    /// the compiler or under the working tree; "" when absent.
+    /// </summary>
+    public static string FindWasiSysroot() {
+        List<string> dirs = RuntimeLocator.CollectCrossSearchDirs(TargetSpec.Parse("wasm32"), "");
+        for (int d = 0; d < dirs.Count; d = d + 1) {
+            if (File.Exists(dirs[d] + "/crt1.o") && File.Exists(dirs[d] + "/libc.a")) {
+                return dirs[d];
+            }
+        }
+        return "";
+    }
+
+    /// <summary>
+    /// Locates the bundled Android bionic subset (toolchain/android-arm64|x64: libc.so, crt*_so.o,
+    /// NDK glue) next to the compiler or under the working tree; "" when absent.
+    /// </summary>
+    public static string FindAndroidSysroot(TargetSpec target) {
+        List<string> dirs = RuntimeLocator.CollectCrossSearchDirs(target, "");
+        for (int d = 0; d < dirs.Count; d = d + 1) {
+            if (File.Exists(dirs[d] + "/libc.so") && File.Exists(dirs[d] + "/libandroid.so")) {
+                return dirs[d];
+            }
+        }
+        return "";
+    }
+
+    /// <summary>
+    /// Locates the bundled OHOS musl subset (toolchain/ohos-arm64|x64: libc.a, crt*.o,
+    /// libc++abi.a, libunwind.a, compiler-rt builtins) next to the compiler or under the
+    /// working tree; "" when absent.
+    /// </summary>
+    public static string FindOhosSysroot(TargetSpec target) {
+        List<string> dirs = RuntimeLocator.CollectCrossSearchDirs(target, "");
+        for (int d = 0; d < dirs.Count; d = d + 1) {
+            if (File.Exists(dirs[d] + "/libc.a") && File.Exists(dirs[d] + "/libunwind.a") &&
+                File.Exists(dirs[d] + "/libclang_rt.builtins.a")) {
+                return dirs[d];
+            }
+        }
+        return "";
+    }
+
+    private static List<string> CollectHostSearchDirs(string coreObjPath) {
+        List<string> dirs = new List<string>();
+        HashSet<string> seen = new HashSet<string>();
+
+        if (coreObjPath != null && coreObjPath.Length > 0) {
+            string coreDir = Path.GetDirectoryName(coreObjPath);
+            RuntimeLocator.AddDirIfExists(coreDir, seen, dirs);
+            RuntimeLocator.AddDirIfExists(Path.Combine(coreDir, "rt_cache"), seen, dirs);
+        }
+
+        string procPath = Environment.ProcessPath;
+        if (procPath != null && procPath.Length > 0) {
+            string exeDir = Path.GetDirectoryName(procPath);
+            if (exeDir != null && exeDir.Length > 0) {
+                string ed = exeDir.Replace("\\", "/");
+                RuntimeLocator.AddDirIfExists(ed + "/rt_cache", seen, dirs);
+                RuntimeLocator.AddDirIfExists(ed, seen, dirs);
+                RuntimeLocator.AddDirIfExists(ed + "/../build/rt_cache", seen, dirs);
+                RuntimeLocator.AddDirIfExists(ed + "/../build", seen, dirs);
+                RuntimeLocator.AddDirIfExists(ed + "/../../build/rt_cache", seen, dirs);
+                RuntimeLocator.AddDirIfExists(ed + "/../../build", seen, dirs);
+                RuntimeLocator.AddDirIfExists(ed + "/../lib", seen, dirs);
+            }
+        }
+
+        RuntimeLocator.AddDirIfExists("build/rt_cache", seen, dirs);
+        RuntimeLocator.AddDirIfExists("build", seen, dirs);
+        RuntimeLocator.AddDirIfExists("../build/rt_cache", seen, dirs);
+        RuntimeLocator.AddDirIfExists("../build", seen, dirs);
+        RuntimeLocator.AddDirIfExists("../../build/rt_cache", seen, dirs);
+        RuntimeLocator.AddDirIfExists("../../build", seen, dirs);
+        RuntimeLocator.AddDirIfExists("_scratch", seen, dirs);
+        RuntimeLocator.AddDirIfExists(".", seen, dirs);
+        return dirs;
+    }
+
+    private static List<string> CollectCrossSearchDirs(TargetSpec target, string coreObjPath, bool includeCache = true) {
+        List<string> dirs = new List<string>();
+        HashSet<string> seen = new HashSet<string>();
+        string sub = RuntimeLocator.ToolchainSubdir(target);
+        string rid = RuntimeLocator.TargetRid(target);
+        string envTc = Environment.GetEnvironmentVariable("ZAN_TOOLCHAIN_DIR");
+        if (envTc != null && envTc.Length > 0) {
+            RuntimeLocator.AddDirIfExists(RuntimeLocator.TrimTrailingSlash(envTc.Replace("\\", "/")) + "/" + sub, seen, dirs);
+        }
+        if (includeCache) {
+            RuntimeLocator.AddDirIfExists(RuntimeBuilder.ResolveCacheDir(target), seen, dirs);
+        }
+
+        if (coreObjPath != null && coreObjPath.Length > 0) {
+            RuntimeLocator.AddDirIfExists(Path.GetDirectoryName(coreObjPath), seen, dirs);
+        }
+
+        string procPath = Environment.ProcessPath;
+        if (procPath != null && procPath.Length > 0) {
+            string exeDir = Path.GetDirectoryName(procPath);
+            if (exeDir != null && exeDir.Length > 0) {
+                string ed = exeDir.Replace("\\", "/");
+                RuntimeLocator.AddDirIfExists(ed + "/" + sub, seen, dirs);
+                RuntimeLocator.AddDirIfExists(ed + "/" + rid, seen, dirs);
+                RuntimeLocator.AddDirIfExists(ed + "/../toolchain/" + sub, seen, dirs);
+                RuntimeLocator.AddDirIfExists(ed + "/../../toolchain/" + sub, seen, dirs);
+                RuntimeLocator.AddDirIfExists(ed + "/cross/" + rid, seen, dirs);
+            }
+        }
+
+        RuntimeLocator.AddDirIfExists("build/" + sub, seen, dirs);
+        RuntimeLocator.AddDirIfExists("build/cross/" + rid, seen, dirs);
+        RuntimeLocator.AddDirIfExists("build/cross/" + sub, seen, dirs);
+        RuntimeLocator.AddDirIfExists("toolchain/" + sub, seen, dirs);
+        RuntimeLocator.AddDirIfExists("toolchain/" + rid, seen, dirs);
+        return dirs;
+    }
+
+    /// <summary>
+    /// --runtime-from-source: true when the program itself (runtime sources excluded) needs
+    /// the IO reactor/async driver -- the condition under which the prebuilt link pulls
+    /// zanrt_io_mt and, through its zan__crash_install import, the crash reporter.
+    /// </summary>
+    public static bool ProgramNeedsIoRuntime(MirModule mir) {
+        RuntimeNeeds needs = RuntimeLocator.ScanMirRuntimeNeeds(mir);
+        return needs.Io || needs.Async;
+    }
+
+    public static RuntimeNeeds ScanMirRuntimeNeeds(MirModule mir) {
+        RuntimeNeeds needs = new RuntimeNeeds();
+        if (mir == null || mir.Funcs == null || mir.Interner == null) { return needs; }
+
+        for (int i = 0; i < mir.Funcs.Count; i = i + 1) {
+            MirFunc fn = mir.Funcs[i];
+            if (fn == null || fn.IsPruned) { continue; }
+            if (mir.RuntimeSourceFlagsOf(fn) != 0) { continue; }
+            if (!fn.IsExtern) {
+                if (fn.IsAsync) {
+                    needs.Async = true;
+                }
+                if (!needs.Async || !needs.Sync) {
+                    for (int b = 0; b < fn.Blocks.Count && (!needs.Async || !needs.Sync); b = b + 1) {
+                        MirBlock blk = fn.Blocks[b];
+                        for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                            MirOp op = blk.Insts[k].Op;
+                            if (op == MirOp.Await || op == MirOp.AsyncFrameAlloc ||
+                                op == MirOp.AsyncSuspend || op == MirOp.AsyncComplete ||
+                                op == MirOp.AsyncWait || op == MirOp.BlockingStart) {
+                                needs.Async = true;
+                                if (op == MirOp.BlockingStart) { needs.Io = true; }
+                                if (needs.Sync) { break; }
+                            }
+                            if (op == MirOp.Call && mir.Symbols != null) {
+                                MirInst ci = blk.Insts[k];
+                                if ((ci.Flags & MirInstFlags.DirectFuncId()) == 0 && ci.SymId > 0) {
+                                    Symbol cs = mir.Symbols.GetSymbol(ci.SymId);
+                                    IntrinsicKind ik = (IntrinsicKind)cs.IntrinsicId;
+                                    if (ik == IntrinsicKind.None) {
+                                        ik = IntrinsicCatalog.ResolveSymbol(mir.Symbols, mir.Interner, ci.SymId);
+                                    }
+                                    if (IntrinsicCatalog.IsAsyncTask(ik) || ik == IntrinsicKind.TaskCancel) {
+                                        needs.Async = true;
+                                    } else if (ik == IntrinsicKind.EnvExeDir) {
+                                        needs.Sync = true;
+                                    }
+                                    if (needs.Async && needs.Sync) { break; }
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            // Bodiless intrinsic declarations (Environment.ExeDir) are reached by direct calls,
+            // which the call-site scan above skips: the declaration itself names the need.
+            if (fn.SymId > 0 && mir.Symbols != null) {
+                IntrinsicKind dk = (IntrinsicKind)mir.Symbols.GetSymbol(fn.SymId).IntrinsicId;
+                if (dk == IntrinsicKind.None) {
+                    dk = IntrinsicCatalog.ResolveSymbol(mir.Symbols, mir.Interner, fn.SymId);
+                }
+                if (IntrinsicCatalog.IsAsyncTask(dk)) {
+                    needs.Async = true;
+                    continue;
+                }
+                if (dk == IntrinsicKind.EnvExeDir) {
+                    needs.Sync = true;
+                    continue;
+                }
+            }
+            string sym = "";
+            if (fn.ExternSymbolId > 0) {
+                sym = mir.Interner.Get(fn.ExternSymbolId);
+            }
+            if ((sym == null || sym.Length == 0) && fn.NameId > 0) {
+                sym = mir.Interner.Get(fn.NameId);
+            }
+            if (sym == null || sym.Length == 0) { continue; }
+
+            if (sym.StartsWith("zan_sock_") || sym.StartsWith("zan_gate_") ||
+                sym.StartsWith("zan_tcp_") || sym.StartsWith("zan_udp_") ||
+                sym.StartsWith("zan_tls_") || sym.StartsWith("zan_http_") ||
+                sym == "zan_cpu_count" || sym == "zan_co_sync_sleep" ||
+                (sym.StartsWith("zan_io_") && !sym.StartsWith("zan_io_print"))) {
+                needs.Io = true;
+            }
+            if (sym.StartsWith("zan_atomic_") || sym.StartsWith("zan_mutex_") ||
+                sym.StartsWith("zan_thread_") || sym.StartsWith("zan_sync_") ||
+                sym.StartsWith("zan_proc_") || sym.StartsWith("zan_shm_") ||
+                sym.StartsWith("zan_cond_") || sym.StartsWith("zan_rwlock_") ||
+                sym.StartsWith("zan_sem_") || sym.StartsWith("zan_dispatch_") ||
+                sym.StartsWith("zan_shared_") || sym.StartsWith("zan_mmap_") ||
+                sym.StartsWith("zan_monotonic_") || sym.StartsWith("zan_ui_") ||
+                sym.StartsWith("zan_parallel_") || sym.StartsWith("zan_monitor_") ||
+                sym.StartsWith("zan_stopwatch_") || sym.StartsWith("zan_backend_") ||
+                sym.StartsWith("zan_plat_") || sym.StartsWith("zan_exe_") ||
+                sym.StartsWith("zan_dir_") || sym == "zan_obj_slot_is_string") {
+                needs.Sync = true;
+            }
+            if (sym.StartsWith("zan_file_") || sym.StartsWith("zan_pkg_")) {
+                needs.File = true;
+            }
+            if (sym.StartsWith("zan_decimal_") || sym.Contains("zan_decimal_")) {
+                needs.Decimal = true;
+            }
+            if (sym == "zan_embed_register") {
+                needs.Embed = true;
+            }
+            if (sym.StartsWith("zan_inflate") || sym.StartsWith("zan_embed_") ||
+                sym == "zan_embed_decode" || sym == "zan_embed_rawlen" || sym == "zan_embed_uncrypt") {
+                needs.Inflate = true;
+            }
+            if (sym.StartsWith("zan_co_")) {
+                needs.Co = true;
+            }
+        }
+        return needs;
+    }
+
+    private static void AddDirIfExists(string dir, HashSet<string> seen, List<string> outDirs) {
+        if (dir == null || dir.Length == 0) { return; }
+        string clean = RuntimeLocator.TrimTrailingSlash(dir.Replace("\\", "/"));
+        if (!Directory.Exists(clean)) { return; }
+        if (seen.Add(RuntimeLocator.CanonicalKey(clean))) {
+            outDirs.Add(clean);
+        }
+    }
+
+    private static string CanonicalKey(string path) {
+        if (path == null || path.Length == 0) { return ""; }
+        string full = Path.GetFullPath(path).Replace("\\", "/");
+        return OperatingSystem.IsWindows() ? full.ToLower() : full;
+    }
+
+    private static string TrimTrailingSlash(string path) {
+        if (path == null || path.Length <= 1) { return path != null ? path : ""; }
+        int end = path.Length;
+        while (end > 1 && (path[end - 1] & 255) == 47) {
+            if (end == 3 && (path[1] & 255) == 58) { break; }
+            end = end - 1;
+        }
+        return end == path.Length ? path : path.Substring(0, end);
+    }
+
+    private static List<string> SplitByChar(string s, int sep) {
+        List<string> result = new List<string>();
+        int start = 0;
+        for (int i = 0; i <= s.Length; i = i + 1) {
+            if (i == s.Length || (s[i] & 255) == sep) {
+                if (i > start) {
+                    result.Add(s.Substring(start, i - start));
+                }
+                start = i + 1;
+            }
+        }
+        return result;
+    }
+}

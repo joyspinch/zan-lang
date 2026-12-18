@@ -1,0 +1,161 @@
+using System;
+using Zan.Json;
+using Zan.Gui.Charts;
+
+namespace Conf;
+
+// ChartGeoJson 解析的可观察行为：明文 GeoJSON（Polygon 部件内第 2
+// 条环记洞、MultiPolygon 多部件）与 echarts UTF8Encoding 压缩形态
+// （zigzag + 累加 + 1/scale 度）都归一到 0.01° 整数、y = -纬度×100
+// 屏幕系（北朝上）；properties.value 透传；坏结构/空要素返回空表。
+class Program {
+    static void Main() {
+        // 明文：A 是带洞 Polygon（外环 4 点 + 洞 4 点），
+        // B 是双部件 MultiPolygon（第二部件在西南负象限）。
+        List<ChartMapRegion> plain = ChartGeoJson.ParseText(
+            "{\"type\":\"FeatureCollection\",\"features\":["
+            + "{\"type\":\"Feature\",\"properties\":{\"name\":\"A\",\"value\":5},"
+            + "\"geometry\":{\"type\":\"Polygon\",\"coordinates\":["
+            + "[[10.0,20.0],[10.5,20.0],[10.5,20.25],[10.0,20.25]],"
+            + "[[10.2,20.05],[10.3,20.05],[10.3,20.15],[10.2,20.15]]]}},"
+            + "{\"type\":\"Feature\",\"properties\":{\"name\":\"B\"},"
+            + "\"geometry\":{\"type\":\"MultiPolygon\",\"coordinates\":["
+            + "[[[0.0,0.0],[1.0,0.0],[1.0,1.0],[0.0,1.0]]],"
+            + "[[[-2.0,-2.0],[-1.5,-2.0],[-1.5,-1.5]]]]}}]}");
+        Console.WriteLine("plain:" + Convert.ToString(plain.Count));
+        Dump(plain);
+        if (plain[0].missing || !plain[1].missing) { throw new Exception("GeoJSON missing value"); }
+        ChartMaps.RegisterRegions("regional", plain);
+        ChartOption option = ChartOption.FromJson("{\"animationDuration\":450,\"series\":[{"
+            + "\"type\":\"map\",\"map\":\"regional\",\"selectedMode\":\"single\",\"roam\":true,"
+            + "\"data\":[{\"name\":\"A\",\"value\":null},{\"name\":\"B\",\"value\":0},{\"name\":\"B\",\"value\":42}]}]}");
+        if (!option.roam || !option.mapSelect || option.animMs != 450) { throw new Exception("map options"); }
+        ChartOption copy = option.Clone();
+        List<ChartMapRegion> bound = copy.series[0].regions;
+        if (!bound[0].missing || bound[1].missing || bound[1].value != 0 || !plain[1].missing
+            || plain[0].value != 5 || plain[0].missing) { throw new Exception("map zero, gap or source aliasing"); }
+        if (ChartView.MapRamp(null, 1000000000, 0, 2000000000) != ChartView.MapRamp(null, 1, 0, 2)) {
+            throw new Exception("map ramp overflow");
+        }
+
+        // 编码形态：坐标对是 (dx,dy)，环串 "T@@XS@@W" = (10,0)(0,12)
+        // (-10,0)(0,-12)，zigzag 后 'T'=20→10、'X'=24→12、'S'=19→-10、
+        // 'W'=23→-12，起点 [10240,5120] = 10.0°E,5.0°N（UTF8Scale 默认
+        // 1024）；D 验证 MultiPolygon 的 offsets 逐部件索引与负 dx。
+        List<ChartMapRegion> enc = ChartGeoJson.ParseText(
+            "{\"type\":\"FeatureCollection\",\"UTF8Encoding\":true,\"features\":["
+            + "{\"type\":\"Feature\",\"properties\":{\"name\":\"C\",\"value\":77},"
+            + "\"geometry\":{\"type\":\"Polygon\",\"coordinates\":[\"T@@XS@@W\"],"
+            + "\"encodeOffsets\":[[10240,5120]]}},"
+            + "{\"type\":\"Feature\",\"properties\":{\"name\":\"D\"},"
+            + "\"geometry\":{\"type\":\"MultiPolygon\",\"coordinates\":["
+            + "[\"T@@XW@\"],[\"T@@XW@\"]],"
+            + "\"encodeOffsets\":[[[20480,10240]],[[20480,10240]]]}}]}");
+        Console.WriteLine("enc:" + Convert.ToString(enc.Count));
+        Dump(enc);
+
+        // 坏结构：非对象、无 features、环不足 3 点——全部空表。
+        Console.WriteLine("bad1:" + Convert.ToString(ChartGeoJson.ParseText("[]").Count));
+        Console.WriteLine("bad2:" + Convert.ToString(
+            ChartGeoJson.ParseText("{\"type\":\"FeatureCollection\",\"features\":[]}").Count));
+        Console.WriteLine("bad3:" + Convert.ToString(ChartGeoJson.ParseText(
+            "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\","
+            + "\"properties\":{\"name\":\"E\"},\"geometry\":{\"type\":\"Polygon\","
+            + "\"coordinates\":[[[1.0,2.0],[3.0,4.0]]]}}]}").Count));
+        Console.WriteLine("bad4:" + Convert.ToString(ChartGeoJson.ParseText("").Count));
+        CheckTextCompatibility();
+    }
+
+    static void CheckTextCompatibility() {
+        string coordinates = "[[[0,0],[1,0],[1,0],[true,\"1.005\"],[178.125,-1.125]]]";
+        string feature = "\"type\":\"Feature\",\"properties\":{\"n\\u0061me\":\"\\u4e2d\\n\\ud83d\\ude00\","
+        + "\"name\":\"ignored\",\"value\":1e2,\"value\":42},\"geometry\":{\"type\":\"Polyg\\u006fn\","
+        + "\"coordinates\":" + coordinates + "}";
+        string encoded = "{\"type\":\"Feature\",\"UTF8Encoding\":\"true\",\"UTF8Scale\":1.024e3,"
+        + "\"geometry\":{\"type\":\"Polygon\",\"coordinates\":[\"T@@XS@@W\",[null,[],[0,0],[2,0],[0,2]]],"
+        + "\"encodeOffsets\":[[1e2,\"5.9\"]]}}";
+        string[] samples = new string[] {
+            "{" + feature + "}",
+            "{" + feature + ",\"features\":[],\"features\":[{" + feature + "}]}",
+            "{" + feature + ",\"features\":{}}",
+            "{\"features\":[null,{\"geometry\":null},{" + feature + "}],\"features\":[]}",
+            "{" + feature + ",\"extras\":[],\"missing\":",
+            "{" + feature + "} trailing",
+            "{" + feature.Replace("\\n", "\\q") + "}",
+            "{" + feature.Replace("[1,0]", "[-.5,0]") + "}",
+            encoded,
+            encoded.Replace("\"true\"", "1e-2").Replace("1.024e3", "\"\""),
+            encoded.Replace("\"true\"", "0e2"),
+            encoded.Replace("\"Polygon\"", "\"Unknown\""),
+            encoded.Replace("[[1e2,\"5.9\"]]", "{\"offset\":[0,0]}"),
+            encoded.Replace("T@@XS@@W", "\\u0054@@X\\u0053@@W"),
+            "{\"type\":\"Feature\",\"UTF8Encoding\":true,\"geometry\":{\"type\":\"MultiPolygon\","
+            + "\"coordinates\":[null,[\"bad\",\"T@@XS@@W\"],[\"T@@XW@\"],[\"T@@XW@\"]],"
+            + "\"encodeOffsets\":[null,[null,[10240,5120]],[[20480,10240]]]}}"
+        };
+        // Leading JSON whitespace puts the same document on either side of the tape threshold.
+        string padding = "".PadLeft(16384);
+        for (int i = 0; i < samples.Length; i++) {
+            string label = Convert.ToString(i);
+            CheckText(samples[i], label);
+            CheckText(padding + samples[i], "tape " + label);
+        }
+
+        int depth = JsonReader.MaxDepth;
+        try {
+            // An over-depth value ahead of geometry can stop the lenient reader early.
+            JsonReader.MaxDepth = 5;
+            CheckText(padding + "{\"other\":[[[[[5]]]]]," + feature + "}", "over-depth value");
+            CheckText(padding + "{\"other\":[[[[[]]]]]," + feature + "}", "empty boundary container");
+        } finally { JsonReader.MaxDepth = depth; }
+
+        int tapeDepth = JsonDoc.MaxDepth;
+        try {
+            JsonDoc.MaxDepth = -1;
+            CheckText(padding + samples[0], "negative tape depth");
+        } finally { JsonDoc.MaxDepth = tapeDepth; }
+    }
+
+    static void CheckText(string json, string label) {
+        List<ChartMapRegion> want = ChartGeoJson.Parse(JsonValue.ParseLenient(json));
+        List<ChartMapRegion> got = ChartGeoJson.ParseText(json);
+        if (want.Count != got.Count) { throw new Exception("GeoJSON regions " + label); }
+        for (int i = 0; i < want.Count; i++) {
+            ChartMapRegion a = want[i];
+            ChartMapRegion b = got[i];
+            if (a.name != b.name || a.value != b.value || a.missing != b.missing || a.rings.Count != b.rings.Count) {
+                throw new Exception("GeoJSON region " + label);
+            }
+            for (int j = 0; j < a.rings.Count; j++) {
+                ChartMapRing x = a.rings[j];
+                ChartMapRing y = b.rings[j];
+                if (x.hole != y.hole || x.points.Count != y.points.Count) {
+                    throw new Exception("GeoJSON ring " + label);
+                }
+                for (int k = 0; k < x.points.Count; k++) {
+                    if (x.points[k].x != y.points[k].x || x.points[k].y != y.points[k].y) {
+                        throw new Exception("GeoJSON point " + label);
+                    }
+                }
+            }
+        }
+    }
+
+    // 每区域一行 name:value:rings，每环一行 点数:hole:首点x:y:末点x:y。
+    static void Dump(List<ChartMapRegion> rs) {
+        for (int i = 0; i < rs.Count; i = i + 1) {
+            ChartMapRegion r = rs[i];
+            Console.WriteLine(r.name + ":" + Convert.ToString(r.value)
+                + ":r" + Convert.ToString(r.rings.Count));
+            for (int k = 0; k < r.rings.Count; k = k + 1) {
+                List<ChartMapPoint> ps = r.rings[k].points;
+                Console.WriteLine("r" + Convert.ToString(k) + ":"
+                    + Convert.ToString(ps.Count) + ":"
+                    + (r.rings[k].hole ? "hole" : "outer") + ":"
+                    + Convert.ToString(ps[0].x) + ":" + Convert.ToString(ps[0].y) + ":"
+                    + Convert.ToString(ps[ps.Count - 1].x) + ":"
+                    + Convert.ToString(ps[ps.Count - 1].y));
+            }
+        }
+    }
+}

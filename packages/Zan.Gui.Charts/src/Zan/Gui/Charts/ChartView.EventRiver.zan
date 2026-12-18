@@ -1,0 +1,175 @@
+using System;
+using Zan.Json;
+using Zan.Gui;
+
+namespace Zan.Gui.Charts;
+
+public partial class ChartView {
+    // ---- Event River（ECharts type 'eventRiver'；时间轴上的堆叠带） ----
+
+    // 事件带波浪振幅：height/5，钳在 [1, height/2]；h < 2 时
+    // 无波浪（返回 0）。
+    public static int EventRiverWaveAmp(int height) {
+        if (height < 2) { return 0; }
+        int amp = height / 5;
+        if (amp < 1) { amp = 1; }
+        if (amp > height / 2) { amp = height / 2; }
+        return amp;
+    }
+
+    // bands 按时间排序后，不能再用 band 下标取色；否则输入
+    // 未按时间升序时图例与实际事件带会交换颜色。按图例去重
+    // 顺序映射名称，保证图例、带和 tooltip 共用稳定色彩身份。
+    public static int EventRiverColorIndex(List<string> names, string name) {
+        for (int i = 0; i < names.Count; i = i + 1) {
+            if (names[i] == name) { return i; }
+        }
+        return 0;
+    }
+
+    // Event River 渲染入口：events 经 EventRiverLayout 按时间
+    // 布局成堆叠波浪带，从左向右按 g 揭示；右侧去重图例（上限
+    // 8 条）与时间轴端点标签；带矩形命中（EventBand 事件，
+    // dataIndex 用排序前的源 events 下标）+ tooltip。
+    public static void DrawEventRiver(App app, int x, int y, int w, int h,
+    ChartOption o, int g) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        ChartPreparedPanel panel = ChartView.PaintPanel(o, x, y, w, h);
+        ChartEventRiverGeometry geometry = panel != null ? panel.eventRiverGeometry : null;
+        if (geometry == null) { return; }
+        if (geometry.layout == null) { return; }
+        ChartView.PanelHead(app, x, y, w, h, o.title);
+        ChartSeries lead = geometry.lead;
+        if (lead != null && lead.hidden) { return; }
+        int pad = geometry.pad;
+        int top = geometry.top;
+        int legendW = geometry.legendW;
+        List<string> legNames = geometry.legNames;
+        int contentH = geometry.contentH;
+        EventRiverLayout layout = geometry.layout;
+        int n = geometry.n;
+        int plotW = geometry.plotW;
+        int revealFront = geometry.revealFront;
+        ChartRenderContext ctx = ChartView.EnsureRenderScratch();
+        List<int> px = ctx.pooledPx;
+        List<int> py = ctx.pooledPy;
+        int bandFs = ChartFonts.SeriesLabel(app);
+        int bandFh = Canvas.FontHeight(bandFs);
+        int bandLabelFg = Style.Part(app, "chart", "label", "", "", "", Style.SNormal()).FgOr(0);
+
+        ChartHit erHit = ChartView.PaintHit(app, ChartElementType.EventBand);
+        bool erDark = app.HostIsDark();
+        int strokeBase = app.Scale(1);
+        if (strokeBase < 1) { strokeBase = 1; }
+        ChartView.PushPlotClip(app, x + pad, top, plotW, contentH);
+        for (int i = 0; i < n; i = i + 1) {
+            EventBand b = layout.bands[i];
+            int x0 = b.x0;
+            int x1 = b.x1;
+            if (x0 >= revealFront) { continue; }
+            if (x1 > revealFront) { x1 = revealFront; }
+            if (x1 <= x0 || b.h < 1) { continue; }
+
+            int col = ChartColor.Palette(t, ChartView.EventRiverColorIndex(legNames, b.name));
+            bool active = erHit != null && b.src == erHit.dataIndex;
+            int fillCol = active ? ChartColor.HoverTint(col, erDark) : col;
+            int fillAlpha = active ? 235 : (erHit != null ? 140 : 200);
+
+            // 波浪轮廓：先构造闭合波浪多边形再扫描填充，避免实心矩形在波谷处外泄。
+            int steps = (x1 - x0) / 8;
+            if (steps < 4) { steps = 4; }
+            if (steps > 64) { steps = 64; }
+            px.Clear();
+            py.Clear();
+            int period = (b.x1 - b.x0) / 2;
+            if (period < 24) { period = 24; }
+            int amp = ChartView.EventRiverWaveAmp(b.h);
+            int phase = b.row * 40;
+            int yc = b.y + b.h / 2;
+            int topBase = b.y + amp;
+            int bottomBase = b.y + b.h - amp;
+            for (int s = 0; s <= steps; s = s + 1) {
+                int sx = x0 + (x1 - x0) * s / steps;
+                int deg = phase + (sx - b.x0) * 360 / period;
+                int off = amp * ChartView.SinDeg(deg) / 1000;
+                px.Add(sx);
+                py.Add(topBase - off);
+            }
+            for (int s = steps; s >= 0; s = s - 1) {
+                int sx = x0 + (x1 - x0) * s / steps;
+                int deg = phase + (sx - b.x0) * 360 / period;
+                int off = amp * ChartView.SinDeg(deg + 180) / 1000;
+                px.Add(sx);
+                py.Add(bottomBase + off);
+            }
+            ChartView.FillPolyScan(c, px, py, fillCol, fillAlpha, false);
+            // DrawPolyline 没有隐式闭合；补回首点，避免左侧边界断线。
+            if (px.Count > 0) {
+                px.Add(px[0]);
+                py.Add(py[0]);
+            }
+            c.DrawPolyline(px, py, fillCol, active ? strokeBase + app.Scale(1) : strokeBase);
+
+            // 带内标签：名称（放得下时）。
+            string lbl = b.name;
+            int tw = Canvas.MeasureText(lbl, bandFs);
+            int lx = x0 + app.Scale(4);
+            int ly = yc - bandFh / 2;
+            if (tw + app.Scale(8) <= x1 - x0) {
+                c.DrawText(lx, ly, lbl, ChartColor.ContrastFg(col), bandFs);
+            }
+        }
+        c.PopClip();
+
+        // 时间轴端点标签（确定性整数时间）。
+        int axisFs = ChartFonts.AxisLabel(app);
+        string lt = Convert.ToString(layout.t0);
+        string rt = Convert.ToString(layout.t1);
+        StyleBox sAxis = Style.Part(app, "chart", "axis", "", "", "",
+        Style.SNormal());
+        int axY = top + contentH - app.Scale(4);
+        c.DrawText(x + pad, axY, lt, sAxis.FgOr(0), axisFs);
+        int rtw = Canvas.MeasureText(rt, axisFs);
+        c.DrawText(x + pad + plotW - rtw, axY, rt, sAxis.FgOr(0), axisFs);
+
+        // 图例（右侧色块栏）。
+        if (legendW > 0) {
+            int lx = x + (w - legendW);
+            int ly = Chart.LegendStartY(app, y, top);
+            int sw = app.Scale(12);
+            int lh = Canvas.FontHeight(axisFs) + app.Scale(6);
+            int legFg = Style.Part(app, "chart", "legend", "", "", "", Style.SNormal()).FgOr(bandLabelFg);
+            for (int j = 0; j < legNames.Count; j = j + 1) {
+                int lcol = ChartColor.Palette(t, j);
+                c.FillRoundRect(lx, ly + app.Scale(2), sw, sw,
+                t.borderRadiusSmall, lcol);
+                c.DrawText(lx + sw + app.Scale(6), ly + app.Scale(1),
+                legNames[j], legFg, axisFs);
+                ly = ly + lh;
+            }
+        }
+
+        // 命中几何与 tooltip 展示解耦：关闭 tooltip 不能关闭
+        // 事件带的 Hover/MouseOut/Click 事件。
+        int mx = ChartView.PointerX(app);
+        int my = ChartView.PointerY(app);
+        ChartHit hit = ChartView.PaintHit(app, ChartElementType.EventBand);
+        int best = -1;
+        if (hit != null) {
+            for (int i = 0; i < n; i = i + 1) {
+                if (layout.bands[i].src == hit.dataIndex) { best = i; break; }
+            }
+        }
+        if (best >= 0) {
+            EventBand hb = layout.bands[best];
+            int col = ChartColor.Palette(t, ChartView.EventRiverColorIndex(legNames, hb.name));
+            if (o.showTooltip) {
+                List<TooltipRow> rows = new List<TooltipRow>{
+                    TooltipRow.Of(0, o.title),
+                    TooltipRow.KeyVal(col, hb.name, Chart.Commas(hb.value)) };
+                ChartView.TooltipCard(app, mx, my, x + w, rows);
+            }
+            }
+        }
+    }

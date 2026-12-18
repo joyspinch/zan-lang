@@ -1,0 +1,317 @@
+#if IOS
+using System;
+using System.Runtime.InteropServices;
+using Zan.Gui;
+using Zan.Gui.Backend;
+
+namespace Zan.Gui.Platform.Ios;
+
+// 宿主入口与应用生命周期。
+//   编译器在 iOS 目标上见到导出符号 zan_ios_host_main 时，main 完成运行时与静态初始化后改调它，
+//   并把「建 argv 数组 + 调用户 Main」那半段封成 userMain 函数指针交过来（MirCodegen.EmitHostHandoff）。
+//   这里在 8 MiB 栈的宿主线程上跑 userMain，主线程进入 UIApplicationMain（永不返回）；Main 返回即退出进程。
+public partial class IosPlatform {
+    private static nint userMainFn = (nint)0;
+    private static nint fnUiApplicationMain = (nint)0;
+    private static nint fnClassAddMethod = (nint)0;
+    private static nint fnClassGetInstanceMethod = (nint)0;
+    private static nint fnMethodGetImplementation = (nint)0;
+    private static bool classesReady = false;
+    private static nint linkTarget = (nint)0;
+
+    [Export("zan_ios_host_main")]
+    public static int HostMain(int argc, nint argv, nint userMain) {
+        IosPlatform.userMainFn = userMain;
+        IosPlatform.ChdirToExecutable(argv);
+        if (!IosPlatform.EnsureObjc() || !IosPlatform.RegisterClasses()) {
+            // 不在 UIKit 进程里（如命令行探针）：退化为直接在当前线程跑 Main。
+            return NativeMemory.InvokeWithCC<int>("c", userMain);
+        }
+        IosPlatform.fnUiApplicationMain = Interop.Symbol(IosPlatform.uikitLib, "UIApplicationMain");
+        if (IosPlatform.fnUiApplicationMain == (nint)0) {
+            return NativeMemory.InvokeWithCC<int>("c", userMain);
+        }
+        IosPlatform.Shared();
+        if (!IosPlatform.StartUserThread()) {
+            return NativeMemory.InvokeWithCC<int>("c", userMain);
+        }
+        nint pool = IosPlatform.PoolPush();
+        nint delegateName = IosPlatform.NsStr("ZanAppDelegate");
+        int rc = NativeMemory.InvokeWithCC<int>("c", IosPlatform.fnUiApplicationMain, argc, argv, (nint)0, delegateName);
+        IosPlatform.PoolPop(pool);
+        return rc;
+    }
+
+    // 与原 C 驱动一致：工作目录切到可执行文件所在的 .app 包内，相对路径资源照常可读。
+    private static void ChdirToExecutable(nint argv) {
+        if (argv == (nint)0) { return; }
+        nint arg0 = Marshal.ReadIntPtr(argv, 0);
+        if (arg0 == (nint)0) { return; }
+        string exe = Marshal.PtrToStringUtf8(arg0);
+        if (exe == null) { return; }
+        int slash = exe.LastIndexOf('/');
+        if (slash <= 0) { return; }
+        nint lib = Interop.Load("/usr/lib/libSystem.B.dylib");
+        nint fnChdir = lib != (nint)0 ? Interop.Symbol(lib, "chdir") : (nint)0;
+        if (fnChdir == (nint)0) { return; }
+        nint dir = Marshal.StringToHGlobalUtf8(exe.Substring(0, slash));
+        if (dir == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", fnChdir, dir);
+        Marshal.FreeHGlobal(dir);
+    }
+
+    // 次线程默认栈只有 512 KiB；用户 Main（含 GUI 布局递归）给足 8 MiB。
+    private static bool StartUserThread() {
+        nint lib = IosPlatform.sysLib;
+        if (lib == (nint)0) { return false; }
+        nint fnAttrInit = Interop.Symbol(lib, "pthread_attr_init");
+        nint fnAttrStack = Interop.Symbol(lib, "pthread_attr_setstacksize");
+        nint fnAttrDestroy = Interop.Symbol(lib, "pthread_attr_destroy");
+        nint fnCreate = Interop.Symbol(lib, "pthread_create");
+        nint fnDetach = Interop.Symbol(lib, "pthread_detach");
+        if (fnAttrInit == (nint)0 || fnCreate == (nint)0) { return false; }
+        nint attr = NativeMemory.Alloc(128);
+        nint tidBox = NativeMemory.Alloc(8);
+        if (attr == (nint)0 || tidBox == (nint)0) { return false; }
+        NativeMemory.Fill(attr, 0, 128);
+        NativeMemory.InvokeWithCC<int>("c", fnAttrInit, attr);
+        if (fnAttrStack != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", fnAttrStack, attr, 8L * 1024L * 1024L);
+        }
+        int rc = NativeMemory.InvokeWithCC<int>("c", fnCreate, tidBox, attr,
+            NativeMemory.FunctionPointer(IosPlatform.UserThreadMain), (nint)0);
+        if (fnAttrDestroy != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnAttrDestroy, attr); }
+        if (rc == 0 && fnDetach != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", fnDetach, Marshal.ReadIntPtr(tidBox, 0));
+        }
+        NativeMemory.Free(attr);
+        NativeMemory.Free(tidBox);
+        return rc == 0;
+    }
+
+    [UnmanagedCallersOnly]
+    private static nint UserThreadMain(nint arg) {
+        int rc = NativeMemory.InvokeWithCC<int>("c", IosPlatform.userMainFn);
+        Environment.Exit(rc);
+        return (nint)0;
+    }
+
+    // ---- 运行时类注册 ----
+    internal static void AddMethod(nint cls, string sel, nint imp, string types) {
+        nint t = Marshal.StringToHGlobalUtf8(types);
+        NativeMemory.InvokeWithCC<int>("c", IosPlatform.fnClassAddMethod, cls, IosPlatform.Sel(sel), imp, t);
+        // 类型串由运行时引用，不释放。
+    }
+
+    internal static nint AllocateClass(string superName, string name) {
+        if (IosPlatform.Cls(name) != (nint)0) { return (nint)0; }
+        nint sup = IosPlatform.Cls(superName);
+        if (sup == (nint)0) { return (nint)0; }
+        nint np = Marshal.StringToHGlobalUtf8(name);
+        return NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(IosPlatform.objcLib, "objc_allocateClassPair"), sup, np, 0L);
+    }
+
+    internal static void RegisterClassPair(nint cls) {
+        NativeMemory.InvokeWithCC<int>("c", Interop.Symbol(IosPlatform.objcLib, "objc_registerClassPair"), cls);
+    }
+
+    internal static void AddProtocol(nint cls, string name) {
+        nint np = Marshal.StringToHGlobalUtf8(name);
+        nint proto = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(IosPlatform.objcLib, "objc_getProtocol"), np);
+        Marshal.FreeHGlobal(np);
+        if (proto != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", Interop.Symbol(IosPlatform.objcLib, "class_addProtocol"), cls, proto);
+        }
+    }
+
+    // 父类某实例方法的现有 IMP（子类覆写后经它转调 super）。
+    internal static nint SuperImp(string superName, string sel) {
+        if (IosPlatform.fnClassGetInstanceMethod == (nint)0 || IosPlatform.fnMethodGetImplementation == (nint)0) { return (nint)0; }
+        nint m = NativeMemory.InvokeWithCC<nint>("c", IosPlatform.fnClassGetInstanceMethod, IosPlatform.Cls(superName), IosPlatform.Sel(sel));
+        return m != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", IosPlatform.fnMethodGetImplementation, m) : (nint)0;
+    }
+
+    private static bool RegisterClasses() {
+        if (IosPlatform.classesReady) { return true; }
+        IosPlatform.fnClassAddMethod = Interop.Symbol(IosPlatform.objcLib, "class_addMethod");
+        IosPlatform.fnClassGetInstanceMethod = Interop.Symbol(IosPlatform.objcLib, "class_getInstanceMethod");
+        IosPlatform.fnMethodGetImplementation = Interop.Symbol(IosPlatform.objcLib, "method_getImplementation");
+        if (IosPlatform.fnClassAddMethod == (nint)0) { return false; }
+
+        nint dc = IosPlatform.AllocateClass("UIResponder", "ZanAppDelegate");
+        if (dc != (nint)0) {
+            IosPlatform.AddMethod(dc, "application:didFinishLaunchingWithOptions:", NativeMemory.FunctionPointer(IosPlatform.AppDidFinishLaunching), "B@:@@");
+            IosPlatform.AddMethod(dc, "window", NativeMemory.FunctionPointer(IosPlatform.AppGetWindow), "@@:");
+            IosPlatform.AddMethod(dc, "setWindow:", NativeMemory.FunctionPointer(IosPlatform.AppSetWindow), "v@:@");
+            IosPlatform.AddMethod(dc, "application:openURL:options:", NativeMemory.FunctionPointer(IosPlatform.AppOpenUrl), "B@:@@@");
+            IosPlatform.AddMethod(dc, "applicationWillResignActive:", NativeMemory.FunctionPointer(IosPlatform.AppWillResignActive), "v@:@");
+            IosPlatform.AddMethod(dc, "applicationDidBecomeActive:", NativeMemory.FunctionPointer(IosPlatform.AppDidBecomeActive), "v@:@");
+            IosPlatform.AddMethod(dc, "applicationDidEnterBackground:", NativeMemory.FunctionPointer(IosPlatform.AppDidEnterBackground), "v@:@");
+            IosPlatform.AddMethod(dc, "applicationWillEnterForeground:", NativeMemory.FunctionPointer(IosPlatform.AppWillEnterForeground), "v@:@");
+            IosPlatform.AddMethod(dc, "applicationWillTerminate:", NativeMemory.FunctionPointer(IosPlatform.AppWillTerminate), "v@:@");
+            IosPlatform.AddProtocol(dc, "UIApplicationDelegate");
+            IosPlatform.RegisterClassPair(dc);
+        }
+
+        nint vc = IosPlatform.AllocateClass("UIViewController", "ZanViewController");
+        if (vc != (nint)0) {
+            IosPlatform.AddMethod(vc, "prefersStatusBarHidden", NativeMemory.FunctionPointer(IosPlatform.VcStatusBarHidden), "B@:");
+            IosPlatform.AddMethod(vc, "preferredStatusBarStyle", NativeMemory.FunctionPointer(IosPlatform.VcStatusBarStyle), "q@:");
+            IosPlatform.AddMethod(vc, "prefersHomeIndicatorAutoHidden", NativeMemory.FunctionPointer(IosPlatform.VcHomeIndicatorHidden), "B@:");
+            IosPlatform.RegisterClassPair(vc);
+        }
+
+        IosPlatform.RegisterViewClass();
+        IosPlatform.RegisterLinkTargetClass();
+        IosPlatform.classesReady = IosPlatform.Cls("ZanAppDelegate") != (nint)0 && IosPlatform.Cls("ZanView") != (nint)0;
+        return IosPlatform.classesReady;
+    }
+
+    // ---- 应用委托 ----
+    // 建全屏 UIWindow + ZanViewController + ZanView，取屏幕比例与最高刷新率，然后放行宿主线程的 CreateWindow。
+    [UnmanagedCallersOnly]
+    private static int AppDidFinishLaunching(nint self, nint cmd, nint app, nint opts) {
+        IosPlatform.LaunchWindow();
+        return 1;
+    }
+
+    private static void LaunchWindow() {
+        nint screen = IosPlatform.Send(IosPlatform.Cls("UIScreen"), "mainScreen");
+        IosRect bounds;
+        bounds.X = 0.0;
+        bounds.Y = 0.0;
+        bounds.W = 390.0;
+        bounds.H = 844.0;
+        double scale = 2.0;
+        if (screen != (nint)0) {
+            IosRect sb = NativeMemory.InvokeWithCC<IosRect>("c", IosPlatform.fnObjcMsgSendStret, screen, IosPlatform.Sel("bounds"));
+            if (sb.W >= 100.0 && sb.H >= 100.0) { bounds = sb; }
+            double s = IosPlatform.GetDouble(screen, "nativeScale");
+            if (s < 1.0) { s = IosPlatform.GetDouble(screen, "scale"); }
+            if (s >= 1.0) { scale = s; }
+            if (IosPlatform.Responds(screen, "maximumFramesPerSecond")) {
+                long fps = IosPlatform.GetLong(screen, "maximumFramesPerSecond");
+                if (fps > 1L && fps <= 1000L) { IosPlatform.maxFps = (int)fps; }
+            }
+        }
+        IosPlatform.scaleF = scale;
+        IosPlatform.scalePct = (int)(scale * 100.0 + 0.5);
+        IosPlatform p = IosPlatform.Shared();
+        p.dpiScale = IosPlatform.scalePct;
+        p.clientWidth = (int)(bounds.W * scale + 0.5);
+        p.clientHeight = (int)(bounds.H * scale + 0.5);
+
+        nint win = NativeMemory.InvokeWithCC<nint>("c", IosPlatform.fnObjcMsgSend,
+            IosPlatform.Send(IosPlatform.Cls("UIWindow"), "alloc"), IosPlatform.Sel("initWithFrame:"), bounds);
+        nint vcCls = IosPlatform.Cls("ZanViewController");
+        if (vcCls == (nint)0) { vcCls = IosPlatform.Cls("UIViewController"); }
+        nint vc = IosPlatform.Send(IosPlatform.Send(vcCls, "alloc"), "init");
+        nint view = NativeMemory.InvokeWithCC<nint>("c", IosPlatform.fnObjcMsgSend,
+            IosPlatform.Send(IosPlatform.Cls("ZanView"), "alloc"), IosPlatform.Sel("initWithFrame:"), bounds);
+        IosPlatform.SendDouble(view, "setContentScaleFactor:", scale);
+        IosPlatform.SendBool(view, "setMultipleTouchEnabled:", true);
+        IosPlatform.SendBool(view, "setOpaque:", true);
+        IosPlatform.Send1(view, "setBackgroundColor:", IosPlatform.Send(IosPlatform.Cls("UIColor"), "blackColor"));
+        // 视图随控制器根视图铺满（旋转、分屏时由 UIKit 改尺寸，layoutSubviews 回报）。
+        IosPlatform.SendLong(view, "setAutoresizingMask:", 18L);
+        IosPlatform.Send1(vc, "setView:", view);
+        IosPlatform.Send1(win, "setRootViewController:", vc);
+        IosPlatform.uiWindow = win;
+        IosPlatform.uiController = vc;
+        IosPlatform.uiView = view;
+        IosPlatform.Send(win, "makeKeyAndVisible");
+        IosPlatform.EnsurePresentLayer();
+        IosPlatform.RefreshGeometry();
+        p.visible = true;
+        p.focused = true;
+        IosPlatform.attached = true;
+        p.PushEvent(14, 0, 0, 0, 0, 0, 0, p.primaryWin);
+    }
+
+    [UnmanagedCallersOnly]
+    private static nint AppGetWindow(nint self, nint cmd) { return IosPlatform.uiWindow; }
+
+    [UnmanagedCallersOnly]
+    private static void AppSetWindow(nint self, nint cmd, nint win) { IosPlatform.uiWindow = win; }
+
+    [UnmanagedCallersOnly]
+    private static int AppOpenUrl(nint self, nint cmd, nint app, nint url, nint opts) {
+        IosPlatform.PushOpenUrl(IosPlatform.ReadNsString(IosPlatform.Send(url, "absoluteString")));
+        return 1;
+    }
+
+    // 失活（来电、控制中心、切后台前）：失焦 kind 9，取消进行中的触摸与输入法会话；停 GPU 提交
+    // （宿主线程正在 GL 段则同步等它 glFinish，见 IosGpuGate），失活期间 IsVisible = false，宿主循环停帧。
+    [UnmanagedCallersOnly]
+    private static void AppWillResignActive(nint self, nint cmd, nint app) {
+        IosPlatform p = IosPlatform.shared;
+        if (p == null) { return; }
+        p.focused = false;
+        IosPlatform.SuspendGpu();
+        IosPlatform.ImeSuspend(true);
+        IosPlatform.TouchCancelAll();
+        p.PushEvent(9, 0, 0, 0, 0, 0, 0, p.primaryWin);
+    }
+
+    [UnmanagedCallersOnly]
+    private static void AppDidBecomeActive(nint self, nint cmd, nint app) {
+        IosPlatform p = IosPlatform.shared;
+        if (p == null) { return; }
+        p.focused = true;
+        IosPlatform.ResumeGpu();
+        IosPlatform.ImeSuspend(false);
+        p.PushEvent(14, 0, 0, 0, 0, 0, 0, p.primaryWin);
+    }
+
+    // 后台不得再做 GPU 提交：标记不可见并再过一次 GPU 闸门（失活时通常已挂起；宿主若又进了 GL 段就再等一次），
+    // 宿主循环停帧（IsVisible = false 时只等事件），上屏/GL 槽/MakeCurrent 一律跳过。恢复在 applicationDidBecomeActive:，
+    // 首帧整帧重画（kind 14）。
+    [UnmanagedCallersOnly]
+    private static void AppDidEnterBackground(nint self, nint cmd, nint app) {
+        IosPlatform p = IosPlatform.shared;
+        if (p == null) { return; }
+        p.visible = false;
+        IosPlatform.SuspendGpu();
+        p.PushEvent(9, 0, 0, 0, 0, 0, 0, p.primaryWin);
+    }
+
+    [UnmanagedCallersOnly]
+    private static void AppWillEnterForeground(nint self, nint cmd, nint app) {
+        IosPlatform p = IosPlatform.shared;
+        if (p == null) { return; }
+        p.visible = true;
+        IosPlatform.RefreshGeometry();
+        p.PushEvent(14, 0, 0, 0, 0, 0, 0, p.primaryWin);
+    }
+
+    [UnmanagedCallersOnly]
+    private static void AppWillTerminate(nint self, nint cmd, nint app) {
+        IosPlatform.MainImeRequest(false);
+        IosPlatform p = IosPlatform.shared;
+        if (p != null) { p.PushEvent(8, 0, 0, 0, 0, 0, 0, p.primaryWin); }
+    }
+
+    // ---- 视图控制器：状态栏 / Home 指示条跟随 SystemBarSetStatus / SystemBarSetNavVisible ----
+    [UnmanagedCallersOnly]
+    private static int VcStatusBarHidden(nint self, nint cmd) {
+        IosPlatform p = IosPlatform.shared;
+        return p != null && !p.statusBarVisible ? 1 : 0;
+    }
+
+    // style：0 默认，1 浅色图标（UIStatusBarStyleLightContent = 1），2 深色图标（DarkContent = 3）。
+    [UnmanagedCallersOnly]
+    private static long VcStatusBarStyle(nint self, nint cmd) {
+        IosPlatform p = IosPlatform.shared;
+        if (p == null) { return 0L; }
+        if (p.statusBarStyle == 1) { return 1L; }
+        if (p.statusBarStyle == 2) { return 3L; }
+        return 0L;
+    }
+
+    [UnmanagedCallersOnly]
+    private static int VcHomeIndicatorHidden(nint self, nint cmd) {
+        IosPlatform p = IosPlatform.shared;
+        return p != null && !p.navBarVisible ? 1 : 0;
+    }
+}
+#endif

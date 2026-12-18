@@ -1,0 +1,589 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Driver;
+
+/// <summary>
+/// Resolves declaration and all semantic references for a symbol at (file, line, col)
+/// (--semantic-refs &lt;file&gt; &lt;line&gt; &lt;col&gt;) and renders zan-semantic-refs-v1 JSON to stdout.
+/// </summary>
+public class SemanticRefQuery {
+    private const string WireFormat = "zan.semantic-refs.v1";
+
+    public static int Run(
+        CompileOptions opts,
+        SourceMap sourceMap,
+        AstArena arena,
+        StringInterner interner,
+        SemaResult sema,
+        List<int> unitRoots,
+        DiagEngine diag,
+        TargetSpec target,
+        PipelineMetrics metrics
+    ) {
+        if (opts == null || sourceMap == null || arena == null || sema == null || unitRoots == null) {
+            return 1;
+        }
+
+        int fileId = SemanticRefQuery.FindLoadedFileId(sourceMap, opts.SemanticRefsFile);
+        if (fileId < 0) {
+            diag.Error(
+                "D0001",
+                "--semantic-refs file '" + opts.SemanticRefsFile + "' is not part of the compilation inputs",
+                SourceSpan.Invalid()
+            );
+            DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, false, target, metrics);
+            return 1;
+        }
+
+        SourceFile sf = sourceMap.GetFile(fileId);
+        int unitId = SemanticRefQuery.FindUnitForFile(arena, unitRoots, fileId);
+        if (sf == null || unitId < 0) {
+            diag.Error(
+                "D0001",
+                "--semantic-refs file '" + opts.SemanticRefsFile + "' has no parsed compilation unit",
+                SourceSpan.Invalid()
+            );
+            DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, false, target, metrics);
+            return 1;
+        }
+
+        int line = opts.SemanticRefsLine;
+        int col = opts.SemanticRefsCol;
+        if (line < 1 || line > sf.LineCount() || col < 1) {
+            Console.WriteLine("{\"format\":\"" + WireFormat + "\",\"symbol\":null,\"references\":[]}");
+            return 0;
+        }
+
+        int lineStart = sf.LineStarts[line - 1];
+        int lineEnd = (line < sf.LineStarts.Count) ? sf.LineStarts[line] : sf.Text.Length;
+        while (lineEnd > lineStart) {
+            int tail = sf.Text[lineEnd - 1] & 255;
+            if (tail == 10 || tail == 13) { lineEnd = lineEnd - 1; }
+            else { break; }
+        }
+        int offset = lineStart + (col - 1);
+        if (offset < lineStart || offset >= lineEnd) {
+            Console.WriteLine("{\"format\":\"" + WireFormat + "\",\"symbol\":null,\"references\":[]}");
+            return 0;
+        }
+
+        List<int> chain = SemanticRefQuery.FindNodeChainAtOffset(arena, unitId, fileId, offset);
+        int symId = SemanticRefQuery.ResolveTargetAtCursor(arena, sema, interner, sourceMap, unitRoots, fileId, sf, offset, chain);
+        if (symId <= 0) {
+            Console.WriteLine("{\"format\":\"" + WireFormat + "\",\"symbol\":null,\"references\":[]}");
+            return 0;
+        }
+
+        Symbol targetSym = sema.Symbols.GetSymbol(symId);
+        string symName = targetSym.NameId > 0 ? interner.Get(targetSym.NameId) : "";
+        string kindName = SemanticRefQuery.SymbolKindLabel(targetSym.Kind);
+        if (symName.Length == 0 || kindName.Length == 0) {
+            Console.WriteLine("{\"format\":\"" + WireFormat + "\",\"symbol\":null,\"references\":[]}");
+            return 0;
+        }
+
+        List<SourceSpan> declSpans = new List<SourceSpan>();
+        HashSet<string> declSeen = new HashSet<string>();
+        List<int> partials = sema.Symbols.GetPartialDecls(symId);
+        for (int i = 0; i < partials.Count; i = i + 1) {
+            int declNodeId = partials[i];
+            if (declNodeId < 0 || declNodeId >= arena.NodeCount()) { continue; }
+            AstNode dn = arena.GetNode(declNodeId);
+            if (!dn.Span.IsValid()) { continue; }
+            SourceFile dsf = sourceMap.GetFile(dn.Span.FileId);
+            SourceSpan nameSpan = SemanticRefQuery.FindNameSpan(dsf, dn.Span, symName);
+            SemanticRefQuery.TryAddSpan(sourceMap, nameSpan, symName, declSeen, declSpans);
+        }
+        if (targetSym.AstNodeId >= 0 && targetSym.AstNodeId < arena.NodeCount()) {
+            AstNode pn = arena.GetNode(targetSym.AstNodeId);
+            if (pn.Span.IsValid()) {
+                SourceFile psf = sourceMap.GetFile(pn.Span.FileId);
+                SourceSpan pNameSpan = SemanticRefQuery.FindNameSpan(psf, pn.Span, symName);
+                SemanticRefQuery.TryAddSpan(sourceMap, pNameSpan, symName, declSeen, declSpans);
+            }
+        }
+        SemanticRefQuery.SortSpans(declSpans);
+
+        if (declSpans.Count == 0) {
+            Console.WriteLine("{\"format\":\"" + WireFormat + "\",\"symbol\":null,\"references\":[]}");
+            return 0;
+        }
+
+        HashSet<string> refSeen = new HashSet<string>();
+        for (int i = 0; i < declSpans.Count; i = i + 1) {
+            SourceSpan ds = declSpans[i];
+            refSeen.Add(SemanticRefQuery.SpanKey(ds));
+        }
+
+        List<SourceSpan> refSpans = new List<SourceSpan>();
+        bool isTypeSym = targetSym.IsTypeSymbol();
+        int nodeCount = arena.NodeCount();
+        for (int nid = 0; nid < nodeCount; nid = nid + 1) {
+            AstNode n = arena.GetNode(nid);
+            if (!n.Span.IsValid()) { continue; }
+            if (n.Kind == AstKind.Unit || n.Kind == AstKind.NodeList || n.Kind == AstKind.Block ||
+                n.Kind == AstKind.ThisExpr || n.Kind == AstKind.BaseExpr) {
+                continue;
+            }
+            SourceFile rsf = sourceMap.GetFile(n.Span.FileId);
+            if (rsf == null) { continue; }
+            if (SemanticRefQuery.IsDeclarationKind(n.Kind)) { continue; }
+
+            int nodeSym = sema.GetNodeSymbol(nid);
+            if (nodeSym == symId) {
+                if (n.Kind == AstKind.Ident) {
+                    SemanticRefQuery.TryAddSpan(sourceMap, n.Span, symName, refSeen, refSpans);
+                } else if (n.Kind == AstKind.MemberAccess) {
+                    SourceSpan mSpan = SemanticRefQuery.FindMemberNameSpan(rsf, arena, n, symName);
+                    SemanticRefQuery.TryAddSpan(sourceMap, mSpan, symName, refSeen, refSpans);
+                } else if (n.Kind == AstKind.Call && n.A >= 0 && n.A < nodeCount) {
+                    AstNode callee = arena.GetNode(n.A);
+                    if (callee.Kind == AstKind.Ident) {
+                        SemanticRefQuery.TryAddSpan(sourceMap, callee.Span, symName, refSeen, refSpans);
+                    } else if (callee.Kind == AstKind.MemberAccess) {
+                        SourceSpan mSpan = SemanticRefQuery.FindMemberNameSpan(rsf, arena, callee, symName);
+                        SemanticRefQuery.TryAddSpan(sourceMap, mSpan, symName, refSeen, refSpans);
+                    }
+                }
+                continue;
+            }
+
+            if (isTypeSym && (n.Kind == AstKind.TypeNamed || n.Kind == AstKind.TypeGeneric) && n.NameId > 0) {
+                string typeText = interner.Get(n.NameId);
+                if (typeText == symName || typeText.EndsWith("." + symName)) {
+                    int resolvedTypeSym = SemanticRefQuery.ResolveTypeNameFallback(arena, sema, interner, unitRoots, n.Span.FileId, n.NameId);
+                    if (resolvedTypeSym == symId) {
+                        SourceSpan tSpan = SemanticRefQuery.FindTypeNameSpan(rsf, n, symName);
+                        SemanticRefQuery.TryAddSpan(sourceMap, tSpan, symName, refSeen, refSpans);
+                    }
+                }
+            }
+        }
+        SemanticRefQuery.SortSpans(refSpans);
+
+        StringBuilder sb = new StringBuilder();
+        sb.Append("{\"format\":\"");
+        sb.Append(WireFormat);
+        sb.Append("\",\"symbol\":{\"kind\":");
+        DiagnosticRenderer.AppendJsonStr(sb, kindName);
+        sb.Append(",\"name\":");
+        DiagnosticRenderer.AppendJsonStr(sb, symName);
+        sb.Append(",\"declaration\":");
+        SemanticRefQuery.AppendLocationJson(sb, sourceMap, declSpans[0]);
+        if (declSpans.Count > 1) {
+            sb.Append(",\"additionalDeclarations\":[");
+            for (int i = 1; i < declSpans.Count; i = i + 1) {
+                if (i > 1) { sb.Append(","); }
+                SemanticRefQuery.AppendLocationJson(sb, sourceMap, declSpans[i]);
+            }
+            sb.Append("]");
+        }
+        sb.Append("},\"references\":[");
+        for (int i = 0; i < refSpans.Count; i = i + 1) {
+            if (i > 0) { sb.Append(","); }
+            SemanticRefQuery.AppendLocationJson(sb, sourceMap, refSpans[i]);
+        }
+        sb.Append("]}");
+        Console.WriteLine(sb.ToString());
+        return 0;
+    }
+
+    private static int FindLoadedFileId(SourceMap sourceMap, string queryPath) {
+        if (queryPath == null || queryPath.Length == 0) { return -1; }
+        string canon = Path.GetFullPath(queryPath).Replace("\\", "/");
+        if (OperatingSystem.IsWindows()) { canon = canon.ToLower(); }
+        int count = sourceMap.FileCount();
+        for (int i = 0; i < count; i = i + 1) {
+            SourceFile sf = sourceMap.GetFile(i);
+            if (sf == null) { continue; }
+            string p = Path.GetFullPath(sf.Path).Replace("\\", "/");
+            if (OperatingSystem.IsWindows()) { p = p.ToLower(); }
+            if (p == canon) { return i; }
+        }
+        return -1;
+    }
+
+    private static int FindUnitForFile(AstArena arena, List<int> unitRoots, int fileId) {
+        for (int i = 0; i < unitRoots.Count; i = i + 1) {
+            int uid = unitRoots[i];
+            if (uid < 0 || uid >= arena.NodeCount()) { continue; }
+            AstNode u = arena.GetNode(uid);
+            if (u.Span.IsValid() && u.Span.FileId == fileId) {
+                return uid;
+            }
+        }
+        return -1;
+    }
+
+    private static List<int> FindNodeChainAtOffset(AstArena arena, int unitId, int fileId, int offset) {
+        List<int> bestChain = new List<int>();
+        List<int> curPath = new List<int>();
+        int bestSpanLen = 2147483647;
+        SemanticRefQuery.WalkForOffset(arena, unitId, fileId, offset, curPath, bestChain, ref bestSpanLen);
+        return bestChain;
+    }
+
+    private static void WalkForOffset(
+        AstArena arena,
+        int nodeId,
+        int fileId,
+        int offset,
+        List<int> curPath,
+        List<int> bestChain,
+        ref int bestSpanLen
+    ) {
+        if (nodeId < 0 || nodeId >= arena.NodeCount()) { return; }
+        AstNode n = arena.GetNode(nodeId);
+        bool covers = false;
+        if (n.Span.IsValid() && n.Span.FileId == fileId) {
+            int s = n.Span.Start;
+            int e = n.Span.End();
+            if (offset >= s && offset < e) { covers = true; }
+        } else if (n.Kind == AstKind.Unit || n.Kind == AstKind.NodeList) {
+            covers = true;
+        }
+        if (!covers) { return; }
+
+        curPath.Add(nodeId);
+        if (n.Kind != AstKind.Unit && n.Kind != AstKind.NodeList && n.Kind != AstKind.Block && n.Span.IsValid()) {
+            if (n.Span.Length <= bestSpanLen) {
+                bestSpanLen = n.Span.Length;
+                bestChain.Clear();
+                for (int i = 0; i < curPath.Count; i = i + 1) {
+                    bestChain.Add(curPath[i]);
+                }
+            }
+        }
+
+        if (n.A >= 0 && n.Kind != AstKind.Unit) { SemanticRefQuery.WalkForOffset(arena, n.A, fileId, offset, curPath, bestChain, ref bestSpanLen); }
+        if (n.B >= 0) { SemanticRefQuery.WalkForOffset(arena, n.B, fileId, offset, curPath, bestChain, ref bestSpanLen); }
+        if (n.C >= 0) { SemanticRefQuery.WalkForOffset(arena, n.C, fileId, offset, curPath, bestChain, ref bestSpanLen); }
+        if (n.D >= 0) { SemanticRefQuery.WalkForOffset(arena, n.D, fileId, offset, curPath, bestChain, ref bestSpanLen); }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            SemanticRefQuery.WalkForOffset(arena, arena.GetChild(nodeId, i), fileId, offset, curPath, bestChain, ref bestSpanLen);
+        }
+        curPath.RemoveAt(curPath.Count - 1);
+    }
+
+    private static int ResolveTargetAtCursor(
+        AstArena arena,
+        SemaResult sema,
+        StringInterner interner,
+        SourceMap sourceMap,
+        List<int> unitRoots,
+        int fileId,
+        SourceFile sf,
+        int offset,
+        List<int> chain
+    ) {
+        if (chain == null || chain.Count == 0) { return 0; }
+        int leafId = chain[chain.Count - 1];
+        AstNode leaf = arena.GetNode(leafId);
+        if (leaf.Kind == AstKind.ThisExpr || leaf.Kind == AstKind.BaseExpr) { return 0; }
+
+        int symId = SemanticRefQuery.ResolveSymbolFromChain(arena, sema, interner, sourceMap, unitRoots, fileId, chain);
+        if (symId <= 0) { return 0; }
+
+        Symbol sym = sema.Symbols.GetSymbol(symId);
+        if (!sym.IsValid() || sym.NameId <= 0) { return 0; }
+        string symName = interner.Get(sym.NameId);
+        if (symName.Length == 0 || SemanticRefQuery.SymbolKindLabel(sym.Kind).Length == 0) { return 0; }
+
+        SourceSpan cand = SourceSpan.Invalid();
+        if (leaf.Kind == AstKind.Ident) {
+            cand = leaf.Span;
+        } else if (leaf.Kind == AstKind.MemberAccess) {
+            cand = SemanticRefQuery.FindMemberNameSpan(sf, arena, leaf, symName);
+        } else if (leaf.Kind == AstKind.TypeNamed || leaf.Kind == AstKind.TypeGeneric) {
+            cand = SemanticRefQuery.FindTypeNameSpan(sf, leaf, symName);
+        } else if (SemanticRefQuery.IsDeclarationKind(leaf.Kind) || leaf.Kind == AstKind.IsExpr) {
+            cand = SemanticRefQuery.FindNameSpan(sf, leaf.Span, symName);
+        } else {
+            return 0;
+        }
+
+        if (!cand.IsValid() || offset < cand.Start || offset >= cand.End()) { return 0; }
+        if (!SemanticRefQuery.SpanMatchesName(sf, cand, symName)) { return 0; }
+        return symId;
+    }
+
+    private static int ResolveSymbolFromChain(
+        AstArena arena,
+        SemaResult sema,
+        StringInterner interner,
+        SourceMap sourceMap,
+        List<int> unitRoots,
+        int fileId,
+        List<int> chain
+    ) {
+        int leafId = chain[chain.Count - 1];
+        int symId = sema.GetNodeSymbol(leafId);
+        if (symId > 0) { return symId; }
+
+        AstNode leaf = arena.GetNode(leafId);
+        int parentId = chain.Count >= 2 ? chain[chain.Count - 2] : -1;
+        if (leaf.Kind == AstKind.Ident && parentId >= 0) {
+            AstNode parent = arena.GetNode(parentId);
+            if (parent.Kind == AstKind.Call && parent.A == leafId) {
+                int callSym = sema.GetNodeSymbol(parentId);
+                if (callSym > 0) { return callSym; }
+            }
+        }
+        if (leaf.Kind == AstKind.TypeNamed || leaf.Kind == AstKind.TypeGeneric) {
+            if (parentId >= 0) {
+                AstNode parent = arena.GetNode(parentId);
+                if (parent.Kind == AstKind.NewObj && parent.A == leafId) {
+                    int tSym = SemanticRefQuery.ResolveOwnerTypeSym(sema, interner, sema.GetNodeType(parentId));
+                    if (tSym > 0) { return tSym; }
+                }
+                if ((parent.Kind == AstKind.VarDecl || parent.Kind == AstKind.FieldDecl ||
+                     parent.Kind == AstKind.ParamDecl || parent.Kind == AstKind.PropertyDecl) && parent.A == leafId) {
+                    int tSym = SemanticRefQuery.ResolveOwnerTypeSym(sema, interner, sema.GetNodeType(parentId));
+                    if (tSym > 0) { return tSym; }
+                }
+            }
+            if (leaf.NameId > 0) {
+                int resolved = SemanticRefQuery.ResolveTypeNameFallback(arena, sema, interner, unitRoots, fileId, leaf.NameId);
+                if (resolved > 0) { return resolved; }
+            }
+        }
+        if (parentId >= 0) {
+            int parentSym = sema.GetNodeSymbol(parentId);
+            if (parentSym > 0 && leaf.Kind == AstKind.TypeNamed) { return parentSym; }
+        }
+        return 0;
+    }
+
+    private static int ResolveOwnerTypeSym(SemaResult sema, StringInterner interner, int typeId) {
+        if (typeId <= 0 || sema == null) { return 0; }
+        SemaType ti = sema.Types.GetType(typeId);
+        if (ti.Kind == TypeKind.Nullable || ti.Kind == TypeKind.Ref) {
+            ti = sema.Types.GetType(ti.ElemTypeId);
+        }
+        if (ti.SymId > 0) { return ti.SymId; }
+        if (ti.Kind == TypeKind.GenericInst) {
+            return sema.Types.GetType(ti.ElemTypeId).SymId;
+        }
+        if (ti.Kind == TypeKind.String) { return sema.Symbols.LookupFullName(interner.Intern("System.String")); }
+        if (ti.Kind == TypeKind.Object) { return sema.Symbols.LookupFullName(interner.Intern("System.Object")); }
+        return 0;
+    }
+
+    private static int ResolveTypeNameFallback(
+        AstArena arena,
+        SemaResult sema,
+        StringInterner interner,
+        List<int> unitRoots,
+        int fileId,
+        int nameId
+    ) {
+        if (nameId <= 0) { return 0; }
+        int direct = sema.Symbols.LookupFullName(nameId);
+        if (direct > 0 && sema.Symbols.GetSymbol(direct).IsTypeSymbol()) {
+            return direct;
+        }
+        string nameText = interner.Get(nameId);
+        if (nameText.Length == 0) { return 0; }
+        int unitId = SemanticRefQuery.FindUnitForFile(arena, unitRoots, fileId);
+        if (unitId >= 0) {
+            AstNode unit = arena.GetNode(unitId);
+            for (int i = 0; i < unit.ListLen; i = i + 1) {
+                AstNode cn = arena.GetNode(arena.GetChild(unitId, i));
+                if (cn.Kind == AstKind.Namespace || cn.Kind == AstKind.Using) {
+                    string prefix = interner.Get(cn.NameId);
+                    if (prefix.Length > 0) {
+                        int qid = interner.Intern(prefix + "." + nameText);
+                        int found = sema.Symbols.LookupFullName(qid);
+                        if (found > 0 && sema.Symbols.GetSymbol(found).IsTypeSymbol()) {
+                            return found;
+                        }
+                    }
+                }
+            }
+        }
+        List<int> bucket = null;
+        if (sema.Symbols.GlobalByName.TryGetValue(nameId, out bucket) && bucket != null) {
+            for (int i = 0; i < bucket.Count; i = i + 1) {
+                if (sema.Symbols.GetSymbol(bucket[i]).IsTypeSymbol()) {
+                    return bucket[i];
+                }
+            }
+        }
+        return 0;
+    }
+
+    private static string SymbolKindLabel(SymbolKind kind) {
+        switch (kind) {
+            case SymbolKind.Local: return "local";
+            case SymbolKind.Param: return "parameter";
+            case SymbolKind.Field: return "field";
+            case SymbolKind.Property: return "property";
+            case SymbolKind.Method: return "method";
+            case SymbolKind.Ctor: return "constructor";
+            case SymbolKind.Dtor: return "destructor";
+            case SymbolKind.Class: return "class";
+            case SymbolKind.Struct: return "struct";
+            case SymbolKind.Interface: return "interface";
+            case SymbolKind.Enum: return "enum";
+            case SymbolKind.EnumMember: return "enumMember";
+            case SymbolKind.Delegate: return "delegate";
+            case SymbolKind.TypeParam: return "typeParam";
+            case SymbolKind.Namespace: return "namespace";
+            default: return "";
+        }
+    }
+
+    private static bool IsDeclarationKind(AstKind kind) {
+        switch (kind) {
+            case AstKind.ClassDecl:
+            case AstKind.StructDecl:
+            case AstKind.InterfaceDecl:
+            case AstKind.EnumDecl:
+            case AstKind.DelegateDecl:
+            case AstKind.FieldDecl:
+            case AstKind.PropertyDecl:
+            case AstKind.MethodDecl:
+            case AstKind.OperatorDecl:
+            case AstKind.CtorDecl:
+            case AstKind.DtorDecl:
+            case AstKind.ParamDecl:
+            case AstKind.EnumMember:
+            case AstKind.TypeParamDecl:
+            case AstKind.VarDecl:
+            case AstKind.ForeachStmt:
+            case AstKind.CatchClause:
+            case AstKind.IsExpr:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static bool IsIdentByte(int ch) {
+        return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95 || ch >= 128;
+    }
+
+    private static SourceSpan FindMemberNameSpan(SourceFile sf, AstArena arena, AstNode memberNode, string name) {
+        if (sf == null || !memberNode.Span.IsValid() || name == null || name.Length == 0) {
+            return SourceSpan.Invalid();
+        }
+        int start = memberNode.Span.Start;
+        int end = memberNode.Span.End();
+        if (arena != null && memberNode.A >= 0 && memberNode.A < arena.NodeCount()) {
+            AstNode recv = arena.GetNode(memberNode.A);
+            if (recv.Span.IsValid() && recv.Span.End() >= start && recv.Span.End() <= end) {
+                start = recv.Span.End();
+            }
+        }
+        return SemanticRefQuery.ScanLastIdentMatch(sf, memberNode.Span.FileId, start, end, name, false);
+    }
+
+    private static SourceSpan FindTypeNameSpan(SourceFile sf, AstNode typeNode, string name) {
+        if (sf == null || !typeNode.Span.IsValid() || name == null || name.Length == 0) {
+            return SourceSpan.Invalid();
+        }
+        int start = typeNode.Span.Start;
+        int end = typeNode.Span.End();
+        for (int i = start; i < end && i < sf.Text.Length; i = i + 1) {
+            if ((sf.Text[i] & 255) == 60) {
+                end = i;
+                break;
+            }
+        }
+        return SemanticRefQuery.ScanLastIdentMatch(sf, typeNode.Span.FileId, start, end, name, false);
+    }
+
+    private static SourceSpan FindNameSpan(SourceFile sf, SourceSpan declSpan, string name) {
+        if (sf == null || !declSpan.IsValid() || name == null || name.Length == 0) {
+            return declSpan;
+        }
+        int start = declSpan.Start;
+        int end = declSpan.End();
+        for (int i = start; i < end && i < sf.Text.Length; i = i + 1) {
+            int b = sf.Text[i] & 255;
+            if (b == 123 || b == 61) {
+                end = i;
+                break;
+            }
+        }
+        SourceSpan found = SemanticRefQuery.ScanLastIdentMatch(sf, declSpan.FileId, start, end, name, true);
+        return found.IsValid() ? found : declSpan;
+    }
+
+    private static SourceSpan ScanLastIdentMatch(SourceFile sf, int fileId, int start, int end, string name, bool stopBeforeParen) {
+        if (start < 0) { start = 0; }
+        if (end > sf.Text.Length) { end = sf.Text.Length; }
+        int nLen = name.Length;
+        int matchPos = -1;
+        for (int i = start; i + nLen <= end; i = i + 1) {
+            bool ok = true;
+            for (int k = 0; k < nLen; k = k + 1) {
+                if ((sf.Text[i + k] & 255) != (name[k] & 255)) { ok = false; break; }
+            }
+            if (!ok) { continue; }
+            bool leftOk = (i == start) || !SemanticRefQuery.IsIdentByte(sf.Text[i - 1] & 255);
+            bool rightOk = (i + nLen == end) || !SemanticRefQuery.IsIdentByte(sf.Text[i + nLen] & 255);
+            if (leftOk && rightOk) {
+                matchPos = i;
+                if (stopBeforeParen && i + nLen < end && (sf.Text[i + nLen] & 255) == 40) { break; }
+            }
+        }
+        return matchPos >= 0 ? new SourceSpan(fileId, matchPos, nLen) : SourceSpan.Invalid();
+    }
+
+    private static string SpanKey(SourceSpan span) {
+        return Convert.ToString(span.FileId) + ":" + Convert.ToString(span.Start) + ":" + Convert.ToString(span.Length);
+    }
+
+    private static void TryAddSpan(SourceMap sourceMap, SourceSpan span, string expectedName, HashSet<string> seen, List<SourceSpan> outSpans) {
+        if (!span.IsValid() || span.Length <= 0) { return; }
+        SourceFile sf = sourceMap.GetFile(span.FileId);
+        if (sf == null || !SemanticRefQuery.SpanMatchesName(sf, span, expectedName)) { return; }
+        if (seen.Add(SemanticRefQuery.SpanKey(span))) {
+            outSpans.Add(span);
+        }
+    }
+
+    private static bool SpanMatchesName(SourceFile sf, SourceSpan span, string name) {
+        if (sf == null || name == null || span.Start < 0 || span.Length != name.Length) { return false; }
+        if (span.Start + span.Length > sf.Text.Length) { return false; }
+        for (int i = 0; i < span.Length; i = i + 1) {
+            if ((sf.Text[span.Start + i] & 255) != (name[i] & 255)) { return false; }
+        }
+        return true;
+    }
+
+    private static void SortSpans(List<SourceSpan> spans) {
+        for (int i = 1; i < spans.Count; i = i + 1) {
+            SourceSpan cur = spans[i];
+            int j = i - 1;
+            while (j >= 0) {
+                SourceSpan prev = spans[j];
+                if (prev.FileId < cur.FileId || (prev.FileId == cur.FileId && prev.Start <= cur.Start)) { break; }
+                spans[j + 1] = prev;
+                j = j - 1;
+            }
+            spans[j + 1] = cur;
+        }
+    }
+
+    private static void AppendLocationJson(StringBuilder sb, SourceMap sourceMap, SourceSpan span) {
+        SourceFile sf = sourceMap.GetFile(span.FileId);
+        string path = sf != null ? Path.GetFullPath(sf.Path) : "";
+        SourceLineCol lc = sf != null ? sf.ResolveLineCol(span.Start) : new SourceLineCol(0, 0);
+        sb.Append("{\"file\":");
+        DiagnosticRenderer.AppendJsonStr(sb, path);
+        sb.Append(",\"line\":");
+        sb.Append(Convert.ToString(lc.Line));
+        sb.Append(",\"col\":");
+        sb.Append(Convert.ToString(lc.Column));
+        sb.Append(",\"length\":");
+        sb.Append(Convert.ToString(span.Length));
+        sb.Append("}");
+    }
+}

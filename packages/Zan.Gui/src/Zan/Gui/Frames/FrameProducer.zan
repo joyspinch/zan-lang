@@ -1,0 +1,158 @@
+using System;
+using System.Threading;
+
+namespace Zan.Gui.Frames;
+
+// 计算端独占模拟状态，只写指定槽。槽 0 由调用方预置为可绘制的初始状态。
+// elapsedUs 是从生产开始到本次计算开始的实际时间，允许跳过过期的快照。
+public interface IFrameSource {
+    public void Compute(int slot, long elapsedUs);
+}
+
+#if ZAN_FRAME_TRACE
+// 单调钟绝对时间。没有进入定时等待时 waitUs 和 timeoutUs 均为零。
+public interface IFrameScheduleTrace {
+    public void Schedule(long dueUs, long waitUs, int timeoutUs, long awakeUs, long armedUs, long returnedUs);
+}
+#endif
+
+// 窗口线程负责 Start / Stop，唯一消费者负责 Advance 或 TryAdvance。计算线程不接触窗口、控件或 GPU 上下文。
+[ThreadSafe]
+public sealed class FrameProducer {
+    private FrameExchange frames = new FrameExchange();
+    private IFrameSource source;
+    private double periodUs;
+    private int paused;
+    private int stopping;
+    private int failed;
+    private Exception failure;
+    private Action ready;
+    private bool displayDriven;
+    private Semaphore done;
+    private Semaphore interrupt;
+
+    public bool Start(IFrameSource source, double hz) { return this.Start(source, hz, null); }
+
+    // 主动供帧时，ready 只负责唤醒消费者，不在计算线程上绘制。
+    public bool Start(IFrameSource source, double hz, Action ready) {
+        return this.Start(source, hz, ready, false);
+    }
+    // 显示回调使用 TryAdvance。只有该拍取空时才由下一次发布通知，重建画面用 Advance。
+    public bool StartForDisplay(IFrameSource source, double hz, Action late) {
+        return late != null && this.Start(source, hz, late, true);
+    }
+    private bool Start(IFrameSource source, double hz, Action ready, bool displayDriven) {
+#if WASM32
+        return false;
+#else
+        if (source == null || this.done != null || !(hz >= 1.0 && hz <= 1000.0)) { return false; }
+        this.periodUs = 1000000.0 / hz;
+        this.done = new Semaphore(0, 1);
+        bool started = false;
+        try {
+            this.interrupt = new Semaphore(0, 2147483647);
+            this.source = source;
+            this.ready = ready;
+            this.displayDriven = displayDriven;
+            started = Thread.Start(this.Produce);
+            return started;
+        } finally {
+            if (!started) {
+                this.done.Dispose();
+                if (this.interrupt != null) { this.interrupt.Dispose(); }
+                this.source = null;
+            }
+        }
+#endif
+    }
+
+    private void Produce() {
+        FrameTimer timer = null;
+        try {
+            timer = new FrameTimer(interrupt);
+            long start = Stopwatch.GetMicroseconds();
+            double due = 0.0;
+#if ZAN_FRAME_TRACE
+            IFrameScheduleTrace trace = source as IFrameScheduleTrace;
+            long waitUs = 0;
+            int timeoutUs = 0;
+#endif
+            while (Atomic.Load(ref stopping, MemoryOrder.Acquire) == 0) {
+                if (Atomic.Load(ref paused, MemoryOrder.Acquire) != 0) {
+#if ZAN_FRAME_TRACE
+                    waitUs = 0;
+                    timeoutUs = 0;
+#endif
+                    interrupt.WaitOne();
+                    continue;
+                }
+                long now = Stopwatch.GetMicroseconds() - start;
+                if ((double)now < due) {
+                    int delayUs = timer.Wait((int)Math.Ceiling(due - (double)now));
+#if ZAN_FRAME_TRACE
+                    waitUs = start + now;
+                    timeoutUs = delayUs;
+#endif
+                    continue;
+                }
+#if ZAN_FRAME_TRACE
+                if (trace != null) {
+                    trace.Schedule(start + (long)due, waitUs, timeoutUs, start + now,
+                        waitUs == 0 ? 0L : timer.ArmedUs, waitUs == 0 ? 0L : timer.ReturnedUs);
+                }
+                waitUs = 0;
+                timeoutUs = 0;
+#endif
+                source.Compute(frames.WritingIndex, now);
+                // 普通消费者合并未读通知。显示驱动场景只补发错过取帧时机的那一拍。
+                if (frames.Publish(displayDriven) && ready != null) { ready(); }
+                due += ((long)(((double)now - due) / periodUs) + 1L) * periodUs;
+            }
+        } catch (Exception ex) {
+            failure = ex;
+            Atomic.Store(ref failed, 1, MemoryOrder.Release);
+            if (ready != null) {
+                try { ready(); } catch (Exception ignored) { }
+            }
+        } finally {
+            if (timer != null) { timer.Dispose(); }
+            done.Release();
+        }
+    }
+
+    // 窗口隐藏时停止生产，恢复时按当前时间继续，不补算隐藏期间的帧。
+    public void SetPaused(bool value) {
+        if (source == null) { return; }
+        int next = value ? 1 : 0;
+        if (Atomic.Load(ref paused, MemoryOrder.Relaxed) == next) { return; }
+        Atomic.Store(ref paused, next, MemoryOrder.Release);
+        if (!value) { interrupt.Release(); }
+    }
+
+    // 重建窗口时即使没有新帧，也可以用返回的当前槽重画。
+    public bool TryAdvance(out int slot) { return this.Read(out slot, displayDriven); }
+    private bool Read(out int slot, bool notifyIfLate) {
+        if (Atomic.Load(ref failed, MemoryOrder.Acquire) != 0) { throw failure; }
+        bool changed = frames.TryAdvance(notifyIfLate);
+        slot = frames.CurrentIndex;
+        return changed;
+    }
+
+    // 每个绘制帧调用一次。没有新结果时继续读原槽，直到下次推进才归还它。
+    public int Advance() {
+        int slot;
+        this.Read(out slot, false);
+        return slot;
+    }
+
+    // 仅在退出时等正在执行的 Compute 结束，随后才可以销毁三份状态。
+    public void Stop() {
+        if (source == null || Atomic.Exchange(ref stopping, 1, MemoryOrder.AcqRel) != 0) { return; }
+        interrupt.Release();
+        done.WaitOne();
+        interrupt.Dispose();
+        done.Dispose();
+        ready = null;
+        source = null;
+    }
+}

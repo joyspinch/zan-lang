@@ -1,0 +1,361 @@
+using System;
+using Zan.Drawing.Imaging;
+using Zan.Drawing.Imaging.Codecs;
+using Zan.Gui;
+using Zan.Gui.Graphics;
+using Zan.Gui.Graphics.Cpu;
+using Zan.Gui.Engine.Core;
+using Zan.Gui.Platform.Common;
+using Zan.Gui.Platform.Abstractions;
+using Zan.Game.Graphics;
+
+namespace Conf;
+
+class Prog {
+    static void BlitPixels(int surface, nint bitmap, int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh) {
+        GuiRuntime.BlitPixels(surface, bitmap, dx, dy, dw, dh, sx, sy, sw, sh);
+    }
+
+    static nint GetPixels(int surface) { return GuiRuntime.GetPixels(surface); }
+
+    // Repaint one transient key. Same-size updates must show new pixels.
+    static void CheckStream(Canvas target) {
+        const string key = "mem:sprite-p0-stream";
+        int[] pixels = new int[64];
+        try {
+            for (int i = 0; i < 36; i++) {
+                int width = i == 35 ? 4 : 8;
+                int color = unchecked((int)0xFF306000) + i * 5;
+                for (int j = 0; j < pixels.Length; j++) { pixels[j] = color; }
+                if (ImageCacheEngine.RegisterStreamArgb(key, (nint)pixels, width, 8) != width) {
+                    throw new Exception("stream registration");
+                }
+                pixels[4 * width + 2] = 0;
+                target.Clear(0);
+                Prog.BlitPixels(target.SurfaceId(), ImageCodec.ViewMem(key), 0, 0, width, 8, 0, 0, 0, 0);
+                if ((target.GetPixel(2, 4) & 0xFFFFFF) != (color & 0xFFFFFF) || ImageCodec.WidthMem(key) != width) {
+                    throw new Exception("stale stream frame " + i.ToString() + " " + Canvas.Backend());
+                }
+            }
+            if (ImageCacheEngine.RegisterStreamArgb(key, (nint)pixels, 0, 8) != 0 || ImageCodec.WidthMem(key) != 4) {
+                throw new Exception("invalid frame replaced valid stream");
+            }
+        } finally { ImageCodec.Evict(key); }
+    }
+
+    // 重叠线段取最大覆盖率后只混合一次，裁剪外和下一笔不能沿用旧覆盖率。
+    static void CheckStrokeCoverage(Canvas c) {
+        int bg = unchecked((int)0xff102030);
+        int ink = unchecked((int)0x80ffcc44);
+        int[] path = new int[] { 0, 16, 44, 16, 44, 16, 16, 16, 16, 44 };
+        c.Clear(bg);
+        c.PushClipRect(4, 4, 36, 36);
+        GuiRuntime.DrawPolyline(c.SurfaceId(), (nint)path, 5, ink, 4);
+        c.PopClip();
+        int once = c.GetPixel(16, 28);
+        if (once == bg || c.GetPixel(24, 16) != once || c.GetPixel(16, 16) != once
+                || c.GetPixel(2, 16) != bg || c.GetPixel(41, 16) != bg) {
+            throw new Exception("clipped stroke coverage " + GuiRuntime.RenderDeviceName());
+        }
+        int[] next = new int[] { 4, 4, 36, 4, 36, 36 };
+        GuiRuntime.DrawPolyline(c.SurfaceId(), (nint)next, 3, ink, 4);
+        if (c.GetPixel(24, 16) != once || c.GetPixel(36, 28) != once) {
+            throw new Exception("stale stroke coverage " + GuiRuntime.RenderDeviceName());
+        }
+        // 一像素宽的折线穿过 y=12.25。外侧仍有 1/4 覆盖，折返不能再次叠加。
+        c.Clear(unchecked((int)0xff000000));
+        int y = 12 * 256 + 64;
+        int[] fx = new int[] { 4 * 256, y, 40 * 256, y, 12 * 256, y };
+        GuiRuntime.DrawPolylineFx(c.SurfaceId(), (nint)fx, 3, -1, 1);
+        int outer = c.GetPixel(20, 11) & 255;
+        int inner = c.GetPixel(20, 12) & 255;
+        if (outer < 62 || outer > 65 || inner < 190 || inner > 193
+                || (c.GetPixel(20, 10) & 255) != 0 || (c.GetPixel(20, 13) & 255) != 0) {
+            throw new Exception("fractional stroke coverage " + GuiRuntime.RenderDeviceName() + " " + outer + "/" + inner);
+        }
+    }
+
+    // 左侧折线在同一列反复折返，右侧用独立线段取并集，保留原始的连接点。
+    static void CheckStrokeColumns(Canvas c) {
+        int[] path = new int[] { 6, 18, 6, 5, 6, 41, 6, 41, 6, 23, 17, 13, 17, 34, 17, 8 };
+        int[] segments = new int[28];
+        int[] counts = new int[7];
+        for (int i = 0; i < 7; i++) {
+            counts[i] = 2;
+            for (int j = 0; j < 4; j++) {
+                segments[i * 4 + j] = (path[i * 2 + j] + (j % 2 == 0 ? 24 : 0)) * 256;
+            }
+        }
+        for (int i = 0; i < path.Length; i++) { path[i] *= 256; }
+        int ink = unchecked((int)0x80ffcc44);
+        for (int width = 1; width <= 4; width++) {
+            c.Clear(unchecked((int)0xff102030));
+            GuiRuntime.DrawPolylineFx(c.SurfaceId(), (nint)path, 8, ink, width);
+            GuiRuntime.DrawPolybatchFx(c.SurfaceId(), (nint)segments, (nint)counts, 7, ink, width);
+            Span<int> pixels = new Span<int>(GuiRuntime.GetPixels(c.SurfaceId()), 48 * 48);
+            for (int k = 0; k < 48 * 48; k++) {
+                if (k % 48 < 24 && pixels[k] != pixels[k + 24]) {
+                    throw new Exception("stroke column " + width + " at " + k + " " + GuiRuntime.RenderDeviceName());
+                }
+            }
+        }
+    }
+
+    static void DrawPanel(Canvas c, int variant, int color) {
+        int id = c.SurfaceId();
+        if (variant < 3) {
+            int radius = variant == 2 ? 3 : 19;
+            GuiRuntime.SurfaceRoundedRectMask(id, 4, 6, 567, 373, radius, 5, color, unchecked((int)0x9999ac12), 8);
+            return;
+        }
+        if (variant >= 6) {
+            // 同时覆盖直角、半透明圆角和线宽大于半径时的内边缘。
+            int radius = variant == 6 ? 0 : (variant == 7 ? 19 : 3);
+            GuiRuntime.DrawRoundedRectMask(id, 11, 6, 553, 373, radius, 5, unchecked((int)0x9999ac12), variant == 8 ? 9 : 1);
+            return;
+        }
+        // 子面板分别完全覆盖、留一列、半透明叠加。
+        GuiRuntime.SurfaceRoundedRectMask(id, 4, 6, 567, 373, 9, 15, unchecked((int)0xff753211), -1, 2);
+        int left = variant == 4 ? 15 : 14;
+        c.PushClipRect(left, 16, 561 - left, 353);
+        int fill = variant == 5 ? unchecked((int)0x804080ff) : unchecked((int)0xff4080ff);
+        GuiRuntime.SurfaceRoundedRectMask(id, 0, 0, 576, 384, 0, 15, fill, 0, 0);
+        c.PopClip();
+    }
+
+    // 用窄裁剪条带作整幅面板的参考。四角掩码、边框和透明中心均应逐像素相同。
+    static void CheckPanelCoverage() {
+        Canvas full = new Canvas(576, 384);
+        Canvas strips = new Canvas(576, 384);
+        try {
+            for (int i = 0; i < 9; i++) {
+                int fill = i == 1 ? 0 : unchecked((int)0xff267fb1);
+                int bg = i == 0 ? 0 : unchecked((int)0xff324557);
+                full.Clear(bg);
+                strips.Clear(bg);
+                full.PushClipRect(8, 2, 560, 380);
+                DrawPanel(full, i, fill);
+                full.PopClip();
+                int step = i >= 6 ? 40 : 140;
+                for (int x = 8; x < 568; x += step) {
+                    strips.PushClipRect(x, 2, step, 380);
+                    DrawPanel(strips, i, fill);
+                    strips.PopClip();
+                }
+                Span<int> a = new Span<int>(GuiRuntime.GetPixels(full.SurfaceId()), 576 * 384);
+                Span<int> b = new Span<int>(GuiRuntime.GetPixels(strips.SurfaceId()), 576 * 384);
+                if (i < 3 && a[576 * 180 + 200] != (fill == 0 ? bg : fill)) { throw new Exception("panel center"); }
+                if (i >= 6 && (a[576 * 180 + 200] != bg || a[576 * 180 + 11] == bg)) { throw new Exception("panel outline"); }
+                for (int k = 0; k < 576 * 384; k++) {
+                    if (a[k] != b[k]) { throw new Exception("panel coverage " + i + " at " + k + " " + GuiRuntime.RenderDeviceName()); }
+                }
+            }
+        } finally { full.Destroy(); strips.Destroy(); }
+    }
+
+    static void CheckBatchGeometry(int mode) {
+        if (Canvas.SetBackend(mode) == 0) {
+            Console.ErrorWriteLine("SKIP batch geometry backend " + Convert.ToString(mode));
+            return;
+        }
+        Canvas c = new Canvas(48, 48);
+        nint ptr = NativeMemory.Alloc(40);
+        try {
+            if (mode == RenderBackend.Gpu()) { CheckPanelCoverage(); CheckStrokeColumns(c); }
+            CheckStrokeCoverage(c);
+            CheckStream(c);
+            c.Clear(-1);
+            int handle = c.BakeSprite("geometry", 0, 0, 16, 16);
+            NativeMemory.Fill(ptr, 0, 40);
+            Span<float> q = new Span<float>(ptr, 10);
+            new Span<int>(ptr, 10)[8] = -1;
+            q[0] = 12.0f; q[1] = 12.0f; q[2] = 20.0f; q[3] = 4.0f; q[9] = 90.0f;
+            c.Clear(0);
+            c.PushClipRect(20, 6, 4, 8);
+            c.DrawSprites(handle, ptr, 1);
+            c.PopClip();
+            int inside = c.GetPixel(22, 7);
+            int outside = c.GetPixel(22, 16);
+            if (inside != -1 || outside != 0) {
+                throw new Exception("rotated sprite " + Canvas.Backend() + " inside=" + Convert.ToString(inside) + " outside=" + Convert.ToString(outside));
+            }
+            c.Clear(0);
+            q[2] = 0.0f; q[3] = 0.0f; q[6] = 4.0f; q[7] = 4.0f; q[9] = 0.0f;
+            c.DrawSprites(handle, ptr, 1);
+            if ((c.GetPixel(13, 13) & 255) != 255 || (c.GetPixel(22, 22) & 255) != 0) {
+                throw new Exception("sprite crop size: " + Canvas.Backend());
+            }
+        } finally { NativeMemory.Free(ptr); c.Destroy(); }
+    }
+
+    static void CheckPresentationPixels() {
+        GuiRuntime.SetRenderBackend(0);
+        int id = GuiRuntime.CreateSurface(48, 9);
+        GuiRuntime.Clear(id, -1);
+        ISurfaceHostBridge bridge = SurfaceBridgeRegistry.Current;
+        uint[] data;
+        int w; int h; int stride;
+        if (!bridge.TryGetSurfaceCpuPixels(id, out w, out h, out stride, out data)) { throw new Exception("surface pixels"); }
+        nint copy = GuiRuntime.GetPixels(id);
+        if (copy == (nint)0 || copy == (nint)data || bridge.GetSurfacePixelsPtr(id) != (nint)data) {
+            throw new Exception("snapshot vs borrowed pixels");
+        }
+        GuiRuntime.FillRect(id, 0, 0, 1, 1, unchecked((int)0xFF001122));
+        nint present = bridge.GetSurfacePixelsPtr(id);
+        if (new Span<uint>(present, 1)[0] != 0xFF001122U || new Span<uint>(copy, 1)[0] != 0xFFFFFFFFU) {
+            throw new Exception("stale frame or changed snapshot");
+        }
+        int dst = GuiRuntime.CreateSurface(48, 9);
+        GuiRuntime.BlitSurface(dst, id, 0, 0, 0, 0, 48, 9);
+        GuiRuntime.BlitSurface(dst, dst, 0, 1, 0, 0, 48, 8);
+        GuiRuntime.BlitSurface(dst, dst, 1, 1, 0, 1, 47, 1);
+        if (GuiRuntime.ReadPixel(dst, 1, 1) != unchecked((int)0xFF001122) || GuiRuntime.ReadPixel(dst, 2, 1) != -1
+            || GuiRuntime.ReadPixel(dst, 0, 2) != -1) { throw new Exception("overlap copy"); }
+        GuiRuntime.BlitSurface(dst, dst, 0, 0, 0, 1, 48, 8);
+        if (GuiRuntime.ReadPixel(dst, 1, 0) != unchecked((int)0xFF001122)) { throw new Exception("scroll up"); }
+        GuiRuntime.DestroySurface(dst);
+        GuiRuntime.DestroySurface(id);
+        if (bridge.GetSurfacePixelsPtr(id) != (nint)0) { throw new Exception("dead frame"); }
+    }
+
+    static void CheckMixedAlpha() {
+        CpuGuiBackend cpu = new CpuGuiBackend();
+        GuiSurface dst = new GuiSurface(1, 36, 2, 0U);
+        uint[] src = new uint[80];
+        for (int i = 0; i < 80; i = i + 1) { src[i] = 0xFF112233U; }
+        src[51] = 0x80800000U;
+        src[61] = 0U;
+        dst.SetClip(2, 0, 33, 2);
+        if (!cpu.BlitNativePixels(dst, (nint)src, 36, 2, 40, 0, 0, 36, 2, 0, 0, 0, 0)) {
+            throw new Exception("native alpha blit");
+        }
+        for (int i = 0; i < 72; i = i + 1) {
+            int x = i % 36;
+            uint want = x < 2 || x >= 33 ? 0U : GuiColorOps.BlendOver(0U, src[i / 36 * 40 + x]);
+            if (dst.Pixels[i] != want) { throw new Exception("clipped mixed alpha row"); }
+        }
+    }
+
+    static void CheckGpuScroll() {
+        if (GuiRuntime.SetRenderBackend(1) == 0) { return; }
+        int sid = GuiRuntime.CreateSurface(65, 33);
+        try {
+            int ink = unchecked((int)0xff117733);
+            GuiRuntime.Clear(sid, -1);
+            GuiRuntime.FillRect(sid, 0, 0, 2, 1, ink);
+            GuiRuntime.BlitSurface(sid, sid, 0, 1, 0, 0, 65, 32);
+            GuiRuntime.BlitSurface(sid, sid, 1, 1, 0, 1, 64, 1);
+            GuiRuntime.BlitSurface(sid, sid, 0, 0, 0, 1, 65, 32);
+            if (GuiRuntime.ReadPixel(sid, 2, 0) != ink || GuiRuntime.ReadPixel(sid, 3, 0) != -1 ||
+                GuiRuntime.ReadPixel(sid, 0, 1) != -1) { throw new Exception("gpu scroll overlap"); }
+        } finally {
+            GuiRuntime.DestroySurface(sid);
+            GuiRuntime.SetRenderBackend(0);
+        }
+    }
+
+    static void CheckBlendRounding() {
+        for (uint sa = 1U; sa < 255U; sa = sa + 1U) {
+            for (uint da = 0U; da <= 255U; da = da + 1U) {
+                uint weight = da * (255U - sa) / 255U;
+                uint alpha = sa + weight;
+                uint r = (255U * sa + 255U * weight) / alpha;
+                uint g = (sa * sa + da * weight) / alpha;
+                uint b = (255U * weight) / alpha;
+                uint expected = (alpha << 24) | (r << 16) | (g << 8) | b;
+                uint src = (sa << 24) | 0xFF0000U | (sa << 8);
+                uint dst = (da << 24) | 0xFF00FFU | (da << 8);
+                if (GuiColorOps.BlendOver(dst, src) != expected) { throw new Exception("source-over rounding"); }
+            }
+        }
+    }
+
+    static void CheckBlitBlocks() {
+        CpuGuiBackend cpu = new CpuGuiBackend();
+        uint[] src = new uint[3 * 73];
+        GuiBitmap bmp = new GuiBitmap(69, 3, 73 * 4, src);
+        for (int i = 0; i < src.Length; i = i + 1) { src[i] = 0xFF007700U | (uint)i; }
+        for (int lane = 0; lane < 16; lane = lane + 1) {
+            src[lane + 1] = 0xFEABCDEFU;
+            src[73 + lane + 17] = 0x00123456U;
+            src[146 + lane + 33] = 0x44AA55CCU;
+            GuiSurface dst = new GuiSurface(1, 72, 4, 0x80998877U);
+            dst.SetClip(3, 1, 70, 4);
+            cpu.BlitPixels(dst, bmp, 0, 0, 72, 4, -2, -1, 72, 4);
+            for (int i = 0; i < 288; i = i + 1) {
+                int x = i % 72;
+                int y = i / 72;
+                uint want = 0x80998877U;
+                if (x >= 3 && x < 70 && y > 0) { want = GuiColorOps.BlendOver(want, src[(y - 1) * 73 + x - 2]); }
+                if (dst.Pixels[i] != want) { throw new Exception("bitmap alpha lane or tail"); }
+            }
+            src[lane + 1] = 0xFF112233U;
+            src[73 + lane + 17] = 0xFF112233U;
+            src[146 + lane + 33] = 0xFF112233U;
+        }
+        bmp.ScaleCacheable = true;
+        GuiSurface target = new GuiSurface(32, 32);
+        for (int k = 0; k < 4; k = k + 1) { cpu.BlitPixels(target, bmp, 0, 0, 10 + k, 9, 0, 0, 0, 0); }
+        cpu.BlitPixels(target, bmp, 0, 0, 10, 9, 0, 0, 0, 0);
+        cpu.BlitPixels(target, bmp, 0, 0, 14, 9, 0, 0, 0, 0);
+        long hits = CpuGuiBackend.ScaledCacheHits;
+        cpu.BlitPixels(target, bmp, 0, 0, 10, 9, 0, 0, 0, 0);
+        cpu.BlitPixels(target, bmp, 0, 0, 11, 9, 0, 0, 0, 0);
+        if (CpuGuiBackend.ScaledCacheHits != hits + 1L) { throw new Exception("scaled LRU"); }
+    }
+
+    static void Main() {
+        CheckBlendRounding();
+        CheckBlitBlocks();
+        CheckPresentationPixels();
+        CheckGpuScroll();
+        CheckMixedAlpha();
+        Canvas c1 = new Canvas(64, 64);
+        c1.Clear(0);
+        c1.FillRect(0, 0, 32, 32, unchecked((int)0xFF00FF00)); // 0xAARRGGBB opaque green
+        int h1 = c1.BakeSprite("test_box", 0, 0, 32, 32);
+        Console.WriteLine("handle: " + Convert.ToString(h1 > 0 ? 1 : 0));
+
+        Canvas c2 = new Canvas(64, 64);
+        c2.Clear(0);
+        Prog.BlitPixels(c2.SurfaceId(), ImageCodec.View("mem:test_box"), 10, 10, 32, 32, 0, 0, 0, 0);
+
+        nint pix2 = Prog.GetPixels(c2.SurfaceId());
+        Span<int> span2 = new Span<int>(pix2, 64 * 64);
+        int val2 = span2[10 * 64 + 10];
+        Console.WriteLine("blit_pix_match: " + Convert.ToString((val2 & 0x00FFFFFF) == 0x00FF00 ? 1 : 0));
+        Console.WriteLine("blit_bg_clean: " + Convert.ToString(span2[0] == 0 ? 1 : 0));
+
+        Canvas c3 = new Canvas(64, 64);
+        c3.Clear(0);
+
+        nint qbuf = NativeMemory.Alloc(40);
+        Span<float> qspan = new Span<float>(qbuf, 10);
+        qspan[0] = 5.0f; // dx
+        qspan[1] = 5.0f; // dy
+        qspan[2] = 32.0f; // dw
+        qspan[3] = 32.0f; // dh
+        qspan[4] = 0.0f; // sx
+        qspan[5] = 0.0f; // sy
+        qspan[6] = 32.0f; // sw
+        qspan[7] = 32.0f; // sh
+        new Span<int>(qbuf + 32, 1)[0] = -1;
+        qspan[9] = 0.0f;
+
+        c3.DrawSprites(h1, qbuf, 1);
+        NativeMemory.Free(qbuf);
+
+        nint pix3 = Prog.GetPixels(c3.SurfaceId());
+        Span<int> span3 = new Span<int>(pix3, 64 * 64);
+        int val3 = span3[5 * 64 + 5];
+        Console.WriteLine("batch_pix_match: " + Convert.ToString((val3 & 0x00FFFFFF) == 0x00FF00 ? 1 : 0));
+        Console.WriteLine("batch_bg_clean: " + Convert.ToString(span3[0] == 0 ? 1 : 0));
+
+        c1.Destroy();
+        c2.Destroy();
+        c3.Destroy();
+        CheckBatchGeometry(RenderBackend.Cpu());
+        CheckBatchGeometry(RenderBackend.Gpu());
+        Console.WriteLine("done");
+    }
+}

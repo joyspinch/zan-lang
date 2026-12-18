@@ -1,0 +1,678 @@
+using System;
+using System.Threading;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Graphics;
+using Zan.Gui.Widget;
+using Zan.Gui.Markup.Forms;
+
+class NativeWindowSizeTest {
+    #if WINDOWS
+    [DllImport("user32", EntryPoint = "SendMessageW")]
+    static extern nint SendMessageW(nint hwnd, int msg, nint wp, nint lp);
+    [DllImport("user32", EntryPoint = "GetClientRect")]
+    static extern int GetClientRect(nint hwnd, nint rect);
+    [DllImport("user32", EntryPoint = "GetWindow")]
+    static extern nint GetWindow(nint hwnd, uint cmd);
+    [DllImport("user32", EntryPoint = "GetWindowThreadProcessId")]
+    static extern int GetWindowThreadProcessId(nint hwnd, nint processId);
+    static int renderScale;
+    static int renderCalls;
+    static Form resizeForm;
+    static Panel resizeBody;
+    static Canvas resizeCanvas;
+    static int resizePhase;
+    static int resizeFrame;
+    static int resizeStarted;
+    static int restoredWidth;
+    static int restoredHeight;
+    #endif
+
+    static void Check(string name, bool ok) {
+        if (!ok) {
+            Console.WriteLine("FAIL native window size: " + name);
+            throw new Exception(name);
+        }
+    }
+
+    #if WINDOWS
+    // 让渲染线程停在执行槽。窗口在下一帧之前回到原尺寸，不能拿旧画面填满排队槽。
+    static void CheckResizeQueue(BackendWindow window, int w, int h) {
+        Semaphore entered = new Semaphore(0, 1);
+        Semaphore resume = new Semaphore(0, 1);
+        try {
+            GuiRuntime.EnqueueRenderJob(() => { entered.Release(); resume.WaitOne(5000); });
+            GuiRuntime.FlushCommandStream();
+            Check("worker has taken batch", entered.WaitOne(5000));
+            window.SetClientSizeDev(w, h);
+            Check("resize back does not enqueue old frame", !GuiRuntime.IsRenderQueueFull());
+            window.SetClientSizeDev(w + 40, h + 40);
+        } finally {
+            resume.Release();
+            GuiRuntime.SyncRenderThread();
+            entered.Dispose();
+            resume.Dispose();
+        }
+    }
+
+    static void CheckResizeOrder(BackendWindow window) {
+        nint hwnd = window.GetHandle();
+        Win32Shell.Post(hwnd, 7, 101, 201, 0, 0, 0);
+        Win32Shell.Post(hwnd, 7, 102, 202, 0, 0, 0);
+        Win32Shell.Post(hwnd, 4, 0, 0, 0, 65, 0);
+        Win32Shell.Post(hwnd, 7, 103, 203, 0, 0, 0);
+        Win32Shell.Post(hwnd, 7, 104, 204, 0, 0, 0);
+        int n = Win32Shell.postEvents.Count;
+        Check("adjacent resize keeps latest size", n >= 3 && Win32Shell.postEvents[n - 3].kind == 7
+            && Win32Shell.postEvents[n - 3].x == 102 && Win32Shell.postEvents[n - 3].y == 202);
+        Check("input separates resize batches", Win32Shell.postEvents[n - 2].kind == 4
+            && Win32Shell.postEvents[n - 1].kind == 7 && Win32Shell.postEvents[n - 1].x == 104);
+    }
+
+    // 窗口线程在此期间不泵消息，也不再录制。验证独立绘制、旧通知合并、同步撤销和异常退出。
+    static void CheckFrameLayer(BackendWindow window, Canvas canvas, bool snapshots = false, bool splitResize = false) {
+        int sid = canvas.SurfaceId();
+        Semaphore entered = new Semaphore(0, 1);
+        Semaphore next = new Semaphore(0, 1);
+        Semaphore painted = new Semaphore(0, 1);
+        int[] calls = new int[3];
+        try {
+            GuiRuntime.ResetRenderThreadSyncCount();
+            canvas.Clear(0xff223344);
+            long before = GuiRuntime.RenderThreadPresentCount();
+            Check("queue layer", GuiRuntime.EnqueueFrameLayer(canvas, (Canvas view, bool redraw) => {
+                if (redraw) {
+                    if (splitResize) {
+                        // 在离屏首绘内部发布。后续不补发，验证分批提交不会丢失唯一的快照通知。
+                        if (GuiRuntime.NotifyFrameSnapshot(sid)) { calls[2]++; }
+                    } else {
+                        entered.Release();
+                        next.WaitOne(5000);
+                    }
+                    view.FillRect(0, 0, 8, 8, 0xff445566);
+                    return true;
+                }
+                calls[0]++;
+                if (calls[0] == 1) {
+                    entered.Release();
+                    next.WaitOne(5000);
+                    view.FillRect(0, 0, 8, 8, 0xff778899);
+                    return true;
+                }
+                if (calls[0] == 2) { painted.Release(); return false; }
+                throw new Exception("layer stopped");
+            }, (Exception error) => { calls[1]++; painted.Release(); }, snapshots));
+            window.PresentSurface(sid);
+            Check("clear and layer submitted together", GuiRuntime.RenderThreadSyncCount() == 0L);
+            if (splitResize) {
+                // 离屏作业和窗口提交分开，等子窗尺寸就绪才可接受显示通知。
+                long deadline = Stopwatch.GetMicroseconds() + 5000000L;
+                while (!GuiRuntime.NotifyFrameLayer(sid) && Stopwatch.GetMicroseconds() < deadline) { Thread.Sleep(1); }
+            } else {
+                Check("initial draw started", entered.WaitOne(5000));
+                Check("ignore unrelated surface during first draw", !GuiRuntime.NotifyFrameLayer(sid + 1));
+                for (int i = 0; i < 100; i++) {
+                    Check("accept display during first draw", GuiRuntime.NotifyFrameLayer(sid));
+                }
+                Check("snapshot only for simulation", GuiRuntime.NotifyFrameSnapshot(sid) == snapshots);
+                Check("no early present", GuiRuntime.RenderThreadPresentCount() == before);
+                next.Release();
+            }
+            Check("render while UI parked", entered.WaitOne(5000));
+            Check("snapshot retained during resize", !splitResize || calls[2] == 1);
+            Check("first paint published without a barrier", GuiRuntime.SurfacePainted(sid) == 1
+                && GuiRuntime.RenderThreadSyncCount() == 0L);
+            Check("ignore unrelated surface", !GuiRuntime.NotifyFrameLayer(sid + 1));
+            Check("ignore unrelated snapshot", !GuiRuntime.NotifyFrameSnapshot(sid + 1));
+            for (int i = 0; i < 100; i++) { GuiRuntime.NotifyFrameLayer(sid); }
+            next.Release();
+            if (snapshots) {
+                Check("display alone does not draw", !painted.WaitOne(50));
+                Check("late snapshot", GuiRuntime.NotifyFrameSnapshot(sid));
+            }
+            Check("one follow-up", painted.WaitOne(5000));
+            Check("redraw and one changed snapshot", GuiRuntime.RenderThreadPresentCount() == before + 2L);
+            if (snapshots) {
+                for (int i = 0; i < 100; i++) { GuiRuntime.NotifyFrameSnapshot(sid); }
+                Check("snapshots alone do not draw", !painted.WaitOne(50));
+            }
+            Check("failure wakes owner", GuiRuntime.NotifyFrameLayer(sid) && painted.WaitOne(5000));
+            GuiRuntime.SyncRenderThread();
+            Check("worker survived", calls[0] == 3 && calls[1] == 1 && !GuiRuntime.NotifyFrameLayer(sid)
+                && !GuiRuntime.NotifyFrameSnapshot(sid));
+            Check("threaded pixels", canvas.GetPixel(1, 1) == 0xff778899);
+        } finally {
+            next.Release();
+            GuiRuntime.SyncRenderThread();
+            entered.Dispose();
+            next.Dispose();
+            painted.Dispose();
+        }
+    }
+
+    // 故意停在首帧回放中。测量标题和提交第二帧都不应等待首帧像素。
+    static void CheckStartupQueue(BackendWindow window, Canvas canvas) {
+        Semaphore entered = new Semaphore(0, 1);
+        Semaphore resume = new Semaphore(0, 1);
+        int sid = canvas.SurfaceId();
+        long before = GuiRuntime.RenderThreadPresentCount();
+        bool released = false;
+        try {
+            GuiRuntime.ResetRenderThreadSyncCount();
+            canvas.Clear(0xff223344);
+            GuiRuntime.EnqueueRenderJob(() => { entered.Release(); resume.WaitOne(5000); });
+            int width = GuiRuntime.MeasureText("Frame", 16);
+            int height = GuiRuntime.FontHeight(16);
+            canvas.DrawText(12, 12, "Frame", 0xffffffff, 16);
+            Check("title stays in first batch", GuiRuntime.RenderThreadSyncCount() == 0L);
+            window.PresentSurface(sid);
+            Check("first frame executing", entered.WaitOne(5000));
+            // 首帧停在工作线程，下一帧首次出现的正文和字号也不能索回上下文。
+            string body = "AVATAR To\tNext\r\nSecond line";
+            int nextWidth = GuiRuntime.MeasureText(body, 19);
+            int nextHeight = GuiRuntime.FontHeight(19);
+            int nextAscent = GuiRuntime.FontAscent(19);
+            Check("new text measured independently", GuiRuntime.RenderThreadSyncCount() == 0L);
+            canvas.Clear(0xff667788);
+            window.PresentSurface(sid);
+            Check("second frame queued", GuiRuntime.IsRenderQueueFull() && GuiRuntime.RenderThreadSyncCount() == 0L);
+            resume.Release();
+            released = true;
+            Check("queued pixels in order", canvas.GetPixel(1, 1) == 0xff667788
+                && GuiRuntime.RenderThreadPresentCount() == before + 2L);
+            Check("same metrics after handoff", nextWidth > 0 && nextWidth == GuiRuntime.MeasureText(body, 19)
+                && nextHeight == GuiRuntime.FontHeight(19) && nextAscent == GuiRuntime.FontAscent(19));
+            Check("stable metrics", width == GuiRuntime.MeasureText("Frame", 16) && height == GuiRuntime.FontHeight(16));
+        } finally {
+            if (!released) { resume.Release(); }
+            GuiRuntime.SyncRenderThread();
+            entered.Dispose();
+            resume.Dispose();
+        }
+    }
+
+    // 旧层尚在回放时同时发布快照和下一批。优先处理有序命令，遗留通知不能重放旧层或吞掉下次唤醒。
+    static void CheckLayerHandoff(BackendWindow window, Canvas canvas) {
+        int sid = canvas.SurfaceId();
+        Semaphore entered = new Semaphore(0, 1);
+        Semaphore resume = new Semaphore(0, 1);
+        int[] calls = new int[2];
+        try {
+            canvas.Clear(0xff112233);
+            Check("queue old layer", GuiRuntime.EnqueueFrameLayer(canvas, (Canvas view, bool redraw) => {
+                calls[0]++;
+                if (redraw) { entered.Release(); resume.WaitOne(5000); }
+                return true;
+            }, (Exception error) => { calls[1]++; }));
+            window.PresentSurface(sid);
+            Check("old layer entered", entered.WaitOne(5000));
+            Check("old layer notification", GuiRuntime.NotifyFrameLayer(sid));
+            canvas.Clear(0xff446688);
+            window.PresentSurface(sid);
+            resume.Release();
+            GuiRuntime.SyncRenderThread();
+            Check("replace before notification", calls[0] == 1 && calls[1] == 0
+                && !GuiRuntime.NotifyFrameLayer(sid) && canvas.GetPixel(1, 1) == 0xff446688);
+        } finally {
+            resume.Release();
+            GuiRuntime.SyncRenderThread();
+            entered.Dispose();
+            resume.Dispose();
+        }
+    }
+
+    // 固定动画时钟，在工作线程暂停期间点开面板。恢复后只呈现原帧和最新画面。
+    static void CheckCollapseQueue() {
+#if !ZAN_GUI_CPU_ONLY
+        if (Canvas.Backend() != "gl") { return; }
+        App app = App.CreateDarkStage("Collapse queue", 480, 320);
+        Semaphore entered = new Semaphore(0, 1);
+        Semaphore resume = new Semaphore(0, 1);
+        try {
+            app.Show();
+            Collapse group = new Collapse();
+            Panel content = new Panel() { PreferredHeight = 100, PreferredWidth = 120 };
+            content.Plain(0xff2468ac);
+            CollapseItem item = group.AddPanel("Section", content);
+            group.AddPanel("Second", "More");
+            app.SetRootControl(group);
+            FrameBody draw = () => { group.RenderInside(app, new Rect(0, 0, 400, 280)); };
+            app.FreezeAnimClock(1000);
+            Check("initial collapse", app.SafeFrame(draw));
+            int closed = item.bh;
+            Check("start collapse worker", GuiRuntime.SetRenderThreadEnabled(true));
+            GuiRuntime.ResetRenderThreadSyncCount();
+            long before = GuiRuntime.RenderThreadPresentCount();
+            Check("submit held frame", app.SafeFrame(() => {
+                draw();
+                GuiRuntime.EnqueueRenderJob(() => { entered.Release(); resume.WaitOne(5000); });
+            }) && entered.WaitOne(5000));
+            item.ChildAt(0).TriggerEvent("Click");
+            for (int i = 1; i <= 5; i++) {
+                app.FreezeAnimClock(1000 + i * 40);
+                Check("record latest collapse", app.SafeFrame(draw) && GuiRuntime.IsRenderQueueFull());
+            }
+            Check("motion settled while worker paused", item.bh >= closed + 100 && app.Anim.animNextMs < 0
+                && GuiRuntime.RenderThreadPresentCount() == before && GuiRuntime.RenderThreadSyncCount() == 0L);
+            resume.Release();
+            GuiRuntime.SyncRenderThread();
+            Check("present latest body only", GuiRuntime.RenderThreadPresentCount() == before + 2L
+                && app.canvas.GetPixel(content.bx + content.bw / 2, content.by + content.bh / 2) == 0xff2468ac);
+            // 带回调的待取帧不能被覆盖，重绘请求应保留。
+            int calls = 0;
+            GuiRuntime.EnqueueRenderJob(() => { entered.Release(); resume.WaitOne(5000); });
+            GuiRuntime.FlushCommandStream();
+            Check("hold ordered work", entered.WaitOne(5000));
+            Check("queue callback", app.SafeFrame(() => { GuiRuntime.EnqueueRenderJob(() => { calls++; }); }));
+            Check("preserve ordered frame", !app.SafeFrame(draw) && app.Anim.animNextMs >= 0);
+            resume.Release();
+            GuiRuntime.SyncRenderThread();
+            Check("callback executed once", calls == 1 && app.SafeFrame(draw));
+        } finally {
+            resume.Release();
+            GuiRuntime.SetRenderThreadEnabled(false);
+            app.UnfreezeAnimClock();
+            entered.Dispose();
+            resume.Dispose();
+            app.StopLoop();
+            app.window.Destroy();
+            app.canvas.Destroy();
+        }
+#endif
+    }
+
+    static void CheckAnimationRenderer() {
+#if !ZAN_GUI_CPU_ONLY && !ZAN_FRAME_TRACE
+        if (Canvas.Backend() != "gl") { return; }
+        App app = App.CreateDarkStage("Animation renderer scope", 240, 160);
+        try {
+            app.RunWindowLoop(() => {
+                Check("static frame", app.SafeFrame(() => {}));
+                Check("static window keeps the inline path", !GuiRuntime.IsRenderThreadActive());
+                // 模拟成功预约，测试不依赖桌面合成器是否提供时钟。
+                Check("animated frame", app.SafeFrame(() => { app.displayAnimationPending = true; }));
+                Check("animation starts worker", GuiRuntime.IsRenderThreadActive());
+                app.RunWindowLoop(() => {});
+                Check("nested loop keeps owner", GuiRuntime.IsRenderThreadActive());
+            });
+            Check("window releases worker", !GuiRuntime.IsRenderThreadActive());
+            Check("start caller worker", GuiRuntime.SetRenderThreadEnabled(true));
+            app.RunWindowLoop(() => {
+                Check("caller frame", app.SafeFrame(() => { app.displayAnimationPending = true; }));
+            });
+            Check("caller keeps worker", GuiRuntime.IsRenderThreadActive());
+        } finally {
+            if (GuiRuntime.IsRenderThreadActive()) { GuiRuntime.SetRenderThreadEnabled(false); }
+            app.StopLoop();
+            app.window.Destroy();
+            app.canvas.Destroy();
+        }
+#endif
+    }
+
+    // 连续交换之间不读回，检查下一帧的清屏、混合与圆角裁剪。
+    static void CheckSwapState(BackendWindow window, Canvas c) {
+        int center = 0;
+        for (int i = 0; i < 4; i++) {
+            c.Clear(0xff112233);
+            c.FillRoundRect(16 + 64 * i, 16, 48, 48, 16, unchecked((int)0x8099cc77));
+            window.PresentSurface(c.SurfaceId());
+            if (i == 0) { center = c.GetPixel(40, 40); }
+        }
+        Check("swap keeps blended shape", center != 0xff112233 && center != 0xff99cc77 && c.GetPixel(232, 40) == center);
+        Check("swap clears old shape and clips corners", c.GetPixel(168, 40) == 0xff112233 && c.GetPixel(208, 16) == 0xff112233);
+    }
+
+    static void CheckGpuResize(BackendWindow window) {
+        if (Canvas.SetBackend(1) == 0) { return; }
+        int w = window.ClientWidth();
+        int h = window.ClientHeight();
+        Canvas c = new Canvas(w, h);
+        try {
+            c.Clear(0xff112233);
+            c.FillRect(0, 0, 20, 20, 0xff336699);
+            window.PresentSurface(c.SurfaceId());
+            nint hwnd = window.GetHandle();
+            nint child = GetWindow(hwnd, 5U); // GW_CHILD
+            if (child != 0) { CheckSwapState(window, c); }
+            Check("GPU resize worker", GuiRuntime.SetRenderThreadEnabled(true));
+            if (child != 0 || Environment.GetEnvironmentVariable("ZAN_GUI_BACKEND") == "d3d12") {
+                CheckLayerHandoff(window, c);
+                CheckFrameLayer(window, c);
+                CheckFrameLayer(window, c, true);
+            }
+            GuiRuntime.ResetRenderThreadSyncCount();
+            // WM_SIZE 比重建画布早，放大窗口不能为了补绘旧帧回读 GPU。
+            window.SetClientSizeDev(w + 40, h + 40);
+            Check("GPU resize grew client", window.ClientWidth() > w && window.ClientHeight() > h);
+            Check("GPU resize avoids CPU sync", GuiRuntime.RenderThreadSyncCount() == 0L);
+            CheckResizeQueue(window, w, h);
+            // 先复用已有的 GL 子窗，再强制重建。两条路径都要保住首批绑定。
+            if (child != 0) {
+                c.Destroy();
+                c = new Canvas(window.ClientWidth(), window.ClientHeight());
+                CheckFrameLayer(window, c, true, true);
+                Check("resized original GPU child", GetWindow(hwnd, 5U) == child);
+                GuiRuntime.ReleaseWindow(hwnd);
+                c.Destroy();
+                c = new Canvas(window.ClientWidth(), window.ClientHeight());
+                Check("fresh surface has no pixels", GuiRuntime.SurfacePainted(c.SurfaceId()) == 0);
+                CheckFrameLayer(window, c);
+                Check("resized frame keeps pixels", c.GetPixel(10, 10) == 0xff223344);
+                nint rebuilt = GetWindow(hwnd, 5U);
+                Check("GPU child owned by UI", rebuilt != 0 && GetWindowThreadProcessId(rebuilt, 0) == GetWindowThreadProcessId(hwnd, 0));
+                c.Destroy();
+                c = new Canvas(window.ClientWidth(), window.ClientHeight());
+                CheckStartupQueue(window, c);
+            }
+        } finally {
+            GuiRuntime.SetRenderThreadEnabled(false);
+            c.Destroy();
+        }
+    }
+
+    static void ChangeDpi(BackendWindow window, int dpi, int w, int h) {
+        nint rect = NativeMemory.Alloc(16);
+        Span<int> values = new Span<int>(rect, 4);
+        values[0] = 40;
+        values[1] = 40;
+        values[2] = 40 + w;
+        values[3] = 40 + h;
+        NativeWindowSizeTest.SendMessageW(window.GetHandle(), 0x02E0,
+            (nint)(dpi | (dpi << 16)), rect);
+        NativeMemory.Free(rect);
+    }
+
+    static void Pump(App app) {
+        for (int i = 0; i < 256; i = i + 1) {
+            int result = app.PollOneEvent();
+            Check("app stays running", result >= 0);
+            if (result == 0) { return; }
+        }
+        Check("native queue drains", false);
+    }
+
+    static void CheckMetrics(App app, int percent) {
+        Check("app DPI", app.dpiScale == percent);
+        Check("app geometry ratio", app.Scale(320) == 320 * percent / 100);
+        Check("app chrome height", app.ContentTop() == 32 * percent / 100);
+        Check("app caption width", app.captionBtnW == 46 * percent / 100);
+        Check("app scroll speed", app.scrollSpeed == 40 * percent / 100);
+        Theme expected = Theme.Light();
+        expected.ScaleByDpi(percent);
+        List<int> want = expected.SnapshotMetrics();
+        List<int> actual = app.theme.SnapshotMetrics();
+        Check("theme metric count", actual.Count == want.Count);
+        for (int i = 0; i < want.Count; i = i + 1) {
+            Check("theme metric refreshed", actual[i] == want[i]);
+        }
+    }
+
+    static void CheckPosition(BackendWindow window) {
+        nint rect = NativeMemory.Alloc(16);
+        int ok = Win32Shell.GetWindowRect(window.GetHandle(), rect);
+        int x = new Span<int>(rect, 4)[0];
+        int y = new Span<int>(rect, 4)[1];
+        NativeMemory.Free(rect);
+        Check("suggested RECT position", ok != 0 && x == 40 && y == 40);
+    }
+
+    static void CheckMainStageMinimum(BackendWindow stage) {
+        nint info = NativeMemory.Alloc(40);
+        NativeMemory.Fill(info, 0, 40);
+        NativeWindowSizeTest.SendMessageW(stage.GetHandle(), 0x0024, 0, info);
+        int w = new Span<int>(info, 10)[6];
+        int h = new Span<int>(info, 10)[7];
+        NativeMemory.Free(info);
+        Check("main stage minimum width stays physical", w == 400);
+        Check("main stage minimum content stays physical", h == 300 + stage.GetTitlebarHeight());
+    }
+
+    static void CheckFormViewport(string phase) {
+        App app = resizeForm.GetApp();
+        nint rect = NativeMemory.Alloc(16);
+        int w = 0;
+        int h = 0;
+        try {
+            Check(phase + " native client query",
+                NativeWindowSizeTest.GetClientRect(app.WindowHandle(), rect) != 0);
+            Span<int> values = new Span<int>(rect, 4);
+            w = values[2] - values[0];
+            h = values[3] - values[1];
+        } finally { NativeMemory.Free(rect); }
+        Check(phase + " native client is usable", w > 0 && h > app.ContentTop());
+        Check(phase + " window tracks native client",
+            app.window.ClientWidth() == w && app.window.ClientHeight() == h);
+        Check(phase + " canvas tracks native client",
+            app.canvas.Width() == w && app.canvas.Height() == h);
+        Check(phase + " app tracks native client", app.ClientWidth() == w && app.ClientHeight() == h);
+        Check(phase + " Form root fills content", resizeForm.bx == 0
+            && resizeForm.by == app.ContentTop() && resizeForm.bw == w
+            && resizeForm.bh == h - app.ContentTop());
+        Check(phase + " body follows Form root", resizeBody.bx == resizeForm.bx
+            && resizeBody.by == resizeForm.by && resizeBody.bw == resizeForm.bw
+            && resizeBody.bh == resizeForm.bh);
+        Check(phase + " frame has no errors", app.FrameErrorCount() == 0);
+        Check(phase + " current canvas was presented",
+            Win32Shell.SurfaceOf(app.WindowHandle()) == app.canvas.SurfaceId());
+        int inset = app.Scale(16);
+        Check(phase + " body paints far corner",
+            (app.canvas.GetPixel(w - inset, h - inset) & 0xFFFFFF) == 0x2468AC);
+    }
+
+    static void AdvanceFormResize() {
+        App app = resizeForm.GetApp();
+        Check("Form resize finishes before timeout", BackendWindow.GetTickMs() - resizeStarted < 10000);
+        if (resizePhase == 0) {
+            if (app.FrameSeq() == 0) { return; }
+            CheckFormViewport("initial");
+            restoredWidth = app.window.ClientWidth();
+            restoredHeight = app.window.ClientHeight();
+            resizeCanvas = app.canvas;
+            resizeFrame = app.FrameSeq();
+            resizePhase = 1;
+            resizeForm.ToggleMaximize();
+            return;
+        }
+        if (resizePhase == 1) {
+            Check("maximized frame completed", app.FrameSeq() > resizeFrame);
+            Check("real Form window maximized", app.window.IsMaximized());
+            CheckFormViewport("maximized");
+            Check("maximized client exposes new area", app.ClientWidth() > restoredWidth
+                && app.ClientHeight() > restoredHeight);
+            Check("maximized canvas replaced", app.canvas != resizeCanvas);
+            resizeCanvas = app.canvas;
+            resizeFrame = app.FrameSeq();
+            resizePhase = 2;
+            resizeForm.ToggleMaximize();
+            return;
+        }
+        if (resizePhase == 2) {
+            Check("restored frame completed", app.FrameSeq() > resizeFrame);
+            Check("real Form window restored", !app.window.IsMaximized());
+            CheckFormViewport("restored");
+            Check("restored client returns to baseline", app.ClientWidth() == restoredWidth
+                && app.ClientHeight() == restoredHeight);
+            Check("restored canvas replaced", app.canvas != resizeCanvas);
+            resizePhase = 3;
+            resizeForm.Close();
+        }
+    }
+
+    static void CheckFormResize() {
+        resizeForm = Form.Create("Native Form resize", 320, 240);
+        resizeBody = Panel.Column();
+        resizeBody.Plain(0xFF2468AC);
+        resizeBody.Grow();
+        resizeBody.Add(new Label("Adaptive native content"));
+        resizeForm.Add(resizeBody);
+        resizePhase = 0;
+        resizeStarted = BackendWindow.GetTickMs();
+        App app = resizeForm.GetApp();
+        // Observe completed frames through the natural Form loop; do not manually
+        // synchronize the surface or arrange controls after the native transition.
+        resizeForm.Every(50, NativeWindowSizeTest.AdvanceFormResize);
+        try {
+            resizeForm.Run();
+            Check("Form completed maximize and restore", resizePhase == 3);
+        } finally {
+            app.window.Destroy();
+            app.canvas.Destroy();
+            resizeCanvas = null;
+            resizeBody = null;
+            resizeForm = null;
+        }
+    }
+
+    static void CheckDpiUpdates(BackendWindow mainStage) {
+        App app = new App("DPI updates", 240, 160);
+        App peer = new App("Independent DPI", 260, 180);
+        int initialScale = app.window.GetDpiScale();
+        app.window.SetClientSizeDev(120 * initialScale / 100, 80 * initialScale / 100);
+        app.Show();
+        CheckMetrics(app, initialScale);
+        peer.Show();
+        app.SetWindowPos(40, 40);
+        peer.SetWindowPos(40, 40);
+        Pump(app);
+        NativeWindowSizeTest.ChangeDpi(peer.window, 168, 455, 315);
+        peer.SyncSurface();
+        CheckMetrics(peer, 175);
+        int peerW = peer.ClientWidth();
+        int peerH = peer.ClientHeight();
+        NativeWindowSizeTest.renderScale = app.dpiScale;
+        NativeWindowSizeTest.renderCalls = 0;
+        app.SetFrameBody(() => {
+            NativeWindowSizeTest.CheckMetrics(app, NativeWindowSizeTest.renderScale);
+            NativeWindowSizeTest.renderCalls = NativeWindowSizeTest.renderCalls + 1;
+        });
+
+        List<int> sequence = new List<int>();
+        sequence.Add(144);
+        sequence.Add(168);
+        sequence.Add(216);
+        sequence.Add(240);
+        sequence.Add(264);
+        sequence.Add(288);
+        sequence.Add(336);
+        sequence.Add(384);
+        sequence.Add(144);
+        NativeWindowSizeTest.ChangeDpi(mainStage, 96, 900, 700);
+        mainStage.SetCaptionZone(127);
+        for (int i = 0; i < sequence.Count; i = i + 1) {
+            int dpi = sequence[i];
+            int percent = dpi * 100 / 96;
+            NativeWindowSizeTest.ChangeDpi(mainStage, dpi, 900, 700);
+            Check("caption hit zone uses original measurement", Win32Shell.CaptionZoneOf(mainStage.GetHandle())
+                == 127 * percent / 100);
+            Check("main stage width preserved", mainStage.ClientWidth() == 400);
+            Check("main stage content preserved", mainStage.ClientHeight() == 300 + 32 * percent / 100);
+            CheckMainStageMinimum(mainStage);
+            NativeWindowSizeTest.renderScale = percent;
+            int rendered = NativeWindowSizeTest.renderCalls;
+            NativeWindowSizeTest.SendMessageW(app.WindowHandle(), 0x0231, 0, 0);
+            NativeWindowSizeTest.ChangeDpi(app.window, dpi,
+                320 * percent / 100, 240 * percent / 100);
+            NativeWindowSizeTest.SendMessageW(app.WindowHandle(), 0x0232, 0, 0);
+            Check("modal frame rendered", NativeWindowSizeTest.renderCalls > rendered);
+            Check("modal frame metric assertions", app.FrameErrorCount() == 0);
+            CheckMetrics(app, percent);
+            Pump(app);
+            Check("suggested RECT width", app.ClientWidth() == 320 * percent / 100);
+            Check("suggested RECT height", app.ClientHeight() == 240 * percent / 100);
+            CheckPosition(app.window);
+            Check("window DPI stored", Win32Shell.WindowDpi(app.WindowHandle()) == dpi);
+            peer.SyncSurface();
+            CheckMetrics(peer, 175);
+            Check("peer viewport isolated", peer.ClientWidth() == peerW && peer.ClientHeight() == peerH);
+            Check("peer raw DPI isolated", Win32Shell.WindowDpi(peer.WindowHandle()) == 168);
+            app.SetClientSize(323, 241);
+            app.SyncSurface();
+            Check("logical resize at updated DPI", app.ClientWidth() == app.Scale(323)
+                && app.ClientHeight() == app.Scale(241));
+        }
+
+        int sameW = app.ClientWidth();
+        int sameH = app.ClientHeight();
+        Canvas sameCanvas = app.canvas;
+        NativeWindowSizeTest.renderScale = 175;
+        NativeWindowSizeTest.ChangeDpi(app.window, 168, sameW, sameH);
+        Pump(app);
+        Check("same size keeps surface", app.canvas == sameCanvas);
+        CheckMetrics(app, 175);
+        NativeWindowSizeTest.renderScale = 225;
+        NativeWindowSizeTest.ChangeDpi(app.window, 216, sameW, sameH);
+        app.BeginFrame();
+        CheckMetrics(app, 225);
+        app.PresentFrame();
+
+        NativeWindowSizeTest.renderScale = 137;
+        NativeWindowSizeTest.ChangeDpi(app.window, 132, 438, 330);
+        Pump(app);
+        CheckMetrics(app, 137);
+        app.SetClientSize(320, 240);
+        app.SyncSurface();
+        Check("fractional DPI common width", app.ClientWidth() == 438 && app.Scale(320) == 438);
+        Check("fractional DPI common height", app.ClientHeight() == 328 && app.Scale(240) == 328);
+        CheckMetrics(peer, 175);
+
+        App stage = new App("Physical DPI updates", 400, 300, true);
+        stage.Show();
+        stage.SetWindowPos(40, 40);
+        for (int i = 0; i < sequence.Count; i = i + 1) {
+            int dpi = sequence[i];
+            int percent = dpi * 100 / 96;
+            NativeWindowSizeTest.ChangeDpi(stage.window, dpi, 900, 700);
+            Pump(stage);
+            CheckMetrics(stage, percent);
+            Check("physical stage width preserved", stage.ClientWidth() == 400);
+            Check("physical stage content preserved", stage.ClientHeight() - stage.ContentTop() == 300);
+            Check("physical stage native size", stage.window.ClientHeight() == 300 + 32 * percent / 100);
+            CheckMetrics(peer, 175);
+        }
+        stage.window.Destroy();
+        stage.canvas.Destroy();
+        peer.window.Destroy();
+        peer.canvas.Destroy();
+        app.SetFrameBody(null);
+        app.window.Destroy();
+        app.canvas.Destroy();
+    }
+    #endif
+
+    static void Main() {
+        #if WINDOWS
+        BackendWindow mainStage = BackendWindow.CreatePhysical("Main stage DPI", 400, 300);
+        Check("main stage created", mainStage.GetHandle() != 0);
+        Check("main stage width", mainStage.ClientWidth() == 400);
+        Check("main stage height", mainStage.ClientHeight() == 300 + mainStage.GetTitlebarHeight());
+        CheckMainStageMinimum(mainStage);
+        BackendWindow window = new BackendWindow("Client size", 240, 160);
+        Check("created", window.GetHandle() != 0);
+        int percent = window.GetDpiScale();
+        Check("logical create width", window.ClientWidth() == 240 * percent / 100);
+        Check("logical create height", window.ClientHeight() == 160 * percent / 100);
+        window.SetClientSize(320, 240);
+        Check("logical resize width", window.ClientWidth() == 320 * percent / 100);
+        Check("logical resize height", window.ClientHeight() == 240 * percent / 100);
+        window.SetClientSizeDev(481, 361);
+        Check("device resize width", window.ClientWidth() == 481);
+        Check("device resize height", window.ClientHeight() == 361);
+
+        BackendWindow stage = BackendWindow.CreatePhysical("Stage size", 400, 300);
+        Check("stage created", stage.GetHandle() != 0);
+        Check("stage width", stage.ClientWidth() == 400);
+        Check("stage height", stage.ClientHeight() == 300 + stage.GetTitlebarHeight());
+        stage.Destroy();
+        NativeWindowSizeTest.CheckDpiUpdates(mainStage);
+        NativeWindowSizeTest.CheckFormResize();
+        NativeWindowSizeTest.CheckGpuResize(window);
+        NativeWindowSizeTest.CheckAnimationRenderer();
+        NativeWindowSizeTest.CheckCollapseQueue();
+        NativeWindowSizeTest.CheckResizeOrder(window);
+        window.Destroy();
+        mainStage.Destroy();
+        #endif
+        Console.WriteLine("NATIVE_WINDOW_SIZE_OK");
+    }
+}

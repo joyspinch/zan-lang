@@ -1,0 +1,414 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Accessibility;
+using Zan.Gui.Platform.Abstractions;
+namespace Zan.Gui.Widget;
+
+// ListView<T> 与 TreeView 共享虚拟行列表基类：
+// 统一行宿主生命周期、滚动画布同步、视口裁剪、命中测试、多选索引与键盘步进。
+public class RowListBase : Control {
+    public override string Kind() { return "RowListBase"; }
+    // 无障碍默认开启：界面里有标准控件，首次被辅助技术查询时由它提名无障碍树（见 App.AxActivate）。
+    public override IAccessibilitySource AccessibilitySourceHint(App app) { return AccessibilityTree.Activate(app); }
+    public override int InputFocusCapabilities() { return 1; }
+    private int rangeAnchor = -1;
+    private int rangeEnd = -1;
+    public string Empty;
+    public bool multi;
+    public List<int> marks;
+    protected IndexSelection selection;
+    public Binding<int> scroll;
+    public bool rowsStale;
+    public int builtFor;
+    // 某行被激活（双击/回车/再次点击）。
+    [Event]
+    public UiEvent Activate;
+    // 某行被右键/长按触发上下文菜单。
+    [Event]
+    public UiEvent Context;
+
+    protected RowsBodyPanel rowsBody;
+    protected bool layingRows;
+    protected bool projectingScroll;
+    protected bool layoutBodyActive;
+    protected VisibleRowHost rowHost;
+    protected int fixedRowHeight;
+    protected int rowsRevision;
+    protected bool buildingRows;
+
+    protected void InitRowList(string controlKind) {
+        this.InitControl(controlKind);
+        rowsBody = new RowsBodyPanel(this);
+        base.Add(rowsBody);
+        rowHost = new VisibleRowHost(this, rowsBody);
+        Empty = "";
+        multi = false;
+        selection = new IndexSelection();
+        marks = selection.marks;
+        scroll = 0;
+        rowsStale = true;
+        builtFor = -1;
+        wiresOwnEvents = true;
+        Activate = new UiEvent();
+        Context = new UiEvent();
+    }
+
+    protected Control DataRow(int index) { return rowHost != null ? rowHost.Row(index) : null; }
+    public Control RowControl(int index) { return this.DataRow(index); }
+    public int FixedRowHeight {
+        get { return fixedRowHeight; }
+        set { this.WithFixedRowHeight(value); }
+    }
+    public bool IsMultiSelect {
+        get { return multi; }
+        set { multi = value; }
+    }
+    public string EmptyMessage {
+        get { return Empty; }
+        set { Empty = value != null ? value : ""; }
+    }
+
+    public void WithFixedRowHeight(int height) {
+        fixedRowHeight = height > 0 ? height : 0;
+        this.RetireRows();
+    }
+
+    protected void RetireRows() {
+        this.ResetRange();
+        rowsRevision = rowsRevision + 1;
+        rowsStale = true;
+        builtFor = -1;
+        if (rowHost != null) { rowHost.Reset(); }
+    }
+
+    public void Refresh() {
+        if (!Dispatcher.CheckUiThread()) {
+            RowListRefreshAction action = new RowListRefreshAction(this);
+            Dispatcher.Post(action.Run);
+            return;
+        }
+        this.RetireRows();
+    }
+
+    protected void NoteSelfDamage(App app) {
+        if (app == null) { return; }
+        if (app.Damage != null) { app.Damage.NoteDamage(bx, by, bw, bh); }
+        if (app.window != null) { app.window.Wake(); }
+    }
+
+    public virtual int RowCount() { return 0; }
+    // 无障碍：第 row 行的可读文本（无模板列表由派生类按列拼出；模板行由无障碍树取行控件文字）。
+    public virtual string RowAccessibleText(int row) { return ""; }
+    // 列表可按行号直接定位。树和变高模板沿可见行顺序累计，跳过折叠子树。
+    protected virtual bool UniformList() { return false; }
+    internal virtual int NextShownRow(int previous) {
+        int index = previous + 1;
+        int count = this.RowCount();
+        while (index < count && !this.IsRowShown(index)) { index++; }
+        return index;
+    }
+    internal int RowPixels(int index) {
+        Control row = this.DataRow(index);
+        return row != null ? this.RowExtent(this.App, row) : this.FallbackRowHeight(this.App, true);
+    }
+    internal int RowAtOffset(int offset, out int top) {
+        top = 0;
+        int n = this.RowCount();
+        if (offset < 0) { return -1; }
+        if (this.UniformList()) {
+            int rh = this.RowHeight();
+            if (rh <= 0 || offset / rh >= n) { return -1; }
+            top = offset - offset % rh;
+            return offset / rh;
+        }
+        for (int i = this.NextShownRow(-1); i < n; i = this.NextShownRow(i)) {
+            int height = this.RowPixels(i);
+            if (offset - top < height) { return i; }
+            top = top + height;
+        }
+        return -1;
+    }
+    internal Rect RowBounds(int index, Rect body, int y) {
+        Control rc = this.DataRow(index);
+        if (rc != null) { return new Rect(rc.bx, rc.by, rc.bw, rc.bh); }
+        return new Rect(body.x, y, body.width, this.RowPixels(index));
+    }
+    public virtual Rect RowAccessibleRect(int row) {
+        if (rowsBody == null || row < 0 || row >= this.RowCount() || !this.IsRowShown(row)) { return new Rect(0, 0, 0, 0); }
+        Control realized = this.DataRow(row);
+        if (realized != null) { return new Rect(realized.bx, realized.by, realized.bw, realized.bh); }
+        Rect body = rowsBody.ScrollViewport();
+        int y = body.y - rowsBody.ScrollTop();
+        if (this.UniformList()) { y = y + row * this.RowHeight(); }
+        else {
+            for (int i = this.NextShownRow(-1); i < row; i = this.NextShownRow(i)) {
+                y = y + this.RowPixels(i);
+            }
+        }
+        return new Rect(body.x, y, body.width, this.RowPixels(row));
+    }
+    protected void RevealSelection(int index) {
+        Rect body = rowsBody.ScrollViewport();
+        if (body.height <= 0) { return; }
+        Rect row = this.RowAccessibleRect(index);
+        if (row.height <= 0) { return; }
+        int distance = row.y - body.y;
+        if (distance >= 0 && row.height <= body.height) {
+            distance = distance - (body.height - row.height);
+            if (distance <= 0) { return; }
+        }
+        if (distance != 0) { rowsBody.SetScrollTop(rowsBody.ScrollTop() + distance); }
+    }
+    public bool IsRowSelected(int row) { return this.IsMarked(row); }
+    // 无障碍“选中”动作：单选到第 row 行（派生类实现；返回是否生效）。
+    public virtual bool SelectRowForAccessibility(int row) { return false; }
+    public virtual bool Templated() { return false; }
+    public virtual int RowHeight(App app) { return 24; }
+    public int RowHeight() { return this.RowHeight(this.App); }
+    protected virtual int TopChromeHeight(App app) { return 0; }
+    protected virtual void ArrangeTopChrome(App app) { }
+    protected virtual bool IsRowShown(int index) { return true; }
+    protected virtual Control CreateRowControl(int index) { return null; }
+    protected virtual void CollectWantedRows(App app, List<int> wanted) { }
+    protected virtual bool PrepareLayoutBody(App app, Rect view, int ticket, Control ownerParent) { return true; }
+    protected virtual int FallbackRowHeight(App app, bool forHitTest) { return this.RowHeight(app); }
+    public virtual int ContentHeight(App app) { return this.RowCount() * this.RowHeight(app); }
+    public int ContentHeight() { return this.ContentHeight(this.App); }
+    protected virtual int CurrentSelectedIndex() { return -1; }
+    internal virtual void PaintRowsBody(App app, Rect bodyView) { }
+
+    public int RowExtent(Control row) { return this.RowExtent(this.App, row); }
+    public int RowExtent(App app, Control row) {
+        app = this.ResolveApp(app);
+        if (fixedRowHeight > 0 || row == null) { return this.RowHeight(app); }
+        int h = row.prefH;
+        if (h <= 0) { h = this.RowHeight(app); }
+        return h;
+    }
+
+    public void BuildRows() { this.BuildRows(this.App); }
+    public void BuildRows(App app) {
+        int n = this.RowCount();
+        if (buildingRows || (fixedRowHeight <= 0 && !rowsStale && builtFor == n)) { return; }
+        buildingRows = true;
+        try {
+            App host = this.FindApp();
+            Control ownerParent = parent;
+            Control root = host != null ? host.rootControl : null;
+            int expectedRevision = rowsRevision;
+            if (rowsStale || builtFor != n) {
+                expectedRevision = expectedRevision + 1;
+                this.RetireRows();
+            }
+            if (rowsRevision != expectedRevision || this.FindApp() != host || parent != ownerParent
+                || (host != null && host.rootControl != root)) { return; }
+            int ticket = rowsRevision;
+            n = this.RowCount();
+            List<int> wanted = new List<int>();
+            if (this.Templated()) {
+                this.CollectWantedRows(app, wanted);
+            }
+            if (!rowHost.Reconcile(wanted, this.CreateRowControl, app) || ticket != rowsRevision) { return; }
+            rowsStale = false;
+            builtFor = n;
+        } finally { buildingRows = false; }
+    }
+
+    public override StyleBox ResolveStyle(App app, int state) {
+        StyleBox box = base.ResolveStyle(app, state);
+        if (box.overflowX != 0 || box.overflowY != 0 || box.overflow != 1) {
+            box = this.EnsureMutableComputedStyle();
+            box.overflowX = 0;
+            box.overflowY = 0;
+            box.overflow = 1;
+        }
+        return box;
+    }
+
+    protected Rect OuterScrollViewport() { return base.ScrollViewport(); }
+
+    protected override bool UsesBaseScrollViewport() { return false; }
+
+    public override Rect ScrollViewport() {
+        Rect view = base.ScrollViewport();
+        int fixedH = this.TopChromeHeight(this.App);
+        if (fixedH > view.height) { fixedH = view.height; }
+        if (fixedH < 0) { fixedH = 0; }
+        return new Rect(view.x, view.y + fixedH, view.width, view.height - fixedH);
+    }
+
+    public override void Arrange(int x, int y, int w, int h) {
+        bx = x; by = y; bw = w > 0 ? w : 0; bh = h > 0 ? h : 0;
+        if (layingRows || rowsBody == null) { return; }
+        layingRows = true;
+        try {
+            App app = this.FindApp();
+            Control ownerParent = parent;
+            this.BuildRows(app);
+            if (this.FindApp() != app || parent != ownerParent || rowsStale) { return; }
+            this.ArrangeTopChrome(app);
+            if (scroll == null) { scroll = 0; }
+            int requested = scroll.Get();
+            Rect view = this.ScrollViewport();
+            int ticket = rowsRevision;
+            rowsBody.Arrange(view.x, view.y, view.width, view.height);
+            if (ticket != rowsRevision || this.FindApp() != app || parent != ownerParent) { return; }
+            // RowsBodyPanel.Arrange 已布局当前窗口，只有偏移改变才需重排。
+            if (requested != rowsBody.ScrollTop()) {
+                int before = rowsBody.ScrollTop();
+                rowsBody.SetScrollTop(requested);
+                if (ticket != rowsRevision || this.FindApp() != app || parent != ownerParent) { return; }
+                if (rowsBody.ScrollTop() != before) { this.LayoutBody(); }
+            }
+        } finally { layingRows = false; }
+    }
+
+    public override void OnScrollChanged() {
+        if (projectingScroll || rowsBody == null) { return; }
+        if (scroll == null) { scroll = 0; }
+        App app = this.FindApp();
+        Control ownerParent = parent;
+        int ticket = rowsRevision;
+        int requested = scrollY;
+        if (scroll.Get() != requested) { scroll.Set(requested); }
+        if (rowsBody.ScrollTop() != requested) { rowsBody.SetScrollTop(requested); }
+        if (ticket != rowsRevision || this.FindApp() != app || parent != ownerParent) { return; }
+        this.BodyScrolled();
+    }
+
+    public void BodyScrolled() {
+        if (rowsBody == null || projectingScroll) { return; }
+        if (scroll == null) { scroll = 0; }
+        projectingScroll = true;
+        try {
+            int value = rowsBody.ScrollTop();
+            if (scroll.Get() != value) { scroll.Set(value); }
+            if (scrollY != value || scrollX != 0) { this.CommitScrollOffset(0, value); }
+        } finally { projectingScroll = false; }
+        if (!layingRows) { this.LayoutBody(); }
+    }
+
+    public void LayoutBody() {
+        if (rowsBody == null || layoutBodyActive) { return; }
+        if (scroll == null) { scroll = 0; }
+        layoutBodyActive = true;
+        try {
+            App app = this.FindApp();
+            Control ownerParent = parent;
+            int ticket = rowsRevision;
+            Rect view = rowsBody.ScrollViewport();
+            if (!this.PrepareLayoutBody(app, view, ticket, ownerParent)) { return; }
+            int width = 0;
+            int off = VisibleRowHost.ClampScrollViewport(
+                this, rowsBody, this.ContentHeight(app), view,
+                app != null ? app.Scale(12) : 12, out width);
+            if (ticket != rowsRevision || this.FindApp() != app || parent != ownerParent) { return; }
+            if (fixedRowHeight > 0) {
+                if (scroll.Get() != off) { scroll.Set(off); }
+                if (ticket != rowsRevision || this.FindApp() != app || parent != ownerParent) { return; }
+                this.BuildRows(app);
+                if (ticket != rowsRevision || this.FindApp() != app || parent != ownerParent || rowsStale) { return; }
+            }
+            if (rowHost.Count() == 0) { this.BodyScrolled(); return; }
+            int y = view.y - off;
+            int first = 0;
+            int last = this.RowCount();
+            bool uniform = this.UniformList();
+            if (uniform) {
+                int height = this.RowHeight(app);
+                VisibleRowHost.ComputeVisibleWindow(off, view.height, height, this.RowCount(), out first, out last);
+                y = y + first * height;
+            }
+            int nextShown = uniform ? first : this.NextShownRow(-1);
+            for (int i = first; i < last; i = i + 1) {
+                Control row = this.DataRow(i);
+                bool shown = uniform || i == nextShown;
+                if (!uniform && shown) { nextShown = this.NextShownRow(i); }
+                int rh = row != null ? this.RowExtent(app, row) : this.FallbackRowHeight(app, false);
+                bool onscreen = shown && y + rh > view.y && y < view.y + view.height;
+                if (row != null) {
+                    if (!onscreen && app != null) { app.ReleaseInputSubtree(row); }
+                    if (ticket != rowsRevision || this.FindApp() != app || parent != ownerParent) { return; }
+                    if (row.parent == rowsBody) {
+                        row.Arrange(view.x, shown ? y : view.y - rh - 1, width, rh);
+                        if (ticket != rowsRevision || this.FindApp() != app || parent != ownerParent) { return; }
+                    }
+                }
+                if (shown) { y = y + rh; }
+            }
+            this.BodyScrolled();
+        } finally { layoutBodyActive = false; }
+    }
+
+    protected int DataIndexAt(int x, int y) {
+        if (rowsBody == null) { return -1; }
+        Rect view = rowsBody.ScrollViewport();
+        if (!view.Contains(x, y)) { return -1; }
+        int top = 0;
+        return this.RowAtOffset(y - view.y + rowsBody.ScrollTop(), out top);
+    }
+
+    protected override Control HitTestCore(int x, int y, int pointerType, List<Control> excludedSubtrees) {
+        if (!this.StyleVisible() || !this.ContainsPoint(x, y, pointerType)) { return null; }
+        this.Arrange(bx, by, bw, bh);
+        return base.HitTestCore(x, y, pointerType, excludedSubtrees);
+    }
+
+    public override void CollectInputFocus(App app, List<Control> controls) {
+        this.Arrange(bx, by, bw, bh);
+        base.CollectInputFocus(app, controls);
+    }
+
+    public override Control FindInputFocus(App app) {
+        this.Arrange(bx, by, bw, bh);
+        return base.FindInputFocus(app);
+    }
+
+    public override void OnMeasure(App app) {
+        this.SyncBinding();
+        if (this.Templated()) { this.BuildRows(app); }
+        long extent = (long)this.ContentHeight(app) + this.TopChromeHeight(app);
+        prefH = extent > int.MaxValue ? int.MaxValue : (int)extent;
+    }
+
+    protected int PageSize() {
+        return Math.Max(1, this.ScrollViewport().height / Math.Max(1, this.RowHeight()));
+    }
+    protected int ResolveNavKeyTarget(int keyCode, int cur, int count, Predicate<int> allowed) {
+        if (keyCode == 38) { return IndexSelection.StepIndex(cur, 0 - 1, count, allowed); }
+        if (keyCode == 40) { return IndexSelection.StepIndex(cur, 1, count, allowed); }
+        if (keyCode == 33 || keyCode == 34) {
+            int page = this.PageSize();
+            return IndexSelection.StepIndex(cur, keyCode == 33 ? -page : page, count, allowed);
+        }
+        if (keyCode == 36) { return IndexSelection.EdgeIndex(false, count, allowed); }
+        if (keyCode == 35) { return IndexSelection.EdgeIndex(true, count, allowed); }
+        return -2;
+    }
+
+    protected void ResetRange() { rangeAnchor = -1; rangeEnd = -1; }
+    protected void MoveSelection(int current, int next, bool extend, Predicate<int> allowed) {
+        if (!multi || !extend || current < 0) {
+            this.ResetRange();
+            if (multi) { selection.Clear(); marks = selection.marks; }
+            return;
+        }
+        if (rangeEnd != current || rangeAnchor < 0 || !this.IsRowShown(rangeAnchor)) { rangeAnchor = current; }
+        rangeEnd = next;
+        // 当前主项单独存储。每次从原锚点构造区间，反向移动即可收缩。
+        this.MarkRange(rangeAnchor, next, next, allowed);
+    }
+    protected void MarkRange(int anchor, int target, int primary, Predicate<int> allowed) {
+        marks.Clear();
+        int last = Math.Max(anchor, target);
+        for (int i = Math.Min(anchor, target); i <= last; i = this.NextShownRow(i)) {
+            if (i != primary && (allowed == null || allowed(i))) { marks.Add(i); }
+        }
+    }
+    public void WithMultiSelect() { multi = true; }
+    public bool IsMarked(int row) { return selection.IsMarked(row, this.CurrentSelectedIndex()); }
+    public List<int> SelectedIndices() { return selection.SelectedIndices(this.RowCount(), this.CurrentSelectedIndex()); }
+    public int SelectionCount() { return this.SelectedIndices().Count; }
+}

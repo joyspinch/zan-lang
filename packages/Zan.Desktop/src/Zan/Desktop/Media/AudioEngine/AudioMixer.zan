@@ -1,0 +1,716 @@
+using System;
+
+namespace Zan.Desktop.Media.AudioEngine;
+
+// Pre-allocated voice state slot owned by AudioMixer (zero allocations during Play/Mix).
+internal class AudioVoiceSlot {
+    public AudioClip Clip;
+    public double Cursor;
+    public float Gain;
+    public float Pan;
+    public float Pitch;
+    public float PanLeftCos;
+    public float PanRightSin;
+    public bool Loop;
+    public bool Paused;
+    public bool Active;
+    public int Generation;
+    public long StartOrder;
+
+    public void Reset() {
+        this.Clip = null;
+        this.Cursor = 0.0;
+        this.Gain = 0.0f;
+        this.Pan = 0.0f;
+        this.Pitch = 1.0f;
+        this.PanLeftCos = 0.70710678f;
+        this.PanRightSin = 0.70710678f;
+        this.Loop = false;
+        this.Paused = false;
+        this.Active = false;
+        this.Generation = 0;
+        this.StartOrder = 0L;
+    }
+}
+
+// Real-time multi-voice stereo float32 software mixer with linear-interpolated fractional
+// resampling, equal-power stereo panning, voice stealing, and soft-knee tanh saturation.
+// Zero heap allocation occurs inside Mix / Render callbacks.
+public class AudioMixer : IAudioSink {
+    public const int MaxVoices = 64;
+    public const int DefaultSampleRate = 48000;
+    public const float MinPitch = 0.01f;
+    public const float MaxPitch = 16.0f;
+    public const float MaxGain = 8.0f;
+
+    const double HalfPi = 1.5707963267948966;
+    const double QuarterPi = 0.7853981633974483;
+    const int ScratchChunkFrames = 256;
+
+    AudioVoiceSlot[] voices;
+    float[] renderScratch;
+    int outputSampleRate;
+    float masterVolume;
+    int nextGeneration;
+    long nextStartOrder;
+    bool enableVoiceStealing;
+    int spinLock;
+
+    public int OutputSampleRate {
+        get { return this.outputSampleRate; }
+    }
+
+    public float MasterVolume {
+        get {
+            this.AcquireLock();
+            float v = this.masterVolume;
+            this.ReleaseLock();
+            return v;
+        }
+    }
+
+    public bool EnableVoiceStealing {
+        get {
+            this.AcquireLock();
+            bool v = this.enableVoiceStealing;
+            this.ReleaseLock();
+            return v;
+        }
+        set {
+            this.AcquireLock();
+            this.enableVoiceStealing = value;
+            this.ReleaseLock();
+        }
+    }
+
+    public int ActiveVoiceCount {
+        get {
+            this.AcquireLock();
+            this.ReapFinishedLocked();
+            int count = 0;
+            for (int i = 0; i < AudioMixer.MaxVoices; i++) {
+                AudioVoiceSlot slot = this.voices[i];
+                if (slot.Active && slot.Clip != null) {
+                    count = count + 1;
+                }
+            }
+            this.ReleaseLock();
+            return count;
+        }
+    }
+
+    public AudioMixer(int outputSampleRate) {
+        int sr = outputSampleRate;
+        if (sr < AudioClip.MinSampleRate || sr > AudioClip.MaxSampleRate) {
+            sr = AudioMixer.DefaultSampleRate;
+        }
+        this.outputSampleRate = sr;
+        this.masterVolume = 1.0f;
+        this.nextGeneration = 1;
+        this.nextStartOrder = 1L;
+        this.enableVoiceStealing = true;
+        this.spinLock = 0;
+        this.voices = new AudioVoiceSlot[AudioMixer.MaxVoices];
+        for (int i = 0; i < AudioMixer.MaxVoices; i++) {
+            this.voices[i] = new AudioVoiceSlot();
+        }
+        this.renderScratch = new float[AudioMixer.ScratchChunkFrames * 2];
+    }
+
+    public AudioMixer() : this(AudioMixer.DefaultSampleRate) {
+    }
+
+    void AcquireLock() {
+        while (true) {
+            if (Atomic.Load(ref this.spinLock, MemoryOrder.Relaxed) == 0 &&
+                Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+            Atomic.Pause();
+        }
+    }
+
+    void ReleaseLock() {
+        Atomic.Store(ref this.spinLock, 0, MemoryOrder.Release);
+    }
+
+    static float ClampGain(float gain) {
+        int bits = NativeMemory.AsI32(gain);
+        if ((bits & 0x7F800000) == 0x7F800000) { return 0.0f; }
+        if (gain < 0.0f) { return 0.0f; }
+        if (gain > AudioMixer.MaxGain) { return AudioMixer.MaxGain; }
+        return gain;
+    }
+
+    static float ClampPan(float pan) {
+        int bits = NativeMemory.AsI32(pan);
+        if ((bits & 0x7F800000) == 0x7F800000) { return 0.0f; }
+        if (pan < -1.0f) { return -1.0f; }
+        if (pan > 1.0f) { return 1.0f; }
+        return pan;
+    }
+
+    static float ClampPitch(float pitch) {
+        int bits = NativeMemory.AsI32(pitch);
+        if ((bits & 0x7F800000) == 0x7F800000) { return 1.0f; }
+        if (pitch < AudioMixer.MinPitch) { return AudioMixer.MinPitch; }
+        if (pitch > AudioMixer.MaxPitch) { return AudioMixer.MaxPitch; }
+        return pitch;
+    }
+
+    static void UpdatePanCoefficients(AudioVoiceSlot slot) {
+        float pan = slot.Pan;
+        int clipCh = slot.Clip != null ? slot.Clip.Channels : 1;
+        if (clipCh == 1) {
+            // Equal-power mono panner: angle in [0, Pi/2], L = cos(theta), R = sin(theta).
+            double theta = ((double)pan + 1.0) * AudioMixer.QuarterPi;
+            slot.PanLeftCos = (float)Math.Cos(theta);
+            slot.PanRightSin = (float)Math.Sin(theta);
+        } else {
+            // W3C Web Audio StereoPannerNode equal-power stereo panner:
+            // At pan == 0, exact unity stereo pass-through (L = srcL, R = srcR).
+            double x = pan <= 0.0f ? ((double)pan + 1.0) : (double)pan;
+            double theta = x * AudioMixer.HalfPi;
+            slot.PanLeftCos = (float)Math.Cos(theta);
+            slot.PanRightSin = (float)Math.Sin(theta);
+        }
+    }
+
+    AudioVoiceSlot ResolveLocked(VoiceHandle handle) {
+        if (!handle.IsValid) {
+            return null;
+        }
+        int idx = handle.SlotIndex;
+        int gen = handle.Generation;
+        if (idx < 0 || idx >= AudioMixer.MaxVoices || gen <= 0) {
+            return null;
+        }
+        AudioVoiceSlot slot = this.voices[idx];
+        if (!slot.Active || slot.Generation != gen || slot.Clip == null) {
+            return null;
+        }
+        return slot;
+    }
+
+    void ReapFinishedLocked() {
+        for (int i = 0; i < AudioMixer.MaxVoices; i++) {
+            AudioVoiceSlot slot = this.voices[i];
+            if (!slot.Active) { continue; }
+            if (slot.Clip == null || slot.Clip.FrameCount <= 0) {
+                slot.Reset();
+            } else if (!slot.Loop && slot.Cursor >= (double)slot.Clip.FrameCount) {
+                slot.Reset();
+            }
+        }
+    }
+
+    int SelectStealSlotLocked() {
+        int bestNonLoop = -1;
+        long oldestNonLoop = 9223372036854775807L;
+        int bestAny = -1;
+        long oldestAny = 9223372036854775807L;
+
+        for (int i = 0; i < AudioMixer.MaxVoices; i++) {
+            AudioVoiceSlot slot = this.voices[i];
+            if (!slot.Active) {
+                return i;
+            }
+            if (!slot.Loop && slot.StartOrder < oldestNonLoop) {
+                oldestNonLoop = slot.StartOrder;
+                bestNonLoop = i;
+            }
+            if (slot.StartOrder < oldestAny) {
+                oldestAny = slot.StartOrder;
+                bestAny = i;
+            }
+        }
+        if (bestNonLoop >= 0) {
+            return bestNonLoop;
+        }
+        return bestAny;
+    }
+
+    // Starts playing clip with gain (>= 0), stereo pan ([-1, 1]), pitch (> 0), and loop flag.
+    public VoiceHandle Play(AudioClip clip, float gain, float pan, float pitch, bool loop) {
+        if (clip == null || !clip.IsValid) {
+            return VoiceHandle.Invalid;
+        }
+
+        this.AcquireLock();
+        this.ReapFinishedLocked();
+
+        int slotIndex = -1;
+        for (int i = 0; i < AudioMixer.MaxVoices; i++) {
+            if (!this.voices[i].Active) {
+                slotIndex = i;
+                break;
+            }
+        }
+        if (slotIndex < 0) {
+            if (!this.enableVoiceStealing) {
+                this.ReleaseLock();
+                return VoiceHandle.Invalid;
+            }
+            slotIndex = this.SelectStealSlotLocked();
+            if (slotIndex < 0) {
+                this.ReleaseLock();
+                return VoiceHandle.Invalid;
+            }
+        }
+
+        int gen = this.nextGeneration;
+        this.nextGeneration = gen + 1;
+        if (this.nextGeneration > 0x3FFFFFFF || this.nextGeneration <= 0) {
+            this.nextGeneration = 1;
+        }
+
+        long order = this.nextStartOrder;
+        this.nextStartOrder = order + 1L;
+
+        AudioVoiceSlot slot = this.voices[slotIndex];
+        slot.Reset();
+        slot.Clip = clip;
+        slot.Cursor = 0.0;
+        slot.Gain = AudioMixer.ClampGain(gain);
+        slot.Pan = AudioMixer.ClampPan(pan);
+        slot.Pitch = AudioMixer.ClampPitch(pitch);
+        slot.Loop = loop;
+        slot.Paused = false;
+        slot.Generation = gen;
+        slot.StartOrder = order;
+        slot.Active = true;
+        AudioMixer.UpdatePanCoefficients(slot);
+
+        this.ReleaseLock();
+        return VoiceHandle.Pack(slotIndex, gen);
+    }
+
+    public VoiceHandle Play(AudioClip clip) {
+        return this.Play(clip, 1.0f, 0.0f, 1.0f, false);
+    }
+
+    public void Stop(VoiceHandle handle) {
+        this.AcquireLock();
+        AudioVoiceSlot slot = this.ResolveLocked(handle);
+        if (slot != null) {
+            slot.Reset();
+        }
+        this.ReleaseLock();
+    }
+
+    public void StopAll() {
+        this.AcquireLock();
+        for (int i = 0; i < AudioMixer.MaxVoices; i++) {
+            this.voices[i].Reset();
+        }
+        this.ReleaseLock();
+    }
+
+    public void StopClip(AudioClip clip) {
+        if (clip == null) {
+            return;
+        }
+        this.AcquireLock();
+        for (int i = 0; i < AudioMixer.MaxVoices; i++) {
+            if (this.voices[i].Clip == clip) {
+                this.voices[i].Reset();
+            }
+        }
+        this.ReleaseLock();
+    }
+
+    public void Pause(VoiceHandle handle) {
+        this.AcquireLock();
+        AudioVoiceSlot slot = this.ResolveLocked(handle);
+        if (slot != null) {
+            slot.Paused = true;
+        }
+        this.ReleaseLock();
+    }
+
+    public void Resume(VoiceHandle handle) {
+        this.AcquireLock();
+        AudioVoiceSlot slot = this.ResolveLocked(handle);
+        if (slot != null) {
+            slot.Paused = false;
+        }
+        this.ReleaseLock();
+    }
+
+    public void SetVoiceGain(VoiceHandle handle, float gain) {
+        float g = AudioMixer.ClampGain(gain);
+        this.AcquireLock();
+        AudioVoiceSlot slot = this.ResolveLocked(handle);
+        if (slot != null) {
+            slot.Gain = g;
+        }
+        this.ReleaseLock();
+    }
+
+    public void SetVoicePan(VoiceHandle handle, float pan) {
+        float p = AudioMixer.ClampPan(pan);
+        this.AcquireLock();
+        AudioVoiceSlot slot = this.ResolveLocked(handle);
+        if (slot != null) {
+            slot.Pan = p;
+            AudioMixer.UpdatePanCoefficients(slot);
+        }
+        this.ReleaseLock();
+    }
+
+    public void SetVoicePitch(VoiceHandle handle, float pitch) {
+        float pt = AudioMixer.ClampPitch(pitch);
+        this.AcquireLock();
+        AudioVoiceSlot slot = this.ResolveLocked(handle);
+        if (slot != null) {
+            slot.Pitch = pt;
+        }
+        this.ReleaseLock();
+    }
+
+    public void SetMasterVolume(float volume) {
+        float v = AudioMixer.ClampGain(volume);
+        this.AcquireLock();
+        this.masterVolume = v;
+        this.ReleaseLock();
+    }
+
+    public bool IsPlaying(VoiceHandle handle) {
+        this.AcquireLock();
+        AudioVoiceSlot slot = this.ResolveLocked(handle);
+        bool playing = false;
+        if (slot != null) {
+            if (slot.Loop || slot.Cursor < (double)slot.Clip.FrameCount) {
+                playing = !slot.Paused;
+            } else {
+                slot.Reset();
+            }
+        }
+        this.ReleaseLock();
+        return playing;
+    }
+
+    public bool IsPaused(VoiceHandle handle) {
+        this.AcquireLock();
+        AudioVoiceSlot slot = this.ResolveLocked(handle);
+        bool paused = slot != null && slot.Paused;
+        this.ReleaseLock();
+        return paused;
+    }
+
+    // Soft-knee hyperbolic tangent limiter: transparent within [-0.5, 0.5], smooth asymptotic
+    // saturation to [-1.0, 1.0] above knee, with NaN/Inf protection.
+    public static float SoftClip(float sample) {
+        int bits = NativeMemory.AsI32(sample);
+        if ((bits & 0x7F800000) == 0x7F800000) {
+            if ((bits & 0x007FFFFF) != 0) { return 0.0f; }
+            return bits < 0 ? -1.0f : 1.0f;
+        }
+        if (sample > 0.5f) {
+            float x = (sample - 0.5f) * 2.0f;
+            float s = 0.5f + 0.5f * AudioMixer.FastTanhPositive(x);
+            return s > 1.0f ? 1.0f : s;
+        }
+        if (sample < -0.5f) {
+            float x = (-sample - 0.5f) * 2.0f;
+            float s = -0.5f - 0.5f * AudioMixer.FastTanhPositive(x);
+            return s < -1.0f ? -1.0f : s;
+        }
+        return sample;
+    }
+
+    static float FastTanhPositive(float x) {
+        if (x >= 10.0f) {
+            return 1.0f;
+        }
+        double e2x = Math.Exp((double)x * 2.0);
+        return (float)((e2x - 1.0) / (e2x + 1.0));
+    }
+
+    static double WrapCursor(double cursor, double frameCountDouble) {
+        if (cursor < frameCountDouble) {
+            return cursor;
+        }
+        double wrapped = cursor - Math.Floor(cursor / frameCountDouble) * frameCountDouble;
+        if (wrapped < 0.0 || wrapped >= frameCountDouble) {
+            return 0.0;
+        }
+        return wrapped;
+    }
+
+    static void MixSingleVoice(AudioVoiceSlot slot, float[] outputBuffer, int offsetFloats, int frameCount, double invOutputRate, float masterVol) {
+        AudioClip clip = slot.Clip;
+        int clipFrames = clip.FrameCount;
+        if (clipFrames <= 0) {
+            slot.Reset();
+            return;
+        }
+
+        int clipCh = clip.Channels;
+        float[] src = clip.Samples;
+        double frameCountDouble = (double)clipFrames;
+        double cursor = slot.Cursor;
+        double step = (double)slot.Pitch * ((double)clip.SampleRate * invOutputRate);
+        if (!(step > 0.0)) {
+            step = 1.0;
+        }
+
+        float effGain = slot.Gain * masterVol;
+        bool loop = slot.Loop;
+
+        if (effGain == 0.0f) {
+            cursor = cursor + step * (double)frameCount;
+            if (loop) {
+                cursor = AudioMixer.WrapCursor(cursor, frameCountDouble);
+            }
+            slot.Cursor = cursor;
+            if (!loop && cursor >= frameCountDouble) {
+                slot.Reset();
+            }
+            return;
+        }
+
+        float panCos = slot.PanLeftCos;
+        float panSin = slot.PanRightSin;
+        float pan = slot.Pan;
+
+        if (clipCh == 1) {
+            float gainL = effGain * panCos;
+            float gainR = effGain * panSin;
+            for (int f = 0; f < frameCount; f++) {
+                if (cursor >= frameCountDouble) {
+                    if (loop) {
+                        cursor = AudioMixer.WrapCursor(cursor, frameCountDouble);
+                    } else {
+                        break;
+                    }
+                }
+                int i0 = (int)cursor;
+                float frac = (float)(cursor - (double)i0);
+                int i1 = i0 + 1;
+                if (i1 >= clipFrames) {
+                    i1 = loop ? 0 : (clipFrames - 1);
+                }
+                float s0 = src[i0];
+                float s1 = src[i1];
+                float sample = s0 + (s1 - s0) * frac;
+                int outIdx = offsetFloats + (f << 1);
+                outputBuffer[outIdx] = outputBuffer[outIdx] + sample * gainL;
+                outputBuffer[outIdx + 1] = outputBuffer[outIdx + 1] + sample * gainR;
+                cursor = cursor + step;
+            }
+        } else if (clipCh == 2) {
+            if (pan <= 0.0f) {
+                for (int f = 0; f < frameCount; f++) {
+                    if (cursor >= frameCountDouble) {
+                        if (loop) {
+                            cursor = AudioMixer.WrapCursor(cursor, frameCountDouble);
+                        } else {
+                            break;
+                        }
+                    }
+                    int i0 = (int)cursor;
+                    float frac = (float)(cursor - (double)i0);
+                    int i1 = i0 + 1;
+                    if (i1 >= clipFrames) {
+                        i1 = loop ? 0 : (clipFrames - 1);
+                    }
+                    int b0 = i0 << 1;
+                    int b1 = i1 << 1;
+                    float l = src[b0] + (src[b1] - src[b0]) * frac;
+                    float r = src[b0 + 1] + (src[b1 + 1] - src[b0 + 1]) * frac;
+                    int outIdx = offsetFloats + (f << 1);
+                    outputBuffer[outIdx] = outputBuffer[outIdx] + (l + r * panCos) * effGain;
+                    outputBuffer[outIdx + 1] = outputBuffer[outIdx + 1] + (r * panSin) * effGain;
+                    cursor = cursor + step;
+                }
+            } else {
+                for (int f = 0; f < frameCount; f++) {
+                    if (cursor >= frameCountDouble) {
+                        if (loop) {
+                            cursor = AudioMixer.WrapCursor(cursor, frameCountDouble);
+                        } else {
+                            break;
+                        }
+                    }
+                    int i0 = (int)cursor;
+                    float frac = (float)(cursor - (double)i0);
+                    int i1 = i0 + 1;
+                    if (i1 >= clipFrames) {
+                        i1 = loop ? 0 : (clipFrames - 1);
+                    }
+                    int b0 = i0 << 1;
+                    int b1 = i1 << 1;
+                    float l = src[b0] + (src[b1] - src[b0]) * frac;
+                    float r = src[b0 + 1] + (src[b1 + 1] - src[b0 + 1]) * frac;
+                    int outIdx = offsetFloats + (f << 1);
+                    outputBuffer[outIdx] = outputBuffer[outIdx] + (l * panCos) * effGain;
+                    outputBuffer[outIdx + 1] = outputBuffer[outIdx + 1] + (r + l * panSin) * effGain;
+                    cursor = cursor + step;
+                }
+            }
+        } else {
+            float foldNorm = 1.0f / (float)Math.Sqrt((double)clipCh * 0.5);
+            for (int f = 0; f < frameCount; f++) {
+                if (cursor >= frameCountDouble) {
+                    if (loop) {
+                        cursor = AudioMixer.WrapCursor(cursor, frameCountDouble);
+                    } else {
+                        break;
+                    }
+                }
+                int i0 = (int)cursor;
+                float frac = (float)(cursor - (double)i0);
+                int i1 = i0 + 1;
+                if (i1 >= clipFrames) {
+                    i1 = loop ? 0 : (clipFrames - 1);
+                }
+                int b0 = i0 * clipCh;
+                int b1 = i1 * clipCh;
+                float l = 0.0f;
+                float r = 0.0f;
+                for (int c = 0; c < clipCh; c++) {
+                    float s = src[b0 + c] + (src[b1 + c] - src[b0 + c]) * frac;
+                    if ((c & 1) == 0) {
+                        l = l + s;
+                    } else {
+                        r = r + s;
+                    }
+                }
+                l = l * foldNorm;
+                r = r * foldNorm;
+                int outIdx = offsetFloats + (f << 1);
+                if (pan <= 0.0f) {
+                    outputBuffer[outIdx] = outputBuffer[outIdx] + (l + r * panCos) * effGain;
+                    outputBuffer[outIdx + 1] = outputBuffer[outIdx + 1] + (r * panSin) * effGain;
+                } else {
+                    outputBuffer[outIdx] = outputBuffer[outIdx] + (l * panCos) * effGain;
+                    outputBuffer[outIdx + 1] = outputBuffer[outIdx + 1] + (r + l * panSin) * effGain;
+                }
+                cursor = cursor + step;
+            }
+        }
+
+        slot.Cursor = cursor;
+        if (!loop && cursor >= frameCountDouble) {
+            slot.Reset();
+        }
+    }
+
+    // Mixes all active voices into interleaved stereo float[] outputBuffer[offsetFloats .. offsetFloats + frameCount*2 - 1]
+    // with zero heap allocation per call, followed by soft-knee tanh saturation.
+    public void Mix(float[] outputBuffer, int offsetFloats, int frameCount) {
+        if (outputBuffer == null || frameCount <= 0 || offsetFloats < 0) {
+            return;
+        }
+        int totalFloats = frameCount * 2;
+        if (offsetFloats + totalFloats > outputBuffer.Length) {
+            frameCount = (outputBuffer.Length - offsetFloats) / 2;
+            if (frameCount <= 0) { return; }
+            totalFloats = frameCount * 2;
+        }
+
+        NativeMemory.Fill((nint)outputBuffer + (nint)((long)offsetFloats * 4L), 0, totalFloats * 4);
+        this.MixIntoInternal(outputBuffer, offsetFloats, frameCount, true);
+    }
+
+    public void Mix(float[] outputBuffer, int frameCount) {
+        this.Mix(outputBuffer, 0, frameCount);
+    }
+
+    // Mixes all active voices into interleaved stereo float[] without applying SoftClip yet,
+    // enabling additive post-stages (such as push PCM streams) prior to a single master limiter pass.
+    internal void MixRaw(float[] outputBuffer, int offsetFloats, int frameCount) {
+        if (outputBuffer == null || frameCount <= 0 || offsetFloats < 0) {
+            return;
+        }
+        int totalFloats = frameCount * 2;
+        if (offsetFloats + totalFloats > outputBuffer.Length) {
+            frameCount = (outputBuffer.Length - offsetFloats) / 2;
+            if (frameCount <= 0) { return; }
+            totalFloats = frameCount * 2;
+        }
+
+        NativeMemory.Fill((nint)outputBuffer + (nint)((long)offsetFloats * 4L), 0, totalFloats * 4);
+        this.MixIntoInternal(outputBuffer, offsetFloats, frameCount, false);
+    }
+
+    // Mixes additively on top of existing samples in outputBuffer without zeroing first,
+    // then applies soft-knee saturation.
+    public void MixAdditive(float[] outputBuffer, int offsetFloats, int frameCount) {
+        if (outputBuffer == null || frameCount <= 0 || offsetFloats < 0) {
+            return;
+        }
+        int totalFloats = frameCount * 2;
+        if (offsetFloats + totalFloats > outputBuffer.Length) {
+            frameCount = (outputBuffer.Length - offsetFloats) / 2;
+            if (frameCount <= 0) { return; }
+        }
+        this.MixIntoInternal(outputBuffer, offsetFloats, frameCount, true);
+    }
+
+    void MixIntoInternal(float[] outputBuffer, int offsetFloats, int frameCount, bool applySoftClip) {
+        double invOutputRate = 1.0 / (double)this.outputSampleRate;
+
+        this.AcquireLock();
+        float masterVol = this.masterVolume;
+        for (int i = 0; i < AudioMixer.MaxVoices; i++) {
+            AudioVoiceSlot slot = this.voices[i];
+            if (!slot.Active || slot.Paused || slot.Clip == null) {
+                continue;
+            }
+            AudioMixer.MixSingleVoice(slot, outputBuffer, offsetFloats, frameCount, invOutputRate, masterVol);
+        }
+        this.ReleaseLock();
+
+        if (applySoftClip) {
+            int end = offsetFloats + frameCount * 2;
+            for (int i = offsetFloats; i < end; i++) {
+                outputBuffer[i] = AudioMixer.SoftClip(outputBuffer[i]);
+            }
+        }
+    }
+
+    // IAudioSink implementation: renders directly into stereo or adapts cleanly to mono/multi-channel
+    // with zero heap allocation per render callback.
+    public void Render(float[] buffer, int frameCount, int channels) {
+        if (buffer == null || frameCount <= 0 || channels <= 0) {
+            return;
+        }
+        if (channels == 2) {
+            this.Mix(buffer, 0, frameCount);
+            return;
+        }
+
+        int framesRemaining = frameCount;
+        int outFrameOffset = 0;
+        while (framesRemaining > 0) {
+            int chunk = framesRemaining > AudioMixer.ScratchChunkFrames
+                ? AudioMixer.ScratchChunkFrames
+                : framesRemaining;
+            this.Mix(this.renderScratch, 0, chunk);
+
+            if (channels == 1) {
+                for (int f = 0; f < chunk; f++) {
+                    int sIdx = f << 1;
+                    buffer[outFrameOffset + f] = (this.renderScratch[sIdx] + this.renderScratch[sIdx + 1]) * 0.5f;
+                }
+            } else {
+                for (int f = 0; f < chunk; f++) {
+                    int sIdx = f << 1;
+                    float l = this.renderScratch[sIdx];
+                    float r = this.renderScratch[sIdx + 1];
+                    int dstBase = (outFrameOffset + f) * channels;
+                    buffer[dstBase] = l;
+                    buffer[dstBase + 1] = r;
+                    for (int c = 2; c < channels; c++) {
+                        buffer[dstBase + c] = 0.0f;
+                    }
+                }
+            }
+
+            outFrameOffset = outFrameOffset + chunk;
+            framesRemaining = framesRemaining - chunk;
+        }
+    }
+}

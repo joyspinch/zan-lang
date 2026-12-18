@@ -1,0 +1,627 @@
+using System;
+using System.IO;
+using Zan.Json;
+using System.Text;
+using System.Diagnostics;
+using Zan.Modeling.Inspection;
+using Zan.Modeling.Preview;
+
+partial class McpServer {
+    // Inspect data only. Return the PNG in the response so read-only hosts need no output directory.
+    static string ModelTool(JsonValue args, JsonValue image) {
+        string rel = args.Str("file", "");
+        if (rel == "") { return "error: 'file' is required"; }
+        string full = McpServer.Resolve(rel);
+        if (full == "") { return McpServer.OutsideMsg(rel); }
+        if (!File.Exists(full)) { return "error: file not found: " + rel; }
+        int size = args.Int("size", 320);
+        if (image != null && (size < 128 || size > 512)) { return "error: size must be 128..512"; }
+        try {
+            int bytes = McpServer.SizeOf(full);
+            if (bytes <= 0 || bytes > McpServer.maxRead) { return "error: empty mesh file or maxReadBytes exceeded"; }
+            byte[] data = McpServer.ReadSlice(full, 0, bytes);
+            if (data.Length != bytes) { return "error: incomplete mesh file"; }
+            MeshDocument doc = MeshDocument.Decode(data);
+            string report = doc.Report.ToJson();
+            if (image == null) { return report; }
+            if (!doc.Report.Valid()) { return "error: " + doc.Report.Error; }
+            byte[] png = ModelPreview.Render(doc.Parts, size);
+            if (png == null || png.Length == 0) { return "error: unable to render mesh within preview budget"; }
+            image.PutStr("type", "image");
+            image.PutStr("mimeType", "image/png");
+            image.PutStr("data", Convert.ToBase64String(png));
+            return report;
+        } catch (Exception e) {
+            return "error: unable to process mesh: " + e.Message;
+        }
+    }
+
+    static string FileTool(string name, JsonValue args) {
+        string rel = args.Str("path", "");
+        if (name == "list_dir" || name == "list_files") {
+            string full = McpServer.Resolve(rel);
+            if (full == "") { return McpServer.OutsideMsg(rel); }
+            if (!Directory.Exists(full)) {
+                return "error: directory not found: " + rel;
+            }
+            return McpServer.ListDoc(rel, full).ToJson();
+        }
+        if (name == "read_file") {
+            string full = McpServer.Resolve(rel);
+            if (full == "") { return McpServer.OutsideMsg(rel); }
+            if (!File.Exists(full)) { return "error: file not found: " + rel; }
+            return McpServer.ReadDoc(rel, full, args);
+        }
+        if (name == "stat_path") {
+            string full = McpServer.Resolve(rel);
+            if (full == "") { return McpServer.OutsideMsg(rel); }
+            return McpServer.StatDoc(rel, full).ToJson();
+        }
+        if (name == "find_files") {
+            string full = McpServer.Resolve(rel);
+            if (full == "") { return McpServer.OutsideMsg(rel); }
+            return McpServer.FindFiles(rel, args);
+        }
+        if (name == "search_text") {
+            return McpServer.SearchText(rel, args);
+        }
+        if (name == "write_file") {
+            if (!McpServer.Mutable()) { return McpServer.ReadOnlyMsg(); }
+            string full = McpServer.Resolve(rel);
+            if (full == "") { return McpServer.OutsideMsg(rel); }
+            byte[] data = null;
+            if (args.Has("content_base64")) {
+                try {
+                    data = Encoding.Base64Decode(args.Str("content_base64", ""));
+                } catch (ArgumentException e) {
+                    return "error: content_base64 is not valid base64: " + e.Message;
+                }
+            } else {
+                data = args.Str("content", "").ToBytes();
+            }
+            string why = McpServer.WriteFile(full, data, args.Bool("append", false));
+            if (why != "") { return "error: " + why; }
+            JsonValue o = JsonValue.NewObject();
+            o.Put("ok", JsonValue.NewBool(true));
+            o.Put("path", JsonValue.NewStr(rel));
+            o.Put("bytes", JsonValue.NewNum(Convert.ToString(data.Length)));
+            return o.ToJson();
+        }
+        if (name == "edit_file") {
+            if (!McpServer.Mutable()) { return McpServer.ReadOnlyMsg(); }
+            string full = McpServer.Resolve(rel);
+            if (full == "") { return McpServer.OutsideMsg(rel); }
+            if (!File.Exists(full)) {
+                return "error: file not found: " + rel
+                    + "; use write_file to create it";
+            }
+            return McpServer.EditFile(rel, full, args);
+        }
+        if (name == "mkdir") {
+            if (!McpServer.Mutable()) { return McpServer.ReadOnlyMsg(); }
+            string full = McpServer.Resolve(rel);
+            if (full == "") { return McpServer.OutsideMsg(rel); }
+            Directory.CreateDirectoryRecursive(full);
+            if (!Directory.Exists(full)) {
+                return "error: could not create directory: " + rel;
+            }
+            return "ok: created " + rel;
+        }
+        if (name == "delete_path" || name == "delete") {
+            if (!McpServer.Mutable()) { return McpServer.ReadOnlyMsg(); }
+            string full = McpServer.Resolve(rel);
+            if (full == "") { return McpServer.OutsideMsg(rel); }
+            if (full == McpServer.root) {
+                return "error: refusing to delete the workspace root";
+            }
+            if (File.Exists(full)) {
+                File.Delete(full);
+                return "ok: deleted " + rel;
+            }
+            if (Directory.Exists(full)) {
+                if (!args.Bool("recursive", false)) {
+                    return "error: " + rel + " is a directory; pass recursive=true";
+                }
+                int n = McpServer.DeleteTree(full);
+                return "ok: deleted " + rel + " (" + Convert.ToString(n) + " entries)";
+            }
+            return "error: path not found: " + rel;
+        }
+        if (name == "move_path" || name == "move" || name == "copy_path"
+            || name == "copy") {
+            if (!McpServer.Mutable()) { return McpServer.ReadOnlyMsg(); }
+            string fromRel = args.Str("from", "");
+            string toRel = args.Str("to", "");
+            if (fromRel == "") { fromRel = rel; }
+            string from = McpServer.Resolve(fromRel);
+            string to = McpServer.Resolve(toRel);
+            if (from == "") { return McpServer.OutsideMsg(fromRel); }
+            if (to == "") { return McpServer.OutsideMsg(toRel); }
+            if (!File.Exists(from)) { return "error: file not found: " + fromRel; }
+            McpServer.EnsureParent(to);
+            bool moving = name == "move_path" || name == "move";
+            if (moving) { File.Move(from, to); } else { File.Copy(from, to); }
+            if (moving) { return "ok: moved " + fromRel + " -> " + toRel; }
+            return "ok: copied " + fromRel + " -> " + toRel;
+        }
+        return "";
+    }
+
+    static string OutsideMsg(string rel) {
+        return "error: path escapes the workspace root: '" + rel + "'";
+    }
+
+
+    static JsonValue ListDoc(string rel, string full) {
+        List<string> dirs = Directory.GetDirectories(full);
+        List<string> files = Directory.GetFiles(full);
+        JsonValue entries = JsonValue.NewArray();
+        for (int i = 0; i < dirs.Count; i = i + 1) {
+            JsonValue e = JsonValue.NewObject();
+            e.Put("name", JsonValue.NewStr(dirs[i]));
+            e.Put("type", JsonValue.NewStr("dir"));
+            entries.Append(e);
+        }
+        for (int i = 0; i < files.Count; i = i + 1) {
+            JsonValue e = JsonValue.NewObject();
+            e.Put("name", JsonValue.NewStr(files[i]));
+            e.Put("type", JsonValue.NewStr("file"));
+            e.Put("size", JsonValue.NewNum(
+                Convert.ToString(McpServer.SizeOf(full + "/" + files[i]))));
+            entries.Append(e);
+        }
+        JsonValue o = JsonValue.NewObject();
+        o.Put("type", JsonValue.NewStr("directory"));
+        o.Put("path", JsonValue.NewStr(rel));
+        o.Put("count", JsonValue.NewNum(Convert.ToString(entries.Count())));
+        o.Put("entries", entries);
+        return o;
+    }
+
+    static JsonValue StatDoc(string rel, string full) {
+        JsonValue o = JsonValue.NewObject();
+        o.Put("path", JsonValue.NewStr(rel));
+        bool isDir = Directory.Exists(full) && !File.Exists(full);
+        bool exists = isDir || File.Exists(full);
+        o.Put("exists", JsonValue.NewBool(exists));
+        if (!exists) { return o; }
+        o.Put("type", JsonValue.NewStr(McpServer.KindName(isDir)));
+        if (!isDir) {
+            o.Put("size", JsonValue.NewNum(Convert.ToString(McpServer.SizeOf(full))));
+        }
+        FileInfo fi = new FileInfo(full);
+        o.Put("modified", JsonValue.NewNum(Convert.ToString(fi.LastWriteTime())));
+        return o;
+    }
+
+    static int SizeOf(string full) {
+        FileInfo fi = new FileInfo(full);
+        long n = fi.Length();
+        if (n < 0) { return 0; }
+        return (int)n;
+    }
+
+    static string KindName(bool isDir) {
+        if (isDir) { return "dir"; }
+        return "file";
+    }
+
+    static string ReadDoc(string rel, string full, JsonValue args) {
+        if (args.Int("from_line", 0) > 0) {
+            return McpServer.ReadLinesDoc(rel, full, args);
+        }
+        int offset = args.Int("offset", 0);
+        int limit = args.Int("limit", 0);
+        byte[] data = McpServer.ReadSlice(full, offset, limit);
+        int n = data.Length;
+        int total = McpServer.SizeOf(full);
+        bool wantB64 = args.Str("encoding", "") == "base64";
+        bool text = McpServer.Utf8Valid(data, n);
+        JsonValue o = JsonValue.NewObject();
+        o.Put("path", JsonValue.NewStr(rel));
+        o.Put("bytes", JsonValue.NewNum(Convert.ToString(n)));
+        o.Put("size", JsonValue.NewNum(Convert.ToString(total)));
+        o.Put("offset", JsonValue.NewNum(Convert.ToString(offset)));
+        o.Put("truncated", JsonValue.NewBool(offset + n < total));
+        if (text && !wantB64) {
+            o.Put("encoding", JsonValue.NewStr("text"));
+            o.Put("content", JsonValue.NewStr(data.ToStr(0, n)));
+        } else {
+            o.Put("encoding", JsonValue.NewStr("base64"));
+            o.Put("binary", JsonValue.NewBool(!text));
+            o.Put("content_base64",
+                JsonValue.NewStr(Encoding.Base64EncodeBytes(data, n)));
+        }
+        return o.ToJson();
+    }
+
+    static string ReadLinesDoc(string rel, string full, JsonValue args) {
+        int from = args.Int("from_line", 1);
+        int want = args.Int("max_lines", 120);
+        if (from < 1) { from = 1; }
+        if (want <= 0) { want = 120; }
+        bool numbered = args.Bool("numbered", true);
+        List<string> lines = File.ReadAllLines(full);
+        int last = from + want - 1;
+        if (last > lines.Count) { last = lines.Count; }
+        StringBuilder sb = new StringBuilder();
+        int i = from;
+        while (i <= last) {
+            if (numbered) { sb.Append(Convert.ToString(i) + "| "); }
+            sb.Append(lines[i - 1] + "\n");
+            i = i + 1;
+        }
+        JsonValue o = JsonValue.NewObject();
+        o.Put("path", JsonValue.NewStr(rel));
+        o.Put("encoding", JsonValue.NewStr("text"));
+        o.Put("lines", JsonValue.NewNum(Convert.ToString(lines.Count)));
+        o.Put("from_line", JsonValue.NewNum(Convert.ToString(from)));
+        o.Put("to_line", JsonValue.NewNum(Convert.ToString(last)));
+        o.Put("numbered", JsonValue.NewBool(numbered));
+        o.Put("truncated", JsonValue.NewBool(last < lines.Count));
+        o.Put("content", JsonValue.NewStr(sb.ToString()));
+        return o.ToJson();
+    }
+
+    static string EditFile(string rel, string full, JsonValue args) {
+        string oldText = args.Str("old", "");
+        string newText = args.Str("new", "");
+        if (oldText == "") {
+            return "error: 'old' is required and must not be empty;"
+                + " use write_file to create a file";
+        }
+        if (oldText == newText) {
+            return "error: 'old' and 'new' are identical; nothing to do";
+        }
+        string text = File.ReadAllText(full);
+        int hits = McpServer.CountOccurrences(text, oldText);
+        if (hits == 0) {
+            return "error: 'old' does not occur in " + rel
+                + "; read the exact text first (read_file with from_line)"
+                + " and copy it byte for byte, whitespace included";
+        }
+        bool all = args.Bool("all", false);
+        if (hits > 1 && !all) {
+            return "error: 'old' occurs " + Convert.ToString(hits) + " times in "
+                + rel + "; extend it with surrounding lines until it is unique,"
+                + " or pass all=true to replace every occurrence";
+        }
+        int at = McpServer.Find(text, oldText);
+        int line = McpServer.LineOf(text, at);
+        string outText = "";
+        if (all) { outText = McpServer.ReplaceAll(text, oldText, newText); }
+        else {
+            outText = text.Substring(0, at) + newText
+                + text.Substring(at + oldText.Length,
+                    text.Length - at - oldText.Length);
+        }
+        string why = McpServer.WriteFile(full, outText.ToBytes(), false);
+        if (why != "") { return "error: " + why; }
+        JsonValue o = JsonValue.NewObject();
+        o.Put("ok", JsonValue.NewBool(true));
+        o.Put("path", JsonValue.NewStr(rel));
+        int done = 1;
+        if (all) { done = hits; }
+        o.Put("replacements", JsonValue.NewNum(Convert.ToString(done)));
+        o.Put("line", JsonValue.NewNum(Convert.ToString(line)));
+        o.Put("bytes", JsonValue.NewNum(Convert.ToString(outText.Length)));
+        return o.ToJson();
+    }
+
+    static int CountOccurrences(string hay, string needle) {
+        if (needle.Length == 0) { return 0; }
+        int n = 0;
+        int i = 0;
+        while (i + needle.Length <= hay.Length) {
+            int at = McpServer.Find(hay.Substring(i, hay.Length - i), needle);
+            if (at < 0) { break; }
+            n = n + 1;
+            i = i + at + needle.Length;
+        }
+        return n;
+    }
+
+    static string ReplaceAll(string hay, string needle, string with) {
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        while (i < hay.Length) {
+            int at = McpServer.Find(hay.Substring(i, hay.Length - i), needle);
+            if (at < 0) {
+                sb.Append(hay.Substring(i, hay.Length - i));
+                break;
+            }
+            sb.Append(hay.Substring(i, at));
+            sb.Append(with);
+            i = i + at + needle.Length;
+        }
+        return sb.ToString();
+    }
+
+    static int LineOf(string text, int at) {
+        int line = 1;
+        for (int i = 0; i < at && i < text.Length; i = i + 1) {
+            if ((text[i] & 255) == 10) { line = line + 1; }
+        }
+        return line;
+    }
+
+    // ---- skills -------------------------------------------------------------
+    // 30k one.
+
+    static List<string> SkillRoots() {
+        List<string> outs = new List<string>();
+        string ws = McpServer.root + "/.agents/skills";
+        if (Directory.Exists(ws)) { outs.Add(ws); }
+        if (McpServer.skillsDir != "" && Directory.Exists(McpServer.skillsDir)
+            && McpServer.skillsDir != ws) {
+            outs.Add(McpServer.skillsDir);
+        }
+        return outs;
+    }
+
+    static string SkillsList() {
+        JsonValue arr = JsonValue.NewArray();
+        List<string> roots = McpServer.SkillRoots();
+        for (int r = 0; r < roots.Count; r = r + 1) {
+            List<string> names = Directory.GetDirectories(roots[r]);
+            for (int i = 0; i < names.Count; i = i + 1) {
+                string md = roots[r] + "/" + names[i] + "/SKILL.md";
+                if (!File.Exists(md)) { continue; }
+                JsonValue o = JsonValue.NewObject();
+                o.Put("name", JsonValue.NewStr(names[i]));
+                o.Put("summary", JsonValue.NewStr(McpServer.SkillSummary(md)));
+                o.Put("bytes", JsonValue.NewNum(
+                    Convert.ToString(McpServer.SizeOf(md))));
+                string scope = "project";
+                if (r > 0 || roots[r] != McpServer.root + "/.agents/skills") {
+                    scope = "installed";
+                }
+                o.Put("scope", JsonValue.NewStr(scope));
+                arr.Append(o);
+            }
+        }
+        JsonValue res = JsonValue.NewObject();
+        res.Put("count", JsonValue.NewNum(Convert.ToString(arr.Count())));
+        res.Put("skills", arr);
+        res.Put("usage", JsonValue.NewStr(
+            "Read a skill only when its summary matches the task:"
+            + " skill_read(name). The bodies are deliberately not included"
+            + " here."));
+        if (arr.Count() == 0) {
+            res.Put("hint", JsonValue.NewStr(
+                "No skills found. They are <name>/SKILL.md directories under"
+                + " the workspace's .agents/skills, or under the server's"
+                + " --skills directory."));
+        }
+        return res.ToJson();
+    }
+
+    static string SkillSummary(string md) {
+        List<string> lines = File.ReadAllLines(md);
+        int n = lines.Count;
+        if (n > 40) { n = 40; }
+        for (int i = 0; i < n; i = i + 1) {
+            string l = McpServer.Trim(lines[i]);
+            if (l.Length > 12 && l.Substring(0, 12) == "description:") {
+                return McpServer.Trim(l.Substring(12, l.Length - 12));
+            }
+        }
+        for (int i = 0; i < n; i = i + 1) {
+            string l = McpServer.Trim(lines[i]);
+            if (l == "" || l == "---") { continue; }
+            if ((l[0] & 255) == 35) { continue; }
+            if (l.Length > 200) { return l.Substring(0, 200); }
+            return l;
+        }
+        return "";
+    }
+
+    static string SkillRead(JsonValue args) {
+        string name = args.Str("name", "");
+        if (name == "") { return "error: 'name' is required; call skills_list"; }
+        if (McpServer.Find(name, "..") >= 0 || McpServer.Find(name, "/") >= 0
+            || McpServer.Find(name, "\\") >= 0) {
+            return "error: 'name' is a skill directory name, not a path";
+        }
+        string file = args.Str("file", "SKILL.md");
+        if (file == "") { file = "SKILL.md"; }
+        if (McpServer.Find(file, "..") >= 0 || McpServer.IsAbsolute(file)) {
+            return "error: 'file' must stay inside the skill directory";
+        }
+        List<string> roots = McpServer.SkillRoots();
+        for (int r = 0; r < roots.Count; r = r + 1) {
+            string full = roots[r] + "/" + name + "/" + file;
+            if (!File.Exists(full)) { continue; }
+            JsonValue o = JsonValue.NewObject();
+            o.Put("name", JsonValue.NewStr(name));
+            o.Put("file", JsonValue.NewStr(file));
+            o.Put("bytes", JsonValue.NewNum(
+                Convert.ToString(McpServer.SizeOf(full))));
+            o.Put("content", JsonValue.NewStr(File.ReadAllText(full)));
+            return o.ToJson();
+        }
+        return "error: skill not found: " + name + "/" + file
+            + "; call skills_list for the catalogue";
+    }
+
+    static byte[] ReadSlice(string full, int offset, int limit) {
+        int total = McpServer.SizeOf(full);
+        if (offset < 0) { offset = 0; }
+        int want = total - offset;
+        if (limit > 0 && limit < want) { want = limit; }
+        if (want > McpServer.maxRead) { want = McpServer.maxRead; }
+        if (want <= 0) { return new byte[0]; }
+        return File.ReadBytes(full, offset, want);
+    }
+
+    static string WriteFile(string full, byte[] data, bool append) {
+        McpServer.EnsureParent(full);
+        try {
+            if (append) { File.AppendAllBytes(full, data); }
+            else { File.WriteAllBytes(full, data); }
+        } catch (IOException e) {
+            return e.Message;
+        }
+        return "";
+    }
+
+    static void EnsureParent(string full) {
+        string dir = McpServer.ParentOf(full);
+        if (dir == "") { return; }
+        if (Directory.Exists(dir)) { return; }
+        Directory.CreateDirectoryRecursive(dir);
+    }
+
+    static string ParentOf(string path) {
+        int cut = 0 - 1;
+        for (int i = 0; i < path.Length; i = i + 1) {
+            int c = path[i] & 255;
+            if (c == 47 || c == 92) { cut = i; }
+        }
+        if (cut <= 0) { return ""; }
+        return path.Substring(0, cut);
+    }
+
+    static int DeleteTree(string dir) {
+        int n = 0;
+        List<string> files = Directory.GetFiles(dir);
+        for (int i = 0; i < files.Count; i = i + 1) {
+            File.Delete(dir + "/" + files[i]);
+            n = n + 1;
+        }
+        List<string> subs = Directory.GetDirectories(dir);
+        for (int i = 0; i < subs.Count; i = i + 1) {
+            n = n + McpServer.DeleteTree(dir + "/" + subs[i]);
+        }
+        Directory.Delete(dir);
+        return n + 1;
+    }
+
+    // ---- find / search ------------------------------------------------------
+
+    // or contains `contains`.
+    static string FindFiles(string rel, JsonValue args) {
+        string glob = args.Str("glob", "");
+        string contains = args.Str("contains", "");
+        int limit = args.Int("max_results", 500);
+        List<string> hits = new List<string>();
+        McpServer.Walk(rel, McpServer.Resolve(rel), glob, contains, limit, hits, 0);
+        JsonValue arr = JsonValue.NewArray();
+        for (int i = 0; i < hits.Count; i = i + 1) {
+            arr.Append(JsonValue.NewStr(hits[i]));
+        }
+        JsonValue o = JsonValue.NewObject();
+        o.Put("path", JsonValue.NewStr(rel));
+        o.Put("count", JsonValue.NewNum(Convert.ToString(hits.Count)));
+        o.Put("truncated", JsonValue.NewBool(hits.Count >= limit));
+        o.Put("files", arr);
+        return o.ToJson();
+    }
+
+    static void Walk(string rel, string full, string glob, string contains,
+                     int limit, List<string> hits, int depth) {
+        if (hits.Count >= limit) { return; }
+        if (depth > 32) { return; }
+        if (!Directory.Exists(full)) { return; }
+        List<string> files = Directory.GetFileNames(full);
+        for (int i = 0; i < files.Count; i = i + 1) {
+            if (hits.Count >= limit) { return; }
+            string name = files[i];
+            bool hit = true;
+            if (glob != "") { hit = McpServer.GlobMatch(glob, name); }
+            if (hit && contains != "") {
+                hit = McpServer.Find(name.ToLower(), contains.ToLower()) >= 0;
+            }
+            if (hit) { hits.Add(McpServer.JoinRel(rel, name)); }
+        }
+        List<string> dirs = Directory.GetDirectories(full);
+        for (int i = 0; i < dirs.Count; i = i + 1) {
+            string name = dirs[i];
+            if (name == ".git" || name == "node_modules" || name == "build"
+                || name == "dist" || name == "__pycache__") {
+                continue;
+            }
+            McpServer.Walk(McpServer.JoinRel(rel, name), full + "/" + name,
+                glob, contains, limit, hits, depth + 1);
+        }
+    }
+
+    static string JoinRel(string rel, string name) {
+        if (rel == "" || rel == ".") { return name; }
+        return rel + "/" + name;
+    }
+
+    static bool GlobMatch(string pat, string text) {
+        int p = 0;
+        int t = 0;
+        int star = 0 - 1;
+        int mark = 0;
+        while (t < text.Length) {
+            if (p < pat.Length
+                && ((pat[p] & 255) == 63 || (pat[p] & 255) == (text[t] & 255))) {
+                p = p + 1;
+                t = t + 1;
+            } else if (p < pat.Length && (pat[p] & 255) == 42) {
+                star = p;
+                mark = t;
+                p = p + 1;
+            } else if (star >= 0) {
+                p = star + 1;
+                mark = mark + 1;
+                t = mark;
+            } else {
+                return false;
+            }
+        }
+        while (p < pat.Length && (pat[p] & 255) == 42) { p = p + 1; }
+        return p == pat.Length;
+    }
+
+    static string SearchText(string rel, JsonValue args) {
+        string query = args.Str("query", "");
+        if (query == "") { return "error: 'query' is required"; }
+        string glob = args.Str("glob", "");
+        int limit = args.Int("max_results", 200);
+        bool fold = args.Bool("ignore_case", true);
+        List<string> files = new List<string>();
+        McpServer.Walk(rel, McpServer.Resolve(rel), glob, "", 20000, files, 0);
+        string needle = query;
+        if (fold) { needle = query.ToLower(); }
+        JsonValue matches = JsonValue.NewArray();
+        int scanned = 0;
+        for (int i = 0; i < files.Count; i = i + 1) {
+            if (matches.Count() >= limit) { break; }
+            string full = McpServer.Resolve(files[i]);
+            if (full == "") { continue; }
+            if (McpServer.SizeOf(full) > 4194304) { continue; }
+            byte[] raw = McpServer.ReadSlice(full, 0, 0);
+            if (!McpServer.Utf8Valid(raw, raw.Length)) { continue; }
+            string body = raw.ToStr(0, raw.Length);
+            scanned = scanned + 1;
+            List<string> lines = Process.SplitLines(body);
+            for (int k = 0; k < lines.Count; k = k + 1) {
+                if (matches.Count() >= limit) { break; }
+                string hay = lines[k];
+                if (fold) { hay = hay.ToLower(); }
+                if (McpServer.Find(hay, needle) < 0) { continue; }
+                JsonValue m = JsonValue.NewObject();
+                m.Put("file", JsonValue.NewStr(files[i]));
+                m.Put("line", JsonValue.NewNum(Convert.ToString(k + 1)));
+                m.Put("text", JsonValue.NewStr(McpServer.Clip(lines[k], 400)));
+                matches.Append(m);
+            }
+        }
+        JsonValue o = JsonValue.NewObject();
+        o.Put("query", JsonValue.NewStr(query));
+        o.Put("filesScanned", JsonValue.NewNum(Convert.ToString(scanned)));
+        o.Put("count", JsonValue.NewNum(Convert.ToString(matches.Count())));
+        o.Put("truncated", JsonValue.NewBool(matches.Count() >= limit));
+        o.Put("matches", matches);
+        return o.ToJson();
+    }
+
+    static string Clip(string s, int n) {
+        if (s.Length <= n) { return s; }
+        return s.Substring(0, n) + "...";
+    }
+}

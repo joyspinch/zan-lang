@@ -1,0 +1,108 @@
+using System;
+using System.Threading;
+namespace Zan.Security;
+
+// 跨平台用户态防篡改层：启动时调用一次 Guard.Arm()，执行反调试检查并启动后台看门狗检测调试器附加与时钟篡改（需防篡改的值请另用 Protected 包装）。
+public class Guard {
+    #if WINDOWS
+    [DllImport("kernel32", EntryPoint = "IsDebuggerPresent")]
+    private static extern int WinIsDebuggerPresent();
+    [DllImport("kernel32", EntryPoint = "GetCurrentProcess")]
+    private static extern nint WinGetCurrentProcess();
+    [DllImport("kernel32", EntryPoint = "CheckRemoteDebuggerPresent")]
+    private static extern int WinCheckRemoteDebuggerPresent(nint hProc, nint pbOut);
+    [DllImport("kernel32", EntryPoint = "GetTickCount64")]
+    private static extern long WinGetTickCount64();
+    #else
+    // POSIX：PTRACE_TRACEME（Linux 上为 0）使父进程成为唯一追踪者；
+    // 若已有调试器附加，该调用会失败。在 macOS 上，PT_DENY_ATTACH
+    // （= 31）可主动阻止之后任何调试器附加。
+    [DllImport("crt", EntryPoint = "ptrace")]
+    private static extern int PosixPtrace(int request, int pid, nint addr, nint data);
+    #endif
+
+    [DllImport("crt", EntryPoint = "zan_stopwatch_frequency")]
+    private static extern long ZanStopwatchFrequency();
+    [DllImport("crt", EntryPoint = "zan_stopwatch_ticks")]
+    private static extern long ZanStopwatchTicks();
+
+    // Guard 是否已启动（Arm 幂等标记）。
+    static bool armed;
+    // 时钟偏差连续计次；连续两次超出阈值才终止（单次可能是调度抖动）。
+    static int strikes;
+    static long baseTick;  // GetTickCount64 基准（墙上时钟毫秒）
+    static long baseQpc;  // QueryPerformanceCounter 基准（ticks）
+    static long qpcFreq;  // QueryPerformanceCounter 频率（ticks/秒）
+
+    // 静默终止进程；检测到任何篡改时调用。
+    public static void Trip() { Environment.Exit(3); }
+
+    // 启动防护：一次性的反附加、计时基准以及后台
+    // 看门狗。可安全调用一次；重复调用会被忽略。
+    public static void Arm() {
+        if (Guard.armed) { return; }
+        Guard.armed = true;
+        Guard.strikes = 0;
+
+        #if WINDOWS
+        Guard.qpcFreq = Guard.ZanStopwatchFrequency();
+        Guard.baseQpc = Guard.ZanStopwatchTicks();
+        Guard.baseTick = Guard.WinGetTickCount64();
+        Guard.CheckOnce();
+        #elif MACOS
+        Guard.PosixPtrace(31, 0, 0, 0);  // PT_DENY_ATTACH
+        #else
+        if (Guard.PosixPtrace(0, 0, 0, 0) < 0) { Guard.Trip(); }  // PTRACE_TRACEME
+        #endif
+
+        Thread.Start(Guard.Watch);
+    }
+
+    // 一次廉价的内联检查：检测是否有调试器附加。游戏也可
+    // 每帧调用以获得更快的响应；看门狗每秒调用一次。
+    private static void CheckOnce() {
+        if (!Guard.armed) { return; }
+        #if WINDOWS
+        if (Guard.WinIsDebuggerPresent() != 0) { Guard.Trip(); return; }
+        nint p = Marshal.AllocHGlobal(4);
+        Marshal.WriteInt32(p, 0);
+        Guard.WinCheckRemoteDebuggerPresent(Guard.WinGetCurrentProcess(), p);
+        int present = Marshal.ReadInt32(p);
+        Marshal.FreeHGlobal(p);
+        if (present != 0) { Guard.Trip(); return; }
+        #endif
+    }
+
+    // 公开的逐次检查。开销低，可选。检测调试器附加。
+    public static void Check() { Guard.CheckOnce(); }
+
+    // 后台看门狗：每秒一次（CPU 占用可忽略）。检测
+    // 启动后附加的调试器以及明显的变速时钟缩放。
+    private static void Watch() {
+        #if WINDOWS
+        while (true) {
+            Thread.Sleep(1000);
+            Guard.CheckOnce();
+            // 两个独立的时钟，简单的变速外挂会
+            // 不一致地缩放它们：QueryPerformanceCounter 与 GetTickCount64。两者
+            // 都测量自 Arm() 以来的真实流逝时间；整个运行期间偏差超过 50%
+            // 远超出调度器抖动范围。
+            if (Guard.qpcFreq > 0) {
+                long nowQpc = Guard.ZanStopwatchTicks();
+                long qpcMs = (nowQpc - Guard.baseQpc) / (Guard.qpcFreq / 1000);
+                long tickMs = Guard.WinGetTickCount64() - Guard.baseTick;
+                if (tickMs > 3000) {
+                    long diff = qpcMs - tickMs;
+                    if (diff < 0) { diff = 0 - diff; }
+                    if (diff > tickMs / 2) {
+                        Guard.strikes = Guard.strikes + 1;
+                        if (Guard.strikes >= 2) { Guard.Trip(); return; }
+                    } else {
+                        Guard.strikes = 0;
+                    }
+                }
+            }
+        }
+        #endif
+    }
+}

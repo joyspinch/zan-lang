@@ -1,0 +1,159 @@
+using System;
+
+namespace System.Threading;
+
+// 全局任务调度与未观察异常治理中心。
+// 统计由后台回调和显式上报进入本调度器的异常。普通 Task 仍需 await 观察。
+public class TaskScheduler {
+    static List<UnobservedTaskExceptionHandler> handlers = new List<UnobservedTaskExceptionHandler>();
+    static nint syncLock = Mutex.Create();
+    static long published;
+    static long unobserved;
+    static long handlerFailures;
+    [ThreadStatic]
+    static bool notifying;
+
+    // 进程级累计值，ClearHandlers 不清零。监控按采样差值告警。
+    public static long PublishedExceptionCount { get { return Atomic.Load(ref published, MemoryOrder.SeqCst); } }
+    public static long UnobservedExceptionCount { get { return Atomic.Load(ref unobserved, MemoryOrder.SeqCst); } }
+    public static long HandlerFailureCount { get { return Atomic.Load(ref handlerFailures, MemoryOrder.SeqCst); } }
+
+    // 订阅全局未观察任务异常事件。
+    public static void AddUnobservedTaskException(UnobservedTaskExceptionHandler handler) {
+        if (handler == null) { return; }
+        Mutex.Lock(TaskScheduler.syncLock);
+        try { TaskScheduler.handlers.Add(handler); }
+        finally { Mutex.Unlock(TaskScheduler.syncLock); }
+    }
+
+    // 退订全局未观察任务异常事件。
+    public static void RemoveUnobservedTaskException(UnobservedTaskExceptionHandler handler) {
+        if (handler == null || TaskScheduler.syncLock == 0) { return; }
+        Mutex.Lock(TaskScheduler.syncLock);
+        try {
+            if (TaskScheduler.handlers == null) { return; }
+            for (int i = 0; i < TaskScheduler.handlers.Count; i = i + 1) {
+                if (TaskScheduler.handlers[i] == handler) {
+                    TaskScheduler.handlers.RemoveAt(i);
+                    break;
+                }
+            }
+        } finally { Mutex.Unlock(TaskScheduler.syncLock); }
+    }
+
+    // 清空所有未观察异常处理器（通常用于单元测试环境隔离）。
+    public static void ClearHandlers() {
+        if (TaskScheduler.syncLock == 0) { return; }
+        Mutex.Lock(TaskScheduler.syncLock);
+        try {
+            if (TaskScheduler.handlers != null) { TaskScheduler.handlers.Clear(); }
+        } finally { Mutex.Unlock(TaskScheduler.syncLock); }
+    }
+
+    // 分发未观察到的任务异常。
+    // 返回该异常是否已被任一处理器标记为 Observed。
+    public static bool PublishUnobservedException(object sender, Exception exc) {
+        return TaskScheduler.PublishFailure(sender, exc, "task");
+    }
+
+    internal static bool PublishFailure(object sender, Exception exc, string source) {
+        if (exc == null) { return true; }
+        Atomic.FetchAdd(ref published, 1L, MemoryOrder.SeqCst);
+        // A subscriber may itself run a protected callback. Do not call the
+        // same subscribers recursively, or suppress reports on other threads.
+        if (!notifying) {
+            notifying = true;
+            try {
+                bool handled = ExceptionManager.Report(source, exc, 0L, sender);
+                bool observed = TaskScheduler.NotifySubscribers(sender, exc);
+                if (handled || observed) { return true; }
+            } finally { notifying = false; }
+        }
+        if (Atomic.FetchAdd(ref unobserved, 1L, MemoryOrder.SeqCst) == 0) {
+            try { Console.ErrorWriteLine("[TaskScheduler] unobserved callback failure"); }
+            catch { }
+        }
+        return false;
+    }
+
+    private static bool NotifySubscribers(object sender, Exception exc) {
+        UnobservedTaskExceptionEventArgs args = new UnobservedTaskExceptionEventArgs(exc);
+        List<UnobservedTaskExceptionHandler> snapshot = new List<UnobservedTaskExceptionHandler>();
+
+        Mutex.Lock(TaskScheduler.syncLock);
+        try {
+            if (TaskScheduler.handlers == null) { return false; }
+            for (int i = 0; i < TaskScheduler.handlers.Count; i = i + 1) {
+                snapshot.Add(TaskScheduler.handlers[i]);
+            }
+        } finally { Mutex.Unlock(TaskScheduler.syncLock); }
+
+        for (int i = 0; i < snapshot.Count; i = i + 1) {
+            try {
+                snapshot[i](sender, args);
+            } catch {
+                // 不递归派发处理器自己的错误，继续通知其余处理器。
+                Atomic.FetchAdd(ref handlerFailures, 1L, MemoryOrder.SeqCst);
+            }
+        }
+
+        return args.Observed;
+    }
+
+    // 在当前线程执行一次。观察者确认的是上报，不能把本次工作改判为成功。
+    public static bool TryRun(Action work) {
+        return TaskScheduler.TryCallback(work, "task.callback");
+    }
+
+    internal static bool TryCallback(Action work, string source) {
+        if (work == null) { return false; }
+        try {
+            work();
+            return true;
+        } catch (Exception ex) {
+            TaskScheduler.PublishFailure(work, ex, source);
+        } catch {
+            TaskScheduler.PublishFailure(work, new Exception("callback threw a non-Exception value"), source);
+        }
+        return false;
+    }
+
+    /// 非阻塞启动独立的后台协程。任务工厂和等待期间的失败都交给异常处理器。
+    /// 需要等待结束、取消或取得结果时，调用方应自行保留并等待任务。
+    public static void StartBackground(Func<Task> work) {
+        if (work == null) { return; }
+        Task.Spawn(TaskScheduler.TryRunAsync(work));
+    }
+
+    // 由调用方等待单项完成。工厂调用和任务完成都在同一保护范围内。
+    public static async bool TryRunAsync(Func<Task> work) {
+        if (work == null) { return false; }
+        try {
+            Task pending = work();
+            if (pending == null) { throw new InvalidOperationException("callback returned a null task"); }
+            await pending;
+            return true;
+        } catch (Exception ex) {
+            TaskScheduler.PublishFailure(work, ex, "task.async");
+        } catch {
+            TaskScheduler.PublishFailure(work,
+                new Exception("async callback threw a non-Exception value"), "task.async");
+        }
+        return false;
+    }
+
+    // 真后台火后即焚启动：action 在新的分离线程上执行并立即返回，
+    // 其未处理异常向全局 TaskScheduler 派发治理（不吞噬：无处理器时由
+    // PublishUnobservedException 打印）。曾直接在调用线程内联 try/catch
+    // 执行，与"启动后台任务"名实不一——同步内联场景请直接写 try/catch。
+    // 线程启动失败（系统资源耗尽）按未观察异常同口径派发，不让调用
+    // 静默失效。
+    public static void RunSafe(Action action) {
+        if (action == null) { return; }
+        bool ok = Thread.Start(() => { TaskScheduler.TryRun(action); });
+        if (!ok) {
+            TaskScheduler.PublishUnobservedException(action,
+                new Exception("TaskScheduler.RunSafe: thread start failed"));
+        }
+    }
+}

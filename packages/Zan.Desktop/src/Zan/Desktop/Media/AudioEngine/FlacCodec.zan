@@ -1,0 +1,883 @@
+// FlacCodec.zan: Pure Zan RFC 9639 / Xiph FLAC lossless audio decoder.
+// Supports STREAMINFO + metadata block skipping, fixed & variable blocksize frames,
+// UTF-8 coded frame/sample numbers, CRC-8 frame header & CRC-16 frame footer verification,
+// CONSTANT / VERBATIM / FIXED (0..4) / LPC (1..32) subframes, wasted bits,
+// Rice & Rice2 residual decoding with escape partitions, and stereo decorrelation.
+
+using System;
+
+namespace Zan.Desktop.Media.AudioEngine;
+
+// MSB-first 64-bit buffered bitstream reader for FLAC frames and subframes.
+internal class FlacBitReader {
+    byte[] data;
+    int length;
+    int bytePos;
+    ulong bitBuf;
+    int bitCount;
+
+    public int Length {
+        get { return this.length; }
+    }
+
+    public FlacBitReader(byte[] data, int startOffset) {
+        this.data = data;
+        this.length = data.Length;
+        this.bytePos = startOffset;
+        this.bitBuf = 0UL;
+        this.bitCount = 0;
+    }
+
+    void Refill() {
+        while (this.bitCount <= 56 && this.bytePos < this.length) {
+            this.bitBuf = (this.bitBuf << 8) | (ulong)this.data[this.bytePos];
+            this.bytePos = this.bytePos + 1;
+            this.bitCount = this.bitCount + 8;
+        }
+    }
+
+    public ulong ReadBits64(int count) {
+        if (count == 0) {
+            return 0UL;
+        }
+        if (count < 0 || count > 33) {
+            throw new FormatException("FLAC bit read width out of range.");
+        }
+        if (this.bitCount < count) {
+            this.Refill();
+            if (this.bitCount < count) {
+                throw new FormatException("Unexpected end of FLAC bitstream.");
+            }
+        }
+        this.bitCount = this.bitCount - count;
+        ulong mask = (1UL << count) - 1UL;
+        return (this.bitBuf >> this.bitCount) & mask;
+    }
+
+    public uint ReadBits(int count) {
+        return (uint)this.ReadBits64(count);
+    }
+
+    public long ReadSignedBits64(int count) {
+        if (count <= 0 || count > 33) {
+            throw new FormatException("FLAC signed bit read width out of range.");
+        }
+        ulong raw = this.ReadBits64(count);
+        ulong signBit = 1UL << (count - 1);
+        if ((raw & signBit) != 0UL) {
+            return (long)(raw - (1UL << count));
+        }
+        return (long)raw;
+    }
+
+    public int ReadSignedBits(int count) {
+        return (int)this.ReadSignedBits64(count);
+    }
+
+    // Counts leading 0-bits until encountering and consuming the terminating 1-bit.
+    public int ReadUnaryZeroes() {
+        int count = 0;
+        while (true) {
+            if (this.bitCount < 8) {
+                this.Refill();
+                if (this.bitCount == 0) {
+                    throw new FormatException("Unexpected end of FLAC stream in unary code.");
+                }
+            }
+            if (this.bitCount >= 8 && ((this.bitBuf >> (this.bitCount - 8)) & 0xFFUL) == 0UL) {
+                this.bitCount = this.bitCount - 8;
+                count = count + 8;
+                if (count > 2147483600) {
+                    throw new FormatException("FLAC unary quotient overflow.");
+                }
+                continue;
+            }
+            this.bitCount = this.bitCount - 1;
+            if (((this.bitBuf >> this.bitCount) & 1UL) != 0UL) {
+                return count;
+            }
+            count = count + 1;
+            if (count > 2147483600) {
+                throw new FormatException("FLAC unary quotient overflow.");
+            }
+        }
+    }
+
+    // Reads an RFC 9639 UTF-8 coded 31-bit or 36-bit unsigned integer (1..7 bytes).
+    public long ReadUtf8Number() {
+        uint b0 = this.ReadBits(8);
+        if ((b0 & 0x80U) == 0U) {
+            return (long)b0;
+        }
+        int extraBytes = 0;
+        long value = 0L;
+        if ((b0 & 0xE0U) == 0xC0U) {
+            extraBytes = 1;
+            value = (long)(b0 & 0x1FU);
+        } else if ((b0 & 0xF0U) == 0xE0U) {
+            extraBytes = 2;
+            value = (long)(b0 & 0x0FU);
+        } else if ((b0 & 0xF8U) == 0xF0U) {
+            extraBytes = 3;
+            value = (long)(b0 & 0x07U);
+        } else if ((b0 & 0xFCU) == 0xF8U) {
+            extraBytes = 4;
+            value = (long)(b0 & 0x03U);
+        } else if ((b0 & 0xFEU) == 0xFCU) {
+            extraBytes = 5;
+            value = (long)(b0 & 0x01U);
+        } else if (b0 == 0xFEU) {
+            extraBytes = 6;
+            value = 0L;
+        } else {
+            throw new FormatException("Invalid UTF-8 coded number in FLAC frame header.");
+        }
+
+        for (int i = 0; i < extraBytes; i++) {
+            uint cont = this.ReadBits(8);
+            if ((cont & 0xC0U) != 0x80U) {
+                throw new FormatException("Invalid UTF-8 continuation byte in FLAC frame header.");
+            }
+            value = (value << 6) | (long)(cont & 0x3FU);
+        }
+        return value;
+    }
+
+    public void AlignToByte() {
+        int rem = this.bitCount & 7;
+        if (rem > 0) {
+            this.bitCount = this.bitCount - rem;
+        }
+    }
+
+    public int GetAlignedBytePosition() {
+        return this.bytePos - (this.bitCount >> 3);
+    }
+
+    public bool HasMoreBytes() {
+        return this.GetAlignedBytePosition() < this.length;
+    }
+
+    public void SeekByte(int pos) {
+        if (pos < 0 || pos > this.length) {
+            throw new FormatException("FLAC byte seek position out of range.");
+        }
+        this.bytePos = pos;
+        this.bitBuf = 0UL;
+        this.bitCount = 0;
+    }
+}
+
+// Parsed RFC 9639 STREAMINFO metadata block.
+internal class FlacStreamInfo {
+    public int MinBlockSize;
+    public int MaxBlockSize;
+    public int MinFrameSize;
+    public int MaxFrameSize;
+    public int SampleRate;
+    public int Channels;
+    public int BitsPerSample;
+    public long TotalSamples;
+    public int FirstFrameOffset;
+}
+
+// Parsed RFC 9639 frame header metadata.
+internal class FlacFrameHeader {
+    public bool VariableBlockSize;
+    public int BlockSize;
+    public int SampleRate;
+    public int Channels;
+    public int ChannelAssignment;
+    public int BitsPerSample;
+    public long FrameOrSampleNumber;
+}
+
+// Internal RFC 9639 frame-by-frame FLAC decoder shared by FlacCodec and AudioStream.
+internal class FlacStreamDecoder {
+    const int MaxLpcOrder = 32;
+    const int MaxBlockSizeLimit = 65535;
+
+    static byte[] crc8Table;
+    static ushort[] crc16Table;
+
+    byte[] data;
+    FlacStreamInfo info;
+    FlacBitReader reader;
+    long[][] channelBuffers;
+    int channelBufferCapacity;
+    int[] lpcCoeffs;
+
+    public FlacStreamInfo Info {
+        get { return this.info; }
+    }
+
+    public int CurrentBytePosition {
+        get { return this.reader.GetAlignedBytePosition(); }
+    }
+
+    public bool HasMoreFrames {
+        get { return this.reader.HasMoreBytes(); }
+    }
+
+    static void EnsureCrcTables() {
+        if (FlacStreamDecoder.crc8Table == null) {
+            byte[] t8 = new byte[256];
+            for (int i = 0; i < 256; i++) {
+                int crc = i;
+                for (int b = 0; b < 8; b++) {
+                    if ((crc & 0x80) != 0) {
+                        crc = ((crc << 1) ^ 0x07) & 0xFF;
+                    } else {
+                        crc = (crc << 1) & 0xFF;
+                    }
+                }
+                t8[i] = (byte)crc;
+            }
+            FlacStreamDecoder.crc8Table = t8;
+        }
+        if (FlacStreamDecoder.crc16Table == null) {
+            ushort[] t16 = new ushort[256];
+            for (int i = 0; i < 256; i++) {
+                int crc = i << 8;
+                for (int b = 0; b < 8; b++) {
+                    if ((crc & 0x8000) != 0) {
+                        crc = ((crc << 1) ^ 0x8005) & 0xFFFF;
+                    } else {
+                        crc = (crc << 1) & 0xFFFF;
+                    }
+                }
+                t16[i] = (ushort)crc;
+            }
+            FlacStreamDecoder.crc16Table = t16;
+        }
+    }
+
+    internal static byte ComputeCrc8(byte[] buf, int start, int length) {
+        FlacStreamDecoder.EnsureCrcTables();
+        byte[] table = FlacStreamDecoder.crc8Table;
+        int crc = 0;
+        int end = start + length;
+        for (int i = start; i < end; i++) {
+            crc = (int)table[(crc ^ (int)buf[i]) & 0xFF];
+        }
+        return (byte)crc;
+    }
+
+    internal static ushort ComputeCrc16(byte[] buf, int start, int length) {
+        FlacStreamDecoder.EnsureCrcTables();
+        ushort[] table = FlacStreamDecoder.crc16Table;
+        int crc = 0;
+        int end = start + length;
+        for (int i = start; i < end; i++) {
+            int idx = ((crc >> 8) ^ (int)buf[i]) & 0xFF;
+            crc = (((crc << 8) & 0xFFFF) ^ (int)table[idx]) & 0xFFFF;
+        }
+        return (ushort)crc;
+    }
+
+    public FlacStreamDecoder(byte[] data) {
+        if (!FlacCodec.IsFlac(data)) {
+            throw new FormatException("Data does not begin with fLaC magic.");
+        }
+        FlacStreamDecoder.EnsureCrcTables();
+        this.data = data;
+        this.info = FlacStreamDecoder.ParseMetadata(data);
+        this.reader = new FlacBitReader(data, this.info.FirstFrameOffset);
+        this.channelBuffers = new long[AudioClip.MaxChannels][];
+        this.channelBufferCapacity = 0;
+        this.lpcCoeffs = new int[FlacStreamDecoder.MaxLpcOrder];
+        int initialBlockCap = this.info.MaxBlockSize;
+        if (initialBlockCap < 256) {
+            initialBlockCap = 256;
+        }
+        this.EnsureChannelBuffers(this.info.Channels, initialBlockCap);
+    }
+
+    static FlacStreamInfo ParseMetadata(byte[] data) {
+        int len = data.Length;
+        int pos = 4;
+        bool foundStreamInfo = false;
+        FlacStreamInfo info = new FlacStreamInfo();
+
+        while (true) {
+            if (pos + 4 > len) {
+                throw new FormatException("Truncated FLAC metadata block header.");
+            }
+            byte hdr0 = data[pos];
+            bool isLast = (hdr0 & 0x80) != 0;
+            int blockType = (int)(hdr0 & 0x7F);
+            int blockLen = ((int)data[pos + 1] << 16)
+                | ((int)data[pos + 2] << 8)
+                | (int)data[pos + 3];
+            pos = pos + 4;
+
+            if (blockType == 127) {
+                throw new FormatException("Invalid FLAC metadata block type 127.");
+            }
+            if (pos + blockLen > len) {
+                throw new FormatException("Truncated FLAC metadata block payload.");
+            }
+
+            if (blockType == 0) {
+                if (foundStreamInfo) {
+                    throw new FormatException("Duplicate FLAC STREAMINFO metadata block.");
+                }
+                if (blockLen < 34) {
+                    throw new FormatException("FLAC STREAMINFO metadata block shorter than 34 bytes.");
+                }
+                info.MinBlockSize = ((int)data[pos] << 8) | (int)data[pos + 1];
+                info.MaxBlockSize = ((int)data[pos + 2] << 8) | (int)data[pos + 3];
+                info.MinFrameSize = ((int)data[pos + 4] << 16) | ((int)data[pos + 5] << 8) | (int)data[pos + 6];
+                info.MaxFrameSize = ((int)data[pos + 7] << 16) | ((int)data[pos + 8] << 8) | (int)data[pos + 9];
+
+                uint b10 = (uint)data[pos + 10];
+                uint b11 = (uint)data[pos + 11];
+                uint b12 = (uint)data[pos + 12];
+                uint b13 = (uint)data[pos + 13];
+                uint b14 = (uint)data[pos + 14];
+                uint b15 = (uint)data[pos + 15];
+                uint b16 = (uint)data[pos + 16];
+                uint b17 = (uint)data[pos + 17];
+
+                info.SampleRate = (int)((b10 << 12) | (b11 << 4) | (b12 >> 4));
+                info.Channels = (int)((b12 >> 1) & 0x07U) + 1;
+                info.BitsPerSample = (int)(((b12 & 0x01U) << 4) | (b13 >> 4)) + 1;
+                info.TotalSamples = ((long)(b13 & 0x0FU) << 32)
+                    | ((long)b14 << 24)
+                    | ((long)b15 << 16)
+                    | ((long)b16 << 8)
+                    | (long)b17;
+
+                if (info.MinBlockSize < 16 || info.MaxBlockSize < info.MinBlockSize) {
+                    throw new FormatException("Invalid FLAC STREAMINFO block size bounds.");
+                }
+                if (info.SampleRate < AudioClip.MinSampleRate || info.SampleRate > AudioClip.MaxSampleRate) {
+                    throw new FormatException("FLAC sample rate out of supported AudioClip range.");
+                }
+                if (info.Channels < 1 || info.Channels > AudioClip.MaxChannels) {
+                    throw new FormatException("FLAC channel count out of supported range (1..8).");
+                }
+                if (info.BitsPerSample < 4 || info.BitsPerSample > 32) {
+                    throw new FormatException("FLAC bits-per-sample out of valid RFC 9639 range (4..32).");
+                }
+                foundStreamInfo = true;
+            } else if (!foundStreamInfo) {
+                throw new FormatException("First FLAC metadata block must be STREAMINFO.");
+            }
+
+            pos = pos + blockLen;
+            if (isLast) {
+                break;
+            }
+        }
+
+        if (!foundStreamInfo) {
+            throw new FormatException("Missing mandatory FLAC STREAMINFO metadata block.");
+        }
+        info.FirstFrameOffset = pos;
+        return info;
+    }
+
+    void EnsureChannelBuffers(int channels, int blockSize) {
+        if (blockSize > this.channelBufferCapacity) {
+            int newCap = blockSize;
+            for (int c = 0; c < AudioClip.MaxChannels; c++) {
+                if (c < channels || this.channelBuffers[c] != null) {
+                    this.channelBuffers[c] = new long[newCap];
+                }
+            }
+            this.channelBufferCapacity = newCap;
+        } else {
+            for (int c = 0; c < channels; c++) {
+                if (this.channelBuffers[c] == null) {
+                    this.channelBuffers[c] = new long[this.channelBufferCapacity];
+                }
+            }
+        }
+    }
+
+    public void SeekToByte(int byteOffset) {
+        this.reader.SeekByte(byteOffset);
+    }
+
+    public void ResetToFirstFrame() {
+        this.reader.SeekByte(this.info.FirstFrameOffset);
+    }
+
+    FlacFrameHeader ParseFrameHeader(int frameStartPos) {
+        uint sync = this.reader.ReadBits(14);
+        if (sync != 0x3FFEU) {
+            throw new FormatException("Invalid FLAC frame sync code.");
+        }
+        uint reserved0 = this.reader.ReadBits(1);
+        if (reserved0 != 0U) {
+            throw new FormatException("Invalid FLAC frame header reserved bit.");
+        }
+        uint blockingStrategy = this.reader.ReadBits(1);
+        uint blockSizeCode = this.reader.ReadBits(4);
+        uint sampleRateCode = this.reader.ReadBits(4);
+        uint channelAssign = this.reader.ReadBits(4);
+        uint sampleSizeCode = this.reader.ReadBits(3);
+        uint reserved1 = this.reader.ReadBits(1);
+        if (reserved1 != 0U) {
+            throw new FormatException("Invalid FLAC frame header second reserved bit.");
+        }
+
+        FlacFrameHeader hdr = new FlacFrameHeader();
+        hdr.VariableBlockSize = blockingStrategy != 0U;
+        hdr.FrameOrSampleNumber = this.reader.ReadUtf8Number();
+
+        // Decode block size (RFC 9639 Table 14).
+        int blockSize = 0;
+        if (blockSizeCode == 0U) {
+            throw new FormatException("Reserved FLAC block size code 0.");
+        } else if (blockSizeCode == 1U) {
+            blockSize = 192;
+        } else if (blockSizeCode >= 2U && blockSizeCode <= 5U) {
+            blockSize = 576 << (int)(blockSizeCode - 2U);
+        } else if (blockSizeCode == 6U) {
+            blockSize = (int)this.reader.ReadBits(8) + 1;
+        } else if (blockSizeCode == 7U) {
+            blockSize = (int)this.reader.ReadBits(16) + 1;
+        } else {
+            blockSize = 256 << (int)(blockSizeCode - 8U);
+        }
+        if (blockSize <= 0 || blockSize > FlacStreamDecoder.MaxBlockSizeLimit) {
+            throw new FormatException("FLAC frame block size out of range.");
+        }
+        hdr.BlockSize = blockSize;
+
+        // Decode sample rate (RFC 9639 Table 15).
+        int sr = 0;
+        if (sampleRateCode == 0U) {
+            sr = this.info.SampleRate;
+        } else if (sampleRateCode == 1U) {
+            sr = 88200;
+        } else if (sampleRateCode == 2U) {
+            sr = 176400;
+        } else if (sampleRateCode == 3U) {
+            sr = 192000;
+        } else if (sampleRateCode == 4U) {
+            sr = 8000;
+        } else if (sampleRateCode == 5U) {
+            sr = 16000;
+        } else if (sampleRateCode == 6U) {
+            sr = 22050;
+        } else if (sampleRateCode == 7U) {
+            sr = 24000;
+        } else if (sampleRateCode == 8U) {
+            sr = 32000;
+        } else if (sampleRateCode == 9U) {
+            sr = 44100;
+        } else if (sampleRateCode == 10U) {
+            sr = 48000;
+        } else if (sampleRateCode == 11U) {
+            sr = 96000;
+        } else if (sampleRateCode == 12U) {
+            sr = (int)this.reader.ReadBits(8) * 1000;
+        } else if (sampleRateCode == 13U) {
+            sr = (int)this.reader.ReadBits(16);
+        } else if (sampleRateCode == 14U) {
+            sr = (int)this.reader.ReadBits(16) * 10;
+        } else {
+            throw new FormatException("Invalid FLAC sample rate code 15.");
+        }
+        if (sr < AudioClip.MinSampleRate || sr > AudioClip.MaxSampleRate) {
+            throw new FormatException("FLAC frame sample rate out of supported range.");
+        }
+        hdr.SampleRate = sr;
+
+        // Decode channel assignment (RFC 9639 Section 9.1.3).
+        if (channelAssign <= 7U) {
+            hdr.Channels = (int)channelAssign + 1;
+        } else if (channelAssign <= 10U) {
+            hdr.Channels = 2;
+        } else {
+            throw new FormatException("Reserved FLAC channel assignment code.");
+        }
+        hdr.ChannelAssignment = (int)channelAssign;
+
+        // Decode sample bit depth (RFC 9639 Table 16).
+        int bps = 0;
+        if (sampleSizeCode == 0U) {
+            bps = this.info.BitsPerSample;
+        } else if (sampleSizeCode == 1U) {
+            bps = 8;
+        } else if (sampleSizeCode == 2U) {
+            bps = 12;
+        } else if (sampleSizeCode == 4U) {
+            bps = 16;
+        } else if (sampleSizeCode == 5U) {
+            bps = 20;
+        } else if (sampleSizeCode == 6U) {
+            bps = 24;
+        } else if (sampleSizeCode == 7U) {
+            bps = 32;
+        } else {
+            throw new FormatException("Reserved FLAC sample size code 3.");
+        }
+        hdr.BitsPerSample = bps;
+
+        // Verify frame header CRC-8.
+        int headerEndPos = this.reader.GetAlignedBytePosition();
+        byte expectedCrc8 = (byte)this.reader.ReadBits(8);
+        byte actualCrc8 = FlacStreamDecoder.ComputeCrc8(this.data, frameStartPos, headerEndPos - frameStartPos);
+        if (actualCrc8 != expectedCrc8) {
+            throw new FormatException("FLAC frame header CRC-8 verification failed.");
+        }
+
+        return hdr;
+    }
+
+    void DecodeSubframe(long[] dst, int blockSize, int subframeBps) {
+        uint padZero = this.reader.ReadBits(1);
+        if (padZero != 0U) {
+            throw new FormatException("FLAC subframe header leading padding bit is non-zero.");
+        }
+        uint typeCode = this.reader.ReadBits(6);
+        uint wastedFlag = this.reader.ReadBits(1);
+        int wastedBits = 0;
+        if (wastedFlag != 0U) {
+            wastedBits = this.reader.ReadUnaryZeroes() + 1;
+        }
+        if (wastedBits >= subframeBps) {
+            throw new FormatException("FLAC subframe wasted bits exceed sample bit depth.");
+        }
+        int effBps = subframeBps - wastedBits;
+
+        if (typeCode == 0U) {
+            // CONSTANT subframe.
+            long val = this.reader.ReadSignedBits64(effBps);
+            for (int i = 0; i < blockSize; i++) {
+                dst[i] = val;
+            }
+        } else if (typeCode == 1U) {
+            // VERBATIM subframe.
+            for (int i = 0; i < blockSize; i++) {
+                dst[i] = this.reader.ReadSignedBits64(effBps);
+            }
+        } else if (typeCode >= 8U && typeCode <= 12U) {
+            // FIXED predictor subframe (order 0..4).
+            int order = (int)(typeCode - 8U);
+            this.DecodeFixedSubframe(dst, blockSize, effBps, order);
+        } else if (typeCode >= 32U && typeCode <= 63U) {
+            // LPC predictor subframe (order 1..32).
+            int order = (int)(typeCode - 32U) + 1;
+            this.DecodeLpcSubframe(dst, blockSize, effBps, order);
+        } else {
+            throw new FormatException("Reserved FLAC subframe type code.");
+        }
+
+        if (wastedBits > 0) {
+            for (int i = 0; i < blockSize; i++) {
+                dst[i] = dst[i] << wastedBits;
+            }
+        }
+    }
+
+    void DecodeFixedSubframe(long[] dst, int blockSize, int effBps, int order) {
+        if (order > blockSize) {
+            throw new FormatException("FLAC FIXED predictor order exceeds frame block size.");
+        }
+        for (int i = 0; i < order; i++) {
+            dst[i] = this.reader.ReadSignedBits64(effBps);
+        }
+        this.DecodeResidual(dst, blockSize, order);
+
+        if (order == 1) {
+            for (int i = 1; i < blockSize; i++) {
+                dst[i] = dst[i] + dst[i - 1];
+            }
+        } else if (order == 2) {
+            for (int i = 2; i < blockSize; i++) {
+                dst[i] = dst[i] + 2L * dst[i - 1] - dst[i - 2];
+            }
+        } else if (order == 3) {
+            for (int i = 3; i < blockSize; i++) {
+                dst[i] = dst[i] + 3L * dst[i - 1] - 3L * dst[i - 2] + dst[i - 3];
+            }
+        } else if (order == 4) {
+            for (int i = 4; i < blockSize; i++) {
+                dst[i] = dst[i] + 4L * dst[i - 1] - 6L * dst[i - 2] + 4L * dst[i - 3] - dst[i - 4];
+            }
+        }
+    }
+
+    void DecodeLpcSubframe(long[] dst, int blockSize, int effBps, int order) {
+        if (order > blockSize || order > FlacStreamDecoder.MaxLpcOrder) {
+            throw new FormatException("FLAC LPC predictor order out of range.");
+        }
+        for (int i = 0; i < order; i++) {
+            dst[i] = this.reader.ReadSignedBits64(effBps);
+        }
+        uint precCode = this.reader.ReadBits(4);
+        if (precCode == 15U) {
+            throw new FormatException("Invalid FLAC LPC coefficient precision code 15.");
+        }
+        int coeffPrec = (int)precCode + 1;
+        int qlpShift = this.reader.ReadSignedBits(5);
+        if (qlpShift < 0) {
+            throw new FormatException("Negative FLAC LPC shift is forbidden by RFC 9639.");
+        }
+
+        int[] coeffs = this.lpcCoeffs;
+        for (int j = 0; j < order; j++) {
+            coeffs[j] = this.reader.ReadSignedBits(coeffPrec);
+        }
+
+        this.DecodeResidual(dst, blockSize, order);
+
+        for (int i = order; i < blockSize; i++) {
+            long sum = 0L;
+            for (int j = 0; j < order; j++) {
+                sum = sum + (long)coeffs[j] * dst[i - j - 1];
+            }
+            dst[i] = dst[i] + (sum >> qlpShift);
+        }
+    }
+
+    void DecodeResidual(long[] dst, int blockSize, int predictorOrder) {
+        uint method = this.reader.ReadBits(2);
+        int paramBits = 0;
+        uint escapeCode = 0U;
+        if (method == 0U) {
+            paramBits = 4;
+            escapeCode = 15U;
+        } else if (method == 1U) {
+            paramBits = 5;
+            escapeCode = 31U;
+        } else {
+            throw new FormatException("Reserved FLAC residual coding method.");
+        }
+
+        int partitionOrder = (int)this.reader.ReadBits(4);
+        int numPartitions = 1 << partitionOrder;
+        if ((blockSize & (numPartitions - 1)) != 0) {
+            throw new FormatException("FLAC frame block size is not divisible by Rice partition count.");
+        }
+        int basePartitionSamples = blockSize >> partitionOrder;
+        if (basePartitionSamples < predictorOrder) {
+            throw new FormatException("FLAC Rice partition size smaller than predictor order.");
+        }
+
+        int outIdx = predictorOrder;
+        for (int p = 0; p < numPartitions; p++) {
+            int partSamples = (p == 0) ? (basePartitionSamples - predictorOrder) : basePartitionSamples;
+            uint riceParam = this.reader.ReadBits(paramBits);
+
+            if (riceParam == escapeCode) {
+                int rawBits = (int)this.reader.ReadBits(5);
+                if (rawBits == 0) {
+                    for (int s = 0; s < partSamples; s++) {
+                        dst[outIdx] = 0L;
+                        outIdx = outIdx + 1;
+                    }
+                } else {
+                    for (int s = 0; s < partSamples; s++) {
+                        dst[outIdx] = this.reader.ReadSignedBits64(rawBits);
+                        outIdx = outIdx + 1;
+                    }
+                }
+            } else {
+                int k = (int)riceParam;
+                for (int s = 0; s < partSamples; s++) {
+                    int q = this.reader.ReadUnaryZeroes();
+                    ulong rem = (k > 0) ? this.reader.ReadBits64(k) : 0UL;
+                    ulong folded = ((ulong)q << k) | rem;
+                    long signedVal = (long)(folded >> 1) ^ (-(long)(folded & 1UL));
+                    dst[outIdx] = signedVal;
+                    outIdx = outIdx + 1;
+                }
+            }
+        }
+    }
+
+    void ApplyStereoDecorrelation(int channelAssignment, int blockSize) {
+        if (channelAssignment == 8) {
+            // Left-side: ch0 = left, ch1 = side (left - right) -> right = left - side.
+            long[] ch0 = this.channelBuffers[0];
+            long[] ch1 = this.channelBuffers[1];
+            for (int i = 0; i < blockSize; i++) {
+                ch1[i] = ch0[i] - ch1[i];
+            }
+        } else if (channelAssignment == 9) {
+            // Right-side: ch0 = side (left - right), ch1 = right -> left = right + side.
+            long[] ch0 = this.channelBuffers[0];
+            long[] ch1 = this.channelBuffers[1];
+            for (int i = 0; i < blockSize; i++) {
+                ch0[i] = ch0[i] + ch1[i];
+            }
+        } else if (channelAssignment == 10) {
+            // Mid-side: ch0 = mid, ch1 = side.
+            long[] ch0 = this.channelBuffers[0];
+            long[] ch1 = this.channelBuffers[1];
+            for (int i = 0; i < blockSize; i++) {
+                long mid = ch0[i];
+                long side = ch1[i];
+                mid = (mid << 1) | (side & 1L);
+                ch0[i] = (mid + side) >> 1;
+                ch1[i] = (mid - side) >> 1;
+            }
+        }
+    }
+
+    // Decodes the next FLAC frame into interleaved normalized float32 samples.
+    // Returns the number of frames decoded, or 0 at EOF.
+    public int DecodeNextFrame(ref float[] outInterleaved, out FlacFrameHeader frameHeader) {
+        this.reader.AlignToByte();
+        if (!this.reader.HasMoreBytes()) {
+            frameHeader = null;
+            return 0;
+        }
+
+        int frameStartPos = this.reader.GetAlignedBytePosition();
+        FlacFrameHeader hdr = this.ParseFrameHeader(frameStartPos);
+        if (hdr.Channels != this.info.Channels) {
+            throw new FormatException("FLAC frame channel count does not match STREAMINFO.");
+        }
+
+        int blockSize = hdr.BlockSize;
+        int channels = hdr.Channels;
+        this.EnsureChannelBuffers(channels, blockSize);
+
+        for (int c = 0; c < channels; c++) {
+            int subBps = hdr.BitsPerSample;
+            if ((hdr.ChannelAssignment == 8 && c == 1)
+                || (hdr.ChannelAssignment == 9 && c == 0)
+                || (hdr.ChannelAssignment == 10 && c == 1)) {
+                subBps = subBps + 1;
+            }
+            this.DecodeSubframe(this.channelBuffers[c], blockSize, subBps);
+        }
+
+        // Byte-align and verify frame footer CRC-16.
+        this.reader.AlignToByte();
+        int crcEndPos = this.reader.GetAlignedBytePosition();
+        ushort expectedCrc16 = (ushort)this.reader.ReadBits(16);
+        ushort actualCrc16 = FlacStreamDecoder.ComputeCrc16(this.data, frameStartPos, crcEndPos - frameStartPos);
+        if (actualCrc16 != expectedCrc16) {
+            throw new FormatException("FLAC frame footer CRC-16 verification failed.");
+        }
+
+        // Reconstruct stereo channels if decorrelated.
+        if (hdr.ChannelAssignment >= 8 && hdr.ChannelAssignment <= 10) {
+            this.ApplyStereoDecorrelation(hdr.ChannelAssignment, blockSize);
+        }
+
+        int neededSamples = blockSize * channels;
+        if (outInterleaved == null || outInterleaved.Length < neededSamples) {
+            outInterleaved = new float[neededSamples];
+        }
+
+        double invScale = 1.0 / (double)(1L << (hdr.BitsPerSample - 1));
+        if (channels == 1) {
+            long[] ch0 = this.channelBuffers[0];
+            for (int f = 0; f < blockSize; f++) {
+                outInterleaved[f] = (float)((double)ch0[f] * invScale);
+            }
+        } else if (channels == 2) {
+            long[] ch0 = this.channelBuffers[0];
+            long[] ch1 = this.channelBuffers[1];
+            int p = 0;
+            for (int f = 0; f < blockSize; f++) {
+                outInterleaved[p] = (float)((double)ch0[f] * invScale);
+                outInterleaved[p + 1] = (float)((double)ch1[f] * invScale);
+                p = p + 2;
+            }
+        } else {
+            int p = 0;
+            for (int f = 0; f < blockSize; f++) {
+                for (int c = 0; c < channels; c++) {
+                    outInterleaved[p] = (float)((double)this.channelBuffers[c][f] * invScale);
+                    p = p + 1;
+                }
+            }
+        }
+
+        frameHeader = hdr;
+        return blockSize;
+    }
+}
+
+// RFC 9639 / Xiph FLAC lossless audio decoder.
+public static class FlacCodec {
+    // Returns true if the buffer starts with the 4-byte "fLaC" magic signature.
+    public static bool IsFlac(byte[] data) {
+        if (data == null || data.Length < 4) {
+            return false;
+        }
+        return data[0] == 0x66
+            && data[1] == 0x4C
+            && data[2] == 0x61
+            && data[3] == 0x43;
+    }
+
+    // Decodes a complete FLAC bitstream into a normalized float32 interleaved AudioClip.
+    public static AudioClip Decode(byte[] data) {
+        if (data == null || data.Length < 42) {
+            throw new FormatException("FLAC data is null or smaller than minimum valid stream.");
+        }
+        if (!FlacCodec.IsFlac(data)) {
+            throw new FormatException("Not a valid FLAC stream (missing fLaC magic).");
+        }
+
+        FlacStreamDecoder decoder = new FlacStreamDecoder(data);
+        FlacStreamInfo info = decoder.Info;
+        int channels = info.Channels;
+        int sampleRate = info.SampleRate;
+
+        long initialFrames = info.TotalSamples > 0L ? info.TotalSamples : (long)(info.MaxBlockSize * 4);
+        if (initialFrames < 1024L) {
+            initialFrames = 1024L;
+        }
+        long initialSamples64 = initialFrames * (long)channels;
+        if (initialSamples64 > 2147483647L) {
+            throw new FormatException("FLAC decoded buffer exceeds 2 GiB sample limit.");
+        }
+
+        float[] pcm = new float[(int)initialSamples64];
+        int writtenSamples = 0;
+        float[] frameBuf = new float[info.MaxBlockSize * channels];
+
+        while (decoder.HasMoreFrames) {
+            FlacFrameHeader hdr = null;
+            int decodedFrames = decoder.DecodeNextFrame(ref frameBuf, out hdr);
+            if (decodedFrames <= 0) {
+                break;
+            }
+            int frameSamples = decodedFrames * channels;
+            long needed64 = (long)writtenSamples + (long)frameSamples;
+            if (needed64 > 2147483647L) {
+                throw new FormatException("FLAC decoded sample count exceeds supported limit.");
+            }
+            if ((int)needed64 > pcm.Length) {
+                long newCap64 = (long)pcm.Length * 2L;
+                if (newCap64 < needed64) {
+                    newCap64 = needed64;
+                }
+                if (newCap64 > 2147483647L) {
+                    newCap64 = 2147483647L;
+                }
+                float[] grown = new float[(int)newCap64];
+                if (writtenSamples > 0) {
+                    NativeMemory.Copy((nint)grown, (nint)pcm, writtenSamples * 4);
+                }
+                pcm = grown;
+            }
+            NativeMemory.Copy((nint)pcm + (nint)(writtenSamples * 4), (nint)frameBuf, frameSamples * 4);
+            writtenSamples = writtenSamples + frameSamples;
+        }
+
+        if (writtenSamples <= 0) {
+            throw new FormatException("FLAC stream contains zero decoded audio frames.");
+        }
+
+        if (writtenSamples != pcm.Length) {
+            float[] exact = new float[writtenSamples];
+            NativeMemory.Copy((nint)exact, (nint)pcm, writtenSamples * 4);
+            pcm = exact;
+        }
+
+        return new AudioClip(sampleRate, channels, pcm);
+    }
+}

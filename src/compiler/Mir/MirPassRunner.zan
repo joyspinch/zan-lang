@@ -1,0 +1,135 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+// Unified MIR verification and optimization pipeline runner.
+public class MirPassRunner {
+    private static long ReportTime(string name, long start) {
+        double ms = Stopwatch.GetElapsedTimeMilliseconds(start);
+        Console.ErrorWriteLine("[mir-time] " + name + " " + Convert.ToString(ms) + " ms");
+        return Stopwatch.GetTimestamp();
+    }
+
+    public static MirOptStats RunAll(MirModule mod, DiagEngine diag) {
+        return MirPassRunner.RunAll(mod, diag, false);
+    }
+
+    /// <summary>
+    /// Runs the MIR pipeline.  <paramref name="strictBounds"/> promotes the
+    /// compile-time static array bounds diagnostic from a warning to an error
+    /// (see StaticBoundsPass and the --strict-bounds driver flag).
+    /// </summary>
+    public static MirOptStats RunAll(MirModule mod, DiagEngine diag, bool strictBounds) {
+        return MirPassRunner.RunAll(mod, diag, strictBounds, false, false, 2);
+    }
+
+    public static MirOptStats RunAll(
+        MirModule mod,
+        DiagEngine diag,
+        bool strictBounds,
+        bool optSize,
+        bool minSize,
+        int optLevel,
+        bool strictArithmetic = false,
+        bool emitDebugInfo = false
+    ) {
+        MirOptStats total = MirOptStats.Zero();
+        if (mod == null) { return total; }
+
+        bool profile = Environment.GetEnvironmentVariable("ZAN_MIR_TIME") == "1";
+        long start = profile ? Stopwatch.GetTimestamp() : 0L;
+
+        // 0. Rapid Type Analysis reachability pruning (marks dead functions/types before opt & codegen).
+        MirPrunePass.Run(mod);
+        if (profile) { start = MirPassRunner.ReportTime("MirPrunePass", start); }
+
+        // 1. Pre-optimization structural verification.
+        MirVerifier.Verify(mod, diag);
+        if (profile) { start = MirPassRunner.ReportTime("MirVerifier", start); }
+
+        // 2. Flow-sensitive definite-assignment and null-safety analysis (E2202 / W2201).
+        total = MirOptStats.Add(total, FlowSafetyPass.Run(mod, diag));
+        if (profile) { start = MirPassRunner.ReportTime("FlowSafetyPass", start); }
+
+        // 2a. S15 IDisposable resource-leak static check (W2203) before async lowering / inlining.
+        DisposableLeakPass.Run(mod, diag);
+        if (profile) { start = MirPassRunner.ReportTime("DisposableLeakPass", start); }
+
+        // Diagnose original expressions before async lowering moves locals into frames.
+        StaticArithmeticPass.Run(mod, diag, strictArithmetic);
+        if (profile) { start = MirPassRunner.ReportTime("StaticArithmeticPass", start); }
+
+        // 2b. Stackless async/await state-machine lowering (unified Task-is-Frame).
+        AsyncLowerPass.Run(mod);
+        if (profile) { start = MirPassRunner.ReportTime("AsyncLowerPass", start); }
+
+        // 2c. Compile-time static array bounds diagnostic (S0204 / S0205).
+        // It runs BEFORE constant folding and DCE on purpose: an element access
+        // whose result is unused (e.g. an `int* p = &a[9];` nobody dereferences)
+        // is deleted by the DCE, and that access has no runtime guard at all.
+        // The pass evaluates constant index expressions itself, so it does not
+        // depend on the folder having run -- the --check-only path (which skips
+        // the folder) therefore reports exactly the same findings.
+        total = MirOptStats.Add(total, StaticBoundsPass.Run(mod, diag, strictBounds));
+        if (profile) { start = MirPassRunner.ReportTime("StaticBoundsPass", start); }
+
+        // 2d-2e. Devirtualize closed-world/leaf calls and inline small helpers before downstream MIR opts.
+        total = MirOptStats.Add(total, MirDevirtPass.Run(mod));
+        if (profile) { start = MirPassRunner.ReportTime("MirDevirtPass", start); }
+        bool allowNormalInline = optLevel > 0 || optSize || minSize;
+        total = MirOptStats.Add(total, MirInlinePass.Run(mod, optSize, minSize, allowNormalInline));
+        if (profile) { start = MirPassRunner.ReportTime("MirInlinePass", start); }
+
+        // 2f. SSA construction (Dominator-Frontier Phi + single-def renaming) & Ownership/Effect tagging.
+        total = MirOptStats.Add(total, MirSsaPass.Run(mod, emitDebugInfo));
+        if (profile) { start = MirPassRunner.ReportTime("MirSsaPass", start); }
+
+        // 3. Constant folding, algebraic simplification, branch simplification, block pruning, and DCE.
+        total = MirOptStats.Add(total, ConstFoldAndDcePass.Run(mod));
+        if (profile) { start = MirPassRunner.ReportTime("ConstFoldAndDcePass", start); }
+
+        // 3b. Loop-invariant code motion (pure expressions & immutable 1-D Array/String length hoisting).
+        if (allowNormalInline) {
+            total = MirOptStats.Add(total, MirLicmPass.Run(mod));
+            if (profile) { start = MirPassRunner.ReportTime("MirLicmPass", start); }
+        }
+
+        // 4. Array bounds-check elimination (loop IV proof, dominator guards, const & duplicate BCE).
+        total = MirOptStats.Add(total, BoundsCheckOptPass.Run(mod));
+        if (profile) { start = MirPassRunner.ReportTime("BoundsCheckOptPass", start); }
+
+        // 4b. Fluent `return this` at +0, so ArcOptPass can cancel the caller's retain/release.
+        total = MirOptStats.Add(total, ReturnBorrowPass.Run(mod));
+        if (profile) { start = MirPassRunner.ReportTime("ReturnBorrowPass", start); }
+
+        // 5. Explicit ARC optimization (Copy+Retain+Release -> Move, pair elision, null/non-ARC elision).
+        total = MirOptStats.Add(total, ArcOptPass.Run(mod));
+        if (profile) { start = MirPassRunner.ReportTime("ArcOptPass", start); }
+
+        // 5b. Pairs spanning only release-free calls (array element / field receiver borrows).
+        total = MirOptStats.Add(total, ArcNeutralCallPass.Run(mod));
+        if (profile) { start = MirPassRunner.ReportTime("ArcNeutralCallPass", start); }
+
+        // 6. Escape analysis & stack promotion of non-escaping NewObj allocations.
+        total = MirOptStats.Add(total, EscapeAnalysisPass.Run(mod));
+        if (profile) { start = MirPassRunner.ReportTime("EscapeAnalysisPass", start); }
+
+        // 6b. S29 [FrameHot] per-frame budget diagnostics (W2204) on surviving heap allocs & loop ARC.
+        FrameHotPass.Run(mod, diag);
+        if (profile) { start = MirPassRunner.ReportTime("FrameHotPass", start); }
+
+        // 7. Post-optimization DCE cleanup (strips Nops from BCE and ARC opt).
+        total = MirOptStats.Add(total, ConstFoldAndDcePass.Run(mod, false));
+        if (profile) { start = MirPassRunner.ReportTime("ConstFoldAndDcePass (post)", start); }
+
+        // 8. Post-optimization verification guaranteeing all MIR invariants remain intact.
+        MirVerifier.Verify(mod, diag);
+        if (profile) { start = MirPassRunner.ReportTime("MirVerifier (post)", start); }
+
+        return total;
+    }
+}

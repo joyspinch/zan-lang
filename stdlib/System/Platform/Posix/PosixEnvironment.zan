@@ -1,0 +1,175 @@
+using System;
+using System.Interop;
+
+namespace System.Platform;
+
+#if !WINDOWS
+// POSIX (Linux / macOS / WASI) 原生进程环境与系统实现。
+public class PosixEnvironment : IPlatformEnvironment {
+    #if WASI
+    [DllImport("crt", EntryPoint = "__wasi_random_get")]
+    static extern int WasiRandomGet(byte[] buf, int len);
+    #else
+    [DllImport("crt", EntryPoint = "getpid")]
+    static extern int posix_getpid();
+
+    [DllImport("crt", EntryPoint = "readlink")]
+    static extern int readlink(string path, byte[] buf, int size);
+    #endif
+
+    #if MACOS || IOS
+    [DllImport("crt", EntryPoint = "_NSGetExecutablePath")]
+    static extern int NSGetExecutablePath(nint buf, nint size);
+    #endif
+
+    [DllImport("crt", EntryPoint = "setenv")]
+    static extern int posix_setenv(string name, string val, int overwrite);
+
+    [DllImport("crt", EntryPoint = "unsetenv")]
+    static extern int posix_unsetenv(string name);
+
+    [DllImport("crt", EntryPoint = "getenv")]
+    static extern string posix_getenv(string name);
+
+    // 随机源：Apple 走 getentropy（libSystem，macOS 10.12+/iOS 10+，单次
+    // ≤256 字节、不占 fd）；其余 POSIX 仍 fopen /dev/urandom，但 setvbuf
+    // 关掉 stdio 缓冲——原先每次 fread 按块整读（KB 级）再丢弃，WebSocket
+    // 客户端每帧 4 字节掩码都付这一套，回显吞吐被压到 1/3。不绑 open/read：
+    // open 是变参函数（见 zan-debugging：Zan 侧不直接 DllImport 变参 libc）。
+    [DllImport("crt", EntryPoint = "getentropy")]
+    static extern int urandEntropy(nint buf, nint len);
+
+    [DllImport("crt", EntryPoint = "fopen")]
+    static extern nint urandOpen(string path, string mode);
+
+    [DllImport("crt", EntryPoint = "setvbuf")]
+    static extern int urandUnbuffer(nint fp, nint buf, int mode, nint size);
+
+    [DllImport("crt", EntryPoint = "fread")]
+    static extern long urandRead(nint buf, long size, long count, nint fp);
+
+    [DllImport("crt", EntryPoint = "fclose")]
+    static extern int urandClose(nint fp);
+
+    [DllImport("crt", EntryPoint = "zan_cpu_count")]
+    static extern int NativeCpuCount();
+
+    public string NewLine() {
+        return "\n";
+    }
+
+    public int ProcessId() {
+        #if WASI
+        return 0;
+        #else
+        return posix_getpid();
+        #endif
+    }
+
+    public string ExecutablePath() {
+        #if LINUX
+        int cap = 4096;
+        while (cap <= 65536) {
+            byte[] buf = new byte[cap + 1];
+            int n = readlink("/proc/self/exe", buf, cap);
+            if (n <= 0) { return ""; }
+            if (n < cap) { return buf.ToStr(0, n); }
+            cap = cap * 2;
+        }
+        return "";
+        #elif MACOS || IOS
+        nint sizeBuf = NativeMemory.Alloc(4);
+        if (sizeBuf == 0) { return ""; }
+        nint pathBuf = 0;
+        string exe = "";
+        try {
+            int cap = 4096;
+            new Span<int>(sizeBuf, 1)[0] = cap;
+            pathBuf = NativeMemory.Alloc(cap);
+            if (pathBuf == 0) { return ""; }
+            NativeMemory.Fill(pathBuf, 0, cap);
+            int ok = NSGetExecutablePath(pathBuf, sizeBuf);
+            if (ok != 0) {
+                int needed = new Span<int>(sizeBuf, 1)[0];
+                if (needed > cap && needed <= 65536) {
+                    NativeMemory.Free(pathBuf);
+                    pathBuf = 0;
+                    cap = needed;
+                    pathBuf = NativeMemory.Alloc(cap);
+                    if (pathBuf == 0) { return ""; }
+                    NativeMemory.Fill(pathBuf, 0, cap);
+                    ok = NSGetExecutablePath(pathBuf, sizeBuf);
+                }
+            }
+            if (ok == 0) {
+                int len = NativeMemory.Find(pathBuf, 0, 0, cap);
+                if (len >= 0 && len < cap) {
+                    exe = NativeMemory.GetString(pathBuf, 0, len);
+                }
+            }
+        } finally {
+            if (pathBuf != 0) { NativeMemory.Free(pathBuf); }
+            NativeMemory.Free(sizeBuf);
+        }
+        return exe;
+        #else
+        return "";
+        #endif
+    }
+
+    public string GetEnvironmentVariable(string name) {
+        if (name == null || name == "") { return ""; }
+        string v = posix_getenv(name);
+        if (v == null) { return ""; }
+        return v;
+    }
+
+    public bool SetEnvironmentVariable(string name, string value) {
+        if (name == null || name == "") { return false; }
+        if (value == null) {
+            return posix_unsetenv(name) == 0;
+        }
+        return posix_setenv(name, value, 1) == 0;
+    }
+
+    public int GetRandomBytes(byte[] buf, int count) {
+        // count 超容量兜底拒绝（公开入口已抛错；PAL 直接调用方也安全）。
+        if (buf == null || count <= 0 || count > buf.Length) { return 0; }
+        #if WASI
+        if (WasiRandomGet(buf, count) != 0) { return 0; }
+        return count;
+        #else
+        #if APPLE
+        nint dst = (nint)buf;
+        int done = 0;
+        while (done < count) {
+            int chunk = count - done;
+            if (chunk > 256) { chunk = 256; }
+            if (urandEntropy(dst + (nint)done, (nint)chunk) != 0) { return done; }
+            done = done + chunk;
+        }
+        return done;
+        #else
+        nint fp = urandOpen("/dev/urandom", "rb");
+        if (fp == 0) { return 0; }
+        int _nb = urandUnbuffer(fp, 0, 2, 0);  // _IONBF：glibc/musl/bionic/BSD 均为 2
+        nint dst = (nint)buf;
+        int done = 0;
+        while (done < count) {
+            long got = urandRead(dst + (nint)done, 1, (long)(count - done), fp);
+            if (got <= 0) { break; }
+            done = done + (int)got;
+        }
+        urandClose(fp);
+        return done;
+        #endif
+        #endif
+    }
+
+    public int ProcessorCount() {
+        int n = NativeCpuCount();
+        if (n > 0) { return n; }
+        return 1;
+    }
+}
+#endif

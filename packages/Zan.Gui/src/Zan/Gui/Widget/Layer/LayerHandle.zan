@@ -1,0 +1,239 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Widget;
+namespace Zan.Gui.Widget.Layer;
+
+// One handle per opening. A stale handle cannot close a later use of the same control.
+public class LayerHandle : AppLoopParticipant, AppLoopStopped {
+    private weak App host;
+    private weak Control target;
+    private weak AppLoopRegistration ticket;
+    private string id = "";
+    private LayerKind kind;
+    private int deadline = -1;
+    private int nextSecond = -1;
+    private string acceptLabel;
+    private weak Progress meter;
+    private weak Label caption;
+    private weak Spin spinner;
+    private Action ended;
+    private Action yes;
+    private Action cancel;
+    private LayerOptions.SubmitHandler submit;
+    private bool submitting;
+    internal LayerAnimation animation;
+    private Control Surface(Control root) {
+        if (root is LayerSurface) { return ((LayerSurface)root).LayerBox(); }
+        return root;
+    }
+    // Replaying the entrance keeps focus, deadline, content and session callbacks intact.
+    public void Replay() {
+        if (!this.IsOpen() || host.reducedMotion || animation == LayerAnimation.None) { return; }
+        Control surface = this.Surface(target);
+        if (surface.HasClass("leaving")) { return; }
+        surface.ReplayStyleAnimation();
+        host.RequestRedraw();
+    }
+    internal bool full;
+    internal LayerWindow window;
+    internal bool escape = true;
+    internal bool configured;
+    internal string offset = "";
+    public string Id { get { return id; } }
+    public LayerKind Kind { get { return kind; } }
+    public Control Root { get { return target; } }
+    public string TipSide {
+        get {
+            MessageToast card = target as MessageToast;
+            return card != null && card.tipLayout != null ? card.tipLayout.actual : "";
+        }
+    }
+    internal bool BelongsTo(App app) { return host == app; }
+    private bool Owns(Control c) {
+        if (c is LayerSurface) { return ((LayerSurface)c).layerHandle == this; }
+        return c is MessageToast && ((MessageToast)c).layerHandle == this;
+    }
+    public bool IsOpen() { return host != null && host.isRunning && this.Owns(target); }
+    internal void Bind(App app, Control root, LayerKind type, LayerOptions options) {
+        host = app; target = root; kind = type;
+        if (options != null) {
+            id = options.Id != null ? options.Id : "";
+            ended = options.End;
+            animation = options.Animation;
+            string entry = OverlayMotion.EntryClass(animation);
+            if (entry != "") { this.Surface(root).AddClass(entry); }
+            if (root is LayerSurface) {
+                configured = true;
+                escape = options.Escape;
+                full = options.Full;
+                offset = options.Offset != null ? options.Offset : "center";
+                if (options.DurationMs > 0) {
+                    deadline = BackendWindow.GetTickMs() + Math.Min(options.DurationMs, 86400000);
+                }
+            }
+        }
+        if (root is Modal && kind == LayerKind.Page) {
+            window = new LayerWindow(app, (Modal)root, options);
+        }
+        if (root is LayerSurface) { ticket = app.RegisterLoopParticipant(app, this); }
+    }
+    internal void BindButtons(LayerOptions options) {
+        yes = options.Yes; cancel = options.Cancel; submit = options.Submit;
+        if (options.Countdown && deadline >= 0 && (kind == LayerKind.Alert || kind == LayerKind.Confirm)) {
+            acceptLabel = ((Modal)target).okBtn.Label();
+            this.RefreshCountdown(BackendWindow.GetTickMs());
+        }
+    }
+    private void RefreshCountdown(int now) {
+        int seconds = Math.Max(1, (deadline - now + 999) / 1000);
+        nextSecond = deadline - (seconds - 1) * 1000;
+        ((Modal)target).okBtn.SetText(acceptLabel + " (" + Convert.ToString(seconds) + "s)");
+    }
+    public int NextDeadline() { return nextSecond >= 0 ? nextSecond : deadline; }
+    public void Tick(App app, int now) {
+        if (deadline >= 0 && now >= deadline) { this.Close(); return; }
+        if (nextSecond >= 0 && now >= nextSecond && this.IsOpen()) {
+            this.RefreshCountdown(now);
+            app.RequestRedraw();
+        }
+    }
+    internal Control CreateLoading(LayerOptions options) {
+        string text = options.Text != null ? options.Text : "";
+        if (options.LoadingStyle == LayerLoadingStyle.Spinner) {
+            Spin spin = new Spin(32);
+            spin.Tip.Set(text);
+            spinner = spin;
+            return spin;
+        }
+        Panel body = Panel.Column();
+        body.InlineStyle("gap: var(--gap-medium)");
+        Progress progress = new Progress(Math.Max(0, Math.Min(100, options.Percent)), 1);
+        Label label = new Label(text) { wrap = true };
+        label.SetShown(text != "");
+        if (options.LoadingStyle == LayerLoadingStyle.Bar) {
+            progress.Processing(true);
+            body.Add(label); body.Add(progress);
+        } else {
+            if (options.LoadingStyle == LayerLoadingStyle.Dashboard) { progress.Dashboard(); }
+            else { progress.Ring(); }
+            progress.Size(80);
+            progress.StrokeWidth(host.Scale(5));
+            body.AddClass("align-center");
+            body.Add(progress); body.Add(label);
+        }
+        meter = progress; caption = label;
+        return body;
+    }
+    // UI thread only. A late update must not touch another operation in the same window.
+    public void SetProgress(int percent, string text) {
+        if (kind != LayerKind.Loading || !this.IsOpen()) { return; }
+        bool remeasure = false;
+        if (meter != null) {
+            int value = Math.Max(0, Math.Min(100, percent));
+            bool changed = meter.Percent() != value;
+            if (text != null && caption != null && caption.GetText() != text) {
+                caption.Text.Set(text);
+                caption.SetShown(text != "");
+                remeasure = true;
+            }
+            if (!changed && !remeasure) { return; }
+            if (changed) { meter.SetPercent(value); }
+        } else {
+            if (spinner == null || text == null || spinner.Caption() == text) { return; }
+            spinner.Tip.Set(text);
+            spinner.Invalidate();
+            remeasure = true;
+        }
+        // A new or wrapped caption changes the natural height of this overlay.
+        Control c = target;
+        if (remeasure) { c.Arrange(c.bx, c.by, c.bw, c.bh); }
+        host.RequestRedraw();
+    }
+    public void SetProgress(int percent) { this.SetProgress(percent, null); }
+    public void Stopped(App app) { this.Close(); }
+    public void Close() {
+        Control c = target;
+        App app = host;
+        if (app == null || !this.Owns(c)) { return; }
+        if (c is MessageToast) { ((MessageToast)c).Close(); }
+        else if (app.overlayHost != null && app.overlayHost.MountedAt(null, c)) { app.overlayHost.HideLayer(c); }
+        else if (c is LayerSurface) { ((LayerSurface)c).CloseSurface(); }
+    }
+    internal void Finish() {
+        string entry = OverlayMotion.EntryClass(animation);
+        if (entry != "" && target != null) { this.Surface(target).SwitchClass(entry, false); }
+        window = null;
+        AppLoopRegistration registration = ticket;
+        ticket = null; target = null; host = null; deadline = -1;
+        meter = null; caption = null; spinner = null; nextSecond = -1; acceptLabel = null;
+        if (registration != null) { registration.Invalidate(); }
+        Action callback = ended;
+        ended = null; yes = null; cancel = null; submit = null;
+        if (callback != null) { callback(); }
+    }
+    internal void Accept() {
+        if (submitting || !this.IsOpen()) { return; }
+        submitting = true;
+        try {
+            Modal modal = target as Modal;
+            TextInputBase editor = modal != null ? modal.BodyContent as TextInputBase : null;
+            if (submit != null && !submit(editor != null ? editor.GetText() : "")) { return; }
+            if (!this.IsOpen()) { return; }
+            Action callback = yes;
+            this.Close();
+            if (callback != null) { callback(); }
+        } finally { submitting = false; }
+    }
+    internal void CancelButton() {
+        if (!this.IsOpen()) { return; }
+        Action callback = cancel;
+        this.Close();
+        if (callback != null) { callback(); }
+    }
+    public void SetTitle(string value) {
+        if (!this.IsOpen()) { return; }
+        if (target is Modal) { ((Modal)target).Title(value); }
+        else if (target is Drawer) { ((Drawer)target).Title(value); }
+        if (window != null) { window.UpdateCaption(); }
+        if (host != null) { host.RequestRedraw(); }
+    }
+    public void Resize(int width, int height) {
+        if (!this.IsOpen()) { return; }
+        if (target is Modal) {
+            Modal m = (Modal)target;
+            if (width > 0) { m.Width(width); }
+            m.Height(Math.Max(0, height));
+        } else if (target is Drawer) {
+            Drawer d = (Drawer)target;
+            int size = d.placement == "top" || d.placement == "bottom" ? height : width;
+            if (size > 0) { d.Size(size); }
+        }
+        this.Restore();
+    }
+    public bool IsMinimized() { return window != null && window.minimized && this.IsOpen(); }
+    public void BringToFront() {
+        if (window == null || !this.IsOpen() || host.overlayHost == null) { return; }
+        if (window.minimized) { window.ResumeClick(); }
+        else if (window.floating) { host.overlayHost.BringToFront(target); }
+    }
+    public void Minimize() { if (window != null && this.IsOpen()) { window.Minimize(); } }
+    public void Maximize() { this.Full(); }
+    public void MoveTo(int x, int y) {
+        if (window != null && this.IsOpen()) { window.MoveTo(x, y); }
+    }
+    public bool IsFull() { return full && target is Modal && this.IsOpen() && !this.IsMinimized(); }
+    public void Full() { this.SetFull(true); }
+    public void Restore() { this.SetFull(false); }
+    private void SetFull(bool value) {
+        Control c = target;
+        if (!this.IsOpen()) { return; }
+        if (this.IsMinimized() && !window.Resume()) { return; }
+        if (c is Modal) { full = value; }
+        if (window != null) { window.UpdateCaption(); }
+        if (c is LayerSurface) {
+            c.Arrange(c.bx, c.by, c.bw, c.bh);
+            host.RequestRedraw();
+        }
+    }
+}

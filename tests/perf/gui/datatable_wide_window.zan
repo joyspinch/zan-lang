@@ -1,0 +1,247 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.DataTable;
+#if ZAN_FRAME_TRACE && !ZAN_GUI_CPU_ONLY && !ZAN_GUI_D3D12_ONLY
+using Zan.Gui.Graphics;
+#endif
+
+// 虚拟行源隔离布局与窗口渲染成本。只按需返回单元格，不物化百万行或执行本地查询。
+class WideGridSource : DataSource {
+    public int wrapCol = -1;
+    public int reads;
+    public int changedCol = -1;
+    public int updates;
+    public string quote;
+    public int left;
+    public int right;
+    public int last;
+    public int first;
+    public bool middle;
+
+    public override bool ServerControlled() { return true; }
+    public override bool DataComplete() { return false; }
+    public override int RowCount() { return 1000000; }
+    public override string CellText(int row, int col) {
+        this.reads++;
+        if (col == 0) { this.left++; }
+        if (col == this.last) { this.right++; }
+        if (col == this.first) { this.middle = true; }
+        if (row == 202 && col == this.changedCol) { this.updates++; return this.quote; }
+        if (col == this.wrapCol) { return "正在采样的跨屏自动换行列，需要显示多行文字"; }
+        return row.ToString() + " / " + col.ToString();
+    }
+}
+
+// 用标准单元格显示同一份文本，单独统计布局和绘制阶段的渲染器回调。
+class WideGridRenderer : CellRenderer {
+    public bool mixed;
+    public int visited;
+    public int owned;
+    public int paints;
+    public List<DataColumn> columns;
+    public DataTableStyleSnapshot styles;
+
+    public override bool OwnsCell(DataSource src, int row, int col) {
+        this.visited++;
+        if (this.mixed && (row + col) % 2 != 0) { return false; }
+        this.owned++;
+        return true;
+    }
+
+    public override void Paint(App app, Canvas canvas, DataSource src, int row, int col,
+    int x, int y, int w, int h, bool selected, bool hovered) {
+        if (this.mixed && (row + col) % 2 != 0) { throw new Exception("unexpected renderer slot"); }
+        this.paints++;
+        DataTable.DrawCellRangeCtx(app, this.columns[col], src.CellText(row, col), x, y, w, h,
+            0.0, 0.0, 0, row, col, null, src, this.styles);
+    }
+}
+
+class Program {
+    static long Percentile(long[] samples, int pct) {
+        for (int i = 1; i < samples.Length; i++) {
+            long value = samples[i];
+            int j = i;
+            while (j > 0 && samples[j - 1] > value) { samples[j] = samples[j - 1]; j--; }
+            samples[j] = value;
+        }
+        return samples[(samples.Length * pct - 1) / 100];
+    }
+
+    static void Run(App app, int count, bool wrap = false, int rendererMode = 0, bool vertical = false, bool strip = false, int update = 0) {
+        List<DataColumn> cols = new List<DataColumn>();
+        for (int i = 0; i < count; i++) {
+            DataColumn c = DataColumn.Text("列 " + i.ToString(), 112);
+            if (i > 0 && i < count - 1) { c.band = "订单/分区 " + (i / 5).ToString(); }
+            cols.Add(c);
+        }
+        cols[0].freeze = 1;
+        cols[count - 1].freeze = 2;
+        WideGridSource source = new WideGridSource();
+        source.last = count - 1;
+        if (update != 0) { source.changedCol = update == 4 ? count / 2 : 0; }
+        if (wrap) {
+            source.wrapCol = count - 2;
+            cols[source.wrapCol].wrapText = true;
+        }
+        DataTableControl table = new DataTableControl(cols, source);
+        table.UseApp(app);
+        app.SetRootControl(table);
+        DataTableState st = table.state;
+        st.showSelect = false;
+        st.showRowNum = false;
+        st.rowH = 28;
+        WideGridRenderer renderer = new WideGridRenderer();
+        if (rendererMode != 0) {
+            renderer.mixed = rendererMode == 1;
+            renderer.columns = cols;
+            renderer.styles = DataTableStyleSnapshot.Create(app);
+            st.cellRenderer = renderer;
+        }
+        int w = app.canvas.Width();
+        int h = app.canvas.Height();
+        long[] layout = new long[60];
+        long[] render = new long[60];
+        long[] present = new long[60];
+        long[] beforePresent = new long[60];
+        long[] samples = new long[60];
+        long[] layoutBytes = new long[60];
+        long[] renderBytes = new long[60];
+        int maxReads = 0;
+        bool trace = Environment.GetEnvironmentVariable("ZAN_DATATABLE_FRAME_TRACE") == "1";
+#if ZAN_FRAME_TRACE && !ZAN_GUI_CPU_ONLY && !ZAN_GUI_D3D12_ONLY
+        int traceStride = GuiFrameTrace.Stride;
+        long[] gl = trace && app.RenderBackendName() == "gl" && !GuiRuntime.IsRenderThreadActive()
+            ? new long[traceStride * samples.Length] : null;
+#endif
+        for (int i = -5; i < samples.Length; i++) {
+            int step = strip || update != 0 ? 0 : i + 5;
+            int first = vertical || update != 0 ? count / 2 : 1 + (step * 997) % (count - 30);
+            st.scrollX = (first - 1) * 112 + 19;
+            st.scrollRow = update != 0 ? 200 : (step * 7919) % 999900;
+            source.first = first;
+            source.reads = 0; source.left = 0; source.right = 0; source.middle = false;
+            renderer.visited = 0; renderer.owned = 0; renderer.paints = 0;
+            bool damage = update >= 2 && i > -5;
+            source.updates = 0;
+            source.quote = i % 2 == 0 ? "120.04" : "97.62";
+            long start = Stopwatch.GetMicroseconds();
+            if (damage) { table.InvalidateCell(202, source.changedCol); }
+            else if (update != 0) { app.RequestRedraw(); }
+            app.BeginFrame();
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            long begin = Stopwatch.GetMicroseconds();
+            // update=2 保留完整布局。3、4 由基准宿主复用固定视口首帧的布局。
+            if (!damage || update == 2) { table.Arrange(0, 0, w, h); }
+            long arranged = Stopwatch.GetMicroseconds();
+            long afterLayout = GC.GetAllocatedBytesForCurrentThread();
+            // 固定视口，只裁剪表体的一行。预热首帧仍完整绘制，提交继续走整窗路径。
+            bool clipped = strip && i > -5;
+            if (clipped) {
+                int top = app.theme.heightMedium + app.theme.heightSmall * 2 + app.Scale(st.rowH) * 2;
+                app.canvas.PushClip(0, top, w, app.Scale(st.rowH));
+            }
+            try { table.RenderTree(app); }
+            finally { if (clipped) { app.canvas.PopClip(); } }
+            long rendered = Stopwatch.GetMicroseconds();
+            long afterRender = GC.GetAllocatedBytesForCurrentThread();
+#if ZAN_FRAME_TRACE && !ZAN_GUI_CPU_ONLY && !ZAN_GUI_D3D12_ONLY
+            if (gl != null && i >= 0) { GuiFrameTrace.Begin(gl, i * traceStride, null); }
+#endif
+            app.PresentFrame();
+            long end = Stopwatch.GetMicroseconds();
+            long elapsed = end - start;
+            if (i >= 0) {
+                layoutBytes[i] = afterLayout - before;
+                renderBytes[i] = afterRender - afterLayout;
+                layout[i] = arranged - begin;
+                render[i] = rendered - arranged;
+                beforePresent[i] = rendered - start;
+                present[i] = end - rendered;
+            }
+            if (update != 0 && source.updates != 1) { throw new Exception("changed cell missing or duplicated"); }
+            if (damage) {
+                bool expected = update == 4 ? source.left == 0 && source.right == 0 && source.middle
+                    : source.left == 1 && source.reads == 1;
+                if (!expected || !app.Damage.partialFrame || app.Damage.presentH != app.Scale(st.rowH)) {
+                    throw new Exception("unexpected cell damage, update=" + update.ToString() + " reads=" + source.reads.ToString()
+                        + " height=" + app.Damage.presentH.ToString() + " frame=" + i.ToString());
+                }
+            } else if (source.left == 0 || source.right == 0 || !source.middle || DataTable.DispCount(st) != 1000000) {
+                throw new Exception("missing frozen or scrolling cell, frame=" + i.ToString() + " reads=" + source.reads.ToString() + " left=" + source.left.ToString() + " right=" + source.right.ToString() + " rows=" + DataTable.DispCount(st).ToString());
+            }
+            if (rendererMode != 0 && (renderer.visited != source.reads || renderer.owned != renderer.paints
+                || renderer.paints == 0 || (renderer.mixed && renderer.paints == renderer.visited))) {
+                throw new Exception("renderer ownership mismatch");
+            }
+            if (clipped && (source.left != 1 || source.right != 1)) {
+                throw new Exception("single row clip read extra frozen cells, reads=" + source.reads.ToString());
+            }
+            if (i >= 0 && source.reads > maxReads) { maxReads = source.reads; }
+            if (i >= 0) { samples[i] = elapsed; }
+        }
+        string scenario = "columns=" + count.ToString() + " wrap=" + (wrap ? "1" : "0")
+            + " renderer=" + rendererMode.ToString() + " vertical=" + (vertical ? "1" : "0")
+            + " strip=" + (strip ? "1" : "0") + " update=" + update.ToString();
+        // 分位数会原地排序。全部采样结束后先按原顺序输出，保留同一慢帧的各段耗时。
+        if (trace) {
+            for (int i = 0; i < samples.Length; i++) {
+                string stages = "";
+#if ZAN_FRAME_TRACE && !ZAN_GUI_CPU_ONLY && !ZAN_GUI_D3D12_ONLY
+                if (gl != null) {
+                    int at = i * traceStride;
+                    stages = " glTrace=0";
+                    if (gl[at] > 0 && gl[at+1] > 0 && gl[at+2] > 0 && gl[at+3] > 0) {
+                        long outside = present[i] - (gl[at+3] - gl[at]);
+                        if (outside < 0 || gl[at+1] < gl[at] || gl[at+2] < gl[at+1] || gl[at+3] < gl[at+2]) {
+                            throw new Exception("invalid GL present timing, frame=" + i.ToString());
+                        }
+                        stages = " glTrace=1 glBeginUs=" + (gl[at+1] - gl[at]).ToString()
+                            + " blitUs=" + (gl[at+2] - gl[at+1]).ToString()
+                            + " swapUs=" + (gl[at+3] - gl[at+2]).ToString()
+                            + " otherPresentUs=" + outside.ToString();
+                    }
+                }
+#endif
+                Console.WriteLine("frame=" + i.ToString() + " " + scenario
+                    + " beginUs=" + (beforePresent[i] - layout[i] - render[i]).ToString()
+                    + " layoutUs=" + layout[i].ToString() + " renderUs=" + render[i].ToString()
+                    + " presentUs=" + present[i].ToString() + " totalUs=" + samples[i].ToString() + stages);
+            }
+        }
+        Console.WriteLine(scenario + " frames=" + samples.Length.ToString()
+            + " layoutP50us=" + Program.Percentile(layout, 50).ToString() + " layoutP95us=" + Program.Percentile(layout, 95).ToString()
+            + " renderP50us=" + Program.Percentile(render, 50).ToString() + " renderP95us=" + Program.Percentile(render, 95).ToString()
+            + " presentP50us=" + Program.Percentile(present, 50).ToString() + " presentP95us=" + Program.Percentile(present, 95).ToString()
+            + " p50us=" + Program.Percentile(samples, 50).ToString() + " p95us=" + Program.Percentile(samples, 95).ToString()
+            + " beforePresentP50us=" + Program.Percentile(beforePresent, 50).ToString()
+            + " beforePresentP95us=" + Program.Percentile(beforePresent, 95).ToString()
+            + " layoutP50bytes=" + Program.Percentile(layoutBytes, 50).ToString()
+            + " renderP50bytes=" + Program.Percentile(renderBytes, 50).ToString()
+            + " maxUs=" + samples[samples.Length - 1].ToString() + " maxReads=" + maxReads.ToString());
+        app.SetRootControl(null);
+    }
+
+    static void Main() {
+        App app = new App("DataTable wide viewport", 1280, 720);
+        try {
+            if (app.window.GetHandle() == 0) { throw new Exception("native window required"); }
+            // 隐藏窗口不走 Show 的 DPI 同步。客户区大于画布时 Windows 会回退到读回呈现。
+            app.SetMinSize(1, 1);
+            app.SetClientSizeDev(app.canvas.Width(), app.canvas.Height());
+            Console.WriteLine("backend=" + app.RenderBackendName() + " dpi=" + app.dpiScale.ToString()
+                + " size=" + app.canvas.Width().ToString() + "x" + app.canvas.Height().ToString()
+                + " client=" + app.window.ClientWidth().ToString() + "x" + app.window.ClientHeight().ToString());
+            Program.Run(app, 100);
+            Program.Run(app, 1000);
+            Program.Run(app, 10000);
+            Program.Run(app, 10000, true);
+            Program.Run(app, 10000, false, 1);
+            Program.Run(app, 10000, false, 2);
+            Program.Run(app, 10000, false, 0, true);
+            Program.Run(app, 10000, false, 0, false, true);
+            for (int mode = 1; mode <= 4; mode++) { Program.Run(app, 10000, false, 0, false, false, mode); }
+        } finally { app.window.Destroy(); app.canvas.Destroy(); }
+    }
+}

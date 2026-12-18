@@ -1,0 +1,117 @@
+#if ZAN_FRAME_TRACE && !ZAN_GUI_CPU_ONLY && !ZAN_GUI_D3D12_ONLY
+using System;
+using Zan.Gui.Engine.Core;
+using Zan.Gui.Graphics.Gl;
+
+namespace Zan.Gui.Graphics;
+
+// 单窗口诊断构建专用。绘制线程设置一次性记录槽，下一次提交取走。
+public static class GuiFrameTrace {
+#if WINDOWS
+    internal static bool SkipSwap() { return GlGpuDevice.TraceFlushOnly; }
+    public static void FlushOnlyForControl() {
+        string desktop = Environment.GetEnvironmentVariable("ZAN_TRACE_DESKTOP");
+        if (desktop == null || desktop == "") { throw new InvalidOperationException("Private desktop required"); }
+        GlGpuDevice.TraceFlushOnly = true;
+    }
+#endif
+    // 只对照同一线程的周期数，不按标称频率折算运行时间。
+#if WINDOWS
+    [DllImport("kernel32", EntryPoint = "GetCurrentThread")]
+    private static extern nint CurrentThread();
+    [DllImport("kernel32", EntryPoint = "QueryThreadCycleTime")]
+    private static extern int QueryCycles(nint thread, out long cycles);
+#endif
+    internal static long ThreadCycles() {
+#if WINDOWS
+        long cycles;
+        if (QueryCycles(CurrentThread(), out cycles) != 0) { return cycles; }
+#endif
+        return 0L;
+    }
+    public const int Stride = 26;
+    internal static long LayerFirst;
+    internal static long LayerSignal;
+    internal static long LayerWait;
+    internal static long LayerResume;
+    internal static bool DxgiGpu;
+    internal static long SlotFence;
+    internal static bool DxgiStats;
+    internal static long SlotBegin;
+    internal static long SlotEnd;
+    internal static bool LateAcquire;
+    internal static long FenceWaitUs;
+    internal static GuiGlFrameFence ActiveFence;
+    internal static GuiGpuSamples BlitSamples;
+    internal static string Adapter;
+    private static long[] present;
+    private static int offset;
+    private static long[] sequence;
+    private static int cursor;
+
+    // 仅在提交队列空闲时安装或撤销。由实际交换线程顺序取槽，允许中间的录制帧被替换。
+    public static void CapturePresents(long[] times) {
+        sequence = times;
+        cursor = 0;
+        FenceWaitUs = 0L;
+        SlotFence = 0L;
+        SlotBegin = 0L;
+        SlotEnd = 0L;
+    }
+
+    private static void TakeSlot(long[] times, int at) {
+        times[at + 9] = SlotBegin;
+        times[at + 10] = SlotEnd;
+        times[at + 16] = SlotFence;
+        SlotFence = 0L;
+        SlotBegin = 0L;
+        SlotEnd = 0L;
+    }
+
+    internal static long[] Take(out int at) {
+        if (present == null && sequence != null && cursor <= sequence.Length - Stride) {
+            at = cursor;
+            cursor += Stride;
+            TakeSlot(sequence, at);
+            return sequence;
+        }
+        at = offset;
+        long[] times = present;
+        present = null;
+        return times;
+    }
+
+    public static string AdapterName() { return Adapter; }
+
+    public static void Configure(bool fences, bool preflush, bool lateAcquire = false, bool dxgiStats = false, bool dxgiGpu = false) {
+        DxgiStats = dxgiStats;
+        DxgiGpu = dxgiGpu;
+        LateAcquire = lateAcquire;
+        GlGpuDevice.TraceFences = fences;
+        GlGpuDevice.TracePreflush = preflush;
+    }
+
+    public static void Begin(long[] times, int offset, GuiGpuSamples samples, GuiGpuSamples blit = null) {
+        if (offset < 0 || offset > times.Length - Stride) { throw new ArgumentOutOfRangeException("offset"); }
+        GuiFrameTrace.offset = offset;
+        present = times;
+        BlitSamples = blit;
+        FenceWaitUs = 0L;
+        TakeSlot(times, offset);
+        if (LayerSignal != 0L) {
+            times[offset + 20] = LayerSignal < 0L ? -LayerSignal : LayerSignal;
+            times[offset + 21] = LayerWait;
+            times[offset + 22] = LayerResume;
+            times[offset + 23] = LayerSignal < 0L ? 1L : 0L;
+            times[offset + 24] = LayerFirst;
+            LayerSignal = 0L;
+        }
+        if (GlGpuDevice.TraceFences && ActiveFence != null) { times[offset + 7] = ActiveFence.Status(); }
+        if (samples != null) { GuiRuntime.TimeGpuFrame(samples, true); }
+    }
+
+    public static void End(GuiGpuSamples samples) {
+        GuiRuntime.TimeGpuFrame(samples, false);
+    }
+}
+#endif

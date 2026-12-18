@@ -1,0 +1,306 @@
+using System;
+using Zan.Data;
+using System.Threading;
+
+class FakeConnection : IDbConnection {
+    int id;
+    bool alive;
+
+    FakeConnection(int id) {
+        this.id = id;
+        this.alive = true;
+    }
+
+    int Id() { return this.id; }
+
+    DbResult Query(string sql) {
+        DbResult r = new DbResult();
+        r.SetColumnCount(1);
+        r.AddColumnName("id");
+        List<string> row = new List<string>();
+        row.Add(Convert.ToString(this.id));
+        r.AddRow(row);
+        return r;
+    }
+
+    DbResult Query(string sql, DbParams prms) { return this.Query(sql); }
+    int Execute(string sql) {
+        if (sql == "KILL") {
+            this.alive = false;
+            return 0;
+        }
+        return 1;
+    }
+
+    int Execute(string sql, DbParams prms) { return this.Execute(sql); }
+    string ExecuteScalar(string sql) { return Convert.ToString(this.id); }
+    string ExecuteScalar(string sql, DbParams prms) { return this.ExecuteScalar(sql); }
+    async DbResult QueryAsync(string sql) { return this.Query(sql); }
+    async DbResult QueryAsync(string sql, DbParams prms) { return this.Query(sql, prms); }
+    async int ExecuteAsync(string sql) { return this.Execute(sql); }
+    async int ExecuteAsync(string sql, DbParams prms) { return this.Execute(sql, prms); }
+    async string ExecuteScalarAsync(string sql) { return this.ExecuteScalar(sql); }
+    async string ExecuteScalarAsync(string sql, DbParams prms) { return this.ExecuteScalar(sql, prms); }
+    void BeginTransaction() { }
+    void Commit() { }
+    void Rollback() { }
+    async bool BeginTransactionAsync() { return true; }
+    async bool CommitAsync() { return true; }
+    async bool RollbackAsync() { return true; }
+    bool IsConnected() { return this.alive; }
+    void Close() { this.alive = false; }
+    void Dispose() { this.Close(); }
+    int GetProvider() { return DbProvider.SQLite; }
+}
+
+class FakeConnector : IDbConnector {
+    int opened;
+    bool failing;
+
+    FakeConnector(bool failing) {
+        this.opened = 0;
+        this.failing = failing;
+    }
+
+    static FakeConnector Create() { return new FakeConnector(false); }
+    static FakeConnector Failing() { return new FakeConnector(true); }
+
+    void Heal() { this.failing = false; }
+
+    int Opened() { return this.opened; }
+
+    async IDbConnection ConnectAsync() {
+        await Task.Delay(1);
+        this.opened = this.opened + 1;
+        FakeConnection c = new FakeConnection(this.opened);
+        if (this.failing) {
+            c.Close();
+        }
+        return c;
+    }
+
+    int GetProvider() { return DbProvider.SQLite; }
+}
+
+class Check {
+    static int passed = 0;
+    static int failed = 0;
+
+    static void Eq(int got, int want, string what) {
+        if (got == want) {
+            Check.passed = Check.passed + 1;
+        } else {
+            Check.failed = Check.failed + 1;
+            Console.WriteLine("FAIL " + what + ": got " + Convert.ToString(got)
+                + ", want " + Convert.ToString(want));
+        }
+    }
+
+    static void EqStr(string got, string want, string what) {
+        if (got == want) {
+            Check.passed = Check.passed + 1;
+        } else {
+            Check.failed = Check.failed + 1;
+            Console.WriteLine("FAIL " + what + ": got " + got + ", want " + want);
+        }
+    }
+
+    static void True(bool cond, string what) {
+        if (cond) {
+            Check.passed = Check.passed + 1;
+        } else {
+            Check.failed = Check.failed + 1;
+            Console.WriteLine("FAIL " + what);
+        }
+    }
+}
+
+class Program {
+    // Waiters woken together (CloseWakesWaiters) resume on different scheduler
+    // threads: unsynchronized List.Add raced and crashed ~15% of runs.
+    static async void Borrow(DbPool pool, List<string> log) {
+        IDbConnection c = await pool.AcquireAsync();
+        if (c == null) {
+            lock (log) { log.Add("closed"); }
+            return;
+        }
+        string got = c.ExecuteScalar("SELECT 1");
+        lock (log) { log.Add(got); }
+        pool.Release(c);
+    }
+
+    static async void Basics() {
+        FakeConnector f = FakeConnector.Create();
+        DbPool pool = new DbPool(f, 2);
+        Check.Eq(pool.MaxSize(), 2, "max size");
+        Check.Eq(pool.GetProvider(), DbProvider.SQLite, "provider passthrough");
+
+        IDbConnection a = await pool.AcquireAsync();
+        Check.Eq(f.Opened(), 1, "opened one connection");
+        Check.Eq(pool.LiveCount(), 1, "live after first acquire");
+        Check.Eq(pool.IdleCount(), 0, "nothing idle while checked out");
+
+        DbResult r = a.Query("SELECT id");
+        Check.Eq(r.RowCount(), 1, "query through the interface");
+
+        pool.Release(a);
+        Check.Eq(pool.IdleCount(), 1, "released connection is pooled");
+        Check.Eq(pool.LiveCount(), 1, "release keeps the connection live");
+
+        IDbConnection b = await pool.AcquireAsync();
+        Check.Eq(f.Opened(), 1, "idle connection reused, none opened");
+        Check.EqStr(b.ExecuteScalar("x"), "1", "same connection handed back");
+        pool.Release(b);
+
+        pool.Close();
+        Check.True(pool.IsClosed(), "closed flag");
+        Check.Eq(pool.IdleCount(), 0, "close drains the free list");
+        Check.Eq(pool.LiveCount(), 0, "close drops the live count");
+        IDbConnection dead = await pool.AcquireAsync();
+        Check.True(dead == null, "acquire on a closed pool yields null");
+    }
+
+    static async void CapAndWait() {
+        FakeConnector f = FakeConnector.Create();
+        DbPool pool = new DbPool(f, 2);
+
+        IDbConnection a = await pool.AcquireAsync();
+        IDbConnection b = await pool.AcquireAsync();
+        Check.Eq(pool.LiveCount(), 2, "grew to the cap");
+
+        List<string> log = new List<string>();
+        Task.Spawn(Program.Borrow(pool, log));
+        await Task.Delay(20);
+        Check.Eq(log.Count, 0, "waiter parked while saturated");
+        Check.Eq(pool.WaitingCount(), 1, "one coroutine waiting");
+        Check.Eq(f.Opened(), 2, "cap respected, no third connection opened");
+
+        pool.Release(a);
+        await Task.Delay(20);
+        Check.Eq(log.Count, 1, "waiter resumed on release");
+        Check.EqStr(log[0], "1", "waiter got the released connection");
+        Check.Eq(f.Opened(), 2, "still only two connections ever opened");
+        Check.Eq(pool.WaitingCount(), 0, "no waiters left");
+
+        pool.Release(b);
+        pool.Close();
+    }
+
+    static async void Eviction() {
+        FakeConnector f = FakeConnector.Create();
+        DbPool pool = new DbPool(f, 2);
+
+        IDbConnection a = await pool.AcquireAsync();
+        a.Close();
+        pool.Release(a);
+        Check.Eq(pool.IdleCount(), 0, "broken connection not pooled");
+        Check.Eq(pool.LiveCount(), 0, "broken connection freed its slot");
+
+        IDbConnection b = await pool.AcquireAsync();
+        Check.Eq(f.Opened(), 2, "reopened after eviction");
+        Check.Eq(pool.LiveCount(), 1, "live count back to one");
+
+        pool.Release(b);
+        b.Execute("KILL");
+        IDbConnection c = await pool.AcquireAsync();
+        Check.Eq(f.Opened(), 3, "dead idle connection replaced");
+        Check.True(c.IsConnected(), "acquired connection is healthy");
+        Check.Eq(pool.LiveCount(), 1, "dead idle connection did not leak a slot");
+        pool.Release(c);
+        pool.Close();
+    }
+
+    static async void IdleOnly() {
+        FakeConnector f = FakeConnector.Create();
+        DbPool pool = new DbPool(f, 1);
+        Check.True(pool.TryAcquire() == null && f.Opened() == 0, "try acquire never opens a connection");
+        IDbConnection c = await pool.AcquireAsync();
+        Check.True(pool.TryAcquire() == null && pool.WaitingCount() == 0, "try acquire never waits");
+        pool.Release(c);
+        IDbConnection reused = pool.TryAcquire();
+        Check.True(reused == c, "try acquire takes the idle connection");
+        pool.Release(reused);
+        c.Execute("KILL");
+        Check.True(pool.TryAcquire() == null && pool.LiveCount() == 0 && f.Opened() == 1,
+            "try acquire drops dead idle without opening a replacement");
+        pool.Close();
+        Check.True(pool.TryAcquire() == null, "try acquire on closed pool returns null");
+    }
+
+    static async void FailedOpen() {
+        DbPool pool = new DbPool(FakeConnector.Failing(), 1);
+        IDbConnection a = await pool.AcquireAsync();
+        Check.True(a == null, "failed open returns null");
+        Check.Eq(pool.LiveCount(), 0, "failed open released its slot");
+
+        IDbConnection b = await pool.AcquireAsync();
+        Check.True(b == null, "second attempt also reports failure");
+        Check.Eq(pool.LiveCount(), 0, "still no live connections");
+        pool.Close();
+    }
+
+    static async void FailedOpenBackoff() {
+        FakeConnector f = FakeConnector.Failing();
+        DbPool pool = new DbPool(f, 4);
+
+        IDbConnection a = await pool.AcquireAsync();
+        Check.True(a == null, "backoff: first open fails");
+        Check.Eq(f.Opened(), 1, "backoff: the first acquire did try to connect");
+
+        for (int i = 0; i < 20; i = i + 1) {
+            IDbConnection c = await pool.AcquireAsync();
+            Check.True(c == null, "backoff: acquire keeps failing while down");
+        }
+        Check.Eq(f.Opened(), 1, "backoff: no reconnect storm behind the failure");
+
+        f.Heal();
+        IDbConnection ok = null;
+        for (int i = 0; i < 200; i = i + 1) {
+            ok = await pool.AcquireAsync();
+            if (ok != null) {
+                break;
+            }
+        }
+        Check.True(ok != null, "backoff: pool recovers once the backend is back");
+        pool.Release(ok);
+        pool.Close();
+    }
+
+    static async void CloseWakesWaiters() {
+        FakeConnector f = FakeConnector.Create();
+        DbPool pool = new DbPool(f, 1);
+        IDbConnection a = await pool.AcquireAsync();
+
+        List<string> log = new List<string>();
+        Task.Spawn(Program.Borrow(pool, log));
+        Task.Spawn(Program.Borrow(pool, log));
+        await Task.Delay(20);
+        Check.Eq(pool.WaitingCount(), 2, "two coroutines parked");
+
+        pool.Close();
+        await Task.Delay(20);
+        Check.Eq(log.Count, 2, "both waiters woke up");
+        Check.EqStr(log[0], "closed", "first waiter saw the closed pool");
+        Check.EqStr(log[1], "closed", "second waiter saw the closed pool");
+
+        pool.Release(a);
+        Check.True(!a.IsConnected(), "checked-out connection closed on release");
+        Check.Eq(pool.LiveCount(), 0, "no live connections after close");
+    }
+
+    static async void RunAll() {
+        await Program.Basics();
+        await Program.CapAndWait();
+        await Program.Eviction();
+        await Program.IdleOnly();
+        await Program.FailedOpen();
+        await Program.FailedOpenBackoff();
+        await Program.CloseWakesWaiters();
+    }
+
+    static void Main() {
+        await Program.RunAll();
+        Console.WriteLine("pass: " + Convert.ToString(Check.passed));
+        Console.WriteLine("fail: " + Convert.ToString(Check.failed));
+    }
+}

@@ -1,0 +1,479 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Sema;
+
+// A factory body is shared, but its arguments and implicit this belong to
+// the caller. Keep that environment even across nested returns and getters.
+internal class ReceiverBinding {
+    public int Call;
+    public int Receiver;
+    public ReceiverBinding Parent;
+
+    public ReceiverBinding(int call, int receiver, ReceiverBinding parent) {
+        this.Call = call;
+        this.Receiver = receiver;
+        this.Parent = parent;
+    }
+}
+
+// A source is a class, an unchanged parameter, or a method-specific field
+// slot. Local copies preserve these identities without rewriting the AST.
+internal class ReceiverDispatch {
+    private AstArena arena;
+    private SemaResult sema;
+    private Dictionary<int, int> writes = new Dictionary<int, int>();
+    private Dictionary<int, int> sources = new Dictionary<int, int>();
+    private Dictionary<int, int> mutableScope = new Dictionary<int, int>();
+    private Dictionary<int, int> fixedFields = new Dictionary<int, int>();
+    private Dictionary<int, List<int>> injected = new Dictionary<int, List<int>>();
+    private HashSet<int> stableFields = new HashSet<int>();
+    // Constructor -> field -> argument index, or a negative concrete class ID.
+    private Dictionary<int, Dictionary<int, int>> constructors = new Dictionary<int, Dictionary<int, int>>();
+    private Dictionary<int, Dictionary<int, int>> instances = new Dictionary<int, Dictionary<int, int>>();
+    private Dictionary<int, Dictionary<int, int>> fieldSlots = new Dictionary<int, Dictionary<int, int>>();
+    private Dictionary<int, Dictionary<int, int>> indexSlots = new Dictionary<int, Dictionary<int, int>>();
+    // TypeChecker creates the implicit setter value outside the index parameter list.
+    private Dictionary<int, int> setterValues = new Dictionary<int, int>();
+    private Dictionary<int, int> returns = new Dictionary<int, int>();
+    private Dictionary<int, int> arguments = new Dictionary<int, int>();
+    private Dictionary<int, int> initializers = new Dictionary<int, int>();
+    private const int ExpansionLimit = 96;
+    private int remaining;
+    public int CurrentMethod;
+    public int Scope = -1;
+
+    public ReceiverDispatch(AstArena arena, SemaResult sema) {
+        this.arena = arena;
+        this.sema = sema;
+    }
+
+    public void ResetBindings() {
+        this.sources.Clear();
+        this.mutableScope.Clear();
+        this.instances.Clear();
+        this.fieldSlots.Clear();
+        this.indexSlots.Clear();
+        this.CurrentMethod = 0;
+        this.Scope = -1;
+    }
+
+    // Count all writes before visiting a method. A later write inside a loop
+    // or closure can affect even a lexically earlier read.
+    public void RecordWrite(int id) {
+        if (id < 0) { return; }
+        AstNode n = this.arena.GetNode(id);
+        if (n.Kind == AstKind.NodeList) {
+            for (int i = 0; i < n.ListLen; i = i + 1) { this.RecordWrite(this.arena.GetChild(id, i)); }
+            return;
+        }
+        if (n.Kind != AstKind.Ident && n.Kind != AstKind.MemberAccess) { return; }
+        int local = this.sema.GetNodeSymbol(id);
+        if (local <= 0) { return; }
+        SymbolKind kind = this.sema.Symbols.GetSymbol(local).Kind;
+        if (kind != SymbolKind.Local && kind != SymbolKind.Param && kind != SymbolKind.Field) { return; }
+        int count = 0;
+        this.writes.TryGetValue(local, out count);
+        this.writes[local] = count + 1;
+    }
+
+    private bool CanDispatch(int typeId) {
+        SemaType type = this.sema.Types.GetType(typeId);
+        return type.SymId > 0 && (type.Kind == TypeKind.Interface || (type.Kind == TypeKind.Class &&
+            (this.sema.Symbols.GetSymbol(type.SymId).ExtraFlags & SymExtraFlags.HasVptr()) != 0));
+    }
+
+    // Count only direct assignments to this.field. A branch, ref escape,
+    // second assignment in the same constructor, or later setter invalidates
+    // the field because the recognized count will differ from all writes.
+    private void CollectConstructor(Symbol ctor, Dictionary<int, int> recognized) {
+        int block = this.arena.GetNode(ctor.AstNodeId).B;
+        if (block < 0 || this.arena.GetNode(block).Kind != AstKind.Block) { return; }
+        int length = this.arena.GetNode(block).ListLen;
+        Dictionary<int, int> values = null;
+        for (int i = 0; i < length; i = i + 1) {
+            AstNode stmt = this.arena.GetNode(this.arena.GetChild(block, i));
+            if (stmt.Kind == AstKind.LabelStmt || stmt.Kind == AstKind.ReturnStmt || stmt.Kind == AstKind.GotoStmt) { break; }
+            if (stmt.Kind != AstKind.ExprStmt || stmt.A < 0) { continue; }
+            AstNode write = this.arena.GetNode(stmt.A);
+            if (write.Kind != AstKind.Assign || write.Op != TokenKind.Eq || write.A < 0 || write.B < 0) { continue; }
+            AstNode lhs = this.arena.GetNode(write.A);
+            if (lhs.Kind != AstKind.Ident && (lhs.Kind != AstKind.MemberAccess || lhs.A < 0 ||
+                this.arena.GetNode(lhs.A).Kind != AstKind.ThisExpr)) { continue; }
+            int field = this.sema.GetNodeSymbol(write.A);
+            Symbol fs = this.sema.Symbols.GetSymbol(field);
+            if (fs.Kind != SymbolKind.Field || fs.ParentSymId != ctor.ParentSymId || fs.IsStatic() ||
+                !this.CanDispatch(fs.TypeId) || (values != null && values.ContainsKey(field))) { continue; }
+            int source = 0;
+            AstKind rhs = this.arena.GetNode(write.B).Kind;
+            if (rhs == AstKind.NewObj) { source = -this.Receiver(write.B); }
+            else if (rhs == AstKind.Ident) {
+                int param = this.sema.GetNodeSymbol(write.B);
+                if (this.writes.ContainsKey(param)) { continue; }
+                for (int j = 0; j < ctor.ParamLen; j = j + 1) {
+                    if (this.sema.Symbols.GetParam(ctor.Id, j) != param) { continue; }
+                    if ((this.sema.Symbols.GetSymbol(param).Flags & (AstFlags.Ref() | AstFlags.Out() | AstFlags.Params())) == 0) {
+                        source = j + 1;
+                    }
+                    break;
+                }
+            }
+            if (source == 0) { continue; }
+            if (values == null) { values = new Dictionary<int, int>(); }
+            values[field] = source;
+            int count = 0;
+            recognized.TryGetValue(field, out count);
+            recognized[field] = count + 1;
+        }
+        if (values != null) { this.constructors[ctor.Id] = values; }
+    }
+
+    // Record expressions, never the resolved value of a particular call.
+    // Only straight-line local declarations may precede the single return.
+    private void CollectReturn(Symbol member) {
+        int dynamicFlags = AstFlags.Virtual() | AstFlags.Override() | AstFlags.Abstract() | AstFlags.Async();
+        if ((member.Flags & dynamicFlags) != 0 || member.TypeParamLen != 0 || member.ParentSymId <= 0) { return; }
+        Symbol owner = this.sema.Symbols.GetSymbol(member.ParentSymId);
+        if (owner.Kind == SymbolKind.Interface || owner.TypeParamLen != 0) { return; }
+        int body = this.arena.GetNode(member.AstNodeId).B;
+        if (body < 0) { return; }
+        int type = member.TypeId;
+        if (member.Kind == SymbolKind.Property) {
+            body = this.arena.GetNode(body).B;
+            if (body < 0) { return; }
+        } else { type = this.sema.Types.GetType(type).ElemTypeId; }
+        TypeKind kind = this.sema.Types.GetType(type).Kind;
+        if (kind != TypeKind.Class && kind != TypeKind.Interface) { return; }
+        AstNode block = this.arena.GetNode(body);
+        if (block.Kind == AstKind.Block) {
+            if (block.ListLen == 0) { return; }
+            AstNode last = this.arena.GetNode(this.arena.GetChild(body, block.ListLen - 1));
+            if (last.Kind != AstKind.ReturnStmt || last.A < 0) { return; }
+            for (int i = 0; i + 1 < block.ListLen; i = i + 1) {
+                int id = this.arena.GetChild(body, i);
+                AstNode stmt = this.arena.GetNode(id);
+                if (stmt.Kind != AstKind.VarDecl || stmt.B < 0) { return; }
+                int local = this.sema.GetNodeSymbol(id);
+                if (local > 0 && !this.writes.ContainsKey(local)) { this.initializers[local] = stmt.B; }
+            }
+            body = last.A;
+        }
+        for (int i = 0; i < member.ParamLen; i = i + 1) {
+            int param = this.sema.Symbols.GetParam(member.Id, i);
+            int flags = this.sema.Symbols.GetSymbol(param).Flags;
+            if ((flags & AstFlags.ThisParam()) != 0) { return; }
+            if ((flags & (AstFlags.Ref() | AstFlags.Out() | AstFlags.Params())) == 0 && !this.writes.ContainsKey(param)) {
+                this.arguments[param] = i;
+            }
+        }
+        this.returns[member.Id] = body;
+    }
+
+    public void CollectFields(bool[] user) {
+        Dictionary<int, int> recognized = new Dictionary<int, int>();
+        for (int i = 1; i < user.Length; i = i + 1) {
+            if (!user[i]) { continue; }
+            Symbol member = this.sema.Symbols.GetSymbol(i);
+            if (member.Kind == SymbolKind.Method || member.Kind == SymbolKind.Property) { this.CollectReturn(member); }
+            if (member.Kind == SymbolKind.Ctor) { this.CollectConstructor(member, recognized); }
+            if (member.Kind != SymbolKind.Field || this.writes.ContainsKey(i) || !this.CanDispatch(member.TypeId) ||
+                (member.Flags & (AstFlags.Private() | AstFlags.Readonly())) == 0) { continue; }
+            int init = this.arena.GetNode(member.AstNodeId).B;
+            if (init < 0 || this.arena.GetNode(init).Kind != AstKind.NewObj) { continue; }
+            int cls = this.Receiver(init);
+            if (cls > 0) { this.fixedFields[i] = cls; }
+        }
+        foreach (int field in recognized.Keys) {
+            int count = 0;
+            if (!user[field] || !this.writes.TryGetValue(field, out count) || count != recognized[field]) { continue; }
+            Symbol fs = this.sema.Symbols.GetSymbol(field);
+            if ((fs.Flags & (AstFlags.Private() | AstFlags.Readonly())) == 0 || this.arena.GetNode(fs.AstNodeId).B >= 0) { continue; }
+            List<int> fields = null;
+            if (!this.injected.TryGetValue(fs.ParentSymId, out fields)) {
+                fields = new List<int>();
+                this.injected[fs.ParentSymId] = fields;
+            }
+            fields.Add(field);
+            this.stableFields.Add(field);
+        }
+    }
+
+    public List<int> InjectedFields(Symbol target) {
+        if (this.injected.Count == 0 || this.writes.ContainsKey(target.Id)) { return null; }
+        int owner = target.ParentSymId;
+        if (target.Kind == SymbolKind.Param) {
+            SemaType type = this.sema.Types.GetType(target.TypeId);
+            if (type.Kind != TypeKind.Class) { return null; }
+            owner = type.SymId;
+        }
+        List<int> fields = null;
+        this.injected.TryGetValue(owner, out fields);
+        return fields;
+    }
+
+    public void RegisterFields(Symbol target, Dictionary<int, int> slots, int node) {
+        this.fieldSlots[node] = slots;
+        if (target.Kind == SymbolKind.Param) { this.instances[target.Id] = slots; }
+    }
+
+    public Dictionary<int, int> Fields(int target) {
+        Dictionary<int, int> slots = null;
+        this.fieldSlots.TryGetValue(target, out slots);
+        return slots;
+    }
+
+    // -1 denotes implicit this. -2 means unknown and must not inherit the
+    // current method's fields. Share one budget across all constructor args
+    // so recursive factories cannot cause unbounded or exponential work.
+    private int Expand(int id, ref ReceiverBinding frame) {
+        while (this.remaining > 0) {
+            if (id == -1 || (id >= 0 && this.arena.GetNode(id).Kind == AstKind.ThisExpr)) {
+                if (frame == null) { return -1; }
+                this.remaining--;
+                id = frame.Receiver;
+                frame = frame.Parent;
+                continue;
+            }
+            if (id < 0) { return -2; }
+            AstNode n = this.arena.GetNode(id);
+            bool call = n.Kind == AstKind.Call;
+            bool index = n.Kind == AstKind.IndexAccess;
+            if (!call && !index && n.Kind != AstKind.MemberAccess && n.Kind != AstKind.Ident) { return id; }
+            int symbol = this.sema.GetNodeSymbol(id);
+            if (call && symbol <= 0) { symbol = this.sema.GetNodeSymbol(n.A); }
+            int expr = 0;
+            if (this.returns.TryGetValue(symbol, out expr)) {
+                Symbol target = this.sema.Symbols.GetSymbol(symbol);
+                if (!index && call != (target.Kind == SymbolKind.Method)) { return -2; }
+                AstNode access = call ? this.arena.GetNode(n.A) : n;
+                int receiver = index || access.Kind == AstKind.MemberAccess ? access.A : -1;
+                this.remaining--;
+                frame = new ReceiverBinding(id, target.IsStatic() ? -2 : receiver, frame);
+                id = expr;
+                continue;
+            }
+            if (frame == null || n.Kind != AstKind.Ident) { return id; }
+            this.remaining--;
+            if (this.initializers.TryGetValue(symbol, out expr)) { id = expr; continue; }
+            if (!this.arguments.TryGetValue(symbol, out expr)) { return id; }
+            AstNode invocation = this.arena.GetNode(frame.Call);
+            // Static index operators receive the indexed object as argument
+            // zero. A this[] getter has only the explicit indices as formals.
+            if (invocation.Kind == AstKind.IndexAccess && frame.Receiver == -2) { expr--; }
+            if (expr >= invocation.ListLen) { return -2; }
+            id = expr < 0 ? invocation.A : this.arena.GetChild(frame.Call, expr);
+            frame = frame.Parent;
+        }
+        return -2;
+    }
+
+    // Snapshot constructor arguments at allocation time. Aliases share the
+    // snapshot but replacing a local must never rewrite an earlier instance.
+    public Dictionary<int, int> Instance(int id) {
+        this.remaining = ExpansionLimit;
+        return this.ReadInstance(id, null);
+    }
+
+    private Dictionary<int, int> ReadInstance(int id, ReceiverBinding frame) {
+        id = this.Expand(id, ref frame);
+        if (id == -1) { return this.Fields(this.CurrentMethod); }
+        if (id < 0) { return null; }
+        AstNode n = this.arena.GetNode(id);
+        int symbol = this.sema.GetNodeSymbol(id);
+        Dictionary<int, int> values = null;
+        if (n.Kind == AstKind.Ident && frame == null) {
+            int scope = 0;
+            if (this.mutableScope.TryGetValue(symbol, out scope) && scope != this.Scope) { return null; }
+            this.instances.TryGetValue(symbol, out values);
+            return values;
+        }
+        Dictionary<int, int> args = null;
+        if (n.Kind != AstKind.NewObj || !this.constructors.TryGetValue(symbol, out args)) { return null; }
+        values = new Dictionary<int, int>();
+        foreach (int field in args.Keys) {
+            if (!this.stableFields.Contains(field)) { continue; }
+            int arg = args[field];
+            if (arg < 0) { values[field] = -arg; }
+            else if (arg <= n.ListLen) { values[field] = this.ReadSource(this.arena.GetChild(id, arg - 1), frame); }
+        }
+        return values;
+    }
+
+    private int Assignment(AstNode stmt) {
+        if (stmt.Kind != AstKind.ExprStmt || stmt.A < 0) { return 0; }
+        AstNode n = this.arena.GetNode(stmt.A);
+        if (n.Kind != AstKind.Assign || n.Op != TokenKind.Eq || n.A < 0 ||
+            this.arena.GetNode(n.A).Kind != AstKind.Ident) { return 0; }
+        return this.sema.GetNodeSymbol(n.A);
+    }
+
+    // Only accept a mutable binding if every write is an ordinary assignment
+    // in its declaring block. ref/out, deconstruction and nested writes fail
+    // the count check. A label can also bypass an assignment.
+    public void EnterBlock(int block, int length) {
+        if (this.writes.Count == 0) { return; }
+        Dictionary<int, int> remaining = null;
+        for (int i = 0; i < length; i = i + 1) {
+            int id = this.arena.GetChild(block, i);
+            AstNode stmt = this.arena.GetNode(id);
+            if (stmt.Kind == AstKind.LabelStmt) { return; }
+            int count = 0;
+            if (stmt.Kind == AstKind.VarDecl) {
+                int local = this.sema.GetNodeSymbol(id);
+                if (!this.writes.TryGetValue(local, out count)) { continue; }
+                TypeKind k = this.sema.Types.GetType(this.sema.Symbols.GetSymbol(local).TypeId).Kind;
+                if (k != TypeKind.Interface && k != TypeKind.Class) { continue; }
+                if (remaining == null) { remaining = new Dictionary<int, int>(); }
+                remaining[local] = count;
+            } else if (remaining != null) {
+                int target = this.Assignment(stmt);
+                if (remaining.TryGetValue(target, out count)) { remaining[target] = count - 1; }
+            }
+        }
+        if (remaining == null) { return; }
+        foreach (int local in remaining.Keys) {
+            if (remaining[local] == 0) { this.mutableScope[local] = this.Scope; }
+        }
+    }
+
+    public void RecordSetterValue(Symbol param) {
+        Symbol parent = this.sema.Symbols.GetSymbol(param.ParentSymId);
+        if (parent.Kind == SymbolKind.Property && param.SlotIndex == parent.ParamLen && this.CanDispatch(param.TypeId)) {
+            this.setterValues[parent.Id] = param.Id;
+        }
+    }
+
+    public int SetterValue(int property) {
+        int value = 0;
+        return this.setterValues.TryGetValue(property, out value) ? value : 0;
+    }
+
+    public int IndexSlot(int accessor, int param) {
+        Dictionary<int, int> slots = null;
+        int slot = 0;
+        return this.indexSlots.TryGetValue(accessor, out slots) && slots.TryGetValue(param, out slot) ? slot : 0;
+    }
+
+    public bool CanRegisterParameter(Symbol param) {
+        return !this.writes.ContainsKey(param.Id) && this.CanDispatch(param.TypeId);
+    }
+
+    public void RegisterParameter(Symbol param, int accessor = 0, int slot = 0) {
+        if (accessor == 0) { this.sources[param.Id] = param.Id; }
+        else {
+            Dictionary<int, int> slots = null;
+            if (!this.indexSlots.TryGetValue(accessor, out slots)) {
+                slots = new Dictionary<int, int>();
+                this.indexSlots[accessor] = slots;
+            }
+            slots[param.Id] = slot;
+        }
+    }
+
+    public int Receiver(int id) {
+        this.remaining = ExpansionLimit;
+        return this.ReadSource(id, null);
+    }
+
+    private int ReadSource(int id, ReceiverBinding frame) {
+        id = this.Expand(id, ref frame);
+        if (id < 0) { return 0; }
+        AstNode n = this.arena.GetNode(id);
+        if (n.Kind == AstKind.NewObj) {
+            SemaType type = this.sema.Types.GetType(this.sema.GetNodeType(id));
+            return type.Kind == TypeKind.Class ? type.SymId : 0;
+        }
+        if (n.Kind != AstKind.Ident && n.Kind != AstKind.MemberAccess) { return 0; }
+        int local = this.sema.GetNodeSymbol(id);
+        int source = 0;
+        if (this.fixedFields.TryGetValue(local, out source)) { return source; }
+        if (this.stableFields.Contains(local)) {
+            Dictionary<int, int> values = this.ReadInstance(n.Kind == AstKind.Ident ? -1 : n.A, frame);
+            return values != null && values.TryGetValue(local, out source) ? source : 0;
+        }
+        if (n.Kind != AstKind.Ident || frame != null) { return 0; }
+        int scope = 0;
+        if (this.mutableScope.TryGetValue(local, out scope) && scope != this.Scope) { return 0; }
+        if (this.sources.TryGetValue(local, out source)) { return source; }
+        return this.indexSlots.Count > 0 ? this.IndexSlot(this.CurrentMethod, local) : 0;
+    }
+
+    // After visiting the RHS, copy its current type. Saved aliases and bound
+    // method groups must retain the object selected at their own definition.
+    public void AfterStatement(int id) {
+        AstNode stmt = this.arena.GetNode(id);
+        if (stmt.Kind == AstKind.VarDecl && stmt.B >= 0) {
+            int local = this.sema.GetNodeSymbol(id);
+            if (local <= 0 || (this.writes.ContainsKey(local) && !this.mutableScope.ContainsKey(local))) { return; }
+            int source = this.Receiver(stmt.B);
+            if (source > 0) { this.sources[local] = source; }
+            if (this.injected.Count > 0) {
+                Dictionary<int, int> instance = this.Instance(stmt.B);
+                if (instance != null) { this.instances[local] = instance; }
+            }
+        } else if (this.mutableScope.Count > 0) {
+            int target = this.Assignment(stmt);
+            if (target > 0 && this.mutableScope.ContainsKey(target)) {
+                int rhs = this.arena.GetNode(stmt.A).B;
+                if (this.injected.Count > 0) {
+                    Dictionary<int, int> instance = this.Instance(rhs);
+                    if (instance != null) { this.instances[target] = instance; }
+                    else { this.instances.Remove(target); }
+                }
+                this.sources[target] = this.Receiver(rhs);
+            }
+        }
+    }
+
+    // Match the interface table's exact signature, or the slot assigned by
+    // Binder for a virtual call. Never select a same-arity fallback by name.
+    public int Resolve(int member, int dest, out bool certain, out int parameter) {
+        certain = true;
+        parameter = 0;
+        if (dest <= 0 || member < 0) { return dest; }
+        Symbol method = this.sema.Symbols.GetSymbol(dest);
+        if (method.Kind != SymbolKind.Method || method.IsStatic() || method.ParentSymId <= 0) { return dest; }
+        Symbol owner = this.sema.Symbols.GetSymbol(method.ParentSymId);
+        bool iface = owner.Kind == SymbolKind.Interface;
+        int poly = AstFlags.Virtual() | AstFlags.Abstract() | AstFlags.Override();
+        if (!iface && (method.Flags & poly) == 0) { return dest; }
+        AstNode access = this.arena.GetNode(member);
+        int recv = access.Kind == AstKind.MemberAccess ? access.A : -1;
+        if (!iface && (owner.Flags & AstFlags.Sealed()) != 0) { return dest; }
+        if (recv >= 0 && this.arena.GetNode(recv).Kind == AstKind.BaseExpr) { return dest; }
+        certain = false;
+        int cls = this.Receiver(recv);
+        if (cls <= 0 || method.TypeParamLen != 0 || owner.TypeParamLen != 0) { return dest; }
+        if (cls >= this.sema.Symbols.SymbolCount() || this.sema.Symbols.GetSymbol(cls).Kind == SymbolKind.Param) {
+            parameter = cls;
+            return dest;
+        }
+        int impl = this.Implementation(dest, cls);
+        certain = impl > 0;
+        return certain ? impl : dest;
+    }
+
+    public int Implementation(int dest, int cls) {
+        Symbol method = this.sema.Symbols.GetSymbol(dest);
+        Symbol owner = this.sema.Symbols.GetSymbol(method.ParentSymId);
+        bool iface = owner.Kind == SymbolKind.Interface;
+        int poly = AstFlags.Virtual() | AstFlags.Abstract() | AstFlags.Override();
+        if (iface) {
+            if (!this.sema.Symbols.ImplementsInterface(cls, owner.Id, this.sema.Types)) { return 0; }
+        } else if (method.SlotIndex < 0 || !this.sema.Symbols.IsSubclassOf(cls, owner.Id)) { return 0; }
+        for (int depth = 0; cls > 0 && depth < 64; depth = depth + 1) {
+            int count = this.sema.Symbols.GetMemberCount(cls);
+            for (int i = 0; i < count; i = i + 1) {
+                int mid = this.sema.Symbols.GetMember(cls, i);
+                Symbol impl = this.sema.Symbols.GetSymbol(mid);
+                if (impl.Kind != SymbolKind.Method || impl.IsStatic() || impl.NameId != method.NameId ||
+                    impl.TypeId != method.TypeId || impl.TypeParamLen != 0) { continue; }
+                if (!iface && ((impl.Flags & poly) == 0 || impl.SlotIndex != method.SlotIndex)) { continue; }
+                return mid;
+            }
+            cls = this.sema.Symbols.GetSymbol(cls).BaseSymId;
+        }
+        return 0;
+    }
+}

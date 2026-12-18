@@ -1,0 +1,885 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.Diagnostics;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Widget.Layer;
+
+// 浮层开合动效回归：用 base.css 的真实开合规则（仅覆盖颜色便于取样），
+// 离屏 App 冻结时钟逐帧采样，断言入场/离场中间帧与减弱动效时的终态。
+class OverlayMotionTest {
+    static void Check(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            throw new Exception("OverlayMotionTest: " + msg);
+        }
+        Console.WriteLine(msg);
+    }
+    static int Red(App app, int x, int y) { return (app.canvas.GetPixel(x, y) >> 16) & 255; }
+    static int Green(App app, int x, int y) { return (app.canvas.GetPixel(x, y) >> 8) & 255; }
+    static int Blue(App app, int x, int y) { return app.canvas.GetPixel(x, y) & 255; }
+
+    static StyleSheet Sheet(string extra) {
+        return Css.Parse(File.ReadAllText("packages/Zan.Gui/skins/base.css") + "\n" + extra);
+    }
+    static void Frame(App app, Control root, int ms) {
+        app.FreezeAnimClock(ms);
+        app.BeginOffscreenFrame();
+        app.canvas.Clear(0xff000000);
+        root.RenderInside(app, new Rect(0, 0, app.canvas.Width(), app.canvas.Height()));
+        app.EndOffscreenFrame();
+    }
+
+    // 1. 弹层（popover/菜单/下拉）经 OverlayHost 打开：平移 + 淡入；重新定位不重播。
+    static void PopupSlidesIn() {
+        App app = App.CreateOffscreen("om-pop", 200, 160);
+        app.sheet = Sheet("card.popover-card { background: #ff0000; border-width: 0; border-radius: 0;"
+            + " box-shadow: none; -zan-sheen: 0; padding: 0; }\n");
+        Panel root = new Panel();
+        app.SetRootControl(root);
+        Card card = new Card();
+        card.Class = "popover-card";
+        card.PreferredWidth = 80;
+        card.PreferredHeight = 60;
+        Frame(app, root, 1000);
+        app.overlayHost.ShowAt(app, card, 50, 40);
+        Frame(app, root, 1000);
+        int r0 = Red(app, 90, 70);
+        Frame(app, root, 1060);
+        int rMid = Red(app, 90, 70);
+        int edgeMid = Red(app, 50, 70);
+        int outside = Red(app, 49, 70);
+        int bottom = Red(app, 90, 99);
+        Frame(app, root, 1400);
+        int rEnd = Red(app, 90, 70);
+        Check(r0 < 40, "popup: first frame starts transparent");
+        Check(rMid > r0 + 30 && rMid < rEnd - 20, "popup: mid frame is partially faded in");
+        Check(edgeMid == rMid && outside == 0 && bottom == 0 && Red(app, 90, 99) > 240, "popup: slide preserves a pixel-aligned full-width edge");
+        app.overlayHost.ShowAt(app, card, 50, 40);
+        Frame(app, root, 1420);
+        Check(Red(app, 90, 70) > 240, "popup: re-showing an open popup does not replay its intro");
+        app.overlayHost.Hide(card);
+        Frame(app, root, 1500);
+        app.overlayHost.ShowAt(app, card, 50, 40);
+        Frame(app, root, 1500);
+        Check(Red(app, 90, 70) < 40, "popup: reopening replays the intro from transparent");
+    }
+
+    // 2. 模态框：遮罩淡入、对话框面板淡入上滑。
+    static void ModalFadesIn() {
+        App app = App.CreateOffscreen("om-modal", 240, 200);
+        app.sheet = Sheet("card.modal-surface { background: #00ff00; border-width: 0; border-radius: 0;"
+            + " box-shadow: none; -zan-sheen: 0; }\n"
+            + "modal::mask { background: #0000ff; }\n");
+        Panel root = new Panel();
+        app.SetRootControl(root);
+        Modal modal = new Modal { TitleText = "", ModalWidth = 120 };
+        root.Add(modal);
+        Frame(app, root, 1000);
+        modal.Show();
+        Frame(app, root, 1000);
+        Card box = modal.Box();
+        int cx = box.bx + box.bw / 2;
+        int cy = box.by + box.bh / 2;
+        int g0 = Green(app, cx, cy);
+        int m0 = Blue(app, 3, 3);
+        Frame(app, root, 1090);
+        int gMid = Green(app, cx, cy);
+        int mMid = Blue(app, 3, 3);
+        Check(app.Anim.IsPaintOnlyDue(), "modal: fading mask and panel request paint only");
+        Frame(app, root, 1600);
+        int gEnd = Green(app, cx, cy);
+        int mEnd = Blue(app, 3, 3);
+        Check(g0 < 40 && m0 < 40, "modal: panel and mask start transparent");
+        Check(gMid > g0 + 30 && gMid < gEnd - 20, "modal: panel fades in mid-way");
+        Check(mMid > m0 + 30 && mMid < mEnd - 20, "modal: mask fades in mid-way");
+        Check(gEnd > 240 && mEnd > 240, "modal: settles fully opaque");
+    }
+
+    // 3. 抽屉：从停靠边滑入。
+    static void DrawerSlidesIn() {
+        App app = App.CreateOffscreen("om-drawer", 240, 160);
+        app.sheet = Sheet("panel.drawer-surface { background: #ff0000; border-width: 0; border-radius: 0;"
+            + " box-shadow: none; -zan-sheen: 0; }\n"
+            + "drawer::mask { background: transparent; }\n");
+        Panel root = new Panel();
+        app.SetRootControl(root);
+        Drawer drawer = new Drawer { TitleText = "", DrawerPlacement = "right", DrawerSize = 100 };
+        root.Add(drawer);
+        Frame(app, root, 1000);
+        drawer.Show();
+        Frame(app, root, 1000);
+        Panel box = drawer.Box();
+        int leftX = box.bx + 6;
+        int y = box.by + box.bh / 2;
+        int r0 = Red(app, leftX, y);
+        Frame(app, root, 1080);
+        int rMid = Red(app, leftX, y);
+        int rightMid = Red(app, box.bx + box.bw - 4, y);
+        Frame(app, root, 1600);
+        Check(r0 < 140, "drawer: left edge is not covered on the first frame");
+        Check(Red(app, leftX, y) > 240, "drawer: settles docked at the right edge");
+        Check(rMid < 240, "drawer: still sliding in mid-way");
+        Check(rightMid > 240, "drawer: right side is painted while sliding");
+    }
+
+    // 4. 轻提示：入场淡入下滑，离场 leaving 动画结束后才撤下。
+    static Control ActiveToast(App app) {
+        Control messages = app.overlayHost.ActiveRoot();
+        return messages != null && messages.ChildCount() > 0 ? messages.ChildAt(0) : null;
+    }
+    static void MessageInAndOut() {
+        App app = App.CreateOffscreen("om-msg", 260, 120);
+        app.sheet = Sheet("message { background: #ff0000; border-width: 0; border-radius: 0; box-shadow: none;"
+            + " color: #ff0000; }\n");
+        Panel root = new Panel();
+        app.SetRootControl(root);
+        Frame(app, root, 1000);
+        Message.Info(app, "hello");
+        Control toast = ActiveToast(app);
+        Check(toast != null, "message: toast opens as an overlay");
+        Frame(app, root, 1000);
+        int cx = toast.bx + 3;
+        int cy = toast.by + toast.bh / 2;
+        int r0 = Red(app, cx, cy);
+        Frame(app, root, 1100);
+        int rMid = Red(app, cx, cy);
+        Frame(app, root, 1500);
+        int rEnd = Red(app, cx, cy);
+        Check(r0 < 40 && rMid > r0 + 30 && rMid < rEnd - 20 && rEnd > 240, "message: enters with a fade");
+        app.TickLoopParticipants(1000 + 2600);
+        Check(ActiveToast(app) == toast && toast.HasClass("leaving"), "message: timeout starts the leave animation first");
+        Frame(app, root, 3600);
+        Frame(app, root, 3690);
+        int rLeave = Red(app, cx, cy);
+        Check(rLeave > 20 && rLeave < 230, "message: leave animation is mid-way");
+        app.TickLoopParticipants(3600 + 180);
+        Check(ActiveToast(app) == null, "message: toast is removed after the leave animation");
+    }
+
+    static void MessageStackIndependence() {
+        App app = App.CreateOffscreen("om-msg-stack", 360, 300);
+        Panel root = new Panel();
+        app.SetRootControl(root);
+        Frame(app, root, 1000);
+        Message.Info(app, "第一条提示");
+        Frame(app, root, 1100);
+        Message.Success(app, "第二条状态提示");
+        Control messages = app.overlayHost.ActiveRoot();
+        Control first = messages.ChildAt(0);
+        Control second = messages.ChildAt(1);
+        int top = first.by;
+        Check(messages.ChildCount() == 2 && first.by + first.bh < second.by
+            && Math.Abs((first.bx + first.bw / 2) - (second.bx + second.bw / 2)) <= 1,
+            "message: simultaneous toasts stack without overlap");
+        app.TickLoopParticipants(3600);
+        Check(first.HasClass("leaving") && !second.HasClass("leaving"),
+            "message: each toast has its own lifetime");
+        app.TickLoopParticipants(3780);
+        Check(messages.ChildCount() == 1 && messages.ChildAt(0) == second && second.by == top,
+            "message: remaining toast closes the gap");
+        app.TickLoopParticipants(3960);
+        Check(app.overlayHost.ActiveRoot() == null, "message: empty stack retires");
+    }
+
+    // 5. 工具提示：出现淡入，消失在原位淡出。
+    static void TooltipFades() {
+        App app = App.CreateOffscreen("om-tip", 240, 120);
+        app.sheet = Sheet("tooltip { background: #ff0000; border-width: 0; color: #ff0000; box-shadow: none; }\n");
+        Panel root = new Panel();
+        app.SetRootControl(root);
+        Rect tip = Tooltip.BoxRect(app, 120, 60, "tip text", 0, 200);
+        int tx = tip.x + 2;
+        int ty = tip.y + tip.height / 2;
+        int[] samples = new int[4];
+        int[] times = new int[] { 1000, 1060, 1300 };
+        for (int i = 0; i < 3; i = i + 1) {
+            app.FreezeAnimClock(times[i]);
+            app.BeginOffscreenFrame();
+            app.canvas.Clear(0xff000000);
+            Tooltip.Request(app, 120, 60, "tip text", 0, 200);
+            app.EndOffscreenFrame();
+            samples[i] = Red(app, tx, ty);
+        }
+        Check(samples[0] < 40 && samples[1] > samples[0] + 30 && samples[1] < samples[2] - 20
+            && samples[2] > 240, "tooltip: fades in");
+        Frame(app, root, 1360);
+        Frame(app, root, 1420);
+        int out1 = Red(app, tx, ty);
+        Frame(app, root, 1700);
+        Check(out1 > 20 && out1 < 230 && Red(app, tx, ty) < 10, "tooltip: fades out in place, then disappears");
+    }
+
+    // 6. 折叠面板：高度展开中间帧介于收起与展开之间。
+    static void CollapseExpandsHeight() {
+        App app = App.CreateOffscreen("om-collapse", 200, 200);
+        app.sheet = Sheet("");
+        Panel root = new Panel();
+        app.SetRootControl(root);
+        Panel body = new Panel();
+        body.PreferredHeight = 100;
+        CollapseItem item = new CollapseItem("Section", false);
+        item.Add(body);
+        root.Add(item);
+        Frame(app, root, 1000);
+        int closedH = item.bh;
+        item.SetExpanded(true);
+        Frame(app, root, 1000);
+        Frame(app, root, 1100);
+        int midH = item.bh;
+        Frame(app, root, 1500);
+        int openH = item.bh;
+        Check(openH >= closedH + 95, "collapse: expanded height includes the body");
+        Check(midH > closedH + 5 && midH < openH - 5, "collapse: mid frame height is in between");
+        item.SetExpanded(false);
+        Frame(app, root, 1500);
+        Frame(app, root, 1600);
+        int midClose = item.bh;
+        Frame(app, root, 2000);
+        Check(midClose > closedH + 5 && midClose < openH - 5, "collapse: collapsing also animates height");
+        Check(item.bh == closedH && item.ChildCount() == 1, "collapse: body is removed once collapsed");
+    }
+
+    // 7. 输入框光标闪烁：编辑后先常亮，再按 530ms 亮灭交替。
+    static int CaretPixels(App app, int x0, int y0, int w, int h) {
+        int n = 0;
+        for (int y = y0; y < y0 + h; y = y + 1) {
+            for (int x = x0; x < x0 + w; x = x + 1) {
+                if (Red(app, x, y) > 200 && Green(app, x, y) < 60) { n = n + 1; }
+            }
+        }
+        return n;
+    }
+    static void CaretBlinks() {
+        App app = App.CreateOffscreen("om-caret", 200, 60);
+        app.sheet = Sheet("input { background: #000000; border-width: 0; color: #000000; }\n"
+            + "input::caret { background: #ff0000; width: 2; }\n");
+        Input input = new Input();
+        app.SetRootControl(input);
+        Frame(app, input, 1000);
+        app.ProcessOffscreenInput(2, 20, 20, 0, 0, 0, 0);
+        app.ProcessOffscreenInput(3, 20, 20, 0, 0, 0, 0);
+        Frame(app, input, 1000);
+        int on0 = CaretPixels(app, 0, 0, 200, 60);
+        Frame(app, input, 1000 + 600);
+        int off1 = CaretPixels(app, 0, 0, 200, 60);
+        Frame(app, input, 1000 + 1100);
+        int on2 = CaretPixels(app, 0, 0, 200, 60);
+        Check(on0 > 0, "caret: visible right after focusing");
+        Check(off1 == 0, "caret: hidden during the off phase");
+        Check(on2 > 0, "caret: visible again in the next on phase");
+        app.reducedMotion = true;
+        Frame(app, input, 1000 + 600);
+        Check(CaretPixels(app, 0, 0, 200, 60) > 0, "caret: reduced motion keeps it solid");
+    }
+
+    // 8. 减弱动效：弹层/模态直接落终态。
+    static void ReducedMotionSkipsIntro() {
+        App app = App.CreateOffscreen("om-reduced", 200, 160);
+        app.reducedMotion = true;
+        app.sheet = Sheet("card.popover-card { background: #ff0000; border-width: 0; border-radius: 0;"
+            + " box-shadow: none; -zan-sheen: 0; padding: 0; }\n");
+        Panel root = new Panel();
+        app.SetRootControl(root);
+        Card card = new Card();
+        card.Class = "popover-card";
+        card.PreferredWidth = 80;
+        card.PreferredHeight = 60;
+        Frame(app, root, 1000);
+        app.overlayHost.ShowAt(app, card, 50, 40);
+        Frame(app, root, 1000);
+        Check(Red(app, 90, 70) > 240, "reduced motion: popup appears at its final state");
+        CollapseItem item = new CollapseItem("S", false);
+        Panel body = new Panel();
+        body.PreferredHeight = 80;
+        item.Add(body);
+        root.Add(item);
+        Frame(app, root, 1000);
+        int closedH = item.bh;
+        item.SetExpanded(true);
+        Frame(app, root, 1000);
+        Check(item.bh >= closedH + 80, "reduced motion: collapse expands instantly");
+    }
+
+    static int feedbackActions;
+    static void Respond() { feedbackActions++; }
+    static void Key(App app, int code) {
+        app.ProcessOffscreenInput(4, 1, 1, 0, code, 0, 0);
+        app.ProcessOffscreenInput(5, 1, 1, 0, code, 0, 0);
+        app.DrainPosts();
+    }
+    static void FeedbackLayers() {
+        App previous = App.FrameApp();
+        App app = App.CreateOffscreen("feedback", 860, 540);
+        App other = App.CreateOffscreen("other", 500, 400);
+        try {
+            app.SetChromeVisible(false);
+            app.reducedMotion = true;
+            app.FreezeAnimClock(1000);
+            Panel page = Panel.Column();
+            Button origin = new Button("edit");
+            AlertBox alert = new AlertBox("offline").Error();
+            Button retry = new Button("retry");
+            alert.MountSlot("action", retry);
+            page.Add(origin); page.Add(alert);
+            app.SetRootControl(page); page.UseApp(app);
+            page.MeasureTree(app); page.Arrange(0, 0, 860, 540);
+            retry.Focus(app);
+            Control label = alert.ChildAt(1).ChildAt(0);
+            alert.SetText("online"); alert.Success();
+            Check(retry.IsFocused(app) && label == alert.ChildAt(1).ChildAt(0)
+                && ((Label)label).GetText() == "online" && ((IconView)alert.ChildAt(0)).Icon == "success",
+                "alert: binding updates preserve action focus and label identity");
+            origin.Focus(app);
+            Input editor = new Input("");
+            Drawer left = Layer.Left(app, "draft", editor, 300);
+            Layer.Open(app, left);
+            Layer.Open(other, left);
+            Check(other.overlayHost.Depth() == 0 && left.IsOpen(), "layer: a live drawer cannot be mounted in a second window");
+            OverlayHost host = app.overlayHost;
+            FeedbackHandle notice = Notification.Action(app, "Report", "12 月报表", "Open", Respond);
+            FeedbackHandle copy = Toast.Show(app, "Copied");
+            Message.Success(app, "Saved");
+            Control cards = host.FeedbackRoot();
+            Check(left.IsOpen() && host.Depth() == 1 && host.ActiveRoot() == left && editor.IsFocused(app)
+                && left.Box().bx < app.Scale(24) && cards.ChildCount() == 3,
+                "layer: feedback preserves an open left drawer, editor and branch depth");
+            Control info = cards.ChildAt(0);
+            Control action = info.ChildAt(info.ChildCount() - 2);
+            Check(info.bx + info.bw > 800 && cards.ChildAt(1).by > 400 && cards.ChildAt(2).by < 100
+                && cards.HitTest(400, 300) == null, "layer: right, bottom and top lanes leave gaps transparent");
+            Key(app, 117);
+            Check(action.IsFocused(app) && app.KeyboardInputRoot() == cards, "layer: F6 enters actionable feedback");
+            app.ProcessOffscreenInput(9, 0, 0, 0, 0, 0, 0);
+            app.ProcessOffscreenInput(19, 0, 0, 0, 0, 0, 0);
+            Check(action.IsFocused(app), "layer: activation restores the focused notification action");
+            Key(app, 9);
+            Check(info.ChildAt(info.ChildCount() - 1).IsFocused(app), "layer: Tab reaches notification close");
+            Key(app, 27);
+            Check(editor.IsFocused(app) && left.IsOpen() && notice.IsOpen(), "layer: Esc exits feedback before the drawer");
+            int x = action.bx + action.bw / 2; int y = action.by + action.bh / 2;
+            app.ProcessOffscreenInput(2, x, y, 0, 0, 0, 0);
+            app.ProcessOffscreenInput(3, x, y, 0, 0, 0, 0);
+            app.DrainPosts(); notice.Close(); notice.Close();
+            Check(feedbackActions == 1 && !notice.IsOpen() && editor.IsFocused(app) && left.IsOpen(),
+                "layer: pointer action runs once and preserves the editor");
+            FeedbackHandle transient = Toast.Action(app, "later", "open", Respond);
+            Key(app, 117);
+            app.ProcessOffscreenInput(9, 0, 0, 0, 0, 0, 0);
+            transient.Close();
+            bool stayedBlurred = app.FocusedControl() == null;
+            app.ProcessOffscreenInput(19, 0, 0, 0, 0, 0, 0);
+            Check(stayedBlurred && editor.IsFocused(app), "layer: dismissed background action returns to a live editor only on activation");
+            Key(app, 27);
+            Check(!left.IsOpen() && origin.IsFocused(app) && copy.IsOpen(), "layer: passive feedback does not consume drawer Escape");
+            Key(app, 9);
+            Check(retry.IsFocused(app), "layer: passive feedback permits page Tab");
+            Drawer right = Layer.Right(app, "other side", new Input(""), 280);
+            Check(right.Box().bx > 500 && host.Depth() == 1 && copy.IsOpen(), "layer: right drawer opens over existing feedback");
+            FeedbackHandle separate = Notification.Show(other, "", "other", 0);
+            Layer.ClearFeedback(app);
+            Check(!copy.IsOpen() && right.IsOpen() && separate.IsOpen() && host.FeedbackRoot() == null,
+                "layer: clearing one window preserves other windows and dialogs");
+            Layer.CloseTop(app);
+            Modal modal = Layer.Alert(app, "Alert", "Try again");
+            Check(modal.IsOpen() && modal.ActionButtons.Count == 1 && host.TopIsModal() && modal.okBtn.IsFocused(app), "layer: alert uses single-action modal");
+            Key(app, 13);
+            Check(!modal.IsOpen() && retry.IsFocused(app), "layer: alert accepts Enter and returns focus");
+            FeedbackHandle held = Toast.Show(app, "hover", 1000);
+            Control hover = host.FeedbackRoot().ChildAt(0);
+            app.FreezeAnimClock(1100);
+            app.ProcessOffscreenInput(1, hover.bx + 6, hover.by + 6, 0, 0, 0, 0);
+            app.TickLoopParticipants(5000);
+            app.FreezeAnimClock(5100);
+            app.ProcessOffscreenInput(1, 2, 2, 0, 0, 0, 0);
+            app.TickLoopParticipants(5980);
+            Check(held.IsOpen(), "layer: hover really pauses the remaining lifetime");
+            app.TickLoopParticipants(6001);
+            Check(!held.IsOpen() && host.FeedbackRoot() == null, "layer: reduced motion retires on deadline");
+            Check(!Notification.Show(app, "", "", 0).IsOpen() && host.FeedbackRoot() == null, "layer: blank feedback is ignored");
+            app.FreezeAnimClock(6100);
+            FeedbackHandle first = Notification.Show(app, "first", "body", 0);
+            for (int i = 0; i < 9; i++) { Toast.Show(app, "queued"); }
+            Check(!first.IsOpen() && host.FeedbackRoot().ChildCount() == 5, "layer: storms are bounded to five live cards");
+            FeedbackHandle newest = Notification.Action(app, "很长的标题 Long report", "1234567890 长内容，保留操作按钮并按宽度换行。", "Retry", Respond);
+            app.SetOffscreenViewport(248, 204, 150);
+            app.TickLoopParticipants(6200);
+            cards = host.FeedbackRoot();
+            bool fits = newest.IsOpen();
+            for (int i = 0; i < cards.ChildCount(); i++) {
+                Control c = cards.ChildAt(i);
+                if (c.bx < 0 || c.by < 0 || c.bx + c.bw > app.Scale(248) || c.by + c.bh > app.Scale(204)) { fits = false; }
+                for (int j = 0; j < i; j++) {
+                    Control prev = cards.ChildAt(j);
+                    if (c.bx < prev.bx + prev.bw && prev.bx < c.bx + c.bw && c.by < prev.by + prev.bh && prev.by < c.by + c.bh) { fits = false; }
+                }
+            }
+            Check(fits, "layer: narrow high-DPI viewport retains newest without overlap");
+            Layer.ClearFeedback(app);
+            app.SetOffscreenViewport(860, 540, 100);
+            Button menu = new Button("menu");
+            host.ShowAt(app, menu, 120, 220);
+            FeedbackHandle tap = Toast.Action(app, "ready", "open", Respond);
+            Control bar = host.FeedbackRoot().ChildAt(0);
+            Control open = bar.ChildAt(bar.ChildCount() - 1);
+            int tx = open.bx + open.bw / 2; int ty = open.by + open.bh / 2;
+            app.SetPointerDeviceType(1);
+            app.ProcessOffscreenInput(2, tx, ty, 0, 0, 0, 1);
+            app.ProcessOffscreenInput(3, tx, ty, 0, 0, 0, 1);
+            Check(tap.IsOpen() && feedbackActions == 1 && app.GetCapturedPointer() == null,
+                "layer: cancelled touch releases the button without activating it");
+            app.ProcessOffscreenInput(2, tx, ty, 0, 0, 0, 0);
+            app.ProcessOffscreenInput(3, tx, ty, 0, 0, 0, 0);
+            app.SetPointerDeviceType(0);
+            app.DrainPosts();
+            Check(!tap.IsOpen() && feedbackActions == 2 && host.ActiveRoot() == menu,
+                "layer: projected touch activates once without dismissing an open menu");
+            host.Dismiss();
+            if (Environment.GetEnvironmentVariable("ZAN_FEEDBACK_BENCH") == "1") {
+                for (int round = 0; round < 6; round++) {
+                    long start = Stopwatch.GetMicroseconds();
+                    for (int i = 0; i < 300; i++) { Message.Info(app, "同步完成 · Saved 1,024 records"); }
+                    long elapsed = Stopwatch.GetMicroseconds() - start;
+                    Console.WriteLine("300 messages (us): " + Convert.ToString(elapsed));
+                    Layer.ClearFeedback(app);
+                }
+            }
+            other.StopLoop();
+            Check(!separate.IsOpen() && other.overlayHost.FeedbackRoot() == null, "layer: stopping releases persistent notifications");
+        } finally {
+            app.UnfreezeAnimClock();
+            app.SetRootControl(null); app.StopLoop(); app.canvas.Destroy();
+            if (other.isRunning) { other.StopLoop(); }
+            other.canvas.Destroy(); App.SetFrameApp(previous);
+        }
+    }
+
+
+    // Compare the same settled surface on opposite backdrops. An ARGB read on
+    // just one opaque canvas cannot reveal bleed-through after compositing.
+    static void Backdrop(App app, int color) {
+        app.BeginOffscreenFrame();
+        app.canvas.Clear(color);
+        app.EndOffscreenFrame();
+    }
+    static void SolidSurface(App app, Control c, string key) {
+        Backdrop(app, 0xff000000);
+        int y = c.by + c.bh / 2;
+        int left = c.bx + 5;
+        int right = c.bx + c.bw - 6;
+        int a = app.canvas.GetPixel(left, y);
+        int b = app.canvas.GetPixel(right, y);
+        int outside = app.canvas.GetPixel(435, 315);
+        Backdrop(app, 0xffffffff);
+        if (c.bw < 12 || c.bh < 12 || a != app.canvas.GetPixel(left, y)
+                || b != app.canvas.GetPixel(right, y) || outside == app.canvas.GetPixel(435, 315)) {
+            Check(false, key + " content must block the backdrop while the surrounding area admits it");
+        }
+    }
+    static void PopupSkins() {
+        App previous = App.FrameApp();
+        App app = App.CreateOffscreen("popup skins", 440, 320);
+        try {
+            app.EnableSkins(); app.reducedMotion = true; app.FreezeAnimClock(1000);
+            List<string> names = Skin.BuiltInNames();
+            string[] classes = new string[] { "select-popup", "popover-card", "datepicker-popup", "colorpicker-popup" };
+            for (int i = 0; i < names.Count; i++) {
+                string skin = names[i]; app.ApplySkinName(skin);
+                Drawer drawer = Layer.Left(app, "", null, 160);
+                SolidSurface(app, drawer.Box(), skin + " drawer"); Layer.CloseTop(app);
+                Modal modal = Layer.Alert(app, "", "test");
+                SolidSurface(app, modal.Box(), skin + " modal"); Layer.CloseTop(app);
+                ContextMenu menu = new ContextMenu(); menu.AddItem(MenuItem.Item("Open", "", 1));
+                menu.ShowAt(app, 10, 20);
+                SolidSurface(app, menu, skin + " menu"); Layer.CloseTop(app);
+                for (int j = 0; j < classes.Length; j++) {
+                    Card card = new Card(); card.Class = classes[j];
+                    card.PreferredWidth = 160; card.PreferredHeight = 120;
+                    app.overlayHost.ShowAt(app, card, 20, 50);
+                    SolidSurface(app, card, skin + " " + classes[j]); Layer.CloseTop(app);
+                }
+                Layer.Notify(app, "Status", "Ready");
+                SolidSurface(app, app.overlayHost.FeedbackRoot().ChildAt(0), skin + " notification");
+                Layer.ClearFeedback(app);
+                StyleBox filter = Style.PartRef(app, "datatable", "menu", "", "", "", Style.SNormal());
+                StyleBox tip = Style.OfRef(app, "tooltip", "", Style.SNormal());
+                if (StyleBox.AlphaOf(filter.bg) != 255 || filter.blur != 0 || StyleBox.AlphaOf(tip.bg) != 255) {
+                    Check(false, skin + " filter menu and tooltip must be opaque");
+                }
+            }
+            Check(true, "layer: every built-in skin isolates popup content and preserves its surrounding mask");
+            app.ApplySkinName("frosted");
+            app.UseAppCss("card.popover-card { background: linear-gradient(to right, #30112233, #40445566, #50778899); }");
+            StyleBox gradient = Style.OfRef(app, "card", "popover-card", Style.SHover());
+            StyleBox page = Style.OfRef(app, "card", "", Style.SNormal());
+            StyleBox row = Style.PartRef(app, "contextmenu", "item", "", "contextmenu", "", Style.SNormal());
+            Check(gradient.bg == 0xff112233 && gradient.bgVia == 0xff445566 && gradient.bgTo == 0xff778899
+                && gradient.blur == 0 && StyleBox.AlphaOf(page.bg) < 255 && page.blur > 0 && row.bg == 0,
+                "layer: gradient stops are solid without flattening glass cards or transparent menu items");
+        } finally {
+            app.UnfreezeAnimClock(); app.StopLoop(); app.canvas.Destroy(); App.SetFrameApp(previous);
+        }
+    }
+
+    static int accepted;
+    static int ended;
+    static int cancelled;
+    static void Accepted() { accepted++; }
+    static void Ended() { ended++; }
+    static void Cancelled() { cancelled++; }
+    static int submissions;
+    static bool Validate(string value) { submissions++; return value == "report"; }
+    static void SubmitText(App app) {
+        app.ProcessOffscreenInput(4, 1, 1, 0, 13, 0, 0);
+        app.ProcessOffscreenInput(6, 1, 1, 0, 13, 0, 0);
+        app.ProcessOffscreenInput(5, 1, 1, 0, 13, 0, 0);
+        app.DrainPosts();
+    }
+    static void CheckLoadingAndCountdown(App app) {
+        LayerHandle spinner = Layer.Load(app, "Starting", 0);
+        spinner.SetProgress(0, "Reading");
+        Spin spin = (Spin)((Modal)spinner.Root).BodyContent;
+        Check(spin.Caption() == "Reading", "layer loading: spinner caption can change in place");
+        spinner.Close();
+        LayerLoadingStyle[] styles = new LayerLoadingStyle[] {
+            LayerLoadingStyle.Bar, LayerLoadingStyle.Ring, LayerLoadingStyle.Dashboard
+        };
+        bool valid = true;
+        for (int i = 0; i < styles.Length; i++) {
+            LayerHandle task = Layer.Open(app, new LayerOptions { Kind = LayerKind.Loading, LoadingStyle = styles[i],
+                Percent = -10, Text = "", ShowClose = false, Width = 320 });
+            Control body = ((Modal)task.Root).BodyContent;
+            Progress progress = body.ChildAt(i == 0 ? 1 : 0) as Progress;
+            Label label = body.ChildAt(i == 0 ? 0 : 1) as Label;
+            valid = valid && progress != null && progress.shape == (i == 2 ? 3 : i) && progress.Percent() == 0;
+            task.SetProgress(45, "Writing");
+            Backdrop(app, 0xff000000);
+            valid = valid && progress.Percent() == 45 && label.GetText() == "Writing"
+                && progress.bw > 0 && progress.bh > 0 && label.bh > 0;
+            task.SetProgress(140);
+            valid = valid && progress.Percent() == 100 && task.IsOpen() && label.GetText() == "Writing";
+            task.Close();
+            task.SetProgress(20, "Late");
+            valid = valid && progress.Percent() == 100 && label.GetText() == "Writing";
+        }
+        Check(valid, "layer loading: three progress layouts clamp updates and ignore retired handles");
+        Label custom = new Label("Custom");
+        LayerHandle other = Layer.Open(app, new LayerOptions { Kind = LayerKind.Loading, Content = custom });
+        other.SetProgress(10, "Ignored");
+        Check(((Modal)other.Root).BodyContent == custom && custom.GetText() == "Custom",
+            "layer loading: custom content keeps its own state");
+        other.Close();
+        LayerHandle timed = Layer.Open(app, new LayerOptions { Kind = LayerKind.Confirm, AcceptText = "Save",
+            Text = "Save?", DurationMs = 2500, Countdown = true, Yes = Accepted, Cancel = Cancelled });
+        Button ok = ((Modal)timed.Root).okBtn;
+        int first = timed.NextDeadline();
+        bool countdown = ok.Label() == "Save (3s)";
+        timed.Tick(app, first);
+        countdown = countdown && ok.Label() == "Save (2s)" && timed.NextDeadline() == first + 1000;
+        timed.Tick(app, first + 1800);
+        countdown = countdown && ok.Label() == "Save (1s)" && timed.NextDeadline() == first + 2000;
+        timed.Tick(app, first + 2000);
+        Check(countdown && !timed.IsOpen() && timed.NextDeadline() == -1 && accepted == 1 && cancelled == 1,
+            "layer countdown: skips missed ticks and expires without accepting or cancelling");
+    }
+    static void CheckTipPlacement(App app, Button origin) {
+        origin.Arrange(360, 260, 80, 36);
+        LayerHandle notice = Layer.Notify(app, "Export", "Done", 0);
+        LayerHandle previous = Layer.Tips(app, origin, "default");
+        bool ok = previous.TipSide == "right";
+        string[] sides = new string[] { "top", "right", "bottom", "left" };
+        for (int i = 0; i < 4; i++) {
+            LayerHandle current = Layer.Tips(app, origin, "hint", i + 1);
+            ok = ok && !previous.IsOpen() && current.TipSide == sides[i];
+            previous = current;
+        }
+        LayerHandle invalid = Layer.Tips(app, new Button("detached"), "ignored");
+        Check(ok && !invalid.IsOpen() && previous.IsOpen() && notice.IsOpen(),
+            "layer tips: four directions replace only valid tips and leave notifications alone");
+        LayerHandle other = Layer.Open(app, new LayerOptions { Kind = LayerKind.Tips, Anchor = origin,
+            Side = "left", Text = "hint", Width = 130, TipsMore = true, TipColor = 0x40087866,
+            TipArrow = false, TipGap = 12, DurationMs = 0, ShowClose = false });
+        Check(previous.IsOpen() && other.TipSide == "right" && other.Root.bx == origin.bx + origin.bw + app.Scale(12)
+            && other.Root.bw <= app.Scale(130) && other.Root.ChildCount() == 1,
+            "layer tips: concurrent hints avoid collisions and respect gap, width and arrow settings");
+        Layer.CloseAll(app, LayerKind.Tips);
+        Check(notice.IsOpen() && !previous.IsOpen() && !other.IsOpen() && origin.IsFocused(app),
+            "layer tips: clearing a group preserves focus and unrelated feedback");
+        notice.Close();
+    }
+
+    static void LayerService() {
+        App previous = App.FrameApp();
+        App app = App.CreateOffscreen("layer service", 800, 600);
+        try {
+            app.reducedMotion = true; app.FreezeAnimClock(1000);
+            Button origin = new Button("open"); app.SetRootControl(origin); origin.UseApp(app);
+            origin.MeasureTree(app); origin.Arrange(100, 200, 80, 36); origin.Focus(app);
+            Drawer drawer = new Drawer("Binding");
+            drawer.Show(app);
+            LayerHandle previousDrawer = Layer.Last(app, LayerKind.Drawer);
+            if (previousDrawer == null) { throw new Exception("Drawer.Show did not register a Layer session"); }
+            drawer.Opened.Set(false); drawer.SyncBinding();
+            bool detached = !drawer.IsOpened && !previousDrawer.IsOpen() && app.overlayHost.Depth() == 0;
+            Layer.Open(app, drawer); previousDrawer.Close();
+            Check(detached && drawer.OpenState && app.overlayHost.ActiveRoot() == drawer && app.overlayHost.Depth() == 1,
+                "layer service: binding dismissal retires only the previous drawer session");
+            drawer.OpenState = false;
+            LayerHandle page = Layer.Open(app, new LayerOptions { Id = "draft", Title = "Draft", Width = 320,
+                Height = 240, Offset = "rb", Content = new Input(), End = Ended });
+            Modal m = page.Root as Modal;
+            Check(page.IsOpen() && Layer.Open(app, new LayerOptions { Id = "draft" }) == page
+                && m.Box().bx + m.Box().bw == 800 && m.Box().by + m.Box().bh == 600 && app.overlayHost.Depth() == 1,
+                "layer service: id deduplication and corner placement");
+            page.Full();
+            bool full = m.Box().bw == m.bw && m.Box().bh == m.bh && m.Box().bx == m.bx && m.Box().by == m.by;
+            page.Restore(); page.SetTitle("Updated"); page.Resize(400, 260);
+            Check(full && m.Box().bw == 400 && m.Box().bh == 260 && m.TitleText == "Updated",
+                "layer service: full, restore, retitle and resize a live page");
+            LayerHandle prompt = Layer.Prompt(app, "Name", "draft", Validate);
+            Input input = (Input)((Modal)prompt.Root).BodyContent;
+            Layer.Close(app, "draft"); page.Close();
+            Check(!page.IsOpen() && ended == 1 && prompt.IsOpen() && input.IsFocused(app)
+                && app.overlayHost.Depth() == 1, "layer service: closing a lower page preserves a later editor");
+            SubmitText(app);
+            Check(submissions == 1 && prompt.IsOpen() && input.GetText() == "draft", "layer service: validation can veto submission");
+            input.SetText("report"); SubmitText(app);
+            Check(submissions == 2 && !prompt.IsOpen() && origin.IsFocused(app), "layer service: accepted input returns past a detached page");
+            LayerHandle dialog = Layer.Confirm(app, "Continue", "Save?", Accepted, Cancelled);
+            Modal confirm = (Modal)dialog.Root;
+            confirm.cancelBtn.Click.Raise(confirm.cancelBtn);
+            dialog = Layer.Confirm(app, "Continue", "Save?", Accepted, Cancelled);
+            confirm = (Modal)dialog.Root;
+            confirm.okBtn.Click.Raise(confirm.okBtn); confirm.okBtn.Click.Raise(confirm.okBtn);
+            Check(!dialog.IsOpen() && accepted == 1 && cancelled == 1, "layer service: confirm and cancel fire once");
+            app.EnableSkins(); app.ApplySkinName("porcelain");
+            LayerHandle busy = Layer.Load(app, "Loading", 500);
+            bool single = Layer.Load(app, "Again", 0) == busy;
+            Spin spin = (Spin)((Modal)busy.Root).BodyContent;
+            app.FreezeAnimClock(1050); Backdrop(app, 0xff000000);
+            app.FreezeAnimClock(1300); Backdrop(app, 0xff000000);
+            int background = app.canvas.GetPixel(spin.bx, spin.by);
+            bool ink = false;
+            for (int y = spin.by + spin.Diameter(app); y < spin.by + spin.bh && !ink; y++) {
+                for (int x = spin.bx; x < spin.bx + spin.bw; x++) {
+                    if (app.canvas.GetPixel(x, y) != background) { ink = true; break; }
+                }
+            }
+            Check(busy.IsOpen() && !spin.Tip.IsLive() && spin.Caption() == "Loading" && ink,
+                "layer service: loading text survives the request and renders on subsequent frames");
+            app.TickLoopParticipants(1501);
+            Check(single && !busy.IsOpen(), "layer service: one timed loading surface per window");
+            CheckLoadingAndCountdown(app);
+            LayerHandle tip = Layer.Tips(app, origin, "hint", "right");
+            bool right = tip.IsOpen() && tip.Root.bx > origin.bx + origin.bw;
+            origin.Arrange(700, 200, 80, 36); app.TickLoopParticipants(1510);
+            Check(right && tip.Root.bx + tip.Root.bw < origin.bx && origin.IsFocused(app),
+                "layer service: anchored tip follows its target and flips near the edge");
+            origin.SetShown(false); app.TickLoopParticipants(1520); origin.SetShown(true);
+            Check(!tip.IsOpen(), "layer service: hiding the anchor retires its tip");
+            CheckTipPlacement(app, origin);
+            LayerHandle one = Layer.Open(app, new LayerOptions { Kind = LayerKind.Notification, Id = "notice", Text = "A", End = Ended });
+            LayerHandle two = Layer.Notify(app, "B", "body");
+            Layer.CloseLast(app, LayerKind.Notification);
+            bool last = !two.IsOpen() && Layer.Find(app, "notice") == one;
+            Layer.CloseAll(app, LayerKind.Notification);
+            Check(last && !one.IsOpen() && ended == 2, "layer service: feedback uses the same id, last and close-all API");
+            Tabs tabs = new Tabs(); tabs.Add("Page"); tabs.Page(0).Add(new Label("settings"));
+            LayerHandle tab = Layer.Tab(app, "Settings", tabs, 480, 300);
+            LayerHandle photos = Layer.Photos(app, "Preview", new List<string> { "a.png", "b.png" }, 1);
+            Check(((Modal)tab.Root).BodyContent == tabs && ((Carousel)((Modal)photos.Root).BodyContent).CurrentIndex() == 1,
+                "layer service: page, tabs and photos host standard controls");
+            Layer.CloseAll(app);
+            LayerHandle custom = Layer.Open(app, new LayerOptions { Kind = LayerKind.Page, Escape = false,
+                Buttons = new List<Control> { new Button("Keep"), new Button("Save"), new Button("Discard") } });
+            Key(app, 27);
+            Check(custom.IsOpen() && ((Modal)custom.Root).ActionButtons.Count == 3 && !tab.IsOpen() && !photos.IsOpen(),
+                "layer service: custom actions and independent Escape policy");
+            app.StopLoop();
+            Check(!custom.IsOpen() && custom.Root == null && app.overlayHost.Depth() == 0,
+                "layer service: shutdown releases managed windows");
+        } finally {
+            app.UnfreezeAnimClock(); app.SetRootControl(null);
+            if (app.isRunning) { app.StopLoop(); }
+            app.canvas.Destroy(); App.SetFrameApp(previous);
+        }
+    }
+
+    static int entrances;
+    static void CountOpen() { entrances++; }
+    static void LayerAnimations() {
+        App previous = App.FrameApp();
+        App app = App.CreateOffscreen("layer presets", 640, 480);
+        try {
+            app.SetChromeVisible(false);
+            app.sheet = Sheet("card.modal-surface, panel.drawer-surface { background: #ff0000; border-width: 0;"
+                + " border-radius: 0; box-shadow: none; -zan-sheen: 0; } modal::mask { background: #0000ff; }");
+            Panel root = Panel.Column(); app.SetRootControl(root);
+            LayerAnimation[] modes = new LayerAnimation[] { LayerAnimation.Default, LayerAnimation.None,
+                LayerAnimation.Zoom, LayerAnimation.Drop, LayerAnimation.Rise, LayerAnimation.Turn,
+                LayerAnimation.Fade, LayerAnimation.Shake, LayerAnimation.Bounce, LayerAnimation.FromLeft,
+                LayerAnimation.FromRight, LayerAnimation.FromTop, LayerAnimation.FromBottom };
+            for (int i = 0; i < modes.Length; i++) {
+                int t = 1000 + i * 1000;
+                app.FreezeAnimClock(t);
+                LayerAnimation mode = modes[i];
+                LayerHandle h = Layer.Open(app, new LayerOptions { Title = "", Width = 240, ShowClose = false,
+                    Animation = mode, Opened = CountOpen });
+                Card box = ((Modal)h.Root).Box();
+                Frame(app, root, t);
+                int x = box.bx + box.bw / 2; int y = box.by + box.bh / 2;
+                int first = Red(app, x, y);
+                bool ok = mode != LayerAnimation.None || (first > 240 && Blue(app, 5, 5) > 240);
+                bool horizontal = mode == LayerAnimation.FromLeft || mode == LayerAnimation.FromRight;
+                bool vertical = mode == LayerAnimation.FromTop || mode == LayerAnimation.FromBottom
+                    || mode == LayerAnimation.Drop || mode == LayerAnimation.Rise;
+                int ex = horizontal ? (mode == LayerAnimation.FromLeft ? 2 : 637) : x;
+                int ey = vertical ? (mode == LayerAnimation.Drop || mode == LayerAnimation.FromTop ? 2 : 477) : y;
+                int edge = Red(app, ex, ey);
+                Frame(app, root, t + 60);
+                int mid = Red(app, x, y);
+                bool l = Red(app, box.bx + 4, y) > 240; bool r = Red(app, box.bx + box.bw - 5, y) > 240;
+                if (mode == LayerAnimation.Fade || mode == LayerAnimation.Default) {
+                    ok = first < 20 && mid > 30 && mid < 230;
+                } else if (horizontal || vertical) {
+                    ok = first < 20 && edge < 20 && mid < 20 && Red(app, ex, ey) > 240
+                        && Red(app, 639 - ex, 479 - ey) < 20;
+                } else {
+                    ok = ok && mid > 240;
+                    if (mode == LayerAnimation.Shake) { ok = ok && l && !r; }
+                    if (mode == LayerAnimation.Zoom || mode == LayerAnimation.Bounce || mode == LayerAnimation.Turn) {
+                        ok = ok && !l && !r;
+                    }
+                }
+                Frame(app, root, t + 460);
+                ok = ok && Red(app, box.bx + 4, y) > 240 && Red(app, x, box.by + 4) > 240;
+                h.Replay(); Frame(app, root, t + 500);
+                if (!ok || Red(app, x, y) != first || entrances != i + 1 || app.overlayHost.Depth() != 1) {
+                    Check(false, "layer animation index " + Convert.ToString(i));
+                }
+                h.Close();
+            }
+            Check(entrances == modes.Length, "layer: entry presets move, settle and replay without reopening");
+            app.reducedMotion = true;
+            LayerHandle still = Layer.Open(app, new LayerOptions { Animation = LayerAnimation.FromLeft, Width = 240 });
+            Frame(app, root, 15000);
+            Check(Red(app, 430, 240) > 240 && Blue(app, 5, 5) > 240, "layer: reduced motion skips custom entry and mask");
+            still.Close(); app.reducedMotion = false;
+            LayerHandle drawer = Layer.Open(app, new LayerOptions { Kind = LayerKind.Drawer, Side = "right",
+                Animation = LayerAnimation.None, Width = 200 });
+            Frame(app, root, 16000);
+            Check(Red(app, 450, 240) > 240, "layer: no animation overrides a drawer edge preset");
+            drawer.Close();
+            LayerHandle quiet = Layer.Open(app, new LayerOptions { Kind = LayerKind.Toast, Text = "Done",
+                Animation = LayerAnimation.None, DurationMs = 100 });
+            app.TickLoopParticipants(16101);
+            Check(!quiet.IsOpen(), "layer: no animation skips the feedback exit delay");
+        } finally {
+            app.UnfreezeAnimClock(); app.SetRootControl(null); app.StopLoop(); app.canvas.Destroy(); App.SetFrameApp(previous);
+        }
+    }
+
+    static void LayerWindows() {
+        App previous = App.FrameApp();
+        App app = App.CreateOffscreen("window controls", 840, 580);
+        try {
+            app.SetChromeVisible(false);
+            app.reducedMotion = true;
+            app.FreezeAnimClock(1000);
+            Button origin = new Button("page");
+            app.SetRootControl(origin); origin.UseApp(app);
+            origin.MeasureTree(app); origin.Arrange(0, 0, 100, 40); origin.Focus(app);
+            Input draft = new Input(); draft.SetText("unsaved");
+            LayerHandle first = Layer.Open(app, new LayerOptions { Id = "one", Title = "Draft", Content = draft,
+                Width = 360, Height = 240, MaxMin = true, ShadeClose = true });
+            Modal m = (Modal)first.Root;
+            Card box = m.Box();
+            first.MoveTo(77, 83);
+            first.Maximize();
+            bool fills = first.IsFull() && box.bw == m.bw && box.bh == m.bh;
+            first.Restore();
+            Check(fills && box.bx == m.bx + 77 && box.by == m.by + 83 && box.bw == 360 && box.bh == 240,
+                "layer window: maximize restores the moved bounds");
+            first.MoveTo(999999, -2);
+            Check(box.bx + box.bw == m.bx + m.bw && box.by == m.by,
+                "layer window: position stays within content bounds");
+            first.MoveTo(77, 83);
+            Control title = box.ChildAt(0);
+            int hx = title.bx + title.bw / 2;
+            int hy = title.by + title.bh / 2;
+            app.ProcessOffscreenInput(2, hx, hy, 0, 0, 0, 0);
+            bool captured = app.GetCapturedPointer() == title;
+            app.ProcessOffscreenInput(9, 0, 0, 0, 0, 0, 0);
+            app.ProcessOffscreenInput(19, 0, 0, 0, 0, 0, 0);
+            app.ProcessOffscreenInput(1, hx + 80, hy, 0, 0, 0, 0);
+            Check(captured && app.GetCapturedPointer() == null && box.bx == m.bx + 77,
+                "layer window: losing window focus cancels title drag");
+            draft.Focus(app);
+            first.Minimize(); first.Minimize();
+            Check(first.IsOpen() && first.IsMinimized() && !app.overlayHost.TopIsModal() && origin.IsFocused(app)
+                && m.HitTest(400, 300) == null && !box.visible && app.KeyboardInputRoot() == origin,
+                "layer window: minimize releases the mask and returns page input");
+            Button menu = new Button("menu");
+            app.overlayHost.ShowAt(app, menu, 200, 100);
+            app.overlayHost.Hide(menu);
+            Check(first.IsMinimized() && app.overlayHost.Depth() == 1 && Layer.Find(app, "one") == first,
+                "layer window: page menu does not retire a minimized session");
+            LayerHandle second = Layer.Open(app, new LayerOptions { Id = "two", Title = "Second", MaxMin = true, Full = true });
+            first.Restore();
+            bool guarded = first.IsMinimized() && app.overlayHost.ActiveRoot() == second.Root;
+            second.Minimize();
+            Frame(app, origin, 1150);
+            Control one = m.ChildAt(1);
+            Control two = second.Root.ChildAt(1);
+            Check(guarded && first.IsMinimized() && second.IsMinimized() && two.bx >= one.bx + one.bw,
+                "layer window: two minimized sessions remain distinct behind newer dialogs");
+            int x = one.bx + one.bw / 2; int y = one.by + one.bh / 2;
+            app.ProcessOffscreenInput(2, x, y, 0, 0, 0, 0);
+            app.ProcessOffscreenInput(3, x, y, 0, 0, 0, 0);
+            app.DrainPosts();
+            Check(!first.IsMinimized() && second.IsMinimized() && draft.GetText() == "unsaved" && draft.IsFocused(app)
+                && box.bx == m.bx + 77 && box.by == m.by + 83,
+                "layer window: clicking an earlier title resumes its editor and position");
+            first.Close();
+            LayerHandle same = Layer.Open(app, new LayerOptions { Id = "two" });
+            Check(same == second && second.IsFull() && !second.IsMinimized() && app.overlayHost.Depth() == 1,
+                "layer window: reopening a minimized id resumes its prior full state");
+            second.Minimize(); second.Close(); second.Restore();
+            Check(!second.IsOpen() && app.overlayHost.Depth() == 0,
+                "layer window: closing a minimized session retires its restore action");
+            LayerHandle fixedPage = Layer.Open(app, new LayerOptions { Title = "Fixed", Movable = false, Width = 280 });
+            Card fixedBox = ((Modal)fixedPage.Root).Box();
+            Control header = fixedBox.ChildAt(0);
+            int initial = fixedBox.bx;
+            x = header.bx + header.bw / 2; y = header.by + header.bh / 2;
+            app.ProcessOffscreenInput(2, x, y, 0, 0, 0, 0);
+            app.ProcessOffscreenInput(1, x + 100, y, 0, 0, 0, 0);
+            app.ProcessOffscreenInput(3, x + 100, y, 0, 0, 0, 0);
+            Check(fixedBox.bx == initial && app.GetCapturedPointer() == null,
+                "layer window: movement can be disabled");
+            fixedPage.Close();
+        } finally {
+            app.UnfreezeAnimClock(); app.SetRootControl(null); app.StopLoop(); app.canvas.Destroy(); App.SetFrameApp(previous);
+        }
+    }
+
+    static void Main() {
+        Dispatcher.Init();
+        PopupSlidesIn();
+        ModalFadesIn();
+        DrawerSlidesIn();
+        MessageInAndOut();
+        MessageStackIndependence();
+        TooltipFades();
+        CollapseExpandsHeight();
+        CaretBlinks();
+        ReducedMotionSkipsIntro();
+        FeedbackLayers();
+        PopupSkins();
+        LayerService();
+        LayerAnimations();
+        LayerWindows();
+        Console.WriteLine("overlay motion ok");
+    }
+}

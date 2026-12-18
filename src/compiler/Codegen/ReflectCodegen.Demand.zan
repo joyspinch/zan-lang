@@ -1,0 +1,503 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Mir;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Codegen;
+
+// Partial extension of ReflectCodegen: which method-record thunks a closed-world program can
+// actually reach (Stage0 refl_method_needs_thunk). A thunk is only ever called through
+// zan_refl_invoke, which looks a row up by name (or index), so a method needs one only if some
+// reflective invoke can name it:
+//   - a literal name passed to Invoke*/InvokeStatic* or to a parameter annotated with
+//     [ReflectMethodName(paramIdx, arity)] (types/methods marked [ReflectClosedDispatch]
+//     invoke only those registered names without triggering open-world retention);
+//   - a computed name (any other non-literal invoke) can only spell a name that appears as a
+//     string literal somewhere in the program or an inline-HTML event handler (`@click="Foo"`),
+//     restricted to the arities such invokes pass;
+//     (DocWireRelay's handler names come from markup: literals and .html design documents);
+//   - an index-based InvokeAt row comes from FindMethod/enumeration, so it is treated like a
+//     computed name of that arity;
+//   - methods carrying user attributes (including explicit [Reflectable]) stay invocable.
+// Names assembled purely at runtime are unsupported for plain methods: mark them [Reflectable].
+public partial class ReflectCodegen {
+    private bool demandScanned;
+    private bool invokeAnyName;
+    private bool demandFields;
+    private bool demandFieldTypeName;
+    private bool demandFieldTypeInfo;
+    private bool demandFieldDeclAttrs;
+    private bool demandFieldCustomAttrs;
+    private bool demandMethods;
+    private bool demandMethodRetType;
+    private bool demandMethodParamTypes;
+    private bool demandMethodDeclAttrs;
+    private bool demandMethodCustomAttrs;
+    private bool demandCtors;
+    private bool demandCtorMeta;
+    private bool demandCtorParamTypes;
+    private ulong demandCtorArities;
+    private bool demandStaticFields;
+    private bool demandTypeDeclAttrs;
+    private bool demandTypeCustomAttrs;
+    private bool reflectAllTypes;
+    private HashSet<int> reflectedBaseSyms;
+    private HashSet<int> reflectedExactTypeIds;
+    private HashSet<string> invokeNames;
+    private HashSet<string> literalNames;
+    private ulong unknownInstArities;
+    private ulong unknownStaticArities;
+    /// --embed / package [embed] specs ("path" or "path=alias"); .html/.htm files and directories.
+    public List<string> EmbedSpecs;
+    /// Library (dll) output: callers outside this module may invoke anything.
+    public bool KeepAllMethodThunks;
+
+    private const ulong AllArities = 0xFFFFFFFFFFFFFFFFUL;
+
+    private bool MethodThunkDemanded(string name, bool isStatic, int paramCount, int attrNode) {
+        if (!this.invokeDemanded) { return false; }
+        if (this.KeepAllMethodThunks) { return true; }
+        this.EnsureDemandScan();
+        if (this.invokeAnyName) { return true; }
+        if (this.invokeNames.Contains(name)) { return true; }
+        if (ReflectCodegen.HasUserAttrs(this.mir.Arena, this.mir.Interner, attrNode)) { return true; }
+        ulong bit = (paramCount >= 0 && paramCount < 63) ? (1UL << paramCount) : AllArities;
+        ulong mask = isStatic ? this.unknownStaticArities : this.unknownInstArities;
+        if ((mask & bit) == 0) { return false; }
+        return this.literalNames.Contains(name);
+    }
+
+    private static bool IsCompilerAttrName(string n) {
+        return n == "DllImport" || n == "DllImportAttribute" || n == "MethodImpl" ||
+            n == "MethodImplAttribute" || n == "Export" || n == "UnmanagedCallersOnly" ||
+            n == "Intrinsic" || n == "IntrinsicAttribute";
+    }
+
+    private static bool HasUserAttrs(AstArena arena, StringInterner interner, int attrListNodeId) {
+        if (arena == null || interner == null || attrListNodeId < 0) { return false; }
+        AstNode listNode = arena.GetNode(attrListNodeId);
+        for (int i = 0; i < listNode.ListLen; i = i + 1) {
+            AstNode an = arena.GetNode(arena.GetChild(attrListNodeId, i));
+            if (an.Kind != AstKind.AttrNode || an.NameId <= 0) { continue; }
+            if (!ReflectCodegen.IsCompilerAttrName(interner.Get(an.NameId))) { return true; }
+        }
+        return false;
+    }
+
+    private void SetAllMetadataDemanded() {
+        this.demandFields = true;
+        this.demandFieldTypeName = true;
+        this.demandFieldTypeInfo = true;
+        this.demandFieldDeclAttrs = true;
+        this.demandFieldCustomAttrs = true;
+        this.demandMethods = true;
+        this.demandMethodRetType = true;
+        this.demandMethodParamTypes = true;
+        this.demandMethodDeclAttrs = true;
+        this.demandMethodCustomAttrs = true;
+        this.demandCtors = true;
+        this.demandCtorMeta = true;
+        this.demandCtorParamTypes = true;
+        this.demandCtorArities = AllArities;
+        this.demandStaticFields = true;
+        this.demandTypeDeclAttrs = true;
+        this.demandTypeCustomAttrs = true;
+    }
+
+    private void NoteMetadataIntrinsic(IntrinsicKind kind) {
+        if (kind == IntrinsicKind.ReflectTiFieldCount || kind == IntrinsicKind.ReflectTiGetFieldName ||
+            kind == IntrinsicKind.ReflectTiHasField || kind == IntrinsicKind.ReflectTiFindField ||
+            kind == IntrinsicKind.ReflectTiGetMemberValue ||
+            kind == IntrinsicKind.ReflectObjHasField ||
+            (kind >= IntrinsicKind.ReflectObjGetFieldInt && kind <= IntrinsicKind.ReflectObjSetFieldObjectAt)) {
+            this.demandFields = true;
+        }
+        if (kind == IntrinsicKind.ReflectTiGetFieldType) {
+            this.demandFields = true;
+            this.demandFieldTypeName = true;
+        } else if (kind == IntrinsicKind.ReflectTiGetFieldTypeInfo) {
+            this.demandFields = true;
+            this.demandFieldTypeInfo = true;
+            this.reflectAllTypes = true;
+        } else if (kind == IntrinsicKind.ReflectTiElemType || kind == IntrinsicKind.ReflectTiGetTypeArg) {
+            this.reflectAllTypes = true;
+        } else if (kind == IntrinsicKind.ReflectTiGetFieldDeclAttrs) {
+            this.demandFields = true;
+            this.demandFieldDeclAttrs = true;
+        } else if (kind == IntrinsicKind.ReflectTiGetFieldCustomAttrs) {
+            this.demandFields = true;
+            this.demandFieldCustomAttrs = true;
+        } else if (kind == IntrinsicKind.ReflectTiMethodCount || kind == IntrinsicKind.ReflectTiGetMethodName ||
+            kind == IntrinsicKind.ReflectTiGetMethodParamCount || kind == IntrinsicKind.ReflectTiHasMethod ||
+            kind == IntrinsicKind.ReflectTiFindMethod || kind == IntrinsicKind.ReflectTiIsMethodStatic ||
+            kind == IntrinsicKind.ReflectObjHasMethod ||
+            (kind >= IntrinsicKind.ReflectTiInvokeStatic && kind <= IntrinsicKind.ReflectTiInvokeStaticTask) ||
+            (kind >= IntrinsicKind.ReflectObjInvoke && kind <= IntrinsicKind.ReflectObjInvokeTaskAt)) {
+            this.demandMethods = true;
+        } else if (kind == IntrinsicKind.ReflectTiGetMethodRetType) {
+            this.demandMethods = true;
+            this.demandMethodRetType = true;
+        } else if (kind == IntrinsicKind.ReflectTiGetMethodParamType) {
+            this.demandMethods = true;
+            this.demandMethodParamTypes = true;
+        } else if (kind == IntrinsicKind.ReflectTiGetMethodDeclAttrs) {
+            this.demandMethods = true;
+            this.demandMethodDeclAttrs = true;
+        } else if (kind == IntrinsicKind.ReflectTiGetMethodCustomAttrs) {
+            this.demandMethods = true;
+            this.demandMethodCustomAttrs = true;
+        } else if (kind == IntrinsicKind.ReflectTiCtorCount || kind == IntrinsicKind.ReflectTiGetCtorParamCount) {
+            this.demandCtors = true;
+            this.demandCtorMeta = true;
+        } else if (kind == IntrinsicKind.ReflectTiCreateInstance) {
+            this.demandCtors = true;
+        } else if (kind == IntrinsicKind.ReflectTiGetCtorParamType) {
+            this.demandCtors = true;
+            this.demandCtorMeta = true;
+            this.demandCtorParamTypes = true;
+        } else if (kind >= IntrinsicKind.ReflectTiGetSFieldInt && kind <= IntrinsicKind.ReflectTiSetSFieldObject) {
+            this.demandStaticFields = true;
+        } else if (kind == IntrinsicKind.ReflectTiGetDeclAttrs) {
+            this.demandTypeDeclAttrs = true;
+        } else if (kind == IntrinsicKind.ReflectTiGetCustomAttrs) {
+            this.demandTypeCustomAttrs = true;
+        }
+    }
+
+    public void EnsureDemandScan() {
+        if (this.demandScanned) { return; }
+        this.demandScanned = true;
+        this.invokeNames = new HashSet<string>();
+        this.literalNames = new HashSet<string>();
+        this.reflectedBaseSyms = new HashSet<int>();
+        this.reflectedExactTypeIds = new HashSet<int>();
+        this.reflectAllTypes = false;
+
+        if (this.KeepAllMethodThunks || this.ShardedUnit || this.mir.Symbols == null || this.mir.Interner == null) {
+            this.invokeAnyName = true;
+            this.reflectAllTypes = true;
+            this.SetAllMetadataDemanded();
+            return;
+        }
+        for (int fi = 0; fi < this.mir.Funcs.Count; fi = fi + 1) {
+            MirFunc f = this.mir.Funcs[fi];
+            if (f == null || f.IsPruned || f.IsExtern || f.Blocks == null) { continue; }
+            for (int bi = 0; bi < f.Blocks.Count; bi = bi + 1) {
+                MirBlock blk = f.Blocks[bi];
+                for (int ii = 0; ii < blk.Insts.Count; ii = ii + 1) {
+                    MirInst inst = blk.Insts[ii];
+                    if (inst.Op == MirOp.ConstString) {
+                        if (inst.StrId > 0) { this.NoteLiteral(this.mir.Interner.Get(inst.StrId)); }
+                    } else if (inst.Op == MirOp.TypeOf) {
+                        if ((inst.Flags & MirInstFlags.GctxSlot()) == 0 && inst.FieldIdx > 0) {
+                            this.NoteReflectedExactType(inst.FieldIdx);
+                        }
+                    } else if (inst.Op == MirOp.Call) {
+                        this.NoteDemandCall(f, inst);
+                    }
+                }
+                if (blk.Term.Kind == MirTermKind.Invoke) {
+                    int termSymId = blk.Term.CallSymId;
+                    if ((blk.Term.Flags & MirInstFlags.DirectFuncId()) != 0) {
+                        if (termSymId >= 0 && termSymId < this.mir.Funcs.Count && this.mir.Funcs[termSymId] != null) {
+                            termSymId = this.mir.Funcs[termSymId].SymId;
+                        } else {
+                            termSymId = 0;
+                        }
+                    }
+                    if (termSymId > 0) {
+                        IntrinsicKind tik = IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, termSymId);
+                        if (IntrinsicCatalog.IsReflect(tik)) {
+                            this.NoteMetadataIntrinsic(tik);
+                            if (tik == IntrinsicKind.ReflectTiCreateInstance) {
+                                this.NoteCreateInstanceArity(f, blk.Term.ArgStart, blk.Term.ArgLen);
+                            }
+                            if (tik >= IntrinsicKind.ReflectObjGetType && tik <= IntrinsicKind.ReflectObjInvokeTaskAt) {
+                                this.reflectAllTypes = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (this.mir.GenericGctxs != null) {
+            for (int gi = 0; gi < this.mir.GenericGctxs.Count; gi = gi + 1) {
+                MirGctxCallInstance gc = this.mir.GenericGctxs[gi];
+                if (gc == null || gc.Slots == null) { continue; }
+                for (int si = 0; si < gc.Slots.Count; si = si + 1) {
+                    MirGctxSlotDesc sd = gc.Slots[si];
+                    if (sd != null && sd.Kind == MirGctxSlotKind.TypeInfo && sd.ResolvedTypeId > 0) {
+                        this.NoteReflectedExactType(sd.ResolvedTypeId);
+                    }
+                }
+            }
+        }
+    }
+
+    private void NoteReflectedExactType(int typeId) {
+        if (typeId <= 0 || this.mir.Types == null) { return; }
+        this.reflectedExactTypeIds.Add(typeId);
+        SemaType ti = this.mir.Types.GetType(typeId);
+        if ((ti.Kind == TypeKind.Class || ti.Kind == TypeKind.Struct || ti.Kind == TypeKind.Enum) && ti.SymId > 0) {
+            if (typeId == this.mir.Types.TypeObject) {
+                this.reflectAllTypes = true;
+            } else {
+                this.reflectedBaseSyms.Add(ti.SymId);
+            }
+        } else if (ti.Kind == TypeKind.GenericInst) {
+            MirGenericSpec sp = this.mir.FindGenericSpec(typeId);
+            if (sp != null && sp.TemplateSymId > 0) {
+                this.reflectedBaseSyms.Add(sp.TemplateSymId);
+            } else if (ti.SymId > 0) {
+                this.reflectedBaseSyms.Add(ti.SymId);
+            }
+        }
+    }
+
+    private void NoteReflectReceiverType(MirFunc f, MirInst inst) {
+        if (this.reflectAllTypes) { return; }
+        if (f == null || inst.ArgLen <= 0 || inst.ArgStart < 0 || inst.ArgStart >= f.ArgPool.Count || this.mir.Types == null) {
+            this.reflectAllTypes = true;
+            return;
+        }
+        int loc = f.ArgPool[inst.ArgStart];
+        for (int depth = 0; depth < 6; depth = depth + 1) {
+            if (loc < 0 || loc >= f.Locals.Count) {
+                this.reflectAllTypes = true;
+                return;
+            }
+            int tid = f.Locals[loc].TypeId;
+            if (tid <= 0) {
+                this.reflectAllTypes = true;
+                return;
+            }
+            SemaType ti = this.mir.Types.GetType(tid);
+            if ((ti.Kind == TypeKind.Class || ti.Kind == TypeKind.Struct || ti.Kind == TypeKind.Enum) && ti.SymId > 0) {
+                if (tid != this.mir.Types.TypeObject) {
+                    this.reflectedExactTypeIds.Add(tid);
+                    this.reflectedBaseSyms.Add(ti.SymId);
+                    return;
+                }
+            } else if (ti.Kind == TypeKind.GenericInst) {
+                this.NoteReflectedExactType(tid);
+                return;
+            } else if (ti.Kind == TypeKind.String || ti.Kind == TypeKind.Array || ti.Kind == TypeKind.Nullable ||
+                       this.mir.Types.IsValueType(tid)) {
+                this.reflectedExactTypeIds.Add(tid);
+                return;
+            }
+            if (ti.Kind != TypeKind.Object && ti.Kind != TypeKind.Interface) {
+                this.reflectAllTypes = true;
+                return;
+            }
+            int defCount = 0;
+            int prevLoc = -1;
+            for (int b = 0; b < f.Blocks.Count; b = b + 1) {
+                MirBlock blk = f.Blocks[b];
+                for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                    MirInst ins = blk.Insts[i];
+                    if (ins.DstLocal != loc) { continue; }
+                    defCount = defCount + 1;
+                    if (defCount > 1) {
+                        this.reflectAllTypes = true;
+                        return;
+                    }
+                    if ((ins.Op == MirOp.Copy || ins.Op == MirOp.Move || ins.Op == MirOp.Cast) && ins.SrcA >= 0) {
+                        prevLoc = ins.SrcA;
+                    } else {
+                        this.reflectAllTypes = true;
+                        return;
+                    }
+                }
+            }
+            if (defCount != 1 || prevLoc < 0 || prevLoc == loc) {
+                this.reflectAllTypes = true;
+                return;
+            }
+            loc = prevLoc;
+        }
+        this.reflectAllTypes = true;
+    }
+
+    private bool IsTypeReflected(int typeId) {
+        this.EnsureDemandScan();
+        if (this.reflectAllTypes) { return true; }
+        if (typeId <= 0 || this.mir.Types == null) { return false; }
+        if (this.reflectedExactTypeIds.Contains(typeId)) { return true; }
+        SemaType ti = this.mir.Types.GetType(typeId);
+        if (ti.SymId > 0 && this.mir.Symbols != null) {
+            Symbol selfSym = this.mir.Symbols.GetSymbol(ti.SymId);
+            if (selfSym.IsValid() && (selfSym.ExtraFlags & SymExtraFlags.Reflectable()) != 0) { return true; }
+        }
+        if (this.reflectedBaseSyms.IsEmpty() || this.mir.Symbols == null) { return false; }
+        int cur = 0;
+        if (ti.Kind == TypeKind.GenericInst) {
+            MirGenericSpec sp = this.mir.FindGenericSpec(typeId);
+            cur = (sp != null && sp.TemplateSymId > 0) ? sp.TemplateSymId : ti.SymId;
+        } else {
+            cur = ti.SymId;
+        }
+        int guard = 0;
+        while (cur > 0 && guard < 32) {
+            guard = guard + 1;
+            if (this.reflectedBaseSyms.Contains(cur)) { return true; }
+            Symbol s = this.mir.Symbols.GetSymbol(cur);
+            if (!s.IsValid() || s.BaseSymId <= 0 || s.BaseSymId == cur) { break; }
+            cur = s.BaseSymId;
+        }
+        return false;
+    }
+
+    private void NoteLiteral(string text) {
+        if (ReflectCodegen.IsIdentifierText(text)) {
+            this.literalNames.Add(text);
+        }
+    }
+
+    private static bool IsIdentChar(char c, bool first) {
+        return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (!first && c >= '0' && c <= '9') || (int)c >= 0x80;
+    }
+
+    private static bool IsIdentifierText(string s) {
+        if (s.Length == 0 || s.Length > 255) { return false; }
+        for (int i = 0; i < s.Length; i = i + 1) {
+            if (!ReflectCodegen.IsIdentChar(s[i], i == 0)) { return false; }
+        }
+        return true;
+    }
+
+    private void NoteDemandCall(MirFunc f, MirInst inst) {
+        int symId = inst.SymId;
+        if ((inst.Flags & MirInstFlags.DirectFuncId()) != 0) {
+            if (symId < 0 || symId >= this.mir.Funcs.Count || this.mir.Funcs[symId] == null) { return; }
+            symId = this.mir.Funcs[symId].SymId;
+        }
+        if (symId <= 0) { return; }
+        Symbol cs = this.mir.Symbols.GetSymbol(symId);
+        IntrinsicKind kind = IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, symId);
+        if (kind != IntrinsicKind.None) {
+            if (IntrinsicCatalog.IsReflect(kind)) {
+                this.NoteMetadataIntrinsic(kind);
+                if (kind == IntrinsicKind.ReflectTiCreateInstance) {
+                    this.NoteCreateInstanceArity(f, inst.ArgStart, inst.ArgLen);
+                }
+                if (kind >= IntrinsicKind.ReflectObjGetType && kind <= IntrinsicKind.ReflectObjInvokeTaskAt) {
+                    this.NoteReflectReceiverType(f, inst);
+                }
+            }
+            this.NoteInvokeIntrinsic(f, inst, kind);
+            return;
+        }
+        // Methods carrying [ReflectMethodName(paramIdx, arity)] register reflective targets.
+        List<int> regs = this.mir.Symbols.GetReflectNameArgs(symId);
+        if (regs == null || regs.Count == 0) { return; }
+        int skip = cs.IsStatic() ? 0 : 1;
+        for (int r = 0; r < regs.Count; r = r + 1) {
+            int pIdx = SymbolTable.ReflectNameArgParam(regs[r]);
+            int arity = SymbolTable.ReflectNameArgArity(regs[r]);
+            this.NoteNameArg(f, inst, skip + pIdx, arity, false);
+        }
+    }
+
+    private void NoteInvokeIntrinsic(MirFunc f, MirInst inst, IntrinsicKind kind) {
+        int k = (int)kind;
+        bool isStatic = k >= (int)IntrinsicKind.ReflectTiInvokeStatic && k <= (int)IntrinsicKind.ReflectTiInvokeStaticTask;
+        bool byName = k >= (int)IntrinsicKind.ReflectObjInvoke && k <= (int)IntrinsicKind.ReflectObjInvokeTask;
+        bool byIndex = k >= (int)IntrinsicKind.ReflectObjInvokeAt && k <= (int)IntrinsicKind.ReflectObjInvokeTaskAt;
+        if (!isStatic && !byName && !byIndex) { return; }
+        int arity = inst.ArgLen - 2;
+        if (arity == 1) {
+            int a0 = f.ArgPool[inst.ArgStart + 2];
+            if (this.mir.Types.GetType(f.Locals[a0].TypeId).Kind == TypeKind.Array) { arity = -1; }
+        }
+        if (this.IsClosedDispatchFunc(f)) {
+            // Closed dispatch: invokes only names registered via [ReflectMethodName].
+            return;
+        }
+        if (byIndex) {
+            // The row index came from FindMethod/enumeration over names: any same-arity method
+            // whose name the program spells (Stage0 refl_note_invoke_unknown_arity).
+            this.unknownInstArities = this.unknownInstArities | ReflectCodegen.ArityBit(arity);
+            return;
+        }
+        this.NoteNameArg(f, inst, 1, arity, isStatic);
+    }
+
+    private static ulong ArityBit(int arity) {
+        return (arity >= 0 && arity < 63) ? (1UL << arity) : AllArities;
+    }
+
+    private void NoteCreateInstanceArity(MirFunc f, int argStart, int argLen) {
+        int arity = argLen - 1;
+        if (arity < 0) { arity = 0; }
+        if (arity == 1 && f != null && argStart + 1 >= 0 && argStart + 1 < f.ArgPool.Count && this.mir.Types != null) {
+            int a0 = f.ArgPool[argStart + 1];
+            if (a0 >= 0 && a0 < f.Locals.Count && this.mir.Types.GetType(f.Locals[a0].TypeId).Kind == TypeKind.Array) {
+                arity = -1;
+            }
+        }
+        this.demandCtorArities = this.demandCtorArities | ReflectCodegen.ArityBit(arity);
+    }
+
+    private bool CtorThunkArityDemanded(int paramCount) {
+        if (this.KeepAllMethodThunks || this.ShardedUnit) { return true; }
+        return (this.demandCtorArities & ReflectCodegen.ArityBit(paramCount)) != 0UL;
+    }
+
+    private void NoteNameArg(MirFunc f, MirInst inst, int argIdx, int arity, bool isStatic) {
+        if (argIdx >= inst.ArgLen) { return; }
+        string lit = this.ResolveConstStr(f, f.ArgPool[inst.ArgStart + argIdx], 0);
+        if (lit != null) {
+            if (lit.Length > 0) { this.invokeNames.Add(lit); }
+            return;
+        }
+        ulong bit = ReflectCodegen.ArityBit(arity);
+        if (isStatic) {
+            this.unknownStaticArities = this.unknownStaticArities | bit;
+        } else {
+            this.unknownInstArities = this.unknownInstArities | bit;
+        }
+    }
+
+    private bool IsClosedDispatchFunc(MirFunc f) {
+        if (f == null || this.mir.Symbols == null) { return false; }
+        if (f.SymId > 0) {
+            Symbol fs = this.mir.Symbols.GetSymbol(f.SymId);
+            if (fs.IsValid() && (fs.ExtraFlags & SymExtraFlags.ReflectClosedDispatch()) != 0) { return true; }
+            if (fs.IsValid() && fs.ParentSymId > 0) {
+                Symbol os = this.mir.Symbols.GetSymbol(fs.ParentSymId);
+                if (os.IsValid() && (os.ExtraFlags & SymExtraFlags.ReflectClosedDispatch()) != 0) { return true; }
+            }
+        }
+        return false;
+    }
+
+    // The literal a local holds, when its only definition is a string constant (through at most
+    // a few copies); null when computed or multiply defined.
+    private string ResolveConstStr(MirFunc f, int local, int depth) {
+        if (local < 0 || depth > 4) { return null; }
+        int defs = 0;
+        MirInst def = new MirInst(MirOp.Nop, SourceSpan.Invalid());
+        for (int bi = 0; bi < f.Blocks.Count; bi = bi + 1) {
+            MirBlock blk = f.Blocks[bi];
+            for (int ii = 0; ii < blk.Insts.Count; ii = ii + 1) {
+                if (blk.Insts[ii].DstLocal == local) {
+                    defs = defs + 1;
+                    def = blk.Insts[ii];
+                }
+            }
+        }
+        if (defs != 1) { return null; }
+        if (def.Op == MirOp.ConstString) {
+            return def.StrId > 0 ? this.mir.Interner.Get(def.StrId) : "";
+        }
+        if (def.Op == MirOp.Copy || def.Op == MirOp.Move) {
+            return this.ResolveConstStr(f, def.SrcA, depth + 1);
+        }
+        return null;
+    }
+}

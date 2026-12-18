@@ -1,0 +1,180 @@
+using System;
+using System.Collections.Generic;
+
+// zanc2 async exception-path ownership and related async semantics:
+//  - a call that throws inside an async body releases the owned locals / temps of the
+//    scopes it leaves (incl. captured cells), on both the eager and the resumed path;
+//  - a faulted `await` rethrows with the same cleanup;
+//  - a pending `return` value carried through a finally is released when the finally
+//    transfers away (continue / goto / throw) instead of returning it;
+//  - `r.M(r = other)` calls M on the receiver evaluated before the arguments;
+//  - async iterators (`async IAsyncEnumerable<T>` + `yield`) and `await foreach`,
+//    including early `break` (Dispose) and `yield break`.
+
+delegate int NodeRead();
+
+class Node {
+    public int Value;
+    public Node(int v) { Value = v; }
+}
+
+class Sink {
+    public string Name;
+    public Sink(string n) { Name = n; }
+    public void Put(int v) { Console.WriteLine(Name + ":" + Convert.ToString(v)); }
+}
+
+class Program {
+    static WeakReference<Node> watch;
+    static int hits;
+
+    static void Fail() { throw new Exception("boom"); }
+    static Node FailNode() { Fail(); return null; }
+
+    static async int Faulted() {
+        await Task.Yield();
+        throw new Exception("faulted");
+    }
+
+    static async int CallThrows(Node keep, bool afterAwait) {
+        int seen = 0;
+        try {
+            Node owned = new Node(7);
+            watch = new WeakReference<Node>(owned);
+            NodeRead read = () => owned.Value;
+            if (afterAwait) { await Task.Yield(); }
+            seen = read();
+            Node pending = FailNode();
+        } catch {
+            Console.WriteLine("call owner released=" + Convert.ToString(!watch.IsAlive));
+        }
+        return seen + keep.Value;
+    }
+
+    static async int AwaitThrows() {
+        try {
+            Node owned = new Node(8);
+            watch = new WeakReference<Node>(owned);
+            int v = await Faulted();
+            Console.WriteLine("unreachable " + Convert.ToString(v + owned.Value));
+        } catch (Exception e) {
+            Console.WriteLine(e.Message + " owner released=" + Convert.ToString(!watch.IsAlive));
+        }
+        return 0;
+    }
+
+    static async Node ContinueDiscards() {
+        for (int i = 0; i < 2; i++) {
+            try {
+                Node n = new Node(i);
+                watch = new WeakReference<Node>(n);
+                return n;
+            } finally {
+                await Task.Yield();
+                hits = hits + 1;
+                continue;
+            }
+        }
+        return null;
+    }
+
+    static async Node ThrowDiscards(Node payload) {
+        try { return payload; }
+        finally {
+            await Task.Yield();
+            throw new Exception("finally wins");
+        }
+    }
+
+    static async int Number() {
+        await Task.Delay(1);
+        return 5;
+    }
+
+    static async IAsyncEnumerable<int> Count(int limit) {
+        for (int i = 1; i <= limit; i = i + 1) {
+            await Task.Yield();
+            if (i > 4) { yield break; }
+            yield return i;
+        }
+    }
+
+    static async IAsyncEnumerable<string> Words() {
+        await Task.Yield();
+        yield return "a";
+        yield return "b";
+        await Task.Yield();
+        yield return "c";
+    }
+
+    static Result<int, int> Parse(int tag, int n) {
+        if (n < 0) { return Result<int, int>.Err(-tag); }
+        return Result<int, int>.Ok(n);
+    }
+
+    static Result<int, int> Sum(int a, int b) {
+        try {
+            int x = Parse(1, a)?;
+            int y = Parse(2, b)?;
+            return Result<int, int>.Ok(x + y);
+        } finally {
+            hits = hits + 1;
+        }
+    }
+
+    static async Result<int, int> SumAsync(int a) {
+        await Task.Yield();
+        int x = Parse(3, a)?;
+        return Result<int, int>.Ok(x * 2);
+    }
+
+    static string Show(Result<int, int> r) {
+        switch (r) {
+            case Result<int, int>.Ok(var v): return "ok:" + Convert.ToString(v);
+            case Result<int, int>.Err(var e): return "err:" + Convert.ToString(e);
+        }
+        return "?";
+    }
+
+    static async void Main() {
+        Node keep = new Node(100);
+        Console.WriteLine(await CallThrows(keep, false));
+        Console.WriteLine(await CallThrows(keep, true));
+        await AwaitThrows();
+
+        Node r = await ContinueDiscards();
+        Console.WriteLine("continue result null=" + Convert.ToString(r == null) + " hits=" + Convert.ToString(hits) +
+            " last released=" + Convert.ToString(!watch.IsAlive));
+
+        Node payload = new Node(9);
+        WeakReference<Node> payloadWatch = new WeakReference<Node>(payload);
+        try { Node ignored = await ThrowDiscards(payload); }
+        catch (Exception e) { Console.WriteLine(e.Message); }
+        payload = null;
+        Console.WriteLine("pending return released=" + Convert.ToString(!payloadWatch.IsAlive));
+
+        {
+            Sink s = new Sink("first");
+            s.Put(await Number() + (s = new Sink("second")).Name.Length);
+            s.Put(1);
+        }
+
+        int sum = 0;
+        await foreach (int v in Count(10)) { sum = sum + v; }
+        Console.WriteLine("sum=" + Convert.ToString(sum));
+        int early = 0;
+        await foreach (int v in Count(10)) {
+            early = early + v;
+            if (v == 2) { break; }
+        }
+        Console.WriteLine("early=" + Convert.ToString(early));
+        string joined = "";
+        await foreach (var w in Words()) { joined = joined + w; }
+        Console.WriteLine("words=" + joined);
+        hits = 0;
+        Console.WriteLine(Show(Sum(2, 3)) + " " + Show(Sum(2, -3)) + " finally=" + Convert.ToString(hits));
+        Console.WriteLine(Show(await SumAsync(4)) + " " + Show(await SumAsync(-4)));
+        watch = null;
+        Console.WriteLine("done");
+    }
+}

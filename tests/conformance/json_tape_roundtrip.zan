@@ -1,0 +1,167 @@
+using System;
+using System.Collections.Generic;
+using Zan.Json;
+using System.Text;
+namespace Conf;
+class Program {
+    static int visited;
+
+    static void CountVisit(int slot) { visited = visited + 1; }
+
+    static int SumArray(JsonDoc d, int at) {
+        int sum = 0;
+        d.ForEachChild(at, (c) => { sum = sum + d.IntAt(c, 0); });
+        return sum;
+    }
+
+    static int Caught(string src) {
+        try {
+            JsonDoc.Parse(src);
+        } catch (JsonException e) {
+            if (Convert.ToString(e.Message).StartsWith("Malformed JSON at position ")) { return 1; }
+            return 2;
+        }
+        return 0;
+    }
+    static void Check(bool ok, string message) {
+        if (!ok) { throw new Exception(message); }
+    }
+
+    static void CheckSliceBounds() {
+        string payload = "{\"number\":42,\"escaped\":\"a\\tb\"}";
+        byte[] packet = Encoding.GetBytes("prefix" + payload + "                                        end");
+        JsonDoc sliced = JsonDoc.ParseBytes(packet, 6, payload.Length);
+        Check(sliced.IntAt(sliced.Get(sliced.root, "number"), -1) == 42, "slice number");
+        Check(sliced.StrAt(sliced.Get(sliced.root, "escaped"), "") == "a\tb", "slice escape");
+
+        byte[] literal = Encoding.GetBytes("true");
+        Check(JsonDoc.ParseBytes(literal, 0, 4).BoolAt(0, false), "exact buffer");
+        bool caught = false;
+        try {
+            JsonDoc.ParseBytes(literal, 0, 3);
+        } catch (JsonException e) {
+            caught = e.Message == "Malformed JSON at position 0";
+        }
+        Check(caught, "literal crossed the slice end");
+
+        string padding = " \t\n\r \t\n\r \t\n\r \t\n\r \t\n\r \t\n\r \t\n\r \t\n\r";
+        string run = "abcdefghijklmnopqrstuvwxy0123456789";
+        string padded = padding + "\"" + run + "\"" + padding;
+        JsonDoc scanned = JsonDoc.ParseBytes(Encoding.GetBytes(padded), 0, padded.Length);
+        Check(scanned.StrAt(scanned.root, "") == run, "vector string scan");
+        JsonDoc.Parse("{\"number\":0}");
+        Check(scanned.StrAt(scanned.root, "") == run, "durable tape reused scratch slots");
+    }
+
+    static void CheckProperties() {
+        string source = "{\"\\u0069d\":1,\"id\":2,\"child\":{\"x\":3},\"\\u0065\":\"a\\nb\"}";
+        JsonDoc.ParseScoped(source, (doc) => {
+            Check(doc.PathInt("id", -1) == 1, "first duplicate escape key");
+            Check(doc.StrAt(doc.Get("e"), "") == "a\nb", "escaped key and value");
+            int key = doc.FirstProperty(doc.root);
+            Check(doc.PropertyNameView(key).Equals("id"), "decoded property name");
+            key = doc.NextProperty(key);
+            Check(doc.PropertyNameView(key).Equals("id"), "duplicate in source order");
+            Check(doc.IntAt(doc.PropertyValue(key), -1) == 2, "duplicate value");
+            key = doc.NextProperty(key);
+            Check(doc.PropertyNameView(key).Equals("child"), "nested property");
+            key = doc.NextProperty(key);
+            Check(doc.PropertyNameView(key).Equals("e") && doc.NextProperty(key) < 0, "property chain stops at owner");
+        });
+        Check(JsonDoc.Parse(source).PathInt("id", -1) == 1, "owned escape key");
+        Check(Caught("{\"s\":\"bad\\q\"}") == 1, "invalid escape after fast prefix");
+    }
+
+    static void CheckObjectIndex() {
+        string source = "{\"object\":{\"\\u0069d\":1,\"id\":2,\"\":3,\"雪\":4,\"n\\u0000a\":5,\"n\\u0000b\":6,\"a\":7,\"b\":8,\"c\":9,\"d\":10},\"empty\":{}}";
+        JsonDoc.ParseScopedDeferred(source, (doc) => {
+            int at = doc.Get("object");
+            JsonObjectIndex index = doc.IndexObject(at);
+            Check(index != null, "index nested object");
+            for (int p = doc.FirstProperty(at); p >= 0; p = doc.NextProperty(p)) {
+                string key = doc.PropertyName(p);
+                Check(doc.PropertyNameView(p).Equals(key) && index.Get(key) == doc.Get(at, key), "indexed key matches tape");
+            }
+            Check(doc.IntAt(index.Get("id"), -1) == 1, "indexed duplicate finds first value");
+            Check(doc.IntAt(index.Get("n\u0000b"), -1) == 6, "indexed key preserves embedded NUL");
+            Check(index.Get("missing") == -1 && index.Get(null) == -1, "indexed misses");
+            Check(doc.IndexObject(doc.Get("empty")).Get("") == -1, "empty object index");
+            Check(doc.IndexObject(index.Get("id")) == null && doc.IndexObject(-1) == null, "reject non-object slots");
+        });
+    }
+
+    static void CheckIndexCollisions() {
+        // All 33 names hash to the same initial bucket in this 128-bucket table.
+        List<string> keys = "key0025 key0042 key0092 key0115 key0172 key0199 key0247 key0337 key0632 key0643 key0657 key0666 key0685 key0712 key0726 key0775 key0796 key0925 key1018 key1168 key1239 key1322 key1371 key1421 key1681 key1898 key2170 key2181 key2266 key2356 key2382 key2456 key2526".Split(' ');
+        JsonWriter writer = new JsonWriter();
+        writer.WriteStartObject();
+        for (int i = 0; i < keys.Count; i++) { writer.WritePropertyName(keys[i]).WriteInt(i); }
+        writer.WriteEndObject();
+        JsonDoc doc = JsonDoc.Parse(writer.ToString());
+        JsonObjectIndex index = doc.IndexObject(doc.root);
+        for (int i = 0; i < keys.Count; i++) {
+            Check(doc.IntAt(index.Get(keys[i]), -1) == i, "collision index returns the right value");
+        }
+        Check(index.Get("missing") == -1, "collision index miss");
+    }
+
+    static void Main() {
+        CheckSliceBounds();
+        CheckProperties();
+        CheckObjectIndex();
+        CheckIndexCollisions();
+        // a"b\c<newline><tab>你好
+        string src = "{\"s\":\"a\\\"b\\\\c\n\t\u4F60\u597D\",\"i\":42,\"neg\":-17,\"big\":9007199254740993,\"f\":3.5,\"e\":1e3,\"t\":true,\"fa\":false,\"nul\":null,\"arr\":[1,[2,3],{\"k\":\"v\"},[],{}],\"obj\":{\"a\":{\"b\":{\"c\":1}}}}";
+        JsonDoc doc = JsonDoc.Parse(src);
+        Console.WriteLine(Convert.ToString(doc.KindAt(doc.root)));
+        Console.WriteLine(doc.StrAt(doc.Get(doc.root, "s"), ""));
+        Console.WriteLine(Convert.ToString(doc.IntAt(doc.Get(doc.root, "i"), 0)));
+        Console.WriteLine(Convert.ToString(doc.LongAt(doc.Get(doc.root, "big"), 0L)));
+        Console.WriteLine(Convert.ToString(doc.DoubleAt(doc.Get(doc.root, "f"), 0.0)));
+        Console.WriteLine(Convert.ToString(doc.BoolAt(doc.Get(doc.root, "t"), false)));
+        Console.WriteLine(Convert.ToString(doc.BoolAt(doc.Get(doc.root, "fa"), true)));
+        Console.WriteLine(Convert.ToString(doc.Has(doc.root, "nul")));
+        Console.WriteLine(Convert.ToString(doc.Count(doc.Get(doc.root, "arr"))));
+        int arr = doc.Get(doc.root, "arr");
+        Console.WriteLine(Convert.ToString(doc.IntAt(doc.At(arr, 0), -1)));
+        Console.WriteLine(Convert.ToString(doc.KindAt(doc.At(arr, 1))));
+        int inner = doc.At(arr, 1);
+        Console.WriteLine(Convert.ToString(doc.IntAt(doc.At(inner, 1), -1)));
+        int on = doc.At(arr, 2);
+        Console.WriteLine(doc.StrAt(doc.Get(on, "k"), "miss"));
+        int oa = doc.Get(doc.root, "obj");
+        int ob = doc.Get(oa, "a");
+        int oc = doc.Get(ob, "b");
+        Console.WriteLine(Convert.ToString(doc.IntAt(doc.Get(oc, "c"), -1)));
+        Console.WriteLine(Convert.ToString(Caught("{\"a\":}")));
+        Console.WriteLine(Convert.ToString(Caught("[1,2")));
+        Console.WriteLine(Convert.ToString(Caught("{\"a\":1} x")));
+        Console.WriteLine(Convert.ToString(Caught("nul")));
+        Console.WriteLine(Convert.ToString(Caught("")));
+        Console.WriteLine(Convert.ToString(Caught("{\"a\":1\"b\":2}")));
+        // 尾部孤立反斜杠：在转义物化里必须快速报错收口，不得挂死。
+        Console.WriteLine(Convert.ToString(Caught("\"a\\")));
+        string once = doc.ToJson();
+        JsonDoc doc2 = JsonDoc.Parse(once);
+        string twice = doc2.ToJson();
+        Console.WriteLine(Convert.ToString(twice == once));
+        Console.WriteLine(Convert.ToString(doc2.LongAt(doc2.Get(doc2.root, "big"), 0L)));
+        visited = 0;
+        doc.ForEachChild(doc.Get(doc.root, "arr"), Program.CountVisit);
+        Console.WriteLine(Convert.ToString(visited));
+        Console.WriteLine(Convert.ToString(SumArray(doc, doc.Get(doc.root, "arr"))));
+        string keys = "";
+        JsonDoc obj = JsonDoc.Parse("{\"b\":1,\"a\":2}");
+        obj.ForEachChild(obj.root, (c) => { });
+        int first = obj.FirstChild(obj.root);
+        keys = obj.KeyAt(obj.root, 0) + "=" + Convert.ToString(obj.IntAt(first, -1));
+        Console.WriteLine(keys);
+        Console.WriteLine(Convert.ToString(obj.KeyAt(obj.root, 1)));
+        Console.WriteLine(Convert.ToString(obj.IntAt(obj.ValAt(obj.root, 1), -1)));
+        JsonDoc scalar = JsonDoc.Parse("42");
+        visited = 0;
+        scalar.ForEachChild(scalar.root, Program.CountVisit);
+        scalar.ForEachChild(scalar.root, null);
+        Console.WriteLine(Convert.ToString(visited));
+    }
+}

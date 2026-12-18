@@ -1,0 +1,236 @@
+using System;
+using System.Text;
+
+namespace Zan.Data.ZanDb;
+
+// 表结构元数据
+public class RecordSchema {
+    public List<RecordColumn> columns;
+    public int rowBytes; // 定长行宽（4 字节对齐）
+    internal bool hasVarCols;
+    private Dictionary<string, RecordColumn> exactMap;
+    private Dictionary<string, RecordColumn> lowerMap;
+    private int cachedColCount;
+    private object syncLock;
+
+    public RecordSchema() {
+        this.columns = new List<RecordColumn>();
+        this.rowBytes = 4; // 保留前 4 字节：flags(1B, 1=有效/0=墓碑) + 3B 保留对齐
+        this.hasVarCols = false;
+        this.exactMap = null;
+        this.lowerMap = null;
+        this.cachedColCount = -1;
+        this.syncLock = new object();
+    }
+
+    public void AddInt32(string name) {
+        int off = this.rowBytes;
+        int dt = RecordDataType.Int32 > 0 ? RecordDataType.Int32 : 1;
+        this.columns.Add(new RecordColumn(name, dt, 4, off));
+        this.rowBytes = this.rowBytes + 4;
+    }
+
+    public void AddInt64(string name) {
+        int rem = this.rowBytes % 8;
+        if (rem != 0) { this.rowBytes = this.rowBytes + (8 - rem); }
+        int off = this.rowBytes;
+        int dt = RecordDataType.Int64 > 0 ? RecordDataType.Int64 : 2;
+        this.columns.Add(new RecordColumn(name, dt, 8, off));
+        this.rowBytes = this.rowBytes + 8;
+    }
+
+    public void AddFloat32(string name) {
+        int off = this.rowBytes;
+        int dt = RecordDataType.Float32 > 0 ? RecordDataType.Float32 : 3;
+        this.columns.Add(new RecordColumn(name, dt, 4, off));
+        this.rowBytes = this.rowBytes + 4;
+    }
+
+    public void AddFloat64(string name) {
+        int rem = this.rowBytes % 8;
+        if (rem != 0) { this.rowBytes = this.rowBytes + (8 - rem); }
+        int off = this.rowBytes;
+        int dt = RecordDataType.Float64 > 0 ? RecordDataType.Float64 : 4;
+        this.columns.Add(new RecordColumn(name, dt, 8, off));
+        this.rowBytes = this.rowBytes + 8;
+    }
+
+    public void AddFixedStr(string name, int maxBytes) {
+        if (maxBytes <= 0) {
+            throw new ArgumentException("maxBytes must be positive");
+        }
+        int rem = maxBytes % 4;
+        int aligned = rem == 0 ? maxBytes : maxBytes + (4 - rem);
+        int off = this.rowBytes;
+        int dt = RecordDataType.FixedStr > 0 ? RecordDataType.FixedStr : 5;
+        this.columns.Add(new RecordColumn(name, dt, aligned, off));
+        this.rowBytes = this.rowBytes + aligned;
+    }
+
+    public void AddBool(string name) {
+        int off = this.rowBytes;
+        int dt = RecordDataType.Bool > 0 ? RecordDataType.Bool : 6;
+        this.columns.Add(new RecordColumn(name, dt, 4, off));
+        this.rowBytes = this.rowBytes + 4;
+    }
+
+    // 变长字符串：行内存 8 字节指针 (4B blobOffset + 4B blobLen)
+    public void AddVarStr(string name) {
+        int off = this.rowBytes;
+        int dt = RecordDataType.VarStr > 0 ? RecordDataType.VarStr : 7;
+        this.columns.Add(new RecordColumn(name, dt, 8, off));
+        this.rowBytes = this.rowBytes + 8;
+        this.hasVarCols = true;
+    }
+
+    // 原始大二进制字节块：行内存 8 字节指针 (4B blobOffset + 4B blobLen)
+    public void AddBlob(string name) {
+        int off = this.rowBytes;
+        int dt = RecordDataType.Blob > 0 ? RecordDataType.Blob : 8;
+        this.columns.Add(new RecordColumn(name, dt, 8, off));
+        this.rowBytes = this.rowBytes + 8;
+        this.hasVarCols = true;
+    }
+
+    private static string AsciiLower(string s) {
+        if (s == null) { return ""; }
+        int n = s.Length;
+        bool hasUpper = false;
+        for (int i = 0; i < n; i = i + 1) {
+            int c = s[i] & 255;
+            if (c >= 65 && c <= 90) { hasUpper = true; break; }
+        }
+        if (!hasUpper) { return s; }
+        byte[] buf = new byte[n];
+        for (int i = 0; i < n; i = i + 1) {
+            int c = s[i] & 255;
+            if (c >= 65 && c <= 90) { c = c + 32; }
+            buf[i] = (byte)c;
+        }
+        return buf.ToStr(0, n);
+    }
+
+    private void EnsureColMap() {
+        int n = this.columns.Count;
+        if (this.exactMap != null && this.lowerMap != null && this.cachedColCount == n) { return; }
+        lock (this.syncLock) {
+            n = this.columns.Count;
+            if (this.exactMap != null && this.lowerMap != null && this.cachedColCount == n) { return; }
+            Dictionary<string, RecordColumn> em = new Dictionary<string, RecordColumn>();
+            Dictionary<string, RecordColumn> lm = new Dictionary<string, RecordColumn>();
+            for (int i = 0; i < n; i = i + 1) {
+                RecordColumn c = this.columns[i];
+                if (!em.ContainsKey(c.name)) { em[c.name] = c; }
+                string low = RecordSchema.AsciiLower(c.name);
+                if (!lm.ContainsKey(low)) { lm[low] = c; }
+            }
+            this.exactMap = em;
+            this.lowerMap = lm;
+            this.cachedColCount = n;
+        }
+    }
+
+    private static bool EqualsAsciiIgnoreCase(string a, string b) {
+        if (a == null || b == null) { return a == b; }
+        if (a.Length != b.Length) { return false; }
+        for (int i = 0; i < a.Length; i = i + 1) {
+            int ca = a[i] & 255;
+            int cb = b[i] & 255;
+            if (ca >= 65 && ca <= 90) { ca = ca + 32; }
+            if (cb >= 65 && cb <= 90) { cb = cb + 32; }
+            if (ca != cb) { return false; }
+        }
+        return true;
+    }
+
+    public RecordColumn FindColumn(string name) {
+        if (name == null) { return null; }
+        int n = this.columns.Count;
+        if (n == 0) { return null; }
+        this.EnsureColMap();
+        RecordColumn col = null;
+        if (this.exactMap.TryGetValue(name, out col)) { return col; }
+        string low = RecordSchema.AsciiLower(name);
+        if (this.lowerMap.TryGetValue(low, out col)) { return col; }
+        return null;
+    }
+
+    public int ColumnIndex(string name) {
+        if (name == null) { return 0 - 1; }
+        for (int i = 0; i < this.columns.Count; i = i + 1) {
+            if (this.columns[i].name == name) { return i; }
+        }
+        for (int i = 0; i < this.columns.Count; i = i + 1) {
+            if (RecordSchema.EqualsAsciiIgnoreCase(this.columns[i].name, name)) { return i; }
+        }
+        return 0 - 1;
+    }
+
+    // 序列化 Schema 为二进制格式
+    public ByteBuffer Serialize() {
+        if (this.rowBytes < 4 || this.rowBytes > 65535) {
+            throw new InvalidOperationException("RecordSchema rowBytes out of U16 range");
+        }
+        if (this.columns.Count > 65535) {
+            throw new InvalidOperationException("RecordSchema column count exceeds U16 limit");
+        }
+        ByteBuffer b = ByteBuffer.Alloc(128);
+        bool ok = false;
+        try {
+            b.WriteU16(this.rowBytes);
+            b.WriteU16(this.columns.Count);
+            for (int i = 0; i < this.columns.Count; i = i + 1) {
+                RecordColumn c = this.columns[i];
+                if (c.fixedLen < 0 || c.fixedLen > 65535 || c.offset < 4 || c.offset > 65535 || c.offset + c.fixedLen > this.rowBytes) {
+                    throw new InvalidOperationException("RecordSchema column layout out of bounds");
+                }
+                b.WriteU8(c.dataType);
+                b.WriteU16(c.fixedLen);
+                b.WriteU16(c.offset);
+                byte[] nb = Encoding.GetBytes(c.name);
+                int nlen = nb != null ? nb.Length : 0;
+                if (nlen > 255) { nlen = 255; }
+                b.WriteU8(nlen);
+                for (int j = 0; j < nlen; j = j + 1) {
+                    b.WriteU8((int)nb[j]);
+                }
+            }
+            ok = true;
+            return b;
+        } finally {
+            if (!ok) { b.Free(); }
+        }
+    }
+
+    // 从二进制格式反序列化 Schema
+    public static RecordSchema Deserialize(ByteBuffer b) {
+        if (b == null || !b.CanRead(4)) { return null; }
+        RecordSchema s = new RecordSchema();
+        s.columns.Clear();
+        s.rowBytes = b.ReadU16();
+        int count = b.ReadU16();
+        if (s.rowBytes < 4 || (s.rowBytes % 4) != 0 || count < 0 || count > 4096) {
+            return null;
+        }
+        for (int i = 0; i < count; i = i + 1) {
+            if (!b.CanRead(6)) { return null; }
+            int dt = b.ReadU8();
+            int flen = b.ReadU16();
+            int off = b.ReadU16();
+            int nlen = b.ReadU8();
+            if (dt < 1 || dt > 8 || off < 4 || flen < 0 || off + flen > s.rowBytes || !b.CanRead(nlen)) {
+                return null;
+            }
+            byte[] nb = new byte[nlen];
+            for (int j = 0; j < nlen; j = j + 1) {
+                nb[j] = (byte)b.ReadU8();
+            }
+            string name = Encoding.GetString(nb, 0, nlen);
+            s.columns.Add(new RecordColumn(name, dt, flen, off));
+            if (dt == RecordDataType.VarStr || dt == RecordDataType.Blob) {
+                s.hasVarCols = true;
+            }
+        }
+        return s;
+    }
+}

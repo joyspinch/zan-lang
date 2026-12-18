@@ -1,0 +1,167 @@
+using System;
+
+namespace System;
+
+/* 位置说明：本类曾放在 `System.Diagnostics`，而它只依赖 `System`，却是被到处
+ * 引用的计时原语——`System.Threading` 的 `Timer` 为了用它而 `using
+ * System.Diagnostics`，于是整个 Diagnostics（Process / Log / ServerMetrics →
+ * System.IO）都被拖进了任何用线程的程序。计时属于根命名空间的原语，
+ * Diagnostics 留给进程/日志/指标这些真正的诊断设施。 */
+
+// 高分辨率计时器。Windows 上使用 QueryPerformanceCounter，
+// POSIX 上使用 clock_gettime(CLOCK_MONOTONIC) —— 两者都不受墙钟时间
+// 变化（NTP 同步、手动改时）影响，计时结果保持准确。
+// sw.Start();
+// ... work ...
+// sw.Stop();
+// long ms = sw.ElapsedMilliseconds();
+public class Stopwatch {
+    [DllImport("crt", EntryPoint = "zan_stopwatch_frequency")]
+    static extern long ZanStopwatchFrequency();
+
+    [DllImport("crt", EntryPoint = "zan_stopwatch_ticks")]
+    static extern long ZanStopwatchTicks();
+
+    static long cachedFrequency = 0;
+
+    // 最近一次 Start 时的单调时钟读数（频率单位）。
+    public long startTicks;
+    // Start 与 Stop 之间的 tick 数（频率单位）
+    public long accumulated;
+    // 计时进行中。
+    public bool running;
+
+    public Stopwatch() {
+        this.startTicks = 0;
+        this.accumulated = 0;
+        this.running = false;
+    }
+
+    // 开始（或继续）计时，可安全重复调用。
+    public static Stopwatch StartNew() {
+        Stopwatch sw = new Stopwatch();
+        sw.Start();
+        return sw;
+    }
+
+    // 开始（或继续）计时。
+    public void Start() {
+        if (running) { return; }
+        running = true;
+        startTicks = Stopwatch.NowTicks();
+    }
+
+    // 停止计时；多次 Start/Stop 的耗时会累加。
+    public void Stop() {
+        if (!running) { return; }
+        accumulated = accumulated + Stopwatch.NowTicks() - startTicks;
+        running = false;
+    }
+
+    // 重置累计时间（运行中则同时停止）。
+    public void Reset() {
+        running = false;
+        accumulated = 0;
+    }
+
+    // 重新开始：清零并启动。
+    public void Restart() {
+        Reset();
+        Start();
+    }
+
+    // 总耗时（毫秒，双精度）。
+    // 计时器可能仍在运行；读数包含当前累计值。
+    public double ElapsedMilliseconds() {
+        return (double)ElapsedTicks() / (double)Stopwatch.Frequency() * 1000.0;
+    }
+
+    // 总耗时（秒，双精度）。
+    public double ElapsedSeconds() {
+        return (double)ElapsedTicks() / (double)Stopwatch.Frequency();
+    }
+
+    // 以原始频率单位表示的耗时（参见 <see cref="Frequency"/>）。
+    public long ElapsedTicks() {
+        long total = accumulated;
+        if (running) {
+            total = total + Stopwatch.NowTicks() - startTicks;
+        }
+        return total;
+    }
+
+    // 计时器运行中返回 true。
+    public bool IsRunning() {
+        return running;
+    }
+
+    // 高分辨率时钟每秒的 tick 数。
+    public static long Frequency() {
+        if (cachedFrequency <= 0) {
+            cachedFrequency = ZanStopwatchFrequency();
+        }
+        return cachedFrequency;
+    }
+
+    // 单调微秒读数。不分配内存，能分辨单个请求，因此可用在请求
+    // 处理路径上（超时、截止时间比较）。
+    public static long GetMicroseconds() {
+        return Stopwatch.MonoScaled(1000000);
+    }
+
+    // 单调毫秒读数。语义同 <see cref="GetMicroseconds"/>。
+    public static long GetMilliseconds() {
+        return Stopwatch.MonoScaled(1000);
+    }
+
+    // 获取当前时间戳 Tick（C# Stopwatch.GetTimestamp 对齐）。
+    public static long GetTimestamp() {
+        return Stopwatch.NowTicks();
+    }
+
+    // 获取自 startingTimestamp（由 GetTimestamp 取得）以来的高精度耗时（毫秒，双精度）。
+    // 零堆对象分配，专为极高频请求打点、中间件测量与游戏主循环耗时设计。
+    public static double GetElapsedTimeMilliseconds(long startingTimestamp) {
+        return Stopwatch.GetElapsedTimeMilliseconds(startingTimestamp, Stopwatch.GetTimestamp());
+    }
+
+    public static double GetElapsedTimeMilliseconds(long startingTimestamp, long endingTimestamp) {
+        long f = Stopwatch.Frequency();
+        if (f <= 0) { return 0.0; }
+        long ticks = endingTimestamp - startingTimestamp;
+        return (double)ticks / (double)f * 1000.0;
+    }
+
+    // 获取自 startingTimestamp 至今的时间间隔。
+    // 对齐现代 .NET 7/8 静态零分配计时入口。
+    public static TimeSpan GetElapsedTime(long startingTimestamp) {
+        return Stopwatch.GetElapsedTime(startingTimestamp, Stopwatch.GetTimestamp());
+    }
+
+    public static TimeSpan GetElapsedTime(long startingTimestamp, long endingTimestamp) {
+        long f = Stopwatch.Frequency();
+        if (f <= 0) { return TimeSpan.FromMilliseconds(0); }
+        long ticks = endingTimestamp - startingTimestamp;
+        // 防溢出除乘换算
+        long ms = (ticks / f) * 1000 + (ticks % f) * 1000 / f;
+        return TimeSpan.FromMilliseconds(ms);
+    }
+
+    // tick 数换算到每秒 `unit` 份的单位。先除后乘：Windows 的 QPC 频率是
+    // 10MHz 量级，直接 `ticks * 1000000` 在机器开机约 11 天后就会溢出 i64。
+    public static long MonoScaled(long unit) {
+        long f = Stopwatch.Frequency();
+        if (f <= 0) { return 0; }
+        long t = Stopwatch.NowTicks();
+        if (f == 10000000) {
+            if (unit == 1000000) { return t / 10; }
+            if (unit == 1000) { return t / 10000; }
+        }
+        return (t / f) * unit + (t % f) * unit / f;
+    }
+
+    // 当前单调时钟读数（频率单位）。零堆分配，避免多线程热循环争抢 CRT 堆锁。
+    public static long NowTicks() {
+        return ZanStopwatchTicks();
+    }
+}

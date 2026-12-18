@@ -1,0 +1,356 @@
+using System;
+using System.Collections.Generic;
+using System.Platform;
+using System.Text;
+
+namespace System.IO;
+
+public class Directory {
+    public static void FlushToDisk(string path) {
+        Pal.FileSystem.FlushDirectoryToDisk(path);
+    }
+
+    // 相对路径在工作目录不存在时依次回退 ZAN_PKG_DIR 与可执行目录，保证发布后仍可枚举随附资源。
+    [DllImport("crt")]
+    static extern string zan_file_read_path(string path);
+
+    public static string ReadPath(string path) {
+        // 运行时 BuildAltPath 只为无根路径拼接候选目录。带根路径不必先查文件属性。
+        if (path.Length == 0 || Path.IsPathRooted(path)) { return path; }
+        string r = zan_file_read_path(path);
+        if (r == null || r.Length == 0) { return path; }
+        return r;
+    }
+
+    public static List<string> EmbedChildren(string path, bool dirs) {
+        List<string> outp = new List<string>();
+        string pre = File.EmbedName(path);
+        if (pre.Length > 0 && (pre[pre.Length - 1] & 255) != 47) {
+            pre = pre + "/";
+        }
+        string raw = File.EmbedList(pre);
+        if (raw == null || raw.Length == 0) { return outp; }
+        HashSet<string> seen = new HashSet<string>();
+        int start = 0;
+        int rawLen = raw.Length;
+        for (int i = 0; i <= rawLen; i = i + 1) {
+            if (i != rawLen && (raw[i] & 255) != 10) { continue; }
+            int lineLen = i - start;
+            if (lineLen > pre.Length) {
+                string rest = raw.Substring(start + pre.Length, lineLen - pre.Length);
+                int slash = rest.IndexOf("/");
+                if (dirs == (slash >= 0)) {
+                    string item = slash >= 0 ? rest.Substring(0, slash) : rest;
+                    if (seen.Add(item)) { outp.Add(item); }
+                }
+            }
+            start = i + 1;
+        }
+        return outp;
+    }
+
+    public static bool EmbedExists(string path) {
+        string pre = File.EmbedName(path);
+        if (pre.Length > 0 && (pre[pre.Length - 1] & 255) != 47) {
+            pre = pre + "/";
+        }
+        string raw = File.EmbedList(pre);
+        if (raw == null || raw.Length == 0) { return false; }
+        int start = 0;
+        int rawLen = raw.Length;
+        for (int i = 0; i <= rawLen; i = i + 1) {
+            if (i != rawLen && (raw[i] & 255) != 10) { continue; }
+            if (i - start > pre.Length) { return true; }
+            start = i + 1;
+        }
+        return false;
+    }
+
+    public static List<string> MergeEmbed(List<string> disk, string path, bool dirs) {
+        List<string> emb = Directory.EmbedChildren(path, dirs);
+        if (emb.Count == 0) { return disk; }
+        HashSet<string> existing = new HashSet<string>();
+        for (int k = 0; k < disk.Count; k = k + 1) {
+            existing.Add(disk[k]);
+        }
+        for (int i = 0; i < emb.Count; i = i + 1) {
+            if (existing.Add(emb[i])) { disk.Add(emb[i]); }
+        }
+        return disk;
+    }
+
+    public static bool ExistsUtf8(string path) { return Pal.FileSystem.DirectoryExists(path); }
+    public static bool FileExistsUtf8(string path) { return Pal.FileSystem.FileExists(path); }
+    public static void CreateDirectoryUtf8(string path) { Pal.FileSystem.CreateDirectory(path); }
+    public static List<string> GetRootsUtf8() { return Pal.FileSystem.GetLogicalDrives(); }
+
+    public static bool Exists(string path) {
+        if (Directory.ExistsOnDisk(path)) { return true; }
+        string p = Directory.ReadPath(path);
+        if (p != path && Directory.ExistsOnDisk(p)) { return true; }
+        return Directory.EmbedExists(path);
+    }
+
+    public static bool ExistsOnDisk(string path) {
+        return Pal.FileSystem.DirectoryExists(path);
+    }
+
+    public static void CreateDirectory(string path) { Directory.CreateDirectoryRecursive(path); }
+    static void CreateDirSingle(string path) { Pal.FileSystem.CreateDirectory(path); }
+    public static void Delete(string path) { Pal.FileSystem.DeleteDirectory(path); }
+    public static string GetCurrentDirectory() { return Pal.FileSystem.GetCurrentDirectory(); }
+    public static void SetCurrentDirectory(string path) { Pal.FileSystem.SetCurrentDirectory(path); }
+    public static bool IsSymlink(string path) { return Pal.FileSystem.IsSymlink(path); }
+
+    static List<string> listSingle(string path, bool wantDirs, bool includeHidden) {
+        List<string> result = new List<string>();
+        if (wantDirs) { Pal.EnumerateNames(path, includeHidden, null, result); }
+        else { Pal.EnumerateNames(path, includeHidden, result, null); }
+        return result;
+    }
+
+    public static List<string> ToPaths(List<string> names, string baseDir) {
+        List<string> outp = new List<string>();
+        for (int i = 0; i < names.Count; i = i + 1) {
+            outp.Add(baseDir + "/" + names[i]);
+        }
+        return outp;
+    }
+
+    static List<string> GetEntryPaths(string path, bool wantDirs) {
+        string p = Directory.ReadPath(path);
+        List<string> r = listSingle(p, wantDirs, true);
+        Directory.MergeEntryPaths(r, path, p, wantDirs);
+        return r;
+    }
+
+    private static void MergeEntryPaths(List<string> names, string path, string resolved, bool wantDirs) {
+        int diskCount = names.Count;
+        Directory.MergeEmbed(names, path, wantDirs);
+        string baseDir = (resolved != null && resolved.Length > 0) ? resolved : path;
+        for (int i = 0; i < names.Count; i = i + 1) {
+            if (i == diskCount) { baseDir = path; }
+            names[i] = baseDir + "/" + names[i];
+        }
+    }
+
+    private static void CollectEntryPaths(string path, List<string> files, List<string> dirs) {
+        string resolved = Directory.ReadPath(path);
+        Pal.EnumerateNames(resolved, true, files, dirs);
+        Directory.MergeEntryPaths(files, path, resolved, false);
+        Directory.MergeEntryPaths(dirs, path, resolved, true);
+    }
+
+    static List<string> FilterByPattern(List<string> paths, string searchPattern) {
+        if (searchPattern == null || searchPattern.Length == 0) { return paths; }
+        List<string> outp = new List<string>();
+        for (int i = 0; i < paths.Count; i = i + 1) {
+            string p = paths[i];
+            int at = Directory.AfterLastSeparator(p);
+            string name = p.Substring(at, p.Length - at);
+            if (Directory.NameMatch(searchPattern, 0, name, 0)) {
+                outp.Add(p);
+            }
+        }
+        return outp;
+    }
+
+    static List<string> ListEntryNames(string path, bool wantDirs, bool includeHidden) {
+        string p = Directory.ReadPath(path);
+        List<string> r = listSingle(p, wantDirs, includeHidden);
+        return Directory.MergeEmbed(r, path, wantDirs);
+    }
+
+    public static List<string> GetPaths(string path) { return Directory.GetEntryPaths(path, false); }
+    public static List<string> GetDirectoryPaths(string path) { return Directory.GetEntryPaths(path, true); }
+    public static List<string> GetFiles(string path) { return Directory.GetEntryPaths(path, false); }
+
+    public static List<string> GetFiles(string path, string searchPattern) {
+        return Directory.FilterByPattern(Directory.GetEntryPaths(path, false), searchPattern);
+    }
+
+    public static string ListNames(string globPattern) {
+        if (globPattern == null || globPattern.Length == 0) { return ""; }
+        string norm = globPattern.Replace("\\", "/");
+        int slash = -1;
+        for (int i = norm.Length - 1; i >= 0; i = i - 1) {
+            if (norm[i] == '/') { slash = i; break; }
+        }
+        string dir = slash > 0 ? norm.Substring(0, slash) : (slash == 0 ? "/" : ".");
+        string pat = slash >= 0 ? norm.Substring(slash + 1) : norm;
+        if (pat.Length == 0) { pat = "*"; }
+        List<string> dirs = new List<string>();
+        List<string> files = new List<string>();
+        Directory.CollectEntryPaths(dir, files, dirs);
+        dirs = Directory.FilterByPattern(dirs, pat);
+        files = Directory.FilterByPattern(files, pat);
+        StringBuilder sb = new StringBuilder();
+        bool first = true;
+        for (int i = 0; i < dirs.Count; i = i + 1) {
+            if (!first) { sb.Append("\n"); }
+            int at = Directory.AfterLastSeparator(dirs[i]);
+            sb.Append(dirs[i].Substring(at, dirs[i].Length - at));
+            first = false;
+        }
+        for (int i = 0; i < files.Count; i = i + 1) {
+            if (!first) { sb.Append("\n"); }
+            int at = Directory.AfterLastSeparator(files[i]);
+            sb.Append(files[i].Substring(at, files[i].Length - at));
+            first = false;
+        }
+        return sb.ToString();
+    }
+
+    public static List<string> GetFiles(string path, string searchPattern, bool recursive) {
+        if (!recursive) { return Directory.GetFiles(path, searchPattern); }
+        List<string> result = new List<string>();
+        Directory.CollectFilesRecursive(result, path, searchPattern);
+        return result;
+    }
+
+    private static void CollectFilesRecursive(List<string> outp, string path, string searchPattern) {
+        List<string> directFiles = new List<string>();
+        List<string> subDirs = new List<string>();
+        Directory.CollectEntryPaths(path, directFiles, subDirs);
+        directFiles = Directory.FilterByPattern(directFiles, searchPattern);
+        for (int i = 0; i < directFiles.Count; i = i + 1) {
+            outp.Add(directFiles[i]);
+        }
+        for (int j = 0; j < subDirs.Count; j = j + 1) {
+            Directory.CollectFilesRecursive(outp, subDirs[j], searchPattern);
+        }
+    }
+
+    public static List<string> GetDirectories(string path, string searchPattern, bool recursive) {
+        if (!recursive) {
+            return Directory.FilterByPattern(Directory.GetEntryPaths(path, true), searchPattern);
+        }
+        List<string> result = new List<string>();
+        Directory.CollectDirectoriesRecursive(result, path, searchPattern);
+        return result;
+    }
+
+    private static void CollectDirectoriesRecursive(List<string> outp, string path, string searchPattern) {
+        List<string> subDirs = Directory.GetDirectoryPaths(path);
+        for (int j = 0; j < subDirs.Count; j = j + 1) {
+            string d = subDirs[j];
+            int at = Directory.AfterLastSeparator(d);
+            string name = d.Substring(at, d.Length - at);
+            bool match = searchPattern == null || searchPattern.Length == 0 || Directory.NameMatch(searchPattern, 0, name, 0);
+            if (match) { outp.Add(d); }
+            Directory.CollectDirectoriesRecursive(outp, d, searchPattern);
+        }
+    }
+
+    private static int AfterLastSeparator(string p) {
+        for (int i = p.Length - 1; i >= 0; i = i - 1) {
+            int c = p[i] & 255;
+            if (c == 47 || c == 92) { return i + 1; }
+        }
+        return 0;
+    }
+
+    // 线性回溯通配符匹配（最坏 O(N*M)，避免多 '*' 指数级递归回溯）。
+    private static bool NameMatch(string pat, int pi, string name, int ni) {
+        int pLen = pat.Length;
+        int nLen = name.Length;
+        int starPi = -1;
+        int matchNi = 0;
+        bool caseSensitive = Pal.FileSystem.IsCaseSensitive();
+        while (ni < nLen) {
+            if (pi < pLen) {
+                int pc = pat[pi] & 255;
+                if (pc == 42) {
+                    while (pi < pLen && (pat[pi] & 255) == 42) { pi = pi + 1; }
+                    starPi = pi;
+                    matchNi = ni;
+                    continue;
+                }
+                if (pc == 63 || Directory.NameCharEq(pc, name[ni] & 255, caseSensitive)) {
+                    pi = pi + 1;
+                    ni = ni + 1;
+                    continue;
+                }
+            }
+            if (starPi >= 0) {
+                pi = starPi;
+                matchNi = matchNi + 1;
+                ni = matchNi;
+                continue;
+            }
+            return false;
+        }
+        while (pi < pLen && (pat[pi] & 255) == 42) { pi = pi + 1; }
+        return pi == pLen;
+    }
+
+    private static bool NameCharEq(int a, int b, bool caseSensitive) {
+        if (a == b) { return true; }
+        if (!caseSensitive) {
+            if (a >= 65 && a <= 90) { a = a + 32; }
+            if (b >= 65 && b <= 90) { b = b + 32; }
+            return a == b;
+        }
+        return false;
+    }
+
+    // 返回裸文件名/裸目录名（与 GetFiles/GetDirectoryPaths 的全路径口径区分）。
+    public static List<string> GetFileNames(string path) { return Directory.ListEntryNames(path, false, true); }
+    public static List<string> GetDirectories(string path) { return Directory.ListEntryNames(path, true, true); }
+    static List<string> GetFilesFiltered(string path, bool includeHidden) { return Directory.ListEntryNames(path, false, includeHidden); }
+    static List<string> GetDirectoriesFiltered(string path, bool includeHidden) { return Directory.ListEntryNames(path, true, includeHidden); }
+
+    public static void CreateDirectoryRecursive(string path) {
+        if (path == null || path.Length == 0) { return; }
+        int len = path.Length;
+        for (int i = 0; i < len; i = i + 1) {
+            int c = path[i] & 255;
+            if (c == 47 || c == 92) {
+                string part = path.Substring(0, i + 1);
+                if (!ExistsOnDisk(part)) { CreateDirSingle(part); }
+            }
+        }
+        if (!ExistsOnDisk(path)) { CreateDirSingle(path); }
+    }
+
+    public static bool DeleteRecursive(string path) {
+        if (path == null || path.Length == 0) { return false; }
+        // 先去除末尾分隔符（保留根路径 "/" 或 "X:\\"），再检测 IsSymlink，
+        // 避免 POSIX lstat("link/") 跟随符号链接穿透删除目标目录。
+        string dir = path;
+        while (dir.Length > 1 && (dir.EndsWith("/") || dir.EndsWith("\\"))) {
+            if (dir.Length == 3 && dir[1] == ':') { break; }
+            dir = dir.Substring(0, dir.Length - 1);
+        }
+        // 顶层为符号链接/junction 时只删链接本身，绝不递归穿透。
+        if (Pal.FileSystem.IsSymlink(dir)) {
+            File.Delete(dir);
+            return !File.Exists(dir) && !Pal.FileSystem.IsSymlink(dir);
+        }
+        if (!ExistsOnDisk(dir)) { return true; }
+        bool ok = true;
+        List<string> files = Directory.GetFileNames(dir);
+        for (int i = 0; i < files.Count; i = i + 1) {
+            string f = dir + "/" + files[i];
+            File.Delete(f);
+            if (File.Exists(f)) { ok = false; }
+        }
+        List<string> subs = Directory.GetDirectories(dir);
+        for (int i = 0; i < subs.Count; i = i + 1) {
+            if (!Directory.DeleteRecursive(dir + "/" + subs[i])) { ok = false; }
+        }
+        Directory.Delete(dir);
+        if (ExistsOnDisk(dir)) { ok = false; }
+        return ok;
+    }
+
+    public static async List<string> GetPathsAsync(string path) { await Task.Yield(); return Directory.GetPaths(path); }
+    public static async List<string> GetDirectoryPathsAsync(string path) { await Task.Yield(); return Directory.GetDirectoryPaths(path); }
+    public static async List<string> GetFilesAsync(string path) { await Task.Yield(); return Directory.GetFiles(path); }
+    public static async List<string> GetFilesAsync(string path, string searchPattern) { await Task.Yield(); return Directory.GetFiles(path, searchPattern); }
+    public static async List<string> GetDirectoriesAsync(string path) { await Task.Yield(); return Directory.GetDirectories(path); }
+    public static async bool ExistsAsync(string path) { await Task.Yield(); return Directory.Exists(path); }
+    public static async void CreateDirectoryAsync(string path) { await Task.Yield(); Directory.CreateDirectory(path); }
+    public static async void DeleteAsync(string path) { await Task.Yield(); Directory.Delete(path); }
+    public static async bool DeleteRecursiveAsync(string path) { await Task.Yield(); return Directory.DeleteRecursive(path); }
+}

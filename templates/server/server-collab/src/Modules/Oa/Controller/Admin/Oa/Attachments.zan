@@ -1,0 +1,168 @@
+using System;
+using Zan.Data.Orm;
+using System.IO;
+using Zan.Json;
+using Zan.Web;
+using Zan.Mvc.AdminUi;
+using Zan.Mvc.Model.Oa;
+using Zan.Mvc.Model;
+
+namespace Zan.Mvc.Admin.Oa;
+
+/* 附件端点（架构 §2.3 WP-3 / T4）：上传走 [Upload=true] 流式落盘——请求体
+   64KB 一段直写磁盘，20MB 也不进堆（体量上限在 main.zan 经 uploadBodyMB
+   统一配置）；登记与归位在 Attachment.Save。下载先过 CanDownload（同租户
+   + 模块授权），字节经 ctx.Binary 应答（二进制的唯一正确通道，NUL 安全）。
+   删除限上传者本人或管理权。Upload 挂 ApiMax 防刷（每路由限流属性即
+   Custom(ApiMax=n)，映射 Route.rateLimit）。 */
+[Route("admin/oa/attachments/[action]")]
+[Custom(Authorization = CustomAuthorization.Grant)]
+[Description("附件")]
+public class Attachments : CollabAdminController {
+
+    /* 上传：流式路由不解析 multipart 字段，原始字节即请求体；module/
+       relatedId/name/mime 经 query 传入（ctx.In 覆盖 query）。 */
+    [HttpPost]
+    [Custom(Perm = PermBit.Create, ApiMax = 30, Upload = true)]
+    [Description("上传附件")]
+    public async void Upload() {
+        SysUser me = await this.Admin();
+        if (this.ctx.UploadPath().Length == 0) {
+            this.Fail(400, "1002", "没有上传内容");
+            return;
+        }
+        string module = Fmt.Text(this.In("module"), "");
+        if (module.Length == 0) { this.Fail(400, "0003", "module 不能为空"); return; }
+        int relatedId = this.InInt("relatedId", 0);
+        string name = Attachment.BaseName(this.In("name"));
+        string mime = Attachment.MimeOf(name, this.In("mime"));
+        int id = await Attachment.Save(this.Held(), Tenant.Cur(), me.id,
+            module, relatedId, name, mime, this.ctx.UploadPath(),
+            this.ctx.UploadSize());
+        await this.Note("上传附件", name, true, "");
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("id", id.ToString());
+        w.WriteProperty("name", name);
+        w.WriteProperty("size", this.ctx.UploadSize().ToString());
+        w.WriteEndObject();
+        this.Ok(w.ToJson());
+    }
+
+    /* 列表（JSON）：租户 + 挂载键双过滤是本动作的隔离边界——跨租户行
+       根本不在结果集里，而非靠逐行拒绝。 */
+    [HttpGet]
+    [Custom(Perm = PermBit.View)]
+    [Description("附件列表")]
+    public async void List() {
+        SysUser me = await this.Admin();
+        string module = Fmt.Text(this.In("module"), "");
+        int relatedId = this.InInt("relatedId", 0);
+        List<OaAttachment> rows = await this.OaAttachment
+            .Where(a => a.tenantId == Tenant.Cur() && a.module == module
+                && a.relatedId == relatedId)
+            .OrderByDescending(a => a.id).ToListAsync();
+        JsonWriter w = new JsonWriter();
+        w.WriteStartArray();
+        for (int i = 0; i < rows.Count; i = i + 1) {
+            OaAttachment a = rows[i];
+            w.WriteStartObject();
+            w.WriteProperty("id", a.id.ToString());
+            w.WriteProperty("fileName", a.fileName);
+            w.WriteProperty("mime", a.mime);
+            w.WriteProperty("size", a.size.ToString());
+            w.WriteProperty("createdAt", Fmt.Day(a.createdAt));
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+        this.Ctx().Json(w.ToJson());
+    }
+
+    /* 下载：授权 -> 存在性 -> 字节应答。文件名经 Attachment.BaseName 清洗
+       （丢引号/分隔符/控制字符），头注入无门。 */
+    [HttpGet]
+    [Custom(Perm = PermBit.View)]
+    [Description("下载附件")]
+    public async void Download() {
+        SysUser me = await this.Admin();
+        int id = this.InAnyInt("id", 0);
+        OaAttachment att = await this.OaAttachment.ById(id);
+        if (att == null) { this.Fail(404, "0404", "附件不存在"); return; }
+        DataScope sc = await this.Scope();
+        if (!await Attachment.CanDownload(me, sc, this.uid, att)) {
+            this.Fail(403, "0403", "无权下载该附件");
+            return;
+        }
+        if (!File.Exists(att.path)) { this.Fail(404, "0404", "附件文件已丢失"); return; }
+        byte[] data = File.ReadAllBytes(att.path);
+        this.Ctx().SetHeader("Content-Disposition",
+            "attachment; filename=\"" + Attachment.BaseName(att.fileName) + "\"");
+        this.Ctx().Binary(att.mime, data, data.Length);
+    }
+
+    /* 删除：上传者本人或管理权（超管）。登记行先删，文件尽力而为——
+       无登记行即永不可达，遗留文件由备份保留策略回收。 */
+    [HttpPost]
+    [Custom(Perm = PermBit.Delete)]
+    [Description("删除附件")]
+    public async void Delete() {
+        SysUser me = await this.Admin();
+        int id = this.InAnyInt("id", 0);
+        OaAttachment att = await this.OaAttachment.ById(id);
+        if (att == null) { this.Fail(404, "0404", "附件不存在"); return; }
+        if (me.isSuper != 1) {
+            if (att.tenantId != Tenant.Cur()) {
+                this.Fail(403, "0403", "无权删除该附件");
+                return;
+            }
+            if (att.uploaderId != me.id) {
+                this.Fail(403, "0403", "仅上传者或管理员可删除");
+                return;
+            }
+        }
+        int removed = await this.OaAttachment.Delete()
+            .WhereEq(nameof(Zan.Mvc.Model.Oa.OaAttachment.id), att.id)
+            .WhereEq(nameof(Zan.Mvc.Model.Oa.OaAttachment.tenantId), att.tenantId)
+            .ExecuteAffrowsAsync();
+        if (removed != 1) { this.Fail(404, "0404", "附件不存在"); return; }
+        File.Delete(att.path);
+        await Attachment.Release(this.Held(), att.tenantId, att.size);
+        await this.Note("删除附件", att.fileName, true, "");
+        this.Saved("已删除");
+    }
+
+    /* 附件列表（AdminUI JSON 协议）：按 id 倒序，返回可删标识与格式化大小。 */
+    [HttpGet]
+    [Custom(Perm = PermBit.View)]
+    [Description("附件区")]
+    public async void Blob() {
+        SysUser me = await this.Admin();
+        string module = Fmt.Text(this.InAny("module"), "");
+        int relatedId = this.InAnyInt("relatedId", 0);
+        List<OaAttachment> rows = await this.OaAttachment
+            .Where(a => a.tenantId == Tenant.Cur() && a.module == module
+                && a.relatedId == relatedId)
+            .OrderByDescending(a => a.id).ToListAsync();
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("module", module);
+        w.WriteProperty("relatedId", relatedId);
+        w.WritePropertyName("rows");
+        w.WriteStartArray();
+        for (int i = 0; i < rows.Count; i = i + 1) {
+            OaAttachment a = rows[i];
+            w.WriteStartObject();
+            w.WriteProperty("id", a.id);
+            w.WriteProperty("fileName", a.fileName);
+            w.WriteProperty("mime", a.mime);
+            w.WriteProperty("size", a.size);
+            w.WriteProperty("sizeText", Fmt.Bytes(a.size));
+            w.WriteProperty("createdAt", Fmt.Day(a.createdAt));
+            w.WriteProperty("canDel", a.uploaderId == me.id || me.isSuper == 1);
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+        w.WriteEndObject();
+        AdminUiProtocol.Ok(this, w.ToString());
+    }
+}

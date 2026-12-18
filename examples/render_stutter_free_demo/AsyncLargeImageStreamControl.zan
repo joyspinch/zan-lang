@@ -1,0 +1,218 @@
+// AsyncLargeImageStreamControl.zan: 6 张 1024x1024（共 24 MB 原始像素）大图异步流式预取与放大镜合成控件。
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+using Zan.Drawing.Imaging;
+using Zan.Gui;
+using Zan.Gui.Graphics;
+
+namespace RenderStutterFreeDemo;
+
+public sealed class AsyncLargeImageStreamControl : Control {
+    public const int TileCount = 6;
+    public const int ImageDim = 1024;
+
+    private List<string> imagePaths;
+    private string[] tileReadyLabels;
+    private string tempDir;
+    private bool[] queued;
+    private int streamCursor;
+    private int animTick;
+    private string cachedStatusText;
+    private int cachedReadyCount = -1;
+    private int cachedPendingCount = -1;
+    private long cachedMaxSubmitUs = -1L;
+
+    public long MaxPrefetchSubmitUs;
+    public long LastPaintUs;
+    public int ReadyCount;
+    public int PendingQueueCount;
+    public int CompletedCycles;
+
+    public AsyncLargeImageStreamControl() {
+        this.InitControl("asyncImageStream");
+        this.imagePaths = new List<string>();
+        this.tileReadyLabels = new string[TileCount];
+        for (int i = 0; i < TileCount; i = i + 1) {
+            this.tileReadyLabels[i] = "4MB READY #" + (i + 1).ToString();
+        }
+        this.queued = new bool[TileCount];
+        this.PrepareProceduralPngAssets();
+    }
+
+    public override string Kind() { return "AsyncImageStream"; }
+    protected override bool PaintWithinBounds() { return true; }
+
+    private void PrepareProceduralPngAssets() {
+        this.tempDir = Path.Combine(Path.GetTempPath(), "zan_async_stream_" + Stopwatch.GetMicroseconds().ToString());
+        Directory.CreateDirectoryUtf8(this.tempDir);
+
+        int w = ImageDim;
+        int h = ImageDim;
+        nint raw = NativeMemory.Alloc((long)(w * h * 4));
+        for (int idx = 0; idx < TileCount; idx = idx + 1) {
+            uint seedR = (uint)(40 + idx * 32);
+            uint seedG = (uint)(90 + ((idx * 57) % 140));
+            uint seedB = (uint)(150 + ((idx * 41) % 100));
+            for (int y = 0; y < h; y = y + 1) {
+                int dy = y - 512;
+                long rowOff = (long)(y * w);
+                for (int x = 0; x < w; x = x + 1) {
+                    int dx = x - 512;
+                    int ring = ((dx * dx + dy * dy) >> 9) + idx * 19;
+                    int wave = ((x * (idx + 2) + y * (7 - idx)) >> 2) ^ (ring & 127);
+                    uint r = (seedR + (uint)(wave & 127)) & 255U;
+                    uint g = (seedG + (uint)((ring * 3) & 127)) & 255U;
+                    uint b = (seedB + (uint)(((x ^ y) >> 2) & 127)) & 255U;
+                    if (((x & 63) == 0) || ((y & 63) == 0)) {
+                        r = (r + 220U) >> 1;
+                        g = (g + 240U) >> 1;
+                        b = 255U;
+                    }
+                    NativeMemory.At<uint>(raw, rowOff + (long)x) = 0xFF000000U | (r << 16) | (g << 8) | b;
+                }
+            }
+            byte[] png = ImageCodec.EncodeArgb(raw, w, h, w, 1, 90);
+            string filePath = Path.Combine(this.tempDir, "tile_1024_" + idx.ToString() + ".png");
+            File.WriteAllBytes(filePath, png);
+            ImageCodec.Evict(filePath);
+            this.imagePaths.Add(filePath);
+            this.queued[idx] = false;
+        }
+        NativeMemory.Free(raw);
+    }
+
+    public void ResetAndStreamAllAsync() {
+        for (int i = 0; i < this.imagePaths.Count; i = i + 1) {
+            ImageCodec.Evict(this.imagePaths[i]);
+            this.queued[i] = false;
+        }
+        this.streamCursor = 0;
+        this.CompletedCycles = this.CompletedCycles + 1;
+        this.StepAsyncPrefetch(0, true);
+    }
+
+    public void StepAsyncPrefetch(int frameIndex, bool burstTwo) {
+        this.animTick = frameIndex;
+        int budget = burstTwo ? 2 : ((frameIndex % 3 == 0) ? 1 : 0);
+        while (budget > 0 && this.streamCursor < this.imagePaths.Count) {
+            int slot = this.streamCursor;
+            this.streamCursor = this.streamCursor + 1;
+            if (!this.queued[slot]) {
+                long t0 = Stopwatch.GetMicroseconds();
+                ImageCodec.PrefetchAsync(this.imagePaths[slot], 0);
+                long submitUs = Stopwatch.GetMicroseconds() - t0;
+                if (submitUs > this.MaxPrefetchSubmitUs) {
+                    this.MaxPrefetchSubmitUs = submitUs;
+                }
+                this.queued[slot] = true;
+            }
+            budget = budget - 1;
+        }
+
+        int ready = 0;
+        for (int i = 0; i < this.imagePaths.Count; i = i + 1) {
+            if (ImageCodec.IsReady(this.imagePaths[i])) {
+                ready = ready + 1;
+            }
+        }
+        this.ReadyCount = ready;
+        this.PendingQueueCount = ImageCodec.PendingAsyncCount();
+    }
+
+    public override void OnPaint(App app) {
+        if (app == null || app.canvas == null) { return; }
+        long t0 = Stopwatch.GetMicroseconds();
+        Canvas cv = app.canvas;
+        int sid = cv.SurfaceId();
+        int x = this.bx;
+        int y = this.by;
+        int w = this.bw;
+        int h = this.bh;
+        if (w <= 24 || h <= 24) { return; }
+
+        cv.FillRoundRect(x, y, w, h, 8, unchecked((int)0xFF0F172A));
+        int headerH = 28;
+        long submitCentiMs = (this.MaxPrefetchSubmitUs + 5L) / 10L;
+        if (this.cachedStatusText == null
+            || this.cachedReadyCount != this.ReadyCount
+            || this.cachedPendingCount != this.PendingQueueCount
+            || this.cachedMaxSubmitUs != submitCentiMs) {
+            this.cachedReadyCount = this.ReadyCount;
+            this.cachedPendingCount = this.PendingQueueCount;
+            this.cachedMaxSubmitUs = submitCentiMs;
+            this.cachedStatusText = "Async 6x 1024x1024 PNG Stream (24 MB Raw)  |  Ready "
+                + this.ReadyCount.ToString() + "/" + TileCount.ToString()
+                + "  |  Queue " + this.PendingQueueCount.ToString()
+                + "  |  MaxSubmit " + ((double)submitCentiMs / 100.0).ToString("F2") + " ms";
+        }
+        cv.DrawTextBold(x + 12, y + 8, this.cachedStatusText, unchecked((int)0xFF38BDF8), 12);
+
+        int pad = 8;
+        int cols = 3;
+        int rows = 2;
+        int gridX = x + pad;
+        int gridY = y + headerH + 4;
+        int gridW = w - pad * 2;
+        int gridH = h - headerH - pad - 4;
+        int cellW = (gridW - pad * (cols - 1)) / cols;
+        int cellH = (gridH - pad * (rows - 1)) / rows;
+        if (cellW <= 8 || cellH <= 8) { return; }
+
+        int panX = 180 + (int)(Math.Sin((double)this.animTick * 0.07) * 160.0);
+        int panY = 180 + (int)(Math.Cos((double)this.animTick * 0.05) * 160.0);
+
+        for (int i = 0; i < this.imagePaths.Count; i = i + 1) {
+            int col = i % cols;
+            int row = i / cols;
+            int cx = gridX + col * (cellW + pad);
+            int cy = gridY + row * (cellH + pad);
+            string path = this.imagePaths[i];
+
+            if (ImageCodec.IsReady(path)) {
+                nint view = ImageCodec.View(path);
+                if (view != (nint)0) {
+                    GuiRuntime.BlitPixels(sid, view, cx, cy, cellW, cellH, 0, 0, ImageDim, ImageDim);
+                    int loupeW = cellW / 3;
+                    int loupeH = cellH / 3;
+                    if (loupeW >= 24 && loupeH >= 20) {
+                        int lx = cx + cellW - loupeW - 4;
+                        int ly = cy + cellH - loupeH - 4;
+                        cv.DrawRect(lx - 1, ly - 1, loupeW + 2, loupeH + 2, unchecked((int)0xFF22D3EE), 1);
+                        GuiRuntime.BlitPixels(sid, view, lx, ly, loupeW, loupeH, panX, panY, 220, 160);
+                    }
+                }
+                cv.FillRoundRect(cx + 4, cy + 4, 84, 18, 4, unchecked((int)0xB8064E3B));
+                cv.DrawTextBold(cx + 8, cy + 7, this.tileReadyLabels[i], unchecked((int)0xFF6EE7B7), 10);
+            } else {
+                int pulse = 26 + ((this.animTick * 9 + i * 21) % 38);
+                int bg = unchecked((int)0xFF000000) | (pulse << 16) | ((pulse + 12) << 8) | (pulse + 28);
+                cv.FillRoundRect(cx, cy, cellW, cellH, 6, bg);
+                int barW = ((this.animTick * 17 + i * 31) % (cellW - 16)) + 12;
+                cv.FillRoundRect(cx + 8, cy + cellH - 14, barW, 6, 3, unchecked((int)0xFF38BDF8));
+                cv.DrawTextBold(cx + 10, cy + 12, "DECODING 1024x1024...", unchecked((int)0xFF94A3B8), 11);
+            }
+            cv.DrawRoundRect(cx, cy, cellW, cellH, 6, unchecked((int)0xFF1E293B), 1);
+        }
+        this.LastPaintUs = Stopwatch.GetMicroseconds() - t0;
+    }
+
+    public void DrainAndCleanup() {
+        int guard = 0;
+        while (ImageCodec.PendingAsyncCount() > 0 && guard < 1000) {
+            Thread.Sleep(2);
+            guard = guard + 1;
+        }
+        for (int i = 0; i < this.imagePaths.Count; i = i + 1) {
+            string p = this.imagePaths[i];
+            ImageCodec.Evict(p);
+            try { File.Delete(p); } catch (Exception) {}
+        }
+        if (this.tempDir != null && this.tempDir.Length > 0) {
+            try { Directory.Delete(this.tempDir); } catch (Exception) {}
+        }
+    }
+}

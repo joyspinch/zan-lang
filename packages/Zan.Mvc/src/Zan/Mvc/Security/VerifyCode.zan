@@ -1,0 +1,91 @@
+using System;
+using Zan.Security.Cryptography;
+using Zan.Web;
+using Zan.Mvc.Core;
+using Zan.Mvc.Services;
+using Zan.Mvc;
+
+namespace Zan.Mvc.Security;
+
+public class VerifyCode {
+    public static const int TtlSeconds = 600;
+    public static const int ResendSeconds = 60;
+
+    public static string Key(string purpose, string address) {
+        return "code:" + purpose + ":" + address.Trim().ToLower();
+    }
+
+    public static CacheContext Cache() {
+        AppServices s = AppServices.Current();
+        if (s == null) { return null; }
+        return s.Cache();
+    }
+
+    public static async bool TooSoon(string purpose, string address) {
+        CacheContext c = Cache();
+        if (c == null) { return true; }
+        if (!c.Shared() && Cfg.Cache.driver != "redis" && DistributedStateStore.CanUseDb()) {
+            return await DistributedStateStore.IsBucketAliveAsync(CooldownKey(address));
+        }
+        string hit = await c.GetAsync(CooldownKey(address));
+        return hit.Length > 0;
+    }
+
+    public static string CooldownKey(string address) {
+        return "code:sent:" + address.Trim().ToLower();
+    }
+
+    public static async string Issue(string purpose, string address) {
+        VerifyCodeIssue issued = await IssueForIp(purpose, address, "unknown");
+        return issued.code;
+    }
+
+    public static async VerifyCodeIssue IssueForIp(string purpose, string address, string ip) {
+        VerifyCodeIssue issued = new VerifyCodeIssue();
+        CacheContext c = Cache();
+        if (c == null) { return issued; }
+        string peer = ip.Trim().ToLower();
+        if (peer.Length == 0) { peer = "unknown"; }
+        int windowSeconds = Cfg.EnvInt("ZAN_VERIFY_IP_WINDOW_SECONDS", 600);
+        int maxSends = Cfg.EnvInt("ZAN_VERIFY_IP_MAX_SENDS", 5);
+        string code = Digits(6);
+        issued.status = await c.IssueCodeAsync(Key(purpose, address),
+            CooldownKey(address), "code:ip:" + peer, code,
+            TtlSeconds, ResendSeconds, windowSeconds, maxSends);
+        if (issued.status == 1) { issued.code = code; }
+        return issued;
+    }
+
+    /* 校验并消费验证码，错误/过期/已用均返回 false。 */
+    public static async bool Accept(string purpose, string address, string code) {
+        if (code.Length == 0) { return false; }
+        CacheContext c = Cache();
+        if (c == null) { return false; }
+        return await c.ConsumeCodeAsync(Key(purpose, address), code);
+    }
+
+    // 采用拒绝采样（< 250，250 = 25 * 10）消除 256 % 10 模偏置，并单次分配写入缓冲。
+    public static string Digits(int n) {
+        if (n <= 0) { return ""; }
+        byte[] outBuf = new byte[n];
+        int filled = 0;
+        int chunk = n < 16 ? 16 : (n * 2);
+        while (filled < n) {
+            byte[] raw = RandomNumberGenerator.GetBytes(chunk);
+            if (raw == null || raw.Length == 0) { return ""; }
+            for (int i = 0; i < raw.Length && filled < n; i = i + 1) {
+                int v = raw[i] & 255;
+                if (v < 250) {
+                    outBuf[filled] = (byte)(48 + (v % 10));
+                    filled = filled + 1;
+                }
+            }
+            if (raw.Length > 0) {
+                NativeMemory.Fill((nint)raw, 0, raw.Length);
+            }
+        }
+        string res = outBuf.ToStr(0, n);
+        NativeMemory.Fill((nint)outBuf, 0, n);
+        return res;
+    }
+}

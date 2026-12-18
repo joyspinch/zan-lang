@@ -1,0 +1,159 @@
+using System;
+namespace Zan.Com;
+
+// Each owned dispatch reference owns one matching STA initialization. A child
+// returned from Invoke can outlive the parent, even on an existing GUI thread.
+public class ComObject : IDisposable {
+    private nint instance;
+    private int thread;
+    private ComObject(nint value) {
+        instance = value;
+        #if WINDOWS
+        thread = OleAutomation.ThreadId();
+        #endif
+    }
+    public static string DispatchId() { return "00020400-0000-0000-C000-000000000046"; }
+    public static ComObject Create(string progId) { return ComObject.Activate(progId, 5); }
+    // CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER by default. Remote activation
+    // is intentionally absent. Pass a ProgID or a 36-character CLSID.
+    public static ComObject Activate(string id, int context) {
+        #if WINDOWS
+        ComException.Check(Com.CoInit(0, Com.Apartment()), "CoInitializeEx(STA)");
+        bool done = false;
+        try {
+            nint ptr = ComObject.CreateInterface(id, ComObject.DispatchId(), context);
+            ComObject result = new ComObject(ptr);
+            done = true;
+            return result;
+        } finally { if (!done) { Com.CoUninit(); } }
+        #else
+        throw new PlatformNotSupportedException("COM requires Windows");
+        #endif
+    }
+    // Low-level activation for callers with an initialized apartment. Release
+    // the returned interface once with System.Com.Release on this thread.
+    public static nint CreateInterface(string id, string interfaceId, int context) {
+        #if WINDOWS
+        if (id == null || id.Length == 0 || (context != 1 && context != 4 && context != 5)) {
+            throw new ArgumentException("Invalid COM class or activation context");
+        }
+        nint mem = 0;
+        nint iid = 0;
+        nint cls = 0;
+        try {
+            mem = OleAutomation.Buffer(24);
+            iid = Com.Guid(interfaceId);
+            if (id.Length == 38 && id.StartsWith("{") && id.EndsWith("}")) { id = id.Substring(1, 36); }
+            if (id.Length == 36 && id[8] == 45) { cls = Com.Guid(id); }
+            else { ComException.Check(Com.ResolveProgId(id, mem), "CLSIDFromProgID " + id); }
+            int hr = Com.CoCreate(cls == 0 ? mem : cls, 0, context, iid, mem + 16);
+            ComException.Check(hr, "CoCreateInstance " + id);
+            nint ptr = Marshal.ReadIntPtr(mem, 16);
+            if (ptr == 0) { throw new ComException("Missing COM interface", Com.Fail()); }
+            return ptr;
+        } finally {
+            if (cls != 0) { Com.FreeGuid(cls); }
+            if (iid != 0) { Com.FreeGuid(iid); }
+            if (mem != 0) { NativeMemory.Free(mem); }
+        }
+        #else
+        throw new PlatformNotSupportedException("COM requires Windows");
+        #endif
+    }
+    // Borrow the input. QueryInterface creates our own reference.
+    public static ComObject FromUnknown(nint unknown) {
+        #if WINDOWS
+        ComException.Check(Com.CoInit(0, Com.Apartment()), "CoInitializeEx(STA)");
+        bool done = false;
+        try {
+            nint ptr = Com.Query(unknown, ComObject.DispatchId());
+            if (ptr == 0) { throw new ComException("Missing IDispatch", -2147467262); }
+            ComObject result = new ComObject(ptr);
+            done = true;
+            return result;
+        } finally { if (!done) { Com.CoUninit(); } }
+        #else
+        throw new PlatformNotSupportedException("COM requires Windows");
+        #endif
+    }
+    public nint Handle() {
+        if (instance == 0) { throw new InvalidOperationException("Disposed COM object"); }
+        #if WINDOWS
+        if (thread != OleAutomation.ThreadId()) { throw new InvalidOperationException("COM object belongs to another thread"); }
+        #endif
+        return instance;
+    }
+    public void Dispose() {
+        if (instance == 0) { return; }
+        nint obj = Handle();
+        instance = 0;
+        Com.Release(obj);
+        Com.CoUninit();
+    }
+    public int MemberId(string name) {
+        nint obj = Handle();
+        if (name == null || name.Length == 0) { throw new ArgumentException("Missing COM member name"); }
+        nint mem = OleAutomation.Buffer(32);
+        nint wide = 0;
+        try {
+            wide = Wide.Of(name);
+            if (wide == 0) { throw new Exception("COM name allocation failed"); }
+            Marshal.WriteIntPtr(mem, 16, wide);
+            GetIdsOfNamesFn lookup = (GetIdsOfNamesFn)Com.Slot(obj, 5);
+            ComException.Check(lookup(obj, mem, mem + 16, 1, 1024, mem + 24), "GetIDsOfNames " + name);
+            return Marshal.ReadInt32(mem, 24);
+        } finally { Wide.Free(wide); NativeMemory.Free(mem); }
+    }
+    // One zeroed allocation holds IID_NULL, DISPPARAMS, the result, named
+    // DISPID, argument index, EXCEPINFO and the reversed VARIANTARG vector.
+    public ComValue InvokeId(int id, int flags, ComValue[] args) {
+        #if WINDOWS
+        nint obj = Handle();
+        int count = args == null ? 0 : args.Length;
+        bool put = flags == 4 || flags == 8;
+        if ((put && count == 0) || count > 89478478) { throw new ArgumentException("Invalid COM argument count"); }
+        nint mem = OleAutomation.Buffer(136 + count * 24);
+        nint dp = mem + 16;
+        nint result = mem + 40;
+        nint ex = mem + 72;
+        nint values = mem + 136;
+        try {
+            if (count > 0) { Marshal.WriteIntPtr(dp, values); }
+            Marshal.WriteInt32(dp, 16, count);
+            if (put) {
+                Marshal.WriteInt32(mem, 64, -3);
+                Marshal.WriteIntPtr(dp, 8, mem + 64);
+                Marshal.WriteInt32(dp, 20, 1);
+            }
+            for (int i = 0; i < count; i++) { OleAutomation.Write(values + (count - i - 1) * 24, args[i], 0); }
+            DispatchInvokeFn invoke = (DispatchInvokeFn)Com.Slot(obj, 6);
+            int hr = invoke(obj, id, mem, 1024, flags, dp, put ? (nint)0 : result, ex, mem + 68);
+            if (hr < 0) {
+                string reason = OleAutomation.ReadString(Marshal.ReadIntPtr(ex, 16));
+                throw new ComException("Invoke DISPID " + Convert.ToString(id) + " " + reason, hr);
+            }
+            return OleAutomation.Read(result, 0);
+        } finally {
+            for (int i = 0; i < count; i++) { OleAutomation.Clear(values + i * 24); }
+            OleAutomation.Clear(result);
+            for (int i = 8; i <= 24; i += 8) { OleAutomation.FreeString(Marshal.ReadIntPtr(ex, i)); }
+            NativeMemory.Free(mem);
+        }
+        #else
+        throw new PlatformNotSupportedException("COM requires Windows");
+        #endif
+    }
+    public ComValue Get(string name, params ComValue[] args) { return InvokeId(MemberId(name), 2, args); }
+    public ComValue Call(string name, params ComValue[] args) { return InvokeId(MemberId(name), 1, args); }
+    public void Set(string name, params ComValue[] args) { InvokeId(MemberId(name), 4, args).Dispose(); }
+    public void SetRef(string name, params ComValue[] args) { InvokeId(MemberId(name), 8, args).Dispose(); }
+    public string GetString(string name) { using (var value = Get(name)) { return value.AsString(); } }
+    public int GetInt(string name) { using (var value = Get(name)) { return value.AsInt(); } }
+    public bool GetBool(string name) { using (var value = Get(name)) { return value.AsBool(); } }
+    public ComObject GetObject(string name, params ComValue[] args) {
+        using (var value = InvokeId(MemberId(name), 2, args)) { return value.TakeObject(); }
+    }
+    public ComObject CallObject(string name, params ComValue[] args) {
+        using (var value = InvokeId(MemberId(name), 1, args)) { return value.TakeObject(); }
+    }
+}

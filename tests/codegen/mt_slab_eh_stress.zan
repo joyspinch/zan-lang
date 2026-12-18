@@ -1,0 +1,115 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+
+namespace MtSlabEhStressTest;
+
+class Payload {
+    public int Tag;
+    public int[] Data;
+    public Payload Next;
+    public Payload(int tag, int words) {
+        this.Tag = tag;
+        this.Data = new int[words];
+        if (words > 0) {
+            this.Data[0] = tag;
+        }
+    }
+}
+
+class HandoffQueue {
+    private object gate = new object();
+    private List<Payload> items = new List<Payload>();
+
+    public void Push(Payload p) {
+        lock (this.gate) {
+            this.items.Add(p);
+        }
+    }
+
+    public List<Payload> DrainAll() {
+        lock (this.gate) {
+            List<Payload> copy = this.items;
+            this.items = new List<Payload>();
+            return copy;
+        }
+    }
+}
+
+class Program {
+    static AtomicInt s_done = new AtomicInt(0);
+    static AtomicInt s_ehOk = new AtomicInt(0);
+    static AtomicInt s_sum = new AtomicInt(0);
+
+    static void RunWorker(HandoffQueue q, int workerId, bool producer) {
+        if (producer) {
+            for (int i = 0; i < 400; i = i + 1) {
+                int words = ((i * 13 + workerId) % 600) + 1;
+                Payload p = new Payload(i & 255, words);
+                if (i % 4 == 0) {
+                    q.Push(p);
+                } else {
+                    s_sum.Add(p.Tag);
+                }
+            }
+        } else {
+            for (int round = 0; round < 30; round = round + 1) {
+                List<Payload> batch = q.DrainAll();
+                for (int i = 0; i < batch.Count; i = i + 1) {
+                    s_sum.Add(batch[i].Data[0]);
+                }
+                Thread.Sleep(0);
+            }
+        }
+        s_done.Increment();
+    }
+
+    static void ShortLivedThrower(int id) {
+        for (int k = 0; k < 5; k = k + 1) {
+            try {
+                Payload tmp = new Payload(id + k, 8);
+                if (tmp.Tag >= 0) {
+                    throw new InvalidOperationException("eh-" + Convert.ToString(id));
+                }
+            } catch (InvalidOperationException) {
+                s_ehOk.Increment();
+            }
+        }
+        s_done.Increment();
+    }
+
+    static void Main() {
+        HandoffQueue q = new HandoffQueue();
+        int totalThreads = 8;
+        for (int t = 0; t < 4; t = t + 1) {
+            int tid = t;
+            Thread.Start(() => { RunWorker(q, tid, true); });
+        }
+        for (int t = 0; t < 4; t = t + 1) {
+            int tid = t;
+            Thread.Start(() => { RunWorker(q, tid, false); });
+        }
+        while (s_done.Load() < totalThreads) {
+            Thread.Sleep(1);
+        }
+
+        // Drain any remaining producer items on main thread (cross-thread free).
+        List<Payload> tail = q.DrainAll();
+        for (int i = 0; i < tail.Count; i = i + 1) {
+            s_sum.Add(tail[i].Data[0]);
+        }
+
+        // Spawn short-lived threads that throw/catch then exit, stressing CoreEh TLS parking.
+        int before = s_done.Load();
+        int throwThreads = 64;
+        for (int t = 0; t < throwThreads; t = t + 1) {
+            int tid = t;
+            Thread.Start(() => { ShortLivedThrower(tid); });
+        }
+        while (s_done.Load() < before + throwThreads) {
+            Thread.Sleep(1);
+        }
+
+        Console.WriteLine("mt_slab_eh_ok " + s_ehOk.Load() + " " + (s_sum.Load() > 0));
+    }
+}

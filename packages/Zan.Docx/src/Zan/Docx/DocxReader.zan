@@ -1,0 +1,2276 @@
+using System;
+using Zan.IO.Compression;
+using System.Text;
+using Zan.Xml;
+using Zan.Office.Core;
+
+namespace Zan.Docx;
+
+// docx 读入器：zip 字节流 → 包内 DocDocument。
+//
+// 覆盖面：_rels/.rels → 主部件（word/document.xml）→ body 块级遍历（段落/表格）
+// → 段落 pPr、run rPr 解析；styles.xml（docDefaults + 样式表 + basedOn 链）；
+// sectPr 页面尺寸；关系表（styles/numbering/图片——图片只记 r:embed 引用）。
+//
+// 命名空间前缀容错：Zan.Xml 的节点/属性查找对"无前缀查询名"回退本地名匹配，
+// 所以本类一律用裸名查询（"p"、"r"、"t"、"val"），w:/r:/wp: 等任意前缀都命中；
+// 带前缀的属性（r:id）也按裸名查（"id"/"embed"）。
+//
+// 失败口径（对齐 XlsxReader）：结构性失败（坏 zip / 缺部件 / 坏 XML / 缺 body）
+// 返回 null，error 给"阶段: 细节"；非致命问题（未知属性值、未知子元素、越界）
+// 进 warnings 继续加载（同名 warning 去重，只记一次）。
+//
+// 已知边界（本版不做，见 API）：numbering.xml 不解析（numPr 只记引用）；
+// 图片只记引用；hyperlink 展平为普通 run；域代码（fldChar/instrText）丢弃；
+// 表格样式（table style）不参与合并链；段落内 sectPr（分节符）只记 warning。
+public class DocxReader {
+    public const int MaxTableCols = 64;
+    public const int MaxXmlDepth = 64;
+    public const long MaxPartUncompressedBytes = 33554432L;   // 32 MB
+    public const long MaxTotalUncompressedBytes = 134217728L; // 128 MB
+
+    // 最近一次失败诊断（成功为 ""）。Load 返回 null 时必读。
+    public string error;
+    // 若失败原因为文档已密码加密（或密码错误），置为 true 供 UI 弹窗提示输入密码。
+    public bool passwordRequired;
+    // 非致命问题清单（每次 Load 开始清空；同名去重）。
+    public List<string> warnings;
+    // 透传上下文（W10b）：Load 成功后非 null；写侧 DocxWriter.package 接此对象，
+    // 走"透传 + 剪贴"路径（未建模部件与原文片段原样保留）。
+    public DocxPackage package;
+
+    private byte[] zipData;
+    private List<ZipEntry> zipEntries;
+    private long totalExtractedBytes;
+    // warning 去重表（Load 期间有效）。
+    private Dictionary<string, bool> seenWarning;
+    // zip 条目名 O(1) 索引（Load 期间有效）。
+    private Dictionary<string, ZipEntry> entryByName;
+    // 主部件关系表（Load 期间有效，用于解析 hyperlink 等关系）。
+    private Dictionary<string, DocxRel> curRels;
+    private string hdrDefaultRid;
+    private string hdrFirstRid;
+    private string hdrEvenRid;
+    private string ftrDefaultRid;
+    private string ftrFirstRid;
+    private string ftrEvenRid;
+
+    public DocxReader() {
+        this.error = "";
+        this.passwordRequired = false;
+        this.warnings = new List<string>();
+        this.package = null;
+        this.zipData = null;
+        this.zipEntries = null;
+        this.entryByName = new Dictionary<string, ZipEntry>();
+        this.totalExtractedBytes = 0L;
+        this.seenWarning = new Dictionary<string, bool>();
+        this.curRels = new Dictionary<string, DocxRel>();
+    }
+
+    // 带密码读入：若为 MS-OFFCRYPTO 加密容器则先解密 ZIP 明文再加载，否则等价于 Load。
+    public DocDocument LoadWithPassword(byte[] data, string password) {
+        this.error = "";
+        this.passwordRequired = false;
+        if (Zan.Office.Core.OoxmlAgileCrypto.IsEncryptedPackage(data)) {
+            if (password == null || password == "") {
+                this.passwordRequired = true;
+                this.error = "encrypted: 文档已加密，需要打开密码";
+                return null;
+            }
+            string decErr = "";
+            byte[] plainZip = Zan.Office.Core.OoxmlAgileCrypto.Decrypt(data, password, out decErr);
+            if (plainZip == null) {
+                this.passwordRequired = true;
+                this.error = decErr != "" ? decErr : "encrypted: 解密失败";
+                return null;
+            }
+            return this.Load(plainZip);
+        }
+        return this.Load(data);
+    }
+
+    // 读入。失败返回 null（判空后取 error）。成功后检查 warnings 看降级项。
+    public DocDocument Load(byte[] data) {
+        this.error = "";
+        this.passwordRequired = false;
+        this.warnings = new List<string>();
+        this.seenWarning = new Dictionary<string, bool>();
+        this.curRels = new Dictionary<string, DocxRel>();
+        this.package = null;
+        this.zipData = null;
+        this.zipEntries = null;
+        this.totalExtractedBytes = 0L;
+        if (data == null || data.Length == 0) {
+            this.error = "input: 字节流为空";
+            return null;
+        }
+        if (Zan.Office.Core.OoxmlAgileCrypto.IsEncryptedPackage(data)) {
+            this.passwordRequired = true;
+            this.error = "encrypted: 文档已加密，需要打开密码";
+            return null;
+        }
+        List<ZipEntry> entries = null;
+        try {
+            entries = Zip.Read(data);
+        } catch (Exception ex) {
+            this.error = "zip: 归档解析异常：" + ex.Message;
+            return null;
+        }
+        if (entries == null) {
+            this.error = "zip: 不是合法的 zip 归档（签名/中央目录损坏）";
+            return null;
+        }
+        if (entries.Count > Zan.Office.Core.OoxmlPackage.MaxZipEntries) {
+            this.error = "zip: 条目数超过上限（" + entries.Count.ToString() + "）";
+            return null;
+        }
+        this.zipData = data;
+        this.zipEntries = entries;
+        this.entryByName = new Dictionary<string, ZipEntry>();
+        for (int ei = 0; ei < entries.Count; ei = ei + 1) {
+            ZipEntry ze = entries[ei];
+            if (ze != null && !ze.isDirectory && ze.name != null && !this.entryByName.ContainsKey(ze.name)) {
+                this.entryByName.Add(ze.name, ze);
+            }
+        }
+
+        // 1) 根关系 → 主部件（word/document.xml）。
+        XmlDocument rootRels = this.TryLoadXml("_rels/.rels", true);
+        if (rootRels == null) { return null; }
+        string docPath = DocxReader.FindTargetByType(rootRels, "officeDocument");
+        if (docPath.Length == 0) {
+            this.error = "package: _rels/.rels 里没有 officeDocument 关系";
+            return null;
+        }
+
+        // 2) 主部件 document.xml。
+        XmlDocument docDoc = this.TryLoadXml(docPath, true);
+        if (docDoc == null) { return null; }
+        XmlNode docRoot = docDoc.RootElement();
+        if (docRoot == null) {
+            this.error = "xml[" + docPath + "]: 无根元素";
+            return null;
+        }
+        if (docRoot.LocalName() != "document") {
+            this.error = "package: 主部件根元素不是 document（是 " + docRoot.LocalName() + "）";
+            return null;
+        }
+
+        // 3) 主部件级关系表（styles/numbering/图片的路径都在这）。
+        string relsPath = DocxReader.DirName(docPath) + "_rels/" + DocxReader.BaseName(docPath) + ".rels";
+        XmlDocument docRels = this.TryLoadXml(relsPath, false);
+        Dictionary<string, DocxRel> rels = new Dictionary<string, DocxRel>();
+        if (docRels != null) {
+            this.CollectRels(docRels, rels);
+        }
+        this.curRels = rels;
+        // rels 缺失时 TryLoadXml(must=false) 已记 warning；无关系 = 全部按"无引用"处理。
+
+        // 4) 样式表（先于 body——段落样式引用要能查到；缺件按默认样式 + warning）。
+        DocDocument doc = new DocDocument();
+        DocxRel stylesRel = DocxReader.FindRelByType(rels, "styles");
+        if (stylesRel != null) {
+            string stylesPath = DocxReader.JoinPath(docPath, stylesRel.target);
+            XmlDocument stDoc = this.TryLoadXml(stylesPath, false);
+            if (stDoc != null) {
+                DocxStyleReader styleReader = new DocxStyleReader(this);
+                styleReader.Parse(stDoc, doc.styles);
+            }
+        } else {
+            this.Warn("package: 无 styles 部件，全部按默认样式处理");
+        }
+
+        // 5) numbering 部件：解析 abstractNum + num → DocNumberingDef。
+        DocxRel numRel = DocxReader.FindRelByType(rels, "numbering");
+        if (numRel != null) {
+            string numPath = DocxReader.JoinPath(docPath, numRel.target);
+            XmlDocument numDoc = this.TryLoadXml(numPath, false);
+            if (numDoc != null) {
+                this.ParseNumbering(numDoc, doc);
+            }
+        }
+
+        // 6) body 块级遍历。
+        XmlNode body = docRoot.Element("body");
+        if (body == null) {
+            this.error = "xml[" + docPath + "]: 缺少 <body>";
+            return null;
+        }
+        this.hdrDefaultRid = "";
+        this.hdrFirstRid = "";
+        this.hdrEvenRid = "";
+        this.ftrDefaultRid = "";
+        this.ftrFirstRid = "";
+        this.ftrEvenRid = "";
+        List<XmlNode> kids = body.ElementChildren();
+        Dictionary<int, int> commentParaMap = new Dictionary<int, int>();
+        Dictionary<int, int> footnoteParaMap = new Dictionary<int, int>();
+        Dictionary<int, int> endnoteParaMap = new Dictionary<int, int>();
+        this.ParseBodyNodes(kids, doc, commentParaMap, footnoteParaMap, endnoteParaMap, 0);
+
+        // 6b) 加载图片资产元数据（fromPkg=true）+ settings + 页眉页脚文本 + 批注/脚注/尾注部件。
+        this.LoadSettings(docPath, rels, doc);
+        this.LoadImageAssets(docPath, rels, doc);
+        this.LoadHeaderFooterTexts(docPath, rels, doc);
+        this.LoadComments(docPath, rels, doc, commentParaMap);
+        this.LoadFootnotes(docPath, rels, doc, footnoteParaMap);
+        this.LoadEndnotes(docPath, rels, doc, endnoteParaMap);
+
+        // 7) 透传上下文（W10b）：原归档字节 + 部件路径 + 原根元素属性。
+        this.package = new DocxPackage();
+        this.package.zipData = this.zipData;
+        this.package.zipEntries = this.zipEntries;
+        this.package.documentPath = docPath;
+        this.package.documentRelsPath = relsPath;
+        if (stylesRel != null) {
+            this.package.stylesPath = OoxmlPackage.ResolveTarget(docPath, stylesRel.target);
+        }
+        if (numRel != null) {
+            this.package.numberingPath = OoxmlPackage.ResolveTarget(docPath, numRel.target);
+        }
+        if (docRoot.attrs != null) {
+            for (int i = 0; i < docRoot.attrs.Count; i = i + 1) {
+                this.package.rootAttrs.Add(docRoot.attrs[i]);
+            }
+        }
+        this.curRels = new Dictionary<string, DocxRel>();
+        return doc;
+    }
+
+    private int ParseBodyNodes(List<XmlNode> kids, DocDocument doc,
+        Dictionary<int, int> commentParaMap, Dictionary<int, int> footnoteParaMap,
+        Dictionary<int, int> endnoteParaMap, int paraIdx) {
+        return this.ParseBodyNodesDepth(kids, doc, commentParaMap, footnoteParaMap, endnoteParaMap, paraIdx, 0);
+    }
+
+    private int ParseBodyNodesDepth(List<XmlNode> kids, DocDocument doc,
+        Dictionary<int, int> commentParaMap, Dictionary<int, int> footnoteParaMap,
+        Dictionary<int, int> endnoteParaMap, int paraIdx, int depth) {
+        if (kids == null) { return paraIdx; }
+        if (depth > DocxReader.MaxXmlDepth) {
+            this.Warn("body: 节点嵌套深度超过上限，截断");
+            return paraIdx;
+        }
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode n = kids[i];
+            string ln = n.LocalName();
+            if (ln == "p") {
+                DocParagraph p = this.ParseParagraph(n);
+                doc.blocks.Add(p);
+                this.CollectParaCommentAndRev(n, paraIdx, doc, p, commentParaMap, footnoteParaMap, endnoteParaMap);
+                paraIdx = paraIdx + 1;
+            } else if (ln == "tbl") {
+                DocTable parsedTbl = this.ParseTable(n, 0);
+                doc.blocks.Add(parsedTbl);
+                this.CollectTableCommentAndRev(n, parsedTbl, doc, commentParaMap, footnoteParaMap, endnoteParaMap, 0);
+            } else if (ln == "sectPr") {
+                this.ParseSectPr(n, doc.page);
+            } else if (ln == "sdt") {
+                XmlNode sdtContent = n.Element("sdtContent");
+                if (this.IsTocSdt(n)) {
+                    paraIdx = this.ParseTocSdtContent(sdtContent, doc, commentParaMap, footnoteParaMap, endnoteParaMap, paraIdx, depth + 1);
+                } else if (this.CanUnwrapBodySdt(sdtContent, depth + 1)) {
+                    paraIdx = this.UnwrapBodySdtContent(sdtContent, doc, commentParaMap, footnoteParaMap, endnoteParaMap, paraIdx, depth + 1);
+                } else {
+                    doc.blocks.Add(new DocRawBlock(DocxReader.RawXml(n)));
+                    this.Warn("body: 未建模块级元素 <" + ln + "> 按原文保留");
+                }
+            } else if (ln == "AlternateContent") {
+                XmlNode chosen = n.Element("Choice");
+                if (chosen == null) { chosen = n.Element("Fallback"); }
+                if (chosen != null) {
+                    paraIdx = this.ParseBodyNodesDepth(chosen.ElementChildren(), doc, commentParaMap, footnoteParaMap, endnoteParaMap, paraIdx, depth + 1);
+                }
+            } else {
+                // body 级未建模元素（altChunk/customXml/…）：原文保留为不透明块
+                // ——内容不进编辑模型，但保存后不丢。
+                doc.blocks.Add(new DocRawBlock(DocxReader.RawXml(n)));
+                this.Warn("body: 未建模块级元素 <" + ln + "> 按原文保留");
+            }
+        }
+        return paraIdx;
+    }
+
+    private bool CanUnwrapBodySdt(XmlNode sdtContent, int depth) {
+        if (sdtContent == null || depth > DocxReader.MaxXmlDepth) { return false; }
+        List<XmlNode> kids = sdtContent.ElementChildren();
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode c = kids[i];
+            string ln = c.LocalName();
+            if (ln == "p" || ln == "tbl" || ln == "r") { return true; }
+            if (ln == "sdt" && this.CanUnwrapBodySdt(c.Element("sdtContent"), depth + 1)) { return true; }
+            if (ln == "AlternateContent") {
+                XmlNode chosen = c.Element("Choice");
+                if (chosen == null) { chosen = c.Element("Fallback"); }
+                if (this.CanUnwrapBodySdt(chosen, depth + 1)) { return true; }
+            }
+        }
+        return false;
+    }
+
+    private int UnwrapBodySdtContent(XmlNode sdtContent, DocDocument doc,
+        Dictionary<int, int> commentParaMap, Dictionary<int, int> footnoteParaMap,
+        Dictionary<int, int> endnoteParaMap, int paraIdx, int depth) {
+        if (sdtContent == null || depth > DocxReader.MaxXmlDepth) { return paraIdx; }
+        List<XmlNode> kids = sdtContent.ElementChildren();
+        DocParagraph runPara = null;
+        List<XmlNode> runNodes = null;
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode c = kids[i];
+            string ln = c.LocalName();
+            if (ln == "r") {
+                if (runPara == null) {
+                    runPara = new DocParagraph();
+                    runNodes = new List<XmlNode>();
+                }
+                this.ParseRun(c, runPara);
+                runNodes.Add(c);
+            } else {
+                if (runPara != null) {
+                    doc.blocks.Add(runPara);
+                    this.CollectParaNodeCommentAndRev(runNodes, paraIdx, doc, runPara, commentParaMap, footnoteParaMap, endnoteParaMap, 0);
+                    paraIdx = paraIdx + 1;
+                    runPara = null;
+                    runNodes = null;
+                }
+                List<XmlNode> one = new List<XmlNode>();
+                one.Add(c);
+                paraIdx = this.ParseBodyNodesDepth(one, doc, commentParaMap, footnoteParaMap, endnoteParaMap, paraIdx, depth + 1);
+            }
+        }
+        if (runPara != null) {
+            doc.blocks.Add(runPara);
+            this.CollectParaNodeCommentAndRev(runNodes, paraIdx, doc, runPara, commentParaMap, footnoteParaMap, endnoteParaMap, 0);
+            paraIdx = paraIdx + 1;
+        }
+        return paraIdx;
+    }
+
+    private bool IsTocSdt(XmlNode sdtNode) {
+        if (sdtNode == null) { return false; }
+        XmlNode sdtPr = sdtNode.Element("sdtPr");
+        if (sdtPr != null) {
+            XmlNode dp = sdtPr.Element("docPartObj");
+            if (dp != null) {
+                XmlNode gal = dp.Element("docPartGallery");
+                if (gal != null) {
+                    string v = gal.AttrOr("val", "");
+                    if (v.IndexOf("Table of Contents") >= 0) { return true; }
+                }
+            }
+        }
+        return this.NodeHasTocMarkers(sdtNode.Element("sdtContent"), 0);
+    }
+
+    private bool NodeHasTocMarkers(XmlNode el, int depth) {
+        if (el == null || el.children == null || depth > DocxReader.MaxXmlDepth) { return false; }
+        string ln = el.LocalName();
+        if (ln == "pStyle") {
+            string sv = el.AttrOr("val", "");
+            if (sv == "TOC1" || sv == "TOC2" || sv == "TOC3" || sv == "TOCHeading") { return true; }
+        }
+        if (ln == "instrText") {
+            string it = el.InnerText();
+            if (it.IndexOf("TOC ") >= 0) { return true; }
+        }
+        for (int i = 0; i < el.children.Count; i = i + 1) {
+            XmlNode c = el.children[i];
+            if (c.kind == 0 && this.NodeHasTocMarkers(c, depth + 1)) { return true; }
+        }
+        return false;
+    }
+
+    private int ParseTocSdtContent(XmlNode sdtContent, DocDocument doc,
+        Dictionary<int, int> commentParaMap, Dictionary<int, int> footnoteParaMap,
+        Dictionary<int, int> endnoteParaMap, int paraIdx, int depth) {
+        if (sdtContent == null || depth > DocxReader.MaxXmlDepth) { return paraIdx; }
+        List<XmlNode> kids = sdtContent.ElementChildren();
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode c = kids[i];
+            string ln = c.LocalName();
+            if (ln == "p") {
+                DocParagraph p = this.ParseParagraph(c);
+                string bm = this.ExtractPagerefBookmark(c, 0);
+                string sid = p.paraFormat.styleId;
+                bool isEntry = false;
+                if (sid == "TOC1") { p.tocLevel = 1; isEntry = true; }
+                else if (sid == "TOC2") { p.tocLevel = 2; isEntry = true; }
+                else if (sid == "TOC3") { p.tocLevel = 3; isEntry = true; }
+                else if (bm != "") {
+                    isEntry = true;
+                    if (p.paraFormat.indLeft >= 540) { p.tocLevel = 3; }
+                    else if (p.paraFormat.indLeft >= 240) { p.tocLevel = 2; }
+                    else { p.tocLevel = 1; }
+                } else if (DocText.ParaText(p).IndexOf("\t") >= 0) {
+                    isEntry = true;
+                    p.tocLevel = p.paraFormat.indLeft >= 540 ? 3 : (p.paraFormat.indLeft >= 240 ? 2 : 1);
+                }
+                if (isEntry) {
+                    p.tocRole = 2;
+                    p.tocBookmark = bm;
+                    for (int ri = 0; ri < p.runs.Count; ri = ri + 1) {
+                        DocRun r = p.runs[ri];
+                        if (r.rawXml != "" && (r.rawXml.IndexOf("fldChar") >= 0 || r.rawXml.IndexOf("instrText") >= 0)) {
+                            r.rawXml = "";
+                        }
+                    }
+                    int rk = p.runs.Count - 1;
+                    while (rk >= 0) {
+                        if (p.runs[rk].IsEmpty()) { p.runs.RemoveAt(rk); }
+                        rk = rk - 1;
+                    }
+                } else {
+                    p.tocRole = 1;
+                }
+                doc.blocks.Add(p);
+                this.CollectParaCommentAndRev(c, paraIdx, doc, p, commentParaMap, footnoteParaMap, endnoteParaMap);
+                paraIdx = paraIdx + 1;
+            } else if (ln == "sdt") {
+                paraIdx = this.ParseTocSdtContent(c.Element("sdtContent"), doc, commentParaMap, footnoteParaMap, endnoteParaMap, paraIdx, depth + 1);
+            } else if (ln == "AlternateContent") {
+                XmlNode chosen = c.Element("Choice");
+                if (chosen == null) { chosen = c.Element("Fallback"); }
+                if (chosen != null) {
+                    paraIdx = this.ParseTocSdtContent(chosen, doc, commentParaMap, footnoteParaMap, endnoteParaMap, paraIdx, depth + 1);
+                }
+            }
+        }
+        return paraIdx;
+    }
+
+    private string ExtractPagerefBookmark(XmlNode el, int depth) {
+        if (el == null || depth > DocxReader.MaxXmlDepth) { return ""; }
+        string ln = el.LocalName();
+        if (ln == "hyperlink") {
+            string anc = el.AttrOr("anchor", "");
+            if (anc != "") { return anc; }
+        }
+        if (ln == "instrText") {
+            string it = el.InnerText();
+            int pos = it.IndexOf("PAGEREF");
+            if (pos >= 0) {
+                string rest = it.Substring(pos + 7).Trim();
+                int sp = rest.IndexOf(" ");
+                if (sp > 0) { rest = rest.Substring(0, sp); }
+                if (rest != "") { return rest; }
+            }
+        }
+        if (el.children != null) {
+            for (int i = 0; i < el.children.Count; i = i + 1) {
+                XmlNode c = el.children[i];
+                if (c.kind == 0) {
+                    string r = this.ExtractPagerefBookmark(c, depth + 1);
+                    if (r != "") { return r; }
+                }
+            }
+        }
+        return "";
+    }
+
+    // 节点 → 原始 XML 文本（紧凑单行；未建模内容的原文留存靠它）。
+    public static string RawXml(XmlNode n) {
+        StringBuilder sb = new StringBuilder();
+        XmlDocument.WriteNode(sb, n, 0, false);
+        return sb.ToString();
+    }
+
+    // 文件路径便捷入口（读不了文件抛 IO 异常——调用方语义）。
+    public DocDocument LoadFile(string path) {
+        byte[] data = System.IO.File.ReadAllBytes(path);
+        return this.Load(data);
+    }
+
+    // ---- 块级解析 ----
+
+    // 段落（w:p）。
+    public DocParagraph ParseParagraph(XmlNode el) {
+        DocParagraph para = new DocParagraph();
+        this.ParseParaChildren(el.ElementChildren(), para);
+        return para;
+    }
+
+    private static string FieldTokenOfInstr(string instr) {
+        if (instr == null || instr.Length == 0) { return ""; }
+        string s = instr.Trim().ToUpper();
+        if (s.Length == 0) { return ""; }
+        int end = 0;
+        while (end < s.Length) {
+            int ch = s[end] & 255;
+            if (ch == 32 || ch == 9 || ch == 92) { break; }
+            end = end + 1;
+        }
+        string kw = s.Substring(0, end);
+        if (kw == "PAGE") { return "{PAGE}"; }
+        if (kw == "NUMPAGES") { return "{NUMPAGES}"; }
+        if (kw == "DATE") { return "{DATE}"; }
+        if (kw == "TIME") { return "{TIME}"; }
+        return "";
+    }
+
+    private static bool RunHasFldChar(XmlNode rNode, out string charType, out string instrOut,
+        out bool hasExtraContent, out int fldCharCount) {
+        charType = "";
+        instrOut = "";
+        hasExtraContent = false;
+        fldCharCount = 0;
+        if (rNode == null || rNode.children == null) { return false; }
+        for (int i = 0; i < rNode.children.Count; i = i + 1) {
+            XmlNode c = rNode.children[i];
+            if (c.kind != 0) { continue; }
+            string ln = c.LocalName();
+            if (ln == "rPr") {
+                continue;
+            } else if (ln == "fldChar") {
+                if (fldCharCount == 0) {
+                    charType = c.AttrOr("fldCharType", "");
+                }
+                fldCharCount = fldCharCount + 1;
+            } else if (ln == "instrText" || ln == "delInstrText") {
+                instrOut = instrOut + c.InnerText();
+            } else {
+                hasExtraContent = true;
+            }
+        }
+        return fldCharCount > 0;
+    }
+
+    private static bool RunHasNonInstrContent(XmlNode rNode) {
+        if (rNode == null || rNode.children == null) { return false; }
+        for (int i = 0; i < rNode.children.Count; i = i + 1) {
+            XmlNode c = rNode.children[i];
+            if (c.kind != 0) { continue; }
+            string ln = c.LocalName();
+            if (ln != "rPr" && ln != "instrText" && ln != "delInstrText") {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static string RunInstrText(XmlNode rNode) {
+        if (rNode == null || rNode.children == null) { return ""; }
+        string res = "";
+        for (int i = 0; i < rNode.children.Count; i = i + 1) {
+            XmlNode c = rNode.children[i];
+            if (c.kind == 0 && c.LocalName() == "instrText") {
+                res = res + c.InnerText();
+            }
+        }
+        return res;
+    }
+
+    // 尝试从 kids[startIdx] 起消费单个简单域（<w:fldChar begin> .. <w:fldChar end>）。
+    // 仅当域指令为 PAGE/NUMPAGES/DATE/TIME、无嵌套子域、且起止/分隔 run 不夹带其它兄弟内容时返回 true。
+    private bool TryConsumeDynamicField(List<XmlNode> kids, int startIdx,
+        out string fieldToken, out int endIdx, out XmlNode styleRunNode) {
+        fieldToken = "";
+        endIdx = startIdx;
+        styleRunNode = null;
+        if (kids == null || startIdx < 0 || startIdx >= kids.Count) { return false; }
+        XmlNode first = kids[startIdx];
+        if (first.LocalName() != "r") { return false; }
+        string ft = "";
+        string firstInstr = "";
+        bool firstExtra = false;
+        int firstFldCnt = 0;
+        if (!DocxReader.RunHasFldChar(first, out ft, out firstInstr, out firstExtra, out firstFldCnt)
+            || ft != "begin" || firstFldCnt != 1 || firstExtra) {
+            return false;
+        }
+        int depth = 1;
+        bool seenSeparate = false;
+        string instrAcc = firstInstr;
+        for (int j = startIdx + 1; j < kids.Count; j = j + 1) {
+            XmlNode cur = kids[j];
+            if (cur.LocalName() != "r") { return false; }
+            string ct = "";
+            string ci = "";
+            bool curExtra = false;
+            int curFldCnt = 0;
+            if (DocxReader.RunHasFldChar(cur, out ct, out ci, out curExtra, out curFldCnt)) {
+                if (curFldCnt != 1 || curExtra) { return false; }
+                if (ct == "begin") {
+                    return false;
+                } else if (ct == "separate") {
+                    seenSeparate = true;
+                } else if (ct == "end") {
+                    depth = depth - 1;
+                    if (depth == 0) {
+                        string tok = DocxReader.FieldTokenOfInstr(instrAcc);
+                        if (tok.Length == 0) { return false; }
+                        fieldToken = tok;
+                        endIdx = j;
+                        if (styleRunNode == null) { styleRunNode = first; }
+                        return true;
+                    }
+                }
+                if (ci.Length > 0 && !seenSeparate) { instrAcc = instrAcc + ci; }
+            } else {
+                if (!seenSeparate) {
+                    if (DocxReader.RunHasNonInstrContent(cur)) { return false; }
+                    instrAcc = instrAcc + DocxReader.RunInstrText(cur);
+                } else if (styleRunNode == null && cur.Element("rPr") != null) {
+                    styleRunNode = cur;
+                }
+            }
+        }
+        return false;
+    }
+
+    private void ParseParaChildren(List<XmlNode> kids, DocParagraph para) {
+        this.ParseParaChildrenDepth(kids, para, 0);
+    }
+
+    private void ParseParaChildrenDepth(List<XmlNode> kids, DocParagraph para, int depth) {
+        if (kids == null) { return; }
+        if (depth > DocxReader.MaxXmlDepth) {
+            this.Warn("p: 节点嵌套深度超过上限，截断");
+            return;
+        }
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode n = kids[i];
+            string ln = n.LocalName();
+            if (ln == "pPr") {
+                DocxParaFormatReader.Read(n, para.paraFormat, this);
+            } else if (ln == "r") {
+                string dynTok = "";
+                int endIdx = i;
+                XmlNode styleNode = null;
+                if (this.TryConsumeDynamicField(kids, i, out dynTok, out endIdx, out styleNode)) {
+                    DocRun fr = new DocRun();
+                    XmlNode rPr = styleNode != null ? styleNode.Element("rPr") : null;
+                    if (rPr != null) { DocxRunFormatReader.Read(rPr, fr.runFormat, this); }
+                    fr.text = dynTok;
+                    para.runs.Add(fr);
+                    i = endIdx;
+                } else {
+                    this.ParseRun(n, para);
+                }
+            } else if (ln == "fldSimple") {
+                string dynTok2 = DocxReader.FieldTokenOfInstr(n.AttrOr("instr", ""));
+                if (dynTok2.Length > 0) {
+                    DocRun fr2 = new DocRun();
+                    XmlNode innerR = n.Element("r");
+                    XmlNode rPr2 = innerR != null ? innerR.Element("rPr") : null;
+                    if (rPr2 != null) { DocxRunFormatReader.Read(rPr2, fr2.runFormat, this); }
+                    fr2.text = dynTok2;
+                    para.runs.Add(fr2);
+                } else {
+                    DocRun rawFld = new DocRun();
+                    rawFld.isRawInline = true;
+                    rawFld.rawXml = DocxReader.RawXml(n);
+                    rawFld.text = DocxReader.CollectInlineDisplayText(n, 0);
+                    XmlNode innerR3 = n.Element("r");
+                    XmlNode rPr3 = innerR3 != null ? innerR3.Element("rPr") : null;
+                    if (rPr3 != null) { DocxRunFormatReader.Read(rPr3, rawFld.runFormat, this); }
+                    para.runs.Add(rawFld);
+                    this.Warn("p: 未建模子元素 <" + ln + "> 按行内保序原文保留");
+                }
+            } else if (ln == "hyperlink") {
+                string rid = n.AttrOr("id", "");
+                string anchor = n.AttrOr("anchor", "");
+                string url = "";
+                if (rid.Length > 0 && this.curRels != null) {
+                    DocxRel rel = null;
+                    if (this.curRels.TryGetValue(rid, out rel) && rel != null) {
+                        url = rel.target;
+                    }
+                }
+                int startIdx = para.runs.Count;
+                this.ParseParaChildrenDepth(n.ElementChildren(), para, depth + 1);
+                for (int k = startIdx; k < para.runs.Count; k = k + 1) {
+                    if (url.Length > 0 && para.runs[k].hyperlinkUrl.Length == 0) {
+                        para.runs[k].hyperlinkUrl = url;
+                    }
+                    if (anchor.Length > 0 && para.runs[k].hyperlinkAnchor.Length == 0) {
+                        para.runs[k].hyperlinkAnchor = anchor;
+                    }
+                }
+            } else if (ln == "ins" || ln == "del") {
+                int rid = 0;
+                DocxXml.TryParseInt(n.AttrOr("id", ""), out rid);
+                string author = n.AttrOr("author", "");
+                string date = n.AttrOr("date", "");
+                int startIdx = para.runs.Count;
+                this.ParseParaChildrenDepth(n.ElementChildren(), para, depth + 1);
+                for (int k = startIdx; k < para.runs.Count; k = k + 1) {
+                    if (para.runs[k].revType.Length == 0) {
+                        para.runs[k].revType = ln;
+                        para.runs[k].revId = rid;
+                        para.runs[k].revAuthor = author;
+                        para.runs[k].revDate = date;
+                    }
+                }
+            } else if (ln == "sdt") {
+                XmlNode sdtContent = n.Element("sdtContent");
+                if (this.CanUnwrapParaSdt(sdtContent, depth + 1)) {
+                    this.UnwrapParaSdtContent(sdtContent, para, depth + 1);
+                } else {
+                    DocRun rawSdt = new DocRun();
+                    rawSdt.isRawInline = true;
+                    rawSdt.rawXml = DocxReader.RawXml(n);
+                    rawSdt.text = DocxReader.CollectInlineDisplayText(sdtContent != null ? sdtContent : n, 0);
+                    para.runs.Add(rawSdt);
+                    this.Warn("p: 未建模子元素 <" + ln + "> 按行内保序原文保留");
+                }
+            } else if (ln == "AlternateContent") {
+                XmlNode chosen = n.Element("Choice");
+                if (chosen == null) { chosen = n.Element("Fallback"); }
+                if (chosen != null) {
+                    this.ParseParaChildrenDepth(chosen.ElementChildren(), para, depth + 1);
+                }
+            } else if (ln == "oMath" || ln == "oMathPara") {
+                DocRun mr = new DocRun();
+                mr.isMath = true;
+                mr.text = DocOmml.ToDisplayText(n);
+                mr.rawXml = DocxReader.RawXml(n);
+                para.runs.Add(mr);
+            } else if (ln == "drawing") {
+                DocRun dr = new DocRun();
+                List<XmlNode> one = new List<XmlNode>();
+                one.Add(n);
+                dr = this.ParseRunNodes(one, dr, para, 0);
+                if (!dr.IsEmpty()) { para.runs.Add(dr); }
+            } else if (ln == "bookmarkStart" || ln == "commentRangeStart") {
+                // 书签/批注锚点起点：段首留存 rawHead，段中按位置留存为保序行内 raw run；_Toc 书签记入模型。
+                if (ln == "bookmarkStart") {
+                    string bname = n.AttrOr("name", "");
+                    if (bname.StartsWith("_Toc") && para.bookmarkName == "") {
+                        para.bookmarkName = bname;
+                    }
+                }
+                if (para.runs.Count == 0) {
+                    para.rawHead = para.rawHead + DocxReader.RawXml(n);
+                } else {
+                    DocRun anc = new DocRun();
+                    anc.isRawInline = true;
+                    anc.rawXml = DocxReader.RawXml(n);
+                    para.runs.Add(anc);
+                }
+            } else if (ln == "bookmarkEnd" || ln == "commentRangeEnd") {
+                // 书签/批注锚点终点：按当前位置留存（若后续还有 run 不会误扩到整段末尾）。
+                DocRun ancEnd = new DocRun();
+                ancEnd.isRawInline = true;
+                ancEnd.rawXml = DocxReader.RawXml(n);
+                para.runs.Add(ancEnd);
+            } else if (ln == "proofErr") {
+                // 拼写/语法标记：纯噪声，不留。
+            } else {
+                // 未建模的段落级行内元素（smartTag/customXml/…）：按原位留存为行内 raw run 并提取可见文本。
+                DocRun rawOther = new DocRun();
+                rawOther.isRawInline = true;
+                rawOther.rawXml = DocxReader.RawXml(n);
+                rawOther.text = DocxReader.CollectInlineDisplayText(n, 0);
+                para.runs.Add(rawOther);
+                this.Warn("p: 未建模子元素 <" + ln + "> 按行内保序原文保留");
+            }
+        }
+    }
+
+    private static string CollectInlineDisplayText(XmlNode node, int depth) {
+        if (node == null || depth >= DocxReader.MaxXmlDepth) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        DocxReader.CollectInlineDisplayTextInto(node, sb, depth);
+        return sb.ToString();
+    }
+
+    private static void CollectInlineDisplayTextInto(XmlNode node, StringBuilder sb, int depth) {
+        if (node == null || depth >= DocxReader.MaxXmlDepth) { return; }
+        string ln = node.LocalName();
+        if (ln == "t") {
+            sb.Append(node.InnerText());
+            return;
+        }
+        if (ln == "tab") {
+            sb.Append("\t");
+            return;
+        }
+        if (ln == "delText" || ln == "instrText" || ln == "pPr" || ln == "rPr" || ln == "sdtPr") {
+            return;
+        }
+        List<XmlNode> kids = node.ElementChildren();
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            DocxReader.CollectInlineDisplayTextInto(kids[i], sb, depth + 1);
+        }
+    }
+
+    private bool CanUnwrapParaSdt(XmlNode sdtContent, int depth) {
+        if (sdtContent == null || depth > DocxReader.MaxXmlDepth) { return false; }
+        List<XmlNode> kids = sdtContent.ElementChildren();
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode c = kids[i];
+            string ln = c.LocalName();
+            if (ln == "r" || ln == "hyperlink" || ln == "ins" || ln == "del" || ln == "p") { return true; }
+            if (ln == "sdt" && this.CanUnwrapParaSdt(c.Element("sdtContent"), depth + 1)) { return true; }
+            if (ln == "AlternateContent") {
+                XmlNode chosen = c.Element("Choice");
+                if (chosen == null) { chosen = c.Element("Fallback"); }
+                if (this.CanUnwrapParaSdt(chosen, depth + 1)) { return true; }
+            }
+        }
+        return false;
+    }
+
+    private void UnwrapParaSdtContent(XmlNode sdtContent, DocParagraph para, int depth) {
+        if (sdtContent == null || depth > DocxReader.MaxXmlDepth) { return; }
+        List<XmlNode> kids = sdtContent.ElementChildren();
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode c = kids[i];
+            if (c.LocalName() == "p") {
+                this.ParseParaChildrenDepth(c.ElementChildren(), para, depth + 1);
+            } else {
+                List<XmlNode> one = new List<XmlNode>();
+                one.Add(c);
+                this.ParseParaChildrenDepth(one, para, depth + 1);
+            }
+        }
+    }
+
+    // run（w:r）。一个物理 run 含换行且已有内容时拆成两个模型 run。
+    public void ParseRun(XmlNode el, DocParagraph para) {
+        DocRun cur = new DocRun();
+        cur = this.ParseRunNodes(el.ElementChildren(), cur, para, 0);
+        if (!cur.IsEmpty()) { para.runs.Add(cur); }
+    }
+
+    private DocRun ParseRunNodes(List<XmlNode> kids, DocRun cur, DocParagraph para, int depth) {
+        if (kids == null || depth > DocxReader.MaxXmlDepth) { return cur; }
+        StringBuilder textSb = new StringBuilder();
+        if (cur.text.Length > 0) { textSb.Append(cur.text); }
+        StringBuilder rawSb = new StringBuilder();
+        if (cur.rawXml.Length > 0) { rawSb.Append(cur.rawXml); }
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode n = kids[i];
+            string ln = n.LocalName();
+            if (ln == "rPr") {
+                DocxRunFormatReader.Read(n, cur.runFormat, this);
+            } else if (ln == "t" || ln == "delText") {
+                if (rawSb.Length > 0 || cur.imageRid.Length > 0) {
+                    cur.text = textSb.ToString();
+                    cur.rawXml = rawSb.ToString();
+                    para.runs.Add(cur);
+                    DocRun next = new DocRun();
+                    next.runFormat = cur.runFormat.Clone();
+                    cur = next;
+                    textSb = new StringBuilder();
+                    rawSb = new StringBuilder();
+                }
+                string inner = n.InnerText();
+                if (inner.Length > 0) { textSb.Append(inner); }
+                cur.preserveLiteralTokens = true;
+            } else if (ln == "tab") {
+                if (rawSb.Length > 0 || cur.imageRid.Length > 0) {
+                    cur.text = textSb.ToString();
+                    cur.rawXml = rawSb.ToString();
+                    para.runs.Add(cur);
+                    DocRun next = new DocRun();
+                    next.runFormat = cur.runFormat.Clone();
+                    cur = next;
+                    textSb = new StringBuilder();
+                    rawSb = new StringBuilder();
+                }
+                textSb.Append("\t");
+            } else if (ln == "br") {
+                string type = n.AttrOr("type", "");
+                DocBreakKind bk = DocBreakKind.Line;
+                if (type == "page") { bk = DocBreakKind.Page; }
+                else if (type == "column") { bk = DocBreakKind.Column; }
+                if (textSb.Length > 0 || cur.brType != DocBreakKind.None || rawSb.Length > 0 || cur.imageRid.Length > 0) {
+                    // 已有内容或原文/图片载荷：先落一段，换行开启新 run（格式延续）。
+                    cur.text = textSb.ToString();
+                    cur.rawXml = rawSb.ToString();
+                    para.runs.Add(cur);
+                    DocRun next = new DocRun();
+                    next.runFormat = cur.runFormat.Clone();
+                    cur = next;
+                    textSb = new StringBuilder();
+                    rawSb = new StringBuilder();
+                }
+                cur.brType = bk;
+            } else if (ln == "cr") {
+                // <w:cr/> 软回车按换行处理。
+                if (textSb.Length > 0 || cur.brType != DocBreakKind.None || rawSb.Length > 0 || cur.imageRid.Length > 0) {
+                    cur.text = textSb.ToString();
+                    cur.rawXml = rawSb.ToString();
+                    para.runs.Add(cur);
+                    DocRun next = new DocRun();
+                    next.runFormat = cur.runFormat.Clone();
+                    cur = next;
+                    textSb = new StringBuilder();
+                    rawSb = new StringBuilder();
+                }
+                cur.brType = DocBreakKind.Line;
+            } else if (ln == "noBreakHyphen") {
+                if (rawSb.Length > 0 || cur.imageRid.Length > 0) {
+                    cur.text = textSb.ToString();
+                    cur.rawXml = rawSb.ToString();
+                    para.runs.Add(cur);
+                    DocRun next = new DocRun();
+                    next.runFormat = cur.runFormat.Clone();
+                    cur = next;
+                    textSb = new StringBuilder();
+                    rawSb = new StringBuilder();
+                }
+                textSb.Append("\u2011");   // U+2011 非断行连字符
+            } else if (ln == "drawing") {
+                if (textSb.Length > 0 || cur.imageRid.Length > 0 || cur.shapeKind.Length > 0 ||
+                    cur.brType != DocBreakKind.None || rawSb.Length > 0) {
+                    cur.text = textSb.ToString();
+                    cur.rawXml = rawSb.ToString();
+                    para.runs.Add(cur);
+                    DocRun next = new DocRun();
+                    next.runFormat = cur.runFormat.Clone();
+                    cur = next;
+                    textSb = new StringBuilder();
+                    rawSb = new StringBuilder();
+                }
+                string rid = this.FindEmbedRid(n);
+                if (rid.Length > 0) {
+                    cur.imageRid = rid;
+                }
+                int cxEmu = 0;
+                int cyEmu = 0;
+                if (this.FindDrawingExtent(n, out cxEmu, out cyEmu)) {
+                    cur.imgCxEmu = cxEmu;
+                    cur.imgCyEmu = cyEmu;
+                }
+                this.ParseDrawingAnchor(n, cur);
+                if (rid.Length == 0) {
+                    this.ParseDrawingShapeOrTextBox(n, cur, cxEmu, cyEmu);
+                }
+                // 图片/形状原文留存（写侧原样内嵌回 <w:r>——关系 id 靠 rels 透传续接）。
+                XmlDocument.WriteNode(rawSb, n, 0, false);
+                if (rid.Length > 0) {
+                    this.Warn("drawing: 图片只记引用（rId=" + rid + "），图形原文保留");
+                }
+            } else if (ln == "AlternateContent") {
+                XmlNode chosen = n.Element("Choice");
+                if (chosen == null) { chosen = n.Element("Fallback"); }
+                if (chosen != null) {
+                    cur.text = textSb.ToString();
+                    cur.rawXml = rawSb.ToString();
+                    cur = this.ParseRunNodes(chosen.ElementChildren(), cur, para, depth + 1);
+                    textSb = new StringBuilder();
+                    if (cur.text.Length > 0) { textSb.Append(cur.text); }
+                    rawSb = new StringBuilder();
+                    if (cur.rawXml.Length > 0) { rawSb.Append(cur.rawXml); }
+                }
+            } else if (ln == "pict" || ln == "object") {
+                // VML 图片/文本框/嵌入对象：尝试提取 v:textbox 文本并原文留存。
+                if (ln == "pict") {
+                    this.ParseVmlTextBox(n, cur);
+                }
+                XmlDocument.WriteNode(rawSb, n, 0, false);
+            } else if (ln == "fldChar" || ln == "instrText" || ln == "sym" ||
+                ln == "footnoteReference" || ln == "endnoteReference" ||
+                ln == "commentReference" || ln == "footnoteRef" || ln == "endnoteRef") {
+                // 域代码/符号/脚注尾注与批注引用：原文留存。
+                XmlDocument.WriteNode(rawSb, n, 0, false);
+            } else {
+                XmlDocument.WriteNode(rawSb, n, 0, false);
+                this.Warn("r: 未建模子元素 <" + ln + "> 按原文保留");
+            }
+        }
+        cur.text = textSb.ToString();
+        cur.rawXml = rawSb.ToString();
+        return cur;
+    }
+
+    // 在 drawing 子树里找第一个带 embed/link 属性的元素（a:blip r:embed / r:link）。
+    private string FindEmbedRid(XmlNode el) {
+        string v = el.AttrOr("embed", "");
+        if (v.Length == 0) { v = el.AttrOr("link", ""); }
+        if (v.Length > 0) { return v; }
+        if (el.children == null) { return ""; }
+        for (int i = 0; i < el.children.Count; i = i + 1) {
+            XmlNode c = el.children[i];
+            if (c.kind != 0) { continue; }
+            string got = this.FindEmbedRid(c);
+            if (got.Length > 0) { return got; }
+        }
+        return "";
+    }
+
+    private bool FindDrawingExtent(XmlNode el, out int cxEmu, out int cyEmu) {
+        cxEmu = 0;
+        cyEmu = 0;
+        if (el == null) { return false; }
+        if (el.LocalName() == "extent") {
+            int cx = 0;
+            int cy = 0;
+            if (DocxXml.TryParseInt(el.AttrOr("cx", ""), out cx) && cx > 0
+                && DocxXml.TryParseInt(el.AttrOr("cy", ""), out cy) && cy > 0) {
+                cxEmu = cx;
+                cyEmu = cy;
+                return true;
+            }
+        }
+        if (el.children == null) { return false; }
+        for (int i = 0; i < el.children.Count; i = i + 1) {
+            XmlNode c = el.children[i];
+            if (c.kind != 0) { continue; }
+            if (this.FindDrawingExtent(c, out cxEmu, out cyEmu)) { return true; }
+        }
+        return false;
+    }
+
+    private void ParseDrawingShapeOrTextBox(XmlNode drawingEl, DocRun cur, int cxEmu, int cyEmu) {
+        if (drawingEl == null || cur == null) { return; }
+        XmlNode wsp = this.FindDescendantLocal(drawingEl, "wsp");
+        XmlNode txbx = this.FindDescendantLocal(drawingEl, "txbxContent");
+        if (wsp == null && txbx == null) { return; }
+        string kind = "textbox";
+        XmlNode geom = this.FindDescendantLocal(drawingEl, "prstGeom");
+        if (geom != null) {
+            string prst = geom.AttrOr("prst", "");
+            if (prst == "roundRect" || prst == "ellipse" || prst == "triangle" || prst == "diamond"
+                || prst == "rightArrow" || prst == "leftArrow" || prst == "upArrow" || prst == "downArrow"
+                || prst == "hexagon" || prst == "star5"
+                || prst == "wedgeRectCallout" || prst == "wedgeRoundRectCallout") {
+                kind = prst;
+            } else if (prst == "rect" && txbx == null) {
+                kind = "rect";
+            }
+        }
+        cur.shapeKind = kind;
+        cur.shapeCxEmu = cxEmu > 0 ? cxEmu : 2286000;
+        cur.shapeCyEmu = cyEmu > 0 ? cyEmu : 914400;
+        if (txbx != null) {
+            cur.shapeText = this.CollectTxbxText(txbx);
+        }
+        XmlNode spPr = this.FindDescendantLocal(drawingEl, "spPr");
+        if (spPr != null) {
+            if (spPr.Element("noFill") != null) {
+                cur.shapeFill = new Argb(0x00FFFFFF);
+            } else {
+                XmlNode sf = spPr.Element("solidFill");
+                if (sf != null) {
+                    XmlNode srgb = sf.Element("srgbClr");
+                    if (srgb != null) {
+                        Argb c = Argb.None();
+                        if (Argb.TryParse(srgb.AttrOr("val", ""), out c)) { cur.shapeFill = c; }
+                    }
+                }
+            }
+            XmlNode ln = spPr.Element("ln");
+            if (ln != null) {
+                if (ln.Element("noFill") != null) {
+                    cur.shapeStroke = new Argb(0x00FFFFFF);
+                } else {
+                    XmlNode lsf = ln.Element("solidFill");
+                    if (lsf != null) {
+                        XmlNode srgb = lsf.Element("srgbClr");
+                        if (srgb != null) {
+                            Argb c = Argb.None();
+                            if (Argb.TryParse(srgb.AttrOr("val", ""), out c)) { cur.shapeStroke = c; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static int ParseVmlDimEmu(string style, string key, int fallbackEmu) {
+        if (style == null || style == "") { return fallbackEmu; }
+        int idx = style.IndexOf(key + ":");
+        if (idx < 0) { return fallbackEmu; }
+        int s = idx + key.Length + 1;
+        while (s < style.Length && style[s] == 32) { s = s + 1; }
+        int e = s;
+        while (e < style.Length && style[e] != 59 && style[e] != 32) { e = e + 1; }
+        if (e <= s) { return fallbackEmu; }
+        string tok = style.Substring(s, e - s);
+        double mult = 12700.0; // pt -> EMU
+        string numPart = tok;
+        if (tok.EndsWith("pt")) { numPart = tok.Substring(0, tok.Length - 2); mult = 12700.0; }
+        else if (tok.EndsWith("in")) { numPart = tok.Substring(0, tok.Length - 2); mult = 914400.0; }
+        else if (tok.EndsWith("cm")) { numPart = tok.Substring(0, tok.Length - 2); mult = 360000.0; }
+        else if (tok.EndsWith("mm")) { numPart = tok.Substring(0, tok.Length - 2); mult = 36000.0; }
+        else if (tok.EndsWith("px")) { numPart = tok.Substring(0, tok.Length - 2); mult = 9525.0; }
+        double val = 0.0;
+        if (double.TryParse(numPart, out val) && val > 0.0) {
+            return Units.RoundHalfUp(val * mult);
+        }
+        return fallbackEmu;
+    }
+
+    private void ParseVmlTextBox(XmlNode pictEl, DocRun cur) {
+        if (pictEl == null || cur == null) { return; }
+        XmlNode txbx = this.FindDescendantLocal(pictEl, "txbxContent");
+        if (txbx == null) { return; }
+        cur.shapeKind = "textbox";
+        XmlNode vShape = this.FindDescendantLocal(pictEl, "shape");
+        if (vShape == null) { vShape = this.FindDescendantLocal(pictEl, "rect"); }
+        if (vShape == null) { vShape = this.FindDescendantLocal(pictEl, "roundrect"); }
+        string vStyle = vShape != null ? vShape.AttrOr("style", "") : "";
+        if (vShape != null && vShape.LocalName() == "roundrect") { cur.shapeKind = "roundRect"; }
+        cur.shapeCxEmu = DocxReader.ParseVmlDimEmu(vStyle, "width", 2286000);
+        cur.shapeCyEmu = DocxReader.ParseVmlDimEmu(vStyle, "height", 914400);
+        if (vShape != null) {
+            string fc = vShape.AttrOr("fillcolor", "");
+            if (fc.StartsWith("#") && fc.Length == 7) {
+                Argb c = Argb.None();
+                if (Argb.TryParse(fc.Substring(1), out c)) { cur.shapeFill = c; }
+            }
+            string sc = vShape.AttrOr("strokecolor", "");
+            if (sc.StartsWith("#") && sc.Length == 7) {
+                Argb c = Argb.None();
+                if (Argb.TryParse(sc.Substring(1), out c)) { cur.shapeStroke = c; }
+            }
+        }
+        cur.shapeText = this.CollectTxbxText(txbx);
+    }
+
+    private string CollectTxbxText(XmlNode txbx) {
+        if (txbx == null) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        List<XmlNode> ps = txbx.Elements("p");
+        for (int i = 0; i < ps.Count; i = i + 1) {
+            if (i > 0) { sb.Append("\n"); }
+            this.AppendTextNodesRecursive(ps[i], sb);
+        }
+        return sb.ToString();
+    }
+
+    private void AppendTextNodesRecursive(XmlNode node, StringBuilder sb) {
+        if (node == null) { return; }
+        if (node.LocalName() == "t") {
+            sb.Append(node.InnerText());
+            return;
+        }
+        if (node.LocalName() == "br") {
+            sb.Append("\n");
+            return;
+        }
+        if (node.children == null) { return; }
+        for (int i = 0; i < node.children.Count; i = i + 1) {
+            XmlNode c = node.children[i];
+            if (c.kind == 0) { this.AppendTextNodesRecursive(c, sb); }
+        }
+    }
+
+    private void ParseDrawingAnchor(XmlNode drawingEl, DocRun cur) {
+        if (drawingEl == null || cur == null) { return; }
+        XmlNode anchor = this.FindDescendantLocal(drawingEl, "anchor");
+        if (anchor == null) {
+            cur.imgWrapMode = "inline";
+            return;
+        }
+        string behind = anchor.AttrOr("behindDoc", "0");
+        bool isBehind = behind == "1" || behind == "true";
+        XmlNode posH = anchor.Element("positionH");
+        if (posH != null) {
+            XmlNode al = posH.Element("align");
+            if (al != null) { cur.imgHAlign = al.InnerText().Trim(); }
+            XmlNode po = posH.Element("posOffset");
+            if (po != null) {
+                int ox = 0;
+                if (DocxXml.TryParseInt(po.InnerText().Trim(), out ox)) { cur.imgOffXEmu = ox; }
+            }
+        }
+        XmlNode posV = anchor.Element("positionV");
+        if (posV != null) {
+            XmlNode al = posV.Element("align");
+            if (al != null) { cur.imgVAlign = al.InnerText().Trim(); }
+            XmlNode po = posV.Element("posOffset");
+            if (po != null) {
+                int oy = 0;
+                if (DocxXml.TryParseInt(po.InnerText().Trim(), out oy)) { cur.imgOffYEmu = oy; }
+            }
+        }
+        if (anchor.Element("wrapSquare") != null) {
+            cur.imgWrapMode = "square";
+        } else if (anchor.Element("wrapTight") != null || anchor.Element("wrapThrough") != null) {
+            cur.imgWrapMode = "tight";
+        } else if (anchor.Element("wrapTopAndBottom") != null) {
+            cur.imgWrapMode = "topAndBottom";
+        } else {
+            cur.imgWrapMode = isBehind ? "behindText" : "inFrontOfText";
+        }
+    }
+
+    private void ParseNumbering(XmlDocument numDoc, DocDocument doc) {
+        XmlNode root = numDoc.RootElement();
+        if (root == null) { return; }
+        Dictionary<int, List<DocNumberingLevel>> absLevels = new Dictionary<int, List<DocNumberingLevel>>();
+        List<XmlNode> absNodes = root.Elements("abstractNum");
+        for (int i = 0; i < absNodes.Count; i = i + 1) {
+            XmlNode an = absNodes[i];
+            int aid = 0;
+            if (!DocxXml.TryParseInt(an.AttrOr("abstractNumId", ""), out aid)) { continue; }
+            List<XmlNode> lvls = an.Elements("lvl");
+            List<DocNumberingLevel> parsed = new List<DocNumberingLevel>();
+            for (int li = 0; li < lvls.Count; li = li + 1) {
+                XmlNode lv = lvls[li];
+                int ilvl = 0;
+                if (!DocxXml.TryParseInt(lv.AttrOr("ilvl", "0"), out ilvl)) { ilvl = li; }
+                if (ilvl < 0 || ilvl > 8) { continue; }
+                int start = 1;
+                XmlNode stNode = lv.Element("start");
+                if (stNode != null) {
+                    int sv = 1;
+                    if (DocxXml.TryParseInt(stNode.AttrOr("val", "1"), out sv) && sv >= 0) { start = sv; }
+                }
+                string fmt = "decimal";
+                XmlNode nf = lv.Element("numFmt");
+                if (nf != null) { fmt = nf.AttrOr("val", "decimal"); }
+                string ltxt = fmt == "bullet" ? "•" : ("%" + (ilvl + 1).ToString() + ".");
+                XmlNode lt = lv.Element("lvlText");
+                if (lt != null) { ltxt = lt.AttrOr("val", ltxt); }
+                DocNumberingLevel dlv = new DocNumberingLevel(ilvl, start, fmt, ltxt);
+                XmlNode ppr = lv.Element("pPr");
+                if (ppr != null) {
+                    XmlNode ind = ppr.Element("ind");
+                    if (ind != null) {
+                        int lvInd = 0;
+                        if (DocxXml.TryParseInt(ind.AttrOr("left", ""), out lvInd) && lvInd > 0) { dlv.indLeft = lvInd; }
+                        int lvHang = 0;
+                        if (DocxXml.TryParseInt(ind.AttrOr("hanging", ""), out lvHang) && lvHang > 0) { dlv.hanging = lvHang; }
+                    }
+                }
+                parsed.Add(dlv);
+            }
+            absLevels[aid] = parsed;
+        }
+        List<XmlNode> nums = root.Elements("num");
+        for (int i = 0; i < nums.Count; i = i + 1) {
+            XmlNode nm = nums[i];
+            int nid = 0;
+            if (!DocxXml.TryParseInt(nm.AttrOr("numId", ""), out nid) || nid < 1) { continue; }
+            XmlNode absRef = nm.Element("abstractNumId");
+            if (absRef == null) { continue; }
+            int aid = 0;
+            if (!DocxXml.TryParseInt(absRef.AttrOr("val", ""), out aid)) { continue; }
+            List<DocNumberingLevel> lvList = null;
+            absLevels.TryGetValue(aid, out lvList);
+            string fmt0 = "decimal";
+            string txt0 = "%1.";
+            if (lvList != null && lvList.Count > 0) {
+                fmt0 = lvList[0].numFmt;
+                txt0 = lvList[0].lvlText;
+                for (int li = 0; li < lvList.Count; li = li + 1) {
+                    if (lvList[li].ilvl == 0) {
+                        fmt0 = lvList[li].numFmt;
+                        txt0 = lvList[li].lvlText;
+                        break;
+                    }
+                }
+            }
+            DocNumberingDef def = doc.EnsureNumbering(nid, fmt0, txt0);
+            if (lvList != null) {
+                for (int li = 0; li < lvList.Count; li = li + 1) {
+                    DocNumberingLevel src = lvList[li];
+                    DocNumberingLevel cp = new DocNumberingLevel(src.ilvl, src.start, src.numFmt, src.lvlText);
+                    cp.indLeft = src.indLeft;
+                    cp.hanging = src.hanging;
+                    def.SetLevel(cp);
+                }
+            }
+            List<XmlNode> ovs = nm.Elements("lvlOverride");
+            for (int oi = 0; oi < ovs.Count; oi = oi + 1) {
+                XmlNode ov = ovs[oi];
+                int olvl = 0;
+                if (!DocxXml.TryParseInt(ov.AttrOr("ilvl", "0"), out olvl) || olvl < 0 || olvl > 8) { continue; }
+                XmlNode so = ov.Element("startOverride");
+                if (so != null) {
+                    int sv = 1;
+                    if (DocxXml.TryParseInt(so.AttrOr("val", "1"), out sv) && sv >= 0) {
+                        DocNumberingLevel cur = def.GetLevel(olvl);
+                        DocNumberingLevel repl = new DocNumberingLevel(olvl, sv, cur.numFmt, cur.lvlText);
+                        repl.indLeft = cur.indLeft;
+                        repl.hanging = cur.hanging;
+                        def.SetLevel(repl);
+                    }
+                }
+            }
+        }
+    }
+
+    private void CollectTableCommentAndRev(XmlNode tblNode, DocTable tbl, DocDocument doc,
+        Dictionary<int, int> commentParaMap, Dictionary<int, int> footnoteParaMap,
+        Dictionary<int, int> endnoteParaMap, int depth) {
+        if (tblNode == null || depth > DocxReader.MaxXmlDepth) { return; }
+        List<XmlNode> rows = tblNode.ElementChildren();
+        int rowModelIdx = 0;
+        for (int ri = 0; ri < rows.Count; ri = ri + 1) {
+            XmlNode rn = rows[ri];
+            string rln = rn.LocalName();
+            if (rln == "tr") {
+                DocTableRow mRow = (tbl != null && tbl.rows != null && rowModelIdx < tbl.rows.Count) ? tbl.rows[rowModelIdx] : null;
+                rowModelIdx = rowModelIdx + 1;
+                List<XmlNode> cells = rn.ElementChildren();
+                int cellModelIdx = 0;
+                for (int ci = 0; ci < cells.Count; ci = ci + 1) {
+                    XmlNode cn = cells[ci];
+                    if (cn.LocalName() == "tc") {
+                        DocTableCell mCell = (mRow != null && mRow.cells != null && cellModelIdx < mRow.cells.Count) ? mRow.cells[cellModelIdx] : null;
+                        cellModelIdx = cellModelIdx + 1;
+                        int blockCursor = 0;
+                        this.CollectCellNodesCommentAndRev(cn.ElementChildren(), mCell, ref blockCursor, doc, commentParaMap, footnoteParaMap, endnoteParaMap, depth + 1);
+                    } else if (cn.LocalName() == "sdt") {
+                        XmlNode sc = cn.Element("sdtContent");
+                        if (sc != null) {
+                            DocTableCell mCell = (mRow != null && mRow.cells != null && cellModelIdx < mRow.cells.Count) ? mRow.cells[cellModelIdx] : null;
+                            cellModelIdx = cellModelIdx + 1;
+                            int blockCursor = 0;
+                            this.CollectCellNodesCommentAndRev(sc.ElementChildren(), mCell, ref blockCursor, doc, commentParaMap, footnoteParaMap, endnoteParaMap, depth + 1);
+                        }
+                    }
+                }
+            } else if (rln == "sdt") {
+                XmlNode sc = rn.Element("sdtContent");
+                if (sc != null) {
+                    this.CollectTableCommentAndRev(sc, null, doc, commentParaMap, footnoteParaMap, endnoteParaMap, depth + 1);
+                }
+            }
+        }
+    }
+
+    private void CollectCellNodesCommentAndRev(List<XmlNode> kids, DocTableCell mCell, ref int blockCursor, DocDocument doc,
+        Dictionary<int, int> commentParaMap, Dictionary<int, int> footnoteParaMap,
+        Dictionary<int, int> endnoteParaMap, int depth) {
+        if (kids == null || depth > DocxReader.MaxXmlDepth) { return; }
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode n = kids[i];
+            string ln = n.LocalName();
+            if (ln == "p") {
+                DocParagraph cellPara = null;
+                if (mCell != null && mCell.blocks != null) {
+                    while (blockCursor < mCell.blocks.Count) {
+                        DocBlock blk = mCell.blocks[blockCursor];
+                        blockCursor = blockCursor + 1;
+                        if (blk != null && blk.IsParagraph()) {
+                            cellPara = (DocParagraph)blk;
+                            break;
+                        }
+                    }
+                }
+                this.CollectParaNodeCommentAndRev(n.ElementChildren(), -1, doc, cellPara, commentParaMap, footnoteParaMap, endnoteParaMap, 0);
+            } else if (ln == "tbl") {
+                DocTable nestedTbl = null;
+                if (mCell != null && mCell.blocks != null) {
+                    while (blockCursor < mCell.blocks.Count) {
+                        DocBlock blk = mCell.blocks[blockCursor];
+                        blockCursor = blockCursor + 1;
+                        if (blk != null && blk.IsTable()) {
+                            nestedTbl = (DocTable)blk;
+                            break;
+                        }
+                    }
+                }
+                this.CollectTableCommentAndRev(n, nestedTbl, doc, commentParaMap, footnoteParaMap, endnoteParaMap, depth + 1);
+            } else if (ln == "tc") {
+                int subCursor = 0;
+                this.CollectCellNodesCommentAndRev(n.ElementChildren(), null, ref subCursor, doc, commentParaMap, footnoteParaMap, endnoteParaMap, depth + 1);
+            } else if (ln == "sdt") {
+                XmlNode sc = n.Element("sdtContent");
+                if (sc != null) {
+                    this.CollectCellNodesCommentAndRev(sc.ElementChildren(), mCell, ref blockCursor, doc, commentParaMap, footnoteParaMap, endnoteParaMap, depth + 1);
+                }
+            } else if (ln == "AlternateContent") {
+                XmlNode chosen = n.Element("Choice");
+                if (chosen == null) { chosen = n.Element("Fallback"); }
+                if (chosen != null) {
+                    this.CollectCellNodesCommentAndRev(chosen.ElementChildren(), mCell, ref blockCursor, doc, commentParaMap, footnoteParaMap, endnoteParaMap, depth + 1);
+                }
+            }
+        }
+    }
+
+    private void CollectParaCommentAndRev(XmlNode pNode, int paraIdx, DocDocument doc, DocParagraph para,
+        Dictionary<int, int> commentParaMap, Dictionary<int, int> footnoteParaMap,
+        Dictionary<int, int> endnoteParaMap) {
+        if (pNode == null) { return; }
+        this.CollectParaNodeCommentAndRev(pNode.ElementChildren(), paraIdx, doc, para, commentParaMap, footnoteParaMap, endnoteParaMap, 0);
+    }
+
+    private void CollectParaNodeCommentAndRev(List<XmlNode> kids, int paraIdx, DocDocument doc, DocParagraph para,
+        Dictionary<int, int> commentParaMap, Dictionary<int, int> footnoteParaMap,
+        Dictionary<int, int> endnoteParaMap, int depth) {
+        if (kids == null || depth > DocxReader.MaxXmlDepth) { return; }
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode n = kids[i];
+            string ln = n.LocalName();
+            if (ln == "commentRangeStart") {
+                int cid = 0;
+                if (DocxXml.TryParseInt(n.AttrOr("id", ""), out cid)) {
+                    commentParaMap[cid] = paraIdx;
+                }
+            } else if (ln == "r") {
+                XmlNode cr = n.Element("commentReference");
+                if (cr != null) {
+                    int cid = 0;
+                    if (DocxXml.TryParseInt(cr.AttrOr("id", ""), out cid) && !commentParaMap.ContainsKey(cid)) {
+                        commentParaMap[cid] = paraIdx;
+                    }
+                }
+                XmlNode fnr = n.Element("footnoteReference");
+                if (fnr != null) {
+                    int fid = 0;
+                    if (DocxXml.TryParseInt(fnr.AttrOr("id", ""), out fid) && !footnoteParaMap.ContainsKey(fid)) {
+                        footnoteParaMap[fid] = paraIdx;
+                    }
+                }
+                XmlNode enr = n.Element("endnoteReference");
+                if (enr != null) {
+                    int eid = 0;
+                    if (DocxXml.TryParseInt(enr.AttrOr("id", ""), out eid) && !endnoteParaMap.ContainsKey(eid)) {
+                        endnoteParaMap[eid] = paraIdx;
+                    }
+                }
+            } else if (ln == "ins" || ln == "del") {
+                int rid = 0;
+                bool hasId = DocxXml.TryParseInt(n.AttrOr("id", ""), out rid);
+                int revId = hasId ? rid : doc.NextRevisionId();
+                if (!hasId && para != null) {
+                    for (int ri = 0; ri < para.runs.Count; ri = ri + 1) {
+                        if (para.runs[ri].revType == ln && para.runs[ri].revId == 0) {
+                            para.runs[ri].revId = revId;
+                        }
+                    }
+                }
+                string author = n.AttrOr("author", "作者");
+                string date = n.AttrOr("date", "");
+                // 仅收集本层修订直接拥有的文本（不穿透嵌套的 <w:del>/<w:ins>），避免嵌套修订在保存时把已删文字复活为新 <w:ins>。
+                string txt = this.CollectInnerTexts(n, 0);
+                if (txt.Length > 0) {
+                    doc.revisions.Add(new DocRevision(revId, ln, author, date, paraIdx, txt));
+                }
+                // 修订容器内部可能嵌套批注/脚注/尾注引用或嵌套修订，继续向下递归归属当前段落。
+                this.CollectParaNodeCommentAndRev(n.ElementChildren(), paraIdx, doc, para, commentParaMap, footnoteParaMap, endnoteParaMap, depth + 1);
+            } else if (ln == "hyperlink") {
+                this.CollectParaNodeCommentAndRev(n.ElementChildren(), paraIdx, doc, para, commentParaMap, footnoteParaMap, endnoteParaMap, depth + 1);
+            } else if (ln == "sdt") {
+                XmlNode sdtContent = n.Element("sdtContent");
+                if (sdtContent != null) {
+                    this.CollectParaNodeCommentAndRev(sdtContent.ElementChildren(), paraIdx, doc, para, commentParaMap, footnoteParaMap, endnoteParaMap, depth + 1);
+                }
+            } else if (ln == "AlternateContent") {
+                XmlNode chosen = n.Element("Choice");
+                if (chosen == null) { chosen = n.Element("Fallback"); }
+                if (chosen != null) {
+                    this.CollectParaNodeCommentAndRev(chosen.ElementChildren(), paraIdx, doc, para, commentParaMap, footnoteParaMap, endnoteParaMap, depth + 1);
+                }
+            }
+        }
+    }
+
+    private string CollectInnerTexts(XmlNode node, int depth) {
+        if (node == null || depth > DocxReader.MaxXmlDepth) { return ""; }
+        string ln = node.LocalName();
+        if (depth > 0 && (ln == "ins" || ln == "del")) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        if (ln == "t" || ln == "delText") {
+            sb.Append(node.InnerText());
+        } else if (node.children != null) {
+            for (int i = 0; i < node.children.Count; i = i + 1) {
+                XmlNode c = node.children[i];
+                if (c.kind == 0) { sb.Append(this.CollectInnerTexts(c, depth + 1)); }
+            }
+        }
+        return sb.ToString();
+    }
+
+    private void LoadImageAssets(string docPath, Dictionary<string, DocxRel> rels, DocDocument doc) {
+        List<string> keys = rels.Keys;
+        for (int i = 0; i < keys.Count; i = i + 1) {
+            string rid = keys[i];
+            DocxRel rel = null;
+            if (!rels.TryGetValue(rid, out rel) || rel.type != "image" || rel.IsExternal()) { continue; }
+            string target = OoxmlPackage.ResolveTarget(docPath, rel.target);
+            if (target.Length == 0) { continue; }
+            ZipEntry e = this.FindEntry(target);
+            if (e == null) { continue; }
+            byte[] bytes = this.SafeExtractEntry(e, target, false);
+            if (bytes == null || bytes.Length == 0) { continue; }
+            int dot = target.LastIndexOf(".");
+            string ext = dot >= 0 ? target.Substring(dot + 1) : "png";
+            doc.images.Add(new DocImageAsset(rid, target, ext, bytes, 0, 0, true));
+        }
+    }
+
+    private void LoadSettings(string docPath, Dictionary<string, DocxRel> rels, DocDocument doc) {
+        DocxRel sRel = DocxReader.FindRelByType(rels, "settings");
+        string sPath = sRel != null ? OoxmlPackage.ResolveTarget(docPath, sRel.target) : "word/settings.xml";
+        if (this.FindEntry(sPath) == null) { return; }
+        XmlDocument sd = this.TryLoadXml(sPath, false);
+        XmlNode sroot = sd != null ? sd.RootElement() : null;
+        if (sroot == null) { return; }
+        XmlNode eo = sroot.Element("evenAndOddHeaders");
+        if (eo != null) {
+            string v = eo.AttrOr("val", "1");
+            doc.page.evenAndOddHeaders = (v != "0" && v != "false");
+        }
+    }
+
+    private string ReadHeaderPartText(string docPath, Dictionary<string, DocxRel> rels, string rid, DocDocument doc, bool checkWm) {
+        if (rid == null || rid == "") { return ""; }
+        DocxRel r = null;
+        if (!rels.TryGetValue(rid, out r) || r == null) { return ""; }
+        XmlDocument hd = this.TryLoadXml(OoxmlPackage.ResolveTarget(docPath, r.target), false);
+        XmlNode hroot = hd != null ? hd.RootElement() : null;
+        if (hroot == null) { return ""; }
+        if (checkWm) { this.ExtractWatermarkFromHeader(hroot, doc); }
+        return this.CollectHeaderFooterText(hroot);
+    }
+
+    private void LoadHeaderFooterTexts(string docPath, Dictionary<string, DocxRel> rels, DocDocument doc) {
+        if (this.hdrDefaultRid != "") {
+            doc.headerText = this.ReadHeaderPartText(docPath, rels, this.hdrDefaultRid, doc, true);
+        } else {
+            DocxRel hdr = DocxReader.FindRelByType(rels, "header");
+            if (hdr != null) {
+                XmlDocument hd = this.TryLoadXml(OoxmlPackage.ResolveTarget(docPath, hdr.target), false);
+                XmlNode hroot = hd != null ? hd.RootElement() : null;
+                if (hroot != null) {
+                    doc.headerText = this.CollectHeaderFooterText(hroot);
+                    this.ExtractWatermarkFromHeader(hroot, doc);
+                }
+            }
+        }
+        if (this.hdrFirstRid != "") {
+            doc.headerFirstText = this.ReadHeaderPartText(docPath, rels, this.hdrFirstRid, doc, false);
+        }
+        if (this.hdrEvenRid != "") {
+            doc.headerEvenText = this.ReadHeaderPartText(docPath, rels, this.hdrEvenRid, doc, false);
+        }
+
+        if (this.ftrDefaultRid != "") {
+            doc.footerText = this.ReadHeaderPartText(docPath, rels, this.ftrDefaultRid, doc, false);
+        } else {
+            DocxRel ftr = DocxReader.FindRelByType(rels, "footer");
+            if (ftr != null) {
+                XmlDocument fd = this.TryLoadXml(OoxmlPackage.ResolveTarget(docPath, ftr.target), false);
+                XmlNode froot = fd != null ? fd.RootElement() : null;
+                if (froot != null) {
+                    doc.footerText = this.CollectHeaderFooterText(froot);
+                }
+            }
+        }
+        if (this.ftrFirstRid != "") {
+            doc.footerFirstText = this.ReadHeaderPartText(docPath, rels, this.ftrFirstRid, doc, false);
+        }
+        if (this.ftrEvenRid != "") {
+            doc.footerEvenText = this.ReadHeaderPartText(docPath, rels, this.ftrEvenRid, doc, false);
+        }
+    }
+
+    private void CollectHeaderFooterNodes(List<XmlNode> kids, StringBuilder sb, int depth) {
+        if (kids == null || depth > DocxReader.MaxXmlDepth) { return; }
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode n = kids[i];
+            string ln = n.LocalName();
+            if (ln == "p") {
+                string t = this.CollectHeaderParaFieldAware(n);
+                if (t.Length > 0) {
+                    if (sb.Length > 0) { sb.Append(" "); }
+                    sb.Append(t);
+                }
+            } else if (ln == "tbl" || ln == "tr" || ln == "tc") {
+                this.CollectHeaderFooterNodes(n.ElementChildren(), sb, depth + 1);
+            } else if (ln == "sdt") {
+                XmlNode sc = n.Element("sdtContent");
+                if (sc != null) {
+                    this.CollectHeaderFooterNodes(sc.ElementChildren(), sb, depth + 1);
+                }
+            } else if (ln == "AlternateContent") {
+                XmlNode chosen = n.Element("Choice");
+                if (chosen == null) { chosen = n.Element("Fallback"); }
+                if (chosen != null) {
+                    this.CollectHeaderFooterNodes(chosen.ElementChildren(), sb, depth + 1);
+                }
+            }
+        }
+    }
+
+    private string CollectHeaderFooterText(XmlNode root) {
+        if (root == null) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        this.CollectHeaderFooterNodes(root.ElementChildren(), sb, 0);
+        return sb.ToString();
+    }
+
+    private string CollectHeaderParaFieldAware(XmlNode pNode) {
+        if (pNode == null) { return ""; }
+        List<XmlNode> kids = pNode.ElementChildren();
+        if (kids == null) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode n = kids[i];
+            string ln = n.LocalName();
+            if (ln == "r") {
+                string dynTok = "";
+                int endIdx = i;
+                XmlNode styleNode = null;
+                if (this.TryConsumeDynamicField(kids, i, out dynTok, out endIdx, out styleNode)) {
+                    sb.Append(dynTok);
+                    i = endIdx;
+                } else {
+                    sb.Append(this.CollectHeaderPartInnerTexts(n));
+                }
+            } else if (ln == "fldSimple") {
+                string dynTok2 = DocxReader.FieldTokenOfInstr(n.AttrOr("instr", ""));
+                if (dynTok2.Length > 0) {
+                    sb.Append(dynTok2);
+                } else {
+                    sb.Append(this.CollectHeaderPartInnerTexts(n));
+                }
+            } else if (ln == "hyperlink" || ln == "ins") {
+                sb.Append(this.CollectHeaderPartInnerTexts(n));
+            } else if (ln == "sdt") {
+                XmlNode sc = n.Element("sdtContent");
+                if (sc != null) { sb.Append(this.CollectHeaderFooterText(sc)); }
+            }
+        }
+        return sb.ToString();
+    }
+
+    private string CollectHeaderPartInnerTexts(XmlNode node) {
+        if (node == null) { return ""; }
+        string ln = node.LocalName();
+        if (ln == "pict" || ln == "shape" || ln == "shapetype" || ln == "textpath" || ln == "del") { return ""; }
+        if (ln == "t") { return node.InnerText(); }
+        StringBuilder sb = new StringBuilder();
+        if (node.children != null) {
+            for (int i = 0; i < node.children.Count; i = i + 1) {
+                XmlNode c = node.children[i];
+                if (c.kind == 0) { sb.Append(this.CollectHeaderPartInnerTexts(c)); }
+            }
+        }
+        return sb.ToString();
+    }
+
+    private void ExtractWatermarkFromHeader(XmlNode node, DocDocument doc) {
+        if (node == null || doc == null) { return; }
+        string ln = node.LocalName();
+        if (ln == "shape") {
+            XmlNode tp = this.FindDescendantLocal(node, "textpath");
+            if (tp != null) {
+                string txt = tp.AttrOr("string", "");
+                if (txt.Length > 0) {
+                    doc.watermarkText = txt;
+                    string fc = node.AttrOr("fillcolor", "");
+                    if (fc.Length > 0) {
+                        if (fc[0] == '#') { fc = fc.Substring(1); }
+                        if (fc == "silver") { fc = "C0C0C0"; }
+                        else if (fc == "gray" || fc == "grey") { fc = "9CA3AF"; }
+                        if (fc.Length == 6) { doc.watermarkColor = fc.ToUpper(); }
+                    }
+                    string st = node.AttrOr("style", "");
+                    if (st.IndexOf("rotation:0") >= 0 && st.IndexOf("rotation:0.") < 0) {
+                        doc.watermarkDiagonal = false;
+                    } else {
+                        doc.watermarkDiagonal = true;
+                    }
+                    return;
+                }
+            }
+        } else if (ln == "textpath") {
+            string txt2 = node.AttrOr("string", "");
+            if (txt2.Length > 0 && doc.watermarkText == "") {
+                doc.watermarkText = txt2;
+                return;
+            }
+        }
+        if (node.children != null) {
+            for (int i = 0; i < node.children.Count; i = i + 1) {
+                XmlNode c = node.children[i];
+                if (c.kind == 0) {
+                    this.ExtractWatermarkFromHeader(c, doc);
+                    if (doc.watermarkText.Length > 0) { return; }
+                }
+            }
+        }
+    }
+
+    private XmlNode FindDescendantLocal(XmlNode node, string localName) {
+        if (node == null || node.children == null) { return null; }
+        for (int i = 0; i < node.children.Count; i = i + 1) {
+            XmlNode c = node.children[i];
+            if (c.kind != 0) { continue; }
+            if (c.LocalName() == localName) { return c; }
+            XmlNode sub = this.FindDescendantLocal(c, localName);
+            if (sub != null) { return sub; }
+        }
+        return null;
+    }
+
+    private string CollectAllPartText(XmlNode root) {
+        if (root == null) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        List<XmlNode> ps = root.Elements("p");
+        for (int i = 0; i < ps.Count; i = i + 1) {
+            string t = this.CollectHeaderPartInnerTexts(ps[i]);
+            if (t.Length > 0) {
+                if (sb.Length > 0) { sb.Append(" "); }
+                sb.Append(t);
+            }
+        }
+        return sb.ToString();
+    }
+
+    private void LoadComments(string docPath, Dictionary<string, DocxRel> rels,
+        DocDocument doc, Dictionary<int, int> commentParaMap) {
+        DocxRel cRel = DocxReader.FindRelByType(rels, "comments");
+        if (cRel == null) { return; }
+        XmlDocument cd = this.TryLoadXml(OoxmlPackage.ResolveTarget(docPath, cRel.target), false);
+        XmlNode croot = cd != null ? cd.RootElement() : null;
+        if (croot == null) { return; }
+        List<XmlNode> items = croot.Elements("comment");
+        for (int i = 0; i < items.Count; i = i + 1) {
+            XmlNode cn = items[i];
+            int cid = 0;
+            DocxXml.TryParseInt(cn.AttrOr("id", ""), out cid);
+            string author = cn.AttrOr("author", "作者");
+            string date = cn.AttrOr("date", "");
+            string txt = this.CollectAllPartText(cn);
+            int pIdx = -1;
+            int mapped = 0;
+            if (commentParaMap.TryGetValue(cid, out mapped)) { pIdx = mapped; }
+            DocComment cm = new DocComment(cid, author, date, txt, pIdx);
+            if (cn.AttrOr("initials", "") == "RESOLVED") {
+                cm.resolved = true;
+            }
+            doc.comments.Add(cm);
+        }
+    }
+
+    private void LoadFootnotes(string docPath, Dictionary<string, DocxRel> rels,
+        DocDocument doc, Dictionary<int, int> footnoteParaMap) {
+        DocxRel fRel = DocxReader.FindRelByType(rels, "footnotes");
+        if (fRel == null) { return; }
+        XmlDocument fd = this.TryLoadXml(OoxmlPackage.ResolveTarget(docPath, fRel.target), false);
+        XmlNode froot = fd != null ? fd.RootElement() : null;
+        if (froot == null) { return; }
+        List<XmlNode> items = froot.Elements("footnote");
+        for (int i = 0; i < items.Count; i = i + 1) {
+            XmlNode fn = items[i];
+            string ftype = fn.AttrOr("type", "");
+            if (ftype == "separator" || ftype == "continuationSeparator") { continue; }
+            int fid = 0;
+            if (!DocxXml.TryParseInt(fn.AttrOr("id", ""), out fid) || fid <= 0) { continue; }
+            string txt = this.CollectAllPartText(fn);
+            int pIdx = -1;
+            int mapped = 0;
+            if (footnoteParaMap.TryGetValue(fid, out mapped)) { pIdx = mapped; }
+            DocFootnote df = new DocFootnote(fid, txt, pIdx);
+            df.fromPkg = true;
+            doc.footnotes.Add(df);
+        }
+    }
+
+    private void LoadEndnotes(string docPath, Dictionary<string, DocxRel> rels,
+        DocDocument doc, Dictionary<int, int> endnoteParaMap) {
+        DocxRel eRel = DocxReader.FindRelByType(rels, "endnotes");
+        if (eRel == null) { return; }
+        XmlDocument ed = this.TryLoadXml(OoxmlPackage.ResolveTarget(docPath, eRel.target), false);
+        XmlNode eroot = ed != null ? ed.RootElement() : null;
+        if (eroot == null) { return; }
+        List<XmlNode> items = eroot.Elements("endnote");
+        for (int i = 0; i < items.Count; i = i + 1) {
+            XmlNode en = items[i];
+            string etype = en.AttrOr("type", "");
+            if (etype == "separator" || etype == "continuationSeparator") { continue; }
+            int eid = 0;
+            if (!DocxXml.TryParseInt(en.AttrOr("id", ""), out eid) || eid <= 0) { continue; }
+            string txt = this.CollectAllPartText(en);
+            int pIdx = -1;
+            int mapped = 0;
+            if (endnoteParaMap.TryGetValue(eid, out mapped)) { pIdx = mapped; }
+            DocEndnote de = new DocEndnote(eid, txt, pIdx);
+            de.fromPkg = true;
+            doc.endnotes.Add(de);
+        }
+    }
+
+    // 表格（w:tbl）。depth 只用于防御深嵌套（>8 层拒绝）。
+    public DocTable ParseTable(XmlNode el, int depth) {
+        DocTable t = new DocTable();
+        if (depth > 8) {
+            this.Warn("tbl: 嵌套超过 8 层，按空表处理");
+            return t;
+        }
+        List<XmlNode> kids = el.ElementChildren();
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode n = kids[i];
+            string ln = n.LocalName();
+            if (ln == "tblGrid") {
+                List<XmlNode> cols = n.Elements("gridCol");
+                for (int c = 0; c < cols.Count && t.grid.Count < DocxReader.MaxTableCols; c = c + 1) {
+                    int w = 0;
+                    if (DocxXml.TryParseInt(cols[c].AttrOr("w", ""), out w)) {
+                        t.grid.Add(w);
+                    } else {
+                        t.grid.Add(0);
+                        this.Warn("tblGrid: gridCol w 非法，记 0");
+                    }
+                }
+                if (cols.Count > DocxReader.MaxTableCols) {
+                    this.Warn("tblGrid: 列数超过上限 " + DocxReader.MaxTableCols.ToString() + "，已截断");
+                }
+            } else if (ln == "tr") {
+                t.rows.Add(this.ParseTableRow(n, depth));
+            } else if (ln == "tblPr") {
+                this.ParseTblPr(n, t);
+            } else {
+                this.Warn("tbl: 未支持的子元素 <" + ln + "> 跳过");
+            }
+        }
+        return t;
+    }
+
+    internal static Argb ParseShdFill(XmlNode el) {
+        if (el == null) { return Argb.None(); }
+        string fill = el.AttrOr("fill", "");
+        if (fill == "" || fill == "auto" || fill == "clear") { return Argb.None(); }
+        Argb c = Argb.None();
+        if (Argb.TryParse(fill, out c)) { return c; }
+        return Argb.None();
+    }
+
+    private static void ParseBorderEdge(XmlNode el, DocBorderEdge edge) {
+        if (el == null || edge == null) { return; }
+        edge.val = el.AttrOr("val", "");
+        int sz = 0;
+        if (DocxXml.TryParseInt(el.AttrOr("sz", ""), out sz) && sz > 0) { edge.sz = sz; }
+        string col = el.AttrOr("color", "");
+        if (col != "" && col != "auto") {
+            Argb c = Argb.None();
+            if (Argb.TryParse(col, out c)) { edge.color = c; }
+        }
+    }
+
+    internal static void ParseBorderSet(XmlNode el, DocBorderSet bs) {
+        if (el == null || bs == null) { return; }
+        List<XmlNode> kids = el.ElementChildren();
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode n = kids[i];
+            string ln = n.LocalName();
+            if (ln == "top") { DocxReader.ParseBorderEdge(n, bs.top); }
+            else if (ln == "bottom") { DocxReader.ParseBorderEdge(n, bs.bottom); }
+            else if (ln == "left" || ln == "start") { DocxReader.ParseBorderEdge(n, bs.left); }
+            else if (ln == "right" || ln == "end") { DocxReader.ParseBorderEdge(n, bs.right); }
+            else if (ln == "insideH") { DocxReader.ParseBorderEdge(n, bs.insideH); }
+            else if (ln == "insideV") { DocxReader.ParseBorderEdge(n, bs.insideV); }
+        }
+    }
+
+    private void ParseTblPr(XmlNode el, DocTable t) {
+        List<XmlNode> kids = el.ElementChildren();
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode n = kids[i];
+            string ln = n.LocalName();
+            if (ln == "tblBorders") {
+                DocxReader.ParseBorderSet(n, t.borders);
+            } else if (ln == "shd") {
+                t.shading = DocxReader.ParseShdFill(n);
+            } else if (ln == "jc") {
+                string v = n.AttrOr("val", "");
+                if (v == "left" || v == "center" || v == "right" || v == "start" || v == "end") {
+                    t.jc = v == "start" ? "left" : (v == "end" ? "right" : v);
+                }
+            } else if (ln == "tblCellMar") {
+                t.tblCellMarXml = DocxReader.RawXml(n);
+                XmlNode leftM = n.Element("left");
+                if (leftM == null) { leftM = n.Element("start"); }
+                if (leftM != null) {
+                    int w = 0;
+                    if (DocxXml.TryParseInt(leftM.AttrOr("w", ""), out w) && w > 0) { t.cellMarginX = w; }
+                }
+                XmlNode topM = n.Element("top");
+                if (topM != null) {
+                    int h = 0;
+                    if (DocxXml.TryParseInt(topM.AttrOr("w", ""), out h) && h > 0) { t.cellMarginY = h; }
+                }
+            } else if (ln == "tblW") {
+                t.tblWXml = DocxReader.RawXml(n);
+            } else if (ln == "tblStyle" || ln == "tblpPr" || ln == "tblOverlap"
+                || ln == "bidiVisual" || ln == "tblStyleRowBandSize" || ln == "tblStyleColBandSize") {
+                t.tblPrPreWXml = t.tblPrPreWXml + DocxReader.RawXml(n);
+            } else if (ln == "tblCellSpacing" || ln == "tblInd") {
+                t.tblPrPostJcXml = t.tblPrPostJcXml + DocxReader.RawXml(n);
+            } else if (ln == "tblLayout") {
+                t.tblPrPostShdXml = t.tblPrPostShdXml + DocxReader.RawXml(n);
+            } else {
+                t.tblPrTailXml = t.tblPrTailXml + DocxReader.RawXml(n);
+            }
+        }
+    }
+
+    private DocTableRow ParseTableRow(XmlNode el, int depth) {
+        DocTableRow row = new DocTableRow();
+        List<XmlNode> kids = el.ElementChildren();
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode n = kids[i];
+            string ln = n.LocalName();
+            if (ln == "tc") {
+                row.cells.Add(this.ParseTableCell(n, depth));
+            } else if (ln == "trPr") {
+                this.ParseTrPr(n, row);
+            } else {
+                this.Warn("tr: 未支持的子元素 <" + ln + "> 跳过");
+            }
+        }
+        return row;
+    }
+
+    private void ParseTrPr(XmlNode el, DocTableRow row) {
+        List<XmlNode> kids = el.ElementChildren();
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode n = kids[i];
+            string ln = n.LocalName();
+            if (ln == "tblHeader") {
+                string v = n.AttrOr("val", "1");
+                row.isHeader = v != "0" && v != "false";
+            } else if (ln == "trHeight") {
+                int hv = 0;
+                if (DocxXml.TryParseInt(n.AttrOr("val", ""), out hv) && hv > 0) {
+                    row.height = hv;
+                }
+                row.heightRule = n.AttrOr("hRule", "");
+            } else if (ln == "cantSplit") {
+                string v = n.AttrOr("val", "1");
+                row.cantSplit = v != "0" && v != "false";
+            }
+        }
+    }
+
+    private DocTableCell ParseTableCell(XmlNode el, int depth) {
+        DocTableCell cell = new DocTableCell();
+        this.ParseCellNodes(el.ElementChildren(), cell, depth);
+        return cell;
+    }
+
+    private void ParseCellNodes(List<XmlNode> kids, DocTableCell cell, int depth) {
+        if (kids == null || depth > DocxReader.MaxXmlDepth) { return; }
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode n = kids[i];
+            string ln = n.LocalName();
+            if (ln == "tcPr") {
+                this.ParseTcPr(n, cell);
+            } else if (ln == "p") {
+                cell.blocks.Add(this.ParseParagraph(n));
+            } else if (ln == "tbl") {
+                cell.blocks.Add(this.ParseTable(n, depth + 1));
+            } else if (ln == "sdt") {
+                XmlNode sdtContent = n.Element("sdtContent");
+                if (this.CanUnwrapBodySdt(sdtContent, depth + 1)) {
+                    this.UnwrapCellSdtContent(sdtContent, cell, depth + 1);
+                } else {
+                    cell.blocks.Add(new DocRawBlock(DocxReader.RawXml(n)));
+                    this.Warn("tc: 未支持的子元素 <" + ln + "> 跳过");
+                }
+            } else if (ln == "AlternateContent") {
+                XmlNode chosen = n.Element("Choice");
+                if (chosen == null) { chosen = n.Element("Fallback"); }
+                if (chosen != null) {
+                    this.ParseCellNodes(chosen.ElementChildren(), cell, depth + 1);
+                }
+            } else {
+                this.Warn("tc: 未支持的子元素 <" + ln + "> 跳过");
+            }
+        }
+    }
+
+    private void UnwrapCellSdtContent(XmlNode sdtContent, DocTableCell cell, int depth) {
+        if (sdtContent == null || depth > DocxReader.MaxXmlDepth) { return; }
+        List<XmlNode> kids = sdtContent.ElementChildren();
+        DocParagraph runPara = null;
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode c = kids[i];
+            string ln = c.LocalName();
+            if (ln == "r") {
+                if (runPara == null) { runPara = new DocParagraph(); }
+                this.ParseRun(c, runPara);
+            } else {
+                if (runPara != null) {
+                    cell.blocks.Add(runPara);
+                    runPara = null;
+                }
+                List<XmlNode> one = new List<XmlNode>();
+                one.Add(c);
+                this.ParseCellNodes(one, cell, depth + 1);
+            }
+        }
+        if (runPara != null) {
+            cell.blocks.Add(runPara);
+        }
+    }
+
+    private void ParseTcPr(XmlNode el, DocTableCell cell) {
+        List<XmlNode> kids = el.ElementChildren();
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode n = kids[i];
+            string ln = n.LocalName();
+            if (ln == "tcW") {
+                string type = n.AttrOr("type", "dxa");
+                int v = 0;
+                if (DocxXml.TryParseInt(n.AttrOr("w", ""), out v) && type == "dxa") {
+                    cell.width = v;
+                } else if (type != "dxa") {
+                    this.Warn("tcPr: tcW type='" + type + "' 非 dxa，忽略");
+                }
+            } else if (ln == "gridSpan") {
+                int v = 0;
+                if (DocxXml.TryParseInt(n.AttrOr("val", ""), out v) && v >= 1) {
+                    if (v > DocxReader.MaxTableCols) {
+                        v = DocxReader.MaxTableCols;
+                        this.Warn("tcPr: gridSpan 超过上限 " + DocxReader.MaxTableCols.ToString() + "，已夹紧");
+                    }
+                    cell.span = v;
+                }
+            } else if (ln == "vMerge") {
+                // ECMA-376 §17.4.84: 省略 w:val 语义为 continue，仅 w:val="restart" 为新合并起点。
+                string val = n.AttrOr("val", "continue");
+                if (val == "restart") { cell.vMerge = DocVMerge.Restart; }
+                else { cell.vMerge = DocVMerge.Continue; }
+            } else if (ln == "shd") {
+                cell.shading = DocxReader.ParseShdFill(n);
+            } else if (ln == "tcBorders") {
+                DocxReader.ParseBorderSet(n, cell.borders);
+            } else if (ln == "vAlign") {
+                string va = n.AttrOr("val", "");
+                if (va == "top" || va == "center" || va == "bottom") { cell.vAlign = va; }
+            } else {
+                this.Warn("tcPr: 未支持的子元素 <" + ln + "> 跳过");
+            }
+        }
+    }
+
+    // sectPr：页面尺寸与边距（其余分节属性忽略）。
+    public void ParseSectPr(XmlNode el, DocPageSetup page) {
+        List<XmlNode> kids = el.ElementChildren();
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode n = kids[i];
+            string ln = n.LocalName();
+            if (ln == "pgSz") {
+                int v = 0;
+                if (DocxXml.TryParseInt(n.AttrOr("w", ""), out v) && v > 0) { page.pageW = v; }
+                if (DocxXml.TryParseInt(n.AttrOr("h", ""), out v) && v > 0) { page.pageH = v; }
+                string orient = n.AttrOr("orient", "");
+                if (orient.Length > 0) { page.orient = orient; }
+            } else if (ln == "pgMar") {
+                int v = 0;
+                if (DocxXml.TryParseInt(n.AttrOr("top", ""), out v)) { page.marginTop = v; }
+                if (DocxXml.TryParseInt(n.AttrOr("bottom", ""), out v)) { page.marginBottom = v; }
+                if (DocxXml.TryParseInt(n.AttrOr("left", ""), out v)) { page.marginLeft = v; }
+                if (DocxXml.TryParseInt(n.AttrOr("right", ""), out v)) { page.marginRight = v; }
+            } else if (ln == "cols") {
+                int v = 0;
+                if (DocxXml.TryParseInt(n.AttrOr("num", ""), out v) && v >= 1) {
+                    page.colNum = v <= 4 ? v : 4;
+                } else {
+                    List<XmlNode> subCols = n.Elements("col");
+                    if (subCols.Count > 1) {
+                        page.colNum = subCols.Count <= 4 ? subCols.Count : 4;
+                    }
+                }
+                if (DocxXml.TryParseInt(n.AttrOr("space", ""), out v) && v >= 0) {
+                    page.colSpace = v;
+                }
+                string sep = n.AttrOr("sep", "");
+                page.colSep = (sep == "1" || sep == "true" || sep == "on");
+            } else if (ln == "titlePg") {
+                string tv = n.AttrOr("val", "1");
+                page.differentFirstPage = (tv != "0" && tv != "false");
+            } else if (ln == "type") {
+                string st = n.AttrOr("val", "");
+                if (st.Length > 0) { page.sectionType = st; }
+            } else {
+                // 未建模的 sectPr 子元素：按 schema 位置分两档留存——
+                // 页眉页脚引用等在 pgSz 之前，其余在 pgMar 之后。
+                string l2 = n.LocalName();
+                if (l2 == "headerReference") {
+                    string htype = n.AttrOr("type", "default");
+                    string hrid = n.AttrOr("id", "");
+                    if (htype == "first" && this.hdrFirstRid == "") { this.hdrFirstRid = hrid; }
+                    else if (htype == "even" && this.hdrEvenRid == "") { this.hdrEvenRid = hrid; }
+                    else if ((htype == "default" || htype == "") && this.hdrDefaultRid == "") { this.hdrDefaultRid = hrid; }
+                    page.extraHead = page.extraHead + DocxReader.RawXml(n);
+                } else if (l2 == "footerReference") {
+                    string ftype = n.AttrOr("type", "default");
+                    string frid = n.AttrOr("id", "");
+                    if (ftype == "first" && this.ftrFirstRid == "") { this.ftrFirstRid = frid; }
+                    else if (ftype == "even" && this.ftrEvenRid == "") { this.ftrEvenRid = frid; }
+                    else if ((ftype == "default" || ftype == "") && this.ftrDefaultRid == "") { this.ftrDefaultRid = frid; }
+                    page.extraHead = page.extraHead + DocxReader.RawXml(n);
+                } else if (l2 == "footnotePr" || l2 == "endnotePr" || l2 == "type") {
+                    page.extraHead = page.extraHead + DocxReader.RawXml(n);
+                } else if (l2 == "paperSrc" || l2 == "pgBorders" || l2 == "lnNumType" || l2 == "pgNumType") {
+                    page.extraPreCols = page.extraPreCols + DocxReader.RawXml(n);
+                } else if (l2 == "formProt" || l2 == "vAlign" || l2 == "noEndnote") {
+                    page.extraPreTitlePg = page.extraPreTitlePg + DocxReader.RawXml(n);
+                } else {
+                    page.extraTail = page.extraTail + DocxReader.RawXml(n);
+                }
+            }
+        }
+    }
+
+    // ---- zip / 关系小件（与 XlsxReader 同思路；包内自持不跨包依赖） ----
+
+    private ZipEntry FindEntry(string name) {
+        if (this.entryByName == null || name == null) { return null; }
+        ZipEntry hit = null;
+        if (this.entryByName.TryGetValue(name, out hit)) { return hit; }
+        return null;
+    }
+
+    private byte[] SafeExtractEntry(ZipEntry e, string path, bool must) {
+        if (e == null) { return null; }
+        if (e.uncompressedSize < 0 || (long)e.uncompressedSize > DocxReader.MaxPartUncompressedBytes) {
+            string msgBig = "zip: 部件解压体积超过单件上限 " + path;
+            if (must) { this.error = msgBig; } else { this.Warn(msgBig); }
+            return null;
+        }
+        if (this.totalExtractedBytes + (long)e.uncompressedSize > DocxReader.MaxTotalUncompressedBytes) {
+            string msgTot = "zip: 归档累计解压体积超过上限 " + path;
+            if (must) { this.error = msgTot; } else { this.Warn(msgTot); }
+            return null;
+        }
+        byte[] bytes = null;
+        try {
+            bytes = Zip.Extract(this.zipData, e);
+        } catch (Exception ex) {
+            string msgEx = "zip: 部件解压异常 " + path + "：" + ex.Message;
+            if (must) { this.error = msgEx; } else { this.Warn(msgEx); }
+            return null;
+        }
+        if (bytes == null) {
+            string msg2 = "zip: 部件解压失败 " + path;
+            if (must) { this.error = msg2; } else { this.Warn(msg2); }
+            return null;
+        }
+        if ((long)bytes.Length > DocxReader.MaxPartUncompressedBytes
+            || this.totalExtractedBytes + (long)bytes.Length > DocxReader.MaxTotalUncompressedBytes) {
+            string msgPost = "zip: 部件实测解压体积超过上限 " + path;
+            if (must) { this.error = msgPost; } else { this.Warn(msgPost); }
+            return null;
+        }
+        this.totalExtractedBytes = this.totalExtractedBytes + (long)bytes.Length;
+        return bytes;
+    }
+
+    // 解包并解析一个部件。must=true 时缺失/坏 XML 记 error；false 时给 warning。
+    private XmlDocument TryLoadXml(string path, bool must) {
+        if (path == null || path.Length == 0) {
+            string msg0 = "package: 部件路径非法";
+            if (must) { this.error = msg0; } else { this.Warn(msg0); }
+            return null;
+        }
+        ZipEntry e = this.FindEntry(path);
+        if (e == null) {
+            string msg = "package: 缺少部件 " + path;
+            if (must) { this.error = msg; } else { this.Warn(msg); }
+            return null;
+        }
+        byte[] bytes = this.SafeExtractEntry(e, path, must);
+        if (bytes == null) { return null; }
+        try {
+            return XmlDocument.Parse(Encoding.GetString(bytes));
+        } catch (XmlException ex) {
+            string msg3 = "xml[" + path + "]: " + ex.Message;
+            if (must) { this.error = msg3; } else { this.Warn(msg3); }
+            return null;
+        } catch (Exception ex2) {
+            string msg4 = "xml[" + path + "]: 解码失败：" + ex2.Message;
+            if (must) { this.error = msg4; } else { this.Warn(msg4); }
+            return null;
+        }
+    }
+
+    // 同名 warning 去重（Load 期间只记一次）。
+    public void Warn(string msg) {
+        if (this.seenWarning.ContainsKey(msg)) { return; }
+        this.seenWarning.Add(msg, true);
+        this.warnings.Add(msg);
+    }
+
+    // 收集 <Relationship Id Type Target/>（type 取末段；target 归一包内相对路径）。
+    private void CollectRels(XmlDocument relsDoc, Dictionary<string, DocxRel> rels) {
+        XmlNode root = relsDoc.RootElement();
+        if (root == null) { return; }
+        List<XmlNode> items = root.Elements("Relationship");
+        for (int i = 0; i < items.Count; i = i + 1) {
+            XmlNode n = items[i];
+            string id = n.AttrOr("Id", "");
+            string type = n.AttrOr("Type", "");
+            string target = n.AttrOr("Target", "");
+            string mode = n.AttrOr("TargetMode", "");
+            if (id.Length == 0 || target.Length == 0) { continue; }
+            // 保留前导 '/' 以区分包根绝对路径（如 "/word/styles.xml"）与相对路径，统一由 OoxmlPackage.ResolveTarget 解析。
+            string tail = type;
+            int slash = type.LastIndexOf("/");
+            if (slash >= 0) { tail = type.Substring(slash + 1); }
+            if (!rels.ContainsKey(id)) {
+                DocxRel rel = new DocxRel(tail, target);
+                rel.targetMode = mode;
+                rels.Add(id, rel);
+            }
+        }
+    }
+
+    private static DocxRel FindRelByType(Dictionary<string, DocxRel> rels, string typeTail) {
+        List<string> keys = rels.Keys;
+        for (int i = 0; i < keys.Count; i = i + 1) {
+            DocxRel rel = null;
+            if (rels.TryGetValue(keys[i], out rel) && rel != null && rel.type == typeTail && !rel.IsExternal()) { return rel; }
+        }
+        return null;
+    }
+
+    private static string FindTargetByType(XmlDocument relsDoc, string typeTail) {
+        XmlNode root = relsDoc.RootElement();
+        if (root == null) { return ""; }
+        List<XmlNode> items = root.Elements("Relationship");
+        for (int i = 0; i < items.Count; i = i + 1) {
+            XmlNode n = items[i];
+            string mode = n.AttrOr("TargetMode", "");
+            if (mode == "External" || mode == "external") { continue; }
+            string type = n.AttrOr("Type", "");
+            int slash = type.LastIndexOf("/");
+            if (slash >= 0) { type = type.Substring(slash + 1); }
+            if (type != typeTail) { continue; }
+            string target = n.AttrOr("Target", "");
+            string resolved = OoxmlPackage.ResolveTarget("", target);
+            if (resolved.Length > 0) { return resolved; }
+        }
+        return "";
+    }
+
+    // 关系目标 → 包内路径（支持包根绝对路径 '/' 与 '..' 相对路径段）。
+    public static string JoinPath(string basePath, string target) {
+        return OoxmlPackage.ResolveTarget(basePath, target);
+    }
+
+    // 取目录段（含结尾斜杠；无目录给 ""）。
+    public static string DirName(string path) {
+        int slash = path.LastIndexOf("/");
+        if (slash < 0) { return ""; }
+        return path.Substring(0, slash + 1);
+    }
+
+    // 取文件名段。
+    public static string BaseName(string path) {
+        int slash = path.LastIndexOf("/");
+        return path.Substring(slash + 1);
+    }
+}
+
+// 关系记录（rels 解析的产物）。
+public class DocxRel {
+    public string type;       // 类型末段（officeDocument/2006/relationships/styles → styles）
+    public string target;     // 包内相对/绝对路径或外部链接
+    public string targetMode; // TargetMode（"External" 或 ""）
+
+    public DocxRel(string type, string target) {
+        this.type = type;
+        this.target = target;
+        this.targetMode = "";
+    }
+
+    public bool IsExternal() {
+        return this.targetMode == "External" || this.targetMode == "external";
+    }
+}

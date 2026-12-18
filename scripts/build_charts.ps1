@@ -1,0 +1,53 @@
+﻿param([string]$Compiler = "build\zanc.exe")
+
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+Set-Location $root
+
+# The charts example is a pure Gui stdlib program: on Windows its window shell
+# is the Zan-side Win32Shell (Native.zan #if WINDOWS), so the native Win32 GUI
+# runtime is enough -- no extra driver is linked. The runtime is built as a static
+# mingw-ABI archive plus zanc's own link driver, which pulls in the async
+# reactor (rt_io) and sync runtime (rt_sync) automatically.
+#
+# Unlike the gallery there is no custom-component scan step: the example uses
+# only stdlib widgets, and zanc auto-includes the Chart component sources by
+# namespace when the example `using Zan.Gui.Charts;`s them.
+
+Write-Output "[1/1] Compiling and linking charts_test.exe..."
+$files = @()
+$files += (Get-ChildItem packages\Zan.Gui\src\Zan\Gui\*.zan).FullName
+$files += (Get-ChildItem packages\Zan.Gui\src\Zan\Gui\Widget\*.zan).FullName
+$chartDir = "packages\Zan.Gui.Charts\src\Zan\Gui\Charts"
+$files += (Get-ChildItem $chartDir\*.zan).FullName
+$files += (Get-ChildItem $chartDir\Models\*.zan).FullName
+$files += (Get-ChildItem examples\gui_charts\*.zan).FullName
+$files += (Get-ChildItem examples\gui_charts\Models\*.zan).FullName
+
+$zanArgs = @()
+$zanArgs += $files
+$zanArgs += @("-o", "build\charts_test.exe", "--subsystem", "windows")
+# 只打包精选目录。历史回归配置由 --sweep --fixtures 从测试目录读取。
+$zanArgs += @("--embed", "examples\gui_charts\options")
+$zanArgs += @("--embed", "examples\gui_charts\maps\regions.geojson=regions-geojson")
+$zanArgs += @("--embed", "examples\gui_charts\charts-registry.json=charts-registry")
+$zanArgs += @("--auto-stdlib", "--link-mode", "static")
+# Each selected driver contributes its own .libs system dependency closure.
+$zanArgs += @("--link-lib", "ws2_32", "--link-lib", "mswsock")
+$zanArgs += @("--link-lib", "psapi", "--link-lib", "advapi32")
+$zanArgs += @("--link-lib", "dwmapi", "--link-lib", "gdi32", "--link-lib", "imm32")
+$zanArgs += @("--link-lib", "user32", "--link-lib", "rpcrt4", "--link-lib", "ole32", "--link-lib", "dwrite")
+$zanArgs += @("--icon", (Join-Path (Get-Location) "assets\zan.ico"))
+# zanc 的进度杂音走 stderr；EAP=Stop 会把首个 stderr 行升级成
+# NativeCommandError 并在 zanc 跑完前掐断管道（exe 不会重链）。
+# 这里局部降级到 Continue，让 stderr 落进 $out，成败以 $LASTEXITCODE 判定。
+$ErrorActionPreference = "Continue"
+$out = & $Compiler @zanArgs 2>&1
+$code = $LASTEXITCODE
+$ErrorActionPreference = "Stop"
+if ($code -ne 0) {
+    $out | Select-Object -Last 40
+    throw "CHARTS_LINK_FAILED code=$code"
+}
+
+Write-Output "CHARTS_BUILD_OK build\charts_test.exe"

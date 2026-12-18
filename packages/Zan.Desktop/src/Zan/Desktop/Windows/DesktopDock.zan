@@ -1,0 +1,189 @@
+using System;
+using Zan.Desktop.Management;
+
+namespace Zan.Desktop.Windows;
+
+// 桌面工作区探测与窗口安全停靠/拖拽钳位工具（零 Gui 依赖，可与任意窗口壳组合）。
+public static class DesktopDock {
+    #if WINDOWS
+    [DllImport("user32", EntryPoint = "SystemParametersInfoW")]
+    private static extern int WinSystemParametersInfoW(int uiAction, int uiParam, nint pvParam, int fWinIni);
+
+    [DllImport("user32", EntryPoint = "MonitorFromRect")]
+    private static extern nint WinMonitorFromRect(nint lprc, int dwFlags);
+
+    [DllImport("user32", EntryPoint = "GetMonitorInfoW")]
+    private static extern int WinGetMonitorInfoW(nint hMonitor, nint lpmi);
+
+    private static bool TryQueryMonitorRects(nint hmon, out WorkAreaRect bounds, out WorkAreaRect work) {
+        bounds = null;
+        work = null;
+        if (hmon == 0) { return false; }
+        // MONITORINFO: cbSize(4) + rcMonitor(16) + rcWork(16) + dwFlags(4) = 40 bytes
+        nint mi = NativeMemory.Alloc(40);
+        try {
+            Span<int> sp = new Span<int>(mi, 10);
+            for (int i = 0; i < 10; i = i + 1) { sp[i] = 0; }
+            sp[0] = 40;
+            if (DesktopDock.WinGetMonitorInfoW(hmon, mi) != 0) {
+                bounds = new WorkAreaRect(sp[1], sp[2], sp[3], sp[4]);
+                work = new WorkAreaRect(sp[5], sp[6], sp[7], sp[8]);
+                return work.Width > 0 && work.Height > 0;
+            }
+        } finally {
+            NativeMemory.Free(mi);
+        }
+        return false;
+    }
+    #endif
+
+    // 查询主显示器扣除任务栏后的可用工作区；不支持或失败时回退到 ScreenWidth x ScreenHeight。
+    public static WorkAreaRect GetPrimaryWorkArea() {
+        #if WINDOWS
+        nint rectBuf = NativeMemory.Alloc(16);
+        try {
+            int ok = DesktopDock.WinSystemParametersInfoW(0x0030 /* SPI_GETWORKAREA */, 0, rectBuf, 0);
+            if (ok != 0) {
+                Span<int> sp = new Span<int>(rectBuf, 4);
+                int left = sp[0];
+                int top = sp[1];
+                int right = sp[2];
+                int bottom = sp[3];
+                if (right > left && bottom > top) {
+                    return new WorkAreaRect(left, top, right, bottom);
+                }
+            }
+        } finally {
+            NativeMemory.Free(rectBuf);
+        }
+        #endif
+        int w = Screen.ScreenWidth();
+        int h = Screen.ScreenHeight();
+        if (w <= 0) { w = 1920; }
+        if (h <= 0) { h = 1080; }
+        return new WorkAreaRect(0, 0, w, h);
+    }
+
+    // 枚举所有物理显示器及其各自扣除任务栏后的工作区（复用 System.Management.Display 拓扑）。
+    public static List<MonitorWorkArea> GetMonitors() {
+        List<MonitorWorkArea> result = new List<MonitorWorkArea>();
+        List<DisplayInfo> displays = Display.Monitors();
+        for (int i = 0; i < displays.Count; i = i + 1) {
+            DisplayInfo d = displays[i];
+            if (d == null) { continue; }
+            WorkAreaRect bounds = new WorkAreaRect(d.x, d.y, d.x + d.width, d.y + d.height);
+            WorkAreaRect work = bounds;
+            #if WINDOWS
+            nint probe = NativeMemory.Alloc(16);
+            try {
+                Span<int> sp = new Span<int>(probe, 4);
+                int cx = d.x + d.width / 2;
+                int cy = d.y + d.height / 2;
+                sp[0] = cx;
+                sp[1] = cy;
+                sp[2] = cx + 1;
+                sp[3] = cy + 1;
+                nint hmon = DesktopDock.WinMonitorFromRect(probe, 2 /* MONITOR_DEFAULTTONEAREST */);
+                WorkAreaRect qBounds;
+                WorkAreaRect qWork;
+                if (DesktopDock.TryQueryMonitorRects(hmon, out qBounds, out qWork)) {
+                    bounds = qBounds;
+                    work = qWork;
+                }
+            } finally {
+                NativeMemory.Free(probe);
+            }
+            #endif
+            result.Add(new MonitorWorkArea(d.index, d.name, d.primary, bounds, work));
+        }
+        if (result.Count == 0) {
+            WorkAreaRect primary = DesktopDock.GetPrimaryWorkArea();
+            result.Add(new MonitorWorkArea(0, "PRIMARY", true, primary, primary));
+        }
+        return result;
+    }
+
+    // 查询包含（或最接近）虚拟桌面坐标 (x, y) 的显示器工作区（天然支持左副屏负坐标）。
+    public static WorkAreaRect GetWorkAreaAt(int x, int y) {
+        #if WINDOWS
+        nint probe = NativeMemory.Alloc(16);
+        try {
+            Span<int> sp = new Span<int>(probe, 4);
+            sp[0] = x;
+            sp[1] = y;
+            sp[2] = x + 1;
+            sp[3] = y + 1;
+            nint hmon = DesktopDock.WinMonitorFromRect(probe, 2 /* MONITOR_DEFAULTTONEAREST */);
+            WorkAreaRect qBounds;
+            WorkAreaRect qWork;
+            if (DesktopDock.TryQueryMonitorRects(hmon, out qBounds, out qWork)) {
+                return qWork;
+            }
+        } finally {
+            NativeMemory.Free(probe);
+        }
+        #endif
+        return DesktopDock.GetPrimaryWorkArea();
+    }
+
+    // 计算窗口停靠在指定显示器索引（0 = 主屏，1..N = 副屏）四角/居中时的安全坐标。
+    public static DockPosition ComputeMonitorCorner(int monitorIndex, int winW, int winH,
+                                                    int corner, int marginX, int marginY) {
+        List<MonitorWorkArea> mons = DesktopDock.GetMonitors();
+        WorkAreaRect area = DesktopDock.GetPrimaryWorkArea();
+        if (monitorIndex >= 0 && monitorIndex < mons.Count) {
+            area = mons[monitorIndex].WorkArea;
+        }
+        return DesktopDock.ComputeCorner(area, winW, winH, corner, marginX, marginY);
+    }
+
+    // 按窗口中心点自动定位所在显示器并钳位，适合多屏环境拖拽桌宠窗口。
+    public static DockPosition ClampToMonitorAt(int x, int y, int winW, int winH) {
+        WorkAreaRect area = DesktopDock.GetWorkAreaAt(x + winW / 2, y + winH / 2);
+        return DesktopDock.ClampToArea(area, x, y, winW, winH);
+    }
+
+    // 计算窗口停靠在指定工作区四角/居中时的安全坐标（自动钳位防止越界）。
+    public static DockPosition ComputeCorner(WorkAreaRect area, int winW, int winH,
+                                             int corner, int marginX, int marginY) {
+        if (area == null) { area = DesktopDock.GetPrimaryWorkArea(); }
+        if (winW < 0) { winW = 0; }
+        if (winH < 0) { winH = 0; }
+        int x = area.Left + marginX;
+        int y = area.Top + marginY;
+        if (corner == DockCorner.TopRight) {
+            x = area.Right - winW - marginX;
+            y = area.Top + marginY;
+        } else if (corner == DockCorner.BottomLeft) {
+            x = area.Left + marginX;
+            y = area.Bottom - winH - marginY;
+        } else if (corner == DockCorner.BottomRight) {
+            x = area.Right - winW - marginX;
+            y = area.Bottom - winH - marginY;
+        } else if (corner == DockCorner.Center) {
+            x = area.Left + (area.Width - winW) / 2;
+            y = area.Top + (area.Height - winH) / 2;
+        }
+        return DesktopDock.ClampToArea(area, x, y, winW, winH);
+    }
+
+    public static DockPosition ComputePrimaryCorner(int winW, int winH, int corner,
+                                                    int marginX, int marginY) {
+        return DesktopDock.ComputeCorner(DesktopDock.GetPrimaryWorkArea(), winW, winH,
+                                         corner, marginX, marginY);
+    }
+
+    // 将拖拽中的桌宠窗口坐标钳位到工作区内部，避免被拖出屏幕或压在任务栏后方。
+    public static DockPosition ClampToArea(WorkAreaRect area, int x, int y, int winW, int winH) {
+        if (area == null) { return new DockPosition(x, y); }
+        int maxX = area.Right - winW;
+        int maxY = area.Bottom - winH;
+        if (maxX < area.Left) { maxX = area.Left; }
+        if (maxY < area.Top) { maxY = area.Top; }
+        if (x < area.Left) { x = area.Left; }
+        if (x > maxX) { x = maxX; }
+        if (y < area.Top) { y = area.Top; }
+        if (y > maxY) { y = maxY; }
+        return new DockPosition(x, y);
+    }
+}

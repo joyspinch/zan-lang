@@ -1,0 +1,363 @@
+// Universal3DViewportControl.zan: UniversalRenderer3D 动态 81 网格 PBR 3D 视口（优先 RHI 共享纹理零拷贝桥接）。
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using Zan.Gui;
+using Zan.Gui.Graphics;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.Universal;
+
+namespace RenderStutterFreeDemo;
+
+public sealed class Universal3DViewportControl : Control {
+    private UniversalRenderer3D renderer;
+    private UniversalLighting3D lighting;
+    private List<UniversalDrawItem3D> drawItems;
+    private float[] viewMatrix;
+    private float[] projMatrix;
+    private long cubeMeshHandle;
+    private long checkerTexHandle;
+    private int targetW;
+    private int targetH;
+    private float phaseRad;
+    private bool submitted;
+    private bool deferredReadback;
+
+    public bool EarlySubmit = true;
+    public long LastSubmitUs;
+    public long LastRenderUs;
+    public long LastReadbackUs;
+    public long LastPresentUs;
+    public bool LastZeroCopyActive;
+    public bool LastFrameSubmitted;
+    public int ActiveMeshCount;
+
+    public Universal3DViewportControl(int initW, int initH) {
+        this.InitControl("universal3dViewport");
+        this.targetW = initW > 64 ? initW : 480;
+        this.targetH = initH > 64 ? initH : 320;
+        this.lighting = new UniversalLighting3D();
+        this.drawItems = new List<UniversalDrawItem3D>();
+        this.viewMatrix = new float[16];
+        this.projMatrix = new float[16];
+        this.InitializeRendererAndScene(this.targetW, this.targetH);
+    }
+
+    public override string Kind() { return "Universal3DViewport"; }
+    protected override bool PaintWithinBounds() { return true; }
+
+    public string BackendLabel() {
+        if (this.renderer == null || !this.renderer.IsReady) { return "Uninitialized"; }
+        GpuBackendKind3D k = this.renderer.ActiveBackend;
+        if (k == GpuBackendKind3D.Metal) { return "Metal HW"; }
+        if (k == GpuBackendKind3D.Vulkan) { return "Vulkan HW"; }
+        if (k == GpuBackendKind3D.Direct3D12) { return "D3D12 HW"; }
+        if (k == GpuBackendKind3D.DesktopGl33 || k == GpuBackendKind3D.Gles30) { return "OpenGL HW"; }
+        return "SIMD Soft3D";
+    }
+
+    public string BridgeLabel() {
+        if (!this.LastFrameSubmitted) { return "No 3D frame"; }
+        if (this.deferredReadback) { return "Deferred BGRA"; }
+        return this.LastZeroCopyActive ? "RHI Zero-Copy SharedTex" : "Direct NativeBitmap Blit";
+    }
+
+    private static void WriteVertex(nint dst, int idx, float px, float py, float pz,
+                                    float nx, float ny, float nz, float u, float v) {
+        long f = (long)idx * 12L;
+        NativeMemory.At<float>(dst, f + 0L) = px;
+        NativeMemory.At<float>(dst, f + 1L) = py;
+        NativeMemory.At<float>(dst, f + 2L) = pz;
+        NativeMemory.At<float>(dst, f + 3L) = nx;
+        NativeMemory.At<float>(dst, f + 4L) = ny;
+        NativeMemory.At<float>(dst, f + 5L) = nz;
+        NativeMemory.At<float>(dst, f + 6L) = u;
+        NativeMemory.At<float>(dst, f + 7L) = v;
+        NativeMemory.At<float>(dst, f + 8L) = 1.0f;
+        NativeMemory.At<float>(dst, f + 9L) = 1.0f;
+        NativeMemory.At<float>(dst, f + 10L) = 1.0f;
+        NativeMemory.At<float>(dst, f + 11L) = 1.0f;
+    }
+
+    private void InitializeRendererAndScene(int w, int h) {
+        this.renderer = new UniversalRenderer3D();
+        this.renderer.InitializeAuto(w, h);
+
+        nint vPtr = NativeMemory.Alloc(24L * 48L);
+        nint iPtr = NativeMemory.Alloc(36L * 4L);
+        WriteVertex(vPtr, 0, -0.5f,  0.5f, -0.5f,  0,  1,  0, 0, 0);
+        WriteVertex(vPtr, 1,  0.5f,  0.5f, -0.5f,  0,  1,  0, 1, 0);
+        WriteVertex(vPtr, 2,  0.5f,  0.5f,  0.5f,  0,  1,  0, 1, 1);
+        WriteVertex(vPtr, 3, -0.5f,  0.5f,  0.5f,  0,  1,  0, 0, 1);
+        WriteVertex(vPtr, 4, -0.5f, -0.5f,  0.5f,  0, -1,  0, 0, 0);
+        WriteVertex(vPtr, 5,  0.5f, -0.5f,  0.5f,  0, -1,  0, 1, 0);
+        WriteVertex(vPtr, 6,  0.5f, -0.5f, -0.5f,  0, -1,  0, 1, 1);
+        WriteVertex(vPtr, 7, -0.5f, -0.5f, -0.5f,  0, -1,  0, 0, 1);
+        WriteVertex(vPtr, 8, -0.5f, -0.5f,  0.5f,  0,  0,  1, 0, 1);
+        WriteVertex(vPtr, 9,  0.5f, -0.5f,  0.5f,  0,  0,  1, 1, 1);
+        WriteVertex(vPtr, 10, 0.5f,  0.5f,  0.5f,  0,  0,  1, 1, 0);
+        WriteVertex(vPtr, 11,-0.5f,  0.5f,  0.5f,  0,  0,  1, 0, 0);
+        WriteVertex(vPtr, 12, 0.5f, -0.5f, -0.5f,  0,  0, -1, 0, 1);
+        WriteVertex(vPtr, 13,-0.5f, -0.5f, -0.5f,  0,  0, -1, 1, 1);
+        WriteVertex(vPtr, 14,-0.5f,  0.5f, -0.5f,  0,  0, -1, 1, 0);
+        WriteVertex(vPtr, 15, 0.5f,  0.5f, -0.5f,  0,  0, -1, 0, 0);
+        WriteVertex(vPtr, 16, 0.5f, -0.5f,  0.5f,  1,  0,  0, 0, 1);
+        WriteVertex(vPtr, 17, 0.5f, -0.5f, -0.5f,  1,  0,  0, 1, 1);
+        WriteVertex(vPtr, 18, 0.5f,  0.5f, -0.5f,  1,  0,  0, 1, 0);
+        WriteVertex(vPtr, 19, 0.5f,  0.5f,  0.5f,  1,  0,  0, 0, 0);
+        WriteVertex(vPtr, 20,-0.5f, -0.5f, -0.5f, -1,  0,  0, 0, 1);
+        WriteVertex(vPtr, 21,-0.5f, -0.5f,  0.5f, -1,  0,  0, 1, 1);
+        WriteVertex(vPtr, 22,-0.5f,  0.5f,  0.5f, -1,  0,  0, 1, 0);
+        WriteVertex(vPtr, 23,-0.5f,  0.5f, -0.5f, -1,  0,  0, 0, 0);
+        for (int f = 0; f < 6; f = f + 1) {
+            uint b = (uint)(f * 4);
+            long o = (long)f * 6L;
+            NativeMemory.At<uint>(iPtr, o + 0L) = b + 0u;
+            NativeMemory.At<uint>(iPtr, o + 1L) = b + 1u;
+            NativeMemory.At<uint>(iPtr, o + 2L) = b + 2u;
+            NativeMemory.At<uint>(iPtr, o + 3L) = b + 0u;
+            NativeMemory.At<uint>(iPtr, o + 4L) = b + 2u;
+            NativeMemory.At<uint>(iPtr, o + 5L) = b + 3u;
+        }
+        this.cubeMeshHandle = this.renderer.CreateMesh(vPtr, 24, iPtr, 36);
+        NativeMemory.Free(iPtr);
+        NativeMemory.Free(vPtr);
+
+        int tw = 128;
+        int th = 128;
+        nint texRgba = NativeMemory.Alloc((long)(tw * th * 4));
+        for (int y = 0; y < th; y = y + 1) {
+            for (int x = 0; x < tw; x = x + 1) {
+                bool grid = ((x / 16) + (y / 16)) % 2 == 0;
+                uint r = (uint)(grid ? 228 : 172);
+                uint g = (uint)(grid ? 242 : 204);
+                uint b = (uint)(grid ? 255 : 230);
+                long idx = (long)(y * tw + x);
+                NativeMemory.At<uint>(texRgba, idx) = 0xFF000000U | (b << 16) | (g << 8) | r;
+            }
+        }
+        this.checkerTexHandle = this.renderer.CreateTextureRgba8(tw, th, texRgba);
+        NativeMemory.Free(texRgba);
+
+        // 7x7 谐波柱阵 (49) + 双层轨道卫星 (32) = 81 个预分配动态 PBR 网格（帧内 0 分配更新矩阵）
+        this.drawItems.Clear();
+        for (int i = 0; i < 81; i = i + 1) {
+            UniversalDrawItem3D item = new UniversalDrawItem3D();
+            item.MeshHandle = this.cubeMeshHandle;
+            item.TextureHandle = (i % 3 == 0) ? this.checkerTexHandle : 0L;
+            item.ModelColMajor = new float[16];
+            item.Roughness = 0.25f + (float)(i % 5) * 0.12f;
+            item.Metallic = (i % 2 == 0) ? 0.55f : 0.15f;
+            this.drawItems.Add(item);
+        }
+        this.ActiveMeshCount = this.drawItems.Count;
+
+        this.lighting.LightDirX = 0.36f;
+        this.lighting.LightDirY = 0.78f;
+        this.lighting.LightDirZ = 0.51f;
+        this.lighting.LightR = 1.45f;
+        this.lighting.LightG = 1.40f;
+        this.lighting.LightB = 1.32f;
+        this.lighting.Ambient = 0.26f;
+        this.lighting.Exposure = 1.08f;
+        this.UpdateSceneTransforms(0);
+    }
+
+    private static void WriteTrsYColMajor(float[] dst, float tx, float ty, float tz,
+                                          float rotY, float sx, float sy, float sz) {
+        float c = (float)Math.Cos((double)rotY);
+        float s = (float)Math.Sin((double)rotY);
+        dst[0] = c * sx;  dst[1] = 0.0f; dst[2] = -s * sx; dst[3] = 0.0f;
+        dst[4] = 0.0f;    dst[5] = sy;   dst[6] = 0.0f;    dst[7] = 0.0f;
+        dst[8] = s * sz;  dst[9] = 0.0f; dst[10] = c * sz; dst[11] = 0.0f;
+        dst[12] = tx;     dst[13] = ty;  dst[14] = tz;     dst[15] = 1.0f;
+    }
+
+    private void UpdateCameraViewProjInPlace(float eyeX, float eyeY, float eyeZ,
+                                             float tgtX, float tgtY, float tgtZ,
+                                             float fovYRad, float aspect, float zNear, float zFar) {
+        float fx = tgtX - eyeX;
+        float fy = tgtY - eyeY;
+        float fz = tgtZ - eyeZ;
+        float fl = (float)Math.Sqrt((double)(fx * fx + fy * fy + fz * fz));
+        if (fl < 1e-6f) { fl = 1.0f; }
+        fx = fx / fl; fy = fy / fl; fz = fz / fl;
+
+        float rx = -fz;
+        float ry = 0.0f;
+        float rz = fx;
+        float rl = (float)Math.Sqrt((double)(rx * rx + rz * rz));
+        if (rl < 1e-6f) { rx = 1.0f; rz = 0.0f; rl = 1.0f; }
+        rx = rx / rl; rz = rz / rl;
+
+        float ux = ry * fz - rz * fy;
+        float uy = rz * fx - rx * fz;
+        float uz = rx * fy - ry * fx;
+
+        float[] v = this.viewMatrix;
+        v[0] = rx;   v[4] = ry;   v[8]  = rz;   v[12] = -(rx * eyeX + ry * eyeY + rz * eyeZ);
+        v[1] = ux;   v[5] = uy;   v[9]  = uz;   v[13] = -(ux * eyeX + uy * eyeY + uz * eyeZ);
+        v[2] = -fx;  v[6] = -fy;  v[10] = -fz;  v[14] = (fx * eyeX + fy * eyeY + fz * eyeZ);
+        v[3] = 0.0f; v[7] = 0.0f; v[11] = 0.0f; v[15] = 1.0f;
+
+        float f = 1.0f / (float)Math.Tan((double)(fovYRad * 0.5f));
+        float[] p = this.projMatrix;
+        for (int k = 0; k < 16; k = k + 1) { p[k] = 0.0f; }
+        p[0] = f / (aspect > 0.01f ? aspect : 1.0f);
+        p[5] = -f; // VulkanFlipY = true，UniversalRenderer3D 自动对齐各硬件与软光栅坐标系
+        p[10] = zFar / (zNear - zFar);
+        p[11] = -1.0f;
+        p[14] = (zFar * zNear) / (zNear - zFar);
+
+        UniversalLighting3D.MatMulColMajorInto(p, v, this.lighting.ViewProjColMajor);
+        this.lighting.CamPosX = eyeX;
+        this.lighting.CamPosY = eyeY;
+        this.lighting.CamPosZ = eyeZ;
+    }
+
+    public void UpdateSceneTransforms(int frameIndex) {
+        this.submitted = false;
+        this.LastSubmitUs = 0L;
+        this.LastReadbackUs = 0L;
+        this.phaseRad = (float)frameIndex * 0.055f;
+        float camAngle = this.phaseRad * 0.42f;
+        float camRadius = 11.2f;
+        float eyeX = (float)Math.Sin((double)camAngle) * camRadius;
+        float eyeZ = (float)Math.Cos((double)camAngle) * camRadius;
+        float eyeY = 6.4f + (float)Math.Sin((double)(this.phaseRad * 0.3f)) * 0.8f;
+        float aspect = this.targetH > 0 ? (float)this.targetW / (float)this.targetH : 1.5f;
+        this.UpdateCameraViewProjInPlace(eyeX, eyeY, eyeZ, 0.0f, 0.2f, 0.0f,
+                                         46.0f * 3.14159265f / 180.0f, aspect, 0.3f, 60.0f);
+
+        int idx = 0;
+        for (int gz = -3; gz <= 3; gz = gz + 1) {
+            for (int gx = -3; gx <= 3; gx = gx + 1) {
+                UniversalDrawItem3D it = this.drawItems[idx];
+                float dist = (float)Math.Sqrt((double)(gx * gx + gz * gz));
+                float wave = (float)Math.Sin((double)(this.phaseRad * 1.6f - dist * 0.85f));
+                float h = 1.15f + (wave + 1.0f) * 1.10f;
+                float tx = (float)gx * 1.08f;
+                float tz = (float)gz * 1.08f;
+                float ty = h * 0.5f - 1.4f;
+                WriteTrsYColMajor(it.ModelColMajor, tx, ty, tz, this.phaseRad * 0.35f + dist * 0.2f, 0.68f, h, 0.68f);
+
+                float norm = (wave + 1.0f) * 0.5f;
+                it.AlbedoR = 0.14f + norm * 0.26f;
+                it.AlbedoG = 0.48f + norm * 0.44f;
+                it.AlbedoB = 0.78f + (1.0f - norm) * 0.20f;
+                idx = idx + 1;
+            }
+        }
+
+        for (int s = 0; s < 32; s = s + 1) {
+            UniversalDrawItem3D orb = this.drawItems[idx];
+            bool outer = s >= 16;
+            int local = outer ? (s - 16) : s;
+            float ringR = outer ? 6.1f : 4.6f;
+            float speed = outer ? -0.75f : 1.10f;
+            float ang = this.phaseRad * speed + (float)local * (6.2831853f / 16.0f);
+            float ox = (float)Math.Cos((double)ang) * ringR;
+            float oz = (float)Math.Sin((double)ang) * ringR;
+            float oy = (outer ? 1.55f : 0.75f) + (float)Math.Sin((double)(ang * 2.0f + this.phaseRad)) * 0.42f;
+            float scale = outer ? 0.46f : 0.54f;
+            WriteTrsYColMajor(orb.ModelColMajor, ox, oy, oz, -ang * 1.5f, scale, scale, scale);
+            orb.AlbedoR = outer ? 0.96f : 0.38f;
+            orb.AlbedoG = outer ? 0.58f : 0.92f;
+            orb.AlbedoB = outer ? 0.22f : 0.64f;
+            idx = idx + 1;
+        }
+    }
+
+    // 当前帧的矩阵已经写完。让 GPU 绘制时 CPU 可以继续更新图表、准备布局。
+    public void SubmitScene() {
+        if (!this.EarlySubmit || this.renderer == null || !this.renderer.IsReady
+            || this.renderer.ActiveBackend != GpuBackendKind3D.Vulkan) { return; }
+        long start = Stopwatch.GetMicroseconds();
+        this.submitted = this.renderer.SubmitReadbackFrame(this.drawItems, this.lighting, 0.05f, 0.08f, 0.14f);
+        this.LastSubmitUs = Stopwatch.GetMicroseconds() - start;
+    }
+
+    private bool ReadPixels(nint dst, int width, int height) {
+        long start = Stopwatch.GetMicroseconds();
+        this.LastFrameSubmitted = this.renderer != null && this.renderer.ReadbackBgra8(dst, width, height);
+        this.LastReadbackUs = Stopwatch.GetMicroseconds() - start;
+        this.LastPresentUs += this.LastReadbackUs;
+        return this.LastFrameSubmitted;
+    }
+
+    public override void OnPaint(App app) {
+        this.LastFrameSubmitted = false;
+        this.LastRenderUs = 0L;
+        this.LastReadbackUs = 0L;
+        this.LastPresentUs = 0L;
+        if (app == null || app.canvas == null || this.renderer == null || !this.renderer.IsReady) { return; }
+        Canvas cv = app.canvas;
+        int x = this.bx;
+        int y = this.by;
+        int w = this.bw;
+        int h = this.bh;
+        if (w <= 16 || h <= 16) { return; }
+
+        int rw = w > 640 ? 640 : w;
+        int rh = h > 420 ? 420 : h;
+        if (Math.Abs(rw - this.renderer.Width) >= 16 || Math.Abs(rh - this.renderer.Height) >= 16) {
+            this.submitted = false;
+            if (this.renderer.ResizeWindow(rw, rh, false)) {
+                this.targetW = rw;
+                this.targetH = rh;
+            }
+        }
+
+        long t0 = Stopwatch.GetMicroseconds();
+        // Vulkan 无共享纹理导出。D3D12 在确认共享成功前也需随绘制命令准备当前帧回读。
+        bool d3d = this.renderer.ActiveBackend == GpuBackendKind3D.Direct3D12;
+        bool copy = this.renderer.ActiveBackend == GpuBackendKind3D.Vulkan || (d3d && !this.LastZeroCopyActive);
+        bool rendered = this.submitted || this.renderer.RenderFrame(this.drawItems, this.lighting, 0.05f, 0.08f, 0.14f, copy);
+        this.submitted = false;
+        long t1 = Stopwatch.GetMicroseconds();
+        this.LastRenderUs = t1 - t0;
+
+        int bk = 0;
+        nint nd = (nint)0;
+        nint nt = (nint)0;
+        int tw = 0;
+        int th = 0;
+        uint rs = 0u;
+        bool fy = false;
+        bool zeroCopy = rendered && this.renderer.TryExportGpuTexture(out bk, out nd, out nt, out tw, out th, out rs, out fy)
+            && cv.BlitExternalGpuTexture(bk, nd, nt, tw, th, rs, fy, x, y, w, h);
+        this.LastFrameSubmitted = zeroCopy;
+        bool deferred = rendered && !zeroCopy && this.renderer.ActiveBackend == GpuBackendKind3D.Vulkan
+            && GuiRuntime.TryDeferBlit(cv.SurfaceId(), this.renderer.Width, this.renderer.Height, x, y, w, h, this.ReadPixels);
+        if (rendered && !zeroCopy && !deferred) {
+            // 共享失效时重录当前帧，不能使用上一次回读的旧像素。
+            if (d3d && !copy) {
+                rendered = this.renderer.RenderFrame(this.drawItems, this.lighting, 0.05f, 0.08f, 0.14f, true);
+            }
+            long readStart = Stopwatch.GetMicroseconds();
+            nint bmp = rendered ? this.renderer.ReadbackNativeBitmapPtr() : (nint)0;
+            this.LastReadbackUs = Stopwatch.GetMicroseconds() - readStart;
+            if (bmp != (nint)0) {
+                GuiRuntime.BlitPixels(cv.SurfaceId(), bmp, x, y, w, h, 0, 0, this.renderer.Width, this.renderer.Height);
+                this.LastFrameSubmitted = true;
+            }
+        }
+        this.deferredReadback = deferred;
+        this.LastZeroCopyActive = zeroCopy;
+        this.LastPresentUs = Stopwatch.GetMicroseconds() - t1;
+
+        // 视口顶部半透明实时遥测覆盖条
+        cv.FillRoundRect(x + 8, y + 8, w - 16, 28, 6, unchecked((int)0xB80F172A));
+        string hud = "3D " + this.BackendLabel() + "  |  " + (deferred ? "Deferred BGRA (submit only)" : this.BridgeLabel())
+            + "  |  81 PBR Meshes (" + ((double)(this.LastSubmitUs + this.LastRenderUs + this.LastPresentUs) / 1000.0).ToString("F2") + " ms)";
+        cv.DrawTextBold(x + 16, y + 15, hud, unchecked((int)0xFFE2E8F0), 12);
+    }
+
+    public void Dispose() {
+        if (this.renderer != null) {
+            this.renderer.Dispose();
+            this.renderer = null;
+        }
+    }
+}

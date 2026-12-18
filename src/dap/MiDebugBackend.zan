@@ -1,0 +1,1671 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using System.Threading;
+using Zan.Common;
+
+namespace Zan.Dap;
+
+// Real GDB/MI and LLDB-MI debugger backend driving gdb / lldb-mi over ProcessSpawn pipes.
+public class MiDebugBackend : IDebugBackend {
+    private const int MaxOutputChars = 16384;
+
+    #if WINDOWS
+    [DllImport("kernel32", EntryPoint = "OpenProcess")]
+    private static extern nint WinOpenProcess(int desiredAccess, int inheritHandle, int processId);
+    [DllImport("kernel32", EntryPoint = "DebugBreakProcess")]
+    private static extern int WinDebugBreakProcess(nint processHandle);
+    [DllImport("kernel32", EntryPoint = "CloseHandle")]
+    private static extern int WinCloseHandle(nint handle);
+    #else
+    [DllImport("crt", EntryPoint = "kill")]
+    private static extern int PosixKillSignal(int pid, int sig);
+    #endif
+
+    private ProcessSpawn proc;
+    private string debuggerPath;
+    private bool isLldbMi;
+    private string programPath;
+    private int miToken;
+    private string lineBuffer;
+    private DapWaitHook waitHook;
+
+    private DapSessionState state;
+    private string stopReason;
+    private string currentFile;
+    private int currentLine;
+    private int currentCol;
+    private int currentThread;
+    private int activeFrame;
+    private int lastExitCode;
+    private int lastHitBkptNo;
+    private int inferiorPid;
+    private bool interruptRequested;
+    private bool attached;
+
+    private int excBpThrow;
+    private int excBpCatch;
+    private int excBpUnhandled;
+    private bool breakOnThrow;
+    private bool breakOnCatch;
+    private bool breakOnUnhandled;
+    private ExceptionInfo lastException;
+
+    private StringBuilder outputBuf;
+    private List<ThreadInfo> threads;
+    private List<StackFrameInfo> callStack;
+    private List<VariableInfo> locals;
+    private List<bool> localVarCreated;
+    private long varGen;
+    private long evalVarCounter;
+    private List<string> dynamicVarRefs;
+    private List<string> evalVarObjNames;
+
+    public MiDebugBackend() {
+        this.proc = null;
+        this.debuggerPath = "";
+        this.isLldbMi = false;
+        this.programPath = "";
+        this.miToken = 0;
+        this.lineBuffer = "";
+        this.waitHook = null;
+
+        this.state = DapSessionState.Idle;
+        this.stopReason = "";
+        this.currentFile = "";
+        this.currentLine = 0;
+        this.currentCol = 1;
+        this.currentThread = 1;
+        this.activeFrame = 0;
+        this.lastExitCode = 0;
+        this.lastHitBkptNo = -1;
+        this.inferiorPid = 0;
+        this.interruptRequested = false;
+        this.attached = false;
+
+        this.excBpThrow = -1;
+        this.excBpCatch = -1;
+        this.excBpUnhandled = -1;
+        this.breakOnThrow = false;
+        this.breakOnCatch = false;
+        this.breakOnUnhandled = true;
+        this.lastException = new ExceptionInfo();
+
+        this.outputBuf = new StringBuilder();
+        this.threads = new List<ThreadInfo>();
+        this.callStack = new List<StackFrameInfo>();
+        this.locals = new List<VariableInfo>();
+        this.localVarCreated = new List<bool>();
+        this.varGen = 0L;
+        this.evalVarCounter = 0L;
+        this.dynamicVarRefs = new List<string>();
+        this.evalVarObjNames = new List<string>();
+    }
+
+    public void SetDebuggerPath(string path) {
+        this.debuggerPath = path != null ? path : "";
+    }
+
+    public void SetWaitHook(DapWaitHook hook) {
+        this.waitHook = hook;
+    }
+
+    public bool IsActive() {
+        return this.proc != null;
+    }
+
+    public DapSessionState State() { return this.state; }
+    public string StopReason() { return this.stopReason; }
+    public string CurrentFile() { return this.currentFile; }
+    public int CurrentLine() { return this.currentLine; }
+    public int CurrentColumn() { return this.currentCol; }
+    public int CurrentThreadId() { return this.currentThread; }
+    public int LastExitCode() { return this.lastExitCode; }
+    public int LastHitBreakpointNumber() { return this.lastHitBkptNo; }
+
+    public string DrainOutput() {
+        if (this.outputBuf.Length == 0) { return ""; }
+        string text = this.outputBuf.ToString();
+        this.outputBuf.Clear();
+        return text;
+    }
+
+    private void AppendOutput(string text) {
+        if (text == null || text.Length == 0) { return; }
+        if (this.outputBuf.Length + text.Length > MiDebugBackend.MaxOutputChars) {
+            string existing = this.outputBuf.ToString();
+            int keep = existing.Length / 2;
+            this.outputBuf.Clear();
+            if (keep > 0) {
+                this.outputBuf.Append(existing.Substring(existing.Length - keep, keep));
+            }
+        }
+        this.outputBuf.Append(text);
+    }
+
+    // ---- Debugger executable discovery ----
+
+    private static string CleanDirEntry(string dir) {
+        if (dir == null || dir.Length == 0) { return ""; }
+        int start = 0;
+        int end = dir.Length;
+        if (start < end && (dir[start] & 255) == 34) { start = start + 1; }
+        while (end > start) {
+            int c = dir[end - 1] & 255;
+            if (c == 34 || c == 92 || c == 47) { end = end - 1; }
+            else { break; }
+        }
+        if (end <= start) { return ""; }
+        return dir.Substring(start, end - start);
+    }
+
+    private static string TryFileInDir(string dir, string exeName) {
+        string clean = MiDebugBackend.CleanDirEntry(dir);
+        if (clean.Length == 0) { return ""; }
+        string cand = Path.Combine(clean, exeName);
+        return File.Exists(cand) ? cand : "";
+    }
+
+    private static string FindExeInPath(string exeName) {
+        string pathEnv = Environment.GetEnvironmentVariable("PATH");
+        if (pathEnv == null || pathEnv.Length == 0) { return ""; }
+        string sep = OperatingSystem.IsWindows() ? ";" : ":";
+        List<string> entries = pathEnv.Split(sep);
+        for (int i = 0; i < entries.Count; i = i + 1) {
+            string hit = MiDebugBackend.TryFileInDir(entries[i], exeName);
+            if (hit.Length > 0) { return hit; }
+        }
+        return "";
+    }
+
+    private string ResolveDebuggerExecutable() {
+        if (this.debuggerPath != null && this.debuggerPath.Length > 0) {
+            return this.debuggerPath;
+        }
+        string env = Environment.GetEnvironmentVariable("ZAN_GDB");
+        if (env == null || env.Length == 0) {
+            env = Environment.GetEnvironmentVariable("ZAN_GDB_EXE");
+        }
+        if (env != null && env.Length > 0) {
+            return env;
+        }
+
+        string exeName = OperatingSystem.IsWindows() ? "gdb.exe" : "gdb";
+        string lldbName = OperatingSystem.IsWindows() ? "lldb-mi.exe" : "lldb-mi";
+
+        // 1. Bundled layout alongside zan-dap executable.
+        string selfExe = Environment.ProcessPath;
+        string selfDir = Path.GetDirectoryName(selfExe);
+        if (selfDir != null && selfDir.Length > 0) {
+            string c1 = Path.Combine(selfDir, exeName);
+            if (File.Exists(c1)) { return c1; }
+            string c2 = Path.Combine(Path.Combine(Path.Combine(selfDir, "debugger"), "bin"), exeName);
+            if (File.Exists(c2)) { return c2; }
+            string c3 = Path.Combine(Path.Combine(selfDir, "debugger"), exeName);
+            if (File.Exists(c3)) { return c3; }
+        }
+
+        // 2. Explicit toolchain root variables.
+        if (OperatingSystem.IsWindows()) {
+            List<string> rootVars = new List<string>();
+            rootVars.Add("ZAN_GDB_DIR");
+            rootVars.Add("MINGW_ROOT");
+            rootVars.Add("MINGW_HOME");
+            for (int i = 0; i < rootVars.Count; i = i + 1) {
+                string root = Environment.GetEnvironmentVariable(rootVars[i]);
+                if (root == null || root.Length == 0) { continue; }
+                string direct = MiDebugBackend.TryFileInDir(root, exeName);
+                if (direct.Length > 0) { return direct; }
+                string inBin = MiDebugBackend.TryFileInDir(Path.Combine(MiDebugBackend.CleanDirEntry(root), "bin"), exeName);
+                if (inBin.Length > 0) { return inBin; }
+            }
+        }
+
+        // 3. PATH lookup: prefer gdb, then fall back to lldb-mi.
+        string pathGdb = MiDebugBackend.FindExeInPath(exeName);
+        if (pathGdb.Length > 0) { return pathGdb; }
+
+        // 4. Standard Windows MinGW / MSYS2 / TDM-GCC / Scoop locations.
+        if (OperatingSystem.IsWindows()) {
+            List<string> baseVars = new List<string>();
+            baseVars.Add("SystemDrive");
+            baseVars.Add("ProgramFiles");
+            baseVars.Add("ProgramW6432");
+            baseVars.Add("LOCALAPPDATA");
+            baseVars.Add("USERPROFILE");
+
+            List<string> subs = new List<string>();
+            subs.Add("msys64\\mingw64\\bin");
+            subs.Add("msys64\\ucrt64\\bin");
+            subs.Add("msys64\\clang64\\bin");
+            subs.Add("TDM-GCC-64\\bin");
+            subs.Add("mingw64\\bin");
+            subs.Add("mingw32\\bin");
+            subs.Add("mingw\\bin");
+            subs.Add("scoop\\apps\\mingw\\current\\bin");
+
+            for (int b = 0; b < baseVars.Count; b = b + 1) {
+                string baseDir = Environment.GetEnvironmentVariable(baseVars[b]);
+                if (baseDir == null || baseDir.Length == 0) { continue; }
+                for (int s = 0; s < subs.Count; s = s + 1) {
+                    string hit = MiDebugBackend.TryFileInDir(Path.Combine(baseDir, subs[s]), exeName);
+                    if (hit.Length > 0) { return hit; }
+                }
+            }
+        }
+
+        string pathLldb = MiDebugBackend.FindExeInPath(lldbName);
+        if (pathLldb.Length > 0) { return pathLldb; }
+
+        return exeName;
+    }
+
+    // ---- Low-level MI pipe I/O ----
+
+    private bool SpawnMi(string program, string cwd) {
+        string dbgExe = this.ResolveDebuggerExecutable();
+        string lowerExe = dbgExe.ToLower();
+        this.isLldbMi = lowerExe.Contains("lldb-mi");
+        this.lineBuffer = "";
+        this.miToken = 0;
+
+        List<string> args = new List<string>();
+        args.Add("--interpreter=mi2");
+        if (!this.isLldbMi) {
+            args.Add("-q");
+            args.Add("-nx");
+        }
+        if (program != null && program.Length > 0) {
+            args.Add(program);
+        }
+
+        this.proc = ProcessSpawn.Spawn(dbgExe, args, cwd != null ? cwd : "");
+        return this.proc != null;
+    }
+
+    private void CloseMi() {
+        if (this.proc == null) { return; }
+        this.proc.WriteLine("-gdb-exit");
+        int rc = this.proc.WaitExitCode(1500);
+        if (rc == 0 - 258) {
+            this.proc.Kill();
+            this.proc.WaitExitCode(1500);
+        }
+        this.proc.Close();
+        this.proc = null;
+        this.lineBuffer = "";
+    }
+
+    private string ReadNextLine(bool pollWaitHook) {
+        if (this.proc == null) { return null; }
+        for (;;) {
+            int nl = this.lineBuffer.IndexOf("\n");
+            if (nl >= 0) {
+                string line = this.lineBuffer.Substring(0, nl);
+                if (nl + 1 < this.lineBuffer.Length) {
+                    this.lineBuffer = this.lineBuffer.Substring(nl + 1, this.lineBuffer.Length - nl - 1);
+                } else {
+                    this.lineBuffer = "";
+                }
+                if (line.EndsWith("\r")) {
+                    line = line.Substring(0, line.Length - 1);
+                }
+                return line;
+            }
+
+            string chunk = this.proc.ReadAvailable(65536);
+            if (chunk != null && chunk.Length > 0) {
+                this.lineBuffer = this.lineBuffer + chunk;
+                continue;
+            }
+
+            if (pollWaitHook && this.waitHook != null) {
+                this.waitHook();
+            }
+
+            // Check if the MI process has already exited and drained all output.
+            // Pass a positive timeout because ProcessSpawn.WaitExitCode(0) waits indefinitely on Windows.
+            int exitCheck = this.proc.WaitExitCode(5);
+            if (this.proc.HasExitCode() || (exitCheck != 0 - 258 && exitCheck != 0 - 1)) {
+                string tail = this.proc.ReadAvailable(65536);
+                if (tail != null && tail.Length > 0) {
+                    this.lineBuffer = this.lineBuffer + tail;
+                    continue;
+                }
+                if (this.lineBuffer.Length > 0) {
+                    string last = this.lineBuffer;
+                    this.lineBuffer = "";
+                    if (last.EndsWith("\r")) {
+                        last = last.Substring(0, last.Length - 1);
+                    }
+                    return last;
+                }
+                return null;
+            }
+        }
+    }
+
+    private static string FormatLocation(string file, int line) {
+        if (file == null || file.Length == 0) { return ""; }
+        if (line > 0) { return file + ":" + Convert.ToString(line); }
+        return file;
+    }
+
+    private void RecordExceptionStop(string excId, string desc, string breakMode, string typeName, string message, string srcLoc) {
+        ExceptionInfo ex = new ExceptionInfo();
+        ex.HasException = true;
+        ex.ExceptionId = (excId != null && excId.Length > 0) ? excId : "unknown";
+        ex.Description = desc != null ? desc : "";
+        ex.BreakMode = (breakMode != null && breakMode.Length > 0) ? breakMode : "always";
+        ex.TypeName = typeName != null ? typeName : "";
+        ex.FullTypeName = ex.TypeName;
+        ex.Message = (message != null && message.Length > 0) ? message : ex.Description;
+        ex.Source = srcLoc != null ? srcLoc : "";
+        this.lastException = ex;
+    }
+
+    private void HandleStoppedRecord(MiRecord rec) {
+        string reason = rec.GetString("reason", "");
+        this.lastHitBkptNo = rec.GetInt("bkptno", -1);
+        this.lastException = new ExceptionInfo();
+
+        if (reason.StartsWith("exited")) {
+            string ecText = rec.GetString("exit-code", "");
+            this.lastExitCode = ecText.Length > 0 ? MiParser.ParseIntFlexible(ecText, 0) : 0;
+            this.interruptRequested = false;
+            this.state = DapSessionState.Terminated;
+            return;
+        }
+
+        this.state = DapSessionState.Paused;
+        this.stopReason = reason.Length > 0 ? reason : "signal-received";
+        bool wasInterrupt = this.interruptRequested;
+        if (this.interruptRequested) {
+            this.stopReason = "pause";
+            this.interruptRequested = false;
+        }
+
+        int tid = rec.GetInt("thread-id", 0);
+        if (tid > 0) {
+            this.currentThread = tid;
+        }
+
+        MiValue frame = rec.GetTuple("frame");
+        string file = "";
+        int line = 0;
+        if (frame != null) {
+            file = frame.GetString("fullname", "");
+            if (file.Length == 0) { file = frame.GetString("file", ""); }
+            line = frame.GetInt("line", 0);
+        }
+        if (file.Length == 0) {
+            file = rec.GetString("fullname", "");
+            if (file.Length == 0) { file = rec.GetString("file", ""); }
+        }
+        if (line == 0) {
+            line = rec.GetInt("line", 0);
+        }
+        if (file.Length > 0) { this.currentFile = file; }
+        if (line > 0) { this.currentLine = line; }
+
+        string srcLoc = MiDebugBackend.FormatLocation(this.currentFile, this.currentLine);
+        if (!wasInterrupt && reason == "signal-received") {
+            string sigName = rec.GetString("signal-name", "");
+            string sigMeaning = rec.GetString("signal-meaning", "");
+            if (sigName.Length > 0 && sigName != "SIGINT" && sigName != "SIGTRAP") {
+                this.stopReason = "exception-signal";
+                string desc = sigMeaning.Length > 0 ? (sigName + ": " + sigMeaning) : sigName;
+                string msg = sigMeaning.Length > 0 ? sigMeaning : ("Received signal " + sigName);
+                this.RecordExceptionStop(sigName, desc, "always", "Signal", msg, srcLoc);
+            }
+        } else if (reason.Contains("exception") ||
+                   (this.lastHitBkptNo >= 0 &&
+                    (this.lastHitBkptNo == this.excBpThrow ||
+                     this.lastHitBkptNo == this.excBpCatch ||
+                     this.lastHitBkptNo == this.excBpUnhandled))) {
+            this.stopReason = "exception";
+            bool isUnhandled = (this.lastHitBkptNo >= 0 && this.lastHitBkptNo == this.excBpUnhandled) || reason.Contains("unhandled");
+            bool isCatch = (this.lastHitBkptNo >= 0 && this.lastHitBkptNo == this.excBpCatch) || reason.Contains("catch") || reason.Contains("caught");
+            string excId = rec.GetString("exception-id", "");
+            if (excId.Length == 0) {
+                excId = isUnhandled ? "UnhandledException" : (isCatch ? "CaughtException" : "ThrownException");
+            }
+            string desc = rec.GetString("description", "");
+            if (desc.Length == 0) { desc = rec.GetString("what", ""); }
+            if (desc.Length == 0) {
+                desc = isUnhandled ? "Unhandled exception" : (isCatch ? "Exception caught" : "Exception thrown");
+            }
+            string typeName = rec.GetString("exception-type", "Exception");
+            string mode = isUnhandled ? "unhandled" : "always";
+            this.RecordExceptionStop(excId, desc, mode, typeName, desc, srcLoc);
+        }
+    }
+
+    private void DispatchAsyncOrStream(MiRecord rec) {
+        if (rec.Kind == MiRecordKind.ExecAsync) {
+            if (rec.RecordClass == "stopped") {
+                this.HandleStoppedRecord(rec);
+            }
+            return;
+        }
+        if (rec.Kind == MiRecordKind.TargetStream) {
+            if (rec.StreamText.Length > 0) {
+                this.AppendOutput(rec.StreamText);
+            }
+            return;
+        }
+        if (rec.Kind == MiRecordKind.NotifyAsync) {
+            if (rec.RecordClass == "thread-group-started") {
+                int pid = rec.GetInt("pid", 0);
+                if (pid > 0) { this.inferiorPid = pid; }
+            }
+            return;
+        }
+        if (rec.Kind == MiRecordKind.RawOutput && rec.StreamText.Length > 0) {
+            this.AppendOutput(rec.StreamText + "\n");
+        }
+    }
+
+    private MiRecord SendCommandCaptureConsole(string command, List<string> consoleLines) {
+        if (this.proc == null) { return null; }
+        this.miToken = this.miToken + 1;
+        int tok = this.miToken;
+        if (!this.proc.WriteLine(Convert.ToString(tok) + command)) {
+            return null;
+        }
+        for (;;) {
+            string line = this.ReadNextLine(false);
+            if (line == null) { return null; }
+            if (line.Length == 0) { continue; }
+            MiRecord rec = MiParser.ParseLine(line);
+            if (rec.Kind == MiRecordKind.Result) {
+                if (rec.HasToken && rec.Token != tok) { continue; }
+                return rec;
+            }
+            if (consoleLines != null && rec.Kind == MiRecordKind.ConsoleStream) {
+                if (rec.StreamText.Length > 0) {
+                    consoleLines.Add(rec.StreamText);
+                }
+                continue;
+            }
+            if (rec.Kind == MiRecordKind.ExecAsync ||
+                rec.Kind == MiRecordKind.TargetStream ||
+                rec.Kind == MiRecordKind.NotifyAsync ||
+                rec.Kind == MiRecordKind.RawOutput) {
+                this.DispatchAsyncOrStream(rec);
+            }
+        }
+    }
+
+    private MiRecord SendCommand(string command) {
+        return this.SendCommandCaptureConsole(command, null);
+    }
+
+    private bool WaitUntilStopped() {
+        for (;;) {
+            string line = this.ReadNextLine(true);
+            if (line == null) {
+                this.state = DapSessionState.Terminated;
+                return false;
+            }
+            if (line.Length == 0) { continue; }
+            MiRecord rec = MiParser.ParseLine(line);
+            if (rec.Kind == MiRecordKind.ExecAsync) {
+                this.DispatchAsyncOrStream(rec);
+                if (rec.RecordClass == "stopped") { return true; }
+            } else if (rec.Kind == MiRecordKind.TargetStream ||
+                       rec.Kind == MiRecordKind.NotifyAsync ||
+                       rec.Kind == MiRecordKind.RawOutput) {
+                this.DispatchAsyncOrStream(rec);
+            }
+            if (this.state == DapSessionState.Terminated) {
+                return true;
+            }
+        }
+    }
+
+    private bool HasZanFrame() {
+        for (int i = 0; i < this.callStack.Count; i = i + 1) {
+            string f = this.callStack[i].File;
+            if (f != null && f.Length >= 4) {
+                string tail = f.Substring(f.Length - 4, 4).ToLower();
+                if (tail == ".zan") { return true; }
+            }
+        }
+        return false;
+    }
+
+    private void PickZanThread() {
+        if (this.HasZanFrame()) { return; }
+        int saved = this.currentThread;
+        for (int i = 0; i < this.threads.Count; i = i + 1) {
+            int tid = this.threads[i].Id;
+            if (tid <= 0 || tid == this.currentThread) { continue; }
+            MiRecord res = this.SendCommand("-thread-select " + Convert.ToString(tid));
+            if (res == null || res.IsError()) { continue; }
+            this.currentThread = tid;
+            this.RefreshCallStack();
+            if (this.HasZanFrame()) { return; }
+        }
+        this.currentThread = saved;
+    }
+
+    private string FormatCallStackSummary() {
+        if (this.callStack.Count == 0) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        int maxFrames = this.callStack.Count < 16 ? this.callStack.Count : 16;
+        for (int i = 0; i < maxFrames; i = i + 1) {
+            StackFrameInfo f = this.callStack[i];
+            if (i > 0) { sb.Append("\n"); }
+            sb.Append("#");
+            sb.Append(Convert.ToString(f.Id));
+            sb.Append(" ");
+            sb.Append(f.Name);
+            if (f.File != null && f.File.Length > 0) {
+                sb.Append(" at ");
+                sb.Append(f.File);
+                if (f.Line > 0) {
+                    sb.Append(":");
+                    sb.Append(Convert.ToString(f.Line));
+                }
+            }
+        }
+        return sb.ToString();
+    }
+
+    private void AfterStop() {
+        this.RefreshThreads();
+        this.RefreshCallStack();
+        if (this.threads.Count > 1) {
+            this.PickZanThread();
+        }
+        this.activeFrame = 0;
+        if (this.callStack.Count > 0 && this.callStack[0].Name.StartsWith("__zan_eh_")) {
+            bool unhandled = this.callStack[0].Name.Contains("unhandled");
+            this.stopReason = unhandled ? "unhandled exception" : "exception thrown";
+            this.callStack.RemoveAt(0);
+            if (this.callStack.Count > 0) {
+                this.currentFile = this.callStack[0].File;
+                this.currentLine = this.callStack[0].Line;
+            }
+            string srcLoc = MiDebugBackend.FormatLocation(this.currentFile, this.currentLine);
+            string excId = unhandled ? "ZanUnhandledException" : "ZanThrownException";
+            string desc = unhandled ? "Unhandled Zan exception" : "Zan exception thrown";
+            this.RecordExceptionStop(excId, desc, unhandled ? "unhandled" : "always", "ZanException", desc, srcLoc);
+            this.SendCommand("-stack-select-frame 1");
+        }
+        if (this.lastException != null && this.lastException.HasException) {
+            this.lastException.StackTrace = this.FormatCallStackSummary();
+        }
+        this.RefreshLocals();
+    }
+
+    private void ExecAndWait(string command) {
+        if (this.proc == null || this.state == DapSessionState.Terminated) { return; }
+        this.state = DapSessionState.Running;
+        MiRecord res = this.SendCommand(command);
+        if (res == null) {
+            this.state = DapSessionState.Terminated;
+            return;
+        }
+        if (res.IsError()) {
+            string msg = res.GetString("msg", "");
+            if (msg.Length > 0) {
+                this.AppendOutput("[DBG] " + msg + "\n");
+            }
+            this.state = DapSessionState.Paused;
+            return;
+        }
+        this.WaitUntilStopped();
+        if (this.state == DapSessionState.Paused) {
+            this.AfterStop();
+        }
+    }
+
+    private void InsertBreakpointMi(VerifiedBreakpoint bp, bool pendingFlag) {
+        if (bp == null || !bp.Enabled || this.proc == null) { return; }
+        string baseName = Path.GetFileName(bp.File);
+        string loc = MiParser.QuoteMiArg(baseName + ":" + Convert.ToString(bp.Line));
+        StringBuilder cmd = new StringBuilder();
+        cmd.Append("-break-insert");
+        if (pendingFlag) { cmd.Append(" -f"); }
+        if (bp.Condition != null && bp.Condition.Length > 0) {
+            cmd.Append(" -c ");
+            cmd.Append(MiParser.QuoteMiArg(bp.Condition));
+        }
+        if (bp.HitCountTarget > 1) {
+            cmd.Append(" -i ");
+            cmd.Append(Convert.ToString(bp.HitCountTarget - 1));
+        }
+        cmd.Append(" ");
+        cmd.Append(loc);
+
+        MiRecord res = this.SendCommand(cmd.ToString());
+        bp.Verified = res != null && res.IsDone();
+        bp.BackendNumber = -1;
+        if (bp.Verified) {
+            MiValue bkpt = res.GetTuple("bkpt");
+            int num = bkpt != null ? bkpt.GetInt("number", -1) : res.GetInt("number", -1);
+            bp.BackendNumber = num;
+            int resolvedLine = bkpt != null ? bkpt.GetInt("line", 0) : res.GetInt("line", 0);
+            if (resolvedLine > 0) {
+                bp.Line = resolvedLine;
+            }
+        } else if (res != null) {
+            string errMsg = res.GetString("msg", "");
+            if (errMsg.Length > 0) {
+                bp.Message = errMsg;
+            }
+        }
+    }
+
+    private int ExtractWatchpointNumber(MiRecord res) {
+        if (res == null) { return -1; }
+        MiValue t = res.GetTuple("wpt");
+        if (t == null) { t = res.GetTuple("hw-rwpt"); }
+        if (t == null) { t = res.GetTuple("hw-awpt"); }
+        if (t == null) { t = res.GetTuple("bkpt"); }
+        if (t != null) { return t.GetInt("number", -1); }
+        return res.GetInt("number", -1);
+    }
+
+    private void InsertWatchpointMi(DataBreakpoint dbp) {
+        if (dbp == null || this.proc == null || dbp.DataId == null || dbp.DataId.Length == 0) {
+            if (dbp != null) { dbp.Verified = false; }
+            return;
+        }
+        StringBuilder cmd = new StringBuilder();
+        cmd.Append("-break-watch");
+        if (dbp.AccessType == "read") {
+            cmd.Append(" -r");
+        } else if (dbp.AccessType == "readWrite") {
+            cmd.Append(" -a");
+        }
+        cmd.Append(" ");
+        cmd.Append(MiParser.QuoteMiArg(dbp.DataId));
+
+        MiRecord res = this.SendCommand(cmd.ToString());
+        dbp.Verified = res != null && res.IsDone();
+        dbp.BackendNumber = -1;
+        if (dbp.Verified) {
+            int num = this.ExtractWatchpointNumber(res);
+            dbp.BackendNumber = num;
+            if (num >= 0 && dbp.Condition != null && dbp.Condition.Length > 0) {
+                this.SendCommand("-break-condition " + Convert.ToString(num) + " " + dbp.Condition);
+            }
+            if (num >= 0 && dbp.HitCountTarget > 1) {
+                this.SendCommand("-break-after " + Convert.ToString(num) + " " + Convert.ToString(dbp.HitCountTarget - 1));
+            }
+        } else if (res != null) {
+            string errMsg = res.GetString("msg", "");
+            if (errMsg.Length > 0) {
+                dbp.Message = errMsg;
+            }
+        }
+    }
+
+    private int BreakFunctionMi(string funcName) {
+        MiRecord res = this.SendCommand("-break-insert -f " + funcName);
+        if (res == null || res.IsError()) { return -1; }
+        MiValue bkpt = res.GetTuple("bkpt");
+        if (bkpt != null) { return bkpt.GetInt("number", -1); }
+        return res.GetInt("number", -1);
+    }
+
+    private int CatchExceptionMi(string miCatchCmd) {
+        MiRecord res = this.SendCommand(miCatchCmd);
+        if (res == null || !res.IsDone()) { return -1; }
+        MiValue bkpt = res.GetTuple("bkpt");
+        if (bkpt != null) { return bkpt.GetInt("number", -1); }
+        return res.GetInt("number", -1);
+    }
+
+    private void DeleteBreakpointNumberMi(int num) {
+        if (num < 0 || this.proc == null) { return; }
+        this.SendCommand("-break-delete " + Convert.ToString(num));
+    }
+
+    // ---- IDebugBackend lifecycle operations ----
+
+    public bool Start(string program, string args, string cwd, bool stopOnEntry,
+                      List<VerifiedBreakpoint> breakpoints, bool breakOnThrow, bool breakOnUnhandled) {
+        if (this.proc != null) { this.Stop(); }
+        if (program == null || program.Length == 0) { return false; }
+        this.programPath = program;
+        this.breakOnThrow = breakOnThrow;
+        this.breakOnUnhandled = breakOnUnhandled;
+
+        if (!this.SpawnMi(program, cwd)) {
+            this.AppendOutput("[DBG] Failed to launch debugger for " + program + "\n");
+            this.state = DapSessionState.Terminated;
+            return false;
+        }
+
+        this.inferiorPid = 0;
+        this.interruptRequested = false;
+        this.attached = false;
+
+        this.SendCommand("-gdb-set mi-async off");
+        this.SendCommand("-gdb-set confirm off");
+        this.SendCommand("-gdb-set print pretty off");
+        this.SendCommand("-gdb-set startup-with-shell off");
+
+        if (args != null && args.Length > 0) {
+            this.SendCommand("-exec-arguments " + args);
+        }
+
+        if (breakpoints != null) {
+            for (int i = 0; i < breakpoints.Count; i = i + 1) {
+                this.InsertBreakpointMi(breakpoints[i], false);
+            }
+        }
+
+        this.state = DapSessionState.Running;
+        this.lastExitCode = 0;
+        this.AppendOutput("[DBG] Launched under debugger: " + program + "\n");
+
+        this.excBpThrow = -1;
+        this.excBpCatch = -1;
+        this.excBpUnhandled = -1;
+        if (this.breakOnThrow || this.breakOnCatch || this.breakOnUnhandled) {
+            this.SetExceptionBreakpoints(this.breakOnThrow, this.breakOnCatch, this.breakOnUnhandled);
+        }
+
+        this.ExecAndWait(stopOnEntry ? "-exec-run --start" : "-exec-run");
+        return true;
+    }
+
+    public bool Attach(string program, int pid, List<VerifiedBreakpoint> breakpoints,
+                       bool breakOnThrow, bool breakOnUnhandled) {
+        if (pid <= 0) { return false; }
+        if (this.proc != null) { this.Stop(); }
+        this.programPath = program != null ? program : "";
+        this.breakOnThrow = breakOnThrow;
+        this.breakOnUnhandled = breakOnUnhandled;
+
+        if (!this.SpawnMi(this.programPath, "")) {
+            this.AppendOutput("[DBG] Failed to launch debugger for attach\n");
+            this.state = DapSessionState.Terminated;
+            return false;
+        }
+
+        this.inferiorPid = pid;
+        this.interruptRequested = false;
+
+        this.SendCommand("-gdb-set mi-async off");
+        this.SendCommand("-gdb-set confirm off");
+        this.SendCommand("-gdb-set print pretty off");
+
+        MiRecord res = this.SendCommand("-target-attach " + Convert.ToString(pid));
+        if (res == null || res.IsError()) {
+            string msg = res != null ? res.GetString("msg", "unknown error") : "attach failed";
+            this.AppendOutput("[DBG] Attach to pid " + Convert.ToString(pid) + " failed: " + msg + "\n");
+            this.CloseMi();
+            this.state = DapSessionState.Terminated;
+            return false;
+        }
+
+        this.attached = true;
+        this.state = DapSessionState.Paused;
+        this.lastExitCode = 0;
+
+        if (breakpoints != null) {
+            for (int i = 0; i < breakpoints.Count; i = i + 1) {
+                this.InsertBreakpointMi(breakpoints[i], true);
+            }
+        }
+
+        this.excBpThrow = -1;
+        this.excBpCatch = -1;
+        this.excBpUnhandled = -1;
+        if (this.breakOnThrow || this.breakOnCatch || this.breakOnUnhandled) {
+            this.SetExceptionBreakpoints(this.breakOnThrow, this.breakOnCatch, this.breakOnUnhandled);
+        }
+
+        this.AppendOutput("[DBG] Attached to pid " + Convert.ToString(pid) + ".\n");
+        this.RefreshThreads();
+        this.RefreshCallStack();
+        this.activeFrame = 0;
+        this.RefreshLocals();
+        return true;
+    }
+
+    public void Stop() {
+        if (this.proc != null) {
+            this.CloseMi();
+            this.AppendOutput("[DBG] Debugging session terminated.\n");
+        }
+        this.state = DapSessionState.Terminated;
+        this.locals.Clear();
+        this.localVarCreated.Clear();
+        this.dynamicVarRefs.Clear();
+        this.evalVarObjNames.Clear();
+        this.callStack.Clear();
+        this.lastException = new ExceptionInfo();
+        this.lastHitBkptNo = -1;
+    }
+
+    public void Continue() {
+        if (this.state != DapSessionState.Paused) { return; }
+        this.AppendOutput("[DBG] Continuing...\n");
+        this.ExecAndWait("-exec-continue");
+    }
+
+    public void StepOver() {
+        if (this.state != DapSessionState.Paused) { return; }
+        this.ExecAndWait("-exec-next");
+    }
+
+    public void StepInto() {
+        if (this.state != DapSessionState.Paused) { return; }
+        this.ExecAndWait("-exec-step");
+    }
+
+    public void StepOut() {
+        if (this.state != DapSessionState.Paused) { return; }
+        this.ExecAndWait("-exec-finish");
+    }
+
+    public bool Interrupt() {
+        if (this.proc == null || this.state != DapSessionState.Running) {
+            return false;
+        }
+        this.interruptRequested = true;
+        this.AppendOutput("[DBG] Interrupt requested\n");
+
+        if (this.inferiorPid > 0) {
+            #if WINDOWS
+            // PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | VM_OPERATION | VM_READ | VM_WRITE
+            int access = 2 | 1024 | 8 | 16 | 32;
+            nint hProc = MiDebugBackend.WinOpenProcess(access, 0, this.inferiorPid);
+            if (hProc != 0) {
+                int ok = MiDebugBackend.WinDebugBreakProcess(hProc);
+                MiDebugBackend.WinCloseHandle(hProc);
+                if (ok != 0) { return true; }
+            }
+            #else
+            if (MiDebugBackend.PosixKillSignal(this.inferiorPid, 2) == 0) {
+                return true;
+            }
+            #endif
+        }
+
+        // Fallback: ask the MI driver directly.
+        if (this.proc.WriteLine("-exec-interrupt")) {
+            return true;
+        }
+        this.interruptRequested = false;
+        return false;
+    }
+
+    public void WaitStop() {
+        if (this.state != DapSessionState.Running) { return; }
+        this.WaitUntilStopped();
+        if (this.state == DapSessionState.Paused) {
+            this.AfterStop();
+        }
+    }
+
+    public void SyncSourceBreakpoints(List<int> oldBackendNumbers, List<VerifiedBreakpoint> newBreakpoints) {
+        if (this.proc == null || this.state != DapSessionState.Paused) { return; }
+        if (oldBackendNumbers != null) {
+            for (int i = 0; i < oldBackendNumbers.Count; i = i + 1) {
+                this.DeleteBreakpointNumberMi(oldBackendNumbers[i]);
+            }
+        }
+        if (newBreakpoints != null) {
+            for (int i = 0; i < newBreakpoints.Count; i = i + 1) {
+                this.InsertBreakpointMi(newBreakpoints[i], true);
+            }
+        }
+    }
+
+    public void SyncDataBreakpoints(List<int> oldBackendNumbers, List<DataBreakpoint> newBreakpoints) {
+        if (this.proc == null || this.state != DapSessionState.Paused) { return; }
+        if (oldBackendNumbers != null) {
+            for (int i = 0; i < oldBackendNumbers.Count; i = i + 1) {
+                this.DeleteBreakpointNumberMi(oldBackendNumbers[i]);
+            }
+        }
+        if (newBreakpoints != null) {
+            for (int i = 0; i < newBreakpoints.Count; i = i + 1) {
+                this.InsertWatchpointMi(newBreakpoints[i]);
+            }
+        }
+    }
+
+    public int SetExceptionBreakpoints(bool onThrow, bool onUnhandled) {
+        return this.SetExceptionBreakpoints(onThrow, this.breakOnCatch, onUnhandled);
+    }
+
+    public int SetExceptionBreakpoints(bool onThrow, bool onCatch, bool onUnhandled) {
+        this.breakOnThrow = onThrow;
+        this.breakOnCatch = onCatch;
+        this.breakOnUnhandled = onUnhandled;
+        if (this.proc == null) { return 0; }
+        int placed = 0;
+        if (onThrow) {
+            if (this.excBpThrow < 0) {
+                this.excBpThrow = this.CatchExceptionMi("-catch-throw");
+                if (this.excBpThrow < 0) {
+                    this.excBpThrow = this.BreakFunctionMi("__zan_eh_throw");
+                }
+            }
+            if (this.excBpThrow >= 0) { placed = placed + 1; }
+        } else if (this.excBpThrow >= 0) {
+            this.DeleteBreakpointNumberMi(this.excBpThrow);
+            this.excBpThrow = -1;
+        }
+
+        if (onCatch) {
+            if (this.excBpCatch < 0) {
+                this.excBpCatch = this.CatchExceptionMi("-catch-catch");
+            }
+            if (this.excBpCatch >= 0) { placed = placed + 1; }
+        } else if (this.excBpCatch >= 0) {
+            this.DeleteBreakpointNumberMi(this.excBpCatch);
+            this.excBpCatch = -1;
+        }
+
+        if (onUnhandled) {
+            if (this.excBpUnhandled < 0) {
+                this.excBpUnhandled = this.BreakFunctionMi("__zan_eh_unhandled");
+            }
+            if (this.excBpUnhandled >= 0) { placed = placed + 1; }
+        } else if (this.excBpUnhandled >= 0) {
+            this.DeleteBreakpointNumberMi(this.excBpUnhandled);
+            this.excBpUnhandled = -1;
+        }
+        return placed;
+    }
+
+    // ---- Inspection: threads, stack, variables, evaluation ----
+
+    public List<ThreadInfo> RefreshThreads() {
+        this.threads.Clear();
+        if (this.proc == null || this.state != DapSessionState.Paused) {
+            return this.threads;
+        }
+        MiRecord res = this.SendCommand("-thread-info");
+        if (res == null || res.IsError()) { return this.threads; }
+
+        int cur = res.GetInt("current-thread-id", 0);
+        if (cur > 0) { this.currentThread = cur; }
+
+        MiValue tlist = res.GetList("threads");
+        if (tlist == null) { return this.threads; }
+        for (int i = 0; i < tlist.Count(); i = i + 1) {
+            MiValue item = tlist.At(i);
+            if (item == null || !item.IsTuple()) { continue; }
+            int id = item.GetInt("id", 0);
+            if (id <= 0) { continue; }
+            string name = item.GetString("name", "");
+            if (name.Length == 0) { name = item.GetString("target-id", ""); }
+            if (name.Length == 0) { name = "Thread " + Convert.ToString(id); }
+            bool running = item.GetString("state", "") == "running";
+            this.threads.Add(new ThreadInfo(id, name, running));
+        }
+        return this.threads;
+    }
+
+    public bool SelectThread(int threadId) {
+        if (this.proc == null || threadId <= 0) { return false; }
+        MiRecord res = this.SendCommand("-thread-select " + Convert.ToString(threadId));
+        if (res == null || res.IsError()) { return false; }
+        this.currentThread = threadId;
+        this.activeFrame = 0;
+        this.RefreshCallStack();
+        this.RefreshLocals();
+        return true;
+    }
+
+    public List<StackFrameInfo> RefreshCallStack() {
+        this.callStack.Clear();
+        if (this.proc == null || this.state != DapSessionState.Paused) {
+            return this.callStack;
+        }
+        MiRecord res = this.SendCommand("-stack-list-frames");
+        if (res == null || res.IsError()) { return this.callStack; }
+
+        MiValue stack = res.GetList("stack");
+        if (stack == null) { return this.callStack; }
+        for (int i = 0; i < stack.Count(); i = i + 1) {
+            MiValue frame = stack.At(i);
+            if (frame == null || !frame.IsTuple()) { continue; }
+            int lvl = frame.GetInt("level", i);
+            string func = frame.GetString("func", "??");
+            string file = frame.GetString("fullname", "");
+            if (file.Length == 0) { file = frame.GetString("file", ""); }
+            int line = frame.GetInt("line", 0);
+            this.callStack.Add(new StackFrameInfo(lvl, func, file, line, 1));
+        }
+        return this.callStack;
+    }
+
+    public List<StackFrameInfo> GetCallStack() {
+        return this.callStack;
+    }
+
+    public void SelectFrame(int frameIndex) {
+        if (frameIndex < 0 || frameIndex >= this.callStack.Count) { return; }
+        if (frameIndex == this.activeFrame) { return; }
+        this.activeFrame = frameIndex;
+        StackFrameInfo f = this.callStack[frameIndex];
+        this.currentFile = f.File;
+        this.currentLine = f.Line;
+        this.currentCol = f.Column;
+        this.RefreshLocals();
+    }
+
+    public static bool IsTypeExpandable(string typeName) {
+        if (typeName == null || typeName.Length == 0) { return false; }
+        bool isStruct = typeName.StartsWith("struct ");
+        bool isPtr = typeName.EndsWith("*");
+        if (!isStruct && !isPtr) { return false; }
+        if (typeName == "byte *" || typeName == "char *" || typeName == "unsigned char *") {
+            return false;
+        }
+        if (typeName.Contains("char *")) { return false; }
+        return true;
+    }
+
+    private void ClearEvalVarObjs() {
+        if (this.proc != null && this.state == DapSessionState.Paused) {
+            for (int i = 0; i < this.evalVarObjNames.Count; i = i + 1) {
+                this.SendCommand("-var-delete " + MiParser.QuoteMiArg(this.evalVarObjNames[i]));
+            }
+        }
+        this.evalVarObjNames.Clear();
+    }
+
+    public List<VariableInfo> RefreshLocals() {
+        this.ClearEvalVarObjs();
+        this.locals.Clear();
+        this.localVarCreated.Clear();
+        this.dynamicVarRefs.Clear();
+        this.varGen = this.varGen + 1L;
+        if (this.proc == null || this.state != DapSessionState.Paused) {
+            return this.locals;
+        }
+
+        this.SendCommand("-stack-select-frame " + Convert.ToString(this.activeFrame));
+        MiRecord res = this.SendCommand("-stack-list-variables --simple-values");
+        if (res == null || res.IsError()) { return this.locals; }
+
+        MiValue vars = res.GetList("variables");
+        if (vars == null) { return this.locals; }
+        for (int i = 0; i < vars.Count(); i = i + 1) {
+            MiValue item = vars.At(i);
+            if (item == null || !item.IsTuple()) { continue; }
+            string name = item.GetString("name", "");
+            string ty = item.GetString("type", "");
+            string val = item.GetString("value", "{...}");
+            bool expandable = MiDebugBackend.IsTypeExpandable(ty);
+            int idx = this.locals.Count;
+            int vref = expandable ? (idx + DapConstants.VarRefLocalBase) : 0;
+            VariableInfo vi = new VariableInfo(name, val, ty, vref);
+            vi.HasChildren = expandable;
+            this.locals.Add(vi);
+            this.localVarCreated.Add(false);
+        }
+        return this.locals;
+    }
+
+    public List<VariableInfo> GetLocals() {
+        return this.locals;
+    }
+
+    private string EnsureLocalVarObj(int localIdx) {
+        if (localIdx < 0 || localIdx >= this.locals.Count) { return ""; }
+        string objName = "z" + Convert.ToString(this.varGen) + "_" + Convert.ToString(localIdx);
+        if (!this.localVarCreated[localIdx]) {
+            VariableInfo loc = this.locals[localIdx];
+            bool isPtr = loc.Type.Contains("*") && loc.Type != "string";
+            string expr = isPtr ? ("*" + loc.Name) : loc.Name;
+            string cmd = "-var-create " + objName + " * " + MiParser.QuoteMiArg(expr);
+            MiRecord res = this.SendCommand(cmd);
+            if (res == null || !res.IsDone()) { return ""; }
+            this.localVarCreated[localIdx] = true;
+        }
+        return objName;
+    }
+
+    private string ResolveVarObjForRef(int variablesReference) {
+        if (variablesReference >= DapConstants.VarRefLocalBase &&
+            variablesReference < DapConstants.VarRefLocalBase + this.locals.Count) {
+            return this.EnsureLocalVarObj(variablesReference - DapConstants.VarRefLocalBase);
+        }
+        if (variablesReference >= DapConstants.VarRefDynamicBase &&
+            variablesReference < DapConstants.VarRefDynamicBase + this.dynamicVarRefs.Count) {
+            return this.dynamicVarRefs[variablesReference - DapConstants.VarRefDynamicBase];
+        }
+        return "";
+    }
+
+    private int RegisterDynamicVarObj(string varObjName) {
+        for (int i = 0; i < this.dynamicVarRefs.Count; i = i + 1) {
+            if (this.dynamicVarRefs[i] == varObjName) {
+                return DapConstants.VarRefDynamicBase + i;
+            }
+        }
+        int dynIdx = this.dynamicVarRefs.Count;
+        this.dynamicVarRefs.Add(varObjName);
+        return DapConstants.VarRefDynamicBase + dynIdx;
+    }
+
+    private List<VariableInfo> ListVarObjChildren(string varObjName, int depth) {
+        List<VariableInfo> result = new List<VariableInfo>();
+        if (depth > 3 || varObjName == null || varObjName.Length == 0) {
+            return result;
+        }
+        MiRecord res = this.SendCommand("-var-list-children --all-values " + MiParser.QuoteMiArg(varObjName));
+        if (res == null || !res.IsDone()) { return result; }
+
+        MiValue children = res.GetList("children");
+        if (children == null || children.Count() == 0) { return result; }
+
+        List<string> childVarNames = new List<string>();
+        for (int i = 0; i < children.Count(); i = i + 1) {
+            MiValue ch = children.At(i);
+            if (ch == null || !ch.IsTuple()) { continue; }
+            string varName = ch.GetString("name", "");
+            string exp = ch.GetString("exp", "");
+            string ty = ch.GetString("type", "");
+            string val = ch.GetString("value", "");
+            string disp = exp.Length > 0 ? exp : varName;
+            VariableInfo vi = new VariableInfo(disp, val, ty, 0);
+            result.Add(vi);
+            childVarNames.Add(varName);
+        }
+
+        // Unwrap single pointer dereference node (e.g. "*p") automatically.
+        if (result.Count == 1 && result[0].Name.StartsWith("*") && childVarNames[0].Length > 0 && depth < 3) {
+            List<VariableInfo> inner = this.ListVarObjChildren(childVarNames[0], depth + 1);
+            if (inner.Count > 0) {
+                return inner;
+            }
+        }
+
+        for (int i = 0; i < result.Count; i = i + 1) {
+            if (!MiDebugBackend.IsTypeExpandable(result[i].Type)) { continue; }
+            string nextVarObj = childVarNames[i].Length > 0
+                ? childVarNames[i]
+                : (varObjName + "." + result[i].Name);
+            result[i].VariablesReference = this.RegisterDynamicVarObj(nextVarObj);
+            result[i].HasChildren = true;
+        }
+        return result;
+    }
+
+    private bool FindChildVarObj(string parentVarObj, string fieldName, int depth, out string childVarObj, out string childType) {
+        childVarObj = "";
+        childType = "";
+        if (depth > 3 || parentVarObj == null || parentVarObj.Length == 0 || fieldName == null || fieldName.Length == 0) {
+            return false;
+        }
+        MiRecord res = this.SendCommand("-var-list-children --simple-values " + MiParser.QuoteMiArg(parentVarObj));
+        if (res == null || !res.IsDone()) { return false; }
+
+        MiValue children = res.GetList("children");
+        if (children == null || children.Count() == 0) { return false; }
+
+        string singleDerefVar = "";
+        for (int i = 0; i < children.Count(); i = i + 1) {
+            MiValue ch = children.At(i);
+            if (ch == null || !ch.IsTuple()) { continue; }
+            string varName = ch.GetString("name", "");
+            string exp = ch.GetString("exp", "");
+            string ty = ch.GetString("type", "");
+            if (exp == fieldName || varName == fieldName) {
+                childVarObj = varName.Length > 0 ? varName : (parentVarObj + "." + fieldName);
+                childType = ty;
+                return true;
+            }
+            if (children.Count() == 1 && exp.StartsWith("*") && varName.Length > 0) {
+                singleDerefVar = varName;
+            }
+        }
+
+        if (singleDerefVar.Length > 0 && depth < 3) {
+            return this.FindChildVarObj(singleDerefVar, fieldName, depth + 1, out childVarObj, out childType);
+        }
+        return false;
+    }
+
+    public List<VariableInfo> ExpandVariable(int variablesReference) {
+        if (this.proc == null || this.state != DapSessionState.Paused) {
+            return new List<VariableInfo>();
+        }
+        string node = this.ResolveVarObjForRef(variablesReference);
+        if (node.Length == 0) {
+            return new List<VariableInfo>();
+        }
+        return this.ListVarObjChildren(node, 0);
+    }
+
+    private int ResolveFrameLevel(int frameId) {
+        if (frameId < 0) { return this.activeFrame; }
+        for (int i = 0; i < this.callStack.Count; i = i + 1) {
+            if (this.callStack[i].Id == frameId) {
+                return this.callStack[i].Id;
+            }
+        }
+        if (frameId >= 0 && frameId < this.callStack.Count) {
+            return this.callStack[frameId].Id;
+        }
+        return this.activeFrame;
+    }
+
+    private static bool MayHaveSideEffects(string expr) {
+        if (expr == null || expr.Length == 0) { return false; }
+        if (expr.Contains("(") || expr.Contains("++") || expr.Contains("--")) {
+            return true;
+        }
+        int len = expr.Length;
+        for (int i = 0; i < len; i = i + 1) {
+            int ch = expr[i] & 255;
+            if (ch != 61) { continue; } // '='
+            int prev = i > 0 ? (expr[i - 1] & 255) : 0;
+            int next = (i + 1 < len) ? (expr[i + 1] & 255) : 0;
+            if (prev == 61 || prev == 33 || prev == 60 || prev == 62 || next == 61) {
+                continue;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    public bool Evaluate(string expression, out string result) {
+        string typeName;
+        int vref;
+        return this.EvaluateInFrame(expression, -1, out result, out typeName, out vref);
+    }
+
+    public bool EvaluateInFrame(string expression, int frameId, out string result, out string typeName, out int variablesReference) {
+        result = "";
+        typeName = "";
+        variablesReference = 0;
+        if (this.state != DapSessionState.Paused) {
+            result = "<not paused>";
+            return false;
+        }
+        if (this.proc == null) {
+            for (int i = 0; i < this.locals.Count; i = i + 1) {
+                if (this.locals[i].Name == expression) {
+                    result = this.locals[i].Value;
+                    typeName = this.locals[i].Type;
+                    variablesReference = this.locals[i].VariablesReference;
+                    return true;
+                }
+            }
+            result = "<cannot evaluate '" + expression + "'>";
+            return false;
+        }
+
+        int tid = this.currentThread > 0 ? this.currentThread : 1;
+        int lvl = this.ResolveFrameLevel(frameId);
+        string evalCmd = "-data-evaluate-expression --thread " + Convert.ToString(tid) +
+                         " --frame " + Convert.ToString(lvl) + " " + MiParser.QuoteMiArg(expression);
+        MiRecord res = this.SendCommand(evalCmd);
+        if (res == null || !res.IsDone()) {
+            string msg = res != null ? res.GetString("msg", "") : "";
+            result = msg.Length > 0 ? msg : ("<cannot evaluate '" + expression + "'>");
+            return false;
+        }
+
+        result = res.GetString("value", "");
+        typeName = res.GetString("type", "");
+
+        if (lvl == this.activeFrame) {
+            for (int i = 0; i < this.locals.Count; i = i + 1) {
+                if (this.locals[i].Name == expression) {
+                    if (typeName.Length == 0) { typeName = this.locals[i].Type; }
+                    variablesReference = this.locals[i].VariablesReference;
+                    return true;
+                }
+            }
+        }
+
+        if (!MiDebugBackend.MayHaveSideEffects(expression)) {
+            this.evalVarCounter = this.evalVarCounter + 1L;
+            string varObj = "ze" + Convert.ToString(this.evalVarCounter);
+            string vcmd = "-var-create --thread " + Convert.ToString(tid) +
+                          " --frame " + Convert.ToString(lvl) + " " + varObj + " * " + MiParser.QuoteMiArg(expression);
+            MiRecord vres = this.SendCommand(vcmd);
+            if (vres != null && vres.IsDone()) {
+                string vtype = vres.GetString("type", "");
+                if (vtype.Length > 0) { typeName = vtype; }
+                int numChild = vres.GetInt("numchild", 0);
+                if (numChild > 0 || MiDebugBackend.IsTypeExpandable(typeName)) {
+                    this.evalVarObjNames.Add(varObj);
+                    variablesReference = this.RegisterDynamicVarObj(varObj);
+                } else {
+                    this.SendCommand("-var-delete " + varObj);
+                }
+            }
+        }
+        return true;
+    }
+
+    public bool SetVariable(string name, string value) {
+        string updatedVal;
+        string typeName;
+        int vref;
+        return this.SetVariableInScope(DapConstants.VarRefLocals, name, value, out updatedVal, out typeName, out vref);
+    }
+
+    public bool SetVariableInScope(int variablesReference, string name, string value, out string updatedValue, out string typeName, out int updatedVarRef) {
+        updatedValue = value != null ? value : "";
+        typeName = "";
+        updatedVarRef = 0;
+        if (this.state != DapSessionState.Paused || this.proc == null) {
+            return false;
+        }
+        if (name == null || name.Length == 0 || value == null || value.Length == 0) {
+            return false;
+        }
+
+        // Field mutation on an expanded struct/object/pointer via MI -var-assign.
+        if (variablesReference >= DapConstants.VarRefLocalBase) {
+            string parentVarObj = this.ResolveVarObjForRef(variablesReference);
+            if (parentVarObj.Length > 0) {
+                string childVarObj;
+                string childType;
+                if (this.FindChildVarObj(parentVarObj, name, 0, out childVarObj, out childType)) {
+                    MiRecord assignRes = this.SendCommand("-var-assign " + MiParser.QuoteMiArg(childVarObj) + " " + MiParser.QuoteMiArg(value));
+                    if (assignRes != null && assignRes.IsDone()) {
+                        updatedValue = assignRes.GetString("value", value);
+                        typeName = childType;
+                        if (MiDebugBackend.IsTypeExpandable(childType)) {
+                            updatedVarRef = this.RegisterDynamicVarObj(childVarObj);
+                        }
+                        this.AppendOutput("[DBG] Set " + name + " = " + updatedValue + "\n");
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        // Top-level local or watch expression mutation.
+        int localIdx = -1;
+        for (int i = 0; i < this.locals.Count; i = i + 1) {
+            if (this.locals[i].Name == name) {
+                localIdx = i;
+                break;
+            }
+        }
+
+        bool ok = false;
+        if (localIdx >= 0 && this.localVarCreated[localIdx]) {
+            string objName = "z" + Convert.ToString(this.varGen) + "_" + Convert.ToString(localIdx);
+            MiRecord ares = this.SendCommand("-var-assign " + objName + " " + MiParser.QuoteMiArg(value));
+            if (ares != null && ares.IsDone()) {
+                ok = true;
+                updatedValue = ares.GetString("value", value);
+            }
+        }
+
+        if (!ok) {
+            MiRecord sres = this.SendCommand("-gdb-set var " + name + " = " + value);
+            ok = sres != null && sres.IsDone();
+        }
+        if (!ok) {
+            return false;
+        }
+
+        string evalVal;
+        string evalType;
+        int evalRef;
+        if (this.EvaluateInFrame(name, this.activeFrame, out evalVal, out evalType, out evalRef)) {
+            updatedValue = evalVal;
+            typeName = evalType;
+            updatedVarRef = evalRef;
+        }
+        if (localIdx >= 0) {
+            this.locals[localIdx].Value = updatedValue;
+            if (typeName.Length == 0) { typeName = this.locals[localIdx].Type; }
+            if (updatedVarRef == 0) { updatedVarRef = this.locals[localIdx].VariablesReference; }
+        }
+        this.AppendOutput("[DBG] Set " + name + " = " + updatedValue + "\n");
+        return true;
+    }
+
+    public bool ResolveDataBreakpointInfo(int variablesReference, string name, int frameId, out string dataId, out string description, out bool canPersist) {
+        dataId = "";
+        description = "";
+        canPersist = false;
+        if (name == null || name.Length == 0) {
+            return false;
+        }
+
+        string expr = name;
+        string resolvedType = "";
+        if (this.proc != null && this.state == DapSessionState.Paused && variablesReference >= DapConstants.VarRefLocalBase) {
+            string parentVarObj = this.ResolveVarObjForRef(variablesReference);
+            if (parentVarObj.Length > 0) {
+                string childVarObj;
+                string childType;
+                if (this.FindChildVarObj(parentVarObj, name, 0, out childVarObj, out childType)) {
+                    resolvedType = childType;
+                    MiRecord pathRes = this.SendCommand("-var-info-path-expression " + MiParser.QuoteMiArg(childVarObj));
+                    if (pathRes != null && pathRes.IsDone()) {
+                        string p = pathRes.GetString("path_expr", "");
+                        if (p.Length > 0) { expr = p; }
+                    }
+                }
+            }
+        }
+
+        dataId = expr;
+        description = expr;
+        if (this.proc != null && this.state == DapSessionState.Paused) {
+            int tid = this.currentThread > 0 ? this.currentThread : 1;
+            int lvl = this.ResolveFrameLevel(frameId);
+            MiRecord addrRes = this.SendCommand("-data-evaluate-expression --thread " + Convert.ToString(tid) +
+                                                " --frame " + Convert.ToString(lvl) + " " + MiParser.QuoteMiArg("&(" + expr + ")"));
+            if (addrRes != null && addrRes.IsDone()) {
+                canPersist = true;
+            }
+            if (resolvedType.Length == 0 && lvl == this.activeFrame) {
+                for (int i = 0; i < this.locals.Count; i = i + 1) {
+                    if (this.locals[i].Name == expr) {
+                        resolvedType = this.locals[i].Type;
+                        break;
+                    }
+                }
+            }
+            if (resolvedType.Length > 0) {
+                description = expr + " (" + resolvedType + ")";
+            }
+        }
+        return dataId.Length > 0;
+    }
+
+    public bool GetExceptionInfo(out string info) {
+        info = "";
+        if (this.lastException != null && this.lastException.HasException) {
+            info = this.lastException.ExceptionId;
+            return true;
+        }
+        if (this.state != DapSessionState.Paused) { return false; }
+        if (!this.stopReason.Contains("exception")) { return false; }
+        info = "Exception at " + this.currentFile + ":" + Convert.ToString(this.currentLine + 1);
+        return true;
+    }
+
+    public ExceptionInfo GetDetailedExceptionInfo() {
+        if (this.lastException != null && this.lastException.HasException) {
+            return this.lastException;
+        }
+        ExceptionInfo fallback = new ExceptionInfo();
+        if (this.state == DapSessionState.Paused && this.stopReason.Contains("exception")) {
+            fallback.HasException = true;
+            fallback.ExceptionId = "Exception";
+            fallback.Description = "Exception at " + MiDebugBackend.FormatLocation(this.currentFile, this.currentLine);
+            fallback.BreakMode = "always";
+            fallback.Message = fallback.Description;
+            fallback.Source = MiDebugBackend.FormatLocation(this.currentFile, this.currentLine);
+            fallback.StackTrace = this.FormatCallStackSummary();
+        } else {
+            fallback.ExceptionId = "unknown";
+            fallback.Description = "No active exception";
+            fallback.BreakMode = "never";
+        }
+        return fallback;
+    }
+
+    private static bool IsIdentChar(int b) {
+        if (b >= 65 && b <= 90) { return true; }
+        if (b >= 97 && b <= 122) { return true; }
+        if (b >= 48 && b <= 57) { return true; }
+        return b == 95;
+    }
+
+    private static void AddUniqueCompletion(List<CompletionItem> items, string label, string type, int start, int length) {
+        if (label == null || label.Length == 0) { return; }
+        for (int i = 0; i < items.Count; i = i + 1) {
+            if (items[i].Label == label) { return; }
+        }
+        items.Add(new CompletionItem(label, "", type, start, length));
+    }
+
+    private void CollectMemberCompletionsFromVarObj(string varObjName, string memberPrefix, int startCol, int depth, List<CompletionItem> items) {
+        if (depth > 2 || varObjName == null || varObjName.Length == 0) { return; }
+        MiRecord res = this.SendCommand("-var-list-children --simple-values " + MiParser.QuoteMiArg(varObjName));
+        if (res == null || !res.IsDone()) { return; }
+        MiValue children = res.GetList("children");
+        if (children == null || children.Count() == 0) { return; }
+
+        if (children.Count() == 1) {
+            MiValue only = children.At(0);
+            if (only != null && only.IsTuple()) {
+                string onlyExp = only.GetString("exp", "");
+                string onlyName = only.GetString("name", "");
+                if (onlyExp.StartsWith("*") && onlyName.Length > 0 && depth < 2) {
+                    this.CollectMemberCompletionsFromVarObj(onlyName, memberPrefix, startCol, depth + 1, items);
+                    return;
+                }
+            }
+        }
+
+        for (int i = 0; i < children.Count(); i = i + 1) {
+            MiValue ch = children.At(i);
+            if (ch == null || !ch.IsTuple()) { continue; }
+            string exp = ch.GetString("exp", "");
+            if (exp.Length == 0) { exp = ch.GetString("name", ""); }
+            if (exp.Length > 0 && (memberPrefix.Length == 0 || exp.StartsWith(memberPrefix))) {
+                MiDebugBackend.AddUniqueCompletion(items, exp, "field", startCol, memberPrefix.Length);
+            }
+        }
+    }
+
+    private void CollectMemberCompletions(string baseExpr, string memberPrefix, int tid, int lvl, int startCol, List<CompletionItem> items) {
+        if (this.proc == null || this.state != DapSessionState.Paused || baseExpr.Length == 0) { return; }
+        this.evalVarCounter = this.evalVarCounter + 1L;
+        string tmpVar = "zc" + Convert.ToString(this.evalVarCounter);
+        string cmd = "-var-create --thread " + Convert.ToString(tid) +
+                     " --frame " + Convert.ToString(lvl) + " " + tmpVar + " * " + MiParser.QuoteMiArg(baseExpr);
+        MiRecord vres = this.SendCommand(cmd);
+        if (vres == null || !vres.IsDone()) { return; }
+
+        this.CollectMemberCompletionsFromVarObj(tmpVar, memberPrefix, startCol, 0, items);
+        this.SendCommand("-var-delete " + tmpVar);
+    }
+
+    private void CollectConsoleCompletions(string prefix, int startCol, List<CompletionItem> items) {
+        if (this.proc == null || this.state != DapSessionState.Paused || prefix.Length == 0) { return; }
+        List<string> lines = new List<string>();
+        string cmd = "-interpreter-exec console " + MiParser.QuoteMiArg("complete print " + prefix);
+        MiRecord res = this.SendCommandCaptureConsole(cmd, lines);
+        if (res == null || !res.IsDone()) { return; }
+
+        int added = 0;
+        for (int i = 0; i < lines.Count && added < 24; i = i + 1) {
+            string raw = lines[i].Trim();
+            if (!raw.StartsWith("print ")) { continue; }
+            string sym = raw.Substring(6, raw.Length - 6).Trim();
+            if (sym.Length == 0 || sym == prefix) { continue; }
+            if (sym.EndsWith(".c") || sym.EndsWith(".h") || sym.EndsWith(".o") || sym.Contains(" ")) { continue; }
+            if (sym.StartsWith(prefix)) {
+                int before = items.Count;
+                MiDebugBackend.AddUniqueCompletion(items, sym, "value", startCol, prefix.Length);
+                if (items.Count > before) { added = added + 1; }
+            }
+        }
+    }
+
+    public List<CompletionItem> GetCompletions(string text, int column, int frameId) {
+        List<CompletionItem> items = new List<CompletionItem>();
+        string src = text != null ? text : "";
+        int cursor = column > 0 ? (column - 1) : src.Length;
+        if (cursor < 0) { cursor = 0; }
+        if (cursor > src.Length) { cursor = src.Length; }
+
+        int exprStart = cursor;
+        while (exprStart > 0) {
+            int b = src[exprStart - 1] & 255;
+            if (MiDebugBackend.IsIdentChar(b) || b == 46) { // '.'
+                exprStart = exprStart - 1;
+                continue;
+            }
+            if (b == 62 && exprStart >= 2 && (src[exprStart - 2] & 255) == 45) { // "->"
+                exprStart = exprStart - 2;
+                continue;
+            }
+            break;
+        }
+
+        string token = src.Substring(exprStart, cursor - exprStart);
+        int dotPos = token.LastIndexOf(".");
+        int arrowPos = token.LastIndexOf("->");
+        int tid = this.currentThread > 0 ? this.currentThread : 1;
+        int lvl = this.ResolveFrameLevel(frameId);
+
+        if (dotPos >= 0 || arrowPos >= 0) {
+            int sepPos = dotPos;
+            int sepLen = 1;
+            if (arrowPos > dotPos) {
+                sepPos = arrowPos;
+                sepLen = 2;
+            }
+            string baseExpr = token.Substring(0, sepPos);
+            string memberPrefix = token.Substring(sepPos + sepLen, token.Length - sepPos - sepLen);
+            int memberStartCol = exprStart + sepPos + sepLen + 1;
+            this.CollectMemberCompletions(baseExpr, memberPrefix, tid, lvl, memberStartCol, items);
+            return items;
+        }
+
+        int startCol = exprStart + 1;
+        for (int i = 0; i < this.locals.Count; i = i + 1) {
+            string lname = this.locals[i].Name;
+            if (token.Length == 0 || lname.StartsWith(token)) {
+                MiDebugBackend.AddUniqueCompletion(items, lname, "variable", startCol, token.Length);
+            }
+        }
+
+        for (int i = 0; i < this.callStack.Count; i = i + 1) {
+            string fname = this.callStack[i].Name;
+            if (fname.Length > 0 && (token.Length == 0 || fname.StartsWith(token))) {
+                MiDebugBackend.AddUniqueCompletion(items, fname, "function", startCol, token.Length);
+            }
+        }
+
+        this.CollectConsoleCompletions(token, startCol, items);
+
+        List<string> keywords = new List<string>();
+        keywords.Add("this");
+        keywords.Add("true");
+        keywords.Add("false");
+        keywords.Add("null");
+        keywords.Add("sizeof");
+        for (int i = 0; i < keywords.Count; i = i + 1) {
+            if (token.Length == 0 || keywords[i].StartsWith(token)) {
+                MiDebugBackend.AddUniqueCompletion(items, keywords[i], "keyword", startCol, token.Length);
+            }
+        }
+        return items;
+    }
+}

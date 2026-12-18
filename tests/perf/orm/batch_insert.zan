@@ -1,0 +1,88 @@
+// --auto-stdlib -O2. Measures SQL construction and binding, excluding setup and driver I/O.
+// Output per run: shape, executor calls, microseconds, allocated bytes. Skip two warmups.
+using System;
+using Zan.Data;
+using Zan.Data.Orm;
+
+class BatchItem {
+    public int seq;
+    public int score;
+    public string label;
+    public double price;
+}
+
+class CountingExecutor : IDbExecutor {
+    public int width;
+    public int calls;
+    public int rows;
+    public int provider = DbProvider.SQLite;
+    public int GetProvider() { return this.provider; }
+    public int Execute(string sql, DbParams p) {
+        int n = p.Count() / this.width;
+        if (sql.Length == 0 || n == 0 || n * this.width != p.Count() || p.IntAt(0) != this.rows ||
+            p.IntAt((n - 1) * this.width) != this.rows + n - 1) { throw new Exception("invalid batch"); }
+        this.calls++;
+        this.rows += n;
+        return n;
+    }
+    public async int ExecuteAsync(string sql, DbParams p) { return this.Execute(sql, p); }
+    public int Execute(string sql) { return 0; }
+    public async int ExecuteAsync(string sql) { return 0; }
+    public DbResult Query(string sql) { return new DbResult(); }
+    public DbResult Query(string sql, DbParams p) { return new DbResult(); }
+    public async DbResult QueryAsync(string sql) { return new DbResult(); }
+    public async DbResult QueryAsync(string sql, DbParams p) { return new DbResult(); }
+    public string ExecuteScalar(string sql) { return ""; }
+    public string ExecuteScalar(string sql, DbParams p) { return ""; }
+    public async string ExecuteScalarAsync(string sql) { return ""; }
+    public async string ExecuteScalarAsync(string sql, DbParams p) { return ""; }
+}
+
+class Program {
+    static void Measure(string shape, CountingExecutor db, Insert insert, int width, int count) {
+        db.calls = 0;
+        db.rows = 0;
+        db.width = width;
+        long bytes = GC.GetAllocatedBytesForCurrentThread();
+        long start = Stopwatch.GetMicroseconds();
+        int affected = insert.ExecuteAffrows();
+        long us = Stopwatch.GetMicroseconds() - start;
+        bytes = GC.GetAllocatedBytesForCurrentThread() - bytes;
+        if (affected != count || db.rows != count) { throw new Exception("incorrect row count"); }
+        Console.WriteLine($"{shape} {db.calls} {us} {bytes}");
+    }
+
+    static void Main() {
+        int count = 5003;
+        CountingExecutor db = new CountingExecutor();
+        Meta meta = Meta.For<BatchItem>();
+        EntityRows<BatchItem> rows = new EntityRows<BatchItem>();
+        Insert entity = Insert.Create(db, meta);
+        Insert dict = Insert.Create(db, meta);
+        Insert filtered = Insert.Create(db, meta);
+        Insert merge = Insert.Create(db, meta);
+        for (int i = 0; i < count; i++) {
+            BatchItem item = new BatchItem();
+            item.seq = i; item.score = i + 1; item.label = "sample"; item.price = 1.5;
+            rows.Add(item);
+            DbValues v = new DbValues();
+            if (i % 2 == 0) { v.Set("seq", i).Set("score", i + 1); }
+            else { v.Set("score", i + 1).Set("seq", i); }
+            v.Set("label", item.label).Set("price", item.price);
+            dict.AddDict(v);
+            filtered.AddDict(v);
+        }
+        filtered.Only("seq");
+        entity.SetRows(rows);
+        merge.SetRows(rows);
+        merge.OC("seq");
+        for (int round = 0; round < 8; round++) {
+            db.provider = DbProvider.SQLite;
+            Measure("entity", db, entity, 4, count);
+            Measure("dict", db, dict, 4, count);
+            Measure("filtered", db, filtered, 1, count);
+            db.provider = DbProvider.SqlServer;
+            Measure("merge", db, merge, 4, count);
+        }
+    }
+}

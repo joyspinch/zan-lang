@@ -1,0 +1,88 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
+using Zan.Gui.DataTable;
+using Zan.Gui.DataTable.Office;
+using Zan.Office.Core;
+using Zan.Xlsx;
+
+// 分组键以外的每个文本都不同，按需产生，源本身不缓存单元格。
+class ReportSource : DataSource {
+    public int count;
+    public override int RowCount() { return this.count; }
+    public override string CellText(int row, int col) {
+        if (col == 0) { return "G" + (row / 1000).ToString(); }
+        return " 订单&<商品> " + (row * 16 + col).ToString() + " ";
+    }
+}
+
+class Program {
+    // 独立进程回读 direct 的产物，逐格核对分组和明细，不构造表格视图或 Workbook。
+    static int Read(string path, int count) {
+        ReportSource source = new ReportSource();
+        int rows = 0;
+        int groups = 0;
+        int next = -1;
+        Console.WriteLine("ready=" + count.ToString());
+        Thread.Sleep(300);
+        Stopwatch watch = Stopwatch.StartNew();
+        bool complete = XlsxRowReader.ReadFile(path, 0, (XlsxReadRow row) => {
+            if (row.index == 0) { return row.cells.Count == 16 && row.cells[0].text == "C0"; }
+            if (row.outlineLevel == 0) { groups++; next = -1; return row.cells.Count > 0; }
+            if (row.outlineLevel != 1 || row.cells.Count != 16) { return false; }
+            if (next == -1) {
+                int group = 0;
+                if (!int.TryParse(row.cells[0].text.Substring(1), out group)) { return false; }
+                next = group * 1000;
+            }
+            for (int c = 0; c < 16; c++) {
+                if (row.cells[c].text != source.CellText(next, c)) { return false; }
+            }
+            rows++;
+            next++;
+            return true;
+        });
+        watch.Stop();
+        Console.WriteLine("mode=read rows=" + rows.ToString() + " groups=" + groups.ToString()
+            + " ms=" + watch.ElapsedMilliseconds().ToString());
+        return complete && rows == count && groups == (count + 999) / 1000 ? 0 : 4;
+    }
+
+    static int Main() {
+        if (Environment.ArgCount() != 3) { return 1; }
+        string mode = Environment.ArgAt(0);
+        int count = 0;
+        string path = Environment.ArgAt(2);
+        if (!int.TryParse(Environment.ArgAt(1), out count) || count < 1 || count > 1000000) { return 2; }
+        if (mode == "read") { return Read(path, count); }
+        if ((mode != "direct" && mode != "model" && mode != "version") || File.Exists(path)) { return 2; }
+        ReportSource source = new ReportSource();
+        source.count = count;
+        List<DataColumn> cols = new List<DataColumn>();
+        for (int c = 0; c < 16; c = c + 1) { cols.Add(new DataColumn("C" + c.ToString(), 112)); }
+        DataTableState st = new DataTableState();
+        DataTable.EnsureInit(st, cols, source);
+        DataTable.GroupBy(st, 0);
+        DataTable.Recompute(st, cols, source);
+        // 给外部工作集采样工具留出读取已完成分组的基线窗口。
+        Console.WriteLine("ready=" + count.ToString());
+        Thread.Sleep(300);
+        string error = "";
+        bool saved = false;
+        Stopwatch watch = Stopwatch.StartNew();
+        if (mode == "model") {
+            Workbook book = TableReport.Create(st, cols, source);
+            saved = TableReport.SaveXlsx(book, path, null, out error);
+        } else {
+            OfficeFileVersion version = mode == "version" ? new OfficeFileVersion() : null;
+            saved = TableReport.SaveXlsx(st, cols, source, path, version, out error);
+        }
+        watch.Stop();
+        if (!saved) { Console.WriteLine(error); return 3; }
+        Console.WriteLine("mode=" + mode + " cells=" + (count * 16).ToString() + " bytes=" + File.GetSize64(path).ToString()
+            + " ms=" + watch.ElapsedMilliseconds().ToString());
+        return 0;
+    }
+}

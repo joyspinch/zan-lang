@@ -1,0 +1,168 @@
+using System;
+using System.Threading;
+using System.Collections.Generic;
+
+namespace Zan.Gui.DataTable;
+
+// 本地后台视图。只复制列语义与查询条件，输入由数据源另行提供独占读者。
+// 创建、挂起、发布在界面线程执行，Execute 独占工作状态，不接触宿主或选择模型。
+public class BackgroundOrderPlan {
+    private BackgroundTablePlan table;
+    private QueryRequestToken token;
+    private AtomicInt progress = new AtomicInt(0);
+    private bool ready;
+    private int cursorRow = -1;
+    private int cursorSlot = -1;
+
+    public static bool Supported(DataTableState st, List<DataColumn> cols) {
+        if (st.treeAdapter != null || st.detail != null || st.pivotView || st.transposeView
+            || st.customSummaryProvider != null || st.aggMode.Contains(7)) { return false; }
+        foreach (DataColumn c in cols) {
+            if (c.formula.Length > 0 || c.customSummary != null) { return false; }
+        }
+        return true;
+    }
+
+    public BackgroundOrderPlan(DataTableState st, List<DataColumn> cols) {
+        if (DataTable.HasRange(st)) { this.cursorRow = st.hitRow; }
+        this.table = new BackgroundTablePlan(st, cols, "local", st.queryRevision);
+        this.token = new QueryRequestToken(st.queryRevision, 0, "", 0, cols.Count, 0);
+        DataTableState work = this.table.work;
+        work.showSummary = st.showSummary;
+        for (int i = 0; i < cols.Count; i++) {
+            DataColumn src = cols[i];
+            DataColumn c = this.table.columns[i];
+            c.title = src.title; c.dateFmt = src.dateFmt; c.cfMode = src.cfMode;
+            c.fmt = src.fmt; c.grouped = src.grouped; c.prefix = src.prefix; c.suffix = src.suffix;
+            c.deriveOp = src.deriveOp; c.deriveA = src.deriveA; c.deriveB = src.deriveB;
+            c.summaryFmt = src.summaryFmt;
+            work.aggMode.Add(st.aggMode[i]);
+        }
+        GroupReportOptions report = st.groupReport;
+        if (report != null) {
+            GroupReportOptions copy = new GroupReportOptions();
+            copy.sortColumn = report.sortColumn; copy.descending = report.descending;
+            copy.filterColumn = report.filterColumn; copy.minimum = report.minimum; copy.maximum = report.maximum;
+            work.groupReport = copy;
+        }
+    }
+
+    public List<DataColumn> Columns() { return this.table.columns; }
+    public int Progress() { return (int)this.progress.Load(); }
+    public void Cancel() { this.token.Cancel(); }
+    public bool Cancelled() { return this.token.IsCancelled(); }
+    public void Checkpoint(int percent) {
+        if (this.Cancelled()) { throw new InvalidOperationException("DataTable: cancelled"); }
+        if (percent > 0) { this.progress.Store(percent); }
+    }
+
+    public void Execute(DataSource reader) { this.ExecuteCore(reader, false); }
+
+    // 虚拟源的独立读者不必再实现一套排序，沿用控件的稳定排序与取消检查。
+    internal void ExecuteCore(DataSource reader, bool defaultOrder) {
+        DataTableState work = this.table.work;
+        List<DataColumn> cols = this.table.columns;
+        this.Checkpoint(1);
+        this.table.FilterRows(reader, this.token, this.progress);
+        this.Checkpoint(15);
+        List<int> ends = null;
+        if (work.order.Count > 1) {
+            if (work.groupCols.Count == 1 && work.sortKeys.Count == 0) {
+                ends = DataTable.SortBucketRangesCore(work, cols, reader, this.token);
+            } else if (defaultOrder) {
+                DataTable.SortOrderGroupedCore(work, cols, reader, this.token);
+            } else if (work.groupCols.Count > 0 || work.sortKeys.Count > 0) {
+                List<int> sorted = reader.OrderRows(work.order, cols, work.groupCols, work.sortKeys, out ends);
+                if (sorted == null) { throw new InvalidOperationException("DataTable: missing background sort"); }
+                work.order = sorted;
+            }
+        }
+        this.Checkpoint(90);
+        DataTable.FinishOrder(work, cols, reader, ends, false, this.token);
+        if (this.cursorRow >= 0 && work.dispFlat) { this.cursorSlot = work.order.IndexOf(this.cursorRow); }
+        this.Checkpoint(99);
+        this.ready = true;
+    }
+
+    public static void Suspend(DataTableState st, List<DataColumn> cols) {
+        BackgroundOrderPlan.Suspend(st, cols, false);
+    }
+
+    // 新任务只写 work。源和数据代次未变时保留完整的行序、分组投影、统计与小计，不复制行号。
+    public static void Suspend(DataTableState st, List<DataColumn> cols, bool sameSnapshot) {
+        BackgroundOrderPlan.SuspendCore(st, cols, sameSnapshot, 0);
+    }
+
+    // 原序预览只记录可见行数。增长时保留滚动和选区，撤下或切到最终行序时清理旧坐标。
+    public static void Preview(DataTableState st, List<DataColumn> cols, int rows) {
+        BackgroundOrderPlan.SuspendCore(st, cols, false, rows);
+    }
+
+    private static void SuspendCore(DataTableState st, List<DataColumn> cols, bool sameSnapshot, int rows) {
+        if (rows == 0 || !st.ShowingPreview) { st.EndRowGestures(); }
+        if (rows == 0) { st.EndPreview(); }
+        else { st.scrollRow = Math.Max(0, Math.Min(st.scrollRow, rows - 1)); }
+        st.computeRevision++; st.viewRevision++;
+        st.incomplete = true;
+        st.virtualRows = false;
+        st.previewRows = rows;
+        if (!sameSnapshot || st.publishedGroupCols == null || st.publishedDataRevision != st.dataRevision
+            || st.order.Count == 0 || !BackgroundOrderPlan.Supported(st, cols)) {
+            st.publishedGroupCols = null;
+            st.order.Clear(); st.groups.Clear(); st.dispRows.Clear();
+            st.projection = null; st.dispFlat = true;
+            DataTable.RemoteSummary(st, cols, null);
+        }
+        st.dirty = false; st.dispDirty = false;
+    }
+
+    // 折叠只重投影已发布的组。切换分组列时不能拿新层数解释旧区间。
+    public static void UpdateDisplay(DataTableState st, DataSource src) {
+        if (!st.dispDirty) { return; }
+        if (st.ShowingPreviousView && st.groups.Count > 0 && st.CanProjectGroups()) {
+            DataTable.ProjectGroups(st, src);
+            st.scrollRow = Math.Max(0, Math.Min(st.scrollRow, DataTable.DispCount(st) - 1));
+            st.computeRevision++;
+        }
+        st.dispDirty = false;
+    }
+
+    public void Publish(DataTableState st, DataSource src) {
+        if (!this.ready || this.Cancelled() || this.token.RequestId() != st.queryRevision) {
+            throw new InvalidOperationException("DataTable: stale background view");
+        }
+        DataTableState w = this.table.work;
+        this.ready = false;
+        st.EndRowGestures();
+        st.selAnchor = -1; st.selAnchorCol = -1;
+        st.order = w.order; st.groups = w.groups;
+        st.aggValid = w.aggValid;
+        st.aggSumR = w.aggSumR; st.aggMinR = w.aggMinR; st.aggMaxR = w.aggMaxR;
+        if (w.showSummary) {
+            st.aggValue = w.aggValue; st.aggReal = w.aggReal;
+            st.aggregates = w.aggregates; st.summaryText = w.summaryText;
+        }
+        st.cfMin = w.cfMin; st.cfMax = w.cfMax; st.cfMinR = w.cfMinR; st.cfMaxR = w.cfMaxR;
+        st.cfExtents = w.cfExtents; st.cfRank = w.cfRank;
+        st.cfRankOffsets = w.cfRankOffsets; st.cfOrderPos = w.cfOrderPos;
+        st.incomplete = false;
+        if (st.ShowingPreview && st.hitOrder >= 0 && st.hitOrder < w.order.Count && w.dispFlat
+            && w.order[st.hitOrder] == st.hitRow && st.rangeR0 == st.rangeR1 && !DataTable.HasMulti(st)) {
+            st.previewRows = 0;
+        } else { st.EndPreview(); }
+        st.publishedGroupCols = w.groupCols;
+        st.publishedDataRevision = st.dataRevision;
+        // 常见的无折叠视图可直接移交区间投影。显示选项或折叠状态按宿主的最新值处理。
+        if (st.groupCols.Count > 0 && (st.collapsedKeys.Count > 0 || st.groupReport != null)) {
+            DataTable.ProjectGroups(st, src);
+        } else {
+            st.dispFlat = w.dispFlat;
+            st.projection = w.projection;
+        }
+        st.scrollRow = Math.Max(0, Math.Min(st.scrollRow, DataTable.DispCount(st) - 1));
+        st.ReconcileCursor(this.cursorSlot, false);
+        st.computeRevision++; st.viewRevision++;
+        st.dirty = false; st.dispDirty = false;
+        if (st.findOpen) { DataTable.StartFind(st); }
+    }
+}

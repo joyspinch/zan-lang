@@ -1,0 +1,266 @@
+using System;
+
+namespace System.IO;
+
+// 面向字节的流基类（FileStream / MemoryStream 继承，StreamReader / StreamWriter 读写目标）。
+// 子类覆写 ReadInto / WriteFrom / Seek / Close 及能力与长度查询即可复用全部辅助方法；
+// 字节数据以带显式长度的 string（保留 NUL）或裸地址 nint（零拷贝）传递。
+public class Stream : IDisposable {
+    private byte[] byteScratch;
+
+    // 流可读时为真。
+    public virtual bool CanRead() { return false; }
+
+    // 流可写时为真。
+    public virtual bool CanWrite() { return false; }
+
+    // 流支持 Seek/Position 时为真。
+    public virtual bool CanSeek() { return false; }
+
+    // 流中的总字节数，未知时为 -1。
+    public virtual long Length() { return -1; }
+
+    // 当前字节偏移，未知时为 -1。
+    public virtual long Position() { return -1; }
+
+    // 移动游标（origin: 0=开头, 1=当前, 2=末尾）；不可定位时返回 -1。
+    public virtual long Seek(long offset, int origin) { return -1; }
+
+    // 按指定参考点设置当前流位置。
+    public virtual long Seek(long offset, SeekOrigin origin) { return this.Seek(offset, (int)origin); }
+
+    // 读取最多 count 字节到裸地址 buf，返回读取字节数（0 = 流结束）。
+    public virtual int ReadInto(nint buf, int count) { return 0; }
+
+    // 从裸地址 buf 写入 count 字节，返回写入字节数。
+    public virtual int WriteFrom(nint buf, int count) { return 0; }
+
+    // 将缓冲的写入推送到底层设备。
+    public virtual void Flush() { }
+
+    // 释放流（可安全重复调用）。
+    public virtual void Close() { }
+
+    // 释放托管/非托管流资源（实现 IDisposable）。
+    public virtual void Dispose() { this.Close(); }
+
+    // 读取最多 `count` 字节；流结束时返回 ""。
+    public string Read(int count) {
+        if (count <= 0) {
+            return "";
+        }
+        if (count >= 2147483647) {
+            throw new ArgumentException("Stream.Read: count exceeds maximum buffer size");
+        }
+        nint buf = NativeMemory.Alloc(count + 1);
+        if (buf == 0) {
+            throw new IOException("Stream.Read: out of memory");
+        }
+        string s = "";
+        try {
+            int n = this.ReadInto(buf, count);
+            if (n > 0) {
+                s = NativeMemory.GetString(buf, 0, n);
+            }
+        } finally {
+            NativeMemory.Free(buf);
+        }
+        return s;
+    }
+
+    // 读取最多 `count` 字节到字节数组中（从 `offset` 起填充）。
+    // 返回实际读取的字节数；0 表示流已结束。零托管堆分配。
+    public int ReadBytes(byte[] buffer, int offset, int count) {
+        if (buffer == null || count <= 0 || offset < 0 || count > buffer.Length - offset) {
+            return 0;
+        }
+        return this.ReadInto((nint)buffer + (nint)offset, count);
+    }
+
+    // 读取数据填满整段字节数组。返回实际读取的字节数。
+    public int ReadBytes(byte[] buffer) {
+        if (buffer == null) { return 0; }
+        return this.ReadBytes(buffer, 0, buffer.Length);
+    }
+
+    // 从裸地址 `buf` 循环写出 `count` 字节，直到全部写出或发生错误。
+    public int WriteFromAll(nint buf, int count) {
+        if (buf == 0 || count <= 0) {
+            return 0;
+        }
+        int w = 0;
+        while (w < count) {
+            int k = this.WriteFrom(buf + (nint)w, count - w);
+            if (k <= 0) {
+                break;
+            }
+            w = w + k;
+        }
+        return w;
+    }
+
+    // 写入 `data` 的全部字节。返回实际写入的字节数。
+    public int Write(string data) {
+        if (data == null) { return 0; }
+        return this.Write(data, data.Length);
+    }
+
+    // 写入 `data` 的前 `count` 个字节（二进制安全，可含 NUL；零拷贝直传底层地址）。
+    public int Write(string data, int count) {
+        if (data == null || count <= 0) {
+            return 0;
+        }
+        if (count > data.Length) { count = data.Length; }
+        return this.WriteFromAll((nint)data, count);
+    }
+
+    // 写入字节数组的一部分（二进制安全）。
+    public int WriteBytes(byte[] data, int offset, int count) {
+        if (data == null || count <= 0 || offset < 0 || count > data.Length - offset) {
+            return 0;
+        }
+        return this.WriteFromAll((nint)data + (nint)offset, count);
+    }
+
+    // 写入字节数组的全部数据。返回实际写入的字节数。
+    public int WriteBytes(byte[] data) {
+        if (data == null) { return 0; }
+        return this.WriteBytes(data, 0, data.Length);
+    }
+
+    // 读取一个字节，流结束时返回 -1（子类可覆写以避免额外间接调用）。
+    public virtual int ReadByte() {
+        if (this.byteScratch == null) { this.byteScratch = new byte[1]; }
+        if (this.ReadInto((nint)this.byteScratch, 1) == 1) {
+            return this.byteScratch[0] & 255;
+        }
+        return -1;
+    }
+
+    // 写入一个字节（`b` 的低 8 位；子类可覆写以零分配直写）。
+    public virtual void WriteByte(int b) {
+        if (this.byteScratch == null) { this.byteScratch = new byte[1]; }
+        this.byteScratch[0] = (byte)(b & 255);
+        this.WriteFrom((nint)this.byteScratch, 1);
+    }
+
+    // 读取流中剩余的全部内容（二进制安全）。
+    public string ReadToEnd() {
+        ByteBuffer acc = ByteBuffer.Alloc(4096);
+        int chunk = 65536;
+        nint buf = NativeMemory.Alloc(chunk);
+        if (buf == 0) {
+            acc.Free();
+            throw new IOException("Stream.ReadToEnd: out of memory");
+        }
+        string all = "";
+        try {
+            int n = this.ReadInto(buf, chunk);
+            while (n > 0) {
+                acc.WriteBytes(buf, n);
+                n = this.ReadInto(buf, chunk);
+            }
+            all = acc.ToStr();
+        } finally {
+            NativeMemory.Free(buf);
+            acc.Free();
+        }
+        return all;
+    }
+
+    // 把本流中剩余的内容复制到 `dest`。
+    // 返回复制的字节数。
+    public long CopyTo(Stream dest) {
+        if (dest == null) { return 0; }
+        int chunk = 65536;
+        nint buf = NativeMemory.Alloc(chunk);
+        if (buf == 0) {
+            throw new IOException("Stream.CopyTo: out of memory");
+        }
+        long total = 0;
+        try {
+            int n = this.ReadInto(buf, chunk);
+            while (n > 0) {
+                int off = 0;
+                while (off < n) {
+                    int w = dest.WriteFrom(buf + (nint)off, n - off);
+                    if (w <= 0) {
+                        break;
+                    }
+                    off = off + w;
+                    total = total + w;
+                }
+                if (off < n) {
+                    break;
+                }
+                n = this.ReadInto(buf, chunk);
+            }
+        } finally {
+            NativeMemory.Free(buf);
+        }
+        return total;
+    }
+
+    // 定位到绝对偏移（Seek(pos, 0) 的简写）。
+    public long SeekTo(long position) {
+        return this.Seek(position, 0);
+    }
+
+    // 游标到末尾之间的字节数，未知时为 -1。
+    public long Remaining() {
+        long len = this.Length();
+        long pos = this.Position();
+        if (len < 0 || pos < 0) {
+            return -1;
+        }
+        return len - pos;
+    }
+
+    // 异步读取最多 count 字节。
+    public virtual async string ReadAsync(int count) {
+        await Task.Yield();
+        return this.Read(count);
+    }
+
+    // 异步读取最多 count 字节到字节数组中。
+    public virtual async int ReadBytesAsync(byte[] buffer, int offset, int count) {
+        await Task.Yield();
+        return this.ReadBytes(buffer, offset, count);
+    }
+
+    // 异步读取数据填满整段字节数组。
+    public virtual async int ReadBytesAsync(byte[] buffer) {
+        await Task.Yield();
+        return this.ReadBytes(buffer);
+    }
+
+    // 异步写入 data 的全部字节。
+    public virtual async int WriteAsync(string data) {
+        await Task.Yield();
+        return this.Write(data);
+    }
+
+    // 异步写入字节数组的一部分。
+    public virtual async int WriteBytesAsync(byte[] data, int offset, int count) {
+        await Task.Yield();
+        return this.WriteBytes(data, offset, count);
+    }
+
+    // 异步读取流中剩余的全部内容。
+    public virtual async string ReadToEndAsync() {
+        await Task.Yield();
+        return this.ReadToEnd();
+    }
+
+    // 异步把本流中剩余的内容复制到 dest。
+    public virtual async long CopyToAsync(Stream dest) {
+        await Task.Yield();
+        return this.CopyTo(dest);
+    }
+
+    // 异步刷新缓冲区。
+    public virtual async void FlushAsync() {
+        await Task.Yield();
+        this.Flush();
+    }
+}

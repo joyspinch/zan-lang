@@ -1,0 +1,528 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Zan.IO.Compression;
+using Zan.Pdf;
+
+namespace Zan.Office.Pdf;
+
+// 嵌入的 TrueType Type0/CIDFontType2 对象号记录。
+class PdfTtfEmitRecord {
+    public PdfTtfUsage usage;
+    public int type0Obj;
+    public int cidObj;
+    public int descObj;
+    public int ffObj;
+    public int toUniObj;
+    public int rawTtfLen;
+    public byte[] ffBytes;
+    public string ffFilter;
+    public byte[] toUniBytes;
+    public string toUniFilter;
+
+    public PdfTtfEmitRecord(PdfTtfUsage usage, int baseObj,
+        int rawTtfLen, byte[] ffBytes, string ffFilter,
+        byte[] toUniBytes, string toUniFilter) {
+        this.usage = usage;
+        this.type0Obj = baseObj;
+        this.cidObj = baseObj + 1;
+        this.descObj = baseObj + 2;
+        this.ffObj = baseObj + 3;
+        this.toUniObj = baseObj + 4;
+        this.rawTtfLen = rawTtfLen;
+        this.ffBytes = ffBytes;
+        this.ffFilter = ffFilter;
+        this.toUniBytes = toUniBytes;
+        this.toUniFilter = toUniFilter;
+    }
+}
+
+// 每次导出重新分配对象号。画布可在导出后继续添加页面和资源。
+class PdfCanvasWriter {
+    private List<PdfCanvasPage> pages;
+    private List<PdfImageObj> images;
+    private List<PdfGStateObj> gStates;
+    private List<PdfTtfEmitRecord> ttfRecords = new List<PdfTtfEmitRecord>();
+    private List<PdfTtfUsage> fallbackUsages = new List<PdfTtfUsage>();
+    private List<PdfOutlineItem> validOutlines = new List<PdfOutlineItem>();
+    private int firstStateObj;
+    private int[] imgObjNums;
+    private int firstPageObj;
+    private int firstAnnotObj;
+    private int outlineRootObj;
+    private int[] offsets;
+    private MemoryStream ms;
+
+    public PdfCanvasWriter(List<PdfCanvasPage> pages, List<PdfImageObj> images, List<PdfGStateObj> states) {
+        this.pages = pages;
+        this.images = images;
+        this.gStates = states;
+    }
+
+    public byte[] Encode(string title, string creator, List<PdfTtfUsage> fonts, List<PdfOutlineItem> outlines) {
+        this.PrepareFonts(fonts);
+        this.AssignObjects(outlines);
+        this.ms = new MemoryStream(65536);
+        try {
+            this.WriteHeader(title, creator);
+            this.WriteStandardFonts();
+            for (int i = 0; i < this.ttfRecords.Count; i++) {
+                this.WriteFont(this.ttfRecords[i]);
+            }
+            this.WriteGraphics();
+            this.WritePages();
+            if (this.outlineRootObj > 0) { this.WriteOutlines(); }
+            this.WriteCrossReference();
+            return this.ms.ToArray();
+        } finally {
+            this.ms.Close();
+        }
+    }
+
+    private void PrepareFonts(List<PdfTtfUsage> fonts) {
+        // 1..3 为目录、页面树、元信息，4..11 为标准字体和 CJK 回退字体。
+        int nextObj = 12;
+        for (int s = 0; s < fonts.Count; s = s + 1) {
+            PdfTtfUsage u = fonts[s];
+            if (u == null || !u.HasUsedGlyphs()) { continue; }
+            byte[] subTtf = u.BuildSubsetFontBytes();
+            if (subTtf == null || subTtf.Length == 0) {
+                // 子集构建失败时不得将 GID 流 /FTn 直接别名到 /UniGB-UTF16-H（9 0 R），
+                // 而是记录该 usage，稍后通过 gidToCp 把页面流中的 /FTn <GID> 重编码为 /F6 <UTF16BE>。
+                this.fallbackUsages.Add(u);
+                continue;
+            }
+            int rawLen = subTtf.Length;
+            byte[] ffComp = Deflate.ZlibCompress(subTtf, 6);
+            string ffFilter = "/FlateDecode";
+            if (ffComp == null || ffComp.Length == 0) {
+                ffComp = subTtf;
+                ffFilter = "";
+            }
+            byte[] toUniRaw = u.BuildToUnicodeBytes();
+            byte[] toUniComp = Deflate.ZlibCompress(toUniRaw, 6);
+            string toUniFilter = "/FlateDecode";
+            if (toUniComp == null || toUniComp.Length == 0 || toUniComp.Length >= toUniRaw.Length) {
+                toUniComp = toUniRaw;
+                toUniFilter = "";
+            }
+            this.ttfRecords.Add(new PdfTtfEmitRecord(u, nextObj, rawLen, ffComp, ffFilter, toUniComp, toUniFilter));
+            nextObj = nextObj + 5;
+        }
+        this.firstStateObj = nextObj;
+    }
+
+    private void AssignObjects(List<PdfOutlineItem> outlines) {
+        int nextObj = this.firstStateObj + this.gStates.Count;
+        this.imgObjNums = new int[this.images.Count];
+        for (int i = 0; i < this.images.Count; i++) {
+            this.imgObjNums[i] = nextObj;
+            nextObj += PdfCanvasWriter.HasMask(this.images[i]) ? 2 : 1;
+        }
+        this.firstPageObj = nextObj;
+        this.firstAnnotObj = nextObj + this.pages.Count * 2;
+        nextObj = this.firstAnnotObj;
+        for (int i = 0; i < this.pages.Count; i++) {
+            nextObj += this.pages[i].links.Count;
+        }
+        for (int i = 0; i < outlines.Count; i++) {
+            PdfOutlineItem item = outlines[i];
+            if (item != null && item.title != "" && item.pageIndex >= 0 && item.pageIndex < this.pages.Count) {
+                this.validOutlines.Add(item);
+            }
+        }
+        if (this.validOutlines.Count > 0) {
+            this.outlineRootObj = nextObj;
+            nextObj += 1 + this.validOutlines.Count;
+        }
+        this.offsets = new int[nextObj - 1];
+    }
+
+    private static bool HasMask(PdfImageObj image) {
+        return image.smaskBytes != null && image.smaskBytes.Length > 0;
+    }
+
+    private void BeginObject(int id) {
+        this.offsets[id - 1] = (int)this.ms.Length();
+        this.ms.Write(id.ToString());
+        this.ms.Write(" 0 obj\n");
+    }
+
+    private void WriteHeader(string title, string creator) {
+        this.ms.Write("%PDF-1.4\n");
+        this.ms.WriteByte(37); this.ms.WriteByte(226); this.ms.WriteByte(227); this.ms.WriteByte(207); this.ms.WriteByte(211);
+        this.ms.Write("\n");
+
+        // 1: Catalog
+        this.BeginObject(1);
+        this.ms.Write("<< /Type /Catalog /Pages 2 0 R");
+        if (this.outlineRootObj > 0) {
+            this.ms.Write(" /Outlines ");
+            this.ms.Write(this.outlineRootObj.ToString());
+            this.ms.Write(" 0 R /PageMode /UseOutlines");
+        }
+        this.ms.Write(" >>\nendobj\n");
+
+        // 2: Pages
+        this.BeginObject(2);
+        StringBuilder kids = new StringBuilder();
+        for (int i = 0; i < this.pages.Count; i = i + 1) {
+            if (i > 0) { kids.Append(" "); }
+            kids.Append((this.firstPageObj + i * 2).ToString());
+            kids.Append(" 0 R");
+        }
+        this.ms.Write("<< /Type /Pages /Kids [");
+        this.ms.Write(kids.ToString());
+        this.ms.Write("] /Count ");
+        this.ms.Write(this.pages.Count.ToString());
+        // PDF 1.4 的页面可继承 /Pages 的资源。所有页面原本使用相同的字典。
+        this.ms.Write(" /Resources ");
+        this.ms.Write(this.ResourceDictionary());
+        this.ms.Write(" >>\nendobj\n");
+
+        // 3: Info
+        this.BeginObject(3);
+        this.ms.Write("<< /Producer (Zan.Office.Pdf)");
+        if (creator != null && creator != "") {
+            this.ms.Write(" /Creator (");
+            this.ms.Write(PdfTextEncoding.EscapePdfLiteral(creator));
+            this.ms.Write(")");
+        }
+        if (title != null && title != "") {
+            this.ms.Write(" /Title <FEFF");
+            this.ms.Write(PdfTextEncoding.EncodeUtf16BeHex(title));
+            this.ms.Write(">");
+        }
+        this.ms.Write(" >>\nendobj\n");
+    }
+
+    private void WriteStandardFonts() {
+        // 4..8: Standard 14 Latin fonts
+        string[] latinFonts = new string[] {
+            "Helvetica", "Helvetica-Bold", "Helvetica-Oblique",
+            "Helvetica-BoldOblique", "Courier"
+        };
+        for (int i = 0; i < 5; i = i + 1) {
+            int objNum = 4 + i;
+            this.BeginObject(objNum);
+            this.ms.Write("<< /Type /Font /Subtype /Type1 /BaseFont /");
+            this.ms.Write(latinFonts[i]);
+            this.ms.Write(" /Encoding /WinAnsiEncoding >>\nendobj\n");
+        }
+
+        // 9..11: CJK Type0 Font (STSong-Light + UniGB-UTF16-H + CIDFontType0 + FontDescriptor，兼容 UTF-16BE 代理对)
+        this.BeginObject(9);
+        this.ms.Write("<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UTF16-H /DescendantFonts [10 0 R] >>\nendobj\n");
+        this.BeginObject(10);
+        this.ms.Write("<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> /FontDescriptor 11 0 R /DW 1000 >>\nendobj\n");
+        this.BeginObject(11);
+        this.ms.Write("<< /Type /FontDescriptor /FontName /STSong-Light /Flags 6 /FontBBox [-250 -250 1000 1000] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 700 /StemV 80 >>\nendobj\n");
+    }
+
+    private void WriteFont(PdfTtfEmitRecord rec) {
+        PdfTtfUsage u = rec.usage;
+        PdfTtfFontData f = u.font;
+
+        // Type0
+        this.BeginObject(rec.type0Obj);
+        this.ms.Write("<< /Type /Font /Subtype /Type0 /BaseFont /");
+        this.ms.Write(u.subsetName);
+        this.ms.Write(" /Encoding /Identity-H /DescendantFonts [");
+        this.ms.Write(rec.cidObj.ToString());
+        this.ms.Write(" 0 R] /ToUnicode ");
+        this.ms.Write(rec.toUniObj.ToString());
+        this.ms.Write(" 0 R >>\nendobj\n");
+
+        // CIDFontType2
+        this.BeginObject(rec.cidObj);
+        this.ms.Write("<< /Type /Font /Subtype /CIDFontType2 /BaseFont /");
+        this.ms.Write(u.subsetName);
+        this.ms.Write(" /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor ");
+        this.ms.Write(rec.descObj.ToString());
+        this.ms.Write(" 0 R /CIDToGIDMap /Identity /DW 1000 /W [");
+        this.ms.Write(u.BuildWidthsContent());
+        this.ms.Write("] >>\nendobj\n");
+
+        // FontDescriptor
+        int flags = 32; // Nonsymbolic
+        if (f.isItalic) { flags = flags | 64; }
+        int italicAngle = f.isItalic ? -12 : 0;
+        int stemV = f.isBold ? 140 : 80;
+        this.BeginObject(rec.descObj);
+        this.ms.Write("<< /Type /FontDescriptor /FontName /");
+        this.ms.Write(u.subsetName);
+        this.ms.Write(" /Flags ");
+        this.ms.Write(flags.ToString());
+        this.ms.Write(" /FontBBox [");
+        this.ms.Write(f.Scale1000(f.xMin).ToString());
+        this.ms.Write(" ");
+        this.ms.Write(f.Scale1000(f.yMin).ToString());
+        this.ms.Write(" ");
+        this.ms.Write(f.Scale1000(f.xMax).ToString());
+        this.ms.Write(" ");
+        this.ms.Write(f.Scale1000(f.yMax).ToString());
+        this.ms.Write("] /ItalicAngle ");
+        this.ms.Write(italicAngle.ToString());
+        this.ms.Write(" /Ascent ");
+        this.ms.Write(f.Scale1000(f.ascender).ToString());
+        this.ms.Write(" /Descent ");
+        this.ms.Write(f.Scale1000(f.descender).ToString());
+        this.ms.Write(" /CapHeight ");
+        this.ms.Write(f.Scale1000(f.capHeight).ToString());
+        this.ms.Write(" /StemV ");
+        this.ms.Write(stemV.ToString());
+        this.ms.Write(" /FontFile2 ");
+        this.ms.Write(rec.ffObj.ToString());
+        this.ms.Write(" 0 R >>\nendobj\n");
+
+        this.BeginObject(rec.ffObj);
+        this.ms.Write("<< ");
+        this.WriteBinaryStream(rec.ffBytes, rec.ffFilter, rec.rawTtfLen);
+        this.BeginObject(rec.toUniObj);
+        this.ms.Write("<< ");
+        this.WriteBinaryStream(rec.toUniBytes, rec.toUniFilter, 0);
+    }
+
+    private void WriteBinaryStream(byte[] bytes, string filter, int originalLength) {
+        this.ms.Write("/Length ");
+        this.ms.Write(bytes.Length.ToString());
+        if (originalLength > 0) {
+            this.ms.Write(" /Length1 ");
+            this.ms.Write(originalLength.ToString());
+        }
+        if (filter != null && filter != "") {
+            this.ms.Write(" /Filter ");
+            this.ms.Write(filter);
+        }
+        this.ms.Write(" >>\nstream\n");
+        if (bytes.Length > 0) { this.ms.WriteFrom((nint)bytes, bytes.Length); }
+        this.ms.Write("\nendstream\nendobj\n");
+    }
+
+    private void WriteGraphics() {
+        // ExtGState Objects (/ca /CA)
+        for (int gi = 0; gi < this.gStates.Count; gi = gi + 1) {
+            PdfGStateObj g = this.gStates[gi];
+            int gObj = this.firstStateObj + gi;
+            this.BeginObject(gObj);
+            this.ms.Write("<< /Type /ExtGState /ca ");
+            this.ms.Write(PdfBuffer.Format(g.fillAlpha));
+            this.ms.Write(" /CA ");
+            this.ms.Write(PdfBuffer.Format(g.strokeAlpha));
+            this.ms.Write(" >>\nendobj\n");
+        }
+
+        for (int i = 0; i < this.images.Count; i++) {
+            PdfImageObj image = this.images[i];
+            int id = this.imgObjNums[i];
+            this.WriteImage(id, image, false);
+            if (PdfCanvasWriter.HasMask(image)) { this.WriteImage(id + 1, image, true); }
+        }
+    }
+
+    private void WriteImage(int id, PdfImageObj image, bool mask) {
+        this.BeginObject(id);
+        this.ms.Write("<< /Type /XObject /Subtype /Image /Width ");
+        this.ms.Write(image.width.ToString());
+        this.ms.Write(" /Height ");
+        this.ms.Write(image.height.ToString());
+        this.ms.Write(" /ColorSpace ");
+        this.ms.Write(mask ? "/DeviceGray" : image.colorSpace);
+        if (!mask && image.colorSpace == "/DeviceCMYK") { this.ms.Write(" /Decode [1 0 1 0 1 0 1 0]"); }
+        this.ms.Write(" /BitsPerComponent ");
+        this.ms.Write(mask ? "8" : image.bitsPerComponent.ToString());
+        if (!mask && PdfCanvasWriter.HasMask(image)) {
+            this.ms.Write(" /SMask ");
+            this.ms.Write((id + 1).ToString());
+            this.ms.Write(" 0 R");
+        }
+        this.ms.Write(" ");
+        this.WriteBinaryStream(mask ? image.smaskBytes : image.streamBytes,
+            mask ? image.smaskFilter : image.filter, 0);
+    }
+
+    private string ResourceDictionary() {
+        StringBuilder resSb = new StringBuilder();
+        resSb.Append("<< /Font << /F1 4 0 R /F2 5 0 R /F3 6 0 R /F4 7 0 R /F5 8 0 R /F6 9 0 R");
+        for (int ti = 0; ti < this.ttfRecords.Count; ti = ti + 1) {
+            PdfTtfEmitRecord rec = this.ttfRecords[ti];
+            resSb.Append(" ");
+            resSb.Append(rec.usage.pdfTag);
+            resSb.Append(" ");
+            resSb.Append(rec.type0Obj.ToString());
+            resSb.Append(" 0 R");
+        }
+        resSb.Append(" >>");
+        if (this.gStates.Count > 0) {
+            resSb.Append(" /ExtGState <<");
+            for (int gi = 0; gi < this.gStates.Count; gi = gi + 1) {
+                resSb.Append(" /");
+                resSb.Append(this.gStates[gi].name);
+                resSb.Append(" ");
+                resSb.Append((this.firstStateObj + gi).ToString());
+                resSb.Append(" 0 R");
+            }
+            resSb.Append(" >>");
+        }
+        if (this.images.Count > 0) {
+            resSb.Append(" /XObject <<");
+            for (int i = 0; i < this.images.Count; i = i + 1) {
+                resSb.Append(" /");
+                resSb.Append(this.images[i].name);
+                resSb.Append(" ");
+                resSb.Append(this.imgObjNums[i].ToString());
+                resSb.Append(" 0 R");
+            }
+            resSb.Append(" >>");
+        }
+        resSb.Append(" >>");
+        return resSb.ToString();
+    }
+
+    private void WritePages() {
+        int curAnnotObj = this.firstAnnotObj;
+        for (int i = 0; i < this.pages.Count; i = i + 1) {
+            PdfCanvasPage pg = this.pages[i];
+            int pageObj = this.firstPageObj + i * 2;
+            int contentObj = pageObj + 1;
+            string stream = pg.ops.ToString();
+            if (this.fallbackUsages.Count > 0) {
+                stream = PdfCanvas.RewriteFallbackTtfStreams(stream, this.fallbackUsages);
+            }
+
+            this.BeginObject(pageObj);
+            this.ms.Write("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ");
+            this.ms.Write(PdfBuffer.Format(pg.width));
+            this.ms.Write(" ");
+            this.ms.Write(PdfBuffer.Format(pg.height));
+            this.ms.Write("]");
+            if (pg.links.Count > 0) {
+                this.ms.Write(" /Annots [");
+                for (int li = 0; li < pg.links.Count; li = li + 1) {
+                    if (li > 0) { this.ms.Write(" "); }
+                    this.ms.Write((curAnnotObj + li).ToString());
+                    this.ms.Write(" 0 R");
+                }
+                this.ms.Write("]");
+            }
+            this.ms.Write(" /Contents ");
+            this.ms.Write(contentObj.ToString());
+            this.ms.Write(" 0 R >>\nendobj\n");
+
+            this.BeginObject(contentObj);
+            this.ms.Write("<< /Length ");
+            this.ms.Write(stream.Length.ToString());
+            this.ms.Write(" >>\nstream\n");
+            this.ms.Write(stream);
+            this.ms.Write("endstream\nendobj\n");
+
+            for (int li = 0; li < pg.links.Count; li = li + 1) {
+                PdfLinkAnnot la = pg.links[li];
+                int aObj = curAnnotObj;
+                curAnnotObj = curAnnotObj + 1;
+                double x1 = la.x;
+                double y1 = pg.FlipY(la.y + la.h);
+                double x2 = la.x + la.w;
+                double y2 = pg.FlipY(la.y);
+                this.BeginObject(aObj);
+                this.ms.Write("<< /Type /Annot /Subtype /Link /Rect [");
+                this.ms.Write(PdfBuffer.Format(x1));
+                this.ms.Write(" ");
+                this.ms.Write(PdfBuffer.Format(y1));
+                this.ms.Write(" ");
+                this.ms.Write(PdfBuffer.Format(x2));
+                this.ms.Write(" ");
+                this.ms.Write(PdfBuffer.Format(y2));
+                this.ms.Write("] /Border [0 0 0] /A << /S /URI /URI (");
+                this.ms.Write(PdfTextEncoding.EncodePdfUri(la.uri));
+                this.ms.Write(") >> >>\nendobj\n");
+            }
+        }
+    }
+
+    private void WriteOutlines() {
+        // 索引 0 是根，其余按先序排列，第 k 项的对象号为 root + k。
+        int n = this.validOutlines.Count;
+        int[] parent = new int[n + 1];
+        int[] prev = new int[n + 1];
+        int[] next = new int[n + 1];
+        int[] last = new int[n + 1];
+        int[] descendants = new int[n + 1];
+        for (int k = 1; k <= n; k++) {
+            int p = k - 1;
+            int level = this.validOutlines[k - 1].level;
+            while (p > 0 && this.validOutlines[p - 1].level >= level) { p = parent[p]; }
+            parent[k] = p;
+            prev[k] = last[p];
+            if (last[p] > 0) { next[last[p]] = k; }
+            last[p] = k;
+        }
+        // 展开项的 /Count 包含所有可见后代。逆序汇总，每个节点只累加一次。
+        for (int k = n; k >= 1; k--) {
+            descendants[parent[k]] += descendants[k] + 1;
+        }
+        int root = this.outlineRootObj;
+        this.BeginObject(root);
+        this.ms.Write("<< /Type /Outlines");
+        this.WriteChildren(root + 1, root + last[0], n);
+        this.ms.Write(" >>\nendobj\n");
+        for (int k = 1; k <= n; k++) {
+            PdfOutlineItem item = this.validOutlines[k - 1];
+            this.BeginObject(root + k);
+            this.ms.Write("<< /Title <FEFF");
+            this.ms.Write(PdfTextEncoding.EncodeUtf16BeHex(item.title));
+            this.ms.Write("> /Parent ");
+            this.ms.Write((root + parent[k]).ToString());
+            this.ms.Write(" 0 R");
+            if (prev[k] > 0) {
+                this.ms.Write(" /Prev ");
+                this.ms.Write((root + prev[k]).ToString());
+                this.ms.Write(" 0 R");
+            }
+            if (next[k] > 0) {
+                this.ms.Write(" /Next ");
+                this.ms.Write((root + next[k]).ToString());
+                this.ms.Write(" 0 R");
+            }
+            if (last[k] > 0) { this.WriteChildren(root + k + 1, root + last[k], descendants[k]); }
+            this.ms.Write(" /Dest [");
+            this.ms.Write((this.firstPageObj + item.pageIndex * 2).ToString());
+            this.ms.Write(" 0 R /XYZ 0 ");
+            this.ms.Write(PdfBuffer.Format(this.pages[item.pageIndex].FlipY(item.topY)));
+            this.ms.Write(" null] >>\nendobj\n");
+        }
+    }
+
+    private void WriteChildren(int first, int last, int count) {
+        this.ms.Write(" /First ");
+        this.ms.Write(first.ToString());
+        this.ms.Write(" 0 R /Last ");
+        this.ms.Write(last.ToString());
+        this.ms.Write(" 0 R /Count ");
+        this.ms.Write(count.ToString());
+    }
+
+    private void WriteCrossReference() {
+        int totalObjs = this.offsets.Length;
+        int xrefOffset = (int)this.ms.Length();
+        this.ms.Write("xref\n0 ");
+        this.ms.Write((totalObjs + 1).ToString());
+        this.ms.Write("\n0000000000 65535 f \n");
+        // 固定宽度的 20 字节记录，复用缓冲区，避免逐位拼接字符串。
+        byte[] row = Encoding.UTF8.GetBytes("0000000000 00000 n \n");
+        for (int i = 0; i < totalObjs; i++) {
+            int offset = this.offsets[i];
+            for (int j = 9; j >= 0; j--) {
+                row[j] = (byte)(48 + offset % 10);
+                offset = offset / 10;
+            }
+            this.ms.WriteFrom((nint)row, row.Length);
+        }
+        this.ms.Write("trailer\n<< /Size ");
+        this.ms.Write((totalObjs + 1).ToString());
+        this.ms.Write(" /Root 1 0 R /Info 3 0 R >>\nstartxref\n");
+        this.ms.Write(xrefOffset.ToString());
+        this.ms.Write("\n%%EOF\n");
+    }
+}

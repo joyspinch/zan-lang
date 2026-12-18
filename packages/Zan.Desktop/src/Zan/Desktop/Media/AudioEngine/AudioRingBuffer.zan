@@ -1,0 +1,371 @@
+using System;
+
+namespace Zan.Desktop.Media.AudioEngine;
+
+// Lock-free Single-Producer Single-Consumer (SPSC) float32 ring buffer for real-time audio.
+// Uses power-of-two capacity, monotonic 64-bit indices separated by cache-line padding,
+// and Acquire/Release atomic ordering with zero locks and zero allocations in the hot path.
+public class AudioRingBuffer {
+    public const int MinCapacitySamples = 64;
+    public const int MaxCapacitySamples = 268435456; // 1 << 28 floats (1 GiB)
+
+    float[] buffer;
+    int capacity;
+    long mask;
+    int channels;
+
+    // Producer-owned monotonic sample counter.
+    long writeIndex;
+
+    // 64-byte cache-line padding to prevent false sharing between producer and consumer cores.
+    long pad0;
+    long pad1;
+    long pad2;
+    long pad3;
+    long pad4;
+    long pad5;
+    long pad6;
+    long pad7;
+
+    // Consumer-owned monotonic sample counter.
+    long readIndex;
+
+    public int Capacity {
+        get { return this.capacity; }
+    }
+
+    public int Channels {
+        get { return this.channels; }
+    }
+
+    public int CapacityFrames {
+        get { return this.capacity / this.channels; }
+    }
+
+    public int AvailableToRead {
+        get {
+            long w = Atomic.Load(ref this.writeIndex, MemoryOrder.Acquire);
+            long r = Atomic.Load(ref this.readIndex, MemoryOrder.Acquire);
+            long diff = w - r;
+            if (diff <= 0L) { return 0; }
+            if (diff > (long)this.capacity) { return this.capacity; }
+            return (int)diff;
+        }
+    }
+
+    public int AvailableToWrite {
+        get {
+            long w = Atomic.Load(ref this.writeIndex, MemoryOrder.Acquire);
+            long r = Atomic.Load(ref this.readIndex, MemoryOrder.Acquire);
+            long used = w - r;
+            if (used < 0L) { used = 0L; }
+            long free = (long)this.capacity - used;
+            if (free <= 0L) { return 0; }
+            return (int)free;
+        }
+    }
+
+    public int AvailableFramesToRead {
+        get { return this.AvailableToRead / this.channels; }
+    }
+
+    public int AvailableFramesToWrite {
+        get { return this.AvailableToWrite / this.channels; }
+    }
+
+    public bool IsEmpty {
+        get { return this.AvailableToRead == 0; }
+    }
+
+    public bool IsFull {
+        get { return this.AvailableToWrite == 0; }
+    }
+
+    public AudioRingBuffer(int minCapacitySamples) {
+        int cap = AudioRingBuffer.NextPowerOfTwo(minCapacitySamples);
+        this.capacity = cap;
+        this.mask = (long)(cap - 1);
+        this.channels = 1;
+        this.buffer = new float[cap];
+        this.writeIndex = 0L;
+        this.readIndex = 0L;
+    }
+
+    public AudioRingBuffer(int minCapacityFrames, int channels) {
+        int ch = channels;
+        if (ch < 1) { ch = 1; }
+        if (ch > AudioClip.MaxChannels) { ch = AudioClip.MaxChannels; }
+        long requestedSamples64 = (long)(minCapacityFrames > 0 ? minCapacityFrames : 64) * (long)ch;
+        int requestedSamples = requestedSamples64 > (long)AudioRingBuffer.MaxCapacitySamples
+            ? AudioRingBuffer.MaxCapacitySamples
+            : (int)requestedSamples64;
+        int cap = AudioRingBuffer.NextPowerOfTwo(requestedSamples);
+        this.capacity = cap;
+        this.mask = (long)(cap - 1);
+        this.channels = ch;
+        this.buffer = new float[cap];
+        this.writeIndex = 0L;
+        this.readIndex = 0L;
+    }
+
+    static int NextPowerOfTwo(int value) {
+        if (value <= AudioRingBuffer.MinCapacitySamples) {
+            return AudioRingBuffer.MinCapacitySamples;
+        }
+        if (value >= AudioRingBuffer.MaxCapacitySamples) {
+            return AudioRingBuffer.MaxCapacitySamples;
+        }
+        int p = AudioRingBuffer.MinCapacitySamples;
+        while (p < value && p < AudioRingBuffer.MaxCapacitySamples) {
+            p = p << 1;
+        }
+        return p;
+    }
+
+    // Producer-side write from managed float[] slice. Returns exact sample count written.
+    public int Write(float[] source, int offset, int count) {
+        if (source == null || count <= 0) {
+            return 0;
+        }
+        if (offset < 0 || offset >= source.Length) {
+            return 0;
+        }
+        int maxCount = source.Length - offset;
+        if (count > maxCount) {
+            count = maxCount;
+        }
+        return this.WriteFromPtr((nint)source + (nint)((long)offset * 4L), count);
+    }
+
+    public int Write(float[] source) {
+        if (source == null || source.Length <= 0) {
+            return 0;
+        }
+        return this.WriteFromPtr((nint)source, source.Length);
+    }
+
+    // Producer-side write of whole interleaved frames. Returns frames written.
+    public int WriteFrames(float[] source, int frameOffset, int frameCount) {
+        if (source == null || frameCount <= 0) {
+            return 0;
+        }
+        int ch = this.channels;
+        int sampleOffset = frameOffset * ch;
+        if (sampleOffset < 0 || sampleOffset >= source.Length) {
+            return 0;
+        }
+        int maxFrames = (source.Length - sampleOffset) / ch;
+        if (frameCount > maxFrames) {
+            frameCount = maxFrames;
+        }
+        int freeFrames = this.AvailableToWrite / ch;
+        if (frameCount > freeFrames) {
+            frameCount = freeFrames;
+        }
+        if (frameCount <= 0) {
+            return 0;
+        }
+        int writtenSamples = this.WriteFromPtr((nint)source + (nint)((long)sampleOffset * 4L), frameCount * ch);
+        return writtenSamples / ch;
+    }
+
+    // Producer-side zero-allocation write directly from a raw float32 pointer.
+    public int WriteFromPtr(nint srcPtr, int count) {
+        if (srcPtr == (nint)0 || count <= 0) {
+            return 0;
+        }
+
+        long w = Atomic.Load(ref this.writeIndex, MemoryOrder.Relaxed);
+        long r = Atomic.Load(ref this.readIndex, MemoryOrder.Acquire);
+        long free = (long)this.capacity - (w - r);
+        if (free <= 0L) {
+            return 0;
+        }
+
+        int toWrite = (long)count < free ? count : (int)free;
+        int writePos = (int)(w & this.mask);
+        int first = this.capacity - writePos;
+        if (first > toWrite) {
+            first = toWrite;
+        }
+
+        nint ringBase = (nint)this.buffer;
+        NativeMemory.Copy(ringBase + (nint)((long)writePos * 4L), srcPtr, first * 4);
+
+        int second = toWrite - first;
+        if (second > 0) {
+            NativeMemory.Copy(ringBase, srcPtr + (nint)((long)first * 4L), second * 4);
+        }
+
+        Atomic.Store(ref this.writeIndex, w + (long)toWrite, MemoryOrder.Release);
+        return toWrite;
+    }
+
+    // Consumer-side read into managed float[] slice. Returns exact sample count read.
+    public int Read(float[] destination, int offset, int count) {
+        if (destination == null || count <= 0) {
+            return 0;
+        }
+        if (offset < 0 || offset >= destination.Length) {
+            return 0;
+        }
+        int maxCount = destination.Length - offset;
+        if (count > maxCount) {
+            count = maxCount;
+        }
+        return this.ReadIntoPtr((nint)destination + (nint)((long)offset * 4L), count);
+    }
+
+    public int Read(float[] destination) {
+        if (destination == null || destination.Length <= 0) {
+            return 0;
+        }
+        return this.ReadIntoPtr((nint)destination, destination.Length);
+    }
+
+    // Consumer-side read of whole interleaved frames. Returns frames read.
+    public int ReadFrames(float[] destination, int frameOffset, int frameCount) {
+        if (destination == null || frameCount <= 0) {
+            return 0;
+        }
+        int ch = this.channels;
+        int sampleOffset = frameOffset * ch;
+        if (sampleOffset < 0 || sampleOffset >= destination.Length) {
+            return 0;
+        }
+        int maxFrames = (destination.Length - sampleOffset) / ch;
+        if (frameCount > maxFrames) {
+            frameCount = maxFrames;
+        }
+        int availFrames = this.AvailableToRead / ch;
+        if (frameCount > availFrames) {
+            frameCount = availFrames;
+        }
+        if (frameCount <= 0) {
+            return 0;
+        }
+        int readSamples = this.ReadIntoPtr((nint)destination + (nint)((long)sampleOffset * 4L), frameCount * ch);
+        return readSamples / ch;
+    }
+
+    // Consumer-side zero-allocation read directly into a raw float32 pointer.
+    public int ReadIntoPtr(nint dstPtr, int count) {
+        if (dstPtr == (nint)0 || count <= 0) {
+            return 0;
+        }
+
+        long r = Atomic.Load(ref this.readIndex, MemoryOrder.Relaxed);
+        long w = Atomic.Load(ref this.writeIndex, MemoryOrder.Acquire);
+        long avail = w - r;
+        if (avail <= 0L) {
+            return 0;
+        }
+
+        int toRead = (long)count < avail ? count : (int)avail;
+        int readPos = (int)(r & this.mask);
+        int first = this.capacity - readPos;
+        if (first > toRead) {
+            first = toRead;
+        }
+
+        nint ringBase = (nint)this.buffer;
+        NativeMemory.Copy(dstPtr, ringBase + (nint)((long)readPos * 4L), first * 4);
+
+        int second = toRead - first;
+        if (second > 0) {
+            NativeMemory.Copy(dstPtr + (nint)((long)first * 4L), ringBase, second * 4);
+        }
+
+        Atomic.Store(ref this.readIndex, r + (long)toRead, MemoryOrder.Release);
+        return toRead;
+    }
+
+    // Consumer-side real-time callback helper: reads up to count samples and zero-fills underrun tail.
+    // Returns number of live samples read (before zero-padding).
+    public int ReadOrZero(float[] destination, int offset, int count) {
+        if (destination == null || count <= 0) {
+            return 0;
+        }
+        if (offset < 0 || offset >= destination.Length) {
+            return 0;
+        }
+        int maxCount = destination.Length - offset;
+        if (count > maxCount) {
+            count = maxCount;
+        }
+        int got = this.ReadIntoPtr((nint)destination + (nint)((long)offset * 4L), count);
+        int rem = count - got;
+        if (rem > 0) {
+            NativeMemory.Fill((nint)destination + (nint)((long)(offset + got) * 4L), 0, rem * 4);
+        }
+        return got;
+    }
+
+    // Consumer-side non-destructive peek without advancing readIndex.
+    public int Peek(float[] destination, int offset, int count) {
+        if (destination == null || count <= 0) {
+            return 0;
+        }
+        if (offset < 0 || offset >= destination.Length) {
+            return 0;
+        }
+        int maxCount = destination.Length - offset;
+        if (count > maxCount) {
+            count = maxCount;
+        }
+
+        long r = Atomic.Load(ref this.readIndex, MemoryOrder.Relaxed);
+        long w = Atomic.Load(ref this.writeIndex, MemoryOrder.Acquire);
+        long avail = w - r;
+        if (avail <= 0L) {
+            return 0;
+        }
+
+        int toPeek = (long)count < avail ? count : (int)avail;
+        int readPos = (int)(r & this.mask);
+        int first = this.capacity - readPos;
+        if (first > toPeek) {
+            first = toPeek;
+        }
+
+        nint ringBase = (nint)this.buffer;
+        nint dstPtr = (nint)destination + (nint)((long)offset * 4L);
+        NativeMemory.Copy(dstPtr, ringBase + (nint)((long)readPos * 4L), first * 4);
+
+        int second = toPeek - first;
+        if (second > 0) {
+            NativeMemory.Copy(dstPtr + (nint)((long)first * 4L), ringBase, second * 4);
+        }
+
+        return toPeek;
+    }
+
+    // Consumer-side discard of up to count available samples.
+    public int Skip(int count) {
+        if (count <= 0) {
+            return 0;
+        }
+        long r = Atomic.Load(ref this.readIndex, MemoryOrder.Relaxed);
+        long w = Atomic.Load(ref this.writeIndex, MemoryOrder.Acquire);
+        long avail = w - r;
+        if (avail <= 0L) {
+            return 0;
+        }
+        int toSkip = (long)count < avail ? count : (int)avail;
+        Atomic.Store(ref this.readIndex, r + (long)toSkip, MemoryOrder.Release);
+        return toSkip;
+    }
+
+    // Consumer-side SPSC-safe clear: advances readIndex to current writeIndex.
+    public void Clear() {
+        long w = Atomic.Load(ref this.writeIndex, MemoryOrder.Acquire);
+        Atomic.Store(ref this.readIndex, w, MemoryOrder.Release);
+    }
+
+    // Non-concurrent full reset (call only when producer and consumer are stopped).
+    public void Reset() {
+        Atomic.Store(ref this.readIndex, 0L, MemoryOrder.Release);
+        Atomic.Store(ref this.writeIndex, 0L, MemoryOrder.Release);
+        NativeMemory.Fill((nint)this.buffer, 0, this.capacity * 4);
+    }
+}

@@ -1,0 +1,151 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+
+namespace Zan.IO.Compression;
+
+// 只在回调期间借用 buffer[0..length)，不得修改或持有。返回 false 取消。
+public delegate bool ZipReadChunk(byte[] buffer, int length);
+
+internal class ZipReadState {
+    internal FileStream file;
+    internal ZipReadChunk sink;
+    internal int remaining;
+    internal int discarded;
+    internal int crc;
+    internal int written;
+    internal bool cancelled;
+
+    internal bool Refill(byte[] buf, ref int pos, ref int end) {
+        if (this.remaining == 0) { return true; }
+        // 只有空缓冲或不足 65550 字节时才补充。192 KiB 缓冲的源和目标不相交。
+        int drop = pos > 8 ? pos - 8 : 0;
+        if (drop > 0) {
+            NativeMemory.Copy((nint)buf, (nint)buf + drop, end - drop);
+            this.discarded = this.discarded + drop;
+            end = end - drop;
+            pos = pos - drop;
+        }
+        int count = buf.Length - end;
+        if (count > this.remaining) { count = this.remaining; }
+        if (this.file.ReadInto((nint)buf + end, count) != count) { return false; }
+        end = end + count;
+        this.remaining = this.remaining - count;
+        return true;
+    }
+
+    internal bool Emit(byte[] buf, int count) {
+        if (count == 0) { return true; }
+        this.crc = Crc32.Compute(buf, 0, count, this.crc);
+        this.written = this.written + count;
+        this.cancelled = !this.sink(buf, count);
+        return !this.cancelled;
+    }
+
+    internal bool Drain(byte[] buf, ref int used, ref int limit) {
+        int count = used - 32768;
+        if (!this.Emit(buf, count)) { return false; }
+        NativeMemory.Copy((nint)buf, (nint)buf + count, 32768);
+        used = 32768;
+        limit = limit - count;
+        return true;
+    }
+}
+
+// 借用可定位文件，仅读取尾部目录和指定部件。调用者负责关闭文件。
+public class ZipFileReader {
+    private FileStream file;
+    private int directory;
+    private Dictionary<string, ZipEntry> entries = new Dictionary<string, ZipEntry>();
+
+    public ZipFileReader(FileStream file) {
+        this.file = file;
+        long size = file.Length();
+        if (size < 22 || size > 2147483647L) { throw new IOException("ZIP: unsupported size"); }
+        int n = size > 65557L ? 65557 : (int)size;
+        byte[] tail = this.ReadAt(size - n, n);
+        int p = n - 22;
+        while (p >= 0 && (Zip.ReadU32(tail, p) != Zip.SigEnd || p + 22 + Zip.ReadU16(tail, p + 20) != n)) { p--; }
+        if (p < 0 || Zip.ReadU32(tail, p + 4) != 0 || Zip.ReadU16(tail, p + 8) != Zip.ReadU16(tail, p + 10)) {
+            throw new IOException("ZIP: missing end record or multi-disk archive");
+        }
+        long start = Zip.ReadU32(tail, p + 16);
+        long length = Zip.ReadU32(tail, p + 12);
+        if (length > 8388608L || start + length != size - n + p) { throw new IOException("ZIP: invalid directory"); }
+        this.directory = (int)start;
+        List<ZipEntry> items = Zip.ParseDirectory(this.ReadAt(start, (int)length), 0, Zip.ReadU16(tail, p + 10));
+        if (items == null) { throw new IOException("ZIP: corrupt directory"); }
+        for (int i = 0; i < items.Count; i++) {
+            ZipEntry item = items[i];
+            if (this.entries.ContainsKey(item.name)) { throw new IOException("ZIP: duplicate entry"); }
+            this.entries.Add(item.name, item);
+        }
+    }
+
+    private byte[] ReadAt(long offset, int length) {
+        byte[] data = new byte[length];
+        if (this.file.Seek(offset, 0) != offset || this.file.ReadInto((nint)data, length) != length) {
+            throw new IOException("ZIP: truncated file");
+        }
+        return data;
+    }
+
+    private ZipEntry Entry(string name, int limit) {
+        ZipEntry e = null;
+        if (!this.entries.TryGetValue(name, out e) || e.isDirectory || e.uncompressedSize > limit
+            || (e.flags & 65) != 0 || (e.method != 8 && e.method != 0)
+            || (e.method == 0 && e.compressedSize != e.uncompressedSize)) {
+            throw new IOException("ZIP: missing, unsupported or oversized entry " + name);
+        }
+        return e;
+    }
+
+    // 仅用于有明确大小上限的小部件。
+    public byte[] Read(string name, int limit) {
+        ZipEntry e = this.Entry(name, limit);
+        byte[] data = new byte[e.uncompressedSize];
+        int pos = 0;
+        this.StreamEntry(name, limit, (byte[] buf, int count) => {
+            NativeMemory.Copy((nint)data + pos, (nint)buf, count);
+            pos = pos + count;
+            return true;
+        });
+        return data;
+    }
+
+    // 仅完整读完并核对 CRC 后返回 true，取消返回 false，格式或 I/O 错误抛异常。
+    public bool StreamEntry(string name, int limit, ZipReadChunk sink) {
+        ZipEntry e = this.Entry(name, limit);
+        byte[] head = this.ReadAt(e.localHeaderOffset, 30);
+        int n = Zip.ReadU16(head, 26);
+        long start = (long)e.localHeaderOffset + 30L + n + Zip.ReadU16(head, 28);
+        int crc = 0;
+        unchecked { crc = (int)Zip.ReadU32(head, 14); }
+        if (sink == null || Zip.ReadU32(head, 0) != Zip.SigLocal || Zip.ReadU16(head, 8) != e.method
+            || Zip.ReadU16(head, 6) != e.flags || n != name.Length || start + e.compressedSize > this.directory
+            || ((e.flags & 8) == 0 && (Zip.ReadU32(head, 18) != e.compressedSize
+                || Zip.ReadU32(head, 22) != e.uncompressedSize || crc != e.crc32))
+            || this.ReadAt((long)e.localHeaderOffset + 30L, n).ToStr(0, n) != name || this.file.Seek(start, 0) != start) {
+            throw new IOException("ZIP: invalid local header " + name);
+        }
+        ZipReadState state = new ZipReadState();
+        state.file = this.file;
+        state.sink = sink;
+        if (e.method == 8) {
+            if (!Deflate.InflateStream(state, e.compressedSize, e.uncompressedSize)) {
+                if (state.cancelled) { return false; }
+                throw new IOException("ZIP: invalid compressed data " + name);
+            }
+        } else {
+            byte[] buf = new byte[98304];
+            while (state.written < e.uncompressedSize) {
+                int count = e.uncompressedSize - state.written;
+                if (count > buf.Length) { count = buf.Length; }
+                if (this.file.ReadInto((nint)buf, count) != count) { throw new IOException("ZIP: truncated " + name); }
+                if (!state.Emit(buf, count)) { return false; }
+            }
+        }
+        if (state.written != e.uncompressedSize || state.crc != e.crc32) { throw new IOException("ZIP: size or CRC mismatch " + name); }
+        return true;
+    }
+}

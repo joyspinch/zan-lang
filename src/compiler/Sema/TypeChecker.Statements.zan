@@ -1,0 +1,1089 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Sema;
+
+/// <summary>Compact inline bitset (zero heap allocation for &lt;= 64 locals) for Sema flow snapshots.</summary>
+internal struct FlowBitset {
+    public bool Valid;
+    public ulong Lo;
+    public ulong[] Extra;
+    public int Count;
+
+    public static FlowBitset Invalid() {
+        FlowBitset b = new FlowBitset();
+        b.Valid = false;
+        b.Lo = 0UL;
+        b.Extra = null;
+        b.Count = 0;
+        return b;
+    }
+
+    public static FlowBitset Empty() {
+        FlowBitset b = new FlowBitset();
+        b.Valid = true;
+        b.Lo = 0UL;
+        b.Extra = null;
+        b.Count = 0;
+        return b;
+    }
+
+    public static bool Get(FlowBitset b, int slot) {
+        if (slot < 0) { return false; }
+        if (slot < 64) { return ((b.Lo >> slot) & 1UL) != 0UL; }
+        int w = (slot >> 6) - 1;
+        if (b.Extra == null || w >= b.Extra.Length) { return false; }
+        return ((b.Extra[w] >> (slot & 63)) & 1UL) != 0UL;
+    }
+
+    public static FlowBitset Set(FlowBitset b, int slot, bool val) {
+        if (slot < 0) { return b; }
+        if (slot < 64) {
+            ulong mask = 1UL << slot;
+            b.Lo = val ? (b.Lo | mask) : (b.Lo & ~mask);
+            return b;
+        }
+        int w = (slot >> 6) - 1;
+        if (b.Extra == null || w >= b.Extra.Length) {
+            if (!val) { return b; }
+            int newLen = w + 1;
+            if (newLen < 2) { newLen = 2; }
+            ulong[] arr = new ulong[newLen];
+            if (b.Extra != null) {
+                for (int i = 0; i < b.Extra.Length; i = i + 1) { arr[i] = b.Extra[i]; }
+            }
+            b.Extra = arr;
+        }
+        ulong emask = 1UL << (slot & 63);
+        b.Extra[w] = val ? (b.Extra[w] | emask) : (b.Extra[w] & ~emask);
+        return b;
+    }
+
+    public static FlowBitset Snapshot(FlowBitset b, int count) {
+        FlowBitset s = new FlowBitset();
+        s.Valid = true;
+        s.Lo = b.Lo;
+        s.Count = count;
+        if (b.Extra != null) {
+            ulong[] copy = new ulong[b.Extra.Length];
+            for (int i = 0; i < b.Extra.Length; i = i + 1) { copy[i] = b.Extra[i]; }
+            s.Extra = copy;
+        }
+        return s;
+    }
+
+    public static FlowBitset ClearFrom(FlowBitset b, int startSlot) {
+        if (startSlot <= 0) {
+            b.Lo = 0UL;
+            if (b.Extra != null) {
+                for (int i = 0; i < b.Extra.Length; i = i + 1) { b.Extra[i] = 0UL; }
+            }
+            return b;
+        }
+        if (startSlot < 64) {
+            b.Lo = b.Lo & ((1UL << startSlot) - 1UL);
+            if (b.Extra != null) {
+                for (int i = 0; i < b.Extra.Length; i = i + 1) { b.Extra[i] = 0UL; }
+            }
+            return b;
+        }
+        if (b.Extra == null) { return b; }
+        int w = (startSlot >> 6) - 1;
+        int bit = startSlot & 63;
+        if (w < b.Extra.Length) {
+            if (bit > 0) {
+                b.Extra[w] = b.Extra[w] & ((1UL << bit) - 1UL);
+                w = w + 1;
+            }
+            for (int i = w; i < b.Extra.Length; i = i + 1) { b.Extra[i] = 0UL; }
+        }
+        return b;
+    }
+
+    public static FlowBitset And(FlowBitset a, FlowBitset b) {
+        if (!a.Valid) { return b; }
+        if (!b.Valid) { return a; }
+        FlowBitset r = new FlowBitset();
+        r.Valid = true;
+        r.Lo = a.Lo & b.Lo;
+        r.Count = a.Count < b.Count ? a.Count : b.Count;
+        if (a.Extra != null && b.Extra != null) {
+            int len = a.Extra.Length < b.Extra.Length ? a.Extra.Length : b.Extra.Length;
+            ulong[] arr = new ulong[len];
+            for (int i = 0; i < len; i = i + 1) { arr[i] = a.Extra[i] & b.Extra[i]; }
+            r.Extra = arr;
+        }
+        return r;
+    }
+
+    public static FlowBitset Or(FlowBitset a, FlowBitset b) {
+        if (!a.Valid) { return b; }
+        if (!b.Valid) { return a; }
+        FlowBitset r = new FlowBitset();
+        r.Valid = true;
+        r.Lo = a.Lo | b.Lo;
+        r.Count = a.Count < b.Count ? a.Count : b.Count;
+        if (a.Extra != null || b.Extra != null) {
+            int lenA = a.Extra != null ? a.Extra.Length : 0;
+            int lenB = b.Extra != null ? b.Extra.Length : 0;
+            int len = lenA > lenB ? lenA : lenB;
+            ulong[] arr = new ulong[len];
+            for (int i = 0; i < len; i = i + 1) {
+                ulong va = i < lenA ? a.Extra[i] : 0UL;
+                ulong vb = i < lenB ? b.Extra[i] : 0UL;
+                arr[i] = va | vb;
+            }
+            r.Extra = arr;
+        }
+        return r;
+    }
+
+    public static FlowBitset RestorePreserveTail(FlowBitset cur, FlowBitset snap) {
+        if (!snap.Valid || snap.Count <= 0) { return cur; }
+        if (snap.Count < 64) {
+            ulong loMask = (1UL << snap.Count) - 1UL;
+            cur.Lo = (snap.Lo & loMask) | (cur.Lo & ~loMask);
+            return cur;
+        }
+        cur.Lo = snap.Lo;
+        if (snap.Count == 64) { return cur; }
+        int fullWords = (snap.Count >> 6) - 1;
+        int remBits = snap.Count & 63;
+        int needLen = fullWords + (remBits > 0 ? 1 : 0);
+        if (cur.Extra == null || cur.Extra.Length < needLen) {
+            ulong[] arr = new ulong[needLen];
+            if (cur.Extra != null) {
+                for (int i = 0; i < cur.Extra.Length; i = i + 1) { arr[i] = cur.Extra[i]; }
+            }
+            cur.Extra = arr;
+        }
+        for (int i = 0; i < fullWords; i = i + 1) {
+            cur.Extra[i] = (snap.Extra != null && i < snap.Extra.Length) ? snap.Extra[i] : 0UL;
+        }
+        if (remBits > 0) {
+            ulong rm = (1UL << remBits) - 1UL;
+            ulong sv = (snap.Extra != null && fullWords < snap.Extra.Length) ? snap.Extra[fullWords] : 0UL;
+            cur.Extra[fullWords] = (sv & rm) | (cur.Extra[fullWords] & ~rm);
+        }
+        return cur;
+    }
+}
+
+public partial class TypeChecker {
+    // ---- Definite-Assignment & Nullability Flow Helpers ----
+
+    private void ResetFlowState() {
+        this.trackedLocals.Clear();
+        this.localFlowSlot.Clear();
+        this.assignedBits = FlowBitset.Empty();
+        this.nonNullBits = FlowBitset.Empty();
+        this.continueAssigned = FlowBitset.Invalid();
+        this.exprNullableCallSym.Clear();
+        this.localNullableOriginSym.Clear();
+        this.localTernaryGuardSyms.Clear();
+        this.unsafeStringLocals.Clear();
+    }
+
+    private int EnsureFlowSlot(int symId, bool defaultAssigned) {
+        int slot = 0;
+        if (this.localFlowSlot.TryGetValue(symId, out slot)) { return slot; }
+        slot = this.trackedLocals.Count;
+        this.trackedLocals.Add(symId);
+        this.localFlowSlot[symId] = slot;
+        this.assignedBits = FlowBitset.Set(this.assignedBits, slot, defaultAssigned);
+        this.nonNullBits = FlowBitset.Set(this.nonNullBits, slot, false);
+        return slot;
+    }
+
+    private void TrackLocal(int symId, bool isAssigned) {
+        int slot = this.EnsureFlowSlot(symId, isAssigned);
+        this.assignedBits = FlowBitset.Set(this.assignedBits, slot, isAssigned);
+    }
+
+    private bool IsFlowTrackedKind(int symId) {
+        SymbolKind k = this.Symbols.GetSymbol(symId).Kind;
+        return k == SymbolKind.Local || k == SymbolKind.Param;
+    }
+
+    // `out` parameters of the callable being checked start unassigned and must be definitely
+    // assigned at every `return` and at a reachable end of the body (C# CS0177).
+    private List<int> CollectOutParams(int symId) {
+        List<int> outs = null;
+        int pCount = this.Symbols.GetParamCount(symId);
+        for (int i = 0; i < pCount; i = i + 1) {
+            int pid = this.Symbols.GetParam(symId, i);
+            if ((this.Symbols.GetSymbol(pid).Flags & AstFlags.Out()) == 0) { continue; }
+            if (outs == null) { outs = new List<int>(); }
+            outs.Add(pid);
+        }
+        return outs;
+    }
+
+    private void CheckOutParamsAssigned(SourceSpan span) {
+        if (this.curOutParams == null) { return; }
+        for (int i = 0; i < this.curOutParams.Count; i = i + 1) {
+            int pid = this.curOutParams[i];
+            if (!this.IsDefinitelyAssigned(pid)) {
+                this.Diag.Error("S0130", "the out parameter '" + this.Interner.Get(this.Symbols.GetSymbol(pid).NameId) +
+                    "' must be assigned before control leaves the method", span);
+            }
+        }
+    }
+
+    private void MarkTupleTargetsAssigned(int tupleNodeId) {
+        AstNode t = this.Arena.GetNode(tupleNodeId);
+        for (int i = 0; i < t.ListLen; i = i + 1) {
+            int el = this.Arena.GetChild(tupleNodeId, i);
+            AstNode en = this.Arena.GetNode(el);
+            if (en.Kind == AstKind.TupleExpr) {
+                this.MarkTupleTargetsAssigned(el);
+            } else if (en.Kind == AstKind.Ident && this.curScope != null) {
+                int sym = this.curScope.LookupChain(en.NameId);
+                if (sym > 0 && this.IsFlowTrackedKind(sym)) {
+                    this.MarkAssigned(sym, true);
+                    this.SetLocalNonNull(sym, false);
+                }
+            }
+        }
+    }
+
+    private void MarkAssigned(int symId, bool isAssigned) {
+        int slot = this.EnsureFlowSlot(symId, isAssigned);
+        this.assignedBits = FlowBitset.Set(this.assignedBits, slot, isAssigned);
+    }
+
+    private bool IsDefinitelyAssigned(int symId) {
+        int slot = 0;
+        if (this.localFlowSlot.TryGetValue(symId, out slot)) {
+            return FlowBitset.Get(this.assignedBits, slot);
+        }
+        return true; // Non-local / param defaults to assigned.
+    }
+
+    private FlowBitset SnapshotAssigned() {
+        return FlowBitset.Snapshot(this.assignedBits, this.trackedLocals.Count);
+    }
+
+    private void RestoreAssigned(FlowBitset snap) {
+        this.assignedBits = FlowBitset.RestorePreserveTail(this.assignedBits, snap);
+    }
+
+    // Pointwise AND of two flow snapshots (Invalid = unreachable, the identity element).
+    private FlowBitset AndAssigned(FlowBitset a, FlowBitset b) {
+        return FlowBitset.And(a, b);
+    }
+
+    private void IntersectAssigned(FlowBitset branchA, FlowBitset branchB) {
+        this.assignedBits = FlowBitset.RestorePreserveTail(this.assignedBits, FlowBitset.And(branchA, branchB));
+    }
+
+    private FlowBitset SnapshotNonNull() {
+        return FlowBitset.Snapshot(this.nonNullBits, this.trackedLocals.Count);
+    }
+
+    private void RestoreNonNull(FlowBitset snap) {
+        this.nonNullBits = FlowBitset.ClearFrom(FlowBitset.Snapshot(snap, snap.Count), snap.Count);
+    }
+
+    // An optional body cannot establish a fact for the skipped path. Keep
+    // invalidations, though: a write inside it can invalidate an earlier guard.
+    private void IntersectNonNull(FlowBitset incoming) {
+        FlowBitset masked = FlowBitset.ClearFrom(FlowBitset.Snapshot(incoming, incoming.Count), incoming.Count);
+        this.nonNullBits = FlowBitset.And(this.nonNullBits, masked);
+    }
+
+    // Only a completed, standalone construction proves a non-null reference.
+    // An assignment nested in a conditional expression may never have run.
+    private void RecordConstructedLocal(int exprId) {
+        if (exprId < 0) { return; }
+        AstNode a = this.Arena.GetNode(exprId);
+        if (a.Kind != AstKind.Assign || a.Op != TokenKind.Eq || a.A < 0 || a.B < 0 ||
+            this.Arena.GetNode(a.A).Kind != AstKind.Ident || this.Arena.GetNode(a.B).Kind != AstKind.NewObj) { return; }
+        int sid = this.NodeSymbols[a.A];
+        if (sid <= 0 || !this.IsFlowTrackedKind(sid)) { return; }
+        SemaType t = this.Types.GetType(this.Symbols.GetSymbol(sid).TypeId);
+        if (t.Kind == TypeKind.Nullable && this.Types.IsReferenceType(t.ElemTypeId)) {
+            this.SetLocalNonNull(sid, true);
+        }
+    }
+
+    // ---- Statements (returns true iff statement definitely returns/throws on all paths) ----
+
+    private bool CheckBlock(int blockNodeId, bool pushNewScope) {
+        Scope saved = this.curScope;
+        if (pushNewScope) {
+            this.curScope = new Scope(saved, this.curMethodSymId);
+        }
+        int preTracked = this.trackedLocals.Count;
+        AstNode blk = this.Arena.GetNode(blockNodeId);
+        // Hoist local function declarations in this block so forward & recursive calls resolve.
+        for (int i = 0; i < blk.ListLen; i = i + 1) {
+            int stmtId = this.Arena.GetChild(blockNodeId, i);
+            if (stmtId >= 0 && this.Arena.GetNode(stmtId).Kind == AstKind.MethodDecl) {
+                this.HoistLocalFunction(stmtId);
+            }
+        }
+        bool defReturns = false;
+        for (int i = 0; i < blk.ListLen; i = i + 1) {
+            int stmtId = this.Arena.GetChild(blockNodeId, i);
+            if (this.CheckStmt(stmtId)) {
+                defReturns = true;
+            }
+        }
+        this.nonNullBits = FlowBitset.ClearFrom(this.nonNullBits, preTracked);
+        this.curScope = saved;
+        return defReturns;
+    }
+
+    private void HoistLocalFunction(int methodNodeId) {
+        AstNode m = this.Arena.GetNode(methodNodeId);
+        if (m.NameId <= 0 || this.curScope == null) { return; }
+        Symbol fnSym = new Symbol(SymbolKind.Method, m.NameId, m.NameId, this.curMethodSymId, methodNodeId);
+        fnSym.Flags = m.Flags;
+        int fnSymId = this.Symbols.AddSymbol(fnSym);
+        this.Binder.DeclNodeToSym[methodNodeId] = fnSymId;
+
+        if (m.C >= 0) {
+            AstNode tpList = this.Arena.GetNode(m.C);
+            List<int> tpSyms = new List<int>();
+            for (int i = 0; i < tpList.ListLen; i = i + 1) {
+                int tpNodeId = this.Arena.GetChild(m.C, i);
+                AstNode tp = this.Arena.GetNode(tpNodeId);
+                if (tp.Kind != AstKind.TypeParamDecl) { continue; }
+                Symbol tps = new Symbol(SymbolKind.TypeParam, tp.NameId, tp.NameId, fnSymId, tpNodeId);
+                tps.Flags = tp.Flags;
+                tps.SlotIndex = i;
+                int tpid = this.Symbols.AddSymbol(tps);
+                int tptid = this.Types.AllocNominalType(TypeKind.TypeParam, tpid);
+                tps = this.Symbols.GetSymbol(tpid);
+                tps.TypeId = tptid;
+                this.Symbols.SetSymbol(tpid, tps);
+                this.Binder.DeclNodeToSym[tpNodeId] = tpid;
+                tpSyms.Add(tpid);
+            }
+            this.Symbols.SetTypeParams(fnSymId, tpSyms);
+        }
+
+        int retType = m.A >= 0
+            ? this.Binder.ResolveTypeNode(m.A, this.curNamespaceId, this.curTypeSymId, fnSymId, this.curUnit)
+            : this.Types.TypeVoid;
+        List<int> paramSymIds = new List<int>();
+        List<int> paramTypes = new List<int>();
+        for (int i = 0; i < m.ListLen; i = i + 1) {
+            int pNodeId = this.Arena.GetChild(methodNodeId, i);
+            AstNode pn = this.Arena.GetNode(pNodeId);
+            int pt = pn.A >= 0
+                ? this.Binder.ResolveTypeNode(pn.A, this.curNamespaceId, this.curTypeSymId, fnSymId, this.curUnit)
+                : this.Types.TypeError;
+            if ((pn.Flags & AstFlags.Ref()) != 0 || (pn.Flags & AstFlags.Out()) != 0 || (pn.Flags & AstFlags.In()) != 0) {
+                if (this.Types.GetType(pt).Kind != TypeKind.Ref) { pt = this.Types.MakeRef(pt); }
+            }
+            Symbol ps = new Symbol(SymbolKind.Param, pn.NameId, pn.NameId, fnSymId, pNodeId);
+            ps.TypeId = pt;
+            ps.Flags = pn.Flags;
+            ps.SlotIndex = i;
+            if (pn.B >= 0) { ps.ExtraFlags = ps.ExtraFlags | SymExtraFlags.HasDefaultVal(); }
+            int pid = this.Symbols.AddSymbol(ps);
+            this.Binder.DeclNodeToSym[pNodeId] = pid;
+            paramSymIds.Add(pid);
+            paramTypes.Add(pt);
+        }
+        this.Symbols.SetParams(fnSymId, paramSymIds);
+        int fnTypeId = this.Types.MakeFunc(retType, paramTypes);
+        fnSym = this.Symbols.GetSymbol(fnSymId);
+        fnSym.TypeId = fnTypeId;
+        this.Symbols.SetSymbol(fnSymId, fnSym);
+        this.curScope.Declare(m.NameId, fnSymId);
+        this.RecordNode(methodNodeId, fnTypeId, fnSymId);
+    }
+
+    private void CheckLocalFunctionBody(int methodNodeId) {
+        int symId = 0;
+        this.Binder.DeclNodeToSym.TryGetValue(methodNodeId, out symId);
+        if (symId <= 0) { return; }
+        AstNode mn = this.Arena.GetNode(methodNodeId);
+        if (mn.B < 0) { return; }
+        Symbol ms = this.Symbols.GetSymbol(symId);
+        SemaType funcTi = this.Types.GetType(ms.TypeId);
+        int declaredRet = funcTi.Kind == TypeKind.Func ? funcTi.ElemTypeId : this.Types.TypeVoid;
+        bool isAsync = (ms.Flags & AstFlags.Async()) != 0;
+        int effectiveRet = declaredRet;
+        if (isAsync) {
+            SemaType rti = this.Types.GetType(declaredRet);
+            if (rti.Kind == TypeKind.Task) { effectiveRet = rti.ElemTypeId; }
+        }
+        int savedMeth = this.curMethodSymId;
+        int savedRet = this.curReturnTypeId;
+        bool savedAsync = this.curIsAsync;
+        Scope savedScope = this.curScope;
+        int savedLoop = this.loopDepth;
+        int savedSwitch = this.switchDepth;
+        int savedLock = this.lockDepth;
+
+        this.curMethodSymId = symId;
+        this.curReturnTypeId = effectiveRet;
+        this.curIsAsync = isAsync;
+        this.curScope = new Scope(savedScope, symId);
+        this.loopDepth = 0;
+        this.switchDepth = 0;
+        this.lockDepth = 0;
+        List<int> savedLocalOuts = this.curOutParams;
+        this.curOutParams = this.CollectOutParams(symId);
+
+        int pCount = this.Symbols.GetParamCount(symId);
+        for (int i = 0; i < pCount; i = i + 1) {
+            int pid = this.Symbols.GetParam(symId, i);
+            Symbol ps = this.Symbols.GetSymbol(pid);
+            if (ps.NameId > 0) { this.curScope.Declare(ps.NameId, pid); }
+            this.TrackLocal(pid, (ps.Flags & AstFlags.Out()) == 0);
+        }
+
+        FlowBitset outerNonNull = this.SnapshotNonNull();
+        AstNode body = this.Arena.GetNode(mn.B);
+        if (body.Kind == AstKind.Block) {
+            if (!this.CheckBlock(mn.B, false)) { this.CheckOutParamsAssigned(body.Span); }
+        } else {
+            this.CheckExpr(mn.B, effectiveRet);
+            this.CheckOutParamsAssigned(body.Span);
+        }
+
+        this.IntersectNonNull(outerNonNull);
+        this.curMethodSymId = savedMeth;
+        this.curReturnTypeId = savedRet;
+        this.curIsAsync = savedAsync;
+        this.curScope = savedScope;
+        this.loopDepth = savedLoop;
+        this.switchDepth = savedSwitch;
+        this.lockDepth = savedLock;
+        this.curOutParams = savedLocalOuts;
+    }
+
+    private bool CheckStmt(int nodeId) {
+        if (nodeId < 0) { return false; }
+        AstNode n = this.Arena.GetNode(nodeId);
+
+        switch (n.Kind) {
+            case AstKind.Block:
+                return this.CheckBlock(nodeId, true);
+            case AstKind.VarDecl:
+                this.CheckVarDecl(nodeId);
+                return false;
+            case AstKind.MethodDecl:
+                this.CheckLocalFunctionBody(nodeId);
+                return false;
+            case AstKind.ExprStmt:
+                this.CheckExpr(n.A, this.Types.TypeVoid);
+                this.RecordConstructedLocal(n.A);
+                return false;
+            case AstKind.IfStmt:
+                return this.CheckIfStmt(nodeId);
+            case AstKind.WhileStmt:
+                return this.CheckWhileStmt(nodeId);
+            case AstKind.DoWhileStmt:
+                return this.CheckDoWhileStmt(nodeId);
+            case AstKind.ForStmt:
+                return this.CheckForStmt(nodeId);
+            case AstKind.ForeachStmt:
+                return this.CheckForeachStmt(nodeId);
+            case AstKind.SwitchStmt:
+                return this.CheckSwitchStmt(nodeId);
+            case AstKind.ReturnStmt:
+                this.CheckReturnStmt(nodeId);
+                this.CheckOutParamsAssigned(n.Span);
+                return true;
+            case AstKind.BreakStmt:
+                if (this.loopDepth <= 0 && this.switchDepth <= 0) {
+                    this.Diag.Error("S0120", "'break' statement is only valid inside a loop or switch", n.Span);
+                }
+                return false;
+            case AstKind.ContinueStmt:
+                if (this.loopDepth <= 0) {
+                    this.Diag.Error("S0121", "'continue' statement is only valid inside a loop", n.Span);
+                }
+                return false;
+            case AstKind.ThrowStmt:
+                if (n.A >= 0) {
+                    int t = this.CheckExpr(n.A, this.Types.TypeObject);
+                    if (!this.Types.IsError(t) && !this.Types.IsReferenceType(t)) {
+                        this.Diag.Error("S0122", "thrown expression must be a reference type", this.Arena.GetNode(n.A).Span);
+                    }
+                }
+                return true;
+            case AstKind.TryStmt:
+                return this.CheckTryStmt(nodeId);
+            case AstKind.DeferStmt:
+                if (n.A >= 0) { this.CheckStmt(n.A); }
+                return false;
+            case AstKind.UsingStmt:
+                return this.CheckUsingStmt(nodeId);
+            case AstKind.LockStmt: {
+                int lockType = this.CheckExpr(n.A, this.Types.TypeObject);
+                if (!this.Types.IsError(lockType) && !this.Types.IsReferenceType(lockType)) {
+                    this.Diag.Error("S0123", "'lock' target must be a reference type", this.Arena.GetNode(n.A).Span);
+                }
+                this.lockDepth = this.lockDepth + 1;
+                bool lockRet = this.CheckStmt(n.B);
+                this.lockDepth = this.lockDepth - 1;
+                return lockRet;
+            }
+            case AstKind.FixedStmt: {
+                Scope saved = this.curScope;
+                this.curScope = new Scope(saved, this.curMethodSymId);
+                if (n.A >= 0) { this.CheckStmt(n.A); }
+                bool ret = this.CheckStmt(n.B);
+                this.curScope = saved;
+                return ret;
+            }
+            case AstKind.UnsafeStmt:
+                return this.CheckStmt(n.A);
+            case AstKind.GotoStmt:
+                if (n.A >= 0) { this.CheckExpr(n.A, this.Types.TypeError); }
+                return false;
+            case AstKind.LabelStmt:
+                return n.A >= 0 ? this.CheckStmt(n.A) : false;
+            case AstKind.YieldStmt:
+                // IteratorDesugarer rewrites every yield it supports; one reaching Sema
+                // would otherwise compile to nothing.
+                this.Diag.Error(DiagCodes.E0059, "'yield' is only supported directly in the body of an iterator method (a static method returning IEnumerable<T>, or one returning List<T>); lambdas, local functions, accessors and async iterators (IAsyncEnumerable<T>) are not supported", n.Span);
+                return false;
+            default:
+                return false;
+        }
+    }
+
+    private void CheckVarDecl(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int varType = this.Types.TypeError;
+
+        if (n.A >= 0) {
+            varType = this.Binder.ResolveTypeNode(n.A, this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit);
+            if ((n.Flags & AstFlags.Ref()) != 0 && this.Types.GetType(varType).Kind != TypeKind.Ref) {
+                varType = this.Types.MakeRef(varType);
+            }
+            if (n.B >= 0) {
+                int initType = this.CheckExpr(n.B, varType);
+                if (!this.IsAssignableExpr(varType, n.B, initType)) {
+                    if (!this.TryEmitMissingAwaitError(varType, n.B, initType)) {
+                        this.Diag.Error(
+                            "S0110",
+                            "cannot assign value of type '" + this.Types.FormatType(initType, this.Symbols, this.Interner) +
+                            "' to variable '" + this.Interner.Get(n.NameId) + "' of type '" +
+                            this.Types.FormatType(varType, this.Symbols, this.Interner) + "'",
+                            this.Arena.GetNode(n.B).Span
+                        );
+                    }
+                }
+                if (this.Types.IsNullableType(initType) && !this.Types.IsNullableType(varType) && !this.Types.IsValueType(varType) &&
+                    !this.IsKnownNonNull(n.B)) {
+                    this.NullDiag("S0203", "possible null reference assignment to non-nullable variable '" + this.Interner.Get(n.NameId) + "'", this.Arena.GetNode(n.B).Span);
+                }
+            }
+        } else {
+            // `var` / `let` type inference.
+            if (n.B < 0) {
+                this.Diag.Error("S0103", "implicitly typed variable '" + this.Interner.Get(n.NameId) + "' must have an initializer", n.Span);
+            } else {
+                int initType = this.CheckExpr(n.B, this.Types.TypeError);
+                if (initType == this.Types.TypeNull || initType == this.Types.TypeVoid) {
+                    this.Diag.Error("S0104", "cannot infer type of variable '" + this.Interner.Get(n.NameId) + "' from '" + this.Types.FormatType(initType, this.Symbols, this.Interner) + "'", this.Arena.GetNode(n.B).Span);
+                    varType = this.Types.TypeError;
+                } else {
+                    varType = (n.Flags & AstFlags.Ref()) != 0
+                        ? (this.Types.GetType(initType).Kind == TypeKind.Ref ? initType : this.Types.MakeRef(initType))
+                        : this.Types.UnwrapRef(initType);
+                }
+            }
+        }
+
+        if (n.B >= 0) {
+            if ((n.Flags & AstFlags.Ref()) == 0) {
+                this.CheckValueMove(n.B);
+            } else if ((n.Flags & AstFlags.Readonly()) == 0) {
+                this.CheckWritablePlace(n.B, "bind mutable 'ref' to");
+            }
+        }
+        Symbol localSym = new Symbol(SymbolKind.Local, n.NameId, n.NameId, this.curMethodSymId, nodeId);
+        localSym.TypeId = varType;
+        localSym.Flags = n.Flags;
+        localSym.SlotIndex = this.nextLocalSlot;
+        this.nextLocalSlot = this.nextLocalSlot + 1;
+        int symId = this.Symbols.AddSymbol(localSym);
+
+        if (this.curScope != null && !this.curScope.Declare(n.NameId, symId)) {
+            this.Diag.Error("S0102", "local variable '" + this.Interner.Get(n.NameId) + "' is already declared in this scope", n.Span);
+        }
+        this.TrackLocal(symId, n.B >= 0);
+        if (n.B >= 0) {
+            int nullCallSym = 0;
+            if (this.exprNullableCallSym.TryGetValue(n.B, out nullCallSym) && nullCallSym > 0) {
+                this.localNullableOriginSym[symId] = nullCallSym;
+            }
+            this.RecordTernaryNullDep(symId, n.B);
+            if (this.Types.UnwrapRef(varType) == this.Types.TypeString && this.IsUnsafeStringExpr(n.B)) {
+                this.unsafeStringLocals.Add(symId);
+            }
+        }
+        this.RecordNode(nodeId, varType, symId);
+        if (n.A >= 0 && this.Arena.GetNode(n.A).Kind == AstKind.TypeTuple) {
+            List<int> tupElems = this.ResolveTupleElementTypesFromTypeNode(n.A);
+            if (tupElems != null) { this.symTupleElemTypes[symId] = tupElems; }
+        } else if (n.B >= 0) {
+            List<int> initTup = this.TryGetTupleElementTypes(n.B);
+            if (initTup != null) { this.symTupleElemTypes[symId] = initTup; }
+        }
+    }
+
+    private bool CheckIfStmt(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        Scope savedScope = this.curScope;
+        Scope condScope = new Scope(savedScope, this.curMethodSymId);
+        this.curScope = condScope;
+        Scope prevOutVarScope = this.outVarScope;
+        if (this.outVarScope == null) {
+            this.outVarScope = savedScope;
+        }
+
+        int condType = this.Types.UnwrapRef(this.CheckExpr(n.A, this.Types.TypeBool));
+        this.outVarScope = prevOutVarScope;
+        this.CheckConditionType(n.A, condType, "'if'");
+
+        FlowBitset beforeSnap = this.SnapshotAssigned();
+        FlowBitset beforeNonNull = this.SnapshotNonNull();
+
+        // Flow-sensitive null narrowing for `!= null`, `is not null`, `.HasValue`, `&&`, `!(x == null)`, else & early-return guards.
+        List<int> thenNarrow = new List<int>();
+        this.CollectNonNullGuardSyms(n.A, thenNarrow);
+        for (int i = 0; i < thenNarrow.Count; i = i + 1) {
+            this.MarkNonNull(thenNarrow[i]);
+        }
+
+        bool thenRet = this.CheckStmt(n.B);
+        FlowBitset afterThen = this.SnapshotAssigned();
+        FlowBitset thenNonNull = this.SnapshotNonNull();
+        this.RestoreNonNull(beforeNonNull);
+
+        List<int> elseNarrow = new List<int>();
+        this.CollectNullGuardSyms(n.A, elseNarrow);
+
+        bool elseRet = false;
+        FlowBitset elseNonNull = FlowBitset.Invalid();
+        if (n.C >= 0) {
+            this.RestoreAssigned(beforeSnap);
+            this.curScope = savedScope;
+            for (int i = 0; i < elseNarrow.Count; i = i + 1) {
+                this.MarkNonNull(elseNarrow[i]);
+            }
+            elseRet = this.CheckStmt(n.C);
+            FlowBitset afterElse = this.SnapshotAssigned();
+            elseNonNull = this.SnapshotNonNull();
+            this.RestoreNonNull(beforeNonNull);
+            if (thenRet && !elseRet) {
+                this.RestoreAssigned(afterElse);
+            } else if (!thenRet && elseRet) {
+                this.RestoreAssigned(afterThen);
+            } else {
+                this.IntersectAssigned(afterThen, afterElse);
+            }
+        } else {
+            this.RestoreAssigned(beforeSnap);
+        }
+
+        // Propagate post-if narrowing when one branch exits, or when both reachable paths guarantee non-null.
+        bool thenExits = thenRet || this.StmtAlwaysExits(n.B);
+        bool elseExits = elseRet || (n.C >= 0 && this.StmtAlwaysExits(n.C));
+        if (thenExits && !elseExits) {
+            if (elseNonNull.Valid) {
+                this.RestoreNonNull(elseNonNull);
+            } else {
+                for (int i = 0; i < elseNarrow.Count; i = i + 1) {
+                    this.MarkNonNull(elseNarrow[i]);
+                }
+            }
+        } else if (!thenExits && elseExits) {
+            this.RestoreNonNull(thenNonNull);
+        } else if (!thenExits && !elseExits) {
+            FlowBitset elseEff = elseNonNull;
+            if (!elseEff.Valid) {
+                elseEff = FlowBitset.Snapshot(beforeNonNull, beforeNonNull.Count);
+                for (int i = 0; i < elseNarrow.Count; i = i + 1) {
+                    int slot = 0;
+                    if (this.localFlowSlot.TryGetValue(elseNarrow[i], out slot) && slot < beforeNonNull.Count) {
+                        elseEff = FlowBitset.Set(elseEff, slot, true);
+                    }
+                }
+            }
+            FlowBitset joined = FlowBitset.And(thenNonNull, elseEff);
+            joined.Count = beforeNonNull.Count < joined.Count ? beforeNonNull.Count : joined.Count;
+            this.RestoreNonNull(joined);
+        }
+
+        this.curScope = savedScope;
+        return thenRet && elseRet;
+    }
+
+    // A continue skips the rest of this iteration, but still reaches a for
+    // increment or do-while condition. Keep nested loops' exits independent.
+    private bool CheckLoopBody(int nodeId) {
+        FlowBitset outer = this.continueAssigned;
+        this.continueAssigned = FlowBitset.Invalid();
+        this.loopDepth++;
+        bool bodyRet = this.CheckStmt(nodeId);
+        this.loopDepth--;
+        if (this.continueAssigned.Valid) {
+            this.IntersectAssigned(this.continueAssigned, this.SnapshotAssigned());
+        }
+        this.continueAssigned = outer;
+        return bodyRet;
+    }
+
+    private bool CheckWhileStmt(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int condType = this.Types.UnwrapRef(this.CheckExpr(n.A, this.Types.TypeBool));
+        this.CheckConditionType(n.A, condType, "'while'");
+        FlowBitset before = this.SnapshotAssigned();
+        FlowBitset beforeNn = this.SnapshotNonNull();
+        List<int> loopNn = new List<int>();
+        this.CollectNonNullGuardSyms(n.A, loopNn);
+        for (int i = 0; i < loopNn.Count; i = i + 1) { this.MarkNonNull(loopNn[i]); }
+        this.CheckLoopBody(n.B);
+        this.IntersectNonNull(beforeNn);
+        this.RestoreAssigned(before);
+        return this.IsConstTrueExpr(n.A) && !this.HasUnnestedBreak(n.B);
+    }
+
+    private bool CheckDoWhileStmt(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        bool bodyRet = this.CheckLoopBody(n.A);
+        int condType = this.Types.UnwrapRef(this.CheckExpr(n.B, this.Types.TypeBool));
+        this.CheckConditionType(n.B, condType, "'do-while'");
+        return bodyRet || (this.IsConstTrueExpr(n.B) && !this.HasUnnestedBreak(n.A));
+    }
+
+    private bool CheckForStmt(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        Scope saved = this.curScope;
+        this.curScope = new Scope(saved, this.curMethodSymId);
+
+        if (n.A >= 0) {
+            AstNode initN = this.Arena.GetNode(n.A);
+            if (initN.Kind == AstKind.VarDecl) {
+                this.CheckVarDecl(n.A);
+            } else if (initN.Kind == AstKind.NodeList) {
+                for (int i = 0; i < initN.ListLen; i = i + 1) {
+                    int childId = this.Arena.GetChild(n.A, i);
+                    if (this.Arena.GetNode(childId).Kind == AstKind.VarDecl) {
+                        this.CheckVarDecl(childId);
+                    } else {
+                        this.CheckExpr(childId, this.Types.TypeVoid);
+                    }
+                }
+            } else {
+                this.CheckExpr(n.A, this.Types.TypeVoid);
+            }
+        }
+        if (n.B >= 0) {
+            int condType = this.Types.UnwrapRef(this.CheckExpr(n.B, this.Types.TypeBool));
+            this.CheckConditionType(n.B, condType, "'for'");
+        }
+        FlowBitset beforeBody = this.SnapshotAssigned();
+        FlowBitset beforeNn = this.SnapshotNonNull();
+        this.CheckLoopBody(n.D);
+
+        if (n.C >= 0) {
+            AstNode inc = this.Arena.GetNode(n.C);
+            if (inc.Kind == AstKind.NodeList) {
+                for (int i = 0; i < inc.ListLen; i = i + 1) {
+                    this.CheckExpr(this.Arena.GetChild(n.C, i), this.Types.TypeVoid);
+                }
+            } else {
+                this.CheckExpr(n.C, this.Types.TypeVoid);
+            }
+        }
+
+        this.RestoreAssigned(beforeBody);
+        this.IntersectNonNull(beforeNn);
+        this.curScope = saved;
+        return (n.B < 0 || this.IsConstTrueExpr(n.B)) && !this.HasUnnestedBreak(n.D);
+    }
+
+    private bool CheckForeachStmt(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        if ((n.Flags & AstFlags.Async()) != 0 && this.lockDepth > 0) {
+            this.Diag.Error("S0131", "cannot 'await' inside the body of a 'lock' statement; use AsyncLock instead", n.Span);
+        }
+        int iterType = this.CheckExpr(n.B, this.Types.TypeError);
+        int elemType = this.InferIterableElementType(iterType);
+
+        int varType = elemType;
+        if (n.A >= 0) {
+            varType = this.Binder.ResolveTypeNode(n.A, this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit);
+            if (!this.Types.IsError(elemType) && !this.Types.IsAssignable(varType, elemType, this.Symbols)) {
+                this.Diag.Error(
+                    "S0110",
+                    "foreach element type '" + this.Types.FormatType(elemType, this.Symbols, this.Interner) +
+                    "' is not assignable to '" + this.Types.FormatType(varType, this.Symbols, this.Interner) + "'",
+                    n.Span
+                );
+            }
+        }
+
+        Scope saved = this.curScope;
+        this.curScope = new Scope(saved, this.curMethodSymId);
+
+        Symbol loopVar = new Symbol(SymbolKind.Local, n.NameId, n.NameId, this.curMethodSymId, nodeId);
+        loopVar.TypeId = varType;
+        loopVar.SlotIndex = this.nextLocalSlot;
+        this.nextLocalSlot = this.nextLocalSlot + 1;
+        int varSymId = this.Symbols.AddSymbol(loopVar);
+        this.curScope.Declare(n.NameId, varSymId);
+        this.TrackLocal(varSymId, true);
+        this.RecordNode(nodeId, varType, varSymId);
+
+        FlowBitset beforeNn = this.SnapshotNonNull();
+        this.CheckLoopBody(n.C);
+        this.IntersectNonNull(beforeNn);
+        this.curScope = saved;
+        return false;
+    }
+
+    private int InferIterableElementType(int iterTypeId) {
+        if (this.Types.IsError(iterTypeId)) { return this.Types.TypeError; }
+        SemaType ti = this.Types.GetType(iterTypeId);
+        if (ti.Kind == TypeKind.Array || ti.Kind == TypeKind.InlineArray) { return ti.ElemTypeId; }
+        if (ti.Kind == TypeKind.String) { return this.Types.TypeChar; }
+        if (ti.Kind == TypeKind.GenericInst) {
+            if (ti.ArgLen == 1 || ti.ArgLen == 2) { return this.Types.GetTypeArg(iterTypeId, 0); }
+        }
+        // Fallback: lookup GetEnumerator() -> Current property/field if present on nominal type.
+        int symId = ti.SymId;
+        if (symId > 0) {
+            int getEnum = this.Symbols.LookupMember(symId, this.symGetEnumerator);
+            if (getEnum > 0) {
+                SemaType fti = this.Types.GetType(this.Symbols.GetSymbol(getEnum).TypeId);
+                if (fti.Kind == TypeKind.Func) {
+                    // Duck-typed enumerators are usually generic (`En<T> GetEnumerator()` returning
+                    // `T Current`): substitute the iterable's type arguments into the enumerator
+                    // type, then the enumerator's into Current — inside a generic class `this`
+                    // iterates `En<Bag.T>`, whose Current must read as Bag.T, not En.T.
+                    int enumType = this.SubstOwnerTypeArgs(fti.ElemTypeId, symId, iterTypeId);
+                    int enumSym = this.Types.GetType(enumType).SymId;
+                    if (enumSym > 0) {
+                        int curMem = this.Symbols.LookupMember(enumSym, this.symCurrent);
+                        if (curMem > 0) {
+                            Symbol curS = this.Symbols.GetSymbol(curMem);
+                            SemaType curTi = this.Types.GetType(curS.TypeId);
+                            int curType = curS.Kind == SymbolKind.Method && curTi.Kind == TypeKind.Func
+                                ? curTi.ElemTypeId : curS.TypeId;
+                            return this.SubstOwnerTypeArgs(curType, curS.ParentSymId > 0 ? curS.ParentSymId : enumSym, enumType);
+                        }
+                    }
+                }
+            }
+        }
+        return this.Types.TypeObject;
+    }
+
+    // Member type declared on `ownerSym` seen through `viewType` (a GenericInst of it): replace the
+    // owner's type parameters with the view's type arguments.
+    private int SubstOwnerTypeArgs(int memberType, int ownerSym, int viewType) {
+        if (memberType <= 0 || ownerSym <= 0 || viewType <= 0) { return memberType; }
+        if (this.Types.GetType(viewType).Kind != TypeKind.GenericInst) { return memberType; }
+        List<int> tps = this.Symbols.GetTypeParamList(ownerSym);
+        List<int> args = this.Types.GetTypeArgs(viewType);
+        if (tps == null || args == null || tps.Count == 0 || tps.Count != args.Count) { return memberType; }
+        return this.Types.SubstituteType(memberType, tps, args);
+    }
+
+    private bool CheckSwitchStmt(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int scrutType = this.CheckExpr(n.A, this.Types.TypeError);
+
+        bool hasDefault = false;
+        bool allCasesReturn = true;
+        FlowBitset before = this.SnapshotAssigned();
+        FlowBitset beforeNn = this.SnapshotNonNull();
+        FlowBitset exitState = FlowBitset.Invalid();
+
+        this.switchDepth = this.switchDepth + 1;
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int caseId = this.Arena.GetChild(nodeId, i);
+            AstNode sc = this.Arena.GetNode(caseId);
+            if (sc.IntVal != 0L) { hasDefault = true; }
+
+            this.RestoreAssigned(before);
+            Scope saved = this.curScope;
+            this.curScope = new Scope(saved, this.curMethodSymId);
+
+            if (sc.B >= 0) {
+                AstNode labels = this.Arena.GetNode(sc.B);
+                for (int l = 0; l < labels.ListLen; l = l + 1) {
+                    this.CheckSwitchCaseLabel(this.Arena.GetChild(sc.B, l), scrutType);
+                }
+            }
+            if (sc.A >= 0) {
+                int guardType = this.Types.UnwrapRef(this.CheckExpr(sc.A, this.Types.TypeBool));
+                if (!this.Types.IsError(guardType) && guardType != this.Types.TypeBool) {
+                    this.Diag.Error("S0112", "switch 'when' guard must have type 'bool'", this.Arena.GetNode(sc.A).Span);
+                }
+            }
+
+            bool caseReturns = false;
+            for (int s = 0; s < sc.ListLen; s = s + 1) {
+                if (this.CheckStmt(this.Arena.GetChild(caseId, s))) {
+                    caseReturns = true;
+                }
+            }
+            this.IntersectNonNull(beforeNn);
+            this.curScope = saved;
+            if (!caseReturns) {
+                allCasesReturn = false;
+                exitState = this.AndAssigned(exitState, this.SnapshotAssigned());
+            }
+        }
+        this.switchDepth = this.switchDepth - 1;
+        bool isExhaustive = hasDefault || this.CheckSwitchExhaustiveness(nodeId, scrutType, false);
+        // With a default section or exhaustive enum/bool coverage, a variable is assigned after
+        // the switch when every section that completes normally assigned it.
+        this.RestoreAssigned(before);
+        if (isExhaustive && exitState.Valid) { this.RestoreAssigned(exitState); }
+        return isExhaustive && allCasesReturn && n.ListLen > 0;
+    }
+
+    private void CheckReturnStmt(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.A < 0) {
+            // Bare `return;` in a non-void method returns the zero/default value of the return type (matches zanc0).
+            return;
+        }
+        if (this.curReturnTypeId == this.Types.TypeVoid) {
+            int retExprType = this.Types.UnwrapRef(this.CheckExpr(n.A, this.Types.TypeError));
+            bool isMainIntRet = this.curMethodSymId > 0 && this.Interner.Get(this.Symbols.GetSymbol(this.curMethodSymId).NameId) == "Main" && this.Types.IsInteger(retExprType);
+            if (!isMainIntRet) {
+                this.Diag.Error("S0111", "void method cannot return a value", n.Span);
+            }
+            return;
+        }
+        int valType = this.CheckExpr(n.A, this.curReturnTypeId);
+        this.CheckBorrowReturn(n.A);
+        this.CheckThisClosureReturnCapture(n.A, n.Span);
+        if (this.Types.IsError(this.curReturnTypeId)) {
+            if (!this.Types.IsError(valType)) { this.curReturnTypeId = valType; }
+            return;
+        }
+        if (!this.IsAssignableExpr(this.curReturnTypeId, n.A, valType)) {
+            this.Diag.Error(
+                "S0111",
+                "cannot return value of type '" + this.Types.FormatType(valType, this.Symbols, this.Interner) +
+                "' from method returning '" + this.Types.FormatType(this.curReturnTypeId, this.Symbols, this.Interner) + "'",
+                this.Arena.GetNode(n.A).Span
+            );
+        }
+    }
+
+    // CheckStmt reports method returns. A trailing continue also precludes
+    // fallthrough, but must not make a do-while body count as returning.
+    private bool EndsInContinue(int nodeId) {
+        if (this.loopDepth == 0 || nodeId < 0) { return false; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Kind == AstKind.Block && n.ListLen > 0) {
+            return this.EndsInContinue(this.Arena.GetChild(nodeId, n.ListLen - 1));
+        }
+        return n.Kind == AstKind.ContinueStmt;
+    }
+
+    private bool CheckTryStmt(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        FlowBitset before = this.SnapshotAssigned();
+        FlowBitset beforeNn = this.SnapshotNonNull();
+        FlowBitset outerContinues = this.continueAssigned;
+        this.continueAssigned = FlowBitset.Invalid();
+        bool tryRet = this.CheckStmt(n.A);
+        if (n.ListLen > 0 || n.B >= 0) { this.IntersectNonNull(beforeNn); }
+        bool allCatchesRet = true;
+        FlowBitset exitState = tryRet ? FlowBitset.Invalid() : this.SnapshotAssigned();
+        if (this.EndsInContinue(n.A)) {
+            this.continueAssigned = this.AndAssigned(this.continueAssigned, exitState);
+            exitState = FlowBitset.Invalid();
+        }
+
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int ccId = this.Arena.GetChild(nodeId, i);
+            AstNode cc = this.Arena.GetNode(ccId);
+            this.RestoreAssigned(before);
+            Scope saved = this.curScope;
+            this.curScope = new Scope(saved, this.curMethodSymId);
+
+            int exType = this.Types.TypeObject;
+            if (cc.A >= 0) {
+                exType = this.Binder.ResolveTypeNode(cc.A, this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit);
+                this.RecordType(cc.A, exType);
+            }
+            if (cc.NameId > 0) {
+                Symbol exSym = new Symbol(SymbolKind.Local, cc.NameId, cc.NameId, this.curMethodSymId, ccId);
+                exSym.TypeId = exType;
+                exSym.SlotIndex = this.nextLocalSlot;
+                this.nextLocalSlot = this.nextLocalSlot + 1;
+                int exSymId = this.Symbols.AddSymbol(exSym);
+                this.curScope.Declare(cc.NameId, exSymId);
+                this.TrackLocal(exSymId, true);
+                this.RecordNode(ccId, exType, exSymId);
+            }
+            if (cc.B >= 0) {
+                int wType = this.Types.UnwrapRef(this.CheckExpr(cc.B, this.Types.TypeBool));
+                if (!this.Types.IsError(wType) && wType != this.Types.TypeBool) {
+                    this.Diag.Error("S0112", "catch 'when' filter must have type 'bool'", this.Arena.GetNode(cc.B).Span);
+                }
+            }
+            if (!this.CheckStmt(cc.C)) {
+                allCatchesRet = false;
+                if (this.EndsInContinue(cc.C)) {
+                    this.continueAssigned = this.AndAssigned(this.continueAssigned, this.SnapshotAssigned());
+                } else {
+                    exitState = this.AndAssigned(exitState, this.SnapshotAssigned());
+                }
+            }
+            this.IntersectNonNull(beforeNn);
+            this.curScope = saved;
+        }
+
+        // After the statement: assigned at the end of the try block and of every catch that
+        // completes normally, or assigned by the finally block.
+        bool finRet = false;
+        if (n.B >= 0) {
+            this.RestoreAssigned(before);
+            finRet = this.CheckStmt(n.B);
+            FlowBitset finState = this.SnapshotAssigned();
+            if (this.continueAssigned.Valid) {
+                this.continueAssigned = FlowBitset.Or(this.continueAssigned, finState);
+            }
+            if (exitState.Valid) {
+                this.RestoreAssigned(FlowBitset.Or(finState, exitState));
+            }
+        } else {
+            this.RestoreAssigned(exitState.Valid ? exitState : before);
+        }
+        this.continueAssigned = this.AndAssigned(outerContinues, finRet ? FlowBitset.Invalid() : this.continueAssigned);
+        return finRet || (tryRet && (n.ListLen == 0 || allCatchesRet));
+    }
+
+    private bool CheckUsingStmt(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        Scope saved = this.curScope;
+        if (n.B >= 0) {
+            this.curScope = new Scope(saved, this.curMethodSymId);
+        }
+        if (n.A >= 0) {
+            AstNode res = this.Arena.GetNode(n.A);
+            if (res.Kind == AstKind.VarDecl) {
+                this.CheckVarDecl(n.A);
+            } else {
+                this.CheckExpr(n.A, this.Types.TypeError);
+            }
+        }
+        bool ret = n.B >= 0 ? this.CheckStmt(n.B) : false;
+        this.curScope = saved;
+        return ret;
+    }
+}

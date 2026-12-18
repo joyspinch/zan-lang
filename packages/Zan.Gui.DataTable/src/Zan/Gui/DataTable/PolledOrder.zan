@@ -1,0 +1,184 @@
+using System;
+using Zan.Gui;
+
+namespace Zan.Gui.DataTable;
+
+// 临时索引只覆盖变更行。以工作表的写入历史容量限制小批次插入排序的开销。
+internal class PolledOrder {
+    internal const int MaxRows = 128;
+    int col;
+    int dir;
+    int kind;
+    int number;
+    double real;
+    string text;
+
+    private int Compare(DataColumn column, DataSource src, int other) {
+        int cmp = 0;
+        if (this.kind == 1) {
+            int n = DataTableSortHelper.IntegerKey(column, src, other, this.col);
+            cmp = this.number < n ? -1 : (this.number > n ? 1 : 0);
+        } else if (this.kind == 2) {
+            double v = src.CellReal(other, this.col);
+            cmp = this.real < v ? -1 : (this.real > v ? 1 : 0);
+        } else {
+            cmp = DataTable.CompareStr(this.text, src.CellText(other, this.col));
+        }
+        return this.dir == 2 ? -cmp : cmp;
+    }
+
+    private static int Locate(DataTableState st, List<DataColumn> cols, DataSource src, int row, List<int> removed, List<int> gaps, List<int> rows) {
+        List<PolledOrder> keys = new List<PolledOrder>();
+        foreach (int gc in st.groupCols) {
+            PolledOrder group = new PolledOrder();
+            group.col = gc;
+            group.text = src.CellText(row, group.col);
+            keys.Add(group);
+        }
+        foreach (SortKey sk in st.sortKeys) {
+            int c = sk.col;
+            if (c < 0 || c >= cols.Count) { continue; }
+            PolledOrder key = new PolledOrder();
+            key.col = c;
+            key.dir = sk.dir;
+            key.kind = DataTableSortHelper.KeyKind(cols[c]);
+            if (key.kind == 1) { key.number = DataTableSortHelper.IntegerKey(cols[c], src, row, c); }
+            else if (key.kind == 2) {
+                key.real = src.CellReal(row, c);
+                if (key.real != key.real) { return -1; }
+            } else { key.text = src.CellText(row, c); }
+            keys.Add(key);
+        }
+        // 同批行的旧位置都不参与二分。removed[i] - i 为第 i 个空位前保留的行数。
+        int lo = 0;
+        int hi = st.order.Count - removed.Count;
+        while (lo < hi) {
+            int mid = lo + (hi - lo) / 2;
+            int left = 0;
+            int right = removed.Count;
+            while (left < right) {
+                int i = left + (right - left) / 2;
+                if (removed[i] - i <= mid) { left = i + 1; } else { right = i; }
+            }
+            int other = st.order[mid + left];
+            if (PolledOrder.After(keys, cols, src, row, other)) { lo = mid + 1; }
+            else { hi = mid; }
+        }
+        // 同一插入点可能有多行，仍要按所有键排序，再以源行号打破并列。
+        int gap = lo;
+        lo = 0;
+        hi = rows.Count;
+        while (lo < hi) {
+            int mid = lo + (hi - lo) / 2;
+            if (gaps[mid] < gap || (gaps[mid] == gap && PolledOrder.After(keys, cols, src, row, rows[mid]))) {
+                lo = mid + 1;
+            } else { hi = mid; }
+        }
+        gaps.Insert(lo, gap);
+        rows.Insert(lo, row);
+        return lo;
+    }
+
+    private static bool After(List<PolledOrder> keys, List<DataColumn> cols, DataSource src, int row, int other) {
+        foreach (PolledOrder key in keys) {
+            int cmp = key.Compare(cols[key.col], src, other);
+            if (cmp != 0) { return cmp > 0; }
+        }
+        return row > other;
+    }
+
+    private static int LowerBound(List<int> values, int value) {
+        int lo = 0;
+        int hi = values.Count;
+        while (lo < hi) {
+            int mid = lo + (hi - lo) / 2;
+            if (values[mid] < value) { lo = mid + 1; } else { hi = mid; }
+        }
+        return lo;
+    }
+
+    private static List<int> OldPositions(DataTableState st, List<int> affected) {
+        List<int> removed = new List<int>();
+        if (st.groupCols.Count == 0 && st.sortKeys.Count == 0) {
+            foreach (int row in affected) {
+                int pos = PolledOrder.LowerBound(st.order, row);
+                if (pos < st.order.Count && st.order[pos] == row) {
+                    removed.Insert(PolledOrder.LowerBound(removed, pos), pos);
+                }
+            }
+        } else if (affected.Count == 1) {
+            int pos = st.order.IndexOf(affected[0]);
+            if (pos >= 0) { removed.Add(pos); }
+        } else {
+            // 仅扫描一次旧行号，不读取整列数据。
+            Dict<int, bool> changed = new Dict<int, bool>();
+            foreach (int row in affected) { changed[row] = true; }
+            for (int i = 0; i < st.order.Count && removed.Count < affected.Count; i++) {
+                if (changed.ContainsKey(st.order[i])) { removed.Add(i); }
+            }
+        }
+        return removed;
+    }
+
+    private static bool SameOrder(List<int> order, List<int> removed, List<int> gaps, List<int> rows) {
+        if (removed.Count != rows.Count) { return false; }
+        for (int i = 0; i < rows.Count; i++) {
+            if (removed[i] != gaps[i] + i || order[removed[i]] != rows[i]) { return false; }
+        }
+        return true;
+    }
+
+    // 先向前压紧保留行，再从后向前填回新行。行数不变时，末尾未受影响的区间无需搬动。
+    private static void Merge(List<int> order, List<int> removed, List<int> gaps, List<int> rows) {
+        if (removed.Count <= 1 && rows.Count <= 1) {
+            if (removed.Count == 1) { order.RemoveAt(removed[0]); }
+            if (rows.Count == 1) { order.Insert(gaps[0], rows[0]); }
+            return;
+        }
+        int end = order.Count;
+        if (removed.Count == rows.Count) {
+            end = DataTable.MaxI(removed[removed.Count - 1] + 1, gaps[rows.Count - 1] + rows.Count);
+        }
+        int kept = end - removed.Count;
+        if (removed.Count > 0) {
+            int write = removed[0];
+            int skip = 1;
+            for (int i = write + 1; i < end; i++) {
+                if (skip < removed.Count && removed[skip] == i) { skip++; }
+                else { order[write] = order[i]; write++; }
+            }
+        }
+        int count = order.Count - removed.Count + rows.Count;
+        if (count < order.Count) { order.RemoveRange(count, order.Count - count); }
+        while (order.Count < count) { order.Add(0); }
+        int read = kept;
+        for (int i = rows.Count - 1; i >= 0; i--) {
+            while (read > gaps[i]) {
+                read--;
+                order[read + i + 1] = order[read];
+            }
+            order[gaps[i] + i] = rows[i];
+        }
+    }
+
+    internal static bool TryUpdate(DataTableState st, List<DataColumn> cols, DataSource src, List<int> affected, List<SourceCell> cells, App owner) {
+        List<int> removed = PolledOrder.OldPositions(st, affected);
+        List<int> gaps = new List<int>();
+        List<int> rows = new List<int>();
+        foreach (int row in affected) {
+            if (!DataTable.RowPassesActive(st, cols, src, st.pollFilters, row, 0)) { continue; }
+            if (PolledOrder.Locate(st, cols, src, row, removed, gaps, rows) < 0) { return false; }
+        }
+        bool same = PolledOrder.SameOrder(st.order, removed, gaps, rows);
+        if (same && (st.groupCols.Count == 0 || rows.Count == 0)) { return true; }
+        if (!same) { PolledOrder.Merge(st.order, removed, gaps, rows); }
+        // 即使排序位置完全相同，分组边界或小计仍可能改变。旧组范围在此时仍然有效。
+        if (st.groupCols.Count > 0) { PolledGroups.Update(st, cols, src, removed, rows, same ? cells : null); }
+        st.scrollRow = DataTable.MaxI(0, DataTable.MinI(st.scrollRow, DataTable.DispCount(st) - 1));
+        st.queryRevision++;
+        st.computeRevision++;
+        DataTable.InvalidateView(st);
+        owner.RequestRedraw();
+        return true;
+    }
+}

@@ -1,0 +1,391 @@
+// gui_render3d_stutter_gate.zan: 五阶段 2D/3D 通用零卡顿渲染管线回归门禁：
+// 1) Phase 1: Canvas.Resize / GuiSurface.ResizeInPlace 原地复用与零分配；Matrix2D.TryInvert + Canvas 仿射变换零回读与稳态极低分配
+// 2) Phase 2: 3D->2D 外部 GPU 纹理零拷贝桥（GuiGlContext.GetOrImportExternalTexture 16 槽复用、0 回读、0 像素上传）
+// 3) Phase 3: GuiCommandStream 全异步录制（GuiRenderThread 开启时混合模糊/折线/位图/仿射合成 RenderThreadSyncCount == 0）
+// 4) Phase 4: ImageCodec.PrefetchAsync 后台异步解码 + Split-Lock 零分配命中 + GuiGlContext 单帧纹理上传字节预算门控
+// 5) Phase 5: RenderQualityProfile3D 1 帧紧急毛刺动态分辨率降级 + SoftRaster3D 无锁几何池稳态分配上限 + 2D P99 帧时间门禁
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Numerics;
+using System.Threading;
+using Zan.Drawing.Imaging;
+using Zan.Gui;
+using Zan.Gui.Engine.Core;
+using Zan.Gui.Graphics;
+using Zan.Gui.Graphics.Gl;
+using Zan.Gui.Graphics.Gpu;
+using Zan.Gui.Graphics.Vector;
+using Zan.Game.Render3D;
+using Zan.Game.Render3D.Software;
+using Zan.Render3D.Quality;
+
+namespace Conf;
+
+sealed class GateMockGpuDevice : IGpuDevice {
+    private uint nextId = 1U;
+    public int Uploads;
+    public int ReadPixelsCount;
+    public int ExternalImports;
+    public int DrawShapesCount;
+    public int DestroyedTextures;
+
+    public string Name() { return "gate-mock"; }
+    public bool Initialize() { return true; }
+    public string LastError() { return ""; }
+    public bool SupportsBlur() { return false; }
+    public bool IsGles() { return false; }
+    public int MaxTextureSize() { return 8192; }
+    public bool MakeCurrent() { return true; }
+    public void ReleaseCurrent() {}
+    public bool SupportsBlit() { return true; }
+    public bool SupportsMaxBlend() { return true; }
+    public bool SwapsRedBlue(int format) { return false; }
+
+    public uint CreateTexture(int width, int height, int format, int minFilter, int magFilter) {
+        uint id = this.nextId;
+        this.nextId = this.nextId + 1U;
+        return id;
+    }
+
+    public bool ResizeTexture(uint tex, int width, int height) { return tex != 0U; }
+    public void UploadTexture(uint tex, int x, int y, int w, int h, nint pixels, int rowLength) { this.Uploads = this.Uploads + 1; }
+    public bool GenerateMipmaps(uint tex) { return false; }
+    public void SetTextureFilter(uint tex, int minFilter, int magFilter) {}
+    public bool TakeError() { return false; }
+    public void DestroyTexture(uint tex) { if (tex != 0U) { this.DestroyedTextures = this.DestroyedTextures + 1; } }
+
+    public uint CreateTarget(uint colorTex) {
+        uint id = this.nextId;
+        this.nextId = this.nextId + 1U;
+        return id;
+    }
+
+    public void DestroyTarget(uint target) {}
+    public void Clear(uint target, bool scissored, int x0, int y0, int x1, int y1, float r, float g, float b, float a) {}
+    public void Blit(uint srcTarget, int sx, int sy, uint dstTarget, int dx, int dy, int w, int h) {}
+    public void ReadPixels(uint target, int x, int y, int w, int h, nint dst) { this.ReadPixelsCount = this.ReadPixelsCount + 1; }
+    public void BindTarget(uint target, int vpX, int vpY, int vpW, int vpH) {}
+    public void BindTexture(int unit, uint tex) {}
+    public void SetBlend(int blend) {}
+    public void DrawShapes(nint instances, int quadCount, float vpW, float vpH, bool straightOver) { this.DrawShapesCount = this.DrawShapesCount + 1; }
+    public void DrawBlurPass(GpuBlurPass p) {}
+    public void DrawBlurComposite(GpuBlurComposite c) {}
+    public void DrawColorMatrix(GpuBlurPass p, float[] m) {}
+    public void InvalidateState() {}
+    public void Flush() {}
+    public void Finish() {}
+
+    public int NativeBackendKind() { return GpuExternalBackend.Metal; }
+    public nint NativeDevicePtr() { return (nint)0x4D544C; }
+
+    public uint ImportExternalTexture(int backendKind, nint nativeDevice, nint nativeTex, int width, int height, uint resourceState) {
+        if (backendKind != GpuExternalBackend.Metal || nativeTex == (nint)0 || width <= 0 || height <= 0) { return 0U; }
+        if (nativeDevice != (nint)0 && nativeDevice != (nint)0x4D544C) { return 0U; }
+        this.ExternalImports = this.ExternalImports + 1;
+        uint id = this.nextId;
+        this.nextId = this.nextId + 1U;
+        return id;
+    }
+
+    public void RestoreExternalTexture(uint tex) {}
+    public bool Present(uint target, nint hostWindow, int width, int height) { return true; }
+    public bool PresentRegion(uint target, nint hostWindow, int width, int height, int dx0, int dy0, int dx1, int dy1) { return true; }
+    public void DropWindow(nint hostWindow) {}
+    public void Dispose() {}
+}
+
+class Program {
+    static void Check(bool cond, string label) {
+        if (!cond) {
+            Console.WriteLine("FAIL " + label);
+            Environment.Exit(1);
+        }
+    }
+
+    // Phase 1: 原地缩放零分配 + Matrix2D.TryInvert / Canvas 仿射变换零回读与稳态极低分配
+    static void TestPhase1AffineAndResize() {
+        GuiRuntime.SetRenderBackend(0);
+        Canvas cv = new Canvas(256, 256);
+        int sid0 = cv.SurfaceId();
+        Check(cv.Resize(384, 384), "p1_resize_grow");
+        Check(cv.SurfaceId() == sid0 && cv.Width() == 384 && cv.Height() == 384, "p1_sid_stable_grow");
+
+        // 容量内缩回再涨回：必须原地复用缓冲区，0 字节像素数组重分配
+        long a0 = GC.GetAllocatedBytesForCurrentThread();
+        Check(cv.Resize(200, 200), "p1_resize_shrink");
+        Check(cv.Resize(320, 320), "p1_resize_within_cap");
+        long resizeAlloc = GC.GetAllocatedBytesForCurrentThread() - a0;
+        Check(cv.SurfaceId() == sid0 && resizeAlloc <= 128L, "p1_resize_zero_realloc:" + resizeAlloc.ToString());
+
+        double ia; double ib; double ic; double id; double ie; double iff;
+        Matrix2D m = Matrix2D.Translation(10.0, 20.0);
+        Check(m.TryInvert(out ia, out ib, out ic, out id, out ie, out iff), "p1_try_invert");
+        Check(Math.Abs(ie + 10.0) < 1e-6 && Math.Abs(iff + 20.0) < 1e-6, "p1_try_invert_values");
+
+        // 预热 5 帧后校验 50 帧仿射变换稳态分配与 P99 耗时（Rotate 单位为度）
+        long[] frameUs = new long[50];
+        for (int w = 0; w < 5; w = w + 1) {
+            cv.Clear(unchecked((int)0xFF101820));
+            cv.ResetTransform();
+            cv.Translate(160.0, 160.0);
+            cv.Rotate(20.0);
+            cv.Scale(1.15, 0.9);
+            cv.FillRect(-40, -30, 80, 60, unchecked((int)0xFFE05040));
+            cv.ResetTransform();
+        }
+        long xfA0 = GC.GetAllocatedBytesForCurrentThread();
+        for (int f = 0; f < 50; f = f + 1) {
+            long t0 = Stopwatch.GetMicroseconds();
+            cv.Clear(unchecked((int)0xFF101820));
+            cv.ResetTransform();
+            cv.Translate(160.0, 160.0);
+            cv.Rotate(20.0);
+            cv.Scale(1.15, 0.9);
+            cv.FillRect(-40, -30, 80, 60, unchecked((int)0xFFE05040));
+            cv.ResetTransform();
+            frameUs[f] = Stopwatch.GetMicroseconds() - t0;
+        }
+        long xfAllocPerFrame = (GC.GetAllocatedBytesForCurrentThread() - xfA0) / 50L;
+        Check(xfAllocPerFrame <= 64L, "p1_xf_steady_alloc:" + xfAllocPerFrame.ToString());
+        Check(GuiRuntime.ReadPixel(sid0, 160, 160) == unchecked((int)0xFFE05040), "p1_xf_center_pixel");
+
+        // 简单排序取 P99（第 49 项），门禁上限 < 16,667 us (60Hz)，实机 ~230 us
+        for (int i = 0; i < 50; i = i + 1) {
+            for (int j = i + 1; j < 50; j = j + 1) {
+                if (frameUs[j] < frameUs[i]) {
+                    long tmp = frameUs[i];
+                    frameUs[i] = frameUs[j];
+                    frameUs[j] = tmp;
+                }
+            }
+        }
+        Check(frameUs[49] < 16667L, "p1_2d_p99_budget:" + frameUs[49].ToString());
+
+        // GPU 路径零回读仿射合成校验
+        GateMockGpuDevice mock = new GateMockGpuDevice();
+        GuiGlBackend gpu = new GuiGlBackend(true, mock);
+        gpu.Context.DisallowRuntimeReadback = true;
+        GuiSurface dst = new GuiSurface(101, 128, 128, 0U);
+        GuiSurface layer = new GuiSurface(102, 64, 64, 0U);
+        gpu.ClearRect(dst, 0, 0, 128, 128, 0xFF000000U);
+        gpu.ClearRect(layer, 0, 0, 64, 64, 0xFFFF0000U);
+        gpu.CompositeSurfaceMatrix(dst, layer, 64, 64, 64.0, 64.0, 16.0, 16.0, 112.0, 112.0, 0.866, -0.5, 0.5, 0.866, 1000);
+        gpu.Flush(dst);
+        Check(mock.ReadPixelsCount == 0 && gpu.Context.ReadbackCount == 0L && mock.DrawShapesCount >= 1, "p1_gpu_zero_readback_composite");
+        gpu.Dispose();
+        cv.Destroy();
+    }
+
+    // Phase 2 & 4: 3D->2D 共享纹理 16 槽零拷贝导入缓存 + 单帧纹理上传预算门控
+    static void TestPhase2And4ExternalBridgeAndUploadBudget() {
+        GateMockGpuDevice mock = new GateMockGpuDevice();
+        GuiGlBackend gpu = new GuiGlBackend(true, mock);
+        gpu.Context.DisallowRuntimeReadback = true;
+        GuiSurface dst = new GuiSurface(201, 256, 256, 0U);
+        gpu.ClearRect(dst, 0, 0, 256, 256, 0xFF101010U);
+        int uploadsBefore = mock.Uploads;
+
+        // 连续 64 帧合成同一 3D 原生共享纹理：仅首帧 Import 1 次，0 CPU 上传，0 回读，稳态 0 B/帧分配
+        Check(gpu.BlitExternalGpuTexture(dst, GpuExternalBackend.Metal, (nint)0x4D544C, (nint)0x9001, 512, 512, 0U, true, 0, 0, 256, 256), "p2_ext_blit_warm");
+        long a0 = GC.GetAllocatedBytesForCurrentThread();
+        for (int f = 0; f < 64; f = f + 1) {
+            Check(gpu.BlitExternalGpuTexture(dst, GpuExternalBackend.Metal, (nint)0x4D544C, (nint)0x9001, 512, 512, 0U, true, 0, 0, 256, 256), "p2_ext_blit_loop");
+        }
+        gpu.Flush(dst);
+        long extAllocPerFrame = (GC.GetAllocatedBytesForCurrentThread() - a0) / 64L;
+        Check(mock.ExternalImports == 1, "p2_ext_cached_single_import:" + mock.ExternalImports.ToString());
+        Check(mock.Uploads == uploadsBefore && mock.ReadPixelsCount == 0, "p2_ext_zero_copy");
+        Check(extAllocPerFrame == 0L, "p2_ext_zero_alloc:" + extAllocPerFrame.ToString());
+
+        gpu.Context.EvictExternalTexture((nint)0x9001);
+        Check(mock.DestroyedTextures >= 1, "p2_ext_evict");
+
+        // Phase 4: 单帧上传字节预算门控
+        gpu.Context.ResetFrameUploadBudget(1024L * 1024L);
+        Check(gpu.Context.TryConsumeUploadBudget(600L * 1024L), "p4_budget_first_ok");
+        Check(!gpu.Context.TryConsumeUploadBudget(600L * 1024L), "p4_budget_second_deferred");
+        Check(gpu.Context.FrameDeferredUploads == 1, "p4_budget_deferred_count");
+        gpu.Dispose();
+    }
+
+    static void TestDeferredPixels() {
+        int sid = GuiRuntime.CreateSurface(64, 64);
+        long owner = Thread.CurrentId();
+        int writes = 0;
+        Func<nint, int, int, bool> write = (dst, width, height) => {
+            if (Thread.CurrentId() != owner || width != 8 || height != 4) { return false; }
+            writes++;
+            for (int i = 0; i < width * height; i++) { NativeMemory.At<uint>(dst, i) = 0xFF2244BBU; }
+            return true;
+        };
+        Check(!GuiRuntime.TryDeferBlit(sid, 8, 4, 0, 0, 8, 4, write), "deferred-inline-fallback");
+        Check(GuiRuntime.SetRenderThreadEnabled(true), "deferred-start");
+        GuiRuntime.ResetRenderThreadSyncCount();
+        GuiRuntime.Clear(sid, unchecked((int)0xFF445566));
+        GuiRuntime.PushClip(sid, 2, 0, 60, 60);
+        Check(GuiRuntime.TryDeferBlit(sid, 8, 4, 0, 0, 8, 4, write), "deferred-record");
+        GuiRuntime.FillRect(sid, 4, 0, 4, 4, unchecked((int)0xFF11AA00));
+        GuiRuntime.PopClip(sid);
+        // 迫使命令和像素载荷分别扩容，失败的回调不能回放未写入的像素。
+        for (int i = 0; i < 4100; i++) { GuiRuntime.FillRect(sid, 31, 31, 1, 1, unchecked((int)0xFF112233)); }
+        Check(GuiRuntime.TryDeferBlit(sid, 256, 128, 0, 0, 64, 64, (dst, w, h) => { return false; }), "deferred-skip");
+        Check(GuiRuntime.TryDeferBlit(sid, 8, 4, 12, 0, 8, 4, write) && writes == 0, "deferred-order");
+        GuiRuntime.FlushCommandStream();
+        Check(writes == 2 && GuiRuntime.RenderThreadSyncCount() == 0L, "deferred-resolved-on-submit");
+        GuiRuntime.SetRenderThreadEnabled(false);
+        Check(GuiRuntime.ReadPixel(sid, 0, 1) == unchecked((int)0xFF445566)
+            && GuiRuntime.ReadPixel(sid, 2, 1) == unchecked((int)0xFF2244BB)
+            && GuiRuntime.ReadPixel(sid, 5, 1) == unchecked((int)0xFF11AA00)
+            && GuiRuntime.ReadPixel(sid, 13, 1) == unchecked((int)0xFF2244BB), "deferred-clip-overlay");
+        GuiRuntime.DestroySurface(sid);
+    }
+
+    // Phase 3: GuiCommandStream + GuiRenderThread 全异步录制零主线程同步阻塞
+    static void TestPhase3AsyncCommandStream() {
+        GuiRuntime.SetRenderBackend(0);
+        int sid = GuiRuntime.CreateSurface(256, 256);
+        int layerSid = GuiRuntime.CreateSurface(64, 64);
+        GuiRuntime.FillRect(layerSid, 0, 0, 64, 64, unchecked((int)0xFF33AA66));
+        nint srcBmp = GuiRuntime.SurfaceBitmap(layerSid);
+        Check(srcBmp != (nint)0, "p3_src_bmp");
+
+        bool started = GuiRuntime.SetRenderThreadEnabled(true);
+        Check(started && GuiRuntime.IsRenderThreadActive(), "p3_rt_started");
+        GuiRuntime.ResetRenderThreadSyncCount();
+
+        List<int> xs = new List<int>();
+        List<int> ys = new List<int>();
+        for (int i = 0; i < 32; i = i + 1) {
+            xs.Add(i * 6);
+            ys.Add(20 + (i % 5) * 8);
+        }
+        float[] cm = new float[20];
+        cm[0] = 1.0f; cm[6] = 1.0f; cm[12] = 1.0f; cm[18] = 1.0f;
+
+        GuiRuntime.Clear(sid, unchecked((int)0xFF12161F));
+        GuiRuntime.PushClip(sid, 4, 4, 248, 248);
+        for (int i = 0; i < 200; i = i + 1) {
+            GuiRuntime.FillRect(sid, (i * 7) % 200, (i * 5) % 200, 24, 18, unchecked((int)0x803388EE));
+        }
+        GuiRuntime.DrawPolylinePoints(sid, xs, ys, 32, unchecked((int)0xFFFFCC00), 2, 0);
+        GuiRuntime.BlurRect(sid, 16, 16, 64, 48, 6);
+        GuiRuntime.ColorMatrix(sid, 16, 16, 64, 48, cm);
+        GuiRuntime.BlitSurface(sid, layerSid, 96, 32, 0, 0, 48, 48);
+        GuiRuntime.CompositeSurfaceMatrix(sid, layerSid, 64, 64, 160.0, 160.0, 110.0, 110.0, 210.0, 210.0, 0.9, -0.2, 0.2, 0.9, 900);
+        GuiRuntime.BlitPixels(sid, srcBmp, 24, 140, 48, 48, 0, 0, 64, 64);
+        GuiRuntime.PopClip(sid);
+        GuiRuntime.ResetClip(sid);
+
+        long syncDuringRecord = GuiRuntime.RenderThreadSyncCount();
+        GuiRuntime.FlushCommandStream();
+        GuiRuntime.SetRenderThreadEnabled(false);
+        Check(syncDuringRecord == 0L, "p3_zero_main_thread_sync:" + syncDuringRecord.ToString());
+        Check(GuiRuntime.ReadPixel(sid, 100, 40) == unchecked((int)0xFF33AA66), "p3_async_replay_pixel");
+
+        GuiRuntime.DestroySurface(layerSid);
+        GuiRuntime.DestroySurface(sid);
+    }
+
+    // Phase 4: ImageCodec 异步预取 + Split-Lock 缓存命中零分配
+    static void TestPhase4AsyncImagePrefetch() {
+        int w = 32;
+        int h = 32;
+        nint raw = NativeMemory.Alloc((long)(w * h * 4));
+        for (int i = 0; i < w * h; i = i + 1) {
+            NativeMemory.At<uint>(raw, (long)i) = 0xFF2288CCU;
+        }
+        byte[] png = ImageCodec.EncodeArgb(raw, w, h, w, 1, 90);
+        NativeMemory.Free(raw);
+        Check(png != null && png.Length > 32, "p4_encode_png");
+
+        string tmpPath = Path.Combine(Path.GetTempPath(), "zan_stutter_gate_" + Stopwatch.GetMicroseconds().ToString() + ".png");
+        File.WriteAllBytes(tmpPath, png);
+        ImageCodec.Evict(tmpPath);
+
+        bool immediate = ImageCodec.PrefetchAsync(tmpPath, 0);
+        int spins = 0;
+        while (((!immediate && !ImageCodec.IsReady(tmpPath)) || ImageCodec.PendingAsyncCount() > 0) && spins < 500) {
+            Thread.Sleep(2);
+            spins = spins + 1;
+        }
+        Thread.Sleep(2);
+        Check(ImageCodec.IsReady(tmpPath) && ImageCodec.PendingAsyncCount() == 0, "p4_async_ready");
+        Check(ImageCodec.Width(tmpPath) == w && ImageCodec.Height(tmpPath) == h, "p4_async_dims");
+
+        // 预热一次后，连续 200 次 View 缓存命中应极快且零像素缓冲重分配
+        nint v0 = ImageCodec.View(tmpPath);
+        Check(v0 != (nint)0, "p4_view_nonnull");
+        long a0 = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 200; i = i + 1) {
+            Check(ImageCodec.View(tmpPath) == v0, "p4_view_stable");
+        }
+        long hitAlloc = GC.GetAllocatedBytesForCurrentThread() - a0;
+        Check(hitAlloc <= 128L, "p4_cache_hit_zero_alloc:" + hitAlloc.ToString());
+
+        ImageCodec.Evict(tmpPath);
+        try { File.Delete(tmpPath); } catch (Exception) {}
+    }
+
+    // Phase 5: 3D 紧急 1 帧动态分辨率降级 + SoftRaster3D 12 核无锁几何池稳态极低分配
+    static void TestPhase5DrsAndSoftPool() {
+        RenderScaleController3D sc = new RenderScaleController3D();
+        sc.EnableDynamic(RenderDeviceTier3D.DesktopBalanced, 120.0f);
+        RenderQualityBudget3D budget = sc.DynamicBudget();
+        float s0 = budget.RenderScale;
+        float lod0 = budget.LodBias;
+        // 单帧 20.0ms 尖峰（>= 8.33ms * 1.65）：必须在 1 帧内立即触发分辨率下调，且不提前抬高 LodBias
+        sc.SampleFrameMs(20.0f);
+        Check(budget.RenderScale < s0 && Math.Abs(budget.LodBias - lod0) < 1e-4f, "p5_drs_1frame_emergency_drop");
+
+        GuiRuntime.SetRenderBackend(0);
+        int sid = GuiRuntime.CreateSurface(320, 180);
+        SoftRenderer3D soft = new SoftRenderer3D();
+        Mesh3D cubeMesh = new Mesh3D();
+        cubeMesh.AddCube();
+        int cube = soft.RegisterMesh(cubeMesh);
+        SceneNode root = new SceneNode("root");
+        for (int i = 0; i < 64; i = i + 1) {
+            SceneNode n = new SceneNode("c");
+            n.MeshKey = cube;
+            n.BoundsRadius = 0.9f;
+            n.Material = Material.Solid(0.4f, 0.7f, 0.9f);
+            n.SetPosition((float)((i % 8) - 4) * 1.6f, (float)((i / 8) - 4) * 1.2f, -10.0f);
+            root.AddChild(n);
+        }
+        Camera3D cam = new Camera3D();
+        cam.Position = new Vector3(0.0f, 0.0f, 4.0f);
+        cam.Target = new Vector3(0.0f, 0.0f, -10.0f);
+        cam.SetViewport(320, 180);
+        RenderPlan plan = new RenderPlan(cam);
+
+        // 预热 3 帧使几何池槽位就绪
+        for (int w = 0; w < 3; w = w + 1) {
+            plan.Build(root);
+            Check(soft.Render(plan, sid, 0, 0, 320, 180, unchecked((int)0xFF101418)) > 0, "p5_soft_warm");
+        }
+        long a0 = GC.GetAllocatedBytesForCurrentThread();
+        for (int f = 0; f < 12; f = f + 1) {
+            plan.Build(root);
+            soft.Render(plan, sid, 0, 0, 320, 180, unchecked((int)0xFF101418));
+        }
+        long softAllocPerFrame = (GC.GetAllocatedBytesForCurrentThread() - a0) / 12L;
+        // 旧实现每帧分配 ~18,000 B；无锁几何池精修后稳态 ~192 B/帧（门禁锁死 <= 1024 B/帧）
+        Check(softAllocPerFrame <= 1024L, "p5_soft_pool_alloc:" + softAllocPerFrame.ToString());
+
+        soft.Dispose();
+        GuiRuntime.DestroySurface(sid);
+    }
+
+    static void Main() {
+        TestPhase1AffineAndResize();
+        TestPhase2And4ExternalBridgeAndUploadBudget();
+        TestPhase3AsyncCommandStream();
+        TestDeferredPixels();
+        TestPhase4AsyncImagePrefetch();
+        TestPhase5DrsAndSoftPool();
+        Console.WriteLine("PASS gui_render3d_stutter_gate");
+    }
+}

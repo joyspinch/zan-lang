@@ -1,0 +1,108 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+namespace Zan.Gui.DataTable;
+
+// 独立的逐页导出。同步 Execute 读取同一版本下的查询，完全不切换表格视口。
+public static class QueryCsvExport {
+    public static bool Save(DataTableState st, List<DataColumn> cols, QueryDataSource src,
+                            QueryDescriptor query, string path, DataTableExportProgress progress) {
+        st.exportError = "";
+        string temp = DataTable.ExportTempPath(path);
+        StreamWriter writer = null;
+        bool ok = false;
+        try {
+            if (src == null || !src.CanExport() || query == null) {
+                st.exportError = DataTable.T("Export denied or no query", "无导出权限或未指定查询");
+            } else {
+                QueryPlanContract plan = src.BuildQueryPlan(query);
+                List<int> visible = DataTable.ClipboardCols(st, cols, 0, cols.Count - 1, false);
+                if (plan == null || !plan.IsValid() || plan.HasResidual() || visible.Count == 0) {
+                    st.exportError = DataTable.T("Incomplete query plan or no visible columns", "查询计划不完整或没有可见列");
+                } else {
+                    QueryRequestToken anchor = src.ExportToken(query);
+                    writer = new StreamWriter(temp);
+                    string error = QueryCsvExport.WritePages(writer, cols, visible, src, query, anchor, progress);
+                    writer.Close();
+                    writer = null;
+                    if (error != "") { st.exportError = error; }
+                    else if ((progress != null && progress.Cancelled()) || !src.ExportCurrent(anchor)
+                        || query.QueryJson() != anchor.QueryText()) {
+                        st.exportError = DataTable.T("Cancelled or data changed", "已取消或数据已变化");
+                    } else { File.Move(temp, path, true); ok = true; }
+                }
+            }
+        } catch (Exception ex) { st.exportError = ex.Message; }
+        finally {
+            if (writer != null) { writer.Close(); }
+            if (!ok && File.Exists(temp)) { File.Delete(temp); }
+        }
+        if (progress != null) { progress.OnDone(ok, st.exportError); }
+        return ok;
+    }
+
+    static string WritePages(StreamWriter writer, List<DataColumn> cols, List<int> visible,
+                             QueryDataSource src, QueryDescriptor query, QueryRequestToken anchor,
+                             DataTableExportProgress progress) {
+        string changed = DataTable.T("Cancelled or data changed", "已取消或数据已变化");
+        string invalid = DataTable.T("Invalid query page", "查询页不完整或身份不匹配");
+        writer.Write(Encoding.Utf8FromCodePoint(65279));
+        for (int c = 0; c < visible.Count; c = c + 1) {
+            if (c > 0) { writer.Write(","); }
+            writer.Write(DataTable.CsvField(cols[visible[c]].title));
+        }
+        writer.Write("\r\n");
+        int start = 0;
+        int total = -1;
+        string cursor = "";
+        Dictionary<string, bool> cursors = new Dictionary<string, bool>();
+        while (true) {
+            if ((progress != null && progress.Cancelled()) || !src.ExportCurrent(anchor)
+                || query.QueryJson() != anchor.QueryText()) { return changed; }
+            QueryViewport viewport = new QueryViewport(start, src.PageSize(), cursor);
+            QueryRequestToken token = src.ExportToken(query);
+            QueryResult result = src.Execute(query, viewport, token);
+            if (result == null) { return DataTable.T("Synchronous page export unsupported", "数据源不支持同步分页导出"); }
+            if (!src.ExportCurrent(anchor) || !src.ExportCurrent(token)) { return changed; }
+            if (result.Failed() || !result.Matches(token) || !result.MatchesViewport(viewport)) { return invalid; }
+            if (result.TotalKnown()) {
+                if (total >= 0 && total != result.Total()) { return changed; }
+                total = result.Total();
+            }
+            if (result.Count() > 2147483646 - start || total > 2147483646) { return invalid; }
+            int end = start + result.Count();
+            if (total >= 0 && (end > total || (end == total && result.HasMore()))) { return invalid; }
+            bool more = total >= 0 ? end < total : result.HasMore();
+            if (more && result.Count() == 0) { return invalid; }
+            if (start == 0 && progress != null) { progress.OnStart(total + 1); }
+            List<DataRow> rows = new List<DataRow>();
+            for (int i = 0; i < result.Count(); i = i + 1) {
+                DataRow cells = result.Rows()[i].Cells();
+                if (cells == null) { return invalid; }
+                rows.Add(cells);
+            }
+            RowListSource page = new RowListSource(rows);
+            for (int r = 0; r < rows.Count; r = r + 1) {
+                if (progress != null && progress.Cancelled()) { return changed; }
+                StringBuilder line = new StringBuilder();
+                for (int p = 0; p < visible.Count; p = p + 1) {
+                    if (p > 0) { line.Append(","); }
+                    line.Append(DataTable.CsvField(DataTable.CellTextRouted(cols, page, r, visible[p])));
+                }
+                line.Append("\r\n");
+                writer.Write(line.ToString());
+            }
+            if (progress != null) { progress.OnProgress(end + 1, total + 1); }
+            if (!more) { return ""; }
+            cursor = result.Continuation();
+            if (cursor != "") {
+                if (cursors.ContainsKey(cursor)) { return invalid; }
+                cursors[cursor] = true;
+            }
+            start = end;
+        }
+        return invalid;
+    }
+}

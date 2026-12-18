@@ -1,0 +1,285 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Lsp;
+
+// Resolves `zan.proj` project boundaries and tracks on-disk manifest creation/rename/deletion.
+public class LspProjectScope {
+    private Dictionary<string, bool> watchedManifests;
+    private List<string> watchedOrder;
+    private bool initialPollDone;
+    private bool pendingManifestChange;
+
+    public LspProjectScope() {
+        this.watchedManifests = new Dictionary<string, bool>();
+        this.watchedOrder = new List<string>();
+        this.initialPollDone = false;
+        this.pendingManifestChange = false;
+    }
+
+    public void ResetWatches() {
+        this.watchedManifests.Clear();
+        this.watchedOrder.Clear();
+        this.initialPollDone = false;
+        this.pendingManifestChange = false;
+    }
+
+    public bool HasPendingManifestChange() {
+        return this.pendingManifestChange;
+    }
+
+    private void RecordManifestWatch(string manifestPath, bool exists) {
+        string norm = LspProjectScope.NormPath(manifestPath);
+        if (norm.Length == 0) { return; }
+        bool prev = false;
+        if (this.watchedManifests.TryGetValue(norm, out prev)) {
+            if (prev != exists) {
+                this.watchedManifests[norm] = exists;
+                this.pendingManifestChange = true;
+            }
+            return;
+        }
+        this.watchedOrder.Add(norm);
+        this.watchedManifests[norm] = exists;
+    }
+
+    // Finds the nearest ancestor directory containing `zan.proj` (walking up to workspaceRoot if inside it).
+    // Returns "" for loose files that are not owned by any `zan.proj` project.
+    public string FindProjectRoot(string filePath, string workspaceRoot) {
+        if (filePath == null || filePath.Length == 0) { return ""; }
+        string normFile = LspProjectScope.NormPath(filePath);
+        string normWs = LspProjectScope.NormPath(workspaceRoot);
+        bool insideWs = normWs.Length > 0 && LspProjectScope.PathIsUnderOrEqual(normWs, normFile);
+
+        string cur = LspProjectScope.ParentDir(normFile);
+        int guard = 0;
+        while (cur.Length > 0 && guard < 64) {
+            guard = guard + 1;
+            string manifest = cur + "/zan.proj";
+            bool exists = File.Exists(manifest);
+            if (insideWs) {
+                this.RecordManifestWatch(manifest, exists);
+            }
+            if (exists) {
+                return cur;
+            }
+            if (insideWs && LspProjectScope.PathsEqual(cur, normWs)) {
+                break;
+            }
+            string parent = LspProjectScope.ParentDir(cur);
+            if (parent.Length == 0 || LspProjectScope.PathsEqual(parent, cur)) {
+                break;
+            }
+            cur = parent;
+        }
+        return "";
+    }
+
+    // Collects disk `.zan` files belonging to the same project root (or loose workspace group if projectRoot == "").
+    public List<string> CollectProjectDiskFiles(
+        string projectRoot,
+        string workspaceRoot,
+        string stdlibRoot,
+        List<LspDocument> openDocs,
+        int maxFiles
+    ) {
+        List<string> result = new List<string>();
+        HashSet<string> seen = new HashSet<string>();
+        string normProj = LspProjectScope.NormPath(projectRoot);
+        string normWs = LspProjectScope.NormPath(workspaceRoot);
+        string normStd = LspProjectScope.NormPath(stdlibRoot);
+
+        if (normProj.Length > 0) {
+            this.RecordManifestWatch(normProj + "/zan.proj", File.Exists(normProj + "/zan.proj"));
+            this.CollectDirBounded(normProj, true, normStd, result, seen, maxFiles);
+            return result;
+        }
+
+        // Loose workspace files (outside any `zan.proj` subtree).
+        if (normWs.Length > 0 && Directory.Exists(normWs)) {
+            bool hasStdlibSibling = Directory.Exists(normWs + "/stdlib/System");
+            if (!hasStdlibSibling) {
+                this.CollectDirBounded(normWs, true, normStd, result, seen, maxFiles);
+            }
+        }
+
+        // Also include direct sibling `.zan` files of open loose documents (if not under a `zan.proj`).
+        if (openDocs != null) {
+            for (int i = 0; i < openDocs.Count; i = i + 1) {
+                if (result.Count >= maxFiles) { break; }
+                string fp = openDocs[i].FilePath;
+                if (fp.Length == 0) { continue; }
+                string docProj = this.FindProjectRoot(fp, normWs);
+                if (docProj.Length > 0) { continue; }
+                string dir = LspProjectScope.ParentDir(LspProjectScope.NormPath(fp));
+                if (dir.Length == 0 || !Directory.Exists(dir)) { continue; }
+                if (normStd.Length > 0 && LspProjectScope.PathIsUnderOrEqual(normStd, dir)) { continue; }
+                List<string> siblings = Directory.GetFiles(dir, "*.zan", false);
+                for (int j = 0; j < siblings.Count; j = j + 1) {
+                    if (result.Count >= maxFiles) { break; }
+                    string nf = LspProjectScope.NormPath(siblings[j]);
+                    string key = LspProjectScope.CompareKey(nf);
+                    if (seen.Add(key)) {
+                        result.Add(nf);
+                    }
+                }
+            }
+        }
+
+        return result;
+    }
+
+    // Polls all watched `zan.proj` paths (and refreshes subdirectory watches under workspaceRoot).
+    // Returns true if any manifest appeared or disappeared since the last check.
+    public bool PollManifestsChanged(string workspaceRoot) {
+        bool changed = this.pendingManifestChange;
+        this.pendingManifestChange = false;
+        for (int i = 0; i < this.watchedOrder.Count; i = i + 1) {
+            string path = this.watchedOrder[i];
+            bool prev = false;
+            if (!this.watchedManifests.TryGetValue(path, out prev)) { continue; }
+            bool cur = File.Exists(path);
+            if (cur != prev) {
+                this.watchedManifests[path] = cur;
+                changed = true;
+            }
+        }
+
+        // Also scan workspace subdirectories (skipping giant repo roots) so newly created manifests are noticed.
+        string normWs = LspProjectScope.NormPath(workspaceRoot);
+        if (normWs.Length > 0 && Directory.Exists(normWs) && !Directory.Exists(normWs + "/stdlib/System")) {
+            int budget = 256;
+            bool scanChanged = this.ScanManifestsRecursive(normWs, ref budget);
+            if (this.initialPollDone && scanChanged) {
+                changed = true;
+            }
+            this.initialPollDone = true;
+        }
+        return changed;
+    }
+
+    private bool ScanManifestsRecursive(string dir, ref int budget) {
+        if (budget <= 0 || !Directory.Exists(dir)) { return false; }
+        budget = budget - 1;
+        bool changed = false;
+
+        string manifest = dir + "/zan.proj";
+        string normM = LspProjectScope.NormPath(manifest);
+        bool exists = File.Exists(normM);
+        bool prev = false;
+        if (this.watchedManifests.TryGetValue(normM, out prev)) {
+            if (prev != exists) {
+                this.watchedManifests[normM] = exists;
+                changed = true;
+            }
+        } else {
+            this.RecordManifestWatch(normM, exists);
+            if (exists) { changed = true; }
+        }
+
+        List<string> subDirs = Directory.GetDirectoryPaths(dir);
+        for (int i = 0; i < subDirs.Count; i = i + 1) {
+            if (budget <= 0) { break; }
+            string sub = LspProjectScope.NormPath(subDirs[i]);
+            string name = Path.GetFileName(sub);
+            if (LspProjectScope.IsSkippedDir(name)) { continue; }
+            if (this.ScanManifestsRecursive(sub, ref budget)) {
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    private void CollectDirBounded(
+        string dir,
+        bool isRoot,
+        string normStd,
+        List<string> outFiles,
+        HashSet<string> seen,
+        int maxFiles
+    ) {
+        if (dir == null || dir.Length == 0 || outFiles.Count >= maxFiles || !Directory.Exists(dir)) {
+            return;
+        }
+        if (normStd.Length > 0 && LspProjectScope.PathIsUnderOrEqual(normStd, dir)) {
+            return;
+        }
+
+        List<string> direct = Directory.GetFiles(dir, "*.zan", false);
+        for (int i = 0; i < direct.Count; i = i + 1) {
+            if (outFiles.Count >= maxFiles) { return; }
+            string nf = LspProjectScope.NormPath(direct[i]);
+            string key = LspProjectScope.CompareKey(nf);
+            if (seen.Add(key)) {
+                outFiles.Add(nf);
+            }
+        }
+
+        List<string> subDirs = Directory.GetDirectoryPaths(dir);
+        for (int i = 0; i < subDirs.Count; i = i + 1) {
+            if (outFiles.Count >= maxFiles) { return; }
+            string sub = LspProjectScope.NormPath(subDirs[i]);
+            string name = Path.GetFileName(sub);
+            if (LspProjectScope.IsSkippedDir(name)) { continue; }
+
+            // Any child directory containing `zan.proj` is a separate project boundary!
+            string childManifest = sub + "/zan.proj";
+            bool hasManifest = File.Exists(childManifest);
+            this.RecordManifestWatch(childManifest, hasManifest);
+            if (hasManifest) {
+                continue;
+            }
+            this.CollectDirBounded(sub, false, normStd, outFiles, seen, maxFiles);
+        }
+    }
+
+    private static bool IsSkippedDir(string name) {
+        if (name == null || name.Length == 0) { return true; }
+        if ((name[0] & 255) == 46) { return true; }
+        return name == "build" || name == "_scratch" || name == "dist" || name == "node_modules" ||
+               name == "stdlib" || name == "tests" || name == "examples" || name == "templates" ||
+               name == "packages" || name == "bin" || name == "obj";
+    }
+
+    public static string NormPath(string path) {
+        if (path == null || path.Length == 0) { return ""; }
+        string s = ModuleLoader.NormalizePath(path);
+        while (s.Length > 1 && s.EndsWith("/")) {
+            if (s.Length == 3 && (s[1] & 255) == 58) { break; }
+            s = s.Substring(0, s.Length - 1);
+        }
+        return s;
+    }
+
+    public static string ParentDir(string normPath) {
+        if (normPath == null || normPath.Length == 0) { return ""; }
+        string p = Path.GetDirectoryName(normPath);
+        if (p == null || p.Length == 0) { return ""; }
+        return LspProjectScope.NormPath(p);
+    }
+
+    public static string CompareKey(string normPath) {
+        if (normPath == null) { return ""; }
+        #if WINDOWS
+        return normPath.ToLower();
+        #else
+        return normPath;
+        #endif
+    }
+
+    public static bool PathsEqual(string a, string b) {
+        return LspProjectScope.CompareKey(LspProjectScope.NormPath(a)) ==
+               LspProjectScope.CompareKey(LspProjectScope.NormPath(b));
+    }
+
+    public static bool PathIsUnderOrEqual(string root, string path) {
+        string r = LspProjectScope.CompareKey(LspProjectScope.NormPath(root));
+        string p = LspProjectScope.CompareKey(LspProjectScope.NormPath(path));
+        if (r.Length == 0 || p.Length == 0) { return false; }
+        if (p == r) { return true; }
+        if (r.EndsWith("/")) { return p.StartsWith(r); }
+        return p.StartsWith(r + "/");
+    }
+}

@@ -1,0 +1,125 @@
+using System;
+using System.Collections;
+using Zan.Data;
+using Zan.Data.Orm;
+using Zan.Json;
+using Zan.Mvc.Model.Oa;
+
+namespace Zan.Mvc;
+
+/* IM 实时层（T13，架构定案）：落库为准 + 每 worker 扫描水位 + 本 worker
+   NotifyHub 扇出。不建 sys_seq、不建跨 worker ChatHub、不开第二条 WS——
+   oa_message 表即总线：每个 worker 跑同款扫描协程，按内存水位 lastId 之上的
+   id 增量扫新落库行，各自只推本地 NotifyHub 注册表命中的连接。水位相同、
+   扇出目标互斥（同用户连接只登记在单个 worker），天然不重复，无需抢占式
+   置位——CalendarRemind 的 UPDATE 抢占适合「唯一执行权」场景（提醒只能发
+   一遍），不适合路由：抢到的 worker 若不持有目标连接，该行永远推不出去。
+   扫描谓词不带 tenantId（后台无请求上下文），逐行按行上 tenantId 装载
+   payload（CalendarRemind / Engine.Note 同款纪律）。
+   Init 取 MAX(id) 作水位初值——worker 重启不重推历史（落库为准：离线消息
+   由 Messages.Chat 打开会话时批量呈现并清已读，实时层只管「在线期间新增」，
+   已读回执实时化（本单）：oa_message_event 表是回执总线，SweepEvents
+   同款水位扫描向消息发送方扇出 type="ack"/"read" 帧（对端收帧即 Ack、
+   打开/会话内新消息即 Read，见 Messages 控制器）。 */
+public class MessageRelay {
+    /* 拍间隔（毫秒）：1s 一拍，验收口径 ≤2s 可达（1s 拍 + 索引读）。 */
+    static int IntervalMs = 1000;
+    /* 单拍扫描上限：突发超量时余量下拍续扫（水位只前进不回退）。 */
+    static int BatchSize = 200;
+
+    /* worker 内存水位：已扇出的最大 oa_message.id；-1 = 尚未 Init。 */
+    static long lastId = -1;
+    /* 回执事件水位：已扇出的最大 oa_message_event.id。 */
+    static long lastEvId = -1;
+
+    /* 启动期显式对齐初始水位：服务对外接收请求前锁定已有最大 id 为历史水位，
+       避免首拍执行延迟导致在首拍前由在线连接触发的新消息/新回执被误当作历史跳过。 */
+    static async void InitWatermark(IDbConnection db) {
+        IZanSql fsql = ZanSql.FromConnection(db);
+        if (MessageRelay.lastId < 0) {
+            OaMessage last = await fsql.Select<OaMessage>()
+                .OrderByDescending(a => a.id).FirstAsync();
+            MessageRelay.lastId = last == null ? 0 : last.id;
+        }
+        if (MessageRelay.lastEvId < 0) {
+            OaMessageEvent lastEv = await fsql.Select<OaMessageEvent>()
+                .OrderByDescending(a => a.id).FirstAsync();
+            MessageRelay.lastEvId = lastEv == null ? 0 : lastEv.id;
+        }
+    }
+
+    static async void Loop() {
+        IZanSql fsql = AppServices.Current()?.Orm();
+        while (true) {
+            await Task.Delay(MessageRelay.IntervalMs);
+            if (fsql == null) { continue; }
+            await MessageRelay.Sweep(fsql);
+            await MessageRelay.SweepEvents(fsql);
+        }
+    }
+
+    static async void Sweep(IZanSql fsql) {
+        /* 首拍 Init：水位对齐当前 MAX(id)，历史不推。 */
+        if (MessageRelay.lastId < 0) {
+            OaMessage last = await fsql.Select<OaMessage>()
+                .OrderByDescending(a => a.id).FirstAsync();
+            MessageRelay.lastId = last == null ? 0 : last.id;
+            return;
+        }
+        long mark = MessageRelay.lastId;
+        List<OaMessage> rows = await fsql.Select<OaMessage>()
+            .Where(a => a.id > mark)
+            .OrderBy(a => a.id).Take(MessageRelay.BatchSize).ToListAsync();
+        for (int i = 0; i < rows.Count; i = i + 1) {
+            OaMessage r = rows[i];
+            MessageRelay.lastId = r.id;
+            JsonWriter w = new JsonWriter();
+            w.WriteStartObject();
+            w.WriteProperty("type", "message");
+            w.WriteProperty("id", r.id.ToString());
+            w.WriteProperty("tenantId", r.tenantId.ToString());
+            w.WriteProperty("fromId", r.fromId.ToString());
+            w.WriteProperty("content", r.content);
+            w.WriteProperty("createdAt", r.createdAt.ToString());
+            w.WriteProperty("excerpt", MessageRelay.Excerpt(r.content, 50));
+            w.WriteEndObject();
+            await NotifyHub.PushTyped(r.toId, "message", w.ToJson());
+        }
+    }
+
+    /* 回执扇出：向消息发送方（ev.fromId）推 type="ack"/"read" 帧。
+       ack 帧只带 msgId（对端点亮该条「已送达」）；read 帧带「读到为止」
+       的 msgId（对端把 ≤ 该 id 的自己发的消息全部点亮「已读」）与行为方
+       byId（发送方打开着谁的会话由对端页面自行比对）。首拍 Init 水位对齐
+       MAX(id)，重启不重推历史。 */
+    static async void SweepEvents(IZanSql fsql) {
+        if (MessageRelay.lastEvId < 0) {
+            OaMessageEvent last = await fsql.Select<OaMessageEvent>()
+                .OrderByDescending(a => a.id).FirstAsync();
+            MessageRelay.lastEvId = last == null ? 0 : last.id;
+            return;
+        }
+        long mark = MessageRelay.lastEvId;
+        List<OaMessageEvent> evs = await fsql.Select<OaMessageEvent>()
+            .Where(a => a.id > mark)
+            .OrderBy(a => a.id).Take(MessageRelay.BatchSize).ToListAsync();
+        for (int i = 0; i < evs.Count; i = i + 1) {
+            OaMessageEvent e = evs[i];
+            MessageRelay.lastEvId = e.id;
+            string eventType = e.kind == 1 ? "ack" : "read";
+            JsonWriter w = new JsonWriter();
+            w.WriteStartObject();
+            w.WriteProperty("type", eventType);
+            w.WriteProperty("msgId", e.msgId.ToString());
+            w.WriteProperty("by", e.toId.ToString());
+            w.WriteEndObject();
+            await NotifyHub.PushTyped(e.fromId, eventType, w.ToJson());
+        }
+    }
+
+    /* 单行摘要（Messages.Excerpt 同款，行内实现——Framework 不反向依赖控制器层）。 */
+    static string Excerpt(string s, int max) {
+        string t = s.Replace("\r\n", " ").Replace("\n", " ").Replace("\r", " ");
+        return t.Length > max ? t.Substring(0, max) + "…" : t;
+    }
+}

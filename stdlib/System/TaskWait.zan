@@ -1,0 +1,53 @@
+using System.Threading;
+
+namespace System;
+
+// One deadline for the batch. Only the private gate is signalled on cancellation.
+internal static class TaskWait {
+    [DllImport("crt", EntryPoint = "zan_join_watch_new")]
+    private static extern long WatchNew(int count, int all);
+    [DllImport("crt", EntryPoint = "zan_join_bind")]
+    private static extern int Bind(long entry, Task task, int index);
+
+    // Register synchronously. The owned join takes over after the last bind.
+    private static Task<int> Watch(Task[] tasks, int next, Task stop) {
+        long entry = WatchNew(tasks.Length - next + 1, 1);
+        try {
+            for (int i = next; i < tasks.Length; i++) { Bind(entry, tasks[i], i); }
+            Bind(entry, stop, -1);
+        } catch {
+            Task.JoinCancel(entry);
+            throw;
+        }
+        return Task.JoinWaitOwned(entry);
+    }
+
+    internal static async Task<bool> AllCompleted(Task[] tasks, int milliseconds, CancellationToken token) {
+        int next = 0;
+        while (next < tasks.Length && Task.CheckCompleted((object)tasks[next]) != 0) { next++; }
+        if (next == tasks.Length) { return true; }
+        if (token != null) { token.ThrowIfCancellationRequested(); }
+        if (milliseconds == 0) { return false; }
+
+        using var gate = new Gate();
+        using var registration = token == null || token == CancellationToken.None ? null : token.Register(gate.Signal);
+        Task stop = gate.Wait(milliseconds);
+        int result = await Watch(tasks, next, stop);
+        if (result == 2) {
+            // Cooperative targets without a join-ready hook.
+            while (next < tasks.Length && Task.CheckCompleted((object)stop) == 0) {
+                if (Task.CheckCompleted((object)tasks[next]) != 0) { next++; }
+                else { await Task.Delay(1); }
+            }
+            result = next == tasks.Length ? 1 : 0;
+        }
+        if (result == 0) {
+            if (token != null) { token.ThrowIfCancellationRequested(); }
+            return false;
+        }
+        // Drain the losing wait, including an infinite cancellation-only wait.
+        gate.Signal();
+        await stop;
+        return true;
+    }
+}

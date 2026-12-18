@@ -1,0 +1,727 @@
+using System;
+using Zan.Linq;
+using System.Collections.Generic;
+
+class LinqPerfTest {
+    static int pass = 0;
+    static int fail = 0;
+
+    static void Check(string name, bool ok) {
+        if (ok) { pass = pass + 1; }
+        else { fail = fail + 1; Console.WriteLine("FAIL: " + name); }
+    }
+
+    static int visits;
+    static bool Visit(int x) { visits = visits + 1; return true; }
+
+    // 对照即时求值的 List 算子，穷举五种操作的所有四步排列（含重复）。
+    static bool SameWindows(List<int> input) {
+        for (int code = 0; code < 625; code = code + 1) {
+            int plan = code;
+            List<int> expected = input;
+            Stream<int> actual = input.AsStream();
+            for (int step = 0; step < 4; step = step + 1) {
+                int op = plan % 5;
+                plan = plan / 5;
+                if (op == 0) { expected = expected.Skip(1); actual.Skip(1); }
+                else if (op == 1) { expected = expected.Take(3); actual.Take(3); }
+                else if (op == 2) { expected = expected.Distinct(); actual.Distinct(); }
+                else if (op == 3) {
+                    expected = expected.Where((int x) => x != 2);
+                    actual.Where((int x) => x != 2);
+                } else {
+                    expected = expected.TakeWhile((int x) => x != 2);
+                    actual.TakeWhile((int x) => x != 2);
+                }
+            }
+            if (!expected.SequenceEqual(actual.ToList()) || expected.Count != actual.Count()
+                || actual.FirstOrDefault(-1) != (expected.Count == 0 ? -1 : expected[0])
+                || actual.LastOrDefault(-1) != (expected.Count == 0 ? -1 : expected[expected.Count - 1])) {
+                Console.WriteLine("failed stream plan " + Convert.ToString(code));
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static void CheckStreams() {
+        List<int> xs = new List<int>() { 1, 1, 2, 3, 4, 5 };
+        Check("eager parity", SameWindows(xs));
+        Stream<int> page = xs.AsStream().Take(4).Skip(2);
+        Check("bounded skip", page.Count() == 2 && page.First() == 2 && page.Last() == 3
+            && page.ElementAtOrDefault(2, -1) == -1 && page.ToList().Count == 2);
+        Check("saturated skip", !page.Clone().Skip(2147483647).Take(1).Any()
+            && !xs.AsStream().Skip(2147483647).Skip(1).Any());
+        Stream<int> mixed = xs.AsStream().Skip(1).Distinct().Take(3).Where((int x) => x > 1);
+        Check("stage order", mixed.Count() == 2 && mixed.First() == 2 && mixed.Last() == 3
+            && mixed.ElementAt(1) == 3 && !mixed.Any((int x) => x > 3) && mixed.All((int x) => x > 1));
+        List<int> projected = mixed.Select<int>((int x) => x * 2).ToList();
+        Check("stage projection", projected.Count == 2 && projected[0] == 4 && projected[1] == 6);
+        Stream<int> clone = mixed.Clone().Take(1).Where((int x) => x == 3);
+        int sum = 0;
+        foreach (int x in mixed) { sum = sum + x; }
+        Check("independent cursors", sum == 5 && !clone.Any() && mixed.ToList().Count == 2);
+        Check("filtered takewhile", xs.AsStream().Where((int x) => x != 2).TakeWhile((int x) => x != 2).Count() == 5);
+        Check("distinct position", xs.AsStream().Take(2).Distinct().Count() == 1
+            && xs.AsStream().Distinct().Skip(1).Distinct().First() == 2);
+        visits = 0;
+        Stream<int> stop = xs.AsStream().Where(LinqPerfTest.Visit).Take(2).Where((int x) => x > 1);
+        Check("upstream stop", !stop.Any() && visits == 2);
+        Check("empty stop", stop.Take(0).Count() == 0 && visits == 2);
+        visits = 0;
+        Check("filtered window count", xs.AsStream().Where(LinqPerfTest.Visit).Skip(1).Take(2).Count() == 2 && visits == 3);
+        List<int> nil = null;
+        List<int> right = new List<int>() { 3, 1, 1 };
+        List<int> common = xs.Intersect(right);
+        List<int> diff = xs.Except(right);
+        Check("set order", common.Count == 2 && common[0] == 1 && common[1] == 3
+            && diff.Count == 3 && diff[0] == 2 && diff[2] == 5);
+        Check("null sets", Enumerable.Union<int>(nil, right).Count == 2 && xs.Except(nil).Count == 5
+            && xs.Intersect(nil).Count == 0);
+        List<string> words = new List<string>() { "x", "x", "y" };
+        List<string> keys = new List<string>() { "y", "z" };
+        Check("string sets", words.UnionStr(keys).Count == 3 && words.ExceptStr(keys).Count == 1
+            && words.IntersectStr(keys)[0] == "y");
+    }
+
+    // 五个不同的源下标，穷举三种键的分布，对照稳定排序检查截断点的同键顺序。
+    static bool StablePrefixes() {
+        List<int> rows = new List<int>() { 0, 1, 2, 3, 4 };
+        int[] keys = new int[5];
+        for (int code = 0; code < 243; code++) {
+            int plan = code;
+            for (int i = 0; i < 5; i++) {
+                int digit = plan % 3;
+                keys[i] = digit == 0 ? (-2147483647 - 1) : (digit == 1 ? 0 : 2147483647);
+                plan = plan / 3;
+            }
+            List<int> asc = rows.OrderBy<int>((int i) => keys[i]);
+            List<int> desc = rows.OrderByDescending<int>((int i) => keys[i]);
+            for (int k = -1; k <= 6; k++) {
+                List<int> low = rows.TakeTop<int>((int i) => keys[i], k);
+                List<int> high = rows.TakeTopDescending<int>((int i) => keys[i], k);
+                if (!low.SequenceEqual(asc.Take(k)) || !high.SequenceEqual(desc.Take(k))) { return false; }
+            }
+        }
+        return rows[0] == 0 && rows[4] == 4;
+    }
+
+    // 按键值分组逐行构造期望下标，独立检查同键行的顺序和跨字节的符号位。
+    static bool StableOrdering(int n) {
+        List<int> rows = new List<int>();
+        List<int> keys = new List<int>();
+        List<long> wide = new List<long>();
+        int[] ints = new int[] { -2147483647 - 1, -1, 0, 256, 2147483647 };
+        long[] longs = new long[] { -9223372036854775807L - 1L, -1L, 9007199254740992L,
+            9007199254740993L, 9223372036854775807L };
+        for (int i = 0; i < n; i++) {
+            int group = (i * 3 + 2) % 5;
+            rows.Add(i); keys.Add(ints[group]); wide.Add(longs[group]);
+        }
+        List<int> asc = new List<int>();
+        List<int> desc = new List<int>();
+        for (int g = 0; g < 5; g++) {
+            for (int i = 0; i < n; i++) {
+                if (keys[i] == ints[g]) { asc.Add(i); }
+                if (keys[i] == ints[4 - g]) { desc.Add(i); }
+            }
+        }
+        // 所有键只有一个位段不同，最后一次分配的结果留在另一块缓冲区。
+        List<int> narrow = rows.OrderBy((int i) => ((i * 3 + 2) % 5) << 16);
+        return narrow.SequenceEqual(asc) && rows.OrderByKeysInt(keys).SequenceEqual(asc)
+            && rows.OrderByDescending((int i) => keys[i]).SequenceEqual(desc)
+            && rows.OrderByKeysLong(wide).SequenceEqual(asc)
+            && rows.OrderByKeysLongDescending(wide).SequenceEqual(desc);
+    }
+
+    static void CheckOrdering() {
+        Check("stable signed ordering", StableOrdering(48) && StableOrdering(49)
+            && StableOrdering(255) && StableOrdering(256) && StableOrdering(513));
+        List<int> rows = new List<int>() { 0, 1, 2, 3, 4, 5 };
+        List<string> words = new List<string>() { "b", null, "a", "", null, "b", "extra" };
+        Check("text nulls and ties", rows.OrderByKeysStr(words).SequenceEqual(new List<int>() { 1, 4, 3, 2, 0, 5 })
+            && rows.OrderByStrDescending((int i) => words[i]).SequenceEqual(new List<int>() { 0, 5, 2, 3, 1, 4 }));
+        double nan = double.Parse("NaN");
+        double negativeZero = BitConverter.Int64BitsToDouble(-9223372036854775807L - 1L);
+        List<double> nums = new List<double>() { 0.0, nan, double.Parse("-Infinity"), double.Parse("Infinity"), nan, negativeZero };
+        Check("stable NaNs and zeros", rows.OrderByNum((int i) => nums[i]).SequenceEqual(new List<int>() { 1, 4, 2, 0, 5, 3 })
+            && rows.OrderByKeysNumDescending(nums).SequenceEqual(new List<int>() { 3, 0, 5, 2, 1, 4 }));
+        int lo = -2147483647 - 1;
+        int hi = 2147483647;
+        int[] first = new int[] { hi, lo, hi, lo, hi, lo };
+        int[] second = new int[] { lo, hi, hi, lo, lo, hi };
+        int calls = 0;
+        bool inOrder = true;
+        List<int> pairs = rows.OrderBy(delegate(int i) {
+            if (calls != i * 2) { inOrder = false; }
+            calls++; return first[i];
+        }, delegate(int i) {
+            if (calls != i * 2 + 1) { inOrder = false; }
+            calls++; return second[i];
+        });
+        Check("two signed keys", pairs.SequenceEqual(new List<int>() { 3, 1, 5, 0, 4, 2 }));
+        Check("key callback order", inOrder && calls == 12);
+        List<int> copy = rows.OrderByKeysInt(rows);
+        copy[0] = -1;
+        Check("ordered copy", rows[0] == 0 && rows.OrderByDescending((int i) => i).SequenceEqual(new List<int>() { 5, 4, 3, 2, 1, 0 }));
+        Check("reverse with ties", rows.OrderBy((int i) => 2 - i / 2).SequenceEqual(new List<int>() { 4, 5, 2, 3, 0, 1 }));
+        List<int> one = new List<int>() { 7 };
+        int caught = 0;
+        try { one.OrderByKeysInt(new List<int>()); } catch (ArgumentException e) { caught++; }
+        try { one.OrderByKeysLongDescending(new List<long>()); } catch (ArgumentException e) { caught++; }
+        try { one.OrderByKeysStr(new List<string>()); } catch (ArgumentException e) { caught++; }
+        try { one.OrderByKeysNumDescending(new List<double>()); } catch (ArgumentException e) { caught++; }
+        Check("short keys on singleton", caught == 4);
+        try { Enumerable.MergeSortInt<int>(rows, null, 1); } catch (ArgumentException e) { caught++; }
+        try { Enumerable.OrderByKeysLong<int>(rows, null); } catch (ArgumentException e) { caught++; }
+        Check("missing sort keys", caught == 6);
+        visits = 0;
+        List<int> single = one.OrderBy<int>(LinqPerfTest.CountKey);
+        single[0] = 8;
+        Check("singleton copy without callback", one[0] == 7 && visits == 0);
+        Check("empty sort", Enumerable.OrderByKeysInt<int>(null, null).Count == 0
+            && Enumerable.MergeSortNum<int>(null, null, false).Count == 0);
+    }
+
+    static int CountKey(int x) { visits++; return x; }
+
+    // Compare both indexed operators with a nested scan for every six-row, three-key layout.
+    // Distinct row IDs make any change to the inner order observable.
+    static bool SameJoinRows() {
+        List<int> outer = new List<int>() { 2, -1, 1, 0, 2 };
+        for (int code = 0; code < 729; code++) {
+            int plan = code;
+            List<int> inner = new List<int>();
+            for (int i = 0; i < 6; i++) {
+                inner.Add(i * 3 + plan % 3);
+                plan = plan / 3;
+            }
+            List<QPair<int, int>> pairs = outer.JoinPairs<int, int>(inner, (int x) => x, (int y) => y % 3);
+            List<QPair<int, List<int>>> groups = outer.JoinInto<int, int>(inner, (int x) => x, (int y) => y % 3);
+            if (groups.Count != outer.Count) { return false; }
+            int pair = 0;
+            for (int i = 0; i < outer.Count; i++) {
+                if (groups[i].first != outer[i]) { return false; }
+                List<int> group = groups[i].second;
+                int member = 0;
+                for (int j = 0; j < inner.Count; j++) {
+                    if (outer[i] != inner[j] % 3) { continue; }
+                    if (pair >= pairs.Count || pairs[pair].first != outer[i] || pairs[pair].second != inner[j] ||
+                        member >= group.Count || group[member] != inner[j]) { return false; }
+                    pair++;
+                    member++;
+                }
+                if (member != group.Count) { return false; }
+            }
+            if (pair != pairs.Count) { return false; }
+        }
+        return true;
+    }
+
+    static void CheckJoins() {
+        Check("indexed join matches nested scan", SameJoinRows());
+        List<int> outer = new List<int>() { 2, 3, 2, 1 };
+        List<int> inner = new List<int>() { 12, 21, 32, 41, 52 };
+        visits = 0;
+        List<QPair<int, int>> pairs = outer.JoinPairs<int, int>(inner, LinqPerfTest.CountKey,
+            (int x) => LinqPerfTest.CountKey(x) % 10);
+        Check("join order and key calls", visits == 9 && pairs.Count == 8 && pairs[0].first == 2 &&
+            pairs[0].second == 12 && pairs[1].second == 32 && pairs[2].second == 52 &&
+            pairs[3].second == 12 && pairs[6].first == 1 && pairs[7].second == 41);
+        List<QPair<int, List<int>>> groups = outer.JoinInto<int, int>(inner, (int x) => x, (int y) => y % 10);
+        groups[0].second.Clear();
+        Check("group join isolation", groups.Count == 4 && groups[1].second.Count == 0 &&
+            groups[2].second.Count == 3 && groups[2].second[2] == 52 && inner.Count == 5);
+        List<int> empty = new List<int>();
+        visits = 0;
+        Check("empty outer skips inner", empty.JoinInto<int, int>(inner, LinqPerfTest.CountKey,
+            LinqPerfTest.CountKey).Count == 0 && visits == 0);
+        List<int> missing = null;
+        List<QPair<int, List<int>>> allEmpty = outer.JoinInto<int, int>(missing, (int x) => x, (int y) => y);
+        allEmpty[0].second.Add(7);
+        Check("missing inner groups", allEmpty.Count == 4 && allEmpty[2].second.Count == 0);
+        List<int> sparse = new List<int>() { 10, 12, 13, 22, 14 };
+        List<QPair<int, int>> few = outer.JoinPairs<int, int>(sparse, (int x) => x, (int y) => y % 10);
+        Check("one repeated key with a nonzero head", few.Count == 5 && few[0].second == 12 &&
+            few[1].second == 22 && few[2].second == 13 && few[3].second == 12 && few[4].second == 22);
+        List<string> words = new List<string>() { "aa", "bb", "ac", "ad" };
+        List<string> prefixes = new List<string>() { "b", "a", "a" };
+        List<QPair<string, string>> matches = prefixes.JoinPairs<string, string>(words,
+            (string x) => x, (string y) => y.Substring(0, 1));
+        List<QPair<string, List<string>>> buckets = prefixes.JoinInto<string, string>(words,
+            (string x) => x, (string y) => y.Substring(0, 1));
+        buckets[1].second[0] = "changed";
+        Check("string keys and copies", matches.Count == 7 && matches[0].second == "bb" &&
+            matches[6].second == "ad" && string.Join(",", buckets[2].second) == "aa,ac,ad" && words[0] == "aa");
+    }
+
+    // 直接逐组扫描原行，避免用字典或分组算子构造期望结果。
+    static bool MatchesGroups(List<Grouping<int>> groups, List<int> ids, bool text, bool projected) {
+        int slot = 0;
+        for (int i = 0; i < ids.Count; i++) {
+            int key = ids[i];
+            bool first = true;
+            for (int j = 0; j < i; j++) {
+                if (ids[j] == key) { first = false; break; }
+            }
+            if (!first) { continue; }
+            if (slot >= groups.Count) { return false; }
+            Grouping<int> group = groups[slot];
+            if (text) {
+                if (key == -1 && group.Key != null) { return false; }
+                if (key == 0 && (group.Key == null || group.Key.Length != 0)) { return false; }
+                if (key == 1 && group.Key != "a") { return false; }
+            } else if (group.IntKey != key || group.Key != Convert.ToString(key)) { return false; }
+            int pos = 0;
+            for (int j = i; j < ids.Count; j++) {
+                if (ids[j] != key) { continue; }
+                if (pos >= group.Items.Count || group.Items[pos] != (projected ? j + 10 : j)) { return false; }
+                pos++;
+            }
+            if (pos != group.Items.Count) { return false; }
+            slot++;
+        }
+        return slot == groups.Count;
+    }
+
+    static bool SameGroups() {
+        List<int> rows = new List<int>() { 0, 1, 2, 3, 4, 5 };
+        List<int> values = new List<int>() { 10, 11, 12, 13, 14, 15, 16 };
+        for (int code = 0; code < 729; code++) {
+            int plan = code;
+            List<int> ids = new List<int>();
+            List<string> words = new List<string>();
+            for (int i = 0; i < 6; i++) {
+                int id = plan % 3 - 1;
+                ids.Add(id);
+                words.Add(id < 0 ? null : (id == 0 ? "" : "a"));
+                plan = plan / 3;
+            }
+            if (!MatchesGroups(rows.GroupBy((int i) => ids[i]), ids, false, false)
+                || !MatchesGroups(rows.GroupByStr((int i) => words[i]), ids, true, false)
+                || !MatchesGroups(rows.GroupByKeysInt<int, int>(ids, values), ids, false, true)
+                || !MatchesGroups(rows.GroupByKeysStr<int, int>(words, values), ids, true, true)
+                || !MatchesGroups(rows.GroupBySel<int, int>((int i) => ids[i], (int i) => i + 10), ids, false, true)
+                || !MatchesGroups(rows.GroupBySelStr<int, int>((int i) => words[i], (int i) => i + 10), ids, true, true)) {
+                Console.WriteLine("failed grouping plan " + Convert.ToString(code));
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static void CheckGroups() {
+        Check("group order and contents", SameGroups());
+        List<int> rows = new List<int>() { 0, 1, 2, 3 };
+        int calls = 0;
+        bool inOrder = true;
+        List<Grouping<string>> groups = rows.GroupBySel<int, string>(delegate(int i) {
+            if (calls != 2 * i) { inOrder = false; }
+            calls++; return i < 3 ? -2147483647 - 1 : 2147483647;
+        }, delegate(int i) {
+            if (calls != 2 * i + 1) { inOrder = false; }
+            calls++; return Convert.ToString(i);
+        });
+        Check("group callback order", inOrder && calls == 8 && groups.Count == 2
+            && groups[0].Key == "-2147483648" && groups[1].Key == "2147483647"
+            && string.Join(",", groups[0].Items) == "0,1,2");
+        groups[0].Items.Clear();
+        Check("independent group storage", groups[1].Items.Count == 1 && groups[1].Items[0] == "3" && rows.Count == 4);
+        int caught = 0;
+        try { rows.GroupByKeysInt<int, int>(rows, new List<int>()); } catch (ArgumentException e) { caught++; }
+        try { rows.GroupByKeysStr<int, int>(new List<string>(), rows); } catch (ArgumentException e) { caught++; }
+        Check("short grouping inputs", caught == 2);
+        visits = 0;
+        try {
+            rows.GroupBySelStr<int, int>((int i) => {
+                if (i == 3) { rows.Clear(); }
+                return "same";
+            }, LinqPerfTest.CountKey);
+        } catch (InvalidOperationException e) { caught++; }
+        Check("group stops after key mutation", caught == 3 && visits == 3);
+    }
+
+    // 用固定键域的标记表验证左右规模变化时的去重、顺序和重复次数。
+    static bool SetResults(int n, int m) {
+        List<int> left = new List<int>();
+        List<int> right = new List<int>();
+        List<int> unique = new List<int>();
+        List<int> union = new List<int>();
+        List<int> overlap = new List<int>();
+        List<int> difference = new List<int>();
+        List<int> matches = new List<int>();
+        bool[] seen = new bool[13];
+        bool[] present = new bool[13];
+        for (int i = 0; i < m; i++) {
+            int k = (i * 7 + 4) % 9;
+            right.Add(k); present[k] = true;
+        }
+        for (int i = 0; i < n; i++) {
+            int k = (i * 5 + 3) % 13;
+            left.Add(k);
+            if (present[k]) { matches.Add(k); }
+            if (!seen[k]) {
+                unique.Add(k); union.Add(k); seen[k] = true;
+                if (present[k]) { overlap.Add(k); } else { difference.Add(k); }
+            }
+        }
+        for (int i = 0; i < m; i++) {
+            int k = right[i];
+            if (!seen[k]) { union.Add(k); seen[k] = true; }
+        }
+        return left.Distinct().SequenceEqual(unique) && left.Union(right).SequenceEqual(union)
+            && left.Intersect(right).SequenceEqual(overlap) && left.Except(right).SequenceEqual(difference)
+            && left.In(right).SequenceEqual(matches);
+    }
+
+    static bool SetSizes() {
+        int[] sizes = new int[] { 0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 19, 20, 21, 65 };
+        for (int i = 0; i < sizes.Length; i++) {
+            for (int j = 0; j < sizes.Length; j++) {
+                if (!SetResults(sizes[i], sizes[j])) { return false; }
+            }
+        }
+        return true;
+    }
+
+    static void CheckSets() {
+        Check("set operator sizes", SetSizes());
+        List<string> words = new List<string>() { null, "", null, "x" };
+        List<string> empty = new List<string>() { "" };
+        Check("null and empty membership", !Enumerable.ContainsStr(empty, null)
+            && !Enumerable.Contains<string>(new List<string>() { null }, ""));
+        for (int i = 0; i < 3; i++) {
+            List<string> unique = words.Distinct();
+            List<string> explicitKeys = words.Distinct<string>();
+            Check("distinct null and empty", unique.Count == 3 && unique[0] == null && unique[1] != null
+                && unique[1].Length == 0 && unique[2] == "x" && explicitKeys.Count == 3
+                && explicitKeys[0] == null && explicitKeys[1] != null);
+            List<string> hits = words.In(empty);
+            List<string> common = words.IntersectStr(empty);
+            List<string> rest = words.ExceptStr(empty);
+            Check("one empty string match", hits.Count == 1 && hits[0] != null && hits[0].Length == 0
+                && words.In<string>(empty).Count == 1 && common.Count == 1 && common[0] != null
+                && rest.Count == 2 && rest[0] == null && rest[1] == "x" && words.UnionStr(empty).Count == 3);
+            if (i == 0) { words.Add("x"); }
+            for (int j = 0; j < (i == 0 ? 4 : 15); j++) { empty.Add(""); }
+        }
+        List<int> rows = new List<int>() { 2, 2, 1 };
+        List<int> all = new List<int>();
+        for (int i = 0; i < 20; i++) { all.Add(i); }
+        List<int> copy = rows.In(all);
+        copy[0] = 8;
+        Check("all hit copy and self input", rows[0] == 2 && copy.Count == 3 && copy[1] == 2
+            && rows.Intersect(all).SequenceEqual(new List<int>() { 2, 1 })
+            && rows.Except(rows).Count == 0 && rows.Union(rows).Count == 2);
+        double nan = double.Parse("NaN");
+        double nz = BitConverter.Int64BitsToDouble(-9223372036854775807L - 1L);
+        List<double> nums = new List<double>() { nan, nz, 0.0, nan };
+        List<double> zeros = new List<double>();
+        for (int i = 0; i < 16; i++) { zeros.Add(0.0); }
+        List<double> same = nums.Intersect(zeros);
+        Check("NaN and signed zero membership", same.Count == 1 && BitConverter.DoubleToInt64Bits(same[0]) < 0L
+            && nums.In(zeros).Count == 2 && nums.Except(zeros).Count == 2 && nums.Distinct().Count == 3);
+    }
+
+    static void CheckChanges() {
+        List<int> input = new List<int>() { 3, 2, 1 };
+        visits = 0;
+        input.TakeTopDescending<int>(LinqPerfTest.CountKey, 2);
+        input.TakeTop<int>(LinqPerfTest.CountKey, 0);
+        Check("one key per item", visits == 3);
+        int caught = 0;
+        try { input.TakeTop<int>((int x) => { input.RemoveAt(0); input.Add(x); return x; }, 2); }
+        catch (InvalidOperationException e) { caught++; }
+        try { input.GroupBySel<int, int>((int x) => x, (int x) => { input.Clear(); return x; }); }
+        catch (InvalidOperationException e) { caught++; }
+        List<int> outer = new List<int>() { 1, 2 };
+        input.Add(1);
+        try { outer.JoinPairs<int, int>(input, (int x) => x, (int y) => { input.Clear(); return y; }); }
+        catch (InvalidOperationException e) { caught++; }
+        input.Add(1);
+        try { outer.JoinInto<int, int>(input, (int x) => { outer.Clear(); return x; }, (int y) => y); }
+        catch (InvalidOperationException e) { caught++; }
+        Check("structural mutation rejected", caught == 4);
+    }
+
+    static void CheckMaterialization() {
+        List<int> input = new List<int>() { 1, 1, 2, 3, 4 };
+        Stream<int> part = input.AsStream().Where(LinqPerfTest.Visit).Distinct().Skip(1).Take(2);
+        visits = 0;
+        Stream<int> joined = part.Concat(part);
+        Check("self concat independent passes", visits == 8 && joined.Count() == 4
+            && joined.ToList().SequenceEqual(new List<int>() { 2, 3, 2, 3 }) && visits == 8);
+        visits = 0;
+        Stream<int> empty = part.Clone().Take(0);
+        Stream<int> head = empty.Prepend(9);
+        Stream<int> tail = empty.Append(8);
+        Check("zero window does no work", visits == 0 && head.Count() == 1 && head.First() == 9
+            && tail.Last() == 8 && empty.Concat(null).Count() == 0 && visits == 0);
+        Stream<int> range = input.AsStream().Skip(2).Take(2);
+        List<int> copy = range.Concat(null).src;
+        List<int> combined = range.Prepend(8).Append(9).src;
+        input[2] = 99;
+        Check("appended ranges own storage", copy.Count == 2 && copy[0] == 2 && combined.SequenceEqual(new List<int>() {8,2,3,9}));
+        List<string> names = new List<string>() { "a", "b", "a" };
+        Stream<string> words = names.AsStream().Distinct().Concat(names.AsStream().Skip(2));
+        Stream<string> extended = names.AsStream().Prepend("head").Append("tail");
+        names.Clear();
+        Check("retained strings and ordering", string.Join(",", words.ToList()) == "a,b,a"
+            && string.Join(",", extended.ToList()) == "head,a,b,a,tail");
+        visits = 0;
+        Check("filtered count saturated window", input.AsStream().Where(LinqPerfTest.Visit)
+            .Skip(2147483647).Take(2147483647).Count() == 0 && visits == input.Count);
+    }
+
+    static Stream<int> active;
+    static bool ChangePlan(int x) {
+        visits++;
+        active.Skip(1);
+        return x == 1;
+    }
+
+    static void CheckCountChanges() {
+        int caught = 0;
+        visits = 0;
+        active = new List<int>() { 2, 1, 3 }.AsStream().Where(LinqPerfTest.ChangePlan);
+        try { active.Count(); } catch (InvalidOperationException e) { caught++; }
+        Check("count rejects plan change on miss", caught == 1 && visits == 1);
+        active = new List<int>() { 1, 2, 3 }.AsStream().Where(LinqPerfTest.ChangePlan).Take(1);
+        try { active.Count(); } catch (InvalidOperationException e) { caught++; }
+        Check("count rejects plan change at limit", caught == 2 && visits == 2);
+        active = null;
+    }
+
+    static void CheckStreamChanges() {
+        List<int> xs = new List<int>() { 1, 2, 3 };
+        int caught = 0;
+        try { xs.AsStream().Where((int x) => { if (xs.Count < 9) { xs.Add(x); } return true; }).Count(); }
+        catch (InvalidOperationException e) { caught++; }
+        Check("count stops at first append", caught == 1 && xs.Count == 4);
+        visits = 0;
+        try {
+            xs.AsStream().Where((int x) => { xs.RemoveAt(0); xs.Add(x); return true; })
+                .Where(LinqPerfTest.Visit).Take(1).Distinct().First();
+        } catch (InvalidOperationException e) { caught++; }
+        Check("sealed predicate rejects equal length change", caught == 2 && visits == 0);
+        try { xs.AsStream().TakeWhile(LinqPerfTest.Visit).TakeWhile((int x) => { xs.Add(3); return false; }).Any(); }
+        catch (InvalidOperationException e) { caught++; }
+        try { xs.AsStream().Any((int x) => { xs.Add(x); return true; }); }
+        catch (InvalidOperationException e) { caught++; }
+        try { xs.AsStream().All((int x) => { xs.Add(x); return false; }); }
+        catch (InvalidOperationException e) { caught++; }
+        Check("changes before short circuit", caught == 5);
+        try { xs.AsStream().Take(1).Select<int>((int x) => { xs.Add(x); return x; }); }
+        catch (InvalidOperationException e) { caught++; }
+        try { xs.AsStream().Take(1).ForEach((int x) => { xs.Add(x); }); }
+        catch (InvalidOperationException e) { caught++; }
+        Check("last callback changes", caught == 7);
+        Stream<int> plan = xs.AsStream();
+        StreamEnumerator<int> cursor = plan.GetEnumerator();
+        cursor.MoveNext();
+        plan.Take(2).Where(LinqPerfTest.Visit);
+        try { cursor.MoveNext(); } catch (InvalidOperationException e) { caught++; }
+        StreamEnumerator<int> next = plan.GetEnumerator();
+        xs.Clear();
+        try { next.MoveNext(); } catch (InvalidOperationException e) { caught++; }
+        xs.Add(8);
+        Check("enumerator detects plan and list changes", caught == 9 && plan.First() == 8);
+    }
+
+    static void CheckListPredicates() {
+        List<int> xs = new List<int>() { 1, 2, 3 };
+        int caught = 0;
+        try { xs.Count((int x) => { if (xs.Count < 9) { xs.Add(x); } return true; }); }
+        catch (InvalidOperationException e) { caught++; }
+        Check("list count stops on first append", caught == 1 && xs.Count == 4);
+        try { xs.First((int x) => { xs.RemoveAt(0); xs.Add(x); return true; }); }
+        catch (InvalidOperationException e) { caught++; }
+        try { xs.LastOrDefault((int x) => { xs.Add(x); return true; }); }
+        catch (InvalidOperationException e) { caught++; }
+        try { xs.Any((int x) => { xs.Add(x); return true; }); }
+        catch (InvalidOperationException e) { caught++; }
+        try { xs.All((int x) => { xs.Add(x); return false; }); }
+        catch (InvalidOperationException e) { caught++; }
+        try { xs.TakeWhile((int x) => { xs.Add(x); return false; }); }
+        catch (InvalidOperationException e) { caught++; }
+        try { xs.SkipWhile((int x) => { xs.Add(x); return false; }); }
+        catch (InvalidOperationException e) { caught++; }
+        Check("list mutation before short circuit", caught == 7);
+        List<int> one = new List<int>() { 5 };
+        try { one.SingleOrDefault((int x) => { one.Clear(); return false; }); }
+        catch (InvalidOperationException e) { caught++; }
+        Check("single final predicate", caught == 8);
+        List<int> seq = new List<int>() { 1, 2, 3 };
+        visits = 0;
+        int first = seq.FirstOrDefault(LinqPerfTest.Visit);
+        int last = seq.Last(LinqPerfTest.Visit);
+        Check("first and last stop at nearest match", first == 1 && last == 3 && visits == 2);
+        visits = 0;
+        try { seq.Single(LinqPerfTest.Visit); } catch (InvalidOperationException e) { caught++; }
+        Check("single stops at second match", visits == 2 && caught == 9);
+        Check("single retains matched value", seq.Single((int x) => { seq[0] = 9; return x == 1; }) == 1);
+        Check("single default no match", seq.SingleOrDefault((int x) => x == 0) == 0);
+        List<int> nil = null;
+        Check("null list", !Enumerable.Any<int>(nil) && Enumerable.Count<int>(nil) == 0 &&
+            Enumerable.All<int>(nil, LinqPerfTest.Visit) && Enumerable.ToList<int>(nil).Count == 0);
+        try { Enumerable.First<int>(nil); } catch (InvalidOperationException e) { caught++; }
+        try { Enumerable.All<int>(seq, null); } catch (ArgumentException e) { caught++; }
+        Check("required element and predicate", caught == 11);
+    }
+
+    static void CheckListCopies() {
+        List<string> words = new List<string>() { "one", "two", "three" };
+        List<string> copy = words.ToList();
+        List<string> all = words.Take(2147483647);
+        List<string> rest = words.Skip(-1);
+        words.Clear();
+        all[0] = "changed";
+        Check("independent full copies", copy.Count == 3 && copy[0] == "one" && rest[0] == "one" && all[2] == "three");
+        Check("partial and empty copies", copy.Take(2)[1] == "two" && copy.Skip(2)[0] == "three" &&
+            copy.Take(-1).Count == 0 && copy.Skip(2147483647).Count == 0);
+        List<int> ids = new List<int>() { 1, 2, 3 };
+        visits = 0;
+        List<string> flat = ids.SelectMany<int, string>((int x) => {
+            LinqPerfTest.CountKey(x);
+            if (x == 2) { return null; }
+            return copy;
+        });
+        copy.Clear();
+        Check("flatten null and repeated lists", visits == 3 && flat.Count == 6 && flat[0] == "one" && flat[5] == "three");
+        int caught = 0;
+        try { ids.Where((int x) => { if (x == 3) { ids.RemoveAt(2); } return true; }); }
+        catch (InvalidOperationException e) { caught++; }
+        try { ids.Select<int, int>((int x) => { if (x == 2) { ids.RemoveAt(1); } return x; }); }
+        catch (InvalidOperationException e) { caught++; }
+        try { ids.SelectMany<int, string>((int x) => { ids.Clear(); return null; }); }
+        catch (InvalidOperationException e) { caught++; }
+        ids.Add(1);
+        try { ids.With<int, int>((int x) => { ids.Clear(); return x; }); }
+        catch (InvalidOperationException e) { caught++; }
+        Check("last projection changes", caught == 4);
+    }
+
+    static void CheckComparisons() {
+        List<int> xs = new List<int>() { 1, 2, 3 };
+        List<int> keys = new List<int>() { 4, 5 };
+        int caught = 0;
+        visits = 0;
+        try { xs.In(keys, (int a, int b) => { xs.RemoveAt(0); xs.Add(b); return LinqPerfTest.CountKey(a) == b; }); }
+        catch (InvalidOperationException e) { caught++; }
+        Check("in stops on outer change after a miss", caught == 1 && visits == 1);
+        try { xs.In(keys, (int a, int b) => { keys.Clear(); return true; }); }
+        catch (InvalidOperationException e) { caught++; }
+        try { xs.Distinct((int a, int b) => { xs.RemoveAt(0); xs.Add(b); return true; }); }
+        catch (InvalidOperationException e) { caught++; }
+        try { xs.Contains(3, (int a, int b) => { xs.Clear(); return true; }); }
+        catch (InvalidOperationException e) { caught++; }
+        Check("comparison mutation before hit", caught == 4);
+    }
+
+    static void CheckListKeys() {
+        List<int> xs = new List<int>() { 1, 2 };
+        int caught = 0;
+        visits = 0;
+        try { xs.OrderBy<int>((int x) => { xs.Add(3); return x; }, LinqPerfTest.CountKey); }
+        catch (InvalidOperationException e) { caught++; }
+        try { xs.OrderBy<int>(LinqPerfTest.CountKey, (int x) => { xs.Add(4); return x; }); }
+        catch (InvalidOperationException e) { caught++; }
+        try { xs.OrderByStr((int x) => { xs.Add(5); return "a"; }); }
+        catch (InvalidOperationException e) { caught++; }
+        try { xs.OrderByNumDescending((int x) => { xs.Add(6); return 1.0; }); }
+        catch (InvalidOperationException e) { caught++; }
+        Check("sort checks between keys", caught == 4 && visits == 1);
+        visits = 0;
+        try { xs.ToDictInt<int, int>((int x) => { xs.Clear(); return x; }, LinqPerfTest.CountKey); }
+        catch (InvalidOperationException e) { caught++; }
+        Check("dictionary skips value after key changes", caught == 5 && visits == 0);
+        xs.Add(1);
+        try { xs.ToDictStr<int, int>((int x) => "a", (int x) => { xs.Clear(); return x; }); }
+        catch (InvalidOperationException e) { caught++; }
+        xs.Add(1);
+        try { xs.ToDictStr<int>((int x) => { xs.Clear(); return "a"; }); }
+        catch (InvalidOperationException e) { caught++; }
+        xs.Add(1);
+        try { xs.ToDictInt<int>((int x) => { xs.Clear(); return x; }); }
+        catch (InvalidOperationException e) { caught++; }
+        Check("dictionary checks last selector", caught == 8);
+        xs.Add(1); xs.Add(2);
+        Dict<int, int> byKey = xs.ToDictInt<int, int>((int x) => 1, LinqPerfTest.CountKey);
+        Check("dictionary last duplicate wins", byKey.Count == 1 && byKey[1] == 2 && visits == 2);
+        try { xs.Sum<int>((int x) => { if (x == 2) { xs.Clear(); } return x; }); }
+        catch (InvalidOperationException e) { caught++; }
+        xs.Add(1);
+        try { xs.SumNum<int>((int x) => { xs.Clear(); return 1.0; }); }
+        catch (InvalidOperationException e) { caught++; }
+        xs.Add(1);
+        try { xs.Min<int>((int x) => { xs.Clear(); return x; }); }
+        catch (InvalidOperationException e) { caught++; }
+        xs.Add(1); xs.Add(2);
+        try { xs.Max<int>((int x) => { if (x == 2) { xs.Clear(); } return x; }); }
+        catch (InvalidOperationException e) { caught++; }
+        Check("aggregate first and last selectors", caught == 12);
+    }
+
+
+    static bool LargeIntegerMeans() {
+        // 超过 2^53，连续累加 double 会丢失末尾的奇数位。
+        int count = 4200001;
+        List<int> values = new List<int>(count);
+        for (int i = 0; i < count; i++) { values.Add(2147483647); }
+        return values.Average() == 2147483647.0 && values.Average<int>((int x) => -x) == -2147483647.0;
+    }
+
+    static int Main() {
+        CheckStreams();
+        CheckOrdering();
+        CheckMaterialization();
+        CheckStreamChanges();
+        CheckCountChanges();
+        CheckListPredicates();
+        CheckListCopies();
+        CheckComparisons();
+        CheckListKeys();
+        Check("stable top with extreme keys", StablePrefixes());
+        CheckJoins();
+        CheckGroups();
+        CheckSets();
+        CheckChanges();
+        Check("large positive and negative averages", LargeIntegerMeans());
+        // 1. GroupByInt 语义与插入顺序保持
+        List<int> nums = new List<int>();
+        nums.Add(10); nums.Add(21); nums.Add(30); nums.Add(41); nums.Add(50);
+        List<Grouping<int>> grp = nums.GroupBy(delegate(int x) { return x % 2; });
+        Check("GroupBy count", grp.Count == 2);
+        Check("GroupBy first key is 0 (10 % 2)", grp[0].IntKey == 0);
+        Check("GroupBy first items count (10, 30, 50)", grp[0].Items.Count == 3);
+        Check("GroupBy second key is 1 (21 % 2)", grp[1].IntKey == 1);
+        Check("GroupBy second items count (21, 41)", grp[1].Items.Count == 2);
+
+        // 2. DistinctStr (大集合哈希去重 > 4)
+        List<string> words = new List<string>();
+        words.Add("apple"); words.Add("banana"); words.Add("apple");
+        words.Add("cherry"); words.Add("banana"); words.Add("date");
+        List<string> uniq = words.Distinct();
+        Check("DistinctStr count", uniq.Count == 4);
+        Check("DistinctStr order", uniq[0] == "apple" && uniq[1] == "banana" && uniq[2] == "cherry" && uniq[3] == "date");
+
+        // 3. InStr 哈希加速
+        List<string> targets = new List<string>();
+        targets.Add("banana"); targets.Add("date"); targets.Add("fig"); targets.Add("grape"); targets.Add("kiwi");
+        List<string> inMatches = words.In(targets);
+        Check("InStr matches count", inMatches.Count == 3); // banana, banana, date
+        Check("InStr items", inMatches[0] == "banana" && inMatches[1] == "banana" && inMatches[2] == "date");
+
+        // 4. TakeTop 堆排序前 3
+        List<int> bigNums = new List<int>();
+        bigNums.Add(55); bigNums.Add(12); bigNums.Add(89); bigNums.Add(3); bigNums.Add(42); bigNums.Add(7);
+        List<int> top3 = bigNums.TakeTop(delegate(int x) { return x; }, 3);
+        Check("TakeTop count", top3.Count == 3);
+        Check("TakeTop values (3, 7, 12)", top3[0] == 3 && top3[1] == 7 && top3[2] == 12);
+
+        Console.WriteLine("pass: " + Convert.ToString(pass));
+        Console.WriteLine("fail: " + Convert.ToString(fail));
+
+        return fail == 0 ? 0 : 1;
+    }
+}

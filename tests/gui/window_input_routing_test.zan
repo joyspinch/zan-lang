@@ -1,0 +1,344 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Backend;
+using Zan.Gui.Markup.Forms;
+
+class RoutedKeyProbe : Control {
+    public int downs;
+    public int ups;
+    public int texts;
+    public int lastKey;
+    public RoutedKeyProbe() { this.InitControl("routed-key-probe"); }
+    public override void OnKeyDown(RoutedEventArgs e) { downs = downs + 1; lastKey = e.keyCode; e.Handle(); }
+    public override void OnKeyUp(RoutedEventArgs e) { ups = ups + 1; e.Handle(); }
+    public override void OnTextInput(RoutedEventArgs e) { texts = texts + 1; lastKey = e.keyCode; e.Handle(); }
+}
+
+class RoutedParentProbe : Control {
+    public Control childSource;
+    public int childEvents;
+    public RoutedParentProbe() { this.InitControl("routed-parent-probe"); }
+    public override void OnChildEvent(Control child, string evt) {
+        childSource = child;
+        childEvents = childEvents + 1;
+    }
+}
+
+class RoutingChild : ChildWindow {
+    public void Attach(App app, Control tree) {
+        host = app;
+        this.SetView(tree, null);
+    }
+}
+
+class WindowInputRoutingTest {
+    static void Check(string label, bool ok) {
+        if (!ok) { throw new Exception("window input routing: " + label); }
+    }
+    static void Drain() {
+        Action action = Dispatcher.Take();
+        while (action != null) { action(); action = Dispatcher.Take(); }
+    }
+    static void Paint(App app, Control root) {
+        Drain();
+        app.BeginOffscreenFrame();
+        root.RenderInside(app, new Rect(0, 0, 360, 240));
+        app.EndOffscreenFrame();
+    }
+    static void Apply(App app, int kind, int x, int y, int key) {
+        app.window.SetLocalEvent(kind, x, y, 0, key, 0, 0);
+        Check("window event accepted", app.ApplyEvent(app.window.GetHandle()));
+    }
+    static void CheckRouteConsumption() {
+        RoutedKeyProbe key = new RoutedKeyProbe();
+        key.OnRouted((Control sender, RoutedEventArgs e) => { e.Handle(); });
+        Control.RouteEvent(key, new RoutedEventArgs("KeyDown", key));
+        Check("handled callback suppresses intrinsic key behavior", key.downs == 0);
+        key.OnRouted(null);
+        RoutedParentProbe parent = new RoutedParentProbe();
+        Control leaf = new Control();
+        parent.Add(leaf);
+        Control.RouteEvent(leaf, new RoutedEventArgs("CustomEvent", leaf));
+        Check("parent sees original child source", parent.childEvents == 1 && parent.childSource == leaf);
+        parent.OnPreviewRouted((Control sender, RoutedEventArgs e) => { e.Handle(); });
+        Control.RouteEvent(leaf, new RoutedEventArgs("CustomEvent", leaf));
+        Check("handled preview suppresses bubble", parent.childEvents == 1);
+    }
+    static void Mouse(App app, int kind, int x, int y, int button) {
+        app.ProcessOffscreenInput(kind, x, y, button, 0, 0, 0);
+        Drain();
+    }
+    static void CheckButtonOwnership() {
+        App app = App.CreateOffscreen("pointer buttons", 360, 240);
+        Panel root = Panel.Column();
+        Button a = new Button("A");
+        Button b = new Button("B");
+        root.Add(a); root.Add(b);
+        app.SetRootControl(root);
+        Paint(app, root);
+        int x = a.bx + a.bw / 2;
+        int y = a.by + a.bh / 2;
+        int otherY = b.by + b.bh / 2;
+        int primary = 0;
+        int secondary = 0;
+        int peerUps = 0;
+        a.Click.Add(() => { primary = primary + 1; });
+        a.OnRightClick(() => { secondary = secondary + 1; });
+        b.OnMouseUp(() => { peerUps = peerUps + 1; });
+        Mouse(app, 2, x, y, 0);
+        Mouse(app, 3, x, y, 1);
+        Mouse(app, 3, x, y, 2);
+        Check("foreign releases cannot consume a primary press", app.GetCapturedPointer() == a
+            && app.pointerDown && a.IsActive(app) && primary == 0 && secondary == 0);
+        Mouse(app, 2, x, otherY, 1);
+        Mouse(app, 3, x, y, 0);
+        Mouse(app, 3, x, otherY, 1);
+        Check("first button owns the gesture and secondary tail stays out of peer", primary == 1
+            && secondary == 0 && peerUps == 0 && app.GetCapturedPointer() == null && !a.IsActive(app));
+        Mouse(app, 2, x, y, 1);
+        Mouse(app, 3, x, y, 0);
+        Mouse(app, 3, x, y, 1);
+        Check("primary release cannot promote a context press to Click", primary == 1 && secondary == 1);
+        Mouse(app, 1, x, y, 0);
+        Mouse(app, 2, x, y, 0);
+        Mouse(app, 1, x, otherY, 0);
+        Mouse(app, 3, x, otherY, 0);
+        Check("release refreshes hover under a stationary cursor without sending peer Up", !a.IsHovered(app)
+            && b.IsHovered(app) && peerUps == 0 && primary == 1);
+        Mouse(app, 1, x, y, 0);
+        int leaves = 0;
+        a.OnLeave(() => { leaves = leaves + 1; });
+        root.OnPreviewRouted((Control c, RoutedEventArgs e) => {
+            if (e.eventName == "PointerUp") { e.Handle(); }
+        });
+        Mouse(app, 2, x, y, 0);
+        Mouse(app, 3, x, y, 0);
+        Check("intercepted release clears capture and pressed state without a click", primary == 1
+            && app.GetCapturedPointer() == null && !a.IsPressed(app) && !a.IsActive(app));
+        Check("intercepted release keeps hover feedback", a.IsHovered(app) && leaves == 0);
+        root.OnPreviewRouted(null);
+        a.OnRouted((Control c, RoutedEventArgs e) => {
+            if (e.eventName == "PointerUp") { e.Handle(); }
+        });
+        Mouse(app, 2, x, y, 0);
+        Mouse(app, 3, x, y, 0);
+        Check("consumed routed Up does not stick or replay hover", primary == 1 && leaves == 0
+            && a.IsHovered(app) && !a.IsPressed(app) && app.GetCapturedPointer() == null);
+        a.OnRouted(null);
+        Mouse(app, 2, x, otherY, 0);
+        Mouse(app, 3, x, otherY, 0);
+        Check("next gesture reaches peer", peerUps == 1 && b.HasFocus(app) && primary == 1);
+        Control label = a.ChildAt(0);
+        int lx = label.bx + label.bw / 2;
+        int ly = label.by + label.bh / 2;
+        Mouse(app, 2, lx, ly, 0);
+        Check("label bubbles to parent capture", app.pointerDownTarget == label && app.GetCapturedPointer() == a);
+        Mouse(app, 3, lx, ly, 0);
+        Check("capture release clears label and button", primary == 2 && !label.IsPressed(app) && !a.IsPressed(app));
+        Mouse(app, 2, lx, ly, 0);
+        a.Disabled = true;
+        Mouse(app, 3, lx, ly, 0);
+        a.Disabled = false;
+        Check("disabled capture cancels its whole press path", primary == 2 && !label.IsPressed(app)
+            && !a.IsPressed(app) && app.GetCapturedPointer() == null);
+        Mouse(app, 1, lx, ly, 0);
+        root.OnPreviewRouted((Control c, RoutedEventArgs e) => {
+            if (e.eventName == "PointerDown") { e.Handle(); }
+        });
+        Mouse(app, 2, lx, ly, 0);
+        Mouse(app, 3, lx, ly, 0);
+        Check("consumed preview down does not create an orphan click", primary == 2 && !a.IsActive(app) && a.IsHovered(app));
+        root.OnPreviewRouted((Control c, RoutedEventArgs e) => {
+            if (e.eventName == "PointerDown") { app.SetRootControl(null); }
+        });
+        Mouse(app, 2, lx, ly, 0);
+        Check("retired button cannot reclaim capture during a preview", app.GetCapturedPointer() == null
+            && !a.IsPressed(app) && !label.IsPressed(app));
+        root.OnPreviewRouted(null);
+        app.SetRootControl(null);
+        app.canvas.Destroy();
+    }
+    static void CheckActivationBoundaries() {
+        App app = App.CreateOffscreen("activation boundaries", 360, 240);
+        Panel root = Panel.Column();
+        Button a = new Button("A");
+        Button b = new Button("B");
+        root.Add(a); root.Add(b);
+        app.SetRootControl(root);
+        Paint(app, root);
+        int x = a.bx + a.bw / 2;
+        int y = a.by + a.bh / 2;
+        int otherY = b.by + b.bh / 2;
+        int clicks = 0;
+        int doubles = 0;
+        int blurs = 0;
+        a.Click.Add(() => { clicks = clicks + 1; });
+        b.Click.Add(() => { clicks = clicks + 1; });
+        a.OnDoubleClick(() => { doubles = doubles + 1; });
+        app.OnWindowBlur(() => { blurs = blurs + 1; });
+        Apply(app, 2, x, y, 0);
+        Check("down without prior move shows pressed state", a.IsActive(app) && (a.StyleSurfaceState() & Style.SActive()) != 0);
+        Apply(app, 1, x, otherY, 0);
+        Check("drag outside disarms the surface", (a.StyleSurfaceState() & Style.SActive()) == 0);
+        Apply(app, 3, x, otherY, 0);
+        Drain();
+        Check("release over peer activates neither control", clicks == 0 && app.GetCapturedPointer() == null);
+        Apply(app, 2, x, y, 0); Apply(app, 3, x, y, 0);
+        Apply(app, 9, 0, 0, 0);
+        app.ApplyEvent(app.window.GetHandle());
+        Check("blur delivered once even after pointer cancellation", blurs == 1 && !a.HasFocus(app));
+        Apply(app, 5, 0, 0, 13);
+        Check("orphan key release cannot revive blurred focus", !a.HasFocus(app));
+        Apply(app, 2, x, y, 0); Apply(app, 3, x, y, 0);
+        Drain();
+        Check("separate activations do not combine into a double click", clicks == 2 && doubles == 0);
+        app.ProcessOffscreenInput(4, 0, 0, 0, 13, 0, BackendWindow.KeyInitial);
+        b.Focus(app);
+        app.ProcessOffscreenInput(4, 0, 0, 0, 13, 0, BackendWindow.KeyRepeat);
+        app.ProcessOffscreenInput(5, 0, 0, 0, 13, 0, BackendWindow.KeyRelease);
+        Drain();
+        Check("held Enter cannot follow focus to a second button", clicks == 3 && b.HasFocus(app)
+            && (b.StyleSurfaceState() & Style.SActive()) == 0);
+        app.ProcessOffscreenInput(4, 0, 0, 0, 13, 0, BackendWindow.KeyInitial);
+        app.ProcessOffscreenInput(5, 0, 0, 0, 13, 0, BackendWindow.KeyRelease);
+        Drain();
+        Check("a fresh Enter activates the new owner", clicks == 4);
+        root.OnPreviewRouted((Control sender, RoutedEventArgs e) => {
+            if (e.eventName == "KeyUp") { e.Handle(); }
+        });
+        Apply(app, 4, 0, 0, 32);
+        Apply(app, 5, 0, 0, 32);
+        Drain();
+        Check("handled release still clears pressed feedback", clicks == 5 && !b.IsActive(app));
+        int strayUps = 0;
+        b.OnRouted((Control sender, RoutedEventArgs e) => {
+            if (e.eventName == "PointerUp") { strayUps = strayUps + 1; }
+        });
+        Apply(app, 2, x, y, 0);
+        Apply(app, 9, 0, 0, 0);
+        Apply(app, 3, x, otherY, 0);
+        Check("cancelled release never reaches another button", strayUps == 0);
+        Checkbox toggle = new Checkbox("Toggle");
+        root.Add(toggle); Paint(app, root);
+        toggle.Focus(app);
+        Apply(app, 4, 0, 0, 32);
+        Check("checked and pressed coexist", toggle.IsChecked() && toggle.IsActive(app));
+        Apply(app, 5, 0, 0, 32);
+        Check("release preserves selection and focus", toggle.IsChecked() && !toggle.IsActive(app) && toggle.HasFocus(app));
+        app.SetRootControl(null);
+        app.canvas.Destroy();
+    }
+    static void Main() {
+        Dispatcher.Init();
+        CheckRouteConsumption();
+        CheckActivationBoundaries();
+        CheckButtonOwnership();
+        App app = App.CreateOffscreen("window input routing", 360, 240);
+        Panel root = Panel.Column();
+        Button button = new Button("Click");
+        Binding<int> clicks = 0;
+        button.Click.Add(() => { clicks.Set(clicks.Get() + 1); });
+        root.Add(button);
+        RoutedKeyProbe key = new RoutedKeyProbe();
+        key.Prefer(100, 30);
+        root.Add(key);
+        RoutingChild child = new RoutingChild();
+        child.Attach(app, root);
+        Check("child registers input root", app.rootControl == root);
+        Paint(app, root);
+        int x = button.bx + button.bw / 2;
+        int y = button.by + button.bh / 2;
+        Apply(app, 2, x, y, 0);
+        Check("multi-window down captures button", app.GetCapturedPointer() == button);
+        Apply(app, 3, x, y, 0);
+        Drain();
+        Check("multi-window click delivered once", clicks.Get() == 1);
+        app.ApplyEvent(app.window.GetHandle());
+        Drain();
+        Check("same window event not replayed", clicks.Get() == 1);
+        app.focus.SetFocused(key.WidgetId());
+        Apply(app, 4, 0, 0, 65);
+        Check("key targets focused control", key.downs == 1 && key.lastKey == 65);
+        Apply(app, 5, 0, 0, 65);
+        Check("key release targets focused control", key.ups == 1);
+        Apply(app, 6, 0, 0, 66);
+        Check("character targets focused control", key.texts == 1 && key.lastKey == 66);
+        app.ApplyEvent(app.window.GetHandle());
+        Check("same character not replayed", key.texts == 1);
+        Check("handled character unavailable to paint input", app.EventKind() == 0);
+        app.focus.SetFocused(button.WidgetId());
+        Apply(app, 4, 0, 0, 13);
+        Drain();
+        Check("focused Button activates with Enter", clicks.Get() == 2);
+        Apply(app, 4, 0, 0, 13);
+        Drain();
+        Check("held Enter clicks only once", clicks.Get() == 2);
+        Apply(app, 5, 0, 0, 13);
+        Drain();
+        Check("Enter release does not repeat Button click", clicks.Get() == 2);
+        root.OnPreviewRouted((Control sender, RoutedEventArgs e) => {
+            if (e.eventName == "Click") { e.Handle(); }
+        });
+        Apply(app, 4, 0, 0, 13);
+        Drain();
+        Check("parent can cancel keyboard Click through preview", clicks.Get() == 2);
+        root.OnPreviewRouted(null);
+        RoutedEventArgs childKey = new RoutedEventArgs("KeyDown", button.ChildAt(0));
+        childKey.keyCode = 13;
+        Control.RouteEvent(childKey.originalSource, childKey);
+        Drain();
+        Check("descendant KeyDown does not activate Button", clicks.Get() == 2);
+        Apply(app, 4, 0, 0, 32);
+        Drain();
+        Check("focused Button activates with Space", clicks.Get() == 3);
+        button.Disabled = true;
+        Apply(app, 4, 0, 0, 13);
+        Drain();
+        Check("disabled Button ignores keyboard activation", clicks.Get() == 3);
+        button.Disabled = false;
+        app.focus.ClearFocus();
+        Check("button starts unfocused before pointer down", !button.IsFocused(app));
+        Apply(app, 2, x, y, 0);
+        Check("button label focuses button ancestor", button.IsFocused(app));
+        Apply(app, 9, 0, 0, 0);
+        Check("blur cancels capture and press", app.GetCapturedPointer() == null && !button.IsPressed(app));
+        Apply(app, 3, x, y, 0);
+        Drain();
+        Check("blur prevents pending click", clicks.Get() == 3);
+        Apply(app, 2, x, y, 0);
+        Panel replacement = Panel.Column();
+        child.SetView(replacement, null);
+        Check("changing child root changes input root", app.rootControl == replacement);
+        Check("changing child root cancels old capture", app.GetCapturedPointer() == null);
+
+        child.SetView(root, null);
+        Paint(app, root);
+        app.focus.SetFocused(button.WidgetId());
+        root.OnPreviewRouted((Control sender, RoutedEventArgs e) => {
+            if (e.eventName == "Click") { app.focus.SetFocused(key.WidgetId()); }
+        });
+        Apply(app, 4, 0, 0, 13);
+        Drain();
+        Check("focus transfer within the live tree preserves the keyboard click", clicks.Get() == 4);
+
+        int buttonPreviews = 0;
+        button.OnPreviewRouted((Control sender, RoutedEventArgs e) => {
+            if (e.eventName == "Click") { buttonPreviews = buttonPreviews + 1; }
+        });
+        app.focus.SetFocused(button.WidgetId());
+        root.OnPreviewRouted((Control sender, RoutedEventArgs e) => {
+            if (e.eventName == "Click") { child.SetView(replacement, null); }
+        });
+        Apply(app, 4, 0, 0, 13);
+        Drain();
+        Check("Click preview replaced the input root", app.rootControl == replacement);
+        Check("retired button receives neither Click preview nor subscriber", buttonPreviews == 0 && clicks.Get() == 4);
+        root.OnPreviewRouted(null);
+        button.OnPreviewRouted(null);
+        app.SetRootControl(null);
+        app.ReleasePointerCapture();
+        app.canvas.Destroy();
+        Console.WriteLine("WINDOW_INPUT_ROUTING_OK");
+    }
+}

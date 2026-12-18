@@ -1,0 +1,249 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+
+namespace Zan.Office.Core;
+
+// 固定一份透视定义。Begin/Advance 在工作表所属线程调用，后台只读取私有投影。
+public class PivotCalculation {
+    private PivotTableDef definition;
+    private PivotInput origin;
+    private int revision;
+    private int structure;
+    private PivotBlock total;
+    private int merged;
+    private int retained;
+    private bool sparse;
+    private PivotProjection projection;
+    private List<PivotBlock> blocks = new List<PivotBlock>();
+    private List<int> pending = new List<int>();
+    private int position;
+    private int resumeRow;
+    private PivotInput input;
+    private List<List<int>> rows = new List<List<int>>();
+    private PivotBatchWorker worker;
+    private int batches;
+    private AtomicInt cancelled = new AtomicInt(0);
+    private Action wake;
+    private string failure = "";
+    private PivotGridResult output;
+    private int scanned;
+    private int reused;
+    private bool active;
+
+    public PivotCalculation(PivotTableDef definition) {
+        this.definition = definition.Clone();
+    }
+
+    private void PrepareProjection() {
+        PivotTableDef pt = this.definition;
+        int first = pt.sourceRange.minCol;
+        this.projection = new PivotProjection(pt.sourceRange.maxCol - first + 1);
+        foreach (int i in pt.rowFields) { this.projection.Include(first, i); }
+        foreach (int i in pt.colFields) { this.projection.Include(first, i); }
+        foreach (PivotValueField value in pt.valueFields) { this.projection.Include(first, value.fieldIndex); }
+        foreach (PivotFilterSpec filter in pt.pageFilters) {
+            if (filter.hiddenItems.Count > 0) { this.projection.Include(first, filter.fieldIndex); }
+        }
+        foreach (PivotSlicerSpec slicer in pt.slicers) {
+            if (slicer.selectedItems.Count > 0) { this.projection.Include(first, slicer.fieldIndex); }
+        }
+    }
+
+    public PivotGridResult Result { get { return this.active ? null : this.output; } }
+    public string Error { get { return this.active ? "" : this.failure; } }
+    public int RowsScanned { get { return this.active ? 0 : this.scanned; } }
+    public bool WorkerRunning { get { return this.worker != null && this.worker.Running; } }
+    public bool WaitForBatch(int timeoutMs) { return this.worker == null || this.worker.Wait(timeoutMs); }
+    public int WorkerStarts { get { return this.worker == null ? 0 : this.worker.starts; } }
+    public int Batches { get { return this.batches; } }
+    public int BlocksReused { get { return this.reused; } }
+
+    public void Cancel() {
+        if (!this.active) { return; }
+        this.cancelled.Store(1);
+        this.worker.Stop();
+    }
+
+    public bool Begin(PivotInput sheet) {
+        if (this.active || sheet == null) { return false; }
+        RangeRef area = this.definition.sourceRange;
+        if (area.minRow < 0 || area.maxRow >= Sheet.MaxRows || area.minRow >= area.maxRow
+            || area.minCol < 0 || area.maxCol >= Sheet.MaxCols) { return false; }
+        this.worker = new PivotBatchWorker();
+        this.batches = 0;
+        this.cancelled.Store(0);
+        sheet.TrackRowEdits();
+        int end = area.maxRow < sheet.LastRow() ? area.maxRow : sheet.LastRow();
+        bool sparse = end - area.minRow > 4096;
+        if (sheet != this.origin || this.structure != sheet.structureRevision || this.sparse != sparse) {
+            this.blocks.Clear();
+        }
+        this.origin = sheet;
+        this.structure = sheet.structureRevision;
+        this.revision = sheet.Revision();
+        this.total = new PivotBlock();
+        this.merged = 0;
+        this.retained = 0;
+        this.sparse = sparse;
+        this.output = null;
+        this.failure = "";
+        this.scanned = 0;
+        this.reused = 0;
+        this.position = 0;
+        this.resumeRow = 0;
+        this.pending.Clear();
+        try { this.definition.fieldNames = PivotEngine.ReadFieldHeaders(sheet, area); }
+        catch (Exception ex) {
+            this.failure = ex.Message == "" ? "透视字段读取失败" : ex.Message;
+            this.blocks.Clear();
+            return false;
+        }
+        int size = PivotInput.RevisionRows;
+        int first = (area.minRow + 1) / size;
+        int count = end <= area.minRow ? 0 : end / size - first + 1;
+        // 大跨度稀疏表只访问有行记录的块，不必逐行探测到工作表末尾。
+        int[] present = null;
+        Sheet memory = sheet as Sheet;
+        if (sparse && memory != null && memory.rows.Count < count * 8) {
+            present = new int[count];
+            foreach (int r in memory.rows.Keys) {
+                if (r > area.minRow && r <= end) { present[r / size - first] = 1; }
+            }
+        }
+        while (this.blocks.Count > count) { this.blocks.RemoveAt(this.blocks.Count - 1); }
+        for (int i = 0; i < count; i = i + 1) {
+            int id = first + i;
+            int stop = (id + 1) * size - 1;
+            if (stop > end) { stop = end; }
+            if (i == this.blocks.Count) { this.blocks.Add(null); }
+            if (present != null && present[i] == 0) { this.blocks[i] = null; continue; }
+            PivotBlock old = this.blocks[i];
+            if (old != null && old.revision == sheet.RowVersion(id) && old.lastRow == stop) {
+                this.reused = this.reused + 1;
+                continue;
+            }
+            PivotBlock block = new PivotBlock();
+            block.revision = sheet.RowVersion(id);
+            block.lastRow = stop;
+            this.blocks[i] = block;
+            this.pending.Add(i);
+        }
+        this.active = true;
+        return true;
+    }
+
+    // 每个后台批次只复制参与运算的字段，显式行号保留稀疏表、空行和筛选语义。
+    private void Prepare(bool background) {
+        PivotInput sheet = this.origin;
+        if (background && this.projection == null) { this.PrepareProjection(); }
+        this.input = background ? null : sheet;
+        this.batches = this.batches + 1;
+        this.rows.Clear();
+        int first = this.definition.sourceRange.minRow + 1;
+        int size = PivotInput.RevisionRows;
+        int copied = 0;
+        int width = background ? this.projection.Width : 0;
+        for (int i = this.position; i < this.pending.Count; i = i + 1) {
+            int index = this.pending[i];
+            int start = (first / size + index) * size;
+            if (start < first) { start = first; }
+            if (this.resumeRow > start) { start = this.resumeRow; }
+            this.resumeRow = 0;
+            List<int> indices = new List<int>();
+            int end = this.blocks[index].lastRow;
+            for (int r = start; r <= end; r = r + 1) {
+                if (this.sparse && !sheet.HasRow(r)) { continue; }
+                if (background && copied > 0 && (copied + width > 8192 || this.projection.TextBudgetReached)) {
+                    this.resumeRow = r;
+                    break;
+                }
+                indices.Add(r);
+                if (!background) { continue; }
+                this.projection.CopyRow(sheet, r);
+                copied = copied + width;
+            }
+            this.rows.Add(indices);
+            if (this.resumeRow > 0 || copied >= 8192 || this.rows.Count >= 8) { break; }
+        }
+    }
+
+    private void Aggregate() {
+        string error = "";
+        PivotProjection batch = this.input == null ? this.projection : null;
+        if (batch != null) { batch.Rewind(); }
+        for (int i = 0; i < this.rows.Count; i = i + 1) {
+            if (this.cancelled.Load() != 0) { this.failure = "已取消"; return; }
+            List<int> indices = this.rows[i];
+            PivotBlock block = this.blocks[this.pending[this.position]];
+            if (!PivotEngine.Scan(this.input, this.definition, block, 0, 0, indices, batch, out error)) {
+                this.failure = error;
+                return;
+            }
+            this.scanned = this.scanned + indices.Count;
+            // 超宽表的同一块可以跨多个批次，最后一批完成后才能合并。
+            if (this.resumeRow == 0 || i < this.rows.Count - 1) { this.position = this.position + 1; }
+        }
+        // 按原始顺序合并已经就绪的连续块。缓存超预算后续块只参与本轮计算。
+        int limit = this.position == this.pending.Count ? this.blocks.Count : this.pending[this.position];
+        while (this.merged < limit) {
+            int index = this.merged;
+            this.merged = this.merged + 1;
+            PivotBlock part = this.blocks[index];
+            if (part == null) { continue; }
+            if (this.blocks.Count == 1) { this.total = part; }
+            else if (!this.total.Merge(part, out error)) { this.failure = error; return; }
+            if (this.total.cellMap.Count > PivotEngine.MaxOutputCells) { this.failure = "透视表输出规模超出上限"; return; }
+            this.retained = this.retained + part.cellMap.Count + part.rowTotalMap.Count
+                + part.colTotalMap.Count + part.grandTotalMap.Count;
+            if (this.retained > PivotEngine.MaxOutputCells) { this.blocks[index] = null; }
+        }
+        if (this.position < this.pending.Count) { return; }
+        this.output = PivotEngine.Render(this.definition, this.total, out error);
+        this.failure = error;
+    }
+
+    private void Worker() {
+        Action notify = this.wake;
+        try { this.Aggregate(); }
+        catch (Exception ex) { this.failure = ex.Message == "" ? "透视汇总失败" : ex.Message; }
+        finally {
+            this.input = null;
+            this.wake = null;
+            this.projection.Clear();
+            if (this.failure != "" || this.output != null) { this.worker.Stop(); }
+            this.worker.Complete();
+        }
+        if (notify != null) { notify(); }
+    }
+
+    // 返回 true 表示已结束。notify 在后台线程执行，只用于通知宿主安排下一次 Advance。
+    public bool Advance(bool background, Action notify) {
+        if (!this.active) { return true; }
+        if (this.WorkerRunning) { return false; }
+        if (this.cancelled.Load() != 0) { this.failure = "已取消"; }
+        if (this.origin.Revision() != this.revision) { this.failure = "工作表已变更"; }
+        while (this.failure == "" && this.output == null) {
+            try {
+                this.Prepare(background);
+                if (background) {
+                    this.wake = notify;
+                    this.worker.Submit(this.Worker);
+                    return false;
+                }
+                this.Aggregate();
+                this.input = null;
+            } catch (Exception ex) {
+                this.failure = ex.Message == "" ? "透视数据读取失败" : ex.Message;
+                if (this.projection != null) { this.projection.Clear(); }
+                this.input = null;
+            }
+        }
+        this.worker.Stop();
+        this.rows.Clear();
+        if (this.failure != "") { this.blocks.Clear(); this.output = null; }
+        this.total = null;
+        this.active = false;
+        return true;
+    }
+}

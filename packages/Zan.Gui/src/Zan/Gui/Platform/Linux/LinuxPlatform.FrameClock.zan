@@ -1,0 +1,336 @@
+#if LINUX && !ANDROID && !OHOS
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Platform.Abstractions;
+using Zan.Gui.Platform.X11;
+
+namespace Zan.Gui.Platform.Linux;
+
+// X11 帧时钟与按 CRTC 的刷新率（纯逻辑见 X11FrameClock / X11Randr）。
+//   RequestDisplayFrame 武装窗口自己的 X11FrameClock；WaitEventTimeout 把 poll 超时收紧到最近的帧截止；
+//   TakeDisplayFrame 到点放行。合成器支持 _NET_WM_FRAME_DRAWN 且有 XSync 时走 EWMH 扩展同步计数器
+//   （帧开始奇数 / 帧结束偶数，合成器画完回 FRAME_DRAWN）；否则按当前 CRTC 刷新周期预测 vblank，
+//   相位锚点取 GLX_OML_sync_control 的 UST（LinuxGlContext 交换后回报）。
+//   刷新率按窗口所在 CRTC 的当前模式算（dotClock / (hTotal × vTotal)，保留小数），混合刷新率多屏各走各的。
+public partial class LinuxPlatform {
+    private static bool xextLoaded = false;
+    private static bool xsyncReady = false;
+    private static nint fnXSyncQueryExtension = (nint)0;
+    private static nint fnXSyncInitialize = (nint)0;
+    private static nint fnXSyncCreateCounter = (nint)0;
+    private static nint fnXSyncSetCounter = (nint)0;
+    private static nint fnXSyncDestroyCounter = (nint)0;
+    private static long atomNetSupported = 0L;
+    private static long atomSyncRequest = 0L;
+    private static long atomSyncCounter = 0L;
+    private static long atomFrameDrawn = 0L;
+    private static long atomFrameTimings = 0L;
+    private static bool frameAtomsReady = false;
+
+    private static bool xrrLoaded = false;
+    private static nint fnXrrGetScreenInfo = (nint)0;
+    private static nint fnXrrConfigCurrentRate = (nint)0;
+    private static nint fnXrrFreeScreenConfigInfo = (nint)0;
+    private static nint fnXrrGetScreenResourcesCurrent = (nint)0;
+    private static nint fnXrrFreeScreenResources = (nint)0;
+    private static nint fnXrrGetCrtcInfo = (nint)0;
+    private static nint fnXrrFreeCrtcInfo = (nint)0;
+    private static double fallbackRefreshHz = 60.0;
+    private static long fallbackRefreshUs = 0L;
+
+    private static void EnsureFrameAtoms() {
+        if (LinuxPlatform.frameAtomsReady || LinuxPlatform.dpy == (nint)0) { return; }
+        LinuxPlatform.frameAtomsReady = true;
+        LinuxPlatform.atomNetSupported = LinuxPlatform.InternAtom("_NET_SUPPORTED");
+        LinuxPlatform.atomSyncRequest = LinuxPlatform.InternAtom("_NET_WM_SYNC_REQUEST");
+        LinuxPlatform.atomSyncCounter = LinuxPlatform.InternAtom("_NET_WM_SYNC_REQUEST_COUNTER");
+        LinuxPlatform.atomFrameDrawn = LinuxPlatform.InternAtom("_NET_WM_FRAME_DRAWN");
+        LinuxPlatform.atomFrameTimings = LinuxPlatform.InternAtom("_NET_WM_FRAME_TIMINGS");
+    }
+
+    private static bool EnsureXSync() {
+        if (LinuxPlatform.xextLoaded) { return LinuxPlatform.xsyncReady; }
+        LinuxPlatform.xextLoaded = true;
+        if (LinuxPlatform.dpy == (nint)0) { return false; }
+        nint lib = Interop.Load("libXext.so.6");
+        if (lib == (nint)0) { lib = Interop.Load("libXext.so"); }
+        if (lib == (nint)0) { return false; }
+        LinuxPlatform.fnXSyncQueryExtension = Interop.Symbol(lib, "XSyncQueryExtension");
+        LinuxPlatform.fnXSyncInitialize = Interop.Symbol(lib, "XSyncInitialize");
+        LinuxPlatform.fnXSyncCreateCounter = Interop.Symbol(lib, "XSyncCreateCounter");
+        LinuxPlatform.fnXSyncSetCounter = Interop.Symbol(lib, "XSyncSetCounter");
+        LinuxPlatform.fnXSyncDestroyCounter = Interop.Symbol(lib, "XSyncDestroyCounter");
+        if (LinuxPlatform.fnXSyncQueryExtension == (nint)0 || LinuxPlatform.fnXSyncInitialize == (nint)0
+            || LinuxPlatform.fnXSyncCreateCounter == (nint)0 || LinuxPlatform.fnXSyncSetCounter == (nint)0) { return false; }
+        nint outs = NativeMemory.Alloc(16);
+        if (outs == (nint)0) { return false; }
+        try {
+            NativeMemory.Fill(outs, 0, 16);
+            if (NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXSyncQueryExtension, LinuxPlatform.dpy, outs, outs + (nint)4) == 0) { return false; }
+            if (NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXSyncInitialize, LinuxPlatform.dpy, outs + (nint)8, outs + (nint)12) == 0) { return false; }
+        } finally {
+            NativeMemory.Free(outs);
+        }
+        LinuxPlatform.xsyncReady = true;
+        return true;
+    }
+
+    // 窗口管理器/合成器是否宣告 _NET_WM_FRAME_DRAWN（每次建窗口重查：合成器可能后启动）。
+    private static bool WmSupportsFrameDrawn() {
+        LinuxPlatform.EnsureFrameAtoms();
+        if (LinuxPlatform.fnXGetWindowProperty == (nint)0 || LinuxPlatform.atomFrameDrawn == 0L) { return false; }
+        nint outs = NativeMemory.Alloc(48);
+        if (outs == (nint)0) { return false; }
+        bool has = false;
+        try {
+            NativeMemory.Fill(outs, 0, 48);
+            int rc = NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXGetWindowProperty,
+                LinuxPlatform.dpy, LinuxPlatform.rootWin, LinuxPlatform.atomNetSupported, 0L, 4096L, 0, 4L /* XA_ATOM */,
+                outs, outs + (nint)8, outs + (nint)16, outs + (nint)24, outs + (nint)32);
+            long type = Marshal.ReadInt64(outs, 0);
+            int format = Marshal.ReadInt32(outs, 8);
+            long count = Marshal.ReadInt64(outs, 16);
+            nint data = Marshal.ReadIntPtr(outs, 32);
+            if (rc == 0 && type == 4L && format == 32 && data != (nint)0 && count > 0L) {
+                int n = count > 4096L ? 4096 : (int)count;
+                long[] atoms = new long[n];
+                for (int i = 0; i < n; i = i + 1) { atoms[i] = Marshal.ReadInt64(data, i * 8); }
+                has = X11Randr.AtomListHas(atoms, n, LinuxPlatform.atomFrameDrawn);
+            }
+            LinuxPlatform.XFreeIf(data);
+        } finally {
+            NativeMemory.Free(outs);
+        }
+        return has;
+    }
+
+    // 建窗口 / ARGB 重建后：WM_PROTOCOLS = [WM_DELETE_WINDOW, _NET_WM_SYNC_REQUEST?]，同步可用时挂计数器属性。
+    // 计数器属于客户端而非窗口，重建时沿用同一对，只把属性挂到新窗口上。
+    private static void FrameSyncAttach(LinuxWinRecord rec) {
+        if (rec == null || LinuxPlatform.dpy == (nint)0) { return; }
+        if (rec.Clock == null) { rec.Clock = new X11FrameClock(); }
+        bool want = LinuxPlatform.WmSupportsFrameDrawn() && LinuxPlatform.EnsureXSync();
+        if (want && rec.SyncBasic == 0L) {
+            rec.SyncBasic = NativeMemory.InvokeWithCC<long>("c", LinuxPlatform.fnXSyncCreateCounter, LinuxPlatform.dpy, X11Randr.PackSyncValue(0L));
+            rec.SyncExt = NativeMemory.InvokeWithCC<long>("c", LinuxPlatform.fnXSyncCreateCounter, LinuxPlatform.dpy, X11Randr.PackSyncValue(0L));
+        }
+        want = want && rec.SyncBasic != 0L && rec.SyncExt != 0L && LinuxPlatform.fnXChangeProperty != (nint)0;
+        if (want) {
+            nint box = NativeMemory.Alloc(16);
+            if (box != (nint)0) {
+                Marshal.WriteInt64(box, 0, rec.SyncBasic);
+                Marshal.WriteInt64(box, 8, rec.SyncExt);
+                NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXChangeProperty, LinuxPlatform.dpy, rec.Win,
+                    LinuxPlatform.atomSyncCounter, LinuxPlatform.atomCardinal, 32, 0 /* PropModeReplace */, box, 2);
+                NativeMemory.Free(box);
+            }
+        }
+        if (LinuxPlatform.fnXSetWMProtocols != (nint)0 && LinuxPlatform.atomWmDelete != 0L) {
+            nint ab = NativeMemory.Alloc(16);
+            if (ab != (nint)0) {
+                Marshal.WriteInt64(ab, 0, LinuxPlatform.atomWmDelete);
+                Marshal.WriteInt64(ab, 8, LinuxPlatform.atomSyncRequest);
+                NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXSetWMProtocols, LinuxPlatform.dpy, rec.Win, ab, want ? 2 : 1);
+                NativeMemory.Free(ab);
+            }
+        }
+        rec.Clock.EnableSync(want);
+    }
+
+    private static void FrameSyncRelease(LinuxWinRecord rec) {
+        if (rec == null || LinuxPlatform.fnXSyncDestroyCounter == (nint)0 || LinuxPlatform.dpy == (nint)0) { return; }
+        if (rec.SyncBasic != 0L) { NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXSyncDestroyCounter, LinuxPlatform.dpy, rec.SyncBasic); }
+        if (rec.SyncExt != 0L) { NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXSyncDestroyCounter, LinuxPlatform.dpy, rec.SyncExt); }
+        rec.SyncBasic = 0L;
+        rec.SyncExt = 0L;
+    }
+
+    private static void SetSyncCounter(long counter, long value) {
+        if (counter == 0L || value < 0L || LinuxPlatform.fnXSyncSetCounter == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXSyncSetCounter, LinuxPlatform.dpy, counter, X11Randr.PackSyncValue(value));
+    }
+
+    // Present 前后：扩展计数器奇数 → 偶数；窗口管理器的调整大小同步请求在帧后写基本计数器。
+    private static void FrameSyncBegin(LinuxWinRecord rec) {
+        if (rec == null || rec.Clock == null || !rec.Clock.Sync) { return; }
+        LinuxPlatform.SetSyncCounter(rec.SyncExt, rec.Clock.FrameBegin());
+    }
+
+    private static void FrameSyncEnd(LinuxWinRecord rec) {
+        if (rec == null || rec.Clock == null || !rec.Clock.Sync) { return; }
+        LinuxPlatform.SetSyncCounter(rec.SyncExt, rec.Clock.FrameEnd(Stopwatch.GetMicroseconds()));
+        LinuxPlatform.SetSyncCounter(rec.SyncBasic, rec.Clock.TakePendingBasic());
+        LinuxPlatform.Flush();
+    }
+
+    // ClientMessage：_NET_WM_SYNC_REQUEST（WM_PROTOCOLS）/ _NET_WM_FRAME_DRAWN / _NET_WM_FRAME_TIMINGS。
+    // XClientMessageEvent（LP64）：message_type@40，data.l[i]@56+8i。处理了返回 true。
+    private static bool HandleFrameClientMessage(nint buf, nint win, long msgAtom, long data0) {
+        if (!LinuxPlatform.frameAtomsReady || msgAtom == 0L) { return false; }
+        LinuxWinRecord rec = LinuxPlatform.FindWin(win);
+        if (msgAtom == LinuxPlatform.atomWmProtocols && data0 == LinuxPlatform.atomSyncRequest && data0 != 0L) {
+            if (rec != null && rec.Clock != null) {
+                long value = X11Randr.JoinLongs(Marshal.ReadInt64(buf, 72), Marshal.ReadInt64(buf, 80));
+                rec.Clock.NoteSyncRequest(value, Marshal.ReadInt64(buf, 88) != 0L);
+            }
+            return true;
+        }
+        if (msgAtom == LinuxPlatform.atomFrameDrawn) {
+            if (rec != null && rec.Clock != null) {
+                rec.Clock.NoteFrameDrawn(X11Randr.JoinLongs(data0, Marshal.ReadInt64(buf, 64)), Stopwatch.GetMicroseconds());
+            }
+            return true;
+        }
+        if (msgAtom == LinuxPlatform.atomFrameTimings) {
+            if (rec != null && rec.Clock != null) { rec.Clock.SetIntervalUs(Marshal.ReadInt64(buf, 80) & 0xFFFFFFFFL); }
+            return true;
+        }
+        return false;
+    }
+
+    // LinuxGlContext 交换后回报 GLX_OML_sync_control 的 UST（最近一次 vblank，CLOCK_MONOTONIC 微秒）作相位锚点；
+    // 与 Stopwatch 相差 1 秒以上视为不同时钟，丢弃。
+    internal static void NoteSwapUst(nint hostWindow, long ustUs) {
+        LinuxWinRecord rec = LinuxPlatform.FindWin(hostWindow);
+        if (rec == null || rec.Clock == null || ustUs <= 0L) { return; }
+        long now = Stopwatch.GetMicroseconds();
+        long d = now - ustUs;
+        if (d < 0L || d > 1000000L) { return; }
+        rec.Clock.NoteVblank(ustUs);
+    }
+
+    public bool RequestDisplayFrame(nint hwnd) {
+        LinuxWinRecord rec = LinuxPlatform.FindWin(hwnd);
+        if (rec == null || !rec.Visible || rec.Unmapped || LinuxPlatform.dpy == (nint)0) { return false; }
+        if (rec.Clock == null) { rec.Clock = new X11FrameClock(); }
+        rec.Clock.SetRefreshHz(this.RefreshRate(hwnd));
+        rec.Clock.Arm(Stopwatch.GetMicroseconds());
+        return true;
+    }
+
+    public bool TakeDisplayFrame(nint hwnd) {
+        LinuxWinRecord rec = LinuxPlatform.FindWin(hwnd);
+        if (rec == null || rec.Clock == null) { return false; }
+        return rec.Clock.Take(Stopwatch.GetMicroseconds());
+    }
+
+    // WaitEventTimeout：最近一个已武装帧时钟的截止（毫秒，向上取整），-1 = 无。
+    private static int FrameWaitMs() {
+        if (LinuxPlatform.windows == null) { return -1; }
+        long best = -1L;
+        for (int i = 0; i < LinuxPlatform.windows.Count; i = i + 1) {
+            X11FrameClock c = LinuxPlatform.windows[i].Clock;
+            if (c == null) { continue; }
+            long dl = c.DeadlineUs();
+            if (dl >= 0L && (best < 0L || dl < best)) { best = dl; }
+        }
+        if (best < 0L) { return -1; }
+        long left = best - Stopwatch.GetMicroseconds();
+        if (left <= 0L) { return 0; }
+        return (int)((left + 999L) / 1000L);
+    }
+
+    private static void EnsureXrandr() {
+        if (LinuxPlatform.xrrLoaded) { return; }
+        LinuxPlatform.xrrLoaded = true;
+        nint lib = Interop.Load("libXrandr.so.2");
+        if (lib == (nint)0) { lib = Interop.Load("libXrandr.so"); }
+        if (lib == (nint)0) { return; }
+        LinuxPlatform.fnXrrGetScreenInfo = Interop.Symbol(lib, "XRRGetScreenInfo");
+        LinuxPlatform.fnXrrConfigCurrentRate = Interop.Symbol(lib, "XRRConfigCurrentRate");
+        LinuxPlatform.fnXrrFreeScreenConfigInfo = Interop.Symbol(lib, "XRRFreeScreenConfigInfo");
+        LinuxPlatform.fnXrrGetScreenResourcesCurrent = Interop.Symbol(lib, "XRRGetScreenResourcesCurrent");
+        LinuxPlatform.fnXrrFreeScreenResources = Interop.Symbol(lib, "XRRFreeScreenResources");
+        LinuxPlatform.fnXrrGetCrtcInfo = Interop.Symbol(lib, "XRRGetCrtcInfo");
+        LinuxPlatform.fnXrrFreeCrtcInfo = Interop.Symbol(lib, "XRRFreeCrtcInfo");
+    }
+
+    // 窗口所在 CRTC 的当前模式刷新率（Hz，保留小数），每窗口 1 秒缓存；RandR 1.3 不可用时退回
+    // XRRConfigCurrentRate（整数，屏幕级），再不行 60。
+    public double RefreshRate(nint hwnd) {
+        long nowUs = Stopwatch.GetMicroseconds();
+        LinuxWinRecord rec = LinuxPlatform.FindWin(hwnd != (nint)0 ? hwnd : LinuxPlatform.primaryWin);
+        if (rec != null && rec.RefreshAtUs > 0L && nowUs - rec.RefreshAtUs < 1000000L) { return rec.RefreshHz; }
+        if (rec == null && LinuxPlatform.fallbackRefreshUs > 0L && nowUs - LinuxPlatform.fallbackRefreshUs < 1000000L) {
+            return LinuxPlatform.fallbackRefreshHz;
+        }
+        LinuxPlatform.EnsureXrandr();
+        double hz = rec != null ? LinuxPlatform.CrtcRefreshHz(rec) : 0.0;
+        if (hz <= 0.0) { hz = LinuxPlatform.ScreenRefreshHz(rec != null ? rec.Win : LinuxPlatform.rootWin); }
+        if (rec != null) {
+            rec.RefreshHz = hz;
+            rec.RefreshAtUs = nowUs;
+        } else {
+            LinuxPlatform.fallbackRefreshHz = hz;
+            LinuxPlatform.fallbackRefreshUs = nowUs;
+        }
+        return hz;
+    }
+
+    private static double ScreenRefreshHz(nint target) {
+        double hz = 60.0;
+        if (LinuxPlatform.dpy != (nint)0 && target != (nint)0 && LinuxPlatform.fnXrrGetScreenInfo != (nint)0 &&
+            LinuxPlatform.fnXrrConfigCurrentRate != (nint)0 && LinuxPlatform.fnXrrFreeScreenConfigInfo != (nint)0) {
+            nint cfg = NativeMemory.InvokeWithCC<nint>("c", LinuxPlatform.fnXrrGetScreenInfo, LinuxPlatform.dpy, target);
+            if (cfg != (nint)0) {
+                short rate = NativeMemory.InvokeWithCC<short>("c", LinuxPlatform.fnXrrConfigCurrentRate, cfg);
+                NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXrrFreeScreenConfigInfo, cfg);
+                hz = X11Input.SanitizeRefreshRate((int)rate);
+            }
+        }
+        return hz;
+    }
+
+    // XRRScreenResources（LP64）：ncrtc@16 crtcs@24 nmode@48 modes@56；XRRModeInfo 80 字节：
+    // id@0 dotClock@16 hTotal@32 vTotal@48 modeFlags@72；XRRCrtcInfo：x@8 y@12 width@16 height@20 mode@24。
+    private static double CrtcRefreshHz(LinuxWinRecord rec) {
+        if (LinuxPlatform.dpy == (nint)0 || LinuxPlatform.fnXrrGetScreenResourcesCurrent == (nint)0
+            || LinuxPlatform.fnXrrGetCrtcInfo == (nint)0 || LinuxPlatform.fnXrrFreeCrtcInfo == (nint)0
+            || LinuxPlatform.fnXrrFreeScreenResources == (nint)0) { return 0.0; }
+        nint res = NativeMemory.InvokeWithCC<nint>("c", LinuxPlatform.fnXrrGetScreenResourcesCurrent, LinuxPlatform.dpy, LinuxPlatform.rootWin);
+        if (res == (nint)0) { return 0.0; }
+        double hz = 0.0;
+        try {
+            int ncrtc = Marshal.ReadInt32(res, 16);
+            nint crtcs = Marshal.ReadIntPtr(res, 24);
+            int nmode = Marshal.ReadInt32(res, 48);
+            nint modes = Marshal.ReadIntPtr(res, 56);
+            if (ncrtc <= 0 || ncrtc > 64 || crtcs == (nint)0 || nmode <= 0 || modes == (nint)0) { return 0.0; }
+            int[] rects = new int[ncrtc * 4];
+            long[] modeIds = new long[ncrtc];
+            for (int i = 0; i < ncrtc; i = i + 1) {
+                nint info = NativeMemory.InvokeWithCC<nint>("c", LinuxPlatform.fnXrrGetCrtcInfo, LinuxPlatform.dpy, res, Marshal.ReadInt64(crtcs, i * 8));
+                if (info == (nint)0) { continue; }
+                long mode = Marshal.ReadInt64(info, 24);
+                if (mode != 0L) {
+                    rects[i * 4] = Marshal.ReadInt32(info, 8);
+                    rects[i * 4 + 1] = Marshal.ReadInt32(info, 12);
+                    rects[i * 4 + 2] = Marshal.ReadInt32(info, 16);
+                    rects[i * 4 + 3] = Marshal.ReadInt32(info, 20);
+                    modeIds[i] = mode;
+                }
+                NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXrrFreeCrtcInfo, info);
+            }
+            int wx;
+            int wy;
+            LinuxPlatform.RootPosition(rec.Win, out wx, out wy);
+            int pick = X11Randr.PickCrtc(rects, ncrtc, wx, wy, rec.Width > 0 ? rec.Width : 1, rec.Height > 0 ? rec.Height : 1);
+            if (pick < 0) { return 0.0; }
+            for (int m = 0; m < nmode; m = m + 1) {
+                nint mi = modes + (nint)(m * 80);
+                if (Marshal.ReadInt64(mi, 0) != modeIds[pick]) { continue; }
+                hz = X11Randr.ModeRateHz(Marshal.ReadInt64(mi, 16), Marshal.ReadInt32(mi, 32), Marshal.ReadInt32(mi, 48),
+                    Marshal.ReadInt64(mi, 72));
+                break;
+            }
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXrrFreeScreenResources, res);
+        }
+        return hz;
+    }
+}
+#endif

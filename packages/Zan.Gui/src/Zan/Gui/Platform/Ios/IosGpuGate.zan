@@ -1,0 +1,88 @@
+using System;
+
+namespace Zan.Gui.Platform.Ios;
+
+// iOS 后台 GPU 闸门的纯状态机；不碰 UIKit/GL 符号，任意宿主可编译与单测（tests/gui/ios_gpu_gate_test.zan）。
+// 调用方（IosPlatform / IosGlContext）负责在同一把锁下调用全部方法。
+//
+// 规则：applicationDidEnterBackground: 返回后进程不得再向 GPU 提交命令，否则被系统杀掉
+// （gpus_ReturnNotPermittedKillClient）。宿主线程在帧中随时可能正发 GL 命令，所以：
+//   主线程 Suspend()：置挂起；若宿主线程正处于 GL 段（HostInGl），主线程等待宿主到达安全点。
+//   宿主安全点 = 下一次 MakeCurrent（HostEnter）或帧尾（HostFrameEnd）：主线程仍在等就返回 Finish，
+//     宿主当场 glFinish 把已排队命令在前台交完，再 HostFinished() 放行主线程；之后一律拒绝 GL。
+//   主线程等超时（MainGiveUp）后宿主才到安全点：已不在前台，绝不再 glFinish，只拒绝并丢弃 GL 段标记。
+//   Resume()：放行 GL，并要求整帧重画（挂起期间可能有半帧 GL 被拒、CPU 回退）。
+public class IosGpuGate {
+    public const int Proceed = 0;   // 可以发 GL
+    public const int Refuse = 1;    // 挂起中：不发 GL
+    public const int Finish = 2;    // 挂起中且主线程在等：先 glFinish，再 HostFinished()，然后不发 GL
+
+    bool suspended;
+    bool hostInGl;
+    bool mainWaiting;
+    bool needFull;
+
+    public bool Suspended { get { return suspended; } }
+    public bool HostInGl { get { return hostInGl; } }
+    public bool MainWaiting { get { return mainWaiting; } }
+
+    // ---- 宿主线程 ----
+
+    // 每次 MakeCurrent 前调用。
+    public int HostEnter() {
+        if (!suspended) {
+            hostInGl = true;
+            return Proceed;
+        }
+        return this.SafePoint();
+    }
+
+    // 帧尾（PresentEnd / Present 结束）调用：Proceed = 正常结束本帧 GL 段。
+    public int HostFrameEnd() {
+        if (!suspended) {
+            hostInGl = false;
+            return Proceed;
+        }
+        return this.SafePoint();
+    }
+
+    public void HostFinished() {
+        hostInGl = false;
+        mainWaiting = false;
+    }
+
+    int SafePoint() {
+        if (hostInGl && mainWaiting) { return Finish; }
+        hostInGl = false;
+        return Refuse;
+    }
+
+    // ---- 主线程 ----
+
+    // 返回 true = 可以立刻从生命周期回调返回；false = 需等 MainMayReturn()（带超时）。
+    public bool Suspend() {
+        if (!suspended) {
+            suspended = true;
+            needFull = true;
+        }
+        mainWaiting = hostInGl;
+        return !hostInGl;
+    }
+
+    public bool MainMayReturn() { return !hostInGl; }
+
+    // 等超时：宿主之后到达安全点时只拒绝，不再 glFinish（那时已在后台）。
+    public void MainGiveUp() { mainWaiting = false; }
+
+    public void Resume() {
+        suspended = false;
+        mainWaiting = false;
+    }
+
+    // 恢复后的第一帧整帧重画（取一次即清）。
+    public bool TakeNeedFull() {
+        if (suspended || !needFull) { return false; }
+        needFull = false;
+        return true;
+    }
+}

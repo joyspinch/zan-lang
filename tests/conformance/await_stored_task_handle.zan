@@ -1,0 +1,77 @@
+using System;
+using System.Threading;
+
+// `await h` on a stored Task handle inside a coroutine suspends until the
+// task is done and yields its result (B-ID199 round 6). The host used to
+// treat the handle as a child frame (no wait, garbage result); gen1 pumped
+// the scheduler from inside a worker step and deadlocked on the M:N pool.
+class Program {
+    static int flag = 0;
+    static async int Slow(int v) { await Task.Delay(30); flag = flag + 1; return v; }
+
+    static async int Flow() {
+        Task<int> t = Task.Run(Slow(42));
+        int v = await t;
+        Console.WriteLine("local: " + v.ToString() + " ran: " + flag.ToString());
+
+        Task u = Task.Run(() => { Thread.Sleep(30); flag = 10; });
+        await u;
+        Console.WriteLine("void: " + flag.ToString());
+
+        List<Task<int>> pending = new List<Task<int>>();
+        pending.Add(Task.Run(Slow(7)));
+        int w = await pending[0];
+        Console.WriteLine("element: " + w.ToString());
+        return v + w;
+    }
+
+    static async int Read(string input) {
+        await Task.Yield();
+        return int.Parse(input);
+    }
+
+    static async int Request(string input) {
+        Task<int> started = Task.Run(Read(input));
+        Task<int> pending = started;
+        try { return await pending; }
+        catch (FormatException) { return -1; }
+        catch (OverflowException) { return -2; }
+    }
+
+    static async int Deferred(string input) {
+        await Task.Delay(5);
+        return int.Parse(input);
+    }
+
+    // A worker draining its own scheduler here never returns. Exercise both
+    // failure paths, then read a temporary task's result on the same worker.
+    static async int MemberWaits() {
+        await Task.Yield();
+        int recovered = 0;
+        Task<int> format = Task.Run(Deferred("bad"));
+        try { format.Wait(); } catch (Exception) { recovered = recovered + 1; }
+        Task<int> overflow = Task.Run(Deferred("2147483648"));
+        try { Console.WriteLine(overflow.Result); } catch (Exception) { recovered = recovered + 1; }
+        int value = 0;
+        try { value = Task.Run(Deferred("40")).Result(); } catch (Exception) { return -1; }
+        return recovered + value;
+    }
+
+    static void Main() {
+        int memberResult = await MemberWaits();
+        if (memberResult != 42) { throw new Exception("async member waits"); }
+        int bad = await Request("invalid");
+        int large = await Request("2147483648");
+        int good = await Request("42");
+        if (bad != -1 || large != -2 || good != 42) { throw new Exception("request recovery"); }
+        int caught = 0;
+        Task action = Task.Run(() => { throw "action"; });
+        try { action.Wait(); } catch (string text) { if (text == "action") { caught = caught + 1; } }
+        Task<int> failed = Task.Run(Read("invalid"));
+        try { Console.WriteLine(failed.Result); } catch (FormatException) { caught = caught + 1; } catch (OverflowException) { throw new Exception("unexpected overflow"); }
+        if (caught != 2) { throw new Exception("lost stored task failure"); }
+
+        int r = await Flow();
+        Console.WriteLine("sum: " + r.ToString());
+    }
+}

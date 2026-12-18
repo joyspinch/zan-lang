@@ -1,0 +1,162 @@
+using System;
+using Zan.Json;
+using Zan.Net.Sockets;
+using Zan.Net.Http;
+using System.Text;
+using Zan.Sdk.Jd;
+
+class Ware {
+    public long skuId;
+    public string title;
+}
+
+class WareResult {
+    public List<Ware> wares;
+    public int total;
+}
+
+class Program {
+    static int PORT = 9513;
+    static string SECRET = "test-secret";
+    static string APPKEY = "test-appkey";
+
+    static int rateHits = 0;
+    static string lastSignOk = "unchecked";
+    static string lastParamJson = "";
+    static string lastToken = "";
+    static string lastMethod = "";
+
+    static List<string> formKeys;
+    static List<string> formVals;
+
+    static void ParseForm(string body) {
+        formKeys = new List<string>();
+        formVals = new List<string>();
+        List<string> pairs = body.Split("&");
+        for (int i = 0; i < pairs.Count; i = i + 1) {
+            string p = pairs[i];
+            int eq = p.IndexOf("=");
+            if (eq > 0) {
+                formKeys.Add(Encoding.UrlDecode(p.Substring(0, eq)));
+                formVals.Add(Encoding.UrlDecode(p.Substring(eq + 1)));
+            }
+        }
+    }
+
+    static string FormGet(string key) {
+        for (int i = 0; i < formKeys.Count; i = i + 1) {
+            if (formKeys[i] == key) { return formVals[i]; }
+        }
+        return "";
+    }
+
+    static bool VerifySign() {
+        string got = FormGet("sign");
+        if (got.Length == 0) { return false; }
+        Dictionary<string, string> rest = new Dictionary<string, string>();
+        for (int i = 0; i < formKeys.Count; i = i + 1) {
+            if (formKeys[i] != "sign") { rest.Add(formKeys[i], formVals[i]); }
+        }
+        return JdSign.Compute(rest, SECRET) == got;
+    }
+
+    static async HttpResponse Handle(HttpRequest req) {
+        ParseForm(req.body);
+        if (VerifySign()) { lastSignOk = "yes"; } else { lastSignOk = "NO"; }
+        lastParamJson = FormGet("360buy_param_json");
+        lastToken = FormGet("access_token");
+        lastMethod = FormGet("method");
+
+        if (lastMethod == "jingdong.mock.ratelimit") {
+            rateHits = rateHits + 1;
+            if (rateHits <= 2) {
+                return HttpResponse.Json("{\"error_response\":{\"code\":\"66\",\"zh_desc\":\"rate limited\"}}");
+            }
+            return HttpResponse.Json("{\"jingdong_mock_ratelimit_responce\":{\"ok\":\"recovered\"}}");
+        }
+        if (lastMethod == "jingdong.mock.fail") {
+            return HttpResponse.Json("{\"error_response\":{\"code\":\"18\",\"zh_desc\":\"app is not exist\"}}");
+        }
+        return HttpResponse.Json("{\"jingdong_mock_ware_responce\":{\"wares\":[{\"skuId\":100,\"title\":\"pen\"},{\"skuId\":200,\"title\":\"cup\"}],\"total\":2}}");
+    }
+
+    static JdClient NewClient() {
+        JdClient c = new JdClient(APPKEY, SECRET);
+        c.Server("127.0.0.1", PORT, "/routerjson", false);
+        return c;
+    }
+
+    static async int Run() {
+        Socket.Initialize();
+        HttpServer server = new HttpServer("127.0.0.1", PORT);
+        server.OnRequest(Handle);
+        Task.Spawn(server.Start());
+        await Task.Delay(50);
+
+        try {
+            JdClient client = NewClient();
+            client.SetAccessToken("tok-123");
+            JdRequest req = new JdRequest("jingdong.mock.ware.get");
+            req.Set("keyword", "say \"hi\"").SetInt("pageNo", 2);
+
+            JdResponse resp = await client.ExecuteAsync(req);
+            WareResult r = Json.Deserialize<WareResult>(resp.Data);
+            Console.WriteLine("signVerified=" + lastSignOk);
+            Console.WriteLine("method=" + lastMethod);
+            Console.WriteLine("paramJson=" + lastParamJson);
+            Console.WriteLine("token=" + lastToken);
+            Console.WriteLine("total=" + Convert.ToString(r.total));
+            Console.WriteLine("ware0=" + r.wares[0].title + "/" + Convert.ToString(r.wares[0].skuId));
+            Console.WriteLine("ware1=" + r.wares[1].title);
+
+            // WithAccessToken 派生会话不污染基础客户端 token，CallAsync 支持直接传 JsonValue
+            JdClient tenant2 = client.WithAccessToken("tok-tenant2");
+            JsonValue rawParams = JsonValue.NewObject();
+            rawParams.Set("keyword", JsonValue.NewStr("ink"));
+            JdResponse rawResp = await tenant2.CallAsync("jingdong.mock.ware.get", rawParams);
+            JsonValue rawTotal = rawResp.Value.Get("total");
+            if (rawTotal == null) { Console.WriteLine("null:rawTotal"); return 1; }
+            Console.WriteLine("tenant2Token=" + lastToken + " baseToken=" + client.AccessToken
+                + " rawTotal=" + Convert.ToString(rawTotal.AsInt(0)));
+
+            JdResponse rlResp = await client.ExecuteAsync(new JdRequest("jingdong.mock.ratelimit"));
+            Console.WriteLine("rateHits=" + Convert.ToString(rateHits) + " rlSign=" + lastSignOk);
+            JsonValue rlOk = rlResp.Value.Get("ok");
+            if (rlOk == null) { Console.WriteLine("null:rlOk"); return 1; }
+            Console.WriteLine("rateRecovered=" + rlOk.AsString(""));
+
+            try {
+                JdResponse _x = await client.ExecuteAsync(new JdRequest("jingdong.mock.fail"));
+                Console.WriteLine("gatewayError=NOT THROWN");
+            } catch (JdException e) {
+                Console.WriteLine("gatewayError=" + e.Code);
+            }
+
+            rateHits = 0;
+            JdClient noRetry = NewClient();
+            noRetry.MaxRetries(0);
+            try {
+                JdResponse _y = await noRetry.ExecuteAsync(new JdRequest("jingdong.mock.ratelimit"));
+                Console.WriteLine("noRetry=NOT THROWN");
+            } catch (JdException e) {
+                Console.WriteLine("noRetry=" + e.Code + " hits=" + Convert.ToString(rateHits));
+            }
+
+            JdClient blank = new JdClient("", "");
+            blank.Server("127.0.0.1", PORT, "/routerjson", false);
+            try {
+                JdResponse _z = await blank.ExecuteAsync(new JdRequest("jingdong.mock.ware.get"));
+                Console.WriteLine("validation=NOT THROWN");
+            } catch (JdException e) {
+                Console.WriteLine("validation=" + e.Code);
+            }
+        } finally {
+            server.Stop();
+        }
+        return 0;
+    }
+
+    static async void Main() {
+        int _rc = await Run();
+    }
+}

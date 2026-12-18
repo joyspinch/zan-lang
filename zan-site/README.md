@@ -1,0 +1,127 @@
+# Zan 官网与文档
+
+中英文展示站与语言文档站，采用原生 HTML、CSS、ES modules 和 Node 内置工具；没有第三方前端运行依赖。构建从当前仓库读取文档与包清单，输出可独立部署的静态站点。
+
+## 本地预览
+
+在 `zan-site/` 内运行 `npm run dev`，或在完整仓库根目录运行：
+
+```sh
+npm --prefix zan-site run dev
+```
+
+命令先构建，再启动 `http://127.0.0.1:4173/`。通过 `PORT` 环境变量可更换端口。服务统一读取 `build/zan-site/`，保证本地与部署后的文档、包目录、AI 导出一致。修改源码后重新运行构建并刷新页面；没有热更新。
+
+已构建时只启动预览：
+
+```sh
+npm --prefix zan-site run preview
+```
+
+## 检查与构建
+
+```sh
+npm --prefix zan-site run check
+npm --prefix zan-site run build
+```
+
+`check` 执行脚本语法检查、站点构建、多语言一致性检查，并在完整仓库中继续执行 `tests/site/docs.test.mjs`（独立站点压缩包没有该文件）。站点检查不替代使用目标 SDK 编译运行 Zan 程序。
+
+输出位于仓库 `build/zan-site/`。**务必部署构建后的 `build/zan-site/` 目录，绝不要直接上传或托管未构建的源码目录 `zan-site/`**（否则 `/assets/*`、`/src/package-catalog.js`、`/docs/*.html` 与 `/llms-full.txt` 会全部 404）。
+
+## 多语言维护
+
+英文为默认语言（`/`、`/docs/`），简体中文为 `/zh-cn/`、`/zh-cn/docs/`。本地服务和 Cloudflare Worker 将旧的 `/en/` 链接永久重定向到对应英文页。同一页的不同语言可直接访问，不依赖客户端翻译。右上角切换器使用普通链接，JavaScript 额外负责记住偏好、建议语言和映射章节锚点，不强制跳转。
+
+- `i18n/locales.json`：语言、原生名称和路径。空路径为默认语言，其他项使用单层目录。`source: true` 仅标记翻译源（中文），与默认路径无关。新增语言时复制 `i18n/en/` 资源结构，翻译完成再登记。路径不要与 `src/`、`assets/`、`docs/` 等已有目录重名。
+- `index.html` 是共享模板，文案写成 `{{heroTitle}}` 一类键；`i18n/<语言>/home.json` 提供纯文本，构建时自动转义。`ui.json` 用于交互文案，由构建生成对应语言的 `src/messages.js`。键名应保持稳定，译文不要包含 HTML，插入 `innerHTML` 的文字需按上下文转义。
+- `docs.json` 提供文档导航、搜索、目录与 404 等公共文字。中文章节正文仍在 `docs/*.md`；英文在 `i18n/en/docs/*.md`。英文是保留原章节及示例的精简技术说明，不是逐段直译。各语言保持相同的标题层级和顺序，构建器按顺序关联各自的标题锚点，旧的 `/docs/` 中文标题锚点由 JavaScript 定位到对应的英文标题。改标题时检查站内引用，尤其是 `home.json` 的 `licenseLink`。
+- 中文元数据沿用 `src/documentation.js`、`src/capabilities.js` 和 `src/package-guide.js`。译文分别在 `documents.json`、`capabilities.json`、`packages.json` 和 `package-descriptions.json`，按固定 ID、包名或技术标签关联。仅翻译说明；代码、API 名称、参数、命名空间和许可标识保持原样。包清单原文另行保留，不翻译。
+- 每种语言都生成静态 HTML、Markdown、搜索索引、包清单和 `llms-full.txt`。共用英文 `agent-guide.md` 和 `llms.txt` 索引，后者在构建时增加各语言全文链接。生产构建或设置 `SITE_URL` 后才生成 canonical、双向 hreflang、x-default 和合并的 sitemap。
+
+在 `zan-site/` 内运行：
+
+```sh
+npm run i18n:status                       # 按资源组和 Markdown 章节列出源文变化
+npm run i18n:check                        # 重新构建，检查键、示例、章节、搜索、包和内部链接
+SITE_URL=https://example.org/zan/ npm run i18n:check  # 同时检查子路径下的 SEO 标签
+npm run i18n:status -- --lang=en --record # 完成翻译和复核后才更新来源哈希
+```
+
+`source-hashes.json` 仅记录源文基线，不代表人工审校通过。检查和构建均不调用翻译 API、不上传源文件。新增章节时还要更新 `llms.txt`。启用新语言后应在手机和桌面分别测试导航、搜索、交互预览和菜单切换。
+
+### 地区识别
+
+首页与文档异步请求同源 `GET /api/region`。`scripts/worker.mjs` 只返回 Cloudflare 根据访问 IP 推断的国家或地区代码（如 `{"country":"CN"}`），不缓存、不保存 IP，也不请求设备定位权限。语言菜单显示本地化地区名。代理和 VPN 会影响准确性。
+
+只在无锚点的英文首页提示切换语言：优先使用已保存的手动选择；否则 `CN` 提示简体中文，其他地区保持英文。无法识别时隐藏地区，改用浏览器语言判断是否提示，不据此猜测国家。关闭提示即记住英文。
+
+`npm run dev` 默认返回未知地区。可用 `ZAN_COUNTRY=CN PORT=4174 npm run dev` 或 `ZAN_COUNTRY=US PORT=4174 npm run dev` 模拟。仅发布静态目录（如 Pages）不会运行 Worker，需另配地区接口和旧路径重定向；站点本身仍可正常阅读和切换语言。
+
+### Cloudflare Workers / Pages 部署（`https://www.zanlang.top/`）
+
+- **本地一键构建与部署（Workers Static Assets）**：
+  ```sh
+  npm --prefix zan-site run deploy
+  ```
+  `build:prod` 默认以 `SITE_URL=https://www.zanlang.top/` 生成 `sitemap.xml`、canonical、Open Graph 绝对 URL、UTF-8 `_headers`（保证 `.md` / `llms.txt` / `.json` 不乱码）与 `404.html`，再通过 `zan-site/wrangler.jsonc` 将 `../build/zan-site` 发布到 `zanlang` Worker。
+- **Cloudflare Pages / Workers Git 自动构建**：
+  - Root directory：仓库根目录 `.`（不要设为 `zan-site`，因为构建需要读取仓库根目录的 `packages/` 与 `assets/brand/`）
+  - Build command：`npm --prefix zan-site run build:prod`
+  - Deploy / Build output directory：`build/zan-site`
+
+需要覆盖 canonical 与 sitemap 根地址时，构建前设置 `SITE_URL`：
+
+```powershell
+$env:SITE_URL = "https://example.com/zan/"
+npm --prefix zan-site run build
+```
+
+未配置时不推测域名，仍生成 `robots.txt` 和全部文档入口。配置时生成匹配子路径的 `sitemap.xml`、canonical 和 Open Graph URL。静态托管请按扩展名提供 HTML、Markdown、TXT、JSON、XML 的正确 MIME 类型，并保留真实 404。
+
+## 内容来源与生成关系
+
+- `docs/*.md`：人工维护的语言、入门、库、工具与 AI 文档正文。
+- `src/documentation.js`：章节顺序、摘要、分类和关键字。
+- `src/capabilities.js`：首页与文档共享的平台实现、运行记录与交付边界。
+- `src/ecosystem.js`：包的场景分类与核心标准库摘要；包名、版本、状态与许可来自构建读取的清单。
+- `src/package-guide.js`：首页、文档与搜索共享的中文包标题和已核实的导览修正；完整目录另外保留清单描述原文。
+- `scripts/generate-docs.mjs`：生成 HTML、Markdown、完整包目录、搜索语料、文档清单和 AI 全文。包命名空间从 `.zan` 的实际声明读取，不能由目录推断。
+- `scripts/markdown.mjs`：本项目文档使用的受限 Markdown 渲染器，支持标题、段落、代码围栏、列表、表格、引用和链接；正文中的 HTML 会转义。
+- `src/docs.css`、`src/docs.js`：可直接阅读的文档布局与渐进增强全文搜索。
+- `src/content.js`、`src/app.js`、`src/explore.js`：首页展示和搜索；指南入口直接导航到文档页。
+- `agent-guide.md`、`llms.txt`：英文 AI 入口与主题索引。
+
+所有生成内容只进入 `build/zan-site/`，包括 `src/package-catalog.js`。构建优先读取上级仓库 `packages/` 和 `assets/brand/`。仅在对应目录不存在时，独立站点使用 `snapshots/` 的同版本官网快照；包数据核对日期与 `documentationDate` 不一致时会中止。完整仓库的正式发布应使用实际源码重新核实。
+
+## 品牌与视觉
+
+网站直接使用 `assets/brand/VI.md` 配套的官方鹅标、白色路径字标、赞宝与大肥鹅主视觉，以及官方 PNG 分享横幅。`scripts/build.mjs` 从仓库品牌目录复制这些资产，映射见 `assets/README.md`；站点不维护另一套 Logo 副本。
+
+首页与所有文档共享 `src/theme.css` 的深蓝、电光蓝、金色点缀及字体变量。首页的布局与组件适配在 `src/brand.css`，文档的阅读布局在 `src/docs.css`；最后加载的 `src/controls.css` 统一下拉框、滚动条、焦点、搜索与禁用状态。下拉框保留原生选择语义：支持 `appearance: base-select` 的浏览器使用配套弹出面板，旧浏览器保留系统选择器；浅色应用演示使用独立的控件色板。
+
+修改主题时应同时检查桌面和手机：首页首屏、交互演示、搜索、示例卡片、包目录与 FAQ，以及文档正文、侧栏、代码块和表格。真实示例与模板入口指向发行仓库中已有的公开目录；包卡片直达对应文档锚点。`src/package-guide.js` 为全部当前包提供中文用途摘要，更新时保留实验性、迁移中与许可边界。
+
+## 发布后的文档入口
+
+- `docs/index.html`：文档目录与全文搜索；关闭 JavaScript 仍能阅读全文。
+- `docs/<topic>.html` 与 `docs/<topic>.md`：相同正文的网页和 Markdown。
+- `llms.txt`：推荐读取顺序与所有主题链接。
+- `llms-full.txt`：英文 agent guide、全部主题与完整包目录；适合检索或上下文导入。正文相对链接调整为以全文文件为基准，代码示例保持原样。
+- `docs/manifest.json`：schemaVersion、核实日期、页面/Markdown 地址、来源和内容 SHA-256。
+- `docs/packages.json`：当前全部包的清单元数据与实际命名空间。
+- `docs/search.json`：与已发布正文一致的全文检索语料。
+
+`llms.txt` 是检索入口，不保证所有模型自动读取，也不等于训练模型。编程时仍须查询安装的 SDK 并编译运行。
+
+## 内容维护约定
+
+事实以当前实现和回归用例为依据，引用文档前检查是否过时。每篇有核实日期、版本范围与“核实来源”；来源中的仓库路径不是发行仓库的公开下载地址。维护证据见 `CONTENT_NOTES.md`。
+
+文档完整程序使用 `zan` 围栏；需要上下文、不能单独运行的片段使用 `zan-fragment`，并在正文说明。修改示例后重新编译运行。不要把代码展示、AI 调用动画或 ARC 动画说成在线编译结果。
+
+新增文档时同时登记 `src/documentation.js` 并更新 `llms.txt`。正文内部使用相对 Markdown 链接，构建器转为网页链接；网站根资源使用 `../`。渲染器不接受任意 Markdown 扩展，新语法应先增加有意义的检查。
+
+平台状态必须分别说明编译、运行、GUI、交付。模拟器、WSL、QEMU 与实体设备区分记录；实现存在不等于全平台验收。包状态只采纳清单显式标记，未标记时称“源码可用”，不推断生产成熟度。
+
+工具链根许可为 ZCSL，含 Runtime & Output Exception；包清单各自声明许可。首页不再用 MIT 概括整个语言。对外下载统一指向 `https://github.com/joyspinch/zanlang`，按其当前 README 与发行文件选择；不维护“Releases 永远为空”等会过期的事实。

@@ -1,0 +1,105 @@
+using System;
+using System.Numerics;
+using Zan.Game.Render3D;
+
+namespace Zan.Game.Render3D.Characters;
+
+// Orthographic, registered, tightly cropped masks. Each row must contain one
+// connected span. Split arms, ears, accessories, etc. into separate parts first.
+public sealed class SilhouetteLoft3D {
+    private float[] center, radius;
+
+    // Top-down 8-bit alpha. Coordinates are in units of the cropped image height.
+    public SilhouetteLoft3D(byte[] alpha, int width, int height, int threshold) {
+        if (width < 1 || height < 2 || alpha == null || (long)width*height != alpha.Length
+            || threshold < 1 || threshold > 255) { throw new ArgumentException("Invalid alpha mask"); }
+        center = new float[height]; radius = new float[height];
+        for (int y = 0; y < height; y++) {
+            int first = -1, last = -1;
+            for (int x = 0; x < width; x++) {
+                if (alpha[y*width+x] < threshold) { continue; }
+                if (first < 0) { first = x; }
+                else if (x > last+1) { throw new ArgumentException("Split disconnected spans before lofting"); }
+                last = x;
+            }
+            if (first < 0) { throw new ArgumentException("Crop empty rows before lofting"); }
+            center[y] = (first+(float)last+1.0f-width)*0.5f/height;
+            radius[y] = (last-first+1)*0.5f/height;
+        }
+    }
+
+    // The caller owns the decoded pixels (e.g. ImageCodec.CopyArgb). Trim only
+    // transparent rows. Keep the horizontal registration of the two views.
+    public static SilhouetteLoft3D FromArgb(int[] pixels, int width, int height, int threshold) {
+        if (width < 1 || height < 2 || pixels == null || (long)width*height != pixels.Length
+            || threshold < 1 || threshold > 255) { throw new ArgumentException("Invalid ARGB mask"); }
+        int top = height, bottom = -1;
+        for (int i = 0; i < pixels.Length; i++) {
+            if (((pixels[i] >> 24) & 255) < threshold) { continue; }
+            if (top == height) { top = i/width; }
+            bottom = i/width;
+        }
+        if (bottom <= top) { throw new ArgumentException("Need at least two visible rows"); }
+        byte[] alpha = new byte[(bottom-top+1)*width];
+        for (int i = 0; i < alpha.Length; i++) { alpha[i] = (byte)((pixels[top*width+i] >> 24) & 255); }
+        return new SilhouetteLoft3D(alpha,width,bottom-top+1,threshold);
+    }
+
+    private static float Sample(float[] values, float t) {
+        float y = (1.0f-t)*(values.Length-1);
+        int row = (int)y;
+        if (row >= values.Length-1) { return values[values.Length-1]; }
+        return values[row] + (values[row+1]-values[row])*(y-row);
+    }
+
+    // Side view increases toward +Z. Without it, depth is a declared prior.
+    // The lateral surface has a duplicated UV seam and separate flat cap normals.
+    public Mesh3D Build(SilhouetteLoft3D side, float height, float depthRatio, int rings, int sides) {
+        if (!(height > 0.0f && float.IsFinite(height) && depthRatio > 0.0f && float.IsFinite(depthRatio))
+            || rings < 2 || sides < 4 || sides%4 != 0 || ((long)rings+2)*((long)sides+1) > 65535) {
+            throw new ArgumentException("Invalid loft size or tessellation");
+        }
+        int stride = sides+1;
+        Vector3[] points = new Vector3[rings*stride];
+        for (int j = 0; j < rings; j++) {
+            float t = (float)j/(rings-1);
+            float cx = Sample(center,t), rx = Sample(radius,t);
+            float cz = side == null ? 0.0f : Sample(side.center,t);
+            float rz = side == null ? rx*depthRatio : Sample(side.radius,t);
+            for (int i = 0; i < sides; i++) {
+                double a = i*6.283185307179586/sides;
+                Vector3 point = new Vector3(height*(cx+rx*(float)Math.Sin(a)),height*t,height*(cz+rz*(float)Math.Cos(a)));
+                if (!float.IsFinite(point.X) || !float.IsFinite(point.Z)) { throw new ArgumentException("Loft bounds overflow"); }
+                points[j*stride+i] = point;
+            }
+            points[j*stride+sides] = points[j*stride];
+        }
+        Mesh3D mesh = new Mesh3D();
+        for (int j = 0; j < rings; j++) {
+            for (int i = 0; i <= sides; i++) {
+                int k = j*stride+i;
+                Vector3 p = points[k];
+                Vector3 tangent = Vector3.Subtract(points[j*stride+(i+1)%sides], points[j*stride+(i+sides-1)%sides]);
+                Vector3 up = Vector3.Subtract(points[j == rings-1 ? k : k+stride], points[j == 0 ? k : k-stride]);
+                Vector3 n = Vector3.Normalize(Vector3.Cross(tangent,up));
+                if (!(n.LengthSquared() > 0.99f)) { throw new ArgumentException("Degenerate loft surface"); }
+                mesh.Vertex(p.X,p.Y,p.Z,n.X,n.Y,n.Z,(float)i/sides,(float)j/(rings-1));
+                if (j > 0 && i > 0) { mesh.Quad(k-stride-1,k-stride,k,k-1); }
+            }
+        }
+        for (int cap = 0; cap < 2; cap++) {
+            int baseIndex = cap*(rings-1)*stride;
+            float sign = cap == 0 ? -1.0f : 1.0f;
+            Vector3 mid = Vector3.Lerp(points[baseIndex],points[baseIndex+sides/2],0.5f);
+            int hub = mesh.Vertex(mid.X,mid.Y,mid.Z,0.0f,sign,0.0f,0.5f,0.5f);
+            for (int i = 0; i < sides; i++) {
+                double a = i*6.283185307179586/sides;
+                Vector3 p = points[baseIndex+i];
+                mesh.Vertex(p.X,p.Y,p.Z,0.0f,sign,0.0f,0.5f+0.5f*(float)Math.Sin(a),0.5f+0.5f*(float)Math.Cos(a));
+                int k = hub+1+i, next = hub+1+(i+1)%sides;
+                if (cap == 0) { mesh.Triangle(hub,next,k); } else { mesh.Triangle(hub,k,next); }
+            }
+        }
+        return mesh;
+    }
+}

@@ -1,0 +1,452 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Sema;
+
+public partial class TypeChecker {
+    // Access is checked on the selected symbol, after lookup and overload resolution.
+    private void CheckMemberAccessibility(int memberSymId, SourceSpan span) {
+        if (memberSymId <= 0) { return; }
+        Symbol member = this.Symbols.GetSymbol(memberSymId);
+        int restricted = AstFlags.Private() | AstFlags.Protected() | AstFlags.Internal();
+        if ((member.Flags & restricted) == 0 || member.IsTypeSymbol() || member.ParentSymId <= 0 ||
+            member.ParentSymId == this.curTypeSymId) { return; }
+        Symbol owner = this.Symbols.GetSymbol(member.ParentSymId);
+        if (!owner.IsTypeSymbol()) { return; }
+        string name = "'" + this.Interner.Get(owner.NameId) + "." + this.Interner.Get(member.NameId) + "'";
+        string context = this.curTypeSymId > 0
+            ? this.Interner.Get(this.Symbols.GetSymbol(this.curTypeSymId).NameId)
+            : "global scope";
+        if ((member.Flags & AstFlags.Private()) != 0) {
+            this.Diag.Error(DiagCodes.E2002, name + " is private and cannot be accessed from '" + context + "'", span);
+        } else if ((member.Flags & AstFlags.Protected()) != 0) {
+            if (!this.Symbols.IsSubclassOf(this.curTypeSymId, member.ParentSymId)) {
+                this.Diag.Error(DiagCodes.E2003, name + " is protected and cannot be accessed from '" + context + "'", span);
+            }
+        } else {
+            int ownerNsId = this.Binder.EnclosingNamespaceId(member.ParentSymId);
+            if (ownerNsId == this.curNamespaceId) { return; }
+            string ownerNs = ownerNsId > 0 ? this.Interner.Get(ownerNsId) : "";
+            string callerNs = this.curNamespaceId > 0 ? this.Interner.Get(this.curNamespaceId) : "";
+            if (this.AccessModule(ownerNs) != this.AccessModule(callerNs)) {
+                this.Diag.Error(DiagCodes.E2004, name + " is internal to '" + ownerNs +
+                    "' and cannot be accessed from '" + (callerNs.Length > 0 ? callerNs : context) + "'", span);
+            }
+        }
+    }
+
+    private string AccessModule(string ns) {
+        int first = ns.IndexOf('.');
+        if (first < 0) { return ns; }
+        int second = ns.IndexOf('.', first + 1);
+        return second < 0 ? ns : ns.Substring(0, second);
+    }
+
+    // Possibly-null flow diagnostic: a warning by default; under --strict-null an error in user
+    // code (stdlib/package sources keep the warning -- their signatures are not annotated yet).
+    private void NullDiag(string warnCode, string message, SourceSpan span) {
+        if (this.strictNull && NullFlowChecker.IsUserFile(this.sourceMap, span.FileId)) {
+            this.Diag.Error("E3108", message + " (--strict-null)", span,
+                "declare it with '?' if null is a valid value; otherwise check for null first, use '?.' / '??', or assert with a postfix '!'");
+        } else {
+            this.Diag.Warning(warnCode, message, span);
+        }
+    }
+
+    // `Foo?` over a reference type is not Nullable<T>: when the class itself declares the
+    // member (`node.Value`), the access is the class member, not Nullable's Value/HasValue.
+    private bool NullableRefHidesMember(int nullableTid, int nameId) {
+        SemaType t = this.Types.GetType(nullableTid);
+        if (t.Kind != TypeKind.Nullable || t.ElemTypeId <= 0 || !this.Types.IsReferenceType(t.ElemTypeId)) { return false; }
+        int elemSym = this.Types.GetType(t.ElemTypeId).SymId;
+        return elemSym > 0 && this.Symbols.LookupMember(elemSym, nameId) > 0;
+    }
+
+    private int CheckIdent(int nodeId, int expectedTypeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+
+        // Primitive keyword used as static qualifier (`string.IsNullOrEmpty`, `int.MaxValue`).
+        if (n.Op != TokenKind.Invalid) {
+            int prim = this.Types.ResolvePrimitiveToken(n.Op);
+            if (prim > 0) {
+                this.RecordType(nodeId, prim);
+                return prim;
+            }
+        }
+
+        // 1. Lexical local variable or formal parameter.
+        if (this.curScope != null) {
+            int localSymId = this.curScope.LookupChain(n.NameId);
+            if (localSymId > 0) {
+                Symbol ls = this.Symbols.GetSymbol(localSymId);
+                if (ls.Kind == SymbolKind.Local && !this.IsDefinitelyAssigned(localSymId)) {
+                    TypeKind lk = this.Types.GetType(ls.TypeId).Kind;
+                    if (this.IsMoveOnlyType(ls.TypeId)) {
+                        this.Diag.Error("S0110", "use of moved or unassigned non-copyable (~Copyable) value '" + this.Interner.Get(n.NameId) + "'", n.Span);
+                    } else if (lk == TypeKind.Struct || lk == TypeKind.InlineArray) {
+                        this.Diag.Warning("S0201", "use of possibly unassigned local variable '" + this.Interner.Get(n.NameId) + "'", n.Span);
+                    } else {
+                        this.Diag.Error("E2098", "use of unassigned local variable '" + this.Interner.Get(n.NameId) + "'", n.Span);
+                    }
+                }
+                this.CheckBorrowCapture(localSymId, ls, n.Span);
+                int identType = ls.TypeId;
+                if (this.Types.GetType(identType).Kind == TypeKind.Nullable &&
+                    this.IsLocalNonNull(localSymId)) {
+                    identType = this.Types.GetType(identType).ElemTypeId;
+                }
+                this.RecordNode(nodeId, identType, localSymId);
+                return identType;
+            }
+        }
+
+        // 2. Member of current enclosing type (prefer field/property/enum over method for non-call ident).
+        if (this.curTypeSymId > 0) {
+            int memSymId = this.Symbols.LookupValueMember(this.curTypeSymId, n.NameId);
+            if (memSymId <= 0 && !this.Types.IsError(expectedTypeId)) {
+                memSymId = this.ResolveMethodGroupForExpected(this.curTypeSymId, this.Symbols.GetSymbol(this.curTypeSymId).TypeId, n.NameId, expectedTypeId);
+            }
+            if (memSymId <= 0) { memSymId = this.Symbols.LookupMember(this.curTypeSymId, n.NameId); }
+            if (memSymId > 0) {
+                Symbol ms = this.Symbols.GetSymbol(memSymId);
+                if (ms.Kind != SymbolKind.Ctor && ms.Kind != SymbolKind.Dtor) {
+                    if (this.curIsStatic && !ms.IsStatic() && ms.Kind != SymbolKind.EnumMember && !ms.IsTypeSymbol()) {
+                        int shadowTypeSym = this.Binder.ResolveTypeName(n.NameId, this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit);
+                        if (shadowTypeSym > 0) {
+                            int stid = this.Symbols.GetSymbol(shadowTypeSym).TypeId;
+                            this.RecordNode(nodeId, stid, shadowTypeSym);
+                            return stid;
+                        }
+                        this.Diag.Error("S0105", "cannot access instance member '" + this.Interner.Get(n.NameId) + "' from a static context", n.Span);
+                    }
+                    this.CheckMemberAccessibility(memSymId, n.Span);
+                    int identMemType = ms.TypeId;
+                    List<int> curTpSyms = null;
+                    List<int> curTpArgs = null;
+                    int curTypeTid = this.Symbols.GetSymbol(this.curTypeSymId).TypeId;
+                    this.CollectOwnerGenericBindings(curTypeTid, this.curTypeSymId, out curTpSyms, out curTpArgs);
+                    if (curTpSyms != null && curTpArgs != null) {
+                        identMemType = this.Types.SubstituteType(identMemType, curTpSyms, curTpArgs);
+                    }
+                    this.RecordNode(nodeId, identMemType, memSymId);
+                    return identMemType;
+                }
+            }
+        }
+
+        // 3. Static-using imported members (`using static Math;`).
+        if (this.curUnit != null) {
+            for (int i = 0; i < this.curUnit.StaticUsingTypes.Count; i = i + 1) {
+                int stTypeSym = this.Binder.ResolveTypeName(this.curUnit.StaticUsingTypes[i], this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit);
+                if (stTypeSym > 0) {
+                    int mSym = this.Symbols.LookupMember(stTypeSym, n.NameId);
+                    if (mSym > 0) {
+                        Symbol ms = this.Symbols.GetSymbol(mSym);
+                        this.CheckMemberAccessibility(mSym, n.Span);
+                        this.RecordNode(nodeId, ms.TypeId, mSym);
+                        return ms.TypeId;
+                    }
+                }
+            }
+        }
+
+        // 4. Nominal type reference (for static access like `Console.WriteLine` or `Color.Red`),
+        // or const generic value parameter (`<const int N>`).
+        int typeSym = this.Binder.ResolveTypeName(n.NameId, this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit);
+        if (typeSym > 0) {
+            Symbol ts = this.Symbols.GetSymbol(typeSym);
+            if (ts.Kind == SymbolKind.TypeParam && (ts.Flags & AstFlags.Const()) != 0) {
+                int cValTid = this.Types.TypeI32;
+                if (ts.AstNodeId >= 0) {
+                    AstNode tpNode = this.Arena.GetNode(ts.AstNodeId);
+                    if (tpNode.A >= 0) {
+                        int resolved = this.Binder.ResolveTypeNode(tpNode.A, this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit);
+                        if (resolved > 0 && !this.Types.IsError(resolved)) {
+                            cValTid = resolved;
+                        }
+                    }
+                }
+                this.RecordNode(nodeId, cValTid, typeSym);
+                return cValTid;
+            }
+            int tid = ts.TypeId;
+            this.RecordNode(nodeId, tid, typeSym);
+            return tid;
+        }
+
+        // 5. Namespace root or relative sub-namespace reference (`System.Console`, `Widget.Tooltip` in `Gui`).
+        int nsSym = this.Binder.ResolveNamespaceName(n.NameId, this.curNamespaceId, this.curUnit);
+        if (nsSym > 0) {
+            this.RecordNode(nodeId, this.Types.TypeVoid, nsSym);
+            return this.Types.TypeVoid;
+        }
+
+        string badIdent = this.Interner.Get(n.NameId);
+        string sugIdent = TypoSuggester.ShouldSuggest(this.Diag)
+            ? TypoSuggester.SuggestIdentifier(
+                badIdent, this.curScope, this.curTypeSymId, this.Symbols, this.Interner, this.curNamespaceId, this.curUnit
+            )
+            : "";
+        TypoSuggester.EmitErrorWithSuggestion(
+            this.Diag,
+            "S0101",
+            "undeclared identifier '" + badIdent + "'",
+            sugIdent,
+            n.Span,
+            n.Span
+        );
+        return this.Types.TypeError;
+    }
+
+    private int CheckThisExpr(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (this.curTypeSymId <= 0 || this.curIsStatic) {
+            this.Diag.Error("S0106", "'this' is not valid in a static context", n.Span);
+            return this.Types.TypeError;
+        }
+        int tid = this.Symbols.GetSymbol(this.curTypeSymId).TypeId;
+        this.RecordNode(nodeId, tid, this.curTypeSymId);
+        return tid;
+    }
+
+    private int CheckBaseExpr(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (this.curTypeSymId <= 0 || this.curIsStatic) {
+            this.Diag.Error("S0106", "'base' is not valid in a static context", n.Span);
+            return this.Types.TypeError;
+        }
+        Symbol cur = this.Symbols.GetSymbol(this.curTypeSymId);
+        if (cur.BaseSymId <= 0) {
+            this.Diag.Error("S0107", "type '" + this.Interner.Get(cur.NameId) + "' has no base class", n.Span);
+            return this.Types.TypeError;
+        }
+        this.RecordNode(nodeId, cur.BaseTypeId, cur.BaseSymId);
+        return cur.BaseTypeId;
+    }
+
+    private int CheckMemberAccess(int nodeId, int expectedTypeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        // 0. Qualified namespace-tail static receiver fallback (Stage0 `qpath_ns_ok`:
+        //    prefix and type's namespace are equal, or either is an ancestor of the other).
+        if (n.A >= 0 && n.NameId > 0) {
+            int qtailSym = this.TryResolveQualifiedTailType(n.A, n.NameId);
+            if (qtailSym > 0) {
+                int qTid = this.Symbols.GetSymbol(qtailSym).TypeId;
+                this.RecordNode(nodeId, qTid, qtailSym);
+                return qTid;
+            }
+        }
+        int targetType = this.CheckExpr(n.A, this.Types.TypeError);
+        int targetSym = this.NodeSymbols[n.A];
+        bool isNullCond = n.Op == TokenKind.QuestionDot;
+
+        // 1. Namespace traversal (`System.IO.File`).
+        if (targetSym > 0 && this.Symbols.GetSymbol(targetSym).Kind == SymbolKind.Namespace) {
+            Symbol nsSym = this.Symbols.GetSymbol(targetSym);
+            int qualifiedId = this.Interner.Intern(this.Interner.Get(nsSym.FullNameId) + "." + this.Interner.Get(n.NameId));
+            int childSym = this.LookupNamespaceMember(qualifiedId);
+            if (childSym > 0) {
+                Symbol cs = this.Symbols.GetSymbol(childSym);
+                int rType = cs.Kind == SymbolKind.Namespace ? this.Types.TypeVoid : cs.TypeId;
+                this.RecordNode(nodeId, rType, childSym);
+                return rType;
+            }
+            string nsFull = this.Interner.Get(nsSym.FullNameId);
+            string badNsMem = this.Interner.Get(n.NameId);
+            string sugNsMem = TypoSuggester.ShouldSuggest(this.Diag)
+                ? TypoSuggester.SuggestNamespaceMember(badNsMem, nsFull, this.Symbols, this.Interner)
+                : "";
+            TypoSuggester.EmitErrorWithSuggestion(
+                this.Diag,
+                "S0108",
+                "namespace '" + nsFull + "' does not contain '" + badNsMem + "'",
+                sugNsMem,
+                n.Span,
+                TypoSuggester.TrailingIdentSpan(n.Span, badNsMem)
+            );
+            return this.Types.TypeError;
+        }
+
+        if (this.Types.IsError(targetType)) { return this.Types.TypeError; }
+
+        targetType = this.TryRebindMethodAsTypeQualifier(n.A, this.Types.UnwrapRef(targetType));
+
+        // 2. Nullable<T> members & null-dereference check.
+        SemaType ti = this.Types.GetType(targetType);
+        if (ti.Kind != TypeKind.Nullable && targetSym > 0 &&
+            (n.NameId == this.symHasValue || n.NameId == this.symValue || n.NameId == this.symGetValueOrDefault)) {
+            int declTid = this.Symbols.GetSymbol(targetSym).TypeId;
+            if (this.Types.GetType(declTid).Kind == TypeKind.Nullable && !this.NullableRefHidesMember(declTid, n.NameId)) {
+                targetType = declTid;
+                ti = this.Types.GetType(targetType);
+            }
+        }
+        if (ti.Kind == TypeKind.Nullable) {
+            if (!this.NullableRefHidesMember(targetType, n.NameId)) {
+                if (n.NameId == this.symHasValue) { return this.Types.TypeBool; }
+                if (n.NameId == this.symValue) { return ti.ElemTypeId; }
+                if (n.NameId == this.symGetValueOrDefault) { return this.Types.MakeFunc(ti.ElemTypeId, null); }
+            }
+            if (!isNullCond && !this.IsKnownNonNull(n.A)) {
+                this.NullDiag("S0202", "dereference of possibly null value via '." + this.Interner.Get(n.NameId) + "'", n.Span);
+            }
+            targetType = ti.ElemTypeId;
+            ti = this.Types.GetType(targetType);
+        }
+        if (!isNullCond && this.Types.IsReferenceType(targetType)) {
+            this.CheckNullReturnDeref(n.A, n.NameId, n.Span);
+        }
+
+        // 3. Built-in ABI array & string length properties (docs/OBJECT_LAYOUT.md).
+        if (ti.Kind == TypeKind.Array || ti.Kind == TypeKind.InlineArray) {
+            if (n.NameId == this.symLength || n.NameId == this.symCount) { return isNullCond ? this.Types.MakeNullable(this.Types.TypeI32) : this.Types.TypeI32; }
+            if (n.NameId == this.symLongLength) { return isNullCond ? this.Types.MakeNullable(this.Types.TypeI64) : this.Types.TypeI64; }
+        }
+        if (ti.Kind == TypeKind.String && n.NameId == this.symLength) {
+            return isNullCond ? this.Types.MakeNullable(this.Types.TypeI32) : this.Types.TypeI32;
+        }
+
+        // 4. Nominal & generic member lookup (also resolves System.String / System.Object if loaded).
+        int ownerSymId = this.ResolveNominalOwnerSym(targetType);
+        if (ownerSymId <= 0) {
+            int builtinMemType = this.Types.TypeError;
+            if (this.TryCheckBuiltinMemberAccess(targetType, n.A, n.NameId, isNullCond, out builtinMemType)) {
+                return builtinMemType;
+            }
+            this.Diag.Error("S0108", "type '" + this.Types.FormatType(targetType, this.Symbols, this.Interner) + "' has no member '" + this.Interner.Get(n.NameId) + "'", n.Span);
+            return this.Types.TypeError;
+        }
+
+        int memSymId = this.Symbols.LookupValueMember(ownerSymId, n.NameId);
+        if (memSymId <= 0 && !this.Types.IsError(expectedTypeId)) {
+            memSymId = this.ResolveMethodGroupForExpected(ownerSymId, targetType, n.NameId, expectedTypeId);
+        }
+        if (memSymId <= 0) { memSymId = this.Symbols.LookupMember(ownerSymId, n.NameId); }
+        if (memSymId <= 0) {
+            // A type qualifier can also name a namespace, as in `Gui.Backend.Platform.Abstractions`.
+            // Try the namespace only when the type has no matching member.
+            if (!isNullCond && targetSym > 0) {
+                Symbol qualifier = this.Symbols.GetSymbol(targetSym);
+                if (qualifier.IsTypeSymbol() && qualifier.Id == ownerSymId) {
+                    int nsSymId = this.Symbols.LookupNamespace(qualifier.FullNameId);
+                    AstNode lhsNode = this.Arena.GetNode(n.A);
+                    if (nsSymId <= 0 && lhsNode.Kind == AstKind.Ident) {
+                        nsSymId = this.Binder.ResolveNamespaceName(lhsNode.NameId, this.curNamespaceId, this.curUnit);
+                    }
+                    if (nsSymId > 0) {
+                        Symbol nsSym = this.Symbols.GetSymbol(nsSymId);
+                        int qualifiedId = this.Interner.Intern(this.Interner.Get(nsSym.FullNameId) + "." + this.Interner.Get(n.NameId));
+                        int childSym = this.LookupNamespaceMember(qualifiedId);
+                        if (childSym > 0) {
+                            this.RecordNode(n.A, this.Types.TypeVoid, nsSymId);
+                            Symbol child = this.Symbols.GetSymbol(childSym);
+                            int childType = child.Kind == SymbolKind.Namespace ? this.Types.TypeVoid : child.TypeId;
+                            this.RecordNode(nodeId, childType, childSym);
+                            return childType;
+                        }
+                    }
+                }
+            }
+            int builtinMemType = this.Types.TypeError;
+            if (this.TryCheckBuiltinMemberAccess(targetType, n.A, n.NameId, isNullCond, out builtinMemType)) {
+                return builtinMemType;
+            }
+            if (ti.Kind == TypeKind.TypeParam) {
+                this.RecordNode(nodeId, targetType, 0);
+                return targetType;
+            }
+            string badMem = this.Interner.Get(n.NameId);
+            string sugMem = TypoSuggester.ShouldSuggest(this.Diag)
+                ? TypoSuggester.SuggestMember(badMem, ownerSymId, this.Symbols, this.Interner, false)
+                : "";
+            TypoSuggester.EmitErrorWithSuggestion(
+                this.Diag,
+                "S0108",
+                "type '" + this.Types.FormatType(targetType, this.Symbols, this.Interner) + "' has no member '" + badMem + "'",
+                sugMem,
+                TypoSuggester.TrailingDotIdentSpan(n.Span, badMem),
+                TypoSuggester.TrailingIdentSpan(n.Span, badMem)
+            );
+            return this.Types.TypeError;
+        }
+
+        Symbol ms = this.Symbols.GetSymbol(memSymId);
+        this.CheckMemberAccessibility(memSymId, TypoSuggester.TrailingIdentSpan(n.Span, this.Interner.Get(n.NameId)));
+        if (this.IsStaticTypeExpr(n.A)) {
+            if (!ms.IsStatic() && ms.Kind != SymbolKind.EnumMember && !ms.IsTypeSymbol()) {
+                Symbol ownS = this.Symbols.GetSymbol(ownerSymId);
+                this.Diag.Error(
+                    "S0105",
+                    "cannot call instance method '" + this.Interner.Get(ownS.NameId) + "." +
+                    this.Interner.Get(ms.NameId) + "' via the type name",
+                    n.Span
+                );
+            }
+        } else if (ms.IsStatic() && ms.Kind != SymbolKind.EnumMember && !ms.IsTypeSymbol()) {
+            // C# Color-Color rule: an unqualified identifier matching a field/property whose
+            // type shares the same simple name (not shadowed by a local/parameter, and not
+            // written as `this.X`) resolves to the type when accessing a static member.
+            bool colorColorOk = false;
+            if (n.A >= 0 && n.A < this.NodeSymbols.Length) {
+                AstNode recvAst = this.Arena.GetNode(n.A);
+                int recvSymId = this.NodeSymbols[n.A];
+                if (recvAst.Kind == AstKind.Ident && recvSymId > 0) {
+                    Symbol recvSym = this.Symbols.GetSymbol(recvSymId);
+                    Symbol ownS0 = this.Symbols.GetSymbol(ownerSymId);
+                    if (recvSym.IsValid() &&
+                        (recvSym.Kind == SymbolKind.Field || recvSym.Kind == SymbolKind.Property) &&
+                        ownS0.IsValid() && ownS0.IsTypeSymbol() && ownS0.NameId == recvAst.NameId) {
+                        this.RecordNode(n.A, targetType, ownerSymId);
+                        colorColorOk = true;
+                    }
+                }
+            }
+            if (!colorColorOk) {
+                Symbol ownS = this.Symbols.GetSymbol(ownerSymId);
+                if (ms.Kind == SymbolKind.Field || ms.Kind == SymbolKind.Property) {
+                    string kindLbl = ms.Kind == SymbolKind.Field ? "field" : "property";
+                    this.Diag.Error(
+                        "E2088",
+                        "'" + this.Interner.Get(ms.NameId) + "' is a static " + kindLbl + " of '" +
+                        this.Interner.Get(ownS.NameId) + "'; qualify it with the type name ('" +
+                        this.Interner.Get(ownS.NameId) + "." + this.Interner.Get(ms.NameId) + "'), not an instance",
+                        n.Span
+                    );
+                } else if (ms.Kind == SymbolKind.Method) {
+                    this.Diag.Error(
+                        "E2088",
+                        "'" + this.Interner.Get(ms.NameId) + "' is a static method of '" +
+                        this.Interner.Get(ownS.NameId) + "'; qualify it with the type name ('" +
+                        this.Interner.Get(ownS.NameId) + "." + this.Interner.Get(ms.NameId) + "'), not an instance",
+                        n.Span
+                    );
+                }
+            }
+        }
+        int memType = ms.TypeId;
+
+        // Substitute generic type arguments if target is GenericInst or inherits from a generic base.
+        if (ti.Kind == TypeKind.GenericInst && ms.Kind == SymbolKind.EnumMember && this.Symbols.GetParamCount(memSymId) == 0) {
+            memType = targetType;
+        } else {
+            List<int> tpSyms = null;
+            List<int> tArgs = null;
+            this.CollectOwnerGenericBindings(targetType, ownerSymId, out tpSyms, out tArgs);
+            if (tpSyms != null && tArgs != null) {
+                memType = this.Types.SubstituteType(memType, tpSyms, tArgs);
+            }
+        }
+
+        if (isNullCond && this.Types.IsValueType(memType) && ms.Kind != SymbolKind.Method) {
+            memType = this.Types.MakeNullable(memType);
+        }
+        this.RecordNode(nodeId, memType, memSymId);
+        List<int> memTup = this.ResolveTupleElementTypesForSymbol(memSymId);
+        if (memTup != null) {
+            this.nodeTupleElemTypes[nodeId] = memTup;
+        }
+        return memType;
+    }
+}

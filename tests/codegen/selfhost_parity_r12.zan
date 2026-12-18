@@ -1,0 +1,67 @@
+using System;
+using System.Threading.Tasks;
+
+// zanc2 round-12 parity: explicit memory orders reach LLVM (Relaxed counters, Release/Acquire
+// message passing, AcqRel/SeqCst read-modify-writes, CAS with distinct success/failure orders,
+// relaxed and acquire fences) and [NoInline] / [Cold] are accepted on methods and keep their
+// behaviour. Checked under --check-leaks --arc-guard with real worker threads.
+class Box { public int Value; public Box(int v) { Value = v; } }
+
+class Program {
+    static long counter;
+    static int flag;
+    static long payload;
+    static int casSlot;
+
+    [NoInline]
+    static int Twice(int x) { return x * 2; }
+
+    [Cold]
+    static string Rare(int code) { return "rare-" + code; }
+
+    static void Main() {
+        Task[] ts = new Task[4];
+        for (int t = 0; t < 4; t++) {
+            ts[t] = Task.Run(() => {
+                for (int i = 0; i < 100000; i++) { Atomic.FetchAdd(ref counter, 1L, MemoryOrder.Relaxed); }
+            });
+        }
+        for (int t = 0; t < 4; t++) { ts[t].Wait(); }
+        Console.WriteLine("relaxed counter " + Atomic.Load(ref counter, MemoryOrder.Relaxed));
+
+        int ok = 0;
+        for (int round = 0; round < 200; round++) {
+            Atomic.Store(ref flag, 0, MemoryOrder.Relaxed);
+            payload = 0;
+            long want = round * 7 + 1;
+            Task prod = Task.Run(() => {
+                payload = want;
+                Atomic.Store(ref flag, 1, MemoryOrder.Release);
+            });
+            while (Atomic.Load(ref flag, MemoryOrder.Acquire) == 0) { Atomic.Pause(); }
+            if (payload == want) { ok++; }
+            prod.Wait();
+        }
+        Console.WriteLine("message passing " + ok);
+
+        int wins = 0;
+        Task[] cs = new Task[4];
+        for (int t = 0; t < 4; t++) {
+            int me = t + 1;
+            cs[t] = Task.Run(() => {
+                if (Atomic.CompareExchangeBool(ref casSlot, 0, me, MemoryOrder.AcqRel, MemoryOrder.Relaxed)) {
+                    Atomic.FetchAdd(ref wins, 1, MemoryOrder.SeqCst);
+                }
+            });
+        }
+        for (int t = 0; t < 4; t++) { cs[t].Wait(); }
+        Atomic.Fence(MemoryOrder.Relaxed);
+        Atomic.Fence(MemoryOrder.Acquire);
+        Atomic.Fence();
+        int prevSlot = Atomic.Exchange(ref casSlot, 0, MemoryOrder.Acquire);
+        Console.WriteLine("cas wins " + wins + " slot set " + (prevSlot >= 1 && prevSlot <= 4));
+
+        Box b = new Box(Twice(21));
+        Console.WriteLine("noinline " + b.Value + " " + Rare(b.Value));
+    }
+}

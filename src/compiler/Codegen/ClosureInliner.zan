@@ -1,0 +1,208 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Llvm;
+
+namespace Zan.Compiler.Codegen;
+
+// Late inlining after the main pipeline: closure bodies whose calls became direct, plus the
+// small helpers that stay plain calls through the pipeline so GVN/LICM can merge and hoist them:
+// the string header probes (zan_str_len_fast / zan_str_idx_limit), the EH block cache lookup
+// (zan_eh_tls_cached) and the ARC fast paths (zan_arc_/zan_str_/zan_arr_ retain_fast / release_fast).
+//
+// A closure call loads the wrapper pointer from the env (`!invariant.load`), so once the
+// creating function and the callee taking the delegate are inlined together, GVN forwards the
+// creating store and the call turns direct. That happens inside the CGSCC walk after the inliner
+// has already visited the caller (and the devirtualization repeat only tracks call sites that
+// were indirect before the walk), so the tiny lambda body is never inlined. This pass finds those
+// direct calls to small `zan_closure_*` wrappers afterwards, marks each call site `alwaysinline`,
+// runs the always-inliner, and re-simplifies just the callers (LLVMRunPassesOnFunction, LLVM 20+;
+// without it the inlined code is left as the inliner produced it).
+public static class ClosureInliner {
+    private const int MaxWrapperInsts = 48;
+    private const int MaxDelegateInsts = 12;
+    private const int MaxDelegateSites = 8;
+    private const int MaxProbeSitesPerFunction = 64;
+    private const int MaxArcInlineCallerInsts = 220;
+    private const int MaxArcInlineSitesPerFunction = 16;
+    private const uint FunctionIndex = 0xFFFFFFFFU;
+    private const string CallerCleanup =
+        "function(sroa,early-cse<memssa>,gvn,instcombine<no-verify-fixpoint>,simplifycfg,loop-mssa(licm),indvars,simple-loop-unswitch,loop-vectorize,instcombine<no-verify-fixpoint>,simplifycfg)";
+
+    public static int Run(LlvmModule mod, LlvmTargetMachine tm) {
+        return ClosureInliner.Run(mod, tm, false);
+    }
+
+    public static int Run(LlvmModule mod, LlvmTargetMachine tm, bool optSize) {
+        if (mod == null || mod.Handle == 0 || tm == null || LlvmLib.FnIsACallInst == 0 ||
+            LlvmLib.FnGetFirstFunction == 0 || LlvmLib.FnGetFirstBasicBlock == 0 ||
+            LlvmLib.FnGetFirstInstruction == 0 || LlvmLib.FnGetCalledValue == 0 ||
+            LlvmLib.FnGetValueName2 == 0 || LlvmLib.FnIsDeclaration == 0) {
+            return 0;
+        }
+        nint m = mod.Handle;
+        HashSet<long> small = new HashSet<long>();
+        int smallCount = 0;
+        nint f = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstFunction, m);
+        while (f != 0) {
+            if (NativeMemory.Invoke<int>(LlvmLib.FnIsDeclaration, f) == 0 &&
+                ClosureInliner.ValueName(f).StartsWith("zan_closure_") &&
+                ClosureInliner.CountInsts(f, MaxWrapperInsts) <= MaxWrapperInsts) {
+                small.Add((long)f);
+                smallCount = smallCount + 1;
+            }
+            f = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextFunction, f);
+        }
+        nint lenProbe = ClosureInliner.FindFunction(m, "zan_str_len_fast");
+        nint idxProbe = ClosureInliner.FindFunction(m, "zan_str_idx_limit");
+        nint ehTls = ClosureInliner.FindFunction(m, "zan_eh_tls_cached");
+        nint arcRet = optSize ? 0 : ClosureInliner.FindFunction(m, "zan_arc_retain_fast");
+        nint arcRel = optSize ? 0 : ClosureInliner.FindFunction(m, "zan_arc_release_fast");
+        nint strRet = optSize ? 0 : ClosureInliner.FindFunction(m, "zan_str_retain_fast");
+        nint strRel = optSize ? 0 : ClosureInliner.FindFunction(m, "zan_str_release_fast");
+        nint arrRet = optSize ? 0 : ClosureInliner.FindFunction(m, "zan_arr_retain_fast");
+        nint arrRel = optSize ? 0 : ClosureInliner.FindFunction(m, "zan_arr_release_fast");
+        uint delegateKind = 0U;
+        uint noInline = 0U;
+        if (!optSize && LlvmLib.FnRunPassesOnFunction != 0 && LlvmLib.FnGetMetadata != 0 &&
+            LlvmLib.FnIsAFunction != 0 && LlvmLib.FnGetEnumAttributeAtIndex != 0 &&
+            LlvmLib.FnGetCallSiteEnumAttribute != 0 && LlvmLib.FnGetEnumAttributeKindForName != 0) {
+            nint attrName = LlvmLib.AllocCString("noinline");
+            noInline = NativeMemory.Invoke<uint>(LlvmLib.FnGetEnumAttributeKindForName, attrName, 8UL);
+            LlvmLib.FreeCString(attrName);
+            if (noInline != 0U) { delegateKind = mod.Context.GetMDKindID("zan.delegate"); }
+        }
+        if (delegateKind == 0U && smallCount == 0 && lenProbe == 0 && idxProbe == 0 && ehTls == 0 && arcRet == 0 && arcRel == 0 &&
+            strRet == 0 && strRel == 0 && arrRet == 0 && arrRel == 0) { return 0; }
+
+        List<nint> callers = new List<nint>();
+        int sites = 0;
+        f = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstFunction, m);
+        while (f != 0) {
+            bool hit = false;
+            if (NativeMemory.Invoke<int>(LlvmLib.FnIsDeclaration, f) == 0 && !small.Contains((long)f)) {
+                string fnName = ClosureInliner.ValueName(f);
+                bool coldSynthetic = fnName.StartsWith("zan_dtor_") || fnName.StartsWith("zan_sdrop_") ||
+                    fnName.StartsWith("zan_arr_rel") || fnName.StartsWith("zan_refl_") ||
+                    fnName.IndexOf("_zan_type_cctor_") >= 0;
+                List<nint> probeSites = new List<nint>();
+                List<nint> arcSites = new List<nint>();
+                int fnInsts = 0;
+                int delegateSites = 0;
+                nint bb = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstBasicBlock, f);
+                while (bb != 0) {
+                    nint ins = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstInstruction, bb);
+                    while (ins != 0) {
+                        fnInsts = fnInsts + 1;
+                        if (NativeMemory.Invoke<nint>(LlvmLib.FnIsACallInst, ins) != 0) {
+                            nint callee = NativeMemory.Invoke<nint>(LlvmLib.FnGetCalledValue, ins);
+                            if (callee != 0 && small.Contains((long)callee) &&
+                                mod.AddValueAttr(ins, FunctionIndex, "alwaysinline", 0UL, true)) {
+                                sites = sites + 1;
+                                hit = true;
+                            } else if (callee != 0 && (callee == lenProbe || callee == idxProbe || callee == ehTls)) {
+                                probeSites.Add(ins);
+                            } else if (!coldSynthetic && callee != 0 && (callee == arcRet || callee == arcRel ||
+                                 callee == strRet || callee == strRel || callee == arrRet || callee == arrRel)) {
+                                arcSites.Add(ins);
+                            } else if (!coldSynthetic && delegateKind != 0U && delegateSites < MaxDelegateSites &&
+                                callee != 0 && callee != f && NativeMemory.Invoke<nint>(LlvmLib.FnGetMetadata, ins, delegateKind) != 0 &&
+                                ClosureInliner.IsTinyDelegate(ins, callee, noInline) &&
+                                mod.AddValueAttr(ins, FunctionIndex, "alwaysinline", 0UL, true)) {
+                                delegateSites++;
+                                sites++;
+                                hit = true;
+                            }
+                        }
+                        ins = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextInstruction, ins);
+                    }
+                    bb = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextBasicBlock, bb);
+                }
+                // Tiny probes (4-6 insns) stay cheap up to MaxProbeSitesPerFunction; under -Os only
+                // inline them in compact functions.
+                int probeCap = optSize ? 8 : MaxProbeSitesPerFunction;
+                if (!coldSynthetic && probeSites.Count > 0 && probeSites.Count <= probeCap) {
+                    for (int h = 0; h < probeSites.Count; h = h + 1) {
+                        if (mod.AddValueAttr(probeSites[h], FunctionIndex, "alwaysinline", 0UL, true)) {
+                            sites = sites + 1;
+                        }
+                    }
+                }
+                // Inline ARC/string/array fast paths only into compact hot functions under -O2/-O3.
+                // Large functions, cold synthetics, and -Os/--publish call the module-local fast helper
+                // directly (5-byte call, ~720B total hot in L1i) instead of duplicating tens of thousands
+                // of 120-byte atomic blocks across .text.
+                if (!optSize && !coldSynthetic && arcSites.Count > 0 &&
+                    arcSites.Count <= MaxArcInlineSitesPerFunction && fnInsts <= MaxArcInlineCallerInsts) {
+                    for (int h = 0; h < arcSites.Count; h = h + 1) {
+                        if (mod.AddValueAttr(arcSites[h], FunctionIndex, "alwaysinline", 0UL, true)) {
+                            sites = sites + 1;
+                            hit = true;
+                        }
+                    }
+                }
+            }
+            if (hit) { callers.Add(f); }
+            f = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextFunction, f);
+        }
+        if (sites == 0) { return 0; }
+        string err = "";
+        if (!tm.RunPasses(mod, "always-inline", out err)) { return 0; }
+        for (int i = 0; i < callers.Count; i = i + 1) {
+            tm.RunPassesOnFunction(callers[i], CallerCleanup, out err);
+        }
+        return sites;
+    }
+
+    // Only a resolved, single-block leaf is eligible. Leave unresolved callbacks, explicit
+    // noinline sites and nontrivial control flow to LLVM. CallerCleanup can then hoist
+    // invariant guards and vectorize reductions without speculating across side effects.
+    private static bool IsTinyDelegate(nint site, nint target, uint noInline) {
+        if (NativeMemory.Invoke<nint>(LlvmLib.FnIsAFunction, target) == 0 ||
+            NativeMemory.Invoke<int>(LlvmLib.FnIsDeclaration, target) != 0 ||
+            NativeMemory.Invoke<nint>(LlvmLib.FnGetEnumAttributeAtIndex, target, FunctionIndex, noInline) != 0 ||
+            NativeMemory.Invoke<nint>(LlvmLib.FnGetCallSiteEnumAttribute, site, FunctionIndex, noInline) != 0) {
+            return false;
+        }
+        nint block = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstBasicBlock, target);
+        if (block == 0 || NativeMemory.Invoke<nint>(LlvmLib.FnGetNextBasicBlock, block) != 0) { return false; }
+        int count = 0;
+        nint ins = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstInstruction, block);
+        while (ins != 0) {
+            count++;
+            if (count > MaxDelegateInsts || NativeMemory.Invoke<nint>(LlvmLib.FnIsACallInst, ins) != 0) { return false; }
+            ins = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextInstruction, ins);
+        }
+        return true;
+    }
+
+    private static nint FindFunction(nint m, string name) {
+        if (LlvmLib.FnGetNamedFunction == 0) { return 0; }
+        nint p = LlvmLib.AllocCString(name);
+        nint f = NativeMemory.Invoke<nint>(LlvmLib.FnGetNamedFunction, m, p);
+        LlvmLib.FreeCString(p);
+        if (f != 0 && NativeMemory.Invoke<int>(LlvmLib.FnIsDeclaration, f) != 0) { return 0; }
+        return f;
+    }
+
+    private static int CountInsts(nint fn, int limit) {
+        int n = 0;
+        nint bb = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstBasicBlock, fn);
+        while (bb != 0) {
+            nint ins = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstInstruction, bb);
+            while (ins != 0) {
+                n = n + 1;
+                if (n > limit) { return n; }
+                ins = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextInstruction, ins);
+            }
+            bb = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextBasicBlock, bb);
+        }
+        return n;
+    }
+
+    private static string ValueName(nint v) {
+        ulong len = 0UL;
+        nint p = NativeMemory.Invoke<nint>(LlvmLib.FnGetValueName2, v, ref len);
+        if (p == 0 || len == 0UL) { return ""; }
+        return LlvmLib.ReadCString(p);
+    }
+}

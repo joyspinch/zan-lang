@@ -1,0 +1,271 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+using Zan.Data.Orm;
+using Zan.Json;
+using Zan.Security.Cryptography;
+using System.Text;
+using Zan.Web;
+using Zan.Mvc;
+using Zan.Mvc.Admin;
+using Zan.Mvc.AdminUi;
+using Zan.Mvc.Model.Lic;
+
+namespace Zan.Mvc.Admin.Lic;
+
+/* /admin/lic/codes 激活码管理（纯 JSON AdminUI SPA 协议）：
+ * 按批次生成（明文只返回一次，可导出 CSV）、停用/启用、查看核销状态。期限=月/季/年/终身，设备数 0=不限。*/
+[Route("admin/lic/codes/[action]")]
+[Custom(Authorization = CustomAuthorization.Grant)]
+[Description("激活码管理")]
+public class Codes : LicAdminController {
+    static ListPage ScreenDef(string productOpts) {
+        return ListPage.Of()
+            .Text("激活码尾号", "kw", "codeTail", "按激活码搜索")
+            .Select("产品", "product", "productId", productOpts)
+            .TbarAdd("批量生成", "/admin/lic/codes/genform")
+            .Col("id", "ID", "num", "75")
+            .Col("productName", "产品", "text", "150")
+            .Col("codeTail", "激活码", "text", "200")
+            .Col("durationText", "期限", "text", "90")
+            .Col("maxDevices", "设备上限", "text", "90")
+            .Tag("status", "状态", "1=可用|ok,0=停用|off", "85")
+            .Tag("redeemed", "核销", "1=已核销|ok,0=未核销|off", "95")
+            .Col("redeemedText", "核销详情", "text", "140")
+            .Col("note", "备注", "text", "160")
+            .Col("createdAt", "创建时间", "time", "120")
+            .Ops("切换状态", "/admin/lic/codes/status", "确认切换该激活码启停状态吗？", "id={id}&status={nextStatus}", "u");
+    }
+
+    static FormPage FormDef(string productOpts) {
+        return FormPage.Of("/admin/lic/codes/generate")
+            .Select("产品", "productId", productOpts).Req()
+            .Num("生成数量", "count").Val("10").Min(1).Max(500).Req()
+            .Select("授权期限", "durationDays", "30=按月(30天),90=按季(90天),365=按年(365天),0=终身").Val("30")
+            .Num("单码设备上限", "maxDevices").Val("1").Min(0).Ph("0 表示不限")
+            .Text("批次备注", "note").Ph("例如：2026Q1 渠道批次");
+    }
+
+    [HttpGet]
+    [Route("/admin/lic/codes")]
+    [Custom(IsMenu = true, Icon = "mdi:key-chain", Perm = PermBit.View)]
+    [Description("激活码管理")]
+    async void Index() {
+        await this.Conf();
+    }
+
+    [HttpPut]
+    [Custom(Perm = PermBit.View)]
+    [Description("激活码表格配置")]
+    public async void Conf() {
+        string opts = "";
+        if (this.DbReady()) {
+            List<Zan.Mvc.Model.Lic.Product> products = await this.Product
+                .OrderBy(a => a.id).ToListAsync();
+            opts = Codes.ProductOptions(products, false);
+        }
+        CrudOps.Conf(this, Codes.ScreenDef(opts));
+    }
+
+    [HttpPost]
+    [Custom(Perm = PermBit.View)]
+    [Description("激活码列表数据")]
+    public async void List() {
+        if (!this.DataReady()) { return; }
+        ListQuery q = this.PagedAny("id", 20);
+        string kw = q.Kw();
+        int productId = this.InAnyInt("product", 0);
+        List<Zan.Mvc.Model.Lic.Product> products = await this.Product
+            .OrderBy(a => a.id).ToListAsync();
+
+        int total = await this.LicenseCode
+            .WhereIf(kw.Length > 0, a => a.codeTail.Contains(kw))
+            .WhereIf(productId > 0, a => a.productId == productId)
+            .CountAsync();
+        List<Zan.Mvc.Model.Lic.LicenseCode> rows = await this.LicenseCode
+            .WhereIf(kw.Length > 0, a => a.codeTail.Contains(kw))
+            .WhereIf(productId > 0, a => a.productId == productId)
+            .OrderByDescending(a => a.id)
+            .Skip(q.Skip()).Take(q.Limit()).ToListAsync();
+
+        JsonWriter w = new JsonWriter();
+        w.WriteStartArray();
+        for (int i = 0; i < rows.Count; i = i + 1) {
+            Zan.Mvc.Model.Lic.LicenseCode c = rows[i];
+            w.WriteStartObject();
+            w.WriteProperty("id", c.id);
+            w.WriteProperty("productId", c.productId);
+            w.WriteProperty("productName", Codes.ProductName(products, c.productId));
+            w.WriteProperty("codeTail", c.codeTail);
+            w.WriteProperty("durationText", Codes.DurationText(c.durationDays));
+            w.WriteProperty("maxDevices", c.maxDevices == 0 ? "不限" : Convert.ToString(c.maxDevices));
+            w.WriteProperty("status", Convert.ToString(c.status));
+            w.WriteProperty("nextStatus", c.status == 1 ? 0 : 1);
+            w.WriteProperty("redeemed", Convert.ToString(c.redeemed));
+            w.WriteProperty("redeemedText", Codes.RedeemedText(c.redeemed, c.redeemedAt));
+            w.WriteProperty("note", Fmt.Dash(c.note));
+            w.WriteProperty("createdAt", Fmt.Day(c.createdAt));
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+        AdminUiProtocol.WriteListData(this, total, w.ToString());
+    }
+
+    [HttpPut]
+    [Custom(Perm = PermBit.Create)]
+    [Description("生成激活码表单配置")]
+    public async void FormConf() {
+        string opts = "";
+        if (this.DbReady()) {
+            List<Zan.Mvc.Model.Lic.Product> products = await this.Product
+                .Where(a => a.status == 1).OrderBy(a => a.id).ToListAsync();
+            opts = Codes.ProductOptions(products, true);
+        }
+        CrudOps.FormConf(this, Codes.FormDef(opts), "生成激活码");
+    }
+
+    [HttpPost]
+    [Custom(Perm = PermBit.Create)]
+    [Description("生成激活码")]
+    public async void Generate() {
+        if (!this.DataReady()) { return; }
+        int productId = this.InAnyInt("productId", 0);
+        int count = this.InAnyInt("count", 10);
+        int durationDays = this.InAnyInt("durationDays", 30);
+        int maxDevices = this.InAnyInt("maxDevices", 1);
+        string note = this.InAny("note");
+        if (count < 1) { count = 1; }
+        if (count > 500) { count = 500; }
+        Zan.Mvc.Model.Lic.Product p = await this.Product
+            .Where(a => a.id == productId).FirstAsync();
+        if (p == null) { this.Fail(404, "0404", "产品不存在"); return; }
+
+        /* 明文只在本次应答出现一次：库里只有摘要，生成后无法再次导出。*/
+        List<string> plain = new List<string>();
+        long now = WebApp.NowSeconds();
+        for (int i = 0; i < count; i = i + 1) {
+            string text = Codes.NewCodeText();
+            Zan.Mvc.Model.Lic.LicenseCode c = new Zan.Mvc.Model.Lic.LicenseCode();
+            c.productId = productId;
+            c.codeDigest = Hex.Encode(
+                Sha256.Hash(text, text.Length), 32);
+            c.codeTail = text;
+            c.durationDays = durationDays;
+            c.maxDevices = maxDevices < 0 ? 0 : maxDevices;
+            c.status = 1;
+            c.redeemed = 0;
+            c.redeemedAt = 0;
+            c.note = note;
+            c.createdAt = now;
+            int _id = await this.LicenseCode.Insert(c).ExecuteIdentityAsync();
+            if (_id > 0) { plain.Add(text); }
+        }
+        await this.Note("生成激活码",
+            p.productId + " x" + plain.Count.ToString()
+            + " " + Codes.DurationText(durationDays),
+            plain.Count > 0, "");
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WritePropertyName("codes");
+        w.WriteStartArray();
+        for (int i = 0; i < plain.Count; i = i + 1) {
+            w.WriteString(plain[i]);
+        }
+        w.WriteEndArray();
+        w.WriteProperty("count", plain.Count);
+        w.WriteEndObject();
+        AdminUiProtocol.OkMsg(this, "已生成 " + plain.Count.ToString() + " 个激活码", w.ToString());
+    }
+
+    /* 生成的明文码导出 CSV。*/
+    [HttpPost]
+    [Custom(Perm = PermBit.View)]
+    [Description("导出生成的激活码")]
+    public void Export() {
+        string text = this.InAny("text");
+        StringBuilder sb = new StringBuilder();
+        sb.Append("code\r\n");
+        string line = "";
+        for (int i = 0; i < text.Length; i = i + 1) {
+            char c = text[i];
+            if (c == 10 || c == 13) {
+                if (line.Length > 0) {
+                    sb.Append(line + "\r\n");
+                    line = "";
+                }
+                continue;
+            }
+            line = line + c;
+        }
+        if (line.Length > 0) { sb.Append(line + "\r\n"); }
+        this.Ctx().SetHeader("Content-Disposition",
+            "attachment; filename=codes.csv");
+        this.Ctx().Text(sb.ToString());
+    }
+
+    [HttpPost]
+    [Custom(Perm = PermBit.Update)]
+    [Description("启用或停用激活码")]
+    async void Status() {
+        if (!this.DataReady()) { return; }
+        int id = this.InAnyInt("id", 0);
+        int status = this.InAnyInt("status", 1);
+        if (status != 1) { status = 0; }
+        int n = await this.LicenseCode.Update()
+            .Set(a => a.status, status)
+            .Where(a => a.id == id).ExecuteAffrowsAsync();
+        await this.Note("启用或停用激活码", "#" + Convert.ToString(id),
+            n > 0, status == 1 ? "启用" : "停用");
+        this.Saved(status == 1 ? "激活码已启用" : "激活码已停用");
+    }
+
+    static string ProductOptions(List<Zan.Mvc.Model.Lic.Product> products, bool withSlug) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < products.Count; i = i + 1) {
+            if (i > 0) { sb.Append(","); }
+            sb.Append(Convert.ToString(products[i].id));
+            sb.Append("=");
+            sb.Append(products[i].name);
+            if (withSlug) {
+                sb.Append(" (");
+                sb.Append(products[i].productId);
+                sb.Append(")");
+            }
+        }
+        return sb.ToString();
+    }
+
+    private static string ProductName(List<Zan.Mvc.Model.Lic.Product> products,
+                              int productId) {
+        for (int i = 0; i < products.Count; i = i + 1) {
+            if (products[i].id == productId) { return products[i].name; }
+        }
+        return "#" + Convert.ToString(productId);
+    }
+
+    private static string DurationText(int days) {
+        if (days == 0) { return "终身"; }
+        if (days == 30) { return "按月"; }
+        if (days == 90) { return "按季"; }
+        if (days == 365) { return "按年"; }
+        return Convert.ToString(days) + " 天";
+    }
+
+    private static string RedeemedText(int redeemed, long at) {
+        if (redeemed == 0) { return "未核销"; }
+        return "已核销 " + Fmt.Day(at);
+    }
+
+    /* 激活码明文：4x4 大写字母数字（去 0/1/I/O），形如 XXXX-XXXX-XXXX-XXXX。*/
+    private static string NewCodeText() {
+        string alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+        string g = Guid.New().Replace("-", "") + Guid.New().Replace("-", "");
+        string text = "";
+        for (int i = 0; i < 16; i = i + 1) {
+            int idx = g[i] % alphabet.Length;
+            text = text + alphabet[idx];
+        }
+        return text.Substring(0, 4) + "-" + text.Substring(4, 4) + "-"
+            + text.Substring(8, 4) + "-" + text.Substring(12, 4);
+    }
+}

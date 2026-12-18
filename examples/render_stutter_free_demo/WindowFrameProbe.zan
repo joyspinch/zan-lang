@@ -1,0 +1,91 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Diagnostics;
+using Zan.Gui.Graphics;
+
+namespace RenderStutterFreeDemo;
+
+// 计时区间只写预分配的数组。异步模式下 endUs 表示 UI 提交返回，屏幕显示时间另测。
+internal sealed class WindowFrameProbe : AppFrameDiagnostics {
+    private const int Warmup = 30;
+    private const int Stride = 8;
+    private RenderStutterFreeController ctl;
+    private long[] rows;
+    private int count;
+    private double hz;
+    private string backend = "";
+
+    public void Partial(int x, int y, int w, int h, int blurMiss) {}
+
+    public void RecordFrame(App app, long beginUs, long presentUs, long endUs, bool partial) {
+        if (this.count < Warmup) {
+            this.count++;
+            if (this.count == Warmup) {
+                this.hz = app.RefreshRate();
+                this.backend = GuiRuntime.RenderDeviceName() + " viewport=" + this.ctl.Viewport3D.BackendLabel();
+            }
+            return;
+        }
+        int i = (this.count - Warmup) * Stride;
+        if (i >= this.rows.Length) { return; }
+        this.rows[i] = this.ctl.FrameIndex;
+        this.rows[i + 1] = this.ctl.LastStepUs;
+        this.rows[i + 2] = beginUs;
+        this.rows[i + 3] = presentUs;
+        this.rows[i + 4] = endUs;
+        this.rows[i + 5] = GuiRuntime.IsRenderThreadActive() ? 1 : 0;
+        this.rows[i + 6] = this.ctl.Viewport3D.LastFrameSubmitted ? 1 : 0;
+        this.rows[i + 7] = this.ctl.ImageStream.ReadyCount;
+        this.count++;
+        if (i + Stride == this.rows.Length) { app.RequestClose(); }
+    }
+
+    public static int Run(RenderStutterFreeController ctl, int frames) {
+        WindowFrameProbe probe = new WindowFrameProbe();
+        probe.ctl = ctl;
+        probe.rows = new long[frames * Stride];
+        App app = ctl.HostApp;
+#if ZAN_FRAME_TRACE && !ZAN_GUI_CPU_ONLY && !ZAN_GUI_D3D12_ONLY
+        long[] swaps = new long[(Warmup + frames + 2) * GuiFrameTrace.Stride];
+        GuiRuntime.SyncRenderThread();
+        bool dxgiStats = Environment.GetEnvironmentVariable("ZAN_FRAME_DXGI_STATS") == "1";
+        bool gpu = Environment.GetEnvironmentVariable("ZAN_FRAME_GPU") == "1";
+        GuiFrameTrace.Configure(false, false, false, dxgiStats, gpu);
+        GuiFrameTrace.CapturePresents(swaps);
+#endif
+        app.SetFrameDiagnostics(probe);
+        try { ctl.HostForm.Run(); }
+        finally {
+            app.SetFrameDiagnostics(null);
+#if ZAN_FRAME_TRACE && !ZAN_GUI_CPU_ONLY && !ZAN_GUI_D3D12_ONLY
+            GuiRuntime.SyncRenderThread();
+            GuiFrameTrace.CapturePresents(null);
+#endif
+        }
+        int recorded = Math.Max(0, probe.count - Warmup);
+        Console.WriteLine("WINDOW hz=" + probe.hz.ToString() + " backend=" + probe.backend
+            + " frames=" + recorded.ToString());
+        Console.WriteLine("step,step_us,begin_us,present_us,end_us,worker,submitted_3d,images");
+        for (int k = 0; k < recorded; k++) {
+            int i = k * Stride;
+            string row = probe.rows[i].ToString();
+            for (int j = 1; j < Stride; j++) { row += "," + probe.rows[i + j].ToString(); }
+            Console.WriteLine(row);
+        }
+#if ZAN_FRAME_TRACE && !ZAN_GUI_CPU_ONLY && !ZAN_GUI_D3D12_ONLY
+        // 两条时间线独立，不能用 UI 帧号推断交换序号。
+        string adapter = GuiFrameTrace.AdapterName();
+        if (adapter != null && adapter != "") { Console.WriteLine("ADAPTER " + adapter); }
+        Console.WriteLine("SWAP,prepare_us,call_us,return_us,bind_us,blit_us,call_cycles,last_present,stats_hr,present_id,refresh_id,gpu_start_us,gpu_draw_us,gpu_end_us,fence,fence_wait_us,slot_wait_us");
+        for (int p = 0; p < swaps.Length; p += GuiFrameTrace.Stride) {
+            if (swaps[p] < probe.rows[1] || swaps[p] == 0L) { continue; }
+            Console.WriteLine("SWAP," + swaps[p] + "," + swaps[p + 2] + "," + swaps[p + 3]
+                + "," + swaps[p + 1] + "," + swaps[p + 4] + "," + swaps[p + 25]
+                + "," + swaps[p + 11] + "," + swaps[p + 12] + "," + swaps[p + 13] + "," + swaps[p + 14]
+                + "," + swaps[p + 17] + "," + swaps[p + 18] + "," + swaps[p + 19] + "," + swaps[p + 15]
+                + "," + swaps[p + 8] + "," + (swaps[p + 10] - swaps[p + 9]));
+        }
+#endif
+        return recorded == frames ? 0 : 1;
+    }
+}

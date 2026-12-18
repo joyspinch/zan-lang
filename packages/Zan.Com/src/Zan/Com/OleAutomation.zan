@@ -1,0 +1,138 @@
+using System;
+namespace Zan.Com;
+
+// Win64 VARIANT = 24 bytes. Every native slot starts as VT_EMPTY and is
+// cleared by its owner, including partially populated arguments on failure.
+internal class OleAutomation {
+    #if WINDOWS
+    [DllImport("kernel32", EntryPoint = "GetCurrentThreadId")]
+    public static extern int ThreadId();
+    [DllImport("oleaut32", EntryPoint = "VariantClear")]
+    public static extern int Clear(nint v);
+    [DllImport("oleaut32", EntryPoint = "SysAllocStringLen")]
+    private static extern nint AllocateString(nint wide, int length);
+    [DllImport("oleaut32", EntryPoint = "SysFreeString")]
+    public static extern void FreeString(nint str);
+    [DllImport("oleaut32", EntryPoint = "SysStringLen")]
+    private static extern int StringLength(nint str);
+    [DllImport("oleaut32", EntryPoint = "SafeArrayCreateVector")]
+    private static extern nint Vector(int vt, int low, int size);
+    [DllImport("oleaut32", EntryPoint = "SafeArrayAccessData")]
+    private static extern int Access(nint array, nint data);
+    [DllImport("oleaut32", EntryPoint = "SafeArrayUnaccessData")]
+    private static extern int Unaccess(nint array);
+    [DllImport("oleaut32", EntryPoint = "SafeArrayGetDim")]
+    private static extern int Dimensions(nint array);
+    #endif
+
+    public static nint Buffer(int bytes) {
+        nint mem = NativeMemory.Alloc(bytes);
+        if (mem == 0) { throw new Exception("COM allocation failed"); }
+        NativeMemory.Fill(mem, 0, bytes);
+        return mem;
+    }
+    #if WINDOWS
+    // BSTR is length-prefixed. Embedded zeroes are data in both directions.
+    private static nint Bstr(string text) {
+        int len = text.Length;
+        nint src = (nint)text;
+        int units = Wide.ToWide(65001, 0, src, len, 0, 0);
+        nint str = AllocateString(0, units);
+        if (str == 0) { throw new Exception("SysAllocStringLen failed"); }
+        if (len > 0 && (units <= 0 || Wide.ToWide(65001, 0, src, len, str, units) != units)) {
+            FreeString(str); throw new Exception("COM UTF-16 conversion failed");
+        }
+        return str;
+    }
+    public static string ReadString(nint str) {
+        if (str == 0) { return ""; }
+        int units = StringLength(str);
+        if (units == 0) { return ""; }
+        int len = Wide.ToMulti(65001, 0, str, units, 0, 0, 0, 0);
+        if (len <= 0) { throw new Exception("COM UTF-8 conversion failed"); }
+        nint buf = Buffer(len);
+        try {
+            if (Wide.ToMulti(65001, 0, str, units, buf, len, 0, 0) != len) { throw new Exception("COM UTF-8 conversion failed"); }
+            return NativeMemory.GetString(buf, 0, len);
+        } finally { NativeMemory.Free(buf); }
+    }
+    public static void Write(nint dest, ComValue value, int depth) {
+        if (value == null) { return; }
+        if (depth > 32) { throw new ArgumentException("Nested COM array too deep"); }
+        int tag = value.tag;
+        Marshal.WriteInt16(dest, (short)tag);
+        nint p = dest + 8;
+        if (tag == 8) { Marshal.WriteIntPtr(p, Bstr(value.text)); }
+        else if (tag == 9) { Marshal.WriteIntPtr(p, Com.Keep(value.dispatch.Handle())); }
+        else if (tag == 5) { new Span<double>(p, 1)[0] = value.number; }
+        else if (tag == 8204) {
+            int size = value.items.Length;
+            if (size > 89478485) { throw new ArgumentException("COM array too large"); }
+            nint sa = Vector(12, 0, size);
+            if (sa == 0) { throw new Exception("SafeArrayCreateVector failed"); }
+            Marshal.WriteIntPtr(p, sa);
+            nint cell = Buffer(8);
+            try {
+                ComException.Check(Access(sa, cell), "SafeArrayAccessData");
+                try {
+                    nint data = Marshal.ReadIntPtr(cell);
+                    for (int i = 0; i < size; i++) { Write(data + i * 24, value.items[i], depth + 1); }
+                } finally { Unaccess(sa); }
+            } finally { NativeMemory.Free(cell); }
+        } else { Marshal.WriteInt64(p, value.integer); }
+    }
+    private static ComValue ReadArray(nint sa, int depth) {
+        if (sa == 0 || Dimensions(sa) != 1 || Marshal.ReadInt32(sa, 4) != 24) {
+            throw new InvalidOperationException("Expected one-dimensional SAFEARRAY(VARIANT)");
+        }
+        int size = Marshal.ReadInt32(sa, 24);
+        if (size < 0 || size > 89478485) { throw new InvalidOperationException("Invalid SAFEARRAY size"); }
+        ComValue result = ComValue.Array(new ComValue[size]);
+        result.ownsItems = true;
+        nint cell = Buffer(8);
+        bool done = false;
+        try {
+            ComException.Check(Access(sa, cell), "SafeArrayAccessData");
+            try {
+                nint data = Marshal.ReadIntPtr(cell);
+                for (int i = 0; i < size; i++) { result.items[i] = Read(data + i * 24, depth + 1); }
+                done = true;
+                return result;
+            } finally { Unaccess(sa); }
+        } finally { NativeMemory.Free(cell); if (!done) { result.Dispose(); } }
+    }
+    public static ComValue Read(nint src, int depth) {
+        if (depth > 32 || src == 0) { throw new InvalidOperationException("Invalid COM variant"); }
+        int tag = Marshal.ReadInt16(src);
+        nint p = src + 8;
+        if ((tag & 16384) != 0) {
+            tag = tag & 16383;
+            p = Marshal.ReadIntPtr(p);
+            if (p == 0) { return ComValue.Null(); }
+            if (tag == 12) { return Read(p, depth + 1); }
+        }
+        if (tag == 0) { return ComValue.Empty(); }
+        if (tag == 1) { return ComValue.Null(); }
+        if (tag == 2) { return ComValue.Int(Marshal.ReadInt16(p)); }
+        if (tag == 3 || tag == 22) { return ComValue.Int(Marshal.ReadInt32(p)); }
+        if (tag == 4) { return ComValue.Number(new Span<float>(p, 1)[0]); }
+        if (tag == 5) { return ComValue.Number(new Span<double>(p, 1)[0]); }
+        if (tag == 8) { return ComValue.Text(ReadString(Marshal.ReadIntPtr(p))); }
+        if (tag == 9 || tag == 13) {
+            nint obj = Marshal.ReadIntPtr(p);
+            if (obj == 0) { return ComValue.Null(); }
+            ComValue v = ComValue.Object(ComObject.FromUnknown(obj));
+            v.ownsDispatch = true;
+            return v;
+        }
+        if (tag == 10) { return ComValue.Integer(10, Marshal.ReadInt32(p)); }
+        if (tag == 11) { return ComValue.Bool(Marshal.ReadInt16(p) != 0); }
+        if (tag == 17) { return ComValue.Int(Marshal.ReadByte(p)); }
+        if (tag == 18) { return ComValue.Int(Marshal.ReadInt16(p) & 65535); }
+        if (tag == 19 || tag == 23) { return ComValue.Long((long)Marshal.ReadInt32(p) & 4294967295L); }
+        if (tag == 20) { return ComValue.Long(Marshal.ReadInt64(p)); }
+        if (tag == 8204) { return ReadArray(Marshal.ReadIntPtr(p), depth); }
+        throw new InvalidOperationException("Unsupported COM VARTYPE " + Convert.ToString(tag));
+    }
+    #endif
+}

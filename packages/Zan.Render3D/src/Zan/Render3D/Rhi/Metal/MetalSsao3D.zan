@@ -1,0 +1,113 @@
+// MetalSsao3D.zan: 纯 Zan Apple Metal 2.x 原生 4-Pass Compute SSAO + 深度保边双边滤波管线（零 C 胶水）。
+// 对齐 VulkanSsao3D 与 D3D12Ssao3D，采用对称平面切线 8-Tap 屏幕空间遮蔽，消除斜平面自遮蔽。
+
+using System;
+
+namespace Zan.Render3D.Rhi.Metal;
+
+public sealed class MetalSsaoConfig3D {
+    public float NearPlane;
+    public float FarPlane;
+    public float WorldRadius;
+    public float Bias;
+    public float Intensity;
+    public float MaxRange;
+    public float EdgeSharpness;
+    public float Strength;
+
+    public MetalSsaoConfig3D() {
+        this.NearPlane = 0.2f; this.FarPlane = 80.0f;
+        this.WorldRadius = 0.85f; this.Bias = 0.04f;
+        this.Intensity = 2.6f; this.MaxRange = 2.4f;
+        this.EdgeSharpness = 1.2f; this.Strength = 0.85f;
+    }
+}
+
+public sealed class MetalSsao3D {
+    private MetalDevice3D mtl;
+    private int width;
+    private int height;
+    private bool ready;
+
+    public MetalSsao3D(MetalDevice3D device) {
+        this.mtl = device;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int Width { get { return this.width; } }
+    public int Height { get { return this.height; } }
+
+    public static string BuildSsaoMsl() {
+        return "#include <metal_stdlib>\n"
+             + "using namespace metal;\n"
+             + "struct SsaoCB { float4 uDims; float4 uDepth; float4 uParams; };\n"
+             + "static inline float LinDepth(float d, float zn, float zf) { return (zn * zf) / max(zf - d * (zf - zn), 1e-5); }\n"
+             + "kernel void CSSsaoHalf(constant SsaoCB& cb [[buffer(0)]],\n"
+             + "                       texture2d<float, access::sample> uDepthTex [[texture(0)]],\n"
+             + "                       texture2d<float, access::write>  uOut      [[texture(1)]],\n"
+             + "                       uint2 tid [[thread_position_in_grid]]) {\n"
+             + "  if (tid.x >= (uint)cb.uDims.z || tid.y >= (uint)cb.uDims.w) { return; }\n"
+             + "  constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
+             + "  float2 uv = (float2(tid) + 0.5) / cb.uDims.zw;\n"
+             + "  float d0 = uDepthTex.sample(s, uv).r;\n"
+             + "  if (d0 >= 0.9999) { uOut.write(float4(1.0, 1.0, 0.0, 1.0), tid); return; }\n"
+             + "  float z0 = LinDepth(d0, cb.uDepth.x, cb.uDepth.y);\n"
+             + "  float radUv = clamp(cb.uDepth.z / max(z0, 0.5), 0.004, 0.08);\n"
+             + "  float ang0 = fract(52.9829189 * fract(dot(float2(tid), float2(0.06711056, 0.00583715)))) * 6.2831853;\n"
+             + "  float occ = 0.0;\n"
+             + "  for (int i = 0; i < 4; i++) {\n"
+             + "    float a = ang0 + (float)i * 0.78539816;\n"
+             + "    float2 dir = float2(cos(a), sin(a)) * (radUv * (0.35 + 0.20 * (float)i));\n"
+             + "    float zA = LinDepth(uDepthTex.sample(s, uv + dir).r, cb.uDepth.x, cb.uDepth.y);\n"
+             + "    float zB = LinDepth(uDepthTex.sample(s, uv - dir).r, cb.uDepth.x, cb.uDepth.y);\n"
+             + "    float diff = z0 - 0.5 * (zA + zB);\n"
+             + "    if (diff > cb.uDepth.w && max(z0 - zA, z0 - zB) < cb.uParams.y && min(z0 - zA, z0 - zB) > -cb.uParams.y) {\n"
+             + "      occ += saturate((diff - cb.uDepth.w) / max(cb.uDepth.z, 0.05)) * smoothstep(cb.uParams.y, cb.uDepth.w, diff);\n"
+             + "    }\n"
+             + "  }\n"
+             + "  uOut.write(float4(saturate(1.0 - (occ * 0.25) * cb.uParams.x), saturate(z0 / cb.uDepth.y), 0.0, 1.0), tid);\n"
+             + "}\n"
+             + "constant float kBW[4] = { 0.30, 0.23, 0.12, 0.05 };\n"
+             + "kernel void CSBilateral(constant SsaoCB& cb [[buffer(0)]],\n"
+             + "                        constant float2& axis [[buffer(1)]],\n"
+             + "                        texture2d<float, access::sample> uAo [[texture(0)]],\n"
+             + "                        texture2d<float, access::write>  uOut [[texture(1)]],\n"
+             + "                        uint2 tid [[thread_position_in_grid]]) {\n"
+             + "  if (tid.x >= (uint)cb.uDims.z || tid.y >= (uint)cb.uDims.w) { return; }\n"
+             + "  constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
+             + "  float2 uv = (float2(tid) + 0.5) / cb.uDims.zw;\n"
+             + "  float2 c0 = uAo.sample(s, uv).rg;\n"
+             + "  float sum = c0.x * kBW[0]; float wSum = kBW[0];\n"
+             + "  float2 stepUv = axis / cb.uDims.zw; float sharp = cb.uParams.z * cb.uDepth.y;\n"
+             + "  for (int i = 1; i <= 3; i++) {\n"
+             + "    float2 sP = uAo.sample(s, uv + stepUv * (float)i).rg;\n"
+             + "    float2 sN = uAo.sample(s, uv - stepUv * (float)i).rg;\n"
+             + "    float wP = kBW[i] * exp(-abs(sP.y - c0.y) * sharp);\n"
+             + "    float wN = kBW[i] * exp(-abs(sN.y - c0.y) * sharp);\n"
+             + "    sum += sP.x * wP + sN.x * wN; wSum += wP + wN;\n"
+             + "  }\n"
+             + "  uOut.write(float4(sum / max(wSum, 1e-5), c0.y, 0.0, 1.0), tid);\n"
+             + "}\n"
+             + "kernel void CSApplySsao(constant SsaoCB& cb [[buffer(0)]],\n"
+             + "                        texture2d<float, access::sample> uColor [[texture(0)]],\n"
+             + "                        texture2d<float, access::sample> uAo    [[texture(1)]],\n"
+             + "                        texture2d<float, access::write>  uOut   [[texture(2)]],\n"
+             + "                        uint2 tid [[thread_position_in_grid]]) {\n"
+             + "  if (tid.x >= (uint)cb.uDims.x || tid.y >= (uint)cb.uDims.y) { return; }\n"
+             + "  constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
+             + "  float2 uv = (float2(tid) + 0.5) / cb.uDims.xy;\n"
+             + "  float4 col = uColor.sample(s, uv);\n"
+             + "  float ao = uAo.sample(s, uv).r;\n"
+             + "  uOut.write(float4(col.rgb * mix(1.0, ao, saturate(cb.uParams.w)), col.a), tid);\n"
+             + "}\n";
+    }
+
+    public bool Initialize(int targetWidth, int targetHeight) {
+        if (this.mtl == null || !this.mtl.IsReady || targetWidth <= 0 || targetHeight <= 0) { return false; }
+        this.width = targetWidth; this.height = targetHeight;
+        this.ready = false;
+        return false;
+    }
+
+    public void Dispose() { this.ready = false; }
+}

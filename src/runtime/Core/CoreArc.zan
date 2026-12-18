@@ -1,0 +1,1167 @@
+// CoreArc.zan: Canonical pure-Zan ARC object allocation, retain/release with
+// non-atomic & immortal/stack fast paths, destructor table registration, and
+// spin-locked weak reference control-block table.
+// 100% pure Zan, zero ARC heap allocation, zero stubs.
+
+namespace Zan.Runtime.Core;
+
+// Weak reference control block (32 bytes):
+//   [+0]  nint Target   (live target object or null once target dies)
+//   [+8]  uint WeakRc   (number of live weak handles pointing to this block)
+//   [+12] uint Alive    (1 while Target is linked & alive, 0 once cleared)
+//   [+16] nint Next     (hash bucket chain link while Alive == 1)
+//   [+24] uint ShardIdx (immutable shard index in [0, 63] for lock-free shard routing)
+//   [+28] uint Pad0
+internal struct WeakControlBlock {
+    public nint Target;
+    public uint WeakRc;
+    public uint Alive;
+    public nint Next;
+    public uint ShardIdx;
+    public uint Pad0;
+}
+
+// Cache-line-padded (64B) shard for the striped weak-reference hash table.
+internal struct WeakShard {
+    public int Lock;
+    public int Pad0;
+    public nint Buckets;
+    public ulong Cap;
+    public ulong Count;
+    public ulong Pad1;
+    public ulong Pad2;
+    public ulong Pad3;
+    public ulong Pad4;
+}
+
+// Live allocation slot for the --check-leaks open-addressing table.
+// Ptr == 0: empty; Ptr == 1: tombstone; otherwise live heap pointer.
+internal struct LeakSlot {
+    public nint Ptr;
+    public ulong Size;
+    public nint SiteLabel; // Optional pointer to a static, NUL-terminated source label.
+    public uint Kind; // 0 = object, 1 = array, 2 = string
+}
+
+public static class CoreArc {
+    // ---- Diagnostic & Safety Switches (--arc-guard, --check-leaks) ----
+    static int s_arcGuard = 0;
+    static int s_checkLeaks = 0;
+    static int s_leakLock = 0;
+    static nint s_leakSlots = (nint)0;
+    static ulong s_leakCap = 0UL;
+    static ulong s_leakCount = 0UL;
+    static ulong s_leakUsed = 0UL; // live + tombstones
+    static nint s_allocAddHook = (nint)0;
+    static nint s_liveRegObjHook = (nint)0;
+    static nint s_liveUnregHook = (nint)0;
+    static nint s_leakCyclesHook = (nint)0;
+    static int s_leakMainDone = 0;
+    static int s_leakReported = 0;
+    static int s_leakAtexitInstalled = 0;
+
+    [Export("zan_core_set_alloc_hook")]
+    [NoAlloc]
+    public static void SetAllocHook(nint fn) {
+        Atomic.Store(ref s_allocAddHook, fn, MemoryOrder.Release);
+    }
+
+    [Export("zan_core_set_live_hooks")]
+    [NoAlloc]
+    public static void SetLiveHooks(nint regObjFn, nint unregFn) {
+        Atomic.Store(ref s_liveRegObjHook, regObjFn, MemoryOrder.Release);
+        Atomic.Store(ref s_liveUnregHook, unregFn, MemoryOrder.Release);
+    }
+
+    [Export("zan_core_set_leak_cycles_hook")]
+    [NoAlloc]
+    public static void SetLeakCyclesHook(nint fn) {
+        Atomic.Store(ref s_leakCyclesHook, fn, MemoryOrder.Release);
+    }
+
+    [NoAlloc]
+    internal static void NotifyAllocBytes(ulong bytes) {
+        nint fn = Atomic.Load(ref s_allocAddHook, MemoryOrder.Relaxed);
+        if (fn != (nint)0 && bytes > 0UL) {
+            NativeMemory.InvokeVoidWithCC<long>("c", fn, (long)bytes);
+        }
+    }
+
+    [NoAlloc]
+    internal static void NotifyLiveObjAlloc(nint obj, ulong total) {
+        nint fn = Atomic.Load(ref s_liveRegObjHook, MemoryOrder.Relaxed);
+        if (fn != (nint)0) {
+            NativeMemory.InvokeVoidWithCC<nint, ulong>("c", fn, obj, total);
+        }
+    }
+
+    [NoAlloc]
+    internal static void NotifyLiveFree(nint obj) {
+        nint fn = Atomic.Load(ref s_liveUnregHook, MemoryOrder.Relaxed);
+        if (fn != (nint)0) {
+            NativeMemory.InvokeVoidWithCC<nint>("c", fn, obj);
+        }
+    }
+
+    [Export("zan_core_enable_arc_guard")]
+    [NoAlloc]
+    public static void EnableArcGuard(int enabled) {
+        Atomic.Store(ref s_arcGuard, enabled != 0 ? 1 : 0, MemoryOrder.Release);
+    }
+
+    [Export("zan_core_enable_leak_check")]
+    [NoAlloc]
+    public static void EnableLeakCheck(int enabled) {
+        Atomic.Store(ref s_checkLeaks, enabled != 0 ? 1 : 0, MemoryOrder.Release);
+        if (enabled != 0 && Atomic.Exchange(ref s_leakAtexitInstalled, 1, MemoryOrder.AcqRel) == 0) {
+            CoreCrt.CAtexit(NativeMemory.FunctionPointer(ReportLeaksOnExit));
+        }
+    }
+
+    [NoAlloc]
+    internal static bool IsArcGuardEnabled() {
+        return Atomic.Load(ref s_arcGuard, MemoryOrder.Relaxed) != 0;
+    }
+
+    [NoAlloc]
+    internal static bool IsLeakCheckEnabled() {
+        return Atomic.Load(ref s_checkLeaks, MemoryOrder.Relaxed) != 0;
+    }
+
+    [NoAlloc]
+    static void LeakRehashLocked(ulong newCap) {
+        nint newSlots = CoreMem.AllocZero(newCap, (ulong)sizeof(LeakSlot));
+        ulong mask = newCap - 1UL;
+        if (s_leakSlots != (nint)0 && s_leakCap > 0UL) {
+            for (ulong i = 0UL; i < s_leakCap; i++) {
+                nint oldP = s_leakSlots + (nint)(i * (ulong)sizeof(LeakSlot));
+                ref LeakSlot oldS = ref NativeMemory.AsRef<LeakSlot>(oldP);
+                if (oldS.Ptr != (nint)0 && oldS.Ptr != (nint)1) {
+                    ulong idx = WeakHashPtr(oldS.Ptr) & mask;
+                    while (true) {
+                        nint dstP = newSlots + (nint)(idx * (ulong)sizeof(LeakSlot));
+                        ref LeakSlot dstS = ref NativeMemory.AsRef<LeakSlot>(dstP);
+                        if (dstS.Ptr == (nint)0) {
+                            dstS.Ptr = oldS.Ptr;
+                            dstS.Size = oldS.Size;
+                            dstS.SiteLabel = oldS.SiteLabel;
+                            dstS.Kind = oldS.Kind;
+                            break;
+                        }
+                        idx = (idx + 1UL) & mask;
+                    }
+                }
+            }
+            CoreMem.FreeRaw(s_leakSlots);
+        }
+        s_leakSlots = newSlots;
+        s_leakCap = newCap;
+        s_leakUsed = s_leakCount;
+    }
+
+    [NoAlloc]
+    internal static void TrackAlloc(nint ptr, ulong size, nint siteLabel, uint kind) {
+        if (ptr == (nint)0 || !IsLeakCheckEnabled()) return;
+        CoreCrt.SpinLockWord(NativeMemory.AddressOf(ref s_leakLock));
+        if (s_leakCap == 0UL || (s_leakUsed + 1UL) * 2UL >= s_leakCap) {
+            ulong nextCap = (s_leakCap == 0UL) ? 256UL : (s_leakCap * 2UL);
+            if (s_leakCount * 4UL < s_leakCap && s_leakCap >= 256UL) {
+                nextCap = s_leakCap; // reclaim tombstones without growing
+            }
+            LeakRehashLocked(nextCap);
+        }
+        ulong mask = s_leakCap - 1UL;
+        ulong idx = WeakHashPtr(ptr) & mask;
+        long firstTomb = -1L;
+        while (true) {
+            nint sp = s_leakSlots + (nint)(idx * (ulong)sizeof(LeakSlot));
+            ref LeakSlot sl = ref NativeMemory.AsRef<LeakSlot>(sp);
+            if (sl.Ptr == ptr) {
+                sl.Size = size;
+                sl.SiteLabel = siteLabel;
+                sl.Kind = kind;
+                CoreCrt.SpinUnlockWord(NativeMemory.AddressOf(ref s_leakLock));
+                return;
+            }
+            if (sl.Ptr == (nint)1 && firstTomb < 0L) {
+                firstTomb = (long)idx;
+            } else if (sl.Ptr == (nint)0) {
+                ulong targetIdx = (firstTomb >= 0L) ? (ulong)firstTomb : idx;
+                nint tp = s_leakSlots + (nint)(targetIdx * (ulong)sizeof(LeakSlot));
+                ref LeakSlot dst = ref NativeMemory.AsRef<LeakSlot>(tp);
+                if (firstTomb < 0L) s_leakUsed++;
+                dst.Ptr = ptr;
+                dst.Size = size;
+                dst.SiteLabel = siteLabel;
+                dst.Kind = kind;
+                s_leakCount++;
+                CoreCrt.SpinUnlockWord(NativeMemory.AddressOf(ref s_leakLock));
+                return;
+            }
+            idx = (idx + 1UL) & mask;
+        }
+    }
+
+    [NoAlloc]
+    internal static void TrackFree(nint ptr) {
+        if (ptr == (nint)0 || !IsLeakCheckEnabled()) return;
+        CoreCrt.SpinLockWord(NativeMemory.AddressOf(ref s_leakLock));
+        if (s_leakSlots != (nint)0 && s_leakCap > 0UL) {
+            ulong mask = s_leakCap - 1UL;
+            ulong idx = WeakHashPtr(ptr) & mask;
+            for (ulong step = 0UL; step < s_leakCap; step++) {
+                nint sp = s_leakSlots + (nint)(idx * (ulong)sizeof(LeakSlot));
+                ref LeakSlot sl = ref NativeMemory.AsRef<LeakSlot>(sp);
+                if (sl.Ptr == (nint)0) break;
+                if (sl.Ptr == ptr) {
+                    sl.Ptr = (nint)1;
+                    sl.Size = 0UL;
+                    if (s_leakCount > 0UL) s_leakCount--;
+                    break;
+                }
+                idx = (idx + 1UL) & mask;
+            }
+        }
+        CoreCrt.SpinUnlockWord(NativeMemory.AddressOf(ref s_leakLock));
+    }
+
+    [NoAlloc]
+    static void EmitLeakBytes(nint logFh, nint buf, ulong len) {
+        if (len == 0UL) return;
+        CoreCrt.WriteStdoutBytes(buf, len);
+        if (logFh != (nint)0) {
+            CoreCrt.CFwrite(buf, 1UL, len, logFh);
+        }
+    }
+
+    [NoAlloc]
+    static nint OpenLeakLogFile() {
+        nint logEnv = CoreCrt.CGetenv((nint)"ZAN_LEAK_LOG");
+        if (logEnv != (nint)0) {
+            if (NativeMemory.At<byte>(logEnv, 0L) != (byte)0) {
+                return CoreCrt.CFopen(logEnv, (nint)"a");
+            }
+            return (nint)0;
+        }
+        return CoreCrt.CFopen((nint)"zan_leaks.log", (nint)"a");
+    }
+
+    [UnmanagedCallersOnly]
+    [NoAlloc]
+    static void ReportLeaksOnExit() {
+        ReportLeaksInternal(false);
+    }
+
+    [Export("zan_core_report_leaks")]
+    [NoAlloc]
+    public static void ReportLeaks() {
+        Atomic.Store(ref s_leakMainDone, 1, MemoryOrder.Release);
+        ReportLeaksInternal(true);
+    }
+
+    [NoAlloc]
+    static void ReportLeaksInternal(bool mainReturned) {
+        if (!IsLeakCheckEnabled()) return;
+        if (Atomic.Exchange(ref s_leakReported, 1, MemoryOrder.AcqRel) != 0) return;
+
+        nint cycHook = Atomic.Load(ref s_leakCyclesHook, MemoryOrder.Acquire);
+        bool isStrict = mainReturned || Atomic.Load(ref s_leakMainDone, MemoryOrder.Acquire) != 0;
+
+        if (!isStrict) {
+            if (cycHook == (nint)0) return;
+            long orphans = NativeMemory.InvokeWithCC<nint, nint, long, nint, int, long>(
+                "c", cycHook, (nint)0, (nint)0, 0L, (nint)0, 0);
+            if (orphans <= 0L) return;
+            nint eLogFh = OpenLeakLogFile();
+            CoreBuf256 eBuf = new CoreBuf256();
+            nint eBp = NativeMemory.AddressOf(ref eBuf);
+            ulong ePos = CoreMem.BufAppendCStr(eBp, 256UL, 0UL, (nint)"zan: memory leak detected: ");
+            ePos = CoreMem.BufAppendU64(eBp, 256UL, ePos, (ulong)orphans);
+            ePos = CoreMem.BufAppendCStr(eBp, 256UL, ePos,
+                (nint)" object(s) in unreachable cycles at exit (process exited before Main returned; objects held by live frames or statics are not counted)\n");
+            EmitLeakBytes(eLogFh, eBp, ePos);
+            NativeMemory.InvokeWithCC<nint, nint, long, nint, int, long>(
+                "c", cycHook, (nint)0, (nint)0, 0L, eLogFh, 1);
+            CoreCrt.FlushStdout();
+            if (eLogFh != (nint)0) CoreCrt.CFclose(eLogFh);
+            return;
+        }
+
+        CoreCrt.SpinLockWord(NativeMemory.AddressOf(ref s_leakLock));
+        ulong liveCount = s_leakCount;
+        ulong objCount = 0UL;
+        nint siteLabels = (nint)0;
+        nint siteCounts = (nint)0;
+        long siteUnique = 0L;
+        if (liveCount > 0UL && s_leakSlots != (nint)0 && s_leakCap > 0UL) {
+            for (ulong i = 0UL; i < s_leakCap; i++) {
+                nint sp = s_leakSlots + (nint)(i * (ulong)sizeof(LeakSlot));
+                ref LeakSlot sl = ref NativeMemory.AsRef<LeakSlot>(sp);
+                if (sl.Ptr != (nint)0 && sl.Ptr != (nint)1) {
+                    if (sl.Kind == 0U) objCount++;
+                    if (sl.SiteLabel != (nint)0 && (sl.Kind == 0U || cycHook == (nint)0)) {
+                        if (siteLabels == (nint)0) {
+                            siteLabels = CoreMem.AllocZero(liveCount, (ulong)sizeof(nint));
+                            siteCounts = CoreMem.AllocZero(liveCount, 8UL);
+                        }
+                        long found = -1L;
+                        for (long k = 0L; k < siteUnique; k++) {
+                            if (NativeMemory.At<nint>(siteLabels, k) == sl.SiteLabel) {
+                                found = k;
+                                break;
+                            }
+                        }
+                        if (found >= 0L) {
+                            NativeMemory.At<ulong>(siteCounts, found) = NativeMemory.At<ulong>(siteCounts, found) + 1UL;
+                        } else {
+                            NativeMemory.At<nint>(siteLabels, siteUnique) = sl.SiteLabel;
+                            NativeMemory.At<ulong>(siteCounts, siteUnique) = 1UL;
+                            siteUnique++;
+                        }
+                    }
+                }
+            }
+        }
+        CoreCrt.SpinUnlockWord(NativeMemory.AddressOf(ref s_leakLock));
+
+        ulong reportedCount = (cycHook != (nint)0 && objCount > 0UL) ? objCount : liveCount;
+        if (reportedCount == 0UL) {
+            CoreMem.FreeRaw(siteLabels);
+            CoreMem.FreeRaw(siteCounts);
+            return;
+        }
+
+        nint logFh = OpenLeakLogFile();
+        CoreBuf256 buf = new CoreBuf256();
+        nint bp = NativeMemory.AddressOf(ref buf);
+        ulong pos = CoreMem.BufAppendCStr(bp, 256UL, 0UL, (nint)"zan: memory leak detected: ");
+        pos = CoreMem.BufAppendU64(bp, 256UL, pos, reportedCount);
+        pos = CoreMem.BufAppendCStr(bp, 256UL, pos, (nint)" object(s) still reachable at exit\n");
+        EmitLeakBytes(logFh, bp, pos);
+
+        for (long i = 0L; i < siteUnique; i++) {
+            nint label = NativeMemory.At<nint>(siteLabels, i);
+            ulong cnt = NativeMemory.At<ulong>(siteCounts, i);
+            ulong sp2 = CoreMem.BufAppendCStr(bp, 256UL, 0UL, (nint)"  ");
+            sp2 = CoreMem.BufAppendU64(bp, 256UL, sp2, cnt);
+            sp2 = CoreMem.BufAppendCStr(bp, 256UL, sp2, (nint)" object(s) leaked, allocated at ");
+            EmitLeakBytes(logFh, bp, sp2);
+            EmitLeakBytes(logFh, label, CoreCrt.CStrlen(label));
+            EmitLeakBytes(logFh, (nint)"\n", 1UL);
+        }
+        CoreMem.FreeRaw(siteLabels);
+        CoreMem.FreeRaw(siteCounts);
+
+        if (cycHook != (nint)0) {
+            NativeMemory.InvokeWithCC<nint, nint, long, nint, int, long>(
+                "c", cycHook, (nint)0, (nint)0, 0L, logFh, 1);
+        }
+        CoreCrt.FlushStdout();
+        if (logFh != (nint)0) {
+            CoreCrt.CFclose(logFh);
+        }
+    }
+
+    // ---- Destructor descriptor table (site_id -> void(nint)) ----
+    static nint s_dtorTable = (nint)0;
+    static long s_dtorCount = 0L;
+    static nint s_genDtorTable = (nint)0;
+    static long s_genDtorCount = 0L;
+    static nint s_clsDtorTable = (nint)0;
+    static long s_clsDtorCount = 0L;
+    static nint s_builtinExcDtor = (nint)0;
+    static nint s_coFrameFreeFn = (nint)0;
+    // `void(nint frame)` that retires a frame from the task tree (cancelling the children it
+    // still owns) without freeing it: the --arc-guard quarantine keeps the memory poisoned.
+    static nint s_coFrameRetireFn = (nint)0;
+
+    const uint GenSiteIdBase = 0x00100000U;
+    const uint ClsSiteIdBase = 0x00200000U;
+    const uint BoxSiteIdBase = 0x00300000U;
+    const uint CoFrameMagic = 0x5A434F46U; // "ZCOF"
+    const long CoFrameResOff = 40L;
+    // Compiler-stored `void(nint frame)` that releases an aggregate result's ARC fields
+    // (structs wider than the 8-byte result slot live in the frame body). 0 = none.
+    const long CoFrameResCleanupOff = 48L;
+    const long CoFrameResOwnedOff = 56L;
+    const long CoFrameExcOff = 72L;
+    const long CoFrameExcOwnedOff = 88L;
+
+    // A task pin protects the frame storage, not its exception. Serialize
+    // the short retain against both explicit release and finalization.
+    // exc_owned: 0 = empty, 1 = owned, 2 = reader retaining the exception.
+    [Export("zan_arc_retain_frame_exc")]
+    [NoAlloc]
+    public static nint RetainFrameException(nint frame) {
+        nint owner = frame + (nint)CoFrameExcOwnedOff;
+        if (Atomic.LoadAt<int>(owner, MemoryOrder.Acquire) == 0) return (nint)0;
+        // All join readers already hold JoinLock.
+        if (!Atomic.CompareExchangeBoolAt<int>(owner, 1, 2, MemoryOrder.AcqRel, MemoryOrder.Acquire)) return (nint)0;
+        nint exc = NativeMemory.Read<nint>(frame + (nint)CoFrameExcOff);
+        ArcRetain(exc);
+        Atomic.StoreAt<int>(owner, 1, MemoryOrder.Release);
+        return exc;
+    }
+
+    [Export("zan_arc_drop_frame_exc")]
+    [NoAlloc]
+    public static void DropFrameException(nint frame) {
+        nint owner = frame + (nint)CoFrameExcOwnedOff;
+        while (Atomic.LoadAt<int>(owner, MemoryOrder.Acquire) != 0) {
+            if (Atomic.CompareExchangeBoolAt<int>(owner, 1, 0, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+                nint exc = NativeMemory.Read<nint>(frame + (nint)CoFrameExcOff);
+                NativeMemory.Write<nint>(frame + (nint)CoFrameExcOff, (nint)0);
+                ArcRelease(exc);
+                return;
+            }
+            Atomic.Pause();
+        }
+    }
+
+    [Export("zan_arc_set_co_free")]
+    [NoAlloc]
+    public static void ArcSetCoFree(nint fn) {
+        Atomic.Store(ref s_coFrameFreeFn, fn, MemoryOrder.Release);
+    }
+
+    [Export("zan_arc_set_co_retire")]
+    [NoAlloc]
+    public static void ArcSetCoRetire(nint fn) {
+        Atomic.Store(ref s_coFrameRetireFn, fn, MemoryOrder.Release);
+    }
+
+    [NoAlloc]
+    internal static void RegisterBuiltinExcDtor(nint fn) {
+        if (fn != (nint)0 && Atomic.Load(ref s_builtinExcDtor, MemoryOrder.Acquire) == (nint)0) {
+            Atomic.Store(ref s_builtinExcDtor, fn, MemoryOrder.Release);
+        }
+    }
+
+    [Export("zan_core_register_dtors")]
+    [NoAlloc]
+    public static void RegisterDtors(nint dtorTable, long count) {
+        Atomic.Store(ref s_dtorTable, dtorTable, MemoryOrder.Release);
+        Atomic.Store(ref s_dtorCount, count > 0L ? count : 0L, MemoryOrder.Release);
+    }
+
+    [Export("zan_core_register_dtors_ex")]
+    [NoAlloc]
+    public static void RegisterDtorsEx(nint genTable, long genCount, nint clsTable, long clsCount) {
+        Atomic.Store(ref s_genDtorTable, genTable, MemoryOrder.Release);
+        Atomic.Store(ref s_genDtorCount, genCount > 0L ? genCount : 0L, MemoryOrder.Release);
+        Atomic.Store(ref s_clsDtorTable, clsTable, MemoryOrder.Release);
+        Atomic.Store(ref s_clsDtorCount, clsCount > 0L ? clsCount : 0L, MemoryOrder.Release);
+    }
+
+    [NoAlloc]
+    static void InvokeDtor(uint siteId, nint obj) {
+        if (siteId == 0U) return;
+        if (siteId < GenSiteIdBase) {
+            nint tbl = Atomic.Load(ref s_dtorTable, MemoryOrder.Acquire);
+            long cnt = Atomic.Load(ref s_dtorCount, MemoryOrder.Acquire);
+            if (tbl != (nint)0 && (long)siteId < cnt) {
+                nint fn = NativeMemory.At<nint>(tbl, (long)siteId);
+                if (fn != (nint)0) {
+                    NativeMemory.InvokeVoidWithCC<nint>("c", fn, obj);
+                    return;
+                }
+            }
+        } else if (siteId < ClsSiteIdBase) {
+            nint gtbl = Atomic.Load(ref s_genDtorTable, MemoryOrder.Acquire);
+            long gcnt = Atomic.Load(ref s_genDtorCount, MemoryOrder.Acquire);
+            long gidx = (long)(siteId - GenSiteIdBase);
+            if (gtbl != (nint)0 && gidx < gcnt) {
+                nint gfn = NativeMemory.At<nint>(gtbl, gidx);
+                if (gfn != (nint)0) {
+                    NativeMemory.InvokeVoidWithCC<nint>("c", gfn, obj);
+                    return;
+                }
+            }
+        } else if (siteId < BoxSiteIdBase) {
+            nint ctbl = Atomic.Load(ref s_clsDtorTable, MemoryOrder.Acquire);
+            long ccnt = Atomic.Load(ref s_clsDtorCount, MemoryOrder.Acquire);
+            long cidx = (long)(siteId - ClsSiteIdBase);
+            if (ctbl != (nint)0 && cidx < ccnt) {
+                nint cfn = NativeMemory.At<nint>(ctbl, cidx);
+                if (cfn != (nint)0) {
+                    NativeMemory.InvokeVoidWithCC<nint>("c", cfn, obj);
+                    return;
+                }
+            }
+        }
+        if (siteId == CoreAbi.ExcSiteId) {
+            nint excFn = Atomic.Load(ref s_builtinExcDtor, MemoryOrder.Acquire);
+            if (excFn != (nint)0) {
+                NativeMemory.InvokeVoidWithCC<nint>("c", excFn, obj);
+            }
+        }
+    }
+
+    // ---- 64-shard striped weak reference hash map (target -> WeakControlBlock) ----
+    const ulong WeakShardCount = 64UL;
+    const ulong WeakShardMask = 63UL;
+    const ulong WeakShardInitCap = 16UL;
+    const ulong WeakShardMaxCap = 262144UL; // 1 << 18 per shard (16M total)
+
+    static int s_weakShardsState = 0; // 0=uninit, 1=initing, 2=ready
+    static nint s_weakShards = (nint)0;
+
+    [NoAlloc]
+    static ulong WeakHashPtr(nint ptr) {
+        ulong x = ((ulong)ptr) >> 3;
+        x = (x ^ (x >> 32)) * 0x9E3779B97F4A7C15UL;
+        return x ^ (x >> 32);
+    }
+
+    [NoAlloc]
+    static nint WeakGetShards() {
+        int st = Atomic.Load(ref s_weakShardsState, MemoryOrder.Acquire);
+        if (st == 2) return s_weakShards;
+        if (st == 0 && Atomic.CompareExchangeBool(ref s_weakShardsState, 0, 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+            nint mem = CoreMem.AllocZero(WeakShardCount, (ulong)sizeof(WeakShard));
+            s_weakShards = mem;
+            Atomic.Store(ref s_weakShardsState, 2, MemoryOrder.Release);
+            return mem;
+        }
+        while (Atomic.Load(ref s_weakShardsState, MemoryOrder.Acquire) != 2) {
+            Atomic.Pause();
+        }
+        return s_weakShards;
+    }
+
+    [NoAlloc]
+    static nint WeakShardPtr(nint shards, uint shardIdx) {
+        return shards + (nint)((ulong)(shardIdx & (uint)WeakShardMask) * (ulong)sizeof(WeakShard));
+    }
+
+    [NoAlloc]
+    static void WeakEnsureCapacityLocked(nint shardPtr) {
+        ref WeakShard sh = ref NativeMemory.AsRef<WeakShard>(shardPtr);
+        ulong oldCap = sh.Cap;
+        if (oldCap != 0UL && (sh.Count * 2UL < oldCap || oldCap >= WeakShardMaxCap)) return;
+        ulong newCap = (oldCap == 0UL) ? WeakShardInitCap : (oldCap * 2UL);
+        nint newBuckets = CoreMem.AllocZero(newCap, (ulong)sizeof(nint));
+        nint oldBuckets = sh.Buckets;
+        if (oldBuckets != (nint)0) {
+            ulong newMask = newCap - 1UL;
+            for (ulong i = 0UL; i < oldCap; i++) {
+                nint cur = NativeMemory.At<nint>(oldBuckets, (long)i);
+                while (cur != (nint)0) {
+                    ref WeakControlBlock cb = ref NativeMemory.AsRef<WeakControlBlock>(cur);
+                    nint nxt = cb.Next;
+                    ulong bIdx = (WeakHashPtr(cb.Target) >> 6) & newMask;
+                    cb.Next = NativeMemory.At<nint>(newBuckets, (long)bIdx);
+                    NativeMemory.At<nint>(newBuckets, (long)bIdx) = cur;
+                    cur = nxt;
+                }
+            }
+            CoreMem.FreeRaw(oldBuckets);
+        }
+        sh.Buckets = newBuckets;
+        sh.Cap = newCap;
+    }
+
+    [NoAlloc]
+    static nint WeakUnlinkLocked(nint shardPtr, nint target) {
+        ref WeakShard sh = ref NativeMemory.AsRef<WeakShard>(shardPtr);
+        if (sh.Buckets == (nint)0 || sh.Cap == 0UL) return (nint)0;
+        ulong bIdx = (WeakHashPtr(target) >> 6) & (sh.Cap - 1UL);
+        nint prev = (nint)0;
+        nint cur = NativeMemory.At<nint>(sh.Buckets, (long)bIdx);
+        while (cur != (nint)0) {
+            ref WeakControlBlock cb = ref NativeMemory.AsRef<WeakControlBlock>(cur);
+            if (cb.Target == target) {
+                if (prev == (nint)0) {
+                    NativeMemory.At<nint>(sh.Buckets, (long)bIdx) = cb.Next;
+                } else {
+                    NativeMemory.AsRef<WeakControlBlock>(prev).Next = cb.Next;
+                }
+                cb.Next = (nint)0;
+                if (sh.Count > 0UL) sh.Count--;
+                return cur;
+            }
+            prev = cur;
+            cur = cb.Next;
+        }
+        return (nint)0;
+    }
+
+    // ---- Core ARC Allocation, Retain, Release, RC Query ----
+
+    [Export("zan_arc_alloc")]
+    [NoAlloc]
+    public static nint ArcAlloc(long bodySize, uint siteId, uint flags) {
+        return ArcAllocNamed(bodySize, siteId, flags, (nint)0);
+    }
+
+    [Export("zan_arc_alloc_named")]
+    [NoAlloc]
+    public static nint ArcAllocNamed(long bodySize, uint siteId, uint flags, nint siteLabel) {
+        if (bodySize < 0L) CoreMem.PanicOom();
+        bool pad16 = (flags & CoreAbi.ObjTwPad16) != 0U;
+        ulong hdrBytes = pad16 ? (ulong)CoreAbi.ObjHdrPad16Size : (ulong)CoreAbi.ObjHdrSize;
+        if ((ulong)bodySize > CoreAbi.SizeMaxU64 - hdrBytes) CoreMem.PanicOom();
+        ulong total = hdrBytes + (ulong)bodySize;
+
+        nint raw = CoreMem.AllocZero(1UL, total);
+        nint obj = raw + (nint)hdrBytes;
+        uint cleanFlags = flags & ~CoreAbi.ObjTwReservedMask;
+        uint initRc = ((cleanFlags & CoreAbi.ObjTwImmortal) != 0U) ? CoreAbi.RcImmortal : 1U;
+        ulong hdrWord = CoreAbi.MakeObjHdrWord(siteId, cleanFlags, initRc);
+        NativeMemory.Write<ulong>(obj + (nint)CoreAbi.HdrWordOff, hdrWord);
+        NotifyAllocBytes(total);
+        if (initRc != CoreAbi.RcImmortal) {
+            NotifyLiveObjAlloc(obj, total);
+            if (IsLeakCheckEnabled()) {
+                TrackAlloc(obj, total, siteLabel, 0U);
+            }
+        }
+        return obj;
+    }
+
+    // Stack-promoted class objects (escape analysis: never leave their frame or
+    // thread) count references like heap objects, non-atomically; reaching zero
+    // runs the class destructor (ARC field releases, user ~T) but frees nothing --
+    // the frame owns the storage. Skipping RC entirely leaked every ARC field
+    // stored into such an object (`b.Next = new M()` on a promoted `b`).
+    [NoAlloc]
+    static void StackObjRetain(nint obj, ulong hdr) {
+        uint rc = (uint)hdr;
+        if (rc == 0U || rc >= CoreAbi.RcSaturateThreshold) return;
+        NativeMemory.Write<uint>(obj + (nint)CoreAbi.RcOff, rc + 1U);
+    }
+
+    [NoAlloc]
+    static void StackObjRelease(nint obj, ulong hdr) {
+        uint rc = (uint)hdr;
+        if (rc == 0U || rc >= CoreAbi.RcSaturateThreshold) return;
+        NativeMemory.Write<uint>(obj + (nint)CoreAbi.RcOff, rc - 1U);
+        if (rc != 1U) return;
+        InvokeDtor((uint)(hdr >> 32) & CoreAbi.ObjTwSiteMask, obj);
+    }
+
+    [NoAlloc]
+    static bool IsArrayHeader(nint obj, ulong hdr) {
+#if ZAN_ARR_HDR_16
+        return CoreAbi.IsArrTw((uint)(hdr >> 32));
+#else
+        if (hdr == CoreAbi.ArrayMagic) return true;
+        // Multi-dimensional arrays store rank (2..4095) at [-8] and ArrayRcMagic at [-24].
+        // Class objects always have ObjTwMark (bit 62) set; strings have StringTag in high 32 bits.
+        if (hdr >= 1UL && hdr <= 4095UL) {
+            return NativeMemory.Read<ulong>(obj + (nint)CoreAbi.ArrRcMagicOff) == CoreAbi.ArrayRcMagic;
+        }
+        return false;
+#endif
+    }
+
+    [Export("zan_arc_retain")]
+    [NoAlloc]
+    public static void ArcRetain(nint obj) {
+        if (obj == (nint)0) return;
+        ulong hdr = Atomic.LoadAt<ulong>(obj + (nint)CoreAbi.HdrWordOff, MemoryOrder.Relaxed);
+        // One branch for stack objects (ObjTwStack), stack arrays, and static string literals (StrLitTag)
+        if ((long)hdr < 0L) {
+            uint stw = (uint)(hdr >> 32);
+            if ((stw & CoreAbi.ObjTwMark) != 0U && stw != CoreAbi.StrLitTagU32) StackObjRetain(obj, hdr);
+            return;
+        }
+        if (IsArrayHeader(obj, hdr)) {
+            CoreArr.ArrRetain(obj);
+            return;
+        }
+
+        uint rc = (uint)hdr;
+        uint tw = (uint)(hdr >> 32);
+        bool isHeapStr = CoreAbi.IsHeapStrTag(tw);
+
+        if (rc == CoreAbi.RcImmortal) return;
+        if (!isHeapStr && (tw & CoreAbi.ObjTwImmortal) != 0U) return;
+        if ((!isHeapStr && (tw & CoreAbi.ObjTwFreed) != 0U) || rc == 0U) {
+            CoreMem.GuardFail((nint)"arc-guard", (nint)"retain on freed object");
+            return;
+        }
+
+        // S16 thread-confined non-atomic fast path (class objects only)
+        if (!isHeapStr && (tw & CoreAbi.ObjTwNonAtomic) != 0U) {
+            if (rc >= CoreAbi.RcSaturateThreshold) {
+                NativeMemory.Write<uint>(obj + (nint)CoreAbi.RcOff, CoreAbi.RcImmortal);
+                NativeMemory.Write<uint>(obj + (nint)CoreAbi.ObjTwOff, tw | CoreAbi.ObjTwImmortal);
+                return;
+            }
+            NativeMemory.Write<uint>(obj + (nint)CoreAbi.RcOff, rc + 1U);
+            return;
+        }
+
+        // Atomic RC path with overflow saturation to immortal
+        if (rc >= CoreAbi.RcSaturateThreshold) {
+            Atomic.StoreAt<uint>(obj + (nint)CoreAbi.RcOff, CoreAbi.RcImmortal, MemoryOrder.Relaxed);
+            if (!isHeapStr) {
+                Atomic.FetchOrAt<uint>(obj + (nint)CoreAbi.ObjTwOff, CoreAbi.ObjTwImmortal, MemoryOrder.Relaxed);
+            }
+            return;
+        }
+        uint old = Atomic.FetchAddAt<uint>(obj + (nint)CoreAbi.RcOff, 1U, MemoryOrder.Relaxed);
+        if (old >= CoreAbi.RcSaturateThreshold) {
+            Atomic.StoreAt<uint>(obj + (nint)CoreAbi.RcOff, CoreAbi.RcImmortal, MemoryOrder.Relaxed);
+            if (!isHeapStr) {
+                Atomic.FetchOrAt<uint>(obj + (nint)CoreAbi.ObjTwOff, CoreAbi.ObjTwImmortal, MemoryOrder.Relaxed);
+            }
+        }
+    }
+
+    [Export("zan_arc_release")]
+    [NoAlloc]
+    public static void ArcRelease(nint obj) {
+        if (obj == (nint)0) return;
+        ulong hdr = Atomic.LoadAt<ulong>(obj + (nint)CoreAbi.HdrWordOff, MemoryOrder.Relaxed);
+        // One branch for stack objects (ObjTwStack), stack arrays, and static string literals (StrLitTag)
+        if ((long)hdr < 0L) {
+            uint stw = (uint)(hdr >> 32);
+            if ((stw & CoreAbi.ObjTwMark) != 0U && stw != CoreAbi.StrLitTagU32) StackObjRelease(obj, hdr);
+            return;
+        }
+        if (IsArrayHeader(obj, hdr)) {
+            CoreArr.ArrRelease(obj, (nint)0);
+            return;
+        }
+
+        uint rc = (uint)hdr;
+        uint tw = (uint)(hdr >> 32);
+        bool isHeapStr = CoreAbi.IsHeapStrTag(tw);
+
+        if (rc == CoreAbi.RcImmortal) return;
+        if (!isHeapStr && (tw & CoreAbi.ObjTwImmortal) != 0U) return;
+        if ((!isHeapStr && (tw & CoreAbi.ObjTwFreed) != 0U) || rc == 0U) {
+            CoreMem.GuardFail((nint)"arc-guard", (nint)"over-release / double-free detected");
+            return;
+        }
+
+        if (isHeapStr) {
+            uint oldStr = Atomic.FetchSubAt<uint>(obj + (nint)CoreAbi.RcOff, 1U, MemoryOrder.AcqRel);
+            if (oldStr == 0U) {
+                CoreMem.GuardFail((nint)"arc-guard", (nint)"concurrent over-release on string");
+                return;
+            }
+            if (oldStr == 1U) {
+                Atomic.Fence(MemoryOrder.Acquire);
+                if (IsLeakCheckEnabled()) {
+                    TrackFree(obj);
+                }
+                if (IsArcGuardEnabled()) {
+                    Atomic.StoreAt<uint>(obj + (nint)CoreAbi.RcOff, 0U, MemoryOrder.Release);
+                    return;
+                }
+                CoreMem.FreeRaw(obj - (nint)CoreAbi.StrVbase);
+            }
+            return;
+        }
+
+        uint oldRc = 0U;
+        if ((tw & CoreAbi.ObjTwNonAtomic) != 0U) {
+            oldRc = rc;
+            NativeMemory.Write<uint>(obj + (nint)CoreAbi.RcOff, rc - 1U);
+        } else {
+            oldRc = Atomic.FetchSubAt<uint>(obj + (nint)CoreAbi.RcOff, 1U, MemoryOrder.AcqRel);
+            if (oldRc == 0U) {
+                CoreMem.GuardFail((nint)"arc-guard", (nint)"concurrent over-release on object");
+                return;
+            }
+            if (oldRc == 1U) {
+                Atomic.Fence(MemoryOrder.Acquire);
+            }
+        }
+
+        if (oldRc != 1U) return;
+        ArcReleaseGuarded(obj);
+    }
+
+    // zanc2's inline release fast path (MirCodegen.ArcFast) decremented an atomic-RC class
+    // object from a header it read as RC >= 2, but a concurrent release won the race: the
+    // reference it dropped was the last one.
+    [Export("zan_arc_release_last")]
+    [NoAlloc]
+    public static void ArcReleaseLast(nint obj) {
+        Atomic.Fence(MemoryOrder.Acquire);
+        ArcReleaseGuarded(obj);
+    }
+
+    // Destructor cascades (a 200k-node list dropped at once) recurse once per level. Past
+    // ArcDeferDepthLimit nested final releases on this thread, the object is queued instead;
+    // the outermost release drains the queue iteratively, including work its destructors add.
+    const int ArcDeferDepthLimit = 100;
+
+    [Export("zan_rt_release_dyn")]
+    [NoAlloc]
+    public static void RtReleaseDyn(nint obj) {
+        if (obj == (nint)0) return;
+        ulong hdr = Atomic.LoadAt<ulong>(obj + (nint)CoreAbi.HdrWordOff, MemoryOrder.Relaxed);
+        uint tw = (uint)(hdr >> 32);
+        // Raw Stage0-style descriptor-pointer object (no ObjTwMark, not array, not string tag):
+        // bit 63 = ZAN_OBJ_STACK_FLAG; low 63 bits = pointer to void (*dtor)(void*).
+#if ZAN_ARR_HDR_16
+        if (!CoreAbi.IsArrTw(tw) && tw != CoreAbi.StrLitTagU32 &&
+            !CoreAbi.IsHeapStrTag(tw) && (tw & CoreAbi.ObjTwMark) == 0U) {
+#else
+        if (hdr != CoreAbi.ArrayMagic && tw != CoreAbi.StrLitTagU32 &&
+            !CoreAbi.IsHeapStrTag(tw) && (tw & CoreAbi.ObjTwMark) == 0U) {
+#endif
+            bool isStack = (long)hdr < 0L;
+            nint descPtr = (nint)(hdr & 0x7FFFFFFFFFFFFFFFUL);
+            if (descPtr == (nint)0) return;
+            nint dtorFn = NativeMemory.Read<nint>(descPtr);
+            if (dtorFn == (nint)0) return;
+            if (isStack) {
+                nint tlsp = CoreEh.ArcReleaseTls();
+                if (tlsp != (nint)0) {
+                    ref CoreEhTls tls = ref NativeMemory.AsRef<CoreEhTls>(tlsp);
+                    tls.ArcReleaseDepth = tls.ArcReleaseDepth + 1;
+                    NativeMemory.InvokeVoidWithCC<nint>("c", dtorFn, obj);
+                    if (tls.ArcReleaseDepth == 1) {
+                        DrainDeferred(ref tls);
+                    }
+                    tls.ArcReleaseDepth = tls.ArcReleaseDepth - 1;
+                } else {
+                    NativeMemory.InvokeVoidWithCC<nint>("c", dtorFn, obj);
+                }
+                return;
+            }
+            ArcReleaseDynGuarded(obj, dtorFn);
+            return;
+        }
+        ArcRelease(obj);
+    }
+
+    [NoAlloc]
+    static void ArcReleaseDynGuarded(nint obj, nint dtorFn) {
+        nint tlsp = CoreEh.ArcReleaseTls();
+        if (tlsp == (nint)0) {
+            NativeMemory.InvokeVoidWithCC<nint>("c", dtorFn, obj);
+            return;
+        }
+        ref CoreEhTls tls = ref NativeMemory.AsRef<CoreEhTls>(tlsp);
+        if (tls.ArcReleaseDepth >= ArcDeferDepthLimit) {
+            nint node = CoreMem.AllocRaw(16UL);
+            if (node != (nint)0) {
+                NativeMemory.Write<nint>(node, tls.ArcDeferHead);
+                // Bit 0 marks a raw descriptor-pointer object (finalize via descPtr without FreeRaw).
+                NativeMemory.Write<nint>(node + (nint)8, (nint)((ulong)obj | 1UL));
+                tls.ArcDeferHead = node;
+                return;
+            }
+        }
+        tls.ArcReleaseDepth = tls.ArcReleaseDepth + 1;
+        NativeMemory.InvokeVoidWithCC<nint>("c", dtorFn, obj);
+        if (tls.ArcReleaseDepth == 1) {
+            DrainDeferred(ref tls);
+        }
+        tls.ArcReleaseDepth = tls.ArcReleaseDepth - 1;
+    }
+
+    [NoAlloc]
+    static void DrainDeferred(ref CoreEhTls tls) {
+        while (tls.ArcDeferHead != (nint)0) {
+            nint n = tls.ArcDeferHead;
+            tls.ArcDeferHead = NativeMemory.Read<nint>(n);
+            nint tagged = NativeMemory.Read<nint>(n + (nint)8);
+            CoreMem.FreeRaw(n);
+            if (((ulong)tagged & 1UL) != 0UL) {
+                nint rawObj = (nint)((ulong)tagged & ~1UL);
+                ulong h = Atomic.LoadAt<ulong>(rawObj + (nint)CoreAbi.HdrWordOff, MemoryOrder.Relaxed);
+                nint dp = (nint)(h & 0x7FFFFFFFFFFFFFFFUL);
+                if (dp != (nint)0) {
+                    nint dfn = NativeMemory.Read<nint>(dp);
+                    if (dfn != (nint)0) {
+                        NativeMemory.InvokeVoidWithCC<nint>("c", dfn, rawObj);
+                    }
+                }
+            } else {
+                ArcFinalize(tagged);
+            }
+        }
+    }
+
+    [NoAlloc]
+    static void ArcReleaseGuarded(nint obj) {
+        nint tlsp = CoreEh.ArcReleaseTls();
+        if (tlsp == (nint)0) {
+            ArcFinalize(obj);
+            return;
+        }
+        ref CoreEhTls tls = ref NativeMemory.AsRef<CoreEhTls>(tlsp);
+        if (tls.ArcReleaseDepth >= ArcDeferDepthLimit) {
+            nint node = CoreMem.AllocRaw(16UL);
+            if (node != (nint)0) {
+                NativeMemory.Write<nint>(node, tls.ArcDeferHead);
+                NativeMemory.Write<nint>(node + (nint)8, obj);
+                tls.ArcDeferHead = node;
+                return;
+            }
+        }
+        tls.ArcReleaseDepth = tls.ArcReleaseDepth + 1;
+        ArcFinalize(obj);
+        if (tls.ArcReleaseDepth == 1) {
+            DrainDeferred(ref tls);
+        }
+        tls.ArcReleaseDepth = tls.ArcReleaseDepth - 1;
+    }
+
+    // The last reference is gone: clear weak refs, run the destructor, free the block.
+    [NoAlloc]
+    static void ArcFinalize(nint obj) {
+        // Re-read tw with Acquire in case a weak ref was attached before RC hit 0
+        uint finalTw = Atomic.LoadAt<uint>(obj + (nint)CoreAbi.ObjTwOff, MemoryOrder.Acquire);
+        if ((finalTw & CoreAbi.ObjTwHasWeak) != 0U) {
+            WeakClearTarget(obj);
+        }
+        NotifyLiveFree(obj);
+        if (IsLeakCheckEnabled()) {
+            TrackFree(obj);
+        }
+        InvokeDtor(finalTw & CoreAbi.ObjTwSiteMask, obj);
+        if ((finalTw & CoreAbi.ObjTwPad16) != 0U &&
+            NativeMemory.Read<uint>(obj - (nint)16) == CoFrameMagic) {
+            nint resCleanup = NativeMemory.Read<nint>(obj + (nint)CoFrameResCleanupOff);
+            if (resCleanup != (nint)0) {
+                NativeMemory.Write<nint>(obj + (nint)CoFrameResCleanupOff, (nint)0);
+                NativeMemory.InvokeVoidWithCC<nint>("c", resCleanup, obj);
+            }
+            if (Atomic.ExchangeAt<int>(obj + (nint)CoFrameResOwnedOff, 0, MemoryOrder.AcqRel) != 0) {
+                nint res = NativeMemory.Read<nint>(obj + (nint)CoFrameResOff);
+                if (res != (nint)0) {
+                    NativeMemory.Write<nint>(obj + (nint)CoFrameResOff, (nint)0);
+                    ArcRelease(res);
+                }
+            }
+            DropFrameException(obj);
+            if (IsArcGuardEnabled()) {
+                uint freedCoTw = CoreAbi.ObjTwMark | CoreAbi.ObjTwFreed | (finalTw & CoreAbi.ObjTwSiteMask);
+                Atomic.StoreAt<ulong>(obj + (nint)CoreAbi.HdrWordOff, ((ulong)freedCoTw) << 32, MemoryOrder.Release);
+                nint coRetire = Atomic.Load(ref s_coFrameRetireFn, MemoryOrder.Acquire);
+                if (coRetire != (nint)0) {
+                    NativeMemory.InvokeVoidWithCC<nint>("c", coRetire, obj);
+                }
+                return;
+            }
+            nint coFree = Atomic.Load(ref s_coFrameFreeFn, MemoryOrder.Acquire);
+            if (coFree != (nint)0) {
+                NativeMemory.InvokeVoidWithCC<nint>("c", coFree, obj);
+                return;
+            }
+            CoreMem.FreeRaw(obj - (nint)16);
+            return;
+        }
+        if (IsArcGuardEnabled()) {
+            // Quarantine freed object block with poisoned ObjTwFreed bit and RC=0.
+            uint freedTw = CoreAbi.ObjTwMark | CoreAbi.ObjTwFreed | (finalTw & CoreAbi.ObjTwSiteMask);
+            Atomic.StoreAt<ulong>(obj + (nint)CoreAbi.HdrWordOff, ((ulong)freedTw) << 32, MemoryOrder.Release);
+            return;
+        }
+        CoreMem.FreeRaw(CoreAbi.ObjBasePtr(obj, finalTw));
+    }
+
+    [Export("zan_arc_rc")]
+    [NoAlloc]
+    public static uint ArcRc(nint obj) {
+        if (obj == (nint)0) return 0U;
+        ulong hdr = Atomic.LoadAt<ulong>(obj + (nint)CoreAbi.HdrWordOff, MemoryOrder.Acquire);
+        if ((long)hdr < 0L) return CoreAbi.RcImmortal;
+        uint tw = (uint)(hdr >> 32);
+        if (!CoreAbi.IsHeapStrTag(tw) && (tw & CoreAbi.ObjTwImmortal) != 0U) {
+            return CoreAbi.RcImmortal;
+        }
+        return (uint)hdr;
+    }
+
+    // Owner-exclusive promotion from thread-confined (ObjTwNonAtomic) to shared atomic RC.
+    // Must be called strictly by the owning thread BEFORE publishing the object to another thread.
+    [Export("zan_arc_mark_shared")]
+    [NoAlloc]
+    public static void ArcMarkShared(nint obj) {
+        if (obj == (nint)0) return;
+        ulong hdr = Atomic.LoadAt<ulong>(obj + (nint)CoreAbi.HdrWordOff, MemoryOrder.Relaxed);
+        if ((long)hdr < 0L) return;
+        uint tw = (uint)(hdr >> 32);
+        if (CoreAbi.IsHeapStrTag(tw)) return;
+        if ((tw & CoreAbi.ObjTwNonAtomic) != 0U) {
+            Atomic.StoreAt<uint>(obj + (nint)CoreAbi.ObjTwOff, tw & ~CoreAbi.ObjTwNonAtomic, MemoryOrder.Release);
+        }
+    }
+
+    // ---- Weak Reference Exports ----
+
+    [Export("zan_weak_create")]
+    [NoAlloc]
+    public static nint WeakCreate(nint target) {
+        if (target == (nint)0) return (nint)0;
+
+        ulong hash = WeakHashPtr(target);
+        uint shardIdx = (uint)(hash & WeakShardMask);
+        nint shardPtr = WeakShardPtr(WeakGetShards(), shardIdx);
+        ref WeakShard sh = ref NativeMemory.AsRef<WeakShard>(shardPtr);
+
+        CoreCrt.SpinLockWord(shardPtr);
+        nint result = (nint)0;
+
+        ulong hdr = Atomic.LoadAt<ulong>(target + (nint)CoreAbi.HdrWordOff, MemoryOrder.Acquire);
+        uint tw = (uint)(hdr >> 32);
+        bool isHeapStr = CoreAbi.IsHeapStrTag(tw);
+        bool isMutableClass = ((long)hdr >= 0L) && !isHeapStr && ((tw & CoreAbi.ObjTwImmortal) == 0U);
+        bool isLive = ((uint)hdr != 0U) || (!isHeapStr && !isMutableClass);
+
+        if (isLive) {
+            WeakEnsureCapacityLocked(shardPtr);
+            nint buckets = sh.Buckets;
+            ulong bIdx = (hash >> 6) & (sh.Cap - 1UL);
+            nint cur = NativeMemory.At<nint>(buckets, (long)bIdx);
+            while (cur != (nint)0) {
+                ref WeakControlBlock existing = ref NativeMemory.AsRef<WeakControlBlock>(cur);
+                if (existing.Target == target) {
+                    existing.WeakRc = existing.WeakRc + 1U;
+                    result = cur;
+                    break;
+                }
+                cur = existing.Next;
+            }
+
+            if (result == (nint)0) {
+                nint cbPtr = CoreMem.AllocRaw((ulong)sizeof(WeakControlBlock));
+                ref WeakControlBlock cb = ref NativeMemory.AsRef<WeakControlBlock>(cbPtr);
+                cb.Target = target;
+                cb.WeakRc = 1U;
+                cb.Alive = 1U;
+                cb.Next = NativeMemory.At<nint>(buckets, (long)bIdx);
+                cb.ShardIdx = shardIdx;
+                cb.Pad0 = 0U;
+                NativeMemory.At<nint>(buckets, (long)bIdx) = cbPtr;
+                sh.Count++;
+
+                // Mark class object as having weak refs. Never concurrently clear ObjTwNonAtomic
+                // (docs/OBJECT_LAYOUT.md §2.1: thread-confined objects promote only via owner-exclusive
+                // zan_arc_mark_shared before cross-thread publication).
+                if (isMutableClass) {
+                    nint twAddr = target + (nint)CoreAbi.ObjTwOff;
+                    if ((tw & CoreAbi.ObjTwNonAtomic) != 0U) {
+                        NativeMemory.Write<uint>(twAddr, tw | CoreAbi.ObjTwHasWeak);
+                    } else {
+                        Atomic.FetchOrAt<uint>(twAddr, CoreAbi.ObjTwHasWeak, MemoryOrder.Release);
+                    }
+                }
+                result = cbPtr;
+            }
+        }
+
+        CoreCrt.SpinUnlockWord(shardPtr);
+        return result;
+    }
+
+    [Export("zan_weak_upgrade")]
+    [NoAlloc]
+    public static nint WeakUpgrade(nint weakRef) {
+        if (weakRef == (nint)0) return (nint)0;
+
+        ref WeakControlBlock cb = ref NativeMemory.AsRef<WeakControlBlock>(weakRef);
+        nint shardPtr = WeakShardPtr(WeakGetShards(), cb.ShardIdx);
+        CoreCrt.SpinLockWord(shardPtr);
+        nint target = (cb.Alive != 0U) ? cb.Target : (nint)0;
+
+        if (target != (nint)0) {
+            ulong hdr = Atomic.LoadAt<ulong>(target + (nint)CoreAbi.HdrWordOff, MemoryOrder.Acquire);
+            uint tw = (uint)(hdr >> 32);
+            bool isHeapStr = CoreAbi.IsHeapStrTag(tw);
+            bool isPermanent = ((long)hdr < 0L) || (!isHeapStr && (tw & CoreAbi.ObjTwImmortal) != 0U);
+
+            if (!isPermanent) {
+                nint rcAddr = target + (nint)CoreAbi.RcOff;
+                if (!isHeapStr && (tw & CoreAbi.ObjTwNonAtomic) != 0U) {
+                    // Thread-confined owner-only upgrade: stay non-atomic to avoid mixed RMW.
+                    uint curNa = (uint)hdr;
+                    if (curNa == 0U) {
+                        target = (nint)0;
+                    } else if (curNa >= CoreAbi.RcSaturateThreshold) {
+                        NativeMemory.Write<uint>(rcAddr, CoreAbi.RcImmortal);
+                        NativeMemory.Write<uint>(target + (nint)CoreAbi.ObjTwOff, tw | CoreAbi.ObjTwImmortal);
+                    } else {
+                        NativeMemory.Write<uint>(rcAddr, curNa + 1U);
+                    }
+                } else {
+                    // CAS-retain loop: refuses to resurrect an object whose RC has already reached 0
+                    uint cur = (uint)hdr;
+                    while (true) {
+                        if (cur == 0U) {
+                            target = (nint)0;
+                            break;
+                        }
+                        if (cur >= CoreAbi.RcSaturateThreshold) {
+                            Atomic.StoreAt<uint>(rcAddr, CoreAbi.RcImmortal, MemoryOrder.Relaxed);
+                            if (!isHeapStr) {
+                                Atomic.FetchOrAt<uint>(target + (nint)CoreAbi.ObjTwOff, CoreAbi.ObjTwImmortal, MemoryOrder.Relaxed);
+                            }
+                            break;
+                        }
+                        uint prev = Atomic.CompareExchangeAt<uint>(rcAddr, cur, cur + 1U, MemoryOrder.AcqRel, MemoryOrder.Relaxed);
+                        if (prev == cur) break;
+                        cur = prev;
+                    }
+                }
+            }
+        }
+
+        CoreCrt.SpinUnlockWord(shardPtr);
+        return target;
+    }
+
+    [Export("zan_weak_clear_target")]
+    [NoAlloc]
+    public static void WeakClearTarget(nint target) {
+        if (target == (nint)0) return;
+
+        if (Atomic.Load(ref s_weakShardsState, MemoryOrder.Acquire) != 2) return;
+        uint shardIdx = (uint)(WeakHashPtr(target) & WeakShardMask);
+        nint shardPtr = WeakShardPtr(s_weakShards, shardIdx);
+
+        nint toFree = (nint)0;
+        CoreCrt.SpinLockWord(shardPtr);
+        nint cbPtr = WeakUnlinkLocked(shardPtr, target);
+        if (cbPtr != (nint)0) {
+            ref WeakControlBlock cb = ref NativeMemory.AsRef<WeakControlBlock>(cbPtr);
+            cb.Target = (nint)0;
+            cb.Alive = 0U;
+            if (cb.WeakRc == 0U) {
+                toFree = cbPtr;
+            }
+        }
+        CoreCrt.SpinUnlockWord(shardPtr);
+
+        if (toFree != (nint)0) {
+            CoreMem.FreeRaw(toFree);
+        }
+    }
+
+    [Export("zan_weak_release")]
+    [NoAlloc]
+    public static void WeakRelease(nint weakRef) {
+        if (weakRef == (nint)0) return;
+
+        ref WeakControlBlock cb = ref NativeMemory.AsRef<WeakControlBlock>(weakRef);
+        nint shardPtr = WeakShardPtr(WeakGetShards(), cb.ShardIdx);
+        bool shouldFree = false;
+        CoreCrt.SpinLockWord(shardPtr);
+        if (cb.WeakRc <= 1U) {
+            cb.WeakRc = 0U;
+            if (cb.Alive != 0U && cb.Target != (nint)0) {
+                WeakUnlinkLocked(shardPtr, cb.Target);
+                cb.Target = (nint)0;
+                cb.Alive = 0U;
+            }
+            shouldFree = true;
+        } else {
+            cb.WeakRc = cb.WeakRc - 1U;
+        }
+        CoreCrt.SpinUnlockWord(shardPtr);
+
+        if (shouldFree) {
+            CoreMem.FreeRaw(weakRef);
+        }
+    }
+}

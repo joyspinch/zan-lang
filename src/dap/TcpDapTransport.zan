@@ -1,0 +1,124 @@
+using System;
+using System.Platform;
+
+namespace Zan.Dap;
+
+// Loopback TCP transport supporting `zan-dap --port <N>` (127.0.0.1 single-client mode).
+public class TcpDapTransport : IDapTransport {
+    #if WINDOWS
+    [DllImport("ws2_32", EntryPoint = "recv")]
+    private static extern int WinRecv(nint sock, byte[] buf, int len, int flags);
+    [DllImport("ws2_32", EntryPoint = "send")]
+    private static extern int WinSend(nint sock, byte[] buf, int len, int flags);
+    [DllImport("ws2_32", EntryPoint = "ioctlsocket")]
+    private static extern int WinIoctlSocket(nint sock, int cmd, byte[] argp);
+    #else
+    [DllImport("crt", EntryPoint = "zan_proc_spawn_available")]
+    private static extern int PosixAvailable(int fd);
+    [DllImport("crt", EntryPoint = "zan_proc_spawn_read")]
+    private static extern int PosixRead(int fd, byte[] buf, int count);
+    [DllImport("crt", EntryPoint = "zan_proc_spawn_write")]
+    private static extern int PosixWrite(int fd, byte[] buf, int count);
+    #endif
+
+    private nint clientSock;
+    private bool closed;
+
+    private TcpDapTransport(nint sock) {
+        this.clientSock = sock;
+        this.closed = false;
+    }
+
+    public static TcpDapTransport ListenAndAccept(int port) {
+        Pal.Network.Initialize();
+        nint listenSock = Pal.Network.CreateTcpSocket(false);
+        if (listenSock == (nint)(0 - 1)) { return null; }
+
+        Pal.Network.SetReuseAddress(listenSock, true);
+        // 127.0.0.1 in network byte order stored in little-endian int (0x0100007F).
+        int loopbackV4 = 127 | (1 << 24);
+        byte[] addrBytes = Pal.Network.CreateSockAddrV4(loopbackV4, port);
+        if (Pal.Network.Bind(listenSock, addrBytes, addrBytes.Length) != 0 ||
+            Pal.Network.Listen(listenSock, 1) != 0) {
+            Pal.Network.CloseSocket(listenSock);
+            return null;
+        }
+
+        if (port == 0) {
+            int boundPort = Pal.Network.GetLocalPort(listenSock);
+            if (boundPort > 0) {
+                Console.WriteLine("LISTENING " + Convert.ToString(boundPort));
+            }
+        }
+
+        byte[] clientAddr = new byte[16];
+        byte[] addrLen = new byte[4];
+        addrLen[0] = 16;
+        nint accepted = Pal.Network.Accept(listenSock, clientAddr, addrLen);
+        Pal.Network.CloseSocket(listenSock);
+        if (accepted == (nint)(0 - 1)) {
+            return null;
+        }
+        Pal.Network.SetNoDelay(accepted, true);
+        return new TcpDapTransport(accepted);
+    }
+
+    public bool HasPendingInput() {
+        if (this.closed || this.clientSock == (nint)(0 - 1)) { return false; }
+        #if WINDOWS
+        // FIONREAD = 0x4004667F = 1074030207
+        byte[] avail = new byte[4];
+        if (TcpDapTransport.WinIoctlSocket(this.clientSock, 1074030207, avail) != 0) {
+            return false;
+        }
+        int n = (avail[0] & 255)
+            | ((avail[1] & 255) << 8)
+            | ((avail[2] & 255) << 16)
+            | ((avail[3] & 255) << 24);
+        return n > 0;
+        #else
+        return TcpDapTransport.PosixAvailable((int)this.clientSock) > 0;
+        #endif
+    }
+
+    public int ReadChunk(byte[] buf, int maxBytes) {
+        if (this.closed || buf == null || maxBytes <= 0) { return 0; }
+        int count = maxBytes < buf.Length ? maxBytes : buf.Length;
+        #if WINDOWS
+        int got = TcpDapTransport.WinRecv(this.clientSock, buf, count, 0);
+        return got > 0 ? got : 0;
+        #else
+        int got = TcpDapTransport.PosixRead((int)this.clientSock, buf, count);
+        return got > 0 ? got : 0;
+        #endif
+    }
+
+    public bool WriteAll(byte[] data) {
+        if (this.closed || data == null) { return false; }
+        if (data.Length == 0) { return true; }
+        #if WINDOWS
+        byte[] pending = data;
+        while (pending.Length > 0) {
+            int sent = TcpDapTransport.WinSend(this.clientSock, pending, pending.Length, 0);
+            if (sent <= 0) { return false; }
+            if (sent >= pending.Length) { return true; }
+            int rem = pending.Length - sent;
+            byte[] next = new byte[rem];
+            Array.Copy(pending, sent, next, 0, rem);
+            pending = next;
+        }
+        return true;
+        #else
+        return TcpDapTransport.PosixWrite((int)this.clientSock, data, data.Length) != 0;
+        #endif
+    }
+
+    public void Close() {
+        if (this.closed) { return; }
+        this.closed = true;
+        if (this.clientSock != (nint)(0 - 1)) {
+            Pal.Network.CloseSocket(this.clientSock);
+            this.clientSock = (nint)(0 - 1);
+        }
+    }
+}

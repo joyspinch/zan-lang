@@ -1,0 +1,102 @@
+using System;
+using System.Collections.Generic;
+using Zan.Game.Render3D;
+
+namespace Zan.Game.Render3D.Modeling;
+
+// A separate cylindrical chart for each visible part. The seam runs down
+// the back. The side image faces left; the back is viewed from behind.
+public sealed class ThreeViewLoft3D {
+    private SectionImage3D front,side,back;
+    private double[] stations;
+    private RegisteredLoft3D profile;
+    private double sideWeight;
+    private bool repeatFront;
+    private const double Tau=6.283185307179586;
+    // Each station: y, front min/max, side min/max, back min/max (image pixels).
+    public ThreeViewLoft3D(SectionImage3D f,SectionImage3D s,SectionImage3D b,double[] rows,double weight=1,double forward=0,double[] features=null,bool hiddenBack=false) {
+        if (f==null || s==null || b==null || f.Height!=s.Height || f.Height!=b.Height || !(weight>=0 && weight<=1)) {
+            throw new ArgumentException("Align all views to the same height and use a side weight in [0,1]");
+        }
+        repeatFront=hiddenBack; front=f; side=s; back=b; sideWeight=weight;
+        if (rows==null || rows.Length<14 || rows.Length%7!=0 || rows.Length>7*4096) { throw new ArgumentException("Expected 2..4096 seven-value stations"); }
+        stations=new double[rows.Length];
+        double[] knots=new double[rows.Length/7*5]; double scale=1.0/(f.Height-1);
+        int count=features==null ? 0 : features.Length;
+        if (count%5!=0 || count>320) { throw new ArgumentException("Expected five numbers per local relief"); }
+        double[] relief=new double[count];
+        for (int i=0; i<count; i+=5) {
+            relief[i]=(features[i]-(f.Width-1)*0.5)*scale;
+            relief[i+1]=(f.Height-1-features[i+1])*scale;
+            for (int j=2; j<=4; j++) { relief[i+j]=features[i+j]*scale; }
+        }
+        for (int i=0; i<rows.Length; i+=7) {
+            if (!(rows[i]>=0 && rows[i]<=f.Height-1 && (i==0 || rows[i]>rows[i-7]))) { throw new ArgumentException("Check increasing station heights"); }
+            for (int j=1; j<7; j+=2) {
+                int width=j==1 ? f.Width : (j==3 ? s.Width : b.Width);
+                if (!(rows[i+j]>=0 && rows[i+j]<rows[i+j+1] && rows[i+j+1]<width)) { throw new ArgumentException("Check silhouette bounds"); }
+            }
+            for (int j=0; j<7; j++) { stations[i+j]=rows[i+j]; }
+            int k=i/7*5;
+            double mid=(rows[i+1]+rows[i+2])*0.5;
+            double radius=hiddenBack ? (rows[i+2]-rows[i+1])*0.5 : (3*(rows[i+2]-rows[i+1])+rows[i+6]-rows[i+5])/8;
+            knots[k]=rows[i]; knots[k+1]=mid-radius; knots[k+2]=mid+radius;
+            knots[k+3]=rows[i+3]-forward; knots[k+4]=rows[i+4]-forward;
+        }
+        profile=new RegisteredLoft3D(knots,f.Height-1,(f.Width-1)*0.5,(s.Width-1)*0.5,scale,scale,relief);
+    }
+    public static ThreeViewLoft3D Detect(SectionImage3D f,SectionImage3D s,SectionImage3D b) {
+        if (f==null || s==null || b==null || f.Height!=s.Height || f.Height!=b.Height) { throw new ArgumentException("Expected three height-aligned views"); }
+        List<double> rows=new List<double>();
+        int[] a=new int[2],d=new int[2],c=new int[2];
+        int stride=1+(f.Height-1)/512,last= -1,split=0;
+        for (int y=0; y<f.Height; y+=stride) {
+            if (!f.Bounds(y,a) || !s.Bounds(y,d) || !b.Bounds(y,c)) { continue; }
+            if (f.HasGap(y,a) || s.HasGap(y,d) || b.HasGap(y,c)) { split++; }
+            if (last>=0 && y-last>stride*3) { throw new ArgumentException("Disconnected object: supply a part guide"); }
+            rows.Add(y); rows.Add(a[0]); rows.Add(a[1]); rows.Add(d[0]); rows.Add(d[1]); rows.Add(c[0]); rows.Add(c[1]); last=y;
+        }
+        if (rows.Count<14) { throw new ArgumentException("No common silhouette"); }
+        if (split*7>rows.Count/8) { throw new ArgumentException("Multiple silhouette runs: separate limbs or supply a part guide"); }
+        return new ThreeViewLoft3D(f,s,b,rows.ToArray());
+    }
+    public Mesh3D Build(int rings,int sides) {
+        if (rings<2 || sides<8 || sides%2!=0 || sides>32765 || (long)rings*(sides+1)>65533) { throw new ArgumentException("Invalid chart dimensions"); }
+        Mesh3D baseMesh=profile.Build(rings,sides),mesh=new Mesh3D(); float[] a=baseMesh.VertexArray();
+        for (int j=0; j<rings; j++) {
+            for (int i=0; i<=sides; i++) {
+                int k=(j*sides+(i+sides/2)%sides)*8;
+                int p=mesh.Vertex(a[k],a[k+1],a[k+2],a[k+3],a[k+4],a[k+5],(float)i/sides,(float)j/(rings-1));
+                if (j>0 && i>0) { mesh.Quad(p-sides-2,p-sides-1,p,p-1); }
+            }
+        }
+        for (int j=0; j<2; j++) {
+            int k=(rings*sides+j)*8, rim=j*(rings-1)*(sides+1);
+            int center=mesh.Vertex(a[k],a[k+1],a[k+2],0,j==0 ? -1 : 1,0,0.5f,j);
+            for (int i=0; i<sides; i++) { mesh.Triangle(center,rim+i+1-j,rim+i+j); }
+        }
+        return mesh;
+    }
+    // Output rows run top to bottom. OBJ V increases from bottom to top.
+    public byte[] Bake(int width,int height) {
+        if (width<2 || height<2 || (long)width*height>4194304) { throw new ArgumentException("Invalid texture dimensions"); }
+        byte[] rgba=new byte[width*height*4]; double[] q=new double[7]; int k=0;
+        for (int j=0; j<height; j++) {
+            double y=stations[0]+(stations[stations.Length-7]-stations[0])*j/(height-1);
+            while (k+14<stations.Length && y>stations[k+7]) { k+=7; }
+            double t=Math.Clamp((y-stations[k])/(stations[k+7]-stations[k]),0.0,1.0);
+            for (int m=0; m<7; m++) { q[m]=stations[k+m]+t*(stations[k+7+m]-stations[k+m]); }
+            for (int i=0; i<width; i++) {
+                double angle=Tau*(i/(double)(width-1)-0.5),c=Math.Cos(angle),s=Math.Sin(angle);
+                double x=c>=0 || repeatFront ? q[1]+(q[2]-q[1])*(0.5+0.5*s) : q[5]+(q[6]-q[5])*(0.5-0.5*s);
+                int face=c>=0 || repeatFront ? front.Color(x,q[0]) : back.Color(x,q[0]);
+                double w=Math.Clamp((0.67-Math.Abs(c))/0.41,0.0,1.0);
+                int flank=side.Color(q[3]+(q[4]-q[3])*(0.5-0.5*c),q[0]);
+                int rgb=SectionImage3D.Mix(face,flank,w*w*(3-2*w)*sideWeight);
+                int p=(j*width+i)*4;
+                rgba[p]=(byte)(rgb>>16); rgba[p+1]=(byte)(rgb>>8); rgba[p+2]=(byte)rgb; rgba[p+3]=255;
+            }
+        }
+        return rgba;
+    }
+}

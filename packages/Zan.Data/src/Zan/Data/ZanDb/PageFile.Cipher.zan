@@ -1,0 +1,170 @@
+using System;
+using System.IO;
+using System.Interop;
+
+namespace Zan.Data.ZanDb;
+
+public partial class PageFile {
+    private DbCipher cipher;
+    private object cipherLock;
+    private string role;
+    private long logicalSize;
+    private static const int Payload = 4096;
+    // ZAE1 | nonce | tag | encrypted(length + payload). 4097 表示非末页。
+    private static const int Stride = 4132;
+
+    internal PageFile Protect(DbCipher context, string logicalPath, bool fresh) {
+        if (!this.IsOpen()) { return this; }
+        try {
+            long physical = this.PhysicalSize();
+            if (context == null) {
+                if (physical >= 4) {
+                    byte[] magic = new byte[4];
+                    if (this.PhysicalReadRaw(0, (nint)magic, 4) != 4 || magic.ToStr(0, 4) == "ZAE1") {
+                        throw new IOException("encrypted file requires database key");
+                    }
+                }
+                return this;
+            }
+            this.cipher = context;
+            this.cipherLock = new object();
+            this.role = context.Role(logicalPath);
+            if (this.role == "wal") { this.OpenWal(physical, fresh); return this; }
+            if (physical == 0 && fresh) {
+                this.SavePage(0, new byte[4100], 0);
+                return this;
+            }
+            if (physical <= 0 || physical % Stride != 0) { throw new IOException("invalid encrypted file length"); }
+            long pages = physical / Stride;
+            // 恢复或修复之前认证整个文件，包括未被查询命中的数据页。
+            for (long i = 0; i < pages; i = i + 1) {
+                int length = 0;
+                this.LoadPage(i, out length);
+                if (i + 1 == pages) {
+                    if (length < 0 || length > Payload || (length == 0 && i != 0)) {
+                        throw new IOException("invalid encrypted final page");
+                    }
+                    this.logicalSize = i * Payload + length;
+                } else if (length != Payload + 1) { throw new IOException("invalid encrypted page order"); }
+            }
+            return this;
+        } catch (Exception ex) {
+            this.lastError = ex.Message;
+            this.Close();
+            throw;
+        }
+    }
+
+    private string PageAad(long index) {
+        return "ZAE1/" + this.role + "/" + Convert.ToString(index);
+    }
+
+    private byte[] LoadPage(long index, out int length) {
+        length = 0;
+        byte[] record = new byte[Stride];
+        if (this.PhysicalReadRaw(index * Stride, (nint)record, Stride) != Stride || record.ToStr(0, 4) != "ZAE1") {
+            throw new IOException("invalid encrypted page");
+        }
+        byte[] sealedPage = new byte[Stride - 4];
+        NativeMemory.Copy((nint)sealedPage, (nint)record + (nint)4, Stride - 4);
+        byte[] page = this.cipher.Decrypt(this.PageAad(index), sealedPage);
+        length = (page[0] & 255) | ((page[1] & 255) << 8) | ((page[2] & 255) << 16) | ((page[3] & 255) << 24);
+        return page;
+    }
+
+    private void SavePage(long index, byte[] page, int length) {
+        page[0] = (byte)(length & 255); page[1] = (byte)(length >> 8);
+        page[2] = 0; page[3] = 0;
+        byte[] sealedPage = this.cipher.Encrypt(this.PageAad(index), page);
+        byte[] record = new byte[Stride];
+        NativeMemory.PutString((nint)record, 0, "ZAE1", 4);
+        NativeMemory.Copy((nint)record + (nint)4, (nint)sealedPage, Stride - 4);
+        if (this.PhysicalWriteAt(index * Stride, (nint)record, Stride) != Stride) {
+            throw new IOException("encrypted page write failed");
+        }
+    }
+
+    private long EncryptedSize() {
+        if (!this.IsOpen() || this.lastError != "") { return -1; }
+        return this.logicalSize;
+    }
+
+    private int EncryptedReadRaw(long offset, nint raw, int count) {
+        if (this.EncryptedSize() < 0 || offset < 0 || count < 0 || (count > 0 && raw == 0)) { return -1; }
+        if (offset >= this.logicalSize) { return 0; }
+        if (count > this.logicalSize - offset) { count = (int)(this.logicalSize - offset); }
+        if (this.walStarts != null) { return this.ReadWal(offset, raw, count); }
+        int done = 0;
+        while (done < count) {
+            int pos = (int)(offset % Payload);
+            int n = Payload - pos;
+            if (n > count - done) { n = count - done; }
+            int length = 0;
+            byte[] page = this.LoadPage(offset / Payload, out length);
+            NativeMemory.Copy(raw + (nint)done, (nint)page + (nint)(pos + 4), n);
+            offset = offset + n; done = done + n;
+        }
+        return done;
+    }
+
+    private static long LastPage(long size) {
+        if (size == 0) { return 0; }
+        return (size - 1) / Payload;
+    }
+
+    // 写跨页或稀疏扩容时一并更新原末页的标记，空洞始终补零。
+    private int EncryptedWriteAt(long offset, nint raw, int count) {
+        if (this.EncryptedSize() < 0 || offset < 0 || count < 0 || (count > 0 && raw == 0)
+                || offset > 9000000000000000000L - count) { return -1; }
+        if (count == 0) { return 0; }
+        if (this.walStarts != null) { return this.AppendWal(offset, raw, count); }
+        long end = offset + count;
+        long size = this.logicalSize;
+        if (end > size) { size = end; }
+        long first = offset / Payload;
+        long oldLast = LastPage(this.logicalSize);
+        if (first > oldLast) { first = oldLast; }
+        long last = LastPage(size);
+        for (long i = first; i <= LastPage(end); i = i + 1) {
+            byte[] page = null;
+            int previous = 0;
+            if (i <= oldLast) { page = this.LoadPage(i, out previous); }
+            else { page = new byte[4100]; }
+            long start = i * Payload;
+            long from = start;
+            if (from < offset) { from = offset; }
+            long to = start + Payload;
+            if (to > end) { to = end; }
+            if (to > from) {
+                NativeMemory.Copy((nint)page + (nint)(4 + from - start), raw + (nint)(from - offset), (int)(to - from));
+            }
+            this.SavePage(i, page, i == last ? (int)(size - start) : Payload + 1);
+        }
+        this.logicalSize = size;
+        return count;
+    }
+
+    private bool EncryptedTruncate(long size) {
+        if (this.EncryptedSize() < 0 || size < 0) { return false; }
+        if (size == this.logicalSize) { return true; }
+        if (this.walStarts != null) {
+            if (size != 0 || !this.PhysicalTruncate(WalOverhead + 1L)) { return false; }
+            this.walStarts.Clear();
+            this.logicalSize = 0;
+            return true;
+        }
+        if (size > this.logicalSize) {
+            byte[] zero = new byte[1];
+            return this.EncryptedWriteAt(size - 1, (nint)zero, 1) == 1;
+        }
+        long last = LastPage(size);
+        int previous = 0;
+        byte[] page = this.LoadPage(last, out previous);
+        int used = (int)(size - last * Payload);
+        NativeMemory.Fill((nint)page + (nint)(4 + used), 0, Payload - used);
+        this.SavePage(last, page, used);
+        if (!this.PhysicalTruncate((last + 1) * Stride)) { return false; }
+        this.logicalSize = size;
+        return true;
+    }
+}

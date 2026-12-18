@@ -1,0 +1,174 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+using Zan.Modeling;
+
+namespace Tests.ModelingShapes;
+
+class Program {
+    static void Require(bool valid, string message) {
+        if (!valid) { throw new Exception(message); }
+    }
+
+    static Vector3 ReadVector(float[] vertices, int offset) {
+        return new Vector3(vertices[offset], vertices[offset + 1], vertices[offset + 2]);
+    }
+
+    static void CountEdge(Dictionary<int, int> edges, int a, int b, int count) {
+        bool forward = a < b;
+        int key = forward ? a * count + b : b * count + a;
+        int tally = 0;
+        edges.TryGetValue(key, out tally);
+        edges[key] = tally + (forward ? 1 : 65536);
+    }
+
+    static double CheckMesh(Mesh3D mesh, int vertexCount, int triangleCount, int boundaryEdges) {
+        Require(mesh.StrideFloats() == 8 && mesh.VertexCount() == vertexCount, "vertex layout and count");
+        float[] vertices = mesh.VertexArray();
+        ushort[] indices = mesh.IndexArray();
+        Require(vertices.Length == vertexCount * 8 && indices.Length == triangleCount * 3, "buffer lengths");
+        List<Vector3> positions = new List<Vector3>();
+        int[] welded = new int[vertexCount];
+        for (int i = 0; i < vertexCount; i = i + 1) {
+            int offset = i * 8;
+            for (int j = 0; j < 8; j = j + 1) { Require(float.IsFinite(vertices[offset + j]), "finite vertex"); }
+            Vector3 normal = ReadVector(vertices, offset + 3);
+            Require(Math.Abs(normal.LengthSquared() - 1.0f) < 0.00001, "unit normal");
+            Require(vertices[offset + 6] >= 0 && vertices[offset + 6] <= 1
+                    && vertices[offset + 7] >= 0 && vertices[offset + 7] <= 1, "UV domain");
+            Vector3 point = ReadVector(vertices, offset);
+            int match = -1;
+            for (int j = 0; j < positions.Count; j = j + 1) {
+                if (positions[j].Equals(point)) { match = j; break; }
+            }
+            if (match < 0) { match = positions.Count; positions.Add(point); }
+            welded[i] = match;
+        }
+
+        double volume = 0.0;
+        Dictionary<int, int> edges = new Dictionary<int, int>();
+        for (int i = 0; i < indices.Length; i = i + 3) {
+            int a = (int)indices[i];
+            int b = (int)indices[i + 1];
+            int c = (int)indices[i + 2];
+            Require(a < vertexCount && b < vertexCount && c < vertexCount, "index range");
+            Vector3 p = ReadVector(vertices, a * 8);
+            Vector3 q = ReadVector(vertices, b * 8);
+            Vector3 r = ReadVector(vertices, c * 8);
+            Vector3 cross = Vector3.Cross(Vector3.Subtract(q, p), Vector3.Subtract(r, p));
+            Require(Vector3.Dot(cross, ReadVector(vertices, a * 8 + 3)) > 0.0f
+                    && Vector3.Dot(cross, ReadVector(vertices, b * 8 + 3)) > 0.0f
+                    && Vector3.Dot(cross, ReadVector(vertices, c * 8 + 3)) > 0.0f, "nonzero outward triangle");
+            volume = volume + (double)Vector3.Dot(p, Vector3.Cross(q, r)) / 6.0;
+            CountEdge(edges, welded[a], welded[b], positions.Count);
+            CountEdge(edges, welded[b], welded[c], positions.Count);
+            CountEdge(edges, welded[c], welded[a], positions.Count);
+        }
+        int boundary = 0;
+        foreach (int count in edges.Values) {
+            if (count == 1 || count == 65536) { boundary = boundary + 1; }
+            else { Require(count == 65537, "paired opposite edge directions"); }
+        }
+        Require(boundary == boundaryEdges, "open edge count after welding equal positions");
+        return volume;
+    }
+
+    static void Reject(Action call, string messagePart) {
+        try {
+            call();
+        } catch (ArgumentException error) {
+            Require(error.Message.Contains(messagePart), error.Message);
+            return;
+        }
+        throw new Exception("Expected ArgumentException containing " + messagePart);
+    }
+
+    static void Main() {
+        Mesh3D box = Shapes.BeveledBox(4, 6, 8, 1);
+        double boxVolume = CheckMesh(box, 96, 44, 0);
+        Require(boxVolume > 0.0 && boxVolume < 192.0, "bevel removes volume from a solid box");
+        Vector3 min = Vector3.Zero;
+        Vector3 max = Vector3.Zero;
+        float[] boxVertices = box.VertexArray();
+        for (int i = 0; i < boxVertices.Length; i = i + 8) {
+            Vector3 point = ReadVector(boxVertices, i);
+            Require(Math.Abs(point.X) + Math.Abs(point.Y) + Math.Abs(point.Z) <= 7.0, "corner chamfer");
+            min = Vector3.Min(min, point);
+            max = Vector3.Max(max, point);
+        }
+        Require(min.Equals(new Vector3(-2, -3, -4)) && max.Equals(new Vector3(2, 3, 4)), "box full extents");
+        Require(Math.Abs(CheckMesh(Shapes.BeveledBox(4, 6, 8, 0), 24, 12, 0) - 192.0) < 0.0001, "zero bevel box");
+        Console.WriteLine("PASS beveled box");
+
+        Vector2[] outline = new Vector2[] {
+            new Vector2(0, 0), new Vector2(3, 0), new Vector2(3, 1),
+            new Vector2(1, 1), new Vector2(1, 3), new Vector2(0, 3)
+        };
+        Vector2[] reversed = new Vector2[outline.Length];
+        for (int i = 0; i < outline.Length; i = i + 1) { reversed[i] = outline[outline.Length - 1 - i]; }
+        Require(Math.Abs(CheckMesh(Shapes.Extrude(outline, 2), 36, 20, 0) - 10.0) < 0.0001, "concave extrusion volume");
+        Require(Math.Abs(CheckMesh(Shapes.Extrude(reversed, 2), 36, 20, 0) - 10.0) < 0.0001, "reverse outline volume");
+        Console.WriteLine("PASS concave extrusion in both windings");
+
+        Vector2[] profile = new Vector2[] { new Vector2(1, -1), new Vector2(2, 2) };
+        double diskArea = 4.0 * Math.Sin(Math.PI / 4.0);
+        Require(Math.Abs(CheckMesh(Shapes.Revolve(profile, 8), 36, 32, 0) - 7.0 * diskArea) < 0.0001, "frustum volume and caps");
+        CheckMesh(Shapes.Revolve(profile, 3, false), 8, 6, 6);
+        Vector2[] pointed = new Vector2[] { new Vector2(0, -1), new Vector2(1, 0), new Vector2(0, 1) };
+        Require(Math.Abs(CheckMesh(Shapes.Revolve(pointed, 8), 20, 16, 0) - diskArea * 2.0 / 3.0) < 0.0001, "two axis poles");
+        Console.WriteLine("PASS revolution with caps, open ends, and poles");
+
+        Vector3[] path = new Vector3[] { Vector3.Zero, new Vector3(3, 0, 0), new Vector3(3, 4, 0), new Vector3(3, 4, 5) };
+        Require(Math.Abs(CheckMesh(Shapes.SweepTube(path, 0.5f, 8), 72, 64, 0) - diskArea * 3.0) < 0.0001, "3D sweep volume and miters");
+        CheckMesh(Shapes.SweepTube(path, 0.5f, 5, false), 36, 30, 10);
+        Vector3[] upright = new Vector3[] { Vector3.Zero, Vector3.UnitY, new Vector3(0, 2, 0) };
+        Require(Math.Abs(CheckMesh(Shapes.SweepTube(upright, 1.0f, 8), 54, 48, 0) - diskArea * 2.0) < 0.0001, "straight vertical sweep");
+        Vector3[] oblique = new Vector3[] { Vector3.Zero, new Vector3(3, 1, 0), new Vector3(4, 4, 2), new Vector3(2, 6, 5) };
+        double obliqueLength = Math.Sqrt(10.0) + Math.Sqrt(14.0) + Math.Sqrt(17.0);
+        Require(Math.Abs(CheckMesh(Shapes.SweepTube(oblique, 0.5f, 8), 72, 64, 0)
+                         - diskArea * obliqueLength / 4.0) < 0.0001, "oblique 3D sweep volume and miters");
+        Console.WriteLine("PASS open and capped polyline tube with watertight miters");
+
+        Vector2[] cone = new Vector2[] { new Vector2(1, 0), new Vector2(0, 2) };
+        Mesh3D limit = Shapes.Revolve(cone, 32766);
+        Require(limit.VertexCount() == 65535 && limit.IndexCount() == 196596, "16-bit vertex budget boundary");
+        ushort[] indices = limit.IndexArray();
+        int maxIndex = 0;
+        for (int i = 0; i < indices.Length; i = i + 1) {
+            int index = (int)indices[i];
+            Require(index < limit.VertexCount(), "budget boundary index range");
+            if (index > maxIndex) { maxIndex = index; }
+        }
+        Require(maxIndex == 65534, "highest vertex survives ushort conversion");
+        Reject(() => { Shapes.Revolve(cone, 32767); }, "65535-vertex");
+        Reject(() => { Shapes.SweepTube(path, 0.5f, int.MaxValue); }, "65535-vertex");
+        Console.WriteLine("PASS 16-bit vertex budget");
+
+        Reject(() => { Shapes.Extrude(null, 2); }, "Outline is required");
+        Reject(() => { Shapes.Revolve(null, 8); }, "Profile is required");
+        Reject(() => { Shapes.SweepTube(null, 1, 8); }, "Path is required");
+        Reject(() => { Shapes.BeveledBox(4, 6, 8, -1); }, "Box dimensions");
+        Reject(() => { Shapes.BeveledBox(4, 6, 8, 2); }, "Box dimensions");
+        Reject(() => { Shapes.BeveledBox(4, 6, 8, 0.00000001f); }, "float precision");
+        Reject(() => { Shapes.Extrude(outline, 0); }, "height");
+        Reject(() => { Shapes.Extrude(new Vector2[1025], 2); }, "outline points");
+        Reject(() => { Shapes.Extrude(new Vector2[] { new Vector2(0, 0), new Vector2(2, 2), new Vector2(0, 2), new Vector2(2, 0) }, 2); }, "simple polygon");
+        Reject(() => { Shapes.Extrude(new Vector2[] { new Vector2(0, 0), new Vector2(1, 0), new Vector2(2, 0) }, 2); }, "noncollinear");
+        Reject(() => { Shapes.Revolve(profile, 2); }, "three radial segments");
+        Reject(() => { Shapes.Revolve(new Vector2[] { new Vector2(0, 0), new Vector2(0, 2) }, 8); }, "positive radius");
+        Reject(() => { Shapes.Revolve(new Vector2[] { new Vector2(1, 0), new Vector2(1, 0) }, 8); }, "increasing heights");
+        Reject(() => { Shapes.SweepTube(path, 0, 8); }, "positive finite radius");
+        Reject(() => { Shapes.SweepTube(new Vector3[] { Vector3.Zero, Vector3.Zero, Vector3.UnitX }, 1, 8); }, "distinct");
+        Reject(() => { Shapes.SweepTube(new Vector3[] { Vector3.Zero, Vector3.UnitX, Vector3.Zero }, 1, 8); }, "open");
+        Reject(() => { Shapes.SweepTube(new Vector3[] { Vector3.Zero, new Vector3(3, 0, 0), Vector3.UnitX }, 1, 8); }, "miter limit");
+        Reject(() => { Shapes.SweepTube(path, 4, 8); }, "overlap");
+        float huge = 3.0e38f;
+        float infinity = huge * 2.0f;
+        Reject(() => { Shapes.BeveledBox(infinity, 6, 8, 1); }, "finite");
+        Reject(() => { Shapes.Extrude(outline, infinity); }, "finite");
+        Reject(() => { Shapes.Revolve(new Vector2[] { new Vector2(1, 0), new Vector2(infinity, 1) }, 8); }, "finite");
+        Reject(() => { Shapes.SweepTube(new Vector3[] { Vector3.Zero, new Vector3(infinity, 0, 0) }, 1, 8); }, "finite");
+        Console.WriteLine("PASS invalid shape arguments");
+    }
+}

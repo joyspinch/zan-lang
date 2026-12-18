@@ -1,0 +1,1568 @@
+using System;
+using System.Collections.Generic;
+using Zan.Json;
+
+namespace Zan.Office.Collab;
+
+// 客户端内部收件桥（避免 lambda 捕获 this 造成 ARC 环）。
+public class CollabClientSink : CollabSink {
+    weak CollabClientSession owner;
+
+    public CollabClientSink(CollabClientSession owner) {
+        this.owner = owner;
+    }
+
+    public override void OnEnvelope(CollabEnvelope env) {
+        CollabClientSession s = this.owner;
+        if (s != null) { s.OnEnvelopeReceived(env); }
+    }
+
+    public override long PollSync(long nowMs) {
+        CollabClientSession s = this.owner;
+        return s != null ? s.PollSync(nowMs) : 0L;
+    }
+
+    public override void OnConnectionChanged(bool connected) {
+        CollabClientSession s = this.owner;
+        if (s == null) { return; }
+        if (connected) { s.OnTransportReconnected(); }
+        else { s.OnTransportDisconnected(); }
+    }
+}
+
+// 通用客户端协同同步会话：
+//   - 本地乐观执行（带本地权限预检）
+//   - 断网自动留存 pendingQueue，重连后自动幂等重放
+//   - 个人独立撤销/重做栈（只回滚本人操作，绝不吞掉他人同步修改）
+//   - 远端 OpBroadcast 自动对本地在途队列与个人撤销栈执行 OT 坐标变换
+//   - 服务端 OP_REJECT 时自动按真实逆操作回滚并记录 lastError
+public class CollabClientSession {
+    public string roomId;
+    public string docId;
+    public string clientId;
+    public CollabUserCtx userCtx;
+    public CollabIdGen idGen;
+    public ICollabDocDriver driver;
+    public ICollabTransport transport;
+    public CollabClientSink sink;
+
+    public bool joined;
+    bool hasJoinedOnce;
+    public bool needsRejoin;
+    public bool rejoinPending;
+    public int syncTimeoutMs = 5000;
+    public int syncRetryLimit = 2;
+    private CollabEnvelope pendingSync;
+    private long nextSyncId;
+    private long syncDeadlineMs;
+    private long syncWaitMs;
+    private int syncRetries;
+    public long confirmedRev;
+    // 只记录最高已见版本，不缓存乱序消息。以服务端日志或快照补齐缺口。
+    long observedRev;
+    public List<CollabOp> pendingQueue;
+    // 仅限制新增操作。重连、变换或恢复日志可以暂时超过预算，禁止截断已有编辑。
+    public int maxPendingOps = 10000;
+    public long maxPendingBytes = 33554432L;
+    public int maxInFlightOps = 32;
+    private long pendingBytes;
+    private int sentPrefix;
+    private bool pumping;
+    private bool reviewRequired;
+    private long sendDeadlineMs;
+    private long sendDelayMs;
+    private CollabOutbox outbox;
+    private int savedCount;
+    private bool restoring;
+    public bool outboxFailed;
+    // 两个历史栈共用预算。待发日志必须独立保留，裁剪不能影响同步和拒绝回滚。
+    private int historyLimit = 1000;
+    private long historyByteLimit = 33554432L;
+    private long historyBytes;
+    public int maxHistoryOps { get { return this.historyLimit; } set { this.historyLimit = value; this.TrimHistory(); } }
+    public long maxHistoryBytes { get { return this.historyByteLimit; } set { this.historyByteLimit = value; this.TrimHistory(); } }
+    public List<CollabOp> localUndoStack;
+    public List<CollabOp> localRedoStack;
+    public List<CollabPresence> remotePeers;
+    public List<CollabVersionMeta> knownVersions;
+    public string lastError;
+    public int rejectCount;
+    public int remoteChangeSeq;
+    // 仅包含单格或批量值写入的增量可保留坐标。快照、回滚及其他操作需重新核对编辑上下文。
+    public int remoteLayoutSeq;
+    public bool seedSnapshotOnJoin;
+    public string authToken;
+
+    public CollabClientSession(string roomId, string docId, string clientId,
+        CollabUserCtx userCtx, ICollabDocDriver driver, ICollabTransport transport) {
+        this.roomId = roomId == null ? "" : roomId;
+        this.docId = docId == null ? "" : docId;
+        this.clientId = clientId == null ? "cli_1" : clientId;
+        this.userCtx = userCtx;
+        this.idGen = new CollabIdGen(this.clientId);
+        this.driver = driver;
+        this.transport = transport;
+        this.sink = new CollabClientSink(this);
+        if (this.transport != null) {
+            this.transport.SetSink(this.sink);
+        }
+        this.joined = false;
+        this.needsRejoin = false;
+        this.rejoinPending = false;
+        this.confirmedRev = 0L;
+        this.pendingQueue = new List<CollabOp>();
+        this.localUndoStack = new List<CollabOp>();
+        this.localRedoStack = new List<CollabOp>();
+        this.remotePeers = new List<CollabPresence>();
+        this.knownVersions = new List<CollabVersionMeta>();
+        this.lastError = "";
+        this.rejectCount = 0;
+        this.remoteChangeSeq = 0;
+        this.remoteLayoutSeq = 0;
+        this.seedSnapshotOnJoin = false;
+        this.authToken = (userCtx != null && userCtx.authToken != null) ? userCtx.authToken : "";
+    }
+
+    // 只在全新会话启用。磁盘仅有操作，没有可信工作簿，第一次入房必须从快照恢复。
+    public bool AttachOutbox(CollabOutbox store) {
+        if (store == null || this.outbox != null || this.hasJoinedOnce || this.rejoinPending
+            || this.pendingQueue.Count != 0 || this.driver == null || this.userCtx == null
+            || this.clientId == "" || this.userCtx.userId == "" || this.roomId == "" || this.docId == "") {
+            this.lastError = "请在首次入房前为独立的用户和文档绑定待发日志";
+            return false;
+        }
+        List<CollabOp> loaded = new List<CollabOp>();
+        if (!store.Open(this.roomId, this.docId, this.clientId, this.userCtx.userId, this.driver.DocKind(), loaded)) {
+            this.lastError = store.lastError;
+            return false;
+        }
+        this.outbox = store;
+        this.pendingQueue = loaded;
+        this.RecountPending();
+        this.savedCount = loaded.Count;
+        this.restoring = loaded.Count > 0;
+        if (this.restoring) { this.idGen.seq = loaded[loaded.Count - 1].seq + 1L; }
+        return true;
+    }
+
+    public bool RequiresReview() { return this.reviewRequired; }
+    public long PendingBytes() { return this.pendingBytes; }
+    public int InFlightCount() { return this.sentPrefix; }
+    public bool SendBlocked() { return this.sendDeadlineMs > 0L; }
+
+    private static long OpBytes(CollabOp op, bool includeInverse) {
+        long size = (long)op.opId.Length + op.clientId.Length + op.userId.Length + op.opType.Length
+            + op.targetScope.Length + op.targetId.Length + op.fieldOrProp.Length + op.payloadJson.Length;
+        if (includeInverse) { size = size + op.invertJson.Length; }
+        return size;
+    }
+
+    public long HistoryBytes() { return this.historyBytes; }
+
+    public void ClearHistory() {
+        this.localUndoStack.Clear();
+        this.localRedoStack.Clear();
+        this.historyBytes = 0L;
+    }
+
+    // 栈底批量淘汰，保留从当前文档连续可重放的操作。一个批量写入始终是一条历史。
+    private void TrimHistory() {
+        int total = this.localUndoStack.Count + this.localRedoStack.Count;
+        int redo = 0;
+        int undo = 0;
+        while ((this.historyLimit > 0 && total > this.historyLimit)
+            || (this.historyByteLimit > 0L && this.historyBytes > this.historyByteLimit)) {
+            if (redo < this.localRedoStack.Count) {
+                this.historyBytes = this.historyBytes - CollabClientSession.OpBytes(this.localRedoStack[redo], true);
+                redo = redo + 1;
+            } else if (undo < this.localUndoStack.Count) {
+                this.historyBytes = this.historyBytes - CollabClientSession.OpBytes(this.localUndoStack[undo], true);
+                undo = undo + 1;
+            } else { break; }
+            total = total - 1;
+        }
+        if (redo > 0) { this.localRedoStack.RemoveRange(0, redo); }
+        if (undo > 0) { this.localUndoStack.RemoveRange(0, undo); }
+    }
+
+    private void PushHistory(List<CollabOp> stack, CollabOp entry) {
+        stack.Add(entry);
+        this.historyBytes = this.historyBytes + CollabClientSession.OpBytes(entry, true);
+        this.TrimHistory();
+    }
+
+    private void RemoveHistory(List<CollabOp> stack, int index) {
+        CollabOp entry = stack[index];
+        if (entry != null) { this.historyBytes = this.historyBytes - CollabClientSession.OpBytes(entry, true); }
+        stack.RemoveAt(index);
+    }
+
+    private void UpdateInverse(CollabOp entry, string inverse) {
+        this.historyBytes = this.historyBytes - entry.invertJson.Length + inverse.Length;
+        entry.invertJson = inverse;
+    }
+
+    private void RecountPending() {
+        this.pendingBytes = 0L;
+        foreach (CollabOp op in this.pendingQueue) {
+            this.pendingBytes = this.pendingBytes + CollabClientSession.OpBytes(op, true);
+        }
+    }
+
+    private bool FitsPending(long size) {
+        if (this.pendingBytes + size <= this.maxPendingBytes) { return true; }
+        this.lastError = "待发操作已达字节上限，请等待同步或缩小编辑范围";
+        return false;
+    }
+
+    private bool CanQueue() {
+        if (this.reviewRequired) { return false; }
+        if (this.outboxFailed) { this.lastError = "待发日志异常，请重新打开核对"; return false; }
+        if (this.pendingQueue.Count >= this.maxPendingOps) {
+            this.lastError = "待发操作已达条数上限，请等待同步";
+            return false;
+        }
+        if (this.outbox == null) { return true; }
+        if (!this.hasJoinedOnce) { this.lastError = "请等待首次入房完成后再编辑"; return false; }
+        return true;
+    }
+
+    // 先执行驱动校验和本地操作，落盘成功后才更新历史和上行。追加失败时回滚本次本地变更。
+    private bool QueueLocal(CollabOp op, CollabOp undoOriginal, string rollbackSnapshot) {
+        long size = CollabClientSession.OpBytes(op, true);
+        bool fits = this.FitsPending(size);
+        if (!fits || (this.outbox != null && !this.outbox.Append(op))) {
+            if (fits && this.outbox != null) {
+                this.lastError = this.outbox.lastError;
+                if (this.outbox.faulted) { this.outboxFailed = true; }
+            }
+            bool reverted = false;
+            if (rollbackSnapshot != "") {
+                reverted = this.driver.ImportSnapshot(rollbackSnapshot);
+                this.remoteChangeSeq = this.remoteChangeSeq + 1;
+                this.remoteLayoutSeq = this.remoteLayoutSeq + 1;
+            } else {
+                reverted = undoOriginal == null ? this.driver.ApplyInvert(op) : this.driver.ApplyOp(undoOriginal).ok;
+            }
+            if (!reverted) {
+                this.outboxFailed = true;
+                this.SyncFailed("待发操作入队和本地回滚失败，请重新打开文档");
+            }
+            return false;
+        }
+        if (this.outbox != null) { this.savedCount = this.savedCount + 1; }
+        this.pendingBytes = this.pendingBytes + size;
+        this.pendingQueue.Add(op.Clone());
+        return true;
+    }
+
+    private bool SavePending() {
+        if (this.outbox == null || (this.savedCount == 0 && this.pendingQueue.Count == 0)) { return true; }
+        if (this.outboxFailed) { return false; }
+        if (!this.outbox.Replace(this.pendingQueue)) {
+            this.outboxFailed = true;
+            this.SyncFailed(this.outbox.lastError);
+            return false;
+        }
+        this.savedCount = this.pendingQueue.Count;
+        return true;
+    }
+
+    public bool RequestVersionList() {
+        if (this.transport == null || !this.transport.IsConnected()) { return false; }
+        CollabEnvelope req = new CollabEnvelope();
+        req.kind = CollabMsgKind.VersionListReq;
+        req.roomId = this.roomId;
+        req.docId = this.docId;
+        req.senderClientId = this.clientId;
+        req.senderUserId = this.userCtx != null ? this.userCtx.userId : "";
+        req.rev = this.confirmedRev;
+        return this.transport.SendEnvelope(req);
+    }
+
+    public bool RequestCreateVersion(string label) {
+        if (this.transport == null || !this.transport.IsConnected()) { return false; }
+        CollabEnvelope req = new CollabEnvelope();
+        req.kind = CollabMsgKind.VersionCreateReq;
+        req.roomId = this.roomId;
+        req.docId = this.docId;
+        req.senderClientId = this.clientId;
+        req.senderUserId = this.userCtx != null ? this.userCtx.userId : "";
+        req.rev = this.confirmedRev;
+        req.reason = label == null ? "" : label;
+        return this.transport.SendEnvelope(req);
+    }
+
+    public bool RequestRestoreVersion(string versionId) {
+        if (this.transport == null || !this.transport.IsConnected() || versionId == null || versionId == "") { return false; }
+        CollabEnvelope req = new CollabEnvelope();
+        req.kind = CollabMsgKind.VersionRestoreReq;
+        req.roomId = this.roomId;
+        req.docId = this.docId;
+        req.senderClientId = this.clientId;
+        req.senderUserId = this.userCtx != null ? this.userCtx.userId : "";
+        req.rev = this.confirmedRev;
+        req.ackOpId = versionId;
+        return this.transport.SendEnvelope(req);
+    }
+
+    public void Join() {
+        this.JoinWithSeed(this.seedSnapshotOnJoin);
+    }
+
+    public void JoinWithSeed(bool includeSnapshotSeed) {
+        if (this.reviewRequired) { return; }
+        if (!this.SendJoinEnvelope(includeSnapshotSeed)) { this.SyncFailed("协作入房请求发送失败，请重新加入"); }
+    }
+
+    bool SendJoinEnvelope(bool includeSnapshotSeed) {
+        if (this.transport == null || this.userCtx == null) { return false; }
+        CollabUserCtx sendCtx = this.userCtx.Clone();
+        if (this.authToken != "") {
+            sendCtx.authToken = this.authToken;
+        }
+        CollabEnvelope req = new CollabEnvelope();
+        req.kind = CollabMsgKind.JoinReq;
+        req.roomId = this.roomId;
+        req.docId = this.docId;
+        req.senderClientId = this.clientId;
+        req.senderUserId = sendCtx.userId;
+        req.rev = this.confirmedRev;
+        req.permJson = sendCtx.EncodeJson();
+        if (this.driver != null) {
+            CollabPresence pr = new CollabPresence();
+            pr.clientId = this.clientId;
+            pr.userId = sendCtx.userId;
+            pr.userName = sendCtx.userName;
+            pr.docKind = this.driver.DocKind();
+            req.presence = pr;
+            if (includeSnapshotSeed && !this.restoring) {
+                req.snapshotData = this.driver.ExportSnapshot();
+            }
+        }
+        return this.BeginSync(req);
+    }
+
+    // 提交本地原子编辑：本地预检 -> 乐观应用 -> 入个人撤销栈 & 待确认队列 -> 上行发包。
+    public bool SubmitLocalOp(CollabOp op) {
+        if (op == null || this.driver == null || !this.CanQueue()) { return false; }
+        if (op.opId == "") { op.opId = this.idGen.NextId("op"); }
+        op.clientId = this.clientId;
+        if (this.userCtx != null) { op.userId = this.userCtx.userId; }
+        if (op.seq <= 0L) { op.seq = this.idGen.NextClock(); }
+        op.baseRev = this.confirmedRev;
+        op.docKind = this.driver.DocKind();
+
+        CollabTargetMeta meta = this.driver.ExtractTargetMeta(op);
+        if (meta != null && meta.resolvedScope != null && meta.resolvedScope != "") {
+            op.targetScope = meta.resolvedScope;
+        }
+        CollabPermResult pr = CollabPermissionEngine.CanApplyOp(this.userCtx, op, meta);
+        if (!pr.allowed) {
+            this.lastError = pr.reason;
+            return false;
+        }
+
+        if (!this.FitsPending(CollabClientSession.OpBytes(op, false))) { return false; }
+        // 删行、删列和删字段没有无损逆操作。只为这些操作暂存回滚所需的内存快照。
+        string rollbackSnapshot = "";
+        if (this.outbox != null && (op.opType == "xlsx.delete_rows" || op.opType == "xlsx.delete_cols"
+            || op.opType == "bitable.delete_field")) {
+            rollbackSnapshot = this.driver.ExportSnapshot();
+            if (rollbackSnapshot == null || rollbackSnapshot == "") {
+                this.lastError = "无法生成本地回滚快照";
+                return false;
+            }
+        }
+        CollabApplyResult ar = this.driver.ApplyOp(op);
+        if (!ar.ok) {
+            this.lastError = ar.error;
+            return false;
+        }
+        op.invertJson = ar.actualInvertJson;
+        if (!this.QueueLocal(op, null, rollbackSnapshot)) { return false; }
+        foreach (CollabOp discarded in this.localRedoStack) {
+            this.historyBytes = this.historyBytes - CollabClientSession.OpBytes(discarded, true);
+        }
+        this.localRedoStack.Clear();
+        this.PushHistory(this.localUndoStack, op.Clone());
+
+        this.PumpPending(Environment.TickCount64);
+        return true;
+    }
+
+    void NormalizePendingQueueSeqs() {
+        long prevSeq = 0L;
+        for (int i = 0; i < this.pendingQueue.Count; i = i + 1) {
+            CollabOp op = this.pendingQueue[i];
+            if (op == null) { continue; }
+            if (op.seq <= prevSeq) {
+                op.seq = this.idGen.NextClock();
+                while (op.seq <= prevSeq) {
+                    op.seq = this.idGen.NextClock();
+                }
+            }
+            prevSeq = op.seq;
+        }
+    }
+
+    private void ResetWindow() {
+        this.sentPrefix = 0;
+        this.sendDeadlineMs = 0L;
+        this.sendDelayMs = 0L;
+    }
+
+    // 队首连续的一段已交付传输层。先占位再发送，内存总线可在返回前同步确认并移除队首。
+    private void PumpPending(long nowMs) {
+        if (this.pumping || this.sendDeadlineMs > 0L) { return; }
+        this.pumping = true;
+        int window = this.maxInFlightOps > 0 ? this.maxInFlightOps : 1;
+        while (this.joined && !this.rejoinPending && !this.needsRejoin && !this.outboxFailed
+            && this.sentPrefix < window && this.sentPrefix < this.pendingQueue.Count
+            && this.transport != null && this.transport.IsConnected()) {
+            CollabOp op = this.pendingQueue[this.sentPrefix];
+            // 后续编辑可能依赖新坐标。结构操作独占窗口，确认前不能让后续编辑到达服务端。
+            if (this.sentPrefix > 0 && (CollabPermissionEngine.IsStructuralOpType(op.opType)
+                || CollabPermissionEngine.IsStructuralOpType(this.pendingQueue[0].opType))) { break; }
+            this.sentPrefix = this.sentPrefix + 1;
+            if (!this.SendOpEnvelope(op)) {
+                if (this.sentPrefix > 0) { this.sentPrefix = this.sentPrefix - 1; }
+                if (!this.needsRejoin && !this.rejoinPending) {
+                    this.sendDelayMs = this.sendDelayMs == 0L ? 25L : this.sendDelayMs * 2L;
+                    if (this.sendDelayMs > 1000L) { this.sendDelayMs = 1000L; }
+                    this.sendDeadlineMs = nowMs + this.sendDelayMs;
+                    this.transport.SchedulePoll(this.sendDeadlineMs);
+                }
+                break;
+            }
+            this.sendDelayMs = 0L;
+        }
+        this.pumping = false;
+    }
+
+    private bool SendOpEnvelope(CollabOp op) {
+        CollabEnvelope env = new CollabEnvelope();
+        env.kind = CollabMsgKind.OpSubmit;
+        env.roomId = this.roomId;
+        env.docId = this.docId;
+        env.senderClientId = this.clientId;
+        env.senderUserId = this.userCtx != null ? this.userCtx.userId : "";
+        env.rev = this.confirmedRev;
+        CollabOp outgoing = op.Clone();
+        // 等待窗口期间，本端前序确认和已变换的远端广播都已包含在当前坐标中。
+        outgoing.baseRev = this.confirmedRev;
+        // 服务端从权威工作簿生成逆值，无须上送大批旧内容。
+        if (outgoing.opType == "xlsx.set_cells") { outgoing.invertJson = "{}"; }
+        env.ops.Add(outgoing);
+        return this.transport.SendEnvelope(env);
+    }
+
+    // 个人局部撤销：只回滚当前用户自己的最后一条本地操作，并作为逆向 Op 同步给房间。
+    public bool LocalUndo() {
+        if (this.driver == null || !this.CanQueue()) { return false; }
+        while (this.localUndoStack.Count > 0) {
+            int topIdx = this.localUndoStack.Count - 1;
+            CollabOp topOp = this.localUndoStack[topIdx];
+            if (topOp == null || CollabOp.IsNoopType(topOp.opType)) {
+                this.RemoveHistory(this.localUndoStack, topIdx);
+                continue;
+            }
+            break;
+        }
+        if (this.localUndoStack.Count == 0) { return false; }
+        int last = this.localUndoStack.Count - 1;
+        CollabOp orig = this.localUndoStack[last];
+
+        // 先构造远端逆操作；若该操作无法构造同步逆操作则拒绝本地单方面回滚，防止端云永久分裂。
+        CollabOp undoSync = this.BuildInverseSyncOp(orig);
+        if (undoSync == null) {
+            this.lastError = "当前操作暂不支持协同撤销：" + orig.opType;
+            return false;
+        }
+        CollabTargetMeta meta = this.driver.ExtractTargetMeta(undoSync);
+        if (meta != null && meta.resolvedScope != null && meta.resolvedScope != "") {
+            undoSync.targetScope = meta.resolvedScope;
+        }
+        CollabPermResult pr = CollabPermissionEngine.CanApplyOp(this.userCtx, undoSync, meta);
+        if (!pr.allowed) {
+            this.lastError = pr.reason;
+            return false;
+        }
+
+        if (!this.FitsPending(CollabClientSession.OpBytes(undoSync, true))) { return false; }
+        if (!this.driver.ApplyInvert(orig)) {
+            this.lastError = "本地撤销应用失败";
+            return false;
+        }
+        if (!this.QueueLocal(undoSync, orig, "")) { return false; }
+        this.RemoveHistory(this.localUndoStack, last);
+        CollabOp redoEntry = orig.Clone();
+        redoEntry.opId = undoSync.opId;
+        this.PushHistory(this.localRedoStack, redoEntry);
+
+        this.PumpPending(Environment.TickCount64);
+        return true;
+    }
+
+    // 个人局部重做。
+    public bool LocalRedo() {
+        if (this.localRedoStack.Count == 0 || this.driver == null || !this.CanQueue()) { return false; }
+        int last = this.localRedoStack.Count - 1;
+        CollabOp orig = this.localRedoStack[last];
+        if (orig == null || CollabOp.IsNoopType(orig.opType)) {
+            this.RemoveHistory(this.localRedoStack, last);
+            return false;
+        }
+        CollabOp reOp = orig.Clone();
+        reOp.opId = this.idGen.NextId("op");
+        reOp.clientId = this.clientId;
+        if (this.userCtx != null) { reOp.userId = this.userCtx.userId; }
+        reOp.seq = this.idGen.NextClock();
+        reOp.baseRev = this.confirmedRev;
+        reOp.docKind = this.driver.DocKind();
+        CollabTargetMeta meta = this.driver.ExtractTargetMeta(reOp);
+        if (meta != null && meta.resolvedScope != null && meta.resolvedScope != "") {
+            reOp.targetScope = meta.resolvedScope;
+        }
+        CollabPermResult pr = CollabPermissionEngine.CanApplyOp(this.userCtx, reOp, meta);
+        if (!pr.allowed) {
+            this.lastError = pr.reason;
+            return false;
+        }
+        if (!this.FitsPending(CollabClientSession.OpBytes(reOp, false))) { return false; }
+        CollabApplyResult ar = this.driver.ApplyOp(reOp);
+        if (!ar.ok) {
+            this.lastError = ar.error;
+            return false;
+        }
+        reOp.invertJson = ar.actualInvertJson;
+        if (!this.QueueLocal(reOp, null, "")) { return false; }
+        this.RemoveHistory(this.localRedoStack, last);
+        this.PushHistory(this.localUndoStack, reOp.Clone());
+        this.PumpPending(Environment.TickCount64);
+        return true;
+    }
+
+    private static string NormalizeDocxParaScope(string scope) {
+        if (scope == null || scope == "") { return "0"; }
+        int idx = 0;
+        if (CollabDriverUtil.TryParseStrictNonNegInt(scope, out idx)) {
+            return idx.ToString();
+        }
+        return scope;
+    }
+
+    // 针对已落地文档的 localUndoStack 条目执行精确逆向变换：
+    //   - 已应用的 docx.insert_text 在文档中占据区间 [invOff, invOff + invLen)，撤销语义是 delete_text；
+    //   - 已应用的 docx.delete_text 已被删空，在文档中对应插入点 invOff，撤销语义是 insert_text（不可误裁剪已删文本）。
+    private CollabOp TransformAppliedUndoOp(CollabOp entry, CollabOp appliedRemote) {
+        if (entry == null || appliedRemote == null) { return entry; }
+        bool eIsText = entry.opType == "docx.insert_text" || entry.opType == "docx.delete_text";
+        bool rIsText = appliedRemote.opType == "docx.insert_text" || appliedRemote.opType == "docx.delete_text";
+        if (eIsText && rIsText
+            && CollabClientSession.NormalizeDocxParaScope(entry.targetScope)
+               == CollabClientSession.NormalizeDocxParaScope(appliedRemote.targetScope)) {
+            bool rOk = false;
+            bool pOk = false;
+            bool iOk = false;
+            JsonValue rpl = CollabJsonUtil.SafeParseObjectOrEmpty(appliedRemote.payloadJson, out rOk);
+            JsonValue ppl = CollabJsonUtil.SafeParseObjectOrEmpty(entry.payloadJson, out pOk);
+            JsonValue inv = CollabJsonUtil.SafeParseObjectOrEmpty(entry.invertJson, out iOk);
+            if (!rOk || !pOk || !iOk || rpl == null || ppl == null || inv == null) {
+                return this.driver.TransformOp(entry, appliedRemote);
+            }
+            long rOff = (long)rpl.Int("offset", 0);
+            if (rOff < 0L) { rOff = 0L; }
+            CollabOp outOp = entry.Clone();
+
+            if (entry.opType == "docx.insert_text") {
+                long invOff = (long)inv.Int("offset", ppl.Int("offset", 0));
+                long invLen = (long)inv.Int("len", CollabDriverUtil.CpLen(ppl.Str("text", "")));
+                if (invOff < 0L) { invOff = 0L; }
+                if (invLen <= 0L) { return null; }
+                long invEnd = invOff + invLen;
+
+                if (appliedRemote.opType == "docx.insert_text") {
+                    long rLen = (long)CollabDriverUtil.CpLen(rpl.Str("text", ""));
+                    if (rLen <= 0L) { return outOp; }
+                    if (rOff <= invOff) {
+                        long newOff = invOff + rLen;
+                        JsonValue npl = JsonValue.NewObject();
+                        npl.PutInt("offset", newOff);
+                        npl.PutStr("text", ppl.Str("text", ""));
+                        outOp.payloadJson = npl.ToJson();
+                        JsonValue ninv = JsonValue.NewObject();
+                        ninv.PutInt("offset", newOff);
+                        ninv.PutInt("len", invLen);
+                        outOp.invertJson = ninv.ToJson();
+                    } else if (rOff < invEnd) {
+                        // 远端插入切入本条已插文本内部：单条 delete_text 无法无损回滚，安全丢弃该条撤销记录防止误删他人文本。
+                        return null;
+                    }
+                    return outOp;
+                } else {
+                    long rLen = (long)rpl.Int("len", 0);
+                    if (rLen <= 0L) { return outOp; }
+                    long rEnd = rOff + rLen;
+                    long ovStart = invOff > rOff ? invOff : rOff;
+                    long ovEnd = invEnd < rEnd ? invEnd : rEnd;
+                    long ovLen = ovEnd > ovStart ? (ovEnd - ovStart) : 0L;
+                    long newLen = invLen - ovLen;
+                    if (newLen <= 0L) { return null; }
+                    long newOff = invOff >= rEnd ? (invOff - rLen) : (invOff > rOff ? rOff : invOff);
+                    string oldTxt = ppl.Str("text", "");
+                    string newTxt = oldTxt;
+                    if (ovLen > 0L) {
+                        int relStart = (int)(ovStart - invOff);
+                        int relEnd = (int)(ovEnd - invOff);
+                        int totalCp = CollabDriverUtil.CpLen(oldTxt);
+                        if (relStart < 0) { relStart = 0; }
+                        if (relStart > totalCp) { relStart = totalCp; }
+                        if (relEnd < relStart) { relEnd = relStart; }
+                        if (relEnd > totalCp) { relEnd = totalCp; }
+                        int b0 = CollabDriverUtil.CpToByte(oldTxt, relStart);
+                        int b1 = CollabDriverUtil.CpToByte(oldTxt, relEnd);
+                        newTxt = oldTxt.Substring(0, b0) + oldTxt.Substring(b1);
+                    }
+                    JsonValue npl = JsonValue.NewObject();
+                    npl.PutInt("offset", newOff);
+                    npl.PutStr("text", newTxt);
+                    outOp.payloadJson = npl.ToJson();
+                    JsonValue ninv = JsonValue.NewObject();
+                    ninv.PutInt("offset", newOff);
+                    ninv.PutInt("len", newLen);
+                    outOp.invertJson = ninv.ToJson();
+                    return outOp;
+                }
+            } else {
+                // 已应用的 docx.delete_text：在当前文档中仅表现为点位置 invOff，不可因远端 delete_text 裁剪已保存的恢复文本。
+                long invOff = (long)inv.Int("offset", ppl.Int("offset", 0));
+                if (invOff < 0L) { invOff = 0L; }
+                long newOff = invOff;
+                if (appliedRemote.opType == "docx.insert_text") {
+                    long rLen = (long)CollabDriverUtil.CpLen(rpl.Str("text", ""));
+                    if (rLen > 0L && rOff <= invOff) {
+                        newOff = invOff + rLen;
+                    }
+                } else {
+                    long rLen = (long)rpl.Int("len", 0);
+                    if (rLen > 0L) {
+                        long rEnd = rOff + rLen;
+                        if (invOff >= rEnd) { newOff = invOff - rLen; }
+                        else if (invOff > rOff) { newOff = rOff; }
+                    }
+                }
+                if (newOff != invOff) {
+                    JsonValue npl = JsonValue.NewObject();
+                    npl.PutInt("offset", newOff);
+                    npl.PutInt("len", (long)ppl.Int("len", 0));
+                    outOp.payloadJson = npl.ToJson();
+                    outOp.invertJson = CollabDriverUtil.UpdateJsonInt(outOp.invertJson, "offset", newOff);
+                }
+                return outOp;
+            }
+        }
+        return this.driver.TransformOp(entry, appliedRemote);
+    }
+
+    private void TransformUndoRedoStacks(CollabOp appliedRemote) {
+        if (this.driver == null || appliedRemote == null || CollabOp.IsNoopType(appliedRemote.opType)) { return; }
+        // 结构和文本变换可改写目标、正向与逆向载荷，在现有遍历中重算。
+        this.historyBytes = 0L;
+        for (int ui = this.localUndoStack.Count - 1; ui >= 0; ui = ui - 1) {
+            CollabOp tu = this.TransformAppliedUndoOp(this.localUndoStack[ui], appliedRemote);
+            if (tu == null || CollabOp.IsNoopType(tu.opType)) {
+                this.localUndoStack.RemoveAt(ui);
+            } else {
+                this.localUndoStack[ui] = tu;
+                this.historyBytes = this.historyBytes + CollabClientSession.OpBytes(tu, true);
+            }
+        }
+        for (int ri = this.localRedoStack.Count - 1; ri >= 0; ri = ri - 1) {
+            CollabOp tr = this.driver.TransformOp(this.localRedoStack[ri], appliedRemote);
+            if (tr == null || CollabOp.IsNoopType(tr.opType)) {
+                this.localRedoStack.RemoveAt(ri);
+            } else {
+                this.localRedoStack[ri] = tr;
+                this.historyBytes = this.historyBytes + CollabClientSession.OpBytes(tr, true);
+            }
+        }
+        this.TrimHistory();
+    }
+
+    static bool HasValidInvertJson(string s) {
+        if (s == null) { return false; }
+        string t = s.Trim();
+        return t != "" && t != "{}";
+    }
+
+    CollabOp BuildInverseSyncOp(CollabOp orig) {
+        if (orig == null || !CollabClientSession.HasValidInvertJson(orig.invertJson)) { return null; }
+        CollabOp invOp = new CollabOp();
+        invOp.opId = this.idGen.NextId("op");
+        invOp.clientId = this.clientId;
+        invOp.userId = this.userCtx != null ? this.userCtx.userId : "";
+        invOp.seq = this.idGen.NextClock();
+        invOp.baseRev = this.confirmedRev;
+        invOp.docKind = orig.docKind;
+        invOp.targetScope = orig.targetScope;
+        invOp.targetId = orig.targetId;
+        invOp.fieldOrProp = orig.fieldOrProp;
+        invOp.invertJson = "";
+
+        if (orig.opType == "bitable.set_cell") {
+            Zan.Json.JsonValue iv = CollabJsonUtil.SafeParse(orig.invertJson);
+            if (iv != null && iv.IsObject()) {
+                invOp.opType = "bitable.set_cell";
+                Zan.Json.JsonValue pl = Zan.Json.JsonValue.NewObject();
+                if (!iv.Bool("had", false)) { pl.PutBool("clear", true); }
+                else { pl.PutStr("value", iv.Str("value", "")); }
+                invOp.payloadJson = pl.ToJson();
+                // 构造符合 BitableCollabDriver.ApplyInvert 协议的 invertJson（had/value）
+                bool opOk = false;
+                Zan.Json.JsonValue origPl = CollabJsonUtil.SafeParseObjectOrEmpty(orig.payloadJson, out opOk);
+                if (opOk && origPl != null && origPl.IsObject()) {
+                    Zan.Json.JsonValue invInv = Zan.Json.JsonValue.NewObject();
+                    if (origPl.Bool("clear", false)) {
+                        invInv.PutBool("had", false);
+                    } else {
+                        invInv.PutBool("had", true);
+                        invInv.PutStr("value", origPl.Str("value", ""));
+                    }
+                    invOp.invertJson = invInv.ToJson();
+                }
+                return invOp;
+            }
+        } else if (orig.opType == "bitable.rename_field") {
+            invOp.opType = "bitable.rename_field";
+            invOp.payloadJson = orig.invertJson;
+            invOp.invertJson = orig.payloadJson;
+            return invOp;
+        } else if (orig.opType == "bitable.resize_field") {
+            invOp.opType = "bitable.resize_field";
+            invOp.payloadJson = orig.invertJson;
+            invOp.invertJson = orig.payloadJson;
+            return invOp;
+        } else if (orig.opType == "bitable.set_formula") {
+            invOp.opType = "bitable.set_formula";
+            invOp.payloadJson = orig.invertJson;
+            invOp.invertJson = orig.payloadJson;
+            return invOp;
+        } else if (orig.opType == "xlsx.insert_rows") {
+            invOp.opType = "xlsx.delete_rows";
+            invOp.payloadJson = orig.invertJson;
+            invOp.invertJson = orig.payloadJson;
+            return invOp;
+        } else if (orig.opType == "xlsx.delete_rows") {
+            invOp.opType = "xlsx.insert_rows";
+            invOp.payloadJson = orig.invertJson;
+            invOp.invertJson = orig.payloadJson;
+            return invOp;
+        } else if (orig.opType == "xlsx.insert_cols") {
+            invOp.opType = "xlsx.delete_cols";
+            invOp.payloadJson = orig.invertJson;
+            invOp.invertJson = orig.payloadJson;
+            return invOp;
+        } else if (orig.opType == "xlsx.delete_cols") {
+            invOp.opType = "xlsx.insert_cols";
+            invOp.payloadJson = orig.invertJson;
+            invOp.invertJson = orig.payloadJson;
+            return invOp;
+        } else if (orig.opType == "xlsx.set_cells") {
+            invOp.opType = orig.opType;
+            invOp.payloadJson = orig.invertJson;
+            invOp.invertJson = orig.payloadJson;
+            return invOp;
+        } else if (orig.opType == "xlsx.set_cell") {
+            Zan.Json.JsonValue iv = CollabJsonUtil.SafeParse(orig.invertJson);
+            if (iv != null && iv.IsObject()) {
+                invOp.opType = "xlsx.set_cell";
+                Zan.Json.JsonValue pl = Zan.Json.JsonValue.NewObject();
+                string oldF = iv.Str("oldFormula", "");
+                if (oldF != "") {
+                    pl.PutStr("kind", "formula");
+                    pl.PutStr("formula", oldF);
+                } else {
+                    int ok = iv.Int("oldKind", 0);
+                    if (ok == (int)Zan.Office.Core.CellValueKind.Number) { pl.PutStr("kind", "num"); pl.PutDouble("num", iv.Double("oldNum", 0.0)); }
+                    else if (ok == (int)Zan.Office.Core.CellValueKind.Bool) { pl.PutStr("kind", "bool"); pl.PutBool("flag", iv.Bool("oldFlag", false)); }
+                    else if (ok == (int)Zan.Office.Core.CellValueKind.Text) { pl.PutStr("kind", "text"); pl.PutStr("text", iv.Str("oldText", "")); }
+                    else { pl.PutStr("kind", "blank"); }
+                }
+                invOp.payloadJson = pl.ToJson();
+                // 构造符合 XlsxCollabDriver.ApplyInvert 协议的 invertJson（oldKind/oldFormula/oldNum/oldFlag/oldText）
+                bool opOk = false;
+                Zan.Json.JsonValue origPl = CollabJsonUtil.SafeParseObjectOrEmpty(orig.payloadJson, out opOk);
+                if (opOk && origPl != null && origPl.IsObject()) {
+                    Zan.Json.JsonValue invInv = Zan.Json.JsonValue.NewObject();
+                    string k = origPl.Str("kind", "blank");
+                    if (k == "formula") {
+                        invInv.PutInt("oldKind", (long)((int)Zan.Office.Core.CellValueKind.Blank));
+                        invInv.PutStr("oldFormula", origPl.Str("formula", ""));
+                    } else if (k == "num") {
+                        invInv.PutInt("oldKind", (long)((int)Zan.Office.Core.CellValueKind.Number));
+                        invInv.PutDouble("oldNum", origPl.Double("num", 0.0));
+                        invInv.PutStr("oldFormula", "");
+                    } else if (k == "bool") {
+                        invInv.PutInt("oldKind", (long)((int)Zan.Office.Core.CellValueKind.Bool));
+                        invInv.PutBool("oldFlag", origPl.Bool("flag", false));
+                        invInv.PutStr("oldFormula", "");
+                    } else if (k == "text") {
+                        invInv.PutInt("oldKind", (long)((int)Zan.Office.Core.CellValueKind.Text));
+                        invInv.PutStr("oldText", origPl.Str("text", ""));
+                        invInv.PutStr("oldFormula", "");
+                    } else {
+                        invInv.PutInt("oldKind", (long)((int)Zan.Office.Core.CellValueKind.Blank));
+                        invInv.PutStr("oldFormula", "");
+                    }
+                    invOp.invertJson = invInv.ToJson();
+                }
+                return invOp;
+            }
+        } else if (orig.opType == "pptx.move_shape" || orig.opType == "pptx.set_text"
+            || orig.opType == "pptx.set_fill" || orig.opType == "pptx.reorder_slide") {
+            invOp.opType = orig.opType;
+            invOp.payloadJson = orig.invertJson;
+            invOp.invertJson = orig.payloadJson;
+            return invOp;
+        } else if (orig.opType == "docx.insert_text") {
+            invOp.opType = "docx.delete_text";
+            invOp.payloadJson = orig.invertJson;
+            invOp.invertJson = orig.payloadJson;
+            return invOp;
+        } else if (orig.opType == "docx.delete_text") {
+            invOp.opType = "docx.insert_text";
+            invOp.payloadJson = orig.invertJson;
+            invOp.invertJson = orig.payloadJson;
+            return invOp;
+        } else if (orig.opType == "docx.insert_para") {
+            invOp.opType = "docx.delete_para";
+            invOp.payloadJson = orig.invertJson;
+            invOp.invertJson = orig.payloadJson;
+            return invOp;
+        } else if (orig.opType == "docx.delete_para") {
+            invOp.opType = "docx.insert_para";
+            invOp.payloadJson = orig.invertJson;
+            invOp.invertJson = orig.payloadJson;
+            return invOp;
+        }
+        return null;
+    }
+
+    public void UpdateLocalPresence(string scopeId, string cursorRef, string selectionRef, string editingLockId) {
+        if (this.transport == null || !this.transport.IsConnected() || this.userCtx == null) { return; }
+        CollabPresence p = new CollabPresence();
+        p.clientId = this.clientId;
+        p.userId = this.userCtx.userId;
+        p.userName = this.userCtx.userName;
+        p.docKind = this.driver != null ? this.driver.DocKind() : CollabDocKind.Bitable;
+        p.scopeId = scopeId == null ? "" : scopeId;
+        p.cursorRef = cursorRef == null ? "" : cursorRef;
+        p.selectionRef = selectionRef == null ? "" : selectionRef;
+        p.editingLockId = editingLockId == null ? "" : editingLockId;
+
+        CollabEnvelope env = new CollabEnvelope();
+        env.kind = CollabMsgKind.Presence;
+        env.roomId = this.roomId;
+        env.docId = this.docId;
+        env.senderClientId = this.clientId;
+        env.senderUserId = this.userCtx.userId;
+        env.presence = p;
+        this.transport.SendEnvelope(env);
+    }
+
+    private bool BeginSync(CollabEnvelope req) {
+        // 先登记再发送，兼容内存总线在 SendEnvelope 返回前同步交付响应。
+        this.nextSyncId = this.nextSyncId + 1L;
+        req.syncId = this.nextSyncId;
+        this.pendingSync = req;
+        this.rejoinPending = true;
+        this.syncRetries = 0;
+        this.syncWaitMs = this.syncTimeoutMs > 0 ? (long)this.syncTimeoutMs : 5000L;
+        this.syncDeadlineMs = Environment.TickCount64 + this.syncWaitMs;
+        bool sent = this.transport.SendEnvelope(req);
+        if (!sent) {
+            if (!this.transport.IsConnected() || this.syncRetryLimit <= 0) { return false; }
+            // 在线队列拥堵时仍保留同一个同步请求，重试次数与丢包重试共用上限。
+            this.syncDeadlineMs = Environment.TickCount64 + 25L;
+        }
+        if (this.pendingSync != null) { this.transport.SchedulePoll(this.syncDeadlineMs); }
+        return true;
+    }
+
+    private void EndSync() {
+        this.pendingSync = null;
+        this.rejoinPending = false;
+        this.syncDeadlineMs = 0L;
+    }
+
+    // 同一轮只重发原请求，保留入房种子和版本基线。每次轮询至多补发一次。
+    public long PollSync(long nowMs) {
+        if (this.pendingSync == null) {
+            if (this.sendDeadlineMs > 0L && nowMs >= this.sendDeadlineMs) {
+                this.sendDeadlineMs = 0L;
+                this.PumpPending(nowMs);
+            }
+            return this.pendingSync != null ? this.syncDeadlineMs : this.sendDeadlineMs;
+        }
+        if (nowMs < this.syncDeadlineMs) { return this.syncDeadlineMs; }
+        if (this.transport == null || !this.transport.IsConnected()) {
+            this.OnTransportDisconnected();
+        } else if (this.syncRetries >= this.syncRetryLimit) {
+            this.SyncFailed("协作同步超时，请重新加入");
+        } else {
+            this.syncRetries = this.syncRetries + 1;
+            if (this.syncWaitMs < 60000L) {
+                this.syncWaitMs = this.syncWaitMs * 2L;
+                if (this.syncWaitMs > 60000L) { this.syncWaitMs = 60000L; }
+            }
+            this.syncDeadlineMs = nowMs + this.syncWaitMs;
+            if (!this.transport.SendEnvelope(this.pendingSync)) {
+                if (this.transport.IsConnected() && this.syncRetries < this.syncRetryLimit) {
+                    this.syncDeadlineMs = nowMs + 100L;
+                } else {
+                    this.SyncFailed("协作同步请求重发失败，请重新加入");
+                }
+            }
+        }
+        return this.pendingSync != null ? this.syncDeadlineMs : this.sendDeadlineMs;
+    }
+
+    public void OnTransportDisconnected() {
+        this.needsRejoin = true;
+        this.ResetWindow();
+        this.EndSync();
+    }
+
+    public void OnTransportReconnected() {
+        if (this.reviewRequired) { return; }
+        if (this.transport == null || !this.transport.IsConnected()) { return; }
+        bool sent = false;
+        if (!this.joined || this.needsRejoin) {
+            sent = this.SendJoinEnvelope(this.seedSnapshotOnJoin && !this.joined);
+        } else {
+            CollabEnvelope syncReq = new CollabEnvelope();
+            syncReq.kind = CollabMsgKind.SnapshotSync;
+            syncReq.roomId = this.roomId;
+            syncReq.docId = this.docId;
+            syncReq.senderClientId = this.clientId;
+            syncReq.senderUserId = this.userCtx != null ? this.userCtx.userId : "";
+            syncReq.rev = this.confirmedRev;
+            sent = this.BeginSync(syncReq);
+        }
+        if (!sent) { this.SyncFailed("协作同步请求发送失败，请重新加入"); }
+    }
+
+    private void SyncFailed(string message) {
+        // 不让异常包声称的高版本阻止下一次权威入房。
+        this.observedRev = this.confirmedRev;
+        this.lastError = message;
+        this.joined = false;
+        this.needsRejoin = true;
+        this.ResetWindow();
+        this.EndSync();
+    }
+
+    private void CatchUp(long rev) {
+        if (rev > this.observedRev) { this.observedRev = rev; }
+        if (this.rejoinPending || this.needsRejoin || !this.joined) { return; }
+        if (this.transport == null || !this.transport.IsConnected()) {
+            this.SyncFailed("协作版本不连续，请重新加入");
+            return;
+        }
+        this.OnTransportReconnected();
+    }
+
+    // 精确双向拆分 OT 菱形变换：保证任意一方拆分产生的分片都会与另一方演进后的当前分片逐一交叉变换，
+    // 消除旧嵌套循环中 rAtom 误对陈旧 pAtom 变换导致的坐标偏移与状态分叉。
+    private void TransformOpLists(List<CollabOp> pendingList, List<CollabOp> remoteList, int depth,
+        out List<CollabOp> outPending, out List<CollabOp> outRemote) {
+        outPending = new List<CollabOp>();
+        outRemote = new List<CollabOp>();
+        if (this.driver == null) {
+            if (pendingList != null) {
+                for (int i = 0; i < pendingList.Count; i = i + 1) { outPending.Add(pendingList[i]); }
+            }
+            if (remoteList != null) {
+                for (int i = 0; i < remoteList.Count; i = i + 1) { outRemote.Add(remoteList[i]); }
+            }
+            return;
+        }
+        List<CollabOp> curP = new List<CollabOp>();
+        if (pendingList != null) {
+            for (int i = 0; i < pendingList.Count; i = i + 1) { curP.Add(pendingList[i]); }
+        }
+        if (remoteList == null || remoteList.Count == 0) {
+            outPending = curP;
+            return;
+        }
+        if (curP.Count == 0) {
+            for (int i = 0; i < remoteList.Count; i = i + 1) { outRemote.Add(remoteList[i]); }
+            return;
+        }
+        for (int ri = 0; ri < remoteList.Count; ri = ri + 1) {
+            List<CollabOp> curR = new List<CollabOp>();
+            curR.Add(remoteList[ri]);
+            int nextPrefix = 0;
+            List<CollabOp> nextP = new List<CollabOp>();
+            for (int pi = 0; pi < curP.Count; pi = pi + 1) {
+                CollabOp pAtom = curP[pi];
+                if (curR.Count == 1) {
+                    CollabOp rAtom = curR[0];
+                    List<CollabOp> pPieces = this.driver.TransformOpSplit(pAtom, rAtom);
+                    List<CollabOp> rPieces = this.driver.TransformOpSplit(rAtom, pAtom);
+                    for (int s = 0; s < pPieces.Count; s = s + 1) { nextP.Add(pPieces[s]); }
+                    curR = rPieces;
+                } else if (depth < 8) {
+                    List<CollabOp> singleP = new List<CollabOp>();
+                    singleP.Add(pAtom);
+                    List<CollabOp> subP = null;
+                    List<CollabOp> subR = null;
+                    this.TransformOpLists(singleP, curR, depth + 1, out subP, out subR);
+                    for (int s = 0; s < subP.Count; s = s + 1) { nextP.Add(subP[s]); }
+                    curR = subR;
+                } else {
+                    List<CollabOp> pCur = new List<CollabOp>();
+                    pCur.Add(pAtom);
+                    List<CollabOp> rNext = new List<CollabOp>();
+                    for (int rj = 0; rj < curR.Count; rj = rj + 1) {
+                        CollabOp rAtom = curR[rj];
+                        List<CollabOp> pOut = new List<CollabOp>();
+                        CollabOp rEvolved = rAtom;
+                        for (int pj = 0; pj < pCur.Count; pj = pj + 1) {
+                            CollabOp pPiece = pCur[pj];
+                            List<CollabOp> ps = this.driver.TransformOpSplit(pPiece, rEvolved);
+                            for (int s = 0; s < ps.Count; s = s + 1) { pOut.Add(ps[s]); }
+                            rEvolved = this.driver.TransformOp(rEvolved, pPiece);
+                        }
+                        pCur = pOut;
+                        rNext.Add(rEvolved);
+                    }
+                    for (int s = 0; s < pCur.Count; s = s + 1) { nextP.Add(pCur[s]); }
+                    curR = rNext;
+                }
+                // 顶层每个输入可能拆成多个片段，沿用原请求的确认边界。
+                if (depth == 0 && pi < this.sentPrefix) { nextPrefix = nextP.Count; }
+            }
+            if (depth == 0) { this.sentPrefix = nextPrefix; }
+            curP = nextP;
+            for (int rj = 0; rj < curR.Count; rj = rj + 1) { outRemote.Add(curR[rj]); }
+        }
+        outPending = curP;
+    }
+
+    // 同格在途写仍排在本次广播之后。单格之间只重放最后一笔、更新第一笔的逆值。
+    // 批次若与远端部分相交，按顺序重放，避免用本地乐观值覆盖其余格的真实逆值。
+    private void ApplyCellWrite(CollabOp remote) {
+        XlsxCellBatch targets = null;
+        if (remote.opType == "xlsx.set_cells") { targets = XlsxCellBatch.Parse(remote.payloadJson); }
+        CollabOp first = null;
+        CollabOp last = null;
+        bool replayQueue = false;
+        foreach (CollabOp pending in this.pendingQueue) {
+            if (!XlsxCellBatch.Overlaps(pending, remote, targets)) { continue; }
+            if (first == null) { first = pending; }
+            last = pending;
+            if (pending.opType == "xlsx.set_cells" || targets != null) { replayQueue = true; }
+        }
+        if (replayQueue) { this.RewindValues(remote.targetScope); }
+        this.driver.ApplyOp(remote);
+        if (replayQueue) { this.ReplayValues(remote.targetScope, 0); }
+        else if (first != null && last != null) {
+            CollabApplyResult replay = this.driver.ApplyOp(last);
+            if (replay.ok) { first.invertJson = replay.actualInvertJson; }
+        }
+        for (int i = this.localUndoStack.Count - 1; i >= 0; i = i - 1) {
+            CollabOp entry = this.localUndoStack[i];
+            if (!XlsxCellBatch.Overlaps(entry, remote, targets)) { continue; }
+            if (first == null || entry.seq < first.seq) {
+                this.RemoveHistory(this.localUndoStack, i);
+            } else if (entry.opId == first.opId) {
+                this.UpdateInverse(entry, first.invertJson);
+            }
+        }
+        for (int i = this.localRedoStack.Count - 1; i >= 0; i = i - 1) {
+            if (XlsxCellBatch.Overlaps(this.localRedoStack[i], remote, targets)) {
+                this.RemoveHistory(this.localRedoStack, i);
+            }
+        }
+        this.TrimHistory();
+    }
+
+    private void RewindValues(string scope) {
+        for (int i = this.pendingQueue.Count - 1; i >= 0; i = i - 1) {
+            CollabOp op = this.pendingQueue[i];
+            if (op.targetScope == scope && XlsxCellBatch.IsWrite(op)) { this.driver.ApplyInvert(op); }
+        }
+    }
+
+    private void ReplayValues(string scope, int start) {
+        Dictionary<string, string> inverses = new Dictionary<string, string>();
+        for (int i = start; i < this.pendingQueue.Count; i = i + 1) {
+            CollabOp pending = this.pendingQueue[i];
+            if (pending.targetScope != scope || !XlsxCellBatch.IsWrite(pending)) { continue; }
+            CollabApplyResult replay = this.driver.ApplyOp(pending);
+            if (!replay.ok) {
+                // 例如另一端把目标改成了公式。旧逆值不再对应当前工作簿，禁止拒绝时再写回。
+                pending.invertJson = "";
+                this.ForgetHistory(pending.opId);
+                continue;
+            }
+            pending.invertJson = replay.actualInvertJson;
+            inverses[pending.opId] = pending.invertJson;
+        }
+        foreach (CollabOp entry in this.localUndoStack) {
+            string inverse = "";
+            if (inverses.TryGetValue(entry.opId, out inverse)) { this.UpdateInverse(entry, inverse); }
+        }
+        // 调用方在移除已失效的历史后统一裁剪，避免错误淘汰其他工作表的记录。
+    }
+
+    private void ForgetHistory(string id) {
+        for (int i = this.localUndoStack.Count - 1; i >= 0; i = i - 1) {
+            if (this.localUndoStack[i].opId == id) { this.RemoveHistory(this.localUndoStack, i); }
+        }
+        for (int i = this.localRedoStack.Count - 1; i >= 0; i = i - 1) {
+            if (this.localRedoStack[i].opId == id) { this.RemoveHistory(this.localRedoStack, i); }
+        }
+    }
+
+    // 实时广播与重连增量必须走相同的变换、重放和撤销处理。
+    private void ApplyRemote(CollabOp remote) {
+        if (remote == null || CollabOp.IsNoopType(remote.opType)) { return; }
+        this.remoteChangeSeq = this.remoteChangeSeq + 1;
+        if (XlsxCellBatch.IsWrite(remote)) {
+            this.ApplyCellWrite(remote);
+            return;
+        }
+        this.driver.ApplyOp(remote);
+        this.remoteLayoutSeq = this.remoteLayoutSeq + 1;
+        this.TransformUndoRedoStacks(remote);
+    }
+
+    private void ApplyIncrement(CollabOp remote) {
+        // 纯单元格写入不会搬移坐标，跳过逐对分片和临时列表。
+        bool cellsOnly = XlsxCellBatch.IsWrite(remote);
+        bool hasBatch = false;
+        foreach (CollabOp pending in this.pendingQueue) {
+            if (!XlsxCellBatch.IsWrite(pending)) { cellsOnly = false; }
+            if (pending.targetScope == remote.targetScope && pending.opType == "xlsx.set_cells") { hasBatch = true; }
+        }
+        if (this.pendingQueue.Count == 0 || cellsOnly) {
+            this.ApplyRemote(remote);
+            return;
+        }
+        // 删除命中一格时，先撤去整批乐观值，避免其余格留在本地。
+        bool move = hasBatch && (remote.opType == "xlsx.delete_rows" || remote.opType == "xlsx.delete_cols"
+            || remote.opType == "xlsx.insert_rows" || remote.opType == "xlsx.insert_cols");
+        if (move) { this.RewindValues(remote.targetScope); }
+        List<CollabOp> single = new List<CollabOp>();
+        single.Add(remote);
+        List<CollabOp> nextPending = null;
+        List<CollabOp> effective = null;
+        this.TransformOpLists(this.pendingQueue, single, 0, out nextPending, out effective);
+        this.pendingQueue = nextPending;
+        this.NormalizePendingQueueSeqs();
+        for (int i = 0; i < effective.Count; i = i + 1) {
+            this.ApplyRemote(effective[i]);
+        }
+        if (move) {
+            for (int i = this.pendingQueue.Count - 1; i >= 0; i = i - 1) {
+                if (this.pendingQueue[i].opType == "xlsx.noop") {
+                    if (i < this.sentPrefix) { this.sentPrefix = this.sentPrefix - 1; }
+                    this.pendingQueue.RemoveAt(i);
+                }
+            }
+            this.ReplayValues(remote.targetScope, 0);
+            this.TrimHistory();
+        }
+    }
+
+    // 丢失确认包时，增量中仍会出现自己的写入。保留到对应日志位置再移除，
+    // 否则排在它前面的同格广播会盖掉本机已经提交的值。
+    private void AcceptThrough(long seq, CollabEnvelope env, bool importedSnapshot) {
+        if (this.idGen.seq <= seq && seq < 9223372036854775807L) { this.idGen.seq = seq + 1L; }
+        if (this.pendingQueue.Count == 0) { return; }
+        // 新会话复用了旧 clientId 时，首次入房前的编辑尚未发出，旧会话水位不能确认它们。
+        if (!this.hasJoinedOnce && !this.restoring && env.kind == CollabMsgKind.JoinAck && importedSnapshot) {
+            for (int i = 0; i < this.pendingQueue.Count; i = i + 1) {
+                CollabOp pending = this.pendingQueue[i];
+                if (pending.opId == "op_" + this.clientId + "_" + (pending.seq - 1L).ToString()) {
+                    pending.opId = this.idGen.NextId("op");
+                }
+                pending.seq = this.idGen.NextClock();
+            }
+            return;
+        }
+        HashSet<string> ownWrites = new HashSet<string>();
+        if (!importedSnapshot) {
+            for (int i = 0; i < env.ops.Count; i = i + 1) {
+                CollabOp op = env.ops[i];
+                if (op.clientId == this.clientId && XlsxCellBatch.IsWrite(op)) { ownWrites.Add(op.opId); }
+            }
+        }
+        for (int i = this.pendingQueue.Count - 1; i >= 0; i = i - 1) {
+            CollabOp pending = this.pendingQueue[i];
+            if (pending.seq > 0L && pending.seq <= seq && !ownWrites.Contains(pending.opId)) {
+                this.pendingQueue.RemoveAt(i);
+            }
+        }
+    }
+
+    // 只撤去被拒写入和同表后继值，保留前面的在途基线。遇到结构编辑必须从服务端重建。
+    private bool RewindRejected(int index) {
+        CollabOp bad = this.pendingQueue[index];
+        if (this.driver == null || !CollabClientSession.HasValidInvertJson(bad.invertJson)) { return false; }
+        if (index + 1 == this.pendingQueue.Count) { return this.driver.ApplyInvert(bad); }
+        if (!XlsxCellBatch.IsWrite(bad)) { return false; }
+        for (int i = index + 1; i < this.pendingQueue.Count; i = i + 1) {
+            CollabOp op = this.pendingQueue[i];
+            if (op.targetScope == bad.targetScope && (!XlsxCellBatch.IsWrite(op)
+                || !CollabClientSession.HasValidInvertJson(op.invertJson))) { return false; }
+        }
+        for (int i = this.pendingQueue.Count - 1; i >= index; i = i - 1) {
+            CollabOp op = this.pendingQueue[i];
+            if (op.targetScope == bad.targetScope && !this.driver.ApplyInvert(op)) { return false; }
+        }
+        return true;
+    }
+
+    private void HandleReject(CollabEnvelope env) {
+        this.rejectCount = this.rejectCount + 1;
+        this.lastError = env.reason;
+        if (env.ackOpId == "") {
+            if (this.rejoinPending) { this.SyncFailed(env.reason); }
+            return;
+        }
+        string splitPrefix = env.ackOpId + "#";
+        int first = -1;
+        int matches = 0;
+        for (int i = 0; i < this.sentPrefix; i = i + 1) {
+            string pid = this.pendingQueue[i].opId;
+            if (pid == env.ackOpId || pid.StartsWith(splitPrefix)) {
+                if (first < 0) { first = i; }
+                matches = matches + 1;
+            }
+        }
+        if (first < 0) { return; }
+        CollabOp bad = this.pendingQueue[first];
+        if (CollabPermissionEngine.IsStructuralOpType(bad.opType) && this.pendingQueue.Count > matches) {
+            // 保留原工作簿和日志中的整组编辑供核对。只去掉结构操作会把其后的写入投到错误的行列。
+            this.reviewRequired = true;
+            this.SyncFailed("结构编辑被拒，已暂停同步，请核对本地文档和后续编辑。" + env.reason);
+            return;
+        }
+        bool reverted = matches == 1 && this.RewindRejected(first);
+        for (int i = this.sentPrefix - 1; i >= first; i = i - 1) {
+            string pid = this.pendingQueue[i].opId;
+            if (pid == env.ackOpId || pid.StartsWith(splitPrefix)) {
+                this.sentPrefix = this.sentPrefix - 1;
+                this.pendingQueue.RemoveAt(i);
+            }
+        }
+        for (int i = this.localUndoStack.Count - 1; i >= 0; i = i - 1) {
+            string uid = this.localUndoStack[i].opId;
+            if (uid == env.ackOpId || uid.StartsWith(splitPrefix)) { this.RemoveHistory(this.localUndoStack, i); }
+        }
+        for (int i = this.localRedoStack.Count - 1; i >= 0; i = i - 1) {
+            string rid = this.localRedoStack[i].opId;
+            if (rid == env.ackOpId || rid.StartsWith(splitPrefix)) { this.RemoveHistory(this.localRedoStack, i); }
+        }
+        if (reverted) {
+            if (first < this.pendingQueue.Count) {
+                this.ReplayValues(bad.targetScope, first);
+                this.TrimHistory();
+            }
+            this.remoteChangeSeq = this.remoteChangeSeq + 1;
+            this.remoteLayoutSeq = this.remoteLayoutSeq + 1;
+        }
+        this.RecountPending();
+        if (!this.SavePending()) { return; }
+        if (!reverted) {
+            this.ClearHistory();
+            this.confirmedRev = 0L;
+            this.JoinWithSeed(false);
+            return;
+        }
+        if (env.rev > this.confirmedRev) { this.CatchUp(env.rev); }
+        this.PumpPending(Environment.TickCount64);
+    }
+
+    public void OnEnvelopeReceived(CollabEnvelope env) {
+        if (env == null || this.reviewRequired) { return; }
+        if ((env.roomId != "" && env.roomId != this.roomId) || (env.docId != "" && env.docId != this.docId)) { return; }
+        if (env.kind == CollabMsgKind.Pong) {
+            // 心跳只能触发追平，不能确认操作或直接推进版本。
+            if (this.joined && !this.needsRejoin && env.roomId == this.roomId && env.docId == this.docId
+                && env.roomId != "" && env.rev > this.confirmedRev) { this.CatchUp(env.rev); }
+            return;
+        }
+        if (env.kind == CollabMsgKind.JoinAck || env.kind == CollabMsgKind.SnapshotSync) {
+            if (env.syncId > 0L && (this.pendingSync == null || env.syncId != this.pendingSync.syncId)) { return; }
+            if (env.kind == CollabMsgKind.JoinAck && this.joined && !this.rejoinPending) { return; }
+            if (env.rev < this.confirmedRev) { return; }
+            if (env.rev == this.confirmedRev && env.kind == CollabMsgKind.SnapshotSync && this.joined
+                && (!this.rejoinPending || (this.observedRev > this.confirmedRev && env.syncBaseRev < this.confirmedRev))) { return; }
+            if (!env.CoversSync(this.confirmedRev)) {
+                this.SyncFailed("协作同步版本或操作数量不匹配，请重新加入");
+                return;
+            }
+            long ackedSeq = 0L;
+            bool hasAckedSeq = env.ackOpId != null && env.ackOpId != "" && long.TryParse(env.ackOpId, out ackedSeq);
+            if (this.outboxFailed) { this.SyncFailed("待发日志异常，请重新打开核对"); return; }
+            if (this.restoring && (env.kind != CollabMsgKind.JoinAck || env.snapshotData == "")) {
+                this.SyncFailed("恢复待发操作需要完整的入房快照");
+                return;
+            }
+            if (this.outbox != null && env.snapshotData != "" && this.pendingQueue.Count > 0) {
+                // 无坐标变换历史时保留日志，禁止覆盖已压缩或回滚的文档。
+                long baseRev = env.syncBaseRev >= 0L ? env.syncBaseRev : env.rev;
+                if (env.syncBaseRev < 0L && env.ops.Count > 0) { baseRev = env.ops[0].serverRev - 1L; }
+                for (int i = 0; i < this.pendingQueue.Count; i = i + 1) {
+                    CollabOp queued = this.pendingQueue[i];
+                    if (hasAckedSeq && queued.seq <= ackedSeq) { continue; }
+                    if (queued.baseRev < baseRev || queued.baseRev > env.rev
+                        || (env.kind == CollabMsgKind.SnapshotSync && !hasAckedSeq)) {
+                        this.SyncFailed("历史版本无法安全合并，已保留待发日志，请人工核对");
+                        return;
+                    }
+                }
+            }
+            long beforeSync = this.confirmedRev;
+            bool importedSnapshot = false;
+            if (env.snapshotData != null && env.snapshotData != "" && this.driver != null) {
+                if (!this.driver.ImportSnapshot(env.snapshotData)) {
+                    this.SyncFailed("协作快照加载失败，请重新同步");
+                    return;
+                }
+                importedSnapshot = true;
+            }
+            if (env.permJson != null && env.permJson != "") {
+                CollabUserCtx updated = CollabUserCtx.DecodeJson(env.permJson);
+                if (updated != null) {
+                    if (this.authToken != "" && updated.authToken == "") {
+                        updated.authToken = this.authToken;
+                    }
+                    this.userCtx = updated;
+                }
+            }
+            this.ResetWindow();
+            if (hasAckedSeq && ackedSeq > 0L) { this.AcceptThrough(ackedSeq, env, importedSnapshot); }
+            if (importedSnapshot) {
+                this.remoteChangeSeq = this.remoteChangeSeq + 1;
+                this.remoteLayoutSeq = this.remoteLayoutSeq + 1;
+                this.ClearHistory();
+                // 若为版本回滚全量快照（SnapshotSync 且无 ackOpId），清空旧 pendingQueue 防止回滚前操作覆盖历史快照
+                if (!hasAckedSeq && env.kind == CollabMsgKind.SnapshotSync) {
+                    this.pendingQueue.Clear();
+                }
+                // 若快照已压缩至高于本地 pendingOp.baseRev 且 env.ops 未覆盖其间增量，严禁盲目重放未变换坐标操作或覆写 baseRev = env.rev。
+                long snapBaseRev = env.syncBaseRev >= 0L ? env.syncBaseRev : env.rev;
+                if (env.syncBaseRev < 0L && env.ops != null && env.ops.Count > 0 && env.ops[0].serverRev > 0L) {
+                    snapBaseRev = env.ops[0].serverRev - 1L;
+                }
+                bool droppedStale = false;
+                for (int pi = this.pendingQueue.Count - 1; pi >= 0; pi = pi - 1) {
+                    if (this.pendingQueue[pi].baseRev < snapBaseRev) {
+                        this.pendingQueue.RemoveAt(pi);
+                        droppedStale = true;
+                    }
+                }
+                if (droppedStale) {
+                    this.rejectCount = this.rejectCount + 1;
+                    this.lastError = "离线期间服务端已压缩历史快照，部分离线操作无法自动合并，已同步最新文档";
+                }
+            }
+            if (this.driver != null) {
+                for (int i = 0; i < env.ops.Count; i = i + 1) {
+                    CollabOp rop = env.ops[i];
+                    if (rop.clientId == this.clientId) {
+                        if (importedSnapshot) {
+                            this.driver.ApplyOp(rop);
+                        }
+                        string ownSplitPrefix = rop.opId + "#";
+                        for (int pi = this.pendingQueue.Count - 1; pi >= 0; pi = pi - 1) {
+                            string pid = this.pendingQueue[pi].opId;
+                            if (pid == rop.opId || (rop.opId != "" && pid.StartsWith(ownSplitPrefix))) {
+                                this.pendingQueue.RemoveAt(pi);
+                            }
+                        }
+                        continue;
+                    }
+                    if (!importedSnapshot && rop.serverRev > 0L && rop.serverRev <= this.confirmedRev) {
+                        continue;
+                    }
+                    if (!importedSnapshot) {
+                        this.ApplyIncrement(rop);
+                    } else {
+                        if (!CollabOp.IsNoopType(rop.opType)) {
+                            this.driver.ApplyOp(rop);
+                        }
+                        List<CollabOp> nextPending = new List<CollabOp>();
+                        for (int pi = 0; pi < this.pendingQueue.Count; pi = pi + 1) {
+                            // 重启会从快照起点重建文档。操作创建时已见过的行列移动不能再变换一次。
+                            if (rop.serverRev > 0L && rop.serverRev <= this.pendingQueue[pi].baseRev) {
+                                nextPending.Add(this.pendingQueue[pi]);
+                                continue;
+                            }
+                            List<CollabOp> splitP = this.driver.TransformOpSplit(this.pendingQueue[pi], rop);
+                            for (int s = 0; s < splitP.Count; s = s + 1) {
+                                CollabOp sp = splitP[s];
+                                if (sp != null && !CollabOp.IsNoopType(sp.opType)) {
+                                    nextPending.Add(sp);
+                                }
+                            }
+                        }
+                        this.pendingQueue = nextPending;
+                        this.NormalizePendingQueueSeqs();
+                        this.TransformUndoRedoStacks(rop);
+                    }
+                }
+                if (importedSnapshot) {
+                    for (int pi = 0; pi < this.pendingQueue.Count; pi = pi + 1) {
+                        CollabOp pending = this.pendingQueue[pi];
+                        if (this.outbox != null) {
+                            CollabTargetMeta target = this.driver.ExtractTargetMeta(pending);
+                            CollabPermResult permission = CollabPermissionEngine.CanApplyOp(this.userCtx, pending, target);
+                            if (!permission.allowed || this.userCtx.userId != pending.userId) {
+                                this.outboxFailed = true;
+                                this.SyncFailed("权限或用户已变化，已保留待发日志 " + permission.reason);
+                                return;
+                            }
+                        }
+                        CollabApplyResult replay = this.driver.ApplyOp(pending);
+                        if (!replay.ok && this.outbox != null) {
+                            this.outboxFailed = true;
+                            this.SyncFailed("待发操作重放失败，已保留日志 " + replay.error);
+                            return;
+                        }
+                        if (replay.ok) { pending.invertJson = replay.actualInvertJson; }
+                        if (replay.ok && XlsxCellBatch.IsWrite(pending)) {
+                            this.PushHistory(this.localUndoStack, pending.Clone());
+                        }
+                    }
+                }
+                for (int pi = 0; pi < this.pendingQueue.Count; pi = pi + 1) {
+                    if (env.rev > this.pendingQueue[pi].baseRev) {
+                        this.pendingQueue[pi].baseRev = env.rev;
+                    }
+                }
+            }
+            if (env.rev > this.confirmedRev) { this.confirmedRev = env.rev; }
+            if (env.peers.Count > 0) {
+                this.remotePeers.Clear();
+                for (int i = 0; i < env.peers.Count; i = i + 1) {
+                    if (env.peers[i].clientId != this.clientId) {
+                        this.remotePeers.Add(env.peers[i]);
+                    }
+                }
+            }
+            this.RecountPending();
+            if (!this.SavePending()) { return; }
+            this.restoring = false;
+            bool flush = this.rejoinPending || !this.joined || this.needsRejoin;
+            this.joined = true;
+            this.hasJoinedOnce = true;
+            this.needsRejoin = false;
+            if (flush) {
+                this.EndSync();
+                if (this.observedRev > this.confirmedRev) {
+                    // 补齐期间又有新消息到达，只追加一次请求。无进展时停止，防止同步总线递归重试。
+                    if (this.confirmedRev == beforeSync && env.kind == CollabMsgKind.SnapshotSync) {
+                        this.SyncFailed("协作同步未能补齐版本，请重新加入");
+                        return;
+                    }
+                    this.CatchUp(this.observedRev);
+                    return;
+                }
+                this.NormalizePendingQueueSeqs();
+            }
+            this.PumpPending(Environment.TickCount64);
+            return;
+        }
+
+        if (env.kind == CollabMsgKind.VersionListAck) {
+            this.knownVersions.Clear();
+            if (env.versions != null) {
+                for (int i = 0; i < env.versions.Count; i = i + 1) {
+                    this.knownVersions.Add(env.versions[i].Clone());
+                }
+            }
+            return;
+        }
+
+        if (env.kind == CollabMsgKind.OpAck) {
+            if (env.ackOpId == "") { return; }
+            string splitPrefix = env.ackOpId + "#";
+            bool matched = false;
+            for (int i = this.sentPrefix - 1; i >= 0; i = i - 1) {
+                string pid = this.pendingQueue[i].opId;
+                if (pid != env.ackOpId && !pid.StartsWith(splitPrefix)) { continue; }
+                if (env.rev > this.confirmedRev && (this.rejoinPending || this.needsRejoin
+                    || env.rev - this.confirmedRev > 1L)) {
+                    // 不能先弹出本端写入，追平时还需要按日志位置重算它的逆操作。
+                    this.CatchUp(env.rev);
+                    return;
+                }
+                matched = true;
+                this.pendingBytes = this.pendingBytes - CollabClientSession.OpBytes(this.pendingQueue[i], true);
+                this.sentPrefix = this.sentPrefix - 1;
+                this.pendingQueue.RemoveAt(i);
+            }
+            if (matched && env.rev > this.confirmedRev) { this.confirmedRev = env.rev; }
+            // 大队列按几何级数收缩。未压缩的确认前缀会在重启入房时由服务端水位消除。
+            if (matched && this.outbox != null && this.pendingQueue.Count <= this.savedCount / 2 && !this.SavePending()) { return; }
+            if (matched) { this.PumpPending(Environment.TickCount64); }
+            return;
+        }
+
+        if (env.kind == CollabMsgKind.OpReject) {
+            this.HandleReject(env);
+            return;
+        }
+
+        if (env.kind == CollabMsgKind.OpBroadcast) {
+            if (env.rev <= this.confirmedRev) { return; }
+            if (!this.joined || this.rejoinPending || this.needsRejoin || !env.CoversBroadcast(this.confirmedRev)) {
+                this.CatchUp(env.rev);
+                return;
+            }
+            for (int i = 0; i < env.ops.Count; i = i + 1) {
+                CollabOp rop = env.ops[i];
+                if (rop.clientId == this.clientId) { continue; }
+                if (rop.serverRev > 0L && rop.serverRev <= this.confirmedRev) { continue; }
+                if (this.driver != null) { this.ApplyIncrement(rop); }
+            }
+            for (int i = 0; i < this.pendingQueue.Count; i = i + 1) {
+                if (env.rev > this.pendingQueue[i].baseRev) { this.pendingQueue[i].baseRev = env.rev; }
+            }
+            if (env.rev > this.confirmedRev) { this.confirmedRev = env.rev; }
+            this.RecountPending();
+            if (this.SavePending()) { this.PumpPending(Environment.TickCount64); }
+            return;
+        }
+
+        if (env.kind == CollabMsgKind.Leave) {
+            string goneId = env.senderClientId;
+            for (int i = this.remotePeers.Count - 1; i >= 0; i = i - 1) {
+                if (this.remotePeers[i].clientId == goneId) {
+                    this.remotePeers.RemoveAt(i);
+                }
+            }
+            return;
+        }
+
+        if (env.kind == CollabMsgKind.Presence && env.presence != null) {
+            if (env.presence.clientId == this.clientId) { return; }
+            bool updated = false;
+            for (int i = 0; i < this.remotePeers.Count; i = i + 1) {
+                if (this.remotePeers[i].clientId == env.presence.clientId) {
+                    this.remotePeers[i] = env.presence;
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated) { this.remotePeers.Add(env.presence); }
+        }
+    }
+}

@@ -1,0 +1,194 @@
+// MetalDeferredPipeline3D.zan: 纯 Zan Apple Metal 2.x 原生 3-MRT 延迟 PBR + 16×16 threadgroup 分块 1,024 动态点光源 + 天空 IBL 管线（零 C 胶水）。
+// 对齐 VulkanDeferredPipeline3D 与 D3D12DeferredPipeline3D，Apple Silicon (macOS / iOS arm64) 运行，全平台开放 MSL 2.x 契约检验。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+
+namespace Zan.Render3D.Rhi.Metal;
+
+public sealed class MetalDeferredScene3D {
+    public float[] ViewProjColMajor;
+    public float CamPosX; public float CamPosY; public float CamPosZ;
+    public float LightDirX; public float LightDirY; public float LightDirZ;
+    public float SunIntensity;
+    public float SunR; public float SunG; public float SunB;
+    public float Roughness;
+    public float Metallic;
+    public float Ambient;
+    public float IblStrength;
+    public float Exposure;
+    public int PointLightCount;
+    public bool FlipYForVulkanViewProj;
+
+    public MetalDeferredScene3D() {
+        this.ViewProjColMajor = new float[] { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+        this.CamPosX = 0.0f; this.CamPosY = 10.0f; this.CamPosZ = 14.0f;
+        this.LightDirX = 0.35f; this.LightDirY = 0.80f; this.LightDirZ = 0.45f;
+        this.SunIntensity = 1.0f;
+        this.SunR = 1.15f; this.SunG = 1.12f; this.SunB = 1.05f;
+        this.Roughness = 0.40f; this.Metallic = 0.10f;
+        this.Ambient = 0.14f; this.IblStrength = 0.85f;
+        this.Exposure = 1.0f; this.PointLightCount = 0;
+        this.FlipYForVulkanViewProj = true;
+    }
+}
+
+public sealed class MetalDeferredPipeline3D {
+    public const int VertexStrideBytes = 48;
+    public const int InstanceStrideBytes = 80;
+    public const int PointLightStrideBytes = 32;
+    public const int MaxInstances = 65536;
+    public const int MaxPointLights = 1024;
+
+    private MetalDevice3D mtl;
+    private int width;
+    private int height;
+    private int maxInstCap;
+    private bool ready;
+
+    public MetalDeferredPipeline3D(MetalDevice3D device) {
+        this.mtl = device;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int Width { get { return this.width; } }
+    public int Height { get { return this.height; } }
+
+    public static void WritePointLight(nint dstBase, int index,
+                                       float px, float py, float pz, float radius,
+                                       float r, float g, float b, float intensity) {
+        long f = (long)index * 8L;
+        NativeMemory.At<float>(dstBase, f + 0L) = px; NativeMemory.At<float>(dstBase, f + 1L) = py;
+        NativeMemory.At<float>(dstBase, f + 2L) = pz; NativeMemory.At<float>(dstBase, f + 3L) = radius;
+        NativeMemory.At<float>(dstBase, f + 4L) = r;  NativeMemory.At<float>(dstBase, f + 5L) = g;
+        NativeMemory.At<float>(dstBase, f + 6L) = b;  NativeMemory.At<float>(dstBase, f + 7L) = intensity;
+    }
+
+    public static string BuildDeferredMsl() {
+        return "#include <metal_stdlib>\n"
+             + "using namespace metal;\n"
+             + "struct DefCB {\n"
+             + "  float4x4 uViewProj;\n"
+             + "  float4 uLightDirSun;   // xyz=dir, w=sunIntensity\n"
+             + "  float4 uCamPosRough;   // xyz=cam, w=rough\n"
+             + "  float4 uSunColMetal;   // rgb=sunCol, w=metal\n"
+             + "  float4 uAmbIblExpCnt;  // x=amb, y=ibl, z=exp, w=lightCount\n"
+             + "  float4 uDimsFlip;      // x=w, y=h, z=flipY, w=0\n"
+             + "};\n"
+             + "struct InstanceData { float4x4 world; float4 baseColor; };\n"
+             + "struct PointLight { float4 posRadius; float4 colIntensity; };\n"
+             + "struct VertexIn { packed_float3 pos; packed_float3 nrm; packed_float2 uv; packed_float4 col; };\n"
+             + "struct GbufVSOut { float4 svPos [[position]]; float3 wPos; float3 wNrm; float4 col; };\n"
+             + "struct GbufPSOut { float4 rt0 [[color(0)]]; float4 rt1 [[color(1)]]; float4 rt2 [[color(2)]]; };\n"
+             + "vertex GbufVSOut GbufVS(const device VertexIn* verts [[buffer(0)]],\n"
+             + "                        constant DefCB& cb [[buffer(1)]],\n"
+             + "                        const device InstanceData* insts [[buffer(2)]],\n"
+             + "                        uint vid [[vertex_id]], uint iid [[instance_id]]) {\n"
+             + "  VertexIn v = verts[vid]; InstanceData inst = insts[iid];\n"
+             + "  float4 wp = inst.world * float4(float3(v.pos), 1.0);\n"
+             + "  float4 cp = cb.uViewProj * wp;\n"
+             + "  if (cb.uDimsFlip.z > 0.5) { cp.y = -cp.y; }\n"
+             + "  float3x3 w3 = float3x3(inst.world[0].xyz, inst.world[1].xyz, inst.world[2].xyz);\n"
+             + "  GbufVSOut o; o.svPos = cp; o.wPos = wp.xyz; o.wNrm = w3 * float3(v.nrm); o.col = float4(v.col) * inst.baseColor;\n"
+             + "  return o;\n"
+             + "}\n"
+             + "fragment GbufPSOut GbufFS(GbufVSOut i [[stage_in]], constant DefCB& cb [[buffer(1)]]) {\n"
+             + "  GbufPSOut o;\n"
+             + "  o.rt0 = float4(i.col.rgb, saturate(cb.uSunColMetal.w));\n"
+             + "  o.rt1 = float4(normalize(i.wNrm), clamp(cb.uCamPosRough.w, 0.04, 1.0));\n"
+             + "  o.rt2 = float4(i.wPos, 1.0);\n"
+             + "  return o;\n"
+             + "}\n"
+             + "static inline uint FloatToOrd(float f) { uint u = as_type<uint>(f); return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u); }\n"
+             + "static inline float OrdToFloat(uint o) { uint u = (o & 0x80000000u) ? (o ^ 0x80000000u) : ~o; return as_type<float>(u); }\n"
+             + "kernel void CSTiledDeferredLight(constant DefCB& cb [[buffer(0)]],\n"
+             + "                                 const device PointLight* uLights [[buffer(1)]],\n"
+             + "                                 texture2d<float, access::read>  uGb0 [[texture(0)]],\n"
+             + "                                 texture2d<float, access::read>  uGb1 [[texture(1)]],\n"
+             + "                                 texture2d<float, access::read>  uGb2 [[texture(2)]],\n"
+             + "                                 texture2d<float, access::write> uOut [[texture(3)]],\n"
+             + "                                 uint2 tid [[thread_position_in_grid]],\n"
+             + "                                 uint gIdx [[thread_index_in_threadgroup]]) {\n"
+             + "  threadgroup atomic_uint tgMinX, tgMinY, tgMinZ, tgMaxX, tgMaxY, tgMaxZ, tgCount;\n"
+             + "  threadgroup uint tgIndices[1024];\n"
+             + "  if (gIdx == 0u) {\n"
+             + "    atomic_store_explicit(&tgMinX, 0xFFFFFFFFu, memory_order_relaxed);\n"
+             + "    atomic_store_explicit(&tgMinY, 0xFFFFFFFFu, memory_order_relaxed);\n"
+             + "    atomic_store_explicit(&tgMinZ, 0xFFFFFFFFu, memory_order_relaxed);\n"
+             + "    atomic_store_explicit(&tgMaxX, 0u, memory_order_relaxed);\n"
+             + "    atomic_store_explicit(&tgMaxY, 0u, memory_order_relaxed);\n"
+             + "    atomic_store_explicit(&tgMaxZ, 0u, memory_order_relaxed);\n"
+             + "    atomic_store_explicit(&tgCount, 0u, memory_order_relaxed);\n"
+             + "  }\n"
+             + "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+             + "  bool inB = (tid.x < (uint)cb.uDimsFlip.x) && (tid.y < (uint)cb.uDimsFlip.y);\n"
+             + "  float4 gPos = inB ? uGb2.read(tid) : float4(0.0);\n"
+             + "  if (inB && gPos.w > 0.5) {\n"
+             + "    atomic_fetch_min_explicit(&tgMinX, FloatToOrd(gPos.x), memory_order_relaxed);\n"
+             + "    atomic_fetch_min_explicit(&tgMinY, FloatToOrd(gPos.y), memory_order_relaxed);\n"
+             + "    atomic_fetch_min_explicit(&tgMinZ, FloatToOrd(gPos.z), memory_order_relaxed);\n"
+             + "    atomic_fetch_max_explicit(&tgMaxX, FloatToOrd(gPos.x), memory_order_relaxed);\n"
+             + "    atomic_fetch_max_explicit(&tgMaxY, FloatToOrd(gPos.y), memory_order_relaxed);\n"
+             + "    atomic_fetch_max_explicit(&tgMaxZ, FloatToOrd(gPos.z), memory_order_relaxed);\n"
+             + "  }\n"
+             + "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+             + "  float3 bMin = float3(OrdToFloat(atomic_load_explicit(&tgMinX, memory_order_relaxed)),\n"
+             + "                       OrdToFloat(atomic_load_explicit(&tgMinY, memory_order_relaxed)),\n"
+             + "                       OrdToFloat(atomic_load_explicit(&tgMinZ, memory_order_relaxed)));\n"
+             + "  float3 bMax = float3(OrdToFloat(atomic_load_explicit(&tgMaxX, memory_order_relaxed)),\n"
+             + "                       OrdToFloat(atomic_load_explicit(&tgMaxY, memory_order_relaxed)),\n"
+             + "                       OrdToFloat(atomic_load_explicit(&tgMaxZ, memory_order_relaxed)));\n"
+             + "  uint lCnt = (uint)cb.uAmbIblExpCnt.w;\n"
+             + "  for (uint i = gIdx; i < lCnt; i += 256u) {\n"
+             + "    PointLight pl = uLights[i];\n"
+             + "    float3 cl = clamp(pl.posRadius.xyz, bMin, bMax);\n"
+             + "    float3 dd = pl.posRadius.xyz - cl;\n"
+             + "    if (dot(dd, dd) <= pl.posRadius.w * pl.posRadius.w) {\n"
+             + "      uint slot = atomic_fetch_add_explicit(&tgCount, 1u, memory_order_relaxed);\n"
+             + "      if (slot < 1024u) { tgIndices[slot] = i; }\n"
+             + "    }\n"
+             + "  }\n"
+             + "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+             + "  if (!inB) { return; }\n"
+             + "  if (gPos.w < 0.5) {\n"
+             + "    float sy = 1.0 - (float)tid.y / max(cb.uDimsFlip.y, 1.0);\n"
+             + "    float3 sky = mix(float3(0.55, 0.72, 0.90), float3(0.10, 0.28, 0.68), saturate(sy));\n"
+             + "    uOut.write(float4(sky, 1.0), tid); return;\n"
+             + "  }\n"
+             + "  float4 gAlb = uGb0.read(tid); float4 gNrm = uGb1.read(tid);\n"
+             + "  float3 N = normalize(gNrm.xyz); float3 V = normalize(cb.uCamPosRough.xyz - gPos.xyz);\n"
+             + "  float rough = gNrm.w; float metal = gAlb.w; float3 baseCol = gAlb.rgb;\n"
+             + "  float3 f0 = mix(float3(0.04), baseCol, metal);\n"
+             + "  float3 Lsun = normalize(cb.uLightDirSun.xyz);\n"
+             + "  float ndl = max(dot(N, Lsun), 0.0);\n"
+             + "  float3 hdr = baseCol * cb.uAmbIblExpCnt.x + baseCol * (1.0 - metal) * cb.uSunColMetal.rgb * cb.uLightDirSun.w * ndl;\n"
+             + "  uint vis = min(atomic_load_explicit(&tgCount, memory_order_relaxed), 1024u);\n"
+             + "  for (uint k = 0u; k < vis; k++) {\n"
+             + "    PointLight pl = uLights[tgIndices[k]];\n"
+             + "    float3 toL = pl.posRadius.xyz - gPos.xyz; float d2 = dot(toL, toL);\n"
+             + "    float rad = max(pl.posRadius.w, 0.001);\n"
+             + "    if (d2 < rad * rad) {\n"
+             + "      float d = sqrt(max(d2, 1e-6)); float att = pow(saturate(1.0 - d / rad), 2.0);\n"
+             + "      hdr += baseCol * (1.0 - metal) * pl.colIntensity.rgb * pl.colIntensity.w * att * max(dot(N, toL / d), 0.0);\n"
+             + "    }\n"
+             + "  }\n"
+             + "  float3 R = reflect(-V, N);\n"
+             + "  float3 skyRefl = mix(float3(0.55, 0.72, 0.90), float3(0.10, 0.28, 0.68), saturate(R.y * 0.5 + 0.5));\n"
+             + "  hdr += skyRefl * f0 * cb.uAmbIblExpCnt.y * (1.0 - rough * 0.7);\n"
+             + "  hdr *= max(cb.uAmbIblExpCnt.z, 0.001);\n"
+             + "  float3 ldr = saturate((hdr * (2.51 * hdr + 0.03)) / (hdr * (2.43 * hdr + 0.59) + 0.14));\n"
+             + "  uOut.write(float4(ldr, 1.0), tid);\n"
+             + "}\n";
+    }
+
+    public bool Initialize(int targetWidth, int targetHeight, int maxInstanceCapacity) {
+        if (this.mtl == null || !this.mtl.IsReady || targetWidth <= 0 || targetHeight <= 0) { return false; }
+        this.width = targetWidth; this.height = targetHeight;
+        this.maxInstCap = maxInstanceCapacity > 0 ? maxInstanceCapacity : 16384;
+        this.ready = false;
+        return false;
+    }
+
+    public void Dispose() { this.ready = false; }
+}

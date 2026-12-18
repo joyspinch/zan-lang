@@ -1,0 +1,87 @@
+// VulkanFrameRing3D.zan: 纯 Zan 原生 Vulkan 1.4 三帧并行（Triple Frames-in-Flight）异步指令环与每槽上传缓冲管理。
+//
+// 封装 VulkanDevice3D 的 3 槽独立 CommandBuffer + Fence 流水线，搭配 3 份独立每帧上传缓冲：
+//   - 提交第 N 帧仅等待第 (N - 3) 槽位 Fence，消除每帧 vkQueueWaitIdle / vkDeviceWaitIdle 气泡；
+//   - 每槽持有独立 Upload Buffer，支持 CPU 与 GPU 无锁并行写入每帧 Uniform/粒子/实例参数。
+
+using System;
+using Zan.Render3D.Rhi;
+
+namespace Zan.Render3D.Rhi.Vulkan;
+
+public sealed class VulkanFrameRing3D {
+    public const int FrameCount = 3;
+
+    private VulkanDevice3D vk;
+    private bool ready;
+    private long[] slotUploadBuffers;
+    private long sliceBytes;
+    private long submittedFrames;
+    private int lastSlot;
+
+    public VulkanFrameRing3D(VulkanDevice3D device) {
+        this.vk = device;
+        this.slotUploadBuffers = new long[FrameCount];
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public long SliceBytes { get { return this.sliceBytes; } }
+    public long SubmittedFrameCount { get { return this.submittedFrames; } }
+    public int LastUsedSlot { get { return this.lastSlot; } }
+
+    public bool Initialize(long perFrameUploadBytes) {
+        if (this.vk == null || !this.vk.IsReady) { return false; }
+        this.Dispose();
+        long sz = perFrameUploadBytes > 0L ? ((perFrameUploadBytes + 255L) & ~255L) : 65536L;
+        if (sz < 4096L) { sz = 4096L; }
+        this.sliceBytes = sz;
+
+        for (int i = 0; i < FrameCount; i = i + 1) {
+            long h = this.vk.CreateBuffer(sz, GpuBufferUsage3D.Upload);
+            if (h == 0L) { this.Dispose(); return false; }
+            this.slotUploadBuffers[i] = h;
+        }
+        this.submittedFrames = 0L;
+        this.lastSlot = 0;
+        this.ready = true;
+        return true;
+    }
+
+    public long SlotBufferHandle(int slot) {
+        if (slot < 0 || slot >= FrameCount || this.slotUploadBuffers == null) { return 0L; }
+        return this.slotUploadBuffers[slot];
+    }
+
+    // 异步录制并提交至三帧并发环（无每帧 WaitIdle）。
+    public bool SubmitPipelined(Action<int, nint, long> record) {
+        if (!this.ready || record == null) { return false; }
+        int usedSlot = 0;
+        bool ok = this.vk.SubmitCommandPipelined((nint cmd) => {
+            int curSlot = (int)(this.submittedFrames % (long)FrameCount);
+            record(curSlot, cmd, this.slotUploadBuffers[curSlot]);
+        }, out usedSlot);
+        if (ok) {
+            this.lastSlot = usedSlot;
+            this.submittedFrames = this.submittedFrames + 1L;
+        }
+        return ok;
+    }
+
+    public void FlushAll() {
+        if (!this.ready || this.vk == null) { return; }
+        this.vk.FlushFramesInFlight();
+    }
+
+    public void Dispose() {
+        if (this.ready) { this.FlushAll(); }
+        this.ready = false;
+        if (this.vk != null && this.slotUploadBuffers != null) {
+            for (int i = 0; i < FrameCount; i = i + 1) {
+                if (this.slotUploadBuffers[i] != 0L) {
+                    this.vk.DestroyBuffer(this.slotUploadBuffers[i]);
+                    this.slotUploadBuffers[i] = 0L;
+                }
+            }
+        }
+    }
+}

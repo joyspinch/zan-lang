@@ -1,0 +1,399 @@
+using System;
+using System.IO;
+using System.Threading;
+
+namespace System.Diagnostics;
+
+// 跨平台进程启动器，支持捕获输出。
+// Windows 捕获使用匿名管道，POSIX（Linux/macOS）上使用 popen/pclose。
+// // 安全提示：RunCapture / Run / PipeOpen 通过
+// 系统 shell（cmd.exe 或 /bin/sh -c）执行其参数，因此命令中的 shell 元字符
+// 会被解释。切勿用不可信或未经清理的
+// 输入构造这些命令——否则会招致命令注入。只传入可信、完全
+// 可控的命令字符串。（不经 shell、基于 argv 的启动器才是处理不可信参数的
+// 安全之选，使用 RunSafe / CaptureSafe / StartDetachedSafe。）
+public partial class Process {
+    [DllImport("crt")]
+    private static extern long fread(string buf, long size, long count, nint fp);
+
+    [DllImport("crt")]
+    private static extern int fputs(string s, nint fp);
+
+    [DllImport("crt")]
+    private static extern int fflush(nint fp);
+
+    // 仅将 HTTP(S) 链接交给系统浏览器。文件和目录请用 OpenPath。
+    // 不等待处理器退出，不经 shell 解释 URI；无效输入或不支持的平台返回 false。
+    public static bool OpenUrl(string url) {
+        if (!Process.ValidUri(url)) { return false; }
+        return Process.OpenTarget(url);
+    }
+
+    // 将现有文件或目录交给系统关联程序。相对路径按当前目录解析；
+    // 成功启动处理器返回 true，不等待其退出；路径无效或不存在返回 false。
+    public static bool OpenPath(string path) {
+        if (path == null || path == "") { return false; }
+        for (int i = 0; i < path.Length; i = i + 1) {
+            if ((path[i] & 255) == 0) { return false; }
+        }
+        try {
+            string absolute = Path.GetFullPath(path);
+            if (!File.Exists(absolute) && !Directory.Exists(absolute)) { return false; }
+            return Process.OpenTarget(absolute);
+        } catch (ArgumentException ex) {
+            // 无效路径属于 bool 启动契约的失败值。
+            return false;
+        } catch (IOException ex) {
+            // 当前目录或完整路径查询失败也属于启动失败。
+            return false;
+        }
+    }
+
+    private static bool ValidUri(string url) {
+        if (url == null || url == "") { return false; }
+        int colon = url.IndexOf("://");
+        if (colon != 4 && colon != 5) { return false; }
+        string scheme = url.Substring(0, colon).ToLower();
+        if (scheme != "https" && scheme != "http") { return false; }
+        int start = colon + 3;
+        if (start >= url.Length) { return false; }
+        int first = url[start] & 255;
+        if (first == 47 || first == 63 || first == 35 || first == 58) { return false; }
+        for (int i = start; i < url.Length; i = i + 1) {
+            int c = url[i] & 255;
+            if (c <= 32 || c == 127 || c == 92) { return false; }
+        }
+        return true;
+    }
+
+    private static bool OpenTarget(string target) {
+        #if WINDOWS
+        nint operation = Wide.Of("open");
+        nint value = Wide.Of(target);
+        try {
+            return Process.WinShellExecute(0, operation, value, 0, 0, 1) > 32;
+        } finally {
+            Wide.Free(value);
+            Wide.Free(operation);
+        }
+        #elif MACOS
+        List<string> args = new List<string>();
+        args.Add("--");
+        args.Add(target);
+        return Process.StartDetachedSafe("/usr/bin/open", args) == 0;
+        #elif LINUX && !ANDROID && !OHOS
+        List<string> args = new List<string>();
+        args.Add(target);
+        return Process.StartDetachedSafe("xdg-open", args) == 0;
+        #else
+        return false;
+        #endif
+    }
+
+    // 打开进程管道。
+    private static nint PipeOpen(string cmd, string mode) {
+        return plat_popen(cmd, mode);
+    }
+
+    // 关闭进程管道。
+    private static int PipeClose(nint fp) {
+        return plat_pclose(fp);
+    }
+
+    // 打开一个持久交互式 shell 会话，其 stdin 即此管道。
+    // stdout/stderr 重定向请写在 `cmd` 里（管道只
+    // 负责喂入输入），例如 Windows 上 `cmd /q /k >>"session.log" 2>&1`
+    // 或 POSIX 上 `sh >>"session.log" 2>&1`，再流式读取日志文件
+    // 以获取输出。返回供 ShellSend/ShellClose 使用的管道句柄，出错时为 0。
+    // 安全提示：命令及发送的每一行都会经系统 shell 执行。
+    public static nint ShellOpen(string cmd) {
+        return plat_popen(cmd, "w");
+    }
+
+    // 向交互式 shell 会话发送一条命令行。
+    public static void ShellSend(nint fp, string line) {
+        if (fp == 0) { return; }
+        fputs(line, fp);
+        fputs("\n", fp);
+        fflush(fp);
+    }
+
+    // 关闭交互式 shell 会话（发送 EOF 并等待）。
+    public static int ShellClose(nint fp) {
+        if (fp == 0) { return 0 - 1; }
+        return plat_pclose(fp);
+    }
+
+    // 从 8 字节缓冲区读取小端句柄/指针（平台中立；Windows 读
+    // PROCESS_INFORMATION，POSIX 读 CaptureSafe 的指针出参）。
+    private static nint WinHandleAt(byte[] pi, int off) {
+        // 直接解码位模式，避免读完第八字节后乘数更新到 2^64。
+        return (nint)BitConverter.ToInt64(pi, off);
+    }
+
+    private static ProcessResult CaptureShellImpl(string cmd) {
+        #if WINDOWS
+        return WinCaptureShell(cmd);
+        #else
+        return PosixCaptureShell(cmd);
+        #endif
+    }
+
+    // 【已淘汰】运行命令并将 stdout+stderr 按行捕获。
+    // 存在 Shell 注入风险，请改用 Process.CaptureSafe(exe, args)。
+    public static List<string> RunCapture(string cmd) {
+        return Process.CaptureShellImpl(cmd).lines;
+    }
+
+    /// Context-aware S6 overload: splits literal template chunks into argv without shell invocation.
+    public static List<string> RunCapture(ArgvInterpolation cmd) {
+        return Process.Capture(cmd).lines;
+    }
+
+    // 【已淘汰】运行命令，捕获 stdout+stderr 并保留退出码。
+    // 存在 Shell 注入风险，请改用 Process.CaptureSafe(exe, args)。
+    public static ProcessResult Capture(string cmd) {
+        return Process.CaptureShellImpl(cmd);
+    }
+
+    /// Context-aware S6 overload: executes directly via CaptureSafe without invoking a shell.
+    public static ProcessResult Capture(ArgvInterpolation cmd) {
+        if (cmd == null || cmd.Executable.Length == 0) {
+            ProcessResult empty = new ProcessResult();
+            empty.exitCode = 0 - 1;
+            return empty;
+        }
+        return Process.CaptureSafe(cmd.Executable, cmd.Arguments);
+    }
+
+    // 异步运行命令并捕获输出（建议优先改用 CaptureSafeAsync 二进制参数安全启动）。
+    public static async Task<List<string>> RunCaptureAsync(string cmd) {
+        TaskCompletionSource<List<string>> tcs = new TaskCompletionSource<List<string>>();
+        Task.Run(delegate () {
+            try {
+                tcs.SetResult(Process.CaptureShellImpl(cmd).lines);
+            } catch (Exception ex) {
+                tcs.SetException(ex);
+            }
+        });
+        return await tcs.Task;
+    }
+
+    // 【已淘汰】通过系统 shell 运行命令并返回退出码。
+    // 阻塞调用线程且存在严重的 Shell 注入风险，请改用 Process.RunSafe(exe, args)。
+    public static int Run(string cmd) {
+        #if WINDOWS
+        return WinSpawn(cmd, true);
+        #else
+        List<string> shArgs = new List<string>();
+        shArgs.Add("-c");
+        shArgs.Add(cmd);
+        return Process.RunSafe("/bin/sh", shArgs);
+        #endif
+    }
+
+    /// Context-aware S6 overload: executes directly via RunSafe without invoking a shell.
+    public static int Run(ArgvInterpolation cmd) {
+        if (cmd == null || cmd.Executable.Length == 0) { return 0 - 1; }
+        return Process.RunSafe(cmd.Executable, cmd.Arguments);
+    }
+
+    // 【已淘汰】通过系统 shell 启动命令但不等待其结束。
+    // 存在 Shell 注入风险且会在 Windows 上堆积 cmd.exe/conhost.exe 进程，请改用 Process.StartDetachedSafe(exe, args)。
+    public static int RunDetached(string cmd) {
+        #if WINDOWS
+        return WinSpawn(cmd, false);
+        #else
+        List<string> shArgs = new List<string>();
+        shArgs.Add("-c");
+        shArgs.Add(cmd);
+        return Process.StartDetachedSafe("/bin/sh", shArgs);
+        #endif
+    }
+
+    /// Context-aware S6 overload: launches directly via StartDetachedSafe without invoking a shell.
+    public static int RunDetached(ArgvInterpolation cmd) {
+        if (cmd == null || cmd.Executable.Length == 0) { return 0 - 1; }
+        return Process.StartDetachedSafe(cmd.Executable, cmd.Arguments);
+    }
+
+    // 直接启动一个程序，不经过 shell，可选把
+    // stdout/stderr 追加重定向到 `logPath`（为 "" 时丢弃输出）。
+    // 启动成功返回 0，失败返回 -1。POSIX 等最终 exec 成功后才返回，
+    // 日志重定向失败也返回 -1；目标退出码（包括 127）不影响启动结果。
+    public static int StartProgram(string exe, string logPath) {
+        #if WINDOWS
+        return WinStartProgram(exe, logPath);
+        #else
+        return PlatProcStartProgramSafe(exe, logPath);
+        #endif
+    }
+
+    // 安全转义单个命令行参数，防止参数被拆分或注入（符合 Windows 命令行解析规则）。
+    public static string QuoteArg(string arg) {
+        if (arg == null || arg.Length == 0) { return "\"\""; }
+        bool needQuotes = false;
+        int len = arg.Length;
+        for (int i = 0; i < len; i = i + 1) {
+            int c = arg[i] & 255;
+            if (c == 32 || c == 9 || c == 34 || c == 10 || c == 13) { // space, tab, quote, newline
+                needQuotes = true;
+                break;
+            }
+        }
+        if (!needQuotes) { return arg; }
+        StringBuilder sb = new StringBuilder();
+        sb.Append("\"");
+        int backslashes = 0;
+        int segStart = 0;
+        for (int i = 0; i < len; i = i + 1) {
+            int c = arg[i] & 255;
+            if (c == 92) { // '\\'
+                if (i > segStart) { sb.Append(arg.Substring(segStart, i - segStart)); }
+                backslashes = backslashes + 1;
+                segStart = i + 1;
+            } else if (c == 34) { // '\"'
+                if (i > segStart) { sb.Append(arg.Substring(segStart, i - segStart)); }
+                for (int b = 0; b < backslashes * 2 + 1; b = b + 1) {
+                    sb.Append("\\");
+                }
+                sb.Append("\"");
+                backslashes = 0;
+                segStart = i + 1;
+            } else if (backslashes > 0) {
+                for (int b = 0; b < backslashes; b = b + 1) {
+                    sb.Append("\\");
+                }
+                backslashes = 0;
+                segStart = i;
+            }
+        }
+        if (len > segStart) { sb.Append(arg.Substring(segStart, len - segStart)); }
+        for (int b = 0; b < backslashes * 2; b = b + 1) {
+            sb.Append("\\");
+        }
+        sb.Append("\"");
+        return sb.ToString();
+    }
+
+    // 将命令行程序路径与安全参数数组构造为规范的 Windows 命令行。
+    public static string BuildCommandLine(string exe, List<string> args) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(QuoteArg(exe));
+        if (args != null) {
+            for (int i = 0; i < args.Count; i = i + 1) {
+                sb.Append(" ");
+                sb.Append(QuoteArg(args[i]));
+            }
+        }
+        return sb.ToString();
+    }
+
+    private static List<string> ArgumentList(string[] args) {
+        List<string> result = new List<string>();
+        if (args != null) {
+            for (int i = 0; i < args.Length; i = i + 1) { result.Add(args[i]); }
+        }
+        return result;
+    }
+
+    // 每个参数独立传给子进程，保留空串和空格。
+    public static int RunSafe(string exe, params string[] args) {
+        return Process.RunSafe(exe, Process.ArgumentList(args), -1);
+    }
+
+    public static ProcessResult CaptureSafe(string exe, params string[] args) {
+        return Process.CaptureSafe(exe, Process.ArgumentList(args), -1);
+    }
+
+    // 直接执行指定的程序及参数数组，不经过 shell。
+    public static int RunSafe(string exe, List<string> args) {
+        return Process.RunSafe(exe, args, 0 - 1);
+    }
+
+    /// Execute an argument vector and preserve stdin, stdout and stderr independently.
+    public static int RunWithStandardStreams(string exe, List<string> args) {
+        #if WINDOWS
+        return RunWindows(exe, args, 0 - 1, true);
+        #else
+        return RunSafe(exe, args);
+        #endif
+    }
+
+    // 支持超时限制的 RunSafe（timeoutMs <= 0 表示无限等待；超时主动终止子进程防止宿主挂死）。
+    public static int RunSafe(string exe, List<string> args, int timeoutMs) {
+        #if WINDOWS
+        return RunWindows(exe, args, timeoutMs, false);
+        #else
+        return PosixRunSafe(exe, args, timeoutMs);
+        #endif
+    }
+
+    // 独立启动外部进程（不等待其退出，不阻塞当前线程，不经过 shell，安全无注入）。
+    public static int StartDetachedSafe(string exe, List<string> args) {
+        #if WINDOWS
+        return WinStartDetachedSafe(exe, args);
+        #else
+        return PosixStartDetachedSafe(exe, args);
+        #endif
+    }
+
+    // 通过直接进程管道启动程序并捕获 stdout/stderr 输出（不经过 shell，绝对安全）。
+    public static ProcessResult CaptureSafe(string exe, List<string> args) {
+        return Process.CaptureSafe(exe, args, 0 - 1);
+    }
+
+    // timeoutMs <= 0（默认 -1）无限等待；正值限制启动、读输出及等待退出的总时间。
+    // 超时返回 exitCode=-1，终止并回收直接子进程，保留已读取和当时已缓冲的输出。
+    // 不等待仍持有输出管道的后代进程；本方法不承诺终止整个进程树。
+    public static ProcessResult CaptureSafe(string exe, List<string> args, int timeoutMs) {
+        #if WINDOWS
+        return WinCaptureSafe(exe, args, timeoutMs);
+        #else
+        return PosixCaptureSafe(exe, args, timeoutMs);
+        #endif
+    }
+
+    // 异步安全执行并读取完整输出，纯事件驱动，不占用调用线程，不依赖渲染帧推进。
+    public static async Task<ProcessResult> CaptureSafeAsync(string exe, List<string> args) {
+        TaskCompletionSource<ProcessResult> tcs = new TaskCompletionSource<ProcessResult>();
+        Task.Run(delegate () {
+            try {
+                ProcessResult res = CaptureSafe(exe, args);
+                tcs.SetResult(res);
+            } catch (Exception ex) {
+                tcs.SetException(ex);
+            }
+        });
+        return await tcs.Task;
+    }
+
+    // 按换行符拆分文本。
+    public static List<string> SplitLines(string text) {
+        List<string> lines = new List<string>();
+        if (text == null || text.Length == 0) { return lines; }
+        int len = text.Length;
+        int start = 0;
+        for (int i = 0; i < len; i = i + 1) {
+            int c = text[i] & 255;
+            if (c == 10) { // '\n'
+                int end = i;
+                if (end > start && (text[end - 1] & 255) == 13) {
+                    end = end - 1;
+                }
+                lines.Add(text.Substring(start, end - start));
+                start = i + 1;
+            }
+        }
+        if (start < len) {
+            int end = len;
+            if (end > start && (text[end - 1] & 255) == 13) {
+                end = end - 1;
+            }
+            if (end > start) {
+                lines.Add(text.Substring(start, end - start));
+            }
+        }
+        return lines;
+    }
+}

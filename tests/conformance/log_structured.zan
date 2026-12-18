@@ -1,0 +1,102 @@
+using System;
+using System.IO;
+using System.Diagnostics;
+using Zan.Diagnostics;
+
+namespace Conf;
+
+class Prog {
+    static void Main() {
+        string dir = Path.GetTempPath() + "zan_log_structured_" + Convert.ToString(ProcessHost.Pid());
+        Log.Configure(dir, "structured-{pid}.log", Log.INFO);
+        Log.EchoToConsole(false);
+
+        // 注册表是实例级的：使用者持有，生命周期跟着使用者走
+        LogHub hub = LogHub.WithProcessSinks();
+        MemoryLogSink mem = new MemoryLogSink(16);
+        hub.AddSink(mem);
+
+        // 1. 分类 + 结构化字段
+        Logger log = hub.Logger("app");
+        log.Info("hello", Logger.Fields("k", "v", "n", "1"));
+        LogEvent e1 = mem.Last();
+        bool b1 = e1 != null && e1.category == "app" && e1.message == "hello";
+        bool b2 = e1 != null && e1.Field("k") == "v" && e1.Field("n") == "1"
+            && e1.HasField("k") && !e1.HasField("zz") && e1.Field("zz") == "";
+        Console.WriteLine(b1 && b2);
+
+        // 2. 级别过滤：DEBUG 低于全局 INFO，应被丢弃
+        int before = mem.Count();
+        log.Debug("dropped");
+        bool b3 = mem.Count() == before;
+        Console.WriteLine(b3);
+
+        // 3. 作用域：压栈期间的事件带作用域，出栈后不带
+        hub.BeginScope("req-1");
+        log.Warn("scoped");
+        LogEvent e2 = mem.Last();
+        bool b4 = e2 != null && e2.ScopeCount() == 1 && e2.scopes[0] == "req-1";
+        hub.EndScope();
+        log.Warn("unscoped");
+        LogEvent e3 = mem.Last();
+        bool b5 = e3 != null && e3.ScopeCount() == 0;
+        Console.WriteLine(b4 && b5);
+
+        // 4. 链路传播：事件带上当前 Activity 的 trace/span
+        Activity act = Activity.Start("span-1");
+        log.Error("in-trace");
+        LogEvent e4 = mem.Last();
+        bool b6 = e4 != null && e4.traceId == act.traceId && e4.spanId == act.spanId;
+        act.Stop();
+        Console.WriteLine(b6);
+
+        // 5. 事件是值对象：WithField 不改原事件
+        LogEvent baseEv = new LogEvent(Log.INFO, "cat", "msg");
+        LogEvent derived = baseEv.WithField("a", "1");
+        bool b7 = !baseEv.HasField("a") && derived.HasField("a") && derived.Field("a") == "1";
+        Console.WriteLine(b7);
+
+        // 6. JSON 渲染：分类/字段进 JSON；控制字符必须被转义
+        //    （手拼转义表会漏掉 U+0001 这类控制字符，产出非法 JSON）
+        string json = LogFormatter.Json(derived);
+        bool b8 = json.Contains("\"category\":\"cat\"") && json.Contains("\"fields\":{\"a\":\"1\"}");
+        bool b9 = !Log.EscapeJson("x\u0001y").Contains("\u0001");
+        Console.WriteLine(b8 && b9);
+
+        // 7. 文本渲染含分类与字段
+        string text = LogFormatter.Text(derived);
+        bool b10 = text.Contains("[cat]") && text.Contains("a=1");
+        Console.WriteLine(b10);
+
+        // 8. 落地端注册表
+        bool b11 = hub.SinkCount() == 1 && hub.SinkNames()[0] == "memory";
+        bool b12 = hub.RemoveSink(mem) && hub.SinkCount() == 0;
+        Console.WriteLine(b11 && b12);
+
+        // 9. 内存 sink 的环形容量：超出丢最旧
+        MemoryLogSink ring = new MemoryLogSink(2);
+        ring.Write(new LogEvent(Log.INFO, "c", "m1"));
+        ring.Write(new LogEvent(Log.INFO, "c", "m2"));
+        ring.Write(new LogEvent(Log.INFO, "c", "m3"));
+        LogEvent r0 = ring.At(0);
+        LogEvent r1 = ring.Last();
+        bool b13 = ring.Count() == 2 && r0 != null && r1 != null
+            && r0.message == "m2" && r1.message == "m3";
+        Console.WriteLine(b13);
+
+        // 10. 进程级文件落地也吃到了结构化事件
+        string path = Log.CurrentPath();
+        string content = File.ReadAllText(path);
+        bool b14 = content.Contains("[app]");
+        Console.WriteLine(b14);
+
+        // 11. 收尾：清空注册表与作用域栈
+        hub.Shutdown();
+        bool b15 = hub.SinkCount() == 0 && hub.ScopeDepth() == 0;
+        Console.WriteLine(b15);
+
+        // cleanup
+        if (File.Exists(path)) { File.Delete(path); }
+        if (Directory.Exists(dir)) { Directory.Delete(dir); }
+    }
+}

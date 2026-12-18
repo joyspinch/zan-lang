@@ -1,0 +1,353 @@
+// WebpContainer.zan: RIFF/WebP container handling for the pure-Zan decoder —
+// simple (VP8 / VP8L) and extended (VP8X) files, the ALPH alpha chunk
+// (uncompressed or VP8L-compressed, with none/horizontal/vertical/gradient
+// unfiltering) and animations (ANIM / ANMF) composited onto the canvas with
+// libwebp WebPAnimDecoder semantics: transparent background, key-frame
+// detection, non-premultiplied alpha blending and dispose-to-background.
+
+using System;
+
+namespace Zan.Drawing.Imaging.Codecs;
+
+internal class WebpAnmf {
+    public int X;
+    public int Y;
+    public int Width;
+    public int Height;
+    public int Duration;
+    public bool DisposeToBackground;
+    public bool Blend;
+    public bool HasAlpha;
+    public int DataStart;
+    public int DataEnd;
+}
+
+internal static class WebpContainer {
+    private const int FlagAnimation = 0x02;
+
+    private static int ReadU24(byte[] d, int o) {
+        return (d[o] & 255) | ((d[o + 1] & 255) << 8) | ((d[o + 2] & 255) << 16);
+    }
+
+    private static bool Is(byte[] d, int o, int c0, int c1, int c2, int c3) {
+        return (d[o] & 255) == c0 && (d[o + 1] & 255) == c1 && (d[o + 2] & 255) == c2 && (d[o + 3] & 255) == c3;
+    }
+
+    // RIFF payload end, clamped to the buffer; -1 when the file is not WebP.
+    private static int RiffLimit(byte[] data) {
+        if (!WebpCodec.IsWebp(data)) {
+            return -1;
+        }
+        long riffEnd = 8L + (long)WebpCodec.ReadUInt32LE(data, 4);
+        return riffEnd < (long)data.Length ? (int)riffEnd : data.Length;
+    }
+
+    // Size of the chunk at pos with its payload inside limit, or -1.
+    private static int ChunkSize(byte[] data, int pos, int limit) {
+        if (pos + 8 > limit) {
+            return -1;
+        }
+        long size = (long)WebpCodec.ReadUInt32LE(data, pos + 4);
+        if ((long)pos + 8L + size > (long)limit) {
+            return -1;
+        }
+        return (int)size;
+    }
+
+    private static int NextChunk(int pos, int size) {
+        return pos + 8 + size + (size & 1);
+    }
+
+    // Decodes one image from a chunk sequence [pos, limit): an optional ALPH
+    // followed by VP8, or a VP8L. Output is straight-alpha RGBA.
+    private static DecodedImage DecodeImageChunks(byte[] data, int pos, int limit, out bool hasAlpha) {
+        hasAlpha = false;
+        int alphStart = -1;
+        int alphEnd = -1;
+        while (pos + 8 <= limit) {
+            int size = WebpContainer.ChunkSize(data, pos, limit);
+            if (size < 0) {
+                return null;
+            }
+            int ds = pos + 8;
+            int de = ds + size;
+            if (WebpContainer.Is(data, pos, 65, 76, 80, 72)) {          // "ALPH"
+                if (alphStart < 0) {
+                    alphStart = ds;
+                    alphEnd = de;
+                }
+            } else if (WebpContainer.Is(data, pos, 86, 80, 56, 76)) {   // "VP8L"
+                int w = 0;
+                int h = 0;
+                uint[] argb = WebpCodec.DecodeVp8lArgb(data, ds, de, false, ref w, ref h);
+                if (argb == null) {
+                    return null;
+                }
+                hasAlpha = size >= 5 && ((data[ds + 4] >> 4) & 1) != 0;
+                return DecodedImage.FromArgb32(w, h, argb, w);
+            } else if (WebpContainer.Is(data, pos, 86, 80, 56, 32)) {   // "VP8 "
+                hasAlpha = alphStart >= 0;
+                return WebpContainer.DecodeLossy(data, ds, de, alphStart, alphEnd);
+            }
+            pos = WebpContainer.NextChunk(pos, size);
+        }
+        return null;
+    }
+
+    private static DecodedImage DecodeLossy(byte[] data, int start, int end, int alphStart, int alphEnd) {
+        WebpVp8Decoder dec = new WebpVp8Decoder();
+        if (!dec.Decode(data, start, end)) {
+            return null;
+        }
+        DecodedImage img = new DecodedImage(dec.Width, dec.Height);
+        if (!img.IsValid()) {
+            return null;
+        }
+        WebpYuv.ToRgba(dec, img.Pixels);
+        if (alphStart >= 0) {
+            byte[] alpha = WebpContainer.DecodeAlpha(data, alphStart, alphEnd, dec.Width, dec.Height);
+            if (alpha == null) {
+                return null;
+            }
+            byte[] px = img.Pixels;
+            int n = dec.Width * dec.Height;
+            for (int i = 0; i < n; i = i + 1) {
+                px[i * 4 + 3] = alpha[i];
+            }
+        }
+        return img;
+    }
+
+    // ALPH payload: 1 header byte (method / filter / pre-processing), then raw
+    // or VP8L-compressed (green channel) samples, then spatial unfiltering.
+    private static byte[] DecodeAlpha(byte[] data, int start, int end, int width, int height) {
+        if (end - start <= 1) {
+            return null;
+        }
+        int hdr = data[start] & 255;
+        int method = hdr & 3;
+        int filter = (hdr >> 2) & 3;
+        int preProcessing = (hdr >> 4) & 3;
+        int reserved = (hdr >> 6) & 3;
+        if (method > 1 || preProcessing > 1 || reserved != 0) {
+            return null;
+        }
+        int n = width * height;
+        byte[] plane = new byte[n];
+        if (method == 0) {
+            if (end - start - 1 < n) {
+                return null;
+            }
+            NativeMemory.Copy((nint)plane, (nint)data + (nint)(start + 1), n);
+        } else {
+            int w = width;
+            int h = height;
+            uint[] argb = WebpCodec.DecodeVp8lArgb(data, start + 1, end, true, ref w, ref h);
+            if (argb == null) {
+                return null;
+            }
+            for (int i = 0; i < n; i = i + 1) {
+                plane[i] = (byte)((argb[i] >> 8) & 255U);
+            }
+        }
+        WebpYuv.Unfilter(filter, plane, width, height);
+        return plane;
+    }
+
+    public static DecodedImage DecodeStill(byte[] data) {
+        int limit = WebpContainer.RiffLimit(data);
+        if (limit < 0) {
+            return null;
+        }
+        int size = WebpContainer.ChunkSize(data, 12, limit);
+        if (size < 0) {
+            return null;
+        }
+        if (WebpContainer.Is(data, 12, 86, 80, 56, 88)) {               // "VP8X"
+            if (size < 10) {
+                return null;
+            }
+            if (((data[20] & 255) & WebpContainer.FlagAnimation) != 0) {
+                GifAnimation anim = WebpContainer.DecodeAnimation(data);
+                if (anim == null || anim.Frames.Count == 0) {
+                    return null;
+                }
+                return anim.Frames[0].Image;
+            }
+        }
+        bool hasAlpha = false;
+        return WebpContainer.DecodeImageChunks(data, 12, limit, out hasAlpha);
+    }
+
+    private static uint BlendPixelNonPremult(uint src, uint dst) {
+        uint srcA = (src >> 24) & 255U;
+        if (srcA == 0U) {
+            return dst;
+        }
+        uint dstA = (dst >> 24) & 255U;
+        uint dstFactorA = ((dstA * (256U - srcA)) >> 8) & 255U;
+        uint blendA = (srcA + dstFactorA) & 255U;
+        ulong scale = (1UL << 24) / (ulong)blendA;
+        uint outPx = blendA << 24;
+        for (int shift = 0; shift < 24; shift = shift + 8) {
+            ulong sc = (ulong)((src >> shift) & 255U);
+            ulong dc = (ulong)((dst >> shift) & 255U);
+            ulong blended = ((sc * (ulong)srcA + dc * (ulong)dstFactorA) * scale) >> 24;
+            outPx = outPx | ((uint)(blended & 255UL) << shift);
+        }
+        return outPx;
+    }
+
+    private static bool ParseAnmf(byte[] data, int ds, int size, int canvasW, int canvasH, WebpAnmf f) {
+        if (size < 16) {
+            return false;
+        }
+        f.X = WebpContainer.ReadU24(data, ds) * 2;
+        f.Y = WebpContainer.ReadU24(data, ds + 3) * 2;
+        f.Width = WebpContainer.ReadU24(data, ds + 6) + 1;
+        f.Height = WebpContainer.ReadU24(data, ds + 9) + 1;
+        f.Duration = WebpContainer.ReadU24(data, ds + 12);
+        int flags = data[ds + 15] & 255;
+        f.DisposeToBackground = (flags & 1) != 0;
+        f.Blend = (flags & 2) == 0;
+        f.DataStart = ds + 16;
+        f.DataEnd = ds + size;
+        return f.X + f.Width <= canvasW && f.Y + f.Height <= canvasH;
+    }
+
+    public static GifAnimation DecodeAnimation(byte[] data) {
+        int limit = WebpContainer.RiffLimit(data);
+        if (limit < 0) {
+            return null;
+        }
+        int first = WebpContainer.ChunkSize(data, 12, limit);
+        if (first < 0) {
+            return null;
+        }
+        if (!WebpContainer.Is(data, 12, 86, 80, 56, 88) || first < 10
+            || ((data[20] & 255) & WebpContainer.FlagAnimation) == 0) {
+            DecodedImage still = WebpContainer.DecodeStill(data);
+            if (still == null) {
+                return null;
+            }
+            GifAnimation one = new GifAnimation(still.Width, still.Height, 1);
+            one.Frames.Add(new GifFrame(still, 0, 0, 0, 0));
+            return one;
+        }
+        int canvasW = WebpContainer.ReadU24(data, 24) + 1;
+        int canvasH = WebpContainer.ReadU24(data, 27) + 1;
+        if (!DecodedImage.CheckDimensions(canvasW, canvasH)) {
+            return null;
+        }
+        int loopCount = 0;
+        int n = canvasW * canvasH;
+        uint[] curr = new uint[n];
+        uint[] prevDisposed = new uint[n];
+        GifAnimation anim = null;
+        WebpAnmf prev = new WebpAnmf();
+        WebpAnmf cur = new WebpAnmf();
+        bool prevWasKey = false;
+        int frameNum = 0;
+
+        int pos = WebpContainer.NextChunk(12, first);
+        while (pos + 8 <= limit) {
+            int size = WebpContainer.ChunkSize(data, pos, limit);
+            if (size < 0) {
+                break;
+            }
+            int ds = pos + 8;
+            if (WebpContainer.Is(data, pos, 65, 78, 73, 77) && size >= 6) {          // "ANIM"
+                loopCount = (data[ds + 4] & 255) | ((data[ds + 5] & 255) << 8);
+            } else if (WebpContainer.Is(data, pos, 65, 78, 77, 70)) {                // "ANMF"
+                if (!WebpContainer.ParseAnmf(data, ds, size, canvasW, canvasH, cur)) {
+                    break;
+                }
+                bool frameAlpha = false;
+                DecodedImage fimg = WebpContainer.DecodeImageChunks(data, cur.DataStart, cur.DataEnd, out frameAlpha);
+                if (fimg == null || fimg.Width != cur.Width || fimg.Height != cur.Height) {
+                    break;
+                }
+                cur.HasAlpha = frameAlpha;
+                frameNum = frameNum + 1;
+                if (anim == null) {
+                    anim = new GifAnimation(canvasW, canvasH, loopCount);
+                }
+                WebpContainer.ComposeFrame(curr, prevDisposed, canvasW, canvasH, fimg, cur, prev, frameNum, ref prevWasKey);
+
+                DecodedImage canvasImg = DecodedImage.FromArgb32(canvasW, canvasH, curr, canvasW);
+                anim.Frames.Add(new GifFrame(canvasImg, cur.Duration, cur.X, cur.Y, cur.DisposeToBackground ? 2 : 1));
+
+                // prev_frame_disposed = curr, then clear the frame rect if disposing.
+                NativeMemory.Copy((nint)prevDisposed, (nint)curr, n * 4);
+                if (cur.DisposeToBackground) {
+                    for (int y = 0; y < cur.Height; y = y + 1) {
+                        int row = (cur.Y + y) * canvasW + cur.X;
+                        for (int x = 0; x < cur.Width; x = x + 1) {
+                            prevDisposed[row + x] = 0U;
+                        }
+                    }
+                }
+                WebpAnmf t = prev;
+                prev = cur;
+                cur = t;
+            }
+            pos = WebpContainer.NextChunk(pos, size);
+        }
+        return anim;
+    }
+
+    private static void ComposeFrame(uint[] curr, uint[] prevDisposed, int canvasW, int canvasH,
+        DecodedImage fimg, WebpAnmf cur, WebpAnmf prev, int frameNum, ref bool prevWasKey) {
+        int n = canvasW * canvasH;
+        bool fullCur = cur.Width == canvasW && cur.Height == canvasH;
+        bool isKey = false;
+        if (frameNum == 1) {
+            isKey = true;
+        } else if ((!cur.HasAlpha || !cur.Blend) && fullCur) {
+            isKey = true;
+        } else {
+            isKey = prev.DisposeToBackground
+                && ((prev.Width == canvasW && prev.Height == canvasH) || prevWasKey);
+        }
+        if (isKey) {
+            for (int i = 0; i < n; i = i + 1) {
+                curr[i] = 0U;
+            }
+        } else {
+            NativeMemory.Copy((nint)curr, (nint)prevDisposed, n * 4);
+        }
+
+        // Decoded frame overwrites its rectangle.
+        byte[] px = fimg.Pixels;
+        for (int y = 0; y < cur.Height; y = y + 1) {
+            int row = (cur.Y + y) * canvasW + cur.X;
+            int si = y * cur.Width * 4;
+            for (int x = 0; x < cur.Width; x = x + 1) {
+                curr[row + x] = ((uint)(px[si + 3] & 255) << 24) | ((uint)(px[si] & 255) << 16)
+                    | ((uint)(px[si + 1] & 255) << 8) | (uint)(px[si + 2] & 255);
+                si = si + 4;
+            }
+        }
+
+        if (frameNum > 1 && cur.Blend && !isKey) {
+            bool skipPrevRect = prev.DisposeToBackground;
+            for (int y = 0; y < cur.Height; y = y + 1) {
+                int cy = cur.Y + y;
+                int row = cy * canvasW;
+                bool rowInPrev = skipPrevRect && cy >= prev.Y && cy < prev.Y + prev.Height;
+                for (int x = 0; x < cur.Width; x = x + 1) {
+                    int cx = cur.X + x;
+                    if (rowInPrev && cx >= prev.X && cx < prev.X + prev.Width) {
+                        continue;
+                    }
+                    int idx = row + cx;
+                    uint s = curr[idx];
+                    if ((s >> 24) != 255U) {
+                        curr[idx] = WebpContainer.BlendPixelNonPremult(s, prevDisposed[idx]);
+                    }
+                }
+            }
+        }
+        prevWasKey = isKey;
+    }
+}

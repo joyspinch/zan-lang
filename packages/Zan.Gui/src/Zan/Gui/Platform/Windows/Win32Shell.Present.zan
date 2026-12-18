@@ -1,0 +1,496 @@
+#if WINDOWS
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using Zan.Gui;
+using Zan.Gui.Platform.Windows;
+namespace Zan.Gui.Backend;
+public partial class Win32Shell {
+    // 独占窗口已完成首帧绑定时，由现有垂直同步线程直接通知图层，窗口消息循环可以休眠。
+    private static int vsyncLayer;
+    // 宿主只注册一次静态函数。先安装回调，再通过 vsyncLayer 发布给垂直同步线程。
+    private static Func<int, bool> signalLayer;
+    static void BindDisplaySignal(Func<int, bool> signal) {
+        if (Win32Shell.signalLayer == null) { Win32Shell.signalLayer = signal; }
+    }
+    static void SetDisplayLayer(int sid) { Atomic.Store(ref Win32Shell.vsyncLayer, sid, MemoryOrder.Release); }
+    static bool HasDisplayLayer() { return Atomic.Load(ref Win32Shell.vsyncLayer, MemoryOrder.Acquire) > 0; }
+
+    // 时钟由所有窗口共享。等待显示驱动时不能强制释放工作线程仍会访问的事件。
+    private static int vsyncStopping;
+    private static nint vsyncStopped;
+    private static bool FinishDisplayClock(int timeoutMs) {
+        if (Win32Shell.WaitForSingleObject(vsyncStopped, timeoutMs) != 0) { return false; }
+        Win32Shell.CloseHandle(vsyncEvent);
+        Win32Shell.CloseHandle(vsyncReadyEvent);
+        Win32Shell.CloseHandle(vsyncStopped);
+        vsyncEvent = 0;
+        vsyncReadyEvent = 0;
+        vsyncStopped = 0;
+        displayReady = false;
+        vsyncHealth = null;
+        Atomic.Store(ref vsyncArmed, 0, MemoryOrder.Release);
+        Atomic.Store(ref vsyncFault, 0, MemoryOrder.Release);
+        Atomic.Store(ref vsyncStopping, 0, MemoryOrder.Release);
+        return true;
+    }
+    static void StopDisplayClock() {
+        if (vsyncEvent == 0) { return; }
+        Win32Shell.SetDisplayLayer(0);
+        Atomic.Store(ref vsyncStopping, 1, MemoryOrder.Release);
+        Win32Shell.SetEvent(vsyncEvent);
+        // 驱动超时时不阻塞窗口销毁。下一次开窗预约帧再回收旧事件。
+        Win32Shell.FinishDisplayClock(100);
+    }
+    // vsync 健康：DwmFlush 故障（失败或秒回连击）只触发退避重试，不再永久关闭（见 Win32VsyncHealth）。
+    // vsyncUnavailable 只留给建线程 / 事件失败这类资源级永久故障。
+    static bool RequestDisplayFrame(nint hwnd) {
+        if (hwnd == 0 || BackendWindow.frozenTick || Win32Shell.vsyncUnavailable) { return false; }
+        if (Atomic.Load(ref vsyncStopping, MemoryOrder.Acquire) != 0 && !Win32Shell.FinishDisplayClock(0)) { return false; }
+        if (Win32Shell.vsyncHealth == null) { Win32Shell.vsyncHealth = new Win32VsyncHealth(); }
+        int now = Win32Shell.TickMs();
+        if (Atomic.Exchange(ref Win32Shell.vsyncFault, 0, MemoryOrder.AcqRel) != 0) {
+            Win32Shell.vsyncHealth.NoteFault(now);
+        }
+        if (!Win32Shell.vsyncHealth.Allowed(now)) { return false; }
+        if (!Win32Shell.DwmComposited()) { return false; }
+        if (Win32Shell.vsyncEvent == 0) {
+            Win32Shell.vsyncEvent = Win32Shell.CreateEventW(0, 0, 0, 0);
+            Win32Shell.vsyncReadyEvent = Win32Shell.CreateEventW(0, 0, 0, 0);
+            vsyncStopped = Win32Shell.CreateEventW(0, 0, 0, 0);
+            ThreadStart vsyncBody = Win32Shell.VsyncLoop;
+            if (vsyncEvent == 0 || vsyncReadyEvent == 0 || vsyncStopped == 0 || !Thread.Start(vsyncBody)) {
+                if (vsyncEvent != 0) { Win32Shell.CloseHandle(vsyncEvent); }
+                if (vsyncReadyEvent != 0) { Win32Shell.CloseHandle(vsyncReadyEvent); }
+                if (vsyncStopped != 0) { Win32Shell.CloseHandle(vsyncStopped); }
+                vsyncStopped = 0;
+                vsyncEvent = 0;
+                vsyncReadyEvent = 0;
+                vsyncUnavailable = true;
+                return false;
+            }
+        }
+        // 跟窗口所在显示器的 vblank 走（见 Win32Shell.Window 的分数刷新率段）。
+        Win32Shell.UpdateVsyncClock(hwnd);
+        if (Atomic.Exchange(ref Win32Shell.vsyncArmed, 1, MemoryOrder.AcqRel) == 0) {
+            Win32Shell.SetEvent(Win32Shell.vsyncEvent);
+        }
+        return true;
+    }
+    // WM_DWMCOMPOSITIONCHANGED / WM_DISPLAYCHANGE / WM_ACTIVATEAPP(激活) / PBT_APMRESUMEAUTOMATIC：立即重试 vsync。
+    static void ResetVsyncHealth() {
+        if (Win32Shell.vsyncHealth != null) { Win32Shell.vsyncHealth.Reset(); }
+    }
+    static bool TakeDisplayFrame(nint hwnd) {
+        // PollEvent 也能直接取帧。等待返回后若下一拍也已到达，合并成一次消费。
+        bool took = (vsyncReadyEvent != 0 && Win32Shell.WaitForSingleObject(vsyncReadyEvent, 0) == 0) || displayReady;
+        displayReady = false;
+        if (took && Win32Shell.vsyncHealth != null) { Win32Shell.vsyncHealth.NoteGood(); }
+        return took;
+    }
+    // 窗口存活期间共享线程：故障时不退出，只上报故障标志并唤醒主线程，由主线程退避后再武装。
+    // 计时用线程私有的 QPC 槽：Win32Shell.scratchQpc 是主线程的，跨线程共用会读到撕裂值。
+    static void VsyncLoop() {
+        nint qpc = NativeMemory.Alloc(8);
+        nint waitDesc = NativeMemory.Alloc(16);
+        try { Win32Shell.RunDisplayClock(qpc, waitDesc); }
+        finally {
+            if (waitDesc != 0) { NativeMemory.Free(waitDesc); }
+            if (qpc != 0) { NativeMemory.Free(qpc); }
+            Win32Shell.SetEvent(vsyncStopped);
+        }
+    }
+    private static void RunDisplayClock(nint qpc, nint waitDesc) {
+        Win32VsyncFastDetector detector = new Win32VsyncFastDetector();
+        bool streaming = false;
+        while (true) {
+            if (!streaming) { Win32Shell.WaitForSingleObject(Win32Shell.vsyncEvent, 0 - 1); }
+            if (Atomic.Load(ref vsyncStopping, MemoryOrder.Acquire) != 0) { return; }
+            streaming = false;
+            int slot = waitDesc != 0 ? Atomic.Load(ref Win32Shell.vsyncKmtIndex, MemoryOrder.Acquire) : 0;
+            int t0 = Win32Shell.TickUsAt(qpc);
+            int hr = Win32Shell.WaitDisplayVblank(waitDesc, slot);
+            if (Atomic.Load(ref vsyncStopping, MemoryOrder.Acquire) != 0) { return; }
+            int dt = unchecked(Win32Shell.TickUsAt(qpc) - t0);
+            bool fault = detector.Note(hr, dt) == Win32VsyncFastDetector.VerdictFault;
+            if (fault && slot > 0) {
+                // 只撤销本次等待的输出。切屏时不能用旧故障覆盖新目标，也不在本拍再等一次 DWM。
+                Atomic.CompareExchangeBool(ref Win32Shell.vsyncKmtIndex, slot, 0, MemoryOrder.AcqRel, MemoryOrder.Acquire);
+            }
+            // 先解除本次预约，避免窗口在读出旧图层和清位之间预约下一拍却丢掉唤醒。
+            Atomic.Exchange(ref Win32Shell.vsyncArmed, 0, MemoryOrder.AcqRel);
+            int sid = Atomic.Load(ref Win32Shell.vsyncLayer, MemoryOrder.Acquire);
+            if (sid > 0) {
+                if (!fault && dt >= Win32VsyncFastDetector.FastUs && Win32Shell.signalLayer(sid)) {
+                    // 主线程已预约时消费它的事件，否则直接等下一次垂直消隐。
+                    streaming = Atomic.Exchange(ref Win32Shell.vsyncArmed, 1, MemoryOrder.AcqRel) == 0;
+                    continue;
+                }
+                // 换面或失去时钟时，交回窗口重建或使用跨平台兜底。
+                Atomic.CompareExchangeBool(ref Win32Shell.vsyncLayer, sid, 0, MemoryOrder.AcqRel, MemoryOrder.Acquire);
+            }
+            if (fault) {
+                if (slot == 0) { Atomic.Store(ref Win32Shell.vsyncFault, 1, MemoryOrder.Release); }
+                Win32Shell.Wake();
+                continue;
+            }
+            Win32Shell.SetEvent(Win32Shell.vsyncReadyEvent);
+        }
+    }
+    static int SurfaceOf(nint hwnd) {
+        if (Win32Shell.surfaceBindings != null) {
+            for (int i = 0; i < Win32Shell.surfaceBindings.Count; i = i + 1) {
+                if (Win32Shell.surfaceBindings[i].hwnd == hwnd) {
+                    return Win32Shell.surfaceBindings[i].surfaceId;
+                }
+            }
+        }
+        return 0 - 1;
+    }
+    static void RememberSurface(nint hwnd, int surface) {
+        if (Win32Shell.surfaceBindings == null) {
+            Win32Shell.surfaceBindings = new List<Win32SurfaceBinding>();
+        }
+        for (int i = 0; i < Win32Shell.surfaceBindings.Count; i = i + 1) {
+            if (Win32Shell.surfaceBindings[i].hwnd == hwnd) {
+                Win32Shell.surfaceBindings[i].surfaceId = surface;
+                return;
+            }
+        }
+        Win32Shell.surfaceBindings.Add(new Win32SurfaceBinding(hwnd, surface));
+    }
+    static void FillBitmapInfo(int w, int h) {
+        nint bi = Win32Shell.bitmapInfo;
+        NativeMemory.Fill(bi, 0, 48);
+        new Span<int>(bi, 1)[0] = 40;
+        new Span<int>(bi + 4, 1)[0] = w;
+        new Span<int>(bi + 8, 1)[0] = 0 - h;
+        new Span<short>(bi + 12, 1)[0] = 1;
+        new Span<short>(bi + 14, 1)[0] = 32;
+    }
+    static bool Blit(nint hwnd, int surface, bool repair) {
+        int sw = Win32Shell.zan_gui_surface_width(surface);
+        int sh = Win32Shell.zan_gui_surface_height(surface);
+        if (sw <= 0 || sh <= 0) { return false; }
+        Win32CaptionConfig cfg = Win32Shell.DpiConfigOf(hwnd);
+        int winW = cfg.windowWidth > 0 ? cfg.windowWidth : Win32Shell.ClientWidth(hwnd);
+        int winH = cfg.windowHeight > 0 ? cfg.windowHeight : Win32Shell.ClientHeight(hwnd);
+        // 缩放期间即使客户区暂时又等于旧画布，也不能在消息泵里反复提交旧帧。
+        // 只补露出的边缘，正常提交后恢复 WM_PAINT 补绘。
+        if (repair && cfg.lastGpuSurface == surface && !cfg.glassOn && !cfg.transparentOn && cfg.shapeMode == 0
+                && (cfg.resizePending || winW != sw || winH != sh)) {
+            Win32Shell.FillExposedEdges(hwnd, winW, winH, sw, sh);
+            return true;
+        }
+        bool gpuWindow = !cfg.glassOn && !cfg.transparentOn && winW <= sw && winH <= sh;
+        if (Win32Shell.zan_gui_surface_ready(surface, gpuWindow && !repair) == 0) {
+            if (!repair && Win32Shell.dirtyHwnd == hwnd) {
+                if (Win32Shell.dirtyRects != null) { Win32Shell.dirtyRects.Clear(); }
+                Win32Shell.dirtyOverflow = false;
+            }
+            return false;
+        }
+        cfg.lastGpuSurface = 0;
+        if (gpuWindow) {
+            int gpu = Win32Shell.zan_gui_present_window(surface, hwnd);
+            if (gpu == 1) {
+                cfg.lastGpuSurface = surface;
+                Win32Shell.zan_gui_gdi_present_drop(hwnd);
+                if (Win32Shell.presentLog) {
+                    int n = Win32Shell.dirtyHwnd == hwnd && Win32Shell.dirtyRects != null
+                        ? Win32Shell.dirtyRects.Count : 0 - 1;
+                    File.AppendAllText("present_log.txt",
+                        "blit t=" + Convert.ToString(BackendWindow.GetTickMs())
+                        + " hwnd=" + Convert.ToString(hwnd)
+                        + " rects=1 n=" + Convert.ToString(n)
+                        + " lost=0 ret=1 backend=gpu win=" + Convert.ToString(winW)
+                        + "x" + Convert.ToString(winH)
+                        + " surf=" + Convert.ToString(sw) + "x"
+                        + Convert.ToString(sh) + "\n");
+                }
+                if (!repair && Win32Shell.dirtyHwnd == hwnd) {
+                    if (Win32Shell.dirtyRects != null) { Win32Shell.dirtyRects.Clear(); }
+                    Win32Shell.dirtyOverflow = false;
+                    Win32Shell.forceFullUpload = false;
+                }
+                if (!repair) { Win32Shell.TakeDirtyLost(hwnd); }
+                return true;
+            }
+        }
+        if ((cfg.glassOn || cfg.transparentOn) && !Win32Shell.IsLayerHost(hwnd)) {
+            if (!repair && Win32Shell.dirtyHwnd == hwnd) {
+                if (Win32Shell.dirtyRects != null) { Win32Shell.dirtyRects.Clear(); }
+                Win32Shell.dirtyOverflow = false;
+                Win32Shell.forceFullUpload = false;
+            }
+            if (!repair) { Win32Shell.TakeDirtyLost(hwnd); }
+            return Win32Shell.PresentLayered(hwnd, surface);
+        }
+        bool owned = Win32Shell.dirtyHwnd == hwnd;
+        bool lost = !repair && Win32Shell.TakeDirtyLost(hwnd);
+        bool fullAsked = Win32Shell.forceFullUpload && Win32Shell.forceFullHwnd == hwnd;
+        if (!repair && fullAsked) { Win32Shell.forceFullUpload = false; }
+        int ret;
+        int dirtyCount = Win32Shell.dirtyRects != null ? Win32Shell.dirtyRects.Count : 0;
+        if (repair || fullAsked || lost || (owned && Win32Shell.dirtyOverflow)
+            || winW > sw || winH > sh) {
+            ret = Win32Shell.zan_gui_gdi_present(hwnd, surface, 0, 0 - 1);
+        } else if (owned && dirtyCount > 0) {
+            int n = dirtyCount;
+            Span<int> buf = new Span<int>(Win32Shell.scratchRects, n * 4);
+            for (int i = 0; i < n; i = i + 1) {
+                Win32DirtyRect dr = Win32Shell.dirtyRects[i];
+                buf[i * 4] = dr.x;
+                buf[i * 4 + 1] = dr.y;
+                buf[i * 4 + 2] = dr.w;
+                buf[i * 4 + 3] = dr.h;
+            }
+            ret = Win32Shell.zan_gui_gdi_present(hwnd, surface,
+                Win32Shell.scratchRects, n);
+        } else {
+            ret = Win32Shell.zan_gui_gdi_present(hwnd, surface, 0, 0);
+        }
+        if (ret < 0) { Win32Shell.NoteDirtyLost(hwnd); }
+        if (Win32Shell.presentLog) {
+            int rects = ret > 0 ? ret : 0;
+            int n = owned ? dirtyCount : 0 - 1;
+            File.AppendAllText("present_log.txt",
+                "blit t=" + Convert.ToString(BackendWindow.GetTickMs())
+                + " hwnd=" + Convert.ToString(hwnd)
+                + " rects=" + Convert.ToString(rects)
+                + " n=" + Convert.ToString(n)
+                + " lost=" + Convert.ToString(lost ? 1 : 0)
+                + " ret=" + Convert.ToString(ret)
+                + " win=" + Convert.ToString(winW)
+                + "x" + Convert.ToString(winH)
+                + " surf=" + Convert.ToString(sw) + "x"
+                + Convert.ToString(sh) + "\n");
+        }
+        if (!repair && owned) {
+            if (Win32Shell.dirtyRects != null) { Win32Shell.dirtyRects.Clear(); }
+            Win32Shell.dirtyOverflow = false;
+        }
+        Win32Shell.FillExposedEdges(hwnd, winW, winH, sw, sh);
+        return ret >= 0;
+    }
+    static void FillExposedEdges(nint hwnd, int winW, int winH, int sw, int sh) {
+        if (winW > sw || winH > sh) {
+            nint edc = Win32Shell.GetDC(hwnd);
+            if (edc != 0) {
+                int bgr = ((Win32Shell.bgColor & 255) << 16)
+                    | (Win32Shell.bgColor & 65280)
+                    | ((Win32Shell.bgColor >> 16) & 255);
+                nint brush = Win32Shell.CreateSolidBrush(bgr);
+                nint rc = Win32Shell.scratchRect;
+                if (winW > sw) {
+                    new Span<int>(rc, 1)[0] = sw;
+                    new Span<int>(rc + 4, 1)[0] = 0;
+                    new Span<int>(rc + 8, 1)[0] = winW;
+                    new Span<int>(rc + 12, 1)[0] = winH;
+                    Win32Shell.FillRect(edc, rc, brush);
+                }
+                if (winH > sh) {
+                    new Span<int>(rc, 1)[0] = 0;
+                    new Span<int>(rc + 4, 1)[0] = sh;
+                    new Span<int>(rc + 8, 1)[0] = sw;
+                    new Span<int>(rc + 12, 1)[0] = winH;
+                    Win32Shell.FillRect(edc, rc, brush);
+                }
+                Win32Shell.DeleteObject(brush);
+                Win32Shell.ReleaseDC(hwnd, edc);
+            }
+        }
+    }
+    static bool PresentLayered(nint hwnd, int surface) {
+        if (Win32Shell.IsLayerHost(hwnd)) { return false; }
+        Win32CaptionConfig cfg = Win32Shell.DpiConfigOf(hwnd);
+        int op = cfg.winOpacityPercent > 0 ? cfg.winOpacityPercent : 100;
+        if (cfg.shapeMode == 0 && !cfg.glassOn && !cfg.transparentOn && op >= 100) {
+            if (Win32Shell.zan_gui_surface_ready(surface, false) == 0) { return false; }
+            return Win32Shell.zan_gui_atomic_present(hwnd, surface) != 0;
+        }
+        nint pixels = Win32Shell.zan_gui_get_pixels(surface);
+        if (pixels == 0) { return false; }
+        if (Win32Shell.zan_gui_surface_ready(surface, false) == 0) { return false; }
+        Win32Shell.zan_gui_release_window(hwnd);
+        Win32Shell.zan_gui_gdi_present_drop(hwnd);
+        int sw = Win32Shell.zan_gui_surface_width(surface);
+        int sh = Win32Shell.zan_gui_surface_height(surface);
+        nint crect = Win32Shell.scratchRect;
+        int pw = sw;
+        int ph = sh;
+        if (Win32Shell.GetClientRect(hwnd, crect) != 0) {
+            int cw = Win32Shell.S32(crect, 8) - Win32Shell.S32(crect, 0);
+            int ch = Win32Shell.S32(crect, 12) - Win32Shell.S32(crect, 4);
+            if (cw > 0 && ch > 0) { pw = cw; ph = ch; }
+        }
+        int copyW = sw < pw ? sw : pw;
+        int copyH = sh < ph ? sh : ph;
+        int ww = pw;
+        int wh = ph;
+        int ox = 0;
+        int oy = 0;
+        int wx = 0;
+        int wy = 0;
+        if (Win32Shell.layeredScratch == 0) { Win32Shell.layeredScratch = NativeMemory.Alloc(64); }
+        nint sc = Win32Shell.layeredScratch;
+        if (sc == 0) { return false; }
+        nint wrect = sc;
+        nint cpt = sc + 16;
+        new Span<int>(cpt, 2)[0] = 0;
+        new Span<int>(cpt, 2)[1] = 0;
+        if (Win32Shell.GetWindowRect(hwnd, wrect) != 0
+                && Win32Shell.ClientToScreen(hwnd, cpt) != 0) {
+            wx = Win32Shell.S32(wrect, 0);
+            wy = Win32Shell.S32(wrect, 4);
+            int tw = Win32Shell.S32(wrect, 8) - Win32Shell.S32(wrect, 0);
+            int th = Win32Shell.S32(wrect, 12) - Win32Shell.S32(wrect, 4);
+            int tx = Win32Shell.S32(cpt, 0) - Win32Shell.S32(wrect, 0);
+            int ty = Win32Shell.S32(cpt, 4) - Win32Shell.S32(wrect, 4);
+            if (tw > 0 && th > 0 && tx >= 0 && ty >= 0 && tx + pw <= tw
+                    && ty + ph <= th) {
+                ww = tw;
+                wh = th;
+                ox = tx;
+                oy = ty;
+            }
+        }
+        if (cfg.lwDc == 0 || cfg.lwW != ww || cfg.lwH != wh) {
+            Win32Shell.ReleaseLayeredResources(cfg);
+            nint screen = Win32Shell.GetDC(0);
+            cfg.lwDc = Win32Shell.CreateCompatibleDC(screen);
+            Win32Shell.ReleaseDC(0, screen);
+            Win32Shell.FillBitmapInfo(ww, wh);
+            nint bits = 0;
+            cfg.lwBitmap = Win32Shell.CreateDIBSection(cfg.lwDc,
+                Win32Shell.bitmapInfo, 0, ref bits, 0, 0);
+            if (cfg.lwBitmap == 0) {
+                Win32Shell.DeleteDC(cfg.lwDc);
+                cfg.lwDc = 0;
+                return false;
+            }
+            cfg.lwOld = Win32Shell.SelectObject(cfg.lwDc, cfg.lwBitmap);
+            cfg.lwBits = bits;
+            cfg.lwW = ww;
+            cfg.lwH = wh;
+        }
+        byte[] mask = null;
+        if (cfg.shapeMode != 0) { mask = Win32Shell.ShapeMask(hwnd, pw, ph); }
+        if (ww > 536870911 || sw > 536870911) { return false; }
+        int maskLength = mask == null ? 0 : mask.Length;
+        if (Win32Shell.PrepareLayeredArgb(cfg.lwBits, ww, wh, ww * 4,
+        pixels, copyW, copyH, sw * 4, ox, oy, mask, pw, maskLength,
+        cfg.hasShadowBand ? 1 : 0) == 0) { return false; }
+        Win32Shell.lwBits = cfg.lwBits;
+        Win32Shell.lwW = cfg.lwW;
+        Win32Shell.lwH = cfg.lwH;
+        nint screenDc = Win32Shell.GetDC(0);
+        nint size = sc + 24;
+        new Span<int>(size, 1)[0] = ww;
+        new Span<int>(size + 4, 1)[0] = wh;
+        nint src = sc + 32;
+        new Span<int>(src, 1)[0] = 0;
+        new Span<int>(src + 4, 1)[0] = 0;
+        nint blend = sc + 40;
+        new Span<byte>(blend, 1)[0] = 0;         // AC_SRC_OVER
+        new Span<byte>(blend + 1, 1)[0] = 0;
+        int constAlpha = (op * 255) / 100;
+        if (constAlpha < 0) { constAlpha = 0; }
+        if (constAlpha > 255) { constAlpha = 255; }
+        new Span<byte>(blend + 2, 1)[0] = (byte)constAlpha;
+        new Span<byte>(blend + 3, 1)[0] = 1;         // AC_SRC_ALPHA
+        nint dstPt = sc + 48;
+        new Span<int>(dstPt, 1)[0] = wx;
+        new Span<int>(dstPt + 4, 1)[0] = wy;
+        int ulw = Win32Shell.UpdateLayeredWindow(hwnd, screenDc, dstPt, size,
+            cfg.lwDc, src, 0, blend, 2);
+        Win32Shell.ReleaseDC(0, screenDc);
+        return ulw != 0;
+    }
+    static void AcrylicApply(nint hwnd, int state, int tintArgb) {
+        if (!Win32Shell.setWinCompInit) {
+            Win32Shell.fnSetWinCompAttr = Interop.Entry("user32.dll", "SetWindowCompositionAttribute");
+            Win32Shell.setWinCompInit = true;
+        }
+        nint fn = Win32Shell.fnSetWinCompAttr;
+        if (fn == 0 || Win32Shell.scratchAccent == 0) { return; }
+        int a = (tintArgb >> 24) & 255;
+        int r = (tintArgb >> 16) & 255;
+        int g = (tintArgb >> 8) & 255;
+        int b = tintArgb & 255;
+        nint accent = Win32Shell.scratchAccent;
+        new Span<int>(accent, 1)[0] = state;
+        new Span<int>(accent + 4, 1)[0] = 0;
+        new Span<int>(accent + 8, 1)[0] = (a << 24) | (b << 16) | (g << 8) | r;
+        new Span<int>(accent + 12, 1)[0] = 0;
+        nint data = accent + 16;
+        new Span<int>(data, 1)[0] = 19;          // WCA_ACCENT_POLICY
+        new Span<long>(data + 8, 1)[0] = accent;
+        new Span<long>(data + 16, 1)[0] = 16;
+        SetWinCompAttrFn call = (SetWinCompAttrFn)fn;
+        call(hwnd, data);
+    }
+    static bool Present(nint hwnd, int surface, int fullFrameDpiRevision = -1) {
+        Win32Shell.Init();
+        if (Win32Shell.zan_gui_surface_width(surface) <= 0
+            || Win32Shell.zan_gui_surface_height(surface) <= 0) { return false; }
+        Win32Shell.RememberSurface(hwnd, surface);
+        Win32CaptionConfig caption = Win32Shell.DpiConfigOf(hwnd);
+        bool submitted = (caption.shapeMode != 0 || caption.transparentOn)
+            ? Win32Shell.PresentLayered(hwnd, surface)
+            : Win32Shell.Blit(hwnd, surface, false);
+        if (submitted) { caption.resizePending = false; }
+        if (submitted && fullFrameDpiRevision >= 0) {
+            if (caption.dpiRevision == fullFrameDpiRevision) {
+                caption.presentedDpiRevision = fullFrameDpiRevision;
+            }
+        }
+        return submitted;
+    }
+    static void PresentDirty(nint hwnd, int x, int y, int w, int h) {
+        Win32Shell.Init();
+        if (w <= 0 || h <= 0) { return; }
+        int curCount = Win32Shell.dirtyRects != null ? Win32Shell.dirtyRects.Count : 0;
+        if (Win32Shell.dirtyHwnd != hwnd) {
+            if (curCount > 0 && Win32Shell.dirtyHwnd != 0) { Win32Shell.NoteDirtyLost(Win32Shell.dirtyHwnd); }
+            if (Win32Shell.dirtyRects != null) { Win32Shell.dirtyRects.Clear(); }
+            Win32Shell.dirtyOverflow = false;
+            Win32Shell.dirtyHwnd = hwnd;
+            curCount = 0;
+        }
+        if (curCount >= 2048) {
+            Win32Shell.dirtyOverflow = true;
+            return;
+        }
+        if (Win32Shell.dirtyRects == null) { Win32Shell.dirtyRects = new List<Win32DirtyRect>(); }
+        Win32Shell.dirtyRects.Add(new Win32DirtyRect(x, y, w, h));
+    }
+    static void PresentFull(nint hwnd) {
+        Win32Shell.Init();
+        int curCount = Win32Shell.dirtyRects != null ? Win32Shell.dirtyRects.Count : 0;
+        if (Win32Shell.dirtyHwnd != hwnd) {
+            if (curCount > 0 && Win32Shell.dirtyHwnd != 0) { Win32Shell.NoteDirtyLost(Win32Shell.dirtyHwnd); }
+            if (Win32Shell.dirtyRects != null) { Win32Shell.dirtyRects.Clear(); }
+            Win32Shell.dirtyOverflow = false;
+            Win32Shell.dirtyHwnd = hwnd;
+        }
+        Win32Shell.forceFullUpload = true;
+        Win32Shell.forceFullHwnd = hwnd;
+    }
+    static void NoteDirtyLost(nint hwnd) {
+        for (int i = 0; i < Win32Shell.dirtyLost.Count; i = i + 1) {
+            if (Win32Shell.dirtyLost[i] == hwnd) { return; }
+        }
+        Win32Shell.dirtyLost.Add(hwnd);
+    }
+    static bool TakeDirtyLost(nint hwnd) {
+        for (int i = 0; i < Win32Shell.dirtyLost.Count; i = i + 1) {
+            if (Win32Shell.dirtyLost[i] == hwnd) {
+                Win32Shell.dirtyLost.RemoveAt(i);
+                return true;
+            }
+        }
+        return false;
+    }
+}
+#endif

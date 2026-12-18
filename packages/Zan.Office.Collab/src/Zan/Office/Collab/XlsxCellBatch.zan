@@ -1,0 +1,190 @@
+using System;
+using System.Collections.Generic;
+using Zan.Json;
+using Zan.Office.Core;
+using Zan.Xlsx;
+using Zan.Xlsx.Formula;
+
+namespace Zan.Office.Collab;
+
+// 一张表上的稀疏值变更。正向、逆向共用相同载荷，坐标一律使用规范 A1。
+public class XlsxCellBatch {
+    public const int MaxCells = 4096;
+    public const int MaxBytes = 1048576;
+    private List<long> keys = new List<long>();
+    private List<CellValue> values = new List<CellValue>();
+    private HashSet<long> seen = new HashSet<long>();
+    private int textBytes;
+    private bool invalid;
+
+    // 构造失败后整批作废，即使调用方漏查返回值也不会发出残缺批次。
+    public bool Add(int row, int col, CellValue value) {
+        if (this.invalid) { return false; }
+        this.invalid = !this.TryAppend(row, col, value);
+        return !this.invalid;
+    }
+
+    private bool TryAppend(int row, int col, CellValue value) {
+        if (row < 0 || row >= Sheet.MaxRows || col < 0 || col >= Sheet.MaxCols || value == null
+            || this.keys.Count >= XlsxCellBatch.MaxCells || value.kind == CellValueKind.Error
+            || (value.kind == CellValueKind.Number && value.number - value.number != 0.0)) { return false; }
+        long key = Sheet.PackCellKey(row, col);
+        if (this.seen.Contains(key)) { return false; }
+        if (value.kind == CellValueKind.Text) {
+            if (value.text == null || value.text.Length > XlsxCellBatch.MaxBytes - this.textBytes) { return false; }
+            this.textBytes = this.textBytes + value.text.Length;
+        }
+        this.seen.Add(key);
+        this.keys.Add(key);
+        this.values.Add(value);
+        return true;
+    }
+
+    private string Address(int i) {
+        return A1.CellName(Sheet.UnpackCellRow(this.keys[i]), Sheet.UnpackCellCol(this.keys[i]));
+    }
+
+    private string Encode() {
+        JsonValue cells = JsonValue.NewArray();
+        for (int i = 0; i < this.keys.Count; i = i + 1) {
+            JsonValue item = JsonValue.NewObject();
+            item.PutStr("cell", this.Address(i));
+            CellValue v = this.values[i];
+            if (v.IsBlank()) { item.PutNull("value"); }
+            else if (v.kind == CellValueKind.Number) { item.PutDouble("value", v.number); }
+            else if (v.kind == CellValueKind.Bool) { item.PutBool("value", v.flag); }
+            else { item.PutStr("value", v.text); }
+            cells.Append(item);
+        }
+        JsonValue pl = JsonValue.NewObject();
+        pl.Put("cells", cells);
+        return pl.ToJson();
+    }
+
+    public CollabOp Build(int sheetId) {
+        if (this.invalid || sheetId <= 0 || this.keys.Count == 0) { return null; }
+        CollabOp op = new CollabOp();
+        op.docKind = CollabDocKind.Xlsx;
+        op.opType = "xlsx.set_cells";
+        op.targetScope = sheetId.ToString();
+        op.payloadJson = this.Encode();
+        if (op.payloadJson.Length > XlsxCellBatch.MaxBytes) { return null; }
+        return op;
+    }
+
+    internal static XlsxCellBatch Parse(string payload) {
+        if (payload == null || payload.Length > XlsxCellBatch.MaxBytes) { return null; }
+        JsonValue root = CollabJsonUtil.SafeParse(payload);
+        if (root == null || !root.IsObject()) { return null; }
+        JsonValue cells = root.Get("cells");
+        if (cells == null || !cells.IsArray() || cells.items == null || cells.items.Count == 0
+            || cells.items.Count > XlsxCellBatch.MaxCells) { return null; }
+        XlsxCellBatch batch = new XlsxCellBatch();
+        foreach (JsonValue item in cells.items) {
+            if (item == null || !item.IsObject()) { return null; }
+            int r = 0; int c = 0;
+            string address = item.Str("cell", "");
+            if (!A1.TryParseCell(address, out r, out c) || A1.CellName(r, c) != address) { return null; }
+            JsonValue raw = item.Get("value");
+            if (raw == null) { return null; }
+            CellValue v = null;
+            if (raw.IsNull()) { v = CellValue.Blank(); }
+            else if (raw.IsBool()) { v = CellValue.Bool(item.Bool("value", false)); }
+            else if (raw.IsString()) { v = CellValue.Text(item.Str("value", "")); }
+            else if (raw.IsNumber()) {
+                double n = 0.0;
+                if (!NumText.TryParse(raw.ToJson(), out n)) { return null; }
+                v = CellValue.Number(n);
+            }
+            if (!batch.Add(r, c, v)) { return null; }
+        }
+        return batch;
+    }
+
+    internal CollabPermResult Check(CollabUserCtx user, CollabOp op, CollabTargetMeta meta) {
+        CollabOp cell = new CollabOp();
+        cell.docKind = CollabDocKind.Xlsx;
+        cell.opType = "xlsx.set_cell";
+        cell.targetScope = op.targetScope;
+        for (int i = 0; i < this.keys.Count; i = i + 1) {
+            cell.targetId = this.Address(i);
+            CollabPermResult result = CollabPermissionEngine.CanApplyOp(user, cell, meta);
+            if (!result.allowed) { return result; }
+        }
+        return CollabPermResult.Allow();
+    }
+
+    internal static CollabApplyResult Apply(Workbook wb, Sheet sh, WorkbookCalculation calc, string payload) {
+        XlsxCellBatch batch = XlsxCellBatch.Parse(payload);
+        if (batch == null) { return CollabApplyResult.Fail("单元格批次无效或超限"); }
+        XlsxCellBatch before = new XlsxCellBatch();
+        foreach (long key in batch.keys) {
+            int r = Sheet.UnpackCellRow(key); int c = Sheet.UnpackCellCol(key);
+            if (sh.IsCellLocked(wb, r, c) || sh.IsSpillChild(r, c) || sh.GetFormula(r, c) != null
+                || !before.Add(r, c, sh.GetCellValue(r, c))) {
+                return CollabApplyResult.Fail("单元格不可批量写入 " + A1.CellName(r, c));
+            }
+        }
+        string inverse = before.Encode();
+        if (inverse.Length > XlsxCellBatch.MaxBytes) { return CollabApplyResult.Fail("批次逆操作超限"); }
+        for (int i = 0; i < batch.keys.Count; i = i + 1) {
+            long key = batch.keys[i];
+            sh.SetCellValue(Sheet.UnpackCellRow(key), Sheet.UnpackCellCol(key), batch.values[i]);
+        }
+        calc.ValuesChanged(wb, sh.id, batch.keys);
+        return CollabApplyResult.Ok(inverse);
+    }
+
+    // 行列移动同时更新正、逆地址。任一目标被删除，整批失效。
+    internal static CollabOp Transform(XlsxCollabDriver driver, CollabOp op, CollabOp remote) {
+        CollabOp result = op.Clone();
+        XlsxCellBatch batch = XlsxCellBatch.Parse(op.payloadJson);
+        if (batch == null) { return result; }
+        XlsxCellBatch inverse = XlsxCellBatch.Parse(op.invertJson);
+        CollabOp cell = new CollabOp();
+        cell.targetScope = op.targetScope;
+        cell.opType = "xlsx.set_cell";
+        for (int i = 0; i < batch.keys.Count; i = i + 1) {
+            cell.targetId = batch.Address(i);
+            CollabOp moved = driver.TransformOp(cell, remote);
+            int r = 0; int c = 0;
+            if (CollabOp.IsNoopType(moved.opType) || !A1.TryParseCell(moved.targetId, out r, out c)) {
+                result.opType = "xlsx.noop";
+                return result;
+            }
+            batch.keys[i] = Sheet.PackCellKey(r, c);
+        }
+        result.payloadJson = batch.Encode();
+        if (inverse != null && inverse.keys.Count == batch.keys.Count) {
+            inverse.keys = batch.keys;
+            result.invertJson = inverse.Encode();
+        }
+        return result;
+    }
+
+    internal static XlsxCellBatch Targets(string payload) {
+        XlsxCellBatch batch = XlsxCellBatch.Parse(payload);
+        if (batch != null) { batch.values.Clear(); }
+        return batch;
+    }
+
+    internal static bool IsWrite(CollabOp op) {
+        return op.opType == "xlsx.set_cell" || op.opType == "xlsx.set_cells";
+    }
+
+    internal static bool Overlaps(CollabOp op, CollabOp remote, XlsxCellBatch targets) {
+        if (op.targetScope != remote.targetScope || !XlsxCellBatch.IsWrite(op)) { return false; }
+        if (targets == null && op.opType == "xlsx.set_cell") { return op.targetId == remote.targetId; }
+        int r = 0; int c = 0;
+        if (op.opType == "xlsx.set_cell") {
+            return A1.TryParseCell(op.targetId, out r, out c) && targets.seen.Contains(Sheet.PackCellKey(r, c));
+        }
+        XlsxCellBatch batch = op.BatchTargets();
+        if (batch == null) { return false; }
+        if (targets == null) {
+            return A1.TryParseCell(remote.targetId, out r, out c) && batch.seen.Contains(Sheet.PackCellKey(r, c));
+        }
+        foreach (long key in batch.keys) { if (targets.seen.Contains(key)) { return true; } }
+        return false;
+    }
+}

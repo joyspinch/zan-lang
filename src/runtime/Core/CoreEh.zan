@@ -1,0 +1,825 @@
+// CoreEh.zan: Zero-cost exception object allocation, thread-local active
+// exception slot (FLS/pthread_key, zero _tls_index), exception type matching,
+// unhandled-exception panic, and stdout/stderr print helpers.
+// 100% pure Zan, zero ARC heap allocation, zero stubs.
+
+namespace Zan.Runtime.Core;
+
+internal struct CoreEhTls {
+    public nint CurrentExc;  // [+0]  active retained exception object
+    public nint PendingExc;  // [+8]  non-null while unwinding (error-return channel)
+    public int TryDepth;     // [+16] active try-scope depth on this thread
+    public int ArcReleaseDepth; // [+20] nested final-release (destructor) depth (CoreArc.ArcRelease)
+    public nint ArcDeferHead;   // [+24] releases deferred past the depth limit: {next, obj} nodes
+}
+
+internal struct EhParentEntry {
+    public nint Child;
+    public nint Parent;
+}
+
+internal struct CrashInputFrameSlot {
+    public ulong FrameId;
+    public InlineArray<64, byte> Label;
+}
+
+internal struct CrashBuf4096 {
+    public InlineArray<4096, byte> Data;
+}
+
+public static class CoreEh {
+    // ---- Structured crash metadata (S14: sched_seed & recent input frames) ----
+    static int s_crashMetaLock = 0;
+    static ulong s_crashSchedSeed = 0UL;
+    static int s_crashSchedSeedSet = 0;
+    static InlineArray<8, CrashInputFrameSlot> s_inputFrames;
+    static int s_inputFrameHead = 0;
+    static int s_inputFrameCount = 0;
+
+#if APPLE
+    [DllImport("crt", EntryPoint = "backtrace")]
+    static extern int PosixBacktrace(nint frames, int maxFrames);
+#endif
+
+    [Export("zan_crash_set_sched_seed")]
+    [NoAlloc]
+    public static void CrashSetSchedSeed(ulong seed) {
+        nint lk = NativeMemory.AddressOf(ref s_crashMetaLock);
+        CoreCrt.SpinLockWord(lk);
+        s_crashSchedSeed = seed;
+        s_crashSchedSeedSet = 1;
+        CoreCrt.SpinUnlockWord(lk);
+    }
+
+    [Export("zan_crash_has_sched_seed")]
+    [NoAlloc]
+    public static int CrashHasSchedSeed() {
+        return s_crashSchedSeedSet;
+    }
+
+    [Export("zan_crash_get_sched_seed")]
+    [NoAlloc]
+    public static ulong CrashGetSchedSeed() {
+        return s_crashSchedSeed;
+    }
+
+    [Export("zan_crash_record_input_frame")]
+    [NoAlloc]
+    public static void CrashRecordInputFrame(ulong frameId, nint label) {
+        nint lk = NativeMemory.AddressOf(ref s_crashMetaLock);
+        CoreCrt.SpinLockWord(lk);
+        int slotIdx = s_inputFrameHead;
+        s_inputFrameHead = (s_inputFrameHead + 1) & 7;
+        if (s_inputFrameCount < 8) { s_inputFrameCount = s_inputFrameCount + 1; }
+        nint baseP = NativeMemory.AddressOf(ref s_inputFrames);
+        nint slotP = baseP + (nint)((long)slotIdx * (long)sizeof(CrashInputFrameSlot));
+        NativeMemory.Write<ulong>(slotP, frameId);
+        nint lblP = slotP + (nint)8;
+        CoreCrt.CMemset(lblP, 0, 64UL);
+        if (label != (nint)0) {
+            int i = 0;
+            while (i < 63) {
+                byte b = NativeMemory.At<byte>(label, (long)i);
+                if (b == (byte)0) break;
+                NativeMemory.At<byte>(lblP, (long)i) = b;
+                i = i + 1;
+            }
+        }
+        CoreCrt.SpinUnlockWord(lk);
+    }
+
+    [Export("zan_crash_get_input_frame_count")]
+    [NoAlloc]
+    public static int CrashGetInputFrameCount() {
+        return s_inputFrameCount;
+    }
+
+    [Export("zan_crash_get_input_frame")]
+    [NoAlloc]
+    public static int CrashGetInputFrame(int idx, nint outFrameIdPtr, nint outBuf, int bufCap) {
+        if (idx < 0 || idx >= s_inputFrameCount) return 0;
+        int start = (s_inputFrameHead - s_inputFrameCount) & 7;
+        int slotIdx = (start + idx) & 7;
+        nint baseP = NativeMemory.AddressOf(ref s_inputFrames);
+        nint slotP = baseP + (nint)((long)slotIdx * (long)sizeof(CrashInputFrameSlot));
+        if (outFrameIdPtr != (nint)0) {
+            NativeMemory.Write<ulong>(outFrameIdPtr, NativeMemory.Read<ulong>(slotP));
+        }
+        if (outBuf != (nint)0 && bufCap > 0) {
+            nint lblP = slotP + (nint)8;
+            int i = 0;
+            while (i < bufCap - 1 && i < 63) {
+                byte b = NativeMemory.At<byte>(lblP, (long)i);
+                NativeMemory.At<byte>(outBuf, (long)i) = b;
+                if (b == (byte)0) return 1;
+                i = i + 1;
+            }
+            NativeMemory.At<byte>(outBuf, (long)i) = (byte)0;
+        }
+        return 1;
+    }
+
+    [NoAlloc]
+    static ulong JsonAppendEscapedCStr(nint buf, ulong cap, ulong pos, nint s) {
+        if (s == (nint)0) return pos;
+        long i = 0L;
+        while (pos < cap) {
+            byte b = NativeMemory.At<byte>(s, i);
+            if (b == (byte)0) break;
+            if (b == (byte)34 || b == (byte)92) {
+                pos = CoreMem.BufAppendChar(buf, cap, pos, (byte)92);
+                pos = CoreMem.BufAppendChar(buf, cap, pos, b);
+            } else if (b == (byte)10) {
+                pos = CoreMem.BufAppendCStr(buf, cap, pos, (nint)"\\n");
+            } else if (b == (byte)13) {
+                pos = CoreMem.BufAppendCStr(buf, cap, pos, (nint)"\\r");
+            } else if (b == (byte)9) {
+                pos = CoreMem.BufAppendCStr(buf, cap, pos, (nint)"\\t");
+            } else if (b >= (byte)32) {
+                pos = CoreMem.BufAppendChar(buf, cap, pos, b);
+            }
+            i = i + 1L;
+        }
+        return pos;
+    }
+
+    [NoAlloc]
+    static ulong JsonAppendHexPtr(nint buf, ulong cap, ulong pos, ulong val) {
+        pos = CoreMem.BufAppendCStr(buf, cap, pos, (nint)"0x");
+        if (val == 0UL) return CoreMem.BufAppendChar(buf, cap, pos, (byte)48);
+        InlineArray<16, byte> tmp = new InlineArray<16, byte>();
+        nint tp = NativeMemory.AddressOf(ref tmp);
+        int n = 0;
+        while (val != 0UL && n < 16) {
+            ulong d = val & 15UL;
+            NativeMemory.At<byte>(tp, (long)n) = (byte)(d < 10UL ? (48UL + d) : (87UL + d));
+            val = val >> 4;
+            n = n + 1;
+        }
+        while (n > 0) {
+            n = n - 1;
+            pos = CoreMem.BufAppendChar(buf, cap, pos, NativeMemory.At<byte>(tp, (long)n));
+        }
+        return pos;
+    }
+
+    [NoAlloc]
+    static bool IsJsonFormatEnv() {
+        nint fmt = CoreCrt.CGetenv((nint)"ZAN_CRASH_FORMAT");
+        if (fmt == (nint)0) return false;
+        return NativeMemory.At<byte>(fmt, 0L) == (byte)106 &&
+               NativeMemory.At<byte>(fmt, 1L) == (byte)115 &&
+               NativeMemory.At<byte>(fmt, 2L) == (byte)111 &&
+               NativeMemory.At<byte>(fmt, 3L) == (byte)110 &&
+               NativeMemory.At<byte>(fmt, 4L) == (byte)0;
+    }
+
+    [NoAlloc]
+    static void EmitUnhandledJsonReport(nint tname, nint msg, int code) {
+        CrashBuf4096 jbuf = new CrashBuf4096();
+        nint jp = NativeMemory.AddressOf(ref jbuf);
+        ulong pos = CoreMem.BufAppendCStr(jp, 4096UL, 0UL, (nint)"{\"schema\":\"zan-crash-v1\",\"kind\":\"unhandled_exception\",\"exception\":\"");
+        pos = JsonAppendEscapedCStr(jp, 4096UL, pos, tname != (nint)0 ? tname : (nint)"Exception");
+        pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)"\",\"message\":\"");
+        pos = JsonAppendEscapedCStr(jp, 4096UL, pos, msg != (nint)0 ? msg : (nint)"");
+        pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)"\",\"code\":");
+        pos = CoreMem.BufAppendI64(jp, 4096UL, pos, (long)code);
+        if (s_crashSchedSeedSet != 0) {
+            pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)",\"sched_seed\":");
+            pos = CoreMem.BufAppendU64(jp, 4096UL, pos, s_crashSchedSeed);
+        } else {
+            pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)",\"sched_seed\":null");
+        }
+        pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)",\"recent_input_frames\":[");
+        int fCnt = s_inputFrameCount;
+        for (int i = 0; i < fCnt; i = i + 1) {
+            if (i > 0) pos = CoreMem.BufAppendChar(jp, 4096UL, pos, (byte)44);
+            ulong fid = 0UL;
+            CoreBuf64 lblBuf = new CoreBuf64();
+            nint lp = NativeMemory.AddressOf(ref lblBuf);
+            CrashGetInputFrame(i, NativeMemory.AddressOf(ref fid), lp, 64);
+            pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)"{\"frame\":");
+            pos = CoreMem.BufAppendU64(jp, 4096UL, pos, fid);
+            pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)",\"label\":\"");
+            pos = JsonAppendEscapedCStr(jp, 4096UL, pos, lp);
+            pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)"\"}");
+        }
+        pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)"],\"frames\":[");
+#if APPLE
+        InlineArray<16, nint> bt = new InlineArray<16, nint>();
+        int btN = PosixBacktrace(NativeMemory.AddressOf(ref bt), 16);
+        for (int i = 0; i < btN; i = i + 1) {
+            if (i > 0) pos = CoreMem.BufAppendChar(jp, 4096UL, pos, (byte)44);
+            pos = CoreMem.BufAppendChar(jp, 4096UL, pos, (byte)34);
+            pos = JsonAppendHexPtr(jp, 4096UL, pos, (ulong)NativeMemory.At<nint>(NativeMemory.AddressOf(ref bt), (long)i));
+            pos = CoreMem.BufAppendChar(jp, 4096UL, pos, (byte)34);
+        }
+#endif
+        pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)"]}\n");
+        if (IsJsonFormatEnv()) {
+            CoreCrt.WriteStderrBytes(jp, pos);
+        }
+        nint jsonPath = CoreCrt.CGetenv((nint)"ZAN_CRASH_JSON");
+        if (jsonPath != (nint)0 && NativeMemory.At<byte>(jsonPath, 0L) != (byte)0) {
+            nint fh = CoreCrt.CFopen(jsonPath, (nint)"wb");
+            if (fh != (nint)0) {
+                CoreCrt.CFwrite(jp, 1UL, pos, fh);
+                CoreCrt.CFclose(fh);
+            }
+        }
+    }
+    // ---- Runtime exception class-hierarchy parent table (child -> parent) ----
+    const int MaxParentDepth = 32;
+    static int s_ehParentLock = 0;
+    static nint s_ehParents = (nint)0;
+    static int s_ehParentCount = 0;
+    static int s_ehParentCap = 0;
+
+    [NoAlloc]
+    static nint FindParentEntryLocked(nint childName) {
+        nint tbl = s_ehParents;
+        int cnt = s_ehParentCount;
+        for (int i = 0; i < cnt; i++) {
+            nint p = tbl + (nint)((long)i * (long)sizeof(EhParentEntry));
+            nint c = NativeMemory.AsRef<EhParentEntry>(p).Child;
+            if (c == childName || CoreCrt.CStrcmp(c, childName) == 0) {
+                return p;
+            }
+        }
+        return (nint)0;
+    }
+
+    // ---- Per-thread TLS for active exception slot ----
+    static int s_ehTlsState = 0; // 0=uninit, 1=initing, 2=ready, 3=failed
+    static int s_ehRetiredLock = 0;
+    static nint s_ehRetired = (nint)0; // exited threads' blocks (see EhTlsExit), kept reachable
+#if WINDOWS
+    static uint s_ehFlsIdx = 0xFFFFFFFFU;
+#elif WASM32
+    static nint s_ehWasmTls = (nint)0;
+#elif APPLE
+    static ulong s_ehPthreadKey = 0UL;
+    // s_ehPthreadKey + 1 once the key exists, 0 before. zanc2 reads the block straight from the
+    // thread's TSD slot through this on Apple arm64 (EhCodegen, MirCodegen.DarwinTsd).
+    static ulong s_ehKeyPlus1 = 0UL;
+
+    [Export("zan_eh_tls_keyp1")]
+    [NoAlloc]
+    public static ulong EhTlsKeyPlus1() {
+        return Atomic.Load(ref s_ehKeyPlus1, MemoryOrder.Relaxed);
+    }
+#else
+    static uint s_ehPthreadKey = 0U;
+#endif
+
+    [Export("zan_core_eh_tls_exit")]
+    [Visibility("hidden")]
+    [NoAlloc]
+    static void EhTlsExit(nint p) {
+        if (p == (nint)0) return;
+        ref CoreEhTls tls = ref NativeMemory.AsRef<CoreEhTls>(p);
+        nint exc = tls.CurrentExc;
+        tls.CurrentExc = (nint)0;
+        if (exc != (nint)0) {
+            CoreArc.ArcRelease(exc);
+        }
+#if WASM32 || ANDROID || OHOS
+        CoreMem.FreeRaw(p);
+#else
+        // zanc2 caches this block's address in a native thread_local per module (EhCodegen
+        // TLS cache: Darwin, Linux, Windows EXEs). Code running on the same thread during teardown
+        // may still reach the block through that cache, so it is parked on a never-freed list
+        // instead of returned to the allocator: 32 bytes per exited thread, never a dangling
+        // PendingExc/TryDepth/ArcReleaseDepth write. Link at [+0] (CurrentExc, cleared above).
+        while (!Atomic.CompareExchangeBool(ref s_ehRetiredLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            Atomic.Pause();
+        }
+        tls.CurrentExc = s_ehRetired;
+        s_ehRetired = p;
+        Atomic.Store(ref s_ehRetiredLock, 0, MemoryOrder.Release);
+#endif
+    }
+
+    [NoAlloc]
+    static bool EhTlsKeyReady() {
+#if WASM32
+        return true;
+#else
+        int st = Atomic.Load(ref s_ehTlsState, MemoryOrder.Acquire);
+        if (st == 2) return true;
+        if (st == 3) return false;
+        if (st == 0 && Atomic.CompareExchangeBool(ref s_ehTlsState, 0, 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+#if WINDOWS
+            uint savedErr = CoreCrt.WinGetLastError();
+            uint idx = CoreCrt.WinFlsAlloc(NativeMemory.FunctionPointer(EhTlsExit));
+            CoreCrt.WinSetLastError(savedErr);
+            s_ehFlsIdx = idx;
+            st = (idx != CoreCrt.FlsOutOfIndexes) ? 2 : 3;
+#else
+            bool ok = CoreCrt.PosixKeyCreate(NativeMemory.AddressOf(ref s_ehPthreadKey), NativeMemory.FunctionPointer(EhTlsExit)) == 0;
+            st = ok ? 2 : 3;
+#if APPLE
+            if (ok) Atomic.Store(ref s_ehKeyPlus1, s_ehPthreadKey + 1UL, MemoryOrder.Release);
+#endif
+#endif
+            Atomic.Store(ref s_ehTlsState, st, MemoryOrder.Release);
+            return st == 2;
+        }
+        while ((st = Atomic.Load(ref s_ehTlsState, MemoryOrder.Acquire)) == 1) {
+            Atomic.Pause();
+        }
+        return st == 2;
+#endif
+    }
+
+    [NoAlloc]
+    static nint EhTlsPeek() {
+#if WASM32
+        return s_ehWasmTls;
+#else
+        if (Atomic.Load(ref s_ehTlsState, MemoryOrder.Acquire) != 2) return (nint)0;
+#if WINDOWS
+        uint savedErr = CoreCrt.WinGetLastError();
+        nint val = CoreCrt.WinFlsGetValue(s_ehFlsIdx);
+        CoreCrt.WinSetLastError(savedErr);
+        return val;
+#else
+        return CoreCrt.PosixGetSpecific(s_ehPthreadKey);
+#endif
+#endif
+    }
+
+    [NoAlloc]
+    static nint EhTlsGet() {
+#if WASM32
+        if (s_ehWasmTls == (nint)0) {
+            s_ehWasmTls = CoreMem.AllocZero(1UL, (ulong)sizeof(CoreEhTls));
+        }
+        return s_ehWasmTls;
+#else
+        nint p = EhTlsPeek();
+        if (p != (nint)0) return p;
+        if (!EhTlsKeyReady()) return (nint)0;
+#if WINDOWS
+        uint savedErr = CoreCrt.WinGetLastError();
+        p = CoreCrt.WinFlsGetValue(s_ehFlsIdx);
+        CoreCrt.WinSetLastError(savedErr);
+#else
+        p = CoreCrt.PosixGetSpecific(s_ehPthreadKey);
+#endif
+        if (p != (nint)0) return p;
+        p = CoreMem.AllocZero(1UL, (ulong)sizeof(CoreEhTls));
+#if WINDOWS
+        uint savedErr2 = CoreCrt.WinGetLastError();
+        int setOk = CoreCrt.WinFlsSetValue(s_ehFlsIdx, p);
+        CoreCrt.WinSetLastError(savedErr2);
+        if (setOk == 0) {
+            CoreMem.FreeRaw(p);
+            return (nint)0;
+        }
+#else
+        if (CoreCrt.PosixSetSpecific(s_ehPthreadKey, p) != 0) {
+            CoreMem.FreeRaw(p);
+            return (nint)0;
+        }
+#endif
+        return p;
+#endif
+    }
+
+    // Per-thread slot shared with CoreArc's deep-release guard (allocated on first use).
+    [NoAlloc]
+    internal static nint ArcReleaseTls() {
+        // Through the export: zanc2 turns calls to zan_eh_tls_get into its thread_local cache load.
+        return EhTlsGetPtr();
+    }
+
+    // Capture an exception string safely:
+    // - Zan heap strings: retain & mark owned
+    // - Zan static literals / raw C strings: borrow without retain
+    // - Rare page-boundary pointers: clone into an owned heap string (avoids cross-page [-8] read)
+    [NoAlloc]
+    static nint CaptureExcStr(nint s, out bool owned) {
+        owned = false;
+        if (s == (nint)0) return (nint)0;
+        // Page-start or unaligned (foreign char*) pointers: header read is unsafe.
+        if ((((ulong)s) & 4088UL) == 0UL || (((ulong)s) & 7UL) != 0UL) {
+            owned = true;
+            return CoreStr.StrNew(s, (long)CoreCrt.CStrlen(s));
+        }
+        ulong hdr = Atomic.LoadAt<ulong>(s + (nint)CoreAbi.HdrWordOff, MemoryOrder.Relaxed);
+        if ((long)hdr < 0L) return s; // compact static literal (STRLIT_TAG)
+        if (CoreAbi.IsHeapStrTag((uint)(hdr >> 32))) {
+            CoreStr.StrRetain(s);
+            owned = true;
+            return s;
+        }
+        return s; // raw C string
+    }
+
+    [Export("zan_core_eh_destroy_exc")]
+    [Visibility("hidden")]
+    [NoAlloc]
+    static void EhDestroyPayload(nint exc) {
+        if (exc == (nint)0) return;
+        int ownFlags = NativeMemory.Read<int>(exc + (nint)CoreAbi.ExcFlagsOff);
+        nint tname = NativeMemory.Read<nint>(exc + (nint)CoreAbi.ExcTypeOff);
+        nint msg = NativeMemory.Read<nint>(exc + (nint)CoreAbi.ExcMsgOff);
+        nint inner = NativeMemory.Read<nint>(exc + (nint)CoreAbi.ExcInnerOff);
+        NativeMemory.Write<nint>(exc + (nint)CoreAbi.ExcTypeOff, (nint)0);
+        NativeMemory.Write<nint>(exc + (nint)CoreAbi.ExcMsgOff, (nint)0);
+        NativeMemory.Write<nint>(exc + (nint)CoreAbi.ExcInnerOff, (nint)0);
+        NativeMemory.Write<int>(exc + (nint)CoreAbi.ExcFlagsOff, 0);
+        if ((ownFlags & 1) != 0 && tname != (nint)0) CoreStr.StrRelease(tname);
+        if ((ownFlags & 2) != 0 && msg != (nint)0) CoreStr.StrRelease(msg);
+        if (inner != (nint)0) CoreArc.ArcRelease(inner);
+    }
+
+    // ---- Zero-cost Exception Object & Unwind Helpers ----
+
+    [Export("zan_eh_alloc_exception")]
+    [NoAlloc]
+    public static nint EhAllocException(nint typeName, nint message, nint inner, int code) {
+        CoreArc.RegisterBuiltinExcDtor(NativeMemory.FunctionPointer(EhDestroyPayload));
+        nint exc = CoreArc.ArcAlloc(CoreAbi.ExcPayloadSize, CoreAbi.ExcSiteId, 0U);
+        bool ownType = false;
+        bool ownMsg = false;
+        nint capType = CaptureExcStr(typeName, out ownType);
+        nint capMsg = CaptureExcStr(message, out ownMsg);
+        int ownFlags = (ownType ? 1 : 0) | (ownMsg ? 2 : 0);
+        if (inner != (nint)0) {
+            CoreArc.ArcRetain(inner);
+        }
+        NativeMemory.Write<nint>(exc + (nint)CoreAbi.ExcTypeOff, capType);
+        NativeMemory.Write<nint>(exc + (nint)CoreAbi.ExcMsgOff, capMsg);
+        NativeMemory.Write<nint>(exc + (nint)CoreAbi.ExcInnerOff, inner);
+        NativeMemory.Write<int>(exc + (nint)CoreAbi.ExcCodeOff, code);
+        NativeMemory.Write<int>(exc + (nint)CoreAbi.ExcFlagsOff, ownFlags);
+        return exc;
+    }
+
+    [Export("zan_eh_current_set")]
+    [NoAlloc]
+    public static void EhCurrentSet(nint exc) {
+        nint p = (exc == (nint)0) ? EhTlsPeek() : EhTlsGet();
+        if (p == (nint)0) return;
+        ref CoreEhTls tls = ref NativeMemory.AsRef<CoreEhTls>(p);
+        nint prev = tls.CurrentExc;
+        if (prev == exc) return;
+        if (exc != (nint)0) CoreArc.ArcRetain(exc);
+        tls.CurrentExc = exc;
+        if (prev != (nint)0) CoreArc.ArcRelease(prev);
+    }
+
+    [Export("zan_eh_current_get")]
+    [NoAlloc]
+    public static nint EhCurrentGet() {
+        nint p = EhTlsPeek();
+        if (p == (nint)0) return (nint)0;
+        return NativeMemory.AsRef<CoreEhTls>(p).CurrentExc;
+    }
+
+    // Error-return channel TLS exports (zero-SJLJ, zero _tls_index, thread-safe):
+    //   [+0]  CurrentExc (owned/retained while active)
+    //   [+8]  PendingExc (borrowed non-null signal while unwinding)
+    //   [+16] TryDepth   (>0 when inside an active try scope)
+    [Export("zan_eh_tls_get")]
+    [NoAlloc]
+    public static nint EhTlsGetPtr() {
+        return EhTlsGet();
+    }
+
+    [Export("zan_eh_pending_set")]
+    [NoAlloc]
+    public static void EhPendingSet(nint exc) {
+        nint p = EhTlsGet();
+        if (p == (nint)0) return;
+        ref CoreEhTls tls = ref NativeMemory.AsRef<CoreEhTls>(p);
+        nint prev = tls.CurrentExc;
+        if (prev != exc) {
+            if (exc != (nint)0) CoreArc.ArcRetain(exc);
+            tls.CurrentExc = exc;
+            if (prev != (nint)0) CoreArc.ArcRelease(prev);
+        }
+        tls.PendingExc = exc;
+    }
+
+    // ---- Foreign (native C++) exception sentinel ----
+    // An immortal class-marked object with site id 0: no typed catch matches it (is-inst finds
+    // no vtable), ARC skips it, and the unhandled printer reports it without a type. Codegen
+    // records it as pending when a [DllImport] call inside a try region unwinds natively.
+    static CoreBuf32 s_foreignExc;
+
+    [NoAlloc]
+    static nint ForeignExcPtr() {
+        return NativeMemory.AddressOf(ref s_foreignExc) + (nint)CoreAbi.ObjHdrSize;
+    }
+
+    [Export("zan_eh_raise_foreign")]
+    [NoAlloc]
+    public static void EhRaiseForeign() {
+        nint p = ForeignExcPtr();
+        NativeMemory.Write<uint>(p + (nint)CoreAbi.RcOff, CoreAbi.RcImmortal);
+        NativeMemory.Write<uint>(p + (nint)CoreAbi.ObjTwOff, CoreAbi.ObjTwMark | CoreAbi.ObjTwImmortal);
+        EhPendingSet(p);
+    }
+
+    [Export("zan_eh_pending_clear")]
+    [NoAlloc]
+    public static void EhPendingClear() {
+        nint p = EhTlsPeek();
+        if (p == (nint)0) return;
+        NativeMemory.AsRef<CoreEhTls>(p).PendingExc = (nint)0;
+    }
+
+    [Export("zan_eh_pending_get")]
+    [NoAlloc]
+    public static nint EhPendingGet() {
+        nint p = EhTlsPeek();
+        if (p == (nint)0) return (nint)0;
+        return NativeMemory.AsRef<CoreEhTls>(p).PendingExc;
+    }
+
+    [Export("zan_eh_try_depth")]
+    [NoAlloc]
+    public static int EhTryDepth() {
+        nint p = EhTlsPeek();
+        if (p == (nint)0) return 0;
+        return NativeMemory.AsRef<CoreEhTls>(p).TryDepth;
+    }
+
+    // Registers an exception inheritance edge (childTypeName -> parentTypeName).
+    // Type-name pointers must have static/process lifetime (standard type metadata).
+    [Export("zan_eh_register_parent")]
+    [NoAlloc]
+    public static void EhRegisterParent(nint childTypeName, nint parentTypeName) {
+        if (childTypeName == (nint)0 || parentTypeName == (nint)0 ||
+            childTypeName == parentTypeName || CoreCrt.CStrcmp(childTypeName, parentTypeName) == 0) {
+            return;
+        }
+        nint lockAddr = NativeMemory.AddressOf(ref s_ehParentLock);
+        CoreCrt.SpinLockWord(lockAddr);
+        nint existing = FindParentEntryLocked(childTypeName);
+        if (existing != (nint)0) {
+            NativeMemory.AsRef<EhParentEntry>(existing).Parent = parentTypeName;
+        } else {
+            int cnt = s_ehParentCount;
+            nint tbl = s_ehParents;
+            if (cnt >= s_ehParentCap) {
+                int newCap = (s_ehParentCap == 0) ? 16 : (s_ehParentCap * 2);
+                tbl = CoreMem.ReallocRaw(tbl, (ulong)newCap * (ulong)sizeof(EhParentEntry));
+                s_ehParents = tbl;
+                s_ehParentCap = newCap;
+            }
+            ref EhParentEntry slot = ref NativeMemory.AsRef<EhParentEntry>(tbl + (nint)((long)cnt * (long)sizeof(EhParentEntry)));
+            slot.Child = childTypeName;
+            slot.Parent = parentTypeName;
+            Atomic.Store(ref s_ehParentCount, cnt + 1, MemoryOrder.Release);
+        }
+        CoreCrt.SpinUnlockWord(lockAddr);
+    }
+
+    [Export("zan_eh_type_matches")]
+    [NoAlloc]
+    public static int EhTypeMatches(nint exc, nint targetTypeName) {
+        if (exc == (nint)0) return 0;
+        if (targetTypeName == (nint)0 ||
+            CoreCrt.CStrcmp(targetTypeName, (nint)"Exception") == 0 ||
+            CoreCrt.CStrcmp(targetTypeName, (nint)"System.Exception") == 0) {
+            return 1;
+        }
+        nint cur = NativeMemory.Read<nint>(exc + (nint)CoreAbi.ExcTypeOff);
+        if (cur == (nint)0) return 0;
+        if (cur == targetTypeName || CoreCrt.CStrcmp(cur, targetTypeName) == 0) return 1;
+        if (Atomic.Load(ref s_ehParentCount, MemoryOrder.Acquire) == 0) return 0;
+
+        nint lockAddr = NativeMemory.AddressOf(ref s_ehParentLock);
+        CoreCrt.SpinLockWord(lockAddr);
+        int matched = 0;
+        for (int depth = 0; depth < MaxParentDepth; depth++) {
+            nint entry = FindParentEntryLocked(cur);
+            if (entry == (nint)0) break;
+            cur = NativeMemory.AsRef<EhParentEntry>(entry).Parent;
+            if (cur == targetTypeName || CoreCrt.CStrcmp(cur, targetTypeName) == 0) {
+                matched = 1;
+                break;
+            }
+        }
+        CoreCrt.SpinUnlockWord(lockAddr);
+        return matched;
+    }
+
+    [NoAlloc]
+    static nint StripNamespacePrefix(nint s) {
+        if (s == (nint)0) { return s; }
+        nint lastDot = (nint)0;
+        long i = 0L;
+        while (i < 256L) {
+            byte ch = NativeMemory.At<byte>(s, i);
+            if (ch == (byte)0) { break; }
+            if (ch == (byte)46) { lastDot = s + (nint)(i + 1L); }
+            i = i + 1L;
+        }
+        return lastDot != (nint)0 ? lastDot : s;
+    }
+
+    [NoAlloc]
+    static bool CStrEqException(nint s) {
+        if (s == (nint)0) { return false; }
+        return NativeMemory.At<byte>(s, 0L) == (byte)69 &&
+               NativeMemory.At<byte>(s, 1L) == (byte)120 &&
+               NativeMemory.At<byte>(s, 2L) == (byte)99 &&
+               NativeMemory.At<byte>(s, 3L) == (byte)101 &&
+               NativeMemory.At<byte>(s, 4L) == (byte)112 &&
+               NativeMemory.At<byte>(s, 5L) == (byte)116 &&
+               NativeMemory.At<byte>(s, 6L) == (byte)105 &&
+               NativeMemory.At<byte>(s, 7L) == (byte)111 &&
+               NativeMemory.At<byte>(s, 8L) == (byte)110 &&
+               NativeMemory.At<byte>(s, 9L) == (byte)0;
+    }
+
+    [Export("zan_eh_panic_unhandled")]
+    [NoAlloc]
+    [NoInline]
+    [Cold]
+    public static void EhPanicUnhandled(nint exc) {
+        EhPanicUnhandledVt(exc, (nint)0);
+    }
+
+    [Export("zan_eh_panic_unhandled_vt")]
+    [NoAlloc]
+    [NoInline]
+    [Cold]
+    public static void EhPanicUnhandledVt(nint exc, nint vt) {
+        if (exc != (nint)0 && exc == ForeignExcPtr()) {
+            // Foreign native exception: no Zan type or message to report.
+            if (IsJsonFormatEnv() || CoreCrt.CGetenv((nint)"ZAN_CRASH_JSON") != (nint)0) {
+                EmitUnhandledJsonReport((nint)"ForeignException", (nint)"", 1);
+            }
+            if (!IsJsonFormatEnv()) {
+                nint fm = (nint)"Unhandled exception\n";
+                CoreCrt.WriteStderrBytes(fm, (ulong)CoreCrt.CStrlen(fm));
+            }
+            CoreCrt.CExit(1);
+            return;
+        }
+        nint outTname = (nint)"<null>";
+        nint outMsg = (nint)"";
+        int outCode = 0;
+        CoreBuf512 buf = new CoreBuf512();
+        nint bp = NativeMemory.AddressOf(ref buf);
+        ulong pos = CoreMem.BufAppendCStr(bp, 512UL, 0UL, (nint)"Unhandled exception: ");
+        if (exc == (nint)0) {
+            pos = CoreMem.BufAppendCStr(bp, 512UL, pos, (nint)"<null>");
+        } else {
+            nint tname = (nint)"Exception";
+            bool isException = false;
+            bool classObj = vt != (nint)0;
+            if (vt != (nint)0) {
+                nint rawName = NativeMemory.Read<nint>(vt + (nint)CoreAbi.VtNameOff);
+                if (rawName != (nint)0) {
+                    tname = StripNamespacePrefix(rawName);
+                }
+                nint curVt = vt;
+                int depth = 0;
+                while (curVt != (nint)0 && depth < 16) {
+                    nint cn = NativeMemory.Read<nint>(curVt + (nint)CoreAbi.VtNameOff);
+                    if (cn != (nint)0 && CStrEqException(StripNamespacePrefix(cn))) {
+                        isException = true;
+                        break;
+                    }
+                    curVt = NativeMemory.Read<nint>(curVt + (nint)CoreAbi.VtBaseOff);
+                    depth = depth + 1;
+                }
+            } else if ((NativeMemory.Read<uint>(exc + (nint)CoreAbi.ObjTwOff) & 0x00FFFFFFU) != CoreAbi.ExcSiteId) {
+                // Class object whose RTTI was pruned: type unknown, Message first.
+                isException = true;
+                classObj = true;
+            } else {
+                nint rawHead = NativeMemory.Read<nint>(exc + (nint)CoreAbi.ExcTypeOff);
+                if (rawHead != (nint)0) {
+                    ulong thdr = NativeMemory.Read<ulong>(rawHead + (nint)CoreAbi.HdrWordOff);
+                    ulong ttag = thdr >> 32;
+                    if (ttag == CoreAbi.StrLitTag || ttag == CoreAbi.StringTag) {
+                        tname = StripNamespacePrefix(rawHead);
+                        isException = true;
+                    }
+                }
+            }
+            outTname = tname;
+            pos = CoreMem.BufAppendCStr(bp, 512UL, pos, tname);
+            if (isException) {
+                // Class objects keep `Exception.Message` as the first payload
+                // field; only the legacy string-headed record from
+                // zan_eh_alloc_exception carries a code.
+                nint msg = classObj
+                    ? NativeMemory.Read<nint>(exc)
+                    : NativeMemory.Read<nint>(exc + (nint)CoreAbi.ExcMsgOff);
+                // Polymorphic classes carry the vptr at [+0] (CoreAbi layout), so
+                // Message is the next word; printing the vptr bytes was garbage.
+                if (classObj && vt != (nint)0 && msg == vt) {
+                    msg = NativeMemory.Read<nint>(exc + (nint)sizeof(nint));
+                }
+                int code = classObj ? 0 : NativeMemory.Read<int>(exc + (nint)CoreAbi.ExcCodeOff);
+                outCode = code;
+                if (msg != (nint)0 && NativeMemory.At<byte>(msg, 0L) != (byte)0) {
+                    outMsg = msg;
+                    pos = CoreMem.BufAppendCStr(bp, 512UL, pos, (nint)": ");
+                    pos = CoreMem.BufAppendCStr(bp, 512UL, pos, msg);
+                }
+                if (code != 0) {
+                    pos = CoreMem.BufAppendCStr(bp, 512UL, pos, (nint)" (code=");
+                    pos = CoreMem.BufAppendI64(bp, 512UL, pos, (long)code);
+                    pos = CoreMem.BufAppendChar(bp, 512UL, pos, (byte)41);
+                }
+            }
+        }
+        if (IsJsonFormatEnv() || CoreCrt.CGetenv((nint)"ZAN_CRASH_JSON") != (nint)0) {
+            EmitUnhandledJsonReport(outTname, outMsg, outCode);
+        }
+        if (!IsJsonFormatEnv()) {
+            pos = CoreMem.BufAppendChar(bp, 512UL, pos, (byte)10);
+            CoreCrt.WriteStderrBytes(bp, pos);
+        }
+        CoreCrt.CExit(1);
+    }
+
+    // ---- Stdout Print Helpers ----
+
+    [Export("zan_io_print_str")]
+    [NoAlloc]
+    public static void IoPrintStr(nint s) {
+        if (s == (nint)0) return;
+        long len = CoreStr.StrLen(s);
+        if (len > 0L) {
+            long cLen = 0L;
+            while (cLen < len && NativeMemory.At<byte>(s, cLen) != (byte)0) {
+                cLen = cLen + 1L;
+            }
+            if (cLen > 0L) {
+                CoreCrt.WriteStdoutBytes(s, (ulong)cLen);
+            }
+        }
+    }
+
+    [NoAlloc]
+    static void WriteNewlineAndFlush() {
+        #if WINDOWS
+        CoreCrt.WriteStdoutBytes((nint)"\r\n", 2UL);
+        #else
+        byte nl = (byte)10;
+        CoreCrt.WriteStdoutBytes(NativeMemory.AddressOf(ref nl), 1UL);
+        #endif
+        CoreCrt.FlushStdout();
+    }
+
+    [Export("zan_io_println_str")]
+    [NoAlloc]
+    public static void IoPrintlnStr(nint s) {
+        IoPrintStr(s);
+        WriteNewlineAndFlush();
+    }
+
+    [Export("zan_io_eprintln_str")]
+    [NoAlloc]
+    public static void IoEprintlnStr(nint s) {
+        if (s != (nint)0) {
+            long len = CoreStr.StrLen(s);
+            if (len > 0L) {
+                CoreCrt.WriteStderrBytes(s, (ulong)len);
+            }
+        }
+        byte nl = (byte)10;
+        CoreCrt.WriteStderrBytes(NativeMemory.AddressOf(ref nl), 1UL);
+    }
+
+    [Export("zan_io_print_i64")]
+    [NoAlloc]
+    public static void IoPrintI64(long v) {
+        CoreBuf32 buf = new CoreBuf32();
+        nint bp = NativeMemory.AddressOf(ref buf);
+        ulong n = CoreMem.BufAppendI64(bp, 32UL, 0UL, v);
+        if (n > 0UL) {
+            CoreCrt.WriteStdoutBytes(bp, n);
+        }
+    }
+
+    [Export("zan_io_println_i64")]
+    [NoAlloc]
+    public static void IoPrintlnI64(long v) {
+        IoPrintI64(v);
+        WriteNewlineAndFlush();
+    }
+
+    [Export("zan_io_println_f64")]
+    [NoAlloc]
+    public static void IoPrintlnF64(double v) {
+        CoreBuf64 buf = new CoreBuf64();
+        nint bp = NativeMemory.AddressOf(ref buf);
+        ulong n = CoreStr.FormatF64ToBuf(v, bp, 64UL);
+        if (n > 0UL) {
+            CoreCrt.WriteStdoutBytes(bp, n);
+        }
+        WriteNewlineAndFlush();
+    }
+}

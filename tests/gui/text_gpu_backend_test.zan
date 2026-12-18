@@ -1,0 +1,305 @@
+// GPU 后端文字回归：macOS 的 CoreText 文字曾直接写 surface 的 CPU 像素，
+// GL 后端下 FBO 才是权威——那份像素不上传、下次回读即被覆盖，Auto(GL)
+// 时所有标签/按钮整片空白（CPU 后端正常，所以离屏用例一直看不出）。
+// 这里两种后端各画一次：文字之后再来一次 GPU 填充、再回读像素，文字必须还在。
+// 没有可用 GL 上下文的机器（无头 CI）SetBackend(Gpu) 返回 0，按通过处理。
+// golden: TEXT_CPU_OK / TEXT_GPU_OK
+using System;
+using Zan.Gui;
+using Zan.Gui.Engine.Core;
+using Zan.Gui.Graphics.Font;
+using Zan.Gui.Graphics.Gl;
+using Zan.Gui.Graphics.Gpu;
+#if WINDOWS
+using System.Runtime.InteropServices;
+using Zan.Gui.Graphics.D3D12;
+namespace Zan.Gui.Graphics.D3D12;
+#endif
+
+class TextGpuBackendTest {
+    static int DarkPixels(Canvas c, int x0, int y0, int x1, int y1) {
+        int n = 0;
+        for (int y = y0; y < y1; y = y + 1) {
+            for (int x = x0; x < x1; x = x + 1) {
+                int p = c.GetPixel(x, y);
+                int g = (p >> 8) & 255;
+                if (g < 128) { n = n + 1; }
+            }
+        }
+        return n;
+    }
+
+    static string Run(string name, int mode) {
+        if (Canvas.SetBackend(mode) == 0 && mode != RenderBackend.Cpu()) {
+            // 本机无 GPU 后端：与 CPU 同路，等价通过。
+            Canvas.SetBackend(RenderBackend.Cpu());
+        }
+        Canvas c = new Canvas(200, 64);
+        try {
+            c.Clear(0xffffffff);
+            c.DrawText(8, 12, "Zan 文字 Text", 0xff000000, 24);
+            // 文字之后再来一次后端绘制：旧缺陷下回读会用 FBO 覆盖掉 CPU 写入的字形。
+            c.FillRect(196, 60, 4, 4, 0xff2060a0);
+            int dark = DarkPixels(c, 0, 0, 190, 58);
+            if (dark < 40) {
+                return "TEXT_" + name + "_BLANK dark=" + Convert.ToString(dark);
+            }
+            return "TEXT_" + name + "_OK";
+        } finally {
+            c.Destroy();
+            Canvas.SetBackend(RenderBackend.Cpu());
+        }
+    }
+
+#if WINDOWS && !ZAN_FRAME_TRACE
+    // 点名时检查第一块匹配的可用硬件，未命中时仍应遵循 DXGI 顺序。
+    static void VerifyAdapter(D3d12GpuDevice dev) {
+        string preferred = Environment.GetEnvironmentVariable("ZAN_GUI_D3D12_ADAPTER");
+        string filter = preferred == null ? "" : preferred.ToLower();
+        string expected = "";
+        nint factory = 0;
+        nint adapter = 0;
+        nint desc = NativeMemory.Alloc(320);
+        try {
+            if (NativeMemory.Invoke<int>(D3d12Api.FnCreateDXGIFactory1, D3d12Api.IidDxgiFactory4, ref factory) < 0) {
+                Console.WriteLine("D3D12_ENUM_FAIL");
+                return;
+            }
+            for (uint i = 0u; i < 16u; i++) {
+                if (NativeMemory.Invoke<int>(D3d12Api.VtblSlot(factory, 12), factory, i, ref adapter) < 0) {
+                    if (i == 0u) { Console.WriteLine("D3D12_ENUM_FAIL"); }
+                    break;
+                }
+                // 输出指针为空时只检查设备支持，不额外创建设备。
+                if (NativeMemory.Invoke<int>(D3d12Api.VtblSlot(adapter, 10), adapter, desc) >= 0
+                        && (NativeMemory.Read<uint>(desc + (nint)304) & 2u) == 0u
+                        && NativeMemory.Invoke<int>(D3d12Api.FnD3D12CreateDevice, adapter, 0xb000u, D3d12Api.IidD3D12Device, (nint)0) >= 0) {
+                    string name = Marshal.PtrToStringUni(desc);
+                    if (expected == "") { expected = name; }
+                    if (filter == "" || name.ToLower().Contains(filter)) { expected = name; break; }
+                }
+                D3d12Api.Release(ref adapter);
+            }
+            if (expected != "" && dev.AdapterName != expected) {
+                Console.WriteLine("D3D12_ADAPTER_ORDER_FAIL " + dev.AdapterName + " expected " + expected);
+            }
+        } finally {
+            NativeMemory.Free(desc);
+            D3d12Api.Release(ref adapter);
+            D3d12Api.Release(ref factory);
+        }
+    }
+#endif
+
+    static void VerifyMsdfSharpCorner() {
+        MsdfShape shape = new MsdfShape();
+        MsdfContour ct = shape.AddContour();
+        ct.AddLine(0.2, 0.2, 0.8, 0.2);
+        ct.AddLine(0.8, 0.2, 0.8, 0.7);
+        ct.AddQuad(0.8, 0.7, 0.5, 0.95, 0.2, 0.7);
+        ct.AddLine(0.2, 0.7, 0.2, 0.2);
+        shape.ColorEdgesSimple(1.0);
+        byte[] msdf = MsdfGlyphGenerator.GenerateRgba8(shape, 32, 32, 4.0, 32.0, 0.0, 0.0);
+        double cIn = MsdfGlyphGenerator.SampleCoverage(msdf, 32, 32, 0.215, 0.215, 40.0);
+        double cOut = MsdfGlyphGenerator.SampleCoverage(msdf, 32, 32, 0.185, 0.185, 40.0);
+        if (msdf == null || cIn < 0.80 || cOut > 0.20) {
+            Console.WriteLine("MSDF_SHARP_CORNER_FAIL");
+        }
+
+        // GPU 线性 MSDF 图集 + 8× 放大锐角渲染实测（GL 与 Windows D3D12 逐像素对齐）
+        MsdfShape sq = new MsdfShape();
+        MsdfContour sc = sq.AddContour();
+        sc.AddLine(0.0, 0.0, 1.0, 0.0);
+        sc.AddLine(1.0, 0.0, 1.0, 1.0);
+        sc.AddLine(1.0, 1.0, 0.0, 1.0);
+        sc.AddLine(0.0, 1.0, 0.0, 0.0);
+        sq.ColorEdgesSimple(3.0);
+        GuiGlyphTile tile = MsdfGlyphGenerator.CreateGlyphTile(501U, 1U, sq, 32, 32, 0, 32, 32, 4.0, 24.0, 4.0 / 24.0, 4.0 / 24.0);
+        if (tile == null || !tile.IsMsdf || !tile.IsValid()) {
+            Console.WriteLine("MSDF_TILE_FAIL");
+            return;
+        }
+        uint[] glPx = RenderMsdfOnDevice(new GlGpuDevice(), tile);
+#if WINDOWS
+        uint[] d3Px = RenderMsdfOnDevice(new D3d12GpuDevice(), tile);
+        if (glPx != null && d3Px != null) {
+            int maxDiff = 0;
+            for (int i = 0; i < glPx.Length; i = i + 1) {
+                int dr = Math.Abs((int)((glPx[i] >> 16) & 255U) - (int)((d3Px[i] >> 16) & 255U));
+                if (dr > maxDiff) { maxDiff = dr; }
+            }
+            if (maxDiff > 2) {
+                Console.WriteLine("MSDF_GL_D3D12_PARITY_FAIL diff=" + Convert.ToString(maxDiff));
+            }
+        }
+#endif
+    }
+
+    static void VerifyGradientAlpha(GuiGlBackend bk, GuiSurface surf, IGpuDevice dev) {
+        // On a mint button the transparent dark endpoint must reveal the fill on both GPU paths.
+        bk.ClearRect(surf, 0, 0, 160, 160, 0xFF88FFE8U);
+        bk.FillVGrad(surf, 0, 0, 160, 16, 0, 15, 0x20C9E3FFU, 0x00031020U);
+        bk.ReadPixels(surf);
+        int top = (int)surf.GetPixel(80, 0);
+        int end = (int)surf.GetPixel(80, 15);
+        int r = (top >> 16) & 255;
+        if (r < 140 || r > 148 || ((end >> 8) & 255) < 252 || (end & 255) < 229) {
+            Console.WriteLine("GPU_GRADIENT_ALPHA_FAIL dev=" + dev.Name());
+        }
+        // A full-surface transparent pass must not replace existing contents either.
+        bk.FillVGrad(surf, 0, 0, 160, 160, 0, 15, 0x00112233U, 0x00332211U);
+        bk.ReadPixels(surf);
+        if ((int)surf.GetPixel(80, 0) != top || surf.GetPixel(80, 80) != 0xFF88FFE8U) {
+            Console.WriteLine("GPU_GRADIENT_CLEAR_FAIL dev=" + dev.Name());
+        }
+    }
+
+    // 折返重叠只混合一次。第二次换色重画，覆盖描边和并集合成管线的缓存命中。
+    static void VerifyStrokeUnion(GuiGlBackend bk, GuiSurface surf, IGpuDevice dev) {
+        int[] pts = new int[] { 16, 80, 144, 80, 48, 80 };
+        for (int pass = 0; pass < 2; pass++) {
+            bk.ClearRect(surf, 0, 0, 160, 160, 0xFF000000U);
+            bk.Polyline(surf, pts, 3, pass == 0 ? 0x80FF0000U : 0x8000FF00U, 8, 0);
+            bk.ReadPixels(surf);
+            uint expected = pass == 0 ? 0xFF800000U : 0xFF008000U;
+            if (surf.GetPixel(32, 80) != expected || surf.GetPixel(96, 80) != expected ||
+                surf.GetPixel(96, 72) != 0xFF000000U) {
+                Console.WriteLine("GPU_STROKE_UNION_FAIL dev=" + dev.Name());
+            }
+        }
+    }
+
+    // 逐列裁剪会保留原矩形，作为斜线窄带光栅化的对照。覆盖两个长轴、反向、
+    // 越界端点、细线与亚像素折线，检查裁剪外的像素和圆头抗锯齿。
+    static void VerifyDiagonalStrokes(GuiGlBackend bk, GuiSurface surf, IGpuDevice dev) {
+        int[] pts = new int[] { -4300, 3856, 35200, 32830, 28450, 1130, 7020, 37600 };
+        uint[] full = new uint[160 * 160];
+        for (int pass = 0; pass < 2; pass++) {
+            bk.ClearRect(surf, 0, 0, 160, 160, 0xFF102030U);
+            int step = pass == 0 ? 140 : 1;
+            for (int x = 9; x < 149; x += step) {
+                surf.SetClip(x, 11, x + step, 151);
+                bk.DrawLine(surf, 157, 25, 4, 134, 0x8AFF0044U, 1);
+                bk.Polyline(surf, pts, 4, 0xAD22CFFFU, 5, 1);
+                surf.ResetClip();
+            }
+            bk.ReadPixels(surf);
+            for (int i = 0; i < full.Length; i++) {
+                if (pass == 0) { full[i] = surf.Pixels[i]; }
+                else if (full[i] != surf.Pixels[i]) {
+                    Console.WriteLine("GPU_DIAGONAL_FAIL dev=" + dev.Name() + " pixel=" + i);
+                    return;
+                }
+            }
+        }
+    }
+
+    static void VerifyPremultipliedPixels(GuiGlBackend bk, GuiSurface surf, IGpuDevice dev) {
+        bk.SetSurfacePremultipliedAlpha(surf, true);
+        bk.ClearRect(surf, 0, 0, 160, 160, 0U);
+        bk.FillRect(surf, 0, 0, 32, 32, 0x80FF0000U);
+        bk.FillRect(surf, 16, 16, 32, 32, 0x8000FF00U);
+        bk.ClearRect(surf, 50, 50, 8, 8, 0x800000FFU);
+        bk.ReadPixels(surf);
+        if (surf.GetPixel(4, 4) != 0x80800000U || surf.GetPixel(20, 20) != 0xC0408000U ||
+            surf.GetPixel(40, 40) != 0x80008000U || surf.GetPixel(52, 52) != 0x80000080U) {
+            Console.WriteLine("GPU_PREMUL_OVER_FAIL dev=" + dev.Name());
+        }
+        bk.ClearRect(surf, 0, 0, 160, 160, 0x80FF0000U);
+        bk.ReadPixels(surf);
+        if (surf.GetPixel(52, 52) != 0x80800000U) {
+            Console.WriteLine("GPU_PREMUL_CLEAR_FAIL dev=" + dev.Name());
+        }
+    }
+
+#if WINDOWS
+    // 无硬件时也要覆盖全部快速槽。外部 RGBA 纹理仍走字典，不能别名到 BGRA。
+    static void VerifyPipelineSlots() {
+        uint[] formats = new uint[] { 87U, 61U, 49U };
+        bool[] used = new bool[D3d12GpuDevice.FastPipelineCap];
+        for (int p = 0; p < D3d12GpuDevice.ProgCount; p++) {
+            for (int f = 0; f < formats.Length; f++) {
+                for (int b = 0; b < 8; b++) {
+                    int slot = D3d12GpuDevice.FastPipelineSlot(p, formats[f], b);
+                    if (slot < 0 || slot >= used.Length || used[slot]) {
+                        Console.WriteLine("D3D12_PIPELINE_SLOT_FAIL");
+                        return;
+                    }
+                    used[slot] = true;
+                }
+            }
+        }
+        if (D3d12GpuDevice.FastPipelineSlot(0, 28U, 1) != -1 ||
+            D3d12GpuDevice.FastPipelineSlot(D3d12GpuDevice.ProgCount, 87U, 0) != -1 ||
+            D3d12GpuDevice.FastPipelineSlot(0, 87U, 8) != -1) {
+            Console.WriteLine("D3D12_PIPELINE_FALLBACK_FAIL");
+        }
+    }
+
+    // Keep submissions in flight across several rotations of the upload ring.
+    static void VerifyUploadRing(IGpuDevice dev) {
+        // 每行按 512 字节对齐，先在同一列表内用满 256 和 512 KiB，再逐行轮换上传槽。
+        const int growRows = (256 + 512) * 1024 / 512;
+        uint[] pixels = new uint[growRows + 96];
+        uint texture = dev.CreateTexture(1, pixels.Length, GpuFormat.Target, GpuFilter.Nearest, GpuFilter.Nearest);
+        uint target = dev.CreateTarget(texture);
+        try {
+            for (int i = 0; i < pixels.Length; i++) {
+                pixels[0] = 0xFF000001U + (uint)i;
+                dev.UploadTexture(texture, 0, i, 1, 1, (nint)pixels, 1);
+                if (i >= growRows) { dev.Flush(); }
+            }
+            dev.ReadPixels(target, 0, 0, 1, pixels.Length, (nint)pixels);
+            for (int i = 0; i < pixels.Length; i++) {
+                if (pixels[i] != 0xFF000001U + (uint)i) {
+                    Console.WriteLine("D3D12_UPLOAD_RING_FAIL row=" + i);
+                    break;
+                }
+            }
+        } finally {
+            dev.DestroyTarget(target);
+            dev.DestroyTexture(texture);
+        }
+    }
+#endif
+
+    static uint[] RenderMsdfOnDevice(IGpuDevice dev, GuiGlyphTile tile) {
+        GuiGlBackend bk = new GuiGlBackend(true, dev);
+        if (!bk.IsGpuActive) { bk.Dispose(); return null; }
+        GuiSurface surf = new GuiSurface(1, 160, 160, 0xFF101820U);
+        bk.FillRect(surf, 0, 0, 160, 160, 0xFF101820U);
+        bool ok = bk.DrawMsdfGlyph(surf, tile, 16.0f, 16.0f, 128.0f, 128.0f, 0xFFFFFFFFU);
+        bk.Batcher.Flush();
+        bk.SyncToCpu(surf);
+        int inR = (int)((surf.GetPixel(38, 38) >> 16) & 255U);
+        int outR = (int)((surf.GetPixel(26, 26) >> 16) & 255U);
+        if (!ok || !bk.Context.IsAtlasMsdfAllocated || inR < 240 || outR > 25) {
+            Console.WriteLine("MSDF_GPU_SHARP_FAIL dev=" + dev.Name());
+        }
+        uint[] copy = new uint[160 * 160];
+        for (int i = 0; i < copy.Length; i = i + 1) { copy[i] = surf.Pixels[i]; }
+        VerifyGradientAlpha(bk, surf, dev);
+        VerifyStrokeUnion(bk, surf, dev);
+        VerifyDiagonalStrokes(bk, surf, dev);
+        VerifyPremultipliedPixels(bk, surf, dev);
+#if WINDOWS
+        if (dev is D3d12GpuDevice) {
+#if !ZAN_FRAME_TRACE
+            VerifyAdapter(dev as D3d12GpuDevice);
+#endif
+            VerifyUploadRing(dev);
+        }
+#endif
+        bk.Dispose();
+        return copy;
+    }
+
+    static void Main() {
+#if WINDOWS
+        VerifyPipelineSlots();
+#endif
+        VerifyMsdfSharpCorner();
+        Console.WriteLine(Run("CPU", RenderBackend.Cpu()));
+        Console.WriteLine(Run("GPU", RenderBackend.Gpu()));
+    }
+}

@@ -1,0 +1,148 @@
+#if WINDOWS
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+namespace Zan.Gui.Backend;
+public partial class Win32Shell {
+    static bool darkCacheReady;
+    static bool darkCacheValue;
+    static int darkCacheTickMs;
+
+    // 查询 Windows 10/11 系统主题偏好（HKCU\...\Personalize\AppsUseLightTheme），
+    // 带 2 秒节流缓存以避免每帧访问注册表。
+    static bool QuerySystemDarkMode() {
+        int now = Win32Shell.GetTickCount();
+        if (Win32Shell.darkCacheReady && (now - Win32Shell.darkCacheTickMs) < 2000
+            && (now - Win32Shell.darkCacheTickMs) >= 0) {
+            return Win32Shell.darkCacheValue;
+        }
+        bool isDark = false;
+        nint hkeyCurrentUser = (nint)(0 - 2147483647); // HKEY_CURRENT_USER (0xFFFFFFFF80000001)
+        nint subKey = Wide.Of("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+        nint valName = Wide.Of("AppsUseLightTheme");
+        nint dataBuf = NativeMemory.Alloc(8);
+        nint sizeBuf = NativeMemory.Alloc(8);
+        if (dataBuf != 0 && sizeBuf != 0) {
+            new Span<int>(dataBuf, 1)[0] = 1;
+            new Span<int>(sizeBuf, 1)[0] = 4;
+            int status = Win32Shell.RegGetValueW(
+                hkeyCurrentUser, subKey, valName,
+                16 /* RRF_RT_REG_DWORD */, 0, dataBuf, sizeBuf);
+            if (status == 0) {
+                isDark = new Span<int>(dataBuf, 1)[0] == 0;
+            }
+        }
+        if (dataBuf != 0) { NativeMemory.Free(dataBuf); }
+        if (sizeBuf != 0) { NativeMemory.Free(sizeBuf); }
+        Wide.Free(subKey);
+        Wide.Free(valName);
+        Win32Shell.darkCacheReady = true;
+        Win32Shell.darkCacheValue = isDark;
+        Win32Shell.darkCacheTickMs = now;
+        return isDark;
+    }
+
+    static nint ActiveImeHwnd() {
+        nint hwnd = Win32Shell.GetFocus();
+        if (hwnd != 0) { return hwnd; }
+        if (Win32Shell.eventHwnd != 0) { return Win32Shell.eventHwnd; }
+        return Win32Shell.mainHwnd;
+    }
+
+    static List<nint> imeHwnds;
+    static List<nint> imeSavedImcs;
+    static List<bool> imeWantOpen;
+
+    static int EnsureImeEntry(nint hwnd) {
+        if (Win32Shell.imeHwnds == null) {
+            Win32Shell.imeHwnds = new List<nint>();
+            Win32Shell.imeSavedImcs = new List<nint>();
+            Win32Shell.imeWantOpen = new List<bool>();
+        }
+        for (int i = 0; i < Win32Shell.imeHwnds.Count; i = i + 1) {
+            if (Win32Shell.imeHwnds[i] == hwnd) { return i; }
+        }
+        Win32Shell.imeHwnds.Add(hwnd);
+        Win32Shell.imeSavedImcs.Add(0);
+        Win32Shell.imeWantOpen.Add(false);
+        return Win32Shell.imeHwnds.Count - 1;
+    }
+
+    static bool ImeWantOpen(nint hwnd) {
+        if (Win32Shell.imeHwnds == null) { return false; }
+        for (int i = 0; i < Win32Shell.imeHwnds.Count; i = i + 1) {
+            if (Win32Shell.imeHwnds[i] == hwnd) { return Win32Shell.imeWantOpen[i]; }
+        }
+        return false;
+    }
+
+    static void ImeSetOpenForHwnd(nint hwnd, bool on) {
+        if (hwnd == 0) { return; }
+        int idx = Win32Shell.EnsureImeEntry(hwnd);
+        Win32Shell.imeWantOpen[idx] = on;
+        if (on) {
+            nint saved = Win32Shell.imeSavedImcs[idx];
+            if (saved != 0) {
+                Win32Shell.ImmAssociateContext(hwnd, saved);
+            }
+        } else {
+            nint prev = Win32Shell.ImmAssociateContext(hwnd, 0);
+            if (prev != 0) {
+                Win32Shell.imeSavedImcs[idx] = prev;
+            }
+        }
+    }
+
+    static void ImeSyncFocusHwnd(nint hwnd) {
+        if (hwnd == 0) { return; }
+        Win32Shell.ImeSetOpenForHwnd(hwnd, Win32Shell.ImeWantOpen(hwnd));
+    }
+
+    static void ImeReleaseHwnd(nint hwnd) {
+        if (hwnd == 0 || Win32Shell.imeHwnds == null) { return; }
+        for (int i = Win32Shell.imeHwnds.Count - 1; i >= 0; i = i - 1) {
+            if (Win32Shell.imeHwnds[i] == hwnd) {
+                nint saved = Win32Shell.imeSavedImcs[i];
+                if (saved != 0) {
+                    Win32Shell.ImmAssociateContext(hwnd, saved);
+                }
+                Win32Shell.imeHwnds.RemoveAt(i);
+                Win32Shell.imeSavedImcs.RemoveAt(i);
+                Win32Shell.imeWantOpen.RemoveAt(i);
+                return;
+            }
+        }
+    }
+
+    static void ImeSetOpen(bool on) {
+        nint hwnd = Win32Shell.ActiveImeHwnd();
+        if (hwnd == 0) { return; }
+        Win32Shell.ImeSetOpenForHwnd(hwnd, on);
+    }
+
+    // 读取当前 IME 组合串（GCS_COMPSTR = 8），返回实时的 UTF-8 预编辑文本。
+    static string ImeComposing() {
+        nint hwnd = Win32Shell.ActiveImeHwnd();
+        if (hwnd == 0) { return ""; }
+        nint imc = Win32Shell.ImmGetContext(hwnd);
+        if (imc == 0) { return ""; }
+        int bytes = Win32Shell.ImmGetCompositionStringW(imc, 8 /* GCS_COMPSTR */, 0, 0);
+        if (bytes <= 0) {
+            Win32Shell.ImmReleaseContext(hwnd, imc);
+            return "";
+        }
+        int allocBytes = bytes + 2;
+        nint buf = NativeMemory.Alloc(allocBytes);
+        if (buf == 0) {
+            Win32Shell.ImmReleaseContext(hwnd, imc);
+            return "";
+        }
+        NativeMemory.Fill(buf, 0, allocBytes);
+        int copied = Win32Shell.ImmGetCompositionStringW(imc, 8 /* GCS_COMPSTR */, buf, bytes);
+        string text = copied > 0 ? Wide.Read(buf) : "";
+        NativeMemory.Free(buf);
+        Win32Shell.ImmReleaseContext(hwnd, imc);
+        return text;
+    }
+}
+#endif

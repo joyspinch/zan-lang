@@ -1,0 +1,603 @@
+// AudioStream.zan: Chunked streaming audio reader supporting AudioClip, raw PCM,
+// on-the-fly WAV streaming, and frame-by-frame FLAC streaming with seeking and looping.
+
+using System;
+using System.IO;
+
+namespace Zan.Desktop.Media.AudioEngine;
+
+// Chunked streaming audio reader emitting interleaved normalized float32 PCM frames.
+public class AudioStream {
+    const int SourcePcm = 0;
+    const int SourceWav = 1;
+    const int SourceFlac = 2;
+
+    const uint FourCcRiff = 0x46464952U; // "RIFF"
+    const uint FourCcWave = 0x45564157U; // "WAVE"
+    const uint FourCcFmt  = 0x20746D66U; // "fmt "
+    const uint FourCcData = 0x61746164U; // "data"
+
+    int sourceKind;
+    int sampleRate;
+    int channels;
+    long totalFrames;
+    long positionFrames;
+    bool loop;
+    bool isEnded;
+
+    // PCM / AudioClip backing.
+    float[] pcmSamples;
+
+    // Streaming WAV backing.
+    byte[] rawBytes;
+    int wavDataOffset;
+    int wavFormatTag;
+    int wavBitsPerSample;
+    int wavFrameBytes;
+
+    // Streaming FLAC backing with lazy frame byte-offset index.
+    FlacStreamDecoder flacDecoder;
+    float[] flacFrameCache;
+    long flacCacheStartFrame;
+    int flacCacheFrameCount;
+    int[] flacFrameByteOffsets;
+    long[] flacFrameStartFrames;
+    int[] flacFrameBlockSizes;
+    int flacIndexedCount;
+    long flacIndexedEndFrame;
+    int flacNextByteOffset;
+
+    public int SampleRate {
+        get { return this.sampleRate; }
+    }
+
+    public int Channels {
+        get { return this.channels; }
+    }
+
+    public long TotalFrames {
+        get { return this.totalFrames; }
+    }
+
+    public long PositionFrames {
+        get { return this.positionFrames; }
+    }
+
+    public bool IsEnded {
+        get { return this.isEnded; }
+    }
+
+    public bool Loop {
+        get { return this.loop; }
+        set {
+            this.loop = value;
+            if (value && this.totalFrames > 0L) {
+                this.isEnded = false;
+            }
+        }
+    }
+
+    public double DurationSeconds {
+        get {
+            if (this.sampleRate <= 0 || this.totalFrames <= 0L) {
+                return 0.0;
+            }
+            return (double)this.totalFrames / (double)this.sampleRate;
+        }
+    }
+
+    // Creates a streaming reader backed directly by an AudioClip (zero-copy).
+    public AudioStream(AudioClip clip) {
+        if (clip == null || !clip.IsValid) {
+            throw new ArgumentException("AudioClip is null or invalid.");
+        }
+        this.sourceKind = AudioStream.SourcePcm;
+        this.sampleRate = clip.SampleRate;
+        this.channels = clip.Channels;
+        this.totalFrames = (long)clip.FrameCount;
+        this.positionFrames = 0L;
+        this.loop = false;
+        this.isEnded = this.totalFrames <= 0L;
+        this.pcmSamples = clip.Samples;
+        this.flacCacheStartFrame = -1L;
+    }
+
+    // Creates a streaming reader backed directly by interleaved float32 PCM samples.
+    public AudioStream(int sampleRate, int channels, float[] interleavedPcm) {
+        if (sampleRate < AudioClip.MinSampleRate || sampleRate > AudioClip.MaxSampleRate) {
+            throw new ArgumentOutOfRangeException("sampleRate", "AudioStream sample rate out of range.");
+        }
+        if (channels < 1 || channels > AudioClip.MaxChannels) {
+            throw new ArgumentOutOfRangeException("channels", "AudioStream channel count out of range.");
+        }
+        if (interleavedPcm == null) {
+            throw new ArgumentNullException("interleavedPcm");
+        }
+        this.sourceKind = AudioStream.SourcePcm;
+        this.sampleRate = sampleRate;
+        this.channels = channels;
+        this.totalFrames = (long)(interleavedPcm.Length / channels);
+        this.positionFrames = 0L;
+        this.loop = false;
+        this.isEnded = this.totalFrames <= 0L;
+        this.pcmSamples = interleavedPcm;
+        this.flacCacheStartFrame = -1L;
+    }
+
+    // Private default constructor for factory methods.
+    AudioStream() {
+        this.flacCacheStartFrame = -1L;
+    }
+
+    public static AudioStream FromClip(AudioClip clip) {
+        return new AudioStream(clip);
+    }
+
+    public static AudioStream FromPcm(int sampleRate, int channels, float[] interleavedPcm) {
+        return new AudioStream(sampleRate, channels, interleavedPcm);
+    }
+
+    // Creates a streaming reader from WAV, FLAC, or Ogg Vorbis encoded bytes (auto-detected).
+    public static AudioStream FromBytes(byte[] data) {
+        if (data == null || data.Length < 4) {
+            throw new FormatException("AudioStream input data is null or too small.");
+        }
+        if (VorbisCodec.IsOggVorbis(data)) {
+            AudioClip clip = VorbisCodec.Decode(data);
+            return new AudioStream(clip);
+        }
+        if (FlacCodec.IsFlac(data)) {
+            AudioStream stream = new AudioStream();
+            stream.InitFlac(data);
+            return stream;
+        }
+        if (AudioStream.IsWavHeader(data)) {
+            AudioStream stream = new AudioStream();
+            stream.InitWav(data);
+            return stream;
+        }
+        throw new FormatException("Unsupported audio stream format (expected WAV, FLAC, or Ogg Vorbis).");
+    }
+
+    // Loads a WAV, FLAC, or Ogg Vorbis file from disk and opens an AudioStream over its bytes.
+    public static AudioStream FromFile(string path) {
+        byte[] data = File.ReadAllBytes(path);
+        return AudioStream.FromBytes(data);
+    }
+
+    static bool IsWavHeader(byte[] data) {
+        if (data == null || data.Length < 12) {
+            return false;
+        }
+        return AudioStream.ReadU32LE(data, 0) == AudioStream.FourCcRiff
+            && AudioStream.ReadU32LE(data, 8) == AudioStream.FourCcWave;
+    }
+
+    static ushort ReadU16LE(byte[] data, int offset) {
+        return (ushort)((uint)data[offset] | ((uint)data[offset + 1] << 8));
+    }
+
+    static uint ReadU32LE(byte[] data, int offset) {
+        return (uint)data[offset]
+            | ((uint)data[offset + 1] << 8)
+            | ((uint)data[offset + 2] << 16)
+            | ((uint)data[offset + 3] << 24);
+    }
+
+    static bool MatchesExtensibleSubGuidTail(byte[] data, int subGuidOffset) {
+        return data[subGuidOffset + 4] == 0x00
+            && data[subGuidOffset + 5] == 0x00
+            && data[subGuidOffset + 6] == 0x10
+            && data[subGuidOffset + 7] == 0x00
+            && data[subGuidOffset + 8] == 0x80
+            && data[subGuidOffset + 9] == 0x00
+            && data[subGuidOffset + 10] == 0x00
+            && data[subGuidOffset + 11] == 0xAA
+            && data[subGuidOffset + 12] == 0x00
+            && data[subGuidOffset + 13] == 0x38
+            && data[subGuidOffset + 14] == 0x9B
+            && data[subGuidOffset + 15] == 0x71;
+    }
+
+    void InitWav(byte[] data) {
+        int totalLen = data.Length;
+        int fmtOffset = -1;
+        int fmtLen = 0;
+        int dataOffset = -1;
+        int dataLen = 0;
+
+        long pos = 12L;
+        while (pos + 8L <= (long)totalLen) {
+            uint chunkId = AudioStream.ReadU32LE(data, (int)pos);
+            uint chunkSize = AudioStream.ReadU32LE(data, (int)pos + 4);
+            if (chunkSize >= 0x80000000U) {
+                throw new FormatException("WAV chunk length out of range.");
+            }
+            long payloadStart = pos + 8L;
+            if (chunkId == AudioStream.FourCcFmt && fmtOffset < 0) {
+                if (chunkSize < 16U || payloadStart + (long)chunkSize > (long)totalLen) {
+                    throw new FormatException("WAV fmt chunk is truncated or malformed.");
+                }
+                fmtOffset = (int)payloadStart;
+                fmtLen = (int)chunkSize;
+            } else if (chunkId == AudioStream.FourCcData && dataOffset < 0) {
+                long avail = (long)totalLen - payloadStart;
+                long actual = (long)chunkSize;
+                if (actual > avail) {
+                    actual = avail;
+                }
+                dataOffset = (int)payloadStart;
+                dataLen = (int)actual;
+            }
+            if (fmtOffset >= 0 && dataOffset >= 0) {
+                break;
+            }
+            long padded = ((long)chunkSize + 1L) & ~1L;
+            pos = payloadStart + padded;
+        }
+
+        if (fmtOffset < 0 || dataOffset < 0 || dataLen <= 0) {
+            throw new FormatException("WAV fmt or data chunk missing or empty.");
+        }
+
+        int fmtTag = (int)AudioStream.ReadU16LE(data, fmtOffset);
+        int ch = (int)AudioStream.ReadU16LE(data, fmtOffset + 2);
+        int sr = (int)AudioStream.ReadU32LE(data, fmtOffset + 4);
+        int bps = (int)AudioStream.ReadU16LE(data, fmtOffset + 14);
+
+        if (fmtTag == WavCodec.FormatExtensible) {
+            if (fmtLen < 40) {
+                throw new FormatException("WAV extensible fmt chunk too small.");
+            }
+            uint subFormat = AudioStream.ReadU32LE(data, fmtOffset + 24);
+            if (!AudioStream.MatchesExtensibleSubGuidTail(data, fmtOffset + 24)) {
+                throw new FormatException("WAV extensible GUID subtype unsupported.");
+            }
+            if (subFormat == 1U) {
+                fmtTag = WavCodec.FormatPcm;
+            } else if (subFormat == 3U) {
+                fmtTag = WavCodec.FormatIeeeFloat;
+            } else {
+                throw new FormatException("WAV extensible subtype unsupported.");
+            }
+        }
+
+        if (fmtTag == WavCodec.FormatIeeeFloat) {
+            if (bps != 32) {
+                throw new FormatException("WAV IEEE float must be 32-bit.");
+            }
+        } else if (fmtTag == WavCodec.FormatPcm) {
+            if (bps != 8 && bps != 16 && bps != 24 && bps != 32) {
+                throw new FormatException("WAV PCM bit depth unsupported (expected 8/16/24/32).");
+            }
+        } else {
+            throw new FormatException("WAV format tag unsupported.");
+        }
+
+        if (ch < 1 || ch > AudioClip.MaxChannels) {
+            throw new FormatException("WAV channel count out of supported range.");
+        }
+        if (sr < AudioClip.MinSampleRate || sr > AudioClip.MaxSampleRate) {
+            throw new FormatException("WAV sample rate out of supported range.");
+        }
+
+        int frameBytes = (bps / 8) * ch;
+        int frames = dataLen / frameBytes;
+        if (frames <= 0) {
+            throw new FormatException("WAV data chunk contains zero complete frames.");
+        }
+
+        this.sourceKind = AudioStream.SourceWav;
+        this.rawBytes = data;
+        this.sampleRate = sr;
+        this.channels = ch;
+        this.totalFrames = (long)frames;
+        this.positionFrames = 0L;
+        this.loop = false;
+        this.isEnded = false;
+        this.wavDataOffset = dataOffset;
+        this.wavFormatTag = fmtTag;
+        this.wavBitsPerSample = bps;
+        this.wavFrameBytes = frameBytes;
+    }
+
+    void InitFlac(byte[] data) {
+        FlacStreamDecoder decoder = new FlacStreamDecoder(data);
+        FlacStreamInfo info = decoder.Info;
+
+        this.sourceKind = AudioStream.SourceFlac;
+        this.rawBytes = data;
+        this.flacDecoder = decoder;
+        this.sampleRate = info.SampleRate;
+        this.channels = info.Channels;
+        this.positionFrames = 0L;
+        this.loop = false;
+        this.flacFrameCache = new float[info.MaxBlockSize * info.Channels];
+        this.flacCacheStartFrame = -1L;
+        this.flacCacheFrameCount = 0;
+
+        this.flacFrameByteOffsets = new int[64];
+        this.flacFrameStartFrames = new long[64];
+        this.flacFrameBlockSizes = new int[64];
+        this.flacIndexedCount = 0;
+        this.flacIndexedEndFrame = 0L;
+        this.flacNextByteOffset = info.FirstFrameOffset;
+
+        if (info.TotalSamples > 0L) {
+            this.totalFrames = info.TotalSamples;
+        } else {
+            // Unknown total length in STREAMINFO: index all frames to determine exact TotalFrames.
+            while (this.DecodeAndIndexNextFlacFrame()) {
+                // Keep advancing until EOF.
+            }
+            this.totalFrames = this.flacIndexedEndFrame;
+            this.flacCacheStartFrame = -1L;
+            this.flacCacheFrameCount = 0;
+            this.flacDecoder.ResetToFirstFrame();
+        }
+        this.isEnded = this.totalFrames <= 0L;
+    }
+
+    void RecordFlacFrameIndex(int byteOffset, long startFrame, int blockSize) {
+        if (this.flacIndexedCount >= this.flacFrameByteOffsets.Length) {
+            int newCap = this.flacFrameByteOffsets.Length * 2;
+            int[] newOffsets = new int[newCap];
+            long[] newStarts = new long[newCap];
+            int[] newSizes = new int[newCap];
+            for (int i = 0; i < this.flacIndexedCount; i++) {
+                newOffsets[i] = this.flacFrameByteOffsets[i];
+                newStarts[i] = this.flacFrameStartFrames[i];
+                newSizes[i] = this.flacFrameBlockSizes[i];
+            }
+            this.flacFrameByteOffsets = newOffsets;
+            this.flacFrameStartFrames = newStarts;
+            this.flacFrameBlockSizes = newSizes;
+        }
+        int idx = this.flacIndexedCount;
+        this.flacFrameByteOffsets[idx] = byteOffset;
+        this.flacFrameStartFrames[idx] = startFrame;
+        this.flacFrameBlockSizes[idx] = blockSize;
+        this.flacIndexedCount = idx + 1;
+        this.flacIndexedEndFrame = startFrame + (long)blockSize;
+    }
+
+    bool DecodeAndIndexNextFlacFrame() {
+        if (!this.flacDecoder.HasMoreFrames) {
+            return false;
+        }
+        int frameStartByte = this.flacDecoder.CurrentBytePosition;
+        long frameStartSample = this.flacIndexedEndFrame;
+        FlacFrameHeader hdr = null;
+        int decoded = this.flacDecoder.DecodeNextFrame(ref this.flacFrameCache, out hdr);
+        if (decoded <= 0) {
+            return false;
+        }
+        this.RecordFlacFrameIndex(frameStartByte, frameStartSample, decoded);
+        this.flacNextByteOffset = this.flacDecoder.CurrentBytePosition;
+        this.flacCacheStartFrame = frameStartSample;
+        this.flacCacheFrameCount = decoded;
+        return true;
+    }
+
+    bool EnsureFlacFrameLoaded(long targetFrame) {
+        if (this.flacCacheFrameCount > 0
+            && targetFrame >= this.flacCacheStartFrame
+            && targetFrame < this.flacCacheStartFrame + (long)this.flacCacheFrameCount) {
+            return true;
+        }
+
+        // Binary search in already-indexed frames for O(log N) backward or repeat seek.
+        if (this.flacIndexedCount > 0 && targetFrame < this.flacIndexedEndFrame) {
+            int lo = 0;
+            int hi = this.flacIndexedCount - 1;
+            int found = -1;
+            while (lo <= hi) {
+                int mid = lo + ((hi - lo) >> 1);
+                long start = this.flacFrameStartFrames[mid];
+                long end = start + (long)this.flacFrameBlockSizes[mid];
+                if (targetFrame < start) {
+                    hi = mid - 1;
+                } else if (targetFrame >= end) {
+                    lo = mid + 1;
+                } else {
+                    found = mid;
+                    break;
+                }
+            }
+            if (found >= 0) {
+                this.flacDecoder.SeekToByte(this.flacFrameByteOffsets[found]);
+                FlacFrameHeader hdr = null;
+                int decoded = this.flacDecoder.DecodeNextFrame(ref this.flacFrameCache, out hdr);
+                if (decoded <= 0) {
+                    this.flacCacheFrameCount = 0;
+                    return false;
+                }
+                this.flacCacheStartFrame = this.flacFrameStartFrames[found];
+                this.flacCacheFrameCount = decoded;
+                return targetFrame < this.flacCacheStartFrame + (long)this.flacCacheFrameCount;
+            }
+        }
+
+        // Advance forward from the frontier of indexed frames.
+        this.flacDecoder.SeekToByte(this.flacNextByteOffset);
+        while (this.DecodeAndIndexNextFlacFrame()) {
+            if (targetFrame >= this.flacCacheStartFrame
+                && targetFrame < this.flacCacheStartFrame + (long)this.flacCacheFrameCount) {
+                return true;
+            }
+        }
+
+        // Hit EOF before reaching targetFrame.
+        if (this.flacIndexedEndFrame < this.totalFrames) {
+            this.totalFrames = this.flacIndexedEndFrame;
+        }
+        this.flacCacheFrameCount = 0;
+        return false;
+    }
+
+    void DecodeWavChunk(long srcFrameStart, int framesToRead, float[] dest, int destSampleOffset) {
+        int totalSamples = framesToRead * this.channels;
+        int bytePos = this.wavDataOffset + (int)(srcFrameStart * (long)this.wavFrameBytes);
+        byte[] data = this.rawBytes;
+
+        if (this.wavFormatTag == WavCodec.FormatIeeeFloat) {
+            for (int i = 0; i < totalSamples; i++) {
+                int bits = (int)AudioStream.ReadU32LE(data, bytePos);
+                if ((bits & 0x7F800000) == 0x7F800000) {
+                    dest[destSampleOffset + i] = 0.0f;
+                } else {
+                    dest[destSampleOffset + i] = NativeMemory.AsF32(bits);
+                }
+                bytePos = bytePos + 4;
+            }
+        } else if (this.wavBitsPerSample == 8) {
+            const float scale8 = 1.0f / 128.0f;
+            for (int i = 0; i < totalSamples; i++) {
+                int u = (int)data[bytePos];
+                dest[destSampleOffset + i] = (float)(u - 128) * scale8;
+                bytePos = bytePos + 1;
+            }
+        } else if (this.wavBitsPerSample == 16) {
+            const float scale16 = 1.0f / 32768.0f;
+            for (int i = 0; i < totalSamples; i++) {
+                int raw = (int)data[bytePos] | ((int)data[bytePos + 1] << 8);
+                if (raw >= 32768) {
+                    raw = raw - 65536;
+                }
+                dest[destSampleOffset + i] = (float)raw * scale16;
+                bytePos = bytePos + 2;
+            }
+        } else if (this.wavBitsPerSample == 24) {
+            const float scale24 = 1.0f / 8388608.0f;
+            for (int i = 0; i < totalSamples; i++) {
+                int raw = (int)data[bytePos]
+                    | ((int)data[bytePos + 1] << 8)
+                    | ((int)data[bytePos + 2] << 16);
+                if ((raw & 0x800000) != 0) {
+                    raw = raw - 0x1000000;
+                }
+                dest[destSampleOffset + i] = (float)raw * scale24;
+                bytePos = bytePos + 3;
+            }
+        } else {
+            const double scale32 = 1.0 / 2147483648.0;
+            for (int i = 0; i < totalSamples; i++) {
+                int raw = (int)AudioStream.ReadU32LE(data, bytePos);
+                dest[destSampleOffset + i] = (float)((double)raw * scale32);
+                bytePos = bytePos + 4;
+            }
+        }
+    }
+
+    // Seeks playback cursor to the specified frame index (clamped to [0, TotalFrames]).
+    public void SeekFrame(long frameIndex) {
+        long clamped = frameIndex;
+        if (clamped < 0L) {
+            clamped = 0L;
+        }
+        if (clamped > this.totalFrames) {
+            clamped = this.totalFrames;
+        }
+        this.positionFrames = clamped;
+        if (this.totalFrames <= 0L) {
+            this.isEnded = true;
+        } else if (this.loop) {
+            if (this.positionFrames >= this.totalFrames) {
+                this.positionFrames = 0L;
+            }
+            this.isEnded = false;
+        } else {
+            this.isEnded = this.positionFrames >= this.totalFrames;
+        }
+    }
+
+    // Resets playback cursor back to frame 0.
+    public void Reset() {
+        this.SeekFrame(0L);
+    }
+
+    // Reads up to frameCount interleaved frames into dest starting at frame 0.
+    public int ReadFrames(float[] dest, int frameCount) {
+        return this.ReadFrames(dest, 0, frameCount);
+    }
+
+    // Reads up to frameCount interleaved frames into dest starting at frameOffset * Channels.
+    // Returns the actual number of frames read (0 when non-looping stream reaches EOF).
+    public int ReadFrames(float[] dest, int frameOffset, int frameCount) {
+        if (dest == null) {
+            throw new ArgumentNullException("dest");
+        }
+        if (frameOffset < 0) {
+            throw new ArgumentOutOfRangeException("frameOffset", "frameOffset cannot be negative.");
+        }
+        if (frameCount < 0) {
+            throw new ArgumentOutOfRangeException("frameCount", "frameCount cannot be negative.");
+        }
+        if (frameCount == 0) {
+            return 0;
+        }
+        long requiredSamples = ((long)frameOffset + (long)frameCount) * (long)this.channels;
+        if (requiredSamples > (long)dest.Length) {
+            throw new ArgumentOutOfRangeException("frameCount", "Destination buffer too small for requested frames.");
+        }
+        if (this.totalFrames <= 0L) {
+            this.isEnded = true;
+            return 0;
+        }
+
+        int ch = this.channels;
+        int framesRead = 0;
+
+        while (framesRead < frameCount) {
+            if (this.positionFrames >= this.totalFrames) {
+                if (this.loop) {
+                    this.positionFrames = 0L;
+                    this.isEnded = false;
+                } else {
+                    this.isEnded = true;
+                    break;
+                }
+            }
+
+            long avail = this.totalFrames - this.positionFrames;
+            int remaining = frameCount - framesRead;
+            int toCopy = (long)remaining < avail ? remaining : (int)avail;
+            int destSampleOff = (frameOffset + framesRead) * ch;
+
+            if (this.sourceKind == AudioStream.SourcePcm) {
+                int srcSampleOff = (int)(this.positionFrames * (long)ch);
+                NativeMemory.Copy((nint)dest + (nint)(destSampleOff * 4), (nint)this.pcmSamples + (nint)(srcSampleOff * 4), toCopy * ch * 4);
+                this.positionFrames = this.positionFrames + (long)toCopy;
+                framesRead = framesRead + toCopy;
+            } else if (this.sourceKind == AudioStream.SourceWav) {
+                this.DecodeWavChunk(this.positionFrames, toCopy, dest, destSampleOff);
+                this.positionFrames = this.positionFrames + (long)toCopy;
+                framesRead = framesRead + toCopy;
+            } else {
+                if (!this.EnsureFlacFrameLoaded(this.positionFrames)) {
+                    if (this.loop && this.totalFrames > 0L) {
+                        this.positionFrames = 0L;
+                        continue;
+                    }
+                    this.isEnded = true;
+                    break;
+                }
+                int inCacheOffset = (int)(this.positionFrames - this.flacCacheStartFrame);
+                int inCacheAvail = this.flacCacheFrameCount - inCacheOffset;
+                int chunk = toCopy < inCacheAvail ? toCopy : inCacheAvail;
+                NativeMemory.Copy(
+                    (nint)dest + (nint)(destSampleOff * 4),
+                    (nint)this.flacFrameCache + (nint)(inCacheOffset * ch * 4),
+                    chunk * ch * 4
+                );
+                this.positionFrames = this.positionFrames + (long)chunk;
+                framesRead = framesRead + chunk;
+            }
+        }
+
+        if (!this.loop && this.positionFrames >= this.totalFrames) {
+            this.isEnded = true;
+        }
+        return framesRead;
+    }
+}

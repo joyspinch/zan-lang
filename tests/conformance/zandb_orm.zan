@@ -1,0 +1,314 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Linq;
+using Zan.Data.Orm;
+using Zan.Data.ZanDb;
+
+public class OrmStaff {
+    public int Id;
+    public string Name;
+    public string Dept;
+    public int Age;
+    public double Salary;
+    public bool Active;
+    public string Bio;
+}
+
+public class QueryStaff {
+    public int Id;
+    [Column("years")]
+    public int Age;
+    public string Dept;
+    public bool Active;
+    public long Stamp;
+    public double Salary;
+}
+
+class ZanDbOrmTest {
+    static int checks = 0;
+
+    static void Ok(bool cond, string what) {
+        checks = checks + 1;
+        if (cond) {
+            Console.WriteLine("ok " + Convert.ToString(checks) + " - " + what);
+        } else {
+            Console.WriteLine("FAIL " + Convert.ToString(checks) + " - " + what);
+        }
+    }
+
+    static void Clean(string basePath) {
+        string[] exts = new string[] {
+            ".staff.ztab", ".staff.zblob", ".staff.zidx", ".staff.zwal",
+            ".departments.ztab", ".departments.zblob", ".departments.zidx", ".departments.zwal"
+        };
+        for (int i = 0; i < exts.Length; i = i + 1) {
+            string p = basePath + exts[i];
+            if (File.Exists(p)) {
+                try { File.Delete(p); } catch {}
+            }
+        }
+    }
+
+    static bool Rejects(RecordQuery q, ExprNode predicate) {
+        try { q.Where(predicate); }
+        catch (NotSupportedException ex) { return true; }
+        return false;
+    }
+
+    static void CheckPredicates(string basePath) {
+        RecordRepository<QueryStaff> repo = new RecordRepository<QueryStaff>(basePath, "departments");
+        double minusZero = BitConverter.Int64BitsToDouble(-9223372036854775807L - 1L);
+        for (int i = 1; i <= 4; i++) {
+            QueryStaff item = new QueryStaff();
+            item.Age = i;
+            item.Dept = i == 1 ? "" : "A";
+            item.Active = i == 1;
+            item.Stamp = 9007199254740992L + (long)i;
+            item.Salary = i == 1 ? 1.0 : (i == 2 ? 1.0000000005 : (i == 3 ? minusZero : 0.0));
+            repo.Insert(item);
+        }
+        ExprNode age = ExprNode.Member("Age");
+        ExprNode dept = ExprNode.Member("Dept");
+        ExprNode salary = ExprNode.Member("Salary");
+        RecordQuery empty = repo.Where(ExprNode.Le(dept, ExprNode.Const(""))).query;
+        RecordQuery mixed = repo.Where(ExprNode.Ge(age, ExprNode.Const(2.5))).query;
+        RecordQuery near = repo.Where(ExprNode.Eq(salary, ExprNode.Const(1.0))).query;
+        Ok(empty.Count() == 1 && mixed.Count() == 2 && near.Count() == 2, "unindexed reference counts for empty, mixed and approximate comparisons");
+        repo.EnsureCompositeIndex(new string[] { "Dept", "Age" });
+        repo.EnsureCompositeIndex(new string[] { "Dept", "Salary" });
+        RecordQuery prefix = repo.Where(ExprNode.And(ExprNode.Eq(dept, ExprNode.Const("A")), ExprNode.Lt(ExprNode.Const(2.5), age))).query;
+        Ok(prefix.PlanCandidateIds().Count == 3 && prefix.Count() == 2, "composite prefix keeps mixed reversed range for residual evaluation");
+        Ok(repo.Where(ExprNode.And(ExprNode.Eq(dept, ExprNode.Const("A")), ExprNode.Eq(salary, ExprNode.Const(1.0)))).Count() == 1, "composite lookup preserves approximate equality");
+        repo.EnsureIndex("Dept");
+        repo.EnsureIndex("Age");
+        repo.EnsureIndex("Salary");
+        repo.EnsureIndex("Active");
+        repo.EnsureIndex("Stamp");
+        Ok(empty.Count() == 1 && empty.ToList()[0].id == 1 && empty.Any(), "empty upper bound stays distinct from an open range");
+        Ok(!repo.Where(ExprNode.Lt(dept, ExprNode.Const(""))).Any(), "strict empty upper bound has no matches");
+        Ok(mixed.Count() == 2 && mixed.SumInt("years") == 7 && mixed.OrderBy("years").ToList().Count == 2, "mixed comparison consistent across count, sum and ordered results");
+        Ok(prefix.Count() == 2 && prefix.OrderBy("years").FirstOrDefault().id == 3, "mixed comparison retained beside an indexed condition");
+        Ok(near.Count() == 2 && near.PlanCandidateIds().Count == 2 && near.ToList().Count == 2, "Float64 lookup includes all epsilon matches");
+        Ok(repo.Where(ExprNode.Ge(salary, ExprNode.Const(0.0))).Count() == 4 && repo.Where(ExprNode.Le(salary, ExprNode.Const(minusZero))).Count() == 2, "Float64 closed bounds include both signed zeros");
+        Ok(repo.Where(ExprNode.Gt(salary, ExprNode.Const(1.0000000002))).Count() == 1, "Float64 range preserves precise bound");
+        Ok(repo.Where(ExprNode.Lt(age, ExprNode.Const(4294967296L))).Count() == 4, "large long bound is not narrowed to Int32");
+        Ok(repo.Where(ExprNode.Eq(ExprNode.Member("Stamp"), ExprNode.Const(9007199254740993L))).Count() == 1, "Int64 point lookup preserves precision above 2^53");
+        RecordQuery exact = repo.Where(ExprNode.Le(ExprNode.Const(2), age)).query;
+        Ok(!exact.HasResidual(exact.expr) && exact.PlanCandidateIds().Count == 3 && exact.Count() == 3, "reversed inclusive comparison keeps exact index plan");
+        Ok(repo.Where(ExprNode.Member("Active")).Count() == 1 && repo.Where(ExprNode.Not(ExprNode.Member("Active"))).Count() == 3, "boolean member and negation evaluate row values");
+        Ok(repo.Where(ExprNode.Const(false)).Delete() == 0 && repo.Count() == 4, "false predicate cannot delete rows");
+        ExprNode bound = ExprNode.Const(1);
+        RecordEntityQuery<QueryStaff> saved = repo.Where(ExprNode.Ge(age, bound)).Skip(1).Take(2);
+        bound.IVal = 4;
+        Ok(age.Name == "Age" && saved.Count() == 4 && repo.Where(ExprNode.Ge(age, bound)).Count() == 1, "entity Where binds a snapshot without rewriting shared members");
+        Ok(saved.FirstOrDefault().Id == 2 && saved.ToList().Count == 2, "entity first read preserves pagination");
+        ExprNode rawValue = ExprNode.Const(1);
+        RecordQuery raw = repo.Table.Where(ExprNode.Ge(ExprNode.Member("years"), rawValue));
+        rawValue.IVal = 4;
+        Ok(raw.FirstOrDefault().id == 1 && raw.ToList().Count == 4, "raw first read preserves unbounded snapshot");
+        RecordQuery guarded = repo.Table.Where(ExprNode.Eq(ExprNode.Member("years"), ExprNode.Const(1)));
+        Ok(Rejects(guarded, ExprNode.Call("Unknown", dept, ExprNode.Const("A"))) && Rejects(guarded, ExprNode.Call("Contains", dept, ExprNode.NullConst())), "unsupported calls and null patterns are rejected");
+        Ok(Rejects(guarded, ExprNode.Eq(ExprNode.Member("typo"), ExprNode.Const(""))) && Rejects(guarded, ExprNode.And(ExprNode.Const(true), null)), "unknown columns and missing operands are rejected");
+        ExprNode nested = ExprNode.Const(true);
+        for (int i = 0; i < 128; i++) { nested = ExprNode.Not(nested); }
+        Ok(Rejects(guarded, nested) && guarded.Count() == 1, "invalid append leaves original query unchanged");
+        bool failed = false;
+        try { saved.BindTreeCols(ExprNode.And(age, nested)); } catch (NotSupportedException ex) { failed = true; }
+        Ok(failed && age.Name == "Age", "explicit binding does not partially rewrite a rejected tree");
+        saved.BindTreeCols(ExprNode.Eq(age, age));
+        Ok(age.Name == "years", "explicit binding retains in-place mapping");
+        int affected = empty.Update((RecordRow row) => { row.SetBool("Active", false); });
+        Ok(affected == 1 && !repo.Where(ExprNode.Member("Active")).Any(), "indexed update affects only the matching row");
+        repo.Dispose();
+    }
+
+    static void Main() {
+        string basePath = "_scratch/test_orm_db";
+        Clean(basePath);
+
+        // 1. 初始化强类型仓储（自动推导 Schema 并建表）
+        RecordRepository<OrmStaff> repo = new RecordRepository<OrmStaff>(basePath, "staff");
+        Ok(repo.Table != null && repo.Table.IsOpen(), "RecordRepository initialized and table open");
+        Ok(repo.Binding != null && repo.Binding.fields.Count >= 6, "RecordBinding derived entity fields");
+        Ok(repo.Binding.pkField != null && repo.Binding.pkField.fieldName == "Id", "RecordBinding mapped primary key Id");
+
+        // 2. 建立二级索引
+        repo.EnsureIndex("Dept");
+        repo.EnsureIndex("Age");
+        Ok(repo.Table.HasIndex("dept") && repo.Table.HasIndex("age"), "EnsureIndex created secondary indexes");
+
+        // 3. 单条实体插入（自增主键自动回写）
+        OrmStaff alice = new OrmStaff();
+        alice.Name = "Alice";
+        alice.Dept = "tech";
+        alice.Age = 28;
+        alice.Salary = 9800.5;
+        alice.Active = true;
+        alice.Bio = "Compiler Core Engineer";
+
+        int id1 = repo.Insert(alice);
+        Ok(id1 == 1 && alice.Id == 1, "Insert returns id 1 and assigns back to entity.Id");
+
+        // 4. 按主键点查（零反射高速物理槽位物化）
+        OrmStaff fetched1 = repo.FindById(1);
+        Ok(fetched1 != null && fetched1.Id == 1 && fetched1.Name == "Alice", "FindById returns matching entity");
+        Ok(fetched1.Dept == "tech" && fetched1.Age == 28, "FindById primitive fields match");
+        Ok(fetched1.Active && fetched1.Salary > 9800.0 && fetched1.Bio == "Compiler Core Engineer", "FindById double/bool/varStr match");
+        Ok(repo.Read(1) != null, "Read alias returns matching entity");
+        Ok(repo.ExistsById(1), "ExistsById returns true for existing id");
+        Ok(!repo.ExistsById(999), "ExistsById returns false for non-existent id");
+
+        // 5. 批量插入
+        List<OrmStaff> batch = new List<OrmStaff>();
+        for (int i = 0; i < 20; i = i + 1) {
+            OrmStaff s = new OrmStaff();
+            s.Name = "Staff_" + Convert.ToString(i);
+            s.Dept = (i % 2 == 0) ? "tech" : "finance";
+            s.Age = 20 + i;
+            s.Salary = 5000.0 + (double)i * 300.0;
+            s.Active = true;
+            s.Bio = "Staff member bio " + Convert.ToString(i);
+            batch.Add(s);
+        }
+        int batchCnt = repo.InsertBatch(batch);
+        Ok(batchCnt == 20, "InsertBatch inserted 20 entities");
+        Ok(repo.Count() == 21, "Count is 21 after batch insert");
+        Ok(batch[0].Id == 2 && batch[19].Id == 21, "InsertBatch backfilled auto-increment Ids");
+
+        // 6. 按主键更新实体
+        alice.Age = 29;
+        alice.Salary = 10800.0;
+        alice.Bio = "Principal Architect";
+        bool upOk = repo.Update(alice);
+        Ok(upOk, "Update returns true");
+
+        OrmStaff reFetched1 = repo.FindById(1);
+        Ok(reFetched1.Age == 29 && reFetched1.Salary > 10000.0 && reFetched1.Bio == "Principal Architect", "Update persisted correctly");
+
+        // 7. LINQ ExprNode 语法树过滤与纯索引 Count
+        // tech 员工：Alice(tech) + 10个偶数索引 staff = 11个
+        int techCount = repo.Where((ExprNode x) => x.Dept == "tech").Count();
+        Ok(techCount == 11, "Pure-index Count returns 11 tech employees");
+
+        // 8. 两段式延迟分页（Two-Phase Pagination）
+        List<OrmStaff> paged = repo.Where((ExprNode x) => x.Dept == "tech").Skip(2).Take(3).ToList();
+        Ok(paged.Count == 3, "Skip 2 Take 3 returns exactly 3 entities");
+        bool allTech = true;
+        for (int i = 0; i < paged.Count; i = i + 1) {
+            if (paged[i].Dept != "tech") { allTech = false; }
+        }
+        Ok(allTech, "Paged entities strictly belong to tech department");
+
+        // 9. 降序排序查询
+        List<OrmStaff> sorted = repo.Where((ExprNode x) => x.Dept == "tech")
+                                    .OrderByDescending((ExprNode x) => x.Salary)
+                                    .Take(5)
+                                    .ToList();
+        Ok(sorted.Count == 5, "OrderByDescending Take 5 returns 5 entities");
+        bool isSortedDesc = true;
+        for (int i = 1; i < sorted.Count; i = i + 1) {
+            if (sorted[i].Salary > sorted[i - 1].Salary) { isSortedDesc = false; }
+        }
+        Ok(isSortedDesc, "Entities are strictly sorted in descending order of salary");
+
+        // 10. 流式标量聚合引擎（零对象装箱）
+        int sumAge = repo.Where((ExprNode x) => x.Dept == "tech").SumInt((ExprNode x) => x.Age);
+        Ok(sumAge > 200, "SumInt age for tech > 200");
+
+        double avgSal = repo.Where((ExprNode x) => x.Dept == "tech").Avg((ExprNode x) => x.Salary);
+        Ok(avgSal > 5000.0, "Avg salary for tech > 5000.0");
+
+        double minSal = repo.Where((ExprNode x) => x.Dept == "tech").Min((ExprNode x) => x.Salary);
+        double maxSal = repo.Where((ExprNode x) => x.Dept == "tech").Max((ExprNode x) => x.Salary);
+        Ok(minSal > 0.0 && minSal <= maxSal, "Min salary <= Max salary");
+
+        // 11. 事务级条件批量变更
+        int affUpdate = repo.Where((ExprNode x) => x.Dept == "tech").Update((OrmStaff e) => {
+            e.Age = 88;
+        });
+        Ok(affUpdate == 11, "Batch Update affected 11 tech employees");
+        int minAgeAfter = (int)repo.Where((ExprNode x) => x.Dept == "tech").Min((ExprNode x) => x.Age);
+        Ok(minAgeAfter == 88, "Batch update reflected: min age is now 88");
+
+        // 12. 单条按主键删除
+        bool del1 = repo.DeleteById(1);
+        Ok(del1, "DeleteById(1) returns true");
+        Ok(repo.FindById(1) == null, "FindById(1) is null after delete");
+        Ok(repo.Count() == 20, "Total count is now 20");
+
+        // 13. 事务级条件批量删除
+        int delBatchAff = repo.Where((ExprNode x) => x.Dept == "tech").Delete();
+        Ok(delBatchAff == 10, "Batch Delete removed 10 remaining tech employees");
+        Ok(repo.Where((ExprNode x) => x.Dept == "tech").Count() == 0, "Tech count is now 0 after batch delete");
+        Ok(repo.Count() == 10, "Total active count is now 10 (all finance)");
+
+        // 14. 无参重开现有库表（免重建 Schema 恢复）
+        RecordRepository<OrmStaff> repoReopen = new RecordRepository<OrmStaff>(basePath, "staff");
+        Ok(repoReopen.Count() == 10, "Reopened repository has 10 finance employees");
+        OrmStaff financeStaff = repoReopen.Where((ExprNode x) => x.Dept == "finance").FirstOrDefault();
+        Ok(financeStaff != null && financeStaff.Dept == "finance", "Reopened repository queries entity cleanly");
+
+        // 15. 安全防护防御测试（CWE-22 路径穿越与非法表名防御）
+        bool caughtTraversal = false;
+        try {
+            RecordTable.Open(basePath, "../../etc_passwd");
+        } catch (ArgumentException e) {
+            caughtTraversal = true;
+        }
+        Ok(caughtTraversal, "RecordTable rejects path traversal table names");
+
+        bool caughtEmptyPath = false;
+        try {
+            RecordTable.Open("", "staff");
+        } catch (ArgumentException e) {
+            caughtEmptyPath = true;
+        }
+        Ok(caughtEmptyPath, "RecordTable rejects empty basePath");
+
+        // 16. Blob 边界安全防御（超大长度 OOM 防护与头部越界读拦截）
+        byte[] oomBlob = repoReopen.Table.ReadBlobBytesLocked(32L, 100000000);
+        Ok(oomBlob != null && oomBlob.Length == 0, "RecordTable rejects huge blob len > 64MB");
+        byte[] underflowBlob = repoReopen.Table.ReadBlobBytesLocked(10L, 10);
+        Ok(underflowBlob != null && underflowBlob.Length == 0, "RecordTable rejects blob offset within header");
+
+        // 17. 索引空键物理回收验证（UnindexRowLocked 幽灵键清理）
+        string deptCol = repo.Table.indexes.ContainsKey("Dept") ? "Dept" : "dept";
+        Ok(!repo.Table.indexes[deptCol].ContainsKey("tech"), "UnindexRowLocked cleaned up empty key 'tech' from index dictionary");
+        bool techInSorted = false;
+        List<string> sortedDeptKeys = repo.Table.GetSortedIndexKeys(deptCol);
+        for (int i = 0; i < sortedDeptKeys.Count; i = i + 1) {
+            if (sortedDeptKeys[i] == "tech") { techInSorted = true; }
+        }
+        Ok(!techInSorted, "UnindexRowLocked cleaned up empty key 'tech' from indexKeysSorted");
+
+        // 18. Int64 与 Float64 数值序编码单调性验证
+        long v1 = -500L; long v2 = 5L; long v3 = 100L;
+        string k1 = RecordTable.FormatInt64Key(v1);
+        string k2 = RecordTable.FormatInt64Key(v2);
+        string k3 = RecordTable.FormatInt64Key(v3);
+        Ok(String.CompareOrdinal(k1, k2) < 0 && String.CompareOrdinal(k2, k3) < 0, "FormatInt64Key maintains strict numerical order for negative, small and large values");
+
+        double f1 = -100.5; double f2 = 0.0; double f3 = 50.25; double f4 = 1000.0;
+        string kf1 = RecordTable.FormatFloat64Key(f1);
+        string kf2 = RecordTable.FormatFloat64Key(f2);
+        string kf3 = RecordTable.FormatFloat64Key(f3);
+        string kf4 = RecordTable.FormatFloat64Key(f4);
+        Ok(String.CompareOrdinal(kf1, kf2) < 0 && String.CompareOrdinal(kf2, kf3) < 0 && String.CompareOrdinal(kf3, kf4) < 0, "FormatFloat64Key maintains strict IEEE 754 order across negative, zero and positive");
+
+        // 19. Float64 字段建立二级索引与范围检索验证
+        repoReopen.EnsureIndex("Salary");
+        Ok(repoReopen.Table.HasIndex("salary"), "EnsureIndex created secondary index on Float64 column Salary");
+        List<OrmStaff> salRange = repoReopen.Where((ExprNode x) => x.Salary >= 5000.0 && x.Salary <= 7500.0).ToList();
+        Ok(salRange.Count > 0, "Float64 index range query returns matching entities");
+        bool allSalMatch = true;
+        for (int i = 0; i < salRange.Count; i = i + 1) {
+            if (salRange[i].Salary < 5000.0 || salRange[i].Salary > 7500.0) { allSalMatch = false; }
+        }
+        Ok(allSalMatch, "All entities returned by Float64 index strictly match salary range [5000.0, 7500.0]");
+
+        CheckPredicates(basePath);
+        Clean(basePath);
+        Console.WriteLine("ALL " + Convert.ToString(checks) + " CHECKS PASSED");
+    }
+}

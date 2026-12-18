@@ -1,0 +1,247 @@
+#if IOS
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Zan.Gui.Platform.Abstractions;
+using Zan.Gui.Platform.Common;
+
+namespace Zan.Gui.Platform.Ios;
+
+// 每窗口 GPU 上屏槽：双缓冲 IOSurface，各绑一张 GL_TEXTURE_2D 纹理与 FBO。
+internal class IosGlPresentSlot {
+    public nint Hwnd;
+    public nint Surf0;
+    public nint Surf1;
+    public uint Tex0;
+    public uint Tex1;
+    public uint Fbo0;
+    public uint Fbo1;
+    public int Width;
+    public int Height;
+    public int Idx;
+    public bool Failed;
+
+    public IosGlPresentSlot(nint hwnd) {
+        this.Hwnd = hwnd;
+        this.Idx = 0;
+        this.Failed = false;
+    }
+}
+
+// EAGL（系统 GLES 3.0，退 2.0）上下文：与 macOS AppleGlContext 同一上屏模型——
+// 表面 FBO blit 进 IOSurface 纹理（EAGLContext texImageIOSurface:…，iOS 11+），图层直接引用该 IOSurface，零回读。
+// 上下文在调用方线程（宿主线程）上 setCurrentContext；不走 CAEAGLLayer / presentRenderbuffer。
+internal class IosGlContext : IGlContextPlatform, IGlPresentTarget {
+    private const uint GlTexture2D = 0x0DE1U;
+    private const uint GlFramebuffer = 0x8D40U;
+    private const uint GlColorAttachment0 = 0x8CE0U;
+    private const uint GlFramebufferComplete = 0x8CD5U;
+    private List<IosGlPresentSlot> slots = new List<IosGlPresentSlot>();
+    private nint context;
+    private nint glLib;
+    private bool canIoSurface;
+    // 上屏槽只用到少数 GL 入口，直接从 OpenGLES.framework 解析（平台层不向上依赖 Graphics）。
+    private nint glGenTextures;
+    private nint glDeleteTextures;
+    private nint glBindTexture;
+    private nint glTexParameteri;
+    private nint glGenFramebuffers;
+    private nint glDeleteFramebuffers;
+    private nint glBindFramebuffer;
+    private nint glFramebufferTexture2D;
+    private nint glCheckFramebufferStatus;
+    private nint glFlush;
+
+    public bool CreateContext(out string error) {
+        error = "";
+        if (!IosPlatform.EnsureObjc()) {
+            error = "Objective-C runtime unavailable.";
+            return false;
+        }
+        if (!GlLoader.EnsureLoader()) {
+            error = "OpenGLES.framework unavailable.";
+            return false;
+        }
+        this.glLib = GlLoader.NativeLibraryHandle;
+        nint cls = IosPlatform.Cls("EAGLContext");
+        if (cls == (nint)0) {
+            error = "EAGLContext class missing.";
+            return false;
+        }
+        // kEAGLRenderingAPIOpenGLES3 = 3，不支持时退 kEAGLRenderingAPIOpenGLES2 = 2。
+        for (long api = 3L; api >= 2L && this.context == (nint)0; api = api - 1L) {
+            this.context = NativeMemory.InvokeWithCC<nint>("c", IosPlatform.fnObjcMsgSend, IosPlatform.Send(cls, "alloc"), IosPlatform.Sel("initWithAPI:"), api);
+        }
+        if (this.context == (nint)0) {
+            error = "EAGLContext initWithAPI failed.";
+            return false;
+        }
+        this.glGenTextures = Interop.Symbol(this.glLib, "glGenTextures");
+        this.glDeleteTextures = Interop.Symbol(this.glLib, "glDeleteTextures");
+        this.glBindTexture = Interop.Symbol(this.glLib, "glBindTexture");
+        this.glTexParameteri = Interop.Symbol(this.glLib, "glTexParameteri");
+        this.glGenFramebuffers = Interop.Symbol(this.glLib, "glGenFramebuffers");
+        this.glDeleteFramebuffers = Interop.Symbol(this.glLib, "glDeleteFramebuffers");
+        this.glBindFramebuffer = Interop.Symbol(this.glLib, "glBindFramebuffer");
+        this.glFramebufferTexture2D = Interop.Symbol(this.glLib, "glFramebufferTexture2D");
+        this.glCheckFramebufferStatus = Interop.Symbol(this.glLib, "glCheckFramebufferStatus");
+        this.glFlush = Interop.Symbol(this.glLib, "glFlush");
+        IosPlatform.glFinishFn = Interop.Symbol(this.glLib, "glFinish");
+        this.canIoSurface = this.glGenTextures != (nint)0 && this.glGenFramebuffers != (nint)0
+            && this.glFramebufferTexture2D != (nint)0 && this.glCheckFramebufferStatus != (nint)0 && this.glFlush != (nint)0
+            && IosPlatform.Responds(this.context, "texImageIOSurface:target:internalFormat:width:height:format:type:plane:")
+            && IosIoSurface.Available();
+        return this.RawMakeCurrent();
+    }
+
+    // 后台闸门：挂起中（失活/后台）拒绝 MakeCurrent，绘制路径随之跳过 GL（见 IosGpuGate）。
+    public bool MakeCurrent() {
+        if (this.context == (nint)0) { return false; }
+        if (!IosPlatform.GpuEnter()) { return false; }
+        return this.RawMakeCurrent();
+    }
+
+    public void ReleaseCurrent() {
+        if (this.context == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", IosPlatform.fnObjcMsgSend, IosPlatform.Cls("EAGLContext"),
+            IosPlatform.Sel("setCurrentContext:"), (nint)0);
+    }
+
+    private bool RawMakeCurrent() {
+        if (this.context == (nint)0) { return false; }
+        return (NativeMemory.InvokeWithCC<int>("c", IosPlatform.fnObjcMsgSend, IosPlatform.Cls("EAGLContext"),
+            IosPlatform.Sel("setCurrentContext:"), this.context) & 255) != 0;
+    }
+
+    public void DestroyContext() {
+        for (int i = 0; i < this.slots.Count; i = i + 1) { this.ReleaseSlot(this.slots[i]); }
+        this.slots.Clear();
+        if (this.context != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", IosPlatform.fnObjcMsgSend, IosPlatform.Cls("EAGLContext"),
+                IosPlatform.Sel("setCurrentContext:"), (nint)0);
+            IosPlatform.Release(this.context);
+            this.context = (nint)0;
+        }
+    }
+
+    public bool PresentBegin(nint hostWindow, int width, int height) {
+        if (this.context == (nint)0 || !this.canIoSurface || width <= 0 || height <= 0) { return false; }
+        if (!IosPlatform.CanPresentGpu(hostWindow)) { return false; }
+        IosGlPresentSlot slot = this.FindSlot(hostWindow, true);
+        if (slot == null || slot.Failed) { return false; }
+        if (slot.Surf0 == (nint)0 || slot.Width != width || slot.Height != height) {
+            this.ReleaseSlot(slot);
+            if (!this.BuildTarget(slot, width, height, 0) || !this.BuildTarget(slot, width, height, 1)) {
+                this.ReleaseSlot(slot);
+                slot.Failed = true;
+                return false;
+            }
+            slot.Width = width;
+            slot.Height = height;
+        }
+        slot.Idx = 1 - slot.Idx;
+        return true;
+    }
+
+    public uint PresentFramebuffer(nint hostWindow) {
+        IosGlPresentSlot slot = this.FindSlot(hostWindow, false);
+        if (slot == null) { return 0U; }
+        return slot.Idx == 0 ? slot.Fbo0 : slot.Fbo1;
+    }
+
+    public void PresentEnd(nint hostWindow) {
+        IosGlPresentSlot slot = this.FindSlot(hostWindow, false);
+        if (slot == null || slot.Surf0 == (nint)0) { return; }
+        // 提交 GL 命令后合成器才能读到 IOSurface 的新内容。挂起中（主线程在等握手）不 glFlush：
+        // GpuFrameEnd 按需 glFinish 并放行主线程；在此之前不得 OnMain（ShowGpuSurface 会同步等主线程）。
+        if (!IosPlatform.GpuSuspended()) { NativeMemory.InvokeWithCC<int>("c", this.glFlush); }
+        if (!IosPlatform.GpuFrameEnd()) { return; }
+        IosPlatform.ShowGpuSurface(hostWindow, slot.Idx == 0 ? slot.Surf0 : slot.Surf1);
+    }
+
+    public void DropWindow(nint hostWindow) {
+        for (int i = 0; i < this.slots.Count; i = i + 1) {
+            if (this.slots[i].Hwnd == hostWindow) {
+                this.ReleaseSlot(this.slots[i]);
+                this.slots.RemoveAt(i);
+                return;
+            }
+        }
+    }
+
+    private IosGlPresentSlot FindSlot(nint hwnd, bool create) {
+        for (int i = 0; i < this.slots.Count; i = i + 1) {
+            if (this.slots[i].Hwnd == hwnd) { return this.slots[i]; }
+        }
+        if (!create) { return null; }
+        IosGlPresentSlot slot = new IosGlPresentSlot(hwnd);
+        this.slots.Add(slot);
+        return slot;
+    }
+
+    private uint GenName(nint fn) {
+        nint box = NativeMemory.Alloc(4);
+        Marshal.WriteInt32(box, 0, 0);
+        NativeMemory.InvokeWithCC<int>("c", fn, 1, box);
+        uint id = (uint)Marshal.ReadInt32(box, 0);
+        NativeMemory.Free(box);
+        return id;
+    }
+
+    private void DeleteName(nint fn, uint id) {
+        if (id == 0U || fn == (nint)0) { return; }
+        nint box = NativeMemory.Alloc(4);
+        Marshal.WriteInt32(box, 0, (int)id);
+        NativeMemory.InvokeWithCC<int>("c", fn, 1, box);
+        NativeMemory.Free(box);
+    }
+
+    private bool BuildTarget(IosGlPresentSlot slot, int w, int h, int which) {
+        nint surf = IosIoSurface.Create(w, h);
+        if (surf == (nint)0) { return false; }
+        uint tex = this.GenName(this.glGenTextures);
+        NativeMemory.InvokeWithCC<int>("c", this.glBindTexture, IosGlContext.GlTexture2D, tex);
+        // GL_RGBA 内部格式 + GL_BGRA_EXT / GL_UNSIGNED_BYTE，与 IOSurface 'BGRA' 内存布局一致。
+        bool ok = (NativeMemory.InvokeWithCC<int>("c", IosPlatform.fnObjcMsgSend, this.context,
+            IosPlatform.Sel("texImageIOSurface:target:internalFormat:width:height:format:type:plane:"),
+            surf, (long)IosGlContext.GlTexture2D, 0x1908L, (uint)w, (uint)h, 0x80E1L, 0x1401L, 0U) & 255) != 0;
+        NativeMemory.InvokeWithCC<int>("c", this.glTexParameteri, IosGlContext.GlTexture2D, 0x2801U, 0x2600); // MIN_FILTER = NEAREST
+        NativeMemory.InvokeWithCC<int>("c", this.glTexParameteri, IosGlContext.GlTexture2D, 0x2800U, 0x2600); // MAG_FILTER = NEAREST
+        NativeMemory.InvokeWithCC<int>("c", this.glTexParameteri, IosGlContext.GlTexture2D, 0x2802U, 0x812F); // WRAP_S = CLAMP_TO_EDGE
+        NativeMemory.InvokeWithCC<int>("c", this.glTexParameteri, IosGlContext.GlTexture2D, 0x2803U, 0x812F); // WRAP_T = CLAMP_TO_EDGE
+        NativeMemory.InvokeWithCC<int>("c", this.glBindTexture, IosGlContext.GlTexture2D, 0U);
+        uint fbo = this.GenName(this.glGenFramebuffers);
+        NativeMemory.InvokeWithCC<int>("c", this.glBindFramebuffer, IosGlContext.GlFramebuffer, fbo);
+        NativeMemory.InvokeWithCC<int>("c", this.glFramebufferTexture2D, IosGlContext.GlFramebuffer, IosGlContext.GlColorAttachment0, IosGlContext.GlTexture2D, tex, 0);
+        uint status = NativeMemory.InvokeWithCC<uint>("c", this.glCheckFramebufferStatus, IosGlContext.GlFramebuffer);
+        NativeMemory.InvokeWithCC<int>("c", this.glBindFramebuffer, IosGlContext.GlFramebuffer, 0U);
+        if (which == 0) {
+            slot.Surf0 = surf;
+            slot.Tex0 = tex;
+            slot.Fbo0 = fbo;
+        } else {
+            slot.Surf1 = surf;
+            slot.Tex1 = tex;
+            slot.Fbo1 = fbo;
+        }
+        return ok && status == IosGlContext.GlFramebufferComplete;
+    }
+
+    private void ReleaseSlot(IosGlPresentSlot slot) {
+        this.DeleteName(this.glDeleteFramebuffers, slot.Fbo0);
+        this.DeleteName(this.glDeleteFramebuffers, slot.Fbo1);
+        this.DeleteName(this.glDeleteTextures, slot.Tex0);
+        this.DeleteName(this.glDeleteTextures, slot.Tex1);
+        IosIoSurface.Release(slot.Surf0);
+        IosIoSurface.Release(slot.Surf1);
+        slot.Fbo0 = 0U;
+        slot.Fbo1 = 0U;
+        slot.Tex0 = 0U;
+        slot.Tex1 = 0U;
+        slot.Surf0 = (nint)0;
+        slot.Surf1 = (nint)0;
+        slot.Width = 0;
+        slot.Height = 0;
+    }
+}
+#endif

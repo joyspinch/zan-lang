@@ -1,0 +1,227 @@
+#if MACOS
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Threading;
+using Zan.Gui;
+
+namespace Zan.Gui.WebView;
+
+internal class WkEvent {
+    public string Kind;
+    public string Text;
+    public int Status;
+    public WkEvent(string kind, string text = "", int status = 0) { Kind = kind; Text = text; Status = status; }
+}
+
+internal static class WkDelegate {
+    static nint cls;
+    static Dict<nint, int> delegates = new Dict<nint, int>();
+    static bool registered;
+    public static bool Ensure() {
+        if (WkDelegate.cls != 0) { return WkDelegate.registered; }
+        nint name = Marshal.StringToHGlobalUtf8("ZanWebKitDelegate");
+        WkDelegate.cls = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcAllocateClassPair, Wk.Class("NSObject"), name, 0L);
+        Marshal.FreeHGlobal(name);
+        if (WkDelegate.cls == 0) { return false; }
+        WkDelegate.registered = true;
+        WkDelegate.Add("webView:didStartProvisionalNavigation:", NativeMemory.FunctionPointer(WkDelegate.Start), "v@:@@");
+        WkDelegate.Add("webView:didFinishNavigation:", NativeMemory.FunctionPointer(WkDelegate.Finish), "v@:@@");
+        WkDelegate.Add("webView:didFailNavigation:withError:", NativeMemory.FunctionPointer(WkDelegate.Fail), "v@:@@@");
+        WkDelegate.Add("webView:didFailProvisionalNavigation:withError:", NativeMemory.FunctionPointer(WkDelegate.Fail), "v@:@@@");
+        WkDelegate.Add("webView:didReceiveServerRedirectForProvisionalNavigation:", NativeMemory.FunctionPointer(WkDelegate.Redirect), "v@:@@");
+        WkDelegate.Add("webView:decidePolicyForNavigationAction:decisionHandler:", NativeMemory.FunctionPointer(WkDelegate.Request), "v@:@@@?");
+        WkDelegate.Add("webView:decidePolicyForNavigationResponse:decisionHandler:", NativeMemory.FunctionPointer(WkDelegate.Response), "v@:@@@?");
+        WkDelegate.Add("webViewWebContentProcessDidTerminate:", NativeMemory.FunctionPointer(WkDelegate.Terminated), "v@:@");
+        WkDelegate.Add("webViewDidClose:", NativeMemory.FunctionPointer(WkDelegate.Closed), "v@:@");
+        WkDelegate.Add("webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:", NativeMemory.FunctionPointer(WkDelegate.Window), "@@:@@@@");
+        WkDelegate.Add("cookiesDidChangeInCookieStore:", NativeMemory.FunctionPointer(WkDelegate.Cookies), "v@:@");
+        WkDelegate.Add("observeValueForKeyPath:ofObject:change:context:", NativeMemory.FunctionPointer(WkDelegate.Observed), "v@:@@@^v");
+        WkDelegate.Add("webView:startURLSchemeTask:", NativeMemory.FunctionPointer(WkScheme.Start), "v@:@@");
+        WkDelegate.Add("webView:stopURLSchemeTask:", NativeMemory.FunctionPointer(WkScheme.Stop), "v@:@@");
+        WkDelegate.Add("userContentController:didReceiveScriptMessage:", NativeMemory.FunctionPointer(MacWebView.OnScriptMessage), "v@:@@");
+        WkUi.Register();
+        WkDownload.Register();
+        NativeMemory.InvokeWithCC<int>("c", MacWebView.fnObjcRegisterClassPair, WkDelegate.cls);
+        return WkDelegate.registered;
+    }
+    public static void Add(string selector, nint fn, string signature) {
+        nint types = Marshal.StringToHGlobalUtf8(signature);
+        int ok = NativeMemory.InvokeWithCC<int>("c", MacWebView.fnClassAddMethod, WkDelegate.cls, Wk.Sel(selector), fn, types);
+        Marshal.FreeHGlobal(types);
+        if ((ok & 255) == 0) { WkDelegate.registered = false; }
+    }
+    public static MacWebViewInstance Lookup(nint self) {
+        if (!WkDelegate.delegates.ContainsKey(self)) { return null; }
+        return MacWebView.Get(WkDelegate.delegates[self]);
+    }
+    public static nint New() { return Wk.Send(WkDelegate.cls, "new"); }
+    public static void Attach(MacWebViewInstance v) {
+        v.Delegate = WkDelegate.New();
+        WkDelegate.delegates[v.Delegate] = v.Handle;
+        Wk.One(v.WebView, "setNavigationDelegate:", v.Delegate);
+        Wk.One(v.WebView, "setUIDelegate:", v.Delegate);
+        WkDelegate.Observe(v, true);
+        WebView owner = v.Owner;
+        if (owner != null) {
+            Wk.Flag(v.WebView, "setAllowsBackForwardNavigationGestures:", owner.Options.GesturesEnabled);
+            if (owner.Options.UserAgent != "") { Wk.One(v.WebView, "setCustomUserAgent:", Wk.Str(owner.Options.UserAgent)); }
+        }
+    }
+    static void Observe(MacWebViewInstance v, bool add) {
+        List<string> keys = "URL,title,estimatedProgress,canGoBack,canGoForward,loading".Split(",");
+        if (Wk.Has(v.WebView, "fullscreenState")) { keys.Add("fullscreenState"); }
+        foreach (string key in keys) {
+            if (add) {
+                NativeMemory.InvokeWithCC<int>("c", MacWebView.fnObjcMsgSend, v.WebView, Wk.Sel("addObserver:forKeyPath:options:context:"), v.Delegate, Wk.Str(key), 0L, (nint)0);
+            } else { Wk.Two(v.WebView, "removeObserver:forKeyPath:", v.Delegate, Wk.Str(key)); }
+        }
+    }
+    public static void Detach(MacWebViewInstance v) {
+        WkDelegate.delegates.Remove(v.Delegate);
+        WkDelegate.Observe(v, false);
+        WkData.Forget(v);
+        WkScheme.Cancel(v.Handle);
+        WkDownload.Stop(v);
+        Wk.One(v.WebView, "setNavigationDelegate:", (nint)0);
+        Wk.One(v.WebView, "setUIDelegate:", (nint)0);
+        Wk.Send(v.Delegate, "release");
+    }
+    public static void Decide(nint block, nint decision) {
+        if (block != 0) { NativeMemory.InvokeWithCC<int>("c", Marshal.ReadIntPtr(block, 16), block, decision); }
+    }
+    [UnmanagedCallersOnly]
+    static void Cookies(nint self, nint cmd, nint store) {
+        MacWebViewInstance v = WkDelegate.Lookup(self);
+        if (v != null && v.CookieStore == store) { WkData.Refresh(v); }
+    }
+    [UnmanagedCallersOnly]
+    static void Observed(nint self, nint cmd, nint key, nint wv, nint change, nint context) {
+        MacWebViewInstance v = Wk.View(wv);
+        if (v == null) { return; }
+        string k = Wk.Text(key);
+        if (k == "URL") { v.Events.Add(new WkEvent(k, MacWebView.GetUrl(v.Handle))); }
+        else if (k == "title") { v.Events.Add(new WkEvent(k, MacWebView.GetTitle(v.Handle))); }
+        else if (k == "estimatedProgress") { v.Events.Add(new WkEvent(k, "", (int)(Wk.Number(wv, k) * 100.0))); }
+        else if (k == "loading") { v.Events.Add(new WkEvent(k, "", Wk.Bool(wv, "isLoading") ? 1 : 0)); }
+        else { v.Events.Add(new WkEvent(k, "", (int)Wk.Send(wv, k) & 255)); }
+    }
+    [UnmanagedCallersOnly]
+    static void Start(nint self, nint cmd, nint wv, nint nav) {
+        MacWebViewInstance v = Wk.View(wv);
+        if (v == null) { return; }
+        v.LastStatus = 0;
+        v.Events.Add(new WkEvent("start", v.LastRequestUrl != "" ? v.LastRequestUrl : MacWebView.GetUrl(v.Handle)));
+    }
+    [UnmanagedCallersOnly]
+    static void Finish(nint self, nint cmd, nint wv, nint nav) { WkDelegate.End(wv, ""); }
+    [UnmanagedCallersOnly]
+    static void Fail(nint self, nint cmd, nint wv, nint nav, nint error) { WkDelegate.End(wv, Wk.Read(error, "localizedDescription")); }
+    static void End(nint wv, string error) {
+        MacWebViewInstance v = Wk.View(wv);
+        if (v == null) { return; }
+        v.NavSeq = v.NavSeq + 1;
+        v.Events.Add(new WkEvent("URL", MacWebView.GetUrl(v.Handle)));
+        v.Events.Add(new WkEvent("title", MacWebView.GetTitle(v.Handle)));
+        v.Events.Add(new WkEvent("end", error, v.LastStatus));
+    }
+    [UnmanagedCallersOnly]
+    static void Redirect(nint self, nint cmd, nint wv, nint nav) {
+        MacWebViewInstance v = Wk.View(wv);
+        if (v != null) { v.Events.Add(new WkEvent("redirect", MacWebView.GetUrl(v.Handle))); }
+    }
+    [UnmanagedCallersOnly]
+    static void Terminated(nint self, nint cmd, nint wv) {
+        MacWebViewInstance v = Wk.View(wv);
+        if (v != null) { v.Events.Add(new WkEvent("terminated")); }
+    }
+    [UnmanagedCallersOnly]
+    static void Closed(nint self, nint cmd, nint wv) {
+        MacWebViewInstance v = Wk.View(wv);
+        if (v != null) { v.Events.Add(new WkEvent("close")); }
+    }
+    [UnmanagedCallersOnly]
+    static nint Window(nint self, nint cmd, nint wv, nint config, nint action, nint features) {
+        MacWebViewInstance v = Wk.View(wv);
+        if (v == null) { return (nint)0; }
+        WebView owner = v.Owner;
+        nint request = Wk.Send(action, "request");
+        string url = Wk.Read(Wk.Send(request, "URL"), "absoluteString");
+        if (owner != null && owner.NewWindowRequested != null && !owner.NewWindowRequested(url)) { return (nint)0; }
+        if (v.WebView != 0 && (url.StartsWith("https://") || url.StartsWith("http://"))) { Wk.One(wv, "loadRequest:", request); }
+        return (nint)0;
+    }
+    [UnmanagedCallersOnly]
+    static void Request(nint self, nint cmd, nint wv, nint action, nint block) {
+        MacWebViewInstance v = Wk.View(wv);
+        int decision = 0;
+        try {
+            if (v == null) { return; }
+            WebView owner = v.Owner;
+            string url = Wk.Read(Wk.Send(Wk.Send(action, "request"), "URL"), "absoluteString");
+            if (Wk.Bool(Wk.Send(action, "targetFrame"), "isMainFrame")) {
+                if (owner != null && owner.NavRequest != null && !owner.NavRequest(url)) { return; }
+                v.LastRequestUrl = url;
+            }
+            if (v.WebView == 0) { return; }
+            decision = Wk.Has(action, "shouldPerformDownload") && Wk.Bool(action, "shouldPerformDownload") ? 2 : 1;
+        } finally { WkDelegate.Decide(block, (nint)decision); }
+    }
+    [UnmanagedCallersOnly]
+    static void Response(nint self, nint cmd, nint wv, nint response, nint block) {
+        MacWebViewInstance v = Wk.View(wv);
+        if (v == null) { WkDelegate.Decide(block, (nint)0); return; }
+        nint r = Wk.Send(response, "response");
+        if (Wk.Bool(response, "isForMainFrame")) {
+            v.LastStatus = Wk.Has(r, "statusCode") ? (int)Wk.Send(r, "statusCode") : 0;
+            v.Events.Add(new WkEvent("response", Wk.Read(Wk.Send(r, "URL"), "absoluteString"), v.LastStatus));
+        }
+        bool download = !Wk.Bool(response, "canShowMIMEType") && Wk.Class("WKDownload") != 0;
+        WkDelegate.Decide(block, download ? (nint)2 : (nint)1);
+    }
+    public static void Poll(WebView w, App app) {
+        MacWebViewInstance v = MacWebView.Get(w.handle);
+        if (v == null) { return; }
+        WkDownload.Progress(v);
+        if (w.handle != v.Handle) { return; }
+        if (v.Events.Count == 0) { return; }
+        List<WkEvent> events = v.Events;
+        v.Events = new List<WkEvent>();
+        foreach (WkEvent e in events) {
+            if (w.handle != v.Handle || (w.nativeEntry != null && !w.nativeEntry.IsCurrent(app))) { return; }
+            string k = e.Kind;
+            if (k == "message" && w.MessageReceived != null) {
+                int tab = e.Text.IndexOf("\t");
+                if (tab >= 0) { w.MessageReceived(e.Text.Substring(0, tab), e.Text.Substring(tab + 1)); }
+            } else if (k == "URL" && w.CurrentUrl() != e.Text) {
+                w.url.Set(e.Text);
+                if (w.handle == v.Handle) { w.UrlChanged.Raise(); }
+            } else if (k == "title" && w.CurrentTitle() != e.Text) {
+                w.title.Set(e.Text);
+                if (w.handle == v.Handle) { w.TitleChanged.Raise(); }
+            } else if (k == "start") { v.LastRequestUrl = e.Text; w.LastError = ""; w.NavStart.Raise(); }
+            else if (k == "redirect") { v.LastRequestUrl = e.Text; w.NavRedirected.Raise(); }
+            else if (k == "response") {
+                if (w.NavigationResponse != null) { w.NavigationResponse(e.Text, e.Status); }
+            } else if (k == "end") {
+                v.LastStatus = e.Status; w.LastError = e.Text;
+                if (e.Text != "") { w.NavFailed.Raise(); }
+                if (w.handle == v.Handle) { w.NavComplete.Raise(); }
+            } else if (k == "cookies") { w.CookieChanged.Raise(); }
+            else if (k == "close") { w.CloseRequested.Raise(); }
+            else if (k == "terminated") { w.ProcessTerminated.Raise(); }
+            else if (k == "loading") { w.lastSeenLoading = e.Status != 0; w.LoadingChanged.Raise(); }
+            else if (k == "estimatedProgress" && w.Tools.Progress != e.Status) { w.Tools.Progress = e.Status; w.ProgressChanged.Raise(); }
+            else if (k == "canGoBack" || k == "canGoForward") {
+                if (k == "canGoBack") { w.CanGoBackChanged.Raise(); } else { w.CanGoForwardChanged.Raise(); }
+                if (w.handle == v.Handle) { w.HistoryChanged.Raise(); }
+            } else if (k == "fullscreenState") {
+                w.Tools.FullscreenState = e.Status; w.FullscreenChanged.Raise();
+                if (w.handle != v.Handle) { return; }
+                if (e.Status == 2) { w.EnterFullscreen.Raise(); } else if (e.Status == 0) { w.ExitFullscreen.Raise(); }
+            }
+        }
+        if (app != null) { app.RequestRedraw(); }
+    }
+}
+#endif

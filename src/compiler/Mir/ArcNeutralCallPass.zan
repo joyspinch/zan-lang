@@ -1,0 +1,1026 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+// ARC-neutral calls (Swift's "cannot decrement" analysis), run after ArcOptPass.
+//
+// A function is release-free when nothing it does can drop a reference count to zero: its body
+// only reads, computes, allocates and retains (no drop, no store of a reference over a slot, no
+// throw, no try region), and every call it makes is to a release-free function. Its releases and
+// exceptional-exit cleanups are allowed only as the closing half of neutral pairs (below) under
+// that same assumption, so `Check(n) { ... Check(n.l) ... }` recursion through borrowed children
+// is release-free (greatest fixpoint: a pair is neutral when everything between is release-free).
+// Scalar-only System.Math / System.MathF externs are release-free. Virtual and interface calls
+// count only when every implementation with that method name is release-free (closed world over
+// the module's functions).
+//
+// A `retain x ... release x` pair in one block is then redundant when everything between them
+// is release-free: whatever reference `x` was loaded through (array slot, field, parameter)
+// still holds the object, so the pair only bumps the count and drops it back. This removes the
+// per-iteration retain/release around `arr[i].Method()` and similar element/receiver borrows.
+// The retained temp may be moved into a local first (`Body b = bs[j]`: retain t; b = move t;
+// ... release b) when the temp has no other use; the pair then follows the local.
+// Instructions in the range that can raise keep their exceptional exit balanced: each must list
+// `x` in its cleanup list (so no landing pad releases it instead) and gets a copy without it.
+public class ArcNeutralCallPass {
+    public static MirOptStats Run(MirModule mod) {
+        MirOptStats stats = MirOptStats.Zero();
+        if (mod == null || mod.Funcs.Count == 0) { return stats; }
+        // Share one dispatch index and one per-symbol intrinsic classification cache
+        // (0 = uncached, 1 = normal, 2 = read-only CoreRt intrinsic, 3 = Atomic/Volatile intrinsic).
+        Dictionary<string, List<int>> byName = new Dictionary<string, List<int>>();
+        int symCap = mod.Symbols != null ? mod.Symbols.SymbolCount() : 0;
+        int[] symTag = new int[symCap];
+        bool[] releaseFree = ArcNeutralCallPass.ComputeReleaseFree(mod, byName, symTag);
+        for (int f = 0; f < mod.Funcs.Count; f = f + 1) {
+            MirFunc fn = mod.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+            stats = MirOptStats.Add(stats, ArcNeutralCallPass.OptimizeFunc(mod, fn, f, releaseFree, byName, symTag));
+        }
+        return stats;
+    }
+
+    private static int GetSymIntrinsicTag(MirModule mod, int sym, int[] symTag) {
+        if (sym <= 0 || symTag == null || sym >= symTag.Length) { return 1; }
+        int cached = symTag[sym];
+        if (cached != 0) { return cached; }
+        int tag = 1;
+        if (mod.Symbols != null && mod.Interner != null) {
+            IntrinsicKind ik = IntrinsicCatalog.ResolveSymbol(mod.Symbols, mod.Interner, sym);
+            if (ik == IntrinsicKind.CoreRtArrAt || ik == IntrinsicKind.CoreRtHashKey || ik == IntrinsicKind.CoreRtHashKeyFast) {
+                tag = 2;
+            } else if (IntrinsicCatalog.IsAtomicOrVolatile(ik)) {
+                tag = 3;
+            }
+        }
+        symTag[sym] = tag;
+        return tag;
+    }
+
+    // ---- release-free summaries ----
+
+    private static bool[] ComputeReleaseFree(MirModule mod, Dictionary<string, List<int>> byName, int[] symTag) {
+        int n = mod.Funcs.Count;
+        bool[] ok = new bool[n];
+        bool[] hasCalls = new bool[n];
+        bool[] hasRelOrCleanup = new bool[n];
+
+        for (int f = 0; f < n; f = f + 1) {
+            MirFunc fn = mod.Funcs[f];
+            // Bodiless non-extern functions are abstract/interface declarations: never dispatched to.
+            if (fn == null || fn.IsPruned || (fn.Blocks.Count == 0 && !fn.IsExtern)) { continue; }
+            string name = ArcNeutralCallPass.SimpleName(ArcNeutralCallPass.FuncName(mod, fn));
+            if (name.Length == 0) { continue; }
+            List<int> lst = null;
+            if (!byName.TryGetValue(name, out lst)) {
+                lst = new List<int>();
+                byName[name] = lst;
+            }
+            lst.Add(f);
+        }
+        for (int f = 0; f < n; f = f + 1) {
+            MirFunc fn = mod.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsAsync) { continue; }
+            if (fn.IsExtern) {
+                ok[f] = ArcNeutralCallPass.IsScalarMathExtern(mod, fn);
+            } else if (fn.Blocks.Count > 0) {
+                bool fc = false;
+                bool fr = false;
+                ok[f] = ArcNeutralCallPass.BodyIsLocallyReleaseFree(mod, fn, out fc, out fr);
+                hasCalls[f] = fc;
+                hasRelOrCleanup[f] = fr;
+            }
+        }
+        // Optimistic fixpoint: a function stays release-free while every callee does
+        // (recursion through release-free functions stays release-free).
+        // Zero-call functions have no dependency on `ok` and only need `ReleasesArePaired` on pass 0.
+        bool changed = true;
+        int pass = 0;
+        while (changed) {
+            changed = false;
+            for (int f = 0; f < n; f = f + 1) {
+                if (!ok[f]) { continue; }
+                MirFunc fn = mod.Funcs[f];
+                if (fn.IsExtern) { continue; }
+                if (pass > 0 && !hasCalls[f]) { continue; }
+                if (hasCalls[f] && !ArcNeutralCallPass.CalleesReleaseFree(mod, fn, ok, byName, symTag)) {
+                    ok[f] = false;
+                    changed = true;
+                    continue;
+                }
+                if (hasRelOrCleanup[f] && !ArcNeutralCallPass.ReleasesArePaired(mod, fn, ok, byName, symTag)) {
+                    ok[f] = false;
+                    changed = true;
+                }
+            }
+            pass = pass + 1;
+        }
+        return ok;
+    }
+
+    // Releases and cleanup lists are checked later against neutral pairs (ReleasesArePaired).
+    private static bool BodyIsLocallyReleaseFree(MirModule mod, MirFunc fn, out bool fnHasCalls, out bool fnHasRelOrCleanup) {
+        fnHasCalls = false;
+        fnHasRelOrCleanup = false;
+        if (fn.EhFrameCount > 0) { return false; }
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            if (blk.IsUnwind) { return false; }
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (!ArcNeutralCallPass.InstIsReleaseFree(mod, inst)) { return false; }
+                if (inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual) { fnHasCalls = true; }
+                if (inst.Op == MirOp.Release || ArcNeutralCallPass.CleanupLen(fn, inst) > 0) {
+                    fnHasRelOrCleanup = true;
+                }
+            }
+            MirTermKind k = blk.Term.Kind;
+            if (k != MirTermKind.Goto && k != MirTermKind.Branch && k != MirTermKind.Switch &&
+                k != MirTermKind.Return && k != MirTermKind.Unreachable) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool InstIsReleaseFree(MirModule mod, MirInst inst) {
+        switch (inst.Op) {
+            case MirOp.Nop:
+            case MirOp.ConstInt:
+            case MirOp.ConstFloat:
+            case MirOp.ConstBool:
+            case MirOp.ConstString:
+            case MirOp.ConstNull:
+            case MirOp.Copy:
+            case MirOp.Move:
+            case MirOp.Load:
+            case MirOp.AddrOfLocal:
+            case MirOp.FieldAddr:
+            case MirOp.IndexAddr:
+            case MirOp.GetField:
+            case MirOp.GetElem:
+            case MirOp.Unary:
+            case MirOp.Binary:
+            case MirOp.Cmp:
+            case MirOp.Cast:
+            case MirOp.SizeOf:
+            case MirOp.NewObj:
+            case MirOp.NewArray:
+            case MirOp.IsInst:
+            case MirOp.AsInst:
+            case MirOp.Retain:
+            case MirOp.Release:
+            case MirOp.BoundsCheck:
+            case MirOp.TypeOf:
+                return true;
+            case MirOp.SetField:
+            case MirOp.SetElem:
+            case MirOp.Store:
+                return ArcNeutralCallPass.IsPlainScalarType(mod, inst.TypeId);
+            case MirOp.Call:
+            case MirOp.CallVirtual:
+                // Targets are checked by the fixpoint; intrinsics are not modelled.
+                return inst.SymId > 0 || (inst.Op == MirOp.Call && (inst.Flags & MirInstFlags.DirectFuncId()) != 0 && inst.SymId >= 0);
+            default:
+                return false;
+        }
+    }
+
+    private static bool IsPlainScalarType(MirModule mod, int typeId) {
+        if (typeId <= 0) { return false; }
+        if (mod.Types.NeedsArc(typeId)) { return false; }
+        SemaType ti = mod.Types.GetType(typeId);
+        switch (ti.Kind) {
+            case TypeKind.Bool:
+            case TypeKind.Char:
+            case TypeKind.I8:
+            case TypeKind.U8:
+            case TypeKind.I16:
+            case TypeKind.U16:
+            case TypeKind.I32:
+            case TypeKind.U32:
+            case TypeKind.I64:
+            case TypeKind.U64:
+            case TypeKind.F32:
+            case TypeKind.F64:
+            case TypeKind.Enum:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    // System.Math.Sqrt and friends: native leaf math over scalars, nothing to release.
+    private static bool IsScalarMathExtern(MirModule mod, MirFunc fn) {
+        if (fn.SymId <= 0 || mod.Symbols == null || mod.Interner == null) { return false; }
+        Symbol sym = mod.Symbols.GetSymbol(fn.SymId);
+        if (!sym.IsValid() || sym.FullNameId <= 0) { return false; }
+        string name = mod.Interner.Get(sym.FullNameId);
+        if (!name.StartsWith("System.Math.") && !name.StartsWith("System.MathF.")) { return false; }
+        if (fn.ReturnTypeId > 0 && !ArcNeutralCallPass.IsPlainScalarType(mod, fn.ReturnTypeId) &&
+            mod.Types.GetType(fn.ReturnTypeId).Kind != TypeKind.Void) {
+            return false;
+        }
+        for (int l = 0; l < fn.Locals.Count; l = l + 1) {
+            MirLocal loc = fn.Locals[l];
+            if (loc.IsParam && (loc.IsRef || !ArcNeutralCallPass.IsPlainScalarType(mod, loc.TypeId))) { return false; }
+        }
+        return true;
+    }
+
+    // Every release (and every exceptional-exit cleanup entry) closes a neutral pair, assuming the
+    // functions in `ok` are release-free. Simulates the elision rounds of OptimizeFunc on a copy.
+    private static bool ReleasesArePaired(MirModule mod, MirFunc fn, bool[] ok, Dictionary<string, List<int>> byName, int[] symTag) {
+        int nLocals = fn.Locals.Count;
+        bool[] borrowed = ArcNeutralCallPass.ComputeBorrowedParamFields(mod, fn, symTag);
+        bool[] pure = null;
+        int[] refs = null;
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            int count = blk.Insts.Count;
+            bool needs = false;
+            for (int i = 0; i < count && !needs; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                needs = inst.Op == MirOp.Release || ArcNeutralCallPass.CleanupLen(fn, inst) > 0;
+            }
+            if (!needs) { continue; }
+            if (pure == null) {
+                pure = ArcNeutralCallPass.ComputePureAliases(fn);
+                refs = ArcNeutralCallPass.CountRefs(fn);
+            }
+            List<MirInst> insts = new List<MirInst>(count);
+            for (int i = 0; i < count; i = i + 1) { insts.Add(blk.Insts[i]); }
+            bool[] matched = new bool[count];
+            List<int> remK = new List<int>();
+            List<int> remL = new List<int>();
+            bool again = true;
+            int rounds = 0;
+            while (again && rounds < 4) {
+                again = false;
+                rounds = rounds + 1;
+                for (int i = 0; i < count; i = i + 1) {
+                    MirInst r = insts[i];
+                    if (r.Op != MirOp.Retain) { continue; }
+                    int x = r.SrcA;
+                    if (x < 0 || x >= nLocals || !fn.Locals[x].NeedsArc || fn.Locals[x].IsRef) { continue; }
+                    bool canSpanDummy = false;
+                    int j = ArcNeutralCallPass.FindNeutralRelease(mod, fn, insts, i, x, ok, byName, symTag, pure, false, refs, out canSpanDummy);
+                    if (j < 0) { continue; }
+                    int cur = x;
+                    for (int k = i + 1; k < j; k = k + 1) {
+                        if (ArcNeutralCallPass.CleanupHas(fn, insts[k], cur)) {
+                            remK.Add(k);
+                            remL.Add(cur);
+                        }
+                        int y = ArcNeutralCallPass.RenameTarget(fn, insts[k], cur, refs);
+                        if (y >= 0) { cur = y; }
+                    }
+                    insts[i] = MirInst.MakeNop(r.Span);
+                    insts[j] = MirInst.MakeNop(r.Span);
+                    matched[j] = true;
+                    again = true;
+                }
+            }
+            for (int k = 0; k < count; k = k + 1) {
+                MirInst inst = blk.Insts[k];
+                if (inst.Op == MirOp.Release && !matched[k] &&
+                    (borrowed == null || inst.SrcA < 0 || inst.SrcA >= borrowed.Length || !borrowed[inst.SrcA])) {
+                    return false;
+                }
+                int len = ArcNeutralCallPass.CleanupLen(fn, inst);
+                if (len == 0) { continue; }
+                int[] items = fn.EhCleanups[inst.EhCleanup - 1];
+                for (int e = 0; e < len; e = e + 1) {
+                    int itemL = items[e];
+                    bool covered = borrowed != null && itemL >= 0 && itemL < borrowed.Length && borrowed[itemL];
+                    for (int q = 0; q < remK.Count && !covered; q = q + 1) {
+                        covered = remK[q] == k && remL[q] == itemL;
+                    }
+                    if (!covered) { return false; }
+                }
+            }
+        }
+        return true;
+    }
+
+    private static int CleanupLen(MirFunc fn, MirInst inst) {
+        if (inst.EhCleanup <= 0 || fn.EhCleanups == null || inst.EhCleanup > fn.EhCleanups.Count) { return 0; }
+        int[] items = fn.EhCleanups[inst.EhCleanup - 1];
+        return items == null ? 0 : items.Length;
+    }
+
+    // Per local: operand slots that read, define or list it in a cleanup (over-counting is
+    // conservative). Terminator uses add 1000, checked only for retained locals.
+    private static int[] CountRefs(MirFunc fn) {
+        int n = fn.Locals.Count;
+        int[] refs = new int[n];
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                ArcNeutralCallPass.Bump(refs, inst.DstLocal);
+                ArcNeutralCallPass.Bump(refs, inst.SrcA);
+                ArcNeutralCallPass.Bump(refs, inst.SrcB);
+                ArcNeutralCallPass.Bump(refs, inst.SrcC);
+                // Phi operands alternate predecessor block IDs and incoming locals.
+                int step = inst.Op == MirOp.Phi ? 2 : 1;
+                for (int a = step - 1; a < inst.ArgLen; a = a + step) {
+                    ArcNeutralCallPass.Bump(refs, fn.ArgPool[inst.ArgStart + a]);
+                }
+                int len = ArcNeutralCallPass.CleanupLen(fn, inst);
+                for (int e = 0; e < len; e = e + 1) {
+                    int c = fn.EhCleanups[inst.EhCleanup - 1][e];
+                    ArcNeutralCallPass.Bump(refs, c >= 0 ? c : -(c + 1));
+                }
+            }
+            // Mirror MirCfgUtil.TermUsesLocal by visiting operands directly. A terminator
+            // use rules out both short-lived temp patterns (exactly two or three refs).
+            MirTerm t = blk.Term;
+            if (t.Kind == MirTermKind.Branch || t.Kind == MirTermKind.Switch) {
+                ArcNeutralCallPass.MarkTermUse(refs, t.CondLocal);
+            } else if (t.Kind == MirTermKind.Return || t.Kind == MirTermKind.Throw) {
+                ArcNeutralCallPass.MarkTermUse(refs, t.RetLocal);
+            } else if (t.Kind == MirTermKind.Invoke) {
+                for (int a = 0; a < t.ArgLen; a = a + 1) {
+                    ArcNeutralCallPass.MarkTermUse(refs, fn.ArgPool[t.ArgStart + a]);
+                }
+            }
+        }
+        return refs;
+    }
+
+    private static void MarkTermUse(int[] refs, int l) {
+        if (l >= 0 && l < refs.Length) { refs[l] = 4; }
+    }
+
+    private static void Bump(int[] refs, int l) {
+        if (l >= 0 && l < refs.Length) { refs[l] = refs[l] + 1; }
+    }
+
+    // `y = move cur` where cur is a temp seen only by its definition, the retain and this move:
+    // the retained reference now lives in y (an owned, non-ref local).
+    private static int RenameTarget(MirFunc fn, MirInst inst, int cur, int[] refs) {
+        if (inst.Op != MirOp.Move || inst.SrcA != cur || refs[cur] != 3) { return -1; }
+        int y = inst.DstLocal;
+        if (y < 0 || y >= fn.Locals.Count || y == cur) { return -1; }
+        MirLocal ly = fn.Locals[y];
+        if (!ly.NeedsArc || ly.IsRef || ly.IsParam) { return -1; }
+        return y;
+    }
+
+    private static bool CalleesReleaseFree(MirModule mod, MirFunc fn, bool[] ok, Dictionary<string, List<int>> byName, int[] symTag) {
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if ((inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual) &&
+                    !ArcNeutralCallPass.CallIsReleaseFree(mod, fn, inst, ok, byName, symTag)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static bool CallIsReleaseFree(MirModule mod, MirFunc fn, MirInst inst, bool[] ok, Dictionary<string, List<int>> byName, int[] symTag) {
+        if (inst.Op == MirOp.Call) {
+            int fid = -1;
+            int sym = 0;
+            if ((inst.Flags & MirInstFlags.DirectFuncId()) != 0) {
+                fid = inst.SymId;
+                if (fid >= 0 && fid < mod.Funcs.Count) { sym = mod.Funcs[fid].SymId; }
+            } else if (inst.SymId > 0) {
+                fid = mod.LookupFuncBySym(inst.SymId);
+                sym = inst.SymId;
+            }
+            if (fid >= 0 && fid < ok.Length && ok[fid]) {
+                return true;
+            }
+            int tag = ArcNeutralCallPass.GetSymIntrinsicTag(mod, sym, symTag);
+            // Prelude read-only array/hash intrinsics (ArrAt ARC result is retained explicitly, never dropped).
+            if (tag == 2) {
+                return true;
+            }
+            // Atomic/volatile intrinsics on scalars are single hardware operations. On ARC values
+            // (Atomic.Exchange<object>) they hand references over and stay unmodelled.
+            if (tag == 3) {
+                return ArcNeutralCallPass.ScalarOnlyCall(mod, fn, inst);
+            }
+            return false;
+        }
+        if (inst.Op != MirOp.CallVirtual || inst.SymId <= 0 || mod.Symbols == null || mod.Interner == null) { return false; }
+        Symbol ms = mod.Symbols.GetSymbol(inst.SymId);
+        if (!ms.IsValid() || ms.NameId <= 0) { return false; }
+        string name = ArcNeutralCallPass.SimpleName(mod.Interner.Get(ms.NameId));
+        List<int> impls = null;
+        if (name.Length == 0 || !byName.TryGetValue(name, out impls) || impls.Count == 0) { return false; }
+        for (int k = 0; k < impls.Count; k = k + 1) {
+            if (!ok[impls[k]]) { return false; }
+        }
+        return true;
+    }
+
+    // No ARC value in the result or any argument (a `ref T` argument counts by its T).
+    private static bool ScalarOnlyCall(MirModule mod, MirFunc fn, MirInst inst) {
+        if (inst.TypeId > 0 && inst.TypeId != mod.Types.TypeVoid && mod.Types.NeedsArc(inst.TypeId)) { return false; }
+        for (int a = 0; a < inst.ArgLen; a = a + 1) {
+            int loc = fn.ArgPool[inst.ArgStart + a];
+            if (loc < 0 || loc >= fn.Locals.Count) { return false; }
+            int tid = fn.Locals[loc].TypeId;
+            if (tid <= 0 || mod.Types.NeedsArc(tid)) { return false; }
+            SemaType ti = mod.Types.GetType(tid);
+            if (ti.Kind == TypeKind.Ref && (ti.ElemTypeId <= 0 || mod.Types.NeedsArc(ti.ElemTypeId))) { return false; }
+        }
+        return true;
+    }
+
+    private static string FuncName(MirModule mod, MirFunc fn) {
+        if (mod.Interner == null) { return ""; }
+        if (fn.SymId > 0 && mod.Symbols != null) {
+            Symbol s = mod.Symbols.GetSymbol(fn.SymId);
+            if (s.IsValid() && s.NameId > 0) { return mod.Interner.Get(s.NameId); }
+        }
+        return fn.NameId > 0 ? mod.Interner.Get(fn.NameId) : "";
+    }
+
+    // Method name without qualification or generic suffix ("IShape.Area" / "Area<T>" -> "Area").
+    private static string SimpleName(string name) {
+        if (name == null) { return ""; }
+        int lt = name.IndexOf('<');
+        if (lt >= 0) { name = name.Substring(0, lt); }
+        int dot = name.LastIndexOf('.');
+        if (dot >= 0) { name = name.Substring(dot + 1); }
+        return name;
+    }
+
+    // ---- pair elision ----
+
+    private static bool IsReadOnlyCoreIntrinsic(MirModule mod, MirInst inst, int[] symTag) {
+        if (inst.Op != MirOp.Call) { return false; }
+        int sym = 0;
+        if ((inst.Flags & MirInstFlags.DirectFuncId()) != 0) {
+            int fid = inst.SymId;
+            if (fid >= 0 && fid < mod.Funcs.Count) { sym = mod.Funcs[fid].SymId; }
+        } else if (inst.SymId > 0) {
+            sym = inst.SymId;
+        }
+        return ArcNeutralCallPass.GetSymIntrinsicTag(mod, sym, symTag) == 2;
+    }
+
+    // Parameter-borrowed field locals defined once in bb0 (`x = GetField(param)` or `Copy(GetField(param))` + `Retain(x)`)
+    // that never escape and only feed read-only operations and `Release(x)`: sound to elide in release-free functions.
+    private static bool[] ComputeBorrowedParamFields(MirModule mod, MirFunc fn, int[] symTag) {
+        if (fn == null || fn.IsAsync || fn.EhFrameCount > 0 || fn.Blocks.Count == 0) { return null; }
+        int nLocals = fn.Locals.Count;
+        if (nLocals == 0) { return null; }
+
+        MirBlock bb0 = fn.Blocks[0];
+        bool hasField = false;
+        bool hasBb0Retain = false;
+        for (int i = 0; i < bb0.Insts.Count; i = i + 1) {
+            MirOp op = bb0.Insts[i].Op;
+            if (op == MirOp.GetField) { hasField = true; }
+            else if (op == MirOp.Retain) { hasBb0Retain = true; }
+        }
+        if (!hasField || !hasBb0Retain) { return null; }
+        int[] defs = MirCfgUtil.CountDefs(fn);
+        int[] refs = ArcNeutralCallPass.CountRefs(fn);
+        int[] retainCnt = new int[nLocals];
+        int[] srcFieldBase = new int[nLocals];
+        for (int l = 0; l < nLocals; l = l + 1) { srcFieldBase[l] = -1; }
+
+        for (int i = 0; i < bb0.Insts.Count; i = i + 1) {
+            MirInst inst = bb0.Insts[i];
+            if (inst.Op == MirOp.GetField && inst.DstLocal >= 0 && inst.DstLocal < nLocals &&
+                inst.SrcA >= 0 && inst.SrcA < nLocals && fn.Locals[inst.SrcA].IsParam && !fn.Locals[inst.SrcA].IsRef &&
+                fn.Locals[inst.SrcA].NeedsArc && defs[inst.DstLocal] == 1) {
+                srcFieldBase[inst.DstLocal] = inst.SrcA;
+            }
+        }
+
+        bool[] cand = new bool[nLocals];
+        int anyCand = 0;
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.Op == MirOp.Retain && inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                    retainCnt[inst.SrcA] = retainCnt[inst.SrcA] + 1;
+                }
+            }
+        }
+
+        for (int i = 0; i < bb0.Insts.Count; i = i + 1) {
+            MirInst inst = bb0.Insts[i];
+            if (inst.Op == MirOp.Copy && inst.DstLocal >= 0 && inst.DstLocal < nLocals &&
+                inst.SrcA >= 0 && inst.SrcA < nLocals && srcFieldBase[inst.SrcA] >= 0 &&
+                defs[inst.DstLocal] == 1 && refs[inst.SrcA] == 2) {
+                srcFieldBase[inst.DstLocal] = srcFieldBase[inst.SrcA];
+            }
+            if (inst.Op == MirOp.Retain && inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                int x = inst.SrcA;
+                MirLocal lx = fn.Locals[x];
+                if (lx.NeedsArc && !lx.IsRef && !lx.IsParam && defs[x] == 1 && retainCnt[x] == 1 && srcFieldBase[x] >= 0) {
+                    cand[x] = true;
+                    anyCand = anyCand + 1;
+                }
+            }
+        }
+        if (anyCand == 0) { return null; }
+
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                MirOp op = inst.Op;
+                if (op == MirOp.Nop || op == MirOp.Retain || op == MirOp.Release) { continue; }
+                if (inst.DstLocal >= 0 && inst.DstLocal < nLocals && cand[inst.DstLocal]) {
+                    bool validDef = (b == 0 && (op == MirOp.GetField || op == MirOp.Copy));
+                    if (!validDef) { cand[inst.DstLocal] = false; }
+                }
+                bool allowReadA = op == MirOp.GetField || op == MirOp.GetElem || op == MirOp.BoundsCheck || op == MirOp.Cmp;
+                bool allowReadB = op == MirOp.BoundsCheck || op == MirOp.Cmp;
+                if (inst.SrcA >= 0 && inst.SrcA < nLocals && cand[inst.SrcA] && !allowReadA) {
+                    cand[inst.SrcA] = false;
+                }
+                if (inst.SrcB >= 0 && inst.SrcB < nLocals && cand[inst.SrcB] && !allowReadB) {
+                    cand[inst.SrcB] = false;
+                }
+                if (inst.SrcC >= 0 && inst.SrcC < nLocals && cand[inst.SrcC]) {
+                    cand[inst.SrcC] = false;
+                }
+                if (inst.ArgLen > 0) {
+                    bool safeCall = ArcNeutralCallPass.IsReadOnlyCoreIntrinsic(mod, inst, symTag);
+                    if (!safeCall) {
+                        for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                            int argL = fn.ArgPool[inst.ArgStart + a];
+                            if (argL >= 0 && argL < nLocals && cand[argL]) { cand[argL] = false; }
+                        }
+                    }
+                }
+            }
+            MirTerm t = blk.Term;
+            if (t.CondLocal >= 0 && t.CondLocal < nLocals && cand[t.CondLocal]) { cand[t.CondLocal] = false; }
+            if (t.RetLocal >= 0 && t.RetLocal < nLocals && cand[t.RetLocal]) { cand[t.RetLocal] = false; }
+            for (int a = 0; a < t.ArgLen; a = a + 1) {
+                int argL = fn.ArgPool[t.ArgStart + a];
+                if (argL >= 0 && argL < nLocals && cand[argL]) { cand[argL] = false; }
+            }
+        }
+        return cand;
+    }
+
+    private static MirOptStats OptimizeFunc(
+        MirModule mod,
+        MirFunc fn,
+        int funcIdx,
+        bool[] releaseFree,
+        Dictionary<string, List<int>> byName,
+        int[] symTag
+    ) {
+        MirOptStats stats = MirOptStats.Zero();
+        int nLocals = fn.Locals.Count;
+        if (nLocals == 0) { return stats; }
+
+        bool hasRetain = false;
+        for (int b = 0; b < fn.Blocks.Count && !hasRetain; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                if (blk.Insts[i].Op == MirOp.Retain) { hasRetain = true; break; }
+            }
+        }
+        if (!hasRetain) { return stats; }
+
+        if (funcIdx >= 0 && funcIdx < releaseFree.Length && releaseFree[funcIdx]) {
+            bool[] borrowed = ArcNeutralCallPass.ComputeBorrowedParamFields(mod, fn, symTag);
+            if (borrowed != null) {
+                for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                    MirBlock blk = fn.Blocks[b];
+                    bool rem = false;
+                    for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                        MirInst inst = blk.Insts[i];
+                        if ((inst.Op == MirOp.Retain || inst.Op == MirOp.Release) &&
+                            inst.SrcA >= 0 && inst.SrcA < nLocals && borrowed[inst.SrcA]) {
+                            blk.Insts[i] = MirInst.MakeNop(inst.Span);
+                            if (inst.Op == MirOp.Retain) { stats.RetainsElided = stats.RetainsElided + 1; }
+                            else { stats.ReleasesElided = stats.ReleasesElided + 1; }
+                            rem = true;
+                        } else if (inst.EhCleanup > 0 && fn.EhCleanups != null && inst.EhCleanup <= fn.EhCleanups.Count) {
+                            int[] items = fn.EhCleanups[inst.EhCleanup - 1];
+                            if (items != null) {
+                                int curIdx = inst.EhCleanup;
+                                for (int e = 0; e < items.Length && curIdx > 0; e = e + 1) {
+                                    int itemL = items[e];
+                                    if (itemL >= 0 && itemL < nLocals && borrowed[itemL]) {
+                                        curIdx = ArcNeutralCallPass.CleanupWithout(fn, curIdx, itemL);
+                                    }
+                                }
+                                if (curIdx != inst.EhCleanup) {
+                                    inst.EhCleanup = curIdx;
+                                    blk.Insts[i] = inst;
+                                }
+                            }
+                        }
+                    }
+                    if (rem) {
+                        List<MirInst> c = new List<MirInst>(blk.Insts.Count);
+                        for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                            if (blk.Insts[i].Op != MirOp.Nop) { c.Add(blk.Insts[i]); }
+                        }
+                        blk.Insts = c;
+                    }
+                }
+            }
+        }
+        bool hasTry = fn.EhFrameCount > 0;
+        // Removing an inner pair (the receiver copy) turns its local into a pure alias, which
+        // can unblock the enclosing pair: repeat until nothing changes.
+        bool again = true;
+        int rounds = 0;
+        while (again && rounds < 4) {
+            again = false;
+            rounds = rounds + 1;
+            bool[] pureAlias = null;
+            int[] refs = null;
+            List<List<int>> preds = null;
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                MirBlock blk = fn.Blocks[b];
+                if (blk.IsUnwind) { continue; }
+                bool removed = false;
+                for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                    MirInst r = blk.Insts[i];
+                    if (r.Op != MirOp.Retain) { continue; }
+                    int x = r.SrcA;
+                    if (x < 0 || x >= nLocals || !fn.Locals[x].NeedsArc || fn.Locals[x].IsRef) { continue; }
+                    if (pureAlias == null) {
+                        pureAlias = ArcNeutralCallPass.ComputePureAliases(fn);
+                        refs = ArcNeutralCallPass.CountRefs(fn);
+                    }
+                    bool canSpanRegion = false;
+                    int j = ArcNeutralCallPass.FindNeutralRelease(
+                        mod, fn, blk.Insts, i, x, releaseFree, byName, symTag, pureAlias, hasTry, refs, out canSpanRegion
+                    );
+                    if (j < 0) {
+                        MirTermKind tk = blk.Term.Kind;
+                        if (canSpanRegion && (tk == MirTermKind.Goto || tk == MirTermKind.Branch)) {
+                            if (preds == null) { preds = MirCfgUtil.BuildPreds(fn, MirCfgUtil.ComputeReachability(fn)); }
+                            if (ArcNeutralCallPass.ElideRegionPair(mod, fn, b, i, x, releaseFree, byName, symTag, pureAlias, hasTry, refs, preds)) {
+                                stats.RetainsElided = stats.RetainsElided + 1;
+                                stats.ReleasesElided = stats.ReleasesElided + 1;
+                                removed = true;
+                                again = true;
+                            }
+                        }
+                        continue;
+                    }
+                    int cur = x;
+                    for (int k = i + 1; k < j; k = k + 1) {
+                        MirInst mk = blk.Insts[k];
+                        if (ArcNeutralCallPass.CleanupHas(fn, mk, cur)) {
+                            mk.EhCleanup = ArcNeutralCallPass.CleanupWithout(fn, mk.EhCleanup, cur);
+                            blk.Insts[k] = mk;
+                        }
+                        int y = ArcNeutralCallPass.RenameTarget(fn, mk, cur, refs);
+                        if (y >= 0) { cur = y; }
+                    }
+                    blk.Insts[i] = MirInst.MakeNop(r.Span);
+                    blk.Insts[j] = MirInst.MakeNop(blk.Insts[j].Span);
+                    stats.RetainsElided = stats.RetainsElided + 1;
+                    stats.ReleasesElided = stats.ReleasesElided + 1;
+                    removed = true;
+                    again = true;
+                }
+                if (removed) {
+                    ArcNeutralCallPass.CompactNops(blk);
+                }
+            }
+            if (again) {
+                // A region pair's release lives in another block.
+                for (int b = 0; b < fn.Blocks.Count; b = b + 1) { ArcNeutralCallPass.CompactNops(fn.Blocks[b]); }
+            }
+        }
+        return stats;
+    }
+
+    private static void CompactNops(MirBlock blk) {
+        bool any = false;
+        for (int i = 0; i < blk.Insts.Count && !any; i = i + 1) { any = blk.Insts[i].Op == MirOp.Nop; }
+        if (!any) { return; }
+        List<MirInst> compact = new List<MirInst>(blk.Insts.Count - 1);
+        for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+            if (blk.Insts[i].Op != MirOp.Nop) { compact.Add(blk.Insts[i]); }
+        }
+        blk.Insts = compact;
+    }
+
+    // Region form of the pair elision (see TryFindRegionRelease): drops `retain x` in bA and the
+    // `release x` in the closing block, and takes x off every cleanup list on the way.
+    private static bool ElideRegionPair(
+        MirModule mod, MirFunc fn, int bA, int retainIdx, int x, bool[] releaseFree, Dictionary<string, List<int>> byName,
+        int[] symTag, bool[] pureAlias, bool hasTry,
+        int[] refs, List<List<int>> preds
+    ) {
+        int fx = x;
+        int relBlk = -1;
+        int relIdx = -1;
+        if (!ArcNeutralCallPass.TryFindRegionRelease(mod, fn, bA, retainIdx, ref fx, releaseFree, byName, symTag, pureAlias, hasTry, refs, preds,
+                out relBlk, out relIdx)) {
+            return false;
+        }
+        MirBlock a = fn.Blocks[bA];
+        int cur = x;
+        for (int k = retainIdx + 1; k < a.Insts.Count; k = k + 1) {
+            MirInst mk = a.Insts[k];
+            if (ArcNeutralCallPass.CleanupHas(fn, mk, cur)) {
+                mk.EhCleanup = ArcNeutralCallPass.CleanupWithout(fn, mk.EhCleanup, cur);
+                a.Insts[k] = mk;
+            }
+            int y = ArcNeutralCallPass.RenameTarget(fn, mk, cur, refs);
+            if (y >= 0) { cur = y; }
+        }
+        // Region blocks: everything reachable from bA up to the closing release.
+        bool[] seen = new bool[fn.Blocks.Count];
+        List<int> work = new List<int>();
+        ArcNeutralCallPass.PushSuccs(fn, a.Term, bA, fx, seen, work);
+        int head = 0;
+        while (head < work.Count) {
+            int cb = work[head];
+            head = head + 1;
+            MirBlock blk = fn.Blocks[cb];
+            int lim = cb == relBlk ? relIdx : blk.Insts.Count;
+            for (int k = 0; k < lim; k = k + 1) {
+                MirInst mk = blk.Insts[k];
+                if (ArcNeutralCallPass.CleanupHas(fn, mk, fx)) {
+                    mk.EhCleanup = ArcNeutralCallPass.CleanupWithout(fn, mk.EhCleanup, fx);
+                    blk.Insts[k] = mk;
+                }
+            }
+            if (cb != relBlk) { ArcNeutralCallPass.PushSuccs(fn, blk.Term, bA, fx, seen, work); }
+        }
+        MirBlock rb = fn.Blocks[relBlk];
+        rb.Insts[relIdx] = MirInst.MakeNop(rb.Insts[relIdx].Span);
+        a.Insts[retainIdx] = MirInst.MakeNop(a.Insts[retainIdx].Span);
+        return true;
+    }
+
+    private static int FindNeutralRelease(
+        MirModule mod, MirFunc fn, List<MirInst> insts, int retainIdx, int x, bool[] releaseFree, Dictionary<string, List<int>> byName,
+        int[] symTag, bool[] pureAlias, bool hasTry,
+        int[] refs, out bool canSpanRegion
+    ) {
+        canSpanRegion = false;
+        for (int j = retainIdx + 1; j < insts.Count; j = j + 1) {
+            int step = ArcNeutralCallPass.InstStep(mod, fn, insts[j], ref x, releaseFree, byName, symTag, pureAlias, hasTry, refs, true);
+            if (step == 1) { return j; }
+            if (step < 0) { return -1; }
+        }
+        canSpanRegion = true;
+        return -1;
+    }
+
+    // One instruction inside a candidate pair for `x`: 0 = neutral (x may be renamed by a move
+    // when `allowRename`), 1 = the closing `release x`, -1 = blocks the pair.
+    private static int InstStep(
+        MirModule mod, MirFunc fn, MirInst inst, ref int x, bool[] releaseFree, Dictionary<string, List<int>> byName,
+        int[] symTag, bool[] pureAlias, bool hasTry,
+        int[] refs, bool allowRename
+    ) {
+        {
+            if (inst.Op == MirOp.Nop) { return 0; }
+            int y = allowRename ? ArcNeutralCallPass.RenameTarget(fn, inst, x, refs) : -1;
+            if (y >= 0) {
+                if (inst.EhCleanup > 0) { return -1; }
+                x = y;
+                return 0;
+            }
+            if (inst.Op == MirOp.Release && inst.SrcA == x) {
+                return ArcNeutralCallPass.CleanupHas(fn, inst, x) ? -1 : 1;
+            }
+            if (inst.DstLocal == x) { return -1; }
+            switch (inst.Op) {
+                case MirOp.ConstInt:
+                case MirOp.ConstFloat:
+                case MirOp.ConstBool:
+                case MirOp.ConstString:
+                case MirOp.ConstNull:
+                case MirOp.Load:
+                case MirOp.GetField:
+                case MirOp.GetElem:
+                case MirOp.Unary:
+                case MirOp.Binary:
+                case MirOp.Cmp:
+                case MirOp.SizeOf:
+                case MirOp.IsInst:
+                case MirOp.TypeOf:
+                case MirOp.BoundsCheck:
+                case MirOp.NewObj:
+                case MirOp.NewArray:
+                case MirOp.Retain:
+                    break;
+                case MirOp.AddrOfLocal:
+                    if (inst.SrcA == x) { return -1; }
+                    break;
+                case MirOp.Copy:
+                case MirOp.Move:
+                case MirOp.Cast:
+                case MirOp.AsInst:
+                    // Aliasing x is fine when the alias is never owned or stored anywhere.
+                    if (inst.SrcA == x && (inst.DstLocal < 0 || !pureAlias[inst.DstLocal])) { return -1; }
+                    if (inst.Op == MirOp.Move && inst.SrcA == x) { return -1; }
+                    break;
+                // Scalar loop counters and accumulators cannot carry an owned reference.
+                // Keep non-scalar phi nodes as barriers, just like reference stores.
+                case MirOp.Phi:
+                case MirOp.SetField:
+                case MirOp.SetElem:
+                case MirOp.Store:
+                    if (!ArcNeutralCallPass.IsPlainScalarType(mod, inst.TypeId)) { return -1; }
+                    break;
+                case MirOp.Call:
+                case MirOp.CallVirtual: {
+                    if (!ArcNeutralCallPass.CallIsReleaseFree(mod, fn, inst, releaseFree, byName, symTag)) { return -1; }
+                    break;
+                }
+                default:
+                    return -1;
+            }
+            // An instruction that can raise must hand x to its own cleanup list (not to a
+            // landing pad that would release it after the elided retain).
+            if (inst.EhCleanup > 0) {
+                if (!ArcNeutralCallPass.CleanupHas(fn, inst, x)) { return -1; }
+            } else if (hasTry && (inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual)) {
+                return -1;
+            }
+        }
+        return 0;
+    }
+
+    // The pair spans blocks (`Body bi = b[i];` before an inner loop, released after it): from the
+    // retain in `bA` every path must stay inside a closed region (no way back to bA, no entry from
+    // outside, Goto/Branch only) until the one block `bD` holding `release x`, and every
+    // instruction on the way must be neutral for x. `x` is the local after any rename in bA.
+    private static bool TryFindRegionRelease(
+        MirModule mod, MirFunc fn, int bA, int retainIdx, ref int x, bool[] releaseFree, Dictionary<string, List<int>> byName,
+        int[] symTag, bool[] pureAlias, bool hasTry,
+        int[] refs, List<List<int>> preds, out int outBlk, out int outIdx
+    ) {
+        outBlk = -1;
+        outIdx = -1;
+        int nBlocks = fn.Blocks.Count;
+        MirBlock a = fn.Blocks[bA];
+        for (int j = retainIdx + 1; j < a.Insts.Count; j = j + 1) {
+            if (ArcNeutralCallPass.InstStep(mod, fn, a.Insts[j], ref x, releaseFree, byName, symTag, pureAlias, hasTry, refs, true) != 0) {
+                return false;
+            }
+        }
+        bool[] inRegion = new bool[nBlocks];
+        List<int> work = new List<int>();
+        if (!ArcNeutralCallPass.PushSuccs(fn, a.Term, bA, x, inRegion, work)) { return false; }
+        int head = 0;
+        while (head < work.Count) {
+            int cur = work[head];
+            head = head + 1;
+            MirBlock blk = fn.Blocks[cur];
+            if (blk.IsUnwind) { return false; }
+            int cx = x;
+            int rel = -1;
+            for (int k = 0; k < blk.Insts.Count && rel < 0; k = k + 1) {
+                int step = ArcNeutralCallPass.InstStep(mod, fn, blk.Insts[k], ref cx, releaseFree, byName, symTag, pureAlias, hasTry, refs, false);
+                if (step < 0) { return false; }
+                if (step == 1) { rel = k; }
+            }
+            if (rel >= 0) {
+                if (outBlk >= 0) { return false; }
+                outBlk = cur;
+                outIdx = rel;
+                continue;
+            }
+            if (!ArcNeutralCallPass.PushSuccs(fn, blk.Term, bA, x, inRegion, work)) { return false; }
+        }
+        if (outBlk < 0) { return false; }
+        // Single entry: every block of the region is entered only from bA or from inside it.
+        for (int r = 0; r < work.Count; r = r + 1) {
+            List<int> ps = preds[work[r]];
+            for (int p = 0; p < ps.Count; p = p + 1) {
+                if (ps[p] != bA && !inRegion[ps[p]]) { return false; }
+            }
+        }
+        return true;
+    }
+
+    private static bool PushSuccs(MirFunc fn, MirTerm t, int bA, int x, bool[] inRegion, List<int> work) {
+        int nBlocks = fn.Blocks.Count;
+        if (t.Kind != MirTermKind.Goto && t.Kind != MirTermKind.Branch) { return false; }
+        if (t.Kind == MirTermKind.Branch && t.CondLocal == x) { return false; }
+        int ta = t.TargetA;
+        if (ta < 0 || ta >= nBlocks || ta == bA) { return false; }
+        if (!inRegion[ta]) { inRegion[ta] = true; work.Add(ta); }
+        if (t.Kind == MirTermKind.Branch) {
+            int tb = t.TargetB;
+            if (tb < 0 || tb >= nBlocks || tb == bA) { return false; }
+            if (!inRegion[tb]) { inRegion[tb] = true; work.Add(tb); }
+        }
+        return true;
+    }
+
+    // Locals that are only ever read: never retained, released, dropped, moved from, stored as a
+    // value, captured, returned or listed in an exceptional-exit cleanup.
+    private static bool[] ComputePureAliases(MirFunc fn) {
+        int n = fn.Locals.Count;
+        bool[] pure = new bool[n];
+        for (int l = 0; l < n; l = l + 1) { pure[l] = !fn.Locals[l].IsParam && !fn.Locals[l].IsRef; }
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                // Only lists still referenced count (an elision leaves the old list behind).
+                if (inst.EhCleanup > 0 && fn.EhCleanups != null && inst.EhCleanup <= fn.EhCleanups.Count) {
+                    int[] items = fn.EhCleanups[inst.EhCleanup - 1];
+                    for (int k = 0; items != null && k < items.Length; k = k + 1) {
+                        ArcNeutralCallPass.Taint(pure, items[k] >= 0 ? items[k] : -(items[k] + 1));
+                    }
+                }
+                switch (inst.Op) {
+                    case MirOp.Retain:
+                    case MirOp.Release:
+                    case MirOp.Drop:
+                    case MirOp.WeakRetain:
+                    case MirOp.WeakRelease:
+                    case MirOp.Move:
+                    case MirOp.AddrOfLocal:
+                        ArcNeutralCallPass.Taint(pure, inst.SrcA);
+                        break;
+                    case MirOp.SetField:
+                    case MirOp.Store:
+                        ArcNeutralCallPass.Taint(pure, inst.SrcB);
+                        break;
+                    case MirOp.SetElem:
+                        ArcNeutralCallPass.Taint(pure, inst.SrcC);
+                        break;
+                    case MirOp.MakeClosure:
+                    case MirOp.CallIndirect:
+                    case MirOp.Await:
+                    case MirOp.AsyncComplete:
+                    case MirOp.StrConcat:
+                        ArcNeutralCallPass.Taint(pure, inst.SrcA);
+                        ArcNeutralCallPass.Taint(pure, inst.SrcB);
+                        ArcNeutralCallPass.Taint(pure, inst.SrcC);
+                        for (int a = 0; a < inst.ArgLen; a = a + 1) { ArcNeutralCallPass.Taint(pure, fn.ArgPool[inst.ArgStart + a]); }
+                        break;
+                    default:
+                        break;
+                }
+                // A copy of a pure alias into another local makes that local an alias too;
+                // only a direct alias chain of length one is accepted.
+                if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Cast || inst.Op == MirOp.AsInst) &&
+                    inst.SrcA >= 0 && inst.SrcA < n && fn.Locals[inst.SrcA].NeedsArc) {
+                    ArcNeutralCallPass.Taint(pure, inst.SrcA);
+                }
+            }
+            MirTerm t = blk.Term;
+            if (t.Kind == MirTermKind.Return || t.Kind == MirTermKind.Throw || t.Kind == MirTermKind.Invoke) {
+                ArcNeutralCallPass.Taint(pure, t.RetLocal);
+                ArcNeutralCallPass.Taint(pure, t.CondLocal);
+                for (int a = 0; a < t.ArgLen; a = a + 1) { ArcNeutralCallPass.Taint(pure, fn.ArgPool[t.ArgStart + a]); }
+            }
+        }
+        return pure;
+    }
+
+    private static void Taint(bool[] pure, int l) {
+        if (l >= 0 && l < pure.Length) { pure[l] = false; }
+    }
+
+    private static bool CleanupHas(MirFunc fn, MirInst inst, int x) {
+        if (inst.EhCleanup <= 0 || fn.EhCleanups == null || inst.EhCleanup > fn.EhCleanups.Count) { return false; }
+        int[] items = fn.EhCleanups[inst.EhCleanup - 1];
+        for (int k = 0; items != null && k < items.Length; k = k + 1) {
+            if (items[k] == x) { return true; }
+        }
+        return false;
+    }
+
+    // 1-based index of a cleanup list equal to list `idx` minus local x (0 when nothing is left).
+    private static int CleanupWithout(MirFunc fn, int idx, int x) {
+        int[] items = fn.EhCleanups[idx - 1];
+        int keep = 0;
+        for (int k = 0; k < items.Length; k = k + 1) {
+            if (items[k] != x) { keep = keep + 1; }
+        }
+        if (keep == 0) { return 0; }
+        int[] arr = new int[keep];
+        int p = 0;
+        for (int k = 0; k < items.Length; k = k + 1) {
+            if (items[k] != x) {
+                arr[p] = items[k];
+                p = p + 1;
+            }
+        }
+        fn.EhCleanups.Add(arr);
+        return fn.EhCleanups.Count;
+    }
+}

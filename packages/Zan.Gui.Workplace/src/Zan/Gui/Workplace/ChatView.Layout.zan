@@ -1,0 +1,506 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Widget;
+
+namespace Zan.Gui.Workplace;
+
+public partial class ChatView {
+
+    // 换行缓存：只有记录、宽度、字号或折叠状态变了才重建，而且只有
+    // 正在流式输出的最后一轮会重排——1000 轮的会话和空会话一样便宜。
+    public void Build(App app) {
+        if (bw <= 0 || bh <= 0) { return; }
+        if (data == null) {
+            cache = new List<TextRun>();
+            cacheTurns = 0;
+            cachePrefix = 0;
+            cacheKey = "";
+            cacheSig = "";
+            show = new List<TextRun>();
+            if (showStale) {
+                sel.ClearSelection();
+                showStale = false;
+            }
+            return;
+        }
+        // 纵向滚动条的宽度始终预留：换行宽度跟着滚动条的有无变，就会在「刚
+        // 好多一行」附近每帧重排一次。
+        int textW = bw - app.Scale(28) - StyledText.BarW(app);
+        if (textW < app.Scale(20)) { textW = app.Scale(20); }
+        // 尾轮签名：流式输出时变的不只是长度，成员、状态和进度都会改
+        // 名字行上的头像与状态芯片，只看长度会让那一行停在旧状态上。
+        string tailSig = "-";
+        if (data.Count > 0) {
+            ChatMessage tail = data[data.Count - 1];
+            tailSig = Convert.ToString(tail.text.Length + tail.reason.Length)
+            + "/" + tail.role + "/" + tail.agent + "/" + tail.kind
+            + "/" + Convert.ToString(tail.progress);
+        }
+        int toolSig = toolOpen.Count;
+        for (int i = 0; i < toolOpen.Count; i = i + 1) {
+            toolSig = toolSig * 131 + toolOpen[i] + 1;
+        }
+        // 布局输入：这里任何变化都让每一行失效，整份记录要重排。
+        // 主题代次也算布局输入：行缓存里烘焙的是上一主题解析出的
+        // 文字颜色（chatview::body 等），换肤后表面即时变暗而文字
+        // 停留在旧配色，正是「暗色皮肤下聊天内容看不见」的来源——
+        // 代次一变就整份重排，颜色跟着皮肤走。
+        string layoutSig = Convert.ToString(textW)
+        + ":" + Convert.ToString(StyledText.FontPx(app))
+        + ":" + Convert.ToString(thinkOpen.Get())
+        + ":" + Convert.ToString(toolSig)
+        + ":" + Convert.ToString(app.bgThemeGen);
+        string keyNow = layoutSig + ":" + Convert.ToString(data.Count)
+        + ":" + tailSig;
+        if (keyNow == cacheKey) { return; }
+        bool full = layoutSig != cacheSig
+        || data.Count < cacheTurns + 1
+        || cache.Count < cachePrefix;
+        int stable = data.Count - 1;
+        if (stable < 0) { stable = 0; }
+        if (full) {
+            cache = new List<TextRun>();
+            cacheTurns = 0;
+            cachePrefix = 0;
+            cacheSig = layoutSig;
+            // 重排会重映射每个行号，留着的选区会高亮错的文本；旧的一份还在
+            // 画着，所以等排完换上来的那一下再丢选区。
+            showStale = true;
+        } else {
+            while (cache.Count > cachePrefix) {
+                cache.RemoveAt(cache.Count - 1);
+            }
+        }
+        if (cacheTurns < stable) {
+            // 整份重排按拍切开做：一份长记录（工具贴过整个文件、几十轮
+            // 回答）改一次宽度就要重排每一行，整帧做完是秒级的，GUI
+            // 线程停一秒就是窗口标题上的「未响应」。每帧只排到预算用完，
+            // 剩下的下一帧接着排（缓存的水位线本来就是为增量重排准备的）。
+            int budget = ChatView.BuildBudgetMs();
+            int began = BackendWindow.GetTickMs();
+            while (cacheTurns < stable) {
+                int upto = cacheTurns + ChatView.BuildChunk();
+                if (upto > stable) { upto = stable; }
+                this.BuildRange(app, cacheTurns, upto, textW);
+                cacheTurns = upto;
+                cachePrefix = cache.Count;
+                if (BackendWindow.GetTickMs() - began >= budget) { break; }
+            }
+            if (cacheTurns < stable) {
+                // 还没排完：这一帧先把已排好的部分画出来，下一帧接着排。
+                // cacheKey 留空 = 缓存未完成，cacheSig 已跟上本次布局，于是
+                // 下一帧从水位线继续而不是从头重来。
+                cacheKey = "";
+                // 第一次填充（切换会话、刚打开）没有旧的一份可画，这时画半
+                // 成品是「越排越多」而不是「跳着滚」，比空白好。
+                if (show.Count == 0) { show = cache; }
+                app.Damage.NoteDamage(bx, by, bw, bh);
+                app.window.Wake();
+                return;
+            }
+        }
+        this.BuildRange(app, stable, data.Count, textW);
+        cacheKey = keyNow;
+        // 排完了才换上来：整份重排跨了多少帧，画的都还是上一份完整布局。
+        show = cache;
+        if (showStale) {
+            sel.ClearSelection();
+            showStale = false;
+        }
+    }
+
+    // ---- 排版 -------------------------------------------------------
+
+    // 折叠长代码块前保留的行数。
+    public static int CodeFoldLines() { return 14; }
+
+    // 整份重排时每帧的时间预算（毫秒）：排完这么久就把控制权交
+    // 回循环，下一帧接着排。一帧 16ms 的预算里留出绘制的份。
+    public static int BuildBudgetMs() { return 8; }
+
+    // 一个切片重排多少轮：太小会把时间花在重新取时间上，太大则一个
+    // 切片就可能超出预算。
+    public static int BuildChunk() { return 4; }
+
+    // 列表是否含有 `v`。
+    public static bool HasInt(List<int> xs, int v) {
+        for (int i = 0; i < xs.Count; i = i + 1) {
+            if (xs[i] == v) { return true; }
+        }
+        return false;
+    }
+
+    // 发言者编码，用于整块着色：0 我 / 1 助手 / 2 工具 / 3 错误。
+    public static int RoleCode(string role) {
+        if (role == "user") { return 0; }
+        if (role == "tool") { return 2; }
+        if (role == "error") { return 3; }
+        return 1;
+    }
+
+    // 把 `s` 贪心换行到 `maxW` 像素，结果追加进 `outLines`。
+    public static void WrapInto(string s, int maxW, int fontSize,
+    List<string> outLines) {
+        List<string> hard = Zan.Gui.TextWrap.SplitLines(s);
+        if (hard.Count == 0) { hard.Add(""); }
+        for (int li = 0; li < hard.Count; li = li + 1) {
+            string line = hard[li];
+            if (line == "") { outLines.Add(""); }
+            while (line != "") {
+                int n = line.Length;
+                // 先倍增探出一个放不下的上界，再只在这段里二分：每排一行
+                // 都先量整条剩余文本，是平方级的开销——一条几十 KB 的工具
+                // 输出于是要量掉几百次几十 KB 的文本，正是 GUI 线程一停
+                // 一两秒、窗口标题变「未响应」的那份活。排一行只需要量到
+                // 它自己那一段。
+                int lo = 0;
+                int probe = 64;
+                if (probe > n) { probe = n; }
+                while (probe < n
+                && Canvas.MeasureText(line.Substring(0, probe),
+                fontSize) <= maxW) {
+                    lo = probe;
+                    probe = probe * 2;
+                    if (probe > n) { probe = n; }
+                }
+                if (probe >= n
+                && Canvas.MeasureText(line, fontSize) <= maxW) {
+                    outLines.Add(line);
+                    line = "";
+                } else {
+                    // prefix(lo) 放得下，prefix(hi) 放不下：二分出最长前缀。
+                    int hi = probe;
+                    while (lo + 1 < hi) {
+                        int mid = (lo + hi) / 2;
+                        if (Canvas.MeasureText(line.Substring(0, mid), fontSize)
+                        <= maxW) { lo = mid; }
+                        else { hi = mid; }
+                    }
+                    // 绝不在多字节字符内部断行，且至少保留一个完整字符，
+                    // 保证循环推进。
+                    if (lo < 1) { lo = 1; }
+                    lo = Text.ClampCharStart(line, lo);
+                    if (lo <= 0) { lo = Text.NextCharEnd(line, 0); }
+                    outLines.Add(line.Substring(0, lo));
+                    line = line.Substring(lo, line.Length - lo);
+                }
+            }
+        }
+    }
+
+    // 把 `s` 换行后作为展示行追加进缓存（至少追加一行）。
+    public void WrapRows(string s, int maxW, int fontSize, int color, int kind) {
+        List<string> wrapped = new List<string>();
+        ChatView.WrapInto(s, maxW, fontSize, wrapped);
+        for (int i = 0; i < wrapped.Count; i = i + 1) {
+            cache.Add(TextRun.Create(wrapped[i], color, kind));
+        }
+    }
+
+    // 收束一个轮次：最后一行带上分隔标记。StyledText 把它画成块底部的
+    // 一条细线，比追加一整行空行省掉整整一行行高——记录里那些空行
+    // 就是这么来的。
+    public void MarkBlockEnd() {
+        if (cache.Count > 0) { cache[cache.Count - 1].last = true; }
+    }
+
+    // 这一行正文该不该丢掉：markdown 段落之间的空行只留一条，紧跟
+    // 名字行 / 折叠行的空行直接不要，间距统一交给行高与分隔线。
+    public bool SkipBlank(string s) {
+        if (s != "") { return false; }
+        if (cache.Count == 0) { return true; }
+        TextRun prev = cache[cache.Count - 1];
+        if (prev.kind == 3 || prev.kind == 4 || prev.kind == 5) { return true; }
+        return prev.text == "";
+    }
+
+    // 去掉 `floorIdx` 之后结尾处的空正文行（模型爱在答案末尾留空行）。
+    public void TrimTrailBlank(int floorIdx) {
+        while (cache.Count > floorIdx
+        && cache[cache.Count - 1].kind == 0
+        && cache[cache.Count - 1].text == "") {
+            cache.RemoveAt(cache.Count - 1);
+        }
+    }
+
+    // 给 `start` 之后新增的行标注所属发言者，以便整块着色。
+    public void OwnRows(int start, int owner) {
+        for (int i = start; i < cache.Count; i = i + 1) {
+            cache[i].owner = owner;
+        }
+    }
+
+    // 去掉轻量 markdown 标记（标题井号、`**` 粗体、单反引号），保留列表短横。
+    public static string MdStrip(string ln) {
+        if (ln == null) { return ""; }
+        string s = ln;
+        int slen = s.Length;
+        int h = 0;
+        for (; h < slen && (s[h] & 255) == 35; h = h + 1) { }
+        if (h > 0 && h < slen && (s[h] & 255) == 32) {
+            s = s.Substring(h + 1, slen - h - 1);
+            slen = s.Length;
+        }
+        StringBuilder sb = null;
+        int last = 0;
+        int i = 0;
+        while (i < slen) {
+            int c = s[i] & 255;
+            if (c == 42 && i + 1 < slen && (s[i + 1] & 255) == 42) {
+                if (sb == null) { sb = new StringBuilder(); }
+                if (i > last) { sb.Append(s.Substring(last, i - last)); }
+                i = i + 2;
+                last = i;
+            } else if (c == 96) {
+                if (sb == null) { sb = new StringBuilder(); }
+                if (i > last) { sb.Append(s.Substring(last, i - last)); }
+                i = i + 1;
+                last = i;
+            } else {
+                i = i + 1;
+            }
+        }
+        if (sb == null) { return s; }
+        if (last < slen) { sb.Append(s.Substring(last, slen - last)); }
+        return sb.ToString();
+    }
+
+    // 记录里是否有需要折叠的长代码块。
+    public static bool HasLongCode(List<string> src) {
+        int i = 0;
+        while (i < src.Count) {
+            string ln = src[i];
+            bool fence = ln != null && ln.StartsWith("```");
+            if (fence) {
+                int endAt = i + 1;
+                for (endAt = i + 1; endAt < src.Count; endAt = endAt + 1) {
+                    string el = src[endAt];
+                    if (el != null && el.StartsWith("```")) { break; }
+                }
+                if (endAt - i - 1 > ChatView.CodeFoldLines() + 2) { return true; }
+                i = endAt + 1;
+                continue;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    // 只排 [from, to) 这几轮并**追加**进缓存。这样切分让已定型轮次的
+    // 换行结果留下来，只重排正在流式输出的那一轮。
+    public void BuildRange(App app, int from, int to, int textW) {
+        if (data == null) { return; }
+        Theme t = app.theme;
+        StyleBox headStyle = Style.Part(app, "chatview", "head", "",
+        "", "", Style.SNormal());
+        StyleBox headPrimaryStyle = Style.Part(app, "chatview", "head", "",
+        "primary", "", Style.SNormal());
+        StyleBox headErrorStyle = Style.Part(app, "chatview", "head", "",
+        "error", "", Style.SNormal());
+        StyleBox headToolStyle = Style.Part(app, "chatview", "head", "",
+        "tool", "", Style.SNormal());
+        StyleBox bodyStyle = Style.Part(app, "chatview", "body", "",
+        "", "", Style.SNormal());
+        StyleBox bodyErrorStyle = Style.Part(app, "chatview", "body", "",
+        "error", "", Style.SNormal());
+        StyleBox bodyToolStyle = Style.Part(app, "chatview", "body", "",
+        "tool", "", Style.SNormal());
+        StyleBox mutedStyle = Style.Part(app, "chatview", "muted", "",
+        "", "", Style.SNormal());
+        StyleBox codeStyle = Style.Part(app, "chatview", "code", "",
+        "", "", Style.SNormal());
+        List<ChatToggleTarget> togTargets = new List<ChatToggleTarget>();
+        int i = from;
+        if (i < 0) { i = 0; }
+        int stop = to;
+        if (stop > data.Count) { stop = data.Count; }
+        while (i < stop) {
+            ChatMessage msg = data[i];
+            // 空气泡不画：一拍只发了工具调用（正文和思考都空）时，留下的就是
+            // 一个光有名字的空框，下面紧跟着的工具行才是内容。
+            if (msg.text == "" && msg.reason == ""
+            && i < data.Count - 1) {
+                i = i + 1;
+                continue;
+            }
+            string head = str.assistant;
+            int headCol = headStyle.FgOr(0);
+            int bodyCol = bodyStyle.FgOr(0);
+            string headCls = "success";
+            if (msg.role == "user") {
+                head = str.you;
+                headCol = headPrimaryStyle.FgOr(0);
+                headCls = "primary";
+            } else if (msg.role == "error") {
+                head = str.error;
+                headCol = headErrorStyle.FgOr(0);
+                bodyCol = bodyErrorStyle.FgOr(0);
+                headCls = "danger";
+            } else if (msg.role == "tool") {
+                head = str.tool;
+                headCol = headToolStyle.FgOr(0);
+                bodyCol = bodyToolStyle.FgOr(0);
+                headCls = "";
+            }
+            // 团队会话里说话的是某位成员，而不是「助手」；读者一眼想看的
+            // 就是谁在做、做到哪了，细节仍然折叠在下面。
+            string headStatus = "";
+            int headPct = 0 - 1;
+            bool named = false;
+            if (msg.agent != "" && speakerOf != null) {
+                ChatSpeaker who = speakerOf(msg.agent);
+                if (who != null) {
+                    named = true;
+                    head = who.name;
+                    headCol = who.tint;
+                    headCls = who.tagCls;
+                    if (msg.kind != "" && kindLabelOf != null) {
+                        headStatus = kindLabelOf(msg.kind);
+                    }
+                    if (msg.progress > 0) { headPct = msg.progress; }
+                }
+            }
+            // 工具调用/结果折叠成**一行**可点摘要（它的首行，例如
+            // "list_dir src/"），点开才显示完整结果：长输出不再埋掉答案，
+            // 又随时可查。
+            if (msg.role == "tool") {
+                int msgStart = cache.Count;
+                List<string> tl = Zan.Gui.TextWrap.SplitLines(msg.text);
+                string summary = "";
+                if (tl.Count > 0) { summary = tl[0]; }
+                bool open = ChatView.HasInt(toolOpen, i);
+                bool expandable = tl.Count > 1;
+                string prefix = "  ";
+                if (expandable) {
+                    if (open) { prefix = "▼ "; } else { prefix = "▶ "; }
+                }
+                List<string> tmp = new List<string>();
+                ChatView.WrapInto(prefix + head + ": " + summary, textW,
+                Style.FontFallback(app, "small"), tmp);
+                string sline = prefix + head;
+                if (tmp.Count > 0) {
+                    sline = tmp[0];
+                    if (tmp.Count > 1) { sline = sline + " …"; }
+                }
+                if (expandable) {
+                    togTargets.Add(new ChatToggleTarget(cache.Count, i));
+                    cache.Add(TextRun.Create(sline, headCol, 5));
+                } else {
+                    cache.Add(TextRun.Create(sline, headCol, 3));
+                }
+                if (open) {
+                    for (int k = 1; k < tl.Count; k = k + 1) {
+                        this.WrapRows(tl[k], textW, Style.FontFallback(app, "small"), bodyCol, 0);
+                    }
+                }
+                this.TrimTrailBlank(msgStart + 1);
+                this.OwnRows(msgStart, 2);
+                this.MarkBlockEnd();
+                i = i + 1;
+                continue;
+            }
+            int msgStart = cache.Count;
+            TextRun hln = TextRun.Create(head, headCol, 3);
+            hln.ava = StyledText.Initial(head);
+            hln.tagCls = headCls;
+            hln.status = headStatus;
+            hln.pct = headPct;
+            // 这一轮是何时说的：贴在头行右缘，不挤名字、节拍标签和百分比。
+            hln.time = ChatView.ClockText(msg.at);
+            cache.Add(hln);
+            // 思考过程是答案上方一段暗色的独立区块，默认折叠成一行可点
+            // 提示，绝不埋掉答案。
+            bool think = thinkOpen.Get() == 1;
+            if (msg.role == "assistant" && msg.reason != "") {
+                if (think) {
+                    cache.Add(TextRun.Create(str.thinkHide, mutedStyle.FgOr(0), 4));
+                } else {
+                    cache.Add(TextRun.Create(str.thinkShow, mutedStyle.FgOr(0), 4));
+                }
+                if (think) {
+                    List<string> rsrc = Zan.Gui.TextWrap.SplitLines(msg.reason);
+                    for (int rk = 0; rk < rsrc.Count; rk = rk + 1) {
+                        this.WrapRows(ChatView.MdStrip(rsrc[rk]), textW,
+                        Style.FontFallback(app, "small"), mutedStyle.FgOr(0), 0);
+                    }
+                }
+            }
+            // markdown-lite：围栏代码块有代码底纹与配色；标题 / 列表 /
+            // 行内 `code` / `**粗体**` 简化成可读的纯文本。
+            List<string> src = Zan.Gui.TextWrap.SplitLines(msg.text);
+            bool inCode = false;
+            // 超长代码块（模型打印的整份文件，或中断答案留下的半份）折叠
+            // 成前若干行加一行「展开剩余 N 行」，和工具结果一个待遇。
+            bool codeOpen = ChatView.HasInt(toolOpen, i);
+            if (codeOpen && ChatView.HasLongCode(src)) {
+                togTargets.Add(new ChatToggleTarget(cache.Count, i));
+                cache.Add(TextRun.Create("▼ " + str.codeCollapse,
+                mutedStyle.FgOr(0), 5));
+            }
+            int li = 0;
+            while (li < src.Count) {
+                string ln = src[li];
+                bool fence = ln != null && ln.StartsWith("```");
+                if (fence && !inCode && !codeOpen) {
+                    // 开围栏：先量整块，再决定要不要折叠。
+                    int endAt = li + 1;
+                    for (endAt = li + 1; endAt < src.Count; endAt = endAt + 1) {
+                        string el = src[endAt];
+                        if (el != null && el.StartsWith("```")) { break; }
+                    }
+                    int blockLen = endAt - li - 1;
+                    if (blockLen > ChatView.CodeFoldLines() + 2) {
+                        int keep = ChatView.CodeFoldLines();
+                        for (int ck = li + 1; ck < li + 1 + keep; ck = ck + 1) {
+                            this.WrapRows(src[ck], textW - app.Scale(8),
+                            Style.FontFallback(app, "small"), codeStyle.FgOr(0), 1);
+                        }
+                        togTargets.Add(new ChatToggleTarget(cache.Count, i));
+                        cache.Add(TextRun.Create("▶ " + str.codeMorePre
+                        + Convert.ToString(blockLen - keep)
+                        + str.codeMorePost, mutedStyle.FgOr(0), 5));
+                        li = endAt + 1;
+                        continue;
+                    }
+                }
+                if (fence) {
+                    inCode = !inCode;
+                } else if (inCode) {
+                    this.WrapRows(ln, textW - app.Scale(8), Style.FontFallback(app, "small"),
+                    codeStyle.FgOr(0), 1);
+                } else {
+                    string shown = ChatView.MdStrip(ln);
+                    int kind = 0;
+                    int col = bodyCol;
+                    if (ln.Length >= 2 && (ln[0] & 255) == 35) {
+                        kind = 2;
+                        col = bodyStyle.FgOr(0);
+                    }
+                    if (!this.SkipBlank(shown)) {
+                        this.WrapRows(shown, textW, Style.FontFallback(app, "small"), col, kind);
+                    }
+                }
+                li = li + 1;
+            }
+            int ownCode = ChatView.RoleCode(msg.role);
+            // 有说话人的 user 消息不是用户发言（多智能体会话里那是流程自己发的
+            // 指令）：染成「我」那种色块，读起来就是用户发了一屏自己没发过的话。
+            if (msg.role == "user" && named) { ownCode = 2; }
+            this.TrimTrailBlank(msgStart + 1);
+            this.OwnRows(msgStart, ownCode);
+            // 一条细分隔线收束一轮：六个成员轮流说话时，紧贴的色块会读成
+            // 一整片，而整行空行又把记录撑得半屏空白。
+            this.MarkBlockEnd();
+            i = i + 1;
+        }
+        // kind-5 折叠行控制的消息下标（其余为 -1）。
+        for (int tpi = 0; tpi < togTargets.Count; tpi = tpi + 1) {
+            ChatToggleTarget tt = togTargets[tpi];
+            int at = tt.position;
+            if (at >= 0 && at < cache.Count) { cache[at].meta = tt.msgIndex; }
+        }
+    }
+}

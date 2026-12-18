@@ -1,0 +1,152 @@
+using System;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+// Diagnose before optimization. Never execute the suspect operation in the compiler.
+public class StaticArithmeticPass {
+    private MirModule mod;
+    private MirFunc fn;
+    private bool[] literal;
+    private long[] values;
+    private int[] blocks;
+    private int[] positions;
+
+    public static void Run(MirModule mod, DiagEngine diag, bool strict) {
+        if (mod == null || diag == null) { return; }
+        for (int f = 0; f < mod.Funcs.Count; f = f + 1) {
+            MirFunc fn = mod.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+            StaticArithmeticPass facts = null;
+            bool[] reachable = null;
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                MirBlock block = fn.Blocks[b];
+                for (int i = 0; i < block.Insts.Count; i = i + 1) {
+                    MirInst inst = block.Insts[i];
+                    if (inst.Op != MirOp.Binary && inst.Op != MirOp.Unary && inst.Op != MirOp.Cast) { continue; }
+                    if (inst.TokenOp != TokenKind.Slash && inst.TokenOp != TokenKind.Percent &&
+                        (inst.Flags & MirInstFlags.Checked()) == 0) { continue; }
+                    if (!inst.Span.IsValid() || !mod.Types.IsInteger(inst.TypeId)) { continue; }
+                    if (facts == null) {
+                        reachable = MirCfgUtil.ComputeReachability(fn);
+                        facts = new StaticArithmeticPass();
+                        facts.Build(mod, fn, reachable);
+                    }
+                    if (!reachable[b]) { continue; }
+                    int handler = 0;
+                    string risk = facts.Fault(inst, out handler);
+                    if (risk == null) { continue; }
+                    if (strict && (inst.Flags & handler) == 0) {
+                        string type = handler == MirInstFlags.HandlesDivideByZero() ? "DivideByZeroException" : "OverflowException";
+                        diag.Error("E3111", risk, inst.Span, "no unconditional local handler for " + type);
+                    }
+                    else { diag.Warning("W2213", risk, inst.Span); }
+                }
+            }
+        }
+    }
+
+    private void Build(MirModule mod, MirFunc fn, bool[] reachable) {
+        this.mod = mod;
+        this.fn = fn;
+        int n = fn.Locals.Count;
+        this.literal = new bool[n];
+        this.values = new long[n];
+        this.blocks = new int[n];
+        this.positions = new int[n];
+        int[] defs = MirCfgUtil.CountDefs(fn);
+        for (int l = 0; l < n; l = l + 1) { this.blocks[l] = -1; }
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            if (!reachable[b]) { continue; }
+            MirBlock block = fn.Blocks[b];
+            for (int i = 0; i < block.Insts.Count; i = i + 1) {
+                MirInst inst = block.Insts[i];
+                // An address can be taken before or after the defining instruction.
+                if (inst.Op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < n) {
+                    defs[inst.SrcA] = -1;
+                    this.literal[inst.SrcA] = false;
+                    this.blocks[inst.SrcA] = -1;
+                }
+                int dst = inst.DstLocal;
+                if (dst < 0 || dst >= n || defs[dst] != 1) { continue; }
+                this.blocks[dst] = b;
+                this.positions[dst] = i;
+                if (inst.Op == MirOp.ConstInt) {
+                    this.literal[dst] = true;
+                    this.values[dst] = inst.IntVal;
+                }
+            }
+        }
+        // Propagate only value-preserving copies. Address-taken and multi-def
+        // locals have no entry, even if the mutation occurs later in the block.
+        for (int l = 0; l < n; l = l + 1) {
+            if (this.blocks[l] < 0) { continue; }
+            MirInst d = fn.Blocks[this.blocks[l]].Insts[this.positions[l]];
+            if (d.Op != MirOp.Copy && d.Op != MirOp.Move && d.Op != MirOp.Cast) { continue; }
+            long v = 0L;
+            if (this.TryValue(d.SrcA, out v) && MirCfgUtil.LocalIntValueFits(mod, fn, l, v)) {
+                this.literal[l] = true;
+                this.values[l] = v;
+            }
+        }
+    }
+
+    private bool TryValue(int local, out long value) {
+        return StaticBoundsPass.TryEvalConstInt(this.mod, this.fn, this.literal, this.values,
+            this.blocks, this.positions, local, 0, out value);
+    }
+
+    private string Fault(MirInst inst, out int handler) {
+        handler = MirInstFlags.HandlesOverflow();
+        long a = 0L;
+        long b = 0L;
+        TokenKind op = inst.TokenOp;
+        if (inst.Op == MirOp.Binary) {
+            if (!this.TryValue(inst.SrcB, out b)) { return null; }
+            if (b == 0L && (op == TokenKind.Slash || op == TokenKind.Percent)) {
+                handler = MirInstFlags.HandlesDivideByZero();
+                if (op == TokenKind.Slash) { return "integer division by zero. Validate the divisor before dividing"; }
+                return "integer remainder by zero. Validate the divisor before taking a remainder";
+            }
+        }
+        if ((inst.Flags & MirInstFlags.Checked()) == 0 || !this.TryValue(inst.SrcA, out a)) { return null; }
+        TypeKind kind = this.mod.Types.GetType(inst.TypeId).Kind;
+        int size = this.mod.Types.PointerSize;
+        if (inst.Op == MirOp.Cast) {
+            // Char has a separate scalar-value range. Only check numeric targets
+            // whose storage range is known, including target-sized integers.
+            if (kind == TypeKind.U64 || (kind == TypeKind.NUInt && size == 8)) {
+                if (a < 0L) { return "checked conversion of a negative integer to unsigned will overflow"; }
+            } else if (kind != TypeKind.Char && MirCfgUtil.IntValueFitsKind(kind, 0L, size) &&
+                       !MirCfgUtil.IntValueFitsKind(kind, a, size)) {
+                return "checked integer conversion will overflow. Validate the range before converting";
+            }
+            return null;
+        }
+        if (!MirCfgUtil.IntValueFitsKind(kind, a, size) || !MirCfgUtil.IntValueFitsKind(kind, b, size)) { return null; }
+        long lo = 0L;
+        long hi = 0L;
+        if (kind == TypeKind.NInt) { kind = size == 4 ? TypeKind.I32 : TypeKind.I64; }
+        if (kind == TypeKind.NUInt && size == 4) { kind = TypeKind.U32; }
+        switch (kind) {
+            case TypeKind.I8: lo = -128L; hi = 127L; break;
+            case TypeKind.I16: lo = -32768L; hi = 32767L; break;
+            case TypeKind.I32: lo = -2147483648L; hi = 2147483647L; break;
+            case TypeKind.I64: hi = 9223372036854775807L; lo = -hi - 1L; break;
+            case TypeKind.U8: hi = 255L; break;
+            case TypeKind.U16: hi = 65535L; break;
+            case TypeKind.U32: hi = 4294967295L; break;
+            default: return null;
+        }
+        bool overflow = false;
+        if (inst.Op == MirOp.Unary) { overflow = op == TokenKind.Minus && lo < 0L && a == lo; }
+        else if (op == TokenKind.Slash) { overflow = a == lo && b == -1L; }
+        else if (op == TokenKind.Plus) { overflow = b > 0L ? a > hi - b : a < lo - b; }
+        else if (op == TokenKind.Minus) { overflow = b > 0L ? a < lo + b : a > hi + b; }
+        else if (op == TokenKind.Star) { overflow = !MirCfgUtil.ProductFits(a, b, lo, hi); }
+        if (overflow) { return "checked integer operation will overflow. Check the operands or widen the type before computing"; }
+        return null;
+    }
+}

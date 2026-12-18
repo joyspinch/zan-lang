@@ -1,0 +1,522 @@
+using System;
+using Zan.Data;
+using Zan.Data.Orm;
+using Zan.Json;
+using Zan.Web;
+using Zan.Mvc.AdminUi;
+using Zan.Mvc.Model.Flow;
+using Zan.Mvc.Model;
+using Zan.Mvc.Modules.Flow;
+
+namespace Zan.Mvc.Admin.Flow;
+
+/* /admin/flow/flows 流程编排：流程定义 CRUD + 节点编排子表弹窗 + 流程实例子表弹窗。 */
+[Route("admin/flow/flows/[action]")]
+[Custom(Authorization = CustomAuthorization.Grant)]
+[Description("流程编排")]
+public class Flows : CollabAdminController {
+    static ListPage ScreenDef() {
+        return ListPage.Of()
+            .Text("流程名称", "kw", "name", "搜索流程名称")
+            .TbarAdd("新建流程", "/admin/flow/flows/form")
+            .TbarCustom("全部实例", "/admin/flow/flows/instances", "")
+            .Col("id", "ID", "num", "75")
+            .Col("name", "流程名称", "text", "200")
+            .Col("description", "说明", "text", "240")
+            .Col("nodeCount", "节点数", "num", "90")
+            .Tag("status", "状态", "1=启用|ok,0=停用|off", "90")
+            .OpsEdit("/admin/flow/flows/form")
+            .Ops("编排节点", "/admin/flow/flows/nodes", "", "defId={id}", "u")
+            .Ops("流程实例", "/admin/flow/flows/instances", "", "defId={id}", "")
+            .Ops("启停", "/admin/flow/flows/status", "确认切换该流程启停状态吗？", "id={id}&status={nextStatus}", "u")
+            .OpsDel("/admin/flow/flows/delete", "确认删除该流程及其全部节点吗？");
+    }
+
+    static ListPage NodesDef() {
+        return ListPage.Of()
+            .TbarAdd("新增节点", "/admin/flow/flows/nodes/form")
+            .Col("sort", "顺序", "num", "80")
+            .Col("name", "节点名称", "text", "180")
+            .Tag("kind", "处理方式", "human=人工|ok,ai=AI 自动|warn", "110")
+            .Col("deptName", "责任部门", "text", "140")
+            .Col("assignUser", "指定责任人", "text", "140")
+            .Col("aiPrompt", "AI 提示词", "text", "220")
+            .OpsEdit("/admin/flow/flows/nodes/form")
+            .OpsDel("/admin/flow/flows/nodes/delete", "确认删除该流程节点吗？");
+    }
+
+    static ListPage InstancesDef() {
+        return ListPage.Of()
+            .Text("实例标题", "kw", "title", "搜索实例标题")
+            .TbarAdd("发起流程", "/admin/flow/flows/instances/form")
+            .Col("id", "ID", "num", "75")
+            .Col("title", "实例标题", "text", "220")
+            .Col("def", "所属流程", "text", "160")
+            .Col("node", "当前节点", "text", "140")
+            .Tag("status", "状态", "1=进行中|warn,2=已完成|ok,3=已终止|off", "100")
+            .Col("createdAt", "发起日期", "text", "125")
+            .Ops("终止实例", "/admin/flow/flows/kill", "确认终止该进行中的流程实例吗？", "id={id}", "d");
+    }
+
+    [HttpGet]
+    [Route("/admin/flow/flows")]
+    [Custom(IsMenu = true, Icon = "mdi:file-tree", Perm = PermBit.View)]
+    [Description("流程编排")]
+    void Index() {
+        this.Conf();
+    }
+
+    [HttpPut]
+    [Custom(Perm = PermBit.View)]
+    [Description("流程编排表格配置")]
+    public void Conf() {
+        CrudOps.Conf(this, Flows.ScreenDef());
+    }
+
+    [HttpPost]
+    [Custom(Perm = PermBit.View)]
+    [Description("流程列表数据")]
+    public async void List() {
+        if (!this.DataReady()) { return; }
+        ListQuery q = this.PagedAny("id", 20);
+        string kw = q.Kw();
+        List<FlowDef> rows = await this.FlowDef
+            .WhereIf(kw.Length > 0, a => a.name.Contains(kw))
+            .OrderBy(a => a.id)
+            .Skip(q.Skip()).Take(q.Limit()).ToListAsync();
+        int total = await this.FlowDef
+            .WhereIf(kw.Length > 0, a => a.name.Contains(kw)).CountAsync();
+        List<FlowNode> allNodes = await this.FlowNode.ToListAsync();
+
+        JsonWriter w = new JsonWriter();
+        w.WriteStartArray();
+        for (int i = 0; i < rows.Count; i = i + 1) {
+            FlowDef r = rows[i];
+            int nc = 0;
+            for (int k = 0; k < allNodes.Count; k = k + 1) {
+                if (allNodes[k].defId == r.id) { nc = nc + 1; }
+            }
+            w.WriteStartObject();
+            w.WriteProperty("id", r.id);
+            w.WriteProperty("name", r.name);
+            w.WriteProperty("description", Fmt.Dash(r.description));
+            w.WriteProperty("nodeCount", nc);
+            w.WriteProperty("status", Convert.ToString(r.status));
+            w.WriteProperty("nextStatus", r.status == 1 ? 0 : 1);
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+        AdminUiProtocol.WriteListData(this, total, w.ToString());
+    }
+
+    [HttpPut]
+    [Custom(Perm = PermBit.Create | PermBit.Update)]
+    [Description("流程表单配置")]
+    public void FormConf() {
+        FormPage fp = FormPage.Of("/admin/flow/flows/save")
+            .Text("流程名称", "name").Req().Ph("请输入流程名称")
+            .Area("流程说明", "description").Span().Ph("描述该审批或协同流程的适用场景")
+            .Select("状态", "status", "1=启用,0=停用").Val("1");
+        CrudOps.FormConf(this, fp, "流程定义");
+    }
+
+    [HttpPost]
+    [Custom(Perm = PermBit.View)]
+    [Description("流程编辑回显")]
+    public async void Edit() {
+        int id = this.InAnyInt("id", 0);
+        FlowDef r = await this.FlowDef
+            .Where(a => a.id == id).FirstAsync();
+        if (r == null) { this.Fail(404, "0404", "流程不存在"); return; }
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("id", r.id);
+        w.WriteProperty("name", r.name);
+        w.WriteProperty("description", r.description);
+        w.WriteProperty("status", Convert.ToString(r.status));
+        w.WriteEndObject();
+        AdminUiProtocol.Ok(this, w.ToString());
+    }
+
+    /* 保存流程定义；如请求带 node_name_0..63 则兼容整表节点替换，否则保留已有节点。 */
+    [HttpPost]
+    [Custom(Perm = PermBit.Create | PermBit.Update)]
+    [Description("保存流程")]
+    async void Save() {
+        int id = this.InAnyInt("id", 0);
+        string name = this.NeedAny("name", "流程名称");
+        if (name.Length == 0) { this.Fail(400, "0004", "请填写流程名称"); return; }
+        long now = WebApp.NowSeconds();
+        FlowDef def;
+        if (id > 0) {
+            def = await this.FlowDef
+                .Where(a => a.id == id).FirstAsync();
+            if (def == null) { this.Fail(404, "0404", "流程不存在"); return; }
+            int _u = await this.FlowDef.Update()
+                .Set(a => a.name, name)
+                .Set(a => a.description, this.InAny("description"))
+                .Set(a => a.status, this.InAnyInt("status", def.status))
+                .Set(a => a.updatedAt, now)
+                .Where(a => a.id == id)
+                .ExecuteAffrowsAsync();
+        } else {
+            def = new FlowDef();
+            def.tenantId = Tenant.Cur();
+            def.name = name;
+            def.description = this.InAny("description");
+            def.status = this.InAnyInt("status", 1);
+            def.createdAt = now;
+            def.updatedAt = now;
+            id = await this.FlowDef.Insert(def).ExecuteIdentityAsync();
+        }
+
+        if (this.HasInAny("node_name_0")) {
+            int _d = await this.FlowNode.Delete()
+                .Where(a => a.defId == id).ExecuteAffrowsAsync();
+            for (int i = 0; i < 64; i = i + 1) {
+                string nodeName = this.InAny("node_name_" + Convert.ToString(i));
+                if (nodeName.Length == 0) { continue; }
+                FlowNode n = new FlowNode();
+                n.defId = id;
+                n.name = nodeName;
+                n.sort = this.InAnyInt("node_sort_" + Convert.ToString(i), i + 1);
+                n.deptId = this.InAnyInt("node_dept_" + Convert.ToString(i), 0);
+                n.assignUserId = this.InAnyInt("node_user_" + Convert.ToString(i), 0);
+                string kind = this.InAny("node_kind_" + Convert.ToString(i));
+                n.kind = kind == "ai" ? "ai" : "human";
+                n.aiPrompt = this.InAny("node_prompt_" + Convert.ToString(i));
+                n.createdAt = now;
+                await this.FlowNode.Insert(n).ExecuteIdentityAsync();
+            }
+        }
+        await this.Note("保存流程", name, true, "");
+        this.Saved("已保存");
+    }
+
+    /* ---- 节点编排子表（SubTableModal）---- */
+
+    [HttpGet]
+    [Custom(Perm = PermBit.View)]
+    [Description("流程节点")]
+    void Nodes() {
+        this.NodesConf();
+    }
+
+    [HttpPut]
+    [Route("/admin/flow/flows/nodes/conf")]
+    [Custom(Perm = PermBit.View)]
+    [Description("流程节点表格配置")]
+    public void NodesConf() {
+        CrudOps.Conf(this, Flows.NodesDef());
+    }
+
+    [HttpPost]
+    [Route("/admin/flow/flows/nodes/list")]
+    [Custom(Perm = PermBit.View)]
+    [Description("流程节点列表数据")]
+    public async void NodesList() {
+        if (!this.DataReady()) { return; }
+        int defId = this.InAnyInt("defId", 0);
+        List<FlowNode> nodes = await this.FlowNode
+            .Where(a => a.defId == defId).ToListAsync();
+        List<FlowNode> ordered = Zan.Mvc.Modules.Flow.Engine.SortNodes(nodes);
+        List<SysDepartment> depts = await this.SysDepartment.ToListAsync();
+        List<SysUser> users = await this.SysUser.ToListAsync();
+
+        JsonWriter w = new JsonWriter();
+        w.WriteStartArray();
+        for (int i = 0; i < ordered.Count; i = i + 1) {
+            FlowNode n = ordered[i];
+            w.WriteStartObject();
+            w.WriteProperty("id", n.id);
+            w.WriteProperty("defId", n.defId);
+            w.WriteProperty("sort", n.sort);
+            w.WriteProperty("name", n.name);
+            w.WriteProperty("kind", n.kind == "ai" ? "ai" : "human");
+            w.WriteProperty("deptId", Convert.ToString(n.deptId));
+            w.WriteProperty("deptName", Flows.DeptName(depts, n.deptId));
+            w.WriteProperty("assignUserId", Convert.ToString(n.assignUserId));
+            w.WriteProperty("assignUser", Flows.UserName(users, n.assignUserId));
+            w.WriteProperty("aiPrompt", Fmt.Dash(n.aiPrompt));
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+        AdminUiProtocol.WriteListData(this, ordered.Count, w.ToString());
+    }
+
+    [HttpPut]
+    [Route("/admin/flow/flows/nodes/formconf")]
+    [Custom(Perm = PermBit.Create | PermBit.Update)]
+    [Description("流程节点表单配置")]
+    public async void NodesFormConf() {
+        List<SysDepartment> depts = await this.SysDepartment.ToListAsync();
+        List<StrMap> dopts = new List<StrMap>();
+        StrMap d0 = new StrMap(); d0.Set("id", "0"); d0.Set("name", "不限部门"); dopts.Add(d0);
+        for (int i = 0; i < depts.Count; i = i + 1) {
+            StrMap m = new StrMap();
+            m.Set("id", Convert.ToString(depts[i].id));
+            m.Set("name", depts[i].name);
+            dopts.Add(m);
+        }
+        List<SysUser> users = await this.SysUser.Where(a => a.status == 1).ToListAsync();
+        List<StrMap> uopts = new List<StrMap>();
+        StrMap u0 = new StrMap(); u0.Set("id", "0"); u0.Set("name", "未指定责任人"); uopts.Add(u0);
+        for (int i = 0; i < users.Count; i = i + 1) {
+            StrMap m = new StrMap();
+            m.Set("id", Convert.ToString(users[i].id));
+            m.Set("name", Fmt.Text(users[i].nickname, users[i].username));
+            uopts.Add(m);
+        }
+        FormPage fp = FormPage.Of("/admin/flow/flows/nodes/save")
+            .Wide()
+            .Text("节点名称", "name").Req().Ph("例如：部门初审 / 财务复核")
+            .Num("顺序号", "sort").Val("1")
+            .Select("处理方式", "kind", "human=人工处理,ai=AI 自动处理").Val("human")
+            .SelectList("责任部门", "deptId", dopts).Val("0")
+            .SelectList("指定责任人", "assignUserId", uopts).Val("0")
+            .Area("AI 提示词", "aiPrompt").Span().Ph("仅 AI 自动节点填写");
+        CrudOps.FormConf(this, fp, "流程节点");
+    }
+
+    [HttpPost]
+    [Route("/admin/flow/flows/nodes/edit")]
+    [Custom(Perm = PermBit.View)]
+    [Description("流程节点编辑回显")]
+    public async void NodesEdit() {
+        int id = this.InAnyInt("id", 0);
+        FlowNode n = await this.FlowNode.Where(a => a.id == id).FirstAsync();
+        if (n == null) { this.Fail(404, "0404", "节点不存在"); return; }
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("id", n.id);
+        w.WriteProperty("defId", n.defId);
+        w.WriteProperty("name", n.name);
+        w.WriteProperty("sort", n.sort);
+        w.WriteProperty("kind", n.kind == "ai" ? "ai" : "human");
+        w.WriteProperty("deptId", Convert.ToString(n.deptId));
+        w.WriteProperty("assignUserId", Convert.ToString(n.assignUserId));
+        w.WriteProperty("aiPrompt", n.aiPrompt);
+        w.WriteEndObject();
+        AdminUiProtocol.Ok(this, w.ToString());
+    }
+
+    [HttpPost]
+    [Route("/admin/flow/flows/nodes/save")]
+    [Custom(Perm = PermBit.Create | PermBit.Update)]
+    [Description("保存流程节点")]
+    public async void NodesSave() {
+        int id = this.InAnyInt("id", 0);
+        int defId = this.InAnyInt("defId", 0);
+        string name = this.NeedAny("name", "节点名称");
+        int sort = this.InAnyInt("sort", 1);
+        int deptId = this.InAnyInt("deptId", 0);
+        int assignUserId = this.InAnyInt("assignUserId", 0);
+        string kind = this.InAny("kind") == "ai" ? "ai" : "human";
+        string aiPrompt = this.InAnyRaw("aiPrompt");
+
+        if (id > 0) {
+            int aff = await this.FlowNode.Update()
+                .Set(a => a.name, name)
+                .Set(a => a.sort, sort)
+                .Set(a => a.deptId, deptId)
+                .Set(a => a.assignUserId, assignUserId)
+                .Set(a => a.kind, kind)
+                .Set(a => a.aiPrompt, aiPrompt)
+                .Where(a => a.id == id)
+                .ExecuteAffrowsAsync();
+            if (aff <= 0) { this.Fail(404, "0404", "节点不存在"); return; }
+            await this.Note("编辑流程节点", "#" + Convert.ToString(id) + " " + name, true, "");
+            this.Saved("节点已保存");
+            return;
+        }
+        if (defId <= 0) { this.Fail(400, "0004", "缺少流程定义"); return; }
+        FlowNode node = new FlowNode();
+        node.defId = defId;
+        node.name = name;
+        node.sort = sort;
+        node.deptId = deptId;
+        node.assignUserId = assignUserId;
+        node.kind = kind;
+        node.aiPrompt = aiPrompt;
+        node.createdAt = WebApp.NowSeconds();
+        int newId = await this.FlowNode.Insert(node).ExecuteIdentityAsync();
+        await this.Note("新增流程节点", "#" + Convert.ToString(newId) + " " + name, newId > 0, "");
+        this.Saved("节点已创建");
+    }
+
+    [HttpPost]
+    [Route("/admin/flow/flows/nodes/delete")]
+    [Custom(Perm = PermBit.Delete)]
+    [Description("删除流程节点")]
+    public async void NodesDelete() {
+        int id = this.InAnyInt("id", 0);
+        int n = await this.FlowNode.Delete()
+            .Where(a => a.id == id).ExecuteAffrowsAsync();
+        if (n <= 0) { this.Fail(404, "0404", "节点不存在"); return; }
+        await this.Note("删除流程节点", "#" + Convert.ToString(id), true, "");
+        this.Saved("节点已删除");
+    }
+
+    /* 发起实例（兼容直接 POST 与实例子表新建弹窗）。 */
+    [HttpPost]
+    [Custom(Perm = PermBit.Create)]
+    [Description("发起流程")]
+    public async void Start() {
+        int defId = this.InAnyInt("defId", 0);
+        string title = this.NeedAny("title", "实例标题");
+        FlowDef def = await this.FlowDef
+            .Where(a => a.id == defId).FirstAsync();
+        if (def == null) { this.Fail(404, "0404", "流程不存在"); return; }
+        if (def.status != 1) { this.Fail(400, "0004", "流程已停用"); return; }
+        if (title.Length == 0) { this.Fail(400, "0004", "请填写实例标题"); return; }
+        SysUser me = await this.Admin();
+        int instId = await Zan.Mvc.Modules.Flow.Engine.Start(
+            this.Held(), def, title, this.InAny("bizRef"), me.id);
+        await this.Note("发起流程", title, instId > 0, "");
+        this.Saved("已发起，首个任务已派发");
+    }
+
+    [HttpPost]
+    [Custom(Perm = PermBit.Update)]
+    [Description("启停流程")]
+    async void Status() {
+        int id = this.InAnyInt("id", 0);
+        int status = this.InAnyInt("status", 1);
+        if (status != 0 && status != 1) { this.Fail(400, "0004", "状态不合法"); return; }
+        long now = WebApp.NowSeconds();
+        int n = await this.FlowDef.Update()
+            .Set(a => a.status, status)
+            .Set(a => a.updatedAt, now)
+            .Where(a => a.id == id)
+            .ExecuteAffrowsAsync();
+        this.Saved(n > 0 ? (status == 1 ? "已启用" : "已停用") : "流程不存在");
+    }
+
+    [HttpPost]
+    [Custom(Perm = PermBit.Delete)]
+    [Description("删除流程")]
+    async void Delete() {
+        int id = this.InAnyInt("id", 0);
+        FlowDef def = await this.FlowDef
+            .Where(a => a.id == id).FirstAsync();
+        if (def == null) { this.Fail(404, "0404", "流程不存在"); return; }
+        int used = await this.FlowInst
+            .Where(a => a.defId == def.id && a.status == 1).CountAsync();
+        if (used > 0) { this.Fail(400, "0004", "有进行中的实例，先终止再删除"); return; }
+        int _n1 = await this.FlowNode.Delete()
+            .Where(a => a.defId == def.id).ExecuteAffrowsAsync();
+        int _n2 = await this.FlowDef.Delete()
+            .Where(a => a.id == def.id).ExecuteAffrowsAsync();
+        await this.Note("删除流程", "defId=" + Convert.ToString(def.id), true, "");
+        this.Saved("已删除");
+    }
+
+    /* ---- 流程实例子表（SubTableModal）---- */
+
+    [HttpGet]
+    [Custom(IsMenu = false, Perm = PermBit.View)]
+    [Description("流程实例")]
+    void Instances() {
+        this.InstancesConf();
+    }
+
+    [HttpPut]
+    [Route("/admin/flow/flows/instances/conf")]
+    [Custom(Perm = PermBit.View)]
+    [Description("流程实例表格配置")]
+    public void InstancesConf() {
+        CrudOps.Conf(this, Flows.InstancesDef());
+    }
+
+    [HttpPost]
+    [Route("/admin/flow/flows/instances/list")]
+    [Custom(Perm = PermBit.View)]
+    [Description("流程实例列表数据")]
+    public async void InstancesList() {
+        if (!this.DataReady()) { return; }
+        ListQuery q = this.PagedAny("id", 20);
+        string kw = q.Kw();
+        int defId = this.InAnyInt("defId", 0);
+        List<FlowInst> rows = await this.FlowInst
+            .WhereIf(defId > 0, a => a.defId == defId)
+            .WhereIf(kw.Length > 0, a => a.title.Contains(kw))
+            .OrderByDescending(a => a.id)
+            .Skip(q.Skip()).Take(q.Limit()).ToListAsync();
+        int total = await this.FlowInst
+            .WhereIf(defId > 0, a => a.defId == defId)
+            .WhereIf(kw.Length > 0, a => a.title.Contains(kw)).CountAsync();
+
+        List<FlowDef> defs = await this.FlowDef.ToListAsync();
+        List<FlowNode> nodes = await this.FlowNode.ToListAsync();
+        JsonWriter w = new JsonWriter();
+        w.WriteStartArray();
+        for (int i = 0; i < rows.Count; i = i + 1) {
+            FlowInst r = rows[i];
+            w.WriteStartObject();
+            w.WriteProperty("id", r.id);
+            w.WriteProperty("title", r.title);
+            w.WriteProperty("def", Zan.Mvc.Modules.Flow.Engine.DefName(defs, r.defId));
+            w.WriteProperty("node", Zan.Mvc.Modules.Flow.Engine.NodeName(nodes, r.currentNodeId));
+            w.WriteProperty("status", Convert.ToString(r.status));
+            w.WriteProperty("createdAt", Fmt.Day(r.createdAt));
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+        AdminUiProtocol.WriteListData(this, total, w.ToString());
+    }
+
+    [HttpPut]
+    [Route("/admin/flow/flows/instances/formconf")]
+    [Custom(Perm = PermBit.Create)]
+    [Description("发起流程表单配置")]
+    public async void InstancesFormConf() {
+        int presetDefId = this.InAnyInt("defId", 0);
+        List<FlowDef> defs = await this.FlowDef
+            .Where(a => a.status == 1).OrderBy(a => a.id).ToListAsync();
+        List<StrMap> dopts = new List<StrMap>();
+        for (int i = 0; i < defs.Count; i = i + 1) {
+            StrMap m = new StrMap();
+            m.Set("id", Convert.ToString(defs[i].id));
+            m.Set("name", defs[i].name);
+            dopts.Add(m);
+        }
+        FormPage fp = FormPage.Of("/admin/flow/flows/start")
+            .SelectList("流程定义", "defId", dopts).Req()
+            .Text("实例标题", "title").Req().Ph("例如：新品上架审批 - SKU001")
+            .Text("关联业务单号", "bizRef").Ph("可选，如订单/客户 ID");
+        if (presetDefId > 0) {
+            fp.Field("defId").Val(Convert.ToString(presetDefId));
+        }
+        CrudOps.FormConf(this, fp, "发起流程");
+    }
+
+    [HttpPost]
+    [Custom(Perm = PermBit.Delete)]
+    [Description("终止实例")]
+    async void Kill() {
+        int id = this.InAnyInt("id", 0);
+        long now = WebApp.NowSeconds();
+        int n = await this.FlowInst.Update()
+            .Set(a => a.status, 3)
+            .Set(a => a.currentNodeId, 0)
+            .Set(a => a.updatedAt, now)
+            .Where(a => a.id == id && a.status == 1).ExecuteAffrowsAsync();
+        this.Saved(n > 0 ? "已终止" : "实例不在进行中");
+    }
+
+    static string DeptName(List<SysDepartment> depts, int id) {
+        if (id <= 0) { return "不限"; }
+        for (int i = 0; i < depts.Count; i = i + 1) {
+            if (depts[i].id == id) { return depts[i].name; }
+        }
+        return "—";
+    }
+
+    static string UserName(List<SysUser> users, int id) {
+        if (id <= 0) { return "未指定"; }
+        for (int i = 0; i < users.Count; i = i + 1) {
+            if (users[i].id == id) { return Fmt.Text(users[i].nickname, users[i].username); }
+        }
+        return "—";
+    }
+}

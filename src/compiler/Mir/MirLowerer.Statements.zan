@@ -1,0 +1,1739 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+public partial class MirLowerer {
+    // ---- Statement Lowering ----
+
+    private void LowerBlockContents(int blockNodeId) {
+        AstNode blk = this.Arena.GetNode(blockNodeId);
+        bool savedChecked = this.curChecked;
+        if ((blk.Flags & AstFlags.Checked()) != 0) {
+            this.curChecked = true;
+        } else if ((blk.Flags & AstFlags.Unchecked()) != 0) {
+            this.curChecked = false;
+        }
+        this.LowerBlockTail(blockNodeId, 0);
+        this.curChecked = savedChecked;
+    }
+
+    private void LowerBlockTail(int blockNodeId, int start) {
+        AstNode blk = this.Arena.GetNode(blockNodeId);
+        for (int i = start; i < blk.ListLen; i = i + 1) {
+            int stmtId = this.Arena.GetChild(blockNodeId, i);
+            if (this.IsCurTerminated() && !this.StmtHasLabel(stmtId)) { continue; }
+            this.LowerStmt(stmtId);
+            AstNode stmt = this.Arena.GetNode(stmtId);
+            if (stmt.Kind == AstKind.UsingStmt && stmt.B < 0 && i + 1 < blk.ListLen) {
+                // A declaration protects the rest of this block, including later initializers.
+                this.LowerUsingRegion(blockNodeId, i + 1, stmt.Span);
+                return;
+            }
+        }
+    }
+
+    private void LowerStmt(int nodeId) {
+        if (nodeId < 0) { return; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (this.IsCurTerminated() && !this.StmtHasLabel(nodeId)) { return; }
+
+        switch (n.Kind) {
+            case AstKind.Block:
+                this.PushScope();
+                this.LowerBlockContents(nodeId);
+                this.PopScopeWithCleanup(n.Span);
+                break;
+            case AstKind.VarDecl:
+                this.LowerVarDecl(nodeId);
+                break;
+            case AstKind.ExprStmt:
+                this.LowerExpr(n.A);
+                this.FlushStmtTemps(n.Span);
+                break;
+            case AstKind.IfStmt:
+                this.LowerIfStmt(nodeId);
+                break;
+            case AstKind.WhileStmt:
+                this.LowerWhileStmt(nodeId);
+                break;
+            case AstKind.DoWhileStmt:
+                this.LowerDoWhileStmt(nodeId);
+                break;
+            case AstKind.ForStmt:
+                this.LowerForStmt(nodeId);
+                break;
+            case AstKind.ForeachStmt:
+                this.LowerForeachStmt(nodeId);
+                break;
+            case AstKind.SwitchStmt:
+                this.LowerSwitchStmt(nodeId);
+                break;
+            case AstKind.ReturnStmt:
+                this.LowerReturnStmt(nodeId);
+                break;
+            case AstKind.BreakStmt:
+                this.LowerBreakStmt(n.Span);
+                break;
+            case AstKind.ContinueStmt:
+                this.LowerContinueStmt(n.Span);
+                break;
+            case AstKind.LabelStmt:
+                this.LowerLabelStmt(nodeId);
+                break;
+            case AstKind.GotoStmt:
+                this.LowerGotoStmt(nodeId);
+                break;
+            case AstKind.ThrowStmt:
+                this.LowerThrowStmt(nodeId);
+                break;
+            case AstKind.TryStmt:
+                this.LowerTryStmt(nodeId);
+                break;
+            case AstKind.DeferStmt:
+                if (this.scopes.Count > 0 && n.A >= 0) {
+                    this.scopes[this.scopes.Count - 1].DeferStmts.Add(n.A);
+                }
+                break;
+            case AstKind.UsingStmt:
+                this.LowerUsingStmt(nodeId);
+                break;
+            case AstKind.LockStmt:
+                this.LowerLockStmt(nodeId);
+                break;
+            case AstKind.FixedStmt:
+                this.PushScope();
+                if (n.A >= 0) { this.LowerStmt(n.A); }
+                if (n.B >= 0) { this.LowerStmt(n.B); }
+                this.PopScopeWithCleanup(n.Span);
+                break;
+            case AstKind.UnsafeStmt:
+                this.LowerStmt(n.A);
+                break;
+            default:
+                break;
+        }
+    }
+
+    // A numeric token does not keep a frame alive. Spawn(Task) already
+    // returns a long, so keep its argument just as for a Task -> long cast.
+    // Only a direct initializer owns this reference, never a detached statement.
+    private void KeepHandleOwner(int initVal, SourceSpan span) {
+        int task = initVal;
+        if (this.Sema.Types.GetType(this.Sema.Types.UnwrapRef(this.curFunc.Locals[task].TypeId)).Kind != TypeKind.Task) {
+            List<MirInst> insts = this.CurBlock().Insts;
+            if (insts.Count == 0) { return; }
+            MirInst call = insts[insts.Count - 1];
+            if (call.Op != MirOp.Call || call.DstLocal != initVal || call.ArgLen != 1 ||
+                (call.Flags & MirInstFlags.DirectFuncId()) != 0 ||
+                IntrinsicCatalog.ResolveSymbol(this.Sema.Symbols, this.Interner, call.SymId) != IntrinsicKind.TaskSpawn) { return; }
+            task = this.curFunc.ArgPool[call.ArgStart];
+        }
+        int keepTy = this.curFunc.Locals[task].TypeId;
+        int keepLocal = this.AllocTemp(keepTy, span);
+        this.Emit(MirInst.MakeCopy(keepLocal, keepTy, task, span));
+        this.Emit(MirInst.MakeArcOp(MirOp.Retain, keepLocal, keepTy, span));
+        this.RegisterArcLocal(keepLocal);
+    }
+
+    private int LowerVarDecl(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int symId = this.Sema.GetNodeSymbol(nodeId);
+        int varType = this.GetNodeTypeSubst(nodeId);
+        if (varType <= 0 && symId > 0) {
+            varType = this.SubstType(this.Sema.Symbols.GetSymbol(symId).TypeId);
+        }
+        if (varType <= 0) { varType = this.Sema.Types.TypeI32; }
+
+        bool isRef = (n.Flags & AstFlags.Ref()) != 0 || this.Sema.Types.GetType(varType).Kind == TypeKind.Ref;
+        bool isWeak = (n.Flags & AstFlags.Weak()) != 0;
+        bool isMut = (n.Flags & (AstFlags.Const() | AstFlags.Readonly())) == 0;
+        if (symId > 0 && !isRef && !isWeak && this.curMutableCaptureSyms != null && this.curMutableCaptureSyms.Contains(symId)) {
+            return this.LowerCellVarDecl(nodeId, symId, varType, n.NameId, n.B, n.Span);
+        }
+        bool needsArc = !isRef && !isWeak && this.NeedsArcType(varType);
+
+        int localId = this.curFunc.AddLocal(n.NameId, varType, false, false, isRef, isMut, needsArc, n.Span);
+        if (isWeak) { this.curFunc.MarkLocalWeak(localId); }
+        if (needsArc && this.IsDropStructType(varType)) { this.EnsureDropFlag(localId, n.Span); }
+        if (symId > 0) {
+            this.symToLocal[symId] = localId;
+        }
+
+        if (n.B >= 0) {
+            int initVal = -1;
+            int saElem = 0;
+            bool saRo = false;
+            int bindElem = 0;
+            if (this.Arena.GetNode(n.B).Kind == AstKind.StackAllocExpr &&
+                this.IsSpanLikeType(varType, out saElem, out saRo)) {
+                initVal = this.LowerStackAllocAsSpan(n.B, varType, saElem, saRo, n.Span);
+            } else if (this.ShouldSynthesizeBinding(varType, n.B, out bindElem)) {
+                initVal = this.LowerBindingValue(varType, bindElem, n.B, n.Span);
+            } else if (this.IsZeroLiteralForCanon(n.B, varType)) {
+                initVal = this.EmitDefaultValue(varType, n.Span);
+            } else if (isRef && this.Arena.GetNode(n.B).Kind == AstKind.Call) {
+                int initCallTy = this.GetNodeTypeSubst(n.B);
+                initVal = (initCallTy > 0 && this.Sema.Types.GetType(initCallTy).Kind == TypeKind.Ref)
+                    ? this.LowerCallRaw(n.B, initCallTy)
+                    : this.LowerExpr(n.B);
+            } else {
+                initVal = this.LowerExpr(n.B);
+            }
+            if (initVal >= 0) {
+                initVal = this.BoxIfNeeded(initVal, varType, n.Span);
+                if (isWeak) {
+                    this.Emit(MirInst.MakeWeakCreate(localId, varType, initVal, n.Span));
+                } else {
+                    if (!needsArc && this.Sema.Types.IsInteger(varType) && initVal < this.curFunc.Locals.Count) {
+                        this.KeepHandleOwner(initVal, n.Span);
+                    }
+                    this.Emit(MirInst.MakeCopy(localId, varType, initVal, n.Span));
+                    if (needsArc) {
+                        this.Emit(MirInst.MakeArcOp(MirOp.Retain, localId, varType, n.Span));
+                    }
+                }
+            }
+            this.FlushStmtTemps(n.Span);
+        } else {
+            this.EmitImplicitDefaultInitInto(localId, varType, n.Span);
+            // A declared-but-unassigned `~Copyable` variable owns nothing until assigned.
+            int unsetFlag = this.curFunc.Locals[localId].DropFlag;
+            if (unsetFlag >= 0) {
+                this.Emit(MirInst.MakeConstBool(unsetFlag, this.Sema.Types.TypeBool, false, n.Span));
+            }
+        }
+
+        if (isWeak) {
+            this.RegisterWeakLocal(localId);
+        } else if (this.curFunc.Locals[localId].NeedsArc) {
+            this.RegisterArcLocal(localId);
+        }
+        return localId;
+    }
+
+    // True when a statement condition declares `is T name` bindings (lambda bodies excluded).
+    // Those bindings live for the statement only: the statement opens a condition scope.
+    private bool CondHasPatternBinding(int nodeId) {
+        if (nodeId < 0) { return false; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Kind == AstKind.LambdaExpr || n.Kind == AstKind.MethodDecl) { return false; }
+        if (n.Kind == AstKind.IsExpr && n.NameId > 0) { return true; }
+        if (this.CondHasPatternBinding(n.A) || this.CondHasPatternBinding(n.B) ||
+            this.CondHasPatternBinding(n.C) || this.CondHasPatternBinding(n.D)) {
+            return true;
+        }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            if (this.CondHasPatternBinding(this.Arena.GetChild(nodeId, i))) { return true; }
+        }
+        return false;
+    }
+
+    private void PushCondScope() {
+        this.PushScope();
+        this.scopes[this.scopes.Count - 1].NullAfterRelease = true;
+    }
+
+    // Emits the release of the innermost (condition) scope on the current path without popping it.
+    private void EmitTopScopeCleanup(SourceSpan span) {
+        int d = this.scopes.Count - 1;
+        if (d < 0) { return; }
+        int lockHandle = d < this.scopeLockHandles.Count ? this.scopeLockHandles[d] : -1;
+        this.EmitScopeCleanup(this.scopes[d], lockHandle, -1, span);
+    }
+
+    private void LowerIfStmt(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        bool condScope = this.CondHasPatternBinding(n.A);
+        if (condScope) { this.PushCondScope(); }
+        int condLocal = this.LowerExpr(n.A);
+        this.FlushStmtTemps(n.Span);
+
+        int thenBB = this.curFunc.AddBlock();
+        int mergeBB = this.curFunc.AddBlock();
+        int elseBB = n.C >= 0 ? this.curFunc.AddBlock() : mergeBB;
+
+        this.Terminate(MirTerm.MakeBranch(condLocal, thenBB, elseBB, n.Span));
+
+        // Then branch
+        this.SwitchToBlock(thenBB);
+        this.PushScope();
+        this.LowerStmt(n.B);
+        this.PopScopeWithCleanup(n.Span);
+        if (!this.IsCurTerminated()) {
+            this.Terminate(MirTerm.MakeGoto(mergeBB, n.Span));
+        }
+
+        // Else branch
+        if (n.C >= 0) {
+            this.SwitchToBlock(elseBB);
+            this.PushScope();
+            this.LowerStmt(n.C);
+            this.PopScopeWithCleanup(n.Span);
+            if (!this.IsCurTerminated()) {
+                this.Terminate(MirTerm.MakeGoto(mergeBB, n.Span));
+            }
+        }
+
+        this.SwitchToBlock(mergeBB);
+        if (condScope) { this.PopScopeWithCleanup(n.Span); }
+    }
+
+    private void LowerWhileStmt(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int condBB = this.curFunc.AddBlock();
+        int bodyBB = this.curFunc.AddBlock();
+        int exitBB = this.curFunc.AddBlock();
+
+        this.Terminate(MirTerm.MakeGoto(condBB, n.Span));
+
+        this.SwitchToBlock(condBB);
+        int loopScopeDepth = this.scopes.Count;
+        bool condScope = this.CondHasPatternBinding(n.A);
+        if (condScope) { this.PushCondScope(); }
+        int condLocal = this.LowerExpr(n.A);
+        this.FlushStmtTemps(n.Span);
+        int falseBB = condScope ? this.curFunc.AddBlock() : exitBB;
+        this.Terminate(MirTerm.MakeBranch(condLocal, bodyBB, falseBB, n.Span));
+
+        this.SwitchToBlock(bodyBB);
+        this.jumpStack.Add(new JumpTarget(exitBB, condBB, loopScopeDepth, true));
+        this.PushScope();
+        this.LowerStmt(n.B);
+        this.PopScopeWithCleanup(n.Span);
+        this.jumpStack.RemoveAt(this.jumpStack.Count - 1);
+
+        if (!this.IsCurTerminated()) {
+            if (condScope) { this.EmitTopScopeCleanup(n.Span); }
+            this.Terminate(MirTerm.MakeGoto(condBB, n.Span));
+        }
+        if (condScope) {
+            this.SwitchToBlock(falseBB);
+            this.EmitTopScopeCleanup(n.Span);
+            this.Terminate(MirTerm.MakeGoto(exitBB, n.Span));
+            this.PopScopeOnly();
+        }
+
+        this.SwitchToBlock(exitBB);
+    }
+
+    private void LowerDoWhileStmt(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int bodyBB = this.curFunc.AddBlock();
+        int condBB = this.curFunc.AddBlock();
+        int exitBB = this.curFunc.AddBlock();
+
+        this.Terminate(MirTerm.MakeGoto(bodyBB, n.Span));
+
+        this.SwitchToBlock(bodyBB);
+        int loopScopeDepth = this.scopes.Count;
+        this.jumpStack.Add(new JumpTarget(exitBB, condBB, loopScopeDepth, true));
+        this.PushScope();
+        this.LowerStmt(n.A);
+        this.PopScopeWithCleanup(n.Span);
+        this.jumpStack.RemoveAt(this.jumpStack.Count - 1);
+
+        if (!this.IsCurTerminated()) {
+            this.Terminate(MirTerm.MakeGoto(condBB, n.Span));
+        }
+
+        this.SwitchToBlock(condBB);
+        int condLocal = this.LowerExpr(n.B);
+        this.FlushStmtTemps(n.Span);
+        this.Terminate(MirTerm.MakeBranch(condLocal, bodyBB, exitBB, n.Span));
+
+        this.SwitchToBlock(exitBB);
+    }
+
+    private void LowerForStmt(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        this.PushScope();
+
+        if (n.A >= 0) {
+            AstNode initN = this.Arena.GetNode(n.A);
+            if (initN.Kind == AstKind.VarDecl) {
+                this.LowerVarDecl(n.A);
+            } else if (initN.Kind == AstKind.NodeList) {
+                for (int i = 0; i < initN.ListLen; i = i + 1) {
+                    int childId = this.Arena.GetChild(n.A, i);
+                    if (this.Arena.GetNode(childId).Kind == AstKind.VarDecl) {
+                        this.LowerVarDecl(childId);
+                    } else {
+                        this.LowerExpr(childId);
+                        this.FlushStmtTemps(n.Span);
+                    }
+                }
+            } else {
+                this.LowerExpr(n.A);
+                this.FlushStmtTemps(n.Span);
+            }
+        }
+
+        int condBB = this.curFunc.AddBlock();
+        int bodyBB = this.curFunc.AddBlock();
+        int stepBB = this.curFunc.AddBlock();
+        int exitBB = this.curFunc.AddBlock();
+
+        this.Terminate(MirTerm.MakeGoto(condBB, n.Span));
+
+        // Condition block
+        this.SwitchToBlock(condBB);
+        int loopScopeDepth = this.scopes.Count;
+        bool condScope = n.B >= 0 && this.CondHasPatternBinding(n.B);
+        if (condScope) { this.PushCondScope(); }
+        int falseBB = exitBB;
+        if (n.B >= 0) {
+            int condLocal = this.LowerExpr(n.B);
+            this.FlushStmtTemps(n.Span);
+            if (condScope) { falseBB = this.curFunc.AddBlock(); }
+            this.Terminate(MirTerm.MakeBranch(condLocal, bodyBB, falseBB, n.Span));
+        } else {
+            this.Terminate(MirTerm.MakeGoto(bodyBB, n.Span));
+        }
+
+        // Body block
+        this.SwitchToBlock(bodyBB);
+        this.jumpStack.Add(new JumpTarget(exitBB, stepBB, loopScopeDepth, true));
+        this.PushScope();
+        this.LowerStmt(n.D);
+        this.PopScopeWithCleanup(n.Span);
+        this.jumpStack.RemoveAt(this.jumpStack.Count - 1);
+
+        if (!this.IsCurTerminated()) {
+            if (condScope) { this.EmitTopScopeCleanup(n.Span); }
+            this.Terminate(MirTerm.MakeGoto(stepBB, n.Span));
+        }
+        if (condScope) {
+            this.SwitchToBlock(falseBB);
+            this.EmitTopScopeCleanup(n.Span);
+            this.Terminate(MirTerm.MakeGoto(exitBB, n.Span));
+            this.PopScopeOnly();
+        }
+
+        // Increment step block
+        this.SwitchToBlock(stepBB);
+        if (n.C >= 0) {
+            AstNode inc = this.Arena.GetNode(n.C);
+            if (inc.Kind == AstKind.NodeList) {
+                for (int i = 0; i < inc.ListLen; i = i + 1) {
+                    this.LowerExpr(this.Arena.GetChild(n.C, i));
+                    this.FlushStmtTemps(n.Span);
+                }
+            } else {
+                this.LowerExpr(n.C);
+                this.FlushStmtTemps(n.Span);
+            }
+        }
+        this.Terminate(MirTerm.MakeGoto(condBB, n.Span));
+
+        this.SwitchToBlock(exitBB);
+        this.PopScopeWithCleanup(n.Span);
+    }
+
+    private void LowerForeachStmt(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        this.PushScope();
+
+        int iterExprLocal = this.LowerExpr(n.B);
+        int iterType = this.GetNodeTypeSubst(n.B);
+        if (iterType <= 0 && iterExprLocal >= 0) {
+            iterType = this.curFunc.Locals[iterExprLocal].TypeId;
+        }
+        // `foreach (x in list)` over a nullable reference `List<T>?` iterates the List itself.
+        SemaType iterTi = this.Sema.Types.GetType(iterType);
+        if (iterTi.Kind == TypeKind.Nullable && iterTi.ElemTypeId > 0 && !this.Sema.Types.IsValueType(iterTi.ElemTypeId)) {
+            iterType = iterTi.ElemTypeId;
+        }
+        int iterLocal = this.AllocTemp(iterType, n.Span);
+        this.Emit(MirInst.MakeCopy(iterLocal, iterType, iterExprLocal, n.Span));
+        if (this.NeedsArcType(iterType)) {
+            this.Emit(MirInst.MakeArcOp(MirOp.Retain, iterLocal, iterType, n.Span));
+            this.RegisterArcLocal(iterLocal);
+        }
+        this.FlushStmtTemps(n.Span);
+
+        if (this.TryLowerForeachPreludeList(nodeId, iterLocal, iterType)) {
+            return;
+        }
+        if (this.TryLowerForeachEnumerator(nodeId, iterLocal, iterType)) {
+            return;
+        }
+        if (this.TryLowerForeachIndexable(nodeId, iterLocal, iterType)) {
+            return;
+        }
+
+        // Compute collection length (array or string ABI length field).
+        int lenLocal = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
+        int lenFlags = this.Sema.Types.GetType(iterType).Kind == TypeKind.String
+            ? MirInstFlags.StringLength()
+            : MirInstFlags.ArrayLength();
+        this.Emit(MirInst.MakeGetField(lenLocal, this.Sema.Types.TypeI32, iterLocal, 0, -1, lenFlags, n.Span));
+
+        // Loop index counter = 0
+        int idxLocal = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
+        this.Emit(MirInst.MakeConstInt(idxLocal, this.Sema.Types.TypeI32, 0L, n.Span));
+
+        int condBB = this.curFunc.AddBlock();
+        int bodyBB = this.curFunc.AddBlock();
+        int stepBB = this.curFunc.AddBlock();
+        int exitBB = this.curFunc.AddBlock();
+
+        this.Terminate(MirTerm.MakeGoto(condBB, n.Span));
+
+        // Condition: idx < len
+        this.SwitchToBlock(condBB);
+        int cmpLocal = this.AllocTemp(this.Sema.Types.TypeBool, n.Span);
+        this.Emit(MirInst.MakeCmp(cmpLocal, this.Sema.Types.TypeBool, TokenKind.Less, idxLocal, lenLocal, MirInstFlags.None(), n.Span));
+        this.Terminate(MirTerm.MakeBranch(cmpLocal, bodyBB, exitBB, n.Span));
+
+        // Body: elem = iter[idx]; <bodyStmt>
+        this.SwitchToBlock(bodyBB);
+        int loopScopeDepth = this.scopes.Count;
+        this.jumpStack.Add(new JumpTarget(exitBB, stepBB, loopScopeDepth, true));
+        this.PushScope();
+
+        int varSymId = this.Sema.GetNodeSymbol(nodeId);
+        int varType = this.Sema.GetNodeType(nodeId);
+        if (varType <= 0) { varType = this.Sema.Types.TypeI32; }
+        bool varArc = this.NeedsArcType(varType);
+        int elemLocal = this.curFunc.AddLocal(n.NameId, varType, false, false, false, false, varArc, n.Span);
+        if (varSymId > 0) {
+            this.symToLocal[varSymId] = elemLocal;
+        }
+        SemaType iterTi = this.Sema.Types.GetType(this.Sema.Types.UnwrapRef(iterType));
+        int srcElemType = (iterTi.Kind == TypeKind.Array && iterTi.ElemTypeId > 0) ? iterTi.ElemTypeId : varType;
+        if (srcElemType != varType) {
+            int rawElem = this.AllocTemp(srcElemType, n.Span);
+            this.Emit(MirInst.MakeGetElem(rawElem, srcElemType, iterLocal, idxLocal, n.Span));
+            this.Emit(MirInst.MakeCast(elemLocal, varType, rawElem, n.Span));
+        } else {
+            this.Emit(MirInst.MakeGetElem(elemLocal, varType, iterLocal, idxLocal, n.Span));
+        }
+        if (varArc) {
+            this.Emit(MirInst.MakeArcOp(MirOp.Retain, elemLocal, varType, n.Span));
+            this.RegisterArcLocal(elemLocal);
+        }
+
+        this.LowerStmt(n.C);
+        this.PopScopeWithCleanup(n.Span);
+        this.jumpStack.RemoveAt(this.jumpStack.Count - 1);
+
+        if (!this.IsCurTerminated()) {
+            this.Terminate(MirTerm.MakeGoto(stepBB, n.Span));
+        }
+
+        // Step: idx = idx + 1
+        this.SwitchToBlock(stepBB);
+        int oneLocal = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
+        this.Emit(MirInst.MakeConstInt(oneLocal, this.Sema.Types.TypeI32, 1L, n.Span));
+        int nextIdx = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
+        this.Emit(MirInst.MakeBinary(nextIdx, this.Sema.Types.TypeI32, TokenKind.Plus, idxLocal, oneLocal, MirInstFlags.None(), n.Span));
+        this.Emit(MirInst.MakeCopy(idxLocal, this.Sema.Types.TypeI32, nextIdx, n.Span));
+        this.Terminate(MirTerm.MakeGoto(condBB, n.Span));
+
+        this.SwitchToBlock(exitBB);
+        this.PopScopeWithCleanup(n.Span);
+    }
+
+    private void LowerSwitchStmt(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int scrutExpr = this.LowerExpr(n.A);
+        int scrutType = this.GetNodeTypeSubst(n.A);
+        if (scrutType <= 0 && scrutExpr >= 0) {
+            scrutType = this.curFunc.Locals[scrutExpr].TypeId;
+        }
+        int scrutLocal = this.AllocTemp(scrutType, n.Span);
+        this.Emit(MirInst.MakeCopy(scrutLocal, scrutType, scrutExpr, n.Span));
+        bool scrutArc = this.NeedsArcType(scrutType);
+        this.PushScope();
+        if (scrutArc) {
+            this.Emit(MirInst.MakeArcOp(MirOp.Retain, scrutLocal, scrutType, n.Span));
+            this.RegisterArcLocal(scrutLocal);
+        }
+        this.FlushStmtTemps(n.Span);
+        if (this.TryLowerAdtSwitchStmt(nodeId, scrutLocal, scrutType)) {
+            this.PopScopeWithCleanup(n.Span);
+            return;
+        }
+
+        int exitBB = this.curFunc.AddBlock();
+        int defaultBB = exitBB;
+        List<int> caseBlocks = new List<int>();
+        List<MirSwitchCase> mirCases = new List<MirSwitchCase>();
+        bool canUseIntSwitch = this.Sema.Types.IsInteger(scrutType) || this.Sema.Types.GetType(scrutType).Kind == TypeKind.Enum;
+
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int cId = this.Arena.GetChild(nodeId, i);
+            AstNode sc = this.Arena.GetNode(cId);
+            int cBB = this.curFunc.AddBlock();
+            caseBlocks.Add(cBB);
+            if (sc.IntVal != 0L) {
+                defaultBB = cBB;
+            }
+            if (sc.A >= 0) {
+                canUseIntSwitch = false;
+            }
+            if (canUseIntSwitch && sc.B >= 0) {
+                AstNode lbls = this.Arena.GetNode(sc.B);
+                for (int l = 0; l < lbls.ListLen; l = l + 1) {
+                    long cVal = 0L;
+                    if (this.TryExtractConstSwitchVal(this.Arena.GetChild(sc.B, l), out cVal)) {
+                        mirCases.Add(new MirSwitchCase(cVal, cBB));
+                    } else {
+                        canUseIntSwitch = false;
+                    }
+                }
+            }
+        }
+
+        List<int> caseBindNames = new List<int>();
+        List<int> caseBindSyms = new List<int>();
+        List<int> caseBindLocals = new List<int>();
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            caseBindNames.Add(0);
+            caseBindSyms.Add(0);
+            caseBindLocals.Add(-1);
+        }
+
+        if (canUseIntSwitch) {
+            int caseStart = this.curFunc.AppendSwitchCases(mirCases);
+            this.Terminate(MirTerm.MakeSwitch(scrutLocal, defaultBB, caseStart, mirCases.Count, n.Span));
+        } else {
+            this.EmitSwitchBranchChain(nodeId, scrutLocal, scrutType, caseBlocks, caseBindNames, caseBindSyms, caseBindLocals, defaultBB, n.Span);
+        }
+
+        int switchScopeDepth = this.scopes.Count;
+        this.jumpStack.Add(new JumpTarget(exitBB, -1, switchScopeDepth, false));
+
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int cId = this.Arena.GetChild(nodeId, i);
+            AstNode sc = this.Arena.GetNode(cId);
+            this.SwitchToBlock(caseBlocks[i]);
+            this.PushScope();
+            int bName = caseBindNames[i];
+            int bSym = caseBindSyms[i];
+            int bLoc = caseBindLocals[i];
+            bool hadPrevName = false;
+            int prevNameLoc = -1;
+            bool hadPrevSym = false;
+            int prevSymLoc = -1;
+            if (bLoc >= 0) {
+                if (bLoc != scrutLocal && bLoc < this.curFunc.Locals.Count && this.NeedsArcType(this.curFunc.Locals[bLoc].TypeId)) {
+                    this.RegisterArcLocal(bLoc);
+                }
+                if (bName > 0) {
+                    hadPrevName = this.curExtraNameLocals.TryGetValue(bName, out prevNameLoc);
+                    this.curExtraNameLocals[bName] = bLoc;
+                }
+                if (bSym > 0) {
+                    hadPrevSym = this.symToLocal.TryGetValue(bSym, out prevSymLoc);
+                    this.symToLocal[bSym] = bLoc;
+                }
+            }
+            for (int s = 0; s < sc.ListLen; s = s + 1) {
+                if (this.IsCurTerminated()) { break; }
+                this.LowerStmt(this.Arena.GetChild(cId, s));
+            }
+            this.PopScopeWithCleanup(sc.Span);
+            if (bLoc >= 0) {
+                if (bName > 0) {
+                    if (hadPrevName) { this.curExtraNameLocals[bName] = prevNameLoc; }
+                    else { this.curExtraNameLocals.Remove(bName); }
+                }
+                if (bSym > 0) {
+                    if (hadPrevSym) { this.symToLocal[bSym] = prevSymLoc; }
+                    else { this.symToLocal.Remove(bSym); }
+                }
+            }
+            if (!this.IsCurTerminated()) {
+                this.Terminate(MirTerm.MakeGoto(exitBB, sc.Span));
+            }
+        }
+
+        this.jumpStack.RemoveAt(this.jumpStack.Count - 1);
+        this.SwitchToBlock(exitBB);
+        this.PopScopeWithCleanup(n.Span);
+    }
+
+    private void EmitSwitchBranchChain(
+        int switchNodeId,
+        int scrutLocal,
+        int scrutType,
+        List<int> caseBlocks,
+        List<int> caseBindNames,
+        List<int> caseBindSyms,
+        List<int> caseBindLocals,
+        int defaultBB,
+        SourceSpan span
+    ) {
+        AstNode n = this.Arena.GetNode(switchNodeId);
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int cId = this.Arena.GetChild(switchNodeId, i);
+            AstNode sc = this.Arena.GetNode(cId);
+            if (sc.B < 0) { continue; }
+
+            AstNode lbls = this.Arena.GetNode(sc.B);
+            for (int l = 0; l < lbls.ListLen; l = l + 1) {
+                int lblId = this.Arena.GetChild(sc.B, l);
+                AstNode lblNode = this.Arena.GetNode(lblId);
+                int eqLocal = -1;
+                int bindName = 0;
+                int bindType = 0;
+                bool bindIsScrutinee = false;
+                int bindSym = this.Sema.GetNodeSymbol(lblId);
+                if (lblNode.Kind == AstKind.PatternNode) {
+                    eqLocal = this.EmitSwitchPatternTest(lblId, scrutLocal, scrutType, out bindName, out bindType, out bindIsScrutinee, sc.Span);
+                } else {
+                    int lblLocal = this.LowerExpr(lblId);
+                    eqLocal = this.AllocTemp(this.Sema.Types.TypeBool, sc.Span);
+                    this.Emit(MirInst.MakeCmp(eqLocal, this.Sema.Types.TypeBool, TokenKind.EqEq, scrutLocal, lblLocal, MirInstFlags.None(), sc.Span));
+                }
+                this.FlushStmtTemps(sc.Span);
+
+                int nextCheckBB = this.curFunc.AddBlock();
+                bool hasBinding = (lblNode.Kind == AstKind.PatternNode) && (bindName > 0 || bindSym > 0);
+                bool guardHere = sc.A >= 0 && (sc.C < 0 || sc.C == l);
+                if (hasBinding || guardHere) {
+                    int bindBB = this.curFunc.AddBlock();
+                    this.Terminate(MirTerm.MakeBranch(eqLocal, bindBB, nextCheckBB, sc.Span));
+                    this.SwitchToBlock(bindBB);
+
+                    int boundLocal = scrutLocal;
+                    bool bArc = false;
+                    int bType = scrutType;
+                    if (hasBinding && !bindIsScrutinee) {
+                        bType = bindType > 0 ? bindType : (bindSym > 0 ? this.SubstType(this.Sema.Symbols.GetSymbol(bindSym).TypeId) : scrutType);
+                        if (bType <= 0) { bType = scrutType; }
+                        bArc = this.NeedsArcType(bType);
+                        boundLocal = this.curFunc.AddLocal(bindName, bType, false, false, false, false, bArc, sc.Span);
+                        if (this.InGctxContext()) {
+                            int openPatTid = this.SubstOpenType(bType);
+                            if (bindType <= 0 && bindSym > 0) {
+                                openPatTid = this.SubstOpenType(this.Sema.Symbols.GetSymbol(bindSym).TypeId);
+                            }
+                            if (!MirGenericBuilder.HasOpenTypeParam(this.Sema.Types, openPatTid) &&
+                                lblNode.Kind == AstKind.PatternNode && lblNode.A >= 0) {
+                                int astOpen = MirGenericBuilder.ResolveTypeAstNode(
+                                    this.Arena, this.Sema, this.Interner, lblNode.A, this.curOwnerTypeSymId, this.curTpSyms, this.curOpenTpArgs
+                                );
+                                if (astOpen > 0) { openPatTid = astOpen; }
+                            }
+                            if (MirGenericBuilder.HasOpenTypeParam(this.Sema.Types, openPatTid)) {
+                                this.EmitGctxTypeTestInst(MirOp.AsInst, boundLocal, bType, scrutLocal, openPatTid, sc.Span);
+                            } else {
+                                this.Emit(MirInst.MakeAsInst(boundLocal, bType, scrutLocal, sc.Span));
+                            }
+                        } else {
+                            this.Emit(MirInst.MakeAsInst(boundLocal, bType, scrutLocal, sc.Span));
+                        }
+                        if (bArc) {
+                            this.Emit(MirInst.MakeArcOp(MirOp.Retain, boundLocal, bType, sc.Span));
+                        }
+                    }
+                    if (hasBinding && bindSym > 0 && this.curMutableCaptureSyms != null && this.curMutableCaptureSyms.Contains(bindSym)) {
+                        int elemType = bType;
+                        int cellType = this.Sema.Types.MakeArray(elemType);
+                        int lenOne = this.AllocTemp(this.Sema.Types.TypeI32, sc.Span);
+                        this.Emit(MirInst.MakeConstInt(lenOne, this.Sema.Types.TypeI32, 1L, sc.Span));
+                        int cellLocal = this.curFunc.AddLocal(bindName, cellType, false, false, false, true, true, sc.Span);
+                        this.Emit(MirInst.MakeNewArray(cellLocal, cellType, elemType, lenOne, sc.Span));
+                        int zero = this.AllocTemp(this.Sema.Types.TypeI32, sc.Span);
+                        this.Emit(MirInst.MakeConstInt(zero, this.Sema.Types.TypeI32, 0L, sc.Span));
+                        // SetElem (EmitStoreArrayElemValue) already retains the element stored into cellLocal.
+                        this.Emit(MirInst.MakeSetElem(cellLocal, zero, boundLocal, elemType, sc.Span));
+                        this.curCellElemTypes[bindSym] = elemType;
+                        this.curCellLocalElems[cellLocal] = elemType;
+                        boundLocal = cellLocal;
+                        bType = cellType;
+                        bArc = true;
+                        bindIsScrutinee = false;
+                    }
+                    if (hasBinding) {
+                        caseBindNames[i] = bindName;
+                        caseBindSyms[i] = bindSym;
+                        caseBindLocals[i] = boundLocal;
+                    }
+
+                    if (guardHere) {
+                        bool hadPrevN = false;
+                        int prevNL = -1;
+                        bool hadPrevS = false;
+                        int prevSL = -1;
+                        if (hasBinding) {
+                            if (bindName > 0) {
+                                hadPrevN = this.curExtraNameLocals.TryGetValue(bindName, out prevNL);
+                                this.curExtraNameLocals[bindName] = boundLocal;
+                            }
+                            if (bindSym > 0) {
+                                hadPrevS = this.symToLocal.TryGetValue(bindSym, out prevSL);
+                                this.symToLocal[bindSym] = boundLocal;
+                            }
+                        }
+                        // The retained binding is owned while the guard runs: a guard that throws
+                        // must release it, so it sits in a guard-only scope seen by the calls'
+                        // exceptional-exit cleanup (normal paths release it as before).
+                        bool guardOwnsBind = hasBinding && !bindIsScrutinee && bArc;
+                        if (guardOwnsBind) {
+                            this.PushScope();
+                            this.scopes[this.scopes.Count - 1].ArcLocals.Add(boundLocal);
+                        }
+                        int gLocal = this.LowerExpr(sc.A);
+                        this.FlushStmtTemps(sc.Span);
+                        if (guardOwnsBind) {
+                            this.scopes.RemoveAt(this.scopes.Count - 1);
+                            this.scopeLockHandles.RemoveAt(this.scopeLockHandles.Count - 1);
+                        }
+                        if (hasBinding) {
+                            if (bindName > 0) {
+                                if (hadPrevN) { this.curExtraNameLocals[bindName] = prevNL; }
+                                else { this.curExtraNameLocals.Remove(bindName); }
+                            }
+                            if (bindSym > 0) {
+                                if (hadPrevS) { this.symToLocal[bindSym] = prevSL; }
+                                else { this.symToLocal.Remove(bindSym); }
+                            }
+                        }
+                        if (hasBinding && !bindIsScrutinee && bArc) {
+                            int guardFailBB = this.curFunc.AddBlock();
+                            this.Terminate(MirTerm.MakeBranch(gLocal, caseBlocks[i], guardFailBB, sc.Span));
+                            this.SwitchToBlock(guardFailBB);
+                            this.Emit(MirInst.MakeArcOp(MirOp.Release, boundLocal, bType, sc.Span));
+                            this.Terminate(MirTerm.MakeGoto(nextCheckBB, sc.Span));
+                        } else {
+                            this.Terminate(MirTerm.MakeBranch(gLocal, caseBlocks[i], nextCheckBB, sc.Span));
+                        }
+                    } else {
+                        this.Terminate(MirTerm.MakeGoto(caseBlocks[i], sc.Span));
+                    }
+                } else {
+                    this.Terminate(MirTerm.MakeBranch(eqLocal, caseBlocks[i], nextCheckBB, sc.Span));
+                }
+                this.SwitchToBlock(nextCheckBB);
+            }
+        }
+        this.Terminate(MirTerm.MakeGoto(defaultBB, span));
+    }
+
+    private bool TryExtractConstSwitchVal(int exprNodeId, out long val) {
+        val = 0L;
+        if (exprNodeId < 0) { return false; }
+        AstNode en = this.Arena.GetNode(exprNodeId);
+        if (en.Kind == AstKind.LitInt || en.Kind == AstKind.LitChar || en.Kind == AstKind.LitBool) {
+            val = en.IntVal;
+            return true;
+        }
+        if (en.Kind == AstKind.Unary && en.Op == TokenKind.Minus && en.A >= 0) {
+            long inner = 0L;
+            if (this.TryExtractConstSwitchVal(en.A, out inner)) {
+                val = -inner;
+                return true;
+            }
+        }
+        int symId = this.Sema.GetNodeSymbol(exprNodeId);
+        if (symId > 0) {
+            Symbol s = this.Sema.Symbols.GetSymbol(symId);
+            if ((s.ExtraFlags & SymExtraFlags.HasConstValue()) != 0) {
+                val = s.ConstValue;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void EmitUnwindExitToDepth(int targetScopeDepth, SourceSpan span) {
+        this.EmitUnwindExitToDepth(targetScopeDepth, -1, span);
+    }
+
+    // retLocal: the owned pending return value of a `return` (or -1). While the finally
+    // bodies run it is a keep: a break/continue/goto/throw/return that leaves a finally
+    // discards the pending return and must release it (C#: the transfer wins).
+    private void EmitUnwindExitToDepth(int targetScopeDepth, int retLocal, SourceSpan span) {
+        int retKeepMark = -1;
+        for (int i = this.unwindStack.Count - 1; i >= 0; i = i - 1) {
+            UnwindFrame uf = this.unwindStack[i];
+            if (uf.ScopeDepth < targetScopeDepth) { break; }
+            if (uf.InTryBody && uf.FrameSlotId >= 0) {
+                this.Emit(MirInst.MakeEhPop(uf.FrameSlotId, span));
+            }
+            if (uf.FinallyNodeId >= 0) {
+                int finNode = uf.FinallyNodeId;
+                List<UnwindFrame> savedTail = new List<UnwindFrame>();
+                while (this.unwindStack.Count > i) {
+                    savedTail.Add(this.unwindStack[this.unwindStack.Count - 1]);
+                    this.unwindStack.RemoveAt(this.unwindStack.Count - 1);
+                }
+                if (retKeepMark < 0 && retLocal >= 0 && this.curFunc.Locals[retLocal].NeedsArc) {
+                    retKeepMark = this.pendingExceptionKeeps.Count;
+                    PendingExceptionKeep rk = new PendingExceptionKeep(this.curFunc, retLocal, this.unwindStack.Count, this.scopes.Count);
+                    rk.IsReturnValue = true;
+                    this.pendingExceptionKeeps.Add(rk);
+                }
+                List<JumpTarget> innerJumps = new List<JumpTarget>();
+                while (uf.JumpDepth >= 0 && this.jumpStack.Count > uf.JumpDepth) {
+                    innerJumps.Add(this.jumpStack[this.jumpStack.Count - 1]);
+                    this.jumpStack.RemoveAt(this.jumpStack.Count - 1);
+                }
+                this.LowerFinallyBodyIn(finNode, uf.CatchExLocal);
+                for (int k = innerJumps.Count - 1; k >= 0; k = k - 1) {
+                    this.jumpStack.Add(innerJumps[k]);
+                }
+                for (int k = savedTail.Count - 1; k >= 0; k = k - 1) {
+                    this.unwindStack.Add(savedTail[k]);
+                }
+            }
+        }
+        if (retKeepMark >= 0) { this.DropPendingExceptionKeeps(retKeepMark); }
+    }
+
+    // A finally body is lowered once per exit path (normal, exception, and every
+    // return/break/continue/goto that leaves its try), each time at that path's scope depth.
+    // Labels declared inside it belong to that instance: give them fresh blocks and depths
+    // measured from where this copy is lowered, then restore the outer bindings.
+    private void LowerFinallyBodyIn(int finNode, int catchExLocal) {
+        int saved = this.curCatchExLocal;
+        this.curCatchExLocal = catchExLocal;
+        this.LowerFinallyBody(finNode);
+        this.curCatchExLocal = saved;
+    }
+
+    private void LowerFinallyBody(int finNode) {
+        List<int> names = new List<int>();
+        this.CollectLabelNames(finNode, names);
+        if (names.Count == 0) {
+            this.LowerStmt(finNode);
+            return;
+        }
+        List<int> savedBlocks = new List<int>();
+        List<int> savedDepths = new List<int>();
+        for (int i = 0; i < names.Count; i = i + 1) {
+            int bb = -1;
+            int dp = -1;
+            if (this.curLabelBlocks.TryGetValue(names[i], out bb)) { this.curLabelBlocks.Remove(names[i]); } else { bb = -1; }
+            if (this.curLabelScopeDepths.TryGetValue(names[i], out dp)) { this.curLabelScopeDepths.Remove(names[i]); } else { dp = -1; }
+            savedBlocks.Add(bb);
+            savedDepths.Add(dp);
+        }
+        this.PrescanLabelDepths(finNode, this.scopes.Count);
+        this.LowerStmt(finNode);
+        for (int i = 0; i < names.Count; i = i + 1) {
+            if (savedBlocks[i] >= 0) { this.curLabelBlocks[names[i]] = savedBlocks[i]; } else { this.curLabelBlocks.Remove(names[i]); }
+            if (savedDepths[i] >= 0) { this.curLabelScopeDepths[names[i]] = savedDepths[i]; } else { this.curLabelScopeDepths.Remove(names[i]); }
+        }
+    }
+
+    private void CollectLabelNames(int nodeId, List<int> names) {
+        if (nodeId < 0) { return; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Kind == AstKind.LambdaExpr || n.Kind == AstKind.MethodDecl) { return; }
+        if (n.Kind == AstKind.LabelStmt && n.NameId > 0 && !names.Contains(n.NameId)) { names.Add(n.NameId); }
+        this.CollectLabelNames(n.A, names);
+        this.CollectLabelNames(n.B, names);
+        this.CollectLabelNames(n.C, names);
+        this.CollectLabelNames(n.D, names);
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            this.CollectLabelNames(this.Arena.GetChild(nodeId, i), names);
+        }
+    }
+
+    private void LowerReturnStmt(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int retLocal = -1;
+        if (n.A >= 0) {
+            int effRet = this.EffectiveBodyReturnType(this.curFunc);
+            int retType = effRet > 0 ? effRet : this.GetNodeTypeSubst(n.A);
+            int bindElem = 0;
+            int valLocal = this.ShouldSynthesizeBinding(retType, n.A, out bindElem)
+                ? this.LowerBindingValue(retType, bindElem, n.A, n.Span)
+                : (this.IsZeroLiteralForCanon(n.A, retType)
+                    ? this.EmitDefaultValue(retType, n.Span)
+                    : this.LowerExpr(n.A));
+            retLocal = this.PrepareReturnValue(valLocal, retType, n.Span);
+        } else {
+            int effRet = this.EffectiveBodyReturnType(this.curFunc);
+            if (effRet > 0 && effRet != this.Sema.Types.TypeVoid) {
+                retLocal = this.EmitDefaultValue(effRet, n.Span);
+            }
+        }
+        this.FlushStmtTemps(n.Span);
+        // Run the finally bodies this return leaves first: one of them may still transfer
+        // elsewhere (goto/break/continue/throw/its own return) and discard this return.
+        this.EmitUnwindExitToDepth(0, retLocal, n.Span);
+        // A return that completes leaves every finally region: a pending exception (or an
+        // outer pending return) it carried is discarded, so the keeps taken for it are
+        // released here. The reference the TLS CurrentExc slot holds for that same
+        // exception goes with it: the slot keeps an owned reference while an exception is
+        // in flight, and a discarded one must be emptied here rather than lingering until
+        // the next throw on this thread or thread exit (which is a leak, not a deferred
+        // release).
+        if (this.ReleasePendingExceptionKeeps(true, -1, n.Span)) {
+            this.Emit(MirInst.MakeEhSetCurrent(-1, n.Span));
+        }
+        this.EmitCleanupToDepth(0, retLocal, n.Span);
+        this.Terminate(MirTerm.MakeReturn(retLocal, n.Span));
+    }
+
+    private void LowerBreakStmt(SourceSpan span) {
+        if (this.jumpStack.Count == 0) { return; }
+        JumpTarget target = this.jumpStack[this.jumpStack.Count - 1];
+        this.FlushStmtTemps(span);
+        this.DiscardPendingExceptionForJump(target.ScopeDepth, span);
+        this.EmitUnwindExitToDepth(target.ScopeDepth, span);
+        this.EmitCleanupToDepth(target.ScopeDepth, -1, span);
+        this.Terminate(MirTerm.MakeGoto(target.BreakBlock, span));
+    }
+
+    private void LowerContinueStmt(SourceSpan span) {
+        for (int i = this.jumpStack.Count - 1; i >= 0; i = i - 1) {
+            JumpTarget target = this.jumpStack[i];
+            if (target.IsLoop && target.ContinueBlock >= 0) {
+                this.FlushStmtTemps(span);
+                this.DiscardPendingExceptionForJump(target.ScopeDepth, span);
+                this.EmitUnwindExitToDepth(target.ScopeDepth, span);
+                this.EmitCleanupToDepth(target.ScopeDepth, -1, span);
+                this.Terminate(MirTerm.MakeGoto(target.ContinueBlock, span));
+                return;
+            }
+        }
+    }
+
+    private int GetOrCreateLabelBlock(int labelNameId) {
+        int bb = -1;
+        if (this.curLabelBlocks.TryGetValue(labelNameId, out bb)) {
+            return bb;
+        }
+        bb = this.curFunc.AddBlock();
+        this.curLabelBlocks[labelNameId] = bb;
+        return bb;
+    }
+
+    private void PrescanLabelDepths(int nodeId, int depth) {
+        if (nodeId < 0) { return; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        switch (n.Kind) {
+            case AstKind.LabelStmt:
+                if (n.NameId > 0) {
+                    this.curLabelScopeDepths[n.NameId] = depth;
+                }
+                this.PrescanLabelDepths(n.A, depth);
+                break;
+            case AstKind.Block: {
+                int innerDepth = depth + 1;
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    this.PrescanLabelDepths(this.Arena.GetChild(nodeId, i), innerDepth);
+                }
+                break;
+            }
+            case AstKind.IfStmt:
+                this.PrescanLabelDepths(n.B, depth);
+                this.PrescanLabelDepths(n.C, depth);
+                break;
+            case AstKind.WhileStmt:
+            case AstKind.DoWhileStmt:
+                this.PrescanLabelDepths(n.B, depth);
+                break;
+            case AstKind.ForStmt:
+                this.PrescanLabelDepths(n.D, depth + 1);
+                break;
+            case AstKind.ForeachStmt:
+                this.PrescanLabelDepths(n.C, depth + 2);
+                break;
+            case AstKind.UsingStmt:
+            case AstKind.FixedStmt:
+                this.PrescanLabelDepths(n.B, depth + 1);
+                break;
+            case AstKind.LockStmt:
+                this.PrescanLabelDepths(n.B, depth + 1);
+                break;
+            case AstKind.UnsafeStmt:
+                this.PrescanLabelDepths(n.A, depth);
+                break;
+            case AstKind.TryStmt:
+                this.PrescanLabelDepths(n.A, depth);
+                this.PrescanLabelDepths(n.B, depth);
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    int ccId = this.Arena.GetChild(nodeId, i);
+                    if (ccId >= 0) {
+                        this.PrescanLabelDepths(this.Arena.GetNode(ccId).B, depth + 1);
+                    }
+                }
+                break;
+            case AstKind.SwitchStmt:
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    int scId = this.Arena.GetChild(nodeId, i);
+                    if (scId >= 0) {
+                        AstNode sc = this.Arena.GetNode(scId);
+                        for (int j = 0; j < sc.ListLen; j = j + 1) {
+                            this.PrescanLabelDepths(this.Arena.GetChild(scId, j), depth);
+                        }
+                    }
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    private bool StmtHasLabel(int nodeId) {
+        if (nodeId < 0) { return false; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Kind == AstKind.LabelStmt) { return true; }
+        switch (n.Kind) {
+            case AstKind.Block:
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    if (this.StmtHasLabel(this.Arena.GetChild(nodeId, i))) { return true; }
+                }
+                return false;
+            case AstKind.IfStmt:
+                return this.StmtHasLabel(n.B) || this.StmtHasLabel(n.C);
+            case AstKind.WhileStmt:
+            case AstKind.DoWhileStmt:
+                return this.StmtHasLabel(n.B);
+            case AstKind.ForStmt:
+                return this.StmtHasLabel(n.D);
+            case AstKind.ForeachStmt:
+                return this.StmtHasLabel(n.C);
+            case AstKind.UsingStmt:
+            case AstKind.FixedStmt:
+            case AstKind.LockStmt:
+                return this.StmtHasLabel(n.B);
+            case AstKind.UnsafeStmt:
+                return this.StmtHasLabel(n.A);
+            case AstKind.TryStmt:
+                if (this.StmtHasLabel(n.A) || this.StmtHasLabel(n.B)) { return true; }
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    int ccId = this.Arena.GetChild(nodeId, i);
+                    if (ccId >= 0 && this.StmtHasLabel(this.Arena.GetNode(ccId).B)) { return true; }
+                }
+                return false;
+            default:
+                return false;
+        }
+    }
+
+    private void LowerLabelStmt(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.NameId > 0) {
+            int lblBB = this.GetOrCreateLabelBlock(n.NameId);
+            if (!this.IsCurTerminated()) {
+                this.Terminate(MirTerm.MakeGoto(lblBB, n.Span));
+            }
+            this.SwitchToBlock(lblBB);
+            this.curLabelScopeDepths[n.NameId] = this.scopes.Count;
+            this.curLabelArcMarks[lblBB] = this.scopes.Count > 0 ? this.scopes[this.scopes.Count - 1].ArcLocals.Count : 0;
+        }
+        if (n.A >= 0) {
+            this.LowerStmt(n.A);
+        }
+    }
+
+    private void LowerGotoStmt(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.A >= 0 || n.NameId <= 0) { return; }
+        int lblBB = this.GetOrCreateLabelBlock(n.NameId);
+        int targetDepth = this.scopes.Count;
+        int scannedDepth = 0;
+        if (this.curLabelScopeDepths.TryGetValue(n.NameId, out scannedDepth)) {
+            targetDepth = scannedDepth;
+        }
+        int cleanupDepth = targetDepth < this.scopes.Count ? targetDepth : this.scopes.Count;
+        this.FlushStmtTemps(n.Span);
+        this.DiscardPendingExceptionForJump(cleanupDepth, n.Span);
+        this.EmitUnwindExitToDepth(cleanupDepth, n.Span);
+        this.EmitCleanupToDepth(cleanupDepth, -1, n.Span);
+        this.EmitBackwardGotoRedeclCleanup(lblBB, targetDepth, n.Span);
+        this.Terminate(MirTerm.MakeGoto(lblBB, n.Span));
+    }
+
+    // Backward goto inside the label's own scope: owned locals declared after the label are
+    // re-declared once control comes back, so release them now and null the slots (a later
+    // exit path still runs the scope cleanup on them).
+    private void EmitBackwardGotoRedeclCleanup(int lblBB, int targetDepth, SourceSpan span) {
+        int mark = 0;
+        if (!this.curLabelArcMarks.TryGetValue(lblBB, out mark)) { return; }
+        if (targetDepth <= 0 || targetDepth > this.scopes.Count || this.IsCurTerminated()) { return; }
+        CleanupScope sc = this.scopes[targetDepth - 1];
+        for (int i = sc.ArcLocals.Count - 1; i >= mark; i = i - 1) {
+            int lid = sc.ArcLocals[i];
+            MirLocal loc = this.curFunc.Locals[lid];
+            if (!loc.NeedsArc) { continue; }
+            this.Emit(MirInst.MakeArcOp(MirOp.Release, lid, loc.TypeId, span));
+            this.Emit(MirInst.MakeConstNull(lid, loc.TypeId, span));
+        }
+    }
+
+    // Releases the pending-exception keeps a break/continue/goto invalidates and, when
+    // that transfer really discarded an in-flight exception, empties the TLS CurrentExc
+    // slot for it (see LowerReturnStmt and ReleasePendingExceptionKeeps).
+    private void DiscardPendingExceptionForJump(int jumpDepth, SourceSpan span) {
+        if (this.ReleasePendingExceptionKeeps(false, jumpDepth, span)) {
+            this.Emit(MirInst.MakeEhSetCurrent(-1, span));
+        }
+    }
+
+    // Emits the release of the pending-exception keeps that a control transfer invalidates.
+    //
+    // A transfer that leaves the finally region discards the pending exception, so the
+    // reference kept for it must go; a transfer that stays inside the region leaves the
+    // exception pending and the keep alive.
+    //
+    // escapesAll - true for a plain return: it always leaves every region.
+    // jumpDepth  - scope depth of a break/continue/goto target, or -1 to compare the
+    //              unwind stack depth instead (throw).
+    //
+    // The keeps stay on the stack: every path that leaves a region needs its own
+    // release, and those paths are lowered at different points. A region drops its
+    // own keep when its lowering completes.
+    //
+    // Returns true when at least one keep of the current function was released, i.e.
+    // the transfer really discarded an in-flight pending exception. The CoreEhTls
+    // CurrentExc slot holds a retained reference to that same exception, so a caller
+    // that discards it (return / break / continue / goto) must empty the slot too;
+    // a throw does not need that because handing the slot to the new exception
+    // already releases the previous occupant.
+    //
+    // Ownership of CoreEhTls.CurrentExc, as the lowering side of the model (the slot
+    // itself lives in CoreEh.zan and holds exactly one owned reference):
+    //   set       - a throw site (zan_eh_pending_set) retains the new exception and
+    //               releases whatever the slot held before;
+    //   transport - while unwinding the slot is the hand-off from the throw site to
+    //               the landing pad (zan_eh_current_get), which borrows the pointer;
+    //   claim     - a catch entry retains the caught object into its own local and
+    //               then empties the slot (MakeEhSetCurrent(-1)): the local owns it;
+    //   hand back - a re-throw whose finally ran to completion puts the exception back
+    //               into the slot before dropping the local reference it kept;
+    //   discard   - a transfer that throws the in-flight exception away empties the
+    //               slot at the transfer itself. Skipping that is what leaked: a
+    //               discarded exception left in the slot is unreachable garbage that
+    //               only dies at the next throw on the thread or at thread exit.
+    // Discarding is safe in every case: a nested catch that swallowed its own
+    // exception already emptied the slot, and an empty slot makes the clear a no-op.
+    private bool ReleasePendingExceptionKeeps(bool escapesAll, int jumpDepth, SourceSpan span) {
+        if (this.pendingExceptionKeeps.Count == 0) { return false; }
+        bool released = false;
+        for (int i = this.pendingExceptionKeeps.Count - 1; i >= 0; i--) {
+            PendingExceptionKeep keep = this.pendingExceptionKeeps[i];
+            // A nested function has its own local index space: never touch an
+            // outer function's keep from here.
+            if (keep.Owner != this.curFunc) { continue; }
+            bool escapes = escapesAll;
+            if (!escapes) {
+                if (jumpDepth >= 0) {
+                    escapes = jumpDepth <= keep.ScopeDepth;
+                } else {
+                    escapes = this.unwindStack.Count <= keep.UnwindDepth;
+                }
+            }
+            if (!escapes) { continue; }
+            if (keep.IsReturnValue) {
+                this.Emit(MirInst.MakeArcOp(MirOp.Release, keep.Local, this.curFunc.Locals[keep.Local].TypeId, span));
+                continue;
+            }
+            this.Emit(MirInst.MakeArcOp(MirOp.Release, keep.Local, this.Sema.Types.TypeObject, span));
+            released = true;
+        }
+        return released;
+    }
+
+    // In an async body the finally may suspend and resume on another worker thread: the
+    // TLS CurrentExc slot of the suspending thread would keep its reference to the pending
+    // exception forever. The keep already owns one, and the hand-back after the finally
+    // re-installs it, so the slot is emptied up front (a claim, like a catch entry).
+    private void EmitAsyncKeepClaim(SourceSpan span) {
+        if (this.curFunc != null && this.curFunc.IsAsync) {
+            this.Emit(MirInst.MakeEhSetCurrent(-1, span));
+        }
+    }
+
+    // Drops the keep entries a region pushed, once its lowering is complete.
+    private void DropPendingExceptionKeeps(int mark) {
+        while (this.pendingExceptionKeeps.Count > mark) {
+            this.pendingExceptionKeeps.RemoveAt(this.pendingExceptionKeeps.Count - 1);
+        }
+    }
+
+    private void LowerThrowStmt(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int exLocal = this.curCatchExLocal;
+        int exType = this.Sema.Types.TypeObject;
+        bool releaseOwnedTemp = false;
+        // A throw that leaves the finally region discards the pending exception that
+        // region was carrying; a throw that stays inside it (an inner try) does not.
+        this.ReleasePendingExceptionKeeps(false, -1, n.Span);
+        if (n.A >= 0) {
+            int rawEx = this.LowerExpr(n.A);
+            exType = this.GetNodeTypeSubst(n.A);
+            if (exType <= 0) { exType = this.Sema.Types.TypeObject; }
+            exLocal = this.PrepareReturnValue(rawEx, exType, n.Span);
+            this.FlushStmtTemps(n.Span);
+            releaseOwnedTemp = this.NeedsArcType(exType);
+        }
+        int targetDepth = this.unwindStack.Count > 0 ? this.unwindStack[this.unwindStack.Count - 1].ScopeDepth : 0;
+        if (exLocal >= 0) {
+            this.Emit(MirInst.MakeEhSetCurrent(exLocal, n.Span));
+        }
+        this.EmitCleanupToDepth(targetDepth, -1, n.Span);
+        if (releaseOwnedTemp) {
+            this.Emit(MirInst.MakeArcOp(MirOp.Release, exLocal, exType, n.Span));
+        }
+        this.Terminate(MirTerm.MakeThrow(exLocal, n.Span));
+    }
+
+    private void LowerTryStmt(int nodeId) {
+        this.LowerTryRegion(nodeId, this.Arena.GetNode(nodeId), -1);
+    }
+
+    // Call-site EH lists release ARC locals but cannot invoke Dispose. Install a frame
+    // *after* acquisition so both explicit throws and failed calls reach the existing
+    // scope cleanup through EmitRethrowCleanup. The resource belongs to the outer scope.
+    private void LowerUsingRegion(int body, int tail, SourceSpan span) {
+        AstNode region = new AstNode(AstKind.TryStmt, span);
+        region.A = body;
+        this.LowerTryRegion(-1, region, tail);
+    }
+
+    private void LowerTryRegion(int nodeId, AstNode n, int tail) {
+        int frameSlotId = this.curFunc.AllocEhFrameSlot();
+        int tryBodyBB = this.curFunc.AddBlock();
+        int unwindBB = this.curFunc.AddUnwindBlock();
+        int mergeBB = this.curFunc.AddBlock();
+        int finallyBB = n.B >= 0 ? this.curFunc.AddBlock() : mergeBB;
+
+        // Enter try scope (error-return channel, zero SJLJ): bumps CoreEhTls.TryDepth
+        // and branches to the try body; the unwind edge is reached by the runtime
+        // reporting a pending exception, not by setjmp/longjmp.
+        this.Terminate(MirTerm.MakeTryEnter(tryBodyBB, unwindBB, frameSlotId, n.Span));
+
+        // Lower try body.
+        this.SwitchToBlock(tryBodyBB);
+        UnwindFrame tryFrame = new UnwindFrame(unwindBB, this.scopes.Count, frameSlotId, n.B, true);
+        if (nodeId >= 0 && n.ListLen > 0) {
+            int escapes = this.exceptionHandlers.Escaping(nodeId, n);
+            if ((escapes & ExceptionHandlers.DivideByZero) == 0) {
+                tryFrame.ArithmeticHandlers = MirInstFlags.HandlesDivideByZero();
+            }
+            if ((escapes & ExceptionHandlers.Overflow) == 0) {
+                tryFrame.ArithmeticHandlers = tryFrame.ArithmeticHandlers | MirInstFlags.HandlesOverflow();
+            }
+        }
+        tryFrame.CatchExLocal = this.curCatchExLocal;
+        tryFrame.JumpDepth = this.jumpStack.Count;
+        this.unwindStack.Add(tryFrame);
+        if (tail >= 0) {
+            this.PushScope();
+            this.LowerBlockTail(n.A, tail);
+            this.PopScopeWithCleanup(n.Span);
+        } else { this.LowerStmt(n.A); }
+        this.unwindStack.RemoveAt(this.unwindStack.Count - 1);
+
+        if (!this.IsCurTerminated()) {
+            this.Emit(MirInst.MakeEhPop(frameSlotId, n.Span));
+            this.Terminate(MirTerm.MakeGoto(finallyBB, n.Span));
+        }
+
+        // Unwind / LandingPad block: the runtime has already recorded the pending
+        // exception into CoreEhTls.PendingExc (the codegen checks that slot right
+        // after a throwing call and branches here); the landing pad reads the
+        // exception and then clears the slot.
+        this.SwitchToBlock(unwindBB);
+        this.Emit(MirInst.MakeLandingPad(n.Span));
+        int exLocal = this.AllocTemp(this.Sema.Types.TypeObject, n.Span);
+        this.Emit(MirInst.MakeGetException(exLocal, this.Sema.Types.TypeObject, n.Span));
+
+        int prevCatchEx = this.curCatchExLocal;
+        this.curCatchExLocal = exLocal;
+
+        // If both catch clauses and a finally block exist, guard catch bodies with an inner EH frame
+        // so that throwing or rethrowing inside a catch block still runs finally before propagating.
+        int catchFinSlot = -1;
+        int catchUnwindBB = -1;
+        if (n.B >= 0 && n.ListLen > 0) {
+            catchFinSlot = this.curFunc.AllocEhFrameSlot();
+            int catchDispatchBB = this.curFunc.AddBlock();
+            catchUnwindBB = this.curFunc.AddUnwindBlock();
+            this.Terminate(MirTerm.MakeTryEnter(catchDispatchBB, catchUnwindBB, catchFinSlot, n.Span));
+            this.SwitchToBlock(catchDispatchBB);
+        }
+
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int ccId = this.Arena.GetChild(nodeId, i);
+            AstNode cc = this.Arena.GetNode(ccId);
+            int catchBodyBB = this.curFunc.AddBlock();
+            int nextCatchBB = this.curFunc.AddBlock();
+
+            int ccSymId = this.Sema.GetNodeSymbol(ccId);
+            int ccType = this.ResolveCatchType(ccId, ccSymId, cc);
+            // A try nested in a finally body is lowered once per exit path of the outer try;
+            // each copy binds its own catch variable (the `when` filter and the body of one
+            // copy share it). Reusing another copy's local would read an unset slot.
+            if (ccSymId > 0) { this.symToLocal.Remove(ccSymId); }
+
+            if (cc.A >= 0 && ccType != this.Sema.Types.TypeObject) {
+                int isMatch = this.AllocTemp(this.Sema.Types.TypeBool, cc.Span);
+                if (this.InGctxContext()) {
+                    int openCc = MirGenericBuilder.ResolveTypeAstNode(this.Arena, this.Sema, this.Interner, cc.A, this.curOwnerTypeSymId, this.curTpSyms, this.curOpenTpArgs);
+                    if (MirGenericBuilder.HasOpenTypeParam(this.Sema.Types, openCc)) {
+                        this.EmitGctxTypeTestInst(MirOp.IsInst, isMatch, this.Sema.Types.TypeBool, exLocal, openCc, cc.Span);
+                    } else {
+                        this.Emit(MirInst.MakeIsInst(isMatch, this.Sema.Types.TypeBool, exLocal, ccType, cc.Span));
+                    }
+                } else {
+                    this.Emit(MirInst.MakeIsInst(isMatch, this.Sema.Types.TypeBool, exLocal, ccType, cc.Span));
+                }
+                int matchedBB = cc.B >= 0 ? this.curFunc.AddBlock() : catchBodyBB;
+                this.Terminate(MirTerm.MakeBranch(isMatch, matchedBB, nextCatchBB, cc.Span));
+                if (cc.B >= 0) { this.SwitchToBlock(matchedBB); }
+            } else if (cc.B < 0) {
+                this.Terminate(MirTerm.MakeGoto(catchBodyBB, cc.Span));
+            }
+            if (cc.B >= 0) {
+                // The catch/finally frame already guards dispatch, including
+                // filters. Keep enclosing locals alive for that finally.
+                if (catchFinSlot >= 0) {
+                    this.unwindStack.Add(new UnwindFrame(catchUnwindBB, this.scopes.Count, catchFinSlot, n.B, true));
+                }
+                this.LowerCatchFilter(cc, ccSymId, ccType, exLocal, catchBodyBB, nextCatchBB);
+                if (catchFinSlot >= 0) { this.unwindStack.RemoveAt(this.unwindStack.Count - 1); }
+            }
+
+            this.SwitchToBlock(catchBodyBB);
+            int catchScopeDepth = this.scopes.Count;
+            // The catch body below opens its own region: remember where it starts so
+            // that an exception propagating out of it (through a nested try frame that
+            // would otherwise mask this depth) still releases what the region owns.
+            int savedCatchEntryDepth = this.curCatchEntryDepth;
+            MirFunc savedCatchEntryFunc = this.curCatchEntryFunc;
+            this.curCatchEntryDepth = catchScopeDepth;
+            this.curCatchEntryFunc = this.curFunc;
+            this.PushScope();
+            int catchKeep = -1;
+            if (cc.NameId > 0 && ccSymId > 0) {
+                int boundLocal = this.BindCatchLocal(ccSymId, cc.NameId, ccType, exLocal, cc.Span);
+                if (this.NeedsArcType(ccType)) {
+                    this.RegisterArcLocal(boundLocal);
+                }
+                catchKeep = boundLocal;
+            } else {
+                catchKeep = this.AllocTemp(this.Sema.Types.TypeObject, cc.Span);
+                this.Emit(MirInst.MakeCopy(catchKeep, this.Sema.Types.TypeObject, exLocal, cc.Span));
+                this.Emit(MirInst.MakeArcOp(MirOp.Retain, catchKeep, this.Sema.Types.TypeObject, cc.Span));
+                this.RegisterArcLocal(catchKeep);
+            }
+            this.Emit(MirInst.MakeEhSetCurrent(-1, cc.Span));
+            this.curCatchExLocal = catchKeep;
+            if (n.B >= 0) {
+                UnwindFrame catchFrame = new UnwindFrame(catchUnwindBB, catchScopeDepth, catchFinSlot, n.B, catchFinSlot >= 0);
+                catchFrame.CatchExLocal = prevCatchEx;
+                catchFrame.JumpDepth = this.jumpStack.Count;
+                this.unwindStack.Add(catchFrame);
+            }
+            this.LowerStmt(cc.C);
+            if (n.B >= 0) {
+                this.unwindStack.RemoveAt(this.unwindStack.Count - 1);
+            }
+            this.PopScopeWithCleanup(cc.Span);
+            this.curCatchExLocal = exLocal;
+            this.curCatchEntryDepth = savedCatchEntryDepth;
+            this.curCatchEntryFunc = savedCatchEntryFunc;
+            if (!this.IsCurTerminated()) {
+                if (catchFinSlot >= 0) {
+                    this.Emit(MirInst.MakeEhPop(catchFinSlot, cc.Span));
+                }
+                this.Terminate(MirTerm.MakeGoto(finallyBB, cc.Span));
+            }
+
+            this.SwitchToBlock(nextCatchBB);
+        }
+
+        // Unmatched exception re-throw (pop catch guard if any, run finally, propagate).
+        if (!this.IsCurTerminated()) {
+            if (catchFinSlot >= 0) {
+                this.Emit(MirInst.MakeEhPop(catchFinSlot, n.Span));
+            }
+            // The exception we are about to re-throw is only borrowed from the TLS
+            // CurrentExc slot. A finally block may raise a new exception, which
+            // replaces that slot and releases the object it held -- the borrowed
+            // pointer would dangle and the later retain would hit freed memory.
+            // Keep our own reference across the finally and hand it back when the
+            // finally completes normally.
+            int keepMark = this.pendingExceptionKeeps.Count;
+            bool kept = false;
+            if (n.B >= 0) {
+                this.Emit(MirInst.MakeArcOp(MirOp.Retain, exLocal, this.Sema.Types.TypeObject, n.Span));
+                this.pendingExceptionKeeps.Add(new PendingExceptionKeep(this.curFunc, exLocal, this.unwindStack.Count, this.scopes.Count));
+                this.EmitAsyncKeepClaim(n.Span);
+                kept = true;
+                this.LowerFinallyBodyIn(n.B, prevCatchEx);
+            }
+            if (this.IsCurTerminated()) {
+                // The finally left the region (return/throw/break): the terminal path
+                // already released the keep it invalidated, so only drop the entry.
+                this.DropPendingExceptionKeeps(keepMark);
+            } else {
+                // The finally ran to completion: hand the exception back to the runtime
+                // (the TLS slot owns it again) and drop the reference we kept for it.
+                // The hand-back must precede the release, otherwise the object could
+                // die between them.
+                if (kept) {
+                    this.Emit(MirInst.MakeEhSetCurrent(exLocal, n.Span));
+                    this.Emit(MirInst.MakeArcOp(MirOp.Release, exLocal, this.Sema.Types.TypeObject, n.Span));
+                }
+                this.DropPendingExceptionKeeps(keepMark);
+                this.ReleasePendingExceptionKeeps(false, -1, n.Span);
+                // The exception is leaving this region for good: whatever a catch body
+                // we are nested in owns is dead now, so release it here. Doing it at the
+                // throw site instead is not enough -- the innermost unwind frame only
+                // covers the scopes opened inside it, which is exactly what masked the
+                // enclosing catch scopes and leaked them.
+                this.EmitRethrowCleanup(exLocal, n.Span);
+                this.Terminate(MirTerm.MakeThrow(exLocal, n.Span));
+            }
+        }
+
+        // Exception thrown inside a catch clause: run finally, then propagate the new exception.
+        if (catchUnwindBB >= 0) {
+            this.SwitchToBlock(catchUnwindBB);
+            this.Emit(MirInst.MakeLandingPad(n.Span));
+            int newExLocal = this.AllocTemp(this.Sema.Types.TypeObject, n.Span);
+            this.Emit(MirInst.MakeGetException(newExLocal, this.Sema.Types.TypeObject, n.Span));
+            // Same borrowing hazard as the unmatched re-throw path above: the finally
+            // block may raise and replace the TLS CurrentExc slot.
+            int keepMark = this.pendingExceptionKeeps.Count;
+            this.Emit(MirInst.MakeArcOp(MirOp.Retain, newExLocal, this.Sema.Types.TypeObject, n.Span));
+            this.pendingExceptionKeeps.Add(new PendingExceptionKeep(this.curFunc, newExLocal, this.unwindStack.Count, this.scopes.Count));
+            this.EmitAsyncKeepClaim(n.Span);
+            this.LowerFinallyBodyIn(n.B, prevCatchEx);
+            if (this.IsCurTerminated()) {
+                this.DropPendingExceptionKeeps(keepMark);
+            } else {
+                this.Emit(MirInst.MakeEhSetCurrent(newExLocal, n.Span));
+                this.Emit(MirInst.MakeArcOp(MirOp.Release, newExLocal, this.Sema.Types.TypeObject, n.Span));
+                this.DropPendingExceptionKeeps(keepMark);
+                this.ReleasePendingExceptionKeeps(false, -1, n.Span);
+                // Leaving the catch clause body the new exception was raised in: release
+                // what that body (and the catch scope holding the previous exception)
+                // owns before propagating. See the unmatched re-throw path above.
+                this.EmitRethrowCleanup(newExLocal, n.Span);
+                this.Terminate(MirTerm.MakeThrow(newExLocal, n.Span));
+            }
+        }
+
+        this.curCatchExLocal = prevCatchEx;
+
+        // Normal finally block.
+        if (n.B >= 0) {
+            this.SwitchToBlock(finallyBB);
+            this.LowerFinallyBody(n.B);
+            if (!this.IsCurTerminated()) {
+                this.Terminate(MirTerm.MakeGoto(mergeBB, n.Span));
+            }
+        }
+
+        this.SwitchToBlock(mergeBB);
+    }
+
+    private int ResolveCatchType(int ccId, int ccSymId, AstNode cc) {
+        return MirLowerHelper.ResolveCatchType(
+            this.Arena, this.Sema, this.Interner, ccId, ccSymId, cc,
+            this.curOwnerTypeSymId, this.curTpSyms, this.curTpArgs
+        );
+    }
+
+    private void LowerCatchFilter(AstNode cc, int ccSymId, int ccType, int exLocal, int bodyBB, int nextBB) {
+        // A named binding transfers to the body on success. Release it only
+        // on rejection or exceptional exit, never on a type mismatch.
+        bool ownsBinding = false;
+        if (cc.NameId > 0 && ccSymId > 0) {
+            int binding = this.BindCatchLocal(ccSymId, cc.NameId, ccType, exLocal, cc.Span);
+            if (this.NeedsArcType(ccType)) {
+                ownsBinding = true;
+                this.PushScope();
+                this.RegisterArcLocal(binding);
+            }
+        }
+        // A filter can call code that throws and catches another exception,
+        // replacing TLS CurrentExc. Claim the original even for unnamed catches.
+        // If the filter itself throws, normal exceptional cleanup drops the claim.
+        this.PushScope();
+        this.Emit(MirInst.MakeArcOp(MirOp.Retain, exLocal, this.Sema.Types.TypeObject, cc.Span));
+        this.RegisterArcLocal(exLocal);
+        this.Emit(MirInst.MakeEhSetCurrent(-1, cc.Span));
+        int guardVal = this.LowerExpr(cc.B);
+        this.FlushStmtTemps(cc.Span);
+        this.Emit(MirInst.MakeEhSetCurrent(exLocal, cc.Span));
+        this.PopScopeWithCleanup(cc.Span);
+
+        int rejectedBB = ownsBinding ? this.curFunc.AddBlock() : nextBB;
+        this.Terminate(MirTerm.MakeBranch(guardVal, bodyBB, rejectedBB, cc.Span));
+        if (ownsBinding) {
+            this.SwitchToBlock(rejectedBB);
+            this.PopScopeWithCleanup(cc.Span);
+            this.Terminate(MirTerm.MakeGoto(nextBB, cc.Span));
+        }
+    }
+
+    private int BindCatchLocal(int ccSymId, int nameId, int ccType, int exLocal, SourceSpan span) {
+        int existing = -1;
+        if (ccSymId > 0 && this.symToLocal.TryGetValue(ccSymId, out existing)) {
+            return existing;
+        }
+        bool needsArc = this.NeedsArcType(ccType);
+        int lid = this.curFunc.AddLocal(nameId, ccType, false, false, false, true, needsArc, span);
+        if (ccSymId > 0) {
+            this.symToLocal[ccSymId] = lid;
+        }
+        this.Emit(MirInst.MakeCast(lid, ccType, exLocal, span));
+        if (needsArc) {
+            this.Emit(MirInst.MakeArcOp(MirOp.Retain, lid, ccType, span));
+        }
+        return lid;
+    }
+
+    private void LowerUsingStmt(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        bool hasBlock = n.B >= 0;
+        if (hasBlock) {
+            this.PushScope();
+        }
+
+        int resLocal = -1;
+        if (n.A >= 0) {
+            AstNode res = this.Arena.GetNode(n.A);
+            if (res.Kind == AstKind.VarDecl) {
+                resLocal = this.LowerVarDecl(n.A);
+            } else {
+                int exprLocal = this.LowerExpr(n.A);
+                int rType = this.Sema.GetNodeType(n.A);
+                resLocal = this.AllocTemp(rType, n.Span);
+                this.Emit(MirInst.MakeCopy(resLocal, rType, exprLocal, n.Span));
+                if (this.NeedsArcType(rType)) {
+                    this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, rType, n.Span));
+                    this.RegisterArcLocal(resLocal);
+                }
+                this.FlushStmtTemps(n.Span);
+            }
+        }
+
+        if (resLocal >= 0 && this.scopes.Count > 0) {
+            this.scopes[this.scopes.Count - 1].UsingDisposeTargets.Add(resLocal);
+        }
+
+        if (hasBlock) {
+            this.LowerUsingRegion(n.B, -1, n.Span);
+            this.PopScopeWithCleanup(n.Span);
+        }
+    }
+
+    private int EnsureMonitorFunc(bool isEnter) {
+        int cached = isEnter ? this.fnMonitorEnterId : this.fnMonitorExitId;
+        if (cached >= 0) {
+            return cached;
+        }
+        string symName = isEnter ? "zan_monitor_enter" : "zan_monitor_exit";
+        int symNameId = this.Interner != null ? this.Interner.Intern(symName) : 0;
+
+        // Reuse an already-registered runtime export if compiled into the same module.
+        if (symNameId > 0) {
+            for (int f = 0; f < this.module.Funcs.Count; f = f + 1) {
+                MirFunc existing = this.module.Funcs[f];
+                if (existing != null && existing.ExternSymbolId == symNameId) {
+                    if (isEnter) { this.fnMonitorEnterId = f; } else { this.fnMonitorExitId = f; }
+                    return f;
+                }
+            }
+        }
+
+        MirFunc fn = new MirFunc(0, 0, symNameId, 0, this.Sema.Types.TypeVoid);
+        fn.IsExtern = true;
+        fn.IsStatic = true;
+        fn.ExternSymbolId = symNameId;
+        int paramNameId = this.Interner != null ? this.Interner.Intern("obj") : 0;
+        fn.AddLocal(paramNameId, this.Sema.Types.TypeNInt, true, false, false, false, false, SourceSpan.Invalid());
+        int fid = this.module.AddFunc(fn);
+        if (isEnter) { this.fnMonitorEnterId = fid; } else { this.fnMonitorExitId = fid; }
+        return fid;
+    }
+
+    private void EmitMonitorCall(bool isEnter, int handleLocal, SourceSpan span) {
+        if (handleLocal < 0) { return; }
+        int fnId = this.EnsureMonitorFunc(isEnter);
+        List<int> args = new List<int>();
+        args.Add(handleLocal);
+        int argStart = this.curFunc.AppendArgs(args);
+        this.Emit(MirInst.MakeCallDirectFunc(-1, this.Sema.Types.TypeVoid, fnId, argStart, 1, span));
+    }
+
+    private void LowerLockStmt(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int objOwnerLocal = -1;
+        int objType = this.Sema.Types.TypeObject;
+        if (n.A >= 0) {
+            int rawObj = this.LowerExpr(n.A);
+            objType = rawObj >= 0 ? this.curFunc.Locals[rawObj].TypeId : this.GetNodeTypeSubst(n.A);
+            if (objType <= 0) { objType = this.Sema.Types.TypeObject; }
+            objOwnerLocal = this.AllocTemp(objType, n.Span);
+            this.Emit(MirInst.MakeCopy(objOwnerLocal, objType, rawObj, n.Span));
+            if (this.NeedsArcType(objType)) {
+                this.Emit(MirInst.MakeArcOp(MirOp.Retain, objOwnerLocal, objType, n.Span));
+            }
+            this.FlushStmtTemps(n.Span);
+        } else {
+            objOwnerLocal = this.EmitDefaultValue(this.Sema.Types.TypeObject, n.Span);
+        }
+
+        // Convert lock object to runtime monitor handle (`nint` / `void*`) and acquire monitor.
+        int lockHandleLocal = this.AllocTemp(this.Sema.Types.TypeNInt, n.Span);
+        this.Emit(MirInst.MakeCast(lockHandleLocal, this.Sema.Types.TypeNInt, objOwnerLocal, n.Span));
+        this.EmitMonitorCall(true, lockHandleLocal, n.Span);
+
+        // Lock scope owns `lockHandleLocal` (released first) and `objOwnerLocal` (ARC-released after monitor exit).
+        this.PushScope();
+        int lockScopeDepth = this.scopes.Count - 1;
+        CleanupScope lockScope = this.scopes[lockScopeDepth];
+        this.scopeLockHandles[lockScopeDepth] = lockHandleLocal;
+        if (this.NeedsArcType(objType)) {
+            this.RegisterArcLocal(objOwnerLocal);
+        }
+
+        int frameSlotId = this.curFunc.AllocEhFrameSlot();
+        int lockBodyBB = this.curFunc.AddBlock();
+        int lockUnwindBB = this.curFunc.AddUnwindBlock();
+        int lockDoneBB = this.curFunc.AddBlock();
+
+        this.Terminate(MirTerm.MakeTryEnter(lockBodyBB, lockUnwindBB, frameSlotId, n.Span));
+
+        // Guarded lock body: inner scope sits at depth `lockScopeDepth + 1` so inner loop break/continue
+        // never unwinds the lock frame, while outer break/continue/return pops EH frame and exits monitor.
+        this.SwitchToBlock(lockBodyBB);
+        this.unwindStack.Add(new UnwindFrame(lockUnwindBB, this.scopes.Count, frameSlotId, -1, true));
+        this.PushScope();
+        this.LowerStmt(n.B);
+        this.PopScopeWithCleanup(n.Span);
+        this.unwindStack.RemoveAt(this.unwindStack.Count - 1);
+
+        if (!this.IsCurTerminated()) {
+            this.Emit(MirInst.MakeEhPop(frameSlotId, n.Span));
+            this.EmitScopeCleanup(lockScope, lockHandleLocal, -1, n.Span);
+            this.Terminate(MirTerm.MakeGoto(lockDoneBB, n.Span));
+        }
+
+        // Pop lock scope metadata now that body lowering is complete.
+        this.PopScopeOnly();
+
+        // Exception unwind path: the runtime has already recorded the pending
+        // exception into CoreEhTls.PendingExc.
+        // Release monitor + lock object ARC ref, clean outer scopes up to enclosing handler, and rethrow.
+        this.SwitchToBlock(lockUnwindBB);
+        this.Emit(MirInst.MakeLandingPad(n.Span));
+        int exLocal = this.AllocTemp(this.Sema.Types.TypeObject, n.Span);
+        this.Emit(MirInst.MakeGetException(exLocal, this.Sema.Types.TypeObject, n.Span));
+        this.EmitScopeCleanup(lockScope, lockHandleLocal, -1, n.Span);
+        int outerTargetDepth = this.unwindStack.Count > 0 ? this.unwindStack[this.unwindStack.Count - 1].ScopeDepth : 0;
+        this.EmitCleanupToDepth(outerTargetDepth, exLocal, n.Span);
+        this.Terminate(MirTerm.MakeThrow(exLocal, n.Span));
+
+        this.SwitchToBlock(lockDoneBB);
+    }
+}

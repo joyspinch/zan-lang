@@ -1,0 +1,322 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+
+namespace Zan.Game.Render3D.Modeling;
+
+// Reuse point indices across faces and list each face counterclockwise from outside.
+public sealed class QuadCage {
+    private const int MaxVertices = 65535;
+    private List<Vector4> _points = new List<Vector4>();
+    private List<int> _corners = new List<int>();
+
+    public int Point(Vector3 p, float shade = 1) {
+        if (!QuadCage.IsFinite(p) || !float.IsFinite(shade) || shade < 0 || shade > 1) {
+            throw new ArgumentException("Quad cage points must be finite and shades must be in [0,1].");
+        }
+        int index = _points.Count;
+        if (index >= MaxVertices) { throw new InvalidOperationException("Quad cage vertex limit exceeded."); }
+        _points.Add(new Vector4(p.X, p.Y, p.Z, shade));
+        return index;
+    }
+
+    public void Quad(int a, int b, int c, int d) {
+        int count = _points.Count;
+        if (a < 0 || a >= count || b < 0 || b >= count || c < 0 || c >= count || d < 0 || d >= count) {
+            throw new ArgumentException("Quad cage corner index is out of range.");
+        }
+        if (a == b || a == c || a == d || b == c || b == d || c == d) {
+            throw new ArgumentException("Quad cage faces must have four different corners.");
+        }
+        int axisA = 0, axisB = 0, first = 0;
+        QuadCage.FaceNormal(QuadCage.Position(_points[a]), QuadCage.Position(_points[b]),
+                            QuadCage.Position(_points[c]), QuadCage.Position(_points[d]), out axisA, out axisB, out first);
+        _corners.Add(a);
+        _corners.Add(b);
+        _corners.Add(c);
+        _corners.Add(d);
+    }
+
+    // Tile is measured in control-cage units. Scale changes only the output positions.
+    public Mesh3D Build(int levels, float scale, float tile) {
+        return Subdivide(levels,scale,tile,null);
+    }
+
+    // Face-varying UVs, four per control face in Quad order. Shared positions stay smooth at seams.
+    public Mesh3D BuildMapped(int levels, float scale, Vector2[] uv) {
+        if (uv == null || uv.Length != _corners.Count) {
+            throw new ArgumentException("Expected one UV per quad corner.");
+        }
+        return Subdivide(levels,scale,1,uv);
+    }
+
+    private Mesh3D Subdivide(int levels, float scale, float tile, Vector2[] uv) {
+        if (levels < 0 || !float.IsFinite(scale) || scale <= 0 || !float.IsFinite(tile) || tile <= 0) {
+            throw new ArgumentException("Quad cage needs nonnegative levels and positive finite scale and tile.");
+        }
+        if (_corners.Count == 0) { throw new InvalidOperationException("Quad cage has no faces."); }
+
+        Vector4[] points = _points.ToArray();
+        int[] corners = _corners.ToArray();
+        int[] twins = QuadCage.PairEdges(corners);
+        QuadCage.ValidateRings(points.Length, corners, twins);
+        for (int level = 0; level < levels; level++) {
+            int faceCount = corners.Length / 4;
+            // A closed quad mesh gains one point per face and two per face for the edges.
+            if (faceCount > (MaxVertices - points.Length) / 3) {
+                throw new InvalidOperationException("Quad cage subdivision exceeds the vertex limit.");
+            }
+            int[] children = new int[corners.Length * 4];
+            points = QuadCage.Refine(points, corners, twins, children);
+            if (uv != null) { uv = QuadCage.RefineUv(uv); }
+            corners = children;
+            if (level + 1 < levels) { twins = QuadCage.PairEdges(corners); }
+        }
+        return QuadCage.Emit(points, corners, scale, tile, uv);
+    }
+
+    private static Vector2[] RefineUv(Vector2[] uv) {
+        Vector2[] result = new Vector2[uv.Length*4];
+        for (int i=0; i<uv.Length; i+=4) {
+            Vector2 center = Vector2.Multiply(Vector2.Add(Vector2.Add(uv[i],uv[i+1]),Vector2.Add(uv[i+2],uv[i+3])),0.25f);
+            for (int j=0; j<4; j++) {
+                int k = 4*(i+j);
+                result[k] = uv[i+j];
+                result[k+1] = Vector2.Multiply(Vector2.Add(uv[i+j],uv[i+(j+1)%4]),0.5f);
+                result[k+2] = center;
+                result[k+3] = Vector2.Multiply(Vector2.Add(uv[i+j],uv[i+(j+3)%4]),0.5f);
+            }
+        }
+        return result;
+    }
+
+    private static int NextCorner(int i) { return i - i % 4 + (i + 1) % 4; }
+
+    private static int[] PairEdges(int[] corners) {
+        int[] twins = new int[corners.Length];
+        Dictionary<long, int> edgeStarts = new Dictionary<long, int>();
+        for (int i = 0; i < corners.Length; i++) {
+            int a = corners[i], b = corners[QuadCage.NextCorner(i)];
+            long key = ((long)Math.Min(a, b) << 16) | (long)Math.Max(a, b);
+            int other = 0;
+            if (edgeStarts.TryGetValue(key, out other)) {
+                if (twins[other] != other || corners[other] != b) {
+                    throw new InvalidOperationException("Quad cage edge needs exactly two opposite uses.");
+                }
+                twins[i] = other;
+                twins[other] = i;
+            } else {
+                edgeStarts.Add(key, i);
+                twins[i] = i;
+            }
+        }
+        for (int i = 0; i < twins.Length; i++) {
+            if (twins[i] == i) { throw new InvalidOperationException("Quad cage has an open edge."); }
+        }
+        return twins;
+    }
+
+    private static void ValidateRings(int pointCount, int[] corners, int[] twins) {
+        bool[] used = new bool[pointCount];
+        bool[] visited = new bool[corners.Length];
+        for (int i = 0; i < corners.Length; i++) {
+            if (visited[i]) { continue; }
+            int point = corners[i];
+            if (used[point]) { throw new InvalidOperationException("Quad cage point has disconnected face fans."); }
+            used[point] = true;
+            int j = i;
+            do {
+                visited[j] = true;
+                j = QuadCage.NextCorner(twins[j]);
+            } while (j != i);
+        }
+        for (int i = 0; i < pointCount; i++) {
+            if (!used[i]) { throw new InvalidOperationException("Quad cage has an unused point."); }
+        }
+    }
+
+    private static Vector4 Midpoint(Vector4 a, Vector4 b) {
+        return Vector4.Add(Vector4.Multiply(a, 0.5f), Vector4.Multiply(b, 0.5f));
+    }
+
+    private static Vector4[] Refine(Vector4[] points, int[] corners, int[] twins, int[] children) {
+        int faceStart = points.Length;
+        int faceCount = corners.Length / 4;
+        int nextEdge = faceStart + faceCount;
+        Vector4[] next = new Vector4[faceStart + 3 * faceCount];
+        int[] edgePoints = new int[corners.Length];
+        int[] valence = new int[faceStart];
+        for (int i = 0; i < corners.Length; i++) { valence[corners[i]]++; }
+        for (int i = 0; i < corners.Length; i += 4) {
+            Vector4 ab = QuadCage.Midpoint(points[corners[i]], points[corners[i + 1]]);
+            Vector4 cd = QuadCage.Midpoint(points[corners[i + 2]], points[corners[i + 3]]);
+            next[faceStart + i / 4] = QuadCage.Midpoint(ab, cd);
+        }
+        for (int i = 0; i < corners.Length; i++) {
+            int a = corners[i], b = corners[QuadCage.NextCorner(i)];
+            Vector4 face = next[faceStart + i / 4];
+            int twin = twins[i];
+            if (i < twin) {
+                Vector4 opposite = next[faceStart + twin / 4];
+                next[nextEdge] = QuadCage.Midpoint(QuadCage.Midpoint(points[a], points[b]),
+                                                  QuadCage.Midpoint(face, opposite));
+                edgePoints[i] = nextEdge;
+                edgePoints[twin] = nextEdge;
+                nextEdge++;
+            }
+            // (F + 2R + (n-3)P)/n = (F + mean(neighbors) + (n-2)P)/n.
+            float n = (float)valence[a];
+            float weight = 1.0f / (n * n);
+            Vector4 contribution = Vector4.Add(Vector4.Multiply(face, weight), Vector4.Multiply(points[b], weight));
+            next[a] = Vector4.Add(next[a], contribution);
+        }
+        for (int i = 0; i < faceStart; i++) {
+            next[i] = Vector4.Add(next[i], Vector4.Multiply(points[i], 1.0f - 2.0f / (float)valence[i]));
+        }
+        for (int i = 0; i < corners.Length; i++) {
+            int offset = 4 * i;
+            children[offset] = corners[i];
+            children[offset + 1] = edgePoints[i];
+            children[offset + 2] = faceStart + i / 4;
+            children[offset + 3] = edgePoints[i - i % 4 + (i + 3) % 4];
+        }
+        return next;
+    }
+
+    private static Vector3 Position(Vector4 p) { return new Vector3(p.X, p.Y, p.Z); }
+
+    private static bool IsFinite(Vector3 p) {
+        return float.IsFinite(p.X) && float.IsFinite(p.Y) && float.IsFinite(p.Z);
+    }
+
+    private static int MainAxis(double x, double y, double z) {
+        double ax = Math.Abs(x), ay = Math.Abs(y), az = Math.Abs(z);
+        if (ax >= ay && ax >= az) { return 0; }
+        return ay >= az ? 1 : 2;
+    }
+
+    private static Vector3 FaceNormal(Vector3 a, Vector3 b, Vector3 c, Vector3 d,
+                                      out int axisA, out int axisB, out int first) {
+        axisA = 0;
+        axisB = 0;
+        first = 0;
+        for (int offset = 0; offset < 2; offset++) {
+            // Double cross products stay well scaled even when positions are tiny in render units.
+            double bx = (double)b.X - a.X, by = (double)b.Y - a.Y, bz = (double)b.Z - a.Z;
+            double cx = (double)c.X - a.X, cy = (double)c.Y - a.Y, cz = (double)c.Z - a.Z;
+            double dx = (double)d.X - a.X, dy = (double)d.Y - a.Y, dz = (double)d.Z - a.Z;
+            double xA = by * cz - bz * cy, yA = bz * cx - bx * cz, zA = bx * cy - by * cx;
+            double xB = cy * dz - cz * dy, yB = cz * dx - cx * dz, zB = cx * dy - cy * dx;
+            double lenA = Math.Sqrt(xA * xA + yA * yA + zA * zA);
+            double lenB = Math.Sqrt(xB * xB + yB * yB + zB * zB);
+            if (lenA > 0 && lenB > 0 && xA * xB + yA * yB + zA * zB > -0.999999999999 * lenA * lenB) {
+                double x = xA + xB, y = yA + yB, z = zA + zB;
+                // Prefer a common projection that gives both triangles nonzero, consistent UV area.
+                double sharedX = xA * xB > 0 ? x : 0, sharedY = yA * yB > 0 ? y : 0, sharedZ = zA * zB > 0 ? z : 0;
+                if (sharedX != 0 || sharedY != 0 || sharedZ != 0) {
+                    axisA = QuadCage.MainAxis(sharedX, sharedY, sharedZ);
+                    axisB = axisA;
+                } else {
+                    axisA = QuadCage.MainAxis(xA, yA, zA);
+                    axisB = QuadCage.MainAxis(xB, yB, zB);
+                }
+                first = offset;
+                double len = Math.Sqrt(x * x + y * y + z * z);
+                return new Vector3((float)(x / len), (float)(y / len), (float)(z / len));
+            }
+            // The other diagonal can triangulate a concave quad without reversing either triangle.
+            Vector3 start = a;
+            a = b; b = c; c = d; d = start;
+        }
+        throw new ArgumentException("Quad cage contains a collapsed or folded face.");
+    }
+
+    private static Mesh3D Emit(Vector4[] points, int[] corners, float scale, float tile, Vector2[] uv) {
+        Vector3[] positions = new Vector3[points.Length];
+        Vector3[] normals = new Vector3[points.Length];
+        int[] axes = new int[corners.Length / 2];
+        int[] firstCorners = new int[corners.Length / 4];
+        for (int i = 0; i < points.Length; i++) {
+            positions[i] = Vector3.Multiply(QuadCage.Position(points[i]), scale);
+            if (!QuadCage.IsFinite(positions[i])) { throw new ArgumentException("Quad cage scaled position is not finite."); }
+        }
+        for (int i = 0; i < corners.Length; i += 4) {
+            int axisA = 0, axisB = 0, first = 0;
+            Vector3 normal = QuadCage.FaceNormal(positions[corners[i]], positions[corners[i + 1]],
+                                                positions[corners[i + 2]], positions[corners[i + 3]],
+                                                out axisA, out axisB, out first);
+            axes[i / 2] = axisA;
+            axes[i / 2 + 1] = axisB;
+            firstCorners[i / 4] = first;
+            for (int j = i; j < i + 4; j++) {
+                int vertex = corners[j];
+                normals[vertex] = Vector3.Add(normals[vertex], normal);
+            }
+        }
+        for (int i = 0; i < normals.Length; i++) {
+            Vector3 n = normals[i];
+            float max = Math.Max(Math.Abs(n.X), Math.Max(Math.Abs(n.Y), Math.Abs(n.Z)));
+            if (max == 0) { throw new ArgumentException("Quad cage face normals cancel at a point."); }
+            // Normalize has a length cutoff. Rescale so the largest component has magnitude one.
+            normals[i] = Vector3.Normalize(new Vector3(n.X / max, n.Y / max, n.Z / max));
+        }
+
+        Mesh3D mesh = new Mesh3D();
+        // A projection seam can split the index while retaining the welded position and normal.
+        int[] emitted = new int[(uv == null ? 3 : 1)*points.Length];
+        int[] previous = uv == null ? null : new int[Math.Min(corners.Length,MaxVertices)];
+        Vector2[] mapped = uv == null ? null : new Vector2[previous.Length];
+        int[] triangleCorners = new int[] { 0, 1, 2, 0, 2, 3 };
+        int[] indices = new int[6];
+        for (int i = 0; i < corners.Length; i += 4) {
+            for (int j = 0; j < 6; j++) {
+                int corner = i + (triangleCorners[j] + firstCorners[i / 4]) % 4;
+                int point = corners[corner];
+                int axis = axes[i / 2 + j / 3];
+                int slot = uv == null ? 3 * point + axis : point;
+                int index = emitted[slot];
+                if (uv != null) {
+                    while (index != 0 && (mapped[index-1].X != uv[corner].X || mapped[index-1].Y != uv[corner].Y)) {
+                        index = previous[index-1];
+                    }
+                }
+                if (index == 0) {
+                    if (mesh.VertexCount() >= MaxVertices) {
+                        throw new InvalidOperationException("Quad cage UV seams exceed the vertex limit.");
+                    }
+                    Vector4 p = points[point];
+                    float u = (axis == 0 ? p.Y : axis == 1 ? p.Z : p.X) / tile;
+                    float v = (axis == 0 ? p.Z : axis == 1 ? p.X : p.Y) / tile;
+                    if (uv != null) { u = uv[corner].X; v = uv[corner].Y; }
+                    if (!float.IsFinite(u) || !float.IsFinite(v)) { throw new ArgumentException("Quad cage UV is not finite."); }
+                    Vector3 pos = positions[point], n = normals[point];
+                    float shade = Math.Clamp(p.W, 0.0f, 1.0f);
+                    index = mesh.VertexC(pos.X, pos.Y, pos.Z, n.X, n.Y, n.Z, u, v, shade, shade, shade, 1.0f) + 1;
+                    if (uv != null) {
+                        previous[index-1] = emitted[slot];
+                        mapped[index-1] = uv[corner];
+                    }
+                    emitted[slot] = index;
+                }
+                indices[j] = index - 1;
+            }
+            if (uv != null) {
+                float area = 0;
+                for (int k=0; k<6; k+=3) {
+                    Vector2 a = mapped[indices[k]];
+                    Vector2 b = mapped[indices[k+1]];
+                    Vector2 c = mapped[indices[k+2]];
+                    float cross = (b.X-a.X)*(c.Y-a.Y)-(b.Y-a.Y)*(c.X-a.X);
+                    if (!float.IsFinite(cross) || cross == 0 || (k != 0 && (cross < 0) != (area < 0))) {
+                        throw new ArgumentException("Collapsed or folded quad UVs.");
+                    }
+                    area = cross;
+                }
+            }
+            mesh.Triangle(indices[0], indices[1], indices[2]);
+            mesh.Triangle(indices[3], indices[4], indices[5]);
+        }
+        return mesh;
+    }
+}

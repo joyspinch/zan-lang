@@ -1,0 +1,850 @@
+using System;
+using System.Numerics;
+using System.Runtime.Intrinsics;
+
+namespace System.Text;
+
+// 跨平台文本编码与转换工具。
+// 使用各平台均可用的 C 运行时函数。
+public class Encoding {
+    public Encoding() {}
+
+    // 将 double 转换为字符串。
+    public static string DoubleToString(double val) {
+        return "" + val;
+    }
+
+    // 整数/浮点解析不再在本类提供。三个保留入口的分工：
+    // - 严格契约：内建 int.Parse / int.TryParse（失败抛FormatException / 返回 false）
+    // - C 前缀语义不抛：string 扩展 s.ToInt32() / s.ToInt64() / s.ToDouble()
+    //   （StringExtensions，strtoll/strtod 直呼，null 安全）
+    // - 零分配显式默认值：StringView.ToInt32(dflt) / ToInt64(dflt)
+
+    // 获取 UTF-8 字符串的字节数。Zan 字符串本身就是 UTF-8 字节串，
+    // 故字节数恒等于 <c>text.Length</c>（曾走 strlen，内嵌 NUL 时被
+    // 截断少计——ZanDb 线框长度/哈希输入用 NUL 时出错）。null 收敛为 0。
+    // extern 裸串（C 字符串）场景请直接用 strlen。
+    public static int GetByteCount(string text) {
+        if (text == null) { return 0; }
+        return text.Length;
+    }
+
+    private static Utf8Encoding s_utf8 = new Utf8Encoding();
+    private static AsciiEncoding s_ascii = new AsciiEncoding();
+
+    // UTF-8 编码入口（C# Encoding.UTF8 的对应形态）。
+    // 返回 Utf8Encoding 实例，提供面向对象的 GetBytes/GetString 实例调用。
+    public static Utf8Encoding UTF8 {
+        get {
+            return Encoding.s_utf8;
+        }
+    }
+
+    // 7 位 ASCII 编码：码点 >0x7F 编码/解码均替为 '?'（.NET 口径）。
+    // 返回 AsciiEncoding 实例，其 GetBytes/GetString/GetByteCount 实例方法
+    // 遮蔽基类同签名静态成员；裸类静态 Encoding.GetBytes 仍为 UTF-8。
+    public static AsciiEncoding ASCII {
+        get {
+            return Encoding.s_ascii;
+        }
+    }
+
+    public static Encoding Default {
+        get {
+            return Encoding.s_utf8;
+        }
+    }
+
+    // 把字符串编码为 UTF-8 字节（等价 s.ToBytes()，null 收敛为
+    // 空串）。返回的 byte[] 长度即字节数。
+    public static byte[] GetBytes(string text) {
+        if (text == null) { text = ""; }
+        return text.ToBytes();
+    }
+
+    // 把 UTF-8 字节解码为字符串：从 <paramref name="offset"/>
+    // 起取 <paramref name="count"/> 个字节。非法字节序列（截断的多字节
+    // 头、10xxxxxx 续字节落单）逐个替换为 U+FFFD，与 C#
+    // Encoding.UTF8.GetString 的宽松替换行为一致，绝不产生越界读取。
+    // count 会被夹进 [0, 剩余字节]，负 offset 收敛为 0。
+    public static string GetString(byte[] bytes, int offset, int count) {
+        if (bytes == null) { return ""; }
+        int alen = bytes.Length;
+        if (offset < 0) { offset = 0; }
+        if (offset > alen) { offset = alen; }
+        int avail = alen - offset;
+        if (count < 0) { count = 0; }
+        if (count > avail) { count = avail; }
+        if (count == 0) { return ""; }
+
+        // 硬件加速 Fast-Path：利用 AVX2/SSE 向量化极速判定整块是否为纯 ASCII。
+        // 若为纯 ASCII（90% 以上文本/JSON/配置/网络包），直接底层单次 memcpy 物化字符串，
+        // 彻底消除 StringBuilder 循环与逐字字符串分配。
+        if (bytes.IsAscii(offset, count)) {
+            return bytes.ToStr(offset, count);
+        }
+
+        // 零分配 UTF-8 合法性验证 + 批量 span 冲刷：
+        // 100% 合法 UTF-8（绝大多数中文业务报文/JSON/HTML）走零堆分配验证循环后单次 ToStr 整体拷贝；
+        // 仅在真正出现非法字节时才惰性创建 StringBuilder，并按连续合法区间用 StringView 批量冲刷。
+        StringBuilder sb = null;
+        string repl = null;
+        nint bp = (nint)bytes;
+        int validStart = offset;
+        int i = offset;
+        int end = offset + count;
+        while (i < end) {
+            int b0 = bytes[i] & 255;
+            if (b0 < 128) {
+                i = i + 1;
+                while (i < end && (bytes[i] & 255) < 128) {
+                    i = i + 1;
+                }
+                continue;
+            }
+            bool ok = false;
+            int step = 1;
+            if (b0 >= 194 && b0 <= 223) {
+                if (i + 1 < end) {
+                    int b1 = bytes[i + 1] & 255;
+                    if ((b1 & 192) == 128) {
+                        ok = true;
+                        step = 2;
+                    }
+                }
+            } else if (b0 >= 224 && b0 <= 239) {
+                if (i + 2 < end) {
+                    int b1 = bytes[i + 1] & 255;
+                    int b2 = bytes[i + 2] & 255;
+                    if ((b1 & 192) == 128 && (b2 & 192) == 128) {
+                        // 排除过短编码 (< 0x800: b0==0xE0 && b1<0xA0) 与 UTF-16 代理区 (0xD800..0xDFFF: b0==0xED && b1>=0xA0)
+                        if (!((b0 == 224 && b1 < 160) || (b0 == 237 && b1 >= 160))) {
+                            ok = true;
+                            step = 3;
+                        }
+                    }
+                }
+            } else if (b0 >= 240 && b0 <= 244) {
+                if (i + 3 < end) {
+                    int b1 = bytes[i + 1] & 255;
+                    int b2 = bytes[i + 2] & 255;
+                    int b3 = bytes[i + 3] & 255;
+                    if ((b1 & 192) == 128 && (b2 & 192) == 128 && (b3 & 192) == 128) {
+                        // 排除过短编码 (< 0x10000: b0==0xF0 && b1<0x90) 与超上限 (> 0x10FFFF: b0==0xF4 && b1>=0x90)
+                        if (!((b0 == 240 && b1 < 144) || (b0 == 244 && b1 >= 144))) {
+                            ok = true;
+                            step = 4;
+                        }
+                    }
+                }
+            }
+            if (ok) {
+                i = i + step;
+                continue;
+            }
+            // 非法字节：冲刷此前合法区间并写入 U+FFFD
+            if (sb == null) {
+                sb = new StringBuilder(count + 16);
+                repl = Utf8FromCodePoint(65533);
+            }
+            if (i > validStart) {
+                sb.Append(new StringView(bp + (nint)validStart, i - validStart));
+            }
+            sb.Append(repl);
+            i = i + 1;
+            validStart = i;
+        }
+        if (sb == null) {
+            return bytes.ToStr(offset, count);
+        }
+        if (end > validStart) {
+            sb.Append(new StringView(bp + (nint)validStart, end - validStart));
+        }
+        return sb.ToString();
+    }
+
+    // GetString(bytes, 0, bytes.Length) 的便捷形态。
+    public static string GetString(byte[] bytes) {
+        if (bytes == null) { return ""; }
+        return GetString(bytes, 0, bytes.Length);
+    }
+
+    // 将字节值转换为十六进制字符串（两个字符）。
+    public static string ByteToHex(int b) {
+        byte[] s = new byte[2];
+        int hi = (b >> 4) & 15;
+        int lo = b & 15;
+        s[0] = (byte)(hi < 10 ? hi + 48 : hi + 87);
+        s[1] = (byte)(lo < 10 ? lo + 48 : lo + 87);
+        return s.ToStr(0, 2);
+    }
+
+    // 单个十六进制数字的值（0-9、a-f、A-F），非法时返回 -1。
+    public static int HexDigit(int c) {
+        if (c >= 48 && c <= 57) { return c - 48; }
+        if (c >= 97 && c <= 102) { return c - 87; }
+        if (c >= 65 && c <= 70) { return c - 55; }
+        return -1;
+    }
+
+    // 构造包含给定字节值的单字符字符串。
+    public static string CharFromCode(int code) {
+        byte[] s = new byte[2];
+        s[0] = (byte)(code & 255);
+        return s.ToStr(0, 1);
+    }
+
+    // 把一个 Unicode 码点编码为 UTF-8 字节序列（1-4 字节）。
+    // 码点越界或落在代理区时用替换字符 U+FFFD，因此结果
+    // 始终是合法 UTF-8。JSON 的 <c>\uXXXX</c> 解码走这里。
+    public static string Utf8FromCodePoint(int code) {
+        int cp = code;
+        if (cp < 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343)) { cp = 65533; }
+        byte[] b = new byte[5];
+        int n = 0;
+        if (cp < 128) {
+            b[0] = (byte)cp;
+            n = 1;
+        } else if (cp < 2048) {
+            b[0] = (byte)(192 | (cp >> 6));
+            b[1] = (byte)(128 | (cp & 63));
+            n = 2;
+        } else if (cp < 65536) {
+            b[0] = (byte)(224 | (cp >> 12));
+            b[1] = (byte)(128 | ((cp >> 6) & 63));
+            b[2] = (byte)(128 | (cp & 63));
+            n = 3;
+        } else {
+            b[0] = (byte)(240 | (cp >> 18));
+            b[1] = (byte)(128 | ((cp >> 12) & 63));
+            b[2] = (byte)(128 | ((cp >> 6) & 63));
+            b[3] = (byte)(128 | (cp & 63));
+            n = 4;
+        }
+        return b.ToStr(0, n);
+    }
+
+    // ---- A67 字节×码点：解码侧 API。string 按字节索引（Length 即字节
+    // 数），s[i] 取的是 UTF-8 编码字节；文本层的"第 N 个字符"用下面
+    // 这组。字节语义不受影响，存量代码零破坏。
+
+    // 从字节偏移 <paramref name="byteIndex"/> 起无分配解码一个
+    // Unicode 码点。返回 64 位复合值：
+    // 高 32 位为占用的字节数（1-4），低 32 位为码点值（0-1114111）。
+    // 越界返回 0L。非法序列返回 (1L << 32) | 65533L。
+    // 寄存器直接返回，绝无 heap 数组分配开销。
+    public static long DecodeCodePointFast(string s, int byteIndex) {
+        if (s == null) { return 0L; }
+        int n = s.Length;
+        if (byteIndex < 0 || byteIndex >= n) { return 0L; }
+        int b0 = s[byteIndex] & 255;
+        if (b0 < 128) {
+            return (1L << 32) | (long)b0;
+        }
+        int need = 0;
+        int cp = 0;
+        if (b0 >= 194 && b0 <= 223) { need = 1; cp = b0 & 31; }
+        else if (b0 >= 224 && b0 <= 239) { need = 2; cp = b0 & 15; }
+        else if (b0 >= 240 && b0 <= 244) { need = 3; cp = b0 & 7; }
+        if (need == 0 || byteIndex + need > n - 1) {
+            return (1L << 32) | 65533L;
+        }
+        int k = 1;
+        while (k <= need) {
+            int bx = s[byteIndex + k] & 255;
+            if ((bx & 192) != 128) {
+                return (1L << 32) | 65533L;
+            }
+            cp = (cp << 6) | (bx & 63);
+            k = k + 1;
+        }
+        int min = need == 1 ? 128 : (need == 2 ? 2048 : 65536);
+        if (cp < min || cp > 1114111 || (cp >= 55296 && cp <= 57343)) {
+            return (1L << 32) | 65533L;
+        }
+        return ((long)(need + 1) << 32) | (long)cp;
+    }
+
+    // 从字节偏移 <paramref name="byteIndex"/> 起解码一个
+    // Unicode 码点，写入 <paramref name="cpOut"/>（长度 ≥1 的 int 数组
+    // ——Zan 无出参，借用数组回传）并返回该码点占用的字节数
+    // （1-4）。byteIndex 越界返回 0，cpOut[0] 不动。非法序列
+    // （截断的多字节头、落单续字节、过长编码）返回 1、
+    // cpOut[0] = U+FFFD，与 <see cref="GetString"/> 的替换行为一致。
+    public static int DecodeCodePoint(string s, int byteIndex, int[] cpOut) {
+        long res = Encoding.DecodeCodePointFast(s, byteIndex);
+        if (res == 0L) { return 0; }
+        if (cpOut != null && cpOut.Length > 0) {
+            cpOut[0] = (int)(res & 0xFFFFFFFFL);
+        }
+        return (int)(res >> 32);
+    }
+
+    // 从字节偏移 <paramref name="byteIndex"/> 起解码一个码点
+    // 并直接编码回 1-4 字节 UTF-8 字符串（等价 DecodeCodePoint 后接
+    // Utf8FromCodePoint）。非法序列收敛为 U+FFFD 单字符。
+    public static string RuneAt(string s, int byteIndex) {
+        long res = Encoding.DecodeCodePointFast(s, byteIndex);
+        if (res == 0L) { return ""; }
+        return Encoding.Utf8FromCodePoint((int)(res & 0xFFFFFFFFL));
+    }
+
+    // 字符串中的码点个数（≠ Length 字节数，非 ASCII 时更
+    // 小）。非法序列按 1 码点计。
+    public static int CodePointCount(string s) {
+        if (s == null || s.Length == 0) { return 0; }
+        int n = s.Length;
+        if (NativeMemory.IsAscii((nint)s, n)) { return n; }
+        int count = 0;
+        int i = 0;
+        while (i < n) {
+            int step = (int)(Encoding.DecodeCodePointFast(s, i) >> 32);
+            i = i + (step > 0 ? step : 1);
+            count = count + 1;
+        }
+        return count;
+    }
+
+    // 取第 <paramref name="runeIndex"/> 个码点（0 起），
+    // 编码为 UTF-8 字符串返回；越界返回空串。O(n) 顺序扫描。
+    public static string RuneFromIndex(string s, int runeIndex) {
+        if (s == null || runeIndex < 0) { return ""; }
+        int n = s.Length;
+        int i = 0;
+        int seen = 0;
+        while (i < n) {
+            long res = Encoding.DecodeCodePointFast(s, i);
+            int step = (int)(res >> 32);
+            if (seen == runeIndex) {
+                return Encoding.Utf8FromCodePoint((int)(res & 0xFFFFFFFFL));
+            }
+            i = i + (step > 0 ? step : 1);
+            seen = seen + 1;
+        }
+        return "";
+    }
+
+    // 对字符串进行 URL 编码。单次字节缓冲直写，零中间 string 分配。
+    public static string UrlEncode(string text) {
+        if (text == null) { return ""; }
+        int len = text.Length;
+        int i = 0;
+        for (; i < len; i = i + 1) {
+            int c = text[i] & 255;
+            if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+                  (c >= 48 && c <= 57) || c == 45 || c == 95 ||
+                  c == 46 || c == 126)) { break; }
+        }
+        if (i == len) { return text; }
+        if ((long)len * 3L > 2147483591L) {
+            throw new ArgumentException("Encoding.UrlEncode: input too large");
+        }
+        byte[] outBuf = new byte[len * 3];
+        if (i > 0) { NativeMemory.PutString((nint)outBuf, 0, text, i); }
+        int di = i;
+        while (i < len) {
+            int c = text[i] & 255;
+            if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+                (c >= 48 && c <= 57) || c == 45 || c == 95 ||
+                c == 46 || c == 126) {
+                outBuf[di] = (byte)c;
+                di = di + 1;
+            } else if (c == 32) {
+                outBuf[di] = 43;  // '+'
+                di = di + 1;
+            } else {
+                int hi = (c >> 4) & 15;
+                int lo = c & 15;
+                outBuf[di] = 37;  // '%'
+                outBuf[di + 1] = (byte)(hi < 10 ? hi + 48 : hi + 87);
+                outBuf[di + 2] = (byte)(lo < 10 ? lo + 48 : lo + 87);
+                di = di + 3;
+            }
+            i = i + 1;
+        }
+        return outBuf.ToStr(0, di);
+    }
+
+    // 对 application/x-www-form-urlencoded 字符串进行 URL 解码：
+    // '+' 变为空格，每个 %XX 转义解码为其对应字节。
+    // 格式错误的转义原样保留。单次字节缓冲直写，零中间 string 分配。
+    public static string UrlDecode(string text) {
+        if (text == null) { return ""; }
+        int len = text.Length;
+        int i = 0;
+        for (; i < len; i = i + 1) {
+            int c = text[i] & 255;
+            if (c == 43 || c == 37) { break; }
+        }
+        if (i == len) { return text; }
+        byte[] outBuf = new byte[len];
+        if (i > 0) { NativeMemory.PutString((nint)outBuf, 0, text, i); }
+        int di = i;
+        while (i < len) {
+            int c = text[i] & 255;
+            if (c == 43) {
+                outBuf[di] = 32;  // ' '
+                di = di + 1;
+                i = i + 1;
+            } else if (c == 37 && i + 2 < len) {
+                int h = Encoding.HexDigit(text[i + 1] & 255);
+                int l = Encoding.HexDigit(text[i + 2] & 255);
+                if (h >= 0 && l >= 0) {
+                    outBuf[di] = (byte)((h << 4) | l);
+                    di = di + 1;
+                    i = i + 3;
+                } else {
+                    outBuf[di] = 37;
+                    di = di + 1;
+                    i = i + 1;
+                }
+            } else {
+                outBuf[di] = (byte)c;
+                di = di + 1;
+                i = i + 1;
+            }
+        }
+        return outBuf.ToStr(0, di);
+    }
+
+    // 对文本转义，以便安全嵌入 HTML 元素或属性
+    // 内容（&lt; &gt; &amp; &quot; &#39;）。使用 StringView 切片，零中间子串分配。
+    public static string HtmlEncode(string text) {
+        if (text == null) { return ""; }
+        int len = text.Length;
+        int i = 0;
+        for (; i < len; i = i + 1) {
+            int c = text[i] & 255;
+            if (c == 60 || c == 62 || c == 38 || c == 34 || c == 39) { break; }
+        }
+        if (i == len) { return text; }
+        StringBuilder sb = new StringBuilder(len + 32);
+        nint tp = (nint)text;
+        if (i > 0) { sb.Append(new StringView(tp, i)); }
+        while (i < len) {
+            int c = text[i] & 255;
+            if (c == 60) { sb.Append("&lt;"); }
+            else if (c == 62) { sb.Append("&gt;"); }
+            else if (c == 38) { sb.Append("&amp;"); }
+            else if (c == 34) { sb.Append("&quot;"); }
+            else if (c == 39) { sb.Append("&#39;"); }
+            else {
+                int run = i + 1;
+                while (run < len) {
+                    int c2 = text[run] & 255;
+                    if (c2 == 60 || c2 == 62 || c2 == 38 || c2 == 34 || c2 == 39) { break; }
+                    run = run + 1;
+                }
+                sb.Append(new StringView(tp + (nint)i, run - i));
+                i = run;
+                continue;
+            }
+            i = i + 1;
+        }
+        return sb.ToString();
+    }
+
+    // 返回首个需要转义的字节偏移。UTF-8 高位字节不参与 JSON 转义。
+    private static int FindJsonEscape(string text, int pos, int len) {
+        if (len - pos >= 16) {
+            Vector128 quote = Vector128.Create((byte)34);
+            Vector128 backslash = Vector128.Create((byte)92);
+            Vector128 highBits = Vector128.Create((byte)0xE0);
+            while (len - pos >= 16) {
+                Vector128 chunk = Vector128.Load((nint)text + (nint)pos);
+                Vector128 special = Vector128.Or(Vector128.Equals(chunk, quote), Vector128.Equals(chunk, backslash));
+                Vector128 control = Vector128.Equals(Vector128.And(chunk, highBits), Vector128.Zero);
+                int mask = Vector128.ExtractMostSignificantBits(Vector128.Or(special, control));
+                if (mask != 0) { return pos + BitOperations.TrailingZeroCount(mask); }
+                pos += 16;
+            }
+        }
+        Span<byte> bytes = new Span<byte>((nint)text, len);
+        while (pos < len) {
+            int c = bytes[pos];
+            if (c < 32 || c == 34 || c == 92) { break; }
+            pos++;
+        }
+        return pos;
+    }
+
+    private const string JsonShortEscapes = "\\\"\\\\\\n\\r\\t\\b\\f";
+
+    // Offset into JsonShortEscapes, or -1 for a six-byte Unicode escape.
+    private static int JsonEscapeOffset(int c) {
+        if (c == 34) { return 0; }
+        if (c == 92) { return 2; }
+        if (c == 10) { return 4; }
+        if (c == 13) { return 6; }
+        if (c == 9) { return 8; }
+        if (c == 8) { return 10; }
+        if (c == 12) { return 12; }
+        return -1;
+    }
+
+    private static void JsonEscapeRangeFrom(StringBuilder sb, string text, int start, int pos, int end) {
+        while (pos < end) {
+            if (pos > start) { sb.Append(new StringView((nint)text + (nint)start, pos - start)); }
+            int c = text[pos] & 255;
+            int code = Encoding.JsonEscapeOffset(c);
+            if (code >= 0) {
+                sb.Append(new StringView((nint)JsonShortEscapes + (nint)code, 2));
+            } else {
+                sb.Append(c < 16 ? "\\u000" : "\\u001");
+                string digits = "0123456789abcdef";
+                sb.Append(new StringView((nint)digits + (nint)(c & 15), 1));
+            }
+            start = pos + 1;
+            pos = Encoding.FindJsonEscape(text, start, end);
+        }
+        if (start < end) { sb.Append(new StringView((nint)text + (nint)start, end - start)); }
+    }
+
+    // 按 RFC 8259 写入字符串切片内容（零子串分配，SIMD 扫描并转义控制字符/引号/反斜杠）。
+    public static void JsonEscapeSliceTo(StringBuilder sb, string text, int offset, int count) {
+        if (sb == null || text == null || count <= 0 || offset < 0 || offset > text.Length - count) { return; }
+        int end = offset + count;
+        int pos = Encoding.FindJsonEscape(text, offset, end);
+        if (pos == end) {
+            sb.Append(new StringView((nint)text + (nint)offset, count));
+            return;
+        }
+        Encoding.JsonEscapeRangeFrom(sb, text, offset, pos, end);
+    }
+
+    // 返回不含引号的 UTF-8 字节数。空间不足时可能已写入前缀，扩容后从 offset 重试。
+    public static int JsonEscapeToBytes(byte[] dest, int offset, string text) {
+        if (dest == null || offset < 0 || offset > dest.Length) { throw new ArgumentException("Invalid JSON output offset"); }
+        if (text == null || text.Length == 0) { return 0; }
+        int len = text.Length;
+        int start = 0;
+        long written = 0;
+        int available = dest.Length - offset;
+        while (start < len) {
+            int first = text[start] & 255;
+            int pos = (first < 32 || first == 34 || first == 92) ? start : Encoding.FindJsonEscape(text, start, len);
+            int run = pos - start;
+            if (run > 0 && written + run <= available) {
+                NativeMemory.Copy((nint)dest + (nint)offset + (nint)written, (nint)text + (nint)start, run);
+            }
+            written += run;
+            if (pos == len) { break; }
+            int c = text[pos] & 255;
+            int code = Encoding.JsonEscapeOffset(c);
+            int width = code < 0 ? 6 : 2;
+            if (written + width <= available) {
+                int at = offset + (int)written;
+                dest[at] = 92;
+                dest[at + 1] = (byte)(code < 0 ? 117 : JsonShortEscapes[code + 1]);
+                if (width == 6) {
+                    dest[at + 2] = 48;
+                    dest[at + 3] = 48;
+                    dest[at + 4] = (byte)(c < 16 ? 48 : 49);
+                    dest[at + 5] = (byte)"0123456789abcdef"[c & 15];
+                }
+            }
+            written += width;
+            start = pos + 1;
+        }
+        if (written > 2147483647L) { throw new ArgumentException("JSON string too long"); }
+        return (int)written;
+    }
+
+    // 按 RFC 8259 写入字符串内容，外层引号由调用方提供。
+    public static void JsonEscapeTo(StringBuilder sb, string text) {
+        if (sb == null || text == null || text.Length == 0) { return; }
+        int len = text.Length;
+        int pos = Encoding.FindJsonEscape(text, 0, len);
+        if (pos == len) { sb.Append(text); return; }
+        Encoding.JsonEscapeRangeFrom(sb, text, 0, pos, len);
+    }
+
+    // 无需转义时直接返回原串。
+    public static string JsonEscape(string text) {
+        if (text == null || text.Length == 0) { return ""; }
+        int len = text.Length;
+        int pos = Encoding.FindJsonEscape(text, 0, len);
+        if (pos == len) { return text; }
+        StringBuilder sb = new StringBuilder(len + 16);
+        Encoding.JsonEscapeRangeFrom(sb, text, 0, pos, len);
+        return sb.ToString();
+    }
+
+    // 转义 XML/HTML 文本中的 & < >，以及双引号属性中的 "。
+    // stripControls 丢弃 XML 1.0 禁用的 C0 控制字符，保留 \t \n \r。
+    // 无需转义时直接返回原字符串。
+    public static string XmlEscape(string text, bool forAttribute, bool stripControls) {
+        if (text == null || text.Length == 0) { return ""; }
+        StringBuilder sb = null;
+        int start = 0;
+        int len = text.Length;
+        for (int i = 0; i < len; i = i + 1) {
+            int c = text[i] & 255;
+            string replacement = "";
+            if (c == 38) { replacement = "&amp;"; }
+            else if (c == 60) { replacement = "&lt;"; }
+            else if (c == 62) { replacement = "&gt;"; }
+            else if (forAttribute && c == 34) { replacement = "&quot;"; }
+            else if (stripControls && c < 32 && c != 9 && c != 10 && c != 13) { replacement = ""; }
+            else { continue; }
+
+            if (sb == null) { sb = new StringBuilder(); }
+            if (start < i) { sb.Append(new StringView((nint)text + (nint)start, i - start)); }
+            sb.Append(replacement);
+            start = i + 1;
+        }
+        if (sb == null) { return text; }
+        if (start < len) { sb.Append(new StringView((nint)text + (nint)start, len - start)); }
+        return sb.ToString();
+    }
+
+    // 对字符串进行 Base64 编码。
+    public static string Base64Encode(string text) {
+        if (text == null || text.Length == 0) { return ""; }
+        string hw = NativeMemory.Base64Encode((nint)text, (long)text.Length);
+        if (hw != null) { return hw; }
+        return System.Convert.ToBase64String(text.ToBytes());
+    }
+
+    // 对 <paramref name="data"/> 中的前 <paramref name="len"/> 个原始字节做 Base64 编码。
+    // 二进制安全：长度显式给出，因此嵌入的
+    // NUL 字节（如 SHA-1 摘要）会被编码，而不会像
+    // 基于 strlen 的 <see cref="Base64Encode"/> 那样被截断。
+    public static string Base64EncodeBytes(string data, int len) {
+        if (data == null || len <= 0) { return ""; }
+        string hw = NativeMemory.Base64Encode((nint)data, (long)len);
+        if (hw != null) { return hw; }
+        byte[] b = new byte[len];
+        NativeMemory.PutString((nint)b, 0, data, len);
+        return System.Convert.ToBase64String(b);
+    }
+
+    // 单个 base64 字符的 6 位值；'=' 为 -2，
+    // 其他非 base64 字符为 -1。
+    public static int Base64Digit(int c) {
+        if (c >= 65 && c <= 90) { return c - 65; }  // A-Z
+        if (c >= 97 && c <= 122) { return c - 71; }  // a-z -> 26..51
+        if (c >= 48 && c <= 57) { return c + 4; }  // 0-9 -> 52..61
+        if (c == 43 || c == 45) { return 62; }  // '+' 及 URL 变体 '-'
+        if (c == 47 || c == 95) { return 63; }  // '/' 及 URL 变体 '_'
+        if (c == 61) { return -2; }  // '='
+        return -1;
+    }
+
+    // 解码 base64 文本为原始字节。返回 <c>byte[]</c> 而非
+    // 字符串：Zan 字符串以 NUL 结尾，任何含 0x00 的负载装进字符串
+    // 都会被后续 strlen 截断。空白被忽略，标准与 URL 安全字母表都
+    // 接受；遇到非法字符或残缺尾部时抛出 ArgumentException，
+    // 避免静默截断成半个负载。
+    public static byte[] Base64Decode(string text) {
+        if (text == null || text.Length == 0) { return new byte[0]; }
+        int len = text.Length;
+        // 硬件查表解码快路径：无嵌入 '=' 且不含空白时直通 NativeMemory.Base64Decode（~10x 提速）；
+        // 遇到空白、嵌入 '=' 或非法字符时自动回退至下方精确逐字节扫描（保持空白容忍与精确异常位置）。
+        int trimLen = len;
+        while (trimLen > 0 && (text[trimLen - 1] & 255) == 61) {
+            trimLen = trimLen - 1;
+        }
+        int fastTail = trimLen & 3;
+        if (fastTail != 1) {
+            int eqPos = text.IndexOf("=");
+            if (eqPos < 0 || eqPos >= trimLen) {
+                int fastOut = (trimLen >> 2) * 3 + (fastTail == 2 ? 1 : (fastTail == 3 ? 2 : 0));
+                byte[] fastBuf = new byte[fastOut];
+                long written = NativeMemory.Base64Decode((nint)fastBuf, (nint)text, (long)trimLen);
+                if (written == (long)fastOut) {
+                    return fastBuf;
+                }
+            }
+        }
+        // 先数出有效码位，据此一次性定长分配：'=' 之后的内容忽略。
+        int digits = 0;
+        for (int i = 0; i < len; i = i + 1) {
+            int c = text[i] & 255;
+            if (c == 32 || c == 9 || c == 10 || c == 13) { continue; }
+            int d = Encoding.Base64Digit(c);
+            if (d == -2) { break; }
+            if (d < 0) {
+                throw new ArgumentException("Invalid base64 character at " + i);
+            }
+            digits = digits + 1;
+        }
+        if ((digits & 3) == 1) {
+            throw new ArgumentException("Truncated base64 input");
+        }
+        // 4 个码位 -> 3 字节；尾部 2 -> 1 字节，3 -> 2 字节。
+        int outLen = (digits / 4) * 3;
+        int tail = digits & 3;
+        if (tail == 2) { outLen = outLen + 1; }
+        else if (tail == 3) { outLen = outLen + 2; }
+        byte[] outBuf = new byte[outLen];
+        int acc = 0;
+        int have = 0;
+        int w = 0;
+        int seen = 0;
+        for (int i = 0; i < len && seen < digits; i = i + 1) {
+            int c = text[i] & 255;
+            if (c == 32 || c == 9 || c == 10 || c == 13) { continue; }
+            acc = (acc << 6) | Encoding.Base64Digit(c);
+            seen = seen + 1;
+            have = have + 1;
+            if (have == 4) {
+                outBuf[w] = (byte)((acc >> 16) & 255);
+                outBuf[w + 1] = (byte)((acc >> 8) & 255);
+                outBuf[w + 2] = (byte)(acc & 255);
+                w = w + 3;
+                acc = 0;
+                have = 0;
+            }
+        }
+        if (have == 2) {
+            outBuf[w] = (byte)((acc >> 4) & 255);
+        } else if (have == 3) {
+            outBuf[w] = (byte)((acc >> 10) & 255);
+            outBuf[w + 1] = (byte)((acc >> 2) & 255);
+        }
+        return outBuf;
+    }
+
+    // 32 位循环左移。值保存在 <c>long</c> 中，
+    // 掩码到 32 位，因此循环右移的部分以零补入，
+    // 而不是 <c>int</c> 会带入的符号位。
+    public static long Rotl32(long x, int n) {
+        long m = x & 4294967295;
+        return ((m << n) | (m >> (32 - n))) & 4294967295;
+    }
+
+    // 计算 <paramref name="data"/> 前 <paramref
+    // name="len"/> 个字节的 20 字节 SHA-1 摘要，写入
+    // 调用方持有的 20 字节缓冲区 <paramref name="digest"/>。消息长度
+    // 字段按 64 位写出（高低 32 位分开搬，(long)len*8 不经 int，避免 i32 回绕）。
+    public static void Sha1(string data, int len, byte[] digest) {
+        if (digest == null || digest.Length < 20) {
+            throw new ArgumentException("Encoding.Sha1: digest buffer must be at least 20 bytes");
+        }
+        if (len < 0 || data == null) { len = 0; }
+        nint src = (len > 0) ? (nint)data : (nint)"";
+        if (NativeMemory.Sha1Into(src, (long)len, (nint)digest) >= 0) {
+            return;
+        }
+        if (len > 2147483582) {
+            throw new ArgumentException("Encoding.Sha1: input too large");
+        }
+        long h0 = 1732584193;  // 0x67452301
+        long h1 = 4023233417;  // 0xEFCDAB89
+        long h2 = 2562383102;  // 0x98BADCFE
+        long h3 = 271733878;  // 0x10325476
+        long h4 = 3285377520;  // 0xC3D2E1F0
+
+        long bitLen = (long)len * 8;
+        int fullLen = len + 1;
+        while ((fullLen % 64) != 56) {
+            fullLen = fullLen + 1;
+        }
+        fullLen = fullLen + 8;
+
+        byte[] msg = new byte[fullLen + 1];
+        for (int i = 0; i < len; i = i + 1) {
+            msg[i] = (byte)data[i];
+        }
+        msg[len] = 128;  // 0x80 终止符；后续字节已为零
+        // 64 位大端长度（RFC 3174）。
+        msg[fullLen - 8] = (byte)((bitLen >> 56) & 255);
+        msg[fullLen - 7] = (byte)((bitLen >> 48) & 255);
+        msg[fullLen - 6] = (byte)((bitLen >> 40) & 255);
+        msg[fullLen - 5] = (byte)((bitLen >> 32) & 255);
+        msg[fullLen - 4] = (byte)((bitLen >> 24) & 255);
+        msg[fullLen - 3] = (byte)((bitLen >> 16) & 255);
+        msg[fullLen - 2] = (byte)((bitLen >> 8) & 255);
+        msg[fullLen - 1] = (byte)(bitLen & 255);
+
+        long[] w = new long[80];
+        int chunk = 0;
+        while (chunk < fullLen) {
+            int t = 0;
+            for (; t < 16; t = t + 1) {
+                int j = chunk + t * 4;
+                w[t] = ((long)(msg[j] & 255) << 24) | ((long)(msg[j + 1] & 255) << 16) |
+                       ((long)(msg[j + 2] & 255) << 8) | (long)(msg[j + 3] & 255);
+            }
+            t = 16;
+            while (t < 80) {
+                long x = w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16];
+                w[t] = Rotl32(x, 1);
+                t = t + 1;
+            }
+
+            long a = h0;
+            long b = h1;
+            long c = h2;
+            long d = h3;
+            long e = h4;
+            t = 0;
+            while (t < 80) {
+                long f = 0;
+                long k = 0;
+                if (t < 20) {
+                    f = (b & c) | ((b ^ 4294967295) & d);
+                    k = 1518500249;  // 0x5A827999
+                } else if (t < 40) {
+                    f = b ^ c ^ d;
+                    k = 1859775393;  // 0x6ED9EBA1
+                } else if (t < 60) {
+                    f = (b & c) | (b & d) | (c & d);
+                    k = 2400959708;  // 0x8F1BBCDC
+                } else {
+                    f = b ^ c ^ d;
+                    k = 3395469782;  // 0xCA62C1D6
+                }
+                long tmp = (Rotl32(a, 5) + (f & 4294967295) + (e & 4294967295) +
+                           (k & 4294967295) + (w[t] & 4294967295)) & 4294967295;
+                e = d;
+                d = c;
+                c = Rotl32(b, 30);
+                b = a;
+                a = tmp;
+                t = t + 1;
+            }
+
+            h0 = (h0 + a) & 4294967295;
+            h1 = (h1 + b) & 4294967295;
+            h2 = (h2 + c) & 4294967295;
+            h3 = (h3 + d) & 4294967295;
+            h4 = (h4 + e) & 4294967295;
+            chunk = chunk + 64;
+        }
+
+        digest[0] = (byte)((h0 >> 24) & 255);
+        digest[1] = (byte)((h0 >> 16) & 255);
+        digest[2] = (byte)((h0 >> 8) & 255);
+        digest[3] = (byte)(h0 & 255);
+        digest[4] = (byte)((h1 >> 24) & 255);
+        digest[5] = (byte)((h1 >> 16) & 255);
+        digest[6] = (byte)((h1 >> 8) & 255);
+        digest[7] = (byte)(h1 & 255);
+        digest[8] = (byte)((h2 >> 24) & 255);
+        digest[9] = (byte)((h2 >> 16) & 255);
+        digest[10] = (byte)((h2 >> 8) & 255);
+        digest[11] = (byte)(h2 & 255);
+        digest[12] = (byte)((h3 >> 24) & 255);
+        digest[13] = (byte)((h3 >> 16) & 255);
+        digest[14] = (byte)((h3 >> 8) & 255);
+        digest[15] = (byte)(h3 & 255);
+        digest[16] = (byte)((h4 >> 24) & 255);
+        digest[17] = (byte)((h4 >> 16) & 255);
+        digest[18] = (byte)((h4 >> 8) & 255);
+        digest[19] = (byte)(h4 & 255);
+    }
+
+    // 计算 RFC 6455 <c>Sec-WebSocket-Accept</c> 的值，用于客户端的
+    // <c>Sec-WebSocket-Key</c>：base64(SHA1(key + GUID))。这是
+    // WebSocket 服务器必须回应的握手响应，标准浏览器与
+    // 库客户端才会接受升级。
+    public static string WebSocketAccept(string key) {
+        string combined = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+        int len = combined.Length;
+        byte[] digest = new byte[21];
+        Sha1(combined, len, digest);
+        return Base64EncodeBytes(digest, 20);
+    }
+}

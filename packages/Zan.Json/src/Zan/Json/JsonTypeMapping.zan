@@ -1,0 +1,174 @@
+using System;
+using System.Text;
+using System.Threading;
+
+namespace Zan.Json;
+
+internal class JsonTypeMapping {
+    private static object gate = new object();
+    private static Dict<long, JsonTypeMapping> cache = new Dict<long, JsonTypeMapping>();
+    private static ThreadLocal<JsonTypeMappingLocalCache> localCache = new ThreadLocal<JsonTypeMappingLocalCache>(() => new JsonTypeMappingLocalCache());
+    internal List<JsonMemberMapping> Fields;
+    internal JsonMemberMapping[] FieldArray;
+    internal JsonMemberKind RootKind;
+    internal bool HasRequired;
+    internal bool HasDefaults;
+    internal bool CanDirectScan;
+    internal long AllFieldsMask;
+    private int[] buckets;
+    private int[] next;
+
+    internal static JsonTypeMapping Get(TypeInfo type) {
+        // A TypeInfo points to the type's static reflection metadata. Its name can
+        // be shared by distinct closed generic types.
+        long key = (long)(nint)type;
+        if (key == 0L) { return JsonTypeMapping.Build(type); }
+        JsonTypeMappingLocalCache local = JsonTypeMapping.localCache.Value;
+        if (local.LastKey == key) { return local.LastMapping; }
+        JsonTypeMapping mapping = null;
+        if (local.Map.TryGetValue(key, out mapping)) {
+            local.LastKey = key;
+            local.LastMapping = mapping;
+            return mapping;
+        }
+        lock (JsonTypeMapping.gate) {
+            if (!JsonTypeMapping.cache.TryGetValue(key, out mapping)) {
+                mapping = JsonTypeMapping.Build(type);
+                JsonTypeMapping.cache.Add(key, mapping);
+            }
+        }
+        local.Map[key] = mapping;
+        local.LastKey = key;
+        local.LastMapping = mapping;
+        return mapping;
+    }
+
+    private static JsonTypeMapping Build(TypeInfo type) {
+        JsonTypeMapping result = new JsonTypeMapping();
+        string tname = type.Name;
+        if (Json.IsJsonValueType(tname) || Json.IsJsonValueType(type.FullName)) {
+            result.RootKind = JsonMemberKind.Value;
+            return result;
+        }
+        if (Json.IsListType(tname)) {
+            result.RootKind = JsonMemberKind.List;
+            return result;
+        }
+        if (Json.IsDictType(tname)) {
+            result.RootKind = JsonMemberKind.Dictionary;
+            return result;
+        }
+        result.RootKind = JsonMemberKind.Object;
+        List<JsonMemberMapping> fields = new List<JsonMemberMapping>();
+        int count = type.FieldCount;
+        fields.Reserve(count);
+        bool hasReq = false;
+        bool hasDef = false;
+        for (int i = 0; i < count; i++) {
+            FieldMapping mapping = FieldMapping.Read(type, i);
+            if (mapping.Ignored) { continue; }
+            JsonMemberMapping field = new JsonMemberMapping();
+            field.FieldIndex = i;
+            field.FieldName = type.GetFieldName(i);
+            field.JsonName = mapping.Name.Length == 0 ? field.FieldName : mapping.Name;
+            StringBuilder keySb = new StringBuilder(field.JsonName.Length + 4);
+            keySb.Append("\"");
+            Encoding.JsonEscapeTo(keySb, field.JsonName);
+            keySb.Append("\":");
+            field.OutputName = keySb.ToString();
+            field.DefaultValue = mapping.DefaultValue;
+            field.Required = mapping.Required;
+            if (field.Required) { hasReq = true; }
+            if (field.DefaultValue.Length > 0) { hasDef = true; }
+            field.Type = type.GetFieldTypeInfo(i);
+            field.Kind = JsonMemberMapping.Classify(type.GetFieldType(i), field.Type);
+            fields.Add(field);
+        }
+        result.Fields = fields;
+        int n = fields.Count;
+        JsonMemberMapping[] arr = new JsonMemberMapping[n];
+        for (int i = 0; i < n; i++) { arr[i] = fields[i]; }
+        result.FieldArray = arr;
+        result.HasRequired = hasReq;
+        result.HasDefaults = hasDef;
+        result.CanDirectScan = n <= 64;
+        if (n == 64) {
+            result.AllFieldsMask = -1L;
+        } else if (n > 0 && n < 64) {
+            result.AllFieldsMask = (1L << n) - 1L;
+        } else {
+            result.AllFieldsMask = 0L;
+        }
+        if (n > 8) { result.IndexFields(); }
+        return result;
+    }
+
+    private static int Bucket(StringView key, int count) {
+        if (key.Length == 0) { return 0; }
+        int hash = key.Length * 31;
+        hash = hash * 31 + key.ByteAt(0);
+        hash = hash * 31 + key.ByteAt(key.Length / 2);
+        hash = hash * 31 + key.ByteAt(key.Length - 1);
+        return (hash & 2147483647) % count;
+    }
+
+    private static int BucketRaw(string json, int start, int keyLen, int count) {
+        if (keyLen == 0) { return 0; }
+        int hash = keyLen * 31;
+        hash = hash * 31 + (json[start] & 255);
+        hash = hash * 31 + (json[start + (keyLen >> 1)] & 255);
+        hash = hash * 31 + (json[start + keyLen - 1] & 255);
+        return (hash & 2147483647) % count;
+    }
+
+    internal int FindField(nint basePtr, string json, int keyStart, int keyLen) {
+        JsonMemberMapping[] arr = this.FieldArray;
+        int n = arr.Length;
+        nint keyPtr = basePtr + (nint)keyStart;
+        if (this.buckets != null) {
+            int bucket = JsonTypeMapping.BucketRaw(json, keyStart, keyLen, this.buckets.Length);
+            for (int entry = this.buckets[bucket]; entry != 0; entry = this.next[entry - 1]) {
+                int i = entry - 1;
+                string name = arr[i].JsonName;
+                if (name.Length == keyLen && (keyLen == 0 || NativeMemory.SequenceEqual(keyPtr, (nint)name, keyLen))) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+        for (int i = 0; i < n; i++) {
+            string name = arr[i].JsonName;
+            if (name.Length == keyLen && (keyLen == 0 || NativeMemory.SequenceEqual(keyPtr, (nint)name, keyLen))) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private void IndexFields() {
+        int count = this.Fields.Count;
+        this.buckets = new int[count * 2];
+        this.next = new int[count];
+        for (int i = 0; i < count; i++) {
+            int bucket = JsonTypeMapping.Bucket(StringView.FromString(this.Fields[i].JsonName), this.buckets.Length);
+            this.next[i] = this.buckets[bucket];
+            this.buckets[bucket] = i + 1;
+        }
+    }
+
+    internal int[] MatchProperties(JsonDoc doc, int at) {
+        if (this.buckets == null || doc.Count(at) <= 8) { return null; }
+        int[] matches = new int[this.Fields.Count];
+        for (int p = doc.FirstProperty(at); p >= 0; p = doc.NextProperty(p)) {
+            StringView key = doc.PropertyNameView(p);
+            int bucket = JsonTypeMapping.Bucket(key, this.buckets.Length);
+            for (int entry = this.buckets[bucket]; entry != 0; entry = this.next[entry - 1]) {
+                int i = entry - 1;
+                if (matches[i] == 0 && key.Equals(this.Fields[i].JsonName)) {
+                    matches[i] = doc.PropertyValue(p) + 1;
+                }
+            }
+        }
+        return matches;
+    }
+}

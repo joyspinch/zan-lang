@@ -1,0 +1,190 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+
+namespace Zan.Game.Render3D.Modeling;
+
+// One primitive per line. Operations apply only to the current primitive.
+public static class ModelPipe {
+    private static double Number(string token) {
+        double value=0.0;
+        if (!double.TryParse(token.Trim(),out value) || !float.IsFinite((float)value)) { throw new ArgumentException("expected finite number: "+token); }
+        return value;
+    }
+    private static int Steps(double n,int minimum) {
+        if (n<minimum || n>4096 || Math.Floor(n)!=n) { throw new ArgumentException("invalid segment count"); }
+        return (int)n;
+    }
+    private static Mesh3D Transform(Mesh3D mesh,string op,double[] a) {
+        bool move=op=="move", scale=op=="scale", spin=op=="yaw" || op=="pitch" || op=="roll";
+        bool flip=op=="mirror";
+        if (!(move || scale || spin || flip) || a.Length!=((spin || flip) ? 1 : 3)) { throw new ArgumentException("invalid operation: "+op); }
+        if (scale && (a[0]<=0 || a[1]<=0 || a[2]<=0)) { throw new ArgumentException("scale must be positive"); }
+        float c=spin ? (float)Math.Cos(a[0]*Math.PI/180.0) : 1.0f;
+        float s=spin ? (float)Math.Sin(a[0]*Math.PI/180.0) : 0.0f;
+        float[] v=mesh.VertexArray(); ushort[] ix=mesh.IndexArray();
+        Mesh3D dst=new Mesh3D();
+        for (int i=0; i<v.Length; i+=8) {
+            for (int d=0; d<3; d++) {
+                if (move) { v[i+d]+=(float)a[d]; }
+                if (scale) { v[i+d]*=(float)a[d]; v[i+d+3]/=(float)a[d]; }
+            }
+            if (flip) { v[i]=2.0f*(float)a[0]-v[i]; v[i+3]= -v[i+3]; }
+            if (spin) {
+                int x=op=="pitch" ? 1 : (op=="roll" ? 0 : 2), y=(x+1)%3;
+                for (int j=i; j<=i+3; j+=3) {
+                    float old=v[j+x];
+                    v[j+x]=c*old-s*v[j+y]; v[j+y]=s*old+c*v[j+y];
+                }
+            }
+            Vector3 n=Vector3.Normalize(new Vector3(v[i+3],v[i+4],v[i+5]));
+            dst.Vertex(v[i],v[i+1],v[i+2],n.X,n.Y,n.Z,v[i+6],v[i+7]);
+        }
+        for (int i=0; i<ix.Length; i+=3) { dst.Triangle(ix[i],ix[i+(flip ? 2 : 1)],ix[i+(flip ? 1 : 2)]); }
+        return dst;
+    }
+    private sealed class Context {
+        public LoftProfile Hull;
+        public double Exponent;
+        public int Material;
+    }
+    private static Mesh3D Primitive(Context context,string op,double[] a) {
+        if (op=="wrap" && a.Length>=9 && context.Hull!=null) {
+            double[] marks=new double[a.Length-3];
+            for (int i=0; i<marks.Length; i++) { marks[i]=a[i+3]; }
+            return context.Hull.Wrap(context.Exponent,Steps(a[0],1),Steps(a[1],1),a[2],marks);
+        }
+        if (op=="sweep" && a.Length==15) {
+            Vector3 start=new Vector3((float)a[3],(float)a[4],(float)a[5]);
+            Vector3 middle=new Vector3((float)a[7],(float)a[8],(float)a[9]);
+            Vector3 end=new Vector3((float)a[11],(float)a[12],(float)a[13]);
+            return new SweepProfile(start,middle,end,a[6],a[10],a[14],a[2]).Build(Steps(a[0],2),Steps(a[1],4));
+        }
+
+        if ((op=="rim" || op=="dome") && a.Length==7) {
+            OvalProfile oval=new OvalProfile((float)a[0],(float)a[1],a[2],Steps(a[3],8));
+            if (op=="rim") { return oval.Rim((float)a[4],(float)a[5],(float)a[6]); }
+            return oval.Dome((float)a[4],(float)a[5],Steps(a[6],1));
+        }
+        if (op=="band" && a.Length==6) {
+            return ArcBand.Build((float)a[0],(float)a[1],(float)a[2],(float)a[3],(float)a[4],Steps(a[5],4));
+        }
+        if (op=="rounded" && a.Length==5) {
+            return RoundedBox.Build((float)a[0],(float)a[1],(float)a[2],(float)a[3],Steps(a[4],1));
+        }
+        if (op=="box" && a.Length==3 && a[0]>0 && a[1]>0 && a[2]>0) { return Primitives3D.CreateCube((float)a[0],(float)a[1],(float)a[2]); }
+        if (op=="cylinder" && a.Length==3 && a[0]>0 && a[1]>0) {
+            double r=a[0],h=a[1]*0.5;
+            return new LoftProfile(new double[]{-h,r,r,-r,0,h,r,r,-r,0}).Build(2,Steps(a[2],6));
+        }
+        if (op=="hull" && a.Length>=13) {
+            double[] stations=new double[a.Length-3];
+            for (int k=0; k<stations.Length; k++) { stations[k]=a[k+3]; }
+            context.Hull=new LoftProfile(stations); context.Exponent=a[2];
+            return context.Hull.Hull(Steps(a[0],1),Steps(a[1],8),a[2]);
+        }
+        if (op=="panel" && a.Length==3 && a[0]>0 && a[1]>0 && a[2]>0) {
+            double x=0.5*a[0],y=0.5*a[1],z=0.5*a[2];
+            return new LoftProfile(new double[]{-z,x,y,-y,0,z,x,y,-y,0}).Hull(1,40,6.0);
+        }
+        if (op=="loft" && a.Length>=12) {
+            double[] knots=new double[a.Length-2];
+            for (int k=0; k<knots.Length; k++) { knots[k]=a[k+2]; }
+            return new LoftProfile(knots).Build(Steps(a[0],2),Steps(a[1],4));
+        }
+        throw new ArgumentException("invalid primitive: "+op);
+    }
+    // Expand a whole group before the next operation so a final transform
+    // acts on every copy. Check the expanded budget before allocating any.
+    private static void Apply(Context context,List<Mesh3D> parts,List<int> colors,int first,int total,string step) {
+        int i=step.IndexOf("(");
+        if (i<=0 || !step.EndsWith(")")) { throw new ArgumentException("expected operation(arguments)"); }
+        string op=step.Substring(0,i).Trim();
+        List<string> args=step.Substring(i+1,step.Length-i-2).Split(',');
+        double[] a=new double[args.Count];
+        for (int k=0; k<args.Count; k++) { a[k]=Number(args[k]); }
+        int end=parts.Count;
+        if (end==first) { parts.Add(Primitive(context,op,a)); colors.Add(0); return; }
+        if (op=="material" && a.Length==1) {
+            if (a[0]<0 || a[0]>255 || Math.Floor(a[0])!=a[0]) { throw new ArgumentException("expected material slot 0..255"); }
+            context.Material=(int)a[0];
+            return;
+        }
+        if (op=="rgb" && a.Length==3) {
+            int color=0xff000000;
+            for (int j=0; j<3; j++) {
+                if (a[j]<0 || a[j]>255 || Math.Floor(a[j])!=a[j]) { throw new ArgumentException("expected RGB bytes"); }
+                color|=((int)a[j])<<(16-8*j);
+            }
+            for (int k=first; k<end; k++) { colors[k]=color; }
+            return;
+        }
+        if (op=="mirror" || op=="radial" || op=="repeat") {
+            if (a.Length!=(op=="repeat" ? 4 : 1)) { throw new ArgumentException("invalid pattern arguments"); }
+            int copies=op=="mirror" ? 2 : Steps(a[0],2);
+            int count=0;
+            for (int k=first; k<end; k++) { count+=parts[k].VertexCount(); }
+            if (first+(end-first)*copies>256 || total+(long)count*copies>262144) { throw new ArgumentException("pattern exceeds mesh budget"); }
+            for (int j=1; j<copies; j++) {
+                double[] param=op=="mirror" ? a : new double[]{360.0*j/copies};
+                string action=op=="mirror" ? op : "yaw";
+                if (op=="repeat") { action="move"; param=new double[]{j*a[1],j*a[2],j*a[3]}; }
+                for (int k=first; k<end; k++) { parts.Add(Transform(parts[k],action,param)); colors.Add(colors[k]); }
+            }
+        } else {
+            for (int k=first; k<end; k++) { parts[k]=Transform(parts[k],op,a); }
+        }
+    }
+    public static List<Mesh3D> Evaluate(string source) {
+        return Evaluate(source,new List<int>());
+    }
+    public static List<Mesh3D> Evaluate(string source,List<int> colors) {
+        return Evaluate(source,colors,new List<int>());
+    }
+    // Slots are local to the asset. Unassigned parts use -1, independent of their tint.
+    public static List<Mesh3D> Evaluate(string source,List<int> colors,List<int> materials) {
+        if (colors==null || materials==null || colors==materials || colors.Count!=0 || materials.Count!=0) {
+            throw new ArgumentException("expected separate empty color and material lists");
+        }
+        if (source==null || source.Length>65536) { throw new ArgumentException("invalid model source"); }
+        List<string> lines=source.Split('\n');
+        List<Mesh3D> parts=new List<Mesh3D>();
+        Context context=new Context();
+        int total=0;
+        for (int i=0; i<lines.Count; i++) {
+            string line=lines[i].Trim();
+            if (line=="" || line.StartsWith("#")) { continue; }
+            List<string> ops=line.Split('|');
+            if (ops.Count>32 || parts.Count>=256) { throw new ArgumentException("model exceeds operation limits"); }
+            int first=parts.Count;
+            context.Material= -1;
+            for (int j=0; j<ops.Count; j++) {
+                try { Apply(context,parts,colors,first,total,ops[j].Trim()); }
+                catch (ArgumentException ex) { throw new ArgumentException("line "+(i+1).ToString()+", step "+(j+1).ToString()+": "+ex.Message); }
+            }
+            for (int j=first; j<parts.Count; j++) {
+                total+=parts[j].VertexCount();
+                if (total>262144) { throw new ArgumentException("model exceeds 262144 vertices"); }
+                Inspect(parts[j]);
+                materials.Add(context.Material);
+            }
+        }
+        if (parts.Count==0) { throw new ArgumentException("empty model"); }
+        return parts;
+    }
+    public static void Inspect(Mesh3D mesh) {
+        if (mesh==null || mesh.VertexCount()<3 || mesh.IndexCount()==0 || mesh.IndexCount()%3!=0) { throw new ArgumentException("incomplete mesh"); }
+        float[] v=mesh.VertexArray(); ushort[] ix=mesh.IndexArray(); int step=mesh.StrideFloats();
+        if (v.Length!=step*mesh.VertexCount()) { throw new ArgumentException("mixed layouts"); }
+        for (int i=0; i<v.Length; i++) { if (!float.IsFinite(v[i])) { throw new ArgumentException("non-finite vertex"); } }
+        for (int i=0; i<ix.Length; i+=3) {
+            int a=ix[i]*step,b=ix[i+1]*step,c=ix[i+2]*step;
+            if (a>=v.Length || b>=v.Length || c>=v.Length) { throw new ArgumentException("index outside vertex buffer"); }
+            Vector3 u=new Vector3(v[b]-v[a],v[b+1]-v[a+1],v[b+2]-v[a+2]);
+            Vector3 w=new Vector3(v[c]-v[a],v[c+1]-v[a+1],v[c+2]-v[a+2]);
+            float area=Vector3.Cross(u,w).LengthSquared();
+            if (!float.IsFinite(area) || area<=0) { throw new ArgumentException("collapsed triangle"); }
+        }
+    }
+}

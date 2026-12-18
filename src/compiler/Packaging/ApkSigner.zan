@@ -1,0 +1,272 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+
+namespace Zan.Compiler.Packaging;
+
+/// <summary>An ECDSA P-256 signing identity: private scalar, public key and self-signed certificate.</summary>
+public class ApkSigningKey {
+    public byte[] D;
+    public byte[] PublicKey;
+    public byte[] SubjectPublicKeyInfo;
+    public byte[] Certificate;
+}
+
+/// <summary>
+/// Native APK Signature Scheme v2 signer (ECDSA P-256 + SHA-256, algorithm 0x0201) with a
+/// generated debug identity, replacing Stage0's `java -jar apksigner.jar` for debug builds.
+/// v2 is honoured from Android 7.0 (API 24); the shell manifest's minSdkVersion is 28, so no
+/// v1 JAR signature is emitted.
+/// </summary>
+public class ApkSigner {
+    private const uint V2BlockId = 0x7109871AU;
+    private const uint SigEcdsaSha256 = 0x0201U;
+    private const int ChunkSize = 1048576;
+
+    private static byte[] OidEcPublicKey() { return ByteBuf.FromHex("06072a8648ce3d0201"); }
+    private static byte[] OidPrime256v1() { return ByteBuf.FromHex("06082a8648ce3d030107"); }
+    private static byte[] OidEcdsaSha256() { return ByteBuf.FromHex("06082a8648ce3d040302"); }
+    private static byte[] OidCommonName() { return ByteBuf.FromHex("0603550403"); }
+
+    /// <summary>Builds the signing identity (public key, SPKI, deterministic self-signed X.509 v3 certificate) for scalar d.</summary>
+    public static ApkSigningKey FromScalar(byte[] d32) {
+        ApkSigningKey k = new ApkSigningKey();
+        k.D = d32;
+        k.PublicKey = P256.PublicKey(d32);
+        List<byte[]> algParts = new List<byte[]>();
+        algParts.Add(ApkSigner.OidEcPublicKey());
+        algParts.Add(ApkSigner.OidPrime256v1());
+        List<byte[]> spki = new List<byte[]>();
+        spki.Add(Der.Sequence(algParts));
+        spki.Add(Der.BitString(k.PublicKey));
+        k.SubjectPublicKeyInfo = Der.Sequence(spki);
+        k.Certificate = ApkSigner.SelfSignedCertificate(k);
+        return k;
+    }
+
+    private static byte[] Name(string cn) {
+        List<byte[]> atv = new List<byte[]>();
+        atv.Add(ApkSigner.OidCommonName());
+        atv.Add(Der.Ascii(0x0C, cn));
+        List<byte[]> rdn = new List<byte[]>();
+        rdn.Add(Der.Sequence(atv));
+        List<byte[]> name = new List<byte[]>();
+        name.Add(Der.Set(rdn));
+        return Der.Sequence(name);
+    }
+
+    private static byte[] SelfSignedCertificate(ApkSigningKey k) {
+        List<byte[]> sigAlgParts = new List<byte[]>();
+        sigAlgParts.Add(ApkSigner.OidEcdsaSha256());
+        byte[] sigAlg = Der.Sequence(sigAlgParts);
+
+        byte[] serial = ByteBuf.Slice(Sha256.Hash(k.PublicKey), 0, 8);
+        serial[0] = (byte)((int)serial[0] & 0x7F);
+        List<byte[]> validity = new List<byte[]>();
+        validity.Add(Der.Ascii(0x17, "250101000000Z"));
+        validity.Add(Der.Ascii(0x18, "20550101000000Z"));
+        List<byte[]> version = new List<byte[]>();
+        version.Add(Der.SmallInteger(2));
+
+        List<byte[]> tbs = new List<byte[]>();
+        tbs.Add(Der.Tlv(0xA0, Der.Concat(version)));
+        tbs.Add(Der.UnsignedInteger(serial));
+        tbs.Add(sigAlg);
+        tbs.Add(ApkSigner.Name("Zan Debug"));
+        tbs.Add(Der.Sequence(validity));
+        tbs.Add(ApkSigner.Name("Zan Debug"));
+        tbs.Add(k.SubjectPublicKeyInfo);
+        byte[] tbsDer = Der.Sequence(tbs);
+
+        byte[] sig = P256.SignatureToDer(P256.SignRaw(k.D, tbsDer));
+        List<byte[]> cert = new List<byte[]>();
+        cert.Add(tbsDer);
+        cert.Add(sigAlg);
+        cert.Add(Der.BitString(sig));
+        return Der.Sequence(cert);
+    }
+
+    /// <summary>SEC1 ECPrivateKey DER (RFC 5915) for d.</summary>
+    public static byte[] EncodePrivateKey(ApkSigningKey k) {
+        List<byte[]> curve = new List<byte[]>();
+        curve.Add(ApkSigner.OidPrime256v1());
+        List<byte[]> pub = new List<byte[]>();
+        pub.Add(Der.BitString(k.PublicKey));
+        List<byte[]> parts = new List<byte[]>();
+        parts.Add(Der.SmallInteger(1));
+        parts.Add(Der.Tlv(0x04, k.D));
+        parts.Add(Der.Tlv(0xA0, Der.Concat(curve)));
+        parts.Add(Der.Tlv(0xA1, Der.Concat(pub)));
+        return Der.Sequence(parts);
+    }
+
+    /// <summary>Private scalar from SEC1 ECPrivateKey DER; null when malformed.</summary>
+    public static byte[] DecodePrivateKey(byte[] der) {
+        int tag = 0;
+        int len = 0;
+        int p = Der.Read(der, 0, out tag, out len);
+        if (p < 0 || tag != 0x30) { return null; }
+        int q = Der.Read(der, p, out tag, out len);
+        if (q < 0 || tag != 0x02) { return null; }
+        q = Der.Read(der, q + len, out tag, out len);
+        if (q < 0 || tag != 0x04 || len != 32) { return null; }
+        byte[] d = ByteBuf.Slice(der, q, 32);
+        return P256.ValidScalar(d) ? d : null;
+    }
+
+    /// <summary>
+    /// Loads the PEM key at <paramref name="path"/>, creating it (fresh random scalar) when it
+    /// does not exist yet. Returns null and sets <paramref name="error"/> on failure.
+    /// </summary>
+    public static ApkSigningKey LoadOrCreate(string path, out string error) {
+        error = "";
+        if (File.Exists(path)) {
+            byte[] der = Der.FromPem(File.ReadAllText(path), "EC PRIVATE KEY");
+            byte[] d = der != null ? ApkSigner.DecodePrivateKey(der) : null;
+            if (d == null) {
+                error = "signing key '" + path + "' is not a P-256 'EC PRIVATE KEY' PEM file";
+                return null;
+            }
+            return ApkSigner.FromScalar(d);
+        }
+        byte[] fresh = new byte[32];
+        int tries = 0;
+        while (true) {
+            if (!PkgFile.RandomBytes(fresh)) {
+                error = "cannot read OS randomness to generate the debug signing key";
+                return null;
+            }
+            if (P256.ValidScalar(fresh)) { break; }
+            tries = tries + 1;
+            if (tries > 8) {
+                error = "cannot generate a valid P-256 debug key";
+                return null;
+            }
+        }
+        ApkSigningKey k = ApkSigner.FromScalar(fresh);
+        string dir = PkgFile.DirName(path);
+        if (dir.Length > 0 && !Directory.Exists(dir)) { Directory.CreateDirectory(dir); }
+        byte[] pem = ByteBuf.FromString(Der.Pem("EC PRIVATE KEY", ApkSigner.EncodePrivateKey(k)));
+        if (!PkgFile.WriteAllBytes(path, pem)) {
+            error = "cannot write the debug signing key '" + path + "'";
+            return null;
+        }
+        return k;
+    }
+
+    /// <summary>Default debug key location: $ZAN_ANDROID_SIGNING_KEY, else ~/.zan/zanc2-debug-p256.pem.</summary>
+    public static string DefaultKeyPath() {
+        string custom = Environment.GetEnvironmentVariable("ZAN_ANDROID_SIGNING_KEY");
+        if (custom != null && custom.Length > 0) { return custom; }
+        string home = Environment.GetEnvironmentVariable("USERPROFILE");
+        if (home == null || home.Length == 0) { home = Environment.GetEnvironmentVariable("HOME"); }
+        if (home == null || home.Length == 0) { return ""; }
+        return home.Replace("\\", "/") + "/.zan/zanc2-debug-p256.pem";
+    }
+
+    /// <summary>Top-level v2 content digest over the three zip sections (1 MiB chunks).</summary>
+    public static byte[] ContentDigest(byte[] zip, int cdOffset, int eocdOffset) {
+        int chunks = ApkSigner.ChunkCount(cdOffset) + ApkSigner.ChunkCount(eocdOffset - cdOffset) + ApkSigner.ChunkCount(zip.Length - eocdOffset);
+        ByteBuf all = new ByteBuf(5 + chunks * 32);
+        all.AddByte(0x5A);
+        all.AddU32((uint)chunks);
+        ApkSigner.DigestSection(zip, 0, cdOffset, all);
+        ApkSigner.DigestSection(zip, cdOffset, eocdOffset - cdOffset, all);
+        ApkSigner.DigestSection(zip, eocdOffset, zip.Length - eocdOffset, all);
+        return Sha256.Hash(all.Data, 0, all.Length);
+    }
+
+    private static int ChunkCount(int len) {
+        return (len + ChunkSize - 1) / ChunkSize;
+    }
+
+    private static void DigestSection(byte[] d, int off, int len, ByteBuf outDigests) {
+        Sha256 h = new Sha256();
+        byte[] prefix = new byte[5];
+        int done = 0;
+        while (done < len) {
+            int n = len - done < ChunkSize ? len - done : ChunkSize;
+            prefix[0] = (byte)0xA5;
+            ByteBuf.WriteU32(prefix, 1, (uint)n);
+            h.Update(prefix, 0, 5);
+            h.Update(d, off + done, n);
+            outDigests.AddBytes(h.Final());
+            done = done + n;
+        }
+    }
+
+    private static void AddLp(ByteBuf b, byte[] content) {
+        b.AddU32((uint)content.Length);
+        b.AddBytes(content);
+    }
+
+    /// <summary>
+    /// Inserts an APK Signing Block with one v2 signer before the central directory of an
+    /// unsigned APK. Returns null and sets <paramref name="error"/> when the input is not a
+    /// comment-free zip.
+    /// </summary>
+    public static byte[] SignV2(byte[] zip, ApkSigningKey key, out string error) {
+        error = "";
+        if (zip == null || zip.Length < 22 || ByteBuf.ReadU32(zip, zip.Length - 22) != 0x06054B50U) {
+            error = "APK signing: input does not end with a comment-free zip EOCD record";
+            return null;
+        }
+        int eocd = zip.Length - 22;
+        int cdOff = (int)ByteBuf.ReadU32(zip, eocd + 16);
+        int cdSize = (int)ByteBuf.ReadU32(zip, eocd + 12);
+        if (cdOff < 0 || cdOff + cdSize != eocd) {
+            error = "APK signing: central directory is not directly before the EOCD record";
+            return null;
+        }
+        byte[] digest = ApkSigner.ContentDigest(zip, cdOff, eocd);
+
+        ByteBuf digestEntry = new ByteBuf(48);
+        digestEntry.AddU32(SigEcdsaSha256);
+        ApkSigner.AddLp(digestEntry, digest);
+        ByteBuf digests = new ByteBuf(48);
+        ApkSigner.AddLp(digests, digestEntry.ToArray());
+        ByteBuf certs = new ByteBuf(key.Certificate.Length + 4);
+        ApkSigner.AddLp(certs, key.Certificate);
+        ByteBuf signedData = new ByteBuf(key.Certificate.Length + 128);
+        ApkSigner.AddLp(signedData, digests.ToArray());
+        ApkSigner.AddLp(signedData, certs.ToArray());
+        signedData.AddU32(0U);
+        byte[] signedBytes = signedData.ToArray();
+
+        byte[] sig = P256.SignatureToDer(P256.SignRaw(key.D, signedBytes));
+        ByteBuf sigEntry = new ByteBuf(sig.Length + 8);
+        sigEntry.AddU32(SigEcdsaSha256);
+        ApkSigner.AddLp(sigEntry, sig);
+        ByteBuf sigs = new ByteBuf(sig.Length + 12);
+        ApkSigner.AddLp(sigs, sigEntry.ToArray());
+
+        ByteBuf signer = new ByteBuf(signedBytes.Length + 256);
+        ApkSigner.AddLp(signer, signedBytes);
+        ApkSigner.AddLp(signer, sigs.ToArray());
+        ApkSigner.AddLp(signer, key.SubjectPublicKeyInfo);
+        // Block value: length-prefixed sequence of length-prefixed signers.
+        ByteBuf signers = new ByteBuf(signer.Length + 8);
+        ApkSigner.AddLp(signers, signer.ToArray());
+        ByteBuf value = new ByteBuf(signers.Length + 4);
+        ApkSigner.AddLp(value, signers.ToArray());
+        byte[] v2Value = value.ToArray();
+
+        // Block: u64 size, (u64 len, u32 id, value) pairs, u64 size, magic.
+        int blockTotal = 8 + 8 + 4 + v2Value.Length + 8 + 16;
+        ByteBuf block = new ByteBuf(blockTotal);
+        block.AddU64((ulong)(blockTotal - 8));
+        block.AddU64((ulong)(4 + v2Value.Length));
+        block.AddU32(V2BlockId);
+        block.AddBytes(v2Value);
+        block.AddU64((ulong)(blockTotal - 8));
+        block.AddString("APK Sig Block 42");
+
+        ByteBuf outApk = new ByteBuf(zip.Length + blockTotal);
+        outApk.AddRange(zip, 0, cdOff);
+        outApk.AddRange(block.Data, 0, block.Length);
+        outApk.AddRange(zip, cdOff, zip.Length - cdOff);
+        int newEocd = outApk.Length - 22;
+        outApk.PutU32At(newEocd + 16, (uint)(cdOff + blockTotal));
+        return outApk.ToArray();
+    }
+}

@@ -1,0 +1,281 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Drawing.Imaging;
+using Zan.Game.Render3D;
+using Zan.Render3D.Software;
+
+namespace Zan.Modeling.Preview;
+
+public static class ModelPreview {
+    private const int MaxParts = 4096;
+    private const int MaxVertices = 262144;
+    private const int MaxTriangles = 262144;
+    private const long MaxSampleWork = 33554432L;
+    private const float FrameFill = 0.84f;
+    private const int Background = unchecked((int)0xFF05070B);
+    private const int DefaultTint = unchecked((int)0xFF809EBC);
+
+    private sealed class PreviewPart {
+        public nint Vertices;
+        public nint Indices;
+        public int Stride;
+        public int VertexCount;
+        public int IndexCount;
+    }
+
+    // Orthographic views in reading order: front (+Z), right (+X), top (+Y), and three-quarter (+X,+Y,+Z).
+    public static byte[] Render(List<Mesh3D> parts, int size) {
+        if (size < 128 || size > 512) { throw new ArgumentOutOfRangeException("size"); }
+        if (parts == null || parts.Count == 0 || parts.Count > MaxParts) {
+            throw new ArgumentException("Preview requires 1 to 4096 mesh parts.");
+        }
+        long vertexCount = 0L;
+        long vertexFloats = 0L;
+        long indexCount = 0L;
+        for (int i = 0; i < parts.Count; i = i + 1) {
+            Mesh3D mesh = parts[i];
+            if (mesh == null || mesh.IndexCount() % 3 != 0) {
+                throw new ArgumentException("Preview requires a complete triangle list in every mesh part.");
+            }
+            vertexCount = vertexCount + mesh.VertexCount();
+            vertexFloats = vertexFloats + (long)mesh.VertexCount() * mesh.StrideFloats();
+            indexCount = indexCount + mesh.IndexCount();
+        }
+        if (vertexCount > MaxVertices || indexCount > MaxTriangles * 3L) {
+            throw new ArgumentException("Preview geometry exceeds the vertex or triangle limit.");
+        }
+        if (indexCount == 0L) { throw new ArgumentException("Preview requires at least one triangle."); }
+
+        int width = size * 2;
+        byte[] image = new byte[width * width * 4];
+        byte[] srgb = ModelPreview.SampleColorTable();
+        SoftRaster3D raster = new SoftRaster3D();
+        nint data = NativeMemory.Alloc((nint)((vertexFloats + indexCount) * 4L));
+        if (data == 0) { throw new InvalidOperationException("Could not allocate preview geometry."); }
+        try {
+            List<PreviewPart> meshes = ModelPreview.CopyParts(parts, data);
+            ModelPreview.NormalizePositions(meshes);
+            raster.ParallelRaster = false;
+            if (!raster.Resize(width, width)) { throw new InvalidOperationException("Could not allocate preview buffers."); }
+            long sampleWork = 0L;
+            for (int view = 0; view < 4; view = view + 1) {
+                float[] camera = ModelPreview.Camera(view);
+                ModelPreview.SetLights(raster, camera);
+                ModelPreview.FitProjection(meshes, camera);
+                sampleWork = sampleWork + ModelPreview.EstimateWork(meshes, camera, width, MaxSampleWork - sampleWork);
+                raster.SetMvp(camera);
+                raster.Clear(Background);
+                for (int i = 0; i < meshes.Count; i = i + 1) {
+                    PreviewPart part = meshes[i];
+                    int colorOffset = part.Stride == 12 ? 8 : -1;
+                    raster.TintArgb = colorOffset >= 0 ? -1 : DefaultTint;
+                    raster.DrawTriangles(part.Vertices, part.VertexCount, part.Stride, 0, 3, colorOffset,
+                                         part.Indices, part.IndexCount);
+                }
+                ModelPreview.Resolve(raster.ColorPtr, image, srgb, size, view);
+            }
+        } finally {
+            raster.Dispose();
+            NativeMemory.Free(data);
+        }
+        return Png.Encode(width, width, image);
+    }
+
+    private static List<PreviewPart> CopyParts(List<Mesh3D> parts, nint data) {
+        List<PreviewPart> result = new List<PreviewPart>();
+        for (int i = 0; i < parts.Count; i = i + 1) {
+            Mesh3D mesh = parts[i];
+            int count = mesh.IndexCount();
+            if (count == 0) { continue; }
+            PreviewPart part = new PreviewPart();
+            part.VertexCount = mesh.VertexCount();
+            part.Stride = mesh.StrideFloats();
+            part.IndexCount = count;
+            // Check the actual length before copying. Mixing Vertex and VertexC can violate the reported stride.
+            float[] vertices = mesh.VertexArray();
+            if (vertices.Length != part.VertexCount * part.Stride) {
+                throw new ArgumentException("Preview mesh has a mixed vertex layout.");
+            }
+            part.Vertices = data;
+            part.Indices = data + (nint)(vertices.Length * 4);
+            data = part.Indices + (nint)(count * 4);
+            Span<float> destination = new Span<float>(part.Vertices, vertices.Length);
+            for (int j = 0; j < vertices.Length; j = j + 1) {
+                float value = vertices[j];
+                if (!DetMath.IsFinite((double)value)) { throw new ArgumentException("Preview vertices must be finite."); }
+                destination[j] = value;
+            }
+            ushort[] source = mesh.IndexArray();
+            Span<int> indices = new Span<int>(part.Indices, count);
+            for (int j = 0; j < count; j = j + 1) {
+                int index = (int)source[j];
+                if (index >= part.VertexCount) { throw new ArgumentException("Preview triangle index is out of bounds."); }
+                indices[j] = index;
+            }
+            result.Add(part);
+        }
+        return result;
+    }
+
+    private static void NormalizePositions(List<PreviewPart> meshes) {
+        Vector3 low = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+        Vector3 high = Vector3.Negate(low);
+        for (int i = 0; i < meshes.Count; i = i + 1) {
+            PreviewPart part = meshes[i];
+            Span<float> verts = new Span<float>(part.Vertices, part.VertexCount * part.Stride);
+            Span<int> indices = new Span<int>(part.Indices, part.IndexCount);
+            for (int j = 0; j < indices.Length; j = j + 1) {
+                int p = indices[j] * part.Stride;
+                Vector3 point = new Vector3(verts[p], verts[p + 1], verts[p + 2]);
+                low = Vector3.Min(low, point);
+                high = Vector3.Max(high, point);
+            }
+        }
+        // Rebase before forming the float MVP so large translations do not cancel detail in clip space.
+        double cx = ((double)low.X + (double)high.X) * 0.5;
+        double cy = ((double)low.Y + (double)high.Y) * 0.5;
+        double cz = ((double)low.Z + (double)high.Z) * 0.5;
+        double span = Math.Max((double)high.X - (double)low.X,
+                               Math.Max((double)high.Y - (double)low.Y, (double)high.Z - (double)low.Z));
+        double invSpan = span > 0.0 ? 1.0 / span : 1.0;
+        for (int i = 0; i < meshes.Count; i = i + 1) {
+            PreviewPart part = meshes[i];
+            Span<float> verts = new Span<float>(part.Vertices, part.VertexCount * part.Stride);
+            for (int p = 0; p < verts.Length; p = p + part.Stride) {
+                verts[p] = (float)(((double)verts[p] - cx) * invSpan);
+                verts[p + 1] = (float)(((double)verts[p + 1] - cy) * invSpan);
+                verts[p + 2] = (float)(((double)verts[p + 2] - cz) * invSpan);
+            }
+        }
+    }
+
+    private static float[] Camera(int view) {
+        if (view == 0) {
+            return new float[] { 1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1 };
+        }
+        if (view == 1) {
+            return new float[] { 0, 0, -1, 0,  0, 1, 0, 0,  1, 0, 0, 0,  0, 0, 0, 1 };
+        }
+        if (view == 2) {
+            return new float[] { 1, 0, 0, 0,  0, 0, -1, 0,  0, 1, 0, 0,  0, 0, 0, 1 };
+        }
+        // Yaw 45°, elevation 30°. Rows are camera right, up, and toward the viewer.
+        const float c = 0.70710678f;
+        const float h = 0.86602540f;
+        return new float[] { c, 0, -c, 0,  -0.5f * c, h, -0.5f * c, 0,  h * c, 0.5f, h * c, 0,  0, 0, 0, 1 };
+    }
+
+    private static void SetLights(SoftRaster3D raster, float[] view) {
+        raster.ClearLights();
+        raster.Ambient = 0.28f;
+        ModelPreview.AddLight(raster, view, -0.52f, 0.76f, 0.46f, 0.62f, 0.08f);
+        ModelPreview.AddLight(raster, view, 0.72f, 0.15f, 0.64f, 0.20f, 0.04f);
+        ModelPreview.AddLight(raster, view, 0.30f, 0.68f, -0.68f, 0.16f, 0.04f);
+    }
+
+    private static void AddLight(SoftRaster3D raster, float[] view, float x, float y, float z,
+                                 float intensity, float wrap) {
+        raster.AddDirectionalLight(x * view[0] + y * view[4] + z * view[8],
+                                   x * view[1] + y * view[5] + z * view[9],
+                                   x * view[2] + y * view[6] + z * view[10], intensity, wrap);
+    }
+
+    private static float Project(float[] camera, int row, float x, float y, float z) {
+        return camera[row] * x + camera[row + 1] * y + camera[row + 2] * z + camera[row + 3];
+    }
+
+    private static void FitProjection(List<PreviewPart> meshes, float[] camera) {
+        float x0 = float.MaxValue; float x1 = -float.MaxValue;
+        float y0 = float.MaxValue; float y1 = -float.MaxValue;
+        for (int i = 0; i < meshes.Count; i = i + 1) {
+            PreviewPart part = meshes[i];
+            Span<float> verts = new Span<float>(part.Vertices, part.VertexCount * part.Stride);
+            Span<int> indices = new Span<int>(part.Indices, part.IndexCount);
+            for (int j = 0; j < indices.Length; j = j + 1) {
+                int p = indices[j] * part.Stride;
+                float x = ModelPreview.Project(camera, 0, verts[p], verts[p + 1], verts[p + 2]);
+                float y = ModelPreview.Project(camera, 4, verts[p], verts[p + 1], verts[p + 2]);
+                x0 = MathF.Min(x0, x); x1 = MathF.Max(x1, x);
+                y0 = MathF.Min(y0, y); y1 = MathF.Max(y1, y);
+            }
+        }
+        float span = MathF.Max(x1 - x0, y1 - y0);
+        float scale = 2.0f * FrameFill / MathF.Max(span, 1e-20f);
+        ModelPreview.FitRow(camera, 0, x0, x1, scale);
+        ModelPreview.FitRow(camera, 4, y0, y1, scale);
+        // Rebased positions are within a unit cube. Its radius is below 1 for every camera.
+        // Negate view z so closer surfaces have the smaller depth used by the rasterizer.
+        camera[8] = -camera[8];
+        camera[9] = -camera[9];
+        camera[10] = -camera[10];
+    }
+
+    private static void FitRow(float[] camera, int row, float low, float high, float scale) {
+        camera[row] = camera[row] * scale;
+        camera[row + 1] = camera[row + 1] * scale;
+        camera[row + 2] = camera[row + 2] * scale;
+        camera[row + 3] = -(low + high) * 0.5f * scale;
+    }
+
+    private static long EstimateWork(List<PreviewPart> meshes, float[] camera, int width, long remaining) {
+        long work = 0L;
+        float pixelScale = (float)width * 0.5f;
+        for (int i = 0; i < meshes.Count; i = i + 1) {
+            PreviewPart part = meshes[i];
+            Span<float> verts = new Span<float>(part.Vertices, part.VertexCount * part.Stride);
+            Span<int> indices = new Span<int>(part.Indices, part.IndexCount);
+            for (int t = 0; t < indices.Length; t = t + 3) {
+                float x0 = 1.0f; float x1 = -1.0f;
+                float y0 = 1.0f; float y1 = -1.0f;
+                for (int v = t; v < t + 3; v = v + 1) {
+                    int p = indices[v] * part.Stride;
+                    float x = ModelPreview.Project(camera, 0, verts[p], verts[p + 1], verts[p + 2]);
+                    float y = ModelPreview.Project(camera, 4, verts[p], verts[p + 1], verts[p + 2]);
+                    x0 = MathF.Min(x0, x); x1 = MathF.Max(x1, x);
+                    y0 = MathF.Min(y0, y); y1 = MathF.Max(y1, y);
+                }
+                // Charge the whole bounding rectangle, including rasterizer rounding and overdraw.
+                int cols = Math.Min(width, (int)((x1 - x0) * pixelScale) + 3);
+                int rows = Math.Min(width, (int)((y1 - y0) * pixelScale) + 3);
+                work = work + (long)cols * rows;
+                if (work > remaining) {
+                    throw new ArgumentException("Preview exceeds the projected triangle coverage budget.");
+                }
+            }
+        }
+        return work;
+    }
+
+    private static byte[] SampleColorTable() {
+        // The rasterizer stores linear RGB. Average four samples in linear space before encoding sRGB.
+        byte[] table = new byte[1021];
+        for (int i = 0; i < table.Length; i = i + 1) {
+            double linear = (double)i / 1020.0;
+            double srgb = linear <= 0.0031308 ? linear * 12.92 : 1.055 * Math.Pow(linear, 1.0 / 2.4) - 0.055;
+            table[i] = (byte)(srgb * 255.0 + 0.5);
+        }
+        return table;
+    }
+
+    private static void Resolve(nint pixels, byte[] image, byte[] srgb, int size, int view) {
+        int width = size * 2;
+        Span<int> samples = new Span<int>(pixels, width * width);
+        int x0 = (view % 2) * size;
+        int y0 = (view / 2) * size;
+        for (int y = 0; y < size; y = y + 1) {
+            int p = y * 2 * width;
+            int dst = ((y0 + y) * width + x0) * 4;
+            for (int x = 0; x < size; x = x + 1) {
+                int a = samples[p]; int b = samples[p + 1];
+                int c = samples[p + width]; int d = samples[p + width + 1];
+                image[dst] = srgb[((a >> 16) & 255) + ((b >> 16) & 255) + ((c >> 16) & 255) + ((d >> 16) & 255)];
+                image[dst + 1] = srgb[((a >> 8) & 255) + ((b >> 8) & 255) + ((c >> 8) & 255) + ((d >> 8) & 255)];
+                image[dst + 2] = srgb[(a & 255) + (b & 255) + (c & 255) + (d & 255)];
+                image[dst + 3] = 255;
+                p = p + 2;
+                dst = dst + 4;
+            }
+        }
+    }
+}

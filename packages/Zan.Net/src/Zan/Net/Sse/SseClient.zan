@@ -1,0 +1,324 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Net.Sockets;
+using Zan.Net.Http;
+using Zan.Net.Tls;
+
+namespace Zan.Net.Sse;
+
+// SSE 各内部类共用的逐字节子串搜索
+// （避免逐字符 Substring 分配）。
+public class SseClient : IDisposable {
+    private TcpClient client;
+    private TlsStream tls;
+    private TlsContext tlsCtx;
+    private string buf;
+    private int bufPos;
+    private byte[] tlsReadBuf;
+    private bool connected;
+
+    public SseClient() {
+        this.buf = "";
+        this.bufPos = 0;
+        this.tlsReadBuf = null;
+        this.connected = false;
+        this.client = null;
+        this.tls = null;
+        this.tlsCtx = null;
+    }
+
+    public bool IsTlsActive() {
+        return this.tls != null;
+    }
+
+    private static bool IsSafeRequestPart(string s) {
+        if (s == null || s.Length == 0) { return false; }
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c <= 32 || c == 127 || c == 0) { return false; }
+        }
+        return true;
+    }
+
+    private static bool IsSafeHeaderLine(string line) {
+        if (line == null || line.Length == 0) { return false; }
+        bool sawColon = false;
+        for (int i = 0; i < line.Length; i = i + 1) {
+            int c = line[i] & 255;
+            if (c == 0 || c == 10 || c == 13 || c == 127 || (c < 32 && c != 9)) { return false; }
+            if (c == 58) { sawColon = true; }
+        }
+        return sawColon;
+    }
+
+    // 建立连接并发送订阅请求。服务器拒绝该流时，返回的客户端
+    // 其 IsConnected() 为 false。
+    public static async SseClient ConnectAsync(string host, int port, string path) {
+        SseClient c = new SseClient();
+        c.buf = "";
+        c.connected = false;
+        if (!SseClient.IsSafeRequestPart(host) || !SseClient.IsSafeRequestPart(path)) { return c; }
+        c.client = await TcpClient.ConnectAsync(host, port);
+        // ConnectAsync 失败/超时按文档返回 null（慢上游正是这种）：
+        // 直接解引用是空对象虚调用，进程以 SIGSEGV 小地址崩溃。
+        // 按类约定返回 IsConnected()==false 的客户端，由调用方检查。
+        if (c.client == null) { return c; }
+        await c.client.SendAsync("GET " + path + " HTTP/1.1\r\n"
+            + "Host: " + host + ":" + Convert.ToString(port) + "\r\n"
+            + "Accept: text/event-stream\r\n"
+            + "Connection: keep-alive\r\n"
+            + "\r\n");
+
+        // 消费响应头；\r\n\r\n 之后的内容就是流数据。终止符必须出现：
+        // 凑不满就按握手失败处理（此前 64KB 上限退出时 bodyAt 为 -1，
+        // 垃圾字节会直接变成首条缓冲事件并宣告连接成功）。握手接收
+        // 受 30 秒空闲窗口约束：沉默的上游不能再永久钉住本协程。
+        HttpDeadlineToken watch = HttpDeadline.Arm(c.client.GetSocket(), 30000);
+        bool ok = await c.ReadHandshakeHeadAsync(watch);
+        HttpDeadline.Disarm(watch);
+        if (!ok) { c.Close(); }
+        return c;
+    }
+
+    // 建立 HTTPS 安全连接并发送订阅请求（TLS 加密传输，常用于云端 AI 流式输出等）。
+    public static async SseClient ConnectHttpsAsync(string host, int port, string path, bool verifyCert) {
+        return await SseClient.ConnectHttpsHeadersAsync(host, port, path, null, verifyCert);
+    }
+
+    // 带自定义请求头的 HTTPS SSE 订阅请求（例如传递 Authorization: Bearer <token>）。
+    public static async SseClient ConnectHttpsHeadersAsync(string host, int port, string path, List<string> customHeaders, bool verifyCert) {
+        SseClient c = new SseClient();
+        c.buf = "";
+        c.connected = false;
+        if (!SseClient.IsSafeRequestPart(host) || !SseClient.IsSafeRequestPart(path)) { return c; }
+        if (customHeaders != null) {
+            for (int hi = 0; hi < customHeaders.Count; hi = hi + 1) {
+                if (!SseClient.IsSafeHeaderLine(customHeaders[hi])) { return c; }
+            }
+        }
+        c.client = await TcpClient.ConnectAsync(host, port);
+        if (c.client == null) { return c; }
+
+        TlsContext ctx = TlsContext.CreateClient();
+        if (!verifyCert) { ctx.DisableVerify(); }
+        TlsStream ts = await TlsStream.ConnectAsync(ctx, c.client.GetSocket(), host, 15000);
+        if (ts == null) {
+            c.client.Close();
+            ctx.Free();
+            return c;
+        }
+        c.tls = ts;
+        c.tlsCtx = ctx;
+
+        StringBuilder req = new StringBuilder();
+        req.Append("GET ");
+        req.Append(path);
+        req.Append(" HTTP/1.1\r\n");
+        req.Append("Host: ");
+        req.Append(host);
+        if (port != 443) {
+            req.Append(":");
+            req.Append(Convert.ToString(port));
+        }
+        req.Append("\r\n");
+        req.Append("Accept: text/event-stream\r\n");
+        req.Append("Connection: keep-alive\r\n");
+        if (customHeaders != null) {
+            for (int i = 0; i < customHeaders.Count; i = i + 1) {
+                req.Append(customHeaders[i]);
+                req.Append("\r\n");
+            }
+        }
+        req.Append("\r\n");
+
+        byte[] reqBytes = Encoding.UTF8.GetBytes(req.ToString());
+        int sent = await c.tls.SendBytesAsync(reqBytes, 0, reqBytes.Length);
+        if (sent <= 0) {
+            c.Close();
+            return c;
+        }
+
+        bool ok = await c.ReadHandshakeHeadAsync(null);
+        if (!ok) { c.Close(); }
+        return c;
+    }
+
+    // 统一读取并校验握手响应头（至 "\r\n\r\n"，上限 64 KiB）：
+    // 用 StringBuilder + 3 字节尾滑窗避免 O(N^2) 拼接与全量重扫。
+    private async bool ReadHandshakeHeadAsync(HttpDeadlineToken watch) {
+        StringBuilder headSb = new StringBuilder();
+        string tail = "";
+        int bodyAt = -1;
+        byte[] tmp = this.tls != null ? new byte[4096] : null;
+        while (bodyAt < 0 && headSb.Length < 65536) {
+            string chunk = "";
+            if (this.tls != null) {
+                int rn = await this.tls.RecvBytesAsync(tmp, 0, 4096);
+                if (rn <= 0) { return false; }
+                chunk = Encoding.UTF8.GetString(tmp, 0, rn);
+            } else {
+                chunk = await this.client.RecvAsync(4096);
+                if (chunk.Length == 0) { return false; }
+                if (watch != null && HttpDeadline.Expired(watch)) { return false; }
+            }
+            headSb.Append(chunk);
+            string probe = tail.Length > 0 ? tail + chunk : chunk;
+            int hit = SseText.Find(probe, "\r\n\r\n", 0);
+            if (hit >= 0) {
+                bodyAt = headSb.Length - probe.Length + hit;
+            } else {
+                tail = probe.Length >= 3 ? probe.Substring(probe.Length - 3, 3) : probe;
+            }
+        }
+        if (bodyAt < 0 || headSb.Length < 12) { return false; }
+        string head = headSb.ToString();
+        // 状态行必须是 "HTTP/1.x 200"：`" 200 "` 全头扫描会把正文/头里
+        // 恰好带 " 200 " 的 404 也当成功。状态码固定在状态行第 10..12 位。
+        if (head.Substring(0, 5) != "HTTP/" || head.Substring(9, 3) != "200") {
+            return false;
+        }
+        this.buf = head.Substring(bodyAt + 4, head.Length - bodyAt - 4);
+        this.bufPos = 0;
+        this.connected = true;
+        return true;
+    }
+
+    // 握手是否成功（连接失败或服务器拒绝该流时为 false）。
+    public bool IsConnected() { return this.connected; }
+
+    // 阻塞（挂起协程）直到下一条完整事件
+    // 到达。服务器关闭流时返回 null。注释行
+    // （keep-alive 心跳）会被透明跳过。
+    public async SseEvent NextAsync() {
+        if (!this.connected) { return null; }
+        while (true) {
+            // 事件以空行结束；流中可能使用 \n 或 \r\n（游标推进消除 O(N^2) 切片拷贝）。
+            if (this.bufPos < this.buf.Length) {
+                int end = this.buf.IndexOf("\n\n", this.bufPos);
+                int sepLen = 2;
+                int endCrlf = this.buf.IndexOf("\r\n\r\n", this.bufPos);
+                if (endCrlf >= 0 && (end < 0 || endCrlf < end)) { end = endCrlf; sepLen = 4; }
+                if (end >= 0) {
+                    string block = this.buf.Substring(this.bufPos, end - this.bufPos);
+                    this.bufPos = end + sepLen;
+                    if (this.bufPos >= this.buf.Length) {
+                        this.buf = "";
+                        this.bufPos = 0;
+                    } else if (this.bufPos >= 4096 && this.bufPos * 2 >= this.buf.Length) {
+                        this.buf = this.buf.Substring(this.bufPos);
+                        this.bufPos = 0;
+                    }
+                    SseEvent e = ParseBlock(block);
+                    if (e != null) { return e; }
+                    continue;  // 该块只有注释
+                }
+            }
+            string chunk = "";
+            if (this.tls != null) {
+                if (this.tlsReadBuf == null) { this.tlsReadBuf = new byte[4096]; }
+                int rn = await this.tls.RecvBytesAsync(this.tlsReadBuf, 0, 4096);
+                if (rn > 0) {
+                    chunk = Encoding.UTF8.GetString(this.tlsReadBuf, 0, rn);
+                }
+            } else if (this.client != null) {
+                chunk = await this.client.RecvAsync(4096);
+            }
+            if (chunk.Length == 0) {
+                this.connected = false;
+                return null;
+            }
+            int rem = this.buf.Length - this.bufPos;
+            // 缓冲上限：合法的 SSE 事件以空行收尾，8 MiB 还凑不出一个
+            // 空行只可能是对端在发无界垃圾（或彻底违反协议）——此前
+            // 无上限，恶意上游可把客户端喂到 OOM。超限按断流处理。
+            if (rem + chunk.Length > 8388608) {
+                this.Close();
+                return null;
+            }
+            if (rem <= 0) {
+                this.buf = chunk;
+                this.bufPos = 0;
+            } else if (this.bufPos > 0) {
+                this.buf = this.buf.Substring(this.bufPos, rem) + chunk;
+                this.bufPos = 0;
+            } else {
+                this.buf = this.buf + chunk;
+            }
+        }
+        return null;
+    }
+
+    // 解析一个事件块（"字段: 值" 形式的行）。块中
+    // 没有 event/data/id 字段（纯注释）时返回 null。
+    public SseEvent ParseBlock(string block) {
+        SseEvent e = new SseEvent();
+        bool any = false;
+        int start = 0;
+        StringBuilder dataSb = null;
+        while (start <= block.Length) {
+            // memchr 定位行尾 '\n'（'\n' 缺失时收尾处理最后一段）
+            int nl = block.IndexOf('\n', start);
+            int i = block.Length;
+            if (nl >= 0) { i = nl; }
+            {
+                int lineEnd = i;
+                if (lineEnd > start && (block[lineEnd - 1] & 255) == 13) {
+                    lineEnd = lineEnd - 1;  // 去掉行尾的 \r
+                }
+                string line = block.Substring(start, lineEnd - start);
+                if (line.Length > 0 && (line[0] & 255) != 58) {  // ':'
+                    string field = line;
+                    string val = "";
+                    int colon = line.IndexOf(':');
+                    if (colon >= 0) {
+                        field = line.Substring(0, colon);
+                        val = line.Substring(colon + 1, line.Length - colon - 1);
+                        if (val.Length > 0 && (val[0] & 255) == 32) {  // ' '
+                            val = val.Substring(1, val.Length - 1);
+                        }
+                    }
+                    if (field == "event") { e.name = val; any = true; }
+                    else if (field == "data") {
+                        if (dataSb == null) {
+                            dataSb = new StringBuilder();
+                            dataSb.Append(val);
+                        } else {
+                            dataSb.Append("\n");
+                            dataSb.Append(val);
+                        }
+                        any = true;
+                    }
+                    else if (field == "id") { e.id = val; any = true; }
+                }
+                if (nl < 0) { break; }
+                start = i + 1;
+            }
+        }
+        if (dataSb != null) { e.data = dataSb.ToString(); }
+        if (!any) { return null; }
+        return e;
+    }
+
+    // 关闭连接并标记断开（幂等）。
+    public void Close() {
+        this.connected = false;
+        if (this.tls != null) {
+            this.tls.Close();
+            this.tls = null;
+        }
+        if (this.tlsCtx != null) {
+            this.tlsCtx.Free();
+            this.tlsCtx = null;
+        }
+        if (this.client != null) {
+            this.client.Close();
+            this.client = null;
+        }
+    }
+
+    // 实现 IDisposable 接口，释放 TCP 与 TLS 安全传输流。
+    public void Dispose() {
+        this.Close();
+    }
+}

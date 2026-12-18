@@ -1,0 +1,606 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+// Generic type resolution, type-argument inference, and concrete layout specialization for MIR monomorphization.
+public class MirGenericBuilder {
+    public const int GenericSiteIdBase = 0x00100000;
+
+    public static bool IsGenericTemplate(SymbolTable symbols, int symId, int ownerTypeSymId) {
+        if (symbols == null) { return false; }
+        if (symId > 0 && symbols.GetTypeParamCount(symId) > 0) {
+            return true;
+        }
+        if (ownerTypeSymId > 0 && symbols.GetTypeParamCount(ownerTypeSymId) > 0) {
+            return true;
+        }
+        return false;
+    }
+
+    public static int SubstituteType(TypeInterner types, int typeId, List<int> tpSyms, List<int> tpArgs) {
+        if (types == null || typeId <= 0 || tpSyms == null || tpArgs == null || tpSyms.Count == 0) {
+            return typeId;
+        }
+        return types.SubstituteType(typeId, tpSyms, tpArgs);
+    }
+
+    public static bool HasOpenTypeParam(TypeInterner types, int typeId) {
+        if (types == null || typeId <= 0) { return false; }
+        SemaType ti = types.GetType(typeId);
+        if (ti.Kind == TypeKind.TypeParam) { return true; }
+        if (ti.Kind == TypeKind.Array || ti.Kind == TypeKind.Nullable ||
+            ti.Kind == TypeKind.Ptr || ti.Kind == TypeKind.Ref ||
+            ti.Kind == TypeKind.Task) {
+            return MirGenericBuilder.HasOpenTypeParam(types, ti.ElemTypeId);
+        }
+        if (ti.Kind == TypeKind.GenericInst || ti.Kind == TypeKind.Func) {
+            if (ti.Kind == TypeKind.Func && MirGenericBuilder.HasOpenTypeParam(types, ti.ElemTypeId)) {
+                return true;
+            }
+            for (int i = 0; i < ti.ArgLen; i = i + 1) {
+                if (MirGenericBuilder.HasOpenTypeParam(types, types.GetTypeArg(typeId, i))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Computes or retrieves the concrete field layout & 24-bit runtime SiteId for a GenericInst type (e.g. Box<int>).
+    public static MirGenericSpec EnsureGenericSpec(MirModule module, int genericTypeId) {
+        if (module == null || module.Types == null || module.Symbols == null || genericTypeId <= 0) {
+            return null;
+        }
+        MirGenericSpec existing = module.FindGenericSpec(genericTypeId);
+        if (existing != null) {
+            return existing;
+        }
+        SemaType gti = module.Types.GetType(genericTypeId);
+        if (gti.Kind != TypeKind.GenericInst || gti.SymId <= 0) {
+            return null;
+        }
+        if (MirGenericBuilder.HasOpenTypeParam(module.Types, genericTypeId)) {
+            return null;
+        }
+
+        Symbol tmpl = module.Symbols.GetSymbol(gti.SymId);
+        if (!tmpl.IsValid() || (tmpl.Kind != SymbolKind.Class && tmpl.Kind != SymbolKind.Struct)) {
+            return null;
+        }
+
+        bool isStruct = tmpl.Kind == SymbolKind.Struct;
+        bool hasVptr = !isStruct && (tmpl.ExtraFlags & SymExtraFlags.HasVptr()) != 0;
+        int siteId = MirGenericBuilder.GenericSiteIdBase + module.GenericSpecs.Count + 1;
+        MirGenericSpec spec = new MirGenericSpec(0, genericTypeId, gti.SymId, isStruct, hasVptr, siteId);
+
+        List<int> tpSyms = module.Symbols.GetTypeParamList(gti.SymId);
+        List<int> tpArgs = module.Types.GetTypeArgs(genericTypeId);
+        for (int i = 0; i < tpArgs.Count; i = i + 1) {
+            spec.TypeArgIds.Add(tpArgs[i]);
+        }
+
+        // Register early to guard against self-referential generic class layouts.
+        module.AddGenericSpec(spec);
+
+        MirGenericSpec baseSpec = null;
+        if (!isStruct && tmpl.BaseSymId > 0) {
+            int baseTypeId = MirGenericBuilder.ResolveDirectBaseType(module.Arena, module.Sema, module.Interner, genericTypeId);
+            baseSpec = module.Types.GetType(baseTypeId).Kind == TypeKind.GenericInst
+                ? MirGenericBuilder.EnsureGenericSpec(module, baseTypeId)
+                : MirGenericBuilder.EnsureClassSpecIfGenericBase(module, baseTypeId);
+        }
+        MirGenericBuilder.LayoutSpec(module, spec, tmpl, baseSpec, tpSyms);
+        return spec;
+    }
+
+    private static void LayoutSpec(MirModule module, MirGenericSpec spec, Symbol tmpl, MirGenericSpec baseSpec, List<int> tpSyms) {
+        FieldLayout layout = module.Types.BeginLayout(tmpl.Id);
+        if (baseSpec != null) {
+            layout.Size = baseSpec.PayloadSize;
+            layout.Align = baseSpec.AlignBytes;
+            if (baseSpec.HasVptr) { spec.HasVptr = true; }
+            for (int i = 0; i < baseSpec.FieldOrder.Count; i = i + 1) {
+                int fid = baseSpec.FieldOrder[i];
+                spec.FieldOrder.Add(fid);
+                spec.FieldOffsets[fid] = baseSpec.FieldOffsets[fid];
+                spec.FieldTypes[fid] = baseSpec.FieldTypes[fid];
+            }
+        } else if (!spec.IsStruct && tmpl.BaseSymId > 0) {
+            Symbol baseSym = module.Symbols.GetSymbol(tmpl.BaseSymId);
+            SemaType baseTi = module.Types.GetType(baseSym.TypeId);
+            layout.Size = baseTi.PayloadSize;
+            layout.Align = baseTi.AlignBytes;
+            if ((baseSym.ExtraFlags & SymExtraFlags.HasVptr()) != 0) { spec.HasVptr = true; }
+            MirGenericBuilder.AppendBoundClassFields(module.Symbols, spec, tmpl.BaseSymId);
+        }
+        if (spec.HasVptr && layout.Size == 0) { layout.Place(module.Types.GetType(module.Types.TypeNInt), 0); }
+
+        int count = module.Symbols.GetMemberCount(tmpl.Id);
+        for (int i = 0; i < count; i = i + 1) {
+            int fid = module.Symbols.GetMember(tmpl.Id, i);
+            Symbol fs = module.Symbols.GetSymbol(fid);
+            if (!fs.HasInstanceStorage()) { continue; }
+            int tid = tpSyms == null ? fs.TypeId : module.Types.SubstituteType(fs.TypeId, tpSyms, spec.TypeArgIds);
+            if (!MirGenericBuilder.HasOpenTypeParam(module.Types, tid) && !MirGenericGctx.ContainsCanonType(module.Types, tid)) {
+                MirGenericBuilder.EnsureTypeGraphSpecs(module, tid);
+            }
+            int offset = layout.Place(module.Types.GetType(tid), fs.SlotIndex);
+            spec.FieldOrder.Add(fid);
+            spec.FieldOffsets[fid] = offset;
+            spec.FieldTypes[fid] = tid;
+        }
+        if (spec.IsStruct) { module.Types.SetStructLayout(spec.GenericTypeId, layout); }
+        spec.PayloadSize = layout.PaddedSize(spec.IsStruct ? 1 : module.Types.PointerSize);
+        spec.AlignBytes = layout.Align;
+    }
+
+    public static void EnsureTypeGraphSpecs(MirModule module, int typeId) {
+        if (typeId <= 0) { return; }
+        SemaType ti = module.Types.GetType(typeId);
+        if (ti.Kind == TypeKind.GenericInst) {
+            MirGenericBuilder.EnsureGenericSpec(module, typeId);
+        } else if (ti.Kind == TypeKind.Nullable || ti.Kind == TypeKind.InlineArray ||
+                   ti.Kind == TypeKind.Array || ti.Kind == TypeKind.Ptr || ti.Kind == TypeKind.Ref) {
+            MirGenericBuilder.EnsureTypeGraphSpecs(module, ti.ElemTypeId);
+            if (ti.Kind == TypeKind.Nullable) { module.Types.RefreshNullableLayout(typeId); }
+            if (ti.Kind == TypeKind.InlineArray) { module.Types.RefreshInlineArrayLayout(typeId); }
+        }
+    }
+
+    // The binder already laid out ordinary base classes, including the vptr and padding.
+    private static void AppendBoundClassFields(SymbolTable symbols, MirGenericSpec spec, int classSymId) {
+        if (classSymId <= 0) { return; }
+        Symbol cls = symbols.GetSymbol(classSymId);
+        MirGenericBuilder.AppendBoundClassFields(symbols, spec, cls.BaseSymId);
+
+        int mCount = symbols.GetMemberCount(classSymId);
+        for (int i = 0; i < mCount; i = i + 1) {
+            int fid = symbols.GetMember(classSymId, i);
+            Symbol fs = symbols.GetSymbol(fid);
+            if (!fs.HasInstanceStorage() || fs.SlotIndex < 0) { continue; }
+            spec.FieldOrder.Add(fid);
+            spec.FieldOffsets[fid] = fs.SlotIndex;
+            spec.FieldTypes[fid] = fs.TypeId;
+        }
+    }
+
+    // Computes and caches a concrete MirGenericSpec for a non-generic class that inherits
+    // (directly or transitively) from a generic base class (e.g. `Concrete : Validator<Pos>`).
+    public static MirGenericSpec EnsureClassSpecIfGenericBase(MirModule module, int classTypeId) {
+        if (module == null || module.Types == null || module.Symbols == null || classTypeId <= 0) {
+            return null;
+        }
+        MirGenericSpec existing = module.FindGenericSpec(classTypeId);
+        if (existing != null) {
+            return existing;
+        }
+        SemaType ti = module.Types.GetType(classTypeId);
+        if (ti.Kind != TypeKind.Class || ti.SymId <= 0) {
+            return null;
+        }
+        Symbol clsSym = module.Symbols.GetSymbol(ti.SymId);
+        if (!clsSym.IsValid() || clsSym.Kind != SymbolKind.Class || clsSym.BaseSymId <= 0) {
+            return null;
+        }
+        if (module.Symbols.GetTypeParamCount(ti.SymId) > 0) {
+            return null;
+        }
+
+        int baseTypeId = MirGenericBuilder.ResolveDirectBaseType(module.Arena, module.Sema, module.Interner, classTypeId);
+        if (baseTypeId <= 0) {
+            return null;
+        }
+        MirGenericSpec baseSpec = module.Types.GetType(baseTypeId).Kind == TypeKind.GenericInst
+            ? MirGenericBuilder.EnsureGenericSpec(module, baseTypeId)
+            : MirGenericBuilder.EnsureClassSpecIfGenericBase(module, baseTypeId);
+        if (baseSpec == null) {
+            return null;
+        }
+
+        bool hasVptr = baseSpec.HasVptr || (clsSym.ExtraFlags & SymExtraFlags.HasVptr()) != 0;
+        int siteId = ti.SymId & 0x00FFFFFF;
+        MirGenericSpec spec = new MirGenericSpec(0, classTypeId, ti.SymId, false, hasVptr, siteId);
+        module.AddGenericSpec(spec);
+
+        MirGenericBuilder.LayoutSpec(module, spec, clsSym, baseSpec, null);
+        return spec;
+    }
+
+    // Resolves the concrete direct base class type for `classTypeId` (handling both
+    // `Concrete : Validator<Pos>` and `Generic<Pos> : Validator<Pos>` / `MyList<string> : Store<string>`).
+    public static int ResolveDirectBaseType(
+        AstArena arena,
+        SemaResult sema,
+        StringInterner interner,
+        int classTypeId
+    ) {
+        if (sema == null || classTypeId <= 0) { return 0; }
+        int unwrapped = sema.Types.UnwrapRef(classTypeId);
+        SemaType ti = sema.Types.GetType(unwrapped);
+        if (ti.SymId <= 0) { return 0; }
+        Symbol clsSym = sema.Symbols.GetSymbol(ti.SymId);
+        if (!clsSym.IsValid() || clsSym.Kind != SymbolKind.Class || clsSym.BaseSymId <= 0) {
+            return 0;
+        }
+        Symbol baseSym = sema.Symbols.GetSymbol(clsSym.BaseSymId);
+        if (sema.Symbols.GetTypeParamCount(clsSym.BaseSymId) == 0) {
+            return baseSym.TypeId;
+        }
+        if (arena == null || clsSym.AstNodeId < 0) {
+            return baseSym.TypeId;
+        }
+        List<int> tpSyms = null;
+        List<int> tpArgs = null;
+        if (ti.Kind == TypeKind.GenericInst) {
+            tpSyms = sema.Symbols.GetTypeParamList(ti.SymId);
+            tpArgs = sema.Types.GetTypeArgs(unwrapped);
+        }
+        AstNode clsNode = arena.GetNode(clsSym.AstNodeId);
+        if (clsNode.B >= 0) {
+            AstNode baseList = arena.GetNode(clsNode.B);
+            for (int i = 0; i < baseList.ListLen; i = i + 1) {
+                int btNode = arena.GetChild(clsNode.B, i);
+                int resolved = MirGenericBuilder.ResolveTypeAstNode(
+                    arena, sema, interner, btNode, ti.SymId, tpSyms, tpArgs
+                );
+                if (resolved > 0 && sema.Types.GetType(resolved).SymId == clsSym.BaseSymId) {
+                    return resolved;
+                }
+            }
+        }
+        return baseSym.TypeId;
+    }
+
+    // Walks from a concrete derived type up its base class chain to find the concrete
+    // GenericInst type matching `targetOwnerSymId` (returns 0 if targetOwnerSymId is non-generic).
+    public static int ResolveAncestorTypeForOwner(
+        AstArena arena,
+        SemaResult sema,
+        StringInterner interner,
+        int derivedTypeId,
+        int targetOwnerSymId
+    ) {
+        if (sema == null || derivedTypeId <= 0 || targetOwnerSymId <= 0) { return 0; }
+        if (sema.Symbols.GetTypeParamCount(targetOwnerSymId) == 0) { return 0; }
+        int curType = sema.Types.UnwrapRef(derivedTypeId);
+        for (int guard = 0; guard < 32 && curType > 0; guard = guard + 1) {
+            SemaType cti = sema.Types.GetType(curType);
+            if (cti.SymId <= 0) { break; }
+            if (cti.SymId == targetOwnerSymId) {
+                return cti.Kind == TypeKind.GenericInst ? curType : 0;
+            }
+            int nextBase = MirGenericBuilder.ResolveDirectBaseType(arena, sema, interner, curType);
+            if (nextBase <= 0 || nextBase == curType) { break; }
+            curType = nextBase;
+        }
+        return 0;
+    }
+
+    public static int ComputeTypeSize(MirModule module, int typeId, int ptrSize) {
+        if (module == null || module.Types == null || typeId <= 0) { return ptrSize; }
+        SemaType ti = module.Types.GetType(typeId);
+        if (ti.Kind == TypeKind.GenericInst) {
+            Symbol s = ti.SymId > 0 ? module.Symbols.GetSymbol(ti.SymId) : Symbol.InvalidSymbol();
+            if (s.IsValid() && s.Kind == SymbolKind.Struct) {
+                MirGenericSpec sub = MirGenericBuilder.EnsureGenericSpec(module, typeId);
+                return sub != null && sub.PayloadSize > 0 ? sub.PayloadSize : ptrSize;
+            }
+            return ptrSize;
+        }
+        if (ti.SizeBytes > 0) { return ti.SizeBytes; }
+        if (ti.Kind == TypeKind.Class || ti.Kind == TypeKind.Interface || ti.Kind == TypeKind.String ||
+            ti.Kind == TypeKind.Object || ti.Kind == TypeKind.Array || ti.Kind == TypeKind.Delegate ||
+            ti.Kind == TypeKind.Func || ti.Kind == TypeKind.Ptr || ti.Kind == TypeKind.Ref) {
+            return ptrSize;
+        }
+        return 8;
+    }
+
+    public static int ComputeTypeAlign(MirModule module, int typeId, int ptrSize) {
+        if (module == null || module.Types == null || typeId <= 0) { return ptrSize; }
+        SemaType ti = module.Types.GetType(typeId);
+        if (ti.Kind == TypeKind.GenericInst) {
+            Symbol s = ti.SymId > 0 ? module.Symbols.GetSymbol(ti.SymId) : Symbol.InvalidSymbol();
+            if (s.IsValid() && s.Kind == SymbolKind.Struct) {
+                MirGenericSpec sub = MirGenericBuilder.EnsureGenericSpec(module, typeId);
+                return sub != null && sub.AlignBytes > 0 ? sub.AlignBytes : 1;
+            }
+            return ptrSize;
+        }
+        if (ti.AlignBytes > 0) { return ti.AlignBytes; }
+        int sz = MirGenericBuilder.ComputeTypeSize(module, typeId, ptrSize);
+        return sz > ptrSize ? ptrSize : (sz > 0 ? sz : 1);
+    }
+
+    // Infers omitted enclosing generic class type arguments for unqualified static calls
+    // such as `Box.Create(8)` by unifying parameter types against actual arguments and
+    // falling back to unifying the method return type against expectedRetType.
+    public static int InferOwnerGenericType(
+        SemaResult sema,
+        int callSymId,
+        List<int> actualArgTypes,
+        int expectedRetType
+    ) {
+        if (sema == null || callSymId <= 0) { return 0; }
+        Symbol cs = sema.Symbols.GetSymbol(callSymId);
+        int ownerSymId = cs.ParentSymId;
+        if (ownerSymId <= 0) { return 0; }
+        List<int> ownerTpSyms = sema.Symbols.GetTypeParamList(ownerSymId);
+        if (ownerTpSyms == null || ownerTpSyms.Count == 0) { return 0; }
+
+        Dictionary<int, int> bound = new Dictionary<int, int>();
+        int pCount = sema.Symbols.GetParamCount(callSymId);
+        int aCount = actualArgTypes != null ? actualArgTypes.Count : 0;
+        for (int i = 0; i < pCount && i < aCount; i = i + 1) {
+            Symbol ps = sema.Symbols.GetSymbol(sema.Symbols.GetParam(callSymId, i));
+            MirGenericBuilder.UnifyTypeParam(sema.Types, sema.Symbols, ps.TypeId, actualArgTypes[i], bound);
+        }
+        if (expectedRetType > 0 && cs.TypeId > 0) {
+            SemaType fti = sema.Types.GetType(cs.TypeId);
+            if (fti.Kind == TypeKind.Func && fti.ElemTypeId > 0) {
+                MirGenericBuilder.UnifyTypeParam(sema.Types, sema.Symbols, fti.ElemTypeId, expectedRetType, bound);
+            }
+        }
+        List<int> resolvedArgs = new List<int>();
+        for (int i = 0; i < ownerTpSyms.Count; i = i + 1) {
+            int resolved = 0;
+            if (bound.TryGetValue(ownerTpSyms[i], out resolved) && resolved > 0 &&
+                !MirGenericBuilder.HasOpenTypeParam(sema.Types, resolved)) {
+                resolvedArgs.Add(resolved);
+            } else {
+                resolvedArgs.Add(sema.Types.TypeObject);
+            }
+        }
+        return sema.Types.MakeGenericInst(ownerSymId, resolvedArgs);
+    }
+
+    // Infers omitted generic method type arguments by unifying formal parameter types against actual argument types.
+    public static List<int> InferMethodTypeArgs(
+        SemaResult sema,
+        int methodSymId,
+        List<int> ownerTpSyms,
+        List<int> ownerTpArgs,
+        List<int> actualArgTypes
+    ) {
+        List<int> mtpSyms = sema.Symbols.GetTypeParamList(methodSymId);
+        if (mtpSyms == null || mtpSyms.Count == 0) {
+            return null;
+        }
+        Dictionary<int, int> bound = new Dictionary<int, int>();
+        int pCount = sema.Symbols.GetParamCount(methodSymId);
+        int aCount = actualArgTypes != null ? actualArgTypes.Count : 0;
+
+        for (int i = 0; i < pCount && i < aCount; i = i + 1) {
+            Symbol ps = sema.Symbols.GetSymbol(sema.Symbols.GetParam(methodSymId, i));
+            int formal = ps.TypeId;
+            if (ownerTpSyms != null && ownerTpArgs != null && ownerTpSyms.Count > 0) {
+                formal = sema.Types.SubstituteType(formal, ownerTpSyms, ownerTpArgs);
+            }
+            MirGenericBuilder.UnifyTypeParam(sema.Types, sema.Symbols, formal, actualArgTypes[i], bound);
+        }
+
+        List<int> result = new List<int>();
+        for (int i = 0; i < mtpSyms.Count; i = i + 1) {
+            int resolved = 0;
+            if (bound.TryGetValue(mtpSyms[i], out resolved) && resolved > 0) {
+                result.Add(resolved);
+            } else {
+                result.Add(sema.Types.TypeObject);
+            }
+        }
+        return result;
+    }
+
+    private static void UnifyTypeParam(TypeInterner types, SymbolTable symbols, int formalTypeId, int actualTypeId, Dictionary<int, int> bound) {
+        if (formalTypeId <= 0 || actualTypeId <= 0) { return; }
+        SemaType ft = types.GetType(formalTypeId);
+        SemaType at = types.GetType(actualTypeId);
+
+        if (ft.Kind == TypeKind.Ref) {
+            int innerActual = at.Kind == TypeKind.Ref ? at.ElemTypeId : actualTypeId;
+            MirGenericBuilder.UnifyTypeParam(types, symbols, ft.ElemTypeId, innerActual, bound);
+            return;
+        }
+        if (ft.Kind == TypeKind.TypeParam && ft.SymId > 0) {
+            if (!bound.ContainsKey(ft.SymId)) {
+                bound[ft.SymId] = types.UnwrapRef(actualTypeId);
+            }
+            return;
+        }
+        // Structurally compatible delegates of different declarations (`Conv<int,int>` passed
+        // to `Selector<T,R>`, or a Func type): unify their signatures.
+        bool fDel = ft.Kind == TypeKind.Delegate || ft.Kind == TypeKind.GenericInst;
+        bool aDel = at.Kind == TypeKind.Delegate || at.Kind == TypeKind.GenericInst || at.Kind == TypeKind.Func;
+        if (fDel && aDel && symbols != null && !(ft.Kind == at.Kind && ft.SymId == at.SymId)) {
+            int fSig = types.ExtractDelegateFuncSig(formalTypeId, symbols);
+            int aSig = at.Kind == TypeKind.Func ? actualTypeId : types.ExtractDelegateFuncSig(actualTypeId, symbols);
+            if (fSig > 0 && aSig > 0 && fSig != aSig) {
+                MirGenericBuilder.UnifyTypeParam(types, symbols, fSig, aSig, bound);
+                return;
+            }
+        }
+        if (ft.Kind == at.Kind) {
+            if (ft.Kind == TypeKind.Array || ft.Kind == TypeKind.Ptr || ft.Kind == TypeKind.Nullable || ft.Kind == TypeKind.Task) {
+                MirGenericBuilder.UnifyTypeParam(types, symbols, ft.ElemTypeId, at.ElemTypeId, bound);
+            } else if (ft.Kind == TypeKind.GenericInst && ft.SymId == at.SymId) {
+                int len = ft.ArgLen < at.ArgLen ? ft.ArgLen : at.ArgLen;
+                for (int i = 0; i < len; i = i + 1) {
+                    MirGenericBuilder.UnifyTypeParam(types, symbols, types.GetTypeArg(formalTypeId, i), types.GetTypeArg(actualTypeId, i), bound);
+                }
+            } else if (ft.Kind == TypeKind.Func) {
+                MirGenericBuilder.UnifyTypeParam(types, symbols, ft.ElemTypeId, at.ElemTypeId, bound);
+                int len = ft.ArgLen < at.ArgLen ? ft.ArgLen : at.ArgLen;
+                for (int i = 0; i < len; i = i + 1) {
+                    MirGenericBuilder.UnifyTypeParam(types, symbols, types.GetTypeArg(formalTypeId, i), types.GetTypeArg(actualTypeId, i), bound);
+                }
+            }
+        }
+    }
+
+    // Resolves an AST type node (used when Sema didn't record a node type, e.g. `x is Dog`, `catch (MyEx)`, `Foo<int>()`).
+    public static int ResolveTypeAstNode(
+        AstArena arena,
+        SemaResult sema,
+        StringInterner interner,
+        int typeNodeId,
+        int curOwnerSymId,
+        List<int> tpSyms,
+        List<int> tpArgs
+    ) {
+        if (typeNodeId < 0 || arena == null || sema == null) { return 0; }
+        int recorded = sema.GetNodeType(typeNodeId);
+        if (recorded > 0 && !sema.Types.IsError(recorded)) {
+            return MirGenericBuilder.SubstituteType(sema.Types, recorded, tpSyms, tpArgs);
+        }
+
+        AstNode tn = arena.GetNode(typeNodeId);
+        switch (tn.Kind) {
+            case AstKind.TypeNamed: {
+                int prim = sema.Types.ResolvePrimitiveToken(tn.Op);
+                if (prim > 0) { return prim; }
+                if (interner != null && tn.NameId > 0) {
+                    string name = interner.Get(tn.NameId);
+                    // Preserve the short framework names accepted by the MIR fallback.
+                    if (name == "IntPtr" || name == "UIntPtr" || name == "String" || name == "Object") {
+                        name = "System." + name;
+                    }
+                    int primByName = sema.Types.ResolvePrimitiveName(name);
+                    if (primByName > 0) { return primByName; }
+
+                    // Check active type parameters first (innermost/method params shadow outer/class params).
+                    if (tpSyms != null && tpArgs != null) {
+                        int tpLimit = tpSyms.Count < tpArgs.Count ? tpSyms.Count : tpArgs.Count;
+                        for (int i = tpLimit - 1; i >= 0; i = i - 1) {
+                            Symbol tps = sema.Symbols.GetSymbol(tpSyms[i]);
+                            if (tps.NameId == tn.NameId) {
+                                return tpArgs[i];
+                            }
+                        }
+                    }
+
+                    int symId = MirGenericBuilder.FindTypeSymByName(sema.Symbols, interner, tn.NameId, curOwnerSymId);
+                    if (symId > 0) {
+                        return sema.Symbols.GetSymbol(symId).TypeId;
+                    }
+                }
+                return 0;
+            }
+            case AstKind.TypeGeneric: {
+                List<int> argTypes = new List<int>();
+                for (int i = 0; i < tn.ListLen; i = i + 1) {
+                    int at = MirGenericBuilder.ResolveTypeAstNode(arena, sema, interner, arena.GetChild(typeNodeId, i), curOwnerSymId, tpSyms, tpArgs);
+                    argTypes.Add(at > 0 ? at : sema.Types.TypeObject);
+                }
+                if (interner != null && tn.NameId > 0) {
+                    string gName = interner.Get(tn.NameId);
+                    if (gName == "Func" && argTypes.Count >= 1) {
+                        int retT = argTypes[argTypes.Count - 1];
+                        List<int> pTs = new List<int>();
+                        for (int i = 0; i < argTypes.Count - 1; i = i + 1) { pTs.Add(argTypes[i]); }
+                        return sema.Types.MakeFunc(retT, pTs);
+                    }
+                    if (gName == "Action") {
+                        return sema.Types.MakeFunc(sema.Types.TypeVoid, argTypes);
+                    }
+                    int symId = MirGenericBuilder.FindTypeSymByName(sema.Symbols, interner, tn.NameId, curOwnerSymId);
+                    if (symId > 0) {
+                        int defTypeId = sema.Symbols.GetSymbol(symId).TypeId;
+                        return sema.Types.MakeGenericInst(defTypeId, argTypes);
+                    }
+                }
+                return 0;
+            }
+            case AstKind.TypeArray: {
+                int el = MirGenericBuilder.ResolveTypeAstNode(arena, sema, interner, tn.A, curOwnerSymId, tpSyms, tpArgs);
+                return el > 0 ? sema.Types.MakeArray(el, tn.IntVal > 0L ? (int)tn.IntVal : 1) : 0;
+            }
+            case AstKind.TypeNullable: {
+                int el = MirGenericBuilder.ResolveTypeAstNode(arena, sema, interner, tn.A, curOwnerSymId, tpSyms, tpArgs);
+                return el > 0 ? sema.Types.MakeNullable(el) : 0;
+            }
+            case AstKind.TypePtr: {
+                int el = MirGenericBuilder.ResolveTypeAstNode(arena, sema, interner, tn.A, curOwnerSymId, tpSyms, tpArgs);
+                return el > 0 ? sema.Types.MakePtr(el) : 0;
+            }
+            case AstKind.TypeRef: {
+                int el = MirGenericBuilder.ResolveTypeAstNode(arena, sema, interner, tn.A, curOwnerSymId, tpSyms, tpArgs);
+                return el > 0 ? sema.Types.MakeRef(el) : 0;
+            }
+            case AstKind.LitInt: {
+                return sema.Types.MakeConstInt(tn.IntVal);
+            }
+            default:
+                return 0;
+        }
+    }
+
+    private static int FindTypeSymByName(SymbolTable symbols, StringInterner interner, int nameId, int curOwnerSymId) {
+        if (symbols == null || nameId <= 0) { return 0; }
+
+        // Exact full-name match first (e.g. qualified `System.Exception` or global `Dog`).
+        int byFull = symbols.LookupFullName(nameId);
+        if (byFull > 0 && MirGenericBuilder.IsTypeSymbol(symbols.GetSymbol(byFull).Kind)) {
+            return byFull;
+        }
+
+        // Prefer types in the same namespace as the current owner.
+        int curNsSymId = 0;
+        if (curOwnerSymId > 0) {
+            Symbol curOwner = symbols.GetSymbol(curOwnerSymId);
+            if (curOwner.ParentSymId > 0) {
+                curNsSymId = curOwner.ParentSymId;
+            }
+        }
+
+        int fallback = 0;
+        List<int> bucket = null;
+        if (symbols.GlobalByName != null && symbols.GlobalByName.TryGetValue(nameId, out bucket) && bucket != null) {
+            for (int bi = 0; bi < bucket.Count; bi = bi + 1) {
+                int sid = bucket[bi];
+                Symbol s = symbols.GetSymbol(sid);
+                if (!s.IsValid() || !MirGenericBuilder.IsTypeSymbol(s.Kind)) { continue; }
+                if (curNsSymId > 0 && s.ParentSymId == curNsSymId) {
+                    return sid;
+                }
+                if (fallback == 0) {
+                    fallback = sid;
+                }
+            }
+        }
+        // Canonical Dict<K,V> -> Dictionary<K,V> (Binder step 9 / Stage0 binder_sym.c parity).
+        if (fallback == 0 && interner != null) {
+            string nm = interner.Get(nameId);
+            if (nm == "Dict" || nm == "System.Dict" || nm == "System.Collections.Generic.Dict") {
+                int dictSym = symbols.LookupFullName(interner.Intern("System.Collections.Generic.Dictionary"));
+                if (dictSym > 0 && MirGenericBuilder.IsTypeSymbol(symbols.GetSymbol(dictSym).Kind)) {
+                    return dictSym;
+                }
+            }
+        }
+        return fallback;
+    }
+
+    private static bool IsTypeSymbol(SymbolKind k) {
+        return k == SymbolKind.Class || k == SymbolKind.Struct || k == SymbolKind.Interface ||
+               k == SymbolKind.Enum || k == SymbolKind.Delegate;
+    }
+
+    public static string BuildSpecKey(int symId, int ownerGenericTypeId, List<int> methodTypeArgs) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(Convert.ToString(symId));
+        sb.Append("|");
+        sb.Append(Convert.ToString(ownerGenericTypeId));
+        sb.Append("|");
+        if (methodTypeArgs != null) {
+            for (int i = 0; i < methodTypeArgs.Count; i = i + 1) {
+                if (i > 0) { sb.Append(","); }
+                sb.Append(Convert.ToString(methodTypeArgs[i]));
+            }
+        }
+        return sb.ToString();
+    }
+}

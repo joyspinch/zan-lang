@@ -1,0 +1,827 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+using Zan.Compiler.Mir;
+using Zan.Compiler.Llvm;
+
+namespace Zan.Compiler.Codegen;
+
+public partial class MirCodegen {
+    // ---- Calls & Built-in Console Bridge ----
+
+    private void EmitDirectCall(int dstLocal, int retTypeId, int symId, bool isDirectFuncId, int argStart, int argLen) {
+        if (!isDirectFuncId && symId < 0) {
+            IntrinsicKind negKind = (IntrinsicKind)(0 - symId);
+            if (negKind == IntrinsicKind.ValueHashCode) {
+                this.EmitValueHashCode(dstLocal, this.curFunc.ArgPool[argStart]);
+                return;
+            }
+            if (this.TryEmitAsyncTaskIntrinsic(negKind, dstLocal, retTypeId, argStart, argLen)) {
+                return;
+            }
+        }
+        int actualSymId = isDirectFuncId
+            ? (symId >= 0 && symId < this.mir.Funcs.Count ? this.mir.Funcs[symId].SymId : 0)
+            : symId;
+        if (this.IsBuiltinConsoleSym(actualSymId)) {
+            this.EmitBuiltinConsoleCall(actualSymId, argStart, argLen);
+            return;
+        }
+        if (this.IsBuiltinIntrinsicSym(actualSymId)) {
+            this.EmitBuiltinIntrinsicCall(dstLocal, retTypeId, actualSymId, argStart, argLen);
+            return;
+        }
+
+        int fid = isDirectFuncId ? symId : this.mir.LookupFuncBySym(symId);
+        if (fid < 0 || fid >= this.funcDecls.Count) {
+            return;
+        }
+        FuncDeclInfo decl = this.EnsureFuncDeclSignature(fid);
+        if (decl.FnTy == 0) {
+            return;
+        }
+        if (decl.FnVal == 0) {
+            return;
+        }
+        // Runtime compiled in: its own zan_eh_tls_get calls (CoreArc's deep-release guard) take
+        // the same thread_local cache as generated code.
+        if (this.eh.TlsCache && argLen == 0 && dstLocal >= 0 && decl.FnVal == this.EhTlsGetFnVal()) {
+            nint tlsP = this.eh.EmitGetTlsPtr(this.builder);
+            int tlsTid = this.curFunc.Locals[dstLocal].TypeId;
+            nint tlsV = this.builder.BuildPtrToInt(tlsP, this.ctx.Int64Type(), "eh.tlsi");
+            this.StoreLocalRaw(dstLocal, this.CoerceValue(tlsV, decl.RetTypeId, tlsTid), tlsTid);
+            return;
+        }
+
+        nint soft = 0;
+        nint standRecv = 0;
+        if (this.NullGuardInstanceCallee(symId, isDirectFuncId, argLen) >= 0) {
+            int gRecv = this.curFunc.ArgPool[argStart];
+            int standCls = this.NullGuardStandInClass(gRecv);
+            if (standCls > 0) {
+                standRecv = this.EmitNullGuardRecv(gRecv, standCls);
+            } else {
+                soft = this.EmitNullGuardBegin(gRecv);
+            }
+        }
+
+        bool isVariadic = decl.SymId > 0 && this.mir.Symbols != null &&
+            (this.mir.Symbols.GetSymbol(decl.SymId).ExtraFlags & SymExtraFlags.Variadic()) != 0;
+        int expectedParams = decl.ParamTypeIds.Count;
+        int totalArgs = (isVariadic && argLen > expectedParams) ? argLen : expectedParams;
+        nint[] callArgs = new nint[totalArgs + (decl.UsesErrOut ? 1 : 0)];
+        for (int i = 0; i < expectedParams; i = i + 1) {
+            int pTid = decl.ParamTypeIds[i];
+            if (i == 0 && standRecv != 0) {
+                callArgs[i] = standRecv;
+            } else if (i < argLen) {
+                int argLocal = this.curFunc.ArgPool[argStart + i];
+                callArgs[i] = this.PrepareCallArg(argLocal, pTid);
+            } else {
+                callArgs[i] = this.ctx.ConstNull(this.mapper.MapType(pTid));
+            }
+        }
+        for (int i = expectedParams; i < totalArgs; i = i + 1) {
+            int argLocal = this.curFunc.ArgPool[argStart + i];
+            int aTid = this.curFunc.Locals[argLocal].TypeId;
+            nint val = this.LoadLocal(argLocal);
+            SemaType ati = this.mir.Types.GetType(aTid);
+            if (ati.Kind == TypeKind.F32) {
+                val = this.builder.BuildFPExt(val, this.ctx.DoubleType(), "vafpext");
+            } else if (ati.Kind == TypeKind.Bool || ati.Kind == TypeKind.U8 || ati.Kind == TypeKind.U16) {
+                val = this.builder.BuildZExt(val, this.ctx.Int32Type(), "vazext");
+            } else if (ati.Kind == TypeKind.I8 || ati.Kind == TypeKind.I16) {
+                val = this.builder.BuildSExt(val, this.ctx.Int32Type(), "vasext");
+            }
+            callArgs[i] = val;
+        }
+        if (decl.UsesErrOut) {
+            callArgs[totalArgs] = this.curErrSlot;
+        }
+
+        if (decl.CAbiSig != null && decl.CAbiSig.UnsupportedAggByVal) {
+            if (this.diag != null) {
+                string exName = decl.MangledName;
+                if (decl.SymId > 0 && this.mir != null && this.mir.Symbols != null) {
+                    exName = this.mir.Interner.Get(this.mir.Symbols.GetSymbol(decl.SymId).NameId);
+                }
+                string tTriple = this.ResolveTargetTriple();
+                this.diag.Error(
+                    "E4000",
+                    "call to extern '" + exName + "' passes a struct by value, which has no C ABI classification for target '" + tTriple + "'",
+                    SourceSpan.Invalid()
+                );
+            }
+        }
+        if (decl.CAbiSig != null && decl.CAbiSig.HasAggregates) {
+            this.EmitCAbiExternCall(fid, decl, callArgs, dstLocal);
+            return;
+        }
+        bool isVoid = decl.RetTypeId == this.mir.Types.TypeVoid || this.mapper.MapType(decl.RetTypeId) == this.ctx.VoidType();
+        nint res = this.NeedsNativeInvoke(fid)
+            ? this.EmitNativeInvoke(decl.FnTy, decl.FnVal, callArgs, isVoid)
+            : this.builder.BuildCall2(decl.FnTy, decl.FnVal, callArgs, isVoid ? "" : "call");
+        if (decl.CAbiSig != null && decl.CAbiSig.HasIntExts) {
+            this.CAbiApplyDeclAttrs(res, decl.CAbiSig, true);
+        }
+        if (decl.UsesErrOut) {
+            this.EmitPostCallErrOutCheck();
+        } else if (this.FuncMayThrow(fid)) {
+            this.EmitPostCallEhCheck();
+        }
+        if (!isVoid && dstLocal >= 0) {
+            int dstTid = this.curFunc.Locals[dstLocal].TypeId;
+            res = this.CoerceValue(res, decl.RetTypeId, dstTid);
+            this.StoreLocalRaw(dstLocal, res, dstTid);
+        }
+        this.EmitNullGuardEnd(soft, isVoid ? -1 : dstLocal, (!isVoid && dstLocal >= 0) ? this.curFunc.Locals[dstLocal].TypeId : 0);
+    }
+
+    // Dispatched property accessor (MirInstFlags.PropGetterCall/PropSetterCall): the slot is the
+    // accessor's vtable slot or its itable entry; the signature is (this[, value]) -> T | void
+    // with T = inst.FieldIdx, the property type substituted for the receiver.
+    private void EmitVirtualPropertyCall(MirInst inst) {
+        bool isSetter = (inst.Flags & MirInstFlags.PropSetterCall()) != 0;
+        int kind = isSetter ? 2 : 1;
+        bool isIface = (inst.Flags & MirInstFlags.InterfaceCall()) != 0;
+        int recvLocal = this.curFunc.ArgPool[inst.ArgStart];
+        Symbol ps = this.mir.Symbols.GetSymbol(inst.SymId);
+        int propTy = inst.FieldIdx;
+        int slot = isIface ? 0 : this.mir.Symbols.GetPropAccessorSlot(inst.SymId, kind);
+        if (!isIface && slot < 0) { return; }
+
+        nint soft = this.EmitNullGuardBegin(recvLocal);
+        nint objPtr = this.LoadLocal(recvLocal);
+        nint fnPtr = isIface
+            ? this.vtables.EmitLoadInterfaceMethodPtr(this.builder, objPtr, ps.ParentSymId, MirModule.EncodeIfacePropAccessor(inst.SymId, kind))
+            : this.vtables.EmitLoadVirtualMethodPtr(this.builder, objPtr, this.curFunc.Locals[recvLocal].TypeId, slot);
+
+        nint propLlTy = this.mapper.MapType(propTy);
+        nint[] paramTys = new nint[isSetter ? 2 : 1];
+        nint[] callArgs = new nint[isSetter ? 2 : 1];
+        paramTys[0] = this.ctx.PtrType();
+        callArgs[0] = objPtr;
+        if (isSetter) {
+            paramTys[1] = propLlTy;
+            callArgs[1] = this.PrepareCallArg(this.curFunc.ArgPool[inst.ArgStart + 1], propTy);
+        }
+        nint retTy = isSetter ? this.ctx.VoidType() : propLlTy;
+        nint fnTy = this.ctx.FunctionType(retTy, paramTys, false);
+        nint res = this.builder.BuildCall2(fnTy, fnPtr, callArgs, isSetter ? "" : "pcall");
+        this.EmitPostCallEhCheck();
+        int dstTid = 0;
+        if (!isSetter && inst.DstLocal >= 0) {
+            dstTid = this.curFunc.Locals[inst.DstLocal].TypeId;
+            this.StoreLocalRaw(inst.DstLocal, this.CoerceValue(res, propTy, dstTid), dstTid);
+        }
+        this.EmitNullGuardEnd(soft, isSetter ? -1 : inst.DstLocal, dstTid);
+    }
+
+    private FuncDeclInfo EnsureFuncDeclSignature(int fid) {
+        FuncDeclInfo decl = this.funcDecls[fid];
+        if (decl.FnTy != 0) { return decl; }
+        MirFunc fn = this.mir.Funcs[fid];
+        if (fn == null) { return decl; }
+        List<int> paramTypeIds = new List<int>();
+        for (int i = 0; i < fn.Locals.Count; i = i + 1) {
+            if (fn.Locals[i].IsParam) { paramTypeIds.Add(fn.Locals[i].TypeId); }
+        }
+        bool usesErrOut = this.FuncUsesErrOut(fid);
+        nint retTy = this.mapper.MapType(fn.ReturnTypeId);
+        nint[] paramTys = new nint[paramTypeIds.Count + (usesErrOut ? 1 : 0)];
+        for (int i = 0; i < paramTypeIds.Count; i = i + 1) {
+            paramTys[i] = this.mapper.MapType(paramTypeIds[i]);
+        }
+        if (usesErrOut) {
+            paramTys[paramTypeIds.Count] = this.ctx.PtrType();
+        }
+        bool isVariadic = fn.SymId > 0 && this.mir.Symbols != null &&
+            (this.mir.Symbols.GetSymbol(fn.SymId).ExtraFlags & SymExtraFlags.Variadic()) != 0;
+        nint fnTy = this.ctx.FunctionType(retTy, paramTys, isVariadic);
+        FuncDeclInfo updated = new FuncDeclInfo(fid, fn.SymId, decl.MangledName, decl.FnVal, fnTy, fn.ReturnTypeId, paramTypeIds, fn.IsExtern);
+        updated.UsesErrOut = usesErrOut;
+        this.funcDecls[fid] = updated;
+        return updated;
+    }
+
+    private void EmitVirtualOrInterfaceCall(MirInst inst) {
+        if ((inst.Flags & (MirInstFlags.PropGetterCall() | MirInstFlags.PropSetterCall())) != 0 &&
+            inst.ArgLen > 0 && this.mir.Symbols != null) {
+            this.EmitVirtualPropertyCall(inst);
+            return;
+        }
+        if (inst.ArgLen <= 0 || this.mir.Symbols == null) {
+            this.EmitDirectCall(inst.DstLocal, inst.TypeId, inst.SymId, false, inst.ArgStart, inst.ArgLen);
+            return;
+        }
+
+        int fid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0 && inst.FieldIdx >= 0
+            ? inst.FieldIdx
+            : this.mir.LookupFuncBySym(inst.SymId);
+        if (fid < 0 || fid >= this.funcDecls.Count) {
+            return;
+        }
+        FuncDeclInfo decl = this.EnsureFuncDeclSignature(fid);
+        if (decl.FnTy == 0) {
+            return;
+        }
+
+        int recvLocal = this.curFunc.ArgPool[inst.ArgStart];
+        Symbol ms = this.mir.Symbols.GetSymbol(inst.SymId);
+        if (this.TryEmitNonObjectVirtualCall(inst, recvLocal, ms)) {
+            return;
+        }
+        if (this.TryEmitObjectVirtualCall(inst, recvLocal, ms)) {
+            return;
+        }
+        bool isIface = (inst.Flags & MirInstFlags.InterfaceCall()) != 0;
+        nint soft = 0;
+        nint standRecv = 0;
+        if (isIface || ms.SlotIndex >= 0) {
+            int standCls = isIface ? 0 : this.NullGuardStandInClass(recvLocal);
+            if (standCls > 0) {
+                standRecv = this.EmitNullGuardRecv(recvLocal, standCls);
+            } else {
+                soft = this.EmitNullGuardBegin(recvLocal);
+            }
+        }
+        nint objPtr = standRecv != 0 ? standRecv : this.LoadLocal(recvLocal);
+        nint fnPtr = 0;
+
+        // Closed-world devirtualization: a receiver whose class nothing derives from calls its
+        // implementation directly (still behind the null guard), so LLVM can inline it.
+        int leafFid = (isIface || ms.SlotIndex >= 0)
+            ? this.vtables.ResolveLeafImplFunc(this.curFunc.Locals[recvLocal].TypeId, inst.SymId) : -1;
+        bool usedLeaf = false;
+        if (leafFid >= 0 && leafFid < this.funcDecls.Count && this.funcDecls[leafFid].FnVal != 0 &&
+            this.funcDecls[leafFid].ParamTypeIds.Count == decl.ParamTypeIds.Count &&
+            (leafFid >= this.mir.Funcs.Count || !this.mir.Funcs[leafFid].UsesGctx)) {
+            decl = this.funcDecls[leafFid];
+            fnPtr = decl.FnVal;
+            usedLeaf = true;
+        } else if (isIface) {
+            fnPtr = this.vtables.EmitLoadInterfaceMethodPtr(this.builder, objPtr, ms.ParentSymId, inst.SymId);
+        } else if (ms.SlotIndex >= 0) {
+            int recvTid = this.curFunc.Locals[recvLocal].TypeId;
+            fnPtr = this.vtables.EmitLoadVirtualMethodPtr(this.builder, objPtr, recvTid, ms.SlotIndex);
+        } else {
+            this.EmitDirectCall(inst.DstLocal, inst.TypeId, inst.SymId, false, inst.ArgStart, inst.ArgLen);
+            return;
+        }
+
+        int expectedParams = decl.ParamTypeIds.Count;
+        nint callFnTy = decl.FnTy;
+        if (!usedLeaf && fid >= 0 && fid < this.mir.Funcs.Count && this.mir.Funcs[fid].UsesGctx && expectedParams > 0) {
+            expectedParams = expectedParams - 1;
+            nint[] vParamTys = new nint[expectedParams];
+            for (int vi = 0; vi < expectedParams; vi = vi + 1) {
+                vParamTys[vi] = this.mapper.MapType(decl.ParamTypeIds[vi]);
+            }
+            callFnTy = this.ctx.FunctionType(this.mapper.MapType(decl.RetTypeId), vParamTys, false);
+        }
+        nint[] callArgs = new nint[expectedParams];
+        for (int i = 0; i < expectedParams; i = i + 1) {
+            int pTid = decl.ParamTypeIds[i];
+            if (i == 0 && standRecv != 0) {
+                callArgs[i] = standRecv;
+            } else if (i < inst.ArgLen) {
+                int argLocal = this.curFunc.ArgPool[inst.ArgStart + i];
+                callArgs[i] = this.PrepareCallArg(argLocal, pTid);
+            } else {
+                callArgs[i] = this.ctx.ConstNull(this.mapper.MapType(pTid));
+            }
+        }
+
+        bool isVoid = decl.RetTypeId == this.mir.Types.TypeVoid || this.mapper.MapType(decl.RetTypeId) == this.ctx.VoidType();
+        nint res = this.builder.BuildCall2(callFnTy, fnPtr, callArgs, isVoid ? "" : "vcall");
+        this.EmitPostCallEhCheck();
+        if (!isVoid && inst.DstLocal >= 0) {
+            int dstTid = this.curFunc.Locals[inst.DstLocal].TypeId;
+            res = this.CoerceValue(res, decl.RetTypeId, dstTid);
+            this.StoreLocalRaw(inst.DstLocal, res, dstTid);
+        }
+        this.EmitNullGuardEnd(soft, isVoid ? -1 : inst.DstLocal, (!isVoid && inst.DstLocal >= 0) ? this.curFunc.Locals[inst.DstLocal].TypeId : 0);
+    }
+
+    private void EmitMakeClosure(MirInst inst) {
+        this.EmitMakeClosureTagged(inst);
+    }
+
+    private void EmitRetainCapturedValue(nint val, int typeId) {
+        if (val == 0 || typeId <= 0 || this.mir.Types == null) { return; }
+        if (!this.mapper.IsPointerLikeType(typeId)) { return; }
+        SemaType ti = this.mir.Types.GetType(typeId);
+        if (ti.Kind == TypeKind.Ptr || ti.Kind == TypeKind.Ref || ti.Kind == TypeKind.Null) { return; }
+
+        if (this.IsDelegateType(typeId)) {
+            this.EmitDelegateRetainValue(val);
+            return;
+        }
+
+        if (ti.Kind == TypeKind.Array) {
+            this.EmitArrRetainFast(val);
+            return;
+        }
+        if ((ti.Flags & TypeFlags.NeedsArc()) != 0 ||
+            ti.Kind == TypeKind.Class || ti.Kind == TypeKind.String ||
+            ti.Kind == TypeKind.Interface || ti.Kind == TypeKind.Delegate ||
+            ti.Kind == TypeKind.Object || ti.Kind == TypeKind.GenericInst) {
+            nint rTy = 0;
+            nint rFn = this.rt.GetArcRetain(out rTy);
+            nint[] rArgs = new nint[1];
+            rArgs[0] = val;
+            this.builder.BuildCall2(rTy, rFn, rArgs, "");
+        }
+    }
+
+    private nint PrepareCallArg(int argLocal, int paramTypeId) {
+        if (argLocal < 0 || argLocal >= this.curFunc.Locals.Count) {
+            return this.ctx.ConstNull(this.mapper.MapType(paramTypeId));
+        }
+        MirLocal aLoc = this.curFunc.Locals[argLocal];
+        // When callee expects a Ref parameter (such as a struct instance method's `this` or `ref`/`out T`)
+        // and caller holds the value directly in a local slot, pass the slot address directly.
+        if (this.mapper.IsRefType(paramTypeId) && !this.mapper.IsRefType(aLoc.TypeId) &&
+            this.mir.Types.GetType(aLoc.TypeId).Kind != TypeKind.Ptr) {
+            return this.curLocalPtrs[argLocal];
+        }
+        nint val = this.LoadLocal(argLocal);
+        return this.CoerceValue(val, aLoc.TypeId, paramTypeId);
+    }
+
+    private void EmitBuiltinIntrinsicCall(int dstLocal, int retTypeId, int symId, int argStart, int argLen) {
+        IntrinsicKind kind = IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, symId);
+        if (kind == IntrinsicKind.None) {
+            return;
+        }
+
+        if (this.intrinsics != null && IntrinsicCatalog.IsHardware(kind)) {
+            int fid = this.mir.LookupFuncBySym(symId);
+            FuncDeclInfo decl = (fid >= 0 && fid < this.funcDecls.Count) ? this.funcDecls[fid] : null;
+            bool useDeclRet = decl != null && decl.RetTypeId > 0 &&
+                this.mir.Types.GetType(decl.RetTypeId).Kind != TypeKind.TypeParam;
+            int effRetTid = useDeclRet ? decl.RetTypeId : retTypeId;
+            nint[] argVals = new nint[argLen];
+            int[] argTids = new int[argLen];
+            bool preserveBitOpsWidth = kind == IntrinsicKind.BitOpsPopCount ||
+                kind == IntrinsicKind.BitOpsLzCnt ||
+                kind == IntrinsicKind.BitOpsTzCnt ||
+                kind == IntrinsicKind.BitOpsRotL ||
+                kind == IntrinsicKind.BitOpsRotR ||
+                kind == IntrinsicKind.BitOpsBSwap ||
+                kind == IntrinsicKind.BitOpsBitReverse ||
+                kind == IntrinsicKind.BitOpsLog2 ||
+                kind == IntrinsicKind.BitOpsIsPow2 ||
+                kind == IntrinsicKind.BitOpsRoundUpToPowerOf2 ||
+                kind == IntrinsicKind.BitOpsResetLowestSetBit ||
+                kind == IntrinsicKind.BitOpsExtractLowestSetBit;
+            for (int i = 0; i < argLen; i = i + 1) {
+                int argLocal = this.curFunc.ArgPool[argStart + i];
+                int pTid = this.curFunc.Locals[argLocal].TypeId;
+                if (decl != null && i < decl.ParamTypeIds.Count && !(preserveBitOpsWidth && i == 0)) {
+                    int declPTid = decl.ParamTypeIds[i];
+                    SemaType dti = this.mir.Types.GetType(declPTid);
+                    bool isGenericParam = dti.Kind == TypeKind.TypeParam ||
+                        (dti.Kind == TypeKind.Ref && dti.ElemTypeId > 0 &&
+                         this.mir.Types.GetType(dti.ElemTypeId).Kind == TypeKind.TypeParam);
+                    if (!isGenericParam) {
+                        pTid = declPTid;
+                    }
+                }
+                argTids[i] = pTid;
+                argVals[i] = this.PrepareCallArg(argLocal, pTid);
+            }
+            nint outVal = 0;
+            int outTid = effRetTid;
+            this.intrinsics.ArgConsts = (IntrinsicCatalog.IsAtomicOrVolatile(kind) || IntrinsicCatalog.IsAes(kind))
+                ? this.ConstArgsOf(argStart, argLen) : null;
+            if (this.intrinsics.TryEmit(kind, argVals, argTids, effRetTid, out outVal, out outTid)) {
+                if (outVal != 0 && dstLocal >= 0 && outTid != this.mir.Types.TypeVoid) {
+                    int dstTid = this.curFunc.Locals[dstLocal].TypeId;
+                    nint finalVal = this.CoerceValue(outVal, outTid, dstTid);
+                    this.StoreLocalRaw(dstLocal, finalVal, dstTid);
+                    if (kind == IntrinsicKind.HintBlackBox) {
+                        this.EmitArcRetain(dstLocal);
+                    }
+                }
+                return;
+            }
+        }
+
+        if (this.TryEmitAsyncTaskIntrinsic(kind, dstLocal, retTypeId, argStart, argLen)) {
+            return;
+        }
+        if (this.TryEmitReflectIntrinsic(kind, dstLocal, retTypeId, argStart, argLen)) {
+            return;
+        }
+        if (this.TryEmitEnvArgIntrinsic(kind, dstLocal, argStart, argLen)) {
+            return;
+        }
+
+        if ((kind == IntrinsicKind.CoreRtHashKey || kind == IntrinsicKind.CoreRtHashKeyFast) && argLen >= 1) {
+            int argLocal = this.curFunc.ArgPool[argStart];
+            int argTid = this.curFunc.Locals[argLocal].TypeId;
+            // Preserve identity probing for integers and the existing string hash.
+            nint hash = this.EmitValueHash(this.curLocalPtrs[argLocal], argTid);
+            bool identity = kind == IntrinsicKind.CoreRtHashKeyFast && this.mapper.IsIntLikeType(argTid);
+            if (!identity && argTid != this.mir.Types.TypeString) { hash = this.MixHash(hash); }
+            if (dstLocal >= 0) { this.StoreLocalRaw(dstLocal, hash, this.mir.Types.TypeU64); }
+            return;
+        }
+
+        if (kind == IntrinsicKind.CoreRtArrAt && argLen >= 2) {
+            // ArrAt<T>(T[] a, int i): element read with no null/bounds check, for prelude code
+            // whose own invariants already guarantee 0 <= i < a.Length (List<T>: count <= items.Length).
+            // Like any call result the value is owned, so ARC elements are retained.
+            int arrLocal = this.curFunc.ArgPool[argStart];
+            int idxLocal = this.curFunc.ArgPool[argStart + 1];
+            SemaType arrTi = this.mir.Types.GetType(this.curFunc.Locals[arrLocal].TypeId);
+            if (arrTi.Kind == TypeKind.Array && arrTi.ElemTypeId > 0 && dstLocal >= 0) {
+                int elemTid = arrTi.ElemTypeId;
+                nint elemTy = this.mapper.MapType(elemTid);
+                nint[] idxs = new nint[1];
+                idxs[0] = this.CoerceValue(this.LoadLocal(idxLocal), this.curFunc.Locals[idxLocal].TypeId, this.mir.Types.TypeI64);
+                nint ePtr = this.builder.BuildInBoundsGep2(elemTy, this.LoadLocal(arrLocal), idxs, "arr.at.p");
+                nint val = this.builder.BuildLoad2(elemTy, ePtr, "arr.at");
+                if (this.tbaa != null) { this.tbaa.Attach(this.builder, val, elemTid); }
+                int dstTid = this.curFunc.Locals[dstLocal].TypeId;
+                this.StoreLocalRaw(dstLocal, this.CoerceValue(val, elemTid, dstTid), dstTid);
+            }
+            return;
+        }
+
+        if (kind == IntrinsicKind.CoreRtArrSet && argLen >= 3) {
+            // ArrSet<T>(T[] a, int i, T val): element store with no null/bounds check (caller invariant guaranteed)
+            // reusing EmitStoreArrayElemValue for full ARC retain/release parity.
+            int arrLocal = this.curFunc.ArgPool[argStart];
+            int idxLocal = this.curFunc.ArgPool[argStart + 1];
+            int valLocal = this.curFunc.ArgPool[argStart + 2];
+            SemaType arrTi = this.mir.Types.GetType(this.curFunc.Locals[arrLocal].TypeId);
+            if (arrTi.Kind == TypeKind.Array && arrTi.ElemTypeId > 0) {
+                int elemTid = arrTi.ElemTypeId;
+                nint elemTy = this.mapper.MapType(elemTid);
+                nint[] idxs = new nint[1];
+                idxs[0] = this.CoerceValue(this.LoadLocal(idxLocal), this.curFunc.Locals[idxLocal].TypeId, this.mir.Types.TypeI64);
+                nint ePtr = this.builder.BuildInBoundsGep2(elemTy, this.LoadLocal(arrLocal), idxs, "arr.set.p");
+                this.EmitStoreArrayElemValue(ePtr, elemTy, elemTid, valLocal);
+            }
+            return;
+        }
+
+        if (kind == IntrinsicKind.CoreRtArrGrowUnique && argLen >= 2) {
+            // ArrGrowUnique<T>(ref T[] slot, int newLen): element size comes from the slot's type.
+            int slotLocal = this.curFunc.ArgPool[argStart];
+            int lenLocal = this.curFunc.ArgPool[argStart + 1];
+            int arrTid = this.mir.Types.UnwrapRef(this.curFunc.Locals[slotLocal].TypeId);
+            SemaType arrTi = this.mir.Types.GetType(arrTid);
+            int elemSize = arrTi.Kind == TypeKind.Array ? this.mapper.GetTypeSizeBytes(arrTi.ElemTypeId) : 0;
+            nint ok = this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false);
+            if (elemSize > 0) {
+                nint fnTy = 0;
+                nint fnVal = this.rt.GetArrGrowUnique(out fnTy);
+                nint[] args = new nint[3];
+                args[0] = this.LoadLocal(slotLocal);
+                args[1] = this.CoerceValue(this.LoadLocal(lenLocal), this.curFunc.Locals[lenLocal].TypeId, this.mir.Types.TypeI64);
+                args[2] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)elemSize, false);
+                ok = this.builder.BuildCall2(fnTy, fnVal, args, "arr.grow");
+            }
+            if (dstLocal >= 0) {
+                nint z = this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false);
+                nint b = this.builder.BuildICmp(LlvmIntPredicate.Ne, ok, z, "arr.grown");
+                this.StoreLocalRaw(dstLocal, this.builder.BuildZExt(b, this.ctx.Int8Type(), "arr.grown.b"), this.mir.Types.TypeBool);
+            }
+            return;
+        }
+
+        if (kind == IntrinsicKind.CoreRtBytesToStr && argLen >= 3) {
+            int arrLocal = this.curFunc.ArgPool[argStart];
+            int startLocal = this.curFunc.ArgPool[argStart + 1];
+            int lenLocal = this.curFunc.ArgPool[argStart + 2];
+            nint arrPtr = this.LoadLocal(arrLocal);
+            nint startVal = this.CoerceValue(this.LoadLocal(startLocal), this.curFunc.Locals[startLocal].TypeId, this.mir.Types.TypeI64);
+            nint lenVal = this.CoerceValue(this.LoadLocal(lenLocal), this.curFunc.Locals[lenLocal].TypeId, this.mir.Types.TypeI64);
+            nint[] idxs = new nint[1];
+            idxs[0] = startVal;
+            nint slicePtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), arrPtr, idxs, "b2s.ptr");
+            nint fnTy = 0;
+            nint fnVal = this.rt.GetStrNew(out fnTy);
+            nint[] args = new nint[2];
+            args[0] = slicePtr;
+            args[1] = lenVal;
+            nint res = this.builder.BuildCall2(fnTy, fnVal, args, "b2s.str");
+            if (dstLocal >= 0) {
+                this.StoreLocalRaw(dstLocal, res, this.mir.Types.TypeString);
+            }
+            return;
+        }
+
+        if (IntrinsicCatalog.IsNativeMemoryInvoke(kind)) {
+            bool isVoid = kind == IntrinsicKind.NativeMemInvokeVoid || kind == IntrinsicKind.NativeMemInvokeVariadicVoid;
+            bool isVariadic = kind == IntrinsicKind.NativeMemInvokeVariadic || kind == IntrinsicKind.NativeMemInvokeVariadicVoid;
+            this.EmitNativeInvokeIntrinsic(dstLocal, retTypeId, isVoid, isVariadic, argStart, argLen);
+            return;
+        }
+        if (this.TryEmitNativeMemoryIntrinsic(dstLocal, retTypeId, kind, argStart, argLen)) {
+            return;
+        }
+
+        this.EmitRawMemIntrinsic(dstLocal, kind, argStart, argLen);
+    }
+
+    private int TryResolveConstIntLocal(int localId, int fallback) {
+        if (this.curFunc == null || localId < 0) { return fallback; }
+        int foundCount = 0;
+        long foundVal = (long)fallback;
+        for (int b = 0; b < this.curFunc.Blocks.Count; b = b + 1) {
+            MirBlock blk = this.curFunc.Blocks[b];
+            for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                MirInst inst = blk.Insts[k];
+                if (inst.DstLocal != localId) { continue; }
+                if (inst.Op == MirOp.ConstInt) {
+                    foundVal = inst.IntVal;
+                    foundCount = foundCount + 1;
+                } else {
+                    return fallback;
+                }
+            }
+        }
+        return foundCount == 1 ? (int)foundVal : fallback;
+    }
+
+    private void EmitNativeInvokeIntrinsic(int dstLocal, int retTypeId, bool isVoid, bool isVariadic, int argStart, int argLen) {
+        int minArgs = isVariadic ? 2 : 1;
+        if (argLen < minArgs) { return; }
+        int fnLocal = this.curFunc.ArgPool[argStart];
+        int fnTid = this.curFunc.Locals[fnLocal].TypeId;
+        nint fnRaw = this.LoadLocal(fnLocal);
+        nint fnPtr = this.mapper.IsPointerLikeType(fnTid)
+            ? fnRaw
+            : this.builder.BuildIntToPtr(this.CoerceValue(fnRaw, fnTid, this.mir.Types.TypeNInt), this.ctx.PtrType(), "nat.fn");
+
+        int firstCArg = isVariadic ? 2 : 1;
+        int cArgCount = argLen - firstCArg;
+        int fixedCount = cArgCount;
+        if (isVariadic) {
+            int fixedLocal = this.curFunc.ArgPool[argStart + 1];
+            fixedCount = this.TryResolveConstIntLocal(fixedLocal, cArgCount);
+            if (fixedCount < 0) { fixedCount = 0; }
+            if (fixedCount > cArgCount) { fixedCount = cArgCount; }
+        }
+
+        nint[] paramTys = new nint[fixedCount];
+        nint[] callArgs = new nint[cArgCount];
+        List<int> cArgTids = new List<int>();
+        for (int i = 0; i < cArgCount; i = i + 1) {
+            cArgTids.Add(this.curFunc.Locals[this.curFunc.ArgPool[argStart + firstCArg + i]].TypeId);
+        }
+        // Struct arguments/results follow the C ABI (SysV x86-64 / AAPCS64: sret, byval or pointer copy, register views).
+        if (this.CAbiSignatureNeedsLowering(isVoid ? 0 : retTypeId, cArgTids)) {
+            nint[] rawArgs = new nint[cArgCount];
+            for (int i = 0; i < cArgCount; i = i + 1) {
+                rawArgs[i] = this.LoadLocal(this.curFunc.ArgPool[argStart + firstCArg + i]);
+            }
+            bool cRetVoid = isVoid || this.mapper.MapType(retTypeId) == this.ctx.VoidType();
+            nint cRes = this.EmitCAbiNativeCall(fnPtr, retTypeId, cRetVoid, cArgTids, rawArgs, fixedCount, isVariadic, "nat.ret");
+            if (!cRetVoid && dstLocal >= 0) {
+                int cDstTid = this.curFunc.Locals[dstLocal].TypeId;
+                this.StoreLocalRaw(dstLocal, this.CoerceValue(cRes, retTypeId, cDstTid), cDstTid);
+            }
+            return;
+        }
+        for (int i = 0; i < cArgCount; i = i + 1) {
+            int aLoc = this.curFunc.ArgPool[argStart + firstCArg + i];
+            int aTid = this.curFunc.Locals[aLoc].TypeId;
+            nint val = this.LoadLocal(aLoc);
+            if (i < fixedCount) {
+                paramTys[i] = this.mapper.MapType(aTid);
+                callArgs[i] = val;
+            } else {
+                // C default argument promotions for variadic tail arguments.
+                if (aTid == this.mir.Types.TypeF32) {
+                    callArgs[i] = this.builder.BuildFPExt(val, this.ctx.DoubleType(), "va.f64");
+                } else if (aTid == this.mir.Types.TypeBool || aTid == this.mir.Types.TypeU8 ||
+                           aTid == this.mir.Types.TypeU16 || aTid == this.mir.Types.TypeChar) {
+                    callArgs[i] = this.builder.BuildZExt(val, this.ctx.Int32Type(), "va.zext");
+                } else if (aTid == this.mir.Types.TypeI8 || aTid == this.mir.Types.TypeI16) {
+                    callArgs[i] = this.builder.BuildSExt(val, this.ctx.Int32Type(), "va.sext");
+                } else {
+                    callArgs[i] = val;
+                }
+            }
+        }
+
+        nint retLl = isVoid ? this.ctx.VoidType() : this.mapper.MapType(retTypeId);
+        bool retVoid = isVoid || retLl == this.ctx.VoidType();
+        nint fnTy = this.ctx.FunctionType(retLl, paramTys, isVariadic);
+        nint res = this.builder.BuildCall2(fnTy, fnPtr, callArgs, retVoid ? "" : "nat.ret");
+        if (!retVoid && dstLocal >= 0) {
+            int dstTid = this.curFunc.Locals[dstLocal].TypeId;
+            res = this.CoerceValue(res, retTypeId, dstTid);
+            this.StoreLocalRaw(dstLocal, res, dstTid);
+        }
+    }
+
+    private void EmitRawMemIntrinsic(int dstLocal, IntrinsicKind kind, int argStart, int argLen) {
+        if (argLen < 2) { return; }
+        int ptrLoc = this.curFunc.ArgPool[argStart];
+        int offLoc = this.curFunc.ArgPool[argStart + 1];
+        nint baseInt = this.CoerceValue(this.LoadLocal(ptrLoc), this.curFunc.Locals[ptrLoc].TypeId, this.mir.Types.TypeNInt);
+        nint offInt = this.CoerceValue(this.LoadLocal(offLoc), this.curFunc.Locals[offLoc].TypeId, this.mir.Types.TypeNInt);
+        nint addrInt = this.builder.BuildAdd(baseInt, offInt, "rmem.addr");
+        nint addrPtr = this.builder.BuildIntToPtr(addrInt, this.ctx.PtrType(), "rmem.ptr");
+
+        switch (kind) {
+            case IntrinsicKind.CoreRtReadByte: {
+                nint v = this.builder.BuildLoad2(this.ctx.Int8Type(), addrPtr, "rmem.rb");
+                if (dstLocal >= 0) { this.StoreLocalRaw(dstLocal, v, this.mir.Types.TypeU8); }
+                return;
+            }
+            case IntrinsicKind.CoreRtWriteByte:
+                if (argLen >= 3) {
+                    int valLoc = this.curFunc.ArgPool[argStart + 2];
+                    nint v = this.CoerceValue(this.LoadLocal(valLoc), this.curFunc.Locals[valLoc].TypeId, this.mir.Types.TypeU8);
+                    this.builder.BuildStore(v, addrPtr);
+                }
+                return;
+            case IntrinsicKind.CoreRtReadI32: {
+                nint v = this.builder.BuildLoad2(this.ctx.Int32Type(), addrPtr, "rmem.ri32");
+                if (dstLocal >= 0) { this.StoreLocalRaw(dstLocal, v, this.mir.Types.TypeI32); }
+                return;
+            }
+            case IntrinsicKind.CoreRtWriteI32:
+                if (argLen >= 3) {
+                    int valLoc = this.curFunc.ArgPool[argStart + 2];
+                    nint v = this.CoerceValue(this.LoadLocal(valLoc), this.curFunc.Locals[valLoc].TypeId, this.mir.Types.TypeI32);
+                    this.builder.BuildStore(v, addrPtr);
+                }
+                return;
+            case IntrinsicKind.CoreRtReadNInt: {
+                nint v = this.builder.BuildLoad2(this.mapper.MapType(this.mir.Types.TypeNInt), addrPtr, "rmem.rni");
+                if (dstLocal >= 0) { this.StoreLocalRaw(dstLocal, v, this.mir.Types.TypeNInt); }
+                return;
+            }
+            default:
+                return;
+        }
+    }
+
+    private void EmitBuiltinConsoleCall(int symId, int argStart, int argLen) {
+        IntrinsicKind kind = IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, symId);
+        bool isErr = kind == IntrinsicKind.ConsoleErrorWriteLine;
+        bool isLine = kind == IntrinsicKind.ConsoleWriteLine || isErr;
+
+        if (argLen <= 0) {
+            if (isLine) {
+                nint emptyStr = this.mapper.EmitStringLiteralPtr(this.builder, "");
+                nint fnTy = 0;
+                nint fnVal = isErr ? this.rt.GetIoEprintlnStr(out fnTy) : this.rt.GetIoPrintlnStr(out fnTy);
+                nint[] args = new nint[1];
+                args[0] = emptyStr;
+                this.builder.BuildCall2(fnTy, fnVal, args, "");
+            }
+            return;
+        }
+
+        int argLocal = this.curFunc.ArgPool[argStart];
+        int argTid = this.curFunc.Locals[argLocal].TypeId;
+        SemaType argTi = this.mir.Types.GetType(argTid);
+        nint val = this.LoadLocal(argLocal);
+        // `string?` / `Foo?` share the plain reference representation: print as the element type.
+        if (argTi.Kind == TypeKind.Nullable && argTi.ElemTypeId > 0 && !this.mir.Types.IsValueType(argTi.ElemTypeId)) {
+            argTid = argTi.ElemTypeId;
+            argTi = this.mir.Types.GetType(argTid);
+        }
+
+        if (argTi.Kind == TypeKind.String) {
+            nint fnTy = 0;
+            nint fnVal = isErr
+                ? this.rt.GetIoEprintlnStr(out fnTy)
+                : (isLine ? this.rt.GetIoPrintlnStr(out fnTy) : this.rt.GetIoPrintStr(out fnTy));
+            nint[] args = new nint[1];
+            args[0] = val;
+            this.builder.BuildCall2(fnTy, fnVal, args, "");
+            return;
+        }
+
+        if (isErr) {
+            nint tmpErrStr = this.CoerceValue(val, argTid, this.mir.Types.TypeString);
+            nint eTy = 0;
+            nint eFn = this.rt.GetIoEprintlnStr(out eTy);
+            nint[] eArgs = new nint[1];
+            eArgs[0] = tmpErrStr;
+            this.builder.BuildCall2(eTy, eFn, eArgs, "");
+            nint eRelTy = 0;
+            nint eRelFn = this.rt.GetStrRelease(out eRelTy);
+            nint[] eRelArgs = new nint[1];
+            eRelArgs[0] = tmpErrStr;
+            this.builder.BuildCall2(eRelTy, eRelFn, eRelArgs, "");
+            return;
+        }
+
+        if (argTi.Kind == TypeKind.F64 && isLine) {
+            nint dVal = this.CoerceValue(val, argTid, this.mir.Types.TypeF64);
+            nint fnTy = 0;
+            nint fnVal = this.rt.GetIoPrintlnF64(out fnTy);
+            nint[] args = new nint[1];
+            args[0] = dVal;
+            this.builder.BuildCall2(fnTy, fnVal, args, "");
+            return;
+        }
+
+        if (argTi.Kind == TypeKind.Bool || argTi.Kind == TypeKind.Char ||
+            argTi.Kind == TypeKind.U64 || this.mapper.IsFloatType(argTid) ||
+            argTi.Kind == TypeKind.Enum || argTi.Kind == TypeKind.Decimal ||
+            (argTi.Kind == TypeKind.Nullable && this.mir.Types.IsValueType(argTi.ElemTypeId))) {
+            nint tmpStr = this.CoerceValue(val, argTid, this.mir.Types.TypeString);
+            nint pTy = 0;
+            nint pFn = isLine ? this.rt.GetIoPrintlnStr(out pTy) : this.rt.GetIoPrintStr(out pTy);
+            nint[] pArgs = new nint[1];
+            pArgs[0] = tmpStr;
+            this.builder.BuildCall2(pTy, pFn, pArgs, "");
+
+            nint relTy = 0;
+            nint relFn = this.rt.GetStrRelease(out relTy);
+            nint[] relArgs = new nint[1];
+            relArgs[0] = tmpStr;
+            this.builder.BuildCall2(relTy, relFn, relArgs, "");
+            return;
+        }
+
+        if (argTi.Kind == TypeKind.Null) {
+            if (isLine) {
+                nint emptyStr = this.mapper.EmitStringLiteralPtr(this.builder, "");
+                nint pTy = 0;
+                nint pFn = this.rt.GetIoPrintlnStr(out pTy);
+                nint[] pArgs = new nint[1];
+                pArgs[0] = emptyStr;
+                this.builder.BuildCall2(pTy, pFn, pArgs, "");
+            }
+            return;
+        }
+
+        if (argTi.Kind == TypeKind.Object || argTi.Kind == TypeKind.Class ||
+            argTi.Kind == TypeKind.Interface ||
+            (argTi.Kind == TypeKind.GenericInst && !this.mapper.IsStructValueType(argTid))) {
+            nint objStr = this.vtables != null
+                ? this.vtables.EmitCallObjectToString(this.builder, val)
+                : this.mapper.EmitStringLiteralPtr(this.builder, "");
+            nint pTy = 0;
+            nint pFn = isLine ? this.rt.GetIoPrintlnStr(out pTy) : this.rt.GetIoPrintStr(out pTy);
+            nint[] pArgs = new nint[1];
+            pArgs[0] = objStr;
+            this.builder.BuildCall2(pTy, pFn, pArgs, "");
+
+            nint relTy = 0;
+            nint relFn = this.rt.GetStrRelease(out relTy);
+            nint[] relArgs = new nint[1];
+            relArgs[0] = objStr;
+            this.builder.BuildCall2(relTy, relFn, relArgs, "");
+            return;
+        }
+
+        // All integer types widen cleanly to i64 and call zan_io_println_i64 / zan_io_print_i64.
+        nint i64Val = this.CoerceValue(val, argTid, this.mir.Types.TypeI64);
+        nint ioTy = 0;
+        nint ioFn = isLine ? this.rt.GetIoPrintlnI64(out ioTy) : this.rt.GetIoPrintI64(out ioTy);
+        nint[] ioArgs = new nint[1];
+        ioArgs[0] = i64Val;
+        this.builder.BuildCall2(ioTy, ioFn, ioArgs, "");
+    }
+
+    private int ResolveDelegateFuncType(int calleeTypeId) {
+        if (calleeTypeId <= 0 || this.mir.Types == null) { return 0; }
+        SemaType ti = this.mir.Types.GetType(calleeTypeId);
+        if (ti.Kind == TypeKind.Func) {
+            return calleeTypeId;
+        }
+        if (ti.Kind == TypeKind.Delegate) {
+            return ti.ElemTypeId;
+        }
+        if (ti.Kind == TypeKind.GenericInst && ti.SymId > 0 && this.mir.Symbols != null) {
+            Symbol delSym = this.mir.Symbols.GetSymbol(ti.SymId);
+            if (delSym.Kind == SymbolKind.Delegate) {
+                SemaType dti = this.mir.Types.GetType(delSym.TypeId);
+                if (dti.ElemTypeId > 0) {
+                    int tpCount = this.mir.Symbols.GetTypeParamCount(ti.SymId);
+                    List<int> tpSyms = new List<int>();
+                    List<int> tpArgs = new List<int>();
+                    for (int i = 0; i < tpCount && i < ti.ArgLen; i = i + 1) {
+                        tpSyms.Add(this.mir.Symbols.GetTypeParam(ti.SymId, i));
+                        tpArgs.Add(this.mir.Types.GetTypeArg(calleeTypeId, i));
+                    }
+                    return MirGenericBuilder.SubstituteType(this.mir.Types, dti.ElemTypeId, tpSyms, tpArgs);
+                }
+            }
+        }
+        return 0;
+    }
+
+    // Bit0-tagged Delegate ABI: bit0=0 raw fn ptr, bit0=1 ARC heap closure env.
+    private void EmitIndirectCall(MirInst inst) {
+        this.EmitIndirectCallTagged(inst);
+    }
+}

@@ -1,0 +1,169 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+
+namespace Zan.Gui.Graphics.Gl;
+
+// One cache per GL program epoch. All GL calls run with the owning context current.
+// Never export on the link path: even querying GL_PROGRAM_BINARY_LENGTH can stall.
+internal sealed class GuiGlProgramCache {
+    private const int Header = 68; // SHA-256(key + format + payload), SHA-256(driver + stages), GLenum
+    private const int MaxPayload = 1048576;
+    private bool automatic;
+    private string directory;
+    private string driver;
+    private nint load;
+    private nint save;
+    private nint parameter;
+    private uint[] formats;
+    private Dictionary<uint, byte[]> pending;
+
+    private static string DefaultDirectory() {
+        string root = "";
+#if WINDOWS
+        root = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+#elif ANDROID
+        root = Environment.GetEnvironmentVariable("ZAN_ANDROID_FILES_DIR");
+#elif OHOS
+        root = Environment.GetEnvironmentVariable("ZAN_OHOS_FILES_DIR");
+#elif MACOS || IOS
+        string home = Environment.GetEnvironmentVariable("HOME");
+        if (home != null && home.Length > 0) { root = Path.Combine(home, "Library/Caches"); }
+#elif LINUX
+        root = Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
+        if (root == null || root.Length == 0) {
+            string home = Environment.GetEnvironmentVariable("HOME");
+            if (home != null && home.Length > 0) { root = Path.Combine(home, ".cache"); }
+        }
+#endif
+        if (root == null || root.Length == 0) { return ""; }
+        return Path.Combine(root, "Zan/gl_programs");
+    }
+
+    internal GuiGlProgramCache() {
+#if !WASM32
+        string dir = Environment.GetEnvironmentVariable("ZAN_GL_PROGRAM_CACHE_DIR");
+        this.automatic = dir == null || dir.Length == 0;
+        if (this.automatic) { dir = DefaultDirectory(); }
+        if (!Path.IsPathRooted(dir)) { return; }
+#if WINDOWS
+        if (dir.Length < 3 || dir[1] != ':' || (dir[2] != 47 && dir[2] != 92)) { return; }
+#endif
+        int major = GuiGlBindings.MajorVersion;
+        if (GuiGlBindings.IsGles ? major < 3 : (major < 4 || (major == 4 && GuiGlBindings.MinorVersion < 1))) { return; }
+        int count = GuiGlBindings.GetInteger(0x87FEU); // GL_NUM_PROGRAM_BINARY_FORMATS
+        if (count < 1 || count > 64) { return; }
+        nint get = GuiGlBindings.GetSlot(GuiGlSlot.GetIntegerv);
+        this.load = GuiGlBindings.GetProcAddress("glProgramBinary");
+        this.save = GuiGlBindings.GetProcAddress("glGetProgramBinary");
+        this.parameter = GuiGlBindings.GetProcAddress("glProgramParameteri");
+        if (get == 0 || this.load == 0 || this.save == 0 || this.parameter == 0) { return; }
+        this.formats = new uint[count];
+        NativeMemory.InvokeVoid(get, 0x87FFU, (nint)this.formats);
+        string vendor = GuiGlBindings.GetString(0x1F00U);
+        string renderer = GuiGlBindings.GetString(GuiGlBindings.GlRenderer);
+        string version = GuiGlBindings.GetString(GuiGlBindings.GlVersion);
+        if (vendor == null || renderer == null || version == null) { return; }
+        this.driver = "ZGL1\n" + vendor + "\n" + renderer + "\n" + version + "\n";
+        this.directory = dir;
+        this.pending = new Dictionary<uint, byte[]>();
+#endif
+    }
+
+    internal byte[] Key(string vertex, string fragment) {
+        // 自动持久化覆盖所有 ≥256 字节的 2D/3D 着色器程序（含 Kawase 模糊、合成、颜色矩阵、LCD 字形与 3D PBR），消除冷启动链接卡顿。
+        if (this.directory == null || (this.automatic && vertex.Length + fragment.Length < 256)) { return null; }
+        string text = this.driver + Convert.ToString(vertex.Length) + ":" + vertex + fragment;
+        byte[] key = NativeMemory.Sha256Bytes((nint)text, (long)text.Length);
+        if (key == null) { this.directory = null; }
+        return key;
+    }
+
+    // 65,536 个双字节直接映射槽消除多程序哈希生日碰撞，文件名保持 zan-gl-*.bin 兼容。
+    private string Slot(byte[] key) {
+        int slotId = (((int)key[0] & 255) << 8) | ((int)key[1] & 255);
+        return Path.Combine(this.directory, "zan-gl-" + Convert.ToString(slotId) + ".bin");
+    }
+
+    private bool Supports(uint format) {
+        for (int i = 0; i < this.formats.Length; i = i + 1) {
+            if (this.formats[i] == format) { return true; }
+        }
+        return false;
+    }
+
+    internal uint TryLoad(byte[] key) {
+        try {
+            string path = this.Slot(key);
+            if (!File.Exists(path)) { return 0U; }
+            FileStream input = FileStream.OpenRead(path);
+            byte[] bytes;
+            try {
+                long size = input.Length();
+                if (size <= Header || size > Header + MaxPayload) { return 0U; }
+                bytes = new byte[(int)size];
+                if (input.ReadInto((nint)bytes, bytes.Length) != bytes.Length) { return 0U; }
+            } finally { input.Close(); }
+            nint data = (nint)bytes;
+            if (NativeMemory.Compare(data + 32, (nint)key, 32) != 0) { return 0U; }
+            uint fmt = NativeMemory.Read<uint>(data + 64);
+            if (!this.Supports(fmt)) { return 0U; }
+            byte[] hash = NativeMemory.Sha256Bytes(data + 32, (long)(bytes.Length - 32));
+            if (hash == null || NativeMemory.Compare(data, (nint)hash, 32) != 0) { return 0U; }
+            uint program = GuiGlBindings.CreateProgram();
+            if (program == 0U) { return 0U; }
+            NativeMemory.InvokeVoid(this.load, program, fmt, data + Header, bytes.Length - Header);
+            if (GuiGlBindings.GetProgramiv(program, GuiGlBindings.GlLinkStatus) != 0) { return program; }
+            GuiGlBindings.DeleteProgram(program);
+        } catch (Exception) { }
+        return 0U;
+    }
+
+    internal void Hint(uint program) {
+        NativeMemory.InvokeVoid(this.parameter, program, 0x8257U, 1); // GL_PROGRAM_BINARY_RETRIEVABLE_HINT
+    }
+
+    internal void Queue(uint program, byte[] key) {
+        this.pending[program] = key;
+    }
+
+    private void Store(uint program, byte[] key) {
+        int size = GuiGlBindings.GetProgramiv(program, 0x8741U); // GL_PROGRAM_BINARY_LENGTH
+        if (size < 1 || size > MaxPayload) { return; }
+        byte[] bytes = new byte[Header + size];
+        nint data = (nint)bytes;
+        int actual = 0;
+        uint fmt = 0U;
+        NativeMemory.InvokeVoid(this.save, program, size, ref actual, ref fmt, data + Header);
+        if (actual < 1 || actual > size || !this.Supports(fmt)) { return; }
+        NativeMemory.Copy(data + 32, (nint)key, 32);
+        NativeMemory.Write<uint>(data + 64, fmt);
+        int length = Header + actual;
+        if (NativeMemory.Sha256Into(data + 32, (long)(length - 32), data) < 0) { return; }
+        string path = this.Slot(key);
+        string tmp = path + "." + Convert.ToString(Environment.ProcessId) + ".tmp";
+        FileStream output = FileStream.OpenWrite(tmp);
+        try {
+            try {
+                if (output.WriteFrom(data, length) != length) { return; }
+            } finally { output.Close(); }
+            File.Move(tmp, path, true);
+        } finally {
+            if (File.Exists(tmp)) { File.Delete(tmp); }
+        }
+    }
+
+    internal bool HasPending { get { return this.pending != null && this.pending.Count > 0; } }
+
+    internal void Flush() {
+        if (!this.HasPending) { return; }
+        try {
+            Directory.CreateDirectory(this.directory);
+            if (!Directory.Exists(this.directory)) { this.pending.Clear(); return; }
+            foreach (uint program in this.pending.Keys) {
+                try { this.Store(program, this.pending[program]); } catch (Exception) { }
+            }
+        } catch (Exception) { }
+        this.pending.Clear();
+    }
+}

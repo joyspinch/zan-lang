@@ -1,0 +1,91 @@
+using System;
+using System.Threading;
+
+namespace Zan.Office.Core;
+
+// 一个作业只允许一批在途，下一批由工作表所属线程准备。空闲线程不保留上批委托。
+internal class PivotBatchWorker {
+    private Semaphore request;
+    private Semaphore waiter;
+    private Action queued;
+    private bool stopping;
+    private bool running;
+    internal int starts;
+
+    internal bool Running {
+        get { lock (this) { return this.running; } }
+    }
+
+    // 仅供无窗口宿主在两次 Advance 之间等待。超时不撤销该批，也不发布结果。
+    internal bool Wait(int timeoutMs) {
+        Semaphore ready;
+        lock (this) {
+            if (!this.running) { return true; }
+            if (timeoutMs <= 0 || this.waiter != null) { return false; }
+            ready = new Semaphore(0, 1);
+            this.waiter = ready;
+        }
+        try { ready.WaitOne(timeoutMs); }
+        finally {
+            lock (this) { this.waiter = null; }
+            ready.Dispose();
+        }
+        return !this.Running;
+    }
+
+    internal void Complete() {
+        lock (this) {
+            this.running = false;
+            if (this.waiter != null) { this.waiter.Release(); }
+        }
+    }
+
+    internal void Stop() {
+        lock (this) {
+            if (this.stopping) { return; }
+            this.stopping = true;
+            if (this.request != null) { this.request.Release(); }
+        }
+    }
+
+    internal void Submit(Action batch) {
+        lock (this) {
+            this.running = true;
+            if (!this.stopping && this.request == null) {
+                try { this.request = new Semaphore(0, 2); }
+                catch (Exception ex) { this.request = null; }
+                if (this.request != null) {
+                    if (Thread.Start(this.Run)) { this.starts = this.starts + 1; }
+                    else { this.request.Dispose(); this.request = null; }
+                }
+            }
+            if (this.request != null && !this.stopping) {
+                this.queued = batch;
+                this.request.Release();
+                return;
+            }
+        }
+        // 无法创建线程或信号量时只在宿主处理这一批。
+        batch();
+    }
+
+    private void Run() {
+        while (true) {
+            // 作业被宿主放弃也能退出。与超时同时入队的批次以锁内的委托为准。
+            this.request.WaitOne(250);
+            Action batch;
+            lock (this) {
+                batch = this.queued;
+                this.queued = null;
+                if (batch == null) {
+                    this.request.Dispose();
+                    this.request = null;
+                    return;
+                }
+            }
+            try { batch(); }
+            catch (Exception ex) { TaskScheduler.PublishUnobservedException(this, ex); }
+            batch = null;
+        }
+    }
+}

@@ -1,0 +1,1200 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Widget;
+
+namespace Zan.Gui.DataTable;
+
+// Feature panels are real trees. OverlayHost owns dismissal, focus and outside input.
+internal class DataTableFeaturePopup : Control {
+    public override string Kind() { return "DataTableFeaturePopup"; }
+    internal weak DataTableState state;
+    internal weak Control anchor;
+    internal DataTableInputContext context;
+    internal int kind;
+    internal int column = -1;
+    internal int viewX;
+    internal int viewY;
+    internal int viewW;
+    internal int viewH;
+    private List<DataTablePopupPart> parts = new List<DataTablePopupPart>();
+    private List<DataTablePopupPart> previous;
+    private FilterPopupScroll scrolling;
+    private VirtualList list;
+    private List<int> rowColumns = new List<int>();
+    private List<string> rowValues = new List<string>();
+    private string listStamp = "";
+    private int valuesRevision = -1;
+    private long lastSearchInput;
+    private int checkedValues;
+    private bool syncing;
+    private ColFilter ruleDraft;
+    private ColFilter draftOwner;
+    private bool invalidDraft;
+    private bool draftDirty;
+    private bool rangeInitialized;
+    // 0 区间，1 更多条件，2 本列其他值，3 快捷日期，4/5 起止日历。各页共用一份草稿。
+    private int rulePage;
+    private int customTabsCol = -1;
+    private List<HeaderPanelTab> customTabs;
+    private List<string> customControlKeys = new List<string>();
+    private List<Control> customControlVals = new List<Control>();
+    private HeaderPanelContext customContext;
+
+    internal DataTableFeaturePopup() { this.InitControl("datatable-feature"); }
+
+    private bool Current() {
+        return state != null && state.featurePopup == this && context != null && context.Current();
+    }
+
+    internal void Prepare(App app, DataTableInputContext snapshot, Control owner, int mode,
+    int x, int y, int width, int height) {
+        context = snapshot; state = snapshot.state; anchor = owner;
+        kind = mode; column = mode == 1 ? state.openMenu : state.editCol;
+        viewX = x; viewY = y; viewW = width; viewH = height;
+        syncing = true;
+        previous = parts; parts = new List<DataTablePopupPart>();
+        try {
+            if (mode == 1) { PrepareFilter(app); }
+            else if (mode == 2) { PrepareChooser(app); }
+            else if (mode == 3) { PrepareClear(app); }
+            else if (mode == 4) { PrepareEditor(app); }
+            else { PrepareVisual(app); }
+            if (!Current()) { return; }
+            ReconcileParts(this);
+        } finally { previous = null; scrolling = null; syncing = false; }
+    }
+
+    private void ReconcileParts(Control parent) {
+        List<Control> ordered = new List<Control>();
+        foreach (DataTablePopupPart part in parts) {
+            if (part.control.parent == parent) { ordered.Add(part.control); }
+        }
+        List<Control> removed = new List<Control>();
+        for (int i = 0; i < parent.ChildCount(); i++) {
+            Control child = parent.ChildAt(i);
+            if (!ordered.Contains(child)) { removed.Add(child); }
+        }
+        if (removed.Count > 0) { parent.RemoveChildren(removed, () => { return this.Current(); }); }
+        // 复用的页脚不能排到新页签字段前面，否则 Tab 会先落到清除按钮。
+        if (kind == 1 && Current() && parent.ChildCount() == ordered.Count) { parent.ReorderChildren(ordered); }
+    }
+
+    private Control Prior(string key) {
+        for (int i = 0; previous != null && i < previous.Count; i = i + 1) {
+            if (previous[i].key == key) { return previous[i].control; }
+        }
+        return null;
+    }
+
+    private void Place(string key, Control child, int x, int y, int w, int h) {
+        DataTablePopupPart part = new DataTablePopupPart(key, child, new Rect(x, y, w, h));
+        parts.Add(part);
+        if (scrolling != null) {
+            scrolling.fields.Add(part);
+            if (child.parent != scrolling) { scrolling.Add(child); }
+        } else if (child.parent != this) { this.Add(child); }
+    }
+
+    private void Caption(string key, string text, int x, int y, int w, int h) {
+        Label label = (Label)Prior(key);
+        if (label == null) { label = new Label(text); }
+        label.Text = text;
+        Place(key, label, x, y, w, h);
+    }
+
+    private void ButtonAt(string key, string text, int action, int argument,
+    int x, int y, int w, int h, bool active) {
+        DataTablePopupButton button = (DataTablePopupButton)Prior(key);
+        if (button == null) {
+            button = new DataTablePopupButton(this, action, argument);
+            button.AddClass("small");
+        }
+        button.Icon = "";
+        button.SetText(text);
+        if (active) { button.AddClass("primary"); } else { button.RemoveClass("primary"); }
+        Place(key, button, x, y, w, h);
+    }
+
+    private void IconButtonAt(App app, string key, string iconName, int action, int argument,
+    int x, int y, int w, int h, bool active) {
+        DataTablePopupButton button = (DataTablePopupButton)Prior(key);
+        if (button == null) {
+            button = new DataTablePopupButton(this, action, argument);
+            button.AddClass("small");
+        }
+        string label = argument == 1 ? DataTable.T("Asc", "升序") : DataTable.T("Desc", "降序");
+        button.SetText(w >= app.Scale(66) ? label : "");
+        button.A11y("button", active ? DataTable.T("Clear sort", "取消排序") : label);
+        button.Icon = iconName;
+        if (active) { button.AddClass("primary"); } else { button.RemoveClass("primary"); }
+        Place(key, button, x, y, w, h);
+    }
+
+    private void InputAt(string key, string value, string hint, int field,
+    int x, int y, int w, int h) {
+        DataTablePopupInput input = (DataTablePopupInput)Prior(key);
+        if (input == null) { input = new DataTablePopupInput(this, field, hint); }
+        if (input.GetText() != value) { input.SetText(value); }
+        Place(key, input, x, y, w, h);
+    }
+
+    private const string ValueCheckStyle = "padding-left: 6; padding-right: 6;";
+
+    private void CheckAt(string key, string text, bool value, int action, int argument,
+    int x, int y, int w, int h, bool mixed = false) {
+        DataTablePopupCheck check = (DataTablePopupCheck)Prior(key);
+        if (check == null) {
+            check = new DataTablePopupCheck(this, action, argument);
+            if (key == "select-all" || key == "select-page") { check.SetInlineStyleCss(ValueCheckStyle); }
+        }
+        check.SetLabel(text);
+        check.SetChecked(value);
+        check.Indeterminate.Set(mixed);
+        Place(key, check, x, y, w, h);
+    }
+
+    private void ListAt(App app, string stamp, int count, int rowHeight,
+    int x, int y, int w, int h) {
+        if (list == null) { list = new VirtualList(); list.SetRowHeight(rowHeight); }
+        if (stamp != listStamp) {
+            listStamp = stamp;
+            DataTablePopupRows rows = new DataTablePopupRows(this);
+            list.SetRows(count, rows.Build);
+            list.Refresh();
+        }
+        Place("list", list, x, y, w, h);
+    }
+
+    internal Control BuildRow(int index) {
+        if (!Current()) { return new Label(""); }
+        DataTableState st = state;
+        if (kind == 2) {
+            int col = rowColumns[index];
+            Panel row = Panel.Row(); row.Pad(0); row.Gap(2);
+            DataTablePopupCheck check = new DataTablePopupCheck(this, 20, col);
+            check.SetLabel(context.columns[col].title);
+            check.SetChecked(!(col < st.colHidden.Count && st.colHidden[col]));
+            check.Grow(); row.Add(check);
+            DataTablePopupButton left = new DataTablePopupButton(this, 21, col);
+            left.SetText("←"); left.Width(26); row.Add(left);
+            DataTablePopupButton right = new DataTablePopupButton(this, 22, col);
+            right.SetText("→"); right.Width(26); row.Add(right);
+            return row;
+        }
+        if (kind == 3) {
+            CfClearItem item = st.cfClearItems[index];
+            DataTablePopupCheck check = new DataTablePopupCheck(this, 30, index);
+            check.SetLabel(context.columns[item.column].title + " — "
+            + DataTable.CfRuleLabel(st, context.columns[item.column], item.column));
+            check.SetChecked(item.selected);
+            return check;
+        }
+        if (kind == 4) {
+            DataColumn col = context.columns[state.editCol];
+            string label = rowValues[index];
+            int cc = DataTable.ChoiceColorOf(col, label);
+            if (col.editorKind == 4) {
+                DataTablePopupCheck check = new DataTablePopupCheck(this, 41, index);
+                check.SetLabel(label);
+                check.SetChecked(DataTable.MultiChoiceHas(state.editBuf, label));
+                if (cc == 0) { return check; }
+                Panel row = Panel.Row(); row.Pad(2); row.Gap(6);
+                DataTableColorDot dot = new DataTableColorDot(cc);
+                dot.Width(14);
+                row.Add(dot);
+                check.Grow();
+                row.Add(check);
+                return row;
+            }
+            DataTablePopupButton button = new DataTablePopupButton(this, 40, index);
+            button.SetText(label);
+            if (cc == 0) { return button; }
+            Panel srow = Panel.Row(); srow.Pad(2); srow.Gap(6);
+            DataTableColorDot sdot = new DataTableColorDot(cc);
+            sdot.Width(14);
+            srow.Add(sdot);
+            button.Grow();
+            srow.Add(button);
+            return srow;
+        }
+        if (st.filterTab == 3 && rulePage == 2 && ruleDraft != null) {
+            if (index >= rowValues.Count) { return new Label(""); }
+            DataTablePopupCheck option = new DataTablePopupCheck(this, 26, index);
+            option.SetLabel(rowValues[index]); option.SetChecked(ruleDraft.IncludesState(rowValues[index]));
+            return option;
+        }
+        DataTablePopupCheck valueCheck = new DataTablePopupCheck(this, 10, index);
+        valueCheck.SetLabel(rowValues[index]);
+        valueCheck.SetChecked(!st.filters[column].IsHidden(rowValues[index]));
+        valueCheck.SetInlineStyleCss(ValueCheckStyle);
+        return valueCheck;
+    }
+
+    private void PrepareChooser(App app) {
+        int p = app.Scale(10); int gap = app.Scale(6); int box = app.Scale(26);
+        prefW = app.Scale(244); prefH = app.Scale(326);
+        InputAt("search", state.colChooserSearch, DataTable.T("Search columns...", "搜索列..."), 10,
+        p, p, prefW - p * 2, box);
+        rowColumns = DataTable.ChooserOrder(state, context.columns);
+        string stamp = "chooser:" + state.colChooserSearch + ":";
+        for (int i = 0; i < rowColumns.Count; i = i + 1) {
+            int col = rowColumns[i];
+            stamp = stamp + Convert.ToString(col) + ":" + Convert.ToString(state.colHidden[col]) + ";";
+        }
+        ListAt(app, stamp, rowColumns.Count, 26, p, p + box + gap,
+        prefW - p * 2, app.Scale(232));
+        int bw = (prefW - p * 2 - gap) / 2; int by = prefH - p - app.Scale(28);
+        ButtonAt("all", DataTable.T("Show All", "全部显示"), 23, 0, p, by, bw, app.Scale(28), false);
+        ButtonAt("close", DataTable.T("Close", "关闭"), 1, 0, p + bw + gap, by, bw, app.Scale(28), false);
+    }
+
+    private void ClearCustomHeaderPanels() {
+        customTabsCol = -1;
+        customTabs = null;
+        customContext = null;
+        customControlKeys.Clear();
+        customControlVals.Clear();
+    }
+
+    internal void CloseFromCustom() {
+        Close();
+    }
+
+    private Control GetOrBuildCustomHeaderPanel(App app, HeaderPanelTab tab) {
+        if (tab == null || tab.build == null) { return null; }
+        string k = tab.key != "" ? tab.key : tab.title;
+        for (int i = 0; i < customControlKeys.Count; i = i + 1) {
+            if (customControlKeys[i] == k) { return customControlVals[i]; }
+        }
+        Control built = tab.build(app, customContext);
+        if (built != null) {
+            customControlKeys.Add(k);
+            customControlVals.Add(built);
+        }
+        return built;
+    }
+
+    private void PrepareValues(App app, ColFilter filter, int p, int cy, int inner, int box, int bottom) {
+        InputAt("search", state.searchText, DataTable.T("Search values", "搜索候选值"), 1, p, cy, inner, box);
+        cy = cy + box + app.Scale(8);
+        if (state.menuLoading || state.menuFailed) {
+            if (state.menuFailed) {
+                ButtonAt("retry-values", DataTable.T("Load failed · Retry", "加载失败，点击重试"), 18, 0, p, cy, inner, box, false);
+            } else { Caption("values-status", DataTable.T("Loading values…", "正在查找候选值…"), p, cy, inner, box); }
+            return;
+        }
+        if (state.menuSearchCache != state.searchText) {
+            state.menuMatched = new List<string>();
+            foreach (string item in state.menuVals) {
+                if (DataTable.ContainsCI(item, state.searchText)) { state.menuMatched.Add(item); }
+            }
+            state.menuSearchCache = state.searchText;
+            state.menuRevision++;
+        }
+        rowValues = state.menuMatched;
+        int count = rowValues.Count;
+        if (count == 0) {
+            string empty = state.searchText == "" ? DataTable.T("No values", "暂无可选值") : DataTable.T("No matches", "没有匹配的候选值");
+            Caption("values-status", empty, p, cy, inner, box);
+            return;
+        }
+        string stamp = "values:" + state.menuRevision.ToString() + ":" + state.queryRevision.ToString() + ":" + Convert.ToString(column);
+        if (stamp != listStamp) {
+            checkedValues = count;
+            if (filter.hidden.Count > 0) {
+                foreach (string item in rowValues) { if (filter.IsHidden(item)) { checkedValues--; } }
+            }
+        }
+        bool mixed = checkedValues > 0 && checkedValues < count;
+        string ratio = checkedValues.ToString() + " / " + count.ToString();
+        if (state.menuHasPrevious || state.menuHasNext) {
+            int gap = app.Scale(6);
+            int nav = Math.Min(app.Scale(78), (inner - gap * 2) / 3);
+            int pages = state.menuHasPrevious && state.menuHasNext ? 2 : 1;
+            int checkWidth = inner - (nav + gap) * pages;
+            string page = DataTable.T("This page", "本页");
+            string summary = page + "  " + ratio;
+            if (Canvas.MeasureText(summary, Style.FontFallback(app, "medium")) + app.Scale(40) > checkWidth) { summary = page; }
+            CheckAt("select-page", summary, checkedValues == count, 11, 0, p, cy, checkWidth, box, mixed);
+            if (state.menuHasPrevious) {
+                ButtonAt("prev-values", DataTable.T("Previous", "上一页"), 15, 0, p + checkWidth + gap, cy, nav, box, false);
+            }
+            if (state.menuHasNext) {
+                ButtonAt("next-values", DataTable.T("Next", "下一页"), 16, 0, p + inner - nav, cy, nav, box, false);
+            }
+        } else {
+            string label = state.searchText == "" ? DataTable.T("Select all", "全选") : DataTable.T("Select matches", "全选匹配项");
+            label = label + DataTable.T("   Selected ", "   已选 ") + ratio;
+            CheckAt("select-all", label, checkedValues == count, 11, 0, p, cy, inner, box, mixed);
+        }
+        cy = cy + box + app.Scale(3);
+        if (bottom <= cy) { return; }
+        int available = bottom - cy;
+        int rowHeight = app.Scale(26);
+        if (available >= rowHeight) { available = available / rowHeight * rowHeight; }
+        ListAt(app, stamp, count, 26, p, cy, inner, available);
+        if (valuesRevision != state.menuRevision) { valuesRevision = state.menuRevision; list.SetScrollTop(0); }
+    }
+
+    private void PrepareFilter(App app) {
+        int p = app.Scale(12); int gap = app.Scale(6); int rh = app.Scale(28);
+        int box = app.Scale(28); int mi = column;
+        DataColumn col = context.columns[mi];
+        ColFilter filter = state.filters[mi];
+
+        if (customTabsCol != mi || customTabs == null) {
+            ClearCustomHeaderPanels();
+            customTabsCol = mi;
+            customTabs = DataTable.ResolveHeaderPanels(state, context.columns, context.source, mi);
+            DataTableHeaderPanelCloser closer = new DataTableHeaderPanelCloser(this);
+            customContext = new HeaderPanelContext(state, context.columns, context.source, mi, closer.Close);
+        }
+
+        bool showBuiltIn = col.filterable || customTabs.Count == 0;
+        int builtInCount = showBuiltIn ? 4 : 0;
+        List<string> tabs = new List<string>();
+        if (showBuiltIn) {
+            tabs.Add(DataTable.T("Values", "按值"));
+            tabs.Add(DataTable.T("Text", "文本"));
+            tabs.Add(DataTable.T("Batch", "批量"));
+            tabs.Add(col.isDate ? DataTable.T("Dates", "日期") : (col.numeric ? DataTable.T("Numbers", "数值") : DataTable.T("Rules", "规则")));
+        }
+        for (int i = 0; i < customTabs.Count; i = i + 1) {
+            string title = customTabs[i].title;
+            if (title == "") { title = customTabs[i].key; }
+            tabs.Add(title);
+        }
+
+        if (state.openMenuTabKey != null && state.openMenuTabKey != "") {
+            string targetKey = state.openMenuTabKey;
+            state.openMenuTabKey = "";
+            if (showBuiltIn) {
+                if (targetKey == "values") { state.filterTab = 0; }
+                else if (targetKey == "text") { state.filterTab = 1; }
+                else if (targetKey == "batch") { state.filterTab = 2; }
+                else if (targetKey == "rules") { state.filterTab = 3; }
+            }
+            for (int i = 0; i < customTabs.Count; i = i + 1) {
+                if (customTabs[i].key == targetKey) {
+                    state.filterTab = builtInCount + i;
+                    break;
+                }
+            }
+        }
+        if (state.filterTab < 0) { state.filterTab = 0; }
+        if (tabs.Count > 0 && state.filterTab >= tabs.Count) { state.filterTab = tabs.Count - 1; }
+
+        if (draftOwner != filter) { rangeInitialized = false; rulePage = 0; ruleDraft = null; draftOwner = filter; invalidDraft = false; draftDirty = false; }
+        if (showBuiltIn && state.filterTab == 3 && (col.numeric || col.isDate)) {
+            if (ruleDraft == null) { ruleDraft = new ColFilter(); ruleDraft.CopyRules(filter); }
+            filter = ruleDraft;
+            FilterRange range = state.menuRange;
+            if (!rangeInitialized && !draftDirty && range != null && range.ready && filter.cmpMode == 0 && filter.datePreset == 0 && filter.topMode == 0) {
+                filter.cmpMode = 7; filter.cmpA = range.lowText; filter.cmpB = range.highText;
+                rangeInitialized = true;
+            }
+        }
+        bool isCustom = state.filterTab >= builtInCount && (state.filterTab - builtInCount) < customTabs.Count;
+        HeaderPanelTab activeCustom = isCustom ? customTabs[state.filterTab - builtInCount] : null;
+
+        int perRow = tabs.Count <= 4 ? tabs.Count : (tabs.Count <= 6 ? 3 : 4);
+        if (perRow < 1) { perRow = 1; }
+        int tabRows = tabs.Count > 1 ? ((tabs.Count + perRow - 1) / perRow) : 0;
+        int tabStripH = tabRows > 0 ? (tabRows * rh + (tabRows - 1) * gap + app.Scale(10)) : 0;
+
+        prefW = app.Scale(300);
+        if (tabs.Count >= 4) { prefW = app.Scale(348); }
+        if (activeCustom != null && activeCustom.prefWidth > 0) {
+            prefW = app.Scale(activeCustom.prefWidth);
+            if (tabs.Count >= 4 && prefW < app.Scale(348)) { prefW = app.Scale(348); }
+        }
+        int cwW = app.canvas != null ? app.canvas.Width() : 0;
+        int cwH = app.canvas != null ? (app.canvas.Height() - app.ContentTop()) : 0;
+        int maxW = cwW > app.Scale(80) ? cwW : viewW;
+        int maxH = cwH > app.Scale(80) ? cwH : viewH;
+        if (maxW > app.Scale(80) && prefW > maxW - app.Scale(16)) {
+            prefW = maxW - app.Scale(16);
+        }
+
+        int bodyTop = p + rh + app.Scale(8) + tabStripH;
+        int footer = app.Scale(44);
+        int minBody = app.Scale(state.filterTab == 2 ? 140 : 112);
+        prefH = app.Scale(360);
+        if (!isCustom && showBuiltIn && state.filterTab == 3) {
+            int body = DataTable.RulesTabHeight(app, filter, col);
+            if (ruleDraft == filter) {
+                if (rulePage == 1) {
+                    body = rh + gap + DataTable.ComparisonHeight(app) + DataTable.RankingHeight(app, filter) + gap;
+                }
+                if (rulePage == 2) { body = app.Scale(232); }
+                if (rulePage == 2 && state.menuRange != null && !NeedsStateInput(filter)) {
+                    // 至多显示五行，更多候选由 VirtualList 滚动承载。
+                    body = app.Scale(78 + 26 * Math.Min(5, Math.Max(1, state.menuRange.states.Count)));
+                }
+                if (rulePage >= 4) { body = app.Scale(328); }
+            }
+            minBody = body;
+            prefH = bodyTop + body + footer;
+        } else if (activeCustom != null && activeCustom.prefHeight > 0) {
+            prefH = app.Scale(activeCustom.prefHeight);
+            if (tabRows > 1) { prefH = prefH + (tabRows - 1) * (rh + gap); }
+        } else if (tabRows > 1) {
+            prefH = prefH + (tabRows - 1) * (rh + gap);
+        }
+        if (maxH > app.Scale(80) && prefH > maxH - app.Scale(16)) {
+            prefH = maxH - app.Scale(16);
+        }
+
+        int footerTop = prefH - footer;
+        bool overflow = !isCustom && footerTop < bodyTop + minBody;
+        // 极低窗口连页签一起滚动，避免把可交互的正文压到一行以下。
+        int scrollTop = footerTop - bodyTop >= app.Scale(72) ? bodyTop : 0;
+        int bottom = overflow ? bodyTop + minBody : footerTop;
+        FilterPopupScroll viewport = null;
+        if (overflow) {
+            viewport = Prior("filter-scroll") as FilterPopupScroll;
+            if (viewport == null) { viewport = new FilterPopupScroll(); }
+            viewport.Begin(state.filterTab * 10 + (state.filterTab == 3 ? rulePage : 0), scrollTop, bottom - scrollTop);
+            if (scrollTop == 0) {
+                Place("filter-scroll", viewport, 0, 0, prefW, Math.Max(0, footerTop));
+                scrolling = viewport;
+            }
+        }
+        int inner = prefW - p * 2;
+        int sortBtnW = inner >= app.Scale(280) ? app.Scale(72) : app.Scale(28);
+        int titleW = col.sortable ? (inner - sortBtnW * 2 - gap * 2) : inner;
+        Caption("title", DataTable.Truncate(col.title, Style.FontFallback(app, "medium"), titleW), p, p, titleW, rh);
+        if (col.sortable) {
+            int spos = DataTable.SortIndexOf(state, mi);
+            int sdir = spos >= 0 ? state.sortKeys[spos].dir : 0;
+            IconButtonAt(app, "asc", "arrow-up", 2, 1, prefW - p - sortBtnW * 2 - gap, p, sortBtnW, rh, sdir == 1);
+            IconButtonAt(app, "desc", "arrow-down", 2, 2, prefW - p - sortBtnW, p, sortBtnW, rh, sdir == 2);
+        }
+        int cy = p + rh + app.Scale(8);
+        if (tabs.Count > 1) {
+            for (int r = 0; r < tabRows; r = r + 1) {
+                int start = r * perRow;
+                int count = DataTable.MinI(perRow, tabs.Count - start);
+                int totalGap = gap * (count - 1);
+                int tw = (inner - totalGap) / count;
+                for (int j = 0; j < count; j = j + 1) {
+                    int idx = start + j;
+                    int tx = p + (tw + gap) * j;
+                    int wj = (j == count - 1) ? (inner - (tw + gap) * j) : tw;
+                    ButtonAt("tab" + Convert.ToString(idx), tabs[idx], 3, idx, tx, cy,
+                    wj, rh, state.filterTab == idx);
+                }
+                cy = cy + rh + (r + 1 < tabRows ? gap : app.Scale(10));
+            }
+        }
+        bool hideFooter = activeCustom != null && activeCustom.hideFooter;
+        if (hideFooter) { bottom = prefH - p; }
+        if (viewport != null && scrollTop > 0) {
+            Place("filter-scroll", viewport, 0, scrollTop, prefW, footerTop - scrollTop);
+        }
+        scrolling = viewport;
+        if (isCustom && activeCustom != null) {
+            Control customCtrl = GetOrBuildCustomHeaderPanel(app, activeCustom);
+            if (customCtrl != null) {
+                int bodyH = bottom - cy;
+                if (bodyH < app.Scale(24)) { bodyH = app.Scale(24); }
+                string partKey = "custom:" + (activeCustom.key != "" ? activeCustom.key : Convert.ToString(state.filterTab));
+                Place(partKey, customCtrl, p, cy, inner, bodyH);
+            }
+        } else if (state.filterTab == 0) {
+            PrepareValues(app, filter, p, cy, inner, box, bottom);
+        } else if (state.filterTab == 1) {
+            List<string> modes = new List<string>{
+                DataTable.T("Contains", "包含"),
+                DataTable.T("Equals", "等于"),
+                DataTable.T("Starts", "开头为"),
+                DataTable.T("Ends", "结尾为")
+            };
+            int cw = (inner - app.Scale(9)) / 4;
+            for (int i = 0; i < modes.Count; i = i + 1) {
+                ButtonAt("text-mode" + Convert.ToString(i), modes[i], 4, i + 1,
+                p + (cw + app.Scale(3)) * i, cy, cw, app.Scale(24), filter.textMode == i + 1);
+            }
+            cy = cy + app.Scale(32);
+            InputAt("query", filter.textQuery, DataTable.T("Enter filter text...", "输入筛选文本..."), 2, p, cy, inner, box);
+            Caption("hint", DataTable.T("Live-filters as you type (case-insensitive).", "输入时实时筛选（不区分大小写）"), p,
+            cy + box + app.Scale(10), inner, app.Scale(40));
+        } else if (state.filterTab == 2) {
+            Caption("batch-label", DataTable.T("One condition per line:", "每行一个条件："), p, cy, inner, app.Scale(22));
+            cy = cy + app.Scale(22);
+            DataTablePopupArea area = (DataTablePopupArea)Prior("batch");
+            if (area == null) { area = new DataTablePopupArea(this); }
+            string text = "";
+            for (int i = 0; i < state.batchLines.Count; i = i + 1) {
+                if (i > 0) { text = text + "\n"; } text = text + state.batchLines[i];
+            }
+            if (area.GetText() != text) { area.SetText(text); }
+            int ah = bottom - cy - app.Scale(66); if (ah < app.Scale(48)) { ah = app.Scale(48); }
+            Place("batch", area, p, cy, inner, ah); cy = cy + ah + app.Scale(6);
+            CheckAt("exact", DataTable.T("Exact match", "精确匹配"), state.batchExactFlag == 1, 12, 0,
+            p, cy, inner, app.Scale(22)); cy = cy + app.Scale(28);
+            int bw = (inner - app.Scale(6)) / 2;
+            ButtonAt("keep", DataTable.T("Keep matching", "保留匹配"), 13, 1, p, cy, bw, box, true);
+            ButtonAt("exclude", DataTable.T("Exclude", "排除"), 13, 0, p + bw + app.Scale(6), cy, bw, box, false);
+        } else { PrepareRules(app, filter, p, cy, inner, bottom); }
+
+        scrolling = null;
+        if (viewport != null) {
+            ReconcileParts(viewport);
+            if (!Current()) { return; }
+        }
+        if (!hideFooter) {
+            int by = footerTop + app.Scale(6);
+            if (showBuiltIn) {
+                int bw = (inner - gap) / 2;
+                ButtonAt("clear", DataTable.T("Clear Filter", "清除筛选"), 14, 0, p, by, bw, app.Scale(28), false);
+                string done = draftDirty || ruleDraft == filter ? DataTable.T("Apply", "应用") : DataTable.T("Done", "完成");
+                ButtonAt("close", done, 1, 0, p + bw + gap, by, inner - bw - gap, app.Scale(28), true);
+            } else {
+                ButtonAt("close", DataTable.T("Close", "关闭"), 1, 0, p, by, inner, app.Scale(28), false);
+            }
+        }
+    }
+
+    private bool RangeVisible(ColFilter filter) {
+        return filter == ruleDraft && (filter.cmpMode == 7 || filter.cmpMode == 8)
+            && state.menuRange != null && state.menuRange.Steps() > 0;
+    }
+
+    private bool NeedsStateInput(ColFilter filter) {
+        FilterRange range = state.menuRange;
+        if (range == null || range.more) { return true; }
+        if (filter.IncludedStates == "") { return false; }
+        foreach (string item in filter.IncludedStates.Split("|")) {
+            if (!range.states.Contains(DataTable.TrimSpace(item))) { return true; }
+        }
+        return false;
+    }
+
+    private void RangeAt(App app, ColFilter filter, int p, int cy, int inner) {
+        FilterRange range = state.menuRange;
+        Slider slider = (Slider)Prior("range");
+        if (slider == null) {
+            slider = new Slider(0, range.Steps());
+            slider.IsRange = true; slider.tooltip = false;
+            slider.A11y("slider", context.columns[column].title + DataTable.T(" range", "区间"));
+            DataTablePopupRelay relay = new DataTablePopupRelay(this, 0, 0);
+            slider.Change.Add(relay.RangeChanged);
+        }
+        if (slider.dragThumb == 0) {
+            slider.Maximum = range.Steps();
+            slider.SetRange(range.Position(filter.cmpA, 0), range.Position(filter.cmpB, slider.Maximum));
+        }
+        Place("range", slider, p + app.Scale(6), cy, inner - app.Scale(12), app.Scale(30));
+    }
+
+    internal void RangeChanged(Slider slider) {
+        if (syncing || !Current() || ruleDraft == null || !RangeVisible(ruleDraft)) { return; }
+        bool upper = slider.lastEdited == 2;
+        state.menuRange.MoveBound(ruleDraft, upper, upper ? slider.High() : slider.Low());
+        draftDirty = true; invalidDraft = false;
+        if (state.retainedTree != null) { state.retainedTree.InputChanged(); }
+        if (this.App != null) { this.App.RequestRedraw(); }
+    }
+
+    private void DateAt(string key, string text, int field, int x, int y, int w, int h) {
+        string hint = field == 4 ? DataTable.T("Start date", "开始日期") : DataTable.T("End date", "结束日期");
+        ButtonAt(key, text == "" ? hint : text, 27, field, x, y, w, h, false);
+        DataTablePopupButton button = (DataTablePopupButton)parts[parts.Count - 1].control;
+        button.Icon = "calendar"; button.A11y("button", hint + " " + text);
+    }
+
+    private void PrepareRules(App app, ColFilter filter, int p, int cy, int inner, int bottom) {
+        int gap = app.Scale(6); int h = app.Scale(28); int half = (inner - gap) / 2;
+        DataColumn col = context.columns[column];
+        if (filter != ruleDraft) {
+            cy = PrepareOperators(app, filter, p, cy, inner);
+            cy = PrepareOperands(app, filter, p, cy, inner);
+            PrepareRanking(app, filter, p, cy, inner); return;
+        }
+        if (rulePage != 0) {
+            string title = DataTable.T("More conditions", "更多条件");
+            if (rulePage == 2) { title = DataTable.T("Other values in this column", "同时包含本列其他值"); }
+            if (rulePage == 3) { title = DataTable.T("Quick dates", "快捷日期"); }
+            if (rulePage == 4) { title = DataTable.T("Start date", "开始日期"); }
+            if (rulePage == 5) { title = DataTable.T("End date", "结束日期"); }
+            Caption("sub-title", title, p, cy, inner - app.Scale(84), h);
+            ButtonAt("back", DataTable.T("Back", "返回"), 27, 0, p + inner - app.Scale(78), cy, app.Scale(78), h, false);
+            cy += h + gap;
+            if (rulePage == 1) {
+                cy = PrepareOperators(app, filter, p, cy, inner);
+                PrepareRanking(app, filter, p, cy, inner);
+            } else if (rulePage == 2) { PrepareOtherValues(app, filter, p, cy, inner, bottom); }
+            else if (rulePage == 3) {
+                int width = (inner - gap * 2) / 3;
+                for (int i = 0; i < 11; i++) {
+                    ButtonAt("date" + Convert.ToString(i), DataTable.DatePresetText(i + 1), 6, i + 1,
+                        p + (width + gap) * (i % 3), cy + (h + gap) * (i / 3), width, h, filter.datePreset == i + 1);
+                }
+            } else {
+                string key = rulePage == 4 ? "low-calendar" : "high-calendar";
+                Calendar calendar = (Calendar)Prior(key);
+                if (calendar == null) {
+                    calendar = new Calendar();
+                    int day = DataTable.ParseDate(rulePage == 4 ? filter.cmpA : filter.cmpB, col.dateOrder);
+                    if (day == DataTable.NoDate()) { day = DataTable.Today(); }
+                    calendar.SetDate(DateTime.FromUnixSeconds((long)day * 86400L));
+                    DataTablePopupRelay relay = new DataTablePopupRelay(this, rulePage, 0);
+                    calendar.Confirmed.Add(relay.Picked);
+                }
+                Place(key, calendar, p, cy, inner, bottom - cy);
+            }
+            return;
+        }
+        if (col.isDate) {
+            int width = (inner - gap * 3) / 4;
+            for (int i = 0; i < 3; i++) {
+                int code = i == 0 ? 1 : (i == 1 ? 4 : 6);
+                ButtonAt("quick" + Convert.ToString(i), DataTable.DatePresetText(code), 6, code,
+                    p + (width + gap) * i, cy, width, h, filter.datePreset == code);
+            }
+            ButtonAt("more-dates", DataTable.T("More", "更多日期"), 27, 3, p + inner - width, cy, width, h, false);
+            cy += h + gap;
+        }
+        string heading = col.isDate ? DataTable.T("Date range", "日期区间") : DataTable.T("Number range", "数值区间");
+        if (filter.cmpMode != 7 || filter.topMode != 0) { heading = DataTable.DescribeColFilter(filter); }
+        if (filter.datePreset > 0 && filter.datePreset <= 9 && filter.topMode == 0) {
+            List<int> days = DataTable.PresetRange(filter.datePreset, DataTable.Today());
+            heading = DataTable.FormatDate(days[0], 0);
+            if (days[1] != days[0]) { heading += "  –  " + DataTable.FormatDate(days[1], 0); }
+        }
+        if (heading == "") { heading = DataTable.T("No condition", "尚未选择条件"); }
+        if (state.menuLoading && !rangeInitialized && !draftDirty) { heading = DataTable.T("Loading range…", "正在获取范围…"); }
+        if (invalidDraft) { heading = col.isDate ? DataTable.T("Check dates", "请选择有效日期") : DataTable.T("Check limits", "请填写有效的数值边界"); }
+        int labelWidth = inner;
+        FilterRange range = state.menuRange;
+        if (filter.cmpMode == 7 && range != null && range.ready && !state.menuLoading
+            && (filter.cmpA != range.lowText || filter.cmpB != range.highText)) {
+            string reset = DataTable.T("Full range", "全范围");
+            int width = Canvas.MeasureText(reset, Style.FontFallback(app, "small")) + app.Scale(20);
+            if (inner >= width + gap + app.Scale(72)) {
+                labelWidth -= width + gap;
+                ButtonAt("full-range", reset, 28, 0, p + inner - width, cy, width, h - app.Scale(4), true);
+                parts[parts.Count - 1].control.AddClass("text");
+            }
+        }
+        Caption("range-label", DataTable.Truncate(heading, Style.FontFallback(app, "medium"), labelWidth), p, cy, labelWidth, h);
+        cy += h;
+        if (filter.cmpMode >= 1 && filter.cmpMode <= 8) { PrepareOperands(app, filter, p, cy, inner); }
+        else if (!state.menuLoading) {
+            ButtonAt("use-range", DataTable.T("Select range", "自定义区间"), 5, 7, p, cy, inner, h, false);
+        }
+        int line = bottom - h - gap;
+        if (filter.HasRange()) {
+            bool others = filter.IncludeOtherText || filter.IncludedStates != "" || (state.menuRange != null
+                && (state.menuRange.states.Count > 0 || state.menuRange.more));
+            if (others) {
+                string label = DataTable.T("Include other values", "同时包含其他值");
+                bool selected = filter.IncludeOtherText || filter.IncludeBlank || filter.IncludedStates != "";
+                if (filter.IncludeOtherText) { label = DataTable.T("Include all text", "含全部文本"); }
+                else if (filter.IncludedStates != "") { label = DataTable.T("Include ", "含 ") + filter.IncludedStates; }
+                else if (filter.IncludeBlank) { label = DataTable.T("Include blanks", "含空白"); }
+                ButtonAt("extras", DataTable.Truncate(label, Style.FontFallback(app, "medium"), half - app.Scale(20)), 27, 2, p, line, half, h, selected);
+            } else { CheckAt("extras-blank", DataTable.T("Include blanks", "包含空白"), filter.IncludeBlank, 25, 0, p, line, half, h); }
+        }
+        ButtonAt("more-rules", DataTable.T("More conditions", "更多条件"), 27, 1, p + half + gap, line, half, h, filter.topMode != 0);
+    }
+
+    private void PrepareOtherValues(App app, ColFilter filter, int p, int cy, int inner, int bottom) {
+        int gap = app.Scale(6); int h = app.Scale(28); int half = (inner - gap) / 2;
+        CheckAt("extras-text", DataTable.T("All text", "全部文本"), filter.IncludeOtherText, 24, 0, p, cy, half, h);
+        CheckAt("extras-blank", DataTable.T("Blanks", "空白"), filter.IncludeBlank, 25, 0, p + half + gap, cy, half, h);
+        if (filter.IncludeOtherText || state.menuRange == null) { return; }
+        cy += h + gap;
+        if (NeedsStateInput(filter)) {
+            bottom -= h + gap;
+            InputAt("extras-list", filter.IncludedStates, DataTable.T("Separate states with |", "其他值用 | 分隔"), 7, p, bottom, inner, h);
+        }
+        bool first = rowValues != state.menuRange.states;
+        rowValues = state.menuRange.states;
+        string stamp = "states:" + Convert.ToString(state.menuRevision) + ":" + filter.IncludedStates;
+        if (rowValues.Count > 0 && bottom > cy) {
+            ListAt(app, stamp, rowValues.Count, 26, p, cy, inner, bottom - cy);
+            if (first) { list.SetScrollTop(0); }
+        }
+    }
+
+    private int PrepareOperators(App app, ColFilter filter, int p, int cy, int inner) {
+        int gap = app.Scale(4); int ch = app.Scale(22);
+        int labelH = Canvas.FontHeight(Style.FontFallback(app, "small")) + gap;
+        Caption("compare-label", DataTable.T("Compare", "比较"), p, cy, inner, labelH); cy += labelH;
+        List<string> operators = new List<string>{
+            ">", ">=", "<", "<=", "=", "<>",
+            DataTable.T("between", "介于"), DataTable.T("not between", "不介于")
+        };
+        int cw = (inner - gap * 3) / 4;
+        for (int i = 0; i < operators.Count; i = i + 1) {
+            ButtonAt("compare" + Convert.ToString(i), operators[i], 5, i + 1,
+            p + (cw + gap) * (i % 4), cy + (ch + gap) * (i / 4), cw, ch, filter.cmpMode == i + 1);
+        }
+        cy = cy + (ch + gap) * 2; int half = (inner - gap) / 2;
+        ButtonAt("empty", DataTable.T("is empty", "为空"), 5, 9, p, cy, half, ch, filter.cmpMode == 9);
+        ButtonAt("not-empty", DataTable.T("not empty", "非空"), 5, 10, p + half + gap, cy, half, ch, filter.cmpMode == 10);
+        cy = cy + ch + app.Scale(6);
+        return cy;
+    }
+
+    private int PrepareOperands(App app, ColFilter filter, int p, int cy, int inner) {
+        DataColumn col = context.columns[column];
+        int gap = app.Scale(4); int half = (inner - gap) / 2; int box = app.Scale(26);
+        if (filter.cmpMode != 0 && filter.cmpMode != 9 && filter.cmpMode != 10) {
+            bool two = filter.cmpMode == 7 || filter.cmpMode == 8;
+            string low = col.isDate ? DataTable.T("Start date", "开始日期") : DataTable.T("Minimum", "最小值");
+            string high = col.isDate ? DataTable.T("End date", "结束日期") : DataTable.T("Maximum", "最大值");
+            string single = col.isDate ? "YYYY-MM-DD" : DataTable.T("Value", "值");
+            if (col.isDate) {
+                DateAt("start-date", filter.cmpA, 4, p, cy, two ? half : inner, box);
+                if (two) { DateAt("end-date", filter.cmpB, 5, p + half + gap, cy, half, box); }
+            } else {
+                InputAt(two ? "lower" : "operand-a", filter.cmpA, two ? low : single, 4, p, cy, two ? half : inner, box);
+                if (two) { InputAt("operand-b", filter.cmpB, high, 5, p + half + gap, cy, half, box); }
+            }
+            cy = cy + box + gap;
+            if (RangeVisible(filter)) { RangeAt(app, filter, p, cy, inner); cy += app.Scale(34); }
+        }
+        return cy + app.Scale(6);
+    }
+
+    private void PrepareRanking(App app, ColFilter filter, int p, int cy, int inner) {
+        int gap = app.Scale(4); int ch = app.Scale(22); int box = app.Scale(26);
+        int labelH = Canvas.FontHeight(Style.FontFallback(app, "small")) + gap;
+        Caption("top-label", DataTable.T("Ranking & average", "排名与平均值"), p, cy, inner, labelH); cy += labelH;
+        List<string> tops = new List<string>{
+            DataTable.T("Top N", "前 N 项"),
+            DataTable.T("Bottom N", "后 N 项"),
+            DataTable.T("Top N%", "前 N%"),
+            DataTable.T("Bot N%", "后 N%"),
+            DataTable.T("Above avg", "高于均值"),
+            DataTable.T("Below avg", "低于均值")
+        };
+        int third = (inner - gap * 2) / 3;
+        for (int i = 0; i < tops.Count; i = i + 1) {
+            ButtonAt("top" + Convert.ToString(i), tops[i], 7, i + 1,
+            p + (third + gap) * (i % 3), cy + (ch + gap) * (i / 3), third, ch, filter.topMode == i + 1);
+        }
+        cy = cy + (ch + gap) * 2;
+        if (filter.topMode >= 1 && filter.topMode <= 4) {
+            Caption("n-label", "N", p, cy, app.Scale(20), box);
+            InputAt("n", Convert.ToString(filter.topN), "10", 6, p + app.Scale(20), cy, app.Scale(64), box);
+            ButtonAt("minus", "−", 8, -1, p + app.Scale(88), cy, app.Scale(24), box, false);
+            ButtonAt("plus", "+", 8, 1, p + app.Scale(116), cy, app.Scale(24), box, false);
+        }
+    }
+
+    private void PrepareClear(App app) {
+        int p = app.Scale(16); int rh = app.theme.heightMedium; int bh = app.theme.heightSmall;
+        prefW = DataTable.MinI(app.Scale(440), viewW - app.Scale(16));
+        prefH = DataTable.MinI(p * 2 + rh + app.Scale(20) + state.cfClearItems.Count * rh + bh,
+        viewH - app.Scale(16));
+        Caption("title", DataTable.T("Clear formatting rules", "清除条件格式规则"), p, p, prefW - p * 2, rh);
+        string stamp = "clear:";
+        for (int i = 0; i < state.cfClearItems.Count; i = i + 1) {
+            stamp = stamp + Convert.ToString(state.cfClearItems[i].selected) + ":";
+        }
+        ListAt(app, stamp, state.cfClearItems.Count, app.theme.heightMedium * 1000 / app.Scale(1000), p, p + rh + app.Scale(10),
+        prefW - p * 2, prefH - p * 2 - rh - app.Scale(20) - bh);
+        int bw = (prefW - p * 2 - app.Scale(12)) / 3; int y = prefH - p - bh;
+        ButtonAt("selected", DataTable.T("Clear selected", "清除所选"), 31, 0, p, y, bw, bh, true);
+        ButtonAt("all", DataTable.T("Clear all", "全部清除"), 31, 1, p + bw + app.Scale(6), y, bw, bh, false);
+        ButtonAt("close", DataTable.T("Close", "关闭"), 1, 0, p + (bw + app.Scale(6)) * 2, y, bw, bh, false);
+    }
+
+    private void PrepareEditor(App app) {
+        DataColumn col = context.columns[state.editCol];
+        if (col.editorKind == 2) {
+            Calendar calendar = (Calendar)Prior("calendar");
+            if (calendar == null) {
+                DataTablePopupCalendar created = new DataTablePopupCalendar(this);
+                calendar = created;
+            }
+            int day = DataTable.ParseDate(state.editBuf, col.dateOrder);
+            if (day == DataTable.NoDate()) { day = DataTable.Today(); }
+            // Keep keyboard navigation and the browsed month across layout passes.
+            DateTime current = calendar.GetDate();
+            if (app.overlayHost.ActiveRoot() != this || current == null || DateTime.DaysFromCivil(current.Year(), current.Month(), current.Day()) != day) {
+                calendar.SetDate(DateTime.FromUnixSeconds((long)day * 86400L));
+            }
+            prefW = app.Scale(300); prefH = app.Scale(290);
+            Place("calendar", calendar, 0, 0, prefW, prefH);
+        } else {
+            rowValues = new List<string>();
+            if (col.editorKind == 4) {
+                state.edPopItems = new List<int>();
+                for (int i = 0; i < col.choices.Count; i = i + 1) {
+                    state.edPopItems.Add(i);
+                    rowValues.Add(col.choices[i]);
+                }
+            } else {
+                for (int i = 0; i < state.edPopItems.Count; i = i + 1) {
+                    rowValues.Add(col.choices[state.edPopItems[i]]);
+                }
+            }
+            bool multi = col.editorKind == 4;
+            bool canCreate = col.allowCreateChoice;
+            int p = (multi || canCreate) ? app.Scale(6) : 0;
+            int gap = app.Scale(6);
+            int rowH = 28;
+            int listH = DataTable.MinI(app.Scale(220), rowValues.Count * app.Scale(rowH));
+            if (listH < app.Scale(rowH)) { listH = app.Scale(rowH); }
+            int createH = canCreate ? app.Scale(28) + gap : 0;
+            int footerH = multi ? app.Scale(28) + gap : 0;
+            prefW = app.Scale(240);
+            prefH = p * 2 + listH + createH + footerH;
+            string stamp = "editor:" + Convert.ToString(col.editorKind) + ":" + state.editBuf;
+            for (int i = 0; i < rowValues.Count; i = i + 1) {
+                stamp = stamp + ":" + rowValues[i] + "#" + Convert.ToString(DataTable.ChoiceColorOf(col, rowValues[i]));
+            }
+            ListAt(app, stamp, rowValues.Count, rowH, p, p, prefW - p * 2, listH);
+            int curY = p + listH + gap;
+            if (canCreate) {
+                int addW = app.Scale(32);
+                InputAt("newchoice", state.edNewChoiceBuf, DataTable.T("New option...", "新增选项..."), 21,
+                p, curY, prefW - p * 2 - addW - gap, app.Scale(28));
+                ButtonAt("addchoice", "+", 44, 0, prefW - p - addW, curY, addW, app.Scale(28), false);
+                curY = curY + app.Scale(28) + gap;
+            }
+            if (multi) {
+                int bw = (prefW - p * 2 - gap) / 2;
+                ButtonAt("clearmulti", DataTable.T("Clear", "清空"), 42, 0, p, curY, bw, app.Scale(28), false);
+                ButtonAt("donemulti", DataTable.T("Done", "完成"), 43, 0, p + bw + gap, curY, bw, app.Scale(28), true);
+            }
+        }
+    }
+
+    private void PrepareVisual(App app) {
+        DataTablePopupVisual visual = (DataTablePopupVisual)Prior("visual");
+        if (visual == null) { visual = new DataTablePopupVisual(this); }
+        prefW = viewW; prefH = viewH;
+        Place("visual", visual, 0, 0, prefW, prefH);
+        if (kind == 5) {
+            int size = app.Scale(22); int margin = app.Scale(20);
+            ButtonAt("close", "×", 1, 0, prefW - margin - size - app.Scale(8),
+            margin + (app.theme.heightLarge - size) / 2, size, size, false);
+        } else {
+            DataTableUiExportProgress.SyncUi();
+            int px; int py; int pw; int ph;
+            DataTable.ExportUiRect(app, 0, 0, prefW, prefH, out px, out py, out pw, out ph);
+            string text = state.exportUi.finished ? DataTable.T("Close", "关闭") : DataTable.T("Cancel", "取消");
+            int width = Canvas.MeasureText(text, Style.FontFallback(app, "small")) + app.Scale(24);
+            ButtonAt("close", text, 50, 0, px + pw - app.Scale(16) - width,
+            py + ph - app.Scale(16) - app.theme.heightSmall, width, app.theme.heightSmall, false);
+        }
+    }
+
+    public override void Arrange(int x, int y, int w, int h) {
+        bx = x; by = y; bw = w; bh = h;
+        DataTablePopupPart allValues = null;
+        bool hasValuesList = false;
+        for (int i = 0; i < parts.Count; i = i + 1) {
+            DataTablePopupPart part = parts[i];
+            if (part.control.parent != this) { continue; }
+            part.control.MeasureTree(this.App);
+            if (part.key == "select-all") { allValues = part; continue; }
+            Rect rect = part.rect;
+            part.control.Arrange(x + rect.x, y + rect.y, rect.width, rect.height);
+            if (part.key == "list") { hasValuesList = true; }
+        }
+        // 列表边框由主题和缩放决定。全选与虚拟行共用实际内容区和复选框内边距。
+        if (allValues != null) {
+            Rect bounds = allValues.rect;
+            Rect viewport = hasValuesList ? list.ScrollViewport() : null;
+            int left = viewport != null ? viewport.x : x + bounds.x;
+            int width = viewport != null ? viewport.width : bounds.width;
+            allValues.control.Arrange(left, y + bounds.y, width, bounds.height);
+        }
+    }
+
+    public override bool NativePopupSelfOccludes() { return true; }
+
+    public override void OnPaint(App app) {
+        if (kind >= 5) { return; }
+        StyleBox surface = Style.Part(app, "datatable", "menu", "", "", "", Style.SNormal());
+        int bg = surface.BgOr(0);
+        surface.Paint(app, bx, by, bw, bh);
+        if (bw > 0 && bh > 0 && ((bg >> 24) & 255) > 0) { NativeLayer.Occlude(app, bx, by, bw, bh); }
+    }
+
+    internal void Execute(int action, int argument, bool value) {
+        if (syncing || !Current()) { return; }
+        DataTableInputContext proof = context; DataTableState st = state; App app = this.App;
+        if (action == 1) {
+            if (kind == 1 && draftDirty && ruleDraft != null && draftOwner == st.filters[column]) {
+                if (!DataTable.ValidBounds(ruleDraft, proof.columns[column])) {
+                    invalidDraft = true; rulePage = 0; st.filterTab = 3;
+                    if (st.retainedTree != null) { st.retainedTree.InputChanged(); }
+                    if (app != null) { app.RequestRedraw(); }
+                    return;
+                }
+                draftOwner.CopyRules(ruleDraft);
+                DataTable.InvalidateQuery(st); Close(); st.FilterChanged.Raise(st.host); return;
+            }
+            Close(); return;
+        }
+        if (action == 50) { CancelExport(); return; }
+        ColFilter filter = kind == 1 ? st.filters[column] : null;
+        if (action == 28) {
+            if (ruleDraft == null || st.menuRange == null || !st.menuRange.ready || st.menuLoading) { return; }
+            ruleDraft.cmpA = st.menuRange.lowText;
+            ruleDraft.cmpB = st.menuRange.highText;
+            draftDirty = true; invalidDraft = false;
+            if (st.retainedTree != null) { st.retainedTree.InputChanged(); }
+            if (app != null) { app.RequestRedraw(); }
+            return;
+        }
+        bool drafting = ruleDraft != null && ((action >= 5 && action <= 8) || action == 24 || action == 25 || action == 26);
+        bool suggested = drafting && rangeInitialized && !draftDirty;
+        if (drafting) {
+            filter = ruleDraft; draftDirty = true; invalidDraft = false;
+            // 首次展示的全区间只作提示。直接选择排名时不额外提交比较条件。
+            if (suggested && action == 7) { filter.cmpMode = 0; }
+        }
+        bool query = false; bool columnsChanged = false; bool sortChanged = false; bool closeAfter = false;
+        if (action == 2) {
+            int index = DataTable.SortIndexOf(st, column);
+            if (index >= 0 && st.sortKeys[index].dir == argument) {
+                st.sortKeys.RemoveAt(index); DataTable.SyncPrimary(st); DataTable.InvalidateQuery(st);
+            } else { DataTable.SortBy(st, column, argument); }
+            sortChanged = true;
+        }
+        else if (action == 3) { st.filterTab = argument; st.editFocus = 0; }
+        else if (action == 4) { filter.textMode = argument; query = true; }
+        else if (action == 5) {
+            filter.cmpMode = filter.cmpMode == argument && !suggested ? 0 : argument;
+            if (drafting) {
+                if (filter.datePreset > 0 && filter.datePreset <= 9 && (filter.cmpMode == 7 || filter.cmpMode == 8)) {
+                    List<int> days = DataTable.PresetRange(filter.datePreset, DataTable.Today());
+                    filter.cmpA = DataTable.FormatDate(days[0], 0);
+                    filter.cmpB = DataTable.FormatDate(days[1], 0);
+                }
+                rulePage = 0; filter.datePreset = 0;
+                if ((filter.cmpMode == 7 || filter.cmpMode == 8) && st.menuRange != null && st.menuRange.ready) {
+                    if (filter.cmpA == "") { filter.cmpA = st.menuRange.lowText; }
+                    if (filter.cmpB == "") { filter.cmpB = st.menuRange.highText; }
+                }
+            }
+            query = true;
+        }
+        else if (action == 6) {
+            filter.datePreset = filter.datePreset == argument ? 0 : argument;
+            if (drafting) {
+                rulePage = 0; filter.cmpMode = 0;
+                if (filter.datePreset == 0 && st.menuRange != null && st.menuRange.ready) {
+                    if (filter.cmpA == "") { filter.cmpA = st.menuRange.lowText; }
+                    if (filter.cmpB == "") { filter.cmpB = st.menuRange.highText; }
+                    filter.cmpMode = 7;
+                }
+            }
+            query = true;
+        }
+        else if (action == 26) {
+            if (rulePage != 2 || st.menuRange == null || rowValues != st.menuRange.states || argument < 0 || argument >= st.menuRange.states.Count) { return; }
+            filter.SetState(st.menuRange.states[argument], value);
+        }
+        else if (action == 27) { rulePage = argument; }
+        else if (action == 24) { filter.IncludeOtherText = value; }
+        else if (action == 25) { filter.IncludeBlank = value; }
+        else if (action == 7) { filter.topMode = filter.topMode == argument ? 0 : argument; query = true; }
+        else if (action == 8) { filter.topN = DataTable.MaxI(1, filter.topN + argument); query = true; }
+        else if (action == 10) {
+            if (st.menuLoading || rowValues != st.menuMatched || argument < 0 || argument >= rowValues.Count) { return; }
+            filter.Toggle(rowValues[argument]); query = true;
+        }
+        else if (action == 15 || action == 16) {
+            BackgroundQuerySource source = proof.source as BackgroundQuerySource;
+            if (source != null) { source.MoveValuesPage(st, action == 15); }
+            BackgroundVirtualSource virtualSource = proof.source as BackgroundVirtualSource;
+            if (virtualSource != null) { virtualSource.MoveValuesPage(st, proof.columns, action == 15); }
+        }
+        else if (action == 11) {
+            if (st.menuLoading || rowValues != st.menuMatched) { return; }
+            filter.SetValuesChecked(rowValues, value);
+            query = true;
+        }
+        else if (action == 18) { this.SearchValues(st.searchText); }
+        else if (action == 12) { st.batchExactFlag = value ? 1 : 0; }
+        else if (action == 13) {
+            filter.batchTerms.Clear();
+            for (int i = 0; i < st.batchLines.Count; i = i + 1) {
+                if (st.batchLines[i] != "") { filter.batchTerms.Add(st.batchLines[i]); }
+            }
+            filter.batchExact = st.batchExactFlag == 1; filter.batchKeep = argument == 1; query = true;
+        } else if (action == 14) {
+            ruleDraft = null; draftDirty = false; invalidDraft = false;
+            st.filters[column] = new ColFilter(); st.editFocus = 0;
+            if (column < st.filterRowText.Count) { st.filterRowText[column] = ""; }
+            this.SearchValues("");
+            st.batchLines = new List<string>{""}; st.batchExactFlag = 0; query = true;
+        } else if (action == 20) { DataTable.ChooserToggle(st, proof.columns, argument, value); columnsChanged = true; }
+        else if (action == 21 || action == 22) {
+            DataTable.ChooserMove(st, proof.columns, argument, action == 21); columnsChanged = true;
+        } else if (action == 23) { DataTable.ShowAllColumns(st); columnsChanged = true; }
+        else if (action == 30) { st.cfClearItems[argument].selected = value; }
+        else if (action == 31) { DataTable.ApplyCfClear(st, argument == 1); }
+        else if (action == 40) {
+            st.editBuf = rowValues[argument]; st.editCur = st.editBuf.Length;
+            st.edPopSel = st.edPopItems[argument]; st.edPopOpen = false;
+            closeAfter = true;
+        } else if (action == 41) {
+            st.editBuf = DataTable.MultiChoiceToggle(st.editBuf, rowValues[argument]);
+            st.editCur = st.editBuf.Length;
+            st.editError = "";
+        } else if (action == 42) {
+            st.editBuf = "";
+            st.editCur = 0;
+            st.editError = "";
+        } else if (action == 43) {
+            DataTable.CommitEdit(st, proof.columns, proof.source);
+            closeAfter = !st.editing;
+        } else if (action == 44) {
+            DataColumn col = proof.columns[st.editCol];
+            string added = DataTable.TrimSpace(st.edNewChoiceBuf);
+            if (added.Length > 0) {
+                if (DataTable.IndexOfChoice(col, added) < 0) {
+                    col.choices.Add(added);
+                    st.lastCreatedChoiceCol = st.editCol;
+                    st.lastCreatedChoiceText = added;
+                    st.ChoiceCreated.Raise(st.host);
+                }
+                st.edNewChoiceBuf = "";
+                st.edPopItems = DataTable.FilterChoices(col, "");
+                if (col.editorKind == 4) {
+                    if (!DataTable.MultiChoiceHas(st.editBuf, added)) {
+                        st.editBuf = DataTable.MultiChoiceToggle(st.editBuf, added);
+                        st.editCur = st.editBuf.Length;
+                    }
+                } else {
+                    st.editBuf = added;
+                    st.editCur = added.Length;
+                    st.edPopSel = DataTable.IndexOfChoice(col, added);
+                    st.edPopOpen = false;
+                    closeAfter = true;
+                }
+            }
+        }
+        if (st.retainedTree != null) { st.retainedTree.InputChanged(); }
+        if (closeAfter) { Close(); }
+        if (app != null) { app.RequestRedraw(); }
+        if (sortChanged) { st.Sort.Raise(st.host); return; }
+        if (query && !drafting) {
+            DataTable.InvalidateQuery(st);
+            if (action == 10 || action == 11) {
+                BackgroundQuerySource source = proof.source as BackgroundQuerySource;
+                if (source != null) { source.KeepValuesPage(st); }
+            }
+            st.FilterChanged.Raise(st.host);
+            return;
+        }
+        if (columnsChanged) { st.ColumnResize.Raise(st.host); return; }
+    }
+
+    private void SearchValues(string text, bool typing = false) {
+        state.searchText = text;
+        if (DataTable.IsFormula(context.columns, column)) { return; }
+        // 首次搜索直接提交。大表连打或前一轮未完成时，等输入停顿再创建读者。
+        long now = Environment.TickCount64;
+        bool delaySearch = typing && text != "" && context.source.RowCount() >= 100000
+            && (state.menuLoading || (lastSearchInput != 0L && now - lastSearchInput < 120L));
+        lastSearchInput = typing && text != "" ? now : 0L;
+        BackgroundQuerySource source = context.source as BackgroundQuerySource;
+        if (source != null) { source.SearchValues(state, text, delaySearch); }
+        BackgroundVirtualSource virtualSource = context.source as BackgroundVirtualSource;
+        if (virtualSource != null) { virtualSource.SearchValues(state, context.columns, text, delaySearch); }
+    }
+
+    internal void TextChanged(int field, string text) {
+        if (syncing || !Current()) { return; }
+        DataTableState st = state;
+        ColFilter filter = kind == 1 ? st.filters[column] : null;
+        bool query = false;
+        bool drafting = ruleDraft != null && field >= 4 && field <= 7;
+        if (drafting) { filter = ruleDraft; draftDirty = true; invalidDraft = false; }
+        if (drafting && (field == 4 || field == 5)) { rulePage = 0; }
+        if (field == 10) { st.colChooserSearch = text; }
+        else if (field == 1) { this.SearchValues(text, true); }
+        else if (field == 2) { filter.textQuery = text; query = true; }
+        else if (field == 3) { st.batchLines = text.Split("\n"); }
+        else if (field == 4) { filter.cmpA = text; query = true; }
+        else if (field == 5) { filter.cmpB = text; query = true; }
+        else if (field == 7) { filter.IncludedStates = text; }
+        else if (field == 6) {
+            int number = 0;
+            for (int i = 0; i < text.Length; i = i + 1) {
+                int ch = (int)text[i];
+                if (ch < 48 || ch > 57 || number >= 100000) { return; }
+                number = number * 10 + ch - 48;
+            }
+            filter.topN = number; query = true;
+        } else if (field == 20) {
+            st.editBuf = text; st.editCur = text.Length; st.edPopOpen = false;
+            st.editorFocusPending = true;
+            if (st.retainedTree != null) { st.retainedTree.InputChanged(); }
+            Close();
+            return;
+        } else if (field == 21) {
+            st.edNewChoiceBuf = text;
+        }
+        if (st.retainedTree != null) { st.retainedTree.InputChanged(); }
+        if (this.App != null) { this.App.RequestRedraw(); }
+        if (query && !drafting) { DataTable.InvalidateQuery(st); st.FilterChanged.Raise(st.host); }
+    }
+
+    private void CancelExport() {
+        DataTableExportUi ui = state != null ? state.exportUi : null;
+        if (ui == null) { return; }
+        if (ui.finished) { ui.visible = false; Close(); }
+        else { ui.cancel.Store(1); if (this.App != null) { this.App.RequestRedraw(); } }
+    }
+
+    private void Close() {
+        if (state == null) { return; }
+        if (kind == 1) {
+            state.menuCache = null; state.menuFirstPage = null;
+            state.openMenu = -1;
+            state.openMenuTabKey = "";
+            state.editFocus = 0;
+            ClearCustomHeaderPanels();
+        }
+        else if (kind == 2) { state.colChooserOpen = false; }
+        else if (kind == 3) { state.cfClearOpen = false; }
+        else if (kind == 4) { state.edPopOpen = false; }
+        else if (kind == 5) { state.chartOpen = false; }
+        else if (kind == 6 && state.exportUi != null) { state.exportUi.visible = false; }
+        App app = this.App;
+        if (app != null) {
+            app.overlayHost.Hide(this);
+            app.RequestRedraw();
+        }
+        if (kind == 1 && state.featurePopup == this) { state.featurePopup = null; }
+    }
+
+    public override bool DismissOnOutsideClick() { return kind != 6; }
+    public override bool OnPopupEscape(App app) {
+        if (kind == 6) { CancelExport(); return true; }
+        return false;
+    }
+    public override void OnPopupDismissed() {
+        if (kind == 1) { ClearCustomHeaderPanels(); }
+        if (state == null || state.featurePopup != this) { return; }
+        if (kind == 1 && state.openMenu == column) {
+            state.menuCache = null; state.menuFirstPage = null;
+            state.openMenu = -1; state.openMenuTabKey = ""; state.editFocus = 0;
+        }
+        else if (kind == 2) { state.colChooserOpen = false; }
+        else if (kind == 3) { state.cfClearOpen = false; }
+        else if (kind == 4) {
+            state.edPopOpen = false;
+            if (state.editing && context != null && state.editCol >= 0 && state.editCol < context.columns.Count
+            && context.columns[state.editCol].editorKind == 4) {
+                DataTable.CommitEdit(state, context.columns, context.source);
+            }
+        }
+        else if (kind == 5) { state.chartOpen = false; }
+        else if (kind == 6 && state.exportUi != null && state.exportUi.finished) { state.exportUi.visible = false; }
+        if (kind == 1) { state.featurePopup = null; }
+    }
+}

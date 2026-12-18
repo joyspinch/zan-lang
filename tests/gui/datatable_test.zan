@@ -1,0 +1,2087 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Workplace;
+using Zan.Gui.DataTable;
+
+namespace DataTableTest;
+
+class Program {
+    static DataRow Row(string a, string b, string c) {
+        DataRow r = new DataRow();
+        r.Push(a);
+        r.Push(b);
+        r.Push(c);
+        return r;
+    }
+
+    static DataRow Row5(string a, string b, string c, string d, string e) {
+        DataRow r = new DataRow();
+        r.Push(a);
+        r.Push(b);
+        r.Push(c);
+        r.Push(d);
+        r.Push(e);
+        return r;
+    }
+
+    static DataRow Row2(string a, string b) {
+        DataRow r = new DataRow();
+        r.Push(a);
+        r.Push(b);
+        return r;
+    }
+
+    static void CheckTextFitting() {
+        int fs = 16;
+        List<string> lines = DataTable.WrapTextLines("中😀", 1, fs, 2);
+        if (lines.Count != 2 || lines[0] != "中" || lines[1] != "😀") {
+            throw new Exception("narrow table wrapping preserves UTF-8 characters");
+        }
+        lines = DataTable.WrapTextLines("中😀", 1, fs, 1);
+        if (lines.Count != 1 || lines[0] != "…") {
+            throw new Exception("table wrapping marks the last visible line");
+        }
+        string clipped = DataTable.Truncate("中😀abcdef", fs, Canvas.MeasureText("中…", fs));
+        if (clipped != "中…" || DataTable.Truncate("中😀", fs, 0) != "") {
+            throw new Exception("table truncation fits a complete prefix and suffix");
+        }
+    }
+
+    static void CheckLargeTotals() {
+        List<DataColumn> cols = new List<DataColumn>();
+        cols.Add(DataColumn.Sum(DataColumn.Numeric("orders", 130)));
+        cols.Add(DataColumn.Sum(DataColumn.Real("balance", 160, 2)));
+        DataColumn cost = DataColumn.Sum(DataColumn.Money(new DataColumn("月度成本", 180), "¥"));
+        cost.summaryFmt = "总计 {0}";
+        cols.Add(cost);
+        List<DataRow> rows = new List<DataRow>();
+        rows.Add(Row("1500000000", "-1500000000.25", "1500000000.25"));
+        rows.Add(Row("1500000000", "-1500000000.50", "1500000000.50"));
+        DataSource src = new RowListSource(rows);
+        DataTableState st = new DataTableState();
+        DataTable.EnsureInit(st, cols, src);
+        DataTable.Recompute(st, cols, src);
+        if (st.summaryText[0] != "3000000000" || st.summaryText[1] != "-3000000000.75"
+            || st.summaryText[2] != "总计 ¥3,000,000,000.75"
+            || st.aggValue[0] != 2147483647 || st.aggValue[1] != -2147483647 - 1) {
+            throw new Exception("large totals preserve full precision in the footer");
+        }
+    }
+
+    static void CalendarEditor() {
+        App previous = App.FrameApp();
+        App app = App.CreateOffscreen("Table dates", 720, 520);
+        try {
+            List<DataColumn> cols = new List<DataColumn>();
+            cols.Add(DataColumn.DatePicker(DataColumn.Date("Date", 180)));
+            RowListSource rows = new RowListSource(new List<DataRow>{ Row("2024-01-31", "", "") });
+            DataTableControl table = new DataTableControl(cols, rows);
+            DataTableState st = table.state;
+            app.SetRootControl(table); table.UseApp(app);
+            table.MeasureTree(app); table.Arrange(10, 10, 640, 440);
+            DataTable.BeginEdit(st, cols, rows, 0, 0);
+            table.MeasureTree(app); table.Arrange(10, 10, 640, 440);
+            Control popup = app.overlayHost.ActiveRoot();
+            if (popup == null || popup.ChildCount() != 1 || !(popup.ChildAt(0) is Calendar)) { throw new Exception("date editor mount"); }
+            Calendar cal = (Calendar)popup.ChildAt(0);
+            if (!cal.IsFocused(app)) { throw new Exception("date editor focus"); }
+            app.ProcessOffscreenInput(4, 0, 0, 0, 34, 0, 0);
+            app.ProcessOffscreenInput(5, 0, 0, 0, 34, 0, 0);
+            table.MeasureTree(app); table.Arrange(10, 10, 640, 440);
+            if (cal.CursorDate().ToDateString() != "2024-02-29" || st.editBuf != "2024-01-31") {
+                throw new Exception("date editor retains browsing without changing the draft");
+            }
+            app.ProcessOffscreenInput(4, 0, 0, 0, 13, 0, 0);
+            app.ProcessOffscreenInput(5, 0, 0, 0, 13, 0, 0);
+            if (st.edPopOpen || st.editBuf != "2024-02-29" || rows.CellText(0, 0) != "2024-01-31") {
+                throw new Exception("date editor only updates draft");
+            }
+            DataTable.CancelEdit(st);
+            DataTable.BeginEdit(st, cols, rows, 0, 0);
+            table.MeasureTree(app); table.Arrange(10, 10, 640, 440);
+            app.ProcessOffscreenInput(4, 0, 0, 0, 13, 0, 0);
+            app.ProcessOffscreenInput(5, 0, 0, 0, 13, 0, 0);
+            if (st.edPopOpen || st.editBuf != "2024-01-31") { throw new Exception("reconfirm existing table date"); }
+            DataTable.CancelEdit(st);
+        } finally {
+            app.SetRootControl(null); app.StopLoop(); app.canvas.Destroy(); App.SetFrameApp(previous);
+        }
+    }
+
+    static Control PopupButton(Control popup, string label) {
+        for (int i = 0; popup != null && i < popup.ChildCount(); i++) {
+            Control child = popup.ChildAt(i);
+            if (child is Button && ((Button)child).Label() == label) { return child; }
+            if (child is ScrollColumn) {
+                Control nested = PopupButton(child, label);
+                if (nested != null) { return nested; }
+            }
+        }
+        return null;
+    }
+
+    static void PressFilter(App app, DataTableControl table, string label) {
+        Control popup = app.overlayHost.ActiveRoot();
+        Control button = PopupButton(popup, label);
+        if (button == null) { throw new Exception("missing filter button " + label); }
+        int x = button.bx + button.bw / 2;
+        int y = button.by + button.bh / 2;
+        Control hit = popup.HitTest(x, y);
+        while (hit != null && hit != button) { hit = hit.parent; }
+        if (hit != button) { throw new Exception("button obscured " + label); }
+        app.ProcessOffscreenInput(2, x, y, 0, 0, 0, 0);
+        app.ProcessOffscreenInput(3, x, y, 0, 0, 0, 0);
+        table.Arrange(4, 4, 352, 272);
+    }
+
+    static void CompactFilter() {
+        App previous = App.FrameApp();
+        App app = App.CreateOffscreen("Compact filter", 360, 280);
+        app.dpiScale = 100;
+        try {
+            List<DataColumn> cols = new List<DataColumn>{DataColumn.Date("Date", 180)};
+            RowListSource rows = new RowListSource(new List<DataRow>{
+                Row("2020-03-01", "", ""), Row("2035-12-31", "", "")});
+            DataTableControl table = new DataTableControl(cols, rows);
+            DataTableState st = table.state;
+            app.SetRootControl(table); table.UseApp(app);
+            table.MeasureTree(app); table.Arrange(4, 4, 352, 272);
+            DataTable.OpenFilterMenu(st, cols, rows, 0);
+            st.filterTab = 3;
+            table.Arrange(4, 4, 352, 272);
+            Control popup = app.overlayHost.ActiveRoot();
+            Control apply = PopupButton(popup, DataTable.T("Apply", "应用"));
+            Control more = PopupButton(popup, DataTable.T("More conditions", "更多条件"));
+            if (apply == null || more == null || !(more.parent is ScrollColumn) || apply.parent != popup) {
+                throw new Exception("short date popup needs a scrolling body and a fixed footer");
+            }
+            Control body = more.parent;
+            int y = apply.by;
+            if (body.by + body.bh > y || y + apply.bh > app.canvas.Height() || body.ScrollExtent() <= body.bh) {
+                throw new Exception("date panel bounds");
+            }
+            body.SetScrollTop(body.ScrollExtent() - body.bh);
+            if (more.by + more.bh > y || apply.by != y) { throw new Exception("footer moved with rule body"); }
+            PressFilter(app, table, DataTable.T("More conditions", "更多条件"));
+            if (body.ScrollTop() != 0) { throw new Exception("new filter page starts at top"); }
+            Control back = PopupButton(popup, DataTable.T("Back", "返回"));
+            Control first = PopupButton(popup, ">");
+            if (back == null || first == null || popup.IndexOf(body) >= popup.IndexOf(apply)
+                || body.IndexOf(back) >= body.IndexOf(first)) { throw new Exception("popup follows visual reading order"); }
+            back.Focus(app);
+            app.ProcessOffscreenInput(4, 0, 0, 0, 9, 0, 0);
+            app.ProcessOffscreenInput(5, 0, 0, 0, 9, 0, 0);
+            if (!first.IsFocused(app)) { throw new Exception("Tab moves from Back to the first comparison"); }
+            PressFilter(app, table, DataTable.T("Back", "返回"));
+            PressFilter(app, table, DataTable.DatePresetText(4));
+            PressFilter(app, table, DataTable.T("Select range", "自定义区间"));
+            List<int> days = DataTable.PresetRange(4, DataTable.Today());
+            string start = DataTable.FormatDate(days[0], 0);
+            string end = DataTable.FormatDate(days[1], 0);
+            if (st.filters[0].Active() || PopupButton(popup, start) == null || PopupButton(popup, end) == null) {
+                throw new Exception("custom range starts at preset dates without committing");
+            }
+            PressFilter(app, table, DataTable.T("Apply", "应用"));
+            if (st.openMenu >= 0 || st.filters[0].datePreset != 0 || st.filters[0].cmpMode != 7
+                || st.filters[0].cmpA != start || st.filters[0].cmpB != end) { throw new Exception("date range commit"); }
+        } finally {
+            app.overlayHost.DismissAll(); app.SetRootControl(null); app.StopLoop(); app.canvas.Destroy(); App.SetFrameApp(previous);
+        }
+    }
+
+    static void CheckRealFormatting() {
+        Console.WriteLine(DataTable.FormatReal(DataTable.ParseReal("1234.5678"), 4));
+        Console.WriteLine(DataTable.FormatReal(DataTable.ParseReal("$1,234.50"), 2));
+        Console.WriteLine(DataTable.FormatReal(DataTable.ParseReal("-0.75"), 2));
+        Console.WriteLine(DataTable.FormatReal(2.345, 2));
+        Console.WriteLine(DataTable.FormatReal(7.6, 0));
+        if (DataTable.FormatReal(1.0e16, 3) != "10000000000000000.000"
+            || DataTable.FormatReal(4503599627370497.0, 0) != "4503599627370497"
+            || DataTable.FormatReal(-1000000000.125, 12) != "-1000000000.125000000000"
+            || DataTable.FormatReal(9223372036854775808.0, 0) != "9223372036854775808"
+            || DataTable.FormatSpecNum(-1.0e20, "#,##0.00") != "-100,000,000,000,000,000,000.00"
+            || DataTable.FormatReal(1.2676506002282294e30, 0) != "1267650600228229401496703205376") {
+            throw new Exception("large fixed-point values");
+        }
+    }
+
+    static void Main() {
+        CalendarEditor();
+        CompactFilter();
+        CheckTextFitting();
+        CheckLargeTotals();
+        CheckRealFormatting();
+
+        DataColumn rc = DataColumn.Real("v", 60, 2);
+        Console.WriteLine(DataTable.CompareCellCol(rc, "1.5", "1.9"));
+        Console.WriteLine(DataTable.CompareCellCol(rc, "1.9", "1.5"));
+        Console.WriteLine(DataTable.CompareCellCol(rc, "1.5", "1.50"));
+
+        Console.WriteLine(DataTable.FormatCell(rc, "3.5"));
+        Console.WriteLine(DataTable.FormatCell(rc, "3.567"));
+
+        List<DataColumn> cols = new List<DataColumn>();
+        cols.Add(new DataColumn("name", 80));
+        cols.Add(DataColumn.Sum(DataColumn.Real("val", 80, 2)));
+        cols.Add(DataColumn.Avg(DataColumn.Numeric("qty", 80)));
+
+        List<DataRow> rows = new List<DataRow>();
+        rows.Add(Row("a", "1.9", "3"));
+        rows.Add(Row("b", "1.5", "4"));
+        rows.Add(Row("c", "10.25", "0"));
+
+        DataSource src = new RowListSource(rows);
+        DataTableState st = new DataTableState();
+        DataTable.EnsureInit(st, cols, src);
+
+        DataTable.SortBy(st, 1, 1);
+        st.dirty = true;
+        DataTable.Recompute(st, cols, src);
+        string seq = "";
+        foreach (int oi in st.order) { seq = seq + src.CellText(oi, 0); }
+        Console.WriteLine(seq);
+
+        DataTable.SortBy(st, 1, 2);
+        st.dirty = true;
+        DataTable.Recompute(st, cols, src);
+        seq = "";
+        foreach (int oi in st.order) { seq = seq + src.CellText(oi, 0); }
+        Console.WriteLine(seq);
+
+        DataTable.ComputeSummary(st, cols, src);
+        Console.WriteLine(DataTable.FormatReal(st.aggReal[1], 2));
+        Console.WriteLine(DataTable.FormatReal(st.aggReal[2], 4));
+        Console.WriteLine(st.summaryText[1] == "13.65");
+        Console.WriteLine(st.summaryText[2]);
+
+        // 合计行文案模板：{0} 保持默认渲染，{0:0.##} 等带格式说明的
+        // 占位符按说明格式化聚合值（尾零剪除、固定小数、千位分组、
+        // 补零）；未识别的 spec 与不含占位符的模板回退/原样。
+        cols[1] = DataColumn.SummaryFmt(cols[1], "合计{0:0.##}");
+        st.dirty = true;
+        DataTable.Recompute(st, cols, src);
+        DataTable.ComputeSummary(st, cols, src);
+        Console.WriteLine(st.summaryText[1]);
+        cols[1] = DataColumn.SummaryFmt(cols[1], "");
+        Console.WriteLine(DataTable.ApplySummaryTemplate("合计{0}元", "13.65", 13.65));
+        Console.WriteLine(DataTable.ApplySummaryTemplate("{0:0.00}", "x", 3.5));
+        Console.WriteLine(DataTable.ApplySummaryTemplate("{0:#,##0.0}", "x", 1234567.875));
+        Console.WriteLine(DataTable.ApplySummaryTemplate("{0:0.##}", "x", -2.5));
+        Console.WriteLine(DataTable.ApplySummaryTemplate("{0:00}", "x", 5));
+        Console.WriteLine(DataTable.ApplySummaryTemplate("{0:N2}", "2.33", 2.3333));
+        Console.WriteLine(DataTable.ApplySummaryTemplate("literal", "2.33", 2.3333));
+        Console.WriteLine(DataTable.ApplySummaryTemplate("{0}", "2.33", 2.3333));
+
+        // ---- 条件格式预设：色板顺序稳定（数据条/色阶子面板共用），
+        // 渐变前 4 组 + 纯色后 4 组；色名可查；均值阈值取平均并四舍五入 ----
+        int[] cps = DataTable.CfPresetColors();
+        Console.WriteLine(Convert.ToString(cps[0]) + "," + Convert.ToString(cps.Length));
+        Console.WriteLine(DataTable.SwatchName(0));
+        Console.WriteLine(DataTable.SwatchName(11));
+        List<DataRow> cfRows = new List<DataRow>();
+        cfRows.Add(Row("a", "1", "10"));
+        cfRows.Add(Row("b", "1", "20"));
+        cfRows.Add(Row("c", "1", "30"));
+        DataTableState cfSt = new DataTableState();
+        DataTable.EnsureInit(cfSt, cols, new RowListSource(cfRows));
+        DataTable.Recompute(cfSt, cols, new RowListSource(cfRows));
+        // cols[2] = qty（整数列）：均值 20 -> 阈值 20
+        Console.WriteLine(Convert.ToString(DataTable.MedianThreshold(null, cfSt, cols,
+        new RowListSource(cfRows), 2)));
+
+        // ---- Top/Bottom 规则：cfMode 5/6 + cfRankPct，名次缓存随
+        // Recompute 重建；TopN 命中 rank < N，BottomN 命中
+        // rank >= n - N；清除规则回落 cfMode 0 ----
+        DataSource cfSrc = new RowListSource(cfRows);
+        DataColumn qty = cols[2];
+        DataColumn.TopRules(qty, 2, 0x2E6ADB);
+        cfSt.dirty = true;
+        DataTable.Recompute(cfSt, cols, cfSrc);
+        // 10/20/30：rank(10)=2 rank(20)=1 rank(30)=0 -> 前 2 项 = 30,20
+        // （cfRank 按列分段：cols[2] 段起点 = 2 * n）
+        int rn = cfSt.order.Count;
+        Console.WriteLine("top2=" + Convert.ToString(cfSt.cfRank[2 * rn])
+        + Convert.ToString(cfSt.cfRank[2 * rn + 1]) + Convert.ToString(cfSt.cfRank[2 * rn + 2]));
+        DataColumn.BottomRules(qty, 1, 0xE88C28);
+        cfSt.dirty = true;
+        DataTable.Recompute(cfSt, cols, cfSrc);
+        // 后 1 项：30（rank 0 = 最大）
+        Console.WriteLine("bottom1=" + Convert.ToString(qty.cfMode)
+        + "/" + Convert.ToString(cfSt.cfRank[2 * rn]) + Convert.ToString(cfSt.cfRank[2 * rn + 1])
+        + Convert.ToString(cfSt.cfRank[2 * rn + 2]));
+        DataColumn.TopRules(qty, 0 - 67, 0x2E6ADB);   // 前 67%（3 行 -> 3 行，向上取整）
+        cfSt.dirty = true;
+        DataTable.Recompute(cfSt, cols, cfSrc);
+        Console.WriteLine("top67pct=" + Convert.ToString(qty.cfRankPct ? 1 : 0)
+        + "/" + Convert.ToString(cfSt.cfRank[2 * rn + 2]));
+        qty.cfMode = 0;
+        qty.cfRankPct = false;
+        cfSt.dirty = true;
+        DataTable.Recompute(cfSt, cols, cfSrc);
+        Console.WriteLine("cleared=" + Convert.ToString(qty.cfMode));
+
+        // ---- 右键菜单应用的规则存状态槽（cfRules）：列每帧重建
+        // （新实例）也不丢；EnsureColumnSlots 回写并置脏，min/max
+        // 名次缓存随之重建；清除只清槽位，列上工厂预设不受影响 ----
+        cfSt.cfRules[2].mode = 1;                 // 数据条
+        cfSt.cfRules[2].color = DataTable.CfPresetColors()[9];
+        cols[2] = DataColumn.Numeric("qty", 80);   // 模拟每帧重建的新列实例
+        DataTable.EnsureColumnSlots(cfSt, cols);
+        Console.WriteLine("slotBar=" + Convert.ToString(cols[2].cfMode)
+        + "," + Convert.ToString(cfSt.dirty));
+        DataTable.Recompute(cfSt, cols, cfSrc);
+        Console.WriteLine("slotBarRange=" + Convert.ToString(cfSt.cfMinR[2])
+        + "," + Convert.ToString(cfSt.cfMaxR[2]));
+        cfSt.cfRules[2].mode = 2;                 // 色阶
+        cfSt.cfRules[2].color = DataTable.CfPresetColors()[0];
+        cfSt.cfRules[2].color2 = DataTable.CfPresetColors()[4];
+        cols[2] = DataColumn.Numeric("qty", 80);   // 新帧新实例
+        DataTable.EnsureColumnSlots(cfSt, cols);
+        Console.WriteLine("slotScale=" + Convert.ToString(cols[2].cfMode)
+        + "/" + Convert.ToString(cols[2].cfColor2 == DataTable.CfPresetColors()[4] ? 1 : 0));
+        cfSt.cfRules[2].mode = 0;                 // 清除：槽位空，工厂预设恢复生效
+        cols[2] = DataColumn.DataBar(DataColumn.Numeric("qty", 80), 0x2E6ADB);
+        DataTable.EnsureColumnSlots(cfSt, cols);
+        Console.WriteLine("slotClear=" + Convert.ToString(cols[2].cfMode));
+        DataColumn described = DataColumn.Describe(
+        DataColumn.Numeric("Score", 120), "0-100 分");
+        Console.WriteLine("describe=" + Convert.ToString(described.description.Length > 0 ? 1 : 0)
+        + "," + Convert.ToString(described.description));
+
+        Console.WriteLine(DataTable.ParseDate("2026-07-26", 0));
+        Console.WriteLine(DataTable.ParseDate("2026/7/26", 0));
+        Console.WriteLine(DataTable.ParseDate("20260726", 0));
+        Console.WriteLine(DataTable.ParseDate("26/07/2026", 1));
+        Console.WriteLine(DataTable.ParseDate("07/26/2026", 2));
+        Console.WriteLine(DataTable.ParseDate("2026-07-26 13:45:00", 0));
+        Console.WriteLine(DataTable.ParseDate("01-01-99", 1) == DataTable.ParseDate("1999-01-01", 0));
+        Console.WriteLine(DataTable.ParseDate("01-01-26", 1) == DataTable.ParseDate("2026-01-01", 0));
+        Console.WriteLine(DataTable.ParseDate("n/a", 0) == DataTable.NoDate());
+        Console.WriteLine(DataTable.ParseDate("2026-02-30", 0) == DataTable.NoDate());
+        Console.WriteLine(DataTable.ParseDate("2023-02-29", 0) == DataTable.NoDate());
+        Console.WriteLine(DataTable.ParseDate("99-01-01", 1) == DataTable.NoDate());
+        Console.WriteLine(DataTable.ParseDate("2024-02-29", 0) == DataTable.NoDate());
+
+        int day = DataTable.ParseDate("2026-07-26", 0);
+        Console.WriteLine(DataTable.FormatDate(day, 0));
+        Console.WriteLine(DataTable.FormatDate(day, 1));
+        Console.WriteLine(DataTable.FormatDate(day, 2));
+        Console.WriteLine(DataTable.FormatDate(day, 4));
+        Console.WriteLine(DataTable.FormatDate(day, 5));
+        Console.WriteLine(DataTable.FormatDate(day, 6));
+        Console.WriteLine(DataTable.FormatDate(DataTable.NoDate(), 0) == "");
+
+        Console.WriteLine(DataTable.DateGroupKey(day, 1));
+        Console.WriteLine(DataTable.DateGroupKey(day, 2));
+        Console.WriteLine(DataTable.DateGroupKey(day, 3));
+        Console.WriteLine(DataTable.DateGroupKey(day, 4));
+
+        DataColumn dc = DataColumn.Date("when", 110);
+        Console.WriteLine(DataTable.FormatCell(dc, "2026/7/6"));
+        Console.WriteLine(DataTable.FormatCell(dc, "20260706"));
+        Console.WriteLine(DataTable.FormatCell(dc, "not a date"));
+        Console.WriteLine(DataTable.CompareCellCol(dc, "2025-12-31", "2026-01-05"));
+
+        List<DataColumn> dcols = new List<DataColumn>();
+        dcols.Add(new DataColumn("name", 80));
+        dcols.Add(DataColumn.Date("when", 110));
+        dcols.Add(new DataColumn("pad", 40));
+
+        List<DataRow> drows = new List<DataRow>();
+        drows.Add(Row("x", "2026-01-05", ""));
+        drows.Add(Row("y", "2025-12-31", ""));
+        drows.Add(Row("z", "2026-07-26", ""));
+
+        DataSource dsrc = new RowListSource(drows);
+        DataTableState dst = new DataTableState();
+        DataTable.EnsureInit(dst, dcols, dsrc);
+        DataTable.SortBy(dst, 1, 1);
+        dst.dirty = true;
+        DataTable.Recompute(dst, dcols, dsrc);
+        seq = "";
+        foreach (int oi in dst.order) { seq = seq + dsrc.CellText(oi, 0); }
+        Console.WriteLine(seq);
+
+        DataColumn.DateGroup(dcols[1], 2);
+        DataTable.GroupBy(dst, 1);
+        dst.dirty = true;
+        DataTable.Recompute(dst, dcols, dsrc);
+        Console.WriteLine(dst.groups.Count);
+        foreach (GroupRow g in dst.groups) { Console.WriteLine(g.label); }
+
+        Console.WriteLine(DataTable.ParseBool("1"));
+        Console.WriteLine(DataTable.ParseBool("TRUE"));
+        Console.WriteLine(DataTable.ParseBool(" Yes "));
+        Console.WriteLine(DataTable.ParseBool("on"));
+        Console.WriteLine(DataTable.ParseBool("0"));
+        Console.WriteLine(DataTable.ParseBool("false"));
+        Console.WriteLine(DataTable.ParseBool(""));
+        Console.WriteLine(DataTable.ParseBool("maybe"));
+
+        DataColumn bc = DataColumn.BoolText(DataColumn.Bool("ok", 70), "Yes", "No");
+        Console.WriteLine(DataTable.FormatCell(bc, "1"));
+        Console.WriteLine(DataTable.FormatCell(bc, "TRUE"));
+        Console.WriteLine(DataTable.FormatCell(bc, ""));
+        Console.WriteLine(DataTable.CompareCellCol(bc, "0", "1"));
+        Console.WriteLine(DataTable.CompareCellCol(bc, "yes", "1"));
+
+        List<DataColumn> bcols = new List<DataColumn>();
+        bcols.Add(new DataColumn("name", 80));
+        bcols.Add(DataColumn.Editable(DataColumn.BoolText(DataColumn.Bool("ok", 70), "Yes", "No")));
+        bcols.Add(new DataColumn("pad", 40));
+
+        List<DataRow> brows = new List<DataRow>();
+        brows.Add(Row("p", "yes", ""));
+        brows.Add(Row("q", "0", ""));
+        brows.Add(Row("r", "TRUE", ""));
+
+        DataSource bsrc = new RowListSource(brows);
+        DataTableState bst = new DataTableState();
+        DataTable.EnsureInit(bst, bcols, bsrc);
+        DataTable.SortBy(bst, 1, 1);
+        bst.dirty = true;
+        DataTable.Recompute(bst, bcols, bsrc);
+        seq = "";
+        foreach (int oi in bst.order) { seq = seq + bsrc.CellText(oi, 0); }
+        Console.WriteLine(seq);
+
+        DataTable.ToggleBoolCell(bst, bcols, bsrc, 1, 1);
+        Console.WriteLine(bsrc.CellText(1, 1));
+        Console.WriteLine(bsrc.CellBool(1, 1));
+        DataTable.ToggleBoolCell(bst, bcols, bsrc, 1, 1);
+        Console.WriteLine(bsrc.CellText(1, 1));
+        Console.WriteLine(bst.EditValue());
+        DataTable.ToggleBoolCell(bst, bcols, bsrc, 0, 2);
+        Console.WriteLine(bsrc.CellText(0, 2) == "");
+
+        DataTable.GroupBy(bst, 1);
+        bst.dirty = true;
+        DataTable.Recompute(bst, bcols, bsrc);
+        Console.WriteLine(bst.groups.Count);
+        foreach (GroupRow g in bst.groups) { Console.WriteLine(g.label); }
+
+        ColFilter cf = new ColFilter();
+        cf.cmpMode = 1;                 // greater than
+        cf.cmpA = "9";
+        Console.WriteLine(DataTable.CellPassesCol(cf, rc, "10.25", 0));
+        Console.WriteLine(DataTable.CellPassesCol(cf, rc, "1.5", 0));
+        cf.cmpMode = 7;                 // between, inclusive
+        cf.cmpA = "1.5";
+        cf.cmpB = "2";
+        Console.WriteLine(DataTable.CellPassesCol(cf, rc, "1.5", 0));
+        Console.WriteLine(DataTable.CellPassesCol(cf, rc, "1.9", 0));
+        Console.WriteLine(DataTable.CellPassesCol(cf, rc, "2.01", 0));
+        cf.cmpA = "2";
+        cf.cmpB = "1.5";
+        Console.WriteLine(DataTable.CellPassesCol(cf, rc, "1.9", 0));
+        cf.cmpMode = 8;                 // not between inverts it exactly
+        Console.WriteLine(DataTable.CellPassesCol(cf, rc, "1.9", 0));
+        cf.cmpMode = 9;                 // is empty ignores the operands
+        Console.WriteLine(DataTable.CellPassesCol(cf, rc, "   ", 0));
+        Console.WriteLine(DataTable.CellPassesCol(cf, rc, "0", 0));
+        cf.cmpMode = 10;
+        Console.WriteLine(DataTable.CellPassesCol(cf, rc, "0", 0));
+
+        int today = DateTime.DaysFromCivil(2026, 7, 26);
+        ColFilter df = new ColFilter();
+        df.datePreset = 1;              // today
+        Console.WriteLine(DataTable.CellPassesCol(df, dcols[1], "2026-07-26", today));
+        Console.WriteLine(DataTable.CellPassesCol(df, dcols[1], "2026-07-25", today));
+        Console.WriteLine(DataTable.CellPassesCol(df, dcols[1], "n/a", today));
+        df.datePreset = 3;              // this week (Sunday-based)
+        Console.WriteLine(DataTable.CellPassesCol(df, dcols[1], "2026-08-01", today));
+        Console.WriteLine(DataTable.CellPassesCol(df, dcols[1], "2026-08-02", today));
+        Console.WriteLine(DataTable.CellPassesCol(df, dcols[1], "2026-07-25", today));
+        df.datePreset = 5;              // this month spans exactly July
+        Console.WriteLine(DataTable.CellPassesCol(df, dcols[1], "2026-07-01", today));
+        Console.WriteLine(DataTable.CellPassesCol(df, dcols[1], "2026-07-31", today));
+        Console.WriteLine(DataTable.CellPassesCol(df, dcols[1], "2026-08-01", today));
+        df.datePreset = 7;              // Q3 = Jul..Sep
+        Console.WriteLine(DataTable.CellPassesCol(df, dcols[1], "2026-09-30", today));
+        Console.WriteLine(DataTable.CellPassesCol(df, dcols[1], "2026-06-30", today));
+        df.datePreset = 9;              // YTD stops at today, unlike "this year"
+        Console.WriteLine(DataTable.CellPassesCol(df, dcols[1], "2026-01-01", today));
+        Console.WriteLine(DataTable.CellPassesCol(df, dcols[1], "2026-12-31", today));
+        df.datePreset = 8;
+        Console.WriteLine(DataTable.CellPassesCol(df, dcols[1], "2026-12-31", today));
+        df.datePreset = 10;             // past excludes today itself
+        Console.WriteLine(DataTable.CellPassesCol(df, dcols[1], "2026-07-26", today));
+        Console.WriteLine(DataTable.CellPassesCol(df, dcols[1], "2026-07-25", today));
+        df.datePreset = 11;             // and so does future
+        Console.WriteLine(DataTable.CellPassesCol(df, dcols[1], "2026-07-26", today));
+        Console.WriteLine(DataTable.CellPassesCol(df, dcols[1], "2026-07-27", today));
+
+        CheckTopAndPaste(cols);
+        Program.EditorTests();
+        Program.StylerTests();
+        Program.FieldTests();
+        Program.RowEditTests();
+        Program.FreezeTests();
+    }
+
+    static int rejects;
+    static DataTableState vst;
+
+    static void RejectOdd() {
+        if (vst.EditValue() == "reserved") {
+            rejects = rejects + 1;
+            vst.Reject("Name is reserved");
+        }
+    }
+
+    static void EditorTests() {
+        Console.WriteLine("-- editors --");
+
+        DataColumn tc = DataColumn.Required(DataColumn.Editable(DataColumn.Text("Name", 80)));
+        DataColumn.MaxLength(tc, 5);
+        Console.WriteLine(DataTable.ValidateCell(tc, "abc") == "");
+        Console.WriteLine(DataTable.ValidateCell(tc, "") == "Value required");
+        Console.WriteLine(DataTable.ValidateCell(tc, "   ") == "Value required");  // blanks are empty
+        Console.WriteLine(DataTable.ValidateCell(tc, "abcdefg"));
+
+        DataColumn nc = DataColumn.Range(DataColumn.Editable(DataColumn.Numeric("Qty", 60)), 1.0, 10.0);
+        Console.WriteLine(DataTable.ValidateCell(nc, "5") == "");
+        Console.WriteLine(DataTable.ValidateCell(nc, "abc"));
+        Console.WriteLine(DataTable.ValidateCell(nc, "0"));
+        Console.WriteLine(DataTable.ValidateCell(nc, "11"));
+        Console.WriteLine(DataTable.ValidateCell(nc, "1") == "");    // bounds are inclusive
+        Console.WriteLine(DataTable.ValidateCell(nc, "10") == "");
+        Console.WriteLine(DataTable.ValidateCell(nc, "") == "");
+
+        DataColumn dc = DataColumn.DatePicker(DataColumn.Date("When", 100));
+        Console.WriteLine(DataTable.ValidateCell(dc, "2026-07-26") == "");
+        Console.WriteLine(DataTable.ValidateCell(dc, "2026-13-01"));   // month out of range
+        Console.WriteLine(DataTable.ValidateCell(dc, "not a date"));
+
+        List<string> opts = new List<string>();
+        opts.Add("Shipping"); opts.Add("Sales"); opts.Add("Support"); opts.Add("Legal");
+        DataColumn sc = DataColumn.Dropdown(DataColumn.Text("Team", 90), opts, true);
+        Console.WriteLine(DataTable.ValidateCell(sc, "Sales") == "");
+        Console.WriteLine(DataTable.ValidateCell(sc, "sales") == "");     // case-insensitive
+        Console.WriteLine(DataTable.ValidateCell(sc, "Nope"));
+        DataColumn lc = DataColumn.Dropdown(DataColumn.Text("Team", 90), opts, false);
+        Console.WriteLine(DataTable.ValidateCell(lc, "Nope") == "");
+
+        Console.WriteLine(DataTable.FilterChoices(sc, "").Count);        // 4: empty shows all
+        Console.WriteLine(DataTable.FilterChoices(sc, "s").Count);       // 3: all but Legal
+        Console.WriteLine(DataTable.FilterChoices(sc, "SUP").Count);     // 1
+        Console.WriteLine(DataTable.FilterChoices(sc, "zz").Count);      // 0
+        Console.WriteLine(DataTable.IndexOfChoice(sc, "Support"));       // 2
+        Console.WriteLine(DataTable.IndexOfChoice(sc, "  legal  "));     // 3: trimmed + folded
+        Console.WriteLine(DataTable.IndexOfChoice(sc, "Nope"));          // -1
+
+        DataColumn pc = DataColumn.Range(DataColumn.Spinner(DataColumn.Numeric("N", 60), 0.5), 0.0, 2.0);
+        DataColumn.Decimals(pc, 1);
+        Console.WriteLine(DataTable.StepValue(pc, "1.0", 1));      // 1.5
+        Console.WriteLine(DataTable.StepValue(pc, "1.0", -1));     // 0.5
+        Console.WriteLine(DataTable.StepValue(pc, "2.0", 1));      // clamps at the max
+        Console.WriteLine(DataTable.StepValue(pc, "0.0", -1));     // clamps at the min
+        Console.WriteLine(DataTable.StepValue(pc, "junk", 1));     // unparseable starts at the min
+        Console.WriteLine(DataTable.StepValue(pc, "", 1));
+
+        int ym = DataTable.YearMonth(2026, 7);
+        Console.WriteLine(DataTable.YmYear(ym));
+        Console.WriteLine(DataTable.YmMonth(ym));
+        Console.WriteLine(DataTable.MonthFirstDow(ym));            // 3 = Wednesday
+        List<int> cells = DataTable.MonthCells(ym);
+        Console.WriteLine(cells.Count);                            // always 42
+        Console.WriteLine(cells[0]);                               // 0: leading blank
+        Console.WriteLine(cells[3]);                               // 1: the 1st sits in slot 3
+        Console.WriteLine(cells[33]);                              // 31: the last day
+        Console.WriteLine(cells[34]);                              // 0: trailing blank
+        Console.WriteLine(DataTable.YmMonth(DataTable.YearMonth(2026, 12) + 1));   // 1
+        Console.WriteLine(DataTable.YmYear(DataTable.YearMonth(2026, 12) + 1));    // 2027
+        Console.WriteLine(DataTable.YmMonth(DataTable.YearMonth(2026, 1) - 1));    // 12
+        Console.WriteLine(DataTable.YmYear(DataTable.YearMonth(2026, 1) - 1));     // 2025
+
+        // pattern, so it survives a re-parse
+        DataColumn ddc = DataColumn.DateFormat(DataColumn.AsDate(DataColumn.Text("D", 90), 1), 3);
+        Console.WriteLine(DataTable.DateStoreFormat(ddc));          // 1, matching dateOrder
+        int day = DateTime.DaysFromCivil(2026, 7, 26);
+        string stored = DataTable.FormatDate(day, DataTable.DateStoreFormat(ddc));
+        Console.WriteLine(stored);
+        Console.WriteLine(DataTable.ParseDate(stored, ddc.dateOrder) == day);
+
+        List<DataColumn> ecols = new List<DataColumn>();
+        ecols.Add(DataColumn.MaxLength(DataColumn.Required(DataColumn.Editable(DataColumn.Text("Name", 90))), 8));
+        ecols.Add(DataColumn.Dropdown(DataColumn.Text("Team", 90), opts, true));
+        ecols.Add(DataColumn.Range(DataColumn.Spinner(DataColumn.Numeric("Qty", 60), 1.0), 0.0, 5.0));
+        List<DataRow> erows = new List<DataRow>();
+        erows.Add(Program.Row("Ann", "Sales", "2"));
+        erows.Add(Program.Row("Bob", "Legal", "3"));
+        DataSource esrc = new RowListSource(erows);
+        vst = new DataTableState();
+        DataTable.EnsureInit(vst, ecols, esrc);
+        DataTable.Recompute(vst, ecols, esrc);
+        rejects = 0;
+        vst.CellValidating.Add(Program.RejectOdd);
+
+        DataTable.BeginEdit(vst, ecols, esrc, 0, 0);
+        Console.WriteLine(vst.editing);
+        Console.WriteLine(vst.editBuf);
+        vst.editBuf = "Anna";
+        DataTable.CommitEdit(vst, ecols, esrc);
+        Console.WriteLine(vst.editing);
+        Console.WriteLine(esrc.CellText(0, 0));
+
+        DataTable.BeginEdit(vst, ecols, esrc, 0, 0);
+        vst.editBuf = "";
+        DataTable.CommitEdit(vst, ecols, esrc);
+        Console.WriteLine(vst.editing);
+        Console.WriteLine(vst.EditError());
+        Console.WriteLine(esrc.CellText(0, 0));
+        // correcting it commits
+        vst.editBuf = "Bea";
+        DataTable.CommitEdit(vst, ecols, esrc);
+        Console.WriteLine(vst.editing);
+        Console.WriteLine(esrc.CellText(0, 0));
+
+        DataTable.BeginEdit(vst, ecols, esrc, 1, 0);
+        vst.editBuf = "reserved";
+        DataTable.CommitEdit(vst, ecols, esrc);
+        Console.WriteLine(vst.editing);
+        Console.WriteLine(vst.EditError());
+        Console.WriteLine(rejects);
+        Console.WriteLine(esrc.CellText(1, 0));
+        DataTable.CancelEdit(vst);
+        Console.WriteLine(vst.editing);
+        Console.WriteLine(vst.EditError() == "");   // cancelling clears the message
+
+        DataTable.BeginEdit(vst, ecols, esrc, 0, 1);
+        Console.WriteLine(vst.edPopOpen);
+        Console.WriteLine(vst.edPopItems.Count);
+        Console.WriteLine(vst.edPopSel);              // 1 = Sales
+        vst.editBuf = "su";
+        DataTable.RefreshChoices(vst, ecols[1]);
+        Console.WriteLine(vst.edPopItems.Count);
+        Console.WriteLine(vst.edPopSel);              // 2 = Support
+        DataTable.CommitEdit(vst, ecols, esrc);
+        Console.WriteLine(esrc.CellText(0, 1));
+        Console.WriteLine(vst.editing);
+        // refuses to store it
+        DataTable.BeginEdit(vst, ecols, esrc, 0, 1);
+        vst.editBuf = "zzz";
+        DataTable.RefreshChoices(vst, ecols[1]);
+        Console.WriteLine(vst.edPopItems.Count);
+        Console.WriteLine(vst.edPopSel);
+        DataTable.CommitEdit(vst, ecols, esrc);
+        Console.WriteLine(vst.editing);
+        Console.WriteLine(vst.EditError());
+        Console.WriteLine(esrc.CellText(0, 1));       // still Support
+        DataTable.CancelEdit(vst);
+
+        DataTable.BeginEdit(vst, ecols, esrc, 0, 1);
+        vst.edPopSel = 0;
+        DataTable.MoveChoice(vst, 1);
+        Console.WriteLine(vst.edPopSel);              // 1
+        DataTable.MoveChoice(vst, -5);
+        Console.WriteLine(vst.edPopSel);              // 0, clamped
+        DataTable.MoveChoice(vst, 99);
+        Console.WriteLine(vst.edPopSel);              // 3, clamped
+        DataTable.CancelEdit(vst);
+
+        DataTable.BeginEdit(vst, ecols, esrc, 0, 2);
+        vst.editBuf = "9";
+        DataTable.CommitEdit(vst, ecols, esrc);
+        Console.WriteLine(vst.editing);
+        Console.WriteLine(vst.EditError());
+        Console.WriteLine(esrc.CellText(0, 2));       // unchanged
+        DataTable.CancelEdit(vst);
+
+        vst.hitOrder = 0;
+        vst.hitCol = 0;
+        DataTable.ClearRange(vst);
+        Console.WriteLine(DataTable.PasteText(vst, ecols, esrc, "waytoolongname\tLegal\n"));
+        Console.WriteLine(esrc.CellText(0, 0));       // still Bea: over MaxLength
+        Console.WriteLine(esrc.CellText(0, 1));       // Legal: accepted
+
+        vst.rangeR0 = 0; vst.rangeC0 = 0;
+        vst.rangeR1 = 0; vst.rangeC1 = 1;
+        Console.WriteLine(DataTable.ClearRangeCells(vst, ecols, esrc));
+        Console.WriteLine(esrc.CellText(0, 0));       // Bea survives
+        Console.WriteLine(esrc.CellText(0, 1) == ""); // the optional one cleared
+    }
+
+    static void StylerTests() {
+        Console.WriteLine("-- styler --");
+
+        int red = DataTable.Rgb(255, 0, 0);
+        int white = DataTable.Rgb(255, 255, 255);
+        int grey = DataTable.Rgb(240, 240, 240);
+        int blue = DataTable.Rgb(0, 0, 255);
+        int hoverC = DataTable.Rgb(0, 255, 0);
+
+        List<DataColumn> scols = new List<DataColumn>();
+        scols.Add(DataColumn.Text("Name", 80));
+        scols.Add(DataColumn.Text("State", 80));
+        List<DataRow> srows = new List<DataRow>();
+        DataRow s0 = new DataRow(); s0.Push("Ann"); s0.Push("Overdue"); srows.Add(s0);
+        DataRow s1 = new DataRow(); s1.Push("Bob"); s1.Push("Paid"); srows.Add(s1);
+        RowListSource ssrc = new RowListSource(srows);
+        DataTableState sst = new DataTableState();
+        DataTable.EnsureInit(sst, scols, ssrc);
+
+        Console.WriteLine(DataTable.RowBackground(sst, ssrc, 0, white, blue, hoverC, false, false) == white);
+        Console.WriteLine(DataTable.RowBackground(sst, ssrc, 0, grey, blue, hoverC, false, false) == grey);
+        Console.WriteLine(DataTable.RowBackground(sst, ssrc, 0, white, blue, hoverC, true, false) == blue);
+        Console.WriteLine(DataTable.RowBackground(sst, ssrc, 0, white, blue, hoverC, true, true) == blue);
+        Console.WriteLine(DataTable.CellBackground(sst, ssrc, 0, 0) == 0);
+        Console.WriteLine(DataTable.CellForeground(sst, ssrc, 0, 0) == 0);
+
+        // ---- with a styler ----
+        sst.styler = new TestStyler();
+
+        Console.WriteLine(DataTable.RowBackground(sst, ssrc, 0, white, blue, hoverC, false, false) == red);
+        Console.WriteLine(DataTable.RowBackground(sst, ssrc, 1, grey, blue, hoverC, false, false) == grey);
+
+        int selBlend = DataTable.RowBackground(sst, ssrc, 0, white, blue, hoverC, true, false);
+        Console.WriteLine(selBlend == DataTable.LerpColor(red, blue, 1, 2));
+        Console.WriteLine(selBlend != red);
+        Console.WriteLine(selBlend != blue);
+        Console.WriteLine(DataTable.RowBackground(sst, ssrc, 0, white, blue, hoverC, true, true)
+        == DataTable.LerpColor(red, blue, 1, 2));
+
+        Console.WriteLine(DataTable.LerpColor(DataTable.Rgb(255, 240, 240), DataTable.Rgb(16, 18, 24), 1, 2) == DataTable.Rgb(136, 129, 132));
+        Console.WriteLine(DataTable.LerpColor(red, blue, 1, 2) == DataTable.Rgb(128, 0, 127));
+
+        Console.WriteLine(DataTable.CellBackground(sst, ssrc, 0, 1) == blue);
+        Console.WriteLine(DataTable.CellBackground(sst, ssrc, 0, 0) == 0);
+        Console.WriteLine(DataTable.CellBackground(sst, ssrc, 1, 1) == 0);
+
+        Console.WriteLine(DataTable.CellForeground(sst, ssrc, 0, 0) == white);  // row colour
+        Console.WriteLine(DataTable.CellForeground(sst, ssrc, 0, 1) == red);    // cell wins
+        Console.WriteLine(DataTable.CellForeground(sst, ssrc, 1, 0) == 0);      // neither set
+
+        sst.styler = null;
+        Console.WriteLine(DataTable.RowBackground(sst, ssrc, 0, white, blue, hoverC, false, false) == white);
+        Console.WriteLine(DataTable.CellForeground(sst, ssrc, 0, 1) == 0);
+    }
+
+    static void FieldTests() {
+        Console.WriteLine("-- fields --");
+
+        List<DataColumn> fc = new List<DataColumn>();
+        fc.Add(DataColumn.Field(DataColumn.Text("Name", 100), "name"));
+        fc.Add(DataColumn.Field(DataColumn.Numeric("Score", 60), "score"));
+        fc.Add(DataColumn.Text("City", 80));            // deliberately unnamed
+        List<DataRow> frows = new List<DataRow>();
+        frows.Add(Program.Row("Ann", "91", "Seattle"));
+        frows.Add(Program.Row("Bob", "72", "Denver"));
+        RowListSource fsrc = new RowListSource(frows);
+
+        // ---- lookup ----
+        Console.WriteLine(DataTable.Col(fc, "name") == 0);
+        Console.WriteLine(DataTable.Col(fc, "score") == 1);
+        Console.WriteLine(DataTable.Col(fc, "nope") == -1);
+        Console.WriteLine(DataTable.Col(fc, "") == -1);
+        Console.WriteLine(DataTable.HasCol(fc, "score"));
+        Console.WriteLine(DataTable.HasCol(fc, "city") == false);
+
+        Console.WriteLine(DataTable.Cell(fsrc, fc, 0, "name"));
+        Console.WriteLine(DataTable.Cell(fsrc, fc, 1, "score"));
+        Console.WriteLine(DataTable.Cell(fsrc, fc, 0, "nope") == "");   // unknown reads blank
+        Console.WriteLine(DataTable.CellValue(fsrc, fc, 0, "score") == 91.0);
+        Console.WriteLine(DataTable.CellValue(fsrc, fc, 0, "nope") == 0.0);
+        DataTable.SetCellField(fsrc, fc, 0, "score", "95");
+        Console.WriteLine(fsrc.CellText(0, 1));
+        DataTable.SetCellField(fsrc, fc, 0, "nope", "wrecked");
+        Console.WriteLine(fsrc.CellText(0, 0));
+        Console.WriteLine(fsrc.CellText(0, 1));
+        Console.WriteLine(fsrc.CellText(0, 2));
+
+        List<DataColumn> fc2 = new List<DataColumn>();
+        fc2.Add(DataColumn.Field(DataColumn.Text("Team", 80), "team"));
+        fc2.Add(DataColumn.Field(DataColumn.Text("Name", 100), "name"));
+        fc2.Add(DataColumn.Field(DataColumn.Numeric("Score", 60), "score"));
+        Console.WriteLine(DataTable.Col(fc2, "name") == 1);
+        Console.WriteLine(DataTable.Col(fc2, "score") == 2);
+        DataColumn.Field(fc2[1], "name");
+        fc2[1].title = "Full name";
+        Console.WriteLine(DataTable.Col(fc2, "name") == 1);
+
+        DataTableState fst = new DataTableState();
+        DataTable.EnsureInit(fst, fc, fsrc);
+
+        DataTable.SortByField(fst, fc, "score", 2);
+        Console.WriteLine(fst.SortColIndex() == 1);
+        Console.WriteLine(fst.SortDirection() == 2);
+        DataTable.AddSortField(fst, fc, "name", 1);
+        Console.WriteLine(fst.sortKeys.Count == 2);
+        Console.WriteLine(fst.sortKeys[1].col == 0);
+        DataTable.AddSortField(fst, fc, "nope", 1);
+        Console.WriteLine(fst.sortKeys.Count == 2);
+        DataTable.SortByField(fst, fc, "nope", 1);
+        Console.WriteLine(fst.sortKeys.Count == 2);
+
+        DataTable.SetAggregateField(fst, fc, "score", 1);
+        Console.WriteLine(fst.aggMode[1] == 1);
+        DataTable.SetAggregateField(fst, fc, "nope", 1);
+        Console.WriteLine(fst.aggMode[0] == 0);
+
+        DataTable.PinField(fst, fc, "name", true);
+        Console.WriteLine(DataTable.IsPinned(fst, 0));
+        DataTable.PinField(fst, fc, "name", false);
+        Console.WriteLine(DataTable.IsPinned(fst, 0) == false);
+        DataTable.PinField(fst, fc, "nope", true);
+        Console.WriteLine(DataTable.IsPinned(fst, 0) == false);
+
+        DataTable.HideField(fst, fc, "score", true);
+        Console.WriteLine(fst.colHidden[1] == true);
+        Console.WriteLine(DataTable.HiddenCount(fst) == 1);
+        DataTable.HideField(fst, fc, "score", false);
+        Console.WriteLine(DataTable.HiddenCount(fst) == 0);
+
+        DataTable.GroupByField(fst, fc, "name");
+        Console.WriteLine(fst.groupCols.Count == 1);
+        Console.WriteLine(fst.groupCols[0] == 0);
+
+        fst.hitCol = 1;
+        Console.WriteLine(DataTable.HitField(fst, fc));
+        fst.hitCol = 2;                       // the unnamed column
+        Console.WriteLine(DataTable.HitField(fst, fc) == "");
+        fst.hitCol = -1;
+        Console.WriteLine(DataTable.HitField(fst, fc) == "");
+        fst.editCol = 0;
+        Console.WriteLine(DataTable.EditField(fst, fc));
+        fst.editCol = 99;                     // out of range, not a crash
+        Console.WriteLine(DataTable.EditField(fst, fc) == "");
+    }
+
+    static void RowEditTests() {
+        Console.WriteLine("-- rows --");
+
+        List<DataColumn> rcols = new List<DataColumn>();
+        rcols.Add(DataColumn.Field(DataColumn.Editable(DataColumn.Text("Name", 100)), "name"));
+        rcols.Add(DataColumn.Field(DataColumn.Editable(DataColumn.Text("City", 100)), "city"));
+        List<DataRow> rrows = new List<DataRow>();
+        rrows.Add(Program.Row2("Ann", "Seattle"));
+        rrows.Add(Program.Row2("Bob", "Denver"));
+        rrows.Add(Program.Row2("Cid", "Austin"));
+        RowListSource rsrc = new RowListSource(rrows);
+        DataTableState rst = new DataTableState();
+        DataTable.EnsureInit(rst, rcols, rsrc);
+
+        Console.WriteLine(rsrc.CanInsert());
+        Console.WriteLine(rsrc.RowCount() == 3);
+
+        // ---- append ----
+        int added = DataTable.AppendRow(rst, rcols, rsrc);
+        Console.WriteLine(added == 3);
+        Console.WriteLine(rsrc.RowCount() == 4);
+        Console.WriteLine(rsrc.CellText(3, 0) == "");
+        Console.WriteLine(rst.HitRow() == 3);
+
+        int mid = DataTable.InsertRow(rst, rcols, rsrc, 1);
+        Console.WriteLine(mid == 1);
+        Console.WriteLine(rsrc.CellText(0, 0));       // Ann, unmoved
+        Console.WriteLine(rsrc.CellText(1, 0) == ""); // the new blank
+        Console.WriteLine(rsrc.CellText(2, 0));       // Bob, pushed down
+
+        rst.selected[3] = true;
+        DataTable.InsertRow(rst, rcols, rsrc, 0);
+        Console.WriteLine(rsrc.CellText(4, 0));            // Cid moved to 4
+        Console.WriteLine(rst.selected[4] == true);        // and so did its flag
+        Console.WriteLine(rst.selected[3] == false);
+        DataTable.DeleteRow(rst, rcols, rsrc, 0);
+        Console.WriteLine(rsrc.CellText(3, 0));
+        Console.WriteLine(rst.selected[3] == true);
+        rst.selected[3] = false;
+
+        DataTable.BeginEdit(rst, rcols, rsrc, 2, 0);
+        Console.WriteLine(rst.editing);
+        DataTable.DeleteRow(rst, rcols, rsrc, 2);
+        Console.WriteLine(rst.editing == false);          // not left dangling
+        DataTable.BeginEdit(rst, rcols, rsrc, 2, 0);
+        Console.WriteLine(rst.EditRow() == 2);
+        DataTable.DeleteRow(rst, rcols, rsrc, 0);
+        Console.WriteLine(rst.editing);
+        Console.WriteLine(rst.EditRow() == 1);
+        DataTable.CancelEdit(rst);
+
+        List<DataRow> urows = new List<DataRow>();
+        urows.Add(Program.Row2("Ann", "Seattle"));
+        urows.Add(Program.Row2("Bob", "Denver"));
+        RowListSource usrc = new RowListSource(urows);
+        DataTableState ust = new DataTableState();
+        DataTable.EnsureInit(ust, rcols, usrc);
+        Console.WriteLine(DataTable.UndoDepth(ust) == 0);
+        Console.WriteLine(DataTable.Undo(ust, rcols, usrc) == false);  // nothing to undo
+
+        DataTable.BeginEdit(ust, rcols, usrc, 0, 1);
+        ust.editBuf = "Portland";
+        DataTable.CommitEdit(ust, rcols, usrc);
+        Console.WriteLine(usrc.CellText(0, 1));
+        Console.WriteLine(DataTable.UndoDepth(ust) == 1);
+        Console.WriteLine(DataTable.Undo(ust, rcols, usrc));
+        Console.WriteLine(usrc.CellText(0, 1));        // back to Seattle
+        Console.WriteLine(DataTable.UndoDepth(ust) == 0);
+
+        DataTable.AppendRow(ust, rcols, usrc);
+        Console.WriteLine(usrc.RowCount() == 3);
+        DataTable.Undo(ust, rcols, usrc);
+        Console.WriteLine(usrc.RowCount() == 2);
+        Console.WriteLine(DataTable.UndoDepth(ust) == 0);
+
+        DataTable.DeleteRow(ust, rcols, usrc, 0);
+        Console.WriteLine(usrc.RowCount() == 1);
+        Console.WriteLine(usrc.CellText(0, 0));        // Bob is now first
+        DataTable.Undo(ust, rcols, usrc);
+        Console.WriteLine(usrc.RowCount() == 2);
+        Console.WriteLine(usrc.CellText(0, 0));        // Ann is back
+        Console.WriteLine(usrc.CellText(0, 1));        // with her city
+        Console.WriteLine(usrc.CellText(1, 0));        // and Bob after her
+
+        DataTable.Recompute(ust, rcols, usrc);
+        ust.hitOrder = 0;
+        ust.hitCol = 0;
+        DataTable.ClearRange(ust);
+        int pasted = DataTable.PasteText(ust, rcols, usrc, "Xan\tOslo\nYin\tLima\n");
+        Console.WriteLine(pasted == 4);
+        Console.WriteLine(usrc.CellText(0, 0));
+        Console.WriteLine(usrc.CellText(1, 1));
+        Console.WriteLine(DataTable.UndoDepth(ust) == 1);   // grouped
+        Console.WriteLine(DataTable.Undo(ust, rcols, usrc));
+        Console.WriteLine(usrc.CellText(0, 0));            // all four restored
+        Console.WriteLine(usrc.CellText(0, 1));
+        Console.WriteLine(usrc.CellText(1, 0));
+        Console.WriteLine(usrc.CellText(1, 1));
+        Console.WriteLine(DataTable.UndoDepth(ust) == 0);
+
+        ust.selected[0] = true;
+        ust.selected[1] = true;
+        Console.WriteLine(DataTable.DeleteSelectedRows(ust, rcols, usrc) == 2);
+        Console.WriteLine(usrc.RowCount() == 0);
+        Console.WriteLine(DataTable.UndoDepth(ust) == 1);
+        DataTable.Undo(ust, rcols, usrc);
+        Console.WriteLine(usrc.RowCount() == 2);
+        Console.WriteLine(usrc.CellText(0, 0));
+        Console.WriteLine(usrc.CellText(1, 0));
+
+        DataTable.ClearUndo(ust);
+        ust.undoLimit = 3;
+        for (int k = 0; k < 10; k = k + 1) {
+            DataTable.BeginEdit(ust, rcols, usrc, 0, 0);
+            ust.editBuf = "v" + Convert.ToString(k);
+            DataTable.CommitEdit(ust, rcols, usrc);
+        }
+        Console.WriteLine(DataTable.UndoDepth(ust) == 3);
+        DataTable.Undo(ust, rcols, usrc);
+        Console.WriteLine(usrc.CellText(0, 0));
+        DataTable.Undo(ust, rcols, usrc);
+        Console.WriteLine(usrc.CellText(0, 0));
+
+        DataTable.ClearUndo(ust);
+        usrc.SetCell(0, 0, "Ann");
+        usrc.SetCell(1, 0, "Bob");
+        DataTable.SortBy(ust, 0, 2);
+        DataTable.Recompute(ust, rcols, usrc);
+        Console.WriteLine(usrc.CellText(0, 0));                   // Ann, still row 0
+        Console.WriteLine(DataTable.SlotOfRow(ust, 0) == 1);      // shown second
+        Console.WriteLine(DataTable.SlotOfRow(ust, 1) == 0);
+        Console.WriteLine(DataTable.SlotOfRow(ust, 99) == -1);    // no such row
+
+        DataTable.FocusRow(ust, rcols, usrc, 0);
+        Console.WriteLine(ust.hitOrder == 1);
+        Console.WriteLine(ust.HitRow() == 0);
+        Console.WriteLine(ust.editing);
+        Console.WriteLine(ust.EditRow() == 0);
+        Console.WriteLine(ust.editCol == 0);
+        DataTable.CancelEdit(ust);
+        DataTable.FocusRow(ust, rcols, usrc, 99);
+        Console.WriteLine(ust.editing == false);
+        ust.colHidden[0] = true;
+        DataTable.FocusRow(ust, rcols, usrc, 0);
+        Console.WriteLine(ust.editCol == 1);
+        DataTable.CancelEdit(ust);
+        ust.colHidden[0] = false;
+        DataTable.SortBy(ust, -1, 1);
+
+        RoSource ro = new RoSource();
+        DataTableState rost = new DataTableState();
+        DataTable.EnsureInit(rost, rcols, ro);
+        Console.WriteLine(ro.CanInsert() == false);
+        Console.WriteLine(DataTable.AppendRow(rost, rcols, ro) == -1);
+        Console.WriteLine(DataTable.DeleteRow(rost, rcols, ro, 0) == false);
+        Console.WriteLine(DataTable.UndoDepth(rost) == 0);  // nothing journalled
+    }
+
+    static void FreezeTests() {
+        Console.WriteLine("-- freeze --");
+
+        List<DataColumn> zc = new List<DataColumn>();
+        zc.Add(DataColumn.Field(DataColumn.Pin(DataColumn.Text("Name", 100)), "name"));
+        zc.Add(DataColumn.Field(DataColumn.Text("A", 100), "a"));
+        zc.Add(DataColumn.Field(DataColumn.Text("B", 100), "b"));
+        zc.Add(DataColumn.Field(DataColumn.Text("C", 100), "c"));
+        zc.Add(DataColumn.Field(DataColumn.PinRight(DataColumn.Text("Total", 100)), "total"));
+        List<DataRow> zrows = new List<DataRow>();
+        zrows.Add(Program.Row5("Ann", "1", "2", "3", "6"));
+        zrows.Add(Program.Row5("Bob", "4", "5", "6", "15"));
+        RowListSource zsrc = new RowListSource(zrows);
+        DataTableState zst = new DataTableState();
+        DataTable.EnsureInit(zst, zc, zsrc);
+        DataTable.Recompute(zst, zc, zsrc);
+        zst.dispW.Clear();
+        for (int w = 0; w < zc.Count; w = w + 1) { zst.dispW.Add(100); }
+
+        Console.WriteLine(DataTable.FreezeOf(zst, 0) == 1);
+        Console.WriteLine(DataTable.FreezeOf(zst, 1) == 0);
+        Console.WriteLine(DataTable.FreezeOf(zst, 4) == 2);
+        Console.WriteLine(DataTable.IsPinned(zst, 0));
+        Console.WriteLine(DataTable.IsPinnedRight(zst, 4));
+        Console.WriteLine(DataTable.IsPinned(zst, 4) == false);   // not both
+
+        List<int> vo = DataTable.VisibleOrder(zst, zc);
+        Console.WriteLine(vo.Count == 5);
+        Console.WriteLine(vo[0] == 0);                            // pinned left
+        Console.WriteLine(vo[4] == 4);                            // pinned right
+        Console.WriteLine(DataTable.LeftFrozenCount(zst, vo) == 1);
+        Console.WriteLine(DataTable.RightFrozenCount(zst, vo) == 1);
+        Console.WriteLine(DataTable.PinnedWidth(zst) == 100);
+        Console.WriteLine(DataTable.PinnedRightWidth(zst) == 100);
+
+        // band 250..350.
+        Console.WriteLine(DataTable.ColumnOffset(zst, vo, 0, 350, 0) == 0);
+        Console.WriteLine(DataTable.ColumnOffset(zst, vo, 1, 350, 0) == 100);
+        Console.WriteLine(DataTable.ColumnOffset(zst, vo, 4, 350, 0) == 250);
+        Console.WriteLine(DataTable.ColumnOffset(zst, vo, 0, 350, 60) == 0);
+        Console.WriteLine(DataTable.ColumnOffset(zst, vo, 1, 350, 60) == 40);
+        Console.WriteLine(DataTable.ColumnOffset(zst, vo, 2, 350, 60) == 140);
+        Console.WriteLine(DataTable.ColumnOffset(zst, vo, 4, 350, 60) == 250);
+        Console.WriteLine(DataTable.ColumnOffset(zst, vo, 0, 500, 0) == 0);
+        Console.WriteLine(DataTable.ColumnOffset(zst, vo, 4, 500, 0) == 400);
+        Console.WriteLine(DataTable.ColumnOffset(zst, vo, 99, 350, 0) == -1);
+
+        zst.scrollX = 40;
+        DataTable.ScrollColIntoView(zst, vo, 0, 350, 100);
+        Console.WriteLine(zst.scrollX == 40);
+        DataTable.ScrollColIntoView(zst, vo, 4, 350, 100);
+        Console.WriteLine(zst.scrollX == 40);
+        zst.scrollX = 0;
+        DataTable.ScrollColIntoView(zst, vo, 3, 350, 100);
+        Console.WriteLine(zst.scrollX == 150);
+        DataTable.ScrollColIntoView(zst, vo, 1, 350, 100);
+        Console.WriteLine(zst.scrollX == 0);
+
+        DataTable.PinColumnRight(zst, 1);
+        Console.WriteLine(DataTable.FreezeOf(zst, 1) == 2);
+        List<int> vo2 = DataTable.VisibleOrder(zst, zc);
+        Console.WriteLine(DataTable.RightFrozenCount(zst, vo2) == 2);
+        Console.WriteLine(vo2[0] == 0);                           // still leftmost
+        Console.WriteLine(vo2[1] == 2);                           // b slid left
+        Console.WriteLine(vo2[3] == 1);                           // a joined the right band
+        Console.WriteLine(vo2[4] == 4);
+        DataTable.PinColumn(zst, 1);
+        List<int> vo3 = DataTable.VisibleOrder(zst, zc);
+        Console.WriteLine(DataTable.LeftFrozenCount(zst, vo3) == 2);
+        Console.WriteLine(DataTable.RightFrozenCount(zst, vo3) == 1);
+        DataTable.UnpinColumn(zst, 1);
+        Console.WriteLine(DataTable.FreezeOf(zst, 1) == 0);
+
+        DataTable.TogglePin(zst, 2);
+        Console.WriteLine(DataTable.FreezeOf(zst, 2) == 1);
+        DataTable.TogglePin(zst, 2);
+        Console.WriteLine(DataTable.FreezeOf(zst, 2) == 2);
+        DataTable.TogglePin(zst, 2);
+        Console.WriteLine(DataTable.FreezeOf(zst, 2) == 0);
+
+        DataTable.GroupBy(zst, 4);
+        List<int> vo4 = DataTable.VisibleOrder(zst, zc);
+        Console.WriteLine(vo4[vo4.Count - 1] == 4);   // stayed at the right edge
+        Console.WriteLine(DataTable.RightFrozenCount(zst, vo4) == 1);
+        DataTable.Ungroup(zst);
+
+        zst.colHidden[4] = true;
+        List<int> vo5 = DataTable.VisibleOrder(zst, zc);
+        Console.WriteLine(vo5.Count == 4);
+        Console.WriteLine(DataTable.RightFrozenCount(zst, vo5) == 0);
+        Console.WriteLine(DataTable.PinnedRightWidth(zst) == 0);
+        zst.colHidden[4] = false;
+
+        DataTable.FreezeField(zst, zc, "b", 2);
+        Console.WriteLine(DataTable.FreezeOf(zst, 2) == 2);
+        DataTable.FreezeField(zst, zc, "b", 0);
+        DataTable.FreezeField(zst, zc, "nope", 1);      // unknown: no-op
+        Console.WriteLine(DataTable.FreezeOf(zst, 0) == 1);   // untouched
+        DataTable.FreezeColumn(zst, 2, 7);
+        Console.WriteLine(DataTable.FreezeOf(zst, 2) == 0);
+        DataTable.FreezeColumn(zst, 99, 1);
+        Console.WriteLine(DataTable.FreezeOf(zst, 99) == 0);
+
+        CheckColumnLayout();
+        CheckGroupedColumns();
+        CheckCellTypesAndExport();
+    }
+
+    static void CheckTopAndPaste(List<DataColumn> cols) {
+        List<DataColumn> tcols = new List<DataColumn>();
+        tcols.Add(new DataColumn("name", 80));
+        tcols.Add(DataColumn.Real("v", 60, 1));
+        tcols.Add(new DataColumn("pad", 40));
+
+        List<DataRow> trows = new List<DataRow>();
+        trows.Add(Row("a", "1", ""));
+        trows.Add(Row("b", "5", ""));
+        trows.Add(Row("c", "3", ""));
+        trows.Add(Row("d", "9", ""));
+        trows.Add(Row("e", "7", ""));
+
+        DataSource tsrc = new RowListSource(trows);
+        DataTableState tst = new DataTableState();
+        DataTable.EnsureInit(tst, tcols, tsrc);
+        tst.filters[1].topMode = 1;      // top 2 by value
+        tst.filters[1].topN = 2;
+        tst.dirty = true;
+        DataTable.Recompute(tst, tcols, tsrc);
+        string seq = "";
+        foreach (int oi in tst.order) { seq = seq + tsrc.CellText(oi, 0); }
+        Console.WriteLine(seq);
+
+        tst.filters[1].topMode = 2;      // bottom 2
+        tst.dirty = true;
+        DataTable.Recompute(tst, tcols, tsrc);
+        seq = "";
+        foreach (int oi in tst.order) { seq = seq + tsrc.CellText(oi, 0); }
+        Console.WriteLine(seq);
+
+        tst.filters[1].topMode = 5;      // above the mean of 5
+        tst.dirty = true;
+        DataTable.Recompute(tst, tcols, tsrc);
+        seq = "";
+        foreach (int oi in tst.order) { seq = seq + tsrc.CellText(oi, 0); }
+        Console.WriteLine(seq);
+
+        tst.filters[1].topMode = 3;      // top 40% of 5 rows = 2 rows
+        tst.filters[1].topN = 40;
+        tst.dirty = true;
+        DataTable.Recompute(tst, tcols, tsrc);
+        seq = "";
+        foreach (int oi in tst.order) { seq = seq + tsrc.CellText(oi, 0); }
+        Console.WriteLine(seq);
+
+        tsrc.SetCell(4, 1, "9");
+        tst.filters[1].topMode = 1;
+        tst.filters[1].topN = 1;
+        tst.dirty = true;
+        DataTable.Recompute(tst, tcols, tsrc);
+        seq = "";
+        foreach (int oi in tst.order) { seq = seq + tsrc.CellText(oi, 0); }
+        Console.WriteLine(seq);
+
+        tst.filters[1].cmpMode = 1;
+        tst.filters[1].cmpA = "4";
+        tst.filters[1].topN = 2;
+        tst.dirty = true;
+        DataTable.Recompute(tst, tcols, tsrc);
+        seq = "";
+        foreach (int oi in tst.order) { seq = seq + tsrc.CellText(oi, 0); }
+        Console.WriteLine(seq);
+
+        tst.filters[1].Reset();
+        Console.WriteLine(tst.filters[1].Active());
+        tst.dirty = true;
+        DataTable.Recompute(tst, tcols, tsrc);
+        Console.WriteLine(tst.order.Count);
+
+        DataTable.GroupBy(tst, 1);
+        tst.dirty = true;
+        DataTable.Recompute(tst, tcols, tsrc);
+        Console.WriteLine(DataTable.DispCount(tst));
+        Console.WriteLine(DataTable.DispKind(tst, 0));
+        Console.WriteLine(DataTable.FirstDataSlot(tst));
+        Console.WriteLine(DataTable.DispKind(tst, DataTable.LastDataSlot(tst)));
+        int s1 = DataTable.FirstDataSlot(tst);
+        int s2 = DataTable.NextDataSlot(tst, s1 + 1, 1);
+        Console.WriteLine(s2 - s1);
+        Console.WriteLine(DataTable.NextDataSlot(tst, DataTable.DispCount(tst), 1));
+
+        DataTable.ClearRange(tst);
+        Console.WriteLine(DataTable.MoveCursor(tst, tsrc, s1, 1, false));
+        Console.WriteLine(tst.HitRow());
+        Console.WriteLine(tst.rangeR0 == s1 && tst.rangeR1 == s1);
+        Console.WriteLine(DataTable.MoveCursor(tst, tsrc, s2, 2, true));
+        Console.WriteLine(tst.rangeR0 == s1 && tst.rangeR1 == s2);
+        Console.WriteLine(tst.rangeC0 == 1 && tst.rangeC1 == 2);
+        Console.WriteLine(DataTable.MoveCursor(tst, tsrc, 0, 1, false));
+
+        List<int> vord = DataTable.VisibleOrder(tst, tcols);
+        Console.WriteLine(vord.Count);
+        Console.WriteLine(DataTable.VisPos(vord, vord[0]) == 0);
+        Console.WriteLine(DataTable.VisPos(vord, 99));
+
+        List<int> gv = DataTable.VisibleOrder(tst, tcols);
+        DataTable.MoveCursor(tst, tsrc, s1, gv[0], false);
+        List<int> nt = DataTable.NavTarget(tst, gv, 3, 40, 0);
+        Console.WriteLine(nt[0] == s2 && nt[1] == gv[0]);
+        nt = DataTable.NavTarget(tst, gv, 3, 39, 0);
+        Console.WriteLine(nt[0] == s1 && nt[1] == gv[1]);
+        nt = DataTable.NavTarget(tst, gv, 3, 37, 0);
+        Console.WriteLine(nt[0]);
+        nt = DataTable.NavTarget(tst, gv, 3, 38, 0);
+        Console.WriteLine(nt[0]);
+        nt = DataTable.NavTarget(tst, gv, 3, 35, 0);
+        Console.WriteLine(nt[1] == gv[gv.Count - 1]);
+        DataTable.MoveCursor(tst, tsrc, s1, gv[gv.Count - 1], false);
+        nt = DataTable.NavTarget(tst, gv, 3, 36, 0);
+        Console.WriteLine(nt[1] == gv[0]);
+        nt = DataTable.NavTarget(tst, gv, 3, 35, Modifiers.Ctrl());
+        Console.WriteLine(nt[0] == DataTable.LastDataSlot(tst));
+        DataTable.MoveCursor(tst, tsrc, DataTable.LastDataSlot(tst), gv[0], false);
+        nt = DataTable.NavTarget(tst, gv, 3, 36, Modifiers.Ctrl());
+        Console.WriteLine(nt[0] == DataTable.FirstDataSlot(tst));
+        DataTable.MoveCursor(tst, tsrc, DataTable.LastDataSlot(tst), gv[0], false);
+        nt = DataTable.NavTarget(tst, gv, 3, 34, 0);
+        Console.WriteLine(nt[0]);
+        DataTable.MoveCursor(tst, tsrc, s1, gv[0], false);
+        nt = DataTable.NavTarget(tst, gv, 3, 34, 0);
+        Console.WriteLine(nt[0] > s1);
+        Console.WriteLine(DataTable.DispKind(tst, nt[0]));
+        DataTable.MoveCursor(tst, tsrc, DataTable.LastDataSlot(tst), gv[0], false);
+        nt = DataTable.NavTarget(tst, gv, 3, 33, 0);
+        Console.WriteLine(nt[0] < DataTable.LastDataSlot(tst));
+        Console.WriteLine(DataTable.DispKind(tst, nt[0]));
+        DataTable.MoveCursor(tst, tsrc, s1, gv[gv.Count - 1], false);
+        nt = DataTable.NavTarget(tst, gv, 3, 9, 0);
+        Console.WriteLine(nt[0] == s2 && nt[1] == gv[0]);
+        DataTable.MoveCursor(tst, tsrc, s2, gv[0], false);
+        nt = DataTable.NavTarget(tst, gv, 3, 9, Modifiers.Shift());
+        Console.WriteLine(nt[0] == s1 && nt[1] == gv[gv.Count - 1]);
+        Console.WriteLine(DataTable.IsNavKey(65));
+        nt = DataTable.NavTarget(tst, gv, 3, 65, 0);
+        Console.WriteLine(nt[0]);
+        tst.hitOrder = -1;
+        tst.hitCol = -1;
+        nt = DataTable.NavTarget(tst, gv, 3, 40, 0);
+        Console.WriteLine(nt[0] == DataTable.FirstDataSlot(tst) && nt[1] == gv[0]);
+
+        DataTable.Ungroup(tst);
+        tst.dirty = true;
+        DataTable.Recompute(tst, tcols, tsrc);
+        tst.scrollRow = 0;
+        DataTable.ScrollSlotIntoView(tst, 1, 2);   // already visible: no move
+        Console.WriteLine(tst.ScrollTop());
+        DataTable.ScrollSlotIntoView(tst, 4, 2);   // scrolls just enough
+        Console.WriteLine(tst.ScrollTop());
+        DataTable.ScrollSlotIntoView(tst, 0, 2);   // back to the top
+        Console.WriteLine(tst.ScrollTop());
+
+        List<DataColumn> pcols = new List<DataColumn>();
+        pcols.Add(new DataColumn("ro", 80));                          // not editable
+        pcols.Add(DataColumn.Editable(new DataColumn("txt", 80)));
+        pcols.Add(DataColumn.Editable(DataColumn.BoolText(DataColumn.Bool("ok", 70), "Yes", "No")));
+
+        List<DataRow> prows = new List<DataRow>();
+        prows.Add(Row("r0", "a", "0"));
+        prows.Add(Row("r1", "b", "0"));
+        prows.Add(Row("r2", "c", "0"));
+
+        DataSource psrc = new RowListSource(prows);
+        DataTableState pst = new DataTableState();
+        DataTable.EnsureInit(pst, pcols, psrc);
+        pst.dirty = true;
+        DataTable.Recompute(pst, pcols, psrc);
+
+        pst.rangeR0 = 0; pst.rangeC0 = 0;
+        pst.rangeR1 = 1; pst.rangeC1 = 1;
+        string copied = DataTable.CopyText(pst, pcols, psrc);
+        Console.WriteLine(copied == "r0\ta\r\nr1\tb\r\n");
+
+        DataTable.ClearRange(pst);
+        pst.hitOrder = 0;
+        pst.hitCol = 1;
+        Console.WriteLine(DataTable.PasteText(pst, pcols, psrc, "x\tyes\ny\t0\n"));
+        Console.WriteLine(psrc.CellText(0, 1));
+        Console.WriteLine(psrc.CellText(0, 2));
+        Console.WriteLine(psrc.CellText(1, 1));
+        Console.WriteLine(psrc.CellText(1, 2));
+        Console.WriteLine(psrc.CellText(2, 1));      // untouched third row
+        pst.hitOrder = 2;
+        pst.hitCol = 1;
+        Console.WriteLine(DataTable.PasteText(pst, pcols, psrc, "p\nq\nr\n"));
+        Console.WriteLine(psrc.CellText(2, 1));
+        pst.hitCol = 0;
+        Console.WriteLine(DataTable.PasteText(pst, pcols, psrc, "nope\n"));
+        Console.WriteLine(psrc.CellText(2, 0));
+        pst.hitCol = 1;
+        Console.WriteLine(DataTable.PasteText(pst, pcols, psrc, ""));
+
+        pst.rangeR0 = 0; pst.rangeC0 = 0;
+        pst.rangeR1 = 1; pst.rangeC1 = 2;
+        // 第二行布尔列已为 No，只有三个单元格发生实际变化。
+        Console.WriteLine(DataTable.ClearRangeCells(pst, pcols, psrc));
+        Console.WriteLine(psrc.CellText(0, 0));
+        Console.WriteLine(psrc.CellText(0, 1) == "");
+        Console.WriteLine(psrc.CellText(0, 2));
+        Console.WriteLine(psrc.CellText(1, 2));
+
+        DataTable.GroupBy(pst, 0);
+        pst.dirty = true;
+        DataTable.Recompute(pst, pcols, psrc);
+        Console.WriteLine(DataTable.DispKind(pst, 0));
+        DataTable.ClearRange(pst);
+        pst.hitOrder = 0;
+        pst.hitCol = 1;
+        Console.WriteLine(DataTable.PasteText(pst, pcols, psrc, "grp\n"));
+        int firstData = DataTable.DispRowOf(pst, DataTable.FirstDataSlot(pst));
+        Console.WriteLine(psrc.CellText(firstData, 1));
+        Console.WriteLine(pst.EditRow() == firstData);
+        pst.rangeR0 = 0; pst.rangeC0 = 1;
+        pst.rangeR1 = 1; pst.rangeC1 = 1;
+        Console.WriteLine(DataTable.ClearRangeCells(pst, pcols, psrc));
+        Console.WriteLine(psrc.CellText(firstData, 1) == "");
+        Console.WriteLine(pst.EditRow() == firstData);
+
+        List<DataRow> repeatRows = new List<DataRow>();
+        for (int repeatIndex = 0; repeatIndex < 20000; repeatIndex = repeatIndex + 1) {
+            string repeatValue = "delta";
+            int repeatKind = repeatIndex % 4;
+            if (repeatKind == 1) { repeatValue = "alpha"; }
+            else if (repeatKind == 2) { repeatValue = "charlie"; }
+            else if (repeatKind == 3) { repeatValue = "bravo"; }
+            repeatRows.Add(Row(repeatValue, "", ""));
+        }
+        DataSource repeatSrc = new RowListSource(repeatRows);
+        List<string> repeatAll = DataTable.Distinct(repeatSrc, 0);
+        Console.WriteLine(repeatAll.Count);
+        Console.WriteLine(repeatAll[0] + "," + repeatAll[1] + "," + repeatAll[2] + "," + repeatAll[3]);
+        DataTableState repeatState = new DataTableState();
+        DataTable.EnsureInit(repeatState, cols, repeatSrc);
+        repeatState.dirty = true;
+        DataTable.Recompute(repeatState, cols, repeatSrc);
+        List<string> repeatFiltered = DataTable.DistinctFiltered(repeatState, cols, repeatSrc, 0);
+        Console.WriteLine(repeatFiltered.Count);
+        Console.WriteLine(repeatFiltered[0] + "," + repeatFiltered[1] + "," + repeatFiltered[2] + "," + repeatFiltered[3]);
+
+        List<DataRow> uniqueRows = new List<DataRow>();
+        for (int uniqueIndex = 0; uniqueIndex < 6000; uniqueIndex = uniqueIndex + 1) {
+            uniqueRows.Add(Row("unique-" + Convert.ToString(uniqueIndex), "", ""));
+        }
+        List<string> uniqueVals = DataTable.Distinct(new RowListSource(uniqueRows), 0);
+        Console.WriteLine(uniqueVals.Count);
+        Console.WriteLine(uniqueVals[0] + "," + uniqueVals[uniqueVals.Count - 1]);
+
+        List<DataRow> substringRows = new List<DataRow>();
+        string substringValue = "same";
+        string substringLeft = "[" + substringValue + "]";
+        string substringRight = "{" + substringValue + "}";
+        substringRows.Add(Row(substringLeft.Substring(1, substringValue.Length), "", ""));
+        substringRows.Add(Row(substringRight.Substring(1, substringValue.Length), "", ""));
+        List<string> substringVals = DataTable.Distinct(new RowListSource(substringRows), 0);
+        Console.WriteLine(substringVals.Count);
+        Console.WriteLine(substringVals[0] == substringValue);
+    }
+
+    static void CheckColumnLayout() {
+        List<DataColumn> lc = new List<DataColumn>();
+        lc.Add(DataColumn.Field(new DataColumn("Name", 120), "name"));
+        lc.Add(DataColumn.Field(new DataColumn("City", 90), "city"));
+        lc.Add(DataColumn.Field(DataColumn.Sum(DataColumn.Numeric("Qty", 70)), "qty"));
+
+        DataTableState ls = new DataTableState();
+        DataTable.EnsureLayoutSlots(ls, lc);
+        ls.colWidths[0] = 240;          // widened by dragging
+        ls.colHidden[1] = true;         // hidden from the header menu
+        ls.colFreeze[0] = 1;            // pinned left
+        ls.colOrder = new List<int>();
+        ls.colOrder.Add(2);             // reordered: qty, name, city
+        ls.colOrder.Add(0);
+        ls.colOrder.Add(1);
+        ls.sortKeys.Add(new SortKey(2, 2));   // sorted desc on qty
+        ls.groupCols.Add(1);                  // grouped by city
+        ls.showFilterRow = true;
+        ls.striped = false;
+        ls.filters[2].cmpMode = 1;            // qty > 5
+        ls.filters[2].cmpA = "5";
+        ls.filters[1].hidden.Add("Berlin");   // set-filter unticks a value
+        ls.filterRowText[0] = "an";
+
+        string lj = DataTable.SaveLayout(ls, lc);
+
+        DataTableState rs = new DataTableState();
+        Console.WriteLine(DataTable.LoadLayout(rs, lc, lj));
+        Console.WriteLine(rs.colWidths[0] == 240);
+        Console.WriteLine(rs.colHidden[1] == true);
+        Console.WriteLine(rs.colFreeze[0] == 1);
+        Console.WriteLine(rs.colOrder[0] == 2 && rs.colOrder[1] == 0 && rs.colOrder[2] == 1);
+        Console.WriteLine(rs.sortKeys.Count == 1 && rs.sortKeys[0].col == 2);
+        Console.WriteLine(rs.sortKeys[0].dir == 2);
+        Console.WriteLine(rs.sortCol == 2 && rs.sortDir == 2);
+        Console.WriteLine(rs.groupCols.Count == 1 && rs.groupCols[0] == 1);
+        Console.WriteLine(rs.showFilterRow);
+        Console.WriteLine(rs.striped == false);
+        Console.WriteLine(rs.aggMode[2] == 1);              // Sum survives
+        Console.WriteLine(rs.filters[2].cmpMode == 1);
+        Console.WriteLine(rs.filters[2].cmpA == "5");
+        Console.WriteLine(rs.filters[1].IsHidden("Berlin"));
+        Console.WriteLine(rs.filterRowText[0] == "an");
+        Console.WriteLine(rs.colWidths[1] == 90);
+        Console.WriteLine(rs.filters[0].Active() == false);
+
+        List<DataColumn> mc = new List<DataColumn>();
+        mc.Add(DataColumn.Field(new DataColumn("Id", 50), "id"));
+        mc.Add(DataColumn.Field(DataColumn.Numeric("Qty", 70), "qty"));
+        mc.Add(DataColumn.Field(new DataColumn("Name", 120), "name"));
+        mc.Add(DataColumn.Field(new DataColumn("City", 90), "city"));
+
+        DataTableState ms = new DataTableState();
+        Console.WriteLine(DataTable.LoadLayout(ms, mc, lj));
+        Console.WriteLine(ms.colWidths[2] == 240);
+        Console.WriteLine(ms.colFreeze[2] == 1);
+        Console.WriteLine(ms.colHidden[3] == true);
+        Console.WriteLine(ms.groupCols.Count == 1 && ms.groupCols[0] == 3);
+        Console.WriteLine(ms.sortKeys.Count == 1 && ms.sortKeys[0].col == 1);
+        Console.WriteLine(ms.filters[1].cmpMode == 1);
+        Console.WriteLine(ms.colOrder.Count == 4);
+        Console.WriteLine(ms.colOrder[0] == 1 && ms.colOrder[1] == 2 && ms.colOrder[2] == 3);
+        Console.WriteLine(ms.colOrder[3] == 0);
+        Console.WriteLine(ms.colWidths[0] == 50 && ms.colHidden[0] == false);
+
+        List<DataColumn> sc = new List<DataColumn>();
+        sc.Add(DataColumn.Field(new DataColumn("Name", 120), "name"));
+        DataTableState ss = new DataTableState();
+        Console.WriteLine(DataTable.LoadLayout(ss, sc, lj));
+        Console.WriteLine(ss.colWidths[0] == 240);
+        Console.WriteLine(ss.sortKeys.Count == 0);   // "qty" is gone
+        Console.WriteLine(ss.groupCols.Count == 0);  // "city" is gone
+        Console.WriteLine(ss.colOrder.Count == 1);
+
+        DataTableState bs = new DataTableState();
+        DataTable.EnsureLayoutSlots(bs, lc);
+        bs.colWidths[0] = 333;
+        Console.WriteLine(DataTable.LoadLayout(bs, lc, ""));            // empty
+        Console.WriteLine(DataTable.LoadLayout(bs, lc, "not json"));    // garbage
+        Console.WriteLine(DataTable.LoadLayout(bs, lc, "[1,2,3]"));     // not an object
+        Console.WriteLine(DataTable.LoadLayout(bs, lc, "{\"ver\":99}")); // future version
+        Console.WriteLine(bs.colWidths[0] == 333);                      // untouched
+
+        List<DataColumn> uc = new List<DataColumn>();
+        uc.Add(new DataColumn("Anon", 60));                     // no field
+        uc.Add(DataColumn.Field(new DataColumn("Named", 80), "named"));
+        DataTableState us = new DataTableState();
+        DataTable.EnsureLayoutSlots(us, uc);
+        us.colWidths[0] = 200;
+        us.colWidths[1] = 210;
+        DataTableState ur = new DataTableState();
+        Console.WriteLine(DataTable.LoadLayout(ur, uc, DataTable.SaveLayout(us, uc)));
+        Console.WriteLine(ur.colWidths[0] == 60);    // unnamed: declared default
+        Console.WriteLine(ur.colWidths[1] == 210);   // named: restored
+
+        DataTableState hs = new DataTableState();
+        Console.WriteLine(DataTable.LoadLayout(hs, lc,
+        "{\"ver\":1,\"cols\":[{\"field\":\"name\",\"w\":0,\"freeze\":9,\"agg\":42}]}"));
+        Console.WriteLine(hs.colWidths[0] == 120);   // zero width rejected
+        Console.WriteLine(hs.colFreeze[0] == 0);     // out-of-range side rejected
+        Console.WriteLine(hs.aggMode[0] == 0);       // out-of-range aggregate rejected
+
+        List<DataRow> drs = new List<DataRow>();
+        drs.Add(Program.Row2("a", "1"));
+        drs.Add(Program.Row2("b", "2"));
+        drs.Add(Program.Row2("c", "3"));
+        List<DataColumn> dc2 = new List<DataColumn>();
+        dc2.Add(DataColumn.Field(new DataColumn("k", 80), "k"));
+        dc2.Add(DataColumn.Field(DataColumn.Numeric("v", 60), "v"));
+        DataSource ds2 = new RowListSource(drs);
+        DataTableState dt2 = new DataTableState();
+        DataTable.EnsureInit(dt2, dc2, ds2);
+        DataTable.Recompute(dt2, dc2, ds2);
+        Console.WriteLine(DataTable.HasDetail(dt2) == false);
+        Console.WriteLine(DataTable.DispCount(dt2) == 3);
+        DataTable.ExpandRow(dt2, ds2, 0);
+        Console.WriteLine(DataTable.ExpandedCount(dt2) == 0);
+
+        DataTable.SetDetail(dt2, new FixedDetail());
+        DataTable.Recompute(dt2, dc2, ds2);
+        Console.WriteLine(DataTable.HasDetail(dt2));
+        Console.WriteLine(DataTable.DispCount(dt2) == 3);      // nothing expanded yet
+        Console.WriteLine(DataTable.DetailSlots(dt2, ds2, 0) == 2);
+
+        DataTable.ExpandRow(dt2, ds2, 1);
+        DataTable.Recompute(dt2, dc2, ds2);
+        Console.WriteLine(DataTable.DispCount(dt2) == 5);
+        Console.WriteLine(DataTable.DispKind(dt2, 1) == 0 && DataTable.DispRowOf(dt2, 1) == 1);
+        Console.WriteLine(DataTable.DispKind(dt2, 2) == 2 && DataTable.DispRowOf(dt2, 2) == 1);
+        Console.WriteLine(DataTable.DispPart(dt2, 2) == 0);
+        Console.WriteLine(DataTable.DispKind(dt2, 3) == 2 && DataTable.DispPart(dt2, 3) == 1);
+        Console.WriteLine(DataTable.DispKind(dt2, 4) == 0 && DataTable.DispRowOf(dt2, 4) == 2);
+        Console.WriteLine(DataTable.DispNo(dt2, 0) == 1 && DataTable.DispNo(dt2, 1) == 2);
+        Console.WriteLine(DataTable.DispNo(dt2, 4) == 3);
+        Console.WriteLine(DataTable.DispNo(dt2, 2) == 0);
+
+        Console.WriteLine(DataTable.NextDataSlot(dt2, 2, 1) == 4);
+        Console.WriteLine(DataTable.NextDataSlot(dt2, 3, -1) == 1);
+
+        DataTable.CollapseRow(dt2, 1);
+        DataTable.Recompute(dt2, dc2, ds2);
+        Console.WriteLine(DataTable.DispCount(dt2) == 3);
+
+        DataTable.ToggleDetail(dt2, ds2, 0);
+        Console.WriteLine(DataTable.IsExpanded(dt2, 0));
+        DataTable.ToggleDetail(dt2, ds2, 0);
+        Console.WriteLine(DataTable.IsExpanded(dt2, 0) == false);
+
+        DataTable.ExpandRow(dt2, ds2, 0);          // source row 0 == "a"
+        DataTable.SortBy(dt2, 0, 2);               // sort by k descending: c,b,a
+        DataTable.Recompute(dt2, dc2, ds2);
+        Console.WriteLine(DataTable.DispCount(dt2) == 5);
+        Console.WriteLine(DataTable.DispKind(dt2, 2) == 0 && DataTable.DispRowOf(dt2, 2) == 0);
+        Console.WriteLine(DataTable.DispKind(dt2, 3) == 2 && DataTable.DispRowOf(dt2, 3) == 0);
+        Console.WriteLine(DataTable.DispKind(dt2, 4) == 2 && DataTable.DispRowOf(dt2, 4) == 0);
+        DataTable.SortBy(dt2, 0, 1);
+        DataTable.CollapseAllDetail(dt2);
+        DataTable.Recompute(dt2, dc2, ds2);
+        Console.WriteLine(DataTable.DispCount(dt2) == 3);
+
+        DataTable.SetDetail(dt2, new PerRowDetail());
+        DataTable.Recompute(dt2, dc2, ds2);
+        Console.WriteLine(DataTable.CanExpand(dt2, ds2, 0));
+        Console.WriteLine(DataTable.CanExpand(dt2, ds2, 2) == false);
+        DataTable.ExpandRow(dt2, ds2, 2);
+        Console.WriteLine(DataTable.ExpandedCount(dt2) == 0);
+        DataTable.ExpandRow(dt2, ds2, 0);
+        DataTable.ExpandRow(dt2, ds2, 1);
+        DataTable.Recompute(dt2, dc2, ds2);
+        // 3 data + 1 (row 0) + 3 (row 1) = 7
+        Console.WriteLine(DataTable.DispCount(dt2) == 7);
+        Console.WriteLine(DataTable.DispKind(dt2, 1) == 2 && DataTable.DispRowOf(dt2, 1) == 0);
+        Console.WriteLine(DataTable.DispKind(dt2, 2) == 0 && DataTable.DispRowOf(dt2, 2) == 1);
+        Console.WriteLine(DataTable.DispKind(dt2, 5) == 2 && DataTable.DispPart(dt2, 5) == 2);
+        Console.WriteLine(DataTable.DispKind(dt2, 6) == 0 && DataTable.DispRowOf(dt2, 6) == 2);
+        DataTableState zt = new DataTableState();
+        DataTable.SetDetail(zt, new ZeroDetail());
+        Console.WriteLine(DataTable.DetailSlots(zt, ds2, 0) == 1);
+
+        DataTable.SetDetail(dt2, null);
+        DataTable.Recompute(dt2, dc2, ds2);
+        Console.WriteLine(DataTable.ExpandedCount(dt2) == 0);
+        Console.WriteLine(DataTable.DispCount(dt2) == 3);
+
+        List<DataRow> grs = new List<DataRow>();
+        grs.Add(Program.Row2("x", "1"));
+        grs.Add(Program.Row2("x", "2"));
+        grs.Add(Program.Row2("y", "3"));
+        DataSource gs2 = new RowListSource(grs);
+        DataTableState gt2 = new DataTableState();
+        DataTable.EnsureInit(gt2, dc2, gs2);
+        DataTable.SetDetail(gt2, new FixedDetail());
+        DataTable.GroupBy(gt2, 0);                 // group by k: [x: 2] [y: 1]
+        DataTable.Recompute(gt2, dc2, gs2);
+        Console.WriteLine(DataTable.DispCount(gt2) == 5);
+        DataTable.ExpandRow(gt2, gs2, 0);
+        DataTable.Recompute(gt2, dc2, gs2);
+        Console.WriteLine(DataTable.DispCount(gt2) == 7);   // + 2 detail slots
+        Console.WriteLine(DataTable.DispKind(gt2, 0) == 1);          // group header "x"
+        Console.WriteLine(DataTable.DispKind(gt2, 1) == 0 && DataTable.DispRowOf(gt2, 1) == 0);
+        Console.WriteLine(DataTable.DispKind(gt2, 2) == 2 && DataTable.DispRowOf(gt2, 2) == 0);
+        Console.WriteLine(DataTable.DispKind(gt2, 3) == 2);
+        Console.WriteLine(DataTable.DispKind(gt2, 4) == 0 && DataTable.DispRowOf(gt2, 4) == 1);
+        DataTable.ToggleCollapse(gt2, DataTable.PathKey(gt2, dc2, gs2, 0, 0));
+        DataTable.Recompute(gt2, dc2, gs2);
+        Console.WriteLine(DataTable.DispCount(gt2) == 3);   // [x] header + [y] header + y row
+        Console.WriteLine(DataTable.IsExpanded(gt2, 0));  // still expanded, just hidden
+
+        DataTableState xs = new DataTableState();
+        DataTable.SetDetail(xs, new FixedDetail());
+        DataTable.EnsureLayoutSlots(xs, dc2);
+        DataTable.ExpandRow(xs, ds2, 0);
+        DataTable.ExpandRow(xs, ds2, 2);
+        string xj = DataTable.SaveLayout(xs, dc2);
+
+        DataTableState xr = new DataTableState();
+        DataTable.SetDetail(xr, new FixedDetail());
+        Console.WriteLine(DataTable.LoadLayout(xr, dc2, xj));
+        Console.WriteLine(DataTable.ExpandedCount(xr) == 2);
+        Console.WriteLine(DataTable.IsExpanded(xr, 0));
+        Console.WriteLine(DataTable.IsExpanded(xr, 2));
+        Console.WriteLine(DataTable.IsExpanded(xr, 1) == false);
+        DataTable.EnsureInit(xr, dc2, ds2);
+        DataTable.Recompute(xr, dc2, ds2);
+        Console.WriteLine(DataTable.DispCount(xr) == 7);   // 3 data + 2 + 2
+        DataTableState xo = new DataTableState();
+        DataTable.SetDetail(xo, new FixedDetail());
+        Console.WriteLine(DataTable.LoadLayout(xo, dc2, "{\"ver\":1}"));
+        Console.WriteLine(DataTable.ExpandedCount(xo) == 0);
+
+        DataTableState ks2 = new DataTableState();
+        DataTable.SetKeyProvider(ks2, new TestKeyProvider());
+        DataTable.SetDetail(ks2, new FixedDetail());
+        DataTable.EnsureInit(ks2, dc2, ds2);
+        DataTable.ExpandRow(ks2, ds2, 1);              // key "b"
+        string kj = DataTable.SaveLayout(ks2, dc2);
+        DataTable.SortBy(ks2, 0, 2);                   // move rows around
+        DataTable.Recompute(ks2, dc2, ds2);
+        Console.WriteLine(DataTable.IsExpanded(ks2, ds2, DataTable.RowIndexOfKey(ks2, ds2, RowKey.Of("b"))));
+
+        DataTableState kr = new DataTableState();
+        DataTable.SetKeyProvider(kr, new TestKeyProvider());
+        DataTable.SetDetail(kr, new FixedDetail());
+        Console.WriteLine(DataTable.LoadLayout(kr, dc2, kj));
+        Console.WriteLine(DataTable.IsExpanded(kr, ds2, 1));    // "b" expanded wherever it sits
+        Console.WriteLine(DataTable.IsExpanded(kr, ds2, 0) == false);
+
+        DataTableState ss2 = new DataTableState();
+        DataTable.SetKeyProvider(ss2, new TestKeyProvider());
+        DataTable.EnsureInit(ss2, dc2, ds2);
+        DataTable.SetSelected(ss2, ds2, 0, true);      // key "a"
+        DataTable.SetSelected(ss2, ds2, 2, true);      // key "c"
+        string sj = DataTable.SaveLayout(ss2, dc2);
+        Console.WriteLine(DataTable.IsSelected(ss2, ds2, 0) && DataTable.IsSelected(ss2, ds2, 2));
+
+        DataTableState sr = new DataTableState();
+        DataTable.SetKeyProvider(sr, new TestKeyProvider());
+        Console.WriteLine(DataTable.LoadLayout(sr, dc2, sj));
+        Console.WriteLine(DataTable.IsSelected(sr, ds2, 0));
+        Console.WriteLine(DataTable.IsSelected(sr, ds2, 2));
+        Console.WriteLine(DataTable.IsSelected(sr, ds2, 1) == false);
+        DataTable.SortBy(sr, 0, 2);                    // selection follows the keys
+        DataTable.Recompute(sr, dc2, ds2);
+        Console.WriteLine(DataTable.IsSelected(sr, ds2, DataTable.RowIndexOfKey(sr, ds2, RowKey.Of("a"))));
+        Console.WriteLine(DataTable.IsSelected(sr, ds2, DataTable.RowIndexOfKey(sr, ds2, RowKey.Of("c"))));
+
+        DataTableState ns = new DataTableState();
+        DataTable.SetKeyProvider(ns, new TestKeyProvider());
+        Console.WriteLine(DataTable.LoadLayout(ns, dc2, "{\"ver\":1}"));
+        Console.WriteLine(DataTable.Selection(ns).Count() == 0);
+    }
+
+    static void CheckGroupedColumns() {
+        List<DataColumn> gpcols = new List<DataColumn>();
+        gpcols.Add(new DataColumn("city", 80));
+        gpcols.Add(new DataColumn("dept", 80));
+        gpcols.Add(new DataColumn("name", 80));
+        List<DataRow> gprows = new List<DataRow>();
+        gprows.Add(Program.Row("Rome", "Ops", "a"));
+        gprows.Add(Program.Row("Rome", "Dev", "b"));
+        gprows.Add(Program.Row("Oslo", "Ops", "c"));
+        DataSource gpsrc = new RowListSource(gprows);
+        DataTableState gpst = new DataTableState();
+        DataTable.EnsureInit(gpst, gpcols, gpsrc);
+        gpst.showGroupPanel = true;
+        DataTable.GroupBy(gpst, 0);                    // city
+        DataTable.GroupBy(gpst, 1);                    // then dept
+        DataTable.Recompute(gpst, gpcols, gpsrc);
+        Console.WriteLine(gpst.groupCols.Count == 2);
+        Console.WriteLine(gpst.groupCols[0] == 0 && gpst.groupCols[1] == 1);
+        Console.WriteLine(gpst.groups[0].label);        // Oslo
+        int panelSlots = DataTable.DispCount(gpst);
+
+        DataTable.MoveGroup(gpst, 1, 0);
+        DataTable.Recompute(gpst, gpcols, gpsrc);
+        Console.WriteLine(gpst.groupCols[0] == 1 && gpst.groupCols[1] == 0);
+        Console.WriteLine(gpst.groups[0].label);        // Dev
+        Console.WriteLine(DataTable.DispKind(gpst, 0) == 1 && DataTable.DispLevel(gpst, 0) == 0);
+
+        DataTable.MoveGroup(gpst, 1, 9);
+        Console.WriteLine(gpst.groupCols[0] == 0 && gpst.groupCols[1] == 1);
+        DataTable.MoveGroup(gpst, 1, 0 - 3);
+        Console.WriteLine(gpst.groupCols[0] == 1 && gpst.groupCols[1] == 0);
+        DataTable.MoveGroup(gpst, 2, 0);
+        Console.WriteLine(gpst.groupCols.Count == 2 && gpst.groupCols[0] == 1);
+
+        DataTable.UngroupOne(gpst, 1);
+        DataTable.Recompute(gpst, gpcols, gpsrc);
+        Console.WriteLine(gpst.groupCols.Count == 1 && gpst.groupCols[0] == 0);
+        Console.WriteLine(DataTable.DispCount(gpst) < panelSlots);   // one nesting less
+        Console.WriteLine(gpst.groups[0].label);        // Oslo again
+        DataTable.UngroupOne(gpst, 2);
+        Console.WriteLine(gpst.groupCols.Count == 1);
+        DataTable.UngroupOne(gpst, 0);
+        DataTable.Recompute(gpst, gpcols, gpsrc);
+        Console.WriteLine(gpst.groupCols.Count == 0);
+        Console.WriteLine(DataTable.DispCount(gpst) == 3);
+
+        DataTable.GroupByAt(gpst, 0, 0);
+        DataTable.GroupByAt(gpst, 1, 0);
+        Console.WriteLine(gpst.groupCols[0] == 1 && gpst.groupCols[1] == 0);
+        DataTable.GroupByAt(gpst, 1, 1);
+        Console.WriteLine(gpst.groupCols.Count == 2);
+        Console.WriteLine(gpst.groupCols[0] == 0 && gpst.groupCols[1] == 1);
+        Console.WriteLine(DataTable.GroupDepth(gpst, 1) == 1);
+        Console.WriteLine(DataTable.GroupDepth(gpst, 2) == 0 - 1);
+
+        List<DataRow> srows = new List<DataRow>();
+        for (int si2 = 0; si2 < 500; si2 = si2 + 1) {
+            srows.Add(Row("s" + Convert.ToString(si2), Convert.ToString(si2), ""));
+        }
+        TestServerSource ss = TestServerSource.CreateWith(srows, 25);
+        Console.WriteLine(ss.RowCount() == 0);            // nothing fetched yet
+        Console.WriteLine(ss.HasMore());                  // unknown total -> more
+        Console.WriteLine(ss.CellReady(0, 0) == false);   // unfetched row
+
+        ss.RequestBlock(0);
+        Console.WriteLine(ss.Poll());                     // folded in
+        Console.WriteLine(ss.RowCount() == 25);
+        Console.WriteLine(ss.CellReady(0, 0));
+        Console.WriteLine(ss.CellText(0, 0) == "s0");
+        Console.WriteLine(ss.CellText(24, 0) == "s24");
+        Console.WriteLine(ss.Poll() == false);            // idle afterwards
+
+        ss.RequestBlock(30);
+        Console.WriteLine(ss.Poll());
+        Console.WriteLine(ss.RowCount() == 50);
+
+        int callsBefore = TestServerSource.fetchCalls;
+        ss.RequestBlock(3);
+        Console.WriteLine(ss.Poll() == false);
+        Console.WriteLine(TestServerSource.fetchCalls == callsBefore);
+
+        for (int guard = 0; ss.HasMore() && guard < 1000; guard = guard + 1) {
+            ss.RequestNextBlock();
+            ss.Poll();
+        }
+        Console.WriteLine(ss.RowCount() == 500);          // all rows streamed
+        Console.WriteLine(ss.HasMore() == false);         // short block pinned end
+        Console.WriteLine(ss.CellText(499, 0) == "s499");
+        Console.WriteLine(ss.Poll() == false);            // idle
+
+        List<DataColumn> scols = new List<DataColumn>();
+        scols.Add(new DataColumn("name", 80));
+        scols.Add(DataColumn.Numeric("val", 80));
+        DataTableState sst = new DataTableState();
+        DataTable.EnsureInit(sst, scols, ss);
+        DataTable.SortBy(sst, 1, 1);
+        sst.dirty = true;
+        DataTable.Recompute(sst, scols, ss);
+        Console.WriteLine(sst.order.Count == 500);        // full known total
+        Console.WriteLine(sst.order[0] == 0 && sst.order[499] == 499);
+        sst.filters[1].cmpMode = 1;                       // "> 100" locally
+        sst.filters[1].cmpA = "100";
+        sst.dirty = true;
+        DataTable.Recompute(sst, scols, ss);
+        Console.WriteLine(sst.order.Count == 500);        // filter ignored
+
+        TestServerSource ks = TestServerSource.CreateWith(srows, 100);
+        ks.SetKnownTotal(500);
+        Console.WriteLine(ks.RowCount() == 500);          // total known up front
+        Console.WriteLine(ks.HasMore());                  // but nothing fetched
+        ks.RequestBlock(0);
+        Console.WriteLine(ks.Poll());
+        Console.WriteLine(ks.RowCount() == 500);          // total unchanged
+        Console.WriteLine(ks.CellReady(99, 0));
+        Console.WriteLine(ks.CellReady(499, 0) == false); // far rows unfetched
+        for (int kguard = 0; ks.HasMore() && kguard < 1000; kguard = kguard + 1) {
+            ks.RequestNextBlock();
+            ks.Poll();
+        }
+        Console.WriteLine(ks.HasMore() == false);
+        Console.WriteLine(ks.CellReady(499, 0));
+        Console.WriteLine(ks.CellText(499, 0) == "s499");
+    }
+
+    static void CheckCellTypesAndExport() {
+        DataColumn iconCol = DataColumn.IconCol("", 52);
+        Console.WriteLine(iconCol.cellType == 6);
+        Console.WriteLine(iconCol.align == 1);
+        Console.WriteLine(iconCol.sortable == false);
+        Console.WriteLine(iconCol.filterable == false);
+
+        DataColumn btnCol = DataColumn.ButtonCol("Act", 84, "pencil", "text");
+        Console.WriteLine(btnCol.cellType == 7);
+        Console.WriteLine(btnCol.align == 1);
+        Console.WriteLine(btnCol.btnIcon == "pencil");
+        Console.WriteLine(btnCol.btnClass == "text");
+        Console.WriteLine(btnCol.sortable == false);
+        Console.WriteLine(btnCol.filterable == false);
+
+        DataColumn sparkCol = DataColumn.SparklineCol("Trend", 110, true);
+        Console.WriteLine(sparkCol.cellType == 8);
+        Console.WriteLine(sparkCol.align == 1);
+        Console.WriteLine(sparkCol.sparkArea == true);
+        Console.WriteLine(sparkCol.sortable == false);
+        Console.WriteLine(sparkCol.filterable == false);
+        DataColumn sparkPlain = DataColumn.SparklineCol("Trend", 110, false);
+        Console.WriteLine(sparkPlain.sparkArea == false);
+
+        DataTableState widgetState = new DataTableState();
+        Console.WriteLine(widgetState.cellWidgets == null);
+        widgetState.cellWidgets = new TagWidgetProvider();
+        List<DataColumn> wcols = new List<DataColumn>();
+        wcols.Add(DataColumn.Text("A", 80));
+        List<DataRow> wrows = new List<DataRow>();
+        wrows.Add(Program.Row2("x", "y"));
+        DataSource wsrc = new RowListSource(wrows);
+        Console.WriteLine(widgetState.cellWidgets.Provide(null, wsrc, 0, 0, 0, 0, 80, 24) != null);
+        Console.WriteLine(widgetState.cellWidgets.Provide(null, wsrc, 0, 1, 0, 0, 80, 24) == null);
+
+        List<DataColumn> wactCols = new List<DataColumn>();
+        wactCols.Add(DataColumn.ButtonCol("Act", 84, "pencil", "text"));
+        Console.WriteLine(DataTable.IsActionCol(wactCols, 0));
+        Console.WriteLine(DataTable.IsWidgetCol(wactCols, 0));
+        wactCols.Clear();
+        wactCols.Add(DataColumn.Text("Name", 140));
+        Console.WriteLine(DataTable.IsActionCol(wactCols, 0) == false);
+        Console.WriteLine(DataTable.IsWidgetCol(wactCols, 0) == false);
+        wactCols.Clear();
+        wactCols.Add(DataColumn.WidgetSlot("Slot", 120, widgetState.cellWidgets));
+        Console.WriteLine(DataTable.IsWidgetCol(wactCols, 0));
+
+        DataTableState mst = new DataTableState();
+        List<DataColumn> mcols = new List<DataColumn>();
+        mcols.Add(DataColumn.Text("Name", 120));
+        mcols.Add(DataColumn.Text("Qty", 90));
+        List<DataRow> mrows = new List<DataRow>();
+        mrows.Add(Row("a", "1", ""));
+        mrows.Add(Row("b", "2", ""));
+        DataSource msrc = new RowListSource(mrows);
+        DataTable.EnsureInit(mst, mcols, msrc);
+        List<MenuItem> rmi = DataTable.BuildRowMenuItems(mst, mcols, msrc);
+        Console.WriteLine(rmi[0].action == DataTable.RowActCopy
+        && rmi[0].shortcut == "Ctrl+C");
+        bool hasCut = false;
+        bool hasCsv = false;
+        bool hasXlsx = false;
+        int subCount = 0;
+        for (int i = 0; i < rmi.Count; i = i + 1) {
+            if (rmi[i].action == DataTable.RowActCut) { hasCut = rmi[i].shortcut == "Ctrl+X"; }
+            if (rmi[i].children.Count == 2) {
+                subCount = subCount + 1;
+                hasCsv = rmi[i].children[0].action == DataTable.RowActExportCsv;
+                hasXlsx = rmi[i].children[1].action == DataTable.RowActExportXlsx;
+            }
+        }
+        Console.WriteLine(hasCut && hasCsv && hasXlsx && subCount == 1);
+        bool noGroupItems = true;
+        for (int i = 0; i < rmi.Count; i = i + 1) {
+            if (rmi[i].action == DataTable.RowActExpandGroups
+            || rmi[i].action == DataTable.RowActContractGroups) { noGroupItems = false; }
+        }
+        Console.WriteLine(noGroupItems);
+        DataTable.GroupBy(mst, 0);
+        rmi = DataTable.BuildRowMenuItems(mst, mcols, msrc);
+        bool hasExp = false;
+        bool hasCol = false;
+        for (int i = 0; i < rmi.Count; i = i + 1) {
+            if (rmi[i].action == DataTable.RowActExpandGroups) { hasExp = true; }
+            if (rmi[i].action == DataTable.RowActContractGroups) { hasCol = true; }
+        }
+        Console.WriteLine(hasExp && hasCol);
+        DataTable.Ungroup(mst);
+        RoSource roSrc = new RoSource();
+        DataTableState rst = new DataTableState();
+        List<DataColumn> rcols = new List<DataColumn>();
+        rcols.Add(DataColumn.Text("A", 80));
+        DataTable.EnsureInit(rst, rcols, roSrc);
+        rmi = DataTable.BuildRowMenuItems(rst, rcols, roSrc);
+        bool noUndo = true;
+        for (int i = 0; i < rmi.Count; i = i + 1) {
+            if (rmi[i].action == DataTable.RowActUndo) { noUndo = false; }
+        }
+        Console.WriteLine(roSrc.CanInsert() == false && noUndo);
+        DataTable.Journal(rst, RowEdit.Cell(0, 0, "ro", "edited"));
+        rmi = DataTable.BuildRowMenuItems(rst, rcols, roSrc);
+        bool hasUndo = false;
+        for (int i = 0; i < rmi.Count; i = i + 1) {
+            if (rmi[i].action == DataTable.RowActUndo) { hasUndo = true; }
+        }
+        Console.WriteLine(hasUndo);
+        DataTableState qst = new DataTableState();
+        List<DataColumn> qcols = new List<DataColumn>();
+        qcols.Add(DataColumn.Text("A", 80));
+        qcols.Add(DataColumn.Text("B", 120));
+        List<DataRow> qrows = new List<DataRow>();
+        qrows.Add(Row("x", "1", ""));
+        qrows.Add(Row("y", "2", ""));
+        DataSource qsrc = new RowListSource(qrows);
+        DataTable.EnsureInit(qst, qcols, qsrc);
+        DataTable.SortBy(qst, 0, 2);
+        qst.filters[1].topMode = 1;
+        qst.filters[1].topN = 1;
+        DataTable.GroupBy(qst, 1);
+        DataTable.PinColumn(qst, 0);
+        qst.colHidden[1] = true;
+        DataTable.SetAggregate(qst, 1, 1);
+        qst.cfRules[0].mode = 1;
+        qst.colWidths[0] = 555;
+        DataTable.ResetColumns(qst, qcols);
+        DataTable.Recompute(qst, qcols, qsrc);
+        Console.WriteLine(qst.sortKeys.Count == 0 && DataTable.IsGrouped(qst) == false);
+        Console.WriteLine(qst.filters[1].Active() == false
+        && DataTable.FreezeOf(qst, 0) == 0);
+        Console.WriteLine(qst.colHidden[1] == false && qst.aggMode[1] == 0
+        && qst.showSummary == false);
+        Console.WriteLine(qst.cfRules[0].mode == 0 && qst.colWidths[0] == 80);
+        DataTableState cst = new DataTableState();
+        List<DataColumn> ccols = new List<DataColumn>();
+        ccols.Add(DataColumn.Text("A", 60));
+        ccols.Add(DataColumn.Text("B", 60));
+        ccols.Add(DataColumn.Text("C", 60));
+        List<DataRow> crows = new List<DataRow>();
+        crows.Add(Row("a", "b", "c"));
+        crows.Add(Row("1", "2", "3"));
+        DataSource csrc = new RowListSource(crows);
+        DataTable.EnsureInit(cst, ccols, csrc);
+        DataTable.Recompute(cst, ccols, csrc);
+        cst.rangeR0 = 0;
+        cst.rangeR1 = 1;
+        cst.rangeC0 = 0;
+        cst.rangeC1 = 2;
+        string clipFull = DataTable.CopyText(cst, ccols, csrc);
+        List<DataColumn> ccolsNarrow = new List<DataColumn>();
+        ccolsNarrow.Add(ccols[0]);
+        ccolsNarrow.Add(ccols[1]);
+        string clipNarrow = DataTable.CopyText(cst, ccolsNarrow, csrc);
+        Console.WriteLine(DataTable.SplitTabs(DataTable.SplitLines(clipFull)[0]).Count == 3);
+        Console.WriteLine(DataTable.SplitTabs(DataTable.SplitLines(clipNarrow)[0]).Count == 2);
+
+        // ---- TreeGrid 递归 Rollup (Sum, Avg, Min, Max, Count) 自动化回归断言 ----
+        List<DataColumn> treeCols = new List<DataColumn>();
+        treeCols.Add(DataColumn.Field(new DataColumn("id", 60), "id"));
+        treeCols.Add(DataColumn.Field(new DataColumn("parentId", 60), "parentId"));
+        treeCols.Add(DataColumn.Field(new DataColumn("name", 100), "name"));
+        treeCols.Add(DataColumn.Field(DataColumn.Numeric("cost", 80), "cost"));
+        List<DataRow> treeRawRows = new List<DataRow>();
+        DataRow tr1 = new DataRow(); tr1.Push("1"); tr1.Push(""); tr1.Push("HQ"); tr1.Push("0");
+        DataRow tr2 = new DataRow(); tr2.Push("2"); tr2.Push("1"); tr2.Push("DeptA"); tr2.Push("0");
+        DataRow tr3 = new DataRow(); tr3.Push("3"); tr3.Push("1"); tr3.Push("DeptB"); tr3.Push("50");
+        DataRow tr4 = new DataRow(); tr4.Push("4"); tr4.Push("2"); tr4.Push("Team1"); tr4.Push("30");
+        DataRow tr5 = new DataRow(); tr5.Push("5"); tr5.Push("2"); tr5.Push("Team2"); tr5.Push("20");
+        treeRawRows.Add(tr1); treeRawRows.Add(tr2); treeRawRows.Add(tr3); treeRawRows.Add(tr4); treeRawRows.Add(tr5);
+        RowListSource treeSrc = new RowListSource(treeRawRows);
+        IdTreeAdapter treeInst = new IdTreeAdapter(0, 1);
+        Console.WriteLine(treeInst.RollupSum(treeSrc, 1, 3) == 50.0);
+        Console.WriteLine(treeInst.RollupAvg(treeSrc, 1, 3) == 25.0);
+        Console.WriteLine(treeInst.RollupMin(treeSrc, 1, 3) == 20.0);
+        Console.WriteLine(treeInst.RollupMax(treeSrc, 1, 3) == 30.0);
+        Console.WriteLine(treeInst.RollupCount(treeSrc, 1) == 2);
+        Console.WriteLine(DataTable.TreeRollupSum(treeInst, treeSrc, 0, 3) == 100.0);
+        double treeHqAvg = DataTable.TreeRollupAvg(treeInst, treeSrc, 0, 3);
+        Console.WriteLine(treeHqAvg >= 33.33 && treeHqAvg <= 33.34);
+        Console.WriteLine(DataTable.TreeRollupCount(treeInst, treeSrc, 0) == 3);
+
+        // ---- 原生 Visual Tree 非泛型控件 DataTableControl 回归断言 ----
+        DataTableControl dtCtrl = new DataTableControl(treeCols, treeSrc);
+        Console.WriteLine(dtCtrl.Kind() == "DataTableControl");
+        Console.WriteLine(dtCtrl.StyleType() == "datatable");
+        Console.WriteLine(dtCtrl.State() != null);
+        Console.WriteLine(dtCtrl.columns.Count == 4);
+
+        // ---- 通用标准二进制 MessagePack 布局持久化与单行 Token 往返断言 ----
+        DataTableState mpSt = new DataTableState();
+        DataTable.EnsureInit(mpSt, treeCols, treeSrc);
+        mpSt.colWidths[2] = 188;
+        mpSt.aggMode[3] = 1; // Sum
+        byte[] mpBytes = DataTable.SaveLayoutMsgPack(mpSt, treeCols);
+        string mpTok = DataTable.SaveLayoutToken(mpSt, treeCols);
+        Console.WriteLine(mpBytes != null && mpBytes.Length > 0);
+        Console.WriteLine(mpTok != null && mpTok.Length > 0);
+
+        DataTableState mpSt2 = new DataTableState();
+        DataTable.EnsureInit(mpSt2, treeCols, treeSrc);
+        Console.WriteLine(DataTable.LoadLayoutMsgPack(mpSt2, treeCols, mpBytes));
+        Console.WriteLine(mpSt2.colWidths[2] == 188);
+        Console.WriteLine(mpSt2.aggMode[3] == 1);
+
+        DataTableState mpSt3 = new DataTableState();
+        DataTable.EnsureInit(mpSt3, treeCols, treeSrc);
+        Console.WriteLine(DataTable.LoadLayoutToken(mpSt3, treeCols, mpTok));
+        Console.WriteLine(mpSt3.colWidths[2] == 188);
+        Console.WriteLine(mpSt3.aggMode[3] == 1);
+
+        // ---- 自动单元格相邻合并 AutoCellSpanModel 断言 ----
+        AutoCellSpanModel autoSpan = new AutoCellSpanModel();
+        autoSpan.AddColumn(1);
+        Console.WriteLine(autoSpan.IsMergeCol(1));
+        Console.WriteLine(autoSpan.IsMergeCol(0) == false);
+        CellSpan mSpan1 = autoSpan.GetSpan(treeSrc, 1, 1);
+        Console.WriteLine(mSpan1.rowSpan == 2 && mSpan1.colSpan == 1);
+        CellSpan mSpan2 = autoSpan.GetSpan(treeSrc, 2, 1);
+        Console.WriteLine(mSpan2.IsCovered());
+        CellSpan mSpan3 = autoSpan.GetSpan(treeSrc, 3, 1);
+        Console.WriteLine(mSpan3.rowSpan == 2 && mSpan3.colSpan == 1);
+        CellSpan mSpan4 = autoSpan.GetSpan(treeSrc, 4, 1);
+        Console.WriteLine(mSpan4.IsCovered());
+
+        // ---- 多选项卡主从明细 TabbedDetailProvider 断言 ----
+        TabbedDetailProvider tabDetail = new TabbedDetailProvider(4);
+        tabDetail.AddTab("Tab1", (App app, DataSource s, int r) => Panel.Column());
+        tabDetail.AddTab("Tab2", (App app, DataSource s, int r) => Panel.Column());
+        Console.WriteLine(tabDetail.Slots(treeSrc, 0) == 4);
+        Control tabCtl = tabDetail.ProvideControl(null, treeSrc, 0, 0, 0, 300, 150);
+        Console.WriteLine(tabCtl != null && (tabCtl is Tabs));
+        if (tabCtl != null && (tabCtl is Tabs)) {
+            Tabs tabObj = (Tabs)tabCtl;
+            Console.WriteLine(tabObj.Count() == 2);
+        }
+    }
+}
+
+class RoSource : DataSource {
+    override int RowCount() { return 2; }
+    override string CellText(int row, int col) { return "ro"; }
+}
+
+class TestStyler : CellStyler {
+    override int RowBg(DataSource src, int row) {
+        if (src.CellText(row, 1) == "Overdue") { return DataTable.Rgb(255, 0, 0); }
+        return 0;
+    }
+    override int RowFg(DataSource src, int row) {
+        if (src.CellText(row, 1) == "Overdue") { return DataTable.Rgb(255, 255, 255); }
+        return 0;
+    }
+    override int CellBg(DataSource src, int row, int col) {
+        if (col == 1 && src.CellText(row, 1) == "Overdue") { return DataTable.Rgb(0, 0, 255); }
+        return 0;
+    }
+    override int CellFg(DataSource src, int row, int col) {
+        if (col == 1 && src.CellText(row, 1) == "Overdue") { return DataTable.Rgb(255, 0, 0); }
+        return 0;
+    }
+}
+
+class FixedDetail : DetailProvider {
+    override int Slots(DataSource src, int row) { return 2; }
+}
+
+class TestKeyProvider : RowKeyProvider {
+    override RowKey Key(DataSource src, int row) { return RowKey.Of(src.CellText(row, 0)); }
+}
+
+class PerRowDetail : DetailProvider {
+    override int Slots(DataSource src, int row) {
+        if (row == 0) { return 1; }
+        return 3;
+    }
+    override bool CanExpand(DataSource src, int row) { return row != 2; }
+}
+
+class ZeroDetail : DetailProvider {
+    override int Slots(DataSource src, int row) { return 0; }
+}
+
+class TestServerSource : ServerDataSource {
+    static List<DataRow> serverRows;
+    static int fetchCalls;
+
+    static TestServerSource CreateWith(List<DataRow> rows, int blockSize) {
+        TestServerSource s = new TestServerSource();
+        s.Setup(blockSize);
+        TestServerSource.serverRows = rows;
+        TestServerSource.fetchCalls = 0;
+        return s;
+    }
+
+    override int FillBlock(int start, int count, List<DataRow> dst) {
+        TestServerSource.fetchCalls = TestServerSource.fetchCalls + 1;
+        int n = 0;
+        int i = start;
+        for (; i < TestServerSource.serverRows.Count && n < count; n = n + 1) {
+            dst.Add(TestServerSource.serverRows[i]);
+            i = i + 1;
+        }
+        return n;
+    }
+}
+
+class TagWidgetProvider : CellWidgetProvider {
+    static int provides;
+
+    override Control Provide(App app, DataSource src, int row, int col,
+    int x, int y, int w, int h) {
+        TagWidgetProvider.provides = TagWidgetProvider.provides + 1;
+        if (col != 0) { return null; }
+        Button b = new Button("tag-" + Convert.ToString(row));
+        b.Class = "small text";
+        return b;
+    }
+}

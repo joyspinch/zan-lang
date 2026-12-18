@@ -1,0 +1,416 @@
+using System;
+using System.IO;
+using System.Threading;
+
+namespace Zan.Net.Http.Client;
+
+public class SseSink {
+    private string path;
+    private string donePath;
+    private FileStream fp;
+    // 分段保存 chunk 避免长流每拍 buf+=piece 造成 O(n²) 拷贝，也便于 Since 增量读取。
+    private List<string> parts;
+    private int cut;
+    private string attempt;
+    private string done;
+    private int total;
+    private bool aborted;
+    private bool overflowed;
+    private int maxBytes;
+    private int responseStatus;
+    private string responseHeaders;
+    private string responseErrorBody;
+    private Gate ready;
+    private nint lockHandle;
+
+    private static FileStream TryOpenFile(string p, string mode) {
+        try {
+            return FileStream.Open(p, mode);
+        } catch (Exception _e) {
+            return null;
+        }
+    }
+
+    private static SseSink Create(string outFile, string doneFile) {
+        SseSink s = new SseSink();
+        s.path = outFile;
+        s.donePath = doneFile;
+        s.fp = null;
+        s.parts = new List<string>();
+        s.cut = 0;
+        s.attempt = "";
+        s.done = "";
+        s.total = 0;
+        s.aborted = false;
+        s.overflowed = false;
+        s.maxBytes = 0;
+        s.responseStatus = 0;
+        s.responseHeaders = "";
+        s.responseErrorBody = "";
+        s.lockHandle = Mutex.Create();
+        s.ready = new Gate();
+        return s;
+    }
+
+    public static SseSink ToFile(string outFile, string doneFile) { return SseSink.Create(outFile, doneFile); }
+    public static SseSink ToMemory() { return SseSink.Create("", ""); }
+
+    public void Begin() {
+        FileStream newFp = null;
+        if (this.path != "") {
+            FileStream t = SseSink.TryOpenFile(this.path, "wb");
+            if (t != null) { t.Close(); }
+            newFp = SseSink.TryOpenFile(this.path, "ab");
+        }
+        nint lk = this.lockHandle;
+        if (lk == 0) {
+            if (newFp != null) { newFp.Close(); }
+            return;
+        }
+        Mutex.Lock(lk);
+        if (this.fp != null) { this.fp.Close(); this.fp = null; }
+        this.fp = newFp;
+        this.parts = new List<string>();
+        this.cut = 0;
+        this.attempt = "";
+        this.done = "";
+        this.total = 0;
+        this.aborted = false;
+        this.overflowed = false;
+        this.maxBytes = 0;
+        this.responseStatus = 0;
+        this.responseHeaders = "";
+        this.responseErrorBody = "";
+        Mutex.Unlock(lk);
+    }
+
+    public void SetMaxBytes(int bytes) {
+        nint lk = this.lockHandle;
+        if (lk == 0) { return; }
+        Mutex.Lock(lk);
+        this.maxBytes = bytes > 0 ? bytes : 0;
+        Mutex.Unlock(lk);
+    }
+
+    public void Write(string piece) { this.TryWrite(piece); }
+
+    public bool TryWrite(string piece) {
+        if (piece == null || piece.Length == 0) { return true; }
+        nint lk = this.lockHandle;
+        if (lk == 0) { return false; }
+        bool signal = false;
+        bool overflow = false;
+        int limit = 0;
+        Mutex.Lock(lk);
+        bool stopped = this.aborted || this.overflowed || this.attempt.Length > 0;
+        int maxCap = this.maxBytes > 0 ? this.maxBytes : 1073741824;
+        if (!stopped && this.total > maxCap - piece.Length) {
+            this.overflowed = true;
+            overflow = true;
+            limit = maxCap;
+        } else if (!stopped && this.path != "") {
+            if (this.fp != null) {
+                this.fp.WriteFrom((nint)piece, piece.Length);
+                this.total = this.total + piece.Length;
+            }
+            Mutex.Unlock(lk);
+            return true;
+        } else if (!stopped) {
+            this.parts.Add(piece);
+            this.total = this.total + piece.Length;
+            signal = true;
+        }
+        Mutex.Unlock(lk);
+        if (overflow) {
+            this.Finish("err: stream exceeds " + Convert.ToString(limit) + " bytes");
+            return false;
+        }
+        if (signal && this.ready != null) { this.ready.Signal(); }
+        return !stopped;
+    }
+
+    private void StopWith(bool isAbort, string marker) {
+        nint lk = this.lockHandle;
+        if (lk == 0) { return; }
+        Mutex.Lock(lk);
+        bool already = this.aborted || this.overflowed || this.attempt.Length > 0;
+        if (!already) {
+            if (isAbort) { this.aborted = true; }
+            else { this.overflowed = true; }
+        }
+        Mutex.Unlock(lk);
+        if (!already) { this.Finish(marker); }
+    }
+
+    public void Abort() { this.StopWith(true, "err: cancelled"); }
+    public void Overflow() { this.StopWith(false, "err: stream limit exceeded"); }
+
+    public bool Aborted() {
+        nint lk = this.lockHandle;
+        if (lk == 0) { return true; }
+        Mutex.Lock(lk);
+        try {
+            return this.aborted;
+        } finally {
+            Mutex.Unlock(lk);
+        }
+    }
+
+    public bool Overflowed() {
+        nint lk = this.lockHandle;
+        if (lk == 0) { return this.overflowed; }
+        Mutex.Lock(lk);
+        try {
+            return this.overflowed;
+        } finally {
+            Mutex.Unlock(lk);
+        }
+    }
+
+    public void SetResponse(int status, string headers, string errorBody) {
+        nint lk = this.lockHandle;
+        if (lk == 0) { return; }
+        Mutex.Lock(lk);
+        try {
+            this.responseStatus = status;
+            this.responseHeaders = headers;
+            this.responseErrorBody = errorBody;
+        } finally {
+            Mutex.Unlock(lk);
+        }
+    }
+
+    public int ResponseStatus() {
+        nint lk = this.lockHandle;
+        if (lk == 0) { return this.responseStatus; }
+        Mutex.Lock(lk);
+        try {
+            return this.responseStatus;
+        } finally {
+            Mutex.Unlock(lk);
+        }
+    }
+
+    public string ResponseHeaders() {
+        nint lk = this.lockHandle;
+        if (lk == 0) { return this.responseHeaders; }
+        Mutex.Lock(lk);
+        try {
+            return this.responseHeaders;
+        } finally {
+            Mutex.Unlock(lk);
+        }
+    }
+
+    public string ResponseErrorBody() {
+        nint lk = this.lockHandle;
+        if (lk == 0) { return this.responseErrorBody; }
+        Mutex.Lock(lk);
+        try {
+            return this.responseErrorBody;
+        } finally {
+            Mutex.Unlock(lk);
+        }
+    }
+
+    // 调用者必须已持有 lockHandle。
+    private string Join(int from) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = from; i < this.parts.Count; i = i + 1) {
+            sb.Append(this.parts[i]);
+        }
+        return sb.ToString();
+    }
+
+    public void Finish(string marker) {
+        nint lk = this.lockHandle;
+        if (lk == 0) { return; }
+        bool already = false;
+        Mutex.Lock(lk);
+        try {
+            if (this.attempt.Length > 0) {
+                already = true;
+            } else {
+                if (this.fp != null) { this.fp.Close(); this.fp = null; }
+                this.attempt = marker;
+                if (this.path != "") { this.done = marker; }
+            }
+        } finally {
+            Mutex.Unlock(lk);
+        }
+        if (already) { return; }
+        if (this.donePath != "") {
+            FileStream dp = SseSink.TryOpenFile(this.donePath, "ab");
+            if (dp != null) {
+                try {
+                    if (marker != null && marker.Length > 0) {
+                        dp.WriteFrom((nint)marker, marker.Length);
+                    }
+                } finally {
+                    dp.Close();
+                }
+            }
+        }
+        Gate gate = this.ready;
+        if (gate != null) { gate.Signal(); }
+    }
+
+    public string Attempt() {
+        nint lk = this.lockHandle;
+        if (lk == 0) { return this.attempt; }
+        Mutex.Lock(lk);
+        try {
+            return this.attempt;
+        } finally {
+            Mutex.Unlock(lk);
+        }
+    }
+
+    public void Publish(string marker) {
+        nint lk = this.lockHandle;
+        if (lk == 0) { return; }
+        Mutex.Lock(lk);
+        try {
+            this.done = marker;
+        } finally {
+            Mutex.Unlock(lk);
+        }
+    }
+
+    public string All() {
+        nint lk = this.lockHandle;
+        if (lk == 0) { return ""; }
+        Mutex.Lock(lk);
+        try {
+            return this.Join(0);
+        } finally {
+            Mutex.Unlock(lk);
+        }
+    }
+
+    // 仅复制自上次 Since 以来新增的片段，保留历史内容供 All 读取。
+    public string Since() {
+        nint lk = this.lockHandle;
+        if (lk == 0) { return ""; }
+        Mutex.Lock(lk);
+        try {
+            string s = this.Join(this.cut);
+            this.cut = this.parts.Count;
+            return s;
+        } finally {
+            Mutex.Unlock(lk);
+        }
+    }
+
+    public string Take() {
+        nint lk = this.lockHandle;
+        if (lk == 0) { return ""; }
+        Mutex.Lock(lk);
+        try {
+            string s = this.Join(0);
+            this.parts.Clear();
+            this.cut = 0;
+            return s;
+        } finally {
+            Mutex.Unlock(lk);
+        }
+    }
+
+    private async SseDelivery TakeCoCore(int timeoutMs, bool withTimeout) {
+        while (true) {
+            nint lk = this.lockHandle;
+            if (lk == 0) {
+                SseDelivery closed = new SseDelivery();
+                closed.data = "";
+                closed.finished = true;
+                return closed;
+            }
+            bool has = false;
+            bool fin = false;
+            string s = "";
+            Gate gate = null;
+            Mutex.Lock(lk);
+            try {
+                has = this.parts.Count > 0;
+                fin = this.attempt.Length > 0;
+                if (has) {
+                    s = this.Join(0);
+                    this.parts.Clear();
+                    this.cut = 0;
+                }
+                gate = this.ready;
+            } finally {
+                Mutex.Unlock(lk);
+            }
+            if (has || fin) {
+                SseDelivery d = new SseDelivery();
+                d.data = s;
+                d.finished = fin;
+                return d;
+            }
+            if (gate == null) {
+                SseDelivery closed = new SseDelivery();
+                closed.data = "";
+                closed.finished = true;
+                return closed;
+            }
+            if (withTimeout) {
+                await gate.Wait(timeoutMs);
+            } else {
+                if (!await gate.Wait()) {
+                    SseDelivery closed = new SseDelivery();
+                    closed.data = "";
+                    closed.finished = true;
+                    return closed;
+                }
+            }
+        }
+    }
+
+    public async SseDelivery TakeCo() { return await this.TakeCoCore(0, false); }
+    public async SseDelivery TakeCo(int timeoutMs) { return await this.TakeCoCore(timeoutMs, true); }
+
+    public string Done() {
+        nint lk = this.lockHandle;
+        if (lk == 0) { return this.done; }
+        Mutex.Lock(lk);
+        try {
+            return this.done;
+        } finally {
+            Mutex.Unlock(lk);
+        }
+    }
+
+    public int Total() {
+        nint lk = this.lockHandle;
+        if (lk == 0) { return this.total; }
+        Mutex.Lock(lk);
+        try {
+            return this.total;
+        } finally {
+            Mutex.Unlock(lk);
+        }
+    }
+
+    // 不提前 Close ready 门：TakeCo(timeoutMs) 遗留的看门狗协程到期仍会 signal，交由 ARC 随 sink 回收。
+    public void Dispose() {
+        Gate gate = this.ready;
+        this.ready = null;
+        nint lk = this.lockHandle;
+        if (lk != 0) {
+            this.lockHandle = 0;
+            Mutex.Lock(lk);
+            try {
+                this.aborted = true;
+                if (this.fp != null) { this.fp.Close(); this.fp = null; }
+            } finally {
+                Mutex.Unlock(lk);
+            }
+            Mutex.Destroy(lk);
+        } else if (this.fp != null) {
+            this.fp.Close();
+            this.fp = null;
+        }
+        if (gate != null) { gate.SignalAll(); }
+    }
+}

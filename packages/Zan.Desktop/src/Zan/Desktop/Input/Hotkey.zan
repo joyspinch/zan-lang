@@ -1,0 +1,644 @@
+using System;
+using System.Threading;
+
+namespace Zan.Desktop.Input;
+
+// 通过 RegisterHotKey 实现全局热键。后台线程注册
+// 组合键（hwnd = 0，因此 WM_HOTKEY 消息会投递到该线程的队列），
+// 并泵取 GetMessage；回调在该线程上运行。
+// ...
+// Hotkey.Unregister();
+// 组合键语法：修饰键用 '+' 连接，后跟一个来自
+// <see cref="Keyboard.VK"/> 的键名（不区分大小写），如 "Ctrl+Alt+F2"、
+// "Shift+Esc"。同一时刻只能有一个热键生效；注册另一个之前先 Unregister。
+// 回调必须是静态方法（不能捕获状态）。
+// 非 Windows 版本暴露相同 API 并抛出
+// 跨平台原生实现。
+public class Hotkey {
+    // Register(int, int, ...) 接受的修饰键位 MOD_ALT(0x0001)。
+    public static int ModAlt() { return 0x0001; }
+    // 修饰键位 MOD_CONTROL(0x0002)。
+    public static int ModCtrl() { return 0x0002; }
+    // 修饰键位 MOD_SHIFT(0x0004)。
+    public static int ModShift() { return 0x0004; }
+    // 修饰键位 MOD_WIN(0x0008)。
+    public static int ModWin() { return 0x0008; }
+
+    #if WINDOWS || LINUX || MACOS
+    static int hotkeyId;
+    static int hotkeyMods;
+    static int hotkeyVk;
+    static int registered;
+    static int wantExit;
+    static int threadFailed;
+    static HotkeyCallback callback;
+
+    // 多热键槽位管理（独立于单槽位 API，支持同时注册多个全局快捷键）。
+    // 使用静态 .rodata 字符串作为监控锁，避免进程级堆对象在 --check-leaks 下常驻。
+    static object slotOpLock = new object();
+    static object slotMapLock = new object();
+    static Dict<int, HotkeyCallback> slotCallbacks;
+    static int nextSlotId = 0x5B00;
+    static int slotPumpRunning;
+    static int slotPumpWantExit;
+    static int slotPendingId;
+    static int slotPendingMods;
+    static int slotPendingVk;
+    static int slotPendingDone;
+    static int slotPendingOk;
+    // 事件驱动状态握手锁与惰性等待队列（静态 .rodata 锁避免常驻堆对象）。
+    static object stateLock = new object();
+    static List<Semaphore> syncWaiters;
+    static List<Gate> asyncWaiters;
+
+    private static bool IsStateReadyLocked(int kind) {
+        if (kind == 1) { return Hotkey.registered != 0 || Hotkey.threadFailed != 0; }
+        if (kind == 2) { return Hotkey.registered == 0; }
+        if (kind == 3) { return Hotkey.slotPumpRunning != 0; }
+        if (kind == 4) { return Hotkey.slotPendingDone != 0 || Hotkey.slotPumpRunning == 0; }
+        if (kind == 5) { return Hotkey.slotPumpRunning == 0; }
+        return true;
+    }
+
+    private static void NotifyStateLocked() {
+        if (Hotkey.syncWaiters != null) {
+            for (int i = 0; i < Hotkey.syncWaiters.Count; i = i + 1) {
+                Hotkey.syncWaiters[i].Release();
+            }
+            Hotkey.syncWaiters.Clear();
+            Hotkey.syncWaiters = null;
+        }
+        if (Hotkey.asyncWaiters != null) {
+            for (int i = 0; i < Hotkey.asyncWaiters.Count; i = i + 1) {
+                Hotkey.asyncWaiters[i].Signal();
+            }
+            Hotkey.asyncWaiters.Clear();
+            Hotkey.asyncWaiters = null;
+        }
+    }
+
+    private static void WaitStateSync(int kind, int timeoutMs) {
+        long deadline = Stopwatch.GetMilliseconds() + (long)timeoutMs;
+        while (true) {
+            Semaphore waiter = null;
+            lock (Hotkey.stateLock) {
+                if (Hotkey.IsStateReadyLocked(kind)) { return; }
+                long rem = deadline - Stopwatch.GetMilliseconds();
+                if (rem <= 0) { return; }
+                waiter = new Semaphore(0, 1);
+                if (Hotkey.syncWaiters == null) { Hotkey.syncWaiters = new List<Semaphore>(); }
+                Hotkey.syncWaiters.Add(waiter);
+            }
+            try {
+                long rem = deadline - Stopwatch.GetMilliseconds();
+                if (rem > 0) {
+                    int ms = rem > 2147483647L ? 2147483647 : (int)rem;
+                    waiter.WaitOne(ms);
+                }
+            } finally {
+                lock (Hotkey.stateLock) {
+                    if (Hotkey.syncWaiters != null) {
+                        for (int i = Hotkey.syncWaiters.Count - 1; i >= 0; i = i - 1) {
+                            if (Hotkey.syncWaiters[i] == waiter) {
+                                Hotkey.syncWaiters.RemoveAt(i);
+                                break;
+                            }
+                        }
+                        if (Hotkey.syncWaiters.Count == 0) { Hotkey.syncWaiters = null; }
+                    }
+                }
+                waiter.Dispose();
+            }
+        }
+    }
+
+    private static async Task WaitStateAsync(int kind, int timeoutMs) {
+        long deadline = Stopwatch.GetMilliseconds() + (long)timeoutMs;
+        while (true) {
+            Gate waiter = null;
+            lock (Hotkey.stateLock) {
+                if (Hotkey.IsStateReadyLocked(kind)) { return; }
+                long rem = deadline - Stopwatch.GetMilliseconds();
+                if (rem <= 0) { return; }
+                waiter = new Gate();
+                if (Hotkey.asyncWaiters == null) { Hotkey.asyncWaiters = new List<Gate>(); }
+                Hotkey.asyncWaiters.Add(waiter);
+            }
+            try {
+                long rem = deadline - Stopwatch.GetMilliseconds();
+                if (rem > 0) {
+                    int ms = rem > 2147483647L ? 2147483647 : (int)rem;
+                    await waiter.Wait(ms);
+                }
+            } finally {
+                lock (Hotkey.stateLock) {
+                    if (Hotkey.asyncWaiters != null) {
+                        for (int i = Hotkey.asyncWaiters.Count - 1; i >= 0; i = i - 1) {
+                            if (Hotkey.asyncWaiters[i] == waiter) {
+                                Hotkey.asyncWaiters.RemoveAt(i);
+                                break;
+                            }
+                        }
+                        if (Hotkey.asyncWaiters.Count == 0) { Hotkey.asyncWaiters = null; }
+                    }
+                }
+                waiter.Close();
+            }
+        }
+    }
+    #endif
+    #if WINDOWS
+    [DllImport("user32", EntryPoint = "RegisterHotKey")]
+    private static extern int RegisterHotKey(nint hwnd, int id, int mods, int vk);
+
+    [DllImport("user32", EntryPoint = "UnregisterHotKey")]
+    private static extern int UnregisterHotKey(nint hwnd, int id);
+
+    [DllImport("user32", EntryPoint = "GetMessageW")]
+    private static extern int GetMessageW(nint msg, nint hwnd, int min, int max);
+
+    [DllImport("user32", EntryPoint = "PeekMessageW")]
+    private static extern int PeekMessageW(nint msg, nint hwnd, int min, int max, int removeMsg);
+
+    [DllImport("user32", EntryPoint = "PostThreadMessageW")]
+    private static extern int PostThreadMessageW(int threadId, int msg, nint wp, nint lp);
+
+    [DllImport("kernel32", EntryPoint = "GetCurrentThreadId")]
+    private static extern int GetCurrentThreadId();
+
+    static int hotkeyThreadId;
+    static int slotThreadId;
+    #elif LINUX && !ANDROID && !OHOS
+    private static int NativeRegister(int id, int mods, int vk) { return LinuxX11Input.RegisterHotkey(id, mods, vk); }
+    private static int NativeUnregister(int id) { return LinuxX11Input.UnregisterHotkey(id); }
+    private static int NativeNextEvent(int timeoutMs) { return LinuxX11Input.NextHotkeyEvent(timeoutMs); }
+    #elif MACOS
+    private static int NativeRegister(int id, int mods, int vk) { return MacCocoaInput.RegisterHotkey(id, mods, vk); }
+    private static int NativeUnregister(int id) { return MacCocoaInput.UnregisterHotkey(id); }
+    private static int NativeNextEvent(int timeoutMs) { return MacCocoaInput.NextHotkeyEvent(timeoutMs); }
+    #endif
+
+    // 从 "Ctrl+Shift+A" 形式的组合键注册热键。组合键生效时
+    // 返回 true；已注册其他热键或组合键格式错误
+    // （或已被其他程序占用）时返回 false。
+    public static bool Register(string combo, HotkeyCallback cb) {
+        if (combo == null) { return false; }
+        int mods = 0;
+        string rest = combo;
+        int plus = rest.IndexOf("+", 0);
+        while (plus >= 0) {
+            string seg = rest.Substring(0, plus);
+            rest = rest.Substring(plus + 1, rest.Length - plus - 1);
+            string up = seg.ToUpper();
+            if (up == "CTRL" || up == "CONTROL") { mods = mods | 2; }
+            else if (up == "SHIFT") { mods = mods | 4; }
+            else if (up == "ALT") { mods = mods | 1; }
+            else if (up == "WIN" || up == "META") { mods = mods | 8; }
+            else { return false; }  // 修饰键段必须是修饰键
+            plus = rest.IndexOf("+", 0);
+        }
+        int vk = Keyboard.VK(rest);
+        if (vk == 0) { return false; }
+        return Hotkey.Register(vk, mods, cb);
+    }
+
+    // 异步注册全局热键（协程驱动，非阻塞等待）。
+    public static async Task<bool> RegisterAsync(int vk, int mods, HotkeyCallback cb) {
+        #if WINDOWS || LINUX || MACOS
+        if (!Hotkey.StartHotkeyThread(vk, mods, cb)) { return false; }
+        await Hotkey.WaitStateAsync(1, 2000);
+        return Hotkey.FinishStart();
+        #else
+        return Hotkey.Register(vk, mods, cb);
+        #endif
+    }
+
+    // 从 VK 码和修饰键位注册热键（参见
+    // <see cref="ModCtrl"/> 等）。组合键生效时返回 true。
+    public static bool Register(int vk, int mods, HotkeyCallback cb) {
+        #if WINDOWS || LINUX || MACOS
+        if (!Hotkey.StartHotkeyThread(vk, mods, cb)) { return false; }
+        Hotkey.WaitStateSync(1, 500);
+        return Hotkey.FinishStart();
+        #else
+        throw new PlatformNotSupportedException(
+            "Global hotkeys are only supported on Windows, Linux, and macOS.");
+        #endif
+    }
+
+    // 注销当前生效的热键并等待其线程退出；
+    // 未注册任何热键时调用也安全。
+    public static void Unregister() {
+        #if WINDOWS || LINUX || MACOS
+        if (!Hotkey.SignalStop()) { return; }
+        Hotkey.WaitStateSync(2, 500);
+        Hotkey.FinishStop();
+        #else
+        return;
+        #endif
+    }
+
+    // 异步注销当前生效的热键并等待其线程退出（协程驱动，非阻塞等待）。
+    public static async Task UnregisterAsync() {
+        #if WINDOWS || LINUX || MACOS
+        if (!Hotkey.SignalStop()) { return; }
+        await Hotkey.WaitStateAsync(2, 2000);
+        Hotkey.FinishStop();
+        #else
+        return Task.CompletedTask;
+        #endif
+    }
+
+    #if WINDOWS || LINUX || MACOS
+    private static bool StartHotkeyThread(int vk, int mods, HotkeyCallback cb) {
+        if (Hotkey.registered != 0) { return false; }
+        Hotkey.callback = cb;
+        Hotkey.hotkeyVk = vk;
+        Hotkey.hotkeyMods = mods;
+        Hotkey.wantExit = 0;
+        lock (Hotkey.stateLock) { Hotkey.threadFailed = 0; }
+        #if WINDOWS
+        bool started = Thread.Start(Hotkey.HotkeyThreadEntry);
+        #else
+        bool started = Thread.Start(Hotkey.PosixHotkeyThreadEntry);
+        #endif
+        if (!started) {
+            Hotkey.callback = null;
+            return false;
+        }
+        return true;
+    }
+
+    private static bool FinishStart() {
+        if (Hotkey.registered == 0) {
+            Hotkey.callback = null;
+            return false;  // 组合键已被其他程序占用
+        }
+        return true;
+    }
+
+    private static bool SignalStop() {
+        if (Hotkey.registered == 0) { return false; }
+        Hotkey.wantExit = 1;
+        #if WINDOWS
+        Hotkey.PostThreadMessageW(Hotkey.hotkeyThreadId, 0x0012 /*WM_QUIT*/, 0, 0);
+        #else
+        Hotkey.NativeUnregister(Hotkey.hotkeyId);
+        #endif
+        return true;
+    }
+
+    private static void FinishStop() {
+        Hotkey.wantExit = 0;
+        Hotkey.callback = null;
+    }
+    #endif
+
+    #if WINDOWS
+    // 运行在热键线程上：注册后泵取消息，直到 WM_HOTKEY 触发
+    // 回调；退出时注销热键。
+    private static void HotkeyThreadEntry() {
+        Hotkey.hotkeyThreadId = Hotkey.GetCurrentThreadId();
+        int id = 0x5A4E;  // 此热键槽位的任意应用 ID
+        Hotkey.hotkeyId = id;
+        if (Hotkey.RegisterHotKey(0, id, Hotkey.hotkeyMods, Hotkey.hotkeyVk)
+                == 0) {
+            lock (Hotkey.stateLock) {
+                Hotkey.threadFailed = 1;
+                Hotkey.NotifyStateLocked();
+            }
+            return;
+        }
+        lock (Hotkey.stateLock) {
+            Hotkey.registered = 1;
+            Hotkey.NotifyStateLocked();
+        }
+        nint msg = NativeMemory.Alloc(64);
+        try {
+            while (Hotkey.wantExit == 0) {
+                int r = Hotkey.GetMessageW(msg, 0, 0, 0);
+                if (r <= 0) { break; }
+                // Span<int> 索引 2 是消息 ID。
+                Span<int> m = new Span<int>(msg, 16);
+                if (m[2] == 0x0312 /*WM_HOTKEY*/) {
+                    HotkeyCallback cb = Hotkey.callback;
+                    if (cb != null) { cb(); }
+                }
+            }
+        } finally {
+            NativeMemory.Free(msg);
+            Hotkey.UnregisterHotKey(0, Hotkey.hotkeyId);
+            lock (Hotkey.stateLock) {
+                Hotkey.registered = 0;
+                Hotkey.NotifyStateLocked();
+            }
+        }
+    }
+    #elif LINUX || MACOS
+    private static void PosixHotkeyThreadEntry() {
+        int id = 0x5A4E;
+        Hotkey.hotkeyId = id;
+        if (Hotkey.NativeRegister(id, Hotkey.hotkeyMods, Hotkey.hotkeyVk) == 0) {
+            lock (Hotkey.stateLock) {
+                Hotkey.threadFailed = 1;
+                Hotkey.NotifyStateLocked();
+            }
+            return;
+        }
+        lock (Hotkey.stateLock) {
+            Hotkey.registered = 1;
+            Hotkey.NotifyStateLocked();
+        }
+        try {
+            while (Hotkey.wantExit == 0) {
+                int ev = Hotkey.NativeNextEvent(100);
+                if (ev == id) {
+                    HotkeyCallback cb = Hotkey.callback;
+                    if (cb != null) { cb(); }
+                } else if (ev < 0) {
+                    break;
+                }
+            }
+        } finally {
+            Hotkey.NativeUnregister(Hotkey.hotkeyId);
+            lock (Hotkey.stateLock) {
+                Hotkey.registered = 0;
+                Hotkey.NotifyStateLocked();
+            }
+        }
+    }
+    #endif
+
+    // 解析 "Ctrl+Shift+A" 形式组合键，返回 [vk, mods]；格式非法返回 null。
+    private static int[] ParseComboInternal(string combo) {
+        if (combo == null || combo == "") { return null; }
+        int mods = 0;
+        string rest = combo;
+        int plus = rest.IndexOf("+", 0);
+        while (plus >= 0) {
+            string seg = rest.Substring(0, plus);
+            rest = rest.Substring(plus + 1, rest.Length - plus - 1);
+            string up = seg.ToUpper();
+            if (up == "CTRL" || up == "CONTROL") { mods = mods | 2; }
+            else if (up == "SHIFT") { mods = mods | 4; }
+            else if (up == "ALT") { mods = mods | 1; }
+            else if (up == "WIN" || up == "META") { mods = mods | 8; }
+            else { return null; }
+            plus = rest.IndexOf("+", 0);
+        }
+        int vk = Keyboard.VK(rest);
+        if (vk == 0) { return null; }
+        int[] pair = new int[2];
+        pair[0] = vk;
+        pair[1] = mods;
+        return pair;
+    }
+
+    // 注册一个独立热键槽位（支持同时注册多个全局快捷键）。成功返回 >0 的槽位 ID，失败返回 0。
+    public static int RegisterSlot(string combo, HotkeyCallback cb) {
+        int[] parsed = Hotkey.ParseComboInternal(combo);
+        if (parsed == null) { return 0; }
+        return Hotkey.RegisterSlot(parsed[0], parsed[1], cb);
+    }
+
+    // 按 VK + 修饰键位注册独立热键槽位。成功返回 >0 的槽位 ID，失败返回 0。
+    public static int RegisterSlot(int vk, int mods, HotkeyCallback cb) {
+        if (vk == 0 || cb == null) { return 0; }
+        #if WINDOWS
+        lock (Hotkey.slotOpLock) {
+            if (Hotkey.slotPumpRunning == 0) {
+                Hotkey.slotPumpWantExit = 0;
+                Hotkey.slotThreadId = 0;
+                if (!Thread.Start(Hotkey.SlotPumpThreadEntry)) { return 0; }
+                Hotkey.WaitStateSync(3, 500);
+                if (Hotkey.slotPumpRunning == 0) { return 0; }
+            }
+            int id = Hotkey.nextSlotId;
+            Hotkey.nextSlotId = Hotkey.nextSlotId + 1;
+            lock (Hotkey.slotMapLock) {
+                if (Hotkey.slotCallbacks == null) { Hotkey.slotCallbacks = new Dict<int, HotkeyCallback>(); }
+                Hotkey.slotCallbacks[id] = cb;
+            }
+            Hotkey.slotPendingId = id;
+            Hotkey.slotPendingMods = mods;
+            Hotkey.slotPendingVk = vk;
+            lock (Hotkey.stateLock) {
+                Hotkey.slotPendingDone = 0;
+                Hotkey.slotPendingOk = 0;
+            }
+            int posted = Hotkey.PostThreadMessageW(Hotkey.slotThreadId, 0x8001 /*WM_APP+1*/, (nint)id, 0);
+            if (posted != 0) {
+                Hotkey.WaitStateSync(4, 500);
+            }
+            if (posted == 0 || Hotkey.slotPendingOk == 0) {
+                lock (Hotkey.slotMapLock) {
+                    if (Hotkey.slotCallbacks != null) { Hotkey.slotCallbacks.Remove(id); }
+                }
+                return 0;
+            }
+            return id;
+        }
+        #elif LINUX || MACOS
+        lock (Hotkey.slotOpLock) {
+            int id = Hotkey.nextSlotId;
+            Hotkey.nextSlotId = Hotkey.nextSlotId + 1;
+            if (Hotkey.NativeRegister(id, mods, vk) == 0) { return 0; }
+            lock (Hotkey.slotMapLock) {
+                if (Hotkey.slotCallbacks == null) { Hotkey.slotCallbacks = new Dict<int, HotkeyCallback>(); }
+                Hotkey.slotCallbacks[id] = cb;
+            }
+            if (Hotkey.slotPumpRunning == 0) {
+                Hotkey.slotPumpWantExit = 0;
+                Hotkey.slotPumpRunning = 1;
+                Thread.Start(Hotkey.PosixSlotPumpThreadEntry);
+            }
+            return id;
+        }
+        #else
+        throw new PlatformNotSupportedException(
+            "Global hotkeys are only supported on Windows, Linux, and macOS.");
+        #endif
+    }
+
+    // 注销指定槽位 ID 的全局热键。
+    public static bool UnregisterSlot(int id) {
+        if (id <= 0) { return false; }
+        #if WINDOWS
+        lock (Hotkey.slotOpLock) {
+            bool exists = false;
+            lock (Hotkey.slotMapLock) {
+                exists = Hotkey.slotCallbacks != null && Hotkey.slotCallbacks.ContainsKey(id);
+            }
+            if (!exists) { return false; }
+            Hotkey.slotPendingId = id;
+            lock (Hotkey.stateLock) {
+                Hotkey.slotPendingDone = 0;
+                Hotkey.slotPendingOk = 0;
+            }
+            if (Hotkey.slotPumpRunning != 0 && Hotkey.slotThreadId != 0) {
+                int posted = Hotkey.PostThreadMessageW(Hotkey.slotThreadId, 0x8002 /*WM_APP+2*/, (nint)id, 0);
+                if (posted != 0) {
+                    Hotkey.WaitStateSync(4, 500);
+                }
+            }
+            int remaining = 0;
+            lock (Hotkey.slotMapLock) {
+                if (Hotkey.slotCallbacks != null) {
+                    Hotkey.slotCallbacks.Remove(id);
+                    remaining = Hotkey.slotCallbacks.Count;
+                    if (remaining == 0) { Hotkey.slotCallbacks = null; }
+                }
+            }
+            if (remaining == 0) { Hotkey.StopSlotPump(); }
+            return true;
+        }
+        #elif LINUX || MACOS
+        lock (Hotkey.slotOpLock) {
+            bool exists = false;
+            lock (Hotkey.slotMapLock) {
+                exists = Hotkey.slotCallbacks != null && Hotkey.slotCallbacks.ContainsKey(id);
+            }
+            if (!exists) { return false; }
+            Hotkey.NativeUnregister(id);
+            int remaining = 0;
+            lock (Hotkey.slotMapLock) {
+                if (Hotkey.slotCallbacks != null) {
+                    Hotkey.slotCallbacks.Remove(id);
+                    remaining = Hotkey.slotCallbacks.Count;
+                    if (remaining == 0) { Hotkey.slotCallbacks = null; }
+                }
+            }
+            if (remaining == 0) { Hotkey.slotPumpWantExit = 1; }
+            return true;
+        }
+        #else
+        return false;
+        #endif
+    }
+
+    // 注销所有通过 RegisterSlot 注册的热键。
+    public static void UnregisterAllSlots() {
+        #if WINDOWS || LINUX || MACOS
+        List<int> ids = new List<int>();
+        lock (Hotkey.slotMapLock) {
+            if (Hotkey.slotCallbacks != null) {
+                foreach (int k in Hotkey.slotCallbacks.Keys) {
+                    ids.Add(k);
+                }
+            }
+        }
+        for (int i = 0; i < ids.Count; i = i + 1) {
+            Hotkey.UnregisterSlot(ids[i]);
+        }
+        #endif
+    }
+
+    // 返回当前通过 RegisterSlot 注册的热键数量。
+    public static int SlotCount() {
+        #if WINDOWS || LINUX || MACOS
+        lock (Hotkey.slotMapLock) {
+            return Hotkey.slotCallbacks != null ? Hotkey.slotCallbacks.Count : 0;
+        }
+        #else
+        return 0;
+        #endif
+    }
+
+    #if WINDOWS
+    private static void StopSlotPump() {
+        if (Hotkey.slotPumpRunning == 0) { return; }
+        Hotkey.slotPumpWantExit = 1;
+        if (Hotkey.slotThreadId != 0) {
+            Hotkey.PostThreadMessageW(Hotkey.slotThreadId, 0x0012 /*WM_QUIT*/, 0, 0);
+        }
+        Hotkey.WaitStateSync(5, 500);
+        Hotkey.slotPumpWantExit = 0;
+    }
+
+    private static void SlotPumpThreadEntry() {
+        Hotkey.slotThreadId = Hotkey.GetCurrentThreadId();
+        nint msg = NativeMemory.Alloc(64);
+        // 必须通过 PeekMessageW(PM_NOREMOVE) 强制创建当前线程的消息队列，
+        // 否则后续主线程 PostThreadMessageW 会因目标线程无队列而失败。
+        Hotkey.PeekMessageW(msg, (nint)0, 0, 0, 0 /* PM_NOREMOVE */);
+        lock (Hotkey.stateLock) {
+            Hotkey.slotPumpRunning = 1;
+            Hotkey.NotifyStateLocked();
+        }
+        try {
+            while (Hotkey.slotPumpWantExit == 0) {
+                int r = Hotkey.GetMessageW(msg, 0, 0, 0);
+                if (r <= 0) { break; }
+                Span<int> m = new Span<int>(msg, 16);
+                int code = m[2];
+                if (code == 0x8001) {
+                    int ok = Hotkey.RegisterHotKey(0, Hotkey.slotPendingId,
+                        Hotkey.slotPendingMods, Hotkey.slotPendingVk);
+                    lock (Hotkey.stateLock) {
+                        Hotkey.slotPendingOk = ok != 0 ? 1 : 0;
+                        Hotkey.slotPendingDone = 1;
+                        Hotkey.NotifyStateLocked();
+                    }
+                } else if (code == 0x8002) {
+                    Hotkey.UnregisterHotKey(0, Hotkey.slotPendingId);
+                    lock (Hotkey.stateLock) {
+                        Hotkey.slotPendingOk = 1;
+                        Hotkey.slotPendingDone = 1;
+                        Hotkey.NotifyStateLocked();
+                    }
+                } else if (code == 0x0312 /*WM_HOTKEY*/) {
+                    // MSG.wParam 在 64-bit Windows 上位于偏移 16（Span<long> 索引 2）。
+                    Span<long> ml = new Span<long>(msg, 8);
+                    int hitId = (int)ml[2];
+                    HotkeyCallback cb = null;
+                    lock (Hotkey.slotMapLock) {
+                        if (Hotkey.slotCallbacks != null && Hotkey.slotCallbacks.ContainsKey(hitId)) {
+                            cb = Hotkey.slotCallbacks[hitId];
+                        }
+                    }
+                    if (cb != null) { cb(); }
+                }
+            }
+        } finally {
+            NativeMemory.Free(msg);
+            List<int> leftover = new List<int>();
+            lock (Hotkey.slotMapLock) {
+                if (Hotkey.slotCallbacks != null) {
+                    foreach (int k in Hotkey.slotCallbacks.Keys) {
+                        leftover.Add(k);
+                    }
+                }
+            }
+            for (int i = 0; i < leftover.Count; i = i + 1) {
+                Hotkey.UnregisterHotKey(0, leftover[i]);
+            }
+            lock (Hotkey.stateLock) {
+                Hotkey.slotPumpRunning = 0;
+                Hotkey.slotThreadId = 0;
+                Hotkey.NotifyStateLocked();
+            }
+        }
+    }
+    #elif LINUX || MACOS
+    private static void PosixSlotPumpThreadEntry() {
+        try {
+            while (Hotkey.slotPumpWantExit == 0) {
+                int ev = Hotkey.NativeNextEvent(100);
+                if (ev > 0) {
+                    HotkeyCallback cb = null;
+                    lock (Hotkey.slotMapLock) {
+                        if (Hotkey.slotCallbacks != null && Hotkey.slotCallbacks.ContainsKey(ev)) {
+                            cb = Hotkey.slotCallbacks[ev];
+                        }
+                    }
+                    if (cb != null) { cb(); }
+                } else if (ev < 0) {
+                    break;
+                }
+            }
+        } finally {
+            Hotkey.slotPumpRunning = 0;
+        }
+    }
+    #endif
+}

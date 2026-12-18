@@ -1,0 +1,598 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+using Zan.Xml;
+using Zan.Data.Excel;
+using Zan.Xlsx;
+using Zan.Xlsx.Paging;
+using Zan.IO.Compression;
+
+class Program {
+    static void CheckSharedStrings(XlsxReader reader, byte[] bytes, string text) {
+        Workbook book = reader.Load(bytes);
+        if (book == null || book.SheetCount != 2) { throw new Exception(reader.error); }
+        byte[] part = reader.package.PartBytes(reader.package.sharedStringsPath);
+        XmlNode sst = XmlDocument.Parse(Encoding.GetString(part)).RootElement();
+        if (sst == null || sst.Attr("count") != "6" || sst.Attr("uniqueCount") != "3" || sst.Elements("si").Count != 3) {
+            throw new Exception("shared string references vs unique entries");
+        }
+        Sheet first = book.SheetAt(0);
+        Sheet second = book.SheetAt(1);
+        if (first == null || second == null) { throw new Exception("missing sheet"); }
+        Cell formula = first.GetCell(1, 0);
+        List<CellRichRun> runs = first.GetCellRichRuns(0, 1);
+        if (first.GetText(0, 0) != text || first.GetText(0, 1) != text || first.GetText(0, 2) != text
+            || first.GetCellRichRuns(0, 0) != null || first.GetCellRichRuns(0, 2) != null
+            || runs == null || runs.Count != 2 || !runs[0].bold || !runs[1].italic
+            || first.GetText(1, 0) != "cached" || formula == null || formula.formula == null
+            || second.GetText(0, 0) != text || second.GetText(0, 26) != "other" || second.GetText(2, 16383) != text) {
+            throw new Exception("shared string identity, formatting or formula cache");
+        }
+    }
+
+    // 使用手工 XML 验证外部工作簿的前缀、空项、拼音、缺省行列号与坏部件。
+    static byte[] ReplaceParts(XlsxPackage pkg, string strings, string rows) {
+        List<ZipEntry> parts = new List<ZipEntry>();
+        for (int i = 0; i < pkg.zipEntries.Count; i = i + 1) {
+            string path = pkg.zipEntries[i].name;
+            byte[] data = pkg.PartBytes(path);
+            if (path == pkg.sharedStringsPath) { data = Encoding.GetBytes(strings); }
+            if (path == pkg.sheetParts[0].partPath) { data = Encoding.GetBytes(rows); }
+            parts.Add(new ZipEntry(path, data));
+        }
+        return Zip.Create(parts, 0);
+    }
+
+    static void TestRowStorage() {
+        Workbook book = new Workbook();
+        Sheet sheet = book.SheetAt(0);
+        if (sheet == null) { throw new Exception("missing sheet"); }
+        Row row = sheet.EnsureRow(2);
+        Cell first = row.EnsureCell(20);
+        first.styleId = 1;
+        Cell second = row.EnsureCell(21);
+        second.formula = "1+2";
+        List<int> snapshot = row.ColumnIndexes();
+        for (int col = 22; col < 40; col = col + 1) {
+            sheet.SetCellValue(2, col, CellValue.Number((double)col));
+        }
+        if (snapshot.Count != 2 || row.CellCount != 20 || row.GetCell(20) != first || row.GetCell(21) != second
+            || row.GetCell(19) != null || row.GetCell(40) != null) { throw new Exception("dense growth"); }
+        Cell moved = row.GetCell(38);
+        StructuralOps.ShiftColumns(sheet, 25, 2);
+        if (moved == null || row.GetCell(40) != moved || row.GetCell(25) != null || row.CellCount != 20) {
+            throw new Exception("column shift");
+        }
+        StructuralOps.ShiftColumns(sheet, 27, -2);
+        List<long> keys = new List<long>();
+        List<Cell> cells = new List<Cell>();
+        StructuralOps.TakeCells(sheet, 22, 18, keys, cells);
+        row.CopyColumnIndexes(snapshot);
+        if (snapshot.Count != 2 || cells.Count != 18 || row.CellCount != 2 || row.GetCell(20) != first
+            || row.GetCell(21) != second || row.GetCell(38) != null) { throw new Exception("take cells"); }
+        StructuralOps.PutCellsBack(sheet, keys, cells);
+        if (row.CellCount != 20 || row.GetCell(38) != moved) { throw new Exception("restore cells"); }
+        Cell tail = row.EnsureCell(Sheet.MaxCols - 1);
+        if (!StructuralOps.HasColsInTail(sheet, 1) || row.CellCount != 21 || row.GetCell(38) != moved
+            || row.GetCell(Sheet.MaxCols - 1) != tail) { throw new Exception("sparse transition"); }
+
+        Row other = new Row(3);
+        Cell high = other.EnsureCell(16383);
+        Cell low = other.EnsureCell(0);
+        Dictionary<int, Cell> live = other.cells;
+        other.CopyColumnIndexes(live.Keys);
+        live.Remove(0);
+        if (other.CellCount != 1 || other.GetCell(0) != null || other.GetCell(16383) != high) { throw new Exception("live remove"); }
+        Cell added = other.EnsureCell(77);
+        Cell found = null;
+        if (!live.TryGetValue(77, out found) || found != added) { throw new Exception("live insert"); }
+        live.Clear();
+        if (!other.IsEmpty()) { throw new Exception("live clear"); }
+        Dictionary<int, Cell> replacement = new Dictionary<int, Cell>();
+        replacement.Add(9, low);
+        other.cells = replacement;
+        if (other.GetCell(9) != low || other.CellCount != 1 || live.Count != 0) { throw new Exception("replace cells"); }
+
+        for (int col = 0; col < 6; col = col + 1) { sheet.SetCellText(5, col, "x"); }
+        sheet.SetCellText(5, 0, null);
+        sheet.SetCellText(5, 2, null);
+        Row holes = sheet.GetRow(5);
+        if (holes == null || holes.ColumnIndexes().Count != 4 || holes.GetCell(2) != null) { throw new Exception("sparse holes"); }
+        Dictionary<int, Cell> denseMap = holes.cells;
+        if (denseMap.Count != 4 || !denseMap.TryGetValue(5, out found) || found != holes.GetCell(5)) { throw new Exception("dense map"); }
+        for (int col = 0; col < 6; col = col + 1) { sheet.SetCellText(5, col, null); }
+        if (sheet.GetRow(5) != null || denseMap.Count != 0) { throw new Exception("prune row"); }
+    }
+
+    static void TestUnsortedRows() {
+        Workbook book = new Workbook();
+        Sheet sheet = book.SheetAt(0);
+        if (sheet == null) { throw new Exception("missing sheet"); }
+        sheet.SetCellText(10, 8, "last");
+        sheet.SetCellText(10, 2, "first");
+        sheet.SetCellText(10, 6, "middle");
+        sheet.SetCellText(0, 7, "right");
+        sheet.SetCellText(0, 0, "left");
+        XlsxWriter writer = new XlsxWriter();
+        XlsxReader reader = new XlsxReader();
+        Workbook saved = reader.Load(writer.Save(book));
+        if (saved == null) { throw new Exception("unsorted output"); }
+        Sheet copy = saved.SheetAt(0);
+        if (copy == null || copy.CellCount() != 5 || copy.GetText(10, 8) != "last" || copy.GetText(10, 2) != "first"
+            || copy.GetText(10, 6) != "middle" || copy.GetText(0, 7) != "right" || copy.GetText(0, 0) != "left"
+            || sheet.GetText(10, 8) != "last" || sheet.GetText(0, 0) != "left") { throw new Exception("unsorted cells"); }
+    }
+
+    static void TestTextWrites() {
+        Workbook book = new Workbook();
+        Sheet sheet = book.SheetAt(0);
+        if (sheet == null) { throw new Exception("default sheet"); }
+        sheet.SetCellValue(0, 0, CellValue.Number(10));
+        sheet.SetFormulaCore(0, 0, "5+5");
+        sheet.SetCellStyleCore(0, 0, 1);
+        sheet.SetSpill(0, 0, RangeRef.Rect(0, 0, 0, 1));
+        int revision = sheet.dataRevision;
+        sheet.SetCellText(0, 0, "");
+        sheet.SetCellText(0, 1, "");
+        Cell cell = sheet.GetCell(0, 0);
+        if (cell == null || cell.kind != CellValueKind.Text || cell.number != 0.0 || cell.formula != "5+5"
+            || cell.styleId != 1 || sheet.IsSpillChild(0, 1) || sheet.strings.Count != 1
+            || sheet.dataRevision != revision + 2) { throw new Exception("text assignment"); }
+        sheet.SetCellText(0, 0, null);
+        sheet.SetCellText(0, 1, null);
+        if (cell.kind != CellValueKind.Blank || cell.formula != null || cell.styleId != 1 || sheet.GetCell(0, 1) != null) {
+            throw new Exception("clear text");
+        }
+    }
+
+    static void TestOfficeStrings() {
+        Workbook book = new Workbook();
+        Sheet first = book.SheetAt(0);
+        Sheet second = book.AddSheet("More");
+        if (first == null || second == null) { throw new Exception("create sheet"); }
+        string text = " 甲&<>\r\n乙\t";
+        first.SetCellValue(0, 0, CellValue.Text(text));
+        List<CellRichRun> runs = new List<CellRichRun>();
+        CellRichRun a = new CellRichRun(" 甲&<>");
+        a.bold = true;
+        CellRichRun b = new CellRichRun("\r\n乙\t");
+        b.italic = true;
+        runs.Add(a);
+        runs.Add(b);
+        first.SetCellRichRuns(0, 1, runs);
+        first.SetCellValue(0, 2, CellValue.Text(text));
+        first.SetCellValue(1, 0, CellValue.Text("cached"));
+        first.SetFormulaCore(1, 0, "\"cached\"");
+        second.SetCellValue(0, 26, CellValue.Text("other"));
+        second.SetCellValue(0, 0, CellValue.Text(text));
+        second.SetCellValue(2, 16383, CellValue.Text(text));
+        XlsxWriter writer = new XlsxWriter();
+        XlsxReader reader = new XlsxReader();
+        byte[] bytes = writer.Save(book);
+        CheckSharedStrings(reader, bytes, text);
+        Workbook loaded = reader.Load(bytes);
+        writer.package = reader.package;
+        CheckSharedStrings(reader, writer.Save(loaded), text);
+        string path = Path.Combine(Path.GetTempPath(), "zan-preserve-" + Guid.New() + ".xlsx");
+        try {
+            if (!writer.SaveFile(loaded, path)) { throw new Exception(writer.error); }
+            CheckSharedStrings(reader, File.ReadAllBytes(path), text);
+            int selected = 0;
+            if (!XlsxRowReader.ReadFile(path, 1, (XlsxReadRow row) => {
+                selected++;
+                if (row.index == 0) { return row.cells.Count == 27 && row.cells[26].text == "other"; }
+                return row.index == 2 && row.cells.Count == 16384 && row.cells[16383].text == text;
+            }) || selected != 2) { throw new Exception("sheet selection and sparse columns"); }
+            File.WriteAllText(path + ".tmp", "keep-temp");
+            File.WriteAllText(path + ".bak", "keep-backup");
+            if (!writer.SaveEncryptedFile(loaded, path, "test-pass")) { throw new Exception(writer.error); }
+            byte[] encrypted = File.ReadAllBytes(path);
+            if (!OoxmlAgileCrypto.IsEncryptedPackage(encrypted) || reader.LoadWithPassword(encrypted, "test-pass") == null
+                || File.ReadAllText(path + ".tmp") != "keep-temp" || File.ReadAllText(path + ".bak") != "keep-backup") {
+                throw new Exception("encrypted replacement");
+            }
+        } finally {
+            if (File.Exists(path + ".tmp")) { File.Delete(path + ".tmp"); }
+            if (File.Exists(path + ".bak")) { File.Delete(path + ".bak"); }
+            if (File.Exists(path)) { File.Delete(path); }
+        }
+        if (writer.package == null) { throw new Exception("lost passthrough package"); }
+        writer.package = null;
+        if (writer.Save(null) != null || writer.error == "") { throw new Exception("invalid input"); }
+        Workbook single = new Workbook();
+        Sheet singleSheet = single.SheetAt(0);
+        if (singleSheet == null) { throw new Exception("default sheet"); }
+        singleSheet.SetCellValue(0, 0, CellValue.Text("single"));
+        if (reader.Load(writer.Save(single)) == null || writer.error != "") { throw new Exception("writer reuse"); }
+        XlsxPackage pkg = reader.package;
+        XmlNode sst = XmlDocument.Parse(Encoding.GetString(pkg.PartBytes(pkg.sharedStringsPath))).RootElement();
+        if (sst == null || sst.Attr("count") != "1" || sst.Attr("uniqueCount") != "1") { throw new Exception("stale counts"); }
+        string strings = "<x:sst xmlns:x='urn:sheet' uniqueCount='2147483647'><x:si><x:t/></x:si>"
+            + "<x:si><x:t><![CDATA[a<b]]></x:t></x:si><x:si> <x:t>字&amp;</x:t><x:rPh><x:t>zi</x:t></x:rPh></x:si></x:sst>";
+        string rows = "<x:worksheet xmlns:x='urn:sheet'><x:sheetData>\n<!-- skip --><x:row>"
+            + "<x:c t='s'><x:v>0</x:v></x:c><x:c t='s'><x:v>1</x:v></x:c></x:row>\n<x:row>"
+            + "<x:c t='s'><x:v>2</x:v></x:c><x:c t='s'><x:v>3</x:v></x:c></x:row>"
+            + "<x:row r='7'><x:c r='B7'><x:f>1+2</x:f><x:v>3</x:v></x:c><x:c t='inlineStr'>"
+            + "<x:is><x:t>local</x:t></x:is></x:c><x:c t='b'><x:v>1</x:v></x:c></x:row></x:sheetData></x:worksheet>";
+        try {
+            string valid = rows.Replace("t='s'><x:v>3</x:v>", "t='s'><x:v>2</x:v>").Replace("<x:row r='7'>",
+                "<!-- <row/> --><x:row r='7' hidden='1' outlineLevel='2' collapsed='1' extra='>'>");
+            File.WriteAllBytes(path, ReplaceParts(pkg, strings, valid));
+            int total = 0;
+            if (!XlsxRowReader.ReadFile(path, 0, (XlsxReadRow row) => {
+                total++;
+                if (row.index == 0) { return row.cells[0].text == "" && row.cells[1].text == "a<b"; }
+                if (row.index == 1) { return row.cells[0].text == "字&"; }
+                return row.index == 6 && row.hidden && row.collapsed && row.outlineLevel == 2 && row.cells.Count == 4
+                    && row.cells[0].IsBlank() && row.cells[1].number == 3.0 && row.cells[2].text == "local" && row.cells[3].flag;
+            }) || total != 3) { throw new Exception("prefixed stream"); }
+            TestBatches(path, pkg);
+            TestStringBlocks(path, pkg);
+            CheckInvalidRows(path, ReplaceParts(pkg, strings, rows));
+            CheckInvalidRows(path, ReplaceParts(pkg, strings, valid.Replace("</x:sheetData>", "")));
+            CheckInvalidRows(path, ReplaceParts(pkg, strings, valid.Replace("B7", "B6")));
+        } finally { if (File.Exists(path)) { File.Delete(path); } }
+        Workbook external = reader.Load(ReplaceParts(pkg, strings, rows));
+        if (external == null) { throw new Exception(reader.error); }
+        Sheet sheet = external.SheetAt(0);
+        if (sheet == null || sheet.GetCell(0, 0) == null || sheet.GetText(0, 0) != "" || sheet.GetText(0, 1) != "a<b"
+            || sheet.GetText(1, 0) != "字&" || sheet.GetCell(1, 1) != null || reader.warnings.Count == 0) {
+            throw new Exception("prefixed and sparse strings");
+        }
+        Cell cached = sheet.GetCell(6, 1);
+        Cell flag = sheet.GetCell(6, 3);
+        if (cached == null || cached.formula != "1+2" || cached.number != 3.0 || sheet.GetText(6, 2) != "local"
+            || flag == null || flag.kind != CellValueKind.Bool || !flag.flag) { throw new Exception("mixed row"); }
+        Workbook bad = reader.Load(ReplaceParts(pkg, "<sst><si>", rows));
+        if (bad == null) { throw new Exception(reader.error); }
+        Sheet badSheet = bad.SheetAt(0);
+        if (badSheet == null || badSheet.GetCell(0, 1) != null || reader.warnings.Count == 0) {
+            throw new Exception("invalid shared strings");
+        }
+        if (reader.Load(ReplaceParts(pkg, strings, "<worksheet>")) != null || reader.package != null || reader.error == ""
+            || reader.Load(bytes) == null) { throw new Exception("invalid worksheet recovery"); }
+    }
+
+    static void CheckParts(XlsxPackage expected, XlsxPackage actual) {
+        if (expected.zipEntries.Count != actual.zipEntries.Count) { throw new Exception("part count"); }
+        for (int i = 0; i < expected.zipEntries.Count; i = i + 1) {
+            string name = expected.zipEntries[i].name;
+            byte[] a = expected.PartBytes(name);
+            byte[] b = actual.PartBytes(name);
+            if (name != actual.zipEntries[i].name || a == null || b == null || a.Length != b.Length
+                || !NativeMemory.SequenceEqual((nint)a, (nint)b, a.Length)) { throw new Exception(name); }
+            if ((name == expected.sharedStringsPath || name == expected.sheetParts[0].partPath)
+                && a.Length <= 262144) { throw new Exception("missing chunk boundary"); }
+        }
+    }
+
+    static void CheckInvalidRows(string path, byte[] bytes) {
+        File.WriteAllBytes(path, bytes);
+        try { XlsxRowReader.ReadFile(path, 0, (XlsxReadRow row) => true); }
+        catch (IOException ex) { return; }
+        throw new Exception("accepted invalid rows");
+    }
+
+    static void TestStringBlocks(string path, XlsxPackage pkg) {
+        // 热前缀之后覆盖完整块、全空块、短尾块，交替读取相距很远的编号。
+        StringBuilder strings = new StringBuilder();
+        strings.Append("<sst>");
+        for (int i = 0; i < 4483; i++) {
+            if (i >= 4224 && i < 4352) { strings.Append("<si/>"); }
+            else { strings.Append("<si><t>值").Append(i.ToString()).Append("</t></si>"); }
+        }
+        strings.Append("</sst>");
+        string rows = "<worksheet><sheetData><row><c t='s'><v>4482</v></c><c t='s'><v>4096</v></c>"
+            + "<c t='s'><v>4223</v></c><c t='s'><v>4224</v></c><c t='s'><v>4351</v></c>"
+            + "<c t='s'><v>4352</v></c><c t='s'><v>4095</v></c><c t='s'><v>4480</v></c>"
+            + "<c t='s'><v>4096</v></c></row></sheetData></worksheet>";
+        File.WriteAllBytes(path, ReplaceParts(pkg, strings.ToString(), rows));
+        int calls = 0;
+        if (!XlsxRowReader.ReadFile(path, 0, (XlsxReadRow row) => {
+            calls++;
+            return row.cells.Count == 9 && row.cells[0].text == "值4482" && row.cells[1].text == "值4096"
+                && row.cells[2].text == "值4223" && row.cells[3].text == "" && row.cells[4].text == ""
+                && row.cells[5].text == "值4352" && row.cells[6].text == "值4095" && row.cells[7].text == "值4480"
+                && row.cells[8].text == "值4096";
+        }) || calls != 1) { throw new Exception("random shared string blocks"); }
+        CheckInvalidRows(path, ReplaceParts(pkg, strings.ToString(), rows.Replace("4482", "4483")));
+    }
+
+    static void TestBatches(string path, XlsxPackage pkg) {
+        // 4096 个热项后，UTF-8 字符跨 64 KiB 页，整项超过一页，空项和反向索引。
+        StringBuilder strings = new StringBuilder();
+        strings.Append("<sst>");
+        for (int i = 0; i < 4096; i++) { strings.Append("<si><t>x</t></si>"); }
+        StringBuilder fill = new StringBuilder();
+        for (int i = 0; i < 21845; i++) { fill.Append("字"); }
+        string prefix = fill.ToString();
+        string large = prefix + "尾";
+        strings.Append("<si><t>").Append(prefix).Append("</t></si><si><t>中文</t></si><si/><si><t>");
+        strings.Append(large).Append("</t></si><si><t>end</t></si></sst>");
+        string rows = "<worksheet><sheetData><row><c t='s'><v>4100</v></c><c t='s'><v>4099</v></c></row>"
+            + "<row><c t='s'><v>4098</v></c><c t='s'><v>4097</v></c></row><row r='8'><c t='s'><v>4096</v></c></row>"
+            + "<row/><row><c t='s'><v>4097</v></c></row></sheetData></worksheet>";
+        File.WriteAllBytes(path, ReplaceParts(pkg, strings.ToString(), rows));
+        List<List<XlsxReadRow>> batches = new List<List<XlsxReadRow>>();
+        if (!XlsxRowReader.ReadBatches(path, 0, 2, (List<XlsxReadRow> batch) => { batches.Add(batch); return true; })
+            || batches.Count != 3 || batches[0].Count != 2 || batches[1].Count != 2 || batches[2].Count != 1
+            || batches[0][0].cells[0].text != "end" || batches[0][0].cells[1].text != large
+            || batches[0][1].cells[0].text != "" || batches[0][1].cells[1].text != "中文"
+            || batches[1][0].index != 7 || batches[1][0].cells[0].text != prefix || batches[1][1].cells.Count != 0
+            || batches[2][0].cells[0].text != "中文") { throw new Exception("paged shared strings and tail batch"); }
+        int count = 0;
+        if (XlsxRowReader.ReadBatches(path, 0, 2, (List<XlsxReadRow> batch) => { count++; return false; }) || count != 1) {
+            throw new Exception("batch cancellation");
+        }
+        count = 0;
+        if (!XlsxRowReader.ReadBatches(path, 0, 5, (List<XlsxReadRow> batch) => { count++; return batch.Count == 5; })
+            || count != 1) { throw new Exception("no extra empty batch"); }
+        count = 0;
+        if (XlsxRowReader.ReadBatches(path, 0, 6, (List<XlsxReadRow> batch) => { count++; return false; })
+            || count != 1) { throw new Exception("tail batch cancellation"); }
+        bool rejected = false;
+        try { XlsxRowReader.ReadBatches(path, 0, 0, (List<XlsxReadRow> batch) => true); }
+        catch (ArgumentException) { rejected = true; }
+        if (!rejected) { throw new Exception("batch size"); }
+        File.WriteAllBytes(path, ReplaceParts(pkg, "<sst/>", "<worksheet><sheetData><row/><row/><row/></sheetData>"));
+        int accepted = 0;
+        rejected = false;
+        try { XlsxRowReader.ReadBatches(path, 0, 2, (List<XlsxReadRow> batch) => { accepted += batch.Count; return true; }); }
+        catch (IOException) { rejected = true; }
+        if (!rejected || accepted != 2) { throw new Exception("invalid trailing XML must withhold tail batch"); }
+    }
+
+    static void TestPagedSheet(string path) {
+        string output = path + ".values.xlsx";
+        Workbook book = new Workbook();
+        Sheet source = book.SheetAt(0);
+        if (source == null) { throw new Exception("missing source"); }
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < 25000; i++) { text.Append("界"); }
+        string large = text.ToString();
+        source.SetCellText(0, 0, "first");
+        source.SetCellValue(0, 1, CellValue.Number(-12.75));
+        source.SetCellValue(0, 3, CellValue.Bool(true));
+        source.SetCellValue(0, 4, CellValue.Error(CellError.Div0, ""));
+        source.SetCellText(255, 0, large);
+        source.SetCellText(256, 0, "");
+        source.SetCellValue(1024, 1, CellValue.Number(3.0));
+        source.SetFormulaCore(1024, 1, "1+2");
+        source.SetCellText(2048, 0, "last");
+        Row last = source.EnsureRow(2048);
+        last.hidden = true;
+        last.outlineLevel = 2;
+        last.collapsed = true;
+        XlsxWriter writer = new XlsxWriter();
+        if (!writer.SaveFile(book, path)) { throw new Exception(writer.error); }
+        long size = File.GetSize64(path);
+        int stopped = 0;
+        PagedSheet cancelled = PagedSheet.Open(path, 0, (int at, long bytes) => {
+            stopped = at;
+            return false;
+        });
+        if (cancelled != null || stopped != 256) { throw new Exception("cancel page import"); }
+        int progress = 0;
+        PagedSheet sheet = PagedSheet.Open(path, 0, (int at, long bytes) => {
+            if (at <= progress || bytes <= 0L) { throw new Exception("page progress"); }
+            progress = at;
+            return true;
+        });
+        if (sheet == null) { throw new Exception("missing snapshot"); }
+        try {
+            if (progress != 2049 || sheet.RowCount != 2049 || sheet.ColumnCount != 5 || sheet.GetValue(0, 0).text != "first"
+                || sheet.GetValue(0, 1).number != -12.75 || !sheet.GetValue(0, 2).IsBlank() || !sheet.GetValue(0, 3).flag
+                || sheet.GetValue(0, 4).error != CellError.Div0 || sheet.GetValue(255, 0).text != large
+                || sheet.GetValue(256, 0).kind != CellValueKind.Text || sheet.GetValue(1024, 1).number != 3.0
+                || !sheet.GetValue(2000, 4).IsBlank()) { throw new Exception("page values"); }
+            bool blocked = false;
+            try { sheet.SaveValuesAs(path); } catch (IOException) { blocked = true; }
+            if (!blocked || File.GetSize64(path) != size) { throw new Exception("overwrite original"); }
+            sheet.SetValue(0, 0, CellValue.Text("甲 & <乙>"));
+            sheet.SetValue(1024, 1, CellValue.Blank());
+            sheet.SetValue(2048, 1, CellValue.Number(0.125));
+            sheet.SetValue(2000, 7, CellValue.Bool(true));
+            if (sheet.ColumnCount != 8 || sheet.GetValue(0, 0).text != "甲 & <乙>" || sheet.GetValue(255, 0).text != large
+                || !sheet.GetValue(1024, 1).IsBlank() || sheet.GetValue(2048, 1).number != 0.125) {
+                throw new Exception("dirty index eviction");
+            }
+            sheet.SaveValuesAs(output);
+            int seen = 0;
+            bool ok = XlsxRowReader.ReadFile(output, 0, (XlsxReadRow row) => {
+                if (row.index != seen) { return false; }
+                seen++;
+                if (row.index == 0) { return row.cells[0].text == "甲 & <乙>" && row.cells[4].error == CellError.Div0; }
+                if (row.index == 255) { return row.cells[0].text == large; }
+                if (row.index == 1024) { return row.cells.Count == 0; }
+                if (row.index == 2000) { return row.cells.Count == 8 && row.cells[7].flag; }
+                if (row.index == 2048) { return row.hidden && row.collapsed && row.outlineLevel == 2 && row.cells[1].number == 0.125; }
+                return true;
+            });
+            if (!ok || seen != 2049) { throw new Exception("saved page values"); }
+        } finally {
+            sheet.Dispose();
+            if (File.Exists(output)) { File.Delete(output); }
+        }
+        sheet.Dispose();
+        bool closed = false;
+        try { sheet.GetValue(0, 0); } catch (ObjectDisposedException) { closed = true; }
+        if (!closed || sheet.IsOpen) { throw new Exception("page lifetime"); }
+    }
+
+    static void TestRowOutput(string path) {
+        Workbook layout = new Workbook();
+        XlsxWriter writer = new XlsxWriter();
+        File.WriteAllText(path, "original");
+        if (writer.SaveRowsFile(layout, path, null, 2, 1, (XlsxRowWriter rows) => {
+            rows.BeginRow(0, false, false);
+        }) || writer.error == "" || File.ReadAllText(path) != "original") { throw new Exception("short row source"); }
+        if (writer.SaveRowsFile(layout, path, null, 1, 1, (XlsxRowWriter rows) => {
+            rows.BeginRow(0, false, false);
+            rows.WriteCell(CellValue.Blank(), 0);
+            rows.WriteCell(CellValue.Bool(true), 0);
+        }) || writer.error == "" || File.ReadAllText(path) != "original") { throw new Exception("wide row source"); }
+        if (!writer.SaveRowsFile(layout, path, null, 1, 4, (XlsxRowWriter rows) => {
+            rows.BeginRow(0, false, false);
+            rows.WriteCell(CellValue.Blank(), 0);
+            rows.WriteCell(CellValue.Bool(true), 0);
+            rows.WriteCell(CellValue.Text(" =A1 & <甲> "), 0);
+            rows.WriteCell(CellValue.Number(123.25), 0);
+        }) || writer.error != "") { throw new Exception(writer.error); }
+        XlsxReader reader = new XlsxReader();
+        Workbook loaded = reader.Load(File.ReadAllBytes(path));
+        if (loaded == null || reader.package.HasPart("xl/sharedStrings.xml")) { throw new Exception("direct file"); }
+        Sheet sheet = loaded.SheetAt(0);
+        if (sheet == null || sheet.GetCell(0, 0) != null || !sheet.GetBool(0, 1)
+            || sheet.GetText(0, 2) != " =A1 & <甲> " || sheet.GetNumber(0, 3) != 123.25) { throw new Exception("inline cells"); }
+    }
+
+    static void TestFileOutput(string path) {
+        Workbook book = new Workbook();
+        Sheet sheet = book.SheetAt(0);
+        if (sheet == null) { throw new Exception("default sheet"); }
+        for (int i = 0; i < 9000; i = i + 1) {
+            sheet.SetCellText(i / 12, i % 12, " 订单 & <商品> " + i.ToString() + " ");
+        }
+        sheet.SetRowHeightCore(810, 32.0);
+        sheet.SetCellValue(900, 1, CellValue.Number(42));
+        sheet.SetFormulaCore(900, 1, "6*7");
+        XlsxWriter writer = new XlsxWriter();
+        XlsxReader reader = new XlsxReader();
+        if (reader.Load(writer.Save(book)) == null) { throw new Exception(reader.error); }
+        XlsxPackage memory = reader.package;
+        if (writer.SaveFile(null, path) || writer.error == "" || writer.SaveFile(book, "") || writer.error == ""
+            || File.Exists(path)) { throw new Exception("invalid save input"); }
+        if (!writer.SaveFile(book, path) || writer.error != "") { throw new Exception(writer.error); }
+        int seen = 0;
+        if (!XlsxRowReader.ReadFile(path, 0, (XlsxReadRow row) => {
+            if (row.index < 750) {
+                for (int c = 0; c < 12; c++) {
+                    if (row.cells[c].text != " 订单 & <商品> " + seen.ToString() + " ") { throw new Exception("shared strings stream"); }
+                    seen++;
+                }
+            } else if (row.index == 900 && row.cells[1].number != 42.0) { throw new Exception("cached formula"); }
+            return true;
+        }) || seen != 9000) { throw new Exception("missing stream rows"); }
+        int calls = 0;
+        if (XlsxRowReader.ReadFile(path, 0, (XlsxReadRow row) => { calls++; return false; }) || calls != 1) {
+            throw new Exception("visitor cancellation");
+        }
+        bool failed = false;
+        try { XlsxRowReader.ReadFile(path, 0, (XlsxReadRow row) => { throw new IOException("visitor"); }); }
+        catch (IOException ex) { failed = ex.Message == "visitor"; }
+        if (!failed) { throw new Exception("visitor error"); }
+        byte[] original = File.ReadAllBytes(path);
+        Workbook loaded = reader.Load(original);
+        if (loaded == null) { throw new Exception(reader.error); }
+        CheckParts(memory, reader.package);
+        Sheet round = loaded.SheetAt(0);
+        if (round == null || round.GetText(749, 11) != " 订单 & <商品> 8999 " || round.GetRowHeight(810) != 32.0
+            || round.GetNumber(900, 1) != 42.0) { throw new Exception("chunked worksheet tail"); }
+
+        OfficeFileVersion version = new OfficeFileVersion();
+        version.Capture(path, original);
+        sheet.SetCellText(901, 0, "changed");
+        if (!writer.SaveFile(book, path, version)) { throw new Exception(writer.error); }
+        version.Verify(path);
+        byte[] published = File.ReadAllBytes(path);
+        if (published.Length == original.Length && NativeMemory.SequenceEqual((nint)published, (nint)original, published.Length)) {
+            throw new Exception("unchanged file");
+        }
+        published[0] = (byte)0;
+        File.WriteAllBytes(path, published);
+        if (writer.SaveFile(book, path, version) || writer.error == "") { throw new Exception("version conflict"); }
+        byte[] preserved = File.ReadAllBytes(path);
+        if (preserved.Length != published.Length || !NativeMemory.SequenceEqual((nint)published, (nint)preserved, published.Length)) {
+            throw new Exception("external change overwritten");
+        }
+        bool conflict = false;
+        try { version.Verify(path); } catch (IOException) { conflict = true; }
+        if (!conflict) { throw new Exception("version advanced on failure"); }
+        string temp = "";
+        string error = "";
+        bool saved = OfficeFileSave.WriteStaged(path, (string staged) => {
+            temp = staged;
+            File.WriteAllText(staged, "partial");
+            throw new IOException("incomplete");
+        }, null, out error);
+        if (saved || error != "incomplete" || temp == "" || File.Exists(temp) || File.Exists(path + ".zanlock")
+            || File.GetSize64(path) != (long)published.Length) { throw new Exception("staged cleanup"); }
+        if (!writer.SaveEncryptedFile(book, path, "") || writer.error != "" || reader.Load(File.ReadAllBytes(path)) == null) {
+            throw new Exception("reuse after failed publish");
+        }
+    }
+
+    static void Main() {
+        // 1. 测试 Xlsx 工具类转义与列号换算
+        Console.WriteLine("col_0=" + Xlsx.ColRef(0));
+        Console.WriteLine("col_25=" + Xlsx.ColRef(25));
+        Console.WriteLine("col_26=" + Xlsx.ColRef(26));
+        Console.WriteLine("esc_xml=" + Xlsx.Esc("<data & val>"));
+        Console.WriteLine("esc_attr=" + Xlsx.EscAttr("val=\"1\" & 'ok'"));
+
+        // 2. 测试 XlsxCell 构建与类型标记
+        XlsxCell cStr = XlsxCell.Str("Hello Zan");
+        XlsxCell cNum = XlsxCell.Num(123.456);
+        XlsxCell cBool = XlsxCell.Bool(true);
+        XlsxCell cDate = XlsxCell.Date(19000);
+
+        Console.WriteLine("cell_str=" + cStr.text);
+        Console.WriteLine("cell_kind_num=" + cNum.kind);
+        Console.WriteLine("cell_bool_flag=" + (cBool.flag ? 1 : 0));
+        Console.WriteLine("cell_date_days=" + cDate.days);
+
+        // 3. 测试 XlsxSheet 与 XlsxBook 创建及内存包生成
+        XlsxBook book = XlsxBook.New();
+        XlsxSheet sheet = book.AddSheet("Sales Report");
+        sheet.AddMerge("A1:C1");
+
+        List<XlsxCell> header = new List<XlsxCell>();
+        header.Add(XlsxCell.Str("Title"));
+        header.Add(XlsxCell.Str("Count"));
+        header.Add(XlsxCell.Str("Status"));
+        sheet.AddRow(header);
+
+        List<XlsxCell> row1 = new List<XlsxCell>();
+        row1.Add(XlsxCell.Str("Product A"));
+        row1.Add(XlsxCell.Num(99.0));
+        row1.Add(XlsxCell.Bool(true));
+        sheet.AddRow(row1);
+
+        Console.WriteLine("sheet_name=" + sheet.name);
+        Console.WriteLine("sheet_rows=" + sheet.RowCount());
+        Console.WriteLine("merge_count=" + sheet.mergeCells.Count);
+
+        byte[] bytes = book.SaveToBytes();
+        Console.WriteLine("zip_bytes_valid=" + (bytes != null && bytes.Length > 100));
+
+        XlsxReader reader = new XlsxReader();
+        if (reader.Load(bytes) == null || reader.package == null) { throw new Exception(reader.error); }
+        XlsxPackage previous = reader.package;
+        reader.warnings.Add("previous");
+        if (reader.LoadWithPassword(null, null) != null || reader.package != null
+            || reader.error == "" || reader.passwordRequired || reader.warnings.Count != 0) {
+            throw new Exception("stale workbook on empty input");
+        }
+        byte[] empty = Zip.Create(new List<ZipEntry>(), 0);
+        if (reader.Load(empty) != null || reader.package != null || reader.error == "") {
+            throw new Exception("partial workbook exposed");
+        }
+        if (reader.LoadWithPassword(bytes, "") == null || reader.error != "" || reader.package == null
+            || reader.package == previous || !previous.HasPart("xl/workbook.xml")) {
+            throw new Exception("reader reuse");
+        }
+
+        TestRowStorage();
+        TestUnsortedRows();
+        TestTextWrites();
+        TestOfficeStrings();
+        string path = Path.Combine(Path.GetTempPath(), "zan-chunked-" + Guid.New() + ".xlsx");
+        try { TestFileOutput(path); TestRowOutput(path); TestPagedSheet(path); } finally {
+            if (File.Exists(path)) { File.Delete(path); }
+        }
+        Console.WriteLine("xlsx_hardening_ok");
+    }
+}

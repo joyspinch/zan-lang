@@ -1,0 +1,327 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+namespace Zan.Data.Orm;
+
+public class UnitOfWork : IUnitOfWork {
+    public IDbConnection conn;
+    public DbPool pool;
+    public bool committed;
+    public bool rolledBack;
+    public bool closeOnDispose;
+
+    // 活着的保存点（按建立顺序）。事务结束时一并作废。
+    public List<string> savepoints;
+    private Dictionary<string, int> savepointIndex;
+
+    public UnitOfWork(IDbConnection conn, bool closeOnDispose) {
+        this.conn = conn;
+        this.pool = null;
+        this.committed = false;
+        this.rolledBack = false;
+        this.closeOnDispose = closeOnDispose;
+        this.savepoints = new List<string>();
+        this.Begin();
+    }
+
+    public UnitOfWork(IDbConnection conn, DbPool pool, bool closeOnDispose) {
+        this.conn = conn;
+        this.pool = pool;
+        this.committed = false;
+        this.rolledBack = false;
+        this.closeOnDispose = closeOnDispose;
+        this.savepoints = new List<string>();
+        this.Begin();
+    }
+
+    private void Begin() {
+        if (this.conn != null) {
+            // 已被外层持有的连接不能进入失败清理，否则会关闭外层事务。
+            ZanSql.CheckTransactionConnection(this.conn);
+            try {
+                this.conn.BeginTransaction();
+            } catch (Exception) {
+                // BEGIN may have reached the server; never reuse an uncertain session.
+                this.DiscardConnection();
+                throw;
+            }
+        }
+    }
+
+    public static UnitOfWork Create(IDbConnection conn, bool closeOnDispose) {
+        return new UnitOfWork(conn, closeOnDispose);
+    }
+
+    public static UnitOfWork Create(IDbConnection conn, DbPool pool, bool closeOnDispose) {
+        return new UnitOfWork(conn, pool, closeOnDispose);
+    }
+
+    public static async UnitOfWork CreateAsync(IDbConnection conn, bool closeOnDispose) {
+        return await UnitOfWork.CreateAsync(conn, null, closeOnDispose);
+    }
+
+    public static async UnitOfWork CreateAsync(IDbConnection conn, DbPool pool, bool closeOnDispose) {
+        UnitOfWork uow = new UnitOfWork(null, pool, closeOnDispose);
+        uow.conn = conn;
+        if (conn != null) {
+            ZanSql.CheckTransactionConnection(conn);
+            try {
+                if (!await conn.BeginTransactionAsync()) {
+                    throw new InvalidOperationException("Could not begin transaction");
+                }
+            } catch (Exception) {
+                // An unsuccessful BEGIN may have reached the server before failing.
+                uow.DiscardConnection();
+                throw;
+            }
+        }
+        return uow;
+    }
+
+    public IDbConnection GetConnection() {
+        if (this.committed || this.rolledBack) { return null; }
+        return this.conn;
+    }
+
+    // ---- 保存点（savepoint）----
+    //
+    // 在一条事务里划出可回滚的子段：建立 →（写入）→ 回滚到 / 释放。
+    // 语义与 SQL 一致，见 Savepoint 与 ISavepointScope。
+
+    // 事务还没结束、连接还在，才能操作保存点。
+    void SpCheckLive() {
+        if (this.conn == null) {
+            throw new Exception("没有连接，不能操作保存点");
+        }
+        if (this.committed || this.rolledBack) {
+            throw new Exception("事务已结束，不能再操作保存点");
+        }
+    }
+
+    // 该连接的后端（决定保存点方言）。
+    int SpProvider() {
+        if (this.conn == null) { return DbProvider.Unknown; }
+        return this.conn.GetProvider();
+    }
+
+    // 浅层从栈顶查找，避免给普通事务分配字典。深层按键直接定位。
+    private int SpFind(int provider, string name) {
+        int last = this.savepoints.Count - 1;
+        if (last < 0) { return -1; }
+        if (this.savepoints[last] == name) { return last; }
+        string key = Savepoint.LookupKey(provider, name);
+        if (this.savepointIndex != null) {
+            int at;
+            return this.savepointIndex.TryGetValue(key, out at) ? at : -1;
+        }
+        for (int i = last; i >= 0; i--) {
+            string original = this.savepoints[i];
+            if (original == key || Savepoint.LookupKey(provider, original) == key) { return i; }
+        }
+        return -1;
+    }
+
+    private int SpLocate(int provider, string name, bool creating) {
+        int at = this.SpFind(provider, name);
+        if (creating && at >= 0) { throw new Exception("保存点 " + name + " 已经存在"); }
+        if (!creating && at < 0) { throw new Exception("没有名为 " + name + " 的保存点"); }
+        return at;
+    }
+
+    // 数据库命令成功后才更新本地状态。保留原始拼写，便于诊断和生成后续语句。
+    private void SpPush(int provider, string name) {
+        int at = this.savepoints.Count;
+        if (at == 8 && this.savepointIndex == null) {
+            this.savepointIndex = new Dictionary<string, int>();
+            for (int i = 0; i < at; i++) {
+                this.savepointIndex.Add(Savepoint.LookupKey(provider, this.savepoints[i]), i);
+            }
+        }
+        if (this.savepointIndex != null) { this.savepointIndex.Add(Savepoint.LookupKey(provider, name), at); }
+        this.savepoints.Add(name);
+    }
+
+    private void SpTrim(int provider, int keep) {
+        if (keep == 0) { this.SpClear(); return; }
+        // 退回浅栈后释放大索引，留出间隔避免反复跨过建表阈值。
+        if (keep <= 4) { this.savepointIndex = null; }
+        while (this.savepoints.Count > keep) {
+            int last = this.savepoints.Count - 1;
+            if (this.savepointIndex != null) {
+                this.savepointIndex.Remove(Savepoint.LookupKey(provider, this.savepoints[last]));
+            }
+            this.savepoints.RemoveAt(last);
+        }
+    }
+
+    private void SpClear() {
+        this.savepointIndex = null;
+        this.savepoints.Clear();
+    }
+
+    // Uncertain transaction state must never return to a pool.
+    void DiscardConnection() {
+        IDbConnection c = this.conn;
+        this.conn = null;
+        this.SpClear();
+        if (c != null) {
+            try { c.Close(); }
+            catch (Exception) { /* Don't mask the transaction failure during cleanup. */ }
+            finally { if (this.pool != null) { this.pool.Drop(c); } }
+        }
+    }
+
+    void SpExecute(string sql) {
+        if (this.conn.Execute(sql) < 0) {
+            throw new DbException("Savepoint command failed: " + sql, 0, this.SpProvider());
+        }
+    }
+
+    async bool SpExecuteAsync(string sql) {
+        if (await this.conn.ExecuteAsync(sql) < 0) {
+            throw new DbException("Savepoint command failed: " + sql, 0, this.SpProvider());
+        }
+        return true;
+    }
+
+    public void CreateSavepoint(string name) {
+        this.SpCheckLive();
+        int provider = this.SpProvider();
+        string sql = Savepoint.CreateSql(provider, name);
+        if (this.savepoints.Count > 0) { this.SpLocate(provider, name, true); }
+        this.SpExecute(sql);
+        this.SpPush(provider, name);
+    }
+
+    // 回滚保留目标，释放同时移除目标。两者都移除后续保存点。
+    private void SpFinish(string name, bool release) {
+        this.SpCheckLive();
+        int provider = this.SpProvider();
+        int at = this.SpLocate(provider, Savepoint.Name(name), false);
+        string original = this.savepoints[at];
+        string sql = release ? Savepoint.ReleaseSql(provider, original) : Savepoint.RollbackSql(provider, original);
+        if (sql.Length > 0) { this.SpExecute(sql); }
+        this.SpTrim(provider, release ? at : at + 1);
+    }
+
+    public void RollbackToSavepoint(string name) { this.SpFinish(name, false); }
+    public void ReleaseSavepoint(string name) { this.SpFinish(name, true); }
+
+    public async bool CreateSavepointAsync(string name) {
+        this.SpCheckLive();
+        int provider = this.SpProvider();
+        string sql = Savepoint.CreateSql(provider, name);
+        if (this.savepoints.Count > 0) { this.SpLocate(provider, name, true); }
+        await this.SpExecuteAsync(sql);
+        this.SpPush(provider, name);
+        return true;
+    }
+
+    private async bool SpFinishAsync(string name, bool release) {
+        this.SpCheckLive();
+        int provider = this.SpProvider();
+        int at = this.SpLocate(provider, Savepoint.Name(name), false);
+        string original = this.savepoints[at];
+        string sql = release ? Savepoint.ReleaseSql(provider, original) : Savepoint.RollbackSql(provider, original);
+        if (sql.Length > 0) { await this.SpExecuteAsync(sql); }
+        this.SpTrim(provider, release ? at : at + 1);
+        return true;
+    }
+
+    public async bool RollbackToSavepointAsync(string name) { return await this.SpFinishAsync(name, false); }
+    public async bool ReleaseSavepointAsync(string name) { return await this.SpFinishAsync(name, true); }
+
+    public void Commit() {
+        if (!this.committed && !this.rolledBack && this.conn != null) {
+            try {
+                this.conn.Commit();
+            } catch (Exception) {
+                this.DiscardConnection();
+                throw;
+            }
+            this.committed = true;
+            // 事务结束，保存点随之全部作废。
+            this.SpClear();
+        }
+    }
+
+    public void Rollback() {
+        if (!this.committed && !this.rolledBack && this.conn != null) {
+            try {
+                this.conn.Rollback();
+            } catch (Exception) {
+                this.DiscardConnection();
+                throw;
+            }
+            this.rolledBack = true;
+            this.SpClear();
+        }
+    }
+
+    public async bool CommitAsync() {
+        if (!this.committed && !this.rolledBack && this.conn != null) {
+            try {
+                bool ok = await this.conn.CommitAsync();
+                if (!ok) { this.DiscardConnection(); return false; }
+                this.committed = true;
+                this.SpClear();
+                return true;
+            } catch (Exception) {
+                this.DiscardConnection();
+                throw;
+            }
+        }
+        return false;
+    }
+
+    public async bool RollbackAsync() {
+        if (!this.committed && !this.rolledBack && this.conn != null) {
+            try {
+                bool ok = await this.conn.RollbackAsync();
+                if (!ok) { this.DiscardConnection(); return false; }
+                this.rolledBack = true;
+                this.SpClear();
+                return true;
+            } catch (Exception) {
+                this.DiscardConnection();
+                throw;
+            }
+        }
+        return false;
+    }
+
+    public void Dispose() {
+        if (!this.committed && !this.rolledBack && this.conn != null) {
+            try { this.Rollback(); }
+            catch (Exception) { this.DiscardConnection(); }
+        }
+        IDbConnection c = this.conn;
+        this.conn = null;
+        if (c == null) { return; }
+        if (this.pool != null) { this.pool.Release(c); }
+        else if (this.closeOnDispose) { c.Close(); }
+    }
+
+    private IDbConnection RequireConn() {
+        if (this.conn == null || this.committed || this.rolledBack) {
+            throw new InvalidOperationException("UnitOfWork has no active connection");
+        }
+        return this.conn;
+    }
+
+    // IDbExecutor 实现
+    public DbResult Query(string sql, DbParams prms) { return this.RequireConn().Query(sql, prms); }
+    public int Execute(string sql, DbParams prms) { return this.RequireConn().Execute(sql, prms); }
+    public DbResult Query(string sql) { return this.RequireConn().Query(sql); }
+    public int Execute(string sql) { return this.RequireConn().Execute(sql); }
+    public string ExecuteScalar(string sql) { return this.RequireConn().ExecuteScalar(sql); }
+    public string ExecuteScalar(string sql, DbParams prms) { return this.RequireConn().ExecuteScalar(sql, prms); }
+    public int GetProvider() { return this.RequireConn().GetProvider(); }
+
+    public async DbResult QueryAsync(string sql, DbParams prms) { return await this.RequireConn().QueryAsync(sql, prms); }
+    public async int ExecuteAsync(string sql, DbParams prms) { return await this.RequireConn().ExecuteAsync(sql, prms); }
+    public async DbResult QueryAsync(string sql) { return await this.RequireConn().QueryAsync(sql); }
+    public async int ExecuteAsync(string sql) { return await this.RequireConn().ExecuteAsync(sql); }
+    public async string ExecuteScalarAsync(string sql) { return await this.RequireConn().ExecuteScalarAsync(sql); }
+    public async string ExecuteScalarAsync(string sql, DbParams prms) { return await this.RequireConn().ExecuteScalarAsync(sql, prms); }
+}

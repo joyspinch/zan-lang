@@ -1,0 +1,93 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+// Default-ctor inlining cycles. A class without explicit ctors has no ctor function: every
+// `new C()` inlines C's field/property initializers (and the chain of parameterless base
+// ctors) at the allocation site. When an initializer allocates a type whose inline expansion
+// leads back to a class already being expanded -- `class Node { Node Req = new Node2(); }`
+// with `class Node2 : Node {}`, or `Func<Node> F = () => new Node();` -- inlining never ends.
+// The construction is legal (it may be conditional, lazy, or genuinely infinite at run time,
+// exactly as in C#), so lowering breaks the cycle instead of rejecting it: the re-entered
+// class gets an out-of-line synthesized default ctor (`zan_def_ctor_<sym>` /
+// `zan_def_gctor_<spec>`, the same function reflection uses) and the inner site calls it.
+// Its body is lowered later at top level (DrainPendingLowering).
+public partial class MirLowerer {
+    private void PushInlineDefaultCtor(int clsSymId, int ownerGenericTypeId) {
+        this.inlineDefCtorSyms.Add(clsSymId);
+        this.inlineDefCtorGens.Add(ownerGenericTypeId);
+    }
+
+    private void PopInlineDefaultCtor() {
+        int last = this.inlineDefCtorSyms.Count - 1;
+        this.inlineDefCtorSyms.RemoveAt(last);
+        this.inlineDefCtorGens.RemoveAt(last);
+    }
+
+    private bool IsInliningDefaultCtor(int clsSymId, int ownerGenericTypeId) {
+        for (int i = 0; i < this.inlineDefCtorSyms.Count; i = i + 1) {
+            if (this.inlineDefCtorSyms[i] == clsSymId && this.inlineDefCtorGens[i] == ownerGenericTypeId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Emits `zan_def_ctor(obj)` instead of re-inlining a class whose default ctor chain is
+    // already being inlined further up. Classes only: a struct cannot contain itself.
+    private bool TryCallOutOfLineDefaultCtor(int objLocal, int clsSymId, int ownerGenericTypeId, SourceSpan span) {
+        if (!this.IsInliningDefaultCtor(clsSymId, ownerGenericTypeId)) { return false; }
+        if (this.Sema.Symbols.GetSymbol(clsSymId).Kind != SymbolKind.Class) { return false; }
+        int fid = this.EnsureOutOfLineDefaultCtor(clsSymId, ownerGenericTypeId);
+        if (fid < 0) { return false; }
+        List<int> args = new List<int>();
+        args.Add(objLocal);
+        int argStart = this.curFunc.AppendArgs(args);
+        this.Emit(MirInst.MakeCallDirectFunc(-1, this.Sema.Types.TypeVoid, fid, argStart, args.Count, span));
+        return true;
+    }
+
+    private int EnsureOutOfLineDefaultCtor(int clsSymId, int ownerGenericTypeId) {
+        MirGenericSpec spec = null;
+        if (ownerGenericTypeId > 0) {
+            spec = MirGenericBuilder.EnsureGenericSpec(this.module, ownerGenericTypeId);
+            if (spec == null) { return -1; }
+            if (spec.DefaultCtorFuncId >= 0) { return spec.DefaultCtorFuncId; }
+        } else {
+            int existing = this.module.FindDefaultCtorFunc(clsSymId);
+            if (existing >= 0) { return existing; }
+        }
+        MirFunc fn = this.NewDefaultCtorFunc(clsSymId, ownerGenericTypeId, spec != null ? spec.SpecId : 0);
+        if (spec != null) {
+            spec.DefaultCtorFuncId = fn.FuncId;
+        } else {
+            this.module.SetDefaultCtorFunc(clsSymId, fn.FuncId);
+        }
+        this.pendingDefCtorFuncs.Add(fn);
+        this.pendingDefCtorSyms.Add(clsSymId);
+        this.pendingDefCtorGens.Add(ownerGenericTypeId);
+        return fn.FuncId;
+    }
+
+    // Lowers queued callable bodies and out-of-line default ctors until both queues are empty
+    // (each kind can enqueue the other). Returns the new pendingFuncs cursor.
+    private int DrainPendingLowering(int pIdx) {
+        while (true) {
+            if (pIdx < this.pendingFuncs.Count) {
+                this.LowerCallableBody(this.pendingFuncs[pIdx]);
+                pIdx = pIdx + 1;
+            } else if (this.pendingDefCtorIdx < this.pendingDefCtorFuncs.Count) {
+                int i = this.pendingDefCtorIdx;
+                this.pendingDefCtorIdx = i + 1;
+                this.LowerDefaultCtorFuncBody(this.pendingDefCtorFuncs[i], this.pendingDefCtorSyms[i], this.pendingDefCtorGens[i]);
+            } else {
+                break;
+            }
+        }
+        return pIdx;
+    }
+}

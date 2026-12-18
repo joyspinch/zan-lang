@@ -1,0 +1,272 @@
+using System;
+using System.IO;
+using System.Text;
+
+// 生成标准 YUV4MPEG2 (.y4m) 25fps 实时动态监控演示流文件（纯 Zan 零外部依赖）。
+// 供 Zan.Gui.Media.VideoPlayer 经真实 MediaPlaybackSession 后台解码线程 25fps 流畅播放；
+// 接入真实海康设备时，VideoPlayer 可无缝切换为 rtsp://user:pass@ip:554/Streaming/Channels/101 真流地址。
+public class DemoStreamGenerator {
+    public const int FrameWidth = 480;
+    public const int FrameHeight = 270;
+    public const int FrameCount = 90; // 30fps x 3s（整除 60/120/240Hz 刷新率，消除 3:2 下拉抖动）
+
+    // 在系统临时目录生成 4 路不同安防主题的 25fps Y4M 视频流并返回文件路径列表。
+    public static List<string> EnsureDemoStreams() {
+        string baseTmp = Path.GetTempPath();
+        if (baseTmp == null || baseTmp.Length == 0) { baseTmp = Environment.ExeDir(); }
+        string dir = baseTmp + "/zan_hikvision_vms_streams";
+        Directory.CreateDirectoryRecursive(dir);
+        List<string> paths = new List<string>();
+        string[] kinds = new string[] { "gate", "garage", "perimeter", "server" };
+        for (int i = 0; i < 4; i = i + 1) {
+            string path = dir + "/cam_demo_v4_" + kinds[i] + ".y4m";
+            if (!File.Exists(path)) {
+                DemoStreamGenerator.WriteY4mFile(path, i);
+            }
+            paths.Add(path);
+        }
+        return paths;
+    }
+
+    private static void WriteY4mFile(string path, int variant) {
+        int w = DemoStreamGenerator.FrameWidth;
+        int h = DemoStreamGenerator.FrameHeight;
+        int cw = w / 2;
+        int ch = h / 2;
+        int ySize = w * h;
+        int uvSize = cw * ch;
+        int framePayload = ySize + uvSize * 2;
+        string header = "YUV4MPEG2 W480 H270 F30:1 Ip C420jpeg\n";
+        string frameMark = "FRAME\n";
+
+        int totalSize = header.Length + DemoStreamGenerator.FrameCount * (frameMark.Length + framePayload);
+        byte[] fileData = new byte[totalSize];
+        NativeMemory.Copy((nint)fileData, (nint)header, header.Length);
+        int cursor = header.Length;
+
+        for (int f = 0; f < DemoStreamGenerator.FrameCount; f = f + 1) {
+            NativeMemory.Copy((nint)fileData + (nint)cursor, (nint)frameMark, frameMark.Length);
+            cursor = cursor + frameMark.Length;
+            DemoStreamGenerator.RenderFrame(fileData, cursor, w, h, cw, ch, variant, f);
+            cursor = cursor + framePayload;
+        }
+        File.WriteAllBytes(path, fileData);
+    }
+
+    private static void RenderFrame(byte[] dst, int baseOff, int w, int h, int cw, int ch, int variant, int frameIdx) {
+        int yOff = baseOff;
+        int uOff = baseOff + w * h;
+        int vOff = uOff + cw * ch;
+
+        // 1. 背景色度（U/V）基调：gate=冷蓝安防, garage=青蓝地库, perimeter=红外夜视暗绿, server=冷灰机房
+        byte baseU = (byte)(variant == 0 ? 142 : (variant == 1 ? 148 : (variant == 2 ? 122 : 138)));
+        byte baseV = (byte)(variant == 0 ? 118 : (variant == 1 ? 116 : (variant == 2 ? 116 : 122)));
+        NativeMemory.Fill((nint)dst + (nint)uOff, baseU & 255, cw * ch);
+        NativeMemory.Fill((nint)dst + (nint)vOff, baseV & 255, cw * ch);
+
+        // 2. 亮度背景渐变 + 透视地面水平线
+        int horizon = 116;
+        for (int y = 0; y < h; y = y + 1) {
+            int rowBase = yOff + y * w;
+            byte lum = (byte)(y < horizon ? (18 + (y * 20) / horizon) : (16 + ((y - horizon) * 22) / (h - horizon)));
+            NativeMemory.Fill((nint)dst + (nint)rowBase, lum & 255, w);
+            if (y == horizon || y == horizon + 36 || y == horizon + 80 || y == horizon + 130) {
+                NativeMemory.Fill((nint)dst + (nint)rowBase, (lum & 255) + 20, w);
+            }
+        }
+
+        // 地面透视斜线（亚像素抗锯齿混合，消除阶梯锯齿）
+        for (int g = -3; g <= 3; g = g + 1) {
+            double topX = 240.0 + (double)(g * 36);
+            double botX = 240.0 + (double)(g * 104);
+            DemoStreamGenerator.DrawLineAaY(dst, yOff, w, h, topX, (double)horizon, botX, (double)(h - 1), 72);
+        }
+
+        // 3. 动态运动目标（正弦无缝平滑往返，周期 = FrameCount 零跳变）
+        double angle = (double)frameIdx * 6.283185307179586 / (double)DemoStreamGenerator.FrameCount;
+        double wave = 0.5 - 0.5 * Math.Cos(angle);
+        int moveX = 54 + (int)(wave * 260.0);
+
+        if (variant == 0) {
+            // 东大门：横向道闸栏杆 + 移动车辆 + 绿色 AI 识别框
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, h, cw, 36, 78, 408, 38, 48, 140, 120);
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, h, cw, 52, 108, 14, 38, 178, 86, 146);
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, h, cw, 66, 116, 224, 6, 140, 110, 210);
+            int cx = moveX > 330 ? 330 : moveX;
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, h, cw, cx, 158, 94, 52, 88, 134, 124);
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, h, cw, cx + 10, 168, 18, 12, 228, 118, 132);
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, h, cw, cx + 66, 168, 18, 12, 228, 118, 132);
+            DemoStreamGenerator.DrawBoxYuv(dst, yOff, uOff, vOff, w, h, cw, cx - 6, 150, 106, 68, 192, 96, 84);
+        } else if (variant == 1) {
+            // 地库坡道：顶部荧光灯带 + 立柱 + 移动车位识别框
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, h, cw, 30, 50, 32, 112, 56, 136, 124);
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, h, cw, 418, 50, 32, 112, 56, 136, 124);
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, h, cw, 112, 66, 256, 12, 196, 168, 92);
+            int cx = 96 + (int)(wave * 176.0);
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, h, cw, cx, 162, 108, 54, 76, 146, 120);
+            DemoStreamGenerator.DrawBoxYuv(dst, yOff, uOff, vOff, w, h, cw, cx - 6, 154, 120, 70, 196, 176, 88);
+        } else if (variant == 2) {
+            // 红外周界：抗锯齿斜向警戒线 + 扫频脉冲 + 移动人形目标框
+            DemoStreamGenerator.DrawLineAaYuv(dst, yOff, uOff, vOff, w, h, cw, 24.0, 198.0, (double)(w - 24), 162.0, 188, 72, 168);
+            DemoStreamGenerator.DrawLineAaYuv(dst, yOff, uOff, vOff, w, h, cw, 24.0, 199.5, (double)(w - 24), 163.5, 188, 72, 168);
+            int scanX = 24 + (int)(((double)frameIdx / (double)DemoStreamGenerator.FrameCount) * (double)(w - 48));
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, h, cw, scanX, 36, 3, 204, 136, 112, 118);
+            int px = 84 + (int)(wave * 220.0);
+            DemoStreamGenerator.FillCircleAaYuv(dst, yOff, uOff, vOff, w, h, cw, (double)(px + 21), 146.0, 9.0, 148, 124, 124);
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, h, cw, px + 6, 158, 30, 52, 124, 124, 124);
+            DemoStreamGenerator.DrawBoxYuv(dst, yOff, uOff, vOff, w, h, cw, px, 130, 42, 88, 198, 70, 176);
+        } else {
+            // 核心机房：5 组机柜 + 实时闪烁状态 LED + 平滑巡检波纹
+            for (int r = 0; r < 5; r = r + 1) {
+                int rx = 54 + r * 78;
+                DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, h, cw, rx, 54, 60, 144, 46, 138, 124);
+                DemoStreamGenerator.DrawBoxYuv(dst, yOff, uOff, vOff, w, h, cw, rx, 54, 60, 144, 86, 142, 122);
+                bool ledOn = ((frameIdx / 5 + r) % 2) == 0;
+                DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, h, cw, rx + 12, 68, 9, 6,
+                    ledOn ? 210 : 70, ledOn ? 92 : 128, ledOn ? 82 : 128);
+                bool led2 = ((frameIdx / 4 + r * 2) % 3) == 0;
+                DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, h, cw, rx + 28, 68, 9, 6,
+                    led2 ? 200 : 80, 172, 92);
+            }
+            int barX = 54 + (int)(wave * 316.0);
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, h, cw, barX, 218, 38, 8, 168, 160, 98);
+        }
+
+        // 4. 录制圆形指示灯（抗锯齿圆 + 平滑呼吸）与四角取景标线
+        double recPulse = 0.5 + 0.5 * Math.Cos(angle * 2.0);
+        int recY = 64 + (int)(recPulse * 80.0);
+        int recU = 118 - (int)(recPulse * 24.0);
+        int recV = 156 + (int)(recPulse * 72.0);
+        DemoStreamGenerator.FillCircleAaYuv(dst, yOff, uOff, vOff, w, h, cw, (double)(w - 24), 22.0, 6.0, recY, recU, recV);
+        DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, h, cw, 14, 14, 20, 2, 150, 128, 128);
+        DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, h, cw, 14, 14, 2, 20, 150, 128, 128);
+        DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, h, cw, w - 34, h - 16, 20, 2, 150, 128, 128);
+        DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, h, cw, w - 16, h - 34, 2, 20, 150, 128, 128);
+    }
+
+    private static void BlendPixelY(byte[] dst, int yOff, int w, int h, int x, int y, int targetY, double alpha) {
+        if (x < 0 || x >= w || y < 0 || y >= h || alpha <= 0.0) { return; }
+        int idx = yOff + y * w + x;
+        int cur = dst[idx] & 255;
+        int nv = cur + (int)((double)(targetY - cur) * alpha + 0.5);
+        if (nv < 0) { nv = 0; }
+        else if (nv > 255) { nv = 255; }
+        dst[idx] = (byte)nv;
+    }
+
+    private static void DrawLineAaY(byte[] dst, int yOff, int w, int h,
+            double x0, double y0, double x1, double y1, int targetY) {
+        double dx = x1 - x0;
+        double dy = y1 - y0;
+        double adx = dx < 0.0 ? -dx : dx;
+        double ady = dy < 0.0 ? -dy : dy;
+        if (ady >= adx) {
+            int sy = (int)Math.Floor(y0);
+            int ey = (int)Math.Ceiling(y1);
+            if (sy > ey) { int t = sy; sy = ey; ey = t; }
+            for (int y = sy; y <= ey; y = y + 1) {
+                double t = ady > 0.0001 ? ((double)y - y0) / dy : 0.0;
+                double fx = x0 + dx * t;
+                int ix = (int)Math.Floor(fx);
+                double frac = fx - (double)ix;
+                DemoStreamGenerator.BlendPixelY(dst, yOff, w, h, ix, y, targetY, 1.0 - frac);
+                DemoStreamGenerator.BlendPixelY(dst, yOff, w, h, ix + 1, y, targetY, frac);
+            }
+        } else {
+            int sx = (int)Math.Floor(x0);
+            int ex = (int)Math.Ceiling(x1);
+            if (sx > ex) { int t = sx; sx = ex; ex = t; }
+            for (int x = sx; x <= ex; x = x + 1) {
+                double t = adx > 0.0001 ? ((double)x - x0) / dx : 0.0;
+                double fy = y0 + dy * t;
+                int iy = (int)Math.Floor(fy);
+                double frac = fy - (double)iy;
+                DemoStreamGenerator.BlendPixelY(dst, yOff, w, h, x, iy, targetY, 1.0 - frac);
+                DemoStreamGenerator.BlendPixelY(dst, yOff, w, h, x, iy + 1, targetY, frac);
+            }
+        }
+    }
+
+    private static void DrawLineAaYuv(byte[] dst, int yOff, int uOff, int vOff, int w, int h, int cw,
+            double x0, double y0, double x1, double y1, int targetY, int uVal, int vVal) {
+        int sx = (int)Math.Floor(x0);
+        int ex = (int)Math.Ceiling(x1);
+        double dx = x1 - x0;
+        double dy = y1 - y0;
+        for (int x = sx; x <= ex; x = x + 1) {
+            double t = dx > 0.0001 ? ((double)x - x0) / dx : 0.0;
+            double fy = y0 + dy * t;
+            int iy = (int)Math.Floor(fy);
+            double frac = fy - (double)iy;
+            DemoStreamGenerator.BlendPixelY(dst, yOff, w, h, x, iy, targetY, 1.0 - frac);
+            DemoStreamGenerator.BlendPixelY(dst, yOff, w, h, x, iy + 1, targetY, frac);
+            int cx = x / 2;
+            int cy = iy / 2;
+            if (cx >= 0 && cx < cw && cy >= 0 && cy < h / 2) {
+                dst[uOff + cy * cw + cx] = (byte)uVal;
+                dst[vOff + cy * cw + cx] = (byte)vVal;
+            }
+        }
+    }
+
+    private static void FillCircleAaYuv(byte[] dst, int yOff, int uOff, int vOff, int w, int h, int cw,
+            double cx, double cy, double r, int yVal, int uVal, int vVal) {
+        int x0 = (int)Math.Floor(cx - r - 1.0);
+        int x1 = (int)Math.Ceiling(cx + r + 1.0);
+        int y0 = (int)Math.Floor(cy - r - 1.0);
+        int y1 = (int)Math.Ceiling(cy + r + 1.0);
+        for (int py = y0; py <= y1; py = py + 1) {
+            double dy = (double)py + 0.5 - cy;
+            for (int px = x0; px <= x1; px = px + 1) {
+                double dx = (double)px + 0.5 - cx;
+                double sd = Math.Sqrt(dx * dx + dy * dy) - r;
+                if (sd >= 0.5) { continue; }
+                double cov = sd <= -0.5 ? 1.0 : (0.5 - sd);
+                DemoStreamGenerator.BlendPixelY(dst, yOff, w, h, px, py, yVal, cov);
+                if (cov >= 0.5) {
+                    int ccx = px / 2;
+                    int ccy = py / 2;
+                    if (ccx >= 0 && ccx < cw && ccy >= 0 && ccy < h / 2) {
+                        dst[uOff + ccy * cw + ccx] = (byte)uVal;
+                        dst[vOff + ccy * cw + ccx] = (byte)vVal;
+                    }
+                }
+            }
+        }
+    }
+
+    private static void FillRectYuv(byte[] dst, int yOff, int uOff, int vOff, int w, int h, int cw,
+            int rx, int ry, int rw, int rh, int yVal, int uVal, int vVal) {
+        int x0 = rx < 0 ? 0 : rx;
+        int y0 = ry < 0 ? 0 : ry;
+        int x1 = rx + rw;
+        int y1 = ry + rh;
+        if (x1 > w) { x1 = w; }
+        if (y1 > h) { y1 = h; }
+        if (x1 <= x0 || y1 <= y0) { return; }
+
+        int span = x1 - x0;
+        for (int y = y0; y < y1; y = y + 1) {
+            NativeMemory.Fill((nint)dst + (nint)(yOff + y * w + x0), yVal, span);
+        }
+        int cx0 = x0 / 2;
+        int cy0 = y0 / 2;
+        int cx1 = (x1 + 1) / 2;
+        int cy1 = (y1 + 1) / 2;
+        int cSpan = cx1 - cx0;
+        if (cSpan > 0) {
+            for (int cy = cy0; cy < cy1; cy = cy + 1) {
+                NativeMemory.Fill((nint)dst + (nint)(uOff + cy * cw + cx0), uVal, cSpan);
+                NativeMemory.Fill((nint)dst + (nint)(vOff + cy * cw + cx0), vVal, cSpan);
+            }
+        }
+    }
+
+    private static void DrawBoxYuv(byte[] dst, int yOff, int uOff, int vOff, int w, int h, int cw,
+            int rx, int ry, int rw, int rh, int yVal, int uVal, int vVal) {
+        DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, h, cw, rx, ry, rw, 2, yVal, uVal, vVal);
+        DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, h, cw, rx, ry + rh - 2, rw, 2, yVal, uVal, vVal);
+        DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, h, cw, rx, ry, 2, rh, yVal, uVal, vVal);
+        DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, h, cw, rx + rw - 2, ry, 2, rh, yVal, uVal, vVal);
+    }
+}

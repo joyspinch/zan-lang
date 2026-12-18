@@ -1,0 +1,223 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Game.Profiler;
+
+// 帧分析器：把一批帧样本变成可读的结论。
+//
+// **三个问题，三个函数**：
+//   - `Stats`——整体什么水平？（均值/中位/p95、超预算占比、卡顿连片）
+//   - `Hotspots`——谁在吃时间？（按累计耗时排，不按单帧最慢排）
+//   - `OverBudgetAttribution`——卡掉的那几帧，是谁吃掉的？（只统计超预算帧）
+//
+// 最后一个最有用：整体热点常常是"稳定开销"（每帧都在付的税），而真正让玩家
+// 觉得卡的，是**超预算帧里的那个大头**。两者常常不是同一个分段。
+public class FrameAnalyzer {
+    // 整体统计。
+    public static FrameStats Stats(List<FrameSample> frames, FrameBudget budget) {
+        if (frames == null || frames.Count == 0) {
+            throw new ProfilerException(ProfError.EmptySample, "no frames to analyze");
+        }
+        int n = frames.Count;
+        List<double> totals = new List<double>();
+        double sum = 0.0;
+        for (int i = 0; i < n; i = i + 1) {
+            double t = frames[i].totalMs;
+            totals.Add(t);
+            sum = sum + t;
+        }
+        List<double> sorted = ProfSort.SortDoubles(totals);
+
+        FrameStats st = new FrameStats();
+        st.count = n;
+        st.totalMs = sum;
+        st.meanMs = sum / (double)n;
+        st.minMs = sorted[0];
+        st.maxMs = sorted[n - 1];
+        st.medianMs = Percentile(sorted, 0.50);
+        st.p90Ms = Percentile(sorted, 0.90);
+        st.p95Ms = Percentile(sorted, 0.95);
+        st.p99Ms = Percentile(sorted, 0.99);
+
+        if (budget != null) {
+            int over = 0;
+            for (int i = 0; i < n; i = i + 1) {
+                if (frames[i].totalMs > budget.ms) { over = over + 1; }
+            }
+            st.overBudgetCount = over;
+            st.overBudgetRatio = (double)over / (double)n;
+            List<StutterRun> runs = StutterRuns(frames, budget);
+            st.stutterRunCount = runs.Count;
+            int longest = 0;
+            for (int i = 0; i < runs.Count; i = i + 1) {
+                if (runs[i].count > longest) { longest = runs[i].count; }
+            }
+            st.longestStutterRun = longest;
+        }
+        return st;
+    }
+
+    // 最近秩分位数：p = ceil(q × n)（1 基），取该位的样本。
+    //
+    // 不用插值：插值出来的 p95 是"某个不存在的帧"的虚构耗时，看报告的人会去
+    // 找那一帧。最近秩给的是**真实出现过的某一帧**。
+    public static double Percentile(List<double> sorted, double q) {
+        int n = sorted.Count;
+        if (n <= 0) { return 0.0; }
+        double exact = (double)n * q;
+        int rank = (int)exact;
+        if ((double)rank < exact) { rank = rank + 1; }   // 向上取整
+        if (rank < 1) { rank = 1; }
+        if (rank > n) { rank = n; }
+        return sorted[rank - 1];
+    }
+
+    private class ScopeAcc {
+        public string name;
+        public List<double> values;
+        public double total;
+        public int calls;
+
+        public ScopeAcc(string name) {
+            this.name = name;
+            this.values = new List<double>();
+            this.total = 0.0;
+            this.calls = 0;
+        }
+    }
+
+    // 热点（按累计耗时降序；耗时相同的按名字升序，保证输出确定）。
+    // topN <= 0 表示全给。
+    public static List<Hotspot> Hotspots(List<FrameSample> frames, int topN) {
+        if (frames == null || frames.Count == 0) {
+            throw new ProfilerException(ProfError.EmptySample, "no frames to analyze");
+        }
+        // 单次扫掠 + 单字典归集每条作用域的样本/总耗时/调用次数，每样本仅 1 次哈希查找。
+        Dictionary<string, ScopeAcc> accByName = new Dictionary<string, ScopeAcc>();
+        List<ScopeAcc> accList = new List<ScopeAcc>();
+        double frameTotal = 0.0;
+
+        for (int i = 0; i < frames.Count; i = i + 1) {
+            FrameSample f = frames[i];
+            frameTotal = frameTotal + f.totalMs;
+            int sc = f.ScopeCount();
+            for (int j = 0; j < sc; j = j + 1) {
+                ScopeSample s = f.ScopeAt(j);
+                string nm = s.name;
+                ScopeAcc acc;
+                if (!accByName.TryGetValue(nm, out acc)) {
+                    acc = new ScopeAcc(nm);
+                    accByName[nm] = acc;
+                    accList.Add(acc);
+                }
+                acc.values.Add(s.ms);
+                acc.total = acc.total + s.ms;
+                acc.calls = acc.calls + s.calls;
+            }
+        }
+
+        List<Hotspot> list = new List<Hotspot>();
+        for (int i = 0; i < accList.Count; i = i + 1) {
+            ScopeAcc acc = accList[i];
+            List<double> vals = acc.values;
+            List<double> sorted = ProfSort.SortDoubles(vals);
+            Hotspot h = new Hotspot();
+            h.name = acc.name;
+            h.framesPresent = vals.Count;
+            h.callsTotal = acc.calls;
+            h.totalMs = acc.total;
+            if (vals.Count > 0) {
+                h.meanMs = acc.total / (double)vals.Count;
+                h.medianMs = Percentile(sorted, 0.50);
+                h.p95Ms = Percentile(sorted, 0.95);
+                h.maxMs = sorted[vals.Count - 1];
+            }
+            if (frameTotal > 0.0) { h.share = acc.total / frameTotal; }
+            list.Add(h);
+        }
+        SortHotspotsInPlace(list);
+        if (topN > 0 && list.Count > topN) {
+            while (list.Count > topN) {
+                list.RemoveAt(list.Count - 1);
+            }
+        }
+        return list;
+    }
+
+    // 超预算帧的归因：只统计超预算的帧，看是谁吃掉了这些帧的时间。
+    public static List<Hotspot> OverBudgetAttribution(List<FrameSample> frames,
+                                                       FrameBudget budget, int topN) {
+        if (frames == null || frames.Count == 0) {
+            throw new ProfilerException(ProfError.EmptySample, "no frames to analyze");
+        }
+        if (budget == null) {
+            throw new ProfilerException(ProfError.InvalidBudget, "budget is required for attribution");
+        }
+        List<FrameSample> over = new List<FrameSample>();
+        for (int i = 0; i < frames.Count; i = i + 1) {
+            if (frames[i].totalMs > budget.ms) { over.Add(frames[i]); }
+        }
+        if (over.Count == 0) { return new List<Hotspot>(); }
+        return Hotspots(over, topN);
+    }
+
+    // 连续超预算的帧段。
+    public static List<StutterRun> StutterRuns(List<FrameSample> frames, FrameBudget budget) {
+        List<StutterRun> runs = new List<StutterRun>();
+        if (frames == null || frames.Count == 0 || budget == null) { return runs; }
+        StutterRun cur = null;
+        for (int i = 0; i < frames.Count; i = i + 1) {
+            FrameSample f = frames[i];
+            if (f.totalMs > budget.ms) {
+                if (cur == null) {
+                    cur = new StutterRun();
+                    cur.startFrame = f.frameNo;
+                    cur.count = 0;
+                    cur.worstMs = 0.0;
+                    cur.excessMs = 0.0;
+                }
+                cur.count = cur.count + 1;
+                cur.endFrame = f.frameNo;
+                if (f.totalMs > cur.worstMs) { cur.worstMs = f.totalMs; }
+                cur.excessMs = cur.excessMs + (f.totalMs - budget.ms);
+                if (cur.count == 1) { runs.Add(cur); }
+            } else {
+                cur = null;
+            }
+        }
+        return runs;
+    }
+
+    // 没被任何分段覆盖的时间占比（0..1）——"帧为什么卡"最常见的答案就是这个
+    // 数很大：说明有代码没插桩。
+    public static double UntrackedShare(List<FrameSample> frames) {
+        if (frames == null || frames.Count == 0) { return 0.0; }
+        double untracked = 0.0;
+        double total = 0.0;
+        for (int i = 0; i < frames.Count; i = i + 1) {
+            untracked = untracked + frames[i].untrackedMs;
+            total = total + frames[i].totalMs;
+        }
+        if (total == 0.0) { return 0.0; }
+        return untracked / total;
+    }
+
+    // 热点原位插入/归并排序：累计耗时降序，相同的按名字升序，消除旧 RemoveAt O(U^2) 开销。
+    private static void SortHotspotsInPlace(List<Hotspot> list) {
+        for (int i = 1; i < list.Count; i = i + 1) {
+            Hotspot key = list[i];
+            int j = i - 1;
+            while (j >= 0 && HotspotBetter(key, list[j])) {
+                list[j + 1] = list[j];
+                j = j - 1;
+            }
+            list[j + 1] = key;
+        }
+    }
+
+    // 谁该排在前面。
+    private static bool HotspotBetter(Hotspot a, Hotspot b) {
+        if (a.totalMs != b.totalMs) { return a.totalMs > b.totalMs; }
+        return a.name < b.name;
+    }
+}

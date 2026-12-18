@@ -1,0 +1,162 @@
+using System;
+using Zan.Gui;
+
+namespace Zan.Gui.Core.Styling;
+
+// Surface optics are independent of layout, hit testing and the idle material tile.
+// Only liquid needs history. Its moving highlight and slower wake are local to a node.
+internal class MaterialFeedback {
+    private const int Metal = 1;
+    private const int Rock = 2;
+    private const int Glaze = 3;
+    private const int Clay = 4;
+    internal const int Liquid = 5;
+    internal const int Edge = 1;
+    internal const int Indicator = 2;
+    private weak StyleHost host;
+    private int generation;
+    private int tick;
+    private float headX;
+    private float vx;
+    private float tailX;
+    private int waveStart;
+    private int waveX;
+    private bool pressed;
+    private bool wave;
+
+    internal static int Parse(string name) {
+        if (name == "metal") { return Metal; }
+        if (name == "rock") { return Rock; }
+        if (name == "glaze") { return Glaze; }
+        if (name == "stoneware") { return Clay; }
+        if (name == "liquid") { return Liquid; }
+        return 0;
+    }
+
+    internal static bool FollowsPointer(StyleBox box) {
+        return box.feedbackArea != Indicator && (box.feedback == Metal || box.feedback == Glaze || box.feedback == Liquid);
+    }
+
+    // A narrow reflection with transparent ends. The center of a control stays clear for text.
+    private static void Rim(Canvas c, int cx, int y, int half, int height, int color) {
+        int clear = color & 0xffffff;
+        c.FillGradMask(cx - half, y, half * 2, height, 0, 15, 1, clear, color, clear);
+    }
+
+    internal static void Paint(StyleHost app, StyleNode owner, int kind, int area, int x, int y, int w, int h,
+                               int tl, int tr, int br, int bl, int border) {
+        bool part = area == Indicator;
+        int mx = app.HostMouseX() - x;
+        int my = app.HostMouseY() - y;
+        bool inside = mx >= 0 && my >= 0 && mx < w && my < h;
+        if ((!inside && !part) || app.HostReducedMotion() || !app.HostPointerEligible()) {
+            if (owner.surfaceFeedback != null) { owner.surfaceFeedback = null; }
+            return;
+        }
+        // Indicator nodes inherit routed state from their owner even when its label is the hit target.
+        int state = owner.StyleSurfaceStateIn(app);
+        bool down = (state & Style.SActive()) != 0;
+        if ((state & Style.SDisabled()) != 0 || ((state & Style.SHover()) == 0 && !(part && down))) {
+            if (owner.surfaceFeedback != null) { owner.surfaceFeedback = null; }
+            return;
+        }
+        Canvas c = app.HostCanvas();
+        if (c == null || !c.IsRectInClip(x, y, w, h)) { return; }
+        int pad = Math.Max(1, border);
+        int room = h - 2 * pad;
+        if (w <= 2 * pad || room < 4) { return; }
+        int unit = Math.Max(1, Math.Min(room / 4, app.HostScale(1)));
+        int top = y + pad;
+        int bottom = top + room - unit;
+        bool edge = area == Edge;
+        c.PushCornerClip(x + pad, top, w - 2 * pad, room,
+            Math.Max(0, tl - pad), Math.Max(0, tr - pad), Math.Max(0, br - pad), Math.Max(0, bl - pad), false);
+        try {
+            if (part) {
+                // No per-part motion or pointer hotspot. Keep the mark and thumb center legible.
+                int light = kind == Clay ? 0x58FFE6C2 : kind == Rock ? 0x22E1E6EE : 0x68F3FCFF;
+                int dark = kind == Clay ? 0x52753B23 : kind == Liquid ? 0x50469BD9 : 0x441B3046;
+                int half = Math.Max(2, w * (kind == Glaze ? 3 : 4) / 8);
+                Rim(c, x + w / 2, down ? bottom : top, half, unit, light);
+                Rim(c, x + w / 2, down ? top : bottom, half, unit, dark);
+            } else if (kind == Liquid) {
+                MaterialFeedback flow = owner.surfaceFeedback;
+                if (flow == null || flow.host != app || flow.generation != app.HostBgThemeGen()) {
+                    flow = new MaterialFeedback();
+                    flow.host = app;
+                    flow.generation = app.HostBgThemeGen();
+                    flow.headX = (float)mx; flow.tailX = flow.headX;
+                    flow.tick = app.HostNowMs();
+                    owner.surfaceFeedback = flow;
+                }
+                flow.Flow(app, c, x, top, w, room, mx, down, unit, edge);
+            } else if (kind == Metal) {
+                int half = Math.Min(w / 2, app.HostScale(21));
+                int ridge = edge || down ? bottom : top;
+                Rim(c, x + mx, ridge, half, unit, down ? 0x56132840 : (int)0x88E2F4FF);
+                Rim(c, x + mx + half, ridge, half, unit, 0x36172F47);
+            } else if (kind == Rock || kind == Clay) {
+                int dark = kind == Rock ? 0x36132334 : 0x30613119;
+                int light = kind == Rock ? 0x14EEF4F9 : 0x29FFF2CD;
+                int depth = Math.Max(unit, Math.Min(room / 5, app.HostScale(kind == Rock ? 2 : 3)));
+                if (!edge) {
+                    int upper = down ? dark : light;
+                    c.FillVGradMask(x, top, w, depth, 0, 15, upper, upper & 0xffffff);
+                }
+                int lower = down ? light : dark;
+                c.FillVGradMask(x, bottom + unit - depth, w, depth, 0, 15, lower & 0xffffff, lower);
+            } else if (kind == Glaze) {
+                int cx = x + w / 2 + (mx - w / 2) / 2;
+                int half = Math.Min(app.HostScale(42), w / 3);
+                int ridge = edge || down ? bottom : top;
+                Rim(c, cx, ridge, half, unit, down ? 0x4FB2E8E4 : 0x6CFFFFFF);
+                Rim(c, cx, ridge + (edge || down ? -unit : unit), half * 2, unit, 0x2031817D);
+            }
+        } finally { c.PopClipRoundCorners(); }
+    }
+
+    private void Flow(StyleHost app, Canvas c, int x, int y, int w, int h, int mx, bool down, int unit, bool edge) {
+        int now = app.HostNowMs();
+        int elapsed = now - tick;
+        tick = now;
+        int dt = elapsed > 100 ? 16 : Math.Max(0, elapsed);
+        if (down != pressed) {
+            wave = true;
+            waveStart = now;
+            waveX = mx;
+            pressed = down;
+        }
+        if (dt > 0 && (headX != (float)mx || vx != 0.0f || tailX != headX)) {
+            float nx; float ux;
+            MotionSpec.StepSpring(headX, vx, (float)mx, 920.0f, 43.0f, 1.0f, 0.3f, 6.0f, dt, out nx, out ux);
+            headX = nx; vx = ux;
+            float mix = (float)(1.0 - Math.Exp(-(double)dt / 52.0));
+            tailX = tailX + (headX - tailX) * mix;
+        }
+        int px = x + (int)(headX + 0.5f);
+        int tx = x + (int)(tailX + 0.5f);
+        if (tx == px) { tailX = headX; }
+        int reach = Math.Max(2, Math.Min(w / 2, app.HostScale(36)));
+        int stretch = Math.Min(reach / 2, Math.Abs(px - tx) / 2);
+        int band = reach + stretch + (down ? reach / 3 : 0);
+        int baseY = y + h - unit;
+        if (!edge) { Rim(c, px, y, band, unit, 0x78E8FFFF); }
+        Rim(c, tx, baseY, band, unit, 0x6A3189D8);
+        Rim(c, px, baseY, reach, unit, (int)0x9B83F2FF);
+        Rim(c, (px + tx) / 2, baseY - unit, band, unit, 0x3823BBDD);
+        // Pressure sends a pair of capillary waves along the edge, away from the label.
+        int age = now - waveStart;
+        if (wave && (age < 0 || age >= 360)) { wave = false; }
+        if (wave) {
+            int remaining = 360 - age;
+            int crest = 1 + reach * 2 * (360 * 360 - remaining * remaining) / (360 * 360);
+            int color = ColorMath.WithAlpha(0x00E9FFFF, 135 * remaining * remaining / (360 * 360));
+            Rim(c, x + waveX - crest, baseY - unit, reach / 2, unit, color);
+            Rim(c, x + waveX + crest, baseY - unit, reach / 2, unit, color);
+        }
+        if (wave || headX != (float)mx || vx != 0.0f || tx != px) {
+            if (edge) { app.RequestPaintAnimationFrameIn(x, baseY - unit, w, 2 * unit); }
+            else { app.RequestPaintAnimationFrameIn(x, y, w, h); }
+        }
+    }
+}

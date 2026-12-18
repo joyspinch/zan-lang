@@ -1,0 +1,216 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Widget;
+
+namespace Zan.Gui.DataTable;
+
+// 单次 DataTable 渲染的每帧布局几何。由
+// `DataTable.ComputeFrame`（渲染前奏）一次性计算，供所有绘制/
+// 命中测试/交互阶段读取，表头/筛选行/单元格/汇总/
+// 滚动条在结构上始终保持对齐。纯瞬时数据：
+// 帧间不持久化任何内容（那是 `DataTableState` 的职责）。
+// `columns` 是切成三个带区的可见列顺序
+// [左侧冻结 | 滚动 | 右侧冻结]。所有坐标均已
+// 按当前 `scrollX`、分组面板条和冻结带夹取解析完毕。
+public class DataTableFrame {
+    int y;  // 表头顶部（分组面板下方，若显示）
+    int viewH;  // 控件高度减去分组面板条
+    int numW;  // 行号栏宽度（隐藏时为 0）
+    int selW;  // 选择栏宽度（隐藏时为 0）
+    int gridColor;
+    int menuIconW;
+    int headerGripW;
+    int resizeW;
+
+    // 标题、菜单、调整列宽共用列内边界，不能侵入相邻列的拖柄。
+    internal int ResizeWidth(DataColumn col) { return col.resizable ? this.resizeW : 0; }
+
+    internal int MenuWidth(DataTableState st, DataColumn col, int width) {
+        if (!DataTable.HasHeaderPanel(st, col)) { return 0; }
+        return Math.Min(this.menuIconW, Math.Max(0, width - this.ResizeWidth(col)));
+    }
+
+    internal int GripWidth(int remaining) {
+        return Math.Min(this.headerGripW, Math.Max(0, remaining / 3));
+    }
+    int clipRight;  // 内容不得溢出的右边界
+    int firstDataX;  // 第一个数据列的左边缘
+    int dataViewW;
+    int titleRowH;
+    int rowH;
+    int fs;  // 正文字号
+    int bandRowH;  // 多级表头 band 行高
+    int bandLevels;  // 标题上方的 band 行数
+    int headerH;  // 表头总高度（bands + 标题）
+    int titleTop;  // 列标题行的顶部
+    int pinnedW;  // 左侧冻结带宽度
+    int pinnedRW;  // 右侧冻结带宽度
+    int bandX;  // 中间滚动带的左边缘
+    int bandW;  // 中间滚动带的宽度
+    int bandNatW;  // 中间带的自然（未滚动）宽度
+    int maxScrollX;  // 水平滚动范围
+    int rightX;  // 右侧冻结带的左边缘
+    int panelY;  // 分组面板条顶部
+    int groupPanelH;  // 分组面板条高度（隐藏时为 0）
+    int addColX;  // 表头尾部新增列按钮左边缘（禁用时为 0）
+    int addColW;  // 表头尾部新增列按钮宽度（禁用时为 0）
+    private FrameColumnIndex index;
+    private int middleStart;
+    private int rightStart;
+    private int middleOrigin;
+    private List<FrameColumn> allColumns;
+
+    // 保留显式取完整列序的兼容入口，控件交互直接使用列索引。
+    List<FrameColumn> columns {
+        get {
+            if (this.allColumns == null && this.index != null) {
+                this.allColumns = new List<FrameColumn>();
+                for (int i = 0; i < this.index.order.Count; i++) { this.allColumns.Add(this.At(i)); }
+            }
+            return this.allColumns;
+        }
+        set { this.allColumns = value; }
+    }
+    internal List<FrameColumn> viewportColumns;  // 与各自带区的裁剪区域相交
+    public DataTableStyleSnapshot styles;  // 当前帧的样式快照缓存
+
+    internal void SetColumns(FrameColumnIndex layout, int left, int right, int scroll) {
+        this.index = layout;
+        this.middleStart = left;
+        this.rightStart = layout.order.Count - right;
+        this.middleOrigin = this.bandX - scroll - layout.Offset(left);
+        this.addColX = this.middleOrigin + layout.Offset(this.rightStart);
+        this.viewportColumns = new List<FrameColumn>();
+        this.AppendBand(0, 0, left, this.firstDataX);
+        this.AppendBand(1, left, this.rightStart, this.middleOrigin);
+        this.AppendBand(2, this.rightStart, layout.order.Count, this.rightX - layout.Offset(this.rightStart));
+    }
+
+    private void AppendBand(int band, int begin, int end, int origin) {
+        int left = this.BandClipLeft(band);
+        int right = this.BandClipRight(band);
+        if (left >= right || begin >= end) { return; }
+        int first = this.index.FirstIntersecting(begin, end, left - origin);
+        for (int pos = first; pos < end; pos++) {
+            int x = origin + this.index.Offset(pos);
+            if (x >= right && this.index.monotone) { break; }
+            if (x < right && origin + this.index.Offset(pos + 1) > left) {
+                this.viewportColumns.Add(new FrameColumn(this.index.order[pos], x, band));
+            }
+        }
+    }
+
+    private FrameColumn At(int pos) {
+        int band = pos < this.middleStart ? 0 : (pos < this.rightStart ? 1 : 2);
+        int origin = band == 0 ? this.firstDataX : (band == 1 ? this.middleOrigin : this.rightX - this.index.Offset(this.rightStart));
+        return new FrameColumn(this.index.order[pos], origin + this.index.Offset(pos), band);
+    }
+
+    // 旧的无窗口 API 接受调用方构造的帧列，自带带区标记，不借用表格的当前索引。
+    internal static DataTableFrame ForNavigation(List<FrameColumn> columns, int viewWidth, int leftWidth) {
+        DataTableFrame frame = new DataTableFrame();
+        frame.allColumns = columns;
+        frame.dataViewW = viewWidth;
+        frame.pinnedW = leftWidth;
+        return frame;
+    }
+
+    internal int ColumnCount() {
+        if (this.index != null) { return this.index.order.Count; }
+        return this.allColumns == null ? 0 : this.allColumns.Count;
+    }
+
+    internal int SourceAt(int pos) {
+        return this.index != null ? this.index.order[pos] : this.allColumns[pos].column;
+    }
+
+    internal int PositionOf(int col) {
+        if (this.index != null) { return this.index.Position(col); }
+        return this.allColumns == null ? -1 : DataTable.VisPos(this.allColumns, col);
+    }
+
+    internal void RevealColumn(DataTableState st, int col) {
+        if (this.index == null) {
+            if (this.allColumns != null) {
+                DataTable.ScrollColIntoView(st, this.allColumns, col, this.dataViewW, this.pinnedW);
+            }
+            return;
+        }
+        int pos = this.index.Position(col);
+        // 按本帧实际带区判断，窄窗口中退让的冻结列也能滚入视口。
+        if (pos < this.middleStart || pos >= this.rightStart) { return; }
+        int off = this.index.Offset(pos) - this.index.Offset(this.middleStart);
+        int width = this.index.Offset(pos + 1) - this.index.Offset(pos);
+        DataTable.RevealOffset(st, off, width, this.bandW);
+    }
+
+    // 同一套可见边界用于拖拽反馈和放置。先按指针确定带区，防止屏幕外的
+    // 滚动列截获右冻结区。返回完整显示顺序中的插入位置，包含末尾哨兵。
+    internal int DropSlot(int x, out int band, out int marker) {
+        band = this.middleStart > 0 && x < this.bandX ? 0
+            : (this.rightStart < this.ColumnCount() && x >= this.rightX ? 2 : 1);
+        int left = this.BandClipLeft(band);
+        int right = this.BandClipRight(band);
+        int slot = band == 0 ? 0 : (band == 1 ? this.middleStart : this.rightStart);
+        marker = left;
+        for (int i = 0; i < this.viewportColumns.Count; i++) {
+            FrameColumn column = this.viewportColumns[i];
+            if (column.band != band) { continue; }
+            int pos = this.index.Position(column.column);
+            int start = Math.Max(left, column.x);
+            int end = Math.Min(right, column.x + (this.index.Offset(pos + 1) - this.index.Offset(pos)));
+            if (x < start + (end - start) / 2) { marker = start; return pos; }
+            marker = end;
+            slot = pos + 1;
+        }
+        return slot;
+    }
+
+    internal FrameColumn ColumnFor(int col) {
+        int pos = this.index.Position(col);
+        return pos < 0 ? null : this.At(pos);
+    }
+
+    // 与 ClipboardCols 的显示顺序一致。端点隐藏时按原列号范围选取仍可见的列。
+    internal bool InRange(int col, int low, int high) {
+        int a = this.index.Position(low);
+        int b = this.index.Position(high);
+        if (a < 0 || b < 0) { return col >= low && col <= high; }
+        int pos = this.index.Position(col);
+        return a <= b ? (pos >= a && pos <= b) : (pos >= b && pos <= a);
+    }
+
+    // 选区描边要保留屏幕外的真实端点，否则横滚时裁剪线会被误画成选区边界。
+    internal void RangeEdges(int band, int low, int high, out int left, out int right) {
+        left = 0; right = 0;
+        int begin = band == 0 ? 0 : (band == 1 ? this.middleStart : this.rightStart);
+        int end = band == 0 ? this.middleStart : (band == 1 ? this.rightStart : this.index.order.Count);
+        int a = this.index.Position(low);
+        int b = this.index.Position(high);
+        if (a >= 0 && b >= 0) {
+            begin = Math.Max(begin, Math.Min(a, b));
+            end = Math.Min(end, Math.Max(a, b) + 1);
+        } else {
+            while (begin < end && (this.index.order[begin] < low || this.index.order[begin] > high)) { begin++; }
+            while (begin < end && (this.index.order[end - 1] < low || this.index.order[end - 1] > high)) { end--; }
+        }
+        if (begin >= end) { return; }
+        left = this.At(begin).x;
+        right = left + this.index.Offset(end) - this.index.Offset(begin);
+    }
+
+    // 叶标题占用其最后一层分组以下的全部空间，绘制、菜单、列宽和排序共用。
+    internal int TitleY(DataColumn col) {
+        if (this.bandLevels == 0) { return this.titleTop; }
+        return this.y + DataTable.BandDepth(col.band) * this.bandRowH;
+    }
+
+    internal int BandClipLeft(int band) {
+        return DataTable.BandLeft(band, firstDataX, bandX, rightX);
+    }
+
+    internal int BandClipRight(int band) {
+        return DataTable.BandRight(band, firstDataX, bandX, bandW,
+        rightX, pinnedW, pinnedRW, clipRight);
+    }
+}

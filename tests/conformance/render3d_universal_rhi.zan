@@ -1,0 +1,2059 @@
+// render3d_universal_rhi.zan: 跨平台/跨后端通用 3D RHI 永久回归测试。
+// 验证：
+//   1. UniversalRenderer3D 全自动选择 + 强制 CPU SoftRaster3D 多物体纹理批次与 +Y 朝向/深度遮挡一致性；
+//   2. Apple Metal MSL 2.x 纹理采样 PBR 与硬件实例化 PCF 阴影着色器契约；
+//   3. 宿主具备 Vulkan / Direct3D 12（含 WARP）时实机验证：
+//      - 跨后端多物体 2D UV 纹理采样；
+//      - UniversalInstancedShadowRenderer3D 自动分档硬件 PCF 阴影落差；
+//      - D3D12SkinnedPipeline3D 256 骨骼 4 权重 LBS 位移 + Gram-Schmidt TBN 法线贴图光照对比度；
+//   在无 GPU 的无头 CI / WASM 环境下安全退化为 CPU 软光栅路径，保证 100% 确定性通过且零 ARC 泄漏。
+
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Assets;
+using Zan.Render3D.Quality;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.D3D12;
+using Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Universal;
+using Zan.Render3D.Rhi.Vulkan;
+using Zan.Render3D.Rhi.WebGpu;
+
+namespace Render3DUniversalRhiTest;
+
+public static class Program {
+    private static int fails = 0;
+
+    private static void Check(bool ok, string name) {
+        if (!ok) {
+            fails = fails + 1;
+            Console.WriteLine("FAIL " + name);
+        }
+    }
+
+    private static void WriteV(nint dst, int idx, float px, float py, float pz,
+                               float nx, float ny, float nz, float u, float v,
+                               float r, float g, float b, float a) {
+        long f = (long)idx * 12L;
+        NativeMemory.At<float>(dst, f + 0L) = px; NativeMemory.At<float>(dst, f + 1L) = py; NativeMemory.At<float>(dst, f + 2L) = pz;
+        NativeMemory.At<float>(dst, f + 3L) = nx; NativeMemory.At<float>(dst, f + 4L) = ny; NativeMemory.At<float>(dst, f + 5L) = nz;
+        NativeMemory.At<float>(dst, f + 6L) = u;  NativeMemory.At<float>(dst, f + 7L) = v;
+        NativeMemory.At<float>(dst, f + 8L) = r;  NativeMemory.At<float>(dst, f + 9L) = g;
+        NativeMemory.At<float>(dst, f + 10L) = b; NativeMemory.At<float>(dst, f + 11L) = a;
+    }
+
+    private static void ReadRgb(nint rgba, int w, int px, int py, out int r, out int g, out int b) {
+        long o = ((long)py * (long)w + (long)px) * 4L;
+        r = (int)NativeMemory.Read<byte>(rgba + (nint)(o + 0L));
+        g = (int)NativeMemory.Read<byte>(rgba + (nint)(o + 1L));
+        b = (int)NativeMemory.Read<byte>(rgba + (nint)(o + 2L));
+    }
+
+    private static void AllocWhiteQuad(out nint vPtr, out nint iPtr) {
+        vPtr = NativeMemory.Alloc(4 * 48);
+        WriteV(vPtr, 0, -0.7f, -0.7f, 0.0f, 0,0,1, 0,1, 1,1,1,1);
+        WriteV(vPtr, 1,  0.7f, -0.7f, 0.0f, 0,0,1, 1,1, 1,1,1,1);
+        WriteV(vPtr, 2,  0.7f,  0.7f, 0.0f, 0,0,1, 1,0, 1,1,1,1);
+        WriteV(vPtr, 3, -0.7f,  0.7f, 0.0f, 0,0,1, 0,0, 1,1,1,1);
+        iPtr = NativeMemory.Alloc(6 * 4);
+        NativeMemory.At<uint>(iPtr, 0L)=0u; NativeMemory.At<uint>(iPtr, 1L)=1u; NativeMemory.At<uint>(iPtr, 2L)=2u;
+        NativeMemory.At<uint>(iPtr, 3L)=0u; NativeMemory.At<uint>(iPtr, 4L)=2u; NativeMemory.At<uint>(iPtr, 5L)=3u;
+    }
+
+    private static void AllocUnitCube(out nint vPtr, out nint iPtr) {
+        vPtr = NativeMemory.Alloc(24 * 48);
+        iPtr = NativeMemory.Alloc(36 * 4);
+        WriteV(vPtr, 0, -0.5f, 0.5f,-0.5f, 0, 1, 0, 0,0, 1,1,1,1);
+        WriteV(vPtr, 1,  0.5f, 0.5f,-0.5f, 0, 1, 0, 1,0, 1,1,1,1);
+        WriteV(vPtr, 2,  0.5f, 0.5f, 0.5f, 0, 1, 0, 1,1, 1,1,1,1);
+        WriteV(vPtr, 3, -0.5f, 0.5f, 0.5f, 0, 1, 0, 0,1, 1,1,1,1);
+        WriteV(vPtr, 4, -0.5f,-0.5f, 0.5f, 0,-1, 0, 0,0, 1,1,1,1);
+        WriteV(vPtr, 5,  0.5f,-0.5f, 0.5f, 0,-1, 0, 1,0, 1,1,1,1);
+        WriteV(vPtr, 6,  0.5f,-0.5f,-0.5f, 0,-1, 0, 1,1, 1,1,1,1);
+        WriteV(vPtr, 7, -0.5f,-0.5f,-0.5f, 0,-1, 0, 0,1, 1,1,1,1);
+        WriteV(vPtr, 8, -0.5f,-0.5f, 0.5f, 0, 0, 1, 0,1, 1,1,1,1);
+        WriteV(vPtr, 9,  0.5f,-0.5f, 0.5f, 0, 0, 1, 1,1, 1,1,1,1);
+        WriteV(vPtr, 10, 0.5f, 0.5f, 0.5f, 0, 0, 1, 1,0, 1,1,1,1);
+        WriteV(vPtr, 11,-0.5f, 0.5f, 0.5f, 0, 0, 1, 0,0, 1,1,1,1);
+        WriteV(vPtr, 12, 0.5f,-0.5f,-0.5f, 0, 0,-1, 0,1, 1,1,1,1);
+        WriteV(vPtr, 13,-0.5f,-0.5f,-0.5f, 0, 0,-1, 1,1, 1,1,1,1);
+        WriteV(vPtr, 14,-0.5f, 0.5f,-0.5f, 0, 0,-1, 1,0, 1,1,1,1);
+        WriteV(vPtr, 15, 0.5f, 0.5f,-0.5f, 0, 0,-1, 0,0, 1,1,1,1);
+        WriteV(vPtr, 16, 0.5f,-0.5f, 0.5f, 1, 0, 0, 0,1, 1,1,1,1);
+        WriteV(vPtr, 17, 0.5f,-0.5f,-0.5f, 1, 0, 0, 1,1, 1,1,1,1);
+        WriteV(vPtr, 18, 0.5f, 0.5f,-0.5f, 1, 0, 0, 1,0, 1,1,1,1);
+        WriteV(vPtr, 19, 0.5f, 0.5f, 0.5f, 1, 0, 0, 0,0, 1,1,1,1);
+        WriteV(vPtr, 20,-0.5f,-0.5f,-0.5f,-1, 0, 0, 0,1, 1,1,1,1);
+        WriteV(vPtr, 21,-0.5f,-0.5f, 0.5f,-1, 0, 0, 1,1, 1,1,1,1);
+        WriteV(vPtr, 22,-0.5f, 0.5f, 0.5f,-1, 0, 0, 1,0, 1,1,1,1);
+        WriteV(vPtr, 23,-0.5f, 0.5f,-0.5f,-1, 0, 0, 0,0, 1,1,1,1);
+        for (int face = 0; face < 6; face = face + 1) {
+            uint b = (uint)(face * 4);
+            long o = (long)face * 6L;
+            NativeMemory.At<uint>(iPtr, o + 0L) = b + 0u; NativeMemory.At<uint>(iPtr, o + 1L) = b + 1u; NativeMemory.At<uint>(iPtr, o + 2L) = b + 2u;
+            NativeMemory.At<uint>(iPtr, o + 3L) = b + 0u; NativeMemory.At<uint>(iPtr, o + 4L) = b + 2u; NativeMemory.At<uint>(iPtr, o + 5L) = b + 3u;
+        }
+    }
+
+    private static nint MakeSolidTex4(byte r, byte g, byte b) {
+        nint p = NativeMemory.Alloc(64);
+        for (int i = 0; i < 16; i = i + 1) {
+            long o = (long)i * 4L;
+            NativeMemory.Write<byte>(p + (nint)(o + 0L), r);
+            NativeMemory.Write<byte>(p + (nint)(o + 1L), g);
+            NativeMemory.Write<byte>(p + (nint)(o + 2L), b);
+            NativeMemory.Write<byte>(p + (nint)(o + 3L), (byte)255);
+        }
+        return p;
+    }
+
+    private static bool BitmapMatches(UniversalRenderer3D r, nint rgba) {
+        nint hdr = r.ReadbackNativeBitmapPtr();
+        if (hdr == 0) { return false; }
+        nint pixels = NativeMemory.Read<nint>(hdr);
+        if (pixels == 0) { return false; }
+        for (long i = 0L; i < (long)r.Width * (long)r.Height; i = i + 1L) {
+            nint p = rgba + (nint)(i * 4L);
+            uint argb = NativeMemory.At<uint>(pixels, i);
+            if (((argb >> 16) & 255u) != (uint)NativeMemory.Read<byte>(p) ||
+                ((argb >> 8) & 255u) != (uint)NativeMemory.Read<byte>(p + 1) ||
+                (argb & 255u) != (uint)NativeMemory.Read<byte>(p + 2) ||
+                (argb >> 24) != (uint)NativeMemory.Read<byte>(p + 3)) { return false; }
+        }
+        return true;
+    }
+
+    private static void TestQueuedFrames(UniversalRenderer3D r, UniversalLighting3D lit, List<UniversalDrawItem3D> batch,
+                                         nint px, string tag) {
+        // 连续提交后仅回读最后一帧。交换两张纹理，原地改写模型矩阵，同时检查上下方向与奇数高度的中间行。
+        UniversalDrawItem3D left = batch[0];
+        UniversalDrawItem3D right = batch[1];
+        bool ok = true;
+        for (int i = 0; i < 9; i = i + 1) {
+            long texture = left.TextureHandle;
+            left.TextureHandle = right.TextureHandle;
+            right.TextureHandle = texture;
+            left.ModelColMajor[13] = i == 8 ? 1.2f : -1.2f;
+            if (!r.RenderFrame(batch, lit, 0.0f, 0.0f, 0.25f, false)) { ok = false; }
+        }
+        ok = ok && r.ReadbackRgba8(px);
+        Check(ok, tag + "-queued-read");
+        if (!ok) { return; }
+        int red; int green; int blue;
+        ReadRgb(px, r.Width, 110, 51, out red, out green, out blue);
+        Check(green > red + 60, tag + "-queued-top-green");
+        ReadRgb(px, r.Width, 110, r.Height - 52, out red, out green, out blue);
+        Check(blue >= 63 && blue <= 65 && red == 0 && green == 0, tag + "-queued-bottom-clear");
+        ReadRgb(px, r.Width, 210, r.Height / 2, out red, out green, out blue);
+        Check(red > green + 60, tag + "-queued-middle-red");
+        Check(BitmapMatches(r, px), tag + "-queued-bitmap");
+        int bytes = r.Width * r.Height * 4;
+        nint raw = NativeMemory.Alloc(bytes + 2);
+        NativeMemory.Write<byte>(raw, (byte)37);
+        NativeMemory.Write<byte>(raw + bytes + 1, (byte)73);
+        Check(r.ReadbackRgba8(raw + 1) && NativeMemory.Compare(raw + 1, px, bytes) == 0 &&
+              NativeMemory.Read<byte>(raw) == (byte)37 && NativeMemory.Read<byte>(raw + bytes + 1) == (byte)73,
+              tag + "-unaligned-read");
+        NativeMemory.Free(raw);
+
+        // 单物体入口复用绘制项时也必须使用新矩阵，默认白纹理不能沿用前一帧的红色。
+        for (int j = 0; j < 2; j = j + 1) {
+            lit.ModelColMajor = UniversalLighting3D.BuildTranslationColMajor(j == 0 ? -1.4f : 1.4f, 0.0f, 0.0f);
+            Check(r.RenderMesh(left.MeshHandle, lit, 0.0f, 0.0f, 0.0f, true) && r.ReadbackRgba8(px), tag + "-single");
+            ReadRgb(px, r.Width, j == 0 ? 110 : 210, 90, out red, out green, out blue);
+            Check(red > 70 && green > 70 && blue > 70, tag + "-single-white");
+        }
+    }
+
+    private static void TestMatrixProduct() {
+        float[] a = UniversalLighting3D.BuildPerspectiveLookAtColMajor(1, 2, 5, 3, -2, 1, 1.1f, 1.7f, 0.1f, 90, true);
+        float[] b = new float[] { -2, 0, 3, 1, 4, -5, 7, 0, 1, 3, -1, 8, 0.1f, 0.9f, -0.7f, 1 };
+        float[] product = UniversalLighting3D.MatMulColMajor(a, b);
+        for (int i = 0; i < 16; i++) {
+            float expected = 0.0f;
+            for (int k = 0; k < 4; k++) { expected += a[k * 4 + i % 4] * b[i / 4 * 4 + k]; }
+            Check(BitConverter.SingleToInt32Bits(product[i]) == BitConverter.SingleToInt32Bits(expected), "mvp-column-order");
+        }
+    }
+
+    private static void TestMeshSwitch(UniversalRenderer3D r, long quad, nint vPtr, nint iPtr, nint px, string tag) {
+        long triangle = r.CreateMesh(vPtr, 4, iPtr, 3);
+        Check(triangle != 0L, tag + "-switch-create");
+        UniversalLighting3D lit = new UniversalLighting3D();
+        List<UniversalDrawItem3D> items = new List<UniversalDrawItem3D>();
+        for (int i = 0; i < 4; i++) {
+            UniversalDrawItem3D it = new UniversalDrawItem3D();
+            it.MeshHandle = i == 2 ? triangle : quad;
+            it.ModelColMajor = UniversalLighting3D.BuildTranslationColMajor(-0.75f + (float)i * 0.5f, 0, 0.5f);
+            it.ModelColMajor[0] = 0.3f;
+            it.AlbedoR = i % 2 == 0 ? 1.0f : 0.0f;
+            it.AlbedoG = 1.0f - it.AlbedoR;
+            it.AlbedoB = 0.0f;
+            items.Add(it);
+        }
+        Check(r.RenderFrame(items, lit, 0, 0, 0, true) && r.ReadbackRgba8(px), tag + "-switch-draw");
+        for (int i = 0; i < 4; i++) {
+            int red; int green; int blue;
+            int mid = (2 * i + 1) * r.Width / 8;
+            ReadRgb(px, r.Width, mid - r.Width / 16, r.Height / 2, out red, out green, out blue);
+            if (i == 2) {
+                Check(red == 0 && green == 0, tag + "-switch-triangle-left");
+                ReadRgb(px, r.Width, mid + r.Width / 16, r.Height / 2, out red, out green, out blue);
+                Check(red > green + 40, tag + "-switch-triangle-right");
+            }
+            else { Check(i == 0 ? red > green + 40 : green > red + 40, tag + "-switch-color"); }
+        }
+        // 提交后立即释放网格，销毁须保护在途资源，回读仍应得到已提交的三角形。
+        Check(r.SubmitReadbackFrame(items, lit, 0, 0, 0), tag + "-submit-before-destroy");
+        r.DestroyMesh(triangle);
+        Check(BitmapMatches(r, px), tag + "-read-after-destroy");
+    }
+
+    private static void TestMeshCulling(UniversalRenderer3D r, long mesh, long tex, nint px, string tag) {
+        UniversalLighting3D lit = new UniversalLighting3D();
+        List<UniversalDrawItem3D> items = new List<UniversalDrawItem3D>();
+        // 单位 VP 的深度范围是 [0,1]，前六项分别在六个平面之外。
+        for (int i = 0; i < 6; i++) {
+            UniversalDrawItem3D item = new UniversalDrawItem3D();
+            item.MeshHandle = mesh;
+            item.ModelColMajor = UniversalLighting3D.BuildTranslationColMajor(0.0f, 0.0f, 0.5f);
+            item.ModelColMajor[12 + i / 2] = i % 2 == 0 ? -3.0f : 3.0f;
+            items.Add(item);
+        }
+        UniversalDrawItem3D edge = new UniversalDrawItem3D();
+        edge.MeshHandle = mesh;
+        edge.TextureHandle = tex;
+        edge.ModelColMajor = UniversalLighting3D.BuildTranslationColMajor(1.4f, 0.0f, 0.5f);
+        // 盒心在右侧，旋转、镜像、非均匀缩放和剪切后仍覆盖屏内一部分。
+        edge.ModelColMajor[0] = 0.0f; edge.ModelColMajor[1] = -0.5f;
+        edge.ModelColMajor[4] = -1.1f; edge.ModelColMajor[5] = 0.2f;
+        items.Add(edge);
+        UniversalDrawItem3D center = new UniversalDrawItem3D();
+        center.MeshHandle = mesh;
+        items.Add(center);
+        lit.ModelColMajor[14] = 0.2f;
+        int bytes = r.Width * r.Height * 4;
+        nint refPx = NativeMemory.Alloc(bytes);
+        r.FrustumCullingEnabled = false;
+        Check(r.RenderFrame(items, lit, 0.0f, 0.0f, 0.0f, true) && r.ReadbackRgba8(refPx) &&
+              r.LastCulledMeshCount == 0, tag + "-cull-reference");
+        r.FrustumCullingEnabled = true;
+        Check(r.RenderFrame(items, lit, 0.0f, 0.0f, 0.0f, true) && r.ReadbackRgba8(px) &&
+              r.LastCulledMeshCount == 6 && NativeMemory.Compare(px, refPx, bytes) == 0, tag + "-cull-parity");
+        NativeMemory.Free(refPx);
+        // 同一数组上修改 VP 和模型，原来不可见的左侧物体可见，默认模型与边缘物体移出。
+        lit.ViewProjColMajor[12] = 3.0f;
+        items[0].ModelColMajor[12] = -3.1f;
+        Check(r.RenderFrame(items, lit, 0.0f, 0.0f, 0.0f, true) && r.LastCulledMeshCount == 7, tag + "-cull-moved");
+        lit.ViewProjColMajor[12] = 0.0f;
+        items.Clear();
+        edge.ModelColMajor[12] = 5.0f;
+        for (int i = 0; i < 256; i++) { items.Add(edge); }
+        Check(r.RenderFrame(items, lit, 0.0f, 0.0f, 0.0f, true) && r.LastCulledMeshCount == 256 &&
+              r.ReadbackRgba8(px) && NativeMemory.Read<byte>(px + (nint)((r.Height / 2 * r.Width + r.Width / 2) * 4)) == (byte)0,
+              tag + "-cull-empty");
+        // 屏外物体不能挤掉列表末尾唯一可见的物体。
+        items.Add(center);
+        Check(r.RenderFrame(items, lit, 0.0f, 0.0f, 0.0f, true) && r.LastCulledMeshCount == 256 &&
+              r.ReadbackRgba8(px) && NativeMemory.Read<byte>(px + (nint)((r.Height / 2 * r.Width + r.Width / 2) * 4)) > (byte)40,
+              tag + "-cull-capacity");
+    }
+
+    private static void TestVisibleInstances(UniversalRenderer3D r, long mesh, long tex, nint px, string tag) {
+        UniversalLighting3D lit = new UniversalLighting3D();
+        List<UniversalDrawItem3D> markers = new List<UniversalDrawItem3D>();
+        for (int i = 0; i < 8; i++) {
+            UniversalDrawItem3D it = new UniversalDrawItem3D();
+            it.MeshHandle = mesh;
+            it.ModelColMajor = UniversalLighting3D.BuildTranslationColMajor(-0.875f + (float)i * 0.25f, 0, 0.5f);
+            it.ModelColMajor[0] = 0.12f;
+            it.ModelColMajor[5] = 0.12f;
+            it.AlbedoR = i % 2 == 0 ? 1.0f : 0.0f;
+            it.AlbedoG = 1.0f - it.AlbedoR;
+            it.AlbedoB = 0.0f;
+            it.Roughness = 0.1f + (float)i * 0.1f;
+            it.Metallic = (float)i * 0.08f;
+            markers.Add(it);
+        }
+        // 第 257 项前后切换纹理，后段恢复默认纹理。重复第一个标记只覆盖原来的像素。
+        markers[3].AlbedoR = 1.0f;
+        markers[3].TextureHandle = tex;
+        int bytes = r.Width * r.Height * 4;
+        nint expected = NativeMemory.Alloc(bytes);
+        Check(r.RenderFrame(markers, lit, 0, 0, 0, true) && r.ReadbackRgba8(expected), tag + "-markers");
+        for (int i = 0; i < 8; i++) {
+            int red; int green; int blue;
+            ReadRgb(expected, r.Width, (2 * i + 1) * r.Width / 16, r.Height / 2, out red, out green, out blue);
+            Check(i % 2 == 0 ? red > green + 40 : green > red + 40, tag + "-instance-material");
+        }
+        List<UniversalDrawItem3D> items = new List<UniversalDrawItem3D>();
+        for (int i = 0; i < 513; i++) {
+            int marker = 0;
+            if (i >= 254 && i <= 257) { marker = i - 253; }
+            if (i >= 510) { marker = i - 505; }
+            items.Add(markers[marker]);
+        }
+        // 连续提交覆盖 Metal 三个在途槽，回读确认没有丢掉旧容量边界两侧的实例。
+        for (int f = 0; f < 4; f++) {
+            Check(r.RenderFrame(items, lit, 0, 0, 0, f == 3) && r.LastCulledMeshCount == 0, tag + "-instances");
+        }
+        Check(r.ReadbackRgba8(px) && NativeMemory.Compare(px, expected, bytes) == 0, tag + "-instances-parity");
+        markers[3].TextureHandle = 0L;
+        Check(r.RenderFrame(markers, lit, 0, 0, 0, true) && r.ReadbackRgba8(expected) &&
+              r.RenderFrame(items, lit, 0, 0, 0, true) && r.ReadbackRgba8(px) &&
+              NativeMemory.Compare(px, expected, bytes) == 0, tag + "-instances-reuse");
+        NativeMemory.Free(expected);
+    }
+
+    private static void TestUniversalBatch(UniversalRenderer3D r, string tag, nint vPtr, nint iPtr, nint redTex, nint grnTex) {
+        int w = r.Width; int h = r.Height;
+        long mesh = r.CreateMesh(vPtr, 4, iPtr, 6);
+        long tR = r.CreateTextureRgba8(4, 4, redTex);
+        long tG = r.CreateTextureRgba8(4, 4, grnTex);
+        Check(mesh != 0L && tR != 0L && tG != 0L, tag + "-create");
+
+        UniversalLighting3D lit = new UniversalLighting3D();
+        lit.ViewProjColMajor = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+            0.0f, 0.0f, 6.0f, 0.0f, 0.0f, 0.0f, 50.0f * 3.14159265f / 180.0f, (float)w / (float)h, 0.2f, 100.0f, true);
+        lit.LightDirX = 0.15f; lit.LightDirY = 0.25f; lit.LightDirZ = 0.95f;
+
+        List<UniversalDrawItem3D> batch = new List<UniversalDrawItem3D>();
+        UniversalDrawItem3D d0 = new UniversalDrawItem3D();
+        d0.MeshHandle = mesh; d0.TextureHandle = tR; d0.ModelColMajor = UniversalLighting3D.BuildTranslationColMajor(-1.4f, 0.0f, 0.0f);
+        UniversalDrawItem3D d1 = new UniversalDrawItem3D();
+        d1.MeshHandle = mesh; d1.TextureHandle = tG; d1.ModelColMajor = UniversalLighting3D.BuildTranslationColMajor(1.4f, 0.0f, 0.0f);
+        batch.Add(d0); batch.Add(d1);
+
+        nint px = NativeMemory.Alloc(w * h * 4);
+        bool ok = r.RenderFrame(batch, lit, 0.05f, 0.08f, 0.14f, true) && r.ReadbackRgba8(px);
+        Check(ok, tag + "-render");
+        int lR; int lG; int lB; ReadRgb(px, w, 100, 90, out lR, out lG, out lB);
+        int rR; int rG; int rB; ReadRgb(px, w, 220, 90, out rR, out rG, out rB);
+        if (ok) {
+            Check(BitmapMatches(r, px), tag + "-bitmap");
+            long bytes = (long)w * h * 4L;
+            nint bgra = NativeMemory.Alloc(bytes);
+            Check(!r.ReadbackBgra8(bgra, w - 1, h) && !r.ReadbackBgra8(bgra, w, h + 1)
+                && !r.ReadbackBgra8((nint)0, w, h), tag + "-bgra-bounds");
+            nint bitmap = r.ReadbackNativeBitmapPtr();
+            Check(bitmap != (nint)0 && r.ReadbackBgra8(bgra, w, h) && NativeMemory.Compare(bgra,
+                NativeMemory.Read<nint>(bitmap), bytes) == 0, tag + "-bgra-direct");
+            NativeMemory.Free(bgra);
+            // 跳过一次回读再复用命令缓冲，最终像素必须逐字节匹配同步路径。
+            Check(!r.SubmitReadbackFrame(null, lit, 0, 0, 0), tag + "-reject-empty-submit");
+            Check(r.SubmitReadbackFrame(batch, lit, 1, 0, 0)
+                && r.SubmitReadbackFrame(batch, lit, 0.05f, 0.08f, 0.14f)
+                && BitmapMatches(r, px), tag + "-submit-latest-bitmap");
+            TestMeshCulling(r, mesh, tG, px, tag);
+            TestMeshSwitch(r, mesh, vPtr, iPtr, px, tag);
+            TestVisibleInstances(r, mesh, tG, px, tag);
+            if (r.ActiveBackend == GpuBackendKind3D.DesktopGl33 || r.ActiveBackend == GpuBackendKind3D.Software) {
+                TestQueuedFrames(r, lit, batch, px, tag);
+            }
+        }
+        NativeMemory.Free(px);
+
+        Check(lR >= 140 && lR > lG + 60, tag + "-left-red");
+        Check(rG >= 140 && rG > rR + 60, tag + "-right-green");
+        r.DestroyTexture(tG); r.DestroyTexture(tR); r.DestroyMesh(mesh);
+    }
+
+    private static void TestRecordedInstances(D3D12Device3D device, D3D12RasterPipeline3D pipe,
+                                              long vb, long ib, D3D12RasterLighting3D lit) {
+        D3D12DrawItem3D item = new D3D12DrawItem3D();
+        item.VertexBuffer = vb; item.VertexCount = 4;
+        item.IndexBuffer = ib; item.IndexCount = 6;
+        item.Lighting = lit;
+        List<D3D12DrawItem3D> items = new List<D3D12DrawItem3D>();
+        for (int i = 0; i < 257; i++) { items.Add(item); }
+        nint px = NativeMemory.Alloc(320 * 180 * 4);
+        for (int f = 0; f < 2; f++) {
+            // 只复制第一帧。第二帧改写模型并扩大用量，不能破坏尚未执行的第一次绘制。
+            Check(device.BeginFrameBatch(), "d3d12-batch-begin");
+            Check(pipe.RenderMesh(vb, 4, ib, 6, lit, 0, 0, 0, true), "d3d12-batch-first");
+            lit.ModelColMajor[12] = 10.0f;
+            Check(pipe.RenderFrame(items, 0, 0, 0, false), "d3d12-batch-next");
+            lit.ModelColMajor[12] = 0.0f;
+            Check(device.EndFrameBatchAndWait() && pipe.ReadbackRgba8(px) &&
+                  NativeMemory.Read<byte>(px + (nint)((90 * 320 + 160) * 4)) > (byte)40, "d3d12-batch-retained");
+        }
+        NativeMemory.Free(px);
+    }
+
+    private static void TestD3D12SkinnedIfAvailable() {
+        D3D12Device3D d3d = new D3D12Device3D();
+        if (!d3d.Initialize()) { d3d.Dispose(); return; }
+        int w = 320; int h = 180;
+        D3D12SkinnedPipeline3D pipe = new D3D12SkinnedPipeline3D(d3d);
+        if (!pipe.Initialize(w, h)) { pipe.Dispose(); d3d.Dispose(); Check(false, "d3d12-skin-init"); return; }
+
+        nint vPtr = NativeMemory.Alloc(4 * 96);
+        // Quad bound 50% Bone 0 + 50% Bone 127; normal +Z, tangent +X
+        D3D12SkinnedPipeline3D.WriteSkinnedVertex(vPtr, 0, -0.7f,-0.7f,0, 0,0,1, 0,1, 1,0,0,1, 0.9f,0.9f,0.9f,1, 0u,127u,0u,0u, 0.5f,0.5f,0,0);
+        D3D12SkinnedPipeline3D.WriteSkinnedVertex(vPtr, 1,  0.7f,-0.7f,0, 0,0,1, 1,1, 1,0,0,1, 0.9f,0.9f,0.9f,1, 0u,127u,0u,0u, 0.5f,0.5f,0,0);
+        D3D12SkinnedPipeline3D.WriteSkinnedVertex(vPtr, 2,  0.7f, 0.7f,0, 0,0,1, 1,0, 1,0,0,1, 0.9f,0.9f,0.9f,1, 0u,127u,0u,0u, 0.5f,0.5f,0,0);
+        D3D12SkinnedPipeline3D.WriteSkinnedVertex(vPtr, 3, -0.7f, 0.7f,0, 0,0,1, 0,0, 1,0,0,1, 0.9f,0.9f,0.9f,1, 0u,127u,0u,0u, 0.5f,0.5f,0,0);
+        nint iPtr = NativeMemory.Alloc(6 * 4);
+        NativeMemory.At<uint>(iPtr, 0L)=0u; NativeMemory.At<uint>(iPtr, 1L)=1u; NativeMemory.At<uint>(iPtr, 2L)=2u;
+        NativeMemory.At<uint>(iPtr, 3L)=0u; NativeMemory.At<uint>(iPtr, 4L)=2u; NativeMemory.At<uint>(iPtr, 5L)=3u;
+
+        long vb = d3d.CreateBuffer(4L * 96L, GpuBufferUsage3D.Upload);
+        long ib = d3d.CreateBuffer(6L * 4L, GpuBufferUsage3D.Upload);
+        d3d.UploadBuffer(vb, vPtr, 4L * 96L, 0L);
+        d3d.UploadBuffer(ib, iPtr, 6L * 4L, 0L);
+        NativeMemory.Free(iPtr); NativeMemory.Free(vPtr);
+
+        D3D12SkinnedMaterial3D mat = new D3D12SkinnedMaterial3D();
+        mat.ViewProjColMajor = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+            0.0f, 0.0f, 5.5f, 0.0f, 0.0f, 0.0f, 50.0f * 3.14159265f / 180.0f, (float)w / (float)h, 0.2f, 50.0f, true);
+        mat.CamPosX = 0.0f; mat.CamPosY = 0.0f; mat.CamPosZ = 5.5f;
+        mat.LightDirX = 0.92f; mat.LightDirY = 0.0f; mat.LightDirZ = 0.39f; // Light from right (+X)
+
+        nint px = NativeMemory.Alloc(w * h * 4);
+        // 1) Rest pose (identity bones): center lit, right (x=245) background
+        Check(pipe.RenderSkinned(vb, 4, ib, 6, mat, 0.02f, 0.02f, 0.04f, true) && pipe.ReadbackRgba8(px), "d3d12-skin-rest");
+        int c0R; int c0G; int c0B; ReadRgb(px, w, 160, 90, out c0R, out c0G, out c0B);
+        int r0R; int r0G; int r0B; ReadRgb(px, w, 245, 90, out r0R, out r0G, out r0B);
+        Check(c0R > 100 && r0R < 20, "d3d12-skin-rest-pos");
+
+        // 2) Bone 127 translates +3.6 on X -> 50% weight shifts quad +1.8 to right!
+        pipe.SetBoneMatrix(127, UniversalLighting3D.BuildTranslationColMajor(3.6f, 0.0f, 0.0f));
+        pipe.UploadBonePalette();
+        Check(pipe.RenderSkinned(vb, 4, ib, 6, mat, 0.02f, 0.02f, 0.04f, true) && pipe.ReadbackRgba8(px), "d3d12-skin-pose");
+        int c1R; int c1G; int c1B; ReadRgb(px, w, 160, 90, out c1R, out c1G, out c1B);
+        int r1R; int r1G; int r1B; ReadRgb(px, w, 245, 90, out r1R, out r1G, out r1B);
+        Check(c1R < 20 && r1R > 100, "d3d12-skin-lbs-shift");
+
+        // 3) TBN Normal-Map contrast test: reset bones, upload tilted-toward-light (+X) vs tilted-away (-X) normal map!
+        pipe.ResetBonePaletteToIdentity();
+        pipe.UploadBonePalette();
+        nint nmPos = MakeSolidTex4((byte)245, (byte)128, (byte)160); // +X tilted normal -> faces +X light!
+        nint nmNeg = MakeSolidTex4((byte)10,  (byte)128, (byte)160); // -X tilted normal -> away from +X light!
+        pipe.SetNormalTextureRgba8(4, 4, nmPos);
+        pipe.RenderSkinned(vb, 4, ib, 6, mat, 0.02f, 0.02f, 0.04f, true);
+        pipe.ReadbackRgba8(px);
+        int hiR; int hiG; int hiB; ReadRgb(px, w, 160, 90, out hiR, out hiG, out hiB);
+
+        pipe.SetNormalTextureRgba8(4, 4, nmNeg);
+        pipe.RenderSkinned(vb, 4, ib, 6, mat, 0.02f, 0.02f, 0.04f, true);
+        pipe.ReadbackRgba8(px);
+        int loR; int loG; int loB; ReadRgb(px, w, 160, 90, out loR, out loG, out loB);
+        Check(hiR - loR >= 80, "d3d12-skin-tbn-contrast");
+
+        NativeMemory.Free(nmNeg); NativeMemory.Free(nmPos); NativeMemory.Free(px);
+        d3d.DestroyBuffer(ib); d3d.DestroyBuffer(vb);
+        pipe.Dispose();
+
+        // 4) D3D12 Compute Frustum Culler (exact 50/100 visible) + 4-Pass Compute Bloom/FXAA/ACES
+        D3D12GpuCuller3D culler = new D3D12GpuCuller3D(d3d);
+        if (culler.Initialize(128)) {
+            nint inst = NativeMemory.Alloc(100 * 80); NativeMemory.Fill(inst, 0, 100 * 80);
+            nint sph  = NativeMemory.Alloc(100 * 16);
+            for (int i = 0; i < 50; i = i + 1) { D3D12GpuCuller3D.WriteSphere(sph, i, 0.0f, 0.0f, -4.0f, 0.5f); }
+            for (int i = 50; i < 100; i = i + 1) { D3D12GpuCuller3D.WriteSphere(sph, i, 0.0f, 0.0f, 20.0f, 0.5f); }
+            culler.UploadScene(inst, sph, 100);
+            NativeMemory.Free(sph); NativeMemory.Free(inst);
+            float[] vpCull = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+                0,0,4, 0,0,-4, 50.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.2f, 50.0f, false);
+            Check(culler.ExecuteCull(vpCull, 100, 36, true), "d3d12-cull-exec");
+            Check(culler.ReadbackVisibleCount() == 50, "d3d12-cull-exact-50");
+        }
+        culler.Dispose();
+
+        D3D12RasterPipeline3D rp = new D3D12RasterPipeline3D(d3d);
+        D3D12PostProcess3D pp = new D3D12PostProcess3D(d3d);
+        if (rp.Initialize(320, 180) && pp.Initialize(320, 180)) {
+            nint qv; nint qi; AllocWhiteQuad(out qv, out qi);
+            long qvb = d3d.CreateBuffer(4L * 48L, GpuBufferUsage3D.Upload);
+            long qib = d3d.CreateBuffer(6L * 4L, GpuBufferUsage3D.Upload);
+            d3d.UploadBuffer(qvb, qv, 4L * 48L, 0L); d3d.UploadBuffer(qib, qi, 6L * 4L, 0L);
+            NativeMemory.Free(qi); NativeMemory.Free(qv);
+            D3D12RasterLighting3D rl = new D3D12RasterLighting3D();
+            rl.ViewProjColMajor = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+                0,0,4.5f, 0,0,0, 50.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.2f, 50.0f, true);
+            rl.CamPosX = 0; rl.CamPosY = 0; rl.CamPosZ = 4.5f;
+            rl.LightDirX = 0; rl.LightDirY = 0; rl.LightDirZ = 1.0f;
+            rl.LightR = 3.0f; rl.LightG = 3.0f; rl.LightB = 3.0f; rl.Ambient = 0.8f;
+            TestRecordedInstances(d3d, rp, qvb, qib, rl);
+            rp.RenderMesh(qvb, 4, qib, 6, rl, 0.0f, 0.0f, 0.0f, true);
+            nint rawPx = NativeMemory.Alloc(320 * 180 * 4);
+            rp.ReadbackRgba8(rawPx);
+            int ex = 160;
+            for (int x = 160; x < 310; x = x + 1) {
+                int rr; int gg; int bb; ReadRgb(rawPx, 320, x, 90, out rr, out gg, out bb);
+                if (rr < 10) { ex = x; break; }
+            }
+            NativeMemory.Free(rawPx);
+            D3D12PostConfig3D cfg = new D3D12PostConfig3D();
+            cfg.BloomThreshold = 0.55f; cfg.BloomIntensity = 1.35f; cfg.VignetteStrength = 0.0f;
+            Check(pp.ExecuteFromPipeline(rp, cfg, true), "d3d12-post-exec");
+            nint postPx = NativeMemory.Alloc(320 * 180 * 4);
+            Check(pp.ReadbackRgba8(postPx), "d3d12-post-rb");
+            int bhR; int bhG; int bhB; ReadRgb(postPx, 320, ex + 2, 90, out bhR, out bhG, out bhB);
+            NativeMemory.Free(postPx);
+            Check(bhR >= 25, "d3d12-post-bloom-halo");
+            d3d.DestroyBuffer(qib); d3d.DestroyBuffer(qvb);
+        }
+        pp.Dispose(); rp.Dispose();
+
+        // 5) D3D12 3-MRT 延迟 PBR + 16×16 分块 1,024 动态点光源 + 天空 IBL
+        D3D12DeferredPipeline3D def = new D3D12DeferredPipeline3D(d3d);
+        if (def.Initialize(320, 180, 16)) {
+            nint dcv; nint dci; AllocUnitCube(out dcv, out dci);
+            long dvb = d3d.CreateBuffer(24L * 48L, GpuBufferUsage3D.Upload);
+            long dib = d3d.CreateBuffer(36L * 4L, GpuBufferUsage3D.Upload);
+            d3d.UploadBuffer(dvb, dcv, 24L * 48L, 0L); d3d.UploadBuffer(dib, dci, 36L * 4L, 0L);
+            NativeMemory.Free(dci); NativeMemory.Free(dcv);
+
+            nint finst = NativeMemory.Alloc(80);
+            D3D12InstancedShadowPipeline3D.WriteInstanceTransformColor(finst, 0, 0.0f,-0.25f,0.0f, 24.0f,0.5f,24.0f, 0.85f,0.85f,0.85f,1.0f);
+            def.UploadInstances(finst, 1); NativeMemory.Free(finst);
+
+            nint dl = NativeMemory.Alloc(1024 * 32);
+            for (int i = 0; i < 1024; i = i + 1) { D3D12DeferredPipeline3D.WritePointLight(dl, i, 0,1,-80, 1, 1,1,1, 1); }
+            D3D12DeferredPipeline3D.WritePointLight(dl, 0,    -4.0f, 1.2f, 0.0f, 2.6f, 1,0,0, 6.0f);
+            D3D12DeferredPipeline3D.WritePointLight(dl, 511,   0.0f, 1.2f, 0.0f, 2.6f, 0,1,0, 6.0f);
+            D3D12DeferredPipeline3D.WritePointLight(dl, 1023,  4.0f, 1.2f, 0.0f, 2.6f, 0,0,1, 6.0f);
+            def.UploadPointLights(dl, 1024); NativeMemory.Free(dl);
+
+            D3D12DeferredScene3D dsc = new D3D12DeferredScene3D();
+            dsc.CamPosX = 0.0f; dsc.CamPosY = 14.0f; dsc.CamPosZ = 0.01f;
+            dsc.ViewProjColMajor = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+                0,14,0.01f, 0,0,0, 50.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.2f, 80.0f, true);
+            dsc.SunIntensity = 0.0f; dsc.Ambient = 0.0f; dsc.IblStrength = 0.0f;
+            dsc.Roughness = 0.55f; dsc.Metallic = 0.0f; dsc.PointLightCount = 1024;
+
+            nint dpx = NativeMemory.Alloc(320 * 180 * 4);
+            Check(def.RenderDeferred(dvb, 24, dib, 36, 1, dsc, true) && def.ReadbackRgba8(dpx), "d3d12-def-exec");
+            int drR; int drG; int drB; ReadRgb(dpx, 320, 105, 90, out drR, out drG, out drB);
+            int dgR; int dgG; int dgB; ReadRgb(dpx, 320, 160, 90, out dgR, out dgG, out dgB);
+            int dbR; int dbG; int dbB; ReadRgb(dpx, 320, 215, 90, out dbR, out dbG, out dbB);
+            int duR; int duG; int duB; ReadRgb(dpx, 320, 160, 155, out duR, out duG, out duB);
+            Check(drR >= 140 && drG == 0 && dgG >= 140 && dbB >= 140 && duR == 0 && duG == 0 && duB == 0, "d3d12-def-1024lights");
+
+            dsc.PointLightCount = 0; dsc.Metallic = 1.0f; dsc.Roughness = 0.05f; dsc.IblStrength = 1.0f;
+            def.RenderDeferred(dvb, 24, dib, 36, 1, dsc, true); def.ReadbackRgba8(dpx);
+            int imR; int imG; int imB; ReadRgb(dpx, 320, 160, 90, out imR, out imG, out imB);
+            Check(imB >= 120 && imB > imR + 40, "d3d12-def-sky-ibl");
+
+            NativeMemory.Free(dpx);
+
+            // 5b) D3D12 Compute SSR + 8 帧 Halton 乒乓重投影 TAA + 零拷贝 PostProcess 闭环
+            D3D12SsrTaa3D ssrTaa = new D3D12SsrTaa3D(d3d);
+            D3D12PostProcess3D ssrPost = new D3D12PostProcess3D(d3d);
+            if (ssrTaa.Initialize(320, 180) && ssrPost.Initialize(320, 180)) {
+                nint sInst = NativeMemory.Alloc(2 * 80);
+                D3D12InstancedShadowPipeline3D.WriteInstanceTransformColor(sInst, 0, 0.0f,-0.25f, 0.0f, 30.0f,0.5f,30.0f, 0.85f,0.85f,0.85f,1.0f);
+                D3D12InstancedShadowPipeline3D.WriteInstanceTransformColor(sInst, 1, 0.0f, 2.5f, -3.5f,  4.0f,5.0f, 1.0f, 1.00f,0.04f,0.03f,1.0f);
+                def.UploadInstances(sInst, 2); NativeMemory.Free(sInst);
+
+                float[] sBaseVp = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+                    0.0f, 2.2f, 6.0f, 0.0f, 0.8f, -3.5f, 50.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.2f, 60.0f, true);
+                dsc.ViewProjColMajor = sBaseVp;
+                dsc.CamPosX = 0.0f; dsc.CamPosY = 2.2f; dsc.CamPosZ = 6.0f;
+                dsc.LightDirX = 0.2f; dsc.LightDirY = 0.6f; dsc.LightDirZ = 0.8f;
+                dsc.SunIntensity = 2.5f; dsc.Ambient = 0.70f; dsc.IblStrength = 0.05f;
+                dsc.Roughness = 0.05f; dsc.Metallic = 0.88f; dsc.PointLightCount = 0;
+
+                nint sRaw = NativeMemory.Alloc(320 * 180 * 4);
+                nint sOut = NativeMemory.Alloc(320 * 180 * 4);
+                Check(def.RenderDeferred(dvb, 24, dib, 36, 2, dsc, true) && def.ReadbackRgba8(sRaw), "d3d12-ssr-raw");
+                D3D12SsrTaaConfig3D stCfg = new D3D12SsrTaaConfig3D();
+                stCfg.EnableSsr = true; stCfg.EnableTaa = false;
+                stCfg.SsrMaxSteps = 48; stCfg.SsrStepSize = 0.22f; stCfg.SsrThickness = 0.85f; stCfg.SsrStrength = 0.95f;
+                Check(ssrTaa.ExecuteFromDeferredPipeline(def, sBaseVp, sBaseVp, 0.0f, 2.2f, 6.0f, stCfg, true) && ssrTaa.ReadbackRgba8(sOut), "d3d12-ssr-exec");
+                int sGain = 0;
+                for (int y = 115; y < 170; y = y + 2) {
+                    int r0; int g0; int b0; ReadRgb(sRaw, 320, 160, y, out r0, out g0, out b0);
+                    int r1; int g1; int b1; ReadRgb(sOut, 320, 160, y, out r1, out g1, out b1);
+                    int g = (r1 - g1) - (r0 - g0);
+                    if (g > sGain) { sGain = g; }
+                }
+                Check(sGain >= 70, "d3d12-ssr-reflection");
+
+                stCfg.EnableTaa = true; stCfg.TaaAlpha = 0.16f;
+                float[] prevVp = sBaseVp;
+                for (int f = 0; f < 4; f = f + 1) {
+                    float[] jVp = D3D12SsrTaa3D.BuildJitteredViewProj(sBaseVp, 320, 180, f);
+                    dsc.ViewProjColMajor = jVp;
+                    def.RenderDeferred(dvb, 24, dib, 36, 2, dsc, false);
+                    Check(ssrTaa.ExecuteFromDeferredPipeline(def, jVp, prevVp, 0.0f, 2.2f, 6.0f, stCfg, f == 3), "d3d12-taa-frame");
+                    prevVp = jVp;
+                }
+                D3D12PostConfig3D spCfg = new D3D12PostConfig3D();
+                Check(ssrPost.ExecuteFromSsrTaa(ssrTaa, spCfg, true) && ssrPost.ReadbackRgba8(sOut), "d3d12-ssr-taa-post");
+
+                // 5c) 零 CPU 回读 GPU-Driven ExecuteIndirect 延迟渲染闭环
+                D3D12GpuCuller3D gCull = new D3D12GpuCuller3D(d3d);
+                if (gCull.Initialize(64)) {
+                    nint gInst = NativeMemory.Alloc(4 * 80); nint gSph = NativeMemory.Alloc(4 * 16);
+                    D3D12InstancedShadowPipeline3D.WriteInstanceTransformColor(gInst, 0, 0,0,-4, 3,3,3, 0.15f,0.95f,0.25f,1.0f);
+                    D3D12GpuCuller3D.WriteSphere(gSph, 0, 0,0,-4, 2.6f);
+                    for (int k = 1; k < 4; k = k + 1) {
+                        D3D12InstancedShadowPipeline3D.WriteInstanceTransformColor(gInst, k, 0,0,30, 2,2,2, 1,0,0,1);
+                        D3D12GpuCuller3D.WriteSphere(gSph, k, 0,0,30, 1.8f);
+                    }
+                    gCull.UploadScene(gInst, gSph, 4); NativeMemory.Free(gSph); NativeMemory.Free(gInst);
+                    dsc.CamPosX = 0; dsc.CamPosY = 0; dsc.CamPosZ = 4;
+                    dsc.ViewProjColMajor = UniversalLighting3D.BuildPerspectiveLookAtColMajor(0,0,4, 0,0,-4, 50.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.2f, 50.0f, true);
+                    float[] gCullVp = UniversalLighting3D.BuildPerspectiveLookAtColMajor(0,0,4, 0,0,-4, 50.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.2f, 50.0f, false);
+                    dsc.Roughness = 0.5f; dsc.Metallic = 0.05f; dsc.SunIntensity = 1.6f; dsc.Ambient = 0.25f;
+                    Check(def.RenderDeferredGpuDriven(gCull, dvb, 24, dib, 36, 4, gCullVp, dsc, true) && def.ReadbackRgba8(sOut), "d3d12-indirect-exec");
+                    int gR; int gG; int gB; ReadRgb(sOut, 320, 160, 90, out gR, out gG, out gB);
+                    Check(gG >= 140 && gG > gR + 70, "d3d12-indirect-pixel");
+                }
+                gCull.Dispose();
+                NativeMemory.Free(sOut); NativeMemory.Free(sRaw);
+            }
+            ssrPost.Dispose(); ssrTaa.Dispose();
+            d3d.DestroyBuffer(dib); d3d.DestroyBuffer(dvb);
+        }
+        def.Dispose();
+
+        // 6) D3D12 3-Cascade CSM + 硬件计算 SSAO + 零拷贝 PostProcess 闭环
+        D3D12CsmPipeline3D csm = new D3D12CsmPipeline3D(d3d);
+        D3D12Ssao3D ssao = new D3D12Ssao3D(d3d);
+        D3D12PostProcess3D csmPost = new D3D12PostProcess3D(d3d);
+        if (csm.Initialize(320, 180, 512, 16) && ssao.Initialize(320, 180) && csmPost.Initialize(320, 180)) {
+            nint ccv; nint cci; AllocUnitCube(out ccv, out cci);
+            long cvb = d3d.CreateBuffer(24L * 48L, GpuBufferUsage3D.Upload);
+            long cib = d3d.CreateBuffer(36L * 4L, GpuBufferUsage3D.Upload);
+            d3d.UploadBuffer(cvb, ccv, 24L * 48L, 0L); d3d.UploadBuffer(cib, cci, 36L * 4L, 0L);
+            NativeMemory.Free(cci); NativeMemory.Free(ccv);
+
+            nint cInst = NativeMemory.Alloc(5 * 80);
+            D3D12InstancedShadowPipeline3D.WriteInstanceTransformColor(cInst, 0,  0.0f,-0.25f,-40.0f, 40.0f,0.5f,100.0f, 0.86f,0.86f,0.86f,1.0f);
+            D3D12InstancedShadowPipeline3D.WriteInstanceTransformColor(cInst, 1,  2.2f, 2.0f,  -6.0f,  1.6f,4.0f,  1.6f, 0.90f,0.30f,0.20f,1.0f);
+            D3D12InstancedShadowPipeline3D.WriteInstanceTransformColor(cInst, 2,  2.6f, 2.5f, -22.0f,  2.2f,5.0f,  2.2f, 0.25f,0.85f,0.35f,1.0f);
+            D3D12InstancedShadowPipeline3D.WriteInstanceTransformColor(cInst, 3,  3.2f, 3.5f, -52.0f,  3.2f,7.0f,  3.2f, 0.25f,0.45f,0.95f,1.0f);
+            D3D12InstancedShadowPipeline3D.WriteInstanceTransformColor(cInst, 4, -3.5f, 1.5f,  -8.0f,  4.0f,3.0f,  0.8f, 0.85f,0.85f,0.85f,1.0f);
+            csm.UploadInstances(cInst, 5); NativeMemory.Free(cInst);
+
+            D3D12CsmScene3D csc = new D3D12CsmScene3D();
+            csc.ViewProjColMajor = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+                0.0f, 6.0f, 2.0f, 0.0f, 0.0f, -22.0f, 50.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.2f, 100.0f, true);
+            csc.LightDirX = 0.65f; csc.LightDirY = 0.76f; csc.LightDirZ = 0.0f;
+            csc.ComputeCascadeSplitsAndMatrices(0.0f, 6.0f, 2.0f, 0.0f, -6.0f, -24.0f,
+                50.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.2f, 100.0f, 0.65f, 512);
+
+            nint cOn = NativeMemory.Alloc(320 * 180 * 4);
+            nint cOff = NativeMemory.Alloc(320 * 180 * 4);
+            csc.EnableShadows = true;
+            Check(csm.RenderCsm(cvb, 24, cib, 36, 5, csc, 0.05f, 0.08f, 0.14f, true) && csm.ReadbackRgba8(cOn), "d3d12-csm-on");
+            csc.EnableShadows = false;
+            Check(csm.RenderCsm(cvb, 24, cib, 36, 5, csc, 0.05f, 0.08f, 0.14f, true) && csm.ReadbackRgba8(cOff), "d3d12-csm-off");
+            int dN = 0; int dM = 0; int dF = 0;
+            for (int x = 90; x < 230; x = x + 2) {
+                for (int y = 140; y < 175; y = y + 3) {
+                    int rA; int gA; int bA; ReadRgb(cOff, 320, x, y, out rA, out gA, out bA);
+                    int rB; int gB; int bB; ReadRgb(cOn,  320, x, y, out rB, out gB, out bB);
+                    int dd = (rA + gA + bA - rB - gB - bB) / 3; if (dd > dN) { dN = dd; }
+                }
+                for (int y = 85; y < 115; y = y + 3) {
+                    int rA; int gA; int bA; ReadRgb(cOff, 320, x, y, out rA, out gA, out bA);
+                    int rB; int gB; int bB; ReadRgb(cOn,  320, x, y, out rB, out gB, out bB);
+                    int dd = (rA + gA + bA - rB - gB - bB) / 3; if (dd > dM) { dM = dd; }
+                }
+                for (int y = 58; y < 82; y = y + 3) {
+                    int rA; int gA; int bA; ReadRgb(cOff, 320, x, y, out rA, out gA, out bA);
+                    int rB; int gB; int bB; ReadRgb(cOn,  320, x, y, out rB, out gB, out bB);
+                    int dd = (rA + gA + bA - rB - gB - bB) / 3; if (dd > dF) { dF = dd; }
+                }
+            }
+            Check(dN >= 40 && dM >= 40 && dF >= 40, "d3d12-csm-3cascades");
+
+            csc.EnableShadows = true;
+            csm.RenderCsm(cvb, 24, cib, 36, 5, csc, 0.05f, 0.08f, 0.14f, true);
+            csm.ReadbackRgba8(cOn);
+            D3D12SsaoConfig3D ssCfg = new D3D12SsaoConfig3D();
+            ssCfg.NearPlane = 0.2f; ssCfg.FarPlane = 100.0f; ssCfg.WorldRadius = 1.4f;
+            ssCfg.Intensity = 3.2f; ssCfg.MaxRange = 4.0f; ssCfg.Strength = 0.90f;
+            Check(ssao.ExecuteFromCsmPipeline(csm, ssCfg, true) && ssao.ReadbackRgba8(cOff), "d3d12-ssao-exec");
+            int crv = 0;
+            for (int y = 120; y < 155; y = y + 2) {
+                for (int x = 60; x < 130; x = x + 2) {
+                    int rA; int gA; int bA; ReadRgb(cOn,  320, x, y, out rA, out gA, out bA);
+                    int rB; int gB; int bB; ReadRgb(cOff, 320, x, y, out rB, out gB, out bB);
+                    int dk = (rA + gA + bA - rB - gB - bB) / 3; if (dk > crv) { crv = dk; }
+                }
+            }
+            Check(crv >= 18, "d3d12-ssao-crevice");
+            D3D12PostConfig3D cpCfg = new D3D12PostConfig3D();
+            Check(csmPost.ExecuteFromSsao(ssao, cpCfg, true) && csmPost.ReadbackRgba8(cOff), "d3d12-csm-ssao-post");
+
+            NativeMemory.Free(cOff); NativeMemory.Free(cOn);
+            d3d.DestroyBuffer(cib); d3d.DestroyBuffer(cvb);
+        }
+        csmPost.Dispose(); ssao.Dispose(); csm.Dispose();
+
+        // 7) D3D12 GPU Compute IBL Baker (Split-Sum GGX BRDF LUT + Irradiance + Prefilter) + GPU Particle Physics
+        D3D12IblBaker3D ibl = new D3D12IblBaker3D(d3d);
+        if (ibl.Initialize(64, 32, 16)) {
+            D3D12IblConfig3D ic = new D3D12IblConfig3D();
+            nint lut = NativeMemory.Alloc(64 * 64 * 4);
+            nint env = NativeMemory.Alloc(32 * 16 * 4);
+            Check(ibl.BakeAll(ic, true) && ibl.ReadbackBrdfLutRgba8(lut) && ibl.ReadbackIrradianceRgba8(env), "d3d12-ibl-bake");
+            int ns; int nb; int nd; ReadRgb(lut, 64, 61, 2, out ns, out nb, out nd);
+            int gs; int gb; ReadRgb(lut, 64, 2, 2, out gs, out gb, out nd);
+            int sr; int sg; int sb; ReadRgb(env, 32, 16, 1, out sr, out sg, out sb);
+            NativeMemory.Free(env); NativeMemory.Free(lut);
+            Check(ns >= 215 && nb <= 18 && gb >= 50 && sb > sr + 12, "d3d12-ibl-physics");
+        }
+        ibl.Dispose();
+
+        D3D12ParticleSystem3D ps = new D3D12ParticleSystem3D(d3d);
+        if (ps.Initialize(256, 4)) {
+            nint pInit = NativeMemory.Alloc(256 * 48); NativeMemory.Fill(pInit, 0, 256 * 48);
+            D3D12ParticleSystem3D.WriteParticle(pInit, 0, 0, 0.05f, 0, 0.1f,  0, -5.0f, 0, 5.0f,  1,0.5f,0.1f, 0.2f);
+            D3D12ParticleSystem3D.WriteParticle(pInit, 1, 5, 5.0f,  5, 0.99f, 0,  0.0f, 0, 1.0f,  0.2f,0.8f,1, 0.2f);
+            ps.UploadInitialParticles(pInit, 256); NativeMemory.Free(pInit);
+            D3D12ParticleSimConfig3D psc = new D3D12ParticleSimConfig3D();
+            psc.DeltaTime = 0.05f; psc.GroundY = 0.0f; psc.Restitution = 0.6f; psc.EmitY = 3.5f; psc.ActiveCount = 256;
+            nint pOut = NativeMemory.Alloc(4 * 48);
+            Check(ps.Step(psc, true) && ps.ReadbackSamples(pOut, 4), "d3d12-particles-step");
+            float py0 = NativeMemory.At<float>(pOut, 1L);
+            float vy0 = NativeMemory.At<float>(pOut, 5L);
+            float age1 = NativeMemory.At<float>(pOut, 15L);
+            NativeMemory.Free(pOut);
+            Check(py0 >= 0.0f && vy0 > 1.0f && age1 < 0.01f, "d3d12-particles-bounce-respawn");
+        }
+        ps.Dispose();
+        d3d.Dispose();
+    }
+
+    private static void TestUniversalSkinned(UniversalSkinnedRenderer3D r, string tag) {
+        int w = r.Width; int h = r.Height;
+        nint vPtr = NativeMemory.Alloc(4 * 96);
+        UniversalSkinnedRenderer3D.WriteSkinnedVertex(vPtr, 0, -0.7f,-0.7f,0, 0,0,1, 0,1, 1,0,0,1, 0.9f,0.9f,0.9f,1, 0u,127u,0u,0u, 0.5f,0.5f,0,0);
+        UniversalSkinnedRenderer3D.WriteSkinnedVertex(vPtr, 1,  0.7f,-0.7f,0, 0,0,1, 1,1, 1,0,0,1, 0.9f,0.9f,0.9f,1, 0u,127u,0u,0u, 0.5f,0.5f,0,0);
+        UniversalSkinnedRenderer3D.WriteSkinnedVertex(vPtr, 2,  0.7f, 0.7f,0, 0,0,1, 1,0, 1,0,0,1, 0.9f,0.9f,0.9f,1, 0u,127u,0u,0u, 0.5f,0.5f,0,0);
+        UniversalSkinnedRenderer3D.WriteSkinnedVertex(vPtr, 3, -0.7f, 0.7f,0, 0,0,1, 0,0, 1,0,0,1, 0.9f,0.9f,0.9f,1, 0u,127u,0u,0u, 0.5f,0.5f,0,0);
+        nint iPtr = NativeMemory.Alloc(6 * 4);
+        NativeMemory.At<uint>(iPtr, 0L)=0u; NativeMemory.At<uint>(iPtr, 1L)=1u; NativeMemory.At<uint>(iPtr, 2L)=2u;
+        NativeMemory.At<uint>(iPtr, 3L)=0u; NativeMemory.At<uint>(iPtr, 4L)=2u; NativeMemory.At<uint>(iPtr, 5L)=3u;
+        Check(r.UploadMesh(vPtr, 4, iPtr, 6), tag + "-mesh");
+        NativeMemory.Free(iPtr); NativeMemory.Free(vPtr);
+
+        UniversalSkinnedMaterial3D mat = new UniversalSkinnedMaterial3D();
+        mat.ViewProjColMajor = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+            0.0f, 0.0f, 5.5f, 0.0f, 0.0f, 0.0f, 50.0f * 3.14159265f / 180.0f, (float)w / (float)h, 0.2f, 50.0f, true);
+        mat.CamPosX = 0.0f; mat.CamPosY = 0.0f; mat.CamPosZ = 5.5f;
+        mat.LightDirX = 0.92f; mat.LightDirY = 0.0f; mat.LightDirZ = 0.39f;
+
+        nint px = NativeMemory.Alloc(w * h * 4);
+        // 1) Rest pose: center lit, right dark
+        Check(r.Render(mat, 0.02f, 0.02f, 0.04f, true) && r.ReadbackRgba8(px), tag + "-rest");
+        int c0R; int c0G; int c0B; ReadRgb(px, w, 160, 90, out c0R, out c0G, out c0B);
+        int r0R; int r0G; int r0B; ReadRgb(px, w, 245, 90, out r0R, out r0G, out r0B);
+        Check(c0R > 100 && r0R < 20, tag + "-rest-pos");
+
+        // 2) Bone 127 +3.6 X -> 50% LBS shifts quad +1.8 X across BOTH GPU & CPU!
+        r.SetBoneMatrix(127, UniversalLighting3D.BuildTranslationColMajor(3.6f, 0.0f, 0.0f));
+        r.UploadBones();
+        Check(r.Render(mat, 0.02f, 0.02f, 0.04f, true) && r.ReadbackRgba8(px), tag + "-pose");
+        int c1R; int c1G; int c1B; ReadRgb(px, w, 160, 90, out c1R, out c1G, out c1B);
+        int r1R; int r1G; int r1B; ReadRgb(px, w, 245, 90, out r1R, out r1G, out r1B);
+        Check(c1R < 20 && r1R > 100, tag + "-lbs-shift");
+
+        // 3) TBN Normal-Map contrast on hardware/WARP backends
+        if (r.HardwareNormalMaps) {
+            r.ResetBonesToIdentity();
+            r.UploadBones();
+            nint nmPos = MakeSolidTex4((byte)245, (byte)128, (byte)160);
+            nint nmNeg = MakeSolidTex4((byte)10,  (byte)128, (byte)160);
+            r.SetNormalTextureRgba8(4, 4, nmPos);
+            r.Render(mat, 0.02f, 0.02f, 0.04f, true);
+            r.ReadbackRgba8(px);
+            int hiR; int hiG; int hiB; ReadRgb(px, w, 160, 90, out hiR, out hiG, out hiB);
+            r.SetNormalTextureRgba8(4, 4, nmNeg);
+            r.Render(mat, 0.02f, 0.02f, 0.04f, true);
+            r.ReadbackRgba8(px);
+            int loR; int loG; int loB; ReadRgb(px, w, 160, 90, out loR, out loG, out loB);
+            Check(hiR - loR >= 80, tag + "-tbn-contrast");
+            NativeMemory.Free(nmNeg); NativeMemory.Free(nmPos);
+        }
+        NativeMemory.Free(px);
+    }
+
+    private static void TestGltfGlbEndToEnd() {
+        int binLen = 300;
+        byte[] bin = new byte[binLen];
+        float[] pos = new float[] { -0.7f,-0.7f,0.0f,  0.7f,-0.7f,0.0f,  0.7f,0.7f,0.0f,  -0.7f,0.7f,0.0f };
+        for (int i = 0; i < 12; i = i + 1) {
+            uint u = unchecked((uint)BitConverter.SingleToInt32Bits(pos[i]));
+            bin[i * 4 + 0] = (byte)(u & 0xFFu); bin[i * 4 + 1] = (byte)((u >> 8) & 0xFFu);
+            bin[i * 4 + 2] = (byte)((u >> 16) & 0xFFu); bin[i * 4 + 3] = (byte)((u >> 24) & 0xFFu);
+        }
+        for (int i = 0; i < 4; i = i + 1) { bin[80 + i * 4 + 0] = 0; bin[80 + i * 4 + 1] = 1; }
+        for (int i = 0; i < 4; i = i + 1) {
+            uint half = unchecked((uint)BitConverter.SingleToInt32Bits(0.5f));
+            for (int k = 0; k < 2; k = k + 1) {
+                int o = 96 + i * 16 + k * 4;
+                bin[o + 0] = (byte)(half & 0xFFu); bin[o + 1] = (byte)((half >> 8) & 0xFFu);
+                bin[o + 2] = (byte)((half >> 16) & 0xFFu); bin[o + 3] = (byte)((half >> 24) & 0xFFu);
+            }
+        }
+        ushort[] idx = new ushort[] { 0, 1, 2, 0, 2, 3 };
+        for (int i = 0; i < 6; i = i + 1) { bin[160 + i * 2] = (byte)idx[i]; bin[160 + i * 2 + 1] = 0; }
+        uint one = unchecked((uint)BitConverter.SingleToInt32Bits(1.0f));
+        for (int b = 0; b < 2; b = b + 1) {
+            for (int d = 0; d < 4; d = d + 1) {
+                int o = 172 + b * 64 + d * 20;
+                bin[o + 0] = (byte)(one & 0xFFu); bin[o + 1] = (byte)((one >> 8) & 0xFFu);
+                bin[o + 2] = (byte)((one >> 16) & 0xFFu); bin[o + 3] = (byte)((one >> 24) & 0xFFu);
+            }
+        }
+        string json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0,1]}],"
+            + "\"nodes\":[{\"name\":\"M\",\"mesh\":0,\"skin\":0},{\"name\":\"R\",\"children\":[2]},{\"name\":\"C\",\"translation\":[3.6,0,0]}],"
+            + "\"skins\":[{\"name\":\"S\",\"joints\":[1,2],\"inverseBindMatrices\":5}],"
+            + "\"materials\":[{\"name\":\"G\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.15,0.95,0.35,1.0],\"metallicFactor\":0.1,\"roughnessFactor\":0.4}}],"
+            + "\"meshes\":[{\"name\":\"Q\",\"primitives\":[{\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":1,\"JOINTS_0\":2,\"WEIGHTS_0\":3},\"indices\":4,\"material\":0}]}],"
+            + "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":48},{\"buffer\":0,\"byteOffset\":48,\"byteLength\":32},"
+            + "{\"buffer\":0,\"byteOffset\":80,\"byteLength\":16},{\"buffer\":0,\"byteOffset\":96,\"byteLength\":64},"
+            + "{\"buffer\":0,\"byteOffset\":160,\"byteLength\":12},{\"buffer\":0,\"byteOffset\":172,\"byteLength\":128}],"
+            + "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},"
+            + "{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},"
+            + "{\"bufferView\":2,\"componentType\":5121,\"count\":4,\"type\":\"VEC4\"},"
+            + "{\"bufferView\":3,\"componentType\":5126,\"count\":4,\"type\":\"VEC4\"},"
+            + "{\"bufferView\":4,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"},"
+            + "{\"bufferView\":5,\"componentType\":5126,\"count\":2,\"type\":\"MAT4\"}],\"buffers\":[{\"byteLength\":300}]}";
+        int jPad = (json.Length + 3) & ~3;
+        int total = 12 + 8 + jPad + 8 + binLen;
+        byte[] glb = new byte[total];
+        uint[] hdr = new uint[] { 0x46546C67u, 2u, (uint)total, (uint)jPad, 0x4E4F534Au };
+        for (int i = 0; i < 5; i = i + 1) {
+            glb[i * 4 + 0] = (byte)(hdr[i] & 0xFFu); glb[i * 4 + 1] = (byte)((hdr[i] >> 8) & 0xFFu);
+            glb[i * 4 + 2] = (byte)((hdr[i] >> 16) & 0xFFu); glb[i * 4 + 3] = (byte)((hdr[i] >> 24) & 0xFFu);
+        }
+        for (int i = 0; i < json.Length; i = i + 1) { glb[20 + i] = (byte)json[i]; }
+        for (int i = json.Length; i < jPad; i = i + 1) { glb[20 + i] = (byte)0x20; }
+        int bh = 20 + jPad;
+        glb[bh + 0] = (byte)(binLen & 255); glb[bh + 1] = (byte)((binLen >> 8) & 255);
+        glb[bh + 4] = (byte)'B'; glb[bh + 5] = (byte)'I'; glb[bh + 6] = (byte)'N';
+        for (int i = 0; i < binLen; i = i + 1) { glb[bh + 8 + i] = bin[i]; }
+
+        GltfScene3D sc = GltfLoader3D.LoadGlbFromBytes(glb);
+        Check(sc != null && sc.Meshes.Count == 1 && sc.Skins.Count == 1 && sc.Materials.Count == 1, "gltf-parse");
+        if (sc == null || sc.Meshes.Count == 0 || sc.Skins.Count == 0) { return; }
+        GltfPrimitive3D prim = sc.Meshes[0].Primitives[0];
+        GltfSkin3D skin = sc.Skins[0];
+        Check(prim.HasSkinning && prim.VertexCount == 4 && prim.IndexCount == 6, "gltf-prim");
+
+        UniversalSkinnedRenderer3D sk = new UniversalSkinnedRenderer3D();
+        Check(sk.InitializeAuto(320, 180), "gltf-skin-init");
+        if (sk.IsReady) {
+            Check(sk.UploadMesh(prim.SkinnedVertices96B, prim.VertexCount, prim.IndicesU32, prim.IndexCount), "gltf-skin-mesh");
+            for (int j = 0; j < skin.JointCount; j = j + 1) { sk.SetBoneMatrix(j, skin.ComputeBoneMatrixColMajor(sc, j)); }
+            sk.UploadBones();
+            UniversalSkinnedMaterial3D mat = new UniversalSkinnedMaterial3D();
+            mat.ViewProjColMajor = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+                0,0,5.5f, 0,0,0, 50.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.2f, 50.0f, true);
+            mat.CamPosX = 0; mat.CamPosY = 0; mat.CamPosZ = 5.5f;
+            mat.LightDirX = 0.2f; mat.LightDirY = 0.2f; mat.LightDirZ = 0.96f;
+            nint px = NativeMemory.Alloc(320 * 180 * 4);
+            Check(sk.Render(mat, 0.02f, 0.02f, 0.04f, true) && sk.ReadbackRgba8(px), "gltf-skin-render");
+            int cR; int cG; int cB; ReadRgb(px, 320, 160, 90, out cR, out cG, out cB);
+            int rR; int rG; int rB; ReadRgb(px, 320, 245, 90, out rR, out rG, out rB);
+            NativeMemory.Free(px);
+            Check(cG < 20 && rG >= 120, "gltf-skin-bone-shift");
+        }
+        sk.Dispose();
+        sc.Dispose();
+    }
+
+    private static void AddU32Le(List<byte> b, uint v) {
+        b.Add((byte)(v & 0xFFu)); b.Add((byte)((v >> 8) & 0xFFu));
+        b.Add((byte)((v >> 16) & 0xFFu)); b.Add((byte)((v >> 24) & 0xFFu));
+    }
+
+    private static void AddF32Le(List<byte> b, float v) {
+        AddU32Le(b, unchecked((uint)BitConverter.SingleToInt32Bits(v)));
+    }
+
+    private static void AddU32Be(List<byte> b, uint v) {
+        b.Add((byte)((v >> 24) & 0xFFu)); b.Add((byte)((v >> 16) & 0xFFu));
+        b.Add((byte)((v >> 8) & 0xFFu));  b.Add((byte)(v & 0xFFu));
+    }
+
+    private static void AddPngChunk(List<byte> dst, string tag, byte[] data) {
+        AddU32Be(dst, (uint)data.Length);
+        for (int i = 0; i < 4; i = i + 1) { dst.Add((byte)tag[i]); }
+        for (int i = 0; i < data.Length; i = i + 1) { dst.Add(data[i]); }
+        AddU32Be(dst, 0u);
+    }
+
+    private static byte[] MakeTinyPng2x2(byte r, byte g, byte b) {
+        List<byte> o = new List<byte>();
+        byte[] sig = new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 };
+        for (int i = 0; i < 8; i = i + 1) { o.Add(sig[i]); }
+        byte[] ihdr = new byte[] { 0,0,0,2, 0,0,0,2, 8,2, 0,0,0 };
+        AddPngChunk(o, "IHDR", ihdr);
+        byte[] raw = new byte[] { 0,r,g,b,r,g,b, 0,r,g,b,r,g,b };
+        uint s1 = 1u; uint s2 = 0u;
+        for (int i = 0; i < raw.Length; i = i + 1) { s1 = (s1 + (uint)raw[i]) % 65521u; s2 = (s2 + s1) % 65521u; }
+        uint adler = (s2 << 16) | s1;
+        List<byte> z = new List<byte>();
+        z.Add((byte)0x78); z.Add((byte)0x01); z.Add((byte)0x01);
+        z.Add((byte)14); z.Add((byte)0); z.Add((byte)241); z.Add((byte)255);
+        for (int i = 0; i < raw.Length; i = i + 1) { z.Add(raw[i]); }
+        AddU32Be(z, adler);
+        byte[] idat = new byte[z.Count];
+        for (int i = 0; i < z.Count; i = i + 1) { idat[i] = z[i]; }
+        AddPngChunk(o, "IDAT", idat);
+        AddPngChunk(o, "IEND", new byte[0]);
+        byte[] res = new byte[o.Count];
+        for (int i = 0; i < o.Count; i = i + 1) { res[i] = o[i]; }
+        return res;
+    }
+
+    private static void TestGltfAnimatorAndEmbeddedTexture() {
+        List<byte> bin = new List<byte>();
+        float[] pos = new float[] { -0.7f,-0.7f,0, 0.7f,-0.7f,0, 0.7f,0.7f,0, -0.7f,0.7f,0 };
+        for (int i = 0; i < pos.Length; i = i + 1) { AddF32Le(bin, pos[i]); }
+        int uvOff = bin.Count;
+        float[] uv = new float[] { 0,1, 1,1, 1,0, 0,0 };
+        for (int i = 0; i < uv.Length; i = i + 1) { AddF32Le(bin, uv[i]); }
+        int jOff = bin.Count;
+        for (int i = 0; i < 4; i = i + 1) { bin.Add((byte)1); bin.Add((byte)0); bin.Add((byte)0); bin.Add((byte)0); }
+        int wOff = bin.Count;
+        for (int i = 0; i < 4; i = i + 1) { AddF32Le(bin, 1.0f); AddF32Le(bin, 0.0f); AddF32Le(bin, 0.0f); AddF32Le(bin, 0.0f); }
+        int iOff = bin.Count;
+        ushort[] idx = new ushort[] { 0,1,2, 0,2,3 };
+        for (int i = 0; i < 6; i = i + 1) { bin.Add((byte)idx[i]); bin.Add((byte)0); }
+        while ((bin.Count & 3) != 0) { bin.Add((byte)0); }
+        int ibmOff = bin.Count;
+        for (int b = 0; b < 2; b = b + 1) {
+            for (int m = 0; m < 16; m = m + 1) { AddF32Le(bin, (m == 0 || m == 5 || m == 10 || m == 15) ? 1.0f : 0.0f); }
+        }
+        int tOff = bin.Count; AddF32Le(bin, 0.0f); AddF32Le(bin, 1.0f);
+        int linOff = bin.Count; AddF32Le(bin, 0); AddF32Le(bin, 0); AddF32Le(bin, 0); AddF32Le(bin, 2.0f); AddF32Le(bin, 0); AddF32Le(bin, 0);
+        int cubOff = bin.Count;
+        float[] cub = new float[] { 0,0,0, 0,0,0, 0,4,0,  0,0,0, 0,2,0, 0,0,0 };
+        for (int i = 0; i < cub.Length; i = i + 1) { AddF32Le(bin, cub[i]); }
+        int stpOff = bin.Count; AddF32Le(bin, 1); AddF32Le(bin, 1); AddF32Le(bin, 1); AddF32Le(bin, 2); AddF32Le(bin, 2); AddF32Le(bin, 2);
+        int pngOff = bin.Count;
+        byte[] png = MakeTinyPng2x2((byte)40, (byte)230, (byte)80);
+        for (int i = 0; i < png.Length; i = i + 1) { bin.Add(png[i]); }
+        while ((bin.Count & 3) != 0) { bin.Add((byte)0); }
+
+        string json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+            + "\"images\":[{\"mimeType\":\"image/png\",\"bufferView\":10}],\"textures\":[{\"source\":0}],"
+            + "\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,1,1,1],\"baseColorTexture\":{\"index\":0}}}],"
+            + "\"nodes\":[{\"mesh\":0,\"skin\":0,\"children\":[1]},{\"translation\":[0,0,0]}],"
+            + "\"skins\":[{\"joints\":[0,1],\"inverseBindMatrices\":5}],"
+            + "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":1,\"JOINTS_0\":2,\"WEIGHTS_0\":3},\"indices\":4,\"material\":0}]}],"
+            + "\"animations\":["
+            + "{\"samplers\":[{\"input\":6,\"output\":7,\"interpolation\":\"LINEAR\"},{\"input\":6,\"output\":9,\"interpolation\":\"STEP\"}],\"channels\":[{\"sampler\":0,\"target\":{\"node\":1,\"path\":\"translation\"}},{\"sampler\":1,\"target\":{\"node\":1,\"path\":\"scale\"}}]},"
+            + "{\"samplers\":[{\"input\":6,\"output\":8,\"interpolation\":\"CUBICSPLINE\"}],\"channels\":[{\"sampler\":0,\"target\":{\"node\":1,\"path\":\"translation\"}}]}],"
+            + "\"bufferViews\":["
+            + "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":48},{\"buffer\":0,\"byteOffset\":" + uvOff + ",\"byteLength\":32},"
+            + "{\"buffer\":0,\"byteOffset\":" + jOff + ",\"byteLength\":16},{\"buffer\":0,\"byteOffset\":" + wOff + ",\"byteLength\":64},"
+            + "{\"buffer\":0,\"byteOffset\":" + iOff + ",\"byteLength\":12},{\"buffer\":0,\"byteOffset\":" + ibmOff + ",\"byteLength\":128},"
+            + "{\"buffer\":0,\"byteOffset\":" + tOff + ",\"byteLength\":8},{\"buffer\":0,\"byteOffset\":" + linOff + ",\"byteLength\":24},"
+            + "{\"buffer\":0,\"byteOffset\":" + cubOff + ",\"byteLength\":72},{\"buffer\":0,\"byteOffset\":" + stpOff + ",\"byteLength\":24},"
+            + "{\"buffer\":0,\"byteOffset\":" + pngOff + ",\"byteLength\":" + png.Length + "}],"
+            + "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},"
+            + "{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},{\"bufferView\":2,\"componentType\":5121,\"count\":4,\"type\":\"VEC4\"},"
+            + "{\"bufferView\":3,\"componentType\":5126,\"count\":4,\"type\":\"VEC4\"},{\"bufferView\":4,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"},"
+            + "{\"bufferView\":5,\"componentType\":5126,\"count\":2,\"type\":\"MAT4\"},{\"bufferView\":6,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"},"
+            + "{\"bufferView\":7,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"},{\"bufferView\":8,\"componentType\":5126,\"count\":6,\"type\":\"VEC3\"},"
+            + "{\"bufferView\":9,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"}]}";
+        List<byte> jb = new List<byte>();
+        for (int i = 0; i < json.Length; i = i + 1) { jb.Add((byte)json[i]); }
+        while ((jb.Count & 3) != 0) { jb.Add((byte)0x20); }
+        List<byte> glb = new List<byte>();
+        AddU32Le(glb, 0x46546C67u); AddU32Le(glb, 2u); AddU32Le(glb, (uint)(28 + jb.Count + bin.Count));
+        AddU32Le(glb, (uint)jb.Count); AddU32Le(glb, 0x4E4F534Au);
+        for (int i = 0; i < jb.Count; i = i + 1) { glb.Add(jb[i]); }
+        AddU32Le(glb, (uint)bin.Count); AddU32Le(glb, 0x004E4942u);
+        for (int i = 0; i < bin.Count; i = i + 1) { glb.Add(bin[i]); }
+        byte[] glbArr = new byte[glb.Count];
+        for (int i = 0; i < glb.Count; i = i + 1) { glbArr[i] = glb[i]; }
+
+        GltfScene3D sc = GltfLoader3D.LoadGlbFromBytes(glbArr);
+        Check(sc != null && sc.Animations.Count == 2 && sc.Images.Count == 1, "s39-glb-anim-img");
+        if (sc == null) { return; }
+        GltfImage3D img = sc.ResolveTextureImage(sc.Materials[0].BaseColorTextureIndex);
+        Check(img != null && img.HasDecodedPixels && img.Width == 2 && img.Height == 2
+              && NativeMemory.Read<byte>(img.RgbaPixels + (nint)0) == 40
+              && NativeMemory.Read<byte>(img.RgbaPixels + (nint)1) == 230
+              && NativeMemory.Read<byte>(img.RgbaPixels + (nint)2) == 80, "s39-png-decode");
+        GltfAnimator3D anim = new GltfAnimator3D(sc);
+        anim.EvaluateClip(0, 0.5f, true);
+        Check(Math.Abs(sc.Nodes[1].WorldMatrixColMajor[12] - 1.0f) < 0.01f && Math.Abs(sc.Nodes[1].WorldMatrixColMajor[0] - 1.0f) < 0.01f, "s39-lin-step");
+        anim.EvaluateClip(1, 0.5f, true);
+        Check(Math.Abs(sc.Nodes[1].WorldMatrixColMajor[13] - 1.5f) < 0.01f, "s39-cubicspline");
+        anim.EvaluateBlended(0, 0.5f, true, 1, 0.5f, true, 0.5f);
+        Check(Math.Abs(sc.Nodes[1].WorldMatrixColMajor[12] - 0.5f) < 0.01f && Math.Abs(sc.Nodes[1].WorldMatrixColMajor[13] - 0.75f) < 0.01f, "s39-blend");
+
+        UniversalSkinnedRenderer3D sk = new UniversalSkinnedRenderer3D();
+        if (sk.InitializeAuto(320, 180)) {
+            GltfPrimitive3D pr = sc.Meshes[0].Primitives[0];
+            Check(sk.UploadMesh(pr.SkinnedVertices96B, pr.VertexCount, pr.IndicesU32, pr.IndexCount), "s39-sk-mesh");
+            UniversalSkinnedMaterial3D mat = new UniversalSkinnedMaterial3D();
+            mat.ViewProjColMajor = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+                0, 0, 5.5f, 0, 0, 0, 50.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.2f, 50.0f, true);
+            mat.CamPosZ = 5.5f; mat.LightDirX = 0.2f; mat.LightDirY = 0.2f; mat.LightDirZ = 0.96f;
+            anim.ApplyMaterialToSkinnedRenderer(sk, 0, mat);
+            nint px = NativeMemory.Alloc(320 * 180 * 4);
+            anim.EvaluateClip(0, 0.0f, false); anim.ApplyToSkinnedRenderer(sk, 0);
+            Check(sk.Render(mat, 0.02f, 0.02f, 0.04f, true) && sk.ReadbackRgba8(px), "s39-render-t0");
+            int c0R; int c0G; int c0B; ReadRgb(px, 320, 160, 90, out c0R, out c0G, out c0B);
+            anim.EvaluateClip(0, 1.0f, false); anim.ApplyToSkinnedRenderer(sk, 0);
+            Check(sk.Render(mat, 0.02f, 0.02f, 0.04f, true) && sk.ReadbackRgba8(px), "s39-render-t1");
+            int c1R; int c1G; int c1B; ReadRgb(px, 320, 160, 90, out c1R, out c1G, out c1B);
+            int r1R; int r1G; int r1B; ReadRgb(px, 320, 265, 90, out r1R, out r1G, out r1B);
+            NativeMemory.Free(px);
+            Check(c0G >= 100 && c1G < 25 && r1G >= 100, "s39-anim-motion");
+        }
+        sk.Dispose();
+        sc.Dispose();
+    }
+
+    private static void TestTripleRingVolumetricAndRayTracing() {
+        // 跨平台画质预算下一代特性档位校验
+        RenderQualityBudget3D hiB = RenderQualityProfile3D.BuildPreset(RenderDeviceTier3D.DesktopHigh);
+        RenderQualityBudget3D swB = RenderQualityProfile3D.BuildPreset(RenderDeviceTier3D.Software);
+        Check(hiB.VolumetricFogEnabled && hiB.WboitEnabled && hiB.RayTracingEnabled && hiB.RayTracingShadowSamples == 8 && hiB.TripleFrameRingEnabled, "gov-budget-hi");
+        Check(!swB.VolumetricFogEnabled && !swB.WboitEnabled && !swB.RayTracingEnabled && !swB.TripleFrameRingEnabled, "gov-budget-sw");
+
+        // 跨平台 Vulkan RayQuery GLSL 契约
+        string vkRqGlsl = VulkanRayQuery3D.BuildRayQueryGlsl();
+        Check(vkRqGlsl.Contains("GL_EXT_ray_query") && vkRqGlsl.Contains("rayQueryInitializeEXT"), "s42-vk-rq-glsl");
+
+        // Vulkan Triple Frame Ring + RayQuery 硬件探测（宿主支持 Vulkan 时）
+        VulkanDevice3D vk = new VulkanDevice3D();
+        if (vk.Initialize()) {
+            VulkanFrameRing3D vring = new VulkanFrameRing3D(vk);
+            if (vring.Initialize(4096L)) {
+                for (int i = 0; i < 6; i = i + 1) {
+                    Check(vring.SubmitPipelined((int slot, nint cmd, long bufH) => { }), "s40-vk-ring-step");
+                }
+                vring.FlushAll();
+                Check(vring.SubmittedFrameCount == 6L, "s40-vk-ring-count");
+            }
+            vring.Dispose();
+            VulkanRayQuery3D vrq = new VulkanRayQuery3D(vk);
+            Check(vrq.Probe(), "s42-vk-rq-probe");
+            vk.Dispose();
+        }
+
+        // D3D12 S40 Triple Ring + S41 Froxel Volumetric/WBOIT + S42 DXR 1.1 / Compute RT
+        D3D12Device3D d3d = new D3D12Device3D();
+        if (!d3d.Initialize()) { return; }
+
+        // S40: Triple Frames-in-Flight 粒子管线
+        D3D12ParticleSystem3D ps = new D3D12ParticleSystem3D(d3d);
+        D3D12FrameRing3D ring = new D3D12FrameRing3D(d3d);
+        if (ps.Initialize(1024, 4) && ring.Initialize(16384)) {
+            nint pInit = NativeMemory.Alloc(1024L * 48L); NativeMemory.Fill(pInit, 0, 1024L * 48L);
+            D3D12ParticleSystem3D.WriteParticle(pInit, 0, 0, 2.0f, 0, 0.0f,  0, 0, 0, 5.0f,  1, 1, 1, 0.2f);
+            ps.UploadInitialParticles(pInit, 1024); NativeMemory.Free(pInit);
+            D3D12ParticleSimConfig3D cfg = new D3D12ParticleSimConfig3D();
+            cfg.DeltaTime = 0.02f; cfg.ActiveCount = 1024;
+            for (int f = 0; f < 10; f = f + 1) { Check(ps.StepPipelined(ring, cfg), "s40-d3d12-ring-step"); }
+            ring.FlushAll();
+            Check(ring.SubmittedFrameCount == 10L && ps.CopySamplesToReadback(1), "s40-d3d12-ring-flush");
+            nint pOut = NativeMemory.Alloc(48L);
+            Check(ps.ReadbackSamples(pOut, 1), "s40-d3d12-ring-rb");
+            float age = NativeMemory.At<float>(pOut, 3L);
+            NativeMemory.Free(pOut);
+            Check(Math.Abs(age - 0.20f) < 0.02f, "s40-d3d12-ring-age");
+        }
+        ring.Dispose(); ps.Dispose();
+
+        // S41 + 硬件 GPU 时间戳分析器（D3D12GpuProfiler3D）: Froxel 体积光雾 + 硬件 2-MRT WBOIT 顺序无关验证
+        D3D12GpuProfiler3D prof = new D3D12GpuProfiler3D(d3d);
+        bool profOk = prof.Initialize(16);
+        Check(profOk && prof.TickFrequencyHz > 0UL, "gov-profiler-init");
+
+        D3D12VolumetricWboit3D vw = new D3D12VolumetricWboit3D(d3d);
+        if (vw.Initialize(160, 90)) {
+            if (profOk) { vw.Profiler = prof; }
+            nint qR = NativeMemory.Alloc(4L * 48L); nint qB = NativeMemory.Alloc(4L * 48L);
+            float[] xs = new float[] { -1.2f, 1.2f, 1.2f, -1.2f };
+            float[] ys = new float[] { -1.2f, -1.2f, 1.2f, 1.2f };
+            for (int i = 0; i < 4; i = i + 1) {
+                WriteV(qR, i, xs[i], ys[i], 1.5f, 0,0,1, 0,0, 1.0f, 0.1f, 0.1f, 0.55f);
+                WriteV(qB, i, xs[i], ys[i], 0.0f, 0,0,1, 0,0, 0.1f, 0.25f, 1.0f, 0.55f);
+            }
+            long vbR = d3d.CreateBuffer(192L, GpuBufferUsage3D.Upload); d3d.UploadBuffer(vbR, qR, 192L, 0L);
+            long vbB = d3d.CreateBuffer(192L, GpuBufferUsage3D.Upload); d3d.UploadBuffer(vbB, qB, 192L, 0L);
+            NativeMemory.Free(qB); NativeMemory.Free(qR);
+            nint iP = NativeMemory.Alloc(24L);
+            uint[] id = new uint[] { 0u,1u,2u, 0u,2u,3u };
+            for (int i = 0; i < 6; i = i + 1) { NativeMemory.At<uint>(iP, (long)i) = id[i]; }
+            long ib = d3d.CreateBuffer(24L, GpuBufferUsage3D.Upload); d3d.UploadBuffer(ib, iP, 24L, 0L);
+            NativeMemory.Free(iP);
+
+            D3D12VolumetricWboitConfig3D vc = new D3D12VolumetricWboitConfig3D();
+            vc.ViewProjColMajor = UniversalLighting3D.BuildPerspectiveLookAtColMajor(0,0,5, 0,0,0, 0.9f, 16.0f / 9.0f, 0.1f, 50.0f, true);
+            long[] vbsA = new long[] { vbR, vbB }; long[] vbsB = new long[] { vbB, vbR };
+            int[] vcs = new int[] { 4, 4 }; long[] ibs = new long[] { ib, ib }; int[] ics = new int[] { 6, 6 };
+            nint fbA = NativeMemory.Alloc(160 * 90 * 4); nint fbB = NativeMemory.Alloc(160 * 90 * 4);
+            Check(vw.RenderScene(vbsA, vcs, ibs, ics, 2, vc, true) && vw.ReadbackRgba8(fbA), "s41-order-a");
+            Check(vw.RenderScene(vbsB, vcs, ibs, ics, 2, vc, true) && vw.ReadbackRgba8(fbB), "s41-order-b");
+            int rA; int gA; int bA; ReadRgb(fbA, 160, 80, 45, out rA, out gA, out bA);
+            int rB; int gB; int bB; ReadRgb(fbB, 160, 80, 45, out rB, out gB, out bB);
+            Check(Math.Abs(rA - rB) <= 1 && Math.Abs(gA - gB) <= 1 && Math.Abs(bA - bB) <= 1 && rA > 70 && bA > 70, "s41-wboit-commute");
+            int br; int bg; int bb; ReadRgb(fbA, 160, 18, 45, out br, out bg, out bb);
+            int sr; int sg; int sb; ReadRgb(fbA, 160, 142, 45, out sr, out sg, out sb);
+            Check((sr + sg + sb) > (br + bg + bb) + 80, "s41-froxel-shaft");
+            if (profOk) {
+                Check(prof.RecordedPassCount == 3 && prof.GetPassName(0) == "FroxelVolumetric"
+                      && prof.GetPassName(1) == "WboitAccum" && prof.GetPassName(2) == "Composite", "gov-profiler-vw-passes");
+            }
+            NativeMemory.Free(fbB); NativeMemory.Free(fbA);
+            d3d.DestroyBuffer(ib); d3d.DestroyBuffer(vbB); d3d.DestroyBuffer(vbR);
+        }
+        vw.Dispose();
+
+        // S42: 硬件 DXR 1.1 Inline RayQuery / Compute RT 实时软阴影 + 镜面反射
+        D3D12RayTracing3D rt = new D3D12RayTracing3D(d3d);
+        if (rt.Initialize(160, 90, true)) {
+            if (profOk) { rt.Profiler = prof; }
+            nint tris = NativeMemory.Alloc(6L * 64L);
+            D3D12RayTracing3D.WriteTriangle(tris, 0, -6,0,-6,  6,0,-6,  6,0,6,   0.78f,0.78f,0.80f, 0.75f);
+            D3D12RayTracing3D.WriteTriangle(tris, 1, -6,0,-6,  6,0,6,  -6,0,6,   0.78f,0.78f,0.80f, 0.75f);
+            D3D12RayTracing3D.WriteTriangle(tris, 2, -0.9f,1.2f,0.3f,  0.9f,1.2f,0.3f,  0.9f,1.2f,1.9f, 0.2f,0.85f,0.35f, 0.0f);
+            D3D12RayTracing3D.WriteTriangle(tris, 3, -0.9f,1.2f,0.3f,  0.9f,1.2f,1.9f, -0.9f,1.2f,1.9f, 0.2f,0.85f,0.35f, 0.0f);
+            D3D12RayTracing3D.WriteTriangle(tris, 4, -1.6f,0,-1.8f,  1.6f,0,-1.8f,  1.6f,2.4f,-1.8f, 1.0f,0.06f,0.04f, 0.0f);
+            D3D12RayTracing3D.WriteTriangle(tris, 5, -1.6f,0,-1.8f,  1.6f,2.4f,-1.8f, -1.6f,2.4f,-1.8f, 1.0f,0.06f,0.04f, 0.0f);
+            Check(rt.BuildScene(tris, 6), "s42-rt-build");
+            NativeMemory.Free(tris);
+            D3D12RayTracingScene3D rsc = new D3D12RayTracingScene3D();
+            rsc.CamPosX = 0; rsc.CamPosY = 2.0f; rsc.CamPosZ = 4.6f;
+            rsc.CamTargetX = 0; rsc.CamTargetY = 0.4f; rsc.CamTargetZ = 0;
+            rsc.LightDirX = 0.55f; rsc.LightDirY = 0.65f; rsc.LightDirZ = 0.52f;
+            rsc.ShadowSampleCount = 4; rsc.LightAngularRadius = 0.07f; rsc.ReflectionStrength = 0.65f;
+            nint fb = NativeMemory.Alloc(160 * 90 * 4);
+            Check(rt.TraceFrame(rsc, true) && rt.ReadbackRgba8(fb), "s42-rt-trace");
+            int minL = 9999; int maxL = 0; int maxRd = 0;
+            for (int y = 52; y < 78; y = y + 2) {
+                for (int x = 15; x < 145; x = x + 2) {
+                    int r; int g; int b; ReadRgb(fb, 160, x, y, out r, out g, out b);
+                    int l = r + g + b;
+                    if (l < minL) { minL = l; }
+                    if (l > maxL) { maxL = l; }
+                    if (r - b > maxRd) { maxRd = r - b; }
+                }
+            }
+            NativeMemory.Free(fb);
+            Check(maxL > minL + 80 && maxRd > 30, "s42-rt-shadow-refl");
+            if (profOk) { Check(prof.RecordedPassCount == 1 && prof.TotalGpuMs >= 0.0, "gov-profiler-rt-pass"); }
+        }
+        rt.Dispose();
+        prof.Dispose();
+        d3d.Dispose();
+
+        // UniversalMasterRenderer3D 统一集成（三帧环 + GPU Profiler + 光追 + 32-bit 整字 BGRA 回读）
+        UniversalMasterRenderer3D mrD3d = new UniversalMasterRenderer3D();
+        if (mrD3d.InitializeBackend(GpuBackendKind3D.Direct3D12, 160, 90, 0, 16, UniversalMasterRenderer3D.DeviceIndexAuto)) {
+            Check(mrD3d.TripleFrameRingReady && mrD3d.GpuProfilerReady, "gov-mr-ring-prof");
+            if (mrD3d.EnableRayTracing(true)) {
+                nint mTris = NativeMemory.Alloc(2L * 64L);
+                D3D12RayTracing3D.WriteTriangle(mTris, 0, -4,-4,-1, 4,-4,-1, 4,4,-1, 1.0f, 0.05f, 0.05f, 0.0f);
+                D3D12RayTracing3D.WriteTriangle(mTris, 1, -4,-4,-1, 4,4,-1, -4,4,-1, 1.0f, 0.05f, 0.05f, 0.0f);
+                Check(mrD3d.BuildRayTracingScene(mTris, 2), "gov-mr-rt-build");
+                NativeMemory.Free(mTris);
+                D3D12RayTracingScene3D mSc = new D3D12RayTracingScene3D();
+                mSc.CamPosX = 0; mSc.CamPosY = 0; mSc.CamPosZ = 3.0f;
+                mSc.CamTargetX = 0; mSc.CamTargetY = 0; mSc.CamTargetZ = -1.0f;
+                mSc.LightDirX = 0; mSc.LightDirY = 0; mSc.LightDirZ = 1.0f;
+                Check(mrD3d.RenderRayTracedFrame(mSc, true) && mrD3d.RayTracingDenoiserReady, "gov-mr-rt-render");
+                int sw4k; int sh4k; mrD3d.ComputeScaledResolution(3840, 2160, out sw4k, out sh4k);
+                Check(sw4k <= 2880 && sh4k <= 1620 && sw4k >= 640 && mrD3d.SampleLastGpuFrameForDrs() > 0.0f, "gov-mr-drs-4k");
+                nint hdr = mrD3d.ReadbackNativeBitmapPtr();
+                Check(hdr != (nint)0 && mrD3d.LastGpuFrameMs >= 0.0, "gov-mr-rt-bmp");
+                if (hdr != (nint)0) {
+                    nint px = NativeMemory.Read<nint>(hdr);
+                    uint argb = NativeMemory.At<uint>(px, 45L * 160L + 80L);
+                    int bR = (int)((argb >> 16) & 0xFFu); int bB = (int)(argb & 0xFFu);
+                    Check(bR > 180 && bR > bB + 100, "gov-mr-word-swizzle");
+                }
+            }
+        }
+        mrD3d.Dispose();
+    }
+
+    private static void TestP1MemoryAndCompressedTextures() {
+        // 1) 跨平台 GpuTextureData3D: RGBA8 全 Mip 金字塔 + BC7(4:1)/BC1(8:1) DX10 DDS 打包与解析
+        byte[] rgba16 = new byte[16 * 16 * 4];
+        for (int i = 0; i < rgba16.Length; i = i + 4) {
+            rgba16[i + 0] = (byte)200; rgba16[i + 1] = (byte)120; rgba16[i + 2] = (byte)60; rgba16[i + 3] = (byte)255;
+        }
+        GpuTextureData3D mipChain = GpuTextureData3D.GenerateRgba8MipChain(16, 16, rgba16);
+        Check(mipChain != null && mipChain.MipCount == 5 && mipChain.RawBytes.Length == 1364, "p1-rgba-mips");
+
+        byte[] bc7Raw = new byte[256]; // 16x16 BC7 = 4x4 blocks * 16B = 256B (4:1 vs 1024B RGBA8)
+        byte[] bc7Dds = GpuTextureData3D.BuildDds(GpuTextureFormat3D.Bc7Unorm, 16, 16, 1, bc7Raw);
+        GpuTextureData3D bc7Parsed = GpuTextureData3D.ParseDds(bc7Dds);
+        Check(bc7Parsed != null && bc7Parsed.Format == GpuTextureFormat3D.Bc7Unorm && bc7Parsed.RawBytes.Length == 256, "p1-dds-bc7");
+
+        byte[] bc1Raw = new byte[128]; // 16x16 BC1 = 4x4 blocks * 8B = 128B (8:1 vs 1024B RGBA8)
+        byte[] bc1Dds = GpuTextureData3D.BuildDds(GpuTextureFormat3D.Bc1Unorm, 16, 16, 1, bc1Raw);
+        GpuTextureData3D bc1Parsed = GpuTextureData3D.ParseDds(bc1Dds);
+        Check(bc1Parsed != null && bc1Parsed.Format == GpuTextureFormat3D.Bc1Unorm && bc1Parsed.RawBytes.Length == 128, "p1-dds-bc1");
+
+        // 2) D3D12 块池子分配器 + 瞬态纹理别名堆 + BC7/BC1/Mip 纹理池（有硬件时实测）
+        D3D12Device3D d3d = new D3D12Device3D();
+        if (d3d.Initialize()) {
+            long[] bufs = new long[32];
+            for (int i = 0; i < 32; i = i + 1) { bufs[i] = d3d.CreateBuffer(4096L, GpuBufferUsage3D.Upload); }
+            Check(d3d.Allocator != null && d3d.Allocator.PlacedAllocCount >= 32 && d3d.Allocator.HeapSlabCount == 1, "p1-d3d12-suballoc");
+            for (int i = 0; i < 32; i = i + 1) { d3d.DestroyBuffer(bufs[i]); }
+            Check(d3d.Allocator.ActiveSuballocBytes == 0UL, "p1-d3d12-suballoc-free");
+
+            D3D12TransientHeap3D th = new D3D12TransientHeap3D(d3d);
+            ulong qSz; ulong qAl;
+            if (th.QueryTex2DAllocationInfo(256, 256, 28u, 4u, out qSz, out qAl) && th.Initialize(qSz, false)) {
+                nint a1 = th.CreateAliasedTex2D(256, 256, 28u, 4u, 0x8u, 0UL);
+                nint a2 = th.CreateAliasedTex2D(256, 256, 28u, 4u, 0x8u, 0UL);
+                Check(a1 != (nint)0 && a2 != (nint)0 && th.AliasedResourceCount == 2, "p1-d3d12-transient-alias");
+            }
+            th.Dispose();
+
+            D3D12TexturePool3D tp = new D3D12TexturePool3D(d3d);
+            if (tp.Initialize(16)) {
+                long hR = tp.UploadRgba8WithMipmaps(16, 16, rgba16);
+                long h7 = tp.UploadDds(bc7Dds);
+                long h1 = tp.UploadDds(bc1Dds);
+                Check(hR > 0L && tp.GetMipCount(hR) == 5 && h7 > 0L && h1 > 0L, "p1-d3d12-texpool-bc");
+                tp.DestroyTexture(hR); tp.DestroyTexture(h7); tp.DestroyTexture(h1);
+                Check(tp.TotalVramBytes == 0L, "p1-d3d12-texpool-free");
+            }
+            tp.Dispose();
+        }
+        d3d.Dispose();
+
+        // 3) Vulkan VMA 风格块池子分配器（有硬件时实测）
+        VulkanDevice3D vk = new VulkanDevice3D();
+        if (vk.Initialize()) {
+            long[] vbufs = new long[32];
+            for (int i = 0; i < 32; i = i + 1) { vbufs[i] = vk.CreateBuffer(4096L, GpuBufferUsage3D.Upload); }
+            Check(vk.Allocator != null && vk.Allocator.SuballocCount >= 32 && vk.Allocator.SlabCount == 1, "p1-vk-suballoc");
+            Check(vk.Allocator.TotalSlabBytes == 1048576UL, "p1-vk-small-host-pool");
+            long largeUpload = vk.CreateBuffer(2097152L, GpuBufferUsage3D.Upload);
+            Check(largeUpload != 0L && vk.Allocator.TotalSlabBytes == 3145728UL, "p1-vk-grow-host-pool");
+            vk.DestroyBuffer(largeUpload);
+            // 同一块读回内存连续接收不同的 GPU 写入。缓存类型和普通一致性类型均须看到最新结果。
+            long readback = vk.CreateBuffer(4096L, GpuBufferUsage3D.Readback);
+            nint src = NativeMemory.Alloc(4096L);
+            nint dst = NativeMemory.Alloc(4096L);
+            for (int frame = 1; frame <= 2; frame++) {
+                NativeMemory.Fill(src, (byte)frame, 4096L);
+                Check(vk.UploadBuffer(vbufs[0], src, 4096L, 0L)
+                    && vk.CopyBuffer(vbufs[0], 0L, readback, 0L, 4096L)
+                    && vk.ReadbackBuffer(readback, dst, 4096L, 0L)
+                    && NativeMemory.Compare(src, dst, 4096L) == 0, "p1-vk-readback-reuse");
+            }
+            NativeMemory.Free(dst);
+            NativeMemory.Free(src);
+            vk.DestroyBuffer(readback);
+            for (int i = 0; i < 32; i = i + 1) { vk.DestroyBuffer(vbufs[i]); }
+            Check(vk.Allocator.ActiveSuballocBytes == 0UL, "p1-vk-suballoc-free");
+        }
+        vk.Dispose();
+    }
+
+    private static void TestP2HiZMdiAndAsyncCompute() {
+        // 1) D3D12 Hi-Z Max-Z 遮挡剔除 + 4-Bucket MDI + 独立 Async Compute 队列（有硬件时实测）
+        D3D12Device3D d3d = new D3D12Device3D();
+        if (d3d.Initialize()) {
+            D3D12DeferredPipeline3D def = new D3D12DeferredPipeline3D(d3d);
+            D3D12HiZMdiCuller3D cul = new D3D12HiZMdiCuller3D(d3d);
+            if (def.Initialize(320, 180, 256) && cul.Initialize(320, 180, 256, 8)) {
+                nint cv; nint ci; AllocUnitCube(out cv, out ci);
+                long vb = d3d.CreateBuffer(24L * 48L, GpuBufferUsage3D.Upload);
+                long ib = d3d.CreateBuffer(36L * 4L, GpuBufferUsage3D.Upload);
+                d3d.UploadBuffer(vb, cv, 24L * 48L, 0L);
+                d3d.UploadBuffer(ib, ci, 36L * 4L, 0L);
+
+                nint bkts = NativeMemory.Alloc(4L * 32L);
+                for (int b = 0; b < 4; b = b + 1) {
+                    D3D12HiZMdiCuller3D.WriteBucket(bkts, b, 36u, 0u, 0, (uint)(b * 64), 64u);
+                }
+                Check(cul.UploadMeshBuckets(bkts, 4), "p2-hiz-buckets");
+
+                // 0: 前景大遮挡墙(bucket 0); 1..10: 墙前可见(bucket 1); 11..50: 墙后被遮挡(bucket 2); 51..60: 相机后(bucket 3)
+                int total = 61;
+                nint insts = NativeMemory.Alloc((long)total * 80L);
+                nint bnds = NativeMemory.Alloc((long)total * 32L);
+                UniversalInstancedShadowRenderer3D.WriteInstanceTransformColor(insts, 0, 0, 0, 0, 40, 24, 0.5f, 0.9f, 0.3f, 0.2f, 1.0f);
+                D3D12HiZMdiCuller3D.WriteInstanceBounds(bnds, 0, 0, 0, 0, 25.0f, 0, 0.0f, 500.0f);
+                for (int k = 0; k < 10; k = k + 1) {
+                    UniversalInstancedShadowRenderer3D.WriteInstanceTransformColor(insts, 1 + k, (float)(k - 5) * 0.4f, 0, 2.5f, 0.25f, 0.25f, 0.25f, 0.2f, 0.9f, 0.3f, 1.0f);
+                    D3D12HiZMdiCuller3D.WriteInstanceBounds(bnds, 1 + k, (float)(k - 5) * 0.4f, 0, 2.5f, 0.3f, 1, 0.0f, 500.0f);
+                }
+                for (int k = 0; k < 40; k = k + 1) {
+                    UniversalInstancedShadowRenderer3D.WriteInstanceTransformColor(insts, 11 + k, (float)((k % 8) - 4) * 0.3f, (float)((k / 8) - 2) * 0.3f, -10.0f, 0.3f, 0.3f, 0.3f, 0.2f, 0.4f, 0.95f, 1.0f);
+                    D3D12HiZMdiCuller3D.WriteInstanceBounds(bnds, 11 + k, (float)((k % 8) - 4) * 0.3f, (float)((k / 8) - 2) * 0.3f, -10.0f, 0.35f, 2, 0.0f, 500.0f);
+                }
+                for (int k = 0; k < 10; k = k + 1) {
+                    UniversalInstancedShadowRenderer3D.WriteInstanceTransformColor(insts, 51 + k, 0, 0, 40.0f, 0.5f, 0.5f, 0.5f, 1, 1, 0, 1);
+                    D3D12HiZMdiCuller3D.WriteInstanceBounds(bnds, 51 + k, 0, 0, 40.0f, 0.5f, 3, 0.0f, 500.0f);
+                }
+                Check(cul.UploadScene(insts, bnds, total), "p2-hiz-scene");
+
+                D3D12DeferredScene3D dsc = new D3D12DeferredScene3D();
+                dsc.ViewProjColMajor = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+                    0, 0, 8, 0, 0, 0, 50.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.2f, 100.0f, true);
+                dsc.CamPosX = 0; dsc.CamPosY = 0; dsc.CamPosZ = 8;
+                Check(def.RenderWithHiZMdi(vb, 24, ib, 36, dsc, cul, total, false, true, false) && cul.IsHiZValid, "p2-hiz-build");
+                Check(cul.ExecuteCullAndCompact(dsc.ViewProjColMajor, 0, 0, 8, total, true, 0.0005f, true, true), "p2-hiz-cull");
+                int dCnt; int vCnt;
+                Check(cul.ReadbackStats(out dCnt, out vCnt) && dCnt == 2 && vCnt == 11, "p2-hiz-occlusion-exact");
+
+                D3D12AsyncCompute3D ac = new D3D12AsyncCompute3D(d3d);
+                if (ac.Initialize()) {
+                    ulong fv = ac.SubmitHiZMdiCullAsync(cul, total);
+                    Check(fv > 0UL && ac.GraphicsWaitOnCompute(fv) && ac.ComputeWaitOnGraphics(), "p2-d3d12-async-compute");
+                    ac.WaitComputeIdle();
+                }
+                ac.Dispose();
+
+                NativeMemory.Free(bnds); NativeMemory.Free(insts); NativeMemory.Free(bkts);
+                d3d.DestroyBuffer(ib); d3d.DestroyBuffer(vb);
+                NativeMemory.Free(ci); NativeMemory.Free(cv);
+            }
+            cul.Dispose();
+            def.Dispose();
+        }
+        d3d.Dispose();
+
+        // 2) Vulkan 独立 Async Compute 队列 + 跨队列 VkSemaphore（有硬件时实测）
+        VulkanDevice3D vk = new VulkanDevice3D();
+        if (vk.Initialize()) {
+            VulkanAsyncCompute3D vac = new VulkanAsyncCompute3D(vk);
+            if (vac.Initialize()) {
+                ulong sem = 0UL;
+                bool s1 = vac.SubmitAsync((nint cmd) => { }, true, out sem);
+                bool s2 = vac.SubmitGraphicsWaitingOnSemaphore((nint cmd) => { }, sem);
+                vac.WaitComputeIdle();
+                Check(s1 && sem != 0UL && s2, "p2-vk-async-compute");
+            }
+            vac.Dispose();
+        }
+        vk.Dispose();
+    }
+
+    private static void TestP2SvgfAndMetal3() {
+        // 1) Metal 3 Hi-Z/MDI + SVGF + 硬件 RayQuery MSL 契约（全平台可执行）
+        string mh = MetalHiZMdiAndSvgf3D.BuildHiZMdiMsl();
+        string ms = MetalHiZMdiAndSvgf3D.BuildSvgfDenoiseMsl();
+        string mr = MetalHiZMdiAndSvgf3D.BuildHardwareRayQueryMsl();
+        Check(mh.Contains("CSReduceMaxZ") && mh.Contains("CSCullHiZMdi"), "p2-metal3-hiz-mdi");
+        Check(ms.Contains("CSSvgfAtrous"), "p2-metal3-svgf");
+        Check(mr.Contains("intersector<triangle_data, instancing>"), "p2-metal3-rt");
+
+        // 2) D3D12 SVGF 时空方差引导降噪实机验证（有硬件时实测）
+        D3D12Device3D d3d = new D3D12Device3D();
+        if (d3d.Initialize()) {
+            D3D12SvgfDenoiser3D svgf = new D3D12SvgfDenoiser3D(d3d);
+            if (svgf.Initialize(64, 64)) {
+                nint noisy = NativeMemory.Alloc(64L * 64L * 4L);
+                nint clean = NativeMemory.Alloc(64L * 64L * 4L);
+                D3D12SvgfConfig3D cfg = new D3D12SvgfConfig3D();
+                for (int f = 0; f < 4; f = f + 1) {
+                    for (int i = 0; i < 64 * 64; i = i + 1) {
+                        int n = (((i * 37 + f * 101) & 63) - 32);
+                        byte v = (byte)(160 + n);
+                        long o = (long)i * 4L;
+                        NativeMemory.Write<byte>(noisy + (nint)(o + 0L), v);
+                        NativeMemory.Write<byte>(noisy + (nint)(o + 1L), v);
+                        NativeMemory.Write<byte>(noisy + (nint)(o + 2L), v);
+                        NativeMemory.Write<byte>(noisy + (nint)(o + 3L), (byte)255);
+                    }
+                    Check(svgf.DenoiseHostRgba8(noisy, cfg, clean), "p2-svgf-frame");
+                }
+                int mid = (int)NativeMemory.Read<byte>(clean + (nint)((32L * 64L + 32L) * 4L));
+                Check(mid >= 145 && mid <= 175 && svgf.AccumulatedFrames == 4, "p2-svgf-clean");
+                NativeMemory.Free(clean);
+                NativeMemory.Free(noisy);
+            }
+            svgf.Dispose();
+        }
+        d3d.Dispose();
+    }
+
+    private static void TestLastMile2VulkanParity() {
+        VulkanDevice3D vk = new VulkanDevice3D();
+        if (!vk.Initialize()) { vk.Dispose(); return; }
+
+        // 1) VulkanTexturePool3D: RGBA8 全 Mipmap + BC7(4:1)/BC1(8:1) DDS + 16x 各向异性采样器
+        VulkanTexturePool3D pool = new VulkanTexturePool3D(vk);
+        if (pool.Initialize(16, 16.0f)) {
+            byte[] rgba = new byte[16 * 16 * 4];
+            for (int i = 0; i < rgba.Length; i = i + 4) { rgba[i] = 200; rgba[i + 1] = 120; rgba[i + 2] = 60; rgba[i + 3] = 255; }
+            long hR = pool.UploadRgba8WithMipmaps(16, 16, rgba);
+            Check(hR > 0L && pool.GetMipCount(hR) == 5 && pool.AnisotropicSampler != 0UL, "lm2-vk-texpool-rgba");
+            if (vk.SupportsTextureCompressionBc) {
+                byte[] bc7Dds = GpuTextureData3D.BuildDds(GpuTextureFormat3D.Bc7Unorm, 16, 16, 1, new byte[256]);
+                byte[] bc1Dds = GpuTextureData3D.BuildDds(GpuTextureFormat3D.Bc1Unorm, 16, 16, 1, new byte[128]);
+                long h7 = pool.UploadDds(bc7Dds);
+                long h1 = pool.UploadDds(bc1Dds);
+                Check(h7 > 0L && h1 > 0L && pool.GetVramBytes(h7) == 256L && pool.GetVramBytes(h1) == 128L, "lm2-vk-texpool-bc");
+                pool.DestroyTexture(h7);
+                pool.DestroyTexture(h1);
+            }
+            pool.DestroyTexture(hR);
+            Check(pool.TotalVramBytes == 0L, "lm2-vk-texpool-free");
+        }
+        pool.Dispose();
+
+        // 2) VulkanHiZMdiCuller3D: 纯 SPIR-V 1.0 非 2 的幂 Hi-Z 金字塔 + Frustum/Hi-Z 遮挡剔除 + MDI 桶压缩
+        VulkanHiZMdiCuller3D culler = new VulkanHiZMdiCuller3D(vk);
+        if (culler.Initialize(120, 68, 256, 8)) {
+            nint bkts = NativeMemory.Alloc(4L * (long)VulkanHiZMdiCuller3D.BucketStrideBytes);
+            nint insts = NativeMemory.Alloc(30L * (long)VulkanHiZMdiCuller3D.InstanceStrideBytes);
+            nint bnds = NativeMemory.Alloc(30L * (long)VulkanHiZMdiCuller3D.BoundsStrideBytes);
+            NativeMemory.Fill(insts, 0, 30L * (long)VulkanHiZMdiCuller3D.InstanceStrideBytes);
+            VulkanHiZMdiCuller3D.WriteBucket(bkts, 0, 36u, 0u, 0, 0u, 5u);
+            VulkanHiZMdiCuller3D.WriteBucket(bkts, 1, 36u, 0u, 0, 5u, 15u);
+            VulkanHiZMdiCuller3D.WriteBucket(bkts, 2, 36u, 0u, 0, 20u, 10u);
+            for (int i = 0; i < 5; i = i + 1) { VulkanHiZMdiCuller3D.WriteInstanceBounds(bnds, i, 0.0f, 0.0f, -5.0f, 0.3f, 0, 0.0f, 200.0f); }
+            for (int i = 5; i < 20; i = i + 1) { VulkanHiZMdiCuller3D.WriteInstanceBounds(bnds, i, 0.0f, 0.0f, -20.0f, 0.3f, 1, 0.0f, 200.0f); }
+            for (int i = 20; i < 30; i = i + 1) { VulkanHiZMdiCuller3D.WriteInstanceBounds(bnds, i, 500.0f, 0.0f, -10.0f, 0.3f, 2, 0.0f, 200.0f); }
+            Check(culler.UploadMeshBuckets(bkts, 3) && culler.UploadScene(insts, bnds, 30), "lm2-vk-hiz-upload");
+            NativeMemory.Free(bnds); NativeMemory.Free(insts); NativeMemory.Free(bkts);
+
+            float[] vp = UniversalLighting3D.BuildPerspectiveLookAtColMajor(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 60.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.5f, 200.0f, false);
+            float zWall = (vp[10] * (-10.0f) + vp[14]) / (vp[11] * (-10.0f) + vp[15]);
+            float[] depth = new float[120 * 68];
+            for (int i = 0; i < depth.Length; i = i + 1) { depth[i] = zWall; }
+            Check(culler.BuildHiZFromHostDepth(depth) && culler.HiZMipCount == 7, "lm2-vk-hiz-build");
+
+            int dNo; int vNo;
+            Check(culler.ExecuteCullAndCompact(vp, 0.0f, 0.0f, 0.0f, 30, false, 0.0005f, false, true) && culler.ReadbackStats(out dNo, out vNo), "lm2-vk-hiz-frustum");
+            int dYes; int vYes;
+            Check(culler.ExecuteCullAndCompact(vp, 0.0f, 0.0f, 0.0f, 30, true, 0.0005f, false, true) && culler.ReadbackStats(out dYes, out vYes), "lm2-vk-hiz-occ");
+            Check(vNo == 20 && dNo == 2 && vYes == 5 && dYes == 1, "lm2-vk-hiz-counts");
+        }
+        culler.Dispose();
+
+        // 3) VulkanSvgfDenoiser3D: 纯 SPIR-V 1.0 时空方差引导降噪 + 锐边保持
+        VulkanSvgfDenoiser3D svgf = new VulkanSvgfDenoiser3D(vk);
+        if (svgf.Initialize(64, 64)) {
+            byte[] noisy = new byte[64 * 64 * 4];
+            byte[] clean = new byte[64 * 64 * 4];
+            VulkanSvgfConfig3D cfg = new VulkanSvgfConfig3D();
+            for (int f = 0; f < 6; f = f + 1) {
+                for (int y = 0; y < 64; y = y + 1) {
+                    for (int x = 0; x < 64; x = x + 1) {
+                        int i = y * 64 + x;
+                        int baseV = x < 32 ? 64 : 210;
+                        int n = (((i * 37 + f * 101) & 63) - 32);
+                        int v = baseV + n;
+                        if (v < 0) { v = 0; } if (v > 255) { v = 255; }
+                        int o = i * 4;
+                        noisy[o] = (byte)v; noisy[o + 1] = (byte)v; noisy[o + 2] = (byte)v; noisy[o + 3] = 255;
+                    }
+                }
+                cfg.ResetHistory = (f == 0);
+                Check(svgf.DenoiseHostRgba8(noisy, cfg, f == 5), "lm2-vk-svgf-frame");
+            }
+            Check(svgf.ReadbackRgba8(clean) && svgf.AccumulatedFrames == 6, "lm2-vk-svgf-rb");
+            int lVal = (int)clean[(32 * 64 + 16) * 4];
+            int rVal = (int)clean[(32 * 64 + 48) * 4];
+            Check(lVal >= 52 && lVal <= 76 && rVal >= 198 && rVal <= 222, "lm2-vk-svgf-clean-edge");
+        }
+        svgf.Dispose();
+        vk.Dispose();
+    }
+
+    private static RenderGraph3D BuildConformanceRenderGraph(List<string> execLog, out int deadResId) {
+        RenderGraph3D rg = new RenderGraph3D();
+        int gAlb = rg.AddTexture("GBufAlbedo", 256, 256, RgTextureFormat3D.Rgba8Unorm, true);
+        int gNrm = rg.AddTexture("GBufNormal", 256, 256, RgTextureFormat3D.Rgba16Float, true);
+        int gDep = rg.AddTexture("SceneDepth", 256, 256, RgTextureFormat3D.D32Float, true);
+        int ssao = rg.AddTexture("SsaoOut",    256, 256, RgTextureFormat3D.R32Float, false);
+        int hdr  = rg.AddTexture("HdrLit",     256, 256, RgTextureFormat3D.Rgba16Float, false);
+        int blmA = rg.AddTexture("BloomA",     256, 256, RgTextureFormat3D.Rgba16Float, false);
+        int blmB = rg.AddTexture("BloomB",     256, 256, RgTextureFormat3D.Rgba16Float, false);
+        int fout = rg.AddTexture("FinalOut",   256, 256, RgTextureFormat3D.Rgba8Unorm, false);
+        deadResId = rg.AddTexture("DeadTex",   256, 256, RgTextureFormat3D.Rgba16Float, false);
+        int deadTmp = deadResId;
+
+        rg.AddPass("DeadPass", RgQueueKind3D.Graphics)
+            .Write(deadTmp, RgResourceState3D.UnorderedAccess)
+            .OnExecute((nint cl) => { execLog.Add("DEAD"); });
+        rg.AddPass("GBuffer", RgQueueKind3D.Graphics)
+            .Write(gAlb, RgResourceState3D.RenderTarget)
+            .Write(gNrm, RgResourceState3D.RenderTarget)
+            .Write(gDep, RgResourceState3D.DepthWrite)
+            .OnExecute((nint cl) => { execLog.Add("GBuffer"); });
+        rg.AddPass("SsaoAsync", RgQueueKind3D.AsyncCompute)
+            .Read(gDep, RgResourceState3D.ShaderRead)
+            .Read(gNrm, RgResourceState3D.ShaderRead)
+            .Write(ssao, RgResourceState3D.UnorderedAccess)
+            .OnExecute((nint cl) => { execLog.Add("SsaoAsync"); });
+        rg.AddPass("Lighting", RgQueueKind3D.Graphics)
+            .Read(gAlb, RgResourceState3D.ShaderRead)
+            .Read(ssao, RgResourceState3D.ShaderRead)
+            .Write(hdr, RgResourceState3D.UnorderedAccess)
+            .OnExecute((nint cl) => { execLog.Add("Lighting"); });
+        rg.AddPass("BloomA", RgQueueKind3D.Graphics)
+            .Read(hdr, RgResourceState3D.ShaderRead)
+            .Write(blmA, RgResourceState3D.UnorderedAccess)
+            .OnExecute((nint cl) => { execLog.Add("BloomA"); });
+        rg.AddPass("BloomB", RgQueueKind3D.Graphics)
+            .Read(blmA, RgResourceState3D.ShaderRead)
+            .Write(blmB, RgResourceState3D.UnorderedAccess)
+            .OnExecute((nint cl) => { execLog.Add("BloomB"); });
+        rg.AddPass("Composite", RgQueueKind3D.Graphics)
+            .Read(blmB, RgResourceState3D.ShaderRead)
+            .Write(fout, RgResourceState3D.UnorderedAccess)
+            .OnExecute((nint cl) => { execLog.Add("Composite"); });
+        rg.MarkOutput(fout);
+        return rg;
+    }
+
+    private static void TestP3RenderGraph() {
+        // 1) 纯声明式编译器：死 Pass 裁剪 + 显存区间别名 + Mermaid 导出
+        List<string> cpuLog = new List<string>();
+        int deadId;
+        RenderGraph3D rg = BuildConformanceRenderGraph(cpuLog, out deadId);
+        Check(rg.Compile() && rg.CulledPassCount == 1 && rg.CompiledPassCount == 6, "p3-rg-compile-cull");
+        RgResourceDesc3D deadDesc = rg.GetResource(deadId);
+        Check(deadDesc != null && !deadDesc.IsAlive && rg.VramSavingsPercent > 20.0 && rg.SyncPointCount >= 2, "p3-rg-alias-sync");
+        string mmd = rg.DumpMermaid();
+        Check(mmd != null && mmd.Contains("flowchart LR") && mmd.Contains("AsyncCompute"), "p3-rg-mermaid");
+
+        // 2) D3D12 硬件执行器（真 PlacedResource 别名 + 批量屏障 + AsyncCompute 硬件 Fence 跨队列同步）
+        D3D12Device3D d3d = new D3D12Device3D();
+        if (d3d.Initialize()) {
+            D3D12AsyncCompute3D ac = new D3D12AsyncCompute3D(d3d);
+            bool acOk = ac.Initialize();
+            List<string> dLog = new List<string>();
+            int dDead;
+            RenderGraph3D rgD = BuildConformanceRenderGraph(dLog, out dDead);
+            D3D12RenderGraphExecutor3D ex = acOk ? new D3D12RenderGraphExecutor3D(d3d, ac) : new D3D12RenderGraphExecutor3D(d3d);
+            if (ex.CompileAndRealize(rgD)) {
+                Check(ex.Execute() && dLog.Count == 6 && dLog[0] == "GBuffer" && dLog[5] == "Composite", "p3-rg-d3d12-exec");
+                Check(ex.RealizedTotalTransientHeapBytes < rgD.UnaliasedTotalBytes && ex.LastBatchedBarrierCalls > 0, "p3-rg-d3d12-vram");
+                if (acOk) { Check(ex.LastAsyncSubmissions == 1 && ex.LastCrossQueueSyncs >= 2, "p3-rg-d3d12-async"); }
+            }
+            ex.Dispose();
+            ac.Dispose();
+        }
+        d3d.Dispose();
+
+        // 3) Vulkan 硬件执行器（真 VkDeviceMemory 瞬态图像别名 + 批量屏障 + AsyncCompute VkSemaphore 同步）
+        VulkanDevice3D vk = new VulkanDevice3D();
+        if (vk.Initialize()) {
+            VulkanAsyncCompute3D vac = new VulkanAsyncCompute3D(vk);
+            bool vacOk = vac.Initialize();
+            List<string> vLog = new List<string>();
+            int vDead;
+            RenderGraph3D rgV = BuildConformanceRenderGraph(vLog, out vDead);
+            VulkanRenderGraphExecutor3D vex = vacOk ? new VulkanRenderGraphExecutor3D(vk, vac) : new VulkanRenderGraphExecutor3D(vk);
+            if (vex.CompileAndRealize(rgV)) {
+                Check(vex.Execute() && vLog.Count == 6 && vLog[0] == "GBuffer" && vLog[5] == "Composite", "p3-rg-vk-exec");
+                Check(vex.RealizedTotalTransientHeapBytes < rgV.UnaliasedTotalBytes && vex.LastBatchedBarrierCalls > 0, "p3-rg-vk-vram");
+                if (vacOk) { Check(vex.LastAsyncSubmissions == 1 && vex.LastCrossQueueSyncs >= 1, "p3-rg-vk-async"); }
+            }
+            vex.Dispose();
+            vac.Dispose();
+        }
+        vk.Dispose();
+    }
+
+    private static void TestP3AsyncCopyAndMipStreaming() {
+        // 1) MipmapStreamer3D 预算管控 + 屏幕占比 Mip 计算 + LRU 驱逐（全平台确定性）
+        int mips = GpuTextureData3D.ComputeMaxMipCount(512, 512);
+        GpuTextureData3D td = new GpuTextureData3D();
+        td.Width = 512; td.Height = 512; td.MipCount = mips; td.Format = GpuTextureFormat3D.Bc7Unorm;
+        int total = 0; int mw = 512; int mh = 512;
+        for (int m = 0; m < mips; m = m + 1) {
+            int rb; int rc; int bs;
+            GpuTextureData3D.ComputeMipLayout(GpuTextureFormat3D.Bc7Unorm, mw, mh, out rb, out rc, out bs);
+            GpuTextureMip3D mi = new GpuTextureMip3D();
+            mi.Width = mw; mi.Height = mh; mi.RowBytes = rb; mi.RowCount = rc; mi.ByteSize = bs; mi.DataOffset = total;
+            td.Mips.Add(mi); total = total + bs;
+            mw = mw > 1 ? (mw >> 1) : 1; mh = mh > 1 ? (mh >> 1) : 1;
+        }
+        td.RawBytes = new byte[total];
+
+        MipmapStreamer3D st = new MipmapStreamer3D(900L * 1024L); // 900 KiB 预算（仅够 ~2.5 张满清 512 BC7）
+        for (int i = 0; i < 6; i = i + 1) { st.RegisterTexture("T" + i.ToString(), td, 64); }
+        Check(st.TextureCount == 6 && st.VramSavingsPercent > 95.0, "p3-mip-tail-init");
+        int dNear = MipmapStreamer3D.ComputeDesiredMip(2.0f, 1.5f, 1080.0f, 1.047f, 512, mips);
+        int dFar  = MipmapStreamer3D.ComputeDesiredMip(0.5f, 200.0f, 1080.0f, 1.047f, 512, mips);
+        Check(dNear == 0 && dFar >= 3, "p3-mip-desired");
+
+        for (long f = 1L; f <= 8L; f = f + 1L) {
+            st.RequestMip(0, 0, f); st.RequestMip(1, 0, f);
+            st.Tick(f, 4, 2L * 1024L * 1024L, null, null);
+        }
+        StreamedTextureEntry3D se0 = st.GetEntry(0);
+        Check(se0 != null && se0.ResidentTopMip == 0 && st.TotalResidentBytes <= st.VramBudgetBytes, "p3-mip-promote");
+        for (long f = 9L; f <= 20L; f = f + 1L) {
+            st.RequestMip(2, 0, f); st.RequestMip(3, 0, f);
+            st.Tick(f, 4, 2L * 1024L * 1024L, null, null);
+        }
+        StreamedTextureEntry3D se2 = st.GetEntry(2);
+        Check(se2 != null && se2.ResidentTopMip == 0 && st.TotalDemotions > 0L && st.TotalResidentBytes <= st.VramBudgetBytes, "p3-mip-lru-evict");
+
+        // 2) D3D12 独立硬件 DMA COPY 队列实测（有硬件时）
+        D3D12Device3D d3d = new D3D12Device3D();
+        if (d3d.Initialize()) {
+            D3D12AsyncCopyQueue3D dc = new D3D12AsyncCopyQueue3D(d3d);
+            if (dc.Initialize(3L * 256L * 1024L)) {
+                long dst = d3d.CreateBuffer(4096L, GpuBufferUsage3D.Storage);
+                long rb = d3d.CreateBuffer(4096L, GpuBufferUsage3D.Readback);
+                nint src = NativeMemory.Alloc(4096L);
+                for (int i = 0; i < 1024; i = i + 1) { NativeMemory.At<uint>(src, (long)i) = 0x5A000000u ^ (uint)i; }
+                ulong fv = dc.UploadBufferAsync(dst, 0L, src, 4096L);
+                Check(fv > 0UL && dc.GraphicsWaitOnCopy(fv), "p3-d3d12-dma-submit");
+                dc.WaitForCopy(fv);
+                d3d.CopyBuffer(dst, 0L, rb, 0L, 16L);
+                nint outP = NativeMemory.Alloc(16L);
+                d3d.ReadbackBuffer(rb, outP, 16L, 0L);
+                Check(NativeMemory.At<uint>(outP, 0L) == 0x5A000000u && NativeMemory.At<uint>(outP, 3L) == 0x5A000003u, "p3-d3d12-dma-exact");
+                NativeMemory.Free(outP); NativeMemory.Free(src);
+                d3d.DestroyBuffer(rb); d3d.DestroyBuffer(dst);
+            }
+            dc.Dispose();
+        }
+        d3d.Dispose();
+
+        // 3) Vulkan 独立硬件 DMA TRANSFER 队列实测（有硬件时）
+        VulkanDevice3D vk = new VulkanDevice3D();
+        if (vk.Initialize()) {
+            VulkanAsyncCopyQueue3D vc = new VulkanAsyncCopyQueue3D(vk);
+            if (vc.Initialize(3L * 256L * 1024L)) {
+                long dst = vk.CreateBuffer(4096L, GpuBufferUsage3D.Storage | GpuBufferUsage3D.DeviceLocal);
+                long rb = vk.CreateBuffer(4096L, GpuBufferUsage3D.Readback);
+                nint src = NativeMemory.Alloc(4096L);
+                for (int i = 0; i < 1024; i = i + 1) { NativeMemory.At<uint>(src, (long)i) = 0x7B000000u ^ (uint)i; }
+                ulong sem;
+                bool ok = vc.UploadBufferAsync(dst, 0L, src, 4096L, true, out sem);
+                Check(ok && vc.SubmitGraphicsWaitingOnCopy((nint cmd) => { }, sem), "p3-vk-dma-submit");
+                vc.WaitIdle();
+                vk.CopyBuffer(dst, 0L, rb, 0L, 16L);
+                nint outP = NativeMemory.Alloc(16L);
+                vk.ReadbackBuffer(rb, outP, 16L, 0L);
+                Check(NativeMemory.At<uint>(outP, 0L) == 0x7B000000u && NativeMemory.At<uint>(outP, 3L) == 0x7B000003u, "p3-vk-dma-exact");
+                NativeMemory.Free(outP); NativeMemory.Free(src);
+                vk.DestroyBuffer(rb); vk.DestroyBuffer(dst);
+            }
+            vc.Dispose();
+        }
+        vk.Dispose();
+    }
+
+    private static void AddDdgiQuad(nint tris, ref int idx,
+        float x0, float y0, float z0, float x1, float y1, float z1,
+        float x2, float y2, float z2, float x3, float y3, float z3,
+        float r, float g, float b) {
+        D3D12RayTracing3D.WriteTriangle(tris, idx, x0, y0, z0, x1, y1, z1, x2, y2, z2, r, g, b, 0.0f);
+        idx = idx + 1;
+        D3D12RayTracing3D.WriteTriangle(tris, idx, x0, y0, z0, x2, y2, z2, x3, y3, z3, r, g, b, 0.0f);
+        idx = idx + 1;
+    }
+
+    private static void TestP3Ddgi() {
+        // 1) Vulkan/D3D12 跨后端八面体编解码、切比雪夫防漏光与 GL_EXT_ray_query 着色器契约（全平台可执行）
+        float ox = 0.0f; float oy = 0.0f;
+        float dx = 0.0f; float dy = 0.0f; float dz = 0.0f;
+        VulkanDdgiContract3D.OctEncode(0.57735f, -0.57735f, -0.57735f, out ox, out oy);
+        VulkanDdgiContract3D.OctDecode(ox, oy, out dx, out dy, out dz);
+        float dotErr = Math.Abs(dx * 0.57735f + dy * (-0.57735f) + dz * (-0.57735f) - 1.0f);
+        Check(dotErr < 1e-4f, "p3-ddgi-oct-roundtrip");
+        Check(VulkanDdgiContract3D.ChebyshevVisibility(1.0f, 1.5f, 2.3f) >= 0.99f
+              && VulkanDdgiContract3D.ChebyshevVisibility(3.5f, 1.5f, 2.3f) <= 0.20f, "p3-ddgi-chebyshev");
+        string vkTrace = VulkanDdgiContract3D.BuildTraceRaysGlsl();
+        string vkIrr = VulkanDdgiContract3D.BuildBlendIrradianceGlsl();
+        string vkSamp = VulkanDdgiContract3D.BuildSampleDdgiGlsl();
+        Check(vkTrace.Contains("GL_EXT_ray_query") && vkIrr.Contains("WrapOctBorder") && vkSamp.Contains("DdgiChebyshevVisibility"), "p3-ddgi-vk-glsl");
+
+        // 2) D3D12 硬件 4-Pass DDGI Cornell Box 多反弹色溢实测（有硬件时）
+        D3D12Device3D d3d = new D3D12Device3D();
+        if (d3d.Initialize()) {
+            D3D12Ddgi3D ddgi = new D3D12Ddgi3D(d3d);
+            if (ddgi.Initialize(6, 5, 6, 64, 160, 90)) {
+                nint tris = NativeMemory.Alloc(12L * 64L);
+                NativeMemory.Fill(tris, 0, 12L * 64L);
+                int tc = 0;
+                AddDdgiQuad(tris, ref tc, -2.0f, 0.0f, -2.0f,  -2.0f, 0.0f, 2.0f,  2.0f, 0.0f, 2.0f,  2.0f, 0.0f, -2.0f,  0.86f, 0.86f, 0.86f);
+                AddDdgiQuad(tris, ref tc, -2.0f, 0.0f, -2.0f,  -2.0f, 3.0f, -2.0f, -2.0f, 3.0f, 2.0f, -2.0f, 0.0f,  2.0f,  0.96f, 0.05f, 0.04f);
+                AddDdgiQuad(tris, ref tc,  2.0f, 0.0f, -2.0f,   2.0f, 0.0f,  2.0f,  2.0f, 3.0f, 2.0f,  2.0f, 3.0f, -2.0f,  0.05f, 0.94f, 0.08f);
+                AddDdgiQuad(tris, ref tc, -2.0f, 0.0f, -2.0f,   2.0f, 0.0f, -2.0f,  2.0f, 3.0f,-2.0f, -2.0f, 3.0f, -2.0f,  0.86f, 0.86f, 0.86f);
+                AddDdgiQuad(tris, ref tc, -0.95f,2.98f,-0.95f,  0.95f,2.98f,-0.95f, 0.95f,2.98f,0.95f,-0.95f,2.98f, 0.95f,  2.8f,  2.8f,  2.8f);
+                Check(ddgi.BuildScene(tris, tc), "p3-ddgi-scene");
+                NativeMemory.Free(tris);
+
+                D3D12DdgiConfig3D cfg = new D3D12DdgiConfig3D();
+                cfg.OriginX = -1.75f; cfg.OriginY = 0.25f; cfg.OriginZ = -1.75f;
+                cfg.SpacingX = 0.70f; cfg.SpacingY = 0.62f; cfg.SpacingZ = 0.70f;
+                cfg.Hysteresis = 0.75f; cfg.NormalBias = 0.14f; cfg.IndirectIntensity = 1.2f;
+                cfg.LightDirX = 0.0f; cfg.LightDirY = 0.78f; cfg.LightDirZ = 0.62f;
+                cfg.LightR = 1.6f; cfg.LightG = 1.6f; cfg.LightB = 1.6f;
+                cfg.SkyR = 0.02f; cfg.SkyG = 0.02f; cfg.SkyB = 0.02f;
+                cfg.CamPosX = 0.0f; cfg.CamPosY = 1.45f; cfg.CamPosZ = 4.2f;
+                cfg.CamTargetX = 0.0f; cfg.CamTargetY = 1.35f; cfg.CamTargetZ = 0.0f;
+                cfg.FovYRad = 0.78f; cfg.Exposure = 0.65f; cfg.IndirectOnly = true;
+
+                for (int f = 0; f < 14; f = f + 1) {
+                    bool last = (f == 13);
+                    Check(ddgi.UpdateAndRender(cfg, last, last), "p3-ddgi-step");
+                }
+                byte[] rgba = new byte[160 * 90 * 4];
+                Check(ddgi.ReadbackPreviewRgba8(rgba), "p3-ddgi-readback");
+                int lR = 0; int lG = 0; int rR = 0; int rG = 0; int nL = 0; int nR = 0;
+                for (int y = 26; y < 46; y = y + 1) {
+                    for (int x = 48; x < 59; x = x + 1) { int o = (y * 160 + x) * 4; lR = lR + (int)rgba[o]; lG = lG + (int)rgba[o + 1]; nL = nL + 1; }
+                    for (int x = 101; x < 112; x = x + 1) { int o = (y * 160 + x) * 4; rR = rR + (int)rgba[o]; rG = rG + (int)rgba[o + 1]; nR = nR + 1; }
+                }
+                Check(nL > 0 && nR > 0 && (lR / nL) > (lG / nL) + 8 && (rG / nR) > (rR / nR) + 8, "p3-ddgi-cornell-bleed");
+            }
+            ddgi.Dispose();
+        }
+        d3d.Dispose();
+    }
+
+    private static void TestP3MeshletVectorAndHdr() {
+        // 1) 跨平台 Meshlet 切分 + 法线锥 + HLSL/Vulkan Mesh Shader 契约 + HDR10 ST.2084 PQ 编码（全平台可执行）
+        float[] spPos; uint[] spIdx;
+        MeshletBuilder3D.BuildUvSphereMesh(2.0f, 24, 48, out spPos, out spIdx);
+        MeshletData3D mdata = MeshletBuilder3D.Build(spPos, spIdx, 64, 124);
+        Check(mdata.MeshletCount >= 16 && mdata.UniqueVertexIndices.Length > 0 && mdata.LocalPrimitiveIndices.Length == spIdx.Length, "p3-meshlet-build");
+        Check(MeshletBuilder3D.BuildHlslMeshShaderContract().Contains("DispatchMesh")
+              && MeshletBuilder3D.BuildVulkanMeshShaderGlsl().Contains("GL_EXT_mesh_shader")
+              && MetalHiZMdiAndSvgf3D.BuildMeshletShaderMsl().Contains("[[object]]")
+              && MetalHiZMdiAndSvgf3D.BuildVector2DAndHdr10Msl().Contains("LinearToSt2084Pq"), "p3-meshlet-contracts");
+
+        float pq100 = D3D12Swapchain3D.EncodeSt2084Pq(0.01f);
+        float pq1000 = D3D12Swapchain3D.EncodeSt2084Pq(0.10f);
+        Check(Math.Abs(pq100 - 0.5081f) < 0.005f && Math.Abs(pq1000 - 0.7518f) < 0.005f
+              && D3D12Swapchain3D.BuildHdr10PqOutputHlsl().Contains("LinearToSt2084Pq"), "p3-hdr10-pq-math");
+
+        // 2) D3D12 硬件实测：Meshlet GPU 视锥+法线锥裁剪 + 2D GPU Compute 16× SSAA 矢量光栅化 + VRR 探测
+        D3D12Device3D d3d = new D3D12Device3D();
+        if (d3d.Initialize()) {
+            // 2a) GPU Meshlet 视锥 + 背面法线锥裁剪（前方 1 球 + 后方 1 球）
+            MeshletData3D twoSpheres = new MeshletData3D();
+            twoSpheres.Meshlets = new List<MeshletDesc3D>();
+            for (int s = 0; s < 2; s = s + 1) {
+                float oz = s == 0 ? -7.0f : 12.0f;
+                for (int i = 0; i < mdata.Meshlets.Count; i = i + 1) {
+                    MeshletDesc3D src = mdata.Meshlets[i];
+                    MeshletDesc3D dst = new MeshletDesc3D();
+                    dst.VertexOffset = src.VertexOffset; dst.TriangleOffset = src.TriangleOffset;
+                    dst.VertexCount = src.VertexCount; dst.TriangleCount = src.TriangleCount;
+                    dst.BoundCenterX = src.BoundCenterX; dst.BoundCenterY = src.BoundCenterY; dst.BoundCenterZ = src.BoundCenterZ + oz;
+                    dst.BoundRadius = src.BoundRadius;
+                    dst.ConeApexX = dst.BoundCenterX; dst.ConeApexY = dst.BoundCenterY; dst.ConeApexZ = dst.BoundCenterZ;
+                    dst.ConeCutoff = src.ConeCutoff;
+                    dst.ConeAxisX = src.ConeAxisX; dst.ConeAxisY = src.ConeAxisY; dst.ConeAxisZ = src.ConeAxisZ;
+                    twoSpheres.Meshlets.Add(dst);
+                }
+            }
+            D3D12MeshletCuller3D mc = new D3D12MeshletCuller3D(d3d);
+            int d3dVisM = -1; int d3dFruM = -1; int d3dConeM = -1;
+            if (mc.Initialize(twoSpheres.MeshletCount) && mc.UploadMeshlets(twoSpheres)) {
+                float[] vp = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+                    0.0f, 0.0f, 5.0f,  0.0f, 0.0f, -7.0f,  1.0f, 16.0f / 9.0f, 0.5f, 100.0f, true);
+                Check(mc.HasIndirectCommandSignature && mc.DispatchCull(vp, 0.0f, 0.0f, 5.0f, true, true), "p3-meshlet-cull-dispatch");
+                Check(mc.LastFrustumCulled == mdata.MeshletCount && mc.LastConeCulled > 0
+                      && mc.LastVisibleMeshlets > 0 && mc.LastVisibleMeshlets < mdata.MeshletCount, "p3-meshlet-frustum-cone");
+                d3dVisM = mc.LastVisibleMeshlets; d3dFruM = mc.LastFrustumCulled; d3dConeM = mc.LastConeCulled;
+            }
+            mc.Dispose();
+
+            // 2a-vk) Vulkan 纯 SPIR-V 1.0 Meshlet Culler 与 D3D12 逐项齐平校验（有 Vulkan 硬件时）
+            VulkanDevice3D vkM = new VulkanDevice3D();
+            if (vkM.Initialize()) {
+                VulkanMeshletCuller3D vmc = new VulkanMeshletCuller3D(vkM);
+                if (vmc.Initialize(twoSpheres.MeshletCount) && vmc.UploadMeshlets(twoSpheres)) {
+                    float[] vpV = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+                        0.0f, 0.0f, 5.0f,  0.0f, 0.0f, -7.0f,  1.0f, 16.0f / 9.0f, 0.5f, 100.0f, true);
+                    Check(vmc.DispatchCull(vpV, 0.0f, 0.0f, 5.0f, true, true), "p3-vk-meshlet-dispatch");
+                    if (d3dVisM >= 0) {
+                        Check(vmc.LastVisibleMeshlets == d3dVisM && vmc.LastFrustumCulled == d3dFruM
+                              && vmc.LastConeCulled == d3dConeM, "p3-vk-d3d12-meshlet-parity");
+                    }
+                }
+                vmc.Dispose();
+            }
+            vkM.Dispose();
+
+            // 2b) 2D GPU Compute 矢量路径光栅化（Even-Odd 镂空圆环 + 二次贝塞尔圆角矩形 + 16× SSAA 抗锯齿边）
+            D3D12VectorPath2D vec = new D3D12VectorPath2D(d3d);
+            if (vec.Initialize(256, 256, 32, 4096)) {
+                VectorPathScene2D vsc = new VectorPathScene2D();
+                vsc.BeginPath(0.95f, 0.15f, 0.12f, 1.0f, VectorPathScene2D.FillRuleEvenOdd);
+                vsc.AddCircleSubpath(80.0f, 80.0f, 52.0f, 36);
+                vsc.AddCircleSubpath(80.0f, 80.0f, 22.0f, 24);
+                vsc.EndPath();
+                vsc.AddRoundedRect(140.0f, 40.0f, 90.0f, 80.0f, 18.0f, 0.10f, 0.85f, 0.25f, 1.0f);
+                byte[] vpx = new byte[256 * 256 * 4];
+                Check(vec.Rasterize(vsc, 0.04f, 0.05f, 0.07f, 1.0f, true) && vec.ReadbackRgba8(vpx), "p3-vec2d-raster");
+                int hO = (80 * 256 + 80) * 4;
+                int rO = (80 * 256 + 116) * 4;
+                int gO = (80 * 256 + 185) * 4;
+                int aaCnt = 0;
+                for (int y = 26; y <= 134; y = y + 1) {
+                    for (int x = 26; x <= 134; x = x + 1) {
+                        int rv = (int)vpx[(y * 256 + x) * 4];
+                        if (rv > 30 && rv < 220) { aaCnt = aaCnt + 1; }
+                    }
+                }
+                Check(vpx[hO] < 25 && vpx[rO] > 220 && vpx[gO + 1] > 200 && aaCnt >= 200, "p3-vec2d-evenodd-aa");
+            }
+            vec.Dispose();
+        }
+        d3d.Dispose();
+
+        // 3) UniversalMasterRenderer3D 全栈 P3 统一入口集成验证（硬件 DXR 1.1 DDGI + Meshlet + Vector2D + AsyncCopy + RenderGraph）
+        UniversalMasterRenderer3D mrP3 = new UniversalMasterRenderer3D();
+        if (mrP3.InitializeBackend(GpuBackendKind3D.Direct3D12, 160, 90, 0, 16, UniversalMasterRenderer3D.DeviceIndexAuto)) {
+            if (mrP3.EnableDdgi(4, 4, 4, 32, true)) {
+                nint mTris = NativeMemory.Alloc(10L * 64L); NativeMemory.Fill(mTris, 0, 10L * 64L);
+                int tc = 0;
+                AddDdgiQuad(mTris, ref tc, -2.0f, 0.0f, -2.0f, -2.0f, 0.0f, 2.0f, 2.0f, 0.0f, 2.0f, 2.0f, 0.0f, -2.0f, 0.86f, 0.86f, 0.86f);
+                AddDdgiQuad(mTris, ref tc, -2.0f, 0.0f, -2.0f, -2.0f, 3.0f,-2.0f,-2.0f, 3.0f, 2.0f,-2.0f, 0.0f,  2.0f, 0.96f, 0.05f, 0.04f);
+                AddDdgiQuad(mTris, ref tc,  2.0f, 0.0f, -2.0f,  2.0f, 0.0f, 2.0f, 2.0f, 3.0f, 2.0f, 2.0f, 3.0f, -2.0f, 0.05f, 0.94f, 0.08f);
+                AddDdgiQuad(mTris, ref tc, -2.0f, 0.0f, -2.0f,  2.0f, 0.0f,-2.0f, 2.0f, 3.0f,-2.0f,-2.0f, 3.0f, -2.0f, 0.86f, 0.86f, 0.86f);
+                AddDdgiQuad(mTris, ref tc, -0.95f,2.98f,-0.95f, 0.95f,2.98f,-0.95f,0.95f,2.98f,0.95f,-0.95f,2.98f,0.95f, 2.8f, 2.8f, 2.8f);
+                Check(mrP3.BuildDdgiScene(mTris, tc), "p3-mr-ddgi-scene");
+                NativeMemory.Free(mTris);
+                D3D12DdgiConfig3D dcfg = new D3D12DdgiConfig3D();
+                Check(mrP3.RenderDdgiFrame(dcfg, true) && mrP3.ReadbackNativeBitmapPtr() != (nint)0, "p3-mr-ddgi-bmp");
+            }
+            if (mrP3.EnableMeshletCuller(mdata.MeshletCount)) {
+                float[] vp2 = UniversalLighting3D.BuildPerspectiveLookAtColMajor(0,0,6, 0,0,0, 1.0f, 16.0f/9.0f, 0.5f, 100.0f, true);
+                Check(mrP3.UploadMeshlets(mdata) && mrP3.CullMeshlets(vp2, 0,0,6, true, true)
+                      && mrP3.LastVisibleMeshlets > 0 && mrP3.LastVisibleMeshlets < mdata.MeshletCount, "p3-mr-meshlet");
+            }
+            if (mrP3.EnableVectorPath2D(16, 1024)) {
+                VectorPathScene2D vs2 = new VectorPathScene2D();
+                vs2.AddStar(80.0f, 45.0f, 30.0f, 12.0f, 5, 0.1f, 0.92f, 0.25f, 1.0f, VectorPathScene2D.FillRuleNonZero);
+                Check(mrP3.RenderVectorPath2D(vs2, 0.02f, 0.02f, 0.04f, 1.0f, true), "p3-mr-vec2d");
+                nint vbmp = mrP3.ReadbackNativeBitmapPtr();
+                Check(vbmp != (nint)0, "p3-mr-vec2d-bmp");
+                if (vbmp != (nint)0) {
+                    nint px = NativeMemory.Read<nint>(vbmp);
+                    uint argb = NativeMemory.At<uint>(px, 45L * 160L + 80L);
+                    Check(((argb >> 8) & 0xFFu) > 200u, "p3-mr-vec2d-star-px");
+                }
+            }
+            Check(mrP3.EnableAsyncCopyQueue(3L * 256L * 1024L) && mrP3.AsyncCopyQueueReady, "p3-mr-async-copy");
+            RenderGraph3D mrg = new RenderGraph3D();
+            int ma = mrg.AddTexture("A", 160, 90, RgTextureFormat3D.Rgba8Unorm, true);
+            int mb = mrg.AddTexture("B", 160, 90, RgTextureFormat3D.Rgba8Unorm, false);
+            mrg.AddPass("G", RgQueueKind3D.Graphics).Write(ma, RgResourceState3D.RenderTarget);
+            mrg.AddPass("C", RgQueueKind3D.AsyncCompute).Read(ma, RgResourceState3D.ShaderRead).Write(mb, RgResourceState3D.UnorderedAccess);
+            mrg.MarkOutput(mb);
+            long alB; long unB;
+            Check(mrP3.ExecuteRenderGraph(mrg, out alB, out unB) && alB > 0L, "p3-mr-rg");
+        }
+        mrP3.Dispose();
+
+        // 4) UniversalMasterRenderer3D Vulkan 后端统一 P3 入口（Meshlet + AsyncCopy + RenderGraph）
+        UniversalMasterRenderer3D mrVkP3 = new UniversalMasterRenderer3D();
+        if (mrVkP3.InitializeBackend(GpuBackendKind3D.Vulkan, 160, 90, 0, 16, UniversalMasterRenderer3D.DeviceIndexAuto)) {
+            if (mrVkP3.EnableMeshletCuller(mdata.MeshletCount)) {
+                float[] vpVk = UniversalLighting3D.BuildPerspectiveLookAtColMajor(0,0,6, 0,0,0, 1.0f, 16.0f/9.0f, 0.5f, 100.0f, true);
+                Check(mrVkP3.UploadMeshlets(mdata) && mrVkP3.CullMeshlets(vpVk, 0,0,6, true, true)
+                      && mrVkP3.LastVisibleMeshlets > 0 && mrVkP3.LastVisibleMeshlets < mdata.MeshletCount, "p3-mr-vk-meshlet");
+            }
+            Check(mrVkP3.EnableAsyncCopyQueue(3L * 256L * 1024L) && mrVkP3.AsyncCopyQueueReady, "p3-mr-vk-async-copy");
+        }
+        mrVkP3.Dispose();
+    }
+
+    public static int Main() {
+        TestMatrixProduct();
+        // 1) Metal MSL 2.x 全 AAA 管线契约（全平台可执行）
+        string m1 = MetalRasterPipeline3D.BuildPbrMslSource();
+        string m2 = MetalInstancedShadowPipeline3D.BuildInstancedShadowMsl();
+        string m3 = MetalSkinnedPipeline3D.BuildSkinnedPbrMsl();
+        string m4 = MetalGpuCuller3D.BuildCullMsl();
+        string m5 = MetalPostProcess3D.BuildPostMsl();
+        string m6 = MetalDeferredPipeline3D.BuildDeferredMsl();
+        string m7 = MetalCsmPipeline3D.BuildCsmMsl();
+        string m8 = MetalSsao3D.BuildSsaoMsl();
+        string m9 = MetalSsrTaa3D.BuildSsrTaaMsl();
+        Check(m1 != null && m1.Contains("uAlbedoTex.sample") && m1.Contains("[[instance_id]]"), "metal-pbr-msl");
+        Check(m2 != null && m2.Contains("sample_compare") && m2.Contains("instance_id"), "metal-shadow-msl");
+        Check(m3 != null && m3.Contains("uNormalTex.sample") && m3.Contains("uBones"), "metal-skinned-msl");
+        Check(m4 != null && m4.Contains("atomic_fetch_add_explicit"), "metal-cull-msl");
+        Check(m5 != null && m5.Contains("CSCompositeFxaa"), "metal-post-msl");
+        Check(m6 != null && m6.Contains("CSTiledDeferredLight") && m6.Contains("threadgroup_barrier"), "metal-deferred-msl");
+        Check(m7 != null && m7.Contains("CsmShadowVS") && m7.Contains("uCascadeVp"), "metal-csm-msl");
+        Check(m8 != null && m8.Contains("CSSsaoHalf") && m8.Contains("CSBilateral"), "metal-ssao-msl");
+        Check(m9 != null && m9.Contains("CSSsr") && m9.Contains("CSTaa"), "metal-ssr-taa-msl");
+
+        // 1b) WebGPU WGSL 全着色器契约（全平台可执行）
+        string w1 = WebGpuDevice3D.BuildPbrWgsl();
+        string w2 = WebGpuDevice3D.BuildDeferredTiledLightsWgsl();
+        string w3 = WebGpuDevice3D.BuildParticleComputeWgsl();
+        Check(w1 != null && w1.Contains("textureSample"), "webgpu-pbr-wgsl");
+        Check(w2 != null && w2.Contains("workgroupBarrier"), "webgpu-deferred-wgsl");
+        Check(w3 != null && w3.Contains("@workgroup_size(64, 1, 1)"), "webgpu-particles-wgsl");
+
+        nint qv; nint qi;
+        AllocWhiteQuad(out qv, out qi);
+        nint redTex = MakeSolidTex4((byte)245, (byte)30, (byte)30);
+        nint grnTex = MakeSolidTex4((byte)30, (byte)240, (byte)55);
+
+        // 2) UniversalRenderer3D 全自动选择 + 强制 CPU SoftRaster3D 必然通过
+        UniversalRenderer3D rAuto = new UniversalRenderer3D();
+        Check(rAuto.InitializeAuto(320, 180), "universal-auto-init");
+        if (rAuto.IsReady) { TestUniversalBatch(rAuto, "auto", qv, qi, redTex, grnTex); }
+        rAuto.Dispose();
+
+        UniversalRenderer3D rSw = new UniversalRenderer3D();
+        Check(rSw.InitializeBackend(GpuBackendKind3D.Software, 321, 181, UniversalRenderer3D.DeviceIndexAuto), "universal-soft-init");
+        if (rSw.IsReady) { TestUniversalBatch(rSw, "soft", qv, qi, redTex, grnTex); }
+        rSw.Dispose();
+
+        // 3) 宿主支持 D3D12 / OpenGL 3.3 时同步验证 D3D12 WARP 与原生 OpenGL 3.3 Core
+        UniversalRenderer3D rD3d = new UniversalRenderer3D();
+        if (rD3d.InitializeBackend(GpuBackendKind3D.Direct3D12, 320, 180, UniversalRenderer3D.DeviceIndexSoftwareWarp)) {
+            TestUniversalBatch(rD3d, "d3d12-warp", qv, qi, redTex, grnTex);
+        }
+        rD3d.Dispose();
+
+        UniversalRenderer3D rGl = new UniversalRenderer3D();
+        if (rGl.InitializeBackend(GpuBackendKind3D.DesktopGl33, 321, 181, UniversalRenderer3D.DeviceIndexAuto)) {
+            TestUniversalBatch(rGl, "opengl33", qv, qi, redTex, grnTex);
+        }
+        rGl.Dispose();
+
+        NativeMemory.Free(grnTex); NativeMemory.Free(redTex);
+        NativeMemory.Free(qi); NativeMemory.Free(qv);
+
+        // 4) UniversalInstancedShadowRenderer3D 全自动大场景硬件/软阴影验证
+        nint cv; nint ci;
+        AllocUnitCube(out cv, out ci);
+        UniversalInstancedShadowRenderer3D sr = new UniversalInstancedShadowRenderer3D();
+        Check(sr.InitializeAuto(320, 180, 0, 64), "shadow-auto-init");
+        if (sr.IsReady) {
+            Check(sr.UploadMesh(cv, 24, ci, 36), "shadow-mesh");
+            nint inst2 = NativeMemory.Alloc(2 * 80);
+            UniversalInstancedShadowRenderer3D.WriteInstanceTransformColor(inst2, 0, 0.0f, -0.25f, 0.0f, 20.0f, 0.5f, 20.0f, 0.86f, 0.86f, 0.86f, 1.0f);
+            UniversalInstancedShadowRenderer3D.WriteInstanceTransformColor(inst2, 1, 1.6f,  1.8f,  0.0f,  1.8f, 3.6f,  2.4f, 0.90f, 0.35f, 0.25f, 1.0f);
+            Check(sr.UploadInstances(inst2, 2), "shadow-inst");
+            NativeMemory.Free(inst2);
+            UniversalShadowScene3D sc = new UniversalShadowScene3D();
+            sc.ViewProjColMajor = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+                0.0f, 12.0f, 0.01f, 0.0f, 0.0f, 0.0f, 50.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.2f, 80.0f, true);
+            sc.LightViewProjColMajor = UniversalShadowScene3D.BuildDirectionalLightOrthoColMajor(
+                0.60f, 0.80f, 0.0f, 0.0f, 0.0f, 0.0f, 12.0f, 20.0f, 1.0f, 45.0f, true);
+            nint px = NativeMemory.Alloc(320 * 180 * 4);
+            Check(sr.Render(sc, 0.05f, 0.08f, 0.14f, true) && sr.ReadbackRgba8(px), "shadow-render");
+            int ltR; int ltG; int ltB; ReadRgb(px, 320, 65, 90, out ltR, out ltG, out ltB);
+            int shR; int shG; int shB; ReadRgb(px, 320, 150, 90, out shR, out shG, out shB);
+            NativeMemory.Free(px);
+            Check(ltR >= 140, "shadow-lit-floor");
+            if (sr.HardwareShadowsEnabled) {
+                Check(ltR - shR >= 45, "shadow-pcf-drop");
+            }
+        }
+        sr.Dispose();
+
+        // 4b) UniversalMasterRenderer3D 全栈（Instanced Shadow + 4-Pass Compute PostProcess + GuiRuntime NativeBitmap 桥接）
+        UniversalMasterRenderer3D mr = new UniversalMasterRenderer3D();
+        Check(mr.InitializeAuto(320, 180, 0, 64), "master-auto-init");
+        if (mr.IsReady) {
+            Check(mr.UploadMesh(cv, 24, ci, 36), "master-mesh");
+            nint mInst = NativeMemory.Alloc(2 * 80);
+            UniversalInstancedShadowRenderer3D.WriteInstanceTransformColor(mInst, 0, 0.0f, -0.25f, 0.0f, 20.0f, 0.5f, 20.0f, 0.86f, 0.86f, 0.86f, 1.0f);
+            UniversalInstancedShadowRenderer3D.WriteInstanceTransformColor(mInst, 1, 1.6f,  1.8f,  0.0f,  1.8f, 3.6f,  2.4f, 0.90f, 0.35f, 0.25f, 1.0f);
+            Check(mr.UploadInstances(mInst, 2), "master-inst");
+            NativeMemory.Free(mInst);
+            UniversalShadowScene3D msc = new UniversalShadowScene3D();
+            msc.ViewProjColMajor = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+                0.0f, 12.0f, 0.01f, 0.0f, 0.0f, 0.0f, 50.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.2f, 80.0f, true);
+            msc.LightViewProjColMajor = UniversalShadowScene3D.BuildDirectionalLightOrthoColMajor(
+                0.60f, 0.80f, 0.0f, 0.0f, 0.0f, 0.0f, 12.0f, 20.0f, 1.0f, 45.0f, true);
+            UniversalPostConfig3D pcfg = new UniversalPostConfig3D();
+            Check(mr.RenderFrame(msc, pcfg, 0.05f, 0.08f, 0.14f, true), "master-render");
+            nint bmpHdr = mr.ReadbackNativeBitmapPtr();
+            Check(bmpHdr != (nint)0, "master-bmp-hdr");
+            if (bmpHdr != (nint)0) {
+                int ps = sizeof(nint);
+                nint bmpPx = NativeMemory.Read<nint>(bmpHdr);
+                int bw = NativeMemory.Read<int>(bmpHdr + (nint)ps);
+                int bh = NativeMemory.Read<int>(bmpHdr + (nint)(ps + 4));
+                Check(bmpPx != (nint)0 && bw == 320 && bh == 180, "master-bmp-dims");
+                uint litArgb = NativeMemory.At<uint>(bmpPx, 90L * 320L + 65L);
+                int bLitR = (int)((litArgb >> 16) & 0xFFu);
+                Check(bLitR >= 120, "master-bmp-argb");
+            }
+            // 4c) UniversalMasterRenderer3D 延迟 1,024 点光源 + 4-Pass Compute 后处理全链验证
+            if (mr.DeferredReady) {
+                nint mFloor = NativeMemory.Alloc(80);
+                UniversalInstancedShadowRenderer3D.WriteInstanceTransformColor(mFloor, 0, 0.0f,-0.25f,0.0f, 24.0f,0.5f,24.0f, 0.85f,0.85f,0.85f,1.0f);
+                Check(mr.UploadInstances(mFloor, 1), "master-def-inst");
+                NativeMemory.Free(mFloor);
+                nint mLights = NativeMemory.Alloc(1024 * 32);
+                for (int i = 0; i < 1024; i = i + 1) { UniversalMasterRenderer3D.WritePointLight(mLights, i, 0,1,-80, 1, 1,1,1, 1); }
+                UniversalMasterRenderer3D.WritePointLight(mLights, 0,    -4.0f, 1.2f, 0.0f, 2.6f, 1,0,0, 6.0f);
+                UniversalMasterRenderer3D.WritePointLight(mLights, 511,   0.0f, 1.2f, 0.0f, 2.6f, 0,1,0, 6.0f);
+                UniversalMasterRenderer3D.WritePointLight(mLights, 1023,  4.0f, 1.2f, 0.0f, 2.6f, 0,0,1, 6.0f);
+                Check(mr.UploadPointLights(mLights, 1024), "master-def-lights");
+                NativeMemory.Free(mLights);
+
+                UniversalDeferredScene3D mdsc = new UniversalDeferredScene3D();
+                mdsc.ConfigureCamera(0.0f, 14.0f, 0.01f, 0.0f, 0.0f, 0.0f,
+                                     50.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.2f, 80.0f);
+                mdsc.SunIntensity = 0.0f; mdsc.Ambient = 0.0f; mdsc.IblStrength = 0.0f;
+                mdsc.Roughness = 0.55f; mdsc.Metallic = 0.0f; mdsc.PointLightCount = 1024;
+                UniversalPostConfig3D dpCfg = new UniversalPostConfig3D();
+                dpCfg.BloomThreshold = 0.65f; dpCfg.BloomIntensity = 0.55f; dpCfg.VignetteStrength = 0.0f;
+                Check(mr.RenderDeferredFrame(mdsc, dpCfg, true), "master-def-render");
+                nint dpx = NativeMemory.Alloc(320 * 180 * 4);
+                Check(mr.ReadbackRgba8(dpx), "master-def-rb");
+                int d0R; int d0G; int d0B; ReadRgb(dpx, 320, 105, 90, out d0R, out d0G, out d0B);
+                int d1R; int d1G; int d1B; ReadRgb(dpx, 320, 160, 90, out d1R, out d1G, out d1B);
+                int d2R; int d2G; int d2B; ReadRgb(dpx, 320, 215, 90, out d2R, out d2G, out d2B);
+                int duR; int duG; int duB; ReadRgb(dpx, 320, 160, 155, out duR, out duG, out duB);
+                NativeMemory.Free(dpx);
+                Check(d0R >= 120 && d1G >= 120 && d2B >= 120 && duR <= 8 && duG <= 8 && duB <= 8, "master-def-1024-post");
+                Check(mr.ReadbackNativeBitmapPtr() != (nint)0, "master-def-bmp");
+            }
+        }
+        mr.Dispose();
+        NativeMemory.Free(ci); NativeMemory.Free(cv);
+
+        // 5) UniversalSkinnedRenderer3D 跨后端骨骼蒙皮 + TBN 法线贴图（自动最优 + 零 GPU CPU LBS + D3D12 WARP）
+        UniversalSkinnedRenderer3D skAuto = new UniversalSkinnedRenderer3D();
+        Check(skAuto.InitializeAuto(320, 180), "skin-auto-init");
+        if (skAuto.IsReady) { TestUniversalSkinned(skAuto, "skin-auto"); }
+        skAuto.Dispose();
+
+        UniversalSkinnedRenderer3D skCpu = new UniversalSkinnedRenderer3D();
+        Check(skCpu.InitializeBackend(GpuBackendKind3D.Software, 320, 180, UniversalSkinnedRenderer3D.DeviceIndexAuto), "skin-cpu-init");
+        if (skCpu.IsReady) { TestUniversalSkinned(skCpu, "skin-cpu"); }
+        skCpu.Dispose();
+
+        UniversalSkinnedRenderer3D skWarp = new UniversalSkinnedRenderer3D();
+        if (skWarp.InitializeBackend(GpuBackendKind3D.Direct3D12, 320, 180, UniversalSkinnedRenderer3D.DeviceIndexSoftwareWarp)) {
+            TestUniversalSkinned(skWarp, "skin-d3d12-warp");
+        }
+        skWarp.Dispose();
+
+        TestD3D12SkinnedIfAvailable();
+        TestGltfGlbEndToEnd();
+        TestGltfAnimatorAndEmbeddedTexture();
+        TestTripleRingVolumetricAndRayTracing();
+        TestP1MemoryAndCompressedTextures();
+        TestP2HiZMdiAndAsyncCompute();
+        TestP2SvgfAndMetal3();
+        TestLastMile2VulkanParity();
+        TestP3RenderGraph();
+        TestP3AsyncCopyAndMipStreaming();
+        TestP3Ddgi();
+        TestP3MeshletVectorAndHdr();
+
+        if (fails == 0) {
+            Console.WriteLine("PASS render3d_universal_rhi");
+            return 0;
+        }
+        return 1;
+    }
+}

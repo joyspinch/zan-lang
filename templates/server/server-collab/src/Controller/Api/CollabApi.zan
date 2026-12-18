@@ -1,0 +1,904 @@
+using System;
+using System.Collections;
+using Zan.Data.Orm;
+using System.IO;
+using Zan.Json;
+using Zan.Web;
+using Zan.Mvc.Model.Collab;
+using Zan.Mvc.Model.Oa;
+using Zan.Mvc.Model;
+using Zan.Mvc.Modules.Collab;
+using Zan.Mvc.Dao.Collab;
+using Zan.Mvc.Dao.Oa;
+
+namespace Zan.Mvc.Api;
+
+/* 桌面客户端（gui-wechat）协作域接口：群会话与成员
+   管理的 JSON 面板（ApiAuth = Grant 的 token 形态），契约见 README
+   「协作域契约」。口径：
+     - 全部端点 {code,msg,data}；会话查无与跨租户同答 404（不泄露存在性）；
+     - 非成员读 403；群管理位 owner|admin；owner 不可被踢/退出；
+     - 可重试写全部带 clientRequestId（collab_idem 幂等）：重放返回原应答并
+       标 replayed=1；占位未完成 409；
+     - 写路径在请求事务内（Begin/Commit）：占位行+事实行+应答回填同生共死，
+       Fail 中断即整体回滚，不留半开幂等键。 */
+[Route("api/collab/[action]")]
+[Custom(Authorization = CustomAuthorization.ApiAuth)]
+[Description("协作域")]
+partial class CollabApi : ApiController {
+    CollabMemberDao CollabMember { get { return new CollabMemberDao(this.Held()); } }
+    CollabMessageDao CollabMessage { get { return new CollabMessageDao(this.Held()); } }
+    CollabConversationDao CollabConversation { get { return new CollabConversationDao(this.Held()); } }
+    CollabAttachmentLinkDao CollabAttachmentLink { get { return new CollabAttachmentLinkDao(this.Held()); } }
+    CollabTaskDao CollabTask { get { return new CollabTaskDao(this.Held()); } }
+    CollabTaskEventDao CollabTaskEvent { get { return new CollabTaskEventDao(this.Held()); } }
+    CollabEventDao CollabEvent { get { return new CollabEventDao(this.Held()); } }
+    CollabIdemDao CollabIdem { get { return new CollabIdemDao(this.Held()); } }
+    SysUserDao SysUser { get { return new SysUserDao(this.Held()); } }
+    OaAttachmentDao OaAttachment { get { return new OaAttachmentDao(this.Held()); } }
+
+    /* 流存活时长（秒）：整夜挂着不应永远占协程；客户端断开后重连，
+       重连重过鉴权并按 cursor 补拉（Notifies.Stream 同款收口）。 */
+    static int StreamSeconds = 1800;
+
+    /* 我的会话列表：active 成员行 → 会话事实，附成员数与我的角色。
+       memberCount 按会话计数（本人会话数有界）；全租户维度扫描的规模化
+       （键控拼装/缓存）随后续治理。 */
+    [HttpGet]
+    [Description("我的会话")]
+    [Custom(Perm = PermBit.View)]
+    public async void Conversations() {
+        SysUser me = await this.Me();
+        List<CollabMember> mine = await this.CollabMember
+            .Where(a => a.userId == me.id
+                && a.status == "active").ToListAsync();
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WritePropertyName("conversations");
+        w.WriteStartArray();
+        for (int i = 0; i < mine.Count; i = i + 1) {
+            CollabMember m = mine[i];
+            CollabConversation c = await Policy.Conversation(this.Held(),
+                Tenant.Cur(), m.conversationId);
+            if (c == null || c.archivedAt > 0) { continue; }
+            int members = await this.CollabMember
+                .Where(a => a.conversationId == c.id && a.status == "active").CountAsync();
+            CollabMessage last = await this.CollabMessage
+                .Where(a => a.conversationId == c.id)
+                .OrderByDescending(a => a.id).FirstAsync();
+            int unread = await this.CollabMessage
+                .Where(a => a.conversationId == c.id && a.id > m.lastReadMsgId
+                    && a.senderId != me.id).CountAsync();
+            w.WriteStartObject();
+            w.WriteProperty("id", c.id.ToString());
+            w.WriteProperty("type", c.type);
+            w.WriteProperty("title", c.title);
+            w.WriteProperty("role", m.role);
+            w.WriteProperty("members", members.ToString());
+            w.WriteProperty("unread", unread.ToString());
+            w.WriteProperty("lastText", last == null
+                ? "" : WebFmt.Excerpt(last.body, 60));
+            w.WriteProperty("lastAt", last == null
+                ? "0" : last.createdAt.ToString());
+            w.WriteProperty("createdAt", c.createdAt.ToString());
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+        w.WriteEndObject();
+        this.Ok(w.ToJson());
+    }
+
+    /* 创建群聊：创建者即 owner；ids 为初始成员（本租户启用账号，重复/自邀忽略）。 */
+    [HttpPost]
+    [Description("创建群聊")]
+    [Custom(Perm = PermBit.Create)]
+    public async void Create() {
+        SysUser me = await this.Me();
+        string title = this.Need("title", "群聊名称");
+        if (title.Length > 64) { title = title.Substring(0, 64); }
+        string crid = this.Crid();
+        /* 先于幂等占位完成全部校验：参数/对象不存在时原键可干净重试。 */
+        List<SysUser> invitees = await this.ResolveInvitees(me,
+            CollabApi.IdsOf(this.In("ids")));
+        await this.Begin();
+        string? stored = await this.IdemBegin(me.id, "conversation.create", crid);
+        if (stored != null) { await this.Rollback(); this.Replay(stored); return; }
+        long now = WebApp.NowSeconds();
+        CollabConversation c = new CollabConversation();
+        c.tenantId = Tenant.Cur();
+        c.type = "group";
+        c.title = title;
+        c.creatorId = me.id;
+        c.version = 1;
+        c.createdAt = now;
+        c.updatedAt = now;
+        c.archivedAt = 0;
+        int id = await this.CollabConversation.Insert(c).ExecuteIdentityAsync();
+        await this.InsertMember(Tenant.Cur(), id, me.id, "owner", now);
+        int added = 0;
+        for (int i = 0; i < invitees.Count; i = i + 1) {
+            await this.InsertMember(Tenant.Cur(), id, invitees[i].id, "member", now);
+            added = added + 1;
+        }
+        JsonWriter wev = new JsonWriter();
+        wev.WriteStartObject();
+        wev.WriteProperty("conversationId", id.ToString());
+        wev.WriteProperty("creatorId", me.id.ToString());
+        wev.WriteEndObject();
+        await this.InsertEvent("conversation.created", "conversation", id,
+            id, me.id, wev.ToJson());
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("id", id.ToString());
+        w.WriteProperty("added", added.ToString());
+        w.WriteEndObject();
+        await this.IdemFinish(me.id, "conversation.create", crid,
+            "conversation", id, w.ToJson());
+        await this.Commit();
+        this.Ok(w.ToJson());
+    }
+
+    /* 成员列表（active）：仅会话成员可见；跨租户/不存在同答 404。 */
+    [HttpGet]
+    [Description("成员列表")]
+    [Custom(Perm = PermBit.View)]
+    public async void Members() {
+        SysUser me = await this.Me();
+        int conversationId = this.InInt("conversationId", 0);
+        CollabConversation c = await Policy.Conversation(this.Held(),
+            Tenant.Cur(), conversationId);
+        if (c == null) { this.Fail(404, "0404", "会话不存在"); }
+        CollabMember mine = await Policy.Member(this.Held(), Tenant.Cur(),
+            conversationId, me.id);
+        if (!Policy.IsActive(mine)) { this.Fail(403, "0403", "仅会话成员可见成员列表"); }
+        List<CollabMember> rows = await this.CollabMember
+            .Where(a => a.conversationId == conversationId && a.status == "active")
+            .OrderBy(a => a.id).ToListAsync();
+        List<SysUser> users = await this.SysUser
+            .ToListAsync();
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("conversationId", conversationId.ToString());
+        w.WritePropertyName("members");
+        w.WriteStartArray();
+        for (int i = 0; i < rows.Count; i = i + 1) {
+            CollabMember m = rows[i];
+            w.WriteStartObject();
+            w.WriteProperty("userId", m.userId.ToString());
+            w.WriteProperty("name", CollabApi.NameOf(users, m.userId));
+            w.WriteProperty("role", m.role);
+            w.WriteProperty("joinedAt", m.joinedAt.ToString());
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+        w.WriteEndObject();
+        this.Ok(w.ToJson());
+    }
+
+    /* 加人：owner|admin；对象须本租户启用账号；已在会话者跳过（added 只计
+       新增），left 行条件复位（重入不另起行）。 */
+    [HttpPost]
+    [Description("加人")]
+    [Custom(Perm = PermBit.Update)]
+    public async void Invite() {
+        SysUser me = await this.Me();
+        int conversationId = this.InInt("conversationId", 0);
+        string crid = this.Crid();
+        CollabConversation c = await Policy.Conversation(this.Held(),
+            Tenant.Cur(), conversationId);
+        if (c == null) { this.Fail(404, "0404", "会话不存在"); }
+        CollabMember mine = await Policy.Member(this.Held(), Tenant.Cur(),
+            conversationId, me.id);
+        if (!Policy.IsAdmin(mine)) { this.Fail(403, "0403", "仅群主或管理员可加人"); }
+        List<SysUser> invitees = await this.ResolveInvitees(me,
+            CollabApi.IdsOf(this.Need("ids", "成员")));
+        if (invitees.Count == 0) { this.Fail(400, "0003", "没有可添加的成员"); }
+        await this.Begin();
+        string? stored = await this.IdemBegin(me.id, "member.invite", crid);
+        if (stored != null) { await this.Rollback(); this.Replay(stored); return; }
+        long now = WebApp.NowSeconds();
+        int added = 0;
+        for (int i = 0; i < invitees.Count; i = i + 1) {
+            int j = await this.Join(conversationId, invitees[i].id, now);
+            if (j == 0) { continue; }
+            added = added + j;
+            JsonWriter wev = new JsonWriter();
+            wev.WriteStartObject();
+            wev.WriteProperty("conversationId", conversationId.ToString());
+            wev.WriteProperty("userId", invitees[i].id.ToString());
+            wev.WriteEndObject();
+            await this.InsertEvent("member.joined", "conversation",
+                conversationId, conversationId, me.id, wev.ToJson());
+        }
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("ok", "1");
+        w.WriteProperty("added", added.ToString());
+        w.WriteEndObject();
+        await this.IdemFinish(me.id, "member.invite", crid,
+            "conversation", conversationId, w.ToJson());
+        await this.Commit();
+        this.Ok(w.ToJson());
+    }
+
+    /* 退出会话：owner 需先转让；已不在会话按幂等成功。 */
+    [HttpPost]
+    [Description("退出会话")]
+    [Custom(Perm = PermBit.Update)]
+    public async void Leave() {
+        SysUser me = await this.Me();
+        int conversationId = this.InInt("conversationId", 0);
+        string crid = this.Crid();
+        CollabConversation c = await Policy.Conversation(this.Held(),
+            Tenant.Cur(), conversationId);
+        if (c == null) { this.Fail(404, "0404", "会话不存在"); }
+        CollabMember mine = await Policy.Member(this.Held(), Tenant.Cur(),
+            conversationId, me.id);
+        if (!Policy.IsActive(mine)) {
+            JsonWriter wgone = new JsonWriter();
+            wgone.WriteStartObject();
+            wgone.WriteProperty("ok", "1");
+            wgone.WriteEndObject();
+            this.Ok(wgone.ToJson());
+            return;
+        }
+        if (Policy.IsOwner(mine)) { this.Fail(403, "0403", "群主不能退出，请先转让群主"); }
+        await this.Begin();
+        string? stored = await this.IdemBegin(me.id, "member.leave", crid);
+        if (stored != null) { await this.Rollback(); this.Replay(stored); return; }
+        long now = WebApp.NowSeconds();
+        await this.CollabMember.Update()
+            .Set(a => a.status, "left")
+            .Set(a => a.leftAt, now)
+            .Where(a => a.id == mine.id && a.status == "active")
+            .ExecuteAffrowsAsync();
+        JsonWriter wev = new JsonWriter();
+        wev.WriteStartObject();
+        wev.WriteProperty("conversationId", conversationId.ToString());
+        wev.WriteProperty("userId", me.id.ToString());
+        wev.WriteEndObject();
+        await this.InsertEvent("member.left", "conversation",
+            conversationId, conversationId, me.id, wev.ToJson());
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("ok", "1");
+        w.WriteEndObject();
+        await this.IdemFinish(me.id, "member.leave", crid,
+            "conversation", conversationId, w.ToJson());
+        await this.Commit();
+        this.Ok(w.ToJson());
+    }
+
+    /* 移除成员：owner|admin；admin 只能移除 member；owner 不可被移除；
+       目标已不在会话按幂等成功。 */
+    [HttpPost]
+    [Description("移除成员")]
+    [Custom(Perm = PermBit.Update)]
+    public async void Kick() {
+        SysUser me = await this.Me();
+        int conversationId = this.InInt("conversationId", 0);
+        int targetId = this.InInt("userId", 0);
+        string crid = this.Crid();
+        CollabConversation c = await Policy.Conversation(this.Held(),
+            Tenant.Cur(), conversationId);
+        if (c == null) { this.Fail(404, "0404", "会话不存在"); }
+        CollabMember mine = await Policy.Member(this.Held(), Tenant.Cur(),
+            conversationId, me.id);
+        if (!Policy.IsAdmin(mine)) { this.Fail(403, "0403", "仅群主或管理员可移除成员"); }
+        CollabMember target = await Policy.Member(this.Held(), Tenant.Cur(),
+            conversationId, targetId);
+        if (!Policy.IsActive(target)) {
+            JsonWriter wgone = new JsonWriter();
+            wgone.WriteStartObject();
+            wgone.WriteProperty("ok", "1");
+            wgone.WriteEndObject();
+            this.Ok(wgone.ToJson());
+            return;
+        }
+        if (Policy.IsOwner(target)) { this.Fail(403, "0403", "群主不能被移除"); }
+        if (target.userId == me.id) { this.Fail(400, "0004", "移除自己请使用退出会话"); }
+        if (mine.role == "admin" && target.role == "admin") {
+            this.Fail(403, "0403", "管理员只能由群主移除");
+        }
+        await this.Begin();
+        string? stored = await this.IdemBegin(me.id, "member.kick", crid);
+        if (stored != null) { await this.Rollback(); this.Replay(stored); return; }
+        long now = WebApp.NowSeconds();
+        await this.CollabMember.Update()
+            .Set(a => a.status, "left")
+            .Set(a => a.leftAt, now)
+            .Where(a => a.id == target.id && a.status == "active")
+            .ExecuteAffrowsAsync();
+        JsonWriter wev = new JsonWriter();
+        wev.WriteStartObject();
+        wev.WriteProperty("conversationId", conversationId.ToString());
+        wev.WriteProperty("userId", targetId.ToString());
+        wev.WriteProperty("kicked", "1");
+        wev.WriteEndObject();
+        await this.InsertEvent("member.left", "conversation",
+            conversationId, conversationId, me.id, wev.ToJson());
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("ok", "1");
+        w.WriteEndObject();
+        await this.IdemFinish(me.id, "member.kick", crid,
+            "conversation", conversationId, w.ToJson());
+        await this.Commit();
+        this.Ok(w.ToJson());
+    }
+
+    /* 发送消息（text）：成员闸；replyTo 必须本会话内既有消息，否则按 0 收下
+       （不悬空，Im 同口径）；幂等（message.send）；发送者已读水位随行推进；
+       message.created 事件与消息同事务落库。 */
+    [HttpPost]
+    [Description("发送消息")]
+    [Custom(Perm = PermBit.Update)]
+    public async void Send() {
+        SysUser me = await this.Me();
+        int conversationId = this.InInt("conversationId", 0);
+        string crid = this.Crid();
+        string content = this.InRaw("content");
+        int taskId = this.InInt("taskId", 0);
+        CollabTask? card = null;
+        if (taskId > 0) {
+            card = await this.CollabTask
+                .Where(a => a.id == taskId).FirstAsync();
+            if (card == null) { this.Fail(404, "0404", "任务不存在"); return; }
+            if (card.conversationId > 0 && card.conversationId != conversationId) {
+                this.Fail(400, "0004", "任务不属于该会话");
+            }
+        }
+        int attachmentId = this.InInt("attachmentId", 0);
+        OaAttachment? att = null;
+        if (attachmentId > 0) {
+            att = await this.OaAttachment
+                .Where(a => a.id == attachmentId
+                   ).FirstAsync();
+            if (att == null) { this.Fail(404, "0404", "附件不存在"); return; }
+            CollabAttachmentLink bound = await this.CollabAttachmentLink
+                .Where(a => a.attachmentId == attachmentId).FirstAsync();
+            if (bound != null) {
+                this.Fail(400, "0004", "附件已绑定过消息或任务");
+            }
+        }
+        if (content.Length == 0 && att == null && card == null) {
+            this.Fail(400, "0003", "消息内容不能为空");
+        }
+        if (content.Length > 2048) { content = content.Substring(0, 2048); }
+        if (content.Length == 0 && att != null) {
+            content = Fmt.Text(att.fileName, "附件");
+        }
+        if (content.Length == 0 && card != null) {
+            content = Fmt.Text(card.title, "任务");
+        }
+        CollabConversation c = await Policy.Conversation(this.Held(),
+            Tenant.Cur(), conversationId);
+        if (c == null) { this.Fail(404, "0404", "会话不存在"); }
+        CollabMember mine = await Policy.Member(this.Held(), Tenant.Cur(),
+            conversationId, me.id);
+        if (!Policy.IsActive(mine)) { this.Fail(403, "0403", "仅会话成员可发送消息"); }
+        int replyTo = this.InInt("replyTo", 0);
+        if (replyTo > 0) {
+            CollabMessage q = await this.CollabMessage
+                .Where(a => a.id == replyTo
+                    && a.conversationId == conversationId).FirstAsync();
+            if (q == null) { replyTo = 0; }
+        }
+        await this.Begin();
+        string? stored = await this.IdemBegin(me.id, "message.send", crid);
+        if (stored != null) { await this.Rollback(); this.Replay(stored); return; }
+        long now = WebApp.NowSeconds();
+        CollabMessage r = new CollabMessage();
+        r.tenantId = Tenant.Cur();
+        r.conversationId = conversationId;
+        r.senderId = me.id;
+        r.kind = card != null ? "task"
+            : (att == null ? "text"
+                : (att.mime.StartsWith("image/") ? "image" : "file"));
+        r.body = content;
+        r.replyTo = replyTo;
+        r.taskId = card != null ? card.id : 0;
+        r.clientRequestId = crid;
+        r.createdAt = now;
+        r.deletedAt = 0;
+        int msgId = await this.CollabMessage.Insert(r).ExecuteIdentityAsync();
+        if (att != null) {
+            CollabAttachmentLink link = new CollabAttachmentLink();
+            link.tenantId = Tenant.Cur();
+            link.attachmentId = att.id;
+            link.ownerType = "message";
+            link.ownerId = msgId;
+            link.addedBy = me.id;
+            link.createdAt = now;
+            await this.CollabAttachmentLink.Insert(link).ExecuteIdentityAsync();
+        }
+        await this.CollabMember.Update()
+            .Set(a => a.lastReadMsgId, msgId)
+            .Where(a => a.id == mine.id && a.lastReadMsgId < msgId)
+            .ExecuteAffrowsAsync();
+        int _u = await this.CollabConversation.Update()
+            .Set(a => a.updatedAt, now)
+            .Where(a => a.id == conversationId)
+            .ExecuteAffrowsAsync();
+        JsonWriter wev = new JsonWriter();
+        wev.WriteStartObject();
+        wev.WriteProperty("conversationId", conversationId.ToString());
+        wev.WriteProperty("messageId", msgId.ToString());
+        wev.WriteProperty("senderId", me.id.ToString());
+        wev.WriteProperty("excerpt", WebFmt.Excerpt(content, 50));
+        wev.WriteEndObject();
+        await this.InsertEvent("message.created", "message", msgId,
+            conversationId, me.id, wev.ToJson());
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("id", msgId.ToString());
+        w.WriteProperty("at", now.ToString());
+        w.WriteEndObject();
+        await this.IdemFinish(me.id, "message.send", crid, "message", msgId, w.ToJson());
+        await this.Commit();
+        this.Ok(w.ToJson());
+    }
+
+    /* 消息历史（游标分页）：before=起始消息 id（缺省=最新一页），limit ≤200
+       缺省 50，时间正序返回。引用按读者相对解析（quoteWho=我/对方名，
+       Im 同口径）；被引消息已撤回或不在本会话 → 仅不带引用字段。
+       历史拉取不清未读——已读水位由 /read 显式推进（群语义：拉全页
+       不等于读到，客户端打开会话才调 read）。 */
+    [HttpGet]
+    [Description("消息历史")]
+    [Custom(Perm = PermBit.View)]
+    public async void Messages() {
+        SysUser me = await this.Me();
+        int conversationId = this.InInt("conversationId", 0);
+        int before = this.InInt("before", 0);
+        int limit = this.InInt("limit", 50);
+        if (limit <= 0) { limit = 50; }
+        if (limit > 200) { limit = 200; }
+        CollabConversation c = await Policy.Conversation(this.Held(),
+            Tenant.Cur(), conversationId);
+        if (c == null) { this.Fail(404, "0404", "会话不存在"); }
+        CollabMember mine = await Policy.Member(this.Held(), Tenant.Cur(),
+            conversationId, me.id);
+        if (!Policy.IsActive(mine)) { this.Fail(403, "0403", "仅会话成员可见消息"); }
+        List<CollabMessage> rows = await this.CollabMessage
+            .Where(a => a.conversationId == conversationId)
+            .WhereIf(before > 0, a => a.id < before)
+            .OrderByDescending(a => a.id).Take(limit).ToListAsync();
+        rows = CollabApi.Asc(rows);
+        /* 附件元数据：本页消息的绑定链接 → 附件行，两批键控取回
+           （不逐行查）。图片带宽高供客户端预排版；下载走 /download 授权链。 */
+        Dict<int, OaAttachment> atts = new Dict<int, OaAttachment>();
+        List<int> mids = new List<int>();
+        for (int i = 0; i < rows.Count; i = i + 1) { mids.Add(rows[i].id); }
+        if (mids.Count > 0) {
+            List<CollabAttachmentLink> links = await this.CollabAttachmentLink
+                .Where(a => a.ownerType == "message"
+                    && mids.Contains(a.ownerId)).ToListAsync();
+            List<int> aids = new List<int>();
+            for (int i = 0; i < links.Count; i = i + 1) {
+                if (!aids.Contains(links[i].attachmentId)) {
+                    aids.Add(links[i].attachmentId);
+                }
+            }
+            Dict<int, OaAttachment> byId = new Dict<int, OaAttachment>();
+            if (aids.Count > 0) {
+                List<OaAttachment> arows = await this.OaAttachment
+                    .Where(a => aids.Contains(a.id)).ToListAsync();
+                for (int i = 0; i < arows.Count; i = i + 1) {
+                    byId[arows[i].id] = arows[i];
+                }
+            }
+            for (int i = 0; i < links.Count; i = i + 1) {
+                if (byId.ContainsKey(links[i].attachmentId)) {
+                    atts[links[i].ownerId] = byId[links[i].attachmentId];
+                }
+            }
+        }
+        /* 任务卡片元数据（kind=task）。 */
+        Dict<int, CollabTask> cards = new Dict<int, CollabTask>();
+        List<int> tids = new List<int>();
+        for (int i = 0; i < rows.Count; i = i + 1) {
+            if (rows[i].kind == "task" && rows[i].taskId > 0
+                && !tids.Contains(rows[i].taskId)) {
+                tids.Add(rows[i].taskId);
+            }
+        }
+        if (tids.Count > 0) {
+            List<CollabTask> trows = await this.CollabTask
+                .Where(a => tids.Contains(a.id)).ToListAsync();
+            for (int i = 0; i < trows.Count; i = i + 1) {
+                cards[trows[i].id] = trows[i];
+            }
+        }
+        /* 引用解析：收集本页 replyTo（去重）→ 一批取回（同会话闸）→ 键控。 */
+        List<int> qids = new List<int>();
+        for (int i = 0; i < rows.Count; i = i + 1) {
+            if (rows[i].replyTo > 0 && !qids.Contains(rows[i].replyTo)) {
+                qids.Add(rows[i].replyTo);
+            }
+        }
+        Dict<int, CollabMessage> quoted = new Dict<int, CollabMessage>();
+        if (qids.Count > 0) {
+            List<CollabMessage> qs = await this.CollabMessage
+                .Where(a => a.conversationId == conversationId
+                    && qids.Contains(a.id)).ToListAsync();
+            for (int i = 0; i < qs.Count; i = i + 1) { quoted[qs[i].id] = qs[i]; }
+        }
+        List<SysUser> users = await this.SysUser
+            .ToListAsync();
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("conversationId", conversationId.ToString());
+        w.WritePropertyName("msgs");
+        w.WriteStartArray();
+        for (int i = 0; i < rows.Count; i = i + 1) {
+            CollabMessage r = rows[i];
+            w.WriteStartObject();
+            w.WriteProperty("id", r.id.ToString());
+            w.WriteProperty("from", r.senderId.ToString());
+            w.WriteProperty("name", CollabApi.NameOf(users, r.senderId));
+            w.WriteProperty("mine", r.senderId == me.id ? "1" : "0");
+            if (r.deletedAt > 0) {
+                w.WriteProperty("kind", "deleted");
+                w.WriteProperty("content", "");
+            } else {
+                w.WriteProperty("kind", r.kind);
+                w.WriteProperty("content", r.body);
+            }
+            w.WriteProperty("at", r.createdAt.ToString());
+            if (r.replyTo > 0 && quoted.ContainsKey(r.replyTo)) {
+                CollabMessage q = quoted[r.replyTo];
+                if (q.deletedAt == 0) {
+                    w.WriteProperty("replyTo", r.replyTo.ToString());
+                    w.WriteProperty("quoteWho", q.senderId == me.id
+                        ? "我" : CollabApi.NameOf(users, q.senderId));
+                    w.WriteProperty("quoteText", WebFmt.Excerpt(q.body, 60));
+                }
+            }
+            if (atts.ContainsKey(r.id)) {
+                OaAttachment a0 = atts[r.id];
+                w.WriteProperty("attachmentId", a0.id.ToString());
+                w.WriteProperty("fileName", a0.fileName);
+                w.WriteProperty("size", a0.size.ToString());
+                w.WriteProperty("mime", a0.mime);
+                if (a0.imgWidth > 0) {
+                    w.WriteProperty("width", a0.imgWidth.ToString());
+                    w.WriteProperty("height", a0.imgHeight.ToString());
+                }
+            }
+            if (r.kind == "task" && cards.ContainsKey(r.taskId)) {
+                CollabTask ct = cards[r.taskId];
+                w.WriteProperty("taskId", ct.id.ToString());
+                w.WriteProperty("taskTitle", ct.title);
+                w.WriteProperty("taskStatus", ct.status);
+            }
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+        w.WriteEndObject();
+        this.Ok(w.ToJson());
+    }
+
+    /* 已读水位：推进到本会话当前最大消息 id（客户端打开会话时调用一次）。
+       幂等：重复调用水位只进不退。 */
+    [HttpPost]
+    [Description("已读")]
+    [Custom(Perm = PermBit.Update)]
+    public async void Read() {
+        SysUser me = await this.Me();
+        int conversationId = this.InInt("conversationId", 0);
+        CollabConversation c = await Policy.Conversation(this.Held(),
+            Tenant.Cur(), conversationId);
+        if (c == null) { this.Fail(404, "0404", "会话不存在"); }
+        CollabMember mine = await Policy.Member(this.Held(), Tenant.Cur(),
+            conversationId, me.id);
+        if (!Policy.IsActive(mine)) { this.Fail(403, "0403", "仅会话成员可标记已读"); }
+        CollabMessage last = await this.CollabMessage
+            .Where(a => a.conversationId == conversationId)
+            .OrderByDescending(a => a.id).FirstAsync();
+        int maxId = last == null ? 0 : last.id;
+        if (maxId > mine.lastReadMsgId) {
+            await this.CollabMember.Update()
+                .Set(a => a.lastReadMsgId, maxId)
+                .Where(a => a.id == mine.id && a.lastReadMsgId < maxId)
+                .ExecuteAffrowsAsync();
+        }
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("ok", "1");
+        w.WriteProperty("readUpTo", maxId.ToString());
+        w.WriteEndObject();
+        this.Ok(w.ToJson());
+    }
+
+    /* 事件补拉（cursor）：after=客户端已见的最大事件 id，返回增量
+       （只含我是 active member 的会话），升序 ≤200/页，next=本页最大 id。
+       在线帧（CollabEventRelay）与补拉共用 Policy.Frame 同一外形，客户端
+       按 eventId 去重、幂等应用即两通道无差别。一期事件不清理，
+       cursor 不存在过期路径；保留期治理落地后再引入快照重同步。 */
+    [HttpGet]
+    [Description("事件补拉")]
+    [Custom(Perm = PermBit.View)]
+    public async void Events() {
+        SysUser me = await this.Me();
+        int after = this.InInt("after", 0);
+        int limit = this.InInt("limit", 100);
+        if (limit <= 0) { limit = 100; }
+        if (limit > 200) { limit = 200; }
+        List<CollabMember> mine = await this.CollabMember
+            .Where(a => a.userId == me.id
+                && a.status == "active").ToListAsync();
+        List<int> convs = new List<int>();
+        for (int i = 0; i < mine.Count; i = i + 1) {
+            if (!convs.Contains(mine[i].conversationId)) {
+                convs.Add(mine[i].conversationId);
+            }
+        }
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WritePropertyName("events");
+        w.WriteStartArray();
+        int next = after;
+        if (convs.Count > 0) {
+            List<CollabEvent> rows = await this.CollabEvent
+                .Where(a => a.id > after
+                    && convs.Contains(a.conversationId))
+                .OrderBy(a => a.id).Take(limit).ToListAsync();
+            for (int i = 0; i < rows.Count; i = i + 1) {
+                string fr = Policy.Frame(rows[i]);
+                w.WriteRaw(fr);
+                next = rows[i].id;
+            }
+        }
+        w.WriteEndArray();
+        w.WriteProperty("next", next.ToString());
+        w.WriteEndObject();
+        this.Ok(w.ToJson());
+    }
+
+    /* 实时事件通道：WS 主 + SSE 回退同一端点（Notifies.Stream
+       同款机制），ApiAuth 授权语义在升级前已生效。事件帧 = CollabEventRelay
+       扇出的 Policy.Frame 统一外形，通道分派键 type="collab"；首帧
+       collab.hello 只做身份提示，历史对账一律走 events?after=（落库为准，
+       在线层不承担补发）。 */
+    [HttpGet]
+    [Description("实时事件流")]
+    [Custom(Perm = PermBit.View)]
+    public async void Listen() {
+        SysUser me = await this.Me();
+        HttpContext ctx = this.Ctx();
+        WsSession ws = await WebWs.Upgrade(ctx);
+        if (ws != null) {
+            JsonWriter w = new JsonWriter();
+            w.WriteStartObject();
+            w.WriteProperty("type", "collab.hello");
+            w.WriteProperty("userId", me.id.ToString());
+            w.WriteEndObject();
+            if (!await ws.SendText(w.ToJson())) { return; }
+            Zan.Mvc.NotifyHub.JoinWs(me.id, ws);
+            long started = WebApp.NowSeconds();
+            while (ws.Open()) {
+                string m = await ws.Recv(15000);
+                if (m == null) { break; }
+                if (WebApp.NowSeconds() - started >= CollabApi.StreamSeconds) {
+                    await ws.Close(1000);
+                    break;
+                }
+                if (m.Length == 0) {
+                    /* 空闲拍：Ping 保活——探活对端并续期连接
+                       deadline。同协程写帧、与 Recv 不并发，无撕裂。此前
+                       Recv 无限期挂起，纯心跳会话的 StreamSeconds 只在
+                       真实消息到达后才检查，永不收口；每 15s 醒一拍后
+                       墙钟每拍可查。 */
+                    await ws.Ping();
+                    continue;
+                }
+                /* 入站文本（心跳 ping 等）一律忽略；协议级 ping/pong 在 Recv 内已答。 */
+            }
+            Zan.Mvc.NotifyHub.LeaveWs(ws);
+            return;
+        }
+        /* SSE 回退通道：与 WS 同一端点，按 Upgrade 头自动分流。 */
+        if (!await ctx.SseOpen()) { return; }
+        Zan.Mvc.NotifyHub.JoinSse(me.id, ctx);
+        JsonWriter whello = new JsonWriter();
+        whello.WriteStartObject();
+        whello.WriteProperty("userId", me.id.ToString());
+        whello.WriteEndObject();
+        if (!await ctx.SseSend("collab.hello", whello.ToJson())) {
+            Zan.Mvc.NotifyHub.LeaveSse(ctx);
+            return;
+        }
+        int elapsed = 0;
+        while (elapsed < CollabApi.StreamSeconds) {
+            await Task.Delay(15000);
+            elapsed = elapsed + 15;
+            /* 保活注释行：空闲时让代理不误判断连；事件帧不受此影响。 */
+            if (!await ctx.SseSend("", ": keep-alive")) { break; }
+        }
+        Zan.Mvc.NotifyHub.LeaveSse(ctx);
+    }
+
+    /* 上传附件：[Upload] 流式管道——原始请求体即文件字节，元
+       数据走 query（Admin Attachments 同款，客户端无需 multipart）。MIME
+       一律按扩展名推断（不信客户端声明，伪造 MIME 无门）；图片由服务端
+       嗅探 PNG/JPEG 头补写宽高；授权边界在「绑定」——未绑定仅上传者可见
+       可下。幂等 attachment.upload。 */
+    [HttpPost]
+    [Custom(Perm = PermBit.Create, ApiMax = 30, Upload = true)]
+    [Description("上传附件")]
+    public async void UploadAttachment() {
+        SysUser me = await this.Me();
+        if (this.ctx.UploadPath().Length == 0) {
+            this.Fail(400, "1002", "没有上传内容");
+        }
+        string name = Attachment.BaseName(this.In("name"));
+        string mime = Attachment.MimeOf(name, "");
+        string crid = this.Crid();
+        long size = this.ctx.UploadSize();
+        await this.Begin();
+        string? stored = await this.IdemBegin(me.id, "attachment.upload", crid);
+        if (stored != null) { await this.Rollback(); this.Replay(stored); return; }
+        int id = await Attachment.Save(this.Held(), Tenant.Cur(), me.id,
+            "collab", 0, name, mime, this.ctx.UploadPath(), size);
+        OaAttachment att = await this.OaAttachment
+            .Where(a => a.id == id).FirstAsync();
+        ImgDim dim = new ImgDim();
+        if (att != null) { dim = CollabApi.SniffImage(att.path, mime); }
+        int _u = await this.OaAttachment.Update()
+            .Set(a => a.imgWidth, dim.width)
+            .Set(a => a.imgHeight, dim.height)
+            .Set(a => a.scanStatus, "clean")
+            .Where(a => a.id == id).ExecuteAffrowsAsync();
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("id", id.ToString());
+        w.WriteProperty("name", name);
+        w.WriteProperty("size", size.ToString());
+        w.WriteProperty("mime", mime);
+        w.WriteProperty("width", dim.width.ToString());
+        w.WriteProperty("height", dim.height.ToString());
+        w.WriteEndObject();
+        await this.IdemFinish(me.id, "attachment.upload", crid,
+            "attachment", id, w.ToJson());
+        await this.Commit();
+        this.Ok(w.ToJson());
+    }
+
+    /* 下载附件：授权链 = 租户闸（跨租户与不存在同 404，不泄露
+       存在性）→ 绑定关系（已绑消息 → 会话 active member；任务挂载随后续；
+       未绑定仅上传者）→ 字节应答（ctx.Binary 二进制唯一通道）。
+       大文件真流式需框架分块应答能力，暂与 Admin Download 同口径
+       ReadAllBytes（体量上限 uploadBodyMB），升级随后续治理。 */
+    [HttpGet]
+    [Description("下载附件")]
+    [Custom(Perm = PermBit.View)]
+    public async void DownloadAttachment() {
+        SysUser me = await this.Me();
+        int id = this.InInt("id", 0);
+        OaAttachment att = await this.OaAttachment
+            .Where(a => a.id == id).FirstAsync();
+        if (att == null) { this.Fail(404, "0404", "附件不存在"); return; }
+        List<CollabAttachmentLink> links = await this.CollabAttachmentLink
+            .Where(a => a.attachmentId == id).ToListAsync();
+        if (links.Count == 0) {
+            if (att.uploaderId != me.id) {
+                this.Fail(403, "0403", "附件尚未分享，仅上传者可下载");
+            }
+        } else if (links[0].ownerType == "message") {
+            CollabMessage msg = await this.CollabMessage
+                .Where(a => a.id == links[0].ownerId
+                   ).FirstAsync();
+            if (msg == null) { this.Fail(404, "0404", "附件不存在"); }
+            CollabMember mine = await Policy.Member(this.Held(),
+                Tenant.Cur(), msg.conversationId, me.id);
+            if (!Policy.IsActive(mine)) {
+                this.Fail(403, "0403", "仅会话成员可下载");
+            }
+        } else if (links[0].ownerType == "task") {
+            CollabTask t = await this.CollabTask
+                .Where(a => a.id == links[0].ownerId
+                   ).FirstAsync();
+            if (t == null) { this.Fail(404, "0404", "任务不存在"); }
+            if (!await this.TaskSees(t, me)) {
+                this.Fail(403, "0403", "仅任务参与者可下载");
+            }
+        } else {
+            this.Fail(403, "0403", "该挂载类型暂未开放下载");
+        }
+        if (!File.Exists(att.path)) { this.Fail(404, "0404", "附件文件已丢失"); }
+        byte[] data = File.ReadAllBytes(att.path);
+        this.Ctx().SetHeader("Content-Disposition",
+            "attachment; filename=\"" + Attachment.BaseName(att.fileName) + "\"");
+        this.Ctx().Binary(att.mime, data, data.Length);
+    }
+
+    /* ---- 协作任务：状态机 unassigned→claimed→in_progress→
+       review→done；in_progress⇄blocked；除 done 外可 cancelled。所有迁移
+       CAS 条件 UPDATE（version 闸）+ collab_task_event 追加，幂等键全带。 ---- */
+
+    /* 单步迁移公共体（start/unblock/submit）：执行人闸 + CAS + 事件 +
+       幂等。 */
+    private async  void Transition(string op, string eventType, string fromStatus,
+                          string toStatus) {
+        SysUser me = await this.Me();
+        CollabTask t = await this.LoadTask(this.InInt("id", 0));
+        string crid = this.Crid();
+        if (t.assigneeId != me.id) {
+            this.Fail(403, "0403", "仅执行人可执行该动作");
+        }
+        if (t.status != fromStatus) {
+            this.Fail(409, "0409", "任务当前为 " + t.status + "，不可执行该迁移");
+        }
+        await this.Begin();
+        string? stored = await this.IdemBegin(me.id, op, crid);
+        if (stored != null) { await this.Rollback(); this.Replay(stored); return; }
+        long now = WebApp.NowSeconds();
+        int n = await this.CollabTask.Update()
+            .Set(a => a.status, toStatus)
+            .Set(a => a.version, t.version + 1)
+            .Set(a => a.updatedAt, now)
+            .Where(a => a.id == t.id
+                && a.version == t.version && a.status == fromStatus)
+            .ExecuteAffrowsAsync();
+        if (n == 0) { this.Fail(409, "0409", "任务状态已变化，请刷新后重试"); }
+        await this.TaskLog(t, t.id, eventType, me.id, toStatus, t.assigneeId,
+            t.ownerId, t.progress, "", this.In("content"), crid);
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("ok", "1");
+        w.WriteProperty("status", toStatus);
+        w.WriteEndObject();
+        await this.IdemFinish(me.id, op, crid, "task", t.id, w.ToJson());
+        await this.Commit();
+        this.Ok(w.ToJson());
+    }
+
+    /* 任务事件追加（只增不改）：from* 从迁移前快照取。 */
+    private async  void TaskLog(CollabTask t, int taskId, string eventType, int actorId,
+                       string toStatus, int toAssigneeId, int toOwnerId,
+                       int toProgress, string reason, string content,
+                       string crid) {
+        CollabTaskEvent e = new CollabTaskEvent();
+        e.tenantId = Tenant.Cur();
+        e.taskId = taskId;
+        e.actorId = actorId;
+        e.eventType = eventType;
+        e.fromStatus = t.status;
+        e.toStatus = toStatus;
+        e.fromOwnerId = t.ownerId;
+        e.toOwnerId = toOwnerId;
+        e.fromAssigneeId = t.assigneeId;
+        e.toAssigneeId = toAssigneeId;
+        e.fromProgress = t.progress;
+        e.toProgress = toProgress;
+        e.reason = reason == null ? "" : reason;
+        e.content = content == null ? "" : content;
+        e.clientRequestId = crid;
+        e.createdAt = WebApp.NowSeconds();
+        await this.CollabTaskEvent.Insert(e).ExecuteIdentityAsync();
+    }
+
+    /* 任务载入（租户闸在先，查无与跨租户同 404）。 */
+    private async  CollabTask LoadTask(int id) {
+        CollabTask t = await this.CollabTask
+            .Where(a => a.id == id).FirstAsync();
+        if (t == null) { this.Fail(404, "0404", "任务不存在"); }
+        return t;
+    }
+
+    /* 责任侧：owner 或 creator（验收/驳回/转交/取消）。 */
+    static bool TaskOwns(CollabTask t, SysUser me) {
+        return t.ownerId == me.id || t.createdBy == me.id;
+    }
+
+    /* 可见/参与：责任侧或执行人，或任务所属会话成员。 */
+    private async bool TaskSees(CollabTask t, SysUser me) {
+        if (CollabApi.TaskOwns(t, me) || t.assigneeId == me.id) { return true; }
+        if (t.conversationId <= 0) { return false; }
+        CollabMember m = await Policy.Member(this.Held(), Tenant.Cur(),
+            t.conversationId, me.id);
+        return Policy.IsActive(m);
+    }
+
+}

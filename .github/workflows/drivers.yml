@@ -1,0 +1,360 @@
+name: drivers
+
+# Builds the third-party native driver bundles (SQLite, Lua) for every
+# supported target on its own native runner, then uploads each per-target
+# directory as an artifact. Generated bundles can also refresh the committed
+# per-target drivers.
+#
+# On a tag push the per-target bundles are also attached to a GitHub Release.
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*', 'drivers-*']
+    branches: [main]
+    paths:
+      - '.github/workflows/drivers.yml'
+      # GUI, image, audio, video and game drivers are pure Zan and compile into
+      # each program; only the third-party SQLite / Lua bundles are built here.
+      - 'scripts/build_win_static_drivers.ps1'
+  pull_request:
+    paths:
+      - '.github/workflows/drivers.yml'
+      - 'packages/Zan.Data/**'
+      - 'scripts/build_win_static_drivers.ps1'
+      - 'scripts/stage_*'
+
+permissions:
+  contents: read
+
+env:
+  SQLITE_URL: 'https://sqlite.org/2024/sqlite-amalgamation-3460100.zip'
+  SQLITE_DIR: 'sqlite-amalgamation-3460100'
+  # Lua 5.4.6 source tarball (drivers.yml "Stage Lua driver"); saved as
+  # lua.tar.gz on POSIX runners and lua.zip on Windows (same bytes, either name).
+  LUA_URL: 'https://www.lua.org/ftp/lua-5.4.6.tar.gz'
+  LUA_DIR: 'lua-5.4.6'
+
+
+# 会回提交二进制，不中途取消；同组最多一个运行 + 一个等待，新的等待替换旧的。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ---------------------------------------------------------------- Linux ----
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x64,   runner: ubuntu-latest }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install build deps
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list \
+                     /etc/apt/sources.list.d/azure-cli.list \
+                     /etc/apt/sources.list.d/azure-cli.sources || true
+          # The arm64 runners hit ports.ubuntu.com over a flaky link: `update`
+          # succeeds but the .deb fetches drop mid-transfer. Force IPv4, give apt
+          # generous per-file retries, and wrap the install in a retry loop.
+          sudo tee /etc/apt/apt.conf.d/99net-resilience >/dev/null <<'EOF'
+          Acquire::ForceIPv4 "true";
+          Acquire::Retries "8";
+          Acquire::http::Timeout "30";
+          Acquire::https::Timeout "30";
+          EOF
+          sudo apt-get update
+          for attempt in 1 2 3 4 5; do
+            sudo apt-get install -y --no-install-recommends --fix-missing \
+              build-essential cmake pkg-config ninja-build patchelf unzip curl \
+              libx11-dev libxext-dev libxcursor-dev libxrandr-dev libxi-dev \
+              libxfixes-dev libxinerama-dev libxss-dev libxkbcommon-dev \
+              libxtst-dev \
+              libfreetype-dev libfontconfig1-dev \
+              libwayland-dev wayland-protocols libgbm-dev libdrm-dev \
+              libgl1-mesa-dev libasound2-dev libpulse-dev && break
+            echo "apt-get install attempt $attempt failed; retrying in 15s"
+            sleep 15
+            sudo apt-get update || true
+          done
+
+      - name: Stage SQLite driver
+        run: |
+          set -eux
+          curl -fsSL -o sq.zip "$SQLITE_URL"
+          sh scripts/verify_dep.sh sq.zip
+          unzip -q sq.zip
+          DEST="packages/Zan.Data/src/System/Data/Sqlite/drivers/${{ matrix.target }}"
+          mkdir -p "$DEST/static"
+          cc -O2 -fPIC -shared -Wl,-soname,libsqlite3.so \
+            -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_JSON1 -DSQLITE_ENABLE_RTREE \
+            -o "$DEST/libsqlite3.so" "$SQLITE_DIR/sqlite3.c" -lpthread -ldl -lm
+          # Lean static archive for --publish (omits unused FTS5/RTREE/deprecated; set SQLITE_STATIC_PROFILE=full to opt in).
+          if [ "${SQLITE_STATIC_PROFILE:-lean}" = "full" ]; then
+            cc -O2 -ffunction-sections -fdata-sections -fPIC -c -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_JSON1 \
+              -DSQLITE_ENABLE_RTREE -o sqlite3.o "$SQLITE_DIR/sqlite3.c"
+          else
+            cc -Os -DNDEBUG -ffunction-sections -fdata-sections -fPIC -c -DSQLITE_ENABLE_JSON1 \
+              -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_PROGRESS_CALLBACK -DSQLITE_OMIT_LOAD_EXTENSION \
+              -o sqlite3.o "$SQLITE_DIR/sqlite3.c"
+          fi
+          ar rcs "$DEST/static/libsqlite3.a" sqlite3.o
+
+      - name: Stage Lua driver
+        run: |
+          set -eux
+          curl -fsSL -o lua.tar.gz "$LUA_URL"
+          sh scripts/verify_dep.sh lua.tar.gz
+          tar xzf lua.tar.gz
+          DEST="packages/Zan.Scripting/src/Scripting/Lua/drivers/${{ matrix.target }}"
+          mkdir -p "$DEST"
+          cc -O2 -fPIC -shared -Wl,-soname,liblua5.4.so \
+            -DLUA_USE_LINUX \
+            -o "$DEST/liblua5.4.so" \
+            $LUA_DIR/src/lapi.c $LUA_DIR/src/lauxlib.c $LUA_DIR/src/lbaselib.c \
+            $LUA_DIR/src/lcode.c $LUA_DIR/src/lcorolib.c $LUA_DIR/src/lctype.c \
+            $LUA_DIR/src/ldblib.c $LUA_DIR/src/ldebug.c $LUA_DIR/src/ldo.c \
+            $LUA_DIR/src/ldump.c $LUA_DIR/src/lfunc.c $LUA_DIR/src/lgc.c \
+            $LUA_DIR/src/linit.c $LUA_DIR/src/liolib.c $LUA_DIR/src/llex.c \
+            $LUA_DIR/src/lmathlib.c $LUA_DIR/src/lmem.c $LUA_DIR/src/loadlib.c \
+            $LUA_DIR/src/lobject.c $LUA_DIR/src/lopcodes.c $LUA_DIR/src/loslib.c \
+            $LUA_DIR/src/lparser.c $LUA_DIR/src/lstate.c $LUA_DIR/src/lstring.c \
+            $LUA_DIR/src/lstrlib.c $LUA_DIR/src/ltable.c $LUA_DIR/src/ltablib.c \
+            $LUA_DIR/src/ltm.c $LUA_DIR/src/lundump.c $LUA_DIR/src/lutf8lib.c \
+            $LUA_DIR/src/lvm.c $LUA_DIR/src/lzio.c -lm
+          # Lua.zan resolves liblua5.4.so first; also ship the unversioned
+          # soname alias the candidate list accepts.
+          ln -sf liblua5.4.so "$DEST/liblua.so"
+          printf 'liblua5.4.so\nliblua.so\n' > "$DEST/lua.bundle"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: drivers-${{ matrix.target }}
+          path: |
+            packages/Zan.Data/src/System/Data/Sqlite/drivers/${{ matrix.target }}/
+            packages/Zan.Data/src/System/Data/Postgres/drivers/${{ matrix.target }}/
+            packages/Zan.Scripting/src/Scripting/Lua/drivers/${{ matrix.target }}/
+
+  # ---------------------------------------------------------------- macOS ----
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: macos-arm64, runner: macos-15 }
+          # macos-13 and macos-14 are retired: macos-13 jobs queue forever and
+          # macos-14 jobs are cancelled at once ("configuration not supported"),
+          # so the write-back never ran. macos-15 / macos-15-intel are current.
+          - { target: macos-x64,   runner: macos-15-intel }
+    runs-on: ${{ matrix.runner }}
+    # Only this job needs to write back the refreshed GUI dylibs to main.
+    # Elevate just here (top-level is contents: read) and gate the auto-push
+    # behind the protected "auto-commit" environment: give that environment a
+    # required reviewer in the repo settings to add manual approval.
+    environment: auto-commit
+    permissions:
+      contents: write
+    # Intel runners can sit queued for the full 24h job limit, which used to
+    # hold the whole run (and its artifacts) hostage. The GUI driver for x64 is
+    # cross-built on the arm64 runner below, so this job only carries the
+    # brew-built bundles: let it give up early and never block the others.
+    timeout-minutes: ${{ matrix.target == 'macos-x64' && 45 || 60 }}
+    continue-on-error: ${{ matrix.target == 'macos-x64' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install deps
+        run: brew install sqlite pkg-config
+
+      - name: Stage SQLite driver
+        run: |
+          set -eux
+          curl -fsSL -o sq.zip "$SQLITE_URL"
+          sh scripts/verify_dep.sh sq.zip
+          unzip -q sq.zip
+          DEST="packages/Zan.Data/src/System/Data/Sqlite/drivers/${{ matrix.target }}"
+          mkdir -p "$DEST/static"
+          xcrun clang -O2 -fPIC -dynamiclib -install_name @rpath/libsqlite3.dylib \
+            -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_JSON1 -DSQLITE_ENABLE_RTREE \
+            -o "$DEST/libsqlite3.dylib" "$SQLITE_DIR/sqlite3.c"
+          # Lean static archive for --publish (omits unused FTS5/RTREE/deprecated; set SQLITE_STATIC_PROFILE=full to opt in).
+          if [ "${SQLITE_STATIC_PROFILE:-lean}" = "full" ]; then
+            xcrun clang -O2 -fPIC -c -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_JSON1 \
+              -DSQLITE_ENABLE_RTREE -o sqlite3.o "$SQLITE_DIR/sqlite3.c"
+          else
+            xcrun clang -Os -DNDEBUG -ffunction-sections -fdata-sections -fPIC -c -DSQLITE_ENABLE_JSON1 \
+              -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_PROGRESS_CALLBACK -DSQLITE_OMIT_LOAD_EXTENSION \
+              -o sqlite3.o "$SQLITE_DIR/sqlite3.c"
+          fi
+          ar rcs "$DEST/static/libsqlite3.a" sqlite3.o
+          codesign --force --sign - "$DEST/libsqlite3.dylib"
+
+      - name: Stage Lua driver
+        run: |
+          set -eux
+          curl -fsSL -o lua.tar.gz "$LUA_URL"
+          sh scripts/verify_dep.sh lua.tar.gz
+          tar xzf lua.tar.gz
+          DEST="packages/Zan.Scripting/src/Scripting/Lua/drivers/${{ matrix.target }}"
+          mkdir -p "$DEST"
+          xcrun clang -O2 -fPIC -dynamiclib -install_name @rpath/liblua5.4.dylib \
+            -DLUA_USE_MACOSX \
+            -o "$DEST/liblua5.4.dylib" \
+            $LUA_DIR/src/lapi.c $LUA_DIR/src/lauxlib.c $LUA_DIR/src/lbaselib.c \
+            $LUA_DIR/src/lcode.c $LUA_DIR/src/lcorolib.c $LUA_DIR/src/lctype.c \
+            $LUA_DIR/src/ldblib.c $LUA_DIR/src/ldebug.c $LUA_DIR/src/ldo.c \
+            $LUA_DIR/src/ldump.c $LUA_DIR/src/lfunc.c $LUA_DIR/src/lgc.c \
+            $LUA_DIR/src/linit.c $LUA_DIR/src/liolib.c $LUA_DIR/src/llex.c \
+            $LUA_DIR/src/lmathlib.c $LUA_DIR/src/lmem.c $LUA_DIR/src/loadlib.c \
+            $LUA_DIR/src/lobject.c $LUA_DIR/src/lopcodes.c $LUA_DIR/src/loslib.c \
+            $LUA_DIR/src/lparser.c $LUA_DIR/src/lstate.c $LUA_DIR/src/lstring.c \
+            $LUA_DIR/src/lstrlib.c $LUA_DIR/src/ltable.c $LUA_DIR/src/ltablib.c \
+            $LUA_DIR/src/ltm.c $LUA_DIR/src/lundump.c $LUA_DIR/src/lutf8lib.c \
+            $LUA_DIR/src/lvm.c $LUA_DIR/src/lzio.c -lm
+          codesign --force --sign - "$DEST/liblua5.4.dylib"
+          printf 'liblua5.4.dylib\n' > "$DEST/lua.bundle"
+          otool -L "$DEST/liblua5.4.dylib"
+
+      # macOS GUI/image/audio/video/game are all 100% pure-Zan; only third-party
+      # SQLite and Lua native bundles remain for macos-arm64 / macos-x64.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: drivers-${{ matrix.target }}
+          path: |
+            packages/Zan.Data/src/System/Data/Sqlite/drivers/${{ matrix.target }}/
+            packages/Zan.Data/src/System/Data/Postgres/drivers/${{ matrix.target }}/
+            packages/Zan.Scripting/src/Scripting/Lua/drivers/${{ matrix.target }}/
+
+  # -------------------------------------------------------------- Windows ----
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: win-x64,   msystem: MINGW64,    prefix: mingw-w64-x86_64 }
+          - { target: win-arm64, msystem: CLANGARM64, prefix: mingw-w64-clang-aarch64 }
+    runs-on: ${{ matrix.target == 'win-arm64' && 'windows-11-arm' || 'windows-latest' }}
+    continue-on-error: ${{ matrix.target == 'win-arm64' }}
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2
+        with:
+          msystem: ${{ matrix.msystem }}
+          update: true
+          install: >-
+            ${{ matrix.prefix }}-gcc
+            ${{ matrix.prefix }}-clang
+            ${{ matrix.prefix }}-sqlite3
+            unzip
+
+      - name: Stage drivers (SQLite)
+        run: |
+          set -eux
+          P="$(cygpath -u "$MINGW_PREFIX")"
+          # SQLite: mingw ships this as libsqlite3-0.dll, but the driver
+          # manifest loads "sqlite3", so stage it as sqlite3.dll.
+          QDEST="packages/Zan.Data/src/System/Data/Sqlite/drivers/${{ matrix.target }}"
+          mkdir -p "$QDEST"
+          SQLSRC=""
+          for c in "$P"/bin/libsqlite3*.dll "$P"/bin/sqlite3.dll; do
+            [ -f "$c" ] && { SQLSRC="$c"; break; }
+          done
+          [ -n "$SQLSRC" ] || { echo "sqlite3 dll not found in $P/bin" >&2; exit 1; }
+          cp "$SQLSRC" "$QDEST/sqlite3.dll"
+          [ -f "$P/lib/libsqlite3.dll.a" ] && cp "$P/lib/libsqlite3.dll.a" "$QDEST/" || true
+          ls -la "$QDEST"
+
+      # Both Windows targets build Lua from source with the MSVC target and
+      # dynamic-CRT import libs. The VS edition/year, MSVC toolset, SDK and
+      # LLVM paths all drift per runner image, so discover them by glob
+      # instead of hardcoding a developer-machine layout.
+      - name: Stage Lua driver (MSVC target, dynamic CRT)
+        run: |
+          set -eux
+          curl -fsSL -o lua.zip "$LUA_URL"
+          sh scripts/verify_dep.sh lua.zip
+          # Same bytes as the POSIX runners' lua.tar.gz; tar handles it
+          # regardless of the .zip name (unzip would reject the gzip).
+          tar -xzf lua.zip
+          DEST="packages/Zan.Scripting/src/Scripting/Lua/drivers/${{ matrix.target }}"
+          mkdir -p "$DEST"
+          # MSVC target + dynamic CRT import libs. A statically linked CRT
+          # (libcmt/libucrt) crashes luaL_newstate in non-MSVC hosts (the
+          # runtime allocates before any host-provided heap state exists);
+          # the dynamic import libs keep Lua on the host's universal CRT,
+          # exactly like every other driver DLL.
+          if [ "${{ matrix.target }}" = win-x64 ]; then
+            TGT=x86_64-pc-windows-msvc; LIBARCH=x64; MACHINE=x64
+          else
+            TGT=aarch64-pc-windows-msvc; LIBARCH=arm64; MACHINE=arm64
+          fi
+          LLVM="$(ls -d /c/Program\ Files/Microsoft\ Visual\ Studio/*/*/VC/Tools/Llvm/*/bin 2>/dev/null | tail -1 || true)"
+          [ -d "$LLVM" ] || LLVM="/c/Program Files/LLVM/bin"
+          MSVC_ROOT="$(ls -d /c/Program\ Files/Microsoft\ Visual\ Studio/*/*/VC/Tools/MSVC 2>/dev/null | tail -1)"
+          MSVC_VER="$(ls "$MSVC_ROOT" | sort -V | tail -1)"
+          SDK_ROOT="/c/Program Files (x86)/Windows Kits/10/Lib"
+          SDK_VER="$(ls "$SDK_ROOT" | grep '^10\.' | sort -V | tail -1)"
+          LLVM="$(cygpath -m "$LLVM")"
+          MSVC="$(cygpath -m "$MSVC_ROOT/$MSVC_VER")"
+          SDK="$(cygpath -m "$SDK_ROOT/$SDK_VER")"
+          # Explicit per-file -o into luaobj/: multi-input `-c` relies on the
+          # driver's default output naming, and the VS18 image's clang left the
+          # *.obj where the shell glob couldn't see them (run 197 linked a
+          # literal '*.obj'). Naming them ourselves removes both unknowns.
+          mkdir -p luaobj
+          for f in lapi lauxlib lbaselib lcode lcorolib lctype ldblib ldebug \
+                   ldo ldump lfunc lgc linit liolib llex lmathlib lmem loadlib \
+                   lobject lopcodes loslib lparser lstate lstring lstrlib \
+                   ltable ltablib ltm lundump lutf8lib lvm lzio; do
+            "$LLVM/clang.exe" --target=$TGT -O2 -DLUA_BUILD_AS_DLL \
+              -D_CRT_SECURE_NO_WARNINGS -c "$LUA_DIR/src/$f.c" -o "luaobj/$f.obj"
+          done
+          "$LLVM/lld-link.exe" -dll -noentry -machine:$MACHINE \
+            -def:packages/Zan.Scripting/src/Scripting/Lua/lua54.def luaobj/*.obj \
+            "$MSVC/lib/$LIBARCH/msvcrt.lib" "$MSVC/lib/$LIBARCH/vcruntime.lib" \
+            "$SDK/ucrt/$LIBARCH/ucrt.lib" "$SDK/um/$LIBARCH/kernel32.Lib" \
+            -out:"$DEST/lua54.dll"
+          rm -rf luaobj
+          printf 'lua54.dll\n' > "$DEST/lua.bundle"
+          file "$DEST/lua54.dll" || true
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: drivers-${{ matrix.target }}
+          path: |
+            packages/Zan.Data/src/System/Data/Sqlite/drivers/${{ matrix.target }}/
+            packages/Zan.Data/src/System/Data/Postgres/drivers/${{ matrix.target }}/
+            packages/Zan.Scripting/src/Scripting/Lua/drivers/${{ matrix.target }}/
+
+  # -------------------------------------------------------------- Release ----
+  release:
+    # The arm64 Mac also supplies native x64 drivers when the Intel leg fails.
+    if: >-
+      always() && startsWith(github.ref, 'refs/tags/')
+      && needs.linux.result == 'success' && needs.windows.result == 'success'
+      && (needs.macos.result == 'success' || needs.macos.result == 'failure')
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-latest
+    # Publishes a GitHub Release: the one job that legitimately writes.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { path: dist }
+      - name: Verify macOS driver bundles
+        run: |
+          test -d dist/drivers-macos-arm64
+      - name: Zip per-target bundles
+        run: cd dist && for d in drivers-*; do zip -r "../$d.zip" "$d"; done
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: '*.zip'

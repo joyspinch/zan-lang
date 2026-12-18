@@ -1,0 +1,158 @@
+using Zan.Gui.Widget;
+using Zan.Gui;
+using System;
+
+namespace Zan.Gui.DataTable;
+
+// 撤销/重做日志与行事务编辑状态聚类实体。
+// 收敛原平铺在 DataTableState 中的 undo* / redo* 状态字段。
+public class DataTableUndoState {
+    // 内部只访问 [undoStart, undoEntries.Count)。外部取得过 List 时保持原引用及连续下标。
+    internal List<RowEdit> undoEntries;
+    internal int undoStart;
+    private bool exposed;
+    public List<RowEdit> undoLog {
+        get {
+            this.exposed = true;
+            this.Compact();
+            return this.undoEntries;
+        }
+        set {
+            this.exposed = true;
+            this.undoStart = 0;
+            this.undoEntries = value;
+        }
+    }
+    public List<RowEdit> redoLog;
+    private int groupLimit = 100;
+    private long byteLimit = 33554432L;
+    private long bytes;
+    private int redoDepth;
+    private int skippedGroup;
+    public int undoLimit { get { return this.groupLimit; } set { this.groupLimit = value; this.Trim(); } }
+    public long undoByteLimit { get { return this.byteLimit; } set { this.byteLimit = value; this.Trim(); } }
+    public int depth;
+    public bool undoing;
+    public int lastAddedRow;
+    public int undoGroup;
+    public int undoGroupSeq;
+
+    public DataTableUndoState() {
+        this.undoEntries = new List<RowEdit>();
+        this.redoLog = new List<RowEdit>();
+        this.undoing = false;
+        this.lastAddedRow = -1;
+        this.undoGroupSeq = 0;
+    }
+
+    // 固定记账额覆盖空值编辑和删行快照槽位。字符串按 UTF-8 计，不依赖平台指针宽度。
+    private static long Cost(RowEdit edit) {
+        long cost = 64L + edit.before.Length + edit.after.Length + edit.snapshotId.Length;
+        if (edit.kind == 2 && edit.cells != null) {
+            foreach (string cell in edit.cells) { cost = cost + 8L + cell.Length; }
+        }
+        return cost;
+    }
+
+    internal long HistoryBytes() { return this.bytes; }
+
+    private bool OverLimit() {
+        return (this.groupLimit > 0 && this.depth + this.redoDepth > this.groupLimit)
+            || (this.byteLimit > 0L && this.bytes > this.byteLimit);
+    }
+
+    private void Compact() {
+        if (this.undoStart == 0) { return; }
+        this.undoEntries.RemoveRange(0, this.undoStart);
+        this.undoStart = 0;
+    }
+
+    // 淘汰时立即释放旧引用。空前缀达到一半时才搬移存活项，每次搬移量不超过累计淘汰量。
+    private void DropPrefix(int stop) {
+        int n = this.undoEntries.Count;
+        if (!this.exposed && n >= 4096 && n - stop <= n / 4) {
+            // 大组超限或预算骤降，归还大数组。
+            List<RowEdit> kept = new List<RowEdit>(n - stop);
+            for (int i = stop; i < n; i = i + 1) { kept.Add(this.undoEntries[i]); }
+            this.undoEntries = kept;
+            this.undoStart = 0;
+            return;
+        }
+        if (this.exposed || stop >= n - stop) {
+            this.undoStart = stop;
+            this.Compact();
+            return;
+        }
+        for (int i = this.undoStart; i < stop; i = i + 1) { this.undoEntries[i] = null; }
+        this.undoStart = stop;
+    }
+
+    // 整组过大时不再记录其余单元格。重做栈只在调低预算时从头部裁剪。
+    private void TrimStack(List<RowEdit> log, bool redo) {
+        int skip = redo ? 0 : this.undoStart;
+        while (skip < log.Count && this.OverLimit()) {
+            int group = log[skip].group;
+            if (group != 0 && group == this.undoGroup) { this.skippedGroup = group; }
+            this.bytes = this.bytes - DataTableUndoState.Cost(log[skip]);
+            skip = skip + 1;
+            while (group != 0 && skip < log.Count && log[skip].group == group) {
+                this.bytes = this.bytes - DataTableUndoState.Cost(log[skip]);
+                skip = skip + 1;
+            }
+            if (redo) { this.redoDepth = this.redoDepth - 1; }
+            else { this.depth = this.depth - 1; }
+        }
+        if (redo) {
+            if (skip > 0) { log.RemoveRange(0, skip); }
+        } else if (skip > this.undoStart) { this.DropPrefix(skip); }
+    }
+
+    private void Trim() {
+        if (!this.OverLimit()) { return; }
+        this.TrimStack(this.redoLog, true);
+        this.TrimStack(this.undoEntries, false);
+    }
+
+    internal bool SkippingGroup() { return this.undoGroup != 0 && this.skippedGroup == this.undoGroup; }
+
+    internal void Record(RowEdit edit) {
+        if (this.redoLog.Count > 0) {
+            foreach (RowEdit old in this.redoLog) { this.bytes = this.bytes - DataTableUndoState.Cost(old); }
+            this.redoLog.Clear();
+            this.redoDepth = 0;
+        }
+        if (this.SkippingGroup()) { return; }
+        edit.group = this.undoGroup;
+        int n = this.undoEntries.Count;
+        if (edit.group == 0 || n == this.undoStart || this.undoEntries[n - 1].group != edit.group) {
+            this.depth = this.depth + 1;
+        }
+        this.undoEntries.Add(edit);
+        this.bytes = this.bytes + DataTableUndoState.Cost(edit);
+        this.Trim();
+    }
+
+    internal void MovedGroup(bool undo) {
+        this.depth = this.depth + (undo ? -1 : 1);
+        this.redoDepth = this.redoDepth + (undo ? 1 : -1);
+    }
+
+    internal void ClearHistory() {
+        this.depth = 0;
+        this.redoDepth = 0;
+        this.skippedGroup = 0;
+        this.bytes = 0L;
+        this.undoGroup = 0;
+        this.undoStart = 0;
+        if (!this.exposed && this.undoEntries.Count >= 4096) { this.undoEntries = new List<RowEdit>(); }
+        else { this.undoEntries.Clear(); }
+        this.redoLog.Clear();
+    }
+
+    public void Clear() {
+        this.ClearHistory();
+        this.undoing = false;
+        this.lastAddedRow = -1;
+        this.undoGroupSeq = 0;
+    }
+}

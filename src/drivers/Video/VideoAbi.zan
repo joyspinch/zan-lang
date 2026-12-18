@@ -1,0 +1,243 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using Zan.Media.Engine;
+
+namespace Zan.Drivers.Video;
+
+// C ABI bridge exporting all 27 zan_video_* symbols of src/drivers_c/video/zan_video.h.
+// The engine itself (FFmpeg dynamic loader, built-in Y4M decoder, generational
+// handle table) is the canonical pure-Zan one in packages/Zan.Media
+// (System.Media.Video.Engine.VideoEngine); this file only marshals C strings and
+// bool -> int so the same code can still be shipped as a native zan_video library.
+public static class VideoAbi {
+    private const int TextBufCap = 1024;
+
+    private static int sLock = 0;
+    private static nint sVersionCStr = (nint)0;
+    private static nint sLastErrorCStr = (nint)0;
+    // Codec names form a small closed set, so each distinct name is pinned once.
+    private static Dictionary<string, nint> sNameCStrs = null;
+
+    private static void Acquire() {
+        while (true) {
+            if (Atomic.Load(ref VideoAbi.sLock, MemoryOrder.Relaxed) == 0 &&
+                Atomic.CompareExchangeBool(ref VideoAbi.sLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+            Atomic.Pause();
+        }
+    }
+
+    private static void Release() {
+        Atomic.Store(ref VideoAbi.sLock, 0, MemoryOrder.Release);
+    }
+
+    private static void WriteCString(ref nint buf, int cap, string text) {
+        if (buf == (nint)0) {
+            buf = NativeMemory.Alloc(cap);
+            if (buf == (nint)0) {
+                return;
+            }
+        }
+        int n = text == null ? 0 : text.Length;
+        if (n >= cap) {
+            n = cap - 1;
+        }
+        if (n > 0) {
+            NativeMemory.PutString(buf, 0, text, n);
+        }
+        Marshal.WriteByte(buf, n, (byte)0);
+    }
+
+    private static nint PinnedName(string name) {
+        string key = name == null ? "" : name;
+        VideoAbi.Acquire();
+        try {
+            if (VideoAbi.sNameCStrs == null) {
+                VideoAbi.sNameCStrs = new Dictionary<string, nint>();
+            }
+            if (VideoAbi.sNameCStrs.ContainsKey(key)) {
+                return VideoAbi.sNameCStrs[key];
+            }
+            nint p = (nint)0;
+            VideoAbi.WriteCString(ref p, key.Length + 1, key);
+            VideoAbi.sNameCStrs[key] = p;
+            return p;
+        } finally {
+            VideoAbi.Release();
+        }
+    }
+
+    // ---- FFmpeg loader configuration & status ----
+
+    [Export("zan_video_set_ffmpeg_dir")]
+    public static int SetFfmpegDir(nint dirPtr) {
+        if (dirPtr == (nint)0) {
+            return 0;
+        }
+        string dir = Marshal.PtrToStringUtf8(dirPtr);
+        if (dir == null) {
+            return 0;
+        }
+        return VideoEngine.SetFfmpegDir(dir) ? 1 : 0;
+    }
+
+    [Export("zan_video_is_available")]
+    public static int IsAvailable() {
+        return VideoEngine.IsAvailable() ? 1 : 0;
+    }
+
+    [Export("zan_video_version")]
+    public static nint Version() {
+        string v = VideoEngine.Version();
+        VideoAbi.Acquire();
+        try {
+            VideoAbi.WriteCString(ref VideoAbi.sVersionCStr, VideoAbi.TextBufCap, v);
+            return VideoAbi.sVersionCStr;
+        } finally {
+            VideoAbi.Release();
+        }
+    }
+
+    [Export("zan_video_last_error")]
+    public static nint LastError() {
+        string e = VideoEngine.LastError();
+        VideoAbi.Acquire();
+        try {
+            VideoAbi.WriteCString(ref VideoAbi.sLastErrorCStr, VideoAbi.TextBufCap, e);
+            return VideoAbi.sLastErrorCStr;
+        } finally {
+            VideoAbi.Release();
+        }
+    }
+
+    // ---- Open / close ----
+
+    [Export("zan_video_open")]
+    public static nint Open(nint urlPtr) {
+        string url = urlPtr == (nint)0 ? "" : Marshal.PtrToStringUtf8(urlPtr);
+        return VideoEngine.Open(url == null ? "" : url);
+    }
+
+    [Export("zan_video_close")]
+    public static void Close(nint handle) {
+        VideoEngine.Close(handle);
+    }
+
+    // ---- Metadata queries ----
+
+    [Export("zan_video_width")]
+    public static int Width(nint handle) {
+        return VideoEngine.Width(handle);
+    }
+
+    [Export("zan_video_height")]
+    public static int Height(nint handle) {
+        return VideoEngine.Height(handle);
+    }
+
+    [Export("zan_video_duration_ms")]
+    public static long DurationMs(nint handle) {
+        return VideoEngine.DurationMs(handle);
+    }
+
+    [Export("zan_video_fps_num")]
+    public static int FpsNum(nint handle) {
+        return VideoEngine.FpsNum(handle);
+    }
+
+    [Export("zan_video_fps_den")]
+    public static int FpsDen(nint handle) {
+        return VideoEngine.FpsDen(handle);
+    }
+
+    [Export("zan_video_bitrate")]
+    public static long Bitrate(nint handle) {
+        return VideoEngine.Bitrate(handle);
+    }
+
+    [Export("zan_video_frame_count")]
+    public static long FrameCount(nint handle) {
+        return VideoEngine.FrameCount(handle);
+    }
+
+    [Export("zan_video_has_video")]
+    public static int HasVideo(nint handle) {
+        return VideoEngine.HasVideo(handle) ? 1 : 0;
+    }
+
+    [Export("zan_video_has_audio")]
+    public static int HasAudio(nint handle) {
+        return VideoEngine.HasAudio(handle) ? 1 : 0;
+    }
+
+    [Export("zan_video_audio_sample_rate")]
+    public static int AudioSampleRate(nint handle) {
+        return VideoEngine.AudioSampleRate(handle);
+    }
+
+    [Export("zan_video_audio_channels")]
+    public static int AudioChannels(nint handle) {
+        return VideoEngine.AudioChannels(handle);
+    }
+
+    [Export("zan_video_video_codec")]
+    public static nint VideoCodec(nint handle) {
+        return VideoAbi.PinnedName(VideoEngine.VideoCodec(handle));
+    }
+
+    [Export("zan_video_audio_codec")]
+    public static nint AudioCodec(nint handle) {
+        return VideoAbi.PinnedName(VideoEngine.AudioCodec(handle));
+    }
+
+    // ---- Decode / frame copy / audio / seek / one-shot extract ----
+
+    [Export("zan_video_step")]
+    public static int Step(nint handle) {
+        return VideoEngine.Step(handle);
+    }
+
+    [Export("zan_video_copy_video_argb")]
+    public static int CopyVideoArgb(nint handle, nint dst, int dstW, int dstH, int dstStride) {
+        return VideoEngine.CopyVideoArgb(handle, dst, dstW, dstH, dstStride) ? 1 : 0;
+    }
+
+    [Export("zan_video_video_pts_ms")]
+    public static long VideoPtsMs(nint handle) {
+        return VideoEngine.VideoPtsMs(handle);
+    }
+
+    [Export("zan_video_audio_pcm_ptr")]
+    public static nint AudioPcmPtr(nint handle) {
+        return VideoEngine.AudioPcmPtr(handle);
+    }
+
+    [Export("zan_video_audio_samples")]
+    public static int AudioSamples(nint handle) {
+        return VideoEngine.AudioSamples(handle);
+    }
+
+    [Export("zan_video_audio_pts_ms")]
+    public static long AudioPtsMs(nint handle) {
+        return VideoEngine.AudioPtsMs(handle);
+    }
+
+    [Export("zan_video_seek_ms")]
+    public static int SeekMs(nint handle, long targetMs) {
+        return VideoEngine.SeekMs(handle, targetMs) ? 1 : 0;
+    }
+
+    [Export("zan_video_extract_frame_argb")]
+    public static int ExtractFrameArgb(nint urlPtr, long timestampMs, nint dst, int dstW, int dstH) {
+        if (urlPtr == (nint)0) {
+            return 0;
+        }
+        string url = Marshal.PtrToStringUtf8(urlPtr);
+        if (url == null || url.Length == 0) {
+            return 0;
+        }
+        return VideoEngine.ExtractFrameArgb(url, timestampMs, dst, dstW, dstH) ? 1 : 0;
+    }
+}

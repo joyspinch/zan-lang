@@ -1,0 +1,1412 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Sema;
+
+/// <summary>
+/// Track Parse failures and explicit throws through statically resolved user calls. An edge retains only
+/// exceptions that escape its surrounding try blocks. Root 0 represents deferred work
+/// whose caller is unknown. It must never inherit a catch from registration time.
+/// </summary>
+public class ParseRiskChecker {
+    // Three observation contexts fit in an int. Process additional thrown
+    // types in batches so unrelated classes never share a catch bit.
+    private const int ContextWidth = 10;
+    private const int TypesPerPass = 6;
+    private const int AllFailures = 511;
+    private const int Reached = 512;
+    private List<int> thrownTypes = new List<int>();
+    private bool firstPass;
+    private ExceptionHandlers handlers;
+    private ReceiverDispatch dispatch;
+    private AstArena arena;
+    private SemaResult sema;
+    private StringInterner interner;
+    private DiagEngine diag;
+    private bool[] user;
+    private List<int>[] edges; // (target node, escaping mask) pairs
+    // Keep the symbol table compact. A synchronous Task factory has two exits:
+    // its call can throw immediately, and its returned task can fail later.
+    private List<List<int>> extraEdges = new List<List<int>>();
+    private Dictionary<int, int> results = new Dictionary<int, int>();
+    private List<int> consumers = new List<int>();
+    private Dictionary<int, List<int>> bindings = new Dictionary<int, List<int>>();
+    private Dictionary<int, List<int>> receiverCalls = new Dictionary<int, List<int>>();
+    private Dictionary<long, int> receiverSlots = new Dictionary<long, int>();
+    private List<int> pendingReceivers = new List<int>(); // (formal, dispatched method, invocation slot)
+    private HashSet<int> getters = new HashSet<int>();
+    private Dictionary<int, int> setters = new Dictionary<int, int>();
+    private int resultNode;
+    private List<int> sites;   // (caller symbol, call node, escaping mask) triples
+    private int parseName;
+    // A positive use is the local, return or argument node receiving a task.
+    private const int Waited = -1;
+    private const int Polled = -2;
+    private const int WriteOnly = -3;
+    private const int ReadWrite = -4;
+    private const int TemporaryHandle = -1;
+    private List<int> tasks = new List<int>(); // (local symbol, 0 for discard or TemporaryHandle, initializer)
+    private HashSet<int> taskLocals = new HashSet<int>();
+    private HashSet<int> usedTasks = new HashSet<int>();
+    private HashSet<int> changedTasks = new HashSet<int>();
+    // A straight-line write starts a new lifetime. A copy does not.
+    private Dictionary<int, int> taskBlocks = new Dictionary<int, int>();
+    private Dictionary<int, int> versions = new Dictionary<int, int>();
+    private Dictionary<int, int> aliases = new Dictionary<int, int>();
+    private HashSet<int> callbacks = new HashSet<int>();
+    // Task-returning delegates have separate invocation and completion observers.
+    private Dictionary<int, int> callbackResults = new Dictionary<int, int>();
+    private Dictionary<int, int> parseRefs = new Dictionary<int, int>(); // local -> original Parse method group
+    private Dictionary<int, int> capturedCallbacks = new Dictionary<int, int>();
+    private int enclosingLambda = -1;
+
+    // A slot is a task graph node. WhenAll observes the slots present at the
+    // call, so a later Add or replacement cannot rewrite an earlier wait.
+    private Dictionary<int, Dictionary<int, int>> batches = new Dictionary<int, Dictionary<int, int>>();
+    private Dictionary<int, int> batchScopes = new Dictionary<int, int>();
+    private List<int> batchItems = new List<int>();
+    private int branch;
+
+    public static void Check(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag,
+                             SourceMap sourceMap, List<string> entryFiles, bool strict, bool strictStrings, bool strictThrows, bool strictTasks) {
+        ParseRiskChecker c = new ParseRiskChecker();
+        c.arena = arena;
+        c.sema = sema;
+        c.dispatch = new ReceiverDispatch(arena, sema);
+        List<int> types = c.CollectTypes(sourceMap, entryFiles);
+        c.dispatch.CollectFields(c.user);
+        for (int start = 0; start == 0 || start < types.Count; start = start + TypesPerPass) {
+            ParseRiskChecker pass = new ParseRiskChecker();
+            pass.arena = arena;
+            pass.sema = sema;
+            pass.interner = interner;
+            pass.diag = diag;
+            pass.parseName = interner.Intern("Parse");
+            pass.user = c.user;
+            pass.dispatch = c.dispatch;
+            pass.dispatch.ResetBindings();
+            pass.firstPass = start == 0;
+            for (int i = start; i < types.Count && i < start + TypesPerPass; i = i + 1) {
+                pass.thrownTypes.Add(types[i]);
+            }
+            pass.handlers = new ExceptionHandlers(arena, sema, interner, pass.thrownTypes);
+            pass.Run(strict, strictStrings, strictThrows, strictTasks);
+        }
+    }
+
+    private List<int> CollectTypes(SourceMap sourceMap, List<string> entryFiles) {
+        int count = this.sema.Symbols.SymbolCount();
+        this.user = new bool[count];
+        HashSet<string> entries = new HashSet<string>();
+        for (int i = 0; i < entryFiles.Count; i = i + 1) {
+            entries.Add(Path.GetFullPath(entryFiles[i]).Replace("\\", "/"));
+        }
+        Dictionary<int, bool> files = new Dictionary<int, bool>();
+        for (int id = 1; id < count; id = id + 1) {
+            Symbol s = this.sema.Symbols.GetSymbol(id);
+            if (s.Kind == SymbolKind.Param && s.AstNodeId < 0 && s.ParentSymId > 0 && this.user[s.ParentSymId]) {
+                this.dispatch.RecordSetterValue(s);
+            }
+            if (s.Kind != SymbolKind.Method && s.Kind != SymbolKind.Ctor && s.Kind != SymbolKind.Field &&
+                s.Kind != SymbolKind.Property && s.Kind != SymbolKind.Dtor) { continue; }
+            if (s.AstNodeId < 0 || s.AstNodeId >= this.arena.NodeCount()) { continue; }
+            AstNode decl = this.arena.GetNode(s.AstNodeId);
+            int fileId = decl.Span.FileId;
+            bool include = false;
+            if (!files.TryGetValue(fileId, out include)) {
+                SourceFile sf = sourceMap.GetFile(fileId);
+                if (sf != null && !sf.Path.StartsWith("<") && !sf.Path.EndsWith(".generated.zan")) {
+                    string p = Path.GetFullPath(sf.Path).Replace("\\", "/");
+                    include = entries.Contains(p) || (!p.Contains("/stdlib/") && !p.Contains("/packages/"));
+                }
+                files[fileId] = include;
+            }
+            this.user[id] = include;
+        }
+        List<int> types = new List<int>();
+        HashSet<int> seen = new HashSet<int>();
+        for (int i = 0; i < this.arena.NodeCount(); i = i + 1) {
+            AstNode n = this.arena.GetNode(i);
+            if ((n.Kind != AstKind.ThrowStmt && n.Kind != AstKind.Assign && n.Kind != AstKind.RefExpr) || n.A < 0) { continue; }
+            bool include = false;
+            if (!files.TryGetValue(n.Span.FileId, out include) || !include) { continue; }
+            if (n.Kind != AstKind.ThrowStmt) {
+                this.dispatch.RecordWrite(n.A);
+                continue;
+            }
+            int t = this.sema.GetNodeType(n.A);
+            if (t <= 0 || !seen.Add(t)) { continue; }
+            SemaType type = this.sema.Types.GetType(t);
+            if ((type.Kind == TypeKind.Class || type.Kind == TypeKind.GenericInst) && type.SymId > 0) { types.Add(t); }
+        }
+        return types;
+    }
+
+    private void Run(bool strict, bool strictStrings, bool strictThrows, bool strictTasks) {
+        int count = this.user.Length;
+        this.edges = new List<int>[count];
+        this.sites = new List<int>();
+        for (int id = 1; id < count; id = id + 1) {
+            if (!this.user[id]) { continue; }
+            Symbol s = this.sema.Symbols.GetSymbol(id);
+            if ((s.Kind == SymbolKind.Method || s.Kind == SymbolKind.Ctor) && this.arena.GetNode(s.AstNodeId).B >= 0) {
+                this.RegisterConsumers(id, s);
+            } else if (s.Kind == SymbolKind.Property) { this.RegisterAccessors(s); }
+        }
+        for (int id = 1; id < count; id = id + 1) {
+            if (!this.user[id]) { continue; }
+            Symbol s = this.sema.Symbols.GetSymbol(id);
+            AstNode decl = this.arena.GetNode(s.AstNodeId);
+            this.dispatch.CurrentMethod = id;
+            this.resultNode = 0;
+            if (s.Kind == SymbolKind.Property) {
+                this.VisitProperty(id, decl);
+            } else if (s.Kind == SymbolKind.Field || s.Kind == SymbolKind.Dtor) {
+                this.Visit(decl.B, 0, AllFailures);
+            } else {
+                if (decl.Kind == AstKind.CtorDecl) { this.Visit(decl.A, id, AllFailures); }
+                int result = 0;
+                if (this.results.TryGetValue(id, out result)) { this.resultNode = result; }
+                bool expression = decl.B >= 0 && this.arena.GetNode(decl.B).Kind != AstKind.Block;
+                this.Visit(decl.B, id, AllFailures, expression ? this.resultNode : 0);
+            }
+        }
+        this.FinishTasks(strictTasks);
+        if (this.sites.Count == 0) { return; }
+        this.ConnectReceivers();
+        this.ConnectArguments();
+        int[] main = this.Propagate(this.sema.EntryMethodSymId > 0 ? this.sema.EntryMethodSymId : -1);
+        int[] deferred = this.Propagate(0);
+        for (int i = 0; i < this.sites.Count; i = i + 3) {
+            int caller = this.sites[i];
+            int site = this.sites[i + 1];
+            int mask = this.sites[i + 2];
+            int escapes = main[caller] & mask;
+            int unknown = deferred[caller] & mask;
+            if ((main[caller] | deferred[caller]) == 0) { unknown = mask; }
+            if (escapes == 0 && unknown == 0) { continue; }
+            int risk = escapes != 0 ? escapes : unknown;
+            if (risk >= ExceptionHandlers.FirstObject) {
+                // Do not promote an unreferenced library method to an entry point.
+                if ((main[caller] | deferred[caller]) == 0) { continue; }
+                int sym = this.sema.Types.GetType(this.sema.GetNodeType(this.arena.GetNode(site).A)).SymId;
+                string name = this.interner.Get(this.sema.Symbols.GetSymbol(sym).FullNameId);
+                string problem = "thrown " + name + (escapes != 0 ? " can escape Main" : " may escape without a known handler");
+                string fix = "catch " + name + " or a base type at the request, callback or task wait boundary";
+                SourceSpan at = this.arena.GetNode(site).Span;
+                if (strictThrows && escapes != 0) { this.diag.Error("E3113", problem, at, fix); }
+                else { this.diag.Warning("W2216", problem, at, fix); }
+                continue;
+            }
+            if (risk == ExceptionHandlers.ThrownString) {
+                SourceSpan throwSpan = this.arena.GetNode(site).Span;
+                string fix = "handle it with catch (string) or catch, or throw and handle an Exception";
+                if (strictStrings && escapes != 0) {
+                    this.diag.Error("E3112", "thrown string can escape Main. catch (Exception) does not handle strings", throwSpan, fix);
+                } else {
+                    this.diag.Warning("W2215", "thrown string may escape. catch (Exception) does not handle strings", throwSpan, fix);
+                }
+                continue;
+            }
+            string types = risk == ExceptionHandlers.ParseFailures ? "FormatException or OverflowException" :
+                (risk == ExceptionHandlers.Format ? "FormatException" : "OverflowException");
+            bool guid = this.arena.GetNode(site).Kind == AstKind.NewObj;
+            string message = (guid ? "new Guid(string)" : "Parse") + " may throw " + types +
+                (escapes != 0 ? " that escapes Main" : " without a known handler");
+            string hint = (guid ? "use Guid.TryParse" : "use TryParse") + " and handle failure, or catch " + types + " at the input boundary";
+            SourceSpan span = this.arena.GetNode(site).Span;
+            if (strict && escapes != 0) { this.diag.Error("E3110", message, span, hint); }
+            else { this.diag.Warning("W2212", message, span, hint); }
+        }
+    }
+
+    // Keep a reachability bit even when all exceptions are caught. Merge paths by
+    // union and revisit a method only when a new bit arrives (including cycles).
+    private int[] Propagate(int root) {
+        int[] state = new int[this.user.Length + this.extraEdges.Count];
+        if (root < 0 || root >= state.Length) {
+            return state;
+        }
+        List<int> queue = new List<int>();
+        state[root] = Reached | AllFailures;
+        queue.Add(root);
+        for (int i = 0; i < queue.Count; i = i + 1) {
+            int caller = queue[i];
+            List<int> calls = this.Outgoing(caller);
+            if (calls == null) { continue; }
+            for (int j = 0; j < calls.Count; j = j + 2) {
+                int dest = calls[j];
+                if (caller != 0 && this.changedTasks.Contains(dest)) { continue; }
+                int next = state[dest] | Reached | (state[caller] & calls[j + 1]);
+                if (next == state[dest]) { continue; }
+                state[dest] = next;
+                queue.Add(dest);
+            }
+        }
+        return state;
+    }
+
+    private int NewNode() {
+        int id = this.edges.Length + this.extraEdges.Count;
+        this.extraEdges.Add(new List<int>());
+        return id;
+    }
+
+    private List<int> Outgoing(int node) {
+        if (node < this.edges.Length) { return this.edges[node]; }
+        return this.extraEdges[node - this.edges.Length];
+    }
+
+    private void Edge(int caller, int dest, int mask) {
+        List<int> calls = this.Outgoing(caller);
+        if (calls == null) {
+            calls = new List<int>();
+            this.edges[caller] = calls;
+        }
+        calls.Add(dest);
+        calls.Add(mask);
+    }
+
+    private int CallbackSignature(int typeId) {
+        if (typeId <= 0) { return 0; }
+        return this.sema.Types.GetType(typeId).Kind == TypeKind.Func ? typeId :
+            this.sema.Types.ExtractDelegateFuncSig(typeId, this.sema.Symbols);
+    }
+
+    private int AddCallbackResult(int slot) {
+        int result = this.NewNode();
+        this.taskLocals.Add(result);
+        this.callbackResults[slot] = result;
+        return result;
+    }
+
+    // A property has one symbol but two independent execution paths. Use
+    // the symbol for reads and a separate graph node for writes. Only the
+    // task returned by a getter inherits the observer at the eventual wait.
+    private void RegisterAccessors(Symbol property) {
+        if ((property.Flags & (AstFlags.Virtual() | AstFlags.Override() | AstFlags.Abstract())) != 0 ||
+            this.sema.Symbols.GetSymbol(property.ParentSymId).Kind == SymbolKind.Interface) { return; }
+        AstNode decl = this.arena.GetNode(property.AstNodeId);
+        int id = property.Id;
+        if (decl.B >= 0 && this.arena.GetNode(decl.B).B >= 0) {
+            this.getters.Add(id);
+            if (this.IsTask(property.TypeId)) { this.results[id] = this.NewNode(); }
+            this.RegisterAccessorInputs(property, id);
+        }
+        if (decl.C >= 0 && this.arena.GetNode(decl.C).B >= 0) {
+            int setter = this.NewNode();
+            this.setters[id] = setter;
+            this.RegisterAccessorInputs(property, setter);
+        }
+    }
+
+    // Index parameters share a declaration between get and set. Separate
+    // their summaries so a read cannot inherit a write's receiver or catch.
+    private void RegisterAccessorInputs(Symbol property, int node) {
+        bool consumer = !property.IsStatic() && this.RegisterFields(property, node);
+        int value = node == property.Id ? 0 : this.dispatch.SetterValue(property.Id);
+        // Only the explicit indices are shared. The synthetic value already
+        // has its own unique parameter symbol and needs no extra graph node.
+        int count = property.ParamLen + (value > 0 ? 1 : 0);
+        for (int i = 0; i < count; i++) {
+            bool index = i < property.ParamLen;
+            int id = index ? this.sema.Symbols.GetParam(property.Id, i) : value;
+            Symbol param = this.sema.Symbols.GetSymbol(id);
+            if ((param.Flags & (AstFlags.Ref() | AstFlags.Out() | AstFlags.Params())) != 0 ||
+                !this.dispatch.CanRegisterParameter(param)) { continue; }
+            int slot = index ? this.NewNode() : id;
+            this.dispatch.RegisterParameter(param, index ? node : 0, slot);
+            this.receiverCalls[slot] = new List<int>();
+            consumer = true;
+        }
+        if (consumer) { this.consumers.Add(node); }
+    }
+
+    private void VisitProperty(int id, AstNode decl) {
+        this.dispatch.CurrentMethod = 0;
+        this.Visit(decl.D, 0, AllFailures);
+        if (decl.B >= 0) {
+            int getter = this.getters.Contains(id) ? id : 0;
+            this.dispatch.CurrentMethod = getter;
+            int result = 0;
+            if (this.results.TryGetValue(getter, out result)) { this.resultNode = result; }
+            int body = this.arena.GetNode(decl.B).B;
+            bool expression = body >= 0 && this.arena.GetNode(body).Kind != AstKind.Block;
+            this.Visit(body, getter, AllFailures, expression ? result : 0);
+            this.resultNode = 0;
+        }
+        if (decl.C >= 0) {
+            int setter = 0;
+            this.setters.TryGetValue(id, out setter);
+            this.dispatch.CurrentMethod = setter;
+            this.Visit(this.arena.GetNode(decl.C).B, setter, AllFailures);
+        }
+    }
+
+    private void BindAccessor(int property, int node, int id, int caller, int mask, int use) {
+        this.Edge(caller, node, mask);
+        this.BindInstance(node, 0, id, caller, mask, use);
+        AstNode access = this.arena.GetNode(id);
+        if (access.Kind != AstKind.IndexAccess) { return; }
+        for (int i = 0; i < access.ListLen; i++) {
+            int slot = this.dispatch.IndexSlot(node, this.sema.Symbols.GetParam(property, i));
+            if (slot <= 0) { continue; }
+            int source = this.dispatch.Receiver(this.arena.GetChild(id, i));
+            int observer = use > 0 ? use : (use == Waited ? caller : 0);
+            this.BindSlot(this.receiverCalls[slot], source, false, caller, mask, observer, use == Waited ? mask : AllFailures);
+        }
+    }
+
+    private void BindAccessors(int id, int caller, int mask, int use) {
+        int property = this.sema.GetNodeSymbol(id);
+        if (use != WriteOnly && this.getters.Contains(property)) {
+            this.BindAccessor(property, property, id, caller, mask, use);
+            int result = 0;
+            if (this.results.TryGetValue(property, out result)) { this.TaskEdge(use, caller, result, mask); }
+        }
+        int setter = 0;
+        if ((use == WriteOnly || use == ReadWrite) && this.setters.TryGetValue(property, out setter)) {
+            this.BindAccessor(property, setter, id, caller, mask, 0);
+        }
+    }
+
+    private void BindCall(Symbol method, int caller, int mask, int use, bool certain) {
+        if ((method.Flags & AstFlags.Async()) != 0) {
+            this.TaskEdge(use, caller, method.Id, mask);
+            return;
+        }
+        this.Edge(caller, method.Id, mask);
+        int result = 0;
+        if (this.results.TryGetValue(method.Id, out result)) { this.TaskEdge(certain ? use : 0, caller, result, mask); }
+    }
+
+    // The selected op_index_set belongs to the assignment. Its LHS still
+    // names the reader used for typing, which a plain store never executes.
+    // Match MIR's argument order and visit each expression exactly once.
+    private bool VisitIndexOperator(int id, AstNode n, int caller, int mask, int use) {
+        bool write = n.Kind == AstKind.Assign;
+        if (write && (n.Op != TokenKind.Eq || n.A < 0 || this.arena.GetNode(n.A).Kind != AstKind.IndexAccess)) { return false; }
+        if (use == WriteOnly) { return false; }
+        int dest = this.sema.GetNodeSymbol(id);
+        if (dest <= 0 || !this.user[dest]) { return false; }
+        Symbol method = this.sema.Symbols.GetSymbol(dest);
+        if (method.Kind != SymbolKind.Method) { return false; }
+        int index = write ? n.A : id;
+        AstNode access = this.arena.GetNode(index);
+        if (write) { use = 0; }
+        this.BindCall(method, caller, mask, use, true);
+        int position = 0;
+        if (method.IsStatic()) {
+            this.Visit(access.A, caller, mask, this.BindArgument(dest, position, access.A, caller, mask, use));
+            position++;
+        } else {
+            this.BindInstance(dest, 0, index, caller, mask, use);
+            this.Visit(access.A, caller, mask);
+        }
+        if (access.B >= 0) {
+            this.Visit(access.B, caller, mask, this.BindArgument(dest, position, access.B, caller, mask, use));
+            position++;
+        }
+        for (int i = 0; i < access.ListLen; i++) {
+            int arg = this.arena.GetChild(index, i);
+            this.Visit(arg, caller, mask, this.BindArgument(dest, position, arg, caller, mask, use));
+            position++;
+        }
+        if (write) { this.Visit(n.B, caller, mask, this.BindArgument(dest, position, n.B, caller, mask, 0)); }
+        return true;
+    }
+
+    private bool RegisterFields(Symbol target, int node = 0) {
+        List<int> fields = this.dispatch.InjectedFields(target);
+        if (fields == null) { return false; }
+        Dictionary<int, int> slots = new Dictionary<int, int>();
+        for (int i = 0; i < fields.Count; i = i + 1) {
+            int slot = this.NewNode();
+            slots[fields[i]] = slot;
+            this.receiverCalls[slot] = new List<int>();
+        }
+        this.dispatch.RegisterFields(target, slots, node > 0 ? node : target.Id);
+        return true;
+    }
+
+    private void RegisterConsumers(int id, Symbol method) {
+        if ((method.Flags & (AstFlags.Abstract() | AstFlags.Extern())) != 0) { return; }
+        if (method.Kind == SymbolKind.Method && (method.Flags & AstFlags.Async()) == 0) {
+            SemaType ft = this.sema.Types.GetType(method.TypeId);
+            if (ft.Kind == TypeKind.Func && this.IsTask(ft.ElemTypeId)) { this.results[id] = this.NewNode(); }
+        }
+        bool registered = method.Kind == SymbolKind.Method && !method.IsStatic() && this.RegisterFields(method);
+        if (registered) { this.consumers.Add(id); }
+        for (int i = 0; i < method.ParamLen; i = i + 1) {
+            int param = this.sema.Symbols.GetParam(id, i);
+            Symbol ps = this.sema.Symbols.GetSymbol(param);
+            if ((ps.Flags & (AstFlags.Ref() | AstFlags.Out() | AstFlags.Params())) != 0) { continue; }
+            if (this.RegisterFields(ps) && !registered) { this.consumers.Add(id); registered = true; }
+            if (this.dispatch.CanRegisterParameter(ps)) {
+                this.dispatch.RegisterParameter(ps);
+                this.receiverCalls[param] = new List<int>();
+                if (!registered) { this.consumers.Add(id); registered = true; }
+                continue;
+            }
+            if (!this.IsTask(ps.TypeId)) {
+                int sig = this.CallbackSignature(ps.TypeId);
+                if (sig <= 0) { continue; }
+                if (this.IsTask(this.sema.Types.GetType(sig).ElemTypeId)) {
+                    this.bindings[this.AddCallbackResult(param)] = new List<int>();
+                }
+                this.callbacks.Add(param);
+            }
+            this.taskLocals.Add(param);
+            this.bindings[param] = new List<int>();
+            if (!registered) { this.consumers.Add(id); registered = true; }
+        }
+    }
+
+    // A field acts as an implicit parameter of a method. Its value comes
+    // from the receiver or from an instance passed as an explicit argument.
+    private void BindInstance(int method, int param, int value, int caller, int mask, int use) {
+        Dictionary<int, int> slots = this.dispatch.Fields(param > 0 ? param : method);
+        if (slots == null || value < 0) { return; }
+        if (param == 0) {
+            AstNode access = this.arena.GetNode(value);
+            value = access.Kind == AstKind.MemberAccess || access.Kind == AstKind.IndexAccess ? access.A : -1;
+        }
+        Dictionary<int, int> values = this.dispatch.Instance(value);
+        bool asyncMethod = method < this.user.Length && (this.sema.Symbols.GetSymbol(method).Flags & AstFlags.Async()) != 0;
+        int observer = use > 0 ? use : (use == Waited ? caller : 0);
+        int waitMask = use == Waited ? mask : AllFailures;
+        foreach (int field in slots.Keys) {
+            int source = 0;
+            if (values != null) { values.TryGetValue(field, out source); }
+            this.BindSlot(this.receiverCalls[slots[field]], source, asyncMethod, caller, mask, observer, waitMask);
+        }
+    }
+
+    // Instantiate each actual argument separately. An unprotected invocation
+    // or wait at one call site must not taint another site's callback or task.
+    private int BindArgument(int method, int index, int value, int caller, int mask, int use) {
+        int param = this.sema.Symbols.GetParam(method, index);
+        List<int> calls = null;
+        if (param <= 0) { return 0; }
+        this.BindInstance(method, param, value, caller, mask, use);
+        bool receiver = this.receiverCalls.TryGetValue(param, out calls);
+        if (!receiver && !this.bindings.TryGetValue(param, out calls)) { return 0; }
+        bool asyncMethod = (this.sema.Symbols.GetSymbol(method).Flags & AstFlags.Async()) != 0;
+        int observer = use > 0 ? use : (use == Waited ? caller : 0);
+        int waitMask = use == Waited ? mask : AllFailures;
+        if (receiver) {
+            this.BindSlot(calls, this.dispatch.Receiver(value), asyncMethod, caller, mask, observer, waitMask);
+            return 0;
+        }
+        int arg = this.NewNode();
+        this.taskLocals.Add(arg);
+        this.BindSlot(calls, arg, asyncMethod, caller, mask, observer, waitMask);
+        int result = 0;
+        if (this.callbackResults.TryGetValue(param, out result)) {
+            this.BindSlot(this.bindings[result], this.AddCallbackResult(arg), asyncMethod, caller, mask, observer, waitMask);
+        }
+        return arg;
+    }
+
+    private void BindSlot(List<int> calls, int arg, bool asyncMethod, int caller, int mask, int observer, int waitMask) {
+        // (argument, body observer, body mask, returned task observer, wait mask)
+        calls.Add(arg);
+        calls.Add(asyncMethod ? observer : caller);
+        calls.Add(asyncMethod ? waitMask : mask);
+        calls.Add(observer);
+        calls.Add(waitMask);
+    }
+
+    // One summary per (parameter, member). Two members of the same interface
+    // can have different catches even when they use the same receiver.
+    private int ReceiverSlot(int param, int method) {
+        long key = ((long)param << 32) | (long)method;
+        int slot = 0;
+        if (this.receiverSlots.TryGetValue(key, out slot)) { return slot; }
+        slot = this.NewNode();
+        this.receiverSlots[key] = slot;
+        this.taskLocals.Add(slot);
+        this.bindings[slot] = new List<int>();
+        SemaType ft = this.sema.Types.GetType(this.sema.Symbols.GetSymbol(method).TypeId);
+        if (ft.Kind == TypeKind.Func && this.IsTask(ft.ElemTypeId)) {
+            this.bindings[this.AddCallbackResult(slot)] = new List<int>();
+        }
+        this.pendingReceivers.Add(param);
+        this.pendingReceivers.Add(method);
+        this.pendingReceivers.Add(slot);
+        return slot;
+    }
+
+    // Expand only members actually used. Forwarding to another parameter
+    // queues a summary once, including when a relay calls itself recursively.
+    private void ConnectReceivers() {
+        for (int i = 0; i < this.pendingReceivers.Count; i = i + 3) {
+            int param = this.pendingReceivers[i];
+            int method = this.pendingReceivers[i + 1];
+            int slot = this.pendingReceivers[i + 2];
+            int completion = 0;
+            this.callbackResults.TryGetValue(slot, out completion);
+            List<int> calls = this.receiverCalls[param];
+            // Preserve the declared target for e.g. a method used only as a delegate.
+            if (calls.Count == 0 && this.user[method]) {
+                bool delayed = (this.sema.Symbols.GetSymbol(method).Flags & AstFlags.Async()) != 0;
+                this.Edge(delayed && completion > 0 ? completion : slot, method, AllFailures);
+            }
+            for (int j = 0; j < calls.Count; j = j + 5) {
+                int source = calls[j];
+                int body = 0;
+                int result = 0;
+                if (source > 0 && this.receiverCalls.ContainsKey(source)) {
+                    body = this.ReceiverSlot(source, method);
+                    this.callbackResults.TryGetValue(body, out result);
+                } else {
+                    int impl = source > 0 ? this.dispatch.Implementation(method, source) : 0;
+                    if (impl == 0) { impl = method; }
+                    if (!this.user[impl]) { continue; }
+                    if ((this.sema.Symbols.GetSymbol(impl).Flags & AstFlags.Async()) != 0 && completion > 0) {
+                        result = impl;
+                    } else {
+                        body = impl;
+                        this.results.TryGetValue(impl, out result);
+                    }
+                }
+                if (body > 0) {
+                    this.BindSlot(this.bindings[slot], body, false, calls[j + 1], calls[j + 2], calls[j + 3], calls[j + 4]);
+                }
+                if (completion > 0 && result > 0) {
+                    this.BindSlot(this.bindings[completion], result, false, calls[j + 1], calls[j + 2], calls[j + 3], calls[j + 4]);
+                }
+            }
+        }
+    }
+
+    // A summary has one field per observation context. Within each field,
+    // Reached distinguishes a protected wait from a parameter never observed.
+    private const int BodyShift = 0;
+    private const int ReturnShift = ContextWidth;
+    private const int DeferredShift = ContextWidth * 2;
+
+    private void Flow(int[] state, List<int> queue, int src, int dest, int mask) {
+        if (src != 0 && this.changedTasks.Contains(dest)) { return; }
+        int bits = Reached | mask;
+        int next = state[dest] | (state[src] & (bits | (bits << ReturnShift) | (bits << DeferredShift)));
+        if (next == state[dest]) { return; }
+        state[dest] = next;
+        queue.Add(dest);
+    }
+
+    // Propagate through task and callback slots, stopping at method and result boundaries.
+    // Instantiate a parameter's summary at its own call sites as new bits arrive.
+    // The finite masks also handle recursive relays without recursive AST expansion.
+    private void ConnectArguments() {
+        if (this.consumers.Count == 0 || this.extraEdges.Count == 0) { return; }
+        int[] state = new int[this.edges.Length + this.extraEdges.Count];
+        List<int> queue = new List<int>();
+        int all = Reached | AllFailures;
+        state[0] = all << DeferredShift;
+        queue.Add(0);
+        for (int i = 0; i < this.consumers.Count; i = i + 1) {
+            int method = this.consumers[i];
+            state[method] = all;
+            queue.Add(method);
+            int result = 0;
+            if (this.results.TryGetValue(method, out result)) {
+                state[result] = all << ReturnShift;
+                queue.Add(result);
+            }
+            for (int j = 0; j < this.sema.Symbols.GetParamCount(method); j = j + 1) {
+                int param = this.sema.Symbols.GetParam(method, j);
+                if (this.taskLocals.Contains(param) && (!this.usedTasks.Contains(param) || this.changedTasks.Contains(param))) {
+                    this.DeferCallback(param);
+                }
+            }
+        }
+        int[] sent = new int[state.Length];
+        for (int i = 0; i < queue.Count; i = i + 1) {
+            int src = queue[i];
+            List<int> edgesFrom = this.Outgoing(src);
+            if (edgesFrom != null) {
+                for (int j = 0; j < edgesFrom.Count; j = j + 2) {
+                    int dest = edgesFrom[j];
+                    if (this.taskLocals.Contains(dest)) { this.Flow(state, queue, src, dest, edgesFrom[j + 1]); }
+                }
+            }
+            List<int> calls = null;
+            if (!this.bindings.TryGetValue(src, out calls)) { continue; }
+            int delta = state[src] & ~sent[src];
+            sent[src] = state[src];
+            for (int shift = BodyShift; shift <= DeferredShift; shift = shift + ContextWidth) {
+                if (((delta >> shift) & all) == 0) { continue; }
+                int escaping = (state[src] >> shift) & AllFailures;
+                for (int j = 0; j < calls.Count; j = j + 5) {
+                    int arg = calls[j];
+                    int offset = shift == BodyShift ? 1 : 3;
+                    int observer = shift == DeferredShift ? 0 : calls[j + offset];
+                    int mask = shift == DeferredShift ? escaping : escaping & calls[j + offset + 1];
+                    this.Edge(observer, arg, mask);
+                    // Concrete implementations are terminal targets. Their own
+                    // parameter summaries must stay independent of this caller.
+                    if (this.taskLocals.Contains(arg)) { this.Flow(state, queue, observer, arg, mask); }
+                }
+            }
+        }
+    }
+
+    private bool IsTask(int typeId) {
+        return typeId > 0 && this.sema.Types.GetType(typeId).Kind == TypeKind.Task;
+    }
+
+    private void TaskEdge(int use, int caller, int dest, int mask) {
+        if (use == Waited) { this.Edge(caller, dest, mask); }
+        else if (use > 0) { this.Edge(use, dest, AllFailures); }
+        else { this.Edge(0, dest, AllFailures); }
+    }
+
+    private void DeferCallback(int local) {
+        this.Edge(0, local, AllFailures);
+        int result = 0;
+        if (this.callbackResults.TryGetValue(local, out result)) { this.Edge(0, result, AllFailures); }
+    }
+
+    private void FinishTasks(bool strictTasks) {
+        foreach (int local in this.callbacks) {
+            if (this.bindings.ContainsKey(local)) { continue; } // Formal parameters are handled by ConnectArguments.
+            if (!this.usedTasks.Contains(local) || this.changedTasks.Contains(local)) { this.DeferCallback(local); }
+        }
+        // A cleared, overwritten or escaped element has no known observer.
+        for (int i = 0; i < this.batchItems.Count; i = i + 1) {
+            int slot = this.batchItems[i];
+            if (!this.usedTasks.Contains(slot)) { this.Edge(0, slot, AllFailures); }
+        }
+        // Copies only point to earlier definitions. Propagate uses backwards
+        // so an unused alias neither hides nor duplicates the producer's risk.
+        for (int i = this.tasks.Count - 2; i >= 0; i = i - 2) {
+            int local = this.tasks[i];
+            int source = 0;
+            if (this.aliases.TryGetValue(local, out source) && this.usedTasks.Contains(local)) {
+                this.usedTasks.Add(source);
+            }
+        }
+        for (int i = 0; i < this.tasks.Count; i = i + 2) {
+            int local = this.tasks[i];
+            // A write or ref/out invalidates the association. Keep the initializer
+            // reachable from root 0, but ignore incoming waits during propagation.
+            bool used = local > 0 && this.usedTasks.Contains(local);
+            bool alias = this.aliases.ContainsKey(local);
+            if (local > 0 && ((!used && !alias) || this.changedTasks.Contains(local))) { this.Edge(0, local, AllFailures); }
+            if (used || alias || !this.firstPass) { continue; }
+            string message = local == TemporaryHandle
+                ? "List<long> cannot keep a temporary task alive. Keep a local task or handle through the wait"
+                : "discarded task may hide failures. Await it or transfer it to a task owner";
+            SourceSpan at = this.arena.GetNode(this.tasks[i + 1]).Span;
+            if (strictTasks) { this.diag.Error("E3114", message, at); }
+            else { this.diag.Warning("W2214", message, at); }
+        }
+    }
+
+    private int Version(int symbol) {
+        int node = 0;
+        return this.versions.TryGetValue(symbol, out node) ? node : symbol;
+    }
+
+    // Run(existingTask), Spawn(existingTask) and HandleToTask(localHandle)
+    // expose the same completion. Run(Action) starts independent work.
+    private int AliasSource(int value) {
+        AstNode n = this.arena.GetNode(value);
+        if (n.Kind == AstKind.Ident) {
+            int symbol = this.sema.GetNodeSymbol(value);
+            return this.getters.Contains(symbol) ? -1 : this.Version(symbol);
+        }
+        if (n.Kind != AstKind.Call || n.ListLen != 1) { return -1; }
+        int dest = this.sema.GetNodeSymbol(value);
+        if (dest <= 0) { dest = this.sema.GetNodeSymbol(n.A); }
+        string op = this.TaskOperation(dest);
+        if (op != "Run" && op != "Spawn" && op != "HandleToTask") { return -1; }
+        int arg = this.arena.GetChild(value, 0);
+        if (this.arena.GetNode(arg).Kind == AstKind.NamedArg) { arg = this.arena.GetNode(arg).A; }
+        if (this.arena.GetNode(arg).Kind != AstKind.Ident) { return -1; }
+        int source = this.Version(this.sema.GetNodeSymbol(arg));
+        if (op == "HandleToTask") { return this.taskLocals.Contains(source) ? source : -1; }
+        return this.IsTask(this.sema.GetNodeType(arg)) && !this.getters.Contains(source) ? source : -1;
+    }
+
+    // Only user accessors and operator calls can produce a fresh task here.
+    // Reading a task from a plain array or collection is not a new producer.
+    private bool AccessorProducer(int id, AstKind kind) {
+        if (kind != AstKind.MemberAccess && kind != AstKind.Ident && kind != AstKind.IndexAccess) { return false; }
+        int dest = this.sema.GetNodeSymbol(id);
+        return this.getters.Contains(dest) || (kind == AstKind.IndexAccess && dest > 0 && this.user[dest] &&
+            this.sema.Symbols.GetSymbol(dest).Kind == SymbolKind.Method);
+    }
+
+    private bool TaskProducer(int id, AstKind kind) {
+        return kind == AstKind.Call || kind == AstKind.Ident || kind == AstKind.Ternary || this.AccessorProducer(id, kind);
+    }
+
+    private void InitTask(int node, int value, int caller, int mask) {
+        this.taskLocals.Add(node);
+        this.tasks.Add(node);
+        this.tasks.Add(value);
+        int source = this.AliasSource(value);
+        if (source >= 0) {
+            this.aliases[node] = source;
+            if (this.taskLocals.Contains(source)) { this.Edge(node, source, AllFailures); }
+            return;
+        }
+        this.Visit(value, caller, mask, node);
+    }
+
+    // Only split definitions for direct statements in the declaring block.
+    // A conditional write or ref/out escape still invalidates the association.
+    private bool TaskStatement(int block, int id, int caller, int mask) {
+        AstNode stmt = this.arena.GetNode(id);
+        if (stmt.Kind == AstKind.VarDecl) {
+            int local = this.sema.GetNodeSymbol(id);
+            if (local > 0) {
+                int typeId = this.sema.Symbols.GetSymbol(local).TypeId;
+                if (this.IsTask(typeId) || typeId == this.sema.Types.TypeI64 || this.CallbackSignature(typeId) > 0) {
+                    this.taskBlocks[local] = block;
+                }
+            }
+            return false;
+        }
+        if (stmt.Kind != AstKind.ExprStmt || stmt.A < 0) { return false; }
+        AstNode write = this.arena.GetNode(stmt.A);
+        if (write.Kind != AstKind.Assign || write.Op != TokenKind.Eq || this.arena.GetNode(write.A).Kind != AstKind.Ident) { return false; }
+        int target = this.sema.GetNodeSymbol(write.A);
+        int origin = 0;
+        if (!this.taskBlocks.TryGetValue(target, out origin) || origin != block || this.changedTasks.Contains(this.Version(target))) { return false; }
+        int targetType = this.sema.Symbols.GetSymbol(target).TypeId;
+        int signature = this.CallbackSignature(targetType);
+        if (signature > 0) {
+            int previous = this.Version(target);
+            int next = this.NewNode();
+            this.InitCallback(next, signature, write.B, caller, mask);
+            // A closure can read the shared variable after this assignment.
+            // Its definition-time binding is no longer certain.
+            int capture = 0;
+            if (this.capturedCallbacks.TryGetValue(previous, out capture)) { this.Invalidate(capture); }
+            this.versions[target] = next;
+            return true;
+        }
+        bool task = this.IsTask(targetType);
+        bool tracked = task || this.IsHandleSource(write.B);
+        if (!tracked && !this.taskLocals.Contains(this.Version(target))) { return false; }
+        int node = this.NewNode();
+        AstKind kind = this.arena.GetNode(write.B).Kind;
+        if (tracked && this.TaskProducer(write.B, kind)) {
+            this.InitTask(node, write.B, caller, mask);
+        } else { this.Visit(write.B, caller, mask); }
+        // The right side can read the previous value.
+        this.versions[target] = node;
+        return true;
+    }
+
+    // A long is a handle only if its producer is known. In particular, a
+    // synchronous long-returning method may throw while computing its value.
+    private bool IsHandleSource(int id) {
+        if (id < 0) { return false; }
+        AstNode n = this.arena.GetNode(id);
+        if (n.Kind == AstKind.NamedArg) { return this.IsHandleSource(n.A); }
+        if (this.IsTask(this.sema.GetNodeType(id))) { return true; }
+        if (n.Kind == AstKind.Ident) { return this.taskLocals.Contains(this.Version(this.sema.GetNodeSymbol(id))); }
+        if (n.Kind == AstKind.Ternary) { return this.IsHandleSource(n.B) || this.IsHandleSource(n.C); }
+        if (n.Kind != AstKind.Call || n.ListLen != 1) { return false; }
+        int dest = this.sema.GetNodeSymbol(id);
+        if (dest <= 0) { dest = this.sema.GetNodeSymbol(n.A); }
+        string op = this.TaskOperation(dest);
+        return op == "Spawn" || op == "Run";
+    }
+
+    private bool IsBatch(int typeId) {
+        if (typeId <= 0) { return false; }
+        SemaType t = this.sema.Types.GetType(typeId);
+        if (t.Kind == TypeKind.Array) { return t.Rank == 1 && this.IsTask(t.ElemTypeId); }
+        return t.Kind == TypeKind.GenericInst && t.SymId > 0 && t.ArgLen == 1 &&
+            (this.IsTask(this.sema.Types.GetTypeArg(typeId, 0)) || this.sema.Types.GetTypeArg(typeId, 0) == this.sema.Types.TypeI64) &&
+            this.interner.Get(this.sema.Symbols.GetSymbol(t.SymId).FullNameId) == "System.Collections.Generic.List";
+    }
+
+    // List<long> stores only the generation token. A temporary task can
+    // retire at the end of Add, before even a protected WhenAll can bind.
+    private void CheckTemporaryHandle(int id, AstNode n) {
+        AstNode member = this.arena.GetNode(n.A);
+        if (member.Kind != AstKind.MemberAccess || member.A < 0 || this.interner.Get(member.NameId) != "Add") { return; }
+        int list = this.sema.GetNodeType(member.A);
+        if (!this.IsBatch(list) || this.sema.Types.GetType(list).Kind != TypeKind.GenericInst ||
+            this.sema.Types.GetTypeArg(list, 0) != this.sema.Types.TypeI64) { return; }
+        int arg = this.arena.GetChild(id, 0);
+        AstNode value = this.arena.GetNode(arg);
+        if (value.Kind == AstKind.NamedArg) { arg = value.A; value = this.arena.GetNode(arg); }
+        if (value.Kind != AstKind.Call || !this.IsHandleSource(arg)) { return; }
+        if (this.AliasSource(arg) >= 0) { return; }
+        this.tasks.Add(TemporaryHandle);
+        this.tasks.Add(arg);
+    }
+
+    private void StoreItem(Dictionary<int, int> slots, int index, int expr, int caller, int mask) {
+        // Ordinary List<long> values occupy an index, not a task graph node.
+        if (this.sema.GetNodeType(expr) == this.sema.Types.TypeI64 && !this.IsHandleSource(expr)) {
+            slots[index] = 0;
+            this.Visit(expr, caller, mask);
+            return;
+        }
+        int slot = this.NewNode();
+        this.taskLocals.Add(slot);
+        this.batchItems.Add(slot);
+        slots[index] = slot;
+        this.Visit(expr, caller, mask, slot);
+    }
+
+    // Array lengths and constructor arguments are evaluated immediately.
+    // Only initializer elements carry the future failures of this batch.
+    private bool InitBatch(int id, int caller, int mask, int local, int use) {
+        AstNode n = this.arena.GetNode(id);
+        if (n.Kind != AstKind.NewArray && n.Kind != AstKind.ArrayInit && n.Kind != AstKind.NewObj) { return false; }
+        Dictionary<int, int> slots = new Dictionary<int, int>();
+        if (local > 0) {
+            this.batches[local] = slots;
+            this.batchScopes[local] = this.branch;
+        }
+        if (n.Kind == AstKind.NewObj) {
+            for (int i = 0; i < n.ListLen; i = i + 1) { this.Visit(this.arena.GetChild(id, i), caller, mask); }
+            if (n.B < 0) { return true; }
+            id = n.B;
+            n = this.arena.GetNode(id);
+        } else {
+            this.Visit(n.B, caller, mask);
+            this.Visit(n.C, caller, mask);
+        }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int elem = this.arena.GetChild(id, i);
+            if (local > 0) { this.StoreItem(slots, i, elem, caller, mask); }
+            else { this.Visit(elem, caller, mask, use); }
+        }
+        return true;
+    }
+
+    private bool ObserveBatch(int id, int caller, int mask, int use, bool any) {
+        AstNode arg = this.arena.GetNode(id);
+        if (arg.Kind == AstKind.NamedArg) { return this.ObserveBatch(arg.A, caller, mask, use, any); }
+        if (arg.Kind == AstKind.Ident) {
+            Dictionary<int, int> slots = null;
+            if (!this.batches.TryGetValue(this.sema.GetNodeSymbol(id), out slots)) { return false; }
+            // WhenAny(Task[]) just polls for completion. Keep the array
+            // available for a subsequent WhenAll without claiming a handler.
+            if (any && this.sema.Types.GetType(this.sema.GetNodeType(id)).Kind == TypeKind.Array) { return true; }
+            foreach (int slot in slots.Values) {
+                if (slot == 0) { continue; }
+                this.usedTasks.Add(slot);
+                this.TaskEdge(use, caller, slot, mask);
+            }
+            return true;
+        }
+        int typeId = this.sema.GetNodeType(id);
+        if (!this.IsBatch(typeId) || (any && this.sema.Types.GetType(typeId).Kind == TypeKind.Array)) { return false; }
+        return this.InitBatch(id, caller, mask, 0, use);
+    }
+
+    private bool BatchWrite(int id, AstNode n, int caller, int mask) {
+        AstNode target = this.arena.GetNode(n.A);
+        bool call = n.Kind == AstKind.Call;
+        if (target.Kind != (call ? AstKind.MemberAccess : AstKind.IndexAccess) || target.A < 0 ||
+            this.arena.GetNode(target.A).Kind != AstKind.Ident) { return false; }
+        int local = this.sema.GetNodeSymbol(target.A);
+        Dictionary<int, int> slots = null;
+        if (!this.batches.TryGetValue(local, out slots) || this.batchScopes[local] != this.branch) { return false; }
+        if (call) {
+            if (this.sema.Types.GetType(this.sema.Symbols.GetSymbol(local).TypeId).Kind != TypeKind.GenericInst) { return false; }
+            string name = this.interner.Get(target.NameId);
+            if (name == "Clear" && n.ListLen == 0) { slots.Clear(); return true; }
+            if (name != "Add" || n.ListLen != 1) { return false; }
+            this.StoreItem(slots, slots.Count, this.arena.GetChild(id, 0), caller, mask);
+            return true;
+        }
+        if (target.ListLen != 1 || n.Op != TokenKind.Eq) { return false; }
+        int index = this.arena.GetChild(n.A, 0);
+        AstNode key = this.arena.GetNode(index);
+        // A single loop fill of a fresh array is unambiguous. Mixed dynamic
+        // writes can replace arbitrary earlier slots, so drop the association.
+        if (key.Kind == AstKind.LitInt && key.IntVal >= 0L && key.IntVal <= 2147483647L && !slots.ContainsKey(-1)) {
+            this.StoreItem(slots, (int)key.IntVal, n.B, caller, mask);
+        } else if (slots.Count == 0) {
+            this.Visit(index, caller, mask);
+            this.StoreItem(slots, -1, n.B, caller, mask);
+        } else { return false; }
+        return true;
+    }
+
+    private string TaskOperation(int dest) {
+        if (dest <= 0) { return ""; }
+        Symbol method = this.sema.Symbols.GetSymbol(dest);
+        if (method.Kind != SymbolKind.Method || method.ParentSymId <= 0) { return ""; }
+        string name = this.interner.Get(method.NameId);
+        bool join = name == "WhenAll" || name == "WhenAny";
+        if (!join && name != "WaitAll" && name != "JoinNew" && name != "JoinBind" && name != "JoinWait" && name != "JoinWaitOwned" &&
+            name != "Run" && name != "Spawn" && name != "HandleToTask" &&
+            name != "IsDone" && name != "CheckCompleted" && name != "Release" && name != "Cancel") { return ""; }
+        string owner = this.interner.Get(this.sema.Symbols.GetSymbol(method.ParentSymId).FullNameId);
+        if (owner == "System.Task" || (join && owner == "System.TaskJoin")) { return name; }
+        return "";
+    }
+
+    // A local join observes the handles bound before its wait. Reuse the batch
+    // slots so later bindings cannot retroactively affect an earlier observation.
+    private bool BindJoin(int id, int caller, int mask) {
+        int entry = this.arena.GetChild(id, 0);
+        if (this.arena.GetNode(entry).Kind != AstKind.Ident) { return false; }
+        int local = this.sema.GetNodeSymbol(entry);
+        Dictionary<int, int> slots = null;
+        if (!this.batches.TryGetValue(local, out slots) || this.batchScopes[local] != this.branch) { return false; }
+        this.StoreItem(slots, slots.Count, this.arena.GetChild(id, 1), caller, mask);
+        this.Visit(this.arena.GetChild(id, 2), caller, mask);
+        return true;
+    }
+
+    private void InitCallback(int slot, int signature, int value, int caller, int mask) {
+        AstNode n = this.arena.GetNode(value);
+        if (this.firstPass && (n.Kind == AstKind.MemberAccess || n.Kind == AstKind.Ident)) {
+            int sym = this.sema.GetNodeSymbol(value);
+            int parser = -1;
+            if (n.NameId == this.parseName && this.ParseMask(-1, n, sym) != 0) { this.parseRefs[slot] = value; }
+            else if (this.parseRefs.TryGetValue(this.Version(sym), out parser)) { this.parseRefs[slot] = parser; }
+        }
+        if (this.IsTask(this.sema.Types.GetType(signature).ElemTypeId)) { this.AddCallbackResult(slot); }
+        this.callbacks.Add(slot);
+        this.taskLocals.Add(slot);
+        this.Visit(value, caller, mask, slot);
+    }
+
+    private void Invalidate(int target) {
+        if (!this.taskLocals.Contains(target)) { return; }
+        this.changedTasks.Add(target);
+        int result = 0;
+        if (this.callbackResults.TryGetValue(target, out result)) { this.changedTasks.Add(result); }
+    }
+
+    // A copied delegate keeps its old value. A lambda reads the captured
+    // variable when invoked. Only the latter loses its binding on reassignment.
+    private int CaptureSlot(int symbol, int local) {
+        int decl = this.sema.Symbols.GetSymbol(symbol).AstNodeId;
+        if (decl < 0 || this.arena.GetNode(decl).Span.Start >= this.arena.GetNode(this.enclosingLambda).Span.Start) {
+            return local;
+        }
+        int slot = 0;
+        if (this.capturedCallbacks.TryGetValue(local, out slot)) { return slot; }
+        slot = this.NewNode();
+        this.capturedCallbacks[local] = slot;
+        this.taskLocals.Add(slot);
+        this.callbacks.Add(slot);
+        this.usedTasks.Add(local);
+        this.Edge(slot, local, AllFailures);
+        int result = 0;
+        if (this.callbackResults.TryGetValue(local, out result)) {
+            this.Edge(this.AddCallbackResult(slot), result, AllFailures);
+        }
+        return slot;
+    }
+
+    // task.Read() binds the receiver to parameter zero. Extensions.Read(task)
+    // already includes that parameter in its ordinary argument list.
+    private int ExtensionReceiver(int method, AstNode call) {
+        if (method <= 0 || call.Kind != AstKind.Call || call.A < 0) { return -1; }
+        AstNode member = this.arena.GetNode(call.A);
+        if (member.Kind != AstKind.MemberAccess || member.A < 0) { return -1; }
+        Symbol target = this.sema.Symbols.GetSymbol(method);
+        if (!target.IsStatic() || target.ParamLen == 0) { return -1; }
+        int param = this.sema.Symbols.GetParam(method, 0);
+        if ((this.sema.Symbols.GetSymbol(param).Flags & AstFlags.ThisParam()) == 0) { return -1; }
+        int receiver = this.sema.GetNodeSymbol(member.A);
+        return receiver > 0 && this.sema.Symbols.GetSymbol(receiver).IsTypeSymbol() ? -1 : member.A;
+    }
+
+    private void VisitLambda(int id, AstNode n, int caller, int mask, int use) {
+        int savedBranch = this.branch;
+        int savedLambda = this.enclosingLambda;
+        int savedResult = this.resultNode;
+        this.branch = id;
+        this.enclosingLambda = id;
+        this.resultNode = 0;
+        int returned = 0;
+        if (use > 0) { this.callbackResults.TryGetValue(use, out returned); }
+        if ((n.Flags & AstFlags.Async()) != 0) {
+            // Even a throw before the first suspension is stored in the task.
+            this.Visit(n.A, returned, AllFailures);
+        } else if (use == Waited) {
+            this.Visit(n.A, caller, mask);
+        } else if (use > 0) {
+            this.resultNode = returned;
+            this.Visit(n.A, use, AllFailures, this.arena.GetNode(n.A).Kind == AstKind.Block ? 0 : returned);
+        } else { this.Visit(n.A, 0, AllFailures); }
+        this.branch = savedBranch;
+        this.enclosingLambda = savedLambda;
+        this.resultNode = savedResult;
+    }
+
+    private void Visit(int id, int caller, int mask, int use = 0, bool callee = false) {
+        if (id < 0 || id >= this.arena.NodeCount()) { return; }
+        AstNode n = this.arena.GetNode(id);
+        if (n.Kind == AstKind.MethodDecl || n.Kind == AstKind.ClassDecl || n.Kind == AstKind.StructDecl) { return; }
+        if (n.Kind == AstKind.NameOf) { return; }
+        if (n.Kind == AstKind.LambdaExpr) {
+            int outerScope = this.dispatch.Scope;
+            this.dispatch.Scope = id;
+            this.VisitLambda(id, n, caller, mask, use);
+            this.dispatch.Scope = outerScope;
+            return;
+        }
+        if (n.Kind == AstKind.ReturnStmt && this.resultNode > 0) {
+            this.Visit(n.A, caller, mask, this.resultNode);
+            return;
+        }
+        if (n.Kind == AstKind.Ternary && use != 0) {
+            this.Visit(n.A, caller, mask);
+            this.Visit(n.B, caller, mask, use);
+            this.Visit(n.C, caller, mask, use);
+            return;
+        }
+        if (n.Kind == AstKind.TryStmt) {
+            this.Visit(n.A, caller, mask & this.handlers.Escaping(id, n));
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                AstNode cc = this.arena.GetNode(this.arena.GetChild(id, i));
+                this.Visit(cc.B, caller, mask);
+                this.Visit(cc.C, caller, mask);
+            }
+            this.Visit(n.B, caller, mask);
+            return;
+        }
+        if (n.Kind == AstKind.ThrowStmt && n.A >= 0 && mask != 0) {
+            int t = this.sema.GetNodeType(n.A);
+            int risk = this.firstPass && t == this.sema.Types.TypeString ? ExceptionHandlers.ThrownString : 0;
+            for (int i = 0; i < this.thrownTypes.Count; i = i + 1) {
+                if (t == this.thrownTypes[i]) { risk = ExceptionHandlers.FirstObject << i; break; }
+            }
+            // A catch variable may be wider than the original thrown type.
+            // Rethrows already propagates the original site through this catch.
+            if ((mask & risk) != 0 && !this.handlers.IsRethrow(id)) {
+                this.sites.Add(caller);
+                this.sites.Add(id);
+                this.sites.Add(risk);
+            }
+        }
+        if (n.Kind == AstKind.VarDecl && n.B >= 0) {
+            int local = this.sema.GetNodeSymbol(id);
+            AstNode initializer = this.arena.GetNode(n.B);
+            AstKind init = initializer.Kind;
+            int sig = local > 0 ? this.CallbackSignature(this.sema.Symbols.GetSymbol(local).TypeId) : 0;
+            if (sig > 0) {
+                this.InitCallback(local, sig, n.B, caller, mask);
+                return;
+            }
+            if (local > 0 && init == AstKind.Call && this.sema.Symbols.GetSymbol(local).TypeId == this.sema.Types.TypeI64) {
+                int method = this.sema.GetNodeSymbol(n.B);
+                if (method <= 0) { method = this.sema.GetNodeSymbol(this.arena.GetNode(n.B).A); }
+                if (this.TaskOperation(method) == "JoinNew") {
+                    this.batches[local] = new Dictionary<int, int>();
+                    this.batchScopes[local] = this.branch;
+                }
+            }
+            if (local > 0 && (init == AstKind.NewArray || init == AstKind.ArrayInit || init == AstKind.NewObj) &&
+                this.IsBatch(this.sema.Symbols.GetSymbol(local).TypeId) && this.InitBatch(n.B, caller, mask, local, 0)) { return; }
+            if (local > 0 && this.TaskProducer(n.B, init) &&
+                (this.IsTask(this.sema.Symbols.GetSymbol(local).TypeId) ||
+                 (this.sema.Symbols.GetSymbol(local).TypeId == this.sema.Types.TypeI64 && this.IsHandleSource(n.B)))) {
+                this.InitTask(local, n.B, caller, mask);
+                return;
+            }
+        }
+        if (n.Kind == AstKind.Call && n.ListLen == 1 && n.A >= 0) { this.CheckTemporaryHandle(id, n); }
+        if (this.batches.Count > 0) {
+            if ((n.Kind == AstKind.Call || n.Kind == AstKind.Assign) && n.A >= 0 && this.BatchWrite(id, n, caller, mask)) { return; }
+            if (n.Kind == AstKind.MemberAccess && n.A >= 0 && this.arena.GetNode(n.A).Kind == AstKind.Ident &&
+                this.batches.ContainsKey(this.sema.GetNodeSymbol(n.A))) {
+                string name = this.interner.Get(n.NameId);
+                if (name == "Length" || name == "Count") { return; }
+            }
+            // Aliasing, ref/out, reassignment or arbitrary calls may mutate the batch.
+            if (n.Kind == AstKind.Ident) { this.batches.Remove(this.sema.GetNodeSymbol(id)); }
+        }
+        if ((n.Kind == AstKind.Assign || n.Kind == AstKind.RefExpr) && n.A >= 0) {
+            this.Invalidate(this.Version(this.sema.GetNodeSymbol(n.A)));
+        }
+        // A null check neither invokes a callback nor observes a task.
+        if (n.Kind == AstKind.Binary && (n.Op == TokenKind.EqEq || n.Op == TokenKind.BangEq)) {
+            int other = this.arena.GetNode(n.A).Kind == AstKind.LitNull ? n.B :
+                (this.arena.GetNode(n.B).Kind == AstKind.LitNull ? n.A : -1);
+            if (other >= 0 && this.arena.GetNode(other).Kind == AstKind.Ident &&
+                this.taskLocals.Contains(this.Version(this.sema.GetNodeSymbol(other)))) { return; }
+        }
+        if (n.Kind == AstKind.Ident && !this.taskLocals.IsEmpty()) {
+            int symbol = this.sema.GetNodeSymbol(id);
+            int local = this.Version(symbol);
+            if (this.taskLocals.Contains(local)) {
+                if (use != Polled) {
+                    if (this.enclosingLambda >= 0 && this.callbacks.Contains(local)) {
+                        local = this.CaptureSlot(symbol, local);
+                    }
+                    this.usedTasks.Add(local);
+                    // A direct delegate call executes now. Passing it to an
+                    // unknown registrar must not inherit the registration try.
+                    this.TaskEdge(callee && this.callbacks.Contains(local) ? Waited : use, caller, local, mask);
+                    int result = 0;
+                    if (this.callbackResults.TryGetValue(local, out result)) {
+                        int target = 0;
+                        if (callee) { this.TaskEdge(use, caller, result, mask); }
+                        else if (use > 0 && this.callbackResults.TryGetValue(use, out target)) {
+                            this.Edge(target, result, AllFailures);
+                        } else { this.Edge(0, result, AllFailures); }
+                    }
+                }
+                return;
+            }
+        }
+        if (n.Kind == AstKind.Call && n.ListLen == 1 && this.parseRefs.Count > 0 &&
+            n.A >= 0 && this.arena.GetNode(n.A).Kind == AstKind.Ident) {
+            int local = this.Version(this.sema.GetNodeSymbol(n.A));
+            int parser = 0;
+            if (this.parseRefs.TryGetValue(local, out parser)) {
+                // A known literal can narrow the method group's failures, but
+                // evaluating the argument still uses the original handler mask.
+                int risk = this.ParseMask(id, this.arena.GetNode(parser), this.sema.GetNodeSymbol(parser));
+                this.Visit(n.A, caller, mask & risk, Waited, true);
+                this.Visit(this.arena.GetChild(id, 0), caller, mask);
+                return;
+            }
+        }
+        if (n.Kind == AstKind.MemberAccess && this.IsTask(this.sema.GetNodeType(n.A))) {
+            string member = this.interner.Get(n.NameId);
+            if (member == "Result" || (callee && member == "Wait")) {
+                this.Visit(n.A, caller, mask, Waited);
+                return;
+            }
+            if (member == "IsCompleted") {
+                this.Visit(n.A, caller, mask, Polled);
+                return;
+            }
+        }
+        int discarded = n.Kind == AstKind.ExprStmt ? n.A : (use == Polled ? id : -1);
+        if (discarded >= 0 && this.IsTask(this.sema.GetNodeType(discarded))) {
+            AstKind kind = this.arena.GetNode(discarded).Kind;
+            if (this.AccessorProducer(discarded, kind)) {
+                this.tasks.Add(0);
+                this.tasks.Add(discarded);
+            }
+        }
+        if (discarded >= 0 && this.arena.GetNode(discarded).Kind == AstKind.Call) {
+            // Polling or dropping a second view is not an observation. The
+            // original producer remains responsible for any diagnostic.
+            if (this.AliasSource(discarded) >= 0) { return; }
+            int method = this.sema.GetNodeSymbol(discarded);
+            if (method <= 0) { method = this.sema.GetNodeSymbol(this.arena.GetNode(discarded).A); }
+            if (this.IsTask(this.sema.GetNodeType(discarded)) || this.TaskOperation(method) == "Spawn" ||
+                (method > 0 && (this.sema.Symbols.GetSymbol(method).Flags & AstFlags.Async()) != 0)) {
+                this.tasks.Add(0);
+                this.tasks.Add(discarded);
+            }
+        }
+        if ((n.Kind == AstKind.Assign || n.Kind == AstKind.IndexAccess) && this.VisitIndexOperator(id, n, caller, mask, use)) { return; }
+        // A simple store passes the RHS as the implicit setter value. A
+        // compound store passes the computed result, never the RHS itself.
+        if (n.Kind == AstKind.Assign && n.Op == TokenKind.Eq && n.A >= 0 && n.B >= 0 && this.setters.Count > 0) {
+            int value = this.dispatch.SetterValue(this.sema.GetNodeSymbol(n.A));
+            List<int> calls = null;
+            if (value > 0 && this.receiverCalls.TryGetValue(value, out calls)) {
+                this.BindSlot(calls, this.dispatch.Receiver(n.B), false, caller, mask, 0, AllFailures);
+            }
+        }
+        int forwardedUse = 0;
+        int targetMethod = 0;
+        if (n.Kind == AstKind.Call || n.Kind == AstKind.NewObj) {
+            int dest = this.sema.GetNodeSymbol(id);
+            if (dest <= 0 && n.Kind == AstKind.Call) { dest = this.sema.GetNodeSymbol(n.A); }
+            if (n.Kind == AstKind.Call && n.ListLen >= 1) {
+                string op = this.TaskOperation(dest);
+                if (op == "WhenAll" || op == "WaitAll") {
+                    forwardedUse = use;
+                    if (op == "WaitAll") {
+                        // WaitAll catches every original failure and throws a new
+                        // AggregateException. Argument evaluation still uses mask.
+                        forwardedUse = this.NewNode();
+                        this.Edge(caller, forwardedUse, 0);
+                    }
+                    // WaitAll(batch, timeout, token) observes only the batch.
+                    // The remaining arguments execute synchronously at the call.
+                    if ((n.ListLen == 1 || op == "WaitAll") &&
+                        this.ObserveBatch(this.arena.GetChild(id, 0), caller, mask, forwardedUse, false)) {
+                        for (int i = 1; i < n.ListLen; i = i + 1) {
+                            this.Visit(this.arena.GetChild(id, i), caller, mask);
+                        }
+                        return;
+                    }
+                } else if (n.ListLen == 1) {
+                    if (op == "WhenAny" || op == "JoinWait" || op == "JoinWaitOwned") {
+                        if (this.ObserveBatch(this.arena.GetChild(id, 0), caller, mask, use, op == "WhenAny")) { return; }
+                    } else if (op == "Run" || op == "Spawn" || op == "HandleToTask") {
+                        forwardedUse = use == Polled ? 0 : use;
+                    } else if (op == "IsDone" || op == "CheckCompleted" || op == "Release" || op == "Cancel") {
+                        // These operations do not rethrow. Do not add a second,
+                        // unprotected wait to a handle joined inside a try.
+                        forwardedUse = Polled;
+                    }
+                } else if (op == "JoinBind" && n.ListLen == 3 && this.BindJoin(id, caller, mask)) { return; }
+            }
+            bool certain = true;
+            int parameter = 0;
+            if (n.Kind == AstKind.Call) { dest = this.dispatch.Resolve(n.A, dest, out certain, out parameter); }
+            if (parameter > 0) {
+                int slot = this.ReceiverSlot(parameter, dest);
+                this.Edge(caller, slot, mask);
+                int completion = 0;
+                if (this.callbackResults.TryGetValue(slot, out completion)) { this.TaskEdge(use, caller, completion, mask); }
+            } else if (dest > 0 && this.user[dest]) {
+                Symbol s = this.sema.Symbols.GetSymbol(dest);
+                if (s.Kind == SymbolKind.Method || s.Kind == SymbolKind.Ctor) {
+                    this.BindCall(s, caller, mask, use, certain);
+                    if (certain && this.consumers.Count > 0) {
+                        targetMethod = dest;
+                        if (n.Kind == AstKind.Call) { this.BindInstance(dest, 0, n.A, caller, mask, use); }
+                    }
+                }
+            }
+            if (this.firstPass && (mask & ExceptionHandlers.ParseFailures) != 0 && n.ListLen == 1) {
+                int risk = 0;
+                if (n.Kind == AstKind.NewObj) { risk = this.GuidMask(id, dest); }
+                else if (n.A >= 0 && this.arena.GetNode(n.A).NameId == this.parseName) {
+                    risk = this.ParseMask(id, this.arena.GetNode(n.A), dest);
+                }
+                if ((risk & mask) != 0) {
+                    this.sites.Add(caller);
+                    this.sites.Add(id);
+                    this.sites.Add(risk & mask);
+                }
+            }
+        }
+        if ((n.Kind == AstKind.MemberAccess || n.Kind == AstKind.Ident || n.Kind == AstKind.IndexAccess) &&
+            (!this.getters.IsEmpty() || this.setters.Count > 0)) {
+            this.BindAccessors(id, caller, mask, use);
+        }
+        if (!callee && (n.Kind == AstKind.MemberAccess || n.Kind == AstKind.Ident)) {
+            int refId = this.sema.GetNodeSymbol(id);
+            if (this.firstPass && n.NameId == this.parseName) {
+                int risk = this.ParseMask(-1, n, refId);
+                if (risk != 0) {
+                    // Method group creation never runs Parse. Only a known
+                    // invocation or a deferred observer can see its failures.
+                    int source = this.NewNode();
+                    this.TaskEdge(use, caller, source, mask);
+                    this.sites.Add(source);
+                    this.sites.Add(id);
+                    this.sites.Add(risk);
+                }
+            }
+            bool certain = true;
+            int parameter = 0;
+            if (n.Kind == AstKind.MemberAccess) { refId = this.dispatch.Resolve(id, refId, out certain, out parameter); }
+            if (parameter > 0) {
+                int slot = this.ReceiverSlot(parameter, refId);
+                this.TaskEdge(use, caller, slot, mask);
+                int completion = 0;
+                if (this.callbackResults.TryGetValue(slot, out completion)) {
+                    int target = 0;
+                    if (use > 0) { this.callbackResults.TryGetValue(use, out target); }
+                    this.Edge(target, completion, AllFailures);
+                }
+            } else if (refId > 0 && this.user[refId] && this.sema.Symbols.GetSymbol(refId).Kind == SymbolKind.Method) {
+                int target = 0;
+                if (use > 0) { this.callbackResults.TryGetValue(use, out target); }
+                bool delayed = (this.sema.Symbols.GetSymbol(refId).Flags & AstFlags.Async()) != 0;
+                if (certain) { this.BindInstance(refId, 0, id, use > 0 ? use : 0, AllFailures, target); }
+                this.TaskEdge(delayed && target > 0 ? target : use, caller, refId, mask);
+                int result = 0;
+                if (this.results.TryGetValue(refId, out result)) { this.Edge(certain ? target : 0, result, AllFailures); }
+            }
+        }
+        int outer = this.branch;
+        int scope = this.dispatch.Scope;
+        if (n.Kind == AstKind.DeferStmt) { this.dispatch.Scope = id; }
+        if (n.Kind == AstKind.Block) { this.dispatch.EnterBlock(id, n.ListLen); }
+        if (n.Kind == AstKind.IfStmt || n.Kind == AstKind.SwitchStmt || n.Kind == AstKind.DeferStmt) { this.branch = id; }
+        int operandUse = n.Kind == AstKind.AwaitExpr ? Waited : (n.Kind == AstKind.NamedArg ? use : 0);
+        if (n.Kind == AstKind.Assign) { operandUse = n.Op == TokenKind.Eq ? WriteOnly : ReadWrite; }
+        if (n.Kind == AstKind.Unary && (n.Op == TokenKind.PlusPlus || n.Op == TokenKind.MinusMinus)) { operandUse = ReadWrite; }
+        if (n.Kind == AstKind.Call && n.A >= 0 && this.arena.GetNode(n.A).Kind == AstKind.Ident &&
+            this.callbackResults.ContainsKey(this.Version(this.sema.GetNodeSymbol(n.A)))) { operandUse = use; }
+        int receiver = this.ExtensionReceiver(targetMethod, n);
+        if (receiver >= 0) {
+            this.Visit(receiver, caller, mask, this.BindArgument(targetMethod, 0, receiver, caller, mask, use));
+        } else { this.Visit(n.A, caller, mask, operandUse, n.Kind == AstKind.Call); }
+        this.Visit(n.B, caller, mask);
+        this.Visit(n.C, caller, mask);
+        this.Visit(n.D, caller, mask);
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            // Only the task itself is forwarded. Calls evaluating its arguments
+            // still throw at creation time, under the original lexical mask.
+            int argUse = forwardedUse;
+            int child = this.arena.GetChild(id, i);
+            if (targetMethod > 0) { argUse = this.BindArgument(targetMethod, receiver >= 0 ? i + 1 : i, child, caller, mask, use); }
+            if (n.Kind == AstKind.Block && this.TaskStatement(id, child, caller, mask)) { continue; }
+            this.Visit(child, caller, mask, argUse);
+            if (n.Kind == AstKind.Block) { this.dispatch.AfterStatement(child); }
+        }
+        this.dispatch.Scope = scope;
+        this.branch = outer;
+    }
+
+    private int GuidMask(int id, int dest) {
+        if (dest <= 0) { return 0; }
+        Symbol ctor = this.sema.Symbols.GetSymbol(dest);
+        if (ctor.Kind != SymbolKind.Ctor || ctor.ParentSymId <= 0 || ctor.ParamLen != 1 ||
+            this.sema.Symbols.GetSymbol(this.sema.Symbols.GetParam(dest, 0)).TypeId != this.sema.Types.TypeString ||
+            this.interner.Get(this.sema.Symbols.GetSymbol(ctor.ParentSymId).FullNameId) != "System.Guid") { return 0; }
+        AstNode arg = this.arena.GetNode(this.arena.GetChild(id, 0));
+        if (arg.Kind == AstKind.NamedArg) { arg = this.arena.GetNode(arg.A); }
+        if (arg.Kind != AstKind.LitString) { return ExceptionHandlers.Format; }
+        Guid value;
+        return Guid.TryParse(this.interner.Get(arg.NameId), out value) ? 0 : ExceptionHandlers.Format;
+    }
+
+    private int ParseMask(int id, AstNode fn, int dest) {
+        string owner = "";
+        if (dest > 0) {
+            Symbol method = this.sema.Symbols.GetSymbol(dest);
+            if (method.Kind != SymbolKind.Method || method.ParentSymId <= 0) { return 0; }
+            owner = this.interner.Get(this.sema.Symbols.GetSymbol(method.ParentSymId).FullNameId);
+        } else if (fn.Kind == AstKind.MemberAccess) {
+            // Intrinsic primitive calls can have a type but no method symbol.
+            int t = this.sema.GetNodeType(fn.A);
+            if (t == this.sema.Types.TypeI32) { owner = "System.Int32"; }
+            if (t == this.sema.Types.TypeI64) { owner = "System.Int64"; }
+            if (t == this.sema.Types.TypeF32) { owner = "System.Single"; }
+            if (t == this.sema.Types.TypeF64) { owner = "System.Double"; }
+            if (t == this.sema.Types.TypeBool) { owner = "System.Boolean"; }
+        }
+        bool integer = owner == "System.Int32" || owner == "System.Int64";
+        if (!integer && owner != "System.Single" && owner != "System.Double" &&
+            owner != "System.Boolean" && owner != "System.DateTime") { return 0; }
+        if (id < 0) { return integer ? ExceptionHandlers.ParseFailures : ExceptionHandlers.Format; }
+        AstNode arg = this.arena.GetNode(this.arena.GetChild(id, 0));
+        if (arg.Kind == AstKind.NamedArg) { arg = this.arena.GetNode(arg.A); }
+        if (arg.Kind != AstKind.LitString) { return integer ? ExceptionHandlers.ParseFailures : ExceptionHandlers.Format; }
+        string text = this.interner.Get(arg.NameId);
+        if (integer) {
+            long value = 0L;
+            int status = Int64.TryParseStatus(text, out value);
+            if (status == 1) { return ExceptionHandlers.Format; }
+            if (status == 2 || (owner == "System.Int32" && (value < -2147483648L || value > 2147483647L))) { return ExceptionHandlers.Overflow; }
+            return 0;
+        }
+        if (owner == "System.Boolean") {
+            bool flag = false;
+            return Boolean.TryParse(text, out flag) ? 0 : ExceptionHandlers.Format;
+        }
+        if (owner == "System.DateTime") {
+            DateTime date;
+            return DateTime.TryParse(text, out date) ? 0 : ExceptionHandlers.Format;
+        }
+        double number = 0.0;
+        return Double.TryParse(text, out number) ? 0 : ExceptionHandlers.Format;
+    }
+}

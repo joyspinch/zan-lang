@@ -1,0 +1,292 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+using Zan.Data.Orm;
+using Zan.Json;
+using System.Text;
+using Zan.Web;
+using Zan.Mvc;
+using Zan.Mvc.Admin;
+using Zan.Mvc.AdminUi;
+using Zan.Mvc.Model.Lic;
+using Zan.Mvc.Model;
+
+namespace Zan.Mvc.Admin.Lic;
+
+/* /admin/lic/grants 账号授权管理（纯 JSON AdminUI SPA 协议）：
+ * 给 sys_user 账号发放/调整某产品的授权（期限、设备数、在线座位），也可停用。*/
+[Route("admin/lic/grants/[action]")]
+[Custom(Authorization = CustomAuthorization.Grant)]
+[Description("账号授权")]
+public class Grants : LicAdminController {
+    static ListPage ScreenDef(string productOpts) {
+        return ListPage.Of()
+            .Text("账号", "kw", "account", "按账号搜索")
+            .Select("产品", "product", "productId", productOpts)
+            .TbarAdd("发放授权", "/admin/lic/grants/form")
+            .Col("id", "ID", "num", "75")
+            .Col("productName", "产品", "text", "150")
+            .Col("subject", "账号", "text", "150")
+            .Col("durationText", "期限", "text", "90")
+            .Col("expiresText", "到期状态", "text", "110")
+            .Col("maxDevices", "设备上限", "text", "90")
+            .Col("maxSeats", "在线座位", "text", "90")
+            .Tag("disabled", "状态", "0=有效|ok,1=停用|off", "85")
+            .Col("sourceText", "来源", "text", "160")
+            .Col("createdAt", "创建时间", "time", "120")
+            .OpsEdit("/admin/lic/grants/form")
+            .Ops("切换状态", "/admin/lic/grants/status", "确认切换该授权启停状态吗？", "id={id}&disabled={nextDisabled}", "u")
+            .OpsDel("/admin/lic/grants/delete", "确认删除该授权及其在线会话吗？");
+    }
+
+    static FormPage FormDef(string productOpts) {
+        return FormPage.Of("/admin/lic/grants/save")
+            .Text("账号", "account").Req().OnlyNew().Ph("请输入 sys_user 用户名")
+            .Select("产品", "productId", productOpts).Req()
+            .Select("授权期限", "durationDays", "30=按月(30天),90=按季(90天),365=按年(365天),0=终身").Val("365")
+            .Num("设备上限", "maxDevices").Val("1").Min(0).Ph("0 表示不限")
+            .Num("在线座位上限", "maxSeats").Val("0").Min(0).Ph("0 表示不限");
+    }
+
+    [HttpGet]
+    [Route("/admin/lic/grants")]
+    [Custom(IsMenu = true, Icon = "mdi:account-key", Perm = PermBit.View)]
+    [Description("账号授权")]
+    async void Index() {
+        await this.Conf();
+    }
+
+    [HttpPut]
+    [Custom(Perm = PermBit.View)]
+    [Description("账号授权表格配置")]
+    public async void Conf() {
+        string opts = "";
+        if (this.DbReady()) {
+            List<Zan.Mvc.Model.Lic.Product> products = await this.Product
+                .OrderBy(a => a.id).ToListAsync();
+            opts = Grants.ProductOptions(products, false);
+        }
+        CrudOps.Conf(this, Grants.ScreenDef(opts));
+    }
+
+    [HttpPost]
+    [Custom(Perm = PermBit.View)]
+    [Description("账号授权列表数据")]
+    public async void List() {
+        if (!this.DataReady()) { return; }
+        ListQuery q = this.PagedAny("id", 20);
+        string kw = q.Kw();
+        int productId = this.InAnyInt("product", 0);
+        List<Zan.Mvc.Model.Lic.Product> products = await this.Product
+            .OrderBy(a => a.id).ToListAsync();
+
+        long now = WebApp.NowSeconds();
+        int total = await this.LicenseGrant
+            .WhereIf(kw.Length > 0, a => a.account.Contains(kw))
+            .WhereIf(productId > 0, a => a.productId == productId)
+            .CountAsync();
+        List<Zan.Mvc.Model.Lic.LicenseGrant> rows = await this.LicenseGrant
+            .WhereIf(kw.Length > 0, a => a.account.Contains(kw))
+            .WhereIf(productId > 0, a => a.productId == productId)
+            .OrderByDescending(a => a.id)
+            .Skip(q.Skip()).Take(q.Limit()).ToListAsync();
+
+        JsonWriter w = new JsonWriter();
+        w.WriteStartArray();
+        for (int i = 0; i < rows.Count; i = i + 1) {
+            Zan.Mvc.Model.Lic.LicenseGrant g = rows[i];
+            w.WriteStartObject();
+            w.WriteProperty("id", g.id);
+            w.WriteProperty("productId", g.productId);
+            w.WriteProperty("productName", Grants.ProductName(products, g.productId));
+            w.WriteProperty("subject", Fmt.Dash(g.account));
+            w.WriteProperty("durationText", Grants.DurationText(g.durationDays));
+            w.WriteProperty("expiresText", Grants.ExpiresText(g.expiresAt, now));
+            w.WriteProperty("maxDevices", g.maxDevices == 0 ? "不限" : Convert.ToString(g.maxDevices));
+            w.WriteProperty("maxSeats", g.maxSeats == 0 ? "不限" : Convert.ToString(g.maxSeats));
+            w.WriteProperty("disabled", Convert.ToString(g.disabled));
+            w.WriteProperty("nextDisabled", g.disabled == 1 ? 0 : 1);
+            w.WriteProperty("sourceText", g.codeId > 0 ? "激活码 " + g.codeTail : "后台发放");
+            w.WriteProperty("createdAt", Fmt.Day(g.createdAt));
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+        AdminUiProtocol.WriteListData(this, total, w.ToString());
+    }
+
+    [HttpPut]
+    [Custom(Perm = PermBit.Create | PermBit.Update)]
+    [Description("授权表单配置")]
+    public async void FormConf() {
+        string opts = "";
+        if (this.DbReady()) {
+            List<Zan.Mvc.Model.Lic.Product> products = await this.Product
+                .Where(a => a.status == 1).OrderBy(a => a.id).ToListAsync();
+            opts = Grants.ProductOptions(products, true);
+        }
+        CrudOps.FormConf(this, Grants.FormDef(opts), "授权");
+    }
+
+    [HttpPost]
+    [Custom(Perm = PermBit.View)]
+    [Description("授权编辑回显")]
+    public async void Edit() {
+        if (!this.DataReady()) { return; }
+        int id = this.InAnyInt("id", 0);
+        Zan.Mvc.Model.Lic.LicenseGrant g = await this.LicenseGrant
+            .Where(a => a.id == id).FirstAsync();
+        if (g == null) { this.Fail(404, "0404", "授权不存在"); return; }
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("id", g.id);
+        w.WriteProperty("account", g.account);
+        w.WriteProperty("productId", Convert.ToString(g.productId));
+        w.WriteProperty("durationDays", Convert.ToString(g.durationDays));
+        w.WriteProperty("maxDevices", g.maxDevices);
+        w.WriteProperty("maxSeats", g.maxSeats);
+        w.WriteEndObject();
+        AdminUiProtocol.Ok(this, w.ToString());
+    }
+
+    [HttpPost]
+    [Custom(Perm = PermBit.Create | PermBit.Update)]
+    [Description("保存授权")]
+    async void Save() {
+        if (!this.DataReady()) { return; }
+        int id = this.InAnyInt("id", 0);
+        int productId = this.InAnyInt("productId", 0);
+        int durationDays = this.InAnyInt("durationDays", 0);
+        int maxDevices = this.InAnyInt("maxDevices", 0);
+        int maxSeats = this.InAnyInt("maxSeats", 0);
+        if (maxDevices < 0) { maxDevices = 0; }
+        if (maxSeats < 0) { maxSeats = 0; }
+        Zan.Mvc.Model.Lic.Product p = await this.Product
+            .Where(a => a.id == productId).FirstAsync();
+        if (p == null) { this.Fail(404, "0404", "产品不存在"); return; }
+        long now = WebApp.NowSeconds();
+
+        if (id > 0) {
+            Zan.Mvc.Model.Lic.LicenseGrant have = await this.LicenseGrant
+                .Where(a => a.id == id).FirstAsync();
+            if (have == null) { this.Fail(404, "0404", "授权不存在"); return; }
+            long expires = durationDays > 0
+                ? have.createdAt + (long)durationDays * 86400 : 0;
+            int n = await this.LicenseGrant.Update()
+                .Set(a => a.durationDays, durationDays)
+                .Set(a => a.expiresAt, expires)
+                .Set(a => a.maxDevices, maxDevices)
+                .Set(a => a.maxSeats, maxSeats)
+                .Where(a => a.id == id).ExecuteAffrowsAsync();
+            await this.Note("调整授权",
+                "#" + Convert.ToString(id) + " " + p.productId, n > 0, "");
+            this.Saved("授权已调整");
+            return;
+        }
+
+        string account = this.NeedAny("account", "账号");
+        SysUser user = await this.SysUser
+            .Where(a => a.username == account).FirstAsync();
+        if (user == null) { this.Fail(404, "0404", "账号 " + account + " 不存在"); return; }
+        Zan.Mvc.Model.Lic.LicenseGrant clash = await this.LicenseGrant
+            .Where(a => a.productId == productId && a.userId == user.id)
+            .FirstAsync();
+        if (clash != null) {
+            this.Fail(400, "0004", "该账号已有本产品授权（#" +
+                Convert.ToString(clash.id) + "），请调整那一行");
+            return;
+        }
+        long expires2 = durationDays > 0 ? now + (long)durationDays * 86400 : 0;
+        Zan.Mvc.Model.Lic.LicenseGrant g = new Zan.Mvc.Model.Lic.LicenseGrant();
+        g.productId = productId;
+        g.codeId = 0;
+        g.userId = user.id;
+        g.account = account;
+        g.durationDays = durationDays;
+        g.expiresAt = expires2;
+        g.maxDevices = maxDevices;
+        g.maxSeats = maxSeats;
+        g.disabled = 0;
+        g.codeTail = "";
+        g.note = "后台发放";
+        g.createdAt = now;
+        int newId = await this.LicenseGrant.Insert(g).ExecuteIdentityAsync();
+        await this.Note("发放授权",
+            p.productId + " -> " + account, newId > 0, "");
+        this.Saved("授权已发放");
+    }
+
+    [HttpPost]
+    [Custom(Perm = PermBit.Update)]
+    [Description("启用或停用授权")]
+    async void Status() {
+        if (!this.DataReady()) { return; }
+        int id = this.InAnyInt("id", 0);
+        int disabled = this.InAnyInt("disabled", 0);
+        if (disabled != 0) { disabled = 1; }
+        int n = await this.LicenseGrant.Update()
+            .Set(a => a.disabled, disabled)
+            .Where(a => a.id == id).ExecuteAffrowsAsync();
+        await this.Note("启用或停用授权", "#" + Convert.ToString(id),
+            n > 0, disabled == 1 ? "停用" : "启用");
+        this.Saved(disabled == 1 ? "授权已停用，其会话心跳将被拒绝"
+            : "授权已启用");
+    }
+
+    [HttpPost]
+    [Custom(Perm = PermBit.Delete)]
+    [Description("删除授权")]
+    async void Delete() {
+        if (!this.DataReady()) { return; }
+        int id = this.InAnyInt("id", 0);
+        Zan.Mvc.Model.Lic.LicenseGrant g = await this.LicenseGrant
+            .Where(a => a.id == id).FirstAsync();
+        if (g == null) { this.Fail(404, "0404", "授权不存在"); return; }
+        int _s = await this.LicenseSession.Delete()
+            .Where(a => a.grantId == id).ExecuteAffrowsAsync();
+        int n = await this.LicenseGrant.Delete()
+            .Where(a => a.id == id).ExecuteAffrowsAsync();
+        await this.Note("删除授权",
+            "#" + Convert.ToString(id) + " " + g.account, n > 0, "");
+        this.Saved("授权已删除，其在线会话已一并释放");
+    }
+
+    static string ProductOptions(List<Zan.Mvc.Model.Lic.Product> products, bool withSlug) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < products.Count; i = i + 1) {
+            if (i > 0) { sb.Append(","); }
+            sb.Append(Convert.ToString(products[i].id));
+            sb.Append("=");
+            sb.Append(products[i].name);
+            if (withSlug) {
+                sb.Append(" (");
+                sb.Append(products[i].productId);
+                sb.Append(")");
+            }
+        }
+        return sb.ToString();
+    }
+
+    static string ProductName(List<Zan.Mvc.Model.Lic.Product> products,
+                              int productId) {
+        for (int i = 0; i < products.Count; i = i + 1) {
+            if (products[i].id == productId) { return products[i].name; }
+        }
+        return "#" + Convert.ToString(productId);
+    }
+
+    static string DurationText(int days) {
+        if (days == 0) { return "终身"; }
+        if (days == 30) { return "按月"; }
+        if (days == 90) { return "按季"; }
+        if (days == 365) { return "按年"; }
+        return Convert.ToString(days) + " 天";
+    }
+
+    static string ExpiresText(long expiresAt, long now) {
+        if (expiresAt == 0) { return "终身"; }
+        if (expiresAt <= now) { return "已过期"; }
+        int days = (int)((expiresAt - now) / 86400);
+        if (days < 1) { return "不足 1 天"; }
+        return "剩 " + Convert.ToString(days) + " 天";
+    }
+}

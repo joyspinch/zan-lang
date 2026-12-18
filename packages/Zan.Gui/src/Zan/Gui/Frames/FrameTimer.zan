@@ -1,0 +1,80 @@
+using System;
+using System.Threading;
+
+namespace Zan.Gui.Frames;
+
+// 供帧线程独占定时器。Stop 等该线程退出后才销毁中断信号量。
+internal sealed class FrameTimer : IDisposable {
+    private Semaphore interrupt;
+#if ZAN_FRAME_TRACE
+    internal long ArmedUs;
+    internal long ReturnedUs;
+#endif
+#if WINDOWS
+    [DllImport("kernel32", EntryPoint = "CreateWaitableTimerExW")]
+    private static extern nint CreateTimer(nint attributes, nint name, int flags, int access);
+    [DllImport("kernel32", EntryPoint = "SetWaitableTimer")]
+    private static extern int Arm(nint timer, ref long due, int period, nint callback, nint arg, int resume);
+    [DllImport("kernel32", EntryPoint = "WaitForMultipleObjects")]
+    private static extern int WaitAny(int count, nint handles, int all, int timeout);
+    [DllImport("kernel32", EntryPoint = "CloseHandle")]
+    private static extern int Close(nint handle);
+
+    private nint[] handles = new nint[2];
+#endif
+
+    public FrameTimer(Semaphore interrupt) {
+        this.interrupt = interrupt;
+#if WINDOWS
+        handles[0] = interrupt.Handle;
+#if ZAN_FRAME_TRACE
+        if (Environment.GetEnvironmentVariable("ZAN_FRAME_MS_WAIT") == "1") { return; }
+#endif
+        // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, SYNCHRONIZE | TIMER_MODIFY_STATE
+        handles[1] = CreateTimer(0, 0, 2, 0x100002);
+#endif
+    }
+
+    // 返回请求的等待时长供诊断使用。始终重新检查绝对截止时间，避免累积误差。
+    public int Wait(int delayUs) {
+#if WINDOWS
+        if (this.TryWait(delayUs)) { return delayUs; }
+#endif
+        int ms = (delayUs + 999) / 1000;
+        interrupt.WaitOne(ms);
+#if ZAN_FRAME_TRACE
+        ReturnedUs = Stopwatch.GetMicroseconds();
+        ArmedUs = 0;
+#endif
+        return ms * 1000;
+    }
+
+#if WINDOWS
+    // 相对时间用负的 100 ns 单位。取消优先于到时。旧系统或调用失败时交还普通等待路径。
+    private bool TryWait(int delayUs) {
+        if (handles[1] == 0) { return false; }
+        long due = -10L * delayUs;
+        if (Arm(handles[1], ref due, 0, 0, 0, 0) != 0) {
+#if ZAN_FRAME_TRACE
+            ArmedUs = Stopwatch.GetMicroseconds();
+#endif
+            int result = WaitAny(2, (nint)handles, 0, -1);
+#if ZAN_FRAME_TRACE
+            ReturnedUs = Stopwatch.GetMicroseconds();
+#endif
+            if (result == 0 || result == 1) { return true; }
+        }
+        this.Dispose();
+        return false;
+    }
+#endif
+
+    public void Dispose() {
+#if WINDOWS
+        if (handles[1] != 0) {
+            Close(handles[1]);
+            handles[1] = 0;
+        }
+#endif
+    }
+}

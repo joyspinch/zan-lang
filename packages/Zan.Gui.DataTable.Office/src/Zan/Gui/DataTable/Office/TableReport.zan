@@ -1,0 +1,211 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using Zan.Gui.DataTable;
+using Zan.Office.Core;
+using Zan.Xlsx;
+
+namespace Zan.Gui.DataTable.Office;
+
+// 两个出口共用同一个行遍历器。直接写文件时只保存布局，明细不会进入 Sheet。
+internal class ReportOutput {
+    internal Workbook book;
+    internal Sheet sheet;
+    internal XlsxRowWriter stream;
+    internal List<int> visible;
+    internal List<int> styles = new List<int>();
+    internal int header;
+    internal int subtotal;
+    internal int count;
+    private int row;
+    private int col;
+
+    internal void Begin(int level, bool hidden, bool collapsed) {
+        this.col = 0;
+        this.row = this.row + 1;
+        if (level > 7) { level = 7; }
+        if (this.stream != null) { this.stream.BeginRow(level, hidden, collapsed); return; }
+        Row line = this.sheet.EnsureRow(this.row - 1);
+        line.outlineLevel = level;
+        line.hidden = hidden;
+        line.collapsed = collapsed;
+    }
+
+    internal void Cell(CellValue value, int style) {
+        if (this.stream != null) { this.stream.WriteCell(value, style); return; }
+        if (!value.IsBlank()) { this.sheet.SetCellValue(this.row - 1, this.col, value); }
+        if (style > 0) { this.sheet.SetCellStyleCore(this.row - 1, this.col, style); }
+        this.col = this.col + 1;
+    }
+}
+
+// 生成独立可打印的报表。Excel 默认把大纲小计放在明细下方，收起时仍保留明细。
+public static class TableReport {
+    static int ReportStyle(Workbook book, bool header) {
+        CellStyle style = new CellStyle();
+        style.bold = true;
+        style.fillColor = header ? Argb.FromRgb(38, 72, 105) : Argb.FromRgb(226, 237, 248);
+        if (header) { style.fontColor = Argb.White(); }
+        return book.styles.Intern(style);
+    }
+
+    static CellValue ReadCell(List<DataColumn> cols, DataSource src, int row, int col) {
+        DataColumn column = cols[col];
+        if (column.formula.Length > 0) {
+            double v = 0.0;
+            if (DataTable.FormulaTryReal(cols, src, row, col, out v)) { return CellValue.Number(v); }
+            return CellValue.Blank();
+        }
+        string text = src.CellText(row, col);
+        if (text == "") { return CellValue.Blank(); }
+        if (column.isBool) { return CellValue.Bool(src.CellBool(row, col)); }
+        if (column.numeric && !column.isDate) {
+            return CellValue.Number(column.decimals > 0 ? src.CellReal(row, col) : (double)src.CellNum(row, col));
+        }
+        return CellValue.Text(text);
+    }
+
+    static void SummaryRow(ReportOutput output, DataTableState st, GroupRow group, bool hidden) {
+        output.Begin(group == null ? 0 : group.level, hidden, group != null && group.collapsed);
+        List<int> visible = output.visible;
+        bool labelled = false;
+        for (int p = 0; p < visible.Count; p = p + 1) {
+            int c = visible[p];
+            string text = "";
+            if (group == null) { text = st.summaryText[c]; }
+            else if ((st.groupReport == null || st.groupReport.ShowLevel(group.level))
+                     && c < group.aggregates.Count && group.aggregates[c] != null) { text = group.aggregates[c].text; }
+            if (!labelled && text == "") {
+                text = group == null ? DataTable.T("Total", "总计") : group.label + " (" + group.count.ToString() + ")";
+                labelled = true;
+            }
+            output.Cell(text == "" ? CellValue.Blank() : CellValue.Text(text), output.subtotal);
+        }
+    }
+
+    static bool SkipSubtotal(DataTableState st, GroupRow group) {
+        return !group.collapsed && group.count == 1 && st.groupReport != null && st.groupReport.hideSingle;
+    }
+
+    static ReportOutput Prepare(DataTableState st, List<DataColumn> cols, DataSource src) {
+        if (!src.CanExport() || !src.DataComplete()) { return null; }
+        DataTable.EnsureInit(st, cols, src);
+        DataTable.Recompute(st, cols, src);
+        List<int> visible = DataTable.VisibleOrder(st, cols);
+        if (visible.Count == 0 || visible.Count > Sheet.MaxCols || !src.CanExport() || !src.DataComplete()) { return null; }
+        long count = (long)st.order.Count + (st.showSummary ? 2 : 1);
+        for (int i = 0; i < st.groups.Count; i = i + 1) {
+            if (!TableReport.SkipSubtotal(st, st.groups[i])) { count = count + 1L; }
+        }
+        if (count > (long)Sheet.MaxRows) { return null; }
+        Workbook book = new Workbook();
+        Sheet sh = book.SheetAt(0);
+        if (sh == null) { return null; }
+        book.RenameSheet(sh.id, "Report");
+        ReportOutput output = new ReportOutput();
+        output.count = (int)count;
+        output.visible = visible;
+        output.book = book;
+        output.sheet = sh;
+        output.header = TableReport.ReportStyle(book, true);
+        output.subtotal = TableReport.ReportStyle(book, false);
+        sh.freezeRows = 1;
+        for (int p = 0; p < visible.Count; p = p + 1) {
+            int c = visible[p];
+            DataColumn column = cols[c];
+            if (DataTable.IsPinned(st, c) && p == sh.freezeCols) { sh.freezeCols = p + 1; }
+            sh.SetColWidthCore(p, (double)st.colWidths[c] / 7.0 + 2.0);
+            int sid = 0;
+            if (column.numeric && column.decimals > 0) {
+                CellStyle style = new CellStyle();
+                style.numberFormat = "0.";
+                for (int k = 0; k < column.decimals && k < 15; k = k + 1) { style.numberFormat = style.numberFormat + "0"; }
+                sid = book.styles.Intern(style);
+            }
+            output.styles.Add(sid);
+        }
+        book.SetPrintTitlesCore(sh, 0, 0, -1, -1);
+        return output;
+    }
+
+    static bool WriteRows(ReportOutput output, DataTableState st, List<DataColumn> cols, DataSource src) {
+        int data = DataTable.DataRevision(st);
+        int edit = st.contentRevision;
+        int query = DataTable.QueryRevision(st);
+        int view = DataTable.ViewRevision(st);
+        int sourceRows = src.RowCount();
+        WorkbookSource source = src as WorkbookSource;
+        Sheet original = source == null ? null : source.CurrentSheet();
+        int revision = original == null ? 0 : original.dataRevision;
+        List<int> visible = output.visible;
+        output.Begin(0, false, false);
+        for (int p = 0; p < visible.Count; p = p + 1) {
+            output.Cell(CellValue.Text(cols[visible[p]].title), output.header);
+        }
+        List<GroupRow> stack = new List<GroupRow>();
+        int next = 0;
+        int collapsed = 0;
+        for (int i = 0; i < st.order.Count; i = i + 1) {
+            while (next < st.groups.Count && st.groups[next].start == i) {
+                if (st.groups[next].collapsed) { collapsed = collapsed + 1; }
+                stack.Add(st.groups[next]);
+                next = next + 1;
+            }
+            if (!src.CanExport()) { return false; }
+            int index = st.order[i];
+            output.Begin(stack.Count, collapsed > 0, false);
+            for (int p = 0; p < visible.Count; p = p + 1) {
+                if (!src.CellReady(index, visible[p])) { return false; }
+                output.Cell(TableReport.ReadCell(cols, src, index, visible[p]), output.styles[p]);
+            }
+            while (stack.Count > 0) {
+                GroupRow group = stack[stack.Count - 1];
+                if (group.start + group.count != i + 1) { break; }
+                stack.RemoveAt(stack.Count - 1);
+                if (group.collapsed) { collapsed = collapsed - 1; }
+                if (TableReport.SkipSubtotal(st, group)) { continue; }
+                TableReport.SummaryRow(output, st, group, collapsed > 0);
+            }
+        }
+        if (st.showSummary) { TableReport.SummaryRow(output, st, null, false); }
+        return src.CanExport() && src.DataComplete() && sourceRows == src.RowCount()
+            && data == DataTable.DataRevision(st) && edit == st.contentRevision
+            && query == DataTable.QueryRevision(st) && view == DataTable.ViewRevision(st)
+            && (source == null || (original != null && original == source.CurrentSheet() && revision == original.dataRevision));
+    }
+
+    public static Workbook Create(DataTableState st, List<DataColumn> cols, DataSource src) {
+        ReportOutput output = TableReport.Prepare(st, cols, src);
+        if (output == null || !TableReport.WriteRows(output, st, cols, src)) { return null; }
+        return output.book;
+    }
+
+    // 同步直出，复用已计算的行序与分组。调用期间须保持数据源和表格状态只读。
+    public static bool SaveXlsx(DataTableState st, List<DataColumn> cols, DataSource src, string path,
+                                OfficeFileVersion expected, out string error) {
+        error = "";
+        ReportOutput output = TableReport.Prepare(st, cols, src);
+        if (output == null) {
+            error = DataTable.T("Report unavailable or exceeds worksheet limits", "报表不可导出或超出工作表限制");
+            return false;
+        }
+        XlsxWriter writer = new XlsxWriter();
+        bool saved = writer.SaveRowsFile(output.book, path, expected, output.count, output.visible.Count, (XlsxRowWriter rows) => {
+            output.stream = rows;
+            if (!TableReport.WriteRows(output, st, cols, src)) {
+                throw new IOException(DataTable.T("Report changed or unavailable", "报表已变更或数据不可用"));
+            }
+        });
+        error = writer.error;
+        return saved;
+    }
+
+    public static bool SaveXlsx(Workbook book, string path, OfficeFileVersion expected, out string error) {
+        error = "";
+        if (book == null) { error = DataTable.T("No report", "没有可导出的报表"); return false; }
+        XlsxWriter writer = new XlsxWriter();
+        bool saved = writer.SaveFile(book, path, expected);
+        error = writer.error;
+        return saved;
+    }
+}

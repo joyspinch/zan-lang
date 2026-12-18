@@ -1,0 +1,269 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Core.App;
+using Zan.Gui.Backend;
+using System.Collections.Generic;
+namespace Zan.Gui;
+public partial class App {
+    public Control rootControl;
+    int inputRootGeneration;
+    int inputRootChangeTicket;
+    Control capturedPointerControl;
+    bool capturedDragGesture;
+    bool capturedMultipleButtons;
+    Control lastHoveredControl;
+    Control lastPointerControl;
+    Control pointerDownTarget;
+    private int pointerButton = -1;
+    private int suppressedButtons;
+    long ignoredButtonSequence = -1;
+    // The retained tree tracks one press/drag at a time. Keep a chord's other
+    // buttons out of that gesture, even if they are released after its owner.
+    bool TakeSuppressedRelease(int kind) {
+        if (kind != 3 || suppressedButtons == 0) { return false; }
+        int button = window.EventButton();
+        if (button < 0 || button > 2) { return false; }
+        int bit = 1 << button;
+        if ((suppressedButtons & bit) == 0) { return false; }
+        suppressedButtons = suppressedButtons & ~bit;
+        return true;
+    }
+    bool RejectPointerButton(int kind) {
+        if (kind != 2 && kind != 3) { return false; }
+        int button = window.EventButton();
+        if (button < 0 || button > 2) { return false; }
+        bool conflict = pointerButton >= 0 && pointerButton != button && !(capturedMultipleButtons && button != 2);
+        if (kind == 2) {
+            int bit = 1 << button;
+            if (conflict) { suppressedButtons = suppressedButtons | bit; }
+            else { suppressedButtons = suppressedButtons & ~bit; }
+        }
+        return conflict;
+    }
+    void BeginButtonPress(Control target, int button) {
+        pointerButton = button;
+        pointerDownTarget = target;
+    }
+    void ClearButtonPress() {
+        if (pointerDownTarget != null) { pointerDownTarget.ClearPointerPressPath(this); }
+        pointerDownTarget = null;
+        pointerButton = -1;
+    }
+    Control gestureOriginControl;
+    Control routedDragSource;
+    bool routedDragStarted;
+    long pressSnapshotSequence;
+    bool pressSnapshotSequenceValid;
+    int pointerGestureTicket;
+    weak Control retainedLongPressOwner;
+    weak Control retainedLongPressRoot;
+    int retainedLongPressTicket;
+    int retainedLongPressRootGeneration;
+    int retainedLongPressPointerType;
+    bool retainedLongPressReserved;
+    int routedWindowGestureTicket;
+    bool routedWindowDispatchComplete;
+    bool RetainedLongPressOwnsGesture() { return retainedLongPressReserved; }
+    void RetireRetainedLongPress() {
+        pointerGestureTicket = pointerGestureTicket + 1;
+        retainedLongPressOwner = null;
+        retainedLongPressRoot = null;
+        retainedLongPressTicket = 0;
+    }
+    void ArmRetainedLongPress(Control target, Control inputRoot, int pointerType) {
+        if (pointerType != 1 || target == null || inputRoot == null) { return; }
+        Control node = target;
+        while (node != null) {
+            if (!inputRoot.ContainsInputControl(node)) { return; }
+            if (node.AcceptsRetainedLongPress()) {
+                retainedLongPressOwner = node;
+                retainedLongPressRoot = inputRoot;
+                retainedLongPressTicket = pointerGestureTicket;
+                retainedLongPressRootGeneration = inputRootGeneration;
+                retainedLongPressPointerType = pointerType;
+                retainedLongPressReserved = true;
+                this.RequestWakeFrameIn(80);
+                return;
+            }
+            if (node == inputRoot) { return; }
+            node = node.parent;
+        }
+    }
+    bool LongPressRouteCurrent(RoutedEventArgs e) {
+        if (e.gestureApp != this || e.gestureTicket != pointerGestureTicket
+                || !this.RetainedLongPressOwnsGesture() || !pointerDown
+                || retainedLongPressTicket != pointerGestureTicket
+                || touchSlopExceeded || overlayPressBlocked
+                || inputRootGeneration != retainedLongPressRootGeneration
+                || e.originalSource != pointerDownTarget) { return false; }
+        Control popup = overlayHost != null ? overlayHost.PointerRoot(this, pressStartX, pressStartY, retainedLongPressPointerType) : null;
+        Control root = popup != null ? popup : rootControl;
+        Control owner = retainedLongPressOwner;
+        if (root == null || root != retainedLongPressRoot || owner == null
+                || !owner.AcceptsRetainedLongPress()
+                || !root.ContainsInputControl(pointerDownTarget)
+                || !root.ContainsInputControl(owner)
+                || !owner.ContainsInputControl(pointerDownTarget)) { return false; }
+        Control node = pointerDownTarget;
+        while (node != null) {
+            if (node.App != this || !node.StyleVisible() || node.IsDisabled()) { return false; }
+            if (node == root) { return true; }
+            node = node.parent;
+        }
+        return true;
+    }
+    bool PointerRouteCurrent(RoutedEventArgs e) {
+        return e.gestureApp == this && e.gestureTicket == pointerGestureTicket;
+    }
+    void TickRoutedLongPress() {
+        if (!this.RetainedLongPressOwnsGesture() || retainedLongPressOwner == null
+                || retainedLongPressTicket != pointerGestureTicket) { return; }
+        Control target = pointerDownTarget;
+        if (target == null) { return; }
+        RoutedEventArgs e = new RoutedEventArgs("LongPress", target,
+            pressStartX, pressStartY, retainedLongPressPointerType);
+        e.gestureApp = this;
+        e.gestureTicket = pointerGestureTicket;
+        if (!this.LongPressRouteCurrent(e)) { this.RetireRetainedLongPress(); return; }
+        if (!this.ClaimLongPress()) { return; }
+        Control.RouteEvent(target, e);
+    }
+    long routedWindowSequence;
+    bool routedWindowSequenceValid;
+    bool routedWindowHandled;
+    bool routedFocusAssigned;
+    bool overlayPressBlocked;
+    bool cancelledRelease;
+    bool BelongsToInputTree(Control control, Control root) {
+        return root != null && root.ContainsInputControl(control);
+    }
+    bool PointerEndpointCurrent(Control control, Control root) {
+        if (!this.BelongsToInputTree(control, root)) { return false; }
+        Control node = control;
+        while (node != null) {
+            if (node.App != this || !node.StyleVisible() || node.IsDisabled()) { return false; }
+            if (node == root) { return true; }
+            node = node.parent;
+        }
+        return true;
+    }
+    void CancelButtonPress() {
+        if (capturedPointerControl != null || pointerDownTarget != null || pointerDown) { cancelledRelease = true; }
+        this.ReleasePointerCapture();
+        this.ClearButtonPress();
+        gestureOriginControl = null;
+        routedDragSource = null;
+        routedDragStarted = false;
+        clickHistorySuppressed = true;
+        pointerDown = false;
+        this.RetireRetainedLongPress();
+        if (focus != null) { focus.ClearPress(); }
+    }
+    void CancelRoutedPointer() {
+        Control target = capturedPointerControl != null ? capturedPointerControl : pointerDownTarget;
+        int button = pointerButton;
+        this.CancelButtonPress();
+        scrollHoverDirty = false;
+        Control prevHovered = lastHoveredControl;
+        lastHoveredControl = null;
+        lastPointerControl = null;
+        if (focus != null) { focus.ClearHover(); }
+        if (prevHovered != null) {
+            RoutedEventArgs leave = new RoutedEventArgs("PointerLeave", prevHovered, mouseX, mouseY, currentPointerType);
+            Control.RouteEvent(prevHovered, leave);
+        }
+        if (target != null) {
+            RoutedEventArgs cancel = new RoutedEventArgs("PointerCancel", target, mouseX, mouseY, currentPointerType);
+            if (button >= 0) { cancel.button = button; }
+            Control.RouteEvent(target, cancel);
+        }
+    }
+    bool ConsumeRoutedInput(int kind) { return VisualTreeRouterEngine.ConsumeRoutedInput(this, kind); }
+    Control HoverTargetFor(Control hit, Control inputRoot) { return VisualTreeRouterEngine.HoverTargetFor(this, hit, inputRoot); }
+    Control HoverFocusTarget(Control hovered) { return VisualTreeRouterEngine.HoverFocusTarget(this, hovered); }
+    static Control CommonHoverAncestor(Control a, Control b) { return VisualTreeRouterEngine.CommonHoverAncestor(a, b); }
+    Control ResolvePointerClickTarget(Control target, Control captureOwner, Control inputRoot,
+                                      int x, int y, int pointerType) {
+        return VisualTreeRouterEngine.ResolvePointerClickTarget(this, target, captureOwner, inputRoot, x, y, pointerType);
+    }
+    void SyncRoutedPointerState(int kind) { VisualTreeRouterEngine.SyncRoutedPointerState(this, kind); }
+    bool DispatchWindowInput(int kind) { return VisualTreeRouterEngine.DispatchWindowInput(this, kind); }
+    Control FindFocusedControl(Control root) { return root != null ? root.FindInputFocus(this) : null; }
+    internal bool KeyboardRouteCurrent(RoutedEventArgs e) { return VisualTreeRouterEngine.KeyboardRouteCurrent(this, e); }
+    public int currentPointerType;
+    int touchDownX;
+    int touchDownY;
+    bool touchSlopExceeded;
+    public void SetPointerDeviceType(int type) { this.currentPointerType = type; }
+    public int GetPointerDeviceType() { return this.currentPointerType; }
+    public void CapturePointer(Control ctl) { this.CapturePointer(ctl, false); }
+    public void CapturePointer(Control ctl, bool dragGesture) { this.CapturePointer(ctl, dragGesture, false); }
+    // Multi-button owners track left and right independently and release after the last Up.
+    public void CapturePointer(Control ctl, bool dragGesture, bool multipleButtons) {
+        this.capturedPointerControl = ctl;
+        this.capturedDragGesture = ctl != null && dragGesture;
+        this.capturedMultipleButtons = ctl != null && multipleButtons;
+    }
+    public void ReleasePointerCapture() { this.CapturePointer(null, false, false); }
+    public Control GetCapturedPointer() { return this.capturedPointerControl; }
+    public bool IsPointerEligible(Control c) { return VisualTreeRouterEngine.IsPointerEligible(this, c); }
+    public void RequestPaintRectAnim(int x, int y, int w, int h) {
+        this.RequestAnimationFrameIn(x - paintOffsetX, y - paintOffsetY, w, h);
+    }
+    internal void ClearHoverOutside(Control popup) { VisualTreeRouterEngine.ClearHoverOutside(this, popup); }
+    internal void CancelInputBehindModal(OverlayHost host) { VisualTreeRouterEngine.CancelInputBehindModal(this, host); }
+    public void ReleaseInputSubtree(Control root) { VisualTreeRouterEngine.ReleaseInputSubtree(this, root); }
+    public void CancelInputSubtree(Control root) { VisualTreeRouterEngine.CancelInputSubtree(this, root); }
+    void FenceInputRootChange(Control expectedRoot) { VisualTreeRouterEngine.FenceInputRootChange(this, expectedRoot); }
+    public void SetRootControl(Control root) { VisualTreeRouterEngine.SetRootControl(this, root); }
+    public bool DispatchVisualTree(int eventKind, int x, int y, int keyCode, int delta) {
+        return this.DispatchVisualTree(eventKind, x, y, keyCode, delta, this.currentPointerType);
+    }
+    static bool DisabledInChain(Control c, Control stop) { return VisualTreeRouterEngine.DisabledInChain(c, stop); }
+    weak Control blurredFocus;
+    private weak Control activationRoot;
+    private int activationGeneration;
+    private long activationFocus;
+    private int activationKeys;
+    private int activationOverlay;
+    private bool ActivationRouteCurrent() {
+        return activationGeneration == inputRootGeneration && activationFocus == focus.Revision()
+            && activationOverlay == (overlayHost != null ? overlayHost.RetirementRevision() : 0)
+            && activationRoot == this.KeyboardInputRoot();
+    }
+    // Auto-repeat, translated characters and release belong to the original focus session.
+    // Unmarked synthetic KeyDowns are independent, as are text and navigation repeats.
+    bool RejectActivationTail(int kind) {
+        if (kind != 4 && kind != 5 && kind != 6) { return false; }
+        int key = window.EventKeyCode();
+        int bit = key == 13 ? 1 : (key == 32 ? 2 : (key == 27 ? 4 : 0));
+        if (bit == 0) { return false; }
+        int flag = window.EventFlag();
+        if (kind == 4 && flag == BackendWindow.KeyInitial) {
+            if (activationKeys != 0 && !this.ActivationRouteCurrent()) { activationKeys = 0; }
+            activationRoot = this.KeyboardInputRoot();
+            activationOverlay = overlayHost != null ? overlayHost.RetirementRevision() : 0;
+            activationGeneration = inputRootGeneration;
+            activationFocus = focus.Revision();
+            activationKeys = activationKeys | bit;
+            return false;
+        }
+        if (kind == 4 && flag != BackendWindow.KeyRepeat) { return false; }
+        bool owned = (activationKeys & bit) != 0;
+        if (kind == 5) {
+            activationKeys = activationKeys & ~bit;
+            // Preview handlers can consume KeyUp. Release the visual without raising a second event.
+            Control current = focus.focusedControl;
+            if (current != null && current.KeyboardPressActive()
+                    && (flag == 0 || (owned && activationFocus == focus.Revision()))) {
+                current.ReleaseKeyboardPress(key);
+            }
+        }
+        if (!owned) { return flag == BackendWindow.KeyRepeat || flag == BackendWindow.KeyRelease; }
+        return !this.ActivationRouteCurrent();
+    }
+    public bool DispatchVisualTree(int eventKind, int x, int y, int keyCode, int delta, int pointerType) {
+        if (this.TakeSuppressedRelease(eventKind) || this.RejectPointerButton(eventKind)) { return true; }
+        return VisualTreeRouterEngine.DispatchVisualTree(this, eventKind, x, y, keyCode, delta, pointerType);
+    }
+}

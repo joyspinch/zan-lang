@@ -1,0 +1,131 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Backend.Platform.Abstractions;
+
+// macOS 原生事件 → 跨平台事件 ABI（与 Win32/X11 共用）回归：
+// kind 1 move/2 down/3 up/4 keydown/5 keyup/6 char/7 resize/8 close/9 blur/13 wheel；
+// 按钮 0 左/1 右/2 中；修饰键 bit0 Ctrl(含 Cmd)/bit1 Shift/bit2 Alt；滚轮增量在 keycode 字段、横向带 Shift。
+// 经 NSApp postEvent: 投递真实 NSEvent，走平台解码全路径。
+class MacEventAbiTest {
+    static nint objc;
+    static nint msg;
+    static nint Cls(string n) {
+        nint p = Marshal.StringToHGlobalUtf8(n);
+        nint r = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(objc, "objc_getClass"), p);
+        Marshal.FreeHGlobal(p);
+        return r;
+    }
+    static nint Sel(string n) {
+        nint p = Marshal.StringToHGlobalUtf8(n);
+        nint r = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(objc, "sel_registerName"), p);
+        Marshal.FreeHGlobal(p);
+        return r;
+    }
+    static nint Str(string s) {
+        nint p = Marshal.StringToHGlobalUtf8(s);
+        nint r = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSString"), Sel("stringWithUTF8String:"), p);
+        Marshal.FreeHGlobal(p);
+        return r;
+    }
+    static void Post(nint ev) {
+        nint app = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSApplication"), Sel("sharedApplication"));
+        NativeMemory.InvokeWithCC<int>("c", msg, app, Sel("postEvent:atStart:"), ev, 0);
+    }
+    static void Mouse(long type, long wn, long flags) {
+        nint ev = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSEvent"),
+            Sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+            type, 50.0, 50.0, flags, 0.0, wn, (nint)0, 0L, 1L, 1.0f);
+        Post(ev);
+    }
+    static nint cgLib;
+    static void Key(long type, long wn, long flags, string chars, string ign, int kc) {
+        nint cge = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(cgLib, "CGEventCreateKeyboardEvent"), (nint)0, kc, type == 10L ? 1 : 0);
+        NativeMemory.InvokeWithCC<int>("c", Interop.Symbol(cgLib, "CGEventSetFlags"), cge, flags);
+        if (chars.Length > 0) {
+            nint ns = Str(chars);
+            long len = NativeMemory.InvokeWithCC<long>("c", msg, ns, Sel("length"));
+            nint buf = NativeMemory.Alloc(64);
+            NativeMemory.InvokeWithCC<int>("c", msg, ns, Sel("getCharacters:range:"), buf, 0L, len);
+            NativeMemory.InvokeWithCC<int>("c", Interop.Symbol(cgLib, "CGEventKeyboardSetUnicodeString"), cge, len, buf);
+            NativeMemory.Free(buf);
+        }
+        nint ev = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSEvent"), Sel("eventWithCGEvent:"), cge);
+        NativeMemory.InvokeWithCC<nint>("c", msg, ev, Sel("retain"));
+        Post(ev);
+    }
+    static List<string> got = new List<string>();
+    static void Drain(string label) {
+        IPlatformEventLoop loop = Platform.Loop();
+        for (int i = 0; i < 200; i = i + 1) {
+            if (loop.PollEvent() == 0) {
+                int k = loop.EventKind();
+                if (k == 1 || k == 0) { continue; }
+                got.Add(label + " k" + k + " b" + loop.EventButton() + " c" + loop.EventKeyCode() + " m" + loop.EventMods());
+            }
+        }
+    }
+    static void Check(string label, bool ok) {
+        if (!ok) { throw new Exception("mac event abi: " + label); }
+        got.Add(label);
+    }
+
+    // AppKit 以点为单位，Zan 几何一律物理像素：断言按 backingScaleFactor 换算，Retina 与普通屏同样成立。
+    static void Geometry(BackendWindow w, nint win, long wn) {
+        double f = NativeMemory.InvokeWithCC<double>("c", msg, win, Sel("backingScaleFactor"));
+        int scale = (int)(f * 100.0 + 0.5);
+        Check("dpi scale follows backing factor", w.GetDpiScale() == scale);
+        Check("physical create keeps pixel client size", w.ClientWidth() == 200 && w.ClientHeight() == 200);
+        Mouse(1L, wn, 0L);
+        IPlatformEventLoop loop = Platform.Loop();
+        int ex = -1;
+        int ey = -1;
+        for (int i = 0; i < 200 && ex < 0; i = i + 1) {
+            if (loop.PollEvent() == 0 && loop.EventKind() == 2) { ex = loop.EventX(); ey = loop.EventY(); }
+        }
+        int px = 50 * scale / 100;
+        Check("mouse maps points to top-left pixels", ex == px && ey == 200 - px);
+        Mouse(2L, wn, 0L);
+        Drain("geometry tail");
+        got.Clear();
+        got.Add("geometry ok");
+    }
+
+    static void Main() {
+        objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        msg = Interop.Symbol(objc, "objc_msgSend");
+        cgLib = Interop.Load("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices");
+        BackendWindow w = BackendWindow.CreatePhysical("probe", 200, 200);
+        w.Show();
+        nint win = w.GetHandle();
+        long wn = NativeMemory.InvokeWithCC<long>("c", msg, win, Sel("windowNumber"));
+        Drain("init");
+        Geometry(w, win, wn);
+        Mouse(1L, wn, 0L); Mouse(2L, wn, 0L); Drain("left");
+        Mouse(3L, wn, 0L); Mouse(4L, wn, 0L); Drain("right");
+        Key(10L, wn, 0L, "a", "a", 0); Key(11L, wn, 0L, "a", "a", 0); Drain("key a");
+        Key(10L, wn, 1L << 20, "c", "c", 8); Drain("cmd+c");
+        Key(10L, wn, 1L << 17, "\t", "\t", 48); Drain("shift+tab");
+        Key(10L, wn, 0L, "", "", 51); Drain("backspace");
+        Key(10L, wn, 0L, "", "", 123); Drain("left arrow");
+        Key(10L, wn, 0L, "中é", "中é", 0); Drain("unicode");
+        Key(10L, wn, 0L, "\r", "\r", 36); Drain("enter");
+        // 物理 Control 与 Command 区分位（bit3 Command / bit4 Control，bit0 两者皆置）；标点映射为 VK_OEM_*；
+        // Option+Backspace 只报按键（按词删除由键位表执行），不再附带退格字符。
+        Key(10L, wn, 1L << 18, "c", "c", 8); Drain("ctrl+c");
+        Key(10L, wn, 0L, "'", "'", 39); Drain("quote");
+        Key(10L, wn, 0L, "-", "-", 27); Drain("minus");
+        Key(10L, wn, 1L << 19, "", "", 51); Drain("option+backspace");
+        nint cg = Interop.Load("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices");
+        nint cge = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(cg, "CGEventCreateScrollWheelEvent2"), (nint)0, 1, 2, -3, 2, 0);
+        nint sev = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSEvent"), Sel("eventWithCGEvent:"), cge);
+        NativeMemory.InvokeWithCC<nint>("c", msg, sev, Sel("retain"));
+        Post(sev); Drain("wheel");
+        Drain("tail");
+        for (int i = 0; i < got.Count; i = i + 1) { Console.WriteLine(got[i]); }
+        w.Destroy();
+        Console.WriteLine("done");
+    }
+}

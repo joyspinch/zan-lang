@@ -1,0 +1,701 @@
+using System;
+using Zan.Compiler.Sema;
+using Zan.Compiler.Mir;
+using Zan.Compiler.Llvm;
+
+namespace Zan.Compiler.Codegen;
+
+// Atomic & Volatile hardware intrinsic lowering dispatched by IntrinsicKind.
+public partial class IntrinsicCodegen {
+    /// <summary>Per-call constant argument values set by MirCodegen (long.MinValue = not constant).</summary>
+    public long[] ArgConsts;
+    private int curOrder = LlvmAtomicOrdering.SequentiallyConsistent;
+
+    // System.MemoryOrder argument `idx` -> LLVM ordering, legal for the access kind
+    // (0 load, 1 store, 2 read-modify-write / CAS success, 3 CAS failure). A missing or
+    // non-constant order stays sequentially consistent.
+    private int OrderArg(int idx, int access) {
+        if (this.ArgConsts == null || idx >= this.ArgConsts.Length || this.ArgConsts[idx] == long.MinValue) {
+            return LlvmAtomicOrdering.SequentiallyConsistent;
+        }
+        long mo = this.ArgConsts[idx];
+        int o = LlvmAtomicOrdering.SequentiallyConsistent;
+        if (mo == 0L) { o = LlvmAtomicOrdering.Monotonic; }
+        else if (mo == 1L || mo == 2L) { o = LlvmAtomicOrdering.Acquire; }
+        else if (mo == 3L) { o = LlvmAtomicOrdering.Release; }
+        else if (mo == 4L) { o = LlvmAtomicOrdering.AcquireRelease; }
+        if (access == 0 || access == 3) {
+            if (o == LlvmAtomicOrdering.Release) { return access == 0 ? LlvmAtomicOrdering.SequentiallyConsistent : LlvmAtomicOrdering.Monotonic; }
+            if (o == LlvmAtomicOrdering.AcquireRelease) { return LlvmAtomicOrdering.Acquire; }
+        } else if (access == 1) {
+            if (o == LlvmAtomicOrdering.Acquire) { return LlvmAtomicOrdering.SequentiallyConsistent; }
+            if (o == LlvmAtomicOrdering.AcquireRelease) { return LlvmAtomicOrdering.Release; }
+        }
+        return o;
+    }
+
+    private bool TryEmitAtomicOrVolatileIntrinsic(
+        IntrinsicKind kind,
+        nint[] argVals,
+        int[] argTids,
+        int retTypeId,
+        out nint outVal,
+        out int outTypeId
+    ) {
+        outVal = 0;
+        outTypeId = retTypeId;
+        if (!IntrinsicCatalog.IsAtomicOrVolatile(kind)) {
+            return false;
+        }
+        int argc = argVals != null ? argVals.Length : 0;
+
+        switch (kind) {
+            case IntrinsicKind.AtomicFence: {
+                int fo = this.OrderArg(0, 2);
+                // A relaxed fence orders nothing (and is not valid LLVM).
+                if (fo != LlvmAtomicOrdering.Monotonic) { this.builder.BuildFence(fo, false, ""); }
+                return true;
+            }
+            case IntrinsicKind.AtomicCompilerFence:
+            case IntrinsicKind.AtomicPause:
+                this.builder.BuildFence(LlvmAtomicOrdering.SequentiallyConsistent, true, "");
+                return true;
+
+            case IntrinsicKind.VolatileRead:
+                if (argc >= 1) { return this.EmitAtomicLoadCore(argVals[0], false, retTypeId, true, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.VolatileReadAt:
+                if (argc >= 1) { return this.EmitAtomicLoadCore(argVals[0], true, retTypeId, true, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.VolatileWrite:
+                if (argc >= 2) { return this.EmitAtomicStoreCore(argVals[0], false, argVals[1], argTids[1], true); }
+                return false;
+            case IntrinsicKind.VolatileWriteAt:
+                if (argc >= 2) { return this.EmitAtomicStoreCore(argVals[0], true, argVals[1], argTids[1], true); }
+                return false;
+
+            case IntrinsicKind.AtomicLoad:
+                if (argc >= 1) { this.curOrder = this.OrderArg(1, 0); return this.EmitAtomicLoadCore(argVals[0], false, retTypeId, false, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.AtomicLoadAt:
+                if (argc >= 1) { this.curOrder = this.OrderArg(1, 0); return this.EmitAtomicLoadCore(argVals[0], true, retTypeId, false, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.AtomicStore:
+                if (argc >= 2) { this.curOrder = this.OrderArg(2, 1); return this.EmitAtomicStoreCore(argVals[0], false, argVals[1], argTids[1], false); }
+                return false;
+            case IntrinsicKind.AtomicStoreAt:
+                if (argc >= 2) { this.curOrder = this.OrderArg(2, 1); return this.EmitAtomicStoreCore(argVals[0], true, argVals[1], argTids[1], false); }
+                return false;
+            case IntrinsicKind.AtomicExchange:
+                if (argc >= 2) { return this.EmitAtomicRmwCore(LlvmAtomicRmwBinOp.Xchg, argVals[0], false, argVals[1], argTids[1], retTypeId, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.AtomicExchangeAt:
+                if (argc >= 2) { return this.EmitAtomicRmwCore(LlvmAtomicRmwBinOp.Xchg, argVals[0], true, argVals[1], argTids[1], retTypeId, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.AtomicCas:
+                if (argc >= 3) { return this.EmitAtomicCmpXchgCore(argVals[0], false, argVals[1], argVals[2], argTids[1], false, retTypeId, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.AtomicCasAt:
+                if (argc >= 3) { return this.EmitAtomicCmpXchgCore(argVals[0], true, argVals[1], argVals[2], argTids[1], false, retTypeId, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.AtomicCasBool:
+                if (argc >= 3) { return this.EmitAtomicCmpXchgCore(argVals[0], false, argVals[1], argVals[2], argTids[1], true, retTypeId, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.AtomicCasBoolAt:
+                if (argc >= 3) { return this.EmitAtomicCmpXchgCore(argVals[0], true, argVals[1], argVals[2], argTids[1], true, retTypeId, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.AtomicCas128At:
+                if (argc >= 5) { return this.EmitAtomicCmpXchg128(argVals[0], argVals[1], argVals[2], argVals[3], argVals[4], out outVal, out outTypeId); }
+                return false;
+
+            case IntrinsicKind.AtomicFetchAdd:
+                if (argc >= 2) { return this.EmitAtomicRmwCore(LlvmAtomicRmwBinOp.Add, argVals[0], false, argVals[1], argTids[1], retTypeId, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.AtomicFetchAddAt:
+                if (argc >= 2) { return this.EmitAtomicRmwCore(LlvmAtomicRmwBinOp.Add, argVals[0], true, argVals[1], argTids[1], retTypeId, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.AtomicFetchSub:
+                if (argc >= 2) { return this.EmitAtomicRmwCore(LlvmAtomicRmwBinOp.Sub, argVals[0], false, argVals[1], argTids[1], retTypeId, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.AtomicFetchSubAt:
+                if (argc >= 2) { return this.EmitAtomicRmwCore(LlvmAtomicRmwBinOp.Sub, argVals[0], true, argVals[1], argTids[1], retTypeId, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.AtomicFetchAnd:
+                if (argc >= 2) { return this.EmitAtomicRmwCore(LlvmAtomicRmwBinOp.And, argVals[0], false, argVals[1], argTids[1], retTypeId, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.AtomicFetchAndAt:
+                if (argc >= 2) { return this.EmitAtomicRmwCore(LlvmAtomicRmwBinOp.And, argVals[0], true, argVals[1], argTids[1], retTypeId, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.AtomicFetchOr:
+                if (argc >= 2) { return this.EmitAtomicRmwCore(LlvmAtomicRmwBinOp.Or, argVals[0], false, argVals[1], argTids[1], retTypeId, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.AtomicFetchOrAt:
+                if (argc >= 2) { return this.EmitAtomicRmwCore(LlvmAtomicRmwBinOp.Or, argVals[0], true, argVals[1], argTids[1], retTypeId, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.AtomicFetchXor:
+                if (argc >= 2) { return this.EmitAtomicRmwCore(LlvmAtomicRmwBinOp.Xor, argVals[0], false, argVals[1], argTids[1], retTypeId, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.AtomicFetchXorAt:
+                if (argc >= 2) { return this.EmitAtomicRmwCore(LlvmAtomicRmwBinOp.Xor, argVals[0], true, argVals[1], argTids[1], retTypeId, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.AtomicFetchMin:
+                if (argc >= 2) {
+                    int op = this.mir.Types.IsUnsigned(argTids[1]) ? LlvmAtomicRmwBinOp.UMin : LlvmAtomicRmwBinOp.Min;
+                    return this.EmitAtomicRmwCore(op, argVals[0], false, argVals[1], argTids[1], retTypeId, out outVal, out outTypeId);
+                }
+                return false;
+            case IntrinsicKind.AtomicFetchMinAt:
+                if (argc >= 2) {
+                    int op = this.mir.Types.IsUnsigned(argTids[1]) ? LlvmAtomicRmwBinOp.UMin : LlvmAtomicRmwBinOp.Min;
+                    return this.EmitAtomicRmwCore(op, argVals[0], true, argVals[1], argTids[1], retTypeId, out outVal, out outTypeId);
+                }
+                return false;
+            case IntrinsicKind.AtomicFetchMax:
+                if (argc >= 2) {
+                    int op = this.mir.Types.IsUnsigned(argTids[1]) ? LlvmAtomicRmwBinOp.UMax : LlvmAtomicRmwBinOp.Max;
+                    return this.EmitAtomicRmwCore(op, argVals[0], false, argVals[1], argTids[1], retTypeId, out outVal, out outTypeId);
+                }
+                return false;
+            case IntrinsicKind.AtomicFetchMaxAt:
+                if (argc >= 2) {
+                    int op = this.mir.Types.IsUnsigned(argTids[1]) ? LlvmAtomicRmwBinOp.UMax : LlvmAtomicRmwBinOp.Max;
+                    return this.EmitAtomicRmwCore(op, argVals[0], true, argVals[1], argTids[1], retTypeId, out outVal, out outTypeId);
+                }
+                return false;
+            default:
+                return false;
+        }
+    }
+
+    private nint AtomicTargetPtr(nint addrVal, bool isRawAddr) {
+        if (!isRawAddr) {
+            return addrVal;
+        }
+        return this.builder.BuildIntToPtr(addrVal, this.ctx.PtrType(), "at.ptr");
+    }
+
+    private nint AtomicIntTypeForElem(int elemTid, out uint alignBytes, out int convKind) {
+        // convKind: 0 = native integer, 1 = bool (i1 <-> i8), 2 = f32 <-> i32, 3 = f64 <-> i64, 4 = ptr <-> target-sized integer
+        convKind = 0;
+        alignBytes = 4U;
+        if (elemTid <= 0 || this.mir == null || this.mir.Types == null) {
+            return this.ctx.Int32Type();
+        }
+        SemaType ti = this.mir.Types.GetType(elemTid);
+        if (ti.Kind == TypeKind.Bool) {
+            alignBytes = 1U;
+            convKind = 1;
+            return this.ctx.Int8Type();
+        }
+        if (ti.Kind == TypeKind.I8 || ti.Kind == TypeKind.U8) {
+            alignBytes = 1U;
+            return this.ctx.Int8Type();
+        }
+        if (ti.Kind == TypeKind.I16 || ti.Kind == TypeKind.U16) {
+            alignBytes = 2U;
+            return this.ctx.Int16Type();
+        }
+        if (ti.Kind == TypeKind.I32 || ti.Kind == TypeKind.U32 || ti.Kind == TypeKind.Char || ti.Kind == TypeKind.Enum) {
+            alignBytes = 4U;
+            return this.ctx.Int32Type();
+        }
+        if (ti.Kind == TypeKind.F32) {
+            alignBytes = 4U;
+            convKind = 2;
+            return this.ctx.Int32Type();
+        }
+        if (ti.Kind == TypeKind.I64 || ti.Kind == TypeKind.U64) {
+            alignBytes = 8U;
+            return this.ctx.Int64Type();
+        }
+        if (ti.Kind == TypeKind.F64) {
+            alignBytes = 8U;
+            convKind = 3;
+            return this.ctx.Int64Type();
+        }
+        // nint/nuint are already integers. Managed references use the same
+        // target width after ptrtoint. A wider load can erase the entire
+        // destructor dispatch when LLVM sees a 32-bit table pointer global.
+        if (ti.Kind != TypeKind.NInt && ti.Kind != TypeKind.NUInt) { convKind = 4; }
+        if (this.mir.Target != null && this.mir.Target.PointerSize() == 4) {
+            alignBytes = 4U;
+            return this.ctx.Int32Type();
+        }
+        alignBytes = 8U;
+        return this.ctx.Int64Type();
+    }
+
+    private nint AtomicToIntBits(nint val, nint intTy, int convKind) {
+        if (convKind == 1) {
+            return this.builder.BuildZExt(val, intTy, "at.b2i");
+        }
+        if (convKind == 2 || convKind == 3) {
+            return this.builder.BuildBitCast(val, intTy, "at.f2i");
+        }
+        if (convKind == 4) {
+            return this.builder.BuildPtrToInt(val, intTy, "at.p2i");
+        }
+        return val;
+    }
+
+    private nint AtomicFromIntBits(nint intVal, int elemTid, int convKind) {
+        if (convKind == 1) {
+            return this.builder.BuildICmp(LlvmIntPredicate.Ne, intVal, this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false), "at.i2b");
+        }
+        if (convKind == 2) {
+            return this.builder.BuildBitCast(intVal, this.ctx.FloatType(), "at.i2f");
+        }
+        if (convKind == 3) {
+            return this.builder.BuildBitCast(intVal, this.ctx.DoubleType(), "at.i2d");
+        }
+        if (convKind == 4) {
+            return this.builder.BuildIntToPtr(intVal, this.ctx.PtrType(), "at.i2p");
+        }
+        return intVal;
+    }
+
+    private bool EmitAtomicLoadCore(
+        nint addrVal,
+        bool isRawAddr,
+        int retTypeId,
+        bool isVolatileOnly,
+        out nint outVal,
+        out int outTypeId
+    ) {
+        uint alignBytes = 4U;
+        int convKind = 0;
+        nint intTy = this.AtomicIntTypeForElem(retTypeId, out alignBytes, out convKind);
+        nint ptr = this.AtomicTargetPtr(addrVal, isRawAddr);
+        nint ld = this.builder.BuildLoad2(intTy, ptr, "at.ld");
+        this.builder.SetAlignment(ld, alignBytes);
+        if (isVolatileOnly) {
+            this.builder.SetVolatile(ld, true);
+        } else {
+            this.builder.SetOrdering(ld, this.curOrder);
+        }
+        outVal = this.AtomicFromIntBits(ld, retTypeId, convKind);
+        outTypeId = retTypeId;
+        return true;
+    }
+
+    private bool EmitAtomicStoreCore(
+        nint addrVal,
+        bool isRawAddr,
+        nint val,
+        int elemTid,
+        bool isVolatileOnly
+    ) {
+        uint alignBytes = 4U;
+        int convKind = 0;
+        nint intTy = this.AtomicIntTypeForElem(elemTid, out alignBytes, out convKind);
+        nint ptr = this.AtomicTargetPtr(addrVal, isRawAddr);
+        nint bits = this.AtomicToIntBits(val, intTy, convKind);
+        nint st = this.builder.BuildStore(bits, ptr);
+        this.builder.SetAlignment(st, alignBytes);
+        if (isVolatileOnly) {
+            this.builder.SetVolatile(st, true);
+        } else {
+            this.builder.SetOrdering(st, this.curOrder);
+        }
+        return true;
+    }
+
+    private bool EmitAtomicRmwCore(
+        int rmwOp,
+        nint addrVal,
+        bool isRawAddr,
+        nint val,
+        int elemTid,
+        int retTypeId,
+        out nint outVal,
+        out int outTypeId
+    ) {
+        uint alignBytes = 4U;
+        int convKind = 0;
+        int effTid = retTypeId > 0 ? retTypeId : elemTid;
+        nint intTy = this.AtomicIntTypeForElem(effTid, out alignBytes, out convKind);
+        nint ptr = this.AtomicTargetPtr(addrVal, isRawAddr);
+        nint bits = this.AtomicToIntBits(val, intTy, convKind);
+        nint oldBits = this.builder.BuildAtomicRmw(rmwOp, ptr, bits, this.OrderArg(2, 2), false);
+        this.builder.SetAlignment(oldBits, alignBytes);
+        outVal = this.AtomicFromIntBits(oldBits, effTid, convKind);
+        outTypeId = effTid;
+        return true;
+    }
+
+    private bool EmitAtomicCmpXchgCore(
+        nint addrVal,
+        bool isRawAddr,
+        nint expectedVal,
+        nint desiredVal,
+        int elemTid,
+        bool retBool,
+        int retTypeId,
+        out nint outVal,
+        out int outTypeId
+    ) {
+        uint alignBytes = 4U;
+        int convKind = 0;
+        int effTid = retBool ? elemTid : (retTypeId > 0 ? retTypeId : elemTid);
+        nint intTy = this.AtomicIntTypeForElem(effTid, out alignBytes, out convKind);
+        nint ptr = this.AtomicTargetPtr(addrVal, isRawAddr);
+        nint expBits = this.AtomicToIntBits(expectedVal, intTy, convKind);
+        nint desBits = this.AtomicToIntBits(desiredVal, intTy, convKind);
+        nint pair = this.builder.BuildAtomicCmpXchg(
+            ptr,
+            expBits,
+            desBits,
+            this.OrderArg(3, 2),
+            this.OrderArg(4, 3),
+            false
+        );
+        this.builder.SetAlignment(pair, alignBytes);
+        if (retBool) {
+            outVal = this.builder.BuildExtractValue(pair, 1U, "cas.ok");
+            outTypeId = this.mir.Types.TypeBool;
+        } else {
+            nint oldBits = this.builder.BuildExtractValue(pair, 0U, "cas.old");
+            outVal = this.AtomicFromIntBits(oldBits, effTid, convKind);
+            outTypeId = effTid;
+        }
+        return true;
+    }
+
+    private bool EmitAtomicCmpXchg128(
+        nint rawAddr,
+        nint expLoPtr,
+        nint expHiPtr,
+        nint desLo,
+        nint desHi,
+        out nint outVal,
+        out int outTypeId
+    ) {
+        nint i64Ty = this.ctx.Int64Type();
+        nint i128Ty = this.ctx.Int128Type();
+        nint ptr = this.builder.BuildIntToPtr(rawAddr, this.ctx.PtrType(), "cas128.ptr");
+
+        nint eLo = this.builder.BuildLoad2(i64Ty, expLoPtr, "elo");
+        nint eHi = this.builder.BuildLoad2(i64Ty, expHiPtr, "ehi");
+        nint eLo128 = this.builder.BuildZExt(eLo, i128Ty, "elo128");
+        nint eHi128 = this.builder.BuildZExt(eHi, i128Ty, "ehi128");
+        nint sh64 = this.ctx.ConstInt(i128Ty, 64UL, false);
+        nint exp128 = this.builder.BuildOr(eLo128, this.builder.BuildShl(eHi128, sh64, "ehi.sh"), "exp128");
+
+        nint dLo128 = this.builder.BuildZExt(desLo, i128Ty, "dlo128");
+        nint dHi128 = this.builder.BuildZExt(desHi, i128Ty, "dhi128");
+        nint des128 = this.builder.BuildOr(dLo128, this.builder.BuildShl(dHi128, sh64, "dhi.sh"), "des128");
+
+        nint pair = this.builder.BuildAtomicCmpXchg(
+            ptr,
+            exp128,
+            des128,
+            LlvmAtomicOrdering.SequentiallyConsistent,
+            LlvmAtomicOrdering.Acquire,
+            false
+        );
+        this.builder.SetAlignment(pair, 16U);
+        nint old128 = this.builder.BuildExtractValue(pair, 0U, "old128");
+        nint ok = this.builder.BuildExtractValue(pair, 1U, "ok128");
+        nint newLo = this.builder.BuildTrunc(old128, i64Ty, "nlo");
+        nint newHi = this.builder.BuildTrunc(this.builder.BuildLShr(old128, sh64, "nhi.sh"), i64Ty, "nhi");
+        this.builder.BuildStore(newLo, expLoPtr);
+        this.builder.BuildStore(newHi, expHiPtr);
+
+        outVal = this.builder.BuildZExt(ok, this.ctx.Int8Type(), "ok128.b8");
+        outTypeId = this.mir.Types.TypeBool;
+        return true;
+    }
+
+    private bool EmitBigMul64(nint a, nint b, nint lowPtr, int argTid, out nint outVal, out int outTypeId) {
+        bool isSigned = argTid == this.mir.Types.TypeI64;
+        nint i64Ty = this.ctx.Int64Type();
+        nint i128Ty = this.ctx.Int128Type();
+        nint a128 = isSigned ? this.builder.BuildSExt(a, i128Ty, "bm.as") : this.builder.BuildZExt(a, i128Ty, "bm.a");
+        nint b128 = isSigned ? this.builder.BuildSExt(b, i128Ty, "bm.bs") : this.builder.BuildZExt(b, i128Ty, "bm.b");
+        nint prod = this.builder.BuildMul(a128, b128, "bm.p");
+        nint lo = this.builder.BuildTrunc(prod, i64Ty, "bm.lo");
+        nint sh64 = this.ctx.ConstInt(i128Ty, 64UL, false);
+        nint hi = this.builder.BuildTrunc(this.builder.BuildLShr(prod, sh64, "bm.shr"), i64Ty, "bm.hi");
+        this.builder.BuildStore(lo, lowPtr);
+        outVal = hi;
+        outTypeId = isSigned ? this.mir.Types.TypeI64 : this.mir.Types.TypeU64;
+        return true;
+    }
+
+    private bool EmitAddWithCarry(nint a, nint b, nint carryIn, nint carryOutPtr, int argTid, out nint outVal, out int outTypeId) {
+        int bits = this.mapper.GetIntBitWidth(argTid);
+        bool is32 = bits > 0 && bits <= 32;
+        nint narrowTy = is32 ? this.ctx.Int32Type() : this.ctx.Int64Type();
+        nint wideTy = is32 ? this.ctx.Int64Type() : this.ctx.Int128Type();
+        nint aW = this.builder.BuildZExt(a, wideTy, "adc.a");
+        nint bW = this.builder.BuildZExt(b, wideTy, "adc.b");
+        nint cI1 = this.builder.BuildICmp(LlvmIntPredicate.Ne, carryIn, this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false), "adc.cb");
+        nint cW = this.builder.BuildZExt(cI1, wideTy, "adc.c");
+        nint sum = this.builder.BuildAdd(this.builder.BuildAdd(aW, bW, "adc.ab"), cW, "adc.sum");
+        nint lo = this.builder.BuildTrunc(sum, narrowTy, "adc.lo");
+        nint shW = this.ctx.ConstInt(wideTy, is32 ? 32UL : 64UL, false);
+        nint hi = this.builder.BuildLShr(sum, shW, "adc.hi");
+        nint cOut = this.builder.BuildICmp(LlvmIntPredicate.Ne, hi, this.ctx.ConstInt(wideTy, 0UL, false), "adc.co");
+        nint cOut8 = this.builder.BuildZExt(cOut, this.ctx.Int8Type(), "adc.co8");
+        this.builder.BuildStore(cOut8, carryOutPtr);
+        outVal = lo;
+        outTypeId = is32 ? this.mir.Types.TypeU32 : this.mir.Types.TypeU64;
+        return true;
+    }
+
+    private bool EmitSubWithBorrow(nint a, nint b, nint borrowIn, nint borrowOutPtr, int argTid, out nint outVal, out int outTypeId) {
+        int bits = this.mapper.GetIntBitWidth(argTid);
+        bool is32 = bits > 0 && bits <= 32;
+        nint narrowTy = is32 ? this.ctx.Int32Type() : this.ctx.Int64Type();
+        nint wideTy = is32 ? this.ctx.Int64Type() : this.ctx.Int128Type();
+        nint aW = this.builder.BuildZExt(a, wideTy, "sbb.a");
+        nint bW = this.builder.BuildZExt(b, wideTy, "sbb.b");
+        nint cI1 = this.builder.BuildICmp(LlvmIntPredicate.Ne, borrowIn, this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false), "sbb.bb");
+        nint cW = this.builder.BuildZExt(cI1, wideTy, "sbb.c");
+        nint diff = this.builder.BuildSub(this.builder.BuildSub(aW, bW, "sbb.ab"), cW, "sbb.diff");
+        nint lo = this.builder.BuildTrunc(diff, narrowTy, "sbb.lo");
+        nint shW = this.ctx.ConstInt(wideTy, is32 ? 32UL : 64UL, false);
+        nint hi = this.builder.BuildLShr(diff, shW, "sbb.hi");
+        nint bOut = this.builder.BuildICmp(LlvmIntPredicate.Ne, hi, this.ctx.ConstInt(wideTy, 0UL, false), "sbb.bo");
+        nint bOut8 = this.builder.BuildZExt(bOut, this.ctx.Int8Type(), "sbb.bo8");
+        this.builder.BuildStore(bOut8, borrowOutPtr);
+        outVal = lo;
+        outTypeId = is32 ? this.mir.Types.TypeU32 : this.mir.Types.TypeU64;
+        return true;
+    }
+
+    private bool EmitDivRem128(nint hi, nint lo, nint divisor, nint remPtr, int argTid, out nint outVal, out int outTypeId) {
+        bool isSigned = argTid == this.mir.Types.TypeI64;
+        nint i64Ty = this.ctx.Int64Type();
+        nint i128Ty = this.ctx.Int128Type();
+        nint hiExt = isSigned ? this.builder.BuildSExt(hi, i128Ty, "dr.his") : this.builder.BuildZExt(hi, i128Ty, "dr.hiz");
+        nint sh64 = this.ctx.ConstInt(i128Ty, 64UL, false);
+        nint hiShl = this.builder.BuildShl(hiExt, sh64, "dr.hishl");
+        nint loExt = this.builder.BuildZExt(lo, i128Ty, "dr.loz");
+        nint num = this.builder.BuildOr(hiShl, loExt, "dr.num");
+        nint den = isSigned ? this.builder.BuildSExt(divisor, i128Ty, "dr.ds") : this.builder.BuildZExt(divisor, i128Ty, "dr.dz");
+        nint q128 = isSigned ? this.builder.BuildSDiv(num, den, "dr.q128") : this.builder.BuildUDiv(num, den, "dr.q128");
+        nint r128 = isSigned ? this.builder.BuildSRem(num, den, "dr.r128") : this.builder.BuildURem(num, den, "dr.r128");
+        nint quot = this.builder.BuildTrunc(q128, i64Ty, "dr.q");
+        nint rem = this.builder.BuildTrunc(r128, i64Ty, "dr.r");
+        this.builder.BuildStore(rem, remPtr);
+        outVal = quot;
+        outTypeId = isSigned ? this.mir.Types.TypeI64 : this.mir.Types.TypeU64;
+        return true;
+    }
+
+    private bool EmitBitOpsLog2(nint val, int argTid, out nint outVal, out int outTypeId) {
+        int bits = this.mapper.GetIntBitWidth(argTid);
+        bool is64 = bits > 32;
+        nint intTy = is64 ? this.ctx.Int64Type() : this.ctx.Int32Type();
+        nint v = bits == (is64 ? 64 : 32) ? val : this.builder.BuildZExt(val, intTy, "l2.z");
+        nint vor = this.builder.BuildOr(v, this.ctx.ConstInt(intTy, 1UL, false), "l2.or");
+        nint[] ov = new nint[1];
+        ov[0] = intTy;
+        nint fnTy = 0;
+        nint fn = this.mod.GetIntrinsic("llvm.ctlz", ov, out fnTy);
+        nint[] args = new nint[2];
+        args[0] = vor;
+        args[1] = this.ctx.ConstInt(this.ctx.Int1Type(), 0UL, false);
+        nint clz = this.builder.BuildCall2(fnTy, fn, args, "l2.clz");
+        nint diff = this.builder.BuildSub(this.ctx.ConstInt(intTy, is64 ? 63UL : 31UL, false), clz, "l2.sub");
+        outVal = is64 ? this.builder.BuildTrunc(diff, this.ctx.Int32Type(), "l2.r") : diff;
+        outTypeId = this.mir.Types.TypeI32;
+        return true;
+    }
+
+    private bool EmitBitOpsIsPow2(nint val, int argTid, out nint outVal, out int outTypeId) {
+        int bits = this.mapper.GetIntBitWidth(argTid);
+        bool is64 = bits > 32;
+        bool isUnsigned = argTid == this.mir.Types.TypeU32 || argTid == this.mir.Types.TypeU64 ||
+                          argTid == this.mir.Types.TypeU8 || argTid == this.mir.Types.TypeU16 ||
+                          argTid == this.mir.Types.TypeNUInt;
+        nint intTy = is64 ? this.ctx.Int64Type() : this.ctx.Int32Type();
+        nint v = bits == (is64 ? 64 : 32) ? val : (isUnsigned ? this.builder.BuildZExt(val, intTy, "p2.z") : this.builder.BuildSExt(val, intTy, "p2.s"));
+        nint zero = this.ctx.ConstInt(intTy, 0UL, false);
+        nint one = this.ctx.ConstInt(intTy, 1UL, false);
+        nint gt0 = this.builder.BuildICmp(isUnsigned ? LlvmIntPredicate.Ugt : LlvmIntPredicate.Sgt, v, zero, "p2.gt");
+        nint andv = this.builder.BuildAnd(v, this.builder.BuildSub(v, one, "p2.m1"), "p2.and");
+        nint eq0 = this.builder.BuildICmp(LlvmIntPredicate.Eq, andv, zero, "p2.eq");
+        nint ok = this.builder.BuildAnd(gt0, eq0, "p2.ok");
+        outVal = this.builder.BuildZExt(ok, this.ctx.Int8Type(), "p2.b");
+        outTypeId = this.mir.Types.TypeBool;
+        return true;
+    }
+
+    private bool EmitBitOpsRoundUpPow2(nint val, int argTid, int retTypeId, out nint outVal, out int outTypeId) {
+        int bits = this.mapper.GetIntBitWidth(argTid);
+        bool is64 = bits > 32;
+        bool isUnsigned = argTid == this.mir.Types.TypeU32 || argTid == this.mir.Types.TypeU64 ||
+                          argTid == this.mir.Types.TypeNUInt;
+        nint intTy = is64 ? this.ctx.Int64Type() : this.ctx.Int32Type();
+        nint v = bits == (is64 ? 64 : 32) ? val : (isUnsigned ? this.builder.BuildZExt(val, intTy, "rp2.z") : this.builder.BuildSExt(val, intTy, "rp2.s"));
+        nint one = this.ctx.ConstInt(intTy, 1UL, false);
+        nint vm1 = this.builder.BuildSub(v, one, "rp2.m1");
+        nint[] ov = new nint[1];
+        ov[0] = intTy;
+        nint fnTy = 0;
+        nint fn = this.mod.GetIntrinsic("llvm.ctlz", ov, out fnTy);
+        nint[] args = new nint[2];
+        args[0] = vm1;
+        args[1] = this.ctx.ConstInt(this.ctx.Int1Type(), 0UL, false);
+        nint clz = this.builder.BuildCall2(fnTy, fn, args, "rp2.clz");
+        nint sh = this.builder.BuildSub(this.ctx.ConstInt(intTy, is64 ? 64UL : 32UL, false), clz, "rp2.sh");
+        nint pow2 = this.builder.BuildShl(one, sh, "rp2.p");
+        nint le1 = this.builder.BuildICmp(isUnsigned ? LlvmIntPredicate.Ule : LlvmIntPredicate.Sle, v, one, "rp2.le1");
+        outVal = this.builder.BuildSelect(le1, one, pow2, "rp2.r");
+        outTypeId = retTypeId > 0 ? retTypeId : argTid;
+        return true;
+    }
+
+    private bool EmitBitOpsResetLowest(nint val, int argTid, out nint outVal, out int outTypeId) {
+        nint intTy = this.mapper.MapType(argTid);
+        nint one = this.ctx.ConstInt(intTy, 1UL, false);
+        outVal = this.builder.BuildAnd(val, this.builder.BuildSub(val, one, "blsr.m1"), "blsr");
+        outTypeId = argTid;
+        return true;
+    }
+
+    private bool EmitBitOpsExtractLowest(nint val, int argTid, out nint outVal, out int outTypeId) {
+        nint intTy = this.mapper.MapType(argTid);
+        nint zero = this.ctx.ConstInt(intTy, 0UL, false);
+        outVal = this.builder.BuildAnd(val, this.builder.BuildSub(zero, val, "blsi.neg"), "blsi");
+        outTypeId = argTid;
+        return true;
+    }
+
+    private bool IsUnsignedIntTid(int tid) {
+        return tid == this.mir.Types.TypeU8 || tid == this.mir.Types.TypeU16 ||
+               tid == this.mir.Types.TypeU32 || tid == this.mir.Types.TypeU64 ||
+               tid == this.mir.Types.TypeNUInt || tid == this.mir.Types.TypeChar;
+    }
+
+    private bool EmitBitOpsSaturating(bool isAdd, nint lhs, nint rhs, int argTid, out nint outVal, out int outTypeId) {
+        outVal = 0;
+        outTypeId = argTid;
+        nint intTy = this.mapper.MapType(argTid);
+        bool isUnsigned = this.IsUnsignedIntTid(argTid);
+        string intrName = isAdd
+            ? (isUnsigned ? "llvm.uadd.sat" : "llvm.sadd.sat")
+            : (isUnsigned ? "llvm.usub.sat" : "llvm.ssub.sat");
+        nint[] ov = new nint[1];
+        ov[0] = intTy;
+        nint fnTy = 0;
+        nint fn = this.mod.GetIntrinsic(intrName, ov, out fnTy);
+        if (fn == 0 || fnTy == 0) { return false; }
+        nint[] args = new nint[2];
+        args[0] = lhs;
+        args[1] = rhs;
+        outVal = this.builder.BuildCall2(fnTy, fn, args, "sat");
+        outTypeId = argTid;
+        return true;
+    }
+
+    private bool EmitBitOpsOverflow(int opKind, nint lhs, nint rhs, nint ovPtr, int argTid, out nint outVal, out int outTypeId) {
+        outVal = 0;
+        outTypeId = argTid;
+        nint intTy = this.mapper.MapType(argTid);
+        bool isUnsigned = this.IsUnsignedIntTid(argTid);
+        string intrName = opKind == 0
+            ? (isUnsigned ? "llvm.uadd.with.overflow" : "llvm.sadd.with.overflow")
+            : (opKind == 1
+                ? (isUnsigned ? "llvm.usub.with.overflow" : "llvm.ssub.with.overflow")
+                : (isUnsigned ? "llvm.umul.with.overflow" : "llvm.smul.with.overflow"));
+        nint[] ov = new nint[1];
+        ov[0] = intTy;
+        nint fnTy = 0;
+        nint fn = this.mod.GetIntrinsic(intrName, ov, out fnTy);
+        if (fn == 0 || fnTy == 0) { return false; }
+        nint[] args = new nint[2];
+        args[0] = lhs;
+        args[1] = rhs;
+        nint pair = this.builder.BuildCall2(fnTy, fn, args, "ovf");
+        nint val = this.builder.BuildExtractValue(pair, 0U, "ovf.v");
+        nint flag1 = this.builder.BuildExtractValue(pair, 1U, "ovf.f");
+        nint flag8 = this.builder.BuildZExt(flag1, this.ctx.Int8Type(), "ovf.b8");
+        this.builder.BuildStore(flag8, ovPtr);
+        outVal = val;
+        outTypeId = argTid;
+        return true;
+    }
+
+    private bool EmitBitOpsExtractBits(nint val, nint startBit, nint bitCount, int valTid, out nint outVal, out int outTypeId) {
+        int bits = this.mapper.GetIntBitWidth(valTid);
+        bool is64 = bits > 32;
+        int width = is64 ? 64 : 32;
+        nint intTy = is64 ? this.ctx.Int64Type() : this.ctx.Int32Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint zero32 = this.ctx.ConstInt(i32Ty, 0UL, false);
+        nint width32 = this.ctx.ConstInt(i32Ty, (ulong)width, false);
+        nint zero = this.ctx.ConstInt(intTy, 0UL, false);
+        nint one = this.ctx.ConstInt(intTy, 1UL, false);
+        nint fullMask = this.ctx.ConstInt(intTy, is64 ? 0xFFFFFFFFFFFFFFFFUL : 0xFFFFFFFFUL, false);
+
+        nint sGe0 = this.builder.BuildICmp(LlvmIntPredicate.Sge, startBit, zero32, "eb.s0");
+        nint sLtW = this.builder.BuildICmp(LlvmIntPredicate.Slt, startBit, width32, "eb.sw");
+        nint cGt0 = this.builder.BuildICmp(LlvmIntPredicate.Sgt, bitCount, zero32, "eb.c0");
+        nint valid = this.builder.BuildAnd(this.builder.BuildAnd(sGe0, sLtW, "eb.sv"), cGt0, "eb.ok");
+
+        nint safeStart32 = this.builder.BuildSelect(valid, startBit, zero32, "eb.ss");
+        nint safeStart = is64 ? this.builder.BuildZExt(safeStart32, intTy, "eb.ss64") : safeStart32;
+        nint shifted = this.builder.BuildLShr(val, safeStart, "eb.sh");
+
+        nint isFull = this.builder.BuildICmp(LlvmIntPredicate.Sge, bitCount, width32, "eb.full");
+        nint safeCnt32 = this.builder.BuildSelect(
+            this.builder.BuildAnd(valid, this.builder.BuildICmp(LlvmIntPredicate.Slt, bitCount, width32, "eb.clt"), "eb.cm"),
+            bitCount,
+            zero32,
+            "eb.sc"
+        );
+        nint safeCnt = is64 ? this.builder.BuildZExt(safeCnt32, intTy, "eb.sc64") : safeCnt32;
+        nint partMask = this.builder.BuildSub(this.builder.BuildShl(one, safeCnt, "eb.m1"), one, "eb.pm");
+        nint mask = this.builder.BuildSelect(isFull, fullMask, partMask, "eb.m");
+        nint extracted = this.builder.BuildAnd(shifted, mask, "eb.ex");
+
+        outVal = this.builder.BuildSelect(valid, extracted, zero, "eb.r");
+        outTypeId = valTid;
+        return true;
+    }
+
+    private bool EmitBitOpsInsertBits(nint target, nint fieldVal, nint startBit, nint bitCount, int valTid, out nint outVal, out int outTypeId) {
+        int bits = this.mapper.GetIntBitWidth(valTid);
+        bool is64 = bits > 32;
+        int width = is64 ? 64 : 32;
+        nint intTy = is64 ? this.ctx.Int64Type() : this.ctx.Int32Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint zero32 = this.ctx.ConstInt(i32Ty, 0UL, false);
+        nint width32 = this.ctx.ConstInt(i32Ty, (ulong)width, false);
+        nint one = this.ctx.ConstInt(intTy, 1UL, false);
+        nint fullMask = this.ctx.ConstInt(intTy, is64 ? 0xFFFFFFFFFFFFFFFFUL : 0xFFFFFFFFUL, false);
+
+        nint sGe0 = this.builder.BuildICmp(LlvmIntPredicate.Sge, startBit, zero32, "ib.s0");
+        nint sLtW = this.builder.BuildICmp(LlvmIntPredicate.Slt, startBit, width32, "ib.sw");
+        nint cGt0 = this.builder.BuildICmp(LlvmIntPredicate.Sgt, bitCount, zero32, "ib.c0");
+        nint valid = this.builder.BuildAnd(this.builder.BuildAnd(sGe0, sLtW, "ib.sv"), cGt0, "ib.ok");
+
+        nint safeStart32 = this.builder.BuildSelect(valid, startBit, zero32, "ib.ss");
+        nint remBits = this.builder.BuildSub(width32, safeStart32, "ib.rem");
+        nint validCnt32 = this.builder.BuildSelect(valid, bitCount, zero32, "ib.vc");
+        nint clampedCnt32 = this.builder.BuildSelect(
+            this.builder.BuildICmp(LlvmIntPredicate.Sgt, validCnt32, remBits, "ib.ov"),
+            remBits,
+            validCnt32,
+            "ib.cc"
+        );
+        nint isFull = this.builder.BuildICmp(LlvmIntPredicate.Sge, clampedCnt32, width32, "ib.full");
+        nint safeCnt32 = this.builder.BuildSelect(isFull, zero32, clampedCnt32, "ib.sc");
+
+        nint safeStart = is64 ? this.builder.BuildZExt(safeStart32, intTy, "ib.ss64") : safeStart32;
+        nint safeCnt = is64 ? this.builder.BuildZExt(safeCnt32, intTy, "ib.sc64") : safeCnt32;
+        nint partMask = this.builder.BuildSub(this.builder.BuildShl(one, safeCnt, "ib.m1"), one, "ib.pm");
+        nint mask = this.builder.BuildSelect(isFull, fullMask, partMask, "ib.m");
+        nint shiftedMask = this.builder.BuildShl(mask, safeStart, "ib.sm");
+        nint cleared = this.builder.BuildAnd(target, this.builder.BuildXor(shiftedMask, fullMask, "ib.nm"), "ib.clr");
+        nint placed = this.builder.BuildShl(this.builder.BuildAnd(fieldVal, mask, "ib.fm"), safeStart, "ib.pl");
+        nint inserted = this.builder.BuildOr(cleared, placed, "ib.ins");
+
+        outVal = this.builder.BuildSelect(valid, inserted, target, "ib.r");
+        outTypeId = valTid;
+        return true;
+    }
+}

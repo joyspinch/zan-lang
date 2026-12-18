@@ -1,0 +1,414 @@
+using System;
+using System.IO;
+using System.Text;
+using Zan.Gui.Backend;
+using Zan.Game.Gui.Graphics.Streaming;
+using Zan.Gui.Diagnostics;
+using System.Threading;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Markup.Forms;
+using Zan.Drawing.Imaging.Codecs;
+
+// A single interleaved, stereo PCM buffer stays alive until waveOutClose.
+// Ask the audio driver how many sample frames it has actually played.
+class Soundtrack {
+    [DllImport("winmm", EntryPoint="waveOutOpen")]
+    static extern int OpenDevice(nint output, int id, nint format, nint callback, nint context, int flags);
+    [DllImport("winmm", EntryPoint="waveOutPrepareHeader")]
+    static extern int Prepare(nint device, nint header, int size);
+    [DllImport("winmm", EntryPoint="waveOutUnprepareHeader")]
+    static extern int Release(nint device, nint header, int size);
+    [DllImport("winmm", EntryPoint="waveOutWrite")]
+    static extern int Write(nint device, nint header, int size);
+    [DllImport("winmm", EntryPoint="waveOutGetPosition")]
+    static extern int ReadTime(nint device, nint time, int size);
+    [DllImport("winmm", EntryPoint="waveOutPause")]
+    static extern int Pause(nint device);
+    [DllImport("winmm", EntryPoint="waveOutRestart")]
+    static extern int Resume(nint device);
+    [DllImport("winmm", EntryPoint="waveOutReset")]
+    static extern int Reset(nint device);
+    [DllImport("winmm", EntryPoint="waveOutClose")]
+    static extern int CloseDevice(nint device);
+
+    // Let the device consume its first block before the song begins. The
+    // silence and the original PCM share one queue and one sample clock.
+    public const int LeadMs=200;
+    byte[] audio;
+    long[] header=new long[6];
+    int[] clock=new int[3];
+    nint device;
+    public bool Open() {
+        byte[] track=File.ReadAllBytes("voice.pcm");
+        if (track==null || track.Length<7867440) { return false; }
+        int padding=176400*LeadMs/1000;
+        audio=new byte[track.Length+padding];
+        NativeMemory.Copy((nint)audio+padding,(nint)track,track.Length);
+        int[] format=new int[] {0x20001,44100,176400,0x100004,0};
+        nint[] result=new nint[1];
+        if (OpenDevice((nint)result,-1,(nint)format,0,0,0)!=0) { return false; }
+        device=result[0];
+        header[0]=(long)(nint)audio;
+        header[1]=audio.Length;
+        if (Prepare(device,(nint)header,48)!=0) { CloseDevice(device); return false; }
+        return true;
+    }
+    public bool Play() {
+        Reset(device);
+        return Write(device,(nint)header,48)==0;
+    }
+    public void Hold(bool pause) {
+        if (pause) { Pause(device); } else { Resume(device); }
+    }
+    public double Seconds() {
+        clock[0]=2;
+        if (ReadTime(device,(nint)clock,12)!=0) { return -1.0; }
+        if ((header[3]&1L)!=0) { return 45.0; }
+        if (clock[0]==1) { return clock[1]/1000.0; }
+        if (clock[0]==4) { return clock[1]/176400.0; }
+        return clock[1]/44100.0;
+    }
+    public void Close() {
+        Reset(device); Release(device,(nint)header,48); CloseDevice(device); audio=null;
+    }
+}
+
+class FrameSlot {
+    public AtomicInt Sequence=new AtomicInt(-1);
+    public int[] Pixels;
+    public FilmPacket Scene;
+}
+
+class GooseStage : AppLoopParticipant, AppFrameDiagnostics {
+    // Keep the window pump responsive when all rendering workers are busy.
+    // Only the UI thread moves one scheduling level above normal during play.
+    [DllImport("kernel32", EntryPoint="GetCurrentThread")]
+    static extern nint CurrentThread();
+    [DllImport("kernel32", EntryPoint="GetThreadPriority")]
+    static extern int CurrentPriority(nint thread);
+    [DllImport("kernel32", EntryPoint="SetThreadPriority")]
+    static extern int ChangePriority(nint thread,int priority);
+    static bool boosted;
+    static void PlaybackPriority(bool active) {
+        if (active==boosted) { return; }
+        nint thread=CurrentThread();
+        if (active && CurrentPriority(thread)!=0) { return; }
+        if (ChangePriority(thread,active ? 1 : 0)!=0) { boosted=active; }
+    }
+    const int Width=1024, Height=576, Rate=60;
+    static int capacity=14, prefill=10;
+    static bool software, gpu, pending;
+    static SurfaceRenderer3D renderer;
+    static FilmPacket warmup;
+    static string backend="";
+    // 44.605 seconds, including the sample at 44.600 s.
+    const int Count=44605*Rate/1000+1;
+    static string Title="稳稳地接住你   ·   鹅娘 3D   /   Zan";
+    static FrameSlot[] frames=new FrameSlot[capacity];
+    static AtomicInt deadline=new AtomicInt(0);
+    static AtomicInt next=new AtomicInt(0), consumed=new AtomicInt(0);
+    static AtomicInt workers=new AtomicInt(0), stop=new AtomicInt(0);
+    static Form stage;
+    static Image screen;
+    static byte[] envelope;
+    static Soundtrack music=new Soundtrack();
+    static int shown=-1, ready, page;
+    static bool playing, paused, started, opened, gallery, landscapeReady;
+    static int due= -1;
+    static long epoch, pausedAt, checkAt, origin;
+    static int visualOffsetMs;
+    static bool clockReady;
+    static string statsPath;
+    static long[] submitted, renderCost, uploadCost, paintCost, presentCost, presented;
+    public void Partial(int x,int y,int w,int h,int blurMiss) {}
+    public void RecordFrame(App app,long beginUs,long presentUs,long endUs,bool partial) {
+        if (!started || shown<0 || presented[shown]!=0L) { return; }
+        paintCost[shown]=presentUs-beginUs;
+        presentCost[shown]=endUs-presentUs;
+        presented[shown]=endUs-origin;
+    }
+    static int[] ahead, cursorMs;
+    static void SaveStats() {
+        if (statsPath==null) { return; }
+        StringBuilder csv=new StringBuilder();
+        csv.Append("frame,submit_us,render_us,buffered,audio_ms,upload_us,paint_us,present_us,end_us\n");
+        for (int i=0; i<Count; i++) {
+            csv.Append(i.ToString()+","+submitted[i].ToString()+","+renderCost[i].ToString()+","+ahead[i].ToString()+","+cursorMs[i].ToString()+","+
+                uploadCost[i].ToString()+","+paintCost[i].ToString()+","+presentCost[i].ToString()+","+presented[i].ToString()+"\n");
+        }
+        File.WriteAllText(statsPath,csv.ToString());
+        File.WriteAllText(statsPath+".backend",backend);
+    }
+
+    // Build immutable meshes before starting workers. Posed vertices, depth
+    // buffers, camera and type masks remain private to each renderer.
+    static void Init() {
+        try {
+            if (!landscapeReady) { CatchFilm.Landscape(); CatchFilm.PrepareCast(); landscapeReady=true; }
+            int cores=Environment.ProcessorCount;
+            int count=cores>=16 ? 6 : (cores>=10 ? 5 : (cores>=6 ? 3 : 2));
+            if (gpu) {
+                CatchFilm.PrepareGeometry(); count=2;
+                // The opening desk and goose close-up have no girl. Build one
+                // full cast pose before the clock starts to warm both buffers.
+                CatchFilm preview=new CatchFilm(); preview.PrepareStream(Width);
+                warmup=new FilmPacket(Width,Height);
+                if (!preview.StageFrame(warmup,envelope,4.0)) { stop.Store(2); return; }
+            }
+            for (int i=0; i<count && stop.Load()==0; i++) {
+                workers.Increment();
+                if (!Thread.Start(GooseStage.Work)) { workers.Decrement(); }
+            }
+            if (workers.Load()==1 && stop.Load()==0) { stop.Store(2); }
+        } finally { workers.Decrement(); }
+    }
+    static void Work() {
+        try {
+            CatchFilm film=new CatchFilm();
+            if (gpu) { film.PrepareStream(Width); } else { film.Prepare(Width); }
+            while (stop.Load()==0) {
+                int index=(int)next.Increment()-1;
+                if (index>=Count) { break; }
+                while (index>=consumed.Load()+capacity && stop.Load()==0) { Thread.Sleep(3); }
+                if (stop.Load()!=0) { break; }
+                FrameSlot slot=frames[index%capacity];
+                int[] pixels=slot.Pixels;
+                if (index<deadline.Load()-2) {
+                    slot.Sequence.Store(index); continue;
+                }
+                long start=statsPath==null ? 0L : Stopwatch.GetMicroseconds();
+                if (gpu) {
+                    if (!film.StageFrame(slot.Scene,envelope,index/(double)Rate)) { stop.Store(2); break; }
+                } else {
+                    if (!film.Draw(pixels,envelope,index/(double)Rate)) { stop.Store(2); break; }
+                    for (int i=0; i<pixels.Length; i++) { pixels[i]|=0xff000000; }
+                }
+                if (statsPath!=null) { renderCost[index]=Stopwatch.GetMicroseconds()-start; }
+                slot.Sequence.Store(index);
+            }
+        } finally { workers.Decrement(); }
+    }
+    static bool Submit(FilmPacket frame) {
+        return renderer.Render(frame.Cast,frame.Moving,frame.Pose,frame.Params,frame.Set,frame.Type,
+            (int)frame.Params[8],frame.Bottom);
+    }
+    static void Show(int index) {
+        if (shown==index) { return; }
+        const string key="mem:goose_live";
+        long start=statsPath==null ? 0L : Stopwatch.GetMicroseconds();
+        FrameSlot slot=frames[index%capacity];
+        if (gpu) {
+            if (!Submit(slot.Scene)) { stop.Store(2); return; }
+        } else if (ImageCacheEngine.RegisterStreamArgb(key,(nint)slot.Pixels,Width,Height)==0) { stop.Store(2); return; }
+        if (shown<0) {
+            if (gpu) { screen.SetSurface(renderer.Output); } else { screen.Src.Set(key); }
+            ImageCacheEngine.Evict("mem:goose_a"); ImageCacheEngine.Evict("mem:goose_b");
+        }
+        screen.RequestRedraw();
+        shown=index;
+        if (statsPath!=null) {
+            long finish=Stopwatch.GetMicroseconds();
+            uploadCost[index]=finish-start;
+            submitted[index]=finish-origin;
+            cursorMs[index]=index==0 ? 0 : (int)(music.Seconds()*1000.0)-Soundtrack.LeadMs;
+            int end=index+1;
+            while (end<Count && frames[end%capacity].Sequence.Load()==end) { end++; }
+            ahead[index]=end-index-1;
+        }
+    }
+    static void Sheet(int id) {
+        string[] pages=new string[] {
+            "鹅娘三视图   ·   点击看斜侧面", "鹅娘转面   ·   点击看大肥鱼",
+            "大肥鱼三视图   ·   点击看白模", "鹅娘白模   ·   点击看动作",
+            "动作测试   ·   点击看大肥鹅", "大肥鹅三视图   ·   点击播放 MV"};
+        string name=gallery ? pages[id] : (CatchFilm.LongFigure ? "绯樱 · 比例实验   ·   点击播放 MV" : "鹅娘三视图   ·   点击播放 MV");
+        stage.SetTitle(Title+"   /   "+name);
+        int width=2048;
+        int[] pixels=new int[width*1152];
+        CatchFilm model=new CatchFilm();
+        model.Sheet(pixels,width,id);
+        for (int y=0; y<Height; y++) {
+            for (int x=0; x<Width; x++) {
+                int k=2*(y*width+x);
+                pixels[y*Width+x]=0xff000000 | CatchFilm.Downsample(pixels[k],pixels[k+1],pixels[k+width],pixels[k+width+1]);
+            }
+        }
+        string key=id%2==1 ? "mem:goose_a" : "mem:goose_b";
+        if (ImageCacheEngine.RegisterArgb(key,(nint)pixels,Width,Height,Width)==0) { stage.SetTitle(Title+"   ·   图片载入失败"); return; }
+        screen.Src.Set(key); screen.RequestRedraw();
+    }
+    static void Begin() {
+        envelope=File.ReadAllBytes("pulse.raw");
+        if (envelope==null || envelope.Length<1338*800 || !music.Open()) {
+            stage.SetTitle(Title+"   ·   无法打开原声或音频设备"); return;
+        }
+        opened=true;
+        started=true;
+        if (statsPath!=null) {
+            submitted=new long[Count]; renderCost=new long[Count]; ahead=new int[Count]; cursorMs=new int[Count];
+            uploadCost=new long[Count]; paintCost=new long[Count]; presentCost=new long[Count]; presented=new long[Count];
+        }
+        due=BackendWindow.GetTickMs();
+        stage.SetTitle(Title+"   ·   准备场景");
+        pending=true;
+    }
+    static void StartWorkers() {
+        pending=false;
+        renderer=new SurfaceRenderer3D();
+        gpu=!software && renderer.Open(Width,Height,FilmShaders.Material(),FilmShaders.Composite());
+        backend=gpu ? "GPU 3D" : (software ? "CPU" : "CPU · "+renderer.Error);
+        if (!gpu) { renderer.Close(); }
+        capacity=gpu ? 5 : 14; prefill=gpu ? 3 : 10;
+        for (int i=0; i<capacity; i++) {
+            FrameSlot slot=new FrameSlot();
+            if (gpu) { slot.Scene=new FilmPacket(Width,Height); } else { slot.Pixels=new int[Width*Height]; }
+            frames[i]=slot;
+        }
+        workers.Increment();
+        if (!Thread.Start(GooseStage.Init)) { workers.Decrement(); stop.Store(2); }
+    }
+    static void PlaybackTitle() {
+        string sync=visualOffsetMs==0 ? "" : "   ·   画面 "+(visualOffsetMs>0 ? "+" : "")+visualOffsetMs.ToString()+" ms";
+        stage.SetTitle(Title+"   ·   "+backend+sync+(paused ? "   ·   已暂停，点击继续" : "   ·   点击暂停"));
+    }
+    // Shift the whole visual track together, including mouth, lyric and cut.
+    // Changing output devices should never alter the speed of the music.
+    static void AdjustSync(int key) {
+        if (!playing || stop.Load()!=0) { return; }
+        if (key==74) { visualOffsetMs-=20; }
+        else if (key==76) { visualOffsetMs+=20; }
+        else if (key==75) { visualOffsetMs=0; }
+        else { return; }
+        if (visualOffsetMs>300) { visualOffsetMs=300; }
+        if (visualOffsetMs< -300) { visualOffsetMs= -300; }
+        if (!paused) { due=BackendWindow.GetTickMs(); }
+        PlaybackTitle();
+    }
+    static void Toggle() {
+        if (stop.Load()!=0) { return; }
+        if (!started) {
+            if (gallery && page<5) { page++; Sheet(page); } else { Begin(); }
+            return;
+        }
+        if (!playing || shown<0) { return; }
+        paused=!paused; music.Hold(paused); PlaybackPriority(!paused);
+        long now=Stopwatch.GetMicroseconds();
+        if (paused) { pausedAt=now; due= -1; }
+        else {
+            long held=now-pausedAt;
+            epoch+=held; origin+=held; checkAt+=held;
+            due=BackendWindow.GetTickMs();
+        }
+        PlaybackTitle();
+    }
+    public int NextDeadline() { return due; }
+    public void Tick(App app,int now) {
+        if (due<0 || now<due || !started || paused) { return; }
+        due=now+4;
+        if (pending) { StartWorkers(); return; }
+        if (stop.Load()==2) {
+            PlaybackPriority(false);
+            stage.SetTitle(Title+"   ·   播放异常"); music.Hold(true); paused=true; due= -1; return;
+        }
+        if (!playing) {
+            while (ready<prefill && frames[ready].Sequence.Load()==ready) { ready++; }
+            if (ready<prefill) { return; }
+            // Present the already prepared opening before the audio starts.
+            if (shown<0) {
+                if (gpu) {
+                    bool readyGpu=Submit(warmup) && Submit(warmup);
+                    warmup=null;
+                    if (!readyGpu) { stop.Store(2); return; }
+                }
+                PlaybackTitle(); origin=Stopwatch.GetMicroseconds(); Show(0); return;
+            }
+            PlaybackPriority(true);
+            if (!music.Play()) { stop.Store(2); return; }
+            playing=true; clockReady=false;
+        }
+        double audio=music.Seconds();
+        if (audio<0.0) { stop.Store(2); return; }
+        if (audio>=45.0) {
+            stop.Store(1);
+            if (workers.Load()>0) { return; }
+            PlaybackPriority(false); music.Close(); opened=false; started=false; playing=false;
+            SaveStats(); envelope=null; due= -1;
+            next.Store(0); consumed.Store(0); deadline.Store(0); stop.Store(0);
+            shown= -1; ready=0; page=0;
+            for (int i=0; i<capacity; i++) { frames[i]=null; }
+            if (gpu) { screen.SetSurface(null); renderer.Close(); gpu=false; }
+            Sheet(page); ImageCacheEngine.Evict("mem:goose_live"); return;
+        }
+        // Interpolate small waveOut cursor steps. Re-anchor on a discrepancy
+        // larger than two frames, including the first sample after a pause.
+        // A fixed 1 ms slew alone would leave a 100 ms error for 25 seconds.
+        now=BackendWindow.GetTickMs();
+        long stamp=Stopwatch.GetMicroseconds();
+        long position=(long)(audio*1000000.0)-Soundtrack.LeadMs*1000L;
+        long drift=stamp-epoch-position;
+        if (!clockReady) {
+            if (audio==0.0) { return; }
+            epoch=stamp-position; origin=epoch; checkAt=stamp+250000L;
+            clockReady=true;
+        } else if (drift>2000000L/Rate || drift< -2000000L/Rate) {
+            epoch=stamp-position; checkAt=stamp+250000L;
+        } else if (stamp>=checkAt) {
+            epoch+=drift>1000L ? 1000L : (drift< -1000L ? -1000L : drift);
+            checkAt=stamp+250000L;
+        }
+        // Queue one frame ahead of the device cursor for the Image upload,
+        // window paint and compositor. Keep the audio phase correction unbiased.
+        long elapsed=stamp-epoch+1000000L/Rate+visualOffsetMs*1000L;
+        int index=(int)((elapsed+1800L)*Rate/1000000L);
+        if (index>=Count) { index=Count-1; }
+        if (index<deadline.Load()) { index=deadline.Load(); }
+        deadline.Store(index);
+        // A late worker must not block a newer completed frame. Reuse only a
+        // contiguous prefix of finished slots, after the stream has copied it.
+        for (int i=index; i>shown && i>=index-2; i--) {
+            if (frames[i%capacity].Sequence.Load()==i) { Show(i); break; }
+        }
+        int cursor=(int)consumed.Load();
+        while (cursor<=index && frames[cursor%capacity].Sequence.Load()==cursor) { cursor++; }
+        consumed.Store(cursor);
+        long wait=(index+1)*1000000L/Rate-elapsed;
+        int ms=(int)((wait+500L)/1000L);
+        // A negative correction may hold the current image. Keep polling the
+        // device while holding so a pause, a reset or end of stream is timely.
+        if (ms>17) { ms=17; }
+        // After a large cursor jump, recycle already skipped slots promptly.
+        // Waiting a display interval per ring would prolong a driver stall.
+        if (cursor<=index-2) { ms=1; }
+        due=now+(index==Count-1 ? 5 : (ms<1 ? 1 : ms));
+    }
+    static int Main(string[] args) {
+        CatchFilm.LongFigure=args.Length>0 && (args[0]=="--real-play" || args[0]=="--real-stats" || args[0]=="--real-view");
+        if (CatchFilm.LongFigure) { Title="稳稳地接住你   ·   绯樱 3D   /   Zan"; }
+        gallery=args.Length==1 && args[0]=="--gallery";
+        software=args.Length>0 && args[0]=="--software";
+        bool autoplay=software || (args.Length==1 && (args[0]=="--play" || args[0]=="--real-play"));
+        if (software && args.Length==2) { statsPath=args[1]; }
+        if (args.Length==2 && (args[0]=="--stats" || args[0]=="--real-stats")) { statsPath=args[1]; autoplay=true; }
+        if (args.Length>0 && !gallery && !autoplay && !CatchFilm.LongFigure) { return CatchFilm.Render(args); }
+        if (!CatchFilm.Reference()) { return 8; }
+        stage=Form.CreateDark(Title,960,572);
+        // Match the film in device pixels, even on a high-DPI desktop.
+        stage.SetMinSize(360,235);
+        stage.GetApp().SetClientSizeDev(Width,Height+stage.GetApp().window.GetTitlebarHeight());
+        stage.GetApp().CenterWindow();
+        screen=new Image("",autoplay ? "准备场景…" : "加载三视图…","contain");
+        screen.Height(1); screen.Grow(); stage.Add(screen); screen.Click.Add(GooseStage.Toggle);
+        if (autoplay) { Begin(); } else { Sheet(0); }
+        stage.GetApp().OnUnhandledKey((int key) => { GooseStage.AdjustSync(key); });
+        GooseStage player=new GooseStage();
+        if (statsPath!=null) { stage.GetApp().SetFrameDiagnostics(player); }
+        stage.GetApp().RegisterLoopParticipant(screen,player);
+        stage.Run();
+        PlaybackPriority(false);
+        stop.Store(1);
+        if (opened) { music.Close(); }
+        while (workers.Load()!=0) { Thread.Sleep(3); }
+        return 0;
+    }
+}

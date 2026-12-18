@@ -1,0 +1,106 @@
+using System;
+using System.Numerics;
+using Zan.Game.Render3D;
+
+namespace Zan.Game.Render3D.Modeling;
+
+// Both solids follow the same superellipse in XZ, with the visible face toward +Y.
+public sealed class OvalProfile {
+    private Vector2[] outline, normal;
+    private float[] distance;
+    private float minor;
+    private int sides;
+
+    public OvalProfile(float rx,float rz,double exponent,int count) {
+        if (!(rx>0 && rz>0 && float.IsFinite(rx+rz) && exponent>=2 && exponent<=8)
+            || count<8 || count>512 || count%4!=0) { throw new ArgumentException("invalid oval dimensions or resolution"); }
+        this.sides=count;
+        this.minor=MathF.Min(rx,rz);
+        this.outline=new Vector2[count]; this.normal=new Vector2[count]; this.distance=new float[count+1];
+        for (int i=0; i<count; i++) {
+            double a=2*Math.PI*i/count;
+            double u=i%(count/2)==0 ? 0.0 : Math.Sin(a);
+            double v=(i+count/4)%(count/2)==0 ? 0.0 : Math.Cos(a);
+            double f=Math.Pow(Math.Pow(Math.Abs(u),exponent)+Math.Pow(Math.Abs(v),exponent),-1.0/exponent);
+            this.outline[i]=new Vector2((float)(rx*f*u),(float)(rz*f*v));
+            double x=(u<0 ? -1.0 : 1.0)*Math.Pow(Math.Abs(u),exponent-1)/rx;
+            double z=(v<0 ? -1.0 : 1.0)*Math.Pow(Math.Abs(v),exponent-1)/rz;
+            double inv=1.0/Math.Sqrt(x*x+z*z);
+            this.normal[i]=new Vector2((float)(x*inv),(float)(z*inv));
+        }
+        for (int i=0; i<count; i++) {
+            this.distance[i+1]=this.distance[i]+Vector2.Distance(this.outline[i],this.outline[(i+1)%count]);
+        }
+    }
+
+    // The outline normal is generally not radial. Projecting the profile tangent
+    // on it keeps highlights continuous even on wide, nearly rectangular ovals.
+    private Vector3 SurfaceNormal(int i,double radial,double vertical) {
+        Vector2 g=this.normal[i], p=this.outline[i];
+        // A valid small dome can fall below Vector3.Normalize's absolute cutoff.
+        double y=((double)p.X*g.X+(double)p.Y*g.Y)*vertical;
+        double inv=1.0/Math.Sqrt(radial*radial+y*y);
+        return new Vector3((float)(g.X*radial*inv),(float)(y*inv),(float)(g.Y*radial*inv));
+    }
+    private void Strip(Mesh3D mesh,float scale,float y,float radial,float vertical,float v,bool join) {
+        int stride=this.sides+1;
+        for (int j=0; j<=this.sides; j++) {
+            int i=j%this.sides;
+            Vector2 p=this.outline[i]; Vector3 n=this.SurfaceNormal(i,radial,vertical);
+            int id=mesh.Vertex(scale*p.X,y,scale*p.Y,n.X,n.Y,n.Z,this.distance[j],v);
+            if (join && j>0) { mesh.Quad(id-stride-1,id-stride,id,id-1); }
+        }
+    }
+    public Mesh3D Rim(float inner,float depth,float fillet) {
+        if (!(inner>0 && inner<1 && float.IsFinite(depth) && fillet>0 && 2*fillet<depth && 2*fillet<this.minor*(1-inner))) {
+            throw new ArgumentException("fillet exceeds rim wall or depth");
+        }
+        Mesh3D mesh=new Mesh3D();
+        float ratio=fillet/this.minor, v=0;
+        Vector2 last=Vector2.Zero;
+        // Three samples per corner. Duplicate both seams for continuous UV interpolation.
+        for (int j=0; j<=12; j++) {
+            int corner=(j%12)/3;
+            int k=(corner*2+j%3)%8;
+            float c=k==2 || k==6 ? 0 : (float)Math.Cos(k*Math.PI/4);
+            float s=k==0 || k==4 ? 0 : (float)Math.Sin(k*Math.PI/4);
+            float scale=(corner==0 || corner==3 ? 1-ratio : inner+ratio)+ratio*c;
+            float y=(corner<2 ? 1 : -1)*(depth*0.5f-fillet)+fillet*s;
+            Vector2 current=new Vector2(scale*this.minor,y);
+            if (j>0) { v+=Vector2.Distance(last,current); }
+            this.Strip(mesh,scale,y,c,s/this.minor,v,j>0);
+            last=current;
+        }
+        return mesh;
+    }
+    public Mesh3D Dome(float rise,float thickness,int rings) {
+        if (!(rise>=0 && thickness>0 && float.IsFinite(rise+thickness)) || rings<1 || rings>64) {
+            throw new ArgumentException("invalid dome profile");
+        }
+        Mesh3D mesh=new Mesh3D();
+        int apex=mesh.Vertex(0,rise,0,0,1,0,0,0);
+        for (int row=1; row<=rings; row++) {
+            float t=(float)row/rings;
+            int start=mesh.VertexCount();
+            for (int i=0; i<this.sides; i++) {
+                Vector2 p=Vector2.Multiply(this.outline[i],t);
+                Vector3 n=this.SurfaceNormal(i,2.0*rise*t,1);
+                mesh.Vertex(p.X,rise*(1-t*t),p.Y,n.X,n.Y,n.Z,p.X,-p.Y);
+            }
+            for (int i=0; i<this.sides; i++) {
+                int a=start+i,b=start+(i+1)%this.sides;
+                if (row==1) { mesh.Triangle(apex,a,b); }
+                else { mesh.Quad(a-this.sides,a,b,b-this.sides); }
+            }
+        }
+        this.Strip(mesh,1,-thickness,1,0,0,false);
+        this.Strip(mesh,1,0,1,0,thickness,true);
+        int center=mesh.Vertex(0,-thickness,0,0,-1,0,0,0);
+        for (int i=0; i<this.sides; i++) {
+            Vector2 p=this.outline[i];
+            mesh.Vertex(p.X,-thickness,p.Y,0,-1,0,p.X,p.Y);
+        }
+        for (int i=0; i<this.sides; i++) { mesh.Triangle(center,center+1+(i+1)%this.sides,center+1+i); }
+        return mesh;
+    }
+}

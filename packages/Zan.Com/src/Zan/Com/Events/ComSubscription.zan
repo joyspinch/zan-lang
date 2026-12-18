@@ -1,0 +1,168 @@
+using System;
+using System.Collections.Generic;
+using Zan.Com;
+namespace Zan.Com.Events;
+
+// IDispatch connection points only. The registry is STA-local and the native
+// vtable lives until both the subscription and all COM clients release it.
+public class ComSubscription : IDisposable {
+    private nint point;
+    private int cookie;
+    private int thread;
+    private int refs;
+    private nint eventId;
+    private nint dispatchId;
+    private nint unknownId;
+    private ComVtbl sink;
+    private Action<int, ComValue[]> callback;
+    private bool active;
+    public string LastError = "";
+    [ThreadStatic]
+    private static List<ComSubscription> subscriptions;
+
+    private ComSubscription() { }
+    public static ComSubscription Subscribe(ComObject source, string iid, Action<int, ComValue[]> handler) {
+        #if WINDOWS
+        if (handler == null) { throw new ArgumentNullException("handler"); }
+        nint obj = source.Handle();
+        ComException.Check(Com.CoInit(0, Com.Apartment()), "CoInitializeEx(STA)");
+        ComSubscription sub = new ComSubscription();
+        sub.thread = OleAutomation.ThreadId();
+        sub.callback = handler;
+        sub.refs = 1;
+        nint container = 0;
+        nint mem = 0;
+        bool ok = false;
+        try {
+            mem = OleAutomation.Buffer(16);
+            container = Com.Query(obj, "B196B284-BAB4-101A-B69C-00AA00341D07");
+            if (container == 0) { throw new ComException("Missing IConnectionPointContainer", -2147467262); }
+            sub.eventId = Com.Guid(iid);
+            sub.dispatchId = Com.Guid(ComObject.DispatchId());
+            sub.unknownId = Com.Guid("00000000-0000-0000-C000-000000000046");
+            ComException.Check(Com.Call2(container, 4, sub.eventId, mem), "FindConnectionPoint");
+            sub.point = Marshal.ReadIntPtr(mem);
+            sub.BuildSink();
+            ComException.Check(Com.Call2(sub.point, 5, sub.sink.obj, mem + 8), "Advise");
+            sub.cookie = Marshal.ReadInt32(mem, 8);
+            sub.active = true;
+            ok = true;
+            return sub;
+        } finally {
+            Com.Release(container);
+            if (mem != 0) { NativeMemory.Free(mem); }
+            if (!ok) { sub.Dispose(); }
+        }
+        #else
+        throw new PlatformNotSupportedException("COM events require Windows");
+        #endif
+    }
+    private int slot = -1;
+    private void BuildSink() {
+        sink = ComVtbl.Create(7);
+        sink.Add((nint)ComSubscription.Query);
+        sink.Add((nint)ComSubscription.AddRef);
+        sink.Add((nint)ComSubscription.Release);
+        sink.Add((nint)ComSubscription.TypeCount);
+        sink.Add((nint)ComSubscription.TypeInfo);
+        sink.Add((nint)ComSubscription.Lookup);
+        sink.Add((nint)ComSubscription.Receive);
+        sink.Build();
+        if (subscriptions == null) { subscriptions = new List<ComSubscription>(); }
+        int index = 0;
+        while (index < subscriptions.Count && subscriptions[index] != null) { index++; }
+        if (index == subscriptions.Count) { subscriptions.Add(this); }
+        else { subscriptions[index] = this; }
+        slot = index;
+        sink.SetState(index);
+    }
+    private static ComSubscription Find(nint self) {
+        int index = ComVtbl.State(self);
+        if (subscriptions == null || index < 0 || index >= subscriptions.Count) { return null; }
+        ComSubscription s = subscriptions[index];
+        return s != null && s.sink.obj == self ? s : null;
+    }
+    private static int Query(nint self, nint iid, nint result) {
+        if (result == 0) { return -2147467261; }
+        Marshal.WriteIntPtr(result, 0);
+        ComSubscription s = Find(self);
+        if (s == null || iid == 0 || (NativeMemory.Compare(s.eventId, iid, 16) != 0
+            && NativeMemory.Compare(s.dispatchId, iid, 16) != 0
+            && NativeMemory.Compare(s.unknownId, iid, 16) != 0)) { return -2147467262; }
+        s.refs++;
+        Marshal.WriteIntPtr(result, self);
+        return 0;
+    }
+    private static int AddRef(nint self) {
+        ComSubscription s = Find(self);
+        if (s == null) { return 0; }
+        s.refs++; return s.refs;
+    }
+    private static int Release(nint self) {
+        ComSubscription s = Find(self);
+        return s == null ? 0 : s.Drop();
+    }
+    private int Drop() {
+        refs--;
+        if (refs == 0) {
+            if (slot >= 0) {
+                subscriptions[slot] = null;
+                while (subscriptions.Count > 0 && subscriptions[subscriptions.Count - 1] == null) {
+                    subscriptions.RemoveAt(subscriptions.Count - 1);
+                }
+                if (subscriptions.Count == 0) { subscriptions = null; }
+            }
+            if (sink != null) { sink.Destroy(); }
+            if (eventId != 0) { Com.FreeGuid(eventId); }
+            if (unknownId != 0) { Com.FreeGuid(unknownId); }
+            if (dispatchId != 0) { Com.FreeGuid(dispatchId); }
+        }
+        return refs;
+    }
+    private static int TypeCount(nint self, nint count) {
+        if (count == 0) { return -2147467261; }
+        Marshal.WriteInt32(count, 0); return 0;
+    }
+    private static int TypeInfo(nint self, int index, int lcid, nint info) { return -2147467263; }
+    private static int Lookup(nint self, nint iid, nint names, int count, int lcid, nint ids) { return -2147467263; }
+    private static int Receive(nint self, int id, nint iid, int lcid, int flags, nint dp,
+                               nint result, nint ex, nint err) {
+        #if WINDOWS
+        ComSubscription s = Find(self);
+        if (s == null || s.callback == null) { return 0; }
+        if (result != 0) { NativeMemory.Fill(result, 0, 24); }
+        int count = dp == 0 ? 0 : Marshal.ReadInt32(dp, 16);
+        if (count < 0 || count > 65535) { return Com.Fail(); }
+        ComValue[] args = new ComValue[count];
+        s.refs++;
+        try {
+            for (int i = 0; i < count; i++) {
+                args[i] = OleAutomation.Read(Marshal.ReadIntPtr(dp) + (count - i - 1) * 24, 0);
+            }
+            s.callback(id, args);
+            return 0;
+        } catch (Exception e) {
+            s.LastError = e.Message;
+            return Com.Fail();
+        } finally {
+            for (int i = 0; i < count; i++) { if (args[i] != null) { args[i].Dispose(); } }
+            s.Drop();
+        }
+        #else
+        return Com.Fail();
+        #endif
+    }
+    public void Dispose() {
+        #if WINDOWS
+        if (thread == 0) { return; }
+        if (thread != OleAutomation.ThreadId()) { throw new InvalidOperationException("Wrong COM subscription thread"); }
+        thread = 0;
+        callback = null;
+        int hr = active ? Com.Call1(point, 6, cookie) : 0;
+        Com.Release(point); point = 0;
+        Drop();
+        Com.CoUninit();
+        ComException.Check(hr, "Unadvise");
+        #endif
+    }
+}

@@ -1,0 +1,767 @@
+using System;
+using Zan.Office.Core;
+
+namespace Zan.Office.Core.Commands;
+
+// 结构化行/列插入与删除时的公式引用及区域调整引擎。
+// 与填充位移不同：Excel 在插删行列时，无论相对引用还是 $ 绝对引用（如 $A$5），
+// 只要落在受影响区间都要一起平移；落在删除带内的单格或完全被删除的区域变为 #REF!；
+// 跨表引用仅当表前缀匹配目标表名时才平移，无表前缀的引用仅当所在表就是目标表时才平移。
+public static class StructuralRefShift {
+
+    private class RefWord {
+        public bool cell;
+        public bool colOnly;
+        public bool rowOnly;
+        public int row;
+        public int col;
+        public bool rowAbs;
+        public bool colAbs;
+    }
+
+    public static string ShiftFormula(string formulaText, string targetSheetName, bool isOnTargetSheet,
+        bool isRow, bool isInsert, int at, int count) {
+        return StructuralRefShift.ShiftFormula(formulaText, null, targetSheetName, isOnTargetSheet, isRow, isInsert, at, count);
+    }
+
+    public static string ShiftFormula(string formulaText, Workbook doc, string targetSheetName, bool isOnTargetSheet,
+        bool isRow, bool isInsert, int at, int count) {
+        if (formulaText == null) { return null; }
+        if (count < 1 || at < 0) { return formulaText; }
+        int len = formulaText.Length;
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        if (len > 0 && formulaText[0] == 61) {
+            sb.Append("=");
+            i = 1;
+        }
+        while (i < len) {
+            int c = formulaText[i];
+            if (c == 34) {
+                i = StructuralRefShift.CopyStringLiteral(formulaText, i, sb);
+                continue;
+            }
+            if (c == 39) {
+                i = StructuralRefShift.CopyQuotedSheet(formulaText, i, sb, doc, targetSheetName, isRow, isInsert, at, count);
+                continue;
+            }
+            if (c == 35) {
+                i = StructuralRefShift.CopyErrorLiteral(formulaText, i, sb);
+                continue;
+            }
+            if (c == 91) {
+                i = StructuralRefShift.CopyBracketBlock(formulaText, i, sb);
+                // 外部工作簿前缀 [Book.xlsx]Sheet1!Ref 或 [Book.xlsx]Sheet1:Sheet3!Ref —— 禁止平移其引用尾
+                if (i < len && StructuralRefShift.IsWordStart(formulaText[i])) {
+                    int ewe = StructuralRefShift.ScanWord(formulaText, i);
+                    if (ewe < len && formulaText[ewe] == 33) {
+                        sb.Append(formulaText.Substring(i, ewe - i));
+                        sb.Append("!");
+                        i = StructuralRefShift.ShiftRefTail(formulaText, ewe + 1, sb, false, isRow, isInsert, at, count);
+                    } else if (ewe < len && formulaText[ewe] == 58 && ewe + 1 < len && StructuralRefShift.IsWordStart(formulaText[ewe + 1])) {
+                        int ewe2 = StructuralRefShift.ScanWord(formulaText, ewe + 1);
+                        if (ewe2 < len && formulaText[ewe2] == 33) {
+                            sb.Append(formulaText.Substring(i, ewe2 - i));
+                            sb.Append("!");
+                            i = StructuralRefShift.ShiftRefTail(formulaText, ewe2 + 1, sb, false, isRow, isInsert, at, count);
+                        }
+                    }
+                }
+                continue;
+            }
+            if (StructuralRefShift.IsWordStart(c)) {
+                int we = StructuralRefShift.ScanWord(formulaText, i);
+                int nb = we < len ? formulaText[we] : 0 - 1;
+                if (nb == 40 || nb == 91) {
+                    sb.Append(formulaText.Substring(i, we - i));
+                    i = we;
+                    continue;
+                }
+                if (nb == 33) {
+                    string sname = formulaText.Substring(i, we - i);
+                    sb.Append(sname);
+                    sb.Append("!");
+                    bool match = StructuralRefShift.SheetNamesEqual(sname, targetSheetName);
+                    i = StructuralRefShift.ShiftRefTail(formulaText, we + 1, sb, match, isRow, isInsert, at, count);
+                    continue;
+                }
+                if (nb == 58 && we + 1 < len && StructuralRefShift.IsWordStart(formulaText[we + 1])) {
+                    // 3D 跨表前缀 SheetA:SheetB!Ref —— 不得将表名当作单元格或列区间平移，并按工作簿标签跨度判断是否命中目标表
+                    int we2 = StructuralRefShift.ScanWord(formulaText, we + 1);
+                    if (we2 < len && formulaText[we2] == 33) {
+                        string s1 = formulaText.Substring(i, we - i);
+                        string s2 = formulaText.Substring(we + 1, we2 - we - 1);
+                        sb.Append(s1);
+                        sb.Append(":");
+                        sb.Append(s2);
+                        sb.Append("!");
+                        bool match = StructuralRefShift.Sheet3DMatchesTarget(doc, s1, s2, targetSheetName);
+                        i = StructuralRefShift.ShiftRefTail(formulaText, we2 + 1, sb, match, isRow, isInsert, at, count);
+                        continue;
+                    }
+                }
+                i = StructuralRefShift.ShiftWordUnit(formulaText, i, we, sb, isOnTargetSheet, isRow, isInsert, at, count);
+                continue;
+            }
+            if (c >= 48 && c <= 57) {
+                i = StructuralRefShift.ShiftRowUnitOrNumber(formulaText, i, sb, isOnTargetSheet, isRow, isInsert, at, count);
+                continue;
+            }
+            sb.Append(formulaText.Substring(i, 1));
+            i = i + 1;
+        }
+        return sb.ToString();
+    }
+
+    // 区域插入调整（供条件格式/数据验证/图表共用）。
+    public static RangeRef AdjustRangeInsert(RangeRef r, bool isRow, int at, int count, out bool changed) {
+        changed = false;
+        RangeRef n = r.Normalized();
+        if (count < 1) { return n; }
+        if (isRow) {
+            int nlo = n.minRow;
+            int nhi = n.maxRow;
+            if (n.minRow >= at) {
+                nlo = n.minRow + count;
+                nhi = n.maxRow + count;
+            } else if (n.maxRow >= at) {
+                nhi = n.maxRow + count;
+            }
+            if (nhi >= Sheet.MaxRows) { nhi = Sheet.MaxRows - 1; }
+            if (nlo >= Sheet.MaxRows) { nlo = Sheet.MaxRows - 1; }
+            if (nlo != n.minRow || nhi != n.maxRow) { changed = true; }
+            return new RangeRef(nlo, n.minCol, nhi, n.maxCol);
+        }
+        int clo = n.minCol;
+        int chi = n.maxCol;
+        if (n.minCol >= at) {
+            clo = n.minCol + count;
+            chi = n.maxCol + count;
+        } else if (n.maxCol >= at) {
+            chi = n.maxCol + count;
+        }
+        if (chi >= Sheet.MaxCols) { chi = Sheet.MaxCols - 1; }
+        if (clo >= Sheet.MaxCols) { clo = Sheet.MaxCols - 1; }
+        if (clo != n.minCol || chi != n.maxCol) { changed = true; }
+        return new RangeRef(n.minRow, clo, n.maxRow, chi);
+    }
+
+    // 区域删除调整（survived=false 表示区域完全落在删除带内）。
+    public static RangeRef AdjustRangeDelete(RangeRef r, bool isRow, int at, int count,
+        out bool survived, out bool changed) {
+        survived = true;
+        changed = false;
+        RangeRef n = r.Normalized();
+        if (count < 1) { return n; }
+        int last = at + count - 1;
+        if (isRow) {
+            int nlo = n.minRow;
+            int nhi = n.maxRow;
+            if (n.maxRow < at) {
+                return n;
+            } else if (n.minRow > last) {
+                nlo = n.minRow - count;
+                nhi = n.maxRow - count;
+            } else if (n.minRow >= at && n.maxRow <= last) {
+                survived = false;
+                changed = true;
+                return n;
+            } else if (n.minRow < at && n.maxRow <= last) {
+                nhi = at - 1;
+            } else if (n.minRow >= at) {
+                nlo = at;
+                nhi = n.maxRow - count;
+            } else {
+                nhi = n.maxRow - count;
+            }
+            if (nlo != n.minRow || nhi != n.maxRow) { changed = true; }
+            return new RangeRef(nlo, n.minCol, nhi, n.maxCol);
+        }
+        int clo = n.minCol;
+        int chi = n.maxCol;
+        if (n.maxCol < at) {
+            return n;
+        } else if (n.minCol > last) {
+            clo = n.minCol - count;
+            chi = n.maxCol - count;
+        } else if (n.minCol >= at && n.maxCol <= last) {
+            survived = false;
+            changed = true;
+            return n;
+        } else if (n.minCol < at && n.maxCol <= last) {
+            chi = at - 1;
+        } else if (n.minCol >= at) {
+            clo = at;
+            chi = n.maxCol - count;
+        } else {
+            chi = n.maxCol - count;
+        }
+        if (clo != n.minCol || chi != n.maxCol) { changed = true; }
+        return new RangeRef(n.minRow, clo, n.maxRow, chi);
+    }
+
+    private static bool SheetNamesEqual(string a, string b) {
+        if (a == null || b == null) { return false; }
+        if (a == b) { return true; }
+        return a.ToLower() == b.ToLower();
+    }
+
+    private static int FindSheetTabIndex(Workbook doc, string name) {
+        if (doc == null || name == null) { return 0 - 1; }
+        for (int i = 0; i < doc.SheetCount; i = i + 1) {
+            Sheet s = doc.SheetAt(i);
+            if (s != null && StructuralRefShift.SheetNamesEqual(s.name, name)) { return i; }
+        }
+        return 0 - 1;
+    }
+
+    private static bool Sheet3DMatchesTarget(Workbook doc, string s1, string s2, string targetSheetName) {
+        if (StructuralRefShift.SheetNamesEqual(s1, targetSheetName)
+            || StructuralRefShift.SheetNamesEqual(s2, targetSheetName)) {
+            return true;
+        }
+        if (doc == null) { return false; }
+        int i1 = StructuralRefShift.FindSheetTabIndex(doc, s1);
+        int i2 = StructuralRefShift.FindSheetTabIndex(doc, s2);
+        int it = StructuralRefShift.FindSheetTabIndex(doc, targetSheetName);
+        if (i1 < 0 || i2 < 0 || it < 0) { return false; }
+        int lo = i1 <= i2 ? i1 : i2;
+        int hi = i1 <= i2 ? i2 : i1;
+        return it >= lo && it <= hi;
+    }
+
+    private static RefWord ParseRefWord(string w) {
+        if (w == null || w.Length == 0 || w.Length > 12) { return null; }
+        RefWord r = new RefWord();
+        r.cell = false;
+        r.colOnly = false;
+        r.rowOnly = false;
+        r.row = 0 - 1;
+        r.col = 0 - 1;
+        r.rowAbs = false;
+        r.colAbs = false;
+        int i = 0;
+        if (w[0] == 36) { r.colAbs = true; i = 1; }
+        int letters = 0;
+        long colV = 0;
+        while (i < w.Length && letters < 3) {
+            int c = w[i];
+            int d = 0 - 1;
+            if (c >= 65 && c <= 90) { d = c - 65; }
+            if (c >= 97 && c <= 122) { d = c - 97; }
+            if (d < 0) { break; }
+            colV = colV * 26 + d + 1;
+            letters = letters + 1;
+            i = i + 1;
+        }
+        if (i < w.Length && StructuralRefShift.IsLetter(w[i])) { return null; }
+        bool hasCol = letters > 0;
+        if (hasCol && colV > Sheet.MaxCols) { return null; }
+        bool rowAbs = false;
+        if (i < w.Length && w[i] == 36) { rowAbs = true; i = i + 1; }
+        int digits = 0;
+        long rowV = 0;
+        while (i < w.Length) {
+            int c = w[i];
+            if (c < 48 || c > 57) { return null; }
+            rowV = rowV * 10 + (c - 48);
+            digits = digits + 1;
+            i = i + 1;
+            if (digits > 8) { return null; }
+        }
+        if (rowAbs && digits == 0) { return null; }
+        if (!hasCol && digits == 0) { return null; }
+        if (!hasCol) {
+            if (rowV < 1 || rowV > Sheet.MaxRows) { return null; }
+            r.rowOnly = true;
+            r.rowAbs = rowAbs || r.colAbs;
+            r.colAbs = false;
+            r.row = (int)rowV - 1;
+            return r;
+        }
+        if (digits == 0) {
+            r.colOnly = true;
+            r.col = (int)colV - 1;
+            return r;
+        }
+        if (rowV < 1 || rowV > Sheet.MaxRows) { return null; }
+        r.cell = true;
+        r.rowAbs = rowAbs;
+        r.row = (int)rowV - 1;
+        r.col = (int)colV - 1;
+        return r;
+    }
+
+    private static bool ShiftCoord(int pos, int maxLimit, bool isInsert, int at, int count, out int newPos) {
+        newPos = pos;
+        if (isInsert) {
+            if (pos >= at) {
+                newPos = pos + count;
+                if (newPos >= maxLimit) { return false; }
+            }
+            return true;
+        }
+        int last = at + count - 1;
+        if (pos >= at && pos <= last) { return false; }
+        if (pos > last) { newPos = pos - count; }
+        return true;
+    }
+
+    private static void ShiftPairCoords(int a, int b, int maxLimit, bool isInsert, int at, int count,
+        out int newA, out int newB, out bool alive) {
+        newA = a;
+        newB = b;
+        alive = true;
+        int lo = a <= b ? a : b;
+        int hi = a <= b ? b : a;
+        int nlo = lo;
+        int nhi = hi;
+        if (isInsert) {
+            if (lo >= at) {
+                if (count > maxLimit - 1 - lo) {
+                    alive = false;
+                    return;
+                }
+                nlo = lo + count;
+                nhi = (count > maxLimit - 1 - hi) ? (maxLimit - 1) : (hi + count);
+            } else if (hi >= at) {
+                if (hi == maxLimit - 1) {
+                    // 整行/整列引用（如 A:A / 1:1 / A1:A1048576）在轴内插入时保持贴底钳制，不误判 #REF!
+                    nhi = maxLimit - 1;
+                } else if (count > maxLimit - 1 - hi) {
+                    nhi = maxLimit - 1;
+                } else {
+                    nhi = hi + count;
+                }
+            }
+            if (nlo >= maxLimit || nhi >= maxLimit) {
+                alive = false;
+                return;
+            }
+        } else {
+            int last = at + count - 1;
+            if (hi < at) {
+                return;
+            } else if (lo > last) {
+                nlo = lo - count;
+                nhi = hi - count;
+            } else if (lo >= at && hi <= last) {
+                alive = false;
+                return;
+            } else if (lo < at && hi <= last) {
+                nhi = at - 1;
+            } else if (lo >= at) {
+                nlo = at;
+                nhi = hi - count;
+            } else {
+                nhi = hi - count;
+            }
+        }
+        if (a <= b) {
+            newA = nlo;
+            newB = nhi;
+        } else {
+            newA = nhi;
+            newB = nlo;
+        }
+    }
+
+    private static int ShiftWordUnit(string text, int i, int we, StringBuilder sb,
+        bool shouldShift, bool isRow, bool isInsert, int at, int count) {
+        int len = text.Length;
+        string w = text.Substring(i, we - i);
+        RefWord rw = StructuralRefShift.ParseRefWord(w);
+        if (rw == null) {
+            sb.Append(w);
+            return we;
+        }
+        if (!rw.colOnly && !rw.rowOnly) {
+            if (we < len && text[we] == 58) {
+                int s2 = we + 1;
+                if (s2 < len && StructuralRefShift.IsWordStart(text[s2])) {
+                    int we2 = StructuralRefShift.ScanWord(text, s2);
+                    int nb2 = we2 < len ? text[we2] : 0 - 1;
+                    if (nb2 != 40 && nb2 != 33 && nb2 != 91) {
+                        RefWord rw2 = StructuralRefShift.ParseRefWord(text.Substring(s2, we2 - s2));
+                        if (rw2 != null && rw2.cell) {
+                            if (!shouldShift) {
+                                sb.Append(text.Substring(i, we2 - i));
+                                return we2;
+                            }
+                            return StructuralRefShift.EmitCellRange(text, i, we2, sb, rw, rw2, isRow, isInsert, at, count);
+                        }
+                        if (rw2 != null && rw2.colOnly) {
+                            if (!shouldShift) {
+                                sb.Append(text.Substring(i, we2 - i));
+                                return we2;
+                            }
+                            return StructuralRefShift.EmitMixedRange(text, i, we2, sb, rw, rw2, isRow, isInsert, at, count);
+                        }
+                    }
+                }
+            }
+            if (!shouldShift) {
+                sb.Append(w);
+                return we;
+            }
+            int nr = rw.row;
+            int nc = rw.col;
+            bool ok = true;
+            if (isRow) {
+                ok = StructuralRefShift.ShiftCoord(rw.row, Sheet.MaxRows, isInsert, at, count, out nr);
+            } else {
+                ok = StructuralRefShift.ShiftCoord(rw.col, Sheet.MaxCols, isInsert, at, count, out nc);
+            }
+            if (!ok) {
+                sb.Append("#REF!");
+                return we;
+            }
+            if (nr == rw.row && nc == rw.col) {
+                sb.Append(w);
+                return we;
+            }
+            StructuralRefShift.EmitCell(sb, rw.colAbs, nc, rw.rowAbs, nr);
+            return we;
+        }
+        if (rw.colOnly) {
+            if (we < len && text[we] == 58 && we + 1 < len && StructuralRefShift.IsWordStart(text[we + 1])) {
+                int we2 = StructuralRefShift.ScanWord(text, we + 1);
+                int nb2 = we2 < len ? text[we2] : 0 - 1;
+                if (nb2 != 40 && nb2 != 33 && nb2 != 91) {
+                    RefWord rw2 = StructuralRefShift.ParseRefWord(text.Substring(we + 1, we2 - we - 1));
+                    if (rw2 != null && rw2.colOnly) {
+                        if (!shouldShift || isRow) {
+                            sb.Append(text.Substring(i, we2 - i));
+                            return we2;
+                        }
+                        return StructuralRefShift.EmitColPair(text, i, we2, sb, rw, rw2, isInsert, at, count);
+                    }
+                }
+            }
+            sb.Append(w);
+            return we;
+        }
+        if (we < len && text[we] == 58 && we + 1 < len && (StructuralRefShift.IsWordStart(text[we + 1]) || (text[we + 1] >= 48 && text[we + 1] <= 57))) {
+            int we2 = StructuralRefShift.ScanWord(text, we + 1);
+            RefWord rw2 = StructuralRefShift.ParseRefWord(text.Substring(we + 1, we2 - we - 1));
+            if (rw2 != null && rw2.rowOnly) {
+                if (!shouldShift || !isRow) {
+                    sb.Append(text.Substring(i, we2 - i));
+                    return we2;
+                }
+                return StructuralRefShift.EmitRowPair(text, i, we2, sb, rw, rw2, isInsert, at, count);
+            }
+        }
+        sb.Append(w);
+        return we;
+    }
+
+    private static int CopyBracketBlock(string s, int i, StringBuilder sb) {
+        int len = s.Length;
+        int depth = 0;
+        int start = i;
+        while (i < len) {
+            int c = s[i];
+            if (c == 39 && i + 1 < len) {
+                i = i + 2;
+                continue;
+            }
+            if (c == 91) {
+                depth = depth + 1;
+            } else if (c == 93) {
+                depth = depth - 1;
+                i = i + 1;
+                if (depth <= 0) { break; }
+                continue;
+            }
+            i = i + 1;
+        }
+        sb.Append(s.Substring(start, i - start));
+        return i;
+    }
+
+    private static int ShiftRefTail(string s, int i, StringBuilder sb, bool shouldShift,
+        bool isRow, bool isInsert, int at, int count) {
+        if (i < s.Length && StructuralRefShift.IsWordStart(s[i])) {
+            int we = StructuralRefShift.ScanWord(s, i);
+            return StructuralRefShift.ShiftWordUnit(s, i, we, sb, shouldShift, isRow, isInsert, at, count);
+        }
+        if (i < s.Length && s[i] >= 48 && s[i] <= 57) {
+            return StructuralRefShift.ShiftRowUnitOrNumber(s, i, sb, shouldShift, isRow, isInsert, at, count);
+        }
+        return i;
+    }
+
+    private static int ShiftRowUnitOrNumber(string text, int i, StringBuilder sb,
+        bool shouldShift, bool isRow, bool isInsert, int at, int count) {
+        int len = text.Length;
+        int ne = StructuralRefShift.ScanNumber(text, i);
+        bool pure = true;
+        for (int k = i; k < ne; k = k + 1) {
+            int c = text[k];
+            if (c < 48 || c > 57) { pure = false; break; }
+        }
+        int c2 = ne + 1 < len ? text[ne + 1] : 0 - 1;
+        bool secondOk = StructuralRefShift.IsWordStart(c2) || (c2 >= 48 && c2 <= 57);
+        if (pure && ne < len && text[ne] == 58 && secondOk) {
+            int we2 = StructuralRefShift.ScanWord(text, ne + 1);
+            RefWord rw2 = StructuralRefShift.ParseRefWord(text.Substring(ne + 1, we2 - ne - 1));
+            if (rw2 != null && rw2.rowOnly) {
+                if (!shouldShift || !isRow) {
+                    sb.Append(text.Substring(i, we2 - i));
+                    return we2;
+                }
+                RefWord rw1 = StructuralRefShift.ParseRefWord(text.Substring(i, ne - i));
+                if (rw1 == null || !rw1.rowOnly) {
+                    sb.Append(text.Substring(i, we2 - i));
+                    return we2;
+                }
+                return StructuralRefShift.EmitRowPair(text, i, we2, sb, rw1, rw2, isInsert, at, count);
+            }
+        }
+        sb.Append(text.Substring(i, ne - i));
+        return ne;
+    }
+
+    private static void EmitCell(StringBuilder sb, bool colAbs, int nc, bool rowAbs, int nr) {
+        if (colAbs) { sb.Append("$"); }
+        sb.Append(A1.ColumnName(nc));
+        if (rowAbs) { sb.Append("$"); }
+        sb.Append((nr + 1).ToString());
+    }
+
+    private static void EmitColWord(StringBuilder sb, bool colAbs, int nc) {
+        if (colAbs) { sb.Append("$"); }
+        sb.Append(A1.ColumnName(nc));
+    }
+
+    private static int EmitCellRange(string text, int i, int we2, StringBuilder sb, RefWord ra, RefWord rb,
+        bool isRow, bool isInsert, int at, int count) {
+        int nrA = ra.row;
+        int nrB = rb.row;
+        int ncA = ra.col;
+        int ncB = rb.col;
+        bool alive = true;
+        if (isRow) {
+            StructuralRefShift.ShiftPairCoords(ra.row, rb.row, Sheet.MaxRows, isInsert, at, count, out nrA, out nrB, out alive);
+        } else {
+            StructuralRefShift.ShiftPairCoords(ra.col, rb.col, Sheet.MaxCols, isInsert, at, count, out ncA, out ncB, out alive);
+        }
+        if (!alive) {
+            sb.Append("#REF!");
+            return we2;
+        }
+        if (nrA == ra.row && nrB == rb.row && ncA == ra.col && ncB == rb.col) {
+            sb.Append(text.Substring(i, we2 - i));
+            return we2;
+        }
+        StructuralRefShift.EmitCell(sb, ra.colAbs, ncA, ra.rowAbs, nrA);
+        sb.Append(":");
+        StructuralRefShift.EmitCell(sb, rb.colAbs, ncB, rb.rowAbs, nrB);
+        return we2;
+    }
+
+    private static int EmitMixedRange(string text, int i, int we2, StringBuilder sb, RefWord ra, RefWord rb,
+        bool isRow, bool isInsert, int at, int count) {
+        if (isRow) {
+            int nrA = ra.row;
+            if (!StructuralRefShift.ShiftCoord(ra.row, Sheet.MaxRows, isInsert, at, count, out nrA)) {
+                sb.Append("#REF!:");
+                StructuralRefShift.EmitColWord(sb, rb.colAbs, rb.col);
+                return we2;
+            }
+            if (nrA == ra.row) {
+                sb.Append(text.Substring(i, we2 - i));
+                return we2;
+            }
+            StructuralRefShift.EmitCell(sb, ra.colAbs, ra.col, ra.rowAbs, nrA);
+            sb.Append(":");
+            StructuralRefShift.EmitColWord(sb, rb.colAbs, rb.col);
+            return we2;
+        }
+        int ncA = ra.col;
+        int ncB = rb.col;
+        bool alive = true;
+        StructuralRefShift.ShiftPairCoords(ra.col, rb.col, Sheet.MaxCols, isInsert, at, count, out ncA, out ncB, out alive);
+        if (!alive) {
+            sb.Append("#REF!");
+            return we2;
+        }
+        if (ncA == ra.col && ncB == rb.col) {
+            sb.Append(text.Substring(i, we2 - i));
+            return we2;
+        }
+        StructuralRefShift.EmitCell(sb, ra.colAbs, ncA, ra.rowAbs, ra.row);
+        sb.Append(":");
+        StructuralRefShift.EmitColWord(sb, rb.colAbs, ncB);
+        return we2;
+    }
+
+    private static int EmitColPair(string text, int i, int we2, StringBuilder sb, RefWord ra, RefWord rb,
+        bool isInsert, int at, int count) {
+        int na = ra.col;
+        int nb = rb.col;
+        bool alive = true;
+        StructuralRefShift.ShiftPairCoords(ra.col, rb.col, Sheet.MaxCols, isInsert, at, count, out na, out nb, out alive);
+        if (!alive) {
+            sb.Append("#REF!");
+            return we2;
+        }
+        if (na == ra.col && nb == rb.col) {
+            sb.Append(text.Substring(i, we2 - i));
+            return we2;
+        }
+        StructuralRefShift.EmitColWord(sb, ra.colAbs, na);
+        sb.Append(":");
+        StructuralRefShift.EmitColWord(sb, rb.colAbs, nb);
+        return we2;
+    }
+
+    private static int EmitRowPair(string text, int i, int we2, StringBuilder sb, RefWord ra, RefWord rb,
+        bool isInsert, int at, int count) {
+        int na = ra.row;
+        int nb = rb.row;
+        bool alive = true;
+        StructuralRefShift.ShiftPairCoords(ra.row, rb.row, Sheet.MaxRows, isInsert, at, count, out na, out nb, out alive);
+        if (!alive) {
+            sb.Append("#REF!");
+            return we2;
+        }
+        if (na == ra.row && nb == rb.row) {
+            sb.Append(text.Substring(i, we2 - i));
+            return we2;
+        }
+        if (ra.rowAbs) { sb.Append("$"); }
+        sb.Append((na + 1).ToString());
+        sb.Append(":");
+        if (rb.rowAbs) { sb.Append("$"); }
+        sb.Append((nb + 1).ToString());
+        return we2;
+    }
+
+    private static int CopyStringLiteral(string s, int i, StringBuilder sb) {
+        int n = s.Length;
+        int j = i + 1;
+        while (j < n) {
+            int c = s[j];
+            if (c == 34) {
+                if (j + 1 < n && s[j + 1] == 34) { j = j + 2; continue; }
+                j = j + 1;
+                break;
+            }
+            j = j + 1;
+        }
+        sb.Append(s.Substring(i, j - i));
+        return j;
+    }
+
+    private static int CopyQuotedSheet(string s, int i, StringBuilder sb, Workbook doc, string targetSheetName,
+        bool isRow, bool isInsert, int at, int count) {
+        int n = s.Length;
+        int j = i + 1;
+        int segStart = j;
+        StringBuilder nameSb = new StringBuilder();
+        while (j < n) {
+            int c = s[j];
+            if (c == 39) {
+                if (j > segStart) {
+                    nameSb.Append(s.Substring(segStart, j - segStart));
+                }
+                if (j + 1 < n && s[j + 1] == 39) {
+                    nameSb.Append("'");
+                    j = j + 2;
+                    segStart = j;
+                    continue;
+                }
+                j = j + 1;
+                break;
+            }
+            j = j + 1;
+        }
+        sb.Append(s.Substring(i, j - i));
+        if (j < n && s[j] == 33) {
+            sb.Append("!");
+            string qName = nameSb.ToString();
+            bool isExternal = qName.IndexOf("[") >= 0 || qName.IndexOf("]") >= 0;
+            bool match = false;
+            if (!isExternal) {
+                match = StructuralRefShift.SheetNamesEqual(qName, targetSheetName);
+                if (!match) {
+                    int colon = qName.IndexOf(":");
+                    if (colon > 0 && colon + 1 < qName.Length) {
+                        string s1 = qName.Substring(0, colon);
+                        string s2 = qName.Substring(colon + 1, qName.Length - colon - 1);
+                        match = StructuralRefShift.Sheet3DMatchesTarget(doc, s1, s2, targetSheetName);
+                    }
+                }
+            }
+            return StructuralRefShift.ShiftRefTail(s, j + 1, sb, match, isRow, isInsert, at, count);
+        }
+        return j;
+    }
+
+    private static string[] ErrorLiterals = StructuralRefShift.MakeErrorLiterals();
+
+    private static string[] MakeErrorLiterals() {
+        string[] a = new string[10];
+        a[0] = "#NULL!"; a[1] = "#DIV/0!"; a[2] = "#VALUE!"; a[3] = "#REF!";
+        a[4] = "#NAME?"; a[5] = "#NUM!"; a[6] = "#N/A"; a[7] = "#SPILL!";
+        a[8] = "#CALC!"; a[9] = "#GETTING_DATA";
+        return a;
+    }
+
+    private static int CopyErrorLiteral(string s, int i, StringBuilder sb) {
+        for (int k = 0; k < StructuralRefShift.ErrorLiterals.Length; k = k + 1) {
+            string lit = StructuralRefShift.ErrorLiterals[k];
+            if (i + lit.Length <= s.Length && s.Substring(i, lit.Length) == lit) {
+                sb.Append(lit);
+                return i + lit.Length;
+            }
+        }
+        sb.Append("#");
+        return i + 1;
+    }
+
+    private static bool IsLetter(int c) {
+        return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+    }
+
+    private static bool IsWordStart(int c) {
+        if (c >= 65 && c <= 90) { return true; }
+        if (c >= 97 && c <= 122) { return true; }
+        if (c == 95 || c == 36) { return true; }
+        if (c >= 128) { return true; }
+        return false;
+    }
+
+    private static bool IsWordChar(int c) {
+        if (StructuralRefShift.IsWordStart(c)) { return true; }
+        if (c >= 48 && c <= 57) { return true; }
+        if (c == 46) { return true; }
+        return false;
+    }
+
+    private static int ScanWord(string s, int i) {
+        int n = s.Length;
+        while (i < n && StructuralRefShift.IsWordChar(s[i])) { i = i + 1; }
+        return i;
+    }
+
+    private static int ScanNumber(string s, int i) {
+        int n = s.Length;
+        while (i < n && s[i] >= 48 && s[i] <= 57) { i = i + 1; }
+        if (i < n && s[i] == 46) {
+            i = i + 1;
+            while (i < n && s[i] >= 48 && s[i] <= 57) { i = i + 1; }
+        }
+        if (i < n && (s[i] == 101 || s[i] == 69)) {
+            int save = i;
+            i = i + 1;
+            if (i < n && (s[i] == 43 || s[i] == 45)) { i = i + 1; }
+            int es = i;
+            while (i < n && s[i] >= 48 && s[i] <= 57) { i = i + 1; }
+            if (i == es) { i = save; }
+        }
+        return i;
+    }
+}

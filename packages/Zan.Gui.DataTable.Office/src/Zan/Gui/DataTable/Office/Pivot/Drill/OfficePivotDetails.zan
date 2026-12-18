@@ -1,0 +1,191 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.DataTable;
+using Zan.Gui.DataTable.Office.Pivot;
+using Zan.Office.Core;
+using Zan.Office.Format;
+
+namespace Zan.Gui.DataTable.Office.Pivot.Drill;
+
+internal class PivotDetailSource : DataSource {
+    private OfficePivotTable table;
+    private OfficePivotSource snapshot;
+    private PivotInput sheet;
+    private int firstColumn;
+    private int width;
+    private List<int> rows;
+
+    internal PivotDetailSource(OfficePivotTable table, OfficePivotSource snapshot, PivotTableDef pt, List<int> rows) {
+        this.table = table;
+        this.snapshot = snapshot;
+        this.sheet = table.detail.PivotSheet();
+        this.firstColumn = pt.sourceRange.Normalized().minCol;
+        this.width = pt.fieldNames.Count;
+        this.rows = rows;
+    }
+
+    public override bool UsesPositionKeys() { return true; }
+    public override bool DataComplete() {
+        return this.table.source == this.snapshot && this.snapshot.DataComplete();
+    }
+    public override bool CanExport() { return this.DataComplete() && this.snapshot.CanExport(); }
+    public override int RowCount() { return this.DataComplete() ? this.rows.Count : 0; }
+    public override bool CellReady(int row, int col) {
+        return row >= 0 && col >= 0 && col < this.width && row < this.RowCount();
+    }
+    public override bool TrySetCell(int row, int col, string value) { return false; }
+    public override string CellText(int row, int col) {
+        if (!this.CellReady(row, col)) { return ""; }
+        int r = this.rows[row];
+        int c = this.firstColumn + col;
+        CellValue value = this.sheet.GetCellValue(r, c);
+        if (value.IsBlank()) { return ""; }
+        if (value.kind == CellValueKind.Text) { return value.text; }
+        return FormatCode.FormatCell(value, this.table.detail.PivotNumberFormat(r, c));
+    }
+    public override double CellReal(int row, int col) {
+        if (!this.CellReady(row, col)) { return 0.0; }
+        CellValue v = this.sheet.GetCellValue(this.rows[row], this.firstColumn + col);
+        return v.kind == CellValueKind.Number ? v.number : 0.0;
+    }
+    public override int CellNum(int row, int col) { return (int)this.CellReal(row, col); }
+    public override bool CellBool(int row, int col) {
+        if (!this.CellReady(row, col)) { return false; }
+        CellValue v = this.sheet.GetCellValue(this.rows[row], this.firstColumn + col);
+        return v.kind == CellValueKind.Bool && v.flag;
+    }
+}
+
+internal class PivotDrillAction {
+    internal weak OfficePivotDetails owner;
+    internal void Run() {
+        OfficePivotDetails view = this.owner;
+        if (view != null) {
+            int row = view.table.state.HitRow();
+            int col = view.table.state.HitCol();
+            if (view.table.LargeSource()) { view.OpenCellAsync(row, col); }
+            else { view.OpenCell(row, col); }
+        }
+    }
+}
+
+// 可直接加入标准布局。只保存当前下钻的行号，按可见单元格读取原始工作表。
+public class OfficePivotDetails : DataTableControl {
+    internal OfficePivotTable table;
+    private Action handler;
+    private PivotScanJob pending;
+    private OfficePivotSource snapshot;
+    private PivotTableDef definition;
+    private string failure = "";
+    public bool WaitForDetailsBatch(int timeoutMs) {
+        return this.pending == null || this.pending.scan.WaitForBatch(timeoutMs);
+    }
+    public bool DetailsBusy { get { return this.pending != null; } }
+    public string DetailsError { get { return this.failure; } }
+
+    public OfficePivotDetails(OfficePivotTable table) : base() {
+        this.table = table;
+        PivotDrillAction action = new PivotDrillAction();
+        action.owner = this;
+        this.handler = action.Run;
+        table.CellDoubleClick.Add(this.handler);
+        this.CloseDetails();
+    }
+
+    public void Disconnect() {
+        this.table.CellDoubleClick.Remove(this.handler);
+        this.CloseDetails();
+    }
+
+    private void ResetScan() {
+        if (this.pending != null) { this.pending.scan.Cancel(); }
+        this.pending = null;
+        this.snapshot = null;
+        this.definition = null;
+        this.failure = "";
+    }
+
+    public void CloseDetails() {
+        this.ResetScan();
+        this.Bind(new List<DataColumn>(), new UnavailablePivotSource());
+        this.RequestRedraw();
+    }
+
+    public bool OpenCell(int row, int col) { return this.BeginDetails(row, col, false); }
+    public bool OpenCellAsync(int row, int col) { return this.BeginDetails(row, col, true); }
+
+    private bool BeginDetails(int row, int col, bool background) {
+        OfficePivotSource data = this.table.source as OfficePivotSource;
+        if (data == null || this.table.PivotBusy || !data.CellReady(row, col) || col < data.grid.rowLabelColCount) {
+            this.CloseDetails();
+            return false;
+        }
+        int r = row + data.grid.headerRowCount;
+        PivotCellOut cell = data.At(r, col);
+        PivotTableDef pt = this.table.GetPivotDefinition();
+        if (cell == null || !cell.isNumber || pt == null) { this.CloseDetails(); return false; }
+        if (background) { this.CloseDetails(); } else { this.ResetScan(); }
+        this.snapshot = data;
+        this.definition = pt;
+        PivotRecordScan scan = this.MatchCell(data, pt, r, col);
+        this.pending = new PivotScanJob(scan, background);
+        return this.PollDetails() || this.DetailsBusy;
+    }
+
+    private PivotRecordScan MatchCell(OfficePivotSource snapshot, PivotTableDef pt, int row, int col) {
+        int labels = snapshot.grid.rowLabelColCount;
+        int first = col - (col - labels) % pt.valueFields.Count;
+        // 从各级原始标签取值，不能拆分显示用的 band，也不能以文字“总计”判定汇总。
+        List<int> fields = new List<int>();
+        List<string> labelsToMatch = new List<string>();
+        if (!snapshot.At(row, 0).isTotal) {
+            for (int i = 0; i < pt.rowFields.Count; i = i + 1) {
+                fields.Add(pt.rowFields[i]);
+                labelsToMatch.Add(snapshot.At(row, i).textVal);
+            }
+        }
+        if (!snapshot.At(0, first).isTotal) {
+            for (int i = 0; i < pt.colFields.Count; i = i + 1) {
+                fields.Add(pt.colFields[i]);
+                labelsToMatch.Add(snapshot.At(i, first).textVal);
+            }
+        }
+        return PivotRecordScan.Details(this.table.detail.PivotSheet(), pt, fields, labelsToMatch);
+    }
+
+    public bool PollDetails() {
+        if (this.pending == null) {
+            if (this.source.DataComplete()) { return true; }
+            if (this.columns.Count > 0) { this.CloseDetails(); }
+            return false;
+        }
+        if (this.table.source != this.snapshot || !this.snapshot.DataComplete()) {
+            this.CloseDetails();
+            this.failure = "透视结果已失效，请重新下钻";
+            return false;
+        }
+        if (!this.pending.Advance(this.App)) { return false; }
+        PivotRecordScan scan = this.pending.scan;
+        if (scan.Error != "") { this.CloseDetails(); this.failure = scan.Error; return false; }
+        PivotTableDef pt = this.definition;
+        PivotDetailSource source = new PivotDetailSource(this.table, this.snapshot, pt, scan.Rows);
+        this.pending = null;
+        this.snapshot = null;
+        this.definition = null;
+        List<DataColumn> cols = new List<DataColumn>();
+        foreach (string title in pt.fieldNames) {
+            DataColumn field = DataColumn.Text(title, 128);
+            field.editable = false;
+            cols.Add(field);
+        }
+        this.Bind(cols, source);
+        this.RequestRedraw();
+        return true;
+    }
+
+    protected override void BeforePrepareVisualTree() { this.PollDetails(); }
+    public override void OnPaint(App app) {
+        if (this.source != null && this.source.DataComplete()) { base.OnPaint(app); }
+    }
+}

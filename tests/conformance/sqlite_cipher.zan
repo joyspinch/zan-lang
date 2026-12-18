@@ -1,0 +1,83 @@
+using System;
+using System.IO;
+using Zan.Data;
+using Zan.Data.Sqlite;
+
+class Program {
+    static void Check(bool ok, string message) {
+        if (!ok) { throw new InvalidOperationException(message); }
+    }
+
+    static void Run(string dir) {
+        string source = dir + "/plain.db";
+        string target = dir + "/encrypted.db";
+        string backup = dir + "/backup.db";
+        string password = "口令 ' ; SQLCipher";
+        string marker = "private-sqlite-marker";
+        SqliteConnection plain = SqliteConnection.Open(source);
+        plain.Execute("CREATE TABLE entries (v TEXT)");
+        plain.Execute("INSERT INTO entries VALUES (?)", new DbParams().Add(marker));
+        plain.Execute("PRAGMA user_version=71");
+        Check(!SqliteConnection.Open(source, password).IsConnected(), "plaintext accepted");
+        Check(!SqliteConnection.Open(target, "").IsConnected(), "empty password");
+        if (plain.ExecuteScalar("PRAGMA cipher_version").Length == 0) {
+            Check(Environment.GetEnvironmentVariable("ZAN_TEST_REQUIRE_SQLCIPHER") != "1", "SQLCipher provider required");
+            SqliteConnection missing = SqliteConnection.Open(target, password);
+            Check(!missing.IsConnected() && missing.GetError().IndexOf("SQLCipher") >= 0, "no provider");
+            bool refused = false;
+            try { plain.Backup(backup, password); }
+            catch (DbException) { refused = true; }
+            Check(refused && !File.Exists(backup), "plaintext export fallback");
+            plain.Close();
+            return;
+        }
+        plain.Backup(target, password);
+        Check(plain.ExecuteScalar("SELECT v FROM entries") == marker, "source modified");
+        plain.Close();
+        byte[] data = File.ReadAllBytes(target);
+        string raw = data.ToStr(0, data.Length);
+        Check(!raw.StartsWith("SQLite format") && raw.IndexOf(marker) < 0, "cleartext on disk");
+        Check(!SqliteConnection.Open(target).IsConnected(), "password required");
+        Check(!SqliteConnection.Open(target, "bad").IsConnected(), "incorrect key");
+        SqliteConnection db = SqliteConnection.Open(target, password);
+        Check(db.IsConnected() && db.ExecuteScalar("PRAGMA user_version") == "71", "export metadata");
+        db.Execute("PRAGMA journal_mode=WAL");
+        Check(!db.ChangePassword("bad", "secret"), "wrong old password");
+        Check(db.ChangePassword(password, "secret"), "rekey");
+        db.Backup(backup, "backup");
+        db.Close();
+        Check(!SqliteConnection.Open(target, password).IsConnected(), "old key accepted");
+        SqliteConnection copy = SqliteConnection.Open(backup, "backup");
+        Check(copy.ExecuteScalar("SELECT v FROM entries") == marker, "backup contents");
+        copy.Close();
+        SqlitePool pool = new SqlitePool(backup, 1, "backup");
+        SqliteConnection first = await pool.AcquireAsync();
+        Check(first != null && first.ExecuteScalar("SELECT v FROM entries") == marker, "encrypted typed pool");
+        pool.Release(first); pool.Close();
+        DbPool generic = SqliteConnector.Pool(backup, 1, "backup");
+        IDbConnection second = await generic.AcquireAsync();
+        Check(second != null && second.ExecuteScalar("SELECT v FROM entries") == marker, "encrypted generic pool");
+        generic.Release(second); generic.Close();
+        data = File.ReadAllBytes(target);
+        data[99] = (byte)(data[99] ^ 1);
+        File.WriteAllBytes(target, data);
+        Check(!SqliteConnection.Open(target, "secret").IsConnected(), "corrupt page");
+        SqliteConnection fresh = SqliteConnection.Open(dir + "/new.db", password);
+        Check(fresh.IsConnected(), "new encrypted database");
+        fresh.Close();
+        Check(!SqliteConnection.Open(dir + "/new.db", "bad").IsConnected(), "empty encrypted database");
+    }
+
+    static void Main() {
+        Directory.CreateDirectory("_scratch");
+        string dir = "_scratch/sqlcipher-" + Guid.New();
+        Directory.CreateDirectory(dir);
+        try { Run(dir); }
+        finally {
+            List<string> files = Directory.GetFiles(dir);
+            for (int i = 0; i < files.Count; i = i + 1) { File.Delete(files[i]); }
+            Directory.Delete(dir);
+        }
+        Console.WriteLine("SQLCipher provider contract ok");
+    }
+}

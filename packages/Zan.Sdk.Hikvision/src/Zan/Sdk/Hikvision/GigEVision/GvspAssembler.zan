@@ -1,0 +1,133 @@
+using System;
+
+namespace Zan.Sdk.Hikvision.GigEVision;
+
+// GVSP（GigE Vision Stream Protocol）UDP 分包重组器（Leader + Payload* + Trailer -> GvspFrame）。
+public class GvspAssembler {
+    public const int FormatLeader = 1;
+    public const int FormatTrailer = 2;
+    public const int FormatPayload = 3;
+
+    GvspFrame current;
+    byte[] buffer;
+    int written;
+
+    public GvspAssembler() {
+        this.current = null;
+        this.buffer = new byte[65536];
+        this.written = 0;
+    }
+
+    public void Reset() {
+        this.current = null;
+        this.written = 0;
+    }
+
+    // 喂入单个 GVSP UDP 报文；收到对应帧的 Trailer 时返回重组完整的 GvspFrame，否则返回 null。
+    public GvspFrame PushPacket(byte[] pkt, int length) {
+        if (pkt == null || length < 8) { return null; }
+        int blockId = GvcpPacket.ReadUInt16BE(pkt, 2);
+        int fmt = pkt[4] & 255;
+
+        if (fmt == GvspAssembler.FormatLeader) {
+            if (length < 36) { return null; }
+            GvspFrame f = new GvspFrame();
+            f.BlockId = blockId;
+            f.PayloadType = GvcpPacket.ReadUInt16BE(pkt, 10);
+            long tsHi = ((long)GvcpPacket.ReadInt32BE(pkt, 12)) & 4294967295L;
+            long tsLo = ((long)GvcpPacket.ReadInt32BE(pkt, 16)) & 4294967295L;
+            f.Timestamp = (tsHi << 32) | tsLo;
+            f.PixelFormat = GvcpPacket.ReadInt32BE(pkt, 20);
+            f.Width = GvcpPacket.ReadInt32BE(pkt, 24);
+            f.Height = GvcpPacket.ReadInt32BE(pkt, 28);
+            if (length >= 40) {
+                f.OffsetX = GvcpPacket.ReadInt32BE(pkt, 32);
+                f.OffsetY = GvcpPacket.ReadInt32BE(pkt, 36);
+            }
+            this.current = f;
+            this.written = 0;
+            return null;
+        }
+
+        if (fmt == GvspAssembler.FormatPayload) {
+            if (this.current == null || this.current.BlockId != blockId) { return null; }
+            int payloadLen = length - 8;
+            if (payloadLen > 0) {
+                this.EnsureCapacity(this.written + payloadLen);
+                NativeMemory.Copy((nint)this.buffer + (nint)this.written, (nint)pkt + 8, payloadLen);
+                this.written = this.written + payloadLen;
+            }
+            return null;
+        }
+
+        if (fmt == GvspAssembler.FormatTrailer) {
+            if (this.current == null || this.current.BlockId != blockId) { return null; }
+            byte[] data = new byte[this.written];
+            if (this.written > 0) {
+                NativeMemory.Copy((nint)data, (nint)this.buffer, this.written);
+            }
+            GvspFrame done = this.current;
+            done.Data = data;
+            this.current = null;
+            this.written = 0;
+            return done;
+        }
+
+        return null;
+    }
+
+    // 构造标准 GVSP DATA_LEADER 报文（44 字节）。
+    public static byte[] BuildLeaderPacket(int blockId, int pixelFormat, int width, int height, long timestamp) {
+        byte[] pkt = new byte[44];
+        GvcpPacket.WriteUInt16BE(pkt, 0, 0);
+        GvcpPacket.WriteUInt16BE(pkt, 2, blockId);
+        pkt[4] = (byte)GvspAssembler.FormatLeader;
+        GvcpPacket.WriteUInt16BE(pkt, 10, 1); // PayloadType = Image
+        GvcpPacket.WriteInt32BE(pkt, 12, (int)((timestamp >> 32) & 4294967295L));
+        GvcpPacket.WriteInt32BE(pkt, 16, (int)(timestamp & 4294967295L));
+        GvcpPacket.WriteInt32BE(pkt, 20, pixelFormat);
+        GvcpPacket.WriteInt32BE(pkt, 24, width);
+        GvcpPacket.WriteInt32BE(pkt, 28, height);
+        return pkt;
+    }
+
+    // 构造标准 GVSP DATA_PAYLOAD 报文。
+    public static byte[] BuildPayloadPacket(int blockId, int packetId, byte[] chunk, int off, int len) {
+        byte[] pkt = new byte[8 + len];
+        GvcpPacket.WriteUInt16BE(pkt, 0, 0);
+        GvcpPacket.WriteUInt16BE(pkt, 2, blockId);
+        pkt[4] = (byte)GvspAssembler.FormatPayload;
+        pkt[5] = (byte)((packetId >> 16) & 255);
+        pkt[6] = (byte)((packetId >> 8) & 255);
+        pkt[7] = (byte)(packetId & 255);
+        if (len > 0) {
+            NativeMemory.Copy((nint)pkt + 8, (nint)chunk + (nint)off, len);
+        }
+        return pkt;
+    }
+
+    // 构造标准 GVSP DATA_TRAILER 报文（16 字节）。
+    public static byte[] BuildTrailerPacket(int blockId, int packetId, int height) {
+        byte[] pkt = new byte[16];
+        GvcpPacket.WriteUInt16BE(pkt, 0, 0);
+        GvcpPacket.WriteUInt16BE(pkt, 2, blockId);
+        pkt[4] = (byte)GvspAssembler.FormatTrailer;
+        pkt[5] = (byte)((packetId >> 16) & 255);
+        pkt[6] = (byte)((packetId >> 8) & 255);
+        pkt[7] = (byte)(packetId & 255);
+        GvcpPacket.WriteUInt16BE(pkt, 10, 1);
+        GvcpPacket.WriteInt32BE(pkt, 12, height);
+        return pkt;
+    }
+
+    private void EnsureCapacity(int needed) {
+        if (needed <= this.buffer.Length) { return; }
+        int newCap = this.buffer.Length * 2;
+        while (newCap < needed) { newCap = newCap * 2; }
+        byte[] next = new byte[newCap];
+        if (this.written > 0) {
+            NativeMemory.Copy((nint)next, (nint)this.buffer, this.written);
+        }
+        this.buffer = next;
+    }
+}

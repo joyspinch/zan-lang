@@ -1,0 +1,117 @@
+using System;
+using Zan.Net.Sockets;
+using Zan.Net.WebSocket;
+using System.Threading;
+
+class Program {
+    static AtomicInt opens = new AtomicInt(0);
+    static AtomicInt closes = new AtomicInt(0);
+    static int failures = 0;
+
+    static void Check(bool cond, string name) {
+        if (cond) {
+            Console.WriteLine("ok " + name);
+        } else {
+            Console.WriteLine("FAIL " + name);
+            failures = failures + 1;
+        }
+    }
+
+    static async void Open(WebSocketConnection conn) {
+        await Task.Yield();
+        if (opens.Increment() == 1) { throw new FormatException("private connect details"); }
+    }
+
+    static async void Closed(WebSocketConnection conn) {
+        await Task.Yield();
+        if (closes.Increment() == 1) { throw new Exception("private close details"); }
+    }
+
+    static async void Drain(WebSocketServer server) {
+        long deadline = Stopwatch.GetMilliseconds() + 3000;
+        while (server.activeConnections != 0) {
+            if (Stopwatch.GetMilliseconds() >= deadline) { throw new Exception("slot leaked"); }
+            await Task.Delay(2);
+        }
+    }
+
+    static async string HandleMsg(string msg) {
+        if (msg == "string") { await Task.Yield(); throw "private message"; }
+        if (msg.StartsWith("num=")) {
+            await Task.Yield();
+            return Convert.ToString(Int32.Parse(msg.Substring(4)) + 1);
+        }
+        return "ECHO:" + msg;
+    }
+
+    static async int Run() {
+        Socket.Initialize();
+        WebSocketServer server = new WebSocketServer("127.0.0.1", 0);
+        server.OnConnect(Open).OnClose(Closed).OnMessage(HandleMsg);
+        Task serving = Task.Run(server.Start());
+        long deadline = Stopwatch.GetMilliseconds() + 3000;
+        while (!server.running) {
+            if (Stopwatch.GetMilliseconds() >= deadline) { throw new Exception("startup timeout"); }
+            await Task.Delay(2);
+        }
+        int port = server.listener.GetPort();
+        WebSocketClient failed = await WebSocketClient.ConnectAsync("127.0.0.1", port, "/ws");
+        failed.Dispose();
+        await Drain(server);
+        Check(server.CallbackFailureCount() == 2 && closes.Load() == 1 && server.connections.Count == 0,
+            "failed open and close release the connection");
+
+        // 1. 建立 RFC 6455 握手连接
+        WebSocketClient client1 = await WebSocketClient.ConnectAsync("127.0.0.1", port, "/ws");
+        Check(client1 != null && client1.IsConnected(), "ws client1 connected and handshake ok");
+
+        // 2. 发送文本消息并接收自动回显
+        await client1.SendText("string");
+        await client1.SendText("Hello Zan WebSocket");
+        string reply1 = await client1.RecvText(3000);
+        Check(reply1 == "ECHO:Hello Zan WebSocket", "ws echo response match");
+
+        for (int i = 0; i < 16; i = i + 1) {
+            await client1.SendText(i % 2 == 0 ? "num=oops" : "num=2147483648");
+            await client1.SendText("num=" + Convert.ToString(i));
+            string answer = await client1.RecvText(3000);
+            if (answer != Convert.ToString(i + 1)) { throw new Exception("lost or stale reply"); }
+        }
+        Check(server.CallbackFailureCount() == 19 && opens.Load() == 2, "bad messages isolated on same connection");
+
+        // 3. 在同一条连接上连续发送第二条消息（流水线）
+        await client1.SendText("TestMessage2");
+        string reply2 = await client1.RecvText(3000);
+        Check(reply2 == "ECHO:TestMessage2", "ws second message echo ok");
+
+        // 4. 第二个客户端接入与并发活跃连接数
+        WebSocketClient client2 = await WebSocketClient.ConnectAsync("127.0.0.1", port, "/ws");
+        Check(client2 != null && client2.IsConnected(), "ws client2 connected");
+        // The peer can receive 101 before the server has added it to the broadcast list.
+        // A completed round trip also proves that the second message loop is serving.
+        await client2.SendText("ready");
+        string ready = await client2.RecvText(3000);
+        if (ready != "ECHO:ready") { throw new Exception("second connection not ready"); }
+        Check(server.activeConnections == 2, "ws activeConnections tracked as 2");
+
+        // 5. 服务端全局广播测试
+        server.Broadcast("BROADCAST_EVENT");
+        string bcast1 = await client1.RecvText(3000);
+        string bcast2 = await client2.RecvText(3000);
+        Check(bcast1 == "BROADCAST_EVENT" && bcast2 == "BROADCAST_EVENT", "ws broadcast to all clients ok");
+
+        await client1.Close();
+        await client2.Close();
+        await Drain(server);
+        Check(closes.Load() == 3 && server.connections.Count == 0, "all connections returned");
+        server.Dispose();
+        await serving;
+
+        Console.WriteLine("RFC 6455 WebSocketServer verified OK");
+        return failures == 0 ? 0 : 1;
+    }
+
+    static int Main() {
+        return await Program.Run();
+    }
+}

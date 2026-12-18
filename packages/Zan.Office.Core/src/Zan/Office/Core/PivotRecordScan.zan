@@ -1,0 +1,171 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+
+namespace Zan.Office.Core;
+
+// 宿主按批读取值快照。后台只持有该批的独立值和私有定义，结果完成前不可读。
+public class PivotRecordScan {
+    private PivotInput origin;
+    private int revision;
+    private PivotRecords cursor;
+    private PivotTableDef definition;
+    private RangeRef area;
+    private List<int> fields = new List<int>();
+    private List<string> expected = new List<string>();
+    private int slicer = -1;
+    private string search = "";
+    private List<int> indices = new List<int>();
+    private PivotProjection projection;
+    private List<int> matches = new List<int>();
+    private List<string> labels = new List<string>();
+    private Dictionary<string, bool> seen = new Dictionary<string, bool>();
+    private PivotBatchWorker worker = new PivotBatchWorker();
+    private AtomicInt cancelled = new AtomicInt(0);
+    private Action wake;
+    private string failure = "";
+    private bool done;
+    private int batches;
+
+    public static readonly int MaxItems = 1000;
+    public bool WorkerRunning { get { return this.worker.Running; } }
+    public bool WaitForBatch(int timeoutMs) { return this.worker.Wait(timeoutMs); }
+    public int WorkerStarts { get { return this.worker.starts; } }
+    public int Batches { get { return this.batches; } }
+    public string Error { get { return this.done ? this.failure : ""; } }
+    public List<int> Rows { get { return this.done && this.failure == "" ? this.matches : null; } }
+    public List<string> Items { get { return this.done && this.failure == "" ? this.labels : null; } }
+
+    private PivotRecordScan(PivotInput sheet, PivotTableDef pt) {
+        this.origin = sheet;
+        this.revision = sheet.Revision();
+        this.definition = pt.Clone();
+        this.area = pt.sourceRange.Normalized();
+        if (this.area.minRow < 0 || this.area.maxRow >= Sheet.MaxRows || this.area.minRow >= this.area.maxRow
+            || this.area.minCol < 0 || this.area.maxCol >= Sheet.MaxCols) {
+            this.failure = "透视源范围无效";
+            return;
+        }
+        this.projection = new PivotProjection(this.area.maxCol - this.area.minCol + 1);
+        this.cursor = new PivotRecords(sheet, this.definition);
+    }
+
+    private void Include(int field) {
+        if (this.failure != "") { return; }
+        if (field < 0 || field > this.area.maxCol - this.area.minCol) { this.failure = "透视字段超出范围"; return; }
+        this.projection.Include(this.area.minCol, field);
+    }
+
+    private void IncludeFilters() {
+        foreach (PivotFilterSpec filter in this.definition.pageFilters) {
+            if (filter.hiddenItems.Count > 0) { this.Include(filter.fieldIndex); }
+        }
+        foreach (PivotSlicerSpec filter in this.definition.slicers) {
+            if (filter.fieldIndex != this.slicer && filter.selectedItems.Count > 0) { this.Include(filter.fieldIndex); }
+        }
+    }
+
+    public static PivotRecordScan Details(PivotInput sheet, PivotTableDef pt, List<int> fields, List<string> expected) {
+        PivotRecordScan scan = new PivotRecordScan(sheet, pt);
+        if (fields.Count != expected.Count) { scan.failure = "透视维度与标签数量不符"; return scan; }
+        for (int i = 0; i < fields.Count; i = i + 1) {
+            scan.Include(fields[i]);
+            scan.fields.Add(fields[i]);
+            scan.expected.Add(expected[i]);
+        }
+        scan.IncludeFilters();
+        return scan;
+    }
+
+    public static PivotRecordScan Candidates(PivotInput sheet, PivotTableDef pt, int field, string query) {
+        PivotRecordScan scan = new PivotRecordScan(sheet, pt);
+        scan.slicer = field;
+        scan.search = query == null ? "" : query.ToLower();
+        scan.Include(field);
+        scan.IncludeFilters();
+        return scan;
+    }
+
+    public void Cancel() { this.cancelled.Store(1); this.worker.Stop(); }
+
+    // 单次最多探测 4096 行、复制 4096 个值。超宽表至少推进一整行。
+    private void Prepare(bool background) {
+        this.indices.Clear();
+        this.projection.Clear();
+        int width = this.projection.Width;
+        for (int i = 0; i < 4096 && !this.cursor.Exhausted(); i = i + 1) {
+            if (background && this.indices.Count > 0
+                && (this.projection.values.Count + width > 4096 || this.projection.TextBudgetReached)) { break; }
+            int r = this.cursor.TakeRow();
+            if (r < 0) { continue; }
+            this.indices.Add(r);
+            if (background) {
+                this.projection.CopyRow(this.origin, r);
+            }
+        }
+        this.batches = this.batches + 1;
+    }
+
+    private void Consume(PivotInput input, PivotProjection batch) {
+        if (batch != null) { batch.Rewind(); }
+        foreach (int r in this.indices) {
+            if (this.cancelled.Load() != 0) { return; }
+            if (batch != null) { batch.Next(); }
+            if (!PivotEngine.Includes(input, this.definition, this.area, r, this.slicer, batch)) { continue; }
+            if (this.slicer >= 0) {
+                string label = PivotEngine.FieldLabel(input, this.definition, this.area, r, this.slicer, batch);
+                if (this.seen.ContainsKey(label) || (this.search != "" && !label.ToLower().Contains(this.search))) { continue; }
+                this.seen.Add(label, true);
+                this.labels.Add(label);
+                if (this.labels.Count > PivotRecordScan.MaxItems) { return; }
+            } else {
+                bool match = true;
+                for (int i = 0; i < this.fields.Count; i = i + 1) {
+                    if (PivotEngine.FieldLabel(input, this.definition, this.area, r, this.fields[i], batch) != this.expected[i]) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) { this.matches.Add(r); }
+            }
+        }
+    }
+
+    private void Worker() {
+        Action notify = this.wake;
+        try { this.Consume(null, this.projection); }
+        catch (Exception ex) { this.failure = ex.Message == "" ? "透视明细扫描失败" : ex.Message; }
+        finally {
+            this.projection.Clear();
+            this.wake = null;
+            if (this.failure != "" || this.cursor.Exhausted() || this.labels.Count > PivotRecordScan.MaxItems) { this.worker.Stop(); }
+            this.worker.Complete();
+        }
+        if (notify != null && this.cancelled.Load() == 0) { notify(); }
+    }
+
+    // true 表示已结束（包括取消和失败）。notify 只能向宿主投递下一次更新。
+    public bool Advance(bool background, Action notify) {
+        if (this.done) { return true; }
+        if (this.WorkerRunning) { return false; }
+        if (this.cancelled.Load() != 0) { this.failure = "已取消"; }
+        if (this.origin.Revision() != this.revision) { this.failure = "工作表已变更"; }
+        while (this.failure == "" && !this.cursor.Exhausted() && this.labels.Count <= PivotRecordScan.MaxItems) {
+            try {
+                this.Prepare(background);
+                if (background) {
+                    this.wake = notify;
+                    this.worker.Submit(this.Worker);
+                    return false;
+                }
+                this.Consume(this.origin, null);
+            } catch (Exception ex) {
+                this.failure = ex.Message == "" ? "透视明细读取失败" : ex.Message;
+                this.projection.Clear();
+            }
+        }
+        this.worker.Stop();
+        this.done = true;
+        return true;
+    }
+}

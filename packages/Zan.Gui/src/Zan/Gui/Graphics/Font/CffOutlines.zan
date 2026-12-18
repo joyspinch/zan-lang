@@ -1,0 +1,829 @@
+// CffOutlines.zan: Pure-Zan CFF / CFF2 outline source — INDEX / DICT parsing (incl. CID-keyed
+// FDArray/FDSelect and CFF2 ItemVariationStore region counts) and a Type 2 charstring
+// interpreter that emits the same MoveTo/LineTo/QuadTo GlyphOutline as the glyf parser.
+//
+// 三次贝塞尔按误差上限递归二分后逐段近似为二次曲线（光栅器只认二次）；每条轮廓显式闭合
+// （光栅器的有符号面积累加要求闭合）。CFF2 的 blend 取默认实例（丢弃增量），不做可变轴插值。
+
+using System;
+using System.Collections.Generic;
+
+using Zan.Gui.Engine.Font;
+
+namespace Zan.Gui.Graphics.Font;
+
+public sealed class CffIndex {
+    public int Count;
+    public int OffSize;
+    public int OffsetsStart;
+    public int DataBase;
+    public int End;
+
+    public CffIndex() {
+        this.Count = 0;
+        this.OffSize = 1;
+        this.OffsetsStart = 0;
+        this.DataBase = 0;
+        this.End = 0;
+    }
+
+    private static int ReadOffset(byte[] d, int pos, int size) {
+        int v = 0;
+        for (int i = 0; i < size; i = i + 1) {
+            v = (v << 8) | (d[pos + i] & 255);
+        }
+        return v;
+    }
+
+    // CFF INDEX：count(u16，CFF2 为 u32)、offSize、(count+1) 个 1 基偏移、数据。
+    public static CffIndex Read(byte[] d, int pos, int limit, bool cff2) {
+        CffIndex idx = new CffIndex();
+        int countBytes = cff2 ? 4 : 2;
+        if (pos < 0 || pos + countBytes > limit) { return null; }
+        long count = 0L;
+        for (int i = 0; i < countBytes; i = i + 1) {
+            count = (count << 8) | (long)(d[pos + i] & 255);
+        }
+        if (count == 0L) {
+            idx.End = pos + countBytes;
+            return idx;
+        }
+        if (count > 1000000L || pos + countBytes + 1 > limit) { return null; }
+        int offSize = d[pos + countBytes] & 255;
+        if (offSize < 1 || offSize > 4) { return null; }
+        idx.Count = (int)count;
+        idx.OffSize = offSize;
+        idx.OffsetsStart = pos + countBytes + 1;
+        long offEnd = (long)idx.OffsetsStart + (count + 1L) * (long)offSize;
+        if (offEnd > (long)limit) { return null; }
+        idx.DataBase = (int)offEnd - 1;
+        int last = CffIndex.ReadOffset(d, idx.OffsetsStart + idx.Count * offSize, offSize);
+        long end = (long)idx.DataBase + (long)last;
+        if (last < 1 || end > (long)limit) { return null; }
+        idx.End = (int)end;
+        return idx;
+    }
+
+    public bool Range(byte[] d, int i, out int start, out int length) {
+        start = 0;
+        length = 0;
+        if (i < 0 || i >= this.Count) { return false; }
+        int a = CffIndex.ReadOffset(d, this.OffsetsStart + i * this.OffSize, this.OffSize);
+        int b = CffIndex.ReadOffset(d, this.OffsetsStart + (i + 1) * this.OffSize, this.OffSize);
+        if (a < 1 || b < a) { return false; }
+        start = this.DataBase + a;
+        length = b - a;
+        return start + length <= this.End;
+    }
+}
+
+// DICT 解析结果：操作符 → 操作数（转义操作符编码为 1200 + b1）。
+public sealed class CffDict {
+    public Dictionary<int, double[]> Ops;
+
+    public CffDict() {
+        this.Ops = new Dictionary<int, double[]>();
+    }
+
+    public bool Has(int op) {
+        return this.Ops.ContainsKey(op);
+    }
+
+    public int Int(int op, int index, int fallback) {
+        double[] v = null;
+        if (!this.Ops.TryGetValue(op, out v) || v == null || index >= v.Length) { return fallback; }
+        return (int)v[index];
+    }
+}
+
+public sealed class CffCharstringState {
+    public double[] Stack;
+    public int Sp;
+    public double X;
+    public double Y;
+    public double StartX;
+    public double StartY;
+    public bool Open;
+    public int Stems;
+    public bool HaveWidth;
+    public bool Done;
+    public int VsIndex;
+    public CffIndex LocalSubrs;
+    public GlyphOutline Outline;
+    public double M00;
+    public double M01;
+    public double M10;
+    public double M11;
+    public double Tx;
+    public double Ty;
+    public double LastX;
+    public double LastY;
+
+    public CffCharstringState() {
+        this.Stack = new double[520];
+        this.Sp = 0;
+    }
+}
+
+public sealed class CffOutlines {
+    private const int OpEscape = 1200;
+    private const int MaxSubrDepth = 10;
+    private const double CubicTolerance = 0.5;
+
+    private byte[] data;
+    private int tableStart;
+    private int tableEnd;
+    private bool cff2;
+    private CffIndex charStrings;
+    private CffIndex globalSubrs;
+    private CffIndex localSubrs;
+    private CffIndex[] fdLocalSubrs;
+    private int fdSelectOffset;
+    private int[] regionCounts;
+
+    private CffOutlines() {
+        this.fdSelectOffset = -1;
+        this.regionCounts = new int[0];
+    }
+
+    public int GlyphCount { get { return this.charStrings != null ? this.charStrings.Count : 0; } }
+
+    public static CffOutlines Parse(byte[] data, int offset, int length, bool cff2) {
+        if (data == null || offset < 0 || length < 5 || (long)offset + (long)length > (long)data.Length) { return null; }
+        CffOutlines c = new CffOutlines();
+        c.data = data;
+        c.tableStart = offset;
+        c.tableEnd = offset + length;
+        c.cff2 = cff2;
+        bool ok = cff2 ? c.ParseCff2Header() : c.ParseCff1Header();
+        if (!ok || c.charStrings == null || c.charStrings.Count == 0) { return null; }
+        return c;
+    }
+
+    private bool ParseCff1Header() {
+        int hdrSize = this.data[this.tableStart + 2] & 255;
+        CffIndex names = CffIndex.Read(this.data, this.tableStart + hdrSize, this.tableEnd, false);
+        if (names == null) { return false; }
+        CffIndex topDicts = CffIndex.Read(this.data, names.End, this.tableEnd, false);
+        if (topDicts == null || topDicts.Count < 1) { return false; }
+        CffIndex strings = CffIndex.Read(this.data, topDicts.End, this.tableEnd, false);
+        if (strings == null) { return false; }
+        this.globalSubrs = CffIndex.Read(this.data, strings.End, this.tableEnd, false);
+        int ts = 0;
+        int tl = 0;
+        if (!topDicts.Range(this.data, 0, out ts, out tl)) { return false; }
+        CffDict top = this.ParseDict(ts, ts + tl);
+        int csOff = top.Int(17, 0, -1);
+        if (csOff <= 0) { return false; }
+        this.charStrings = CffIndex.Read(this.data, this.tableStart + csOff, this.tableEnd, false);
+        if (top.Has(CffOutlines.OpEscape + 30)) {
+            return this.ParseFdArray(top);
+        }
+        this.localSubrs = this.ParsePrivateSubrs(top);
+        return true;
+    }
+
+    private bool ParseCff2Header() {
+        int hdrSize = this.data[this.tableStart + 2] & 255;
+        int topLen = ((this.data[this.tableStart + 3] & 255) << 8) | (this.data[this.tableStart + 4] & 255);
+        int ts = this.tableStart + hdrSize;
+        if (ts + topLen > this.tableEnd) { return false; }
+        CffDict top = this.ParseDict(ts, ts + topLen);
+        this.globalSubrs = CffIndex.Read(this.data, ts + topLen, this.tableEnd, true);
+        int csOff = top.Int(17, 0, -1);
+        if (csOff <= 0) { return false; }
+        this.charStrings = CffIndex.Read(this.data, this.tableStart + csOff, this.tableEnd, true);
+        int vstore = top.Int(24, 0, -1);
+        if (vstore > 0) { this.ParseVariationStore(this.tableStart + vstore); }
+        return this.ParseFdArray(top);
+    }
+
+    // CFF2 vstore：u16 长度 + ItemVariationStore；只取每个 ItemVariationData 的区域数（blend 操作数个数用）。
+    private void ParseVariationStore(int pos) {
+        int ivs = pos + 2;
+        if (ivs + 8 > this.tableEnd) { return; }
+        int count = CffOutlines.U16(this.data, ivs + 6);
+        if (ivs + 8 + count * 4 > this.tableEnd) { return; }
+        int[] counts = new int[count];
+        for (int i = 0; i < count; i = i + 1) {
+            long off = (long)CffOutlines.U32(this.data, ivs + 8 + i * 4);
+            long at = (long)ivs + off;
+            if (off <= 0L || at + 6L > (long)this.tableEnd) { continue; }
+            counts[i] = CffOutlines.U16(this.data, (int)at + 4);
+        }
+        this.regionCounts = counts;
+    }
+
+    private bool ParseFdArray(CffDict top) {
+        int fdArrOff = top.Int(CffOutlines.OpEscape + 36, 0, -1);
+        if (fdArrOff <= 0) { return this.cff2 ? false : true; }
+        CffIndex fdArray = CffIndex.Read(this.data, this.tableStart + fdArrOff, this.tableEnd, this.cff2);
+        if (fdArray == null) { return false; }
+        this.fdLocalSubrs = new CffIndex[fdArray.Count];
+        for (int i = 0; i < fdArray.Count; i = i + 1) {
+            int fs = 0;
+            int fl = 0;
+            if (!fdArray.Range(this.data, i, out fs, out fl)) { continue; }
+            CffDict fd = this.ParseDict(fs, fs + fl);
+            this.fdLocalSubrs[i] = this.ParsePrivateSubrs(fd);
+        }
+        int sel = top.Int(CffOutlines.OpEscape + 37, 0, -1);
+        if (sel > 0) { this.fdSelectOffset = this.tableStart + sel; }
+        return true;
+    }
+
+    private CffIndex ParsePrivateSubrs(CffDict owner) {
+        double[] priv = null;
+        if (!owner.Ops.TryGetValue(18, out priv) || priv == null || priv.Length < 2) { return null; }
+        int size = (int)priv[0];
+        int off = (int)priv[1];
+        int ps = this.tableStart + off;
+        if (off <= 0 || size < 0 || ps + size > this.tableEnd) { return null; }
+        CffDict pd = this.ParseDict(ps, ps + size);
+        int subrs = pd.Int(19, 0, -1);
+        if (subrs <= 0) { return null; }
+        return CffIndex.Read(this.data, ps + subrs, this.tableEnd, this.cff2);
+    }
+
+    private static int U16(byte[] d, int o) {
+        return ((d[o] & 255) << 8) | (d[o + 1] & 255);
+    }
+
+    private static uint U32(byte[] d, int o) {
+        return ((uint)(d[o] & 255) << 24) | ((uint)(d[o + 1] & 255) << 16) | ((uint)(d[o + 2] & 255) << 8) | (uint)(d[o + 3] & 255);
+    }
+
+    private int RegionCount(int vsIndex) {
+        if (vsIndex < 0 || vsIndex >= this.regionCounts.Length) { return 0; }
+        return this.regionCounts[vsIndex];
+    }
+
+    private CffDict ParseDict(int start, int end) {
+        CffDict dict = new CffDict();
+        double[] operands = new double[520];
+        int n = 0;
+        int vsIndex = 0;
+        int p = start;
+        while (p < end) {
+            int b0 = this.data[p] & 255;
+            if (b0 == 30) {
+                p = p + 1;
+                double real = 0.0;
+                p = this.ReadReal(p, end, out real);
+                if (n < operands.Length) { operands[n] = real; n = n + 1; }
+                continue;
+            }
+            if (b0 >= 28 || b0 == 29) {
+                double v = 0.0;
+                int adv = this.ReadDictInt(p, end, out v);
+                if (adv <= 0) { break; }
+                p = p + adv;
+                if (n < operands.Length) { operands[n] = v; n = n + 1; }
+                continue;
+            }
+            int op = b0;
+            p = p + 1;
+            if (b0 == 12) {
+                if (p >= end) { break; }
+                op = CffOutlines.OpEscape + (this.data[p] & 255);
+                p = p + 1;
+            }
+            if (op == 22) {
+                vsIndex = n > 0 ? (int)operands[n - 1] : 0;
+                n = 0;
+                continue;
+            }
+            if (op == 23) {
+                // DICT blend：n 个默认值 + n*k 个增量 + n；保留默认值继续累积操作数。
+                int cnt = n > 0 ? (int)operands[n - 1] : 0;
+                int k = this.RegionCount(vsIndex);
+                int total = cnt * (k + 1) + 1;
+                if (cnt < 0 || total > n) { n = 0; continue; }
+                n = n - total + cnt;
+                continue;
+            }
+            double[] vals = new double[n];
+            for (int i = 0; i < n; i = i + 1) { vals[i] = operands[i]; }
+            dict.Ops[op] = vals;
+            n = 0;
+        }
+        return dict;
+    }
+
+    private int ReadDictInt(int p, int end, out double v) {
+        v = 0.0;
+        int b0 = this.data[p] & 255;
+        if (b0 >= 32 && b0 <= 246) {
+            v = (double)(b0 - 139);
+            return 1;
+        }
+        if (b0 >= 247 && b0 <= 250) {
+            if (p + 1 >= end) { return 0; }
+            v = (double)((b0 - 247) * 256 + (this.data[p + 1] & 255) + 108);
+            return 2;
+        }
+        if (b0 >= 251 && b0 <= 254) {
+            if (p + 1 >= end) { return 0; }
+            v = (double)(-(b0 - 251) * 256 - (this.data[p + 1] & 255) - 108);
+            return 2;
+        }
+        if (b0 == 28) {
+            if (p + 2 >= end) { return 0; }
+            int s = CffOutlines.U16(this.data, p + 1);
+            if (s >= 32768) { s = s - 65536; }
+            v = (double)s;
+            return 3;
+        }
+        if (b0 == 29) {
+            if (p + 4 >= end) { return 0; }
+            v = (double)(int)CffOutlines.U32(this.data, p + 1);
+            return 5;
+        }
+        return 0;
+    }
+
+    // DICT 实数：半字节 BCD（0-9、a=小数点、b=E、c=E-、e=负号、f=结束）。
+    private int ReadReal(int p, int end, out double value) {
+        double mant = 0.0;
+        double frac = 0.1;
+        bool neg = false;
+        bool inFrac = false;
+        int expSign = 0;
+        int exp = 0;
+        bool done = false;
+        while (p < end && !done) {
+            int b = this.data[p] & 255;
+            p = p + 1;
+            for (int h = 0; h < 2 && !done; h = h + 1) {
+                int nib = h == 0 ? (b >> 4) : (b & 15);
+                if (nib <= 9) {
+                    if (expSign != 0) {
+                        exp = exp * 10 + nib;
+                    } else if (inFrac) {
+                        mant = mant + frac * (double)nib;
+                        frac = frac / 10.0;
+                    } else {
+                        mant = mant * 10.0 + (double)nib;
+                    }
+                } else if (nib == 10) {
+                    inFrac = true;
+                } else if (nib == 11) {
+                    expSign = 1;
+                } else if (nib == 12) {
+                    expSign = -1;
+                } else if (nib == 14) {
+                    neg = true;
+                } else if (nib == 15) {
+                    done = true;
+                }
+            }
+        }
+        if (expSign != 0) { mant = mant * Math.Pow(10.0, (double)(expSign * exp)); }
+        value = neg ? -mant : mant;
+        return p;
+    }
+
+    private int FdForGlyph(int glyphId) {
+        if (this.fdSelectOffset < 0) { return 0; }
+        int p = this.fdSelectOffset;
+        if (p >= this.tableEnd) { return 0; }
+        int fmt = this.data[p] & 255;
+        if (fmt == 0) {
+            if (p + 1 + glyphId >= this.tableEnd) { return 0; }
+            return this.data[p + 1 + glyphId] & 255;
+        }
+        if (fmt == 3) {
+            if (p + 3 > this.tableEnd) { return 0; }
+            int n = CffOutlines.U16(this.data, p + 1);
+            if (p + 3 + n * 3 + 2 > this.tableEnd) { return 0; }
+            int lo = 0;
+            int hi = n - 1;
+            while (lo <= hi) {
+                int mid = (lo + hi) >> 1;
+                int rec = p + 3 + mid * 3;
+                int first = CffOutlines.U16(this.data, rec);
+                int next = CffOutlines.U16(this.data, rec + 3);
+                if (glyphId < first) { hi = mid - 1; }
+                else if (glyphId >= next) { lo = mid + 1; }
+                else { return this.data[rec + 2] & 255; }
+            }
+            return 0;
+        }
+        if (fmt == 4) {
+            if (p + 5 > this.tableEnd) { return 0; }
+            long n = (long)CffOutlines.U32(this.data, p + 1);
+            if ((long)p + 5L + n * 6L + 4L > (long)this.tableEnd) { return 0; }
+            int lo = 0;
+            int hi = (int)n - 1;
+            while (lo <= hi) {
+                int mid = (lo + hi) >> 1;
+                int rec = p + 5 + mid * 6;
+                long first = (long)CffOutlines.U32(this.data, rec);
+                long next = (long)CffOutlines.U32(this.data, rec + 6);
+                if ((long)glyphId < first) { hi = mid - 1; }
+                else if ((long)glyphId >= next) { lo = mid + 1; }
+                else { return CffOutlines.U16(this.data, rec + 4); }
+            }
+        }
+        return 0;
+    }
+
+    private static int SubrBias(CffIndex idx) {
+        int n = idx != null ? idx.Count : 0;
+        if (n < 1240) { return 107; }
+        if (n < 33900) { return 1131; }
+        return 32768;
+    }
+
+    // 把字形 glyphId 的轮廓经仿射 (m00 m01 m10 m11 tx ty) 追加进 outline；与 glyf 路径同一坐标系（y 向上、字体单位）。
+    public bool AppendGlyph(int glyphId, double m00, double m01, double m10, double m11, double tx, double ty, GlyphOutline outline) {
+        int cs = 0;
+        int cl = 0;
+        if (!this.charStrings.Range(this.data, glyphId, out cs, out cl) || cl <= 0) { return false; }
+        CffCharstringState st = new CffCharstringState();
+        st.Outline = outline;
+        st.M00 = m00;
+        st.M01 = m01;
+        st.M10 = m10;
+        st.M11 = m11;
+        st.Tx = tx;
+        st.Ty = ty;
+        st.HaveWidth = this.cff2;
+        st.LocalSubrs = this.localSubrs;
+        if (this.fdLocalSubrs != null) {
+            int fd = this.FdForGlyph(glyphId);
+            st.LocalSubrs = fd >= 0 && fd < this.fdLocalSubrs.Length ? this.fdLocalSubrs[fd] : null;
+        }
+        this.Execute(st, cs, cs + cl, 0);
+        this.ClosePath(st);
+        return true;
+    }
+
+    private void Push(CffCharstringState st, double v) {
+        if (st.Sp < st.Stack.Length) {
+            st.Stack[st.Sp] = v;
+            st.Sp = st.Sp + 1;
+        }
+    }
+
+    // 首个清栈操作符前多出的一个操作数是字宽（CFF1），丢弃。
+    private int TakeWidth(CffCharstringState st, bool hasExtra) {
+        if (st.HaveWidth) { return 0; }
+        st.HaveWidth = true;
+        return hasExtra ? 1 : 0;
+    }
+
+    private void Execute(CffCharstringState st, int start, int end, int depth) {
+        if (depth > CffOutlines.MaxSubrDepth) { return; }
+        byte[] d = this.data;
+        int p = start;
+        while (p < end && !st.Done) {
+            int b0 = d[p] & 255;
+            if (b0 >= 32) {
+                if (b0 <= 246) {
+                    this.Push(st, (double)(b0 - 139));
+                    p = p + 1;
+                } else if (b0 <= 250) {
+                    if (p + 1 >= end) { return; }
+                    this.Push(st, (double)((b0 - 247) * 256 + (d[p + 1] & 255) + 108));
+                    p = p + 2;
+                } else if (b0 <= 254) {
+                    if (p + 1 >= end) { return; }
+                    this.Push(st, (double)(-(b0 - 251) * 256 - (d[p + 1] & 255) - 108));
+                    p = p + 2;
+                } else {
+                    if (p + 4 >= end) { return; }
+                    int fixedV = (int)CffOutlines.U32(d, p + 1);
+                    this.Push(st, (double)fixedV / 65536.0);
+                    p = p + 5;
+                }
+                continue;
+            }
+            if (b0 == 28) {
+                if (p + 2 >= end) { return; }
+                int s = CffOutlines.U16(d, p + 1);
+                if (s >= 32768) { s = s - 65536; }
+                this.Push(st, (double)s);
+                p = p + 3;
+                continue;
+            }
+            p = p + 1;
+            if (b0 == 10 || b0 == 29) {
+                if (st.Sp < 1) { return; }
+                st.Sp = st.Sp - 1;
+                CffIndex subrs = b0 == 10 ? st.LocalSubrs : this.globalSubrs;
+                if (subrs == null) { return; }
+                int idx = (int)st.Stack[st.Sp] + CffOutlines.SubrBias(subrs);
+                int ss = 0;
+                int sl = 0;
+                if (!subrs.Range(d, idx, out ss, out sl)) { return; }
+                this.Execute(st, ss, ss + sl, depth + 1);
+                continue;
+            }
+            if (b0 == 11) { return; }
+            if (b0 == 12) {
+                if (p >= end) { return; }
+                int b1 = d[p] & 255;
+                p = p + 1;
+                this.Escape(st, b1);
+                continue;
+            }
+            if (b0 == 19 || b0 == 20) {
+                int w = this.TakeWidth(st, (st.Sp & 1) == 1);
+                st.Stems = st.Stems + (st.Sp - w) / 2;
+                st.Sp = 0;
+                p = p + (st.Stems + 7) / 8;
+                continue;
+            }
+            if (b0 == 16) {
+                this.Blend(st);
+                continue;
+            }
+            if (b0 == 15) {
+                st.VsIndex = st.Sp > 0 ? (int)st.Stack[st.Sp - 1] : 0;
+                st.Sp = 0;
+                continue;
+            }
+            this.Operator(st, b0);
+            st.Sp = 0;
+        }
+    }
+
+    // CFF2 blend：n 个默认值 + n*k 个增量 + n → 只留默认值（默认实例）。
+    private void Blend(CffCharstringState st) {
+        if (st.Sp < 1) { return; }
+        int n = (int)st.Stack[st.Sp - 1];
+        int k = this.RegionCount(st.VsIndex);
+        int total = n * (k + 1) + 1;
+        if (n < 0 || total > st.Sp) {
+            st.Sp = 0;
+            return;
+        }
+        st.Sp = st.Sp - total + n;
+    }
+
+    private void Operator(CffCharstringState st, int op) {
+        double[] a = st.Stack;
+        int n = st.Sp;
+        if (op == 1 || op == 3 || op == 18 || op == 23) {
+            int w = this.TakeWidth(st, (n & 1) == 1);
+            st.Stems = st.Stems + (n - w) / 2;
+            return;
+        }
+        if (op == 21) {
+            int i = this.TakeWidth(st, n > 2);
+            if (n - i < 2) { return; }
+            this.MoveTo(st, st.X + a[i], st.Y + a[i + 1]);
+            return;
+        }
+        if (op == 22) {
+            int i = this.TakeWidth(st, n > 1);
+            if (n - i < 1) { return; }
+            this.MoveTo(st, st.X + a[i], st.Y);
+            return;
+        }
+        if (op == 4) {
+            int i = this.TakeWidth(st, n > 1);
+            if (n - i < 1) { return; }
+            this.MoveTo(st, st.X, st.Y + a[i]);
+            return;
+        }
+        if (op == 14) {
+            this.TakeWidth(st, n == 1 || n == 5);
+            this.ClosePath(st);
+            st.Done = true;
+            return;
+        }
+        if (op == 5) {
+            for (int i = 0; i + 1 < n; i = i + 2) { this.LineTo(st, st.X + a[i], st.Y + a[i + 1]); }
+            return;
+        }
+        if (op == 6 || op == 7) {
+            bool horiz = op == 6;
+            for (int i = 0; i < n; i = i + 1) {
+                if (horiz) { this.LineTo(st, st.X + a[i], st.Y); } else { this.LineTo(st, st.X, st.Y + a[i]); }
+                horiz = !horiz;
+            }
+            return;
+        }
+        if (op == 8) {
+            for (int i = 0; i + 5 < n; i = i + 6) { this.RelCurve(st, a[i], a[i + 1], a[i + 2], a[i + 3], a[i + 4], a[i + 5]); }
+            return;
+        }
+        if (op == 24) {
+            int i = 0;
+            while (i + 7 < n) {
+                this.RelCurve(st, a[i], a[i + 1], a[i + 2], a[i + 3], a[i + 4], a[i + 5]);
+                i = i + 6;
+            }
+            if (i + 1 < n) { this.LineTo(st, st.X + a[i], st.Y + a[i + 1]); }
+            return;
+        }
+        if (op == 25) {
+            int i = 0;
+            while (i + 7 < n) {
+                this.LineTo(st, st.X + a[i], st.Y + a[i + 1]);
+                i = i + 2;
+            }
+            if (i + 5 < n) { this.RelCurve(st, a[i], a[i + 1], a[i + 2], a[i + 3], a[i + 4], a[i + 5]); }
+            return;
+        }
+        if (op == 26) {
+            int i = 0;
+            double dx1 = 0.0;
+            if ((n & 1) == 1) { dx1 = a[0]; i = 1; }
+            while (i + 3 < n) {
+                this.RelCurve(st, dx1, a[i], a[i + 1], a[i + 2], 0.0, a[i + 3]);
+                dx1 = 0.0;
+                i = i + 4;
+            }
+            return;
+        }
+        if (op == 27) {
+            int i = 0;
+            double dy1 = 0.0;
+            if ((n & 1) == 1) { dy1 = a[0]; i = 1; }
+            while (i + 3 < n) {
+                this.RelCurve(st, a[i], dy1, a[i + 1], a[i + 2], a[i + 3], 0.0);
+                dy1 = 0.0;
+                i = i + 4;
+            }
+            return;
+        }
+        if (op == 30 || op == 31) {
+            bool horiz = op == 31;
+            int i = 0;
+            while (i + 3 < n) {
+                bool last = i + 8 > n;
+                double f = last && i + 4 < n ? a[i + 4] : 0.0;
+                if (horiz) {
+                    this.RelCurve(st, a[i], 0.0, a[i + 1], a[i + 2], f, a[i + 3]);
+                } else {
+                    this.RelCurve(st, 0.0, a[i], a[i + 1], a[i + 2], a[i + 3], f);
+                }
+                horiz = !horiz;
+                i = i + 4;
+            }
+        }
+    }
+
+    private void Escape(CffCharstringState st, int op) {
+        double[] a = st.Stack;
+        int n = st.Sp;
+        if (op == 35 && n >= 12) {
+            this.RelCurve(st, a[0], a[1], a[2], a[3], a[4], a[5]);
+            this.RelCurve(st, a[6], a[7], a[8], a[9], a[10], a[11]);
+        } else if (op == 34 && n >= 7) {
+            double y0 = st.Y;
+            this.RelCurve(st, a[0], 0.0, a[1], a[2], a[3], 0.0);
+            this.RelCurve(st, a[4], 0.0, a[5], y0 - (st.Y + 0.0), a[6], 0.0);
+        } else if (op == 36 && n >= 9) {
+            double y0 = st.Y;
+            this.RelCurve(st, a[0], a[1], a[2], a[3], a[4], 0.0);
+            this.RelCurve(st, a[5], 0.0, a[6], a[7], a[8], y0 - (st.Y + a[7]));
+        } else if (op == 37 && n >= 11) {
+            double x0 = st.X;
+            double y0 = st.Y;
+            double dx = a[0] + a[2] + a[4] + a[6] + a[8];
+            double dy = a[1] + a[3] + a[5] + a[7] + a[9];
+            this.RelCurve(st, a[0], a[1], a[2], a[3], a[4], a[5]);
+            double ex = 0.0;
+            double ey = 0.0;
+            if (Math.Abs(dx) > Math.Abs(dy)) {
+                ex = a[10];
+                ey = y0 - (st.Y + a[7] + a[9]);
+            } else {
+                ex = x0 - (st.X + a[6] + a[8]);
+                ey = a[10];
+            }
+            this.RelCurve(st, a[6], a[7], a[8], a[9], ex, ey);
+        } else {
+            this.Arithmetic(st, op);
+            return;
+        }
+        st.Sp = 0;
+    }
+
+    // 已废弃但合法的 Type 2 算术操作符（少数旧字体在子程序里用）。
+    private void Arithmetic(CffCharstringState st, int op) {
+        double[] a = st.Stack;
+        int n = st.Sp;
+        if (op == 9 && n >= 1) { a[n - 1] = Math.Abs(a[n - 1]); return; }
+        if (op == 14 && n >= 1) { a[n - 1] = -a[n - 1]; return; }
+        if (op == 26 && n >= 1) { a[n - 1] = Math.Sqrt(Math.Abs(a[n - 1])); return; }
+        if (op == 18 && n >= 1) { st.Sp = n - 1; return; }
+        if (op == 27 && n >= 1) { this.Push(st, a[n - 1]); return; }
+        if (op == 28 && n >= 2) {
+            double t = a[n - 1];
+            a[n - 1] = a[n - 2];
+            a[n - 2] = t;
+            return;
+        }
+        if (n >= 2 && (op == 10 || op == 11 || op == 12 || op == 24)) {
+            double x = a[n - 2];
+            double y = a[n - 1];
+            double r = op == 10 ? x + y : (op == 11 ? x - y : (op == 24 ? x * y : (y != 0.0 ? x / y : 0.0)));
+            a[n - 2] = r;
+            st.Sp = n - 1;
+            return;
+        }
+        if (op == 29 && n >= 1) {
+            int k = (int)a[n - 1];
+            if (k < 0) { k = 0; }
+            a[n - 1] = n - 2 - k >= 0 ? a[n - 2 - k] : 0.0;
+            return;
+        }
+        st.Sp = 0;
+    }
+
+    private void Emit(CffCharstringState st, int kind, double x, double y, double cx, double cy) {
+        double px = st.M00 * x + st.M10 * y + st.Tx;
+        double py = st.M01 * x + st.M11 * y + st.Ty;
+        double qx = 0.0;
+        double qy = 0.0;
+        if (kind == OutlineCommand.QuadTo) {
+            qx = st.M00 * cx + st.M10 * cy + st.Tx;
+            qy = st.M01 * cx + st.M11 * cy + st.Ty;
+            st.Outline.ExpandBounds(qx, qy);
+        }
+        st.Outline.ExpandBounds(px, py);
+        st.Outline.Commands.Add(new OutlineCommand(kind, px, py, qx, qy));
+    }
+
+    private void ClosePath(CffCharstringState st) {
+        if (!st.Open) { return; }
+        if (st.LastX != st.StartX || st.LastY != st.StartY) {
+            this.Emit(st, OutlineCommand.LineTo, st.StartX, st.StartY, 0.0, 0.0);
+        }
+        st.Open = false;
+    }
+
+    private void MoveTo(CffCharstringState st, double x, double y) {
+        this.ClosePath(st);
+        st.X = x;
+        st.Y = y;
+        st.StartX = x;
+        st.StartY = y;
+        st.LastX = x;
+        st.LastY = y;
+        st.Open = true;
+        this.Emit(st, OutlineCommand.MoveTo, x, y, 0.0, 0.0);
+    }
+
+    private void EnsureOpen(CffCharstringState st) {
+        if (!st.Open) { this.MoveTo(st, st.X, st.Y); }
+    }
+
+    private void LineTo(CffCharstringState st, double x, double y) {
+        this.EnsureOpen(st);
+        st.X = x;
+        st.Y = y;
+        st.LastX = x;
+        st.LastY = y;
+        this.Emit(st, OutlineCommand.LineTo, x, y, 0.0, 0.0);
+    }
+
+    private void RelCurve(CffCharstringState st, double dxa, double dya, double dxb, double dyb, double dxc, double dyc) {
+        this.EnsureOpen(st);
+        double x0 = st.X;
+        double y0 = st.Y;
+        double x1 = x0 + dxa;
+        double y1 = y0 + dya;
+        double x2 = x1 + dxb;
+        double y2 = y1 + dyb;
+        double x3 = x2 + dxc;
+        double y3 = y2 + dyc;
+        this.CubicToQuads(st, x0, y0, x1, y1, x2, y2, x3, y3, 0);
+        st.X = x3;
+        st.Y = y3;
+        st.LastX = x3;
+        st.LastY = y3;
+    }
+
+    // 三次 → 二次：单段近似误差 ≈ √3/36·|P3 − 3P2 + 3P1 − P0|，超限则在 t=0.5 二分。
+    private void CubicToQuads(CffCharstringState st, double x0, double y0, double x1, double y1, double x2, double y2, double x3, double y3, int depth) {
+        double ex = x3 - 3.0 * x2 + 3.0 * x1 - x0;
+        double ey = y3 - 3.0 * y2 + 3.0 * y1 - y0;
+        double err = Math.Sqrt(ex * ex + ey * ey) * 0.0481125224324688;
+        if (err <= CffOutlines.CubicTolerance || depth >= 8) {
+            double qx = (3.0 * (x1 + x2) - x0 - x3) * 0.25;
+            double qy = (3.0 * (y1 + y2) - y0 - y3) * 0.25;
+            this.Emit(st, OutlineCommand.QuadTo, x3, y3, qx, qy);
+            return;
+        }
+        double ax = (x0 + x1) * 0.5;
+        double ay = (y0 + y1) * 0.5;
+        double bx = (x1 + x2) * 0.5;
+        double by = (y1 + y2) * 0.5;
+        double cx = (x2 + x3) * 0.5;
+        double cy = (y2 + y3) * 0.5;
+        double abx = (ax + bx) * 0.5;
+        double aby = (ay + by) * 0.5;
+        double bcx = (bx + cx) * 0.5;
+        double bcy = (by + cy) * 0.5;
+        double mx = (abx + bcx) * 0.5;
+        double my = (aby + bcy) * 0.5;
+        this.CubicToQuads(st, x0, y0, ax, ay, abx, aby, mx, my, depth + 1);
+        this.CubicToQuads(st, mx, my, bcx, bcy, cx, cy, x3, y3, depth + 1);
+    }
+}

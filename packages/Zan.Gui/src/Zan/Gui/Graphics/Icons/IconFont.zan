@@ -1,0 +1,129 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Gui;
+using Zan.Gui.Engine.Font;
+using Zan.Json;
+
+namespace Zan.Gui.Graphics.Icons;
+
+// 在 UI 线程注册。每个前缀独立持有字面与名称映射，绝不参与正文的字体回退。
+public sealed class IconFont {
+    private static Dictionary<string, IconFont> faces = new Dictionary<string, IconFont>();
+    private TrueTypeFont font;
+    private Dictionary<string, int> glyphs = new Dictionary<string, int>();
+
+    private IconFont(TrueTypeFont face) { this.font = face; }
+
+    private static bool ValidPart(string s) {
+        return s != null && s.Length > 0 && s.Trim() == s && !s.Contains(":") && !s.Contains("<");
+    }
+
+    private static bool Install(string prefix, TrueTypeFont face) {
+        if (face == null || !face.HasOutlines) { return false; }
+        IconFont.faces[prefix] = new IconFont(face);
+        IconSvg.DrawFont = IconFont.TryDraw;
+        return true;
+    }
+
+    // 只有加载成功才替换同名前缀。替换后重新添加映射，避免复用旧字面的字形编号。
+    public static bool Register(string prefix, string path) {
+        if (!IconFont.ValidPart(prefix) || path == null || path == "" || !File.Exists(path)) { return false; }
+        try { return IconFont.Install(prefix, TrueTypeFont.LoadFromFile(path, 0)); }
+        catch (IOException ex) { return false; }
+    }
+
+    public static bool RegisterBytes(string prefix, byte[] data) {
+        if (!IconFont.ValidPart(prefix)) { return false; }
+        return IconFont.Install(prefix, TrueTypeFont.LoadFromBytes(data, 0));
+    }
+
+    public static bool Unregister(string prefix) {
+        if (prefix == null || !IconFont.faces.ContainsKey(prefix)) { return false; }
+        IconFont.faces.Remove(prefix);
+        if (IconFont.faces.Count == 0) { IconSvg.DrawFont = null; }
+        return true;
+    }
+
+    private bool Bind(string name, int codepoint) {
+        if (!IconFont.ValidPart(name) || codepoint <= 0 || codepoint > 0x10FFFF
+            || (codepoint >= 0xD800 && codepoint <= 0xDFFF)) { return false; }
+        int id = this.font.FindLocalGlyphIndex(codepoint);
+        if (id <= 0 || id >= this.font.GlyphCount) { return false; }
+        this.glyphs[name] = id;
+        return true;
+    }
+
+    public static bool Add(string name, int codepoint) {
+        if (name == null) { return false; }
+        int sep = name.IndexOf(":");
+        IconFont face = null;
+        if (sep <= 0 || !IconFont.faces.TryGetValue(name.Substring(0, sep), out face)) { return false; }
+        return face.Bind(name.Substring(sep + 1), codepoint);
+    }
+
+    private static int ParseUnicode(string hex) {
+        if (hex.Length == 0 || hex.Length > 6) { return -1; }
+        int cp = 0;
+        for (int i = 0; i < hex.Length; i = i + 1) {
+            int c = hex[i] & 255;
+            if (c >= 48 && c <= 57) { cp = cp * 16 + c - 48; }
+            else if (c >= 65 && c <= 70) { cp = cp * 16 + c - 55; }
+            else if (c >= 97 && c <= 102) { cp = cp * 16 + c - 87; }
+            else { return -1; }
+        }
+        return cp;
+    }
+
+    // 读取阿里 Iconfont 的 iconfont.json 文本，返回成功绑定的条数。
+    public static int AddJson(string prefix, string json) {
+        IconFont face = null;
+        if (prefix == null || !IconFont.faces.TryGetValue(prefix, out face) || json == null) { return 0; }
+        try {
+            return JsonDoc.ParseScoped<int>(json, (JsonDoc doc) => {
+                if (doc == null || doc.KindAt(doc.root) != 5) { return 0; }
+                int entries = doc.Get(doc.root, "glyphs");
+                if (entries < 0 || doc.KindAt(entries) != 4) { return 0; }
+                int count = 0;
+                int itemCount = doc.Count(entries);
+                int item = doc.FirstChild(entries);
+                for (int i = 0; i < itemCount && item >= 0; i = i + 1) {
+                    if (doc.KindAt(item) == 5) {
+                        string hex = doc.Str(item, "unicode", "");
+                        int decSlot = doc.Get(item, "unicode_decimal");
+                        int cp = hex == "" ? (decSlot >= 0 ? doc.IntAt(decSlot, -1) : -1) : IconFont.ParseUnicode(hex);
+                        if (face.Bind(doc.Str(item, "font_class", ""), cp)) { count = count + 1; }
+                    }
+                    item = doc.NextSibling(item);
+                }
+                return count;
+            });
+        } catch (Exception ex) {
+            return 0;
+        }
+    }
+
+    private static bool TryDraw(Canvas canvas, string name, int x, int y, int box, int color) {
+        int sep = name.IndexOf(":");
+        IconFont face = null;
+        if (sep <= 0 || !IconFont.faces.TryGetValue(name.Substring(0, sep), out face)) { return false; }
+        int id = 0;
+        if (!face.glyphs.TryGetValue(name.Substring(sep + 1), out id)) { return false; }
+        int alpha = (color >> 24) & 255;
+        if (alpha == 0 || box <= 0) { return true; }
+        // 与 SVG 共用有界内存图像缓存。按字面和字形编号区分重注册、重映射和别名。
+        string key = "mem:ifont/" + face.font.FontId + "/" + id + "/" + box + "/" + color;
+        if (canvas.TryBlitMemImage(key, x, y, box, box)) { return true; }
+        byte[] mask = GlyphRasterizer.RasterizeIcon(face.font, id, box);
+        if (mask == null) { return true; }
+        int[] pixels = new int[mask.Length];
+        for (int i = 0; i < mask.Length; i = i + 1) {
+            int a = ((int)mask[i] * alpha + 127) / 255;
+            pixels[i] = (a << 24) | (color & 0xFFFFFF);
+        }
+        if (Canvas.ImageRegisterArgb(key, pixels, box, box) == box) {
+            canvas.BlitMemImage(key, x, y, box, box, 0, 0, 0, 0);
+        }
+        return true;
+    }
+}

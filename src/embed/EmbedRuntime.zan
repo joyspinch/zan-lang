@@ -1,0 +1,307 @@
+// EmbedRuntime.zan: Pure-Zan freestanding embedded-resource C ABI runtime.
+// Exact drop-in C ABI replacement for src/embed_c/ (zan_embed_api.c,
+// zan_embed_string.h, zan_inflate.c). Compiles freestanding with EmbedAbi.zan
+// and EmbedInflate.zan with zero ARC heap allocation and zero zanrt deps.
+
+namespace Zan.Embed;
+
+// Exact 24-byte C ABI match for `zan_embed_ent` in zan_embed_api.c.
+internal struct EmbedEntry {
+    public nint Name;
+    public nint Data;
+    public long Len;
+}
+
+internal struct EmbedStringView {
+    public nint Source;
+    public ulong Len;
+    public nint Text;
+    public nint Next;
+}
+
+internal struct EmbedEmptyStr {
+    public ulong W0;
+    public ulong W1;
+    public byte Nul;
+}
+
+// ---- Exact C ABI Runtime Entry Points (zan_embed_api.c + zan_inflate.c) ----
+
+public static class EmbedRuntime {
+    private static nint tablePtr = (nint)0;
+    private static long tableCount = 0L;
+    private static nint viewHead = (nint)0;
+    private static int viewGate = 0;
+    private static EmbedEmptyStr emptyStr;
+    private static int emptyState = 0; // 0 = uninit, 1 = initializing, 2 = ready
+
+    [NoAlloc]
+    private static void AcquireGate(ref int gate) {
+        while (true) {
+            if (Atomic.Load(ref gate, MemoryOrder.Relaxed) == 0 &&
+                Atomic.Exchange(ref gate, 1, MemoryOrder.Acquire) == 0) {
+                return;
+            }
+            Atomic.Pause();
+        }
+    }
+
+    [NoAlloc]
+    private static void ReleaseGate(ref int gate) {
+        Atomic.Store(ref gate, 0, MemoryOrder.Release);
+    }
+
+    [NoAlloc]
+    private static nint EmptyStringPtr() {
+        if (Atomic.Load(ref emptyState, MemoryOrder.Acquire) != 2) {
+            AcquireGate(ref viewGate);
+            if (Atomic.Load(ref emptyState, MemoryOrder.Relaxed) != 2) {
+                emptyStr.W0 = EmbedAbi.StrLitW0Empty;
+                emptyStr.W1 = EmbedAbi.StrLitW1;
+                emptyStr.Nul = (byte)0;
+                Atomic.Store(ref emptyState, 2, MemoryOrder.Release);
+            }
+            ReleaseGate(ref viewGate);
+        }
+        return NativeMemory.AddressOf(ref emptyStr.Nul);
+    }
+
+    [NoAlloc]
+    private static long CStrLen(nint s) {
+        if (s == (nint)0) { return 0L; }
+        long i = 0L;
+        while (NativeMemory.At<byte>(s, i) != (byte)0) {
+            i++;
+        }
+        return i;
+    }
+
+    [NoAlloc]
+    private static bool CStrEq(nint a, nint b) {
+        if (a == b) { return true; }
+        if (a == (nint)0 || b == (nint)0) { return false; }
+        long i = 0L;
+        while (true) {
+            byte ca = NativeMemory.At<byte>(a, i);
+            byte cb = NativeMemory.At<byte>(b, i);
+            if (ca != cb) { return false; }
+            if (ca == (byte)0) { return true; }
+            i++;
+        }
+    }
+
+    [NoAlloc]
+    private static bool CStrStartsWith(nint s, nint prefix, long prefixLen) {
+        for (long i = 0L; i < prefixLen; i++) {
+            byte cs = NativeMemory.At<byte>(s, i);
+            byte cp = NativeMemory.At<byte>(prefix, i);
+            if (cs != cp || cs == (byte)0) { return false; }
+        }
+        return true;
+    }
+
+    [NoAlloc]
+    private static nint FindEntry(nint name) {
+        nint tab = tablePtr;
+        long cnt = tableCount;
+        if (name == (nint)0 || tab == (nint)0) { return (nint)0; }
+        for (long i = 0L; i < cnt; i++) {
+            ref EmbedEntry e = ref NativeMemory.At<EmbedEntry>(tab, i);
+            if (e.Name != (nint)0 && CStrEq(e.Name, name)) {
+                return NativeMemory.AddressOf(ref e);
+            }
+        }
+        return (nint)0;
+    }
+
+    [NoAlloc]
+    private static nint AllocEmbedString(ulong len) {
+        if (len > 0xFFFFFFFFUL) { return (nint)0; }
+        long total = EmbedAbi.StrVbase + (long)len + 1L;
+        nint raw = NativeMemory.Alloc(total);
+        if (raw == (nint)0) { return (nint)0; }
+        ulong w0 = ((len & 0xFFFFFFFFUL) << 32) | 0xFFFFFFFFUL;
+        NativeMemory.At<ulong>(raw, 0L) = w0;
+        NativeMemory.At<ulong>(raw, 1L) = EmbedAbi.StrLitW1;
+        nint data = raw + (nint)EmbedAbi.StrVbase;
+        NativeMemory.At<byte>(data, (long)len) = (byte)0;
+        return data;
+    }
+
+    [NoAlloc]
+    private static nint GetOrCreateStringView(nint source, ulong len) {
+        if (len > 0xFFFFFFFFUL || (source == (nint)0 && len != 0UL)) {
+            return EmptyStringPtr();
+        }
+        AcquireGate(ref viewGate);
+        nint cur = viewHead;
+        while (cur != (nint)0) {
+            ref EmbedStringView v = ref NativeMemory.AsRef<EmbedStringView>(cur);
+            if (v.Source == source && v.Len == len) {
+                nint cached = v.Text;
+                ReleaseGate(ref viewGate);
+                return cached;
+            }
+            cur = v.Next;
+        }
+        nint entryPtr = NativeMemory.Alloc((long)sizeof(EmbedStringView));
+        if (entryPtr == (nint)0) {
+            ReleaseGate(ref viewGate);
+            return EmptyStringPtr();
+        }
+        nint text = AllocEmbedString(len);
+        if (text == (nint)0) {
+            NativeMemory.Free(entryPtr);
+            ReleaseGate(ref viewGate);
+            return EmptyStringPtr();
+        }
+        if (len != 0UL) {
+            NativeMemory.Copy(text, source, (long)len);
+            ulong visibleLen = len;
+            for (ulong i = 0UL; i < len; i++) {
+                if (NativeMemory.At<byte>(source, (long)i) == (byte)0) {
+                    visibleLen = i;
+                    break;
+                }
+            }
+            NativeMemory.Write<uint>(text + (nint)EmbedAbi.StrLenOff, (uint)visibleLen);
+        }
+        ref EmbedStringView ent = ref NativeMemory.AsRef<EmbedStringView>(entryPtr);
+        ent.Source = source;
+        ent.Len = len;
+        ent.Text = text;
+        ent.Next = viewHead;
+        viewHead = entryPtr;
+        ReleaseGate(ref viewGate);
+        return text;
+    }
+
+    // ---- Exported C ABI: Resource Table & String Views (zan_embed_api.c) ----
+
+    [Export("zan_embed_register")]
+    [NoAlloc]
+    public static void Register(nint tbl, long n) {
+        tablePtr = tbl;
+        tableCount = n;
+    }
+
+    [Export("zan_embed_read")]
+    [NoAlloc]
+    public static nint Read(nint name) {
+        nint ep = FindEntry(name);
+        if (ep == (nint)0) { return EmptyStringPtr(); }
+        ref EmbedEntry e = ref NativeMemory.AsRef<EmbedEntry>(ep);
+        if (e.Len < 0L) { return EmptyStringPtr(); }
+        return GetOrCreateStringView(e.Data, (ulong)e.Len);
+    }
+
+    [Export("zan_embed_has")]
+    [NoAlloc]
+    public static int Has(nint name) {
+        return FindEntry(name) != (nint)0 ? 1 : 0;
+    }
+
+    [Export("zan_embed_bytes")]
+    [NoAlloc]
+    public static nint Bytes(nint name, nint outLen) {
+        nint ep = FindEntry(name);
+        if (ep == (nint)0) {
+            if (outLen != (nint)0) {
+                NativeMemory.Write<int>(outLen, 0);
+            }
+            return (nint)0;
+        }
+        ref EmbedEntry e = ref NativeMemory.AsRef<EmbedEntry>(ep);
+        if (outLen != (nint)0) {
+            NativeMemory.Write<int>(outLen, (int)e.Len);
+        }
+        return e.Data;
+    }
+
+    [Export("zan_embed_list_alloc")]
+    [NoAlloc]
+    public static long ListAlloc(nint prefix) {
+        nint tab = tablePtr;
+        long count = tableCount;
+        if (tab == (nint)0) { return 0L; }
+        long prefixLen = (prefix != (nint)0) ? CStrLen(prefix) : 0L;
+        long totalLen = 0L;
+        for (long i = 0L; i < count; i++) {
+            ref EmbedEntry e = ref NativeMemory.At<EmbedEntry>(tab, i);
+            nint name = e.Name;
+            if (name == (nint)0) { continue; }
+            if (prefixLen > 0L && !CStrStartsWith(name, prefix, prefixLen)) { continue; }
+            long nameLen = CStrLen(name);
+            if (nameLen >= 2147483647L - totalLen) { return 0L; }
+            totalLen += nameLen + 1L;
+        }
+        if (totalLen == 0L) { return 0L; }
+        nint names = NativeMemory.Alloc(totalLen + 1L);
+        if (names == (nint)0) { return 0L; }
+        long offset = 0L;
+        for (long i = 0L; i < count; i++) {
+            ref EmbedEntry e = ref NativeMemory.At<EmbedEntry>(tab, i);
+            nint name = e.Name;
+            if (name == (nint)0) { continue; }
+            if (prefixLen > 0L && !CStrStartsWith(name, prefix, prefixLen)) { continue; }
+            long nameLen = CStrLen(name);
+            NativeMemory.Copy(names + (nint)offset, name, nameLen);
+            offset += nameLen;
+            NativeMemory.At<byte>(names, offset) = (byte)10;
+            offset++;
+        }
+        NativeMemory.At<byte>(names, offset) = (byte)0;
+        return (long)names;
+    }
+
+    // ---- Exported C ABI: Inflate & Stream Decryption (zan_inflate.c) ----
+
+    [Export("zan_embed_rawlen")]
+    [NoAlloc]
+    public static uint RawLen(nint payload, ulong len) {
+        if (payload == (nint)0 || (len & EmbedAbi.FlagCompressed) == 0UL) { return 0U; }
+        if ((len & ~EmbedAbi.FlagCompressed) < 4UL) { return 0U; }
+        uint raw = NativeMemory.ReadUnaligned<uint>(payload);
+        if (raw > EmbedAbi.MaxRawLength) { return 0U; }
+        return raw;
+    }
+
+    [Export("zan_embed_decode")]
+    [NoAlloc]
+    public static nint Decode(nint payload, ulong len) {
+        if (payload == (nint)0 || (len & EmbedAbi.FlagCompressed) == 0UL) { return (nint)0; }
+        ulong total = len & ~EmbedAbi.FlagCompressed;
+        if (total < 8UL) { return (nint)0; }
+        uint rawLen = NativeMemory.ReadUnaligned<uint>(payload);
+        uint compLen = NativeMemory.ReadUnaligned<uint>(payload + (nint)4);
+        nint src = payload + (nint)8;
+        if ((ulong)compLen > total - 8UL) { return (nint)0; }
+        if (rawLen > EmbedAbi.MaxRawLength) { return (nint)0; }
+        nint outBuf = NativeMemory.Alloc((long)((ulong)rawLen + 1UL));
+        if (outBuf == (nint)0) { return (nint)0; }
+        if (rawLen != 0U) {
+            ulong actual = 0UL;
+            if (!EmbedInflate.InflateRaw(outBuf, (ulong)rawLen, src, (ulong)compLen, out actual) ||
+                actual != (ulong)rawLen) {
+                NativeMemory.Free(outBuf);
+                return (nint)0;
+            }
+        }
+        NativeMemory.At<byte>(outBuf, (long)rawLen) = (byte)0;
+        return outBuf;
+    }
+
+    [Export("zan_embed_uncrypt")]
+    [NoAlloc]
+    public static nint Uncrypt(nint name, nint payload, ulong storedLen, ulong seed) {
+        if (payload == (nint)0 || storedLen > EmbedAbi.MaxStoredLength) { return (nint)0; }
+        nint outBuf = NativeMemory.Alloc((long)(storedLen + 1UL));
+        if (outBuf == (nint)0) { return (nint)0; }
+        if (storedLen > 0UL) {
+            NativeMemory.Copy(outBuf, payload, (long)storedLen);
+        }
+        EmbedInflate.CryptInPlace(name, outBuf, (long)storedLen, seed);
+        NativeMemory.At<byte>(outBuf, (long)storedLen) = (byte)0;
+        return outBuf;
+    }
+}

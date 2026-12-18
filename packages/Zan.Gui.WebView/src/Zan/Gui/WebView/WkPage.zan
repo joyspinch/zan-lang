@@ -1,0 +1,125 @@
+#if MACOS
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Threading;
+using Zan.Gui;
+
+namespace Zan.Gui.WebView;
+
+internal static class WkPage {
+    public static bool Configure(nint cfg, nint store, WebViewOptions options) {
+        nint prefs = Wk.Send(cfg, "preferences");
+        Wk.Flag(prefs, "setJavaScriptEnabled:", options.JavaScriptEnabled);
+        if (Wk.Has(cfg, "defaultWebpagePreferences")) {
+            nint page = Wk.Send(cfg, "defaultWebpagePreferences");
+            if (Wk.Has(page, "setAllowsContentJavaScript:")) { Wk.Flag(page, "setAllowsContentJavaScript:", options.JavaScriptEnabled); }
+            if (options.ContentMode > 0 && Wk.Has(page, "setPreferredContentMode:")) { Wk.One(page, "setPreferredContentMode:", (nint)options.ContentMode); }
+        }
+        if (Wk.Has(cfg, "setMediaTypesRequiringUserActionForPlayback:")) {
+            Wk.One(cfg, "setMediaTypesRequiringUserActionForPlayback:", options.AutoPlayEnabled ? (nint)0 : (nint)(-1));
+        }
+        if (options.LocalScheme != "" && !WkScheme.Install(cfg, options)) { return false; }
+        if (options.ProxyHost != "" && !WkPage.Proxy(store, options.ProxyHost, options.ProxyPort)) { return false; }
+        return true;
+    }
+    static bool Proxy(nint store, string host, int port) {
+        if (!Wk.Has(store, "setProxyConfigurations:") || port < 1 || port > 65535) { return false; }
+        nint lib = Interop.Load("/System/Library/Frameworks/Network.framework/Network");
+        if (lib == 0) { return false; }
+        nint make = Interop.Symbol(lib, "nw_endpoint_create_host");
+        nint connect = Interop.Symbol(lib, "nw_proxy_config_create_http_connect");
+        if (make == 0 || connect == 0) { return false; }
+        nint endpoint = NativeMemory.InvokeWithCC<nint>("c", make, Wk.Send(Wk.Str(host), "UTF8String"), Wk.Send(Wk.Str(Convert.ToString(port)), "UTF8String"));
+        if (endpoint == 0) { return false; }
+        nint proxy = NativeMemory.InvokeWithCC<nint>("c", connect, endpoint, (nint)0);
+        Wk.Send(endpoint, "release");
+        if (proxy == 0) { return false; }
+        Wk.One(store, "setProxyConfigurations:", Wk.One(Wk.Class("NSArray"), "arrayWithObject:", proxy));
+        Wk.Send(proxy, "release");
+        return true;
+    }
+    public static bool Issue(WkJob j, MacWebViewInstance v, nint b) {
+        nint wv = v.WebView;
+        if (j.Kind == "find" && Wk.Has(wv, "findString:withConfiguration:completionHandler:")) {
+            nint cfg = Wk.Send(Wk.Class("WKFindConfiguration"), "new");
+            Wk.Flag(cfg, "setBackwards:", j.Extra == "back"); Wk.Flag(cfg, "setWraps:", true);
+            WkJob.Single(b);
+            Wk.Three(wv, "findString:withConfiguration:completionHandler:", Wk.Str(j.Arg), cfg, b);
+            Wk.Send(cfg, "release");
+        } else if (j.Kind == "snapshotPage" && Wk.Has(wv, "takeSnapshotWithConfiguration:completionHandler:")) {
+            nint cfg = Wk.Send(Wk.Class("WKSnapshotConfiguration"), "new");
+            if (j.Width > 0 && j.Height > 0) {
+                NativeMemory.InvokeWithCC<int>("c", MacWebView.fnObjcMsgSend, cfg, Wk.Sel("setRect:"),
+                    WkRect.Make((double)j.X, (double)j.Y, (double)j.Width, (double)j.Height));
+            }
+            Wk.Two(wv, "takeSnapshotWithConfiguration:completionHandler:", cfg, b);
+            Wk.Send(cfg, "release");
+        } else if (j.Kind == "pdf" && Wk.Has(wv, "createPDFWithConfiguration:completionHandler:")) {
+            Wk.Two(wv, "createPDFWithConfiguration:completionHandler:", (nint)0, b);
+        } else if (j.Kind == "archive" && Wk.Has(wv, "createWebArchiveDataWithCompletionHandler:")) {
+            Wk.One(wv, "createWebArchiveDataWithCompletionHandler:", b);
+        } else if (j.Kind == "media" && Wk.Has(wv, "requestMediaPlaybackStateWithCompletionHandler:")) {
+            WkJob.Single(b); Wk.One(wv, "requestMediaPlaybackStateWithCompletionHandler:", b);
+        } else if (j.Kind == "contentRules" && Wk.Class("WKContentRuleListStore") != 0) {
+            Wk.Three(Wk.Send(Wk.Class("WKContentRuleListStore"), "defaultStore"), "compileContentRuleListForIdentifier:encodedContentRuleList:completionHandler:", Wk.Str(j.Arg), Wk.Str(j.Extra), b);
+        } else if (j.Kind == "cancelDownload") {
+            foreach (WkDownload d in v.Downloads) {
+                if (d.Path == j.Arg && d.Path != "") {
+                    WkJob.Single(b); Wk.One(d.Native, "cancel:", b); return true;
+                }
+            }
+            return false;
+        } else if (j.Kind == "resumeDownload" && v.ResumeData != 0 && Wk.Has(wv, "resumeDownloadFromResumeData:completionHandler:")) {
+            WkJob.Single(b); Wk.Two(wv, "resumeDownloadFromResumeData:completionHandler:", v.ResumeData, b);
+            Wk.Send(v.ResumeData, "release"); v.ResumeData = 0;
+        } else { return false; }
+        return true;
+    }
+    public static bool Complete(WkJob j, MacWebViewInstance v, nint value) {
+        if (j.Kind == "media") { j.State = (int)value; return true; }
+        if (j.Kind == "cancelDownload") {
+            Wk.Send(v.ResumeData, "release"); v.ResumeData = Wk.Send(value, "retain");
+            for (int i = 0; i < v.Downloads.Count; i = i + 1) {
+                if (v.Downloads[i].Path == j.Arg) { WkDownload.Drop(v, v.Downloads[i].Native); break; }
+            }
+            return true;
+        }
+        if (value == 0) { return false; }
+        if (j.Kind == "resumeDownload") { WkDownload.Track(v, value); return true; }
+        if (j.Kind == "find") { return Wk.Bool(value, "matchFound"); }
+        if (j.Kind == "contentRules") { Wk.One(v.UserContent, "addContentRuleList:", value); return true; }
+        nint data = value;
+        if (j.Kind == "snapshotPage") {
+            nint rep = Wk.One(Wk.Class("NSBitmapImageRep"), "imageRepWithData:", Wk.Send(value, "TIFFRepresentation"));
+            data = Wk.Two(rep, "representationUsingType:properties:", (nint)4, Wk.Send(Wk.Class("NSDictionary"), "dictionary"));
+        }
+        long len = (long)Wk.Send(data, "length");
+        if (len <= 0 || len > 2147483647L) { return false; }
+        j.Bytes = new byte[(int)len];
+        Marshal.Copy(Wk.Send(data, "bytes"), j.Bytes, 0, (int)len);
+        return true;
+    }
+    public static bool Navigate(int h, string url, string method, string body, Dict<string, string> headers) {
+        MacWebViewInstance v = MacWebView.Get(h);
+        nint u = Wk.Url(url);
+        if (v == null || u == 0 || v.Writing != 0) { return false; }
+        string scheme = Wk.Read(u, "scheme");
+        if (scheme != "https" && scheme != "http") { return false; }
+        nint req = Wk.One(Wk.Class("NSMutableURLRequest"), "requestWithURL:", u);
+        if (req == 0) { return false; }
+        if (headers != null) {
+            foreach (string key in headers.Keys) {
+                string pair = key + headers[key];
+                if (pair.IndexOf("\n") >= 0 || pair.IndexOf("\r") >= 0) { return false; }
+                Wk.Two(req, "setValue:forHTTPHeaderField:", Wk.Str(headers[key]), Wk.Str(key));
+            }
+        }
+        if (method == "POST") {
+            Wk.One(req, "setHTTPMethod:", Wk.Str(method));
+            Wk.One(req, "setHTTPBody:", Wk.One(Wk.Str(body), "dataUsingEncoding:", (nint)4));
+        }
+        return Wk.One(v.WebView, "loadRequest:", req) != 0;
+    }
+}
+#endif

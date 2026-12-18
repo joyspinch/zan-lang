@@ -1,0 +1,2873 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Sema;
+
+// Pass 3: Body type checker producing flat NodeTypes/NodeSymbols side-tables (rustc TypeckResults style).
+public partial class TypeChecker {
+    public AstArena Arena;
+    public StringInterner Interner;
+    public DiagEngine Diag;
+    public TypeInterner Types;
+    public SymbolTable Symbols;
+    public Binder Binder;
+
+    public int[] NodeTypes;
+    public int[] NodeSymbols;
+
+    private UnitContext curUnit;
+    private int curNamespaceId;
+    private int curTypeSymId;
+    private int curMethodSymId;
+    private int curReturnTypeId;
+    private bool curIsAsync;
+    private bool curIsStatic;
+    private int loopDepth;
+    private FlowBitset continueAssigned;
+    private int switchDepth;
+    private int lockDepth;
+    private int nextLocalSlot;
+    private Scope curScope;
+    private int entryMethodSymId;
+    private Scope lambdaScope;
+    private Scope staticLambdaBoundary;
+    private Dictionary<int, bool> receiverWrites;
+    private Dictionary<int, List<int>> receiverCalls;
+    private List<int> readonlyReceiverCalls;
+
+    // Basic definite-assignment & nullability flow state for the active callable body.
+    private List<int> trackedLocals;
+    private Dictionary<int, int> localFlowSlot;
+    private FlowBitset assignedBits;
+    private List<int> curOutParams;
+    private FlowBitset nonNullBits;
+    private Dictionary<int, bool> methodCanReturnNullCache;
+    private Dictionary<int, int> exprNullableCallSym;
+    private Dictionary<int, int> localNullableOriginSym;
+    private Dictionary<int, int> localTernaryGuardSyms;
+    private HashSet<int> unsafeStringLocals;
+    private SourceMap sourceMap;
+    private bool publishMode;
+    // --strict-null: possibly-null flows (S0202/S0203) in user code are errors (E3108).
+    private bool strictNull;
+    private Dictionary<int, List<int>> nodeTupleElemTypes;
+    private Dictionary<int, List<int>> symTupleElemTypes;
+
+    // Interned well-known language property/method names (ABI-level only, zero business-framework hacks).
+    private int symMain;
+    private int symLength;
+    private int symCount;
+    private int symLongLength;
+    private int symToString;
+    private int symSystemConvert;
+    private int symHasValue;
+    private int symValue;
+    private Scope outVarScope;
+    private int symSetterValue;
+    private int symGetValueOrDefault;
+    private int symIndexer;
+    private int symGetEnumerator;
+    private int symCurrent;
+    private int symSystemString;
+    private int symSystemObject;
+    private int symSystemType;
+    private int symSystemTypeInfo;
+    private int symSystemTask;
+    private int symSystemInt32;
+    private int symSystemInt64;
+    private int symSystemSingle;
+    private int symSystemDouble;
+    private int symSystemBoolean;
+    private int symSystemByteArray;
+    private int symSystemArray;
+    private int symSystemSqlInterpolation;
+    private int symSystemHtmlInterpolation;
+    private int symSystemArgvInterpolation;
+
+    private bool builtinOwnerSymsCached;
+    private int cachedSymString;
+    private int cachedSymObject;
+    private int cachedSymType;
+    private int cachedSymTypeInfo;
+    private int cachedSymConvert;
+    private int cachedSymInt32;
+    private int cachedSymInt64;
+    private int cachedSymSingle;
+    private int cachedSymDouble;
+    private int cachedSymBoolean;
+    private int cachedSymTask;
+    private int cachedSymByteArray;
+    private int cachedSymArray;
+
+    public TypeChecker(
+        AstArena arena,
+        StringInterner interner,
+        DiagEngine diag,
+        TypeInterner types,
+        SymbolTable symbols,
+        Binder binder
+    ) {
+        this.Arena = arena;
+        this.Interner = interner;
+        this.Diag = diag;
+        this.Types = types;
+        this.Symbols = symbols;
+        this.Binder = binder;
+
+        this.NodeTypes = new int[0];
+        this.NodeSymbols = new int[0];
+        this.curUnit = null;
+        this.curNamespaceId = 0;
+        this.curTypeSymId = 0;
+        this.curMethodSymId = 0;
+        this.curReturnTypeId = types.TypeVoid;
+        this.curIsAsync = false;
+        this.curIsStatic = false;
+        this.loopDepth = 0;
+        this.switchDepth = 0;
+        this.lockDepth = 0;
+        this.nextLocalSlot = 0;
+        this.curScope = null;
+        this.outVarScope = null;
+        this.entryMethodSymId = 0;
+
+        this.trackedLocals = new List<int>();
+        this.localFlowSlot = new Dictionary<int, int>();
+        this.assignedBits = FlowBitset.Empty();
+        this.nonNullBits = FlowBitset.Empty();
+        this.continueAssigned = FlowBitset.Invalid();
+        this.methodCanReturnNullCache = new Dictionary<int, bool>();
+        this.exprNullableCallSym = new Dictionary<int, int>();
+        this.localNullableOriginSym = new Dictionary<int, int>();
+        this.localTernaryGuardSyms = new Dictionary<int, int>();
+        this.unsafeStringLocals = new HashSet<int>();
+        this.sourceMap = null;
+        this.publishMode = false;
+        this.nodeTupleElemTypes = new Dictionary<int, List<int>>();
+        this.symTupleElemTypes = new Dictionary<int, List<int>>();
+
+        this.symMain = interner.Intern("Main");
+        this.symLength = interner.Intern("Length");
+        this.symCount = interner.Intern("Count");
+        this.symLongLength = interner.Intern("LongLength");
+        this.symToString = interner.Intern("ToString");
+        this.symSystemConvert = interner.Intern("System.Convert");
+        this.symHasValue = interner.Intern("HasValue");
+        this.symValue = interner.Intern("Value");
+        this.symSetterValue = interner.Intern("value");
+        this.symGetValueOrDefault = interner.Intern("GetValueOrDefault");
+        this.symIndexer = interner.Intern("this[]");
+        this.symGetEnumerator = interner.Intern("GetEnumerator");
+        this.symCurrent = interner.Intern("Current");
+        this.symSystemString = interner.Intern("System.String");
+        this.symSystemObject = interner.Intern("System.Object");
+        this.symSystemType = interner.Intern("System.Type");
+        this.symSystemTypeInfo = interner.Intern("System.TypeInfo");
+        this.symSystemTask = interner.Intern("System.Task");
+        this.symSystemInt32 = interner.Intern("System.Int32");
+        this.symSystemInt64 = interner.Intern("System.Int64");
+        this.symSystemSingle = interner.Intern("System.Single");
+        this.symSystemDouble = interner.Intern("System.Double");
+        this.symSystemBoolean = interner.Intern("System.Boolean");
+        this.symSystemByteArray = interner.Intern("System.ByteArray");
+        this.symSystemArray = interner.Intern("System.Array");
+        this.symSystemSqlInterpolation = interner.Intern("System.SqlInterpolation");
+        this.symSystemHtmlInterpolation = interner.Intern("System.HtmlInterpolation");
+        this.symSystemArgvInterpolation = interner.Intern("System.ArgvInterpolation");
+    }
+
+    // Convenience full-pipeline runner: Pass 1 (Binder) -> Pass 2 (Binder) -> Pass 3 (TypeChecker).
+    public static SemaResult Analyze(
+        AstArena arena,
+        StringInterner interner,
+        DiagEngine diag,
+        TargetSpec target,
+        List<int> unitRoots
+    ) {
+        return TypeChecker.Analyze(arena, interner, diag, target, unitRoots, null, false);
+    }
+
+    public static SemaResult Analyze(
+        AstArena arena,
+        StringInterner interner,
+        DiagEngine diag,
+        TargetSpec target,
+        List<int> unitRoots,
+        SourceMap sourceMap
+    ) {
+        return TypeChecker.Analyze(arena, interner, diag, target, unitRoots, sourceMap, false);
+    }
+
+    public static SemaResult Analyze(
+        AstArena arena,
+        StringInterner interner,
+        DiagEngine diag,
+        TargetSpec target,
+        List<int> unitRoots,
+        SourceMap sourceMap,
+        bool publishMode
+    ) {
+        return TypeChecker.Analyze(arena, interner, diag, target, unitRoots, sourceMap, publishMode, false);
+    }
+
+    public static SemaResult Analyze(
+        AstArena arena,
+        StringInterner interner,
+        DiagEngine diag,
+        TargetSpec target,
+        List<int> unitRoots,
+        SourceMap sourceMap,
+        bool publishMode,
+        bool strictNull
+    ) {
+        TypeInterner types = new TypeInterner(target);
+        SymbolTable symbols = new SymbolTable();
+        Binder binder = new Binder(arena, interner, diag, types, symbols);
+        binder.CollectDeclarations(unitRoots);
+        binder.ResolveSignaturesAndLayouts(unitRoots);
+        types.IEnumerableSymId = symbols.LookupFullName(interner.Intern("System.Collections.Generic.IEnumerable"));
+        types.IEnumeratorSymId = symbols.LookupFullName(interner.Intern("System.Collections.Generic.IEnumerator"));
+        types.IReadOnlyListSymId = symbols.LookupFullName(interner.Intern("System.Collections.Generic.IReadOnlyList"));
+        types.IReadOnlyCollectionSymId = symbols.LookupFullName(interner.Intern("System.Collections.Generic.IReadOnlyCollection"));
+        TypeChecker tc = new TypeChecker(arena, interner, diag, types, symbols, binder);
+        tc.sourceMap = sourceMap;
+        tc.publishMode = publishMode;
+        tc.strictNull = strictNull;
+        return tc.CheckAll(unitRoots);
+    }
+
+    public SemaResult CheckAll(List<int> unitRoots) {
+        int nodeCount = this.Arena.NodeCount();
+        this.NodeTypes = new int[nodeCount];
+        this.NodeSymbols = new int[nodeCount];
+        this.entryMethodSymId = 0;
+
+        this.lambdaScope = null;
+        this.receiverWrites = new Dictionary<int, bool>();
+        this.receiverCalls = new Dictionary<int, List<int>>();
+        this.readonlyReceiverCalls = new List<int>();
+
+        // Seed declaration nodes in the side-table from Binder.
+        int symCount = this.Symbols.SymbolCount();
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            Symbol s = this.Symbols.GetSymbol(sid);
+            if (s.AstNodeId >= 0 && s.AstNodeId < nodeCount) {
+                this.NodeSymbols[s.AstNodeId] = sid;
+                this.NodeTypes[s.AstNodeId] = s.TypeId;
+            }
+        }
+
+        if (unitRoots != null) {
+            for (int i = 0; i < unitRoots.Count; i = i + 1) {
+                this.CheckUnit(unitRoots[i]);
+            }
+        }
+
+        this.CheckReadonlyReceiverCalls();
+
+        SemaResult sr = new SemaResult(
+            this.Types,
+            this.Symbols,
+            this.NodeTypes,
+            this.NodeSymbols,
+            this.entryMethodSymId,
+            unitRoots
+        );
+        sr.NodeTupleElemTypes = this.nodeTupleElemTypes;
+        sr.SymTupleElemTypes = this.symTupleElemTypes;
+        return sr;
+    }
+
+    private void RecordNode(int nodeId, int typeId, int symId) {
+        if (nodeId < 0 || nodeId >= this.NodeTypes.Length) { return; }
+        this.NodeTypes[nodeId] = typeId;
+        if (symId > 0) {
+            this.NodeSymbols[nodeId] = symId;
+        }
+    }
+
+    private void RecordType(int nodeId, int typeId) {
+        if (nodeId < 0 || nodeId >= this.NodeTypes.Length) { return; }
+        this.NodeTypes[nodeId] = typeId;
+    }
+
+    // ---- Top-level & Member Traversal ----
+
+    private void CheckUnit(int unitNodeId) {
+        if (unitNodeId < 0) { return; }
+        AstNode unit = this.Arena.GetNode(unitNodeId);
+        if (unit.Kind != AstKind.Unit) { return; }
+
+        UnitContext ctx = null;
+        this.Binder.UnitContexts.TryGetValue(unitNodeId, out ctx);
+        this.curUnit = ctx;
+        this.curNamespaceId = 0;
+        this.curTypeSymId = 0;
+        this.curMethodSymId = 0;
+        this.curReturnTypeId = this.Types.TypeVoid;
+        this.curIsAsync = false;
+        this.curIsStatic = true;
+        this.curScope = new Scope(null, 0);
+        this.ResetFlowState();
+
+        for (int i = 0; i < unit.ListLen; i = i + 1) {
+            int cid = this.Arena.GetChild(unitNodeId, i);
+            AstNode cn = this.Arena.GetNode(cid);
+            if (cn.Kind == AstKind.Using) { continue; }
+            if (cn.Kind == AstKind.Namespace) {
+                if ((cn.Flags & AstFlags.FileScoped()) != 0) {
+                    this.curNamespaceId = cn.NameId;
+                } else {
+                    int prevNs = this.curNamespaceId;
+                    this.curNamespaceId = prevNs > 0
+                        ? this.Interner.Intern(this.Interner.Get(prevNs) + "." + this.Interner.Get(cn.NameId))
+                        : cn.NameId;
+                    this.CheckNamespaceBlock(cid);
+                    this.curNamespaceId = prevNs;
+                }
+            } else {
+                this.CheckTopLevelItem(cid);
+            }
+        }
+    }
+
+    private void CheckNamespaceBlock(int nsNodeId) {
+        AstNode ns = this.Arena.GetNode(nsNodeId);
+        for (int i = 0; i < ns.ListLen; i = i + 1) {
+            int cid = this.Arena.GetChild(nsNodeId, i);
+            AstNode cn = this.Arena.GetNode(cid);
+            if (cn.Kind == AstKind.Using) { continue; }
+            if (cn.Kind == AstKind.Namespace) {
+                int prevNs = this.curNamespaceId;
+                this.curNamespaceId = prevNs > 0
+                    ? this.Interner.Intern(this.Interner.Get(prevNs) + "." + this.Interner.Get(cn.NameId))
+                    : cn.NameId;
+                this.CheckNamespaceBlock(cid);
+                this.curNamespaceId = prevNs;
+            } else {
+                this.CheckTopLevelItem(cid);
+            }
+        }
+    }
+
+    private void CheckTopLevelItem(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        switch (n.Kind) {
+            case AstKind.ClassDecl:
+            case AstKind.StructDecl:
+            case AstKind.InterfaceDecl:
+                this.CheckTypeDecl(nodeId);
+                return;
+            case AstKind.EnumDecl:
+            case AstKind.DelegateDecl:
+                return;
+            default:
+                this.CheckStmt(nodeId);
+                return;
+        }
+    }
+
+    private void CheckTypeDecl(int declNodeId) {
+        int typeSymId = 0;
+        this.Binder.DeclNodeToSym.TryGetValue(declNodeId, out typeSymId);
+        if (typeSymId <= 0) { return; }
+
+        int prevType = this.curTypeSymId;
+        this.curTypeSymId = typeSymId;
+        Symbol owner = this.Symbols.GetSymbol(typeSymId);
+        this.RecordNode(declNodeId, owner.TypeId, typeSymId);
+
+        AstNode dn = this.Arena.GetNode(declNodeId);
+        if (owner.Kind == SymbolKind.Class && owner.BaseSymId > 0 &&
+            owner.AstNodeId == declNodeId && !this.HasAnyExplicitCtor(typeSymId)) {
+            this.CheckImplicitBaseCtorAccessibility(owner, dn.Span);
+        }
+        for (int i = 0; i < dn.ListLen; i = i + 1) {
+            int memNodeId = this.Arena.GetChild(declNodeId, i);
+            this.CheckMemberDecl(memNodeId);
+        }
+
+        this.curTypeSymId = prevType;
+    }
+
+    private void CheckMemberDecl(int memNodeId) {
+        AstNode m = this.Arena.GetNode(memNodeId);
+        switch (m.Kind) {
+            case AstKind.ClassDecl:
+            case AstKind.StructDecl:
+            case AstKind.InterfaceDecl:
+                this.CheckTypeDecl(memNodeId);
+                return;
+            case AstKind.EnumDecl:
+            case AstKind.DelegateDecl:
+                return;
+            case AstKind.FieldDecl:
+                this.CheckFieldDecl(memNodeId);
+                return;
+            case AstKind.PropertyDecl:
+                this.CheckPropertyDecl(memNodeId);
+                return;
+            case AstKind.MethodDecl:
+            case AstKind.OperatorDecl:
+                this.CheckMethodDecl(memNodeId);
+                return;
+            case AstKind.CtorDecl:
+                this.CheckCtorDecl(memNodeId);
+                return;
+            case AstKind.DtorDecl:
+                this.CheckDtorDecl(memNodeId);
+                return;
+            default:
+                return;
+        }
+    }
+
+    private void CheckFieldDecl(int fieldNodeId) {
+        int symId = 0;
+        this.Binder.DeclNodeToSym.TryGetValue(fieldNodeId, out symId);
+        if (symId <= 0) { return; }
+        Symbol fs = this.Symbols.GetSymbol(symId);
+        this.RecordNode(fieldNodeId, fs.TypeId, symId);
+
+        AstNode fn = this.Arena.GetNode(fieldNodeId);
+        if (fn.B < 0) { return; }
+
+        Scope savedScope = this.curScope;
+        bool savedStatic = this.curIsStatic;
+        this.curScope = new Scope(null, symId);
+        this.curIsStatic = fs.IsStatic();
+        this.ResetFlowState();
+
+        int initType = this.CheckExpr(fn.B, fs.TypeId);
+        if (!this.IsAssignableExpr(fs.TypeId, fn.B, initType)) {
+            this.Diag.Error(
+                "S0110",
+                "cannot initialize field '" + this.Interner.Get(fs.NameId) + "' of type '" +
+                this.Types.FormatType(fs.TypeId, this.Symbols, this.Interner) + "' with value of type '" +
+                this.Types.FormatType(initType, this.Symbols, this.Interner) + "'",
+                this.Arena.GetNode(fn.B).Span
+            );
+        }
+
+        this.curScope = savedScope;
+        this.curIsStatic = savedStatic;
+    }
+
+    private void CheckPropertyDecl(int propNodeId) {
+        int symId = 0;
+        this.Binder.DeclNodeToSym.TryGetValue(propNodeId, out symId);
+        if (symId <= 0) { return; }
+        Symbol ps = this.Symbols.GetSymbol(symId);
+        this.RecordNode(propNodeId, ps.TypeId, symId);
+
+        AstNode pn = this.Arena.GetNode(propNodeId);
+        if (pn.D >= 0) {
+            Scope savedScope = this.curScope;
+            bool savedStatic = this.curIsStatic;
+            this.curScope = new Scope(null, symId);
+            this.curIsStatic = ps.IsStatic();
+            this.ResetFlowState();
+            int initType = this.CheckExpr(pn.D, ps.TypeId);
+            if (!this.IsAssignableExpr(ps.TypeId, pn.D, initType)) {
+                this.Diag.Error(
+                    "S0110",
+                    "cannot initialize property '" + this.Interner.Get(ps.NameId) + "' with type '" +
+                    this.Types.FormatType(initType, this.Symbols, this.Interner) + "'",
+                    this.Arena.GetNode(pn.D).Span
+                );
+            }
+            this.curScope = savedScope;
+            this.curIsStatic = savedStatic;
+        }
+
+        // Getter body
+        if (pn.B >= 0) {
+            AstNode gm = this.Arena.GetNode(pn.B);
+            if (gm.B >= 0) {
+                this.CheckAccessorBody(symId, gm.B, ps.TypeId, ps.IsStatic(), false);
+            }
+        }
+        // Setter body (with implicit `value` parameter)
+        if (pn.C >= 0) {
+            AstNode sm = this.Arena.GetNode(pn.C);
+            if (sm.B >= 0) {
+                this.CheckAccessorBody(symId, sm.B, this.Types.TypeVoid, ps.IsStatic(), true);
+            }
+        }
+    }
+
+    private void CheckAccessorBody(int propSymId, int bodyNodeId, int retTypeId, bool isStatic, bool bindValueParam) {
+        Symbol ps = this.Symbols.GetSymbol(propSymId);
+        Scope savedScope = this.curScope;
+        int savedMethod = this.curMethodSymId;
+        int savedRet = this.curReturnTypeId;
+        bool savedAsync = this.curIsAsync;
+        bool savedStatic = this.curIsStatic;
+        int savedLoop = this.loopDepth;
+        int savedSwitch = this.switchDepth;
+        int savedLock = this.lockDepth;
+
+        this.curMethodSymId = propSymId;
+        this.curReturnTypeId = retTypeId;
+        this.curIsAsync = false;
+        this.curIsStatic = isStatic;
+        this.loopDepth = 0;
+        this.switchDepth = 0;
+        this.lockDepth = 0;
+        this.nextLocalSlot = 0;
+        this.curScope = new Scope(null, propSymId);
+        this.ResetFlowState();
+
+        // Bind indexer parameters if present.
+        int pCount = this.Symbols.GetParamCount(propSymId);
+        for (int i = 0; i < pCount; i = i + 1) {
+            int pid = this.Symbols.GetParam(propSymId, i);
+            Symbol paramSym = this.Symbols.GetSymbol(pid);
+            this.curScope.Declare(paramSym.NameId, pid);
+            this.MarkAssigned(pid, true);
+            this.nextLocalSlot = this.nextLocalSlot + 1;
+        }
+
+        if (bindValueParam) {
+            Symbol valSym = new Symbol(SymbolKind.Param, this.symSetterValue, this.symSetterValue, propSymId, -1);
+            valSym.TypeId = ps.TypeId;
+            valSym.SlotIndex = this.nextLocalSlot;
+            this.nextLocalSlot = this.nextLocalSlot + 1;
+            int valId = this.Symbols.AddSymbol(valSym);
+            this.curScope.Declare(this.symSetterValue, valId);
+            this.MarkAssigned(valId, true);
+        }
+
+        AstNode body = this.Arena.GetNode(bodyNodeId);
+        if (body.Kind == AstKind.Block) {
+            this.ValidateMethodGotos(bodyNodeId);
+            bool defRet = this.CheckBlock(bodyNodeId, false);
+            if (retTypeId != this.Types.TypeVoid && !this.Types.IsError(retTypeId) && !defRet) {
+                this.Diag.Warning("S0100", "property getter does not return a value on all code paths", body.Span);
+            }
+        } else {
+            int exprType = this.CheckExpr(bodyNodeId, retTypeId);
+            if (retTypeId != this.Types.TypeVoid && !this.Types.IsAssignable(retTypeId, exprType, this.Symbols)) {
+                this.Diag.Error("S0111", "accessor expression type mismatch", body.Span);
+            }
+        }
+
+        this.curScope = savedScope;
+        this.curMethodSymId = savedMethod;
+        this.curReturnTypeId = savedRet;
+        this.curIsAsync = savedAsync;
+        this.curIsStatic = savedStatic;
+        this.loopDepth = savedLoop;
+        this.switchDepth = savedSwitch;
+        this.lockDepth = savedLock;
+    }
+
+    private void CheckMethodDecl(int methodNodeId) {
+        int symId = 0;
+        this.Binder.DeclNodeToSym.TryGetValue(methodNodeId, out symId);
+        if (symId <= 0) { return; }
+
+        Symbol ms = this.Symbols.GetSymbol(symId);
+        this.RecordNode(methodNodeId, ms.TypeId, symId);
+        this.ConsiderEntryPoint(symId, ms);
+
+        AstNode mn = this.Arena.GetNode(methodNodeId);
+        this.CheckReadonlyMethodDecl(symId, mn.Span);
+        if (mn.B < 0) { return; } // abstract / extern / interface declaration
+
+        SemaType funcTi = this.Types.GetType(ms.TypeId);
+        int declaredRet = funcTi.Kind == TypeKind.Func ? funcTi.ElemTypeId : this.Types.TypeVoid;
+        bool isAsync = (ms.Flags & AstFlags.Async()) != 0;
+        int effectiveRet = declaredRet;
+        if (isAsync) {
+            SemaType rti = this.Types.GetType(declaredRet);
+            if (rti.Kind == TypeKind.Task) {
+                effectiveRet = rti.ElemTypeId;
+            }
+        }
+
+        this.CheckCallableBody(symId, mn.B, effectiveRet, isAsync, ms.IsStatic(), -1);
+    }
+
+    private void CheckCtorDecl(int ctorNodeId) {
+        int symId = 0;
+        this.Binder.DeclNodeToSym.TryGetValue(ctorNodeId, out symId);
+        if (symId <= 0) { return; }
+
+        Symbol cs = this.Symbols.GetSymbol(symId);
+        this.RecordNode(ctorNodeId, cs.TypeId, symId);
+
+        AstNode cn = this.Arena.GetNode(ctorNodeId);
+        if ((cs.Flags & AstFlags.Readonly()) != 0) {
+            this.Diag.Error("S0110", "'readonly' modifier is not valid on constructors", cn.Span);
+        }
+        if (cn.B < 0 && cn.A < 0) { return; }
+        if (!cs.IsStatic() && cn.A < 0) {
+            this.CheckImplicitBaseCtorAccessibility(this.Symbols.GetSymbol(cs.ParentSymId), cn.Span);
+        }
+        this.CheckCallableBody(symId, cn.B, this.Types.TypeVoid, false, cs.IsStatic(), cn.A);
+    }
+
+    private void CheckImplicitBaseCtorAccessibility(Symbol owner, SourceSpan span) {
+        if (owner.BaseSymId <= 0) { return; }
+        int ctorSym = this.Symbols.ResolveCtorOverload(owner.BaseSymId, new List<int>(), this.Types);
+        this.CheckMemberAccessibility(ctorSym, span);
+    }
+
+    private void CheckDtorDecl(int dtorNodeId) {
+        int symId = 0;
+        this.Binder.DeclNodeToSym.TryGetValue(dtorNodeId, out symId);
+        if (symId <= 0) { return; }
+
+        Symbol ds = this.Symbols.GetSymbol(symId);
+        this.RecordNode(dtorNodeId, ds.TypeId, symId);
+        AstNode dn = this.Arena.GetNode(dtorNodeId);
+        if (dn.B < 0) { return; }
+        this.CheckCallableBody(symId, dn.B, this.Types.TypeVoid, false, false, -1);
+    }
+
+    private void CheckCallableBody(int symId, int bodyNodeId, int retTypeId, bool isAsync, bool isStatic, int ctorChainNodeId) {
+        Scope savedScope = this.curScope;
+        int savedMethod = this.curMethodSymId;
+        int savedRet = this.curReturnTypeId;
+        bool savedAsync = this.curIsAsync;
+        bool savedStatic = this.curIsStatic;
+        int savedLoop = this.loopDepth;
+        int savedSwitch = this.switchDepth;
+        int savedLock = this.lockDepth;
+
+        this.curMethodSymId = symId;
+        this.curReturnTypeId = retTypeId;
+        this.curIsAsync = isAsync;
+        this.curIsStatic = isStatic;
+        this.loopDepth = 0;
+        this.switchDepth = 0;
+        this.lockDepth = 0;
+        this.nextLocalSlot = 0;
+        this.curScope = new Scope(null, symId);
+        this.ResetFlowState();
+        List<int> savedOuts = this.curOutParams;
+        this.curOutParams = this.CollectOutParams(symId);
+
+        // Bind all formal parameters into method root scope.
+        int pCount = this.Symbols.GetParamCount(symId);
+        for (int i = 0; i < pCount; i = i + 1) {
+            int pid = this.Symbols.GetParam(symId, i);
+            Symbol ps = this.Symbols.GetSymbol(pid);
+            if (!this.curScope.Declare(ps.NameId, pid)) {
+                this.Diag.Error("S0102", "duplicate parameter '" + this.Interner.Get(ps.NameId) + "'", this.Arena.GetNode(ps.AstNodeId).Span);
+            }
+            if ((ps.Flags & AstFlags.Out()) != 0) {
+                this.TrackLocal(pid, false);
+            } else if (this.Types.IsNullableType(ps.TypeId)) {
+                // Nullable parameters need the same branch snapshots as locals.
+                this.TrackLocal(pid, true);
+            } else {
+                this.MarkAssigned(pid, true);
+            }
+            this.nextLocalSlot = this.nextLocalSlot + 1;
+
+            if (isAsync && (ps.Flags & AstFlags.In()) != 0) {
+                this.Diag.Error("S0110", "'async' method cannot have 'in' parameter '" + this.Interner.Get(ps.NameId) + "'", this.Arena.GetNode(ps.AstNodeId).Span);
+            }
+            // Check optional default parameter expression.
+            AstNode pNode = this.Arena.GetNode(ps.AstNodeId);
+            if (pNode.B >= 0) {
+                int defType = this.CheckExpr(pNode.B, ps.TypeId);
+                if (!this.IsAssignableExpr(ps.TypeId, pNode.B, defType)) {
+                    this.Diag.Error("S0110", "default argument type does not match parameter '" + this.Interner.Get(ps.NameId) + "'", this.Arena.GetNode(pNode.B).Span);
+                }
+            }
+        }
+
+        // Check `: base(...)` or `: this(...)` constructor chain call if present.
+        if (ctorChainNodeId >= 0) {
+            this.CheckExpr(ctorChainNodeId, this.Types.TypeVoid);
+        }
+
+        if (bodyNodeId >= 0) {
+            AstNode body = this.Arena.GetNode(bodyNodeId);
+            if (body.Kind == AstKind.Block) {
+                this.ValidateMethodGotos(bodyNodeId);
+                bool defRet = this.CheckBlock(bodyNodeId, false);
+                if (!defRet) { this.CheckOutParamsAssigned(body.Span); }
+                if (retTypeId != this.Types.TypeVoid && !this.Types.IsError(retTypeId) && !defRet) {
+                    Symbol ms = this.Symbols.GetSymbol(symId);
+                    this.Diag.Warning("S0100", "not all code paths return a value in '" + this.Interner.Get(ms.NameId) + "'", body.Span);
+                }
+            } else {
+                int exprType = this.CheckExpr(bodyNodeId, retTypeId);
+                if (retTypeId != this.Types.TypeVoid) { this.CheckBorrowReturn(bodyNodeId); }
+                this.CheckOutParamsAssigned(body.Span);
+                if (retTypeId != this.Types.TypeVoid && !this.IsAssignableExpr(retTypeId, bodyNodeId, exprType)) {
+                    this.Diag.Error(
+                        "S0111",
+                        "cannot return value of type '" + this.Types.FormatType(exprType, this.Symbols, this.Interner) +
+                        "' from method returning '" + this.Types.FormatType(retTypeId, this.Symbols, this.Interner) + "'",
+                        body.Span
+                    );
+                }
+            }
+        }
+
+        this.curScope = savedScope;
+        this.curMethodSymId = savedMethod;
+        this.curReturnTypeId = savedRet;
+        this.curIsAsync = savedAsync;
+        this.curIsStatic = savedStatic;
+        this.loopDepth = savedLoop;
+        this.switchDepth = savedSwitch;
+        this.lockDepth = savedLock;
+        this.curOutParams = savedOuts;
+    }
+
+    private void ConsiderEntryPoint(int symId, Symbol ms) {
+        if (ms.NameId != this.symMain || !ms.IsStatic()) { return; }
+        SemaType fti = this.Types.GetType(ms.TypeId);
+        if (fti.Kind != TypeKind.Func) { return; }
+        int ret = fti.ElemTypeId;
+        bool validRet = ret == this.Types.TypeVoid || ret == this.Types.TypeI32;
+        if (!validRet) {
+            SemaType rti = this.Types.GetType(ret);
+            if (rti.Kind == TypeKind.Task && (rti.ElemTypeId == this.Types.TypeVoid || rti.ElemTypeId == this.Types.TypeI32)) {
+                validRet = true;
+            }
+        }
+        if (!validRet) { return; }
+        int pCount = fti.ArgLen;
+        if (pCount == 0) {
+            if (this.entryMethodSymId == 0) { this.entryMethodSymId = symId; }
+        } else if (pCount == 1) {
+            int p0 = this.Types.GetTypeArg(ms.TypeId, 0);
+            SemaType p0ti = this.Types.GetType(p0);
+            if (p0ti.Kind == TypeKind.Array && p0ti.ElemTypeId == this.Types.TypeString) {
+                this.entryMethodSymId = symId;
+            }
+        }
+    }
+
+    // ---- Expressions (always populates NodeTypes[nodeId] and returns TypeId) ----
+
+    private int CheckExpr(int nodeId, int expectedTypeId) {
+        if (nodeId < 0) { return this.Types.TypeError; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        int result = this.Types.TypeError;
+
+        switch (n.Kind) {
+            case AstKind.LitInt:
+                result = this.TypeOfIntLit(n);
+                break;
+            case AstKind.LitFloat:
+                if ((n.Flags & TokenFlags.Float32()) != 0) { result = this.Types.TypeF32; }
+                else if ((n.Flags & TokenFlags.Decimal()) != 0) { result = this.Types.TypeDecimal; }
+                else { result = this.Types.TypeF64; }
+                break;
+            case AstKind.LitBool:
+                result = this.Types.TypeBool;
+                break;
+            case AstKind.LitChar:
+                result = this.Types.TypeChar;
+                break;
+            case AstKind.LitString:
+                result = this.IsSafeInterpHandlerType(expectedTypeId)
+                    ? this.Types.UnwrapRef(expectedTypeId)
+                    : this.Types.TypeString;
+                break;
+            case AstKind.LitNull:
+                result = this.Types.TypeNull;
+                break;
+            case AstKind.Ident:
+                result = this.CheckIdent(nodeId, expectedTypeId);
+                break;
+            case AstKind.ThisExpr:
+                result = this.CheckThisExpr(nodeId);
+                break;
+            case AstKind.BaseExpr:
+                result = this.CheckBaseExpr(nodeId);
+                break;
+            case AstKind.Unary:
+                result = this.CheckUnary(nodeId);
+                break;
+            case AstKind.Binary:
+                result = this.CheckBinary(nodeId);
+                break;
+            case AstKind.Assign:
+                result = this.CheckAssign(nodeId);
+                break;
+            case AstKind.Ternary:
+                result = this.CheckTernary(nodeId, expectedTypeId);
+                break;
+            case AstKind.MemberAccess:
+                result = this.CheckMemberAccess(nodeId, expectedTypeId);
+                break;
+            case AstKind.Call:
+                result = this.CheckCall(nodeId);
+                this.CheckMemberAccessibility(this.NodeSymbols[nodeId], this.Arena.GetNode(n.A).Span);
+                this.CheckCallBorrows(nodeId);
+                this.RecordCallNullabilityIfNullableReturn(nodeId);
+                break;
+            case AstKind.IndexAccess:
+                result = this.CheckIndexAccess(nodeId);
+                this.CheckMemberAccessibility(this.NodeSymbols[nodeId], n.Span);
+                break;
+            case AstKind.NewObj:
+                result = this.CheckNewObj(nodeId, expectedTypeId);
+                this.CheckCallBorrows(nodeId);
+                break;
+            case AstKind.NewArray:
+                result = this.CheckNewArray(nodeId);
+                break;
+            case AstKind.ArrayInit:
+                result = this.CheckArrayInit(nodeId, expectedTypeId);
+                break;
+            case AstKind.Cast:
+                result = this.CheckCast(nodeId);
+                break;
+            case AstKind.IsExpr:
+                result = this.CheckIsExpr(nodeId);
+                break;
+            case AstKind.AsExpr:
+                result = this.CheckAsExpr(nodeId);
+                break;
+            case AstKind.AwaitExpr:
+                result = this.CheckAwaitExpr(nodeId);
+                break;
+            case AstKind.LambdaExpr:
+                result = this.CheckLambdaExpr(nodeId, expectedTypeId);
+                break;
+            case AstKind.InterpString:
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    this.CheckExpr(this.Arena.GetChild(nodeId, i), this.Types.TypeError);
+                }
+                result = this.IsSafeInterpHandlerType(expectedTypeId)
+                    ? this.Types.UnwrapRef(expectedTypeId)
+                    : this.Types.TypeString;
+                break;
+            case AstKind.SizeOf: {
+                if (n.A >= 0) {
+                    int szTy = this.Binder.ResolveTypeNode(n.A, this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit);
+                    this.Binder.EnsureFieldLayout(szTy);
+                    this.RecordNode(n.A, szTy, 0);
+                    if (!this.Types.IsError(szTy) && this.Types.GetType(szTy).Kind != TypeKind.TypeParam &&
+                        !this.Types.IsValueType(szTy)) {
+                        this.Diag.Error(
+                            "E4002",
+                            "sizeof: type '" + this.Types.FormatType(szTy, this.Symbols, this.Interner) + "' has no fixed unmanaged layout",
+                            n.Span
+                        );
+                    }
+                }
+                result = this.Types.TypeI32;
+                break;
+            }
+            case AstKind.CheckedExpr:
+                result = n.A >= 0 ? this.CheckExpr(n.A, expectedTypeId) : this.Types.TypeError;
+                break;
+            case AstKind.TypeOf: {
+                if (n.A >= 0) {
+                    // Record the operand type so lowering sees the Binder's resolution (Dict<K,V> ->
+                    // Dictionary<K,V>, usings) instead of re-resolving the type AST without aliases.
+                    int queried = this.Binder.ResolveTypeNode(n.A, this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit);
+                    if (queried > 0 && !this.Types.IsError(queried)) {
+                        this.RecordType(n.A, queried);
+                    }
+                }
+                int sysTypeSym = this.Symbols.LookupFullName(this.Interner.Intern("System.TypeInfo"));
+                if (sysTypeSym <= 0) { sysTypeSym = this.Symbols.LookupFullName(this.symSystemType); }
+                result = sysTypeSym > 0 ? this.Symbols.GetSymbol(sysTypeSym).TypeId : this.Types.TypeObject;
+                break;
+            }
+            case AstKind.NameOf:
+                result = this.Types.TypeString;
+                break;
+            case AstKind.DefaultExpr:
+                result = n.A >= 0
+                    ? this.Binder.ResolveTypeNode(n.A, this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit)
+                    : (expectedTypeId > 0 ? expectedTypeId : this.Types.TypeNull);
+                break;
+            case AstKind.RefExpr: {
+                bool isOut = n.Op == TokenKind.KwOut || (n.Flags & AstFlags.Out()) != 0;
+                if (isOut && n.A >= 0 && this.Arena.GetNode(n.A).Kind == AstKind.VarDecl) {
+                    AstNode vd = this.Arena.GetNode(n.A);
+                    int varType = vd.A >= 0
+                        ? this.Binder.ResolveTypeNode(vd.A, this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit)
+                        : (expectedTypeId > 0 && !this.Types.IsError(expectedTypeId)
+                            ? this.Types.UnwrapRef(expectedTypeId)
+                            : this.Types.TypeError);
+                    bool isDiscard = this.Interner != null && vd.NameId > 0 && this.Interner.Get(vd.NameId) == "_";
+                    int varSymId = 0;
+                    if (!isDiscard && this.curScope != null && vd.NameId > 0) {
+                        Symbol localSym = new Symbol(SymbolKind.Local, vd.NameId, vd.NameId, this.curMethodSymId, n.A);
+                        localSym.TypeId = varType;
+                        localSym.SlotIndex = this.nextLocalSlot;
+                        this.nextLocalSlot = this.nextLocalSlot + 1;
+                        varSymId = this.Symbols.AddSymbol(localSym);
+                        Scope targetOutScope = this.outVarScope != null ? this.outVarScope : this.curScope;
+                        targetOutScope.Declare(vd.NameId, varSymId);
+                        this.TrackLocal(varSymId, true);
+                    }
+                    this.RecordNode(n.A, varType, varSymId);
+                    result = this.Types.MakeRef(varType);
+                    break;
+                }
+                // Passing `out x` initializes x; mark assigned BEFORE checking operand to avoid false S0201!
+                if ((isOut || n.Op == TokenKind.KwRef) && n.A >= 0 && this.Arena.GetNode(n.A).Kind == AstKind.Ident && this.curScope != null) {
+                    int preSym = this.curScope.LookupChain(this.Arena.GetNode(n.A).NameId);
+                    if (preSym > 0 && this.IsFlowTrackedKind(preSym)) {
+                        if (isOut) { this.MarkAssigned(preSym, true); }
+                        this.SetLocalNonNull(preSym, false);
+                    }
+                }
+                int inner = this.CheckExpr(n.A, this.Types.UnwrapRef(expectedTypeId));
+                if (isOut && n.A >= 0 && this.Arena.GetNode(n.A).Kind == AstKind.Ident) {
+                    int outSym = this.NodeSymbols[n.A];
+                    if (outSym > 0) { this.MarkAssigned(outSym, true); }
+                }
+                result = this.Types.MakeRef(this.Types.UnwrapRef(inner));
+                break;
+            }
+            case AstKind.ThrowStmt:
+                this.CheckExpr(n.A, this.Types.TypeError);
+                result = expectedTypeId;
+                break;
+            case AstKind.RangeExpr:
+                if (n.A >= 0) { this.CheckExpr(n.A, this.Types.TypeI32); }
+                if (n.B >= 0) { this.CheckExpr(n.B, this.Types.TypeI32); }
+                result = this.Types.TypeObject;
+                break;
+            case AstKind.StackAllocExpr: {
+                int elemTy = this.Binder.ResolveTypeNode(n.A, this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit);
+                if (n.B >= 0) { this.CheckExpr(n.B, this.Types.TypeI32); }
+                result = this.Types.MakePtr(elemTy);
+                break;
+            }
+            case AstKind.TupleExpr: {
+                List<int> tupElems = new List<int>();
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    int et = this.Types.UnwrapRef(this.CheckExpr(this.Arena.GetChild(nodeId, i), this.Types.TypeError));
+                    tupElems.Add(et > 0 ? et : this.Types.TypeObject);
+                }
+                this.nodeTupleElemTypes[nodeId] = tupElems;
+                result = this.Types.TypeObject;
+                break;
+            }
+            case AstKind.SwitchExpr:
+                result = this.CheckSwitchExpr(nodeId, expectedTypeId);
+                break;
+            case AstKind.WithExpr: {
+                int targetType = this.Types.UnwrapRef(this.CheckExpr(n.A, expectedTypeId));
+                if (n.B >= 0 && targetType > 0 && !this.Types.IsError(targetType)) {
+                    this.CheckObjectInitializer(n.B, targetType);
+                }
+                result = targetType;
+                break;
+            }
+            case AstKind.QueryExpr:
+                result = this.CheckQueryExpr(nodeId, expectedTypeId);
+                break;
+            case AstKind.NamedArg:
+                result = this.CheckExpr(n.A, expectedTypeId);
+                break;
+            default:
+                result = this.Types.TypeError;
+                break;
+        }
+
+        this.RecordType(nodeId, result);
+        return result;
+    }
+
+    private int TypeOfIntLit(AstNode n) {
+        bool isUnsigned = (n.Flags & TokenFlags.Unsigned()) != 0;
+        bool isLong = (n.Flags & TokenFlags.Long()) != 0;
+        if (isUnsigned && isLong) { return this.Types.TypeU64; }
+        if (isLong) { return this.Types.TypeI64; }
+        if (isUnsigned) {
+            if (n.IntVal < 0L || n.IntVal > 4294967295L) { return this.Types.TypeU64; }
+            return this.Types.TypeU32;
+        }
+        bool isRadix = (n.Flags & (TokenFlags.Hex() | TokenFlags.Binary() | TokenFlags.Octal())) != 0;
+        if (isRadix && n.IntVal >= 0L && n.IntVal <= 4294967295L) {
+            return this.Types.TypeI32;
+        }
+        if (n.IntVal < 0L) {
+            return this.Types.TypeU64;
+        }
+        if (n.IntVal > 2147483647L || n.IntVal < -2147483648L) {
+            return this.Types.TypeI64;
+        }
+        return this.Types.TypeI32;
+    }
+
+    private int CheckCall(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        AstNode callee = this.Arena.GetNode(n.A);
+
+        // Explicit generic method type arguments `<T1, T2>` if present in n.B.
+        List<int> explicitMethodTypeArgs = null;
+        if (n.B >= 0) {
+            AstNode taList = this.Arena.GetNode(n.B);
+            if (n.ListLen == 0 && callee.Kind == AstKind.Ident && taList.ListLen == 2 &&
+                this.Interner != null && this.Interner.Get(callee.NameId) == "Vec") {
+                int c0 = this.Arena.GetChild(n.B, 0);
+                int c1 = this.Arena.GetChild(n.B, 1);
+                AstNode n0 = this.Arena.GetNode(c0);
+                int elemTy = this.Binder.ResolveTypeNode(c1, this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit);
+                int vecTy = 0;
+                if (n0.Kind == AstKind.TypeNamed && n0.NameId > 0) {
+                    int sym0 = this.Binder.ResolveTypeName(n0.NameId, this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit);
+                    if (sym0 > 0) {
+                        Symbol s0 = this.Symbols.GetSymbol(sym0);
+                        if (s0.Kind == SymbolKind.TypeParam && (s0.Flags & AstFlags.Const()) != 0) {
+                            vecTy = this.Types.MakeSimdVecParam(elemTy, sym0);
+                        }
+                    }
+                }
+                if (vecTy <= 0) {
+                    int lanes = (n0.Kind == AstKind.LitInt && n0.IntVal > 0L) ? (int)n0.IntVal : 4;
+                    vecTy = this.Types.MakeSimdVec(elemTy, lanes);
+                }
+                this.RecordType(nodeId, vecTy);
+                return vecTy;
+            }
+            explicitMethodTypeArgs = new List<int>();
+            for (int i = 0; i < taList.ListLen; i = i + 1) {
+                explicitMethodTypeArgs.Add(
+                    this.Binder.ResolveTypeNode(this.Arena.GetChild(n.B, i), this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit)
+                );
+            }
+            int genTypeExpr = this.Types.TypeError;
+            if (n.ListLen == 0 && this.TryResolveGenericTypeExpr(nodeId, explicitMethodTypeArgs, out genTypeExpr)) {
+                return genTypeExpr;
+            }
+        }
+
+        // Case A: `: base(...)` or `: this(...)` constructor chaining call.
+        if (callee.Kind == AstKind.BaseExpr || callee.Kind == AstKind.ThisExpr) {
+            int targetType = this.CheckExpr(n.A, this.Types.TypeError);
+            int targetSym = this.NodeSymbols[n.A];
+            int ctorSym = 0;
+            if (!this.HasNamedArgs(nodeId) || !this.TryCheckNamedNewObj(nodeId, targetType, out ctorSym)) {
+                List<int> argTypes = this.CheckArgListSimple(nodeId);
+                List<int> tpSyms = null;
+                List<int> tpArgs = null;
+                this.CollectOwnerGenericBindings(targetType, targetSym, out tpSyms, out tpArgs);
+                ctorSym = this.Symbols.ResolveCtorOverloadSubst(targetSym, argTypes, tpSyms, tpArgs, this.Types, this.CallArgumentModes(nodeId));
+            }
+            if (ctorSym > 0) {
+                this.RecordNode(nodeId, this.Types.TypeVoid, ctorSym);
+            }
+            return this.Types.TypeVoid;
+        }
+
+        // Case B: Member call `target.Method(args)`.
+        if (callee.Kind == AstKind.MemberAccess) {
+            int memberCallRet = this.CheckMemberCall(nodeId, n.A, explicitMethodTypeArgs);
+            return this.CheckAtomicTargetType(nodeId, explicitMethodTypeArgs, memberCallRet);
+        }
+
+        // Case C: Unqualified call `Method(args)` or `delegateVar(args)`.
+        if (callee.Kind == AstKind.Ident) {
+            int builtinRet = this.Types.TypeError;
+            if (this.TryCheckBuiltinGlobalCall(nodeId, callee.NameId, out builtinRet)) { return builtinRet; }
+            int localSym = this.curScope != null ? this.curScope.LookupChain(callee.NameId) : 0;
+            if (localSym > 0) {
+                Symbol ls = this.Symbols.GetSymbol(localSym);
+                if (ls.Kind == SymbolKind.Method) {
+                    int mtpCount = this.Symbols.GetTypeParamCount(localSym);
+                    List<int> argTypes = this.CheckArgListSimple(nodeId);
+                    int fnTid = ls.TypeId;
+                    if (mtpCount > 0) {
+                        List<int> mtpSyms = this.Symbols.GetTypeParamList(localSym);
+                        List<int> tArgs = (explicitMethodTypeArgs != null && explicitMethodTypeArgs.Count == mtpCount)
+                            ? explicitMethodTypeArgs
+                            : this.Symbols.InferMethodTypeArgsForCall(localSym, mtpSyms, argTypes, null, null, this.Types);
+                        fnTid = this.Types.SubstituteType(fnTid, mtpSyms, tArgs);
+                    }
+                    SemaType fti = this.Types.GetType(fnTid);
+                    int retTid = fti.Kind == TypeKind.Func ? fti.ElemTypeId : this.Types.TypeError;
+                    this.RecordNode(n.A, fnTid, localSym);
+                    this.RecordNode(nodeId, retTid, localSym);
+                    return retTid;
+                }
+                int fnType = this.CheckExpr(n.A, this.Types.TypeError);
+                return this.CheckCallableValueInvocation(nodeId, fnType);
+            }
+            if (this.curTypeSymId > 0) {
+                int memSym = this.Symbols.LookupValueMember(this.curTypeSymId, callee.NameId);
+                if (memSym > 0 && (this.ExtractFuncSignatureType(this.Symbols.GetSymbol(memSym).TypeId) > 0 || !this.HasCallableMethodCandidate(this.curTypeSymId, callee.NameId))) {
+                    int fieldFnType = this.CheckExpr(n.A, this.Types.TypeError);
+                    return this.CheckCallableValueInvocation(nodeId, fieldFnType);
+                }
+                List<int> curTpSyms = null;
+                List<int> curTpArgs = null;
+                int curTypeTid = this.Symbols.GetSymbol(this.curTypeSymId).TypeId;
+                this.CollectOwnerGenericBindings(curTypeTid, this.curTypeSymId, out curTpSyms, out curTpArgs);
+                return this.CheckMethodOverloadCall(nodeId, this.curTypeSymId, callee.NameId, curTpSyms, curTpArgs, explicitMethodTypeArgs, n.Span);
+            }
+        }
+
+        // Case D: General expression producing a delegate or Func value.
+        int exprFnType = this.CheckExpr(n.A, this.Types.TypeError);
+        return this.CheckCallableValueInvocation(nodeId, exprFnType);
+    }
+
+    private int CheckMemberCall(int callNodeId, int memberNodeId, List<int> methodTypeArgs) {
+        AstNode mem = this.Arena.GetNode(memberNodeId);
+        int recvType = this.CheckExpr(mem.A, this.Types.TypeError);
+        if (this.Types.IsError(recvType)) {
+            this.CheckArgListSimple(callNodeId);
+            return this.Types.TypeError;
+        }
+
+        recvType = this.TryRebindMethodAsTypeQualifier(mem.A, this.Types.UnwrapRef(recvType));
+        bool isNullCond = mem.Op == TokenKind.QuestionDot;
+        SemaType rti = this.Types.GetType(recvType);
+        if (rti.Kind != TypeKind.Nullable && mem.NameId == this.symGetValueOrDefault && mem.A >= 0 && this.NodeSymbols[mem.A] > 0) {
+            int declRecvTid = this.Symbols.GetSymbol(this.NodeSymbols[mem.A]).TypeId;
+            if (this.Types.GetType(declRecvTid).Kind == TypeKind.Nullable) {
+                recvType = declRecvTid;
+                rti = this.Types.GetType(recvType);
+            }
+        }
+        if (rti.Kind == TypeKind.Nullable) {
+            if (mem.NameId == this.symGetValueOrDefault) {
+                this.CheckArgListSimple(callNodeId);
+                return rti.ElemTypeId;
+            }
+            if (!isNullCond && !this.IsKnownNonNull(mem.A)) {
+                this.NullDiag("S0202", "calling method '." + this.Interner.Get(mem.NameId) + "' on possibly null value", mem.Span);
+            }
+            recvType = rti.ElemTypeId;
+            rti = this.Types.GetType(recvType);
+        }
+        if (!isNullCond && this.Types.IsReferenceType(recvType)) {
+            this.CheckNullReturnDeref(mem.A, mem.NameId, mem.Span);
+        }
+
+        // Built-in 0-arg `.ToString()` on primitives and enums bridges cleanly to System.Convert.ToString.
+        AstNode callNode = this.Arena.GetNode(callNodeId);
+        if (mem.NameId == this.symToString && callNode.ListLen == 0 &&
+            (this.Types.IsNumeric(recvType) || rti.Kind == TypeKind.Bool || rti.Kind == TypeKind.Char || rti.Kind == TypeKind.Enum)) {
+            int convSym = this.Symbols.LookupFullName(this.symSystemConvert);
+            if (convSym > 0) {
+                int argTid = recvType;
+                if (rti.Kind == TypeKind.I8 || rti.Kind == TypeKind.U8 || rti.Kind == TypeKind.I16 ||
+                    rti.Kind == TypeKind.U16 || rti.Kind == TypeKind.Enum) {
+                    argTid = this.Types.TypeI32;
+                }
+                List<int> convArgs = new List<int>();
+                convArgs.Add(argTid);
+                int toStrSym = this.Symbols.ResolveOverload(convSym, this.symToString, convArgs, this.Types);
+                if (toStrSym > 0) {
+                    this.RecordNode(callNodeId, this.Types.TypeString, toStrSym);
+                    return this.Types.TypeString;
+                }
+            }
+        }
+
+        int dlgRet = this.Types.TypeError;
+        if (this.TryCheckDelegateMemberCall(callNodeId, recvType, mem.NameId, isNullCond, out dlgRet)) { return dlgRet; }
+
+        int ownerSymId = this.ResolveNominalOwnerSym(recvType);
+        List<int> checkedArgs = null;
+        bool directResolved = false;
+        int retType = this.Types.TypeError;
+
+        if (ownerSymId > 0) {
+            // Invoke field/property as a callable value only when its type is callable (Delegate/Func).
+            // Non-callable properties (e.g. `List<T>.Count`) must not block extension methods (`nums.Count(x => ...)`).
+            int firstMem = this.Symbols.LookupValueMember(ownerSymId, mem.NameId);
+            if (firstMem > 0 && this.ExtractFuncSignatureType(this.Symbols.GetSymbol(firstMem).TypeId) > 0) {
+                int fieldType = this.CheckMemberAccess(memberNodeId, this.Types.TypeError);
+                return this.CheckCallableValueInvocation(callNodeId, fieldType);
+            }
+
+            List<int> ownerTpSyms = null;
+            List<int> ownerTpArgs = null;
+            this.CollectOwnerGenericBindings(recvType, ownerSymId, out ownerTpSyms, out ownerTpArgs);
+
+            List<int> cands = this.Symbols.LookupMembers(ownerSymId, mem.NameId);
+            bool preferInterpExt = cands.Count > 0 &&
+                !this.HasSafeInterpMemberCandidate(cands, callNode.ListLen) &&
+                this.HasSafeInterpExtensionCandidate(callNodeId, recvType, mem.NameId, callNode);
+            // A non-generic instance method cannot supply a lambda target type
+            // for an explicitly generic extension with the same name.
+            bool arityMatches = methodTypeArgs == null || methodTypeArgs.Count == 0 || this.IsStaticTypeExpr(mem.A);
+            for (int i = 0; !arityMatches && i < cands.Count; i++) {
+                arityMatches = this.Symbols.GetTypeParamCount(cands[i]) == methodTypeArgs.Count;
+            }
+            if (arityMatches && cands.Count > 0 && !preferInterpExt && this.HasCallableMethodCandidate(cands)) {
+                directResolved = this.TryCheckMethodOverloadCall(
+                    callNodeId, ownerSymId, mem.NameId, ownerTpSyms, ownerTpArgs, methodTypeArgs, mem.Span, cands,
+                    out retType, out checkedArgs
+                );
+                if (directResolved && this.NodeSymbols[callNodeId] > 0) {
+                    int calledSymId = this.NodeSymbols[callNodeId];
+                    Symbol calledSym = this.Symbols.GetSymbol(calledSymId);
+                    if (this.IsStaticTypeExpr(mem.A) && !calledSym.IsStatic() && calledSym.Kind == SymbolKind.Method) {
+                        Symbol ownS = this.Symbols.GetSymbol(ownerSymId);
+                        this.Diag.Error(
+                            "S0105",
+                            "cannot call instance method '" + this.Interner.Get(ownS.NameId) + "." +
+                            this.Interner.Get(calledSym.NameId) + "' via the type name",
+                            mem.Span
+                        );
+                    }
+                    this.RecordNode(memberNodeId, calledSym.TypeId, calledSymId);
+                    this.CheckSafeInterpolationBypass(callNodeId, ownerSymId, mem.NameId, calledSymId, cands, recvType);
+                    this.CheckSharedTableCallWidth(callNodeId, ownerSymId, mem.NameId);
+                    retType = this.ApplyCovariantThisReturn(calledSymId, recvType, retType);
+                    this.RecordType(callNodeId, retType);
+                }
+            }
+        }
+
+        if (!directResolved) {
+            if (checkedArgs == null) {
+                checkedArgs = this.CheckCallArgsForExtensionProbe(callNodeId, recvType, mem.NameId, methodTypeArgs);
+            }
+            bool fallbackMatched =
+                this.TryCheckNativeStaticIntrinsicCall(callNodeId, memberNodeId, ownerSymId, mem.NameId, checkedArgs, methodTypeArgs, out retType) ||
+                this.TryCheckBuiltinContainerMethodCall(memberNodeId, recvType, mem.NameId, checkedArgs, out retType) ||
+                this.TryCheckPrimitiveMethodCall(recvType, mem.A, mem.NameId, checkedArgs, out retType) ||
+                this.TryCheckUniversalObjectMethodCall(callNodeId, memberNodeId, recvType, mem.A, mem.NameId, checkedArgs, out retType) ||
+                this.TryCheckExtensionMethodCall(callNodeId, memberNodeId, recvType, mem.NameId, checkedArgs, methodTypeArgs, out retType);
+            if (!fallbackMatched) {
+                // Unconstrained TypeParam or open-generic method call with TypeParam args:
+                // defer resolution to monomorphization (matching Stage0 template semantics).
+                if (rti.Kind == TypeKind.TypeParam) {
+                    this.RecordNode(callNodeId, this.Types.TypeError, 0);
+                    return this.Types.TypeError;
+                }
+                bool inGenericTemplate = (this.curTypeSymId > 0 && this.Symbols.GetTypeParamCount(this.curTypeSymId) > 0) ||
+                    (this.curMethodSymId > 0 && this.Symbols.GetTypeParamCount(this.curMethodSymId) > 0);
+                if (inGenericTemplate && methodTypeArgs != null && methodTypeArgs.Count > 0) {
+                    int stubRet = methodTypeArgs.Count == 1 ? methodTypeArgs[0] : this.Types.TypeError;
+                    this.RecordNode(callNodeId, stubRet, 0);
+                    return stubRet;
+                }
+                if (ownerSymId <= 0) {
+                    this.Diag.Error("S0108", "type '" + this.Types.FormatType(recvType, this.Symbols, this.Interner) + "' has no method '" + this.Interner.Get(mem.NameId) + "'", mem.Span);
+                    return this.Types.TypeError;
+                }
+                this.EmitNoMatchingOverload(ownerSymId, mem.NameId, checkedArgs.Count, mem.Span);
+                return this.Types.TypeError;
+            }
+        }
+
+        if (isNullCond && this.Types.IsValueType(retType) && retType != this.Types.TypeVoid) {
+            retType = this.Types.MakeNullable(retType);
+        }
+        return retType;
+    }
+
+    private int ApplyCovariantThisReturn(int methodSymId, int recvType, int retType) {
+        if (methodSymId <= 0 || recvType <= 0 || retType <= 0) { return retType; }
+        if (recvType == retType) { return retType; }
+        Symbol ms = this.Symbols.GetSymbol(methodSymId);
+        if (ms.Kind != SymbolKind.Method || ms.IsStatic() || ms.ParentSymId <= 0 || ms.AstNodeId < 0) { return retType; }
+        int ownerTid = this.Symbols.GetSymbol(ms.ParentSymId).TypeId;
+        if (ownerTid != retType) { return retType; }
+        if (!this.Types.IsAssignable(retType, recvType, this.Symbols)) { return retType; }
+        AstNode mn = this.Arena.GetNode(ms.AstNodeId);
+        if (mn.B < 0) { return retType; }
+        if (this.BodyReturnsThis(mn.B)) {
+            return recvType;
+        }
+        return retType;
+    }
+
+    private bool BodyReturnsThis(int bodyNodeId) {
+        if (bodyNodeId < 0) { return false; }
+        AstNode bn = this.Arena.GetNode(bodyNodeId);
+        if (bn.Kind == AstKind.ThisExpr) { return true; }
+        if (bn.Kind != AstKind.Block || bn.ListLen == 0) { return false; }
+        bool sawReturn = false;
+        for (int i = 0; i < bn.ListLen; i = i + 1) {
+            int sid = this.Arena.GetChild(bodyNodeId, i);
+            AstNode sn = this.Arena.GetNode(sid);
+            if (sn.Kind == AstKind.ReturnStmt) {
+                if (sn.A < 0 || this.Arena.GetNode(sn.A).Kind != AstKind.ThisExpr) { return false; }
+                sawReturn = true;
+            }
+        }
+        return sawReturn;
+    }
+
+    private int LookupNamespaceMember(int fullNameId) {
+        int typeSym = this.Symbols.LookupFullName(fullNameId);
+        return typeSym > 0 ? typeSym : this.Symbols.LookupNamespace(fullNameId);
+    }
+
+    private int TryResolveQualifiedTailType(int prefixNodeId, int typeNameId) {
+        List<int> cands = null;
+        if (!this.Symbols.GlobalByName.TryGetValue(typeNameId, out cands) || cands == null || cands.Count == 0) {
+            return 0;
+        }
+        // Build dotted prefix from MemberAccess/Ident chain; bail if root is a local/param/field/type.
+        List<string> segs = new List<string>();
+        int cur = prefixNodeId;
+        while (cur >= 0) {
+            AstNode cn = this.Arena.GetNode(cur);
+            if (cn.Kind == AstKind.MemberAccess && cn.NameId > 0) {
+                segs.Add(this.Interner.Get(cn.NameId));
+                cur = cn.A;
+            } else if (cn.Kind == AstKind.Ident && cn.NameId > 0) {
+                if (this.curScope != null && this.curScope.LookupChain(cn.NameId) > 0) { return 0; }
+                if (this.curTypeSymId > 0 && this.Symbols.LookupMember(this.curTypeSymId, cn.NameId) > 0) { return 0; }
+                // Exact `Namespace.Type` or `Type.Nested` should resolve through normal path unless prefix fails.
+                segs.Add(this.Interner.Get(cn.NameId));
+                break;
+            } else {
+                return 0;
+            }
+        }
+        if (segs.Count == 0) { return 0; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = segs.Count - 1; i >= 0; i = i - 1) {
+            if (sb.Length > 0) { sb.Append("."); }
+            sb.Append(segs[i]);
+        }
+        string prefix = sb.ToString();
+        // Preserve an exact namespace segment (e.g. Gui.Component.Chart) even
+        // when that namespace also declares a same-named child type.
+        int qualifiedId = this.Interner.Intern(prefix + "." + this.Interner.Get(typeNameId));
+        if (this.LookupNamespaceMember(qualifiedId) > 0) { return 0; }
+        // A real type prefix must use regular member lookup before considering a namespace.
+        if (this.Symbols.LookupFullName(this.Interner.Intern(prefix)) > 0) { return 0; }
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            Symbol ts = this.Symbols.GetSymbol(cands[i]);
+            if (!ts.IsTypeSymbol() || ts.ParentSymId <= 0) { continue; }
+            Symbol parent = this.Symbols.GetSymbol(ts.ParentSymId);
+            if (parent.Kind != SymbolKind.Namespace || parent.FullNameId <= 0) { continue; }
+            string tNs = this.Interner.Get(parent.FullNameId);
+            if (prefix == tNs || prefix.StartsWith(tNs + ".") || tNs.StartsWith(prefix + ".") ||
+                tNs.EndsWith("." + prefix)) {
+                return cands[i];
+            }
+        }
+        return 0;
+    }
+
+    private void EmitNoMatchingOverload(int ownerSymId, int methodNameId, int argCount, SourceSpan errSpan) {
+        string badMeth = this.Interner.Get(methodNameId);
+        string sugMeth = "";
+        if (TypoSuggester.ShouldSuggest(this.Diag) && this.Symbols.LookupMember(ownerSymId, methodNameId) <= 0) {
+            sugMeth = TypoSuggester.SuggestMember(badMeth, ownerSymId, this.Symbols, this.Interner, true);
+        }
+        TypoSuggester.EmitErrorWithSuggestion(
+            this.Diag,
+            "S0114",
+            "no matching overload for '" + badMeth + "' with " + Convert.ToString(argCount) + " argument(s)",
+            sugMeth,
+            TypoSuggester.TrailingDotIdentSpan(errSpan, badMeth),
+            TypoSuggester.TrailingIdentSpan(errSpan, badMeth)
+        );
+    }
+
+    // Local declarations and members take precedence. Only unqualified calls
+    // can use imported methods, and instance methods must not enter the set.
+    private void AddStaticUsingMethods(int nameId, List<int> candidates) {
+        for (int i = 0; i < this.curUnit.StaticUsingTypes.Count; i++) {
+            int owner = this.Binder.ResolveTypeName(this.curUnit.StaticUsingTypes[i], this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit);
+            if (owner <= 0) { continue; }
+            List<int> members = this.Symbols.LookupMembers(owner, nameId);
+            for (int j = 0; j < members.Count; j++) {
+                Symbol member = this.Symbols.GetSymbol(members[j]);
+                if (member.Kind == SymbolKind.Method && member.IsStatic() && !candidates.Contains(members[j])) {
+                    candidates.Add(members[j]);
+                }
+            }
+        }
+    }
+
+    private int ResolveStaticUsingCall(List<int> candidates, List<int> args, List<int> typeArgs, List<int> modes) {
+        int best = 0;
+        int bestScore = 1000000;
+        for (int i = 0; i < candidates.Count; i++) {
+            int score = this.Symbols.ScoreMethodCandidate(candidates[i], args, null, null, typeArgs, this.Types, 0, modes);
+            if (score < 0 || score > bestScore) { continue; }
+            best = score == bestScore ? 0 : candidates[i];
+            bestScore = score;
+        }
+        return best;
+    }
+
+    private int CheckMethodOverloadCall(
+        int callNodeId,
+        int ownerSymId,
+        int methodNameId,
+        List<int> ownerTpSyms,
+        List<int> ownerTpArgs,
+        List<int> methodTypeArgs,
+        SourceSpan errSpan
+    ) {
+        int retType = this.Types.TypeError;
+        List<int> argTypes = null;
+        List<int> cands = this.Symbols.LookupMembers(ownerSymId, methodNameId);
+        // 静态导入可在解析期间追加其他类型的方法。诊断只检查实际选中的类型。
+        bool needOwner = cands.Count == 0;
+        if (this.TryCheckMethodOverloadCall(callNodeId, ownerSymId, methodNameId, ownerTpSyms, ownerTpArgs, methodTypeArgs, errSpan, cands, out retType, out argTypes)) {
+            int calledSymId = this.NodeSymbols[callNodeId];
+            if (calledSymId > 0) {
+                if (needOwner) {
+                    ownerSymId = this.Symbols.GetSymbol(calledSymId).ParentSymId;
+                    cands = this.Symbols.LookupMembers(ownerSymId, methodNameId);
+                }
+                this.CheckSafeInterpolationBypass(callNodeId, ownerSymId, methodNameId, calledSymId, cands, 0);
+            }
+            return retType;
+        }
+        if (!this.curIsStatic && ownerSymId > 0) {
+            int curTid = this.Symbols.GetSymbol(ownerSymId).TypeId;
+            AstNode cn = this.Arena.GetNode(callNodeId);
+            if (this.TryCheckUniversalObjectMethodCall(callNodeId, cn.A, curTid, -1, methodNameId, argTypes, out retType)) {
+                return retType;
+            }
+        }
+        this.EmitNoMatchingOverload(ownerSymId, methodNameId, argTypes != null ? argTypes.Count : 0, errSpan);
+        return this.Types.TypeError;
+    }
+
+    private bool TryCheckMethodOverloadCall(
+        int callNodeId,
+        int ownerSymId,
+        int methodNameId,
+        List<int> ownerTpSyms,
+        List<int> ownerTpArgs,
+        List<int> methodTypeArgs,
+        SourceSpan errSpan,
+        List<int> candidates,
+        out int outRetType,
+        out List<int> outArgTypes
+    ) {
+        outRetType = this.Types.TypeError;
+        outArgTypes = null;
+        AstNode callNode = this.Arena.GetNode(callNodeId);
+
+        // Variadic native C function-pointer invocation & callback intrinsics:
+        // System.NativeMemory.Invoke<TRet>(nint fnPtr, args...), InvokeVoid(nint fnPtr, args...),
+        // InvokeWithCC<TRet>(string cc, nint fnPtr, args...), InvokeVoidWithCC(string cc, nint fnPtr, args...),
+        // and FunctionPointer(staticCallbackMethod).
+        if (candidates.Count > 0 && ownerSymId > 0) {
+            Symbol ownerSym = this.Symbols.GetSymbol(ownerSymId);
+            string ownerFull = ownerSym.FullNameId > 0 ? this.Interner.Get(ownerSym.FullNameId) : "";
+            string mName = this.Interner.Get(methodNameId);
+            if (ownerFull == "System.NativeMemory" &&
+                (mName == "Invoke" || mName == "InvokeVoid" || mName == "InvokeWithCC" || mName == "InvokeVoidWithCC")) {
+                List<int> natArgTypes = new List<int>();
+                for (int i = 0; i < callNode.ListLen; i = i + 1) {
+                    int argNodeId = this.Arena.GetChild(callNodeId, i);
+                    natArgTypes.Add(this.CheckExpr(argNodeId, this.Types.TypeError));
+                }
+                outArgTypes = natArgTypes;
+                bool withCc = mName == "InvokeWithCC" || mName == "InvokeVoidWithCC";
+                bool isVoid = mName == "InvokeVoid" || mName == "InvokeVoidWithCC";
+                int minArgs = withCc ? 2 : 1;
+                if (natArgTypes.Count < minArgs) {
+                    this.Diag.Error(
+                        "S0114",
+                        withCc
+                            ? "NativeMemory." + mName + " requires at least 2 arguments (calling convention and function pointer)"
+                            : "NativeMemory." + mName + " requires at least 1 argument (function pointer)",
+                        errSpan
+                    );
+                    return true;
+                }
+                int intrSym = candidates[0];
+                int natRet = isVoid
+                    ? this.Types.TypeVoid
+                    : (methodTypeArgs != null && methodTypeArgs.Count > 0 ? methodTypeArgs[0] : this.Types.TypeNInt);
+                this.RecordNode(callNodeId, natRet, intrSym);
+                outRetType = natRet;
+                return true;
+            }
+            if (ownerFull == "System.NativeMemory" && mName == "FunctionPointer") {
+                List<int> fpArgTypes = new List<int>();
+                for (int i = 0; i < callNode.ListLen; i = i + 1) {
+                    int argNodeId = this.Arena.GetChild(callNodeId, i);
+                    fpArgTypes.Add(this.CheckExpr(argNodeId, this.Types.TypeError));
+                }
+                outArgTypes = fpArgTypes;
+                if (fpArgTypes.Count != 1) {
+                    this.Diag.Error("S0114", "NativeMemory.FunctionPointer expects exactly 1 argument (a static callback method)", errSpan);
+                    return true;
+                }
+                int targetArgId = this.Arena.GetChild(callNodeId, 0);
+                int targetSymId = targetArgId >= 0 && targetArgId < this.NodeSymbols.Length ? this.NodeSymbols[targetArgId] : 0;
+                if (targetSymId <= 0) {
+                    this.Diag.Error("S0114", "NativeMemory.FunctionPointer argument must reference a static [Export], [UnmanagedCallersOnly], or [DllImport] method", errSpan);
+                    return true;
+                }
+                Symbol targetSym = this.Symbols.GetSymbol(targetSymId);
+                if (targetSym.Kind != SymbolKind.Method || !targetSym.IsStatic()) {
+                    this.Diag.Error("S0114", "NativeMemory.FunctionPointer argument must reference a static method", errSpan);
+                    return true;
+                }
+                if (this.Symbols.GetTypeParamCount(targetSymId) > 0) {
+                    this.Diag.Error("S0114", "NativeMemory.FunctionPointer does not support generic methods", errSpan);
+                    return true;
+                }
+                int allowedMask = SymExtraFlags.Export() | SymExtraFlags.UnmanagedCallersOnly() | SymExtraFlags.DllImport();
+                if ((targetSym.ExtraFlags & allowedMask) == 0) {
+                    this.Diag.Error(
+                        "S0114",
+                        "NativeMemory.FunctionPointer target '" + this.Interner.Get(targetSym.NameId) + "' must be marked [Export], [UnmanagedCallersOnly], or [DllImport]",
+                        errSpan
+                    );
+                    return true;
+                }
+                int intrSym = candidates[0];
+                this.RecordNode(callNodeId, this.Types.TypeNInt, intrSym);
+                outRetType = this.Types.TypeNInt;
+                return true;
+            }
+        }
+
+        bool imported = false;
+        if (candidates.Count == 0 && this.curUnit != null && this.curUnit.StaticUsingTypes.Count > 0 &&
+            this.Arena.GetNode(callNode.A).Kind == AstKind.Ident) {
+            this.AddStaticUsingMethods(methodNameId, candidates);
+            if (candidates.Count > 0) {
+                imported = true;
+                ownerTpSyms = null;
+                ownerTpArgs = null;
+            }
+        }
+        if (this.HasNamedArgs(callNodeId)) {
+            return this.TryCheckNamedMethodCall(callNodeId, candidates, ownerTpSyms, ownerTpArgs, methodTypeArgs, out outRetType, out outArgTypes);
+        }
+
+        int singleCandidate = 0;
+        int matchCount = 0;
+        List<int> matchedCands = new List<int>();
+        bool hasExplicitMethodTArgs = methodTypeArgs != null && methodTypeArgs.Count > 0;
+        for (int i = 0; i < candidates.Count; i = i + 1) {
+            Symbol cs = this.Symbols.GetSymbol(candidates[i]);
+            bool isCall = cs.Kind == SymbolKind.Method || (cs.Kind == SymbolKind.EnumMember && this.Symbols.GetParamCount(candidates[i]) > 0);
+            if (isCall && this.Symbols.GetParamCount(candidates[i]) == callNode.ListLen &&
+                (!hasExplicitMethodTArgs || this.Symbols.GetTypeParamCount(candidates[i]) == methodTypeArgs.Count)) {
+                singleCandidate = candidates[i];
+                matchCount = matchCount + 1;
+                matchedCands.Add(candidates[i]);
+            }
+        }
+
+        List<int> argTypes = new List<int>();
+        for (int i = 0; i < callNode.ListLen; i = i + 1) {
+            int argNodeId = this.Arena.GetChild(callNodeId, i);
+            int expectedArg = this.Types.TypeError;
+            if (matchCount == 1 && singleCandidate > 0) {
+                Symbol ps = this.Symbols.GetSymbol(this.Symbols.GetParam(singleCandidate, i));
+                expectedArg = this.Types.SubstituteType(ps.TypeId, ownerTpSyms, ownerTpArgs);
+                if (hasExplicitMethodTArgs) {
+                    expectedArg = this.Types.SubstituteType(expectedArg, this.Symbols.GetTypeParamList(singleCandidate), methodTypeArgs);
+                } else if (this.Symbols.GetTypeParamCount(singleCandidate) > 0 && argTypes.Count > 0) {
+                    List<int> mtpSymsPref = this.Symbols.GetTypeParamList(singleCandidate);
+                    List<int> prefInf = this.Symbols.InferMethodTypeArgsForCall(singleCandidate, mtpSymsPref, argTypes, ownerTpSyms, ownerTpArgs, this.Types);
+                    this.FillMissingInferredTypeArgs(singleCandidate, mtpSymsPref, prefInf, argTypes, ownerTpSyms, ownerTpArgs);
+                    expectedArg = this.Types.SubstituteType(expectedArg, mtpSymsPref, prefInf);
+                }
+                if (ps.Kind == SymbolKind.Param && (ps.Flags & AstFlags.Out()) != 0 && this.curScope != null) {
+                    this.MarkOutArgAssigned(argNodeId);
+                }
+            } else if (matchCount > 1) {
+                expectedArg = this.InferExpectedArgFromCandidates(matchedCands, i, argNodeId, ownerTpSyms, ownerTpArgs, methodTypeArgs, argTypes);
+            }
+            argTypes.Add(this.CheckExpr(argNodeId, expectedArg));
+        }
+        outArgTypes = argTypes;
+
+        List<int> modes = this.CallArgumentModes(callNodeId);
+        int resolved = imported ? this.ResolveStaticUsingCall(candidates, argTypes, methodTypeArgs, modes) :
+            this.Symbols.ResolveOverloadSubst(ownerSymId, methodNameId, argTypes, ownerTpSyms, ownerTpArgs, methodTypeArgs, this.Types, modes);
+        if (resolved <= 0) {
+            if (this.TryEmitRefOutWidthMismatch(callNodeId, matchedCands, argTypes, ownerTpSyms, ownerTpArgs, methodTypeArgs)) {
+                outRetType = this.Types.TypeError;
+                return true;
+            }
+            return false;
+        }
+
+        Symbol ms = this.Symbols.GetSymbol(resolved);
+        if (imported) { ownerSymId = ms.ParentSymId; }
+        this.CheckTaskDelegateMethodGroupCall(callNodeId, ownerSymId, methodNameId);
+        this.CheckMethodGroupArgsAgainstParams(callNodeId, resolved, ownerTpSyms, ownerTpArgs, methodTypeArgs);
+        int funcType = this.Types.SubstituteType(ms.TypeId, ownerTpSyms, ownerTpArgs);
+        if (methodTypeArgs != null && methodTypeArgs.Count > 0) {
+            List<int> mtpSyms = this.Symbols.GetTypeParamList(resolved);
+            this.Binder.CheckTypeParamNewConstraints(resolved, methodTypeArgs, callNode.Span);
+            funcType = this.Types.SubstituteType(funcType, mtpSyms, methodTypeArgs);
+        } else if (this.Symbols.GetTypeParamCount(resolved) > 0) {
+            List<int> mtpSyms = this.Symbols.GetTypeParamList(resolved);
+            List<int> inferredArgs = this.Symbols.InferMethodTypeArgsForCall(resolved, mtpSyms, argTypes, ownerTpSyms, ownerTpArgs, this.Types);
+            this.FillMissingInferredTypeArgs(resolved, mtpSyms, inferredArgs, argTypes, ownerTpSyms, ownerTpArgs);
+            this.Binder.CheckTypeParamNewConstraints(resolved, inferredArgs, callNode.Span);
+            funcType = this.Types.SubstituteType(funcType, mtpSyms, inferredArgs);
+        }
+        int retType = this.Types.GetType(funcType).Kind == TypeKind.Func ? this.Types.GetType(funcType).ElemTypeId : this.Types.TypeError;
+        this.RecordNode(callNodeId, retType, resolved);
+        List<int> callTup = this.ResolveTupleElementTypesForSymbol(resolved);
+        if (callTup != null) {
+            this.nodeTupleElemTypes[callNodeId] = callTup;
+        }
+        outRetType = retType;
+        return true;
+    }
+
+    private int CheckCallableValueInvocation(int callNodeId, int callableTypeId) {
+        AstNode callNode = this.Arena.GetNode(callNodeId);
+        int funcTypeId = this.ExtractFuncSignatureType(callableTypeId);
+        if (funcTypeId <= 0) {
+            int opCallRet = this.Types.TypeError;
+            if (this.TryCheckCallableOpCall(callNodeId, callableTypeId, out opCallRet)) {
+                return opCallRet;
+            }
+            this.CheckArgListSimple(callNodeId);
+            if (!this.Types.IsError(callableTypeId)) {
+                this.Diag.Error("S0115", "value of type '" + this.Types.FormatType(callableTypeId, this.Symbols, this.Interner) + "' is not callable", callNode.Span);
+            }
+            return this.Types.TypeError;
+        }
+
+        SemaType fti = this.Types.GetType(funcTypeId);
+        if (callNode.ListLen != fti.ArgLen) {
+            this.Diag.Error(
+                "S0114",
+                "expected " + Convert.ToString(fti.ArgLen) + " argument(s), found " + Convert.ToString(callNode.ListLen),
+                callNode.Span
+            );
+        }
+        for (int i = 0; i < callNode.ListLen; i = i + 1) {
+            int expected = i < fti.ArgLen ? this.Types.GetTypeArg(funcTypeId, i) : this.Types.TypeError;
+            int argNodeId = this.Arena.GetChild(callNodeId, i);
+            int at = this.CheckExpr(argNodeId, expected);
+            if (i < fti.ArgLen && !this.IsAssignableExpr(expected, argNodeId, at)) {
+                this.Diag.Error("S0110", "argument type mismatch in delegate/function call", this.Arena.GetNode(argNodeId).Span);
+            }
+        }
+        return fti.ElemTypeId;
+    }
+
+    private List<int> CheckArgListSimple(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        List<int> argTypes = new List<int>();
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            argTypes.Add(this.CheckExpr(this.Arena.GetChild(nodeId, i), this.Types.TypeError));
+        }
+        return argTypes;
+    }
+
+    private int CheckUnary(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int opType = this.Types.UnwrapRef(this.CheckExpr(n.A, this.Types.TypeError));
+        if (!this.curIsAsync) {
+            this.CheckAsyncSuspendOutsideAsync(n.A, n.Span);
+        }
+        if (this.Types.IsError(opType)) { return this.Types.TypeError; }
+
+        if (n.Op == TokenKind.PlusPlus || n.Op == TokenKind.MinusMinus || n.Op == TokenKind.Amp) {
+            this.CheckWritablePlace(n.A, "modify or take a mutable address of");
+        }
+        if (n.Op != TokenKind.Amp && n.Op != TokenKind.Star) {
+            int unaryOpRet = this.Types.TypeError;
+            if (this.TryResolveUnaryOperator(nodeId, n.Op, opType, out unaryOpRet)) { return unaryOpRet; }
+            if (this.TryCheckNullableUnary(n.Op, opType, out unaryOpRet)) { return unaryOpRet; }
+        }
+
+        switch (n.Op) {
+            case TokenKind.Question:
+                return this.CheckTryPostfix(opType, n.Span);
+            case TokenKind.Bang:
+                if (opType != this.Types.TypeBool) {
+                    if (!this.TryEmitMissingAwaitError(this.Types.TypeBool, n.A, opType)) {
+                        this.Diag.Error("S0116", "operator '!' requires operand of type 'bool'", n.Span);
+                    }
+                }
+                return this.Types.TypeBool;
+            case TokenKind.Plus:
+            case TokenKind.Minus:
+                if (this.Types.GetType(opType).Kind == TypeKind.SimdVec ||
+                    this.Types.GetType(opType).Kind == TypeKind.TypeParam) {
+                    return opType;
+                }
+                if (!this.Types.IsNumeric(opType)) {
+                    this.Diag.Error("S0116", "unary numeric operator requires numeric operand", n.Span);
+                    return this.Types.TypeError;
+                }
+                if (n.Op == TokenKind.Minus && n.A >= 0) {
+                    AstNode operand = this.Arena.GetNode(n.A);
+                    if (operand.Kind == AstKind.LitInt && operand.IntVal == -9223372036854775807L - 1L) {
+                        return this.Types.TypeI64;
+                    }
+                }
+                return this.Types.CommonNumericType(opType, opType);
+            case TokenKind.Tilde:
+                if (this.Types.GetType(opType).Kind == TypeKind.SimdVec) {
+                    return opType;
+                }
+                if (!this.Types.IsInteger(opType) && this.Types.GetType(opType).Kind != TypeKind.Enum) {
+                    this.Diag.Error("S0116", "operator '~' requires integer operand", n.Span);
+                    return this.Types.TypeError;
+                }
+                return this.Types.GetType(opType).Kind == TypeKind.Enum ? opType : this.Types.CommonNumericType(opType, opType);
+            case TokenKind.PlusPlus:
+            case TokenKind.MinusMinus:
+                if (!this.Types.IsNumeric(opType) && this.Types.GetType(opType).Kind != TypeKind.Ptr) {
+                    this.Diag.Error("S0116", "increment/decrement requires numeric or pointer operand", n.Span);
+                    return this.Types.TypeError;
+                }
+                return opType;
+            case TokenKind.Amp:
+                return this.Types.MakePtr(this.Types.UnwrapRef(opType));
+            case TokenKind.Star: {
+                SemaType pti = this.Types.GetType(opType);
+                if (pti.Kind != TypeKind.Ptr) {
+                    this.Diag.Error("S0116", "cannot dereference non-pointer type '" + this.Types.FormatType(opType, this.Symbols, this.Interner) + "'", n.Span);
+                    return this.Types.TypeError;
+                }
+                return pti.ElemTypeId;
+            }
+            default:
+                return opType;
+        }
+    }
+
+    private int CheckBinary(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int lhs = this.Types.UnwrapRef(this.CheckExpr(n.A, this.Types.TypeError));
+        int rhs = this.Types.TypeError;
+        if (n.Op == TokenKind.AmpAmp || n.Op == TokenKind.PipePipe) {
+            FlowBitset savedNn = this.SnapshotNonNull();
+            List<int> narrow = new List<int>();
+            if (n.Op == TokenKind.AmpAmp) { this.CollectNonNullGuardSyms(n.A, narrow); }
+            else { this.CollectNullGuardSyms(n.A, narrow); }
+            for (int i = 0; i < narrow.Count; i = i + 1) { this.MarkNonNull(narrow[i]); }
+            rhs = this.Types.UnwrapRef(this.CheckExpr(n.B, this.Types.TypeError));
+            this.RestoreNonNull(savedNn);
+        } else {
+            rhs = this.Types.UnwrapRef(this.CheckExpr(n.B, this.Types.TypeError));
+        }
+        if (this.Types.IsError(lhs) || this.Types.IsError(rhs)) { return this.Types.TypeError; }
+
+        if (n.Op != TokenKind.AmpAmp && n.Op != TokenKind.PipePipe && n.Op != TokenKind.QuestionQuestion) {
+            int binOpRet = this.Types.TypeError;
+            if (this.TryResolveBinaryOperator(nodeId, n.Op, lhs, rhs, out binOpRet)) { return binOpRet; }
+            if (this.TryCheckNullableBinary(n.Op, lhs, rhs, out binOpRet)) { return binOpRet; }
+            if (lhs == rhs && this.Types.GetType(lhs).Kind == TypeKind.SimdVec) {
+                if (n.Op == TokenKind.Plus || n.Op == TokenKind.Minus || n.Op == TokenKind.Star || n.Op == TokenKind.Slash ||
+                    n.Op == TokenKind.Amp || n.Op == TokenKind.Pipe || n.Op == TokenKind.Caret) {
+                    return lhs;
+                }
+            }
+            if (this.Types.GetType(lhs).Kind == TypeKind.TypeParam || this.Types.GetType(rhs).Kind == TypeKind.TypeParam) {
+                if (n.Op == TokenKind.Plus || n.Op == TokenKind.Minus || n.Op == TokenKind.Star ||
+                    n.Op == TokenKind.Slash || n.Op == TokenKind.Percent) {
+                    return this.Types.GetType(lhs).Kind == TypeKind.TypeParam ? lhs : rhs;
+                }
+                if (n.Op == TokenKind.Less || n.Op == TokenKind.LessEq ||
+                    n.Op == TokenKind.Greater || n.Op == TokenKind.GreaterEq ||
+                    n.Op == TokenKind.EqEq || n.Op == TokenKind.BangEq) {
+                    return this.Types.TypeBool;
+                }
+            }
+        }
+
+        switch (n.Op) {
+            case TokenKind.AmpAmp:
+            case TokenKind.PipePipe:
+                if (lhs != this.Types.TypeBool || rhs != this.Types.TypeBool) {
+                    this.Diag.Error("S0116", "logical operator requires 'bool' operands", n.Span);
+                }
+                return this.Types.TypeBool;
+            case TokenKind.EqEq:
+            case TokenKind.BangEq: {
+                if (this.CheckBindingDirectCompare(lhs, rhs, n.Span)) {
+                    return this.Types.TypeBool;
+                }
+                bool lNumEnum = this.Types.IsNumeric(lhs) || this.Types.GetType(lhs).Kind == TypeKind.Enum;
+                bool rNumEnum = this.Types.IsNumeric(rhs) || this.Types.GetType(rhs).Kind == TypeKind.Enum;
+                if (!this.Types.IsAssignable(lhs, rhs, this.Symbols) &&
+                    !this.Types.IsAssignable(rhs, lhs, this.Symbols) &&
+                    !(lNumEnum && rNumEnum)) {
+                    this.Diag.Error(
+                        "S0116",
+                        "cannot compare '" + this.Types.FormatType(lhs, this.Symbols, this.Interner) +
+                        "' and '" + this.Types.FormatType(rhs, this.Symbols, this.Interner) + "'",
+                        n.Span
+                    );
+                } else {
+                    this.CheckMixedSignCompare(lhs, rhs, n.A, n.B, n.Span);
+                }
+                return this.Types.TypeBool;
+            }
+            case TokenKind.Less:
+            case TokenKind.LessEq:
+            case TokenKind.Greater:
+            case TokenKind.GreaterEq: {
+                TypeKind lk = this.Types.GetType(lhs).Kind;
+                TypeKind rk = this.Types.GetType(rhs).Kind;
+                if (lhs == this.Types.TypeString && rhs == this.Types.TypeString) { return this.Types.TypeBool; }
+                bool lOk = this.Types.IsNumeric(lhs) || lk == TypeKind.Ptr || lk == TypeKind.TypeParam || lk == TypeKind.Enum;
+                bool rOk = this.Types.IsNumeric(rhs) || rk == TypeKind.Ptr || rk == TypeKind.TypeParam || rk == TypeKind.Enum;
+                if (!lOk || !rOk) {
+                    this.Diag.Error("S0116", "relational comparison requires numeric or pointer operands", n.Span);
+                } else {
+                    this.CheckMixedSignCompare(lhs, rhs, n.A, n.B, n.Span);
+                }
+                return this.Types.TypeBool;
+            }
+            case TokenKind.Plus:
+                if (lhs == this.Types.TypeString || rhs == this.Types.TypeString) {
+                    int other = lhs == this.Types.TypeString ? rhs : lhs;
+                    this.CheckStringConcatOperand(other, n.Span);
+                    return this.Types.TypeString;
+                }
+                if (this.Types.GetType(lhs).Kind == TypeKind.Ptr && this.Types.IsInteger(rhs)) { return lhs; }
+                return this.RequireNumericBinary(lhs, rhs, n.Span);
+            case TokenKind.Minus:
+                if (this.Types.GetType(lhs).Kind == TypeKind.Ptr && this.Types.IsInteger(rhs)) { return lhs; }
+                if (this.Types.GetType(lhs).Kind == TypeKind.Ptr && this.Types.GetType(rhs).Kind == TypeKind.Ptr) { return this.Types.TypeNInt; }
+                return this.RequireNumericBinary(lhs, rhs, n.Span);
+            case TokenKind.Star:
+            case TokenKind.Slash:
+            case TokenKind.Percent:
+                return this.RequireNumericBinary(lhs, rhs, n.Span);
+            case TokenKind.Amp:
+            case TokenKind.Pipe:
+            case TokenKind.Caret:
+                if (lhs == this.Types.TypeBool && rhs == this.Types.TypeBool) { return this.Types.TypeBool; }
+                if (this.Types.GetType(lhs).Kind == TypeKind.Enum && lhs == rhs) { return lhs; }
+                if (this.Types.IsInteger(lhs) && this.Types.IsInteger(rhs)) { return this.Types.CommonNumericType(lhs, rhs); }
+                this.Diag.Error("S0116", "bitwise operator requires integer or bool operands", n.Span);
+                return this.Types.TypeError;
+            case TokenKind.LessLess:
+            case TokenKind.GreaterGreater:
+            case TokenKind.GreaterGreaterGreater:
+                if (this.Types.GetType(lhs).Kind == TypeKind.SimdVec && this.Types.IsInteger(rhs)) {
+                    return lhs;
+                }
+                if (!this.Types.IsInteger(lhs) || !this.Types.IsInteger(rhs)) {
+                    this.Diag.Error("S0116", "shift operator requires integer operands", n.Span);
+                    return this.Types.TypeError;
+                }
+                return this.Types.CommonNumericType(lhs, lhs);
+            case TokenKind.QuestionQuestion: {
+                int unwrapped = this.Types.UnwrapNullable(lhs);
+                if (this.Types.IsAssignable(unwrapped, rhs, this.Symbols)) { return unwrapped; }
+                if (this.Types.IsAssignable(rhs, unwrapped, this.Symbols)) { return rhs; }
+                return unwrapped;
+            }
+            default:
+                return this.Types.TypeError;
+        }
+    }
+
+    private int RequireNumericBinary(int lhs, int rhs, SourceSpan span) {
+        int common = this.Types.CommonNumericType(lhs, rhs);
+        if (this.Types.IsError(common)) {
+            this.Diag.Error(
+                "S0116",
+                "arithmetic operator cannot be applied to '" + this.Types.FormatType(lhs, this.Symbols, this.Interner) +
+                "' and '" + this.Types.FormatType(rhs, this.Symbols, this.Interner) + "'",
+                span
+            );
+        }
+        return common;
+    }
+
+    private int CheckAssign(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        // Tuple deconstruction assignment: `var (a, b) = expr;` or `(int x, int y) = expr;`.
+        if (n.Op == TokenKind.Eq && n.A >= 0 && this.Arena.GetNode(n.A).Kind == AstKind.NodeList) {
+            return this.CheckTupleDeconAssign(nodeId);
+        }
+        // Discard assignment `_ = expr;` when `_` is not a declared identifier in scope.
+        if (n.Op == TokenKind.Eq && n.A >= 0 && this.Arena.GetNode(n.A).Kind == AstKind.Ident &&
+            this.Interner != null && this.Interner.Get(this.Arena.GetNode(n.A).NameId) == "_" &&
+            (this.curScope == null || this.curScope.LookupChain(this.Arena.GetNode(n.A).NameId) <= 0)) {
+            int discRhs = this.Types.UnwrapRef(this.CheckExpr(n.B, this.Types.TypeError));
+            this.RecordNode(n.A, discRhs, 0);
+            return discRhs;
+        }
+        // Suppress read diagnostics while resolving the assignment target.
+        // Its old assignment state still applies while evaluating the RHS.
+        int assignedTarget = 0;
+        bool targetWasAssigned = false;
+        if (n.Op == TokenKind.Eq && n.A >= 0 && this.Arena.GetNode(n.A).Kind == AstKind.Ident && this.curScope != null) {
+            int preSym = this.curScope.LookupChain(this.Arena.GetNode(n.A).NameId);
+            if (preSym > 0) {
+                if (this.IsFlowTrackedKind(preSym)) {
+                    assignedTarget = preSym;
+                    targetWasAssigned = this.IsDefinitelyAssigned(preSym);
+                    this.MarkAssigned(preSym, true);
+                }
+                this.SetLocalNonNull(preSym, false);
+            }
+        }
+
+        // Deconstruction `(a, b) = ...` assigns every identifier element.
+        if (n.Op == TokenKind.Eq && n.A >= 0 && this.Arena.GetNode(n.A).Kind == AstKind.TupleExpr) {
+            this.MarkTupleTargetsAssigned(n.A);
+        }
+        // A plain index assignment may select op_index_set instead of the reader.
+        bool indexWrite = n.Op == TokenKind.Eq && n.A >= 0 && this.Arena.GetNode(n.A).Kind == AstKind.IndexAccess;
+        int lhsType = indexWrite ? this.CheckIndexAccess(n.A) : this.CheckExpr(n.A, this.Types.TypeError);
+        if (indexWrite) { this.RecordType(n.A, lhsType); }
+        lhsType = this.Types.UnwrapRef(lhsType);
+        if (assignedTarget > 0) { this.MarkAssigned(assignedTarget, targetWasAssigned); }
+        this.CheckWritablePlace(n.A, "assign to");
+        this.CheckSpanIndexWriteGuard(n.A, n.Span);
+        int rhsExpected = n.Op == TokenKind.Eq ? lhsType : this.InferCompoundAssignRhsExpectedType(n.Op, lhsType);
+        int rhsType = this.Types.UnwrapRef(this.CheckExpr(n.B, rhsExpected));
+
+        if (n.Op == TokenKind.Eq) {
+            this.CheckValueMove(n.B);
+            this.CheckBindingTargetBorrow(n.A, n.B, n.Span);
+            this.CheckThisClosureAssignCycle(n.A, n.B, n.Span);
+            if (assignedTarget > 0) {
+                this.MarkAssigned(assignedTarget, true);
+                int nullCallSym = 0;
+                if (this.exprNullableCallSym.TryGetValue(n.B, out nullCallSym) && nullCallSym > 0) {
+                    this.localNullableOriginSym[assignedTarget] = nullCallSym;
+                } else {
+                    this.localNullableOriginSym.Remove(assignedTarget);
+                }
+                this.localTernaryGuardSyms.Remove(assignedTarget);
+                this.RecordTernaryNullDep(assignedTarget, n.B);
+                if (lhsType == this.Types.TypeString && this.IsUnsafeStringExpr(n.B)) {
+                    this.unsafeStringLocals.Add(assignedTarget);
+                } else {
+                    this.unsafeStringLocals.Remove(assignedTarget);
+                }
+            }
+            bool isOpIndexSet = this.TryCheckOpIndexSet(nodeId, n.A, rhsType);
+            if (indexWrite && !isOpIndexSet) {
+                this.CheckMemberAccessibility(this.NodeSymbols[n.A], this.Arena.GetNode(n.A).Span);
+            }
+            if (!isOpIndexSet && !this.IsAssignableExpr(lhsType, n.B, rhsType)) {
+                if (!this.TryEmitMissingAwaitError(lhsType, n.B, rhsType)) {
+                    this.Diag.Error(
+                        "S0110",
+                        "cannot assign value of type '" + this.Types.FormatType(rhsType, this.Symbols, this.Interner) +
+                        "' to target of type '" + this.Types.FormatType(lhsType, this.Symbols, this.Interner) + "'",
+                        n.Span
+                    );
+                }
+            }
+        } else if (n.Op == TokenKind.PlusEq && lhsType == this.Types.TypeString) {
+            // String compound concatenation accepts any value.
+            if (assignedTarget > 0 && !this.IsPureConstStringExpr(n.B)) {
+                this.unsafeStringLocals.Add(assignedTarget);
+            }
+        } else if (n.Op == TokenKind.QuestionQuestionEq) {
+            int unwrapped = this.Types.UnwrapNullable(lhsType);
+            if (this.Types.IsValueType(lhsType) && !this.Types.IsNullableType(lhsType)) {
+                this.Diag.Error("S0110", "left-hand side of '??=' must be nullable", n.Span);
+            } else if (!this.Types.IsAssignable(unwrapped, rhsType, this.Symbols) && !this.IsAssignableExpr(lhsType, n.B, rhsType)) {
+                this.Diag.Error("S0110", "incompatible right-hand side for '??='", n.Span);
+            } else if (unwrapped != lhsType && this.Types.IsValueType(unwrapped) && this.IsAssignableExpr(unwrapped, n.B, rhsType)) {
+                return unwrapped;
+            }
+        } else {
+            int effLhs = this.Types.UnwrapNullable(lhsType);
+            if ((n.Op == TokenKind.PlusEq || n.Op == TokenKind.MinusEq) && this.ExtractFuncSignatureType(effLhs) > 0) {
+                this.Diag.Error("S0116", "delegates are single-cast; use UiEvent for multicast", n.Span);
+            } else if (!this.Types.IsError(effLhs) && !this.Types.IsError(rhsType) &&
+                !this.Types.IsNumeric(effLhs) && this.Types.GetType(effLhs).Kind != TypeKind.Enum &&
+                this.Types.GetType(effLhs).Kind != TypeKind.Ptr &&
+                !this.TryCheckCompoundAssignOperator(nodeId, n.Op, effLhs, rhsType, n.B)) {
+                this.Diag.Error("S0116", "compound assignment requires numeric, enum, or pointer target", n.Span);
+            }
+        }
+        return lhsType;
+    }
+
+    private int CheckTernary(int nodeId, int expectedTypeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int condType = this.Types.UnwrapRef(this.CheckExpr(n.A, this.Types.TypeBool));
+        this.CheckConditionType(n.A, condType, "ternary");
+        int branchExpected = this.Types.UnwrapRef(expectedTypeId);
+        FlowBitset savedNn = this.SnapshotNonNull();
+        List<int> thenNn = new List<int>();
+        this.CollectNonNullGuardSyms(n.A, thenNn);
+        for (int i = 0; i < thenNn.Count; i = i + 1) { this.MarkNonNull(thenNn[i]); }
+        int thenType = this.Types.UnwrapRef(this.CheckExpr(n.B, branchExpected));
+        this.RestoreNonNull(savedNn);
+        List<int> elseNn = new List<int>();
+        this.CollectNullGuardSyms(n.A, elseNn);
+        for (int i = 0; i < elseNn.Count; i = i + 1) { this.MarkNonNull(elseNn[i]); }
+        int elseType = this.Types.UnwrapRef(this.CheckExpr(n.C, branchExpected));
+        this.RestoreNonNull(savedNn);
+        if (this.Types.IsError(thenType)) { return elseType; }
+        if (this.Types.IsError(elseType)) { return thenType; }
+        if (thenType == elseType) { return thenType; }
+        if (this.Types.IsNumeric(thenType) && this.Types.IsNumeric(elseType)) {
+            return this.Types.CommonNumericType(thenType, elseType);
+        }
+        if (this.Types.IsAssignable(thenType, elseType, this.Symbols)) { return thenType; }
+        if (this.Types.IsAssignable(elseType, thenType, this.Symbols)) { return elseType; }
+        if (!this.Types.IsError(expectedTypeId) &&
+            this.Types.IsAssignable(expectedTypeId, thenType, this.Symbols) &&
+            this.Types.IsAssignable(expectedTypeId, elseType, this.Symbols)) {
+            return expectedTypeId;
+        }
+        // Common base class inference for two sibling class types.
+        SemaType tti = this.Types.GetType(thenType);
+        SemaType eti = this.Types.GetType(elseType);
+        if (tti.Kind == TypeKind.Class && eti.Kind == TypeKind.Class && tti.SymId > 0 && eti.SymId > 0) {
+            int curBase = this.Symbols.GetSymbol(tti.SymId).BaseSymId;
+            while (curBase > 0) {
+                int baseTid = this.Symbols.GetSymbol(curBase).TypeId;
+                if (this.Types.IsAssignable(baseTid, elseType, this.Symbols)) {
+                    return baseTid;
+                }
+                curBase = this.Symbols.GetSymbol(curBase).BaseSymId;
+            }
+        }
+        this.Diag.Error(
+            "S0117",
+            "incompatible ternary branch types '" + this.Types.FormatType(thenType, this.Symbols, this.Interner) +
+            "' and '" + this.Types.FormatType(elseType, this.Symbols, this.Interner) + "'",
+            n.Span
+        );
+        return this.Types.TypeError;
+    }
+
+    private int CheckIndexAccess(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int targetType = this.CheckExpr(n.A, this.Types.TypeError);
+        List<int> idxTypes = this.CheckArgListSimple(nodeId);
+        if (this.Types.IsError(targetType)) { return this.Types.TypeError; }
+
+        targetType = this.Types.UnwrapRef(targetType);
+        bool isNullCond = n.Op == TokenKind.QuestionDot;
+        SemaType ti = this.Types.GetType(targetType);
+        if (ti.Kind == TypeKind.Nullable) {
+            targetType = ti.ElemTypeId;
+            ti = this.Types.GetType(targetType);
+        }
+
+        if (ti.Kind == TypeKind.Array || ti.Kind == TypeKind.InlineArray) {
+            for (int i = 0; i < idxTypes.Count; i = i + 1) {
+                int idxT = this.Types.UnwrapRef(idxTypes[i]);
+                if (!this.Types.IsError(idxT) && !this.Types.IsInteger(idxT)) {
+                    this.Diag.Error("S0118", "array index must be an integer type", this.Arena.GetNode(this.Arena.GetChild(nodeId, i)).Span);
+                }
+            }
+            return isNullCond && this.Types.IsValueType(ti.ElemTypeId) ? this.Types.MakeNullable(ti.ElemTypeId) : ti.ElemTypeId;
+        }
+        if (ti.Kind == TypeKind.String) {
+            return isNullCond ? this.Types.MakeNullable(this.Types.TypeChar) : this.Types.TypeChar;
+        }
+        if (ti.Kind == TypeKind.Ptr || ti.Kind == TypeKind.SimdVec) {
+            return ti.ElemTypeId;
+        }
+
+        // Span<T>[i] and ReadOnlySpan<T>[i] built-in indexing.
+        int spanElem = 0;
+        bool spanRo = false;
+        if (this.Types.IsSpanType(targetType, out spanElem, out spanRo)) {
+            for (int i = 0; i < idxTypes.Count; i = i + 1) {
+                int idxT = this.Types.UnwrapRef(idxTypes[i]);
+                if (!this.Types.IsError(idxT) && !this.Types.IsInteger(idxT)) {
+                    this.Diag.Error("S0118", "span index must be an integer type", this.Arena.GetNode(this.Arena.GetChild(nodeId, i)).Span);
+                }
+            }
+            return isNullCond && this.Types.IsValueType(spanElem) ? this.Types.MakeNullable(spanElem) : spanElem;
+        }
+
+        // Custom indexer property `this[]` on nominal or generic types (e.g. List<T>[i], Dictionary<K,V>[k]).
+        int ownerSym = this.ResolveNominalOwnerSym(targetType);
+        if (ownerSym > 0) {
+            int idxProp = this.ResolveIndexerOverload(ownerSym, targetType, idxTypes);
+            if (idxProp > 0) {
+                int elemType = this.Symbols.GetSymbol(idxProp).TypeId;
+                if (ti.Kind == TypeKind.GenericInst) {
+                    elemType = this.Types.SubstituteType(elemType, this.Symbols.GetTypeParamList(ownerSym), this.Types.GetTypeArgs(targetType));
+                }
+                if (isNullCond && this.Types.IsValueType(elemType)) { elemType = this.Types.MakeNullable(elemType); }
+                this.RecordNode(nodeId, elemType, idxProp);
+                return elemType;
+            }
+        }
+
+        int opIdxElem = this.Types.TypeError;
+        if (this.TryCheckOpIndex(nodeId, targetType, idxTypes, out opIdxElem)) { return opIdxElem; }
+
+        this.Diag.Error("S0118", "cannot apply indexing to type '" + this.Types.FormatType(targetType, this.Symbols, this.Interner) + "'", n.Span);
+        return this.Types.TypeError;
+    }
+
+    // Prefer exact index argument types over implicit conversions.
+    private int ResolveIndexerOverload(int ownerSym, int targetType, List<int> idxTypes) {
+        List<int> cands = this.Symbols.LookupMembers(ownerSym, this.symIndexer);
+        if (cands.Count == 0) { return 0; }
+        SemaType ti = this.Types.GetType(targetType);
+        List<int> tpSyms = ti.Kind == TypeKind.GenericInst ? this.Symbols.GetTypeParamList(ownerSym) : null;
+        List<int> tpArgs = ti.Kind == TypeKind.GenericInst ? this.Types.GetTypeArgs(targetType) : null;
+        int best = 0;
+        int bestScore = 1 << 30;
+        for (int c = 0; c < cands.Count; c = c + 1) {
+            int cand = cands[c];
+            if (this.Symbols.GetParamCount(cand) != idxTypes.Count) { continue; }
+            int score = 0;
+            for (int i = 0; i < idxTypes.Count && score >= 0; i = i + 1) {
+                int pt = this.Symbols.GetSymbol(this.Symbols.GetParam(cand, i)).TypeId;
+                if (tpSyms != null) { pt = this.Types.SubstituteType(pt, tpSyms, tpArgs); }
+                int at = this.Types.UnwrapRef(idxTypes[i]);
+                pt = this.Types.UnwrapRef(pt);
+                if (pt == at) { continue; }
+                if (this.Types.IsError(at)) { score = score + 5; continue; }
+                if (this.Types.IsAssignable(pt, at, this.Symbols)) { score = score + 1; } else { score = -1; }
+            }
+            if (score >= 0 && score < bestScore) { best = cand; bestScore = score; }
+        }
+        return best;
+    }
+
+    private void CheckRequiredMembers(int typeSym, int init, SourceSpan span) {
+        for (int depth = 0; typeSym > 0 && depth < 64; depth++) {
+            int count = this.Symbols.GetMemberCount(typeSym);
+            for (int i = 0; i < count; i++) {
+                Symbol member = this.Symbols.GetSymbol(this.Symbols.GetMember(typeSym, i));
+                if ((member.Flags & AstFlags.Required()) == 0 || member.IsStatic() ||
+                    (member.Kind != SymbolKind.Field && member.Kind != SymbolKind.Property)) { continue; }
+                bool supplied = false;
+                if (init >= 0) {
+                    AstNode items = this.Arena.GetNode(init);
+                    for (int j = 0; j < items.ListLen; j++) {
+                        AstNode item = this.Arena.GetNode(this.Arena.GetChild(init, j));
+                        if (item.Kind == AstKind.Assign && item.A >= 0 && this.Arena.GetNode(item.A).NameId == member.NameId) {
+                            supplied = true;
+                            break;
+                        }
+                    }
+                }
+                if (!supplied) {
+                    this.Diag.Error("S0110", "required member '" + this.Interner.Get(member.NameId) + "' must be set in the object initializer", span);
+                }
+            }
+            typeSym = this.Symbols.GetSymbol(typeSym).BaseSymId;
+        }
+    }
+
+    private int CheckNewObj(int nodeId, int expectedTypeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Op == TokenKind.KwNew && n.D >= 0) {
+            int owner = this.Binder.ResolveTypeName(n.NameId, this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit);
+            if (owner <= 0) { this.Diag.Error("S0010", "cannot resolve anonymous object shape", n.Span); return this.Types.TypeError; }
+            int type = this.Symbols.GetSymbol(owner).TypeId;
+            AstNode fields = this.Arena.GetNode(n.B);
+            List<int> args = new List<int>();
+            for (int i = 0; i < fields.ListLen; i++) {
+                int fieldId = this.Arena.GetChild(n.B, i);
+                AstNode field = this.Arena.GetNode(fieldId);
+                int member = this.Symbols.LookupValueMember(owner, this.Arena.GetNode(field.A).NameId);
+                int fieldType = this.Types.UnwrapRef(this.CheckExpr(field.B, this.Types.TypeError));
+                this.RecordNode(field.A, fieldType, member);
+                this.RecordNode(fieldId, fieldType, member);
+                args.Add(fieldType);
+            }
+            if (args.Count > 0) { type = this.Types.MakeGenericInst(type, args); }
+            this.RecordType(n.B, type);
+            return type;
+        }
+        // Factory-call object/collection initializer: `Panel.Row() { Children = { a, b } }`.
+        if (n.A >= 0 && this.Arena.GetNode(n.A).Kind == AstKind.Call) {
+            int callType = this.CheckExpr(n.A, expectedTypeId);
+            if (n.B >= 0) {
+                this.CheckObjectInitializer(n.B, callType);
+            }
+            this.RecordNode(nodeId, callType, this.NodeSymbols[n.A]);
+            return callType;
+        }
+        int objType = n.A >= 0
+            ? this.Binder.ResolveTypeNode(n.A, this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit)
+            : expectedTypeId;
+
+        int namedCtorSym = 0;
+        bool usedNamedArgs = this.HasNamedArgs(nodeId) && this.TryCheckNamedNewObj(nodeId, objType, out namedCtorSym);
+        List<int> argTypes = usedNamedArgs ? null : this.CheckNewObjArgsWithExpected(nodeId, objType);
+        if (n.B >= 0) {
+            this.CheckObjectInitializer(n.B, objType);
+        }
+
+        if (this.Types.IsError(objType)) { return this.Types.TypeError; }
+        SemaType ti = this.Types.GetType(objType);
+        this.CheckRequiredMembers(ti.SymId, n.B, n.Span);
+        if (ti.Kind == TypeKind.TypeParam) {
+            Symbol tps = ti.SymId > 0 ? this.Symbols.GetSymbol(ti.SymId) : new Symbol(SymbolKind.Invalid, 0, 0, 0, -1);
+            if ((tps.Flags & AstFlags.NewModifier()) == 0) {
+                this.Diag.Error("E2057", "cannot instantiate a type parameter '" + this.Types.FormatType(objType, this.Symbols, this.Interner) + "'", n.Span);
+            }
+            return objType;
+        }
+        int typeSym = ti.SymId;
+
+        if (typeSym <= 0 && (ti.Kind == TypeKind.String || (this.IsPrimitiveBuiltinType(objType) && argTypes.Count > 0))) {
+            this.Diag.Error("E2016", "the builtin type '" + this.Types.FormatType(objType, this.Symbols, this.Interner) + "' has no constructor", n.Span);
+            return objType;
+        }
+
+        if (typeSym > 0) {
+            Symbol ts = this.Symbols.GetSymbol(typeSym);
+            if ((ts.Flags & AstFlags.Abstract()) != 0 || ts.Kind == SymbolKind.Interface) {
+                this.Diag.Error("S0119", "cannot instantiate abstract type or interface '" + this.Interner.Get(ts.NameId) + "'", n.Span);
+                return objType;
+            }
+            if (usedNamedArgs) {
+                this.CheckMemberAccessibility(namedCtorSym, n.Span);
+                this.RecordNode(nodeId, objType, namedCtorSym);
+                return objType;
+            }
+            List<int> tpSyms = ti.Kind == TypeKind.GenericInst ? this.Symbols.GetTypeParamList(typeSym) : null;
+            List<int> tpArgs = ti.Kind == TypeKind.GenericInst ? this.Types.GetTypeArgs(objType) : null;
+            int ctorSym = this.Symbols.ResolveCtorOverloadSubst(typeSym, argTypes, tpSyms, tpArgs, this.Types, this.CallArgumentModes(nodeId));
+            if (ctorSym > 0) {
+                this.CheckMemberAccessibility(ctorSym, n.Span);
+                this.RecordNode(nodeId, objType, ctorSym);
+            } else if (argTypes.Count > 0 || this.HasAnyExplicitCtor(typeSym)) {
+                // Structs keep an implicit parameterless default allocation.
+                if (!(ts.Kind == SymbolKind.Struct && argTypes.Count == 0)) {
+                    this.Diag.Error(
+                        "E2018",
+                        "no constructor of '" + this.Types.FormatType(objType, this.Symbols, this.Interner) +
+                        "' takes " + Convert.ToString(argTypes.Count) + " argument(s)",
+                        n.Span
+                    );
+                }
+            }
+        }
+        return objType;
+    }
+
+    private bool HasAnyExplicitCtor(int typeSymId) {
+        int mCount = this.Symbols.GetMemberCount(typeSymId);
+        for (int i = 0; i < mCount; i = i + 1) {
+            Symbol ms = this.Symbols.GetSymbol(this.Symbols.GetMember(typeSymId, i));
+            if (ms.Kind == SymbolKind.Ctor && !ms.IsStatic()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private int CheckNewArray(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int elemType = n.A >= 0
+            ? this.Binder.ResolveTypeNode(n.A, this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit)
+            : this.Types.TypeError;
+
+        if (n.B >= 0) {
+            int sizeType = this.Types.UnwrapRef(this.CheckExpr(n.B, this.Types.TypeI32));
+            if (!this.Types.IsError(sizeType) && !this.Types.IsInteger(sizeType)) {
+                this.Diag.Error("S0118", "array length must be an integer type", this.Arena.GetNode(n.B).Span);
+            }
+        }
+        if (n.C >= 0) {
+            AstNode extraDims = this.Arena.GetNode(n.C);
+            for (int d = 0; d < extraDims.ListLen; d = d + 1) {
+                int dimNode = this.Arena.GetChild(n.C, d);
+                int dimType = this.Types.UnwrapRef(this.CheckExpr(dimNode, this.Types.TypeI32));
+                if (!this.Types.IsError(dimType) && !this.Types.IsInteger(dimType)) {
+                    this.Diag.Error("S0118", "array length must be an integer type", this.Arena.GetNode(dimNode).Span);
+                }
+            }
+        }
+
+        if (n.ListLen > 0 && n.IntVal <= 1L && n.B >= 0) {
+            AstNode dimNode = this.Arena.GetNode(n.B);
+            if (dimNode.Kind == AstKind.LitInt && dimNode.IntVal >= 0L && (long)n.ListLen != dimNode.IntVal) {
+                this.Diag.Error(
+                    "E2060",
+                    "array initializer has " + Convert.ToString(n.ListLen) +
+                    " element(s) but the dimensions describe " + Convert.ToString(dimNode.IntVal),
+                    n.Span
+                );
+            }
+        }
+        int rank = n.IntVal > 1L ? (int)n.IntVal : 1;
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int elNode = this.Arena.GetChild(nodeId, i);
+            bool isNestedRow = rank > 1 && this.Arena.GetNode(elNode).Kind == AstKind.ArrayInit;
+            int et = isNestedRow ? this.CheckMultiDimArrayElem(elNode, elemType) : this.CheckExpr(elNode, elemType);
+            if (!isNestedRow) {
+                if (this.Types.IsError(elemType) && !this.Types.IsError(et)) {
+                    elemType = et;
+                } else if (!this.Types.IsError(elemType) && !this.IsAssignableExpr(elemType, elNode, et)) {
+                    this.Diag.Error("S0110", "array initializer element type mismatch", this.Arena.GetNode(elNode).Span);
+                }
+            }
+        }
+        return this.Types.MakeArray(elemType, rank);
+    }
+
+    private int CheckMultiDimArrayElem(int elNode, int elemType) {
+        AstNode en = this.Arena.GetNode(elNode);
+        if (en.Kind != AstKind.ArrayInit) {
+            return this.CheckExpr(elNode, elemType);
+        }
+        int inferred = elemType;
+        for (int i = 0; i < en.ListLen; i = i + 1) {
+            int subId = this.Arena.GetChild(elNode, i);
+            int et = this.CheckMultiDimArrayElem(subId, elemType);
+            if (this.Types.IsError(inferred) && !this.Types.IsError(et)) {
+                inferred = et;
+            } else if (!this.Types.IsError(inferred) && !this.IsAssignableExpr(inferred, subId, et)) {
+                this.Diag.Error("S0110", "array initializer element type mismatch", this.Arena.GetNode(subId).Span);
+            }
+        }
+        int rowType = this.Types.MakeArray(inferred, 1);
+        this.RecordNode(elNode, rowType, 0);
+        return rowType;
+    }
+
+    private int CheckArrayInit(int nodeId, int expectedTypeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int expectedElem = this.Types.TypeError;
+        if (expectedTypeId > 0 && this.Types.GetType(expectedTypeId).Kind == TypeKind.Array) {
+            expectedElem = this.Types.GetType(expectedTypeId).ElemTypeId;
+        }
+        int inferredElem = expectedElem;
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int child = this.Arena.GetChild(nodeId, i);
+            AstNode item = this.Arena.GetNode(child);
+            int et = this.Types.TypeError;
+            if (item.Kind == AstKind.RangeExpr) {
+                if (item.A >= 0 || item.B < 0) {
+                    this.Diag.Error("S0115", "expected a spread operand after '..'", item.Span);
+                    continue;
+                }
+                int source = this.Types.UnwrapRef(this.CheckExpr(item.B, this.Types.TypeError));
+                SemaType seq = this.Types.GetType(source);
+                if (seq.Kind == TypeKind.Array && seq.Rank <= 1) { et = seq.ElemTypeId; }
+                else if (seq.Kind == TypeKind.GenericInst && seq.ArgLen == 1 && seq.SymId > 0 &&
+                    this.Interner.Get(this.Symbols.GetSymbol(seq.SymId).FullNameId) == "System.Collections.Generic.List") {
+                    et = this.Types.GetTypeArg(source, 0);
+                } else { this.Diag.Error("S0115", "spread requires a one-dimensional array or List<T>", item.Span); }
+                int destination = expectedElem;
+                if (expectedTypeId > 0 && this.Types.GetType(expectedTypeId).Kind == TypeKind.GenericInst) {
+                    destination = this.Types.GetTypeArg(expectedTypeId, 0);
+                }
+                if (!this.Types.IsError(destination) && et != destination) {
+                    this.Diag.Error("S0110", "spread element type does not match the destination", item.Span);
+                }
+                this.RecordType(child, source);
+            } else { et = this.CheckExpr(child, expectedElem); }
+            if (this.Types.IsError(inferredElem) && !this.Types.IsError(et)) {
+                inferredElem = et;
+            }
+        }
+        if (n.Op == TokenKind.LBrace && (expectedTypeId <= 0 || this.Types.GetType(expectedTypeId).Kind != TypeKind.Array)) {
+            this.Diag.Error("S0115", "collection member initializer is only allowed inside an object initializer", n.Span);
+            return this.Types.TypeError;
+        }
+        if (expectedTypeId > 0 && this.Types.GetType(expectedTypeId).Kind != TypeKind.Array) {
+            return expectedTypeId;
+        }
+        return this.Types.MakeArray(inferredElem, 1);
+    }
+
+    private int CheckCast(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int targetType = this.Binder.ResolveTypeNode(n.A, this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit);
+        int srcType = this.Types.UnwrapRef(this.CheckExpr(n.B, targetType));
+        if (!this.Types.IsError(targetType) && !this.Types.IsError(srcType) &&
+            !this.Types.CanExplicitCast(srcType, targetType, this.Symbols)) {
+            this.Diag.Error(
+                "S0124",
+                "cannot cast from '" + this.Types.FormatType(srcType, this.Symbols, this.Interner) +
+                "' to '" + this.Types.FormatType(targetType, this.Symbols, this.Interner) + "'",
+                n.Span
+            );
+        }
+        return targetType;
+    }
+
+    private int CheckAsExpr(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        this.CheckExpr(n.A, this.Types.TypeError);
+        int targetType = this.Binder.ResolveTypeNode(n.B, this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit);
+        if (!this.Types.IsError(targetType) && this.Types.IsValueType(targetType) && !this.Types.IsNullableType(targetType)) {
+            this.Diag.Error("S0125", "'as' operator requires a reference or nullable type", n.Span);
+        }
+        return targetType;
+    }
+
+    private int CheckAwaitExpr(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (this.lambdaScope != null && !this.curIsAsync) {
+            this.Diag.Error("E3032", "'await' requires an async lambda", n.Span);
+        }
+        if (this.lockDepth > 0) {
+            this.Diag.Error("S0131", "cannot 'await' inside the body of a 'lock' statement; use AsyncLock instead", n.Span);
+        }
+        int opType = this.Types.UnwrapRef(this.CheckExpr(n.A, this.Types.TypeError));
+        if (!this.curIsAsync) {
+            this.CheckAsyncSuspendOutsideAsync(n.A, n.Span);
+        }
+        if (this.Types.IsError(opType)) { return this.Types.TypeError; }
+        SemaType ti = this.Types.GetType(opType);
+        if (ti.Kind == TypeKind.Task) { return ti.ElemTypeId; }
+        int customRes = this.Types.TypeError;
+        if (this.TryCheckCustomAwaiter(opType, out customRes)) { return customRes; }
+        // Zan also permits awaiting native blocking calls and scheduler handles.
+        AstNode operand = this.Arena.GetNode(n.A);
+        if (operand.Kind == AstKind.Call && this.NodeSymbols[n.A] > 0) {
+            Symbol method = this.Symbols.GetSymbol(this.NodeSymbols[n.A]);
+            if (method.ParentSymId > 0 && this.Interner.Get(this.Symbols.GetSymbol(method.ParentSymId).FullNameId) == "System.Task") {
+                string methodName = this.Interner.Get(method.NameId);
+                if (methodName == "WaitAll" || methodName == "WaitAny" || methodName == "Wait") {
+                    this.Diag.Error("S0116", "cannot await a synchronous wait; use Task.WhenAll, Task.WhenAny or await the task directly", n.Span);
+                }
+            }
+        } else if (operand.Kind != AstKind.Call && ti.Kind != TypeKind.I64) {
+            this.Diag.Error("S0116", "expression is not awaitable", n.Span);
+        }
+        return opType;
+    }
+
+    private int CheckLambdaExpr(int nodeId, int expectedTypeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int expectedFunc = this.ExtractFuncSignatureType(expectedTypeId);
+        SemaType expFti = expectedFunc > 0 ? this.Types.GetType(expectedFunc) : this.Types.GetType(0);
+
+        Scope savedScope = this.curScope;
+        int savedRet = this.curReturnTypeId;
+        bool savedAsync = this.curIsAsync;
+        int savedLoop = this.loopDepth;
+        int savedSwitch = this.switchDepth;
+        int savedLock = this.lockDepth;
+        Scope savedLambdaScope = this.lambdaScope;
+        Scope savedBoundary = this.staticLambdaBoundary;
+        bool wasStatic = this.curIsStatic;
+        List<int> savedLambdaOuts = this.curOutParams;
+        this.curOutParams = null;
+
+        this.curScope = new Scope(savedScope, this.curMethodSymId);
+        this.lambdaScope = this.curScope;
+        if ((n.Flags & AstFlags.Static()) != 0) {
+            this.staticLambdaBoundary = this.curScope;
+            this.curIsStatic = true;
+        }
+        this.curIsAsync = (n.Flags & AstFlags.Async()) != 0;
+        this.loopDepth = 0;
+        this.switchDepth = 0;
+        this.lockDepth = 0;
+
+        List<int> paramTypes = new List<int>();
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int pNodeId = this.Arena.GetChild(nodeId, i);
+            AstNode pn = this.Arena.GetNode(pNodeId);
+            int pType = this.Types.TypeError;
+            if (pn.A >= 0) {
+                pType = this.Binder.ResolveTypeNode(pn.A, this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit);
+            } else if (expectedFunc > 0 && i < expFti.ArgLen) {
+                pType = this.Types.GetTypeArg(expectedFunc, i);
+            } else {
+                this.Diag.Error("S0127", "cannot infer type of lambda parameter '" + this.Interner.Get(pn.NameId) + "'", pn.Span);
+            }
+            Symbol ps = new Symbol(SymbolKind.Param, pn.NameId, pn.NameId, this.curMethodSymId, pNodeId);
+            ps.TypeId = pType;
+            ps.SlotIndex = this.nextLocalSlot;
+            this.nextLocalSlot = this.nextLocalSlot + 1;
+            int pid = this.Symbols.AddSymbol(ps);
+            this.curScope.Declare(pn.NameId, pid);
+            this.TrackLocal(pid, true);
+            this.RecordNode(pNodeId, pType, pid);
+            paramTypes.Add(pType);
+        }
+
+        AstNode body = this.Arena.GetNode(n.A);
+
+        // B-ID65: Explicit expression-tree lambda `(ExprNode x) => ...` / `(Expr<T> x) => ...`.
+        // Body member expressions (`x.age > 18`) are lowered to ExprNode factory calls in MIR,
+        // not checked against ExprNode's own fields.
+        if (n.ListLen == 1 && body.Kind != AstKind.Block && paramTypes.Count == 1) {
+            AstNode p0Node = this.Arena.GetNode(this.Arena.GetChild(nodeId, 0));
+            if (p0Node.A >= 0 && this.IsExprTreeType(paramTypes[0])) {
+                this.CheckExprTreeLambdaBody(n.A, p0Node.NameId, savedScope);
+                this.curScope = savedScope;
+                this.curReturnTypeId = savedRet;
+                this.curIsAsync = savedAsync;
+                this.loopDepth = savedLoop;
+                this.switchDepth = savedSwitch;
+                this.lockDepth = savedLock;
+                this.curOutParams = savedLambdaOuts;
+                this.lambdaScope = savedLambdaScope;
+                this.staticLambdaBoundary = savedBoundary;
+                this.curIsStatic = wasStatic;
+                return paramTypes[0];
+            }
+        }
+
+        bool isAsyncLambda = (n.Flags & AstFlags.Async()) != 0;
+        int expRet = expectedFunc > 0 ? expFti.ElemTypeId : this.Types.TypeError;
+        if (expRet > 0 && this.Types.GetType(expRet).Kind == TypeKind.TypeParam) {
+            expRet = this.Types.TypeError;
+        }
+        if (isAsyncLambda && expRet > 0 && this.Types.GetType(expRet).Kind == TypeKind.Task) {
+            expRet = this.Types.GetType(expRet).ElemTypeId;
+        }
+        this.curReturnTypeId = expRet;
+
+        int inferredRet = expRet;
+        if (body.Kind == AstKind.Block) {
+            FlowBitset outerNonNull = this.SnapshotNonNull();
+            this.ValidateMethodGotos(n.A);
+            this.CheckBlock(n.A, false);
+            this.IntersectNonNull(outerNonNull);
+            inferredRet = this.Types.IsError(this.curReturnTypeId) ? this.Types.TypeVoid : this.curReturnTypeId;
+        } else {
+            int exprRet = this.CheckExpr(n.A, expRet);
+            // Preserve a Task result until delegate compatibility is checked.
+            inferredRet = (expRet == this.Types.TypeVoid && !this.Types.IsError(exprRet) && this.Types.GetType(exprRet).Kind != TypeKind.Task)
+                ? this.Types.TypeVoid
+                : exprRet;
+        }
+
+        this.curScope = savedScope;
+        this.curReturnTypeId = savedRet;
+        this.curIsAsync = savedAsync;
+        this.loopDepth = savedLoop;
+        this.switchDepth = savedSwitch;
+        this.lockDepth = savedLock;
+        this.curOutParams = savedLambdaOuts;
+        this.lambdaScope = savedLambdaScope;
+        this.staticLambdaBoundary = savedBoundary;
+        this.curIsStatic = wasStatic;
+
+        if (isAsyncLambda && this.Types.GetType(inferredRet).Kind != TypeKind.Task) {
+            inferredRet = this.Types.MakeTask(inferredRet);
+        }
+        return this.Types.MakeFunc(inferredRet, paramTypes);
+    }
+
+    // ---- Helper utilities ----
+
+    private bool IsLocalNonNull(int symId) {
+        if (symId <= 0) { return false; }
+        int slot = 0;
+        return this.localFlowSlot.TryGetValue(symId, out slot) && FlowBitset.Get(this.nonNullBits, slot);
+    }
+
+    private void SetLocalNonNull(int symId, bool val) {
+        if (symId <= 0) { return; }
+        int slot = 0;
+        if (this.localFlowSlot.TryGetValue(symId, out slot)) {
+            this.nonNullBits = FlowBitset.Set(this.nonNullBits, slot, val);
+        } else if (val) {
+            slot = this.EnsureFlowSlot(symId, true);
+            this.nonNullBits = FlowBitset.Set(this.nonNullBits, slot, true);
+        }
+    }
+
+    private void EnsureBuiltinOwnerSyms() {
+        if (this.builtinOwnerSymsCached) { return; }
+        this.cachedSymString = this.Symbols.LookupFullName(this.symSystemString);
+        this.cachedSymObject = this.Symbols.LookupFullName(this.symSystemObject);
+        this.cachedSymType = this.Symbols.LookupFullName(this.symSystemType);
+        this.cachedSymTypeInfo = this.Symbols.LookupFullName(this.symSystemTypeInfo);
+        this.cachedSymConvert = this.Symbols.LookupFullName(this.symSystemConvert);
+        this.cachedSymInt32 = this.Symbols.LookupFullName(this.symSystemInt32);
+        this.cachedSymInt64 = this.Symbols.LookupFullName(this.symSystemInt64);
+        this.cachedSymSingle = this.Symbols.LookupFullName(this.symSystemSingle);
+        this.cachedSymDouble = this.Symbols.LookupFullName(this.symSystemDouble);
+        this.cachedSymBoolean = this.Symbols.LookupFullName(this.symSystemBoolean);
+        this.cachedSymTask = this.Symbols.LookupFullName(this.symSystemTask);
+        this.cachedSymByteArray = this.Symbols.LookupFullName(this.symSystemByteArray);
+        this.cachedSymArray = this.Symbols.LookupFullName(this.symSystemArray);
+        this.builtinOwnerSymsCached = true;
+    }
+
+    private int ResolveNominalOwnerSym(int typeId) {
+        SemaType ti = this.Types.GetType(typeId);
+        if (ti.SymId > 0) { return ti.SymId; }
+        this.EnsureBuiltinOwnerSyms();
+        switch (ti.Kind) {
+            case TypeKind.String: return this.cachedSymString;
+            case TypeKind.Object: return this.cachedSymObject;
+            case TypeKind.I32: return this.cachedSymInt32;
+            case TypeKind.I64: return this.cachedSymInt64;
+            case TypeKind.F32: return this.cachedSymSingle;
+            case TypeKind.F64: return this.cachedSymDouble;
+            case TypeKind.Bool: return this.cachedSymBoolean;
+            case TypeKind.Task: return this.cachedSymTask;
+            case TypeKind.Array:
+                if (ti.ElemTypeId == this.Types.TypeU8 && this.cachedSymByteArray > 0) {
+                    return this.cachedSymByteArray;
+                }
+                return this.cachedSymArray;
+            default: return 0;
+        }
+    }
+
+    private int ExtractFuncSignatureType(int typeId) {
+        if (typeId <= 0) { return 0; }
+        SemaType ti = this.Types.GetType(typeId);
+        if (ti.Kind == TypeKind.Func) { return typeId; }
+        if (ti.Kind == TypeKind.Delegate && ti.ElemTypeId > 0) { return ti.ElemTypeId; }
+        if (ti.Kind == TypeKind.GenericInst) {
+            SemaType def = this.Types.GetType(ti.ElemTypeId);
+            if (def.Kind == TypeKind.Delegate && def.ElemTypeId > 0) {
+                return this.Types.SubstituteType(def.ElemTypeId, this.Symbols.GetTypeParamList(def.SymId), this.Types.GetTypeArgs(typeId));
+            }
+        }
+        return 0;
+    }
+
+    // ---- S6 Context-Aware Safe Interpolation Support ----
+
+    private bool IsSafeInterpHandlerType(int typeId) {
+        if (typeId <= 0) { return false; }
+        int unwrapped = this.Types.UnwrapRef(typeId);
+        SemaType ti = this.Types.GetType(unwrapped);
+        if (ti.Kind != TypeKind.Class || ti.SymId <= 0) { return false; }
+        int fn = this.Symbols.GetSymbol(ti.SymId).FullNameId;
+        return fn == this.symSystemSqlInterpolation ||
+               fn == this.symSystemHtmlInterpolation ||
+               fn == this.symSystemArgvInterpolation;
+    }
+
+    private int InferSafeInterpHandlerFromCandidates(
+        List<int> candidates,
+        int paramIdx,
+        List<int> ownerTpSyms,
+        List<int> ownerTpArgs,
+        List<int> methodTypeArgs,
+        List<int> checkedPrefixArgs,
+        bool isExtension
+    ) {
+        if (candidates == null) { return this.Types.TypeError; }
+        int bestHandler = this.Types.TypeError;
+        int bestCost = 1000000;
+        bool hasExplicitMethodTArgs = methodTypeArgs != null && methodTypeArgs.Count > 0;
+        for (int c = 0; c < candidates.Count; c = c + 1) {
+            int cid = candidates[c];
+            int pCount = this.Symbols.GetParamCount(cid);
+            if (paramIdx >= pCount) { continue; }
+            Symbol ps = this.Symbols.GetSymbol(this.Symbols.GetParam(cid, paramIdx));
+            int pTid = isExtension ? ps.TypeId : this.Types.SubstituteType(ps.TypeId, ownerTpSyms, ownerTpArgs);
+            List<int> mtpSyms = null;
+            List<int> mtpArgs = null;
+            int mtpCount = this.Symbols.GetTypeParamCount(cid);
+            if (mtpCount > 0) {
+                mtpSyms = this.Symbols.GetTypeParamList(cid);
+                if (hasExplicitMethodTArgs && methodTypeArgs.Count == mtpCount) {
+                    mtpArgs = methodTypeArgs;
+                } else if (checkedPrefixArgs != null && checkedPrefixArgs.Count > 0) {
+                    mtpArgs = this.Symbols.InferMethodTypeArgsForCall(cid, mtpSyms, checkedPrefixArgs, ownerTpSyms, ownerTpArgs, this.Types);
+                    this.FillMissingInferredTypeArgs(cid, mtpSyms, mtpArgs, checkedPrefixArgs, ownerTpSyms, ownerTpArgs);
+                }
+                if (mtpArgs != null) {
+                    pTid = this.Types.SubstituteType(pTid, mtpSyms, mtpArgs);
+                }
+            }
+            if (!this.IsSafeInterpHandlerType(pTid)) { continue; }
+            int prefixCost = 0;
+            if (checkedPrefixArgs != null && checkedPrefixArgs.Count > 0) {
+                int prefixLimit = checkedPrefixArgs.Count < paramIdx ? checkedPrefixArgs.Count : paramIdx;
+                for (int k = 0; k < prefixLimit; k = k + 1) {
+                    int aTid = this.Types.UnwrapRef(checkedPrefixArgs[k]);
+                    if (this.Types.IsError(aTid)) { prefixCost = prefixCost + 5; continue; }
+                    int pkTid = this.Symbols.GetSymbol(this.Symbols.GetParam(cid, k)).TypeId;
+                    if (!isExtension) { pkTid = this.Types.SubstituteType(pkTid, ownerTpSyms, ownerTpArgs); }
+                    if (mtpSyms != null && mtpArgs != null) { pkTid = this.Types.SubstituteType(pkTid, mtpSyms, mtpArgs); }
+                    pkTid = this.Types.UnwrapRef(pkTid);
+                    if (pkTid == aTid) { }
+                    else if (this.Types.GetType(pkTid).Kind == TypeKind.TypeParam) { prefixCost = prefixCost + 5; }
+                    else if (this.Types.CanImplicitWiden(aTid, pkTid)) { prefixCost = prefixCost + 10; }
+                    else if (this.Types.IsAssignable(pkTid, aTid, this.Symbols)) { prefixCost = prefixCost + 20; }
+                    else { prefixCost = -1; break; }
+                }
+            }
+            if (prefixCost >= 0 && prefixCost < bestCost) {
+                bestCost = prefixCost;
+                bestHandler = this.Types.UnwrapRef(pTid);
+            }
+        }
+        return bestHandler;
+    }
+
+    private bool HasSafeInterpMemberCandidate(List<int> cands, int argCount) {
+        if (cands == null) { return false; }
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            int mid = cands[i];
+            if (this.Symbols.GetParamCount(mid) != argCount) { continue; }
+            for (int p = 0; p < argCount; p = p + 1) {
+                int pt = this.Symbols.GetSymbol(this.Symbols.GetParam(mid, p)).TypeId;
+                if (this.IsSafeInterpHandlerType(pt)) { return true; }
+            }
+        }
+        return false;
+    }
+
+    private bool HasSafeInterpExtensionCandidate(int callNodeId, int recvType, int methodNameId, AstNode callNode) {
+        List<int> extCands = this.Symbols.GetExtensionMethods(methodNameId);
+        if (extCands == null || extCands.Count == 0) { return false; }
+        int extArity = callNode.ListLen + 1;
+        for (int i = 0; i < extCands.Count; i = i + 1) {
+            int mid = extCands[i];
+            Symbol ms = this.Symbols.GetSymbol(mid);
+            if (ms.Kind != SymbolKind.Method || !ms.IsStatic()) { continue; }
+            if (this.Symbols.GetParamCount(mid) != extArity) { continue; }
+            Symbol p0 = this.Symbols.GetSymbol(this.Symbols.GetParam(mid, 0));
+            if ((p0.Flags & AstFlags.ThisParam()) == 0) { continue; }
+            if (!this.Types.IsAssignable(p0.TypeId, recvType, this.Symbols)) { continue; }
+            for (int a = 0; a < callNode.ListLen; a = a + 1) {
+                int pt = this.Symbols.GetSymbol(this.Symbols.GetParam(mid, a + 1)).TypeId;
+                if (!this.IsSafeInterpHandlerType(pt)) { continue; }
+                // Only divert member-call lookup to an extension overload when the argument is an interpolated string.
+                // Literal or dynamic string arguments keep binding to the instance method (so S0134/S0135 still triggers).
+                int argId = a < callNode.ListLen ? this.Arena.GetChild(callNodeId, a) : -1;
+                if (argId >= 0 && this.Arena.GetNode(argId).Kind == AstKind.InterpString) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private bool IsPureConstStringExpr(int nodeId) {
+        if (nodeId < 0) { return false; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Kind == AstKind.LitString || n.Kind == AstKind.LitNull) { return true; }
+        if (n.Kind == AstKind.Ident || n.Kind == AstKind.MemberAccess) {
+            int sid = nodeId < this.NodeSymbols.Length ? this.NodeSymbols[nodeId] : 0;
+            if (sid > 0) {
+                Symbol s = this.Symbols.GetSymbol(sid);
+                return (s.Flags & AstFlags.Const()) != 0;
+            }
+            return false;
+        }
+        if (n.Kind == AstKind.Binary && n.Op == TokenKind.Plus) {
+            return this.IsPureConstStringExpr(n.A) && this.IsPureConstStringExpr(n.B);
+        }
+        return false;
+    }
+
+    private bool IsUnsafeStringExpr(int nodeId) {
+        if (nodeId < 0) { return false; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Kind == AstKind.InterpString) { return true; }
+        if (n.Kind == AstKind.Binary && n.Op == TokenKind.Plus) {
+            return !this.IsPureConstStringExpr(nodeId);
+        }
+        if (n.Kind == AstKind.Ident) {
+            int sid = nodeId < this.NodeSymbols.Length ? this.NodeSymbols[nodeId] : 0;
+            return sid > 0 && this.unsafeStringLocals.Contains(sid);
+        }
+        if (n.Kind == AstKind.Call) {
+            int cs = nodeId < this.NodeSymbols.Length ? this.NodeSymbols[nodeId] : 0;
+            if (cs > 0) {
+                string mName = this.Symbols.GetSymbol(cs).NameId > 0 ? this.Interner.Get(this.Symbols.GetSymbol(cs).NameId) : "";
+                if (mName == "Concat" || mName == "Format") { return true; }
+            }
+        }
+        return false;
+    }
+
+    private int FindSafeInterpAlternativeForParam(
+        int argIndex,
+        int callArgCount,
+        List<int> memberCands,
+        int methodNameId,
+        int recvType
+    ) {
+        if (memberCands != null) {
+            for (int i = 0; i < memberCands.Count; i = i + 1) {
+                int mid = memberCands[i];
+                if (this.Symbols.GetParamCount(mid) != callArgCount) { continue; }
+                int pt = this.Symbols.GetSymbol(this.Symbols.GetParam(mid, argIndex)).TypeId;
+                if (this.IsSafeInterpHandlerType(pt)) { return this.Types.UnwrapRef(pt); }
+            }
+        }
+        if (recvType > 0 && methodNameId > 0) {
+            List<int> extCands = this.Symbols.GetExtensionMethods(methodNameId);
+            if (extCands != null) {
+                int extArity = callArgCount + 1;
+                for (int i = 0; i < extCands.Count; i = i + 1) {
+                    int mid = extCands[i];
+                    Symbol ms = this.Symbols.GetSymbol(mid);
+                    if (ms.Kind != SymbolKind.Method || !ms.IsStatic()) { continue; }
+                    if (this.Symbols.GetParamCount(mid) != extArity) { continue; }
+                    Symbol p0 = this.Symbols.GetSymbol(this.Symbols.GetParam(mid, 0));
+                    if ((p0.Flags & AstFlags.ThisParam()) == 0) { continue; }
+                    if (!this.Types.IsAssignable(p0.TypeId, recvType, this.Symbols)) { continue; }
+                    int pt = this.Symbols.GetSymbol(this.Symbols.GetParam(mid, argIndex + 1)).TypeId;
+                    if (this.IsSafeInterpHandlerType(pt)) { return this.Types.UnwrapRef(pt); }
+                }
+            }
+        }
+        return 0;
+    }
+
+    private void CheckSafeInterpolationBypass(
+        int callNodeId,
+        int ownerSymId,
+        int methodNameId,
+        int resolvedSymId,
+        List<int> memberCands,
+        int recvType
+    ) {
+        if (resolvedSymId <= 0 || ownerSymId <= 0) { return; }
+        AstNode callNode = this.Arena.GetNode(callNodeId);
+        if (this.IsStdlibOrRuntimeFile(callNode.Span)) { return; }
+        int pCount = this.Symbols.GetParamCount(resolvedSymId);
+        if (callNode.ListLen != pCount) { return; }
+        for (int i = 0; i < pCount; i = i + 1) {
+            int pType = this.Types.UnwrapRef(this.Symbols.GetSymbol(this.Symbols.GetParam(resolvedSymId, i)).TypeId);
+            if (pType != this.Types.TypeString) { continue; }
+            int altHandlerTid = this.FindSafeInterpAlternativeForParam(i, callNode.ListLen, memberCands, methodNameId, recvType);
+            if (altHandlerTid <= 0) { continue; }
+
+            int argId = this.Arena.GetChild(callNodeId, i);
+            if (this.IsPureConstStringExpr(argId)) {
+                Symbol owner = this.Symbols.GetSymbol(ownerSymId);
+                if (owner.FullNameId > 0 && this.Interner.Get(owner.FullNameId) == "System.Diagnostics.Process") {
+                    string method = this.Interner.Get(methodNameId);
+                    if (method == "Run" || method == "RunCapture" || method == "Capture") {
+                        string replacement = method == "Run" ? "RunSafe" : "CaptureSafe";
+                        this.Diag.ReportRich(DiagSeverity.Warning, "S0136", "security",
+                            "Process." + method + "(string) is deprecated and invokes a shell",
+                            this.Arena.GetNode(argId).Span,
+                            "pass the executable and arguments separately to Process." + replacement, null, null);
+                    }
+                }
+                continue;
+            }
+
+            SemaType hti = this.Types.GetType(altHandlerTid);
+            int hFull = hti.SymId > 0 ? this.Symbols.GetSymbol(hti.SymId).FullNameId : 0;
+            bool isArgv = hFull == this.symSystemArgvInterpolation;
+            if (!isArgv && !this.IsUnsafeStringExpr(argId)) { continue; }
+
+            string ownerName = this.Symbols.GetSymbol(ownerSymId).NameId > 0 ? this.Interner.Get(this.Symbols.GetSymbol(ownerSymId).NameId) : "?";
+            string methName = this.Interner.Get(methodNameId);
+            string hName = hti.SymId > 0 && this.Symbols.GetSymbol(hti.SymId).NameId > 0
+                ? this.Interner.Get(this.Symbols.GetSymbol(hti.SymId).NameId)
+                : "SqlInterpolation";
+            string msg = "dynamic 'string' passed to '" + ownerName + "." + methName +
+                         "'; pass an interpolated string literal ($\"...\") directly so it uses '" + hName + "'";
+            string fix = "pass $\"...\" directly as '" + hName + "' instead of constructing a plain 'string'";
+            SourceSpan argSpan = this.Arena.GetNode(argId).Span;
+            if (this.publishMode) {
+                this.Diag.ReportRich(DiagSeverity.Error, "S0135", "security", msg, argSpan, fix, null, null);
+            } else {
+                this.Diag.ReportRich(DiagSeverity.Warning, "S0134", "security", msg, argSpan, fix, null, null);
+            }
+        }
+    }
+
+    private bool IsStdlibOrRuntimeFile(SourceSpan sp) {
+        if (!sp.IsValid() || this.sourceMap == null) { return false; }
+        SourceFile sf = this.sourceMap.GetFile(sp.FileId);
+        if (sf == null || sf.Path == null) { return false; }
+        string np = sf.Path.Replace("\\", "/");
+        return np.Contains("/stdlib/") || np.Contains("/src/runtime/") || np.StartsWith("<builtin");
+    }
+}

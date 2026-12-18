@@ -1,0 +1,155 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+
+class Program {
+    static async int Read(string input) { await Task.Yield(); return int.Parse(input); }
+    static async int Blocked(Gate gate, bool fail) {
+        await gate.Wait();
+        if (fail) { throw new Exception("late failure"); }
+        return 1;
+    }
+
+    // Hold both tasks until the join has observed them. A completed child
+    // must satisfy WhenAny even if another child cannot finish until we return.
+    static async void Request(string input) {
+        Gate gate = new Gate();
+        long waiting = Task.Run(Blocked(gate, false));
+        long ready = Task.Run(Read(input));
+        while (Task.IsDone(ready) == 0) { await Task.Yield(); }
+        List<long> handles = new List<long>();
+        handles.Add(waiting);
+        handles.Add(ready);
+        try {
+            int first = await Task.WhenAny(handles);
+            Console.WriteLine(first);
+        } catch (FormatException) { Console.WriteLine("invalid"); }
+        catch (OverflowException) { Console.WriteLine("range"); }
+        finally {
+            gate.Signal();
+            Task.Release(ready);
+        }
+        List<long> remaining = new List<long>();
+        remaining.Add(waiting);
+        await TaskJoin.WhenAll(remaining);
+        Task.Release(waiting);
+        gate.Close();
+    }
+
+    // Force the first task to finish between the two Bind calls. A temporary
+    // remaining count of zero does not complete the entire join.
+    static async void BindInStages() {
+        Gate firstGate = new Gate();
+        Gate secondGate = new Gate();
+        long first = Task.Run(Blocked(firstGate, false));
+        long second = Task.Run(Blocked(secondGate, true));
+        long entry = Task.JoinNew(2, 0);
+        Task.JoinBind(entry, first, 0);
+        firstGate.Signal();
+        while (Task.IsDone(first) == 0) { await Task.Yield(); }
+        Task.JoinBind(entry, second, 1);
+        Task<int> joined = Task.JoinWaitOwned(entry);
+        secondGate.Signal();
+        try { await joined; Console.WriteLine("missed failure"); }
+        catch (Exception e) { Console.WriteLine(e.Message); }
+        Task.Release(first);
+        Task.Release(second);
+        firstGate.Close();
+        secondGate.Close();
+    }
+
+    // Both tasks finished before registration. The successful first entry
+    // satisfies WhenAny. The other task still owns its failure for WhenAll.
+    static async void ObserveRemaining() {
+        long first = Task.Run(Read("42"));
+        while (Task.IsDone(first) == 0) { await Task.Yield(); }
+        long second = Task.Run(Read("bad"));
+        while (Task.IsDone(second) == 0) { await Task.Yield(); }
+        List<long> handles = new List<long>();
+        handles.Add(first);
+        handles.Add(second);
+        try { Console.WriteLine(await Task.WhenAny(handles)); }
+        catch (Exception) { Console.WriteLine("wrong failure"); }
+        try { await Task.WhenAll(handles); }
+        catch (Exception) { Console.WriteLine("remaining failure"); }
+        Task.Release(first);
+        Task.Release(second);
+    }
+
+    // Finish before registration. Every wait must retain the exception type,
+    // including a direct await after two different joins.
+    static async void Repeat(string input, int expected) {
+        long handle = Task.Spawn(Read(input));
+        while (Task.IsDone(handle) == 0) { await Task.Yield(); }
+        await Task.Yield();
+        List<long> handles = new List<long>();
+        handles.Add(handle);
+        int result = 0;
+        try { await Task.WhenAll(handles); }
+        catch (FormatException) { result = result + 1; }
+        catch (OverflowException) { result = result + 10; }
+        try { await TaskJoin.WhenAny(handles); }
+        catch (FormatException) { result = result + 1; }
+        catch (OverflowException) { result = result + 10; }
+        try { await Task.HandleToTask(handle); }
+        catch (FormatException) { result = result + 1; }
+        catch (OverflowException) { result = result + 10; }
+        Task.Release(handle);
+        if (result != expected) { throw new Exception("lost a completed task failure"); }
+    }
+
+    static WeakReference<Exception> failureWatch;
+    static async int Fail(Gate gate) {
+        await gate.Wait();
+        Exception error = new Exception("shared");
+        failureWatch = new WeakReference<Exception>(error);
+        throw error;
+    }
+
+    static async void Concurrent() {
+        Gate gate = new Gate();
+        Task<int> child = Task.Run(Fail(gate));
+        long handle = child;
+        List<long> handles = new List<long>();
+        handles.Add(handle);
+        Task<int> first = Task.WhenAll(handles);
+        Task<int> second = Task.WhenAny(handles);
+        gate.Signal();
+        int caught = 0;
+        try { await first; } catch (Exception e) { if (e.Message == "shared") { caught++; } }
+        try { await second; } catch (Exception e) { if (e.Message == "shared") { caught++; } }
+        try { await child; } catch (Exception e) { if (e.Message == "shared") { caught++; } }
+        // Abandon a partial registration after it has already seen the failure.
+        long entry = Task.JoinNew(2, 0);
+        Task.JoinBind(entry, handle, 0);
+        Task.JoinCancel(entry);
+        Task.Release(handle);
+        gate.Close();
+        if (caught != 3) { throw new Exception("lost a concurrent observer"); }
+    }
+
+    static async void Verify() {
+        await Repeat("bad", 3);
+        await Repeat("2147483648", 30);
+        await Repeat("42", 0);
+        await Concurrent();
+        // The worker can still own the finishing continuation after the wake.
+        for (int i = 0; i < 100 && failureWatch.IsAlive; i++) { await Task.Delay(1); }
+        if (failureWatch.IsAlive) { throw new Exception("retained a cancelled join failure"); }
+        await Request("bad");
+        await Request("2147483648");
+        await BindInStages();
+        await ObserveRemaining();
+        await Request("42");
+        Console.WriteLine("alive");
+    }
+
+    static async int Main() {
+        try { await Verify(); }
+        catch (Exception e) {
+            Console.ErrorWriteLine(e.Message);
+            return 1;
+        }
+        return 0;
+    }
+}

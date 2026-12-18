@@ -1,0 +1,210 @@
+using System;
+using System.Collections.Generic;
+using Zan.Common;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Lsp;
+
+// LSP textDocument/inlayHint engine.
+// Emits:
+//   1. Type hints (kind = 1) ": <ResolvedType>" for inferred `var` / `let` local declarations.
+//   2. Parameter hints (kind = 2) "<paramName>: " before literal arguments in method/constructor calls.
+public static class LspInlayHintEngine {
+    public static JsonValue InlayHints(WorkspaceSnapshot snap, string uri, LspRange range) {
+        JsonValue hints = JsonValue.Array();
+        if (snap == null || snap.Sema == null || snap.Arena == null || snap.SourceMap == null) {
+            return hints;
+        }
+        int fileId = snap.GetFileId(uri);
+        if (fileId < 0) { return hints; }
+        int unitId = snap.GetUnitId(fileId);
+        if (unitId < 0) { return hints; }
+        SourceFile sf = snap.SourceMap.GetFile(fileId);
+        if (sf == null) { return hints; }
+
+        int rangeStartOff = DocumentStore.PositionToOffsetInText(sf.Text, sf.LineStarts, range.Start.Line, range.Start.Character);
+        int rangeEndOff = DocumentStore.PositionToOffsetInText(sf.Text, sf.LineStarts, range.End.Line, range.End.Character);
+        if (rangeEndOff < rangeStartOff) {
+            rangeEndOff = sf.Text.Length;
+        }
+
+        HashSet<string> seen = new HashSet<string>();
+        LspInlayHintEngine.WalkNode(snap, sf, fileId, unitId, rangeStartOff, rangeEndOff, range, seen, hints);
+        return hints;
+    }
+
+    private static void WalkNode(
+        WorkspaceSnapshot snap,
+        SourceFile sf,
+        int fileId,
+        int nodeId,
+        int rangeStartOff,
+        int rangeEndOff,
+        LspRange range,
+        HashSet<string> seen,
+        JsonValue hints
+    ) {
+        if (nodeId < 0 || nodeId >= snap.Arena.NodeCount()) { return; }
+        AstNode n = snap.Arena.GetNode(nodeId);
+
+        if (n.Span.IsValid() && n.Span.FileId == fileId) {
+            if (n.Span.End() < rangeStartOff || n.Span.Start > rangeEndOff) {
+                return;
+            }
+        }
+
+        // 1. Inferred variable declaration (`var x = expr;` -> n.A < 0).
+        if (n.Kind == AstKind.VarDecl && n.A < 0 && n.NameId > 0) {
+            LspInlayHintEngine.TryEmitVarTypeHint(snap, sf, nodeId, n, range, seen, hints);
+        }
+
+        // 2. Method or constructor call with literal arguments (`Add(1, 2)`, `new Foo(1, "hi")`).
+        if ((n.Kind == AstKind.Call || n.Kind == AstKind.NewObj) && n.ListLen > 0) {
+            LspInlayHintEngine.TryEmitCallParamHints(snap, sf, nodeId, n, range, seen, hints);
+        }
+
+        if (n.A >= 0 && n.Kind != AstKind.Unit) {
+            LspInlayHintEngine.WalkNode(snap, sf, fileId, n.A, rangeStartOff, rangeEndOff, range, seen, hints);
+        }
+        if (n.B >= 0) {
+            LspInlayHintEngine.WalkNode(snap, sf, fileId, n.B, rangeStartOff, rangeEndOff, range, seen, hints);
+        }
+        if (n.C >= 0) {
+            LspInlayHintEngine.WalkNode(snap, sf, fileId, n.C, rangeStartOff, rangeEndOff, range, seen, hints);
+        }
+        if (n.D >= 0) {
+            LspInlayHintEngine.WalkNode(snap, sf, fileId, n.D, rangeStartOff, rangeEndOff, range, seen, hints);
+        }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int cid = snap.Arena.GetChild(nodeId, i);
+            LspInlayHintEngine.WalkNode(snap, sf, fileId, cid, rangeStartOff, rangeEndOff, range, seen, hints);
+        }
+    }
+
+    private static void TryEmitVarTypeHint(
+        WorkspaceSnapshot snap,
+        SourceFile sf,
+        int nodeId,
+        AstNode n,
+        LspRange range,
+        HashSet<string> seen,
+        JsonValue hints
+    ) {
+        int typeId = snap.Sema.GetNodeType(nodeId);
+        if (typeId <= 0 || snap.Sema.Types.IsError(typeId)) {
+            int symId = snap.Sema.GetNodeSymbol(nodeId);
+            if (symId > 0) {
+                typeId = snap.Sema.Symbols.GetSymbol(symId).TypeId;
+            }
+        }
+        if (typeId <= 0 || snap.Sema.Types.IsError(typeId) || typeId == snap.Sema.Types.TypeVoid) {
+            return;
+        }
+
+        string typeName = snap.Sema.Types.FormatType(typeId, snap.Sema.Symbols, snap.Interner);
+        if (typeName.Length == 0 || typeName == "<error>") { return; }
+
+        string varName = snap.Interner.Get(n.NameId);
+        if (varName.Length == 0) { return; }
+
+        SourceSpan nameSpan = LspAnalyzer.FindNameSpan(sf, n.Span, varName);
+        if (!nameSpan.IsValid()) { return; }
+
+        LspPosition pos = DocumentStore.OffsetToPositionInText(sf.Text, sf.LineStarts, nameSpan.End());
+        if (!LspInlayHintEngine.PositionInRange(pos, range)) { return; }
+
+        string label = ": " + typeName;
+        LspInlayHintEngine.AddHint(pos, label, 1, seen, hints);
+    }
+
+    private static void TryEmitCallParamHints(
+        WorkspaceSnapshot snap,
+        SourceFile sf,
+        int nodeId,
+        AstNode n,
+        LspRange range,
+        HashSet<string> seen,
+        JsonValue hints
+    ) {
+        int calleeSymId = snap.Sema.GetNodeSymbol(nodeId);
+        if (calleeSymId <= 0) { return; }
+        Symbol cs = snap.Sema.Symbols.GetSymbol(calleeSymId);
+        if (!cs.IsValid() || (cs.Kind != SymbolKind.Method && cs.Kind != SymbolKind.Ctor)) {
+            return;
+        }
+
+        int paramCount = snap.Sema.Symbols.GetParamCount(calleeSymId);
+        if (paramCount <= 0) { return; }
+
+        int limit = n.ListLen < paramCount ? n.ListLen : paramCount;
+        for (int i = 0; i < limit; i = i + 1) {
+            int argId = snap.Arena.GetChild(nodeId, i);
+            if (argId < 0 || argId >= snap.Arena.NodeCount()) { continue; }
+            if (!LspInlayHintEngine.IsLiteralArg(snap.Arena, argId)) { continue; }
+
+            int pSymId = snap.Sema.Symbols.GetParam(calleeSymId, i);
+            if (pSymId <= 0) { continue; }
+            Symbol ps = snap.Sema.Symbols.GetSymbol(pSymId);
+            if (!ps.IsValid() || ps.NameId <= 0) { continue; }
+            string paramName = snap.Interner.Get(ps.NameId);
+            if (paramName.Length == 0) { continue; }
+
+            AstNode argNode = snap.Arena.GetNode(argId);
+            if (!argNode.Span.IsValid()) { continue; }
+            LspPosition pos = DocumentStore.OffsetToPositionInText(sf.Text, sf.LineStarts, argNode.Span.Start);
+            if (!LspInlayHintEngine.PositionInRange(pos, range)) { continue; }
+
+            string label = paramName + ": ";
+            LspInlayHintEngine.AddHint(pos, label, 2, seen, hints);
+        }
+    }
+
+    private static bool IsLiteralArg(AstArena arena, int nodeId) {
+        if (nodeId < 0 || nodeId >= arena.NodeCount()) { return false; }
+        AstNode n = arena.GetNode(nodeId);
+        switch (n.Kind) {
+            case AstKind.LitInt:
+            case AstKind.LitFloat:
+            case AstKind.LitBool:
+            case AstKind.LitChar:
+            case AstKind.LitString:
+            case AstKind.LitNull:
+                return true;
+            case AstKind.Unary: {
+                if ((n.Op == TokenKind.Minus || n.Op == TokenKind.Plus) && n.A >= 0 && n.A < arena.NodeCount()) {
+                    AstKind inner = arena.GetNode(n.A).Kind;
+                    return inner == AstKind.LitInt || inner == AstKind.LitFloat;
+                }
+                return false;
+            }
+            default:
+                return false;
+        }
+    }
+
+    private static void AddHint(
+        LspPosition pos,
+        string label,
+        int kind,
+        HashSet<string> seen,
+        JsonValue hints
+    ) {
+        string key = Convert.ToString(pos.Line) + ":" + Convert.ToString(pos.Character) + ":" + Convert.ToString(kind) + ":" + label;
+        if (!seen.Add(key)) { return; }
+
+        JsonValue item = JsonValue.Object();
+        item.Set("position", pos.ToJson());
+        item.SetString("label", label);
+        item.SetInt("kind", kind);
+        hints.Add(item);
+    }
+
+    private static bool PositionInRange(LspPosition p, LspRange r) {
+        if (p.Line < r.Start.Line || p.Line > r.End.Line) { return false; }
+        if (p.Line == r.Start.Line && p.Character < r.Start.Character) { return false; }
+        if (p.Line == r.End.Line && p.Character > r.End.Character) { return false; }
+        return true;
+    }
+}

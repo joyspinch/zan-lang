@@ -1,0 +1,204 @@
+using System;
+using System.Threading;
+using Zan.Gui.DataTable;
+
+// 读者只在 UI 线程创建。记录创建次数，避免每行同步计数干扰扫描。
+class StatusSource : BackgroundVirtualSource {
+    public int readers;
+    public override int RowCount() { return 2000000; }
+    public override bool UsesPositionKeys() { return true; }
+    protected override DataSource CreateOrderReader() {
+        this.readers++;
+        return new StatusSource();
+    }
+    public override string CellText(int row, int col) {
+        int status = row % 4;
+        if (status == 0) { return "Pending"; }
+        if (status == 1) { return "Running"; }
+        return status == 2 ? "Done" : "待下载";
+    }
+}
+
+// 逆序输入验证有序列的扫描方向。搜索命中未加载的行，翻页和搜索不应改变数据页。
+class Program {
+    static bool WaitStatus(StatusSource src, DataTableState st, List<DataColumn> cols) {
+        long deadline = Environment.TickCount64 + 60000L;
+        while (src.NeedsPoll() && Environment.TickCount64 < deadline) {
+            DataTable.Recompute(st, cols, src);
+            if (src.NeedsPoll()) { Thread.Sleep(1); }
+        }
+        return !src.NeedsPoll() && !st.menuLoading && !st.menuFailed && src.DataComplete();
+    }
+
+    static bool StatusSearch() {
+        StatusSource src = new StatusSource();
+        DataTableState st = new DataTableState();
+        List<DataColumn> cols = new List<DataColumn>{ DataColumn.Text("Status", 100) };
+        DataTable.EnsureInit(st, cols, src); DataTable.Recompute(st, cols, src);
+        if (!Program.WaitStatus(src, st, cols)) { return false; }
+        string[] terms = new string[]{ "p", "pe", "Pen", "PEND", "pending", "ing", "待", "missing", "" };
+        int[] counts = new int[]{ 1, 1, 1, 1, 1, 2, 1, 0, 4 };
+        bool soak = Environment.GetEnvironmentVariable("ZAN_DATATABLE_VALUES_SOAK") == "1";
+        int searches = terms.Length * (soak ? 1000 : 1);
+        int passes = soak ? 32 : 3;
+        for (int pass = 0; pass < passes; pass++) {
+            Stopwatch timer = Stopwatch.StartNew();
+            DataTable.OpenFilterMenu(st, cols, src, 0);
+            if (!Program.WaitStatus(src, st, cols) || st.menuVals.Count != 4) { return false; }
+            double open = timer.ElapsedMilliseconds();
+            int before = src.readers;
+            long allocated = GC.GetAllocatedBytesForCurrentThread();
+            double maxSubmit = 0.0;
+            double last = 0.0;
+            timer.Restart();
+            for (int step = 0; step < searches; step++) {
+                int i = step % terms.Length;
+                long start = Stopwatch.GetTimestamp();
+                if (!src.SearchValues(st, cols, terms[i])) { return false; }
+                double submit = Stopwatch.GetElapsedTimeMilliseconds(start);
+                if (submit > maxSubmit) { maxSubmit = submit; }
+                if (!Program.WaitStatus(src, st, cols) || st.menuVals.Count != counts[i]
+                    || st.menuHasNext || st.menuHasPrevious) { return false; }
+                last = Stopwatch.GetElapsedTimeMilliseconds(start);
+                foreach (string item in st.menuVals) {
+                    if (!DataTable.ContainsCI(item, terms[i])) { return false; }
+                }
+            }
+            double elapsed = timer.ElapsedMilliseconds();
+            long bytes = GC.GetAllocatedBytesForCurrentThread() - allocated;
+            Console.WriteLine("rows=2000000 pass=" + pass.ToString() + " openMs=" + open.ToString()
+                + " searches=" + searches.ToString() + " readers=" + (src.readers - before).ToString()
+                + " maxSubmitMs=" + maxSubmit.ToString() + " clearMs=" + last.ToString()
+                + " totalMs=" + elapsed.ToString() + " callerBytes=" + bytes.ToString());
+            if (src.readers != before) { return false; }
+            st.openMenu = -1;
+        }
+        return true;
+    }
+
+    static bool Wait(BackgroundQuerySource src, DataTableState st, List<DataColumn> cols) {
+        long deadline = Environment.TickCount64 + 60000L;
+        while (src.NeedsPoll() && Environment.TickCount64 < deadline) {
+            if (DataTable.PollSource(st, src)) {
+                DataTable.EnsureInit(st, cols, src); DataTable.Recompute(st, cols, src);
+            }
+            // 亚毫秒翻页也要能被观察到，避免 Windows 上 Sleep(1) 的定时器粒度掩盖差异。
+            if (src.NeedsPoll()) {
+                long start = Stopwatch.GetTimestamp();
+                while (Stopwatch.GetElapsedTimeMilliseconds(start) < 0.1) { Thread.Sleep(0); }
+            }
+        }
+        return !src.NeedsPoll() && !st.menuLoading && !st.menuFailed && src.CurrentResult() != null;
+    }
+
+    static bool LongIds(bool shuffled) {
+        string prefix = "订单-2026-华东-ID-";
+        List<DataRow> rows = new List<DataRow>();
+        for (int i = 0; i < 2000000; i++) {
+            int id = shuffled ? (i * 997) % 2000000 : i;
+            DataRow row = new DataRow(); row.Push(prefix + (1000000 + id).ToString()); rows.Add(row);
+        }
+        List<DataColumn> cols = new List<DataColumn>{ DataColumn.Text("ID", 180) };
+        DataTableState st = new DataTableState();
+        BackgroundQuerySource src = BackgroundQuerySource.ForTable(rows, "long");
+        DataTable.EnsureInit(st, cols, src); DataTable.Recompute(st, cols, src);
+        if (!Program.Wait(src, st, cols)) { return false; }
+        QueryResult first = src.CurrentResult();
+        Stopwatch timer = Stopwatch.StartNew();
+        DataTable.OpenFilterMenu(st, cols, src, 0);
+        double submit = timer.ElapsedMilliseconds();
+        if (!Program.Wait(src, st, cols) || st.menuVals.Count != 512 || !st.menuHasNext || st.menuHasPrevious
+            || st.menuVals[0] != prefix + "1000000" || st.menuVals[511] != prefix + "1000511") { return false; }
+        double initial = timer.ElapsedMilliseconds();
+        timer.Restart();
+        if (!src.MoveValuesPage(st, false) || !Program.Wait(src, st, cols) || st.menuVals.Count != 512
+            || !st.menuHasPrevious || !st.menuHasNext || st.menuVals[0] != prefix + "1000512"
+            || st.menuVals[511] != prefix + "1001023") { return false; }
+        double next = timer.ElapsedMilliseconds();
+        timer.Restart();
+        if (!src.MoveValuesPage(st, true) || !Program.Wait(src, st, cols) || st.menuVals.Count != 512
+            || st.menuHasPrevious || !st.menuHasNext || st.menuVals[0] != prefix + "1000000"
+            || st.menuVals[511] != prefix + "1000511") { return false; }
+        double previous = timer.ElapsedMilliseconds();
+        timer.Restart();
+        if (!src.SearchValues(st, "id-29") || !Program.Wait(src, st, cols) || st.menuVals.Count != 512
+            || st.menuHasPrevious || !st.menuHasNext || st.menuVals[0] != prefix + "2900000"
+            || st.menuVals[511] != prefix + "2900511" || src.CurrentResult() != first) { return false; }
+        double search = timer.ElapsedMilliseconds();
+        timer.Restart();
+        if (!src.MoveValuesPage(st, false) || !Program.Wait(src, st, cols) || st.menuVals.Count != 512
+            || !st.menuHasPrevious || !st.menuHasNext || st.menuVals[0] != prefix + "2900512"
+            || st.menuVals[511] != prefix + "2901023") { return false; }
+        double page = timer.ElapsedMilliseconds();
+        timer.Restart();
+        if (!src.SearchValues(st, "ID-299") || !Program.Wait(src, st, cols) || st.menuVals.Count != 512
+            || st.menuHasPrevious || !st.menuHasNext || st.menuVals[0] != prefix + "2990000"
+            || st.menuVals[511] != prefix + "2990511") { return false; }
+        double narrow = timer.ElapsedMilliseconds();
+        timer.Restart();
+        if (!src.SearchValues(st, "id-2999999") || !Program.Wait(src, st, cols) || st.menuVals.Count != 1
+            || st.menuHasPrevious || st.menuHasNext || st.menuVals[0] != prefix + "2999999") { return false; }
+        double one = timer.ElapsedMilliseconds();
+        timer.Restart();
+        if (!src.SearchValues(st, "1234567") || !Program.Wait(src, st, cols) || st.menuVals.Count != 1
+            || st.menuHasPrevious || st.menuHasNext || st.menuVals[0] != prefix + "1234567") { return false; }
+        double sparse = timer.ElapsedMilliseconds();
+        timer.Restart();
+        if (!src.SearchValues(st, "华东-id-3") || !Program.Wait(src, st, cols) || st.menuVals.Count != 0
+            || st.menuHasPrevious || st.menuHasNext || src.CurrentResult() != first) { return false; }
+        double miss = timer.ElapsedMilliseconds();
+        Console.WriteLine("unique=2000000 shuffled=" + shuffled.ToString() + " submitMs=" + submit.ToString()
+            + " initialMs=" + initial.ToString() + " nextMs=" + next.ToString()
+            + " previousMs=" + previous.ToString() + " searchMs=" + search.ToString()
+            + " pageMs=" + page.ToString() + " narrowMs=" + narrow.ToString() + " oneMs=" + one.ToString()
+            + " sparseMs=" + sparse.ToString() + " missMs=" + miss.ToString());
+        return true;
+    }
+
+    static int Main() {
+        if (!Program.StatusSearch()) { return 5; }
+        List<DataRow> rows = new List<DataRow>();
+        for (int i = 1999999; i >= 1000000; i = i - 1) {
+            DataRow row = new DataRow(); row.Push(i.ToString()); rows.Add(row);
+        }
+        List<DataColumn> cols = new List<DataColumn>(); cols.Add(new DataColumn("ID", 90));
+        DataTableState st = new DataTableState();
+        BackgroundQuerySource src = BackgroundQuerySource.ForTable(rows, "unique");
+        DataTable.EnsureInit(st, cols, src); DataTable.Recompute(st, cols, src);
+        if (!Program.Wait(src, st, cols)) { return 1; }
+        QueryResult first = src.CurrentResult();
+        Stopwatch timer = Stopwatch.StartNew();
+        DataTable.OpenFilterMenu(st, cols, src, 0);
+        double submit = timer.ElapsedMilliseconds();
+        if (!Program.Wait(src, st, cols) || st.menuVals.Count != 512 || !st.menuHasNext || st.menuHasPrevious
+            || st.menuVals[0] != "1000000" || st.menuVals[511] != "1000511") { return 2; }
+        double initial = timer.ElapsedMilliseconds();
+        timer.Restart();
+        if (!src.MoveValuesPage(st, false) || !Program.Wait(src, st, cols) || st.menuVals.Count != 512
+            || !st.menuHasPrevious || !st.menuHasNext || st.menuVals[0] != "1000512" || st.menuVals[511] != "1001023") { return 3; }
+        double next = timer.ElapsedMilliseconds();
+        timer.Restart();
+        if (!src.SearchValues(st, "1234567") || !Program.Wait(src, st, cols) || st.menuVals.Count != 1
+            || st.menuVals[0] != "1234567" || st.menuHasNext || st.menuHasPrevious || src.CurrentResult() != first
+            || src.CellReady(765432, 0) || rows.Count != 1000000) { return 4; }
+        double search = timer.ElapsedMilliseconds();
+        timer.Restart();
+        if (!src.SearchValues(st, "12345") || !Program.Wait(src, st, cols)
+            || st.menuVals.Count != 120 || st.menuHasNext || st.menuHasPrevious) { return 6; }
+        double prefix = timer.ElapsedMilliseconds();
+        timer.Restart();
+        if (!src.SearchValues(st, "123456") || src.NeedsPoll() || !Program.Wait(src, st, cols) || st.menuVals.Count != 11
+            || !src.SearchValues(st, "1234567") || src.NeedsPoll() || !Program.Wait(src, st, cols) || st.menuVals.Count != 1
+            || st.menuVals[0] != "1234567" || src.CurrentResult() != first) { return 7; }
+        double refine = timer.ElapsedMilliseconds();
+        timer.Restart();
+        if (!src.SearchValues(st, "") || src.NeedsPoll() || st.menuLoading || st.menuVals.Count != 512
+            || st.menuVals[0] != "1000000" || st.menuVals[511] != "1000511" || !st.menuHasNext || st.menuHasPrevious) { return 8; }
+        double reset = timer.ElapsedMilliseconds();
+        Console.WriteLine("unique=1000000 page=512 submitMs=" + submit.ToString() + " initialMs=" + initial.ToString()
+            + " nextMs=" + next.ToString() + " searchMs=" + search.ToString()
+            + " prefixMs=" + prefix.ToString() + " refineMs=" + refine.ToString() + " resetMs=" + reset.ToString());
+        if (!Program.LongIds(false) || !Program.LongIds(true)) { return 9; }
+        return 0;
+    }
+}

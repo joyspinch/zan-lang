@@ -1,0 +1,798 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+using Zan.Compiler.Mir;
+using Zan.Compiler.Llvm;
+
+namespace Zan.Compiler.Codegen;
+
+public partial class MirCodegen {
+    // ---- Globals & Function Pre-Declaration ----
+
+    private void DeclareStaticGlobals() {
+        for (int i = 0; i < this.mir.GlobalFields.Count; i = i + 1) {
+            int fid = this.mir.GlobalFields[i];
+            if (fid <= 0 || this.mir.Symbols == null) { continue; }
+            if (this.mir.HasReachabilityInfo && !this.mir.IsStaticGlobalReachable(fid)) { continue; }
+            Symbol fs = this.mir.Symbols.GetSymbol(fid);
+            if (!fs.IsValid()) { continue; }
+            this.GetOrCreateStaticGlobal(fid, fs.TypeId);
+        }
+    }
+
+    private nint GetOrCreateStaticGlobal(int fieldSymId, int typeId) {
+        nint existing = 0;
+        if (this.staticGlobals.TryGetValue(fieldSymId, out existing)) {
+            return existing;
+        }
+        nint llTy = this.mapper.MapType(typeId);
+        if (llTy == this.ctx.VoidType()) {
+            llTy = this.ctx.Int8Type();
+        }
+        string gName = "zan_static_" + Convert.ToString(fieldSymId);
+        if (this.mir.Symbols != null && this.mir.Interner != null && fieldSymId > 0) {
+            Symbol fsNm = this.mir.Symbols.GetSymbol(fieldSymId);
+            if (fsNm.IsValid() && fsNm.NameId > 0) {
+                string fnm = this.mir.Interner.Get(fsNm.NameId);
+                string onm = "";
+                if (fsNm.ParentSymId > 0) {
+                    Symbol os = this.mir.Symbols.GetSymbol(fsNm.ParentSymId);
+                    if (os.IsValid() && os.NameId > 0) { onm = this.mir.Interner.Get(os.NameId); }
+                }
+                if (onm.Length > 0) { gName = gName + "_" + onm + "_" + fnm; }
+                else if (fnm.Length > 0) { gName = gName + "_" + fnm; }
+            }
+        }
+        nint glob = this.mod.AddGlobal(llTy, gName);
+        nint initConst = this.TryEvalStaticGlobalConstInit(fieldSymId, typeId, llTy);
+        this.mod.SetInitializer(glob, initConst != 0 ? initConst : this.ctx.ConstNull(llTy));
+        this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+        this.ApplyFieldStaticAlignment(glob, fieldSymId, typeId);
+        if (this.mir.Symbols != null && fieldSymId > 0) {
+            Symbol ts = this.mir.Symbols.GetSymbol(fieldSymId);
+            if (ts.IsValid() && (ts.ExtraFlags & SymExtraFlags.ThreadStatic()) != 0) {
+                this.MarkThreadLocal(glob, gName, llTy, MirGenericBuilder.ComputeTypeAlign(this.mir, typeId, this.mir.Types.PointerSize));
+            }
+        }
+        this.staticGlobals[fieldSymId] = glob;
+        return glob;
+    }
+
+    private nint GetOrCreateGenericStaticGlobal(int specId, int fieldSymId, int typeId) {
+        string key = Convert.ToString(specId) + ":" + Convert.ToString(fieldSymId);
+        nint existing = 0;
+        if (this.genericStaticGlobals.TryGetValue(key, out existing)) {
+            return existing;
+        }
+        nint llTy = this.mapper.MapType(typeId);
+        if (llTy == this.ctx.VoidType()) {
+            llTy = this.ctx.Int8Type();
+        }
+        string gName = "zan_spec_static_" + Convert.ToString(specId) + "_" + Convert.ToString(fieldSymId);
+        nint glob = this.mod.AddGlobal(llTy, gName);
+        nint initConst = this.TryEvalStaticGlobalConstInit(fieldSymId, typeId, llTy);
+        this.mod.SetInitializer(glob, initConst != 0 ? initConst : this.ctx.ConstNull(llTy));
+        this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+        this.ApplyFieldStaticAlignment(glob, fieldSymId, typeId);
+        if (this.mir.Symbols != null && fieldSymId > 0) {
+            Symbol ts = this.mir.Symbols.GetSymbol(fieldSymId);
+            if (ts.IsValid() && (ts.ExtraFlags & SymExtraFlags.ThreadStatic()) != 0) {
+                this.MarkThreadLocal(glob, gName, llTy, MirGenericBuilder.ComputeTypeAlign(this.mir, typeId, this.mir.Types.PointerSize));
+            }
+        }
+        this.genericStaticGlobals[key] = glob;
+        this.genericStaticOrder.Add(glob);
+        this.genericStaticOrderField.Add(fieldSymId);
+        this.genericStaticOrderType.Add(typeId);
+        return glob;
+    }
+
+    private void DeclareGctxGlobals() {
+        int cnt = (this.mir != null && this.mir.GenericGctxs != null) ? this.mir.GenericGctxs.Count : 0;
+        this.gctxGlobals = new nint[cnt];
+        nint ptrTy = this.ctx.PtrType();
+        for (int i = 0; i < cnt; i = i + 1) {
+            MirGctxCallInstance gc = this.mir.GenericGctxs[i];
+            int nSlots = (gc != null && gc.Slots != null && gc.Slots.Count > 0) ? gc.Slots.Count : 1;
+            nint arrTy = this.ctx.ArrayType(ptrTy, (ulong)nSlots);
+            nint glob = this.mod.AddGlobal(arrTy, "zan_gctx_" + Convert.ToString(i));
+            this.mod.SetGlobalConstant(glob, true);
+            this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+            this.mod.SetAlignment(glob, 8U);
+            this.gctxGlobals[i] = glob;
+        }
+    }
+
+    private int ResolveGctxStaticFieldType(int ownerSpecId, int fieldSymId) {
+        if (this.mir == null || this.mir.Symbols == null || fieldSymId <= 0) {
+            return this.mir != null && this.mir.Types != null ? this.mir.Types.TypeI64 : 0;
+        }
+        Symbol fs = this.mir.Symbols.GetSymbol(fieldSymId);
+        if (fs.IsValid() && fs.TypeId > 0) {
+            MirGenericSpec osp = ownerSpecId > 0 ? this.mir.GetGenericSpecById(ownerSpecId) : null;
+            if (osp != null && osp.TemplateSymId > 0 && osp.TypeArgIds != null && osp.TypeArgIds.Count > 0) {
+                List<int> tpSyms = this.mir.Symbols.GetTypeParamList(osp.TemplateSymId);
+                return MirGenericBuilder.SubstituteType(this.mir.Types, fs.TypeId, tpSyms, osp.TypeArgIds);
+            }
+            return fs.TypeId;
+        }
+        return this.mir.Types.TypeI64;
+    }
+
+    private nint EmitGctxTypeTestDesc(int gctxId, int slotIdx, int targetTypeId) {
+        long kind = 0L;
+        long tidVal = 0L;
+        if (targetTypeId > 0 && this.mir.Types != null && targetTypeId != this.mir.Types.TypeObject) {
+            SemaType ti = this.mir.Types.GetType(targetTypeId);
+            if ((ti.Kind == TypeKind.Class || ti.Kind == TypeKind.Struct) && ti.SymId > 0) {
+                if (this.mir.HasReachabilityInfo && ti.Kind == TypeKind.Class &&
+                    !this.mir.IsTypeInstantiated(ti.SymId) &&
+                    this.mir.Symbols.GetTypeParamCount(ti.SymId) == 0) {
+                    int symObj = this.mir.Interner != null
+                        ? this.mir.Symbols.LookupFullName(this.mir.Interner.Intern("System.Object")) : 0;
+                    if (ti.SymId != symObj) { kind = -1L; }
+                    else { kind = 1L; tidVal = (long)ti.SymId; }
+                } else {
+                    kind = 1L;
+                    tidVal = (long)ti.SymId;
+                }
+            } else if (ti.Kind == TypeKind.GenericInst) {
+                MirGenericSpec spec = this.mir.FindGenericSpec(targetTypeId);
+                if (spec != null) {
+                    kind = 1L;
+                    tidVal = (long)spec.SiteId;
+                } else {
+                    SemaType defTi = ti.ElemTypeId > 0 ? this.mir.Types.GetType(ti.ElemTypeId) : ti;
+                    if (defTi.Kind == TypeKind.Class && defTi.SymId > 0 &&
+                        this.mir.Symbols.GetSymbol(defTi.SymId).Kind == SymbolKind.Class) {
+                        kind = -1L;
+                    }
+                }
+            } else if (ti.Kind == TypeKind.Interface && ti.SymId > 0) {
+                kind = 2L;
+                tidVal = (long)ti.SymId;
+            } else if (ti.Kind == TypeKind.String) {
+                kind = 3L;
+            } else if (ti.Kind == TypeKind.Array) {
+                kind = 4L;
+                tidVal = (long)(ti.Rank > 1 ? ti.Rank : 1);
+            } else {
+                uint primSite = VTableBuilder.GetBoxPrimitiveSiteId(ti.Kind);
+                if (primSite != (uint)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimOther)) {
+                    kind = 5L;
+                    tidVal = (long)primSite;
+                }
+            }
+        }
+        nint i64Ty = this.ctx.Int64Type();
+        nint[] descFields = new nint[] { i64Ty, i64Ty };
+        nint descTy = this.ctx.StructType(descFields, false);
+        nint[] vals = new nint[] {
+            this.ctx.ConstInt(i64Ty, (ulong)kind, true),
+            this.ctx.ConstInt(i64Ty, (ulong)tidVal, true)
+        };
+        nint glob = this.mod.AddGlobal(descTy, "zan_gctx_tt_" + Convert.ToString(gctxId) + "_" + Convert.ToString(slotIdx));
+        this.mod.SetInitializer(glob, this.ctx.ConstStruct(vals, false));
+        this.mod.SetGlobalConstant(glob, true);
+        this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+        this.mod.SetAlignment(glob, 8U);
+        return glob;
+    }
+
+    private nint EmitGctxVTableDesc(int gctxId, int slotIdx, MirGctxSlotDesc sd) {
+        nint i64Ty = this.ctx.Int64Type();
+        nint ptrTy = this.ctx.PtrType();
+        uint siteId = (uint)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimOther);
+        nint vtGlob = this.ctx.ConstPointerNull(ptrTy);
+        MirGenericSpec spec = sd.ResolvedSpecId > 0 ? this.mir.GetGenericSpecById(sd.ResolvedSpecId) : null;
+        if (spec == null && sd.ResolvedTypeId > 0) {
+            spec = this.mir.FindGenericSpec(sd.ResolvedTypeId);
+        }
+        if (spec != null) {
+            siteId = (uint)(spec.SiteId & 0x00FFFFFF);
+            if (spec.HasVptr) {
+                nint g = this.vtables.GetSpecVTableGlobal(spec.SpecId);
+                if (g != 0) { vtGlob = g; }
+            }
+        } else if (sd.ResolvedTypeId > 0 && this.mir.Types != null) {
+            SemaType ti = this.mir.Types.GetType(sd.ResolvedTypeId);
+            if (ti.SymId > 0) {
+                uint csite = (uint)this.vtables.GetCompactSiteId(ti.SymId);
+                if (csite != 0U) { siteId = csite; }
+                if (this.vtables.HasVptrAtZero(ti.SymId)) {
+                    nint g = this.vtables.GetClassVTableGlobal(ti.SymId);
+                    if (g != 0) { vtGlob = g; }
+                }
+            }
+        }
+        nint[] flds = new nint[] { i64Ty, ptrTy };
+        nint descTy = this.ctx.StructType(flds, false);
+        nint[] vals = new nint[] {
+            this.ctx.ConstInt(i64Ty, (ulong)siteId, false),
+            vtGlob
+        };
+        nint glob = this.mod.AddGlobal(descTy, "zan_gctx_vt_" + Convert.ToString(gctxId) + "_" + Convert.ToString(slotIdx));
+        this.mod.SetInitializer(glob, this.ctx.ConstStruct(vals, false));
+        this.mod.SetGlobalConstant(glob, true);
+        this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+        this.mod.SetAlignment(glob, 8U);
+        return glob;
+    }
+
+    private nint EmitGctxNewObjThunk(int gctxId, int slotIdx, MirGctxSlotDesc sd) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint fnTy = this.ctx.FunctionType(ptrTy, new nint[0], false);
+        nint thunkFn = this.mod.AddFunction(
+            "zan_gctx_new_" + Convert.ToString(gctxId) + "_" + Convert.ToString(slotIdx),
+            fnTy
+        );
+        this.mod.SetLinkage(thunkFn, LlvmLinkage.Internal);
+
+        int resolvedTid = sd.ResolvedTypeId;
+        MirGenericSpec spec = sd.ResolvedSpecId > 0 ? this.mir.GetGenericSpecById(sd.ResolvedSpecId) : null;
+        if (spec == null && resolvedTid > 0) {
+            spec = this.mir.FindGenericSpec(resolvedTid);
+        }
+        int symId = (resolvedTid > 0 && this.mir.Types != null) ? this.mir.Types.GetType(resolvedTid).SymId : 0;
+        int payloadSize = spec != null
+            ? (spec.PayloadSize > 0 ? spec.PayloadSize : 8)
+            : this.mapper.GetClassPayloadSize(resolvedTid, symId);
+        uint siteId = spec != null
+            ? (uint)(spec.SiteId & 0x00FFFFFF)
+            : (symId > 0 ? (uint)this.vtables.GetCompactSiteId(symId) : 0U);
+        if (siteId == 0U) {
+            siteId = (uint)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimOther);
+        }
+        nint vtableGlob = 0;
+        if (spec != null) {
+            if (spec.HasVptr) { vtableGlob = this.vtables.GetSpecVTableGlobal(spec.SpecId); }
+        } else if (symId > 0 && this.vtables.HasVptrAtZero(symId)) {
+            vtableGlob = this.vtables.GetClassVTableGlobal(symId);
+        }
+
+        nint entryBb = this.mod.AppendBasicBlock(thunkFn, "entry");
+        this.builder.PositionAtEnd(entryBb);
+
+        nint allocFnTy = 0;
+        nint allocFn = this.rt.GetArcAlloc(out allocFnTy);
+        nint[] aArgs = new nint[] {
+            this.ctx.ConstInt(i64Ty, (ulong)payloadSize, false),
+            this.ctx.ConstInt(i32Ty, (ulong)siteId, false),
+            this.ctx.ConstInt(i32Ty, 0UL, false)
+        };
+        nint objPtr = this.builder.BuildCall2(allocFnTy, allocFn, aArgs, "gnew.obj");
+        this.mod.AddValueAttr(objPtr, 0U, "nonnull", 0UL, true);
+        if (vtableGlob != 0) {
+            this.builder.BuildStore(vtableGlob, objPtr);
+        }
+
+        int ctorFid = sd.CtorFuncId;
+        if (ctorFid >= 0 && ctorFid < this.funcDecls.Count && this.funcDecls[ctorFid].FnVal != 0) {
+            FuncDeclInfo cdecl = this.funcDecls[ctorFid];
+            MirFunc cfn = ctorFid < this.mir.Funcs.Count ? this.mir.Funcs[ctorFid] : null;
+            List<nint> cArgs = new List<nint>();
+            cArgs.Add(objPtr);
+            if (cfn != null && cfn.UsesGctx) {
+                nint cgPtr = (sd.CtorGctxId >= 0 && this.gctxGlobals != null && sd.CtorGctxId < this.gctxGlobals.Length && this.gctxGlobals[sd.CtorGctxId] != 0)
+                    ? this.gctxGlobals[sd.CtorGctxId]
+                    : this.ctx.ConstPointerNull(ptrTy);
+                cArgs.Add(cgPtr);
+            }
+            nint errSlot = 0;
+            if (cdecl.UsesErrOut) {
+                errSlot = this.builder.BuildAlloca(ptrTy, "gnew.err");
+                this.builder.BuildStore(this.ctx.ConstPointerNull(ptrTy), errSlot);
+                cArgs.Add(errSlot);
+            }
+            nint[] cArgArr = new nint[cArgs.Count];
+            for (int ci = 0; ci < cArgs.Count; ci = ci + 1) { cArgArr[ci] = cArgs[ci]; }
+            this.builder.BuildCall2(cdecl.FnTy, cdecl.FnVal, cArgArr, "");
+            if (cdecl.UsesErrOut && errSlot != 0) {
+                nint errVal = this.builder.BuildLoad2(ptrTy, errSlot, "gnew.ev");
+                nint hasErr = this.builder.BuildICmp(LlvmIntPredicate.Ne, errVal, this.ctx.ConstPointerNull(ptrTy), "gnew.has");
+                nint errBb = this.mod.AppendBasicBlock(thunkFn, "gnew.err.bb");
+                nint okBb = this.mod.AppendBasicBlock(thunkFn, "gnew.ok.bb");
+                this.builder.BuildCondBr(hasErr, errBb, okBb);
+
+                this.builder.PositionAtEnd(errBb);
+                nint psTy = 0;
+                nint psFn = this.rt.GetEhPendingSet(out psTy);
+                this.builder.BuildCall2(psTy, psFn, new nint[] { errVal }, "");
+                nint relTy = 0;
+                nint relFn = this.rt.GetArcRelease(out relTy);
+                this.builder.BuildCall2(relTy, relFn, new nint[] { objPtr }, "");
+                this.builder.BuildRet(this.ctx.ConstPointerNull(ptrTy));
+
+                this.builder.PositionAtEnd(okBb);
+            }
+        }
+
+        this.builder.BuildRet(objPtr);
+        return thunkFn;
+    }
+
+    private void PopulateGctxGlobals() {
+        if (this.mir == null || this.mir.GenericGctxs == null || this.gctxGlobals == null) { return; }
+        nint ptrTy = this.ctx.PtrType();
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+        for (int i = 0; i < this.mir.GenericGctxs.Count; i = i + 1) {
+            MirGctxCallInstance gc = this.mir.GenericGctxs[i];
+            nint glob = i < this.gctxGlobals.Length ? this.gctxGlobals[i] : 0;
+            if (glob == 0) { continue; }
+            int nSlots = (gc != null && gc.Slots != null) ? gc.Slots.Count : 0;
+            if (nSlots <= 0) {
+                nint[] empty = new nint[] { nullPtr };
+                this.mod.SetInitializer(glob, this.ctx.ConstArray(ptrTy, empty));
+                continue;
+            }
+            nint[] slotVals = new nint[nSlots];
+            for (int si = 0; si < nSlots; si = si + 1) {
+                MirGctxSlotDesc sd = gc.Slots[si];
+                nint sv = nullPtr;
+                if (sd != null) {
+                    if (sd.Kind == MirGctxSlotKind.TypeInfo) {
+                        int rtid = sd.ResolvedTypeId > 0 ? sd.ResolvedTypeId : this.mir.Types.TypeObject;
+                        sv = this.reflectCg.GetOrReserveTypeRecord(rtid);
+                    } else if (sd.Kind == MirGctxSlotKind.TypeTest) {
+                        sv = this.EmitGctxTypeTestDesc(i, si, sd.ResolvedTypeId);
+                    } else if (sd.Kind == MirGctxSlotKind.StaticFieldPtr) {
+                        int ftid = this.ResolveGctxStaticFieldType(sd.ResolvedOwnerSpecId, sd.SymId);
+                        sv = sd.ResolvedOwnerSpecId > 0
+                            ? this.GetOrCreateGenericStaticGlobal(sd.ResolvedOwnerSpecId, sd.SymId, ftid)
+                            : this.GetOrCreateStaticGlobal(sd.SymId, ftid);
+                    } else if (sd.Kind == MirGctxSlotKind.NewObjThunk) {
+                        sv = this.EmitGctxNewObjThunk(i, si, sd);
+                    } else if (sd.Kind == MirGctxSlotKind.VTablePtr) {
+                        sv = this.EmitGctxVTableDesc(i, si, sd);
+                    } else if (sd.Kind == MirGctxSlotKind.SubGctx) {
+                        if (sd.SubGctxId >= 0 && sd.SubGctxId < this.gctxGlobals.Length && this.gctxGlobals[sd.SubGctxId] != 0) {
+                            sv = this.gctxGlobals[sd.SubGctxId];
+                        }
+                    }
+                }
+                slotVals[si] = sv != 0 ? sv : nullPtr;
+            }
+            this.mod.SetInitializer(glob, this.ctx.ConstArray(ptrTy, slotVals));
+        }
+    }
+
+    private nint TryEvalStaticGlobalConstInit(int fieldSymId, int typeId, nint llTy) {
+        if (this.mir.Arena == null || this.mir.Symbols == null || fieldSymId <= 0) { return 0; }
+        Symbol fs = this.mir.Symbols.GetSymbol(fieldSymId);
+        if (!fs.IsValid() || fs.AstNodeId < 0) { return 0; }
+        AstNode fn = this.mir.Arena.GetNode(fs.AstNodeId);
+        if (fn.Kind != AstKind.FieldDecl || fn.B < 0) { return 0; }
+
+        int ownerSym = fs.ParentSymId;
+        if (this.mapper.IsFloatType(typeId)) {
+            double fv = 0.0;
+            if (StaticInitializer.TryFloat(this.mir, fn.B, ownerSym, out fv)) {
+                return this.ctx.ConstReal(llTy, fv);
+            }
+            return 0;
+        }
+        if ((fs.ExtraFlags & SymExtraFlags.HasConstString()) != 0 && fs.ConstValue > 0L) {
+            if (this.opts != null && this.opts.ObfuscateStrings) { return 0; }
+            return this.mapper.ConstStringLiteralPtr(this.mir.Interner.Get((int)fs.ConstValue));
+        }
+        if (this.mapper.IsDecimalType(typeId) || this.mapper.IsStructValueType(typeId) ||
+            this.mapper.IsPointerLikeType(typeId)) {
+            return 0;
+        }
+        SemaType ti = this.mir.Types.GetType(typeId);
+        if (ti.Kind == TypeKind.Nullable || ti.Kind == TypeKind.InlineArray || ti.Kind == TypeKind.SimdVec ||
+            ti.Kind == TypeKind.Array || ti.Kind == TypeKind.String || ti.Kind == TypeKind.Class ||
+            ti.Kind == TypeKind.Interface || ti.Kind == TypeKind.Object || ti.Kind == TypeKind.Delegate ||
+            ti.Kind == TypeKind.Func || ti.Kind == TypeKind.Task || ti.Kind == TypeKind.GenericInst) {
+            return 0;
+        }
+        long cv = 0L;
+        if (!StaticInitializer.TryInt(this.mir, fn.B, ownerSym, out cv)) { return 0; }
+        if (ti.Kind == TypeKind.Bool) {
+            return this.ctx.ConstInt(llTy, cv != 0L ? 1UL : 0UL, false);
+        }
+        return this.ctx.ConstInt(llTy, (ulong)cv, this.mapper.IsSignedIntType(typeId));
+    }
+
+    private void DeclareAllFunctions() {
+        // Runtime compiled into the module: exported definitions are created first, so an
+        // extern declaration of the same symbol (a cross-file [DllImport] with a looser
+        // signature) resolves to the definition's LLVM function and type.
+        if (this.mir.RuntimeSourceFiles.Count > 0) {
+            this.DeclareFunctionsPass(true);
+        }
+        this.DeclareFunctionsPass(false);
+    }
+
+    private void DeclareFunctionsPass(bool exportedDefsOnly) {
+        for (int f = 0; f < this.mir.Funcs.Count; f = f + 1) {
+            MirFunc fn = this.mir.Funcs[f];
+            if (exportedDefsOnly && (fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fn.ExternSymbolId <= 0)) {
+                continue;
+            }
+            if (fn.IsPruned) {
+                this.funcDecls.Add(new FuncDeclInfo(f, fn.SymId, "", (nint)0, (nint)0, fn.ReturnTypeId, new List<int>(), fn.IsExtern));
+                continue;
+            }
+            List<int> paramTypeIds = new List<int>();
+            for (int i = 0; i < fn.Locals.Count; i = i + 1) {
+                if (fn.Locals[i].IsParam) {
+                    paramTypeIds.Add(fn.Locals[i].TypeId);
+                }
+            }
+
+            bool usesErrOut = this.FuncUsesErrOut(f);
+            nint retTy = this.mapper.MapType(fn.ReturnTypeId);
+            nint[] paramTys = new nint[paramTypeIds.Count + (usesErrOut ? 1 : 0)];
+            for (int i = 0; i < paramTypeIds.Count; i = i + 1) {
+                paramTys[i] = this.mapper.MapType(paramTypeIds[i]);
+            }
+            if (usesErrOut) {
+                paramTys[paramTypeIds.Count] = this.ctx.PtrType();
+            }
+
+            bool isVariadic = fn.SymId > 0 && this.mir.Symbols != null &&
+                (this.mir.Symbols.GetSymbol(fn.SymId).ExtraFlags & SymExtraFlags.Variadic()) != 0;
+            nint fnTy = this.ctx.FunctionType(retTy, paramTys, isVariadic);
+            string mangled = this.ComputeMangledName(fn);
+
+            nint fnVal = 0;
+            nint declFnTy = fnTy;
+            CAbiExternSig abiSig = null;
+            bool isInternalDef = false;
+            bool shouldDeclare = !this.IsBuiltinConsoleFunc(fn) && !this.IsBuiltinIntrinsicFunc(fn) && (fn.IsExtern || fn.Blocks.Count > 0);
+            if (shouldDeclare) {
+                bool isStubbedExtern = this.IsStubbedExternFunc(fn);
+                if (fn.IsExtern && !isStubbedExtern && !exportedDefsOnly) {
+                    nint prevVal = this.mod.GetNamedFunction(mangled);
+                    if (prevVal == 0 || this.mod.IsDeclaration(prevVal)) {
+                        abiSig = this.CAbiTryBuildExternSig(fn, fn.ReturnTypeId, paramTypeIds, isVariadic);
+                        if (abiSig != null && abiSig.HasAggregates) {
+                            declFnTy = abiSig.CFnTy;
+                        }
+                    }
+                }
+                if (fn.IsExtern && !isStubbedExtern && (abiSig == null || !abiSig.HasAggregates)) {
+                    fnVal = this.rt.Libc.Resolve(mangled, retTy, paramTys, isVariadic);
+                }
+                if (fnVal == 0) {
+                    fnVal = this.mod.GetNamedFunction(mangled);
+                }
+                bool isDefinition = !fn.IsExtern && fn.Blocks.Count > 0;
+                int rtFlags = this.mir.RuntimeSourceFlagsOf(fn);
+                if (fnVal != 0 && isDefinition && this.mod.IsDeclaration(fnVal)) {
+                    // A runtime definition following an extern declaration of the same symbol
+                    // (closed-world runtime): the definition decides the linkage.
+                    int defLinkage = this.DefinitionLinkage(fn, isStubbedExtern, rtFlags, mangled);
+                    isInternalDef = defLinkage == LlvmLinkage.Internal;
+                    this.mod.SetLinkage(fnVal, defLinkage);
+                    if (this.opts != null && this.opts.EmitLib && rtFlags != 0 && !isInternalDef && !this.IsLibExport(fn) && LlvmLib.FnSetVisibility != 0) {
+                        NativeMemory.InvokeVoid(LlvmLib.FnSetVisibility, fnVal, 1);
+                    }
+                }
+                if (fnVal == 0) {
+                    fnVal = this.mod.AddFunction(mangled, declFnTy);
+                    int defLinkage = this.DefinitionLinkage(fn, isStubbedExtern, rtFlags, mangled);
+                    isInternalDef = defLinkage == LlvmLinkage.Internal;
+                    this.mod.SetLinkage(fnVal, defLinkage);
+                    if (isDefinition && this.opts != null && this.opts.EmitLib && rtFlags != 0 && !isInternalDef && !this.IsLibExport(fn) && LlvmLib.FnSetVisibility != 0) {
+                        NativeMemory.InvokeVoid(LlvmLib.FnSetVisibility, fnVal, 1);
+                    }
+                    if (this.isWindowsTarget && this.opts.EmitLib && this.IsLibExport(fn)) { this.mod.SetDllExport(fnVal); }
+                    if (isStubbedExtern) {
+                        nint stubBb = this.mod.AppendBasicBlock(fnVal, "stub.entry");
+                        this.builder.PositionAtEnd(stubBb);
+                        if (retTy == this.ctx.VoidType()) {
+                            this.builder.BuildRetVoid();
+                        } else {
+                            this.builder.BuildRet(this.ctx.ConstNull(retTy));
+                        }
+                    }
+                }
+                if (abiSig != null && fnVal != 0 && this.mod.IsDeclaration(fnVal)) {
+                    this.CAbiApplyDeclAttrs(fnVal, abiSig, false);
+                }
+            }
+
+            if (exportedDefsOnly) { continue; }
+            if (fnVal != 0 && !fn.IsExtern && fn.Blocks.Count > 0) {
+                this.mod.SetAlignment(fnVal, 2U);
+                int xf = (fn.SymId > 0 && this.mir.Symbols != null) ? this.mir.Symbols.GetSymbol(fn.SymId).ExtraFlags : 0;
+                bool isCold = (xf & SymExtraFlags.Cold()) != 0;
+                bool sizeProfile = this.opts != null && (this.opts.OptimizeForSize || this.opts.Publish || this.opts.MinSize);
+                if (this.WantsOptSizeAttr(fn) || (isCold && sizeProfile)) {
+                    this.mod.AddFunctionAttr(fnVal, "optsize");
+                }
+                if (sizeProfile && (isCold || (this.opts.MinSize && !fn.IsEntry))) {
+                    this.mod.AddFunctionAttr(fnVal, "minsize");
+                }
+                if (this.opts.OptimizeForSize && !fn.IsEntry && isInternalDef) {
+                    this.mod.SetUnnamedAddr(fnVal, LlvmUnnamedAddr.Global);
+                }
+                if ((xf & SymExtraFlags.NoInline()) != 0) { this.mod.AddFunctionAttr(fnVal, "noinline"); }
+                if ((xf & SymExtraFlags.AlwaysInline()) != 0 && (xf & SymExtraFlags.NoInline()) == 0) {
+                    this.mod.AddFunctionAttr(fnVal, "alwaysinline");
+                }
+                if (isCold) { this.mod.AddFunctionAttr(fnVal, "cold"); }
+                if (fn.SymId > 0 && this.mir.Symbols != null) {
+                    string rawFnFeat = this.mir.Symbols.GetTargetFeature(fn.SymId);
+                    if (rawFnFeat != null && rawFnFeat.Length > 0) {
+                        if (this.cachedBaseTargetFeatures.Length == 0) {
+                            this.cachedBaseTargetFeatures = this.ResolveTargetFeatures();
+                        }
+                        string fullFnFeat = this.BuildFuncTargetFeatures(this.cachedBaseTargetFeatures, rawFnFeat);
+                        if (fullFnFeat.Length > 0 && LlvmLib.FnCreateStringAttribute != 0 && LlvmLib.FnAddAttributeAtIndex != 0) {
+                            this.mod.AddFunctionAttr(fnVal, "noinline");
+                            this.AddFnStringAttr(fnVal, "target-cpu", this.ResolveTargetCpu());
+                            this.AddFnStringAttr(fnVal, "target-features", fullFnFeat);
+                            this.targetFeatFnAttrs[fnVal] = fullFnFeat;
+                        }
+                    }
+                }
+            }
+
+            if (usesErrOut && fnVal != 0) {
+                uint errIdx = (uint)(paramTypeIds.Count + 1);
+                this.mod.AddEnumAttr(fnVal, errIdx, "noalias", false);
+                this.mod.AddEnumAttr(fnVal, errIdx, "nocapture", false);
+                this.mod.AddEnumAttr(fnVal, errIdx, "nonnull", false);
+            }
+
+            FuncDeclInfo fdi = new FuncDeclInfo(f, fn.SymId, mangled, fnVal, declFnTy, fn.ReturnTypeId, paramTypeIds, fn.IsExtern);
+            fdi.UsesErrOut = usesErrOut;
+            fdi.CAbiSig = abiSig;
+            this.funcDecls.Add(fdi);
+        }
+    }
+
+    // Per-function optimization level for runtime sources compiled into the program: runtime
+    // code keeps the -O2/-Os level its prebuilt object is built with, whatever the module's.
+    private bool WantsOptSizeAttr(MirFunc fn) {
+        int rtFlags = this.mir.RuntimeSourceFlagsOf(fn);
+        if (this.opts.OptimizeForSize) {
+            return (rtFlags & RuntimeSourceFlags.SpeedOpt) == 0;
+        }
+        return rtFlags != 0 && (rtFlags & RuntimeSourceFlags.SpeedOpt) == 0 &&
+            !this.opts.OptimizeForSize && this.opts.OptLevel > 0;
+    }
+
+    // Compile-time integer value of each call argument (long.MinValue when not a constant):
+    // a single-definition `const_int` local in the current function.
+    private MirFunc constDefsFunc;
+    private long[] constDefs;
+
+    private long[] ConstArgsOf(int argStart, int argLen) {
+        if (this.constDefsFunc != this.curFunc) {
+            int n = this.curFunc.Locals.Count;
+            long[] vals = new long[n];
+            int[] defs = new int[n];
+            for (int i = 0; i < n; i = i + 1) { vals[i] = long.MinValue; }
+            for (int b = 0; b < this.curFunc.Blocks.Count; b = b + 1) {
+                MirBlock blk = this.curFunc.Blocks[b];
+                for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                    MirInst inst = blk.Insts[k];
+                    int d = inst.DstLocal;
+                    if (d < 0 || d >= n) { continue; }
+                    defs[d] = defs[d] + 1;
+                    if (inst.Op == MirOp.ConstInt) {
+                        vals[d] = inst.IntVal;
+                    } else if ((inst.Op == MirOp.Cast || inst.Op == MirOp.Copy) &&
+                               inst.SrcA >= 0 && inst.SrcA < n && defs[inst.SrcA] == 1) {
+                        vals[d] = vals[inst.SrcA];
+                    } else {
+                        vals[d] = long.MinValue;
+                    }
+                }
+                int tr = blk.Term.RetLocal;
+                if (blk.Term.Kind == MirTermKind.Invoke && tr >= 0 && tr < n) { defs[tr] = defs[tr] + 2; }
+            }
+            for (int i = 0; i < n; i = i + 1) {
+                if (defs[i] != 1 || this.curFunc.Locals[i].IsParam) { vals[i] = long.MinValue; }
+            }
+            this.constDefs = vals;
+            this.constDefsFunc = this.curFunc;
+        }
+        long[] res = new long[argLen];
+        for (int i = 0; i < argLen; i = i + 1) {
+            int l = this.curFunc.ArgPool[argStart + i];
+            res[i] = (l >= 0 && l < this.constDefs.Length) ? this.constDefs[l] : long.MinValue;
+        }
+        return res;
+    }
+
+    /// --emit-lib export table: FuncId -> C symbol (Type_Method) for the public static methods
+    /// of the user's non-generic classes/structs (see CodegenOptions.LibExportSources).
+    /// Built once; a name already taken (an overload, or the same type name in two
+    /// namespaces) keeps the first definition.
+    private Dictionary<int, string> LibExportNames() {
+        if (this.libExports != null) { return this.libExports; }
+        this.libExports = new Dictionary<int, string>();
+        if (this.opts == null || this.opts.LibExportSources == null || this.opts.LibExportSources.Count == 0 ||
+            this.opts.SourceMap == null || this.mir.Symbols == null || this.mir.Arena == null || this.mir.Interner == null) {
+            return this.libExports;
+        }
+        HashSet<string> sources = new HashSet<string>();
+        for (int i = 0; i < this.opts.LibExportSources.Count; i = i + 1) {
+            sources.Add(Path.GetFullPath(this.opts.LibExportSources[i]));
+        }
+        HashSet<int> files = new HashSet<int>();
+        for (int i = 0; i < this.opts.SourceMap.FileCount(); i = i + 1) {
+            SourceFile sf = this.opts.SourceMap.GetFile(i);
+            if (sf != null && sources.Contains(Path.GetFullPath(sf.Path))) { files.Add(i); }
+        }
+        HashSet<string> taken = new HashSet<string>();
+        for (int f = 0; f < this.mir.Funcs.Count; f = f + 1) {
+            MirFunc fn = this.mir.Funcs[f];
+            if (fn == null || fn.IsExtern || fn.IsClosure || fn.IsSpecialized || fn.IsEntry ||
+                fn.ExternSymbolId > 0 || fn.Blocks.Count == 0 || fn.SymId <= 0) {
+                continue;
+            }
+            Symbol s = this.mir.Symbols.GetSymbol(fn.SymId);
+            if (!s.IsValid() || s.Kind != SymbolKind.Method || s.AstNodeId < 0 || s.TypeParamLen > 0 ||
+                (s.Flags & AstFlags.Public()) == 0 || (s.Flags & AstFlags.Static()) == 0 || s.ParentSymId <= 0) {
+                continue;
+            }
+            Symbol owner = this.mir.Symbols.GetSymbol(s.ParentSymId);
+            if (!owner.IsValid() || (owner.Kind != SymbolKind.Class && owner.Kind != SymbolKind.Struct) ||
+                owner.TypeParamLen > 0) {
+                continue;
+            }
+            if (!files.Contains(this.mir.Arena.GetNode(s.AstNodeId).Span.FileId)) { continue; }
+            string name = this.mir.Interner.Get(owner.NameId) + "_" + this.mir.Interner.Get(s.NameId);
+            if (taken.Add(name)) { this.libExports[fn.FuncId] = name; }
+        }
+        return this.libExports;
+    }
+
+    private bool IsLibExport(MirFunc fn) {
+        return fn != null && this.LibExportNames().ContainsKey(fn.FuncId);
+    }
+
+    private int DefinitionLinkage(MirFunc fn, bool isStubbedExtern, int rtFlags, string nativeName) {
+        if (this.IsLibExport(fn)) { return LlvmLinkage.External; }
+        if (this.mir != null && this.mir.KeepUserDeclarations && !this.opts.Publish && !isStubbedExtern && rtFlags == 0 && !fn.IsExtern && fn.Blocks.Count > 0) {
+            bool isUserSrc = true;
+            if (fn.SymId > 0 && this.mir.Symbols != null && this.mir.Arena != null && this.opts.SourceMap != null) {
+                int aid = this.mir.Symbols.GetSymbol(fn.SymId).AstNodeId;
+                if (aid >= 0 && aid < this.mir.Arena.NodeCount()) {
+                    SourceSpan sp = this.mir.Arena.GetNode(aid).Span;
+                    if (sp.IsValid()) {
+                        SourceFile sf = this.opts.SourceMap.GetFile(sp.FileId);
+                        if (sf != null && sf.Path != null && (sf.Path.StartsWith("<builtin") || sf.Path.Contains("/stdlib/"))) {
+                            isUserSrc = false;
+                        }
+                    }
+                }
+            }
+            if (isUserSrc) { return LlvmLinkage.External; }
+        }
+        bool isExportAttr = false;
+        bool isWeakExport = false;
+        if (fn.SymId > 0 && this.mir.Symbols != null) {
+            Symbol fs = this.mir.Symbols.GetSymbol(fn.SymId);
+            isExportAttr = (fs.ExtraFlags & SymExtraFlags.Export()) != 0;
+            isWeakExport = (fs.ExtraFlags & SymExtraFlags.WeakExport()) != 0;
+        }
+        bool isExported = !isStubbedExtern && (fn.IsExtern || fn.ExternSymbolId > 0 || fn.IsEntry || isExportAttr);
+        if (isExported && !fn.IsExtern && !fn.IsEntry && rtFlags != 0) {
+            // Self-contained native archives each use their own ARC site IDs,
+            // exception state and destructor tables, including the EH helpers.
+            if (this.opts.EmitArchive) { return LlvmLinkage.Internal; }
+            // The native linker's --wrap redirects calls from the CRT and other objects
+            // to these allocator definitions, even when LLVM sees no calls in this module.
+            // Core EH ABI exports can also be called by separate runtime/accel archives
+            // (e.g. libzancrypto.a) linked alongside --runtime-from-source.
+            if (nativeName == "__wrap_malloc" || nativeName == "__wrap_free" ||
+                nativeName == "__wrap_calloc" || nativeName == "__wrap_realloc" ||
+                nativeName == "__wrap___malloc_allzerop" ||
+                nativeName == "zan_eh_tls_get" || nativeName == "zan_eh_pending_set") {
+                return LlvmLinkage.External;
+            }
+            // LLVM may inline and discard the other closed-world runtime exports.
+            return LlvmLinkage.Internal;
+        }
+        int linkage = isExported ? LlvmLinkage.External : LlvmLinkage.Internal;
+        if (isWeakExport && !fn.IsExtern) {
+            linkage = LlvmLinkage.WeakAny;
+        }
+        return linkage;
+    }
+
+    private bool IsStubbedExternFunc(MirFunc fn) {
+        if (fn == null || !fn.IsExtern || fn.ExternLibId <= 0 || this.opts == null ||
+            this.opts.StubbedExternLibs == null || this.opts.StubbedExternLibs.IsEmpty() ||
+            this.mir == null || this.mir.Interner == null) {
+            return false;
+        }
+        string raw = this.mir.Interner.Get(fn.ExternLibId);
+        if (raw == null) { return false; }
+        string s = raw.Trim();
+        if (s.Length == 0) { return false; }
+        string low = s.ToLower();
+        if (low.EndsWith(".dll")) { s = s.Substring(0, s.Length - 4); }
+        else if (low.EndsWith(".dylib")) { s = s.Substring(0, s.Length - 6); }
+        else if (low.EndsWith(".so")) { s = s.Substring(0, s.Length - 3); }
+        else if (low.EndsWith(".lib")) { s = s.Substring(0, s.Length - 4); }
+        else if (low.EndsWith(".a")) { s = s.Substring(0, s.Length - 2); }
+        if (s.Length > 3 && s.Substring(0, 3).ToLower() == "lib") {
+            s = s.Substring(3, s.Length - 3);
+        }
+        return this.opts.StubbedExternLibs.Contains(s.ToLower());
+    }
+
+    private string ComputeMangledName(MirFunc fn) {
+        string libName = null;
+        if (this.LibExportNames().TryGetValue(fn.FuncId, out libName)) { return libName; }
+        if (fn.ExternSymbolId > 0 && this.mir.Interner != null) {
+            string ext = this.mir.Interner.Get(fn.ExternSymbolId);
+            if (ext.Length > 0) {
+                return ext;
+            }
+        }
+        if (fn.IsExtern && fn.NameId > 0 && this.mir.Interner != null) {
+            string extName = this.mir.Interner.Get(fn.NameId);
+            if (extName.Length > 0) {
+                return extName;
+            }
+        }
+
+        string raw = "fn";
+        if (fn.SymId > 0 && this.mir.Symbols != null && this.mir.Interner != null) {
+            Symbol s = this.mir.Symbols.GetSymbol(fn.SymId);
+            if (s.FullNameId > 0) {
+                raw = this.mir.Interner.Get(s.FullNameId);
+            } else if (fn.NameId > 0) {
+                raw = this.mir.Interner.Get(fn.NameId);
+            }
+        } else if (fn.NameId > 0 && this.mir.Interner != null) {
+            raw = this.mir.Interner.Get(fn.NameId);
+        }
+
+        if (fn.IsClosure) {
+            return "zan_closure_" + Convert.ToString(fn.FuncId) + "_" + this.mapper.SanitizeSymbol(raw);
+        }
+        if (fn.IsSpecialized) {
+            string tag = (fn.SpecTag != null && fn.SpecTag.Length > 0) ? ("_" + this.mapper.SanitizeSymbol(fn.SpecTag)) : "";
+            return "zan_spec_" + Convert.ToString(fn.FuncId) + "_" + this.mapper.SanitizeSymbol(raw) + tag;
+        }
+
+        int idTag = fn.SymId > 0 ? fn.SymId : fn.FuncId;
+        return "zan_fn_" + Convert.ToString(idTag) + "_" + this.mapper.SanitizeSymbol(raw);
+    }
+
+    private bool IsBuiltinConsoleFunc(MirFunc fn) {
+        if (fn == null || !fn.IsExtern || fn.SymId <= 0) {
+            return false;
+        }
+        return this.IsBuiltinConsoleSym(fn.SymId);
+    }
+
+    private bool IsBuiltinConsoleSym(int symId) {
+        if (this.mir == null) {
+            return false;
+        }
+        IntrinsicKind kind = IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, symId);
+        return IntrinsicCatalog.IsConsole(kind);
+    }
+
+    private bool IsBuiltinIntrinsicFunc(MirFunc fn) {
+        if (fn == null || !fn.IsExtern || fn.SymId <= 0) {
+            return false;
+        }
+        return this.IsBuiltinIntrinsicSym(fn.SymId);
+    }
+
+    private bool IsBuiltinIntrinsicSym(int symId) {
+        if (this.mir == null) {
+            return false;
+        }
+        IntrinsicKind kind = IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, symId);
+        return IntrinsicCatalog.IsBuiltinCodegen(kind);
+    }
+}

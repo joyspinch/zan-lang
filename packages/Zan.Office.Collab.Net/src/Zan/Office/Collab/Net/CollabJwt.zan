@@ -1,0 +1,183 @@
+using System;
+using System.Collections.Generic;
+using Zan.Json;
+using Zan.Security.Cryptography;
+using System.Text;
+using Zan.Office.Collab;
+
+namespace Zan.Office.Collab.Net;
+
+// Stateless RFC 7519 HMAC-SHA256 (HS256) JWT utility for enterprise Collab Server auth.
+// Claims supported:
+//   - sub   (string): authoritative userId
+//   - name  (string): display userName
+//   - dept  (string): deptId
+//   - role  (string): "admin"|"manager"|"editor"|"commenter"|"viewer"
+//   - bits  (int)   : optional explicit CollabPermBits mask (overrides role if > 0)
+//   - room  (string): optional room restriction (if non-empty, must match env.roomId)
+//   - exp   (int64) : expiration UTC unix seconds (reject if nowSec >= exp; fail-closed if malformed)
+//   - nbf   (int64) : not-before UTC unix seconds (reject if nowSec < nbf; fail-closed if malformed)
+public static class CollabJwt {
+    public static string Base64UrlEncode(byte[] data) {
+        if (data == null || data.Length == 0) { return ""; }
+        return Jwt.Base64UrlEncode(data, data.Length);
+    }
+
+    public static byte[] Base64UrlDecode(string b64url) {
+        if (b64url == null || b64url == "") { return null; }
+        List<int> outLen = new List<int>();
+        outLen.Add(0);
+        byte[] decoded = Jwt.Base64UrlDecode(b64url, outLen);
+        if (decoded == null || outLen[0] < 0) { return null; }
+        if (decoded.Length == outLen[0]) { return decoded; }
+        byte[] exact = new byte[outLen[0]];
+        for (int i = 0; i < outLen[0]; i = i + 1) { exact[i] = decoded[i]; }
+        return exact;
+    }
+
+    public static bool ConstantTimeBytesEqual(byte[] a, byte[] b) {
+        if (a == null || b == null || a.Length != b.Length) { return false; }
+        int diff = 0;
+        for (int i = 0; i < a.Length; i = i + 1) {
+            diff = diff | ((a[i] & 255) ^ (b[i] & 255));
+        }
+        return diff == 0;
+    }
+
+    private static bool HasDuplicateKeys(JsonValue node) {
+        if (node == null) { return false; }
+        if (node.IsObject()) {
+            int n = node.Count();
+            if (n > 1) {
+                HashSet<string> seen = new HashSet<string>();
+                for (int i = 0; i < n; i = i + 1) {
+                    string key = node.KeyAt(i);
+                    if (seen.Contains(key)) { return true; }
+                    seen.Add(key);
+                    if (CollabJwt.HasDuplicateKeys(node.ValAt(i))) { return true; }
+                }
+            } else if (n == 1) {
+                if (CollabJwt.HasDuplicateKeys(node.ValAt(0))) { return true; }
+            }
+        } else if (node.IsArray()) {
+            int count = node.Count();
+            for (int i = 0; i < count; i = i + 1) {
+                if (CollabJwt.HasDuplicateKeys(node.At(i))) { return true; }
+            }
+        }
+        return false;
+    }
+
+    public static string SignHs256(string payloadJson, string secret) {
+        if (secret == null || secret == "") { return ""; }
+        string pay = payloadJson == null ? "{}" : payloadJson;
+        JsonValue pJson = null;
+        try { pJson = JsonValue.Parse(pay); } catch (Exception) { return ""; }
+        if (pJson == null || !pJson.IsObject() || CollabJwt.HasDuplicateKeys(pJson)) { return ""; }
+        string hdr = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}";
+        string h64 = CollabJwt.Base64UrlEncode(Encoding.GetBytes(hdr));
+        string p64 = CollabJwt.Base64UrlEncode(Encoding.GetBytes(pay));
+        string signingInput = h64 + "." + p64;
+        byte[] sig = Hmac.Sha256(Encoding.GetBytes(secret), Encoding.GetBytes(signingInput));
+        string s64 = CollabJwt.Base64UrlEncode(sig);
+        return signingInput + "." + s64;
+    }
+
+    private static JsonValue VerifyHs256Core(string token, string secret, long nowUnixSec, out string payloadJson) {
+        payloadJson = "";
+        if (token == null || secret == null || token == "" || secret == "" || token.Length > 65536) { return null; }
+        int d1 = token.IndexOf(".");
+        if (d1 <= 0 || d1 > 8192) { return null; }
+        int d2 = token.IndexOf(".", d1 + 1);
+        if (d2 <= d1 + 1 || token.IndexOf(".", d2 + 1) >= 0) { return null; }
+        string h64 = token.Substring(0, d1);
+        string p64 = token.Substring(d1 + 1, d2 - d1 - 1);
+        string s64 = token.Substring(d2 + 1);
+        if (s64 == "") { return null; }
+
+        byte[] hdrBytes = CollabJwt.Base64UrlDecode(h64);
+        byte[] payBytes = CollabJwt.Base64UrlDecode(p64);
+        byte[] sigBytes = CollabJwt.Base64UrlDecode(s64);
+        if (hdrBytes == null || payBytes == null || sigBytes == null || sigBytes.Length != 32) { return null; }
+
+        JsonValue hJson = null;
+        try { hJson = JsonValue.Parse(Encoding.GetString(hdrBytes)); } catch (Exception) { return null; }
+        if (hJson == null || !hJson.IsObject() || CollabJwt.HasDuplicateKeys(hJson)) { return null; }
+        JsonValue algVal = hJson.Get("alg");
+        if (algVal == null || !algVal.IsString() || algVal.AsString("") != "HS256") { return null; }
+
+        string signingInput = h64 + "." + p64;
+        byte[] expected = Hmac.Sha256(Encoding.GetBytes(secret), Encoding.GetBytes(signingInput));
+        if (!CollabJwt.ConstantTimeBytesEqual(sigBytes, expected)) { return null; }
+
+        string payStr = Encoding.GetString(payBytes);
+        JsonValue pJson = null;
+        try { pJson = JsonValue.Parse(payStr); } catch (Exception) { return null; }
+        if (pJson == null || !pJson.IsObject() || CollabJwt.HasDuplicateKeys(pJson)) { return null; }
+
+        long now = nowUnixSec > 0L ? nowUnixSec : (DateTime.UtcNow().ToUnixMilliseconds() / 1000L);
+        if (pJson.Has("exp")) {
+            JsonValue expVal = pJson.Get("exp");
+            if (expVal == null || !expVal.IsInt()) { return null; }
+            long exp = pJson.Long("exp", -1L);
+            if (exp <= 0L || now >= exp) { return null; }
+        }
+        if (pJson.Has("nbf")) {
+            JsonValue nbfVal = pJson.Get("nbf");
+            if (nbfVal == null || !nbfVal.IsInt()) { return null; }
+            long nbf = pJson.Long("nbf", -1L);
+            if (nbf < 0L || now < nbf) { return null; }
+        }
+
+        payloadJson = payStr;
+        return pJson;
+    }
+
+    public static bool VerifyHs256(string token, string secret, long nowUnixSec, out string payloadJson) {
+        return CollabJwt.VerifyHs256Core(token, secret, nowUnixSec, out payloadJson) != null;
+    }
+
+    public static CollabUserCtx VerifyToUserCtx(string token, string secret, string expectedRoomId, long nowUnixSec) {
+        string payStr = "";
+        JsonValue jo = CollabJwt.VerifyHs256Core(token, secret, nowUnixSec, out payStr);
+        if (jo == null) { return null; }
+
+        if (jo.Has("room")) {
+            JsonValue rv = jo.Get("room");
+            if (rv != null && !rv.IsNull() && !rv.IsString()) { return null; }
+        }
+        string roomClaim = jo.Str("room", "");
+        if (roomClaim != "" && expectedRoomId != null && expectedRoomId != "" && roomClaim != expectedRoomId) {
+            return null;
+        }
+
+        string sub = jo.Str("sub", "");
+        if (sub == "") { sub = jo.Str("userId", ""); }
+        if (sub == "") { return null; }
+        string name = jo.Str("name", "");
+        if (name == "") { name = sub; }
+        string dept = jo.Str("dept", "");
+
+        int bits = 0;
+        if (jo.Has("bits")) {
+            JsonValue bv = jo.Get("bits");
+            if (bv == null || !bv.IsInt()) { return null; }
+            bits = jo.Int("bits", 0);
+            if (bits < 0) { return null; }
+        }
+        string role = jo.Str("role", "editor").ToLower();
+        if (bits <= 0) {
+            if (role == "admin" || role == "manager" || role == "owner") { bits = CollabPermBits.RoleManager; }
+            else if (role == "editor") { bits = CollabPermBits.RoleEditor; }
+            else if (role == "commenter") { bits = CollabPermBits.RoleCommenter; }
+            else { bits = CollabPermBits.RoleViewer; }
+        }
+        bits = bits & CollabPermBits.Admin;
+
+        CollabUserCtx ctx = new CollabUserCtx(sub, name, bits);
+        ctx.deptId = dept;
+        ctx.authToken = "";
+        if (role != "") { ctx.roles.Add(role); }
+        return ctx;
+    }
+}

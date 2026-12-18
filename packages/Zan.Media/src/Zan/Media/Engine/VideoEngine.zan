@@ -1,0 +1,326 @@
+using System;
+using System.Threading;
+
+namespace Zan.Media.Engine;
+
+// Pure-Zan generational handle table & engine facade for System.Media.Video
+// (replaces the native zan_video shared library; loads FFmpeg dynamically at runtime
+// and includes built-in pure-Zan Y4M decoding with zero external DLL dependencies).
+public static class VideoEngine {
+    private const int InitialCapacity = 32;
+    private const int IndexMask = 0xFFFFF;
+
+    private static int sTableLock = 0;
+    private static VideoPlayer[] sSlots = null;
+    private static int[] sGenerations = null;
+
+    private static void AcquireTableLock() {
+        while (true) {
+            if (Atomic.Load(ref VideoEngine.sTableLock, MemoryOrder.Relaxed) == 0 &&
+                Atomic.CompareExchangeBool(ref VideoEngine.sTableLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+            Atomic.Pause();
+        }
+    }
+
+    private static void ReleaseTableLock() {
+        Atomic.Store(ref VideoEngine.sTableLock, 0, MemoryOrder.Release);
+    }
+
+    private static nint RegisterHandle(VideoPlayer player) {
+        if (player == null) {
+            return (nint)0;
+        }
+        AcquireTableLock();
+        try {
+            if (sSlots == null) {
+                sSlots = new VideoPlayer[InitialCapacity];
+                sGenerations = new int[InitialCapacity];
+            }
+            int freeIdx = -1;
+            for (int i = 0; i < sSlots.Length; i = i + 1) {
+                if (sSlots[i] == null) {
+                    freeIdx = i;
+                    break;
+                }
+            }
+            if (freeIdx < 0) {
+                int oldCap = sSlots.Length;
+                if (oldCap >= IndexMask) {
+                    return (nint)0;
+                }
+                int newCap = oldCap * 2;
+                if (newCap > IndexMask) {
+                    newCap = IndexMask;
+                }
+                VideoPlayer[] newSlots = new VideoPlayer[newCap];
+                int[] newGens = new int[newCap];
+                for (int i = 0; i < oldCap; i = i + 1) {
+                    newSlots[i] = sSlots[i];
+                    newGens[i] = sGenerations[i];
+                }
+                sSlots = newSlots;
+                sGenerations = newGens;
+                freeIdx = oldCap;
+            }
+            int gen = (sGenerations[freeIdx] + 1) & 0x7FFF;
+            if (gen == 0) {
+                gen = 1;
+            }
+            sGenerations[freeIdx] = gen;
+            sSlots[freeIdx] = player;
+            long packed = (((long)gen) << 20) | (long)(freeIdx + 1);
+            return (nint)packed;
+        } finally {
+            ReleaseTableLock();
+        }
+    }
+
+    private static VideoPlayer LookupHandle(nint handle) {
+        long raw = (long)handle;
+        if (raw <= 0L) {
+            return null;
+        }
+        int slotIdx = (int)(raw & (long)IndexMask) - 1;
+        int gen = (int)((raw >> 20) & 0x7FFFL);
+        if (slotIdx < 0 || gen <= 0) {
+            return null;
+        }
+        AcquireTableLock();
+        try {
+            if (sSlots == null || slotIdx >= sSlots.Length) {
+                return null;
+            }
+            if (sGenerations[slotIdx] != gen) {
+                return null;
+            }
+            return sSlots[slotIdx];
+        } finally {
+            ReleaseTableLock();
+        }
+    }
+
+    private static VideoPlayer RemoveHandle(nint handle) {
+        long raw = (long)handle;
+        if (raw <= 0L) {
+            return null;
+        }
+        int slotIdx = (int)(raw & (long)IndexMask) - 1;
+        int gen = (int)((raw >> 20) & 0x7FFFL);
+        if (slotIdx < 0 || gen <= 0) {
+            return null;
+        }
+        AcquireTableLock();
+        try {
+            if (sSlots == null || slotIdx >= sSlots.Length) {
+                return null;
+            }
+            if (sGenerations[slotIdx] != gen) {
+                return null;
+            }
+            VideoPlayer p = sSlots[slotIdx];
+            sSlots[slotIdx] = null;
+            int nextGen = (gen + 1) & 0x7FFF;
+            sGenerations[slotIdx] = nextGen == 0 ? 1 : nextGen;
+            return p;
+        } finally {
+            ReleaseTableLock();
+        }
+    }
+
+    public static bool SetFfmpegDir(string dir) {
+        if (dir == null || dir.Length == 0) {
+            return false;
+        }
+        return FfmpegLibrary.SetFfmpegDir(dir);
+    }
+
+    public static bool IsAvailable() {
+        return FfmpegLibrary.IsAvailable();
+    }
+
+    public static string Version() {
+        string v = FfmpegLibrary.GetVersion();
+        return v == null ? "" : v;
+    }
+
+    public static string LastError() {
+        string e = FfmpegLibrary.GetLastError();
+        return e == null ? "" : e;
+    }
+
+    public static nint Open(string url) {
+        if (url == null || url.Length == 0) {
+            FfmpegLibrary.SetLastError("empty url");
+            return (nint)0;
+        }
+        VideoPlayer player = VideoPlayer.Open(url);
+        if (player == null) {
+            return (nint)0;
+        }
+        nint handle = RegisterHandle(player);
+        if (handle == (nint)0) {
+            player.Close();
+            FfmpegLibrary.SetLastError("video handle table full");
+            return (nint)0;
+        }
+        return handle;
+    }
+
+    public static void Close(nint handle) {
+        VideoPlayer player = RemoveHandle(handle);
+        if (player != null) {
+            player.Close();
+        }
+    }
+
+    public static int Width(nint handle) {
+        VideoPlayer p = LookupHandle(handle);
+        return p != null ? p.Metadata.Width : 0;
+    }
+
+    public static int Height(nint handle) {
+        VideoPlayer p = LookupHandle(handle);
+        return p != null ? p.Metadata.Height : 0;
+    }
+
+    public static long DurationMs(nint handle) {
+        VideoPlayer p = LookupHandle(handle);
+        return p != null ? p.Metadata.DurationMs : 0L;
+    }
+
+    public static int FpsNum(nint handle) {
+        VideoPlayer p = LookupHandle(handle);
+        return p != null ? p.Metadata.FpsNum : 0;
+    }
+
+    public static int FpsDen(nint handle) {
+        VideoPlayer p = LookupHandle(handle);
+        return p != null ? p.Metadata.FpsDen : 1;
+    }
+
+    public static long Bitrate(nint handle) {
+        VideoPlayer p = LookupHandle(handle);
+        return p != null ? p.Metadata.Bitrate : 0L;
+    }
+
+    public static long FrameCount(nint handle) {
+        VideoPlayer p = LookupHandle(handle);
+        return p != null ? p.Metadata.FrameCount : 0L;
+    }
+
+    public static bool HasVideo(nint handle) {
+        VideoPlayer p = LookupHandle(handle);
+        return p != null && p.Metadata.HasVideo;
+    }
+
+    public static bool HasAudio(nint handle) {
+        VideoPlayer p = LookupHandle(handle);
+        return p != null && p.Metadata.HasAudio;
+    }
+
+    public static int AudioSampleRate(nint handle) {
+        VideoPlayer p = LookupHandle(handle);
+        return p != null ? p.Metadata.AudioSampleRate : 0;
+    }
+
+    public static int AudioChannels(nint handle) {
+        VideoPlayer p = LookupHandle(handle);
+        return (p != null && p.Metadata.HasAudio) ? p.Metadata.AudioChannels : 0;
+    }
+
+    public static string VideoCodec(nint handle) {
+        VideoPlayer p = LookupHandle(handle);
+        if (p == null || p.Metadata.VideoCodec == null) {
+            return "";
+        }
+        return p.Metadata.VideoCodec;
+    }
+
+    public static string AudioCodec(nint handle) {
+        VideoPlayer p = LookupHandle(handle);
+        if (p == null || p.Metadata.AudioCodec == null) {
+            return "";
+        }
+        return p.Metadata.AudioCodec;
+    }
+
+    public static int Step(nint handle) {
+        VideoPlayer p = LookupHandle(handle);
+        if (p == null) {
+            return -1;
+        }
+        return (int)p.Step();
+    }
+
+    public static bool CopyVideoArgb(nint handle, nint dst, int dstW, int dstH, int dstStride) {
+        VideoPlayer p = LookupHandle(handle);
+        if (p == null) {
+            return false;
+        }
+        return p.CopyVideoArgb(dst, dstW, dstH, dstStride);
+    }
+
+    public static bool SupportsYuvOutput(nint handle) {
+        VideoPlayer p = LookupHandle(handle);
+        return p != null && p.SupportsYuvOutput;
+    }
+
+    public static int PreferredYuvFormat(nint handle) {
+        VideoPlayer p = LookupHandle(handle);
+        return p != null ? p.PreferredYuvFormat : 0;
+    }
+
+    public static bool CopyVideoYuv(
+        nint handle,
+        nint yDst, int yStride,
+        nint uDst, int uStride,
+        nint vDst, int vStride,
+        int dstW, int dstH,
+        out int format, out int colorSpace
+    ) {
+        format = 0;
+        colorSpace = 0;
+        VideoPlayer p = LookupHandle(handle);
+        if (p == null) {
+            return false;
+        }
+        return p.CopyVideoYuv(yDst, yStride, uDst, uStride, vDst, vStride, dstW, dstH, out format, out colorSpace);
+    }
+
+    public static long VideoPtsMs(nint handle) {
+        VideoPlayer p = LookupHandle(handle);
+        return p != null ? p.VideoPtsMs : 0L;
+    }
+
+    public static nint AudioPcmPtr(nint handle) {
+        VideoPlayer p = LookupHandle(handle);
+        return p != null ? p.AudioPcmPtr : (nint)0;
+    }
+
+    public static int AudioSamples(nint handle) {
+        VideoPlayer p = LookupHandle(handle);
+        return p != null ? p.AudioSamples : 0;
+    }
+
+    public static long AudioPtsMs(nint handle) {
+        VideoPlayer p = LookupHandle(handle);
+        return p != null ? p.AudioPtsMs : 0L;
+    }
+
+    public static bool SeekMs(nint handle, long targetMs) {
+        VideoPlayer p = LookupHandle(handle);
+        if (p == null) {
+            return false;
+        }
+        return p.SeekMs(targetMs);
+    }
+
+    public static bool ExtractFrameArgb(string url, long timestampMs, nint dst, int dstW, int dstH) {
+        if (url == null || url.Length == 0 || dst == (nint)0 || dstW <= 0 || dstH <= 0) {
+            return false;
+        }
+        return VideoPlayer.ExtractFrameArgb(url, timestampMs, dst, dstW, dstH);
+    }
+}

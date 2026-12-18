@@ -1,0 +1,1193 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+using Zan.Compiler.Mir;
+using Zan.Compiler.Codegen;
+using Zan.Compiler.Packaging;
+
+namespace Zan.Compiler.Driver;
+
+/// <summary>
+/// End-to-end pure-Zan compiler pipeline:
+/// InputExpand -> ModuleLoader (Rule 18) -> Lexer/Parser -> TypeChecker -> AiStrictGate / ApiGraph
+/// -> MirLowerer -> MirVerifier/MirPassRunner -> BuildCache / MirCodegen -> NativeLinker.
+/// </summary>
+public class CompilerPipeline {
+    private const string CacheSchemaVersion = "zanc2-0.1.0-cache-v1";
+
+    // One pipeline per invocation. Only data shared across phases lives here.
+    private CompileOptions opts;
+    private TargetSpec target;
+    private SourceMap sourceMap;
+    private DiagEngine diag;
+    private PipelineMetrics metrics;
+    private long totalStart;
+    private bool logVerbose;
+    private bool quietStdout;
+    private bool mobilePackage;
+    private List<string> entryFiles;
+    private List<string> sourceFiles;
+    private List<string> genWorkDirs;
+    private List<string> genEmbedSpecs;
+    private List<string> genEmbedFilters;
+    private List<PackageGeneratorEntry> pkgGenerators;
+    private StringInterner interner;
+    private AstArena arena;
+    private List<int> unitRoots;
+
+    public static CompileResult Run(CompileOptions opts) {
+        CompilerPipeline pipeline = new CompilerPipeline();
+        pipeline.opts = opts;
+        pipeline.totalStart = Stopwatch.GetTimestamp();
+        pipeline.metrics = new PipelineMetrics();
+        pipeline.genWorkDirs = new List<string>();
+        try {
+            return pipeline.Compile();
+        } finally {
+            // Generators can retain blobs until emission. This also covers early
+            // returns, object cache hits and exceptions outside the code generator.
+            PackageGeneratorRunner.CleanupWorkDirs(pipeline.genWorkDirs);
+        }
+    }
+
+    private CompileResult Fail(int exitCode) {
+        this.metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(this.totalStart);
+        DiagnosticRenderer.Render(this.diag, this.sourceMap, this.opts.DiagFormat, false, this.target, this.metrics);
+        int errors = this.diag.ErrorCount();
+        return CompileResult.Fail(exitCode, errors > 0 ? errors : 1, this.diag.WarningCount(), this.metrics);
+    }
+
+    private CompileResult Compile() {
+        CompileOptions opts = this.opts;
+        if (opts == null) {
+            Console.ErrorWriteLine("error: compile options are null");
+            return CompileResult.Fail(1, 1, 0, this.metrics);
+        }
+
+        if (opts.PackageProject != null && opts.PackageProject.Length > 0) {
+            string lockPath = Path.Combine(Path.GetFullPath(opts.PackageProject), "zan.lock");
+            if (File.Exists(lockPath) || Directory.Exists(lockPath) || File.IsReparsePoint(lockPath)) {
+                Console.ErrorWriteLine("error: package lock '" + lockPath + "' is not supported by this compiler");
+                this.metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(this.totalStart);
+                return CompileResult.Fail(1, 1, 0, this.metrics);
+            }
+        }
+
+        this.diag = new DiagEngine();
+        this.target = (opts.TargetTriple != null && opts.TargetTriple.Length > 0)
+            ? TargetSpec.Parse(opts.TargetTriple)
+            : TargetSpec.Host();
+        if (this.target == null) {
+            this.target = TargetSpec.Host();
+            this.diag.Error("D0005", "invalid target specification '" + opts.TargetTriple + "'", SourceSpan.Invalid());
+            return this.Fail(1);
+        }
+        if (opts.ExportMap.Length > 0 && (this.target.IsWasm || this.target.IsBareMetal)) {
+            this.diag.Error("D0005", "--export-map requires a native shared library target", SourceSpan.Invalid());
+            return this.Fail(1);
+        }
+        if (opts.TargetCpu != null && opts.TargetCpu.Length > 0) {
+            this.target = this.target.WithCpu(opts.TargetCpu);
+        }
+        if (opts.CpuProfile != null && opts.CpuProfile.Length > 0 && this.target.Arch != TargetArch.X64) {
+            this.diag.Error("D0006", "--cpu-profile is only supported on x86-64 targets (got '" + this.target.Alias + "')", SourceSpan.Invalid());
+            return this.Fail(1);
+        }
+        this.mobilePackage = MobilePostLink.Wanted(opts);
+        if (this.mobilePackage) {
+            string mobileErr = "";
+            if (!MobilePostLink.Validate(opts, this.target, out mobileErr)) {
+                this.diag.Error("D0005", mobileErr, SourceSpan.Invalid());
+                return this.Fail(1);
+            }
+        }
+
+        this.quietStdout = opts.Quiet || opts.IsStructuredDiag() || opts.EmitApiJsonPath == "-" ||
+            opts.SemanticRefs || opts.Summary || (opts.QuerySymbol != null && opts.QuerySymbol.Length > 0);
+        this.logVerbose = opts.Verbose && !this.quietStdout;
+        if (opts.RuntimeDir.Length == 0) {
+            opts.RuntimeDir = RuntimeBundle.Discover(this.target, opts);
+            if (this.logVerbose && opts.RuntimeDir.Length > 0) {
+                Console.ErrorWriteLine("[runtime] selected " + opts.RuntimeDir);
+            }
+        }
+
+        this.sourceMap = new SourceMap();
+        this.diag.SetSourceMap(this.sourceMap);
+        this.diag.SetWarnLevel(opts.WarnLevel);
+        if (opts.ErrorLimit >= 0) {
+            this.diag.SetMaxErrors(opts.ErrorLimit);
+        }
+        if (opts.SuppressCodes != null) {
+            for (int sc = 0; sc < opts.SuppressCodes.Count; sc = sc + 1) {
+                this.diag.SuppressCode(opts.SuppressCodes[sc]);
+            }
+        }
+
+        // 1. Expand inputs & run exact-namespace Rule 18 ModuleLoader pruning.
+        long phaseStart = Stopwatch.GetTimestamp();
+        Dictionary<string, string> displayPaths = new Dictionary<string, string>();
+        this.entryFiles = CompilerPipeline.ExpandInputFiles(opts, this.diag, displayPaths);
+        this.metrics.InputFileCount = this.entryFiles.Count;
+        if (this.diag.HasErrors()) {
+            this.metrics.ModuleLoadMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
+            return this.Fail(1);
+        }
+
+        bool missingNamespacesFound = false;
+        List<string> searchRoots = null;
+        List<string> indexedTexts = new List<string>();
+        this.sourceFiles = CompilerPipeline.ResolveSourceFiles(
+            this.entryFiles,
+            opts,
+            this.target,
+            this.diag,
+            this.metrics,
+            this.logVerbose,
+            indexedTexts,
+            out searchRoots,
+            out missingNamespacesFound
+        );
+        this.metrics.LoadedFileCount = this.sourceFiles.Count;
+        this.metrics.ModuleLoadMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
+        if (this.diag.HasErrors()) {
+            return this.Fail(missingNamespacesFound ? 3 : 1);
+        }
+
+        this.interner = new StringInterner();
+        this.arena = new AstArena();
+        this.unitRoots = new List<int>();
+        Dictionary<int, int> rtFileFlags = new Dictionary<int, int>();
+        HashSet<int> noCheckFileIds = new HashSet<int>();
+        CompileResult early = this.ParseSources(displayPaths, searchRoots, indexedTexts, rtFileFlags, noCheckFileIds);
+        indexedTexts.Clear();
+        if (early != null) { return early; }
+
+        SemaResult sema = this.Analyze();
+        if (this.diag.HasErrors()) {
+            return this.Fail(1);
+        }
+
+        if (opts.SemanticRefs) {
+            int srefRc = SemanticRefQuery.Run(opts, this.sourceMap, this.arena, this.interner, sema, this.unitRoots, this.diag, this.target, this.metrics);
+            this.metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(this.totalStart);
+            if (srefRc != 0) {
+                return CompileResult.Fail(srefRc, this.diag.ErrorCount(), this.diag.WarningCount(), this.metrics);
+            }
+            return CompileResult.Ok("", "", "", MirOptStats.Zero(), this.diag.WarningCount(), this.metrics);
+        }
+
+        if (opts.Summary) {
+            SurfaceSummaryEmitter.EmitSummary(this.arena, this.interner, sema, this.sourceMap, this.unitRoots, this.entryFiles.Count);
+            this.metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(this.totalStart);
+            return CompileResult.Ok("", "", "", MirOptStats.Zero(), this.diag.WarningCount(), this.metrics);
+        }
+
+        if (opts.QuerySymbol != null && opts.QuerySymbol.Length > 0) {
+            bool matchedQuery = SurfaceSummaryEmitter.RunQuery(this.arena, this.interner, sema, this.sourceMap, this.unitRoots, this.entryFiles.Count, opts.QuerySymbol);
+            this.metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(this.totalStart);
+            if (!matchedQuery) {
+                return CompileResult.Fail(1, this.diag.ErrorCount(), this.diag.WarningCount(), this.metrics);
+            }
+            return CompileResult.Ok("", "", "", MirOptStats.Zero(), this.diag.WarningCount(), this.metrics);
+        }
+
+        if (opts.EmitDepsPath != null && opts.EmitDepsPath.Length > 0) {
+            CompilerPipeline.EmitDependencies(opts.EmitDepsPath, this.sourceFiles);
+        }
+
+        // 4. MIR lowering and verification/optimization passes.
+        if (this.logVerbose) {
+            Console.WriteLine("[mir] lowering and verifying");
+        }
+        phaseStart = Stopwatch.GetTimestamp();
+        MirModule mir = MirLowerer.Lower(this.arena, sema, this.interner, this.target, !opts.NoRuntimeChecks,
+                                         noCheckFileIds, opts.CheckedArith, rtFileFlags);
+        mir.KeepUserDeclarations = !opts.Publish &&
+            (opts.EmitKind == "ll" || opts.EmitIrStdout || (opts.EmitIrPath != null && opts.EmitIrPath.Length > 0));
+        if (opts.RuntimeFromSourceActive) {
+            mir.RuntimeSourceFiles = rtFileFlags;
+            // Weak fallbacks lose to strong definitions inside the one module, and to the
+            // delegate hooks supplied by the module owning this runtime.
+            HashSet<string> cgStrong = new HashSet<string>();
+            if (mir.EntryFuncId >= 0 || opts.EmitKind == "dll" || opts.EmitKind == "lib") {
+                cgStrong.Add("zan_backend_delegate_retain");
+                cgStrong.Add("zan_backend_delegate_release");
+                cgStrong.Add("zan_backend_delegate_invoke");
+            }
+            mir.ResolveWeakExportDefinitions(cgStrong);
+        }
+        this.metrics.MirLowerMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
+
+        phaseStart = Stopwatch.GetTimestamp();
+        MirOptStats stats = MirOptStats.Zero();
+        if (opts.CheckOnly) {
+            MirPrunePass.Run(mir);
+            MirVerifier.Verify(mir, this.diag);
+            if (!this.diag.HasErrors()) {
+                stats = FlowSafetyPass.Run(mir, this.diag);
+                DisposableLeakPass.Run(mir, this.diag);
+                StaticArithmeticPass.Run(mir, this.diag, opts.StrictArithmetic);
+                stats = MirOptStats.Add(stats, StaticBoundsPass.Run(mir, this.diag, opts.StrictBounds));
+            }
+        } else {
+            stats = MirPassRunner.RunAll(mir, this.diag, opts.StrictBounds, opts.OptimizeForSize,
+                opts.MinSize, opts.OptLevel, opts.StrictArithmetic, opts.EmitDebugInfo);
+            if (opts.RuntimeFromSourceActive && !RuntimeLocator.ProgramNeedsIoRuntime(mir)) {
+                // Archive-pull parity: the crash reporter only installs itself when the
+                // prebuilt link would have pulled it (via the IO reactor).
+                mir.DropRuntimeModuleInitializers();
+            }
+        }
+        if (opts.RuntimeFromSourceActive) {
+            mir.HoistRuntimeStaticInits();
+        }
+        this.metrics.MirOptMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
+        if (this.diag.HasErrors()) {
+            return this.Fail(1);
+        }
+
+        string mirDump = "";
+        if (opts.EmitMir) {
+            mirDump = CompilerPipeline.FormatMirDump(mir, this.interner, stats);
+            if (opts.EmitMirPath != null && opts.EmitMirPath.Length > 0) {
+                CompilerPipeline.EnsureParentDirectory(opts.EmitMirPath);
+                File.WriteAllText(opts.EmitMirPath, mirDump);
+                if (this.logVerbose) {
+                    Console.WriteLine("[mir] wrote readable MIR dump to " + opts.EmitMirPath);
+                }
+            } else if (!this.quietStdout) {
+                Console.WriteLine(mirDump);
+            }
+        }
+
+        // Fast AI inner-loop exit (--check-only skips LLVM codegen and linking).
+        if (opts.CheckOnly) {
+            return this.Finish("", "", "", false, mirDump, stats);
+        }
+        sema = null;
+        return this.Emit(mir, mirDump, stats);
+    }
+
+    // A non-null result completes a dump/metadata request or reports a parse failure.
+    private CompileResult ParseSources(Dictionary<string, string> displayPaths, List<string> searchRoots, List<string> indexedTexts,
+        Dictionary<int, int> rtFileFlags, HashSet<int> noCheckFileIds) {
+        CompileOptions opts = this.opts;
+        Parser parser = new Parser(this.arena, this.interner, this.diag);
+        // 1a. --runtime-from-source: resolved after parsing the program + prelude so only
+        //     demanded pure-Zan kernel subsystems are loaded from src/runtime/.
+        int programFileCount = this.sourceFiles.Count;
+        List<int> rtFlags = new List<int>();
+        List<string> rtDefines = new List<string>();
+        opts.RuntimeFromSourceActive = false;
+        string rtSourceDir = "";
+        if (CompilerPipeline.WantsRuntimeFromSource(opts, this.target)) {
+            rtSourceDir = RuntimeLocator.FindRuntimeSourceDir();
+            if (rtSourceDir.Length == 0) {
+                this.diag.Warning("D0020", "--runtime-from-source: runtime sources (src/runtime) not found; linking the prebuilt runtime", SourceSpan.Invalid());
+            }
+        }
+
+        // 2. Read, lex, and parse all resolved .zan files.
+        long phaseStart = Stopwatch.GetTimestamp();
+        for (int i = 0; i < programFileCount; i = i + 1) {
+            string path = this.sourceFiles[i];
+            if (!File.Exists(path)) {
+                this.diag.Error("D0001", "input file not found: " + path, SourceSpan.Invalid());
+                continue;
+            }
+            string raw = i < indexedTexts.Count ? indexedTexts[i] : null;
+            string text = CompilerPipeline.SanitizeUtf8(raw != null ? raw : File.ReadAllText(path));
+            string dispPath = path;
+            string rawDisp = "";
+            if (displayPaths.TryGetValue(CompilerPipeline.CanonicalPathKey(path), out rawDisp) && rawDisp.Length > 0) {
+                dispPath = rawDisp;
+            }
+            int fileId = this.sourceMap.AddFile(path, dispPath, text);
+            Lexer lexer = new Lexer(fileId, text, this.interner, this.diag, this.target);
+            if (opts.Defines != null) {
+                for (int d = 0; d < opts.Defines.Count; d = d + 1) {
+                    lexer.Define(opts.Defines[d]);
+                }
+            }
+            List<Token> tokens = lexer.Tokenize();
+            if (opts.DumpTokens) {
+                FrontendDumper.DumpTokens(tokens, this.sourceMap.GetFile(fileId), this.interner);
+                continue;
+            }
+            int unitId = parser.ParseUnit(fileId, tokens);
+            this.unitRoots.Add(unitId);
+        }
+
+        if (this.diag.HasErrors() || opts.DumpTokens || opts.DumpAst) {
+            this.metrics.ParseMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
+            if (this.diag.HasErrors()) { return this.Fail(1); }
+            this.metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(this.totalStart);
+            if (!opts.DumpTokens && opts.DumpAst) { FrontendDumper.DumpAstUnits(this.arena, this.interner, this.unitRoots); }
+            return CompileResult.Ok("", "", "", MirOptStats.Zero(), this.diag.WarningCount(), this.metrics);
+        }
+
+        // Metadata and zmod exports classify declarations by generator package
+        // even with --no-pkg-gen. Ordinary checks can skip discovery entirely.
+        this.pkgGenerators = (!opts.NoPkgGen || opts.GenMetaPath.Length > 0 || opts.EmitKind == "zmod")
+            ? PackageDiscovery.DiscoverActiveGenerators(this.sourceFiles, searchRoots)
+            : new List<PackageGeneratorEntry>();
+        // --gen-meta: the parsed declarations are the whole product (zan-mvc's metadata pass).
+        if (opts.GenMetaPath.Length > 0) {
+            string metaJson = PackageGeneratorRunner.ExportDeclarationsJson(
+                this.arena, this.interner, this.sourceMap, this.unitRoots, this.pkgGenerators, PackageDiscovery.FindStdlibDir(), opts, ""
+            );
+            File.WriteAllText(opts.GenMetaPath, metaJson);
+            this.metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(this.totalStart);
+            if (!File.Exists(opts.GenMetaPath)) {
+                this.diag.Error("D0010", "cannot write metadata '" + opts.GenMetaPath + "'", SourceSpan.Invalid());
+                return this.Fail(1);
+            }
+            return CompileResult.Ok("", "", "", MirOptStats.Zero(), this.diag.WarningCount(), this.metrics);
+        }
+        this.genEmbedSpecs = new List<string>();
+        this.genEmbedFilters = new List<string>();
+        if (this.pkgGenerators.Count > 0 && !opts.NoPkgGen) {
+            PackageGeneratorRunner.RunAll(
+                this.pkgGenerators,
+                this.arena,
+                this.interner,
+                this.sourceMap,
+                this.diag,
+                this.target,
+                opts,
+                parser,
+                this.unitRoots,
+                this.logVerbose,
+                this.genEmbedSpecs,
+                this.genEmbedFilters,
+                this.genWorkDirs
+            );
+            if (this.diag.HasErrors()) {
+                this.metrics.ParseMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
+                return this.Fail(1);
+            }
+        }
+
+        MacroExpander.ExpandAll(this.arena, this.interner, this.diag, this.target, this.sourceMap, parser, this.unitRoots);
+        EventDesugarer.DesugarAll(this.arena, this.interner, this.diag, this.target, this.sourceMap, parser, this.unitRoots);
+        InvariantDesugarer.DesugarAll(this.arena, this.interner, this.diag, this.target, this.sourceMap, parser, this.unitRoots);
+        JsonCodecDesugarer.DesugarAll(this.arena, this.interner, this.diag, this.target, this.sourceMap, parser, this.unitRoots);
+        // Iterator errors stop here: Sema would only repeat them for the leftover yields.
+        int errorsBeforeIter = this.diag.ErrorCount();
+        IteratorDesugarer.DesugarAll(this.arena, this.interner, this.diag, this.unitRoots);
+        if (this.diag.ErrorCount() > errorsBeforeIter) {
+            this.metrics.ParseMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
+            return this.Fail(1);
+        }
+
+        if (!opts.NoPrelude) {
+            BuiltinPrelude.InjectCorePrelude(this.arena, this.interner, this.diag, this.target, this.sourceMap, parser, this.unitRoots, !opts.NoRuntimeChecks);
+        }
+
+        if (rtSourceDir.Length > 0) {
+            RuntimeLocator.CollectRuntimeSources(rtSourceDir, opts, this.target, this.arena, this.interner, this.sourceMap, this.unitRoots, this.sourceFiles, rtFlags, rtDefines);
+            opts.RuntimeFromSourceActive = true;
+            if (this.logVerbose) {
+                Console.WriteLine("[runtime] compiling " + Convert.ToString(rtFlags.Count) + " demanded kernel source(s) from " + rtSourceDir);
+            }
+            string shadow = RuntimeLocator.FindRuntimeShadowingType(this.arena, this.interner, this.unitRoots, this.sourceFiles, programFileCount);
+            if (shadow.Length > 0) {
+                this.diag.Warning("D0021", "--runtime-from-source: global type '" + shadow + "' shadows a name the runtime sources use; linking cached runtime", SourceSpan.Invalid());
+                while (this.sourceFiles.Count > programFileCount) { this.sourceFiles.RemoveAt(this.sourceFiles.Count - 1); }
+                rtFlags.Clear();
+                rtDefines.Clear();
+                opts.RuntimeFromSourceActive = false;
+            }
+        }
+
+        if (opts.EmitKind == "lib" && opts.RuntimeFromSource && !opts.RuntimeFromSourceActive && !opts.CheckOnly) {
+            this.diag.Error("D0020", "a self-contained archive requires runtime sources without shadowed types", SourceSpan.Invalid());
+            return this.Fail(1);
+        }
+
+        // 2b. Runtime sources parse after the program and the prelude: their many symbols get
+        //     the highest ids (symbol-indexed tables such as zan_rtti_direct stay as short as
+        //     the program's), and prelude injection only sees the program's own type names.
+        if (this.sourceFiles.Count > programFileCount) {
+            List<int> rtUnits = new List<int>();
+            for (int i = programFileCount; i < this.sourceFiles.Count; i = i + 1) {
+                string path = this.sourceFiles[i];
+                string text = File.ReadAllText(path);
+                int fileId = this.sourceMap.AddFile(path, text);
+                int rf = rtFlags[i - programFileCount];
+                rtFileFlags[fileId] = rf;
+                if ((rf & RuntimeSourceFlags.NoChecks) != 0) { noCheckFileIds.Add(fileId); }
+                Lexer lexer = new Lexer(fileId, text, this.interner, this.diag, this.target);
+                if (opts.Defines != null) {
+                    for (int d = 0; d < opts.Defines.Count; d = d + 1) {
+                        lexer.Define(opts.Defines[d]);
+                    }
+                }
+                string rd = rtDefines[i - programFileCount];
+                if (rd.Length > 0) { lexer.Define(rd); }
+                List<Token> tokens = lexer.Tokenize();
+                rtUnits.Add(parser.ParseUnit(fileId, tokens));
+            }
+            MacroExpander.ExpandAll(this.arena, this.interner, this.diag, this.target, this.sourceMap, parser, rtUnits);
+            for (int i = 0; i < rtUnits.Count; i = i + 1) {
+                this.unitRoots.Add(rtUnits[i]);
+            }
+            if (this.diag.HasErrors()) {
+                this.metrics.ParseMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
+                return this.Fail(1);
+            }
+        }
+        this.metrics.ParseMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
+        return null;
+    }
+
+    private SemaResult Analyze() {
+        CompileOptions opts = this.opts;
+        // 3. Semantic analysis (Pass 1 Binder -> Pass 2 Layout/Signatures -> Pass 3 TypeChecker).
+        if (this.logVerbose) {
+            Console.WriteLine("[sema] analyzing " + Convert.ToString(this.unitRoots.Count) + " compilation unit(s)");
+        }
+        long phaseStart = Stopwatch.GetTimestamp();
+        SemaResult sema = TypeChecker.Analyze(this.arena, this.interner, this.diag, this.target, this.unitRoots, this.sourceMap, opts.Publish, opts.StrictNull);
+        if (!this.diag.HasErrors()) {
+            NoAllocChecker.Check(this.arena, sema, this.interner, this.diag, this.sourceMap, this.entryFiles);
+        }
+        if (!this.diag.HasErrors()) {
+            DeterministicChecker.Check(this.arena, sema, this.interner, this.diag, this.sourceMap, this.entryFiles);
+        }
+        if (!this.diag.HasErrors()) {
+            ArcCycleChecker.Check(this.arena, sema, this.interner, this.diag);
+        }
+        if (!this.diag.HasErrors()) {
+            NullFlowChecker.Check(this.arena, sema, this.interner, this.diag, this.sourceMap, opts.StrictNull);
+        }
+        if (!this.diag.HasErrors()) {
+            SendableChecker.Check(this.arena, sema, this.interner, this.diag, this.sourceMap, this.entryFiles, opts.StrictSendable);
+        }
+        if (!this.diag.HasErrors()) {
+            ParseRiskChecker.Check(this.arena, sema, this.interner, this.diag, this.sourceMap, this.entryFiles,
+                opts.StrictParse, opts.StrictStringThrows, opts.StrictThrows, opts.StrictTasks);
+        }
+        this.metrics.SemaMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
+
+        // 3a. Optional compile-time AI strict architecture gate (--strict-ai).
+        if (opts.StrictAi) {
+            long aiStart = Stopwatch.GetTimestamp();
+            AiStrictGate.Check(this.arena, sema, this.sourceMap, this.interner, this.diag);
+            this.metrics.AiGateMs = Stopwatch.GetElapsedTimeMilliseconds(aiStart);
+        }
+
+        // 3a'. S7 package/project capability enforcement (--publish or --check-capabilities).
+        if (!this.diag.HasErrors() && (opts.Publish || opts.CheckCapabilities)) {
+            SurfaceSummaryEmitter.CheckCapabilities(this.arena, this.interner, sema, this.sourceMap, this.unitRoots, this.entryFiles.Count, this.diag);
+        }
+
+        // 3b. Optional deterministic API & dependency graph emission (--emit-api-json).
+        if (opts.EmitApiJsonPath != null && opts.EmitApiJsonPath.Length > 0) {
+            long apiStart = Stopwatch.GetTimestamp();
+            string apiErr = "";
+            ApiGraphEmitter.Emit(opts.EmitApiJsonPath, this.arena, sema, this.sourceMap, this.interner, this.target, out apiErr);
+            this.metrics.ApiGraphMs = Stopwatch.GetElapsedTimeMilliseconds(apiStart);
+        }
+        return sema;
+    }
+
+    private CompileResult Emit(MirModule mir, string mirDump, MirOptStats stats) {
+        CompileOptions opts = this.opts;
+        // 5. Resolve output paths according to --emit kind and TargetSpec.
+        string emitKind = (opts.EmitKind != null && opts.EmitKind.Length > 0) ? opts.EmitKind : "exe";
+        // Bare metal has no OS to link an executable against: the firmware build links the object.
+        if (this.target.IsBareMetal && (emitKind == "exe" || emitKind == "dll" || emitKind == "lib")) { emitKind = "obj"; }
+        string outPath = CompilerPipeline.ResolveOutputPath(opts, this.target, emitKind);
+        CompilerPipeline.EnsureParentDirectory(outPath);
+        if (opts.EmitIrPath != null && opts.EmitIrPath.Length > 0) {
+            CompilerPipeline.EnsureParentDirectory(opts.EmitIrPath);
+        }
+
+        bool emitIrOnly = emitKind == "ll" || opts.EmitIrStdout;
+        bool emitBcOnly = emitKind == "bc";
+        bool emitZmodOnly = emitKind == "zmod";
+        bool emitObjOnly = emitKind == "obj" || (opts.CompileOnly && !emitZmodOnly && !emitIrOnly && !emitBcOnly);
+        string objPath = (emitIrOnly || emitBcOnly)
+            ? ""
+            : (emitObjOnly ? outPath : (outPath + this.target.ObjectExt));
+
+        // 6. Content-hash incremental object cache + in-process LLVM emission.
+        long phaseStart = Stopwatch.GetTimestamp();
+        // Explicit --embed specs first, then generator-emitted .rodata blobs, then live package [embed] resources.
+        List<string> embedSpecs = new List<string>();
+        List<string> embedFilters = new List<string>();
+        if (opts.EmbedSpecs != null) {
+            for (int ei = 0; ei < opts.EmbedSpecs.Count; ei = ei + 1) {
+                string rawSpec = opts.EmbedSpecs[ei];
+                if (rawSpec != null && rawSpec.StartsWith("rodata:")) {
+                    embedSpecs.Add(rawSpec.Substring(7, rawSpec.Length - 7));
+                    embedFilters.Add("rodata");
+                } else {
+                    embedSpecs.Add(rawSpec);
+                    embedFilters.Add("");
+                }
+            }
+        }
+        for (int gei = 0; gei < this.genEmbedSpecs.Count; gei = gei + 1) {
+            embedSpecs.Add(this.genEmbedSpecs[gei]);
+            embedFilters.Add(this.genEmbedFilters[gei]);
+        }
+        if (!this.target.IsWasm) {
+            if (emitKind != "obj" && emitKind != "lib" && emitKind != "ll" && emitKind != "bc") {
+                PackageEmbeds.CollectUserAssets(mir, this.entryFiles, embedSpecs, embedFilters);
+            }
+            PackageEmbeds.Collect(mir, this.sourceFiles, embedSpecs, embedFilters);
+        }
+        bool hasEmbeds = embedSpecs.Count > 0;
+        string cacheDir = (opts.CacheDir != null && opts.CacheDir.Length > 0)
+            ? opts.CacheDir : Environment.GetEnvironmentVariable("ZAN_CACHE_DIR");
+        string dumpOptIr = Environment.GetEnvironmentVariable("ZAN_DUMP_OPT_IR");
+        bool cacheDisabled = opts.NoBuildCache ||
+            Environment.GetEnvironmentVariable("ZAN_BUILD_CACHE") == "0" ||
+            (dumpOptIr != null && dumpOptIr.Length > 0);
+        bool cacheEligible = cacheDir != null && cacheDir.Length > 0 &&
+            !cacheDisabled &&
+            objPath.Length > 0 && !emitIrOnly && !emitBcOnly && !hasEmbeds &&
+            (opts.EmitIrPath == null || opts.EmitIrPath.Length == 0);
+        if (cacheEligible) {
+            this.metrics.CacheKey = BuildCache.ComputeKey(CacheSchemaVersion, this.target, opts, this.sourceMap);
+            if (BuildCache.TryRestore(cacheDir, this.metrics.CacheKey, this.target.ObjectExt, objPath)) {
+                this.metrics.CacheHit = true;
+            }
+        }
+        if (opts.ShowTimings) {
+            if (cacheEligible) {
+                string statsMsg = this.metrics.CacheHit ? "build cache: object 1 hit/0 miss" : "build cache: object 0 hit/1 miss";
+                Console.ErrorWriteLine(statsMsg);
+            } else if (cacheDisabled) {
+                Console.ErrorWriteLine("build cache: off");
+            }
+        }
+
+        List<string> shardObjs = new List<string>();
+        NativeDriverLinker driverPlan = null;
+        if (!emitIrOnly && !emitBcOnly && !emitObjOnly) {
+            driverPlan = NativeDriverLinker.Resolve(mir, this.sourceFiles, opts, this.target);
+        }
+
+        if (!this.metrics.CacheHit) {
+            if (this.logVerbose) {
+                string modeLabel = opts.Publish ? "publish" : "standard";
+                string optLabel = opts.MinSize ? "-Oz" : (opts.OptimizeForSize ? "-Os" : ("-O" + Convert.ToString(opts.OptLevel)));
+                Console.WriteLine("[codegen] target=" + this.target.Triple + " emit=" + emitKind + " -> " + outPath + " (" + modeLabel + ", " + optLabel + ")");
+            }
+            CodegenOptions cgOpts = new CodegenOptions();
+            cgOpts.OptLevel = opts.OptLevel;
+            cgOpts.OptimizeForSize = opts.OptimizeForSize;
+            cgOpts.MinSize = opts.MinSize;
+            cgOpts.EmitObjPath = objPath;
+            cgOpts.EmitIrPath = emitKind == "ll" ? outPath : opts.EmitIrPath;
+            cgOpts.EmitIrStdout = opts.EmitIrStdout;
+            cgOpts.EmitBcPath = emitBcOnly ? outPath : "";
+            cgOpts.VerifyModule = true;
+            cgOpts.EmitDebugInfo = opts.EmitDebugInfo;
+            cgOpts.CheckLeaks = opts.CheckLeaks;
+            cgOpts.ArcGuard = opts.ArcGuard;
+            cgOpts.StrictRuntime = opts.StrictRuntime;
+            cgOpts.TargetTriple = this.target.Triple;
+            cgOpts.TargetCpu = this.target.Cpu;
+            cgOpts.TargetFeatures = this.target.Features;
+            cgOpts.CpuProfile = opts.CpuProfile;
+            cgOpts.FpContract = opts.FpContract;
+            cgOpts.RelocPic = emitKind == "dll" || (!this.target.IsWindows && !this.target.IsWasm && !this.target.IsBareMetal);
+            cgOpts.EmbedSpecs = embedSpecs;
+            cgOpts.EmbedFilters = embedFilters;
+            cgOpts.EmitLib = emitKind == "dll";
+            cgOpts.EmitArchive = emitKind == "lib";
+            cgOpts.PreferHighPerformanceGpu = opts.PreferHighPerformanceGpu && this.target.IsWindows &&
+                emitKind == "exe" && !emitObjOnly && !emitIrOnly;
+            cgOpts.Publish = opts.Publish;
+            cgOpts.RuntimeChecksExplicit = opts.RuntimeChecksExplicit;
+            cgOpts.ObfuscateStrings = opts.ObfuscateStrings;
+            // A native export map owns the ABI. Implicit Type_Method exports would also
+            // emit dllexport directives on COFF, adding symbols outside the .def file.
+            if ((emitKind == "dll" || emitKind == "lib") && opts.ExportMap.Length == 0) { cgOpts.LibExportSources = this.entryFiles; }
+            if (driverPlan != null && driverPlan.StubbedExternLibs != null) {
+                cgOpts.StubbedExternLibs = driverPlan.StubbedExternLibs;
+            }
+            cgOpts.SourceMap = this.sourceMap;
+            cgOpts.CacheDir = cacheEligible ? cacheDir : "";
+            cgOpts.CacheSchemaVersion = CacheSchemaVersion;
+            // Parallel codegen units for linked executables (including on whole-program cache miss
+            // so unchanged units still hit ZmodArtifact per-unit cache).
+            if (emitKind == "exe" && !this.target.IsWasm && !this.target.IsWindows && !opts.RuntimeFromSourceActive) {
+                cgOpts.CodegenUnits = opts.CodegenUnits;
+            }
+            if (!emitZmodOnly && cgOpts.CodegenUnits == 1) {
+                // Capture after pruning and runtime initializer rewrites. The earlier
+                // ProgramNeedsIoRuntime query predates those edits and cannot be reused.
+                if (driverPlan != null && emitKind != "lib") {
+                    driverPlan.RuntimeRequirements = RuntimeLocator.ScanMirRuntimeNeeds(mir);
+                }
+                cgOpts.ConsumeMir = true;
+                this.arena = null;
+            }
+
+            MirCodegen codegen = new MirCodegen();
+            bool cgOk = codegen.EmitObject(mir, cgOpts, this.diag);
+            if (!cgOk || this.diag.HasErrors()) {
+                this.metrics.LlvmCodegenMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
+                return this.Fail(1);
+            }
+            shardObjs = cgOpts.ShardObjPaths;
+            if (cacheEligible) {
+                BuildCache.Store(cacheDir, this.metrics.CacheKey, this.target.ObjectExt, objPath);
+            }
+        }
+        this.metrics.LlvmCodegenMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
+
+        if (emitZmodOnly) {
+            string metaJson = PackageGeneratorRunner.ExportDeclarationsJson(
+                this.arena, this.interner, this.sourceMap, this.unitRoots, this.pkgGenerators, PackageDiscovery.FindStdlibDir(), opts, ""
+            );
+            StringBuilder depsSb = new StringBuilder();
+            for (int di = 0; di < this.sourceFiles.Count; di = di + 1) {
+                if (di > 0) { depsSb.Append("\n"); }
+                depsSb.Append(this.sourceFiles[di]);
+            }
+            string depsText = depsSb.ToString();
+            string modKey = ZmodArtifact.ComputeDigest128(metaJson + "\n" + depsText);
+            byte[] objBytes = File.Exists(objPath) ? File.ReadAllBytes(objPath) : new byte[0];
+            bool wroteZmod = ZmodArtifact.WriteArtifact(outPath, modKey, metaJson, depsText, objBytes);
+            if (File.Exists(objPath)) { File.Delete(objPath); }
+            if (!wroteZmod) {
+                this.diag.Error("D0010", "cannot write .zmod artifact '" + outPath + "'", SourceSpan.Invalid());
+                return this.Fail(1);
+            }
+        }
+        if (emitZmodOnly || emitIrOnly || emitBcOnly || emitObjOnly) {
+            return this.Finish(outPath, objPath, emitKind, false, mirDump, stats);
+        }
+        return this.Link(mir, driverPlan, shardObjs, emitKind, objPath, outPath, mirDump, stats);
+    }
+
+    private CompileResult Link(MirModule mir, NativeDriverLinker driverPlan, List<string> shardObjs,
+        string emitKind, string objPath, string outPath, string mirDump, MirOptStats stats) {
+        CompileOptions opts = this.opts;
+        // 7. Native driver discovery + native link / archive + post-link shared driver bundling.
+        long phaseStart = Stopwatch.GetTimestamp();
+        if (this.logVerbose && driverPlan.ResolvedDriverCount > 0) {
+            Console.WriteLine(
+                "[drivers] resolved " + Convert.ToString(driverPlan.ResolvedDriverCount) +
+                " native driver(s) (mode=" + opts.LinkMode + ")"
+            );
+        }
+        string linkErr = "";
+        int linkObjBase = opts.LinkObjects.Count;
+        string savedSubsystem = opts.Subsystem;
+        string iconRes = "";
+        List<string> zmodObjs = new List<string>();
+        // Mobile packages link the native binary to a staging path and package it afterwards.
+        string linkOut = this.mobilePackage ? MobilePostLink.LinkedPath(opts) : outPath;
+        bool linkOk = false;
+        bool attempted = false;
+        try {
+            for (int si = 0; si < shardObjs.Count; si = si + 1) {
+                opts.LinkObjects.Add(shardObjs[si]);
+            }
+            if (this.target.IsWindows && emitKind == "exe" && (opts.Subsystem == null || opts.Subsystem.Length == 0)) {
+                string inferredSub = PackageEmbeds.InferSubsystem(mir, this.sourceFiles);
+                if (inferredSub.Length > 0) { opts.Subsystem = inferredSub; }
+            }
+            if (this.target.IsWindows && emitKind == "exe" && !opts.NoIcon) {
+                string path = objPath + ".icon.res";
+                string warning = "";
+                string iconPath = opts.IconPath;
+                if (iconPath.Length == 0) {
+                    string iconEntry = this.entryFiles.Count > 0 ? this.entryFiles[0] : (this.sourceFiles.Count > 0 ? this.sourceFiles[0] : "");
+                    iconPath = PackageEmbeds.FindProjectIcon(iconEntry, false);
+                }
+                // Dev and publish use the same icon resolution: a release build must not lose
+                // the icon the debug build had, and console programs carry the project icon too.
+                bool iconOk = WindowsIconResource.Stage(path, iconPath, true, out warning);
+                if (iconOk) {
+                    iconRes = path;
+                    opts.LinkObjects.Add(iconRes);
+                }
+                if (warning.Length > 0) {
+                    if (iconPath.Length > 0) {
+                        this.diag.Error("K0005", warning, SourceSpan.Invalid());
+                    } else {
+                        this.diag.Warning("K0004", warning, SourceSpan.Invalid());
+                    }
+                }
+            }
+            if (this.diag.HasErrors()) { return this.Fail(1); }
+            if (opts.ZmodInputs != null) {
+                for (int zi = 0; zi < opts.ZmodInputs.Count; zi = zi + 1) {
+                    string zpath = opts.ZmodInputs[zi];
+                    string zKey = "";
+                    int zSecs = 0;
+                    if (!ZmodArtifact.TryVerifyArtifact(zpath, out zKey, out zSecs)) {
+                        this.diag.Error("D0001", "invalid or missing .zmod artifact '" + zpath + "'", SourceSpan.Invalid());
+                        return this.Fail(1);
+                    }
+                    string zObj = outPath + ".zmod" + zi.ToString() + this.target.ObjectExt;
+                    if (ZmodArtifact.TryExtractObject(zpath, zObj)) {
+                        zmodObjs.Add(zObj);
+                        opts.LinkObjects.Add(zObj);
+                    }
+                }
+            }
+            attempted = true;
+            linkOk = NativeLinker.Link(objPath, opts, linkOut, this.target, mir, driverPlan, out linkErr);
+        } finally {
+            opts.Subsystem = savedSubsystem;
+            if (iconRes.Length > 0) { File.Delete(iconRes); }
+            for (int zi = 0; zi < zmodObjs.Count; zi = zi + 1) {
+                if (File.Exists(zmodObjs[zi])) { File.Delete(zmodObjs[zi]); }
+            }
+            while (opts.LinkObjects.Count > linkObjBase) {
+                opts.LinkObjects.RemoveAt(opts.LinkObjects.Count - 1);
+            }
+            bool keep = attempted && !linkOk && Environment.GetEnvironmentVariable("ZAN_KEEP_FAILED_OBJ") == "1";
+            for (int si = 0; si < shardObjs.Count; si++) {
+                CompilerPipeline.CleanupLinkObject(shardObjs[si], keep);
+            }
+            CompilerPipeline.CleanupLinkObject(objPath, keep);
+        }
+        this.metrics.LinkMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
+        if (!linkOk) {
+            this.diag.Error("K0001", "linking failed: " + linkErr, SourceSpan.Invalid());
+            return this.Fail(1);
+        }
+
+        if (this.mobilePackage) {
+            // Driver libraries travel inside the package instead of next to the output.
+            string pkgErr = "";
+            List<string> pkgWarnings = new List<string>();
+            if (!MobilePostLink.Run(opts, this.target, linkOut, this.entryFiles.Count > 0 ? this.entryFiles[0] : "", driverPlan, this.quietStdout, pkgWarnings, out pkgErr)) {
+                this.diag.Error("K0002", pkgErr, SourceSpan.Invalid());
+                return this.Fail(1);
+            }
+            for (int pw = 0; pw < pkgWarnings.Count; pw = pw + 1) {
+                this.diag.Warning("K0003", pkgWarnings[pw], SourceSpan.Invalid());
+            }
+            outPath = MobilePostLink.PackagePath(opts);
+        } else if (emitKind != "lib" && driverPlan != null) {
+            driverPlan.BundleSharedDrivers(outPath, mir, this.sourceFiles, opts, this.target);
+        }
+
+        return this.Finish(outPath, objPath, emitKind, true, mirDump, stats);
+    }
+
+    private static void CleanupLinkObject(string path, bool keep) {
+        if (path.Length == 0 || !File.Exists(path)) { return; }
+        if (keep) {
+            Console.ErrorWriteLine("note: failed-link object retained at '" + path + "'");
+        } else {
+            File.Delete(path);
+        }
+    }
+
+    private CompileResult Finish(string outPath, string objPath, string emitKind, bool linked,
+        string mirDump, MirOptStats stats) {
+        if (outPath.Length > 0 && !this.opts.EmitIrStdout) { this.metrics.BinarySizeBytes = FileInfo.GetLength(outPath); }
+        this.metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(this.totalStart);
+        if (this.opts.IsStructuredDiag() || this.diag.WarningCount() > 0) {
+            DiagnosticRenderer.Render(this.diag, this.sourceMap, this.opts.DiagFormat, true, this.target, this.metrics);
+        }
+        if (this.logVerbose && outPath.Length > 0) {
+            string action = linked ? "built" : "emitted " + emitKind;
+            Console.WriteLine("[done] " + action + " " + outPath + " (" + PipelineMetrics.FormatBytes(this.metrics.BinarySizeBytes) + ")");
+        }
+        if (!this.quietStdout && (this.opts.Verbose || this.opts.ShowTimings)) {
+            this.metrics.PrintTimings(linked);
+        }
+        return CompileResult.Ok(outPath, objPath, mirDump, stats, this.diag.WarningCount(), this.metrics);
+    }
+
+    private static bool WantsRuntimeFromSource(CompileOptions opts, TargetSpec target) {
+        if (opts.CheckOnly || opts.CompileOnly || opts.RuntimeDir.Length > 0) { return false; }
+        if (opts.RuntimeObjPath != null && opts.RuntimeObjPath.Length > 0) { return false; }
+        string kind = (opts.EmitKind != null && opts.EmitKind.Length > 0) ? opts.EmitKind : "exe";
+        if (kind == "lib") { return opts.RuntimeFromSourceSet && opts.RuntimeFromSource; }
+        // Packaged mobile, Android and OHOS programs need sources when their target has no prebuilt core.
+        bool mobileProgram = MobilePostLink.Wanted(opts) || target.Os == TargetOs.Android || target.Os == TargetOs.Ohos;
+        if (mobileProgram && (kind == "exe" || kind == "dll") && RuntimeLocator.FindRuntimeObjOverride("").Length == 0) {
+            return true;
+        }
+        if (kind != "exe") { return false; }
+        // WASI executables have no prebuilt pure-Zan runtime by default.
+        if (target.IsWasm) { return true; }
+        if (opts.RuntimeFromSourceSet) { return opts.RuntimeFromSource; }
+        if (opts.EmitIrStdout) { return false; }
+        return opts.Publish && !opts.NoPrelude && !mobileProgram &&
+            target.Os != TargetOs.IOS && RuntimeLocator.FindRuntimeObjOverride("").Length == 0;
+    }
+
+    private static List<string> ExpandInputFiles(
+        CompileOptions opts,
+        DiagEngine diag,
+        Dictionary<string, string> displayPaths
+    ) {
+        List<string> result = new List<string>();
+        HashSet<string> seen = new HashSet<string>();
+        if (opts == null) { return result; }
+
+        if (opts.EntryFile != null && opts.EntryFile.Length > 0) {
+            if (!File.Exists(opts.EntryFile)) {
+                diag.Error("D0001", "entry file not found: " + opts.EntryFile, SourceSpan.Invalid());
+            } else {
+                string canonEntry = CompilerPipeline.NormalizeCanonicalPath(opts.EntryFile);
+                string entryKey = CompilerPipeline.CanonicalPathKey(canonEntry);
+                if (seen.Add(entryKey)) {
+                    result.Add(canonEntry);
+                    displayPaths[entryKey] = opts.EntryFile;
+                }
+            }
+        }
+
+        List<string> rawInputs = opts.InputFiles;
+        if (rawInputs == null) { return result; }
+
+        for (int i = 0; i < rawInputs.Count; i = i + 1) {
+            string raw = rawInputs[i];
+            if (raw == null || raw.Length == 0) { continue; }
+            if (raw.EndsWith(".zcomp")) { continue; }
+
+            if (Directory.Exists(raw)) {
+                string cleanDir = CompilerPipeline.TrimTrailingSlash(CompilerPipeline.NormalizeCanonicalPath(raw));
+                string manifestEntry = "";
+                string manifestSubsystem = "";
+                if (PackageDiscovery.TryReadProjectManifest(cleanDir, out manifestEntry, out manifestSubsystem)) {
+                    if (manifestSubsystem.Length > 0 && (opts.Subsystem == null || opts.Subsystem.Length == 0)) {
+                        opts.Subsystem = manifestSubsystem;
+                    }
+                    if (manifestEntry.Length > 0 && (opts.EntryFile == null || opts.EntryFile.Length == 0)) {
+                        string canonMe = CompilerPipeline.NormalizeCanonicalPath(manifestEntry);
+                        if (seen.Add(CompilerPipeline.CanonicalPathKey(canonMe))) {
+                            result.Add(canonMe);
+                        }
+                    }
+                }
+
+                List<string> dirFiles = new List<string>();
+                CompilerPipeline.CollectProjectZanFiles(cleanDir, dirFiles);
+                dirFiles.Sort();
+                if (dirFiles.Count == 0 && manifestEntry.Length == 0) {
+                    diag.Warning("D0003", "no .zan files found in directory: " + raw, SourceSpan.Invalid());
+                }
+                for (int k = 0; k < dirFiles.Count; k = k + 1) {
+                    string canon = CompilerPipeline.NormalizeCanonicalPath(dirFiles[k]);
+                    if (seen.Add(CompilerPipeline.CanonicalPathKey(canon))) {
+                        result.Add(canon);
+                    }
+                }
+                continue;
+            }
+
+            if (raw.Contains("*") || raw.Contains("?")) {
+                string normRaw = raw.Replace("\\", "/");
+                string dirPart = Path.GetDirectoryName(normRaw);
+                string patPart = Path.GetFileName(normRaw);
+                if (dirPart.Length == 0) { dirPart = "."; }
+                if (!Directory.Exists(dirPart)) {
+                    diag.Error("D0001", "input directory not found for pattern: " + raw, SourceSpan.Invalid());
+                    continue;
+                }
+                string cleanDir = CompilerPipeline.TrimTrailingSlash(CompilerPipeline.NormalizeCanonicalPath(dirPart));
+                List<string> matched = Directory.GetFiles(cleanDir, patPart, false);
+                matched.Sort();
+                if (matched.Count == 0) {
+                    diag.Error("D0001", "no files matched input pattern: " + raw, SourceSpan.Invalid());
+                    continue;
+                }
+                for (int k = 0; k < matched.Count; k = k + 1) {
+                    string canon = CompilerPipeline.NormalizeCanonicalPath(matched[k]);
+                    if (seen.Add(CompilerPipeline.CanonicalPathKey(canon))) {
+                        result.Add(canon);
+                    }
+                }
+                continue;
+            }
+
+            if (!File.Exists(raw)) {
+                diag.Error("D0001", "input file not found: " + raw, SourceSpan.Invalid());
+                continue;
+            }
+            string rawLower = raw.ToLower();
+            if (rawLower.EndsWith(".html") || rawLower.EndsWith(".htm")) {
+                diag.Error("D0011", "'" + raw + "': the compile-time HTML channel has been removed; build windows with Gui widgets or load markup at runtime via Gui.App.LoadHtml", SourceSpan.Invalid());
+                continue;
+            }
+
+            string canonFile = CompilerPipeline.NormalizeCanonicalPath(raw);
+            string fileKey = CompilerPipeline.CanonicalPathKey(canonFile);
+            if (seen.Add(fileKey)) {
+                result.Add(canonFile);
+                displayPaths[fileKey] = raw;
+            }
+        }
+
+        return result;
+    }
+
+    private static string SanitizeUtf8(string raw) {
+        if (raw == null || raw.Length == 0) { return ""; }
+        int n = raw.Length;
+        bool clean = true;
+        int i = 0;
+        while (i < n) {
+            int b0 = raw[i] & 255;
+            if (b0 < 128) {
+                i = i + 1;
+            } else if (b0 >= 194 && b0 <= 223) {
+                if (i + 1 < n && ((raw[i + 1] & 192) == 128)) { i = i + 2; } else { clean = false; break; }
+            } else if (b0 >= 224 && b0 <= 239) {
+                if (i + 2 < n && ((raw[i + 1] & 192) == 128) && ((raw[i + 2] & 192) == 128)) {
+                    int b1 = raw[i + 1] & 255;
+                    if ((b0 == 224 && b1 < 160) || (b0 == 237 && b1 >= 160)) { clean = false; break; }
+                    i = i + 3;
+                } else { clean = false; break; }
+            } else if (b0 >= 240 && b0 <= 244) {
+                if (i + 3 < n && ((raw[i + 1] & 192) == 128) && ((raw[i + 2] & 192) == 128) && ((raw[i + 3] & 192) == 128)) {
+                    int b1 = raw[i + 1] & 255;
+                    if ((b0 == 240 && b1 < 144) || (b0 == 244 && b1 >= 144)) { clean = false; break; }
+                    i = i + 4;
+                } else { clean = false; break; }
+            } else {
+                clean = false;
+                break;
+            }
+        }
+        if (clean) { return raw; }
+        StringBuilder sb = new StringBuilder();
+        int runStart = 0;
+        i = 0;
+        while (i < n) {
+            int b0 = raw[i] & 255;
+            int step = 0;
+            if (b0 < 128) {
+                step = 1;
+            } else if (b0 >= 194 && b0 <= 223 && i + 1 < n && ((raw[i + 1] & 192) == 128)) {
+                step = 2;
+            } else if (b0 >= 224 && b0 <= 239 && i + 2 < n && ((raw[i + 1] & 192) == 128) && ((raw[i + 2] & 192) == 128)) {
+                int b1 = raw[i + 1] & 255;
+                if (!((b0 == 224 && b1 < 160) || (b0 == 237 && b1 >= 160))) { step = 3; }
+            } else if (b0 >= 240 && b0 <= 244 && i + 3 < n && ((raw[i + 1] & 192) == 128) && ((raw[i + 2] & 192) == 128) && ((raw[i + 3] & 192) == 128)) {
+                int b1 = raw[i + 1] & 255;
+                if (!((b0 == 240 && b1 < 144) || (b0 == 244 && b1 >= 144))) { step = 4; }
+            }
+            if (step > 0) {
+                i = i + step;
+            } else {
+                if (i > runStart) { sb.Append(raw.Substring(runStart, i - runStart)); }
+                sb.Append("\uFFFD");
+                i = i + 1;
+                runStart = i;
+            }
+        }
+        if (runStart < n) { sb.Append(raw.Substring(runStart, n - runStart)); }
+        return sb.ToString();
+    }
+
+    private static void CollectProjectZanFiles(string dir, List<string> outFiles) {
+        List<string> direct = Directory.GetFiles(dir, "*.zan", false);
+        for (int i = 0; i < direct.Count; i = i + 1) {
+            outFiles.Add(direct[i]);
+        }
+        List<string> subDirs = Directory.GetDirectories(dir, "*", false);
+        for (int i = 0; i < subDirs.Count; i = i + 1) {
+            string sub = subDirs[i].Replace("\\", "/");
+            string name = Path.GetFileName(sub);
+            if (PackageDiscovery.ShouldSkipProjectSubdir(name)) {
+                continue;
+            }
+            CompilerPipeline.CollectProjectZanFiles(sub, outFiles);
+        }
+    }
+
+    private static List<string> ResolveSourceFiles(
+        List<string> entryFiles,
+        CompileOptions opts,
+        TargetSpec target,
+        DiagEngine diag,
+        PipelineMetrics metrics,
+        bool logVerbose,
+        List<string> indexedTexts,
+        out List<string> discoveredSearchRoots,
+        out bool missingNamespacesFound
+    ) {
+        discoveredSearchRoots = new List<string>();
+        missingNamespacesFound = false;
+        for (int i = 0; i < opts.SearchRoots.Count; i = i + 1) {
+            string rawRoot = opts.SearchRoots[i];
+            if (rawRoot != null && rawRoot.Length > 0 && !Directory.Exists(rawRoot)) {
+                diag.Warning("D0004", "search root directory does not exist: " + rawRoot, SourceSpan.Invalid());
+            }
+        }
+        for (int i = 0; i < opts.PkgDirs.Count; i = i + 1) {
+            string rawPkg = opts.PkgDirs[i];
+            if (rawPkg != null && rawPkg.Length > 0 && !Directory.Exists(rawPkg)) {
+                diag.Warning("D0004", "package directory does not exist: " + rawPkg, SourceSpan.Invalid());
+            }
+        }
+
+        bool stdlibRootDiscovered = false;
+        string missingStdlibWarning = "";
+        List<string> searchRoots = PackageDiscovery.DiscoverSearchRoots(
+            entryFiles,
+            opts,
+            out stdlibRootDiscovered,
+            out missingStdlibWarning
+        );
+        discoveredSearchRoots = searchRoots;
+        if (missingStdlibWarning.Length > 0) {
+            diag.Warning("D0002", missingStdlibWarning, SourceSpan.Invalid());
+        }
+
+        if (searchRoots.Count == 0 || entryFiles.Count == 0) {
+            return entryFiles;
+        }
+
+        ModuleLoader loader = new ModuleLoader(target, opts != null ? opts.Defines : null);
+        loader.NoPullInFilter = opts != null && opts.NoPullInFilter;
+        // Keep a bounded snapshot across header, reference and parser scans. The
+        // index and all unselected text die when resolution returns.
+        loader.RemainingSourceBytes = 16 * 1024 * 1024;
+        PackageDiscovery.ConfigureNamespaceRoots(loader, searchRoots);
+        NamespaceIndex index = new NamespaceIndex();
+        List<string> reachable = loader.CollectExactReachableFiles(entryFiles, searchRoots, index);
+        metrics.IndexedFileCount = index.FileHeaders.Count;
+
+        if (loader.MissingNamespaces.Count > 0 &&
+            ((opts.PackageProject != null && opts.PackageProject.Length > 0) ||
+             PackageDiscovery.FindProjectRootForPath(entryFiles[0]).Length > 0)) {
+            for (int m = 0; m < loader.MissingNamespaces.Count; m = m + 1) {
+                string mns = loader.MissingNamespaces[m];
+                Console.ErrorWriteLine("ZANPKG_MISSING namespace=" + mns.Replace(".", "/"));
+            }
+            missingNamespacesFound = true;
+            diag.Error("D0007", "unresolved imported namespace(s); see ZANPKG_MISSING diagnostics above", SourceSpan.Invalid());
+        }
+
+        // The loader deduplicates by canonical path when a file enters the
+        // worklist. Only verbose output needs a second set of entry keys.
+        for (int i = 0; i < reachable.Count; i++) {
+            // Match the worklist before normalizing relative index keys to absolute paths.
+            FileHeaderInfo header = null;
+            index.FileHeaders.TryGetValue(reachable[i], out header);
+            indexedTexts.Add(header != null ? header.SourceText : null);
+            reachable[i] = CompilerPipeline.NormalizeCanonicalPath(reachable[i]);
+        }
+        if (logVerbose) {
+            HashSet<string> entryKeys = new HashSet<string>();
+            for (int i = 0; i < entryFiles.Count; i = i + 1) {
+                entryKeys.Add(CompilerPipeline.CanonicalPathKey(entryFiles[i]));
+            }
+            Console.WriteLine(
+                "[module-load] indexed " + Convert.ToString(metrics.IndexedFileCount) +
+                " file(s) across " + Convert.ToString(searchRoots.Count) +
+                " root(s), selected " + Convert.ToString(reachable.Count) + " reachable file(s)"
+            );
+            for (int i = 0; i < reachable.Count; i = i + 1) {
+                string p = reachable[i];
+                string tag = entryKeys.Contains(CompilerPipeline.CanonicalPathKey(p)) ? "[entry] " : "[auto]  ";
+                Console.WriteLine("  + " + tag + p);
+            }
+        }
+
+        return reachable;
+    }
+
+    private static void EmitDependencies(string path, List<string> sourceFiles) {
+        // ResolveSourceFiles provides absolute paths for real inputs after pull-in filtering.
+        StringBuilder deps = new StringBuilder();
+        for (int i = 0; i < sourceFiles.Count; i = i + 1) {
+            deps.Append(sourceFiles[i]);
+            deps.Append("\n");
+        }
+        try {
+            File.WriteAllText(path, deps.ToString());
+        } catch (IOException) {
+            Console.ErrorWriteLine("error: cannot write dependency list '" + path + "'");
+        }
+    }
+
+    private static string FormatMirDump(MirModule mir, StringInterner interner, MirOptStats stats) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("; opt-stats: consts_folded=");
+        sb.Append(Convert.ToString(stats.ConstsFolded));
+        sb.Append(" dead_insts_removed=");
+        sb.Append(Convert.ToString(stats.DeadInstsRemoved));
+        sb.Append(" blocks_pruned=");
+        sb.Append(Convert.ToString(stats.BlocksPruned));
+        sb.Append(" retains_elided=");
+        sb.Append(Convert.ToString(stats.RetainsElided));
+        sb.Append(" releases_elided=");
+        sb.Append(Convert.ToString(stats.ReleasesElided));
+        sb.Append(" stack_promoted=");
+        sb.Append(Convert.ToString(stats.StackPromoted));
+        sb.Append(" null_checks_proven=");
+        sb.Append(Convert.ToString(stats.NullChecksProven));
+        sb.Append(" definite_null_errors=");
+        sb.Append(Convert.ToString(stats.DefiniteNullErrors));
+        sb.Append(" bounds_checks_emitted=");
+        sb.Append(Convert.ToString(stats.BoundsChecksEmitted));
+        sb.Append(" bounds_checks_eliminated=");
+        sb.Append(Convert.ToString(stats.BoundsChecksEliminated));
+        sb.Append("\n");
+        sb.Append(mir.Dump(interner));
+        return sb.ToString();
+    }
+
+    private static string ResolveOutputPath(CompileOptions opts, TargetSpec target, string emitKind) {
+        if (opts.OutputPath != null && opts.OutputPath.Length > 0) {
+            return opts.OutputPath;
+        }
+        string first = opts.InputFiles.Count > 0 ? opts.InputFiles[0] : "a";
+        string stem = first;
+        if (stem.EndsWith(".zan")) {
+            stem = stem.Substring(0, stem.Length - 4);
+        }
+        if (emitKind == "ll") { return stem + ".ll"; }
+        if (emitKind == "bc") { return stem + ".bc"; }
+        if (emitKind == "zmod") { return stem + ".zmod"; }
+        if (emitKind == "obj" || opts.CompileOnly) { return stem + target.ObjectExt; }
+        if (emitKind == "lib") { return stem + target.StaticLibExt; }
+        if (emitKind == "dll") { return stem + target.SharedLibExt; }
+        return stem + target.ExeExt;
+    }
+
+    private static void EnsureParentDirectory(string filePath) {
+        if (filePath == null || filePath.Length == 0) { return; }
+        string dir = Path.GetDirectoryName(filePath);
+        if (dir != null && dir.Length > 0 && !Directory.Exists(dir)) {
+            Directory.CreateDirectory(dir);
+        }
+    }
+
+    private static string NormalizeCanonicalPath(string path) {
+        if (path == null || path.Length == 0) { return ""; }
+        return Path.GetFullPath(path).Replace("\\", "/");
+    }
+
+    private static string CanonicalPathKey(string path) {
+        // All callers pass an absolute, slash-normalized path.
+        return OperatingSystem.IsWindows() ? path.ToLower() : path;
+    }
+
+    private static string TrimTrailingSlash(string path) {
+        if (path == null || path.Length <= 1) { return path != null ? path : ""; }
+        int end = path.Length;
+        while (end > 1 && (path[end - 1] & 255) == 47) {
+            if (end == 3 && (path[1] & 255) == 58) {
+                break;
+            }
+            end = end - 1;
+        }
+        return end == path.Length ? path : path.Substring(0, end);
+    }
+}

@@ -1,0 +1,80 @@
+using System;
+using System.Threading;
+
+class Program {
+    static int first;
+    static int later;
+    static int legacy;
+    static int bad;
+    static AtomicInt parallel = new AtomicInt(0);
+    static long mainThread;
+
+    static void Change(object sender, UnhandledExceptionEventArgs e) {
+        first++;
+        ExceptionManager.RemoveUnhandled(Change);
+        ExceptionManager.RemoveUnhandled(Last);
+        ExceptionManager.OnUnhandled(Added);
+        if (ExceptionManager.Report("nested")) { bad++; }
+        e.Handled = true;
+    }
+
+    static void Broken(object sender, UnhandledExceptionEventArgs e) {
+        e.Handled = true;
+        if (e.Source == "task.callback") { throw "handler failed"; }
+        throw new Exception("observer failed");
+    }
+
+    static void Last(object sender, UnhandledExceptionEventArgs e) {
+        if (e.Source != "task.callback" || !(e.Exception is FormatException)
+            || !e.Handled || e.ThreadId != mainThread) { bad++; }
+        e.Handled = false;
+        later++;
+    }
+
+    static void Added(object sender, UnhandledExceptionEventArgs e) {
+        if (e.Source != "task.async" || e.Exception.Message.Contains("private") || e.Handled) { bad++; }
+        e.Handled = true;
+        later++;
+    }
+
+    static void Legacy(object sender, UnobservedTaskExceptionEventArgs e) { legacy++; }
+    static void Invalid() { int value = Int32.Parse("bad"); }
+    static async void Reject() { await Task.Yield(); throw "private"; }
+
+    static void Independent(object sender, UnhandledExceptionEventArgs e) {
+        if (e.Source == "thread" && e.ThreadId != mainThread && e.ThreadId == Thread.CurrentId()) {
+            parallel.Increment();
+        } else if (e.Source == "outer") {
+            if (!Thread.Start(Invalid)) { return; }
+            long until = Stopwatch.GetMilliseconds() + 3000;
+            while (parallel.Load() == 0 && Stopwatch.GetMilliseconds() < until) { Thread.Sleep(1); }
+            if (parallel.Load() != 1) { bad++; }
+        }
+        e.Handled = true;
+    }
+
+    static async int Main() {
+        mainThread = Thread.CurrentId();
+        TaskScheduler.AddUnobservedTaskException(Legacy);
+        ExceptionManager.OnUnhandled(Change);
+        ExceptionManager.OnUnhandled(Change);
+        ExceptionManager.OnUnhandled(Broken);
+        ExceptionManager.OnUnhandled(Last);
+        if (TaskScheduler.TryRun(Invalid) || await TaskScheduler.TryRunAsync(Reject)) { return 1; }
+        if (first != 1 || later != 2 || legacy != 2 || bad != 0) { return 2; }
+        if (ExceptionManager.ReportedCount != 3 || ExceptionManager.SuppressedCount != 1
+            || ExceptionManager.HandlerFailureCount != 2 || TaskScheduler.UnobservedExceptionCount != 0) { return 3; }
+        ExceptionManager.RemoveUnhandled(Broken);
+        ExceptionManager.RemoveUnhandled(Added);
+        TaskScheduler.ClearHandlers();
+        if (ExceptionManager.Report("empty")) { return 4; }
+        mainThread = Thread.CurrentId();
+        ExceptionManager.OnUnhandled(Independent);
+        if (!ExceptionManager.Report("outer") || parallel.Load() != 1 || bad != 0) { return 5; }
+        ExceptionManager.RemoveUnhandled(Independent);
+        if (ExceptionManager.ReportedCount != 6 || ExceptionManager.SuppressedCount != 1
+            || ExceptionManager.HandlerFailureCount != 2) { return 6; }
+        Console.WriteLine("exception manager recovered");
+        return 0;
+    }
+}

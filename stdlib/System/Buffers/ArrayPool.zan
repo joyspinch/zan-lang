@@ -1,0 +1,120 @@
+using System;
+using System.Numerics;
+using System.Threading;
+
+namespace System.Buffers;
+
+// 工业级高性能分桶字节缓冲池，消除高频网络 IO、组帧与序列化过程中的频繁堆分配与内存碎片。
+// 内部使用基于硬件 LZCNT / 位运算的 O(1) 桶定位与向量化内存清零。
+public class ArrayPool : IDisposable {
+    static ArrayPool shared = new ArrayPool();
+
+    public List<ByteArrayBucket> buckets;
+
+    public ArrayPool() {
+        this.buckets = new List<ByteArrayBucket>();
+        // 阶梯容量梯度：16B 到 1MB 共 17 个 bucket
+        int sz = 16;
+        for (int i = 0; i < 17; i = i + 1) {
+            // 每桶最多缓存 32 个复用块
+            this.buckets.Add(new ByteArrayBucket(sz, 32));
+            sz = sz * 2;
+        }
+    }
+
+    public ArrayPool(int maxArrayLength, int maxArraysPerBucket) {
+        this.buckets = new List<ByteArrayBucket>();
+        int sz = 16;
+        while (sz <= maxArrayLength) {
+            this.buckets.Add(new ByteArrayBucket(sz, maxArraysPerBucket));
+            if (sz > 0x3fffffff) { break; }
+            sz = sz * 2;
+        }
+    }
+
+
+    public void Dispose() {
+        if (this.buckets != null) {
+            for (int i = 0; i < this.buckets.Count; i = i + 1) {
+                ByteArrayBucket b = this.buckets[i];
+                if (b != null) {
+                    b.Dispose();
+                }
+            }
+            this.buckets.Clear();
+        }
+    }
+
+    // 全局共享缓冲池单例。
+    public static ArrayPool Shared {
+        get {
+            return ArrayPool.shared;
+        }
+    }
+
+    // 创建新的隔离缓冲池实例。
+    public static ArrayPool Create() {
+        return new ArrayPool();
+    }
+
+    // 创建具有指定上限配置的新缓冲池实例。
+    public static ArrayPool Create(int maxArrayLength, int maxArraysPerBucket) {
+        return new ArrayPool(maxArrayLength, maxArraysPerBucket);
+    }
+
+    // 快速计算容量对应的桶下标。由于桶按 2 的整数次幂以 16B 起步倍增：
+    // 16B -> 0, 32B -> 1, 64B -> 2, ..., 1MB -> 16
+    public static int SelectBucketIndex(int bytes) {
+        if (bytes <= 16) { return 0; }
+        return 32 - BitOperations.LeadingZeroCount(bytes - 1) - 4;
+    }
+
+    // 租借长度不小于 minimumLength 字节的缓冲区。O(1) 单周期指令直通。
+    public byte[] Rent(int minimumLength) {
+        if (minimumLength <= 0) {
+            minimumLength = 16;
+        }
+        int idx = ArrayPool.SelectBucketIndex(minimumLength);
+        if (idx >= 0 && idx < this.buckets.Count) {
+            return this.buckets[idx].Rent();
+        }
+        // 超过梯度上限直接分配
+        return new byte[minimumLength];
+    }
+
+    // 租借带有 RAII 作用域自动归还守护的缓冲区（退出 using 块或异常时自动 Return）。
+    public RentedArray RentScoped(int minimumLength) {
+        return this.RentScoped(minimumLength, false);
+    }
+
+    // 租借带有 RAII 作用域自动归还守护的缓冲区，指定归还时是否自动清空（Zero-Fill）。
+    public RentedArray RentScoped(int minimumLength, bool clearOnDispose) {
+        byte[] arr = this.Rent(minimumLength);
+        return new RentedArray(this, arr, clearOnDispose);
+    }
+
+    // 归还缓冲区至池中。O(1) 单周期指令直通。
+    public void Return(byte[] array, bool clearArray) {
+        if (array == null) { return; }
+        int len = array.Length;
+        if (len >= 16 && BitOperations.IsPow2(len)) {
+            int idx = ArrayPool.SelectBucketIndex(len);
+            if (idx >= 0 && idx < this.buckets.Count) {
+                ByteArrayBucket b = this.buckets[idx];
+                if (b.bufferLength == len) {
+                    b.Return(array, clearArray);
+                    return;
+                }
+            }
+        }
+        // 未入池（超规格或非 2 的幂）时，仍须履行 clearArray 机密擦除契约。
+        if (clearArray && len > 0) {
+            NativeMemory.Fill((nint)array, 0, len);
+        }
+    }
+
+    // 归还缓冲区（默认不清空内容）。
+    public void Return(byte[] array) {
+        this.Return(array, false);
+    }
+}

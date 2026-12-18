@@ -1,0 +1,422 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.DataFrame;
+
+// 表级变换：行列的重排、拆分与拼接。
+//
+// 这些是 pandas 的 reshape 家族（melt / stack / unstack / drop_duplicates
+// / concat / transpose）。它们只改"表长什么样"，不改"值是什么"——
+// 值的加工是 Stats 与聚合的活。
+//
+// 全部函数返回**新表**，不改入参（与 Filter/SortBy/Join 的语义一致）。
+// 行序有明确规则（各函数注释里写明），因为确定性的行序是 golden
+// 对比的前提。
+
+public class Reshape {
+    // 选列：按给定列名取子表，列序按参数顺序。缺列抛异常。
+    public static DataFrame Select(DataFrame df, params string[] names) {
+        if (df == null) { throw new InvalidOperationException("Select: 表为 null"); }
+        DataFrame outp = new DataFrame();
+        if (names == null || names.Length == 0) { return outp; }
+        List<int> srcCols = new List<int>();
+        for (int i = 0; i < names.Length; i = i + 1) {
+            int at = df.ColIndex(names[i]);
+            if (at < 0) {
+                throw new InvalidOperationException("Select 没有列: " + (names[i] != null ? names[i] : ""));
+            }
+            srcCols.Add(at);
+            outp.cols.Add(DataCol.Create(df.cols[at].Name(), df.cols[at].Kind()));
+        }
+        for (int r = 0; r < df.Rows(); r = r + 1) {
+            for (int c = 0; c < srcCols.Count; c = c + 1) {
+                outp.cols[c].AppendFrom(df.cols[srcCols[c]], r);
+            }
+            outp.rowCount = outp.rowCount + 1;
+        }
+        return outp;
+    }
+
+    // 计算列：在原表上加一列计算值（逐行）。
+    // colName 是新列名，kind 是新列类型，fn 接收行号返回该行的值。
+    // 同名列已存在时**替换**该列的值（不是加第二列）——加第二列会让
+    // ColIndex 命中第一列，值写错地方。
+    public static DataFrame WithColumn(DataFrame df, string colName, int kind,
+            RowValueFn fn) {
+        if (df == null) { throw new InvalidOperationException("WithColumn: 表为 null"); }
+        if (fn == null) { throw new ArgumentNullException("fn"); }
+        string name = colName != null ? colName : "";
+        DataFrame outp = df.Copy();
+        int at = outp.ColIndex(name);
+        if (at < 0) {
+            outp.AddColumn(name, kind);
+            at = outp.ColIndex(name);
+        } else if (outp.cols[at].Kind() != kind) {
+            DataCol fresh = DataCol.Create(name, kind);
+            for (int r = 0; r < outp.Rows(); r = r + 1) {
+                fresh.Append("");
+            }
+            outp.cols[at] = fresh;
+        }
+        for (int r = 0; r < outp.Rows(); r = r + 1) {
+            double v = fn(r);
+            if (outp.cols[at].Kind() == ColKind.Str) {
+                outp.cols[at].PutStr(r, Convert.ToString(v));
+            } else if (outp.cols[at].Kind() == ColKind.Int) {
+                outp.cols[at].PutDouble(r, v);
+            } else {
+                outp.cols[at].PutDouble(r, v);
+            }
+        }
+        return outp;
+    }
+
+    // 文本计算列：值由 fn 返回的字符串决定。
+    public static DataFrame WithTextColumn(DataFrame df, string colName,
+            RowTextFn fn) {
+        if (df == null) { throw new InvalidOperationException("WithTextColumn: 表为 null"); }
+        if (fn == null) { throw new ArgumentNullException("fn"); }
+        string name = colName != null ? colName : "";
+        DataFrame outp = df.Copy();
+        int at = outp.ColIndex(name);
+        if (at < 0) {
+            outp.AddColumn(name, ColKind.Str);
+            at = outp.ColIndex(name);
+        } else if (outp.cols[at].Kind() != ColKind.Str) {
+            DataCol fresh = DataCol.Create(name, ColKind.Str);
+            for (int r = 0; r < outp.Rows(); r = r + 1) {
+                fresh.Append("");
+            }
+            outp.cols[at] = fresh;
+        }
+        for (int r = 0; r < outp.Rows(); r = r + 1) {
+            outp.cols[at].PutStr(r, fn(r));
+        }
+        return outp;
+    }
+
+    // 丢弃重复行：按 keepCols 指定的列判重（不指定则按全部列）。
+    // 保留**首次**出现的行，行序保持原序。
+    public static DataFrame DropDuplicates(DataFrame df, params string[] keepCols) {
+        if (df == null) { throw new InvalidOperationException("DropDuplicates: 表为 null"); }
+        List<int> keyCols = new List<int>();
+        if (keepCols == null || keepCols.Length == 0) {
+            for (int c = 0; c < df.ColCount(); c = c + 1) { keyCols.Add(c); }
+        } else {
+            for (int i = 0; i < keepCols.Length; i = i + 1) {
+                int at = df.ColIndex(keepCols[i]);
+                if (at < 0) {
+                    throw new InvalidOperationException("DropDuplicates 没有列: " + (keepCols[i] != null ? keepCols[i] : ""));
+                }
+                keyCols.Add(at);
+            }
+        }
+        DataFrame outp = new DataFrame();
+        for (int c = 0; c < df.ColCount(); c = c + 1) {
+            outp.cols.Add(DataCol.Create(df.cols[c].Name(), df.cols[c].Kind()));
+        }
+        HashSet<string> seen = new HashSet<string>();
+        int totalRows = df.Rows();
+        int totalCols = df.ColCount();
+        for (int r = 0; r < totalRows; r = r + 1) {
+            string key = Reshape.RowKey(df, r, keyCols);
+            if (!seen.Add(key)) { continue; }
+            for (int c = 0; c < totalCols; c = c + 1) {
+                outp.cols[c].AppendFrom(df.cols[c], r);
+            }
+            outp.rowCount = outp.rowCount + 1;
+        }
+        return outp;
+    }
+
+    // 纵向拼接：把多张表上下摞起来。列按**第一张表的列序**；
+    // 后续表缺列的格子填空值（Str 空串 / 数值 0），多余的列丢弃。
+    // 列名不同时不做重命名（要重命名先各自 Select）。
+    public static DataFrame Concat(List<DataFrame> parts) {
+        if (parts == null || parts.Count == 0) { return new DataFrame(); }
+        DataFrame first = null;
+        for (int p = 0; p < parts.Count; p = p + 1) {
+            if (parts[p] != null) { first = parts[p]; break; }
+        }
+        if (first == null) { return new DataFrame(); }
+        DataFrame outp = new DataFrame();
+        for (int c = 0; c < first.ColCount(); c = c + 1) {
+            outp.cols.Add(DataCol.Create(first.cols[c].Name(), first.cols[c].Kind()));
+        }
+        int outCols = outp.ColCount();
+        int[] colMap = new int[outCols];
+        for (int p = 0; p < parts.Count; p = p + 1) {
+            DataFrame df = parts[p];
+            if (df == null) { continue; }
+            for (int c = 0; c < outCols; c = c + 1) {
+                colMap[c] = df.ColIndex(outp.cols[c].Name());
+            }
+            for (int r = 0; r < df.Rows(); r = r + 1) {
+                for (int c = 0; c < outCols; c = c + 1) {
+                    int src = colMap[c];
+                    if (src < 0) {
+                        outp.cols[c].Append("");   // Append 按列类型转换
+                    } else {
+                        outp.cols[c].AppendFrom(df.cols[src], r);
+                    }
+                }
+                outp.rowCount = outp.rowCount + 1;
+            }
+        }
+        return outp;
+    }
+
+    // 纵向拼接两张表。
+    public static DataFrame Concat(DataFrame a, DataFrame b) {
+        List<DataFrame> parts = new List<DataFrame>();
+        parts.Add(a);
+        parts.Add(b);
+        return Reshape.Concat(parts);
+    }
+
+    // 宽转长（melt）：把若干"值列"压成一列 value，配一列 idVar 的
+    // 重复值与一列 variable 取列名。
+    //
+    // 例：列 (city, sales, profit) + idVars=("city",) + valueVars=
+    // ("sales","profit") → 长表 (city, variable, value)。
+    //
+    // 行序：按原行序，每行内按 valueVars 的参数序。
+    public static DataFrame Melt(DataFrame df, List<string> idVars,
+            List<string> valueVars) {
+        if (df == null) { throw new InvalidOperationException("Melt: 表为 null"); }
+        int idLen = idVars == null ? 0 : idVars.Count;
+        int valLen = valueVars == null ? 0 : valueVars.Count;
+        DataFrame outp = new DataFrame();
+        int[] idAt = new int[idLen];
+        for (int i = 0; i < idLen; i = i + 1) {
+            int at = df.ColIndex(idVars[i]);
+            if (at < 0) { throw new InvalidOperationException("ColOrThrow 没有列: " + (idVars[i] != null ? idVars[i] : "")); }
+            idAt[i] = at;
+            DataCol c = df.cols[at];
+            outp.cols.Add(DataCol.Create(c.Name(), c.Kind()));
+        }
+        int[] valAt = new int[valLen];
+        for (int v = 0; v < valLen; v = v + 1) {
+            int src = df.ColIndex(valueVars[v]);
+            if (src < 0) {
+                throw new InvalidOperationException("Melt 没有列: " + (valueVars[v] != null ? valueVars[v] : ""));
+            }
+            valAt[v] = src;
+        }
+        outp.cols.Add(DataCol.Create("variable", ColKind.Str));
+        outp.cols.Add(DataCol.Create("value", ColKind.Float));
+        for (int r = 0; r < df.Rows(); r = r + 1) {
+            for (int v = 0; v < valLen; v = v + 1) {
+                for (int i = 0; i < idLen; i = i + 1) {
+                    outp.cols[i].AppendFrom(df.cols[idAt[i]], r);
+                }
+                outp.cols[idLen].Append(valueVars[v]);
+                if (df.cols[valAt[v]].IsMissing(r)) {
+                    outp.cols[idLen + 1].Append("");
+                } else {
+                    outp.cols[idLen + 1].AppendDouble(df.cols[valAt[v]].GetDouble(r));
+                }
+                outp.rowCount = outp.rowCount + 1;
+            }
+        }
+        return outp;
+    }
+
+    // 长转宽（unstack）：把 valueVar 按 keyVar 展开成多列。
+    //
+    // 例：长表 (city, product, sales) → 每 product 一列：
+    // (city, product_A, product_B)。
+    //
+    // 列名用 "列名_键值" 拼接（键值本身作为列名会与其它列撞名，
+    // 拼上来源列名才唯一可辨）。列序：键值按首次出现顺序。
+    // 缺组合的格子填空值（数值 0）。
+    public static DataFrame Unstack(DataFrame df, string keyVar, string valueVar) {
+        if (df == null) { throw new InvalidOperationException("Unstack: 表为 null"); }
+        int keyAt = df.ColIndex(keyVar);
+        if (keyAt < 0) { throw new InvalidOperationException("Unstack 没有列: " + keyVar); }
+        int valAt = df.ColIndex(valueVar);
+        if (valAt < 0) { throw new InvalidOperationException("Unstack 没有列: " + valueVar); }
+
+        // 其余列当作 id 列（长转宽的"行标识"）。
+        List<int> idCols = new List<int>();
+        for (int c = 0; c < df.ColCount(); c = c + 1) {
+            if (c != keyAt && c != valAt) { idCols.Add(c); }
+        }
+        int totalRows = df.Rows();
+        DataCol keyCol = df.cols[keyAt];
+        DataCol valCol = df.cols[valAt];
+
+        // 单遍键值编码：同时记录每行对应的输出列下标，消除二次 GetStr + Dictionary 查找。
+        List<string> keyValues = new List<string>();
+        Dictionary<string, int> keyColAt = new Dictionary<string, int>();
+        int[] rowKeyCol = new int[totalRows];
+        bool keyIsStr = keyCol.kind == ColKind.Str;
+        for (int r = 0; r < totalRows; r = r + 1) {
+            string k = keyCol.IsMissing(r) ? "" : (keyIsStr ? keyCol.text[r] : keyCol.GetStr(r));
+            int kc = 0;
+            if (!keyColAt.TryGetValue(k, out kc)) {
+                kc = keyValues.Count;
+                keyColAt[k] = kc;
+                keyValues.Add(k);
+            }
+            rowKeyCol[r] = kc;
+        }
+
+        // 单遍行标识分组：单 Str/Int id 列直哈希零 RowKey 拼接；记录代表源行号以便列式 Gather。
+        List<int> firstSrcRow = new List<int>();
+        int[] rowOutIdx = new int[totalRows];
+        int idCount = idCols.Count;
+        if (idCount == 1 && df.cols[idCols[0]].kind == ColKind.Str
+                && df.cols[idCols[0]].missing.Count == 0) {
+            List<string> idText = df.cols[idCols[0]].text;
+            Dictionary<string, int> rowAtS = new Dictionary<string, int>();
+            for (int r = 0; r < totalRows; r = r + 1) {
+                string idKey = idText[r];
+                int outRow = 0;
+                if (!rowAtS.TryGetValue(idKey, out outRow)) {
+                    outRow = firstSrcRow.Count;
+                    rowAtS[idKey] = outRow;
+                    firstSrcRow.Add(r);
+                }
+                rowOutIdx[r] = outRow;
+            }
+        } else if (idCount == 1 && df.cols[idCols[0]].kind == ColKind.Int
+                && df.cols[idCols[0]].missing.Count == 0) {
+            List<long> idInts = df.cols[idCols[0]].ints;
+            Dictionary<long, int> rowAtI = new Dictionary<long, int>();
+            for (int r = 0; r < totalRows; r = r + 1) {
+                long idKey = idInts[r];
+                int outRow = 0;
+                if (!rowAtI.TryGetValue(idKey, out outRow)) {
+                    outRow = firstSrcRow.Count;
+                    rowAtI[idKey] = outRow;
+                    firstSrcRow.Add(r);
+                }
+                rowOutIdx[r] = outRow;
+            }
+        } else {
+            Dictionary<string, int> rowAt = new Dictionary<string, int>();
+            for (int r = 0; r < totalRows; r = r + 1) {
+                string idKey = Reshape.RowKey(df, r, idCols);
+                int outRow = 0;
+                if (!rowAt.TryGetValue(idKey, out outRow)) {
+                    outRow = firstSrcRow.Count;
+                    rowAt[idKey] = outRow;
+                    firstSrcRow.Add(r);
+                }
+                rowOutIdx[r] = outRow;
+            }
+        }
+
+        int outRows = firstSrcRow.Count;
+        int nKeys = keyValues.Count;
+        long cellsL = (long)outRows * (long)nKeys;
+        if (cellsL > 268435456L) {
+            throw new InvalidOperationException("Unstack 网格单元数超出上限");
+        }
+        DataFrame outp = new DataFrame();
+        outp.rowCount = outRows;
+        for (int i = 0; i < idCount; i = i + 1) {
+            DataCol srcId = df.cols[idCols[i]];
+            DataCol dstId = DataCol.Create(srcId.Name(), srcId.Kind());
+            dstId.GatherFromList(srcId, firstSrcRow);
+            outp.cols.Add(dstId);
+        }
+
+        // 扁平值矩阵一次性散射写入，再按列批量物化（消除逐格 AddRow/PutStr/MarkMissing）。
+        int cells = (int)cellsL;
+        double[] grid = new double[cells];
+        bool[] present = new bool[cells];
+        if (valCol.kind == ColKind.Float) {
+            List<double> vNums = valCol.nums;
+            for (int r = 0; r < totalRows; r = r + 1) {
+                if (valCol.IsMissing(r)) { continue; }
+                int idx = rowKeyCol[r] * outRows + rowOutIdx[r];
+                grid[idx] = vNums[r];
+                present[idx] = true;
+            }
+        } else if (valCol.kind == ColKind.Int) {
+            List<long> vInts = valCol.ints;
+            for (int r = 0; r < totalRows; r = r + 1) {
+                if (valCol.IsMissing(r)) { continue; }
+                int idx = rowKeyCol[r] * outRows + rowOutIdx[r];
+                grid[idx] = (double)vInts[r];
+                present[idx] = true;
+            }
+        } else {
+            for (int r = 0; r < totalRows; r = r + 1) {
+                if (valCol.IsMissing(r)) { continue; }
+                int idx = rowKeyCol[r] * outRows + rowOutIdx[r];
+                grid[idx] = valCol.GetDouble(r);
+                present[idx] = true;
+            }
+        }
+        for (int k = 0; k < nKeys; k = k + 1) {
+            DataCol vc = DataCol.Create(keyVar + "_" + keyValues[k], ColKind.Float);
+            vc.Reserve(outRows);
+            List<double> dn = vc.nums;
+            int colBase = k * outRows;
+            for (int r = 0; r < outRows; r = r + 1) {
+                int idx = colBase + r;
+                dn.Add(grid[idx]);
+                if (!present[idx]) { vc.MarkMissing(r); }
+            }
+            outp.cols.Add(vc);
+        }
+        return outp;
+    }
+
+    // 转置：行变列。列名取自原表第一列的值（没有第一列时用
+    // "c0","c1",...）。原表的列名丢失（转置后它们成了行）。
+    public static DataFrame Transpose(DataFrame df) {
+        if (df == null) { throw new InvalidOperationException("Transpose: 表为 null"); }
+        DataFrame outp = new DataFrame();
+        // 输出表的列 = 原表的行数（或 1 列，原表无行）。
+        int outCols = df.Rows();
+        if (outCols < 1) { outCols = 1; }
+        List<string> outNames = new List<string>();
+        for (int r = 0; r < outCols; r = r + 1) {
+            if (df.ColCount() > 0 && r < df.Rows()) { outNames.Add(df.GetStr(r, 0)); }
+            else { outNames.Add("c" + Convert.ToString(r)); }
+        }
+        for (int i = 0; i < outNames.Count; i = i + 1) {
+            outp.cols.Add(DataCol.Create(outNames[i], ColKind.Str));
+        }
+        // 输出表的行 = 原表的列数。
+        for (int c = 0; c < df.ColCount(); c = c + 1) {
+            int row = outp.AddRow();
+            for (int r = 0; r < outCols; r = r + 1) {
+                if (r < df.Rows()) {
+                    outp.cols[r].PutStr(row, df.GetStr(r, c));
+                } else {
+                    outp.cols[r].PutStr(row, "");
+                }
+            }
+        }
+        return outp;
+    }
+
+    // 行键：按给定列组拼出唯一键（区分缺失态与正常值，并带长度前缀防列间碰撞）。
+    private static string RowKey(DataFrame df, int row, List<int> cols) {
+        if (cols.Count == 1) {
+            DataCol c0 = df.cols[cols[0]];
+            if (c0.IsMissing(row)) { return "\u0002"; }
+            return "V" + c0.GetStr(row);
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < cols.Count; i = i + 1) {
+            DataCol c = df.cols[cols[i]];
+            if (c.IsMissing(row)) {
+                sb.Append("M;");
+            } else {
+                string v = c.GetStr(row);
+                sb.Append("V");
+                sb.Append(Convert.ToString(v.Length));
+                sb.Append(":");
+                sb.Append(v);
+                sb.Append(";");
+            }
+        }
+        return sb.ToString();
+    }
+}

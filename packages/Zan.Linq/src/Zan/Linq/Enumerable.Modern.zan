@@ -1,0 +1,350 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Linq;
+
+// Enumerable.Modern.zan - 现代化 LINQ 高频操作符：
+// Chunk (序列分块)、DistinctBy (键去重)、MinBy/MaxBy (键极值选择)、
+// Zip (序列拉链组合)、SequenceEqual (序列一致性比较)、DefaultIfEmpty (空序列保底值)、
+// Prepend / Append (序列首尾追加)
+public partial class Enumerable {
+
+    // 将序列拆分成大小最多为 size 的块列表。
+    public static List<List<T>> Chunk<T>(this List<T> src, int size) {
+        if (size <= 0) {
+            throw new ArgumentOutOfRangeException("Chunk size must be greater than 0");
+        }
+        if (src == null || src.Count == 0) { return new List<List<T>>(); }
+        int count = src.Count;
+        List<List<T>> chunks = new List<List<T>>(1 + (count - 1) / size);
+        int start = 0;
+        while (start < count) {
+            int length = size < count - start ? size : count - start;
+            chunks.Add(Enumerable.CopySlice<T>(src, start, length));
+            start = start + length;
+        }
+        return chunks;
+    }
+
+    // 每个输入只求键一次。尚未遍历的列表也要在每次回调后检查，避免继续执行有副作用的选择器。
+    private static void CollectKeys<T, K>(List<T> src, Selector<T, K> keySelector, Dict<K, bool> seen,
+        List<K> small, List<T> output, List<T> pending) {
+        if (src == null || src.Count == 0) { return; }
+        int version = src.GetVersion();
+        int pendingVersion = pending == null ? 0 : pending.GetVersion();
+        int count = src.Count;
+        for (int i = 0; i < count; i++) {
+            T item = src[i];
+            K key = keySelector(item);
+            Enumerable.CheckVersion<T>(src, version);
+            if (pending != null) { Enumerable.CheckVersion<T>(pending, pendingVersion); }
+            if (small != null) {
+                if (Enumerable.FindSetKey<K>(small, key) >= 0) { continue; }
+                small.Add(key);
+            } else if (!seen.TryAdd(key, true)) { continue; }
+            if (output != null) { output.Add(item); }
+        }
+    }
+
+    // 差集先登记排除键，其他操作直接按输入顺序输出首项。
+    private static List<T> CombineBy<T, K>(List<T> first, List<T> second, Selector<T, K> keySelector, bool excludeFirst) {
+        int n = first == null ? 0 : first.Count;
+        int m = second == null ? 0 : second.Count;
+        if (keySelector == null || (m == 0 && (n == 0 || excludeFirst))) { return new List<T>(); }
+        Dict<K, bool> seen = null;
+        List<K> small = null;
+        // 按总项数限制线性扫描，避免字符串键反复比较。相减判断可避免长度相加溢出。
+        if (n <= 4 - m) { small = new List<K>(n + m); }
+        else { seen = new Dict<K, bool>(); }
+        List<T> result = new List<T>();
+        Enumerable.CollectKeys<T, K>(first, keySelector, seen, small, excludeFirst ? null : result, second);
+        Enumerable.CollectKeys<T, K>(second, keySelector, seen, small, result, null);
+        return result;
+    }
+
+    public static List<T> DistinctBy<T, K>(this List<T> src, Selector<T, K> keySelector) {
+        return Enumerable.CombineBy<T, K>(src, null, keySelector, false);
+    }
+
+    public static List<T> UnionBy<T, K>(this List<T> first, List<T> second, Selector<T, K> keySelector) {
+        return Enumerable.CombineBy<T, K>(first, second, keySelector, false);
+    }
+
+    // 右侧键耗尽后不再求值左侧选择器。
+    public static List<T> IntersectBy<T, K>(this List<T> first, List<T> second, Selector<T, K> keySelector) {
+        List<T> result = new List<T>();
+        if (first == null || second == null || first.Count == 0 || second.Count == 0 || keySelector == null) { return result; }
+        Dict<K, bool> remaining = null;
+        List<K> small = null;
+        if (first.Count <= 4 - second.Count) { small = new List<K>(second.Count); }
+        else { remaining = new Dict<K, bool>(); }
+        Enumerable.CollectKeys<T, K>(second, keySelector, remaining, small, null, first);
+        int version = first.GetVersion();
+        int count = first.Count;
+        for (int i = 0; i < count; i++) {
+            T item = first[i];
+            K key = keySelector(item);
+            Enumerable.CheckVersion<T>(first, version);
+            if (small != null) {
+                int pos = Enumerable.FindSetKey<K>(small, key);
+                if (pos < 0) { continue; }
+                small.RemoveAt(pos);
+                result.Add(item);
+                if (small.Count == 0) { break; }
+            } else if (remaining.Remove(key)) {
+                result.Add(item);
+                if (remaining.Count == 0) { break; }
+            }
+        }
+        return result;
+    }
+
+    public static List<T> ExceptBy<T, K>(this List<T> first, List<T> second, Selector<T, K> keySelector) {
+        return Enumerable.CombineBy<T, K>(second, first, keySelector, true);
+    }
+
+    // 返回具有最小整数键的元素；若序列为空则抛出 InvalidOperationException。
+    public static T MinBy<T>(this List<T> src, KeySelector<T> keySelector) {
+        if (src == null || src.Count == 0 || keySelector == null) {
+            throw new InvalidOperationException("Sequence contains no elements");
+        }
+        int version = src.GetVersion();
+        T minItem = src[0];
+        int minKey = keySelector(minItem);
+        Enumerable.CheckVersion<T>(src, version);
+        for (int i = 1; i < src.Count; i = i + 1) {
+            T item = src[i];
+            int k = keySelector(item);
+            Enumerable.CheckVersion<T>(src, version);
+            if (k < minKey) {
+                minKey = k;
+                minItem = item;
+            }
+        }
+        return minItem;
+    }
+
+    // 返回具有最小 double 键的元素（忽略 NaN，全 NaN 时退回首元素）；若序列为空则抛出。
+    public static T MinByNum<T>(this List<T> src, NumKeySelector<T> keySelector) {
+        if (src == null || src.Count == 0 || keySelector == null) {
+            throw new InvalidOperationException("Sequence contains no elements");
+        }
+        int version = src.GetVersion();
+        T minItem = src[0];
+        bool found = false;
+        double minKey = 0.0;
+        for (int i = 0; i < src.Count; i = i + 1) {
+            T item = src[i];
+            double k = keySelector(item);
+            Enumerable.CheckVersion<T>(src, version);
+            if (k != k) { continue; }
+            if (!found || k < minKey) {
+                minKey = k;
+                minItem = item;
+                found = true;
+            }
+        }
+        return minItem;
+    }
+
+    // 返回具有最小 string 键的元素（null 排在非 null 之前）；若序列为空则抛出。
+    public static T MinByStr<T>(this List<T> src, StrKeySelector<T> keySelector) {
+        if (src == null || src.Count == 0 || keySelector == null) {
+            throw new InvalidOperationException("Sequence contains no elements");
+        }
+        int version = src.GetVersion();
+        T minItem = src[0];
+        string minKey = keySelector(minItem);
+        Enumerable.CheckVersion<T>(src, version);
+        for (int i = 1; i < src.Count; i = i + 1) {
+            T item = src[i];
+            string k = keySelector(item);
+            Enumerable.CheckVersion<T>(src, version);
+            bool less = (k == null && minKey != null)
+                || (k != null && minKey != null && String.CompareOrdinal(k, minKey) < 0);
+            if (less) {
+                minKey = k;
+                minItem = item;
+            }
+        }
+        return minItem;
+    }
+
+    // 返回具有最大整数键的元素；若序列为空则抛出 InvalidOperationException。
+    public static T MaxBy<T>(this List<T> src, KeySelector<T> keySelector) {
+        if (src == null || src.Count == 0 || keySelector == null) {
+            throw new InvalidOperationException("Sequence contains no elements");
+        }
+        int version = src.GetVersion();
+        T maxItem = src[0];
+        int maxKey = keySelector(maxItem);
+        Enumerable.CheckVersion<T>(src, version);
+        for (int i = 1; i < src.Count; i = i + 1) {
+            T item = src[i];
+            int k = keySelector(item);
+            Enumerable.CheckVersion<T>(src, version);
+            if (k > maxKey) {
+                maxKey = k;
+                maxItem = item;
+            }
+        }
+        return maxItem;
+    }
+
+    // 返回具有最大 double 键的元素（忽略 NaN，全 NaN 时退回首元素）；若序列为空则抛出。
+    public static T MaxByNum<T>(this List<T> src, NumKeySelector<T> keySelector) {
+        if (src == null || src.Count == 0 || keySelector == null) {
+            throw new InvalidOperationException("Sequence contains no elements");
+        }
+        int version = src.GetVersion();
+        T maxItem = src[0];
+        bool found = false;
+        double maxKey = 0.0;
+        for (int i = 0; i < src.Count; i = i + 1) {
+            T item = src[i];
+            double k = keySelector(item);
+            Enumerable.CheckVersion<T>(src, version);
+            if (k != k) { continue; }
+            if (!found || k > maxKey) {
+                maxKey = k;
+                maxItem = item;
+                found = true;
+            }
+        }
+        return maxItem;
+    }
+
+    // 返回具有最大 string 键的元素（null 排在非 null 之前）；若序列为空则抛出。
+    public static T MaxByStr<T>(this List<T> src, StrKeySelector<T> keySelector) {
+        if (src == null || src.Count == 0 || keySelector == null) {
+            throw new InvalidOperationException("Sequence contains no elements");
+        }
+        int version = src.GetVersion();
+        T maxItem = src[0];
+        string maxKey = keySelector(maxItem);
+        Enumerable.CheckVersion<T>(src, version);
+        for (int i = 1; i < src.Count; i = i + 1) {
+            T item = src[i];
+            string k = keySelector(item);
+            Enumerable.CheckVersion<T>(src, version);
+            bool greater = (k != null && maxKey == null)
+                || (k != null && maxKey != null && String.CompareOrdinal(k, maxKey) > 0);
+            if (greater) {
+                maxKey = k;
+                maxItem = item;
+            }
+        }
+        return maxItem;
+    }
+
+    // 将两个序列通过 selector 组合成单个新序列。结果序列长度为两个序列长度的较小值。
+    public static List<R> Zip<T1, T2, R>(this List<T1> first, List<T2> second, ZipSelector<T1, T2, R> selector) {
+        if (first == null || second == null || selector == null) { return new List<R>(); }
+        int count = first.Count < second.Count ? first.Count : second.Count;
+        int firstVersion = first.GetVersion();
+        int secondVersion = second.GetVersion();
+        List<R> result = new List<R>(count);
+        for (int i = 0; i < count; i = i + 1) {
+            R value = selector(first[i], second[i]);
+            Enumerable.CheckVersion<T1>(first, firstVersion);
+            Enumerable.CheckVersion<T2>(second, secondVersion);
+            result.Add(value);
+        }
+        return result;
+    }
+
+    private static List<T> ExtendedList<T>(List<T> src) {
+        int count = src == null ? 0 : src.Count;
+        if (count == 2147483647) { throw new OverflowException("List result exceeds Int32"); }
+        return new List<T>(count + 1);
+    }
+
+    public static List<T> Prepend<T>(this List<T> src, T element) {
+        List<T> result = Enumerable.ExtendedList<T>(src);
+        result.Add(element);
+        result.AddRange(src);
+        return result;
+    }
+
+    public static List<T> Append<T>(this List<T> src, T element) {
+        List<T> result = Enumerable.ExtendedList<T>(src);
+        result.AddRange(src);
+        result.Add(element);
+        return result;
+    }
+
+    // 判断两个序列是否元素一一对应且值相等（使用 == 比较）。
+    public static bool SequenceEqual<T>(this List<T> first, List<T> second) {
+        if (first == null && second == null) { return true; }
+        if (first == null || second == null) { return false; }
+        if (first.Count != second.Count) { return false; }
+        for (int i = 0; i < first.Count; i = i + 1) {
+            if (first[i] != second[i]) { return false; }
+        }
+        return true;
+    }
+
+    // 判断两个序列在给定相等比较器下是否元素一一对应且相等。
+    public static bool SequenceEqual<T>(this List<T> first, List<T> second, EqualityComparer<T> eq) {
+        if (first == null && second == null) { return true; }
+        if (first == null || second == null) { return false; }
+        if (first.Count != second.Count) { return false; }
+        if (eq == null) { return Enumerable.SequenceEqual<T>(first, second); }
+        int firstVersion = first.GetVersion();
+        int secondVersion = second.GetVersion();
+        for (int i = 0; i < first.Count; i = i + 1) {
+            bool equal = eq(first[i], second[i]);
+            Enumerable.CheckVersion<T>(first, firstVersion);
+            Enumerable.CheckVersion<T>(second, secondVersion);
+            if (!equal) { return false; }
+        }
+        return true;
+    }
+
+    // 序列为空时返回包含类型默认值的单元素列表；非空时返回原序列的浅拷贝。
+    public static List<T> DefaultIfEmpty<T>(this List<T> src) {
+        if (src != null && src.Count > 0) {
+            return Enumerable.ToList<T>(src);
+        }
+        List<T> outp = new List<T>();
+        T d = 0;
+        outp.Add(d);
+        return outp;
+    }
+
+    // 序列为空时返回包含指定保底值的单元素列表；非空时返回原序列的浅拷贝。
+    public static List<T> DefaultIfEmpty<T>(this List<T> src, T defaultValue) {
+        if (src != null && src.Count > 0) {
+            return Enumerable.ToList<T>(src);
+        }
+        List<T> outp = new List<T>();
+        outp.Add(defaultValue);
+        return outp;
+    }
+
+    private static List<T> CopySlice<T>(List<T> src, int start, int length) {
+        if (start == 0 && length == src.Count) { return new List<T>(src); }
+        List<T> result = new List<T>(length);
+        for (int i = 0; i < length; i = i + 1) { result.Add(src[start + i]); }
+        return result;
+    }
+
+    public static List<T> TakeLast<T>(this List<T> src, int count) {
+        if (src == null || count <= 0) { return new List<T>(); }
+        int length = count < src.Count ? count : src.Count;
+        return Enumerable.CopySlice<T>(src, src.Count - length, length);
+    }
+
+    public static List<T> SkipLast<T>(this List<T> src, int count) {
+        if (src == null || count >= src.Count) { return new List<T>(); }
+        int length = count <= 0 ? src.Count : src.Count - count;
+        return Enumerable.CopySlice<T>(src, 0, length);
+    }
+
+    public static List<T> Slice<T>(this List<T> src, int start, int count) {
+        if (src == null || count <= 0 || start >= src.Count) { return new List<T>(); }
+        if (start < 0) { start = 0; }
+        int remaining = src.Count - start;
+        return Enumerable.CopySlice<T>(src, start, count < remaining ? count : remaining);
+    }
+}

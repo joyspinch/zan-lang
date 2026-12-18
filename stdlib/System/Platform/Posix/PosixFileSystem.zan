@@ -1,0 +1,305 @@
+using System;
+
+namespace System.Platform;
+
+#if !WINDOWS
+// POSIX (Linux / macOS / WASI) 原生文件与路径系统实现。
+public class PosixFileSystem : IPlatformFileSystem {
+    private const int PATH_MAX_BUFFER_SIZE = 4096;
+
+    public bool IsCaseSensitive() {
+        return true;
+    }
+
+#if APPLE && X86_64
+    // x86_64 macOS: the bare symbol is the legacy 32-bit-inode ABI; the
+    // struct layout this code reads is the $INODE64 one (arm64 has only that).
+    [DllImport("crt", EntryPoint = "opendir$INODE64")]
+    private static extern nint opendir(string name);
+#else
+    [DllImport("crt", EntryPoint = "opendir")]
+    private static extern nint opendir(string name);
+#endif
+
+#if APPLE && X86_64
+    // x86_64 macOS: the bare symbol is the legacy 32-bit-inode ABI; the
+    // struct layout this code reads is the $INODE64 one (arm64 has only that).
+    [DllImport("crt", EntryPoint = "readdir$INODE64")]
+    private static extern nint readdir(nint dirp);
+#else
+    [DllImport("crt", EntryPoint = "readdir")]
+    private static extern nint readdir(nint dirp);
+#endif
+
+    [DllImport("crt", EntryPoint = "closedir")]
+    private static extern int closedir(nint dirp);
+
+    [DllImport("crt", EntryPoint = "readlink")]
+    private static extern long readlink(string path, byte[] buf, int size);
+
+    [DllImport("crt", EntryPoint = "mkdir")]
+    private static extern int posix_mkdir(string path, int mode);
+
+    [DllImport("crt", EntryPoint = "rmdir")]
+    private static extern int posix_rmdir(string path);
+
+    [DllImport("crt", EntryPoint = "chdir")]
+    private static extern int posix_chdir(string path);
+
+    [DllImport("crt", EntryPoint = "getcwd")]
+    private static extern string posix_getcwd(byte[] buf, int size);
+
+    [DllImport("crt", EntryPoint = "chmod")]
+    private static extern int posix_chmod(string path, int mode);
+
+    [DllImport("crt", EntryPoint = "access")]
+    private static extern int posix_access(string path, int mode);
+
+    [DllImport("crt", EntryPoint = "link")]
+    private static extern int posix_link(string existing, string newLink);
+
+    [DllImport("crt", EntryPoint = "zan_file_remove")]
+    static extern int zan_file_remove(string path);
+
+    [DllImport("crt", EntryPoint = "zan_file_rename")]
+    static extern int zan_file_rename(string oldname, string newname);
+
+    [DllImport("crt", EntryPoint = "zan_file_length")]
+    static extern long zan_file_length(string path);
+
+    [DllImport("crt", EntryPoint = "zan_file_attributes")]
+    static extern long zan_file_attributes(string path);
+
+    [DllImport("crt", EntryPoint = "zan_file_set_time")]
+    static extern long zan_file_set_time(string path, int which, long unixSec);
+
+    [DllImport("crt", EntryPoint = "zan_file_try_lock")]
+    static extern long zan_file_try_lock(string path);
+
+    [DllImport("crt", EntryPoint = "zan_file_unlock")]
+    static extern long zan_file_unlock(long handle);
+
+    [DllImport("crt", EntryPoint = "zan_file_flush_to_disk")]
+    static extern int zan_file_flush_to_disk(string path);
+
+    [DllImport("crt", EntryPoint = "zan_file_flush_directory_to_disk")]
+    static extern int zan_file_flush_directory_to_disk(string path);
+
+    #if WASI
+    static int direntTypeOffset() { return 8; }
+    static int direntNameOffset() { return 9; }
+    static int direntDirType() { return 3; }
+    #elif MACOS
+    static int direntTypeOffset() { return 20; }
+    static int direntNameOffset() { return 21; }
+    static int direntDirType() { return 4; }
+    #else
+    static int direntTypeOffset() { return 18; }
+    static int direntNameOffset() { return 19; }
+    static int direntDirType() { return 4; }
+    #endif
+
+    static string posixName(nint ent) {
+        if (ent == 0) { return ""; }
+        int nameOff = direntNameOffset();
+        Span<byte> sp = new Span<byte>(ent, nameOff + 256);
+        int n = 0;
+        while (n < 255 && (sp[nameOff + n] & 255) != 0) {
+            n = n + 1;
+        }
+        if (n == 0) { return ""; }
+        byte[] b = new byte[n];
+        for (int i = 0; i < n; i = i + 1) {
+            b[i] = sp[nameOff + i];
+        }
+        return b.ToStr(0, n);
+    }
+
+    public bool DirectoryExists(string path) {
+        if (path == null) { return false; }
+        nint d = opendir(path);
+        if (d == 0) { return false; }
+        closedir(d);
+        return true;
+    }
+
+    public void CreateDirectory(string path) {
+        if (path == null || path.Length == 0) { return; }
+        posix_mkdir(path, 511); // 0777 octal
+    }
+
+    public void DeleteDirectory(string path) {
+        if (path == null) { return; }
+        posix_rmdir(path);
+    }
+
+    public string GetCurrentDirectory() {
+        byte[] b = new byte[PATH_MAX_BUFFER_SIZE];
+        posix_getcwd(b, PATH_MAX_BUFFER_SIZE);
+        int n = 0;
+        for (; n < PATH_MAX_BUFFER_SIZE && (b[n] & 255) != 0; n = n + 1) { }
+        return b.ToStr(0, n);
+    }
+
+    public void SetCurrentDirectory(string path) {
+        if (path == null) { return; }
+        posix_chdir(path);
+    }
+
+    public List<string> GetLogicalDrives() {
+        List<string> roots = new List<string>();
+        roots.Add("/");
+        return roots;
+    }
+
+    public List<PlatformFileEntry> EnumerateEntries(string path, bool wantDirs, bool includeHidden) {
+        List<PlatformFileEntry> result = new List<PlatformFileEntry>();
+        EnumerateCore(path, wantDirs, includeHidden, result, null, null);
+        return result;
+    }
+
+    internal static void EnumerateCore(string path, bool wantDirs, bool includeHidden,
+        List<PlatformFileEntry> entries, List<string> files, List<string> dirs) {
+        if (path == null) { return; }
+        nint dirp = opendir(path);
+        if (dirp == 0) { return; }
+        try {
+            int typeOff = direntTypeOffset();
+            int dirType = direntDirType();
+            byte[] linkProbeBuf = new byte[256];
+
+            nint ent = readdir(dirp);
+            while (ent != 0) {
+                string name = posixName(ent);
+                Span<byte> sp = new Span<byte>(ent, typeOff + 1);
+                int dt = sp[typeOff] & 255;
+
+                // 符号链接（Linux DT_LNK=10，Darwin/WASI=7）降级按普通文件处理，防止误递归
+                bool isSymlink = dt == 10 || dt == 7;
+                bool isDir = !isSymlink && (dt == dirType);
+                if (dt == 0 && name != "." && name != "..") {
+                    string fullPath = path + "/" + name;
+                    long sz = readlink(fullPath, linkProbeBuf, 256);
+                    if (sz > 0) {
+                        isSymlink = true;
+                        isDir = false;
+                    } else {
+                        // XFS/NFS/FUSE 等文件系统返回 DT_UNKNOWN(0)：回退 stat 判断目录位。
+                        int attrs = (int)zan_file_attributes(fullPath);
+                        isDir = (attrs != -1) && ((attrs & 4) != 0);
+                    }
+                }
+
+                bool hidden = name.Length > 0 && name[0] == '.';
+
+                if (name != "." && name != ".." && (includeHidden || !hidden)) {
+                    if (entries == null) {
+                        List<string> names = isDir ? dirs : files;
+                        if (names != null) { names.Add(name); }
+                    } else if (isDir == wantDirs) {
+                        int normAttrs = (isDir ? 4 : 0) | (hidden ? 2 : 0);
+                        entries.Add(new PlatformFileEntry(name, normAttrs, 0, 0));
+                    }
+                }
+                ent = readdir(dirp);
+            }
+        } finally {
+            closedir(dirp);
+        }
+    }
+
+    public bool FileExists(string path) {
+        if (path == null) { return false; }
+        int attrs = (int)zan_file_attributes(path);
+        if (attrs == -1) { return false; }
+        return (attrs & 4) == 0;
+    }
+
+    public void DeleteFile(string path) {
+        if (path == null) { return; }
+        zan_file_remove(path);
+    }
+
+    public void Move(string src, string dst, bool overwrite) {
+        if (src == null || dst == null || src == "" || dst == "") {
+            throw new IOException("Invalid move path");
+        }
+        if (!this.FileExists(src) && !this.DirectoryExists(src)) {
+            throw new FileNotFoundException("Could not find file: " + src);
+        }
+        if (!overwrite && (this.FileExists(dst) || this.DirectoryExists(dst))) {
+            throw new IOException("Destination already exists: " + dst);
+        }
+        if (zan_file_rename(src, dst) != 0) {
+            throw new IOException("Could not move file: " + src + " -> " + dst);
+        }
+    }
+
+    public long GetLength(string path) {
+        return zan_file_length(path);
+    }
+
+    public int GetAttributes(string path) {
+        return (int)zan_file_attributes(path);
+    }
+
+    public bool SetAttributes(string path, int attrs) {
+        return false;
+    }
+
+    public long GetTime(string path, int which) {
+        return 0;
+    }
+
+    public bool SetTime(string path, int which, long unixSec) {
+        return zan_file_set_time(path, which, unixSec) == 1;
+    }
+
+    public bool CreateHardLink(string link, string target) {
+        if (link == null || target == null) { return false; }
+        return posix_link(target, link) == 0;
+    }
+
+    public bool IsSymlink(string path) {
+        if (path == null) { return false; }
+        byte[] buf = new byte[256];
+        return readlink(path, buf, 256) > 0;
+    }
+
+    public bool IsReparsePoint(string path) {
+        // Cross-platform path guards reject POSIX links, including dangling ones.
+        return this.IsSymlink(path);
+    }
+
+    public bool SetExecutable(string path, bool on) {
+        if (!this.FileExists(path)) { return false; }
+        int mode = on ? 493 : 420; // 0755 / 0644
+        return posix_chmod(path, mode) == 0;
+    }
+
+    public bool IsExecutable(string path) {
+        if (!this.FileExists(path)) { return false; }
+        return posix_access(path, 1 /* X_OK */) == 0;
+    }
+
+    public void FlushFileToDisk(string path) {
+        int result = zan_file_flush_to_disk(path);
+        if (result == -2) { throw new PlatformNotSupportedException("File durability barriers are unavailable"); }
+        if (result != 0) { throw new IOException("Could not flush file to disk: " + path); }
+    }
+
+    public void FlushDirectoryToDisk(string path) {
+        int result = zan_file_flush_directory_to_disk(path);
+        if (result == -2) { throw new PlatformNotSupportedException("Directory durability barriers are unavailable"); }
+        if (result != 0) { throw new IOException("Could not flush directory to disk: " + path); }
+    }
+
+    public long TryLock(string path) {
+        return zan_file_try_lock(path);
+    }
+
+    public bool Unlock(long lockHandle) {
+        return zan_file_unlock(lockHandle) == 1;
+    }
+}
+#endif

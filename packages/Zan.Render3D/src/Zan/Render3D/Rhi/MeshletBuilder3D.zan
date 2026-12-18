@@ -1,0 +1,320 @@
+// MeshletBuilder3D.zan: 跨平台 Meshlet 网格集群切分器（≤64 顶点 / ≤124 三角形）+ 包围球/背面法线锥生成 + Mesh Shader 契约。
+//
+// 面向现代 Meshlet 渲染管线（Direct3D 12 Amplification/Mesh Shader Tier 1.0 & Vulkan GL_EXT_mesh_shader & Compute 集群裁剪回退）：
+//   - 将任意索引三角网格贪心聚簇为缓存友好的 Meshlet（默认 64 顶点 / 124 三角形，每局部索引仅占 1 字节）；
+//   - 自动计算每个集群的紧密包围球 (Center, Radius) 与背面法线锥 (ConeApex, ConeAxis, ConeCutoff = -sin(halfAngle))；
+//   - 单次点积即可整簇剔除背对相机的 124 三角形集群，大幅降低顶点着色与光栅化开销。
+
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Render3D.Rhi;
+
+public sealed class MeshletDesc3D {
+    public const int GpuStrideBytes = 64;
+
+    public uint VertexOffset;
+    public uint TriangleOffset;
+    public uint VertexCount;
+    public uint TriangleCount;
+
+    public float BoundCenterX;
+    public float BoundCenterY;
+    public float BoundCenterZ;
+    public float BoundRadius;
+
+    public float ConeApexX;
+    public float ConeApexY;
+    public float ConeApexZ;
+    public float ConeCutoff; // 背面剔除阈值；>= 1.0 表示法线张角 >= 90°（退化锥，不可背面整簇剔除）
+
+    public float ConeAxisX;
+    public float ConeAxisY;
+    public float ConeAxisZ;
+    public uint Flags;
+}
+
+public sealed class MeshletData3D {
+    public List<MeshletDesc3D> Meshlets;
+    public uint[] UniqueVertexIndices;
+    public byte[] LocalPrimitiveIndices; // 每三角形 3 字节局部顶点索引（范围 0..63）
+    public int SourceVertexCount;
+    public int SourceTriangleCount;
+
+    public int MeshletCount { get { return this.Meshlets != null ? this.Meshlets.Count : 0; } }
+
+    // 按 GPU 64B 紧凑结构写入原生缓冲区（供 D3D12MeshletCuller3D / Mesh Shader StructuredBuffer 直读）
+    public void PackToNative(nint dstPtr) {
+        if (dstPtr == (nint)0 || this.Meshlets == null) { return; }
+        for (int i = 0; i < this.Meshlets.Count; i = i + 1) {
+            MeshletDesc3D m = this.Meshlets[i];
+            nint p = dstPtr + (nint)((long)i * (long)MeshletDesc3D.GpuStrideBytes);
+            NativeMemory.Write<uint>(p + (nint)0, m.VertexOffset);
+            NativeMemory.Write<uint>(p + (nint)4, m.TriangleOffset);
+            NativeMemory.Write<uint>(p + (nint)8, m.VertexCount);
+            NativeMemory.Write<uint>(p + (nint)12, m.TriangleCount);
+            NativeMemory.Write<float>(p + (nint)16, m.BoundCenterX);
+            NativeMemory.Write<float>(p + (nint)20, m.BoundCenterY);
+            NativeMemory.Write<float>(p + (nint)24, m.BoundCenterZ);
+            NativeMemory.Write<float>(p + (nint)28, m.BoundRadius);
+            NativeMemory.Write<float>(p + (nint)32, m.ConeApexX);
+            NativeMemory.Write<float>(p + (nint)36, m.ConeApexY);
+            NativeMemory.Write<float>(p + (nint)40, m.ConeApexZ);
+            NativeMemory.Write<float>(p + (nint)44, m.ConeCutoff);
+            NativeMemory.Write<float>(p + (nint)48, m.ConeAxisX);
+            NativeMemory.Write<float>(p + (nint)52, m.ConeAxisY);
+            NativeMemory.Write<float>(p + (nint)56, m.ConeAxisZ);
+            NativeMemory.Write<uint>(p + (nint)60, m.Flags);
+        }
+    }
+}
+
+public static class MeshletBuilder3D {
+    public const int DefaultMaxVertices = 64;
+    public const int DefaultMaxTriangles = 124;
+
+    public static MeshletData3D Build(float[] positionsXyz, uint[] indices, int maxVertices, int maxTriangles) {
+        MeshletData3D res = new MeshletData3D();
+        res.Meshlets = new List<MeshletDesc3D>();
+        if (positionsXyz == null || indices == null || positionsXyz.Length < 9 || indices.Length < 3) {
+            res.UniqueVertexIndices = new uint[0];
+            res.LocalPrimitiveIndices = new byte[0];
+            return res;
+        }
+        int vCount = positionsXyz.Length / 3;
+        int triCount = indices.Length / 3;
+        res.SourceVertexCount = vCount;
+        res.SourceTriangleCount = triCount;
+
+        int maxV = (maxVertices >= 3 && maxVertices <= 255) ? maxVertices : DefaultMaxVertices;
+        int maxT = (maxTriangles >= 1 && maxTriangles <= 256) ? maxTriangles : DefaultMaxTriangles;
+
+        List<uint> uniqueVerts = new List<uint>();
+        List<byte> localPrims = new List<byte>();
+
+        // 顶点局部重映射表（使用代次标记避免每次清零 O(V)）
+        int[] vToLocal = new int[vCount];
+        int[] vStamp = new int[vCount];
+        int curStamp = 1;
+
+        int mVertStart = 0;
+        int mTriStart = 0;
+        int mVertCnt = 0;
+        int mTriCnt = 0;
+
+        for (int t = 0; t < triCount; t = t + 1) {
+            uint i0 = indices[t * 3 + 0];
+            uint i1 = indices[t * 3 + 1];
+            uint i2 = indices[t * 3 + 2];
+            if (i0 >= (uint)vCount || i1 >= (uint)vCount || i2 >= (uint)vCount) { continue; }
+
+            int addV = 0;
+            if (vStamp[(int)i0] != curStamp) { addV = addV + 1; }
+            if (i1 != i0 && vStamp[(int)i1] != curStamp) { addV = addV + 1; }
+            if (i2 != i0 && i2 != i1 && vStamp[(int)i2] != curStamp) { addV = addV + 1; }
+
+            if (mTriCnt > 0 && (mVertCnt + addV > maxV || mTriCnt + 1 > maxT)) {
+                res.Meshlets.Add(FinalizeMeshlet(positionsXyz, uniqueVerts, localPrims, mVertStart, mVertCnt, mTriStart, mTriCnt));
+                curStamp = curStamp + 1;
+                mVertStart = uniqueVerts.Count;
+                mTriStart = localPrims.Count / 3;
+                mVertCnt = 0;
+                mTriCnt = 0;
+            }
+
+            byte l0 = MapVertex(i0, vToLocal, vStamp, curStamp, uniqueVerts, ref mVertCnt);
+            byte l1 = MapVertex(i1, vToLocal, vStamp, curStamp, uniqueVerts, ref mVertCnt);
+            byte l2 = MapVertex(i2, vToLocal, vStamp, curStamp, uniqueVerts, ref mVertCnt);
+            localPrims.Add(l0);
+            localPrims.Add(l1);
+            localPrims.Add(l2);
+            mTriCnt = mTriCnt + 1;
+        }
+
+        if (mTriCnt > 0) {
+            res.Meshlets.Add(FinalizeMeshlet(positionsXyz, uniqueVerts, localPrims, mVertStart, mVertCnt, mTriStart, mTriCnt));
+        }
+
+        res.UniqueVertexIndices = new uint[uniqueVerts.Count];
+        for (int i = 0; i < uniqueVerts.Count; i = i + 1) { res.UniqueVertexIndices[i] = uniqueVerts[i]; }
+        res.LocalPrimitiveIndices = new byte[localPrims.Count];
+        for (int i = 0; i < localPrims.Count; i = i + 1) { res.LocalPrimitiveIndices[i] = localPrims[i]; }
+        return res;
+    }
+
+    private static byte MapVertex(uint globalIdx, int[] vToLocal, int[] vStamp, int stamp,
+                                  List<uint> uniqueVerts, ref int mVertCnt) {
+        int gi = (int)globalIdx;
+        if (vStamp[gi] != stamp) {
+            vStamp[gi] = stamp;
+            vToLocal[gi] = mVertCnt;
+            uniqueVerts.Add(globalIdx);
+            mVertCnt = mVertCnt + 1;
+        }
+        return (byte)vToLocal[gi];
+    }
+
+    private static MeshletDesc3D FinalizeMeshlet(float[] pos, List<uint> uniqueVerts, List<byte> localPrims,
+                                                 int vStart, int vCnt, int tStart, int tCnt) {
+        MeshletDesc3D m = new MeshletDesc3D();
+        m.VertexOffset = (uint)vStart;
+        m.TriangleOffset = (uint)tStart;
+        m.VertexCount = (uint)vCnt;
+        m.TriangleCount = (uint)tCnt;
+
+        // 1) AABB 中心 + 紧密包围球半径
+        float minX = 1e30f; float minY = 1e30f; float minZ = 1e30f;
+        float maxX = -1e30f; float maxY = -1e30f; float maxZ = -1e30f;
+        for (int i = 0; i < vCnt; i = i + 1) {
+            int vi = (int)uniqueVerts[vStart + i] * 3;
+            float x = pos[vi + 0]; float y = pos[vi + 1]; float z = pos[vi + 2];
+            if (x < minX) { minX = x; } if (x > maxX) { maxX = x; }
+            if (y < minY) { minY = y; } if (y > maxY) { maxY = y; }
+            if (z < minZ) { minZ = z; } if (z > maxZ) { maxZ = z; }
+        }
+        float cx = 0.5f * (minX + maxX);
+        float cy = 0.5f * (minY + maxY);
+        float cz = 0.5f * (minZ + maxZ);
+        float maxR2 = 0.0f;
+        for (int i = 0; i < vCnt; i = i + 1) {
+            int vi = (int)uniqueVerts[vStart + i] * 3;
+            float dx = pos[vi + 0] - cx; float dy = pos[vi + 1] - cy; float dz = pos[vi + 2] - cz;
+            float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 > maxR2) { maxR2 = d2; }
+        }
+        m.BoundCenterX = cx; m.BoundCenterY = cy; m.BoundCenterZ = cz;
+        m.BoundRadius = (float)Math.Sqrt((double)maxR2);
+
+        // 2) 平均法线方向与背面法线锥（ConeApex = 包围球心，便于 GPU 零分支单点积背面剔除）
+        float ax = 0.0f; float ay = 0.0f; float az = 0.0f;
+        float[] triNx = new float[tCnt];
+        float[] triNy = new float[tCnt];
+        float[] triNz = new float[tCnt];
+        int validN = 0;
+        for (int t = 0; t < tCnt; t = t + 1) {
+            int baseP = (tStart + t) * 3;
+            int g0 = (int)uniqueVerts[vStart + (int)localPrims[baseP + 0]] * 3;
+            int g1 = (int)uniqueVerts[vStart + (int)localPrims[baseP + 1]] * 3;
+            int g2 = (int)uniqueVerts[vStart + (int)localPrims[baseP + 2]] * 3;
+            float e1x = pos[g1 + 0] - pos[g0 + 0]; float e1y = pos[g1 + 1] - pos[g0 + 1]; float e1z = pos[g1 + 2] - pos[g0 + 2];
+            float e2x = pos[g2 + 0] - pos[g0 + 0]; float e2y = pos[g2 + 1] - pos[g0 + 1]; float e2z = pos[g2 + 2] - pos[g0 + 2];
+            float nx = e1y * e2z - e1z * e2y;
+            float ny = e1z * e2x - e1x * e2z;
+            float nz = e1x * e2y - e1y * e2x;
+            float nl = (float)Math.Sqrt((double)(nx * nx + ny * ny + nz * nz));
+            if (nl > 1e-6f) {
+                nx = nx / nl; ny = ny / nl; nz = nz / nl;
+                triNx[validN] = nx; triNy[validN] = ny; triNz[validN] = nz;
+                ax = ax + nx; ay = ay + ny; az = az + nz;
+                validN = validN + 1;
+            }
+        }
+
+        m.ConeApexX = cx; m.ConeApexY = cy; m.ConeApexZ = cz;
+        float al = (float)Math.Sqrt((double)(ax * ax + ay * ay + az * az));
+        if (validN == 0 || al < 1e-5f) {
+            m.ConeAxisX = 0.0f; m.ConeAxisY = 1.0f; m.ConeAxisZ = 0.0f;
+            m.ConeCutoff = 1.0f; // 退化锥（不背面剔除）
+            return m;
+        }
+        ax = ax / al; ay = ay / al; az = az / al;
+        m.ConeAxisX = ax; m.ConeAxisY = ay; m.ConeAxisZ = az;
+
+        float minDot = 1.0f;
+        for (int i = 0; i < validN; i = i + 1) {
+            float d = triNx[i] * ax + triNy[i] * ay + triNz[i] * az;
+            if (d < minDot) { minDot = d; }
+        }
+        if (minDot <= 0.1f) {
+            m.ConeCutoff = 1.0f; // 半角接近或超过 90°，关闭背面锥剔除防止误裁
+            return m;
+        }
+        // 标准球心背面锥判定：dot(normalize(center - cam), axis) >= cutoff + radius / dist
+        // 这里 cutoff = sqrt(1 - minDot^2) 即 sin(halfAngle)
+        float sinHalf = (float)Math.Sqrt((double)(1.0f - minDot * minDot));
+        m.ConeCutoff = sinHalf;
+        return m;
+    }
+
+    // 便捷球体网格生成器（生成任意细分度 UV 球体，供 Meshlet 聚簇与 GPU 背面锥/视锥剔除实测）
+    public static void BuildUvSphereMesh(float radius, int rings, int sectors,
+                                         out float[] outPos, out uint[] outIndices) {
+        int rCnt = rings >= 4 ? rings : 16;
+        int sCnt = sectors >= 6 ? sectors : 32;
+        int vCnt = (rCnt + 1) * (sCnt + 1);
+        outPos = new float[vCnt * 3];
+        int vi = 0;
+        for (int r = 0; r <= rCnt; r = r + 1) {
+            float v = (float)r / (float)rCnt;
+            float phi = v * 3.14159265f;
+            float sp = (float)Math.Sin((double)phi);
+            float cp = (float)Math.Cos((double)phi);
+            for (int s = 0; s <= sCnt; s = s + 1) {
+                float u = (float)s / (float)sCnt;
+                float theta = u * 6.28318530f;
+                outPos[vi + 0] = radius * sp * (float)Math.Cos((double)theta);
+                outPos[vi + 1] = radius * cp;
+                outPos[vi + 2] = radius * sp * (float)Math.Sin((double)theta);
+                vi = vi + 3;
+            }
+        }
+        outIndices = new uint[rCnt * sCnt * 6];
+        int ii = 0;
+        int stride = sCnt + 1;
+        // 按 4×4 空间瓦片顺序生成索引，使每个 Meshlet 形成紧密局部面片（更小包围球 + 更窄背面法线锥）
+        int tile = 4;
+        for (int r0 = 0; r0 < rCnt; r0 = r0 + tile) {
+            int rEnd = r0 + tile < rCnt ? r0 + tile : rCnt;
+            for (int s0 = 0; s0 < sCnt; s0 = s0 + tile) {
+                int sEnd = s0 + tile < sCnt ? s0 + tile : sCnt;
+                for (int r = r0; r < rEnd; r = r + 1) {
+                    for (int s = s0; s < sEnd; s = s + 1) {
+                        uint a = (uint)(r * stride + s);
+                        uint b = (uint)((r + 1) * stride + s);
+                        uint c = (uint)((r + 1) * stride + s + 1);
+                        uint d = (uint)(r * stride + s + 1);
+                        // 外向法线绕序
+                        outIndices[ii + 0] = a; outIndices[ii + 1] = c; outIndices[ii + 2] = b;
+                        outIndices[ii + 3] = a; outIndices[ii + 4] = d; outIndices[ii + 5] = c;
+                        ii = ii + 6;
+                    }
+                }
+            }
+        }
+    }
+
+    // D3D12 HLSL SM 6.5 Amplification Shader + Mesh Shader 契约源码
+    public static string BuildHlslMeshShaderContract() {
+        return "struct MeshletDesc { uint vOff; uint tOff; uint vCnt; uint tCnt; float4 bound; float4 coneApexCut; float4 coneAxisF; };\n"
+            + "struct Payload { uint meshletIds[32]; };\n"
+            + "StructuredBuffer<MeshletDesc> gMeshlets : register(t0);\n"
+            + "groupshared Payload sPayload;\n"
+            + "[numthreads(32, 1, 1)]\n"
+            + "void ASMeshletCull(uint gtid : SV_GroupThreadID, uint dtid : SV_DispatchThreadID) {\n"
+            + "  bool vis = true;\n"
+            + "  uint lane = WavePrefixCountBits(vis);\n"
+            + "  if (vis) { sPayload.meshletIds[lane] = dtid; }\n"
+            + "  DispatchMesh(WaveActiveCountBits(vis), 1, 1, sPayload);\n"
+            + "}\n"
+            + "[outputtopology(\"triangle\")]\n"
+            + "[numthreads(64, 1, 1)]\n"
+            + "void MSMeshletEmit(uint gtid : SV_GroupThreadID, uint gid : SV_GroupID, in payload Payload pl) {\n"
+            + "  MeshletDesc m = gMeshlets[pl.meshletIds[gid]];\n"
+            + "  SetMeshOutputCounts(m.vCnt, m.tCnt);\n"
+            + "}\n";
+    }
+
+    // Vulkan GLSL 4.60 GL_EXT_mesh_shader Task + Mesh 着色器契约源码
+    public static string BuildVulkanMeshShaderGlsl() {
+        return "#version 460\n"
+            + "#extension GL_EXT_mesh_shader : require\n"
+            + "layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;\n"
+            + "layout(triangles, max_vertices = 64, max_primitives = 124) out;\n"
+            + "struct MeshletDesc { uint vOff; uint tOff; uint vCnt; uint tCnt; vec4 bound; vec4 coneApexCut; vec4 coneAxisF; };\n"
+            + "layout(std430, set = 0, binding = 0) readonly buffer MeshletBuf { MeshletDesc gMeshlets[]; };\n"
+            + "void main() {\n"
+            + "  MeshletDesc m = gMeshlets[gl_WorkGroupID.x];\n"
+            + "  SetMeshOutputsEXT(m.vCnt, m.tCnt);\n"
+            + "}\n";
+    }
+}

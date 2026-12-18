@@ -1,0 +1,335 @@
+using System;
+
+namespace System.IO;
+
+// 基于 Stream 的缓冲文本读取器：按块拉取并逐行解码（兼容 "\n" 与 "\r\n"，字节按 UTF-8 原样传递）。
+// 若由本 reader 打开底层流（如 Open/FromStr），Close 时一并关闭；Wrap 传入的外部流由调用方关闭。
+public class StreamReader : IDisposable {
+    static string[] asciiSingleChars = null;
+
+    Stream stream;
+    bool owns;
+    byte[] rawBuf; // 复用读缓冲（零每块 Alloc/GetString/Free）
+    int bufLen;    // rawBuf 当前有效字节数
+    int pos;       // rawBuf 的消费游标
+    bool eof;      // 流中已无更多字节
+    int chunk;
+
+    public StreamReader() {
+        this.stream = null;
+        this.owns = false;
+        this.rawBuf = null;
+        this.bufLen = 0;
+        this.pos = 0;
+        this.eof = false;
+        this.chunk = 8192;
+    }
+
+    private static string[] GetAsciiSingleChars() {
+        string[] t = StreamReader.asciiSingleChars;
+        if (t != null) { return t; }
+        string[] arr = new string[128];
+        byte[] one = new byte[1];
+        for (int i = 0; i < 128; i = i + 1) {
+            one[0] = (byte)i;
+            arr[i] = one.ToStr(0, 1);
+        }
+        StreamReader.asciiSingleChars = arr;
+        return arr;
+    }
+
+    // 打开文件用于读取。若文件不存在则抛出 FileNotFoundException。
+    public StreamReader(string path) : this() {
+        this.stream = FileStream.OpenRead(path);
+        this.owns = true;
+    }
+
+    // 从现有流读取文本（不由本 reader 关闭）。
+    public StreamReader(Stream s) : this() {
+        this.stream = s;
+        this.owns = false;
+    }
+
+    // 从现有流读取文本（不由本 reader 关闭）。
+    public static StreamReader Wrap(Stream s) {
+        return new StreamReader(s);
+    }
+
+    // 打开文件用于读取；文件不存在抛 FileNotFoundException。
+    public static StreamReader Open(string path) {
+        return new StreamReader(path);
+    }
+
+    // 从字符串读取文本，用于测试解析器。
+    public static StreamReader FromStr(string text) {
+        StreamReader r = new StreamReader();
+        r.stream = MemoryStream.FromStr(text);
+        r.owns = true;
+        return r;
+    }
+
+    // 正在读取的流。
+    public Stream BaseStream() { return this.stream; }
+
+    // 缓冲区为空且流已耗尽时为真。
+    public bool EndOfStream() {
+        if (this.pos < this.bufLen) {
+            return false;
+        }
+        this.Fill();
+        return this.pos >= this.bufLen;
+    }
+
+    // 缓冲区耗尽时直接填充复用字节缓冲（零托管 string 分配与多余拷贝）。
+    void Fill() {
+        if (this.pos < this.bufLen || this.eof) { return; }
+        if (this.stream == null) {
+            this.bufLen = 0;
+            this.pos = 0;
+            this.eof = true;
+            return;
+        }
+        if (this.rawBuf == null) { this.rawBuf = new byte[this.chunk]; }
+        int n = this.stream.ReadInto((nint)this.rawBuf, this.chunk);
+        if (n <= 0) {
+            this.bufLen = 0;
+            this.pos = 0;
+            this.eof = true;
+            return;
+        }
+        this.bufLen = n;
+        this.pos = 0;
+    }
+
+    // 异步拉取一块数据到复用字节缓冲。
+    async void FillAsync() {
+        if (this.pos < this.bufLen || this.eof) { return; }
+        if (this.stream == null) {
+            this.bufLen = 0;
+            this.pos = 0;
+            this.eof = true;
+            return;
+        }
+        if (this.rawBuf == null) { this.rawBuf = new byte[this.chunk]; }
+        int n = await this.stream.ReadBytesAsync(this.rawBuf, 0, this.chunk);
+        if (n <= 0) {
+            this.bufLen = 0;
+            this.pos = 0;
+            this.eof = true;
+            return;
+        }
+        this.bufLen = n;
+        this.pos = 0;
+    }
+
+    // 读取一个字节作为单字符字符串，结束时返回 ""（ASCII 单字节走静态池零分配）。
+    public string ReadChar() {
+        this.Fill();
+        if (this.pos >= this.bufLen) {
+            return "";
+        }
+        int p = this.pos;
+        this.pos = p + 1;
+        int b = this.rawBuf[p] & 255;
+        if (b < 128) {
+            return StreamReader.GetAsciiSingleChars()[b];
+        }
+        return this.rawBuf.ToStr(p, 1);
+    }
+
+    // 读取最多 `count` 字节；输入结束时返回 ""。
+    public string ReadBlock(int count) {
+        if (count <= 0) { return ""; }
+        this.Fill();
+        int firstAvail = this.bufLen - this.pos;
+        if (firstAvail <= 0) { return ""; }
+        if (firstAvail >= count) {
+            string fast = this.rawBuf.ToStr(this.pos, count);
+            this.pos = this.pos + count;
+            return fast;
+        }
+        int initCap = count > 65536 ? 65536 : count;
+        StringBuilder sb = new StringBuilder(initCap);
+        sb.Append(new StringView((nint)this.rawBuf + (nint)this.pos, firstAvail));
+        this.pos = this.bufLen;
+        int need = count - firstAvail;
+        while (need > 0) {
+            this.Fill();
+            int avail = this.bufLen - this.pos;
+            if (avail <= 0) {
+                break;
+            }
+            int take = need < avail ? need : avail;
+            sb.Append(new StringView((nint)this.rawBuf + (nint)this.pos, take));
+            this.pos = this.pos + take;
+            need = need - take;
+        }
+        return sb.ToString();
+    }
+
+    private static void AppendTrimmedRange(StringBuilder sb, byte[] buf, int start, int end) {
+        if (end > start && (buf[end - 1] & 255) == 13) {
+            end = end - 1;
+        }
+        if (end <= start) { return; }
+        nint basePtr = (nint)buf;
+        int cr = NativeMemory.Find(basePtr, start, 13, end - start);
+        if (cr < 0) {
+            sb.Append(new StringView(basePtr + (nint)start, end - start));
+            return;
+        }
+        int cur = start;
+        while (cur < end) {
+            int hit = NativeMemory.Find(basePtr, cur, 13, end - cur);
+            if (hit < 0) {
+                sb.Append(new StringView(basePtr + (nint)cur, end - cur));
+                break;
+            }
+            if (hit > cur) {
+                sb.Append(new StringView(basePtr + (nint)cur, hit - cur));
+            }
+            cur = hit + 1;
+        }
+    }
+
+    // 尝试从当前缓冲直接切出完整一行（memchr 扫 '\n' 与行内 '\r'，零 StringBuilder 分配）；未命中 '\n' 返回 null。
+    private string TryTakeBufferedLine() {
+        int start = this.pos;
+        nint basePtr = (nint)this.rawBuf;
+        int nl = NativeMemory.Find(basePtr, start, 10, this.bufLen - start);
+        if (nl < 0) { return null; }
+        int lineEnd = nl;
+        if (lineEnd > start && (this.rawBuf[lineEnd - 1] & 255) == 13) {
+            lineEnd = lineEnd - 1;
+        }
+        this.pos = nl + 1;
+        if (lineEnd <= start) { return ""; }
+        int cr = NativeMemory.Find(basePtr, start, 13, lineEnd - start);
+        if (cr < 0) {
+            return this.rawBuf.ToStr(start, lineEnd - start);
+        }
+        return this.rawBuf.ToStr(start, lineEnd - start).Replace("\r", "");
+    }
+
+    // 从当前 buf 消费至 '\n'；命中返回 true（pos 跳过换行），未命中消费到 buf 尾返回 false。
+    private bool ConsumeBufferedLine(StringBuilder sb) {
+        int start = this.pos;
+        int nl = NativeMemory.Find((nint)this.rawBuf, start, 10, this.bufLen - start);
+        if (nl >= 0) {
+            StreamReader.AppendTrimmedRange(sb, this.rawBuf, start, nl);
+            this.pos = nl + 1;
+            return true;
+        }
+        StreamReader.AppendTrimmedRange(sb, this.rawBuf, start, this.bufLen);
+        this.pos = this.bufLen;
+        return false;
+    }
+
+    // 读取下一行（不含终止符），输入结束返回 null。
+    public string ReadLine() {
+        this.Fill();
+        if (this.pos >= this.bufLen) {
+            return null;
+        }
+        string fast = this.TryTakeBufferedLine();
+        if (fast != null) { return fast; }
+        StringBuilder sb = new StringBuilder();
+        while (true) {
+            this.Fill();
+            if (this.pos >= this.bufLen || this.ConsumeBufferedLine(sb)) { break; }
+        }
+        return sb.ToString();
+    }
+
+    // 读取剩余的所有行。
+    public List<string> ReadAllLines() {
+        List<string> lines = new List<string>();
+        string line = this.ReadLine();
+        while (line != null) {
+            lines.Add(line);
+            line = this.ReadLine();
+        }
+        return lines;
+    }
+
+    // 异步读取下一行（不含终止符），输入结束返回 null。
+    public async string ReadLineAsync() {
+        await this.FillAsync();
+        if (this.pos >= this.bufLen) {
+            return null;
+        }
+        string fast = this.TryTakeBufferedLine();
+        if (fast != null) { return fast; }
+        StringBuilder sb = new StringBuilder();
+        while (true) {
+            await this.FillAsync();
+            if (this.pos >= this.bufLen || this.ConsumeBufferedLine(sb)) { break; }
+        }
+        return sb.ToString();
+    }
+
+    // 异步读取剩余的所有行。
+    public async List<string> ReadAllLinesAsync() {
+        List<string> lines = new List<string>();
+        string line = await this.ReadLineAsync();
+        while (line != null) {
+            lines.Add(line);
+            line = await this.ReadLineAsync();
+        }
+        return lines;
+    }
+
+    // 读取剩余全部内容（含缓冲区）。
+    public string ReadToEnd() {
+        StringBuilder sb = new StringBuilder();
+        if (this.pos < this.bufLen) {
+            sb.Append(new StringView((nint)this.rawBuf + (nint)this.pos, this.bufLen - this.pos));
+            this.pos = this.bufLen;
+        }
+        if (!this.eof) {
+            if (this.stream != null) {
+                sb.Append(this.stream.ReadToEnd());
+            }
+            this.eof = true;
+        }
+        return sb.ToString();
+    }
+
+    // 异步读取剩余全部内容（含缓冲区）。
+    public async string ReadToEndAsync() {
+        StringBuilder sb = new StringBuilder();
+        if (this.pos < this.bufLen) {
+            sb.Append(new StringView((nint)this.rawBuf + (nint)this.pos, this.bufLen - this.pos));
+            this.pos = this.bufLen;
+        }
+        if (!this.eof) {
+            if (this.stream != null) {
+                sb.Append(await this.stream.ReadToEndAsync());
+            }
+            this.eof = true;
+        }
+        return sb.ToString();
+    }
+
+    // 异步关闭 reader。
+    public async void CloseAsync() {
+        this.Close();
+    }
+
+    // 关闭 reader；若由本 reader 打开底层流则一并关闭。
+    public void Close() {
+        if (this.owns && this.stream != null) {
+            this.stream.Close();
+        }
+        this.stream = null;
+        this.rawBuf = null;
+        this.bufLen = 0;
+        this.pos = 0;
+        this.eof = true;
+    }
+
+    // 释放 reader 占用的资源（实现 IDisposable，等同于 Close）。
+    public void Dispose() {
+        this.Close();
+    }
+}

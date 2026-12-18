@@ -1,0 +1,2021 @@
+using System;
+using System.IO;
+using Zan.Json;
+using System.Text;
+using System.Diagnostics;
+using Zan.Diagnostics;
+using Zan.Net.Sockets;
+using Zan.Net.Http;
+using System.Threading;
+using Zan.Tools.Gallery;
+using Zan.Tools.SemanticIndex;
+using Zan.Modeling.Inspection;
+using Zan.Modeling.Preview;
+
+partial class McpServer {
+    // ---- configuration ------------------------------------------------------
+    static string root;          // workspace root, absolute, no trailing slash
+    static string host;
+    static int port;
+    static string token;
+    static string serverName;
+    static bool readOnly;
+    static bool allowExec;
+    static string sandboxMode;
+    static string sandboxCgroup;
+    static int maxRead;
+    static int workers;
+    static bool stdio;
+
+    static string knowledge;
+    static string indexPath;
+    static string refsPath;
+    static string callGraphPath;
+    static string galleryPath;
+    static string formSchemaPath;
+    static string entitiesIndexPath;
+    static string indexManifestPath;
+    static string knowledgeStatus;
+    static bool knowledgeFresh;
+    static string zancPath;
+    static string stdlibPath;
+    static string sdkRoot;
+    static string skillsDir;
+    static bool frozenTools;
+
+    static string Version() { return "2.0"; }
+
+    static string ProtocolVersion() { return "2025-06-18"; }
+
+    static bool SpeaksProtocol(string v) {
+        return v == "2024-11-05" || v == "2025-03-26" || v == "2025-06-18";
+    }
+
+    #if WINDOWS
+    [DllImport("crt", EntryPoint = "_read")]
+    static extern int PlatRead(int fd, nint buf, int count);
+
+    [DllImport("crt", EntryPoint = "_write")]
+    static extern int PlatWrite(int fd, nint buf, int count);
+
+    [DllImport("crt", EntryPoint = "_setmode")]
+    static extern int PlatSetMode(int fd, int mode);
+    #else
+    [DllImport("crt", EntryPoint = "read")]
+    static extern int PlatRead(int fd, nint buf, int count);
+
+    [DllImport("crt", EntryPoint = "write")]
+    static extern int PlatWrite(int fd, nint buf, int count);
+    #endif
+
+    static nint inBuf;      // stdin read buffer (raw, not ARC managed)
+    static int inCap;
+    static int inLen;       // bytes currently held in inBuf
+    static int inPos;       // next unconsumed byte
+
+    static string Env(string name, string dflt) {
+        string v = Environment.GetEnvironmentVariable(name);
+        return v == "" ? dflt : v;
+    }
+
+    static void Main() {
+        McpServer.root = McpServer.Env("MCP_ROOT", "");
+        McpServer.host = McpServer.Env("MCP_HOST", "127.0.0.1");
+        McpServer.port = McpServer.ParseInt(McpServer.Env("MCP_PORT", ""), 18848);
+        McpServer.token = McpServer.Env("MCP_TOKEN", "");
+        McpServer.serverName = "zan-mcp";
+        McpServer.readOnly = false;
+        McpServer.allowExec = true;
+        McpServer.sandboxMode = McpServer.Env("MCP_SANDBOX", "required");
+        McpServer.sandboxCgroup = McpServer.Env("MCP_SANDBOX_CGROUP", "");
+        McpServer.maxRead = 8388608;
+        McpServer.workers = 1;
+        McpServer.knowledge = "";
+        McpServer.zancPath = "";
+        McpServer.stdlibPath = "";
+        McpServer.stdio = false;
+        McpServer.sdkRoot = "";
+        McpServer.skillsDir = McpServer.Env("MCP_SKILLS", "");
+        McpServer.frozenTools = McpServer.Env("MCP_FROZEN_TOOLS", "") != "";
+        bool initAgent = false;
+        string initTarget = "";
+        bool force = false;
+        bool testSemantic = false;
+
+        int i = 0;
+        int argc = Environment.ArgCount();
+        while (i < argc) {
+            string a = Environment.ArgAt(i);
+            bool hasNext = i + 1 < argc;
+            if (a == "--host" && hasNext) {
+                McpServer.host = Environment.ArgAt(i + 1); i = i + 2; continue;
+            }
+            if (a == "--port" && hasNext) {
+                McpServer.port = McpServer.ParseInt(Environment.ArgAt(i + 1), 18848);
+                i = i + 2; continue;
+            }
+            if (a == "--token" && hasNext) {
+                McpServer.token = Environment.ArgAt(i + 1); i = i + 2; continue;
+            }
+            if (a == "--token-env" && hasNext) {
+                McpServer.token = McpServer.Env(Environment.ArgAt(i + 1), "");
+                i = i + 2; continue;
+            }
+            if (a == "--name" && hasNext) {
+                McpServer.serverName = Environment.ArgAt(i + 1); i = i + 2; continue;
+            }
+            if (a == "--max-read" && hasNext) {
+                McpServer.maxRead = McpServer.ParseInt(Environment.ArgAt(i + 1), 8388608);
+                i = i + 2; continue;
+            }
+            if (a == "--workers" && hasNext) {
+                McpServer.workers = McpServer.ParseInt(Environment.ArgAt(i + 1), 1);
+                i = i + 2; continue;
+            }
+            if (a == "--knowledge" && hasNext) {
+                McpServer.knowledge = Environment.ArgAt(i + 1); i = i + 2; continue;
+            }
+            if (a == "--zanc" && hasNext) {
+                McpServer.zancPath = Environment.ArgAt(i + 1); i = i + 2; continue;
+            }
+            if (a == "--stdlib" && hasNext) {
+                McpServer.stdlibPath = Environment.ArgAt(i + 1); i = i + 2; continue;
+            }
+            if (a == "--skills" && hasNext) {
+                McpServer.skillsDir = Environment.ArgAt(i + 1); i = i + 2; continue;
+            }
+            if (a == "--frozen-tools") {
+                McpServer.frozenTools = true; i = i + 1; continue;
+            }
+            if (a == "--sdk-root" && hasNext) {
+                McpServer.sdkRoot = Environment.ArgAt(i + 1); i = i + 2; continue;
+            }
+            if (a == "--init-agent") {
+                initAgent = true;
+                if (hasNext && !McpServer.IsOption(Environment.ArgAt(i + 1))) {
+                    initTarget = Environment.ArgAt(i + 1); i = i + 2; continue;
+                }
+                i = i + 1; continue;
+            }
+            if (a == "--force") {
+                force = true; i = i + 1; continue;
+            }
+            if (a == "--stdio") {
+                McpServer.stdio = true; i = i + 1; continue;
+            }
+            if (a == "--test-semantic") {
+                testSemantic = true; i = i + 1; continue;
+            }
+            if (a == "--read-only" || a == "--readonly") {
+                McpServer.readOnly = true; i = i + 1; continue;
+            }
+            if (a == "--no-exec") {
+                McpServer.allowExec = false; i = i + 1; continue;
+            }
+            if (a == "--sandbox") {
+                McpServer.sandboxMode = hasNext ? Environment.ArgAt(i + 1) : "invalid";
+                i = i + 2; continue;
+            }
+            if (a.Length >= 2 && a.Substring(0, 2) == "--") { i = i + 1; continue; }
+            McpServer.root = a;
+            i = i + 1;
+        }
+        if (ProcessHost.IsWorker() && !McpServer.LoadWorkerConfig()) {
+            Console.ErrorWriteLine("MCP worker configuration is missing or invalid");
+            McpServer.PlatExit(1);
+            return;
+        }
+        if (McpServer.root == "" || McpServer.root == "." || McpServer.root == "./") {
+            McpServer.root = Directory.GetCurrentDirectory();
+        }
+        McpServer.root = McpServer.TrimTrailingSep(McpServer.root);
+
+        string exeDir = McpServer.TrimTrailingSep(Environment.ExeDir());
+        if (McpServer.sdkRoot == "") {
+            McpServer.sdkRoot = McpServer.ResolveSdkDir(exeDir);
+        }
+        McpServer.sdkRoot = McpServer.TrimTrailingSep(McpServer.sdkRoot);
+        string sdk = McpServer.sdkRoot;
+
+        if (initAgent) {
+            int initRc = McpServer.InitAgent(initTarget, exeDir, force);
+            McpServer.PlatExit(initRc);
+            return;
+        }
+
+        if (McpServer.knowledge == "") {
+            McpServer.knowledge = sdk + "/knowledge";
+            if (!Directory.Exists(McpServer.knowledge)) {
+                McpServer.knowledge = exeDir + "/knowledge";
+            }
+            if (!Directory.Exists(McpServer.knowledge)) {
+                McpServer.knowledge = McpServer.root + "/.zanmap";
+            }
+        }
+        if (McpServer.zancPath == "") {
+            McpServer.zancPath = sdk + "/toolchain/zanc" + McpServer.ExeSuffix();
+            if (!File.Exists(McpServer.zancPath)) {
+                McpServer.zancPath = sdk + "/build/zanc" + McpServer.ExeSuffix();
+            }
+            if (!File.Exists(McpServer.zancPath)) {
+                McpServer.zancPath = exeDir + "/toolchain/zanc" + McpServer.ExeSuffix();
+            }
+            if (!File.Exists(McpServer.zancPath)) {
+                McpServer.zancPath = exeDir + "/zanc" + McpServer.ExeSuffix();
+            }
+            if (!File.Exists(McpServer.zancPath)) {
+                McpServer.zancPath = McpServer.root + "/build/zanc" + McpServer.ExeSuffix();
+            }
+        }
+        if (McpServer.stdlibPath == "") {
+            McpServer.stdlibPath = sdk + "/stdlib";
+            if (!Directory.Exists(McpServer.stdlibPath)) {
+                McpServer.stdlibPath = exeDir + "/stdlib";
+            }
+            if (!Directory.Exists(McpServer.stdlibPath)) {
+                McpServer.stdlibPath = McpServer.root + "/stdlib";
+            }
+        }
+        if (McpServer.skillsDir == "") {
+            McpServer.skillsDir = sdk + "/ai/skills";
+            if (!Directory.Exists(McpServer.skillsDir)) {
+                McpServer.skillsDir = sdk + "/tools/ai_pack/skills";
+            }
+            if (!Directory.Exists(McpServer.skillsDir)) {
+                McpServer.skillsDir = exeDir + "/ai/skills";
+            }
+        }
+        McpServer.skillsDir = McpServer.TrimTrailingSep(McpServer.skillsDir);
+        McpServer.indexPath = McpServer.knowledge + "/symbols.json";
+        McpServer.refsPath = McpServer.knowledge + "/refs.json";
+        if (!File.Exists(McpServer.refsPath)
+            && File.Exists(McpServer.root + "/.zanmap/refs.json")) {
+            McpServer.refsPath = McpServer.root + "/.zanmap/refs.json";
+        }
+        McpServer.callGraphPath = McpServer.knowledge + "/callgraph.jsonl";
+        if (!File.Exists(McpServer.callGraphPath)
+            && File.Exists(McpServer.root + "/.zanmap/callgraph.jsonl")) {
+            McpServer.callGraphPath = McpServer.root + "/.zanmap/callgraph.jsonl";
+        }
+        if (!File.Exists(McpServer.callGraphPath)
+            && File.Exists(McpServer.root + "/.zanmap/callgraph.json")) {
+            McpServer.callGraphPath = McpServer.root + "/.zanmap/callgraph.json";
+        }
+        McpServer.galleryPath = McpServer.knowledge + "/gallery.json";
+        McpServer.formSchemaPath = McpServer.knowledge + "/controls.json";
+        McpServer.entitiesIndexPath = McpServer.root + "/.zanmap/entities.json";
+        McpServer.indexManifestPath = McpServer.root + "/.zanmap/index.json";
+        McpServer.KnowledgeCheck(false);
+        McpServer.InitJobs();
+
+        if (testSemantic) {
+            Console.WriteLine("========================================");
+            Console.WriteLine("1. Testing CallChain('McpServer.CallTool', 'outgoing', 2):");
+            Console.WriteLine(McpServer.CallChain("McpServer.CallTool", "outgoing", 2));
+            Console.WriteLine("----------------------------------------");
+            Console.WriteLine("2. Testing TypeHierarchy('Control'):");
+            Console.WriteLine(McpServer.TypeHierarchy("Control"));
+            Console.WriteLine("----------------------------------------");
+            Console.WriteLine("3. Testing BlastRadius('CallNode.Create', 3):");
+            Console.WriteLine(McpServer.BlastRadius("CallNode.Create", 3));
+            Console.WriteLine("----------------------------------------");
+            Console.WriteLine("4. Testing ArchCheck():");
+            Console.WriteLine(McpServer.ArchCheck());
+            Console.WriteLine("========================================");
+            return;
+        }
+
+        if (McpServer.stdio) {
+            int stdioRc = await McpServer.RunStdio();
+            return;
+        }
+        if (!McpServer.knowledgeFresh) {
+            Console.WriteLine("WARNING: " + McpServer.knowledgeStatus
+                + "; call zan_refresh_knowledge when inputs are available.");
+        }
+
+        Console.WriteLine("MCP server " + McpServer.Version() + " (protocol "
+            + McpServer.ProtocolVersion() + ")");
+        Console.WriteLine("  workspace : " + McpServer.root);
+        Console.WriteLine("  endpoint  : http://" + McpServer.host + ":"
+            + Convert.ToString(McpServer.port) + "/");
+        string mode = "read-write";
+        if (McpServer.readOnly) { mode = "read-only"; }
+        string exec = "run_command enabled";
+        if (!McpServer.CanExec()) { exec = "run_command disabled"; }
+        Console.WriteLine("  mode      : " + mode + ", " + exec
+            + ", sandbox=" + McpServer.sandboxMode);
+        if (McpServer.token == "") {
+            Console.WriteLine("  auth      : none");
+            if (!McpServer.IsLoopback(McpServer.host)) {
+                Console.WriteLine("  WARNING: bound to a non-loopback address with no token;"
+                    + " anyone who can reach this port owns the workspace."
+                    + " Pass --token or --token-env.");
+            }
+        } else {
+            Console.WriteLine("  auth      : Bearer token required");
+        }
+        if (McpServer.ZanToolsAvailable()) {
+            Console.WriteLine("  zan tools : zanc=" + McpServer.zancPath
+                + " stdlib=" + McpServer.stdlibPath);
+        }
+        int rc = await McpServer.Run();
+        if (rc != 0) { McpServer.PlatExit(rc); }
+    }
+
+    const string WORKER_CONFIG = "ZAN_MCP_WORKER_CONFIG";
+
+    static bool PublishWorkerConfig() {
+        JsonValue config = JsonValue.NewObject();
+        config.PutStr("root", McpServer.root);
+        config.PutStr("host", McpServer.host);
+        config.PutInt("port", McpServer.port);
+        config.PutStr("token", McpServer.token);
+        config.PutStr("name", McpServer.serverName);
+        config.PutBool("readOnly", McpServer.readOnly);
+        config.PutBool("allowExec", McpServer.allowExec);
+        config.PutStr("sandbox", McpServer.sandboxMode);
+        config.PutStr("cgroup", McpServer.sandboxCgroup);
+        config.PutInt("maxRead", McpServer.maxRead);
+        config.PutInt("workers", McpServer.workers);
+        config.PutStr("knowledge", McpServer.knowledge);
+        config.PutStr("zanc", McpServer.zancPath);
+        config.PutStr("stdlib", McpServer.stdlibPath);
+        config.PutStr("sdk", McpServer.sdkRoot);
+        config.PutStr("skills", McpServer.skillsDir);
+        config.PutBool("frozenTools", McpServer.frozenTools);
+        string text = config.ToJson();
+        Environment.SetEnvironmentVariable(McpServer.WORKER_CONFIG, text);
+        return Environment.GetEnvironmentVariable(McpServer.WORKER_CONFIG) == text;
+    }
+
+    static bool LoadWorkerConfig() {
+        string text = Environment.GetEnvironmentVariable(McpServer.WORKER_CONFIG);
+        Environment.SetEnvironmentVariable(McpServer.WORKER_CONFIG, "");
+        JsonValue config = McpServer.ParseBody(text);
+        if (config == null || !config.IsObject()) { return false; }
+        McpServer.workers = config.Int("workers", 0);
+        if (McpServer.workers <= 1) { return false; }
+        McpServer.root = config.Str("root", "");
+        McpServer.host = config.Str("host", "");
+        McpServer.port = config.Int("port", 0);
+        McpServer.token = config.Str("token", "");
+        McpServer.serverName = config.Str("name", "");
+        McpServer.readOnly = config.Bool("readOnly", true);
+        McpServer.allowExec = config.Bool("allowExec", false);
+        McpServer.sandboxMode = config.Str("sandbox", "required");
+        McpServer.sandboxCgroup = config.Str("cgroup", "");
+        McpServer.maxRead = config.Int("maxRead", 8388608);
+        McpServer.knowledge = config.Str("knowledge", "");
+        McpServer.zancPath = config.Str("zanc", "");
+        McpServer.stdlibPath = config.Str("stdlib", "");
+        McpServer.sdkRoot = config.Str("sdk", "");
+        McpServer.skillsDir = config.Str("skills", "");
+        McpServer.frozenTools = config.Bool("frozenTools", false);
+        return McpServer.root != "" && McpServer.host != "" && McpServer.port > 0;
+    }
+
+    static string ExeSuffix() {
+        #if WINDOWS
+        return ".exe";
+        #else
+        return "";
+        #endif
+    }
+
+    static bool IsLoopback(string h) {
+        return h == "127.0.0.1" || h == "localhost" || h == "::1";
+    }
+
+    static bool SandboxRequired() {
+        return McpServer.sandboxMode == "required";
+    }
+
+    static bool SandboxAvailable() {
+        return ProcessSpawn.SandboxAvailable(McpServer.sandboxCgroup);
+    }
+
+    static bool CanExec() {
+        return McpServer.allowExec && !McpServer.readOnly && McpServer.SandboxError() == "";
+    }
+
+    static string SandboxError() {
+        if (McpServer.sandboxMode == "process") { return ""; }
+        if (!McpServer.SandboxRequired()) {
+            return "error: invalid sandbox mode; use required or process";
+        }
+        if (!McpServer.SandboxAvailable()) {
+            return "error: required execution sandbox is unavailable on this host";
+        }
+        return "";
+    }
+
+    static string SandboxReadRoots(string readFile) {
+        string[] candidates = new string[12] {
+            McpServer.root, McpServer.stdlibPath, McpServer.sdkRoot + "/packages",
+            McpServer.ParentOf(McpServer.zancPath), "/bin", "/usr/bin", "/lib",
+            "/lib64", "/usr/lib", "/usr/lib64", "/etc/ld.so.cache", readFile
+        };
+        StringBuilder roots = new StringBuilder();
+        for (int i = 0; i < candidates.Length; i = i + 1) {
+            string candidate = candidates[i];
+            if (candidate == "" || (!Directory.Exists(candidate) && !File.Exists(candidate))) {
+                continue;
+            }
+            string full = Path.GetFullPath(candidate);
+            if (full.IndexOf("\n") >= 0) { throw new IOException("invalid sandbox input path"); }
+            if (roots.Length > 0) { roots.Append("\n"); }
+            roots.Append(full);
+        }
+        return roots.ToString();
+    }
+
+    static bool ZanToolsAvailable() {
+        return File.Exists(McpServer.zancPath);
+    }
+
+
+    [DllImport("crt", EntryPoint = "exit")]
+    static extern void PlatExit(int code);
+
+    static bool IsOption(string a) {
+        return a.Length >= 2 && a.Substring(0, 2) == "--";
+    }
+
+    static bool LooksLikeSdk(string dir) {
+        if (Directory.Exists(dir + "/stdlib")) { return true; }
+        if (Directory.Exists(dir + "/toolchain")) { return true; }
+        return Directory.Exists(dir + "/ai");
+    }
+
+    static string ResolveSdkDir(string exeDir) {
+        if (McpServer.LooksLikeSdk(exeDir)) { return exeDir; }
+        string up = McpServer.ParentOf(exeDir);
+        if (up != "" && McpServer.LooksLikeSdk(up)) { return up; }
+        return exeDir;
+    }
+
+    // ---- --init-agent -------------------------------------------------------
+
+    static int InitAgent(string target, string exeDir, bool force) {
+        string project = target;
+        if (project == "" || project == "." || project == "./") {
+            project = Directory.GetCurrentDirectory();
+        }
+        project = McpServer.TrimTrailingSep(project);
+        if (!McpServer.IsAbsolute(project)) {
+            project = McpServer.TrimTrailingSep(Directory.GetCurrentDirectory())
+                + "/" + project;
+        }
+        if (!Directory.Exists(project)) {
+            Console.WriteLine("error: project directory not found: " + project);
+            return 2;
+        }
+
+        string pack = McpServer.sdkRoot + "/ai";
+        if (!Directory.Exists(pack)) {
+            pack = McpServer.sdkRoot + "/tools/ai_pack";
+        }
+        if (!Directory.Exists(pack)) {
+            Console.WriteLine("error: AI pack not found; looked for "
+                + McpServer.ToNative(McpServer.sdkRoot + "/ai") + " and "
+                + McpServer.ToNative(McpServer.sdkRoot + "/tools/ai_pack"));
+            Console.WriteLine("       pass --sdk-root <sdk install dir> if the"
+                + " server was moved out of the SDK.");
+            return 2;
+        }
+
+        string mcpExe = exeDir + "/zan-mcp" + McpServer.ExeSuffix();
+        if (!File.Exists(mcpExe)) {
+            mcpExe = exeDir + "/mcp_server" + McpServer.ExeSuffix();
+        }
+
+        Console.WriteLine("Installing the Zan AI pack");
+        Console.WriteLine("  sdk     : " + McpServer.ToNative(McpServer.sdkRoot));
+        Console.WriteLine("  pack    : " + McpServer.ToNative(pack));
+        Console.WriteLine("  project : " + McpServer.ToNative(project));
+
+        int written = 0;
+        try {
+        written = written + McpServer.InstallOne(pack + "/AGENTS.md",
+            project + "/AGENTS.md", project, mcpExe, false, force);
+        written = written + McpServer.InstallOne(pack + "/mcp.json",
+            project + "/.mcp.json", project, mcpExe, true, force);
+        written = written + McpServer.InstallOne(pack + "/cursor.mcp.json",
+            project + "/.cursor/mcp.json", project, mcpExe, true, force);
+        written = written + McpServer.InstallOne(pack + "/vscode.mcp.json",
+            project + "/.vscode/mcp.json", project, mcpExe, true, force);
+
+        string skills = pack + "/skills";
+        if (Directory.Exists(skills)) {
+            written = written + McpServer.InstallTree(skills,
+                project + "/.agents/skills", project, mcpExe, force);
+        }
+        } catch (Exception e) {
+            Console.WriteLine("error: failed to install AI pack into "
+                + McpServer.ToNative(project) + ": " + e.Message);
+            return 3;
+        }
+
+        Console.WriteLine("INIT_AGENT_OK " + Convert.ToString(written)
+            + " file(s) written into " + McpServer.ToNative(project));
+        if (!File.Exists(mcpExe)) {
+            Console.WriteLine("  note: could not locate the server executable in "
+                + McpServer.ToNative(exeDir) + "; the mcp configs point at "
+                + mcpExe + " -- edit them if that path is wrong.");
+        }
+        Console.WriteLine("  next : open the project in your AI client; it starts"
+            + " the server over stdio and should call zan_start_here first.");
+        Console.WriteLine("  files: AGENTS.md, .mcp.json, .cursor\\mcp.json,"
+            + " .vscode\\mcp.json, .agents\\skills\\");
+        if (!force) {
+            Console.WriteLine("  (files that already existed were left alone;"
+                + " pass --force to overwrite)");
+        }
+        return 0;
+    }
+
+    static int InstallOne(string src, string dest, string project,
+                          string mcpExe, bool json, bool force) {
+        if (!File.Exists(src)) { return 0; }
+        if (File.Exists(dest) && !force) {
+            Console.WriteLine("  keep  " + McpServer.RelOf(dest, project)
+                + " (exists)");
+            return 0;
+        }
+        string text = McpServer.Expand(File.ReadAllText(src), project, mcpExe, json);
+        McpServer.EnsureParent(dest);
+        File.WriteAllText(dest, text);
+        Console.WriteLine("  write " + McpServer.RelOf(dest, project));
+        return 1;
+    }
+
+    static int InstallTree(string srcDir, string destDir, string project,
+                           string mcpExe, bool force) {
+        int n = 0;
+        List<string> files = Directory.GetFileNames(srcDir);
+        for (int i = 0; i < files.Count; i = i + 1) {
+            n = n + McpServer.InstallOne(srcDir + "/" + files[i],
+                destDir + "/" + files[i], project, mcpExe, false, force);
+        }
+        List<string> dirs = Directory.GetDirectories(srcDir);
+        for (int i = 0; i < dirs.Count; i = i + 1) {
+            n = n + McpServer.InstallTree(srcDir + "/" + dirs[i],
+                destDir + "/" + dirs[i], project, mcpExe, force);
+        }
+        return n;
+    }
+
+    static string Expand(string text, string project, string mcpExe, bool json) {
+        string sdk = McpServer.sdkRoot;
+        string exe = mcpExe;
+        string proj = project;
+        if (json) {
+            sdk = McpServer.ToPosix(sdk);
+            exe = McpServer.ToPosix(exe);
+            proj = McpServer.ToPosix(proj);
+        } else {
+            sdk = McpServer.ToNative(sdk);
+            exe = McpServer.ToNative(exe);
+            proj = McpServer.ToNative(proj);
+        }
+        string s = McpServer.Substitute(text, "<ZAN_MCP>", exe);
+        s = McpServer.Substitute(s, "<ZAN_SDK>", sdk);
+        s = McpServer.Substitute(s, "<ZAN_PROJECT>", proj);
+        return s;
+    }
+
+    static string Substitute(string s, string pat, string rep) {
+        if (pat.Length == 0) { return s; }
+        int at = McpServer.Find(s, pat);
+        if (at < 0) { return s; }
+        StringBuilder sb = new StringBuilder();
+        string rest = s;
+        while (at >= 0) {
+            sb.Append(rest.Substring(0, at));
+            sb.Append(rep);
+            int cut = at + pat.Length;
+            rest = rest.Substring(cut, rest.Length - cut);
+            at = McpServer.Find(rest, pat);
+        }
+        sb.Append(rest);
+        return sb.ToString();
+    }
+
+    static bool IsAbsolute(string p) {
+        if (p.Length == 0) { return false; }
+        int c0 = p[0] & 255;
+        if (c0 == 47 || c0 == 92) { return true; }
+        return p.Length > 1 && (p[1] & 255) == 58;
+    }
+
+    static string ToPosix(string p) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < p.Length; i = i + 1) {
+            int c = p[i] & 255;
+            if (c == 92) { sb.Append("/"); } else { sb.Append(p.Substring(i, 1)); }
+        }
+        return sb.ToString();
+    }
+
+    static string ToNative(string p) {
+        #if WINDOWS
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < p.Length; i = i + 1) {
+            int c = p[i] & 255;
+            if (c == 47) { sb.Append("\\"); } else { sb.Append(p.Substring(i, 1)); }
+        }
+        return sb.ToString();
+        #else
+        return p;
+        #endif
+    }
+
+    static string RelOf(string full, string baseDir) {
+        int n = baseDir.Length;
+        if (full.Length > n + 1 && full.Substring(0, n) == baseDir) {
+            return McpServer.ToNative(full.Substring(n + 1, full.Length - n - 1));
+        }
+        return McpServer.ToNative(full);
+    }
+
+
+    static async int RunStdio() {
+        McpServer.inCap = 65536;
+        McpServer.inBuf = NativeMemory.Alloc(McpServer.inCap);
+        McpServer.inLen = 0;
+        McpServer.inPos = 0;
+        #if WINDOWS
+        McpServer.PlatSetMode(0, 32768);   // _O_BINARY
+        McpServer.PlatSetMode(1, 32768);
+        #endif
+
+        // Reading stdin must not wait for a tool call: cancellation is a separate
+        // notification and has to be dispatched while the original call is live.
+        BlockingQueue<string> input = new BlockingQueue<string>(null, 128);
+        bool readerStarted = Thread.Start(() => {
+            while (true) {
+                string line = McpServer.ReadStdioLine();
+                if (line == null) { break; }
+                if (!input.Enqueue(line)) { break; }
+            }
+            input.Complete();
+        });
+        if (!readerStarted) {
+            input.Dispose();
+            NativeMemory.Free(McpServer.inBuf);
+            McpServer.inBuf = 0;
+            return 1;
+        }
+
+        List<PendingRpc> queued = new List<PendingRpc>();
+        List<Task<JsonValue>> pending = new List<Task<JsonValue>>();
+        bool inputDone = false;
+        while (!inputDone || pending.Count > 0 || queued.Count > 0) {
+            bool worked = false;
+            for (int i = 0; i < 32; i = i + 1) {
+                string line = input.TryDequeue();
+                if (line == null) { break; }
+                worked = true;
+                string msg = McpServer.Trim(line);
+                if (msg != "") {
+                    string parseError = "";
+                    JsonValue v = McpServer.ParseRpcBody(msg, out parseError);
+                    if (v == null) {
+                        McpServer.WriteStdio(McpServer.RpcErrorDoc(JsonValue.NewNull(),
+                            0 - 32700, parseError).ToJson());
+                    } else {
+                        if (McpServer.IsCancellation(v)) {
+                            McpServer.CancelFromRpc(v);
+                            JsonValue response = await McpServer.RpcOne(v, true);
+                            if (response != null) { McpServer.WriteStdio(response.ToJson()); }
+                        } else if (queued.Count >= McpServer.MAX_PENDING_REQUESTS) {
+                            JsonValue response = McpServer.RejectStdioRpc(v);
+                            if (response != null) { McpServer.WriteStdio(response.ToJson()); }
+                        } else {
+                            queued.Add(McpServer.PrepareStdioRpc(v));
+                        }
+                    }
+                }
+            }
+            if (input.IsCompleted()) { inputDone = true; }
+            if (pending.Count > 0) {
+                Task<JsonValue> call = pending[0];
+                if (call.IsCompleted) {
+                    JsonValue res = call.Result;
+                    if (res != null) { McpServer.WriteStdio(res.ToJson()); }
+                    pending.RemoveAt(0);
+                    worked = true;
+                }
+            }
+            if (pending.Count == 0 && queued.Count > 0) {
+                PendingRpc request = queued[0];
+                queued.RemoveAt(0);
+                pending.Add(Task.Run(McpServer.DispatchStdioRpc(request)));
+                worked = true;
+            }
+            if (!worked) { await Task.Delay(2); }
+        }
+        input.Dispose();
+        NativeMemory.Free(McpServer.inBuf);
+        McpServer.inBuf = 0;
+        return 0;
+    }
+
+    const int MAX_PENDING_REQUESTS = 64;
+
+    static bool IsCancellation(JsonValue value) {
+        return value != null && value.IsObject()
+            && value.Str("method", "") == "notifications/cancelled";
+    }
+
+    static void CancelFromRpc(JsonValue value) {
+        JsonValue p = value.Get("params");
+        if (p != null) {
+            McpServer.CancelRequest(McpServer.RequestKey(p.Get("requestId")));
+        }
+    }
+
+    static bool RegisterStdioCall(JsonValue value) {
+        if (McpServer.IsCancellation(value)) { McpServer.CancelFromRpc(value); }
+        if (value == null || !value.IsObject() || value.Str("method", "") != "tools/call") {
+            return true;
+        }
+        return McpServer.BeginRequest(McpServer.RequestKey(value.Get("id")));
+    }
+
+    static PendingRpc PrepareStdioRpc(JsonValue value) {
+        PendingRpc request = new PendingRpc();
+        request.value = value;
+        request.accepted = new List<bool>();
+        if (!value.IsArray()) {
+            request.accepted.Add(McpServer.RegisterStdioCall(value));
+        } else {
+            for (int i = 0; i < value.Count(); i = i + 1) {
+                request.accepted.Add(McpServer.RegisterStdioCall(value.At(i)));
+            }
+        }
+        return request;
+    }
+
+    static JsonValue RejectStdioRpc(JsonValue value) {
+        if (value.IsArray()) {
+            JsonValue replies = JsonValue.NewArray();
+            for (int i = 0; i < value.Count(); i = i + 1) {
+                JsonValue entry = value.At(i);
+                if (entry == null || !entry.IsObject()) { continue; }
+                JsonValue reply = McpServer.RejectStdioRpc(entry);
+                if (reply != null) { replies.Append(reply); }
+            }
+            return replies.Count() == 0 ? null : replies;
+        }
+        if (!value.IsObject()) { return null; }
+        if (McpServer.IsCancellation(value)) { McpServer.CancelFromRpc(value); }
+        JsonValue id = value.Get("id");
+        if (id == null || id.IsNull()) { return null; }
+        return McpServer.RpcErrorDoc(id, 0 - 32000, "too many queued requests");
+    }
+
+    static async JsonValue DispatchStdioRpc(PendingRpc request) {
+        JsonValue value = request.value;
+        if (!value.IsArray()) { return await McpServer.RpcOne(value, request.accepted[0]); }
+        JsonValue replies = JsonValue.NewArray();
+        for (int i = 0; i < value.Count(); i = i + 1) {
+            JsonValue reply = await McpServer.RpcOne(value.At(i), request.accepted[i]);
+            if (reply != null) { replies.Append(reply); }
+        }
+        return replies.Count() == 0 ? null : replies;
+    }
+
+    // refills.
+    static string ReadStdioLine() {
+        StringBuilder sb = new StringBuilder();
+        bool any = false;
+        while (true) {
+            if (McpServer.inPos >= McpServer.inLen) {
+                int got = McpServer.PlatRead(0, McpServer.inBuf, McpServer.inCap);
+                if (got <= 0) {
+                    if (!any) { return null; }
+                    return McpServer.StripCr(sb.ToString());
+                }
+                McpServer.inLen = got;
+                McpServer.inPos = 0;
+            }
+            int start = McpServer.inPos;
+            int avail = McpServer.inLen - start;
+            int nl = NativeMemory.Find(McpServer.inBuf, start, 10, avail);
+            if (nl >= 0) {
+                if (nl > start) {
+                    sb.Append(NativeMemory.GetString(McpServer.inBuf, start, nl - start));
+                }
+                McpServer.inPos = nl + 1;
+                return McpServer.StripCr(sb.ToString());
+            }
+            sb.Append(NativeMemory.GetString(McpServer.inBuf, start, avail));
+            McpServer.inPos = McpServer.inLen;
+            any = true;
+        }
+    }
+
+    static string StripCr(string s) {
+        if (s.Length > 0 && (s[s.Length - 1] & 255) == 13) {
+            return s.Substring(0, s.Length - 1);
+        }
+        return s;
+    }
+
+    static void WriteStdio(string json) {
+        string s = json + "\n";
+        int n = s.Length;
+        nint p = NativeMemory.Alloc(n + 1);
+        NativeMemory.PutString(p, 0, s, n);
+        int off = 0;
+        while (off < n) {
+            int w = McpServer.PlatWrite(1, p + off, n - off);
+            if (w <= 0) { break; }
+            off = off + w;
+        }
+        NativeMemory.Free(p);
+    }
+
+    static McpHttpSessions httpSessions;
+
+    static async int Run() {
+        bool worker = ProcessHost.IsWorker();
+        bool share = McpServer.workers > 1;
+        McpServer.httpSessions = new McpHttpSessions();
+        if (!McpServer.httpSessions.Open(worker, share)
+            || (share && !worker && !McpServer.PublishWorkerConfig())) {
+            Console.ErrorWriteLine("MCP could not set up HTTP worker state");
+            McpServer.httpSessions.Dispose();
+            return 1;
+        }
+        Socket.Initialize();
+        HttpServer server = new HttpServer(McpServer.host, McpServer.port);
+        try {
+            int bodyCap = McpServer.maxRead + 1048576;
+            server.SetMaxRequestBytes(bodyCap);
+            server.SetMaxConnections(512);
+            server.SetTimeout(600000);
+            if (McpServer.workers > 1) { server.Workers(McpServer.workers); }
+            server.OnRequest(McpServer.Handle);
+            await server.Start();
+        } finally {
+            server.Dispose();
+            McpServer.httpSessions.Dispose();
+        }
+        return 0;
+    }
+
+
+    static async HttpResponse Handle(HttpRequest req) {
+        if (req.method == "OPTIONS") {
+            return McpServer.Cors(HttpResponse.WithStatus(204, "No Content", ""));
+        }
+        if (!McpServer.AuthOk(req)) {
+            return McpServer.Fail(401, "Unauthorized", "unauthorized",
+                "provide 'Authorization: Bearer <token>'");
+        }
+
+        string p = req.path;
+        if (req.method == "GET" && (p == "/health" || p == "/healthz")) {
+            return McpServer.Ok(McpServer.HealthDoc());
+        }
+        if (req.method == "GET" && p == "/api/files") {
+            return McpServer.RestList(McpServer.Query(req.queryString, "path"));
+        }
+        if (req.method == "GET" && p == "/api/file") {
+            return McpServer.RestRead(req);
+        }
+        if (req.method == "POST" && p == "/api/file") {
+            return McpServer.RestWrite(req);
+        }
+        if (req.method == "POST" && p == "/api/mkdir") {
+            return McpServer.RestSimple(req, "mkdir");
+        }
+        if (req.method == "POST" && p == "/api/delete") {
+            return McpServer.RestSimple(req, "delete");
+        }
+        if (req.method == "POST" && p == "/api/move") {
+            return McpServer.RestSimple(req, "move");
+        }
+        if (req.method == "POST" && p == "/api/copy") {
+            return McpServer.RestSimple(req, "copy");
+        }
+        if (p == "/mcp/" || p == "/rpc/") {
+            p = p.Substring(0, p.Length - 1);
+        }
+        if (req.method == "POST" && (p == "/" || p == "/mcp" || p == "/rpc")) {
+            return await McpServer.Rpc(req.body, req.GetHeader("Mcp-Session-Id"));
+        }
+        if (req.method == "DELETE" && (p == "/" || p == "/mcp" || p == "/rpc")) {
+            string session = req.GetHeader("Mcp-Session-Id");
+            if (session != "" && !McpServer.httpSessions.End(session)) {
+                return McpServer.UnknownHttpSession();
+            }
+            return McpServer.Cors(HttpResponse.WithStatus(204, "No Content", ""));
+        }
+        if (req.method == "GET" && (p == "/" || p == "/mcp" || p == "/rpc")) {
+            if (McpServer.WantsSse(req)) {
+                HttpResponse r = HttpResponse.WithStatus(405,
+                    "Method Not Allowed", "");
+                r = r.SetHeader("Allow", "POST, DELETE, OPTIONS");
+                return McpServer.Cors(r);
+            }
+            return McpServer.Ok(McpServer.HealthDoc());
+        }
+        return McpServer.Fail(404, "Not Found", "no such endpoint",
+            "POST / for JSON-RPC, GET /health, GET|POST /api/file,"
+            + " GET /api/files, POST /api/mkdir|delete|move|copy");
+    }
+
+    static bool WantsSse(HttpRequest req) {
+        string a = req.GetHeader("Accept");
+        if (a == "") { a = req.GetHeader("accept"); }
+        return McpServer.Find(a.ToLower(), "text/event-stream") >= 0;
+    }
+
+    static bool AuthOk(HttpRequest req) {
+        if (McpServer.token == "") { return true; }
+        string h = req.GetHeader("Authorization");
+        if (h == "") { h = req.GetHeader("X-Api-Key"); }
+        else {
+            if (h.Length > 7 && h.Substring(0, 7) == "Bearer ") {
+                h = h.Substring(7, h.Length - 7);
+            }
+        }
+        h = McpServer.Trim(h);
+        if (h.Length != McpServer.token.Length) { return false; }
+        int diff = 0;
+        for (int i = 0; i < h.Length; i = i + 1) {
+            diff = diff | ((h[i] & 255) ^ (McpServer.token[i] & 255));
+        }
+        return diff == 0;
+    }
+
+    static HttpResponse Cors(HttpResponse r) {
+        r = r.SetHeader("Access-Control-Allow-Origin", "*");
+        r = r.SetHeader("Access-Control-Allow-Headers",
+            "Authorization, Content-Type, Mcp-Session-Id, Mcp-Protocol-Version");
+        r = r.SetHeader("Access-Control-Allow-Methods",
+            "GET, POST, DELETE, OPTIONS");
+        r = r.SetHeader("Access-Control-Expose-Headers", "Mcp-Session-Id");
+        return r;
+    }
+
+    static HttpResponse Ok(JsonValue doc) {
+        return McpServer.Cors(HttpResponse.Json(doc.ToJson()));
+    }
+
+    static HttpResponse Fail(int code, string statusText, string message,
+                             string hint) {
+        JsonValue o = JsonValue.NewObject();
+        o.Put("ok", JsonValue.NewBool(false));
+        o.Put("error", JsonValue.NewStr(message));
+        if (hint != "") { o.Put("hint", JsonValue.NewStr(hint)); }
+        HttpResponse r = HttpResponse.WithStatus(code, statusText, o.ToJson());
+        r = r.SetContentType("application/json");
+        return McpServer.Cors(r);
+    }
+
+    static JsonValue HealthDoc() {
+        JsonValue o = JsonValue.NewObject();
+        o.Put("ok", JsonValue.NewBool(true));
+        o.Put("status", JsonValue.NewStr("ok"));
+        o.Put("server", JsonValue.NewStr(McpServer.serverName));
+        o.Put("version", JsonValue.NewStr(McpServer.Version()));
+        o.Put("protocolVersion", JsonValue.NewStr(McpServer.ProtocolVersion()));
+        o.Put("workspace", JsonValue.NewStr(McpServer.root));
+        o.Put("readOnly", JsonValue.NewBool(McpServer.readOnly));
+        o.Put("exec", JsonValue.NewBool(McpServer.CanExec()));
+        o.Put("sandbox", JsonValue.NewStr(McpServer.sandboxMode));
+        o.Put("sandboxAvailable", JsonValue.NewBool(McpServer.SandboxAvailable()));
+        o.PutInt("worker", ProcessHost.WorkerId());
+        o.Put("maxReadBytes", JsonValue.NewNum(Convert.ToString(McpServer.maxRead)));
+        o.Put("zanTools", JsonValue.NewBool(McpServer.ZanToolsAvailable()));
+        o.Put("frozenTools", JsonValue.NewBool(McpServer.frozenTools));
+        o.Put("skillRoots", JsonValue.NewNum(
+            Convert.ToString(McpServer.SkillRoots().Count)));
+        o.Put("platform", JsonValue.NewStr(McpServer.Platform()));
+        return o;
+    }
+
+    static string Platform() {
+        #if WINDOWS
+        return "windows";
+        #elif MACOS
+        return "macos";
+        #else
+        return "linux";
+        #endif
+    }
+
+
+    static HttpResponse RestRead(HttpRequest req) {
+        string rel = McpServer.Query(req.queryString, "path");
+        string full = McpServer.Resolve(rel);
+        if (full == "") { return McpServer.Outside(rel); }
+        if (Directory.Exists(full) && !File.Exists(full)) {
+            return McpServer.RestList(rel);
+        }
+        if (!File.Exists(full)) {
+            return McpServer.Fail(404, "Not Found", "file not found: " + rel, "");
+        }
+        int offset = McpServer.ParseInt(McpServer.Query(req.queryString, "offset"), 0);
+        int limit = McpServer.ParseInt(McpServer.Query(req.queryString, "limit"), 0);
+        byte[] data = McpServer.ReadSlice(full, offset, limit);
+        int n = data.Length;
+        if (McpServer.Query(req.queryString, "base64") == "1") {
+            JsonValue o = JsonValue.NewObject();
+            o.Put("path", JsonValue.NewStr(rel));
+            o.Put("encoding", JsonValue.NewStr("base64"));
+            o.Put("bytes", JsonValue.NewNum(Convert.ToString(n)));
+            o.Put("content_base64",
+                JsonValue.NewStr(Encoding.Base64EncodeBytes(data, n)));
+            return McpServer.Ok(o);
+        }
+        string ct = "application/octet-stream";
+        if (McpServer.Utf8Valid(data, n)) { ct = "text/plain; charset=utf-8"; }
+        HttpResponse r = HttpResponse.Bytes(data, n, ct);
+        r = r.SetHeader("X-Content-Bytes", Convert.ToString(n));
+        return McpServer.Cors(r);
+    }
+
+    static HttpResponse RestList(string rel) {
+        string full = McpServer.Resolve(rel);
+        if (full == "") { return McpServer.Outside(rel); }
+        if (!Directory.Exists(full)) {
+            return McpServer.Fail(404, "Not Found", "directory not found: " + rel, "");
+        }
+        return McpServer.Ok(McpServer.ListDoc(rel, full));
+    }
+
+    static HttpResponse RestWrite(HttpRequest req) {
+        if (McpServer.readOnly) { return McpServer.ReadOnlyFail(); }
+        JsonValue body = McpServer.ParseBody(req.body);
+        if (body == null) {
+            return McpServer.Fail(400, "Bad Request", "request body is not valid JSON",
+                "send {\"path\":\"...\",\"content\":\"...\"}");
+        }
+        string rel = body.Str("path", "");
+        string full = McpServer.Resolve(rel);
+        if (full == "") { return McpServer.Outside(rel); }
+        byte[] data = null;
+        if (body.Has("content_base64")) {
+            try {
+                data = Encoding.Base64Decode(body.Str("content_base64", ""));
+            } catch (ArgumentException e) {
+                return McpServer.Fail(400, "Bad Request",
+                    "content_base64 is not valid base64: " + e.Message, "");
+            }
+        } else {
+            data = body.Str("content", "").ToBytes();
+        }
+        string why = McpServer.WriteFile(full, data, body.Bool("append", false));
+        if (why != "") {
+            return McpServer.Fail(500, "Internal Server Error", why, "");
+        }
+        JsonValue o = JsonValue.NewObject();
+        o.Put("ok", JsonValue.NewBool(true));
+        o.Put("path", JsonValue.NewStr(rel));
+        o.Put("size", JsonValue.NewNum(Convert.ToString(data.Length)));
+        return McpServer.Ok(o);
+    }
+
+    static HttpResponse RestSimple(HttpRequest req, string verb) {
+        if (McpServer.readOnly) { return McpServer.ReadOnlyFail(); }
+        JsonValue body = McpServer.ParseBody(req.body);
+        if (body == null) {
+            return McpServer.Fail(400, "Bad Request", "request body is not valid JSON", "");
+        }
+        JsonValue args = body;
+        string text = McpServer.FileTool(verb, args);
+        if (text.Length >= 6 && text.Substring(0, 6) == "error:") {
+            return McpServer.Fail(400, "Bad Request",
+                text.Substring(7, text.Length - 7), "");
+        }
+        JsonValue o = JsonValue.NewObject();
+        o.Put("ok", JsonValue.NewBool(true));
+        o.Put("result", JsonValue.NewStr(text));
+        return McpServer.Ok(o);
+    }
+
+    static HttpResponse Outside(string rel) {
+        return McpServer.Fail(403, "Forbidden",
+            "path escapes the workspace root: " + rel,
+            "use workspace-relative paths without '..' or a drive letter");
+    }
+
+    static HttpResponse ReadOnlyFail() {
+        return McpServer.Fail(403, "Forbidden", "server is running --read-only", "");
+    }
+
+    // ---- JSON-RPC -----------------------------------------------------------
+
+    static async HttpResponse Rpc(string body, string session) {
+        if (session != "" && !McpServer.httpSessions.Touch(session)) {
+            return McpServer.UnknownHttpSession();
+        }
+        string parseError = "";
+        JsonValue v = McpServer.ParseRpcBody(body, out parseError);
+        if (v == null) {
+            return McpServer.RpcFail(JsonValue.NewNull(), 0 - 32700, parseError);
+        }
+        if (v.IsArray()) {
+            JsonValue outArr = JsonValue.NewArray();
+            for (int i = 0; i < v.Count(); i = i + 1) {
+                JsonValue one = await McpServer.RpcOne(v.At(i), true, session);
+                if (one != null) { outArr.Append(one); }
+            }
+            if (outArr.Count() == 0) { return McpServer.Accepted(); }
+            return McpServer.Cors(HttpResponse.Json(outArr.ToJson()));
+        }
+        JsonValue res = await McpServer.RpcOne(v, true, session);
+        if (res == null) { return McpServer.Accepted(); }
+        HttpResponse reply = HttpResponse.Json(res.ToJson());
+        if (session == "" && v.IsObject()
+            && v.Str("method", "") == "initialize") {
+            JsonValue id = v.Get("id");
+            if (id != null && (id.IsNumber() || id.IsString())) {
+                string issued = McpServer.httpSessions.Create();
+                if (issued == "") {
+                    return McpServer.Fail(503, "Service Unavailable", "could not allocate MCP session", "");
+                }
+                reply = reply.SetHeader("Mcp-Session-Id", issued);
+            }
+        }
+        return McpServer.Cors(reply);
+    }
+
+    static HttpResponse Accepted() {
+        return McpServer.Cors(HttpResponse.WithStatus(202, "Accepted", ""));
+    }
+
+    static HttpResponse UnknownHttpSession() {
+        return McpServer.Fail(404, "Not Found", "MCP session is unknown or expired", "initialize a new session");
+    }
+
+    static async JsonValue RpcOne(JsonValue v, bool accepted) {
+        return await McpServer.RpcOne(v, accepted, "");
+    }
+
+    static async JsonValue RpcOne(JsonValue v, bool accepted, string session) {
+        if (v == null || !v.IsObject()) {
+            return McpServer.RpcErrorDoc(JsonValue.NewNull(), 0 - 32600,
+                "invalid request: expected a JSON-RPC object");
+        }
+        JsonValue id = v.Get("id");
+        bool isNotification = id == null || id.IsNull();
+        string rpc = v.Str("method", "");
+        JsonValue p = v.Get("params");
+
+        if (rpc == "") {
+            if (isNotification) { return null; }
+            return McpServer.RpcErrorDoc(id, 0 - 32600, "invalid request: no method");
+        }
+        if (rpc == "notifications/cancelled") {
+            if (session != "" && isNotification && p != null) {
+                string key = McpServer.RequestKey(p.Get("requestId"), session);
+                if (key != "") { McpServer.httpSessions.Cancel(key); }
+            }
+            if (isNotification) { return null; }
+            return McpServer.RpcResultDoc(id, JsonValue.NewObject());
+        }
+        if (rpc == "notifications/initialized" || rpc == "initialized") {
+            if (isNotification) { return null; }
+            return McpServer.RpcResultDoc(id, JsonValue.NewObject());
+        }
+        if (rpc == "ping") {
+            return McpServer.RpcResultDoc(id, JsonValue.NewObject());
+        }
+        if (rpc == "initialize") {
+            string want = "";
+            if (p != null) { want = p.Str("protocolVersion", ""); }
+            string speak = McpServer.ProtocolVersion();
+            if (McpServer.SpeaksProtocol(want)) { speak = want; }
+            JsonValue caps = JsonValue.NewObject();
+            caps.Put("tools", JsonValue.NewObject());
+            JsonValue resCap = JsonValue.NewObject();
+            resCap.Put("listChanged", JsonValue.NewBool(false));
+            caps.Put("resources", resCap);
+            JsonValue info = JsonValue.NewObject();
+            info.Put("name", JsonValue.NewStr(McpServer.serverName));
+            info.Put("version", JsonValue.NewStr(McpServer.Version()));
+            JsonValue r = JsonValue.NewObject();
+            r.Put("protocolVersion", JsonValue.NewStr(speak));
+            r.Put("capabilities", caps);
+            r.Put("serverInfo", info);
+            r.Put("instructions", JsonValue.NewStr(
+                "Call zan_start_here FIRST: one call returns the project"
+                + " layout, the build and test commands, the Zan coding rules"
+                + " and what every other tool is for, so you never have to"
+                + " crawl the tree to get oriented. Before writing Zan code,"
+                + " look the API up with zan_lookup_symbol /"
+                + " zan_list_members (zan_api_search for fuzzy fragments),"
+                + " check the blast radius of an edit with zan_find_refs, and"
+                + " copy a shipped pattern from zan_example instead of"
+                + " reading whole files or guessing signatures;"
+                + " check your edit with zan_compile / zan_build_project and"
+                + " read the structured diagnostics."
+                + " Workspace-scoped file and shell access: paths are relative"
+                + " to the workspace root; '..' and absolute paths are"
+                + " rejected. Use read_file with encoding=base64 for binary"
+                + " files."));
+            return McpServer.RpcResultDoc(id, r);
+        }
+        if (rpc == "tools/list") {
+            JsonValue r = JsonValue.NewObject();
+            r.Put("tools", McpServer.ToolsDoc());
+            return McpServer.RpcResultDoc(id, r);
+        }
+        if (rpc == "resources/list") {
+            JsonValue r = JsonValue.NewObject();
+            r.Put("resources", McpServer.ResourcesDoc());
+            return McpServer.RpcResultDoc(id, r);
+        }
+        if (rpc == "resources/read") {
+            string uri = "";
+            if (p != null) { uri = p.Str("uri", ""); }
+            return McpServer.ReadResource(id, uri);
+        }
+        if (rpc == "prompts/list") {
+            JsonValue r = JsonValue.NewObject();
+            r.Put("prompts", JsonValue.NewArray());
+            return McpServer.RpcResultDoc(id, r);
+        }
+        if (rpc == "tools/call") {
+            string name = "";
+            JsonValue targs = null;
+            if (p != null) {
+                name = p.Str("name", "");
+                targs = p.Get("arguments");
+            }
+            if (targs == null) { targs = JsonValue.NewObject(); }
+            string requestKey = McpServer.RequestKey(id, session);
+            if (session != "" && !McpServer.httpSessions.BeginRequest(session, requestKey)) {
+                return McpServer.RpcErrorDoc(id, 0 - 32600,
+                    "session closed, invalid request id, or duplicate active request id");
+            }
+            if (!accepted) {
+                return McpServer.RpcErrorDoc(id, 0 - 32600,
+                    "duplicate request id while the original call is still active");
+            }
+            string text = "";
+            JsonValue image = null;
+            try {
+                if (name == "zan_model_snapshot" || name == "zan_model_validate") {
+                    if (name == "zan_model_snapshot") { image = JsonValue.NewObject(); }
+                    text = McpServer.ModelTool(targs, image);
+                } else {
+                    text = await McpServer.CallTool(name, targs, requestKey);
+                }
+            } catch (IOException ex) {
+                text = "error: " + ex.Message;
+            } finally {
+                if (session != "") { McpServer.httpSessions.EndRequest(requestKey); }
+                else { McpServer.EndRequest(requestKey); }
+            }
+            bool bad = text.Length >= 6 && text.Substring(0, 6) == "error:";
+            JsonValue r = JsonValue.NewObject();
+            JsonValue content = JsonValue.NewArray();
+            JsonValue item = JsonValue.NewObject();
+            item.Put("type", JsonValue.NewStr("text"));
+            item.Put("text", JsonValue.NewStr(text));
+            content.Append(item);
+            if (!bad && image != null) { content.Append(image); }
+            r.Put("content", content);
+            r.Put("isError", JsonValue.NewBool(bad));
+            return McpServer.RpcResultDoc(id, r);
+        }
+        if (isNotification) { return null; }
+        return McpServer.RpcErrorDoc(id, 0 - 32601, "method not found: " + rpc);
+    }
+
+    static JsonValue RpcResultDoc(JsonValue id, JsonValue result) {
+        JsonValue o = JsonValue.NewObject();
+        o.Put("jsonrpc", JsonValue.NewStr("2.0"));
+        o.Put("id", McpServer.IdOf(id));
+        o.Put("result", result);
+        return o;
+    }
+
+    static JsonValue RpcErrorDoc(JsonValue id, int code, string msg) {
+        JsonValue o = JsonValue.NewObject();
+        o.Put("jsonrpc", JsonValue.NewStr("2.0"));
+        o.Put("id", McpServer.IdOf(id));
+        JsonValue e = JsonValue.NewObject();
+        e.Put("code", JsonValue.NewNum(Convert.ToString(code)));
+        e.Put("message", JsonValue.NewStr(msg));
+        o.Put("error", e);
+        return o;
+    }
+
+    static JsonValue IdOf(JsonValue id) {
+        if (id == null) { return JsonValue.NewNull(); }
+        return id;
+    }
+
+    static HttpResponse RpcFail(JsonValue id, int code, string msg) {
+        JsonValue doc = McpServer.RpcErrorDoc(id, code, msg);
+        return McpServer.Cors(HttpResponse.Json(doc.ToJson()));
+    }
+
+    static JsonValue ParseBody(string body) {
+        string error = "";
+        return McpServer.ParseRpcBody(body, out error);
+    }
+
+    static JsonValue ParseRpcBody(string body, out string error) {
+        error = "";
+        if (McpServer.Trim(body) == "") {
+            error = "parse error: empty request body";
+            return null;
+        }
+        try {
+            return JsonValue.Parse(body);
+        } catch (JsonException e) {
+            error = "parse error: " + e.Message;
+            return null;
+        }
+    }
+
+    // ---- resources ----------------------------------------------------------
+
+    static JsonValue ResourcesDoc() {
+        JsonValue arr = JsonValue.NewArray();
+        McpServer.AddResource(arr, "repo://map", ".zanmap/repo.map.txt",
+            "Workspace outline: every file with its classes and members",
+            "text/plain");
+        McpServer.AddResource(arr, "repo://symbols", ".zanmap/symbols.json",
+            "Symbol index (one JSON record per line)", "application/json");
+        McpServer.AddResource(arr, "repo://routes", McpServer.RoutesRel(),
+            "HTTP route index", "application/json");
+        McpServer.AddResource(arr, "repo://entities", ".zanmap/entities.json",
+            "ORM entities: table, columns, indexes and generated facades",
+            "application/json");
+        McpServer.AddResource(arr, "repo://index", ".zanmap/index.json",
+            "Semantic index manifest: counts and the source file table",
+            "application/json");
+        return arr;
+    }
+
+    static void AddResource(JsonValue arr, string uri, string rel, string desc,
+                            string mime) {
+        if (!File.Exists(McpServer.root + "/" + rel)) { return; }
+        JsonValue o = JsonValue.NewObject();
+        o.Put("uri", JsonValue.NewStr(uri));
+        o.Put("name", JsonValue.NewStr(rel));
+        o.Put("description", JsonValue.NewStr(desc));
+        o.Put("mimeType", JsonValue.NewStr(mime));
+        arr.Append(o);
+    }
+
+    static string RoutesRel() {
+        string exact = ".zanmap/routes.json";
+        string approx = ".zanmap/routes.approx.json";
+        if (!File.Exists(McpServer.root + "/" + exact)
+            && File.Exists(McpServer.root + "/" + approx)) { return approx; }
+        return exact;
+    }
+
+    static string RoutesPath() {
+        return McpServer.root + "/" + McpServer.RoutesRel();
+    }
+
+    static JsonValue ReadResource(JsonValue id, string uri) {
+        string rel = "";
+        string mime = "application/json";
+        if (uri == "repo://map") { rel = ".zanmap/repo.map.txt"; mime = "text/plain"; }
+        if (uri == "repo://symbols") { rel = ".zanmap/symbols.json"; }
+        if (uri == "repo://routes") { rel = McpServer.RoutesRel(); }
+        if (uri == "repo://entities") { rel = ".zanmap/entities.json"; }
+        if (uri == "repo://index") { rel = ".zanmap/index.json"; }
+        if (rel == "") {
+            return McpServer.RpcErrorDoc(id, 0 - 32602, "unknown resource: " + uri);
+        }
+        string full = McpServer.root + "/" + rel;
+        if (!File.Exists(full)) {
+            return McpServer.RpcErrorDoc(id, 0 - 32002,
+                "resource not generated yet: " + rel
+                + "; run scripts/build_repomap.ps1 on this workspace");
+        }
+        JsonValue item = JsonValue.NewObject();
+        item.Put("uri", JsonValue.NewStr(uri));
+        item.Put("mimeType", JsonValue.NewStr(mime));
+        item.Put("text", JsonValue.NewStr(File.ReadAllText(full)));
+        JsonValue contents = JsonValue.NewArray();
+        contents.Append(item);
+        JsonValue r = JsonValue.NewObject();
+        r.Put("contents", contents);
+        return McpServer.RpcResultDoc(id, r);
+    }
+
+    // ---- tools --------------------------------------------------------------
+
+    static async string CallTool(string name, JsonValue args, string requestKey) {
+        if (name == "zan_start_here" || name == "start_here") {
+            return McpServer.StartHere().ToJson();
+        }
+        if (name == "health_check") { return McpServer.HealthDoc().ToJson(); }
+        if (name == "run_command") { return await McpServer.RunCommand(args, requestKey); }
+        if (name == "skills_list") { return McpServer.SkillsList(); }
+        if (name == "skill_read" || name == "skill_get") {
+            return McpServer.SkillRead(args);
+        }
+
+        if (name == "zan_api_search") {
+            return McpServer.ApiSearch(args.Str("query", ""), args.Int("limit", 40));
+        }
+        if (name == "zan_lookup_symbol" || name == "lookup_symbol") {
+            return McpServer.LookupSymbol(args.Str("name", ""), args.Int("limit", 10));
+        }
+        if (name == "zan_list_members" || name == "list_members") {
+            return McpServer.ListMembers(args.Str("type", ""), args.Str("filter", ""),
+                                        args.Int("limit", 80));
+        }
+        if (name == "zan_find_refs" || name == "find_refs") {
+            if (args.Has("file") || args.Has("line") || args.Has("col")) {
+                return await McpServer.FindRefsAt(args, requestKey);
+            }
+            return McpServer.FindRefs(args.Str("name", ""), args.Int("limit", 30));
+        }
+        if (name == "zan_call_chain" || name == "call_chain" || name == "get_call_chain") {
+            return McpServer.CallChain(args.Str("symbol", ""),
+                                      args.Str("direction", "outgoing"),
+                                      args.Int("depth", 3));
+        }
+        if (name == "zan_type_hierarchy" || name == "type_hierarchy" || name == "get_type_hierarchy") {
+            return McpServer.TypeHierarchy(args.Str("type", args.Str("name", "")));
+        }
+        if (name == "zan_blast_radius" || name == "blast_radius" || name == "analyze_impact") {
+            return McpServer.BlastRadius(args.Str("symbol", ""),
+                                        args.Int("depth", 4));
+        }
+        if (name == "zan_arch_check" || name == "arch_check" || name == "check_architecture") {
+            return McpServer.ArchCheck();
+        }
+        if (name == "zan_gui_snapshot" || name == "gui_snapshot"
+            || name == "zan_gui_preview" || name == "gui_preview") {
+            return await McpServer.GuiSnapshotAsync(args.Str("file", ""),
+                                                    args.Str("action_script", ""), requestKey);
+        }
+        if (name == "zan_project_overview" || name == "project_overview") {
+            return McpServer.ProjectOverview(args.Int("limit", 40));
+        }
+        if (name == "zan_route_lookup" || name == "route_lookup") {
+            return McpServer.RouteLookup(args);
+        }
+        if (name == "zan_change_impact" || name == "change_impact") {
+            return McpServer.ChangeImpact(args.Str("symbol", ""),
+                                         args.Int("limit", 30));
+        }
+        if (name == "zan_read_context" || name == "read_context") {
+            return McpServer.ReadContext(args.Str("symbol", ""),
+                                        args.Int("before", 4),
+                                        args.Int("lines", 80));
+        }
+        if (name == "zan_orm_lookup" || name == "orm_lookup") {
+            return McpServer.OrmLookup(args);
+        }
+        if (name == "zan_refresh_index") {
+            if (!McpServer.Mutable()) { return McpServer.ReadOnlyMsg(); }
+            if (!McpServer.ZanToolsAvailable()) { return McpServer.NoZancMsg(); }
+            return await McpServer.RefreshIndex(requestKey);
+        }
+        if (name == "zan_example") { return McpServer.Example(args.Str("topic", "")); }
+        if (name == "zan_control_schema" || name == "zan_form_schema") {
+            return McpServer.FormSchema(args.Str("control", ""));
+        }
+        if (name == "zan_refresh_knowledge") {
+            if (!McpServer.Mutable()) { return McpServer.ReadOnlyMsg(); }
+            return McpServer.RefreshKnowledge();
+        }
+        if (name == "zan_compile") {
+            if (!McpServer.Mutable()) { return McpServer.ReadOnlyMsg(); }
+            if (!McpServer.ZanToolsAvailable()) { return McpServer.NoZancMsg(); }
+            return await McpServer.Compile(args.Str("filename", ""),
+                args.Str("content", ""), requestKey);
+        }
+        if (name == "zan_build_project" || name == "build") {
+            if (!McpServer.Mutable()) { return McpServer.ReadOnlyMsg(); }
+            if (!McpServer.ZanToolsAvailable()) { return McpServer.NoZancMsg(); }
+            return await McpServer.BuildProject(args.Str("entry", ""), requestKey);
+        }
+        if (name == "pkg_list_installed") { return McpServer.PkgListInstalled(); }
+        if (name == "pkg_search") { return McpServer.PkgSearch(args.Str("query", "")); }
+        if (name == "pkg_install") {
+            if (!McpServer.Mutable()) { return McpServer.ReadOnlyMsg(); }
+            return McpServer.PkgInstall(args.Str("name", ""), args.Str("scope", "project"));
+        }
+        if (name == "pkg_info") { return McpServer.PkgInfo(args.Str("name", "")); }
+        string text = McpServer.FileTool(name, args);
+        if (text != "") { return text; }
+        return "error: unknown tool '" + name + "'; call tools/list for the catalog";
+    }
+
+    static bool Mutable() { return !McpServer.readOnly; }
+    static string KnowledgeSeedPath() {
+        string sdkSeed = McpServer.knowledge + "/gallery.seed.json";
+        if (File.Exists(sdkSeed)) { return sdkSeed; }
+        return McpServer.root + "/tools/mcp_server/gallery.json";
+    }
+    static bool KnowledgeInputs() {
+        return File.Exists(McpServer.KnowledgeSeedPath());
+    }
+
+    static long LatestMtime(string dir) {
+        if (!Directory.Exists(dir)) { return 0; }
+        long latest = FileInfo.GetLastWriteTime(dir);
+        List<string> fs = Directory.GetFiles(dir);
+        for (int i = 0; i < fs.Count; i = i + 1) {
+            long t = FileInfo.GetLastWriteTime(dir + "/" + fs[i]);
+            if (t > latest) { latest = t; }
+        }
+        List<string> ds = Directory.GetDirectories(dir);
+        for (int i = 0; i < ds.Count; i = i + 1) {
+            long t = McpServer.LatestMtime(dir + "/" + ds[i]);
+            if (t > latest) { latest = t; }
+        }
+        return latest;
+    }
+
+    static void KnowledgeCheck(bool deep) {
+        McpServer.knowledgeFresh = false;
+        bool g = File.Exists(McpServer.galleryPath);
+        bool s = File.Exists(McpServer.indexPath);
+        if (!g || !s) {
+            McpServer.knowledgeStatus = "missing knowledge artifact";
+            return;
+        }
+        long latest = FileInfo.GetLastWriteTime(
+            McpServer.KnowledgeSeedPath());
+        if (deep) {
+            long templates = McpServer.LatestMtime(
+                McpServer.root + "/templates");
+            long examples = McpServer.LatestMtime(
+                McpServer.root + "/examples");
+            long gui = McpServer.LatestMtime(McpServer.sdkRoot + "/packages/Zan.Gui/src");
+            if (templates > latest) { latest = templates; }
+            if (examples > latest) { latest = examples; }
+            if (gui > latest) { latest = gui; }
+        }
+        if (FileInfo.GetLastWriteTime(McpServer.galleryPath) < latest) {
+            McpServer.knowledgeStatus = "knowledge artifacts are stale";
+            return;
+        }
+        long code = McpServer.LatestMtime(McpServer.root + "/src/compiler");
+        long rt = McpServer.LatestMtime(McpServer.root + "/src/runtime");
+        if (rt > code) { code = rt; }
+        if (deep) {
+            long sl = McpServer.LatestMtime(McpServer.stdlibPath);
+            if (sl > code) { code = sl; }
+            long pkgs = McpServer.LatestMtime(McpServer.sdkRoot + "/packages");
+            if (pkgs > code) { code = pkgs; }
+        }
+        if (code > 0 && FileInfo.GetLastWriteTime(McpServer.indexPath) < code) {
+            McpServer.knowledgeStatus = "symbol index is stale; rebuild it "
+                + "with scripts/build_repomap.ps1";
+            return;
+        }
+        McpServer.knowledgeFresh = true;
+        McpServer.knowledgeStatus = "knowledge artifacts are fresh";
+    }
+
+    static string RefreshKnowledge() {
+        JsonValue o = JsonValue.NewObject();
+        if (!McpServer.KnowledgeInputs()) {
+            o.Put("ok", JsonValue.NewBool(false));
+            o.Put("error", JsonValue.NewStr(
+                "knowledge generation inputs are unavailable"));
+            return o.ToJson();
+        }
+        try {
+            GalleryResult g = GalleryIndex.Generate(McpServer.root,
+                McpServer.KnowledgeSeedPath());
+            File.WriteAllText(McpServer.galleryPath, g.json);
+            McpServer.KnowledgeCheck(true);
+            o.Put("ok", JsonValue.NewBool(true));
+            o.Put("galleryEntries", JsonValue.NewNum(Convert.ToString(g.entries)));
+            o.Put("knowledgeFresh", JsonValue.NewBool(McpServer.knowledgeFresh));
+            JsonValue ws = JsonValue.NewArray();
+            for (int i = 0; i < g.warnings.Count; i = i + 1) {
+                ws.Append(JsonValue.NewStr(g.warnings[i]));
+            }
+            o.Put("warnings", ws);
+            if (!File.Exists(McpServer.indexPath)) {
+                o.Put("symbols", JsonValue.NewStr(
+                    "symbols.json is absent; generate it with: "
+                    + "powershell -File scripts/build_repomap.ps1 -Target stdlib"));
+            } else {
+                o.Put("symbols", JsonValue.NewStr("symbols.json present"));
+            }
+        } catch (Exception e) {
+            o.Put("ok", JsonValue.NewBool(false));
+            o.Put("error", JsonValue.NewStr(e.Message));
+        }
+        return o.ToJson();
+    }
+    static string ReadOnlyMsg() { return "error: server is running --read-only"; }
+
+    static string NoZancMsg() {
+        return "error: no Zan toolchain next to this server (looked for "
+            + McpServer.zancPath + "); pass --zanc <path> to enable the zan_* tools";
+    }
+
+    static JsonValue ToolsDoc() {
+        McpToolCatalog catalog = new McpToolCatalog();
+        bool frozen = McpServer.frozenTools;
+        catalog.RunCommands = frozen || McpServer.CanExec();
+        catalog.Compile = frozen || (McpServer.Mutable() && McpServer.ZanToolsAvailable());
+        catalog.References = frozen || File.Exists(McpServer.refsPath);
+        catalog.Project = frozen || File.Exists(McpServer.indexManifestPath);
+        catalog.Routes = frozen || File.Exists(McpServer.RoutesPath());
+        catalog.Entities = frozen || File.Exists(McpServer.entitiesIndexPath);
+        catalog.Symbols = frozen || File.Exists(McpServer.indexPath);
+        catalog.Forms = frozen || File.Exists(McpServer.formSchemaPath);
+        catalog.RefreshKnowledge = frozen || (McpServer.Mutable() && McpServer.KnowledgeInputs());
+        return catalog.Build();
+    }
+
+    // ---- orientation ---------------------------------------------------------
+
+    static JsonValue StartHere() {
+        McpServer.KnowledgeCheck(true);
+        JsonValue o = JsonValue.NewObject();
+        o.Put("workspace", JsonValue.NewStr(McpServer.root));
+        o.Put("platform", JsonValue.NewStr(McpServer.Platform()));
+        o.Put("language", JsonValue.NewStr(
+            "Zan - statically typed, C#-like syntax, ARC memory management,"
+            + " compiled to a native executable by zanc."));
+
+        JsonValue proj = JsonValue.NewObject();
+        string entry = McpServer.DetectEntry();
+        proj.Put("entry", JsonValue.NewStr(entry));
+        proj.Put("kind", JsonValue.NewStr(McpServer.DetectKind()));
+        JsonValue dirs = JsonValue.NewArray();
+        McpServer.AddIfDir(dirs, "src", "Zan sources");
+        McpServer.AddIfDir(dirs, "src/Controller", "MVC controllers: attribute-driven routes");
+        McpServer.AddIfDir(dirs, "src/Model", "ORM models");
+        McpServer.AddIfDir(dirs, "src/Dao", "data access");
+        McpServer.AddIfDir(dirs, "src/Feature", "feature services");
+        McpServer.AddIfDir(dirs, "src/Framework", "app framework wiring");
+        McpServer.AddIfDir(dirs, "views", "server-rendered templates");
+        McpServer.AddIfDir(dirs, "wwwroot", "static assets");
+        McpServer.AddIfDir(dirs, "config", "external runtime configuration (app.json)");
+        McpServer.AddIfDir(dirs, "stdlib", "Zan standard library sources");
+        McpServer.AddIfDir(dirs, "templates", "project templates");
+        McpServer.AddIfDir(dirs, "examples", "runnable example programs");
+        McpServer.AddIfDir(dirs, "tests", "test suite");
+        McpServer.AddIfDir(dirs, "docs", "documentation");
+        proj.Put("directories", dirs);
+        JsonValue cfg = JsonValue.NewArray();
+        McpServer.AddIfFile(cfg, "config/app.json",
+            "runtime configuration, read at startup and NOT compiled in:"
+            + " change behaviour here before changing code");
+        McpServer.AddIfFile(cfg, "AGENTS.md", "rules for agents working in this project");
+        McpServer.AddIfFile(cfg, "README.md", "project overview");
+        proj.Put("keyFiles", cfg);
+        o.Put("project", proj);
+
+        // ---- commands -------------------------------------------------------
+        JsonValue cmd = JsonValue.NewObject();
+        cmd.Put("compiler", JsonValue.NewStr(McpServer.zancPath));
+        cmd.Put("stdlib", JsonValue.NewStr(McpServer.stdlibPath));
+        if (entry != "") {
+            cmd.Put("build", JsonValue.NewStr("\"" + McpServer.zancPath + "\" "
+                + entry + " --auto-stdlib -o build/app" + McpServer.ExeSuffix()));
+            cmd.Put("buildTool", JsonValue.NewStr(
+                "zan_build_project - compiles the project and returns"
+                + " structured diagnostics; prefer it over run_command"));
+        }
+        cmd.Put("checkSnippet", JsonValue.NewStr(
+            "zan_compile - compiles one snippet in an isolated directory;"
+            + " use it to verify an API call before editing a real file"));
+        McpServer.AddIfFile2(cmd, "test", "scripts/test.ps1",
+            "powershell -File scripts/test.ps1 smoke");
+        McpServer.AddIfFile2(cmd, "languageServer",
+            "toolchain/zan-lsp" + McpServer.ExeSuffix(),
+            "toolchain/zan-lsp" + McpServer.ExeSuffix()
+            + " - LSP over stdio with Content-Length framing (completion,"
+            + " hover, definition, references, rename, diagnostics)");
+        McpServer.AddIfFile2(cmd, "debugAdapter",
+            "toolchain/zan-dap" + McpServer.ExeSuffix(),
+            "toolchain/zan-dap" + McpServer.ExeSuffix()
+            + " - Debug Adapter Protocol over stdio (breakpoints, stepping,"
+            + " variables, evaluate)");
+        o.Put("commands", cmd);
+
+        // ---- rules ----------------------------------------------------------
+        JsonValue rules = JsonValue.NewArray();
+        rules.Append(JsonValue.NewStr(
+            "Never guess an API. Call zan_api_search for the signature and"
+            + " zan_example for a working pattern before you write code."));
+        rules.Append(JsonValue.NewStr(
+            "Compile before you claim anything works: zan_compile for a"
+            + " snippet, zan_build_project for the project. Read the"
+            + " diagnostics array, which carries file, line, column and code."));
+        rules.Append(JsonValue.NewStr(
+            "Read once, precisely, then edit. search_text for the line,"
+            + " read_file(path, from_line, max_lines) for that window,"
+            + " edit_file for the whole change in one call. Do not re-read a"
+            + " range you already have and do not read a file just to be able"
+            + " to write it back: a tool result stays true until you change"
+            + " it."));
+        rules.Append(JsonValue.NewStr(
+            "Reuse what exists. Prefer an existing class, service or template"
+            + " over a new interface with the same job."));
+        rules.Append(JsonValue.NewStr(
+            "Configuration lives in config/app.json (or the project's own"
+            + " config file) and is read at run time; do not hard-code hosts,"
+            + " ports, credentials or business limits into sources."));
+        rules.Append(JsonValue.NewStr(
+            "GUI code uses the standard library's Gui components. Do not"
+            + " hand-draw widgets."));
+        rules.Append(JsonValue.NewStr(
+            "Keep throwaway files out of the project: probes and scratch"
+            + " builds belong in _scratch/."));
+        rules.Append(JsonValue.NewStr(
+            "Say what you verified and what you did not. Do not report a"
+            + " build or a test as passing unless you ran it."));
+        o.Put("rules", rules);
+
+        JsonValue how = JsonValue.NewArray();
+        how.Append(JsonValue.NewStr(
+            "zan_api_search(query) - stdlib symbol index: name, kind, file,"
+            + " line, signature. First stop for 'how do I call X'."));
+        how.Append(JsonValue.NewStr(
+            "zan_example(topic) - shipped, build-verified programs; call with"
+            + " no topic to list the catalog."));
+        how.Append(JsonValue.NewStr(
+            "search_text / find_files - locate code in this workspace."));
+        how.Append(JsonValue.NewStr(
+            "read_file(path, from_line, max_lines) - one numbered window, not"
+            + " the whole file; offset/limit for bytes and binaries."));
+        how.Append(JsonValue.NewStr(
+            "edit_file(path, old, new) - replace an exact snippet in place;"
+            + " the default way to change code."));
+        how.Append(JsonValue.NewStr(
+            "write_file(path, content) - create a file or replace it whole."));
+        how.Append(JsonValue.NewStr(
+            "skills_list() then skill_read(name) - the project's own"
+            + " procedures; read a body only when its summary fits the task."));
+        how.Append(JsonValue.NewStr(
+            "zan_build_project(entry) / zan_compile(content) - compile and get"
+            + " {ok, exitCode, diagnostics[], raw}."));
+        how.Append(JsonValue.NewStr(
+            "run_command(command) - anything else (tests, git, generators)."));
+        o.Put("toolGuide", how);
+
+        JsonValue avail = JsonValue.NewArray();
+        JsonValue cat = McpServer.ToolsDoc();
+        for (int i = 0; i < cat.Count(); i = i + 1) {
+            avail.Append(JsonValue.NewStr(cat.At(i).Str("name", "")));
+        }
+        o.Put("tools", avail);
+        JsonValue res = McpServer.ResourcesDoc();
+        o.Put("resources", res);
+        if (res.Count() == 0) {
+            o.Put("resourcesHint", JsonValue.NewStr(
+                "No repo:// resources yet: they are the .zanmap/ artefacts of"
+                + " tools/repomap (repo.map.txt, symbols.json, routes.json)."
+                + " Generate them with: powershell -File scripts/build_repomap.ps1"));
+        }
+
+        JsonValue st = JsonValue.NewObject();
+        st.Put("apiIndex", JsonValue.NewBool(File.Exists(McpServer.indexPath)));
+        st.Put("exampleCatalog", JsonValue.NewBool(File.Exists(McpServer.galleryPath)));
+        st.Put("formSchema", JsonValue.NewBool(File.Exists(McpServer.formSchemaPath)));
+        st.Put("knowledgeFresh", JsonValue.NewBool(McpServer.knowledgeFresh));
+        st.Put("knowledgeStatus", JsonValue.NewStr(McpServer.knowledgeStatus));
+        st.Put("knowledgeRefresh",
+            JsonValue.NewBool(McpServer.Mutable() && McpServer.KnowledgeInputs()));
+        st.Put("compiler", JsonValue.NewBool(McpServer.ZanToolsAvailable()));
+        st.Put("exec", JsonValue.NewBool(McpServer.CanExec()));
+        st.Put("writable", JsonValue.NewBool(McpServer.Mutable()));
+        o.Put("available", st);
+
+        JsonValue next = JsonValue.NewArray();
+        next.Append(JsonValue.NewStr(
+            "1. read the project entry and the file you must change"
+            + " (read_file), or search for it (search_text)"));
+        next.Append(JsonValue.NewStr(
+            "2. look up every API you are about to use (zan_api_search,"
+            + " zan_example)"));
+        next.Append(JsonValue.NewStr("3. edit (edit_file, one call per change)"));
+        next.Append(JsonValue.NewStr(
+            "4. compile (zan_build_project) and fix the diagnostics"));
+        next.Append(JsonValue.NewStr(
+            "5. run the tests or the program (run_command)"));
+        o.Put("workflow", next);
+        return o;
+    }
+
+    static string DetectEntry() {
+        if (File.Exists(McpServer.root + "/src/main.zan")) { return "src/main.zan"; }
+        if (File.Exists(McpServer.root + "/src/App.zan")) { return "src/App.zan"; }
+        if (File.Exists(McpServer.root + "/main.zan")) { return "main.zan"; }
+        return "";
+    }
+
+    static string DetectKind() {
+        if (Directory.Exists(McpServer.root + "/src/Controller")) {
+            return "server-mvc: routes and permissions come from attributes"
+                + " evaluated at compile time -- [Route(\"api/[controller]/"
+                + "[action]\")] on the class, [HttpGet]/[HttpPost]/[HttpPut]/"
+                + "[HttpDelete] on the action, [Custom(Authorization ="
+                + " CustomAuthorization.None|Auth|Login|Grant|ApiAuth)] for the"
+                + " auth gate (method overrides class), [Description] for the"
+                + " label; ORM models, config/app.json read at run time,"
+                + " API docs at /api/docs";
+        }
+        if (Directory.Exists(McpServer.root + "/views")) { return "server"; }
+        if (McpServer.DetectEntry() == "") { return "unknown"; }
+        return "program";
+    }
+
+    static void AddIfDir(JsonValue arr, string rel, string desc) {
+        if (!Directory.Exists(McpServer.root + "/" + rel)) { return; }
+        JsonValue o = JsonValue.NewObject();
+        o.Put("path", JsonValue.NewStr(rel));
+        o.Put("contains", JsonValue.NewStr(desc));
+        arr.Append(o);
+    }
+
+    static void AddIfFile(JsonValue arr, string rel, string desc) {
+        if (!File.Exists(McpServer.root + "/" + rel)) { return; }
+        JsonValue o = JsonValue.NewObject();
+        o.Put("path", JsonValue.NewStr(rel));
+        o.Put("purpose", JsonValue.NewStr(desc));
+        arr.Append(o);
+    }
+
+    static void AddIfFile2(JsonValue o, string key, string rel, string value) {
+        if (File.Exists(McpServer.root + "/" + rel)) {
+            o.Put(key, JsonValue.NewStr(value));
+            return;
+        }
+        string exeDir = McpServer.TrimTrailingSep(Environment.ExeDir());
+        if (File.Exists(exeDir + "/" + rel)) {
+            o.Put(key, JsonValue.NewStr(exeDir + "/" + rel));
+        }
+    }
+
+    static string Resolve(string rel) {
+        if (rel == "" || rel == "." || rel == "./") { return McpServer.root; }
+        int n = rel.Length;
+        int c0 = rel[0] & 255;
+        if (c0 == 47 || c0 == 92) { return ""; }                 // '/' or '\'
+        if (n > 1 && (rel[1] & 255) == 58) { return ""; }        // 'C:'
+        StringBuilder sb = new StringBuilder();
+        sb.Append(McpServer.root);
+        int start = 0;
+        int i = 0;
+        while (i <= n) {
+            bool end = i == n;
+            bool sep = false;
+            if (!end) {
+                int c = rel[i] & 255;
+                sep = c == 47 || c == 92;
+            }
+            if (end || sep) {
+                int segLen = i - start;
+                if (segLen > 0) {
+                    string seg = rel.Substring(start, segLen);
+                    if (seg == "..") { return ""; }
+                    if (seg != ".") {
+                        sb.Append("/");
+                        sb.Append(seg);
+                    }
+                }
+                start = i + 1;
+            }
+            i = i + 1;
+        }
+        return sb.ToString();
+    }
+
+    static string TrimTrailingSep(string p) {
+        string s = p;
+        while (s.Length > 1) {
+            int c = s[s.Length - 1] & 255;
+            if (c != 47 && c != 92) { break; }
+            s = s.Substring(0, s.Length - 1);
+        }
+        return s;
+    }
+
+
+    static string Query(string qs, string key) {
+        int n = qs.Length;
+        int i = 0;
+        while (i < n) {
+            int amp = i;
+            while (amp < n && (qs[amp] & 255) != 38) { amp = amp + 1; }
+            int eq = i;
+            while (eq < amp && (qs[eq] & 255) != 61) { eq = eq + 1; }
+            if (eq < amp && qs.Substring(i, eq - i) == key) {
+                return Encoding.UrlDecode(qs.Substring(eq + 1, amp - eq - 1));
+            }
+            if (eq == amp && qs.Substring(i, amp - i) == key) { return ""; }
+            i = amp + 1;
+        }
+        return "";
+    }
+
+    static bool Utf8Valid(byte[] b, int n) {
+        int i = 0;
+        while (i < n) {
+            int c = b[i] & 255;
+            int extra = 0;
+            if (c == 0) { return false; }
+            if (c < 128) { extra = 0; }
+            else if (c >= 194 && c <= 223) { extra = 1; }
+            else if (c >= 224 && c <= 239) { extra = 2; }
+            else if (c >= 240 && c <= 244) { extra = 3; }
+            else { return false; }
+            if (i + extra >= n && extra > 0) { return false; }
+            for (int k = 1; k <= extra; k = k + 1) {
+                int cc = b[i + k] & 255;
+                if (cc < 128 || cc > 191) { return false; }
+            }
+            i = i + extra + 1;
+        }
+        return true;
+    }
+
+    static int Find(string s, string pat) {
+        if (pat.Length == 0) { return 0; }
+        if (s.Length < pat.Length) { return 0 - 1; }
+        int last = s.Length - pat.Length;
+        int first = pat[0] & 255;
+        for (int i = 0; i <= last; i = i + 1) {
+            if ((s[i] & 255) != first) { continue; }
+            int k = 1;
+            while (k < pat.Length && (s[i + k] & 255) == (pat[k] & 255)) {
+                k = k + 1;
+            }
+            if (k == pat.Length) { return i; }
+        }
+        return 0 - 1;
+    }
+
+    static int ParseInt(string s, int dflt) {
+        if (s.Length == 0) { return dflt; }
+        int n = 0;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c < 48 || c > 57) { return dflt; }
+            n = n * 10 + (c - 48);
+        }
+        return n;
+    }
+
+    static bool AllDigits(string s) {
+        if (s.Length == 0) { return false; }
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c < 48 || c > 57) { return false; }
+        }
+        return true;
+    }
+
+    static string Trim(string s) {
+        int a = 0;
+        int b = s.Length;
+        while (a < b) {
+            int c = s[a] & 255;
+            if (c != 32 && c != 9 && c != 13 && c != 10) { break; }
+            a = a + 1;
+        }
+        while (b > a) {
+            int c = s[b - 1] & 255;
+            if (c != 32 && c != 9 && c != 13 && c != 10) { break; }
+            b = b - 1;
+        }
+        return s.Substring(a, b - a);
+    }
+
+    static string StripAnsi(string s) {
+        int n = s.Length;
+        int i = 0;
+        while (i < n && (s[i] & 255) != 27) { i = i + 1; }
+        if (i == n) { return s; }
+        StringBuilder sb = new StringBuilder();
+        sb.Append(s.Substring(0, i));
+        while (i < n) {
+            int c = s[i] & 255;
+            if (c == 27 && i + 1 < n && (s[i + 1] & 255) == 91) {
+                i = i + 2;
+                while (i < n) {
+                    int c2 = s[i] & 255;
+                    i = i + 1;
+                    if ((c2 >= 65 && c2 <= 90) || (c2 >= 97 && c2 <= 122)) { break; }
+                }
+                continue;
+            }
+            sb.Append(s.Substring(i, 1));
+            i = i + 1;
+        }
+        return sb.ToString();
+    }
+}

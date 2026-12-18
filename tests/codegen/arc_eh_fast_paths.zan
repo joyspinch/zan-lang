@@ -1,0 +1,106 @@
+using System;
+using System.Threading;
+using System.Collections.Generic;
+
+// Shared runtime fast paths (each must keep its semantics):
+//  - Retain/release of class references inline a header test + one atomic RMW
+//    (MirCodegen.ArcFast). Object/interface-typed locals can hold strings, string literals,
+//    arrays and boxes, whose headers must route to the runtime; final releases (RC 1) always go
+//    to the runtime; a decrement that races to 0 on another thread finishes in
+//    zan_arc_release_last.
+//  - The EH block address is cached in a native thread_local (EhCodegen.TlsCache); exited
+//    threads park their block instead of freeing it, so short-lived threads that throw stay safe.
+//  - The deep-release guard (CoreArc) reads the same cached block.
+// Checked under --check-leaks --arc-guard.
+interface INamed { string Name(); }
+class Tracked : INamed {
+    public static AtomicInt Live = new AtomicInt(0);
+    public int Id;
+    public Tracked(int id) { Id = id; Live.Increment(); }
+    ~Tracked() { Live.Decrement(); }
+    public string Name() { return "t" + Id; }
+}
+class Link { public Link Next; public int V; public Link(Link n, int v) { Next = n; V = v; } }
+class Program {
+    static AtomicInt done = new AtomicInt(0);
+
+    static int Mixed() {
+        object[] xs = new object[6];
+        xs[0] = "literal";
+        xs[1] = "heap" + done.Load();
+        xs[2] = new int[] { 1, 2, 3 };
+        xs[3] = 42;
+        xs[4] = new Tracked(1);
+        xs[5] = new List<int>();
+        int n = 0;
+        for (int round = 0; round < 1000; round++) {
+            for (int i = 0; i < xs.Length; i++) {
+                object o = xs[i];
+                object p = o;
+                if (p is string) n += ((string)p).Length;
+                else if (p is int[]) n += ((int[])p).Length;
+                else if (p is Tracked) n += ((Tracked)p).Id;
+                else n += 1;
+            }
+        }
+        INamed nm = (INamed)xs[4];
+        return n + nm.Name().Length;
+    }
+
+    static void Hammer(Tracked shared, int iters) {
+        for (int i = 0; i < iters; i++) {
+            Tracked a = shared;
+            Tracked b = a;
+            if (b.Id < 0) Console.WriteLine("bad");
+        }
+    }
+
+    static int Shared() {
+        for (int round = 0; round < 200; round++) {
+            Tracked s = new Tracked(round);
+            int before = done.Load();
+            for (int t = 0; t < 4; t++) {
+                Tracked mine = s;
+                Thread.Start(() => { Hammer(mine, 2000); done.Increment(); });
+            }
+            s = null;
+            while (done.Load() < before + 4) { Thread.Sleep(0); }
+        }
+        // threads may still be dropping their closures; wait for the last references to go
+        for (int spin = 0; spin < 2000 && Tracked.Live.Load() > 0; spin++) { Thread.Sleep(1); }
+        return Tracked.Live.Load();
+    }
+
+    static int Throwers() {
+        int before = done.Load();
+        for (int i = 0; i < 300; i++) {
+            Thread.Start(() => {
+                try { throw new InvalidOperationException("t"); }
+                catch (InvalidOperationException) { done.Increment(); }
+            });
+        }
+        while (done.Load() < before + 300) { Thread.Sleep(0); }
+        int caught = 0;
+        for (int i = 0; i < 100; i++) {
+            try { if (i >= 0) throw new Exception("m" + i); } catch (Exception e) { caught += e.Message.Length > 0 ? 1 : 0; }
+        }
+        return caught;
+    }
+
+    static long Deep() {
+        Link head = null;
+        for (int i = 0; i < 300000; i++) { head = new Link(head, i); }
+        long s = 0;
+        for (Link p = head; p != null; p = p.Next) { s += p.V; }
+        head = null;
+        return s;
+    }
+
+    static void Main() {
+        Console.WriteLine("mixed " + Mixed());
+        Console.WriteLine("shared live " + Shared());
+        Console.WriteLine("throwers " + Throwers());
+        Console.WriteLine("deep " + Deep());
+        Console.WriteLine("live " + Tracked.Live.Load());
+    }
+}

@@ -1,0 +1,277 @@
+namespace Zan.IO.Compression.Zstd;
+
+// 序列（sequence）相关的常量与码表构建。
+public class ZstdSequences {
+    // 码表种类。
+    public static int LL = 0;   // 字面量长度
+    public static int OF = 1;   // 偏移
+    public static int ML = 2;   // 匹配长度
+
+    // 序列码的压缩模式（与 RFC 8878 §3.1.1.3.2.1 一致）。
+    public static int MODE_PREDEFINED = 0;
+    public static int MODE_RLE = 1;
+    public static int MODE_FSE = 2;
+    public static int MODE_REPEAT = 3;
+
+    // 各码表允许的最大精度。
+    public static int LL_MAX_LOG = 9;
+    public static int OF_MAX_LOG = 8;
+    public static int ML_MAX_LOG = 9;
+
+    // 预定义分布（RFC 8878 §3.1.1.3.2.2）。
+    public static int[] LlDefaultNorm() {
+        return new int[] {
+            4, 3, 2, 2, 2, 2, 2, 2,
+            2, 2, 2, 2, 2, 1, 1, 1,
+            2, 2, 2, 2, 2, 2, 2, 2,
+            2, 3, 2, 1, 1, 1, 1, 1,
+            -1, -1, -1, -1
+        };
+    }
+
+    public static int[] MlDefaultNorm() {
+        return new int[] {
+            1, 4, 3, 2, 2, 2, 2, 2,
+            2, 1, 1, 1, 1, 1, 1, 1,
+            1, 1, 1, 1, 1, 1, 1, 1,
+            1, 1, 1, 1, 1, 1, 1, 1,
+            1, 1, 1, 1, 1, 1, 1, 1,
+            1, 1, 1, 1, 1, 1, -1, -1,
+            -1, -1, -1, -1, -1
+        };
+    }
+
+    public static int[] OfDefaultNorm() {
+        return new int[] {
+            1, 1, 1, 1, 1, 1, 2, 2,
+            2, 1, 1, 1, 1, 1, 1, 1,
+            1, 1, 1, 1, 1, 1, 1, 1,
+            -1, -1, -1, -1, -1
+        };
+    }
+
+    // 字面量长度码：基值与附加位数（RFC 8878 表 16）。
+    public static int[] LlBase() {
+        return new int[] {
+            0, 1, 2, 3, 4, 5, 6, 7,
+            8, 9, 10, 11, 12, 13, 14, 15,
+            16, 18, 20, 22, 24, 28, 32, 40,
+            48, 64, 128, 256, 512, 1024, 2048, 4096,
+            8192, 16384, 32768, 65536
+        };
+    }
+
+    public static int[] LlBits() {
+        return new int[] {
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            1, 1, 1, 1, 2, 2, 3, 3,
+            4, 6, 7, 8, 9, 10, 11, 12,
+            13, 14, 15, 16
+        };
+    }
+
+    // 匹配长度码：基值与附加位数（RFC 8878 表 17）。
+    public static int[] MlBase() {
+        return new int[] {
+            3, 4, 5, 6, 7, 8, 9, 10,
+            11, 12, 13, 14, 15, 16, 17, 18,
+            19, 20, 21, 22, 23, 24, 25, 26,
+            27, 28, 29, 30, 31, 32, 33, 34,
+            35, 37, 39, 41, 43, 47, 51, 59,
+            67, 83, 99, 131, 259, 515, 1027, 2051,
+            4099, 8195, 16387, 32771, 65539
+        };
+    }
+
+    public static int[] MlBits() {
+        return new int[] {
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            1, 1, 1, 1, 2, 2, 3, 3,
+            4, 4, 5, 7, 8, 9, 10, 11,
+            12, 13, 14, 15, 16
+        };
+    }
+
+    // 偏移码：基值（= 偏移值 - 3）与附加位数；用 64 位移位避免 k=31 时 1<<31 有符号溢出。
+    public static int[] OfBase() {
+        int[] b = new int[32];
+        b[0] = 0;
+        b[1] = 1;
+        for (int k = 2; k < 32; k = k + 1) {
+            b[k] = (int)((1L << k) - 3L);
+        }
+        return b;
+    }
+
+    public static int[] OfBits() {
+        int[] b = new int[32];
+        for (int k = 0; k < 32; k = k + 1) {
+            b[k] = k;
+        }
+        return b;
+    }
+
+    // 静态缓存：RFC 8878 固定基值/附加位数表与三张预定义 FSE 表（只读共享，免每块重建与分配）。
+    private static object cacheLock = new object();
+    static int[] cachedLlBase;
+    static int[] cachedLlBits;
+    static int[] cachedMlBase;
+    static int[] cachedMlBits;
+    static int[] cachedOfBase;
+    static int[] cachedOfBits;
+    static ZstdSeqTable cachedPreLL;
+    static ZstdSeqTable cachedPreML;
+    static ZstdSeqTable cachedPreOF;
+
+    public static void Teardown() {
+        lock (ZstdSequences.cacheLock) {
+            ZstdSequences.cachedLlBase = null;
+            ZstdSequences.cachedLlBits = null;
+            ZstdSequences.cachedMlBase = null;
+            ZstdSequences.cachedMlBits = null;
+            ZstdSequences.cachedOfBase = null;
+            ZstdSequences.cachedOfBits = null;
+            ZstdSequences.cachedPreLL = null;
+            ZstdSequences.cachedPreML = null;
+            ZstdSequences.cachedPreOF = null;
+        }
+    }
+
+    // 取某类码表的基值数组（只读共享缓存）。
+    public static int[] BaseOf(int kind) {
+        if (kind == ZstdSequences.LL) {
+            int[] c = ZstdSequences.cachedLlBase;
+            if (c != null) { return c; }
+            lock (ZstdSequences.cacheLock) {
+                if (ZstdSequences.cachedLlBase == null) { ZstdSequences.cachedLlBase = ZstdSequences.LlBase(); }
+                return ZstdSequences.cachedLlBase;
+            }
+        }
+        if (kind == ZstdSequences.ML) {
+            int[] c = ZstdSequences.cachedMlBase;
+            if (c != null) { return c; }
+            lock (ZstdSequences.cacheLock) {
+                if (ZstdSequences.cachedMlBase == null) { ZstdSequences.cachedMlBase = ZstdSequences.MlBase(); }
+                return ZstdSequences.cachedMlBase;
+            }
+        }
+        int[] co = ZstdSequences.cachedOfBase;
+        if (co != null) { return co; }
+        lock (ZstdSequences.cacheLock) {
+            if (ZstdSequences.cachedOfBase == null) { ZstdSequences.cachedOfBase = ZstdSequences.OfBase(); }
+            return ZstdSequences.cachedOfBase;
+        }
+    }
+
+    // 取某类码表的附加位数数组（只读共享缓存）。
+    public static int[] BitsOf(int kind) {
+        if (kind == ZstdSequences.LL) {
+            int[] c = ZstdSequences.cachedLlBits;
+            if (c != null) { return c; }
+            lock (ZstdSequences.cacheLock) {
+                if (ZstdSequences.cachedLlBits == null) { ZstdSequences.cachedLlBits = ZstdSequences.LlBits(); }
+                return ZstdSequences.cachedLlBits;
+            }
+        }
+        if (kind == ZstdSequences.ML) {
+            int[] c = ZstdSequences.cachedMlBits;
+            if (c != null) { return c; }
+            lock (ZstdSequences.cacheLock) {
+                if (ZstdSequences.cachedMlBits == null) { ZstdSequences.cachedMlBits = ZstdSequences.MlBits(); }
+                return ZstdSequences.cachedMlBits;
+            }
+        }
+        int[] co = ZstdSequences.cachedOfBits;
+        if (co != null) { return co; }
+        lock (ZstdSequences.cacheLock) {
+            if (ZstdSequences.cachedOfBits == null) { ZstdSequences.cachedOfBits = ZstdSequences.OfBits(); }
+            return ZstdSequences.cachedOfBits;
+        }
+    }
+
+    // 该类码表允许的最大码值。
+    public static int MaxSymbolOf(int kind) {
+        if (kind == ZstdSequences.LL) { return 35; }
+        if (kind == ZstdSequences.ML) { return 52; }
+        return 31;
+    }
+
+    // 该类码表允许的最大精度。
+    public static int MaxLogOf(int kind) {
+        if (kind == ZstdSequences.LL) { return ZstdSequences.LL_MAX_LOG; }
+        if (kind == ZstdSequences.ML) { return ZstdSequences.ML_MAX_LOG; }
+        return ZstdSequences.OF_MAX_LOG;
+    }
+
+    // 构造（或返回缓存的）预定义模式码表。
+    public static ZstdSeqTable Predefined(int kind) {
+        if (kind == ZstdSequences.LL) {
+            ZstdSeqTable c = ZstdSequences.cachedPreLL;
+            if (c != null) { return c; }
+            lock (ZstdSequences.cacheLock) {
+                if (ZstdSequences.cachedPreLL == null) {
+                    int[] norm = ZstdSequences.LlDefaultNorm();
+                    ZstdFseTable fse = ZstdFse.Build(norm, norm.Length, 6);
+                    ZstdSequences.cachedPreLL = new ZstdSeqTable(fse, ZstdSequences.BaseOf(kind), ZstdSequences.BitsOf(kind));
+                }
+                return ZstdSequences.cachedPreLL;
+            }
+        }
+        if (kind == ZstdSequences.ML) {
+            ZstdSeqTable c = ZstdSequences.cachedPreML;
+            if (c != null) { return c; }
+            lock (ZstdSequences.cacheLock) {
+                if (ZstdSequences.cachedPreML == null) {
+                    int[] norm = ZstdSequences.MlDefaultNorm();
+                    ZstdFseTable fse = ZstdFse.Build(norm, norm.Length, 6);
+                    ZstdSequences.cachedPreML = new ZstdSeqTable(fse, ZstdSequences.BaseOf(kind), ZstdSequences.BitsOf(kind));
+                }
+                return ZstdSequences.cachedPreML;
+            }
+        }
+        ZstdSeqTable co = ZstdSequences.cachedPreOF;
+        if (co != null) { return co; }
+        lock (ZstdSequences.cacheLock) {
+            if (ZstdSequences.cachedPreOF == null) {
+                int[] norm = ZstdSequences.OfDefaultNorm();
+                ZstdFseTable fse = ZstdFse.Build(norm, norm.Length, 5);
+                ZstdSequences.cachedPreOF = new ZstdSeqTable(fse, ZstdSequences.BaseOf(kind), ZstdSequences.BitsOf(kind));
+            }
+            return ZstdSequences.cachedPreOF;
+        }
+    }
+
+    // 构造 RLE 模式的码表：所有序列都用同一个码。
+    public static ZstdSeqTable Rle(int kind, int code) {
+        int[] baseVal = ZstdSequences.BaseOf(kind);
+        int[] bits = ZstdSequences.BitsOf(kind);
+        if (code < 0 || code > ZstdSequences.MaxSymbolOf(kind)) {
+            throw new ZstdException(ZstdError.BadSequences, "zstd: RLE sequence code out of range");
+        }
+        ZstdFseTable fse = new ZstdFseTable(0);
+        fse.symbol[0] = code;
+        fse.nbBits[0] = 0;
+        fse.newState[0] = 0;
+        return new ZstdSeqTable(fse, baseVal, bits);
+    }
+
+    // 构造 FSE 模式的码表；返回消耗的字节数（写进 consumed）。
+    public static ZstdSeqTable Fse(int kind, byte[] data, int start, int end,
+        ref int consumed) {
+        int[] counts = new int[256];
+        int tableLog = 0;
+        int countLen = 0;
+        int n = ZstdFse.ReadNCount(data, start, end, ZstdSequences.MaxSymbolOf(kind),
+            counts, ref tableLog, ref countLen);
+        if (tableLog > ZstdSequences.MaxLogOf(kind)) {
+            throw new ZstdException(ZstdError.BadFse, "zstd: sequence FSE accuracy log too large");
+        }
+        ZstdFseTable fse = ZstdFse.Build(counts, countLen, tableLog);
+        consumed = n;
+        return new ZstdSeqTable(fse, ZstdSequences.BaseOf(kind), ZstdSequences.BitsOf(kind));
+    }
+}

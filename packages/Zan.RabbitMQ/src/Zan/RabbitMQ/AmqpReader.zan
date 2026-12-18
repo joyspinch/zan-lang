@@ -1,0 +1,126 @@
+using System;
+using System.Collections.Generic;
+using System.Buffers.Binary;
+
+namespace Zan.RabbitMQ;
+
+// AMQP 0-9-1 二进制大端序数据反序列化读取器。
+// 底层委托至 System.Buffers.Binary.BinaryBufferReader 高性能流式原语。
+public class AmqpReader {
+    private BinaryBufferReader reader;
+
+    public AmqpReader(byte[] buf) {
+        this.reader = new BinaryBufferReader(buf);
+    }
+
+    public AmqpReader(byte[] buf, int offset, int length) {
+        this.reader = new BinaryBufferReader(buf, offset, length);
+    }
+
+    public int Offset() { return this.reader.Position(); }
+    public int Remaining() { return this.reader.Remaining(); }
+    public bool HasRemaining() { return this.reader.HasRemaining(); }
+
+    public int ReadOctet() {
+        return this.reader.ReadUInt8();
+    }
+
+    public int ReadShort() {
+        return this.reader.ReadUInt16BE();
+    }
+
+    public int ReadLong() {
+        return this.reader.ReadInt32BE();
+    }
+
+    public long ReadLongLong() {
+        return this.reader.ReadInt64BE();
+    }
+
+    public string ReadShortString() {
+        int len = this.reader.ReadUInt8();
+        if (len <= 0) { return ""; }
+        return this.reader.ReadStringUtf8(len);
+    }
+
+    public string ReadLongString() {
+        int len = this.reader.ReadInt32BE();
+        if (len <= 0) { return ""; }
+        return this.reader.ReadStringUtf8(len);
+    }
+
+    public byte[] ReadBytes(int count) {
+        return this.reader.ReadBytes(count);
+    }
+
+    public bool ReadBit() {
+        return this.reader.ReadBitLSB();
+    }
+
+    // 解析 AMQP Field Table 字段表（嵌套深度上限 32，防止恶意嵌套表栈溢出）
+    public Dictionary<string, string> ReadTable() {
+        return this.ReadTableDepth(0);
+    }
+
+    private Dictionary<string, string> ReadTableDepth(int depth) {
+        Dictionary<string, string> table = new Dictionary<string, string>();
+        int tblLen = this.ReadLong();
+        if (tblLen <= 0 || tblLen > this.reader.Remaining()) {
+            return table;
+        }
+        int tblEnd = this.reader.Position() + tblLen;
+        if (depth >= 32) {
+            this.reader.Seek(tblEnd);
+            return table;
+        }
+        while (this.reader.Position() < tblEnd) {
+            string key = this.ReadShortString();
+            if (this.reader.Position() >= tblEnd) { break; }
+            int typeTag = this.ReadOctet();
+            int remInTbl = tblEnd - this.reader.Position();
+            if (typeTag == 83) { // 'S': Long String
+                if (remInTbl < 4) { break; }
+                int sLen = this.ReadLong();
+                if (sLen < 0 || sLen > tblEnd - this.reader.Position()) { break; }
+                string val = sLen == 0 ? "" : this.reader.ReadStringUtf8(sLen);
+                table[key] = val;
+            } else if (typeTag == 115) { // 's': Short String
+                if (remInTbl < 1) { break; }
+                int sLen = this.ReadOctet();
+                if (sLen < 0 || sLen > tblEnd - this.reader.Position()) { break; }
+                string val = sLen == 0 ? "" : this.reader.ReadStringUtf8(sLen);
+                table[key] = val;
+            } else if (typeTag == 73) { // 'I': Signed 32-bit int
+                if (remInTbl < 4) { break; }
+                int val = this.ReadLong();
+                table[key] = Convert.ToString(val);
+            } else if (typeTag == 108) { // 'l': Signed 64-bit int
+                if (remInTbl < 8) { break; }
+                long val = this.ReadLongLong();
+                table[key] = Convert.ToString(val);
+            } else if (typeTag == 116) { // 't': Boolean
+                if (remInTbl < 1) { break; }
+                int val = this.ReadOctet();
+                table[key] = val != 0 ? "true" : "false";
+            } else if (typeTag == 70) { // 'F': Field Table
+                if (remInTbl < 4) { break; }
+                Dictionary<string, string> sub = this.ReadTableDepth(depth + 1);
+                if (this.reader.Position() > tblEnd) { break; }
+                table[key] = "[table]";
+            } else if (typeTag == 84) { // 'T': Timestamp
+                if (remInTbl < 8) { break; }
+                long val = this.ReadLongLong();
+                table[key] = Convert.ToString(val);
+            } else if (typeTag == 86) { // 'V': Void
+                table[key] = "";
+            } else {
+                // 跳过未知类型（尽可能保守容错）
+                break;
+            }
+        }
+        if (this.reader.Position() != tblEnd) {
+            this.reader.Seek(tblEnd);
+        }
+        return table;
+    }
+}

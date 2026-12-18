@@ -1,0 +1,238 @@
+using System;
+
+namespace System.Threading;
+
+// 结构化并发任务树容器（TaskGroup，B-ID79 结构化并发）。
+// 契约保证：
+// 1. 父子生命周期严格绑定：组内所有派生子任务属于同一任务作用域；
+// 2. 兄弟联动取消：任一子任务发生异常退出或父级取消时，自动向所有尚未完成的兄弟任务广播取消信号；
+// 3. 超时保护：支持作用域级超时，到期自动取消全体子任务；
+// 4. 任务树监控：提供 ActiveCount、TotalCount、CompletedCount 与状态快照。
+[ThreadSafe]
+public class TaskGroup : IDisposable {
+    List<long> children;
+    int timeoutMs;
+    bool isCancelled;
+    bool isDisposed;
+    CancellationTokenRegistration parentReg;
+
+    public TaskGroup() {
+        this.children = new List<long>();
+        this.timeoutMs = 0;
+        this.isCancelled = false;
+        this.isDisposed = false;
+        this.parentReg = null;
+    }
+
+    public TaskGroup(int timeoutMs) {
+        this.children = new List<long>();
+        this.timeoutMs = timeoutMs;
+        this.isCancelled = false;
+        this.isDisposed = false;
+        this.parentReg = null;
+    }
+
+    public TaskGroup(CancellationToken token) {
+        this.children = new List<long>();
+        this.timeoutMs = 0;
+        this.isCancelled = false;
+        this.isDisposed = false;
+        this.parentReg = null;
+        this.AttachToken(token);
+    }
+
+    public TaskGroup(CancellationToken token, int timeoutMs) {
+        this.children = new List<long>();
+        this.timeoutMs = timeoutMs;
+        this.isCancelled = false;
+        this.isDisposed = false;
+        this.parentReg = null;
+        this.AttachToken(token);
+    }
+
+    // 绑定外部取消令牌：当 token 触发取消时，向当前任务组广播取消。
+    public void AttachToken(CancellationToken token) {
+        if (token == null) { return; }
+        CancellationTokenRegistration oldReg = null;
+        lock (this) {
+            if (this.isDisposed) { return; }
+            oldReg = this.parentReg;
+            this.parentReg = null;
+        }
+        if (oldReg != null) {
+            oldReg.Dispose();
+        }
+        TaskGroup self = this;
+        CancellationTokenRegistration newReg = token.Register(() => {
+            self.CancelAll();
+        });
+        CancellationTokenRegistration toDispose = null;
+        lock (this) {
+            if (this.isDisposed) {
+                toDispose = newReg;
+            } else {
+                toDispose = this.parentReg;
+                this.parentReg = newReg;
+            }
+        }
+        if (toDispose != null) {
+            toDispose.Dispose();
+        }
+    }
+
+    // 登记一个子任务句柄至当前任务树。
+    // B-ID239(6)：同时把它挂到"当前协程作用域"的运行时任务子链表上，
+    // 之后取消父任务即结构化传播到本组全部子任务，父作用域收尾也不留孤儿。
+    public long Add(long handle) {
+        if (handle == 0) { return 0; }
+        bool shouldCancel = false;
+        lock (this) {
+            if (this.isDisposed) {
+                shouldCancel = true;
+            } else {
+                this.children.Add(handle);
+                shouldCancel = this.isCancelled;
+            }
+        }
+        if (!shouldCancel) {
+            long parent = TaskTree.Current();
+            if (parent != 0) {
+                TaskTree.RegisterChild(parent, handle);
+            }
+        }
+        if (shouldCancel) {
+            Task.Cancel(handle);
+        }
+        return handle;
+    }
+
+    // 当前任务组总纳管子任务数。
+    public int TotalCount {
+        get {
+            lock (this) {
+                if (this.isDisposed) { return 0; }
+                return this.children.Count;
+            }
+        }
+    }
+
+    // 当前处于活跃运行态的子任务数。
+    public int ActiveCount {
+        get {
+            lock (this) {
+                if (this.isDisposed) { return 0; }
+                int active = 0;
+                for (int i = 0; i < this.children.Count; i = i + 1) {
+                    if (Task.IsDone(this.children[i]) == 0) {
+                        active = active + 1;
+                    }
+                }
+                return active;
+            }
+        }
+    }
+
+    // 已完成的子任务数。
+    public int CompletedCount {
+        get {
+            lock (this) {
+                if (this.isDisposed) { return 0; }
+                int done = 0;
+                for (int i = 0; i < this.children.Count; i = i + 1) {
+                    if (Task.IsDone(this.children[i]) != 0) {
+                        done = done + 1;
+                    }
+                }
+                return done;
+            }
+        }
+    }
+
+    // 是否已被请求取消。
+    public bool IsCancelled {
+        get {
+            lock (this) {
+                return this.isCancelled;
+            }
+        }
+    }
+
+    // 获取所有子任务句柄列表副本。
+    public List<long> GetChildren() {
+        List<long> list = new List<long>();
+        lock (this) {
+            if (this.isDisposed) { return list; }
+            for (int i = 0; i < this.children.Count; i = i + 1) {
+                list.Add(this.children[i]);
+            }
+        }
+        return list;
+    }
+
+    // 广播取消组内所有子任务。
+    public void CancelAll() {
+        List<long> targets = null;
+        lock (this) {
+            this.isCancelled = true;
+            if (this.isDisposed) { return; }
+            if (this.children.Count > 0) {
+                targets = new List<long>();
+                for (int i = 0; i < this.children.Count; i = i + 1) {
+                    targets.Add(this.children[i]);
+                }
+            }
+        }
+
+        if (targets != null) {
+            for (int i = 0; i < targets.Count; i = i + 1) {
+                Task.Cancel(targets[i]);
+            }
+        }
+    }
+
+    // 挂起等待所有子任务完成。
+    // 若设置了超时且超时到期，自动取消所有子任务并返回 false；若在时限内全部完成，返回 true。
+    public async bool WaitAll() {
+        List<long> snapshot = this.GetChildren();
+        if (snapshot.Count == 0) { return true; }
+
+        if (this.timeoutMs > 0) {
+            long waitAllH = Task.Spawn(TaskJoin.WhenAll(snapshot));
+            bool ok = await TaskJoin.WithTimeout(waitAllH, this.timeoutMs);
+            if (!ok) {
+                this.CancelAll();
+                return false;
+            }
+            return true;
+        }
+
+        await TaskJoin.WhenAll(snapshot);
+        return true;
+    }
+
+    public void Dispose() {
+        CancellationTokenRegistration reg = null;
+        List<long> targets = null;
+        lock (this) {
+            if (this.isDisposed) { return; }
+            this.isDisposed = true;
+            this.isCancelled = true;
+            reg = this.parentReg;
+            this.parentReg = null;
+            if (this.children != null && this.children.Count > 0) {
+                targets = this.children;
+                this.children = new List<long>();
+            }
+        }
+        if (reg != null) {
+            reg.Dispose();
+        }
+        if (targets != null) {
+            for (int i = 0; i < targets.Count; i = i + 1) {
+                if (Task.IsDone(targets[i]) == 0) {
+                    Task.Cancel(targets[i]);
+                }
+            }
+        }
+    }
+}

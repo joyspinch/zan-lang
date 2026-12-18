@@ -1,0 +1,126 @@
+using System;
+using System.IO;
+using Zan.IO.Compression;
+
+class Program {
+    static int bad;
+
+    static void Check(bool ok, string label) {
+        if (!ok) { Console.WriteLine("FAIL " + label); bad = bad + 1; }
+    }
+
+    static byte[] CopyOf(byte[] src) {
+        byte[] d = new byte[src.Length];
+        for (int i = 0; i < src.Length; i = i + 1) { d[i] = src[i]; }
+        return d;
+    }
+
+    static void PutU32(byte[] b, int off, long v) {
+        b[off] = (byte)(v & 255);
+        b[off + 1] = (byte)((v >> 8) & 255);
+        b[off + 2] = (byte)((v >> 16) & 255);
+        b[off + 3] = (byte)((v >> 24) & 255);
+    }
+
+    static void PutU16(byte[] b, int off, int v) {
+        b[off] = (byte)(v & 255);
+        b[off + 1] = (byte)((v >> 8) & 255);
+    }
+
+    static byte[] MakeZip() {
+        List<ZipEntry> es = new List<ZipEntry>();
+        ZipEntry a = new ZipEntry("a.txt");
+        a.data = "hello hello hello".ToBytes();
+        es.Add(a);
+        ZipEntry d = new ZipEntry("dir/");
+        d.isDirectory = true;
+        es.Add(d);
+        return Zip.Create(es, 6);
+    }
+
+    static void CheckBudget(int level) {
+        List<ZipEntry> files = new List<ZipEntry>();
+        ZipEntry file = new ZipEntry("sheet.xml");
+        file.data = new byte[9001];
+        for (int j = 0; j < file.data.Length; j = j + 1) { file.data[j] = (byte)(j % 127); }
+        files.Add(file);
+        ZipEntry empty = new ZipEntry("empty");
+        empty.data = new byte[0];
+        files.Add(empty);
+        byte[] data = Zip.Create(files, level);
+        List<ZipEntry> entries = Zip.Read(data);
+        if (entries == null || entries.Count != 2) { throw new Exception("budget fixture"); }
+        Check(Zip.Extract(data, entries[0], 9000) == null, "one byte short");
+        Check(Zip.Extract(data, entries[0], 0) == null, "zero budget");
+        Check(Zip.Extract(data, entries[1], -1) == null, "negative budget");
+        byte[] zero = Zip.Extract(data, entries[1], 0);
+        Check(zero != null && zero.Length == 0, "empty fits");
+        byte[] exact = Zip.Extract(data, entries[0], 9001);
+        Check(exact != null && exact.Length == 9001 && exact[9000] == file.data[9000], "exact budget");
+    }
+
+    static void Main() {
+        CheckBudget(0);
+        CheckBudget(6);
+        byte[] zip = MakeZip();
+        int eocd = zip.Length - 22;
+
+        List<ZipEntry> ok = Zip.Read(zip);
+        Check(ok != null && ok.Count == 2, "roundtrip read");
+
+        byte[] t1 = CopyOf(zip);
+        PutU32(t1, eocd + 16, (long)(((t1[eocd + 16] & 255) | ((t1[eocd + 17] & 255) << 8)
+            | ((t1[eocd + 18] & 255) << 16) | ((t1[eocd + 19] & 255) << 24)) + 30));
+        Check(Zip.Read(t1) == null, "cdpos past end");
+
+        byte[] t2 = CopyOf(zip);
+        PutU32(t2, eocd + 12, 4294967295);          // 0xFFFFFFFF -> -1 as int
+        Check(Zip.Read(t2) == null, "cdsize negative");
+
+        byte[] t3 = CopyOf(zip);
+        PutU32(t3, eocd + 12, 2147483647);
+        Check(Zip.Read(t3) == null, "cdsize huge");
+
+        byte[] t4 = CopyOf(zip);
+        int cdPos = (t4[eocd + 16] & 255) | ((t4[eocd + 17] & 255) << 8)
+            | ((t4[eocd + 18] & 255) << 16) | ((t4[eocd + 19] & 255) << 24);
+        PutU16(t4, cdPos + 28, 32767);              // nameLen
+        Check(Zip.Read(t4) == null, "cd name overruns");
+
+        byte[] t5 = CopyOf(zip);
+        int lho = -1;
+        for (int i = 0; i + 4 <= zip.Length; i = i + 1) {
+            int s = (zip[i] & 255) | ((zip[i + 1] & 255) << 8)
+                | ((zip[i + 2] & 255) << 16) | ((zip[i + 3] & 255) << 24);
+            if (s == 0x04034B50) { lho = i; break; }
+        }
+        Check(lho >= 0, "found local header");
+        if (lho >= 0) {
+            PutU32(t5, lho + 22, 2147483647);       // usize huge
+            Check(Zip.Extract(t5, ok[0]) == null, "extract bomb");
+        }
+
+        byte[] t6 = CopyOf(zip);
+        if (lho >= 0) {
+            PutU32(t6, lho + 18, 2147483647);       // csize huge
+            Check(Zip.Extract(t6, ok[0]) == null, "extract csize overflow");
+        }
+
+        byte[] comp = Deflate.Deflate("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".ToBytes(), 6);
+        Check(Deflate.Inflate(comp, 0, comp.Length, 5) == null, "maxout enforced");
+
+        byte[] cut = new byte[comp.Length - 3];
+        for (int i = 0; i < cut.Length; i = i + 1) { cut[i] = comp[i]; }
+        Check(Deflate.Inflate(cut, 0, cut.Length, 1000) == null, "truncated deflate");
+
+        byte[] junk = new byte[64];
+        int seed = 99;
+        for (int i = 0; i < 64; i = i + 1) {
+            seed = seed * 1103515245 + 12345;
+            junk[i] = (byte)((seed >> 16) & 255);
+        }
+        Check(Deflate.Inflate(junk, 0, junk.Length, 4096) == null, "garbage deflate");
+
+        Console.WriteLine("zip-deflate-bounds-ok: " + Convert.ToString(bad == 0 ? 1 : 0));
+    }
+}

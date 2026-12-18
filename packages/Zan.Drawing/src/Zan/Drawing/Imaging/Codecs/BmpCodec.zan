@@ -1,0 +1,403 @@
+// BmpCodec.zan: Pure-Zan BMP decoder/encoder (16/24/32-bit BI_RGB /
+// BI_BITFIELDS / BI_ALPHABITFIELDS, top-down & bottom-up).
+
+using System;
+
+namespace Zan.Drawing.Imaging.Codecs;
+
+public class BmpCodec {
+    private static int ReadUInt16LE(byte[] data, int offset) {
+        return (data[offset] & 255) | ((data[offset + 1] & 255) << 8);
+    }
+
+    private static uint ReadUInt32LE(byte[] data, int offset) {
+        uint b0 = (uint)(data[offset] & 255);
+        uint b1 = (uint)(data[offset + 1] & 255);
+        uint b2 = (uint)(data[offset + 2] & 255);
+        uint b3 = (uint)(data[offset + 3] & 255);
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+
+    private static int ReadInt32LE(byte[] data, int offset) {
+        return unchecked((int)BmpCodec.ReadUInt32LE(data, offset));
+    }
+
+    private static void WriteUInt16LE(byte[] dst, int offset, int value) {
+        dst[offset] = (byte)(value & 255);
+        dst[offset + 1] = (byte)((value >> 8) & 255);
+    }
+
+    private static void WriteUInt32LE(byte[] dst, int offset, uint value) {
+        dst[offset] = (byte)(value & 255U);
+        dst[offset + 1] = (byte)((value >> 8) & 255U);
+        dst[offset + 2] = (byte)((value >> 16) & 255U);
+        dst[offset + 3] = (byte)((value >> 24) & 255U);
+    }
+
+    private static void AnalyzeMask(uint mask, out int shift, out int bits) {
+        if (mask == 0U) {
+            shift = 0;
+            bits = 0;
+            return;
+        }
+        int s = 0;
+        uint m = mask;
+        while ((m & 1U) == 0U) {
+            m = m >> 1;
+            s = s + 1;
+        }
+        int b = 0;
+        while ((m & 1U) != 0U) {
+            m = m >> 1;
+            b = b + 1;
+        }
+        shift = s;
+        bits = b;
+    }
+
+    private static byte ExtractMaskByte(uint pixel, uint mask, int shift, int bits) {
+        if (bits <= 0) {
+            return (byte)0;
+        }
+        uint val = (pixel & mask) >>> shift;
+        if (bits == 8) {
+            return (byte)(val & 255U);
+        }
+        if (bits > 8) {
+            return (byte)((val >> (bits - 8)) & 255U);
+        }
+        uint maxV = (1U << bits) - 1U;
+        return (byte)((val * 255U + (maxV >> 1)) / maxV);
+    }
+
+    public static bool IsBmp(byte[] data) {
+        if (data == null || data.Length < 54) {
+            return false;
+        }
+        return (data[0] & 255) == 66 && (data[1] & 255) == 77;
+    }
+
+    public static DecodedImage Decode(byte[] data) {
+        if (!BmpCodec.IsBmp(data)) {
+            return null;
+        }
+        uint pixelOffsetU = BmpCodec.ReadUInt32LE(data, 10);
+        uint dibSizeU = BmpCodec.ReadUInt32LE(data, 14);
+        if (dibSizeU < 40U || (long)dibSizeU + 14L > (long)data.Length) {
+            return null;
+        }
+        if (pixelOffsetU > 0x7FFFFFFFU || (int)pixelOffsetU >= data.Length) {
+            return null;
+        }
+        int pixelOffset = (int)pixelOffsetU;
+        int dibSize = (int)dibSizeU;
+
+        int width = BmpCodec.ReadInt32LE(data, 18);
+        int rawHeight = BmpCodec.ReadInt32LE(data, 22);
+        if (rawHeight == 0 || rawHeight < -DecodedImage.MaxDimension || rawHeight > DecodedImage.MaxDimension) {
+            return null;
+        }
+        bool topDown = rawHeight < 0;
+        int height = topDown ? -rawHeight : rawHeight;
+        if (!DecodedImage.CheckDimensions(width, height)) {
+            return null;
+        }
+
+        int planes = BmpCodec.ReadUInt16LE(data, 26);
+        int bpp = BmpCodec.ReadUInt16LE(data, 28);
+        uint comp = BmpCodec.ReadUInt32LE(data, 30);
+        if (planes != 1) {
+            return null;
+        }
+        if (bpp != 16 && bpp != 24 && bpp != 32) {
+            return null;
+        }
+        if (comp != 0U && comp != 3U && comp != 6U) {
+            return null;
+        }
+        if ((comp == 3U || comp == 6U) && bpp != 16 && bpp != 32) {
+            return null;
+        }
+
+        int bytesPerPixel = bpp / 8;
+        long rowBytesL = (long)width * (long)bytesPerPixel;
+        long rowStrideL = ((rowBytesL + 3L) / 4L) * 4L;
+        if (rowStrideL <= 0L || rowStrideL > 2147483647L) {
+            return null;
+        }
+        int rowStride = (int)rowStrideL;
+        if ((long)pixelOffset + rowStrideL * (long)height > (long)data.Length) {
+            return null;
+        }
+
+        uint maskR = 0U;
+        uint maskG = 0U;
+        uint maskB = 0U;
+        uint maskA = 0U;
+        if (comp == 3U || comp == 6U) {
+            int maskOff = 54;
+            int needMasks = comp == 6U ? 4 : 3;
+            if (dibSize >= 56) {
+                needMasks = 4;
+            }
+            if (maskOff + needMasks * 4 > data.Length) {
+                return null;
+            }
+            maskR = BmpCodec.ReadUInt32LE(data, maskOff);
+            maskG = BmpCodec.ReadUInt32LE(data, maskOff + 4);
+            maskB = BmpCodec.ReadUInt32LE(data, maskOff + 8);
+            if (needMasks >= 4) {
+                maskA = BmpCodec.ReadUInt32LE(data, maskOff + 12);
+            }
+        } else if (bpp == 16) {
+            maskR = 0x7C00U;
+            maskG = 0x03E0U;
+            maskB = 0x001FU;
+            maskA = 0U;
+        }
+
+        int shiftR = 0; int bitsR = 0;
+        int shiftG = 0; int bitsG = 0;
+        int shiftB = 0; int bitsB = 0;
+        int shiftA = 0; int bitsA = 0;
+        if (comp == 3U || comp == 6U || bpp == 16) {
+            BmpCodec.AnalyzeMask(maskR, out shiftR, out bitsR);
+            BmpCodec.AnalyzeMask(maskG, out shiftG, out bitsG);
+            BmpCodec.AnalyzeMask(maskB, out shiftB, out bitsB);
+            BmpCodec.AnalyzeMask(maskA, out shiftA, out bitsA);
+        }
+
+        DecodedImage img = new DecodedImage(width, height);
+        byte[] dst = img.Pixels;
+        bool anyNonZeroAlpha = false;
+
+        for (int y = 0; y < height; y = y + 1) {
+            int srcRow = topDown ? y : (height - 1 - y);
+            int srcOff = pixelOffset + srcRow * rowStride;
+            int dstOff = y * width * 4;
+
+            if (comp == 0U && bpp == 24) {
+                for (int x = 0; x < width; x = x + 1) {
+                    int s = srcOff + x * 3;
+                    dst[dstOff] = data[s + 2];
+                    dst[dstOff + 1] = data[s + 1];
+                    dst[dstOff + 2] = data[s];
+                    dst[dstOff + 3] = (byte)255;
+                    dstOff = dstOff + 4;
+                }
+            } else if (comp == 0U && bpp == 32) {
+                for (int x = 0; x < width; x = x + 1) {
+                    int s = srcOff + x * 4;
+                    byte a = data[s + 3];
+                    if (a != 0) {
+                        anyNonZeroAlpha = true;
+                    }
+                    dst[dstOff] = data[s + 2];
+                    dst[dstOff + 1] = data[s + 1];
+                    dst[dstOff + 2] = data[s];
+                    dst[dstOff + 3] = a;
+                    dstOff = dstOff + 4;
+                }
+            } else if (bpp == 16) {
+                for (int x = 0; x < width; x = x + 1) {
+                    uint p = (uint)BmpCodec.ReadUInt16LE(data, srcOff + x * 2);
+                    dst[dstOff] = BmpCodec.ExtractMaskByte(p, maskR, shiftR, bitsR);
+                    dst[dstOff + 1] = BmpCodec.ExtractMaskByte(p, maskG, shiftG, bitsG);
+                    dst[dstOff + 2] = BmpCodec.ExtractMaskByte(p, maskB, shiftB, bitsB);
+                    dst[dstOff + 3] = bitsA > 0
+                        ? BmpCodec.ExtractMaskByte(p, maskA, shiftA, bitsA)
+                        : (byte)255;
+                    dstOff = dstOff + 4;
+                }
+            } else {
+                // 32-bit BI_BITFIELDS / BI_ALPHABITFIELDS
+                for (int x = 0; x < width; x = x + 1) {
+                    uint p = BmpCodec.ReadUInt32LE(data, srcOff + x * 4);
+                    dst[dstOff] = BmpCodec.ExtractMaskByte(p, maskR, shiftR, bitsR);
+                    dst[dstOff + 1] = BmpCodec.ExtractMaskByte(p, maskG, shiftG, bitsG);
+                    dst[dstOff + 2] = BmpCodec.ExtractMaskByte(p, maskB, shiftB, bitsB);
+                    if (bitsA > 0) {
+                        byte a = BmpCodec.ExtractMaskByte(p, maskA, shiftA, bitsA);
+                        if (a != 0) {
+                            anyNonZeroAlpha = true;
+                        }
+                        dst[dstOff + 3] = a;
+                    } else {
+                        dst[dstOff + 3] = (byte)255;
+                    }
+                    dstOff = dstOff + 4;
+                }
+            }
+        }
+
+        // Legacy 32-bit BI_RGB BMPs often leave the unused 4th byte as 0 (XRGB).
+        if (comp == 0U && bpp == 32 && !anyNonZeroAlpha) {
+            int total = width * height * 4;
+            for (int i = 3; i < total; i = i + 4) {
+                dst[i] = (byte)255;
+            }
+        }
+        return img;
+    }
+
+    public static byte[] Encode24(DecodedImage img) {
+        if (img == null || !img.IsValid()) {
+            return null;
+        }
+        DecodedImage straight = img;
+        if (img.IsPremultiplied) {
+            straight = img.Clone();
+            straight.UnpremultiplyAlpha();
+        }
+        int w = straight.Width;
+        int h = straight.Height;
+        int rowStride = ((w * 3 + 3) / 4) * 4;
+        long imageSizeL = (long)rowStride * (long)h;
+        long fileSizeL = 54L + imageSizeL;
+        if (fileSizeL > DecodedImage.MaxPixelBytes || fileSizeL > 2147483647L) {
+            return null;
+        }
+        byte[] outBuf = new byte[(int)fileSizeL];
+
+        // BITMAPFILEHEADER (14 bytes)
+        outBuf[0] = (byte)66; // 'B'
+        outBuf[1] = (byte)77; // 'M'
+        BmpCodec.WriteUInt32LE(outBuf, 2, (uint)fileSizeL);
+        BmpCodec.WriteUInt32LE(outBuf, 10, 54U);
+
+        // BITMAPINFOHEADER (40 bytes)
+        BmpCodec.WriteUInt32LE(outBuf, 14, 40U);
+        BmpCodec.WriteUInt32LE(outBuf, 18, (uint)w);
+        BmpCodec.WriteUInt32LE(outBuf, 22, (uint)h);
+        BmpCodec.WriteUInt16LE(outBuf, 26, 1);
+        BmpCodec.WriteUInt16LE(outBuf, 28, 24);
+        BmpCodec.WriteUInt32LE(outBuf, 30, 0U);
+        BmpCodec.WriteUInt32LE(outBuf, 34, (uint)imageSizeL);
+        BmpCodec.WriteUInt32LE(outBuf, 38, 2835U); // 72 DPI
+        BmpCodec.WriteUInt32LE(outBuf, 42, 2835U);
+
+        byte[] src = straight.Pixels;
+        for (int y = 0; y < h; y = y + 1) {
+            int srcOff = (h - 1 - y) * w * 4;
+            int dstOff = 54 + y * rowStride;
+            for (int x = 0; x < w; x = x + 1) {
+                outBuf[dstOff] = src[srcOff + 2];
+                outBuf[dstOff + 1] = src[srcOff + 1];
+                outBuf[dstOff + 2] = src[srcOff];
+                srcOff = srcOff + 4;
+                dstOff = dstOff + 3;
+            }
+        }
+        return outBuf;
+    }
+
+    public static byte[] Encode32(DecodedImage img) {
+        if (img == null || !img.IsValid()) {
+            return null;
+        }
+        DecodedImage straight = img;
+        if (img.IsPremultiplied) {
+            straight = img.Clone();
+            straight.UnpremultiplyAlpha();
+        }
+        int w = straight.Width;
+        int h = straight.Height;
+        int rowStride = w * 4;
+        long imageSizeL = (long)rowStride * (long)h;
+        long fileSizeL = 54L + imageSizeL;
+        if (fileSizeL > DecodedImage.MaxPixelBytes || fileSizeL > 2147483647L) {
+            return null;
+        }
+        byte[] outBuf = new byte[(int)fileSizeL];
+
+        // BITMAPFILEHEADER (14 bytes)
+        outBuf[0] = (byte)66;
+        outBuf[1] = (byte)77;
+        BmpCodec.WriteUInt32LE(outBuf, 2, (uint)fileSizeL);
+        BmpCodec.WriteUInt32LE(outBuf, 10, 54U);
+
+        // BITMAPINFOHEADER (40 bytes)
+        BmpCodec.WriteUInt32LE(outBuf, 14, 40U);
+        BmpCodec.WriteUInt32LE(outBuf, 18, (uint)w);
+        BmpCodec.WriteUInt32LE(outBuf, 22, (uint)h);
+        BmpCodec.WriteUInt16LE(outBuf, 26, 1);
+        BmpCodec.WriteUInt16LE(outBuf, 28, 32);
+        BmpCodec.WriteUInt32LE(outBuf, 30, 0U);
+        BmpCodec.WriteUInt32LE(outBuf, 34, (uint)imageSizeL);
+        BmpCodec.WriteUInt32LE(outBuf, 38, 2835U);
+        BmpCodec.WriteUInt32LE(outBuf, 42, 2835U);
+
+        byte[] src = straight.Pixels;
+        for (int y = 0; y < h; y = y + 1) {
+            int srcOff = (h - 1 - y) * w * 4;
+            int dstOff = 54 + y * rowStride;
+            for (int x = 0; x < w; x = x + 1) {
+                outBuf[dstOff] = src[srcOff + 2];
+                outBuf[dstOff + 1] = src[srcOff + 1];
+                outBuf[dstOff + 2] = src[srcOff];
+                outBuf[dstOff + 3] = src[srcOff + 3];
+                srcOff = srcOff + 4;
+                dstOff = dstOff + 4;
+            }
+        }
+        return outBuf;
+    }
+
+    public static byte[] Encode32Bitfields(DecodedImage img) {
+        if (img == null || !img.IsValid()) {
+            return null;
+        }
+        DecodedImage straight = img;
+        if (img.IsPremultiplied) {
+            straight = img.Clone();
+            straight.UnpremultiplyAlpha();
+        }
+        int w = straight.Width;
+        int h = straight.Height;
+        int headerSize = 14 + 108; // BITMAPFILEHEADER + BITMAPV4HEADER
+        int rowStride = w * 4;
+        long imageSizeL = (long)rowStride * (long)h;
+        long fileSizeL = (long)headerSize + imageSizeL;
+        if (fileSizeL > DecodedImage.MaxPixelBytes || fileSizeL > 2147483647L) {
+            return null;
+        }
+        byte[] outBuf = new byte[(int)fileSizeL];
+
+        outBuf[0] = (byte)66;
+        outBuf[1] = (byte)77;
+        BmpCodec.WriteUInt32LE(outBuf, 2, (uint)fileSizeL);
+        BmpCodec.WriteUInt32LE(outBuf, 10, (uint)headerSize);
+
+        BmpCodec.WriteUInt32LE(outBuf, 14, 108U);
+        BmpCodec.WriteUInt32LE(outBuf, 18, (uint)w);
+        BmpCodec.WriteUInt32LE(outBuf, 22, (uint)h);
+        BmpCodec.WriteUInt16LE(outBuf, 26, 1);
+        BmpCodec.WriteUInt16LE(outBuf, 28, 32);
+        BmpCodec.WriteUInt32LE(outBuf, 30, 3U); // BI_BITFIELDS
+        BmpCodec.WriteUInt32LE(outBuf, 34, (uint)imageSizeL);
+        BmpCodec.WriteUInt32LE(outBuf, 38, 2835U);
+        BmpCodec.WriteUInt32LE(outBuf, 42, 2835U);
+        // Channel masks: R, G, B, A
+        BmpCodec.WriteUInt32LE(outBuf, 54, 0x00FF0000U);
+        BmpCodec.WriteUInt32LE(outBuf, 58, 0x0000FF00U);
+        BmpCodec.WriteUInt32LE(outBuf, 62, 0x000000FFU);
+        BmpCodec.WriteUInt32LE(outBuf, 66, 0xFF000000U);
+        // LCS_sRGB ("sRGB")
+        BmpCodec.WriteUInt32LE(outBuf, 70, 0x73524742U);
+
+        byte[] src = straight.Pixels;
+        for (int y = 0; y < h; y = y + 1) {
+            int srcOff = (h - 1 - y) * w * 4;
+            int dstOff = headerSize + y * rowStride;
+            for (int x = 0; x < w; x = x + 1) {
+                outBuf[dstOff] = src[srcOff + 2];
+                outBuf[dstOff + 1] = src[srcOff + 1];
+                outBuf[dstOff + 2] = src[srcOff];
+                outBuf[dstOff + 3] = src[srcOff + 3];
+                srcOff = srcOff + 4;
+                dstOff = dstOff + 4;
+            }
+        }
+        return outBuf;
+    }
+}

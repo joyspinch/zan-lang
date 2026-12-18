@@ -1,0 +1,181 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Pptx;
+using Zan.IO.Compression;
+using Zan.Office.Core;
+
+namespace PptxPackageSaveTest;
+
+public static class Program {
+    private static int failures = 0;
+
+    private static void Check(bool ok, string label) {
+        if (!ok) {
+            failures = failures + 1;
+            Console.WriteLine("FAIL " + label);
+        }
+    }
+
+    private static void AddChart(Slide slide, string title) {
+        List<string> names = new List<string>();
+        names.Add("A"); names.Add("B");
+        List<double> values = new List<double>();
+        values.Add(1.0); values.Add(3.0);
+        slide.AddChart(PptChartKind.Pie, title, names, values, 10000, 10000, 6000000, 3200000);
+    }
+
+    private static bool SameBytes(byte[] left, byte[] right) {
+        if (left == null || right == null || left.Length != right.Length) { return false; }
+        for (int i = 0; i < left.Length; i = i + 1) {
+            if (left[i] != right[i]) { return false; }
+        }
+        return true;
+    }
+
+    private static void Verify(byte[] bytes, PptxPackage original) {
+        PptxReader reader = new PptxReader();
+        Presentation loaded = reader.Load(bytes);
+        Check(loaded != null && loaded.slides.Count == 4, "reopen");
+        if (loaded == null || loaded.slides.Count != 4) { return; }
+        PptxPackage pkg = reader.package;
+        string first = "ppt/slides/slide1.xml";
+        string third = "ppt/slides/slide3.xml";
+        Check(pkg.slidePaths[0] == third && pkg.slidePaths[1] == first, "reordered paths");
+        Check(pkg.slidePaths[2] == "ppt/slides/slide4.xml" && pkg.slidePaths[3] == "ppt/slides/slide5.xml", "new paths");
+        Check(!pkg.HasPart("ppt/slides/slide2.xml") && !pkg.HasPart("ppt/slides/_rels/slide2.xml.rels"), "deleted slide");
+        Check(!pkg.HasPart("ppt/notesSlides/notesSlide2.xml") &&
+              !pkg.HasPart("ppt/notesSlides/_rels/notesSlide2.xml.rels"), "deleted notes");
+        string rid = original.RelId(original.presentationPath, third);
+        Check(rid.Length > 0 && pkg.RelId(pkg.presentationPath, third) == rid, "original id");
+        Check(loaded.slides[0].notesText == "edited" && loaded.slides[2].notesText == "copy", "note content");
+        Check(loaded.slides[0].notesPartPath == "ppt/notesSlides/notesSlide3.xml" &&
+              loaded.slides[2].notesPartPath == "ppt/notesSlides/notesSlide1.xml", "sparse note paths");
+        string chart = "ppt/charts/chart1.xml";
+        Check(SameBytes(original.PartBytes(chart), pkg.PartBytes(chart)), "unchanged chart");
+        Check(pkg.HasPart("ppt/charts/chart2.xml") && pkg.RelId(pkg.slidePaths[3], "ppt/charts/chart2.xml").Length > 0, "new chart");
+        Check(loaded.masters.Count == 1 && loaded.layouts.Count == 1, "master and layout");
+    }
+
+    private static void CheckSharedParts(byte[] data, PptxReader reader) {
+        List<ZipEntry> entries = Zip.Read(data);
+        if (entries == null) { Check(false, "archive"); return; }
+        int charts = 0;
+        for (int i = 0; i < entries.Count; i = i + 1) {
+            if (entries[i].name.StartsWith("ppt/charts/")) { charts = charts + 1; }
+        }
+        Check(charts == 2, "one part per chart object");
+        Presentation p = reader.Load(data);
+        if (p == null || p.slides.Count != 2) { Check(false, "shared reopen"); return; }
+        PptxPackage pkg = reader.package;
+        string first = pkg.slidePaths[0];
+        string second = pkg.slidePaths[1];
+        string shared = "ppt/charts/chart1.xml";
+        string other = "ppt/charts/chart2.xml";
+        Check(pkg.RelId(first, shared).Length > 0 && pkg.RelId(second, shared).Length > 0, "shared chart links");
+        Check(pkg.RelId(first, other).Length > 0 && pkg.RelId(second, other).Length == 0, "distinct identical chart");
+        Check(p.images.Count == 1 && p.slides[1].shapes.Count == 3, "repeated pictures");
+        Check(pkg.RelId(second, "ppt/media/reused.png").Length > 0, "image link");
+        Check(p.layouts.Count == 2 && p.slides[0].layoutId == p.layouts[1].id &&
+              p.slides[1].layoutId == p.layouts[0].id, "layout lookup and fallback");
+    }
+
+    private static void TestSharedParts() {
+        Presentation seed = new Presentation();
+        PptSlideLayout a = new PptSlideLayout();
+        PptSlideLayout b = new PptSlideLayout();
+        a.id = 2147483651L;
+        b.id = 2147483659L;
+        seed.layouts.Add(a);
+        seed.layouts.Add(b);
+        seed.AddSlide();
+        seed.AddSlide();
+        PptxWriter writer = new PptxWriter();
+        PptxReader reader = new PptxReader();
+        Presentation p = reader.Load(writer.Save(seed));
+        if (p == null || p.slides.Count != 2) { Check(false, "shared seed"); return; }
+        writer.package = reader.package;
+        p.slides[0].layoutId = b.id;
+        p.slides[1].layoutId = 999L;
+        AddChart(p.slides[0], "same");
+        AddChart(p.slides[0], "same");
+        p.slides[1].shapes.Add(p.slides[0].shapes[0]);
+        string path = "ppt/media/reused.png";
+        // 1 × 1 RGB PNG
+        p.AddImage(path, "image/png", new byte[] {
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68,
+            82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144,
+            119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 168,
+            229, 49, 7, 0, 1, 202, 0, 193, 206, 157, 222, 159, 0, 0, 0,
+            0, 73, 69, 78, 68, 174, 66, 96, 130
+        });
+        p.slides[1].AddPicture(0, 0, 1000, 1000, path);
+        p.slides[1].AddPicture(1000, 0, 1000, 1000, path);
+        StringBuilder before = new StringBuilder();
+        Check(new PptxWriter().ShapeXml(before, p.slides[1].shapes[1], 1, p) == 2, "standalone image");
+        CheckSharedParts(writer.Save(p), reader);
+        writer.package = null;
+        StringBuilder after = new StringBuilder();
+        Check(writer.ShapeXml(after, p.slides[1].shapes[1], 1, p) == 2 && before.ToString() == after.ToString(), "standalone after save");
+        Check(writer.ShapeXml(after, p.slides[0].shapes[0], 2, p) == 2, "standalone chart needs a package path");
+        CheckSharedParts(writer.Save(p), reader);
+
+        // 公开列表可在两次保存间被原地修改，索引必须随之更新。
+        PptSlideLayout tmp = p.layouts[0];
+        p.layouts[0] = p.layouts[1];
+        p.layouts[1] = tmp;
+        p.images.Clear();
+        p.slides[0].shapes.RemoveAt(1);
+        Presentation edited = reader.Load(writer.Save(p));
+        Check(edited != null && edited.slides[0].layoutId == b.id && edited.slides[1].layoutId == b.id, "reindexed layouts");
+        Check(edited != null && edited.images.Count == 0 && edited.slides[1].shapes.Count == 1, "removed image");
+        Check(!reader.package.HasPart("ppt/charts/chart2.xml"), "removed chart");
+    }
+
+    private static void TestPartPaths() {
+        string canonical = "ppt/media/图表.v2.png";
+        Check(OoxmlPackage.NormalizeSegments(canonical) == canonical, "canonical media");
+        Check(OoxmlPackage.NormalizeSegments("/ppt//media/./图表.v2.png/") == canonical, "extra separators");
+        Check(OoxmlPackage.NormalizeSegments("ppt\\slides\\..\\media\\图表.v2.png") == canonical, "backslash path");
+        Check(OoxmlPackage.NormalizeSegments("ppt/slides/..") == "ppt", "trailing parent");
+        Check(OoxmlPackage.NormalizeSegments("ppt/../../missing") == "", "outside package");
+        Check(OoxmlPackage.NormalizeSegments("./_rels/.rels") == "_rels/.rels", "hidden name");
+        Check(OoxmlPackage.ResolveTarget("ppt/slides/slide1.xml", "../media/图表.v2.png") == canonical, "relative image");
+    }
+
+    static int Main() {
+        Presentation seed = new Presentation();
+        AddChart(seed.AddSlide(), "first");
+        seed.AddSlide().notesText = "deleted";
+        seed.AddSlide().notesText = "keep";
+        PptxWriter writer = new PptxWriter();
+        PptxReader reader = new PptxReader();
+        Presentation pres = reader.Load(writer.Save(seed));
+        if (pres == null || pres.slides.Count != 3) { return 1; }
+        writer.package = reader.package;
+        pres.slides.RemoveAt(1);
+        Slide first = pres.slides[0];
+        pres.slides[0] = pres.slides[1];
+        pres.slides[1] = first;
+        pres.slides[0].notesText = "edited";
+        pres.slides[0].notesDirty = true;
+        Slide copy = pres.AddSlide();
+        copy.origPartPath = first.origPartPath;
+        copy.notesText = "copy";
+        copy.notesDirty = true;
+        AddChart(pres.AddSlide(), "new");
+        Verify(writer.Save(pres), reader.package);
+        Verify(writer.Save(pres), reader.package);
+
+        // 编号超过四位仍须唯一。直接测分配器，避免创建上万个真实 ZIP 部件。
+        PptxPartPaths paths = new PptxPartPaths(reader.package);
+        string last = "";
+        for (int i = 0; i < 9998; i = i + 1) { last = paths.Allocate("", "ppt/slides/slide"); }
+        Check(last == "ppt/slides/slide10001.xml", "no path ceiling");
+        TestSharedParts();
+        TestPartPaths();
+        if (failures != 0) { return 1; }
+        Console.WriteLine("pptx package save ok");
+        return 0;
+    }
+}

@@ -1,0 +1,129 @@
+using System;
+using System.IO;
+using Zan.Xml;
+using Zan.Data;
+using Zan.Data.Orm;
+using Zan.IO;
+
+class Program {
+    static bool ExpectXmlFail(string xml) {
+        try {
+            XmlDocument.Parse(xml);
+            return false;
+        } catch (XmlException ex) {
+            return true;
+        }
+    }
+
+    static bool ExpectDialectFail(int provider, string ident) {
+        try {
+            Dialect.QuoteIdentifier(provider, ident);
+            return false;
+        } catch (Exception ex) {
+            return true;
+        }
+    }
+
+    static bool ExpectFragFail(string frag) {
+        try {
+            QueryBuilder.RequireSafeSqlFragment(frag);
+            return false;
+        } catch (Exception ex) {
+            return true;
+        }
+    }
+
+    static bool ExpectDdlFail(string ddl) {
+        try {
+            QueryBuilder.RequireDdlType(ddl);
+            return false;
+        } catch (Exception ex) {
+            return true;
+        }
+    }
+
+    static void Main() {
+        // 1. XML security boundaries
+        Console.WriteLine("xml_bad_dt_prefix=" + Program.ExpectXmlFail("<!Dummy><r/>"));
+        Console.WriteLine("xml_bad_dt_nospace=" + Program.ExpectXmlFail("<!DOCTYPEr><r/>"));
+        Console.WriteLine("xml_dt_after_root=" + Program.ExpectXmlFail("<r/><!DOCTYPE r>"));
+        Console.WriteLine("xml_dt_dup=" + Program.ExpectXmlFail("<!DOCTYPE r><!DOCTYPE r><r/>"));
+        Console.WriteLine("xml_dt_unmatched_rb=" + Program.ExpectXmlFail("<!DOCTYPE r [ ] ]><r/>"));
+
+        string deepDt = "<!DOCTYPE r ";
+        for (int i = 0; i < 66; i = i + 1) { deepDt = deepDt + "["; }
+        for (int i = 0; i < 66; i = i + 1) { deepDt = deepDt + "]"; }
+        deepDt = deepDt + "><r/>";
+        Console.WriteLine("xml_dt_deep=" + Program.ExpectXmlFail(deepDt));
+
+        Console.WriteLine("xml_text_cdata_end_fast=" + Program.ExpectXmlFail("<r>hello]]>world</r>"));
+        Console.WriteLine("xml_text_cdata_end_esc=" + Program.ExpectXmlFail("<r>a&amp;b]]>c</r>"));
+        Console.WriteLine("xml_decl_after_comment=" + Program.ExpectXmlFail("<!-- c --><?xml version=\"1.0\"?><r/>"));
+        Console.WriteLine("xml_decl_dup=" + Program.ExpectXmlFail("<?xml version=\"1.0\"?><?xml version=\"1.0\"?><r/>"));
+        Console.WriteLine("xml_dt_raw_lower=" + XmlDocument.IsValidDoctypeRaw("<!doctype r>"));
+        Console.WriteLine("xml_dt_raw_valid=" + XmlDocument.IsValidDoctypeRaw("<!DOCTYPE r>"));
+
+        int savedMaxAttrs = XmlParser.MaxTotalAttributes;
+        bool attrCapHit = false;
+        try {
+            XmlParser.MaxTotalAttributes = 3;
+            attrCapHit = Program.ExpectXmlFail("<r a=\"1\" b=\"2\"><c d=\"3\" e=\"4\"/></r>");
+        } finally {
+            XmlParser.MaxTotalAttributes = savedMaxAttrs;
+        }
+        Console.WriteLine("xml_total_attr_cap=" + attrCapHit);
+
+        XmlDocument validDoc = XmlDocument.Parse("<?xml version=\"1.0\"?><!DOCTYPE r><r a=\"1\"><c>ok &amp; fine</c></r>");
+        XmlNode vRoot = validDoc.RootElement();
+        XmlNode vChild = vRoot != null ? vRoot.Element("c") : null;
+        Console.WriteLine("xml_valid_ok=" + (vChild != null ? vChild.InnerText() : ""));
+
+        // 2. SQL / ORM security boundaries
+        string nulIdent = "users" + Convert.ToChar(0) + "x";
+        string quotedNul = "\"users" + Convert.ToChar(0) + "x\"";
+        string nlIdent = "users\nDROP";
+        Console.WriteLine("sql_ident_nul=" + Program.ExpectDialectFail(DbProvider.SQLite, nulIdent));
+        Console.WriteLine("sql_ident_quoted_nul=" + Program.ExpectDialectFail(DbProvider.SQLite, quotedNul));
+        Console.WriteLine("sql_ident_nl=" + Program.ExpectDialectFail(DbProvider.MySQL, nlIdent));
+        Console.WriteLine("sql_ident_ok=" + Dialect.QuoteIdentifier(DbProvider.SQLite, "order"));
+
+        Console.WriteLine("sql_frag_unbal_close=" + Program.ExpectFragFail("1=1) OR (1=1"));
+        Console.WriteLine("sql_frag_unbal_open=" + Program.ExpectFragFail("COUNT(id > 1"));
+        Console.WriteLine("sql_frag_bal_ok=" + (QueryBuilder.RequireSafeSqlFragment("COUNT(id) > 1") == "COUNT(id) > 1"));
+
+        Console.WriteLine("sql_ddl_unclosed_quote=" + Program.ExpectDdlFail("VARCHAR(10) ' OR 1=1"));
+        Console.WriteLine("sql_ddl_unbal_paren=" + Program.ExpectDdlFail("VARCHAR(10))"));
+        Console.WriteLine("sql_ddl_valid=" + (QueryBuilder.RequireDdlType("ENUM('a', 'b')") == "ENUM('a', 'b')"));
+
+        QueryBuilder qb = QueryBuilder.From("users").WhereEq("role", "admin");
+        List<string> big = new List<string>();
+        for (int i = 0; i < 2001; i = i + 1) { big.Add("v"); }
+        bool overInCaught = false;
+        try {
+            qb.WhereIn("name", big);
+        } catch (ArgumentException ex) {
+            overInCaught = true;
+        }
+        Console.WriteLine("sql_wherein_cap=" + overInCaught + " params_preserved=" + (qb.SelectParams().Count() == 1));
+
+        // 3. Filesystem / IO security boundaries
+        string nulPath = "/app/ok" + Convert.ToChar(0) + "/../../etc/passwd";
+        Console.WriteLine("fs_isunder_nul=" + Path.IsUnder("/app", nulPath));
+        Console.WriteLine("fs_isunder_unc_vs_root=" + Path.IsUnder("/", "//evil/share"));
+        Console.WriteLine("fs_isunder_unc_ok=" + Path.IsUnder("//srv/share", "//srv/share/sub/file.txt"));
+        Console.WriteLine("fs_isunder_normal=" + Path.IsUnder("/app/data", "/app/data/sub/a.txt"));
+
+        IniFile ini = new IniFile();
+        ini.SetString("cfg", "a=1", "val1");
+        ini.SetString("cfg", "[evil]", "val2");
+        ini.SetString("cfg", ";comment", "val3");
+        string iniText = ini.ToText();
+        IniFile reparsed = IniFile.Parse(iniText);
+        Console.WriteLine("ini_sections=" + reparsed.EnumSections().Count);
+        Console.WriteLine("ini_key_eq_sanitized=" + reparsed.GetString("cfg", "a1", ""));
+        Console.WriteLine("ini_key_bracket_sanitized=" + reparsed.GetString("cfg", "evil]", ""));
+        Console.WriteLine("ini_key_comment_sanitized=" + reparsed.GetString("cfg", "comment", ""));
+
+        Console.WriteLine("round13_sec_ok");
+    }
+}

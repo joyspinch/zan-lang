@@ -1,0 +1,159 @@
+using System;
+using System.Numerics;
+
+namespace Zan.Game.Render3D.Modeling.Strands;
+
+// Ordered from root to tip. Width and depth are radii in model units.
+public struct StrandKnot3D {
+    public Vector3 Center;
+    public float Width, Depth, Roll;
+    public StrandKnot3D(Vector3 center, float width, float depth, float rollRadians) {
+        Center=center; Width=width; Depth=depth; Roll=rollRadians;
+    }
+}
+
+// A swept elliptical grid. Duplicate the UV seam but share its shading normal.
+// The ends stay open so the root can enter a scalp, cuff or other attachment.
+public sealed class Strand3D {
+    public int Sides { get; private set; }
+    public int Rows { get; private set; }
+    public Vector3[] Centers { get; private set; }
+    public Vector3[] Positions { get; private set; }
+    public Vector3[] Normals { get; private set; }
+    public float[] Along { get; private set; }
+
+    private static Vector3 Unit(Vector3 v) {
+        float len=v.Length();
+        if (!(len>1.0e-8f) || !float.IsFinite(len)) { throw new ArgumentException("Degenerate strand frame"); }
+        return Vector3.Multiply(v,1.0f/len);
+    }
+    private static Vector3 Offset(Vector3 a, Vector3 b, float k) {
+        return Vector3.Add(a,Vector3.Multiply(b,k));
+    }
+    // Cubic Hermite tangents use the two adjacent unit directions. Scaling by
+    // the local chord avoids overshoot when the artist clusters control points.
+    private static Vector3 Direction(StrandKnot3D[] knots, int i) {
+        Vector3 here=knots[i].Center;
+        Vector3 v=Vector3.Zero;
+        if (i>0) { v=Unit(Vector3.Subtract(here,knots[i-1].Center)); }
+        if (i+1<knots.Length) { v=Vector3.Add(v,Unit(Vector3.Subtract(knots[i+1].Center,here))); }
+        return Unit(v);
+    }
+    public Strand3D(StrandKnot3D[] knots, Vector3 widthAxis, int steps, int sides) {
+        if (knots==null || knots.Length<2 || knots.Length>4096 || steps<1 || steps>512 || sides<3 || sides>512
+            || ((long)(knots.Length-1)*steps+1)*(sides+1)>1048576) {
+            throw new ArgumentException("Invalid strand dimensions");
+        }
+        for (int i=0; i<knots.Length; i++) {
+            StrandKnot3D k=knots[i];
+            if (!(k.Width>0 && k.Depth>0) || !float.IsFinite(k.Width+k.Depth) || !float.IsFinite(k.Roll)) {
+                throw new ArgumentException("Invalid strand section");
+            }
+        }
+        Sides=sides; Rows=steps*(knots.Length-1);
+        Centers=new Vector3[Rows+1]; Along=new float[Rows+1];
+        Vector3 start=Direction(knots,0);
+        for (int i=0; i<knots.Length-1; i++) {
+            Vector3 a=knots[i].Center, b=knots[i+1].Center;
+            Vector3 end=Direction(knots,i+1);
+            float length=Vector3.Subtract(b,a).Length();
+            for (int j=0; j<steps; j++) {
+                float t=(float)j/steps, s=1.0f-t;
+                Vector3 p=Vector3.Lerp(a,b,t*t*(3.0f-2.0f*t));
+                Centers[i*steps+j]=Offset(Offset(p,start,t*s*s*length),end,-s*t*t*length);
+            }
+            start=end;
+        }
+        Centers[Rows]=knots[knots.Length-1].Center;
+        for (int r=1; r<=Rows; r++) {
+            Along[r]=Along[r-1]+Vector3.Subtract(Centers[r],Centers[r-1]).Length();
+            if (!(Along[r]>Along[r-1]) || !float.IsFinite(Along[r])) { throw new ArgumentException("Invalid strand length"); }
+        }
+        Positions=new Vector3[(Rows+1)*(Sides+1)];
+        Normals=new Vector3[Positions.Length];
+        BuildRings(knots,Unit(widthAxis),steps);
+        BuildNormals();
+    }
+    private void BuildRings(StrandKnot3D[] knots, Vector3 axis, int steps) {
+        Vector3 last=Vector3.Zero;
+        for (int r=0; r<=Rows; r++) {
+            Along[r]/=Along[Rows];
+            Vector3 tangent=Unit(Vector3.Subtract(Centers[Math.Min(r+1,Rows)],Centers[Math.Max(r-1,0)]));
+            if (r==0 && Math.Abs(Vector3.Dot(axis,tangent))>0.9999f) {
+                axis=Math.Abs(tangent.X)<0.8f ? Vector3.UnitX : Vector3.UnitY;
+            }
+            if (r>0) {
+                // Parallel transport by the shortest rotation between tangents.
+                float denom=1.0f+Vector3.Dot(last,tangent);
+                if (denom<0.00001f) { throw new ArgumentException("Strand reverses direction"); }
+                axis=Offset(axis,Vector3.Add(last,tangent),-Vector3.Dot(axis,tangent)/denom);
+            }
+            axis=Unit(Offset(axis,tangent,-Vector3.Dot(axis,tangent)));
+            last=tangent;
+            int i=Math.Min(r/steps,knots.Length-2);
+            StrandKnot3D a=knots[i], b=knots[i+1];
+            float t=(float)(r-i*steps)/steps;
+            float roll=a.Roll*(1.0f-t)+b.Roll*t;
+            Vector3 u=Quaternion.Rotate(axis,Quaternion.FromAxisAngle(tangent,roll));
+            Vector3 v=Vector3.Cross(tangent,u);
+            float width=a.Width+(b.Width-a.Width)*t, depth=a.Depth+(b.Depth-a.Depth)*t;
+            int first=r*(Sides+1);
+            for (int j=0; j<Sides; j++) {
+                double angle=6.283185307179586*j/Sides;
+                Positions[first+j]=Offset(Offset(Centers[r],u,width*(float)Math.Cos(angle)),v,depth*(float)Math.Sin(angle));
+            }
+            Positions[first+Sides]=Positions[first];
+        }
+    }
+    // A secondary guide follows an existing cross-section. Angles are radians,
+    // lift is measured in model units along the surface normal. Variation is
+    // authored at the root and tip so regenerating a different LOD is stable.
+    public Strand3D Branch(float startAngle, float endAngle, float lift, float radius, int sides) {
+        if (!(radius>0 && float.IsFinite(radius) && float.IsFinite(startAngle) && float.IsFinite(endAngle)
+            && float.IsFinite(lift)) || sides<3 || sides>512 || (long)(Rows+1)*(sides+1)>1048576 || Rows>=4096) {
+            throw new ArgumentException("Invalid branch");
+        }
+        StrandKnot3D[] path=new StrandKnot3D[Rows+1];
+        Vector3 axis=Vector3.Zero;
+        for (int r=0; r<=Rows; r++) {
+            float t=Along[r];
+            double a=(1.0-t)*startAngle+t*endAngle;
+            double turn=a/6.283185307179586;
+            double sample=(turn-Math.Floor(turn))*Sides;
+            int j=Math.Min((int)sample,Sides-1), k=r*(Sides+1)+j;
+            float u=(float)(sample-j);
+            Vector3 surface=Vector3.Lerp(Positions[k],Positions[k+1],u);
+            Vector3 normal=Unit(Vector3.Lerp(Normals[k],Normals[k+1],u));
+            if (r==0) { axis=normal; }
+            float width=radius*(1.0f-0.96f*t*t*t);
+            Vector3 center=Offset(surface,normal,lift*(float)Math.Sin(3.141592653589793*t));
+            path[r]=new StrandKnot3D(center,width,width,0);
+        }
+        return new Strand3D(path,axis,1,sides);
+    }
+    // Resample by distance rather than by control point number.
+    public Vector3[] Anchors(int count) {
+        if (count<2 || count>256) { throw new ArgumentOutOfRangeException("count"); }
+        Vector3[] result=new Vector3[count];
+        int row=1;
+        for (int i=0; i<count; i++) {
+            float t=(float)i/(count-1);
+            while (row<Rows && Along[row]<t) { row++; }
+            float f=(t-Along[row-1])/(Along[row]-Along[row-1]);
+            result[i]=Vector3.Lerp(Centers[row-1],Centers[row],f);
+        }
+        return result;
+    }
+    private void BuildNormals() {
+        int pitch=Sides+1;
+        for (int r=0; r<=Rows; r++) {
+            int first=r*pitch;
+            for (int j=0; j<Sides; j++) {
+                Vector3 across=Vector3.Subtract(Positions[first+j+1],Positions[first+(j+Sides-1)%Sides]);
+                Vector3 down=Vector3.Subtract(Positions[Math.Min(r+1,Rows)*pitch+j],Positions[Math.Max(r-1,0)*pitch+j]);
+                Normals[first+j]=Unit(Vector3.Cross(Unit(across),Unit(down)));
+            }
+            Normals[first+Sides]=Normals[first];
+        }
+    }
+}

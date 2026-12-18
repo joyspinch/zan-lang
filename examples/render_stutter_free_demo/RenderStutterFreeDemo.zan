@@ -1,0 +1,470 @@
+// RenderStutterFreeDemo.zan: Zan 2D/3D 通用零卡顿渲染管线独立桌面综合压测入口与离屏基准驱动。
+//
+// 同屏每帧并发驱动三大重负载场景：
+//   1. 100,000 点动态折线图（LTTB 像素列抽稀 + 屏幕空间点标签 O(K) 避让 + 原地零分配波形推进）；
+//   2. 6 张 1024x1024（单张 4 MB 原始像素，共 24 MB）大图异步流式预取与缩放/放大镜合成（零主线程解码阻塞）；
+//   3. UniversalRenderer3D 动态 81 网格 PBR 3D 视口（优先 TryExportGpuTexture -> Canvas.BlitExternalGpuTexture 零拷贝桥接，
+//      Vulkan 可在命令交接前直接写入 BGRA 载荷，其余路径回落到原生位图）。
+//
+// 运行方式：
+//   编译：./build/zanc2_stage2 --auto-stdlib examples/render_stutter_free_demo/*.zan -o build/render_stutter_free_demo
+//   桌面交互模式：./build/render_stutter_free_demo
+//   可见窗口采样：./build/render_stutter_free_demo --window-bench 360
+//   离屏吞吐压测：./build/render_stutter_free_demo --bench 120 --render-thread
+
+using System;
+using System.Diagnostics;
+using System.Threading;
+using Zan.Drawing.Imaging;
+using Zan.Gui;
+using Zan.Gui.Charts;
+using Zan.Gui.Engine.Core;
+using Zan.Gui.Graphics;
+using Zan.Gui.Graphics.Gl;
+using Zan.Gui.Graphics.Gpu;
+using Zan.Gui.Markup.Forms;
+using Zan.Gui.Theme;
+using Zan.Gui.Widget;
+
+namespace RenderStutterFreeDemo;
+
+public static class RenderStutterFreeDemo {
+    private static string DemoCss() {
+        return ".demo-root { width: 100%; height: 100%; background: #0b1120; padding: 12px; gap: 10px; }"
+            + ".demo-topbar { height: 48px; background: #111827; border: 1px solid #1e293b; border-radius: 8px; padding: 0 14px; align-items: center; gap: 12px; flex-shrink: 0; }"
+            + ".demo-title { color: #f8fafc; font-weight: bold; }"
+            + ".demo-badge-cyan { color: #22d3ee; font-weight: bold; }"
+            + ".demo-badge-green { color: #34d399; font-weight: bold; }"
+            + ".demo-badge-amber { color: #fbbf24; }"
+            + ".demo-badge-muted { color: #94a3b8; }"
+            + ".demo-workspace { min-height: 0; gap: 12px; }"
+            + ".demo-left-col { width: 528px; flex-shrink: 0; gap: 12px; min-height: 0; }"
+            + ".demo-right-col { min-width: 0; min-height: 0; background: #111827; border: 1px solid #1e293b; border-radius: 8px; padding: 8px; }"
+            + ".demo-card-3d { height: 432px; flex-shrink: 0; background: #0f172a; border: 1px solid #1e293b; border-radius: 8px; overflow: hidden; }"
+            + ".demo-card-img { min-height: 0; background: #0f172a; border: 1px solid #1e293b; border-radius: 8px; overflow: hidden; }";
+    }
+
+    private static RenderStutterFreeController BuildDesktopUi(bool offscreenBench) {
+        RenderStutterFreeController ctl = new RenderStutterFreeController();
+        Form form = offscreenBench
+            ? Form.CreateOffscreen("Zan 2D/3D Stutter-Free Unified Stress Demo", 1360, 840)
+            : Form.Create("Zan 2D/3D Stutter-Free Unified Stress Demo", 1360, 840);
+        App app = form.GetApp();
+        app.SetReuseBackdropForeground(true);
+        ThemeSettings.Enable(app);
+        ChartSkin.SetCurrent("dark");
+        app.UseAppCss(DemoCss());
+
+        ctl.HostForm = form;
+        ctl.HostApp = app;
+
+        Panel root = Panel.Column();
+        root.AddClass("demo-root");
+        root.Grow();
+
+        Panel topBar = Panel.Row();
+        topBar.AddClass("demo-topbar");
+        Label title = new Label("Zan Stutter-Free 2D/3D Stress Bench");
+        title.AddClass("demo-title");
+        topBar.Add(title);
+
+        ctl.FpsBadge = new Label("Update Hz --");
+        ctl.FpsBadge.AddClass("demo-badge-green");
+        topBar.Add(ctl.FpsBadge);
+
+        ctl.PeakBadge = new Label("Peak --");
+        ctl.PeakBadge.AddClass("demo-badge-cyan");
+        topBar.Add(ctl.PeakBadge);
+
+        ctl.AllocBadge = new Label("Steady Alloc --");
+        ctl.AllocBadge.AddClass("demo-badge-amber");
+        topBar.Add(ctl.AllocBadge);
+
+        ctl.StatusBadge = new Label("Initializing 100k Chart + 6x 4MB Async PNG + Universal 3D...");
+        ctl.StatusBadge.AddClass("demo-badge-muted");
+        ctl.StatusBadge.Grow();
+        topBar.Add(ctl.StatusBadge);
+
+        Button reloadBtn = new Button("Reload 6x 4MB PNGs").Small();
+        reloadBtn.Click.Add(() => {
+            ctl.ImageStream.ResetAndStreamAllAsync();
+            app.RequestRedraw();
+        });
+        topBar.Add(reloadBtn);
+
+        Button burstBtn = new Button("100k Wave Burst").Small();
+        burstBtn.Click.Add(ctl.TriggerWaveBurst);
+        topBar.Add(burstBtn);
+
+        ctl.PauseButton = new Button("Pause Stress").Small().Primary();
+        ctl.PauseButton.Click.Add(ctl.TogglePause);
+        topBar.Add(ctl.PauseButton);
+        root.Add(topBar);
+
+        Panel workspace = Panel.Row();
+        workspace.AddClass("demo-workspace");
+        workspace.Grow();
+
+        Panel leftCol = Panel.Column();
+        leftCol.AddClass("demo-left-col");
+
+        Panel card3d = Panel.Column();
+        card3d.AddClass("demo-card-3d");
+        ctl.Viewport3D = new Universal3DViewportControl(526, 430);
+        ctl.Viewport3D.Grow();
+        card3d.Add(ctl.Viewport3D);
+        leftCol.Add(card3d);
+
+        Panel cardImg = Panel.Column();
+        cardImg.AddClass("demo-card-img");
+        cardImg.Grow();
+        ctl.ImageStream = new AsyncLargeImageStreamControl();
+        ctl.ImageStream.Grow();
+        cardImg.Add(ctl.ImageStream);
+        leftCol.Add(cardImg);
+
+        Panel rightCol = Panel.Column();
+        rightCol.AddClass("demo-right-col");
+        rightCol.Grow();
+        ChartOption opt100k = ctl.Build100kDynamicOption(!offscreenBench);
+        ctl.LineChartHost = new ChartHost(opt100k);
+        ctl.LineChartHost.StaticFrame = true;
+        ctl.LineChartHost.SetTheme("dark");
+        ctl.LineChartHost.Grow();
+        rightCol.Add(ctl.LineChartHost);
+
+        workspace.Add(leftCol);
+        workspace.Add(rightCol);
+        root.Add(workspace);
+        form.Add(root);
+
+        if (!offscreenBench) {
+            form.FrameUpdate(ctl.AdvanceWindowFrame);
+            form.Paint.Add(ctl.ScheduleNextFrame);
+        }
+        return ctl;
+    }
+
+    private static void SortLongs(long[] arr, int count) {
+        for (int i = 0; i < count; i = i + 1) {
+            for (int j = i + 1; j < count; j = j + 1) {
+                if (arr[j] < arr[i]) {
+                    long tmp = arr[i];
+                    arr[i] = arr[j];
+                    arr[j] = tmp;
+                }
+            }
+        }
+    }
+
+    // 仅在计时区间外读取视口内部，排除顶部耗时文字和相邻控件。纯色帧无效。
+    private static uint SampleViewport(RenderStutterFreeController ctl) {
+        Universal3DViewportControl view = ctl.Viewport3D;
+        if (!view.LastFrameSubmitted || view.bw < 32 || view.bh < 64) { return 0U; }
+        int sid = ctl.HostApp.canvas.SurfaceId();
+        uint hash = 2166136261U;
+        uint first = 0U;
+        bool varied = false;
+        for (int row = 1; row <= 10; row = row + 1) {
+            int y = view.by + 40 + (view.bh - 40) * row / 11;
+            for (int col = 1; col <= 16; col = col + 1) {
+                int x = view.bx + view.bw * col / 17;
+                uint pixel = unchecked((uint)GuiRuntime.ReadPixel(sid, x, y));
+                if (row == 1 && col == 1) { first = pixel; }
+                if (pixel != first) { varied = true; }
+                hash = (hash ^ pixel) * 16777619U;
+            }
+        }
+        return varied ? hash : 0U;
+    }
+
+    // 独立校验 GPU RHI 3D->2D 共享纹理 16 槽零拷贝桥接路径的稳态耗时与零回读/零上传不变量
+    private static void VerifyZeroCopyRhiBridge(int frames) {
+        BridgeVerifyMockDevice dev = new BridgeVerifyMockDevice();
+        GuiGlBackend gpu = new GuiGlBackend(true, dev);
+        gpu.Context.DisallowRuntimeReadback = true;
+        GuiSurface dst = new GuiSurface(901, 1360, 840, 0U);
+        gpu.ClearRect(dst, 0, 0, 1360, 840, 0xFF0B1120U);
+
+        gpu.BlitExternalGpuTexture(dst, GpuExternalBackend.Metal, (nint)0x4D544C01, (nint)0x7701, 526, 430, 0U, false, 12, 70, 526, 430);
+        int uploadsBefore = dev.Uploads;
+        long a0 = GC.GetAllocatedBytesForCurrentThread();
+        long t0 = Stopwatch.GetMicroseconds();
+        for (int i = 0; i < frames; i = i + 1) {
+            gpu.BlitExternalGpuTexture(dst, GpuExternalBackend.Metal, (nint)0x4D544C01, (nint)0x7701, 526, 430, 0U, false, 12, 70, 526, 430);
+        }
+        gpu.Flush(dst);
+        long elapsedUs = Stopwatch.GetMicroseconds() - t0;
+        long allocPerFrame = (GC.GetAllocatedBytesForCurrentThread() - a0) / (long)frames;
+        int pixelUploads = dev.Uploads - uploadsBefore;
+
+        Console.WriteLine("[Mock RHI-ZeroCopy-Bridge] imports=" + dev.ExternalImports.ToString()
+            + " | pixelUploads=" + pixelUploads.ToString()
+            + " | readbacks=" + dev.Readbacks.ToString()
+            + " | allocB/frame=" + allocPerFrame.ToString()
+            + " | meanBridgeUs=" + ((double)elapsedUs / (double)frames).ToString("F2"));
+        gpu.Dispose();
+    }
+
+    private static int RunBenchmark(int frames, bool enableRenderThread, bool earlySubmit) {
+        if (frames < 20) { frames = 20; }
+        RenderStutterFreeController ctl = BuildDesktopUi(true);
+        ctl.Viewport3D.EarlySubmit = earlySubmit;
+        ctl.HostForm.KeepOffscreenHost(true);
+
+        if (enableRenderThread && !GuiRuntime.SetRenderThreadEnabled(true)) {
+            Console.WriteLine("RESULT: CHECK (render thread unavailable)");
+            ctl.LineChartHost.Dispose();
+            ctl.Viewport3D.Dispose();
+            ctl.ImageStream.DrainAndCleanup();
+            return 1;
+        }
+
+        // 宿主的 Paint 在子控件遍历前触发，View 的 Paint 在图表绘制后触发。
+        long chartStart = 0L;
+        long chartUs = 0L;
+        ctl.LineChartHost.Paint.Add(() => { chartStart = Stopwatch.GetMicroseconds(); });
+        ctl.LineChartHost.View.Paint.Add(() => {
+            if (chartStart != 0L) { chartUs = Stopwatch.GetMicroseconds() - chartStart; }
+        });
+
+        // 预热 8 帧，让控件树首轮排版、字体字形表与 SoftRaster3D 几何池进入稳态
+        long warmStart = GC.GetAllocatedBytesForCurrentThread();
+        ctl.ImageStream.ResetAndStreamAllAsync();
+        for (int w = 0; w < 8; w = w + 1) {
+            ctl.StepFrameWorkloads(true);
+            ctl.HostApp.RequestRedraw();
+            ctl.HostForm.CaptureSnapshot();
+            GuiRuntime.FlushCommandStream();
+        }
+        if (enableRenderThread) { GuiRuntime.SyncRenderThread(); }
+        long warmBytes = GC.GetAllocatedBytesForCurrentThread() - warmStart;
+        int warmReady = ctl.ImageStream.ReadyCount;
+        uint warmSignature = SampleViewport(ctl);
+        if (enableRenderThread) { GuiRuntime.ResetRenderThreadSyncCount(); }
+
+        long[] frameUs = new long[frames];
+        long[] frameBytes = new long[frames];
+        long sum3dSubmitUs = 0L;
+        long sum3dRenderUs = 0L;
+        long sum3dReadbackUs = 0L;
+        long sum3dPresentUs = 0L;
+        long sumImgPaintUs = 0L;
+        long sumChartMutateUs = 0L;
+        long sumChartPaintUs = 0L;
+        int submitted3D = 0;
+        long sumFlushUs = 0L;
+        long sumReadInFlush = 0L;
+        long slowReadInFlush = 0L;
+        int slow = 0;
+        long slowUpdate = 0L; long slowPaint = 0L; long slowFlush = 0L;
+        long slowImage = 0L; long slow3d = 0L; long slowChart = 0L;
+        long slowSubmit = 0L;
+        long slowReadback = 0L;
+        int midWaveFrame = frames / 3;
+
+        long allocStart = GC.GetAllocatedBytesForCurrentThread();
+        long previousAlloc = allocStart;
+        long wallStartUs = Stopwatch.GetMicroseconds();
+
+        for (int f = 0; f < frames; f = f + 1) {
+            long f0 = Stopwatch.GetMicroseconds();
+            if (f == midWaveFrame) {
+                ctl.ImageStream.ResetAndStreamAllAsync();
+            }
+            if (f == (frames * 2) / 3) {
+                ctl.TriggerWaveBurst();
+            }
+
+            ctl.StepFrameWorkloads(f % 10 == 0);
+            ctl.HostApp.RequestRedraw();
+            long paintStart = Stopwatch.GetMicroseconds();
+            chartStart = 0L;
+            chartUs = 0L;
+            ctl.ImageStream.LastPaintUs = 0L;
+            ctl.Viewport3D.LastRenderUs = 0L;
+            ctl.Viewport3D.LastPresentUs = 0L;
+            ctl.Viewport3D.LastFrameSubmitted = false;
+            ctl.HostForm.CaptureSnapshot();
+            long readBeforeFlush = ctl.Viewport3D.LastReadbackUs;
+            long flushStart = Stopwatch.GetMicroseconds();
+            GuiRuntime.FlushCommandStream();
+            long f1 = Stopwatch.GetMicroseconds();
+
+            // 保留 Flush 的实际耗时，并单列其中与 3D 回读重合的时间。
+            long readInFlush = ctl.Viewport3D.LastReadbackUs - readBeforeFlush;
+            sumReadInFlush += readInFlush;
+            long allocated = GC.GetAllocatedBytesForCurrentThread();
+            frameBytes[f] = allocated - previousAlloc;
+            previousAlloc = allocated;
+            frameUs[f] = f1 - f0;
+            if (f == 0 || frameUs[f] > frameUs[slow]) {
+                slow = f;
+                slowUpdate = paintStart - f0;
+                slowSubmit = ctl.Viewport3D.LastSubmitUs;
+                slowPaint = flushStart - paintStart;
+                slowFlush = f1 - flushStart;
+                slowReadInFlush = readInFlush;
+                slowImage = ctl.ImageStream.LastPaintUs;
+                slow3d = ctl.Viewport3D.LastRenderUs + ctl.Viewport3D.LastPresentUs;
+                slowReadback = ctl.Viewport3D.LastReadbackUs;
+                slowChart = chartUs;
+            }
+            sumFlushUs = sumFlushUs + (f1 - flushStart);
+            if (ctl.Viewport3D.LastFrameSubmitted) { submitted3D = submitted3D + 1; }
+            sum3dSubmitUs += ctl.Viewport3D.LastSubmitUs;
+            sum3dRenderUs = sum3dRenderUs + ctl.Viewport3D.LastRenderUs;
+            sum3dReadbackUs += ctl.Viewport3D.LastReadbackUs;
+            sum3dPresentUs = sum3dPresentUs + ctl.Viewport3D.LastPresentUs;
+            sumImgPaintUs = sumImgPaintUs + ctl.ImageStream.LastPaintUs;
+            sumChartMutateUs = sumChartMutateUs + ctl.LastChartMutateUs;
+            sumChartPaintUs = sumChartPaintUs + chartUs;
+
+        }
+
+        long recordSyncCount = enableRenderThread ? GuiRuntime.RenderThreadSyncCount() : 0L;
+        if (enableRenderThread) { GuiRuntime.SyncRenderThread(); }
+        long wallTotalUs = Stopwatch.GetMicroseconds() - wallStartUs;
+        long totalAllocBytes = GC.GetAllocatedBytesForCurrentThread() - allocStart;
+        uint finalSignature = SampleViewport(ctl);
+        bool viewportChanged = warmSignature != 0U && finalSignature != 0U && warmSignature != finalSignature;
+        if (enableRenderThread) { GuiRuntime.SetRenderThreadEnabled(false); }
+
+        int waitSpins = 0;
+        while (ImageCodec.PendingAsyncCount() > 0 && waitSpins < 500) {
+            Thread.Sleep(2);
+            waitSpins = waitSpins + 1;
+        }
+        ctl.ImageStream.StepAsyncPrefetch(ctl.FrameIndex + 1, false);
+
+        long slowBytes = frameBytes[slow];
+        SortLongs(frameUs, frames);
+        SortLongs(frameBytes, frames);
+        long sumUs = 0L;
+        for (int i = 0; i < frames; i = i + 1) { sumUs = sumUs + frameUs[i]; }
+
+        double meanMs = ((double)sumUs / (double)frames) / 1000.0;
+        double wallFps = wallTotalUs > 0L ? ((double)frames * 1000000.0 / (double)wallTotalUs) : 0.0;
+        double p50Ms = (double)frameUs[frames / 2] / 1000.0;
+        int idx95 = (frames * 95) / 100;
+        if (idx95 >= frames) { idx95 = frames - 1; }
+        int idx99 = (frames * 99) / 100;
+        if (idx99 >= frames) { idx99 = frames - 1; }
+        double p95Ms = (double)frameUs[idx95] / 1000.0;
+        double p99Ms = (double)frameUs[idx99] / 1000.0;
+        double maxMs = (double)frameUs[frames - 1] / 1000.0;
+
+        double mSubmitMs = (double)sum3dSubmitUs / (double)frames / 1000.0;
+        double m3dMs = ((double)sum3dRenderUs / (double)frames) / 1000.0;
+        double m3dPresMs = ((double)sum3dPresentUs / (double)frames) / 1000.0;
+        double mReadMs = (double)sum3dReadbackUs / (double)frames / 1000.0;
+        double mImgMs = ((double)sumImgPaintUs / (double)frames) / 1000.0;
+        double mMutMs = ((double)sumChartMutateUs / (double)frames) / 1000.0;
+        double mChartMs = (double)sumChartPaintUs / (double)frames / 1000.0;
+        double mFlushMs = (double)sumFlushUs / (double)frames / 1000.0;
+        double readInFlushMs = (double)sumReadInFlush / (double)frames / 1000.0;
+        double otherMs = meanMs + readInFlushMs - mSubmitMs - m3dMs - m3dPresMs - mImgMs - mMutMs - mChartMs - mFlushMs;
+        double maxSubmitMs = (double)ctl.ImageStream.MaxPrefetchSubmitUs / 1000.0;
+        long allocPerFrame = totalAllocBytes / (long)frames;
+
+        Console.WriteLine("=== Zan 2D/3D Stutter-Free Unified Desktop Stress Benchmark ===");
+        Console.WriteLine("Resolution       : 1360x840 | Frames=" + frames.ToString()
+            + " | RenderThread=" + (enableRenderThread ? "ON" : "OFF")
+            + " | RenderThreadSyncCalls=" + recordSyncCount.ToString());
+        Console.WriteLine("Workloads        : [1] 100,000-pt Dynamic LTTB Line Chart + Label Culling"
+            + " | [2] 6x 1024x1024 (24MB) Async PNG Stream (cycles=" + ctl.ImageStream.CompletedCycles.ToString()
+            + ", ready=" + ctl.ImageStream.ReadyCount.ToString() + "/6)"
+            + " | [3] UniversalRenderer3D (" + ctl.Viewport3D.BackendLabel() + ", "
+            + ctl.Viewport3D.ActiveMeshCount.ToString() + " PBR meshes, " + ctl.Viewport3D.BridgeLabel() + ")");
+        Console.WriteLine("Throughput       : Sustained FPS = " + wallFps.ToString("F1")
+            + " | UI Mean = " + meanMs.ToString("F2") + " ms"
+            + " | P50 = " + p50Ms.ToString("F2") + " ms"
+            + " | P95 = " + p95Ms.ToString("F2") + " ms"
+            + " | P99 = " + p99Ms.ToString("F2") + " ms"
+            + " | Max = " + maxMs.ToString("F2") + " ms");
+        Console.WriteLine("Slowest UI frame : Index=" + slow + " | UpdateUs=" + slowUpdate + " (3DSubmitUs=" + slowSubmit + ") | PaintUs=" + slowPaint
+            + " (ChartUs=" + slowChart + ", ImageUs=" + slowImage + ", 3DUs=" + (slow3d - slowReadInFlush) + ", ReadbackUs=" + (slowReadback - slowReadInFlush)
+            + ") | FlushUs=" + slowFlush + " (ReadbackInFlushUs=" + slowReadInFlush + ") | AllocBytes=" + slowBytes);
+        Console.WriteLine("Subsystem Split  : 3D-UI = " + (mSubmitMs + m3dMs + m3dPresMs).ToString("F2") + " ms"
+            + " (EarlySubmit=" + mSubmitMs.ToString("F2") + " ms, Render=" + m3dMs.ToString("F2") + " ms"
+            + ", Readback=" + mReadMs.ToString("F2") + " ms, Present=" + (m3dPresMs - mReadMs).ToString("F2") + " ms)"
+            + " | AsyncImg-Blit = " + mImgMs.ToString("F2") + " ms (MaxAsyncSubmitStall = " + maxSubmitMs.ToString("F3") + " ms)"
+            + " | 100k-Mutate = " + mMutMs.ToString("F2") + " ms"
+            + " | Chart-Paint = " + mChartMs.ToString("F2") + " ms"
+            + " | Flush = " + mFlushMs.ToString("F2") + " ms (includes " + readInFlushMs.ToString("F2") + " ms readback)"
+            + " | Other = " + otherMs.ToString("F2") + " ms");
+        Console.WriteLine("UI Allocations   : Warmup = " + warmBytes.ToString() + " B (ready=" + warmReady.ToString() + "/6)"
+            + " | Mean = " + allocPerFrame.ToString() + " B/frame"
+            + " | P50 = " + frameBytes[frames / 2].ToString() + " B/frame"
+            + " | Max = " + frameBytes[frames - 1].ToString() + " B/frame");
+        Console.WriteLine("Memory & Liveness: Warmup+Run = " + (warmBytes + totalAllocBytes).ToString() + " B"
+            + " | 3D-Submitted = " + submitted3D.ToString() + "/" + frames.ToString()
+            + " | ViewportHashes = " + warmSignature.ToString() + "/" + finalSignature.ToString());
+
+        VerifyZeroCopyRhiBridge(frames);
+
+        bool ok = ctl.ImageStream.ReadyCount == AsyncLargeImageStreamControl.TileCount
+            && submitted3D == frames && viewportChanged
+            && (!enableRenderThread || recordSyncCount == 0L);
+
+        ctl.LineChartHost.Dispose();
+        ctl.Viewport3D.Dispose();
+        ctl.ImageStream.DrainAndCleanup();
+        Console.WriteLine(ok ? "RESULT: PASS" : "RESULT: CHECK");
+        return ok ? 0 : 1;
+    }
+
+    public static int Main() {
+        bool bench = false;
+        bool windowBench = false;
+        bool renderThread = false;
+        bool earlySubmit = true;
+        int benchFrames = 120;
+
+        for (int i = 0; i < Environment.ArgCount(); i = i + 1) {
+            string arg = Environment.ArgAt(i);
+            if (arg == "--bench" || arg == "--window-bench") {
+                bench = arg == "--bench";
+                windowBench = !bench;
+                if (i + 1 < Environment.ArgCount()) {
+                    string next = Environment.ArgAt(i + 1);
+                    if (!next.StartsWith("--")) {
+                        if (!int.TryParse(next, out benchFrames)) { return 2; }
+                        i = i + 1;
+                    }
+                }
+            } else if (arg == "--render-thread") {
+                renderThread = true;
+            } else if (arg == "--serial-3d") {
+                earlySubmit = false;
+            }
+        }
+
+        if (bench) {
+            return RunBenchmark(benchFrames, renderThread, earlySubmit);
+        }
+        if (windowBench && (benchFrames < 2 || benchFrames > 1000000)) {
+            Console.WriteLine("--window-bench expects 2 to 1000000 frames");
+            return 2;
+        }
+
+        if (renderThread) {
+            GuiRuntime.SetRenderThreadEnabled(true);
+        }
+        RenderStutterFreeController ctl = BuildDesktopUi(false);
+        try {
+            ctl.ImageStream.ResetAndStreamAllAsync();
+            if (windowBench) { return WindowFrameProbe.Run(ctl, benchFrames); }
+            ctl.HostForm.Run();
+        } finally {
+            if (renderThread) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.SetRenderThreadEnabled(false);
+            }
+            ctl.LineChartHost.Dispose();
+            ctl.Viewport3D.Dispose();
+            ctl.ImageStream.DrainAndCleanup();
+        }
+        return 0;
+    }
+}

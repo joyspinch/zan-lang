@@ -1,0 +1,270 @@
+using System;
+
+namespace Zan.Gui.DataTable;
+
+// 无状态颜色打包与归并排序原语：抽离纯算法逻辑以收窄 DataTable.Sort partial 体积。
+internal static class DataTableSortHelper {
+    // 不透明 0xFFRRGGBB（alpha 高位使其作为 int 常为负）。
+    internal static int Rgb(int r, int g, int b) {
+        return unchecked((int)4278190080) + r * 65536 + g * 256 + b;
+    }
+
+    // 相同 RGB 但带自定义 alpha（用于半透明单元格底色/数据条）。
+    internal static int ColorAlpha(int packed, int a) {
+        int rgb = packed % 16777216;
+        if (rgb < 0) { rgb = rgb + 16777216; }
+        return unchecked(rgb + a * 16777216);
+    }
+
+    // 两个不透明打包颜色的线性混合：(1-num/den)*c0 + (num/den)*c1。
+    internal static int LerpColor(int c0, int c1, int num, int den) {
+        if (den <= 0) { return c0; }
+        if (num < 0) { num = 0; }
+        if (num > den) { num = den; }
+        int rgb0 = c0 % 16777216;
+        if (rgb0 < 0) { rgb0 = rgb0 + 16777216; }
+        int rgb1 = c1 % 16777216;
+        if (rgb1 < 0) { rgb1 = rgb1 + 16777216; }
+        int r0 = (rgb0 / 65536) % 256;
+        int g0 = (rgb0 / 256) % 256;
+        int b0 = rgb0 % 256;
+        int r1 = (rgb1 / 65536) % 256;
+        int g1 = (rgb1 / 256) % 256;
+        int b1 = rgb1 % 256;
+        int r = r0 + (r1 - r0) * num / den;
+        int g = g0 + (g1 - g0) * num / den;
+        int b = b0 + (b1 - b0) * num / den;
+        return DataTableSortHelper.Rgb(r, g, b);
+    }
+
+    // 普通列的归并排序与增量定位共用取值规则，避免通过格式化文本比较数值。
+    internal static int KeyKind(DataColumn col) {
+        if (col.isDate || col.isBool) { return 1; }
+        if (!col.numeric) { return 0; }
+        return col.decimals > 0 ? 2 : 1;
+    }
+
+    internal static int IntegerKey(DataColumn col, DataSource src, int row, int sc) {
+        if (col.isDate) { return src.CellDay(row, sc, col.dateOrder); }
+        if (col.isBool) { return src.CellBool(row, sc) ? 1 : 0; }
+        return src.CellNum(row, sc);
+    }
+
+    // 稠密整数和少量重复文本用稳定计数排序。键范围过宽时复用已提取的键归并。
+    internal static bool TryCountOrder(List<int> order, int kind, int dir, List<int> numbers,
+                                       List<double> reals, List<string> texts, QueryRequestToken token, int length = -1) {
+        int n = length < 0 ? order.Count : length;
+        int minimum = 0;
+        int size = 0;
+        if (kind == 0) {
+            Dict<string, int> ranks = new Dict<string, int>();
+            List<string> unique = new List<string>();
+            for (int i = 0; i < n; i++) {
+                if ((i & 4095) == 0 && token != null && token.IsCancelled()) { return true; }
+                string text = texts[i];
+                if (text == null) { return false; }
+                if (!ranks.ContainsKey(text)) {
+                    if (unique.Count >= 1024) { return false; }
+                    ranks[text] = 0;
+                    unique.Add(text);
+                }
+            }
+            size = unique.Count;
+            if (size <= 1) { return true; }
+            DataTableSortHelper.SortStr(unique);
+            for (int i = 0; i < size; i++) { ranks[unique[i]] = i; }
+            for (int i = 0; i < n; i++) {
+                if ((i & 4095) == 0 && token != null && token.IsCancelled()) { return true; }
+                numbers.Add(ranks[texts[i]]);
+            }
+        } else {
+            int maximum = 0;
+            int limit = Math.Min(n, 262144);
+            for (int i = 0; i < n; i++) {
+                if ((i & 4095) == 0 && token != null && token.IsCancelled()) { return true; }
+                if (kind == 2) {
+                    double value = reals[i];
+                    if (value != value || value < -2147483648.0 || value > 2147483647.0 || value != (double)(int)value) { return false; }
+                    numbers.Add((int)value);
+                }
+                int key = numbers[i];
+                if (i == 0 || key < minimum) { minimum = key; }
+                if (i == 0 || key > maximum) { maximum = key; }
+                if ((long)maximum - (long)minimum >= (long)limit) { return false; }
+            }
+            size = maximum - minimum + 1;
+            if (size == 1) { return true; }
+        }
+        int[] offsets = new int[size];
+        for (int i = 0; i < n; i++) {
+            if ((i & 4095) == 0 && token != null && token.IsCancelled()) { return true; }
+            int slot = numbers[i] - minimum;
+            offsets[slot]++;
+        }
+        int start = 0;
+        for (int i = 0; i < size; i++) {
+            int slot = dir == 2 ? size - 1 - i : i;
+            int count = offsets[slot];
+            offsets[slot] = start;
+            start += count;
+        }
+        int[] sorted = new int[n];
+        for (int i = 0; i < n; i++) {
+            if ((i & 4095) == 0 && token != null && token.IsCancelled()) { return true; }
+            int slot = numbers[i] - minimum;
+            sorted[offsets[slot]] = order[i];
+            offsets[slot]++;
+        }
+        for (int i = 0; i < n; i++) { order[i] = sorted[i]; }
+        return true;
+    }
+
+    // 保留文本键不动，只归并键的下标。识别已有的单调段，严格逆序段可安全翻转。
+    internal static void SortTextIndices(List<int> order, List<string> keys, int dir, QueryRequestToken token) {
+        int n = keys.Count;
+        int sign = dir == 2 ? -1 : 1;
+        int[] indices = new int[n];
+        int[] ends = new int[n / 2 + 1];
+        int runs = 0;
+        int start = 0;
+        while (start < n) {
+            if (token != null && token.IsCancelled()) { return; }
+            int end = start + 1;
+            bool reverse = end < n && sign * DataTable.CompareStr(keys[start], keys[end]) > 0;
+            if (end < n) { end++; }
+            while (end < n) {
+                if ((end & 4095) == 0 && token != null && token.IsCancelled()) { return; }
+                if ((sign * DataTable.CompareStr(keys[end - 1], keys[end]) > 0) != reverse) { break; }
+                end++;
+            }
+            for (int i = start; i < end; i++) { indices[i] = reverse ? end - 1 - (i - start) : i; }
+            ends[runs] = end; runs++; start = end;
+        }
+        int[] scratch = new int[n];
+        while (runs > 1) {
+            int lo = 0;
+            int merged = 0;
+            for (int r = 0; r < runs; r += 2) {
+                int mid = ends[r];
+                int hi = r + 1 < runs ? ends[r + 1] : mid;
+                int left = lo;
+                int right = mid;
+                for (int k = lo; k < hi; k++) {
+                    if ((k & 4095) == 0 && token != null && token.IsCancelled()) { return; }
+                    if (right == hi || (left < mid && sign * DataTable.CompareStr(keys[indices[left]], keys[indices[right]]) <= 0)) {
+                        scratch[k] = indices[left]; left++;
+                    } else { scratch[k] = indices[right]; right++; }
+                }
+                ends[merged] = hi; merged++; lo = hi;
+            }
+            int[] swap = indices; indices = scratch; scratch = swap;
+            runs = merged;
+        }
+        for (int i = 0; i < n; i++) { scratch[i] = order[indices[i]]; }
+        for (int i = 0; i < n; i++) { order[i] = scratch[i]; }
+    }
+
+    // `kind` 选择装饰后的键数组：0 字符串、1 int、2 实数。
+    internal static void MergeKeyed(int kind, int dir,
+    List<int> order, List<int> nkey, List<string> skey, List<double> rkey,
+    int lo, int mid, int hi,
+    List<int> otmp, List<int> ntmp, List<string> stmp, List<double> rtmp) {
+        int i = lo;
+        int j = mid;
+        int k = lo;
+        while (i < mid && j < hi) {
+            int cmp = 0;
+            if (kind == 1) {
+                if (nkey[i] < nkey[j]) { cmp = -1; }
+                else if (nkey[i] > nkey[j]) { cmp = 1; }
+            } else if (kind == 2) {
+                if (rkey[i] < rkey[j]) { cmp = -1; }
+                else if (rkey[i] > rkey[j]) { cmp = 1; }
+            } else {
+                cmp = DataTable.CompareStr(skey[i], skey[j]);
+            }
+            if (dir == 2) { cmp = 0 - cmp; }
+            if (cmp <= 0) {
+                otmp[k] = order[i];
+                if (kind == 1) { ntmp[k] = nkey[i]; }
+                else if (kind == 2) { rtmp[k] = rkey[i]; }
+                else { stmp[k] = skey[i]; }
+                i = i + 1;
+            } else {
+                otmp[k] = order[j];
+                if (kind == 1) { ntmp[k] = nkey[j]; }
+                else if (kind == 2) { rtmp[k] = rkey[j]; }
+                else { stmp[k] = skey[j]; }
+                j = j + 1;
+            }
+            k = k + 1;
+        }
+        while (i < mid) {
+            otmp[k] = order[i];
+            if (kind == 1) { ntmp[k] = nkey[i]; }
+            else if (kind == 2) { rtmp[k] = rkey[i]; }
+            else { stmp[k] = skey[i]; }
+            i = i + 1; k = k + 1;
+        }
+        while (j < hi) {
+            otmp[k] = order[j];
+            if (kind == 1) { ntmp[k] = nkey[j]; }
+            else if (kind == 2) { rtmp[k] = rkey[j]; }
+            else { stmp[k] = skey[j]; }
+            j = j + 1; k = k + 1;
+        }
+        k = lo;
+        while (k < hi) {
+            order[k] = otmp[k];
+            if (kind == 1) { nkey[k] = ntmp[k]; }
+            else if (kind == 2) { rkey[k] = rtmp[k]; }
+            else { skey[k] = stmp[k]; }
+            k = k + 1;
+        }
+    }
+
+    // 去重哈希表容量：不小于 2n 的最小 2 的幂（下限 16）。
+    internal static int DistinctCapacity(int n) {
+        int cap = 16;
+        int need = n * 2;
+        while (cap < need) { cap = cap * 2; }
+        return cap;
+    }
+
+    // 字符串归并排序的一趟合并（src[lo..hi)）。
+    internal static void MergeStr(List<string> src, int lo, int mid, int hi, List<string> tmp) {
+        int i = lo;
+        int j = mid;
+        int k = lo;
+        while (i < mid && j < hi) {
+            if (DataTable.CompareStr(src[i], src[j]) <= 0) { tmp[k] = src[i]; i = i + 1; }
+            else { tmp[k] = src[j]; j = j + 1; }
+            k = k + 1;
+        }
+        while (i < mid) { tmp[k] = src[i]; i = i + 1; k = k + 1; }
+        while (j < hi) { tmp[k] = src[j]; j = j + 1; k = k + 1; }
+        k = lo;
+        while (k < hi) { src[k] = tmp[k]; k = k + 1; }
+    }
+
+    // 字符串稳定归并排序（就地）。
+    internal static void SortStr(List<string> a) {
+        int n = a.Count;
+        if (n < 2) { return; }
+        List<string> tmp = new List<string>();
+        for (int p = 0; p < n; p = p + 1) { tmp.Add(""); }
+        int width = 1;
+        while (width < n) {
+            int lo = 0;
+            while (lo < n) {
+                int mid = lo + width;
+                if (mid > n) { mid = n; }
+                int hi = lo + width * 2;
+                if (hi > n) { hi = n; }
+                if (mid < hi) { DataTableSortHelper.MergeStr(a, lo, mid, hi, tmp); }
+                lo = lo + width * 2;
+            }
+            width = width * 2;
+        }
+    }
+}

@@ -1,0 +1,236 @@
+using System;
+using System.Threading;
+using System.Collections.Generic;
+using Zan.Gui.DataTable;
+using Zan.Xlsx.Paging;
+
+namespace Zan.Gui.DataTable.Office.Paging;
+
+// 线程仅持有独占读者与查询副本。即使宿主在任务中途解除绑定，读句柄也由线程自行关闭。
+internal class PagedOrderJob {
+    internal BackgroundOrderPlan plan;
+    internal AtomicInt done = new AtomicInt(0);
+    internal string error = "";
+    private PagedSheet reader;
+    private int first;
+
+    internal PagedOrderJob(BackgroundOrderPlan plan, PagedSheet reader, int first) {
+        this.plan = plan;
+        this.reader = reader;
+        this.first = first;
+    }
+
+    internal void Run() {
+        try {
+            using (PagedSheet snapshot = this.reader) {
+                PagedSheetSource src = new PagedSheetSource(snapshot, this.first, this.plan.Columns());
+                src.worker = this.plan;
+                this.plan.Execute(src);
+            }
+        } catch (Exception ex) {
+            this.error = ex.Message == "" ? "DataTable: background order failed" : ex.Message;
+        } finally { this.done.Store(1); }
+    }
+}
+
+// 每个控件独占一个源。只保留一个执行中的任务，旧任务退出时再次读取最新条件。
+public class AsyncPagedSheetSource : PagedSheetSource, IDisposable {
+    private PagedSheetOpen loading;
+    private bool opening;
+    private bool awaitingFirstOrder;
+    private bool disposed;
+    private bool bindingChanged;
+    private PagedOrderJob running;
+    private weak DataTableState owner;
+    private int query;
+    private int revision;
+    private bool pending;
+    private bool cancelled;
+    private string error = "";
+
+    public AsyncPagedSheetSource(PagedSheet data, int start, List<DataColumn> cols) : base(data, start, cols) { }
+
+    private AsyncPagedSheetSource(int start, List<DataColumn> cols) : base(start, cols) { }
+
+    // 此入口拥有打开的表。可立即绑定，轮询成功后使用当时的最新查询条件。
+    public static AsyncPagedSheetSource OpenAsync(string path, int sheetIndex, int start, List<DataColumn> cols) {
+        return AsyncPagedSheetSource.OpenAsync(path, sheetIndex, start, cols, true);
+    }
+
+    public static AsyncPagedSheetSource OpenAsync(string path, int sheetIndex, int start, List<DataColumn> cols, bool preview) {
+        AsyncPagedSheetSource src = new AsyncPagedSheetSource(start, cols);
+        src.loading = PagedSheet.OpenAsync(path, sheetIndex, preview);
+        src.opening = true;
+        src.pending = true;
+        return src;
+    }
+
+    public bool Opening { get { return this.opening; } }
+    public int OpenLastRow { get { return this.loading == null ? 0 : this.loading.LastRow; } }
+    public long OpenTemporaryBytes { get { return this.loading == null ? 0L : this.loading.TemporaryBytes; } }
+    public string OpenError { get { return this.loading == null ? "" : this.loading.Error; } }
+    public bool OpenCancelled { get { return this.loading != null && this.loading.Cancelled; } }
+    public override bool Previewing() { return (this.opening && !this.OpenCancelled) || this.awaitingFirstOrder; }
+
+    private void ClearPreview() {
+        if (this.preview == null) { return; }
+        this.preview.Dispose();
+        this.preview = null;
+        this.bindingChanged = true;
+    }
+
+    public void CancelOpen() {
+        if (!this.opening) { return; }
+        this.loading.Cancel();
+        this.ClearPreview();
+    }
+
+    private void ReceiveOpen() {
+        this.opening = false;
+        this.bindingChanged = true;
+        PagedSheet data = this.loading.Take();
+        // 已展示前缀时，首个完整查询交付前可继续按原始行号浏览通过校验的整表。
+        this.awaitingFirstOrder = data != null && this.preview != null;
+        this.ClearPreview();
+        if (data != null) { this.Attach(data); }
+    }
+
+    public override bool PreparePivotInput(out string error) {
+        error = "";
+        if (this.opening) {
+            if (!this.loading.Completed) { return false; }
+            this.ReceiveOpen();
+            // 仅有透视控件时，没有待重算的明细查询。
+            if (this.owner == null) { this.pending = false; this.awaitingFirstOrder = false; }
+        }
+        if (this.OpenCancelled) { error = "已取消打开工作表"; }
+        else { error = this.OpenError; }
+        return true;
+    }
+
+    public override bool WaitForPivotInput(int timeoutMs) {
+        return !this.opening || this.loading.Wait(timeoutMs);
+    }
+
+    public override bool Poll() {
+        if (this.opening) {
+            if (this.loading.Completed) { this.ReceiveOpen(); }
+            else {
+                PagedSheetPreview next = this.loading.TakePreview();
+                if (next != null) {
+                    // 自定义业务键需要全量建索引，避免逐批执行用户回调和重建键表。
+                    DataTableState st = this.owner;
+                    if (next.RowCount <= this.firstRow || (st != null && st.keyProvider != null)) { next.Dispose(); }
+                    else {
+                        this.ClearPreview();
+                        this.preview = next;
+                        this.bindingChanged = true;
+                    }
+                }
+            }
+        }
+        if (!this.bindingChanged) { return base.Poll(); }
+        this.bindingChanged = false;
+        this.pending = true;
+        return true;
+    }
+
+    public void Dispose() {
+        if (this.disposed) { return; }
+        this.disposed = true;
+        this.CancelOrder();
+        this.running = null;
+        this.ClearPreview();
+        this.awaitingFirstOrder = false;
+        this.opening = false;
+        this.bindingChanged = true;
+        if (this.loading != null) {
+            this.loading.Dispose();
+            if (this.sheet != null) { this.sheet.Dispose(); }
+        }
+        this.sheet = null;
+    }
+
+    public int OrderProgress { get {
+        if (this.running != null && !this.running.plan.Cancelled()) { return this.running.plan.Progress(); }
+        return this.DataComplete() ? 100 : 0;
+    } }
+    public string OrderError { get { return this.error; } }
+    public bool OrderCancelled { get { return this.cancelled; } }
+    public override bool NeedsPoll() { return this.opening || (!this.disposed && this.bindingChanged) || this.running != null; }
+    public override bool DataComplete() {
+        DataTableState st = this.owner;
+        return this.Available() && !this.pending && (st == null || (!st.dirty && st.queryRevision == this.query
+            && this.revision == this.sheet.Revision()));
+    }
+    public override bool CanExport() { return this.DataComplete(); }
+
+    public void CancelOrder() {
+        if (this.running == null) { return; }
+        this.running.plan.Cancel();
+        this.cancelled = true;
+    }
+
+    private void FinishPreview(DataTableState st) {
+        if (!this.awaitingFirstOrder) { return; }
+        this.awaitingFirstOrder = false;
+        DataTable.SyncBindings(st, this);
+    }
+
+    public override bool PrepareLocalView(DataTableState st, List<DataColumn> cols) {
+        if (this.sheet == null) {
+            this.owner = st;
+            if (st.dirty || st.dispDirty || !st.incomplete) {
+                if (this.preview != null) { BackgroundOrderPlan.Preview(st, cols, this.RowCount()); }
+                else { BackgroundOrderPlan.Suspend(st, cols); }
+            }
+            return true;
+        }
+        bool sameSnapshot = this.owner == st && this.revision == this.sheet.Revision();
+        bool changed = !sameSnapshot || this.query != st.queryRevision || st.dirty;
+        if (changed) {
+            if (this.running != null) { this.running.plan.Cancel(); }
+            this.owner = st;
+            this.query = st.queryRevision;
+            this.revision = this.sheet.Revision();
+            this.cancelled = false;
+            this.error = "";
+            this.pending = true;
+            if (this.awaitingFirstOrder) { BackgroundOrderPlan.Preview(st, cols, this.RowCount()); }
+            else { BackgroundOrderPlan.Suspend(st, cols, sameSnapshot && this.sheet.IsOpen); }
+        } else { BackgroundOrderPlan.UpdateDisplay(st, this); }
+        if (this.running != null) {
+            PagedOrderJob job = this.running;
+            if (job.done.Load() == 0) { return true; }
+            this.running = null;
+            if (!job.plan.Cancelled()) {
+                this.error = job.error;
+                if (this.error == "") {
+                    job.plan.Publish(st, this);
+                    this.pending = false;
+                    this.FinishPreview(st);
+                }
+                return true;
+            }
+        }
+        if (this.cancelled || this.error != "") { st.dispDirty = false; return true; }
+        if (this.RowCount() == 0 || !BackgroundOrderPlan.Supported(st, cols)) {
+            this.pending = false;
+            this.FinishPreview(st);
+            st.dirty = true;
+            return false;
+        }
+        PagedSheet reader = null;
+        try {
+            BackgroundOrderPlan plan = new BackgroundOrderPlan(st, cols);
+            reader = this.sheet.OpenReader();
+            PagedOrderJob next = new PagedOrderJob(plan, reader, this.firstRow);
+            if (Thread.Start(next.Run)) {
+                reader = null;
+                this.running = next;
+            } else { this.error = "DataTable: cannot start order worker"; }
+        } catch (Exception ex) { this.error = ex.Message; }
+        finally { if (reader != null) { reader.Dispose(); } }
+        return true;
+    }
+}

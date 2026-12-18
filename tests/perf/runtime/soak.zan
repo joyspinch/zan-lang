@@ -1,0 +1,82 @@
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Collections.Generic;
+using System.Diagnostics;
+
+class Item {
+    public int value;
+}
+
+class Program {
+    static int completed;
+    static int resumed;
+
+    static async Task Leaf() {
+        await Task.Yield();
+        Atomic.FetchAdd(ref completed, 1, MemoryOrder.AcqRel);
+    }
+
+    static async Task Cancelled() {
+        await Task.Delay(30000);
+        Atomic.FetchAdd(ref resumed, 1, MemoryOrder.AcqRel);
+    }
+
+    static void Exercise(int round) {
+        List<Item> items = new List<Item>();
+        Dictionary<int, Item> map = new Dictionary<int, Item>();
+        HashSet<int> keys = new HashSet<int>();
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < 4096; i++) {
+            Item item = new Item();
+            item.value = i + round;
+            items.Add(item);
+            map[i] = item;
+            keys.Add(i);
+            text.Append((char)0x4E2D);
+        }
+        int state = 0;
+        try {
+            throw new Exception("expected");
+        } catch (Exception ex) {
+            state = 1;
+        } finally {
+            state += 2;
+        }
+        if (state != 3 || text.ToString().Length != 12288) { throw new Exception("text or exception"); }
+        for (int i = 0; i < 4096; i++) {
+            if (map[i].value != i + round || items[i] != map[i] || !keys.Contains(i)) {
+                throw new Exception("collection mismatch");
+            }
+        }
+        items.Clear();
+        map.Clear();
+        keys.Clear();
+        if (items.Count + map.Count + keys.Count() != 0) { throw new Exception("clear"); }
+    }
+
+    static async Task Main() {
+        int seconds = int.Parse(Environment.GetEnvironmentVariable("ZAN_SOAK_SECONDS"));
+        long start = Stopwatch.GetMicroseconds();
+        int round = 0;
+        while (Stopwatch.GetMicroseconds() - start < (long)seconds * 1000000L) {
+            long before = Stopwatch.GetMicroseconds();
+            Exercise(round);
+            long h = Task.Spawn(Cancelled());
+            Task.Cancel(h);
+            List<long> ids = new List<long>();
+            for (int i = 0; i < 64; i++) { ids.Add(Task.Spawn(Leaf())); }
+            await Task.WhenAll(ids);
+            round++;
+            long busy = Stopwatch.GetMicroseconds() - before;
+            await Task.Delay(100);
+            if (Atomic.Load(ref completed, MemoryOrder.Acquire) != round * 64 ||
+                Atomic.Load(ref resumed, MemoryOrder.Acquire) != 0 || Task.IsDone(h) == 0) {
+                throw new Exception("join or cancellation");
+            }
+            long elapsed = Stopwatch.GetMicroseconds() - start;
+            Console.WriteLine($"{round} {elapsed} {busy}");
+        }
+        Console.WriteLine("PASS soak");
+    }
+}

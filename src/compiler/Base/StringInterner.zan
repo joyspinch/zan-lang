@@ -1,0 +1,233 @@
+using System;
+
+namespace Zan.Compiler.Base;
+
+// Deduplicating string interner mapping strings <-> compact integer SymId.
+// SymId 0 is permanently reserved for the empty/invalid string "".
+// Backed by flat arrays (entries, hashes, kwTags) and a 50%-load power-of-two
+// open-addressed hash table so Lexer and Sema intern/lookup identifiers with
+// zero List wrapper calls and zero Substring allocation on cache hits.
+public class StringInterner {
+    private string[] entries;
+    private int count;
+    private int[] buckets;
+    private int[] hashes;
+    private byte[] kwTags;
+    public bool KeywordsSeeded;
+
+    public StringInterner() {
+        this.entries = new string[8192];
+        this.entries[0] = "";
+        this.count = 1;
+        this.buckets = new int[16384];
+        this.hashes = new int[8192];
+        this.kwTags = new byte[8192];
+        this.KeywordsSeeded = false;
+    }
+
+    public static int HashLongSlice(string src, int start, int len) {
+        uint h = 2166136261U ^ (uint)len;
+        for (int i = 0; i < 8; i = i + 1) {
+            h = (h ^ (uint)(src[start + i] & 255)) * 16777619U;
+        }
+        int mid = start + (len >> 1) - 2;
+        for (int i = 0; i < 4; i = i + 1) {
+            h = (h ^ (uint)(src[mid + i] & 255)) * 16777619U;
+        }
+        int tail = start + len - 4;
+        for (int i = 0; i < 4; i = i + 1) {
+            h = (h ^ (uint)(src[tail + i] & 255)) * 16777619U;
+        }
+        return (int)(h & 2147483647U);
+    }
+
+    public static int HashSlice(string src, int start, int len) {
+        if (len > 24) {
+            return StringInterner.HashLongSlice(src, start, len);
+        }
+        uint h = 2166136261U;
+        int end = start + len;
+        for (int i = start; i < end; i = i + 1) {
+            h = (h ^ (uint)(src[i] & 255)) * 16777619U;
+        }
+        return (int)(h & 2147483647U);
+    }
+
+    private static bool SliceEquals(string cand, string src, int start, int len) {
+        if (cand.Length != len) { return false; }
+        if (len > 0 && cand[0] != src[start]) { return false; }
+        for (int i = 1; i < len; i = i + 1) {
+            if (cand[i] != src[start + i]) { return false; }
+        }
+        return true;
+    }
+
+    private void GrowEntries(int needed) {
+        int cur = this.entries.Length;
+        int nextCap = cur * 2;
+        if (nextCap <= needed) { nextCap = needed + 1; }
+        string[] nextEntries = new string[nextCap];
+        int[] nextHashes = new int[nextCap];
+        byte[] nextTags = new byte[nextCap];
+        int n = this.count;
+        for (int i = 0; i < n; i = i + 1) {
+            nextEntries[i] = this.entries[i];
+            nextHashes[i] = this.hashes[i];
+            nextTags[i] = this.kwTags[i];
+        }
+        this.entries = nextEntries;
+        this.hashes = nextHashes;
+        this.kwTags = nextTags;
+    }
+
+    private void Rehash(int newBucketCap) {
+        int[] nextBuckets = new int[newBucketCap];
+        int mask = newBucketCap - 1;
+        int n = this.count;
+        int[] hArr = this.hashes;
+        for (int id = 1; id < n; id = id + 1) {
+            int slot = hArr[id] & mask;
+            while (nextBuckets[slot] != 0) {
+                slot = (slot + 1) & mask;
+            }
+            nextBuckets[slot] = id;
+        }
+        this.buckets = nextBuckets;
+    }
+
+    private int InsertNew(string s, int hash, int slot, byte kwTag) {
+        int id = this.count;
+        if (id >= this.entries.Length) {
+            this.GrowEntries(id);
+        }
+        this.entries[id] = s;
+        this.hashes[id] = hash;
+        this.kwTags[id] = kwTag;
+        this.count = id + 1;
+        this.buckets[slot] = id;
+        if ((id + 1) * 2 > this.buckets.Length) {
+            this.Rehash(this.buckets.Length * 2);
+        }
+        return id;
+    }
+
+    public int Intern(string s) {
+        if (s == null) { return 0; }
+        int len = s.Length;
+        if (len == 0) { return 0; }
+        int hash = StringInterner.HashSlice(s, 0, len);
+        int[] b = this.buckets;
+        int[] hArr = this.hashes;
+        string[] eArr = this.entries;
+        int mask = b.Length - 1;
+        int slot = hash & mask;
+        while (true) {
+            int id = b[slot];
+            if (id == 0) {
+                return this.InsertNew(s, hash, slot, (byte)0);
+            }
+            if (hArr[id] == hash && eArr[id] == s) {
+                return id;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    public int InternSlice(string src, int start, int len) {
+        if (src == null || len <= 0) { return 0; }
+        int hash = StringInterner.HashSlice(src, start, len);
+        int[] b = this.buckets;
+        int[] hArr = this.hashes;
+        string[] eArr = this.entries;
+        int mask = b.Length - 1;
+        int slot = hash & mask;
+        while (true) {
+            int id = b[slot];
+            if (id == 0) {
+                return this.InsertNew(src.Substring(start, len), hash, slot, (byte)0);
+            }
+            if (hArr[id] == hash && StringInterner.SliceEquals(eArr[id], src, start, len)) {
+                return id;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    public int InternSliceWithHashAndTag(string src, int start, int len, int hash, out int kwTag) {
+        if (src == null || len <= 0) {
+            kwTag = 0;
+            return 0;
+        }
+        int[] b = this.buckets;
+        int[] hArr = this.hashes;
+        string[] eArr = this.entries;
+        int mask = b.Length - 1;
+        int slot = hash & mask;
+        while (true) {
+            int id = b[slot];
+            if (id == 0) {
+                kwTag = 0;
+                return this.InsertNew(src.Substring(start, len), hash, slot, (byte)0);
+            }
+            if (hArr[id] == hash && StringInterner.SliceEquals(eArr[id], src, start, len)) {
+                kwTag = this.kwTags[id] & 255;
+                return id;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    public int RegisterKeyword(string kw, int kindTag) {
+        if (kw == null || kw.Length == 0) { return 0; }
+        int len = kw.Length;
+        int hash = StringInterner.HashSlice(kw, 0, len);
+        int[] b = this.buckets;
+        int[] hArr = this.hashes;
+        string[] eArr = this.entries;
+        int mask = b.Length - 1;
+        int slot = hash & mask;
+        while (true) {
+            int id = b[slot];
+            if (id == 0) {
+                return this.InsertNew(kw, hash, slot, (byte)(kindTag & 255));
+            }
+            if (hArr[id] == hash && eArr[id] == kw) {
+                this.kwTags[id] = (byte)(kindTag & 255);
+                return id;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    public string Get(int id) {
+        if (id <= 0 || id >= this.count) {
+            return "";
+        }
+        return this.entries[id];
+    }
+
+    public bool Contains(string s) {
+        if (s == null || s.Length == 0) {
+            return true;
+        }
+        int len = s.Length;
+        int hash = StringInterner.HashSlice(s, 0, len);
+        int[] b = this.buckets;
+        int[] hArr = this.hashes;
+        string[] eArr = this.entries;
+        int mask = b.Length - 1;
+        int slot = hash & mask;
+        while (true) {
+            int id = b[slot];
+            if (id == 0) { return false; }
+            if (hArr[id] == hash && eArr[id] == s) {
+                return true;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    public int Count() {
+        return this.count;
+    }
+}

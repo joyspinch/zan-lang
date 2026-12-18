@@ -1,0 +1,91 @@
+# AI-Assisted Development in Zan
+
+> 总体设计原则、分层契约与路线图见
+> [AI_DEV_INFRASTRUCTURE.md](AI_DEV_INFRASTRUCTURE.md)（方案层，与现状解耦）；
+> 本文件描述 RepoMap 和 MCP 的实现。
+
+This document describes the two pieces that make Zan projects easy for an AI
+(or an AI-driven MCP client) to understand and modify:
+
+1. **RepoMap** — a repository structure index (`tools/repomap`).
+2. **The MCP bridge contract** — how an MCP server exposes files + indices.
+
+---
+
+## 1. RepoMap — repository structure index
+
+Reading every source file to answer a question is slow and blows the model's
+context window. RepoMap emits a compact outline of the whole codebase (a few KB)
+so the AI grasps the shape of the project first, then asks for the exact files
+it needs.
+
+Build and run:
+
+```
+zanc tools/repomap/RepoMap.zan --auto-stdlib -o build/repomap.exe
+build/repomap.exe [root]        # root defaults to "."
+```
+
+It writes to `<root>/.zanmap/` (git-ignored — regenerate any time):
+
+| File            | Purpose                                                          |
+|-----------------|-----------------------------------------------------------------|
+| `repo.map.txt`  | Human/AI-readable outline: every file with its classes + method signatures and line numbers. Feed this as AI context. |
+| `symbols.json`  | Flat index `[{name,kind,file,line,sig}]` — jump straight to a definition. |
+| `gallery.json` | Generated example catalog; [build and run GenKnowledge](MCP_HOSTING.md) or call the server's `zan_refresh_knowledge` after changing templates or examples. |
+| `routes.approx.json` | HTTP route table extracted from controller attributes by text scanning (only when `src/Controller` exists): `[{method,path,action,title,auth}]`, where `auth` is the `CustomAuthorization` value in force (`None`/`Auth`/`Login`/`Grant`/`ApiAuth`, method attribute overriding the class one). This is a fallback for `routes.json`, which includes `module`/`perm`/`params` and is written from `zanc --gen-meta` by `zanindex` or the server's `zan_refresh_index`. RepoMap never overwrites it. |
+
+`repo.map.txt` excerpt:
+
+```
+src/broker/Broker.zan
+  class MqttBroker  :32
+    static MqttBroker Create(string host, int port)  :72
+    async int Start()  :78
+    int Route(string topic, string payload, int plen)  :193
+    string MetricsJson()  :398
+```
+
+Implementation notes:
+
+- Written with `Substring`/`Length`/char scanning only (several string instance
+  methods are unreliable in the current toolchain).
+- Brace depth is tracked with a real tokenizer that ignores strings, char
+  literals and `//` / `/* */` comments, so JSON-building code such as
+  `sb.Append("{")` does not corrupt nesting. Types are captured at depth 0,
+  methods at depth 1.
+- Skips `_scratch`, `build`, `dist`, `.git`, `assets`, `toolchain`,
+  `node_modules`, `.zanmap`, `obj`, `bin`.
+
+---
+
+## 2. MCP bridge contract
+
+An MCP server rooted at the workspace gives the AI safe, structured access to the
+project. Required guarantees:
+
+- **Workspace-root confinement**: every path is relative to a single configured
+  root; absolute paths and `..` escapes are rejected.
+- **Bearer authorization** on every request.
+
+File / command operations (CRUD + shell) are the baseline. On top of them, the
+RepoMap artefacts should be surfaced as read-only **MCP resources** so the AI can
+pull structure without a filesystem walk:
+
+| Resource URI     | Backed by                    |
+|------------------|------------------------------|
+| `repo://map`     | `.zanmap/repo.map.txt`       |
+| `repo://symbols` | `.zanmap/symbols.json`       |
+| `repo://routes`  | `.zanmap/routes.json` (semantic index) or `.zanmap/routes.approx.json` |
+| `repo://entities` | `.zanmap/entities.json`     |
+| `repo://index`   | `.zanmap/index.json`         |
+
+A typical AI edit loop:
+
+1. `repo://map` → learn the layout.
+2. `repo://symbols` (or `search`) → locate the definition to change.
+3. read the file → apply an `apply_patch`/write → run build via `run_command`.
+
+Run `repomap.exe` after structural edits to refresh the outline and symbols.
+To refresh routes and entities, call `zan_refresh_index` or run `zanindex` on
+fresh `zanc --gen-meta` output.

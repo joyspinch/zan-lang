@@ -1,0 +1,239 @@
+// ImageDecoder.zan: Unified auto-detecting facade dispatching across all
+// pure-Zan image decoders in System.Drawing.Imaging.Codecs
+// (PNG, JPEG, GIF, WebP, BMP, SVG, TGA, and PNG-compressed ICO).
+
+using System;
+using System.Text;
+
+namespace Zan.Drawing.Imaging.Codecs;
+
+public static class ImageDecoder {
+    private static bool IsAsciiSpace(int b) {
+        return b == 32 || b == 9 || b == 10 || b == 13;
+    }
+
+    private static int ToAsciiLower(int b) {
+        if (b >= 65 && b <= 90) {
+            return b + 32;
+        }
+        return b;
+    }
+
+    private static bool IsSvg(byte[] data) {
+        if (data == null || data.Length < 5) {
+            return false;
+        }
+        int pos = 0;
+        if (data.Length >= 3
+            && (data[0] & 255) == 0xEF
+            && (data[1] & 255) == 0xBB
+            && (data[2] & 255) == 0xBF) {
+            pos = 3;
+        }
+        while (pos < data.Length && ImageDecoder.IsAsciiSpace(data[pos] & 255)) {
+            pos = pos + 1;
+        }
+        if (pos >= data.Length || (data[pos] & 255) != 60) {
+            return false;
+        }
+
+        int scanLimit = pos + 2048;
+        if (scanLimit > data.Length) {
+            scanLimit = data.Length;
+        }
+        for (int i = pos; i + 4 <= scanLimit; i = i + 1) {
+            if ((data[i] & 255) != 60) {
+                continue;
+            }
+            if (ImageDecoder.ToAsciiLower(data[i + 1] & 255) == 115
+                && ImageDecoder.ToAsciiLower(data[i + 2] & 255) == 118
+                && ImageDecoder.ToAsciiLower(data[i + 3] & 255) == 103) {
+                if (i + 4 == data.Length) {
+                    return true;
+                }
+                int next = data[i + 4] & 255;
+                if (ImageDecoder.IsAsciiSpace(next) || next == 62 || next == 47 || next == 58) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static bool IsTga(byte[] data) {
+        if (data == null || data.Length < 18) {
+            return false;
+        }
+        int idLen = data[0] & 255;
+        int colorMapType = data[1] & 255;
+        int imageType = data[2] & 255;
+        int cmLength = (data[5] & 255) | ((data[6] & 255) << 8);
+        int cmEntryBits = data[7] & 255;
+        int width = (data[12] & 255) | ((data[13] & 255) << 8);
+        int height = (data[14] & 255) | ((data[15] & 255) << 8);
+        int pixelDepth = data[16] & 255;
+        int descriptor = data[17] & 255;
+
+        if (colorMapType != 0 && colorMapType != 1) {
+            return false;
+        }
+        if (colorMapType == 0 && (cmLength != 0 || cmEntryBits != 0)) {
+            return false;
+        }
+        if ((descriptor & 0xC0) != 0) {
+            return false;
+        }
+        if (!DecodedImage.CheckDimensions(width, height)) {
+            return false;
+        }
+
+        bool isRle = imageType == 10 || imageType == 11;
+        bool isGray = imageType == 3 || imageType == 11;
+        bool isTrueColor = imageType == 2 || imageType == 10;
+        if (!isGray && !isTrueColor) {
+            return false;
+        }
+        if (isGray && pixelDepth != 8 && pixelDepth != 16) {
+            return false;
+        }
+        if (isTrueColor && pixelDepth != 15 && pixelDepth != 16 && pixelDepth != 24 && pixelDepth != 32) {
+            return false;
+        }
+
+        int bytesPerPixel = (pixelDepth + 7) / 8;
+        int pos = 18 + idLen;
+        if (colorMapType == 1) {
+            pos = pos + cmLength * ((cmEntryBits + 7) / 8);
+        }
+        if (pos < 18 || pos >= data.Length) {
+            return false;
+        }
+        if (!isRle) {
+            long needed = (long)width * (long)height * (long)bytesPerPixel;
+            if ((long)pos + needed > (long)data.Length) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static byte[] ExtractIcoPng(byte[] data) {
+        if (data == null || data.Length < 6) {
+            return null;
+        }
+        uint sig = (uint)(data[0] & 255)
+            | ((uint)(data[1] & 255) << 8)
+            | ((uint)(data[2] & 255) << 16)
+            | ((uint)(data[3] & 255) << 24);
+        if (sig != 0x00010000U) {
+            return null;
+        }
+        int count = (data[4] & 255) | ((data[5] & 255) << 8);
+        if (count <= 0 || count > (data.Length - 6) / 16) {
+            return null;
+        }
+        int bestArea = 0;
+        long bestOff = 0L;
+        long bestLen = 0L;
+        for (int i = 0; i < count; i = i + 1) {
+            int entry = 6 + i * 16;
+            int ew = (data[entry] & 255) != 0 ? (data[entry] & 255) : 256;
+            int eh = (data[entry + 1] & 255) != 0 ? (data[entry + 1] & 255) : 256;
+            long size = (long)((uint)(data[entry + 8] & 255)
+                | ((uint)(data[entry + 9] & 255) << 8)
+                | ((uint)(data[entry + 10] & 255) << 16)
+                | ((uint)(data[entry + 11] & 255) << 24));
+            long off = (long)((uint)(data[entry + 12] & 255)
+                | ((uint)(data[entry + 13] & 255) << 8)
+                | ((uint)(data[entry + 14] & 255) << 16)
+                | ((uint)(data[entry + 15] & 255) << 24));
+            if (off <= 0L || size <= 0L || off > (long)data.Length || size > (long)data.Length - off) {
+                continue;
+            }
+            if (ew * eh > bestArea) {
+                bestArea = ew * eh;
+                bestOff = off;
+                bestLen = size;
+            }
+        }
+        if (bestArea <= 0 || bestLen < 8L || bestLen > 2147483647L) {
+            return null;
+        }
+        int offI = (int)bestOff;
+        if ((data[offI] & 255) != 0x89 || (data[offI + 1] & 255) != 80
+            || (data[offI + 2] & 255) != 78 || (data[offI + 3] & 255) != 71
+            || (data[offI + 4] & 255) != 13 || (data[offI + 5] & 255) != 10
+            || (data[offI + 6] & 255) != 26 || (data[offI + 7] & 255) != 10) {
+            return null;
+        }
+        byte[] png = new byte[(int)bestLen];
+        NativeMemory.Copy((nint)png, (nint)data + (nint)offI, (int)bestLen);
+        return png;
+    }
+
+    // 轻量解码（仅 PNG / JPEG / PNG-ICO）：供窗口图标与皮肤壁纸底图使用，
+    // 避免未引用 Image 控件的应用拉入 WebP / GIF / BMP / PNM / TGA 解码器。
+    public static DecodedImage DecodeBasic(byte[] data) {
+        if (data == null || data.Length == 0) {
+            return null;
+        }
+        if (data.Length >= 6
+            && (data[0] & 255) == 0 && (data[1] & 255) == 0
+            && (data[2] & 255) == 1 && (data[3] & 255) == 0) {
+            byte[] icoPng = ImageDecoder.ExtractIcoPng(data);
+            return icoPng != null ? PngCodec.Decode(icoPng) : null;
+        }
+        if (PngCodec.IsPng(data)) {
+            return PngCodec.Decode(data);
+        }
+        if (JpegCodec.IsJpeg(data)) {
+            return JpegCodec.Decode(data);
+        }
+        return null;
+    }
+
+    public static DecodedImage Decode(byte[] data) {
+        if (data == null || data.Length == 0) {
+            return null;
+        }
+        if (data.Length >= 6
+            && (data[0] & 255) == 0 && (data[1] & 255) == 0
+            && (data[2] & 255) == 1 && (data[3] & 255) == 0) {
+            byte[] icoPng = ImageDecoder.ExtractIcoPng(data);
+            return icoPng != null ? PngCodec.Decode(icoPng) : null;
+        }
+        if (PngCodec.IsPng(data)) {
+            return PngCodec.Decode(data);
+        }
+        if (JpegCodec.IsJpeg(data)) {
+            return JpegCodec.Decode(data);
+        }
+        if (GifCodec.IsGif(data)) {
+            return GifCodec.Decode(data);
+        }
+        if (WebpCodec.IsWebp(data)) {
+            return WebpCodec.Decode(data);
+        }
+        if (BmpCodec.IsBmp(data)) {
+            return BmpCodec.Decode(data);
+        }
+        if (PnmCodec.IsPnm(data)) {
+            return PnmCodec.Decode(data);
+        }
+        if (ImageDecoder.IsSvg(data)) {
+            int start = 0;
+            if (data.Length >= 3
+                && (data[0] & 255) == 0xEF
+                && (data[1] & 255) == 0xBB
+                && (data[2] & 255) == 0xBF) {
+                start = 3;
+            }
+            string svgText = Encoding.GetString(data, start, data.Length - start);
+            return SvgParser.Rasterize(svgText);
+        }
+        if (ImageDecoder.IsTga(data)) {
+            return TgaCodec.Decode(data);
+        }
+        return null;
+    }
+}

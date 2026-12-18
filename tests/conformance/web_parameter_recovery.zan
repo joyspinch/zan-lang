@@ -1,0 +1,182 @@
+using System;
+using System.Threading;
+using Zan.Net.Http;
+using Zan.Net.Sockets;
+using Zan.Web;
+
+class Program {
+    static int calls;
+    static int requestFailures;
+    static int hookFailures;
+
+    static void ObserveFailure(object sender, UnhandledExceptionEventArgs e) {
+        if (sender != null || (e.Exception.Message != "NonException" && e.Exception.Message != "Exception")) { return; }
+        if (e.Source == "web.request") { requestFailures++; }
+        if (e.Source == "web.after") { hookFailures++; }
+        e.Handled = true;
+        throw new Exception("observer failed");
+    }
+
+    static void Number(HttpContext ctx) {
+        calls = calls + 1;
+        Controller c = new Controller();
+        c.Bind(ctx);
+        int number = c.NeedInt("n", "number");
+        ctx.Text("answer=" + Convert.ToString(number));
+    }
+
+    static async void Later(HttpContext ctx) {
+        await Task.Yield();
+        Number(ctx);
+    }
+
+    static async void Broken(HttpContext ctx) {
+        calls = calls + 1;
+        ctx.Text("partial-private-response");
+        await Task.Yield();
+        throw new Exception("internal-failure");
+    }
+
+    static int completed;
+
+    static void BrokenSync(HttpContext ctx) {
+        calls = calls + 1;
+        ctx.Text("partial-private-response");
+        throw "private-marker";
+    }
+
+    static async void BrokenAsync(HttpContext ctx) {
+        await Task.Yield();
+        BrokenSync(ctx);
+    }
+
+    static bool Before(HttpContext ctx) {
+        if (ctx.Path() == "/blocked") { throw "private-marker"; }
+        return true;
+    }
+
+    static void After(HttpContext ctx, long elapsed) {
+        if (ctx.Path() == "/async") { throw "private-marker"; }
+    }
+
+    static void Observe(HttpContext ctx, long elapsed) {
+        if (ctx.Path() == "/async") { completed = completed + 1; }
+    }
+
+    static string Get(string path, bool last) {
+        return "GET " + path + " HTTP/1.1\r\nHost: local.test\r\nConnection: "
+            + (last ? "close" : "keep-alive") + "\r\n\r\n";
+    }
+
+    static void CheckLive(WebApp app, int expected) {
+        string token = "\"active_connections\":" + Convert.ToString(expected) + ",";
+        if (!app.StatusJson().Contains(token)) { throw new Exception("connection count: " + app.StatusJson()); }
+    }
+
+    static async void Capacity(WebApp app) {
+        TcpListener listener = new TcpListener("127.0.0.1", 0);
+        listener.Start();
+        TcpClient held = await TcpClient.ConnectAsync("127.0.0.1", listener.GetPort(), 3000);
+        try {
+            nint peer = await listener.AcceptAsync();
+            Task serving = Task.Run(app.HandleConnection(peer));
+            string head = Get("/missing", false);
+            int sent = await held.SendAsync(head);
+            string first = await held.RecvAsync(4096, 3000);
+            if (!first.StartsWith("HTTP/1.1 404 ")) { throw new Exception("missing first response"); }
+            CheckLive(app, 1);
+            TcpClient extra = await TcpClient.ConnectAsync("127.0.0.1", listener.GetPort(), 3000);
+            try {
+                nint second = await listener.AcceptAsync();
+                await app.HandleConnection(second);
+                string rejected = await extra.RecvAsync(4096, 3000);
+                if (!rejected.StartsWith("HTTP/1.1 503 ")) { throw new Exception("capacity not enforced"); }
+                CheckLive(app, 1);
+            } finally { extra.Close(); }
+            held.Close();
+            await serving;
+            CheckLive(app, 0);
+        } finally {
+            held.Close();
+            listener.Dispose();
+        }
+    }
+
+    static async void Pipeline(WebApp app) {
+        TcpListener listener = new TcpListener("127.0.0.1", 0);
+        listener.Start();
+        TcpClient client = await TcpClient.ConnectAsync("127.0.0.1", listener.GetPort(), 3000);
+        try {
+            string requests = Get("/number?n=1%0A2", false) + Get("/later?n=2147483648", false)
+                + Get("/number?n=abc", false) + Get("/broken", false)
+                + Get("/sync", false) + Get("/async", false) + Get("/blocked", false) + Get("/later?n=42", true);
+            if (await client.SendAsync(requests) != requests.Length) { throw new Exception("send failed"); }
+            nint peer = await listener.AcceptAsync();
+            Task serving = Task.Run(app.HandleConnection(peer));
+            string wire = "";
+            while (true) {
+                string chunk = await client.RecvAsync(4096, 3000);
+                if (chunk.Length == 0) { break; }
+                wire = wire + chunk;
+            }
+            await serving;
+            List<string> responses = wire.Split("HTTP/1.1 ");
+            if (calls != 7 || responses.Count != 9 || completed != 1) { throw new Exception("pipeline interrupted: " + wire); }
+            for (int i = 1; i <= 3; i = i + 1) {
+                if (!responses[i].StartsWith("400 ") || !responses[i].Contains("0003")) {
+                    throw new Exception("parameter response: " + responses[i]);
+                }
+            }
+            for (int j = 4; j <= 7; j = j + 1) {
+                if (!responses[j].StartsWith("500 ")) { throw new Exception("expected failure: " + responses[j]); }
+            }
+            if (wire.Contains("private-marker") || wire.Contains("internal-failure")
+                || wire.Contains("partial-private-response") || !responses[8].StartsWith("200 ")
+                || !responses[8].Contains("answer=42")) { throw new Exception("response isolation: " + wire); }
+        } finally {
+            client.Close();
+            listener.Dispose();
+        }
+    }
+
+    static async int Main() {
+        try { await Run(); return 0; }
+        catch (Exception failure) { Console.ErrorWriteLine(failure.Message); return 1; }
+        finally { ExceptionManager.RemoveUnhandled(ObserveFailure); }
+    }
+
+    static async void Run() {
+        Socket.Initialize();
+        WebApp app = new WebApp("127.0.0.1", 0);
+        app.GetSync("/number", Number);
+        app.Get("/later", Later);
+        app.Get("/broken", Broken);
+        app.GetSync("/sync", BrokenSync);
+        app.Get("/async", BrokenAsync);
+        app.GetSync("/blocked", Number);
+        app.Before(Before).After(After).After(Observe);
+        app.MaxConnections(1);
+        ExceptionManager.OnUnhandled(ObserveFailure);
+        await Capacity(app);
+        await Pipeline(app);
+        CheckLive(app, 0);
+        HttpContext ctx = new HttpContext(HttpRequest.Parse(Get(
+            "/?a=1%0D2&b=tr%0Aue&d=1.2%0A3&v=%2B42", true)), "127.0.0.1");
+        if (ctx.InInt("a", -1) != -1 || ctx.InLong("a", -1L) != -1L || ctx.InBool("b", false)
+            || ctx.InDouble("d", -1.0) != -1.0 || ctx.InInt("v", -1) != 42) {
+            throw new Exception("invalid token or lost explicit plus");
+        }
+        ctx.Dispose();
+        for (int i = 0; i < 100; i = i + 1) {
+            bool bad = i % 2 == 0;
+            HttpRequest req = HttpRequest.Parse(Get(bad ? "/later?n=oops" : "/number?n=7", true));
+            HttpResponse res = await app.DispatchRequest(req);
+            if (res.statusCode != (bad ? 400 : 200)) { throw new Exception("dispatch error"); }
+            res.Dispose();
+        }
+        app.Dispose();
+        if (requestFailures != 4 || hookFailures != 1 || ExceptionManager.ReportedCount != 5
+            || ExceptionManager.HandlerFailureCount != 5) { throw new Exception("global Web notifications"); }
+        Console.WriteLine("HTTP still serving");
+    }
+}

@@ -1,0 +1,126 @@
+using System;
+using System.IO;
+
+namespace Zan.Compiler.Packaging;
+
+/// <summary>Converts an ICO to a machine-independent Windows .res linker input.</summary>
+class WindowsIconResource {
+    public static bool Stage(string path, string customIcon, bool useDefault, out string warning) {
+        warning = "";
+        if (customIcon.Length > 0) {
+            if (WindowsIconResource.TryWrite(customIcon, path)) { return true; }
+            warning = "cannot embed Windows executable icon '" + customIcon + "'";
+            return false;
+        }
+        if (!useDefault) { return false; }
+
+        string exeDir = Path.GetDirectoryName(Environment.ProcessPath);
+        string[] candidates = new string[] { exeDir + "/zan.ico", exeDir + "/../assets/zan.ico",
+            exeDir + "/../../assets/zan.ico" };
+        for (int i = 0; i < candidates.Length; i = i + 1) {
+            if (WindowsIconResource.TryWrite(candidates[i], path)) { return true; }
+        }
+        if (warning.Length > 0) { warning = warning + ". "; }
+        warning = warning + "cannot embed the default Windows executable icon (zan.ico)";
+        return false;
+    }
+
+    private static bool TryWrite(string icoPath, string resPath) {
+        if (!File.Exists(icoPath)) { return false; }
+        try {
+            byte[] raw = File.ReadAllBytes(icoPath);
+            byte[] ico = WindowsIconResource.IsPng(raw) ? WindowsIconResource.PngToIco(raw) : raw;
+            if (ico == null) { return false; }
+            ByteBuf res = WindowsIconResource.Encode(ico);
+            return res != null && PkgFile.WriteAllBytes(resPath, res.Data, res.Length);
+        } catch (Exception) {
+            return false;
+        }
+    }
+
+    /// <summary>Windows ICO has a one-byte dimension field (0 = 256); accept any valid PNG
+    /// by wrapping it as a single PNG-compressed ICO frame (larger sources record 256).</summary>
+    private static byte[] PngToIco(byte[] png) {
+        if (png.Length < 33 || !WindowsIconResource.IsPng(png)) { return null; }
+        if (png[12] != (byte)0x49 || png[13] != (byte)0x48 || png[14] != (byte)0x44 || png[15] != (byte)0x52) { return null; }
+        long w = ((long)png[16] << 24) | ((long)png[17] << 16) | ((long)png[18] << 8) | (long)png[19];
+        long h = ((long)png[20] << 24) | ((long)png[21] << 16) | ((long)png[22] << 8) | (long)png[23];
+        if (w <= 0L || h <= 0L || w > 2147483647L || h > 2147483647L) { return null; }
+        int bw = w >= 256L ? 0 : (int)w;
+        int bh = h >= 256L ? 0 : (int)h;
+        ByteBuf ico = new ByteBuf(22 + png.Length);
+        ico.AddU16(0);
+        ico.AddU16(1);
+        ico.AddU16(1);
+        ico.AddByte(bw);
+        ico.AddByte(bh);
+        ico.AddByte(0);
+        ico.AddByte(0);
+        ico.AddU16(1);
+        ico.AddU16(32);
+        ico.AddU32((uint)png.Length);
+        ico.AddU32(22U);
+        ico.AddRange(png, 0, png.Length);
+        return ico.ToArray();
+    }
+
+    private static bool IsPng(byte[] data) {
+        return data != null && data.Length >= 8 &&
+            data[0] == (byte)0x89 && data[1] == (byte)0x50 && data[2] == (byte)0x4E &&
+            data[3] == (byte)0x47 && data[4] == (byte)0x0D && data[5] == (byte)0x0A &&
+            data[6] == (byte)0x1A && data[7] == (byte)0x0A;
+    }
+
+    private static ByteBuf Encode(byte[] ico) {
+        if (ico.Length < 6 || ByteBuf.ReadU16(ico, 0) != 0 || ByteBuf.ReadU16(ico, 2) != 1) { return null; }
+        int count = ByteBuf.ReadU16(ico, 4);
+        int directoryEnd = 6 + count * 16;
+        if (count == 0 || count > 64 || directoryEnd > ico.Length) { return null; }
+
+        int groupSize = 6 + count * 14;
+        long totalSize = 64 + groupSize + ((-groupSize) & 3);
+        for (int i = 0; i < count; i = i + 1) {
+            int entry = 6 + i * 16;
+            long size = (long)ByteBuf.ReadU32(ico, entry + 8);
+            long offset = (long)ByteBuf.ReadU32(ico, entry + 12);
+            if (size == 0 || offset < directoryEnd || offset + size > ico.Length) { return null; }
+            totalSize = totalSize + 32 + size + ((-size) & 3);
+        }
+        if (totalSize > 2147483647L) { return null; }
+
+        ByteBuf res = new ByteBuf((int)totalSize);
+        ByteBuf group = new ByteBuf(groupSize);
+        group.AddRange(ico, 0, 6);
+        // A .res stream starts with a null record. The group uses ID 1 and images use IDs 1..count.
+        WindowsIconResource.AddHeader(res, 0, 0, 0, 0, 0);
+        for (int i = 0; i < count; i = i + 1) {
+            int entry = 6 + i * 16;
+            int size = (int)ByteBuf.ReadU32(ico, entry + 8);
+            int offset = (int)ByteBuf.ReadU32(ico, entry + 12);
+            int id = i + 1;
+            WindowsIconResource.AddHeader(res, size, 3, id, 0x1030, 1033); // RT_ICON
+            res.AddRange(ico, offset, size);
+            res.AddZeros((-size) & 3);
+            group.AddRange(ico, entry, 12);
+            group.AddU16(id);
+        }
+        WindowsIconResource.AddHeader(res, groupSize, 14, 1, 0x1030, 1033); // RT_GROUP_ICON
+        res.AddRange(group.Data, 0, groupSize);
+        res.AddZeros((-groupSize) & 3);
+        return res;
+    }
+
+    private static void AddHeader(ByteBuf res, int size, int type, int id, int flags, int language) {
+        res.AddI32(size);
+        res.AddI32(32);
+        res.AddU16(0xFFFF);
+        res.AddU16(type);
+        res.AddU16(0xFFFF);
+        res.AddU16(id);
+        res.AddU32(0U); // DataVersion
+        res.AddU16(flags);
+        res.AddU16(language);
+        res.AddU32(0U); // Version
+        res.AddU32(0U); // Characteristics
+    }
+}

@@ -1,0 +1,121 @@
+using System;
+
+namespace Zan.Desktop.Windows;
+
+// 全局用户活跃/离席（AFK）与连续专注久坐监测器：
+// Windows 下通过 user32!GetLastInputInfo + kernel32!GetTickCount 采集系统级键鼠空闲时长
+// （采用无符号 32-bit 差值自动免疫 49.7 天系统运行回绕）；
+// 同时暴露确定性 Update(nowMs, idleMs) 供跨平台与自动化测试直接驱动。
+public class UserActivityMonitor {
+    #if WINDOWS
+    [DllImport("user32", EntryPoint = "GetLastInputInfo")]
+    private static extern int WinGetLastInputInfo(nint plii);
+
+    [DllImport("kernel32", EntryPoint = "GetTickCount")]
+    private static extern uint WinGetTickCount();
+    #endif
+
+    public long IdleThresholdMs;
+    public long AfkThresholdMs;
+    public long BreakIntervalMs;
+    public long BreakResetAfkMs;
+
+    public int State;
+    public long LastIdleMs;
+    public long ContinuousActiveMs;
+    public long ContinuousAfkMs;
+    public bool BreakReminderDue;
+    public int BreakReminderCount;
+
+    private bool initialized;
+    private long lastUpdateMs;
+
+    public UserActivityMonitor(long idleThresholdMs, long afkThresholdMs, long breakIntervalMs, long breakResetAfkMs) {
+        this.IdleThresholdMs = idleThresholdMs > 0 ? idleThresholdMs : 60000;
+        this.AfkThresholdMs = afkThresholdMs >= this.IdleThresholdMs ? afkThresholdMs : 300000;
+        this.BreakIntervalMs = breakIntervalMs > 0 ? breakIntervalMs : 2700000; // 默认 45 分钟
+        this.BreakResetAfkMs = breakResetAfkMs > 0 ? breakResetAfkMs : 120000;  // 离席满 2 分钟清零久坐计时
+        this.State = UserActivityState.Active;
+        this.LastIdleMs = 0;
+        this.ContinuousActiveMs = 0;
+        this.ContinuousAfkMs = 0;
+        this.BreakReminderDue = false;
+        this.BreakReminderCount = 0;
+        this.initialized = false;
+        this.lastUpdateMs = 0;
+    }
+
+    // 读取当前 OS 全局键鼠空闲毫秒数（不可用或非 Windows 返回 -1）。
+    public static long QuerySystemIdleMs() {
+        #if WINDOWS
+        nint buf = NativeMemory.Alloc(8);
+        if (buf == 0) { return -1; }
+        try {
+            Span<uint> fields = new Span<uint>(buf, 2);
+            fields[0] = 8u; // sizeof(LASTINPUTINFO)
+            fields[1] = 0u;
+            int ok = WinGetLastInputInfo(buf);
+            if (ok == 0) { return -1; }
+            uint nowTick = WinGetTickCount();
+            uint lastTick = fields[1];
+            uint elapsed = unchecked(nowTick - lastTick);
+            return (long)elapsed;
+        } finally {
+            NativeMemory.Free(buf);
+        }
+        #else
+        return -1;
+        #endif
+    }
+
+    // 推进一步状态机；返回本步是否发生了 Active/Idle/Afk 状态切换。
+    public bool Update(long nowMs, long idleMs) {
+        if (idleMs < 0) { idleMs = 0; }
+        long dt = 0;
+        if (this.initialized) {
+            dt = nowMs - this.lastUpdateMs;
+            if (dt < 0) { dt = 0; }
+        } else {
+            this.initialized = true;
+        }
+        this.lastUpdateMs = nowMs;
+        this.LastIdleMs = idleMs;
+
+        int nextState = UserActivityState.Active;
+        if (idleMs >= this.AfkThresholdMs) {
+            nextState = UserActivityState.Afk;
+        } else if (idleMs >= this.IdleThresholdMs) {
+            nextState = UserActivityState.Idle;
+        }
+
+        if (nextState == UserActivityState.Afk) {
+            this.ContinuousAfkMs = this.ContinuousAfkMs + dt;
+            if (this.ContinuousAfkMs >= this.BreakResetAfkMs) {
+                this.ContinuousActiveMs = 0;
+                this.BreakReminderDue = false;
+            }
+        } else {
+            this.ContinuousAfkMs = 0;
+            this.ContinuousActiveMs = this.ContinuousActiveMs + dt;
+            if (!this.BreakReminderDue && this.ContinuousActiveMs >= this.BreakIntervalMs) {
+                this.BreakReminderDue = true;
+                this.BreakReminderCount = this.BreakReminderCount + 1;
+            }
+        }
+
+        bool changed = nextState != this.State;
+        this.State = nextState;
+        return changed;
+    }
+
+    public bool UpdateFromSystem(long nowMs) {
+        long idle = QuerySystemIdleMs();
+        if (idle < 0) { idle = 0; }
+        return this.Update(nowMs, idle);
+    }
+
+    public void AcknowledgeBreakReminder() {
+        this.BreakReminderDue = false;
+        this.ContinuousActiveMs = 0;
+    }
+}

@@ -1,0 +1,1193 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Mir;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Codegen;
+
+// Null-receiver guards: every instance field read/write/address and every
+// direct, virtual or interface instance call whose receiver is not proven
+// non-null checks the receiver. On null it follows the soft-fail contract
+// shared with division and array bounds (and with the Stage0 host):
+//   - inside a try (TryDepth > 0) it throws System.NullReferenceException
+//     ("null reference: receiver 'x' is null"), so a function owning a guard
+//     site is marked can-throw in ComputeFuncCanThrow;
+//   - outside a try it continues against the per-thread soft-fail stand-in
+//     object (like the Stage0 host's per-thread scratch): field
+//     reads/writes/addresses go to it (writes persist for later reads), and a
+//     call on a plain non-abstract class receiver runs with it as `this`
+//     (header stamped with the class); calls on other receivers are skipped
+//     with a 0/null result. The receiver variable itself stays null. The
+//     stand-in is the thread-local `zan_soft_scratch` object. The whole cold
+//     side is one call to the module-internal zan_rt_null_recv_soft (raise or
+//     report, stamp, return the stand-in): inline cold code, and a TLS address
+//     on the hot path (a call on Mach-O), each cost compiler speed measurably.
+//     ZAN_RT_HARD strict mode reports and exits.
+//
+// Elision (no runtime check emitted):
+//   - `this` of an instance method (every call site guards its receiver; a
+//     soft-failed call runs with the non-null stand-in or not at all);
+//   - locals whose every definition is NewObj / NewArray / ConstString /
+//     StrConcat / MakeClosure or a Copy/Move of such a local.
+// Address-taken locals (AddrOfLocal, ref arguments, indirect-call arguments)
+// never take part in elision. Soft-fail keeps running after a null access, so
+// a guard does not prove the receiver non-null for later uses.
+public partial class MirCodegen {
+    private bool[][] nullFactsNonNull;
+    private int[][] nullFactsCopySrc;
+    private bool[][] nullFactsAddrTaken;
+    private bool[] curNonNull;
+    // Per local: the single local it is only ever copied from (-1 none, -2 several);
+    // names a temp receiver after the variable it came from.
+    private int[] curCopySrc;
+    private bool curNullGuardOff;
+    private nint fnNullRecvSoft;
+    private nint fnNullRecvSoftTy;
+    private nint fnNullRecvSoft0;
+    private nint fnNullRecvSoft0Ty;
+    private nint fnNullFieldSoft;
+    private nint fnNullFieldSoftTy;
+    private nint fnNullFieldSoft0;
+    private nint fnNullFieldSoft0Ty;
+    private nint softScratchGlobal;
+    private nint fnIndexAddrSoft;
+    private nint fnIndexAddrSoftTy;
+    private nint mdUnlikelyBranch;
+    private nint mdLikelyBranch;
+    // Guarded receiver pointer ComputeFieldPtr uses instead of reloading the local.
+    private int curRecvOverrideLocal = -1;
+    private nint curRecvOverrideVal;
+    // Per MIR block: guarded pointer value already computed for a local (0 = none).
+    // Soft-fail hands out the same stand-in every time, so a later use in the
+    // block reuses the value; a redefinition of the local or a new block drops it.
+    private nint[] curGuardedVal;
+    private int[] curGuardedEpoch;
+    private int curGuardEpoch;
+    private bool[] curAddrTaken;
+    // Per-function dominator & non-null branch narrowing state (built in BeginNullGuardFunc).
+    private int[] curIdom;
+    private bool[] curSingleDef;
+    private int[] curDefBlock;
+    private int[] curCanonLocal;
+    private int[] curBlockNonNullLoc;
+    private bool curFuncNoTry;
+    private int curNullGuardSkipDepth;
+    private int[] curDomGuardHead;
+    private List<int> curDomGuardNext;
+    private List<int> curDomGuardLocal;
+    private List<nint> curDomGuardVal;
+    private List<int> curDomGuardTryDepth;
+    private List<int> curDomGuardUnwindBb;
+
+    private bool IsNullGuardRecvType(int tid) {
+        int inner = (tid > 0 && this.mir != null && this.mir.Types != null)
+            ? this.mir.Types.UnwrapNullable(tid)
+            : 0;
+        if (inner <= 0 || this.mapper.IsStructValueType(inner)) {
+            return false;
+        }
+        SemaType t = this.mir.Types.GetType(inner);
+        return t.Kind == TypeKind.Class || t.Kind == TypeKind.Interface || t.Kind == TypeKind.Object ||
+            t.Kind == TypeKind.GenericInst;
+    }
+
+    private static bool IsNullGuardFieldFlags(int flags) {
+        int skip = MirInstFlags.StaticField() | MirInstFlags.RawByteOffset() | MirInstFlags.ArrayLength() |
+            MirInstFlags.StringLength() | MirInstFlags.NullableHasValue() | MirInstFlags.NullableValue();
+        return (flags & skip) == 0;
+    }
+
+    /// Callee func id for a direct call that dispatches on an instance receiver
+    /// (class/interface method, not static, not a closure body); -1 otherwise.
+    private int NullGuardInstanceCallee(int symId, bool isDirectFuncId, int argLen) {
+        if (argLen <= 0 || (!isDirectFuncId && symId <= 0)) { return -1; }
+        int fid = isDirectFuncId ? symId : this.mir.LookupFuncBySym(symId);
+        if (fid < 0 || fid >= this.mir.Funcs.Count) { return -1; }
+        MirFunc callee = this.mir.Funcs[fid];
+        if (callee == null || callee.IsStatic || callee.IsClosure || callee.OwnerTypeSymId <= 0 || this.mir.Symbols == null) {
+            return -1;
+        }
+        Symbol owner = this.mir.Symbols.GetSymbol(callee.OwnerTypeSymId);
+        if (!owner.IsValid() || (owner.Kind != SymbolKind.Class && owner.Kind != SymbolKind.Interface)) {
+            return -1;
+        }
+        int actualSymId = isDirectFuncId ? callee.SymId : symId;
+        if (this.IsBuiltinConsoleSym(actualSymId) || this.IsBuiltinIntrinsicSym(actualSymId)) {
+            return -1;
+        }
+        return fid;
+    }
+
+    private void NoteRefArgs(MirFunc fn, int fid, int argStart, int argLen, bool[] addrTaken) {
+        if (fid < 0 || fid >= this.mir.Funcs.Count) {
+            return;
+        }
+        MirFunc callee = this.mir.Funcs[fid];
+        if (callee == null) { return; }
+        int pi = 0;
+        for (int i = 0; i < callee.Locals.Count && pi < argLen; i = i + 1) {
+            if (!callee.Locals[i].IsParam) { continue; }
+            int a = fn.ArgPool[argStart + pi];
+            if (a >= 0 && a < addrTaken.Length &&
+                this.mapper.IsRefType(callee.Locals[i].TypeId) &&
+                !this.mapper.IsRefType(fn.Locals[a].TypeId)) {
+                addrTaken[a] = true;
+            }
+            pi = pi + 1;
+        }
+    }
+
+    private void ComputeNullFacts(MirFunc fn, out bool[] nonNull, out bool[] addrTaken, out int[] copySrc) {
+        int n = fn.Locals.Count;
+        nonNull = new bool[n];
+        addrTaken = new bool[n];
+        int[] defs = MirCfgUtil.CountDefs(fn);
+        // Per local: number of non-null-producing defs, and the copy source (or -2
+        // when copies come from more than one source).
+        int[] goodDefs = new int[n];
+        copySrc = new int[n];
+        for (int i = 0; i < n; i = i + 1) { copySrc[i] = -1; }
+
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                MirInst inst = blk.Insts[k];
+                MirOp op = inst.Op;
+                if (op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < n) {
+                    addrTaken[inst.SrcA] = true;
+                } else if (op == MirOp.Call) {
+                    bool dfid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0;
+                    int cf = dfid ? inst.SymId : (inst.SymId > 0 ? this.mir.LookupFuncBySym(inst.SymId) : -1);
+                    this.NoteRefArgs(fn, cf, inst.ArgStart, inst.ArgLen, addrTaken);
+                } else if (op == MirOp.CallVirtual) {
+                    int cf = (inst.Flags & MirInstFlags.DirectFuncId()) != 0 && inst.FieldIdx >= 0
+                        ? inst.FieldIdx : this.mir.LookupFuncBySym(inst.SymId);
+                    this.NoteRefArgs(fn, cf, inst.ArgStart, inst.ArgLen, addrTaken);
+                } else if (op == MirOp.CallIndirect) {
+                    for (int i = 0; i < inst.ArgLen; i = i + 1) {
+                        int a = fn.ArgPool[inst.ArgStart + i];
+                        if (a >= 0 && a < n) { addrTaken[a] = true; }
+                    }
+                }
+                int d = inst.DstLocal;
+                if (d < 0 || d >= n) { continue; }
+                if (op == MirOp.NewObj || op == MirOp.NewArray || op == MirOp.ConstString ||
+                    op == MirOp.StrConcat || op == MirOp.MakeClosure) {
+                    goodDefs[d] = goodDefs[d] + 1;
+                } else if ((op == MirOp.Copy || op == MirOp.Move) && inst.SrcA >= 0 && inst.SrcA < n) {
+                    goodDefs[d] = goodDefs[d] + 1;
+                    copySrc[d] = copySrc[d] == -1 || copySrc[d] == inst.SrcA ? inst.SrcA : -2;
+                }
+            }
+            MirTerm t = blk.Term;
+            if (t.Kind == MirTermKind.Invoke) {
+                bool dfid = (t.Flags & MirInstFlags.DirectFuncId()) != 0;
+                int cf = dfid ? t.CallSymId : (t.CallSymId > 0 ? this.mir.LookupFuncBySym(t.CallSymId) : -1);
+                this.NoteRefArgs(fn, cf, t.ArgStart, t.ArgLen, addrTaken);
+            }
+        }
+
+        // `this` of an instance method: receivers are guarded at every call site.
+        if (n > 0 && !fn.IsStatic && fn.OwnerTypeSymId > 0 && fn.Locals[0].IsParam && defs[0] == 1 && !addrTaken[0]) {
+            nonNull[0] = true;
+        }
+        // Least fixpoint: producer-only locals, then copies of proven locals.
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (int i = 0; i < n; i = i + 1) {
+                if (nonNull[i] || addrTaken[i] || fn.Locals[i].IsParam || defs[i] == 0 || goodDefs[i] != defs[i]) {
+                    continue;
+                }
+                int src = copySrc[i];
+                if (src == -2 || (src >= 0 && !nonNull[src])) { continue; }
+                nonNull[i] = true;
+                changed = true;
+            }
+        }
+    }
+
+    private bool NullGuardNeeded(MirFunc fn, int recv, bool[] nonNull) {
+        return recv >= 0 && recv < fn.Locals.Count && !nonNull[recv] && this.IsNullGuardRecvType(fn.Locals[recv].TypeId);
+    }
+
+    /// True when lowering <paramref name="fn"/> emits at least one null guard
+    /// outside call-virtual sites (those already make a function can-throw).
+    /// Caches the facts for LowerFunction.
+    private bool FuncHasNullGuardSite(int fid, MirFunc fn) {
+        bool[] nonNull = null;
+        bool[] addrTaken = null;
+        int[] copySrc = null;
+        this.ComputeNullFacts(fn, out nonNull, out addrTaken, out copySrc);
+        this.nullFactsNonNull[fid] = nonNull;
+        this.nullFactsCopySrc[fid] = copySrc;
+        this.nullFactsAddrTaken[fid] = addrTaken;
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                MirInst inst = blk.Insts[k];
+                MirOp op = inst.Op;
+                if ((op == MirOp.GetField || op == MirOp.SetField || op == MirOp.FieldAddr) &&
+                    MirCodegen.IsNullGuardFieldFlags(inst.Flags) && this.NullGuardNeeded(fn, inst.SrcA, nonNull)) {
+                    return true;
+                }
+                if (op == MirOp.Call) {
+                    bool dfid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0;
+                    if (this.NullGuardInstanceCallee(inst.SymId, dfid, inst.ArgLen) >= 0 &&
+                        this.NullGuardNeeded(fn, fn.ArgPool[inst.ArgStart], nonNull)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private void BeginNullGuardFunc(MirFunc fn) {
+        int f = this.curFuncIdx;
+        this.curNullGuardOff = this.IsEhRuntimeSelfFunc(f);
+        bool cached = this.nullFactsNonNull != null && f >= 0 && f < this.nullFactsNonNull.Length && this.nullFactsNonNull[f] != null;
+        if (cached) {
+            this.curNonNull = this.nullFactsNonNull[f];
+            this.curCopySrc = this.nullFactsCopySrc[f];
+            this.curAddrTaken = this.nullFactsAddrTaken[f];
+            this.nullFactsNonNull[f] = null;
+            this.nullFactsCopySrc[f] = null;
+            this.nullFactsAddrTaken[f] = null;
+        } else {
+            this.ComputeNullFacts(fn, out this.curNonNull, out this.curAddrTaken, out this.curCopySrc);
+        }
+        this.curGuardedVal = new nint[fn.Locals.Count];
+        this.curGuardedEpoch = new int[fn.Locals.Count];
+        this.curGuardEpoch = 1;
+        this.curNullGuardSkipDepth = 0;
+        this.curFuncNoTry = fn.EhFrameCount == 0;
+        this.ComputeNullDomFacts(fn);
+    }
+
+    private void ComputeNullDomFacts(MirFunc fn) {
+        this.curIdom = null;
+        this.curSingleDef = null;
+        this.curDefBlock = null;
+        this.curCanonLocal = null;
+        this.curBlockNonNullLoc = null;
+        this.curDomGuardHead = null;
+        this.curDomGuardNext = null;
+        this.curDomGuardLocal = null;
+        this.curDomGuardVal = null;
+        this.curDomGuardTryDepth = null;
+        this.curDomGuardUnwindBb = null;
+
+        if (this.curNullGuardOff || this.curErrSlot == 0 || fn == null) { return; }
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        if (nBlocks <= 1 || nBlocks > 4096 || nLocals <= 0) { return; }
+
+        int[] defs = MirCfgUtil.CountDefs(fn);
+        bool[] singleDef = new bool[nLocals];
+        int[] defBlock = new int[nLocals];
+        bool[] isConstNull = new bool[nLocals];
+        for (int i = 0; i < nLocals; i = i + 1) {
+            singleDef[i] = defs[i] == 1 && !this.curAddrTaken[i];
+            defBlock[i] = -1;
+        }
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                MirInst inst = blk.Insts[k];
+                int d = inst.DstLocal;
+                if (d >= 0 && d < nLocals) {
+                    defBlock[d] = b;
+                    if (inst.Op == MirOp.ConstNull && singleDef[d]) {
+                        isConstNull[d] = true;
+                    }
+                }
+            }
+            if (blk.Term.Kind == MirTermKind.Invoke && blk.Term.RetLocal >= 0 && blk.Term.RetLocal < nLocals) {
+                defBlock[blk.Term.RetLocal] = b;
+            }
+        }
+
+        int[] canon = new int[nLocals];
+        for (int i = 0; i < nLocals; i = i + 1) {
+            int cur = i;
+            for (int hop = 0; hop < 8; hop = hop + 1) {
+                if (!singleDef[cur] || this.curCopySrc == null || cur >= this.curCopySrc.Length) { break; }
+                int src = this.curCopySrc[cur];
+                if (src < 0 || src >= nLocals || src == cur || !singleDef[src]) { break; }
+                cur = src;
+            }
+            canon[i] = cur;
+        }
+
+        // Iterative DFS from block 0 to compute reverse-postorder and reachable predecessors.
+        int[] succHead = new int[nBlocks];
+        for (int b = 0; b < nBlocks; b = b + 1) { succHead[b] = -1; }
+        List<int> succTo = new List<int>();
+        List<int> succNext = new List<int>();
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            MirTerm t = fn.Blocks[b].Term;
+            switch (t.Kind) {
+                case MirTermKind.Goto:
+                    MirCodegen.AddCfgEdge(b, t.TargetA, nBlocks, succHead, succTo, succNext);
+                    break;
+                case MirTermKind.Branch:
+                case MirTermKind.Invoke:
+                case MirTermKind.TryEnter:
+                    MirCodegen.AddCfgEdge(b, t.TargetB, nBlocks, succHead, succTo, succNext);
+                    MirCodegen.AddCfgEdge(b, t.TargetA, nBlocks, succHead, succTo, succNext);
+                    break;
+                case MirTermKind.Switch:
+                    MirCodegen.AddCfgEdge(b, t.TargetA, nBlocks, succHead, succTo, succNext);
+                    for (int c = 0; c < t.CaseLen; c = c + 1) {
+                        if (t.CaseStart + c < fn.SwitchCases.Count) {
+                            MirCodegen.AddCfgEdge(b, fn.SwitchCases[t.CaseStart + c].TargetBlock, nBlocks, succHead, succTo, succNext);
+                        }
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        bool[] vis = new bool[nBlocks];
+        int[] stackBlk = new int[nBlocks];
+        int[] stackEdge = new int[nBlocks];
+        int[] postOrder = new int[nBlocks];
+        int postCount = 0;
+        int top = 0;
+        vis[0] = true;
+        stackBlk[0] = 0;
+        stackEdge[0] = succHead[0];
+        top = 1;
+        while (top > 0) {
+            int e = stackEdge[top - 1];
+            if (e >= 0) {
+                stackEdge[top - 1] = succNext[e];
+                int dst = succTo[e];
+                if (!vis[dst]) {
+                    vis[dst] = true;
+                    stackBlk[top] = dst;
+                    stackEdge[top] = succHead[dst];
+                    top = top + 1;
+                }
+            } else {
+                postOrder[postCount] = stackBlk[top - 1];
+                postCount = postCount + 1;
+                top = top - 1;
+            }
+        }
+
+        int[] rpo = new int[postCount];
+        int[] rpoPos = new int[nBlocks];
+        for (int b = 0; b < nBlocks; b = b + 1) { rpoPos[b] = -1; }
+        for (int i = 0; i < postCount; i = i + 1) {
+            int b = postOrder[postCount - 1 - i];
+            rpo[i] = b;
+            rpoPos[b] = i;
+        }
+
+        int[] predHead = new int[nBlocks];
+        int[] predEdgeCount = new int[nBlocks];
+        for (int b = 0; b < nBlocks; b = b + 1) { predHead[b] = -1; }
+        List<int> predFrom = new List<int>();
+        List<int> predNext = new List<int>();
+        for (int i = 0; i < postCount; i = i + 1) {
+            int b = rpo[i];
+            for (int e = succHead[b]; e >= 0; e = succNext[e]) {
+                int dst = succTo[e];
+                predEdgeCount[dst] = predEdgeCount[dst] + 1;
+                int pIdx = predFrom.Count;
+                predFrom.Add(b);
+                predNext.Add(predHead[dst]);
+                predHead[dst] = pIdx;
+            }
+        }
+
+        int[] idom = new int[nBlocks];
+        for (int b = 0; b < nBlocks; b = b + 1) { idom[b] = -1; }
+        idom[0] = 0;
+        bool changed = true;
+        int iter = 0;
+        while (changed && iter < 64) {
+            changed = false;
+            iter = iter + 1;
+            for (int i = 1; i < postCount; i = i + 1) {
+                int b = rpo[i];
+                int newIdom = -1;
+                for (int pe = predHead[b]; pe >= 0; pe = predNext[pe]) {
+                    int p = predFrom[pe];
+                    if (idom[p] >= 0) {
+                        if (newIdom < 0) {
+                            newIdom = p;
+                        } else {
+                            newIdom = MirCodegen.DomIntersect(p, newIdom, idom, rpoPos);
+                        }
+                    }
+                }
+                if (newIdom >= 0 && idom[b] != newIdom) {
+                    idom[b] = newIdom;
+                    changed = true;
+                }
+            }
+        }
+        idom[0] = -1;
+
+        this.curIdom = idom;
+        this.curSingleDef = singleDef;
+        this.curDefBlock = defBlock;
+        this.curCanonLocal = canon;
+
+        // Detect `if (x != null)` / `if (x == null) return;` non-null target blocks.
+        int[] blockNonNull = new int[nBlocks];
+        for (int b = 0; b < nBlocks; b = b + 1) { blockNonNull[b] = -1; }
+        for (int i = 0; i < postCount; i = i + 1) {
+            int b = rpo[i];
+            MirBlock blk = fn.Blocks[b];
+            if (blk.Term.Kind != MirTermKind.Branch) { continue; }
+            int cond = blk.Term.CondLocal;
+            if (cond < 0 || cond >= nLocals) { continue; }
+            bool invert = false;
+            for (int k = blk.Insts.Count - 1; k >= 0; k = k - 1) {
+                MirInst inst = blk.Insts[k];
+                if (inst.DstLocal != cond) { continue; }
+                if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) && inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                    cond = inst.SrcA;
+                    continue;
+                }
+                if (inst.Op == MirOp.Unary && inst.TokenOp == TokenKind.Bang && inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                    cond = inst.SrcA;
+                    invert = !invert;
+                    continue;
+                }
+                if (inst.Op == MirOp.Binary && (inst.TokenOp == TokenKind.EqEq || inst.TokenOp == TokenKind.BangEq)) {
+                    int lhs = inst.SrcA;
+                    int rhs = inst.SrcB;
+                    int tested = -1;
+                    if (lhs >= 0 && lhs < nLocals && rhs >= 0 && rhs < nLocals) {
+                        if (isConstNull[lhs] && !isConstNull[rhs]) { tested = rhs; }
+                        else if (isConstNull[rhs] && !isConstNull[lhs]) { tested = lhs; }
+                    }
+                    if (tested >= 0) {
+                        int cLoc = canon[tested];
+                        if (singleDef[cLoc] && this.IsNullGuardRecvType(fn.Locals[cLoc].TypeId) &&
+                            (fn.Locals[cLoc].IsParam || defBlock[cLoc] == b || this.BlockDominates(defBlock[cLoc], b))) {
+                            bool nonNullOnTrue = (inst.TokenOp == TokenKind.BangEq) ? !invert : invert;
+                            int target = nonNullOnTrue ? blk.Term.TargetA : blk.Term.TargetB;
+                            if (target > 0 && target < nBlocks && target != b && predEdgeCount[target] == 1) {
+                                blockNonNull[target] = cLoc;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        this.curBlockNonNullLoc = blockNonNull;
+
+        int[] gHead = new int[nBlocks];
+        for (int b = 0; b < nBlocks; b = b + 1) { gHead[b] = -1; }
+        this.curDomGuardHead = gHead;
+        this.curDomGuardNext = new List<int>();
+        this.curDomGuardLocal = new List<int>();
+        this.curDomGuardVal = new List<nint>();
+        this.curDomGuardTryDepth = new List<int>();
+        this.curDomGuardUnwindBb = new List<int>();
+    }
+
+    private static void AddCfgEdge(int from, int to, int nBlocks, int[] head, List<int> toList, List<int> nextList) {
+        if (to < 0 || to >= nBlocks) { return; }
+        int idx = toList.Count;
+        toList.Add(to);
+        nextList.Add(head[from]);
+        head[from] = idx;
+    }
+
+    private static int DomIntersect(int b1, int b2, int[] idom, int[] rpoPos) {
+        int f1 = b1;
+        int f2 = b2;
+        int guard = 0;
+        while (f1 != f2 && guard < 4096) {
+            guard = guard + 1;
+            while (rpoPos[f1] > rpoPos[f2]) {
+                f1 = idom[f1];
+                if (f1 < 0) { return 0; }
+            }
+            while (rpoPos[f2] > rpoPos[f1]) {
+                f2 = idom[f2];
+                if (f2 < 0) { return 0; }
+            }
+        }
+        return f1;
+    }
+
+    private bool BlockDominates(int dom, int node) {
+        if (dom < 0 || node < 0 || this.curIdom == null || dom >= this.curIdom.Length || node >= this.curIdom.Length) {
+            return false;
+        }
+        if (dom == node) { return true; }
+        int cur = this.curIdom[node];
+        for (int step = 0; step < 128 && cur >= 0; step = step + 1) {
+            if (cur == dom) { return true; }
+            cur = this.curIdom[cur];
+        }
+        return false;
+    }
+
+    private bool IsDomProvenNonNull(int b, int recv) {
+        if (this.curIdom == null || this.curBlockNonNullLoc == null || this.curCanonLocal == null || this.curSingleDef == null) {
+            return false;
+        }
+        if (b < 0 || b >= this.curBlockNonNullLoc.Length || recv < 0 || recv >= this.curCanonLocal.Length) {
+            return false;
+        }
+        int canon = this.curCanonLocal[recv];
+        if (!this.curSingleDef[canon]) { return false; }
+        int d = b;
+        for (int step = 0; step < 128 && d >= 0; step = step + 1) {
+            if (this.curBlockNonNullLoc[d] == canon) { return true; }
+            d = this.curIdom[d];
+        }
+        return false;
+    }
+
+    /// A new MIR block: cached guarded values from other blocks may not dominate it.
+    private void BeginNullGuardBlock() {
+        this.curGuardEpoch = this.curGuardEpoch + 1;
+        this.curNullGuardSkipDepth = 0;
+    }
+
+    /// A redefinition of <paramref name="local"/> invalidates its cached guarded value.
+    private void NoteNullGuardDef(int local) {
+        if (this.curGuardedEpoch != null && local >= 0 && local < this.curGuardedEpoch.Length) {
+            this.curGuardedEpoch[local] = 0;
+        }
+        if (this.curDomGuardHead != null && this.curBlockIdx >= 0 && this.curBlockIdx < this.curDomGuardHead.Length &&
+            local >= 0 && this.curCanonLocal != null && local < this.curCanonLocal.Length) {
+            int canon = this.curCanonLocal[local];
+            for (int idx = this.curDomGuardHead[this.curBlockIdx]; idx >= 0; idx = this.curDomGuardNext[idx]) {
+                if (this.curDomGuardLocal[idx] == canon) {
+                    this.curDomGuardVal[idx] = 0;
+                }
+            }
+        }
+    }
+
+    /// Starts a guarded receiver use. Returns 0 when no check is needed;
+    /// otherwise the still-open null path (after the throw-or-report call) and
+    /// leaves the builder in the non-null path. Close with EmitNullGuardEnd.
+    private nint EmitNullGuardBegin(int recv) {
+        if (!this.NullGuardApplies(recv)) { return 0; }
+        nint recvVal = this.LoadLocal(recv);
+        nint okBb = 0;
+        nint stand = 0;
+        this.EmitNullRecvCold(recv, recvVal, 0, out okBb, out stand);
+        nint skipBb = this.builder.GetInsertBlock();
+        this.builder.PositionAtEnd(okBb);
+        this.curNullGuardSkipDepth = this.curNullGuardSkipDepth + 1;
+        return skipBb;
+    }
+
+    /// Receivers of plain, non-abstract classes get the per-thread stand-in
+    /// stamped with their class (virtual dispatch works on it); other receivers
+    /// (interface, generic, object, abstract) skip a soft-failed call instead.
+    private int NullGuardStandInClass(int recv) {
+        if (recv < 0 || recv >= this.curFunc.Locals.Count || this.vtables == null || this.mir.Symbols == null) { return 0; }
+        int tid = this.mir.Types.UnwrapNullable(this.curFunc.Locals[recv].TypeId);
+        SemaType t = this.mir.Types.GetType(tid);
+        if (t.Kind != TypeKind.Class || t.SymId <= 0) { return 0; }
+        if ((this.mir.Symbols.GetSymbol(t.SymId).Flags & AstFlags.Abstract()) != 0) { return 0; }
+        return t.SymId;
+    }
+
+    private const int SoftScratchPayload = 65536;
+
+    /// Thread-local soft-fail stand-in object `{ i64 header, [64 KiB] payload }`:
+    /// immortal, zero-initialised, lazily allocated per thread only if a soft-fail trap runs,
+    /// keeping `.tls` on disk at pointer size (0 bytes in .tbss / 8 bytes in PE .tls).
+    private nint GetSoftScratchPayload(nint ownerFn) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i64Ty = this.ctx.Int64Type();
+        if (this.softScratchGlobal == 0) {
+            int ptrBytes = this.mapper != null ? this.mapper.PointerSizeBytes() : 8;
+            nint g = this.mod.AddGlobal(ptrTy, "zan_soft_scratch_ptr");
+            this.mod.SetInitializer(g, this.ctx.ConstPointerNull(ptrTy));
+            this.mod.SetLinkage(g, LlvmLinkage.Internal);
+            this.mod.SetAlignment(g, (uint)ptrBytes);
+            this.MarkThreadLocal(g, "zan_soft_scratch_ptr", ptrTy, ptrBytes);
+            this.softScratchGlobal = g;
+        }
+        nint slot = this.TlsAddress(this.softScratchGlobal);
+        nint cur = this.builder.BuildLoad2(ptrTy, slot, "soft.p");
+        nint entryBb = this.builder.GetInsertBlock();
+        nint allocBb = this.mod.AppendBasicBlock(ownerFn, "soft.alloc");
+        nint doneBb = this.mod.AppendBasicBlock(ownerFn, "soft.ready");
+        nint isNull = this.builder.BuildICmp(LlvmIntPredicate.Eq, cur, this.ctx.ConstPointerNull(ptrTy), "soft.nil");
+        this.MarkUnlikelyTrue(this.builder.BuildCondBr(isNull, allocBb, doneBb));
+
+        this.builder.PositionAtEnd(allocBb);
+        nint[] cParams = new nint[2];
+        cParams[0] = i64Ty;
+        cParams[1] = i64Ty;
+        nint callocTy = 0;
+        nint callocFn = this.GetOrDeclLibcFn("calloc", ptrTy, cParams, out callocTy);
+        nint[] cArgs = new nint[2];
+        cArgs[0] = this.ctx.ConstInt(i64Ty, 1UL, false);
+        cArgs[1] = this.ctx.ConstInt(i64Ty, (ulong)(8 + SoftScratchPayload), false);
+        nint fresh = this.builder.BuildCall2(callocTy, callocFn, cArgs, "soft.mem");
+        this.builder.BuildStore(this.ctx.ConstInt(i64Ty, MirCodegen.SoftScratchHeader(0), false), fresh);
+        this.builder.BuildStore(fresh, slot);
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(doneBb);
+        nint basePhi = this.builder.BuildPhi(ptrTy, "soft.base");
+        nint[] pVals = new nint[2];
+        nint[] pBbs = new nint[2];
+        pVals[0] = cur;
+        pBbs[0] = entryBb;
+        pVals[1] = fresh;
+        pBbs[1] = allocBb;
+        this.builder.AddIncoming(basePhi, pVals, pBbs);
+
+        nint[] idx = new nint[1];
+        idx[0] = this.ctx.ConstInt(i64Ty, 8UL, false);
+        return this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), basePhi, idx, "soft.obj");
+    }
+
+    /// Class-object header word: immortal RC, class marker + immortal flag, site id.
+    private static ulong SoftScratchHeader(int siteId) {
+        ulong tw = 0x40000000UL | 0x04000000UL | (ulong)(siteId & 0x00FFFFFF);
+        return (tw << 32) | 0xFFFFFFFFUL;
+    }
+
+    /// Module-internal cold `ptr zan_rt_null_recv_soft(string msg, i64 header, ptr vt)`:
+    /// inside a try sets a pending NullReferenceException(msg) and returns null;
+    /// otherwise reports via zan_core_guard_oob(2) (exits 70 under ZAN_RT_HARD / --strict-runtime)
+    /// and returns this thread's stand-in object, its header set to `header`
+    /// when non-zero and `vt` stored at offset 0 when non-null. Everything stays
+    /// out of line so a guard site costs one call, one test and a phi.
+    private nint GetOrCreateNullRecvSoftFn() {
+        if (this.fnNullRecvSoft != 0) { return this.fnNullRecvSoft; }
+        nint savedBb = this.builder.GetInsertBlock();
+        nint ptrTy = this.ctx.PtrType();
+        nint i64 = this.ctx.Int64Type();
+        nint[] parms = new nint[3];
+        parms[0] = ptrTy;
+        parms[1] = i64;
+        parms[2] = ptrTy;
+        this.fnNullRecvSoftTy = this.ctx.FunctionType(ptrTy, parms, false);
+        nint fn = this.mod.AddFunction("zan_rt_null_recv_soft", this.fnNullRecvSoftTy);
+        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        this.mod.AddFunctionAttr(fn, "noinline");
+        this.mod.AddFunctionAttr(fn, "cold");
+        if (this.opts != null && (this.opts.Publish || this.opts.OptimizeForSize)) {
+            this.mod.AddFunctionAttr(fn, "optsize");
+            this.mod.AddFunctionAttr(fn, "minsize");
+        }
+        this.fnNullRecvSoft = fn;
+
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        nint throwBb = this.mod.AppendBasicBlock(fn, "in.try");
+        nint softBb = this.mod.AppendBasicBlock(fn, "soft");
+        nint hdrBb = this.mod.AppendBasicBlock(fn, "soft.hdr");
+        nint vtChkBb = this.mod.AppendBasicBlock(fn, "soft.vtchk");
+        nint vtBb = this.mod.AppendBasicBlock(fn, "soft.vt");
+        nint retBb = this.mod.AppendBasicBlock(fn, "soft.ret");
+        this.builder.PositionAtEnd(entryBb);
+        nint inTry = this.eh.EmitCheckInTry(this.builder);
+        this.builder.BuildCondBr(inTry, throwBb, softBb);
+
+        this.builder.PositionAtEnd(throwBb);
+        nint excPtr = this.AllocNamedBuiltinExceptionMsg("System.NullReferenceException", this.mod.GetParam(fn, 0U));
+        this.EmitSetCurrentOnlyOwned(excPtr);
+        this.builder.BuildRet(this.ctx.ConstPointerNull(ptrTy));
+
+        this.builder.PositionAtEnd(softBb);
+        nint guardTy = 0;
+        nint guardFn = this.rt.GetCoreGuardOob(out guardTy);
+        nint[] gArgs = new nint[1];
+        gArgs[0] = this.ctx.ConstInt(this.ctx.Int32Type(), 2UL, false);
+        this.builder.BuildCall2(guardTy, guardFn, gArgs, "");
+        nint stand = this.GetSoftScratchPayload(fn);
+        nint hdr = this.mod.GetParam(fn, 1U);
+        nint hasHdr = this.builder.BuildICmp(LlvmIntPredicate.Ne, hdr, this.ctx.ConstInt(i64, 0UL, false), "has.hdr");
+        this.builder.BuildCondBr(hasHdr, hdrBb, vtChkBb);
+        this.builder.PositionAtEnd(hdrBb);
+        nint[] hIdx = new nint[1];
+        hIdx[0] = this.ctx.ConstInt(i64, 0xFFFFFFFFFFFFFFF8UL, true);
+        this.builder.BuildStore(hdr, this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), stand, hIdx, "hdr.ptr"));
+        this.builder.BuildBr(vtChkBb);
+        this.builder.PositionAtEnd(vtChkBb);
+        nint vt = this.mod.GetParam(fn, 2U);
+        nint hasVt = this.builder.BuildICmp(LlvmIntPredicate.Ne, vt, this.ctx.ConstPointerNull(ptrTy), "has.vt");
+        this.builder.BuildCondBr(hasVt, vtBb, retBb);
+        this.builder.PositionAtEnd(vtBb);
+        this.builder.BuildStore(vt, stand);
+        this.builder.BuildBr(retBb);
+        this.builder.PositionAtEnd(retBb);
+        this.builder.BuildRet(stand);
+
+        if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+        return fn;
+    }
+
+    /// 1-arg cold wrapper for field/untyped null guards (clsSym == 0): avoids loading
+    /// two constant zero args (`hdr = 0, vt = null`) at tens of thousands of guard sites.
+    private nint GetOrCreateNullFieldSoftFn() {
+        if (this.fnNullFieldSoft != 0) { return this.fnNullFieldSoft; }
+        nint fullFn = this.GetOrCreateNullRecvSoftFn();
+        nint savedBb = this.builder.GetInsertBlock();
+        nint ptrTy = this.ctx.PtrType();
+        nint[] parms = new nint[1];
+        parms[0] = ptrTy;
+        this.fnNullFieldSoftTy = this.ctx.FunctionType(ptrTy, parms, false);
+        nint fn = this.mod.AddFunction("zan_rt_null_field_soft", this.fnNullFieldSoftTy);
+        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        this.mod.AddFunctionAttr(fn, "noinline");
+        this.mod.AddFunctionAttr(fn, "cold");
+        if (this.opts != null && (this.opts.Publish || this.opts.OptimizeForSize)) {
+            this.mod.AddFunctionAttr(fn, "optsize");
+            this.mod.AddFunctionAttr(fn, "minsize");
+        }
+        this.fnNullFieldSoft = fn;
+
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        this.builder.PositionAtEnd(entryBb);
+        nint[] args = new nint[3];
+        args[0] = this.mod.GetParam(fn, 0U);
+        args[1] = this.ctx.ConstInt(this.ctx.Int64Type(), 0UL, false);
+        args[2] = this.ctx.ConstPointerNull(ptrTy);
+        nint res = this.builder.BuildCall2(this.fnNullRecvSoftTy, fullFn, args, "fsoft");
+        this.builder.BuildRet(res);
+        if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+        return fn;
+    }
+
+    /// 0-arg cold wrapper for generic field/untyped null guards: avoids loading
+    /// the generic NRE message pointer at thousands of guard sites and lets LLVM
+    /// tail-merge identical cold pads inside a function.
+    private nint GetOrCreateNullFieldSoft0Fn() {
+        if (this.fnNullFieldSoft0 != 0) { return this.fnNullFieldSoft0; }
+        nint fullFn = this.GetOrCreateNullRecvSoftFn();
+        nint savedBb = this.builder.GetInsertBlock();
+        nint ptrTy = this.ctx.PtrType();
+        nint[] parms = new nint[0];
+        this.fnNullFieldSoft0Ty = this.ctx.FunctionType(ptrTy, parms, false);
+        nint fn = this.mod.AddFunction("zan_rt_null_field_soft0", this.fnNullFieldSoft0Ty);
+        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        this.mod.AddFunctionAttr(fn, "noinline");
+        this.mod.AddFunctionAttr(fn, "cold");
+        if (this.opts != null && (this.opts.Publish || this.opts.OptimizeForSize)) {
+            this.mod.AddFunctionAttr(fn, "optsize");
+            this.mod.AddFunctionAttr(fn, "minsize");
+        }
+        this.fnNullFieldSoft0 = fn;
+
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        this.builder.PositionAtEnd(entryBb);
+        nint[] args = new nint[3];
+        args[0] = this.mapper.EmitStringLiteralPtr(this.builder, "Object reference not set to an instance of an object.");
+        args[1] = this.ctx.ConstInt(this.ctx.Int64Type(), 0UL, false);
+        args[2] = this.ctx.ConstPointerNull(ptrTy);
+        nint res = this.builder.BuildCall2(this.fnNullRecvSoftTy, fullFn, args, "fsoft0");
+        this.builder.BuildRet(res);
+        if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+        return fn;
+    }
+
+    /// 2-arg cold wrapper for generic typed-receiver null guards (`hdr, vt`): avoids
+    /// materializing the generic NRE message string at every typed call guard site.
+    private nint GetOrCreateNullRecvSoft0Fn() {
+        if (this.fnNullRecvSoft0 != 0) { return this.fnNullRecvSoft0; }
+        nint fullFn = this.GetOrCreateNullRecvSoftFn();
+        nint savedBb = this.builder.GetInsertBlock();
+        nint ptrTy = this.ctx.PtrType();
+        nint[] parms = new nint[2];
+        parms[0] = this.ctx.Int64Type();
+        parms[1] = ptrTy;
+        this.fnNullRecvSoft0Ty = this.ctx.FunctionType(ptrTy, parms, false);
+        nint fn = this.mod.AddFunction("zan_rt_null_recv_soft0", this.fnNullRecvSoft0Ty);
+        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        this.mod.AddFunctionAttr(fn, "noinline");
+        this.mod.AddFunctionAttr(fn, "cold");
+        if (this.opts != null && (this.opts.Publish || this.opts.OptimizeForSize)) {
+            this.mod.AddFunctionAttr(fn, "optsize");
+            this.mod.AddFunctionAttr(fn, "minsize");
+        }
+        this.fnNullRecvSoft0 = fn;
+
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        this.builder.PositionAtEnd(entryBb);
+        nint[] args = new nint[3];
+        args[0] = this.mapper.EmitStringLiteralPtr(this.builder, "Object reference not set to an instance of an object.");
+        args[1] = this.mod.GetParam(fn, 0U);
+        args[2] = this.mod.GetParam(fn, 1U);
+        nint res = this.builder.BuildCall2(this.fnNullRecvSoftTy, fullFn, args, "rsoft0");
+        this.builder.BuildRet(res);
+        if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+        return fn;
+    }
+
+    /// Emits the null test and its cold side, a single zan_rt_null_recv_soft
+    /// call (inside a try it then branches to the active unwind target). Leaves
+    /// the builder at the end of the cold side (not terminated); `okBb` is the
+    /// non-null continuation and `stand` the stand-in pointer.
+    private void EmitNullRecvCold(int recv, nint recvVal, int clsSym, out nint okBb, out nint stand) {
+        nint ptrTy = this.ctx.PtrType();
+        nint isNull = this.builder.BuildICmp(LlvmIntPredicate.Eq, recvVal, this.ctx.ConstPointerNull(ptrTy), "recv.null");
+        nint nullBb = this.mod.AppendBasicBlock(this.curLlvmFn, "recv.nul");
+        okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "recv.ok");
+        this.MarkUnlikelyTrue(this.builder.BuildCondBr(isNull, nullBb, okBb));
+
+        this.builder.PositionAtEnd(nullBb);
+        bool stripRecvName = this.opts != null && this.opts.Publish && !this.opts.EmitDebugInfo && !this.opts.RuntimeChecksExplicit;
+        string rName = stripRecvName ? "" : this.NullGuardRecvName(recv);
+        if (rName.Length == 0) {
+            if (clsSym <= 0) {
+                nint fFn0 = this.GetOrCreateNullFieldSoft0Fn();
+                nint[] fArgs0 = new nint[0];
+                stand = this.builder.BuildCall2(this.fnNullFieldSoft0Ty, fFn0, fArgs0, "recv.stand");
+            } else {
+                nint vt = 0;
+                if (this.vtables.HasVptrAtZero(clsSym)) { vt = this.vtables.GetClassVTableGlobal(clsSym); }
+                nint fn0 = this.GetOrCreateNullRecvSoft0Fn();
+                nint[] args0 = new nint[2];
+                int softSite = this.vtables != null ? this.vtables.GetCompactSiteId(clsSym) : 0;
+                args0[0] = this.ctx.ConstInt(this.ctx.Int64Type(), softSite > 0 ? MirCodegen.SoftScratchHeader(softSite) : 0UL, false);
+                args0[1] = vt != 0 ? vt : this.ctx.ConstPointerNull(ptrTy);
+                stand = this.builder.BuildCall2(this.fnNullRecvSoft0Ty, fn0, args0, "recv.stand");
+            }
+        } else {
+            string nreMsg = "null reference: receiver '" + rName + "' is null";
+            nint msgPtr = this.mapper.EmitStringLiteralPtr(this.builder, nreMsg);
+            if (clsSym <= 0) {
+                nint fFn = this.GetOrCreateNullFieldSoftFn();
+                nint[] fArgs = new nint[1];
+                fArgs[0] = msgPtr;
+                stand = this.builder.BuildCall2(this.fnNullFieldSoftTy, fFn, fArgs, "recv.stand");
+            } else {
+                nint vt = 0;
+                if (this.vtables.HasVptrAtZero(clsSym)) { vt = this.vtables.GetClassVTableGlobal(clsSym); }
+                nint fn = this.GetOrCreateNullRecvSoftFn();
+                nint[] args = new nint[3];
+                args[0] = msgPtr;
+                int softSite = this.vtables != null ? this.vtables.GetCompactSiteId(clsSym) : 0;
+                args[1] = this.ctx.ConstInt(this.ctx.Int64Type(), softSite > 0 ? MirCodegen.SoftScratchHeader(softSite) : 0UL, false);
+                args[2] = vt != 0 ? vt : this.ctx.ConstPointerNull(ptrTy);
+                stand = this.builder.BuildCall2(this.fnNullRecvSoftTy, fn, args, "recv.stand");
+            }
+        }
+        nint thrown = this.builder.BuildICmp(LlvmIntPredicate.Eq, stand, this.ctx.ConstPointerNull(ptrTy), "recv.thrown");
+        nint thrownBb = this.mod.AppendBasicBlock(this.curLlvmFn, "recv.exc");
+        nint softBb = this.mod.AppendBasicBlock(this.curLlvmFn, "recv.soft");
+        this.builder.BuildCondBr(thrown, thrownBb, softBb);
+        this.builder.PositionAtEnd(thrownBb);
+        this.EmitStoreCurrentExcAndUnwind(this.GetCallUnwindLlvmBb());
+        this.builder.PositionAtEnd(softBb);
+    }
+
+    /// `!prof` weights marking the true edge of a null/oob check as cold.
+    private void MarkUnlikelyTrue(nint condBr) {
+        if (condBr == 0) { return; }
+        if (this.mdUnlikelyBranch == 0) {
+            nint[] ops = new nint[3];
+            ops[0] = this.ctx.MDString("branch_weights");
+            ops[1] = this.ctx.ValueAsMetadata(this.ctx.ConstInt(this.ctx.Int32Type(), 1UL, false));
+            ops[2] = this.ctx.ValueAsMetadata(this.ctx.ConstInt(this.ctx.Int32Type(), 1048575UL, false));
+            this.mdUnlikelyBranch = this.ctx.MetadataAsValue(this.ctx.MDNode(ops));
+        }
+        this.builder.SetMetadata(condBr, this.ctx.GetMDKindID("prof"), this.mdUnlikelyBranch);
+    }
+
+    /// `!prof` weights marking the true edge as hot (1048575:1) and false edge as cold.
+    private void MarkUnlikelyFalse(nint condBr) {
+        if (condBr == 0) { return; }
+        if (this.mdLikelyBranch == 0) {
+            nint[] ops = new nint[3];
+            ops[0] = this.ctx.MDString("branch_weights");
+            ops[1] = this.ctx.ValueAsMetadata(this.ctx.ConstInt(this.ctx.Int32Type(), 1048575UL, false));
+            ops[2] = this.ctx.ValueAsMetadata(this.ctx.ConstInt(this.ctx.Int32Type(), 1UL, false));
+            this.mdLikelyBranch = this.ctx.MetadataAsValue(this.ctx.MDNode(ops));
+        }
+        this.builder.SetMetadata(condBr, this.ctx.GetMDKindID("prof"), this.mdLikelyBranch);
+    }
+
+    private bool IsLocalNonNull(int loc) {
+        if (this.curNullGuardOff || this.curNonNull == null || loc < 0 || loc >= this.curNonNull.Length) {
+            return false;
+        }
+        return this.curNonNull[loc] || this.IsDomProvenNonNull(this.curBlockIdx, loc);
+    }
+
+    private bool NullGuardApplies(int recv) {
+        if (this.curErrSlot == 0 || this.curLlvmFn == 0 || this.curNullGuardOff || this.curNonNull == null ||
+            recv < 0 || recv >= this.curNonNull.Length || this.curNonNull[recv] ||
+            !this.IsNullGuardRecvType(this.curFunc.Locals[recv].TypeId)) {
+            return false;
+        }
+        if (this.IsDomProvenNonNull(this.curBlockIdx, recv)) {
+            return false;
+        }
+        return true;
+    }
+
+    /// Guards a receiver and yields the pointer to use: the receiver itself, or
+    /// (null outside a try) the per-thread soft-fail stand-in object stamped with
+    /// <paramref name="clsSym"/> (> 0: site id, plus vptr when the layout has one).
+    /// Inside a try a null receiver throws to the active handler. The receiver
+    /// local itself stays null. Returns 0 when no check is needed.
+    private nint EmitNullGuardRecv(int recv, int clsSym) {
+        if (!this.NullGuardApplies(recv)) { return 0; }
+        if (this.curGuardedEpoch[recv] == this.curGuardEpoch && this.curGuardedVal[recv] != 0) {
+            return this.curGuardedVal[recv];
+        }
+        // Reuse a guarded pointer already emitted in a strictly dominating block (d < curBlockIdx)
+        // within the exact same active try scope (tryDepth & top unwind target match):
+        // - at tryDepth == 0: valid for clsSym == 0 (field access);
+        // - at tryDepth > 0: the dominating guard already threw on null, so the receiver is
+        //   genuinely non-null here and valid for both clsSym == 0 and clsSym > 0.
+        int curTryDepth = this.curActiveUnwindBbs != null ? this.curActiveUnwindBbs.Count : 0;
+        int curTopUnwind = curTryDepth > 0 ? this.curActiveUnwindBbs[curTryDepth - 1] : -1;
+        if ((clsSym == 0 || curTryDepth > 0) && this.curIdom != null && this.curDomGuardHead != null &&
+            this.curCanonLocal != null && this.curSingleDef != null &&
+            this.curBlockIdx >= 0 && this.curBlockIdx < this.curIdom.Length &&
+            recv >= 0 && recv < this.curCanonLocal.Length) {
+            int canon = this.curCanonLocal[recv];
+            if (this.curSingleDef[canon]) {
+                int d = this.curIdom[this.curBlockIdx];
+                for (int step = 0; step < 128 && d >= 0; step = step + 1) {
+                    if (d < this.curBlockIdx) {
+                        for (int idx = this.curDomGuardHead[d]; idx >= 0; idx = this.curDomGuardNext[idx]) {
+                            if (this.curDomGuardLocal[idx] == canon && this.curDomGuardVal[idx] != 0 &&
+                                this.curDomGuardTryDepth[idx] == curTryDepth &&
+                                this.curDomGuardUnwindBb[idx] == curTopUnwind) {
+                                nint reused = this.curDomGuardVal[idx];
+                                if (!this.curAddrTaken[recv]) {
+                                    this.curGuardedVal[recv] = reused;
+                                    this.curGuardedEpoch[recv] = this.curGuardEpoch;
+                                }
+                                return reused;
+                            }
+                        }
+                    }
+                    d = this.curIdom[d];
+                }
+            }
+        }
+        nint recvVal = this.LoadLocal(recv);
+        nint guardBb = this.builder.GetInsertBlock();
+        nint okBb = 0;
+        nint stand = 0;
+        this.EmitNullRecvCold(recv, recvVal, clsSym, out okBb, out stand);
+        nint softEnd = this.builder.GetInsertBlock();
+        this.builder.BuildBr(okBb);
+        this.builder.PositionAtEnd(okBb);
+        nint phi = this.builder.BuildPhi(this.ctx.PtrType(), "recv.val");
+        nint[] vals = new nint[2];
+        nint[] bbs = new nint[2];
+        vals[0] = recvVal;
+        bbs[0] = guardBb;
+        vals[1] = stand;
+        bbs[1] = softEnd;
+        this.builder.AddIncoming(phi, vals, bbs);
+        if (!this.curAddrTaken[recv]) {
+            this.curGuardedVal[recv] = phi;
+            this.curGuardedEpoch[recv] = this.curGuardEpoch;
+        }
+        if (this.curNullGuardSkipDepth == 0 && this.curDomGuardHead != null &&
+            this.curCanonLocal != null && this.curSingleDef != null && this.curDefBlock != null &&
+            this.curBlockIdx >= 0 && this.curBlockIdx < this.curDomGuardHead.Length &&
+            recv >= 0 && recv < this.curCanonLocal.Length) {
+            int canon = this.curCanonLocal[recv];
+            if (this.curSingleDef[canon] &&
+                (this.curFunc.Locals[canon].IsParam || this.curDefBlock[canon] == this.curBlockIdx ||
+                 this.BlockDominates(this.curDefBlock[canon], this.curBlockIdx))) {
+                int entryIdx = this.curDomGuardLocal.Count;
+                this.curDomGuardLocal.Add(canon);
+                this.curDomGuardVal.Add(phi);
+                this.curDomGuardTryDepth.Add(curTryDepth);
+                this.curDomGuardUnwindBb.Add(curTopUnwind);
+                this.curDomGuardNext.Add(this.curDomGuardHead[this.curBlockIdx]);
+                this.curDomGuardHead[this.curBlockIdx] = entryIdx;
+            }
+        }
+        return phi;
+    }
+
+    /// Guards the receiver of a field read/write/address. When the field fits
+    /// the stand-in, ComputeFieldPtr uses the guarded pointer (returns 0); else
+    /// returns the open skip path for EmitNullGuardEnd.
+    private nint BeginFieldRecvGuard(MirInst inst, int fieldTid) {
+        if (!MirCodegen.IsNullGuardFieldFlags(inst.Flags)) { return 0; }
+        int off = this.mapper.GetFieldByteOffset(inst.SymId, inst.FieldIdx);
+        int size = fieldTid > 0 ? this.mapper.GetTypeSizeBytes(fieldTid) : 8;
+        if (off >= 0 && off + (size > 0 ? size : 8) <= 65536) {
+            // Field reads/writes only access stand + off and never dispatch on stand's RTTI/vptr.
+            nint v = this.EmitNullGuardRecv(inst.SrcA, 0);
+            if (v != 0) {
+                this.curRecvOverrideLocal = inst.SrcA;
+                this.curRecvOverrideVal = v;
+            }
+            return 0;
+        }
+        return this.EmitNullGuardBegin(inst.SrcA);
+    }
+
+    private void EndFieldRecvGuard() {
+        this.curRecvOverrideLocal = -1;
+        this.curRecvOverrideVal = 0;
+    }
+
+    private string NullGuardRecvName(int recv) {
+        int cur = recv;
+        for (int hop = 0; hop < 8 && cur >= 0 && cur < this.curFunc.Locals.Count; hop = hop + 1) {
+            MirLocal l = this.curFunc.Locals[cur];
+            if (l.NameId > 0 && this.mir.Interner != null) { return this.mir.Interner.Get(l.NameId); }
+            if (this.curCopySrc == null || cur >= this.curCopySrc.Length) { break; }
+            cur = this.curCopySrc[cur];
+        }
+        return "";
+    }
+
+    /// Joins a guarded use: the null path stores the zero of <paramref name="dstTid"/>
+    /// into <paramref name="dst"/> (when dst >= 0) and both paths continue at one block.
+    private void EmitNullGuardEnd(nint softBb, int dst, int dstTid) {
+        if (softBb == 0) { return; }
+        if (this.curNullGuardSkipDepth > 0) {
+            this.curNullGuardSkipDepth = this.curNullGuardSkipDepth - 1;
+        }
+        nint joinBb = this.mod.AppendBasicBlock(this.curLlvmFn, "recv.join");
+        nint okEnd = this.builder.GetInsertBlock();
+        if (okEnd != 0 && this.mod.GetBasicBlockTerminator(okEnd) == 0) {
+            this.builder.BuildBr(joinBb);
+        }
+        this.builder.PositionAtEnd(softBb);
+        if (dst >= 0 && dstTid > 0) {
+            nint ty = this.mapper.MapType(dstTid);
+            if (ty != this.ctx.VoidType()) { this.StoreLocalRaw(dst, this.ctx.ConstNull(ty), dstTid); }
+        }
+        this.builder.BuildBr(joinBb);
+        this.builder.PositionAtEnd(joinBb);
+    }
+
+    /// Module-internal cold `ptr zan_rt_index_addr_soft(i8 isNull)`: raises or
+    /// reports through zan_rt_oob_check_throw (NullReference / IndexOutOfRange
+    /// inside a try, zan_core_guard_oob outside), then returns null when an
+    /// exception is pending, else this thread's soft-fail scratch payload.
+    private nint GetOrCreateIndexAddrSoftFn() {
+        if (this.fnIndexAddrSoft != 0) { return this.fnIndexAddrSoft; }
+        nint oobFn = this.GetOrCreateOobCheckThrowFn();
+        nint savedBb = this.builder.GetInsertBlock();
+        nint ptrTy = this.ctx.PtrType();
+        nint[] parms = new nint[1];
+        parms[0] = this.ctx.Int8Type();
+        this.fnIndexAddrSoftTy = this.ctx.FunctionType(ptrTy, parms, false);
+        nint fn = this.mod.AddFunction("zan_rt_index_addr_soft", this.fnIndexAddrSoftTy);
+        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        this.mod.AddFunctionAttr(fn, "noinline");
+        this.mod.AddFunctionAttr(fn, "cold");
+        if (this.opts != null && (this.opts.Publish || this.opts.OptimizeForSize)) {
+            this.mod.AddFunctionAttr(fn, "optsize");
+            this.mod.AddFunctionAttr(fn, "minsize");
+        }
+        this.fnIndexAddrSoft = fn;
+
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        nint throwBb = this.mod.AppendBasicBlock(fn, "in.try");
+        nint softBb = this.mod.AppendBasicBlock(fn, "soft");
+        this.builder.PositionAtEnd(entryBb);
+        nint[] oArgs = new nint[1];
+        oArgs[0] = this.mod.GetParam(fn, 0U);
+        nint thrownExc = this.builder.BuildCall2(this.fnOobCheckThrowTy, oobFn, oArgs, "ia.ex");
+        nint hasExc = this.builder.BuildICmp(LlvmIntPredicate.Ne, thrownExc, this.ctx.ConstPointerNull(ptrTy), "ia.hasex");
+        this.builder.BuildCondBr(hasExc, throwBb, softBb);
+        this.builder.PositionAtEnd(throwBb);
+        this.builder.BuildRet(this.ctx.ConstPointerNull(ptrTy));
+        this.builder.PositionAtEnd(softBb);
+        this.builder.BuildRet(this.GetSoftScratchPayload(fn));
+
+        if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+        return fn;
+    }
+
+    /// Element address `&arr[i]` of a 1-D array (struct element places such as
+    /// `arr[i].X = v`, `ref arr[i]`), flagged SoftBoundsCheck by the lowerer.
+    /// A null array or an out-of-range index follows the array soft-fail
+    /// contract: inside a try it throws NullReference / IndexOutOfRange, outside
+    /// one the address is the per-thread scratch payload (writes land there).
+    /// Hot path: null test + length load + one unsigned compare, both cold edges
+    /// weighted unlikely, one GEP; the cold side is one zan_rt_index_addr_soft
+    /// call and a phi. Elements larger than the scratch keep a hard trap.
+    /// Returns false when the plain GEP path must run (after any hard trap).
+    private bool TryEmitGuardedIndexAddr(MirInst inst, int elemTid) {
+        if (this.curLlvmFn == 0 || this.curErrSlot == 0 || this.curNullGuardOff) { return false; }
+        if (inst.SrcA < 0 || inst.SrcA >= this.curFunc.Locals.Count ||
+            inst.SrcB < 0 || inst.SrcB >= this.curFunc.Locals.Count) { return false; }
+        if (this.mir.Types.GetType(this.curFunc.Locals[inst.SrcA].TypeId).Kind != TypeKind.Array) { return false; }
+        if (this.mapper.GetTypeSizeBytes(elemTid) > SoftScratchPayload) {
+            this.EmitBoundsCheck(inst);
+            return false;
+        }
+        nint ptrTy = this.ctx.PtrType();
+        nint i8 = this.ctx.Int8Type();
+        nint arrPtr = this.LoadLocal(inst.SrcA);
+        nint chkBb = this.mod.AppendBasicBlock(this.curLlvmFn, "ia.chk");
+        nint okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "ia.ok");
+        nint coldBb = this.mod.AppendBasicBlock(this.curLlvmFn, "ia.cold");
+        nint softBb = this.mod.AppendBasicBlock(this.curLlvmFn, "ia.soft");
+        nint joinBb = this.mod.AppendBasicBlock(this.curLlvmFn, "ia.join");
+
+        nint isNull = this.builder.BuildICmp(LlvmIntPredicate.Eq, arrPtr, this.ctx.ConstPointerNull(ptrTy), "ia.null");
+        nint nullFrom = this.builder.GetInsertBlock();
+        this.MarkUnlikelyTrue(this.builder.BuildCondBr(isNull, coldBb, chkBb));
+
+        this.builder.PositionAtEnd(chkBb);
+        nint flatIdx = 0;
+        nint inBounds = this.Emit1DBoundsCheckCond(arrPtr, inst.SrcB, out flatIdx);
+        nint oob = this.builder.BuildNot(inBounds, "ia.oob");
+        nint oobFrom = this.builder.GetInsertBlock();
+        this.MarkUnlikelyTrue(this.builder.BuildCondBr(oob, coldBb, okBb));
+
+        this.builder.PositionAtEnd(okBb);
+        nint elemTy = this.mapper.MapType(elemTid);
+        if (elemTy == this.ctx.VoidType()) { elemTy = i8; }
+        nint[] gIdx = new nint[1];
+        gIdx[0] = flatIdx;
+        nint ePtr = this.builder.BuildInBoundsGep2(elemTy, arrPtr, gIdx, "ia.ep");
+        this.builder.BuildBr(joinBb);
+
+        this.builder.PositionAtEnd(coldBb);
+        nint kind = this.builder.BuildPhi(i8, "ia.isnull");
+        nint[] kVals = new nint[2];
+        nint[] kBbs = new nint[2];
+        kVals[0] = this.ctx.ConstInt(i8, 1UL, false);
+        kBbs[0] = nullFrom;
+        kVals[1] = this.ctx.ConstInt(i8, 0UL, false);
+        kBbs[1] = oobFrom;
+        this.builder.AddIncoming(kind, kVals, kBbs);
+        nint fn = this.GetOrCreateIndexAddrSoftFn();
+        nint[] args = new nint[1];
+        args[0] = kind;
+        nint stand = this.builder.BuildCall2(this.fnIndexAddrSoftTy, fn, args, "ia.stand");
+        nint thrown = this.builder.BuildICmp(LlvmIntPredicate.Eq, stand, this.ctx.ConstPointerNull(ptrTy), "ia.thrown");
+        nint thrownBb = this.mod.AppendBasicBlock(this.curLlvmFn, "ia.exc");
+        this.builder.BuildCondBr(thrown, thrownBb, softBb);
+        this.builder.PositionAtEnd(thrownBb);
+        this.EmitStoreCurrentExcAndUnwind(this.GetCallUnwindLlvmBb());
+        this.builder.PositionAtEnd(softBb);
+        this.builder.BuildBr(joinBb);
+
+        this.builder.PositionAtEnd(joinBb);
+        nint phi = this.builder.BuildPhi(ptrTy, "ia.addr");
+        nint[] vals = new nint[2];
+        nint[] bbs = new nint[2];
+        vals[0] = ePtr;
+        bbs[0] = okBb;
+        vals[1] = stand;
+        bbs[1] = softBb;
+        this.builder.AddIncoming(phi, vals, bbs);
+        this.StoreLocalRaw(inst.DstLocal, phi, inst.TypeId);
+        return true;
+    }
+}

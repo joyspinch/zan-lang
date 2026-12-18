@@ -1,0 +1,1084 @@
+using System;
+using System.IO;
+
+struct Vertex {
+    public double X, Y, Z, U, V, Nx, Ny, Nz;
+    public int Paint;
+}
+
+// Steady Hands. Orthographic camera. +Y points up, +Z towards the lens.
+// All poses can be evaluated at arbitrary times.
+public partial class CatchFilm {
+    [DllImport("crt", EntryPoint = "fopen")]
+    static extern nint OpenFile(string name, string mode);
+    [DllImport("crt", EntryPoint = "fwrite")]
+    static extern long WriteData(nint data, long size, long count, nint handle);
+    [DllImport("crt", EntryPoint = "fclose")]
+    static extern int CloseFile(nint handle);
+
+    const double Tau = 6.283185307179586;
+    const int Skin = 0xffeade;
+    const int Navy = 0x263571;
+    const int Blue = 0x3256c4;
+    const int Ivory = 0xfff3da;
+    const int Gold = 0xffb527;
+    int w, h;
+    int[] image;
+    float[] depth;
+    // Store visible part identity next to the depth buffer. Near-coplanar
+    // edges (fringe on forehead, eyelashes on cornea) survive smooth normals.
+    short[] region;
+    int patch;
+    double loudness, seconds, orbit;
+    double t, beat, dawn, zoom, pan, lift, azimuth, elevation;
+    double ox, oy, oz, xx, xy, xz, yx, yy, yz, zx, zy, zz;
+    double lean, yaw, bob, run, reach, hug, wave, blink, smile, mouth, gaze;
+    double starX, starY, starZ, starSize, grip, holdDepth, holdHeight;
+
+    static double Sat(double x) { return x < 0.0 ? 0.0 : (x > 1.0 ? 1.0 : x); }
+    static double Smooth(double a, double b, double x) {
+        double u = Sat((x-a)/(b-a));
+        return u*u*(3.0-2.0*u);
+    }
+    double Cue(double a, double b) { return Smooth(a,b,t); }
+    static double Bell(double x) { return 1.0/(1.0+x*x); }
+    static double Mix(double a, double b, double f) { return a+(b-a)*f; }
+    static double Noise(int i) {
+        double x = Math.Sin(i*78.233+0.145)*43758.545;
+        return x-Math.Floor(x);
+    }
+    static int ByteVal(double x) { return x < 0.0 ? 0 : (x >= 255.0 ? 255 : (int)x); }
+    static int Rgb(double r, double g, double b) {
+        return (ByteVal(r)<<16) | (ByteVal(g)<<8) | ByteVal(b);
+    }
+    static int Tint(int a, int b, double s) {
+        return Rgb(Mix(a>>16,b>>16,s),Mix((a>>8)&255,(b>>8)&255,s),Mix(a&255,b&255,s));
+    }
+    static int Add(int a, double r, double g, double b) {
+        return Rgb((a>>16)+r,((a>>8)&255)+g,(a&255)+b);
+    }
+
+    // Local roll and pitch, then yaw and the camera's elevation.
+    void Pose(double x, double y, double z, double turn, double nod, double roll) {
+        double c = Math.Cos(azimuth), s = Math.Sin(azimuth);
+        double a = Math.Cos(elevation), b = Math.Sin(elevation);
+        ox = c*x+s*z;
+        oy = a*y+b*(c*z-s*x);
+        oz = a*(c*z-s*x)-b*y;
+        c = Math.Cos(azimuth+turn); s = Math.Sin(azimuth+turn);
+        double f = Math.Cos(nod), g = Math.Sin(nod), u = Math.Cos(roll), v = Math.Sin(roll);
+        xx = c*u-s*g*v; xy = -c*v-s*g*u; xz = s*f;
+        double i = -s*u-c*g*v, j = s*v-c*g*u;
+        yx = a*f*v+b*i; yy = a*f*u+b*j; yz = a*g+b*c*f;
+        zx = a*i-b*f*v; zy = a*j-b*f*u; zz = a*c*f-b*g;
+    }
+
+    // Interpolate material coordinates and surface normals across each strip.
+    Vertex[] grid;
+    bool live, studio, clay;
+    double sxLight, syLight, szLight;
+    const int AtlasMat=1, SkinMat=2, DressMat=3, StarMat=4, DownMat=5, SleeveMat=6, HandMat=8, ClothMat=11, FeatherMat=13;
+    static double Square(double x) { return x*x; }
+    static double Fourth(double x) { return Square(x*x); }
+    static double Spot(double x, double y) { return 1.0/Square(1.0+x*x+y*y); }
+    static double Grain(double x, double y) {
+        return Frac(52.982*Frac(0.06711056*x+0.00583715*y));
+    }
+    void Point(int k, double x, double y, double z, double u, double v) {
+        Vertex q = new Vertex();
+        q.X=(ox+xx*x+xy*y+xz*z-pan)*zoom+0.5*w;
+        q.Y=(lift-oy-yx*x-yy*y-yz*z)*zoom+0.5*h;
+        q.Z=oz+zx*x+zy*y+zz*z;
+        q.U=u; q.V=v;
+        grid[k]=q;
+    }
+    void Surface(int cols, int rows, int mat, int shadeId) {
+        int stride=cols+1;
+        if (exporting) { WritePart(cols,rows,mat,shadeId); return; }
+        patch++;
+        Normals(cols,rows);
+        if (packet!=null) { EmitGrid(cols,rows,mat,shadeId); return; }
+        float[] z=depth;
+        int[] dst=image;
+        for (int y=0; y<rows; y++) {
+            for (int x=0; x<cols; x++) {
+                int k=y*stride+x;
+                Triangle(k,k+1,k+stride,mat,shadeId,z,dst);
+                Triangle(k+stride+1,k+stride,k+1,mat,shadeId,z,dst);
+            }
+        }
+    }
+    void Normals(int cols,int rows) {
+        int stride=cols+1;
+        Vertex[] mesh=grid;
+        double invZoom=1.0/zoom;
+        for (int j=0; j<=rows; j++) {
+            for (int i=0; i<=cols; i++) {
+                int k=j*stride+i;
+                Vertex a=mesh[i==0 ? k : k-1], b=mesh[i==cols ? k : k+1];
+                Vertex c=mesh[j==0 ? k : k-stride], d=mesh[j==rows ? k : k+stride];
+                double ux=(b.X-a.X)*invZoom, uy=(a.Y-b.Y)*invZoom, uz=b.Z-a.Z;
+                double vx=(d.X-c.X)*invZoom, vy=(c.Y-d.Y)*invZoom, vz=d.Z-c.Z;
+                double nx=uy*vz-uz*vy, ny=uz*vx-ux*vz, nz=ux*vy-uy*vx;
+                double f=1.0/Math.Sqrt(1.0e-22+nx*nx+ny*ny+nz*nz);
+                mesh[k].Nx=nx*f; mesh[k].Ny=ny*f; mesh[k].Nz=nz*f;
+            }
+        }
+    }
+    void Triangle(int i, int j, int k, int mat, int shadeId, float[] z, int[] dst) {
+        Vertex a=grid[i], b=grid[j], c=grid[k];
+        double ax=b.X-a.X, ay=b.Y-a.Y, bx=c.X-a.X, by=c.Y-a.Y;
+        double det=ax*by-ay*bx;
+        // The head and goose body are wound front to back in the same order.
+        // Keep hair ribbons, hems, eyelids and every open sheet two-sided.
+        if (det>0.0 && live && (mat==DownMat || (mat==AtlasMat && shadeId==HeadPart))) { return; }
+        if (Math.Abs(det)<0.0000001) { return; }
+        // Reject offscreen and subpixel spans before the inner sample loop.
+        int y0=(int)Math.Ceiling(Math.Min(a.Y,Math.Min(b.Y,c.Y))-0.000001);
+        if (y0>=h) { return; }
+        if (y0<0) { y0=0; }
+        double bottom=Math.Max(a.Y,Math.Max(b.Y,c.Y));
+        if (bottom<y0) { return; }
+        int y1=bottom>=h ? h-1 : (int)bottom;
+        int x0=(int)Math.Ceiling(Math.Min(a.X,Math.Min(b.X,c.X))-0.000001);
+        if (x0>=w) { return; }
+        if (x0<0) { x0=0; }
+        double right=Math.Max(a.X,Math.Max(b.X,c.X));
+        if (right<x0) { return; }
+        int x1=right>=w ? w-1 : (int)right;
+        double inv=1.0/det;
+        for (int y=y0; y<=y1; y++) {
+            double dy=y-a.Y;
+            for (int x=x0; x<=x1; x++) {
+                double dx=x-a.X;
+                double g=(dx*by-dy*bx)*inv, f=(ax*dy-ay*dx)*inv, e=1.0-g-f;
+                if (g< -0.000001 || f< -0.000001 || e< -0.000001) { continue; }
+                int p=y*w+x;
+                double distance=e*a.Z+g*b.Z+f*c.Z;
+                if (distance<=z[p]) { continue; }
+                double nx=e*a.Nx+g*b.Nx+f*c.Nx, ny=e*a.Ny+g*b.Ny+f*c.Ny, nz=e*a.Nz+g*b.Nz+f*c.Nz;
+                if (nz<0.0) { nx= -nx; ny= -ny; nz= -nz; }
+                double u=e*a.U+g*b.U+f*c.U, v=e*a.V+g*b.V+f*c.V;
+                int color=0;
+                if (mat==AtlasMat || mat==HairMat || mat==SkinMat) {
+                    double light=0.814+0.197*nz-0.103*nx+0.09*ny;
+                    double glow=16.0*Edge(nx,ny,nz)+27.0*Lamp(nx,ny,nz,x,y,distance);
+                    if (mat==SkinMat) {
+                        // Broad, wrapped key with a soft specular lobe. Roll
+                        // off near white to avoid flat clipped skin patches.
+                        double key=Sat(0.47+0.53*(-0.48*nx+0.6*ny+0.64*nz));
+                        light=0.72+0.28*key;
+                        double spec=Fourth(Square(Sat(-0.265*nx+0.332*ny+0.905*nz)));
+                        glow=9.0*spec*spec+6.0*Edge(nx,ny,nz)+19.0*Lamp(nx,ny,nz,x,y,distance);
+                    }
+                    if (mat==HairMat) {
+                        double strand=0.5+0.5*Math.Cos(Tau*12.0*u+2.1*v);
+                        light+=0.047*(strand-0.5);
+                        glow+=(24.0+15.0*strand)*Bell((ny+0.18*nx-0.26*nz)*8.0)*nz;
+                    }
+                    int ca=a.Paint, cb=b.Paint, cc=c.Paint;
+                    color=Rgb(light*(e*(ca>>16)+g*(cb>>16)+f*(cc>>16))+glow,
+                              light*(e*((ca>>8)&255)+g*((cb>>8)&255)+f*((cc>>8)&255))+0.81*glow,
+                              light*(e*(ca&255)+g*(cb&255)+f*(cc&255))+0.58*glow);
+                }
+                if (mat>=Footwear.Knit) {
+                    int ca=a.Paint, cb=b.Paint, cc=c.Paint;
+                    int paint=Rgb(e*(ca>>16)+g*(cb>>16)+f*(cc>>16),
+                                  e*((ca>>8)&255)+g*((cb>>8)&255)+f*((cc>>8)&255),e*(ca&255)+g*(cb&255)+f*(cc&255));
+                    double invN=1.0/Math.Sqrt(1.0e-12+nx*nx+ny*ny+nz*nz);
+                    color=DressColor(mat,nx*invN,ny*invN,nz*invN,v,paint);
+                }
+                if (mat==CorneaMat) { color=Glass(u,v,nx,ny); }
+                if (mat==HandMat) { color=Material(Skin,nx,ny,nz,x,y,distance); }
+                if (mat==DownMat) {
+                    double down=0.49*Grain(400.0*u,7700.0*v)+0.51*Grain(1133.0*u,1331.0*v);
+                    int white=Material(0xfff6f1,nx,ny,nz,x,y,distance);
+                    color=Add(white,17.0*down-11.0,21.0*down-14.0,24.0*down-16.0);
+                }
+                if (mat==SleeveMat) {
+                    int knit=SleeveColor(v);
+                    color=Material(knit,nx,ny,nz,x,y,distance);
+                }
+                if (mat==StarMat) { color=Material(-2,nx,ny,nz,x,y,distance); }
+                if (mat==FeatherMat) {
+                    color=Tint(0xe77a21,0xffde77,Sat(0.79+0.33*u-0.48*Fourth(u)));
+                    if (Math.Abs(u)<0.069) { color=0xbc5b20; }
+                }
+                if (mat==ClothMat) { color=Material(shadeId,nx,ny,nz,x,y,distance); }
+                if (mat==DressMat) {
+                    int cloth=shadeId;
+                    if (v>0.904 && v<0.923) { cloth=Navy; }
+                    if (v>0.963) { cloth=0x233472; }
+                    color=Material(cloth,nx,ny,nz,x,y,distance);
+                }
+                if (clay) {
+                    double l=0.37+0.48*Sat(Key(nx,ny,nz))+0.14*nz;
+                    color=Rgb(240.0*l,229.0*l,223.0*l+11.0);
+                }
+                int id=patch;
+                if (mat==HandMat && shadeId==0 || mat==SleeveMat && v>0.514) { id= -1; }
+                if (mat==SleeveMat && v>0.367 && v<=0.514) { id= -2; }
+                if (mat==CorneaMat) { id= -3; }
+                if (mat==HairMat) { id= -4-shadeId; }
+                if (mat>=Footwear.Knit) { id= -shadeId; }
+                region[p]=(short)id;
+                z[p]=(float)distance;
+                dst[p]=color;
+            }
+        }
+    }
+
+    // Key through a large diffuser, blue sky fill, warm kicker. Balloon light is
+    // evaluated from the actual surface point, including its camera depth.
+    double Lamp(double nx, double ny, double nz, int x, int y, double z) {
+        if (studio || bubbleSize<0.01) { return 0.0; }
+        double lx=(sxLight-x)/zoom, ly=(y-syLight)/zoom, lz=szLight-z;
+        double r2=lx*lx+ly*ly+lz*lz+0.072;
+        return Sat(0.32+0.69*(lx*nx+ly*ny+lz*nz)/Math.Sqrt(r2))*bubbleSize*0.88/(r2+0.235);
+    }
+    double Key(double nx, double ny, double nz) { return -0.67*nx+0.548*ny+0.50*nz; }
+    double Edge(double nx, double ny, double nz) {
+        return Square(Sat(nx*0.74+ny*0.54-nz*0.53+0.16));
+    }
+    int Material(int ink, double nx, double ny, double nz, int x, int y, double z) {
+        double l=Key(nx,ny,nz);
+        double key=Smooth(-0.53,1.0,l);
+        double spec=Sat(-0.387*nx+0.317*ny+0.866*nz);
+        double g=Lamp(nx,ny,nz,x,y,z);
+        double rim=Edge(nx,ny,nz);
+        double r=ink>>16, green=(ink>>8)&255, b=ink&255;
+        double fres=Square(1.0-nz);
+        double grain=Grain(x,y)-0.5;
+        if (ink==-2) {
+            double hot=Square(Sat(l*0.5+0.5));
+            return Rgb(255.0,146.0+72.0*nz+58.0*hot+47.0*fres,18.0+92.0*hot+61.0*fres+29.0*nz);
+        }
+        if (ink==Gold || ink==0xffd754 || ink==0xffcb37 || ink==0xed8b16) {
+            double band=ny+0.21*nx-0.29*nz;
+            double value=0.21+key*0.52+0.45*Smooth(-0.03,0.08,band)+0.36*Bell((band+0.48)*13.0);
+            double shine=181.0*Fourth(Fourth(spec))+159.0*Bell((band-0.18)*10.0)+98.0*rim;
+            return Rgb(268.0*value+shine,162.0*value+shine+42.0*fres,48.0*value+shine+36.0*fres);
+        }
+        bool fabric=ink==Ivory || ink==Blue || ink==Navy || ink==0x2746aa;
+        double light=0.53+0.31*key+0.154*Smooth(-0.025,0.115,l);
+        double gloss=14.0*Fourth(Fourth(spec))+30.0*fres;
+        if (fabric && !live) {
+            double weave=0.53*Math.Sin(2.12*(x+y))+0.47*Math.Cos(1.8*(x-y));
+            light*=0.966+0.039*grain+0.021*weave;
+            gloss=28.0*Square(1.0-nz)+8.0*grain;
+        }
+        if (ink==Skin) {
+            light+=0.032;
+            g*=0.27;
+            rim*=0.47;
+            green*=0.985; b*=0.98;
+        }
+        if (ink==0xfff6f1 || ink==0xfffaf6 || ink==0xfff9fa) {
+            light+=0.036*grain;
+            gloss+=36.0*fres;
+        }
+        double cool=Sat(-nx*0.86+ny*0.31-nz*0.25);
+        return Rgb(r*(light+0.29*g)+gloss+rim*106.0+g*64.0+cool*17.0,
+                   green*(light*0.90+0.088)+gloss+rim*102.0+g*37.0+cool*39.0,
+                   b*(light*0.61+0.33)+gloss+rim*76.0+g*9.0+cool*57.0+(1.0-key)*17.0);
+    }
+
+    // A swept ellipsoid has covariance r² I + v vᵀ. Solve its visible root
+    // analytically at each pixel, using the gradient for satin & rim lighting.
+    void Oval(double x, double y, double z, double vx, double vy, double vz, double radius, int color) {
+        radius*=Math.Sqrt(xx*xx+xy*xy+xz*xz);
+        double cx = ox+xx*x+xy*y+xz*z, cy = oy+yx*x+yy*y+yz*z, cz = oz+zx*x+zy*y+zz*z;
+        double ax = xx*vx+xy*vy+xz*vz, ay = yx*vx+yy*vy+yz*vz, az = zx*vx+zy*vy+zz*vz;
+        if (packet!=null) { EmitOval(cx,cy,cz,ax,ay,az,radius,color); return; }
+        double rad = radius*radius, planar = rad+ax*ax+ay*ay, total = planar+az*az;
+        double rx = Math.Sqrt(rad+ax*ax), ry = Math.Sqrt(rad+ay*ay);
+        double left = (cx-pan)*zoom+w*0.5, top = (lift-cy)*zoom+h*0.5;
+        int x0 = (int)(left-rx*zoom), x1 = (int)(left+rx*zoom);
+        int y0 = (int)(top-ry*zoom), y1 = (int)(top+ry*zoom);
+        if (x0<0) { x0=0; } if (y0<0) { y0=0; }
+        if (x1>=w) { x1=w-1; } if (y1>=h) { y1=h-1; }
+        double inv = 1.0/zoom, h2 = total/planar;
+        int[] dst = image;
+        float[] buf = depth;
+        for (int row=y0; row<=y1; row++) {
+            double dy = (top-row)*inv;
+            int idx = row*w+x0;
+            for (int col=x0; col<=x1; col++) {
+                double dx = (col-left)*inv;
+                double dot = ax*dx+ay*dy;
+                double delta = rad-dx*dx-dy*dy+dot*dot/planar;
+                if (delta>0.0) {
+                    double dz = dot*az/planar+Math.Sqrt(delta*h2);
+                    double front = cz+dz;
+                    if (front>buf[idx]) {
+                        buf[idx]=(float)front;
+                        double k = (dot+az*dz)/total;
+                        double nx=dx-k*ax, ny=dy-k*ay, nz=dz-k*az;
+                        double scale = 1.0/Math.Sqrt(nx*nx+ny*ny+nz*nz);
+                        nx*=scale; ny*=scale; nz*=scale;
+                        dst[idx]=Material(color,nx,ny,nz,col,row,front);
+                    }
+                }
+                idx++;
+            }
+        }
+    }
+    void Ball(double x, double y, double z, double r, int col) { Oval(x,y,z,0.0,0.0,0.0,r,col); }
+    void Line(double x, double y, double z, double a, double b, double c, double r, int col) {
+        Oval((x+a)*0.5,(y+b)*0.5,(z+c)*0.5,(x-a)*0.5,(y-b)*0.5,(z-c)*0.5,r,col);
+    }
+
+    void Spark() {
+        double turn=Mix(-azimuth+0.082*Math.Sin(seconds*1.36),yaw*0.53,grip);
+        Pose(starX,starY,starZ,turn,0.0,0.083*Math.Sin(seconds*1.73)*(1.0-grip));
+        double r=starSize;
+        int cols=live ? 90 : 180, rows=live ? 26 : 46;
+        for (int j=0; j<=rows; j++) {
+            double v=j/(double)rows;
+            double phi=0.003+v*3.135;
+            double lat=Math.Sin(phi);
+            for (int i=0; i<=cols; i++) {
+                double a=i*Tau/cols;
+                double q=Math.Cos(5.0*a);
+                double span=r*lat*(0.686+Fourth(lat)*(0.242*q+0.113*q*q));
+                double z=r*0.581*Math.Cos(phi);
+                Point(j*(cols+1)+i,span*Math.Sin(a),span*Math.Cos(a),z,a,v);
+            }
+        }
+        Surface(cols,rows,StarMat,0);
+        for (int i=-1; i<=1; i+=2) {
+            Oval(i*0.238*r,0.036*r,0.547*r,0.0,0.064*r,0.0,0.057*r,0x673555);
+            Ball(i*0.32*r,-0.128*r,0.493*r,0.065*r,0xff7841);
+            Ball(i*0.243*r,0.091*r,0.605*r,0.019*r,0xffffff);
+        }
+        for (int i=-4; i<=4; i++) { Ball(i*0.025*r,(-0.115+0.004*i*i)*r,0.575*r,0.022*r,0x673555); }
+    }
+
+    // Soft additive lens sprites and tiny four-point glints.
+    void Halo(double x, double y, double radius, int color, double amount, bool glint) {
+        int x0=(int)(x-radius), x1=(int)(x+radius), y0=(int)(y-radius), y1=(int)(y+radius);
+        if (x0<0) { x0=0; } if (x1>=w) { x1=w-1; }
+        if (y0<0) { y0=0; } if (y1>=h) { y1=h-1; }
+        double inv=1.0/radius;
+        int[] dst=image;
+        for (int j=y0; j<=y1; j++) {
+            double v=(j-y)*inv;
+            for (int i=x0; i<=x1; i++) {
+                double u=(i-x)*inv;
+                double d=u*u+v*v;
+                if (d<1.0) {
+                    double k=(1.0-d)*(1.0-d)/(1.0+4.0*d);
+                    if (glint) { k*=0.17+1.36/(1.0+3800.0*u*u*v*v+3.2*d); }
+                    k*=amount;
+                    int q=j*w+i;
+                    dst[q]=Add(dst[q],k*(color>>16),k*((color>>8)&255),k*(color&255));
+                }
+            }
+        }
+    }
+    static double Frac(double x) { return x-Math.Floor(x); }
+    // Periodic value noise. Reuse the same field across the entire shot so
+    // the little curls of vapour stay attached to the rolling cloud banks.
+    static float[] noiseMap=new float[1024*1024];
+    static float[] clouds=new float[2048*512];
+    static float[] mist=new float[2048*512];
+    static double Ripple(double x, double y, int period) {
+        int i=(int)x, j=(int)y;
+        double u=x-i, v=y-j;
+        u=u*u*(3.0-2.0*u); v=v*v*(3.0-2.0*v);
+        int p=i&(period-1), q=(i+1)&(period-1);
+        int a=(j&(period-1))*1024, b=((j+1)&(period-1))*1024;
+        float[] field=noiseMap;
+        return Mix(Mix(field[a+p],field[a+q],u),Mix(field[b+p],field[b+q],u),v);
+    }
+    static double Turbulence(double u, double v) {
+        double f=0.0;
+        int period=8;
+        for (int level=0; level<8; level++) {
+            f=f*0.612+(Ripple(u*period+73.15,v*period+121.2,period)-0.5);
+            period*=2;
+        }
+        return f;
+    }
+    // Value-noise volume sampled at three spatial frequencies. The high
+    // frequency detail is advected by a slower displacement field.
+    static double Volume(double x, double y, double z, int period) {
+        int k=(int)z;
+        double a=z-k;
+        double h0=Ripple(x+79.0*k,y+53.0*k,period);
+        double h1=Ripple(x+79.0*(k+1),y+53.0*(k+1),period);
+        return Mix(h0,h1,a*a*(3.0-2.0*a));
+    }
+    static double Steam(double x, double y, double z) {
+        double n=0.0, weight=0.67;
+        for (int i=8; i<=128; i*=2) {
+            n+=weight*(Volume(i*x+17.7,i*y+44.1,i*z+19.4,i)-0.5);
+            weight*=0.506;
+        }
+        return n;
+    }
+    static void Atmosphere() {
+        for (int i=0; i<1048576; i++) { noiseMap[i]=(float)Noise(i+384); }
+        // 3D cloud density and sunlight optical depth on a toroidal grid.
+        // Pitch changes and small-scale curls are evaluated at screen resolution.
+        const int width=512, height=160, slices=52;
+        float[] volume=new float[width*height*slices];
+        for (int k=0; k<slices; k++) {
+            double z=k/51.0;
+            for (int y=0; y<height; y++) {
+                for (int x=0; x<width; x++) {
+                    double u=x/512.0, v=y/640.0;
+                    double a=Steam(u,v,0.43*z);
+                    double bank=y/160.0-0.836+0.39*z;
+                    volume[(k*height+y)*width+x]=(float)(bank+a*1.15);
+                }
+            }
+        }
+        float[] field=volume;
+        for (int j=0; j<512; j++) {
+            for (int i=0; i<2048; i++) {
+                double u=i/2048.0, v=j/2440.0;
+                double dx=10.0*Ripple(u*32.0+1.5,v*32.0+8.0,32)+3.7*Ripple(u*128.0,v*128.0,128);
+                double dy=13.0*Ripple(u*64.0+8.3,v*64.0+1.44,64)+4.0*Ripple(u*256.0,v*256.0,256);
+                double fx=i*0.25+dx, fy=3.0+j*0.263+dy;
+                int x=(int)fx, y=(int)fy;
+                double sx=fx-x, sy=fy-y;
+                double pass=1.0, acc=0.0;
+                double curl=0.019*Turbulence(u,v);
+                for (int k=0; k<slices; k++) {
+                    int off=(k*height+y)*width;
+                    int a=off+(x&511), b=off+((x+1)&511);
+                    double density=Mix(Mix(field[a],field[b],sx),Mix(field[a+width],field[b+width],sx),sy)+curl;
+                    if (density<=0.0) { continue; }
+                    double high=Mix(field[a-3*width+2],field[b-3*width+2],sx);
+                    double opacity=Sat(density*3.68)*0.46;
+                    double direct=Sat(0.59+3.4*(density-high)-1.62*density);
+                    acc+=pass*opacity*(direct*(1.0-0.59*k/51.0)+0.38*k/51.0);
+                    pass*=1.0-opacity;
+                    if (pass<0.008) { break; }
+                }
+                clouds[j*2048+i]=(float)acc;
+                mist[j*2048+i]=(float)(1.0-pass);
+            }
+        }
+    }
+    // A ridged height field viewed along the lake. Rasterize far to near,
+    // storing the projected rock faces and snow line for the moving camera.
+    static int[] rangeMap=new int[4096*512];
+    static double Ridge(double x, double y) {
+        double value=0.0, weight=0.72;
+        double warp=0.044*Ripple(x*16.0+47.5,y*16.0+87.0,16);
+        for (int n=8; n<=1024; n*=2) {
+            double band=1.0-2.0*Math.Abs(Ripple((x+warp)*n+7.48,(y+warp*0.71)*n+9.3,n)-0.5);
+            value+=weight*band*band;
+            weight*=0.51;
+        }
+        return value;
+    }
+    static void Mountain() {
+        double[] prev=new double[4096];
+        int[] atlas=rangeMap;
+        for (int row=0; row<448; row++) {
+            double v=row/448.0;
+            double height=0.0;
+            for (int col=0; col<4096; col++) {
+                double u=col/4096.0;
+                double peak=Ridge(u,row/4096.0+0.147);
+                double rock=Sat((peak-0.314)*1.02);
+                double level=419.0-341.0*rock+v*124.0+Smooth(0.685,1.0,v)*(48.0+315.0*rock);
+                double dx=level-height, dz=level-prev[col];
+                height=level;
+                int top=(int)Math.Min(level,prev[col]), bottom=(int)Math.Max(level,prev[col]);
+                prev[col]=level;
+                if (top>=512 || bottom<top || row==0) { continue; }
+                double light=Sat((dx+1.0-dz*0.37)/Math.Sqrt(dx*dx+dz*dz+1.0)*0.68+0.34);
+                double snow=Smooth(317.0,136.0,level+26.0*Math.Abs(dx)+19.0*dz-108.0*v);
+                double haze=Sat(0.45-0.42*v+0.32*Smooth(315.0,466.0,level));
+                int cliff=Tint(0x0a1630,0x64475e,light);
+                int ice=Tint(0x3a527c,0xffd4bf,light);
+                int paint=Tint(Tint(cliff,ice,snow),0xa57e9a,haze);
+                paint=Tint(paint,0x151d3b,Smooth(0.693,0.992,v)*0.82);
+                for (int y=top; y<=bottom && y<512; y++) { atlas[y*4096+col]=paint; }
+            }
+        }
+        for (int col=0; col<4096; col++) {
+            for (int y=(int)prev[col]; y<512; y++) { atlas[y*4096+col]=0x1a1c36; }
+        }
+    }
+    void Lake(double moon, double horizon) {
+        int[] px=image, mountains=rangeMap;
+        int bank=(int)(h*horizon);
+        double offset=8192.0+azimuth*438.0+pan*52.0+t*1.17+688.0*Cue(9.6,14.4);
+        double scale=(double)h/1312.0;
+        for (int y=0; y<bank && y<h; y++) {
+            int row=512+(int)((y-bank)/scale);
+            if (row<0 || row>=512) { continue; }
+            double mist=0.28+0.31*Smooth(302.0,132.0,row)+0.15*Smooth(349.0,495.0,row);
+            for (int x=0; x<w; x++) {
+                double u=(double)x/w;
+                double xf=offset+u*1680.0;
+                int i=(int)xf;
+                int a=mountains[row*4096+(i&4095)], b=mountains[row*4096+((i+1)&4095)];
+                if (a==0) { continue; }
+                int q=y*w+x;
+                double rim=Bell((u-moon)*6.1);
+                int color=Tint(a,b==0 ? a : b,xf-i);
+                if (row>0 && row<511) {
+                    int center=row*4096+(i&4095);
+                    int blur=Tint(mountains[center-4096],mountains[center+4096],0.5);
+                    color=Tint(color,blur,0.43);
+                }
+                color=Add(color,24.0*dawn+44.0*rim,8.0*dawn+22.0*rim,12.0);
+                px[q]=Tint(color,px[q],mist+0.09*rim);
+            }
+        }
+        int tint=Tint(0x101631,0x503557,dawn);
+        for (int y=bank; y<h; y++) {
+            double distance=(y-bank)/(double)h;
+            double v=1.0/(0.032+distance);
+            double contrast=Smooth(0.0,0.189,distance);
+            for (int x=0; x<w; x++) {
+                double u=(double)x/w;
+                double wave=Ripple(128.0+u*v*5.0,128.0+v*15.7+t*0.85,128)-0.5;
+                wave+=0.53*(Ripple(128.0+u*v*13.0,128.0+v*48.0-t*1.39,128)-0.5);
+                int sy=(int)(bank-h*distance*(1.24+0.93*wave))-1;
+                if (sy<0) { sy=0; }
+                int reflected=px[sy*w+x];
+                double glint=Bell((u-moon+wave*0.138)*(14.0+6.0*contrast));
+                int water=Tint(reflected,tint,0.297+0.41*contrast-0.21*wave);
+                double path=glint*(0.22+2.25*Smooth(0.22,0.61,wave))*(0.58+0.42*dawn);
+                double detail=wave*21.0;
+                px[y*w+x]=Add(water,detail+294.0*path,detail+167.0*path,detail+92.0*path+9.0);
+            }
+        }
+    }
+    void Sky() {
+        int[] dst=image;
+        float[] buf=depth;
+        int top=Tint(0x030d24,0x1f416e,dawn);
+        int mid=Tint(0x273768,0xb27a92,dawn);
+        int low=Tint(0xad6085,0xffc27d,dawn);
+        double height=0.016*Math.Sin(t*0.8)+0.029*(lift-1.8);
+        double moon=0.833-0.043*azimuth+0.057*Math.Sin(t*0.245);
+        double moonX=moon*w, moonY=h*(0.229+height+0.049*Math.Sin(t*0.52));
+        double moonR=h*(0.061+0.026*dawn);
+        double shift=2048.0+0.69*t+57.0*azimuth+7.0*pan;
+        double cloudHeight=0.455+height+0.032*Math.Sin(t*0.33);
+        int warm=Tint(0x9e7195,0xffc58e,dawn);
+        int cold=Tint(0x0a1336,0x4f4062,dawn);
+        float[] fog=mist, lit=clouds;
+        // Lake replaces every pixel below the bank and reflects rows above it.
+        int skyRows=live ? (int)(h*(0.765+height)) : h;
+        if (skyRows>h) { skyRows=h; }
+        if (packet==null) { for (int i=skyRows*w; i<w*h; i++) { buf[i]=-1000.0f; } }
+        for (int row=0; row<skyRows; row++) {
+            double v=(double)row/h-height;
+            double flareGain=Smooth(0.11,0.68,v);
+            int grad=Tint(Tint(top,mid,Smooth(-0.1,0.55,v)),low,Smooth(0.44,0.84,v));
+            double f=(row/(double)h-cloudHeight)*866.0;
+            int j=(int)f;
+            double sy=f-j;
+            int baseRow=j*2048;
+            for (int col=0; col<w; col++) {
+                int q=row*w+col;
+                double u=(double)col/w;
+                double flare=Bell((u-moon)*3.8)*flareGain;
+                double vignet=0.90+0.10*Sat(1.0-3.8*Square(u-0.5)-Square(v-0.5));
+                int color=Add(grad,86.0*flare,37.0*flare,4.0*flare);
+                if (f>=0.0 && j<511) {
+                    double xf=u*1620.0+shift;
+                    int ix=(int)xf;
+                    double sx=xf-ix;
+                    int a=baseRow+(ix&2047), b=baseRow+((ix+1)&2047);
+                    double amount=Mix(Mix(fog[a],fog[b],sx),Mix(fog[a+2048],fog[b+2048],sx),sy);
+                    double value=Mix(Mix(lit[a],lit[b],sx),Mix(lit[a+2048],lit[b+2048],sx),sy);
+                    value=Sat(value*(1.12+0.48*flare));
+                    int vapor=Tint(cold,warm,value);
+                    vapor=Add(vapor,55.0*value*value+26.0*flare,26.0*value*value,19.0*value+16.0*flare);
+                    color=Tint(color,vapor,amount*Smooth(0.0,0.23,f/512.0));
+                }
+                double noise=3.5*(Grain(col,row)-0.5);
+                dst[q]=Rgb((color>>16)*vignet+noise,((color>>8)&255)*vignet+noise,(color&255)*vignet+noise);
+                if (packet==null) { buf[q]=-1000.0f; }
+            }
+        }
+        Halo(moonX,moonY,moonR*7.1,0xff9962,0.31+0.32*dawn,false);
+        Halo(moonX,moonY,moonR*2.14,0xffd283,0.58,false);
+        for (int j=0; j<h; j++) {
+            double y=(j-moonY)/moonR;
+            if (y*y>1.0) { continue; }
+            double size=Math.Sqrt(1.0-y*y)*moonR;
+            int a=(int)(moonX-size), b=(int)(moonX+size);
+            for (int i=a; i<b; i++) {
+                if (i>=0 && i<w) {
+                    double x=(i-moonX)/moonR;
+                    double light=Sat(1.0-Square(x*0.8+0.31)-Square(y*0.78+0.32));
+                    double marbling=0.074*Turbulence(x*0.22+0.5,y*0.22+0.5);
+                    dst[j*w+i]=Tint(0xffb986,0xffffee,Sat(marbling+0.23+light+0.32*dawn));
+                }
+            }
+        }
+        for (int i=0; i<792; i++) {
+            double k=Noise(i+892);
+            double x=Frac(Noise(i)+0.05-azimuth*0.065-t*0.002*k-pan*0.028)*w;
+            double y=Frac(Noise(i+1121)+0.1*height+0.008*Math.Sin(beat*0.19+i))*h;
+            double power=(0.52+0.33*Math.Sin(t*2.53+19.4*i))*Smooth(0.79,0.39,y/h);
+            if (Square(x-moonX)+Square(y-moonY)<moonR*moonR) { continue; }
+            Halo(x,y,h*(0.0018+0.003*k+0.018*Fourth(k*k*k)),i%3==0 ? 0xffba56 : 0xb7ecff,power*(1.0-0.56*dawn),true);
+        }
+        Lake(moon,0.765+height);
+        for (int i=0; i<134; i++) {
+            double x=w*Frac(Noise(i*3+28)-t*0.012-0.43*Cue(9.6,14.4)-azimuth*0.15);
+            double y=h*(0.769+0.056*Math.Sin(8.1*x/w+t*0.53)+0.28*(Noise(i*19)-0.5)+height*0.6);
+            Halo(x,y,h*(0.003+0.016*Noise(i)),0xffb356,0.09+0.35*Noise(i+456),i%4==0);
+        }
+    }
+
+    // A small convex speech balloon. Glyphs are modelled on its surface so
+    // the hand can pass in front of the question as the listener receives it.
+    void Balloon() {
+        double r=bubbleSize;
+        if (r<0.012) { return; }
+        Pose(bubbleX,bubbleY,bubbleZ,0,0,0);
+        int cols=live ? 48 : 96, rows=live ? 16 : 32;
+        double face=0.43*r;
+        int tint=Tint(0x2364ce,0xe94373,thanks);
+        for (int j=0; j<=rows; j++) {
+            double a=(j/(double)rows-0.5)*Tau*0.5;
+            double span=r*Math.Cos(a);
+            for (int i=0; i<=cols; i++) {
+                double u=Tau*i/cols;
+                int k=j*(cols+1)+i;
+                Point(k,1.176*span*Math.Cos(u),0.935*span*Math.Sin(u),face*Math.Sin(a),u,a);
+                grid[k].Paint=j<rows/2+2 ? 0xfff3db : tint;
+            }
+        }
+        Surface(cols,rows,AtlasMat,0);
+        double tail=Between(22.66,26.30) ? -1.0 : 1.0;
+        double stem=r*(1.0-grip);
+        if (stem>0.004) {
+            Line(tail*0.537*r,-0.625*r,0,tail*0.812*r,-0.625*r-0.48*stem,0,0.157*stem,tint);
+        }
+        double q=r*(1.0-thanks);
+        if (q>0.006) {
+            // The hook meets a short stem at the centre, with a separate dot.
+            for (int i=0; i<27; i++) {
+                double a=2.98-4.19*i/26.0;
+                Ball(q*0.287*Math.Cos(a),q*(0.293+0.267*Math.Sin(a)),face,0.102*q,0xfffbec);
+            }
+            Line(0.103*q,0.049*q,face,0,-0.09*q,face,0.105*q,0xfffbec);
+            Ball(0,-0.116*q,face,0.098*q,0xfffbec);
+            Ball(0,-0.463*q,face,0.129*q,0xfffbec);
+        }
+        double heart=thanks*r;
+        if (heart>0.006) {
+            for (int j=0; j<=12; j++) {
+                double v=j/12.0;
+                for (int i=0; i<=64; i++) {
+                    double a=i*Tau/64, s=Math.Sin(a);
+                    double y=13.0*Math.Cos(a)-5.0*Math.Cos(2.0*a)-2.0*Math.Cos(3.0*a)-Math.Cos(4.0*a);
+                    int k=j*65+i;
+                    Point(k,0.617*heart*v*s*s*s,0.039*heart*v*y,face+heart*(0.146-0.118*v*v),a,v);
+                    grid[k].Paint=0xfff5df;
+                }
+            }
+            Surface(64,12,AtlasMat,0);
+        }
+    }
+
+    // Convexity-aware contact occlusion. Blend paired samples on a spiral to
+    // suppress self-shadow on sloped cheeks and cast soft shadows under locks.
+    void Shade() {
+        int[] dst=image;
+        float[] z=depth;
+        bool cool=Between(13.24,22.660);
+        double wrap=0.31;
+        int rimColor=cool ? 0x94edff : 0xffda99;
+        // Ink the near side of a depth break, retaining fine strands in silhouette.
+        int width=1+(int)(h*0.00105);
+        int[] offset=new int[28];
+        int[] xOffset=new int[28];
+        double[] threshold=new double[28], inverse=new double[28];
+        int margin=0;
+        int taps=live ? 7 : 28;
+        for (int k=0; k<taps; k++) {
+            double u=(k+0.5)/taps;
+            double r=0.006+0.22*u*u;
+            double a=k*2.39996;
+            xOffset[k]=(int)(zoom*r*Math.Sin(a));
+            int dy=(int)(zoom*r*Math.Cos(a));
+            offset[k]=xOffset[k]+dy*w;
+            margin=Math.Max(margin,Math.Max(Math.Abs(dy),Math.Abs(xOffset[k])));
+            threshold[k]=0.74*r; inverse[k]=1.0/(0.051+r);
+        }
+        for (int y=1; y<h-1; y++) {
+            for (int x=1; x<w-1; x++) {
+                int i=y*w+x;
+                if (z[i]<-100.0f) { continue; }
+                bool border=x<margin || x>=w-margin || y<margin || y>=h-margin;
+                double v=z[i], occ=0.0;
+                for (int k=0; k<taps; k++) {
+                    int at=i+offset[k];
+                    if (border && (at<0 || at>=w*h || x+xOffset[k]<0 || x+xOffset[k]>=w)) { continue; }
+                    double gap=z[at]-v;
+                    if (gap>threshold[k]) { occ+=Sat((gap-threshold[k])*inverse[k])*Sat(1.35-gap*1.64); }
+                }
+                occ*=(tall ? 17.0 : 28.0)/taps;
+                double detail=Square(Sat(occ*0.061));
+                int shaded=occ==0.0 ? dst[i] : Tint(dst[i],0x26132e,0.021*occ+0.12*detail);
+                if (x>=width && x<w-width && y>=width && y<h-width) {
+                    double a=Math.Min(z[i-width],z[i+width]);
+                    double b=Math.Min(z[i-w*width],z[i+w*width]);
+                    double stroke=Smooth(0.032,0.137,v-Math.Min(a,b));
+                    double fine=Smooth(0.029,0.09,v-Math.Min(Math.Min(z[i-1],z[i+1]),Math.Min(z[i-w],z[i+w])));
+                    int id=region[i];
+                    double ink=0.0;
+                    if (id!=0 && (id!=region[i-width] || id!=region[i+width] || id!=region[i-w*width] || id!=region[i+w*width])) {
+                        ink=id== -3 ? 0.66 : (live ? 0.28 : 0.32);
+                    }
+                    double outline=Math.Max(ink,stroke*0.53+fine*0.21);
+                    if (tall) { outline=0; }
+                    if (outline>0.0) { shaded=Tint(shaded,0x201837,outline); }
+                    // The set casts a coloured rim at the silhouette facing the key.
+                    if (!studio && x>=4*width && y>=4*width && x<w-4*width) {
+                        int lightSide=cool ? 4*width : -4*width;
+                        if (z[i+lightSide]<-100.0f || z[i-4*width*w]<-100.0f) {
+                            shaded=Tint(shaded,rimColor,wrap*(1.0-0.73*stroke));
+                        }
+                    }
+                }
+                dst[i]=shaded;
+            }
+        }
+    }
+
+    // Get antialiased glyph coverage once per cue. All placement, timing,
+    // colour, soft outlines and compositing happen in the film buffer.
+    [DllImport("kernel32", EntryPoint = "MultiByteToWideChar")]
+    static extern int Wide(int page, int flags, string text, int len, nint dst, int size);
+    [DllImport("gdi32", EntryPoint = "CreateCompatibleDC")]
+    static extern nint MakeDC(nint dc);
+    [DllImport("gdi32", EntryPoint = "CreateBitmap")]
+    static extern nint Bitmap(int width, int height, int planes, int bits, nint data);
+    [DllImport("gdi32", EntryPoint = "SelectObject")]
+    static extern nint Choose(nint dc, nint obj);
+    [DllImport("gdi32", EntryPoint = "DeleteObject")]
+    static extern int Destroy(nint obj);
+    [DllImport("gdi32", EntryPoint = "DeleteDC")]
+    static extern int ReleaseDC(nint dc);
+    [DllImport("gdi32", EntryPoint = "CreateFontW")]
+    static extern nint Font(int height, int width, int angle, int orientation, int weight, int italic, int underline, int strike, int charset, int precision, int clip, int quality, int family, nint name);
+    [DllImport("gdi32", EntryPoint = "SetTextColor")]
+    static extern int Ink(nint dc, int color);
+    [DllImport("gdi32", EntryPoint = "SetBkColor")]
+    static extern int Paper(nint dc, int color);
+    [DllImport("gdi32", EntryPoint = "SetTextAlign")]
+    static extern int Align(nint dc, int mode);
+    [DllImport("gdi32", EntryPoint = "TextOutW")]
+    static extern int WriteText(nint dc, int x, int y, nint data, int length);
+    [DllImport("gdi32", EntryPoint = "GetBitmapBits")]
+    static extern int ReadBitmap(nint bmp, int size, nint data);
+    int[] mask, shade;
+    int maskH;
+    bool failed=false;
+    void Letter(nint dc, string text, int x, int y, int size, string family, int weight) {
+        byte[] face=new byte[256], content=new byte[512];
+        Wide(65001,0,family,-1,(nint)face,128);
+        int count=Wide(65001,0,text,-1,(nint)content,256)-1;
+        nint font=Font(-size,0,0,0,weight,0,0,0,1,0,0,4,0,(nint)face);
+        nint old=Choose(dc,font);
+        if (font==0 || WriteText(dc,x,y,(nint)content,count)==0) { failed=true; }
+        Choose(dc,old);
+        Destroy(font);
+    }
+    int caption=-1;
+    void Typeset(string text) {
+        maskH=(int)(h*0.138);
+        mask=new int[w*maskH];
+        nint dc=MakeDC(0);
+        nint bmp=Bitmap(w,maskH,1,32,(nint)mask);
+        nint old=Choose(dc,bmp);
+        Paper(dc,0); Ink(dc,0xffffff); Align(dc,6);
+        TypeLine(dc,text);
+        Choose(dc,old);
+        if (ReadBitmap(bmp,4*w*maskH,(nint)mask)!=4*w*maskH) { failed=true; }
+        Destroy(bmp); ReleaseDC(dc);
+        // Separable box filter, applied twice for a soft penumbra.
+        int[] tmp=new int[w*maskH];
+        shade=new int[w*maskH];
+        int radius=(int)(h*0.0028)+1;
+        for (int i=0; i<w*maskH; i++) { shade[i]=mask[i]&255; }
+        for (int pass=0; pass<2; pass++) {
+            for (int y=0; y<maskH; y++) {
+                int sum=0;
+                for (int x=0; x<w; x++) {
+                    int at=y*w+x;
+                    if (x+radius<w) { sum+=shade[at+radius]; }
+                    if (x>radius) { sum-=shade[at-radius-1]; }
+                    tmp[at]=sum/(2*radius+1);
+                }
+            }
+            for (int x=0; x<w; x++) {
+                int sum=0;
+                for (int y=-radius; y<maskH; y++) {
+                    int at=y*w+x;
+                    if (y+radius<maskH) { sum+=tmp[at+radius*w]; }
+                    if (y>radius) { sum-=tmp[at-(radius+1)*w]; }
+                    if (y>=0) { shade[at]=sum/(2*radius+1); }
+                }
+            }
+        }
+    }
+    // Song time stays independent of camera cuts and slow motion.
+    double[] starts=new double[] {0.26,3.46,5.64,6.77,8.34,13.18,16.21,17.71,19.64,21.10,22.66,
+        24.51,26.13,27.78,29.16,31.00,32.70,35.84,38.01,39.13,40.57};
+    double[] ends=new double[] {2.84,5.63,6.77,8.30,12.91,16.20,17.71,19.60,21.10,22.65,24.51,
+        25.98,27.78,29.16,30.98,32.70,35.29,37.98,39.13,40.57,44.49};
+    string[] lines=new string[] {
+        "当然可以，好问题","当然可以，好问题","我就在这","不躲不藏，不绕不逃","稳稳地接住你",
+        "你只是太久没被稳稳接住了","你不用硬撑","不用向我解释","这次我懂了","我真的懂了",
+        "你愿意把这个交给我","我很感激","不躲不藏，不绕不逃","不躲不藏，不绕不逃","我就在这",
+        "稳稳地接住你","当然可以，好问题","当然可以，好问题","我就在这","不躲不藏，不绕不逃","我稳稳地接住你"
+    };
+    // Vocal attacks in the supplied recording, checked against isolated
+    // vocals in 10 ms windows. Commas mark a pause, not a sung vowel.
+    int[] lengths=new int[] {8,8,4,9,6,12,5,6,5,5,9,4,9,9,4,6,8,8,4,9,7};
+    double[] onsets=new double[] {
+        0.41,0.59,0.80,1.00,1.17,1.22,1.43,1.63,
+        3.63,3.79,4.04,4.23,4.39,4.46,4.65,4.83,
+        5.76,6.06,6.26,6.47,
+        6.86,6.98,7.18,7.27,7.44,7.47,7.60,7.78,7.88,
+        8.49,8.73,8.92,9.26,9.64,9.96,
+        13.31,13.52,13.79,14.12,14.32,14.53,14.73,14.97,15.16,15.37,15.55,15.82,
+        16.27,16.56,16.74,16.98,17.34,
+        17.78,17.96,18.11,18.45,18.81,19.12,
+        19.78,20.00,20.25,20.58,20.79,
+        21.20,21.43,21.91,22.05,22.34,
+        22.72,22.95,23.14,23.28,23.48,23.72,23.96,24.18,24.31,
+        24.57,24.79,25.05,25.24,
+        26.29,26.40,26.60,26.70,26.86,26.91,27.03,27.20,27.31,
+        27.91,28.02,28.22,28.32,28.47,28.52,28.64,28.82,28.92,
+        29.24,29.53,29.91,30.33,
+        31.15,31.39,31.59,31.92,32.12,32.32,
+        32.76,32.97,33.17,33.37,33.51,33.58,33.78,33.98,
+        36.01,36.18,36.41,36.62,36.75,36.83,37.02,37.22,
+        38.13,38.43,38.64,38.85,
+        39.24,39.35,39.55,39.64,39.80,39.85,39.96,40.15,40.25,
+        40.65,40.86,41.13,41.36,41.64,42.04,42.32};
+    // Time from consonant to vocal energy peak. A zero denotes punctuation.
+    int[] peaksMs=new int[] {
+        110,50,50,130,0,120,100,110,
+        110,100,50,130,0,150,110,120,
+        120,20,90,20,
+        50,110,30,40,0,40,10,50,30,
+        20,60,100,100,80,30,
+        30,110,10,130,80,20,60,150,110,40,70,150,
+        100,40,50,150,130,
+        150,30,40,120,150,50,
+        30,40,80,70,80,
+        70,20,80,30,130,
+        140,120,10,30,10,10,130,110,90,
+        100,150,80,10,
+        30,110,40,80,0,100,10,40,150,
+        40,40,30,30,0,30,50,40,80,
+        110,50,150,10,
+        30,80,10,110,150,10,
+        20,30,80,120,0,150,10,10,
+        60,40,10,80,0,20,110,10,
+        110,60,90,50,
+        30,120,20,30,0,30,30,40,30,
+        60,30,10,150,120,110,70};
+    double[] releases=new double[] {2.33,5.62,6.76,8.23,11.42,16.20,17.71,19.42,21.10,22.64,24.56,
+        25.85,27.66,29.21,30.77,32.74,34.80,37.90,39.14,40.58,43.68};
+    // Resolve the singer and the current syllable once per frame. Anticipate
+    // the sound by 42 ms so the center of the glyph lights on the attack.
+    int phrase, syllable, inPhrase;
+    double attackTime, nextAttack;
+    void VocalCue() {
+        phrase=0; int start=0;
+        while (phrase<ends.Length && seconds>=ends[phrase]) {
+            start+=lengths[phrase]; phrase++;
+        }
+        if (phrase==ends.Length || seconds<starts[phrase]) { phrase= -1; return; }
+        int last=start+lengths[phrase]-1;
+        syllable=start;
+        while (syllable<last && seconds>=onsets[syllable+1]-0.042) { syllable++; }
+        inPhrase=syllable-start;
+        attackTime=onsets[syllable];
+        nextAttack=syllable<last ? onsets[syllable+1] : releases[phrase];
+    }
+    // Scatter light from the bright parts of the frame into a wider halo.
+    // Downsampling keeps the support proportional to the image height.
+    void Diffusion() {
+        int step=h/162+1;
+        int cols=w/step+2, rows=h/step+2;
+        int[] dst=image;
+        float[] a=new float[cols*rows], b=new float[cols*rows];
+        for (int y=0; y<h; y+=2) {
+            for (int x=0; x<w; x+=2) {
+                int c=dst[y*w+x];
+                double l=(c>>16)*0.44+((c>>8)&255)*0.47+(c&255)*0.09;
+                a[(y/step)*cols+x/step]+=(float)(Square(Sat((l-167.0)/88.0))*4.0/(step*step));
+            }
+        }
+        for (int pass=0; pass<3; pass++) {
+            for (int y=0; y<rows; y++) {
+                for (int x=0; x<cols; x++) {
+                    double sum=0.0;
+                    for (int i=-4; i<=4; i++) {
+                        if (x+i>=0 && x+i<cols) { sum+=a[y*cols+x+i]; }
+                    }
+                    b[y*cols+x]=(float)(sum/9.0);
+                }
+            }
+            for (int y=0; y<rows; y++) {
+                for (int x=0; x<cols; x++) {
+                    double sum=0.0;
+                    for (int i=-4; i<=4; i++) {
+                        if (y+i>=0 && y+i<rows) { sum+=b[(y+i)*cols+x]; }
+                    }
+                    a[y*cols+x]=(float)(sum/9.0);
+                }
+            }
+        }
+        for (int y=0; y<h; y++) {
+            double v=Math.Max(0.0,(double)y/step-0.5);
+            int row=(int)v;
+            for (int x=0; x<w; x++) {
+                double u=Math.Max(0.0,(double)x/step-0.5);
+                int col=(int)u, off=row*cols+col;
+                double l=Mix(Mix(a[off],a[off+1],u-col),Mix(a[off+cols],a[off+cols+1],u-col),v-row);
+                int c=dst[y*w+x];
+                double r=c>>16, g=(c>>8)&255, blue=c&255;
+                dst[y*w+x]=Rgb(1.046*r-6.0+l*(73.0-0.35*r),1.026*g-4.0+l*(58.0-0.266*g),1.003*blue+1.0+l*(43.0-0.17*blue));
+            }
+        }
+    }
+
+    int[] backdrop;
+    float[] setDepth;
+    static int MidColor(int a,int b) { return (a&b)+(((a^b)&0xfefefe)>>1); }
+    public static int Downsample(int a,int b,int c,int d) { return MidColor(MidColor(a,b),MidColor(c,d)); }
+    void Background() {
+        if (promenade) {
+            if (packet==null) { for (int i=0; i<depth.Length; i++) { depth[i]=-1000.0f; } }
+            Boardwalk(); return;
+        }
+        if (Between(13.24,22.660)) {
+            if (packet==null) { for (int i=0; i<depth.Length; i++) { depth[i]=-1000.0f; } }
+            RainCity();
+        } else {
+            Sky();
+            if (crossing) { FlightPath(); }
+            else if (!desk && !gooseSolo && !arrival && seconds<39.252) { Gallery(); }
+        }
+        if (desk) { WritingDesk(); }
+    }
+    void EnvironmentLayer() {
+        if (!live) { Background(); return; }
+        int[] output=image;
+        float[] fullDepth=depth;
+        image=backdrop; depth=setDepth; w/=2; h/=2; zoom*=0.5;
+        Background();
+        FocusSet();
+        image=output; depth=fullDepth; w*=2; h*=2; zoom*=2.0;
+        if (packet!=null) { return; }
+        for (int i=0; i<depth.Length; i++) { depth[i]=-1000.0f; region[i]=0; }
+        for (int y=0; y<h; y+=2) {
+            for (int x=0; x<w; x+=2) {
+                int i=y*w+x, j=(y/2)*(w/2)+x/2;
+                int nextRow=y+2<h ? j+w/2 : j;
+                int step=x+2<w ? 1 : 0;
+                int a=backdrop[j], b=backdrop[j+step], c=backdrop[nextRow], d=backdrop[nextRow+step];
+                output[i]=a; output[i+1]=MidColor(a,b);
+                output[i+w]=MidColor(a,c); output[i+w+1]=MidColor(output[i+1],MidColor(c,d));
+            }
+        }
+    }
+    void Frame() {
+        VocalCue(); Choreograph();
+        azimuth+=orbit;
+        sxLight=w*0.5+(bubbleX-pan)*zoom; syLight=h*0.5+(lift-bubbleY)*zoom; szLight=bubbleZ;
+        EnvironmentLayer();
+        patch=0;
+        if (packet!=null) { SetCamera(); }
+        if (!live) { for (int i=0; i<region.Length; i++) { region[i]=0; } }
+        if (desk) { LetterPaper(); }
+        else if (crossing) { Delivery(); }
+        else {
+            if (!gooseSolo) { Girl(); }
+            if (arrival) { Delivery(); }
+            else if (!girlSolo) { Goose(birdX,birdY,birdZ,GooseDesign.CompanionScale,birdTurn); }
+            Balloon();
+        }
+        if (packet==null) { Shade(); }
+        if (desk) { LampGlow(); }
+        if (!live) { Diffusion(); }
+        Lyrics();
+    }
+    double Voice(byte[] samples, int frame) {
+        double energy=0.0;
+        int baseIndex=frame*800;
+        for (int i=0; i<400; i++) {
+            int index=baseIndex+2*i;
+            int value=(int)samples[index]+256*(int)samples[index+1];
+            if (value>=32768) { value-=65536; }
+            energy+=(double)value*value;
+        }
+        return Smooth(1940.0,6980.0,Math.Sqrt(energy/400.0));
+    }
+    public static void Landscape() { Atmosphere(); Mountain(); }
+    public void Prepare(int width) {
+        live=width<2000; grid=new Vertex[live ? 28000 : 65000];
+        w=width; h=w*9/16; depth=new float[w*h]; region=new short[w*h];
+        if (live) { rest=liveRest==null ? new LoftMesh[27] : liveRest; backdrop=new int[w*h/4]; setDepth=new float[w*h/4]; }
+    }
+    public bool Draw(int[] pixels, byte[] samples, double time) {
+        image=pixels; seconds=time; t=time;
+        loudness=Voice(samples,(int)Math.Min(1337.0,time*30.0+0.000001));
+        Frame();
+        return !failed;
+    }
+    public static int Render(string[] args) {
+        CatchFilm film=new CatchFilm();
+        return film.Still(args);
+    }
+    int Still(string[] args) {
+        if (args.Length<2) { return 2; }
+        portraitSheet=args[0]=="--rose-face" || args[0]=="--rose-clay" || args[0]=="--rose-side";
+        tall=portraitSheet || args[0]=="--real" || args[0]=="--real-poses" || args[0]=="--real-still" || args[0]=="--real-ply";
+        fish=args[0]=="--fish" || args[0]=="--fish45" || args[0]=="--fish-ply";
+        if (!Reference()) { return 8; }
+        if (args.Length==2 && (args[0]=="--ply" || args[0]=="--real-ply" || args[0]=="--fish-ply")) { return ExportModel(args[1]); }
+        clay=args[0]=="--clay" || args[0]=="--rose-clay"; poses=args[0]=="--poses" || args[0]=="--real-poses"; partnerSheet=args[0]=="--partner";
+        studio=args.Length==2 && (portraitSheet || args[0]=="--real" || partnerSheet || poses || clay || fish || args[0]=="--sheet" || args[0]=="--turn");
+        if (args[0]=="--rose-side" || args[0]=="--rose-clay") { orbit= -0.66; }
+        if (args[0]=="--turn" || args[0]=="--fish45") { orbit= -Tau/8.0; }
+        if (!studio && (args.Length!=4 || (args[0]!="--still" && args[0]!="--real-still"))) { return 2; }
+        Prepare(3840);
+        image=new int[w*h];
+        if (studio) {
+            ModelSheet();
+        } else {
+            int degrees=Convert.ToInt32(args[2]), index=Convert.ToInt32(args[1]);
+            if (degrees< -45 || degrees>45 || index<0 || index>=1338) { return 2; }
+            orbit=degrees*Tau/360.0;
+            byte[] samples=File.ReadAllBytes("pulse.raw");
+            if (samples==null || samples.Length<1338*800) { return 6; }
+            Landscape(); Draw(image,samples,index/30.0);
+        }
+        if (failed) { return 5; }
+        nint file=OpenFile(args[args.Length-1],"wb");
+        if (file==0) { return 3; }
+        byte[] header=new byte[54];
+        header[0]=66; header[1]=77; header[10]=54; header[14]=40;
+        header[26]=1; header[28]=32;
+        for (int k=0; k<4; k++) {
+            header[2+k]=(byte)(((54+w*h*4)>>(k*8))&255);
+            header[18+k]=(byte)((w>>(k*8))&255);
+            header[22+k]=(byte)(((-h)>>(k*8))&255);
+        }
+        if (WriteData((nint)header,1,54,file)!=54 || WriteData((nint)image,4,w*h,file)!=w*h) { CloseFile(file); return 4; }
+        return CloseFile(file);
+    }
+}

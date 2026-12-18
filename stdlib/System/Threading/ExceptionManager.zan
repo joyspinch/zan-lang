@@ -1,0 +1,68 @@
+using System;
+
+namespace System.Threading;
+
+// 进程共享订阅表。只有注册和退订才复制列表，回调可在通知期间退订自己。
+public class ExceptionManager {
+    private static object syncLock = new object();
+    private static List<UnhandledExceptionHandler> handlers = new List<UnhandledExceptionHandler>();
+    private static long reported;
+    private static long suppressed;
+    private static long handlerFailures;
+    [ThreadStatic]
+    private static bool notifying;
+
+    public static long ReportedCount { get { return Atomic.Load(ref reported, MemoryOrder.SeqCst); } }
+    public static long SuppressedCount { get { return Atomic.Load(ref suppressed, MemoryOrder.SeqCst); } }
+    public static long HandlerFailureCount { get { return Atomic.Load(ref handlerFailures, MemoryOrder.SeqCst); } }
+
+    public static void OnUnhandled(UnhandledExceptionHandler handler) {
+        ExceptionManager.Update(handler, true);
+    }
+
+    public static void RemoveUnhandled(UnhandledExceptionHandler handler) {
+        ExceptionManager.Update(handler, false);
+    }
+
+    private static void Update(UnhandledExceptionHandler handler, bool add) {
+        if (handler == null) { return; }
+        lock (ExceptionManager.syncLock) {
+            List<UnhandledExceptionHandler> current = ExceptionManager.handlers;
+            List<UnhandledExceptionHandler> next = new List<UnhandledExceptionHandler>();
+            for (int i = 0; i < current.Count; i++) {
+                if (current[i] == handler) {
+                    if (add) { return; }
+                } else { next.Add(current[i]); }
+            }
+            if (add) { next.Add(handler); }
+            ExceptionManager.handlers = next;
+        }
+    }
+
+    // 在当前线程同步通知。嵌套上报只记账，其他线程仍可独立派发。
+    public static bool Report(string source, Exception failure = null, long requestId = 0L, object sender = null) {
+        Atomic.FetchAdd(ref reported, 1L, MemoryOrder.SeqCst);
+        if (notifying) {
+            Atomic.FetchAdd(ref suppressed, 1L, MemoryOrder.SeqCst);
+            return false;
+        }
+        List<UnhandledExceptionHandler> snapshot = null;
+        lock (ExceptionManager.syncLock) { snapshot = ExceptionManager.handlers; }
+        if (snapshot.Count == 0) { return false; }
+        notifying = true;
+        try {
+            if (failure == null) { failure = new Exception("non-Exception throw"); }
+            UnhandledExceptionEventArgs args = new UnhandledExceptionEventArgs(source, failure, requestId);
+            for (int i = 0; i < snapshot.Count; i++) {
+                bool alreadyHandled = args.Handled;
+                try { snapshot[i](sender, args); }
+                catch {
+                    // 日志写入失败不能关闭默认诊断，也不能撤销其他订阅者的确认。
+                    if (!alreadyHandled) { args.DiscardFailedAcknowledgment(); }
+                    Atomic.FetchAdd(ref handlerFailures, 1L, MemoryOrder.SeqCst);
+                }
+            }
+            return args.Handled;
+        } finally { notifying = false; }
+    }
+}

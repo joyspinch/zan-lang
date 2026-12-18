@@ -1,0 +1,275 @@
+#if MACOS
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Platform.Abstractions;
+using Zan.Gui.Platform.Common;
+
+namespace Zan.Gui.Platform.MacOS;
+
+// 每窗口 GPU 上屏槽：双缓冲 IOSurface，各绑一张 GL_TEXTURE_RECTANGLE 纹理与 FBO。
+internal class MacGlPresentSlot {
+    public nint Hwnd;
+    public nint Surf0;
+    public nint Surf1;
+    public uint Tex0;
+    public uint Tex1;
+    public uint Fbo0;
+    public uint Fbo1;
+    public int Width;
+    public int Height;
+    public int Idx;
+    public bool Failed;
+
+    public MacGlPresentSlot(nint hwnd) {
+        this.Hwnd = hwnd;
+        this.Idx = 0;
+        this.Failed = false;
+    }
+}
+
+internal class AppleGlContext : IGlContextPlatform, IGlPresentTarget {
+    private const uint GlTextureRectangle = 0x84F5U;
+    private List<MacGlPresentSlot> slots = new List<MacGlPresentSlot>();
+    private nint fnTexImageIoSurface;
+    // 上屏槽只用到少数 GL 入口，直接从 OpenGL.framework 解析（平台层不向上依赖 Graphics）。
+    private nint glGenTextures;
+    private nint glDeleteTextures;
+    private nint glBindTexture;
+    private nint glTexParameteri;
+    private nint glGenFramebuffers;
+    private nint glDeleteFramebuffers;
+    private nint glBindFramebuffer;
+    private nint glFramebufferTexture2D;
+    private nint glCheckFramebufferStatus;
+    private nint glFlush;
+    private const uint GlFramebuffer = 0x8D40U;
+    private const uint GlColorAttachment0 = 0x8CE0U;
+    private const uint GlFramebufferComplete = 0x8CD5U;
+    private nint platformLib;
+    private nint platformDc;
+    private nint platformRc;
+    private nint fnCglChoosePixelFormat;
+    private nint fnCglDestroyPixelFormat;
+    private nint fnCglCreateContext;
+    private nint fnCglDestroyContext;
+    private nint fnCglSetCurrentContext;
+
+    public bool CreateContext(out string error) {
+        error = "";
+        if (!GlLoader.EnsureLoader()) {
+            error = "OpenGL.framework unavailable.";
+            return false;
+        }
+        this.platformLib = GlLoader.NativeLibraryHandle;
+        this.fnCglChoosePixelFormat = Interop.Symbol(this.platformLib, "CGLChoosePixelFormat");
+        this.fnCglDestroyPixelFormat = Interop.Symbol(this.platformLib, "CGLDestroyPixelFormat");
+        this.fnCglCreateContext = Interop.Symbol(this.platformLib, "CGLCreateContext");
+        this.fnCglDestroyContext = Interop.Symbol(this.platformLib, "CGLDestroyContext");
+        this.fnCglSetCurrentContext = Interop.Symbol(this.platformLib, "CGLSetCurrentContext");
+        this.fnTexImageIoSurface = Interop.Symbol(this.platformLib, "CGLTexImageIOSurface2D");
+        this.glGenTextures = Interop.Symbol(this.platformLib, "glGenTextures");
+        this.glDeleteTextures = Interop.Symbol(this.platformLib, "glDeleteTextures");
+        this.glBindTexture = Interop.Symbol(this.platformLib, "glBindTexture");
+        this.glTexParameteri = Interop.Symbol(this.platformLib, "glTexParameteri");
+        this.glGenFramebuffers = Interop.Symbol(this.platformLib, "glGenFramebuffers");
+        this.glDeleteFramebuffers = Interop.Symbol(this.platformLib, "glDeleteFramebuffers");
+        this.glBindFramebuffer = Interop.Symbol(this.platformLib, "glBindFramebuffer");
+        this.glFramebufferTexture2D = Interop.Symbol(this.platformLib, "glFramebufferTexture2D");
+        this.glCheckFramebufferStatus = Interop.Symbol(this.platformLib, "glCheckFramebufferStatus");
+        this.glFlush = Interop.Symbol(this.platformLib, "glFlush");
+        if (this.glGenTextures == (nint)0 || this.glGenFramebuffers == (nint)0 || this.glFramebufferTexture2D == (nint)0
+            || this.glCheckFramebufferStatus == (nint)0 || this.glFlush == (nint)0) {
+            this.fnTexImageIoSurface = (nint)0;
+        }
+        if (this.fnCglChoosePixelFormat == (nint)0 || this.fnCglCreateContext == (nint)0 ||
+            this.fnCglSetCurrentContext == (nint)0) {
+            error = "Required CGL symbols missing.";
+            return false;
+        }
+        int[] profiles = new int[] { 0x4100, 0x3200 };
+        nint pfBox = NativeMemory.Alloc(Marshal.SizeOf<nint>());
+        nint rcBox = NativeMemory.Alloc(Marshal.SizeOf<nint>());
+        if (pfBox == (nint)0 || rcBox == (nint)0) {
+            if (pfBox != (nint)0) { NativeMemory.Free(pfBox); }
+            if (rcBox != (nint)0) { NativeMemory.Free(rcBox); }
+            return false;
+        }
+        try {
+            for (int i = 0; i < 2 && this.platformDc == (nint)0; i = i + 1) {
+                int[] attribs = new int[] { 99, profiles[i], 73, 8, 32, 11, 8, 0 };
+                int npix = 0;
+                Marshal.WriteIntPtr(pfBox, 0, (nint)0);
+                int err = NativeMemory.Invoke<int>(
+                    this.fnCglChoosePixelFormat, (nint)attribs, pfBox, ref npix
+                );
+                nint pf = Marshal.ReadIntPtr(pfBox, 0);
+                if (err == 0 && pf != (nint)0 && npix > 0) {
+                    this.platformDc = pf;
+                } else if (pf != (nint)0 && this.fnCglDestroyPixelFormat != (nint)0) {
+                    NativeMemory.Invoke<int>(this.fnCglDestroyPixelFormat, pf);
+                }
+            }
+            if (this.platformDc == (nint)0) {
+                error = "CGLChoosePixelFormat failed.";
+                return false;
+            }
+            Marshal.WriteIntPtr(rcBox, 0, (nint)0);
+            int cerr = NativeMemory.Invoke<int>(
+                this.fnCglCreateContext, this.platformDc, (nint)0, rcBox
+            );
+            this.platformRc = Marshal.ReadIntPtr(rcBox, 0);
+            if (cerr != 0 || this.platformRc == (nint)0) {
+                error = "CGLCreateContext failed.";
+                return false;
+            }
+            return this.MakeCurrent();
+        } finally {
+            NativeMemory.Free(rcBox);
+            NativeMemory.Free(pfBox);
+        }
+    }
+
+    public bool MakeCurrent() {
+        if (this.fnCglSetCurrentContext == (nint)0 || this.platformRc == (nint)0) { return false; }
+        return NativeMemory.Invoke<int>(this.fnCglSetCurrentContext, this.platformRc) == 0;
+    }
+
+    public void ReleaseCurrent() {
+        if (this.fnCglSetCurrentContext != (nint)0) {
+            NativeMemory.Invoke<int>(this.fnCglSetCurrentContext, (nint)0);
+        }
+    }
+
+    public void DestroyContext() {
+        for (int i = 0; i < this.slots.Count; i = i + 1) { this.ReleaseSlot(this.slots[i]); }
+        this.slots.Clear();
+        if (this.fnCglSetCurrentContext != (nint)0) {
+            NativeMemory.Invoke<int>(this.fnCglSetCurrentContext, (nint)0);
+        }
+        if (this.platformRc != (nint)0 && this.fnCglDestroyContext != (nint)0) {
+            NativeMemory.Invoke<int>(this.fnCglDestroyContext, this.platformRc);
+        }
+        if (this.platformDc != (nint)0 && this.fnCglDestroyPixelFormat != (nint)0) {
+            NativeMemory.Invoke<int>(this.fnCglDestroyPixelFormat, this.platformDc);
+        }
+        this.platformRc = (nint)0;
+        this.platformDc = (nint)0;
+    }
+
+    // GPU 直接上屏：表面 FBO blit 进本窗口后台 IOSurface 纹理，PresentEnd 后图层直接引用该 IOSurface（零回读）。
+    public bool PresentBegin(nint hostWindow, int width, int height) {
+        if (this.platformRc == (nint)0 || this.fnTexImageIoSurface == (nint)0 || width <= 0 || height <= 0) { return false; }
+        if (!MacPlatform.CanPresentGpu(hostWindow)) { return false; }
+        MacGlPresentSlot slot = this.FindSlot(hostWindow, true);
+        if (slot == null || slot.Failed) { return false; }
+        if (slot.Surf0 == (nint)0 || slot.Width != width || slot.Height != height) {
+            this.ReleaseSlot(slot);
+            if (!this.BuildTarget(slot, width, height, 0) || !this.BuildTarget(slot, width, height, 1)) {
+                this.ReleaseSlot(slot);
+                slot.Failed = true;
+                return false;
+            }
+            slot.Width = width;
+            slot.Height = height;
+        }
+        slot.Idx = 1 - slot.Idx;
+        return true;
+    }
+
+    public uint PresentFramebuffer(nint hostWindow) {
+        MacGlPresentSlot slot = this.FindSlot(hostWindow, false);
+        if (slot == null) { return 0U; }
+        return slot.Idx == 0 ? slot.Fbo0 : slot.Fbo1;
+    }
+
+    public void PresentEnd(nint hostWindow) {
+        MacGlPresentSlot slot = this.FindSlot(hostWindow, false);
+        if (slot == null || slot.Surf0 == (nint)0) { return; }
+        // 提交 GL 命令后 WindowServer 才能读到 IOSurface 的新内容。
+        NativeMemory.InvokeWithCC<int>("c", this.glFlush);
+        MacPlatform.ShowGpuSurface(hostWindow, slot.Idx == 0 ? slot.Surf0 : slot.Surf1);
+    }
+
+    public void DropWindow(nint hostWindow) {
+        for (int i = 0; i < this.slots.Count; i = i + 1) {
+            if (this.slots[i].Hwnd == hostWindow) {
+                this.ReleaseSlot(this.slots[i]);
+                this.slots.RemoveAt(i);
+                return;
+            }
+        }
+    }
+
+    private MacGlPresentSlot FindSlot(nint hwnd, bool create) {
+        for (int i = 0; i < this.slots.Count; i = i + 1) {
+            if (this.slots[i].Hwnd == hwnd) { return this.slots[i]; }
+        }
+        if (!create) { return null; }
+        MacGlPresentSlot slot = new MacGlPresentSlot(hwnd);
+        this.slots.Add(slot);
+        return slot;
+    }
+
+    private uint GenName(nint fn) {
+        nint box = NativeMemory.Alloc(4);
+        Marshal.WriteInt32(box, 0, 0);
+        NativeMemory.InvokeWithCC<int>("c", fn, 1, box);
+        uint id = (uint)Marshal.ReadInt32(box, 0);
+        NativeMemory.Free(box);
+        return id;
+    }
+
+    private void DeleteName(nint fn, uint id) {
+        if (id == 0U || fn == (nint)0) { return; }
+        nint box = NativeMemory.Alloc(4);
+        Marshal.WriteInt32(box, 0, (int)id);
+        NativeMemory.InvokeWithCC<int>("c", fn, 1, box);
+        NativeMemory.Free(box);
+    }
+
+    private bool BuildTarget(MacGlPresentSlot slot, int w, int h, int which) {
+        nint surf = MacIoSurface.Create(w, h);
+        if (surf == (nint)0) { return false; }
+        uint tex = this.GenName(this.glGenTextures);
+        NativeMemory.InvokeWithCC<int>("c", this.glBindTexture, AppleGlContext.GlTextureRectangle, tex);
+        // GL_RGBA 内部格式，GL_BGRA + GL_UNSIGNED_INT_8_8_8_8_REV 与 IOSurface 'BGRA' 内存布局一致。
+        int err = NativeMemory.InvokeWithCC<int>("c", this.fnTexImageIoSurface, this.platformRc,
+            AppleGlContext.GlTextureRectangle, 0x1908U, w, h, 0x80E1U, 0x8367U, surf, 0U);
+        NativeMemory.InvokeWithCC<int>("c", this.glTexParameteri, AppleGlContext.GlTextureRectangle, 0x2801U, 0x2600); // MIN_FILTER = NEAREST
+        NativeMemory.InvokeWithCC<int>("c", this.glTexParameteri, AppleGlContext.GlTextureRectangle, 0x2800U, 0x2600); // MAG_FILTER = NEAREST
+        NativeMemory.InvokeWithCC<int>("c", this.glBindTexture, AppleGlContext.GlTextureRectangle, 0U);
+        uint fbo = this.GenName(this.glGenFramebuffers);
+        NativeMemory.InvokeWithCC<int>("c", this.glBindFramebuffer, AppleGlContext.GlFramebuffer, fbo);
+        NativeMemory.InvokeWithCC<int>("c", this.glFramebufferTexture2D, AppleGlContext.GlFramebuffer, AppleGlContext.GlColorAttachment0, AppleGlContext.GlTextureRectangle, tex, 0);
+        uint status = NativeMemory.InvokeWithCC<uint>("c", this.glCheckFramebufferStatus, AppleGlContext.GlFramebuffer);
+        NativeMemory.InvokeWithCC<int>("c", this.glBindFramebuffer, AppleGlContext.GlFramebuffer, 0U);
+        if (which == 0) {
+            slot.Surf0 = surf;
+            slot.Tex0 = tex;
+            slot.Fbo0 = fbo;
+        } else {
+            slot.Surf1 = surf;
+            slot.Tex1 = tex;
+            slot.Fbo1 = fbo;
+        }
+        return err == 0 && status == AppleGlContext.GlFramebufferComplete;
+    }
+
+    private void ReleaseSlot(MacGlPresentSlot slot) {
+        this.DeleteName(this.glDeleteFramebuffers, slot.Fbo0);
+        this.DeleteName(this.glDeleteFramebuffers, slot.Fbo1);
+        this.DeleteName(this.glDeleteTextures, slot.Tex0);
+        this.DeleteName(this.glDeleteTextures, slot.Tex1);
+        MacIoSurface.Release(slot.Surf0);
+        MacIoSurface.Release(slot.Surf1);
+        slot.Fbo0 = 0U;
+        slot.Fbo1 = 0U;
+        slot.Tex0 = 0U;
+        slot.Tex1 = 0U;
+        slot.Surf0 = (nint)0;
+        slot.Surf1 = (nint)0;
+        slot.Width = 0;
+        slot.Height = 0;
+    }
+}
+#endif

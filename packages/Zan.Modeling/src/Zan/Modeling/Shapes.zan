@@ -1,0 +1,465 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Zan.Game.Render3D;
+
+namespace Zan.Modeling;
+
+public static class Shapes {
+    private const int MaxVertices = 65535;
+    private const int MaxOutlinePoints = 1024;
+    private const float MinSweepHalfCos = 0.25f;
+
+    // Centered box with full XYZ dimensions. Bevel is inset along each face.
+    // Zero gives a plain box. A positive bevel must be smaller than every half extent.
+    public static Mesh3D BeveledBox(float sizeX, float sizeY, float sizeZ, float bevel) {
+        Vector3 half = new Vector3(sizeX * 0.5f, sizeY * 0.5f, sizeZ * 0.5f);
+        if (!Shapes.IsFinite(half) || !float.IsFinite(bevel) || bevel < 0.0f
+            || half.X <= bevel || half.Y <= bevel || half.Z <= bevel) {
+            throw new ArgumentException("Box dimensions must be finite and greater than twice the bevel.");
+        }
+        if (bevel == 0.0f) {
+            return Primitives3D.CreateCube(sizeX, sizeY, sizeZ);
+        }
+
+        float[] extent = new float[] { half.X, half.Y, half.Z };
+        float[] inset = new float[] { half.X - bevel, half.Y - bevel, half.Z - bevel };
+        Vector3[] axes = new Vector3[] { Vector3.UnitX, Vector3.UnitY, Vector3.UnitZ };
+        ShapeMeshBuilder builder = new ShapeMeshBuilder(96);
+        for (int i = 0; i < 3; i = i + 1) {
+            int j = (i + 1) % 3;
+            int k = (i + 2) % 3;
+            Vector3 along = Vector3.Multiply(axes[i], inset[i]);
+            Vector3 across = Vector3.Multiply(axes[j], inset[j]);
+            for (int s = -1; s <= 1; s = s + 2) {
+                Vector3 normal = Vector3.Multiply(axes[i], (float)s);
+                Vector3 center = Vector3.Multiply(normal, extent[i]);
+                Vector3 up = Vector3.Multiply(axes[k], inset[k] * (float)s);
+                Vector3 lo = Vector3.Subtract(center, up);
+                Vector3 hi = Vector3.Add(center, up);
+                builder.FaceQuad(Vector3.Subtract(lo, across), Vector3.Add(lo, across),
+                                 Vector3.Add(hi, across), Vector3.Subtract(hi, across), normal, false);
+            }
+            for (int s = -1; s <= 1; s = s + 2) {
+                Vector3 a = Vector3.Multiply(axes[j], (float)s);
+                for (int t = -1; t <= 1; t = t + 2) {
+                    Vector3 b = Vector3.Multiply(axes[k], (float)t);
+                    Vector3 p = Vector3.Add(Vector3.Multiply(a, extent[j]), Vector3.Multiply(b, inset[k]));
+                    Vector3 q = Vector3.Add(Vector3.Multiply(a, inset[j]), Vector3.Multiply(b, extent[k]));
+                    Vector3 normal = Vector3.Normalize(Vector3.Add(a, b));
+                    builder.FaceQuad(Vector3.Subtract(p, along), Vector3.Subtract(q, along),
+                                     Vector3.Add(q, along), Vector3.Add(p, along), normal, s != t);
+                }
+            }
+        }
+        for (int x = -1; x <= 1; x = x + 2) {
+            for (int y = -1; y <= 1; y = y + 2) {
+                for (int z = -1; z <= 1; z = z + 2) {
+                    Vector3 sign = new Vector3((float)x, (float)y, (float)z);
+                    Vector3 normal = Vector3.Normalize(sign);
+                    int a = builder.Vertex(Vector3.Multiply(sign, new Vector3(half.X, inset[1], inset[2])), normal, 0, 0);
+                    int b = builder.Vertex(Vector3.Multiply(sign, new Vector3(inset[0], half.Y, inset[2])), normal, 1, 0);
+                    int c = builder.Vertex(Vector3.Multiply(sign, new Vector3(inset[0], inset[1], half.Z)), normal, 0.5f, 1);
+                    builder.Triangle(a, b, c, x * y * z < 0);
+                }
+            }
+        }
+        return builder.Mesh;
+    }
+
+    // A single simple XZ polygon in either winding, 3–1024 points, with implicit closure.
+    // Extrudes from Y=0 to Y=height. Holes, crossings, and collinear neighbor triples are invalid.
+    public static Mesh3D Extrude(Vector2[] outline, float height) {
+        if (outline == null) { throw new ArgumentException("Outline is required."); }
+        int count = outline.Length;
+        if (count < 3 || count > MaxOutlinePoints || !float.IsFinite(height) || height <= 0.0f) {
+            throw new ArgumentException("Extrusion needs 3–1024 outline points and a positive finite height.");
+        }
+        Vector2 min = outline[0];
+        Vector2 max = min;
+        for (int i = 0; i < count; i = i + 1) {
+            Vector2 point = outline[i];
+            if (!float.IsFinite(point.X) || !float.IsFinite(point.Y)) {
+                throw new ArgumentException("Outline coordinates must be finite.");
+            }
+            min = Vector2.Min(min, point);
+            max = Vector2.Max(max, point);
+        }
+        double area2 = 0.0;
+        double[] distance = new double[count + 1];
+        for (int i = 0; i < count; i = i + 1) {
+            Vector2 a = outline[i];
+            Vector2 b = outline[(i + 1) % count];
+            Vector2 c = outline[(i + 2) % count];
+            if (Shapes.Orient(a, b, c) == 0.0) {
+                throw new ArgumentException("Outline neighbors must be distinct and noncollinear.");
+            }
+            for (int j = i + 2; j < count; j = j + 1) {
+                if (!(i == 0 && j == count - 1) && Shapes.EdgesIntersect(a, b, outline[j], outline[(j + 1) % count])) {
+                    throw new ArgumentException("Outline edges must form a simple polygon.");
+                }
+            }
+            area2 = area2 + Shapes.Orient(outline[0], a, b);
+            double dx = (double)b.X - a.X;
+            double dz = (double)b.Y - a.Y;
+            distance[i + 1] = distance[i] + Math.Sqrt(dx * dx + dz * dz);
+        }
+        if (area2 == 0.0) { throw new ArgumentException("Outline area must be nonzero."); }
+        bool clockwise = area2 < 0.0;
+
+        ShapeMeshBuilder builder = new ShapeMeshBuilder(6 * count);
+        for (int i = 0; i < count; i = i + 1) {
+            Vector2 p = outline[i];
+            float u = (float)(((double)p.X - min.X) / ((double)max.X - min.X));
+            float v = (float)(((double)p.Y - min.Y) / ((double)max.Y - min.Y));
+            builder.Vertex(new Vector3(p.X, 0, p.Y), Vector3.Negate(Vector3.UnitY), u, v);
+            builder.Vertex(new Vector3(p.X, height, p.Y), Vector3.UnitY, u, v);
+        }
+        Shapes.AddExtrudeCaps(builder, outline, clockwise);
+        for (int i = 0; i < count; i = i + 1) {
+            int j = (i + 1) % count;
+            Vector2 a = outline[i];
+            Vector2 b = outline[j];
+            double dx = (double)b.X - a.X;
+            double dz = (double)b.Y - a.Y;
+            double length = Math.Sqrt(dx * dx + dz * dz);
+            Vector3 normal = new Vector3((float)(dz / length), 0, (float)(-dx / length));
+            if (clockwise) { normal = Vector3.Negate(normal); }
+            float u0 = (float)(distance[i] / distance[count]);
+            float u1 = (float)(distance[i + 1] / distance[count]);
+            int start = builder.Vertex(new Vector3(a.X, 0, a.Y), normal, u0, 0);
+            builder.Vertex(new Vector3(a.X, height, a.Y), normal, u0, 1);
+            builder.Vertex(new Vector3(b.X, height, b.Y), normal, u1, 1);
+            builder.Vertex(new Vector3(b.X, 0, b.Y), normal, u1, 0);
+            builder.Quad(start, start + 1, start + 2, start + 3, clockwise);
+        }
+        return builder.Mesh;
+    }
+
+    // Full revolution about Y of (radius, height) samples in strictly increasing height order.
+    // Radius zero is allowed only at the ends. Positive-radius ends can be capped with flat disks.
+    public static Mesh3D Revolve(Vector2[] profile, int radialSegments, bool capEnds = true) {
+        if (profile == null) { throw new ArgumentException("Profile is required."); }
+        int count = profile.Length;
+        if (count < 2 || radialSegments < 3) {
+            throw new ArgumentException("Revolution needs at least two profile samples and three radial segments.");
+        }
+        bool startPole = profile[0].X == 0.0f;
+        bool endPole = profile[count - 1].X == 0.0f;
+        if (count == 2 && startPole && endPole) {
+            throw new ArgumentException("The profile must reach a positive radius.");
+        }
+        int poles = (startPole ? 1 : 0) + (endPole ? 1 : 0);
+        int disks = capEnds ? 2 - poles : 0;
+        int budget = Shapes.VertexBudget((2L * (count - 1) - poles + disks) * (radialSegments + 1L) + poles);
+        for (int i = 0; i < count; i = i + 1) {
+            Vector2 point = profile[i];
+            if (!float.IsFinite(point.X) || !float.IsFinite(point.Y) || point.X < 0.0f
+                || (point.X == 0.0f && i > 0 && i < count - 1)
+                || (i > 0 && point.Y <= profile[i - 1].Y)) {
+                throw new ArgumentException("Revolution requires finite radii, zero only at the ends, and increasing heights.");
+            }
+        }
+
+        ShapeMeshBuilder builder = new ShapeMeshBuilder(budget);
+        Vector2[] circle = Shapes.Circle(radialSegments);
+        double height = (double)profile[count - 1].Y - profile[0].Y;
+        for (int i = 0; i < count - 1; i = i + 1) {
+            Vector2 a = profile[i];
+            Vector2 b = profile[i + 1];
+            double dy = (double)b.Y - a.Y;
+            double dr = (double)b.X - a.X;
+            double length = Math.Sqrt(dy * dy + dr * dr);
+            Vector2 normal = new Vector2((float)(dy / length), (float)(-dr / length));
+            float va = (float)(((double)a.Y - profile[0].Y) / height);
+            float vb = (float)(((double)b.Y - profile[0].Y) / height);
+            int lower = Shapes.RevolveRing(builder, circle, a, normal, va, -1);
+            int upper = Shapes.RevolveRing(builder, circle, b, normal, vb, 1);
+            for (int j = 0; j < radialSegments; j = j + 1) {
+                if (a.X == 0.0f) {
+                    builder.Triangle(lower, upper + j, upper + j + 1, false);
+                } else if (b.X == 0.0f) {
+                    builder.Triangle(lower + j, upper, lower + j + 1, false);
+                } else {
+                    builder.Quad(lower + j, upper + j, upper + j + 1, lower + j + 1, false);
+                }
+            }
+        }
+        if (capEnds && !startPole) { Shapes.RevolveDisk(builder, circle, profile[0], false); }
+        if (capEnds && !endPole) { Shapes.RevolveDisk(builder, circle, profile[count - 1], true); }
+        return builder.Mesh;
+    }
+
+    // Sweeps a constant-radius round section along an open polyline. Bends have mitered positions
+    // and hard joints. Miter stretch is limited to 4x, with room for both miters on each segment.
+    // Keep nonadjacent sections clear of each other if a non-self-intersecting mesh is required.
+    public static Mesh3D SweepTube(Vector3[] path, float radius, int radialSegments, bool capEnds = true) {
+        if (path == null) { throw new ArgumentException("Path is required."); }
+        int count = path.Length;
+        if (count < 2 || radialSegments < 3 || !float.IsFinite(radius) || radius <= 0.0f) {
+            throw new ArgumentException("Sweep needs an open path, a positive finite radius, and at least three radial segments.");
+        }
+        int disks = capEnds ? 2 : 0;
+        int budget = Shapes.VertexBudget((2L * (count - 1) + disks) * (radialSegments + 1L));
+        if (path[0].Equals(path[count - 1])) { throw new ArgumentException("Sweep path must be open."); }
+        Vector3[] tangents = new Vector3[count - 1];
+        double[] lengths = new double[count];
+        double[] reaches = new double[count];
+        Vector3[] bisectors = new Vector3[count];
+        double total = 0.0;
+        for (int i = 0; i < count - 1; i = i + 1) {
+            Vector3 a = path[i];
+            Vector3 b = path[i + 1];
+            if (!Shapes.IsFinite(a) || !Shapes.IsFinite(b)) { throw new ArgumentException("Path coordinates must be finite."); }
+            double dx = (double)b.X - a.X;
+            double dy = (double)b.Y - a.Y;
+            double dz = (double)b.Z - a.Z;
+            double length = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+            if (length == 0.0) { throw new ArgumentException("Adjacent path points must be distinct."); }
+            tangents[i] = new Vector3((float)(dx / length), (float)(dy / length), (float)(dz / length));
+            lengths[i] = length;
+            total = total + length;
+        }
+        for (int i = 1; i < count - 1; i = i + 1) {
+            Vector3 sum = Vector3.Add(tangents[i - 1], tangents[i]);
+            float length = sum.Length();
+            if (length < 2.0f * MinSweepHalfCos) { throw new ArgumentException("Sweep bend exceeds the 4x miter limit."); }
+            bisectors[i] = Vector3.Divide(sum, length);
+            reaches[i] = (double)radius * Vector3.Subtract(tangents[i - 1], tangents[i]).Length() / length;
+        }
+        for (int i = 0; i < count - 1; i = i + 1) {
+            if (lengths[i] <= reaches[i] + reaches[i + 1]) {
+                throw new ArgumentException("Sweep miters overlap along a path segment.");
+            }
+        }
+
+        ShapeMeshBuilder builder = new ShapeMeshBuilder(budget);
+        Vector2[] circle = Shapes.Circle(radialSegments);
+        Vector3 seed = Math.Abs(tangents[0].Y) < 0.9f ? Vector3.UnitY : Vector3.UnitX;
+        Vector3 u = Vector3.Normalize(Vector3.Cross(seed, tangents[0]));
+        Vector3 v = Vector3.Cross(tangents[0], u);
+        if (capEnds) {
+            Shapes.AddDisk(builder, circle, path[0], Vector3.Multiply(u, radius), Vector3.Multiply(v, radius),
+                           Vector3.Negate(tangents[0]), true);
+        }
+        int previous = -1;
+        double distance = 0.0;
+        for (int i = 0; i < count; i = i + 1) {
+            Vector3 offsetU = u;
+            Vector3 offsetV = v;
+            bool joint = i > 0 && i < count - 1;
+            if (joint) {
+                // Intersect the incoming tube with the bend's bisector plane.
+                Vector3 tangent = tangents[i - 1];
+                Vector3 miter = bisectors[i];
+                float projection = Vector3.Dot(tangent, miter);
+                offsetU = Vector3.Subtract(u, Vector3.Multiply(tangent, Vector3.Dot(u, miter) / projection));
+                offsetV = Vector3.Subtract(v, Vector3.Multiply(tangent, Vector3.Dot(v, miter) / projection));
+            }
+            offsetU = Vector3.Multiply(offsetU, radius);
+            offsetV = Vector3.Multiply(offsetV, radius);
+            float along = (float)(distance / total);
+            if (i > 0) {
+                int ring = Shapes.SweepRing(builder, circle, path[i], offsetU, offsetV, u, v, along);
+                for (int j = 0; j < radialSegments; j = j + 1) {
+                    builder.Quad(previous + j, previous + j + 1, ring + j + 1, ring + j, false);
+                }
+            }
+            if (joint) {
+                // Reflection transports the section to the outgoing tangent while preserving phase.
+                Vector3 miter = bisectors[i];
+                u = Vector3.Normalize(Vector3.Subtract(u, Vector3.Multiply(miter, 2.0f * Vector3.Dot(u, miter))));
+                v = Vector3.Normalize(Vector3.Cross(tangents[i], u));
+                u = Vector3.Cross(v, tangents[i]);
+            }
+            if (i < count - 1) {
+                previous = Shapes.SweepRing(builder, circle, path[i], offsetU, offsetV, u, v, along);
+                distance = distance + lengths[i];
+            }
+        }
+        if (capEnds) {
+            Shapes.AddDisk(builder, circle, path[count - 1], Vector3.Multiply(u, radius), Vector3.Multiply(v, radius),
+                           tangents[count - 2], false);
+        }
+        return builder.Mesh;
+    }
+
+    private static bool IsFinite(Vector3 value) {
+        return float.IsFinite(value.X) && float.IsFinite(value.Y) && float.IsFinite(value.Z);
+    }
+
+    private static int VertexBudget(long count) {
+        if (count > MaxVertices) { throw new ArgumentException("Shape exceeds the 65535-vertex Mesh3D budget."); }
+        return (int)count;
+    }
+
+    private static double Orient(Vector2 a, Vector2 b, Vector2 c) {
+        return ((double)b.X - a.X) * ((double)c.Y - a.Y) - ((double)b.Y - a.Y) * ((double)c.X - a.X);
+    }
+
+    private static bool EdgesIntersect(Vector2 a, Vector2 b, Vector2 c, Vector2 d) {
+        return Math.Max(a.X, b.X) >= Math.Min(c.X, d.X) && Math.Max(c.X, d.X) >= Math.Min(a.X, b.X)
+            && Math.Max(a.Y, b.Y) >= Math.Min(c.Y, d.Y) && Math.Max(c.Y, d.Y) >= Math.Min(a.Y, b.Y)
+            && Shapes.Orient(a, b, c) * Shapes.Orient(a, b, d) <= 0.0
+            && Shapes.Orient(c, d, a) * Shapes.Orient(c, d, b) <= 0.0;
+    }
+
+    private static void AddExtrudeCaps(ShapeMeshBuilder builder, Vector2[] outline, bool clockwise) {
+        List<int> remaining = new List<int>();
+        for (int i = 0; i < outline.Length; i = i + 1) {
+            remaining.Add(clockwise ? outline.Length - 1 - i : i);
+        }
+        while (remaining.Count > 3) {
+            bool clipped = false;
+            for (int i = 0; i < remaining.Count; i = i + 1) {
+                int a = remaining[(i + remaining.Count - 1) % remaining.Count];
+                int b = remaining[i];
+                int c = remaining[(i + 1) % remaining.Count];
+                if (Shapes.IsEar(outline, remaining, a, b, c)) {
+                    Shapes.ExtrudeCapTriangle(builder, a, b, c);
+                    remaining.RemoveAt(i);
+                    clipped = true;
+                    break;
+                }
+            }
+            if (!clipped) { throw new ArgumentException("Outline could not be triangulated."); }
+        }
+        Shapes.ExtrudeCapTriangle(builder, remaining[0], remaining[1], remaining[2]);
+    }
+
+    private static bool IsEar(Vector2[] outline, List<int> remaining, int a, int b, int c) {
+        Vector2 u = outline[a];
+        Vector2 v = outline[b];
+        Vector2 w = outline[c];
+        if (Shapes.Orient(u, v, w) <= 0.0) { return false; }
+        for (int i = 0; i < remaining.Count; i = i + 1) {
+            int j = remaining[i];
+            if (j == a || j == b || j == c) { continue; }
+            Vector2 p = outline[j];
+            if (Shapes.Orient(u, v, p) >= 0.0 && Shapes.Orient(v, w, p) >= 0.0 && Shapes.Orient(w, u, p) >= 0.0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void ExtrudeCapTriangle(ShapeMeshBuilder builder, int a, int b, int c) {
+        // A CCW polygon in XZ faces -Y in XYZ.
+        builder.Triangle(2 * a, 2 * b, 2 * c, false);
+        builder.Triangle(2 * a + 1, 2 * b + 1, 2 * c + 1, true);
+    }
+
+    private static Vector2[] Circle(int segments) {
+        Vector2[] circle = new Vector2[segments + 1];
+        for (int i = 0; i < segments; i = i + 1) {
+            double angle = 2.0 * Math.PI * (double)i / (double)segments;
+            circle[i] = new Vector2((float)Math.Cos(angle), (float)Math.Sin(angle));
+        }
+        circle[segments] = circle[0];
+        return circle;
+    }
+
+    private static int RevolveRing(ShapeMeshBuilder builder, Vector2[] circle, Vector2 point,
+                                   Vector2 normal, float v, int poleSign) {
+        int start = builder.Mesh.VertexCount();
+        if (point.X == 0.0f) {
+            builder.Vertex(new Vector3(0, point.Y, 0), new Vector3(0, (float)poleSign, 0), 0.5f, v);
+        } else {
+            for (int j = 0; j < circle.Length; j = j + 1) {
+                Vector2 p = circle[j];
+                builder.Vertex(new Vector3(p.X * point.X, point.Y, p.Y * point.X),
+                               new Vector3(p.X * normal.X, normal.Y, p.Y * normal.X),
+                               (float)j / (float)(circle.Length - 1), v);
+            }
+        }
+        return start;
+    }
+
+    private static void RevolveDisk(ShapeMeshBuilder builder, Vector2[] circle, Vector2 point, bool top) {
+        Vector3 normal = top ? Vector3.UnitY : Vector3.Negate(Vector3.UnitY);
+        Shapes.AddDisk(builder, circle, new Vector3(0, point.Y, 0), new Vector3(point.X, 0, 0),
+                       new Vector3(0, 0, point.X), normal, top);
+    }
+
+    private static int SweepRing(ShapeMeshBuilder builder, Vector2[] circle, Vector3 center, Vector3 offsetU,
+                                 Vector3 offsetV, Vector3 normalU, Vector3 normalV, float v) {
+        int start = builder.Mesh.VertexCount();
+        for (int j = 0; j < circle.Length; j = j + 1) {
+            Vector2 p = circle[j];
+            Vector3 position = Vector3.Add(center, Shapes.Section(p, offsetU, offsetV));
+            Vector3 normal = Shapes.Section(p, normalU, normalV);
+            builder.Vertex(position, normal, (float)j / (float)(circle.Length - 1), v);
+        }
+        return start;
+    }
+
+    private static Vector3 Section(Vector2 point, Vector3 u, Vector3 v) {
+        return Vector3.Add(Vector3.Multiply(u, point.X), Vector3.Multiply(v, point.Y));
+    }
+
+    private static void AddDisk(ShapeMeshBuilder builder, Vector2[] circle, Vector3 center, Vector3 u, Vector3 v,
+                                Vector3 normal, bool reverse) {
+        int middle = builder.Vertex(center, normal, 0.5f, 0.5f);
+        int segments = circle.Length - 1;
+        for (int j = 0; j < segments; j = j + 1) {
+            Vector2 p = circle[j];
+            builder.Vertex(Vector3.Add(center, Shapes.Section(p, u, v)), normal, 0.5f + p.X * 0.5f, 0.5f + p.Y * 0.5f);
+        }
+        for (int j = 0; j < segments; j = j + 1) {
+            builder.Triangle(middle, middle + 1 + j, middle + 1 + (j + 1) % segments, reverse);
+        }
+    }
+}
+
+internal sealed class ShapeMeshBuilder {
+    public Mesh3D Mesh;
+    private Vector3[] positions;
+    private Vector3[] normals;
+
+    public ShapeMeshBuilder(int vertexCount) {
+        Mesh = new Mesh3D();
+        positions = new Vector3[vertexCount];
+        normals = new Vector3[vertexCount];
+    }
+
+    public int Vertex(Vector3 position, Vector3 normal, float u, float v) {
+        if (!float.IsFinite(position.X) || !float.IsFinite(position.Y) || !float.IsFinite(position.Z)) {
+            throw new ArgumentException("Shape vertex exceeds finite float coordinates.");
+        }
+        int index = Mesh.Vertex(position.X, position.Y, position.Z, normal.X, normal.Y, normal.Z, u, v);
+        positions[index] = position;
+        normals[index] = normal;
+        return index;
+    }
+
+    public void Triangle(int a, int b, int c, bool reverse) {
+        if (reverse) { int swap = b; b = c; c = swap; }
+        Vector3 p = positions[a];
+        Vector3 q = positions[b];
+        Vector3 r = positions[c];
+        double ux = (double)q.X - p.X;
+        double uy = (double)q.Y - p.Y;
+        double uz = (double)q.Z - p.Z;
+        double vx = (double)r.X - p.X;
+        double vy = (double)r.Y - p.Y;
+        double vz = (double)r.Z - p.Z;
+        Vector3 normal = Vector3.Add(Vector3.Add(normals[a], normals[b]), normals[c]);
+        // Validate the actual float positions, including collapsed or flipped features after rounding.
+        double facing = (uy * vz - uz * vy) * normal.X + (uz * vx - ux * vz) * normal.Y + (ux * vy - uy * vx) * normal.Z;
+        if (!(facing > 0.0)) { throw new ArgumentException("Shape contains a collapsed or folded triangle at float precision."); }
+        Mesh.Triangle(a, b, c);
+    }
+
+    public void Quad(int a, int b, int c, int d, bool reverse) {
+        this.Triangle(a, b, c, reverse);
+        this.Triangle(a, c, d, reverse);
+    }
+
+    public void FaceQuad(Vector3 a, Vector3 b, Vector3 c, Vector3 d, Vector3 normal, bool reverse) {
+        int start = this.Vertex(a, normal, 0, 0);
+        this.Vertex(b, normal, 1, 0);
+        this.Vertex(c, normal, 1, 1);
+        this.Vertex(d, normal, 0, 1);
+        this.Quad(start, start + 1, start + 2, start + 3, reverse);
+    }
+}

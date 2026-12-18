@@ -1,0 +1,119 @@
+// MetalGpuCuller3D.zan: 纯 Zan Apple Metal 原生 Compute Shader GPU 视锥剔除管线（零 C 胶水）。
+// 对齐 VulkanGpuCuller3D 与 D3D12GpuCuller3D，支持至多 65,536 实例并行 6 平面视锥球体剔除与原子压缩。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+
+namespace Zan.Render3D.Rhi.Metal;
+
+public sealed class MetalGpuCuller3D {
+    public const int InstanceStrideBytes = 80;
+    public const int SphereStrideBytes = 16;
+    public const int MaxInstances = 65536;
+
+    private MetalDevice3D mtl;
+    private int maxCap;
+    private bool ready;
+    private nint library;
+    private nint computePso;
+    private long cbBuf;
+    private long srcInstBuf;
+    private long sphereBuf;
+    private long visInstBuf;
+    private long argsBuf;
+
+    public MetalGpuCuller3D(MetalDevice3D device) {
+        this.mtl = device;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int MaxCapacity { get { return this.maxCap; } }
+
+    public static string BuildCullMsl() {
+        return "#include <metal_stdlib>\n"
+             + "using namespace metal;\n"
+             + "struct CullCB { float4 uPlanes[6]; uint4 uCounts; };\n"
+             + "struct InstanceData { float4 c0; float4 c1; float4 c2; float4 c3; float4 baseColor; };\n"
+             + "kernel void CullMain(constant CullCB& cb [[buffer(0)]],\n"
+             + "                     const device InstanceData* uSrcInst [[buffer(1)]],\n"
+             + "                     const device float4* uSpheres [[buffer(2)]],\n"
+             + "                     device InstanceData* uVisInst [[buffer(3)]],\n"
+             + "                     device atomic_uint* uArgs [[buffer(4)]],\n"
+             + "                     uint idx [[thread_position_in_grid]]) {\n"
+             + "  if (idx >= cb.uCounts.x) { return; }\n"
+             + "  float4 sph = uSpheres[idx];\n"
+             + "  for (int i = 0; i < 6; i++) {\n"
+             + "    if (dot(cb.uPlanes[i].xyz, sph.xyz) + cb.uPlanes[i].w < -sph.w) { return; }\n"
+             + "  }\n"
+             + "  uint dstIdx = atomic_fetch_add_explicit(&uArgs[1], 1u, memory_order_relaxed);\n"
+             + "  uVisInst[dstIdx] = uSrcInst[idx];\n"
+             + "}\n";
+    }
+
+    public bool Initialize(int maxInstanceCapacity) {
+#if (MACOS || IOS) && ARM64
+        if (this.mtl == null || !this.mtl.IsReady) { return false; }
+        this.Dispose();
+        this.maxCap = maxInstanceCapacity > 0 ? maxInstanceCapacity : 16384;
+        if (this.maxCap > MaxInstances) { this.maxCap = MaxInstances; }
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        if (objc == (nint)0) { return false; }
+        nint fnSend = Interop.Symbol(objc, "objc_msgSend");
+        nint fnGetCls = Interop.Symbol(objc, "objc_getClass");
+        nint fnSelReg = Interop.Symbol(objc, "sel_registerName");
+        nint pCls = Marshal.StringToHGlobalUtf8("NSString");
+        nint clsStr = NativeMemory.Invoke<nint>(fnGetCls, pCls); Marshal.FreeHGlobal(pCls);
+        nint pS1 = Marshal.StringToHGlobalUtf8("stringWithUTF8String:");
+        nint selStr = NativeMemory.Invoke<nint>(fnSelReg, pS1); Marshal.FreeHGlobal(pS1);
+        nint pS2 = Marshal.StringToHGlobalUtf8("newLibraryWithSource:options:error:");
+        nint selLib = NativeMemory.Invoke<nint>(fnSelReg, pS2); Marshal.FreeHGlobal(pS2);
+        nint pS3 = Marshal.StringToHGlobalUtf8("newFunctionWithName:");
+        nint selFn = NativeMemory.Invoke<nint>(fnSelReg, pS3); Marshal.FreeHGlobal(pS3);
+        nint pS4 = Marshal.StringToHGlobalUtf8("newComputePipelineStateWithFunction:error:");
+        nint selCpso = NativeMemory.Invoke<nint>(fnSelReg, pS4); Marshal.FreeHGlobal(pS4);
+        nint pS5 = Marshal.StringToHGlobalUtf8("release");
+        nint selRel = NativeMemory.Invoke<nint>(fnSelReg, pS5); Marshal.FreeHGlobal(pS5);
+
+        nint pSrc = Marshal.StringToHGlobalUtf8(BuildCullMsl());
+        nint nsSrc = NativeMemory.Invoke<nint>(fnSend, clsStr, selStr, pSrc); Marshal.FreeHGlobal(pSrc);
+        nint err = (nint)0;
+        this.library = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawDevice, selLib, nsSrc, (nint)0, ref err);
+        if (this.library == (nint)0) { return false; }
+
+        nint pEnt = Marshal.StringToHGlobalUtf8("CullMain");
+        nint nsEnt = NativeMemory.Invoke<nint>(fnSend, clsStr, selStr, pEnt); Marshal.FreeHGlobal(pEnt);
+        nint fn = NativeMemory.Invoke<nint>(fnSend, this.library, selFn, nsEnt);
+        if (fn != (nint)0) {
+            nint pErr = (nint)0;
+            this.computePso = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawDevice, selCpso, fn, ref pErr);
+            NativeMemory.InvokeVoid(fnSend, fn, selRel);
+        }
+        this.cbBuf = this.mtl.CreateBuffer(256L, GpuBufferUsage3D.Upload);
+        this.srcInstBuf = this.mtl.CreateBuffer((long)this.maxCap * (long)InstanceStrideBytes, GpuBufferUsage3D.Upload);
+        this.sphereBuf = this.mtl.CreateBuffer((long)this.maxCap * (long)SphereStrideBytes, GpuBufferUsage3D.Upload);
+        this.visInstBuf = this.mtl.CreateBuffer((long)this.maxCap * (long)InstanceStrideBytes, GpuBufferUsage3D.Upload);
+        this.argsBuf = this.mtl.CreateBuffer(64L, GpuBufferUsage3D.Upload);
+        if (this.computePso == (nint)0 || this.cbBuf == 0L || this.srcInstBuf == 0L || this.sphereBuf == 0L || this.visInstBuf == 0L || this.argsBuf == 0L) {
+            this.Dispose(); return false;
+        }
+        this.ready = true;
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    public void Dispose() {
+        if (this.mtl != null && this.mtl.IsReady) {
+            if (this.argsBuf != 0L) { this.mtl.DestroyBuffer(this.argsBuf); this.argsBuf = 0L; }
+            if (this.visInstBuf != 0L) { this.mtl.DestroyBuffer(this.visInstBuf); this.visInstBuf = 0L; }
+            if (this.sphereBuf != 0L) { this.mtl.DestroyBuffer(this.sphereBuf); this.sphereBuf = 0L; }
+            if (this.srcInstBuf != 0L) { this.mtl.DestroyBuffer(this.srcInstBuf); this.srcInstBuf = 0L; }
+            if (this.cbBuf != 0L) { this.mtl.DestroyBuffer(this.cbBuf); this.cbBuf = 0L; }
+        }
+        this.computePso = (nint)0;
+        this.library = (nint)0;
+        this.ready = false;
+    }
+}

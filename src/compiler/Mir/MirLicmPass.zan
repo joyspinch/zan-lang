@@ -1,0 +1,710 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+internal class MirNaturalLoop {
+    public int Header;
+    public List<int> Blocks;
+
+    public MirNaturalLoop(int header, List<int> blocks) {
+        this.Header = header;
+        this.Blocks = blocks;
+    }
+}
+
+/// <summary>
+/// MIR Loop-Invariant Code Motion (LICM) pass.
+/// Discovers natural loops via dominator-tree back-edges, processes loops from innermost to
+/// outermost, and hoists pure non-trapping single-definition instructions (including immutable
+/// 1-D `Array.Length` and `String.Length` header reads, unchecked scalar arithmetic/casts/compares,
+/// `IsInst`, `SizeOf`, and `KnownSafeDivisor` divisions) into a dedicated loop preheader.
+/// </summary>
+public class MirLicmPass {
+    public static MirOptStats Run(MirModule mod) {
+        MirOptStats stats = MirOptStats.Zero();
+        if (mod == null || mod.Funcs == null) {
+            return stats;
+        }
+
+        for (int f = 0; f < mod.Funcs.Count; f = f + 1) {
+            MirFunc fn = mod.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count <= 1 || fn.Locals.Count == 0) {
+                continue;
+            }
+            MirLicmPass.OptimizeFunc(mod, fn);
+        }
+        return stats;
+    }
+
+    private static void OptimizeFunc(MirModule mod, MirFunc fn) {
+        int nBlocks = fn.Blocks.Count;
+        if (nBlocks > 4096) { return; }
+
+        // Zero-allocation fast exit when every CFG edge moves strictly forward (`target > b`),
+        // guaranteeing a topological DAG with zero cycles.
+        if (!MirLicmPass.HasAnyNonForwardEdge(fn, nBlocks)) { return; }
+
+        bool hasCycle = false;
+        bool[] reachable = MirLicmPass.ComputeReachabilityAndCycle(fn, nBlocks, out hasCycle);
+        if (!hasCycle) { return; }
+
+        List<List<int>> preds = MirCfgUtil.BuildPreds(fn, reachable);
+        int[] idom = MirCfgUtil.ComputeIdom(nBlocks, reachable, preds);
+
+        List<MirNaturalLoop> loops = MirLicmPass.DiscoverNaturalLoops(fn, nBlocks, reachable, preds, idom);
+        if (loops.Count == 0) { return; }
+
+        int nLocals = fn.Locals.Count;
+        bool[] addrTaken = MirLicmPass.ComputeAddrTaken(mod, fn, nLocals);
+        int[] defCount = MirCfgUtil.CountDefs(fn);
+        int[] defBlock = MirLicmPass.ComputeSingleDefBlocks(fn, nBlocks, nLocals, reachable, defCount);
+
+        for (int li = 0; li < loops.Count; li = li + 1) {
+            // Recompute CFG dominance if an earlier inner loop synthesized a new preheader block.
+            if (fn.Blocks.Count != nBlocks) {
+                nBlocks = fn.Blocks.Count;
+                reachable = MirCfgUtil.ComputeReachability(fn);
+                preds = MirCfgUtil.BuildPreds(fn, reachable);
+                idom = MirCfgUtil.ComputeIdom(nBlocks, reachable, preds);
+                if (fn.Locals.Count != nLocals) {
+                    nLocals = fn.Locals.Count;
+                    addrTaken = MirLicmPass.ComputeAddrTaken(mod, fn, nLocals);
+                }
+                defCount = MirCfgUtil.CountDefs(fn);
+                defBlock = MirLicmPass.ComputeSingleDefBlocks(fn, nBlocks, nLocals, reachable, defCount);
+            }
+            MirLicmPass.HoistLoop(mod, fn, loops[li], nBlocks, reachable, preds, idom, addrTaken, defCount, defBlock);
+        }
+    }
+
+    private static bool HasAnyNonForwardEdge(MirFunc fn, int nBlocks) {
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            MirTerm t = fn.Blocks[b].Term;
+            switch (t.Kind) {
+                case MirTermKind.Goto:
+                    if (t.TargetA >= 0 && t.TargetA <= b) { return true; }
+                    break;
+                case MirTermKind.Branch:
+                case MirTermKind.Invoke:
+                case MirTermKind.TryEnter:
+                    if ((t.TargetA >= 0 && t.TargetA <= b) || (t.TargetB >= 0 && t.TargetB <= b)) { return true; }
+                    break;
+                case MirTermKind.Switch:
+                    if (t.TargetA >= 0 && t.TargetA <= b) { return true; }
+                    for (int c = 0; c < t.CaseLen; c = c + 1) {
+                        int ci = t.CaseStart + c;
+                        if (ci < fn.SwitchCases.Count) {
+                            int target = fn.SwitchCases[ci].TargetBlock;
+                            if (target >= 0 && target <= b) { return true; }
+                        }
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+        return false;
+    }
+
+    // Iterative 3-color DFS from entry block 0 computing both reachability and whether any
+    // directed cycle exists (`state == 1` active ancestor on the DFS stack).
+    private static bool[] ComputeReachabilityAndCycle(MirFunc fn, int nBlocks, out bool hasCycle) {
+        hasCycle = false;
+        bool[] reachable = new bool[nBlocks];
+        if (nBlocks == 0) { return reachable; }
+
+        byte[] state = new byte[nBlocks];
+        int[] stkBlk = new int[nBlocks];
+        int[] stkEdge = new int[nBlocks];
+        int sp = 0;
+
+        state[0] = (byte)1;
+        reachable[0] = true;
+        stkBlk[0] = 0;
+        stkEdge[0] = 0;
+        sp = 1;
+
+        while (sp > 0) {
+            int top = sp - 1;
+            int b = stkBlk[top];
+            int step = stkEdge[top];
+            MirTerm t = fn.Blocks[b].Term;
+            int next = -1;
+            bool hasMore = false;
+
+            if (t.Kind == MirTermKind.Goto) {
+                if (step == 0) { next = t.TargetA; stkEdge[top] = 1; hasMore = true; }
+            } else if (t.Kind == MirTermKind.Branch || t.Kind == MirTermKind.Invoke || t.Kind == MirTermKind.TryEnter) {
+                if (step == 0) { next = t.TargetA; stkEdge[top] = 1; hasMore = true; }
+                else if (step == 1) { next = t.TargetB; stkEdge[top] = 2; hasMore = true; }
+            } else if (t.Kind == MirTermKind.Switch) {
+                if (step == 0) {
+                    next = t.TargetA;
+                    stkEdge[top] = 1;
+                    hasMore = true;
+                } else if (step - 1 < t.CaseLen) {
+                    int ci = t.CaseStart + (step - 1);
+                    if (ci < fn.SwitchCases.Count) { next = fn.SwitchCases[ci].TargetBlock; }
+                    stkEdge[top] = step + 1;
+                    hasMore = true;
+                }
+            }
+
+            if (!hasMore) {
+                state[b] = (byte)2;
+                sp = sp - 1;
+                continue;
+            }
+            if (next >= 0 && next < nBlocks) {
+                if (state[next] == (byte)1) {
+                    hasCycle = true;
+                } else if (state[next] == (byte)0) {
+                    state[next] = (byte)1;
+                    reachable[next] = true;
+                    stkBlk[sp] = next;
+                    stkEdge[sp] = 0;
+                    sp = sp + 1;
+                }
+            }
+        }
+        return reachable;
+    }
+
+    private static int[] ComputeSingleDefBlocks(MirFunc fn, int nBlocks, int nLocals, bool[] reachable, int[] defCount) {
+        int[] defBlock = new int[nLocals];
+        for (int l = 0; l < nLocals; l = l + 1) { defBlock[l] = -1; }
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            if (!reachable[b]) { continue; }
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                int d = blk.Insts[i].DstLocal;
+                if (d >= 0 && d < nLocals && defCount[d] == 1) {
+                    defBlock[d] = b;
+                }
+            }
+            if (blk.Term.Kind == MirTermKind.Invoke && blk.Term.RetLocal >= 0 && blk.Term.RetLocal < nLocals &&
+                defCount[blk.Term.RetLocal] == 1) {
+                defBlock[blk.Term.RetLocal] = b;
+            }
+        }
+        return defBlock;
+    }
+
+    private static bool[] ComputeAddrTaken(MirModule mod, MirFunc fn, int nLocals) {
+        bool[] addrTaken = new bool[nLocals];
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.Op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                    addrTaken[inst.SrcA] = true;
+                } else if (inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect) {
+                    ConstFoldAndDcePass.MarkRefCallArgs(mod, fn, inst.Op, inst.SymId, inst.Flags, inst.SrcA, inst.ArgStart, inst.ArgLen, addrTaken);
+                }
+            }
+            if (blk.Term.Kind == MirTermKind.Invoke) {
+                ConstFoldAndDcePass.MarkRefCallArgs(mod, fn, MirOp.Call, blk.Term.CallSymId, blk.Term.Flags, -1, blk.Term.ArgStart, blk.Term.ArgLen, addrTaken);
+            }
+        }
+        return addrTaken;
+    }
+
+    private static List<MirNaturalLoop> DiscoverNaturalLoops(
+        MirFunc fn,
+        int nBlocks,
+        bool[] reachable,
+        List<List<int>> preds,
+        int[] idom
+    ) {
+        List<List<int>> latchesByHeader = new List<List<int>>();
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            latchesByHeader.Add(null);
+        }
+
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            if (!reachable[b]) { continue; }
+            MirTerm t = fn.Blocks[b].Term;
+            switch (t.Kind) {
+                case MirTermKind.Goto:
+                    MirLicmPass.RecordBackEdge(b, t.TargetA, nBlocks, reachable, idom, latchesByHeader);
+                    break;
+                case MirTermKind.Branch:
+                case MirTermKind.Invoke:
+                case MirTermKind.TryEnter:
+                    MirLicmPass.RecordBackEdge(b, t.TargetA, nBlocks, reachable, idom, latchesByHeader);
+                    MirLicmPass.RecordBackEdge(b, t.TargetB, nBlocks, reachable, idom, latchesByHeader);
+                    break;
+                case MirTermKind.Switch:
+                    MirLicmPass.RecordBackEdge(b, t.TargetA, nBlocks, reachable, idom, latchesByHeader);
+                    for (int c = 0; c < t.CaseLen; c = c + 1) {
+                        if (t.CaseStart + c < fn.SwitchCases.Count) {
+                            MirLicmPass.RecordBackEdge(b, fn.SwitchCases[t.CaseStart + c].TargetBlock, nBlocks, reachable, idom, latchesByHeader);
+                        }
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        List<MirNaturalLoop> loops = new List<MirNaturalLoop>();
+        for (int h = 1; h < nBlocks; h = h + 1) {
+            List<int> latches = latchesByHeader[h];
+            if (latches == null || latches.Count == 0) { continue; }
+            MirBlock hBlk = fn.Blocks[h];
+            if (hBlk.IsUnwind || MirLicmPass.BlockHasLandingPad(hBlk)) { continue; }
+
+            bool[] inLoop = new bool[nBlocks];
+            List<int> body = new List<int>();
+            inLoop[h] = true;
+            body.Add(h);
+            for (int i = 0; i < latches.Count; i = i + 1) {
+                int latch = latches[i];
+                if (!inLoop[latch]) {
+                    inLoop[latch] = true;
+                    body.Add(latch);
+                }
+            }
+            int q = 1;
+            while (q < body.Count) {
+                int cur = body[q];
+                q = q + 1;
+                List<int> ps = preds[cur];
+                for (int i = 0; i < ps.Count; i = i + 1) {
+                    int p = ps[i];
+                    if (p >= 0 && p < nBlocks && reachable[p] && !inLoop[p]) {
+                        inLoop[p] = true;
+                        body.Add(p);
+                    }
+                }
+            }
+
+            // Sort body block IDs ascending so hoisted instructions retain deterministic block order.
+            for (int i = 1; i < body.Count; i = i + 1) {
+                int key = body[i];
+                int j = i - 1;
+                while (j >= 1 && body[j] > key) {
+                    body[j + 1] = body[j];
+                    j = j - 1;
+                }
+                body[j + 1] = key;
+            }
+            loops.Add(new MirNaturalLoop(h, body));
+        }
+
+        // Order innermost-to-outermost (ascending loop block count, deterministic tie-break by Header).
+        for (int i = 1; i < loops.Count; i = i + 1) {
+            MirNaturalLoop key = loops[i];
+            int j = i - 1;
+            while (j >= 0 && (loops[j].Blocks.Count > key.Blocks.Count ||
+                              (loops[j].Blocks.Count == key.Blocks.Count && loops[j].Header > key.Header))) {
+                loops[j + 1] = loops[j];
+                j = j - 1;
+            }
+            loops[j + 1] = key;
+        }
+        return loops;
+    }
+
+    private static void RecordBackEdge(
+        int latch,
+        int target,
+        int nBlocks,
+        bool[] reachable,
+        int[] idom,
+        List<List<int>> latchesByHeader
+    ) {
+        if (target <= 0 || target >= nBlocks || !reachable[target]) { return; }
+        if (!MirCfgUtil.Dominates(idom, target, latch, nBlocks)) { return; }
+        if (latchesByHeader[target] == null) {
+            latchesByHeader[target] = new List<int>();
+        }
+        List<int> list = latchesByHeader[target];
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i] == latch) { return; }
+        }
+        list.Add(latch);
+    }
+
+    private static bool BlockHasLandingPad(MirBlock blk) {
+        for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+            MirOp op = blk.Insts[i].Op;
+            if (op == MirOp.LandingPad || op == MirOp.GetException) { return true; }
+        }
+        return false;
+    }
+
+    private static void HoistLoop(
+        MirModule mod,
+        MirFunc fn,
+        MirNaturalLoop loop,
+        int nBlocks,
+        bool[] reachable,
+        List<List<int>> preds,
+        int[] idom,
+        bool[] addrTaken,
+        int[] defCount,
+        int[] defBlock
+    ) {
+        int header = loop.Header;
+        if (header <= 0 || header >= nBlocks || !reachable[header]) { return; }
+
+        bool[] inLoop = new bool[nBlocks];
+        for (int i = 0; i < loop.Blocks.Count; i = i + 1) {
+            int b = loop.Blocks[i];
+            if (b >= 0 && b < nBlocks) { inLoop[b] = true; }
+        }
+        // Any preheader synthesized earlier for a nested inner loop whose header is inside `loop`
+        // lies on paths between blocks of `loop`, so pull it into `inLoop` via backward closure.
+        List<int> expand = new List<int>();
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            if (inLoop[b] && b != header) { expand.Add(b); }
+        }
+        for (int q = 0; q < expand.Count; q = q + 1) {
+            List<int> ps = preds[expand[q]];
+            for (int i = 0; i < ps.Count; i = i + 1) {
+                int p = ps[i];
+                if (p >= 0 && p < nBlocks && reachable[p] && !inLoop[p] &&
+                    MirCfgUtil.Dominates(idom, header, p, nBlocks)) {
+                    inLoop[p] = true;
+                    loop.Blocks.Add(p);
+                    expand.Add(p);
+                }
+            }
+        }
+
+        List<int> outsidePreds = new List<int>();
+        List<int> hPreds = preds[header];
+        for (int i = 0; i < hPreds.Count; i = i + 1) {
+            int p = hPreds[i];
+            if (!inLoop[p]) {
+                MirTermKind ptk = fn.Blocks[p].Term.Kind;
+                if (ptk != MirTermKind.Goto && ptk != MirTermKind.Branch && ptk != MirTermKind.Switch) {
+                    return;
+                }
+                outsidePreds.Add(p);
+            }
+        }
+        if (outsidePreds.Count == 0) { return; }
+
+        int existingPreheader = -1;
+        if (outsidePreds.Count == 1) {
+            int p0 = outsidePreds[0];
+            if (!fn.Blocks[p0].IsUnwind && fn.Blocks[p0].Term.Kind == MirTermKind.Goto &&
+                fn.Blocks[p0].Term.TargetA == header) {
+                existingPreheader = p0;
+            }
+        }
+
+        int nLocals = fn.Locals.Count;
+
+        // Seed loop-invariant locals: single-def non-addrTaken params or defs outside `inLoop` dominating `header`.
+        bool[] invLocal = new bool[nLocals];
+        for (int l = 0; l < nLocals; l = l + 1) {
+            MirLocal loc = fn.Locals[l];
+            if (defCount[l] != 1 || addrTaken[l] || loc.IsRef || loc.AsyncFrameOffset >= 0) {
+                continue;
+            }
+            if (loc.IsParam) {
+                invLocal[l] = true;
+            } else if (defBlock[l] >= 0 && !inLoop[defBlock[l]] &&
+                       MirCfgUtil.Dominates(idom, defBlock[l], header, nBlocks)) {
+                invLocal[l] = true;
+            }
+        }
+
+        List<MirInst> hoisted = new List<MirInst>();
+        List<int> hoistedBlk = new List<int>();
+        List<int> hoistedIdx = new List<int>();
+        bool hasNonConstHoist = false;
+        bool progress = true;
+        int guard = 0;
+        while (progress && guard < 16) {
+            progress = false;
+            guard = guard + 1;
+            for (int bi = 0; bi < loop.Blocks.Count; bi = bi + 1) {
+                int b = loop.Blocks[bi];
+                if (b < 0 || b >= nBlocks || !reachable[b]) { continue; }
+                MirBlock blk = fn.Blocks[b];
+                if (blk.IsUnwind) { continue; }
+                for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                    MirInst inst = blk.Insts[i];
+                    if (inst.Op == MirOp.Nop || inst.Op == MirOp.Phi) { continue; }
+                    int dst = inst.DstLocal;
+                    if (dst < 0 || dst >= nLocals || invLocal[dst] || defCount[dst] != 1 || addrTaken[dst]) {
+                        continue;
+                    }
+                    MirLocal dstLoc = fn.Locals[dst];
+                    if (dstLoc.NeedsArc || dstLoc.IsWeak || dstLoc.IsRef ||
+                        dstLoc.AsyncFrameOffset >= 0 || dstLoc.DropFlag >= 0) {
+                        continue;
+                    }
+                    if (!MirLicmPass.IsHoistablePureInst(mod, fn, inst)) {
+                        continue;
+                    }
+                    if (!MirLicmPass.OperandsInvariant(inst, invLocal)) {
+                        continue;
+                    }
+                    if (inst.Op != MirOp.ConstInt && inst.Op != MirOp.ConstFloat && inst.Op != MirOp.ConstBool) {
+                        hasNonConstHoist = true;
+                    }
+                    hoisted.Add(inst);
+                    hoistedBlk.Add(b);
+                    hoistedIdx.Add(i);
+                    blk.Insts[i] = MirInst.MakeNop(inst.Span);
+                    invLocal[dst] = true;
+                    progress = true;
+                }
+            }
+        }
+
+        if (hoisted.Count == 0) { return; }
+
+        // Avoid synthesizing a new basic block solely for bare constants when no preheader exists;
+        // restore those constants directly at their exact recorded `(block, instIdx)` slots.
+        if (existingPreheader < 0 && !hasNonConstHoist) {
+            for (int k = 0; k < hoisted.Count; k = k + 1) {
+                MirBlock rBlk = fn.Blocks[hoistedBlk[k]];
+                rBlk.Insts[hoistedIdx[k]] = hoisted[k];
+            }
+            return;
+        }
+
+        int preheader = existingPreheader >= 0
+            ? existingPreheader
+            : MirLicmPass.SynthesizePreheader(fn, header, outsidePreds, inLoop);
+
+        MirBlock preBlk = fn.Blocks[preheader];
+        for (int i = 0; i < hoisted.Count; i = i + 1) {
+            preBlk.Insts.Add(hoisted[i]);
+        }
+    }
+
+    private static int SynthesizePreheader(MirFunc fn, int header, List<int> outsidePreds, bool[] inLoop) {
+        int preId = fn.AddBlock();
+        MirBlock preBlk = fn.Blocks[preId];
+        preBlk.IsReachable = true;
+        MirBlock hdrBlk = fn.Blocks[header];
+        preBlk.SetTerm(MirTerm.MakeGoto(header, hdrBlk.Term.Span));
+
+        // Redirect every edge from outsidePreds -> header to outsidePreds -> preId.
+        for (int i = 0; i < outsidePreds.Count; i = i + 1) {
+            int p = outsidePreds[i];
+            MirTerm t = fn.Blocks[p].Term;
+            if (t.Kind == MirTermKind.Goto) {
+                if (t.TargetA == header) { t.TargetA = preId; }
+            } else if (t.Kind == MirTermKind.Branch) {
+                if (t.TargetA == header) { t.TargetA = preId; }
+                if (t.TargetB == header) { t.TargetB = preId; }
+            } else if (t.Kind == MirTermKind.Switch) {
+                if (t.TargetA == header) { t.TargetA = preId; }
+                for (int c = 0; c < t.CaseLen; c = c + 1) {
+                    int ci = t.CaseStart + c;
+                    if (ci >= 0 && ci < fn.SwitchCases.Count) {
+                        MirSwitchCase sc = fn.SwitchCases[ci];
+                        if (sc.TargetBlock == header) {
+                            sc.TargetBlock = preId;
+                            fn.SwitchCases[ci] = sc;
+                        }
+                    }
+                }
+            }
+            fn.Blocks[p].Term = t;
+        }
+
+        // Rewire Phi nodes at top of `header` so all outside incoming pairs flow through `preId`.
+        for (int i = 0; i < hdrBlk.Insts.Count; i = i + 1) {
+            MirInst inst = hdrBlk.Insts[i];
+            if (inst.Op == MirOp.Nop) { continue; }
+            if (inst.Op != MirOp.Phi) { break; }
+
+            List<int> outArgs = new List<int>();
+            List<int> loopArgs = new List<int>();
+            int commonOutLocal = -2;
+            for (int a = 0; a + 1 < inst.ArgLen; a = a + 2) {
+                int pb = fn.ArgPool[inst.ArgStart + a];
+                int inLoc = fn.ArgPool[inst.ArgStart + a + 1];
+                if (pb >= 0 && pb < inLoop.Length && !inLoop[pb]) {
+                    outArgs.Add(pb);
+                    outArgs.Add(inLoc);
+                    if (commonOutLocal == -2) { commonOutLocal = inLoc; }
+                    else if (commonOutLocal != inLoc) { commonOutLocal = -1; }
+                } else {
+                    loopArgs.Add(pb);
+                    loopArgs.Add(inLoc);
+                }
+            }
+
+            if (outArgs.Count == 0) { continue; }
+
+            int mergedOutLocal = commonOutLocal;
+            if (outArgs.Count > 2 && commonOutLocal < 0) {
+                MirLocal origLoc = fn.Locals[inst.DstLocal];
+                int prePhiDst = fn.AddTemp(origLoc.TypeId, origLoc.NeedsArc, inst.Span);
+                MirLocal newLoc = fn.Locals[prePhiDst];
+                newLoc.Ownership = origLoc.Ownership;
+                newLoc.IsSsa = true;
+                fn.Locals[prePhiDst] = newLoc;
+
+                int preArgStart = fn.AppendArgs(outArgs);
+                MirInst prePhi = MirInst.MakePhi(prePhiDst, inst.TypeId, preArgStart, outArgs.Count, inst.Span);
+                prePhi.Effects = MirEffectFlags.None();
+                preBlk.Insts.Add(prePhi);
+                mergedOutLocal = prePhiDst;
+            } else {
+                mergedOutLocal = outArgs[1];
+            }
+
+            List<int> nextHdrArgs = new List<int>();
+            nextHdrArgs.Add(preId);
+            nextHdrArgs.Add(mergedOutLocal);
+            for (int k = 0; k < loopArgs.Count; k = k + 1) {
+                nextHdrArgs.Add(loopArgs[k]);
+            }
+            inst.ArgStart = fn.AppendArgs(nextHdrArgs);
+            inst.ArgLen = nextHdrArgs.Count;
+            hdrBlk.Insts[i] = inst;
+        }
+
+        return preId;
+    }
+
+    private static bool OperandsInvariant(MirInst inst, bool[] invLocal) {
+        if (inst.ArgLen > 0) { return false; }
+        if (inst.SrcA >= 0 && (inst.SrcA >= invLocal.Length || !invLocal[inst.SrcA])) { return false; }
+        if (inst.SrcB >= 0 && (inst.SrcB >= invLocal.Length || !invLocal[inst.SrcB])) { return false; }
+        if (inst.SrcC >= 0 && (inst.SrcC >= invLocal.Length || !invLocal[inst.SrcC])) { return false; }
+        return true;
+    }
+
+    private static bool IsScalarNumericOrBoolKind(TypeKind k) {
+        return k == TypeKind.Bool || k == TypeKind.Char ||
+               k == TypeKind.I8 || k == TypeKind.U8 ||
+               k == TypeKind.I16 || k == TypeKind.U16 ||
+               k == TypeKind.I32 || k == TypeKind.U32 ||
+               k == TypeKind.I64 || k == TypeKind.U64 ||
+               k == TypeKind.NInt || k == TypeKind.NUInt ||
+               k == TypeKind.F32 || k == TypeKind.F64;
+    }
+
+    private static bool IsScalarIntOrCharKind(TypeKind k) {
+        return k == TypeKind.Char ||
+               k == TypeKind.I8 || k == TypeKind.U8 ||
+               k == TypeKind.I16 || k == TypeKind.U16 ||
+               k == TypeKind.I32 || k == TypeKind.U32 ||
+               k == TypeKind.I64 || k == TypeKind.U64 ||
+               k == TypeKind.NInt || k == TypeKind.NUInt;
+    }
+
+    private static bool IsHoistablePureInst(MirModule mod, MirFunc fn, MirInst inst) {
+        if (mod == null || mod.Types == null || inst.EhCleanup != 0) { return false; }
+        if ((inst.Flags & (MirInstFlags.Checked() | MirInstFlags.SoftBoundsCheck())) != 0) {
+            return false;
+        }
+        TypeInterner types = mod.Types;
+        if (inst.TypeId <= 0 || inst.TypeId >= types.TypeCount()) { return false; }
+        TypeKind dstKind = types.GetType(inst.TypeId).Kind;
+
+        switch (inst.Op) {
+            case MirOp.ConstInt:
+            case MirOp.ConstFloat:
+            case MirOp.ConstBool:
+                return MirLicmPass.IsScalarNumericOrBoolKind(dstKind);
+
+            case MirOp.SizeOf:
+                return MirLicmPass.IsScalarIntOrCharKind(dstKind);
+
+            case MirOp.GctxSlot:
+                return inst.SrcA < 0 || (inst.SrcA < fn.Locals.Count && inst.FieldIdx >= 0);
+
+            case MirOp.Copy: {
+                if (inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count) { return false; }
+                TypeKind srcKind = types.GetType(fn.Locals[inst.SrcA].TypeId).Kind;
+                return MirLicmPass.IsScalarNumericOrBoolKind(dstKind) &&
+                       MirLicmPass.IsScalarNumericOrBoolKind(srcKind);
+            }
+
+            case MirOp.Unary: {
+                if (inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count) { return false; }
+                TypeKind srcKind = types.GetType(fn.Locals[inst.SrcA].TypeId).Kind;
+                return MirLicmPass.IsScalarNumericOrBoolKind(dstKind) &&
+                       MirLicmPass.IsScalarNumericOrBoolKind(srcKind);
+            }
+
+            case MirOp.Binary: {
+                if (inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count ||
+                    inst.SrcB < 0 || inst.SrcB >= fn.Locals.Count) {
+                    return false;
+                }
+                TypeKind lk = types.GetType(fn.Locals[inst.SrcA].TypeId).Kind;
+                TypeKind rk = types.GetType(fn.Locals[inst.SrcB].TypeId).Kind;
+                if (!MirLicmPass.IsScalarNumericOrBoolKind(dstKind) ||
+                    !MirLicmPass.IsScalarNumericOrBoolKind(lk) ||
+                    !MirLicmPass.IsScalarNumericOrBoolKind(rk)) {
+                    return false;
+                }
+                if (inst.TokenOp == TokenKind.Slash || inst.TokenOp == TokenKind.Percent) {
+                    if (dstKind == TypeKind.F32 || dstKind == TypeKind.F64) {
+                        return true;
+                    }
+                    // Integer division/modulo is hoistable only when proven trap-free & non-throwing.
+                    return (inst.Flags & MirInstFlags.KnownSafeDivisor()) != 0;
+                }
+                return true;
+            }
+
+            case MirOp.Cmp: {
+                if ((inst.Flags & MirInstFlags.StrValueEq()) != 0) { return false; }
+                if (dstKind != TypeKind.Bool ||
+                    inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count ||
+                    inst.SrcB < 0 || inst.SrcB >= fn.Locals.Count) {
+                    return false;
+                }
+                TypeKind lk = types.GetType(fn.Locals[inst.SrcA].TypeId).Kind;
+                TypeKind rk = types.GetType(fn.Locals[inst.SrcB].TypeId).Kind;
+                bool lOk = MirLicmPass.IsScalarNumericOrBoolKind(lk) || lk == TypeKind.Ptr || lk == TypeKind.Null;
+                bool rOk = MirLicmPass.IsScalarNumericOrBoolKind(rk) || rk == TypeKind.Ptr || rk == TypeKind.Null;
+                return lOk && rOk;
+            }
+
+            case MirOp.Cast: {
+                if ((inst.Flags & MirInstFlags.GctxSlot()) != 0) { return false; }
+                if (inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count) { return false; }
+                TypeKind sk = types.GetType(fn.Locals[inst.SrcA].TypeId).Kind;
+                // Exclude float-to-int (throws OverflowException inside try-blocks) and ref/box casts.
+                if ((MirLicmPass.IsScalarIntOrCharKind(sk) || sk == TypeKind.Bool) &&
+                    (MirLicmPass.IsScalarIntOrCharKind(dstKind) || dstKind == TypeKind.F32 || dstKind == TypeKind.F64)) {
+                    return true;
+                }
+                return (sk == TypeKind.F32 || sk == TypeKind.F64) &&
+                       (dstKind == TypeKind.F32 || dstKind == TypeKind.F64);
+            }
+
+            case MirOp.IsInst:
+                return dstKind == TypeKind.Bool && inst.SrcA >= 0 && inst.SrcA < fn.Locals.Count;
+
+            case MirOp.GetField: {
+                if (!MirLicmPass.IsScalarIntOrCharKind(dstKind) ||
+                    inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count) {
+                    return false;
+                }
+                SemaType recvTi = types.GetType(fn.Locals[inst.SrcA].TypeId);
+                if ((inst.Flags & MirInstFlags.ArrayLength()) != 0 &&
+                    (inst.Flags & MirInstFlags.MultiDimArray()) == 0) {
+                    return recvTi.Kind == TypeKind.Array && recvTi.Rank <= 1;
+                }
+                if ((inst.Flags & MirInstFlags.StringLength()) != 0) {
+                    return recvTi.Kind == TypeKind.String;
+                }
+                return false;
+            }
+
+            default:
+                return false;
+        }
+    }
+}

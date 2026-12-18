@@ -1,0 +1,382 @@
+using System;
+using Zan.Data;
+using Zan.Data.Sqlite;
+using System.IO;
+using System.Threading;
+using Zan.Mvc.Core;
+using Zan.Mvc.Services;
+
+class FaultConnection : IDbConnection {
+    SqliteConnection inner;
+    bool alive = true;
+    bool failCommit = true;
+    bool failRollback = true;
+    bool failClose = false;
+    int closeCalls = 0;
+
+    FaultConnection(string path) { this.inner = SqliteConnection.Open(path); }
+    DbResult Query(string sql) { return this.inner.Query(sql); }
+    DbResult Query(string sql, DbParams p) { return this.inner.Query(sql, p); }
+    int Execute(string sql) { return this.inner.Execute(sql); }
+    int Execute(string sql, DbParams p) { return this.inner.Execute(sql, p); }
+    string ExecuteScalar(string sql) { return this.inner.ExecuteScalar(sql); }
+    string ExecuteScalar(string sql, DbParams p) { return this.inner.ExecuteScalar(sql, p); }
+    async DbResult QueryAsync(string sql) { return await this.inner.QueryAsync(sql); }
+    async DbResult QueryAsync(string sql, DbParams p) { return await this.inner.QueryAsync(sql, p); }
+    async int ExecuteAsync(string sql) { return await this.inner.ExecuteAsync(sql); }
+    async int ExecuteAsync(string sql, DbParams p) { return await this.inner.ExecuteAsync(sql, p); }
+    async string ExecuteScalarAsync(string sql) { return await this.inner.ExecuteScalarAsync(sql); }
+    async string ExecuteScalarAsync(string sql, DbParams p) { return await this.inner.ExecuteScalarAsync(sql, p); }
+    void BeginTransaction() { this.inner.BeginTransaction(); }
+    void Commit() { this.inner.Commit(); }
+    void Rollback() { this.inner.Rollback(); }
+    async bool BeginTransactionAsync() { return await this.inner.BeginTransactionAsync(); }
+    async bool CommitAsync() {
+        if (this.failCommit) { throw new Exception("injected commit failure"); }
+        return await this.inner.CommitAsync();
+    }
+    async bool RollbackAsync() {
+        if (this.failRollback) { throw new Exception("injected rollback failure"); }
+        return await this.inner.RollbackAsync();
+    }
+    bool IsConnected() { return this.alive && this.inner.IsConnected(); }
+    void Close() {
+        this.closeCalls = this.closeCalls + 1;
+        if (this.failClose) { throw new Exception("injected close failure"); }
+        this.alive = false;
+        this.inner.Close();
+    }
+    void Dispose() { this.Close(); }
+    int GetProvider() { return this.inner.GetProvider(); }
+}
+
+class FaultConnector : IDbConnector {
+    string path;
+    FaultConnection last;
+    bool failCommit = true;
+    bool failRollback = true;
+    bool failClose = false;
+    int opened = 0;
+    FaultConnector(string path) { this.path = path; }
+    async IDbConnection ConnectAsync() {
+        this.opened = this.opened + 1;
+        this.last = new FaultConnection(this.path);
+        this.last.failCommit = this.failCommit;
+        this.last.failRollback = this.failRollback;
+        this.last.failClose = this.failClose;
+        return this.last;
+    }
+    int GetProvider() { return DbProvider.SQLite; }
+}
+
+class Program {
+    static int bad = 0;
+    static bool done = false;
+    static int inFlight = 0;
+
+    static void Check(bool ok, string name) {
+        if (!ok) {
+            Console.WriteLine("FAIL " + name);
+            Program.bad = Program.bad + 1;
+        }
+    }
+
+    static long Value(string path, string sql) {
+        SqliteConnection db = SqliteConnection.Open(path);
+        DbResult result = db.Query(sql);
+        long v = result.GetLong(0, 0);
+        db.Close();
+        return v;
+    }
+
+    static async void BlockedFlush() {
+        Program.inFlight = await MetricsStore.Flush();
+        Program.done = true;
+    }
+
+    static void BacklogBatch(int batch, long minute, long day) {
+        MinuteBucket b = new MinuteBucket();
+        b.row = new MetricMinute();
+        b.row.minute = minute;
+        b.row.method = "GET";
+        b.row.path = "/backlog";
+        b.row.calls = batch == 0 ? 1 : 100;
+        b.row.errors = batch == 0 ? 1 : 0;
+        long us = batch == 0 ? 1000000 : 100;
+        b.row.totalUs = b.row.calls * us;
+        b.row.maxUs = us;
+        b.row.frames = 2;
+        b.row.bytes = 20;
+        b.hist = new long[Zan.Diagnostics.ServerMetrics.HIST_BINS];
+        b.hist[Zan.Diagnostics.ServerMetrics.HistBin(us)] = b.row.calls;
+        MetricsStore.EnqueueBucket(b);
+        MinuteBucket unique = new MinuteBucket();
+        unique.row = new MetricMinute();
+        unique.row.minute = minute;
+        unique.row.method = "GET";
+        unique.row.path = "/unique-" + Convert.ToString(batch);
+        unique.row.calls = 1;
+        unique.hist = new long[Zan.Diagnostics.ServerMetrics.HIST_BINS];
+        unique.hist[0] = 1;
+        MetricsStore.EnqueueBucket(unique);
+        for (int i = 0; i < 2; i = i + 1) {
+            MetricSql sql = new MetricSql();
+            sql.day = day;
+            sql.sql = i == 0 ? "SELECT backlog" : "SELECT unique-" + Convert.ToString(batch);
+            sql.calls = 1;
+            sql.slow = batch == 0 ? 1 : 0;
+            sql.totalUs = batch == 0 ? 40 : 10;
+            sql.maxUs = sql.totalUs;
+            MetricsStore.EnqueueSql(sql);
+        }
+        MetricsStore.Failed(minute + batch, "backlog", Convert.ToString(batch));
+    }
+
+    static async void BoundedRetry(string path, long now) {
+        MetricsStore.SetCapsForTest(4, 3, 2);
+        long minute = MetricsStore.Minute(now);
+        long day = MetricsStore.Day(now);
+        for (int i = 0; i < 20; i = i + 1) {
+            Program.BacklogBatch(i, minute, day);
+            Check(await MetricsStore.Flush() == 0, "backlog-failed-flush");
+            Check(MetricsStore.RetryBucketCount() <= 4
+                && MetricsStore.RetrySqlCount() <= 3
+                && MetricsStore.RetryErrorCount() <= 3, "backlog-bounded");
+            Check(MetricsStore.ActiveBucketCount() == 0 && MetricsStore.ActiveSqlCount() == 0
+                && MetricsStore.ActiveErrorCount() == 0, "backlog-active-detached");
+        }
+        Check(MetricsStore.RetryBucketCount() == 4
+            && MetricsStore.RetryBucketAt(0).row.path == "/unique-16"
+            && MetricsStore.RetryBucketAt(3).row.path == "/unique-19",
+            "backlog-minute-cap-oldest-evicted");
+        Check(MetricsStore.RetrySqlCount() == 3, "backlog-sql-overflow-slot");
+        Check(MetricsStore.RetryErrorCount() == 3
+            && MetricsStore.RetryErrorAt(0).detail == "17"
+            && MetricsStore.RetryErrorAt(2).detail == "19", "backlog-newest-errors");
+        MetricsStore.UsePool(SqliteConnector.Pool(path, 1));
+        Check(await MetricsStore.Flush() == 10, "backlog-recovery-row-count");
+        Check(Program.Value(path, "SELECT calls FROM metrics_sql_day WHERE sql='SELECT backlog'") == 20,
+            "backlog-sql-merged-calls");
+        Check(Program.Value(path, "SELECT slow FROM metrics_sql_day WHERE sql='SELECT backlog'") == 1,
+            "backlog-sql-merged-slow");
+        Check(Program.Value(path, "SELECT total_us FROM metrics_sql_day WHERE sql='SELECT backlog'") == 230,
+            "backlog-sql-merged-total");
+        Check(Program.Value(path, "SELECT max_us FROM metrics_sql_day WHERE sql='SELECT backlog'") == 40,
+            "backlog-sql-merged-max");
+        Check(Program.Value(path, "SELECT SUM(calls) FROM metrics_sql_day") == 45,
+            "backlog-sql-overflow-no-loss");
+        Check(Program.Value(path, "SELECT COUNT(*) FROM metrics_error WHERE origin='backlog'") == 3,
+            "backlog-errors-persisted-bounded");
+        Check(await MetricsStore.Flush() == 0, "backlog-no-replay");
+        MetricsStore.Pool().Close();
+
+        for (int i = 0; i < 3; i = i + 1) {
+            Program.BacklogBatch(i, minute + 60, day + 86400);
+            Check(await MetricsStore.Flush() == 0, "merge-failed-flush");
+        }
+        Check(MetricsStore.RetryBucketCount() == 4, "merge-one-row-per-minute-key");
+        MinuteBucket merged = MetricsStore.RetryBucketAt(0);
+        Check(merged.row.calls == 201 && merged.row.errors == 1
+            && merged.row.totalUs == 1020000 && merged.row.maxUs == 1000000
+            && merged.row.frames == 6 && merged.row.bytes == 60, "merge-minute-fields");
+        Check(merged.hist[Zan.Diagnostics.ServerMetrics.HistBin(100)] == 200
+            && merged.hist[Zan.Diagnostics.ServerMetrics.HistBin(1000000)] == 1,
+            "merge-minute-histogram");
+        long p95 = merged.row.p95Us;
+        Check(p95 > MetricsStore.HistP95(merged.hist, merged.row.calls,
+            merged.row.maxUs), "merge-p95-max-not-recomputed");
+        Check(await MetricsStore.Flush() == 0 && merged.row.p95Us == p95,
+            "merge-empty-retry-preserves-p95");
+        MetricsStore.UsePool(SqliteConnector.Pool(path, 1));
+        Check(await MetricsStore.Flush() == 10, "merge-recovery-row-count");
+        Check(Program.Value(path, "SELECT MAX(calls) FROM metrics_minute WHERE path='/backlog'") == 201,
+            "merge-minute-persisted-once");
+        Check(Program.Value(path, "SELECT MAX(p95_us) FROM metrics_minute WHERE path='/backlog'") == p95,
+            "merge-p95-persisted");
+        Check(MetricsStore.RetryBucketCount() == 0 && MetricsStore.RetrySqlCount() == 0
+            && MetricsStore.RetryErrorCount() == 0, "backlog-recovery-cleared");
+        MetricsStore.Pool().Close();
+
+        for (int i = 0; i < 20; i = i + 1) {
+            MetricSql sql = new MetricSql();
+            sql.day = day + (long)i * 86400;
+            sql.sql = "SELECT rollover";
+            sql.calls = 1;
+            MetricsStore.EnqueueSql(sql);
+            Check(await MetricsStore.Flush() == 0, "rollover-failed-flush");
+            Check(MetricsStore.RetrySqlCount() <= 3, "rollover-sql-bounded");
+        }
+        Check(MetricsStore.RetrySqlAt(2).day == day + 19 * 86400,
+            "rollover-newest-day-retained");
+        MetricsStore.UsePool(SqliteConnector.Pool(path, 1));
+        Check(await MetricsStore.Flush() == 3, "rollover-recovery");
+        Check(await MetricsStore.Flush() == 0, "rollover-no-replay");
+        MetricsStore.Pool().Close();
+        MetricsStore.ResetCaps();
+        Console.WriteLine("bounded retry regression complete");
+    }
+
+    static async int Run() {
+        string path = "_scratch/metrics-flush-check/retry.db";
+        Directory.CreateDirectoryRecursive("_scratch/metrics-flush-check");
+        File.Delete(path);
+        Cfg.Metrics.path = path;
+        Cfg.Metrics.flushSeconds = 3600;
+        Cfg.Metrics.flushRows = 10000;
+        Check(await MetricsStore.Start(), "start");
+
+        MetricsStore.Record("GET", "/lease", 500, 100);
+        MetricsStore.RecordSql("SELECT lease", 40, true);
+        long now = (long)Zan.Web.WebApp.NowSeconds();
+        MetricsStore.Failed(now, "lease", "lost connection");
+        MetricsStore.Pool().Close();
+        Check(await MetricsStore.Flush() == 0, "lease-failure-result");
+        Check(MetricsStore.RetryBucketCount() == 1
+            && MetricsStore.RetrySqlCount() == 1
+            && MetricsStore.RetryErrorCount() == 1, "lease-failure-retained");
+        MetricsStore.UsePool(SqliteConnector.Pool(path, 1));
+        Check(await MetricsStore.Flush() == 3, "lease-retry-result");
+        Check(MetricsStore.RetryBucketCount() == 0
+            && MetricsStore.RetrySqlCount() == 0
+            && MetricsStore.RetryErrorCount() == 0, "lease-retry-cleared");
+        Check(Program.Value(path, "SELECT SUM(calls) FROM metrics_minute") == 1,
+            "lease-retry-minute");
+        Check(Program.Value(path, "SELECT SUM(calls) FROM metrics_sql_day") == 1,
+            "lease-retry-sql");
+        Check(Program.Value(path, "SELECT COUNT(*) FROM metrics_error") == 1,
+            "lease-retry-error");
+        MetricSql found = await MetricsStore.SqlOne(now, now, "SELECT lease");
+        Check(found != null && found.sql == "SELECT lease" && found.calls == 1,
+            "sql-detail-window-hit");
+        Check(await MetricsStore.SqlOne(now, now, "<script>alert(1)</script>") == null,
+            "sql-detail-untrusted-shape-miss");
+
+        SqliteConnection control = SqliteConnection.Open(path);
+        control.Execute("CREATE TRIGGER fail_sql BEFORE INSERT ON metrics_sql_day "
+            + "BEGIN SELECT RAISE(ABORT, 'forced metrics failure'); END");
+        control.Close();
+        MetricsStore.Record("POST", "/tx", 503, 200);
+        MetricsStore.RecordSql("SELECT tx", 50, true);
+        MetricsStore.Failed(now, "tx", "failed insert");
+        Check(await MetricsStore.Flush() == 0, "transaction-failure-result");
+        Check(MetricsStore.RetryBucketCount() == 1
+            && MetricsStore.RetrySqlCount() == 1
+            && MetricsStore.RetryErrorCount() == 1, "transaction-failure-retained");
+        Check(Program.Value(path, "SELECT SUM(calls) FROM metrics_minute") == 1,
+            "transaction-rolled-back-minute");
+        Check(Program.Value(path, "SELECT COUNT(*) FROM metrics_error") == 1,
+            "transaction-rolled-back-error");
+        control = SqliteConnection.Open(path);
+        control.Execute("DROP TRIGGER fail_sql");
+        control.Close();
+
+        IDbConnection held = await MetricsStore.Pool().AcquireAsync();
+        Program.done = false;
+        Task.Spawn(Program.BlockedFlush());
+        for (int i = 0; i < 100 && !MetricsStore.IsFlushActive(); i = i + 1) {
+            await Task.Delay(1);
+        }
+        Check(MetricsStore.IsFlushActive(), "flush-suspended");
+        MetricsStore.Record("POST", "/tx", 200, 300);
+        MetricsStore.RecordSql("SELECT tx", 70, false);
+        MetricsStore.Failed(now, "new", "while flushing");
+        Check(await MetricsStore.Flush() == 0, "overlap-guard");
+        MetricsStore.Pool().Release(held);
+        for (int i = 0; i < 1000 && !Program.done; i = i + 1) {
+            await Task.Delay(1);
+        }
+        Check(Program.done && Program.inFlight == 3, "in-flight-result");
+        Check(MetricsStore.ActiveBucketCount() == 1
+            && MetricsStore.ActiveSqlCount() == 1
+            && MetricsStore.ActiveErrorCount() == 1, "arrivals-pending");
+        Check(Program.Value(path, "SELECT SUM(calls) FROM metrics_minute") == 2,
+            "in-flight-minute-once");
+        Check(await MetricsStore.Flush() == 3, "arrivals-flush");
+        Check(Program.Value(path, "SELECT SUM(calls) FROM metrics_minute") == 3,
+            "no-lost-or-duplicate-minute");
+        Check(Program.Value(path, "SELECT SUM(calls) FROM metrics_sql_day") == 3,
+            "no-lost-or-duplicate-sql");
+        Check(Program.Value(path, "SELECT COUNT(*) FROM metrics_error") == 3,
+            "no-lost-or-duplicate-error");
+
+        MetricsStore.Pool().Close();
+        FaultConnector fault = new FaultConnector(path);
+        MetricsStore.UsePool(new DbPool(fault, 1));
+        MetricsStore.Record("GET", "/commit", 500, 80);
+        MetricsStore.RecordSql("SELECT commit", 20, true);
+        MetricsStore.Failed(now, "commit", "rollback throws");
+        Check(await MetricsStore.Flush() == 0, "commit-rollback-failure-result");
+        Check(fault.last != null && !fault.last.IsConnected(),
+            "broken-connection-closed");
+        Check(MetricsStore.RetryBucketCount() == 1
+            && MetricsStore.RetrySqlCount() == 1
+            && MetricsStore.RetryErrorCount() == 1, "commit-rollback-retained");
+        Check(Program.Value(path, "SELECT SUM(calls) FROM metrics_minute") == 3,
+            "commit-rollback-no-partial-minute");
+        Check(Program.Value(path, "SELECT COUNT(*) FROM metrics_error") == 3,
+            "commit-rollback-no-partial-error");
+        MetricsStore.Pool().Close();
+        MetricsStore.UsePool(SqliteConnector.Pool(path, 1));
+        Check(await MetricsStore.Flush() == 3, "commit-rollback-retry");
+        Check(Program.Value(path, "SELECT SUM(calls) FROM metrics_minute") == 4,
+            "commit-rollback-minute-once");
+        Check(Program.Value(path, "SELECT SUM(calls) FROM metrics_sql_day") == 4,
+            "commit-rollback-sql-once");
+        Check(Program.Value(path, "SELECT COUNT(*) FROM metrics_error") == 4,
+            "commit-rollback-error-once");
+        MetricsStore.Pool().Close();
+
+        FaultConnector closeFault = new FaultConnector(path);
+        closeFault.failClose = true;
+        MetricsStore.UsePool(new DbPool(closeFault, 1));
+        MetricsStore.Record("GET", "/close", 500, 90);
+        MetricsStore.RecordSql("SELECT close", 30, true);
+        MetricsStore.Failed(now, "close", "close throws before disconnect");
+        Check(await MetricsStore.Flush() == 0, "close-failure-result");
+        Check(!MetricsStore.IsFlushActive(), "close-failure-guard-reset");
+        FaultConnection dirty = closeFault.last;
+        Check(dirty.IsConnected() && dirty.closeCalls == 1,
+            "close-failure-left-connection-alive");
+        Check(MetricsStore.Pool().IdleCount() == 0
+            && MetricsStore.Pool().LiveCount() == 0,
+            "close-failure-discarded-and-slot-freed");
+        Check(MetricsStore.RetryBucketCount() == 1
+            && MetricsStore.RetrySqlCount() == 1
+            && MetricsStore.RetryErrorCount() == 1, "close-failure-retained");
+        Check(Program.Value(path, "SELECT SUM(calls) FROM metrics_minute") == 4,
+            "close-failure-no-partial-minute");
+        Check(Program.Value(path, "SELECT COUNT(*) FROM metrics_error") == 4,
+            "close-failure-no-partial-error");
+
+        dirty.failClose = false;
+        dirty.Close();
+        closeFault.failCommit = false;
+        closeFault.failRollback = false;
+        closeFault.failClose = false;
+        Check(await MetricsStore.Flush() == 3, "close-failure-retry");
+        Check(closeFault.opened == 2 && closeFault.last != dirty,
+            "close-failure-retry-new-connection");
+        Check(!MetricsStore.IsFlushActive()
+            && MetricsStore.RetryBucketCount() == 0
+            && MetricsStore.RetrySqlCount() == 0
+            && MetricsStore.RetryErrorCount() == 0, "close-failure-retry-cleared");
+        Check(Program.Value(path, "SELECT SUM(calls) FROM metrics_minute") == 5,
+            "close-failure-minute-once");
+        Check(Program.Value(path, "SELECT SUM(calls) FROM metrics_sql_day") == 5,
+            "close-failure-sql-once");
+        Check(Program.Value(path, "SELECT COUNT(*) FROM metrics_error") == 5,
+            "close-failure-error-once");
+        MetricsStore.Pool().Close();
+        await Program.BoundedRetry(path, now);
+        File.Delete(path);
+        // Start() armed the background flush/publish loops; Reset retires them so the
+        // scheduler drains and the process exits (it used to hang until the ctest timeout).
+        MetricsStore.Reset();
+        Console.WriteLine(Program.bad == 0 ? "OK" : "FAIL");
+        return Program.bad;
+    }
+
+    static void Main() {
+        int _result = await Program.Run();
+    }
+}

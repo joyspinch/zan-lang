@@ -1,0 +1,372 @@
+using System;
+using System.Threading;
+using Zan.Gui;
+using Zan.Gui.Graphics;
+using Zan.Gui.Frames;
+#if ZAN_FRAME_TRACE
+using Zan.Gui.Engine.Core;
+#endif
+using Zan.Game.Graphics;
+using Zan.Game.Graphics.Gpu;
+using Zan.Game.Render3D;
+using Zan.Game.Foundation.Gui;
+
+// 窗口实测，不在帧内打印或同步读取 GPU。可设 ZAN_FRAME_STALL=compute 或 render 注入 80 ms 停顿。
+// ZAN_FRAME_WORKER=1 时，首帧建立窗口和资源，后续 3D 作业与 2D 命令一起回放。
+// ZAN_FRAME_SCENE=1 按显示节奏取快照，ZAN_FRAME_ANIMATION=1 直接采样时间。ZAN_FRAME_STALL=ui 在窗口线程注入 4 次 150 ms 停顿。
+[ThreadSafe]
+#if ZAN_FRAME_TRACE
+class CubeSource : IFrameSource, IFrameScheduleTrace {
+#else
+class CubeSource : IFrameSource {
+#endif
+    public Mat4[] Model = new Mat4[3];
+    public Mat4[] Mvp = new Mat4[3];
+    public int[] Sequence = new int[3];
+    public long[] Begin = new long[3];
+    public long[] End = new long[3];
+    public long Worker;
+    public long MaxComputeUs;
+    public int OverBudget;
+    public int Hz = 60;
+    public bool Stall;
+    private int sequence;
+#if ZAN_FRAME_TRACE
+    // 保留被更新快照覆盖的计算，停机后统一导出。超限时明确报告缺失数量。
+    private const int RecordSize = 8;
+    private long[] history = new long[4096 * RecordSize];
+    public void Schedule(long dueUs, long waitUs, int timeoutUs, long awakeUs, long armedUs, long returnedUs) {
+        int p = sequence * RecordSize;
+        if (p >= history.Length) { return; }
+        history[p+2] = dueUs;
+        history[p+3] = waitUs;
+        history[p+4] = timeoutUs;
+        history[p+5] = awakeUs;
+        history[p+6] = armedUs;
+        history[p+7] = returnedUs;
+    }
+    public void WriteComputations() {
+        int n = Math.Min(sequence, history.Length / RecordSize);
+        for (int i = 0; i < n; i++) {
+            int p = i * RecordSize;
+            Console.WriteLine("compute,," + i + "," + history[p] + "," + history[p+1] + ",,,,,,,"
+                + history[p+2] + "," + history[p+3] + "," + history[p+4] + "," + history[p+5] + ",,,,,,,,,,,,,,,,,,,,"
+                + "," + history[p+6] + "," + history[p+7] + ",,,");
+        }
+        Console.ErrorWriteLine("compute_dropped=" + (sequence - n));
+    }
+#endif
+
+    public void Compute(int slot, long elapsedUs) {
+        Begin[slot] = Stopwatch.GetMicroseconds();
+        Worker = Thread.CurrentId();
+        if (Stall && sequence > 0 && sequence % 60 == 0) { Thread.Sleep(80); }
+        Mat4 m = Mat4.RotateAxis(0.25f, 1.0f, 0.0f, (float)elapsedUs * 0.0000015f);
+        Model[slot] = m;
+        Mvp[slot] = Mat4.Mul(Mat4.Scale(0.51f, 0.65f, 0.5f), m);
+        Sequence[slot] = sequence;
+        sequence++;
+        End[slot] = Stopwatch.GetMicroseconds();
+#if ZAN_FRAME_TRACE
+        int index = Sequence[slot];
+        if (index < history.Length / RecordSize) {
+            history[RecordSize*index] = Begin[slot];
+            history[RecordSize*index+1] = End[slot];
+        }
+#endif
+        long duration = End[slot] - Begin[slot];
+        if (duration > MaxComputeUs) { MaxComputeUs = duration; }
+        if (duration * (long)Hz > 1000000L) { OverBudget++; }
+    }
+}
+
+class CubeView : IGuiFrameLoop, IGuiSceneLoop, IGuiAnimationLoop {
+    public bool Animation;
+    public bool Scene;
+    private Action pauseUi;
+    private Action stop;
+    public CubeSource Source = new CubeSource();
+    public bool Failed;
+    private const int Frames = 601;
+    private long[] rows = new long[Frames * 5];
+    private int count;
+    private int mesh;
+    private string workload = "cube";
+    private string renderer;
+    private bool stall;
+    private bool stallUi;
+    private long stallPresents;
+    private int stallDraws;
+    private int stallSequence;
+    private int stalls;
+    private int latest;
+    private long owner;
+    private long worker;
+    private bool threaded;
+    private bool active;
+    private bool drawFailed;
+    private int completed;
+    private int events;
+    private long[] drawStart = new long[Frames];
+    private long[] drawEnd = new long[Frames];
+    private long[] returned = new long[Frames];
+    private int[] duringStall = new int[Frames];
+
+#if ZAN_FRAME_TRACE
+    private long[] present = new long[Frames * GuiFrameTrace.Stride];
+    private long[] pauses = new long[8];
+    private GuiGpuSamples[] gpu = new GuiGpuSamples[Frames];
+    private GuiGpuSamples[] blits = new GuiGpuSamples[Frames];
+    private bool sampleGpu;
+    private bool dxgiStats;
+    private int pixelWidth;
+    private int pixelHeight;
+
+    private void WriteTrace() {
+        Console.ErrorWriteLine("canvas_px=" + pixelWidth + "x" + pixelHeight);
+        Console.WriteLine("kind,frame,sequence,begin_us,end_us,callback_us,present_us,blit_us,swap_us,returned_us,gpu_span_us,due_us,wait_us,timeout_us,awake_us,blit_end_us,previous_fence,current_fence,draw_fence,fence_wait_us,slot_begin_us,slot_end_us,dxgi_last,dxgi_status,dxgi_present,dxgi_refresh,submit_fence,slot_fence,gpu_begin_us,gpu_blit_us,gpu_end_us,layer_signal_us,layer_wait_us,layer_resume_us,layer_snapshot,timer_armed_us,timer_return_us,layer_first_us,submit_cycles,gl_blit_span_us");
+        Source.WriteComputations();
+        for (int j = 0; j < stalls; j++) {
+            Console.WriteLine("ui,,," + pauses[2*j] + "," + pauses[2*j+1] + ",,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,");
+        }
+        for (int i = 0; i < count; i++) {
+            int p = GuiFrameTrace.Stride * i;
+            string span = sampleGpu && gpu[i].Count > 0 ? gpu[i].TotalUs.ToString() : "";
+            Console.WriteLine("draw," + i + "," + rows[5*i+1] + "," + drawStart[i] + "," + drawEnd[i] + "," + rows[5*i]
+                + "," + present[p] + "," + present[p+1] + "," + present[p+2] + "," + present[p+3] + "," + span
+                + ",,,,," + present[p+4] + "," + present[p+5] + "," + present[p+6] + "," + present[p+7] + ","
+                + (GuiFrameTrace.AdapterName() != null ? present[p+8].ToString() : "") + "," + present[p+9] + "," + present[p+10]
+                + (dxgiStats ? "," + present[p+11] + "," + present[p+12] + "," + present[p+13] + "," + present[p+14] : ",,,,")
+                + "," + present[p+15] + "," + present[p+16] + "," + present[p+17] + "," + present[p+18] + "," + present[p+19]
+                + "," + present[p+20] + "," + present[p+21] + "," + present[p+22] + "," + present[p+23] + ",,," + present[p+24] + ","
+                + (present[p+25] > 0L ? present[p+25].ToString() : "") + ","
+                + (sampleGpu && blits[i].Count > 0 ? blits[i].TotalUs.ToString() : ""));
+        }
+    }
+#endif
+    public void Start(GuiHost host) {
+#if ZAN_FRAME_TRACE
+        workload = Environment.GetEnvironmentVariable("ZAN_FRAME_WORKLOAD");
+        Console.ErrorWriteLine("target_hz=" + Source.Hz);
+#if WINDOWS
+        if (Environment.GetEnvironmentVariable("ZAN_FRAME_FLUSH_ONLY") == "1") {
+            GuiFrameTrace.FlushOnlyForControl();
+            Console.ErrorWriteLine("flush_only=1");
+        }
+#endif
+        bool fences = Environment.GetEnvironmentVariable("ZAN_FRAME_FENCES") == "1";
+        bool preflush = Environment.GetEnvironmentVariable("ZAN_FRAME_PREFLUSH") == "1";
+        bool late = Environment.GetEnvironmentVariable("ZAN_FRAME_LATE_ACQUIRE") == "1";
+        dxgiStats = Environment.GetEnvironmentVariable("ZAN_FRAME_DXGI_STATS") == "1";
+        bool timestamps = Environment.GetEnvironmentVariable("ZAN_FRAME_GPU") == "1";
+        bool d3d = Environment.GetEnvironmentVariable("ZAN_GUI_BACKEND") == "d3d12";
+        sampleGpu = timestamps && !d3d;
+        GuiFrameTrace.Configure(fences, preflush, late, dxgiStats, timestamps && d3d);
+        if (dxgiStats) { Console.ErrorWriteLine("dxgi_stats=1"); }
+        if (late) { Console.ErrorWriteLine("late_acquire=1"); }
+        Console.ErrorWriteLine("refresh_hz=" + host.app.RefreshRate());
+        if (fences) { Console.ErrorWriteLine("fences=1"); }
+        if (preflush) { Console.ErrorWriteLine("preflush=1"); }
+        if (sampleGpu) {
+            for (int i = 0; i < Frames; i++) {
+                gpu[i] = new GuiGpuSamples();
+                blits[i] = new GuiGpuSamples();
+            }
+        }
+#endif
+        pauseUi = () => { host.app.Post(this.StallUi); };
+        stop = () => { host.app.Post(host.RequestStop); };
+        owner = Thread.CurrentId();
+        threaded = Environment.GetEnvironmentVariable("ZAN_FRAME_WORKER") == "1";
+        string mode = Environment.GetEnvironmentVariable("ZAN_FRAME_STALL");
+        stall = mode == "render";
+        stallUi = mode == "ui";
+        Source.Stall = mode == "compute";
+        if (Animation) { Console.ErrorWriteLine("animation=1"); }
+        else { Source.Compute(0, 0L); }
+    }
+    public void Event(GuiHost host, int kind, int keycode) {
+        Atomic.FetchAdd(ref events, 1, MemoryOrder.Relaxed);
+    }
+    private void Draw(Canvas canvas, int i, Mat4 mvp, Mat4 model) {
+        worker = Thread.CurrentId();
+        drawStart[i] = Stopwatch.GetMicroseconds();
+        if (stall && i > 0 && i + 1 < Frames && i % 120 == 0) {
+            int before = Atomic.Load(ref events, MemoryOrder.Relaxed);
+            Thread.Sleep(80);
+            duringStall[i] = Atomic.Load(ref events, MemoryOrder.Relaxed) - before;
+        }
+#if ZAN_FRAME_TRACE
+        GuiFrameTrace.Begin(present, GuiFrameTrace.Stride * i, gpu[i], blits[i]);
+#endif
+        if (workload == "rect") {
+            canvas.FillRect(32 + (int)(rows[i * 5 + 1] % 900L), 140, 256, 256, unchecked((int)0xff36aadb));
+        } else if (workload != "clear") {
+            if (canvas.DrawMesh3DEx(mesh, mvp, model, unchecked((int)0xff36aadb), "") == 0) { drawFailed = true; }
+        }
+        drawEnd[i] = Stopwatch.GetMicroseconds();
+#if ZAN_FRAME_TRACE
+        if (sampleGpu) { GuiFrameTrace.End(gpu[i]); }
+#endif
+        Atomic.Store(ref latest, (int)rows[i * 5 + 1], MemoryOrder.Release);
+        Atomic.FetchAdd(ref completed, 1, MemoryOrder.Release);
+    }
+    private void StallUi() {
+        stalls++;
+        long before = GuiRuntime.RenderThreadPresentCount();
+        int draws = Atomic.Load(ref completed, MemoryOrder.Acquire);
+        int seq = Atomic.Load(ref latest, MemoryOrder.Acquire);
+#if ZAN_FRAME_TRACE
+        pauses[2*stalls-2] = Stopwatch.GetMicroseconds();
+#endif
+        Thread.Sleep(150);
+#if ZAN_FRAME_TRACE
+        pauses[2*stalls-1] = Stopwatch.GetMicroseconds();
+#endif
+        stallPresents += GuiRuntime.RenderThreadPresentCount() - before;
+        stallDraws += Atomic.Load(ref completed, MemoryOrder.Acquire) - draws;
+        stallSequence += Atomic.Load(ref latest, MemoryOrder.Acquire) - seq;
+    }
+    private void InitMesh(Canvas canvas) {
+#if !ZAN_GUI_CPU_ONLY && !ZAN_GUI_D3D12_ONLY
+#if ZAN_FRAME_TRACE
+        pixelWidth = canvas.Width();
+        pixelHeight = canvas.Height();
+        if (Environment.GetEnvironmentVariable("ZAN_GUI_BACKEND") == "d3d12") { return; }
+#endif
+        // 只在已绑定上下文的初始化阶段查询。混合显卡机器可能为不同程序选择不同驱动。
+        renderer = Zan.Gui.Graphics.Gl.GuiGlBindings.GetString(Zan.Gui.Graphics.Gl.GuiGlBindings.GlRenderer);
+#endif
+        if (workload == "clear" || workload == "rect") { return; }
+        Mesh3D cube = new Mesh3D();
+        cube.AddCube();
+        mesh = canvas.MeshUpload(cube);
+        canvas.SetMaterial3D(0.0f, 1.0f, 0.0f, 0.0f, 0.0f);
+    }
+    private int Record(int slot) {
+        int p = count * 5;
+        rows[p] = Stopwatch.GetMicroseconds();
+        rows[p + 1] = Source.Sequence[slot];
+        rows[p + 2] = Source.Begin[slot];
+        rows[p + 3] = Source.End[slot];
+        return p;
+    }
+    public void DrawAnimation(Canvas canvas, int contentTop, long elapsedUs) {
+        if (count >= Frames) { return; }
+        // 直接在绘制线程求本帧姿态，不启动生产者、不跨线程传递矩阵。
+        Source.Compute(0, elapsedUs);
+        this.DrawScene(canvas, contentTop, 0);
+    }
+    public void DrawScene(Canvas canvas, int contentTop, int slot) {
+        if (count >= Frames) { return; }
+        // 与 RunFrames 一样从回调入口计时，把首次网格上传计入首帧间隔。
+        Record(slot);
+        if (count == 0) { InitMesh(canvas); }
+        this.Draw(canvas, count, Source.Mvp[slot], Source.Model[slot]);
+        if (stallUi && count > 0 && count + 1 < Frames && count % 120 == 0) { pauseUi(); }
+        count++;
+        if (count == Frames) { stop(); }
+    }
+    public void Render(GuiHost host, Canvas canvas, int slot) {
+        if (count == 1 && threaded) {
+            active = GuiRuntime.SetRenderThreadEnabled(true);
+            if (!active) { Failed = true; host.RequestStop(); return; }
+            GuiRuntime.ResetRenderThreadSyncCount();
+        }
+        if (count > 0) { returned[count - 1] = host.app.lastPresentUs; }
+        if (stallUi && count > 0 && count + 1 < Frames && count % 120 == 0) {
+            StallUi();
+        }
+        int p = Record(slot);
+        if (count == 0) { InitMesh(canvas); }
+        // 回调返回后计算端可能复用 slot。作业只捕获值类型矩阵和帧号。
+        int i = count;
+        Mat4 mvp = Source.Mvp[slot];
+        Mat4 model = Source.Model[slot];
+        if (active) { GuiRuntime.EnqueueRenderJob(() => { this.Draw(canvas, i, mvp, model); }); }
+        else { this.Draw(canvas, i, mvp, model); }
+        rows[p + 4] = Stopwatch.GetMicroseconds();
+        count++;
+        if (count == Frames || Failed) { host.RequestStop(); }
+    }
+    public void Stop(GuiHost host) {
+        if (!Scene && count > 0) { returned[count - 1] = host.app.lastPresentUs; }
+        long syncs = GuiRuntime.RenderThreadSyncCount();
+        if (active) { GuiRuntime.SetRenderThreadEnabled(false); }
+        pauseUi = null;
+        stop = null;
+        if (count != Frames || drawFailed || completed != count) { Failed = true; }
+        if (Animation) {
+            if (worker != Source.Worker) { Failed = true; }
+        } else if (Source.Worker == owner || ((threaded || Scene) && (worker == owner || worker == Source.Worker))) { Failed = true; }
+#if ZAN_FRAME_TRACE
+        if (Scene && !Animation) { Console.ErrorWriteLine("empty_scene_wakes=" + host.EmptySceneWakes); }
+        if (GuiFrameTrace.AdapterName() != null) { Console.ErrorWriteLine("dxgi_adapter=" + GuiFrameTrace.AdapterName()); }
+#endif
+        if (renderer != null) { Console.ErrorWriteLine("gl_renderer=" + renderer); }
+        if (count > 0) {
+            Console.ErrorWriteLine("first_draw_start_us=" + (drawStart[0] - rows[0]) + " first_draw_us=" + (drawEnd[0] - drawStart[0]));
+        }
+        int repeats = 0;
+        for (int i = 1; i < count; i++) {
+            if (rows[i * 5 + 1] == rows[i * 5 - 4]) { repeats++; }
+        }
+        Console.ErrorWriteLine("ui=" + owner + " compute=" + Source.Worker + " render=" + worker
+            + " completed=" + completed + " repeated=" + repeats + " syncs=" + syncs);
+        if (stallUi) {
+            if (stalls != 4) { Failed = true; }
+#if WINDOWS
+            if (Scene && worker != owner && !host.app.LimitDisplayRate()
+                    && (stallDraws == 0 || stallPresents == 0 || stallSequence == 0)) { Failed = true; }
+#endif
+            Console.ErrorWriteLine("ui_stalls=" + stalls + " ui_stall_present=" + stallPresents + " draws=" + stallDraws + " sequence_delta=" + stallSequence);
+        }
+        // 在生产者停止后报告全部计算，包含被更新结果覆盖的慢帧。
+        Console.ErrorWriteLine("compute_max_us=" + Source.MaxComputeUs + " over_budget=" + Source.OverBudget);
+#if ZAN_FRAME_TRACE
+        WriteTrace();
+#else
+        // interval 为 Render 或 DrawScene 入口间隔。独立场景没有窗口录制或提交耗时，留空。
+        // draw 为实际绘制调用，后端 Present 成功也不代表屏幕显示时间。
+        Console.WriteLine("frame,sequence,interval_us,compute_us,age_us,draw_us,record_us,submit_us,draw_start_us,events_during_stall");
+        for (int i = 1; i < count; i++) {
+            int p = i * 5;
+            string submit = Scene ? "," : (rows[p + 4] - rows[p]).ToString() + "," + (returned[i] - rows[p]);
+            Console.WriteLine(i.ToString() + "," + rows[p + 1] + "," + (rows[p] - rows[p - 5]) + ","
+                + (rows[p + 3] - rows[p + 2]) + "," + (rows[p] - rows[p + 3]) + "," + (drawEnd[i] - drawStart[i]) + ","
+                + submit + "," + (drawStart[i] - rows[p]) + "," + duringStall[i]);
+        }
+#endif
+    }
+}
+
+class Program {
+    static int Main() {
+        Canvas.SetBackend(1);
+        // 用同一窗口对照同频与倍频供帧，检查 120 Hz 计算能否稳定地每两份画一帧。
+        CubeView view = new CubeView();
+        if (Environment.GetEnvironmentVariable("ZAN_FRAME_DOUBLE") == "1") { view.Source.Hz = 120; }
+#if ZAN_FRAME_TRACE
+        string hz = Environment.GetEnvironmentVariable("ZAN_FRAME_HZ");
+        if (hz != null && hz != "") {
+            int rate;
+            if (!int.TryParse(hz, out rate)) { return 1; }
+            view.Source.Hz = rate;
+        }
+#endif
+        GuiHost host = GuiHost.AtHz("Zan frame pipeline", 1280, 720, view.Source.Hz);
+#if ZAN_FRAME_TRACE
+        host.SetMaxFps(view.Source.Hz);
+#else
+        if (view.Source.Hz == 120) { host.SetMaxFps(60); }
+#endif
+        view.Scene = Environment.GetEnvironmentVariable("ZAN_FRAME_SCENE") == "1";
+        view.Animation = Environment.GetEnvironmentVariable("ZAN_FRAME_ANIMATION") == "1";
+        if (view.Animation) {
+            view.Scene = true;
+            return host.RunAnimation(view) && !view.Failed ? 0 : 1;
+        }
+        bool ok = view.Scene ? host.RunScene(view, view.Source) : host.RunFrames(view, view.Source);
+        return ok && !view.Failed ? 0 : 1;
+    }
+}

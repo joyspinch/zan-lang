@@ -1,0 +1,172 @@
+using System;
+using System.Collections;
+using Zan.Data;
+using System.IO;
+using Zan.IO.Compression;
+using Zan.Web;
+using Zan.Mvc.Model.Oa;
+
+namespace Zan.Mvc;
+
+/* 备份公共层。SQLite 的 VACUUM INTO ? 绑定服务端生成的相对路径，
+   使用当前请求连接创建一致快照。先备份主库，再打包 uploads，避免漏掉快照中已登记的附件。
+   主库取自 Cfg.Db.sqlitePath，metrics.db 可再生。调用方 Backups.Create 持有文件锁。
+   同秒备份追加序号，轮转仅处理符合 NameOk 的目录，保留最近 7 份。 */
+public class Backup {
+    /* 保留份数（#75 定案 N=7）。 */
+    static int Keep = 7;
+
+    /* 备份根目录（相对 CWD=发布目录；锁文件 .lock 也在此，轮转不触碰）。 */
+    static string Root = "data/backups";
+
+    /* 备份目录名/下载名形态（Bug#15 放宽）： 基础 15 位 [0-9]{8}-[0-9]{6}；同秒第二次备份在尾部追加 "-{n}" 序号（n 从 1 起，1~2 位数字）——17/18 位形态 [0-9]{8}-[0-9]{6}-[0-9]{1,2}。Zan 无正则字面量，字符按数值码 比对（FormSchema.CodeOk / Attachment.BaseName 同款）。 这是下载参数的白名单闸：形态不符一律拒绝，../ 与分隔符无从进入； 序号段在末段且为纯数字，组合路径前缀断言（控制器 Download）继续 兜底。轮转字典序（=时间序）不受影响：序号目录排在同秒无序号目录 之后，新→旧降序语义不变。 */
+    static bool NameOk(string s) {
+        if (s == null) { return false; }
+        if (s.Length != 15 && s.Length != 17 && s.Length != 18) { return false; }
+        for (int i = 0; i < 15; i = i + 1) {
+            int c = s[i] & 255;
+            if (i == 8) {
+                if (c != 45) { return false; }   /* '-' */
+                continue;
+            }
+            if (c < 48 || c > 57) { return false; }
+        }
+        if (s.Length > 15) {
+            if ((s[15] & 255) != 45) { return false; }
+            for (int k = 16; k < s.Length; k = k + 1) {
+                int c2 = s[k] & 255;
+                if (c2 < 48 || c2 > 57) { return false; }
+            }
+        }
+        return true;
+    }
+
+    /* 备份目录名：本地时区 {yyyy}{MM}{dd}-{HH}{mm}{ss}。 */
+    static string StampName(long now) {
+        DateTime d = DateTime.FromUnixSeconds(now
+            + (long)Fmt.OffsetMinutes() * 60);
+        return Convert.ToString(d.Year()) + Fmt.Pad2(d.Month())
+            + Fmt.Pad2(d.Day()) + "-" + Fmt.Pad2(d.Hour())
+            + Fmt.Pad2(d.Minute()) + Fmt.Pad2(d.Second());
+    }
+
+    /* 备份目录名 → 可读时间（形态已过 NameOk 才可调用）。序号形态
+ （同秒碰撞，Bug#15）只展示基础时间戳，秒内序号不影响可读性。 */
+    static string NameText(string name) {
+        return name.Substring(0, 4) + "-" + name.Substring(4, 2) + "-"
+            + name.Substring(6, 2) + " " + name.Substring(9, 2) + ":"
+            + name.Substring(11, 2) + ":" + name.Substring(13, 2);
+    }
+
+    /* 执行一次备份，返回目录名。db 为调用方持有的请求租约（VACUUM INTO 在其上执行）；attachCount/attachBytes 为附件统计（manifest 用）， 全库口径由调用方查询（运维面无租户语义，豁免声明见控制器类头）。 同秒碰撞（Bug#15）：TryLock 只防并发，不防「第一笔完成解锁后 第二笔同秒进入」——同戳目录已存在时 VACUUM INTO 报 "output file already exists" 抛 500。修法=方案 1：app.db 已存在 则目录名追加序号后缀 -1/-2（NameOk 白名单已放宽覆盖）， 逐号试到空位，零失败零残目录。 */
+    static async string Create(IDbConnection db, int attachCount,
+                               long attachBytes) {
+        long now = WebApp.NowSeconds();
+        string name = Backup.StampName(now);
+        string dir = Backup.Root + "/" + name;
+        if (File.Exists(dir + "/app.db")) {
+            int n = 1;
+            while (n <= 99) {
+                name = Backup.StampName(now) + "-" + Convert.ToString(n);
+                dir = Backup.Root + "/" + name;
+                if (!File.Exists(dir + "/app.db")) { break; }
+                n = n + 1;
+            }
+            if (n > 99) {
+                throw new ApiError(409, "0409",
+                    "同一秒内备份数已达上限，请稍后再试");
+            }
+        }
+        Directory.CreateDirectoryRecursive(dir);
+        int _n = await db.ExecuteAsync("VACUUM INTO ?", new DbParams().Add(dir + "/app.db"));
+        Backup.ZipUploads(dir + "/uploads.zip");
+        long dbSize = File.GetSize(Cfg.Db.sqlitePath);
+        string manifest = "createdAt=" + Convert.ToString(now) + "\n"
+            + "app=" + Cfg.Server.name + "\n"
+            + "driver=" + Cfg.Db.driver + "\n"
+            + "dbPath=" + Cfg.Db.sqlitePath + "\n"
+            + "dbSize=" + Convert.ToString(dbSize) + "\n"
+            + "attachments=" + Convert.ToString(attachCount) + "\n"
+            + "attachBytes=" + Convert.ToString(attachBytes) + "\n";
+        File.WriteAllText(dir + "/manifest.txt", manifest);
+        Backup.Rotate();
+        return name;
+    }
+
+    /* uploads 树打包（保留 t{n}/{yyyyMM}/ 原结构）。附件本体多为已压缩 形态（图片/PDF），stored 直存省 CPU；单文件 ReadAllBytes 内存峰值 受 uploadBodyMB 上限约束（默认 20MB）。uploads 不存在（尚无附件） 时产出空归档，保持产物形态恒定。 */
+    static void ZipUploads(string zipPath) {
+        ZipWriter w = ZipWriter.Open(zipPath);
+        List<string> tenants = Directory.GetDirectories("data/uploads");
+        for (int i = 0; i < tenants.Count; i = i + 1) {
+            string t = tenants[i];
+            List<string> months = Directory.GetDirectories("data/uploads/"
+                + t);
+            for (int j = 0; j < months.Count; j = j + 1) {
+                string m = months[j];
+                List<string> files = Directory.GetFileNames("data/uploads/"
+                    + t + "/" + m);
+                for (int k = 0; k < files.Count; k = k + 1) {
+                    byte[] data = File.ReadAllBytes("data/uploads/" + t
+                        + "/" + m + "/" + files[k]);
+                    w.AddEntry(t + "/" + m + "/" + files[k], data, 0);
+                }
+            }
+        }
+        w.Close();
+    }
+
+    /* 保留 N=7：白名单形态条目按字典序（=时间序）升序排，多出从最旧删。 GetDirectories 不保证顺序且会混入形态不符条目（如人工放置的 目录），只动白名单内的。 */
+    static void Rotate() {
+        List<string> valid = Backup.ValidNames();
+        for (int i = 0; i + Backup.Keep < valid.Count; i = i + 1) {
+            Directory.DeleteRecursive(Backup.Root + "/" + valid[i]);
+        }
+    }
+
+    /* 白名单形态的备份目录名，字典序降序（新→旧）。 */
+    static List<string> ListNames() {
+        List<string> valid = Backup.ValidNames();
+        for (int i = 1; i < valid.Count; i = i + 1) {
+            string v = valid[i];
+            int j = i - 1;
+            while (j >= 0 && String.CompareOrdinal(valid[j], v) < 0) {
+                valid[j + 1] = valid[j];
+                j = j - 1;
+            }
+            valid[j + 1] = v;
+        }
+        return valid;
+    }
+
+    /* 白名单形态过滤（原序）。 */
+    static List<string> ValidNames() {
+        List<string> dirs = Directory.GetDirectories(Backup.Root);
+        List<string> valid = new List<string>();
+        for (int i = 0; i < dirs.Count; i = i + 1) {
+            if (Backup.NameOk(dirs[i])) { valid.Add(dirs[i]); }
+        }
+        return valid;
+    }
+
+    /* 备份目录整体打包供下载：外层 zip 条目 = app.db + uploads.zip + manifest.txt，全局 level 0（stored）——uploads.zip 已是归档、 app.db WAL 整理后页熵低，二次压缩白耗 CPU。内存峰值 ≈ 两文件 之和（私有化单机库量级一期可接受；库体增长后换 ZipWriter 临时 文件流式，落点在本方法）。条目缺失（如空站无 uploads.zip 之外 的异常态）跳过不打断下载。 */
+    static byte[] ZipOf(string dir, string name) {
+        List<ZipEntry> entries = new List<ZipEntry>();
+        Backup.AddFile(entries, dir + "/app.db", name + "/app.db");
+        Backup.AddFile(entries, dir + "/uploads.zip", name + "/uploads.zip");
+        Backup.AddFile(entries, dir + "/manifest.txt", name + "/manifest.txt");
+        return Zip.Create(entries, 0);
+    }
+
+    static void AddFile(List<ZipEntry> entries, string path, string inner) {
+        if (!File.Exists(path)) { return; }
+        ZipEntry e = new ZipEntry(inner);
+        e.data = File.ReadAllBytes(path);
+        entries.Add(e);
+    }
+
+    /* 文件大小可读文本（缺失显示破折号）。 */
+    static string SizeText(string path) {
+        if (!File.Exists(path)) { return "—"; }
+        return Fmt.Bytes(File.GetSize(path));
+    }
+}

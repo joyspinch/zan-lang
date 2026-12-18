@@ -1,0 +1,231 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.DataTable;
+using Zan.Gui.DataTable.Office.Sources;
+using Zan.Office.Core;
+
+namespace Zan.Gui.DataTable.Office.Pivot;
+
+internal class UnavailablePivotSource : DataSource {
+    public override bool DataComplete() { return false; }
+    public override bool CanExport() { return false; }
+    public override bool CellReady(int row, int col) { return false; }
+    public override bool TrySetCell(int row, int col, string value) { return false; }
+}
+
+// 明细表与透视表共享工作表，分别管理绑定状态。透视定义只在当前视图生效。
+public class OfficePivotTable : DataTableControl {
+    internal OfficeSheetSource detail;
+    PivotTableDef definition;
+    PivotInput seenSheet;
+    int seenRevision;
+    string failure = "";
+    PivotCalculation calculation;
+    bool background;
+    bool pending;
+    bool waitingForHost;
+    bool opening;
+    bool openAsync;
+    int configuration;
+
+    internal bool LargeSource() {
+        if (!this.CanConfigurePivot()) { return false; }
+        RangeRef area = this.definition.sourceRange;
+        int end = this.seenSheet.LastRow() < area.maxRow ? this.seenSheet.LastRow() : area.maxRow;
+        return end - area.minRow > 4096;
+    }
+
+    internal bool BackgroundPivot { get { return this.background; } }
+    public bool PivotBusy { get { return this.opening || this.pending; } }
+    public bool WaitForPivotBatch(int timeoutMs) {
+        if (this.opening) { return this.detail.WaitForPivotInput(timeoutMs); }
+        return !this.pending || this.calculation.WaitForBatch(timeoutMs);
+    }
+    public int PivotWorkerStarts { get { return this.calculation == null ? 0 : this.calculation.WorkerStarts; } }
+    public int PivotBatches { get { return this.calculation == null ? 0 : this.calculation.Batches; } }
+    public int PivotRowsScanned { get { return this.calculation == null ? 0 : this.calculation.RowsScanned; } }
+    public int PivotBlocksReused { get { return this.calculation == null ? 0 : this.calculation.BlocksReused; } }
+    public int PivotConfiguration { get { return this.configuration; } }
+
+    public OfficePivotTable(OfficeSheetSource source, PivotTableDef definition, bool background) : base() {
+        this.detail = source;
+        this.background = background;
+        this.SetPivotDefinition(definition);
+    }
+
+    public OfficePivotTable(OfficeSheetSource source, PivotTableDef definition) : base() {
+        this.detail = source;
+        this.SetPivotDefinition(definition);
+    }
+
+    public string PivotError { get { return this.failure; } }
+
+    public bool CanConfigurePivot() {
+        if (this.definition == null || this.detail == null) { return false; }
+        PivotInput sheet = this.detail.PivotSheet();
+        return sheet != null && sheet == this.seenSheet && this.definition.sourceSheetId == sheet.SheetId();
+    }
+
+    public PivotTableDef GetPivotDefinition() {
+        if (!this.CanConfigurePivot()) { return null; }
+        PivotInput sheet = this.seenSheet;
+        PivotTableDef copy = this.definition.Clone();
+        copy.fieldNames = PivotEngine.ReadFieldHeaders(sheet, copy.sourceRange);
+        return copy;
+    }
+
+    public bool SavePivotXlsx(string path, OfficeFileVersion expected, out string error) {
+        this.BeforePrepareVisualTree();
+        return PivotReport.Save(this.source as OfficePivotSource, path, expected, out error);
+    }
+
+    static bool ValidField(int field, int count) { return field >= 0 && field < count; }
+
+    static bool ValidDefinition(PivotTableDef pt) {
+        if (pt == null || pt.rowFields == null || pt.colFields == null || pt.valueFields == null
+            || pt.pageFilters == null || pt.fieldGroups == null || pt.slicers == null || pt.fieldNames == null
+            || pt.valueFields.Count == 0) { return false; }
+        RangeRef area = pt.sourceRange.Normalized();
+        if (area.minRow < 0 || area.maxRow >= Sheet.MaxRows || area.minRow == area.maxRow
+            || area.minCol < 0 || area.maxCol >= Sheet.MaxCols) { return false; }
+        int count = area.maxCol - area.minCol + 1;
+        foreach (int i in pt.rowFields) { if (!OfficePivotTable.ValidField(i, count)) { return false; } }
+        foreach (int i in pt.colFields) { if (!OfficePivotTable.ValidField(i, count)) { return false; } }
+        foreach (PivotValueField v in pt.valueFields) {
+            if (v == null || !OfficePivotTable.ValidField(v.fieldIndex, count)) { return false; }
+        }
+        foreach (PivotFilterSpec f in pt.pageFilters) {
+            if (f == null || f.hiddenItems == null || !OfficePivotTable.ValidField(f.fieldIndex, count)) { return false; }
+        }
+        foreach (PivotGroupSpec g in pt.fieldGroups) {
+            if (g == null || !OfficePivotTable.ValidField(g.fieldIndex, count)) { return false; }
+        }
+        foreach (PivotSlicerSpec s in pt.slicers) {
+            if (s == null || s.selectedItems == null || !OfficePivotTable.ValidField(s.fieldIndex, count)) { return false; }
+        }
+        return true;
+    }
+
+    public bool SetPivotDefinition(PivotTableDef pt) {
+        if (this.pending) { this.calculation.Cancel(); }
+        this.pending = false;
+        this.calculation = null;
+        this.configuration = this.configuration + 1;
+        this.definition = OfficePivotTable.ValidDefinition(pt) ? pt.Clone() : null;
+        return this.StartPivot(this.background);
+    }
+
+    bool Unavailable(string message) {
+        if (this.pending) { this.calculation.Cancel(); }
+        this.pending = false;
+        this.calculation = null;
+        this.failure = message;
+        this.Bind(new List<DataColumn>(), new UnavailablePivotSource());
+        return false;
+    }
+
+    bool SameColumns(List<DataColumn> cols) {
+        if (this.columns.Count != cols.Count) { return false; }
+        for (int i = 0; i < cols.Count; i = i + 1) {
+            DataColumn old = this.columns[i];
+            if (old.title != cols[i].title || old.band != cols[i].band || old.numeric != cols[i].numeric) { return false; }
+        }
+        return true;
+    }
+
+    // 不调用明细的 Poll，避免消费另一个控件尚未处理的远程变更。
+    protected override void BeforePrepareVisualTree() { this.PollPivot(); }
+
+    private bool InputChanged(PivotInput sheet) {
+        return sheet != this.seenSheet || (sheet != null && sheet.Revision() != this.seenRevision);
+    }
+
+    protected override bool ViewNeedsRefresh() {
+        // 正在运行的批次会自行唤醒宿主。空闲时独立观察版本，不能消费明细表的 Poll。
+        return !this.PivotBusy && this.detail != null && this.InputChanged(this.detail.PivotSheet());
+    }
+
+    public bool PollPivot() {
+        if (this.opening) {
+            this.StartPivot(this.openAsync);
+            return !this.PivotBusy && this.failure == "";
+        }
+        PivotInput sheet = this.detail == null ? null : this.detail.PivotSheet();
+        if (this.InputChanged(sheet)) {
+            // 连续远端修改只在当前批次结束后启动一次新计算。
+            if (sheet != null && this.pending && this.calculation.WorkerRunning) {
+                if (this.waitingForHost) { this.RequestRedraw(); }
+                return false;
+            }
+            this.StartPivot(this.background || this.pending);
+        } else if (this.pending) { this.AdvancePivot(true); }
+        return !this.pending && this.failure == "";
+    }
+
+    // 只重绘而未重新布局时，避免沿用失效的表头和缓存行。
+    public override void OnPaint(App app) {
+        if (this.source != null && this.source.DataComplete()) { base.OnPaint(app); }
+    }
+
+    public bool RefreshPivot() { return this.StartPivot(false); }
+    public bool RefreshPivotAsync() {
+        if (this.pending) { this.PollPivot(); return this.pending || this.failure == ""; }
+        return this.StartPivot(true);
+    }
+
+    private bool StartPivot(bool asyncMode) {
+        string error = "";
+        if (this.detail != null && !this.detail.PreparePivotInput(out error)) {
+            if (!this.opening) { this.Unavailable(""); }
+            this.opening = true;
+            this.openAsync = asyncMode;
+            if (this.App != null) { this.RequestRedraw(); }
+            return true;
+        }
+        this.opening = false;
+        if (error != "") { return this.Unavailable(error); }
+        PivotInput sheet = this.detail == null ? null : this.detail.PivotSheet();
+        this.seenSheet = sheet;
+        this.seenRevision = sheet == null ? 0 : sheet.Revision();
+        if (sheet == null) { return this.Unavailable("工作表不存在或没有查看权限"); }
+        PivotTableDef pt = this.definition;
+        if (pt == null) { return this.Unavailable("请检查透视区域和字段索引，并至少指定一个值字段"); }
+        if (pt.sourceSheetId > 0 ? pt.sourceSheetId != sheet.SheetId() : (pt.sourceSheetName != "" && pt.sourceSheetName != sheet.SheetName())) {
+            return this.Unavailable("透视数据源与绑定的工作表不一致");
+        }
+        pt.sourceSheetId = sheet.SheetId();
+        pt.sourceSheetName = sheet.SheetName();
+        if (this.pending) { this.calculation.Cancel(); this.calculation = null; }
+        bool fresh = this.calculation == null;
+        if (fresh) { this.calculation = new PivotCalculation(pt); }
+        if (!this.calculation.Begin(sheet)) {
+            string reason = this.calculation.Error;
+            return this.Unavailable(reason == "" ? "无法启动透视计算" : reason);
+        }
+        this.failure = "";
+        this.pending = true;
+        if (asyncMode && fresh) { this.Bind(new List<DataColumn>(), new UnavailablePivotSource()); }
+        return this.AdvancePivot(asyncMode);
+    }
+
+    private bool AdvancePivot(bool asyncMode) {
+        App owner = this.App;
+        if (this.calculation.WorkerRunning) {
+            if (this.waitingForHost && owner != null) { owner.RequestRedraw(); }
+            return true;
+        }
+        this.waitingForHost = owner == null;
+        Action wake = null;
+        if (asyncMode && owner != null) { wake = () => { owner.Post(owner.RequestRedraw); }; }
+        if (!this.calculation.Advance(asyncMode, wake)) { return true; }
+        this.pending = false;
+        if (this.calculation.Error != "") { return this.Unavailable(this.calculation.Error); }
+        OfficePivotSource data = new OfficePivotSource(this.detail, this.seenSheet, this.calculation.Result);
+        PivotTableDef pt = this.definition;
+        List<DataColumn> cols = data.BuildColumns(pt.valueFields.Count);
+        this.failure = "";
+        this.Bind(this.SameColumns(cols) ? this.columns : cols, data);
+        return true;
+    }
+}

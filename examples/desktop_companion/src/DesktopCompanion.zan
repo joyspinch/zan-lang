@@ -1,0 +1,333 @@
+using System;
+using System.IO;
+using Zan.Json;
+using Zan.Desktop.Windows;
+using Zan.Gui;
+using Zan.Gui.Markup;
+using Zan.Gui.Theme;
+using Zan.Gui.Widget;
+using Zan.Companion.Wellness;
+using Zan.Gui.Markup.Forms;
+using Zan.Gui.Testing;
+
+/* DesktopCompanion —— 真正的透明无边框置顶桌面桌宠「Mochi」：
+ * - 启动即以逐像素透明无边框置顶窗体（App.ApplyCompanionMode）落脚在系统任务栏上方；
+ * - 沿任务栏自主左右散步、跳跃、打盹、吃鲷鱼烧，按住「拖动」即可拖拽到桌面任意位置；
+ * - 点击小猫摸头冒泡说话，右键/双击或点击悬停「面板」呼出独立 ChildWindow 控制衣柜/任务/商店/番茄钟。
+ */
+public class DesktopCompanion {
+    static const int PetWinW = 296;
+    static const int PetWinH = 320;
+
+    Form form;
+    App app;
+    Control root;
+    ModelBinder binder;
+    JsonValue model;
+    CompanionState state;
+
+    // 桌面坐标与巡逻散步状态
+    int workLeft = 0;
+    int workRight = 1920;
+    int baseY = 600;
+    int petX = 1400;
+    int petY = 600;
+    int walkTargetX = 1400;
+    int idlePauseMs = 2400;
+    int dockGraceMs = 3000;
+    int stepPhase = 0;
+    int secAccumMs = 0;
+    bool hovered = false;
+    bool exiting = false;
+    bool companionApplied = false;
+    string lastSprite = "";
+
+    static void Main() {
+        DesktopCompanion pet = new DesktopCompanion();
+        pet.Run();
+    }
+
+    public void Run() {
+        this.state = new CompanionState();
+        this.InitWorkAreaPosition();
+
+        this.form = Form.Create("大肥鹅 · Zan 桌面伴侣", DesktopCompanion.PetWinW, DesktopCompanion.PetWinH);
+        this.app = this.form.GetApp();
+        Zan.Gui.Testing.UiDriver.Enable(this.app);
+        string html = "";
+        try { html = this.LoadPetHtml(); }
+        catch (Exception e) {
+            Console.ErrorWriteLine(e.Message);
+            this.form.Add(new Label("桌面伴侣界面加载失败，请检查安装文件。"));
+            this.form.Run();
+            return;
+        }
+        // 真正的桌宠模式：置顶 + 逐像素透明无边框（零窗口栏、零矩形底框）
+        this.app.ApplyCompanionMode(true, true, false, false);
+        this.app.SetWindowPos(this.petX, this.petY);
+
+        this.root = Html.Load(this.app, html, null, "");
+        this.root.Grow();
+        this.form.Add(this.root);
+
+        this.model = JsonValue.NewObject();
+        this.SetStr("speechText", this.state.SpeechText);
+        this.SetStr("walkBtnCls", "small secondary");
+        this.InitBinder();
+        this.SyncPetOverlay(true);
+
+        this.form.FrameHook(() => {
+            if (!this.companionApplied) {
+                this.companionApplied = true;
+                // 原生 hwnd 就绪后再次落实 WS_EX_LAYERED 透明与无边框置顶
+                this.app.ApplyCompanionMode(true, true, false, false);
+                this.app.SetWindowPos(this.petX, this.petY);
+            }
+        });
+        this.form.OnExit(() => { this.exiting = true; });
+        this.form.Every(60, () => {
+            if (this.exiting) { return; }
+            this.TickPet(60);
+        });
+        this.form.Run();
+    }
+
+    void InitWorkAreaPosition() {
+        WorkAreaRect work = DesktopDock.GetPrimaryWorkArea();
+        this.workLeft = work.Left + 16;
+        this.workRight = work.Right - DesktopCompanion.PetWinW - 16;
+        if (this.workRight < this.workLeft) { this.workRight = this.workLeft; }
+        // 紧贴任务栏上方落脚（让 Mochi 的小脚正好踩在任务栏边缘）
+        this.baseY = work.Bottom - DesktopCompanion.PetWinH + 10;
+        if (this.baseY < work.Top) { this.baseY = work.Top; }
+        this.petX = this.workRight - 80;
+        if (this.petX < this.workLeft) { this.petX = this.workLeft; }
+        this.petY = this.baseY;
+        this.walkTargetX = this.petX;
+    }
+
+    string LoadPetHtml() {
+        string s = Skin.EmbedRead("src/PetOverlay.html");
+        if (s != null && s.Length > 0) { return s; }
+        string p1 = "examples/desktop_companion/src/PetOverlay.html";
+        if (File.Exists(p1)) { return File.ReadAllText(p1); }
+        string p2 = Environment.ExeDir() + "/src/PetOverlay.html";
+        if (File.Exists(p2)) { return File.ReadAllText(p2); }
+        throw new Exception("PetOverlay.html not found");
+    }
+
+    void InitBinder() {
+        this.binder = new ModelBinder();
+        this.binder.Handle("OnPetEnter", () => {
+            this.hovered = true;
+            this.dockGraceMs = 2200;
+            // 鼠标一靠近立刻原地停步，绝不让用户追着移动中的按钮点
+            if (this.state.WalkingNow) {
+                this.state.WalkingNow = false;
+                this.petY = this.baseY;
+                this.app.SetWindowPos(this.petX, this.petY);
+                this.SyncPetOverlay(true);
+            } else {
+                this.SyncDockVisible();
+            }
+        });
+        this.binder.Handle("OnPetLeave", () => {
+            this.hovered = false;
+            this.dockGraceMs = 2000;
+        });
+        this.binder.Handle("OnPetClick", () => {
+            this.dockGraceMs = 2600;
+            this.state.PetInteract();
+            this.SyncPetOverlay(true);
+            CompanionPanelWindow.RefreshIfOpen();
+        });
+        this.binder.Handle("OnDragPet", () => {
+            this.state.WalkingNow = false;
+            this.idlePauseMs = 4500;
+            this.dockGraceMs = 2400;
+            // 切换为惊恐悬空扑腾腿表情，进入原生拖拽
+            this.state.TriggerAction("drag", 1200);
+            this.state.Speak("pet", "嘎！被拎起来啦～快放鹅下来！");
+            this.SyncPetOverlay(true);
+            this.app.StartWindowDrag();
+        });
+        this.binder.Handle("OnQuickFeed", () => {
+            this.dockGraceMs = 2600;
+            this.state.Feed();
+            this.SyncPetOverlay(true);
+            CompanionPanelWindow.RefreshIfOpen();
+        });
+        this.binder.Handle("OnToggleWalk", () => {
+            this.dockGraceMs = 2400;
+            this.state.WalkingEnabled = !this.state.WalkingEnabled;
+            if (!this.state.WalkingEnabled) {
+                this.state.WalkingNow = false;
+                this.petY = this.baseY;
+                this.app.SetWindowPos(this.petX, this.petY);
+            } else {
+                this.idlePauseMs = 400;
+            }
+            this.SetStr("walkBtnCls", this.state.WalkingEnabled ? "small secondary" : "small ghost");
+            this.state.Speak("pet", this.state.WalkingEnabled ? "出发沿任务栏摇摆散步咯！" : "好，我乖乖站在这里陪你～");
+            this.SyncPetOverlay(true);
+        });
+        this.binder.Handle("OnOpenPanel", () => {
+            CompanionPanelWindow.ToggleOrOpen(
+                this.app,
+                this.state,
+                () => { this.SyncPetOverlay(true); },
+                () => { this.DockBackToTaskbar(); });
+        });
+        this.binder.Handle("OnQuitPet", () => {
+            this.exiting = true;
+            this.app.isRunning = false;
+        });
+
+        this.binder.SetRoot(this.root, this.model);
+        this.binder.Wire();
+        this.binder.Attach(this.app);
+    }
+
+    void DockBackToTaskbar() {
+        this.InitWorkAreaPosition();
+        this.app.SetWindowPos(this.petX, this.petY);
+        this.state.Speak("pet", "咻～回到任务栏报到啦！");
+        this.SyncPetOverlay(true);
+    }
+
+    void TickPet(int dtMs) {
+        bool dirty = false;
+        this.state.AnimClockMs = this.state.AnimClockMs + dtMs;
+
+        // 悬停防抖计时：鼠标离开后缓冲 2 秒再隐藏底栏，期间绝不乱躲
+        if (!this.hovered && this.dockGraceMs > 0) {
+            this.dockGraceMs = this.dockGraceMs - dtMs;
+            if (this.dockGraceMs <= 0) {
+                this.dockGraceMs = 0;
+                dirty = true;
+            }
+        }
+
+        // 1) 演出动作与冒泡文案倒计时
+        if (this.state.ActionRemainMs > 0) {
+            this.state.ActionRemainMs = this.state.ActionRemainMs - dtMs;
+            if (this.state.ActionRemainMs <= 0) {
+                this.state.ActionRemainMs = 0;
+                this.state.ActionPose = "";
+                this.petY = this.baseY;
+                this.app.SetWindowPos(this.petX, this.petY);
+                dirty = true;
+            } else if (this.state.ActionPose == "happy") {
+                this.stepPhase = (this.stepPhase + 1) % 8;
+                int hop = (this.stepPhase == 1 || this.stepPhase == 2 || this.stepPhase == 3) ? -10 : 0;
+                this.app.SetWindowPos(this.petX, this.baseY + hop);
+            }
+        }
+
+        if (this.state.SpeechRemainMs > 0) {
+            this.state.SpeechRemainMs = this.state.SpeechRemainMs - dtMs;
+            if (this.state.SpeechRemainMs <= 0) {
+                this.state.SpeechRemainMs = 0;
+                dirty = true;
+            }
+        }
+
+        // 2) 任务栏 4 帧摇摆巡逻（鼠标悬停或缓冲期内原地站稳方便点击）
+        if (this.state.WalkingEnabled && this.state.ActionRemainMs == 0 && !this.hovered && this.dockGraceMs == 0) {
+            if (this.state.WalkingNow) {
+                int dx = this.walkTargetX - this.petX;
+                int step = 3;
+                if (dx > step) {
+                    this.petX = this.petX + step;
+                    this.state.FacingLeft = false;
+                } else if (dx < -step) {
+                    this.petX = this.petX - step;
+                    this.state.FacingLeft = true;
+                } else {
+                    this.petX = this.walkTargetX;
+                    this.state.WalkingNow = false;
+                    this.idlePauseMs = 3400 + ((this.state.TotalSec * 733) % 2800);
+                    this.petY = this.baseY;
+                    dirty = true;
+                }
+                if (this.state.WalkingNow) {
+                    this.stepPhase = (this.stepPhase + 1) % 6;
+                    int bounce = (this.stepPhase == 1 || this.stepPhase == 2) ? -3 : 0;
+                    this.petY = this.baseY + bounce;
+                }
+                this.app.SetWindowPos(this.petX, this.petY);
+            } else {
+                this.idlePauseMs = this.idlePauseMs - dtMs;
+                if (this.idlePauseMs <= 0) {
+                    int span = this.workRight - this.workLeft;
+                    if (span > 160) {
+                        int delta = 160 + ((this.state.TotalSec * 97 + this.petX) % 260);
+                        int nextX = this.state.FacingLeft ? (this.petX + delta) : (this.petX - delta);
+                        if (nextX < this.workLeft) { nextX = this.workLeft + 80; }
+                        if (nextX > this.workRight) { nextX = this.workRight - 80; }
+                        this.walkTargetX = nextX;
+                        this.state.FacingLeft = this.walkTargetX < this.petX;
+                        this.state.WalkingNow = true;
+                        dirty = true;
+                    } else {
+                        this.idlePauseMs = 5000;
+                    }
+                }
+            }
+        }
+
+        // 3) 检查动画切帧（4 帧鹅步 / 2 帧干饭拍翅打盹 / 待机眨眼歪头嘎嘎）
+        if (this.state.ActiveSpritePath() != this.lastSprite) {
+            dirty = true;
+        }
+
+        // 3) 每秒推进番茄钟
+        this.secAccumMs = this.secAccumMs + dtMs;
+        if (this.secAccumMs >= 1000) {
+            this.secAccumMs = this.secAccumMs - 1000;
+            this.state.TotalSec = this.state.TotalSec + 1;
+            if (this.state.Pomodoro.Phase != PomodoroPhase.Stopped && !this.state.Pomodoro.Paused) {
+                bool done = this.state.Pomodoro.Tick(1.0f);
+                if (done) {
+                    this.state.OnPomodoroFinished();
+                    dirty = true;
+                }
+                CompanionPanelWindow.RefreshIfOpen();
+            }
+        }
+
+        if (dirty) {
+            this.SyncPetOverlay(false);
+        }
+    }
+
+    void SyncPetOverlay(bool forceRedraw) {
+        if (this.root == null) { return; }
+        string sprite = this.state.ActiveSpritePath();
+        if (sprite != this.lastSprite) {
+            this.lastSprite = sprite;
+            Image img = (Image)this.root.FindByName("PetSprite");
+            if (img != null) { img.SetSrc(sprite); }
+        }
+        Control bubble = this.root.FindByName("PetBubble");
+        if (bubble != null) {
+            bubble.visible = this.state.SpeechRemainMs > 0 && this.state.SpeechText.Length > 0;
+        }
+        this.SetStr("speechText", this.state.SpeechText);
+        this.SyncDockVisible();
+        if (forceRedraw || this.app != null) { this.app.RequestRedraw(); }
+    }
+
+    void SyncDockVisible() {
+        if (this.root == null) { return; }
+        Control dock = this.root.FindByName("PetDock");
+        if (dock != null) {
+            dock.visible = this.hovered || this.dockGraceMs > 0 || this.state.SpeechRemainMs > 0;
+        }
+        if (this.app != null) { this.app.RequestRedraw(); }
+    }
+
+    void SetStr(string key, string val) {
+        this.model.Set(key, JsonValue.NewStr(val != null ? val : ""));
+    }
+}

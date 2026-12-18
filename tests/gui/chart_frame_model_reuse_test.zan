@@ -1,0 +1,697 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Charts;
+
+namespace Zan.Gui.Charts;
+
+class ChartFrameWatch {
+    public weak App app;
+    public weak ChartView view;
+    public weak ChartOption source;
+    public weak ChartOption draw;
+    public weak ResolvedChart resolved;
+}
+
+class ChartCacheRetireAction {
+    public weak App app;
+    public ChartOption replacement;
+    public int slot;
+    public int calls;
+    public void Run() {
+        App host = this.app;
+        if (host == null) { return; }
+        this.calls = this.calls + 1;
+        ChartView.ReleaseCached(host.canvas, this.slot);
+        ChartView.CachedOwner(host.canvas, this.replacement, IdHash.HashInt(this.slot, 300), 0, 0, 320, 240);
+    }
+}
+
+class ChartFrameModelReuseTest {
+    static int misses;
+    static int hits;
+    static int disposed;
+
+    static void OnDisposed() { disposed = disposed + 1; }
+
+    static void Check(string label, bool ok) {
+        if (!ok) { throw new Exception("chart frame reuse: " + label); }
+    }
+
+    static ChartOption Source() {
+        return ChartOption.FromJson("{\"animation\":false,\"xAxis\":{\"type\":\"category\",\"data\":[\"A\",\"B\",\"C\"]},"
+        + "\"yAxis\":{\"type\":\"value\"},\"series\":[{\"name\":\"bars\",\"type\":\"bar\",\"data\":[12,35,20]}]}");
+    }
+
+    static void SeriesCopyAllocation() {
+        ChartSeries source = new ChartSeries("wave", ChartType.Line);
+        source.data.Add(ChartData.Of(42));
+        ChartSeries warm = source.Clone(true);
+        Check("frame copy shares data and read-only styles", warm.data == source.data
+        && warm.itemStyle == source.itemStyle && warm.label == source.label
+        && warm.gauge == source.gauge && warm.treeLine != source.treeLine);
+        long beforeDefault = GC.GetAllocatedBytesForCurrentThread();
+        ChartSeries defaults = new ChartSeries();
+        long defaultBytes = GC.GetAllocatedBytesForCurrentThread() - beforeDefault;
+        long beforeCopy = GC.GetAllocatedBytesForCurrentThread();
+        ChartSeries copy = source.Clone(true);
+        long copyBytes = GC.GetAllocatedBytesForCurrentThread() - beforeCopy;
+        Check("frame copy skips discarded default containers", copyBytes < defaultBytes);
+        Check("default series still initializes all containers", defaults.data.Count == 0
+        && defaults.points.Count == 0 && defaults.geoLines.Count == 0
+        && defaults.riverNames.Count == 0 && defaults.itemStyle != null && defaults.gauge != null);
+        ChartSeries deep = source.Clone();
+        deep.data[0].val = 71;
+        Check("deep copy still isolates data and styles", source.data[0].val == 42
+        && deep.data != source.data && deep.label != source.label
+        && deep.itemStyle != source.itemStyle && deep.gauge != source.gauge);
+        Check("copy preserves scalar defaults", copy.name == "wave" && copy.type == ChartType.Line
+        && copy.smooth == source.smooth && copy.llX == source.llX
+        && copy.showSymbol == source.showSymbol && copy.nodeAlign == source.nodeAlign);
+        source.itemStyle = null; source.label = null; source.treeLine = null; source.gauge = null;
+        ChartSeries nullable = source.Clone();
+        Check("copy preserves null styles", nullable.itemStyle == null && nullable.label == null
+        && nullable.treeLine == null && nullable.gauge == null);
+    }
+
+    static long Pixels(Canvas canvas) {
+        long sum = 0;
+        for (int y = 0; y < 240; y = y + 1) {
+            for (int x = 0; x < 320; x = x + 1) {
+                sum = sum + (long)(canvas.GetPixel(x, y) & 0x00FFFFFF);
+            }
+        }
+        return sum;
+    }
+
+    static bool Cached(App app, ChartOption source, int slot) {
+        ChartView.PrepareCached(app, source, slot, 0, 0, 320, 240);
+        app.BeginOffscreenFrame();
+        bool hit = ChartView.RenderCached(app, source, slot, 0, 0, 320, 240);
+        app.EndOffscreenFrame();
+        if (hit) { hits = hits + 1; } else { misses = misses + 1; }
+        return hit;
+    }
+
+    static void CacheLifecycle(ChartFrameWatch watch) {
+        App app = App.CreateOffscreen("chart frame cache", 320, 240);
+        ChartOption source = ChartFrameModelReuseTest.Source();
+        source.animate = false;
+        int slot = ChartView.AllocCacheSlot();
+        Check("first render misses", !Cached(app, source, slot));
+        long firstPixels = Pixels(app.canvas);
+        Check("unchanged render hits", Cached(app, source, slot));
+        Check("hit restores the rendered pixels", firstPixels == Pixels(app.canvas));
+        ChartView owner = ChartView.CachedOwner(app.canvas, source, IdHash.HashInt(slot, 300), 0, 0, 320, 240);
+        owner.OnDisposed(ChartFrameModelReuseTest.OnDisposed);
+        Check("owner persists on hit", owner == ChartView.CachedOwner(app.canvas, source,
+        IdHash.HashInt(slot, 300), 0, 0, 320, 240));
+        // The option and list keep their identities; both replacement and nested
+        // mutation must invalidate the pixels without a controller version bump.
+        source.series[0].data[0] = ChartData.Of(80);
+        Check("list element replacement misses", !Cached(app, source, slot));
+        long changedPixels = Pixels(app.canvas);
+        Check("data change refreshes pixels", firstPixels != changedPixels);
+        Check("miss preserves owner identity", owner == ChartView.CachedOwner(app.canvas, source,
+        IdHash.HashInt(slot, 300), 0, 0, 320, 240));
+        Check("replacement settles to hit", Cached(app, source, slot));
+        Check("replacement hit restores refreshed pixels", changedPixels == Pixels(app.canvas));
+        source.series[0].data[0].val = 15;
+        source.series[0].data[0].number = 15.0;
+        Check("nested data mutation misses", !Cached(app, source, slot));
+        source.legendItemWidth = source.legendItemWidth + 9;
+        Check("forwarded legend geometry misses", !Cached(app, source, slot));
+        source.showValues = true;
+        Check("public option switch misses", !Cached(app, source, slot));
+        source.series[0].hidden = true;
+        Check("public series switch misses", !Cached(app, source, slot));
+        source.series[0].hidden = false;
+        Check("series visible again misses", !Cached(app, source, slot));
+        Check("chart theme changes", ChartTheme.Use(app, "macarons"));
+        Check("theme change misses", !Cached(app, source, slot));
+        Check("new theme settles to hit", Cached(app, source, slot));
+        owner.Restore();
+        ChartOption restored = owner.GetOption();
+        Check("restore keeps the initial snapshot", restored.series[0].data[0].val == 12
+        && !restored.showValues && !restored.series[0].hidden);
+        // RenderCached's explicit option remains authoritative after Restore;
+        // the next call must re-read its mutable data and current theme.
+        source.series[0].data[1] = ChartData.Of(91);
+        Check("theme changes after restore", ChartTheme.Use(app, "dark"));
+        Check("mutable update after restore misses", !Cached(app, source, slot));
+        ChartOption current = owner.GetOption();
+        Check("next update and theme replace restored projection", current.series[0].data[1].val == 91
+        && current.showValues && app.ChartThemeName() == "dark");
+        Check("post-restore update settles to hit", Cached(app, source, slot));
+        app.StateSet(Chart.TbMagicKey(IdHash.HashInt(slot, 300)), 1);
+        Check("toolbox projection misses", !Cached(app, source, slot));
+        Check("toolbox projection settles to hit", Cached(app, source, slot));
+        app.StateSet(Chart.LegendKey(IdHash.HashInt(slot, 300), 0), 1);
+        Check("legend state misses", !Cached(app, source, slot));
+        watch.app = app;
+        watch.source = source;
+        owner = ChartView.CachedOwner(app.canvas, source, IdHash.HashInt(slot, 300), 0, 0, 320, 240);
+        watch.view = owner;
+        ChartView.ReleaseCached(app.canvas, slot);
+        Check("released slot misses", !Cached(app, source, slot));
+        Check("released owner disposed", owner.IsDisposed() && disposed == 1);
+        ChartView.ReleaseCached(app.canvas, slot);
+        app.canvas.Destroy();
+    }
+
+    static void FrameCopies(ChartFrameWatch watch) {
+        App app = App.CreateOffscreen("chart frame copies", 320, 240);
+        ChartOption source = ChartFrameModelReuseTest.Source();
+        // Fields formerly omitted by the independent DrawOption field list.
+        source.titleLink = "https://example.com/title";
+        source.tooltipTriggerOn = "click";
+        source.tooltipConfine = true;
+        source.tooltipShowDelay = 37;
+        source.pointerCross = true;
+        source.toolboxDataViewReadOnly = true;
+        source.toolboxMark = true;
+        source.legendItemWidth = 39;
+        source.legendData = new List<string>(); source.legendData.Add("bars");
+        source.pieCenterText = true;
+        source.zoomStartValue = "B";
+        source.colorPal = new List<int>(); source.colorPal.Add(ChartColor.Rgb(32, 64, 96));
+        ResolvedChart resolved = ResolvedChart.Resolve(source, app.theme, app, 71);
+        ChartOption draw = resolved.DrawOption(71, false);
+        Check("option fields cross once", draw.titleLink == source.titleLink
+        && draw.tooltipTriggerOn == "click" && draw.tooltipConfine
+        && draw.tooltipShowDelay == 37 && draw.pointerCross && draw.toolboxMark
+        && draw.toolboxDataViewReadOnly && draw.legendItemWidth == 39
+        && draw.pieCenterText && draw.zoomStartValue == "B");
+        Check("frame source and writable shells isolated", draw != source
+        && draw.xAxes != source.xAxes && draw.xAxes[0] != source.xAxes[0]
+        && draw.series[0] != source.series[0]);
+        Check("read-only frame data borrowed", draw.series[0].data == source.series[0].data
+        && draw.zooms == source.zooms && draw.colorPal == source.colorPal);
+        draw.xAxes[0].labelRotate = 45;
+        ChartView.ApplyMagic(draw, 1);
+        Check("frame mutations stay local", source.xAxes[0].labelRotate != 45
+        && source.series[0].type == ChartType.Bar);
+        ChartOption snapshot = source.Clone();
+        snapshot.series[0].data[0].val = 99;
+        snapshot.legendData.Add("extra");
+        snapshot.colorPal[0] = 123;
+        Check("snapshot isolates mutable data and palette", source.series[0].data[0].val == 12
+        && source.legendData.Count == 1 && source.colorPal[0] != 123);
+        List<ChartSeries> selected = new List<ChartSeries>(); selected.Add(draw.series[0]);
+        ChartOption overlay = draw.OverlayOption(selected);
+        Check("overlay retains full frame fields", overlay.overlay && !overlay.showLegend
+        && overlay.tooltipConfine && overlay.pointerCross && overlay.pieCenterText
+        && overlay.legendItemWidth == 39 && overlay.colorPal == draw.colorPal
+        && overlay.xAxes == draw.xAxes && overlay.series[0] == draw.series[0]
+        && overlay.declOrder == null && overlay.iwid == draw.iwid);
+        overlay.series = new List<ChartSeries>();
+        overlay.geos = new List<ChartGeo>();
+        Check("overlay membership replacement stays local", draw.series.Count == 1);
+        ChartOption pie = ChartOption.FromJson("{\"series\":[{\"type\":\"pie\",\"data\":[3,7]}]}");
+        ChartOption pieDraw = ResolvedChart.Resolve(pie, app.theme, app, 72).DrawOption(72, true);
+        pieDraw.series[0].data[0].hidden = true;
+        Check("pie retains writable data isolation and animation", !pie.series[0].data[0].hidden && pieDraw.animate);
+        watch.source = source; watch.draw = draw; watch.resolved = resolved; watch.app = app;
+        app.canvas.Destroy();
+    }
+
+    static void DeclarationOrder() {
+        ChartOption source = ChartOption.FromJson("{\"series\":["
+        + "{\"name\":\"first\",\"type\":\"bar\",\"z\":30,\"data\":[1]},"
+        + "{\"name\":\"second\",\"type\":\"line\",\"z\":10,\"data\":[2]},"
+        + "{\"name\":\"third\",\"type\":\"bar\",\"z\":20,\"data\":[3]}]}");
+        ResolvedChart resolved = ResolvedChart.Resolve(source, Theme.Light(), null, 73);
+        ChartOption draw = resolved.DrawOption(73, false);
+        Check("cyclic draw permutation", draw.series[0].name == "second"
+        && draw.series[1].name == "third" && draw.series[2].name == "first");
+        Check("declaration order uses inverse permutation", draw.declOrder[0] == draw.series[2]
+        && draw.declOrder[1] == draw.series[0] && draw.declOrder[2] == draw.series[1]);
+        ChartSeries lead = ChartView.LeadSeries(draw);
+        Check("lead remains first declared", lead != null && lead.name == "first");
+        ChartOption cloned = draw.Clone();
+        Check("snapshot declaration order points into cloned series", cloned.declOrder[0] == cloned.series[2]);
+        int fp = ChartView.FingerprintCore(1, 0, 0, source, resolved);
+        source.series[0].z = 5;
+        ResolvedChart changed = ResolvedChart.Resolve(source, Theme.Light(), null, 73);
+        Check("z mutation invalidates fingerprint", fp != ChartView.FingerprintCore(1, 0, 0, source, changed));
+    }
+
+    static void CacheScopeAndRetirement() {
+        App first = App.CreateOffscreen("cache scope one", 320, 240);
+        App second = App.CreateOffscreen("cache scope two", 320, 240);
+        ChartOption source = ChartFrameModelReuseTest.Source();
+        int slot = ChartView.AllocCacheSlot();
+        int key = IdHash.HashInt(slot, 300);
+        ChartView.PrepareCached(first, source, slot, 0, 0, 320, 240);
+        first.BeginOffscreenFrame();
+        ChartView.RenderCached(first, source, slot, 0, 0, 320, 240);
+        first.EndOffscreenFrame();
+        ChartView.PrepareCached(second, source, slot, 0, 0, 320, 240);
+        second.BeginOffscreenFrame();
+        Check("second Canvas first call misses", !ChartView.RenderCached(second, source, slot, 0, 0, 320, 240));
+        second.EndOffscreenFrame();
+        ChartView owner = ChartView.CachedOwner(first.canvas, source, key, 0, 0, 320, 240);
+        ChartView other = ChartView.CachedOwner(second.canvas, source, key, 0, 0, 320, 240);
+        Check("same slot keeps Canvas owners separate", owner != other);
+        ChartCacheRetireAction action = new ChartCacheRetireAction();
+        action.app = first; action.slot = slot;
+        action.replacement = ChartFrameModelReuseTest.Source();
+        action.replacement.showValues = true;
+        Control root = new Control(); root.UseApp(first); root.Add(owner); first.SetRootControl(root);
+        root.MeasureTree(first); root.Arrange(0, 0, 320, 240); owner.Arrange(0, 0, 320, 240);
+        owner.OnUpdated(action.Run);
+        owner.SetOption(source);
+        source.series[0].data[0] = ChartData.Of(71);
+        first.ProcessOffscreenInput(1, 100, 90, 0, 0, 0, 0);
+        Check("preparation callback retires old owner", action.calls == 1 && owner.IsDisposed());
+        ChartView replacement = ChartView.CachedOwner(first.canvas, action.replacement, key, 0, 0, 320, 240);
+        Check("old preparation does not resurrect owner", replacement != owner);
+        root.Remove(owner); root.Add(replacement); replacement.Arrange(0, 0, 320, 240);
+        ChartView.PrepareCached(first, action.replacement, slot, 0, 0, 320, 240);
+        first.BeginOffscreenFrame();
+        Check("retired slot does not restore stale pixels", !ChartView.RenderCached(first,
+        action.replacement, slot, 0, 0, 320, 240));
+        first.EndOffscreenFrame();
+        ChartView.PrepareCached(first, action.replacement, slot, 0, 0, 320, 240);
+        first.BeginOffscreenFrame();
+        Check("replacement snapshot settles to hit", ChartView.RenderCached(first,
+        action.replacement, slot, 0, 0, 320, 240));
+        first.EndOffscreenFrame();
+        Check("paint never replays lifecycle callback", action.calls == 1);
+        ChartView.ReleaseCached(first.canvas, slot);
+        Check("releasing one Canvas preserves other owner", !other.IsDisposed());
+        ChartView.ReleaseCached(second.canvas, slot);
+        root.Remove(replacement); first.StopLoop(); second.StopLoop();
+        first.canvas.Destroy(); second.canvas.Destroy();
+    }
+
+    static void BenchmarkBatch(App app, ChartOption source, int slot, bool mutate) {
+        int hitCount = 0;
+        int missCount = 0;
+        long beforeBytes = GC.GetAllocatedBytesForCurrentThread();
+        long started = Stopwatch.GetMicroseconds();
+        for (int i = 0; i < 120; i = i + 1) {
+            if (mutate) { source.showValues = !source.showValues; }
+            ChartView.PrepareCached(app, source, slot, 0, 0, 320, 240);
+            app.BeginOffscreenFrame();
+            bool hit = ChartView.RenderCached(app, source, slot, 0, 0, 320, 240);
+            app.EndOffscreenFrame();
+            if (hit) { hitCount = hitCount + 1; } else { missCount = missCount + 1; }
+        }
+        long elapsed = Stopwatch.GetMicroseconds() - started;
+        long bytes = GC.GetAllocatedBytesForCurrentThread() - beforeBytes;
+        Console.WriteLine("CHART_FRAME_BENCH mode=" + (mutate ? "mutable-miss" : "stable-hit")
+        + " frames=120 series=1 points=3 width=320 height=240 hits=" + Convert.ToString(hitCount)
+        + " misses=" + Convert.ToString(missCount) + " elapsed_us=" + Convert.ToString(elapsed)
+        + " allocated_bytes=" + Convert.ToString(bytes));
+    }
+
+    static void CheckColumns(ChartSeries s, ChartFrame f, int[] expected) {
+        List<int> xs = new List<int>();
+        List<int> ys = new List<int>();
+        List<bool> gaps = new List<bool>();
+        List<int> indices = ChartView.ProjectCategoryLine(s, f, 1, 55, 500, xs, ys, gaps);
+        Check("column output lengths", xs.Count == expected.Length && ys.Count == xs.Count && gaps.Count == xs.Count);
+        Check("sample only above threshold", (indices == null) == (expected.Length == 18));
+        for (int k = 0; k < expected.Length; k++) {
+            int j = expected[k];
+            Check("window-relative source order", indices == null ? j == k : indices[k] == j);
+            Check("short series uses window width", xs[k] == 7 + j / 6);
+            Check("growth and gap survive sampling", ys[k] == 100 - s.Value(1 + j) / 2 && gaps[k] == s.data[1 + j].gap);
+        }
+    }
+
+    static void DenseLineColumns() {
+        ChartFrame f = new ChartFrame();
+        f.plotX = 7; f.plotW = 9; f.plotH = 100; f.leftMax = 100;
+        // Six points per column, one point before the window, gaps inside the last column.
+        ChartSeries s = ChartSeries.Named("wave", ChartType.Line, new List<ChartData>());
+        int[] values = new int[] { 999, 50,20,20,80,80,60, 40,90,10,20,30,50, 0,40,20,0,70,70 };
+        for (int i = 0; i < values.Length; i++) {
+            s.data.Add(values[i] == 0 ? ChartData.Gap() : ChartData.Of(values[i]));
+        }
+        s.sampling = "lttb";
+        int[] envelope = new int[] { 0,1,3,5, 6,7,8,11, 12,13,14,15,16,17 };
+        CheckColumns(s, f, envelope);
+        s.sampling = "min";
+        CheckColumns(s, f, new int[] { 1,8,12,14,15,16 });
+        s.sampling = "max";
+        CheckColumns(s, f, new int[] { 3,7,12,13,15,16 });
+        s.sampling = "none"; s.progressive = 1; s.progressiveThreshold = 18;
+        CheckColumns(s, f, new int[] { 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17 });
+        s.progressiveThreshold = 17;
+        CheckColumns(s, f, envelope);
+        List<ChartSeries> series = new List<ChartSeries>(); series.Add(s);
+        Check("integer data", !Chart.SeriesFracAny(series, 0));
+        s.data[18].number = 70.25;
+        Check("in-place fractional edit", Chart.SeriesFracAny(series, 0));
+        s.data.Clear(); s.pointG = 10;
+        s.points.Add(ChartPoint.Of(1, 11));
+        Check("scaled point fraction", Chart.SeriesFracAny(series, 0));
+        s.points[0].y = 10; s.points[0].fractionY = 1;
+        Check("point remainder", Chart.SeriesFracAny(series, 0));
+    }
+
+    static void UnevenLineColumns() {
+        ChartFrame f = new ChartFrame();
+        f.plotX = -7; f.plotH = 13; f.leftMax = 100;
+        ChartSeries s = ChartSeries.Named("uneven", ChartType.Line, new List<ChartData>());
+        s.sampling = "max";
+        for (int j = 0; j < 73; j++) { s.data.Add(ChartData.Of(j)); }
+        for (int pass = 0; pass < 2; pass++) {
+            f.catBoundaryGap = pass == 1;
+            for (int width = 9; width < 73; width++) {
+                f.plotW = width;
+                List<int> xs = new List<int>(); List<int> ys = new List<int>(); List<bool> gaps = new List<bool>();
+                List<int> indices = ChartView.ProjectCategoryLine(s, f, 0, 73, 1000, xs, ys, gaps);
+                int i = 0;
+                for (int k = 0; k < xs.Count; k++) {
+                    int col = f.CatX(i, 73);
+                    int best = i;
+                    while (i < 73 && f.CatX(i, 73) == col) {
+                        if (f.YOf(i, 0) < f.YOf(best, 0)) { best = i; }
+                        i++;
+                    }
+                    Check("uneven column keeps first projected maximum", xs[k] == col && indices[k] == best
+                        && ys[k] == f.YOf(best, 0) && !gaps[k]);
+                }
+                Check("includes last category", i == 73);
+            }
+        }
+    }
+
+    static void DenseLineUpdates() {
+        App app = App.CreateOffscreen("line ranges", 320, 240);
+        ChartOption option = ChartOption.Create();
+        List<string> labels = new List<string>();
+        List<ChartData> data = new List<ChartData>();
+        for (int i = 0; i < 1000; i++) { labels.Add(i.ToString()); data.Add(ChartData.Of(i % 90)); }
+        ChartSeries s = ChartSeries.Named("live", ChartType.Line, data);
+        s.sampling = "lttb";
+        option.X(ChartAxis.Category(labels)); option.Y(ChartAxis.ValueRange(-100, 100)); option.Add(s);
+        ChartView view = ChartView.KeyedStatic(option, 76);
+        view.UseApp(app); app.SetRootControl(view); view.MeasureTree(app, 320);
+        for (int pass = 0; pass < 9; pass++) {
+            if (pass == 1) {
+                for (int i = 9; i < 1000; i += 10) { data[i].number = 30.25; }
+                view.RefreshLineValues(9, 100, 10);
+                data[8] = ChartData.Gap(); data[9] = ChartData.Of(86000000); data[10] = ChartData.Of(-11);
+                view.RefreshLineValues(8, 3);
+                Check("ranges accumulate before preparation", view.preparedPanel.cartesianGeometry.changedPoints == 103);
+            } else if (pass == 2) {
+                data[999] = ChartData.Of(5); view.RefreshLineValues(999, 1);
+            } else if (pass == 3) {
+                for (int i = 9; i < 1000; i += 10) { data[i] = ChartData.Of(4); }
+                view.RefreshLineValues(9, 100, 10);
+            } else if (pass == 4) {
+                view.RefreshLineValues(5, 1); data[6] = ChartData.Of(-61); view.Refresh();
+                view.RefreshLineValues(7, 1);
+                Check("full refresh takes priority", view.preparedPanel.cartesianGeometry.changedPoints == 0);
+            } else if (pass == 5) {
+                view.RefreshLineValues(1, 2); data.RemoveAt(0); data.Add(ChartData.Of(45));
+            } else if (pass == 6) {
+                data[0] = ChartData.Of(54); view.RefreshLineValues(9, 3, int.MaxValue);
+            } else if (pass == 7) {
+                data[0] = ChartData.Of(-14); view.RefreshLineValues(1, 1);
+                data = new List<ChartData>(data); data[0] = ChartData.Of(17); s.data = data;
+            } else if (pass == 8) {
+                data[0] = ChartData.Of(-82);
+            }
+            app.BeginOffscreenFrame();
+            view.Arrange(0, 0, 320, 240);
+            ChartCartesianGeometry geo = view.preparedPanel.cartesianGeometry;
+            int[] samples = geo.SamplesFor(data);
+            Check("range precision", geo.frame.leftFrac == (pass == 1 || pass == 2));
+            for (int i = 0; i < data.Count; i++) {
+                long value = data[i].FixedValue();
+                int expected = data[i].gap || value > int.MaxValue || value <= int.MinValue ? int.MinValue : (int)value;
+                Check("range update matches full scan", samples[i] == expected);
+            }
+            app.EndOffscreenFrame();
+        }
+        view.Dispose(); app.StopLoop(); app.canvas.Destroy();
+    }
+
+    static void CheckCachedLine(ChartSeries s, ChartFrame f, int[] samples, int start, int n, int g) {
+        List<int> xs = new List<int>(); List<int> ys = new List<int>(); List<bool> gaps = new List<bool>();
+        List<int> indices = ChartView.ProjectCategoryLine(s, f, start, n, g, xs, ys, gaps);
+        if (indices == null) { throw new Exception("dense reference not sampled"); }
+        List<int> expected = new List<int>(indices);
+        List<int> ax = new List<int>(); List<int> ay = new List<int>(); List<bool> ag = new List<bool>();
+        List<int> actual = ChartView.ProjectCategoryLine(s, f, start, n, g, ax, ay, ag, samples);
+        if (actual == null) { throw new Exception("dense line not sampled"); }
+        Check("dense sample count", actual.Count == expected.Count);
+        for (int k = 0; k < expected.Count; k++) {
+            Check("dense sample parity", actual[k] == expected[k] && ax[k] == xs[k] && ay[k] == ys[k] && ag[k] == gaps[k]);
+        }
+    }
+
+    static void CachedLineColumns() {
+        ChartFrame f = new ChartFrame();
+        f.plotX = -3; f.plotY = 5; f.plotW = 9; f.plotH = 12;
+        f.leftMin = -100; f.leftMax = 100;
+        ChartSeries s = ChartSeries.Named("columns", ChartType.Line, new List<ChartData>());
+        // 相邻两次新高或新低落在同一像素。间断前和列末的内部点仍须输出自己的 Y。
+        int[] wave = new int[]{ 0, 71, 72, -71, -72, 10, 30, -25, 50, 0, -120, 120, 17 };
+        int[] samples = new int[211];
+        for (int k = 0; k < samples.Length; k++) {
+            ChartData d = ChartData.Of(wave[k % wave.Length]);
+            if (k == 8 || k == 9 || k == 47) { d = ChartData.Gap(); }
+            if (k == 18 || k == 111) { d = ChartData.Of(86000000); }
+            if (k == 55) { d.number = -33.125; }
+            s.data.Add(d);
+            samples[k] = d.gap || d.FixedValue() > int.MaxValue ? int.MinValue : (int)d.FixedValue();
+        }
+        for (int pass = 0; pass < 4; pass++) {
+            f.reversed = (pass & 1) != 0;
+            f.catBoundaryGap = pass >= 2;
+            f.leftMinF = pass >= 2 ? -99125 : 0;
+            f.leftMaxF = pass >= 2 ? 99750 : 0;
+            s.sampling = "lttb"; CheckCachedLine(s, f, samples, 2, 217, 1000);
+            s.sampling = "min"; CheckCachedLine(s, f, samples, 2, 217, 1000);
+            s.sampling = "max"; CheckCachedLine(s, f, samples, 2, 217, 1000);
+        }
+    }
+
+    static void DenseLineLabelCache() {
+        ChartLabelCache labels = new ChartLabelCache();
+        labels.Begin(14, 1, 100000);
+        long negative = (-17L << 2) | 2L;
+        int slot = labels.Slot(99999, negative);
+        Check("sparse label index stays bounded", slot >= 0 && slot < 1024);
+        labels.Store(slot, negative, "-17", 21);
+        Check("same value at a different point reuses text and width",
+        labels.Slot(1, negative) == slot && labels.Text(slot, negative) == "-17" && labels.Width(slot) == 21);
+        long other = negative + (1024L << 2);
+        Check("slot collision misses", labels.Slot(12345, other) == slot && labels.Text(slot, other) == null);
+        labels.Store(slot, other, "1,007", 35);
+        Check("replacement discards old text", labels.Text(slot, negative) == null && labels.Width(slot) == 35);
+        Check("format tags stay distinct", labels.Text(slot, other - 1L) == null);
+        labels.Begin(14, 1000, 100000);
+        Check("precision change invalidates text", labels.Text(slot, other) == null);
+        labels.Store(slot, other, "1.01", 28);
+        labels.Begin(18, 1000, 100000);
+        Check("font change invalidates width", labels.Text(slot, other) == null);
+        labels.Begin(18, 1000, 3);
+        Check("small chart keeps direct slots", labels.Slot(1, negative) == 1);
+    }
+
+    static void DenseLineFrame() {
+        App app = App.CreateOffscreen("dense line", 320, 240);
+        ChartOption source = ChartOption.Create();
+        List<string> labels = new List<string>();
+        List<ChartData> data = new List<ChartData>();
+        for (int i = 0; i < 1200; i++) {
+            labels.Add(i.ToString());
+            data.Add(ChartData.Of(i % 97 - 48));
+        }
+        ChartSeries s = ChartSeries.Named("wave", ChartType.Line, data);
+        s.sampling = "lttb";
+        s.labelShow = true;
+        source.X(ChartAxis.Category(labels)); source.Y(ChartAxis.ValueRange(-100, 100));
+        source.Add(s);
+        ChartView view = ChartView.KeyedStatic(source, 75);
+        view.UseApp(app); app.SetRootControl(view); view.MeasureTree(app, 320);
+        int[] previous = null;
+        for (int pass = 0; pass < 3; pass++) {
+            data[0].number = pass == 1 ? -70.125 : (double)data[0].val;
+            data[599].gap = pass == 1;
+            data[600] = ChartData.Of(pass == 2 ? 86000000 : 25);
+            data[601] = ChartData.Of(pass == 2 ? -86000000 : -25);
+            data[1199].numberSet = false;
+            data[1199].val = 50 + pass;
+            app.BeginOffscreenFrame();
+            view.Arrange(0, 0, 320, 240);
+            ChartCartesianGeometry geo = view.preparedPanel.cartesianGeometry;
+            int[] samples = geo.SamplesFor(data);
+            Check("dense samples reuse storage", samples != null && (pass == 0 || previous == samples));
+            previous = samples;
+            Check("dense axis observes edits", geo.frame.leftFrac == (pass == 1));
+            CheckCachedLine(s, geo.frame, samples, 0, data.Count, 700);
+            CheckCachedLine(s, geo.frame, samples, 0, data.Count, 1000);
+            if (pass != 2) { view.OnPaint(app); }
+            app.EndOffscreenFrame();
+            data.Add(ChartData.Of(1));
+            Check("dense sample invalidation", geo.SamplesFor(data) == null);
+            data.RemoveAt(data.Count - 1);
+        }
+        view.Dispose(); app.StopLoop(); app.canvas.Destroy();
+    }
+
+    static void StaticFramePreparation() {
+        App app = App.CreateOffscreen("static chart", 320, 240);
+        ChartOption source = Source();
+        ChartView view = ChartView.KeyedStatic(source, 74);
+        view.UseApp(app); app.SetRootControl(view); view.MeasureTree(app, 320);
+        app.BeginOffscreenFrame();
+        view.Arrange(0, 0, 320, 240);
+        ChartPreparedPanel arranged = view.preparedPanel;
+        view.PrepareChrome(app, true);
+        Check("paint reuses completed static layout", arranged != null && view.preparedPanel == arranged);
+        source.series[0].data[0].number = 12.5;
+        view.Refresh();
+        view.PrepareChrome(app, true);
+        ChartPreparedPanel updated = view.preparedPanel;
+        Check("same-frame refresh rebuilds fractional ticks", updated != arranged
+            && updated.cartesianGeometry.frame.leftFrac);
+        app.EndOffscreenFrame();
+
+        source.series[0].data[0].number = 12.0;
+        app.BeginOffscreenFrame();
+        view.PrepareChrome(app, true);
+        ChartPreparedPanel next = view.preparedPanel;
+        Check("next frame observes in-place edits without refresh", next != updated
+            && !next.cartesianGeometry.frame.leftFrac);
+        view.StaticFrame = false;
+        view.PrepareChrome(app, true);
+        Check("changing presentation mode discards static layout", view.preparedPanel != next);
+        app.EndOffscreenFrame();
+        view.Dispose(); app.StopLoop(); app.canvas.Destroy();
+    }
+
+    static void LiveLineDamage() {
+        App app = App.CreateOffscreen("live line", 480, 360);
+        ChartOption source = ChartOption.FromJson("{\"animation\":false,\"xAxis\":{\"type\":\"category\","
+        + "\"boundaryGap\":false,\"data\":[\"A\",\"B\",\"C\",\"D\"]},\"yAxis\":{\"type\":\"value\",\"min\":0,\"max\":100},"
+        + "\"series\":[{\"type\":\"line\",\"smooth\":true,\"symbolSize\":6,\"lineStyle\":{\"width\":3},"
+        + "\"areaStyle\":{\"opacity\":0.18},\"data\":[62,70,58,65]}]}");
+        ChartView view = ChartView.Keyed(source, 73);
+        view.UseApp(app); app.SetRootControl(view); view.MeasureTree(app, 480);
+        app.BeginOffscreenFrame();
+        view.Arrange(0, 0, 480, 360);
+        int bg = app.canvas.GetPixel(0, 0);
+        view.OnPaint(app);
+        ChartSeries s = source.series[0];
+        s.data[0] = ChartData.Of(32); s.data[1] = ChartData.Of(45);
+        s.data[2] = ChartData.Of(39); s.data[3] = ChartData.Of(38);
+        view.RefreshLineValues();
+        Check("fixed axis invalidates just the old and new line band", app.Damage.partialPending
+        && app.Damage.dmgH > 0 && app.Damage.dmgH < 180);
+        int dx = app.Damage.dmgX; int dy = app.Damage.dmgY;
+        int dw = app.Damage.dmgW; int dh = app.Damage.dmgH;
+        view.Arrange(0, 0, 480, 360);
+        app.canvas.PushClip(dx, dy, dw, dh);
+        app.canvas.ClearRect(dx, dy, dw, dh, bg);
+        view.OnPaint(app);
+        app.canvas.PopClip();
+        int[] pixels = new int[480 * 360];
+        for (int i = 0; i < pixels.Length; i++) { pixels[i] = app.canvas.GetPixel(i % 480, i / 480); }
+        app.canvas.Clear(bg);
+        view.OnPaint(app);
+        for (int i = 0; i < pixels.Length; i++) {
+            if (pixels[i] != app.canvas.GetPixel(i % 480, i / 480)) {
+                throw new Exception("line damage differs from full repaint at " + Convert.ToString(i));
+            }
+        }
+        app.EndOffscreenFrame();
+        app.BeginOffscreenFrame();
+        source.YAxis0().SetRange(ChartOption.AutoD(), ChartOption.AutoD());
+        view.Arrange(0, 0, 480, 360); view.OnPaint(app);
+        s.data[0] = ChartData.Of(200);
+        view.RefreshLineValues();
+        Check("auto axis refresh includes ticks", app.needsRedraw && !app.Damage.partialPending);
+        app.EndOffscreenFrame();
+        view.Dispose(); app.canvas.Destroy();
+    }
+
+    static void HeatFrame(App app, ChartView view) {
+        view.Arrange(0, 0, 800, 520);
+        app.BeginOffscreenFrame();
+        view.OnPaint(app);
+        app.EndOffscreenFrame();
+    }
+
+    // Include layout and hit preparation as well as painting. A warm snapshot
+    // should not require a new ChartHit or a position array for every cell.
+    static void BenchmarkHeatmap() {
+        App app = App.CreateOffscreen("chart heatmap benchmark", 800, 520);
+        ChartOption data = ChartOption.Heatmap("", null);
+        data.animate = false; data.showLegend = false;
+        data.VisualRange(0, 100, new List<int>{ChartColor.Rgb(15, 35, 90), ChartColor.Rgb(200, 100, 50)});
+        List<ChartData> cells = new List<ChartData>();
+        for (int row = 0; row < 101; row = row + 1) {
+            for (int col = 0; col < 201; col = col + 1) {
+                cells.Add(ChartData.Cell(col, row, (double)((col + row) % 51)));
+            }
+        }
+        data.AddLabel("Heat", cells);
+        ChartView view = ChartView.KeyedStatic(data, 53);
+        view.UseApp(app); app.SetRootControl(view); view.MeasureTree(app, 800);
+        HeatFrame(app, view); HeatFrame(app, view);
+        for (int mode = 0; mode < 2; mode = mode + 1) {
+            long baseBytes = GC.GetAllocatedBytesForCurrentThread();
+            long start = Stopwatch.GetMicroseconds();
+            for (int i = 0; i < 12; i = i + 1) {
+                if (mode == 1) { cells[0].number = (double)(1 + i); }
+                HeatFrame(app, view);
+            }
+            long elapsed = Stopwatch.GetMicroseconds() - start;
+            long bytes = GC.GetAllocatedBytesForCurrentThread() - baseBytes;
+            Console.WriteLine("CHART_HEAT_BENCH mode=" + (mode == 0 ? "stable" : "one-cell-update")
+            + " frames=12 points=20301 width=800 height=520 elapsed_us=" + Convert.ToString(elapsed)
+            + " allocated_bytes=" + Convert.ToString(bytes));
+        }
+        view.Dispose(); app.StopLoop(); app.canvas.Destroy();
+    }
+
+    static void OptionalBenchmark() {
+        if (Environment.GetEnvironmentVariable("ZAN_CHART_FRAME_BENCH") != "1") { return; }
+        BenchmarkHeatmap();
+        App app = App.CreateOffscreen("chart benchmark", 320, 240);
+        ChartOption source = ChartFrameModelReuseTest.Source();
+        int slot = ChartView.AllocCacheSlot();
+        ChartView.PrepareCached(app, source, slot, 0, 0, 320, 240);
+        app.BeginOffscreenFrame();
+        ChartView.RenderCached(app, source, slot, 0, 0, 320, 240);
+        app.EndOffscreenFrame();
+        BenchmarkBatch(app, source, slot, false);
+        BenchmarkBatch(app, source, slot, true);
+        ChartView.ReleaseCached(app.canvas, slot);
+        app.canvas.Destroy();
+    }
+
+    static void Main() {
+        App frame = App.CreateOffscreen("independent frame context", 8, 8);
+        SeriesCopyAllocation();
+        ChartFrameWatch watch = new ChartFrameWatch();
+        FrameCopies(watch);
+        Check("frame copies release normally", watch.app == null && watch.source == null
+        && watch.draw == null && watch.resolved == null);
+        DeclarationOrder();
+        CacheLifecycle(watch);
+        Check("cache owner and source release normally", watch.app == null
+        && watch.view == null && watch.source == null);
+        Check("cache counters cover hit and miss", hits == 5 && misses == 12);
+        CacheScopeAndRetirement();
+        DenseLineColumns();
+        UnevenLineColumns();
+        CachedLineColumns();
+        DenseLineUpdates();
+        DenseLineLabelCache();
+        DenseLineFrame();
+        StaticFramePreparation();
+        LiveLineDamage();
+        OptionalBenchmark();
+        frame.canvas.Destroy();
+        Console.WriteLine("CHART_FRAME_MODEL_REUSE_OK");
+    }
+}

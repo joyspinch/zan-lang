@@ -1,0 +1,971 @@
+using System;
+using System.Text;
+using Zan.Office.Core;
+
+namespace Zan.Xlsx.Formula;
+
+// 查找与条件聚合函数：VLOOKUP/HLOOKUP/INDEX/MATCH/COUNTIF/SUMIF/AVERAGEIF。
+// Criteria 语义（Excel 口径）：">5"/"<=3"/"<>x" 运算符前缀；"*"/"?" 通配符（文本相等）；
+// 纯值按相等（文本不区分大小写）；空 criteria 匹配空格。
+public class FormulaLookup {
+    // ---- 区域/数组统一读取辅助（支持 Range 与 Array） ----
+    private static bool IsTableLike(FormulaValue v) {
+        return v != null && (v.kind == FValKind.Range || v.kind == FValKind.Array);
+    }
+
+    private static int TableRowCount(FormulaValue v) {
+        if (v == null) { return 0; }
+        if (v.kind == FValKind.Array) { return v.arrRows; }
+        if (v.kind == FValKind.Range) { return v.range.RowCount(); }
+        return 1;
+    }
+
+    private static int TableColCount(FormulaValue v) {
+        if (v == null) { return 0; }
+        if (v.kind == FValKind.Array) { return v.arrCols; }
+        if (v.kind == FValKind.Range) { return v.range.ColCount(); }
+        return 1;
+    }
+
+    private static FormulaValue ReadTableAt(FormulaValue v, FormulaEval.Ctx ctx, int rOff, int cOff) {
+        if (v == null) { return FormulaValue.Blank(); }
+        if (v.kind == FValKind.Array) { return v.GetArrayCell(rOff, cOff); }
+        if (v.kind == FValKind.Range) {
+            return ctx.readCell(v.rangeSheetId, v.range.minRow + rOff, v.range.minCol + cOff);
+        }
+        return v;
+    }
+
+    // 解析 VLOOKUP/HLOOKUP 第 4 参 [rangeLookup]：缺省为 true；空参/空格为 false；错误原样传播；非法文本报 #VALUE!。
+    private static FormulaValue ParseApproxArg(List<FormulaValue> a, FormulaEval.Ctx ctx, out bool approx) {
+        approx = true;
+        if (a.Count < 4) { return null; }
+        FormulaValue v = a[3];
+        if (v == null || v.kind == FValKind.Blank) {
+            approx = false;
+            return null;
+        }
+        if (v.kind == FValKind.Range || v.kind == FValKind.Array) {
+            v = FormulaEval.Scalarize(v, ctx);
+        }
+        if (v == null || v.kind == FValKind.Blank) {
+            approx = false;
+            return null;
+        }
+        if (v.kind == FValKind.Error) { return v; }
+        FormulaValue bv = FormulaEval.ToBool(v);
+        if (bv.kind == FValKind.Error) { return bv; }
+        approx = bv.flag;
+        return null;
+    }
+
+    // ---- VLOOKUP(lookup, table, colIndex, [rangeLookup]) ----
+    public static FormulaValue VLookup(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        if (a.Count < 3 || a.Count > 4) { return FormulaValue.Er(CellError.Value, "VLOOKUP 需要 3..4 参数"); }
+        FormulaValue lookup = a[0];
+        if (lookup == null) { return FormulaValue.Blank(); }
+        if (lookup.kind == FValKind.Range || lookup.kind == FValKind.Array) { lookup = FormulaEval.Scalarize(lookup, ctx); }
+        if (lookup.kind == FValKind.Error) { return lookup; }
+        if (!FormulaLookup.IsTableLike(a[1])) { return FormulaValue.Er(CellError.Value, "VLOOKUP 第 2 参须是区域"); }
+        FormulaValue colV = a[2];
+        if (colV == null) { return FormulaValue.Er(CellError.Value, "列序号无效"); }
+        if (colV.kind == FValKind.Range || colV.kind == FValKind.Array) { colV = FormulaEval.Scalarize(colV, ctx); }
+        if (colV.kind == FValKind.Error) { return colV; }
+        FormulaValue colN = FormulaEval.ToNumber(colV);
+        if (colN.kind == FValKind.Error) { return colN; }
+        int colIndex = (int)Math.Floor(colN.number);
+        if (colIndex < 1) { return FormulaValue.Er(CellError.Value, "列序号 < 1"); }
+        bool approx = true;
+        FormulaValue approxErr = FormulaLookup.ParseApproxArg(a, ctx, out approx);
+        if (approxErr != null) { return approxErr; }
+
+        FormulaValue table = a[1];
+        if (colIndex > FormulaLookup.TableColCount(table)) { return FormulaValue.Er(CellError.Ref, "列序号超出区域"); }
+        if (table.kind == FValKind.Array) {
+            int hitOff = 0 - 1;
+            for (int r = 0; r < table.arrRows; r = r + 1) {
+                FormulaValue cell = table.GetArrayCell(r, 0);
+                if (cell == null || cell.kind == FValKind.Error || cell.kind == FValKind.Blank) { continue; }
+                if (!approx) {
+                    FormulaValue cerr = null;
+                    if (FormulaLookup.ExactCellMatch(lookup, cell, out cerr)) { hitOff = r; break; }
+                    if (cerr != null) { return cerr; }
+                    continue;
+                }
+                if (cell.kind != lookup.kind) { continue; }
+                int cmp = 0;
+                FormulaValue cerr2 = FormulaLookup.CompareValues(lookup, cell, out cmp);
+                if (cerr2 != null) { return cerr2; }
+                if (cmp >= 0) { hitOff = r; } else { break; }
+            }
+            if (hitOff < 0) { return FormulaValue.Er(CellError.NA, "VLOOKUP 未命中"); }
+            return table.GetArrayCell(hitOff, colIndex - 1);
+        }
+        FormulaValue found = FormulaLookup.ScanVertical(table, ctx, lookup, approx, colIndex - 1);
+        return found;
+    }
+
+    // 纵向扫描：返回命中行第 (colOffset) 列的值。
+    private static FormulaValue ScanVertical(FormulaValue table, FormulaEval.Ctx ctx, FormulaValue lookup, bool approx, int colOffset) {
+        int hitRow = 0 - 1;
+        int[] rowOut = new int[1];
+        FormulaValue err = FormulaLookup.ScanRows(table, ctx, lookup, approx, rowOut);
+        if (err != null) { return err; }
+        hitRow = rowOut[0];
+        if (hitRow < 0) { return FormulaValue.Er(CellError.NA, "VLOOKUP 未命中"); }
+        int col = table.range.minCol + colOffset;
+        if (col > table.range.maxCol) { return FormulaValue.Er(CellError.Ref, "VLOOKUP 列越界"); }
+        return ctx.readCell(table.rangeSheetId, hitRow, col);
+    }
+
+    private static bool IsWildcardLookup(FormulaValue lookup) {
+        if (lookup == null || lookup.kind != FValKind.Text || lookup.text == null) { return false; }
+        return lookup.text.IndexOf("*") >= 0 || lookup.text.IndexOf("?") >= 0 || lookup.text.IndexOf("~") >= 0;
+    }
+
+    private static string ExactLookupKey(FormulaValue v) {
+        if (v == null || v.kind == FValKind.Blank) { return ""; }
+        if (v.kind == FValKind.Number) {
+            double x = v.number;
+            if (x == 0.0) { x = 0.0; }
+            return "N:" + NumText.Encode(x);
+        }
+        if (v.kind == FValKind.Bool) {
+            return v.flag ? "B:1" : "B:0";
+        }
+        if (v.kind == FValKind.Text) {
+            return "T:" + (v.text == null ? "" : v.text.ToLower());
+        }
+        return "";
+    }
+
+    private static int TryCachedExactLookup(FormulaEval.Ctx ctx, int sheetId, bool vertical, int fixedCoord, int i0, int i1, FormulaValue lookup) {
+        if (ctx == null || ctx.lookupCache == null || i1 - i0 + 1 < 16) { return 0 - 2; }
+        if (lookup == null || lookup.kind == FValKind.Blank || lookup.kind == FValKind.Error) { return 0 - 2; }
+        string lk = FormulaLookup.ExactLookupKey(lookup);
+        if (lk.Length == 0) { return 0 - 2; }
+        string cacheKey = (vertical ? "V:" : "H:") + sheetId.ToString() + ":" + fixedCoord.ToString() + ":" + i0.ToString() + ":" + i1.ToString();
+        Dictionary<string, int> idxMap = null;
+        if (!ctx.lookupCache.TryGetValue(cacheKey, out idxMap) || idxMap == null) {
+            idxMap = new Dictionary<string, int>();
+            for (int i = i0; i <= i1; i = i + 1) {
+                FormulaValue cell = vertical
+                    ? ctx.readCell(sheetId, i, fixedCoord)
+                    : ctx.readCell(sheetId, fixedCoord, i);
+                if (cell == null || cell.kind == FValKind.Error || cell.kind == FValKind.Blank) { continue; }
+                string ck = FormulaLookup.ExactLookupKey(cell);
+                if (ck.Length > 0 && !idxMap.ContainsKey(ck)) {
+                    idxMap.Add(ck, i);
+                }
+            }
+            ctx.lookupCache[cacheKey] = idxMap;
+        }
+        int hit = 0 - 1;
+        if (idxMap.TryGetValue(lk, out hit)) { return hit; }
+        return 0 - 1;
+    }
+
+    // 首列扫描：exact → 第一个相等行；approx → 最后一个 ≤ lookup 的行（升序假定）。
+    private static FormulaValue ScanRows(FormulaValue table, FormulaEval.Ctx ctx, FormulaValue lookup, bool approx, int[] rowOut) {
+        rowOut[0] = 0 - 1;
+        Sheet sheet = ctx.doc.GetSheet(table.rangeSheetId);
+        int maxRow = sheet != null ? sheet.maxRow : 0 - 1;
+        int r0 = FormulaLookup.Imax(table.range.minRow, 0);
+        int r1 = FormulaLookup.Imin(table.range.maxRow, maxRow);
+        int keyCol = table.range.minCol;
+        if (!approx && r1 >= r0 && !FormulaLookup.IsWildcardLookup(lookup)) {
+            int cached = FormulaLookup.TryCachedExactLookup(ctx, table.rangeSheetId, true, keyCol, r0, r1, lookup);
+            if (cached >= 0 - 1) { rowOut[0] = cached; return null; }
+        }
+        for (int r = r0; r <= r1; r = r + 1) {
+            FormulaValue cell = ctx.readCell(table.rangeSheetId, r, keyCol);
+            if (cell == null) { continue; }
+            if (cell.kind == FValKind.Error) { continue; }
+            if (cell.kind == FValKind.Blank) { continue; }
+            if (!approx) {
+                FormulaValue cerr = null;
+                if (FormulaLookup.ExactCellMatch(lookup, cell, out cerr)) { rowOut[0] = r; return null; }
+                if (cerr != null) { return cerr; }
+                continue;
+            }
+            // Excel 近似查找忽略与 lookup 类型不一致的单元格（如数字查表首行为文本表头）。
+            if (cell.kind != lookup.kind) { continue; }
+            int cmp = 0;
+            FormulaValue cerr2 = FormulaLookup.CompareValues(lookup, cell, out cmp);
+            if (cerr2 != null) { return cerr2; }
+            // 近似：cell ≤ lookup 记住行；> lookup 停（升序假定）。
+            if (cmp >= 0) { rowOut[0] = r; }    // lookup ≥ cell
+            else { break; }
+        }
+        return null;
+    }
+
+    // ---- HLOOKUP(lookup, table, rowIndex, [rangeLookup]) ----
+    public static FormulaValue HLookup(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        if (a.Count < 3 || a.Count > 4) { return FormulaValue.Er(CellError.Value, "HLOOKUP 需要 3..4 参数"); }
+        FormulaValue lookup = a[0];
+        if (lookup == null) { return FormulaValue.Blank(); }
+        if (lookup.kind == FValKind.Range || lookup.kind == FValKind.Array) { lookup = FormulaEval.Scalarize(lookup, ctx); }
+        if (lookup.kind == FValKind.Error) { return lookup; }
+        if (!FormulaLookup.IsTableLike(a[1])) { return FormulaValue.Er(CellError.Value, "HLOOKUP 第 2 参须是区域"); }
+        FormulaValue rowV = a[2];
+        if (rowV == null) { return FormulaValue.Er(CellError.Value, "行序号无效"); }
+        if (rowV.kind == FValKind.Range || rowV.kind == FValKind.Array) { rowV = FormulaEval.Scalarize(rowV, ctx); }
+        if (rowV.kind == FValKind.Error) { return rowV; }
+        FormulaValue rowN = FormulaEval.ToNumber(rowV);
+        if (rowN.kind == FValKind.Error) { return rowN; }
+        int rowIndex = (int)Math.Floor(rowN.number);
+        if (rowIndex < 1) { return FormulaValue.Er(CellError.Value, "行序号 < 1"); }
+        bool approx = true;
+        FormulaValue approxErr = FormulaLookup.ParseApproxArg(a, ctx, out approx);
+        if (approxErr != null) { return approxErr; }
+
+        FormulaValue table = a[1];
+        if (rowIndex > FormulaLookup.TableRowCount(table)) { return FormulaValue.Er(CellError.Ref, "行序号超出区域"); }
+        if (table.kind == FValKind.Array) {
+            int hitOff = 0 - 1;
+            for (int c = 0; c < table.arrCols; c = c + 1) {
+                FormulaValue cell = table.GetArrayCell(0, c);
+                if (cell == null || cell.kind == FValKind.Error || cell.kind == FValKind.Blank) { continue; }
+                if (!approx) {
+                    FormulaValue cerr = null;
+                    if (FormulaLookup.ExactCellMatch(lookup, cell, out cerr)) { hitOff = c; break; }
+                    if (cerr != null) { return cerr; }
+                    continue;
+                }
+                if (cell.kind != lookup.kind) { continue; }
+                int cmp = 0;
+                FormulaValue cerr2 = FormulaLookup.CompareValues(lookup, cell, out cmp);
+                if (cerr2 != null) { return cerr2; }
+                if (cmp >= 0) { hitOff = c; } else { break; }
+            }
+            if (hitOff < 0) { return FormulaValue.Er(CellError.NA, "HLOOKUP 未命中"); }
+            return table.GetArrayCell(rowIndex - 1, hitOff);
+        }
+        int hitCol = 0 - 1;
+        Sheet sheet = ctx.doc.GetSheet(table.rangeSheetId);
+        int maxCol = sheet != null ? sheet.maxCol : 0 - 1;
+        int c0 = FormulaLookup.Imax(table.range.minCol, 0);
+        int c1 = FormulaLookup.Imin(table.range.maxCol, maxCol);
+        int keyRow = table.range.minRow;
+        bool useCache = !approx && c1 >= c0 && !FormulaLookup.IsWildcardLookup(lookup);
+        int cached = useCache ? FormulaLookup.TryCachedExactLookup(ctx, table.rangeSheetId, false, keyRow, c0, c1, lookup) : (0 - 2);
+        if (cached >= 0 - 1) {
+            hitCol = cached;
+        } else {
+            for (int c = c0; c <= c1; c = c + 1) {
+                FormulaValue cell = ctx.readCell(table.rangeSheetId, keyRow, c);
+                if (cell == null) { continue; }
+                if (cell.kind == FValKind.Error || cell.kind == FValKind.Blank) { continue; }
+                if (!approx) {
+                    FormulaValue cerr = null;
+                    if (FormulaLookup.ExactCellMatch(lookup, cell, out cerr)) { hitCol = c; break; }
+                    if (cerr != null) { return cerr; }
+                    continue;
+                }
+                if (cell.kind != lookup.kind) { continue; }
+                int cmp = 0;
+                FormulaValue cerr2 = FormulaLookup.CompareValues(lookup, cell, out cmp);
+                if (cerr2 != null) { return cerr2; }
+                if (cmp >= 0) { hitCol = c; } else { break; }
+            }
+        }
+        if (hitCol < 0) { return FormulaValue.Er(CellError.NA, "HLOOKUP 未命中"); }
+        int row = table.range.minRow + rowIndex - 1;
+        if (row > table.range.maxRow) { return FormulaValue.Er(CellError.Ref, "HLOOKUP 行越界"); }
+        return ctx.readCell(table.rangeSheetId, row, hitCol);
+    }
+
+    // ---- INDEX(range, rowNum, [colNum]) ----
+    public static FormulaValue Index(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        if (a.Count < 2 || a.Count > 3) { return FormulaValue.Er(CellError.Value, "INDEX 需要 2..3 参数"); }
+        if (a[0] != null && a[0].kind == FValKind.Error) { return a[0]; }
+        if (!FormulaLookup.IsTableLike(a[0])) { return FormulaValue.Er(CellError.Value, "INDEX 第 1 参须是区域或数组"); }
+        FormulaValue table = a[0];
+        FormulaValue rV = a[1];
+        if (rV == null) { return FormulaValue.Er(CellError.Value, "行序号无效"); }
+        if (rV.kind == FValKind.Error) { return rV; }
+        FormulaValue rN = FormulaEval.ToNumber((rV.kind == FValKind.Range || rV.kind == FValKind.Array) ? FormulaEval.Scalarize(rV, ctx) : rV);
+        if (rN.kind == FValKind.Error) { return rN; }
+        int rowNum = (int)Math.Floor(rN.number);
+        int colNum = 0 - 1;
+        if (a.Count >= 3 && a[2] != null) {
+            FormulaValue cN = FormulaEval.ToNumber((a[2].kind == FValKind.Range || a[2].kind == FValKind.Array) ? FormulaEval.Scalarize(a[2], ctx) : a[2]);
+            if (cN.kind == FValKind.Error) { return cN; }
+            colNum = (int)Math.Floor(cN.number);
+        }
+        int rows = FormulaLookup.TableRowCount(table);
+        int cols = FormulaLookup.TableColCount(table);
+        // 单行区域且未给列号：INDEX(单行, n) 按列取（Excel 惯例）。
+        if (colNum < 0) {
+            if (rows == 1) { colNum = rowNum; rowNum = 1; }
+            else { colNum = 1; }
+        }
+        if (rowNum == 0 && colNum >= 1 && colNum <= cols) {
+            if (rows > FormulaEval.MaxRangeIterateCells) {
+                if (table.kind == FValKind.Range) {
+                    RangeRef nr = table.range.Normalized();
+                    int tc = nr.minCol + colNum - 1;
+                    return FormulaValue.Rng(table.rangeSheetId, RangeRef.Rect(nr.minRow, tc, nr.maxRow, tc));
+                }
+                return FormulaValue.Er(CellError.Calc, "INDEX 结果规模超限");
+            }
+            List<FormulaValue> colItems = new List<FormulaValue>();
+            for (int rr = 0; rr < rows; rr = rr + 1) {
+                colItems.Add(FormulaLookup.ReadTableAt(table, ctx, rr, colNum - 1));
+            }
+            return FormulaValue.Arr(rows, 1, colItems);
+        }
+        if (colNum == 0 && rowNum >= 1 && rowNum <= rows) {
+            if (cols > FormulaEval.MaxRangeIterateCells) {
+                if (table.kind == FValKind.Range) {
+                    RangeRef nr = table.range.Normalized();
+                    int tr = nr.minRow + rowNum - 1;
+                    return FormulaValue.Rng(table.rangeSheetId, RangeRef.Rect(tr, nr.minCol, tr, nr.maxCol));
+                }
+                return FormulaValue.Er(CellError.Calc, "INDEX 结果规模超限");
+            }
+            List<FormulaValue> rowItems = new List<FormulaValue>();
+            for (int cc = 0; cc < cols; cc = cc + 1) {
+                rowItems.Add(FormulaLookup.ReadTableAt(table, ctx, rowNum - 1, cc));
+            }
+            return FormulaValue.Arr(1, cols, rowItems);
+        }
+        if (rowNum < 1 || rowNum > rows) { return FormulaValue.Er(CellError.Ref, "INDEX 行越界"); }
+        if (colNum < 1 || colNum > cols) { return FormulaValue.Er(CellError.Ref, "INDEX 列越界"); }
+        return FormulaLookup.ReadTableAt(table, ctx, rowNum - 1, colNum - 1);
+    }
+
+    // ---- MATCH(lookup, range, [matchType]) ----
+    public static FormulaValue Match(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        if (a.Count < 2 || a.Count > 3) { return FormulaValue.Er(CellError.Value, "MATCH 需要 2..3 参数"); }
+        FormulaValue lookup = a[0];
+        if (lookup == null) { return FormulaValue.Blank(); }
+        if (lookup.kind == FValKind.Range || lookup.kind == FValKind.Array) { lookup = FormulaEval.Scalarize(lookup, ctx); }
+        if (lookup.kind == FValKind.Error) { return lookup; }
+        if (!FormulaLookup.IsTableLike(a[1])) { return FormulaValue.Er(CellError.Value, "MATCH 第 2 参须是区域或数组"); }
+        FormulaValue table = a[1];
+        int matchType = 1;
+        if (a.Count >= 3 && a[2] != null) {
+            FormulaValue mN = FormulaEval.ToNumber((a[2].kind == FValKind.Range || a[2].kind == FValKind.Array) ? FormulaEval.Scalarize(a[2], ctx) : a[2]);
+            if (mN.kind == FValKind.Error) { return mN; }
+            matchType = mN.number > 0.0 ? 1 : (mN.number < 0.0 ? 0 - 1 : 0);
+        }
+        int tr = FormulaLookup.TableRowCount(table);
+        int tc = FormulaLookup.TableColCount(table);
+        bool singleCol = tc == 1;
+        bool singleRow = tr == 1;
+        if (!singleCol && !singleRow) { return FormulaValue.Er(CellError.NA, "MATCH 区域须单行或单列"); }
+        if (table.kind == FValKind.Array) {
+            int len = singleCol ? tr : tc;
+            int hitOff = 0 - 1;
+            for (int k = 0; k < len; k = k + 1) {
+                FormulaValue cell = singleCol ? table.GetArrayCell(k, 0) : table.GetArrayCell(0, k);
+                if (cell == null || cell.kind == FValKind.Error || cell.kind == FValKind.Blank) { continue; }
+                if (matchType == 0) {
+                    FormulaValue cerr = null;
+                    if (FormulaLookup.ExactCellMatch(lookup, cell, out cerr)) { hitOff = k; break; }
+                    if (cerr != null) { return cerr; }
+                    continue;
+                }
+                if (cell.kind != lookup.kind) { continue; }
+                int cmp = 0;
+                FormulaValue cerr2 = FormulaLookup.CompareValues(lookup, cell, out cmp);
+                if (cerr2 != null) { return cerr2; }
+                if (matchType == 1) {
+                    if (cmp >= 0) { hitOff = k; } else { break; }
+                } else {
+                    if (cmp <= 0) { hitOff = k; } else { break; }
+                }
+            }
+            if (hitOff < 0) { return FormulaValue.Er(CellError.NA, "MATCH 未命中"); }
+            return FormulaValue.Num((double)(hitOff + 1));
+        }
+        int pos = 0 - 1;
+        int[] posOut = new int[1];
+        Sheet sheet = ctx.doc.GetSheet(table.rangeSheetId);
+        int maxRow = sheet != null ? sheet.maxRow : 0 - 1;
+        int maxCol = sheet != null ? sheet.maxCol : 0 - 1;
+        int i0 = 0;
+        int i1 = 0;
+        if (singleCol) {
+            i0 = FormulaLookup.Imax(table.range.minRow, 0);
+            i1 = FormulaLookup.Imin(table.range.maxRow, maxRow);
+        } else {
+            i0 = FormulaLookup.Imax(table.range.minCol, 0);
+            i1 = FormulaLookup.Imin(table.range.maxCol, maxCol);
+        }
+        bool useCache = matchType == 0 && i1 >= i0 && !FormulaLookup.IsWildcardLookup(lookup);
+        int fixedCoord = singleCol ? table.range.minCol : table.range.minRow;
+        int cached = useCache ? FormulaLookup.TryCachedExactLookup(ctx, table.rangeSheetId, singleCol, fixedCoord, i0, i1, lookup) : (0 - 2);
+        if (cached >= 0 - 1) {
+            pos = cached;
+        } else {
+            for (int i = i0; i <= i1; i = i + 1) {
+                FormulaValue cell = singleCol
+                    ? ctx.readCell(table.rangeSheetId, i, table.range.minCol)
+                    : ctx.readCell(table.rangeSheetId, table.range.minRow, i);
+                if (cell == null || cell.kind == FValKind.Error || cell.kind == FValKind.Blank) { continue; }
+                if (matchType == 0) {
+                    FormulaValue cerr = null;
+                    if (FormulaLookup.ExactCellMatch(lookup, cell, out cerr)) { pos = i; break; }
+                    if (cerr != null) { return cerr; }
+                    continue;
+                }
+                if (cell.kind != lookup.kind) { continue; }
+                int cmp = 0;
+                FormulaValue cerr2 = FormulaLookup.CompareValues(lookup, cell, out cmp);
+                if (cerr2 != null) { return cerr2; }
+                if (matchType == 1) {
+                    if (cmp >= 0) { pos = i; } else { break; }    // 升序：最后一个 ≤ lookup
+                } else {
+                    if (cmp <= 0) { pos = i; } else { break; }    // 降序：最后一个 ≥ lookup
+                }
+            }
+        }
+        if (pos < 0) { return FormulaValue.Er(CellError.NA, "MATCH 未命中"); }
+        return FormulaValue.Num(singleCol ? pos - table.range.minRow + 1 : pos - table.range.minCol + 1);
+    }
+
+    // ---- COUNTIF / SUMIF / AVERAGEIF ----
+
+    public static FormulaValue CountIf(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        if (a.Count != 2) { return FormulaValue.Er(CellError.Value, "COUNTIF 需要 2 参数"); }
+        if (a[0] == null || a[0].kind != FValKind.Range) { return FormulaValue.Er(CellError.Value, "COUNTIF 第 1 参须是区域"); }
+        FormulaValue crit = a[1];
+        if (crit != null && crit.kind == FValKind.Error) { return crit; }
+        if (crit != null && crit.kind == FValKind.Range) { crit = FormulaEval.Scalarize(crit, ctx); }
+        long count = 0;
+        FormulaEval.RangeVisitor visit = null;
+        visit = delegate(FormulaValue v) {
+            if (v != null && FormulaLookup.MatchCriteria(v, crit)) { count = count + 1; }
+            return true;
+        };
+        if (!FormulaLookup.MatchCriteria(FormulaValue.Blank(), crit)) {
+            FormulaEval.RangeIteratePresent(a[0], ctx, visit);
+        } else {
+            // 空值匹配条件（如 "" / "<>x"）：总面积 - 现存非空单元格数 = 空单元格数，再加现存非空中匹配数；
+            // 既修复 RangeIterate 截断到 maxRow 漏算空单元格的问题，又避免 A:A 全列百万次扫描。
+            long presentTotal = 0;
+            long presentMatch = 0;
+            FormulaEval.RangeVisitor sparseVisit = null;
+            sparseVisit = delegate(FormulaValue v) {
+                presentTotal = presentTotal + 1;
+                if (v != null && FormulaLookup.MatchCriteria(v, crit)) { presentMatch = presentMatch + 1; }
+                return true;
+            };
+            FormulaEval.RangeIteratePresent(a[0], ctx, sparseVisit);
+            long totalArea = (long)a[0].range.RowCount() * (long)a[0].range.ColCount();
+            long blanks = totalArea - presentTotal;
+            if (blanks < 0) { blanks = 0; }
+            count = blanks + presentMatch;
+        }
+        return FormulaValue.Num(count);
+    }
+
+    public static FormulaValue SumIf(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        return FormulaLookup.CondAggregate(a, ctx, false);
+    }
+
+    public static FormulaValue AverageIf(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        return FormulaLookup.CondAggregate(a, ctx, true);
+    }
+
+    // SUMIF/AVERAGEIF 共用：range/criteria/[sum_range]。
+    private static FormulaValue CondAggregate(List<FormulaValue> a, FormulaEval.Ctx ctx, bool avg) {
+        if (a.Count < 2 || a.Count > 3) { return FormulaValue.Er(CellError.Value, avg ? "AVERAGEIF 需要 2..3 参数" : "SUMIF 需要 2..3 参数"); }
+        if (a[0] == null || a[0].kind != FValKind.Range) { return FormulaValue.Er(CellError.Value, "第 1 参须是区域"); }
+        FormulaValue crit = a[1];
+        if (crit != null && crit.kind == FValKind.Error) { return crit; }
+        if (crit != null && crit.kind == FValKind.Range) { crit = FormulaEval.Scalarize(crit, ctx); }
+        FormulaValue sumRange = a[0];
+        if (a.Count >= 3) {
+            if (a[2] != null && a[2].kind == FValKind.Error) { return a[2]; }
+            if (a[2] == null || a[2].kind != FValKind.Range) { return FormulaValue.Er(CellError.Value, "第 3 参须是区域"); }
+            sumRange = a[2];
+        }
+        double sum = 0.0;
+        long count = 0;
+        // 逐格：命中条件 → 对应 sum_range 格（sum_range 与 range 同形对齐，越界行跳过）。
+        // sum_range 中超出已用包络的格必为 Blank（非 Number），反推到源区域截断可避免 A:A 全列百万次空转。
+        Sheet sumSheet = ctx.doc.GetSheet(sumRange.rangeSheetId);
+        int sumMaxR = sumSheet != null ? sumSheet.maxRow : (0 - 1);
+        int sumMaxC = sumSheet != null ? sumSheet.maxCol : (0 - 1);
+        if (sumSheet != null && sumSheet.spillRanges != null && sumSheet.spillRanges.Count > 0) {
+            List<long> srKeys = sumSheet.spillRanges.Keys;
+            for (int si = 0; si < srKeys.Count; si = si + 1) {
+                RangeRef srVal = RangeRef.Cell(0, 0);
+                if (sumSheet.spillRanges.TryGetValue(srKeys[si], out srVal)) {
+                    RangeRef sr = srVal.Normalized();
+                    if (sr.maxRow > sumMaxR) { sumMaxR = sr.maxRow; }
+                    if (sr.maxCol > sumMaxC) { sumMaxC = sr.maxCol; }
+                }
+            }
+        }
+        int maxSourceR = a[0].range.minRow + (sumMaxR - sumRange.range.minRow);
+        int maxSourceC = a[0].range.minCol + (sumMaxC - sumRange.range.minCol);
+        int r0 = FormulaLookup.Imax(a[0].range.minRow, 0);
+        int r1 = FormulaLookup.Imin(a[0].range.maxRow, maxSourceR);
+        int c0 = FormulaLookup.Imax(a[0].range.minCol, 0);
+        int c1 = FormulaLookup.Imin(a[0].range.maxCol, maxSourceC);
+        bool sparseRows = r1 >= r0 && (r1 - r0 + 1 > 64) && sumSheet != null && (sumSheet.spillRanges == null || sumSheet.spillRanges.Count == 0);
+        // Excel 规则：sum_range 以其左上角为锚点对齐 criteria_range 尺寸（不再截断于 sumRange.maxRow/maxCol）。
+        if (sparseRows) {
+            int sr0 = sumRange.range.minRow + (r0 - a[0].range.minRow);
+            int sr1 = sumRange.range.minRow + (r1 - a[0].range.minRow);
+            List<int> sumRows = FormulaEval.SortedPresentRowsCached(sumSheet, sr0, sr1, ctx);
+            for (int ri = 0; ri < sumRows.Count; ri = ri + 1) {
+                int sr = sumRows[ri];
+                if (sr < 0 || sr >= Sheet.MaxRows) { continue; }
+                int r = a[0].range.minRow + (sr - sumRange.range.minRow);
+                for (int c = c0; c <= c1; c = c + 1) {
+                    FormulaValue cell = ctx.readCell(a[0].rangeSheetId, r, c);
+                    if (cell == null) { cell = FormulaValue.Blank(); }
+                    if (!FormulaLookup.MatchCriteria(cell, crit)) { continue; }
+                    int sc = sumRange.range.minCol + (c - a[0].range.minCol);
+                    if (sc < 0 || sc >= Sheet.MaxCols) { continue; }
+                    FormulaValue sv = ctx.readCell(sumRange.rangeSheetId, sr, sc);
+                    if (sv != null && sv.kind == FValKind.Error) { return sv; }
+                    if (sv == null || sv.kind != FValKind.Number) { continue; }
+                    sum = sum + sv.number;
+                    count = count + 1;
+                }
+            }
+        } else {
+            for (int r = r0; r <= r1; r = r + 1) {
+                for (int c = c0; c <= c1; c = c + 1) {
+                    FormulaValue cell = ctx.readCell(a[0].rangeSheetId, r, c);
+                    if (cell == null) { cell = FormulaValue.Blank(); }
+                    if (!FormulaLookup.MatchCriteria(cell, crit)) { continue; }
+                    int dr = r - a[0].range.minRow;
+                    int dc = c - a[0].range.minCol;
+                    int sr = sumRange.range.minRow + dr;
+                    int sc = sumRange.range.minCol + dc;
+                    if (sr < 0 || sr >= Sheet.MaxRows || sc < 0 || sc >= Sheet.MaxCols) { continue; }
+                    FormulaValue sv = ctx.readCell(sumRange.rangeSheetId, sr, sc);
+                    if (sv != null && sv.kind == FValKind.Error) { return sv; }
+                    if (sv == null || sv.kind != FValKind.Number) { continue; }
+                    sum = sum + sv.number;
+                    count = count + 1;
+                }
+            }
+        }
+        if (avg) {
+            if (count == 0) { return FormulaValue.Er(CellError.Div0, "AVERAGEIF 无命中数字"); }
+            return FormulaValue.Num(sum / count);
+        }
+        return FormulaValue.Num(sum);
+    }
+
+
+    // int 版 min/max（Math.Min/Max 是 double 语义，混 int 要显式收敛）。
+    public static int Imax(int a, int b) {
+        return a > b ? a : b;
+    }
+
+    public static int Imin(int a, int b) {
+        return a < b ? a : b;
+    }
+
+    // ---- criteria 匹配 ----
+
+    // 单格值是否命中条件。
+    public static bool MatchCriteria(FormulaValue v, FormulaValue crit) {
+        if (crit == null) { return v == null || v.kind == FValKind.Blank; }
+        if (crit.kind == FValKind.Number || crit.kind == FValKind.Bool) {
+            if (v == null || v.kind == FValKind.Blank) { return false; }
+            int cmp = 0;
+            FormulaValue err = FormulaLookup.CompareValues(crit, v, out cmp);
+            if (err != null) { return false; }
+            return cmp == 0;
+        }
+        if (crit.kind == FValKind.Blank) { return v == null || v.kind == FValKind.Blank; }
+        if (crit.kind == FValKind.Error) { return false; }
+        // 文本条件：运算符前缀 + 值。
+        string text = crit.text;
+        string op = "=";
+        string rest = text;
+        bool explicitEq = false;
+        if (text.Length >= 2 && (text.StartsWith(">=") || text.StartsWith("<=") || text.StartsWith("<>"))) {
+            op = text.Substring(0, 2);
+            rest = text.Substring(2);
+        } else if (text.Length >= 1 && (text[0] == 62 || text[0] == 60 || text[0] == 61)) {   // > < =
+            op = text.Substring(0, 1);
+            rest = text.Substring(1);
+            if (text[0] == 61) { explicitEq = true; }
+        }
+        // 值形态：数字 / TRUE/FALSE / 文本（可带通配）。
+        double num = 0.0;
+        bool isNum = NumText.TryParse(rest, out num);
+        bool isBoolText = false;
+        bool boolVal = false;
+        string up = rest.ToUpper();
+        if (up == "TRUE") { isBoolText = true; boolVal = true; }
+        if (up == "FALSE") { isBoolText = true; boolVal = false; }
+        if (op == "=") {
+            if (isNum) {
+                return v != null && v.kind == FValKind.Number && v.number == num;
+            }
+            if (isBoolText) {
+                return v != null && v.kind == FValKind.Bool && v.flag == boolVal;
+            }
+            // 文本相等（裸空串 "" 匹配 Blank 与公式空文本 ""；显式 "=" 仅匹配 Blank）；"*?~"/通配。
+            if (rest.IndexOf("*") >= 0 || rest.IndexOf("?") >= 0 || rest.IndexOf("~") >= 0) {
+                return v != null && v.kind == FValKind.Text && FormulaLookup.WildcardMatch(v.text.ToLower(), rest.ToLower());
+            }
+            if (rest.Length == 0) {
+                if (explicitEq) { return v == null || v.kind == FValKind.Blank; }
+                return v == null || v.kind == FValKind.Blank || (v.kind == FValKind.Text && v.text.Length == 0);
+            }
+            return v != null && v.kind == FValKind.Text && v.text.ToLower() == rest.ToLower();
+        }
+        if (op == "<>") {
+            if (isNum) { return v != null && !(v.kind == FValKind.Number && v.number == num); }
+            if (isBoolText) { return v != null && !(v.kind == FValKind.Bool && v.flag == boolVal); }
+            if (rest.Length == 0) { return v != null && v.kind != FValKind.Blank; }
+            if (rest.IndexOf("*") >= 0 || rest.IndexOf("?") >= 0 || rest.IndexOf("~") >= 0) {
+                return v != null && !(v.kind == FValKind.Text && FormulaLookup.WildcardMatch(v.text.ToLower(), rest.ToLower()));
+            }
+            return v != null && !(v.kind == FValKind.Text && v.text.ToLower() == rest.ToLower());
+        }
+        // 数值/文本序比较。
+        if (v == null || v.kind == FValKind.Blank) { return false; }
+        if (isNum) {
+            if (v.kind != FValKind.Number) { return false; }
+            if (op == ">") { return v.number > num; }
+            if (op == "<") { return v.number < num; }
+            if (op == ">=") { return v.number >= num; }
+            if (op == "<=") { return v.number <= num; }
+            return false;
+        }
+        if (v.kind != FValKind.Text) { return false; }
+        int cmp2 = FormulaEval.StrCompare(v.text.ToLower(), rest.ToLower());
+        if (op == ">") { return cmp2 > 0; }
+        if (op == "<") { return cmp2 < 0; }
+        if (op == ">=") { return cmp2 >= 0; }
+        if (op == "<=") { return cmp2 <= 0; }
+        return false;
+    }
+
+    private static bool ExactCellMatch(FormulaValue lookup, FormulaValue cell, out FormulaValue err) {
+        err = null;
+        if (lookup.kind == FValKind.Text && (lookup.text.IndexOf("*") >= 0 || lookup.text.IndexOf("?") >= 0 || lookup.text.IndexOf("~") >= 0)) {
+            return cell.kind == FValKind.Text && FormulaLookup.WildcardMatch(cell.text.ToLower(), lookup.text.ToLower());
+        }
+        int cmp = 0;
+        err = FormulaLookup.CompareValues(lookup, cell, out cmp);
+        return err == null && cmp == 0;
+    }
+
+    // ---- XLOOKUP / XMATCH ----
+
+    public static FormulaValue XLookup(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        if (a.Count < 3 || a.Count > 6) { return FormulaValue.Er(CellError.Value, "XLOOKUP 需要 3..6 参数"); }
+        FormulaValue lookup = a[0] == null ? FormulaValue.Blank() : a[0];
+        if (lookup.kind == FValKind.Range || lookup.kind == FValKind.Array) { lookup = FormulaEval.Scalarize(lookup, ctx); }
+        if (lookup.kind == FValKind.Error) { return lookup; }
+        if (!FormulaLookup.IsTableLike(a[1])) { return FormulaValue.Er(CellError.Value, "XLOOKUP 第 2 参须是区域或数组"); }
+        if (!FormulaLookup.IsTableLike(a[2])) { return FormulaValue.Er(CellError.Value, "XLOOKUP 第 3 参须是区域或数组"); }
+        FormulaValue lArr = a[1];
+        FormulaValue rArr = a[2];
+        int lRows = FormulaLookup.TableRowCount(lArr);
+        int lCols = FormulaLookup.TableColCount(lArr);
+        bool singleCol = lCols == 1;
+        bool singleRow = lRows == 1;
+        if (!singleCol && !singleRow) { return FormulaValue.Er(CellError.Value, "XLOOKUP 查找区域须单行或单列"); }
+        int len = singleCol ? lRows : lCols;
+        int rRows = FormulaLookup.TableRowCount(rArr);
+        int rCols = FormulaLookup.TableColCount(rArr);
+        int retLen = singleCol ? rRows : rCols;
+        if (retLen != len) { return FormulaValue.Er(CellError.Value, "XLOOKUP 返回区域长度不一致"); }
+        int matchMode = 0;
+        if (a.Count >= 5 && a[4] != null && a[4].kind != FValKind.Blank) {
+            FormulaValue mv = FormulaEval.ToNumber((a[4].kind == FValKind.Range || a[4].kind == FValKind.Array) ? FormulaEval.Scalarize(a[4], ctx) : a[4]);
+            if (mv.kind == FValKind.Error) { return mv; }
+            matchMode = (int)Math.Floor(mv.number);
+            if (matchMode != 0 && matchMode != (0 - 1) && matchMode != 1 && matchMode != 2) {
+                return FormulaValue.Er(CellError.Value, "XLOOKUP match_mode 非法");
+            }
+        }
+        int searchMode = 1;
+        if (a.Count >= 6 && a[5] != null && a[5].kind != FValKind.Blank) {
+            FormulaValue sv = FormulaEval.ToNumber((a[5].kind == FValKind.Range || a[5].kind == FValKind.Array) ? FormulaEval.Scalarize(a[5], ctx) : a[5]);
+            if (sv.kind == FValKind.Error) { return sv; }
+            searchMode = (int)Math.Floor(sv.number);
+            if (searchMode != 1 && searchMode != (0 - 1) && searchMode != 2 && searchMode != (0 - 2)) {
+                return FormulaValue.Er(CellError.Value, "XLOOKUP search_mode 非法");
+            }
+        }
+        int hitIdx = 0 - 1;
+        FormulaValue ferr = FormulaLookup.XFindIndex(lookup, lArr, singleCol, matchMode, searchMode, ctx, out hitIdx);
+        if (ferr != null) { return ferr; }
+        if (hitIdx < 0) {
+            if (a.Count >= 4 && a[3] != null && a[3].kind != FValKind.Blank) {
+                return (a[3].kind == FValKind.Range || a[3].kind == FValKind.Array) ? FormulaEval.Scalarize(a[3], ctx) : a[3];
+            }
+            return FormulaValue.Er(CellError.NA, "XLOOKUP 未命中");
+        }
+        // XLOOKUP 支持返回多列/多行整行/整列切片（Excel 365 动态数组语义）！
+        if (singleCol && rCols > 1) {
+            if (rCols > FormulaEval.MaxRangeIterateCells) {
+                if (rArr.kind == FValKind.Range) {
+                    RangeRef nr = rArr.range.Normalized();
+                    int tr = nr.minRow + hitIdx;
+                    return FormulaValue.Rng(rArr.rangeSheetId, RangeRef.Rect(tr, nr.minCol, tr, nr.maxCol));
+                }
+                return FormulaValue.Er(CellError.Calc, "XLOOKUP 结果规模超限");
+            }
+            List<FormulaValue> slice = new List<FormulaValue>();
+            for (int cc = 0; cc < rCols; cc = cc + 1) {
+                slice.Add(FormulaLookup.ReadTableAt(rArr, ctx, hitIdx, cc));
+            }
+            return FormulaValue.Arr(1, rCols, slice);
+        }
+        if (!singleCol && rRows > 1) {
+            if (rRows > FormulaEval.MaxRangeIterateCells) {
+                if (rArr.kind == FValKind.Range) {
+                    RangeRef nr = rArr.range.Normalized();
+                    int tc = nr.minCol + hitIdx;
+                    return FormulaValue.Rng(rArr.rangeSheetId, RangeRef.Rect(nr.minRow, tc, nr.maxRow, tc));
+                }
+                return FormulaValue.Er(CellError.Calc, "XLOOKUP 结果规模超限");
+            }
+            List<FormulaValue> slice = new List<FormulaValue>();
+            for (int rr = 0; rr < rRows; rr = rr + 1) {
+                slice.Add(FormulaLookup.ReadTableAt(rArr, ctx, rr, hitIdx));
+            }
+            return FormulaValue.Arr(rRows, 1, slice);
+        }
+        return singleCol ? FormulaLookup.ReadTableAt(rArr, ctx, hitIdx, 0) : FormulaLookup.ReadTableAt(rArr, ctx, 0, hitIdx);
+    }
+
+    public static FormulaValue XMatch(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        if (a.Count < 2 || a.Count > 4) { return FormulaValue.Er(CellError.Value, "XMATCH 需要 2..4 参数"); }
+        FormulaValue lookup = a[0] == null ? FormulaValue.Blank() : a[0];
+        if (lookup.kind == FValKind.Range || lookup.kind == FValKind.Array) { lookup = FormulaEval.Scalarize(lookup, ctx); }
+        if (lookup.kind == FValKind.Error) { return lookup; }
+        if (!FormulaLookup.IsTableLike(a[1])) { return FormulaValue.Er(CellError.Value, "XMATCH 第 2 参须是区域或数组"); }
+        FormulaValue lArr = a[1];
+        bool singleCol = FormulaLookup.TableColCount(lArr) == 1;
+        bool singleRow = FormulaLookup.TableRowCount(lArr) == 1;
+        if (!singleCol && !singleRow) { return FormulaValue.Er(CellError.Value, "XMATCH 查找区域须单行或单列"); }
+        int matchMode = 0;
+        if (a.Count >= 3 && a[2] != null && a[2].kind != FValKind.Blank) {
+            FormulaValue mv = FormulaEval.ToNumber((a[2].kind == FValKind.Range || a[2].kind == FValKind.Array) ? FormulaEval.Scalarize(a[2], ctx) : a[2]);
+            if (mv.kind == FValKind.Error) { return mv; }
+            matchMode = (int)Math.Floor(mv.number);
+            if (matchMode != 0 && matchMode != (0 - 1) && matchMode != 1 && matchMode != 2) {
+                return FormulaValue.Er(CellError.Value, "XMATCH match_mode 非法");
+            }
+        }
+        int searchMode = 1;
+        if (a.Count >= 4 && a[3] != null && a[3].kind != FValKind.Blank) {
+            FormulaValue sv = FormulaEval.ToNumber((a[3].kind == FValKind.Range || a[3].kind == FValKind.Array) ? FormulaEval.Scalarize(a[3], ctx) : a[3]);
+            if (sv.kind == FValKind.Error) { return sv; }
+            searchMode = (int)Math.Floor(sv.number);
+            if (searchMode != 1 && searchMode != (0 - 1) && searchMode != 2 && searchMode != (0 - 2)) {
+                return FormulaValue.Er(CellError.Value, "XMATCH search_mode 非法");
+            }
+        }
+        int hitIdx = 0 - 1;
+        FormulaValue ferr = FormulaLookup.XFindIndex(lookup, lArr, singleCol, matchMode, searchMode, ctx, out hitIdx);
+        if (ferr != null) { return ferr; }
+        if (hitIdx < 0) { return FormulaValue.Er(CellError.NA, "XMATCH 未命中"); }
+        return FormulaValue.Num((double)(hitIdx + 1));
+    }
+
+    private static int SortTypeRank(FValKind k) {
+        if (k == FValKind.Number) { return 0; }
+        if (k == FValKind.Text) { return 1; }
+        if (k == FValKind.Bool) { return 2; }
+        if (k == FValKind.Error) { return 3; }
+        return 4;
+    }
+
+    private static FormulaValue XFindIndex(FormulaValue lookup, FormulaValue lArr, bool singleCol,
+                                           int matchMode, int searchMode, FormulaEval.Ctx ctx, out int hitIdx) {
+        hitIdx = 0 - 1;
+        int len = singleCol ? FormulaLookup.TableRowCount(lArr) : FormulaLookup.TableColCount(lArr);
+        int effLen = len;
+        if (lArr.kind == FValKind.Range && lookup.kind != FValKind.Blank) {
+            Sheet sheet = ctx.doc.GetSheet(lArr.rangeSheetId);
+            int maxR = sheet != null ? sheet.maxRow : (0 - 1);
+            int maxC = sheet != null ? sheet.maxCol : (0 - 1);
+            if (singleCol) {
+                int usedLen = maxR - lArr.range.minRow + 1;
+                if (usedLen < 0) { usedLen = 0; }
+                if (usedLen < effLen) { effLen = usedLen; }
+            } else {
+                int usedLen = maxC - lArr.range.minCol + 1;
+                if (usedLen < 0) { usedLen = 0; }
+                if (usedLen < effLen) { effLen = usedLen; }
+            }
+        }
+        if (effLen <= 0) { return null; }
+        // 真 O(log N) 二分查找分支：search_mode == 2（升序）或 -2（降序），通配符模式除外。
+        if ((searchMode == 2 || searchMode == (0 - 2)) && matchMode != 2) {
+            bool asc = searchMode == 2;
+            int lo = 0;
+            int hi = effLen - 1;
+            int bestIdx = 0 - 1;
+            int lkRank = FormulaLookup.SortTypeRank(lookup.kind);
+            while (lo <= hi) {
+                int mid = lo + (hi - lo) / 2;
+                FormulaValue cell = singleCol
+                    ? FormulaLookup.ReadTableAt(lArr, ctx, mid, 0)
+                    : FormulaLookup.ReadTableAt(lArr, ctx, 0, mid);
+                if (cell == null) { cell = FormulaValue.Blank(); }
+                int cmp = 0;
+                bool sameKind = cell.kind == lookup.kind;
+                if (sameKind) {
+                    FormulaValue cerr = FormulaLookup.CompareValues(lookup, cell, out cmp);
+                    if (cerr != null) { return cerr; }
+                } else {
+                    int ckRank = FormulaLookup.SortTypeRank(cell.kind);
+                    cmp = lkRank < ckRank ? (0 - 1) : 1;
+                }
+                if (sameKind && cmp == 0) {
+                    hitIdx = mid;
+                    return null;
+                }
+                if (sameKind) {
+                    if (matchMode == (0 - 1) && cmp > 0) { bestIdx = mid; }
+                    else if (matchMode == 1 && cmp < 0) { bestIdx = mid; }
+                }
+                if (asc) {
+                    if (cmp < 0) { hi = mid - 1; }
+                    else { lo = mid + 1; }
+                } else {
+                    if (cmp < 0) { lo = mid + 1; }
+                    else { hi = mid - 1; }
+                }
+            }
+            if (bestIdx >= 0) { hitIdx = bestIdx; }
+            return null;
+        }
+        if (lArr.kind == FValKind.Range && matchMode == 0 && searchMode == 1) {
+            int i0 = singleCol ? lArr.range.minRow : lArr.range.minCol;
+            int fixedCoord = singleCol ? lArr.range.minCol : lArr.range.minRow;
+            int cached = FormulaLookup.TryCachedExactLookup(ctx, lArr.rangeSheetId, singleCol, fixedCoord, i0, i0 + effLen - 1, lookup);
+            if (cached >= 0 - 1) {
+                hitIdx = cached >= 0 ? (cached - i0) : (0 - 1);
+                return null;
+            }
+        }
+        bool rev = searchMode < 0;
+        int start = rev ? (effLen - 1) : 0;
+        int end = rev ? (0 - 1) : effLen;
+        int step = rev ? (0 - 1) : 1;
+        int bestIdx = 0 - 1;
+        FormulaValue bestVal = null;
+        string lookupPat = "";
+        if (matchMode == 2) {
+            FormulaValue lt = FormulaEval.ToText(lookup);
+            if (lt.kind == FValKind.Error) { return lt; }
+            lookupPat = lt.text.ToLower();
+        }
+        for (int idx = start; idx != end; idx = idx + step) {
+            FormulaValue cell = singleCol
+                ? FormulaLookup.ReadTableAt(lArr, ctx, idx, 0)
+                : FormulaLookup.ReadTableAt(lArr, ctx, 0, idx);
+            if (cell == null) { cell = FormulaValue.Blank(); }
+            if (cell.kind == FValKind.Error) { continue; }
+            if (cell.kind == FValKind.Blank && lookup.kind != FValKind.Blank) { continue; }
+            if (matchMode == 2) {
+                if (cell.kind == FValKind.Text && FormulaLookup.WildcardMatch(cell.text.ToLower(), lookupPat)) {
+                    hitIdx = idx;
+                    return null;
+                }
+                continue;
+            }
+            if (cell.kind != lookup.kind) { continue; }
+            int cmp = 0;
+            FormulaValue cerr = FormulaLookup.CompareValues(lookup, cell, out cmp);
+            if (cerr != null) { return cerr; }
+            if (cmp == 0) {
+                hitIdx = idx;
+                return null;
+            }
+            if (matchMode == (0 - 1) && cmp > 0) {
+                if (bestIdx < 0) { bestIdx = idx; bestVal = cell; }
+                else {
+                    int bcmp = 0;
+                    FormulaLookup.CompareValues(cell, bestVal, out bcmp);
+                    if (bcmp > 0) { bestIdx = idx; bestVal = cell; }
+                }
+            } else if (matchMode == 1 && cmp < 0) {
+                if (bestIdx < 0) { bestIdx = idx; bestVal = cell; }
+                else {
+                    int bcmp = 0;
+                    FormulaLookup.CompareValues(cell, bestVal, out bcmp);
+                    if (bcmp < 0) { bestIdx = idx; bestVal = cell; }
+                }
+            }
+        }
+        if (bestIdx >= 0) { hitIdx = bestIdx; }
+        return null;
+    }
+
+    // 通配符匹配（* 任意串、? 任意单字符、~ 转义；其余按字面；输入已小写）。
+    // 线性双指针通配符匹配：O(N*M) 最坏复杂度（彻底消除指数级 ReDoS），且 '?' 与 '~' 按 UTF-8 完整码点步进。
+    public static bool WildcardMatch(string text, string pattern) {
+        string t = text != null ? text : "";
+        string p = pattern != null ? pattern : "";
+        int ti = 0;
+        int pi = 0;
+        int starP = 0 - 1;
+        int starT = 0;
+        int tLen = t.Length;
+        int pLen = p.Length;
+        int[] cpBuf = new int[1];
+        while (ti < tLen) {
+            if (pi < pLen && p[pi] == 42) {                   // '*'
+                starP = pi;
+                starT = ti;
+                pi = pi + 1;
+                continue;
+            }
+            if (pi < pLen && p[pi] == 63) {                   // '?' 匹配一个完整 UTF-8 码点
+                int used = Encoding.DecodeCodePoint(t, ti, cpBuf);
+                if (used <= 0) { used = 1; }
+                ti = ti + used;
+                pi = pi + 1;
+                continue;
+            }
+            if (pi < pLen && p[pi] == 126 && pi + 1 < pLen) { // '~' 按完整码点精确转义匹配
+                int pUsed = Encoding.DecodeCodePoint(p, pi + 1, cpBuf);
+                if (pUsed <= 0) { pUsed = 1; }
+                int pCp = cpBuf[0];
+                int tUsed = Encoding.DecodeCodePoint(t, ti, cpBuf);
+                if (tUsed <= 0) { tUsed = 1; }
+                int tCp = cpBuf[0];
+                if (pCp == tCp) {
+                    pi = pi + 1 + pUsed;
+                    ti = ti + tUsed;
+                    continue;
+                }
+            } else if (pi < pLen && p[pi] == t[ti]) {
+                pi = pi + 1;
+                ti = ti + 1;
+                continue;
+            }
+            if (starP >= 0) {
+                // '*' 吞进文本中的一个完整 UTF-8 码点并回退模式到 '*' 之后
+                int skip = Encoding.DecodeCodePoint(t, starT, cpBuf);
+                if (skip <= 0) { skip = 1; }
+                starT = starT + skip;
+                ti = starT;
+                pi = starP + 1;
+                continue;
+            }
+            return false;
+        }
+        while (pi < pLen && p[pi] == 42) { pi = pi + 1; }
+        return pi == pLen;
+    }
+
+    // 值比较（委托 FormulaEval.Compare 保持全引擎单一比较口径）。
+    public static FormulaValue CompareValues(FormulaValue a, FormulaValue b, out int cmp) {
+        return FormulaEval.Compare(a, b, out cmp);
+    }
+}

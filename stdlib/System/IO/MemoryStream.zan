@@ -1,0 +1,262 @@
+using System;
+using System.Interop;
+
+namespace System.IO;
+
+// 基于可增长堆外缓冲区的 Stream：读写共用游标，写超末尾自动扩容，Length 记录最高水位，Close 释放内存。
+public class MemoryStream : Stream {
+    nint data;
+    int capacity;
+    int length;
+    int pos;
+    bool closed;
+
+    // 构造空流（默认分配 256 字节初始缓冲区）。
+    public MemoryStream() {
+        this.capacity = 256;
+        this.data = NativeMemory.Alloc(this.capacity);
+        if (this.data == 0) {
+            this.capacity = 0;
+            throw new IOException("MemoryStream: out of memory allocating 256 bytes");
+        }
+        this.length = 0;
+        this.pos = 0;
+        this.closed = false;
+    }
+
+    // 指定初始容量构造空流。
+    public MemoryStream(int initialCapacity) {
+        int cap = initialCapacity;
+        if (cap < 16) { cap = 16; }
+        this.capacity = cap;
+        this.data = NativeMemory.Alloc(cap);
+        if (this.data == 0) {
+            this.capacity = 0;
+            throw new IOException("MemoryStream: out of memory allocating "
+                + cap + " bytes");
+        }
+        this.length = 0;
+        this.pos = 0;
+        this.closed = false;
+    }
+
+    // 基于托管字节数组初始化流。
+    public MemoryStream(byte[] bytes) {
+        int cap = bytes != null ? bytes.Length : 0;
+        if (cap < 16) { cap = 16; }
+        this.capacity = cap;
+        this.data = NativeMemory.Alloc(cap);
+        if (this.data == 0) {
+            this.capacity = 0;
+            throw new IOException("MemoryStream: out of memory allocating "
+                + cap + " bytes");
+        }
+        this.length = 0;
+        this.pos = 0;
+        this.closed = false;
+        if (bytes != null && bytes.Length > 0) {
+            NativeMemory.Copy(this.data, (nint)bytes, bytes.Length);
+            this.length = bytes.Length;
+        }
+    }
+
+    // 给定初始容量的空可写流。
+    public static MemoryStream Alloc(int initialCapacity) {
+        return new MemoryStream(initialCapacity);
+    }
+
+    // 基于 `s` 字节副本的流，位置为 0
+    // （二进制安全：内嵌 NUL 字节会保留）。
+    public static MemoryStream FromStr(string s) {
+        if (s == null) {
+            return MemoryStream.Alloc(16);
+        }
+        int n = s.Length;
+        int cap = n < 2147483647 ? n + 1 : 2147483647;
+        MemoryStream ms = MemoryStream.Alloc(cap);
+        if (n > 0) {
+            NativeMemory.PutString(ms.data, 0, s, n);
+            ms.length = n;
+        }
+        return ms;
+    }
+
+    // 基于原始地址处 `count` 字节副本的流。
+    public static MemoryStream FromRaw(nint src, int count) {
+        if (src == 0 || count <= 0) {
+            return MemoryStream.Alloc(16);
+        }
+        int cap = count < 2147483647 ? count + 1 : 2147483647;
+        MemoryStream ms = MemoryStream.Alloc(cap);
+        NativeMemory.Copy(ms.data, src, count);
+        ms.length = count;
+        return ms;
+    }
+
+    // 目前已写入的字节，以二进制安全字符串返回。
+    public string ToStr() {
+        if (this.closed || this.length <= 0 || this.data == 0) { return ""; }
+        return NativeMemory.GetString(this.data, 0, this.length);
+    }
+
+    // 将整个流内容提取为独立的托管字节数组
+    public byte[] ToArray() {
+        if (this.closed || this.length <= 0 || this.data == 0) {
+            return new byte[0];
+        }
+        byte[] arr = new byte[this.length];
+        NativeMemory.Copy((nint)arr, this.data, this.length);
+        return arr;
+    }
+
+    // 直接零分配单字节读取，流结束返回 -1。
+    public override int ReadByte() {
+        if (this.closed || this.capacity == 0 || this.pos >= this.length) { return -1; }
+        int v = new Span<byte>(this.data + (nint)this.pos, 1)[0] & 255;
+        this.pos = this.pos + 1;
+        return v;
+    }
+
+    // 直接零分配单字节写入（必要时扩容）。
+    public override void WriteByte(int b) {
+        if (this.closed) {
+            throw new ObjectDisposedException("MemoryStream");
+        }
+        long end = (long)this.pos + 1;
+        if (end > 2147483647L) {
+            throw new ArgumentException("MemoryStream: write would exceed the 2 GiB limit");
+        }
+        this.Grow((int)end);
+        if (this.pos > this.length) {
+            NativeMemory.Fill(this.data + (nint)this.length, 0, this.pos - this.length);
+        }
+        new Span<byte>(this.data + (nint)this.pos, 1)[0] = (byte)(b & 255);
+        this.pos = this.pos + 1;
+        if (this.pos > this.length) {
+            this.length = this.pos;
+        }
+    }
+
+    // 底层缓冲区地址，用于零拷贝 FFI。写入导致缓冲区增长后
+    // 以及 Close 之后失效。
+    public nint Raw() { return this.data; }
+
+    // 扩容到至少 needed 字节（倍增策略）；分配失败或越过 2 GiB 上限抛 IOException。
+    void Grow(int needed) {
+        if (this.closed) {
+            throw new ObjectDisposedException("MemoryStream");
+        }
+        if (needed <= this.capacity) { return; }
+        long cap = this.capacity;
+        if (cap < 16) { cap = 16; }
+        while (cap < (long)needed) {
+            cap = cap * 2L;
+            if (cap > 2147483647L) {
+                cap = 2147483647L;
+                break;
+            }
+        }
+        if (cap < (long)needed) {
+            throw new IOException("MemoryStream: cannot grow beyond the 2 GiB limit");
+        }
+        nint bigger = NativeMemory.Alloc((int)cap);
+        if (bigger == 0) {
+            throw new IOException("MemoryStream: out of memory growing to "
+                + cap + " bytes");
+        }
+        if (this.length > 0 && this.data != 0) {
+            NativeMemory.Copy(bigger, this.data, this.length);
+        }
+        if (this.capacity > 0 && this.data != 0) {
+            NativeMemory.Free(this.data);
+        }
+        this.data = bigger;
+        this.capacity = (int)cap;
+    }
+
+    // 未 Close 时为 true。
+    public override bool CanRead() { return !this.closed && this.capacity > 0; }
+
+    // 未 Close 时为 true。
+    public override bool CanWrite() { return !this.closed && this.capacity > 0; }
+
+    // 未 Close 时为 true。
+    public override bool CanSeek() { return !this.closed && this.capacity > 0; }
+
+    // 已写入的最高水位字节数。
+    public override long Length() { return this.length; }
+
+    // 当前读写位置。
+    public override long Position() { return this.pos; }
+
+    // origin: 0=开头 1=当前 2=末尾；目标钳制到 >= 0，超过 int.MaxValue 抛 ArgumentException。
+    public override long Seek(long offset, int origin) {
+        long target = offset;
+        if (origin == 1) { target = this.pos + offset; }
+        else if (origin == 2) { target = this.length + offset; }
+        if (target < 0) { target = 0; }
+        if (target > 2147483647L) {
+            throw new ArgumentException("MemoryStream: seek position beyond int.MaxValue");
+        }
+        this.pos = (int)target;
+        return this.pos;
+    }
+
+    // 清空内容并回到开头；保留缓冲区。
+    public void Clear() {
+        this.length = 0;
+        this.pos = 0;
+    }
+
+    // 读取最多 count 字节到 buf，返回实际读取数（末尾为 0）。
+    public override int ReadInto(nint buf, int count) {
+        if (this.closed || this.capacity == 0 || buf == 0 || count <= 0) { return 0; }
+        int avail = this.length - this.pos;
+        if (avail <= 0) { return 0; }
+        int n = count;
+        if (n > avail) { n = avail; }
+        NativeMemory.Copy(buf, this.data + (nint)this.pos, n);
+        this.pos = this.pos + n;
+        return n;
+    }
+
+    // 从 buf 追加 count 字节（必要时扩容），推进位置与最高水位；超过 2 GiB 上限抛 ArgumentException。
+    public override int WriteFrom(nint buf, int count) {
+        if (this.closed) {
+            throw new ObjectDisposedException("MemoryStream");
+        }
+        if (buf == 0 || count <= 0) { return 0; }
+        long end = (long)this.pos + (long)count;
+        if (end > 2147483647L) {
+            throw new ArgumentException("MemoryStream: write would exceed the 2 GiB limit");
+        }
+        this.Grow((int)end);
+        if (this.pos > this.length) {
+            NativeMemory.Fill(this.data + (nint)this.length, 0, this.pos - this.length);
+        }
+        NativeMemory.Copy(this.data + (nint)this.pos, buf, count);
+        this.pos = this.pos + count;
+        if (this.pos > this.length) {
+            this.length = this.pos;
+        }
+        return count;
+    }
+
+    public override void Flush() { }
+
+    // 释放缓冲区；重复调用安全。
+    public override void Close() {
+        this.closed = true;
+        if (this.capacity > 0 && this.data != 0) {
+            NativeMemory.Free(this.data);
+            this.data = 0;
+            this.capacity = 0;
+            this.length = 0;
+            this.pos = 0;
+        }
+    }
+
+    public override void Dispose() {
+        this.Close();
+    }
+}

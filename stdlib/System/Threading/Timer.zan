@@ -1,0 +1,283 @@
+using System;
+
+namespace System.Threading;
+
+// 周期定时器：Start 注册到共享定时器线程（按最近到期时间事件驱动等待，零固定轮询），Stop 注销。
+// 回调在共享线程上执行，应保持简短或转交其他线程。
+[ThreadSafe]
+public class Timer : IDisposable {
+    int intervalMs;
+    ThreadStart callback;
+    bool running;
+    int tickCount;
+    int pendingTicks;
+    long nextDue;  // 下次触发单调毫秒（Stopwatch.GetMilliseconds()）
+
+    // 创建每隔 intervalMs 毫秒触发一次 callback 的定时器（Start 前不启动）。
+    public Timer(int intervalMs, ThreadStart callback) {
+        this.intervalMs = intervalMs;
+        this.callback = callback;
+        this.running = false;
+        this.tickCount = 0;
+        this.pendingTicks = 0;
+        this.nextDue = 0;
+    }
+
+    // 启动定时器。已在运行时为无操作。
+    // 定时器处于运行状态时返回 true。
+    public bool Start() {
+        Mutex.Lock(Timer.lockHandle);
+        if (this.running) {
+            Mutex.Unlock(Timer.lockHandle);
+            return true;
+        }
+        if (this.intervalMs < 1) {
+            Mutex.Unlock(Timer.lockHandle);
+            return false;
+        }
+        this.running = true;
+        this.nextDue = Timer.Now() + this.intervalMs;
+        Timer.timers.Add(this);
+        bool startPump = !Timer.pumpRunning;
+        if (startPump) {
+            Timer.pumpRunning = true;
+        } else {
+            Timer.WakePumpLocked();
+        }
+        Mutex.Unlock(Timer.lockHandle);
+        if (startPump) {
+            if (!Thread.Start(Timer.Pump)) {
+                Mutex.Lock(Timer.lockHandle);
+                Timer.pumpRunning = false;
+                this.running = false;
+                if (Timer.timers != null) {
+                    for (int i = 0; i < Timer.timers.Count; i = i + 1) {
+                        if (Timer.timers[i] == this) {
+                            Timer.timers.RemoveAt(i);
+                            break;
+                        }
+                    }
+                }
+                Timer.NotifyDrainWaitersLocked();
+                Mutex.Unlock(Timer.lockHandle);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 停止定时器并注销它。正在进行的 tick（如有）
+    // 会执行完；后续 tick 不再触发。未运行时为无操作。
+    public void Stop() {
+        Mutex.Lock(Timer.lockHandle);
+        if (!this.running) {
+            Mutex.Unlock(Timer.lockHandle);
+            return;
+        }
+        this.running = false;
+        if (Timer.timers != null) {
+            int i = 0;
+            while (i < Timer.timers.Count) {
+                if (Timer.timers[i] == this) {
+                    Timer.timers.RemoveAt(i);
+                    break;
+                }
+                i = i + 1;
+            }
+        }
+        if (Timer.pumpRunning && (Timer.timers == null || Timer.timers.Count == 0)) {
+            Timer.WakePumpLocked();
+        }
+        Mutex.Unlock(Timer.lockHandle);
+    }
+
+    // 释放定时器资源（停止触发）。
+    public void Dispose() {
+        this.Stop();
+    }
+    // 停止并等待已选中的回调结束。最后一个定时器还会等待
+    // 共享泵释放临时回调批次并退出，适合异步 finally/进程退出前使用。
+    // 不在回调内同步等待自身；回调内可继续使用 Stop。不要在本次
+    // StopAsync 完成前重启同一个定时器。
+    public async void StopAsync() {
+        this.Stop();
+        if (this.IsDrained()) { return; }
+        Gate g = new Gate();
+        Mutex.Lock(Timer.lockHandle);
+        if (Timer.drainWaiters == null) { Timer.drainWaiters = new List<Gate>(); }
+        Timer.drainWaiters.Add(g);
+        Mutex.Unlock(Timer.lockHandle);
+        try {
+            while (!this.IsDrained()) {
+                // 使用有界超时注册运行时定时器保活（避免仅剩等待 OS 泵线程的协程时调度器误判空闲提前退出），
+                // 正常路径仍由 NotifyDrainWaitersLocked -> SignalAll() 事件驱动即时唤醒。
+                await g.Wait(60000);
+            }
+        } finally {
+            Mutex.Lock(Timer.lockHandle);
+            if (Timer.drainWaiters != null) {
+                for (int i = Timer.drainWaiters.Count - 1; i >= 0; i = i - 1) {
+                    if (Timer.drainWaiters[i] == g) {
+                        Timer.drainWaiters.RemoveAt(i);
+                        break;
+                    }
+                }
+            }
+            Mutex.Unlock(Timer.lockHandle);
+            g.Close();
+        }
+    }
+
+    private bool IsDrained() {
+        Mutex.Lock(Timer.lockHandle);
+        bool done = this.pendingTicks == 0 &&
+            (Timer.timers == null || Timer.timers.Count > 0 || !Timer.pumpRunning);
+        Mutex.Unlock(Timer.lockHandle);
+        return done;
+    }
+
+    // 自 Start（或上次 Reset）以来已选中的 tick 数。
+    public int TickCount() {
+        Mutex.Lock(Timer.lockHandle);
+        int c = this.tickCount;
+        Mutex.Unlock(Timer.lockHandle);
+        return c;
+    }
+
+    // 将 tick 计数器重置为零。
+    public void Reset() {
+        Mutex.Lock(Timer.lockHandle);
+        this.tickCount = 0;
+        Mutex.Unlock(Timer.lockHandle);
+    }
+
+    // 定时器运行期间（Start 与 Stop 之间）为 true。
+    public bool IsRunning() {
+        Mutex.Lock(Timer.lockHandle);
+        bool r = this.running;
+        Mutex.Unlock(Timer.lockHandle);
+        return r;
+    }
+
+    // 在持有 lockHandle 时唤醒所有等待 StopAsync 排空的协程。
+    private static void NotifyDrainWaitersLocked() {
+        if (Timer.drainWaiters != null) {
+            for (int i = 0; i < Timer.drainWaiters.Count; i = i + 1) {
+                Timer.drainWaiters[i].SignalAll();
+            }
+        }
+    }
+
+    // 在持有 lockHandle 时唤醒共享泵，确保二元信号量语义（最多挂起 1 个许可）。
+    private static void WakePumpLocked() {
+        if (!Timer.wakePending && Timer.wakeSem != 0) {
+            Timer.wakePending = true;
+            Semaphore.Release(Timer.wakeSem);
+        }
+    }
+
+    // 共享泵的一个同步批次：
+    //   返回 < 0 表示注册表已空、泵线程退出；
+    //   返回 == 0 表示本轮执行了回调，立即复核下一到期时间（不引入人工延迟）；
+    //   返回 > 0 表示距最近到期定时器的精确等待毫秒数（无到期时不分配 due 列表）。
+    private static int PumpBatch() {
+        Mutex.Lock(Timer.lockHandle);
+        if (Timer.timers == null || Timer.timers.Count == 0) {
+            if (Timer.wakePending && Timer.wakeSem != 0) {
+                Semaphore.WaitFor(Timer.wakeSem, 0);
+                Timer.wakePending = false;
+            }
+            Timer.pumpRunning = false;
+            Timer.NotifyDrainWaitersLocked();
+            Mutex.Unlock(Timer.lockHandle);
+            return -1;
+        }
+        long now = Timer.Now();
+        List<Timer> due = Timer.dueScratch;
+        due.Clear();
+        long minWait = 60000L;
+        int i = Timer.timers.Count - 1;
+        while (i >= 0) {
+            Timer t = Timer.timers[i];
+            if (t.running) {
+                if (now >= t.nextDue) {
+                    t.nextDue = now + t.intervalMs;
+                    t.tickCount = t.tickCount + 1;
+                    t.pendingTicks = t.pendingTicks + 1;
+                    due.Add(t);
+                } else {
+                    long rem = t.nextDue - now;
+                    if (rem < minWait) { minWait = rem; }
+                }
+            }
+            i = i - 1;
+        }
+        Mutex.Unlock(Timer.lockHandle);
+        if (due.Count == 0) {
+            if (minWait < 1L) { minWait = 1L; }
+            return (int)minWait;
+        }
+        int j = due.Count - 1;
+        while (j >= 0) {
+            Timer t = due[j];
+            try {
+                bool stillRunning = false;
+                Mutex.Lock(Timer.lockHandle);
+                stillRunning = t.running;
+                Mutex.Unlock(Timer.lockHandle);
+                if (stillRunning && t.callback != null) { t.callback(); }
+            } catch (Exception e) {
+                TaskScheduler.PublishFailure(t, e, "timer");
+            } catch {
+                TaskScheduler.PublishFailure(t, new Exception("Timer callback threw a non-Exception value"), "timer");
+            } finally {
+                due.RemoveAt(j);
+                Mutex.Lock(Timer.lockHandle);
+                t.pendingTicks = t.pendingTicks - 1;
+                if (t.pendingTicks == 0) { Timer.NotifyDrainWaitersLocked(); }
+                Mutex.Unlock(Timer.lockHandle);
+            }
+            j = j - 1;
+        }
+        return 0;
+    }
+
+    // 共享泵线程体：按最近到期时间事件驱动阻塞，Start/Stop 立即唤醒；最后一个 StopAsync 等其退出。
+    private static void Pump() {
+        while (true) {
+            int waitMs = Timer.PumpBatch();
+            if (waitMs < 0) { break; }
+            if (waitMs > 0) {
+                if (Timer.wakeSem != 0) {
+                    bool signaled = Semaphore.WaitFor(Timer.wakeSem, waitMs);
+                    if (signaled) {
+                        Mutex.Lock(Timer.lockHandle);
+                        Timer.wakePending = false;
+                        Mutex.Unlock(Timer.lockHandle);
+                    }
+                } else {
+                    Thread.Sleep(waitMs);
+                }
+            }
+        }
+    }
+
+    // 获取当前单调时间戳（毫秒）。使用根命名空间的 Stopwatch，避免引入多余依赖。
+    private static long Now() {
+        return Stopwatch.GetMilliseconds();
+    }
+
+    static List<Timer> timers = new List<Timer>();
+    static List<Timer> dueScratch = new List<Timer>();
+    static List<Gate> drainWaiters = null;
+    static bool pumpRunning = false;
+    static bool wakePending = false;
+    static nint lockHandle;
+    static nint wakeSem;
+
+    // 静态初始化：创建注册表互斥锁与泵唤醒信号量。
+    static Timer() {
+        Timer.lockHandle = Mutex.Create();
+        Timer.wakeSem = Semaphore.Create(0, 1);
+    }
+}

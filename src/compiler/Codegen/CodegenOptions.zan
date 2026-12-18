@@ -1,0 +1,159 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+
+namespace Zan.Compiler.Codegen;
+
+/// <summary>Configuration options for LLVM in-process IR, bitcode, and native object emission from MIR.</summary>
+public class CodegenOptions {
+    public int OptLevel;
+    public bool OptimizeForSize;
+    public bool MinSize;
+    public string EmitObjPath;
+    public string EmitIrPath;
+    public bool EmitIrStdout;
+    public string EmitBcPath;
+    public bool VerifyModule;
+    /// One-shot driver only. The link plan must already include MIR runtime requirements.
+    /// After emission the caller may only use function metadata, symbols and the interner.
+    public bool ConsumeMir;
+    public bool EmitDebugInfo;
+    public bool CheckLeaks;
+    public bool ArcGuard;
+    public bool StrictRuntime;
+    public string TargetTriple;
+    public string TargetCpu;
+    public string TargetFeatures;
+    public string CpuProfile;
+    public bool FpContract;
+    public bool RelocPic;
+    public List<string> EmbedSpecs;
+    /// Parallel to EmbedSpecs: "" = whole spec; else comma list of the only top-level
+    /// subdirectories a directory spec keeps (package [embed] filter/baseline).
+    public List<string> EmbedFilters;
+    public HashSet<string> StubbedExternLibs;
+    /// Shared-library output: keep every reflection method thunk for outside callers.
+    public bool EmitLib;
+    public bool EmitArchive;
+    public bool PreferHighPerformanceGpu;
+    /// Publish mode: enables embedded-resource compression and stream XOR encryption.
+    public bool Publish;
+    /// Explicit `--runtime-checks` CLI override (keeps per-variable diagnostic names in `--publish`).
+    public bool RuntimeChecksExplicit;
+    /// Opt-in XOR string literal obfuscation (--obfuscate-strings) with startup deobfuscator.
+    public bool ObfuscateStrings;
+    /// Library output (--emit-lib): the user's own source files. Their public static methods of
+    /// non-generic classes/structs are exported under the C name Type_Method; everything else
+    /// (stdlib, packages, runtime) stays internal to the library.
+    public List<string> LibExportSources;
+    public SourceMap SourceMap;
+    /// Codegen units: 1 = single module (default), 0 = automatic by module size, N = exactly N.
+    public int CodegenUnits;
+    /// Set by EmitObject when sharding ran: extra object files (beyond EmitObjPath) to link.
+    public List<string> ShardObjPaths;
+    /// Optional content-addressed cache directory for per-unit incremental object reuse.
+    public string CacheDir;
+    public string CacheSchemaVersion;
+
+    public CodegenOptions() {
+        this.OptLevel = 2;
+        this.OptimizeForSize = false;
+        this.MinSize = false;
+        this.EmitObjPath = "";
+        this.CodegenUnits = 1;
+        this.ShardObjPaths = new List<string>();
+        this.CacheDir = "";
+        this.CacheSchemaVersion = "";
+        this.EmitIrPath = "";
+        this.EmitIrStdout = false;
+        this.EmitBcPath = "";
+        this.VerifyModule = true;
+        this.EmitDebugInfo = false;
+        this.CheckLeaks = false;
+        this.ArcGuard = false;
+        this.StrictRuntime = false;
+        this.TargetTriple = "";
+        this.TargetCpu = "";
+        this.TargetFeatures = "";
+        this.CpuProfile = "";
+        this.FpContract = false;
+        this.RelocPic = false;
+        this.EmbedSpecs = new List<string>();
+        this.EmbedFilters = new List<string>();
+        this.StubbedExternLibs = new HashSet<string>();
+        this.EmitLib = false;
+        this.PreferHighPerformanceGpu = false;
+        this.Publish = false;
+        this.RuntimeChecksExplicit = false;
+        this.ObfuscateStrings = false;
+        this.LibExportSources = new List<string>();
+        this.SourceMap = null;
+    }
+
+    public string GetPassPipeline() {
+        string envPipe = Environment.GetEnvironmentVariable("ZAN_OPT_PIPELINE");
+        if (envPipe != null && envPipe.Length > 0) {
+            if (this.OptLevel > 0 || this.OptimizeForSize || Environment.GetEnvironmentVariable("ZAN_SHARD_OPT") == "1") {
+                return envPipe;
+            }
+        }
+        // -Os is the O2 pipeline plus a per-function `optsize` attribute (MirCodegen): LLVM 23
+        // rejects default<Os>, and per-function levels let runtime code compiled into the
+        // program (--runtime-from-source) keep the -O2 its prebuilt object is built with.
+        // Prepend globaldce before CGSCC/SROA/InstCombine so unreferenced internal stdlib and
+        // runtime-from-source bodies are eliminated in ~20ms before scalarization blows up memory/time.
+        if (this.MinSize) {
+            return "globaldce,default<Oz>,global-merge-func,mergefunc,constmerge";
+        }
+        if (this.OptimizeForSize) {
+            return "globaldce,default<O2>,global-merge-func,mergefunc,constmerge";
+        }
+        if (this.OptLevel <= 0) {
+            return "";
+        }
+        if (this.OptLevel == 1) {
+            return "globaldce,default<O1>";
+        }
+        if (this.OptLevel >= 3) {
+            return "globaldce,default<O3>";
+        }
+        return "globaldce,default<O2>";
+    }
+
+    /// Process-global LLVM flags for this compile (LlvmLib.ApplyCommandLineOptionsOnce).
+    /// Speed levels (-O2/-O3, --publish --release) turn on non-trivial loop unswitching,
+    /// which default<O2> leaves off: it versions a loop on an invariant condition, so a
+    /// null-receiver guard on a loop-invariant local (`l[i]` with `l` a parameter) is
+    /// tested once before the loop instead of every iteration, and the non-null copy can
+    /// vectorize. Size levels (-Os/-Oz, plain --publish) skip it: it duplicates loops.
+    /// A non-empty ZAN_LLVM_FLAGS (space-separated; "none" = no flags) replaces the default
+    /// list, like ZAN_OPT_PIPELINE does for the pipeline: for A/B runs and as an escape hatch.
+    public List<string> LlvmCommandLineFlags() {
+        List<string> flags = new List<string>();
+        string envFlags = Environment.GetEnvironmentVariable("ZAN_LLVM_FLAGS");
+        if (envFlags != null && envFlags.Length > 0) {
+            List<string> parts = envFlags.Split(' ');
+            for (int i = 0; i < parts.Count; i = i + 1) {
+                if (parts[i].Length > 0 && parts[i] != "none") { flags.Add(parts[i]); }
+            }
+            return flags;
+        }
+        if (this.OptLevel >= 2 && !this.OptimizeForSize && !this.MinSize) {
+            flags.Add("-enable-nontrivial-unswitch");
+        }
+        return flags;
+    }
+
+    /// Fallback pipeline when a host LLVM version (e.g. Homebrew LLVM 23) rejects
+    /// `default<Oz>` or `default<Os>`; returns "" when no size-level substitution applies.
+    public static string FallbackSizePipeline(string pipeline) {
+        if (pipeline == null || pipeline.Length == 0) { return ""; }
+        if (pipeline.IndexOf("default<Oz>") >= 0) {
+            return pipeline.Replace("default<Oz>", "default<O2>");
+        }
+        if (pipeline.IndexOf("default<Os>") >= 0) {
+            return pipeline.Replace("default<Os>", "default<O2>");
+        }
+        return "";
+    }
+}

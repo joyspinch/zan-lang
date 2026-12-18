@@ -1,0 +1,183 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Widget;
+namespace Zan.Gui.Widget.Layer;
+
+// One loop registration and one bounded set of cards per window.
+internal class MessageStack : Control, AppLoopParticipant, AppLoopStopped {
+    private weak App ownerApp;
+    private weak AppLoopRegistration registration;
+    private weak Control returnFocus;
+    private int dpi;
+    private int themeGen;
+    private weak StyleSheet sheet;
+    private bool arranging;
+
+    private MessageStack(App app) : base("message-stack") {
+        ownerApp = app;
+        this.UseApp(app);
+        registration = app.RegisterLoopParticipant(app, this);
+    }
+    public override bool DismissOnOutsideClick() { return false; }
+    public override bool SelfManagesOverlayLayout() { return true; }
+    protected override Control HitTestCore(int x, int y, int pointerType, List<Control> excludedSubtrees) {
+        Control hit = base.HitTestCore(x, y, pointerType, excludedSubtrees);
+        return hit == this ? null : hit;
+    }
+    internal static void Publish(App app, MessageToast toast) {
+        MessageStack stack = app.overlayHost.FeedbackRoot() as MessageStack;
+        if (stack == null) {
+            stack = new MessageStack(app);
+            app.overlayHost.MountFeedback(stack);
+        }
+        stack.Add(toast);
+        toast.Open(app, stack);
+        stack.LayoutToContent(app);
+        toast.ReplayStyleAnimation();
+        app.RequestRedraw();
+    }
+    private void RestoreFocus(App app) {
+        Control target = returnFocus;
+        returnFocus = null;
+        if (target != null && app.isRunning && app.blurredFocus == null && app.focus != null
+                && app.focus.focusedControl == null && target.InputFocusEligible(app, app.KeyboardInputRoot())) {
+            target.Focus(app);
+        }
+    }
+    // F6 enters the action buttons on demand. Esc or F6 hands the editor back
+    // without dismissing the dialog below, or interfering with plain messages.
+    internal override bool OnUnfocusedPopupKey(App app, int key) {
+        if (app.focus == null) { return false; }
+        if (app.focus.FocusBelongsTo(this)) {
+            app.focus.ClearFocus();
+            this.RestoreFocus(app);
+            app.RequestRedraw();
+            return true;
+        }
+        if (key != 117) { return false; }
+        List<Control> endpoints = new List<Control>();
+        this.CollectInputFocus(app, endpoints);
+        for (int i = 0; i < endpoints.Count; i++) {
+            Control target = endpoints[i];
+            if (target.InputFocusEligible(app, this)) {
+                returnFocus = app.focus.focusedControl;
+                target.Focus(app);
+                app.RequestRedraw();
+                return true;
+            }
+        }
+        return false;
+    }
+    private void RetireBlurredAction(App app, Control subtree) {
+        if (app == null || app.blurredFocus == null || !subtree.ContainsInputControl(app.blurredFocus)) { return; }
+        // Leave reactivation to the window. Its normal eligibility check also
+        // rejects a caller that was removed while the window was inactive.
+        app.blurredFocus = returnFocus;
+        returnFocus = null;
+    }
+    internal void RemoveToast(MessageToast toast) {
+        App app = ownerApp;
+        bool restore = app != null && app.focus != null && app.focus.FocusBelongsTo(toast);
+        this.RetireBlurredAction(app, toast);
+        this.Remove(toast);
+        if (app == null) { return; }
+        if (restore) { this.RestoreFocus(app); }
+        if (this.ChildCount() == 0) {
+            if (app.overlayHost.FeedbackRoot() == this) { app.overlayHost.ClearFeedback(); }
+        } else if (!arranging) { this.LayoutToContent(app); }
+        app.RequestRedraw();
+    }
+    public override void OnPopupDismissed() {
+        App app = ownerApp;
+        this.RetireBlurredAction(app, this);
+        ownerApp = null;
+        AppLoopRegistration ticket = registration;
+        registration = null;
+        if (ticket != null) { ticket.Invalidate(); }
+        for (int i = 0; i < this.ChildCount(); i++) { this.ChildAt(i).OnPopupDismissed(); }
+        this.RemoveAll();
+        if (app != null) { this.RestoreFocus(app); }
+    }
+    public void Stopped(App app) {
+        if (app.overlayHost.FeedbackRoot() == this) { app.overlayHost.ClearFeedback(); }
+    }
+    public int NextDeadline() {
+        int next = -1;
+        for (int i = 0; i < this.ChildCount(); i++) {
+            int due = ((MessageToast)this.ChildAt(i)).NextDeadline();
+            if (due >= 0 && (next < 0 || next > due)) { next = due; }
+        }
+        return next;
+    }
+    public void Tick(App app, int now) {
+        int x = 0; int y = 0; int w = 0; int h = 0;
+        app.ContentBounds(out x, out y, out w, out h);
+        if (x != bx || y != by || w != bw || h != bh || dpi != app.HostDpiScale()
+                || sheet != app.sheet || themeGen != app.HostBgThemeGen()) { this.LayoutToContent(app); }
+        bool moved = false;
+        for (int i = this.ChildCount() - 1; i >= 0; i--) {
+            if (i >= this.ChildCount()) { continue; }
+            MessageToast card = (MessageToast)this.ChildAt(i);
+            if (card.tipLayout != null) {
+                if (!LayerTip.ValidAnchor(app, card.tipLayout.anchor)) { card.Close(); continue; }
+                if (card.tipLayout.Moved()) { moved = true; }
+            }
+            card.Tick(app, now);
+        }
+        if (moved) { this.LayoutToContent(app); app.RequestRedraw(); }
+    }
+    private bool Place(int index, int mx, int my, int gap) {
+        MessageToast card = (MessageToast)this.ChildAt(index);
+        bool bottom = card.lane == Layer.BottomCenter;
+        int x = card.lane == Layer.TopRight ? bx + bw - mx - card.prefW : bx + (bw - card.prefW) / 2;
+        int y = bottom ? by + bh - my - card.prefH : by + my;
+        if (card.tipLayout != null && card.tipLayout.Place(ownerApp, this, index, mx, my, gap,
+                card.prefW, card.prefH, out x, out y)) {
+            card.Arrange(x, y, card.prefW, card.prefH);
+            return true;
+        }
+        // No edge fits. Keep the text readable in the regular lane without an arrow.
+        if (card.tipLayout != null) { x = bx + (bw - card.prefW) / 2; y = by + my; }
+        // If two lanes intersect on a narrow viewport, move toward the centre
+        // until the entire rectangle clears all previously placed cards.
+        for (int i = 0; i < index; i++) {
+            Control other = this.ChildAt(i);
+            if (x + card.prefW + gap <= other.bx || other.bx + other.bw + gap <= x
+                || y + card.prefH + gap <= other.by || other.by + other.bh + gap <= y) { continue; }
+            y = bottom ? other.by - gap - card.prefH : other.by + other.bh + gap;
+            i = -1;
+        }
+        if (y < by + my || y + card.prefH > by + bh - my) { return false; }
+        card.Arrange(x, y, card.prefW, card.prefH);
+        return true;
+    }
+    private void LayoutToContent(App app) {
+        if (arranging) { return; }
+        arranging = true;
+        try {
+            int oldW = bw; int oldH = bh;
+            app.ContentBounds(out bx, out by, out bw, out bh);
+            bool remeasure = bw != oldW || bh != oldH || dpi != app.HostDpiScale()
+                || themeGen != app.HostBgThemeGen() || sheet != app.sheet;
+            dpi = app.HostDpiScale();
+            themeGen = app.HostBgThemeGen();
+            sheet = app.sheet;
+            int mx = Math.Min(app.Scale(Space.L), bw / 12);
+            int my = Math.Min(app.Scale(Space.L), bh / 12);
+            int gap = app.Scale(Space.SM);
+            while (this.ChildCount() > 5) { ((MessageToast)this.ChildAt(0)).Close(); }
+            if (bw <= 0 || bh <= 0) { return; }
+            for (int i = 0; i < this.ChildCount(); i++) {
+                // Payloads are immutable. Reuse prior measurements when only the queue changed.
+                MessageToast card = (MessageToast)this.ChildAt(i);
+                if (remeasure || card.bw <= 0) { card.SizeForStack(app, bw - 2 * mx, bh - 2 * my); }
+            }
+            for (int i = 0; i < this.ChildCount(); i++) {
+                if (!this.Place(i, mx, my, gap)) {
+                    ((MessageToast)this.ChildAt(0)).Close();
+                    i = -1;
+                }
+            }
+        } finally { arranging = false; }
+    }
+}

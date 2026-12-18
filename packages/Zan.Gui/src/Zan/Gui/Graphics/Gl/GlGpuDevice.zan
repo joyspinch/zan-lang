@@ -1,0 +1,914 @@
+// GlGpuDevice.zan: IGpuDevice 的 OpenGL 3.3 / ES 3.0 实现。平台上下文、三套着色器程序
+// （uber 形状、模糊下采样/Kawase、模糊贴回）、实例 VBO 环、混合与绑定状态缓存都在这里；
+// 句柄即 GL 名字（目标 = FBO 名，纹理 = 纹理名），嵌入的 GL 渲染（BeginGpuFrame）可直接用。
+
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Engine.Core;
+using Zan.Gui.Graphics.Gpu;
+#if ZAN_FRAME_TRACE
+using Zan.Gui.Graphics;
+#endif
+using Zan.Gui.Platform.Common;
+using Zan.Gui.Platform.Abstractions;
+
+namespace Zan.Gui.Graphics.Gl;
+
+internal class GlTexInfo {
+    public int Format;
+    public int Width;
+    public int Height;
+    public bool IsExternal;
+}
+
+public class GlGpuDevice : IGpuDevice {
+#if ZAN_FRAME_TRACE
+    internal static bool TraceFlushOnly;
+    internal static bool TraceFences;
+    internal static bool TracePreflush;
+    private GuiGlFrameFence traceFence;
+    private GuiGlFrameTimer blitTimer;
+#endif
+    private const int RingSlots = 8;
+    // 每个槽首次使用时分配，超限时按 2× 扩容。
+    private const int DefaultMaxQuads = 2048;
+    private const int BytesPerQuad = 38 * 4;
+    private const int FloatsPerQuad = 38;
+    private const int FastTexCap = 4096;
+    private const int FastTargetCap = 1024;
+    // 纹理管理（建、传、改参数）专用单元，不碰绘制用的 0..4。
+    private const uint ScratchUnit = 0x84C7U;
+
+    private IGlContextPlatform platform;
+    private bool ready;
+    private bool isGles;
+    private string lastError;
+    private int maxTextureSize;
+    private Dictionary<uint, GlTexInfo> textures;
+    private Dictionary<uint, uint> targetColor;
+    private GlTexInfo[] fastTex;
+    private uint[] fastTargetColor;
+
+    private uint progShape;
+    private uint progLcd;
+    private bool triedLcd;
+    private int uLcdViewport;
+    private uint progBackdrop;
+    private bool triedBackdrop;
+    private int uBackdropViewport;
+    private int uViewportShape;
+    private int uStraightOver;
+    private uint[] vao;
+    private uint[] vbo;
+    private int[] vboCapQuads;
+    private int ringIdx;
+    private int usedQuads;
+
+    private bool triedBlur;
+    private bool triedMatrix;
+    private uint progBlur;
+    private uint progBlurComp;
+    private uint blurVao;
+    private int uBlurUvRect;
+    private int uBlurStep;
+    private int uBlurClamp;
+    private int uBlurMode;
+    private uint progCmat;
+    private int uCmatUvRect;
+    private int[] uCmatRows;
+    private int uBcompVp;
+    private int uBcompRect;
+    private int uBcompUvRect;
+    private int uBcompShape;
+    private int uBcompClip;
+
+    // 状态缓存（0 / -1 = 未知）
+    private uint stFbo;
+    private int stVpX;
+    private int stVpY;
+    private int stVpW;
+    private int stVpH;
+    private uint stProg;
+    private uint stVao;
+    private int stBlend;
+    private uint[] stUnit;
+    private float stShapeVpW;
+    private float stShapeVpH;
+    private float stLcdVpW;
+    private float stLcdVpH;
+    private float stBackdropVpW;
+    private float stBackdropVpH;
+    private int stStraightOver;
+    private nint textureBarrier;
+    private int stUnpackAlign;
+    private int stUnpackRowLen;
+
+    public GlGpuDevice() {
+        this.lastError = "";
+        this.textures = new Dictionary<uint, GlTexInfo>();
+        this.targetColor = new Dictionary<uint, uint>();
+        this.fastTex = new GlTexInfo[FastTexCap];
+        this.fastTargetColor = new uint[FastTargetCap];
+        this.vao = new uint[RingSlots];
+        this.vbo = new uint[RingSlots];
+        this.vboCapQuads = new int[RingSlots];
+        this.stUnit = new uint[5];
+        this.InvalidateState();
+    }
+
+    public string Name() { return "gl"; }
+    public bool IsGles() { return this.isGles; }
+    public string LastError() { return this.lastError; }
+    public bool SupportsBlit() { return GuiGlBindings.HasBlitFramebuffer; }
+    public bool SupportsTextureBarrier() { return this.textureBarrier != (nint)0; }
+    public bool SupportsMaxBlend() { return GuiGlBindings.HasBlendEquation; }
+    public bool SupportsBlur() {
+        return this.ready && this.MakeCurrent() && this.PrepareFilter(false) && this.PrepareFilter(true);
+    }
+
+    // Called with the device current. Cache a failed link for this context only.
+    internal bool PrepareFilter(bool matrix) {
+        if (!this.ready) { return false; }
+        if (this.blurVao == 0U) {
+            this.blurVao = GuiGlBindings.GenVertexArray();
+            if (this.blurVao == 0U) { return false; }
+        }
+        if (matrix) {
+            if (!this.triedMatrix) {
+                this.triedMatrix = true;
+                this.InitMatrixProgram();
+            }
+            return this.progCmat != 0U;
+        }
+        if (!this.triedBlur) {
+            this.triedBlur = true;
+            this.InitBlurPrograms();
+        }
+        return this.progBlur != 0U && this.progBlurComp != 0U;
+    }
+    public bool SwapsRedBlue(int format) { return this.isGles && format == GpuFormat.Target; }
+
+    public int MaxTextureSize() {
+        if (this.maxTextureSize == 0) {
+            int v = GuiGlBindings.GetInteger(GuiGlBindings.GlMaxTextureSize);
+            this.maxTextureSize = v > 0 ? v : 2048;
+        }
+        return this.maxTextureSize;
+    }
+
+#if WINDOWS
+    internal bool CanResizeWhileDrawing(nint hwnd, int width, int height) {
+        return this.platform != null && this.platform.CanResizeWhileDrawing(hwnd, width, height);
+    }
+
+    internal bool PrepareWindow(nint hwnd, int width, int height) {
+        return this.platform != null && this.platform.PrepareWindow(hwnd, width, height);
+    }
+#endif
+
+    public bool MakeCurrent() {
+        return this.platform != null && this.platform.MakeCurrent();
+    }
+
+    public void ReleaseCurrent() {
+        if (this.platform != null) { this.platform.ReleaseCurrent(); }
+    }
+
+    // ---- 初始化 ----
+
+    public bool Initialize() {
+        if (this.ready) { return true; }
+        if (this.platform == null) { this.platform = EnginePal.CreateGlContext(); }
+        string err = "";
+        if (!this.platform.CreateContext(out err)) {
+            if (err != null && err.Length > 0) { this.lastError = err; }
+            this.platform.DestroyContext();
+            return false;
+        }
+        if (!this.MakeCurrent()) {
+            this.lastError = "Failed to make OpenGL context current.";
+            this.platform.DestroyContext();
+            return false;
+        }
+        if (!GuiGlBindings.LoadCoreFunctions()) {
+            this.lastError = "Failed to load required OpenGL 3.3 / ES 3.0 entry points.";
+            this.platform.DestroyContext();
+            return false;
+        }
+        if (!GuiGlBindings.HasInstancing) {
+            this.lastError = "OpenGL instanced rendering (glDrawArraysInstanced / glVertexAttribDivisor) unavailable.";
+            this.platform.DestroyContext();
+            return false;
+        }
+        this.isGles = GuiGlBindings.IsGles;
+        this.textureBarrier = this.ResolveTextureBarrier();
+        GuiGlColorUpload.Detect(this.isGles);
+        GuiGlBindings.PixelStorei(GuiGlBindings.GlUnpackAlignment, 1);
+        GuiGlBindings.PixelStorei(GuiGlBindings.GlPackAlignment, 1);
+        if (!this.InitShapeProgram()) {
+            this.lastError = GuiGlShaders.LastError;
+            this.platform.DestroyContext();
+            return false;
+        }
+        this.InvalidateState();
+        this.ready = true;
+        return true;
+    }
+
+    private bool InitShapeProgram() {
+        this.progShape = GuiGlShaders.GetOrCompileProgram(
+            GuiGlShaders.GetShapeVertexSource(this.isGles), GuiGlShaders.GetShapeFragmentSource(this.isGles));
+        if (this.progShape == 0U) { return false; }
+        for (int i = 0; i < RingSlots; i = i + 1) {
+            this.vao[i] = GuiGlBindings.GenVertexArray();
+            this.vbo[i] = GuiGlBindings.GenBuffer();
+            this.vboCapQuads[i] = 0;
+            GuiGlBindings.BindVertexArray(this.vao[i]);
+            GuiGlBindings.BindBuffer(GuiGlBindings.GlArrayBuffer, this.vbo[i]);
+            // VAO 只记录缓冲绑定和布局，首次上传才为实际轮到的槽分配存储。
+            GuiGlShaders.BindShapeInstancedAttributes(this.progShape, FloatsPerQuad);
+        }
+        GuiGlBindings.BindVertexArray(this.vao[0]);
+        this.ringIdx = 0;
+        this.usedQuads = 0;
+        this.uViewportShape = GuiGlBindings.GetUniformLocation(this.progShape, "uViewport");
+        this.uStraightOver = GuiGlBindings.GetUniformLocation(this.progShape, "uStraightOver");
+        this.BindShapeSamplers(this.progShape);
+        return true;
+    }
+
+    private void BindShapeSamplers(uint program) {
+        this.UseProgram(program);
+        GuiGlBindings.Uniform1i(GuiGlBindings.GetUniformLocation(program, "uCoverage"), 0);
+        GuiGlBindings.Uniform1i(GuiGlBindings.GetUniformLocation(program, "uDestination"), 1);
+        GuiGlBindings.Uniform1i(GuiGlBindings.GetUniformLocation(program, "uAtlas2"), 2);
+        GuiGlBindings.Uniform1i(GuiGlBindings.GetUniformLocation(program, "uAtlas1"), 3);
+        GuiGlBindings.Uniform1i(GuiGlBindings.GetUniformLocation(program, "uAtlas4"), 4);
+    }
+
+    // 仅 LCD 字形需要逐通道覆盖率。普通图形使用单输出，避免部分 Intel GL 驱动在
+    // 双输出程序中丢失重叠像素。LCD 程序只用于固定功能混合，uStraightOver 保持默认 0。
+    private bool UseLcdProgram(float w, float h) {
+        if (this.isGles || this.stBlend != GpuBlend.Premul) { return false; }
+        if (!this.triedLcd) {
+            this.triedLcd = true;
+            this.progLcd = GuiGlShaders.GetOrCompileProgram(
+                GuiGlShaders.GetShapeVertexSource(false), GuiGlShaders.ShapeFragment(false, true));
+            if (this.progLcd != 0U) {
+                this.BindShapeSamplers(this.progLcd);
+                this.uLcdViewport = GuiGlBindings.GetUniformLocation(this.progLcd, "uViewport");
+            }
+        }
+        if (this.progLcd == 0U) {
+            this.SetBlend(GpuBlend.SrcAlpha);
+            return false;
+        }
+        this.UseProgram(this.progLcd);
+        if (this.stLcdVpW != w || this.stLcdVpH != h) {
+            GuiGlBindings.Uniform2f(this.uLcdViewport, w, h);
+            this.stLcdVpW = w;
+            this.stLcdVpH = h;
+        }
+        return true;
+    }
+
+    private void InitBlurPrograms() {
+        this.progBlur = GuiGlShaders.GetOrCompileProgram(
+            GuiGlShaders.GetBlurVertexSource(this.isGles), GuiGlShaders.GetBlurKawaseFragmentSource(this.isGles));
+        this.progBlurComp = GuiGlShaders.GetOrCompileProgram(
+            GuiGlShaders.GetBlurCompositeVertexSource(this.isGles), GuiGlShaders.GetBlurCompositeFragmentSource(this.isGles));
+        if (this.progBlur == 0U || this.progBlurComp == 0U) { return; }
+        this.uBlurUvRect = GuiGlBindings.GetUniformLocation(this.progBlur, "uUvRect");
+        this.uBlurStep = GuiGlBindings.GetUniformLocation(this.progBlur, "uStep");
+        this.uBlurClamp = GuiGlBindings.GetUniformLocation(this.progBlur, "uClamp");
+        this.uBlurMode = GuiGlBindings.GetUniformLocation(this.progBlur, "uMode");
+        this.uBcompVp = GuiGlBindings.GetUniformLocation(this.progBlurComp, "uViewport");
+        this.uBcompRect = GuiGlBindings.GetUniformLocation(this.progBlurComp, "uRect");
+        this.uBcompUvRect = GuiGlBindings.GetUniformLocation(this.progBlurComp, "uUvRect");
+        this.uBcompShape = GuiGlBindings.GetUniformLocation(this.progBlurComp, "uShape");
+        this.uBcompClip = GuiGlBindings.GetUniformLocation(this.progBlurComp, "uClip");
+        this.UseProgram(this.progBlur);
+        GuiGlBindings.Uniform1i(GuiGlBindings.GetUniformLocation(this.progBlur, "uTex"), 0);
+        this.UseProgram(this.progBlurComp);
+        GuiGlBindings.Uniform1i(GuiGlBindings.GetUniformLocation(this.progBlurComp, "uTex"), 0);
+    }
+
+    private void InitMatrixProgram() {
+        this.progCmat = GuiGlShaders.GetOrCompileProgram(
+            GuiGlShaders.GetBlurVertexSource(this.isGles), GuiGlShaders.GetColorMatrixFragmentSource(this.isGles));
+        if (this.progCmat != 0U) {
+            this.uCmatUvRect = GuiGlBindings.GetUniformLocation(this.progCmat, "uUvRect");
+            this.uCmatRows = new int[5];
+            this.uCmatRows[0] = GuiGlBindings.GetUniformLocation(this.progCmat, "uR");
+            this.uCmatRows[1] = GuiGlBindings.GetUniformLocation(this.progCmat, "uG");
+            this.uCmatRows[2] = GuiGlBindings.GetUniformLocation(this.progCmat, "uB");
+            this.uCmatRows[3] = GuiGlBindings.GetUniformLocation(this.progCmat, "uA");
+            this.uCmatRows[4] = GuiGlBindings.GetUniformLocation(this.progCmat, "uOff");
+            this.UseProgram(this.progCmat);
+            GuiGlBindings.Uniform1i(GuiGlBindings.GetUniformLocation(this.progCmat, "uTex"), 0);
+        }
+    }
+
+    // ---- 纹理 ----
+
+    private void BindScratch(uint tex) {
+        GuiGlBindings.ActiveTexture(ScratchUnit);
+        GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, tex);
+    }
+
+    private static int GlFilter(int f) {
+        if (f == GpuFilter.Linear) { return GuiGlBindings.GlLinear; }
+        if (f == GpuFilter.LinearMipmapLinear) { return GuiGlBindings.GlLinearMipmapLinear; }
+        return GuiGlBindings.GlNearest;
+    }
+
+    private void Allocate(int format, int w, int h) {
+        if (format == GpuFormat.R8) {
+            GuiGlBindings.TexImage2D(GuiGlBindings.GlTexture2D, 0, GuiGlBindings.GlR8, w, h, 0,
+                                     GuiGlBindings.GlRed, GuiGlBindings.GlUnsignedByte, (nint)0);
+        } else if (format == GpuFormat.Rg8) {
+            GuiGlBindings.TexImage2D(GuiGlBindings.GlTexture2D, 0, GuiGlBindings.GlRg8, w, h, 0,
+                                     GuiGlBindings.GlRg, GuiGlBindings.GlUnsignedByte, (nint)0);
+        } else if (format == GpuFormat.Color) {
+            GuiGlBindings.TexImage2D(GuiGlBindings.GlTexture2D, 0, GuiGlColorUpload.InternalFormat, w, h, 0,
+                                     GuiGlColorUpload.Format, GuiGlBindings.GlUnsignedByte, (nint)0);
+        } else {
+            uint fmt = this.isGles ? GuiGlBindings.GlRgba : GuiGlBindings.GlBgra;
+            GuiGlBindings.TexImage2D(GuiGlBindings.GlTexture2D, 0, GuiGlBindings.GlRgba8, w, h, 0,
+                                     fmt, GuiGlBindings.GlUnsignedByte, (nint)0);
+        }
+    }
+
+    public uint CreateTexture(int width, int height, int format, int minFilter, int magFilter) {
+        uint tex = GuiGlBindings.GenTexture();
+        if (tex == 0U) { return 0U; }
+        this.BindScratch(tex);
+        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMinFilter, GlFilter(minFilter));
+        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMagFilter, GlFilter(magFilter));
+        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureWrapS, GuiGlBindings.GlClampToEdge);
+        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureWrapT, GuiGlBindings.GlClampToEdge);
+        if (format == GpuFormat.Color) { GuiGlColorUpload.ApplySwizzle(); }
+        this.Allocate(format, width, height);
+        GlTexInfo info = new GlTexInfo();
+        info.Format = format;
+        info.Width = width;
+        info.Height = height;
+        this.textures[tex] = info;
+        if (tex < (uint)FastTexCap && this.fastTex != null) { this.fastTex[(int)tex] = info; }
+        return tex;
+    }
+
+    private GlTexInfo LookupTex(uint tex) {
+        if (tex == 0U) { return null; }
+        if (tex < (uint)FastTexCap && this.fastTex != null) {
+            GlTexInfo fast = this.fastTex[(int)tex];
+            if (fast != null) { return fast; }
+        }
+        GlTexInfo info = null;
+        if (this.textures != null && this.textures.TryGetValue(tex, out info)) { return info; }
+        return null;
+    }
+
+    public bool ResizeTexture(uint tex, int width, int height) {
+        GlTexInfo info = this.LookupTex(tex);
+        if (info == null) { return false; }
+        this.BindScratch(tex);
+        this.Allocate(info.Format, width, height);
+        info.Width = width;
+        info.Height = height;
+        return true;
+    }
+
+    public void UploadTexture(uint tex, int x, int y, int w, int h, nint pixels, int rowLength) {
+        GlTexInfo info = this.LookupTex(tex);
+        if (info == null || w <= 0 || h <= 0) { return; }
+        this.BindScratch(tex);
+        int wantRowLen = rowLength == w ? 0 : rowLength;
+        if (this.stUnpackRowLen != wantRowLen) {
+            GuiGlBindings.PixelStorei(GuiGlBindings.GlUnpackRowLength, wantRowLen);
+            this.stUnpackRowLen = wantRowLen;
+        }
+        uint fmt = GuiGlBindings.GlRed;
+        int wantAlign = 4;
+        if (info.Format == GpuFormat.R8) {
+            fmt = GuiGlBindings.GlRed;
+            wantAlign = 1;
+        } else if (info.Format == GpuFormat.Rg8) {
+            fmt = GuiGlBindings.GlRg;
+            wantAlign = 1;
+        } else if (info.Format == GpuFormat.Color) {
+            fmt = GuiGlColorUpload.Format;
+        } else if (info.Format == GpuFormat.Target) {
+            fmt = this.isGles ? GuiGlBindings.GlRgba : GuiGlBindings.GlBgra;
+        }
+        if (this.stUnpackAlign != wantAlign) {
+            GuiGlBindings.PixelStorei(GuiGlBindings.GlUnpackAlignment, wantAlign);
+            this.stUnpackAlign = wantAlign;
+        }
+        GuiGlBindings.TexSubImage2D(GuiGlBindings.GlTexture2D, 0, x, y, w, h, fmt, GuiGlBindings.GlUnsignedByte, pixels);
+    }
+
+    public bool GenerateMipmaps(uint tex) {
+        if (!GuiGlBindings.HasGenerateMipmap) { return false; }
+        this.BindScratch(tex);
+        GuiGlBindings.GenerateMipmap(GuiGlBindings.GlTexture2D);
+        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMinFilter, GuiGlBindings.GlLinearMipmapLinear);
+        return true;
+    }
+
+    // 初始化或刚上传之后：GL 报错时由调用方作废这张纹理。
+    public bool TakeError() {
+        return GuiGlBindings.GetError() != GuiGlBindings.GlNoError;
+    }
+
+    public void SetTextureFilter(uint tex, int minFilter, int magFilter) {
+        this.BindScratch(tex);
+        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMinFilter, GlFilter(minFilter));
+        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMagFilter, GlFilter(magFilter));
+    }
+
+    public int NativeBackendKind() { return GpuExternalBackend.OpenGl; }
+    public nint NativeDevicePtr() { return GuiGlBindings.NativeApiTable; }
+
+    public uint ImportExternalTexture(int backendKind, nint nativeDevice, nint nativeTex, int width, int height, uint resourceState) {
+        if (!this.ready || backendKind != GpuExternalBackend.OpenGl || nativeTex == (nint)0 || width <= 0 || height <= 0) {
+            return 0U;
+        }
+        if (nativeDevice != (nint)0 && nativeDevice != GuiGlBindings.NativeApiTable) {
+            return 0U;
+        }
+        uint tex = (uint)nativeTex;
+        if (tex == 0U) { return 0U; }
+        GlTexInfo info = new GlTexInfo();
+        info.Format = GpuFormat.Color;
+        info.Width = width;
+        info.Height = height;
+        info.IsExternal = true;
+        this.textures[tex] = info;
+        if (tex < (uint)FastTexCap && this.fastTex != null) { this.fastTex[(int)tex] = info; }
+        return tex;
+    }
+
+    public void RestoreExternalTexture(uint tex) {}
+
+    public void DestroyTexture(uint tex) {
+        if (tex == 0U) { return; }
+        GlTexInfo info = this.LookupTex(tex);
+        bool external = info != null && info.IsExternal;
+        this.textures.Remove(tex);
+        if (tex < (uint)FastTexCap && this.fastTex != null) { this.fastTex[(int)tex] = null; }
+        if (!external) {
+            GuiGlBindings.DeleteTexture(tex);
+        }
+        // GL 删除或解绑时从各单元清缓存；名字可能被复用，缓存里的同名绑定必须作废。
+        for (int i = 0; i < this.stUnit.Length; i = i + 1) {
+            if (this.stUnit[i] == tex) { this.stUnit[i] = 0xFFFFFFFFU; }
+        }
+    }
+
+    // ---- 目标 ----
+
+    public uint CreateTarget(uint colorTex) {
+        if (colorTex == 0U) { return 0U; }
+        uint fbo = GuiGlBindings.GenFramebuffer();
+        if (fbo == 0U) { return 0U; }
+        GuiGlBindings.BindFramebuffer(GuiGlBindings.GlFramebuffer, fbo);
+        this.stFbo = fbo;
+        GuiGlBindings.FramebufferTexture2D(GuiGlBindings.GlFramebuffer, GuiGlBindings.GlColorAttachment0,
+                                           GuiGlBindings.GlTexture2D, colorTex, 0);
+        if (GuiGlBindings.CheckFramebufferStatus(GuiGlBindings.GlFramebuffer) != GuiGlBindings.GlFramebufferComplete) {
+            this.DestroyTarget(fbo);
+            return 0U;
+        }
+        this.targetColor[fbo] = colorTex;
+        if (fbo < (uint)FastTargetCap && this.fastTargetColor != null) { this.fastTargetColor[(int)fbo] = colorTex; }
+        return fbo;
+    }
+
+    public void DestroyTarget(uint target) {
+        if (target == 0U) { return; }
+        GuiGlBindings.DeleteFramebuffer(target);
+        this.targetColor.Remove(target);
+        if (target < (uint)FastTargetCap && this.fastTargetColor != null) { this.fastTargetColor[(int)target] = 0U; }
+        if (this.stFbo == target) { this.stFbo = 0xFFFFFFFFU; }
+    }
+
+    private void BindFbo(uint fbo) {
+        if (this.stFbo != fbo) {
+            GuiGlBindings.BindFramebuffer(GuiGlBindings.GlFramebuffer, fbo);
+            this.stFbo = fbo;
+        }
+    }
+
+    public void Clear(uint target, bool scissored, int x0, int y0, int x1, int y1, float r, float g, float b, float a) {
+        this.BindFbo(target);
+        if (scissored) {
+            GuiGlBindings.Enable(GuiGlBindings.GlScissorTest);
+            GuiGlBindings.Scissor(x0, y0, x1 - x0, y1 - y0);
+        }
+        GuiGlBindings.ClearColor(r, g, b, a);
+        GuiGlBindings.Clear(GuiGlBindings.GlColorBufferBit);
+        if (scissored) { GuiGlBindings.Disable(GuiGlBindings.GlScissorTest); }
+    }
+
+    public void Blit(uint srcTarget, int sx, int sy, uint dstTarget, int dx, int dy, int w, int h) {
+        // stFbo 仅在读写绑定相同时有效，分开绑定后立即作废。
+        if (this.stFbo != srcTarget) {
+            GuiGlBindings.BindFramebuffer(GuiGlBindings.GlReadFramebuffer, srcTarget);
+        }
+        if (this.stFbo != dstTarget) {
+            GuiGlBindings.BindFramebuffer(GuiGlBindings.GlDrawFramebuffer, dstTarget);
+        }
+        GuiGlBindings.BlitFramebuffer(sx, sy, sx + w, sy + h, dx, dy, dx + w, dy + h,
+                                      GuiGlBindings.GlColorBufferBit, (uint)GuiGlBindings.GlNearest);
+        // 读帧缓冲留在 src：之后的绘制只认 GL_FRAMEBUFFER（= 绘制绑定），下次绑定时全量重设。
+        this.stFbo = 0xFFFFFFFFU;
+    }
+
+    public void ReadPixels(uint target, int x, int y, int w, int h, nint dst) {
+        this.BindFbo(target);
+        GuiGlBindings.PixelStorei(GuiGlBindings.GlPackAlignment, 4);
+        uint fmt = this.isGles ? GuiGlBindings.GlRgba : GuiGlBindings.GlBgra;
+        GuiGlBindings.ReadPixels(x, y, w, h, fmt, GuiGlBindings.GlUnsignedByte, dst);
+    }
+
+    // ---- 绘制状态 ----
+
+    public void BindTarget(uint target, int vpX, int vpY, int vpW, int vpH) {
+        this.BindFbo(target);
+        if (this.stVpX != vpX || this.stVpY != vpY || this.stVpW != vpW || this.stVpH != vpH) {
+            GuiGlBindings.Viewport(vpX, vpY, vpW, vpH);
+            this.stVpX = vpX;
+            this.stVpY = vpY;
+            this.stVpW = vpW;
+            this.stVpH = vpH;
+        }
+    }
+
+    public void BindTexture(int unit, uint tex) {
+        if (unit < 0 || unit >= this.stUnit.Length) { return; }
+        if (this.stUnit[unit] == tex) { return; }
+        GuiGlBindings.ActiveTexture(GuiGlBindings.GlTexture0 + (uint)unit);
+        GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, tex);
+        this.stUnit[unit] = tex;
+    }
+
+    public void SetBlend(int blend) {
+        if (this.stBlend == blend) { return; }
+        if (blend == GpuBlend.Off) {
+            GuiGlBindings.Disable(GuiGlBindings.GlBlend);
+        } else if (blend == GpuBlend.Max) {
+            GuiGlBindings.Enable(GuiGlBindings.GlBlend);
+            GuiGlBindings.BlendEquation(GuiGlBindings.GlMax);
+            GuiGlBindings.BlendFunc(GuiGlBindings.GlOne, GuiGlBindings.GlOne);
+        } else if (blend == GpuBlend.SrcAlpha) {
+            GuiGlBindings.Enable(GuiGlBindings.GlBlend);
+            GuiGlBindings.BlendEquation(GuiGlBindings.GlFuncAdd);
+            GuiGlBindings.BlendFuncSeparate(GuiGlBindings.GlSrcAlpha, GuiGlBindings.GlOneMinusSrcAlpha,
+                                            GuiGlBindings.GlOne, GuiGlBindings.GlOneMinusSrcAlpha);
+        } else if (blend == GpuBlend.PremulOver) {
+            GuiGlBindings.Enable(GuiGlBindings.GlBlend);
+            GuiGlBindings.BlendEquation(GuiGlBindings.GlFuncAdd);
+            GuiGlBindings.BlendFuncSeparate(GuiGlBindings.GlOne, GuiGlBindings.GlOneMinusSrcAlpha,
+                                            GuiGlBindings.GlOne, GuiGlBindings.GlOneMinusSrcAlpha);
+        } else {
+            GuiGlBindings.Enable(GuiGlBindings.GlBlend);
+            GuiGlBindings.BlendEquation(GuiGlBindings.GlFuncAdd);
+            if (!this.isGles) {
+                GuiGlBindings.BlendFuncSeparate(GuiGlBindings.GlSrc1Color, GuiGlBindings.GlOneMinusSrc1Color,
+                                                GuiGlBindings.GlOne, GuiGlBindings.GlOneMinusSrc1Alpha);
+            } else {
+                GuiGlBindings.BlendFuncSeparate(GuiGlBindings.GlSrcAlpha, GuiGlBindings.GlOneMinusSrcAlpha,
+                                                GuiGlBindings.GlOne, GuiGlBindings.GlOneMinusSrcAlpha);
+            }
+        }
+        this.stBlend = blend;
+    }
+
+    private void UseProgram(uint prog) {
+        if (this.stProg != prog) {
+            GuiGlBindings.UseProgram(prog);
+            this.stProg = prog;
+        }
+    }
+
+    private void BindVao(uint v) {
+        if (this.stVao != v) {
+            GuiGlBindings.BindVertexArray(v);
+            this.stVao = v;
+        }
+    }
+
+    // 小批次顺序追加到同一 VBO。只有尚未提交过的尾部允许无同步写入。
+    // 换槽后从零映射，由驱动同步或更换存储，不能假定前一圈已经绘制完。
+    private int UploadShapes(nint instances, int quadCount) {
+        int slot = this.ringIdx;
+        int start = this.usedQuads;
+        if (start > 0 && (!GuiGlBindings.HasBaseInstance || quadCount > this.vboCapQuads[slot] - start)) {
+            slot = (slot + 1) & (RingSlots - 1);
+            this.ringIdx = slot;
+            start = 0;
+        }
+        this.BindVao(this.vao[slot]);
+        GuiGlBindings.BindBuffer(GuiGlBindings.GlArrayBuffer, this.vbo[slot]);
+        int byteCount = quadCount * BytesPerQuad;
+        nint offset = (nint)(start * BytesPerQuad);
+        bool canMap = GuiGlBindings.HasMapBufferRange;
+        bool canUpdate = GuiGlBindings.HasBufferSubData;
+        if (quadCount > this.vboCapQuads[slot] && (canMap || canUpdate)) {
+            int newCap = DefaultMaxQuads;
+            while (newCap < quadCount) { newCap = newCap * 2; }
+            GuiGlBindings.BufferData(GuiGlBindings.GlArrayBuffer, (nint)(newCap * BytesPerQuad), (nint)0,
+                                     GuiGlBindings.GlStreamDraw);
+            this.vboCapQuads[slot] = newCap;
+        }
+        if (canMap) {
+            uint flags = start == 0 ? GuiGlBindings.GlMapInvalidateBufferBit : GuiGlBindings.GlMapUnsynchronizedBit;
+            nint dst = GuiGlBindings.MapBufferRange(GuiGlBindings.GlArrayBuffer, offset, (nint)byteCount,
+                                                    GuiGlBindings.GlMapWriteBit | flags);
+            if (dst != (nint)0) {
+                NativeMemory.Copy(dst, instances, (long)byteCount);
+                if (GuiGlBindings.UnmapBuffer(GuiGlBindings.GlArrayBuffer)) { return start; }
+                // Unmap 失败时存储已损坏，下面用 BufferData 整块重建。
+                canUpdate = false;
+            }
+        }
+        if (canUpdate) {
+            GuiGlBindings.BufferSubData(GuiGlBindings.GlArrayBuffer, offset, (nint)byteCount, instances);
+            return start;
+        }
+        GuiGlBindings.BufferData(GuiGlBindings.GlArrayBuffer, (nint)byteCount, instances, GuiGlBindings.GlStreamDraw);
+        this.vboCapQuads[slot] = quadCount;
+        return 0;
+    }
+
+    // 折线的 Max 覆盖和 SrcAlpha 合成沿用轻量程序，混合图元不拆批。
+    private bool UseBackdropProgram(nint data, int count, float w, float h, ref int vertices) {
+        bool coverage = this.stBlend == GpuBlend.Max;
+        if ((!coverage && this.stBlend != GpuBlend.SrcAlpha) || (this.triedBackdrop && this.progBackdrop == 0U)) { return false; }
+        bool useful = false;
+        bool radial = false;
+        for (int i = 0; i < count; i++) {
+            long o = (long)i * FloatsPerQuad;
+            int kind = (int)NativeMemory.At<float>(data, o + 14L);
+            if (coverage) {
+                if (kind != GuiGlBatcher.KindCapsule || NativeMemory.At<float>(data, o + 15L) <= 0.5f) { return false; }
+                useful = true;
+            } else if (kind == GuiGlBatcher.KindRect) {
+                if (NativeMemory.At<float>(data, o + 12L) > 0.0f || NativeMemory.At<float>(data, o + 13L) > 0.0f
+                    || NativeMemory.At<float>(data, o + 17L) >= 0.0f) { return false; }
+            } else if (kind == GuiGlBatcher.KindCapsule) {
+                if (NativeMemory.At<float>(data, o + 15L) > 0.5f) { return false; }
+            } else if (kind == GuiGlBatcher.KindRadial) { useful = true; radial = true; }
+            else if (kind == GuiGlBatcher.KindUnion) { useful = true; }
+            else if (kind == GuiGlBatcher.KindLayer && NativeMemory.At<float>(data, o + 17L) > 0.5f) { useful = true; }
+            else { return false; }
+        }
+        if (!useful) { return false; }
+        if (!this.triedBackdrop) {
+            this.triedBackdrop = true;
+            this.progBackdrop = GuiGlShaders.GetOrCompileProgram(
+                GuiGlShaders.ShapeVertex(this.isGles, true), GuiGlShaders.BackdropFragment(this.isGles));
+            if (this.progBackdrop == 0U) { return false; }
+            this.BindShapeSamplers(this.progBackdrop);
+            this.uBackdropViewport = GuiGlBindings.GetUniformLocation(this.progBackdrop, "uViewport");
+        }
+        this.UseProgram(this.progBackdrop);
+        if (this.stBackdropVpW != w || this.stBackdropVpH != h) {
+            GuiGlBindings.Uniform2f(this.uBackdropViewport, w, h);
+            this.stBackdropVpW = w;
+            this.stBackdropVpH = h;
+        }
+        if (radial) { vertices = 8; }
+        return true;
+    }
+
+    // WGL 可能只返回请求的 4.3 上下文。必须确认扩展，单凭函数地址不能判定支持。
+    private nint ResolveTextureBarrier() {
+        if (this.isGles) { return (nint)0; }
+        nint fn = GuiGlBindings.GetProcAddress("glTextureBarrier");
+        int major = GuiGlBindings.MajorVersion;
+        if (fn == (nint)0 || major > 4 || (major == 4 && GuiGlBindings.MinorVersion >= 5)) { return fn; }
+        nint get = GuiGlBindings.GetProcAddress("glGetStringi");
+        if (get == (nint)0) { return (nint)0; }
+        int count = GuiGlBindings.GetInteger(0x821DU); // GL_NUM_EXTENSIONS
+        for (int i = 0; i < count; i++) {
+            nint name = NativeMemory.Invoke<nint>(get, 0x1F03U, (uint)i); // GL_EXTENSIONS
+            if (name != (nint)0 && Marshal.PtrToStringUtf8(name) == "GL_ARB_texture_barrier") { return fn; }
+        }
+        return (nint)0;
+    }
+
+    // GL 4.5 / ARB_texture_barrier 允许屏障后对同一像素做一次读改写。
+    internal bool BindDestination(uint colorTex) {
+        if (this.textureBarrier == (nint)0) { return false; }
+        this.BindTexture(1, colorTex);
+        NativeMemory.InvokeVoid(this.textureBarrier);
+        return true;
+    }
+
+    public void DrawShapes(nint instances, int quadCount, float vpW, float vpH, bool straightOver) {
+        if (quadCount <= 0) { return; }
+        int start = this.UploadShapes(instances, quadCount);
+        this.usedQuads = start + quadCount;
+        int vertices = 4;
+        if (straightOver || (!this.UseLcdProgram(vpW, vpH) && !this.UseBackdropProgram(instances, quadCount, vpW, vpH, ref vertices))) {
+            this.UseProgram(this.progShape);
+            if (this.stShapeVpW != vpW || this.stShapeVpH != vpH) {
+                GuiGlBindings.Uniform2f(this.uViewportShape, vpW, vpH);
+                this.stShapeVpW = vpW;
+                this.stShapeVpH = vpH;
+            }
+            int so = straightOver ? 1 : 0;
+            if (this.stStraightOver != so) {
+                GuiGlBindings.Uniform1i(this.uStraightOver, so);
+                this.stStraightOver = so;
+            }
+        }
+        if (start == 0) {
+            GuiGlBindings.DrawArraysInstanced(GuiGlBindings.GlTriangleStrip, 0, vertices, quadCount);
+        } else {
+            GuiGlBindings.DrawArraysInstancedBaseInstance(GuiGlBindings.GlTriangleStrip, 0, vertices, quadCount, (uint)start);
+        }
+    }
+
+    public void DrawBlurPass(GpuBlurPass p) {
+        if (this.progBlur == 0U && !this.PrepareFilter(false)) { return; }
+        this.BindVao(this.blurVao);
+        this.UseProgram(this.progBlur);
+        GuiGlBindings.Uniform4f(this.uBlurUvRect, p.U0, p.V0, p.U1, p.V1);
+        GuiGlBindings.Uniform2f(this.uBlurStep, p.StepX, p.StepY);
+        GuiGlBindings.Uniform4f(this.uBlurClamp, p.ClampU0, p.ClampV0, p.ClampU1, p.ClampV1);
+        GuiGlBindings.Uniform1i(this.uBlurMode, p.Mode);
+        GuiGlBindings.DrawArrays(GuiGlBindings.GlTriangles, 0, 6);
+    }
+
+    public void DrawColorMatrix(GpuBlurPass p, float[] m) {
+        if (this.progCmat == 0U && !this.PrepareFilter(true)) { return; }
+        this.BindVao(this.blurVao);
+        this.UseProgram(this.progCmat);
+        GuiGlBindings.Uniform4f(this.uCmatUvRect, p.U0, p.V0, p.U1, p.V1);
+        for (int r = 0; r < 4; r = r + 1) {
+            GuiGlBindings.Uniform4f(this.uCmatRows[r], m[r * 5], m[r * 5 + 1], m[r * 5 + 2], m[r * 5 + 3]);
+        }
+        GuiGlBindings.Uniform4f(this.uCmatRows[4], m[4], m[9], m[14], m[19]);
+        GuiGlBindings.DrawArrays(GuiGlBindings.GlTriangles, 0, 6);
+    }
+
+    public void DrawBlurComposite(GpuBlurComposite c) {
+        if (this.progBlurComp == 0U && !this.PrepareFilter(false)) { return; }
+        this.BindVao(this.blurVao);
+        this.UseProgram(this.progBlurComp);
+        GuiGlBindings.Uniform2f(this.uBcompVp, c.VpW, c.VpH);
+        GuiGlBindings.Uniform4f(this.uBcompRect, c.X, c.Y, c.W, c.H);
+        GuiGlBindings.Uniform4f(this.uBcompUvRect, c.U0, c.V0, c.U1, c.V1);
+        GuiGlBindings.Uniform4f(this.uBcompShape, c.CornerRadius, c.CornerMask, c.UvMaxU, c.UvMaxV);
+        GuiGlBindings.Uniform4f(this.uBcompClip, c.ClipX0, c.ClipY0, c.ClipX1, c.ClipY1);
+        GuiGlBindings.DrawArrays(GuiGlBindings.GlTriangles, 0, 6);
+    }
+
+    public void InvalidateState() {
+        this.stFbo = 0xFFFFFFFFU;
+        this.stVpX = -1;
+        this.stVpY = -1;
+        this.stVpW = -1;
+        this.stVpH = -1;
+        this.stProg = 0xFFFFFFFFU;
+        this.stVao = 0xFFFFFFFFU;
+        this.stBlend = 0;
+        for (int i = 0; i < this.stUnit.Length; i = i + 1) { this.stUnit[i] = 0xFFFFFFFFU; }
+        this.stShapeVpW = -1.0f;
+        this.stShapeVpH = -1.0f;
+        this.stLcdVpW = -1.0f;
+        this.stLcdVpH = -1.0f;
+        this.stBackdropVpW = -1.0f;
+        this.stBackdropVpH = -1.0f;
+        this.stStraightOver = -1;
+        this.stUnpackAlign = -1;
+        this.stUnpackRowLen = -1;
+    }
+
+    private GuiGlFrameTimer frameTimer;
+    internal void TimeFrame(GuiGpuSamples sink, GuiGlBatcher batcher, bool begin) {
+        if (begin) {
+            if (this.frameTimer == null) { this.frameTimer = new GuiGlFrameTimer(); }
+            this.frameTimer.Begin(sink);
+        } else if (this.frameTimer != null) {
+            this.frameTimer.End(sink, batcher);
+        }
+    }
+
+    public void Flush() { GuiGlBindings.Flush(); }
+    public void Finish() { GuiGlBindings.Finish(); }
+
+    // ---- 上屏 ----
+
+    public bool Present(uint target, nint hostWindow, int width, int height) {
+        return this.PresentRegion(target, hostWindow, width, height, 0, 0, width, height);
+    }
+
+    public bool PresentRegion(uint target, nint hostWindow, int width, int height, int dx0, int dy0, int dx1, int dy1) {
+        if (this.platform == null || hostWindow == (nint)0 || width <= 0 || height <= 0) { return false; }
+        if (dx0 < 0) { dx0 = 0; }
+        if (dy0 < 0) { dy0 = 0; }
+        if (dx1 > width) { dx1 = width; }
+        if (dy1 > height) { dy1 = height; }
+        int bw = dx1 - dx0;
+        int bh = dy1 - dy0;
+        if (bw <= 0 || bh <= 0) { return true; }
+#if ZAN_FRAME_TRACE
+        int at;
+        long[] trace = GuiFrameTrace.Take(out at);
+        if (trace != null) { trace[at] = Stopwatch.GetMicroseconds(); }
+#endif
+        IGlPresentTarget pt = this.platform as IGlPresentTarget;
+        // WGL/GLX 只切换同一上下文的窗口。其他平台可能在 PresentBegin 中直接改绑纹理和 FBO。
+        if (pt != null || this.isGles) { this.InvalidateState(); }
+        if (!this.platform.PresentBegin(hostWindow, width, height)) { return false; }
+#if ZAN_FRAME_TRACE
+        GuiGpuSamples blit = trace != null ? GuiFrameTrace.BlitSamples : null;
+        if (blit != null) {
+            if (this.blitTimer == null) { this.blitTimer = new GuiGlFrameTimer(); }
+            this.blitTimer.Begin(blit);
+        }
+        if (trace != null) { trace[at + 1] = Stopwatch.GetMicroseconds(); }
+#endif
+        uint fb = pt != null ? pt.PresentFramebuffer(hostWindow) : 0U;
+        GuiGlBindings.Disable(GuiGlBindings.GlScissorTest);
+        this.Blit(target, dx0, dy0, fb, dx0, dy0, bw, bh);
+#if ZAN_FRAME_TRACE
+        long cycles = 0L;
+        if (trace != null) {
+            trace[at + 4] = Stopwatch.GetMicroseconds();
+            if (blit != null) { this.blitTimer.End(blit, null); }
+            if (TraceFences) {
+                if (traceFence == null) {
+                    traceFence = new GuiGlFrameFence();
+                    GuiFrameTrace.ActiveFence = traceFence;
+                }
+                trace[at + 5] = traceFence.Advance();
+            }
+            if (TracePreflush) { GuiGlBindings.Flush(); }
+            cycles = GuiFrameTrace.ThreadCycles();
+            trace[at + 2] = Stopwatch.GetMicroseconds();
+        }
+        // 独立桌面对照：保留相同的绘制和窗口 Blit，只提交命令，不交换前后缓冲。
+        if (trace != null && TraceFlushOnly) { GuiGlBindings.Flush(); }
+        else { this.platform.PresentEnd(hostWindow); }
+#else
+        this.platform.PresentEnd(hostWindow);
+#endif
+#if ZAN_FRAME_TRACE
+        if (trace != null) {
+            trace[at + 3] = Stopwatch.GetMicroseconds();
+            if (cycles > 0L) {
+                long endCycles = GuiFrameTrace.ThreadCycles();
+                if (endCycles >= cycles) { trace[at + 25] = endCycles - cycles; }
+            }
+            if (TraceFences) { trace[at + 6] = traceFence.Status(); }
+        }
+#endif
+        return true;
+    }
+
+    public void DropWindow(nint hostWindow) {
+        if (this.platform != null) { this.platform.DropWindow(hostWindow); }
+    }
+
+    public void Dispose() {
+#if ZAN_FRAME_TRACE
+        if (this.blitTimer != null) {
+            this.blitTimer.Dispose();
+            this.blitTimer = null;
+        }
+        if (traceFence != null) {
+            traceFence.Clear();
+            if (GuiFrameTrace.ActiveFence == traceFence) { GuiFrameTrace.ActiveFence = null; }
+            traceFence = null;
+        }
+#endif
+        if (this.frameTimer != null) {
+            this.frameTimer.Dispose();
+            this.frameTimer = null;
+        }
+        if (this.ready) {
+            for (int i = 0; i < RingSlots; i = i + 1) {
+                if (this.vao[i] != 0U) { GuiGlBindings.DeleteVertexArray(this.vao[i]); this.vao[i] = 0U; }
+                if (this.vbo[i] != 0U) { GuiGlBindings.DeleteBuffer(this.vbo[i]); this.vbo[i] = 0U; }
+            }
+            if (this.blurVao != 0U) { GuiGlBindings.DeleteVertexArray(this.blurVao); this.blurVao = 0U; }
+        }
+        this.triedLcd = false;
+        this.progLcd = 0U;
+        this.triedBackdrop = false;
+        this.progBackdrop = 0U;
+        this.triedBlur = false;
+        this.triedMatrix = false;
+        this.progBlur = 0U;
+        this.progBlurComp = 0U;
+        this.progCmat = 0U;
+        this.textureBarrier = (nint)0;
+        this.ready = false;
+        if (this.platform != null) { this.platform.DestroyContext(); }
+    }
+}

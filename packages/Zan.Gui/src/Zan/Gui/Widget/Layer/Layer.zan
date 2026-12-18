@@ -1,0 +1,300 @@
+using System;
+using Zan.Globalization;
+using Zan.Gui;
+using Zan.Gui.Widget;
+namespace Zan.Gui.Widget.Layer;
+
+// Window-local entry points. Existing Modal and Drawer instances retain their
+// bindings, actions, animation and focus policy, including when opened again.
+public static class Layer {
+    internal const int TopCenter = 0;
+    internal const int BottomCenter = 1;
+    internal const int TopRight = 2;
+    internal const int BriefMs = 2600;
+    internal const int ActionMs = 4200;
+    internal const int NoticeMs = 6000;
+
+    public static Drawer Open(App app, Drawer drawer) {
+        Layer.OpenSurface(app, drawer, LayerKind.Drawer);
+        return drawer;
+    }
+    public static Modal Open(App app, Modal modal) {
+        Layer.OpenSurface(app, modal, LayerKind.Page);
+        return modal;
+    }
+    private static void OpenSurface(App app, LayerSurface dialog, LayerKind kind) {
+        App host = app != null ? app : App.Current;
+        if (host == null || !host.isRunning || dialog == null) { return; }
+        if (dialog.layerHandle != null && !dialog.layerHandle.BelongsTo(host)) { return; }
+        if (dialog.layerHandle == null && dialog.parent == null) {
+            dialog.layerHandle = new LayerHandle();
+            dialog.layerHandle.Bind(host, dialog, kind, null);
+        }
+        LayerHandle session = dialog.layerHandle;
+        if (session != null && session.IsMinimized()) { session.BringToFront(); return; }
+        dialog.OpenSurface();
+        // Open callbacks may close, reopen, or replace the body before mounting.
+        if (!host.isRunning || !dialog.IsOpen() || session == null || dialog.layerHandle != session) { return; }
+        Drawer drawer = dialog as Drawer;
+        Control body = drawer != null ? drawer.contentBox : ((Modal)dialog).bodyContent;
+        Layer.Mount(host, dialog, body, drawer == null || drawer.mask, session.window != null && session.window.floating);
+    }
+    // Use the same visible, enabled endpoints as keyboard navigation. Never
+    // activate the close/confirm chrome by default or override callback focus.
+    private static void Mount(App app, Control dialog, Control body, bool modal, bool floating) {
+        if (app == null || app.overlayHost == null || dialog.parent != null) { return; }
+        OverlayHost host = app.overlayHost;
+        if (host.MountedAt(null, dialog)) { return; }
+        if (floating) { host.PushWindow(app, dialog); return; }
+        host.Push(app, null, dialog, modal);
+        if (!modal || body == null || app.focus == null || app.focus.focusedControl != null
+                || app.blurredFocus != null || app.overlayHost != host || host.ActiveRoot() != dialog) { return; }
+        List<Control> candidates = new List<Control>();
+        body.CollectInputFocus(app, candidates);
+        for (int i = 0; i < candidates.Count; i = i + 1) {
+            Control target = candidates[i];
+            if (target != null && target.InputFocusEligible(app, dialog)) {
+                if (app.isRunning && app.overlayHost == host && host.ActiveRoot() == dialog
+                        && app.focus.focusedControl == null) { target.Focus(app); }
+                return;
+            }
+        }
+    }
+    public static LayerHandle Open(App app, LayerOptions options) {
+        App host = app != null ? app : App.Current;
+        if (host == null || !host.isRunning || host.overlayHost == null || options == null) { return new LayerHandle(); }
+        LayerHandle old = Layer.Find(host, options.Id);
+        if (old != null) {
+            old.BringToFront();
+            return old;
+        }
+        LayerKind kind = options.Kind;
+        if (kind == LayerKind.Message || kind == LayerKind.Toast || kind == LayerKind.Notification || kind == LayerKind.Tips) {
+            return Layer.PublishOptions(host, options);
+        }
+        if (kind == LayerKind.Loading) {
+            LayerHandle loading = Layer.Last(host, kind);
+            if (loading != null) { return loading; }
+        }
+        LayerHandle h = new LayerHandle();
+        if (options.Content != null && options.Content.parent != null) { return h; }
+        if (kind == LayerKind.Drawer) {
+            Drawer d = new Drawer(options.Title);
+            string side = options.Side;
+            d.Placement(side == "left" || side == "top" || side == "bottom" ? side : "right");
+            int size = side == "top" || side == "bottom" ? options.Height : options.Width;
+            d.Size(size > 0 ? size : 360);
+            d.Mask(options.Shade); d.layerMaskClose = options.ShadeClose;
+            d.closeBtn.SetShown(options.ShowClose);
+            d.closeBtn.Tip = Lang.Tr("Close", "关闭");
+            if (options.Content != null) { d.Content(options.Content); }
+            else if (options.Text != "") { d.Content(new Label(options.Text) { wrap = true }); }
+            if (options.Buttons != null) { d.Actions(options.Buttons); }
+            if (options.Skin != "") { d.Box().AddClass(options.Skin); }
+            d.layerHandle = h; h.Bind(host, d, kind, options);
+            Layer.Open(host, d);
+        } else {
+            Modal m = new Modal(options.Title);
+            m.Mask(options.Shade); m.MaskClosable(options.ShadeClose);
+            m.closeBtn.Tip = Lang.Tr("Close", "关闭");
+            if (!options.ShowClose) { m.Box().HeaderExtra(null); }
+            if (options.Skin != "") { m.Box().AddClass(options.Skin); }
+            if (options.Width > 0) { m.Width(options.Width); }
+            if (options.Height > 0) { m.Height(options.Height); }
+            m.layerHandle = h; h.Bind(host, m, kind, options);
+            Layer.ConfigureDialog(m, h, options);
+            Layer.Open(host, m);
+            if (kind == LayerKind.Alert && host.overlayHost.ActiveRoot() == m && host.blurredFocus == null
+                    && host.FocusedControl() == null && m.okBtn.InputFocusEligible(host, m)) { m.okBtn.Focus(host); }
+        }
+        if (h.IsOpen() && options.Opened != null) { options.Opened(); }
+        return h;
+    }
+    private static void ConfigureDialog(Modal m, LayerHandle h, LayerOptions o) {
+        if (o.Kind == LayerKind.Prompt) {
+            TextInputBase editor;
+            if (o.Multiline && !o.Password) { editor = new TextArea(o.Placeholder); }
+            else {
+                Input input = new Input(o.Placeholder) { password = o.Password };
+                if (o.Buttons == null) { input.Submit.Add(h.Accept); }
+                editor = input;
+            }
+            editor.MaxLen = Math.Max(0, o.MaxLength);
+            editor.SetText(o.Value != null ? o.Value : "");
+            m.Content(editor);
+        } else if (o.Kind == LayerKind.Loading) {
+            m.Box().BodyClassName = "justify-center";
+            m.Content(o.Content != null ? o.Content : h.CreateLoading(o));
+        } else if (o.Content != null) { m.Content(o.Content); }
+        else if (o.Kind == LayerKind.Alert || o.Kind == LayerKind.Confirm) { m.Content(new AlertBox(o.Text)); }
+        else { m.Content(new Label(o.Text) { wrap = true }); }
+        if (o.Buttons != null) { m.Actions(o.Buttons); return; }
+        if (o.Kind == LayerKind.Page || o.Kind == LayerKind.Loading) { m.Actions(null); return; }
+        m.OkText(o.AcceptText != "" ? o.AcceptText : Lang.Tr("OK", "确定"));
+        m.CancelText(o.CancelText != "" ? o.CancelText : Lang.Tr("Cancel", "取消"));
+        h.BindButtons(o);
+        if (o.Kind == LayerKind.Alert) { m.Actions(new List<Control> { m.okBtn }); }
+        m.OnOk(h.Accept); m.OnCancel(h.CancelButton);
+    }
+    private static LayerHandle Session(Control c) {
+        if (c is LayerSurface) { return ((LayerSurface)c).layerHandle; }
+        if (c is MessageToast) { return ((MessageToast)c).layerHandle; }
+        return null;
+    }
+    private static List<LayerHandle> Sessions(App app) {
+        List<LayerHandle> result = new List<LayerHandle>();
+        App host = app != null ? app : App.Current;
+        if (host == null || host.overlayHost == null) { return result; }
+        OverlayHost overlays = host.overlayHost;
+        Control feedback = overlays.FeedbackRoot();
+        if (feedback != null) {
+            for (int i = feedback.ChildCount() - 1; i >= 0; i--) {
+                LayerHandle item = Layer.Session(feedback.ChildAt(i));
+                if (item != null) { result.Add(item); }
+            }
+        }
+        for (int i = overlays.Depth() - 1; i >= 0; i--) {
+            LayerHandle item = Layer.Session(overlays.EntryAt(i).popup);
+            if (item != null) { result.Add(item); }
+        }
+        return result;
+    }
+    public static LayerHandle Find(App app, string id) {
+        if (id == null || id == "") { return null; }
+        foreach (LayerHandle h in Layer.Sessions(app)) { if (h.Id == id) { return h; } }
+        return null;
+    }
+    public static LayerHandle Last(App app, LayerKind kind) {
+        foreach (LayerHandle h in Layer.Sessions(app)) { if (h.Kind == kind) { return h; } }
+        return null;
+    }
+    public static void Close(App app, string id) {
+        LayerHandle h = Layer.Find(app, id);
+        if (h != null) { h.Close(); }
+    }
+    public static void CloseLast(App app, LayerKind kind) {
+        LayerHandle h = Layer.Last(app, kind);
+        if (h != null) { h.Close(); }
+    }
+    public static void CloseAll(App app, LayerKind kind) {
+        foreach (LayerHandle h in Layer.Sessions(app)) { if (h.Kind == kind) { h.Close(); } }
+    }
+    public static void CloseAll(App app) {
+        foreach (LayerHandle h in Layer.Sessions(app)) { h.Close(); }
+    }
+    private static FeedbackHandle PublishOptions(App app, LayerOptions o) {
+        int lane = o.Kind == LayerKind.Notification ? Layer.TopRight : (o.Kind == LayerKind.Toast ? Layer.BottomCenter : Layer.TopCenter);
+        int defaultMs = o.Kind == LayerKind.Tips ? 3000 : (lane == Layer.TopRight ? Layer.NoticeMs : Layer.BriefMs);
+        int duration = o.DurationMs >= 0 ? o.DurationMs : defaultMs;
+        return Layer.PublishCore(app, o.Title, o.Text, lane == Layer.BottomCenter ? 1 : 2, lane, duration, o.AcceptText, o.Yes, o);
+    }
+    public static LayerHandle Page(App app, string title, Control content, int width, int height) {
+        return Layer.Open(app, new LayerOptions { Title = title, Content = content, Width = width, Height = height });
+    }
+    public static LayerHandle Confirm(App app, string title, string text, Action yes, Action cancel) {
+        return Layer.Open(app, new LayerOptions { Kind = LayerKind.Confirm, Title = title, Text = text,
+            Yes = yes, Cancel = cancel });
+    }
+    public static LayerHandle Prompt(App app, string title, string value, LayerOptions.SubmitHandler submit) {
+        return Layer.Open(app, new LayerOptions { Kind = LayerKind.Prompt, Title = title, Value = value, Submit = submit });
+    }
+    public static LayerHandle Load(App app, string text, int timeoutMs) {
+        return Layer.Open(app, new LayerOptions { Kind = LayerKind.Loading, Text = text, Width = 320,
+            ShowClose = false, DurationMs = timeoutMs });
+    }
+    public static LayerHandle Tips(App app, Control anchor, string text) {
+        return Layer.Tips(app, anchor, text, "right");
+    }
+    public static LayerHandle Tips(App app, Control anchor, string text, int direction) {
+        string side = direction == 1 ? "top" : (direction == 3 ? "bottom" : (direction == 4 ? "left" : "right"));
+        return Layer.Tips(app, anchor, text, side);
+    }
+    public static LayerHandle Tips(App app, Control anchor, string text, string side) {
+        return Layer.Open(app, new LayerOptions { Kind = LayerKind.Tips, Text = text, Side = side,
+            Anchor = anchor });
+    }
+    public static LayerHandle Tab(App app, string title, Tabs tabs, int width, int height) {
+        return Layer.Page(app, title, tabs, width, height);
+    }
+    public static LayerHandle Photos(App app, string title, List<string> paths, int start) {
+        Carousel album = new Carousel();
+        if (paths != null) {
+            foreach (string path in paths) {
+                if (path != null && path != "") { album.AddSlideView(new Image(path, path, "contain")); }
+            }
+        }
+        if (album.slides.Count == 0) { return new LayerHandle(); }
+        album.Index.Set(Math.Max(0, Math.Min(start, album.slides.Count - 1)));
+        album.InlineStyle("height: 55vh; width: 100%");
+        return Layer.Page(app, title, album, 800, 0);
+    }
+    public static Drawer Slide(App app, string side, string title, Control body, int size) {
+        LayerHandle h = Layer.Open(app, new LayerOptions { Kind = LayerKind.Drawer, Title = title,
+            Content = body, Side = side, Width = size, Height = size, ShadeClose = true });
+        return h.Root as Drawer;
+    }
+    public static Drawer Left(App app, string title, Control body, int width) {
+        return Layer.Slide(app, "left", title, body, width);
+    }
+    public static Drawer Right(App app, string title, Control body, int width) {
+        return Layer.Slide(app, "right", title, body, width);
+    }
+    public static Modal Alert(App app, string title, string text) {
+        LayerHandle h = Layer.Open(app, new LayerOptions { Kind = LayerKind.Alert, Title = title, Text = text, ShadeClose = true });
+        return h.Root as Modal;
+    }
+    public static void CloseTop(App app) {
+        App host = app != null ? app : App.Current;
+        if (host != null && host.overlayHost != null) { host.overlayHost.Dismiss(); }
+    }
+    public static void ClearFeedback(App app) {
+        App host = app != null ? app : App.Current;
+        if (host != null && host.overlayHost != null) { host.overlayHost.ClearFeedback(); }
+    }
+    public static FeedbackHandle Msg(App app, string text) { return Layer.Msg(app, text, 2, "", null); }
+    internal static FeedbackHandle Msg(App app, string text, int tone, string label, Action action) {
+        return Layer.PublishCore(app, "", text, tone, Layer.TopCenter, action != null ? Layer.ActionMs : Layer.BriefMs, label, action, null);
+    }
+    public static FeedbackHandle Toast(App app, string text) { return Layer.Toast(app, text, Layer.BriefMs); }
+    public static FeedbackHandle Toast(App app, string text, int durationMs) {
+        return Layer.PublishCore(app, "", text, 1, Layer.BottomCenter, durationMs > 0 ? durationMs : Layer.BriefMs, "", null, null);
+    }
+    public static FeedbackHandle Toast(App app, string text, string label, Action action) {
+        return Layer.PublishCore(app, "", text, 1, Layer.BottomCenter, Layer.ActionMs, label, action, null);
+    }
+    public static FeedbackHandle Notify(App app, string title, string text) { return Layer.Notify(app, title, text, Layer.NoticeMs); }
+    public static FeedbackHandle Notify(App app, string title, string text, int durationMs) {
+        return Layer.PublishCore(app, title, text, 2, Layer.TopRight, durationMs < 0 ? Layer.NoticeMs : durationMs, "", null, null);
+    }
+    public static FeedbackHandle Notify(App app, string title, string text, string label, Action action) {
+        return Layer.PublishCore(app, title, text, 2, Layer.TopRight, 0, label, action, null);
+    }
+    private static FeedbackHandle PublishCore(App app, string title, string text, int tone, int lane,
+            int duration, string actionText, Action action, LayerOptions options) {
+        App host = app != null ? app : App.Current;
+        FeedbackHandle handle = new FeedbackHandle();
+        if (host == null || !host.isRunning || host.overlayHost == null) { return handle; }
+        if (text == null || text == "") { text = title; title = ""; }
+        if (text == null || text == "") { return handle; }
+        bool tip = options != null && options.Kind == LayerKind.Tips;
+        if (tip) {
+            if (!LayerTip.ValidAnchor(host, options.Anchor)) { return handle; }
+            if (!options.TipsMore) {
+                Layer.CloseAll(host, LayerKind.Tips);
+                // End callbacks may close this window, detach the target or publish a new tip.
+                if (!host.isRunning || !LayerTip.ValidAnchor(host, options.Anchor)
+                        || Layer.Last(host, LayerKind.Tips) != null || Layer.Find(host, options.Id) != null) { return handle; }
+            }
+        }
+        MessageToast card = new MessageToast(title, text, tip ? 1 : tone, lane, duration, actionText, action,
+            tip ? options : null);
+        if (options != null && options.Skin != "") { card.AddClass(options.Skin); }
+        card.layerHandle = handle;
+        LayerKind kind = lane == Layer.TopRight ? LayerKind.Notification
+            : (lane == Layer.BottomCenter ? LayerKind.Toast : LayerKind.Message);
+        handle.Bind(host, card, options != null ? options.Kind : kind, options);
+        MessageStack.Publish(host, card);
+        if (handle.IsOpen() && options != null && options.Opened != null) { options.Opened(); }
+        return handle;
+    }
+}

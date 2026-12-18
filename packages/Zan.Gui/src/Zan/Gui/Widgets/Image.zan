@@ -1,0 +1,426 @@
+using System;
+using System.IO;
+using Zan.Gui;
+namespace Zan.Gui.Widget;
+public class Image : Control {
+    public override string Kind() { return "Image"; }
+    public override Control CreateCloneShell() { return new Image(); }
+    public Binding<string> Src;
+    // A borrowed surface takes priority over Src until detached. Ownership
+    // remains with the producer, including after switching back to Src.
+    private Canvas pixelSource;
+    public void SetSurface(Canvas source) {
+        pixelSource=source;
+        resolvedSrc=null;
+        RequestRedraw();
+    }
+    public string Alt;
+    public string Fit;
+    // 图片就绪（已解码并缓存）。工作线程触发时自动封送回 UI 线程。
+    [Event]
+    public UiEvent Loaded;
+    // 解码失败、URL 取回失败或超时。
+    [Event]
+    public UiEvent Error;
+    private string resolvedSrc;  // 已解析过的 Src；null = 尚未解析
+    private string imgKey;  // 绘制用 key：文件路径或 mem: 注册 key
+    private int imgW;  // 已知像素尺寸
+    private int imgH;
+    private int loadState;  // 0 占位/加载中，1 已加载，2 失败
+    private bool isSvg;
+    private string svgText;  // SVG 源文本（文件 / URL / 非 base64 data URI）
+    private byte[] svgBytes;  // SVG 源字节（base64 data URI）
+    private int svgBytesLen;
+    private string svgBaseKey;  // SVG 的固有尺寸注册 key
+    private string svgRasterKey;  // 当前按盒子尺寸光栅的注册 key
+    private int svgTargetW;
+    private int svgTargetH;
+    private int svgRasterW;
+    private int svgRasterH;
+    public void InitImage(string src, string alt, string fit) {
+        this.InitControl("image");
+        styleSurfaceOwned = true;
+        Src = src != null ? src : "";
+        Alt = alt != null ? alt : "";
+        Fit = fit != null ? fit : "";
+        Loaded = new UiEvent();
+        Error = new UiEvent();
+        resolvedSrc = null;
+        imgKey = "";
+        imgW = 0;
+        imgH = 0;
+        loadState = 0;
+        isSvg = false;
+        svgText = "";
+        svgBytes = null;
+        svgBytesLen = 0;
+        svgBaseKey = "";
+        svgRasterKey = "";
+        svgRasterW = 0;
+        svgRasterH = 0;
+    }
+    public Image() { InitImage("", "", ""); }
+    public Image(string src) { InitImage(src, "", ""); }
+    public Image(string src, string alt) { InitImage(src, alt, ""); }
+    public Image(string src, string alt, string fit) { InitImage(src, alt, fit); }
+    public string FitMode() {
+        if (Fit == "cover") { return "cover"; }
+        if (Fit == "fill") { return "fill"; }
+        if (Fit == "none") { return "none"; }
+        return "contain";
+    }
+    private void Resolve(App app) {
+        if (pixelSource!=null) {
+            imgW=pixelSource.Width(); imgH=pixelSource.Height();
+            isSvg=false; loadState=1; return;
+        }
+        string src = "";
+        if (Src != null) { src = Src.Get(); }
+        if (src == null) { src = ""; }
+        if (resolvedSrc != null && src == resolvedSrc) { return; }
+        resolvedSrc = src;
+        this.ResetState();
+        if (src == "") { return; }
+        if (src.StartsWith("data:")) { this.ResolveDataUri(src); return; }
+        if (src.StartsWith("http://") || src.StartsWith("https://")) {
+            this.ResolveUrl(app, src);
+            return;
+        }
+        if (src.ToLower().EndsWith(".svg")) { this.ResolveSvgFile(src); return; }
+        this.ResolveFile(src);
+    }
+    private void ResetState() {
+        loadState = 0;
+        imgW = 0;
+        imgH = 0;
+        imgKey = "";
+        isSvg = false;
+        svgText = "";
+        svgBytes = null;
+        svgBytesLen = 0;
+        svgBaseKey = "";
+        svgRasterKey = "";
+        svgRasterW = 0;
+        svgRasterH = 0;
+    }
+    private void MarkLoaded(int w, int h) {
+        imgW = w;
+        imgH = h;
+        loadState = 1;
+        if (Loaded != null) { Loaded.Post(this); }
+    }
+    private void ResolveFile(string src) {
+        imgKey = src;
+        int w = Canvas.ImageWidth(src);
+        if (w > 0) {
+            this.MarkLoaded(w, Canvas.ImageHeight(src));
+            return;
+        }
+        // 磁盘上没有：退到编译期内嵌资源（--embed / 模板 assets/）。原生加载器
+        // 只认磁盘路径，发布的单文件 exe 不随带 assets/ 目录时图片曾一律变成
+        // 替代文字占位。
+        if (File.EmbedExists(src)) {
+            byte[] bytes = File.ReadAllBytes(src);
+            if (bytes != null && bytes.Length > 0) {
+                imgKey = "mem:e" + StrHash(src);
+                w = Canvas.ImageWidth(imgKey);
+                if (w <= 0) { w = Canvas.ImageLoadMem(imgKey, bytes, bytes.Length); }
+                if (w > 0) {
+                    this.MarkLoaded(w, Canvas.ImageHeight(imgKey));
+                    return;
+                }
+            }
+        }
+        loadState = 2;
+    }
+    private void ResolveSvgFile(string path) {
+        string text = File.ReadAllText(path);
+        if (text == null || text.Length == 0) {
+            loadState = 2;
+            return;
+        }
+        isSvg = true;
+        svgText = text;
+        svgBaseKey = "mem:s" + StrHash(path);
+        this.RasterSvg(0, 0);
+    }
+    private void ResolveDataUri(string src) {
+        int comma = src.IndexOf(",");
+        if (comma < 0) { loadState = 2; return; }
+        string head = src.Substring(0, comma).ToLower();
+        string payload = src.Substring(comma + 1);
+        if (head.Contains("svg")) {
+            isSvg = true;
+            svgBaseKey = "mem:d" + StrHash(src);
+            if (head.Contains(";base64")) {
+                svgBytes = Convert.FromBase64String(payload);
+                if (svgBytes == null || svgBytes.Length <= 0) {
+                    loadState = 2;
+                    return;
+                }
+                svgBytesLen = svgBytes.Length;
+            } else {
+                svgText = payload;
+            }
+            this.RasterSvg(0, 0);
+            return;
+        }
+        if (!head.Contains(";base64")) { loadState = 2; return; }
+        byte[] bytes = Convert.FromBase64String(payload);
+        if (bytes == null || bytes.Length <= 0) { loadState = 2; return; }
+        imgKey = "mem:b" + StrHash(src);
+        int w = Canvas.ImageLoadMem(imgKey, bytes, bytes.Length);
+        if (w > 0) {
+            this.MarkLoaded(w, Canvas.ImageHeight(imgKey));
+        } else {
+            loadState = 2;
+        }
+    }
+    private void ResolveUrl(App app, string src) {
+        imgKey = "mem:u" + StrHash(src);
+        int w = Canvas.ImageWidth(imgKey);
+        if (w > 0) {
+            this.MarkLoaded(w, Canvas.ImageHeight(imgKey));
+            return;
+        }
+        loadState = 0;
+        UrlFetchFn fetcher = GuiWidgetState.Current().urlFetcher;
+        if (fetcher != null) {
+            fetcher(app, this, src, imgKey);
+        } else {
+            loadState = 2;
+        }
+    }
+    public delegate void UrlFetchFn(App app, Image img, string src, string key);
+    public static bool HasUrlFetcher() { return GuiWidgetState.Current().urlFetcher != null; }
+    public static void SetUrlFetcher(UrlFetchFn fn) { GuiWidgetState.Current().urlFetcher = fn; }
+    public delegate string UrlEnsureFn(App app, string url);
+    public static void SetUrlEnsurer(UrlEnsureFn fn) { GuiWidgetState.Current().urlEnsurer = fn; }
+    public static string EnsureUrl(App app, string url) {
+        UrlEnsureFn ensurer = GuiWidgetState.Current().urlEnsurer;
+        if (ensurer == null) { return null; }
+        return ensurer(app, url);
+    }
+    private void RasterSvg(int boxW, int boxH) {
+        string key = svgBaseKey;
+        if (boxW > 0 && boxH > 0) { key = svgBaseKey + "@" + boxW + "x" + boxH; }
+        int w = 0;
+        if (svgBytes != null) {
+            w = Canvas.ImageLoadSvg(key, svgBytes, svgBytesLen, boxW, boxH);
+        } else if (svgText != null && svgText != "") {
+            w = Canvas.ImageLoadSvg(key, svgText, boxW, boxH);
+        }
+        if (w <= 0) { loadState = 2; return; }
+        if (svgRasterKey != "" && svgRasterKey != key) { Canvas.EvictImage(svgRasterKey); }
+        svgRasterKey = key;
+        svgRasterW = w;
+        svgRasterH = Canvas.ImageHeight(key);
+        imgKey = key;
+        svgTargetW = boxW;
+        svgTargetH = boxH;
+        // 量测只读文档固有尺寸，不能让上一帧的物理像素再次参与 DPI 换算。
+        if (boxW <= 0 || boxH <= 0) { imgW = w; imgH = svgRasterH; }
+        loadState = 1;
+    }
+    public void OnFetched(string key, int w, int h) {
+        if (key != imgKey || loadState == 1) { return; }
+        this.MarkLoaded(w, h);
+    }
+    public void OnSvgFetched(string text) {
+        if (loadState == 1) { return; }
+        if (text == null || text == "") {
+            loadState = 2;
+            if (Error != null) { Error.Post(this); }
+            return;
+        }
+        isSvg = true;
+        svgText = text;
+        svgBaseKey = imgKey;
+        this.RasterSvg(0, 0);
+        if (loadState == 1 && Loaded != null) { Loaded.Post(this); }
+    }
+    public void OnFetchFailed() {
+        if (loadState == 1) { return; }
+        loadState = 2;
+        if (Error != null) { Error.Post(this); }
+    }
+    public void Reload() {
+        if (imgKey != "" && (imgKey.StartsWith("mem:u") || svgRasterKey != "")) { Canvas.EvictImage(imgKey); }
+        resolvedSrc = null;
+    }
+    public static long StrHash(string s) {
+        long h = 5381;
+        if (s == null) { return h; }
+        for (int i = 0; i < s.Length; i = i + 1) {
+            h = (h * 33 + (s[i] & 255)) % 2147483647;
+        }
+        return h;
+    }
+    public static int ScaleTo(int v, int num, int den) {
+        if (den <= 0) { return v; }
+        return (int)(((long)v * (long)num * 2 + (long)den) / ((long)den * 2));
+    }
+    // ---- 保留模式钩子（Control）-------------------------------------
+
+    // 测量：CSS 尺寸优先，缺一边时按已加载图片的纵横比补齐，
+    // 未加载时兜底 96x96。
+    public override void OnMeasure(App app) {
+        if (app == null) { return; }
+        this.Resolve(app);
+        StyleBox s = this.ResolveStyleCached(app, "image", Class, Style.SNormal());
+        int cssW = s.WidthOr(-1);
+        int cssH = s.HeightOr(-1);
+        int dw = 96;
+        int dh = 96;
+        if (cssW > 0 && cssH > 0) {
+            dw = cssW;
+            dh = cssH;
+        } else if (loadState == 1 && imgW > 0 && imgH > 0) {
+            if (cssW > 0) {
+                dw = cssW;
+                dh = this.ScaleTo(cssW, imgH, imgW);
+            } else if (cssH > 0) {
+                dh = cssH;
+                dw = this.ScaleTo(cssH, imgW, imgH);
+            } else {
+                dw = app.Scale(imgW);
+                dh = app.Scale(imgH);
+            }
+        } else {
+            if (cssW > 0) { dw = cssW; }
+            if (cssH > 0) { dh = cssH; }
+        }
+        prefW = dw;
+        prefH = dh;
+    }
+    public override void OnPaint(App app) {
+        if (app == null || app.canvas == null) { return; }
+        this.Resolve(app);
+        if (bw <= 0 || bh <= 0) { return; }
+        Canvas c = app.canvas;
+        StyleBox s = this.ResolveStyleCached(app, "image", Class, Style.SNormal());
+        bool groupFill = s.CanGroupFill(c, bw, bh) && s.PadLOr(0) == 0 && s.PadTOr(0) == 0
+            && s.PadROr(0) == 0 && s.PadBOr(0) == 0;
+        if (groupFill) { s.PaintContentFrame(app, c, bx, by, bw, bh); }
+        else { s.Paint(app, bx, by, bw, bh); }
+        // 先算内容盒，再栅格化、适配和裁剪。先按外框放大会把源图四边藏在边框下面。
+        int left = s.BorderLeftPx() + s.PadLOr(0); int top = s.BorderTopPx() + s.PadTOr(0);
+        int x = bx + left; int y = by + top;
+        int w = bw - left - s.BorderRightPx() - s.PadROr(0);
+        int h = bh - top - s.BorderBottomPx() - s.PadBOr(0);
+        if (w <= 0 || h <= 0) { return; }
+        bool ready = loadState == 1 && imgW > 0 && imgH > 0;
+        if (ready && isSvg) { this.PrepareSvg(app, w, h); }
+        bool rounded = s.PushContentClip(c, bx, by, bw, bh, x, y, w, h);
+        if (!rounded) { c.PushClip(x, y, w, h); }
+        try {
+            if (groupFill) { s.PaintContentFill(c, x, y, w, h); }
+            if (ready && loadState == 1) { this.BlitFitted(app, c, x, y, w, h); }
+            else { this.DrawPlaceholder(app, c, s, x, y, w, h); }
+        } finally {
+            if (rounded) { c.PopClipRoundCorners(); }
+            else { c.PopClip(); }
+        }
+    }
+    private void PrepareSvg(App app, int width, int height) {
+        int w = width; int h = height;
+        string fit = this.FitMode();
+        if (fit == "none") {
+            w = app.Scale(imgW); h = app.Scale(imgH);
+        } else if (fit == "cover" || fit == "fill") {
+            // 解码器按 contain 栅格化。先求覆盖盒子的尺寸，避免裁出一小块再放大。
+            long fullW = ((long)height * imgW + imgH - 1) / imgH;
+            long fullH = ((long)width * imgH + imgW - 1) / imgW;
+            // 极端长宽比限制中间位图，仍可沿用原来的裁切路径。
+            if (fullW > width && fullW * height <= 16777216L && fullW <= 16384L) { w = (int)fullW; }
+            if (fullH > height && fullH * width <= 16777216L && fullH <= 16384L) { h = (int)fullH; }
+        }
+        if (w != svgTargetW || h != svgTargetH || Canvas.ImageWidth(svgRasterKey) <= 0) {
+            this.RasterSvg(w, h);
+        }
+    }
+    private void BlitSource(Canvas c,int x,int y,int w,int h,int sx,int sy,int sw,int sh) {
+        if (pixelSource==null) { c.BlitImage(imgKey,x,y,w,h,sx,sy,sw,sh); return; }
+        if (sw==0) { sw=imgW; sh=imgH; }
+        if (sw==w && sh==h) { c.BlitSurface(pixelSource,x,y,sx,sy,w,h); }
+        else { c.BlitSurfaceScaled(pixelSource,x,y,w,h,sx,sy,sw,sh); }
+    }
+    private void BlitFitted(App app, Canvas c, int x, int y, int w, int h) {
+        int sourceW = isSvg ? svgRasterW : imgW;
+        int sourceH = isSvg ? svgRasterH : imgH;
+        string fit = this.FitMode();
+        if (fit == "fill") {
+            BlitSource(c, x, y, w, h, 0, 0, 0, 0);
+        } else if (fit == "none") {
+            int dw = app.Scale(imgW);
+            int dh = app.Scale(imgH);
+            BlitSource(c, x + (w - dw) / 2, y + (h - dh) / 2,
+                        dw, dh, 0, 0, 0, 0);
+        } else if (fit == "cover") {
+            int sw = sourceW;
+            int sh = sourceH;
+            int sx = 0;
+            int sy = 0;
+            if ((long)w * (long)sourceH >= (long)h * (long)sourceW) {
+                sh = Math.Max(1, this.ScaleTo(sourceW, h, w));
+                sy = (sourceH - sh) / 2;
+            } else {
+                sw = Math.Max(1, this.ScaleTo(sourceH, w, h));
+                sx = (sourceW - sw) / 2;
+            }
+            BlitSource(c, x, y, w, h, sx, sy, sw, sh);
+        } else {
+            int dw = w;
+            int dh = h;
+            if ((long)w * (long)sourceH <= (long)h * (long)sourceW) {
+                dh = Math.Max(1, this.ScaleTo(w, sourceH, sourceW));
+            } else {
+                dw = Math.Max(1, this.ScaleTo(h, sourceW, sourceH));
+            }
+            BlitSource(c, x + (w - dw) / 2, y + (h - dh) / 2,
+                        dw, dh, 0, 0, 0, 0);
+        }
+    }
+    private void DrawPlaceholder(App app, Canvas c, StyleBox s, int x, int y, int w, int h) {
+        string label = Alt;
+        if (label == null) { label = ""; }
+        if (label == "" && loadState == 2) { label = "..."; }
+        if (label == "") { return; }
+        c.DrawTextCentered(x, y, w, h, label, s.FgOr(0),
+                           s.FontOr(app.Scale(13)));
+    }
+    // ---- 设计器 / 序列化模型 ---------------------------------------
+
+    // 换图源：写绑定并作废已解析的路径缓存。
+    public void SetSrc(string v) {
+        string safe = v != null ? v : "";
+        if (Src != null) { Src.Set(safe); } else { Src = safe; }
+        resolvedSrc = null;
+    }
+
+    // 设计器属性面：src / alt / fit / class。
+    protected override List<PropSpec> DefineProps() {
+        List<PropSpec> ps = new List<PropSpec>();
+        ps.Add(PropSpec.Text("src", "Src").DefaultBinding().Str((Control c) => PropSpec.ReadStr(((Image)c).Src), (Control c, string v) => ((Image)c).SetSrc(v)));
+        ps.Add(PropSpec.TextField("Alt", (Control c) => ((Image)c).Alt, (Control c, string v) => { ((Image)c).Alt = v; }));
+        PropSpec fit = PropSpec.Enum("fit", "Fit",
+            new List<string>{ "contain", "cover", "fill", "none" });
+        // 实时绑定 Fit 字段本身（选项文本即取值）。此前绑的是
+        // FitIndex() 方法返回值的快照——SetProp 经 PropOf 命中这张
+        // 游离 spec，写入永远落不到控件（SetExtra 的活路被
+        // PropOf-first 管线挡住）。
+        fit.Str((Control c) => ((Image)c).Fit, (Control c, string v) => { ((Image)c).Fit = v; });
+        ps.Add(fit);
+        return ps;
+    }
+
+    // FitMode 的枚举序号（设计器 fit 下拉用）：0 contain / 1 cover /
+    // 2 fill / 3 none。
+    public int FitIndex() {
+        string f = this.FitMode();
+        if (f == "cover") { return 1; }
+        if (f == "fill") { return 2; }
+        if (f == "none") { return 3; }
+        return 0;
+    }
+}

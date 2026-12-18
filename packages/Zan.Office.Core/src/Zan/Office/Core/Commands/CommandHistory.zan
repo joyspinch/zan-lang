@@ -1,0 +1,209 @@
+using System;
+using Zan.Office.Core;
+
+namespace Zan.Office.Core.Commands;
+
+// 命令历史：撤销/重做双栈 + 连续输入合并 + 深度上限。
+// 规约：
+//   - Execute 成功才入栈；入栈前若栈顶命令声明可合并（CanMerge），则吸收而非入栈
+//     （连续输入一个撤销单元）；执行成功同时清空重做栈（分叉即丢弃）。
+//   - Undo/Redo 严格 LIFO——这个纪律保证"撤销某命令时文档状态 = 该命令刚执行完
+//     的状态"，是结构命令快照回滚正确性的前提。
+//   - 深度上限默认 100（对齐主流办公套件档位），超出从最老的一端出栈。
+//   - historyChanged 委托在栈状态变化后触发（UI 启用/禁用按钮、宏监听）；调用方
+//     持有自己的 UI 状态，本类只做通知，不回指任何 UI 对象（避免引用环）。
+public class CommandHistory {
+    private List<DocumentCommand> undoStack;
+    private List<DocumentCommand> redoStack;
+    private List<long> undoRevs;
+    private List<long> redoRevs;
+    private int undoHead;
+    private long nextRev;
+    private long baseRev;
+    private int limit;
+    private Action fireChanged;
+
+    public CommandHistory() {
+        this.undoStack = new List<DocumentCommand>();
+        this.redoStack = new List<DocumentCommand>();
+        this.undoRevs = new List<long>();
+        this.redoRevs = new List<long>();
+        this.undoHead = 0;
+        this.nextRev = 0L;
+        this.baseRev = 0L;
+        this.limit = 100;
+        this.fireChanged = null;
+    }
+
+    // 当前文档状态的唯一单调修订令牌：
+    // Save -> Edit -> Undo 回到原令牌（干净）；Save -> Undo -> New Edit 分配新令牌（脏）；
+    // 栈满淘汰后撤销到底回到 baseRev（不误回退为初始 0L）。
+    public long CurrentRevision {
+        get {
+            int n = this.undoRevs.Count;
+            return n > this.undoHead ? this.undoRevs[n - 1] : this.baseRev;
+        }
+    }
+
+    // 历史变化通知（可空委托字段；调用方用 lambda 订阅，注意别捕获宿主形成引用环）。
+    public void OnChanged(Action callback) {
+        this.fireChanged = callback;
+    }
+
+    // 深度上限（下限 1）。
+    public void SetLimit(int limit) {
+        if (limit < 1) { limit = 1; }
+        this.limit = limit;
+    }
+
+    // 撤销栈深度 / 重做栈深度（测试与状态栏观察用）。
+    public int UndoDepth {
+        get { return this.undoStack.Count - this.undoHead; }
+    }
+    public int RedoDepth {
+        get { return this.redoStack.Count; }
+    }
+
+    public bool CanUndo {
+        get { return this.undoStack.Count > this.undoHead; }
+    }
+    public bool CanRedo {
+        get { return this.redoStack.Count > 0; }
+    }
+
+    // 撤销栈顶命令的菜单文案（空栈返回空串）。
+    public string UndoLabel() {
+        if (this.undoStack.Count <= this.undoHead) { return ""; }
+        return this.undoStack[this.undoStack.Count - 1].label;
+    }
+
+    // 重做栈顶命令的菜单文案（空栈返回空串）。
+    public string RedoLabel() {
+        if (this.redoStack.Count == 0) { return ""; }
+        return this.redoStack[this.redoStack.Count - 1].label;
+    }
+
+    // 执行并记账。失败（含命令内部拒绝）不入栈、不清重做栈——失败的操作没有发生。
+    public bool Execute(Workbook doc, DocumentCommand cmd) {
+        if (cmd == null) { return false; }
+        bool ok = cmd.Execute(doc);
+        if (!ok) { return false; }
+        this.RecordExecuted(cmd);
+        return true;
+    }
+
+    public void RecordExecuted(DocumentCommand cmd) {
+        if (cmd == null || !cmd.succeeded) { return; }
+        this.nextRev = this.nextRev + 1L;
+        if (this.undoStack.Count > this.undoHead && this.undoStack[this.undoStack.Count - 1].CanMerge(cmd)) {
+            this.undoStack[this.undoStack.Count - 1].Merge(cmd);
+            if (this.undoRevs.Count > this.undoHead) {
+                this.undoRevs[this.undoRevs.Count - 1] = this.nextRev;
+            }
+        } else {
+            this.undoStack.Add(cmd);
+            this.undoRevs.Add(this.nextRev);
+            this.TrimUndoToLimit();
+        }
+        this.redoStack.Clear();
+        this.redoRevs.Clear();
+        this.Fire();
+    }
+
+    // 执行重算附带写回命令并捆绑到撤销栈顶单元（不增栈深、不触发连续输入合并）。
+    // 若撤销栈为空，仅执行不入栈。
+    public void AttachRecalc(Workbook doc, DocumentCommand cmd) {
+        if (cmd == null) { return; }
+        bool ok = cmd.Execute(doc);
+        if (!ok) { return; }
+        if (this.undoStack.Count <= this.undoHead) { return; }
+        int topIdx = this.undoStack.Count - 1;
+        DocumentCommand top = this.undoStack[topIdx];
+        CompositeCommand comp = top as CompositeCommand;
+        if (comp == null) {
+            comp = new CompositeCommand(top.label);
+            comp.AttachExecuted(top);
+            this.undoStack[topIdx] = comp;
+        }
+        comp.AttachExecuted(cmd);
+    }
+
+    // 撤销最近一条。空栈返回 false（文档不动）。
+    public bool Undo(Workbook doc) {
+        if (this.undoStack.Count <= this.undoHead) { return false; }
+        DocumentCommand cmd = this.undoStack[this.undoStack.Count - 1];
+        this.undoStack.RemoveAt(this.undoStack.Count - 1);
+        long rev = 0L;
+        if (this.undoRevs.Count > this.undoHead) {
+            rev = this.undoRevs[this.undoRevs.Count - 1];
+            this.undoRevs.RemoveAt(this.undoRevs.Count - 1);
+        }
+        if (this.undoStack.Count <= this.undoHead) {
+            this.undoStack.Clear();
+            this.undoRevs.Clear();
+            this.undoHead = 0;
+        }
+        cmd.Undo(doc);
+        this.redoStack.Add(cmd);
+        this.redoRevs.Add(rev);
+        this.Fire();
+        return true;
+    }
+
+    // 重做最近一条被撤销的命令。默认实现重新 Execute；失败则留在重做栈（可重试）。
+    public bool Redo(Workbook doc) {
+        if (this.redoStack.Count == 0) { return false; }
+        DocumentCommand cmd = this.redoStack[this.redoStack.Count - 1];
+        bool ok = cmd.Redo(doc);
+        if (!ok) { return false; }
+        this.redoStack.RemoveAt(this.redoStack.Count - 1);
+        long rev = 0L;
+        if (this.redoRevs.Count > 0) {
+            rev = this.redoRevs[this.redoRevs.Count - 1];
+            this.redoRevs.RemoveAt(this.redoRevs.Count - 1);
+        }
+        this.undoStack.Add(cmd);
+        this.undoRevs.Add(rev);
+        this.TrimUndoToLimit();
+        this.Fire();
+        return true;
+    }
+
+    private void TrimUndoToLimit() {
+        while (this.undoStack.Count - this.undoHead > this.limit) {
+            if (this.undoHead < this.undoRevs.Count) {
+                this.baseRev = this.undoRevs[this.undoHead];
+            }
+            this.undoStack[this.undoHead] = null;
+            this.undoHead = this.undoHead + 1;
+        }
+        if (this.undoHead >= 64 && this.undoHead * 2 >= this.undoStack.Count) {
+            int rem = this.undoStack.Count - this.undoHead;
+            List<DocumentCommand> compactStack = new List<DocumentCommand>();
+            List<long> compactRevs = new List<long>();
+            for (int i = 0; i < rem; i = i + 1) {
+                compactStack.Add(this.undoStack[this.undoHead + i]);
+                compactRevs.Add(this.undoRevs[this.undoHead + i]);
+            }
+            this.undoStack = compactStack;
+            this.undoRevs = compactRevs;
+            this.undoHead = 0;
+        }
+    }
+
+    // 清空（换文档/关闭文件时调用）。
+    public void Clear() {
+        this.undoStack.Clear();
+        this.redoStack.Clear();
+        this.undoRevs.Clear();
+        this.redoRevs.Clear();
+        this.undoHead = 0;
+        this.nextRev = 0L;
+        this.baseRev = 0L;
+        this.Fire();
+    }
+
+    private void Fire() {
+        if (this.fireChanged != null) { this.fireChanged(); }
+    }
+}

@@ -1,0 +1,91 @@
+using System;
+using System.Collections.Generic;
+using Zan.Com;
+namespace Zan.Com.TypeLib;
+
+// Read-only Win64 type library importer. Read the dispatch view of dual
+// interfaces, not their raw vtable view. Always release descriptors via the
+// ITypeInfo that allocated them. REGKIND_NONE never registers the component.
+public class ComTypeLibrary {
+    #if WINDOWS
+    [DllImport("oleaut32", EntryPoint = "LoadTypeLibEx")]
+    private static extern int Load(nint path, int kind, nint library);
+    [DllImport("ole32", EntryPoint = "StringFromGUID2")]
+    private static extern int GuidText(nint guid, nint buffer, int size);
+    private static string NameOf(nint info, int id, nint cell) {
+        Marshal.WriteIntPtr(cell, 0);
+        ComException.Check(Com.Call5(info, 12, id, cell, 0, 0, 0), "ITypeInfo.GetDocumentation");
+        nint str = Marshal.ReadIntPtr(cell);
+        try { return OleAutomation.ReadString(str); }
+        finally { OleAutomation.FreeString(str); }
+    }
+    private static ComInterface Describe(nint info, nint mem) {
+        nint attr = Com.Get(info, 3);
+        if (attr == 0) { throw new Exception("ITypeInfo.GetTypeAttr failed"); }
+        try {
+            if (Marshal.ReadInt32(attr, 44) != 4) { return null; }
+            ComInterface result = new ComInterface();
+            result.Name = NameOf(info, -1, mem);
+            if (GuidText(attr, mem, 40) == 0) { throw new Exception("Invalid interface GUID"); }
+            result.Iid = Wide.Read(mem).Substring(1, 36);
+            int count = Marshal.ReadInt16(attr, 48) & 65535;
+            for (int i = 0; i < count; i++) {
+                ComException.Check(Com.Call2(info, 5, i, mem), "ITypeInfo.GetFuncDesc");
+                nint desc = Marshal.ReadIntPtr(mem);
+                try {
+                    int id = Marshal.ReadInt32(desc);
+                    // Exclude the inherited IUnknown / IDispatch methods.
+                    if (id >= 0x60000000 && id < 0x60020000) { continue; }
+                    ComMember member = new ComMember();
+                    member.Name = NameOf(info, id, mem);
+                    member.Id = id;
+                    member.Flags = Marshal.ReadInt32(desc, 28);
+                    member.ReturnType = Marshal.ReadInt16(desc, 56);
+                    int n = Marshal.ReadInt16(desc, 36);
+                    if (n < 0) { continue; }
+                    member.Parameters = new int[n];
+                    member.Optional = Marshal.ReadInt16(desc, 38);
+                    nint args = Marshal.ReadIntPtr(desc, 16);
+                    for (int a = 0; a < n; a++) {
+                        member.Parameters[a] = Marshal.ReadInt16(args + a * 32, 8);
+                    }
+                    result.Members.Add(member);
+                } finally { Com.Call1(info, 20, desc); }
+            }
+            return result;
+        } finally { Com.Call1(info, 19, attr); }
+    }
+    #endif
+    public static List<ComInterface> Read(string path) {
+        #if WINDOWS
+        ComException.Check(Com.CoInit(0, Com.Apartment()), "CoInitializeEx(STA)");
+        nint name = 0;
+        nint mem = 0;
+        nint lib = 0;
+        try {
+            name = Wide.Of(path);
+            mem = OleAutomation.Buffer(80);
+            ComException.Check(Load(name, 2, mem), "LoadTypeLibEx " + path);
+            lib = Marshal.ReadIntPtr(mem);
+            int count = Com.Call0(lib, 3);
+            List<ComInterface> interfaces = new List<ComInterface>();
+            for (int i = 0; i < count; i++) {
+                ComException.Check(Com.Call2(lib, 4, i, mem), "ITypeLib.GetTypeInfo");
+                nint info = Marshal.ReadIntPtr(mem);
+                try {
+                    ComInterface item = Describe(info, mem);
+                    if (item != null) { interfaces.Add(item); }
+                } finally { Com.Release(info); }
+            }
+            return interfaces;
+        } finally {
+            Com.Release(lib);
+            if (mem != 0) { NativeMemory.Free(mem); }
+            if (name != 0) { Wide.Free(name); }
+            Com.CoUninit();
+        }
+        #else
+        throw new PlatformNotSupportedException("Type libraries require Windows");
+        #endif
+    }
+}

@@ -1,0 +1,869 @@
+// TypeChecker.Patterns.zan - Pattern matching, switch expressions, ADT variant bindings, and `is` patterns.
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Sema;
+
+public partial class TypeChecker {
+    private int CheckSwitchExpr(int nodeId, int expectedTypeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int scrutType = this.Types.UnwrapRef(this.CheckExpr(n.A, this.Types.TypeError));
+        int accType = this.Types.TypeError;
+
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int armId = this.Arena.GetChild(nodeId, i);
+            AstNode arm = this.Arena.GetNode(armId);
+
+            Scope saved = this.curScope;
+            this.curScope = new Scope(saved, this.curMethodSymId);
+
+            if (arm.A >= 0) {
+                this.CheckPattern(arm.A, scrutType);
+            }
+            if (arm.B >= 0) {
+                int guardType = this.Types.UnwrapRef(this.CheckExpr(arm.B, this.Types.TypeBool));
+                if (!this.Types.IsError(guardType) && guardType != this.Types.TypeBool) {
+                    this.Diag.Error("S0112", "switch 'when' guard must have type 'bool'", this.Arena.GetNode(arm.B).Span);
+                }
+            }
+
+            int armType = arm.C >= 0 ? this.Types.UnwrapRef(this.CheckExpr(arm.C, expectedTypeId)) : this.Types.TypeError;
+            this.RecordType(armId, armType);
+            this.curScope = saved;
+
+            accType = this.MergeSwitchBranchType(accType, armType, expectedTypeId);
+        }
+
+        if (n.B >= 0) { this.CheckStmt(n.B); }
+        this.CheckSwitchExhaustiveness(nodeId, scrutType, true);
+
+        if (this.Types.IsError(accType) && expectedTypeId > 0 && !this.Types.IsError(expectedTypeId)) {
+            accType = expectedTypeId;
+        }
+        return accType;
+    }
+
+    private bool IsInDeterministicContext() {
+        if (this.curMethodSymId > 0) {
+            Symbol ms = this.Symbols.GetSymbol(this.curMethodSymId);
+            if (ms.IsValid() && (ms.ExtraFlags & SymExtraFlags.Deterministic()) != 0) {
+                return true;
+            }
+        }
+        if (this.curTypeSymId > 0) {
+            Symbol ts = this.Symbols.GetSymbol(this.curTypeSymId);
+            if (ts.IsValid() && (ts.ExtraFlags & SymExtraFlags.Deterministic()) != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private bool IsUnconditionalCatchAllPattern(int patNodeId, int scrutType) {
+        if (patNodeId < 0) { return false; }
+        AstNode p = this.Arena.GetNode(patNodeId);
+        if (p.Kind == AstKind.Ident && p.NameId > 0 && this.Interner.Get(p.NameId) == "_") {
+            return true;
+        }
+        if (p.Kind != AstKind.PatternNode) {
+            return false;
+        }
+        string nameStr = p.NameId > 0 ? this.Interner.Get(p.NameId) : "";
+        // Discard `_`
+        if (nameStr == "_" && p.A < 0 && p.ListLen == 0 && p.Op == TokenKind.Invalid) {
+            return true;
+        }
+        // `var x`
+        if (p.Op == TokenKind.KwVar) {
+            return true;
+        }
+        // `pat1 or pat2`
+        if (nameStr == "or" && p.A >= 0 && p.B >= 0) {
+            return this.IsUnconditionalCatchAllPattern(p.A, scrutType) ||
+                   this.IsUnconditionalCatchAllPattern(p.B, scrutType);
+        }
+        // Type pattern `T` or `T x` covering the scrutinee type
+        if (p.Op == TokenKind.Invalid && p.A >= 0) {
+            int patTid = this.NodeTypes[patNodeId];
+            if (patTid > 0 && !this.Types.IsError(patTid) && !this.Types.IsError(scrutType) &&
+                this.Types.IsAssignable(patTid, scrutType, this.Symbols)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void CollectCoveredSwitchTargets(
+        int patNodeId,
+        int scrutType,
+        int enumSymId,
+        bool isBool,
+        HashSet<int> coveredSyms,
+        HashSet<long> coveredVals,
+        ref bool hasCatchAll,
+        ref bool covTrue,
+        ref bool covFalse
+    ) {
+        if (patNodeId < 0 || hasCatchAll) { return; }
+        if (this.IsUnconditionalCatchAllPattern(patNodeId, scrutType)) {
+            hasCatchAll = true;
+            return;
+        }
+
+        AstNode p = this.Arena.GetNode(patNodeId);
+        if (p.Kind == AstKind.PatternNode) {
+            string nameStr = p.NameId > 0 ? this.Interner.Get(p.NameId) : "";
+            if (nameStr == "or" && p.A >= 0 && p.B >= 0) {
+                this.CollectCoveredSwitchTargets(p.A, scrutType, enumSymId, isBool, coveredSyms, coveredVals, ref hasCatchAll, ref covTrue, ref covFalse);
+                this.CollectCoveredSwitchTargets(p.B, scrutType, enumSymId, isBool, coveredSyms, coveredVals, ref hasCatchAll, ref covTrue, ref covFalse);
+                return;
+            }
+            if (enumSymId > 0 && p.Op == TokenKind.Invalid && p.A < 0 && p.NameId > 0) {
+                int varSym = patNodeId < this.NodeSymbols.Length ? this.NodeSymbols[patNodeId] : 0;
+                if (varSym > 0) {
+                    Symbol vs = this.Symbols.GetSymbol(varSym);
+                    if (vs.Kind == SymbolKind.EnumMember && vs.ParentSymId == enumSymId) {
+                        bool allSubWild = true;
+                        int payloadCount = this.Symbols.GetParamCount(varSym);
+                        for (int i = 0; i < p.ListLen; i = i + 1) {
+                            int subPatId = this.Arena.GetChild(patNodeId, i);
+                            int subType = i < payloadCount
+                                ? this.Symbols.GetSymbol(this.Symbols.GetParam(varSym, i)).TypeId
+                                : this.Types.TypeError;
+                            if (!this.IsUnconditionalCatchAllPattern(subPatId, subType)) {
+                                allSubWild = false;
+                                break;
+                            }
+                        }
+                        if (allSubWild) {
+                            coveredSyms.Add(varSym);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        if (isBool) {
+            if (p.Kind == AstKind.LitBool) {
+                if (p.IntVal != 0L) { covTrue = true; } else { covFalse = true; }
+            }
+            return;
+        }
+
+        if (enumSymId > 0) {
+            int symId = patNodeId < this.NodeSymbols.Length ? this.NodeSymbols[patNodeId] : 0;
+            if (symId > 0) {
+                Symbol ms = this.Symbols.GetSymbol(symId);
+                if (ms.Kind == SymbolKind.EnumMember && ms.ParentSymId == enumSymId) {
+                    coveredSyms.Add(symId);
+                    if ((ms.ExtraFlags & SymExtraFlags.HasConstValue()) != 0 && this.Symbols.GetParamCount(symId) == 0) {
+                        coveredVals.Add(ms.ConstValue);
+                    }
+                }
+            }
+        }
+    }
+
+    // S28 exhaustive switch checker (W2205).
+    // Returns true if the switch is statically proven exhaustive over its finite enum/bool domain.
+    // Emits W2205 with missing variant names + fix-it for:
+    //   - any non-exhaustive `switch` expression on an enum (plain or ADT) or `bool`
+    //   - any non-exhaustive `switch` statement on an ADT enum
+    //   - any non-exhaustive `switch` statement on a plain enum or `bool` inside `[Deterministic]`
+    private bool CheckSwitchExhaustiveness(int nodeId, int rawScrutType, bool isExpr) {
+        if (rawScrutType <= 0 || this.Types.IsError(rawScrutType)) { return false; }
+        int scrutType = this.Types.UnwrapRef(rawScrutType);
+        SemaType sti = this.Types.GetType(scrutType);
+
+        bool isBool = scrutType == this.Types.TypeBool;
+        int enumSymId = 0;
+        if (!isBool) {
+            if (sti.Kind == TypeKind.Enum && sti.SymId > 0) {
+                enumSymId = sti.SymId;
+            } else if (sti.Kind == TypeKind.GenericInst && sti.SymId > 0 &&
+                       this.Types.GetType(sti.ElemTypeId).Kind == TypeKind.Enum) {
+                enumSymId = sti.SymId;
+            }
+        }
+        if (!isBool && enumSymId <= 0) { return false; }
+
+        bool isAdt = false;
+        List<int> enumMembers = null;
+        if (enumSymId > 0) {
+            enumMembers = new List<int>();
+            int mc = this.Symbols.GetMemberCount(enumSymId);
+            if (this.Symbols.GetTypeParamCount(enumSymId) > 0) { isAdt = true; }
+            for (int m = 0; m < mc; m = m + 1) {
+                int mid = this.Symbols.GetMember(enumSymId, m);
+                Symbol ms = this.Symbols.GetSymbol(mid);
+                if (ms.Kind == SymbolKind.EnumMember) {
+                    enumMembers.Add(mid);
+                    if (this.Symbols.GetParamCount(mid) > 0) { isAdt = true; }
+                }
+            }
+            if (enumMembers.Count == 0) { return false; }
+        }
+
+        AstNode n = this.Arena.GetNode(nodeId);
+        HashSet<int> coveredSyms = new HashSet<int>();
+        HashSet<long> coveredVals = new HashSet<long>();
+        bool hasCatchAll = false;
+        bool covTrue = false;
+        bool covFalse = false;
+
+        if (isExpr) {
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                int armId = this.Arena.GetChild(nodeId, i);
+                AstNode arm = this.Arena.GetNode(armId);
+                // Guarded arms (`when ...`) do not unconditionally cover a variant.
+                if (arm.B >= 0) { continue; }
+                if (arm.IntVal != 0L) {
+                    hasCatchAll = true;
+                    break;
+                }
+                if (arm.A >= 0) {
+                    this.CollectCoveredSwitchTargets(arm.A, scrutType, enumSymId, isBool, coveredSyms, coveredVals, ref hasCatchAll, ref covTrue, ref covFalse);
+                }
+            }
+        } else {
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                int caseId = this.Arena.GetChild(nodeId, i);
+                AstNode sc = this.Arena.GetNode(caseId);
+                if (sc.IntVal != 0L) {
+                    hasCatchAll = true;
+                    break;
+                }
+                if (sc.A >= 0) { continue; }
+                if (sc.B >= 0) {
+                    AstNode labels = this.Arena.GetNode(sc.B);
+                    for (int l = 0; l < labels.ListLen; l = l + 1) {
+                        this.CollectCoveredSwitchTargets(this.Arena.GetChild(sc.B, l), scrutType, enumSymId, isBool, coveredSyms, coveredVals, ref hasCatchAll, ref covTrue, ref covFalse);
+                    }
+                }
+            }
+        }
+
+        if (hasCatchAll) { return true; }
+
+        List<string> missing = new List<string>();
+        string typeName = isBool ? "bool" : this.Interner.Get(this.Symbols.GetSymbol(enumSymId).NameId);
+
+        if (isBool) {
+            if (!covTrue) { missing.Add("true"); }
+            if (!covFalse) { missing.Add("false"); }
+        } else {
+            for (int i = 0; i < enumMembers.Count; i = i + 1) {
+                int mid = enumMembers[i];
+                if (coveredSyms.Contains(mid)) { continue; }
+                Symbol ms = this.Symbols.GetSymbol(mid);
+                if (!isAdt && (ms.ExtraFlags & SymExtraFlags.HasConstValue()) != 0 && coveredVals.Contains(ms.ConstValue)) {
+                    continue;
+                }
+                missing.Add(this.Interner.Get(ms.NameId));
+            }
+        }
+
+        if (missing.Count == 0) { return true; }
+
+        bool shouldWarn = isExpr || isAdt || this.IsInDeterministicContext();
+        if (!shouldWarn) { return false; }
+
+        string missingShort = "";
+        string missingQual = "";
+        int shown = missing.Count < 6 ? missing.Count : 6;
+        for (int i = 0; i < shown; i = i + 1) {
+            if (i > 0) {
+                missingShort = missingShort + ", ";
+                missingQual = missingQual + ", ";
+            }
+            missingShort = missingShort + missing[i];
+            missingQual = missingQual + (isBool ? missing[i] : (typeName + "." + missing[i]));
+        }
+        if (missing.Count > shown) {
+            missingShort = missingShort + ", ...";
+            missingQual = missingQual + ", ...";
+        }
+
+        string kindStr = isExpr ? "expression" : "statement";
+        string msg = "non-exhaustive switch " + kindStr + " on '" + typeName + "'; missing case(s): " + missingShort;
+        string hint = isExpr
+            ? "add arm(s) for " + missingQual + " or a catch-all '_' arm"
+            : "add case(s) for " + missingQual + " or a 'default:' branch";
+        this.Diag.ReportRich(
+            DiagSeverity.Warning,
+            "W2205",
+            "switch-exhaustive",
+            msg,
+            n.Span,
+            hint,
+            null,
+            null
+        );
+        return false;
+    }
+
+    private int MergeSwitchBranchType(int accType, int branchType, int expectedTypeId) {
+        if (this.Types.IsError(branchType)) { return accType; }
+        if (this.Types.IsError(accType)) { return branchType; }
+        if (accType == branchType) { return accType; }
+        if (this.Types.IsNumeric(accType) && this.Types.IsNumeric(branchType)) {
+            return this.Types.CommonNumericType(accType, branchType);
+        }
+        if (this.Types.IsAssignable(accType, branchType, this.Symbols)) { return accType; }
+        if (this.Types.IsAssignable(branchType, accType, this.Symbols)) { return branchType; }
+        if (expectedTypeId > 0 && !this.Types.IsError(expectedTypeId) &&
+            this.Types.IsAssignable(expectedTypeId, accType, this.Symbols) &&
+            this.Types.IsAssignable(expectedTypeId, branchType, this.Symbols)) {
+            return expectedTypeId;
+        }
+        SemaType ati = this.Types.GetType(accType);
+        SemaType bti = this.Types.GetType(branchType);
+        if (ati.Kind == TypeKind.Class && bti.Kind == TypeKind.Class && ati.SymId > 0 && bti.SymId > 0) {
+            int curBase = this.Symbols.GetSymbol(ati.SymId).BaseSymId;
+            while (curBase > 0) {
+                int baseTid = this.Symbols.GetSymbol(curBase).TypeId;
+                if (this.Types.IsAssignable(baseTid, branchType, this.Symbols)) {
+                    return baseTid;
+                }
+                curBase = this.Symbols.GetSymbol(curBase).BaseSymId;
+            }
+        }
+        return accType;
+    }
+
+    private void CheckSwitchCaseLabel(int lblNodeId, int scrutType) {
+        if (lblNodeId < 0) { return; }
+        AstNode lbl = this.Arena.GetNode(lblNodeId);
+        if (lbl.Kind == AstKind.PatternNode) {
+            this.CheckPatternNode(lblNodeId, scrutType);
+            return;
+        }
+        int lblType = this.CheckExpr(lblNodeId, scrutType);
+        if (!this.Types.IsError(scrutType) && !this.Types.IsError(lblType) &&
+            !this.Types.IsAssignable(scrutType, lblType, this.Symbols) &&
+            !this.Types.IsAssignable(lblType, scrutType, this.Symbols)) {
+            this.Diag.Error("S0113", "switch case label type does not match switch expression", lbl.Span);
+        }
+    }
+
+    private int CheckIsExpr(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int scrutType = this.Types.UnwrapRef(this.CheckExpr(n.A, this.Types.TypeError));
+        if (n.B >= 0) {
+            AstNode rhs = this.Arena.GetNode(n.B);
+            if (rhs.Kind == AstKind.LitNull) {
+                return this.Types.TypeBool;
+            }
+            if (n.Op == TokenKind.KwIs && rhs.Kind != AstKind.PatternNode) {
+                this.CheckPattern(n.B, scrutType);
+                return this.Types.TypeBool;
+            }
+            if (rhs.Kind == AstKind.PatternNode) {
+                this.CheckPatternNode(n.B, scrutType);
+                if (n.NameId > 0 && this.Interner.Get(n.NameId) != "_") {
+                    int bindType = this.NodeTypes[n.B];
+                    if (bindType <= 0 || this.Types.IsError(bindType)) { bindType = scrutType; }
+                    int patSym = this.DeclarePatternBinding(n.NameId, bindType, nodeId);
+                    this.RecordNode(nodeId, this.Types.TypeBool, patSym);
+                }
+                return this.Types.TypeBool;
+            }
+            int targetType = this.Binder.ResolveTypeNode(n.B, this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit);
+            this.RecordType(n.B, targetType);
+            if (n.NameId > 0 && this.Interner.Get(n.NameId) != "_") {
+                int patSym = this.DeclarePatternBinding(n.NameId, targetType, nodeId);
+                this.RecordNode(nodeId, this.Types.TypeBool, patSym);
+            }
+        }
+        return this.Types.TypeBool;
+    }
+
+    private void CheckPattern(int patNodeId, int scrutType) {
+        if (patNodeId < 0) { return; }
+        AstNode p = this.Arena.GetNode(patNodeId);
+        if (p.Kind == AstKind.PatternNode) {
+            this.CheckPatternNode(patNodeId, scrutType);
+            return;
+        }
+        if (p.Kind == AstKind.Ident && p.NameId > 0 && this.Interner.Get(p.NameId) == "_") {
+            this.RecordType(patNodeId, scrutType);
+            return;
+        }
+        this.CheckExpr(patNodeId, scrutType);
+    }
+
+    private void CheckPatternNode(int patNodeId, int scrutType) {
+        AstNode p = this.Arena.GetNode(patNodeId);
+        string nameStr = p.NameId > 0 ? this.Interner.Get(p.NameId) : "";
+
+        if (p.Op == TokenKind.LBracket) {
+            // Nullable reference annotations do not change the sequence layout.
+            scrutType = this.Types.UnwrapNullable(scrutType);
+            SemaType sequence = this.Types.GetType(scrutType);
+            int element = this.Types.TypeError;
+            if (sequence.Kind == TypeKind.Array && sequence.Rank <= 1) { element = sequence.ElemTypeId; }
+            else if (sequence.Kind == TypeKind.GenericInst && sequence.ArgLen == 1 && sequence.SymId > 0 &&
+                this.Interner.Get(this.Symbols.GetSymbol(sequence.SymId).FullNameId) == "System.Collections.Generic.List") {
+                element = this.Types.GetTypeArg(scrutType, 0);
+            } else { this.Diag.Error("S0118", "list patterns require an array or List<T>", p.Span); }
+            for (int i = 0; i < p.ListLen; i++) { this.CheckPattern(this.Arena.GetChild(patNodeId, i), element); }
+            this.RecordType(patNodeId, scrutType);
+            return;
+        }
+
+        // 1. Combinators: `pat1 or pat2`, `pat1 and pat2`.
+        if ((nameStr == "or" || nameStr == "and") && p.A >= 0 && p.B >= 0) {
+            this.CheckPattern(p.A, scrutType);
+            this.CheckPattern(p.B, scrutType);
+            this.RecordType(patNodeId, scrutType);
+            return;
+        }
+
+        // 2. Negation: `not pat`.
+        if (p.Op == TokenKind.KwNot && p.A >= 0) {
+            this.CheckPattern(p.A, scrutType);
+            this.RecordType(patNodeId, scrutType);
+            return;
+        }
+
+        // 3. Discard: `_`.
+        if (nameStr == "_" && p.A < 0 && p.ListLen == 0 && p.Op == TokenKind.Invalid) {
+            this.RecordType(patNodeId, scrutType);
+            return;
+        }
+
+        // 4. Var binding: `var x`.
+        if (p.Op == TokenKind.KwVar) {
+            if (p.NameId > 0 && nameStr != "_") {
+                int bindSym = this.DeclarePatternBinding(p.NameId, scrutType, patNodeId);
+                this.RecordNode(patNodeId, scrutType, bindSym);
+            } else {
+                this.RecordType(patNodeId, scrutType);
+            }
+            return;
+        }
+
+        // 5. Relational pattern: `< 0`, `>= 10`, etc.
+        if (p.Op == TokenKind.Less || p.Op == TokenKind.LessEq ||
+            p.Op == TokenKind.Greater || p.Op == TokenKind.GreaterEq) {
+            if (p.A >= 0) {
+                this.CheckExpr(p.A, scrutType);
+            }
+            this.RecordType(patNodeId, scrutType);
+            return;
+        }
+
+        // 6. Property pattern: `Type { Prop: pat, ... } bindName` or `{ Prop: pat }`.
+        if (p.Op == TokenKind.LBrace) {
+            int targetType = p.A >= 0
+                ? this.Binder.ResolveTypeNode(p.A, this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit)
+                : scrutType;
+            int rawType = this.Types.UnwrapNullable(targetType);
+            if (this.Types.IsReferenceType(rawType)) { targetType = rawType; }
+            this.CheckPropertyPatternFields(patNodeId, targetType);
+            int bindSym = 0;
+            if (p.NameId > 0 && nameStr != "_") {
+                bindSym = this.DeclarePatternBinding(p.NameId, targetType, patNodeId);
+            }
+            this.RecordNode(patNodeId, targetType, bindSym);
+            return;
+        }
+
+        // 7. Positional pattern: `Type(p1, p2) { ... } bindName` or `(p1, p2)`.
+        if (p.Op == TokenKind.LParen) {
+            int targetType = p.A >= 0
+                ? this.Binder.ResolveTypeNode(p.A, this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit)
+                : scrutType;
+            this.CheckPositionalSubPatterns(patNodeId, targetType);
+            if (p.B >= 0) {
+                this.CheckPattern(p.B, targetType);
+            }
+            int bindSym = 0;
+            if (p.NameId > 0 && nameStr != "_") {
+                bindSym = this.DeclarePatternBinding(p.NameId, targetType, patNodeId);
+            }
+            this.RecordNode(patNodeId, targetType, bindSym);
+            return;
+        }
+
+        // 8. ADT enum variant pattern: `Shape.Circle(var r)`, `Option<int>.Some(var x)`.
+        if (p.Op == TokenKind.Invalid && p.A < 0 && p.NameId > 0) {
+            this.CheckAdtVariantPattern(patNodeId, nameStr, scrutType);
+            return;
+        }
+
+        // 9. Type pattern: `T x` or `T`.
+        if (p.Op == TokenKind.Invalid && p.A >= 0) {
+            int targetType = this.Binder.ResolveTypeNode(p.A, this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit);
+            int bindSym = 0;
+            if (p.NameId > 0 && nameStr != "_") {
+                bindSym = this.DeclarePatternBinding(p.NameId, targetType, patNodeId);
+            }
+            this.RecordNode(patNodeId, targetType, bindSym);
+            return;
+        }
+
+        this.RecordType(patNodeId, scrutType);
+    }
+
+    private void CheckAdtVariantPattern(int patNodeId, string rawName, int scrutType) {
+        AstNode p = this.Arena.GetNode(patNodeId);
+        int lastDot = -1;
+        for (int i = rawName.Length - 1; i >= 0; i = i - 1) {
+            if ((rawName[i] & 255) == 46) {
+                lastDot = i;
+                break;
+            }
+        }
+        string enumName = lastDot > 0 ? rawName.Substring(0, lastDot) : "";
+        string variantName = lastDot >= 0 ? rawName.Substring(lastDot + 1, rawName.Length - lastDot - 1) : rawName;
+
+        int enumTypeId = this.Types.TypeError;
+        int enumSymId = 0;
+
+        // Prefer the scrutinee's concrete enum / generic enum type so `Option<int>.Some(var x)` gets `x: int`.
+        if (!this.Types.IsError(scrutType)) {
+            int unwrapped = this.Types.UnwrapNullable(this.Types.UnwrapRef(scrutType));
+            SemaType sti = this.Types.GetType(unwrapped);
+            if (sti.Kind == TypeKind.Enum && sti.SymId > 0) {
+                enumTypeId = unwrapped;
+                enumSymId = sti.SymId;
+            } else if (sti.Kind == TypeKind.GenericInst && sti.SymId > 0 &&
+                       this.Types.GetType(sti.ElemTypeId).Kind == TypeKind.Enum) {
+                enumTypeId = unwrapped;
+                enumSymId = sti.SymId;
+            }
+        }
+
+        if (enumSymId <= 0 && enumName.Length > 0) {
+            int resolvedEnum = this.Binder.ResolveTypeName(
+                this.Interner.Intern(enumName),
+                this.curNamespaceId,
+                this.curTypeSymId,
+                this.curMethodSymId,
+                this.curUnit
+            );
+            if (resolvedEnum > 0) {
+                enumSymId = resolvedEnum;
+                enumTypeId = this.Symbols.GetSymbol(resolvedEnum).TypeId;
+            }
+        }
+
+        int variantSymId = 0;
+        if (enumSymId > 0) {
+            variantSymId = this.Symbols.LookupMember(enumSymId, this.Interner.Intern(variantName));
+        }
+
+        List<int> tpSyms = null;
+        List<int> tpArgs = null;
+        if (enumTypeId > 0 && this.Types.GetType(enumTypeId).Kind == TypeKind.GenericInst && enumSymId > 0) {
+            tpSyms = this.Symbols.GetTypeParamList(enumSymId);
+            tpArgs = this.Types.GetTypeArgs(enumTypeId);
+        }
+
+        int payloadCount = variantSymId > 0 ? this.Symbols.GetParamCount(variantSymId) : 0;
+        for (int i = 0; i < p.ListLen; i = i + 1) {
+            int subPatId = this.Arena.GetChild(patNodeId, i);
+            int subType = this.Types.TypeError;
+            if (variantSymId > 0 && i < payloadCount) {
+                Symbol ps = this.Symbols.GetSymbol(this.Symbols.GetParam(variantSymId, i));
+                subType = ps.TypeId;
+                if (tpSyms != null && tpArgs != null) {
+                    subType = this.Types.SubstituteType(subType, tpSyms, tpArgs);
+                }
+            }
+            this.CheckPattern(subPatId, subType);
+        }
+
+        this.RecordNode(patNodeId, !this.Types.IsError(enumTypeId) ? enumTypeId : scrutType, variantSymId);
+    }
+
+    private void CheckPropertyPatternFields(int patNodeId, int targetType) {
+        AstNode p = this.Arena.GetNode(patNodeId);
+        int ownerSym = !this.Types.IsError(targetType) ? this.ResolveNominalOwnerSym(targetType) : 0;
+        SemaType ti = this.Types.GetType(targetType);
+        List<int> tpSyms = (ownerSym > 0 && ti.Kind == TypeKind.GenericInst) ? this.Symbols.GetTypeParamList(ownerSym) : null;
+        List<int> tpArgs = (ownerSym > 0 && ti.Kind == TypeKind.GenericInst) ? this.Types.GetTypeArgs(targetType) : null;
+
+        for (int i = 0; i < p.ListLen; i = i + 1) {
+            int fieldPatId = this.Arena.GetChild(patNodeId, i);
+            AstNode fp = this.Arena.GetNode(fieldPatId);
+            int fieldType = this.Types.TypeError;
+            if ((ti.Kind == TypeKind.Array || ti.Kind == TypeKind.String) && this.Interner.Get(fp.NameId) == "Length") {
+                fieldType = this.Types.TypeI32;
+                this.RecordType(fieldPatId, fieldType);
+            } else if (ownerSym > 0 && fp.NameId > 0) {
+                int memSym = this.Symbols.LookupMember(ownerSym, fp.NameId);
+                if (memSym > 0) {
+                    fieldType = this.Symbols.GetSymbol(memSym).TypeId;
+                    if (tpSyms != null && tpArgs != null) {
+                        fieldType = this.Types.SubstituteType(fieldType, tpSyms, tpArgs);
+                    }
+                    this.RecordNode(fieldPatId, fieldType, memSym);
+                }
+            }
+            if (this.Types.IsError(fieldType) && !this.Types.IsError(targetType)) {
+                this.Diag.Error("S0118", "unknown pattern member '" + this.Interner.Get(fp.NameId) + "'", fp.Span);
+            }
+            if (fp.A >= 0) {
+                this.CheckPattern(fp.A, fieldType);
+            }
+        }
+    }
+
+    private void CheckPositionalSubPatterns(int patNodeId, int targetType) {
+        AstNode p = this.Arena.GetNode(patNodeId);
+        int ownerSym = !this.Types.IsError(targetType) ? this.ResolveNominalOwnerSym(targetType) : 0;
+        SemaType ti = this.Types.GetType(targetType);
+        List<int> tpSyms = (ownerSym > 0 && ti.Kind == TypeKind.GenericInst) ? this.Symbols.GetTypeParamList(ownerSym) : null;
+        List<int> tpArgs = (ownerSym > 0 && ti.Kind == TypeKind.GenericInst) ? this.Types.GetTypeArgs(targetType) : null;
+
+        int deconstructSym = 0;
+        if (ownerSym > 0) {
+            List<int> cands = this.Symbols.LookupMembers(ownerSym, this.Interner.Intern("Deconstruct"));
+            for (int i = 0; i < cands.Count; i = i + 1) {
+                if (this.Symbols.GetParamCount(cands[i]) == p.ListLen) {
+                    deconstructSym = cands[i];
+                    break;
+                }
+            }
+        }
+
+        for (int i = 0; i < p.ListLen; i = i + 1) {
+            int subPatId = this.Arena.GetChild(patNodeId, i);
+            int subType = this.Types.TypeError;
+            if (deconstructSym > 0) {
+                Symbol ps = this.Symbols.GetSymbol(this.Symbols.GetParam(deconstructSym, i));
+                subType = this.Types.UnwrapRef(ps.TypeId);
+                if (tpSyms != null && tpArgs != null) {
+                    subType = this.Types.SubstituteType(subType, tpSyms, tpArgs);
+                }
+            }
+            this.CheckPattern(subPatId, subType);
+        }
+    }
+
+    private int DeclarePatternBinding(int nameId, int typeId, int astNodeId) {
+        if (this.curScope == null || nameId <= 0) { return 0; }
+        int existing = this.curScope.LookupLocal(nameId);
+        if (existing > 0) { return existing; }
+        Symbol pat = new Symbol(SymbolKind.Local, nameId, nameId, this.curMethodSymId, astNodeId);
+        pat.TypeId = typeId;
+        pat.SlotIndex = this.nextLocalSlot;
+        this.nextLocalSlot = this.nextLocalSlot + 1;
+        int patSym = this.Symbols.AddSymbol(pat);
+        this.curScope.Declare(nameId, patSym);
+        this.TrackLocal(patSym, true);
+        return patSym;
+    }
+
+    private int ResolveQueryListGenericSym() {
+        int listName = this.Interner.Intern("List");
+        int symCount = this.Symbols.SymbolCount();
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            Symbol s = this.Symbols.GetSymbol(sid);
+            if (s.IsValid() && s.Kind == SymbolKind.Class && s.NameId == listName && this.Symbols.GetTypeParamCount(sid) == 1) {
+                return sid;
+            }
+        }
+        return 0;
+    }
+
+    private int DeduceQuerySourceElemType(int srcType) {
+        int u = this.Types.UnwrapRef(srcType);
+        if (u <= 0 || this.Types.IsError(u)) { return this.Types.TypeObject; }
+        SemaType ti = this.Types.GetType(u);
+        if (ti.Kind == TypeKind.Array && ti.ElemTypeId > 0) {
+            return ti.ElemTypeId;
+        }
+        if (ti.Kind == TypeKind.String) {
+            return this.Types.TypeChar;
+        }
+        if (ti.SymId > 0) {
+            int idxSym = this.Symbols.LookupMember(ti.SymId, this.Interner.Intern("this[]"));
+            if (idxSym > 0) {
+                int et = this.Symbols.GetSymbol(idxSym).TypeId;
+                if (ti.Kind == TypeKind.GenericInst) {
+                    List<int> tpS = this.Symbols.GetTypeParamList(ti.SymId);
+                    List<int> tpA = this.Types.GetTypeArgs(u);
+                    et = this.Types.SubstituteType(et, tpS, tpA);
+                    if ((et <= 0 || this.Types.GetType(et).Kind == TypeKind.TypeParam) && tpA.Count > 0) {
+                        et = tpA[0];
+                    }
+                }
+                if (et > 0 && !this.Types.IsError(et)) { return et; }
+            }
+            if (ti.Kind == TypeKind.GenericInst) {
+                List<int> tpA = this.Types.GetTypeArgs(u);
+                if (tpA.Count > 0 && tpA[0] > 0) { return tpA[0]; }
+            }
+        }
+        return this.Types.TypeObject;
+    }
+
+    private int ResolveQueryGroupingGenericSym() {
+        int sym = this.Symbols.LookupFullName(this.Interner.Intern("Zan.Linq.Grouping"));
+        if (sym > 0) { return sym; }
+        int grpName = this.Interner.Intern("Grouping");
+        int symCount = this.Symbols.SymbolCount();
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            Symbol s = this.Symbols.GetSymbol(sid);
+            if (s.IsValid() && s.Kind == SymbolKind.Class && s.NameId == grpName && this.Symbols.GetTypeParamCount(sid) == 1) {
+                return sid;
+            }
+        }
+        return 0;
+    }
+
+    private int MakeQueryListType(int elemType) {
+        int listSym = this.ResolveQueryListGenericSym();
+        if (listSym > 0) {
+            List<int> tArgs = new List<int>();
+            tArgs.Add(elemType);
+            return this.Types.MakeGenericInst(this.Symbols.GetSymbol(listSym).TypeId, tArgs);
+        }
+        return this.Types.TypeObject;
+    }
+
+    private int CheckQueryExpr(int nodeId, int expectedTypeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int srcType = n.A >= 0 ? this.Types.UnwrapRef(this.CheckExpr(n.A, this.Types.TypeError)) : this.Types.TypeError;
+        int elemType = this.DeduceQuerySourceElemType(srcType);
+
+        Scope saved = this.curScope;
+        this.curScope = new Scope(saved, this.curMethodSymId);
+        if (n.NameId > 0) {
+            int rangeSym = this.DeclarePatternBinding(n.NameId, elemType, nodeId);
+            if (rangeSym > 0 && nodeId >= 0 && nodeId < this.NodeSymbols.Length) {
+                this.NodeSymbols[nodeId] = rangeSym;
+            }
+        }
+
+        int outElemType = elemType;
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int cid = this.Arena.GetChild(nodeId, i);
+            AstNode c = this.Arena.GetNode(cid);
+            if (c.Kind != AstKind.QueryClause) {
+                int ct = this.Types.UnwrapRef(this.CheckExpr(cid, this.Types.TypeError));
+                if (i == n.ListLen - 1 && ct > 0 && !this.Types.IsError(ct)) {
+                    outElemType = ct;
+                }
+                continue;
+            }
+            if (c.Flags == 0) {
+                // Secondary `from y in expr`
+                int subSrc = c.A >= 0 ? this.Types.UnwrapRef(this.CheckExpr(c.A, this.Types.TypeError)) : this.Types.TypeError;
+                int subElem = this.DeduceQuerySourceElemType(subSrc);
+                if (c.NameId > 0) {
+                    int sSym = this.DeclarePatternBinding(c.NameId, subElem, cid);
+                    if (sSym > 0 && cid >= 0 && cid < this.NodeSymbols.Length) {
+                        this.NodeSymbols[cid] = sSym;
+                    }
+                }
+                outElemType = subElem;
+            } else if (c.Flags == 1) {
+                // `where pred`
+                if (c.A >= 0) {
+                    this.CheckExpr(c.A, this.Types.TypeBool);
+                }
+            } else if (c.Flags == 2) {
+                // `let y = expr`
+                int vt = c.A >= 0 ? this.Types.UnwrapRef(this.CheckExpr(c.A, this.Types.TypeError)) : this.Types.TypeObject;
+                if (vt <= 0 || this.Types.IsError(vt)) { vt = this.Types.TypeObject; }
+                if (c.NameId > 0) {
+                    int lSym = this.DeclarePatternBinding(c.NameId, vt, cid);
+                    if (lSym > 0 && cid >= 0 && cid < this.NodeSymbols.Length) {
+                        this.NodeSymbols[cid] = lSym;
+                    }
+                }
+            } else if (c.Flags == 3) {
+                // `orderby k1 [asc|desc], ...`
+                for (int k = 0; k < c.ListLen; k = k + 1) {
+                    int kid = this.Arena.GetChild(cid, k);
+                    AstNode kn = this.Arena.GetNode(kid);
+                    if (kn.A >= 0) {
+                        this.CheckExpr(kn.A, this.Types.TypeError);
+                    }
+                }
+            } else if (c.Flags == 4) {
+                // `join y in innerSrc on outerKey equals innerKey [into g]`
+                Scope queryScope = this.curScope;
+                this.curScope = saved;
+                int innerSrcTy = c.A >= 0 ? this.Types.UnwrapRef(this.CheckExpr(c.A, this.Types.TypeError)) : this.Types.TypeError;
+                int innerElem = this.DeduceQuerySourceElemType(innerSrcTy);
+                this.curScope = queryScope;
+                if (c.B >= 0) {
+                    this.CheckExpr(c.B, this.Types.TypeError);
+                }
+                Scope innerKeyScope = new Scope(saved, this.curMethodSymId);
+                this.curScope = innerKeyScope;
+                int joinSym = c.NameId > 0 ? this.DeclarePatternBinding(c.NameId, innerElem, cid) : 0;
+                if (joinSym > 0 && cid >= 0 && cid < this.NodeSymbols.Length) {
+                    this.NodeSymbols[cid] = joinSym;
+                }
+                if (c.C >= 0) {
+                    this.CheckExpr(c.C, this.Types.TypeError);
+                }
+                this.curScope = queryScope;
+                if (c.D >= 0) {
+                    AstNode intoN = this.Arena.GetNode(c.D);
+                    int groupListTy = this.MakeQueryListType(innerElem);
+                    int intoSym = intoN.NameId > 0 ? this.DeclarePatternBinding(intoN.NameId, groupListTy, c.D) : 0;
+                    if (intoSym > 0 && c.D < this.NodeSymbols.Length) {
+                        this.NodeSymbols[c.D] = intoSym;
+                    }
+                } else if (joinSym > 0) {
+                    this.curScope.Declare(c.NameId, joinSym);
+                }
+            } else if (c.Flags == 5) {
+                // `group elemExpr by keyExpr [into g]`
+                int elTy = c.A >= 0 ? this.Types.UnwrapRef(this.CheckExpr(c.A, this.Types.TypeError)) : elemType;
+                if (elTy <= 0 || this.Types.IsError(elTy)) { elTy = this.Types.TypeObject; }
+                if (c.B >= 0) {
+                    this.CheckExpr(c.B, this.Types.TypeError);
+                }
+                int grpSym = this.ResolveQueryGroupingGenericSym();
+                int grpTy = this.Types.TypeObject;
+                if (grpSym > 0) {
+                    List<int> gArgs = new List<int>();
+                    gArgs.Add(elTy);
+                    grpTy = this.Types.MakeGenericInst(this.Symbols.GetSymbol(grpSym).TypeId, gArgs);
+                }
+                outElemType = grpTy;
+                if (c.NameId > 0) {
+                    this.curScope = new Scope(saved, this.curMethodSymId);
+                    int intoSym = this.DeclarePatternBinding(c.NameId, grpTy, cid);
+                    if (intoSym > 0 && cid >= 0 && cid < this.NodeSymbols.Length) {
+                        this.NodeSymbols[cid] = intoSym;
+                    }
+                }
+            } else if (c.Flags == 6) {
+                // `select projExpr [into g]`
+                int pt = c.A >= 0 ? this.Types.UnwrapRef(this.CheckExpr(c.A, this.Types.TypeError)) : outElemType;
+                if (pt > 0 && !this.Types.IsError(pt)) {
+                    outElemType = pt;
+                }
+                if (c.NameId > 0) {
+                    this.curScope = new Scope(saved, this.curMethodSymId);
+                    int intoSym = this.DeclarePatternBinding(c.NameId, outElemType, cid);
+                    if (intoSym > 0 && cid >= 0 && cid < this.NodeSymbols.Length) {
+                        this.NodeSymbols[cid] = intoSym;
+                    }
+                }
+            }
+        }
+
+        this.curScope = saved;
+
+        int listSym = this.ResolveQueryListGenericSym();
+        if (listSym > 0) {
+            List<int> tArgs = new List<int>();
+            tArgs.Add(outElemType);
+            return this.Types.MakeGenericInst(this.Symbols.GetSymbol(listSym).TypeId, tArgs);
+        }
+        return expectedTypeId > 0 && !this.Types.IsError(expectedTypeId) ? expectedTypeId : this.Types.TypeObject;
+    }
+}

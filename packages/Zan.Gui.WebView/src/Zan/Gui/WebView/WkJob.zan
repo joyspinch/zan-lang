@@ -1,0 +1,153 @@
+#if MACOS
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Threading;
+using Zan.Gui;
+
+namespace Zan.Gui.WebView;
+
+// All AppKit objects, requests and callbacks live on the UI thread. Only the
+// immutable result is handed to the waiting coroutine. WebKit copies a stack
+// block containing a numeric ticket, never an address of a managed object.
+internal class WkJob {
+    static Dict<int, WkJob> pending = new Dict<int, WkJob>();
+    static int next = 0;
+    static nint descriptor;
+    static nint stackClass;
+    public int State;
+    public byte[] Bytes;
+    public int X;
+    public int Y;
+    public int Width;
+    public int Height;
+    public int Handle;
+    public string Kind;
+    public string Arg;
+    public string Extra;
+    public string Result = "";
+    public List<WebCookie> Cookies = new List<WebCookie>();
+    public List<string> Items = new List<string>();
+    public int Ticket;
+    public int Version;
+    public bool Success;
+    bool finished;
+    Gate gate;
+
+    public WkJob(int h, string kind, string arg = "", string extra = "") {
+        Handle = h; Kind = kind; Arg = arg; Extra = extra;
+    }
+    public static void Evaluate(MacWebViewInstance v, string js) {
+        WkJob job = new WkJob(v.Handle, "evalEvent", js);
+        job.Start();
+    }
+    public async bool Run(int timeoutMs) {
+        gate = new Gate();
+        if (!Dispatcher.Post(() => { this.Start(); })) { gate.Close(); return false; }
+        await gate.Wait(timeoutMs);
+        gate.Close();
+        lock (this) {
+            if (finished) { return Success; }
+            finished = true;
+        }
+        Dispatcher.Post(() => { WkJob.Take(this.Ticket); });
+        return false;
+    }
+    void Finish(bool ok) {
+        lock (this) {
+            if (finished) { return; }
+            Success = ok;
+            finished = true;
+        }
+        if (gate != null) { gate.Signal(); }
+    }
+    static WkJob Take(int ticket) {
+        if (!WkJob.pending.ContainsKey(ticket)) { return null; }
+        WkJob job = WkJob.pending[ticket];
+        WkJob.pending.Remove(ticket);
+        MacWebViewInstance v = MacWebView.Get(job.Handle);
+        if (v != null) { v.Jobs.Remove(ticket); }
+        return job;
+    }
+    public static void CancelAll(MacWebViewInstance v) {
+        foreach (int ticket in v.Jobs) {
+            WkJob job = WkJob.Take(ticket);
+            if (job != null) { job.Finish(false); }
+        }
+        v.Jobs.Clear();
+    }
+    public void Start() {
+        lock (this) { if (finished) { return; } }
+        MacWebViewInstance v = MacWebView.Get(Handle);
+        if (v == null) { Finish(false); return; }
+        if (Kind == "ready") {
+            Finish(v.WebView != 0 && Wk.Send(v.WebView, "navigationDelegate") == v.Delegate);
+            return;
+        }
+        if (WkJob.descriptor == 0) {
+            WkJob.stackClass = Interop.Symbol(Interop.Load("/usr/lib/libSystem.B.dylib"), "_NSConcreteStackBlock");
+            WkJob.descriptor = NativeMemory.Alloc(16);
+            if (WkJob.descriptor != 0) {
+                Marshal.WriteInt64(WkJob.descriptor, 0, 0L);
+                Marshal.WriteInt64(WkJob.descriptor, 8, 40L);
+            }
+        }
+        if (WkJob.descriptor == 0 || WkJob.stackClass == 0) { Finish(false); return; }
+        nint block = NativeMemory.Alloc(40);
+        if (block == 0) { Finish(false); return; }
+        WkJob.next = WkJob.next + 1;
+        Ticket = WkJob.next;
+        WkJob.pending[Ticket] = this;
+        v.Jobs.Add(Ticket);
+        Marshal.WriteIntPtr(block, 0, WkJob.stackClass);
+        Marshal.WriteInt64(block, 8, 0L);
+        Marshal.WriteIntPtr(block, 16, NativeMemory.FunctionPointer(WkJob.Pair));
+        Marshal.WriteIntPtr(block, 24, WkJob.descriptor);
+        Marshal.WriteInt64(block, 32, (long)Ticket);
+        try {
+            if (!Issue(v, block)) {
+                WkJob.Take(Ticket);
+                Finish(false);
+            }
+        } finally { NativeMemory.Free(block); }
+    }
+    bool IsData() {
+        return Kind == "cookies" || Kind == "snapshot" || Kind == "delete" || Kind == "set"
+            || Kind == "clear" || Kind == "records" || Kind == "site" || Kind == "profiles" || Kind == "removeProfile";
+    }
+    bool Issue(MacWebViewInstance v, nint b) {
+        if (Kind == "eval" || Kind == "evalEvent") {
+            Wk.Two(v.WebView, "evaluateJavaScript:completionHandler:", Wk.Str(Arg), b);
+            return true;
+        }
+        if (IsData()) {
+            return WkData.Issue(this, v, b);
+        }
+        return WkPage.Issue(this, v, b);
+    }
+    public static void Single(nint b) { Marshal.WriteIntPtr(b, 16, NativeMemory.FunctionPointer(WkJob.One)); }
+    public static void Empty(nint b) { Marshal.WriteIntPtr(b, 16, NativeMemory.FunctionPointer(WkJob.None)); }
+    [UnmanagedCallersOnly]
+    static void None(nint b) { WkJob.Return(b, (nint)0, (nint)0); }
+    [UnmanagedCallersOnly]
+    static void One(nint b, nint value) { WkJob.Return(b, value, (nint)0); }
+    [UnmanagedCallersOnly]
+    static void Pair(nint b, nint value, nint error) { WkJob.Return(b, value, error); }
+    static void Return(nint b, nint value, nint error) {
+        WkJob job = WkJob.Take(Marshal.ReadInt32(b, 32));
+        if (job == null) { return; }
+        MacWebViewInstance v = MacWebView.Get(job.Handle);
+        if (v == null) { job.Finish(false); return; }
+        WebView owner = v.Owner;
+        bool ok = error == 0;
+        if (job.Kind == "eval" || job.Kind == "evalEvent") {
+            if (ok) { job.Result = Wk.Json(value); }
+            if (!ok && owner != null && owner.ScriptError != null) { owner.ScriptError(Wk.Read(error, "localizedDescription")); }
+            if (job.Kind == "evalEvent" && owner != null && owner.ScriptResult != null) { owner.ScriptResult(job.Result); }
+        } else if (job.IsData()) {
+            ok = WkData.Complete(job, v, value);
+        } else if (ok) { ok = WkPage.Complete(job, v, value); }
+        job.Finish(ok);
+    }
+}
+#endif

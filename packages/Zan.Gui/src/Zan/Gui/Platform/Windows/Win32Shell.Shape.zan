@@ -1,0 +1,132 @@
+#if WINDOWS
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+namespace Zan.Gui.Backend;
+public partial class Win32Shell {
+    static void SetShapeDescription(nint hwnd, WindowShapeDescription desc) {
+        Win32Shell.Init();
+        if (hwnd == 0) { return; }
+        Win32CaptionConfig cfg = Win32Shell.DpiConfigOf(hwnd);
+        if (desc == null || desc.IsEmpty()) {
+            cfg.hasShadowBand = false;
+            Win32Shell.SetWindowRgn(hwnd, 0, true);
+            cfg.shapeMode = 0;
+            cfg.shapeRegionList = new List<Win32ShapeRegion>();
+            cfg.shapeMaskRegions = new List<WindowShapeRegion>();
+            cfg.shapeMask = new WindowShapeMask();
+            cfg.glassOn = false;
+            nint ex = Win32Shell.GetWindowLongPtrW(hwnd, 0 - 20);
+            if (!Win32Shell.NeedsLayered(cfg) && (ex & 0x00080000) != 0) {
+                Win32Shell.SetLayeredWindowAttributes(hwnd, 0, 255, 2);
+                Win32Shell.SetWindowLongPtrW(hwnd, 0 - 20, ex & ~0x00080000);
+            }
+            return;
+        }
+        List<Win32ShapeRegion> regs = new List<Win32ShapeRegion>();
+        List<WindowShapeRegion> maskRegions = new List<WindowShapeRegion>();
+        for (int i = 0; i < desc.regions.Count; i = i + 1) {
+            WindowShapeRegion r = desc.regions[i];
+            regs.Add(new Win32ShapeRegion(r.kind, r.x, r.y, r.width, r.height, r.radius));
+            maskRegions.Add(r.Clone());
+        }
+        cfg.shapeRegionList = regs;
+        cfg.shapeMaskRegions = maskRegions;
+        cfg.hasShadowBand = desc.HasShadowBand();
+        cfg.shapeMask = new WindowShapeMask();
+        cfg.shapeMode = 1;
+        Win32Shell.FitShapeWindow(hwnd, regs);
+        if (Win32Shell.DwmComposited() && !Win32Shell.IsLayerHost(hwnd)) {
+            nint ex = Win32Shell.GetWindowLongPtrW(hwnd, 0 - 20);
+            if ((ex & 0x00080000) == 0) {              // WS_EX_LAYERED
+                Win32Shell.SetWindowLongPtrW(hwnd, 0 - 20, ex | 0x00080000);
+            }
+            cfg.glassOn = true;                        // 将 Present 路由到 PresentLayered
+        } else {
+            cfg.glassOn = false;
+            nint ex = Win32Shell.GetWindowLongPtrW(hwnd, 0 - 20);
+            if ((ex & 0x00080000) != 0) {
+                Win32Shell.SetLayeredWindowAttributes(hwnd, 0, 255, 2);
+                Win32Shell.SetWindowLongPtrW(hwnd, 0 - 20, ex & ~0x00080000);
+            }
+            Win32Shell.SetShapeRgn(hwnd, regs);
+            int own = Win32Shell.SurfaceOf(hwnd);
+            if (own >= 0) { Win32Shell.Blit(hwnd, own, true); }
+        }
+    }
+    static void FitShapeWindow(nint hwnd, List<Win32ShapeRegion> regs) {
+        if (regs.Count == 0) { return; }
+        int minX = 2147483647;
+        int minY = 2147483647;
+        int maxX = 0 - 2147483647 - 1;
+        int maxY = 0 - 2147483647 - 1;
+        for (int i = 0; i < regs.Count; i = i + 1) {
+            int x = regs[i].x;
+            int y = regs[i].y;
+            int w = regs[i].w;
+            int h = regs[i].h;
+            if (x < minX) { minX = x; }
+            if (y < minY) { minY = y; }
+            int x2 = x + w;
+            if (x2 > maxX) { maxX = x2; }
+            int y2 = y + h;
+            if (y2 > maxY) { maxY = y2; }
+        }
+        if (minX < 0 || minY < 0) { return; }
+        int scale = Win32Shell.DpiScale(hwnd);
+        int cw = (maxX - minX) * scale / 100;
+        int ch = (maxY - minY) * scale / 100;
+        if (cw <= 0 || ch <= 0) { return; }
+        nint rc = Win32Shell.scratchRect;
+        if (rc == 0) { return; }
+        Win32Shell.GetWindowRect(hwnd, rc);
+        int winW = Win32Shell.S32(rc, 8) - Win32Shell.S32(rc, 0);
+        int winH = Win32Shell.S32(rc, 12) - Win32Shell.S32(rc, 4);
+        int cx = Win32Shell.S32(rc, 0) + winW / 2;
+        int cy = Win32Shell.S32(rc, 4) + winH / 2;
+        Win32Shell.GetClientRect(hwnd, rc);
+        int curCw = Win32Shell.S32(rc, 8) - Win32Shell.S32(rc, 0);
+        int curCh = Win32Shell.S32(rc, 12) - Win32Shell.S32(rc, 4);
+        int outerW = cw + (winW - curCw);
+        int outerH = ch + (winH - curCh);
+        if (outerW == winW && outerH == winH) { return; }
+        Win32Shell.SetWindowPos(hwnd, 0, cx - outerW / 2, cy - outerH / 2,
+            outerW, outerH, 4 | 16);
+    }
+    static void SetShapeRgn(nint hwnd, List<Win32ShapeRegion> regs) {
+        int scale = Win32Shell.DpiScale(hwnd);
+        nint merged = 0;
+        for (int i = 0; i < regs.Count; i = i + 1) {
+            Win32ShapeRegion reg = regs[i];
+            int t = reg.kind;
+            if (t == 3) { continue; }
+            int x = reg.x * scale / 100;
+            int y = reg.y * scale / 100;
+            int w = reg.w * scale / 100;
+            int h = reg.h * scale / 100;
+            int r = reg.r * scale / 100;
+            nint rgn = 0;
+            if (t == 2) {
+                rgn = Win32Shell.CreateEllipticRgn(x, y, x + w, y + h);
+            } else {
+                if (r < 0) { r = 0; }
+                rgn = Win32Shell.CreateRoundRectRgn(x, y, x + w, y + h, r, r);
+            }
+            if (rgn != 0) {
+                if (merged == 0) { merged = rgn; }
+                else {
+                    Win32Shell.CombineRgn(merged, merged, rgn, 2); // RGN_OR
+                    Win32Shell.DeleteObject(rgn);
+                }
+            }
+        }
+        if (merged != 0) { Win32Shell.SetWindowRgn(hwnd, merged, true); }
+    }
+    static byte[] ShapeMask(nint hwnd, int sw, int sh) {
+        Win32CaptionConfig cfg = Win32Shell.DpiConfigOf(hwnd);
+        if (cfg.shapeMask == null) { cfg.shapeMask = new WindowShapeMask(); }
+        return cfg.shapeMask.Coverage(sw, sh, Win32Shell.DpiScale(hwnd),
+            cfg.shapeMaskRegions);
+    }
+}
+#endif

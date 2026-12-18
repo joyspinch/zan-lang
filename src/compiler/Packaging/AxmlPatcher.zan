@@ -1,0 +1,372 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace Zan.Compiler.Packaging;
+
+/// <summary>What to change in the binary AndroidManifest template.</summary>
+public class AxmlPatchOptions {
+    /// <summary>Replaces the template's "dev.zan.app" package string (required).</summary>
+    public string Package;
+    /// <summary>Replaces the template's "Zan App" label string; "" keeps it.</summary>
+    public string Label;
+    /// <summary>Fully qualified permission names appended as &lt;uses-permission&gt; children of &lt;manifest&gt;.</summary>
+    public List<string> Permissions;
+    /// <summary>manifest/@versionCode; -1 keeps the template value.</summary>
+    public int VersionCode;
+    /// <summary>manifest/@versionName; "" keeps the template value.</summary>
+    public string VersionName;
+    /// <summary>uses-sdk/@minSdkVersion; -1 keeps the template value.</summary>
+    public int MinSdk;
+    /// <summary>uses-sdk/@targetSdkVersion; -1 keeps the template value.</summary>
+    public int TargetSdk;
+
+    public AxmlPatchOptions() {
+        this.Package = "";
+        this.Label = "";
+        this.Permissions = new List<string>();
+        this.VersionCode = -1;
+        this.VersionName = "";
+        this.MinSdk = -1;
+        this.TargetSdk = -1;
+    }
+}
+
+/// <summary>
+/// Patches the compiled (binary XML) AndroidManifest of the NativeActivity shell
+/// (toolchain/apk-shell/AndroidManifest.xml.bin), byte-compatible with Stage0's
+/// src/packaging/apk.c axml_patch: the string pool is rebuilt with the package/label
+/// placeholders replaced and permission strings appended, and one &lt;uses-permission
+/// android:name=...&gt; element per permission is spliced in before &lt;/manifest&gt;.
+/// Additionally patches versionCode/versionName/minSdkVersion/targetSdkVersion in place.
+/// </summary>
+public class AxmlPatcher {
+    private const int ResXmlStartElement = 0x0102;
+    private const int ResXmlEndElement = 0x0103;
+
+    public static byte[] Patch(byte[] xml, AxmlPatchOptions opt, out string error) {
+        error = "";
+        int xmlLen = xml != null ? xml.Length : 0;
+        if (xmlLen < 40 || ByteBuf.ReadU16(xml, 2) != 8 || (int)ByteBuf.ReadU32(xml, 4) != xmlLen) {
+            error = "manifest template is not a binary XML document";
+            return null;
+        }
+        if (ByteBuf.ReadU16(xml, 8) != 0x0001 || ByteBuf.ReadU16(xml, 10) != 28) {
+            error = "manifest template does not start with a string pool";
+            return null;
+        }
+        int poolSize = (int)ByteBuf.ReadU32(xml, 12);
+        int strCount = (int)ByteBuf.ReadU32(xml, 16);
+        int styleCount = (int)ByteBuf.ReadU32(xml, 20);
+        uint flags = ByteBuf.ReadU32(xml, 24);
+        int strStart = (int)ByteBuf.ReadU32(xml, 28);
+        bool utf8 = (flags & 0x100U) != 0U;
+        if (8 + poolSize > xmlLen || strStart < 28 || strCount > 4096 || 28 + strCount * 4 > poolSize || styleCount != 0) {
+            error = "manifest template string pool is malformed";
+            return null;
+        }
+
+        List<byte[]> raw = new List<byte[]>();
+        List<string> text = new List<string>();
+        for (int i = 0; i < strCount; i = i + 1) {
+            int p = strStart + (int)ByteBuf.ReadU32(xml, 8 + 28 + i * 4);
+            int rl = AxmlPatcher.EntryLength(xml, 8, poolSize, p, utf8);
+            if (rl <= 0) {
+                error = "manifest template string pool entry " + Convert.ToString(i) + " is out of bounds";
+                return null;
+            }
+            raw.Add(ByteBuf.Slice(xml, 8 + p, rl));
+            text.Add(AxmlPatcher.EntryText(xml, 8 + p, utf8));
+        }
+
+        int pkgIdx = AxmlPatcher.IndexOf(text, "dev.zan.app");
+        int lblIdx = AxmlPatcher.IndexOf(text, "Zan App");
+        if (pkgIdx < 0) {
+            error = "template manifest lacks the package placeholder";
+            return null;
+        }
+        raw[pkgIdx] = AxmlPatcher.EncodeEntry(opt.Package, utf8);
+        if (lblIdx >= 0 && opt.Label != null && opt.Label.Length > 0) {
+            raw[lblIdx] = AxmlPatcher.EncodeEntry(opt.Label, utf8);
+        }
+
+        // The XML tree after the pool, with attribute values patched in place.
+        int restOff = 8 + poolSize;
+        byte[] rest = ByteBuf.Slice(xml, restOff, xmlLen - restOff);
+        if (!AxmlPatcher.PatchAttributes(rest, text, raw, opt, utf8, out error)) {
+            return null;
+        }
+
+        int nperms = opt.Permissions != null ? opt.Permissions.Count : 0;
+        int newCount = strCount + nperms;
+        ByteBuf strData = new ByteBuf(poolSize + nperms * 96);
+        List<int> offs = new List<int>();
+        for (int i = 0; i < strCount; i = i + 1) {
+            offs.Add(strData.Length);
+            strData.AddBytes(raw[i]);
+        }
+        for (int i = 0; i < nperms; i = i + 1) {
+            offs.Add(strData.Length);
+            strData.AddBytes(AxmlPatcher.EncodeEntry(opt.Permissions[i], utf8));
+        }
+        int newStrStart = 28 + newCount * 4;
+        int newPoolSize = newStrStart + strData.Length;
+        int pad = (4 - (newPoolSize % 4)) % 4;
+        newPoolSize = newPoolSize + pad;
+
+        ByteBuf tree = new ByteBuf(rest.Length + nperms * 80);
+        int spliceOff = nperms > 0 ? AxmlPatcher.ManifestEndOffset(rest) : 0;
+        if (nperms > 0 && spliceOff > 0) {
+            int usesPerm = AxmlPatcher.IndexOf(text, "uses-permission");
+            int nameAttr = AxmlPatcher.IndexOf(text, "name");
+            int androidNs = AxmlPatcher.IndexOf(text, "http://schemas.android.com/apk/res/android");
+            if (usesPerm < 0 || nameAttr < 0 || androidNs < 0) {
+                error = "template manifest lacks the uses-permission/name/android namespace strings";
+                return null;
+            }
+            tree.AddRange(rest, 0, spliceOff);
+            for (int i = 0; i < nperms; i = i + 1) {
+                uint slot = (uint)(strCount + i);
+                tree.AddU16(ResXmlStartElement);
+                tree.AddU16(16);
+                tree.AddU32(56U);
+                tree.AddU32(0U);
+                tree.AddU32(0U);
+                tree.AddU32(0xFFFFFFFFU);
+                tree.AddU32((uint)usesPerm);
+                tree.AddU16(20);
+                tree.AddU16(20);
+                tree.AddU16(1);
+                tree.AddU16(0);
+                tree.AddU16(0);
+                tree.AddU16(0);
+                tree.AddU32((uint)androidNs);
+                tree.AddU32((uint)nameAttr);
+                tree.AddU32(slot);
+                tree.AddU16(8);
+                tree.AddByte(0);
+                tree.AddByte(3);
+                tree.AddU32(slot);
+                tree.AddU16(ResXmlEndElement);
+                tree.AddU16(16);
+                tree.AddU32(24U);
+                tree.AddU32(0U);
+                tree.AddU32(0U);
+                tree.AddU32(0xFFFFFFFFU);
+                tree.AddU32((uint)usesPerm);
+            }
+            tree.AddRange(rest, spliceOff, rest.Length - spliceOff);
+        } else {
+            tree.AddBytes(rest);
+        }
+
+        ByteBuf ob = new ByteBuf(newPoolSize + tree.Length + 8);
+        ob.AddRange(xml, 0, 8);
+        ob.AddU16(0x0001);
+        ob.AddU16(28);
+        ob.AddU32((uint)newPoolSize);
+        ob.AddU32((uint)newCount);
+        ob.AddU32(0U);
+        ob.AddU32(flags);
+        ob.AddU32((uint)newStrStart);
+        ob.AddU32(0U);
+        for (int i = 0; i < newCount; i = i + 1) { ob.AddU32((uint)offs[i]); }
+        ob.AddRange(strData.Data, 0, strData.Length);
+        ob.AddZeros(pad);
+        ob.AddRange(tree.Data, 0, tree.Length);
+        ob.PutU32At(4, (uint)ob.Length);
+        return ob.ToArray();
+    }
+
+    /// <summary>Offset in the tree of the last END_ELEMENT that ends before the trailing END_NAMESPACE (i.e. &lt;/manifest&gt;); 0 if none.</summary>
+    private static int ManifestEndOffset(byte[] rest) {
+        int restLen = rest.Length;
+        if (restLen < 48) { return 0; }
+        int o = 0;
+        int found = 0;
+        while (o + 8 <= restLen - 24) {
+            int ct = ByteBuf.ReadU16(rest, o);
+            int cs = (int)ByteBuf.ReadU32(rest, o + 4);
+            if (cs < 8 || o + cs > restLen - 24) { break; }
+            if (ct == ResXmlEndElement) { found = o; }
+            o = o + cs;
+        }
+        return found;
+    }
+
+    private static bool PatchAttributes(byte[] rest, List<string> text, List<byte[]> raw, AxmlPatchOptions opt, bool utf8, out string error) {
+        error = "";
+        int o = 0;
+        while (o + 8 <= rest.Length) {
+            int ct = ByteBuf.ReadU16(rest, o);
+            int cs = (int)ByteBuf.ReadU32(rest, o + 4);
+            if (cs < 8 || o + cs > rest.Length) { break; }
+            if (ct == ResXmlStartElement && cs >= 36) {
+                int attrStart = ByteBuf.ReadU16(rest, o + 24);
+                int attrSize = ByteBuf.ReadU16(rest, o + 26);
+                int attrCount = ByteBuf.ReadU16(rest, o + 28);
+                for (int a = 0; a < attrCount; a = a + 1) {
+                    int ap = o + 16 + attrStart + a * attrSize;
+                    if (ap + 20 > o + cs) { break; }
+                    int nameIdx = (int)ByteBuf.ReadU32(rest, ap + 4);
+                    if (nameIdx < 0 || nameIdx >= text.Count) { continue; }
+                    string an = text[nameIdx];
+                    int dataType = (int)rest[ap + 15];
+                    if (an == "versionCode" && opt.VersionCode >= 0 && dataType == 0x10) {
+                        ByteBuf.WriteU32(rest, ap + 16, (uint)opt.VersionCode);
+                    } else if (an == "minSdkVersion" && opt.MinSdk >= 0 && dataType == 0x10) {
+                        ByteBuf.WriteU32(rest, ap + 16, (uint)opt.MinSdk);
+                    } else if (an == "targetSdkVersion" && opt.TargetSdk >= 0 && dataType == 0x10) {
+                        ByteBuf.WriteU32(rest, ap + 16, (uint)opt.TargetSdk);
+                    } else if (an == "versionName" && opt.VersionName != null && opt.VersionName.Length > 0 && dataType == 0x03) {
+                        int sv = (int)ByteBuf.ReadU32(rest, ap + 16);
+                        if (sv < 0 || sv >= raw.Count) {
+                            error = "manifest versionName points outside the string pool";
+                            return false;
+                        }
+                        raw[sv] = AxmlPatcher.EncodeEntry(opt.VersionName, utf8);
+                    }
+                }
+            }
+            o = o + cs;
+        }
+        return true;
+    }
+
+    private static int IndexOf(List<string> text, string want) {
+        for (int i = 0; i < text.Count; i = i + 1) {
+            if (text[i] == want) { return i; }
+        }
+        return -1;
+    }
+
+    /// <summary>Byte length of the pool entry at pool-relative offset p (length prefixes + payload + terminator); 0 when out of bounds.</summary>
+    private static int EntryLength(byte[] xml, int poolOff, int poolSize, int p, bool utf8) {
+        if (p < 0 || p >= poolSize) { return 0; }
+        int b = poolOff + p;
+        if (utf8) {
+            int hl = 1;
+            if (((int)xml[b] & 0x80) != 0) { if (p + 2 > poolSize) { return 0; } hl = 2; }
+            if (p + hl >= poolSize) { return 0; }
+            int nb = (int)xml[b + hl];
+            int hl2 = 1;
+            if ((nb & 0x80) != 0) {
+                if (p + hl + 2 > poolSize) { return 0; }
+                nb = ((nb & 0x7F) << 8) | (int)xml[b + hl + 1];
+                hl2 = 2;
+            }
+            int total = hl + hl2 + nb + 1;
+            return p + total > poolSize ? 0 : total;
+        }
+        if (p + 2 > poolSize) { return 0; }
+        int n = ByteBuf.ReadU16(xml, b);
+        int h = 2;
+        if ((n & 0x8000) != 0) {
+            if (p + 4 > poolSize) { return 0; }
+            n = ((n & 0x7FFF) << 16) | ByteBuf.ReadU16(xml, b + 2);
+            h = 4;
+        }
+        int len = h + n * 2 + 2;
+        return p + len > poolSize ? 0 : len;
+    }
+
+    /// <summary>Entry text: UTF-8 payload as-is, UTF-16 with non-ASCII units as '?' (matching keys are ASCII).</summary>
+    private static string EntryText(byte[] xml, int b, bool utf8) {
+        ByteBuf t = new ByteBuf(64);
+        if (utf8) {
+            int hl = ((int)xml[b] & 0x80) != 0 ? 2 : 1;
+            int nb = (int)xml[b + hl];
+            int hl2 = 1;
+            if ((nb & 0x80) != 0) { nb = ((nb & 0x7F) << 8) | (int)xml[b + hl + 1]; hl2 = 2; }
+            t.AddRange(xml, b + hl + hl2, nb);
+        } else {
+            int n = ByteBuf.ReadU16(xml, b);
+            int h = 2;
+            if ((n & 0x8000) != 0) { n = ((n & 0x7FFF) << 16) | ByteBuf.ReadU16(xml, b + 2); h = 4; }
+            for (int c = 0; c < n; c = c + 1) {
+                int ch = ByteBuf.ReadU16(xml, b + h + c * 2);
+                t.AddByte(ch < 128 ? ch : 63);
+            }
+        }
+        return AxmlPatcher.AsciiString(t);
+    }
+
+    private static string AsciiString(ByteBuf t) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < t.Length; i = i + 1) { sb.Append((char)t.Data[i]); }
+        return sb.ToString();
+    }
+
+    /// <summary>Encodes a UTF-8 string as a pool entry in the pool's encoding.</summary>
+    public static byte[] EncodeEntry(string s, bool utf8) {
+        ByteBuf e = new ByteBuf(s.Length * 2 + 8);
+        if (utf8) {
+            int units = AxmlPatcher.Utf16Units(s);
+            AxmlPatcher.PutPoolLen(e, units);
+            AxmlPatcher.PutPoolLen(e, s.Length);
+            e.AddString(s);
+            e.AddByte(0);
+            return e.ToArray();
+        }
+        List<int> cps = AxmlPatcher.CodePoints(s);
+        ByteBuf u = new ByteBuf(cps.Count * 2 + 4);
+        int unitCount = 0;
+        for (int i = 0; i < cps.Count; i = i + 1) {
+            int cp = cps[i];
+            if (cp >= 0x10000) {
+                int v = cp - 0x10000;
+                u.AddU16(0xD800 + (v >> 10));
+                u.AddU16(0xDC00 + (v & 0x3FF));
+                unitCount = unitCount + 2;
+            } else {
+                u.AddU16(cp);
+                unitCount = unitCount + 1;
+            }
+        }
+        e.AddU16(unitCount);
+        e.AddRange(u.Data, 0, u.Length);
+        e.AddU16(0);
+        return e.ToArray();
+    }
+
+    private static void PutPoolLen(ByteBuf e, int v) {
+        if (v < 128) {
+            e.AddByte(v);
+        } else {
+            e.AddByte(0x80 | (v >> 8));
+            e.AddByte(v & 255);
+        }
+    }
+
+    private static int Utf16Units(string s) {
+        List<int> cps = AxmlPatcher.CodePoints(s);
+        int units = 0;
+        for (int i = 0; i < cps.Count; i = i + 1) { units = units + (cps[i] >= 0x10000 ? 2 : 1); }
+        return units;
+    }
+
+    /// <summary>Decodes UTF-8 bytes into code points (invalid lead bytes pass through as one unit, like Stage0).</summary>
+    public static List<int> CodePoints(string s) {
+        List<int> cps = new List<int>();
+        int n = s.Length;
+        int c = 0;
+        while (c < n) {
+            int b0 = (int)s[c] & 255;
+            int cp = b0;
+            int adv = 1;
+            if ((b0 & 0xE0) == 0xC0 && c + 1 < n) {
+                cp = ((b0 & 0x1F) << 6) | ((int)s[c + 1] & 0x3F);
+                adv = 2;
+            } else if ((b0 & 0xF0) == 0xE0 && c + 2 < n) {
+                cp = ((b0 & 0x0F) << 12) | (((int)s[c + 1] & 0x3F) << 6) | ((int)s[c + 2] & 0x3F);
+                adv = 3;
+            } else if ((b0 & 0xF8) == 0xF0 && c + 3 < n) {
+                cp = ((b0 & 0x07) << 18) | (((int)s[c + 1] & 0x3F) << 12) | (((int)s[c + 2] & 0x3F) << 6) | ((int)s[c + 3] & 0x3F);
+                adv = 4;
+            }
+            cps.Add(cp);
+            c = c + adv;
+        }
+        return cps;
+    }
+}

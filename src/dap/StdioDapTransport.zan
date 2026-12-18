@@ -1,0 +1,102 @@
+using System;
+using System.Platform;
+
+namespace Zan.Dap;
+
+// Binary stdin/stdout transport using direct OS handles (no CRT CR/LF translation).
+public class StdioDapTransport : IDapTransport {
+    #if WINDOWS
+    [DllImport("kernel32", EntryPoint = "GetStdHandle")]
+    private static extern nint WinGetStdHandle(int stream);
+    [DllImport("kernel32", EntryPoint = "PeekNamedPipe")]
+    private static extern int WinPeekNamedPipe(nint handle, nint buf, int bufSize,
+                                               nint numRead, byte[] totalAvail, nint left);
+    [DllImport("kernel32", EntryPoint = "ReadFile")]
+    private static extern int WinReadFile(nint handle, byte[] buf, int nBytes,
+                                          byte[] numRead, nint overlapped);
+    [DllImport("kernel32", EntryPoint = "WriteFile")]
+    private static extern int WinWriteFile(nint handle, byte[] buf, int nBytes,
+                                           byte[] numWritten, nint overlapped);
+
+    private nint hIn;
+    private nint hOut;
+    #else
+    [DllImport("crt", EntryPoint = "zan_proc_spawn_available")]
+    private static extern int PosixAvailable(int fd);
+    [DllImport("crt", EntryPoint = "zan_proc_spawn_read")]
+    private static extern int PosixRead(int fd, byte[] buf, int count);
+    [DllImport("crt", EntryPoint = "zan_proc_spawn_write")]
+    private static extern int PosixWrite(int fd, byte[] buf, int count);
+    #endif
+
+    public StdioDapTransport() {
+        #if WINDOWS
+        this.hIn = StdioDapTransport.WinGetStdHandle(0 - 10);   // STD_INPUT_HANDLE
+        this.hOut = StdioDapTransport.WinGetStdHandle(0 - 11);  // STD_OUTPUT_HANDLE
+        #endif
+    }
+
+    private static int ReadIntLE(byte[] buf) {
+        return (buf[0] & 255)
+            | ((buf[1] & 255) << 8)
+            | ((buf[2] & 255) << 16)
+            | ((buf[3] & 255) << 24);
+    }
+
+    public bool HasPendingInput() {
+        #if WINDOWS
+        if (this.hIn == 0 || this.hIn == (nint)(0 - 1)) { return false; }
+        byte[] avail = new byte[4];
+        if (StdioDapTransport.WinPeekNamedPipe(this.hIn, 0, 0, 0, avail, 0) == 0) {
+            return false;
+        }
+        return StdioDapTransport.ReadIntLE(avail) > 0;
+        #else
+        return StdioDapTransport.PosixAvailable(0) > 0;
+        #endif
+    }
+
+    public int ReadChunk(byte[] buf, int maxBytes) {
+        if (buf == null || maxBytes <= 0) { return 0; }
+        int count = maxBytes < buf.Length ? maxBytes : buf.Length;
+        #if WINDOWS
+        if (this.hIn == 0 || this.hIn == (nint)(0 - 1)) { return 0; }
+        byte[] numRead = new byte[4];
+        if (StdioDapTransport.WinReadFile(this.hIn, buf, count, numRead, 0) == 0) {
+            return 0;
+        }
+        return StdioDapTransport.ReadIntLE(numRead);
+        #else
+        int got = StdioDapTransport.PosixRead(0, buf, count);
+        return got > 0 ? got : 0;
+        #endif
+    }
+
+    public bool WriteAll(byte[] data) {
+        if (data == null || data.Length == 0) { return true; }
+        #if WINDOWS
+        if (this.hOut == 0 || this.hOut == (nint)(0 - 1)) { return false; }
+        byte[] pending = data;
+        byte[] numWritten = new byte[4];
+        while (pending.Length > 0) {
+            if (StdioDapTransport.WinWriteFile(this.hOut, pending, pending.Length, numWritten, 0) == 0) {
+                return false;
+            }
+            int wrote = StdioDapTransport.ReadIntLE(numWritten);
+            if (wrote <= 0) { return false; }
+            if (wrote >= pending.Length) { return true; }
+            int rem = pending.Length - wrote;
+            byte[] next = new byte[rem];
+            Array.Copy(pending, wrote, next, 0, rem);
+            pending = next;
+        }
+        return true;
+        #else
+        return StdioDapTransport.PosixWrite(1, data, data.Length) != 0;
+        #endif
+    }
+
+    public void Close() {
+        // Stdio handles are owned by the OS process.
+    }
+}

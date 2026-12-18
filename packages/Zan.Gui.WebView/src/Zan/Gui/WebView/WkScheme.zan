@@ -1,0 +1,90 @@
+#if MACOS
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Threading;
+using Zan.Gui;
+
+namespace Zan.Gui.WebView;
+
+// Opt-in custom scheme for a single local asset directory. WKWebView owns
+// http/https. Do not silently rewrite an https origin into a different one.
+internal class WkScheme {
+    static Dict<nint, WkScheme> active = new Dict<nint, WkScheme>();
+    nint task;
+    int handle;
+    string path;
+    byte[] bytes;
+    public static bool Install(nint cfg, WebViewOptions opts) {
+        if (!Wk.Has(cfg, "setURLSchemeHandler:forURLScheme:") || !opts.ValidScheme() || !opts.LocalFolder.StartsWith("/")) { return false; }
+        nint name = Wk.Str(opts.LocalScheme);
+        if (((int)Wk.One(Wk.Class("WKWebView"), "handlesURLScheme:", name) & 255) != 0) { return false; }
+        nint handler = WkDelegate.New();
+        Wk.Two(cfg, "setURLSchemeHandler:forURLScheme:", handler, name);
+        Wk.Send(handler, "release");
+        return true;
+    }
+    static string Mime(string path) {
+        string p = path.ToLower();
+        if (p.EndsWith(".html") || p.EndsWith(".htm")) { return "text/html"; }
+        if (p.EndsWith(".js") || p.EndsWith(".mjs")) { return "text/javascript"; }
+        if (p.EndsWith(".css")) { return "text/css"; }
+        if (p.EndsWith(".json")) { return "application/json"; }
+        if (p.EndsWith(".svg")) { return "image/svg+xml"; }
+        if (p.EndsWith(".png")) { return "image/png"; }
+        if (p.EndsWith(".jpg") || p.EndsWith(".jpeg")) { return "image/jpeg"; }
+        if (p.EndsWith(".webp")) { return "image/webp"; }
+        if (p.EndsWith(".woff2")) { return "font/woff2"; }
+        if (p.EndsWith(".wasm")) { return "application/wasm"; }
+        return "application/octet-stream";
+    }
+    static void Fail(nint task) {
+        nint error = Wk.Three(Wk.Class("NSError"), "errorWithDomain:code:userInfo:", Wk.Str("NSURLErrorDomain"), (nint)(-1100), (nint)0);
+        Wk.One(task, "didFailWithError:", error);
+    }
+    [UnmanagedCallersOnly]
+    public static void Start(nint self, nint cmd, nint wv, nint task) {
+        MacWebViewInstance v = Wk.View(wv);
+        if (v == null || v.LocalFolder == "") { WkScheme.Fail(task); return; }
+        nint url = Wk.Send(Wk.Send(task, "request"), "URL");
+        string suffix = Wk.Read(url, "path");
+        if (suffix == "" || suffix == "/") { suffix = "/index.html"; }
+        if (Wk.Read(url, "host") != "app" || !suffix.StartsWith("/")) { WkScheme.Fail(task); return; }
+        string root = Wk.Read(Wk.Send(Wk.FileUrl(v.LocalFolder), "URLByResolvingSymlinksInPath"), "path");
+        string file = Wk.Read(Wk.Send(Wk.FileUrl(root + suffix), "URLByResolvingSymlinksInPath"), "path");
+        if (root == "" || root == "/" || !file.StartsWith(root + "/")) { WkScheme.Fail(task); return; }
+        WkScheme load = new WkScheme();
+        load.task = task; load.handle = v.Handle; load.path = file;
+        WkScheme.active[task] = load;
+        Task.Run(delegate () { load.Read(); });
+    }
+    void Read() {
+        try { bytes = File.ReadAllBytes(path); } catch (Exception ex) { bytes = null; }
+        Dispatcher.Post(() => { this.Deliver(); });
+    }
+    bool Active() { return WkScheme.active.ContainsKey(task) && WkScheme.active[task] == this; }
+    void Deliver() {
+        if (!Active()) { return; }
+        if (MacWebView.Get(handle) == null) { WkScheme.active.Remove(task); return; }
+        if (bytes == null) { WkScheme.active.Remove(task); WkScheme.Fail(task); return; }
+        nint url = Wk.Send(Wk.Send(task, "request"), "URL");
+        nint response = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, Wk.Send(Wk.Class("NSURLResponse"), "alloc"),
+            Wk.Sel("initWithURL:MIMEType:expectedContentLength:textEncodingName:"), url, Wk.Str(WkScheme.Mime(path)), (long)bytes.Length, (nint)0);
+        Wk.One(task, "didReceiveResponse:", response);
+        Wk.Send(response, "release");
+        if (!Active()) { return; }
+        Wk.One(task, "didReceiveData:", Wk.Two(Wk.Class("NSData"), "dataWithBytes:length:", (nint)bytes, (nint)bytes.Length));
+        if (Active()) { WkScheme.active.Remove(task); Wk.Send(task, "didFinish"); }
+    }
+    public static void Cancel(int handle) {
+        List<nint> tasks = new List<nint>();
+        foreach (nint id in WkScheme.active.Keys) {
+            if (WkScheme.active[id].handle == handle) { tasks.Add(id); }
+        }
+        foreach (nint id in tasks) { WkScheme.active.Remove(id); }
+    }
+    [UnmanagedCallersOnly]
+    public static void Stop(nint self, nint cmd, nint wv, nint task) { WkScheme.active.Remove(task); }
+}
+#endif

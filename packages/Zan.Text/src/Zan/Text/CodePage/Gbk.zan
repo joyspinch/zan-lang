@@ -1,0 +1,344 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace Zan.Text.CodePage;
+
+// CP936（GBK）编解码：遗留中文系统的文件、数据库字段、HTTP 响应体常用它。
+//
+// ## 与 Python 的对应
+//
+//   bytes.decode('gbk')   → Gbk.Decode（严格）/ Gbk.DecodeLenient（替换）
+//   str.encode('gbk')     → Gbk.Encode（严格）/ Gbk.EncodeLenient（'?' 替换）
+//
+// ## 严格 vs 宽松
+//
+// 严格模式遇到非法字节序列直接抛错（消息带字节偏移），与 Python 默认行为一致；
+// 宽松模式把非法序列换成 U+FFFD（解码）或 '?'（编码），与 errors='replace' 一致。
+//
+// ## 非法序列的粒度
+//
+// 一个非法的前导字节**只吃它自己**：后面那个字节重新当独立字节处理。这与
+// Python 一致（b"\x8130" 宽松解码得到 "�0"，而不是把 "30" 一起丢掉）。
+//
+// ## 编码表
+//
+// 映射表在 GbkTable.zan（数据），本文件是算法。两张表（正向槽位→码点、
+// 反向码点→槽位）都在**首次使用时**建一次，之后复用。
+public class Gbk {
+    // 槽位 → Unicode 码点（懒建一次）。
+    static int[] codes;
+    // BMP 码点（0..65535）→ 打包的 GBK 字节对 ((lead << 8) | trail)，-1 表示未映射。
+    static int[] reverseBmp;
+    // 非 BMP 码点回退表（如存在补充平面映射则懒填充）。
+    static Dictionary<int, int> reverseSupp;
+    // 后继字节 0..255 → 列号（0..189）或 -1，消除解码热循环内每次 3 条分支判断。
+    static int[] trailCol;
+    private static object tableLock = new object();
+
+    static int[] TrailColTable() {
+        int[] cached = Gbk.trailCol;
+        if (cached != null) { return cached; }
+        lock (Gbk.tableLock) {
+            if (Gbk.trailCol == null) {
+                int[] t = new int[256];
+                for (int b = 0; b < 256; b = b + 1) {
+                    if (b < 0x40 || b > 0xFE || b == 0x7F) {
+                        t[b] = -1;
+                    } else if (b > 0x7F) {
+                        t[b] = b - 0x41;
+                    } else {
+                        t[b] = b - 0x40;
+                    }
+                }
+                Gbk.trailCol = t;
+            }
+            return Gbk.trailCol;
+        }
+    }
+
+    // 整表码点：把表字符串按码点切开。表里每个槽位一个码点，U+FFFD 表示
+    // 该槽位未映射（CP936 本身不映射任何字符到 U+FFFD）。
+    static int[] Codes() {
+        int[] cached = Gbk.codes;
+        if (cached != null) { return cached; }
+        lock (Gbk.tableLock) {
+            if (Gbk.codes == null) {
+                string t = GbkTable.All();
+                int[] arr = new int[GbkTable.SlotCount];
+                int bi = 0;
+                for (int i = 0; i < GbkTable.SlotCount; i = i + 1) {
+                    long dec = Encoding.DecodeCodePointFast(t, bi);
+                    int used = (int)(dec >> 32);
+                    if (used <= 0) { break; }
+                    arr[i] = (int)(dec & 0xFFFFFFFFL);
+                    bi = bi + used;
+                }
+                Gbk.codes = arr;
+            }
+            return Gbk.codes;
+        }
+    }
+
+    // 反查表：BMP 码点 → 打包的 GBK 字节对 ((lead << 8) | trail)，-1 表示未映射。
+    static int[] ReverseBmp() {
+        int[] cached = Gbk.reverseBmp;
+        if (cached != null) { return cached; }
+        lock (Gbk.tableLock) {
+            if (Gbk.reverseBmp == null) {
+                int[] bmp = new int[65536];
+                for (int i = 0; i < 65536; i = i + 1) { bmp[i] = -1; }
+                int[] cs = Gbk.Codes();
+                Dictionary<int, int> supp = null;
+                int trailCnt = GbkTable.TrailCount;
+                for (int i = 0; i < cs.Length; i = i + 1) {
+                    int cp = cs[i];
+                    if (cp != GbkTable.Unmapped) {
+                        int lead = (i / trailCnt) + 0x80;
+                        int trail = Gbk.TrailByte(i % trailCnt);
+                        int packed = (lead << 8) | trail;
+                        if (cp >= 0 && cp < 65536) {
+                            bmp[cp] = packed;
+                        } else {
+                            if (supp == null) { supp = new Dictionary<int, int>(); }
+                            supp[cp] = packed;
+                        }
+                    }
+                }
+                Gbk.reverseSupp = supp;
+                Gbk.reverseBmp = bmp;
+            }
+            return Gbk.reverseBmp;
+        }
+    }
+
+    // 后继字节 → 表里的列号：trail 取 0x40..0xFE 去掉 0x7F，所以
+    // 0x40..0x7E 是第 (trail-0x40) 列，0x80..0xFE 是第 (trail-0x41) 列。
+    public static int TrailIndex(int trail) {
+        if (trail < 0x40 || trail > 0xFE || trail == 0x7F) { return -1; }
+        if (trail > 0x7F) { return trail - 0x41; }
+        return trail - 0x40;
+    }
+
+    // 解码（严格）：遇到非法字节序列抛错。
+    public static string Decode(byte[] data) {
+        return Gbk.DecodeCore(data, false);
+    }
+
+    // 解码（宽松）：非法字节序列换成 U+FFFD。
+    public static string DecodeLenient(byte[] data) {
+        return Gbk.DecodeCore(data, true);
+    }
+
+    static string DecodeCore(byte[] data, bool lenient) {
+        if (data == null) { return ""; }
+        int n = data.Length;
+        if (n == 0) { return ""; }
+        // 纯 ASCII 快进。
+        if (data.IsAscii(0, n)) { return data.ToStr(0, n); }
+
+        int[] csArr = Gbk.Codes();
+        int[] tcArr = Gbk.TrailColTable();
+        int trailCnt = GbkTable.TrailCount;
+        // 每个输入字节最多展开为 3 字节 UTF-8（非法单字节 -> 3 字节 U+FFFD；2 字节 GBK -> 最多 4 字节 UTF-8），n*3 恒不越界。
+        if ((long)n * 3L > 2147483591L) {
+            throw new ArgumentException("GBK input exceeds maximum decodable length");
+        }
+        byte[] outBuf = new byte[n * 3];
+        Span<byte> src = new Span<byte>((nint)data, n);
+        Span<byte> dst = new Span<byte>((nint)outBuf, n * 3);
+        Span<int> cs = new Span<int>((nint)csArr, csArr.Length);
+        Span<int> tcol = new Span<int>((nint)tcArr, 256);
+        int di = 0;
+        int i = 0;
+        while (i < n) {
+            int b0 = src[i] & 255;
+            if (b0 < 0x80) {
+                dst[di] = (byte)b0;
+                di = di + 1;
+                i = i + 1;
+                while (i < n) {
+                    int bx = src[i] & 255;
+                    if (bx >= 0x80) { break; }
+                    dst[di] = (byte)bx;
+                    di = di + 1;
+                    i = i + 1;
+                }
+                continue;
+            }
+            int cp = 0;
+            bool bad = false;
+            int badKind = 0;
+            int b1 = 0;
+            if (b0 > 0xFE) {
+                bad = true;
+                badKind = 1;
+            } else if (i + 1 >= n) {
+                bad = true;
+                badKind = 2;
+            } else {
+                b1 = src[i + 1] & 255;
+                int col = tcol[b1];
+                if (col < 0) {
+                    bad = true;
+                    badKind = 3;
+                } else {
+                    int slot = (b0 - 0x80) * trailCnt + col;
+                    cp = cs[slot];
+                    if (cp == GbkTable.Unmapped) {
+                        bad = true;
+                        badKind = 4;
+                    }
+                }
+            }
+            if (bad) {
+                if (!lenient) {
+                    string why;
+                    if (badKind == 1) { why = "非法前导字节 0x" + Encoding.ByteToHex(b0); }
+                    else if (badKind == 2) { why = "序列被截断（缺后继字节 0x" + Encoding.ByteToHex(b0) + "）"; }
+                    else if (badKind == 3) { why = "非法后继字节 0x" + Encoding.ByteToHex(b1); }
+                    else { why = "未映射的字节对 0x" + Encoding.ByteToHex(b0) + " 0x" + Encoding.ByteToHex(b1); }
+                    throw new Exception("GBK 非法字节序列（偏移 " +
+                        Convert.ToString(i) + "）：" + why);
+                }
+                dst[di] = 239;      // 0xEF
+                dst[di + 1] = 191;  // 0xBF
+                dst[di + 2] = 189;  // 0xBD (U+FFFD)
+                di = di + 3;
+                i = i + 1;
+                continue;
+            }
+            // GBK 中文字符 99%+ 落在 U+0800..U+FFFF（3 字节 UTF-8），最热分支置顶。
+            if (cp >= 0x800 && cp < 0x10000) {
+                dst[di] = (byte)(224 | (cp >> 12));
+                dst[di + 1] = (byte)(128 | ((cp >> 6) & 63));
+                dst[di + 2] = (byte)(128 | (cp & 63));
+                di = di + 3;
+            } else if (cp < 0x80) {
+                dst[di] = (byte)cp;
+                di = di + 1;
+            } else if (cp < 0x800) {
+                dst[di] = (byte)(192 | (cp >> 6));
+                dst[di + 1] = (byte)(128 | (cp & 63));
+                di = di + 2;
+            } else {
+                dst[di] = (byte)(240 | (cp >> 18));
+                dst[di + 1] = (byte)(128 | ((cp >> 12) & 63));
+                dst[di + 2] = (byte)(128 | ((cp >> 6) & 63));
+                dst[di + 3] = (byte)(128 | (cp & 63));
+                di = di + 4;
+            }
+            i = i + 2;
+        }
+        return outBuf.ToStr(0, di);
+    }
+
+    // 编码（严格）：GBK 映射不到的字符抛错。
+    public static byte[] Encode(string text) {
+        return Gbk.EncodeCore(text, false);
+    }
+
+    // 编码（宽松）：GBK 映射不到的字符写成 '?'（与 Python errors='replace' 一致）。
+    public static byte[] EncodeLenient(string text) {
+        return Gbk.EncodeCore(text, true);
+    }
+
+    // 这个码点能不能用 GBK 表示。
+    public static bool CanEncode(int codePoint) {
+        if (codePoint < 0) { return false; }
+        if (codePoint < 0x80) { return true; }
+        int[] bmp = Gbk.ReverseBmp();
+        if (codePoint < 65536) { return bmp[codePoint] >= 0; }
+        if (Gbk.reverseSupp != null) {
+            int p;
+            return Gbk.reverseSupp.TryGetValue(codePoint, out p);
+        }
+        return false;
+    }
+
+    static byte[] EncodeCore(string text, bool lenient) {
+        if (text == null || text.Length == 0) { return new byte[0]; }
+        int n = text.Length;
+        int[] bmpArr = Gbk.ReverseBmp();
+        // UTF-8 转 GBK 输出字节数恒 <= 输入字节数 n
+        byte[] outBuf = new byte[n];
+        Span<byte> dst = new Span<byte>((nint)outBuf, n);
+        Span<int> bmp = new Span<int>((nint)bmpArr, 65536);
+        int di = 0;
+        int bi = 0;
+        while (bi < n) {
+            int b0 = text[bi] & 255;
+            if (b0 < 0x80) {
+                dst[di] = (byte)b0;
+                di = di + 1;
+                bi = bi + 1;
+                while (bi < n) {
+                    int bx = text[bi] & 255;
+                    if (bx >= 0x80) { break; }
+                    dst[di] = (byte)bx;
+                    di = di + 1;
+                    bi = bi + 1;
+                }
+                continue;
+            }
+            int cp = -1;
+            int used = 0;
+            // 内联 3 字节 UTF-8（0xE0..0xEF，覆盖全部中文 BMP 字符）与 2 字节 UTF-8，避免逐字符函数调用。
+            if (b0 >= 0xE0 && b0 <= 0xEF && bi + 2 < n) {
+                int b1 = text[bi + 1] & 255;
+                int b2 = text[bi + 2] & 255;
+                if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
+                    int c3 = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+                    if (c3 >= 0x800 && (c3 < 0xD800 || c3 > 0xDFFF)) {
+                        cp = c3;
+                        used = 3;
+                    }
+                }
+            } else if (b0 >= 0xC2 && b0 <= 0xDF && bi + 1 < n) {
+                int b1 = text[bi + 1] & 255;
+                if ((b1 & 0xC0) == 0x80) {
+                    cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F);
+                    used = 2;
+                }
+            }
+            if (used == 0) {
+                long dec = Encoding.DecodeCodePointFast(text, bi);
+                used = (int)(dec >> 32);
+                if (used <= 0) { break; }
+                cp = (int)(dec & 0xFFFFFFFFL);
+            }
+            bi = bi + used;
+            int packed = -1;
+            if (cp >= 0 && cp < 65536) {
+                packed = bmp[cp];
+            } else if (Gbk.reverseSupp != null) {
+                int sp;
+                if (Gbk.reverseSupp.TryGetValue(cp, out sp)) { packed = sp; }
+            }
+            if (packed >= 0) {
+                dst[di] = (byte)(packed >> 8);
+                dst[di + 1] = (byte)(packed & 255);
+                di = di + 2;
+                continue;
+            }
+            if (!lenient) {
+                throw new Exception("GBK 无法表示字符 U+" +
+                    Encoding.Utf8FromCodePoint(cp) + "（偏移 " +
+                    Convert.ToString(bi - used) + "）");
+            }
+            dst[di] = 63;
+            di = di + 1;
+        }
+        if (di == n) { return outBuf; }
+        byte[] res = new byte[di];
+        if (di > 0) { NativeMemory.Copy((nint)res, (nint)outBuf, di); }
+        return res;
+    }
+
+    // 列号 → 后继字节：0x40..0x7E 是 (col+0x40)，0x80..0xFE 是 (col+0x41)。
+    public static int TrailByte(int col) {
+        if (col < 0) { return -1; }
+        if (col < 63) { return col + 0x40; }
+        return col + 0x41;
+    }
+}

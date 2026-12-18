@@ -1,0 +1,180 @@
+using System;
+using System.IO;
+using System.Text;
+using System.Collections.Generic;
+using Zan.Json;
+using Zan.Office.Core;
+using Zan.Office.Collab;
+using Zan.Security.Cryptography;
+
+namespace Zan.Office.Collab.Persistence;
+
+// 单写者的客户端操作日志。日常编辑只追加一行，重定基线、队列缩减或清空时原子替换。
+public class FileCollabOutbox : CollabOutbox, IDisposable {
+    private const int MaxBytes = 16777216;
+    private const int MaxRecords = 10000;
+    private string path;
+    private OfficeEditLock editLock;
+    private string header;
+    private string tail;
+    private string clientId;
+    private string userId;
+    private CollabDocKind kind;
+    private long lastSeq;
+    private int size;
+    private int count;
+    private HashSet<string> ids;
+
+    public FileCollabOutbox(string path) {
+        this.path = path == null || path == "" ? "" : Path.GetFullPath(path);
+    }
+
+    public void Dispose() {
+        if (this.editLock != null) { this.editLock.Release(); }
+        this.editLock = null;
+    }
+
+    private bool Fail(string error) {
+        this.lastError = error;
+        this.faulted = true;
+        return false;
+    }
+
+    private static string Digest(string previous, string json) {
+        return Convert.ToBase64String(Sha256.Hash(previous + json));
+    }
+
+    private bool Valid(CollabOp op, long previous) {
+        if (op == null || op.clientId != this.clientId || op.userId != this.userId || op.docKind != this.kind
+            || op.opId == "" || op.opType == "" || CollabOp.IsNoopType(op.opType) || op.seq <= previous
+            || op.seq >= 9223372036854775805L || op.baseRev < 0L || op.serverRev != 0L) { return false; }
+        JsonValue payload = CollabJsonUtil.SafeParse(op.payloadJson);
+        return payload != null && payload.IsObject();
+    }
+
+    // 不持久化权限、认证信息、工作簿和历史逆值。重放时由驱动重新生成逆操作。
+    private static string Record(CollabOp op) {
+        CollabOp entry = op.Clone();
+        entry.invertJson = "{}";
+        return entry.ToJsonValue().ToJson();
+    }
+
+    public override bool Open(string roomId, string docId, string clientId, string userId,
+        CollabDocKind kind, List<CollabOp> loaded) {
+        if (this.editLock != null || this.path == "" || loaded == null) {
+            this.lastError = "待发日志路径无效或已打开";
+            return false;
+        }
+        this.faulted = false;
+        this.lastError = "";
+        this.clientId = clientId;
+        this.userId = userId;
+        this.kind = kind;
+        JsonValue scope = JsonValue.NewObject();
+        scope.PutInt("format", 1L);
+        scope.PutStr("roomId", roomId);
+        scope.PutStr("docId", docId);
+        scope.PutStr("clientId", clientId);
+        scope.PutStr("userId", userId);
+        scope.PutInt("docKind", (long)((int)kind));
+        this.header = scope.ToJson() + "\n";
+        try {
+            string holder = "";
+            this.editLock = OfficeEditLock.TryAcquire(this.path, "Collab", out holder);
+            if (this.editLock == null) { return this.Fail("待发日志无法锁定，请检查目录及其他会话"); }
+            if (!File.Exists(this.path)) { return this.Replace(loaded); }
+            if (File.GetSize64(this.path) > (long)FileCollabOutbox.MaxBytes) { return this.Fail("待发日志过大"); }
+            string data = File.ReadAllText(this.path);
+            if (!data.StartsWith(this.header)) { return this.Fail("待发日志格式、用户、客户端或文档不匹配"); }
+            int start = this.header.Length;
+            string previous = FileCollabOutbox.Digest("", this.header);
+            long seq = 0L;
+            this.ids = new HashSet<string>();
+            int prefix = previous.Length + 1;
+            for (int i = start; i < data.Length; i = i + 1) {
+                if ((data[i] & 255) != 10) { continue; }
+                if (i - start <= prefix || loaded.Count >= FileCollabOutbox.MaxRecords) { return this.Fail("待发日志记录异常"); }
+                string json = data.Substring(start + prefix, i - start - prefix);
+                previous = FileCollabOutbox.Digest(previous, json);
+                if (data.Substring(start, prefix) != previous + "\t") { return this.Fail("待发日志校验失败"); }
+                CollabOp op = CollabOp.FromJsonValue(CollabJsonUtil.SafeParse(json));
+                if (op == null || !this.Valid(op, seq) || this.ids.Contains(op.opId)) { return this.Fail("待发操作无效或重复"); }
+                this.ids.Add(op.opId);
+                loaded.Add(op);
+                seq = op.seq;
+                start = i + 1;
+            }
+            if (start != data.Length) { return this.Fail("待发日志末尾不完整，已保留原文件"); }
+            this.tail = previous;
+            this.lastSeq = seq;
+            this.count = loaded.Count;
+            this.size = data.Length;
+            return true;
+        } catch (Exception ex) {
+            return this.Fail("读取待发日志失败 " + ex.Message);
+        } finally {
+            if (this.faulted) { this.Dispose(); }
+        }
+    }
+
+    public override bool Append(CollabOp op) {
+        if (this.faulted || this.editLock == null) { return this.Fail("待发日志不可写，请重新打开"); }
+        if (!this.Valid(op, this.lastSeq) || this.ids.Contains(op.opId)) {
+            this.lastError = "待发操作重复或序号无效";
+            return false;
+        }
+        string json = FileCollabOutbox.Record(op);
+        string digest = FileCollabOutbox.Digest(this.tail, json);
+        string line = digest + "\t" + json + "\n";
+        if (line.Length > FileCollabOutbox.MaxBytes - this.size || this.count >= FileCollabOutbox.MaxRecords) {
+            this.lastError = "待发日志已满，请先同步";
+            return false;
+        }
+        try {
+            if (File.GetSize64(this.path) != (long)this.size) { return this.Fail("待发日志已被外部修改"); }
+            File.AppendAllText(this.path, line);
+            File.FlushToDisk(this.path);
+        } catch (Exception ex) {
+            return this.Fail("待发日志追加结果不确定，请重新打开核对 " + ex.Message);
+        }
+        this.size = this.size + line.Length;
+        this.count = this.count + 1;
+        this.ids.Add(op.opId);
+        this.lastSeq = op.seq;
+        this.tail = digest;
+        return true;
+    }
+
+    public override bool Replace(List<CollabOp> pending) {
+        if (this.faulted || this.editLock == null) { return this.Fail("待发日志不可写，请重新打开"); }
+        if (pending.Count > FileCollabOutbox.MaxRecords) { return this.Fail("待发操作过多"); }
+        HashSet<string> nextIds = new HashSet<string>();
+        StringBuilder text = new StringBuilder();
+        text.Append(this.header);
+        string previous = FileCollabOutbox.Digest("", this.header);
+        long seq = 0L;
+        int bytes = this.header.Length;
+        for (int i = 0; i < pending.Count; i = i + 1) {
+            CollabOp op = pending[i];
+            if (!this.Valid(op, seq) || nextIds.Contains(op.opId)) { return this.Fail("无法保存重复或无效的待发操作"); }
+            nextIds.Add(op.opId);
+            string json = FileCollabOutbox.Record(op);
+            previous = FileCollabOutbox.Digest(previous, json);
+            string line = previous + "\t" + json + "\n";
+            if (line.Length > FileCollabOutbox.MaxBytes - bytes) { return this.Fail("待发日志过大"); }
+            text.Append(line);
+            bytes = bytes + line.Length;
+            seq = op.seq;
+        }
+        string error = "";
+        if (!OfficeFileSave.Write(this.path, Encoding.GetBytes(text.ToString()), null, out error)) {
+            return this.Fail("更新待发日志失败 " + error);
+        }
+        this.ids = nextIds;
+        this.lastSeq = seq;
+        this.count = pending.Count;
+        this.size = bytes;
+        this.tail = previous;
+        return true;
+    }
+}

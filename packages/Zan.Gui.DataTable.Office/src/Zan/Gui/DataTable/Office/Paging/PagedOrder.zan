@@ -1,0 +1,238 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui.DataTable;
+
+namespace Zan.Gui.DataTable.Office.Paging;
+
+internal class OrderRecord {
+    internal int row;
+    internal double[] numbers;
+    internal string[] texts;
+    internal OrderRecord(int numbers, int texts) {
+        this.numbers = new double[numbers];
+        this.texts = new string[texts];
+    }
+}
+
+internal class OrderField {
+    internal int col;
+    internal DataColumn column;
+    internal bool descending;
+    internal bool weekday;
+    internal bool text;
+    internal int slot;
+}
+
+// 单次按源行序读取所有键。组字段在前，排序字段在后，最后以源行号打破平局。
+internal class PagedOrder {
+    internal const int RunRows = 32768;
+    internal const long RunBytes = 2097152L;
+    internal BackgroundOrderPlan worker;
+    private int fanIn = 32;
+    private List<OrderField> fields = new List<OrderField>();
+    private int numbers;
+    private int texts;
+    private List<int> ends;
+    private string lastText;
+    private double lastNumber;
+
+    private bool AddField(List<DataColumn> columns, int col, bool group, bool descending) {
+        if (col < 0 || col >= columns.Count || DataTable.IsFormula(columns, col)) { return false; }
+        DataColumn c = columns[col];
+        OrderField field = new OrderField();
+        field.col = col;
+        field.column = c;
+        field.descending = descending;
+        field.weekday = group && c.isDate && c.dateGroup == 4;
+        field.text = !c.isDate && !c.isBool && !c.numeric;
+        if (field.text) { field.slot = this.texts; this.texts++; }
+        else { field.slot = this.numbers; this.numbers++; }
+        this.fields.Add(field);
+        return true;
+    }
+
+    internal bool Configure(List<DataColumn> columns, List<int> groups, List<SortKey> keys) {
+        foreach (int col in groups) {
+            if (!this.AddField(columns, col, true, false)) { return false; }
+        }
+        foreach (SortKey key in keys) {
+            if (!this.AddField(columns, key.col, false, key.dir == 2)) { return false; }
+        }
+        if (groups.Count == 1) {
+            DataColumn group = columns[groups[0]];
+            // 日期桶与小数显示文本的分组等价关系不同于数值排序，仍由表格判断边界。
+            if (!group.isDate && (!group.numeric || group.decimals == 0)) { this.ends = new List<int>(); }
+        }
+        return this.fields.Count > 0;
+    }
+
+    private long Extract(DataSource src, OrderRecord item) {
+        long bytes = 8L * this.fields.Count;
+        foreach (OrderField field in this.fields) {
+            DataColumn c = field.column;
+            int row = item.row;
+            int col = field.col;
+            if (field.text) {
+                string s = src.CellText(row, col);
+                item.texts[field.slot] = s;
+                bytes += s.Length;
+            } else if (c.isDate) { item.numbers[field.slot] = (double)src.CellDay(row, col, c.dateOrder); }
+            else if (c.isBool) { item.numbers[field.slot] = src.CellBool(row, col) ? 1.0 : 0.0; }
+            else if (c.decimals > 0) { item.numbers[field.slot] = src.CellReal(row, col); }
+            else { item.numbers[field.slot] = (double)src.CellNum(row, col); }
+        }
+        return bytes;
+    }
+
+    private bool Before(OrderRecord a, OrderRecord b) {
+        foreach (OrderField field in this.fields) {
+            int slot = field.slot;
+            int cmp = 0;
+            if (field.text) { cmp = DataTable.CompareStr(a.texts[slot], b.texts[slot]); }
+            else {
+                double x = a.numbers[slot];
+                double y = b.numbers[slot];
+                if (field.weekday) { cmp = DataTable.WeekdayOf((int)x) - DataTable.WeekdayOf((int)y); }
+                if (cmp == 0) { cmp = x < y ? -1 : (x > y ? 1 : 0); }
+            }
+            if (cmp != 0) { return field.descending ? cmp > 0 : cmp < 0; }
+        }
+        return a.row < b.row;
+    }
+
+    // 只移动段内下标，不复制长文本或为每一趟排序重新取值。
+    private void SortRun(OrderFile output, List<int> sorted, List<OrderRecord> items, int[] indices, int[] scratch) {
+        int n = items.Count;
+        for (int i = 0; i < n; i++) { indices[i] = i; }
+        for (int width = 1; width < n; width *= 2) {
+            if (this.worker != null) { this.worker.Checkpoint(0); }
+            for (int start = 0; start < n; start += 2 * width) {
+                int mid = Math.Min(n, start + width);
+                int end = Math.Min(n, start + 2 * width);
+                int left = start;
+                int right = mid;
+                for (int i = start; i < end; i++) {
+                    if (right >= end || (left < mid && this.Before(items[indices[left]], items[indices[right]]))) {
+                        scratch[i] = indices[left++];
+                    } else { scratch[i] = indices[right++]; }
+                }
+            }
+            int[] swap = indices;
+            indices = scratch;
+            scratch = swap;
+        }
+        if (output != null) { output.BeginRun(n); }
+        for (int i = 0; i < n; i++) {
+            if (this.worker != null && (i & 255) == 0) { this.worker.Checkpoint(0); }
+            OrderRecord item = items[indices[i]];
+            if (output != null) { output.Write(item); }
+            else { this.Emit(sorted, item); }
+        }
+        items.Clear();
+    }
+
+    private void Generate(DataSource src, List<int> order, OrderFile output, List<int> sorted) {
+        List<OrderRecord> items = new List<OrderRecord>();
+        int capacity = Math.Min(order.Count, PagedOrder.RunRows);
+        int[] indices = new int[capacity];
+        int[] scratch = new int[capacity];
+        long bytes = 0L;
+        int processed = 0;
+        foreach (int row in order) {
+            if (this.worker != null && (processed++ & 255) == 0) { this.worker.Checkpoint(15 + 45 * processed / order.Count); }
+            OrderRecord item = new OrderRecord(this.numbers, this.texts);
+            item.row = row;
+            long size = this.Extract(src, item);
+            // 以最长记录估算并发段头的键开销。至少两路才能推进归并。
+            while (this.fanIn > 2 && size * this.fanIn > 8388608L) { this.fanIn /= 2; }
+            bytes += size;
+            items.Add(item);
+            if (items.Count < order.Count && (items.Count == PagedOrder.RunRows || bytes >= PagedOrder.RunBytes)) {
+                this.SortRun(output, null, items, indices, scratch);
+                bytes = 0L;
+            }
+        }
+        if (items.Count > 0) {
+            this.SortRun(output.runs.Count == 0 ? null : output, sorted, items, indices, scratch);
+        }
+        output.Flush();
+    }
+
+    private void Sift(List<OrderCursor> heap, int at) {
+        OrderCursor value = heap[at];
+        while (at * 2 + 1 < heap.Count) {
+            int child = at * 2 + 1;
+            if (child + 1 < heap.Count && this.Before(heap[child + 1].head, heap[child].head)) { child++; }
+            if (!this.Before(heap[child].head, value.head)) { break; }
+            heap[at] = heap[child];
+            at = child;
+        }
+        heap[at] = value;
+    }
+
+    private void Emit(List<int> order, OrderRecord item) {
+        if (this.ends != null) {
+            if (this.fields[0].text) {
+                string text = item.texts[0];
+                if (order.Count > 0 && this.lastText != text) { this.ends.Add(order.Count); }
+                this.lastText = text;
+            } else {
+                double number = item.numbers[0];
+                if (order.Count > 0 && this.lastNumber != number) { this.ends.Add(order.Count); }
+                this.lastNumber = number;
+            }
+        }
+        order.Add(item.row);
+    }
+
+    private void Merge(OrderFile input, int start, int end, OrderFile output, List<int> order) {
+        List<OrderCursor> heap = new List<OrderCursor>();
+        int count = 0;
+        for (int i = start; i < end; i++) {
+            heap.Add(new OrderCursor(input, i, this.numbers, this.texts));
+            count += input.runs[i].count;
+        }
+        if (output != null) { output.BeginRun(count); }
+        for (int i = heap.Count / 2 - 1; i >= 0; i--) { this.Sift(heap, i); }
+        int emitted = 0;
+        while (heap.Count > 0) {
+            if (this.worker != null && (emitted++ & 255) == 0) {
+                this.worker.Checkpoint(output == null ? 65 + 25 * emitted / count : 60);
+            }
+            OrderCursor first = heap[0];
+            if (output != null) { output.Write(first.head); }
+            else { this.Emit(order, first.head); }
+            if (!first.Advance()) {
+                int last = heap.Count - 1;
+                if (last > 0) { heap[0] = heap[last]; }
+                heap.RemoveAt(last);
+            }
+            if (heap.Count > 1) { this.Sift(heap, 0); }
+        }
+    }
+
+    internal List<int> Execute(DataSource src, List<int> rows, out List<int> boundaries) {
+        boundaries = null;
+        OrderFile input = new OrderFile();
+        try {
+            List<int> sorted = new List<int>();
+            this.Generate(src, rows, input, sorted);
+            while (input.runs.Count > this.fanIn) {
+                OrderFile output = new OrderFile();
+                try {
+                    for (int i = 0; i < input.runs.Count; i += this.fanIn) {
+                        this.Merge(input, i, Math.Min(input.runs.Count, i + this.fanIn), output, null);
+                    }
+                    output.Flush();
+                    input.Dispose();
+                    input = output;
+                    output = null;
+                } finally { if (output != null) { output.Dispose(); } }
+            }
+            if (input.runs.Count > 0) { this.Merge(input, 0, input.runs.Count, null, sorted); }
+            if (this.ends != null) { this.ends.Add(sorted.Count); }
+            boundaries = this.ends;
+            return sorted;
+        } finally { input.Dispose(); }
+    }
+}

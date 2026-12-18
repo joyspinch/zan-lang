@@ -1,0 +1,291 @@
+using System;
+
+namespace Zan.DataFrame;
+
+public class Merge {
+    // 多键连接：leftKeys[i] 对 rightKeys[i]（等值条件，全部成立才匹配）。
+    // kind 决定保留哪边的行：
+    // - Inner：只保留两边都匹配上的行
+    // - Left ：保留左表全部行，右表没匹配上的补空值
+    // - Right：保留右表全部行，左表没匹配上的补空值
+    // - Outer：两边都保留（各自没匹配上的补空值）
+    //
+    // 结果列：左表全部列 + 右表除键列外的列；右表列与左表撞名时
+    // 加 "_1" 后缀（与 Join 一致）。
+    //
+    // 多键匹配是"任意一行匹配任意一行"（各自可能有多个同键行），
+    // 所以结果是匹配行的笛卡尔积——与 pandas 的多键 merge 语义一致。
+    public static DataFrame MergeTables(DataFrame left, DataFrame right,
+            List<string> leftKeys, List<string> rightKeys, int kind) {
+        if (left == null || right == null) {
+            throw new InvalidOperationException("Merge: 表为 null");
+        }
+        if (kind == MergeKind.Cross) {
+            return Merge.Cross(left, right);
+        }
+        if (leftKeys == null || rightKeys == null) {
+            throw new InvalidOperationException("Merge: 键列列表为 null");
+        }
+        if (leftKeys.Count != rightKeys.Count) {
+            throw new InvalidOperationException("Merge: 左右键数不等");
+        }
+        if (leftKeys.Count == 0) {
+            throw new InvalidOperationException("Merge: 至少要一个键");
+        }
+        List<int> lAt = new List<int>();
+        List<int> rAt = new List<int>();
+        for (int i = 0; i < leftKeys.Count; i = i + 1) {
+            int la = left.ColIndex(leftKeys[i]);
+            if (la < 0) {
+                throw new InvalidOperationException("Merge 左表没有列: " + leftKeys[i]);
+            }
+            int ra = right.ColIndex(rightKeys[i]);
+            if (ra < 0) {
+                throw new InvalidOperationException("Merge 右表没有列: " + rightKeys[i]);
+            }
+            lAt.Add(la);
+            rAt.Add(ra);
+        }
+
+        // 结果列：左表全部列 + 右表除键列外的列。
+        DataFrame outp = new DataFrame();
+        List<int> rightOutCols = new List<int>();
+        int leftColCount = left.ColCount();
+        for (int c = 0; c < leftColCount; c = c + 1) {
+            outp.cols.Add(DataCol.Create(left.cols[c].Name(), left.cols[c].Kind()));
+        }
+        for (int c = 0; c < right.ColCount(); c = c + 1) {
+            bool isKey = false;
+            for (int i = 0; i < rAt.Count; i = i + 1) {
+                if (rAt[i] == c) { isKey = true; break; }
+            }
+            if (isKey) { continue; }
+            string name = right.cols[c].Name();
+            if (left.ColIndex(name) >= 0) { name = name + "_1"; }
+            outp.cols.Add(DataCol.Create(name, right.cols[c].Kind()));
+            rightOutCols.Add(c);
+        }
+
+        int leftRows = left.Rows();
+        int rightRows = right.Rows();
+        bool keepLeft = kind == MergeKind.Left || kind == MergeKind.Outer;
+        bool keepRight = kind == MergeKind.Right || kind == MergeKind.Outer;
+
+        // 统一列式物化（支持 Inner/Left/Right/Outer）：先以逆序单头链式索引收集 matchedL/matchedR，
+        // 再批量 Gather 物化（零 tailMap、零 List<int> 桶、零逐行 AppendRow）。
+        List<int> matchedL = new List<int>();
+        List<int> matchedR = new List<int>();
+        matchedL.Reserve(leftRows);
+        matchedR.Reserve(leftRows);
+        int[] nextRow = new int[rightRows];
+        bool[] rightMatched = keepRight ? new bool[rightRows] : null;
+
+        if (lAt.Count == 1 && left.cols[lAt[0]].kind == ColKind.Int && right.cols[rAt[0]].kind == ColKind.Int
+                && left.cols[lAt[0]].missing.Count == 0 && right.cols[rAt[0]].missing.Count == 0) {
+            List<long> rVals = right.cols[rAt[0]].ints;
+            List<long> lVals = left.cols[lAt[0]].ints;
+            Dictionary<long, int> headMap = new Dictionary<long, int>();
+            for (int r = rightRows - 1; r >= 0; r = r - 1) {
+                long kv = rVals[r];
+                int prev = -1;
+                if (headMap.TryGetValue(kv, out prev)) { nextRow[r] = prev; }
+                else { nextRow[r] = -1; }
+                headMap[kv] = r;
+            }
+            for (int l = 0; l < leftRows; l = l + 1) {
+                int rr = -1;
+                if (!headMap.TryGetValue(lVals[l], out rr)) {
+                    if (keepLeft) {
+                        matchedL.Add(l);
+                        matchedR.Add(0 - 1);
+                    }
+                    continue;
+                }
+                while (rr >= 0) {
+                    matchedL.Add(l);
+                    matchedR.Add(rr);
+                    if (keepRight) { rightMatched[rr] = true; }
+                    rr = nextRow[rr];
+                }
+            }
+        } else {
+            Dictionary<string, int> headMap = new Dictionary<string, int>();
+            for (int r = rightRows - 1; r >= 0; r = r - 1) {
+                if (Merge.HasMissingKey(right, r, rAt)) {
+                    nextRow[r] = -1;
+                    continue;
+                }
+                string k = Merge.RowKey(right, r, rAt);
+                int prev = -1;
+                if (headMap.TryGetValue(k, out prev)) { nextRow[r] = prev; }
+                else { nextRow[r] = -1; }
+                headMap[k] = r;
+            }
+            for (int l = 0; l < leftRows; l = l + 1) {
+                if (Merge.HasMissingKey(left, l, lAt)) {
+                    if (keepLeft) {
+                        matchedL.Add(l);
+                        matchedR.Add(0 - 1);
+                    }
+                    continue;
+                }
+                string k = Merge.RowKey(left, l, lAt);
+                int rr = -1;
+                if (!headMap.TryGetValue(k, out rr)) {
+                    if (keepLeft) {
+                        matchedL.Add(l);
+                        matchedR.Add(0 - 1);
+                    }
+                    continue;
+                }
+                while (rr >= 0) {
+                    matchedL.Add(l);
+                    matchedR.Add(rr);
+                    if (keepRight) { rightMatched[rr] = true; }
+                    rr = nextRow[rr];
+                }
+            }
+        }
+        bool hasNullLeft = false;
+        if (keepRight) {
+            for (int r = 0; r < rightRows; r = r + 1) {
+                if (!rightMatched[r]) {
+                    matchedL.Add(0 - 1);
+                    matchedR.Add(r);
+                    hasNullLeft = true;
+                }
+            }
+        }
+        if (kind == MergeKind.Inner) {
+            for (int c = 0; c < leftColCount; c = c + 1) {
+                outp.cols[c].GatherFromList(left.cols[c], matchedL);
+            }
+            for (int i = 0; i < rightOutCols.Count; i = i + 1) {
+                outp.cols[leftColCount + i].GatherFromList(right.cols[rightOutCols[i]], matchedR);
+            }
+        } else {
+            for (int c = 0; c < leftColCount; c = c + 1) {
+                if (!hasNullLeft) {
+                    outp.cols[c].GatherFromList(left.cols[c], matchedL);
+                } else {
+                    int keyIdx = 0 - 1;
+                    for (int i = 0; i < lAt.Count; i = i + 1) {
+                        if (lAt[i] == c) { keyIdx = i; break; }
+                    }
+                    if (keyIdx >= 0) {
+                        outp.cols[c].GatherFromListFallback(left.cols[c], matchedL, right.cols[rAt[keyIdx]], matchedR);
+                    } else {
+                        outp.cols[c].GatherFromListNullable(left.cols[c], matchedL);
+                    }
+                }
+            }
+            for (int i = 0; i < rightOutCols.Count; i = i + 1) {
+                if (keepLeft) {
+                    outp.cols[leftColCount + i].GatherFromListNullable(right.cols[rightOutCols[i]], matchedR);
+                } else {
+                    outp.cols[leftColCount + i].GatherFromList(right.cols[rightOutCols[i]], matchedR);
+                }
+            }
+        }
+        outp.rowCount = matchedL.Count;
+        return outp;
+    }
+
+    // 单键连接（leftKeys/rightKeys 各一个）。
+    public static DataFrame MergeTables(DataFrame left, DataFrame right,
+            string leftKey, string rightKey, int kind) {
+        List<string> lk = new List<string>();
+        lk.Add(leftKey);
+        List<string> rk = new List<string>();
+        rk.Add(rightKey);
+        return Merge.MergeTables(left, right, lk, rk, kind);
+    }
+
+    // 交叉连接：左右两表的笛卡尔积。左表每行 × 右表每行。
+    // 右表的**全部**列都进结果（没有键列被排除）。
+    public static DataFrame Cross(DataFrame left, DataFrame right) {
+        if (left == null || right == null) {
+            throw new InvalidOperationException("Cross: 表为 null");
+        }
+        if ((long)left.Rows() * (long)right.Rows() > 268435456L) {
+            throw new InvalidOperationException("Cross: 输出行数超出上限");
+        }
+        DataFrame outp = new DataFrame();
+        List<int> rightOutCols = new List<int>();
+        for (int c = 0; c < left.ColCount(); c = c + 1) {
+            outp.cols.Add(DataCol.Create(left.cols[c].Name(), left.cols[c].Kind()));
+        }
+        for (int c = 0; c < right.ColCount(); c = c + 1) {
+            string name = right.cols[c].Name();
+            if (left.ColIndex(name) >= 0) { name = name + "_1"; }
+            outp.cols.Add(DataCol.Create(name, right.cols[c].Kind()));
+            rightOutCols.Add(c);
+        }
+        List<int> emptyCols = new List<int>();
+        for (int l = 0; l < left.Rows(); l = l + 1) {
+            for (int r = 0; r < right.Rows(); r = r + 1) {
+                Merge.AppendRow(outp, left, l, right, r, rightOutCols,
+                    emptyCols, emptyCols);
+            }
+        }
+        return outp;
+    }
+
+    // 输出一行：左表行（行号为 -1 表示全空）+ 右表非键列。
+    //
+    // 左行缺失时，左表的**键列**从右表对应键列补齐（多键时逐个补），
+    // 其余左列补空——外连接时右表独有的行也要能认出它的键。
+    private static void AppendRow(DataFrame outp, DataFrame left, int lRow,
+            DataFrame right, int rRow, List<int> rightOutCols,
+            List<int> lAt, List<int> rAt) {
+        for (int c = 0; c < left.ColCount(); c = c + 1) {
+            if (lRow >= 0) {
+                outp.cols[c].AppendFrom(left.cols[c], lRow);
+                continue;
+            }
+            // 左行缺失：键列从右表补，其余补空。
+            int keyIdx = 0 - 1;
+            if (rRow >= 0) {
+                for (int i = 0; i < lAt.Count; i = i + 1) {
+                    if (lAt[i] == c) { keyIdx = i; break; }
+                }
+            }
+            if (keyIdx >= 0) {
+                outp.cols[c].AppendFrom(right.cols[rAt[keyIdx]], rRow);
+            } else {
+                outp.cols[c].Append("");
+            }
+        }
+        for (int i = 0; i < rightOutCols.Count; i = i + 1) {
+            int c = rightOutCols[i];
+            if (rRow < 0) { outp.cols[left.ColCount() + i].Append(""); }
+            else { outp.cols[left.ColCount() + i].AppendFrom(right.cols[c], rRow); }
+        }
+        outp.rowCount = outp.rowCount + 1;
+    }
+
+    private static bool HasMissingKey(DataFrame df, int row, List<int> cols) {
+        for (int i = 0; i < cols.Count; i = i + 1) {
+            if (df.cols[cols[i]].IsMissing(row)) { return true; }
+        }
+        return false;
+    }
+
+    // 行键：按给定列组拼出唯一键（长度前缀编码避免分隔符碰撞；缺失键行已在调用方排除）。
+    private static string RowKey(DataFrame df, int row, List<int> cols) {
+        if (cols.Count == 1) {
+            DataCol col0 = df.cols[cols[0]];
+            return col0.IsMissing(row) ? "" : col0.GetStr(row);
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < cols.Count; i = i + 1) {
+            DataCol col = df.cols[cols[i]];
+            string v = col.IsMissing(row) ? "" : col.GetStr(row);
+            sb.Append(Convert.ToString(v.Length));
+            sb.Append(":");
+            sb.Append(v);
+            sb.Append(";");
+        }
+        return sb.ToString();
+    }
+}

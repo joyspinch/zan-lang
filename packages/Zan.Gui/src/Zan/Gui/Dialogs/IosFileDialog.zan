@@ -1,0 +1,223 @@
+#if IOS
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+
+namespace Zan.Gui.Dialogs;
+
+// iOS：UIDocumentPickerViewController（iOS 14+ 的 UTType 初始化器）。UIKit 只能在主线程动，而 Zan 程序跑在
+// 宿主线程上：Run 经 dispatch_async_f 把弹出投到主线程，委托回调（主线程）里 Complete，结果再经 App 投回 UI 线程。
+//   打开：initForOpeningContentTypes:asCopy:YES —— 系统把所选文件拷进应用沙盒的 tmp，返回的路径可直接读写；
+//   文件夹：public.folder + asCopy:NO —— 返回安全作用域 URL，这里 startAccessingSecurityScopedResource 后交出路径；
+//   保存：先在 NSTemporaryDirectory() 建同名空文件，initForExportingURLs:asCopy:NO 让用户选位置（文件被移过去），
+//         返回目的地路径（同样开安全作用域），程序随后写它。
+internal static class IosFileDialog {
+    static bool loaded;
+    static nint fnGetClass, fnSel, fnSend, fnPoolPush, fnPoolPop, fnAsyncF, mainQueue;
+    static nint delegateObj;
+    static FileDialogRequest pending;
+
+    static bool Load() {
+        if (IosFileDialog.loaded) { return IosFileDialog.fnSend != (nint)0; }
+        IosFileDialog.loaded = true;
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        nint sys = Interop.Load("/usr/lib/libSystem.B.dylib");
+        nint uikit = Interop.Load("/System/Library/Frameworks/UIKit.framework/UIKit");
+        Interop.Load("/System/Library/Frameworks/UniformTypeIdentifiers.framework/UniformTypeIdentifiers");
+        if (objc == (nint)0 || sys == (nint)0 || uikit == (nint)0) { return false; }
+        IosFileDialog.fnGetClass = Interop.Symbol(objc, "objc_getClass");
+        IosFileDialog.fnSel = Interop.Symbol(objc, "sel_registerName");
+        IosFileDialog.fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+        IosFileDialog.fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+        IosFileDialog.fnAsyncF = Interop.Symbol(sys, "dispatch_async_f");
+        IosFileDialog.mainQueue = Interop.Symbol(sys, "_dispatch_main_q");
+        nint send = Interop.Symbol(objc, "objc_msgSend");
+        if (IosFileDialog.fnGetClass == (nint)0 || IosFileDialog.fnSel == (nint)0 || IosFileDialog.fnAsyncF == (nint)0
+            || IosFileDialog.mainQueue == (nint)0) { return false; }
+        IosFileDialog.fnSend = send;
+        return send != (nint)0 && IosFileDialog.RegisterDelegate(objc);
+    }
+
+    static bool RegisterDelegate(nint objc) {
+        if (IosFileDialog.Cls("ZanDocumentPickerDelegate") == (nint)0) {
+            nint np = Marshal.StringToHGlobalUtf8("ZanDocumentPickerDelegate");
+            nint cls = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(objc, "objc_allocateClassPair"), IosFileDialog.Cls("NSObject"), np, 0L);
+            if (cls == (nint)0) { return false; }
+            nint addMethod = Interop.Symbol(objc, "class_addMethod");
+            nint t1 = Marshal.StringToHGlobalUtf8("v@:@@");
+            nint t2 = Marshal.StringToHGlobalUtf8("v@:@");
+            NativeMemory.InvokeWithCC<int>("c", addMethod, cls, IosFileDialog.Sel("documentPicker:didPickDocumentsAtURLs:"),
+                NativeMemory.FunctionPointer(IosFileDialog.DidPick), t1);
+            NativeMemory.InvokeWithCC<int>("c", addMethod, cls, IosFileDialog.Sel("documentPickerWasCancelled:"),
+                NativeMemory.FunctionPointer(IosFileDialog.WasCancelled), t2);
+            nint pn = Marshal.StringToHGlobalUtf8("UIDocumentPickerDelegate");
+            nint proto = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(objc, "objc_getProtocol"), pn);
+            Marshal.FreeHGlobal(pn);
+            if (proto != (nint)0) { NativeMemory.InvokeWithCC<int>("c", Interop.Symbol(objc, "class_addProtocol"), cls, proto); }
+            NativeMemory.InvokeWithCC<int>("c", Interop.Symbol(objc, "objc_registerClassPair"), cls);
+            // 类型串与类名由运行时引用，不释放。
+        }
+        nint c = IosFileDialog.Cls("ZanDocumentPickerDelegate");
+        if (c == (nint)0) { return false; }
+        IosFileDialog.delegateObj = IosFileDialog.Send(IosFileDialog.Send(c, "alloc"), "init"); // 常驻：picker.delegate 是弱引用
+        return IosFileDialog.delegateObj != (nint)0;
+    }
+
+    static nint Cls(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        try { return NativeMemory.InvokeWithCC<nint>("c", IosFileDialog.fnGetClass, p); } finally { Marshal.FreeHGlobal(p); }
+    }
+
+    static nint Sel(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        try { return NativeMemory.InvokeWithCC<nint>("c", IosFileDialog.fnSel, p); } finally { Marshal.FreeHGlobal(p); }
+    }
+
+    static nint Send(nint obj, string sel) {
+        if (obj == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", IosFileDialog.fnSend, obj, IosFileDialog.Sel(sel));
+    }
+
+    static nint Send1(nint obj, string sel, nint a) {
+        if (obj == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", IosFileDialog.fnSend, obj, IosFileDialog.Sel(sel), a);
+    }
+
+    static nint Send2(nint obj, string sel, nint a, nint b) {
+        if (obj == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", IosFileDialog.fnSend, obj, IosFileDialog.Sel(sel), a, b);
+    }
+
+    static nint NsStr(string s) {
+        nint p = Marshal.StringToHGlobalUtf8(s != null ? s : "");
+        try {
+            return NativeMemory.InvokeWithCC<nint>("c", IosFileDialog.fnSend, IosFileDialog.Cls("NSString"), IosFileDialog.Sel("stringWithUTF8String:"), p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    static string ReadNsString(nint ns) {
+        if (ns == (nint)0) { return null; }
+        nint utf8 = IosFileDialog.Send(ns, "UTF8String");
+        return utf8 != (nint)0 ? Marshal.PtrToStringUtf8(utf8) : null;
+    }
+
+    internal static void Run(FileDialogRequest req) {
+        if (!IosFileDialog.Load()) {
+            req.Complete(FileDialogResult.Fail("UIKit document picker unavailable"));
+            return;
+        }
+        IosFileDialog.pending = req;
+        NativeMemory.InvokeWithCC<int>("c", IosFileDialog.fnAsyncF, IosFileDialog.mainQueue, (nint)0,
+            NativeMemory.FunctionPointer(IosFileDialog.ShowOnMain));
+    }
+
+    [UnmanagedCallersOnly]
+    static void ShowOnMain(nint ctx) {
+        FileDialogRequest req = IosFileDialog.pending;
+        if (req == null) { return; }
+        nint pool = IosFileDialog.fnPoolPush != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", IosFileDialog.fnPoolPush) : (nint)0;
+        string err = IosFileDialog.Present(req);
+        if (pool != (nint)0) { NativeMemory.InvokeWithCC<int>("c", IosFileDialog.fnPoolPop, pool); }
+        if (err != null) {
+            IosFileDialog.pending = null;
+            req.Complete(FileDialogResult.Fail(err));
+        }
+    }
+
+    static nint UtType(string identifierOrNull, string ext) {
+        nint cls = IosFileDialog.Cls("UTType");
+        if (cls == (nint)0) { return (nint)0; }
+        if (identifierOrNull != null) { return IosFileDialog.Send1(cls, "typeWithIdentifier:", IosFileDialog.NsStr(identifierOrNull)); }
+        return IosFileDialog.Send1(cls, "typeWithFilenameExtension:", IosFileDialog.NsStr(ext));
+    }
+
+    // 返回 null = 已弹出；否则为错误原因。
+    static string Present(FileDialogRequest req) {
+        FileDialogOptions o = req.Options;
+        nint pickerCls = IosFileDialog.Cls("UIDocumentPickerViewController");
+        if (pickerCls == (nint)0 || IosFileDialog.Cls("UTType") == (nint)0) { return "UIDocumentPickerViewController (iOS 14+) unavailable"; }
+        nint picker = (nint)0;
+        if (req.Kind == FileDialogKind.Save) {
+            string name = FileDialogText.EnsureExtension(o.DefaultName != null && o.DefaultName.Length > 0 ? o.DefaultName : "Untitled", o.Filters);
+            nint tmpDir = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(Interop.Load("/System/Library/Frameworks/Foundation.framework/Foundation"), "NSTemporaryDirectory"));
+            string dir = IosFileDialog.ReadNsString(tmpDir);
+            if (dir == null) { return "no temporary directory"; }
+            string tmp = dir.EndsWith("/") ? dir + name : dir + "/" + name;
+            try { File.WriteAllBytes(tmp, new byte[0]); } catch (Exception ex) { return ex.Message; }
+            nint url = IosFileDialog.Send1(IosFileDialog.Cls("NSURL"), "fileURLWithPath:", IosFileDialog.NsStr(tmp));
+            nint urls = IosFileDialog.Send1(IosFileDialog.Cls("NSArray"), "arrayWithObject:", url);
+            picker = IosFileDialog.Send2(IosFileDialog.Send(pickerCls, "alloc"), "initForExportingURLs:asCopy:", urls, (nint)0);
+        } else {
+            nint types = IosFileDialog.Send(IosFileDialog.Cls("NSMutableArray"), "array");
+            if (req.Kind == FileDialogKind.Folder) {
+                IosFileDialog.Send1(types, "addObject:", IosFileDialog.UtType("public.folder", null));
+            } else {
+                List<string> exts = FileDialogText.AllExtensions(o.Filters);
+                for (int i = 0; i < exts.Count; i = i + 1) {
+                    nint t = IosFileDialog.UtType(null, exts[i]);
+                    if (t != (nint)0) { IosFileDialog.Send1(types, "addObject:", t); }
+                }
+                if (IosFileDialog.Send(types, "count") == (nint)0) { IosFileDialog.Send1(types, "addObject:", IosFileDialog.UtType("public.item", null)); }
+            }
+            nint asCopy = req.Kind == FileDialogKind.Open ? (nint)1 : (nint)0;
+            picker = IosFileDialog.Send2(IosFileDialog.Send(pickerCls, "alloc"), "initForOpeningContentTypes:asCopy:", types, asCopy);
+            if (picker != (nint)0) {
+                IosFileDialog.Send1(picker, "setAllowsMultipleSelection:", req.Kind == FileDialogKind.Open && o.AllowMultiple ? (nint)1 : (nint)0);
+            }
+        }
+        if (picker == (nint)0) { return "could not create the document picker"; }
+        if (o.InitialDirectory != null && o.InitialDirectory.Length > 0) {
+            IosFileDialog.Send1(picker, "setDirectoryURL:", IosFileDialog.Send1(IosFileDialog.Cls("NSURL"), "fileURLWithPath:", IosFileDialog.NsStr(o.InitialDirectory)));
+        }
+        IosFileDialog.Send1(picker, "setDelegate:", IosFileDialog.delegateObj);
+        nint top = IosFileDialog.TopController();
+        if (top == (nint)0) {
+            IosFileDialog.Send(picker, "release");
+            return "no view controller to present the document picker from";
+        }
+        NativeMemory.InvokeWithCC<nint>("c", IosFileDialog.fnSend, top, IosFileDialog.Sel("presentViewController:animated:completion:"), picker, (nint)1, (nint)0);
+        IosFileDialog.Send(picker, "release"); // 呈现期间由 UIKit 持有
+        return null;
+    }
+
+    static nint TopController() {
+        nint app = IosFileDialog.Send(IosFileDialog.Cls("UIApplication"), "sharedApplication");
+        nint win = IosFileDialog.Send(app, "keyWindow");
+        if (win == (nint)0) { win = IosFileDialog.Send(IosFileDialog.Send(app, "windows"), "firstObject"); }
+        nint vc = IosFileDialog.Send(win, "rootViewController");
+        while (vc != (nint)0) {
+            nint next = IosFileDialog.Send(vc, "presentedViewController");
+            if (next == (nint)0) { break; }
+            vc = next;
+        }
+        return vc;
+    }
+
+    [UnmanagedCallersOnly]
+    static void DidPick(nint self, nint cmd, nint picker, nint urls) {
+        FileDialogRequest req = IosFileDialog.pending;
+        IosFileDialog.pending = null;
+        if (req == null) { return; }
+        List<string> paths = new List<string>();
+        long n = (long)IosFileDialog.Send(urls, "count");
+        bool scoped = req.Kind != FileDialogKind.Open; // 打开走 asCopy，已在沙盒内
+        for (long i = 0L; i < n; i = i + 1L) {
+            nint url = IosFileDialog.Send1(urls, "objectAtIndex:", (nint)i);
+            if (scoped) { IosFileDialog.Send(url, "startAccessingSecurityScopedResource"); } // 应用存续期内保持
+            string p = IosFileDialog.ReadNsString(IosFileDialog.Send(url, "path"));
+            if (p != null) { paths.Add(p); }
+        }
+        req.Complete(paths.Count > 0 ? FileDialogResult.Of(paths) : FileDialogResult.Cancel());
+    }
+
+    [UnmanagedCallersOnly]
+    static void WasCancelled(nint self, nint cmd, nint picker) {
+        FileDialogRequest req = IosFileDialog.pending;
+        IosFileDialog.pending = null;
+        if (req != null) { req.Complete(FileDialogResult.Cancel()); }
+    }
+}
+#endif

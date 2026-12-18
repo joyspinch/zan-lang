@@ -1,0 +1,112 @@
+# UI AOT 通道设计契约（已落地主干 · 存量收口见 `TASKS.md` B-ID244）
+
+> **状态**：主干已落地（`[HtmlView]` + `zan-gui-aot` 编译期 HTML+CSS 生成器 + `.rodata` ZCSS 预索引 + `Signal<T>` 绑定，AOT 最小多控件发布体达 `1.18 MiB`）。存量模板全面切齐并退役运行期 `PropSpec`/`DocWire` 反射见 `TASKS.md` `B-ID244` / `B-ID232 ③`。下文保留原架构契约以备对照。
+
+## 0. 目标与非目标
+
+**目标**：把"静态的 UI 事实"从运行期解释挪到编译期——结构、静态属性、事件
+接线、静态样式——使帧工作量趋近 O(变更)，发布产物摆脱按名反射接线，开发期
+获得编译期诊断。
+
+**非目标**：
+- 保留运行期 HTML 解析器，供 `Html.Load` 动态装载和 `data-for` 模板行克隆（`Html.Clone`）使用。
+- 不删运行期 CSS 级联匹配器。`:hover/:active` 缓动混合、`@media` 运行期求值、
+  live/组合器选择器（dependency==2 禁缓存）要求样式表运行期仍可匹配（§3）。
+- 不新增包 C 钩子（B-ID222/223 裁定）。生成器挂载走 B-ID223 契约。
+
+## 1. 核心决策：AOT = HTML → 既有"代码建树"范式，不是第二套语义
+
+Zan.Gui 本就双范式：HTML 建树与代码建树共享同一 Control 树与属性协议
+（`Html.Build` 的属性循环 :393-587 是唯一权威语义）。**生成器把 HTML 编译成
+代码建树调用**——生成物调用与手写控件完全相同的公开原语
+（`AddClass`/`SetProp`/`DeclareBinding`/`SetHandler`/`MountSlot`/`ApplyXProp`），
+不重实现属性协议。漂移风险收敛为"生成器是否覆盖 Build 循环的全部属性形态"，
+由金标回归锁住（见 §6）。
+
+双通道契约：
+
+| 通道 | 输入 | 何时解析 | 消费方 |
+|---|---|---|---|
+| AOT（新，默认） | 同名 HTML 文档与 CSS | 编译期（生成物烘进 exe） | `X : Form`/`ChildWindow` 的文档装配 |
+| 运行期（保留） | 任意字符串/散盘 | 运行期 | `Html.Load`、动态页、金标参考 |
+
+`Form.Show` 的 `assembleDoc` 装配序不变；唯一变化是文档来源从
+`FindDoc+Html.Parse` 换成"若存在 AOT 生成物则直接调用，否则回落运行期解析"
+——回落即兼容通道，也是迁移期的回滚阀。
+
+## 2. 生成物形态（写死，防体积膨胀）
+
+一个 `X.zan` 的同名文档生成一个静态构建方法：
+
+```zan
+partial class X : Form {
+    static void __BuildDoc(X vm) { ... }   // 合成，勿手改；__ 归编译器
+}
+```
+
+- **静态结构 = 直调序列**：`new Button()`/`AddKid`/`AddClass`/`SetProp` 按文档
+  序直出。深大页面体积受控的原因：控件构造是共享例程，生成物只是调用流，
+  与等效手写建树同量级；不逐元素内联展开数据（B-ID225 ② 的禁令）。
+- **静态属性 → `SetProp` 直调**；`data-x-<key>` JSON 复合值预解析成
+  `ApplyXProp` 的现成参数（运行期不再拼串）。
+- **事件接线静态化**：`@click="OnOk"` 生成
+  `c.SetHandler("click", vm.OnOk)` 形态的方法组直调。当前运行期文档可通过
+  `ModelBinder.Handle` 和 `HandleArg` 显式注册方法组。仅包含事件的窗口使用
+  `Form.ShowStaticWith`，通过 `HandlerRegistry.Set` 和 `SetArg` 注册。
+  两种入口都在开窗前对账。规划中的 AOT 生成器将处理器缺失或拼写错误提前到生成或编译阶段。
+- **`bind`/`:prop` → `DeclareBinding` 直调**；`z-mount`/`slot` → `MountSlot` 直调。
+- **`data-for` 模板行**：行子树保留运行期构建——生成物只落
+  "原型子树构建委托"（`RegisterTemplates` 的注册参数从"HTML 片段字符串"换成
+  "构建委托"），keyed diff/`ScopeRow`/`Clone` 机制原样复用。
+- **`<include>`**：规划中的生成器沿用 `Html.ExpandIncludes` 的递归规则。
+  显式发布入口按完整 VFS 资源名读取片段，开发入口通过 `Form.ReadDoc` 查找片段。
+  金标回归覆盖展开结果。
+
+## 3. 静态样式：预解析 + 预索引，级联匹配器不动
+
+- 编译期对文档 `<style>`/`<link>`/皮肤链跑 `Css` 解析与 `StyleSheet.Index`
+  分桶，产物 = 序列化的样式集对象（规则已按 byType/anyType/anyUniversal 分桶、
+  `var()` 已展开、`@layer` 已摊平），作为烘焙资源随 exe（沿 `gen.embed` 现成
+  键值表挂载点，main_sources.c:847——顺带让 `gen.embed` 从文档性键变成真消费）。
+- 运行期 `ApplyAppCss` 直接装填预索引样式集，跳过文本解析；**级联匹配、
+  状态缓动、`@media` 求值、`Style.CacheGet` 键控不变**。收益 =
+  省每次装载的解析 CPU + `@import`/`<link>` 的磁盘 IO（HtmlParser.zan:219-226），
+  不含级联成本本身——级联归 §5 增量机制管。
+- inline `style` 的 `.zgen-N` 合成保持运行期（动态值通道）。
+
+## 4. 挂载点（零 C 钩子）
+
+- 生成器已以纯 Zan 编译期工具 `zan-gui-aot` 落地，配合 `src/compiler/` 的通用源生成诊断、`.rodata` 侧车与只读零拷贝嵌入段工作，不新增语言/业务硬编码 C 钩子。
+- 触发条件显式化：带 `[HtmlView]` 或 `zan.proj type=gui` 且存在同名文档时走 AOT 通道；纯代码建树工程不受影响。
+
+## 5. 与增量三旗（B-ID174）的分工
+
+帧成本的两个根：每帧全树 Measure（无节点级测量缓存）+ 样式缓存命中仍逐节点
+Clone StyleBox（`Style.zan:237-238`）。这两项**不依赖 AOT**，是 B-ID174 拆
+FrameLoop 时立三旗的验收内容（needsStyle/Layout/Paint + 脏子树 Measure +
+StyleBox 缓存命中免 Clone）。AOT 管的是"每次装载/换页"的一次性成本与接线
+静态化；两者收益独立、互不阻塞，三旗先行。
+
+## 6. 里程碑与验收门
+
+- **P1 三旗增量**（承接 B-ID174，先行）：验收 = 大树（≥5k 节点）单属性变更帧
+  耗与树规模解耦；金标 `gui_layout_*` 布局树全绿。
+- **P2 AOT 结构与接线**：验收 = ① 全部 gui 模板走 AOT 通道，金标 = 同页面
+  运行期解析建树 vs 生成建树的 CaptureSnapshot 布局树逐字节一致；②
+  handler 拼错在编译期报错（新 conformance 用例）；③ 发布产物通过生成的
+  方法组调用页面处理器；④ 尺寸门禁沿 B-ID218 预算——
+  同界面 AOT 前后 exe 对照，膨胀即设计错。
+- **P3 静态样式预索引**：验收 = `Html.Load` 动态页回落运行期通道回归全绿；
+  装载耗时（Parse 段）对照下降；样式缓存键与命中行为不变（现有
+  style_cache 类用例全绿）。
+- 双通道金标永驻：运行期解析通道不退役，作为 AOT 的对照参考与动态装载实现。
+
+## 7. 风险与对应
+
+| 风险 | 对应 |
+|---|---|
+| 生成器漏 Build 循环长尾语义（slot/data-x/stop.enter 修饰符） | P2 金标 = 双通道布局树逐字节一致 + Build 属性形态清单驱动生成器验收（管线地图 §2 表逐行过） |
+| 接线诊断从运行期前移编译期，测试基线变动 | 行为变更有意为之；docapp 离屏测试改走编译期诊断 + AOT 产物，旧 fail-fast 用例改写 |
+| `Html.Load(string)` 语义争议 | 定死：字符串装载保留完整解析（动态页合法语义），只有 Form/ChildWindow 同名文档走 AOT |
+| 开发回路退化（改 HTML 要重编译） | 回落阀：开发态可在 zan.proj 关 AOT（`aot=off`）走运行期解析，热迭代不劣化；发布态强制 AOT |
+| 生成物体积失控 | §2 形态写死 + P2 ④ 尺寸门禁 |

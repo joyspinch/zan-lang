@@ -1,0 +1,77 @@
+using System;
+using Zan.Data;
+using Zan.Diagnostics;
+using Zan.Net;
+using Zan.Net.Mqtt;
+using Zan.Mvc;
+using Zan.Mvc.Core;
+using Zan.Mvc.Services;
+using Zan.Web;
+
+/* {{NAME}} -- EMQX 风格 MQTT 物联网管理服务器。 */
+/* 框架来自 Zan.Mvc 包：路由从 [Route] 属性编译期生成（__AttrRoutes）， 认证/会话/配置用包服务（AuthToken/AuthUser/Cfg），控制台账号是包 Schema 种子的 bootstrap 管理员。两个监听器都挂在 Worker 统一宿主上： MQTT 3.1.1 代理（config [mqtt]，默认 0.0.0.0:1883，Worker("mqtt") -> 内置 MqttBroker.Global()）接收设备、跟踪会话/订阅、路由带 +/# 通配符 的 PUBLISH；HTTP 管理控制台（config [server]，默认 127.0.0.1:8080） 提供看板与 /iot/ 下的 JSON API。数据库是可选件（包 Schema 只为控制台 登录种 sys 域），设备面不依赖库。运行期设置存于 config/app.json。 */
+public class Program {
+    static async void Main() {
+        /* config/ 和 views/ 按相对路径读取，进程需位于发布目录；双击或从其他目录启动时不满足。 */
+        bool _cd = ProcessHost.UseAppDir("config/app.json");
+        Cfg.Load("config/app.json");
+        MqttCfg.Load("config/app.json");
+
+        /* 数据库可选：只为控制台登录（sys 域）服务，[database] 未配置时
+ 默认 SQLite data/app.db，不可达则登录 503、MQTT 面不受影响。 */
+        DbPool pool = Db.OpenPool();
+        DbContext db = DbContext.Of(pool);
+        CacheContext cache = CacheContext.Of(Db.OpenRedis());
+        AppServices services = new AppServices(db, cache);
+        AppServices.Use(services);
+
+        /* 启动时执行一次 Schema 迁移与 sys 域种子（bootstrap 管理员） */
+        bool ready = await Schema.Ensure(db);
+
+        /* ---- MQTT 代理（Worker 统一宿主）---- */
+        MqttBroker.Use(new MqttBroker(MqttCfg.host, MqttCfg.port));
+        MqttWebhook.Install(MqttBroker.Global());
+        Worker mqttPort = new Worker("mqtt",
+            MqttCfg.host, MqttCfg.port);      /* 连接由内置 MqttBroker.Global() 接管 */
+
+        /* ---- HTTP 管理控制台 ---- */
+        WebApp app = new WebApp(Cfg.Server.host, Cfg.Server.port);
+        app.MaxBody(Cfg.Server.maxBodyMB * 1024 * 1024);
+        app.GlobalLimit(Cfg.Server.globalLimitPerSec);
+        WebHost.Use(app);
+        app.AuthResolver(AuthToken.Resolve);
+        app.ScopedPermissionResolver(AuthUser.AllowInScope);
+        app.LoginPath(Routes.Login);
+        app.Views("views");
+        Boot.MountAdminSpa(app);
+        app.Before(Program.AccessLog);
+
+        /* 路由：编译期从控制器属性生成，运行时只执行注册 */
+        MvcRoutes.Register(app);
+
+        /* GEO (Generative Engine Optimization) 大模型搜索引擎站点索引 */
+        LlmsTxt llms = LlmsTxt.Create("ZanWeb IoT Gateway", "MQTT 物联网接入网关与管理控制台")
+            .SetDetails("提供 MQTT 3.1.1 协议接入、主题路由、会话管理以及 HTTP 运维管理 API。")
+            .AddLink("Public", "Console Portal", "/", "IoT 监控与控制台")
+            .AddLink("IoT APIs", "Client List", "/iot/clients", "当前在线 MQTT 客户端与会话状态")
+            .AddLink("IoT APIs", "Topic Metrics", "/iot/stats", "消息吞吐与集群指标");
+        app.UseLlmsTxt(llms);
+
+        await Boot.InitPermissions(app, ready);
+        if (!ready) {
+            Console.WriteLine("[db] schema not applied (database unreachable)"
+                + " -- console login unavailable until database is up");
+        }
+
+        /* HTTP 控制台也注册为 Worker，两个监听器同进程统一调度 */
+        WebServer.Prepare(app, 1, false);
+
+        WorkerMqtt.Install();             /* 协议分片 opt-in */
+        await Worker.RunAll();            /* 永不返回 */
+    }
+
+    static bool AccessLog(HttpContext ctx) {
+        Console.WriteLine("[req] " + ctx.Method() + " " + ctx.Path());
+        return true;
+    }
+}

@@ -1,0 +1,229 @@
+// RenderStutterFreeController.zan: 100,000 点动态折线图原地零分配推进与桌面帧循环调度控制器。
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using Zan.Gui;
+using Zan.Gui.Charts;
+using Zan.Gui.Markup.Forms;
+using Zan.Gui.Widget;
+
+namespace RenderStutterFreeDemo;
+
+public sealed class RenderStutterFreeController {
+    public const int LinePointCount = 100000;
+
+    public Form HostForm;
+    public App HostApp;
+    public Universal3DViewportControl Viewport3D;
+    public AsyncLargeImageStreamControl ImageStream;
+    public ChartHost LineChartHost;
+    public ChartOption LineOption;
+    public ChartSeries LineSeries;
+
+    public Label FpsBadge;
+    public Label PeakBadge;
+    public Label AllocBadge;
+    public Label StatusBadge;
+    public Button PauseButton;
+
+    public bool Paused;
+    public int FrameIndex;
+    public long LastChartMutateUs;
+    private double[] recentFrameMs;
+    private int recentCursor;
+    private int recentFilled;
+    internal long LastStepUs;
+    private long lastThreadAllocBytes;
+    private float waveBurstAmp;
+
+    public RenderStutterFreeController() {
+        this.recentFrameMs = new double[120];
+        this.waveBurstAmp = 1.0f;
+    }
+
+    public ChartOption Build100kDynamicOption(bool interactiveTooltip) {
+        List<string> cats = new List<string>();
+        List<ChartData> pts = new List<ChartData>();
+        for (int i = 0; i < LinePointCount; i = i + 1) {
+            cats.Add("T" + i.ToString());
+            int v = ComputeWaveSample(i, 0, 1.0f);
+            pts.Add(ChartData.Of(v));
+        }
+
+        ChartOption opt = ChartOption.Create();
+        opt.title = "100,000-Point Real-Time LTTB Wave & Screen-Space Label Culling";
+        opt.titleSub = "100k live series | sampling: lttb | labelLayout.hideOverlap: true | 0 JSON re-parse";
+        opt.showLegend = true;
+        opt.showTooltip = interactiveTooltip;
+        opt.animate = false;
+        opt.animation = false;
+        opt.animMs = 0;
+        opt.smooth = false;
+        opt.Grid(54, 24, 58, 36);
+
+        ChartAxis xAxis = ChartAxis.Category(cats);
+        xAxis.boundaryGap = false;
+        opt.X(xAxis);
+
+        ChartAxis yAxis = ChartAxis.ValueRange(-135, 135);
+        opt.Y(yAxis);
+
+        ChartSeries s = ChartSeries.Named("100k Telemetry Stream", ChartType.Line, pts);
+        s.sampling = "lttb";
+        s.showSymbol = 0;
+        s.smooth = 0;
+        s.areaStyle = true;
+        s.color = unchecked((int)0xFF22D3EE);
+        s.itemStyle.normal.areaStyle.alpha = 34;
+        s.itemStyle.normal.areaStyle.alphaSet = true;
+        s.labelShow = true;
+        s.labelShowT = 1;
+        s.llDeclared = true;
+        s.llHideOverlap = true;
+        opt.Add(s);
+
+        this.LineOption = opt;
+        this.LineSeries = s;
+        return opt;
+    }
+
+    private static int ComputeWaveSample(int index, int frame, float burst) {
+        double t = (double)index * 0.00042 + (double)frame * 0.085;
+        double carrier = Math.Sin(t) * 58.0 + Math.Cos(t * 3.7 - (double)frame * 0.05) * 26.0;
+        double harmonic = Math.Sin((double)index * 0.013 + (double)frame * 0.14) * 18.0 * (double)burst;
+        int spike = ((index + frame * 397) % 4096 == 0) ? (int)(28.0f * burst) : 0;
+        int val = (int)(carrier + harmonic) + spike;
+        if (val > 128) { val = 128; }
+        if (val < -128) { val = -128; }
+        return val;
+    }
+
+    // 原地推进 10 万点序列：跨全量程步进采样锚点 + 2,048 点高频行波脉冲包，零对象分配且覆盖全部 LTTB 像素桶
+    public void Advance100kWaveInPlace(int frame) {
+        long t0 = Stopwatch.GetMicroseconds();
+        List<ChartData> data = this.LineSeries.data;
+        int n = data.Count;
+        float burst = this.waveBurstAmp;
+        if (burst > 1.01f) {
+            this.waveBurstAmp = 1.0f + (burst - 1.0f) * 0.92f;
+        }
+
+        int stride = 25;
+        int phaseOffset = (frame * 7) % stride;
+        for (int i = phaseOffset; i < n; i = i + stride) {
+            int v = ComputeWaveSample(i, frame, burst);
+            ChartData d = data[i];
+            d.val = v;
+            d.number = (double)v;
+            d.numberSet = true;
+        }
+
+        int packetSize = 2048;
+        int packetStart = (frame * 1789) % (n - packetSize);
+        for (int k = 0; k < packetSize; k = k + 1) {
+            int idx = packetStart + k;
+            double env = Math.Sin((double)k * (3.14159265 / (double)packetSize));
+            int pv = ComputeWaveSample(idx, frame, burst) + (int)(env * 34.0 * (double)burst);
+            if (pv > 130) { pv = 130; }
+            if (pv < -130) { pv = -130; }
+            ChartData d = data[idx];
+            d.val = pv;
+            d.number = (double)pv;
+            d.numberSet = true;
+        }
+
+        if (this.LineChartHost != null && this.LineChartHost.View != null) {
+            this.LineChartHost.View.RefreshLineValues(phaseOffset, (n - 1 - phaseOffset) / stride + 1, stride);
+            this.LineChartHost.View.RefreshLineValues(packetStart, packetSize);
+        }
+        this.LastChartMutateUs = Stopwatch.GetMicroseconds() - t0;
+    }
+
+    public void TriggerWaveBurst() {
+        this.waveBurstAmp = 1.85f;
+        this.Advance100kWaveInPlace(this.FrameIndex + 1);
+        if (this.HostApp != null) { this.HostApp.RequestRedraw(); }
+    }
+
+    public void TogglePause() {
+        this.Paused = !this.Paused;
+        if (this.PauseButton != null) {
+            this.PauseButton.Text.Set(this.Paused ? "Resume Stress" : "Pause Stress");
+        }
+        this.LastStepUs = 0L;
+        this.lastThreadAllocBytes = 0L;
+        this.recentFilled = 0;
+        this.recentCursor = 0;
+        if (this.HostApp != null) { this.HostApp.RequestRedraw(); }
+    }
+
+    public void StepFrameWorkloads(bool updateHudText) {
+        long nowUs = Stopwatch.GetMicroseconds();
+        long curAlloc = GC.GetAllocatedBytesForCurrentThread();
+        long allocDelta = this.lastThreadAllocBytes > 0L ? (curAlloc - this.lastThreadAllocBytes) : 0L;
+        this.lastThreadAllocBytes = curAlloc;
+
+        if (this.LastStepUs > 0L) {
+            double dtMs = (double)(nowUs - this.LastStepUs) / 1000.0;
+            this.recentFrameMs[this.recentCursor] = dtMs;
+            this.recentCursor = (this.recentCursor + 1) % this.recentFrameMs.Length;
+            if (this.recentFilled < this.recentFrameMs.Length) {
+                this.recentFilled = this.recentFilled + 1;
+            }
+        }
+        this.LastStepUs = nowUs;
+
+        this.FrameIndex = this.FrameIndex + 1;
+        this.Viewport3D.UpdateSceneTransforms(this.FrameIndex);
+        this.Viewport3D.SubmitScene();
+        this.ImageStream.StepAsyncPrefetch(this.FrameIndex, this.FrameIndex <= 2);
+        this.Advance100kWaveInPlace(this.FrameIndex);
+
+        if (updateHudText && (this.FrameIndex == 1 || this.FrameIndex % 6 == 0)) {
+            this.RefreshHudLabels(allocDelta);
+        }
+    }
+
+    public void RefreshHudLabels(long allocDeltaBytes) {
+        double meanMs = 0.0;
+        double peakMs = 0.0;
+        if (this.recentFilled > 0) {
+            double sum = 0.0;
+            for (int i = 0; i < this.recentFilled; i = i + 1) {
+                double v = this.recentFrameMs[i];
+                sum = sum + v;
+                if (v > peakMs) { peakMs = v; }
+            }
+            meanMs = sum / (double)this.recentFilled;
+        }
+        if (this.FpsBadge != null) {
+            this.FpsBadge.Text.Set(meanMs > 0.0
+                ? "Update Hz " + (1000.0 / meanMs).ToString("F1") + " (" + meanMs.ToString("F2") + " ms)"
+                : "Update Hz --");
+        }
+        if (this.PeakBadge != null) {
+            this.PeakBadge.Text.Set(this.recentFilled > 0 ? "Peak " + peakMs.ToString("F2") + " ms" : "Peak --");
+        }
+        if (this.AllocBadge != null) {
+            this.AllocBadge.Text.Set("Steady Alloc " + (allocDeltaBytes / 1024L).ToString() + " KB/f");
+        }
+        if (this.StatusBadge != null) {
+            this.StatusBadge.Text.Set("3D: " + this.Viewport3D.BackendLabel()
+                + " | PNGs: " + this.ImageStream.ReadyCount.ToString() + "/6"
+                + " | Line: 100,000 pts LTTB");
+        }
+    }
+
+    public void AdvanceWindowFrame() {
+        if (this.Paused) { return; }
+        this.Viewport3D.LastFrameSubmitted = false;
+        this.StepFrameWorkloads(true);
+        // 图表只标记自身脏区，3D 和图片也在这一帧变化。
+        this.HostApp.RequestRedraw();
+    }
+
+    public void ScheduleNextFrame() {
+        if (!this.Paused) { this.HostApp.RequestAnimationFrame(); }
+    }
+}

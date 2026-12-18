@@ -1,0 +1,1089 @@
+using System;
+using System.IO;
+
+namespace Zan.Media.Engine;
+
+// Streaming video/audio decoder backed by dynamically loaded FFmpeg 5/6/7/8
+// shared libraries, with a built-in zero-dependency YUV4MPEG2 (.y4m) decoder.
+public class VideoPlayer : IDisposable {
+    private Y4mDecoder y4m;
+#if WINDOWS
+    private WindowsMfDecoder mf;
+    private WindowsMfH264Decoder mfRtsp;
+#elif MACOS || IOS
+    private AppleAvfDecoder avf;
+    private AppleVtRtspDecoder vtRtsp;
+#elif ANDROID
+    private AndroidMediaCodecDecoder amc;
+#elif OHOS
+    private OhosAvCodecDecoder ohos;
+#elif LINUX
+    private LinuxGstDecoder gst;
+#endif
+    private VideoMetadata metadata;
+
+    // FFmpeg native handles
+    private nint fmtCtx;
+    private int vStream;
+    private int aStream;
+    private nint vCtx;
+    private nint aCtx;
+    private nint pkt;
+    private nint vFrame;
+    private nint aFrame;
+    private nint swsCtx;
+    private nint swrCtx;
+
+    // Stream time bases
+    private int vTbNum;
+    private int vTbDen;
+    private int aTbNum;
+    private int aTbDen;
+
+    // Video decode state
+    private bool hasVFrame;
+    private long vPtsMs;
+
+    // Audio resample state (stereo interleaved s16 PCM)
+    private nint aPcmBuf;
+    private int aPcmCapSamples;
+    private int aPcmSamples;
+    private long aPtsMs;
+
+    // Pre-allocated tiny native scratch arrays to keep hot Step/Copy paths allocation-free
+    private nint swsScratchBuf; // 32 bytes dst_planes[4] + 16 bytes dst_linesize[4] + 8 bytes audio_out_plane[1]
+
+    // Stable NUL-terminated C strings for VideoAbi metadata queries
+    private nint vCodecCStr;
+    private nint aCodecCStr;
+
+    // Drain / EOF state
+    private bool pendingVDrain;
+    private bool pendingADrain;
+    private bool eofReached;
+    private bool closed;
+
+    private VideoPlayer() {
+        this.y4m = null;
+#if WINDOWS
+        this.mf = null;
+        this.mfRtsp = null;
+#elif MACOS || IOS
+        this.avf = null;
+        this.vtRtsp = null;
+#elif ANDROID
+        this.amc = null;
+#elif OHOS
+        this.ohos = null;
+#elif LINUX
+        this.gst = null;
+#endif
+        this.metadata = new VideoMetadata();
+        this.fmtCtx = (nint)0;
+        this.vStream = -1;
+        this.aStream = -1;
+        this.vCtx = (nint)0;
+        this.aCtx = (nint)0;
+        this.pkt = (nint)0;
+        this.vFrame = (nint)0;
+        this.aFrame = (nint)0;
+        this.swsCtx = (nint)0;
+        this.swrCtx = (nint)0;
+        this.vTbNum = 0;
+        this.vTbDen = 1;
+        this.aTbNum = 0;
+        this.aTbDen = 1;
+        this.hasVFrame = false;
+        this.vPtsMs = 0L;
+        this.aPcmBuf = (nint)0;
+        this.aPcmCapSamples = 0;
+        this.aPcmSamples = 0;
+        this.aPtsMs = 0L;
+        this.swsScratchBuf = (nint)0;
+        this.vCodecCStr = (nint)0;
+        this.aCodecCStr = (nint)0;
+        this.pendingVDrain = false;
+        this.pendingADrain = false;
+        this.eofReached = false;
+        this.closed = false;
+    }
+
+    public VideoMetadata Metadata {
+        get { return this.metadata; }
+    }
+
+    public bool IsOpen {
+        get {
+            if (this.closed) { return false; }
+            if (this.y4m != null) { return true; }
+#if WINDOWS
+            if (this.mf != null || this.mfRtsp != null) { return true; }
+#elif MACOS || IOS
+            if (this.avf != null || this.vtRtsp != null) { return true; }
+#elif ANDROID
+            if (this.amc != null) { return true; }
+#elif OHOS
+            if (this.ohos != null) { return true; }
+#elif LINUX
+            if (this.gst != null) { return true; }
+#endif
+            return this.fmtCtx != (nint)0;
+        }
+    }
+
+    public bool SupportsYuvOutput {
+        get {
+            if (this.closed) { return false; }
+            if (this.y4m != null) { return this.y4m.SupportsYuv420; }
+#if WINDOWS
+            if (this.mf != null || this.mfRtsp != null) { return this.metadata.HasVideo; }
+#elif MACOS || IOS
+            if (this.avf != null || this.vtRtsp != null) { return this.metadata.HasVideo; }
+#elif ANDROID
+            if (this.amc != null) { return this.metadata.HasVideo; }
+#elif OHOS
+            if (this.ohos != null) { return this.metadata.HasVideo; }
+#elif LINUX
+            if (this.gst != null) { return this.metadata.HasVideo; }
+#endif
+            return this.fmtCtx != (nint)0 && this.vCtx != (nint)0;
+        }
+    }
+
+    public int PreferredYuvFormat {
+        get {
+            if (this.closed) { return 0; }
+            if (this.y4m != null) { return this.y4m.SupportsYuv420 ? 1 : 0; }
+#if WINDOWS
+            if (this.mf != null || this.mfRtsp != null) { return this.metadata.HasVideo ? 2 : 0; }
+#elif MACOS || IOS
+            if (this.avf != null || this.vtRtsp != null) { return this.metadata.HasVideo ? 2 : 0; }
+#elif ANDROID
+            if (this.amc != null) { return this.metadata.HasVideo ? 2 : 0; }
+#elif OHOS
+            if (this.ohos != null) { return this.metadata.HasVideo ? 2 : 0; }
+#elif LINUX
+            if (this.gst != null) { return this.metadata.HasVideo ? 2 : 0; }
+#endif
+            if (this.hasVFrame && this.vFrame != (nint)0) {
+                int f = FfmpegLibrary.FrameFormat(this.vFrame);
+                if (f == 0 || f == 12) { return 1; }
+                if (f == 23) { return 2; }
+            }
+            return 1;
+        }
+    }
+
+    public long VideoPtsMs {
+        get {
+            if (this.closed) { return 0L; }
+            if (this.y4m != null) { return this.y4m.VideoPtsMs; }
+#if WINDOWS
+            if (this.mf != null) { return this.mf.VideoPtsMs; }
+            if (this.mfRtsp != null) { return this.mfRtsp.VideoPtsMs; }
+#elif MACOS || IOS
+            if (this.avf != null) { return this.avf.VideoPtsMs; }
+            if (this.vtRtsp != null) { return this.vtRtsp.VideoPtsMs; }
+#elif ANDROID
+            if (this.amc != null) { return this.amc.VideoPtsMs; }
+#elif OHOS
+            if (this.ohos != null) { return this.ohos.VideoPtsMs; }
+#elif LINUX
+            if (this.gst != null) { return this.gst.VideoPtsMs; }
+#endif
+            return this.vPtsMs;
+        }
+    }
+
+    public nint AudioPcmPtr {
+        get {
+            if (this.closed) { return (nint)0; }
+#if WINDOWS
+            if (this.mf != null) { return this.mf.AudioPcmPtr; }
+#endif
+            if (this.aPcmSamples <= 0) { return (nint)0; }
+            return this.aPcmBuf;
+        }
+    }
+
+    public int AudioSamples {
+        get {
+            if (this.closed) { return 0; }
+#if WINDOWS
+            if (this.mf != null) { return this.mf.AudioSamples; }
+#endif
+            return this.aPcmSamples;
+        }
+    }
+
+    public long AudioPtsMs {
+        get {
+            if (this.closed) { return 0L; }
+#if WINDOWS
+            if (this.mf != null) { return this.mf.AudioPtsMs; }
+#endif
+            return this.aPtsMs;
+        }
+    }
+
+    internal nint VideoCodecCStrPtr() {
+        return this.vCodecCStr != (nint)0 ? this.vCodecCStr : FfmpegLibrary.EmptyCStringPtr();
+    }
+
+    internal nint AudioCodecCStrPtr() {
+        return this.aCodecCStr != (nint)0 ? this.aCodecCStr : FfmpegLibrary.EmptyCStringPtr();
+    }
+
+    private void RefreshCodecCStrs() {
+        if (this.vCodecCStr != (nint)0) {
+            Marshal.FreeHGlobal(this.vCodecCStr);
+            this.vCodecCStr = (nint)0;
+        }
+        if (this.aCodecCStr != (nint)0) {
+            Marshal.FreeHGlobal(this.aCodecCStr);
+            this.aCodecCStr = (nint)0;
+        }
+        string vc = this.metadata.VideoCodec == null ? "" : this.metadata.VideoCodec;
+        string ac = this.metadata.AudioCodec == null ? "" : this.metadata.AudioCodec;
+        this.vCodecCStr = Marshal.StringToHGlobalUtf8(vc);
+        this.aCodecCStr = Marshal.StringToHGlobalUtf8(ac);
+    }
+
+    // Opens a local video file or stream URL (HTTP/HLS/RTSP/RTMP via FFmpeg, or local .y4m built-in).
+    public static VideoPlayer Open(string url) {
+        if (url == null || url.Length == 0) {
+            FfmpegLibrary.SetLastError("empty url");
+            return null;
+        }
+
+        // Built-in zero-dependency YUV4MPEG2 decoder for local .y4m files.
+        if (Y4mDecoder.IsY4mPath(url) && File.Exists(url)) {
+            Y4mDecoder dec = Y4mDecoder.Open(url);
+            if (dec != null) {
+                VideoPlayer yp = new VideoPlayer();
+                yp.y4m = dec;
+                yp.metadata = dec.Metadata;
+                yp.RefreshCodecCStrs();
+                FfmpegLibrary.SetLastError("");
+                return yp;
+            }
+            if (!FfmpegLibrary.IsAvailable()) {
+                FfmpegLibrary.SetLastError("failed to parse Y4M stream");
+                return null;
+            }
+        }
+
+#if WINDOWS
+        // 零 FFmpeg 原生硬件解码：
+        // 1) rtsp:// 走纯 Zan RTSP H.264 + Windows 内置 CLSID_CMSH264DecoderMFT（0 KB）
+        // 2) MP4/MOV/WMV/HTTP 走 Windows 系统内置 Media Foundation DXVA（0 KB）
+        if (RtspH264StreamSource.IsRtspUrl(url)) {
+            WindowsMfH264Decoder rtspDec = WindowsMfH264Decoder.OpenRtsp(url);
+            if (rtspDec != null) {
+                VideoPlayer rp = new VideoPlayer();
+                rp.mfRtsp = rtspDec;
+                rp.metadata = rtspDec.Metadata;
+                rp.RefreshCodecCStrs();
+                FfmpegLibrary.SetLastError("");
+                return rp;
+            }
+        } else if (WindowsMfDecoder.CanTryUrl(url)) {
+            WindowsMfDecoder mfDec = WindowsMfDecoder.Open(url);
+            if (mfDec != null) {
+                VideoPlayer mp = new VideoPlayer();
+                mp.mf = mfDec;
+                mp.metadata = mfDec.Metadata;
+                mp.RefreshCodecCStrs();
+                FfmpegLibrary.SetLastError("");
+                return mp;
+            }
+        }
+#elif MACOS || IOS
+        // 零 FFmpeg 原生硬件解码：
+        // 1) rtsp:// 走纯 Zan RTSP H.264/H.265 + Apple VideoToolbox NV12（0 KB）
+        // 2) 本地/HTTP 容器走 Apple AVFoundation + CoreVideo NV12（0 KB）
+        if (RtspH264StreamSource.IsRtspUrl(url)) {
+            AppleVtRtspDecoder vtDec = AppleVtRtspDecoder.OpenRtsp(url);
+            if (vtDec != null) {
+                VideoPlayer vp = new VideoPlayer();
+                vp.vtRtsp = vtDec;
+                vp.metadata = vtDec.Metadata;
+                vp.RefreshCodecCStrs();
+                FfmpegLibrary.SetLastError("");
+                return vp;
+            }
+        } else if (AppleAvfDecoder.CanTryUrl(url)) {
+            AppleAvfDecoder avfDec = AppleAvfDecoder.Open(url);
+            if (avfDec != null) {
+                VideoPlayer ap = new VideoPlayer();
+                ap.avf = avfDec;
+                ap.metadata = avfDec.Metadata;
+                ap.RefreshCodecCStrs();
+                FfmpegLibrary.SetLastError("");
+                return ap;
+            }
+        }
+#elif ANDROID
+        // 零 FFmpeg 原生硬件解码：Android NDK libmediandk.so（AMediaExtractor + AMediaCodec / RTSP H.264/H.265，0 KB）
+        AndroidMediaCodecDecoder amcDec = AndroidMediaCodecDecoder.Open(url);
+        if (amcDec != null) {
+            VideoPlayer dp = new VideoPlayer();
+            dp.amc = amcDec;
+            dp.metadata = amcDec.Metadata;
+            dp.RefreshCodecCStrs();
+            FfmpegLibrary.SetLastError("");
+            return dp;
+        }
+#elif OHOS
+        // 零 FFmpeg 原生硬件解码：OpenHarmony libnative_media_vdec.so（RTSP H.264/H.265 -> NV12，0 KB）
+        if (RtspH264StreamSource.IsRtspUrl(url)) {
+            OhosAvCodecDecoder ohDec = OhosAvCodecDecoder.OpenRtsp(url);
+            if (ohDec != null) {
+                VideoPlayer op = new VideoPlayer();
+                op.ohos = ohDec;
+                op.metadata = ohDec.Metadata;
+                op.RefreshCodecCStrs();
+                FfmpegLibrary.SetLastError("");
+                return op;
+            }
+        }
+#elif LINUX
+        // 零打包体积增量：Linux 系统 GStreamer（VA-API / NVDEC 硬解 -> NV12）
+        LinuxGstDecoder gstDec = LinuxGstDecoder.Open(url);
+        if (gstDec != null) {
+            VideoPlayer lp = new VideoPlayer();
+            lp.gst = gstDec;
+            lp.metadata = gstDec.Metadata;
+            lp.RefreshCodecCStrs();
+            FfmpegLibrary.SetLastError("");
+            return lp;
+        }
+#endif
+
+        if (!FfmpegLibrary.EnsureLoaded()) {
+            return null;
+        }
+
+        VideoPlayer p = new VideoPlayer();
+        if (!p.OpenFfmpeg(url)) {
+            p.Close();
+            return null;
+        }
+        p.RefreshCodecCStrs();
+        FfmpegLibrary.SetLastError("");
+        return p;
+    }
+
+    private bool OpenFfmpeg(string url) {
+        nint fmt = (nint)0;
+        if (FfmpegLibrary.AvFormatOpenInput(ref fmt, url) < 0 || fmt == (nint)0) {
+            FfmpegLibrary.SetLastError("avformat_open_input failed");
+            return false;
+        }
+        this.fmtCtx = fmt;
+
+        if (FfmpegLibrary.AvFormatFindStreamInfo(this.fmtCtx) < 0) {
+            FfmpegLibrary.SetLastError("avformat_find_stream_info failed");
+            return false;
+        }
+
+        long durUs = FfmpegLibrary.FmtDurationUs(this.fmtCtx);
+        if (durUs > 0L && durUs != FfmpegLibrary.AvNoPtsValue) {
+            this.metadata.DurationMs = durUs / 1000L;
+        }
+        this.metadata.Bitrate = FfmpegLibrary.FmtBitrate(this.fmtCtx);
+
+        uint nbStreams = FfmpegLibrary.FmtNbStreams(this.fmtCtx);
+        nint streamsPtr = FfmpegLibrary.FmtStreams(this.fmtCtx);
+
+        this.OpenVideoStream(nbStreams, streamsPtr);
+        this.OpenAudioStream(nbStreams, streamsPtr);
+
+        if (this.vStream < 0 && this.aStream < 0) {
+            FfmpegLibrary.SetLastError("no decodable video or audio stream found");
+            return false;
+        }
+
+        this.pkt = FfmpegLibrary.AvPacketAlloc();
+        this.vFrame = FfmpegLibrary.AvFrameAlloc();
+        this.aFrame = FfmpegLibrary.AvFrameAlloc();
+        this.swsScratchBuf = NativeMemory.Alloc(56);
+        if (this.pkt == (nint)0 || this.vFrame == (nint)0 || this.aFrame == (nint)0 || this.swsScratchBuf == (nint)0) {
+            FfmpegLibrary.SetLastError("av_packet_alloc/av_frame_alloc failed");
+            return false;
+        }
+        NativeMemory.Fill(this.swsScratchBuf, 0, 56);
+        return true;
+    }
+
+    private void OpenVideoStream(uint nbStreams, nint streamsPtr) {
+        nint vdec = (nint)0;
+        int vs = FfmpegLibrary.AvFindBestStream(this.fmtCtx, FfmpegLibrary.AvMediaTypeVideo, ref vdec);
+        if (vs < 0 || (uint)vs >= nbStreams || streamsPtr == (nint)0 || vdec == (nint)0) {
+            return;
+        }
+        nint st = FfmpegLibrary.StreamAt(streamsPtr, vs);
+        if (st == (nint)0) {
+            return;
+        }
+        nint cp = FfmpegLibrary.StreamCodecPar(st);
+        if (cp == (nint)0) {
+            return;
+        }
+
+        nint ctx = FfmpegLibrary.AvCodecAllocContext3(vdec);
+        if (ctx == (nint)0) {
+            return;
+        }
+        if (FfmpegLibrary.AvCodecParametersToContext(ctx, cp) < 0) {
+            FfmpegLibrary.AvCodecFreeContext(ref ctx);
+            return;
+        }
+
+        // Enable multi-core frame+slice decoding via ABI-safe av_opt_set.
+        FfmpegLibrary.AvOptSet(ctx, "threads", "auto", 0);
+        FfmpegLibrary.AvOptSet(ctx, "thread_type", "frame+slice", 0);
+
+        if (FfmpegLibrary.AvCodecOpen2(ctx, vdec, (nint)0) < 0) {
+            FfmpegLibrary.AvCodecFreeContext(ref ctx);
+            return;
+        }
+
+        this.vCtx = ctx;
+        this.vStream = vs;
+        this.vTbNum = FfmpegLibrary.StreamTimeBaseNum(st);
+        this.vTbDen = FfmpegLibrary.StreamTimeBaseDen(st);
+
+        int fNum = FfmpegLibrary.StreamAvgFpsNum(st);
+        int fDen = FfmpegLibrary.StreamAvgFpsDen(st);
+        this.metadata.HasVideo = true;
+        this.metadata.FpsNum = fNum;
+        this.metadata.FpsDen = fDen > 0 ? fDen : 1;
+        this.metadata.FrameCount = FfmpegLibrary.StreamNbFrames(st);
+        this.metadata.Width = FfmpegLibrary.CodecParWidth(cp);
+        this.metadata.Height = FfmpegLibrary.CodecParHeight(cp);
+        this.metadata.VideoCodec = FfmpegLibrary.AvCodecGetName(FfmpegLibrary.CodecParCodecId(cp));
+    }
+
+    private void OpenAudioStream(uint nbStreams, nint streamsPtr) {
+        nint adec = (nint)0;
+        int asIdx = FfmpegLibrary.AvFindBestStream(this.fmtCtx, FfmpegLibrary.AvMediaTypeAudio, ref adec);
+        if (asIdx < 0 || (uint)asIdx >= nbStreams || streamsPtr == (nint)0 || adec == (nint)0) {
+            return;
+        }
+        nint st = FfmpegLibrary.StreamAt(streamsPtr, asIdx);
+        if (st == (nint)0) {
+            return;
+        }
+        nint cp = FfmpegLibrary.StreamCodecPar(st);
+        if (cp == (nint)0) {
+            return;
+        }
+
+        nint ctx = FfmpegLibrary.AvCodecAllocContext3(adec);
+        if (ctx == (nint)0) {
+            return;
+        }
+        if (FfmpegLibrary.AvCodecParametersToContext(ctx, cp) < 0 ||
+            FfmpegLibrary.AvCodecOpen2(ctx, adec, (nint)0) < 0) {
+            FfmpegLibrary.AvCodecFreeContext(ref ctx);
+            return;
+        }
+
+        this.aCtx = ctx;
+        this.aStream = asIdx;
+        this.aTbNum = FfmpegLibrary.StreamTimeBaseNum(st);
+        this.aTbDen = FfmpegLibrary.StreamTimeBaseDen(st);
+
+        int sr = FfmpegLibrary.CodecParSampleRate(cp);
+        if (sr <= 0) {
+            sr = 48000;
+        }
+        nint inChPtr = FfmpegLibrary.CodecParChLayoutPtr(cp);
+        int inNbCh = FfmpegLibrary.ChLayoutNbChannels(inChPtr);
+        int effChannels = inNbCh > 0 ? inNbCh : 2;
+        int inFmt = FfmpegLibrary.CodecParFormat(cp);
+
+        this.metadata.HasAudio = true;
+        this.metadata.AudioSampleRate = sr;
+        // Output PCM is always normalized via libswresample to stereo (2ch) S16.
+        this.metadata.AudioChannels = 2;
+        this.metadata.AudioCodec = FfmpegLibrary.AvCodecGetName(FfmpegLibrary.CodecParCodecId(cp));
+
+        nint outLayout = NativeMemory.Alloc(FfmpegLibrary.AvChannelLayoutSize);
+        nint fallbackIn = NativeMemory.Alloc(FfmpegLibrary.AvChannelLayoutSize);
+        if (outLayout != (nint)0 && fallbackIn != (nint)0) {
+            NativeMemory.Fill(outLayout, 0, FfmpegLibrary.AvChannelLayoutSize);
+            NativeMemory.Fill(fallbackIn, 0, FfmpegLibrary.AvChannelLayoutSize);
+            try {
+                FfmpegLibrary.AvChannelLayoutDefault(outLayout, 2);
+                nint srcLayout = inChPtr;
+                bool usedFallback = false;
+                if (inNbCh <= 0) {
+                    FfmpegLibrary.AvChannelLayoutDefault(fallbackIn, effChannels);
+                    srcLayout = fallbackIn;
+                    usedFallback = true;
+                }
+                nint swr = (nint)0;
+                if (FfmpegLibrary.SwrAllocSetOpts2(
+                        ref swr,
+                        outLayout,
+                        FfmpegLibrary.AvSampleFmtS16,
+                        sr,
+                        srcLayout,
+                        inFmt,
+                        sr) >= 0 && swr != (nint)0) {
+                    if (FfmpegLibrary.SwrInit(swr) < 0) {
+                        FfmpegLibrary.SwrFree(ref swr);
+                    }
+                }
+                this.swrCtx = swr;
+                FfmpegLibrary.AvChannelLayoutUninit(outLayout);
+                if (usedFallback) {
+                    FfmpegLibrary.AvChannelLayoutUninit(fallbackIn);
+                }
+            } finally {
+                NativeMemory.Free(fallbackIn);
+                NativeMemory.Free(outLayout);
+            }
+        } else {
+            if (outLayout != (nint)0) { NativeMemory.Free(outLayout); }
+            if (fallbackIn != (nint)0) { NativeMemory.Free(fallbackIn); }
+        }
+    }
+
+    private bool ConvertAudioFrame() {
+        int nb = FfmpegLibrary.FrameNbSamples(this.aFrame);
+        if (nb <= 0 || this.swrCtx == (nint)0 || this.swsScratchBuf == (nint)0) {
+            this.aPcmSamples = 0;
+            return false;
+        }
+        int sr = this.metadata.AudioSampleRate > 0 ? this.metadata.AudioSampleRate : 48000;
+        long delay = FfmpegLibrary.SwrGetDelay(this.swrCtx, (long)sr);
+        long maxOutL = delay + (long)nb + 64L;
+        if (maxOutL <= 0L || maxOutL > 16777216L) {
+            this.aPcmSamples = 0;
+            return false;
+        }
+        int maxOut = (int)maxOutL;
+        if (maxOut > this.aPcmCapSamples) {
+            long byteLen = (long)maxOut * 4L; // 2 channels * sizeof(int16)
+            nint nbuf = Marshal.ReAllocHGlobal(this.aPcmBuf, (nint)byteLen);
+            if (nbuf == (nint)0) {
+                this.aPcmSamples = 0;
+                return false;
+            }
+            this.aPcmBuf = nbuf;
+            this.aPcmCapSamples = maxOut;
+        }
+
+        // Write single output plane pointer at offset 48 inside swsScratchBuf.
+        nint outPlaneSlot = this.swsScratchBuf + (nint)48;
+        Marshal.WriteIntPtr(outPlaneSlot, 0, this.aPcmBuf);
+        nint inPlanes = FfmpegLibrary.FrameDataPtr(this.aFrame);
+
+        int outSamples = FfmpegLibrary.SwrConvert(this.swrCtx, outPlaneSlot, maxOut, inPlanes, nb);
+        if (outSamples < 0) {
+            outSamples = 0;
+        }
+        this.aPcmSamples = outSamples;
+        this.aPtsMs = FfmpegLibrary.PtsToMs(FfmpegLibrary.FramePts(this.aFrame), this.aTbNum, this.aTbDen);
+        return outSamples > 0;
+    }
+
+    // Advances decoding until the next video frame, audio frame, EOF, or error.
+    public VideoStepResult Step() {
+        if (this.closed) {
+            return VideoStepResult.Error;
+        }
+        if (this.y4m != null) {
+            return this.y4m.Step();
+        }
+#if WINDOWS
+        if (this.mf != null) {
+            return this.mf.Step();
+        }
+        if (this.mfRtsp != null) {
+            return this.mfRtsp.Step();
+        }
+#elif MACOS || IOS
+        if (this.avf != null) {
+            return this.avf.Step();
+        }
+        if (this.vtRtsp != null) {
+            return this.vtRtsp.Step();
+        }
+#elif ANDROID
+        if (this.amc != null) {
+            return this.amc.Step();
+        }
+#elif OHOS
+        if (this.ohos != null) {
+            return this.ohos.Step();
+        }
+#elif LINUX
+        if (this.gst != null) {
+            return this.gst.Step();
+        }
+#endif
+        if (this.fmtCtx == (nint)0) {
+            return VideoStepResult.Error;
+        }
+
+        for (int guard = 0; guard < 4096; guard = guard + 1) {
+            if (this.pendingVDrain && this.vCtx != (nint)0) {
+                int r = FfmpegLibrary.AvCodecReceiveFrame(this.vCtx, this.vFrame);
+                if (r == 0) {
+                    int fw = FfmpegLibrary.FrameWidth(this.vFrame);
+                    int fh = FfmpegLibrary.FrameHeight(this.vFrame);
+                    if (fw > 0 && fh > 0) {
+                        this.metadata.Width = fw;
+                        this.metadata.Height = fh;
+                    }
+                    this.hasVFrame = true;
+                    this.vPtsMs = FfmpegLibrary.PtsToMs(FfmpegLibrary.FramePts(this.vFrame), this.vTbNum, this.vTbDen);
+                    return VideoStepResult.VideoFrame;
+                }
+                this.pendingVDrain = false;
+            }
+
+            if (this.pendingADrain && this.aCtx != (nint)0) {
+                int r = FfmpegLibrary.AvCodecReceiveFrame(this.aCtx, this.aFrame);
+                if (r == 0) {
+                    if (this.ConvertAudioFrame()) {
+                        return VideoStepResult.AudioFrame;
+                    }
+                    continue;
+                }
+                this.pendingADrain = false;
+            }
+
+            if (this.eofReached) {
+                return VideoStepResult.Eof;
+            }
+
+            int rr = FfmpegLibrary.AvReadFrame(this.fmtCtx, this.pkt);
+            if (rr < 0) {
+                // Flush buffered frames from codecs by sending a NULL packet.
+                this.eofReached = true;
+                if (this.vCtx != (nint)0) {
+                    FfmpegLibrary.AvCodecSendPacket(this.vCtx, (nint)0);
+                    this.pendingVDrain = true;
+                }
+                if (this.aCtx != (nint)0) {
+                    FfmpegLibrary.AvCodecSendPacket(this.aCtx, (nint)0);
+                    this.pendingADrain = true;
+                }
+                continue;
+            }
+
+            int si = FfmpegLibrary.PktStreamIndex(this.pkt);
+            if (si == this.vStream && this.vCtx != (nint)0) {
+                if (FfmpegLibrary.AvCodecSendPacket(this.vCtx, this.pkt) == 0) {
+                    this.pendingVDrain = true;
+                }
+            } else if (si == this.aStream && this.aCtx != (nint)0) {
+                if (FfmpegLibrary.AvCodecSendPacket(this.aCtx, this.pkt) == 0) {
+                    this.pendingADrain = true;
+                }
+            }
+            FfmpegLibrary.AvPacketUnref(this.pkt);
+        }
+
+        return VideoStepResult.Eof;
+    }
+
+    // Converts and scales the latest decoded video frame into dst as ARGB32 (0xAARRGGBB).
+    // dstStride is in pixels (>= dstW).
+    public bool CopyVideoArgb(nint dst, int dstW, int dstH, int dstStride) {
+        if (this.closed || dst == (nint)0 || dstW <= 0 || dstH <= 0 || dstStride < dstW) {
+            return false;
+        }
+        if (this.y4m != null) {
+            return this.y4m.CopyVideoArgb(dst, dstW, dstH, dstStride);
+        }
+#if WINDOWS
+        if (this.mf != null) {
+            return this.mf.CopyVideoArgb(dst, dstW, dstH, dstStride);
+        }
+        if (this.mfRtsp != null) {
+            return this.mfRtsp.CopyVideoArgb(dst, dstW, dstH, dstStride);
+        }
+#elif MACOS || IOS
+        if (this.avf != null) {
+            return this.avf.CopyVideoArgb(dst, dstW, dstH, dstStride);
+        }
+        if (this.vtRtsp != null) {
+            return this.vtRtsp.CopyVideoArgb(dst, dstW, dstH, dstStride);
+        }
+#elif ANDROID
+        if (this.amc != null) {
+            return this.amc.CopyVideoArgb(dst, dstW, dstH, dstStride);
+        }
+#elif OHOS
+        if (this.ohos != null) {
+            return this.ohos.CopyVideoArgb(dst, dstW, dstH, dstStride);
+        }
+#elif LINUX
+        if (this.gst != null) {
+            return this.gst.CopyVideoArgb(dst, dstW, dstH, dstStride);
+        }
+#endif
+        if (!this.hasVFrame || this.vFrame == (nint)0 || this.swsScratchBuf == (nint)0) {
+            return false;
+        }
+
+        int srcW = FfmpegLibrary.FrameWidth(this.vFrame);
+        int srcH = FfmpegLibrary.FrameHeight(this.vFrame);
+        int srcFmt = FfmpegLibrary.FrameFormat(this.vFrame);
+        if (srcW <= 0 || srcH <= 0 || srcFmt < 0) {
+            return false;
+        }
+
+        this.swsCtx = FfmpegLibrary.SwsGetCachedContext(
+            this.swsCtx,
+            srcW,
+            srcH,
+            srcFmt,
+            dstW,
+            dstH,
+            FfmpegLibrary.AvPixFmtBgra,
+            FfmpegLibrary.SwsFastBilinear);
+        if (this.swsCtx == (nint)0) {
+            return false;
+        }
+
+        // dst_planes[4] at offset 0 (32 bytes); dst_linesize[4] at offset 32 (16 bytes).
+        nint dstPlanes = this.swsScratchBuf;
+        nint dstLinesize = this.swsScratchBuf + (nint)32;
+        Marshal.WriteIntPtr(dstPlanes, 0, dst);
+        Marshal.WriteIntPtr(dstPlanes, 8, (nint)0);
+        Marshal.WriteIntPtr(dstPlanes, 16, (nint)0);
+        Marshal.WriteIntPtr(dstPlanes, 24, (nint)0);
+        Marshal.WriteInt32(dstLinesize, 0, dstStride * 4);
+        Marshal.WriteInt32(dstLinesize, 4, 0);
+        Marshal.WriteInt32(dstLinesize, 8, 0);
+        Marshal.WriteInt32(dstLinesize, 12, 0);
+
+        int rows = FfmpegLibrary.SwsScale(
+            this.swsCtx,
+            FfmpegLibrary.FrameDataPtr(this.vFrame),
+            FfmpegLibrary.FrameLinesizePtr(this.vFrame),
+            0,
+            srcH,
+            dstPlanes,
+            dstLinesize);
+        return rows > 0;
+    }
+
+    // Managed uint[] overload for CopyVideoArgb. dstStride is in pixels (>= dstW).
+    public bool CopyVideoArgb(uint[] dst, int dstW, int dstH, int dstStride) {
+        if (dst == null || dstW <= 0 || dstH <= 0 || dstStride < dstW) {
+            return false;
+        }
+        long needed = (long)dstStride * (long)dstH;
+        if (needed <= 0L || needed > (long)dst.Length) {
+            return false;
+        }
+        return this.CopyVideoArgb((nint)dst, dstW, dstH, dstStride);
+    }
+
+    // 零 CPU 转色拷贝当前平面 YUV420P / NV12 帧（供 GPU YUV 着色器直接渲染）。
+    public bool CopyVideoYuv(
+        nint yDst, int yStride,
+        nint uDst, int uStride,
+        nint vDst, int vStride,
+        int dstW, int dstH,
+        out int format, out int colorSpace
+    ) {
+        format = 0;
+        colorSpace = 0;
+        if (this.closed || yDst == (nint)0 || uDst == (nint)0 || dstW <= 0 || dstH <= 0) {
+            return false;
+        }
+        if (this.y4m != null) {
+            return this.y4m.CopyVideoYuv(yDst, yStride, uDst, uStride, vDst, vStride, dstW, dstH, out format, out colorSpace);
+        }
+#if WINDOWS
+        if (this.mf != null) {
+            return this.mf.CopyVideoYuv(yDst, yStride, uDst, uStride, dstW, dstH, out format, out colorSpace);
+        }
+        if (this.mfRtsp != null) {
+            return this.mfRtsp.CopyVideoYuv(yDst, yStride, uDst, uStride, dstW, dstH, out format, out colorSpace);
+        }
+#elif MACOS || IOS
+        if (this.avf != null) {
+            return this.avf.CopyVideoYuv(yDst, yStride, uDst, uStride, dstW, dstH, out format, out colorSpace);
+        }
+        if (this.vtRtsp != null) {
+            return this.vtRtsp.CopyVideoYuv(yDst, yStride, uDst, uStride, dstW, dstH, out format, out colorSpace);
+        }
+#elif ANDROID
+        if (this.amc != null) {
+            return this.amc.CopyVideoYuv(yDst, yStride, uDst, uStride, vDst, vStride, dstW, dstH, out format, out colorSpace);
+        }
+#elif OHOS
+        if (this.ohos != null) {
+            return this.ohos.CopyVideoYuv(yDst, yStride, uDst, uStride, dstW, dstH, out format, out colorSpace);
+        }
+#elif LINUX
+        if (this.gst != null) {
+            return this.gst.CopyVideoYuv(yDst, yStride, uDst, uStride, dstW, dstH, out format, out colorSpace);
+        }
+#endif
+        if (!this.hasVFrame || this.vFrame == (nint)0) {
+            return false;
+        }
+        int srcW = FfmpegLibrary.FrameWidth(this.vFrame);
+        int srcH = FfmpegLibrary.FrameHeight(this.vFrame);
+        int srcFmt = FfmpegLibrary.FrameFormat(this.vFrame);
+        if (srcW != dstW || srcH != dstH) {
+            return false;
+        }
+        // AV_PIX_FMT_YUV420P=0, AV_PIX_FMT_YUVJ420P=12, AV_PIX_FMT_NV12=23
+        if (srcFmt != 0 && srcFmt != 12 && srcFmt != 23) {
+            return false;
+        }
+        nint dataPtrs = FfmpegLibrary.FrameDataPtr(this.vFrame);
+        nint lineSizes = FfmpegLibrary.FrameLinesizePtr(this.vFrame);
+        nint pY = Marshal.ReadIntPtr(dataPtrs, 0);
+        nint pU = Marshal.ReadIntPtr(dataPtrs, 8);
+        int lsY = Marshal.ReadInt32(lineSizes, 0);
+        int lsU = Marshal.ReadInt32(lineSizes, 4);
+        if (pY == (nint)0 || pU == (nint)0 || lsY < srcW) {
+            return false;
+        }
+        int cw = (srcW + 1) / 2;
+        int ch = (srcH + 1) / 2;
+        if (srcFmt == 23) {
+            int uvRow = cw * 2;
+            if (lsU < uvRow || uStride < uvRow) { return false; }
+            NativeMemory.Copy2D(yDst, yStride >= srcW ? yStride : srcW, pY, lsY, srcW, srcH);
+            NativeMemory.Copy2D(uDst, uStride, pU, lsU, uvRow, ch);
+            format = 2;
+            colorSpace = srcH >= 720 ? 2 : 0;
+            return true;
+        }
+        nint pV = Marshal.ReadIntPtr(dataPtrs, 16);
+        int lsV = Marshal.ReadInt32(lineSizes, 8);
+        if (vDst == (nint)0 || pV == (nint)0 || lsU < cw || lsV < cw) {
+            return false;
+        }
+        NativeMemory.Copy2D(yDst, yStride >= srcW ? yStride : srcW, pY, lsY, srcW, srcH);
+        NativeMemory.Copy2D(uDst, uStride >= cw ? uStride : cw, pU, lsU, cw, ch);
+        NativeMemory.Copy2D(vDst, vStride >= cw ? vStride : cw, pV, lsV, cw, ch);
+        format = 1;
+        colorSpace = srcFmt == 12 ? 1 : (srcH >= 720 ? 2 : 0);
+        return true;
+    }
+
+    // Seeks backward to the nearest keyframe at or before targetMs and flushes decoder queues.
+    public bool SeekMs(long targetMs) {
+        if (this.closed) {
+            return false;
+        }
+        if (this.y4m != null) {
+            return this.y4m.SeekMs(targetMs);
+        }
+#if WINDOWS
+        if (this.mf != null) {
+            return this.mf.SeekMs(targetMs);
+        }
+        if (this.mfRtsp != null) {
+            return this.mfRtsp.SeekMs(targetMs);
+        }
+#elif MACOS || IOS
+        if (this.avf != null) {
+            return this.avf.SeekMs(targetMs);
+        }
+        if (this.vtRtsp != null) {
+            return this.vtRtsp.SeekMs(targetMs);
+        }
+#elif ANDROID
+        if (this.amc != null) {
+            return this.amc.SeekMs(targetMs);
+        }
+#elif OHOS
+        if (this.ohos != null) {
+            return this.ohos.SeekMs(targetMs);
+        }
+#elif LINUX
+        if (this.gst != null) {
+            return this.gst.SeekMs(targetMs);
+        }
+#endif
+        if (this.fmtCtx == (nint)0) {
+            return false;
+        }
+        if (targetMs < 0L) {
+            targetMs = 0L;
+        }
+
+        int streamIdx = -1;
+        long ts = targetMs * 1000L; // AV_TIME_BASE = 1,000,000 us
+        if (this.vStream >= 0 && this.vTbNum > 0 && this.vTbDen > 0) {
+            streamIdx = this.vStream;
+            ts = FfmpegLibrary.AvRescaleQ(targetMs, 1, 1000, this.vTbNum, this.vTbDen);
+        }
+
+        if (FfmpegLibrary.AvSeekFrame(this.fmtCtx, streamIdx, ts, FfmpegLibrary.AvSeekFlagBackward) < 0) {
+            return false;
+        }
+        if (this.vCtx != (nint)0) {
+            FfmpegLibrary.AvCodecFlushBuffers(this.vCtx);
+        }
+        if (this.aCtx != (nint)0) {
+            FfmpegLibrary.AvCodecFlushBuffers(this.aCtx);
+        }
+        this.pendingVDrain = false;
+        this.pendingADrain = false;
+        this.eofReached = false;
+        this.hasVFrame = false;
+        this.aPcmSamples = 0;
+        return true;
+    }
+
+    // Releases all native FFmpeg / Y4M resources. Safe to call multiple times.
+    public void Close() {
+        if (this.closed) {
+            return;
+        }
+        this.closed = true;
+
+        if (this.y4m != null) {
+            this.y4m.Close();
+            this.y4m = null;
+        }
+#if WINDOWS
+        if (this.mf != null) {
+            this.mf.Close();
+            this.mf = null;
+        }
+        if (this.mfRtsp != null) {
+            this.mfRtsp.Close();
+            this.mfRtsp = null;
+        }
+#elif MACOS || IOS
+        if (this.avf != null) {
+            this.avf.Close();
+            this.avf = null;
+        }
+        if (this.vtRtsp != null) {
+            this.vtRtsp.Close();
+            this.vtRtsp = null;
+        }
+#elif ANDROID
+        if (this.amc != null) {
+            this.amc.Close();
+            this.amc = null;
+        }
+#elif OHOS
+        if (this.ohos != null) {
+            this.ohos.Close();
+            this.ohos = null;
+        }
+#elif LINUX
+        if (this.gst != null) {
+            this.gst.Close();
+            this.gst = null;
+        }
+#endif
+        if (this.swsCtx != (nint)0) {
+            FfmpegLibrary.SwsFreeContext(ref this.swsCtx);
+        }
+        if (this.swrCtx != (nint)0) {
+            FfmpegLibrary.SwrFree(ref this.swrCtx);
+        }
+        if (this.vFrame != (nint)0) {
+            FfmpegLibrary.AvFrameFree(ref this.vFrame);
+        }
+        if (this.aFrame != (nint)0) {
+            FfmpegLibrary.AvFrameFree(ref this.aFrame);
+        }
+        if (this.pkt != (nint)0) {
+            FfmpegLibrary.AvPacketFree(ref this.pkt);
+        }
+        if (this.vCtx != (nint)0) {
+            FfmpegLibrary.AvCodecFreeContext(ref this.vCtx);
+        }
+        if (this.aCtx != (nint)0) {
+            FfmpegLibrary.AvCodecFreeContext(ref this.aCtx);
+        }
+        if (this.fmtCtx != (nint)0) {
+            FfmpegLibrary.AvFormatCloseInput(ref this.fmtCtx);
+        }
+        if (this.aPcmBuf != (nint)0) {
+            Marshal.FreeHGlobal(this.aPcmBuf);
+            this.aPcmBuf = (nint)0;
+            this.aPcmCapSamples = 0;
+            this.aPcmSamples = 0;
+        }
+        if (this.swsScratchBuf != (nint)0) {
+            NativeMemory.Free(this.swsScratchBuf);
+            this.swsScratchBuf = (nint)0;
+        }
+        if (this.vCodecCStr != (nint)0) {
+            Marshal.FreeHGlobal(this.vCodecCStr);
+            this.vCodecCStr = (nint)0;
+        }
+        if (this.aCodecCStr != (nint)0) {
+            Marshal.FreeHGlobal(this.aCodecCStr);
+            this.aCodecCStr = (nint)0;
+        }
+    }
+
+    public void Dispose() {
+        this.Close();
+    }
+
+    // One-shot helper that extracts a single ARGB32 frame at timestampMs into dst.
+    public static bool ExtractFrameArgb(string url, long timestampMs, nint dst, int dstW, int dstH) {
+        if (url == null || url.Length == 0 || dst == (nint)0 || dstW <= 0 || dstH <= 0) {
+            return false;
+        }
+        VideoPlayer player = VideoPlayer.Open(url);
+        if (player == null) {
+            return false;
+        }
+        try {
+            if (!player.Metadata.HasVideo) {
+                return false;
+            }
+            if (timestampMs > 0L) {
+                player.SeekMs(timestampMs);
+            }
+            bool ok = false;
+            bool gotAny = false;
+            for (int i = 0; i < 600; i = i + 1) {
+                VideoStepResult st = player.Step();
+                if (st == VideoStepResult.VideoFrame) {
+                    gotAny = true;
+                    if (timestampMs <= 0L || player.VideoPtsMs >= timestampMs) {
+                        ok = player.CopyVideoArgb(dst, dstW, dstH, dstW);
+                        break;
+                    }
+                } else if (st == VideoStepResult.Eof || st == VideoStepResult.Error) {
+                    break;
+                }
+            }
+            if (!ok && gotAny) {
+                ok = player.CopyVideoArgb(dst, dstW, dstH, dstW);
+            }
+            return ok;
+        } finally {
+            player.Close();
+        }
+    }
+
+    // Managed uint[] overload for ExtractFrameArgb.
+    public static bool ExtractFrameArgb(string url, long timestampMs, uint[] dst, int dstW, int dstH) {
+        if (dst == null || dstW <= 0 || dstH <= 0) {
+            return false;
+        }
+        long needed = (long)dstW * (long)dstH;
+        if (needed <= 0L || needed > (long)dst.Length) {
+            return false;
+        }
+        return ExtractFrameArgb(url, timestampMs, (nint)dst, dstW, dstH);
+    }
+}

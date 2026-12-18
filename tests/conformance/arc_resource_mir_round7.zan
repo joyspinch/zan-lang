@@ -1,0 +1,235 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using Zan.Diagnostics;
+using Zan.Data.Redis;
+using Zan.Net.Https;
+using Zan.Net.Mqtt;
+using Zan.Net.Tls;
+using Zan.Net.WebSocket;
+using Zan.Net.WebSocket.Secure;
+using Zan.Web;
+
+class Round7Box {
+    public string Tag;
+    public int Score;
+
+    public Round7Box(string tag, int score) {
+        this.Tag = tag;
+        this.Score = score;
+    }
+}
+
+class ArcResourceMirRound7 {
+    static int checks = 0;
+    static int failures = 0;
+
+    static void Check(bool ok, string label) {
+        ArcResourceMirRound7.checks = ArcResourceMirRound7.checks + 1;
+        if (!ok) {
+            ArcResourceMirRound7.failures = ArcResourceMirRound7.failures + 1;
+            Console.WriteLine("FAIL " + Convert.ToString(ArcResourceMirRound7.checks) + " - " + label);
+        }
+    }
+
+    static RedisClient BuildDetachedPoolFacade() {
+        RedisPool pool = new RedisPool("127.0.0.1", 6379, 4);
+        pool.Serialize = delegate(object obj) {
+            Round7Box box = (Round7Box)obj;
+            return box.Tag + ":" + Convert.ToString(box.Score);
+        };
+        pool.Deserialize = delegate(string raw, TypeInfo targetType) {
+            int sep = raw.IndexOf(":");
+            string t = sep >= 0 ? raw.Substring(0, sep) : raw;
+            int sc = sep >= 0 ? Int32.Parse(raw.Substring(sep + 1)) : 0;
+            return (object)(new Round7Box(t, sc));
+        };
+        return new RedisClient(pool);
+    }
+
+    static void TestRedisFacadeOwnershipAndGuard() {
+        // Pool local goes out of scope in BuildDetachedPoolFacade(); facade must strongly retain it via IRedisPoolBackend.
+        RedisClient facade = ArcResourceMirRound7.BuildDetachedPoolFacade();
+        string encoded = facade.SerializeObject(new Round7Box("nodeA", 77));
+        ArcResourceMirRound7.Check(encoded == "nodeA:77", "RedisClient facade retains pool serializer without cycle");
+
+        Round7Box decoded = facade.DeserializeObject<Round7Box>("nodeB:91");
+        ArcResourceMirRound7.Check(decoded != null && decoded.Tag == "nodeB" && decoded.Score == 91,
+            "RedisClient facade delegates deserializer to retained pool");
+        facade.Close();
+
+        // Pool Release guard must reject pool-facade RedisClient instances.
+        RedisPool guardPool = new RedisPool("127.0.0.1", 6379, 2);
+        RedisClient guardFacade = new RedisClient(guardPool);
+        guardPool.Release(guardFacade);
+        ArcResourceMirRound7.Check(guardPool.IdleCount() == 0 && guardPool.LiveCount() == 0 && !guardPool.IsClosed(),
+            "RedisPool.Release rejects pool facade client");
+        guardFacade.Close();
+        ArcResourceMirRound7.Check(guardPool.IsClosed(), "RedisClient facade Close propagates to underlying pool");
+    }
+
+    static MqttSharedBus StartWeakBrokerBus(string busName) {
+        MqttBroker transientBroker = new MqttBroker("127.0.0.1", 0);
+        MqttSharedBus bus = new MqttSharedBus(transientBroker, busName, 16);
+        bus.StartPolling();
+        return bus;
+    }
+
+    static async Task TestSharedBusWeakCycleAndTlsCreateFailure() {
+        int baseOpen = SharedTable.OpenCount();
+        string pidSuffix = Convert.ToString(ProcessHost.Pid());
+
+        // 1. MqttBroker <-> MqttSharedBus weak back-reference + SharedTable cleanup on Dispose/Shutdown.
+        string mqttBusName = "zan_r7_mqtt_" + pidSuffix;
+        MqttBroker broker = new MqttBroker("127.0.0.1", 0);
+        MqttSharedBus bus1 = new MqttSharedBus(broker, mqttBusName, 32);
+        MqttSharedBus bus2 = new MqttSharedBus(broker, mqttBusName, 32);
+        ArcResourceMirRound7.Check(bus1.IsAvailable() && bus2.IsAvailable(), "MqttSharedBus create and open branches");
+        bus1.Broadcast("cluster/heartbeat", "ok", 2);
+        bus2.Dispose();
+        bus1.Dispose();
+        ArcResourceMirRound7.Check(SharedTable.OpenCount() == baseOpen, "MqttSharedBus.Dispose closes SharedTable handles");
+
+        string mqttBrokerBus = "zan_r7_mbroker_" + pidSuffix;
+        broker.EnableSharedBus(mqttBrokerBus);
+        ArcResourceMirRound7.Check(SharedTable.OpenCount() == baseOpen + 1, "MqttBroker.EnableSharedBus opens 1 SharedTable");
+        await Task.Delay(2);
+        broker.Shutdown();
+        await Task.Delay(2);
+        ArcResourceMirRound7.Check(SharedTable.OpenCount() == baseOpen, "MqttBroker.Shutdown disposes MqttSharedBus table");
+
+        // Verify weak back-reference allows ARC to collect MqttBroker while PollLoop self-terminates.
+        MqttSharedBus weakBus = ArcResourceMirRound7.StartWeakBrokerBus("zan_r7_weak_" + pidSuffix);
+        await Task.Delay(20);
+        weakBus.Dispose();
+        await Task.Delay(2);
+        ArcResourceMirRound7.Check(SharedTable.OpenCount() == baseOpen, "MqttSharedBus weak owner auto-terminates PollLoop");
+
+        // 2. WsSharedBus create + open + Dispose cleanup.
+        string wsBusName = "zan_r7_ws_" + pidSuffix;
+        WsSharedBus ws1 = new WsSharedBus(wsBusName, 32);
+        WsSharedBus ws2 = new WsSharedBus(wsBusName, 32);
+        ArcResourceMirRound7.Check(ws1.IsAvailable() && ws2.IsAvailable(), "WsSharedBus create and open branches");
+        ws1.OnConnChange(5);
+        ws2.OnConnChange(-2);
+        ArcResourceMirRound7.Check(ws1.GetTotalConnCount() == 3, "WsSharedBus atomic shared counter");
+        ws1.PublishChannel("alerts", "ping", 4);
+        ws2.Dispose();
+        ws1.Dispose();
+        ArcResourceMirRound7.Check(SharedTable.OpenCount() == baseOpen, "WsSharedBus.Dispose closes SharedTable handles");
+
+        // 3. RouteTable invalid capacity guard leaves zero open SharedTable handles.
+        RouteTable badRt = RouteTable.Create("", 0);
+        ArcResourceMirRound7.Check(badRt == null && SharedTable.OpenCount() == baseOpen, "RouteTable invalid capacity clean null");
+
+        // 4. TlsContext.CreateServer / HttpsServer.Create / WssServer.Create fail-closed on missing or corrupt credentials.
+        TlsContext badTls = TlsContext.CreateServer("/nonexistent/r7_missing_cert.pem", "/nonexistent/r7_missing_key.pem");
+        HttpsServer badHttps = HttpsServer.Create("127.0.0.1", 0, "/nonexistent/r7_missing_cert.pem", "/nonexistent/r7_missing_key.pem");
+        WssServer badWss = WssServer.Create("127.0.0.1", 0, "/nonexistent/r7_missing_cert.pem", "/nonexistent/r7_missing_key.pem");
+        ArcResourceMirRound7.Check(badTls == null && badHttps == null && badWss == null,
+            "TlsContext/HttpsServer/WssServer invalid cert fail-closed null");
+    }
+
+    static void BumpByRef(int delta, ref int target) {
+        target = target + delta;
+    }
+
+    static int FlowAndBoundsKernel(Round7Box a, Round7Box b, int[] data, List<int> extra, int idx) {
+        // Exercises FlowSafetyPass compound short-circuit null guards + negated boolean copy chain.
+        bool hasBoth = a != null && b != null;
+        bool missingEither = !hasBoth;
+        if (missingEither) {
+            return -10;
+        }
+        // Exercises MirBoundsLattice 2-interval disjoint join & dynamic length guards.
+        if (data == null || extra == null) {
+            return -20;
+        }
+        if (idx < 0 || idx >= data.Length || idx >= extra.Count) {
+            return -30;
+        }
+        Span<int> win = new Span<int>(data, 0, data.Length);
+        int acc = a.Score + b.Score + win[idx] + extra[idx];
+        ArcResourceMirRound7.BumpByRef(data[0], ref acc);
+        return acc;
+    }
+
+    // >64 promotable multi-def locals across branches and a loop to exercise MirSsaPass multi-word
+    // liveness (`stride == 2`) AND flat undo-trail renaming alongside single-word (`stride == 1`) functions.
+    static int WideMultiWordSsaKernel(int seed, int rounds) {
+        int v01 = 1;  int v02 = 2;  int v03 = 3;  int v04 = 4;  int v05 = 5;  int v06 = 6;  int v07 = 7;  int v08 = 8;
+        int v09 = 9;  int v10 = 10; int v11 = 11; int v12 = 12; int v13 = 13; int v14 = 14; int v15 = 15; int v16 = 16;
+        int v17 = 17; int v18 = 18; int v19 = 19; int v20 = 20; int v21 = 21; int v22 = 22; int v23 = 23; int v24 = 24;
+        int v25 = 25; int v26 = 26; int v27 = 27; int v28 = 28; int v29 = 29; int v30 = 30; int v31 = 31; int v32 = 32;
+        int v33 = 33; int v34 = 34; int v35 = 35; int v36 = 36; int v37 = 37; int v38 = 38; int v39 = 39; int v40 = 40;
+        int v41 = 41; int v42 = 42; int v43 = 43; int v44 = 44; int v45 = 45; int v46 = 46; int v47 = 47; int v48 = 48;
+        int v49 = 49; int v50 = 50; int v51 = 51; int v52 = 52; int v53 = 53; int v54 = 54; int v55 = 55; int v56 = 56;
+        int v57 = 57; int v58 = 58; int v59 = 59; int v60 = 60; int v61 = 61; int v62 = 62; int v63 = 63; int v64 = 64;
+        int v65 = 65; int v66 = 66; int v67 = 67; int v68 = 68;
+
+        for (int r = 0; r < rounds; r = r + 1) {
+            if (((seed + r) & 1) == 0) {
+                v01 = v01 + 1; v02 = v02 + 1; v03 = v03 + 1; v04 = v04 + 1;
+                v05 = v05 + 1; v06 = v06 + 1; v07 = v07 + 1; v08 = v08 + 1;
+                v09 = v09 + 1; v10 = v10 + 1; v11 = v11 + 1; v12 = v12 + 1;
+                v13 = v13 + 1; v14 = v14 + 1; v15 = v15 + 1; v16 = v16 + 1;
+                v17 = v17 + 1; v18 = v18 + 1; v19 = v19 + 1; v20 = v20 + 1;
+                v21 = v21 + 1; v22 = v22 + 1; v23 = v23 + 1; v24 = v24 + 1;
+                v25 = v25 + 1; v26 = v26 + 1; v27 = v27 + 1; v28 = v28 + 1;
+                v29 = v29 + 1; v30 = v30 + 1; v31 = v31 + 1; v32 = v32 + 1;
+                v33 = v33 + 1; v34 = v34 + 1; v35 = v35 + 1; v36 = v36 + 1;
+            } else {
+                v37 = v37 + 2; v38 = v38 + 2; v39 = v39 + 2; v40 = v40 + 2;
+                v41 = v41 + 2; v42 = v42 + 2; v43 = v43 + 2; v44 = v44 + 2;
+                v45 = v45 + 2; v46 = v46 + 2; v47 = v47 + 2; v48 = v48 + 2;
+                v49 = v49 + 2; v50 = v50 + 2; v51 = v51 + 2; v52 = v52 + 2;
+                v53 = v53 + 2; v54 = v54 + 2; v55 = v55 + 2; v56 = v56 + 2;
+                v57 = v57 + 2; v58 = v58 + 2; v59 = v59 + 2; v60 = v60 + 2;
+                v61 = v61 + 2; v62 = v62 + 2; v63 = v63 + 2; v64 = v64 + 2;
+                v65 = v65 + 2; v66 = v66 + 2; v67 = v67 + 2; v68 = v68 + 2;
+            }
+        }
+
+        return v01 + v02 + v03 + v04 + v05 + v06 + v07 + v08
+             + v09 + v10 + v11 + v12 + v13 + v14 + v15 + v16
+             + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24
+             + v25 + v26 + v27 + v28 + v29 + v30 + v31 + v32
+             + v33 + v34 + v35 + v36 + v37 + v38 + v39 + v40
+             + v41 + v42 + v43 + v44 + v45 + v46 + v47 + v48
+             + v49 + v50 + v51 + v52 + v53 + v54 + v55 + v56
+             + v57 + v58 + v59 + v60 + v61 + v62 + v63 + v64
+             + v65 + v66 + v67 + v68;
+    }
+
+    static void TestMirPassesAccuracy() {
+        int[] arr = new int[4];
+        arr[0] = 5; arr[1] = 15; arr[2] = 25; arr[3] = 35;
+        List<int> list = new List<int>();
+        list.Add(100); list.Add(200); list.Add(300); list.Add(400);
+
+        Round7Box boxA = new Round7Box("a", 10);
+        Round7Box boxB = new Round7Box("b", 20);
+        ArcResourceMirRound7.Check(ArcResourceMirRound7.FlowAndBoundsKernel(null, boxB, arr, list, 1) == -10,
+            "FlowSafety short-circuit null guard branch");
+        ArcResourceMirRound7.Check(ArcResourceMirRound7.FlowAndBoundsKernel(boxA, boxB, arr, list, -1) == -30,
+            "StaticBounds negative index guard branch");
+        ArcResourceMirRound7.Check(ArcResourceMirRound7.FlowAndBoundsKernel(boxA, boxB, arr, list, 4) == -30,
+            "StaticBounds upper bound guard branch");
+        // acc = 10 + 20 + arr[2](25) + list[2](300) + arr[0](5) = 360
+        ArcResourceMirRound7.Check(ArcResourceMirRound7.FlowAndBoundsKernel(boxA, boxB, arr, list, 2) == 360,
+            "FlowSafety + StaticBounds + ref-pinned SSA valid path");
+
+        // Sum(1..68) = 68 * 69 / 2 = 2346.
+        // rounds = 4 (2 even iterations: +36 each => +72; 2 odd iterations: +32*2=64 each => +128). Total = 2346 + 200 = 2546.
+        int ssaSum = ArcResourceMirRound7.WideMultiWordSsaKernel(0, 4);
+        ArcResourceMirRound7.Check(ssaSum == 2546, "MirSsaPass multi-word (>64 candidates) Phi + undo-trail renaming");
+    }
+
+    static async void Main() {
+        ArcResourceMirRound7.TestRedisFacadeOwnershipAndGuard();
+        await ArcResourceMirRound7.TestSharedBusWeakCycleAndTlsCreateFailure();
+        ArcResourceMirRound7.TestMirPassesAccuracy();
+        Console.WriteLine("checks=" + Convert.ToString(ArcResourceMirRound7.checks)
+            + " failures=" + Convert.ToString(ArcResourceMirRound7.failures));
+    }
+}

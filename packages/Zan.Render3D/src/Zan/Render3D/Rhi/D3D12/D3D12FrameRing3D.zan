@@ -1,0 +1,207 @@
+// D3D12FrameRing3D.zan: 纯 Zan 原生 Direct3D 12 三帧并行（Triple Frames-in-Flight）异步指令环与常驻映射常量环（零 C 胶水）。
+//
+// 彻底消除每帧 WaitIdle 气泡：
+//   - 3 组独立 ID3D12CommandAllocator + ID3D12GraphicsCommandList + 每槽独立 Fence 水位；
+//   - 仅当第 N 帧复用 (N - 3) 槽位且该槽位 GPU 尚未完成时才等待 Event，正常吞吐下 CPU 录制与 GPU 执行完全重叠；
+//   - 内置 3 切片常驻映射（Persistently Mapped）256B 对齐 Upload 常量环，每帧零 Map/Unmap 驱动开销，
+//     单次提交支持多路 Compute / Graphics / Particle / Deferred 常量切片分配。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+
+namespace Zan.Render3D.Rhi.D3D12;
+
+public sealed class D3D12FrameRing3D {
+    public const int FrameCount = 3;
+    private const uint InfiniteMs = 0xFFFFFFFFu;
+
+    private D3D12Device3D d3d;
+    private bool ready;
+
+    private nint[] cmdAllocs;
+    private nint[] cmdLists;
+    private ulong[] slotFenceValues;
+    private nint fence;
+    private nint fenceEvent;
+    private ulong monotonicFence;
+    private int cursor;
+    private long submittedFrames;
+    private long waitCount;
+
+    // 3 切片常驻映射 Upload 常量缓冲（零每帧 Map/Unmap）
+    private long cbRingHandle;
+    private nint cbRingRes;
+    private nint cbMappedBase;
+    private ulong cbGpuBase;
+    private int sliceBytes;
+    private int[] sliceCursor;
+
+    public D3D12FrameRing3D(D3D12Device3D device) {
+        this.d3d = device;
+        this.cmdAllocs = new nint[FrameCount];
+        this.cmdLists = new nint[FrameCount];
+        this.slotFenceValues = new ulong[FrameCount];
+        this.sliceCursor = new int[FrameCount];
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int CurrentSlot { get { return this.cursor; } }
+    public int SliceBytes { get { return this.sliceBytes; } }
+    public long SubmittedFrameCount { get { return this.submittedFrames; } }
+    public long SyncWaitCount { get { return this.waitCount; } }
+
+    public bool Initialize(int perFrameCbBytes) {
+        if (this.d3d == null || !this.d3d.IsReady) { return false; }
+        this.Dispose();
+
+        int alignedSlice = perFrameCbBytes > 0 ? ((perFrameCbBytes + 255) & ~255) : 65536;
+        if (alignedSlice < 4096) { alignedSlice = 4096; }
+        this.sliceBytes = alignedSlice;
+
+        nint dev = this.d3d.RawDevice;
+        for (int i = 0; i < FrameCount; i = i + 1) {
+            nint alloc = (nint)0;
+            int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 9), dev, 0u, D3D12Com.IidD3D12CommandAllocator, ref alloc);
+            if (hr < 0 || alloc == (nint)0) { this.Dispose(); return false; }
+            this.cmdAllocs[i] = alloc;
+
+            nint cl = (nint)0;
+            hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 12), dev, 0u, 0u, alloc, (nint)0, D3D12Com.IidD3D12GraphicsCommandList, ref cl);
+            if (hr < 0 || cl == (nint)0) { this.Dispose(); return false; }
+            this.cmdLists[i] = cl;
+            NativeMemory.Invoke<int>(D3D12Com.VtblSlot(cl, 9), cl); // Close initial state
+            this.slotFenceValues[i] = 0UL;
+            this.sliceCursor[i] = 0;
+        }
+
+        nint fnc = (nint)0;
+        int fhr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 36), dev, 0UL, 0u, D3D12Com.IidD3D12Fence, ref fnc);
+        if (fhr < 0 || fnc == (nint)0) { this.Dispose(); return false; }
+        this.fence = fnc;
+        this.fenceEvent = NativeMemory.Invoke<nint>(D3D12Com.FnCreateEventW, (nint)0, 0, 0, (nint)0);
+        if (this.fenceEvent == (nint)0) { this.Dispose(); return false; }
+
+        long totalBytes = (long)this.sliceBytes * (long)FrameCount;
+        this.cbRingHandle = this.d3d.CreateBuffer(totalBytes, GpuBufferUsage3D.Upload);
+        if (this.cbRingHandle == 0L) { this.Dispose(); return false; }
+        this.cbRingRes = this.d3d.GetResourcePtr(this.cbRingHandle);
+        this.cbGpuBase = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(this.cbRingRes, 11), this.cbRingRes);
+
+        nint readRange = NativeMemory.Alloc(16);
+        NativeMemory.Fill(readRange, 0, 16);
+        nint mapped = (nint)0;
+        int mhr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.cbRingRes, 8), this.cbRingRes, 0u, readRange, ref mapped);
+        NativeMemory.Free(readRange);
+        if (mhr < 0 || mapped == (nint)0) { this.Dispose(); return false; }
+        this.cbMappedBase = mapped;
+
+        this.monotonicFence = 0UL;
+        this.cursor = 0;
+        this.submittedFrames = 0L;
+        this.waitCount = 0L;
+        this.ready = true;
+        return true;
+    }
+
+    private void WaitForFenceValue(ulong targetVal) {
+        if (targetVal == 0UL || this.fence == (nint)0) { return; }
+        ulong completed = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(this.fence, 8), this.fence);
+        if (completed >= targetVal) { return; }
+        this.waitCount = this.waitCount + 1L;
+        NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.fence, 9), this.fence, targetVal, this.fenceEvent);
+        NativeMemory.Invoke<uint>(D3D12Com.FnWaitForSingleObject, this.fenceEvent, InfiniteMs);
+    }
+
+    // 开启下一帧录制：仅在 3 帧前同槽尚未在 GPU 执行完毕时阻塞等待。
+    public bool BeginFrame(out int slot, out nint cmdList) {
+        slot = 0; cmdList = (nint)0;
+        if (!this.ready) { return false; }
+        int s = this.cursor;
+        this.WaitForFenceValue(this.slotFenceValues[s]);
+
+        int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.cmdAllocs[s], 8), this.cmdAllocs[s]);
+        if (hr < 0) { return false; }
+        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.cmdLists[s], 10), this.cmdLists[s], this.cmdAllocs[s], (nint)0);
+        if (hr < 0) { return false; }
+
+        this.sliceCursor[s] = 0;
+        slot = s;
+        cmdList = this.cmdLists[s];
+        return true;
+    }
+
+    // 在指定槽位常驻映射常量环上零拷贝分配 256B 对齐常量块（返回 CPU 写指针与 GPU VA）。
+    public bool AllocateConstants(int slot, int sizeBytes, out nint cpuPtr, out ulong gpuVa) {
+        cpuPtr = (nint)0; gpuVa = 0UL;
+        if (!this.ready || slot < 0 || slot >= FrameCount || sizeBytes <= 0) { return false; }
+        int aligned = (sizeBytes + 255) & ~255;
+        int cur = this.sliceCursor[slot];
+        if (cur + aligned > this.sliceBytes) { return false; }
+        long absOff = (long)slot * (long)this.sliceBytes + (long)cur;
+        this.sliceCursor[slot] = cur + aligned;
+        cpuPtr = this.cbMappedBase + (nint)absOff;
+        gpuVa = this.cbGpuBase + (ulong)absOff;
+        return true;
+    }
+
+    // 异步提交帧指令并推进环形槽位（不等待本帧 GPU 完成）。
+    public bool SubmitFrame(int slot) {
+        if (!this.ready || slot < 0 || slot >= FrameCount) { return false; }
+        nint cl = this.cmdLists[slot];
+        int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(cl, 9), cl); // Close
+        if (hr < 0) { return false; }
+
+        nint q = this.d3d.RawCommandQueue;
+        nint arr = NativeMemory.Alloc(sizeof(nint));
+        NativeMemory.Write<nint>(arr, cl);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(q, 10), q, 1u, arr); // ExecuteCommandLists
+        NativeMemory.Free(arr);
+
+        this.monotonicFence = this.monotonicFence + 1UL;
+        NativeMemory.Invoke<int>(D3D12Com.VtblSlot(q, 14), q, this.fence, this.monotonicFence); // Signal
+        this.slotFenceValues[slot] = this.monotonicFence;
+        this.cursor = (slot + 1) % FrameCount;
+        this.submittedFrames = this.submittedFrames + 1L;
+        return true;
+    }
+
+    // 便捷高阶接口：录制回调并异步提交至下一环槽。
+    public bool SubmitPipelined(Action<int, nint> record) {
+        if (record == null) { return false; }
+        int slot; nint cl;
+        if (!this.BeginFrame(out slot, out cl)) { return false; }
+        record(slot, cl);
+        return this.SubmitFrame(slot);
+    }
+
+    // 等待全部在途帧在 GPU 执行完毕。
+    public void FlushAll() {
+        if (!this.ready) { return; }
+        this.WaitForFenceValue(this.monotonicFence);
+    }
+
+    public void Dispose() {
+        if (this.ready) { this.FlushAll(); }
+        this.ready = false;
+        if (this.cbRingRes != (nint)0 && this.cbMappedBase != (nint)0) {
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(this.cbRingRes, 9), this.cbRingRes, 0u, (nint)0); // Unmap
+            this.cbMappedBase = (nint)0;
+        }
+        this.cbRingRes = (nint)0;
+        if (this.d3d != null && this.cbRingHandle != 0L) {
+            this.d3d.DestroyBuffer(this.cbRingHandle);
+            this.cbRingHandle = 0L;
+        }
+        for (int i = 0; i < FrameCount; i = i + 1) {
+            if (this.cmdLists != null && this.cmdLists[i] != (nint)0) { nint p = this.cmdLists[i]; D3D12Com.Release(ref p); this.cmdLists[i] = (nint)0; }
+            if (this.cmdAllocs != null && this.cmdAllocs[i] != (nint)0) { nint p = this.cmdAllocs[i]; D3D12Com.Release(ref p); this.cmdAllocs[i] = (nint)0; }
+            if (this.slotFenceValues != null) { this.slotFenceValues[i] = 0UL; }
+        }
+        D3D12Com.Release(ref this.fence);
+        if (this.fenceEvent != (nint)0 && D3D12Com.FnCloseHandle != (nint)0) {
+            NativeMemory.Invoke<int>(D3D12Com.FnCloseHandle, this.fenceEvent);
+            this.fenceEvent = (nint)0;
+        }
+    }
+}

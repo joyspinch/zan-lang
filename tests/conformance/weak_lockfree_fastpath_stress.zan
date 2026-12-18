@@ -1,0 +1,76 @@
+using System;
+using System.Threading;
+
+namespace WeakLockfreeFastpathStress;
+
+class Node {
+    public int Id;
+    public Node(int id) { Id = id; }
+}
+
+class Holder {
+    public weak Node W1;
+    public weak Node W2;
+    public weak Node W3;
+}
+
+class Program {
+    static void Main() {
+        // 1. Multiple weak slots on same target -> destroy -> all cleared + out-of-lock free list
+        Holder h = new Holder();
+        // Null-to-null clear before any weak target exists
+        h.W1 = null;
+        Node a = new Node(10);
+        Node b = new Node(20);
+        h.W1 = a;
+        h.W2 = a;
+        h.W3 = b;
+        // Reassign W1 from a -> b (unlinks old node, frees outside lock)
+        h.W1 = b;
+        int liveBefore = ((h.W1 != null) ? h.W1.Id : -1) + ((h.W2 != null) ? h.W2.Id : -1);
+        a = null;
+        int afterA = (h.W2 == null && h.W1 != null && h.W1.Id == 20) ? 1 : 0;
+
+        // 2. While active weak ref exists (h.W1/W3 -> b), churn 5000 unrelated objects
+        //    (hits lock-free empty-bucket fast path in __zan_weak_destroy_begin_slow)
+        long sum = 0;
+        for (int i = 0; i < 5000; i++) {
+            Node tmp = new Node(i);
+            sum += tmp.Id;
+        }
+        b = null;
+        int afterB = (h.W1 == null && h.W3 == null) ? 1 : 0;
+
+        // 3. Multi-threaded contention: concurrent weak store/load + object destruction
+        int okThreads = 0;
+        object gate = new object();
+        Task[] tasks = new Task[4];
+        for (int t = 0; t < 4; t++) {
+            int tid = t;
+            tasks[t] = Task.Run(() => {
+                Holder lh = new Holder();
+                int localOk = 1;
+                for (int k = 0; k < 400; k++) {
+                    Node n1 = new Node(tid * 1000 + k);
+                    Node n2 = new Node(tid * 1000 + k + 1);
+                    lh.W1 = n1;
+                    lh.W2 = n1;
+                    Node r = lh.W1;
+                    if (r == null || r.Id != n1.Id) localOk = 0;
+                    r = null;
+                    lh.W1 = n2;
+                    n1 = null;
+                    if (lh.W2 != null) localOk = 0;
+                    lh.W1 = null;
+                    n2 = null;
+                }
+                lock (gate) {
+                    okThreads += localOk;
+                }
+            });
+        }
+        for (int t = 0; t < 4; t++) tasks[t].Wait();
+
+        Console.WriteLine($"ok:{liveBefore}:{afterA}:{sum}:{afterB}:{okThreads}");
+    }
+}

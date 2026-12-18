@@ -1,0 +1,158 @@
+using System;
+using System.Threading;
+using Zan.Media;
+using Zan.Gui;
+using Zan.Sdk.Hikvision.Discovery;
+using Zan.Sdk.Hikvision.Isapi;
+
+// 海康监控中心后台异步服务：隔离所有网络 IO（SADP 扫描 / ISAPI 真机连接与抓图 / RTSP 探测 / PTZ / 远程开门），
+// 以及 25fps Y4M 演示视频流异步准备，执行完毕通过 app.Post 封送回 UI 线程，确保主消息泵零阻塞。
+public class CameraBackend {
+    public static void StartPrepareDemoStreams(App app, Action<List<string>> onReady) {
+        Action<Action> post = app.Post;
+        TaskScheduler.StartBackground(() => CameraBackend.RunPrepareDemoAsync(post, onReady));
+    }
+
+    public static void StartProbeVideoStream(App app, string streamUrl,
+            Action<bool, string, int, int, int, string> onDone) {
+        Action<Action> post = app.Post;
+        TaskScheduler.StartBackground(() => CameraBackend.RunProbeVideoAsync(post, streamUrl, onDone));
+    }
+    public static void StartSadpScan(App app, Action<List<SadpDeviceInfo>, string> onDone) {
+        Action<Action> post = app.Post;
+        TaskScheduler.StartBackground(() => CameraBackend.RunSadpAsync(post, onDone));
+    }
+
+    public static void StartConnectAndSnap(App app, string host, int port, string user, string pass,
+            Action<IsapiDeviceInfo, byte[], string> onDone) {
+        Action<Action> post = app.Post;
+        TaskScheduler.StartBackground(() => CameraBackend.RunConnectAsync(post, host, port, user, pass, onDone));
+    }
+
+    public static void StartPollSnapshot(App app, string host, int port, string user, string pass,
+            Action<byte[]> onDone) {
+        Action<Action> post = app.Post;
+        TaskScheduler.StartBackground(() => CameraBackend.RunPollSnapAsync(post, host, port, user, pass, onDone));
+    }
+
+    public static void StartPtz(App app, string host, int port, string user, string pass,
+            int pan, int tilt, int zoom, Action<string> onError) {
+        Action<Action> post = app.Post;
+        TaskScheduler.StartBackground(() => CameraBackend.RunPtzAsync(post, host, port, user, pass, pan, tilt, zoom, onError));
+    }
+
+    public static void StartOpenDoor(App app, string host, int port, string user, string pass,
+            Action<string> onResult) {
+        Action<Action> post = app.Post;
+        TaskScheduler.StartBackground(() => CameraBackend.RunOpenDoorAsync(post, host, port, user, pass, onResult));
+    }
+
+    private static async void RunPrepareDemoAsync(Action<Action> post, Action<List<string>> onReady) {
+        List<string> paths;
+        try {
+            paths = DemoStreamGenerator.EnsureDemoStreams();
+        } catch (Exception e) {
+            paths = new List<string>();
+        }
+        post(() => { onReady(paths); });
+    }
+
+    private static async void RunProbeVideoAsync(Action<Action> post, string streamUrl,
+            Action<bool, string, int, int, int, string> onDone) {
+        bool ok = false;
+        string codec = "";
+        int w = 0;
+        int h = 0;
+        int fps = 25;
+        string err = "";
+        try {
+            using (VideoDecoder dec = VideoDecoder.Open(streamUrl)) {
+                if (dec != null && dec.IsValid && dec.Info != null && dec.Info.HasVideo) {
+                    ok = true;
+                    codec = dec.Info.VideoCodec != null && dec.Info.VideoCodec.Length > 0 ? dec.Info.VideoCodec.ToUpper() : "VIDEO";
+                    w = dec.Info.Width;
+                    h = dec.Info.Height;
+                    if (dec.Info.FpsNum > 0 && dec.Info.FpsDen > 0) {
+                        fps = dec.Info.FpsNum / dec.Info.FpsDen;
+                        if (fps <= 0) { fps = 25; }
+                    }
+                } else {
+                    err = "无法打开视频流（请检查 RTSP 地址可达性或本机 FFmpeg 共享库）";
+                }
+            }
+        } catch (Exception e) {
+            err = e != null && e.Message != null ? e.Message : "视频流探测异常";
+        }
+        post(() => { onDone(ok, codec, w, h, fps, err); });
+    }
+
+    private static async void RunSadpAsync(Action<Action> post, Action<List<SadpDeviceInfo>, string> onDone) {
+        List<SadpDeviceInfo> found;
+        string errMsg = "";
+        try {
+            found = await SadpDiscovery.DiscoverAsync(1500);
+        } catch (Exception e) {
+            found = new List<SadpDeviceInfo>();
+            errMsg = e != null && e.Message != null ? e.Message : "SADP scan failed";
+        }
+        post(() => { onDone(found, errMsg); });
+    }
+
+    private static async void RunConnectAsync(Action<Action> post, string host, int port, string user, string pass,
+            Action<IsapiDeviceInfo, byte[], string> onDone) {
+        IsapiDeviceInfo? devInfo = null;
+        byte[]? jpeg = null;
+        string errMsg = "";
+        try {
+            using (IsapiClient client = new IsapiClient(host, port, user, pass)) {
+                client.Timeout(4000);
+                devInfo = await client.GetDeviceInfoAsync();
+                jpeg = await client.CaptureSnapshotBytesAsync(101);
+            }
+        } catch (Exception e) {
+            errMsg = e != null && e.Message != null ? e.Message : "ISAPI 连接失败";
+        }
+        post(() => { onDone(devInfo, jpeg, errMsg); });
+    }
+
+    private static async void RunPollSnapAsync(Action<Action> post, string host, int port, string user, string pass,
+            Action<byte[]> onDone) {
+        byte[]? jpeg = null;
+        try {
+            using (IsapiClient client = new IsapiClient(host, port, user, pass)) {
+                client.Timeout(2500);
+                jpeg = await client.CaptureSnapshotBytesAsync(101);
+            }
+        } catch (Exception e) {
+            jpeg = null;
+        }
+        post(() => { onDone(jpeg); });
+    }
+
+    private static async void RunPtzAsync(Action<Action> post, string host, int port, string user, string pass,
+            int pan, int tilt, int zoom, Action<string> onError) {
+        try {
+            using (IsapiClient client = new IsapiClient(host, port, user, pass)) {
+                client.Timeout(3000);
+                await client.PtzContinuousAsync(1, pan, tilt, zoom);
+            }
+        } catch (Exception e) {
+            string msg = e != null && e.Message != null ? e.Message : "PTZ error";
+            post(() => { onError(msg); });
+        }
+    }
+
+    private static async void RunOpenDoorAsync(Action<Action> post, string host, int port, string user, string pass,
+            Action<string> onResult) {
+        string msg = "";
+        try {
+            using (IsapiClient client = new IsapiClient(host, port, user, pass)) {
+                client.Timeout(3000);
+                await client.OpenDoorAsync(1);
+            }
+        } catch (Exception e) {
+            msg = e != null && e.Message != null ? e.Message : "door error";
+        }
+        post(() => { onResult(msg); });
+    }
+}

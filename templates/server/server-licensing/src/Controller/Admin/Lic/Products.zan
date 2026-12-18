@@ -1,0 +1,209 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+using Zan.Data.Orm;
+using Zan.Json;
+using Zan.Web;
+using Zan.Mvc;
+using Zan.Mvc.Admin;
+using Zan.Mvc.AdminUi;
+using Zan.Mvc.Model.Lic;
+using Zan.Mvc.Model;
+
+namespace Zan.Mvc.Admin.Lic;
+
+/* /admin/lic/products 产品管理（纯 JSON AdminUI SPA 协议）：
+ * productId 是客户端 SDK 里 Product("...") 的字符串键；停用即全端点拒绝。*/
+[Route("admin/lic/products/[action]")]
+[Custom(Authorization = CustomAuthorization.Grant)]
+[Description("产品管理")]
+public class Products : LicAdminController {
+    static ListPage ScreenDef() {
+        return ListPage.Of()
+            .Text("标识 / 名称", "kw", "productId|name", "按产品标识或名称搜索")
+            .TbarAdd("新增产品", "/admin/lic/products/form")
+            .Col("id", "ID", "num", "75")
+            .Col("productId", "产品标识", "text", "180")
+            .Col("name", "产品名称", "text", "180")
+            .Col("note", "备注", "text", "200")
+            .Tag("status", "状态", "1=启用|ok,0=停用|off", "90")
+            .Col("createdAt", "创建时间", "time", "120")
+            .OpsEdit("/admin/lic/products/form")
+            .Ops("切换状态", "/admin/lic/products/status", "确认切换该产品启停状态吗？", "id={id}&status={nextStatus}", "u")
+            .OpsDel("/admin/lic/products/delete", "确认删除该产品吗？");
+    }
+
+    static FormPage FormDef() {
+        return FormPage.Of("/admin/lic/products/save")
+            .Text("产品标识", "productId").Req().Max(64).Ph("例如：my-desktop-app")
+            .Text("产品名称", "name").Req().Max(128).Ph("请输入产品名称")
+            .Select("状态", "status", "1=启用,0=停用").Val("1")
+            .Area("备注", "note").Rows(3).Ph("可选说明");
+    }
+
+    [HttpGet]
+    [Route("/admin/lic/products")]
+    [Custom(IsMenu = true, Icon = "mdi:package-variant", Perm = PermBit.View)]
+    [Description("产品管理")]
+    void Index() {
+        this.Conf();
+    }
+
+    [HttpPut]
+    [Custom(Perm = PermBit.View)]
+    [Description("产品表格配置")]
+    public void Conf() {
+        CrudOps.Conf(this, Products.ScreenDef());
+    }
+
+    [HttpPost]
+    [Custom(Perm = PermBit.View)]
+    [Description("产品列表数据")]
+    public async void List() {
+        if (!this.DataReady()) { return; }
+        ListQuery q = this.PagedAny("id", 20);
+        string kw = q.Kw();
+        int total = await this.Product
+            .WhereIf(kw.Length > 0, a => a.productId.Contains(kw) || a.name.Contains(kw))
+            .CountAsync();
+        List<Zan.Mvc.Model.Lic.Product> rows = await this.Product
+            .WhereIf(kw.Length > 0, a => a.productId.Contains(kw) || a.name.Contains(kw))
+            .OrderByDescending(a => a.id)
+            .Skip(q.Skip()).Take(q.Limit()).ToListAsync();
+
+        JsonWriter w = new JsonWriter();
+        w.WriteStartArray();
+        for (int i = 0; i < rows.Count; i = i + 1) {
+            Zan.Mvc.Model.Lic.Product p = rows[i];
+            w.WriteStartObject();
+            w.WriteProperty("id", p.id);
+            w.WriteProperty("productId", p.productId);
+            w.WriteProperty("name", p.name);
+            w.WriteProperty("note", Fmt.Dash(p.note));
+            w.WriteProperty("status", Convert.ToString(p.status));
+            w.WriteProperty("nextStatus", p.status == 1 ? 0 : 1);
+            w.WriteProperty("createdAt", Fmt.Day(p.createdAt));
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+        AdminUiProtocol.WriteListData(this, total, w.ToString());
+    }
+
+    [HttpPut]
+    [Custom(Perm = PermBit.Create | PermBit.Update)]
+    [Description("产品表单配置")]
+    public void FormConf() {
+        CrudOps.FormConf(this, Products.FormDef(), "产品");
+    }
+
+    [HttpPost]
+    [Custom(Perm = PermBit.View)]
+    [Description("产品编辑回显")]
+    public async void Edit() {
+        if (!this.DataReady()) { return; }
+        int id = this.InAnyInt("id", 0);
+        Zan.Mvc.Model.Lic.Product p = await this.Product
+            .Where(a => a.id == id).FirstAsync();
+        if (p == null) { this.Fail(404, "0404", "产品不存在"); return; }
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("id", p.id);
+        w.WriteProperty("productId", p.productId);
+        w.WriteProperty("name", p.name);
+        w.WriteProperty("note", p.note);
+        w.WriteProperty("status", Convert.ToString(p.status));
+        w.WriteEndObject();
+        AdminUiProtocol.Ok(this, w.ToString());
+    }
+
+    [HttpPost]
+    [Custom(Perm = PermBit.Create | PermBit.Update)]
+    [Description("保存产品")]
+    async void Save() {
+        if (!this.DataReady()) { return; }
+        int id = this.InAnyInt("id", 0);
+        string productId = this.NeedAny("productId", "产品标识");
+        string name = this.NeedAny("name", "产品名称");
+        string note = this.InAny("note");
+        int status = this.InAnyInt("status", 1);
+        if (status != 1) { status = 0; }
+        Validator v = new Validator();
+        v.MaxLen(productId, 64, "productId");
+        v.MaxLen(name, 128, "name");
+        if (!v.Ok()) {
+            this.Fail(422, "0003", "字段超长");
+            return;
+        }
+        Zan.Mvc.Model.Lic.Product clash = await this.Product
+            .Where(a => a.productId == productId).FirstAsync();
+        if (clash != null && clash.id != id) {
+            this.Fail(400, "0004", "产品标识 " + productId + " 已存在");
+            return;
+        }
+        if (id > 0) {
+            int n = await this.Product.Update()
+                .Set(a => a.productId, productId)
+                .Set(a => a.name, name)
+                .Set(a => a.note, note)
+                .Set(a => a.status, status)
+                .Where(a => a.id == id).ExecuteAffrowsAsync();
+            await this.Note("编辑产品",
+                "#" + Convert.ToString(id) + " " + productId, n > 0, "");
+            this.Saved("产品已保存");
+            return;
+        }
+        Zan.Mvc.Model.Lic.Product p = new Zan.Mvc.Model.Lic.Product();
+        p.productId = productId;
+        p.name = name;
+        p.secret = "";
+        p.status = status;
+        p.note = note;
+        p.createdAt = WebApp.NowSeconds();
+        int newId = await this.Product.Insert(p).ExecuteIdentityAsync();
+        await this.Note("新增产品",
+            "#" + Convert.ToString(newId) + " " + productId, newId > 0, "");
+        this.Saved("产品已创建");
+    }
+
+    [HttpPost]
+    [Custom(Perm = PermBit.Update)]
+    [Description("启用或停用产品")]
+    async void Status() {
+        if (!this.DataReady()) { return; }
+        int id = this.InAnyInt("id", 0);
+        int status = this.InAnyInt("status", 1);
+        if (status != 1) { status = 0; }
+        int n = await this.Product.Update()
+            .Set(a => a.status, status)
+            .Where(a => a.id == id).ExecuteAffrowsAsync();
+        await this.Note("启用或停用产品", "#" + Convert.ToString(id),
+            n > 0, status == 1 ? "启用" : "停用");
+        this.Saved(status == 1 ? "产品已启用" : "产品已停用，其激活与心跳将被拒绝");
+    }
+
+    [HttpPost]
+    [Custom(Perm = PermBit.Delete)]
+    [Description("删除产品")]
+    async void Delete() {
+        if (!this.DataReady()) { return; }
+        int id = this.InAnyInt("id", 0);
+        Zan.Mvc.Model.Lic.Product p = await this.Product
+            .Where(a => a.id == id).FirstAsync();
+        if (p == null) { this.Fail(404, "0404", "产品不存在"); return; }
+        int codes = await this.LicenseCode
+            .Where(a => a.productId == id).CountAsync();
+        int grants = await this.LicenseGrant
+            .Where(a => a.productId == id).CountAsync();
+        if (codes > 0 || grants > 0) {
+            this.Fail(400, "0004", "该产品下还有 "
+                + Convert.ToString(codes + grants)
+                + " 条激活码/授权，先清理或改用停用");
+            return;
+        }
+        int n = await this.Product.Delete().Where(a => a.id == id)
+            .ExecuteAffrowsAsync();
+        await this.Note("删除产品",
+            "#" + Convert.ToString(id) + " " + p.productId, n > 0, "");
+        this.Saved("产品已删除");
+    }
+}

@@ -1,0 +1,93 @@
+using System;
+
+namespace Zan.IO.Compression;
+
+// 压缩包提供预算感知的解码桥，网络包不反向依赖压缩实现。
+// http.SetBoundedContentDecoder(ContentCoding.DecodeBounded);
+public class ContentCoding {
+    // 独立解码使用包级硬上限；HTTP 调用方必须传递自己的响应预算。
+    public static byte[] Decode(string encoding, byte[] data) {
+        return ContentCoding.DecodeBounded(encoding, data, 268435456);
+    }
+
+    private static bool EqualsRangeAsciiIgnoreCase(string s, int start, int len, string lowerLit) {
+        if (len != lowerLit.Length) { return false; }
+        for (int i = 0; i < len; i = i + 1) {
+            int c = s[start + i] & 255;
+            if (c >= 65 && c <= 90) { c = c + 32; }
+            if (c != (lowerLit[i] & 255)) { return false; }
+        }
+        return true;
+    }
+
+    // 不支持、格式损坏或输出超过预算均返回 null。
+    public static byte[] DecodeBounded(string encoding, byte[] data, int maxOut) {
+        if (encoding == null || data == null || maxOut <= 0 || maxOut > 268435456) { return null; }
+        int start = 0;
+        int end = encoding.Length;
+        while (start < end && (encoding[start] & 255) <= 32) { start = start + 1; }
+        while (end > start && (encoding[end - 1] & 255) <= 32) { end = end - 1; }
+        int len = end - start;
+        if (ContentCoding.EqualsRangeAsciiIgnoreCase(encoding, start, len, "gzip")
+            || ContentCoding.EqualsRangeAsciiIgnoreCase(encoding, start, len, "x-gzip")) {
+            return GZip.DecompressBounded(data, maxOut);
+        }
+        if (ContentCoding.EqualsRangeAsciiIgnoreCase(encoding, start, len, "deflate")) {
+            return ContentCoding.InflateDeflate(data, maxOut);
+        }
+        return null;
+    }
+
+    // HTTP deflate 兼容 zlib 包装与裸流；包装必须完整且校验通过。
+    private static byte[] InflateDeflate(byte[] data, int maxOut) {
+        int offset = 0;
+        int length = data.Length;
+        bool zlib = false;
+        if (length >= 2) {
+            int cmf = data[0] & 255;
+            int flg = data[1] & 255;
+            zlib = (cmf & 15) == 8 && ((cmf * 256 + flg) % 31) == 0;
+            if (zlib) {
+                if ((cmf >> 4) > 7 || (flg & 32) != 0 || length < 6) { return null; }
+                offset = 2;
+                length = length - 6;
+            }
+        }
+        int consumed = 0;
+        byte[] decoded = Deflate.InflateConsumed(data, offset, length, maxOut, ref consumed);
+        if (decoded == null || consumed != length) { return null; }
+        if (zlib) {
+            // Adler-32 延迟取模（zlib NMAX=5552 批量归约，消除逐字节双除法）
+            long a = 1L;
+            long b = 0L;
+            int i = 0;
+            int n = decoded.Length;
+            while (i < n) {
+                int end = i + 5552;
+                if (end > n) { end = n; }
+                while (i + 3 < end) {
+                    a = a + (long)(decoded[i] & 255); b = b + a;
+                    a = a + (long)(decoded[i + 1] & 255); b = b + a;
+                    a = a + (long)(decoded[i + 2] & 255); b = b + a;
+                    a = a + (long)(decoded[i + 3] & 255); b = b + a;
+                    i = i + 4;
+                }
+                while (i < end) {
+                    a = a + (long)(decoded[i] & 255);
+                    b = b + a;
+                    i = i + 1;
+                }
+                a = a % 65521L;
+                b = b % 65521L;
+            }
+            int ai = (int)a;
+            int bi = (int)b;
+            int trailer = data.Length - 4;
+            if ((data[trailer] & 255) != (bi >> 8) || (data[trailer + 1] & 255) != (bi & 255)
+                || (data[trailer + 2] & 255) != (ai >> 8) || (data[trailer + 3] & 255) != (ai & 255)) {
+                return null;
+            }
+        }
+        return decoded;
+    }
+}

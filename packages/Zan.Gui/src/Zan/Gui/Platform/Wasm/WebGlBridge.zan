@@ -1,0 +1,202 @@
+#if !WINDOWS && !LINUX && !MACOS && !ANDROID && !OHOS && !IOS
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Gui.Platform.Wasm;
+
+// WebGL2 命令流（toolchain/wasm32/web/zan-gui-worker.js 里 ZanWebGl 的另一半，改一边必须同步另一边）。
+//
+// GL 入口（WebGlProcs 的 [UnmanagedCallersOnly] 桩，经 GlLoader 的 eglGetProcAddress 槽交给
+// GuiGlBindings / Zan.Game GlApi / Zan.Gui.Cad CadGlBridge）不直接调 JS：每个调用编成 int32 字
+// [op | argc << 8, 参数...] 追加进线性内存里的命令缓冲，经 /dev/zan-gui 的 fd_write（OpGlBatch）
+// 成批交给 Worker 宿主，宿主在 Worker 自己的 OffscreenCanvas WebGL2 上下文上逐条执行。
+// 只用 WASI，不新增任何导入。
+//
+// 带返回值或要读写调用方内存的命令（取 uniform 位置、读像素、纹理上传、大块缓冲上传……）追加后
+// 立即 Flush：宿主同步执行，直接读写线性内存，返回值写进 result 单元。对象名（缓冲/纹理/着色器…）
+// 由这边分配并随命令内联，Gen*/Create* 不用等宿主；小块 uniform 数组与 ≤16 KiB 的缓冲上传也内联
+// 进命令流，一帧的绑定/状态/绘制只在上屏或同步点成批过一次边界。
+internal static class WebGlBridge {
+    public const int CapWords = 65536;          // 256 KiB 命令缓冲
+    public const int InlineMaxWords = 4096;     // 内联数据上限（16 KiB）
+
+    // ---- 命令编号（与 zan-gui-worker.js GL_OP 同步）----
+    public const int Enable = 1;
+    public const int Disable = 2;
+    public const int BlendFunc = 3;
+    public const int BlendFuncSeparate = 4;
+    public const int BlendEquation = 5;
+    public const int Viewport = 6;
+    public const int Scissor = 7;
+    public const int ClearColor = 8;
+    public const int Clear = 9;
+    public const int PixelStorei = 10;
+    public const int FlushOp = 11;
+    public const int Finish = 12;
+    public const int GetError = 13;
+    public const int GetString = 14;
+    public const int GetIntegerv = 15;
+    public const int DrawArrays = 16;
+    public const int DrawArraysInstanced = 17;
+    public const int DrawElements = 18;
+    public const int DrawElementsInstanced = 19;
+    public const int DepthFunc = 20;
+    public const int DepthMask = 21;
+    public const int ColorMask = 22;
+    public const int CullFace = 23;
+    public const int FrontFace = 24;
+    public const int PolygonOffset = 25;
+    public const int StencilFunc = 26;
+    public const int StencilOp = 27;
+    public const int StencilMask = 28;
+    public const int ClearStencil = 29;
+    public const int ReadPixels = 30;
+    public const int CreateShader = 31;
+    public const int ShaderSource = 32;
+    public const int CompileShader = 33;
+    public const int GetShaderiv = 34;
+    public const int GetShaderInfoLog = 35;
+    public const int DeleteShader = 36;
+    public const int CreateProgram = 37;
+    public const int AttachShader = 38;
+    public const int LinkProgram = 39;
+    public const int GetProgramiv = 40;
+    public const int GetProgramInfoLog = 41;
+    public const int UseProgram = 42;
+    public const int DeleteProgram = 43;
+    public const int GetUniformLocation = 44;
+    public const int GetAttribLocation = 45;
+    public const int Uniform1i = 46;
+    public const int Uniform1f = 47;
+    public const int Uniform2f = 48;
+    public const int Uniform3fv = 49;
+    public const int Uniform4f = 50;
+    public const int Uniform4fv = 51;
+    public const int UniformMatrix4fv = 52;
+    public const int GenBuffers = 53;
+    public const int DeleteBuffers = 54;
+    public const int BindBuffer = 55;
+    public const int BufferData = 56;
+    public const int BufferSubData = 57;
+    public const int GenVertexArrays = 58;
+    public const int DeleteVertexArrays = 59;
+    public const int BindVertexArray = 60;
+    public const int EnableVertexAttribArray = 61;
+    public const int VertexAttribPointer = 62;
+    public const int VertexAttribDivisor = 63;
+    public const int GenTextures = 64;
+    public const int DeleteTextures = 65;
+    public const int BindTexture = 66;
+    public const int ActiveTexture = 67;
+    public const int TexParameteri = 68;
+    public const int TexImage2D = 69;
+    public const int TexSubImage2D = 70;
+    public const int GenFramebuffers = 71;
+    public const int DeleteFramebuffers = 72;
+    public const int BindFramebuffer = 73;
+    public const int FramebufferTexture2D = 74;
+    public const int GenRenderbuffers = 75;
+    public const int DeleteRenderbuffers = 76;
+    public const int BindRenderbuffer = 77;
+    public const int RenderbufferStorage = 78;
+    public const int RenderbufferStorageMultisample = 79;
+    public const int FramebufferRenderbuffer = 80;
+    public const int CheckFramebufferStatus = 81;
+    public const int BlitFramebuffer = 82;
+    public const int InvalidateFramebuffer = 83;
+    public const int GenerateMipmap = 84;
+    // 宿主伪命令：默认帧缓冲（OffscreenCanvas）尺寸 / 上屏（transferToImageBitmap → 页面）
+    public const int CanvasSize = 100;
+    public const int Present = 101;
+
+    // 数据随命令内联（0）还是给线性内存地址由宿主同步读（1）
+    public const int DataInline = 0;
+    public const int DataPointer = 1;
+
+    private static nint buf = (nint)0;
+    private static int len = 0;
+    private static nint result = (nint)0;
+    private static uint nextName = 1U;
+    private static Dictionary<uint, nint> strings = null;
+
+    public static nint ResultCell { get { return WebGlBridge.result; } }
+
+    public static bool EnsureBuffers() {
+        if (WebGlBridge.buf == (nint)0) {
+            WebGlBridge.buf = NativeMemory.Alloc(WebGlBridge.CapWords * 4);
+            WebGlBridge.len = 0;
+        }
+        if (WebGlBridge.result == (nint)0) {
+            WebGlBridge.result = NativeMemory.Alloc(16);
+        }
+        return WebGlBridge.buf != (nint)0 && WebGlBridge.result != (nint)0;
+    }
+
+    // 开一条命令：argc 个参数字随后用 I/U/F/P 追加（调用方保证恰好追加 argc 个字）。
+    public static void Begin(int op, int argc) {
+        if (WebGlBridge.len + argc + 1 > WebGlBridge.CapWords) { WebGlBridge.Flush(); }
+        NativeMemory.At<int>(WebGlBridge.buf, (long)WebGlBridge.len) = op | (argc << 8);
+        WebGlBridge.len = WebGlBridge.len + 1;
+    }
+
+    public static void I(int v) {
+        NativeMemory.At<int>(WebGlBridge.buf, (long)WebGlBridge.len) = v;
+        WebGlBridge.len = WebGlBridge.len + 1;
+    }
+
+    public static void U(uint v) { WebGlBridge.I(unchecked((int)v)); }
+
+    public static void P(nint p) { WebGlBridge.I(unchecked((int)p)); }
+
+    public static void F(float v) {
+        NativeMemory.At<float>(WebGlBridge.buf, (long)WebGlBridge.len) = v;
+        WebGlBridge.len = WebGlBridge.len + 1;
+    }
+
+    // 内联一段原始字节（补齐到 4 字节）；调用方已在 Begin 的 argc 里算上 Words(bytes)。
+    public static void Bytes(nint src, int bytes) {
+        if (bytes <= 0) { return; }
+        NativeMemory.Copy(WebGlBridge.buf + (nint)(WebGlBridge.len * 4), src, bytes);
+        WebGlBridge.len = WebGlBridge.len + WebGlBridge.Words(bytes);
+    }
+
+    public static int Words(int bytes) { return (bytes + 3) >> 2; }
+
+    // 把已排队的命令交给宿主同步执行；返回最后一条带返回值命令的结果。
+    public static int Flush() {
+        if (WebGlBridge.buf == (nint)0 || WebGlBridge.result == (nint)0) { return 0; }
+        NativeMemory.At<int>(WebGlBridge.result, 0L) = 0;
+        if (WebGlBridge.len > 0) {
+            WasiGuiDevice.Send(WasmHostProtocol.OpGlBatch, unchecked((int)WebGlBridge.result), 0, 0, 0, 0, 0,
+                               WebGlBridge.buf, WebGlBridge.len * 4);
+            WebGlBridge.len = 0;
+        }
+        return NativeMemory.At<int>(WebGlBridge.result, 0L);
+    }
+
+    // 丢弃未交出的命令（上下文销毁）。
+    public static void Discard() {
+        WebGlBridge.len = 0;
+    }
+
+    public static uint NewName() {
+        uint n = WebGlBridge.nextName;
+        WebGlBridge.nextName = WebGlBridge.nextName + 1U;
+        if (WebGlBridge.nextName == 0U) { WebGlBridge.nextName = 1U; }
+        return n;
+    }
+
+    // glGetString 的返回缓冲：每个 name 一块常驻 4 KiB（调用方按 C 字符串读）。
+    public static nint StringBuffer(uint name) {
+        if (WebGlBridge.strings == null) { WebGlBridge.strings = new Dictionary<uint, nint>(); }
+        nint p = (nint)0;
+        if (WebGlBridge.strings.TryGetValue(name, out p)) { return p; }
+        p = NativeMemory.Alloc(4096);
+        if (p != (nint)0) {
+            NativeMemory.Fill(p, 0, 4096);
+            WebGlBridge.strings[name] = p;
+        }
+        return p;
+    }
+}
+#endif

@@ -1,0 +1,452 @@
+using System;
+using System.IO;
+using Zan.Json;
+using System.Text;
+using System.Diagnostics;
+using Zan.Diagnostics;
+using System.Threading;
+
+partial class McpServer {
+    // ---- run_command --------------------------------------------------------
+
+    const int DEFAULT_PROCESS_TIMEOUT_MS = 120000;
+    const int MAX_PROCESS_TIMEOUT_MS = 3600000;
+    const int DEFAULT_PROCESS_OUTPUT_BYTES = 1048576;
+    const int MAX_PROCESS_OUTPUT_BYTES = 8388608;
+    const int MAX_CONCURRENT_PROCESSES = 4;
+    const int MAX_PENDING_PROCESSES = 64;
+
+    static async string RunCommand(JsonValue args, string requestKey) {
+        if (!McpServer.allowExec || McpServer.readOnly) {
+            return "error: command execution is disabled on this server";
+        }
+        string cmd = args.Str("command", "");
+        if (cmd == "") { return "error: 'command' is required"; }
+        int timeoutMs = args.Int("timeoutMs", McpServer.DEFAULT_PROCESS_TIMEOUT_MS);
+        int maxOutputBytes = args.Int("maxOutputBytes", McpServer.DEFAULT_PROCESS_OUTPUT_BYTES);
+        if (!McpServer.ValidProcessBudget(timeoutMs, maxOutputBytes)) {
+            return "error: timeoutMs must be 1..3600000 and maxOutputBytes must be 1..8388608";
+        }
+        string cwd = McpServer.root;
+        string cwdRel = args.Str("cwd", "");
+        if (cwdRel != "") {
+            cwd = McpServer.Resolve(cwdRel);
+            if (cwd == "") { return McpServer.OutsideMsg(cwdRel); }
+            if (!Directory.Exists(cwd)) { return "error: working directory not found: " + cwdRel; }
+            if (!McpServer.PathInsideRoot(cwd)) {
+                return McpServer.OutsideMsg(cwdRel);
+            }
+        }
+        string exe = "";
+        List<string> argv = null;
+        if (!McpServer.ShellCommand(args.Str("shell", ""), cmd, out exe, out argv)) {
+            return "error: unsupported shell; use cmd/powershell/pwsh on Windows or sh/bash elsewhere";
+        }
+        PendingJob job = await McpServer.RunProcessAsync(
+            exe, argv, cwd, requestKey, timeoutMs, maxOutputBytes);
+        ProcessResult res = job.result;
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < res.lines.Count; i = i + 1) {
+            sb.Append(McpServer.StripAnsi(res.lines[i]));
+            sb.Append("\n");
+        }
+        JsonValue o = JsonValue.NewObject();
+        o.Put("ok", JsonValue.NewBool(job.status == "completed" && res.exitCode == 0));
+        o.Put("exitCode", JsonValue.NewNum(Convert.ToString(res.exitCode)));
+        o.Put("status", JsonValue.NewStr(job.status));
+        o.Put("timedOut", JsonValue.NewBool(job.status == "timeout"));
+        o.Put("cancelled", JsonValue.NewBool(job.status == "cancelled"));
+        o.Put("outputTruncated", JsonValue.NewBool(job.outputTruncated));
+        o.Put("outputBytes", JsonValue.NewNum(Convert.ToString(job.outputBytes)));
+        o.Put("timeoutMs", JsonValue.NewNum(Convert.ToString(job.timeoutMs)));
+        o.Put("maxOutputBytes", JsonValue.NewNum(Convert.ToString(job.maxOutputBytes)));
+        o.Put("command", JsonValue.NewStr(cmd));
+        o.Put("cwd", JsonValue.NewStr(cwd));
+        o.Put("stdout", JsonValue.NewStr(sb.ToString()));
+        return o.ToJson();
+    }
+
+    static bool ValidProcessBudget(int timeoutMs, int maxOutputBytes) {
+        return timeoutMs > 0 && timeoutMs <= McpServer.MAX_PROCESS_TIMEOUT_MS
+            && maxOutputBytes > 0 && maxOutputBytes <= McpServer.MAX_PROCESS_OUTPUT_BYTES;
+    }
+
+    static bool ShellCommand(string shell, string cmd,
+            out string exe, out List<string> argv) {
+        argv = new List<string>();
+        #if WINDOWS
+        if (shell == "" || shell == "cmd") {
+            exe = "cmd.exe";
+            argv.Add(cmd);
+            return true;
+        }
+        if (shell == "powershell" || shell == "pwsh") {
+            exe = shell;
+            argv.Add("-NoProfile"); argv.Add("-NonInteractive");
+            argv.Add("-Command"); argv.Add(cmd);
+            return true;
+        }
+        exe = "";
+        return false;
+        #else
+        if (shell == "" || shell == "sh" || shell == "bash") {
+            exe = shell == "bash" ? "bash" : "sh";
+            argv.Add("-c"); argv.Add(cmd);
+            return true;
+        }
+        exe = "";
+        return false;
+        #endif
+    }
+
+    static bool PathInsideRoot(string path) {
+        string rootFull = "";
+        string full = "";
+        try {
+            rootFull = McpServer.TrimTrailingSep(Path.GetFullPath(McpServer.root));
+            full = McpServer.TrimTrailingSep(Path.GetFullPath(path));
+        } catch (ArgumentException) {
+            return false;
+        } catch (IOException) {
+            return false;
+        }
+        string rootCompare = rootFull;
+        string fullCompare = full;
+        #if WINDOWS
+        rootCompare = rootCompare.ToLower();
+        fullCompare = fullCompare.ToLower();
+        #endif
+        if (rootCompare != "/" && fullCompare != rootCompare
+            && !fullCompare.StartsWith(rootCompare + "/")
+            && !fullCompare.StartsWith(rootCompare + "\\")) {
+            return false;
+        }
+        // A junction or symlink can redirect a workspace path. Check every
+        // component below the configured workspace root.
+        string relative = full.Substring(rootFull.Length);
+        string current = rootFull;
+        int start = 0;
+        while (start < relative.Length) {
+            while (start < relative.Length
+                && ((relative[start] & 255) == 47 || (relative[start] & 255) == 92)) {
+                start = start + 1;
+            }
+            if (start >= relative.Length) { break; }
+            int end = start;
+            while (end < relative.Length
+                && (relative[end] & 255) != 47 && (relative[end] & 255) != 92) {
+                end = end + 1;
+            }
+            current = current + "/" + relative.Substring(start, end - start);
+            if (File.IsReparsePoint(current)) { return false; }
+            start = end;
+        }
+        return true;
+    }
+
+    static List<PendingJob> jobs;
+    static List<string> activeRequests;
+    static List<string> cancelledRequests;
+    static nint jobLock;
+    static int jobSeq;
+    static int runningJobs;
+
+    static void InitJobs() {
+        McpServer.jobs = new List<PendingJob>();
+        McpServer.activeRequests = new List<string>();
+        McpServer.cancelledRequests = new List<string>();
+        McpServer.jobLock = Mutex.Create();
+        McpServer.jobSeq = 0;
+        McpServer.runningJobs = 0;
+    }
+
+    static string RequestKey(JsonValue id) {
+        return McpServer.RequestKey(id, "");
+    }
+
+    static string RequestKey(JsonValue id, string session) {
+        if (id == null || (!id.IsNumber() && !id.IsString())) { return ""; }
+        if (session != "") { return McpHttpSessions.RequestKey(session, id.ToJson()); }
+        return McpServer.stdio ? id.ToJson() : "";
+    }
+
+    static bool ContainsText(List<string> values, string value) {
+        for (int i = 0; i < values.Count; i = i + 1) {
+            if (values[i] == value) { return true; }
+        }
+        return false;
+    }
+
+    static bool BeginRequest(string key) {
+        if (key == "") { return true; }
+        Mutex.Lock(McpServer.jobLock);
+        try {
+            return McpServer.BeginRequestLocked(key);
+        } finally {
+            Mutex.Unlock(McpServer.jobLock);
+        }
+    }
+
+    static bool BeginRequestLocked(string key) {
+        if (McpServer.ContainsText(McpServer.activeRequests, key)) { return false; }
+        McpServer.activeRequests.Add(key);
+        return true;
+    }
+
+    static void EndRequest(string key) {
+        if (key == "") { return; }
+        Mutex.Lock(McpServer.jobLock);
+        for (int i = McpServer.activeRequests.Count - 1; i >= 0; i = i - 1) {
+            if (McpServer.activeRequests[i] == key) { McpServer.activeRequests.RemoveAt(i); }
+        }
+        for (int i = McpServer.cancelledRequests.Count - 1; i >= 0; i = i - 1) {
+            if (McpServer.cancelledRequests[i] == key) { McpServer.cancelledRequests.RemoveAt(i); }
+        }
+        Mutex.Unlock(McpServer.jobLock);
+    }
+
+    static void CancelRequest(string key) {
+        if (key == "") { return; }
+        Mutex.Lock(McpServer.jobLock);
+        try {
+            McpServer.CancelRequestLocked(key);
+        } finally {
+            Mutex.Unlock(McpServer.jobLock);
+        }
+    }
+
+    static void CancelRequestLocked(string key) {
+        if (!McpServer.ContainsText(McpServer.activeRequests, key)) { return; }
+        if (!McpServer.ContainsText(McpServer.cancelledRequests, key)) {
+            McpServer.cancelledRequests.Add(key);
+        }
+        for (int i = 0; i < McpServer.jobs.Count; i = i + 1) {
+            PendingJob job = McpServer.jobs[i];
+            if (job.requestKey != key || job.done) { continue; }
+            job.cancelRequested = true;
+        }
+    }
+
+    static bool CancelledLocked(string key) {
+        if (key == "") { return false; }
+        return McpServer.stdio ? McpServer.ContainsText(McpServer.cancelledRequests, key)
+            : McpServer.httpSessions.IsCancelled(key);
+    }
+
+    static PendingJob NewJob(string exe, List<string> args, string cwd,
+            string requestKey, int timeoutMs, int maxOutputBytes) {
+        PendingJob job = new PendingJob();
+        job.exe = exe;
+        job.args = args;
+        job.cwd = cwd;
+        job.requestKey = requestKey;
+        job.timeoutMs = timeoutMs;
+        job.maxOutputBytes = maxOutputBytes;
+        job.started = false;
+        job.done = false;
+        job.cancelRequested = false;
+        job.outputTruncated = false;
+        job.outputBytes = 0;
+        job.status = "queued";
+        job.result = new ProcessResult();
+        job.result.exitCode = 0 - 1;
+        job.result.lines = new List<string>();
+        return job;
+    }
+
+    static async PendingJob RunProcessAsync(string exe, List<string> args,
+            string cwd, string requestKey) {
+        return await McpServer.RunProcessAsync(exe, args, cwd, requestKey,
+            McpServer.DEFAULT_PROCESS_TIMEOUT_MS, McpServer.DEFAULT_PROCESS_OUTPUT_BYTES);
+    }
+
+    static async PendingJob RunProcessAsync(string exe, List<string> args, string cwd,
+            string requestKey, int timeoutMs, int maxOutputBytes, string readFile = "") {
+        PendingJob job = McpServer.NewJob(exe, args, cwd, requestKey, timeoutMs, maxOutputBytes);
+        job.readFile = readFile;
+        Mutex.Lock(McpServer.jobLock);
+        McpServer.jobSeq = McpServer.jobSeq + 1;
+        job.id = McpServer.jobSeq;
+        job.cancelRequested = McpServer.CancelledLocked(requestKey);
+        bool accepted = McpServer.ValidProcessBudget(timeoutMs, maxOutputBytes)
+            && McpServer.jobs.Count < McpServer.MAX_PENDING_PROCESSES;
+        if (accepted) { McpServer.jobs.Add(job); }
+        Mutex.Unlock(McpServer.jobLock);
+        if (!accepted) {
+            job.status = "rejected";
+            job.done = true;
+            job.result.lines.Add("error: invalid budget or too many pending child processes");
+            return job;
+        }
+        if (!Thread.Start(McpServer.ProcessWorker)) {
+            Mutex.Lock(McpServer.jobLock);
+            if (!job.started && !job.done) {
+                job.status = "start-failed";
+                job.result.lines.Add("error: failed to start process worker");
+                job.done = true;
+            }
+            Mutex.Unlock(McpServer.jobLock);
+        }
+        while (true) {
+            Mutex.Lock(McpServer.jobLock);
+            bool done = job.done;
+            Mutex.Unlock(McpServer.jobLock);
+            if (done) { break; }
+            await Task.Delay(5);
+        }
+        Mutex.Lock(McpServer.jobLock);
+        for (int i = 0; i < McpServer.jobs.Count; i = i + 1) {
+            if (McpServer.jobs[i].id == job.id) {
+                McpServer.jobs.RemoveAt(i);
+                break;
+            }
+        }
+        Mutex.Unlock(McpServer.jobLock);
+        return job;
+    }
+
+    static void ProcessWorker() {
+        while (true) {
+            PendingJob job = null;
+            Mutex.Lock(McpServer.jobLock);
+            if (McpServer.runningJobs < McpServer.MAX_CONCURRENT_PROCESSES) {
+                for (int i = 0; i < McpServer.jobs.Count; i = i + 1) {
+                    if (!McpServer.jobs[i].started && !McpServer.jobs[i].done) {
+                        McpServer.jobs[i].started = true;
+                        McpServer.runningJobs = McpServer.runningJobs + 1;
+                        job = McpServer.jobs[i];
+                        break;
+                    }
+                }
+            }
+            Mutex.Unlock(McpServer.jobLock);
+            if (job == null) { return; }
+            McpServer.RunPendingJob(job);
+            Mutex.Lock(McpServer.jobLock);
+            McpServer.runningJobs = McpServer.runningJobs - 1;
+            Mutex.Unlock(McpServer.jobLock);
+        }
+    }
+
+    static bool JobCancelled(PendingJob job) {
+        Mutex.Lock(McpServer.jobLock);
+        bool cancelled = job.cancelRequested || McpServer.CancelledLocked(job.requestKey);
+        Mutex.Unlock(McpServer.jobLock);
+        return cancelled;
+    }
+
+    static void RunPendingJob(PendingJob job) {
+        if (McpServer.JobCancelled(job)) {
+            McpServer.FinishJob(job, "cancelled", "", "error: request cancelled", true);
+            return;
+        }
+        ProcessSpawn child = null;
+        StringBuilder output = new StringBuilder();
+        string status = "start-failed";
+        string error = "";
+        bool cleaned = true;
+        try {
+            string sandboxError = McpServer.SandboxError();
+            if (sandboxError != "") {
+                status = "sandbox-unavailable";
+                error = sandboxError;
+            } else if (McpServer.SandboxRequired()) {
+                string workspace = Path.GetFullPath(McpServer.root);
+                string cwd = job.cwd == "" ? workspace : Path.GetFullPath(job.cwd);
+                child = ProcessSpawn.SpawnSandboxed(job.exe, job.args, cwd,
+                    McpServer.SandboxReadRoots(job.readFile), workspace, McpServer.sandboxCgroup);
+            } else {
+                #if WINDOWS
+                if (job.exe == "cmd.exe") {
+                    child = ProcessSpawn.SpawnCommandProcessor(job.args[0], job.cwd, true);
+                } else
+                #endif
+                {
+                    child = ProcessSpawn.SpawnManaged(job.exe, job.args, job.cwd);
+                }
+            }
+            if (sandboxError == "" && child == null) {
+                status = McpServer.SandboxRequired() ? "sandbox-start-failed" : "start-failed";
+                error = McpServer.SandboxRequired()
+                    ? "error: failed to establish the required execution sandbox"
+                    : "error: failed to start executable: " + job.exe;
+            } else if (child != null) {
+                status = McpServer.WaitForJob(job, child, output);
+                if (status == "timeout") {
+                    error = "error: process exceeded timeoutMs=" + Convert.ToString(job.timeoutMs);
+                } else if (status == "cancelled") {
+                    error = "error: request cancelled";
+                } else if (status == "execution-failed") {
+                    error = "error: failed to wait for the managed process";
+                }
+            }
+        } catch (Exception e) {
+            status = "execution-failed";
+            error = "error: " + e.Message;
+        }
+        if (child != null) {
+            try {
+                if (!child.HasExitCode()) {
+                    child.Kill();
+                    child.WaitExitCode(5000);
+                }
+                while (!job.outputTruncated && McpServer.ReadJobOutput(job, child, output)) {
+                    // Only read already buffered data, within the output budget.
+                }
+            } catch (Exception e) {
+                status = "execution-failed";
+                error = "error: " + e.Message;
+                job.result.exitCode = 0 - 1;
+            } finally {
+                cleaned = child.Close() && child.HasExitCode();
+            }
+        }
+        McpServer.FinishJob(job, status, output.ToString(), error, cleaned);
+    }
+
+    static string WaitForJob(PendingJob job, ProcessSpawn child, StringBuilder output) {
+        long deadline = Stopwatch.GetMilliseconds() + job.timeoutMs;
+        while (true) {
+            McpServer.ReadJobOutput(job, child, output);
+            if (McpServer.JobCancelled(job)) { return "cancelled"; }
+            if (Stopwatch.GetMilliseconds() >= deadline) { return "timeout"; }
+            int code = child.WaitExitCode(1);
+            if (child.HasExitCode()) {
+                job.result.exitCode = code;
+                return "completed";
+            }
+            if (code != 0 - 258) { return "execution-failed"; }
+        }
+    }
+
+    static bool ReadJobOutput(PendingJob job, ProcessSpawn child, StringBuilder output) {
+        int remaining = job.maxOutputBytes - job.outputBytes;
+        string chunk = child.ReadAvailable(4096);
+        if (chunk.Length == 0) { return false; }
+        if (chunk.Length > remaining) {
+            job.outputTruncated = true;
+            chunk = chunk.Substring(0, remaining);
+        }
+        output.Append(chunk);
+        job.outputBytes = job.outputBytes + chunk.Length;
+        return true;
+    }
+
+    static void FinishJob(PendingJob job, string status, string output, string error, bool cleaned) {
+        if (output != "") {
+            // A byte budget can end in the middle of a UTF-8 sequence.
+            string text = Encoding.GetString(output.ToBytes());
+            job.result.lines = Process.SplitLines(text);
+        }
+        if (error != "") { job.result.lines.Add(error); }
+        if (!cleaned) {
+            status = "termination-failed";
+            job.result.exitCode = 0 - 1;
+            job.result.lines.Add("error: managed process cleanup could not be confirmed");
+        }
+        Mutex.Lock(McpServer.jobLock);
+        job.status = status;
+        job.done = true;
+        Mutex.Unlock(McpServer.jobLock);
+    }
+}

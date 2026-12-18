@@ -1,0 +1,120 @@
+using System;
+using System.IO;
+using System.Interop;
+
+namespace Zan.Data.ZanDb;
+
+public partial class PageFile {
+    // 主 WAL 只追加，不能为追加一次提交而覆盖上一笔已同步的密文。
+    // 第一个块是认证过的空哨兵。后续块保存长度、续块位、nonce、tag 与密文。
+    // 记录逻辑起点后，物理起点为逻辑偏移加上之前各块的固定开销。
+    private static const int WalOverhead = 36;
+    private static const int WalChunk = 65536;
+    private List<long> walStarts;
+
+    private string WalAad(long offset, int code) {
+        return "ZAE1/wal/" + Convert.ToString(offset) + "/" + Convert.ToString(code);
+    }
+
+    private void WriteWalBlock(long offset, long physical, nint raw, int n, bool more) {
+        int code = more ? n + 131072 : n;
+        // 空哨兵用一个固定字节，避免依赖平台对零长 GCM 缓冲区的行为。
+        byte[] data = new byte[n == 0 ? 1 : n];
+        if (n > 0) { NativeMemory.Copy((nint)data, raw, n); }
+        byte[] body = this.cipher.Encrypt(this.WalAad(offset, code), data);
+        ByteBuffer record = ByteBuffer.Alloc(body.Length + 8);
+        try {
+            record.WriteRaw("ZAE1", 4);
+            record.WriteU32(code);
+            record.WriteBytes(body, 0, body.Length);
+            if (this.PhysicalWriteAt(physical, record.Raw(), record.Length()) != record.Length()) {
+                throw new IOException("encrypted WAL write failed");
+            }
+        } finally { record.Free(); }
+    }
+
+    private byte[] ReadWalBlock(long offset, long physical, bool header, out bool more) {
+        more = false;
+        ByteBuffer prefix = ByteBuffer.Alloc(8);
+        int code = 0;
+        try {
+            if (this.PhysicalReadRaw(physical, prefix.Raw(), 8) != 8) { throw new IOException("short encrypted WAL prefix"); }
+            prefix.SetLength(8);
+            if (prefix.Str(0, 4) != "ZAE1") { throw new IOException("invalid encrypted WAL magic"); }
+            prefix.SeekRead(4);
+            code = (int)prefix.ReadU32();
+        } finally { prefix.Free(); }
+        more = code == WalChunk + 131072;
+        int n = more ? WalChunk : code;
+        if ((header && code != 0) || (!header && (n <= 0 || n > WalChunk))) {
+            throw new IOException("invalid encrypted WAL block length");
+        }
+        byte[] body = new byte[28 + (header ? 1 : n)];
+        if (this.PhysicalReadRaw(physical + 8, (nint)body, body.Length) != body.Length) {
+            throw new IOException("short encrypted WAL block");
+        }
+        return this.cipher.Decrypt(this.WalAad(offset, code), body);
+    }
+
+    private void OpenWal(long physicalSize, bool fresh) {
+        this.walStarts = new List<long>();
+        if (physicalSize == 0 && fresh) {
+            this.WriteWalBlock(0, 0, 0, 0, false);
+            return;
+        }
+        bool more = false;
+        this.ReadWalBlock(0, 0, true, out more);
+        long physical = WalOverhead + 1;
+        while (physical < physicalSize) {
+            byte[] body = this.ReadWalBlock(this.logicalSize, physical, false, out more);
+            this.walStarts.Add(this.logicalSize);
+            this.logicalSize = this.logicalSize + body.Length;
+            physical = physical + WalOverhead + body.Length;
+        }
+        if (more || physical != physicalSize) { throw new IOException("incomplete encrypted WAL commit"); }
+    }
+
+    private long WalPosition(int block, long offset) {
+        return WalOverhead + 1L + (long)block * WalOverhead + offset;
+    }
+
+    private int AppendWal(long offset, nint raw, int count) {
+        if (offset != this.logicalSize) { throw new IOException("encrypted WAL is append-only"); }
+        int done = 0;
+        while (done < count) {
+            int n = count - done;
+            bool more = n > WalChunk;
+            if (more) { n = WalChunk; }
+            long pos = this.WalPosition(this.walStarts.Count, offset);
+            this.WriteWalBlock(offset, pos, raw + (nint)done, n, more);
+            this.walStarts.Add(offset);
+            offset = offset + n;
+            done = done + n;
+        }
+        this.logicalSize = offset;
+        return count;
+    }
+
+    private int ReadWal(long offset, nint raw, int count) {
+        int lo = 0;
+        int hi = this.walStarts.Count;
+        while (lo + 1 < hi) {
+            int mid = lo + (hi - lo) / 2;
+            if (this.walStarts[mid] <= offset) { lo = mid; } else { hi = mid; }
+        }
+        int done = 0;
+        while (done < count) {
+            long start = this.walStarts[lo];
+            bool more = false;
+            byte[] data = this.ReadWalBlock(start, this.WalPosition(lo, start), false, out more);
+            long end = lo + 1 < this.walStarts.Count ? this.walStarts[lo + 1] : this.logicalSize;
+            if (data.Length != end - start) { throw new IOException("encrypted WAL block changed"); }
+            int from = (int)(offset - start);
+            int n = data.Length - from;
+            if (n > count - done) { n = count - done; }
+            NativeMemory.Copy(raw + (nint)done, (nint)data + (nint)from, n);
+            done = done + n; offset = offset + n; lo = lo + 1;
+        }
+        return done;
+    }
+}

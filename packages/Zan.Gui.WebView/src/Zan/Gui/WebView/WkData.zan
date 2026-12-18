@@ -1,0 +1,195 @@
+#if MACOS
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Threading;
+using Zan.Gui;
+
+namespace Zan.Gui.WebView;
+
+internal static class WkData {
+    // Stable opaque UUID for each named persistent store. Older systems share a
+    // non-persistent store only between live views of the same name.
+    static Dict<string, nint> stores = new Dict<string, nint>();
+    static Dict<string, int> counts = new Dict<string, int>();
+    static nint Id(string name) {
+        nint hash = Interop.Symbol(Interop.Load("/usr/lib/libSystem.B.dylib"), "CC_SHA256");
+        nint data = Wk.One(Wk.Str("Zan.Gui.WebView/" + name), "dataUsingEncoding:", (nint)4);
+        if (hash == 0 || data == 0) { return (nint)0; }
+        nint bytes = NativeMemory.Alloc(32);
+        if (bytes == 0) { return (nint)0; }
+        try {
+            NativeMemory.InvokeWithCC<nint>("c", hash, Wk.Send(data, "bytes"), (int)Wk.Send(data, "length"), bytes);
+            Span<byte> digest = new Span<byte>(bytes, 32);
+            digest[6] = (byte)((digest[6] & 15) | 128);
+            digest[8] = (byte)((digest[8] & 63) | 128);
+            return Wk.Send(Wk.One(Wk.Send(Wk.Class("NSUUID"), "alloc"), "initWithUUIDBytes:", bytes), "autorelease");
+        } finally { NativeMemory.Free(bytes); }
+    }
+    public static nint Configure(nint cfg, string name, WebView owner) {
+        nint cls = Wk.Class("WKWebsiteDataStore");
+        nint store = Wk.Send(cfg, "websiteDataStore");
+        if (owner != null && (owner.Options.PrivateMode || (owner.Options.ProxyHost != "" && name == ""))) { store = Wk.Send(cls, "nonPersistentDataStore"); }
+        else if (name != null && name != "") {
+            if (WkData.stores.ContainsKey(name)) { store = WkData.stores[name]; }
+            else if (Wk.Has(cls, "dataStoreForIdentifier:")) {
+                nint id = WkData.Id(name);
+                if (id == 0) { return (nint)0; }
+                store = Wk.One(cls, "dataStoreForIdentifier:", id);
+            } else { store = Wk.Send(cls, "nonPersistentDataStore"); }
+        }
+        if (store == 0) { return (nint)0; }
+        Wk.One(cfg, "setWebsiteDataStore:", store);
+        if (owner != null && !WkPage.Configure(cfg, store, owner.Options)) { return (nint)0; }
+        return store;
+    }
+    public static void Observe(MacWebViewInstance v) {
+        WebView owner = v.Owner;
+        if (owner != null && !owner.Options.PrivateMode && owner.profileId != "") {
+            string name = owner.profileId;
+            v.StoreName = name;
+            WkData.stores[name] = v.Store;
+            WkData.counts[name] = WkData.counts.ContainsKey(name) ? WkData.counts[name] + 1 : 1;
+        }
+        if (v.CookieStore == 0) { return; }
+        Wk.One(v.CookieStore, "addObserver:", v.Delegate);
+        WkData.Refresh(v);
+    }
+    public static void Forget(MacWebViewInstance v) {
+        if (v.CookieStore != 0) { Wk.One(v.CookieStore, "removeObserver:", v.Delegate); }
+        string name = v.StoreName;
+        if (name != "" && WkData.counts.ContainsKey(name)) {
+            int n = WkData.counts[name] - 1;
+            if (n == 0) { WkData.stores.Remove(name); WkData.counts.Remove(name); }
+            else { WkData.counts[name] = n; }
+        }
+    }
+    public static void Refresh(MacWebViewInstance v) {
+        v.SnapshotVersion = v.SnapshotVersion + 1;
+        WkJob j = new WkJob(v.Handle, "snapshot");
+        j.Version = v.SnapshotVersion;
+        j.Start();
+    }
+    public static List<WebCookie> Filter(List<WebCookie> cookies, string url) {
+        if (url == null || url == "") { return cookies; }
+        List<WebCookie> result = new List<WebCookie>();
+        nint u = Wk.Url(url);
+        if (u == 0) { return result; }
+        string host = Wk.Read(u, "host");
+        string scheme = Wk.Read(u, "scheme");
+        string path = Wk.Read(Wk.Two(Wk.Class("NSURLComponents"), "componentsWithURL:resolvingAgainstBaseURL:", u, (nint)0), "percentEncodedPath");
+        if (host == "" || (scheme != "https" && scheme != "http")) { return result; }
+        if (path == "") { path = "/"; }
+        foreach (WebCookie c in cookies) {
+            if (c.Matches(host, path, scheme == "https")) { result.Add(c); }
+        }
+        return result;
+    }
+    public static string Header(List<WebCookie> cookies, bool details) {
+        string s = "";
+        foreach (WebCookie c in cookies) {
+            if (details) { s = s + c.name + "\t" + c.value + "\t" + c.domain + "\t" + c.path + "\n"; }
+            else { s = s + (s == "" ? "" : "; ") + c.name + "=" + c.value; }
+        }
+        return s;
+    }
+    public static void Set(MacWebViewInstance v, string url, string name, string value) {
+        if (v == null || v.CookieStore == 0 || name == null || name == "" || url == null) { return; }
+        WkJob j = new WkJob(v.Handle, "set", url, name);
+        j.Result = value != null ? value : "";
+        j.Start();
+    }
+    public static void Clear(MacWebViewInstance v, string scope) {
+        if (v == null) { return; }
+        WkJob j = new WkJob(v.Handle, "clear", scope);
+        j.Start();
+    }
+    static nint Types(string scope) {
+        nint types = Wk.Send(Wk.Class("WKWebsiteDataStore"), "allWebsiteDataTypes");
+        if (scope == "all") { return types; }
+        nint subset = Wk.Send(Wk.Class("NSMutableSet"), "set");
+        nint arr = Wk.Send(types, "allObjects");
+        for (int i = 0; i < (int)Wk.Send(arr, "count"); i = i + 1) {
+            nint item = Wk.One(arr, "objectAtIndex:", (nint)i);
+            string key = Wk.Text(item);
+            if ((scope == "cache" && key.IndexOf("Cache") >= 0) || (scope == "cookies" && key.IndexOf("Cookies") >= 0)
+                || (scope == "local" && key.IndexOf("LocalStorage") >= 0) || (scope == "indexed" && key.IndexOf("IndexedDB") >= 0)) { Wk.One(subset, "addObject:", item); }
+        }
+        return subset;
+    }
+    public static bool Issue(WkJob j, MacWebViewInstance v, nint b) {
+        WkJob.Single(b);
+        nint cls = Wk.Class("WKWebsiteDataStore");
+        if (j.Kind == "profiles") {
+            if (!Wk.Has(cls, "fetchAllDataStoreIdentifiers:")) { return false; }
+            Wk.One(cls, "fetchAllDataStoreIdentifiers:", b);
+        } else if (j.Kind == "removeProfile") {
+            if (j.Arg == "" || WkData.stores.ContainsKey(j.Arg) || !Wk.Has(cls, "removeDataStoreForIdentifier:completionHandler:")) { return false; }
+            nint id = WkData.Id(j.Arg);
+            if (id == 0) { return false; }
+            Wk.Two(cls, "removeDataStoreForIdentifier:completionHandler:", id, b);
+        } else if (j.Kind == "records" || j.Kind == "site") {
+            Wk.Two(v.Store, "fetchDataRecordsOfTypes:completionHandler:", WkData.Types("all"), b);
+        } else if (j.Kind == "clear") {
+            nint types = WkData.Types(j.Arg);
+            if (Wk.Send(types, "count") == 0) { return false; }
+            WkJob.Empty(b);
+            Wk.Three(v.Store, "removeDataOfTypes:modifiedSince:completionHandler:", types, Wk.Send(Wk.Class("NSDate"), "distantPast"), b);
+        } else if (v.CookieStore == 0) { return false; }
+        else if (j.Kind == "set") {
+            string name = j.Extra;
+            string value = j.Result;
+            if (name.IndexOf("=") >= 0 || name.IndexOf(";") >= 0 || value.IndexOf(";") >= 0 || (name + value).IndexOf("\r") >= 0 || (name + value).IndexOf("\n") >= 0) { return false; }
+            nint url = Wk.Url(j.Arg);
+            if (url == 0 || Wk.Send(url, "host") == 0) { return false; }
+            nint fields = Wk.Two(Wk.Class("NSDictionary"), "dictionaryWithObject:forKey:", Wk.Str(name + "=" + value + "; Path=/"), Wk.Str("Set-Cookie"));
+            nint arr = Wk.Two(Wk.Class("NSHTTPCookie"), "cookiesWithResponseHeaderFields:forURL:", fields, url);
+            if (Wk.Send(arr, "count") != 1) { return false; }
+            WkJob.Empty(b);
+            v.Writing = v.Writing + 1;
+            Wk.Two(v.CookieStore, "setCookie:completionHandler:", Wk.Send(arr, "firstObject"), b);
+        } else { Wk.One(v.CookieStore, "getAllCookies:", b); }
+        return true;
+    }
+    public static bool Complete(WkJob j, MacWebViewInstance v, nint arr) {
+        if (j.Kind == "set") {
+            v.Writing = v.Writing - 1;
+            if (v.Writing == 0) {
+                if (v.HtmlPending) { v.HtmlPending = false; MacWebView.LoadHtml(v.Handle, v.QueuedHtml, v.QueuedBase); }
+                else if (v.QueuedUrl != "") { string url = v.QueuedUrl; v.QueuedUrl = ""; MacWebView.Navigate(v.Handle, url); }
+            }
+            return true;
+        }
+        if (j.Kind == "clear") { return true; }
+        if (j.Kind == "removeProfile") { return arr == 0; }
+        if (arr == 0) { return false; }
+        int count = (int)Wk.Send(arr, "count");
+        for (int i = 0; i < count; i = i + 1) {
+            nint item = Wk.One(arr, "objectAtIndex:", (nint)i);
+            if (j.Kind == "profiles") { j.Items.Add(Wk.Read(item, "UUIDString")); continue; }
+            if (j.Kind == "records" || j.Kind == "site") {
+                string site = Wk.Read(item, "displayName");
+                j.Items.Add(site);
+                if (j.Kind == "site" && site == j.Arg && site != "") {
+                    Wk.Three(v.Store, "removeDataOfTypes:forDataRecords:completionHandler:", WkData.Types("all"), Wk.One(Wk.Class("NSArray"), "arrayWithObject:", item), (nint)0);
+                }
+                continue;
+            }
+            WebCookie c = new WebCookie(Wk.Read(item, "name"), Wk.Read(item, "value"), Wk.Read(item, "domain"), Wk.Read(item, "path"));
+            c.isHttpOnly = Wk.Bool(item, "isHTTPOnly"); c.isSecure = Wk.Bool(item, "isSecure");
+            c.expires = Wk.Number(Wk.Send(item, "expiresDate"), "timeIntervalSince1970");
+            if (j.Kind == "delete" && j.Extra == c.name && j.Arg != "") {
+                List<WebCookie> single = new List<WebCookie>(); single.Add(c);
+                if (WkData.Filter(single, j.Arg).Count == 1) { Wk.Two(v.CookieStore, "deleteCookie:completionHandler:", item, (nint)0); }
+            }
+            j.Cookies.Add(c);
+        }
+        if (j.Kind == "snapshot" && j.Version == v.SnapshotVersion) {
+            v.Snapshot = j.Cookies;
+            if (j.Version > 1) { v.Events.Add(new WkEvent("cookies")); }
+        }
+        if (j.Kind == "cookies") { j.Cookies = WkData.Filter(j.Cookies, j.Arg); }
+        return true;
+    }
+}
+#endif

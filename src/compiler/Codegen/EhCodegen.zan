@@ -1,0 +1,375 @@
+using System;
+using Zan.Compiler.Llvm;
+
+namespace Zan.Compiler.Codegen;
+
+// Emits zero-SJLJ, zero-table-bloat Error-Return Channel exception handling backed by
+// CoreEh.zan thread-local CoreEhTls { nint CurrentExc, nint PendingExc, int TryDepth }:
+// PendingExc at [+ptr], TryDepth at [+2*ptr] ([+8]/[+16] on 64-bit, [+4]/[+8] on wasm32).
+// No _setjmp/longjmp, no module-global @zan_eh_top, no volatile locals.
+public class EhCodegen {
+    public const ulong OffCurrentExc = 0UL;
+    private ulong OffPendingExc;
+    private ulong OffTryDepth;
+
+    private LlvmContext ctx;
+    private LlvmModule mod;
+    private RuntimeDeclTable rt;
+    private VTableBuilder vtables;
+    private bool isWindows;
+    /// Set when codegen owns every CoreEhTls access in the module (see MirCodegen).
+    public TbaaBuilder Tbaa;
+
+    /// <summary>Byte offset of CoreEhTls.PendingExc for a target pointer size.</summary>
+    public static ulong PendingExcOffset(int ptrSize) {
+        return (ulong)ptrSize;
+    }
+
+    public EhCodegen(LlvmContext ctx, LlvmModule mod, RuntimeDeclTable rt, bool isWindows, int ptrSize) {
+        this.OffPendingExc = EhCodegen.PendingExcOffset(ptrSize);
+        this.OffTryDepth = (ulong)(2 * ptrSize);
+        this.ctx = ctx;
+        this.mod = mod;
+        this.rt = rt;
+        this.vtables = null;
+        this.isWindows = isWindows;
+    }
+
+    public void SetVTables(VTableBuilder vt) {
+        this.vtables = vt;
+    }
+
+    public void EnsureGlobalsAndHelpers(LlvmBuilder builder) {
+        // Error-return channel uses CoreEh.zan FLS/pthread_key TLS directly; no module globals needed.
+    }
+
+    // Fetches thread-local &CoreEhTls once at function entry.
+    public nint EmitGetTlsPtr(LlvmBuilder builder) {
+        nint fnTy = 0;
+        nint fnVal = this.rt.GetEhTlsGet(out fnTy);
+        if (this.TlsCache) {
+            fnVal = this.GetTlsCachedFn(builder, fnTy, fnVal);
+            fnTy = this.tlsCachedTy;
+        }
+        nint[] args = new nint[0];
+        nint call = builder.BuildCall2(fnTy, fnVal, args, "eh.tls");
+        // Same contract as the zan_eh_tls_get declaration (RuntimeDeclTable): one pointer per
+        // thread, so the call may be CSE'd and hoisted (also when the runtime's own definition
+        // is in the module, or the callee is the cache helper whose store is invisible here).
+        this.mod.AddValueAttr(call, 0xFFFFFFFFU, "nounwind", 0UL, true);
+        this.mod.AddValueAttr(call, 0xFFFFFFFFU, "willreturn", 0UL, true);
+        this.mod.AddValueAttr(call, 0xFFFFFFFFU, "memory", 0UL, true);
+        return call;
+    }
+
+    /// Darwin/Linux (not Android/OHOS emutls, not Windows FLS, not wasm32): the block address is
+    /// cached in a native thread_local, so the per-call lookup is a TLS load and a null test
+    /// instead of zan_eh_tls_get -> pthread_getspecific. CoreEh.EhTlsExit parks exited threads'
+    /// blocks instead of freeing them on these targets, so a cached address never dangles.
+    public bool TlsCache;
+    /// Apple arm64 with the runtime in this module: the cache helper reads the block straight
+    /// from the thread's pthread TSD slot (`mrs tpidrro_el0` + loads, key from the runtime's
+    /// zan_eh_tls_keyp1) instead of a Mach-O thread_local, which costs a TLV call per access.
+    public bool DarwinTsdDirect;
+    private nint tlsCachedFn;
+    private nint tlsCachedTy;
+
+    private nint GetTlsCachedFn(LlvmBuilder builder, nint slowTy, nint slowFn) {
+        if (this.tlsCachedFn != 0) { return this.tlsCachedFn; }
+        nint ptrTy = this.ctx.PtrType();
+        if (this.DarwinTsdDirect) {
+            nint direct = this.BuildDarwinTsdCachedFn(builder, slowTy, slowFn);
+            if (direct != 0) { return direct; }
+        }
+        nint cache = this.mod.AddGlobal(ptrTy, "zan_eh_tls_cache");
+        this.mod.SetInitializer(cache, this.ctx.ConstPointerNull(ptrTy));
+        this.mod.SetLinkage(cache, LlvmLinkage.Internal);
+        this.mod.SetAlignment(cache, 8U);
+        this.mod.SetThreadLocal(cache, true);
+
+        this.tlsCachedTy = this.ctx.FunctionType(ptrTy, new nint[0], false);
+        nint fn = this.mod.AddFunction("zan_eh_tls_cached", this.tlsCachedTy);
+        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        this.mod.AddFunctionAttr(fn, "nounwind");
+        // Stays a call (memory(none) at the call site) through the main pipeline so GVN/LICM merge
+        // and hoist it like the plain runtime call; ClosureInliner inlines it afterwards.
+        this.mod.AddFunctionAttr(fn, "noinline");
+        nint savedBb = builder.GetInsertBlock();
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        nint slowBb = this.mod.AppendBasicBlock(fn, "slow");
+        nint hitBb = this.mod.AppendBasicBlock(fn, "hit");
+        builder.PositionAtEnd(entryBb);
+        nint cur = builder.BuildLoad2(ptrTy, cache, "c");
+        nint isNull = builder.BuildICmp(LlvmIntPredicate.Eq, cur, this.ctx.ConstPointerNull(ptrTy), "miss");
+        builder.BuildCondBr(isNull, slowBb, hitBb);
+        builder.PositionAtEnd(hitBb);
+        builder.BuildRet(cur);
+        builder.PositionAtEnd(slowBb);
+        nint got = builder.BuildCall2(slowTy, slowFn, new nint[0], "p");
+        builder.BuildStore(got, cache);
+        builder.BuildRet(got);
+        if (savedBb != 0) { builder.PositionAtEnd(savedBb); }
+        this.tlsCachedFn = fn;
+        return fn;
+    }
+
+    private nint BuildDarwinTsdCachedFn(LlvmBuilder builder, nint slowTy, nint slowFn) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i64Ty = this.ctx.Int64Type();
+        nint keyFn = this.mod.GetNamedFunction("zan_eh_tls_keyp1");
+        if (keyFn == 0) { return 0; }
+        nint keyTy = this.ctx.FunctionType(i64Ty, new nint[0], false);
+        nint readTy = 0;
+        nint readFn = this.mod.GetIntrinsic("llvm.read_register", new nint[] { i64Ty }, out readTy);
+        if (readFn == 0 || readTy == 0) { return 0; }
+        nint regName = this.ctx.MetadataAsValue(this.ctx.MDNode(new nint[] { this.ctx.MDString("tpidrro_el0") }));
+        if (regName == 0) { return 0; }
+
+        this.tlsCachedTy = this.ctx.FunctionType(ptrTy, new nint[0], false);
+        nint fn = this.mod.AddFunction("zan_eh_tls_cached", this.tlsCachedTy);
+        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        this.mod.AddFunctionAttr(fn, "nounwind");
+        this.mod.AddFunctionAttr(fn, "noinline");
+        nint savedBb = builder.GetInsertBlock();
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        nint tsdBb = this.mod.AppendBasicBlock(fn, "tsd");
+        nint slowBb = this.mod.AppendBasicBlock(fn, "slow");
+        nint hitBb = this.mod.AppendBasicBlock(fn, "hit");
+        builder.PositionAtEnd(entryBb);
+        nint kp1 = builder.BuildCall2(keyTy, keyFn, new nint[0], "kp1");
+        nint zero64 = this.ctx.ConstInt(i64Ty, 0UL, false);
+        builder.BuildCondBr(builder.BuildICmp(LlvmIntPredicate.Eq, kp1, zero64, "nokey"), slowBb, tsdBb);
+        builder.PositionAtEnd(tsdBb);
+        nint key = builder.BuildSub(kp1, this.ctx.ConstInt(i64Ty, 1UL, false), "key");
+        nint tsd = builder.BuildIntToPtr(builder.BuildCall2(readTy, readFn, new nint[] { regName }, "tsd"), ptrTy, "tsd.p");
+        nint cur = builder.BuildLoad2(ptrTy, builder.BuildInBoundsGep2(ptrTy, tsd, new nint[] { key }, "slot"), "c");
+        builder.BuildCondBr(builder.BuildICmp(LlvmIntPredicate.Eq, cur, this.ctx.ConstPointerNull(ptrTy), "miss"), slowBb, hitBb);
+        builder.PositionAtEnd(hitBb);
+        builder.BuildRet(cur);
+        builder.PositionAtEnd(slowBb);
+        builder.BuildRet(builder.BuildCall2(slowTy, slowFn, new nint[0], "p"));
+        if (savedBb != 0) { builder.PositionAtEnd(savedBb); }
+        this.tlsCachedFn = fn;
+        return fn;
+    }
+
+    // Adjusts tls->TryDepth at [+2*ptr] by delta (+1 on TryEnter, -1 on EhPop/LandingPad), clamped >= 0.
+    public void EmitTryDepthDelta(LlvmBuilder builder, nint tlsPtr, int delta) {
+        if (tlsPtr == 0) { return; }
+        nint i32Ty = this.ctx.Int32Type();
+        nint[] idx = new nint[1];
+        idx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), OffTryDepth, false);
+        nint depthPtr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), tlsPtr, idx, "eh.dp");
+        nint cur = builder.BuildLoad2(i32Ty, depthPtr, "eh.d");
+        this.TagTls(builder, cur);
+        nint next = builder.BuildAdd(cur, this.ctx.ConstInt(i32Ty, (ulong)(long)delta, true), "eh.dn");
+        if (delta < 0) {
+            nint zero = this.ctx.ConstInt(i32Ty, 0UL, false);
+            nint isNeg = builder.BuildICmp(LlvmIntPredicate.Slt, next, zero, "eh.dneg");
+            next = builder.BuildSelect(isNeg, zero, next, "eh.dc");
+        }
+        this.TagTls(builder, builder.BuildStore(next, depthPtr));
+    }
+
+    private void TagTls(LlvmBuilder builder, nint inst) {
+        if (this.Tbaa != null) { this.Tbaa.AttachEhTls(builder, inst); }
+    }
+
+    // Clears tls->PendingExc at [+ptr] upon entering a catch/finally LandingPad (CurrentExc stays retained).
+    public void EmitClearPending(LlvmBuilder builder, nint tlsPtr) {
+        if (tlsPtr != 0) {
+            nint[] idx = new nint[1];
+            idx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), OffPendingExc, false);
+            nint pendPtr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), tlsPtr, idx, "eh.pp");
+            this.TagTls(builder, builder.BuildStore(this.ctx.ConstPointerNull(this.ctx.PtrType()), pendPtr));
+            return;
+        }
+        nint fnTy = 0;
+        nint fnVal = this.rt.GetEhPendingClear(out fnTy);
+        nint[] args = new nint[0];
+        builder.BuildCall2(fnTy, fnVal, args, "");
+    }
+
+    // Clears local error-return slot (%eh.err = null).
+    public void EmitClearErrSlot(LlvmBuilder builder, nint errSlot) {
+        if (errSlot == 0) { return; }
+        builder.BuildStore(this.ctx.ConstPointerNull(this.ctx.PtrType()), errSlot);
+    }
+
+    // Sets CoreEhTls.CurrentExc (retained) without writing PendingExc (error travels in err_out).
+    public void EmitSetCurrentOnly(LlvmBuilder builder, nint excPtr) {
+        nint fnTy = 0;
+        nint fnVal = this.rt.GetEhCurrentSet(out fnTy);
+        nint[] args = new nint[1];
+        args[0] = excPtr != 0 ? excPtr : this.ctx.ConstPointerNull(this.ctx.PtrType());
+        builder.BuildCall2(fnTy, fnVal, args, "");
+    }
+
+    // Records excPtr into CoreEhTls.CurrentExc (retained) and CoreEhTls.PendingExc.
+    public void EmitSetPending(LlvmBuilder builder, nint excPtr) {
+        nint fnTy = 0;
+        nint fnVal = this.rt.GetEhPendingSet(out fnTy);
+        nint[] args = new nint[1];
+        args[0] = excPtr != 0 ? excPtr : this.ctx.ConstPointerNull(this.ctx.PtrType());
+        builder.BuildCall2(fnTy, fnVal, args, "");
+    }
+
+    // EmitSetPending plus a visible copy of the runtime's PendingExc store. The value is the one
+    // zan_eh_pending_set just wrote, but LLVM can now forward it to the caller's post-call check
+    // once the throwing callee is inlined: the throw edge folds straight into the unwind path
+    // instead of rejoining the loop, so loads in the loop body hoist past the inlined call.
+    // The TLS block is looked up at the store itself (zan_eh_tls_get is memory(none), so it CSEs
+    // with the function's own lookup) because out-of-line throw helpers are emitted while another
+    // function's cached TLS pointer is still current.
+    public void EmitSetPendingVisible(LlvmBuilder builder, nint excPtr) {
+        this.EmitSetPending(builder, excPtr);
+        if (excPtr == 0) { return; }
+        nint tlsPtr = this.EmitGetTlsPtr(builder);
+        nint[] idx = new nint[1];
+        idx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), OffPendingExc, false);
+        nint pendPtr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), tlsPtr, idx, "eh.sp");
+        this.TagTls(builder, builder.BuildStore(excPtr, pendPtr));
+    }
+
+    // Checks tls->PendingExc != null after a throwing call; branches to unwindBb on error,
+    // otherwise continues in a newly created continuation block.
+    public void EmitPendingCheck(LlvmBuilder builder, nint tlsPtr, nint curLlvmFn, nint unwindBb) {
+        if (tlsPtr == 0 || curLlvmFn == 0 || unwindBb == 0) { return; }
+        nint[] idx = new nint[1];
+        idx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), OffPendingExc, false);
+        nint pendPtr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), tlsPtr, idx, "eh.chk.p");
+        nint pend = builder.BuildLoad2(this.ctx.PtrType(), pendPtr, "eh.chk");
+        this.TagTls(builder, pend);
+        nint hasErr = builder.BuildICmp(
+            LlvmIntPredicate.Ne,
+            pend,
+            this.ctx.ConstPointerNull(this.ctx.PtrType()),
+            "eh.err"
+        );
+        nint contBb = this.mod.AppendBasicBlock(curLlvmFn, "eh.ok");
+        builder.BuildCondBr(hasErr, unwindBb, contBb);
+        builder.PositionAtEnd(contBb);
+    }
+
+    // Error-return channel check: reads caller's local %eh.err slot (no TLS lookup) and branches
+    // coldly to unwindBb if non-null; otherwise falls through to a fresh continuation block.
+    public void EmitErrSlotCheck(LlvmBuilder builder, nint errSlot, nint curLlvmFn, nint unwindBb, nint unlikelyMd) {
+        if (errSlot == 0 || curLlvmFn == 0 || unwindBb == 0) { return; }
+        nint exc = builder.BuildLoad2(this.ctx.PtrType(), errSlot, "eh.err.v");
+        nint hasErr = builder.BuildICmp(
+            LlvmIntPredicate.Ne,
+            exc,
+            this.ctx.ConstPointerNull(this.ctx.PtrType()),
+            "eh.haserr"
+        );
+        nint contBb = this.mod.AppendBasicBlock(curLlvmFn, "eh.ok");
+        nint br = builder.BuildCondBr(hasErr, unwindBb, contBb);
+        if (unlikelyMd != 0 && br != 0) {
+            builder.SetMetadata(br, this.ctx.GetMDKindID("prof"), unlikelyMd);
+        }
+        builder.PositionAtEnd(contBb);
+    }
+
+    // Bridge for calling a non-err_out throwing callee (extern / delegate / runtime) from a function:
+    // checks tls->PendingExc != null, and on error transfers PendingExc into errSlot and clears TLS PendingExc.
+    public void EmitPendingTransferToErrSlot(
+        LlvmBuilder builder,
+        nint tlsPtr,
+        nint errSlot,
+        nint curLlvmFn,
+        nint unwindBb,
+        nint unlikelyMd
+    ) {
+        if (tlsPtr == 0 || curLlvmFn == 0 || unwindBb == 0) { return; }
+        nint[] idx = new nint[1];
+        idx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), OffPendingExc, false);
+        nint pendPtr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), tlsPtr, idx, "eh.chk.p");
+        nint pend = builder.BuildLoad2(this.ctx.PtrType(), pendPtr, "eh.chk");
+        this.TagTls(builder, pend);
+        nint hasErr = builder.BuildICmp(
+            LlvmIntPredicate.Ne,
+            pend,
+            this.ctx.ConstPointerNull(this.ctx.PtrType()),
+            "eh.err"
+        );
+        nint contBb = this.mod.AppendBasicBlock(curLlvmFn, "eh.ok");
+        if (errSlot == 0) {
+            nint br0 = builder.BuildCondBr(hasErr, unwindBb, contBb);
+            if (unlikelyMd != 0 && br0 != 0) {
+                builder.SetMetadata(br0, this.ctx.GetMDKindID("prof"), unlikelyMd);
+            }
+            builder.PositionAtEnd(contBb);
+            return;
+        }
+        nint xferBb = this.mod.AppendBasicBlock(curLlvmFn, "eh.xfer");
+        nint br = builder.BuildCondBr(hasErr, xferBb, contBb);
+        if (unlikelyMd != 0 && br != 0) {
+            builder.SetMetadata(br, this.ctx.GetMDKindID("prof"), unlikelyMd);
+        }
+        builder.PositionAtEnd(xferBb);
+        this.TagTls(builder, builder.BuildStore(this.ctx.ConstPointerNull(this.ctx.PtrType()), pendPtr));
+        builder.BuildStore(pend, errSlot);
+        builder.BuildBr(unwindBb);
+        builder.PositionAtEnd(contBb);
+    }
+
+    // Returns i1 (tls->TryDepth > 0) for OOB/NRE soft-check inside try scopes.
+    public nint EmitCheckInTry(LlvmBuilder builder) {
+        nint tlsPtr = this.EmitGetTlsPtr(builder);
+        nint[] idx = new nint[1];
+        idx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), OffTryDepth, false);
+        nint depthPtr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), tlsPtr, idx, "oob.dp");
+        nint depth = builder.BuildLoad2(this.ctx.Int32Type(), depthPtr, "oob.d");
+        this.TagTls(builder, depth);
+        return builder.BuildICmp(
+            LlvmIntPredicate.Sgt,
+            depth,
+            this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false),
+            "oob.intry"
+        );
+    }
+
+    // Reports an unhandled exception at a process/thread top-level boundary (e.g. main).
+    public void EmitPanicUnhandled(LlvmBuilder builder, nint excPtr) {
+        nint argExc = excPtr != 0 ? excPtr : this.ctx.ConstPointerNull(this.ctx.PtrType());
+        if (this.vtables != null) {
+            nint vtPtr = this.vtables.EmitGetVTable(builder, argExc);
+            nint fnTy2 = 0;
+            nint fnVal2 = this.rt.GetEhPanicUnhandledVt(out fnTy2);
+            nint[] args2 = new nint[2];
+            args2[0] = argExc;
+            args2[1] = vtPtr;
+            builder.BuildCall2(fnTy2, fnVal2, args2, "");
+            builder.BuildUnreachable();
+            return;
+        }
+        nint fnTy = 0;
+        nint fnVal = this.rt.GetEhPanicUnhandled(out fnTy);
+        nint[] args = new nint[1];
+        args[0] = argExc;
+        builder.BuildCall2(fnTy, fnVal, args, "");
+        builder.BuildUnreachable();
+    }
+
+    // At top-level entry (main), checks whether a pending uncaught exception escaped and panics if so.
+    public void EmitCheckPendingAndPanic(LlvmBuilder builder, nint curLlvmFn) {
+        nint fnTy = 0;
+        nint fnVal = this.rt.GetEhPendingGet(out fnTy);
+        nint[] args = new nint[0];
+        nint pend = builder.BuildCall2(fnTy, fnVal, args, "main.eh.p");
+        nint hasErr = builder.BuildICmp(
+            LlvmIntPredicate.Ne,
+            pend,
+            this.ctx.ConstPointerNull(this.ctx.PtrType()),
+            "main.eh.has"
+        );
+        nint panicBb = this.mod.AppendBasicBlock(curLlvmFn, "main.eh.panic");
+        nint okBb = this.mod.AppendBasicBlock(curLlvmFn, "main.eh.ok");
+        builder.BuildCondBr(hasErr, panicBb, okBb);
+
+        builder.PositionAtEnd(panicBb);
+        this.EmitPanicUnhandled(builder, pend);
+
+        builder.PositionAtEnd(okBb);
+    }
+}

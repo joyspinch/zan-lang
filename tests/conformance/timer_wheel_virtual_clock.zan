@@ -1,0 +1,141 @@
+using System;
+using System.Runtime.InteropServices;
+
+class Program {
+    [DllImport("crt", EntryPoint = "zan_timer_virtual_enable")]
+    static extern void VirtualEnable(long startUs);
+
+    [DllImport("crt", EntryPoint = "zan_timer_virtual_advance_us")]
+    static extern long VirtualAdvanceUs(long deltaUs);
+
+    [DllImport("crt", EntryPoint = "zan_timer_virtual_disable")]
+    static extern void VirtualDisable();
+
+    [DllImport("crt", EntryPoint = "zan_timer_after_ctx")]
+    static extern long TimerAfterCtx(long delayMs, nint cb, nint arg);
+
+    [DllImport("crt", EntryPoint = "zan_timer_cancel_ctx")]
+    static extern int TimerCancelCtx(long id);
+
+    [DllImport("crt", EntryPoint = "zan_timer_dispatch_due")]
+    static extern long TimerDispatchDue();
+
+    [DllImport("crt", EntryPoint = "zan_timer_next_timeout")]
+    static extern long TimerNextTimeout();
+
+    [DllImport("crt", EntryPoint = "zan_timer_pending")]
+    static extern long TimerPending();
+
+    [DllImport("crt", EntryPoint = "zan_timer_list_count")]
+    static extern long TimerListCount();
+
+    [DllImport("crt", EntryPoint = "zan_timer_clear_all")]
+    static extern long TimerClearAll();
+
+    static long s_firedCount = 0L;
+    static long s_firedOrderHash = 0L;
+    static long s_lastTag = -1L;
+    static int s_orderOk = 1;
+
+    [UnmanagedCallersOnly]
+    static void OnOrderedTimer(nint arg) {
+        long tag = (long)arg;
+        if (tag < s_lastTag) {
+            s_orderOk = 0;
+        }
+        s_lastTag = tag;
+        s_firedCount++;
+        s_firedOrderHash = s_firedOrderHash * 31L + tag;
+    }
+
+    [UnmanagedCallersOnly]
+    static void OnBulkTimer(nint arg) {
+        s_firedCount += (long)arg;
+    }
+
+    static void Main() {
+        // 1. Test tricky L0/L1 boundary cascade (tick=60, L0 due=120, L1 slot 1 due=124)
+        // plus all 6 timing wheel levels + overflow (> 2.17 years) in <1ms using virtual clock!
+        VirtualEnable(60000L); // tick = 60ms
+
+        nint orderedCb = NativeMemory.FunctionPointer(OnOrderedTimer);
+        nint bulkCb = NativeMemory.FunctionPointer(OnBulkTimer);
+
+        // Insert out-of-order across all 6 wheel levels + overflow
+        long[] delays = new long[] {
+            70000000000L, // overflow (> 64^6 ms ~ 2.17 years)
+            1073741824L,  // L5 (~12.4 days)
+            16777216L,    // L4 (~4.7 hours)
+            262144L,      // L3 (~4.4 min)
+            4096L,        // L2 (~4.1s)
+            128L,         // L1
+            64L,          // L1 slot 1 (dueTick=124 -> cascades at tick=64 while L0 has due=120!)
+            60L,          // L0 (dueTick=120)
+            1L            // L0 (dueTick=61)
+        };
+        long[] tags = new long[] { 9L, 8L, 7L, 6L, 5L, 4L, 3L, 2L, 1L };
+
+        for (int i = 0; i < delays.Length; i++) {
+            long id = TimerAfterCtx(delays[i], orderedCb, (nint)tags[i]);
+            if (id <= 0L) {
+                VirtualDisable();
+                Console.WriteLine("FAIL_INSERT");
+                return;
+            }
+        }
+
+        // Next timeout should be 1ms (dueTick=61 - now=60)
+        long firstTo = TimerNextTimeout();
+
+        // Advance specifically to tick=100 (past cascade boundary 64, before due=120 and due=124)
+        VirtualAdvanceUs(40000L); // now = 100ms
+        TimerDispatchDue();       // should fire tag 1 (due=61) and cascade L1 slot 1 (due=124)
+        long after100 = s_firedCount;
+        long nextAt100 = TimerNextTimeout(); // should be 20ms (due=120)
+
+        // Advance to 120ms -> fires tag 2; then to 124ms -> fires tag 3!
+        VirtualAdvanceUs(20000L); // now = 120ms
+        TimerDispatchDue();
+        long after120 = s_firedCount;
+
+        VirtualAdvanceUs(4000L);  // now = 124ms
+        TimerDispatchDue();
+        long after124 = s_firedCount;
+
+        // Jump through the remaining levels up to >70B ms
+        VirtualAdvanceUs(70000000000L * 1000L);
+        TimerDispatchDue();
+
+        long multiLevelFired = s_firedCount;
+        long multiLevelOrder = (long)s_orderOk;
+        long multiLevelPending = TimerPending();
+
+        // 2. Bulk O(1) insert + cancel + fire stress (10,000 timers, cancel all even indices)
+        s_firedCount = 0L;
+        long[] ids = new long[10000];
+        for (int i = 0; i < 10000; i++) {
+            long d = (long)(1 + (i % 5000));
+            ids[i] = TimerAfterCtx(d, bulkCb, (nint)1L);
+        }
+        long afterBulkInsert = TimerListCount();
+        int cancelled = 0;
+        for (int i = 0; i < 10000; i += 2) {
+            cancelled += TimerCancelCtx(ids[i]);
+        }
+        long afterCancelCount = TimerListCount();
+
+        VirtualAdvanceUs(6000L * 1000L);
+        TimerDispatchDue();
+
+        long bulkFired = s_firedCount;
+        long finalPending = TimerPending();
+        long finalList = TimerListCount();
+
+        // Always restore real clock before exiting
+        VirtualDisable();
+
+        Console.WriteLine($"firstTo={firstTo} at100={after100}/{nextAt100} at120={after120} at124={after124}");
+        Console.WriteLine($"levels={multiLevelFired} order={multiLevelOrder} pending={multiLevelPending}");
+        Console.WriteLine($"bulk={afterBulkInsert}->{afterCancelCount} cancelled={cancelled} fired={bulkFired} rem={finalPending}/{finalList}");
+    }
+}

@@ -1,0 +1,185 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+
+namespace Zan.Compiler.Driver;
+
+/// <summary>
+/// Pure-Zan local package installer for `--package-install <dir> --package-name <name>
+/// [--package-scope project|global] [--package-project <dir>]`.
+/// </summary>
+public class PackageInstaller {
+    private static bool IsSafeComponent(string s) {
+        if (s == null || s.Length == 0 || s == "." || s == "..") { return false; }
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c == 47 || c == 92 || c == 58 || c < 32) { return false; }
+        }
+        return true;
+    }
+
+    private static string ParseManifestValue(string line, string key) {
+        string t = line.Trim();
+        if (!t.StartsWith(key)) { return ""; }
+        string rest = t.Substring(key.Length, t.Length - key.Length).Trim();
+        if (!rest.StartsWith("=")) { return ""; }
+        rest = rest.Substring(1, rest.Length - 1).Trim();
+        if (rest.Length >= 2 && rest.StartsWith("\"") && rest.EndsWith("\"")) {
+            return rest.Substring(1, rest.Length - 2);
+        }
+        return rest;
+    }
+
+    private static bool ReadManifest(string manifestPath, out string name, out bool hasVersion) {
+        name = "";
+        hasVersion = false;
+        if (!File.Exists(manifestPath)) { return false; }
+        string content = File.ReadAllText(manifestPath);
+        if (content == null) { return false; }
+        List<string> lines = content.Split("\n");
+        bool inRoot = true;
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string t = lines[i].Trim();
+            if (t.Length == 0 || t.StartsWith("#")) { continue; }
+            if (t.StartsWith("[")) {
+                inRoot = (t == "[package]");
+                continue;
+            }
+            if (!inRoot) { continue; }
+            string vName = PackageInstaller.ParseManifestValue(t, "name");
+            if (vName.Length > 0) { name = vName; }
+            string vVer = PackageInstaller.ParseManifestValue(t, "version");
+            if (vVer.Length > 0) { hasVersion = true; }
+        }
+        return name.Length > 0;
+    }
+
+    private static string GlobalStoreDir() {
+        if (OperatingSystem.IsWindows()) {
+            string local = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+            return (local != null && local.Length > 0) ? (local.Replace("\\", "/") + "/Zan/packages") : "";
+        }
+        string xdg = Environment.GetEnvironmentVariable("XDG_DATA_HOME");
+        if (xdg != null && xdg.Length > 0) { return xdg + "/zan/packages"; }
+        string home = Environment.GetEnvironmentVariable("HOME");
+        return (home != null && home.Length > 0) ? (home + "/.local/share/zan/packages") : "";
+    }
+
+    private static bool CopyTree(string srcDir, string dstDir, int depth) {
+        if (depth > 32) { return false; }
+        try {
+            if (!Directory.Exists(dstDir)) {
+                Directory.CreateDirectory(dstDir);
+            }
+            List<string> files = Directory.GetFiles(srcDir, "*", false);
+            for (int i = 0; i < files.Count; i = i + 1) {
+                string f = files[i];
+                string fname = Path.GetFileName(f);
+                if (fname == null || fname.Length == 0 || fname == "." || fname == "..") { continue; }
+                string dstFile = dstDir + "/" + fname;
+                byte[] bytes = File.ReadAllBytes(f);
+                File.WriteAllBytes(dstFile, bytes);
+            }
+            List<string> dirs = Directory.GetDirectoryPaths(srcDir);
+            for (int i = 0; i < dirs.Count; i = i + 1) {
+                string d = dirs[i];
+                string dname = Path.GetFileName(d);
+                if (dname == null || dname.Length == 0 || dname == "." || dname == "..") { continue; }
+                if (!PackageInstaller.CopyTree(d, dstDir + "/" + dname, depth + 1)) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (Exception) {
+            return false;
+        }
+    }
+
+    private static void RemoveTreeQuiet(string dir) {
+        try {
+            if (Directory.Exists(dir)) {
+                Directory.DeleteRecursive(dir);
+            }
+        } catch (Exception) {
+        }
+    }
+
+    public static int Run(CompileOptions opts) {
+        string srcDir = opts.PackageInstallDir != null ? opts.PackageInstallDir.Replace("\\", "/") : "";
+        string pkgName = opts.PackageName != null ? opts.PackageName : "";
+        string scope = (opts.PackageScope != null && opts.PackageScope.Length > 0) ? opts.PackageScope.ToLower() : "project";
+        string projDir = opts.PackageProject != null ? opts.PackageProject.Replace("\\", "/") : "";
+
+        if (srcDir.Length == 0 || !PackageInstaller.IsSafeComponent(pkgName) || !Directory.Exists(srcDir)) {
+            Console.ErrorWriteLine("ZANPKG_STATUS action=install status=invalid_source");
+            return 1;
+        }
+        string manifestPath = srcDir + "/zan.pkg";
+        string mName = "";
+        bool hasVer = false;
+        if (!PackageInstaller.ReadManifest(manifestPath, out mName, out hasVer) || mName != pkgName) {
+            Console.ErrorWriteLine("ZANPKG_STATUS action=install status=invalid_manifest package=" + pkgName);
+            return 1;
+        }
+        if (!hasVer) {
+            Console.ErrorWriteLine("ZANPKG_STATUS action=install status=missing_version package=" + pkgName);
+            return 1;
+        }
+        bool hasSrc = Directory.Exists(srcDir + "/src");
+        bool hasStdlib = Directory.Exists(srcDir + "/stdlib");
+        if (!hasSrc && !hasStdlib) {
+            Console.ErrorWriteLine("ZANPKG_STATUS action=install status=no_stdlib_layout package=" + pkgName);
+            return 1;
+        }
+
+        string store = "";
+        if (scope == "global") {
+            store = PackageInstaller.GlobalStoreDir();
+            if (store.Length == 0) {
+                Console.ErrorWriteLine("ZANPKG_STATUS action=install status=no_global_store package=" + pkgName);
+                return 1;
+            }
+        } else {
+            scope = "project";
+            if (projDir.Length == 0) {
+                Console.ErrorWriteLine("ZANPKG_STATUS action=install status=no_project package=" + pkgName);
+                return 1;
+            }
+            store = projDir + "/.zan-packages";
+        }
+
+        try {
+            if (!Directory.Exists(store)) {
+                Directory.CreateDirectory(store);
+            }
+        } catch (Exception) {
+            Console.ErrorWriteLine("ZANPKG_STATUS action=install status=io_error package=" + pkgName);
+            return 1;
+        }
+
+        string dst = store + "/" + pkgName;
+        if (Directory.Exists(dst)) {
+            Console.ErrorWriteLine("ZANPKG_STATUS action=install status=exists package=" + pkgName);
+            return 1;
+        }
+
+        string stage = store + "/." + pkgName + ".tmp";
+        PackageInstaller.RemoveTreeQuiet(stage);
+        if (!PackageInstaller.CopyTree(srcDir, stage, 0)) {
+            PackageInstaller.RemoveTreeQuiet(stage);
+            Console.ErrorWriteLine("ZANPKG_STATUS action=install status=unsafe_or_io package=" + pkgName);
+            return 1;
+        }
+
+        try {
+            File.Move(stage, dst, false);
+        } catch (Exception) {
+            PackageInstaller.RemoveTreeQuiet(stage);
+            Console.ErrorWriteLine("ZANPKG_STATUS action=install status=io_error package=" + pkgName);
+            return 1;
+        }
+
+        Console.ErrorWriteLine("ZANPKG_STATUS action=install status=installed package=" + pkgName + " scope=" + scope);
+        return 0;
+    }
+}

@@ -1,0 +1,122 @@
+using System;
+using Zan.Gui;
+namespace Zan.Gui.Core;
+
+// One attachment to an App. The loop keeps the attachment alive, never the
+// control. Only detachment/stop retires it. Visibility is evaluated separately.
+public class NativeWindowEntry : AppLoopParticipant, AppLoopStopped {
+    internal weak App hostApp;
+    private weak AppLoopRegistration ticket;
+    public weak Control box;
+    public bool retired;
+    public bool shown;
+    bool boxOwned;
+    int x;
+    int y;
+    int width;
+    int height;
+    bool hiddenRequested;
+
+    internal void Mount(App app, Control owner) {
+        if (hostApp != null || retired) { throw new InvalidOperationException("Expected a fresh native window entry"); }
+        hostApp = app;
+        this.AttachBox(owner);
+        ticket = app.RegisterLoopParticipant(app, this);
+    }
+    public int NextDeadline() { return -1; }
+    public void Tick(App app, int now) { this.Prepare(app); }
+    public void Stopped(App app) { this.Retire(app); }
+    public virtual void WakeHost() { if (ticket != null) { ticket.Reschedule(); } }
+
+    public void SetBounds(int px, int py, int pw, int ph) {
+        bool changed = x != px || y != py || width != pw || height != ph || hiddenRequested;
+        x = px; y = py; width = pw; height = ph;
+        hiddenRequested = false;
+        shown = pw > 0 && ph > 0 && !BoxBlockedByModal(hostApp);
+        if (changed) { this.WakeHost(); }
+    }
+
+    public void AttachBox(Control owner) { box = owner; boxOwned = true; }
+
+    bool BoxBlockedByModal(App app) {
+        return app != null && app.overlayHost != null && app.overlayHost.BlocksModalInput(app, box);
+    }
+
+    protected bool Current(App app) {
+        if (retired || app == null || app != hostApp || !app.isRunning) { return false; }
+        Control owner = box;
+        if (!boxOwned) { shown = !hiddenRequested && width > 0 && height > 0; return true; }
+        if (owner == null || owner.app != app) { return false; }
+        // Modal input masks do not remove a hosted native endpoint. Structural
+        // membership still rejects a removed/replaced root with an App binding.
+        Control root = app.rootControl;
+        if (root == null || !root.ContainsHostedControl(owner)) {
+            root = app.overlayHost != null ? app.overlayHost.HostedRoot(owner) : null;
+            if (root == null) { return false; }
+        }
+        x = owner.bx; y = owner.by; width = owner.bw; height = owner.bh;
+        shown = !hiddenRequested && width > 0 && height > 0;
+        Control node = owner;
+        while (node != null) {
+            if (!node.StyleVisible() || node.bw <= 0 || node.bh <= 0) { shown = false; }
+            node = node.parent;
+        }
+        // Input exclusion changes native surface eligibility, never ownership.
+        if (!root.ContainsInputControl(owner) || BoxBlockedByModal(app)) { shown = false; }
+        return true;
+    }
+
+    public bool IsCurrent(App app) { return Current(app); }
+
+    public virtual bool HasEndpoint() { return true; }
+    public virtual void PrepareEndpoint(App app, int px, int py, int pw, int ph) { }
+    public virtual void ApplyClip(string spec) { }
+    // Return false if the platform cannot separate native hit testing from
+    // visibility. Suppress that surface while input belongs to a popup.
+    public virtual bool SetInputEnabled(bool enabled) { return false; }
+    internal void Present(string spec) {
+        App app = hostApp;
+        if (app == null || retired) { return; }
+        if (hiddenRequested || (boxOwned && (!Current(app) || !shown))) { spec = ""; }
+        bool blocked = app.overlayHost != null && app.overlayHost.BlocksNativeInput(box);
+        bool input = spec != "" && !blocked && (box == null || !box.IsDisabled());
+        if (!this.SetInputEnabled(input) && !input) { spec = ""; }
+        if (!retired) { this.ApplyClip(spec); }
+    }
+    public virtual void HideEndpoint() { this.ApplyClip(""); }
+    public virtual void RetireEndpoint(App app) { this.HideEndpoint(); }
+    public virtual void BeforePrepare() { }
+
+    public bool Prepare(App app) {
+        if (!Current(app) || !HasEndpoint()) { Retire(app); return false; }
+        if (!shown) { Hide(); return true; }
+        this.BeforePrepare();
+        if (!retired) { PrepareEndpoint(app, x, y, width, height); }
+        return !retired;
+    }
+
+    public void RegisterLayer(App app, int px, int py, int pw, int ph) {
+        if (app == null || retired || hostApp != app || hiddenRequested) { return; }
+        if (boxOwned && (!Current(app) || !shown)) { return; }
+        NativeLayer.RegisterWindow(app, this, px, py, pw, ph);
+    }
+
+    public void RequestHide() { hiddenRequested = true; }
+    public void RequestShow() { hiddenRequested = false; }
+
+    public void Hide() {
+        bool requested = hiddenRequested;
+        try { this.SetInputEnabled(false); HideEndpoint(); }
+        finally { hiddenRequested = requested; }
+    }
+
+    public void Retire(App app) {
+        if (retired) { return; }
+        retired = true;
+        shown = false;
+        NativeLayer.ForgetWindow(this);
+        if (ticket != null) { ticket.Invalidate(); }
+        try { RetireEndpoint(hostApp != null ? hostApp : app); }
+        finally { box = null; hostApp = null; }
+    }
+}

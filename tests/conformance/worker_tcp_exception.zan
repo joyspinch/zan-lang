@@ -1,0 +1,73 @@
+using System;
+using System.Threading;
+using Zan.Net;
+using Zan.Net.Sockets;
+
+class Program {
+    static AtomicInt opens = new AtomicInt(0);
+    static AtomicInt closes = new AtomicInt(0);
+
+    static async void Open(Connection conn) {
+        if (opens.Increment() == 1) { throw new FormatException("open"); }
+    }
+
+    static async void Closed(Connection conn) {
+        await Task.Yield();
+        if (closes.Increment() == 1) { throw new Exception("close"); }
+    }
+
+    static async string Message(Connection conn, string data) {
+        await Task.Yield();
+        if (data == "string") { throw "private message"; }
+        int n = Int32.Parse(data);
+        return (n + 1).ToString();
+    }
+
+    static async void WaitFor(Worker w, long failures, long closed) {
+        long deadline = Stopwatch.GetMilliseconds() + 3000;
+        while (w.CallbackFailureCount() < failures || closes.Load() < closed) {
+            if (Stopwatch.GetMilliseconds() >= deadline) { throw new Exception("callback timeout"); }
+            await Task.Delay(2);
+        }
+    }
+
+    static async void Main() {
+        Socket.Initialize();
+        Worker w = new Worker("tcp", "127.0.0.1", 0);
+        w.onConnect = Open;
+        w.onClose = Closed;
+        w.onMessage = Message;
+        TcpListener listener = new TcpListener("127.0.0.1", 0);
+        listener.Start();
+        try {
+            for (int i = 0; i < 3; i = i + 1) {
+                TcpClient client = await TcpClient.ConnectAsync("127.0.0.1", listener.GetPort(), 3000);
+                try {
+                    nint peer = await listener.AcceptAsync();
+                    Socket.SetNonBlocking(peer);
+                    w.Dispatch(peer);
+                    if (i == 0) {
+                        await WaitFor(w, 2, 1);
+                    } else {
+                        if (i == 1) {
+                            int bad = await client.SendAsync("oops");
+                            await WaitFor(w, 3, 1);
+                            int other = await client.SendAsync("string");
+                            await WaitFor(w, 4, 1);
+                        }
+                        int sent = await client.SendAsync("6");
+                        string reply = await client.RecvAsync(16, 3000);
+                        if (reply != "7") { throw new Exception("lost reply"); }
+                    }
+                } finally { client.Close(); }
+                await WaitFor(w, 2, (long)i + 1L);
+                if (w.GetConnectionCount() != 0) { throw new Exception("slot leaked"); }
+            }
+            if (w.CallbackFailureCount() != 4) { throw new Exception("wrong failure count"); }
+            Console.WriteLine("TCP still serving");
+        } finally {
+            w.Stop();
+            listener.Dispose();
+        }
+    }
+}

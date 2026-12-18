@@ -1,0 +1,436 @@
+// 单个录制线程和一个渲染线程。三份命令流轮转：执行中、待取、录制中。
+// 同窗完整重绘可替换待取的旧画面。增量绘制、资源操作和读回栅栏必须保序。
+
+using System;
+using System.Threading;
+using Zan.Gui.Engine;
+using Zan.Gui.Engine.Core;
+using Zan.Gui.Engine.Font;
+#if WINDOWS && !ZAN_GUI_CPU_ONLY && !ZAN_GUI_GL_ONLY && !ZAN_GUI_NO_D3D12
+using Zan.Gui.Graphics.D3D12;
+#endif
+#if !ZAN_GUI_CPU_ONLY
+using Zan.Gui.Graphics.Gl;
+#endif
+
+namespace Zan.Gui.Graphics;
+
+internal sealed class GuiRenderThread {
+    private const int JobDrain = 1;
+    private const int JobPresent = 2;
+    private const int JobSync = 3;
+    private const int JobStop = 4;
+    private const int JobDraw = 5;
+
+    private GuiHost host;
+    private GuiCommandStream[] streams = new GuiCommandStream[3];
+    private int recIdx;
+    private bool running;
+    private long renderTid;
+    // 仅提交端访问。交给渲染线程后，只有同步栅栏能把上下文交回。
+    private bool mainMayOwnContext;
+    public TrueTypeFont RecordingFont;
+    public bool MainOwnsHost { get { return this.mainMayOwnContext; } }
+
+    private const int SlotEmpty = 0;
+    // 绝对值为命令流下标加一。负数表示提交端在等待有序作业被取走。
+    private int slot;
+    private int jobKind;
+    private int jobBufIdx = 2;
+    private int jobLength;
+    private bool jobRedraw;
+    private bool replacePending;
+    private int jobSurfaceId;
+    private nint jobWindow;
+    private int lastPresentOk;
+    private long presents;
+
+    public long Presents { get { return Atomic.Load(ref this.presents, MemoryOrder.Acquire); } }
+
+    // 仅渲染线程持有借用画布和回调。生产端只读已发布的表面编号并合并唤醒。
+    private Canvas layerCanvas;
+    private Func<Canvas, bool, bool> layerDraw;
+    private Action<Exception> layerFailed;
+    private int layerSurface;
+    private int presentingSurface;
+    private nint layerWindow;
+    // 高位标识表面，低位与表面一起更新，避免换面时把旧通知写到新图层。
+    private const long Display = 1L;
+    private const long Snapshot = 2L;
+    private const long Both = Display | Snapshot;
+    private const long NeedsSnapshot = 4L;
+    private const long CanDisplay = 8L;
+    private const long Queued = 16L;
+    private long layerSignals;
+#if ZAN_FRAME_TRACE && !ZAN_GUI_CPU_ONLY && !ZAN_GUI_D3D12_ONLY
+    private long layerSignalUs;
+    private long snapshotUs;
+    private long displayUs;
+#endif
+
+    public bool NotifyLayer(int sid, bool snapshot = false) {
+        if (sid <= 0) { return false; }
+        while (true) {
+            long state = Atomic.Load(ref this.layerSignals, MemoryOrder.Acquire);
+            if ((state >> 32) != sid || (state & (snapshot ? NeedsSnapshot : CanDisplay)) == 0) { return false; }
+            long signal = snapshot ? Snapshot : ((state & NeedsSnapshot) != 0 ? Display : Both);
+            long next = state | signal;
+            if (next == state) { return true; }
+#if ZAN_FRAME_TRACE && !ZAN_GUI_CPU_ONLY && !ZAN_GUI_D3D12_ONLY
+            // 分开记录两路首次到达，在发布位之前写入。合并的重复通知不改变起点。
+            if ((state & (NeedsSnapshot | Both)) == NeedsSnapshot) {
+                long first = Stopwatch.GetMicroseconds();
+                if (snapshot) { Atomic.Store(ref this.snapshotUs, first, MemoryOrder.Release); }
+                else { Atomic.Store(ref this.displayUs, first, MemoryOrder.Release); }
+            }
+#endif
+            // 任意顺序到达，第二个信号才唤醒。纯时间动画只需显示信号。
+            if ((next & Both) == Both) { next |= Queued; }
+            if (Atomic.CompareExchangeBool(ref this.layerSignals, state, next, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+                if (((state ^ next) & Queued) != 0) {
+#if ZAN_FRAME_TRACE && !ZAN_GUI_CPU_ONLY && !ZAN_GUI_D3D12_ONLY
+                    // 在同一个原子值里记录通知时刻和后到的信号，负号表示快照。
+                    long notified = Stopwatch.GetMicroseconds();
+                    Atomic.Store(ref this.layerSignalUs, snapshot ? -notified : notified, MemoryOrder.Release);
+#endif
+                    this.workSem.Release();
+                }
+                return true;
+            }
+        }
+    }
+
+    private bool TakeLayerSignals() {
+        while (true) {
+            long state = Atomic.Load(ref this.layerSignals, MemoryOrder.Acquire);
+            bool ready = (state & Both) == Both;
+            // 旧图层留下的唤醒只能抵消 Queued，保留新图层尚未配齐的信号。
+            long next = state & ~(ready ? Queued | Both : Queued);
+            if (Atomic.CompareExchangeBool(ref this.layerSignals, state, next, MemoryOrder.AcqRel, MemoryOrder.Acquire)) { return ready; }
+        }
+    }
+
+    public void BindLayer(Canvas view, Func<Canvas, bool, bool> draw, Action<Exception> failed, bool needsSnapshot) {
+        if (this.layerCanvas != null) { this.DropLayer(); }
+        this.layerCanvas = view;
+        this.layerDraw = draw;
+        this.layerFailed = failed;
+        // 分批缩放时从首绘起就要接收快照，显示信号仍需等后续的窗口提交。
+        this.layerSurface = this.presentingSurface == view.SurfaceId() ? this.presentingSurface : 0;
+        long flags = ((long)view.SurfaceId() << 32) | (needsSnapshot ? NeedsSnapshot : 0L);
+        if (this.layerSurface != 0) { flags |= CanDisplay; }
+        Atomic.FetchOr(ref this.layerSignals, flags, MemoryOrder.Release);
+        if (!this.PaintLayer(true)) { this.DropLayer(); }
+    }
+
+    private bool PaintLayer(bool redraw) {
+#if ZAN_FRAME_TRACE && !ZAN_GUI_CPU_ONLY && !ZAN_GUI_D3D12_ONLY
+        if (redraw) { GuiFrameTrace.LayerSignal = 0L; }
+#endif
+        try { return this.layerDraw(this.layerCanvas, redraw); }
+        catch (Exception error) {
+            // 不能让绘制异常杀死工作线程，否则窗口销毁时会永远等不到同步栅栏。
+            Action<Exception> report = this.layerFailed;
+            this.DropLayer();
+            report(error);
+            return false;
+        }
+    }
+
+    private void DropLayer() {
+        this.layerSurface = 0;
+        // 已发出的信号量仍由工作循环消费，后续绑定可以复用这次唤醒。
+        Atomic.FetchAnd(ref this.layerSignals, Queued, MemoryOrder.AcqRel);
+        this.layerCanvas = null;
+        this.layerDraw = null;
+        this.layerFailed = null;
+    }
+
+    private Semaphore slotSem;
+    private Semaphore workSem;
+    private Semaphore doneSem;
+
+    public GuiRenderThread() {
+        for (int i = 0; i < 3; i++) { this.streams[i] = new GuiCommandStream(); }
+    }
+
+    public bool HasPendingJob() {
+        return Atomic.Load(ref this.slot, MemoryOrder.Acquire) != SlotEmpty;
+    }
+
+    public bool IsRunning {
+        get { return this.running; }
+    }
+
+    public bool IsCurrentThread() {
+        return this.running && Thread.CurrentId() == Atomic.Load(ref this.renderTid, MemoryOrder.Acquire);
+    }
+
+    public GuiCommandStream RecordingStream {
+        get { return this.streams[this.recIdx]; }
+    }
+
+    public bool Start(GuiHost targetHost) {
+#if WASM32
+        return false;
+#else
+        if (this.running) { return true; }
+        if (targetHost == null || targetHost.IsDisposed) { return false; }
+        this.host = targetHost;
+        if (this.slotSem == null) { this.slotSem = new Semaphore(0, 1); }
+        if (this.workSem == null) { this.workSem = new Semaphore(0, 2); }
+        if (this.doneSem == null) { this.doneSem = new Semaphore(0, 1); }
+        this.mainMayOwnContext = true;
+        this.lastPresentOk = 1;
+        this.running = true;
+        if (!Thread.Start(this.WorkerLoop)) {
+            this.running = false;
+            return false;
+        }
+        return true;
+#endif
+    }
+
+    public void Stop() {
+        if (!this.running) { return; }
+        this.Submit(JobStop, 0, (nint)0);
+        this.doneSem.WaitOne();
+        this.running = false;
+        this.RecordingFont = null;
+        Atomic.Store(ref this.renderTid, 0L, MemoryOrder.Release);
+    }
+
+    private void ReleaseMainContext() {
+#if !ZAN_GUI_CPU_ONLY
+        GuiHost h = this.host;
+        if (h != null && h.IsGpuActive && h.GpuBackend != null && h.GpuBackend.Context != null) {
+            h.GpuBackend.Context.ReleaseCurrent();
+        }
+#endif
+    }
+
+    public bool CanReplacePending(int sid, nint win) {
+        GuiSurface s = this.host.GetSurface(sid, false);
+        this.replacePending = s != null && Atomic.Load(ref s.PaintConfirmed, MemoryOrder.Acquire) != 0
+            && this.jobRedraw && this.jobSurfaceId == sid && this.jobWindow == win
+            && this.RecordingStream.Count == 0 && Atomic.Load(ref this.lastPresentOk, MemoryOrder.Acquire) != 0
+            && this.streams[this.jobBufIdx].IsCompleteRedraw(sid, this.jobLength);
+        return this.replacePending;
+    }
+
+    private void Submit(int kind, int surfaceId, nint nativeWindow) {
+        // 仍由录制线程填充本批次的像素，交接后渲染线程只读快照。
+        this.RecordingStream.ResolvePixels();
+        int previous = this.jobBufIdx;
+        int pending = previous + 1;
+        this.jobLength = this.RecordingStream.Count;
+        if (this.replacePending) {
+            this.replacePending = false;
+            // 描述和唤醒都不变。只有赢过消费端的取走操作，才可回收旧命令流。
+            if (kind == JobPresent && surfaceId == this.jobSurfaceId && nativeWindow == this.jobWindow
+                    && this.RecordingStream.StartsWithClear(surfaceId)
+                    && Atomic.CompareExchangeBool(ref this.slot, pending, this.recIdx + 1,
+                        MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+                this.jobBufIdx = this.recIdx;
+                this.recIdx = previous;
+                this.RecordingStream.Reset();
+                return;
+            }
+        }
+        // 仅在待取槽仍被占用时睡眠。若消费端先取走，CAS 失败即可直接写入。
+        if (this.HasPendingJob() && Atomic.CompareExchangeBool(ref this.slot, pending, -pending,
+                MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+            this.slotSem.WaitOne();
+        }
+        if (this.mainMayOwnContext) {
+            this.RecordingFont = GuiRuntime.FontForRecording(this.host);
+            this.ReleaseMainContext();
+            this.mainMayOwnContext = false;
+        }
+        this.jobRedraw = kind == JobPresent && this.RecordingStream.IsRedrawCandidate(surfaceId);
+        this.jobBufIdx = this.recIdx;
+        // 替换可能打乱轮转顺序。避开上次交出的流和本次提交的流。
+        this.recIdx = 3 - previous - this.recIdx;
+        this.jobKind = kind;
+        this.jobSurfaceId = surfaceId;
+        this.jobWindow = nativeWindow;
+        Atomic.Store(ref this.slot, this.jobBufIdx + 1, MemoryOrder.Release);
+        this.workSem.Release();
+    }
+
+    public void SubmitDrainAsync() {
+        if (this.running && this.RecordingStream.Count > 0) { this.Submit(JobDrain, 0, (nint)0); }
+    }
+
+    // 提交端独写上一批的描述。首帧还没确认时，同一画布的完整下一帧也可以排队。
+    public bool CanSubmitClear(int sid) {
+        return (this.mainMayOwnContext || (this.jobKind == JobPresent && this.jobSurfaceId == sid))
+            && this.RecordingStream.StartsWithClear(sid) && this.host.IsGpuActive;
+    }
+
+    public int SubmitPresentAsync(int surfaceId, nint nativeWindow) {
+        if (!this.running) { return 0; }
+#if WINDOWS && !ZAN_GUI_CPU_ONLY && !ZAN_GUI_D3D12_ONLY
+        // 上次呈现失败或同一画布改投其他窗口时，先交回窗口线程准备子窗。
+        if (!this.mainMayOwnContext && (Atomic.Load(ref this.lastPresentOk, MemoryOrder.Acquire) == 0
+                || (this.jobKind == JobPresent && this.jobSurfaceId == surfaceId && this.jobWindow != nativeWindow))) {
+            this.SyncForMainThread();
+        }
+        if (this.mainMayOwnContext && this.host.IsGpuActive) {
+            GlGpuDevice gl = this.host.GpuBackend.Context.Device as GlGpuDevice;
+            if (gl != null) {
+                GuiSurface surface = this.host.GetSurface(surfaceId);
+                if (surface == null) { return 0; }
+                // 子窗改尺寸和离屏绘制互不依赖。呈现仍按队列顺序排在两者之后。
+                if (this.RecordingStream.StartsWithClear(surfaceId)
+                        && gl.CanResizeWhileDrawing(nativeWindow, surface.Width, surface.Height)) {
+                    this.Submit(JobDraw, surfaceId, nativeWindow);
+                }
+                if (!gl.PrepareWindow(nativeWindow, surface.Width, surface.Height)) {
+                    // 失败后撤销未上屏的绑定，交还给窗口线程走回退路径。
+                    this.SyncForMainThread();
+                    return 0;
+                }
+            }
+        }
+#endif
+        this.Submit(JobPresent, surfaceId, nativeWindow);
+        return Atomic.Load(ref this.lastPresentOk, MemoryOrder.Acquire);
+    }
+
+    public void SyncForMainThread() {
+        if (!this.running || this.IsCurrentThread()) { return; }
+        if (this.mainMayOwnContext && this.RecordingStream.Count == 0) { return; }
+        this.Submit(JobSync, 0, (nint)0);
+        this.doneSem.WaitOne();
+        this.RecordingFont = null;
+        this.mainMayOwnContext = true;
+    }
+
+#if !ZAN_GUI_CPU_ONLY
+    private bool Present(int sid, nint win) {
+        GuiSurface s = this.host.GetSurface(sid);
+        bool ok = s != null && s.IsValid();
+#if WINDOWS
+        // 首批绘制可能仍在批处理器中。回放后确有像素才允许上屏，录制清屏本身不算确认。
+        if (ok && !s.Painted) {
+            this.host.GpuBackend.Batcher.Flush();
+            ok = s.Painted;
+        }
+#endif
+        if (ok) { ok = this.host.GpuBackend.Present(s, win); }
+        if (ok && Atomic.Load(ref s.PaintConfirmed, MemoryOrder.Relaxed) == 0) {
+            Atomic.Store(ref s.PaintConfirmed, 1, MemoryOrder.Release);
+        }
+        if (ok) { Atomic.FetchAdd(ref this.presents, 1L, MemoryOrder.Release); }
+        Atomic.Store(ref this.lastPresentOk, ok ? 1 : 0, MemoryOrder.Release);
+        return ok;
+    }
+#endif
+
+    private void WorkerLoop() {
+        Atomic.Store(ref this.renderTid, Thread.CurrentId(), MemoryOrder.Release);
+#if !ZAN_GUI_CPU_ONLY
+        bool ownsContext = false;
+#endif
+        while (true) {
+#if ZAN_FRAME_TRACE && !ZAN_GUI_CPU_ONLY && !ZAN_GUI_D3D12_ONLY
+            long waitStart = Stopwatch.GetMicroseconds();
+#endif
+            this.workSem.WaitOne();
+#if ZAN_FRAME_TRACE && !ZAN_GUI_CPU_ONLY && !ZAN_GUI_D3D12_ONLY
+            long resumed = Stopwatch.GetMicroseconds();
+#endif
+            // 至多一个有序提交和一个快照通知。优先取有序提交，不能把通知当成旧批次重放。
+            if (!this.HasPendingJob()) {
+#if ZAN_FRAME_TRACE && !ZAN_GUI_CPU_ONLY && !ZAN_GUI_D3D12_ONLY
+                // 必须在清除 Queued 前取时间戳，下一帧可能立即发布。
+                GuiFrameTrace.LayerSignal = Atomic.Exchange(ref this.layerSignalUs, 0L, MemoryOrder.AcqRel);
+                GuiFrameTrace.LayerFirst = 0L;
+                if ((Atomic.Load(ref this.layerSignals, MemoryOrder.Acquire) & (NeedsSnapshot | Both)) == (NeedsSnapshot | Both)) {
+                    GuiFrameTrace.LayerFirst = GuiFrameTrace.LayerSignal < 0L
+                        ? Atomic.Load(ref this.displayUs, MemoryOrder.Acquire)
+                        : Atomic.Load(ref this.snapshotUs, MemoryOrder.Acquire);
+                }
+                GuiFrameTrace.LayerWait = waitStart;
+                GuiFrameTrace.LayerResume = resumed;
+#endif
+                // 等待上传槽时保持通知置位，供帧端只覆盖快照，不再释放信号量。
+                bool slotReady = true;
+#if WINDOWS && !ZAN_GUI_CPU_ONLY && !ZAN_GUI_GL_ONLY && !ZAN_GUI_NO_D3D12
+                if ((Atomic.Load(ref this.layerSignals, MemoryOrder.Acquire) & Both) == Both) {
+                    D3d12GpuDevice dx = this.host.GpuBackend.Context.Device as D3d12GpuDevice;
+                    if (dx != null) { slotReady = dx.AwaitSceneSlot(this.workSem.Handle); }
+                }
+#endif
+                bool ready = this.TakeLayerSignals();
+                if (slotReady) {
+#if !ZAN_GUI_CPU_ONLY
+                    if (ready && this.layerSurface != 0 && this.PaintLayer(false)
+                            && !this.Present(this.layerSurface, this.layerWindow)) { this.DropLayer(); }
+#endif
+                    continue;
+                }
+                // 等待已取走有序提交的信号，获取发布的描述后在本轮执行，不能再等一次。
+                if (!this.HasPendingJob()) { continue; }
+            }
+            int kind = this.jobKind;
+            // 换面首批绘制已绑定回调，等紧随其后的上屏成功才开放显示通知。
+            if (this.layerCanvas != null && (this.layerSurface != 0 || kind != JobPresent)) { this.DropLayer(); }
+            int sid = this.jobSurfaceId;
+            nint win = this.jobWindow;
+#if WINDOWS && !ZAN_GUI_CPU_ONLY && !ZAN_GUI_GL_ONLY && !ZAN_GUI_NO_D3D12
+            // 复用 D3D12 分配器可能等上一轮 GPU 完成。此时仍允许窗口替换尚未回放的整帧。
+            if (this.jobRedraw && win != 0 && this.host.IsGpuActive) {
+                D3d12GpuDevice dx = this.host.GpuBackend.Context.Device as D3d12GpuDevice;
+                if (dx != null) { dx.EnsureCmdOpen(); }
+            }
+#endif
+            // 先读不变的描述，再原子取走最新缓冲。释放槽后不再读取提交端字段。
+            int taken = Atomic.Exchange(ref this.slot, SlotEmpty, MemoryOrder.AcqRel);
+            if (taken < 0) { this.slotSem.Release(); taken = -taken; }
+            GuiCommandStream stream = this.streams[taken - 1];
+            bool barrier = kind == JobSync || kind == JobStop;
+            GuiHost h = this.host;
+            if (h != null && !h.IsDisposed) {
+#if !ZAN_GUI_CPU_ONLY
+                if (!ownsContext && h.IsGpuActive && h.GpuBackend != null && h.GpuBackend.Context != null
+                        && (stream.Count > 0 || kind == JobPresent)) {
+                    ownsContext = h.GpuBackend.Context.MakeCurrent();
+                }
+#endif
+                this.presentingSurface = kind == JobPresent && win != (nint)0 ? sid : 0;
+                if (stream.Count > 0) { stream.Execute(h); }
+#if !ZAN_GUI_CPU_ONLY
+                if (this.presentingSurface != 0) {
+                    if (h.IsGpuActive && h.GpuBackend != null && this.Present(sid, win)
+                            && ownsContext && this.layerCanvas != null && this.layerCanvas.SurfaceId() == sid) {
+                        this.layerWindow = win;
+                        this.layerSurface = sid;
+                        Atomic.FetchOr(ref this.layerSignals, CanDisplay, MemoryOrder.Release);
+                    } else if (this.layerCanvas != null) { this.DropLayer(); }
+                }
+                if (barrier && ownsContext) {
+                    h.GpuBackend.Batcher.Flush();
+                    h.GpuBackend.Context.ReleaseCurrent();
+                    ownsContext = false;
+                }
+#endif
+            } else {
+                stream.Reset();
+            }
+            if (kind != JobDraw && this.layerCanvas != null && this.layerSurface == 0) { this.DropLayer(); }
+            if (barrier) { this.doneSem.Release(); }
+            if (kind == JobStop) { return; }
+        }
+    }
+
+    public void TrimIdleStreams() {
+        if (this.streams == null) { return; }
+        for (int i = 0; i < this.streams.Length; i = i + 1) {
+            if (this.streams[i] != null && this.streams[i].Count == 0) {
+                this.streams[i].TrimIdle();
+            }
+        }
+    }
+}

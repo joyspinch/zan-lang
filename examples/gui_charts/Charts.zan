@@ -1,0 +1,800 @@
+using System;
+using System.Collections.Generic;
+using Zan.Json;
+using System.Threading;
+using Zan.Gui;
+using Zan.Gui.Core.Styling;
+using Zan.Gui.Theme;
+using Zan.Gui.Widget;
+using Zan.Gui.Charts;
+using Zan.Gui.Testing;
+using Zan.Gui.Diagnostics;
+using Zan.Gui.Markup.Forms;
+
+partial class Charts : AppLoopParticipant {
+    static App app;
+    static Binding<int> lang;
+    static Binding<int> selected;
+    static ListView<ChartsNavRow> nav;
+    static List<ChartsNavRow> navRows;
+    static List<ChartsDemo> demos;
+    static Dictionary<string, int> demoIds;
+    static RadioGroup variants;
+    static Panel variantBar;
+    static Form form;
+    static RadioGroup languages;
+    static RadioGroup skins;
+    static Label heading;
+    static Label skinLabel;
+    static Panel preview;
+    static ChartView currentView;
+    static ChartOption currentSource;
+    static bool nomouse;
+    static Button playback;
+    static Button replay;
+    static Button resetMap;
+    static ChartInteractionEvent region;
+    static ChartOption liveDisplay;
+    static List<double> previous;
+    static bool moving;
+    static Label cadence;
+    static bool paused;
+    static int lastTick;
+    static int nextLiveFrame;
+    const int TransitionIntervalMs = 33;
+    static Random samples;
+
+    static void Main() {
+        Charts.BuildCatalog();
+        // --parsecheck：无头全量校验——每个注册表例的 option 资源
+        // 逐个 FromJson，失败清单写 _scratch/parsecheck.txt。渲染
+        // 缺口另有账本，这里只验证"全部能装载"。
+        if (Environment.ArgCount() > 0 && Environment.ArgAt(0) == "--parsecheck") {
+            List<string> bad = new List<string>();
+            int n = 0;
+            int readyN = 0;
+            for (int i = 0; i < Charts.demos.Count; i = i + 1) {
+                ChartsDemo d = Charts.demos[i];
+                if (!d.ready) { continue; }
+                readyN = readyN + 1;
+                string src = Skin.EmbedRead("options/" + d.id + ".json");
+                if (src == "") { bad.Add(d.id + ": resource missing"); continue; }
+                ChartOption o = Charts.ParseOption(d.id, src);
+                if (o == null) { bad.Add(d.id + ": parse failed"); continue; }
+                // series 解析成空（如单对象形态被漏收）也是装载失败：
+                // 渲染出来只会是 "(no data)" 空板。
+                if (o.series.Count < 1) { bad.Add(d.id + ": no series parsed"); continue; }
+                n = n + 1;
+            }
+            string report = "parsed " + n + " / " + readyN + " ready";
+            for (int i = 0; i < bad.Count; i = i + 1) { report = report + "\n" + bad[i]; }
+            System.IO.File.WriteAllText("_scratch/parsecheck.txt", report);
+            return;
+        }
+        // --census：无头数据普查——parsecheck 只验"能装载"（series
+        // 非空数组），series 里没有一条数据照样整块画 "(no data)"。
+        // 这里逐系列统计负载条数（data/points/boxes/... 之和），一条
+        // 数据都没有的例记 EMPTY。清单写 _scratch/census.txt。
+        if (Environment.ArgCount() > 0 && Environment.ArgAt(0) == "--census") {
+            List<string> empty = new List<string>();
+            int ok = 0;
+            int readyN = 0;
+            for (int i = 0; i < Charts.demos.Count; i = i + 1) {
+                ChartsDemo d = Charts.demos[i];
+                if (!d.ready) { continue; }
+                readyN = readyN + 1;
+                string src = Skin.EmbedRead("options/" + d.id + ".json");
+                ChartOption o = src == "" ? null : Charts.ParseOption(d.id, src);
+                if (o == null) { empty.Add(d.id + " :: parse failed"); continue; }
+                string detail = "";
+                int withData = 0;
+                for (int s2 = 0; s2 < o.series.Count; s2 = s2 + 1) {
+                    ChartSeries cs = o.series[s2];
+                    int pay = cs.data.Count + cs.candles.Count + cs.bubbles.Count
+                        + cs.boxes.Count + cs.errors.Count + cs.points.Count
+                        + cs.tree.Count + cs.links.Count + cs.regions.Count
+                        + cs.events.Count + cs.geoLines.Count + cs.parRows.Count
+                        + cs.matrix.Count;
+                    if (cs.riverPoints.Count > 0) { pay = pay + 1; }
+                    if (pay > 0) { withData = withData + 1; }
+                    detail = detail + "[" + Convert.ToString(s2) + "]=" + Convert.ToString(pay) + " ";
+                }
+                if (withData == 0) { empty.Add(d.id + " :: " + detail); continue; }
+                ok = ok + 1;
+            }
+            string creport = "with-data " + Convert.ToString(ok) + " / "
+                + Convert.ToString(readyN) + " ready";
+            for (int i = 0; i < empty.Count; i = i + 1) {
+                creport = creport + "\nEMPTY " + empty[i];
+            }
+            System.IO.File.WriteAllText("_scratch/census.txt", creport);
+            return;
+        }
+        bool sweep = false;
+        bool bench = false;
+        bool dark = false;
+        bool aurora = false;
+        string fixtureDir = "";
+        string want = "";
+        for (int i = 0; i < Environment.ArgCount(); i = i + 1) {
+            string arg = Environment.ArgAt(i);
+            if (arg == "--sweep") { sweep = true; }
+            else if (arg == "--fixtures" && i + 1 < Environment.ArgCount()) {
+                i = i + 1;
+                fixtureDir = Environment.ArgAt(i);
+            }
+            else if (arg == "--dark") { dark = true; }
+            else if (arg == "--aurora") { aurora = true; }
+            else if (arg == "--bench") { bench = true; }
+            else if (arg == "--nomouse") { Charts.nomouse = true; }
+            else if (arg == "--skin" && i + 1 < Environment.ArgCount()) {
+                i = i + 1;
+                ChartSkin.SetCurrent(Environment.ArgAt(i));
+            } else if (want == "") { want = arg; }
+        }
+        // 批量导出和计时都不创建可见窗口，避免阻塞桌面消息循环。
+        if (sweep) {
+            Charts.Sweep(App.CreateOffscreen("Zan Charts", 1160, 760), fixtureDir);
+            return;
+        }
+        if (bench) { Charts.nomouse = true; }
+        Charts.form = bench ? Form.CreateOffscreen("Zan Charts", 1160, 760)
+                            : Form.Create("Zan Charts", 1160, 760);
+        Charts.app = Charts.form.GetApp();
+        GuiFrameProfiler.EnableFromEnvironment(Charts.app);
+        Charts.app.SetReuseBackdropForeground(true);
+        if (dark) { Charts.app.ApplySkinName("obsidian"); }
+        if (aurora && !bench) { Charts.app.Backdrop.PlayFx(BackdropFx.KindAurora()); }
+        ThemeSettings.Enable(Charts.app);
+        if (!bench) {
+            // 深链定位发生在 Form.Run 前，先取得原生窗口 DPI，避免按 100% 计算滚动距离。
+            if (want != "") { Charts.app.PrepareWindowMetrics(); }
+            UiDriver.Enable(Charts.app);
+        }
+        Charts.lang = 1;
+        Charts.selected = Charts.FindDemo(want);
+        Charts.BuildWindow();
+        if (want == "dashboard") { Charts.ShowDashboard(); }
+        else { Charts.OpenDemo(); }
+        try {
+            if (bench) { Charts.Benchmark(); }
+            else { Charts.form.Run(); }
+        } finally {
+            Charts.ReleaseView();
+            Charts.DisposeDashboard();
+        }
+    }
+
+    static int FindDemo(string want) {
+        // ID 和历史别名优先于名称、分类。变体直接定位到自己的配置。
+        if (Charts.demoIds.ContainsKey(want)) { return Charts.demoIds[want]; }
+        for (int i = 0; i < Charts.demos.Count; i = i + 1) {
+            ChartsDemo d = Charts.demos[i];
+            if (want == d.en || want == d.zh || want == d.cat) { return i; }
+        }
+        return 0;
+    }
+
+    static void Benchmark() {
+        string samples = "";
+        Charts.form.KeepOffscreenHost(true);
+        for (int i = 0; i < 30; i = i + 1) {
+            int start = BackendWindow.GetTickMs();
+            Charts.form.CaptureSnapshot();
+            if (i >= 5) { samples = samples + Convert.ToString(BackendWindow.GetTickMs() - start) + " "; }
+        }
+        System.IO.File.WriteAllText("_scratch/bench.txt",
+            "BENCH " + (Charts.inDashboard ? "dashboard" : Charts.demos[Charts.selected.Get()].id) + " : " + samples);
+    }
+
+    static void Sweep(App app, string fixtureDir) {
+        // 可选回归数据只从磁盘读取，不随演示程序发布，也不进入导航。
+        app.UseAppCss(Charts.PaletteCss());
+        int galleryCount = Charts.demos.Count;
+        if (fixtureDir != "") {
+            JsonValue extra = JsonValue.ParseLenient(System.IO.File.ReadAllText(fixtureDir + "/visual.json"));
+            for (int i = 0; i < extra.Count(); i = i + 1) {
+                ChartsDemo fixture = new ChartsDemo();
+                fixture.id = extra.At(i).AsString("");
+                fixture.ready = true;
+                Charts.demos.Add(fixture);
+            }
+        }
+        // 落盘目录不预存时逐张 WritePixels 静默失败、末尾
+        // manifest 整体 IOException——这里显式补建（干净检出
+        // / 目录被清理后 sweep 依然自洽）。
+        if (!System.IO.Directory.ExistsUtf8("_scratch/sweep")) {
+            System.IO.Directory.CreateDirectoryUtf8("_scratch/sweep");
+        }
+        string manifest = "";
+        for (int di = 0; di < Charts.demos.Count; di = di + 1) {
+            ChartsDemo d = Charts.demos[di];
+            Console.WriteLine("SWEEP " + d.id);
+            int t0 = BackendWindow.GetTickMs();
+            string phase = "ok";
+            ChartOption o = null;
+            try {
+                string src = di < galleryCount ? Skin.EmbedRead("options/" + d.id + ".json")
+                    : System.IO.File.ReadAllText(fixtureDir + "/" + d.id + ".json");
+                if (src == "") { phase = "nojson"; }
+                else {
+                    o = Charts.ParseOption(d.id, src);
+                    if (o == null) { phase = "json-error"; }
+                }
+            } catch (Exception ex) {
+                phase = "json-error";
+            }
+            // 卡顿定位：parse（FromJson）与 render（布局+绘制+
+            // 落盘）分列计时——大数据 demo 卡死时先看时间花在
+            // 哪一段（manifest 第 5/6 列）。
+            int parseMs = BackendWindow.GetTickMs() - t0;
+            int renderMs = 0;
+            if (o != null) {
+                try {
+                    app.BeginOffscreenFrame();
+                    app.canvas.Clear(0xFFFFFFFF);
+                    ChartView view = ChartView.KeyedStatic(o, 700100 + di * 16);
+                    try {
+                        view.UseApp(app);
+                        view.RenderInside(app, new Rect(0, 0, app.designW, app.designH));
+                    } finally {
+                        view.Dispose();
+                    }
+                } catch (Exception ex2) {
+                    phase = "render-error";
+                } finally {
+                    app.EndOffscreenFrame();
+                }
+                try {
+                    app.canvas.WritePixels("_scratch/sweep/"
+                        + Charts.SweepFileOf(d.id) + ".zpx",
+                        0, 0, app.designW, app.designH);
+                } catch (Exception ex3) {
+                    phase = "write-error";
+                }
+                renderMs = BackendWindow.GetTickMs() - t0 - parseMs;
+            }
+            manifest = manifest + d.id + "\t"
+                + Convert.ToString(d.ready) + "\t" + phase + "\t"
+                + Convert.ToString(BackendWindow.GetTickMs() - t0) + "\t"
+                + Convert.ToString(parseMs) + "\t"
+                + Convert.ToString(renderMs) + "\n";
+        }
+        System.IO.File.WriteAllText("_scratch/sweep/manifest.txt",
+            manifest);
+    }
+
+    static void BuildCatalog() {
+        // 先登记所有配置，再关联变体。主项可出现在变体之后。
+        Charts.demoIds = new Dictionary<string, int>();
+        Charts.demos = new List<ChartsDemo>();
+        JsonValue root = JsonValue.ParseLenient(Skin.EmbedRead("charts-registry"));
+        for (int i = 0; i < root.Count(); i = i + 1) {
+            JsonValue e = root.At(i);
+            ChartsDemo d = new ChartsDemo();
+            d.id = e.Str("id", "");
+            d.cat = e.Str("cat", "other");
+            d.en = e.Str("en", d.id);
+            d.zh = e.Str("zh", d.en);
+            d.tabEn = e.Str("tabEn", "");
+            d.tabZh = e.Str("tabZh", "");
+            d.groupIndex = i;
+            Charts.demoIds[d.id] = i;
+            JsonValue aliases = e.Get("aliases");
+            if (aliases != null) {
+                for (int a = 0; a < aliases.Count(); a = a + 1) {
+                    Charts.demoIds[aliases.At(a).AsString("")] = i;
+                }
+            }
+            d.ready = e.Bool("ready", false);
+            Charts.demos.Add(d);
+        }
+        for (int i = 0; i < Charts.demos.Count; i = i + 1) {
+            string parent = root.At(i).Str("variantOf", "");
+            if (parent == "") { continue; }
+            int index = Charts.demoIds[parent];
+            ChartsDemo group = Charts.demos[index];
+            if (group.variants == null) {
+                group.variants = new List<int>();
+                group.variants.Add(index);
+            }
+            group.variants.Add(i);
+            Charts.demos[i].groupIndex = index;
+        }
+    }
+
+    static string T(string en, string zh) {
+        if (Charts.lang.Get() == 1) { return zh; }
+        return en;
+    }
+
+    static string NameOf(ChartsDemo d) {
+        string name = Charts.T(d.en, d.zh);
+        if (!d.ready) { return Charts.T("[Pending] ", "[未就绪] ") + name; }
+        return name;
+    }
+
+    // sweep 落盘文件名：doc-example/xxx 的 '/' 换成 '__'。
+    static string SweepFileOf(string id) {
+        string s = "";
+        for (int i = 0; i < id.Length; i = i + 1) {
+            char c = id[i];
+            if (c == '/') { s = s + "__"; } else { s = s + c; }
+        }
+        return s;
+    }
+
+    static string CatLabel(string cat) {
+        if (cat == "trend") { return Charts.T("Trends", "趋势分析"); }
+        if (cat == "live") { return Charts.T("Live simulation", "实时模拟"); }
+        if (cat == "compare") { return Charts.T("Comparisons", "对比分析"); }
+        if (cat == "share") { return Charts.T("Composition", "构成与转化"); }
+        if (cat == "distribution") { return Charts.T("Distributions", "数据分布"); }
+        if (cat == "geo") { return Charts.T("Geography", "地理分析"); }
+        if (cat == "market") { return Charts.T("Markets", "行情分析"); }
+        return cat;
+    }
+
+    // 通过标准图表主题色槽设置默认颜色，保留 ChartSkin 用户选择的优先级。
+    static string PaletteCss() {
+        return "chart::series-1 { background: #366ad3; }"
+            + "chart::series-2 { background: #0a9c94; }"
+            + "chart::series-3 { background: #ea9a37; }"
+            + "chart::series-4 { background: #855dbe; }"
+            + "chart::series-5 { background: #da6468; }";
+    }
+
+    static void BuildWindow() {
+        Charts.app.UseAppCss(Charts.PaletteCss() + Charts.DashboardCss()
+            + ".charts-body { width: 100%; height: 100%; }"
+            + ".charts-sidebar { width: 238px; max-width: 33%; flex-shrink: 0; background: var(--bg-secondary); }"
+            + ".charts-bar { padding: var(--space-sm) var(--space-m); align-items: center; gap: var(--gap-small); flex-wrap: wrap; flex-shrink: 0; }"
+            + ".charts-heading { min-width: 0; max-width: 100%; color: var(--text-secondary); }"
+            + ".charts-choice { column-gap: var(--gap-small); max-width: 100%; }"
+            + ".charts-nav { flex-basis: 0; min-height: 0; }"
+            + ".charts-main { flex-basis: 0; min-width: 0; min-height: 0; overflow-y: auto; }"
+            + ".charts-preview { padding: 0 var(--space-m) var(--space-m); }"
+            + "@media (max-width: " + Convert.ToString(Responsive.CompactMax) + "px) {"
+            + ".charts-body { flex-direction: column; }"
+            + ".charts-sidebar { width: 100%; max-width: 100%; height: 36%; min-height: 124px; max-height: 176px; }"
+            + "}"
+            + "listrow:hover { background: var(--bg-hover); }"
+            + "listrow:selected { background: var(--primary); }"
+            + "listitem::title:selected, listitem::desc:selected { color: var(--text-inverse); }");
+        Panel body = Panel.Row();
+        Charts.gallery = body;
+        body.AddClass("charts-body");
+        body.Grow();
+        Panel sidebar = Panel.Column();
+        sidebar.name = "charts-sidebar";
+        sidebar.AddClass("charts-sidebar");
+        Panel brand = Panel.Row();
+        brand.AddClass("charts-bar");
+        Label title = new Label("Zan Charts");
+        title.Grow();
+        brand.Add(title);
+        Charts.languages = Charts.ButtonGroup();
+        Charts.languages.AddOption("EN", 0);
+        Charts.languages.AddOption("中文", 1);
+        Charts.languages.SetSelectedValue(Charts.lang.Get());
+        Charts.languages.Change.Add(Charts.ChangeLanguage);
+        brand.Add(Charts.languages);
+        sidebar.Add(brand);
+        Panel shortcuts = Panel.Row();
+        shortcuts.AddClass("dashboard-shortcuts");
+        Charts.openDashboard = new Button(Charts.T("Dashboard", "经营看板")).Primary();
+        Charts.openDashboard.name = "charts-open-dashboard";
+        Charts.openDashboard.Grow();
+        Charts.openDashboard.Click.Add(Charts.ShowDashboard);
+        shortcuts.Add(Charts.openDashboard);
+        sidebar.Add(shortcuts);
+        Charts.nav = new ListView<ChartsNavRow>(r => Charts.NavRowView(r));
+        Charts.nav.Class = "flat charts-nav";
+        Charts.nav.Grow();
+        // 单行目录固定逻辑行高，ListView 只实例化可见行。
+        Charts.nav.WithFixedRowHeight(32);
+        Charts.nav.WithSelectable(r => !r.header);
+        Charts.RebuildNavRows();
+        for (int i = 0; i < Charts.navRows.Count; i = i + 1) {
+            ChartsNavRow row = Charts.navRows[i];
+            if (!row.header && row.demoIndex == Charts.CurrentGroup()) {
+                Charts.nav.SelectIndex(i);
+                if (i > 1) { Charts.nav.scroll.Set((i - 1) * Charts.nav.RowHeight(Charts.app)); }
+                break;
+            }
+        }
+        Charts.nav.OnSelect(Charts.NavPicked);
+        sidebar.Add(Charts.nav);
+        body.Add(sidebar);
+
+        Panel main = Panel.Column();
+        main.AddClass("charts-main");
+        main.Grow();
+        Panel bar = Panel.Row();
+        bar.name = "charts-toolbar";
+        bar.AddClass("charts-bar");
+        Charts.heading = new Label("");
+        Charts.heading.AddClass("charts-heading");
+        Charts.heading.Grow();
+        bar.Add(Charts.heading);
+        Charts.skinLabel = new Label("");
+        Charts.replay = new Button("").Small();
+        Charts.replay.Click.Add(Charts.Replay);
+        bar.Add(Charts.replay);
+        bar.Add(Charts.skinLabel);
+        Charts.skins = Charts.ButtonGroup();
+        Charts.UpdateSkins();
+        Charts.skins.Change.Add(Charts.ChangeSkin);
+        bar.Add(Charts.skins);
+        main.Add(bar);
+        Charts.variantBar = Panel.Row();
+        Charts.variantBar.name = "charts-variants";
+        Charts.variantBar.AddClass("charts-bar");
+        Charts.variants = Charts.ButtonGroup();
+        Charts.variants.Change.Add(Charts.ChangeVariant);
+        Charts.variantBar.Add(Charts.variants);
+        Charts.playback = new Button("").Small().Primary();
+        Charts.playback.Click.Add(Charts.TogglePlayback);
+        Charts.variantBar.Add(Charts.playback);
+        Charts.resetMap = new Button("").Small();
+        Charts.resetMap.Click.Add(Charts.ResetMap);
+        Charts.variantBar.Add(Charts.resetMap);
+        Charts.cadence = new Label("");
+        Charts.cadence.AddClass("charts-heading");
+        Charts.variantBar.Add(Charts.cadence);
+        main.Add(Charts.variantBar);
+        Charts.UpdateVariants();
+        Charts.preview = Panel.Column();
+        Charts.preview.name = "charts-preview";
+        Charts.preview.AddClass("charts-preview");
+        Charts.preview.Grow();
+        main.Add(Charts.preview);
+        body.Add(main);
+        Charts.form.Add(body);
+        if (!Charts.nomouse) { Charts.app.RegisterLoopParticipant(Charts.app, new Charts()); }
+    }
+
+    static RadioGroup ButtonGroup() {
+        RadioGroup group = new RadioGroup();
+        group.Buttons = true;
+        group.Size = "small";
+        group.AddClass("charts-choice");
+        return group;
+    }
+
+    static void UpdateSkins() {
+        Charts.skinLabel.Text.Set(Charts.T("Palette", "配色"));
+        Charts.skins.ClearOptions();
+        for (int i = 0; i < ChartSkin.Count(); i = i + 1) {
+            Charts.skins.AddOption(ChartSkin.Label(i, Charts.lang.Get() == 0), i);
+        }
+        int index = ChartSkin.IndexOf(ChartSkin.Current());
+        Charts.skins.SetSelectedValue(index < 0 ? 0 : index);
+    }
+
+    static void ChangeLanguage() {
+        int language = Charts.languages.SelectedValue();
+        if (Charts.lang.Get() == language) { return; }
+        Charts.lang.Set(language);
+        Charts.openDashboard.Text.Set(Charts.T("Dashboard", "经营看板"));
+        Charts.RebuildNavRows();
+        Charts.UpdateSkins();
+        Charts.UpdateVariants();
+        Charts.UpdateHeading();
+        if (Charts.currentSource == null) { Charts.UpdatePreview(); }
+        Charts.app.RequestRedraw();
+    }
+
+    static void ChangeSkin() {
+        int index = Charts.skins.SelectedValue();
+        if (index < 0 || index >= ChartSkin.Count()) { return; }
+        ChartSkin.SetCurrent(ChartSkin.Name(index));
+        if (Charts.currentView != null) { Charts.currentView.Refresh(); }
+        Charts.app.RequestRedraw();
+    }
+
+    static int CurrentGroup() {
+        return Charts.demos[Charts.selected.Get()].groupIndex;
+    }
+
+    static void UpdateVariants() {
+        List<int> entries = Charts.demos[Charts.CurrentGroup()].variants;
+        bool live = Charts.IsLive();
+        bool geo = Charts.demos[Charts.selected.Get()].cat == "geo";
+        Charts.variantBar.Visible = entries != null || live || geo;
+        Charts.resetMap.Visible = geo;
+        Charts.resetMap.Text.Set(Charts.T("Reset map", "复位地图"));
+        if (geo) { Charts.DescribeRegion(); }
+        Charts.variants.Visible = entries != null;
+        Charts.playback.Visible = live;
+        Charts.cadence.Visible = live || geo;
+        if (live) { Charts.UpdatePlayback(); }
+        Charts.variants.ClearOptions();
+        if (entries == null) { return; }
+        for (int i = 0; i < entries.Count; i = i + 1) {
+            ChartsDemo d = Charts.demos[entries[i]];
+            Charts.variants.AddOption(Charts.T(d.tabEn, d.tabZh), entries[i]);
+        }
+        Charts.variants.SetSelectedValue(Charts.selected.Get());
+    }
+
+    static void ChangeVariant() {
+        int index = Charts.variants.SelectedValue();
+        if (index == Charts.selected.Get() || index < 0 || index >= Charts.demos.Count) { return; }
+        if (Charts.demos[index].groupIndex != Charts.CurrentGroup()) { return; }
+        Charts.selected.Set(index);
+        Charts.OpenDemo();
+    }
+
+    static void UpdateHeading() {
+        ChartsDemo d = Charts.demos[Charts.selected.Get()];
+        ChartsDemo group = Charts.demos[d.groupIndex];
+        Charts.replay.Text.Set(Charts.T("Replay", "重播动效"));
+        Charts.replay.Visible = !Charts.nomouse && d.cat != "live" && d.id != "heatmap-cartesian";
+        Charts.heading.Text.Set(Charts.CatLabel(group.cat) + "  /  " + Charts.NameOf(group) + "   ·   " + d.id);
+    }
+
+    // 按当前语言重建行数据（类目表头 + 示例条目交错）。
+    static void RebuildNavRows() {
+        Charts.navRows = new List<ChartsNavRow>();
+        string lastCat = "";
+        for (int i = 0; i < Charts.demos.Count; i = i + 1) {
+            ChartsDemo d = Charts.demos[i];
+            if (d.groupIndex != i) { continue; }
+            if (d.cat != lastCat) {
+                Charts.navRows.Add(ChartsNavRow.Header(Charts.CatLabel(d.cat)));
+                lastCat = d.cat;
+            }
+            Charts.navRows.Add(ChartsNavRow.Entry(i, Charts.NameOf(d)));
+        }
+        Charts.nav.Bind(Charts.navRows);
+    }
+
+    // 单行目录复用标准 ListItem 的选中样式和省略号。
+    static Control NavRowView(ChartsNavRow r) {
+        if (r.header) { return ListItem.Header(r.text); }
+        ListItem it = new ListItem(r.text, "");
+        it.Selected = Charts.CurrentGroup() == r.demoIndex;
+        return it;
+    }
+
+    static void NavPicked() {
+        if (!Charts.nav.HasSelection()) { return; }
+        ChartsNavRow row = Charts.nav.Selected();
+        if (row.header || Charts.selected.Get() == row.demoIndex) { return; }
+        Charts.paused = false;
+        Charts.selected.Set(row.demoIndex);
+        Charts.UpdateVariants();
+        Charts.nav.Refresh();
+        Charts.OpenDemo();
+    }
+
+    static void ReleaseView() {
+        if (Charts.currentView == null) { return; }
+        Charts.preview.Remove(Charts.currentView);
+        Charts.currentView.Dispose();
+        Charts.currentView = null;
+        Charts.currentSource = null;
+        Charts.liveDisplay = null;
+        Charts.moving = false;
+    }
+
+    static void OpenDemo() {
+        Charts.ReleaseView();
+        Charts.UpdateHeading();
+        int index = Charts.selected.Get();
+        ChartsDemo d = Charts.demos[index];
+        if (d.cache == null) { Charts.LoadDemo(d); }
+        Charts.currentView = ChartView.Keyed(ChartOption.Create(), 700100 + index * 16);
+        Charts.currentView.StaticFrame = Charts.nomouse;
+        if (d.cat == "geo") { Charts.currentView.On(ChartEventType.MapSelected, Charts.RegionSelected); }
+        Charts.currentView.Grow();
+        Charts.preview.Add(Charts.currentView);
+        Charts.UpdatePreview();
+    }
+
+    static void UpdatePreview() {
+        ChartsDemo d = Charts.demos[Charts.selected.Get()];
+        ChartOption o = d.cache.option;
+        if (o != null) {
+            if (Charts.nomouse) { o.showTooltip = false; }
+            Charts.currentSource = o;
+            if (Charts.IsLive()) {
+                // 模型保留真实采样值，渲染副本只在打开时创建一次。
+                Charts.liveDisplay = o.Clone();
+                Charts.previous = new List<double>();
+            }
+            Charts.currentView.SetOption(Charts.IsLive() ? Charts.liveDisplay : o);
+            if (!Charts.nomouse) { Charts.currentView.ReplayIntro(); }
+            Charts.lastTick = BackendWindow.GetTickMs();
+        } else if (d.cache.pending) {
+            Charts.currentView.ShowLoading(Charts.T("Loading…", "加载中…"));
+        } else {
+            Charts.currentView.SetErrorMessage(Charts.T("Unable to load ", "加载失败：") + d.id);
+        }
+        Charts.app.RequestRedraw();
+    }
+
+    static void Replay() {
+        if (Charts.currentView != null && Charts.currentSource != null) { Charts.currentView.ReplayIntro(); }
+    }
+
+    static void ResetMap() {
+        if (Charts.currentView == null || Charts.currentSource == null) { return; }
+        Charts.currentView.ResetMap();
+        Charts.region = null;
+        Charts.DescribeRegion();
+    }
+
+    static void RegionSelected(ChartInteractionEvent e) {
+        Charts.region = e.selected ? e : null;
+        Charts.DescribeRegion();
+    }
+
+    static void DescribeRegion() {
+        ChartInteractionEvent e = Charts.region;
+        string text = Charts.T("Select a region to see its result", "点击区域查看达成率");
+        if (e != null) {
+            text = e.dataName + "   ·   " + (e.numberValueSet ? Convert.ToString(e.value) + "%" : Charts.T("No data", "暂无数据"));
+        }
+        Charts.cadence.Text.Set(text);
+    }
+
+    static bool IsLive() {
+        return !Charts.nomouse && Charts.demos[Charts.selected.Get()].cat == "live";
+    }
+
+    static void UpdatePlayback() {
+        Charts.playback.Text.Set(Charts.paused ? Charts.T("Resume", "继续") : Charts.T("Pause", "暂停"));
+        Charts.cadence.Text.Set(Charts.paused ? Charts.T("Paused", "已暂停")
+            : Charts.T("Simulated data · every second", "模拟数据 · 每秒更新"));
+    }
+
+    static void TogglePlayback() {
+        Charts.paused = !Charts.paused;
+        if (Charts.moving) { Charts.Interpolate(1.0); Charts.moving = false; }
+        Charts.lastTick = BackendWindow.GetTickMs();
+        Charts.UpdatePlayback();
+        Charts.app.RequestRedraw();
+    }
+
+    // 唤醒时间独立于绘制帧。静态页和已暂停的实时页没有定时唤醒。
+    public int NextDeadline() {
+        if (Charts.inDashboard) { return Charts.resizingBubbles ? Charts.nextBubbleFrame : -1; }
+        if (Charts.currentSource == null || Charts.paused || !Charts.IsLive()) { return -1; }
+        if (!Charts.moving) { return Charts.lastTick + 1000; }
+        // 只调整过渡绘制，避免折线与背景在同一个显示周期内连续上屏。
+        return Charts.app.AlignWithBackdrop(Charts.nextLiveFrame, Charts.TransitionIntervalMs / 4);
+    }
+
+    // 固定采样窗口，暂停、切图或后台加载期间不累计待补帧。
+    public void Tick(App host, int now) {
+        // 实时采样间隙很短，重建透明前景需要多次 GPU 快照。暂停、切页或进入看板后恢复复用。
+        host.SetReuseBackdropForeground(Charts.inDashboard || Charts.paused || Charts.liveDisplay == null);
+        if (Charts.inDashboard) {
+            if (Charts.dashboardDark != Charts.app.HostIsDark()) { Charts.SyncDashboardColors(); }
+            Charts.TickBubbles();
+            return;
+        }
+        int due = this.NextDeadline();
+        if (due < 0 || now < due) { return; }
+        int elapsed = now - Charts.lastTick;
+        ChartOption o = Charts.currentSource;
+        bool settled = !Charts.moving;
+        if (elapsed < 0 || elapsed >= 1000) {
+            Charts.lastTick = now;
+            elapsed = 0;
+            Charts.previous.Clear();
+            for (int i = 0; i < o.series.Count; i++) {
+                ChartSeries s = o.series[i];
+                for (int j = 0; j < s.data.Count; j++) { Charts.previous.Add(s.Number(j)); }
+            }
+            if (Charts.samples == null) { Charts.samples = Random.Seeded(42); }
+            Charts.StepLive(Charts.demos[Charts.selected.Get()].id, o);
+            Charts.moving = true;
+        }
+        if (Charts.moving) {
+            int duration = o.animationDurationUpdate;
+            if (duration > 900) { duration = 900; }
+            Charts.moving = o.animation && elapsed < duration;
+            double t = Charts.moving ? (double)elapsed / (double)duration : 1.0;
+            // 上一次已到终点时，新过渡的起点就是当前画面。中断过渡或关闭动画仍须同步。
+            if (!settled || !Charts.moving || elapsed > 0) {
+                Charts.Interpolate(t * t * (3.0 - 2.0 * t));
+            }
+        }
+        Charts.nextLiveFrame = now + Charts.TransitionIntervalMs;
+    }
+
+    static void Interpolate(double progress) {
+        int index = 0;
+        for (int i = 0; i < Charts.currentSource.series.Count; i++) {
+            ChartSeries s = Charts.currentSource.series[i];
+            for (int j = 0; j < s.data.Count; j++) {
+                ChartData dst = Charts.liveDisplay.series[i].data[j];
+                double start = Charts.previous[index];
+                double end = s.Number(j);
+                double value = progress >= 1.0 ? end : start + (end - start) * progress;
+                // 整数读数与提示保持紧凑，评分按两位小数展示。
+                dst.val = (int)(value + 0.5);
+                dst.number = s.type == ChartType.Gauge && s.gauge.max == 100 ? (double)dst.val : value;
+                dst.numberSet = true;
+                index++;
+            }
+        }
+        if (Charts.liveDisplay.series.Count == 1 && Charts.liveDisplay.series[0].type == ChartType.Line) {
+            Charts.currentView.RefreshLineValues();
+        } else { Charts.currentView.Refresh(); }
+    }
+
+    static int NextSample(int previous) {
+        int delta = Charts.samples.Between(3, 12);
+        if (previous > 79 || (previous >= 30 && Charts.samples.Between(0, 2) == 0)) {
+            return previous - delta;
+        }
+        return previous + delta;
+    }
+
+    static void StepLive(string id, ChartOption o) {
+        if (id == "dynamic-data2") {
+            // 横轴是相对秒数。只平移数值，保持数据点、轴和视图的对象身份。
+            List<ChartData> window = o.series[0].data;
+            if (window.Count == 0) { return; }
+            int next = Charts.NextSample(window[window.Count - 1].val);
+            for (int i = 0; i < window.Count; i = i + 1) {
+                int value = i + 1 < window.Count ? window[i + 1].val : next;
+                window[i].val = value;
+                window[i].number = (double)value;
+            }
+        } else {
+            for (int i = 0; i < o.series.Count; i = i + 1) {
+                if (o.series[i].data.Count == 0) { continue; }
+                ChartData point = o.series[i].data[0];
+                double scale = id == "gauge-grade" ? 100.0 : 1.0;
+                int next = Charts.NextSample((int)(point.number * scale + 0.5));
+                point.number = (double)next / scale;
+                point.val = (int)point.number;
+                point.numberSet = true;
+            }
+        }
+    }
+
+    static ChartOption ReadOption(string id) {
+        string src = Skin.EmbedRead("options/" + id + ".json");
+        return src == "" ? null : Charts.ParseOption(id, src);
+    }
+
+    static ChartOption ParseOption(string id, string src) {
+        if (id == "map-regions" && ChartMaps.Find("sales-regions") == null) {
+            ChartMaps.Register("sales-regions", Skin.EmbedRead("regions-geojson"));
+            if (ChartMaps.Find("sales-regions") == null) { return null; }
+        }
+        return ChartOption.FromJson(src);
+    }
+
+    // 缓存跟随目录项。快速切换时旧任务只回填自己的缓存，关闭窗口后由 Form 取消回调。
+    static void LoadDemo(ChartsDemo d) {
+        string id = d.id;
+        ChartOptionCacheEntry entry = new ChartOptionCacheEntry(id, null, true);
+        d.cache = entry;
+        if (!d.ready || Charts.nomouse) {
+            entry.option = Charts.ReadOption(id);
+            entry.pending = false;
+            return;
+        }
+        Charts.form.RunBackground<ChartOption>((CancellationToken token) => {
+            return Charts.ReadOption(id);
+        }, (ChartOption result) => { Charts.Loaded(entry, result); },
+           (Exception error) => { Charts.Loaded(entry, null); });
+    }
+
+    static void Loaded(ChartOptionCacheEntry entry, ChartOption result) {
+        entry.option = result;
+        entry.pending = false;
+        if (Charts.inDashboard) {
+            if (Charts.MapDemo().cache == entry) { Charts.BindDashboard(); }
+            return;
+        }
+        if (Charts.demos[Charts.selected.Get()].cache == entry) { Charts.UpdatePreview(); }
+    }
+}

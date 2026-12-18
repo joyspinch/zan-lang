@@ -1,0 +1,293 @@
+using System;
+using System.Threading;
+using Zan.Gui.Frames;
+using Zan.Gui;
+using Zan.Gui.Backend;
+
+namespace Zan.Gui.Frames;
+
+#if !WASM32
+[ThreadSafe]
+class ControlledSource : IFrameSource {
+    public Semaphore entered = new Semaphore(0, 1);
+    public Semaphore resume = new Semaphore(0, 1);
+    public int[] values = new int[3];
+    public long worker;
+    private int sequence;
+
+    public void Compute(int slot, long elapsedUs) {
+        worker = Thread.CurrentId();
+        sequence++;
+        values[slot] = sequence;
+        // 在写入后、发布前截停。第 2 至 5 帧之间消费者不取帧。
+        if (sequence == 1 || sequence == 2 || sequence == 6) {
+            entered.Release();
+            if (!resume.WaitOne(5000)) { throw new Exception("frame producer timeout"); }
+        }
+    }
+}
+#endif
+
+[ThreadSafe]
+class FrameCadenceTest {
+    static void Check(bool ok, string label) {
+        if (!ok) { throw new Exception(label); }
+    }
+
+    FrameExchange frames = new FrameExchange();
+    int[] values = new int[3];
+    int[] checks = new int[3];
+#if !WASM32
+    Semaphore done = new Semaphore(0, 1);
+    void Produce() {
+        for (int i = 3; i <= 100000; i++) {
+            int slot = frames.WritingIndex;
+            values[slot] = i;
+            checks[slot] = -i;
+            frames.Publish();
+        }
+        done.Release();
+    }
+#endif
+    void Exchange() {
+        FrameExchange display = new FrameExchange();
+        Check(!display.Publish(true) && display.TryAdvance(true), "early snapshots wait for display");
+        Check(!display.TryAdvance(true) && !display.TryAdvance(true), "a missed display never blocks");
+        Check(display.Publish(true) && !display.Publish(true), "only the first late publication wakes the renderer");
+        Check(display.TryAdvance(true) && !display.Publish(true), "the next display needs its own signal");
+        int first = frames.WritingIndex;
+        values[first] = 1;
+        Check(!frames.TryAdvance() && frames.CurrentIndex == 0, "incomplete frame must stay private");
+        Check(frames.Publish(), "first publication wakes the consumer");
+        values[frames.WritingIndex] = 2;
+        Check(!frames.Publish(), "pending snapshots share one wake");
+        Check(frames.TryAdvance() && values[frames.CurrentIndex] == 2, "take newest only");
+        Check(!frames.TryAdvance() && values[frames.CurrentIndex] == 2, "reuse current while producer is late");
+#if !WASM32
+        Check(Thread.Start(this.Produce), "start frame producer");
+        int last = 2;
+        long deadline = Stopwatch.GetMicroseconds() + 5000000;
+        while (last < 100000 && Stopwatch.GetMicroseconds() < deadline) {
+            if (frames.TryAdvance()) {
+                int slot = frames.CurrentIndex;
+                int value = values[slot];
+                Check(value > last && checks[slot] == -value, "stable complete snapshot");
+                last = value;
+            } else { Atomic.Pause(); }
+        }
+        Check(done.WaitOne(5000) && last == 100000, "last publication visible");
+        done.Dispose();
+#endif
+    }
+
+#if !WASM32
+    static void InterruptibleTimer() {
+        Semaphore interrupt = new Semaphore(0, 1);
+        FrameTimer timer = new FrameTimer(interrupt);
+        try {
+            interrupt.Release();
+            int requested = timer.Wait(12345);
+            Check(requested == 12345 || requested == 13000, "timer duration in microseconds");
+            Check(!interrupt.WaitOne(0), "pending interrupt consumed by timer");
+            timer.Dispose();
+            interrupt.Release();
+            Check(timer.Wait(12345) == 13000 && !interrupt.WaitOne(0), "interruptible millisecond fallback");
+        } finally {
+            timer.Dispose();
+            interrupt.Dispose();
+        }
+    }
+
+    static void IndependentFrames() {
+        ControlledSource source = new ControlledSource();
+        FrameProducer producer = new FrameProducer();
+        Check(!producer.Start(source, 0.0), "invalid simulation rate");
+        Semaphore ready = new Semaphore(0, 8);
+        Check(producer.Start(source, 144.0, () => { ready.Release(); }), "start independent compute thread");
+        try {
+            Check(source.entered.WaitOne(5000) && source.worker != Thread.CurrentId(), "separate producer");
+            Check(producer.Advance() == 0, "draw initial state while first calculation is blocked");
+            source.resume.Release();
+            Check(source.entered.WaitOne(5000), "second computation started");
+            int held;
+            Check(ready.WaitOne(5000) && producer.TryAdvance(out held), "publisher signals complete snapshot");
+            Check(!producer.TryAdvance(out held), "no duplicate snapshot");
+            Check(source.values[held] == 1 && producer.Advance() == held, "keep last complete state");
+            source.resume.Release();
+            Check(source.entered.WaitOne(5000), "producer advances while consumer is stopped");
+            Check(ready.WaitOne(5000) && !ready.WaitOne(0), "unread snapshots share one notification");
+            Check(source.values[held] == 1, "in-use frame cannot be overwritten");
+            Check(source.values[producer.Advance()] == 5, "skip stale snapshots and exclude partial write");
+        } finally {
+            source.resume.Release();
+            producer.Stop();
+            ready.Dispose();
+            source.entered.Dispose();
+            source.resume.Dispose();
+        }
+    }
+#endif
+
+    static void Rate(double hz) {
+        FrameCadence clock = new FrameCadence();
+        clock.SetRate(hz);
+        long now = 1000000;
+        clock.Begin(now);
+        for (int i = 1; i <= 10000; i++) {
+            long expected = (long)Math.Ceiling(1000000.0 + i * 1000000.0 / hz);
+            long due = clock.DeadlineUs();
+            FrameCadenceTest.Check(Math.Abs((double)(due - expected)) <= 1.0,
+                "fractional cadence drift at " + hz);
+            int wait = clock.WaitMilliseconds(due - 3200);
+            FrameCadenceTest.Check(wait == 4, "deadline rounds up remaining time");
+            FrameCadenceTest.Check(clock.WaitMilliseconds(due) == 0, "due frame is immediate");
+            clock.Begin(due);
+        }
+        long beforeInput = clock.DeadlineUs();
+        clock.NoteDisplayRequest();
+        clock.Begin(beforeInput - 1000);
+        clock.NoteDisplayRequest();
+        long end = beforeInput - 1000 + (long)Math.Ceiling(1000000.0 / hz);
+        Check(!clock.TakeDisplaySignal(beforeInput - 999), "input must not relabel a stale callback");
+        clock.NoteDisplayRequest();
+        Check(clock.TakeDisplaySignal(end - 1), "replacement request accepts the next tick");
+        FrameCadenceTest.Check(clock.DisplayWaitMilliseconds(end - 3200) == 4,
+            "early display signal gets the next frame budget");
+        FrameCadenceTest.Check(clock.DisplayWaitMilliseconds(end) == 0 && clock.DisplayWaitMilliseconds(end + 5000) == 0,
+            "late display callback must not add another wait after rendering");
+        FrameCadenceTest.Check(clock.DeadlineUs() == beforeInput,
+            "early input frame must preserve animation deadline");
+        // 信号处理迟了 40% 周期，下一拍仍按显示器时钟到达，不能误丢。
+        long period = (long)Math.Ceiling(1000000.0 / hz);
+        clock.Begin(end + period * 4 / 10);
+        clock.NoteDisplayRequest();
+        Check(clock.TakeDisplaySignal(end + period), "late UI turn must not discard the next display tick");
+        clock.Begin(end + period);
+        clock.NoteDisplayRequest();
+        clock.Begin(end + period * 2);
+        clock.NoteDisplayRequest();
+        Check(!clock.TakeDisplaySignal(end + period * 2 + 1), "timeout restores stale callback protection");
+        clock.NoteDisplayRequest();
+        Check(clock.TakeDisplaySignal(end + period * 3), "normal callback after timeout");
+        clock.Begin(end + period * 3);
+        long late = beforeInput + 1000000;
+        clock.Begin(late);
+        long recovered = clock.DeadlineUs();
+        FrameCadenceTest.Check(recovered > late && recovered - late <= (long)Math.Ceiling(1000000.0 / hz),
+            "late frame skips backlog without catch-up storm");
+        Check(clock.TakeDisplaySignal(late + period), "display recovers after a skipped interval");
+        // 静止后点击展开面板。首拍落在半个刷新周期内，不能误判为旧回调。
+        long click = late + period * 10;
+        clock.Begin(click);
+        clock.NoteDisplayRequest();
+        clock.NoteDisplayRequest();
+        Check(clock.TakeDisplaySignal(click + period / 2), "first display tick after idle must drive the animation");
+        Check(!clock.TakeDisplaySignal(click + period / 2 + 1), "a reservation is consumed once");
+        clock.NoteDisplayRequest();
+        clock.Reset();
+        clock.Begin(click);
+        Check(!clock.TakeDisplaySignal(click + 1), "reset clears display history");
+    }
+
+    static void AnimationRequests() {
+        App app = App.CreateOffscreen("Frame requests", 120, 80);
+        app.FreezeAnimClock(1000);
+        try {
+            app.RequestCappedAnimationFrame(50);
+            Check(app.Anim.animNextMs == 1050, "explicit interval when uncapped");
+            app.SetMaxFps(144.0);
+            Check(!app.LimitDisplayRate(), "a high cap cannot outrun the display");
+            app.SetMaxFps(30.0);
+            Check(app.LimitDisplayRate(), "a lower cap skips display opportunities");
+            app.needsRedraw = false;
+            app.capDeferredRedraw = true;
+            app.SetMaxFps(60.0);
+            Check(!app.LimitDisplayRate(), "same rate uses only the display clock");
+            Check(app.needsRedraw && !app.capDeferredRedraw, "lifting a low cap keeps pending work");
+            app.RequestCappedAnimationFrame(50);
+            Check(app.Anim.animNextMs == 1000, "first capped frame is immediately due");
+            app.FreezeAnimClock(2000);
+            app.SetMaxFps(0.0);
+            app.RequestCappedAnimationFrame();
+            Check(app.Anim.animNextMs == 2001, "default request uses the shared animation clock");
+            app.Anim.BeginFrameReset();
+            app.RequestPaintAnimationFrameIn(0, 0, 10, 10);
+            app.Anim.RequestFullAt(2005, true);
+            Check(app.Anim.IsPaintOnlyDue() && app.Anim.animRectAll && app.Anim.animNextMs == 2001,
+                "deferred full hover paint keeps the earlier paint-only animation deadline");
+            app.RequestAnimationFrame();
+            Check(!app.Anim.IsPaintOnlyDue(), "a layout animation still invalidates a mixed frame");
+            app.Anim.BeginFrameReset();
+            app.Anim.RequestAt(2100, 60, 50, 24, 16, 0, 120, 80, true);
+            app.Damage.partialPending = true;
+            app.Damage.dmgX = 5; app.Damage.dmgY = 2; app.Damage.dmgW = 16; app.Damage.dmgH = 8;
+            app.Damage.IncludeAnimation();
+            Check(app.Damage.partialPending && app.Damage.dmgX == 5 && app.Damage.dmgY == 2
+                && app.Damage.dmgW == 79 && app.Damage.dmgH == 64,
+                "an early hover frame includes both the tab header and animated content");
+            app.Anim.RequestFullAt(2100, true);
+            app.Damage.IncludeAnimation();
+            Check(!app.Damage.partialPending, "a full animation request cancels an input-only clip");
+        } finally {
+            app.UnfreezeAnimClock();
+            app.StopLoop();
+            app.canvas.Destroy();
+        }
+    }
+
+    static void PollInput() {
+        #if WINDOWS
+        App app = App.CreateDark("Frame cadence input", 320, 240);
+        int drained = 0;
+        while (drained < 64 && app.PollOneEvent() > 0) { drained++; }
+        // Measure queued input after the first caption layout, as in a live window.
+        FrameCadenceTest.Check(app.PrepareChromeTree(), "initial caption layout is ready");
+        app.needsRedraw = false;
+        app.NotifyFrameReady();
+        app.NotifyFrameReady();
+        app.PollOneEvent();
+        Check(app.needsRedraw || app.Anim.animNextMs >= 0, "published frame schedules display");
+        app.needsRedraw = true;
+        app.lastPresentMs = BackendWindow.GetTickMs();
+        app.window.InjectEvent(2, 80, 90, 0, 0, 0);
+        long start = Stopwatch.GetMicroseconds();
+        int result = app.PollOneEvent();
+        long elapsed = Stopwatch.GetMicroseconds() - start;
+        FrameCadenceTest.Check(result == 1 && app.EventKind() == 2, "queued press consumed");
+        FrameCadenceTest.Check(elapsed < 12000, "input poll slept a frame budget");
+        FrameCadenceTest.Check(app.mouseX == 80 && app.mouseY == 90, "press coordinates updated without hover");
+        app.window.InjectEvent(3, 80, 90, 0, 0, 0);
+        FrameCadenceTest.Check(app.PollOneEvent() == 1 && app.EventKind() == 3, "queued release preserved");
+        app.window.InjectEvent(2, 90, 100, 0, 0, 0);
+        Check(app.window.WaitEventTimeout(0) == 0 && app.window.EventKind() == 2, "zero timeout drains queued input");
+        app.window.Destroy();
+        app.canvas.Destroy();
+        #endif
+    }
+
+    static void Main() {
+        FrameCadenceTest test = new FrameCadenceTest();
+        test.Exchange();
+#if !WASM32
+        InterruptibleTimer();
+        IndependentFrames();
+#endif
+        FrameCadenceTest.Rate(59.94);
+        FrameCadenceTest.Rate(60.0);
+        FrameCadenceTest.Rate(90.0);
+        FrameCadenceTest.Rate(120.0);
+        FrameCadenceTest.Rate(144.0);
+        FrameCadenceTest.Rate(240.0);
+        FrameCadence clock = new FrameCadence();
+        clock.SetRate(0.0);
+        FrameCadenceTest.Check(clock.Rate() == 60.0, "invalid display fallback");
+        clock.SetRate(144.0);
+        clock.Begin(1000000);
+        clock.SetRate(120.0);
+        clock.Begin(2000000);
+        FrameCadenceTest.Check(clock.DeadlineUs() == 2008334, "monitor rate change resets cadence");
+        FrameCadenceTest.AnimationRequests();
+        FrameCadenceTest.PollInput();
+        Console.WriteLine("FRAME_CADENCE_OK");
+    }
+}

@@ -1,0 +1,795 @@
+// CpuGuiBlitOps.zan: Bitmap blitting, vector tile blending, and affine surface compositing helpers for CpuGuiBackend.
+
+using System;
+using System.Collections.Generic;
+using System.Interop;
+using System.Runtime.Intrinsics;
+using Zan.Gui.Engine.Core;
+
+namespace Zan.Gui.Graphics.Cpu;
+
+internal static class CpuGuiBlitOps {
+    private const double Pi = 3.14159265358979323846;
+    private const int MaxScaledCachePixels = 4 * 1024 * 1024;
+    private static long scaledCacheBytes;
+    private static long scaledCacheTick;
+    // 原图拥有缩放结果。全局预算只登记弱引用，不能让小缩略图延长整张原图的寿命。
+    private const int MaxScaledOwners = 1024;
+    private static List<WeakReference<GuiBitmap>> scaledOwners;
+
+    public static bool BlitNativePixels(
+        GuiSurface s, nint pixelsPtr, int width, int height, int stridePx,
+        int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh
+    ) {
+        if (s == null || !s.PrepareCpuPixels() || pixelsPtr == (nint)0 || width <= 0 || height <= 0 || stridePx < width) { return false; }
+        int isx = sw <= 0 ? 0 : sx; int isy = sh <= 0 ? 0 : sy;
+        int isw = sw <= 0 ? width : sw; int ish = sh <= 0 ? height : sh;
+        int idw = dw <= 0 ? isw : dw; int idh = dh <= 0 ? ish : dh;
+        if (idw != isw || idh != ish) { return false; }
+        int x0 = dx > s.ClipX0 ? dx : s.ClipX0;
+        int y0 = dy > s.ClipY0 ? dy : s.ClipY0;
+        long ex = (long)dx + (long)idw; long ey = (long)dy + (long)idh;
+        int x1 = ex < (long)s.ClipX1 ? (int)ex : s.ClipX1;
+        int y1 = ey < (long)s.ClipY1 ? (int)ey : s.ClipY1;
+        if (idw <= 0 || idh <= 0 || x1 <= x0 || y1 <= y0) { return true; }
+        long left = (long)dx - (long)isx;
+        long top = (long)dy - (long)isy;
+        if (left >= x1 || top >= y1 || left + width <= x0 || top + height <= y0) { return true; }
+        if (left > x0) { x0 = (int)left; }
+        if (top > y0) { y0 = (int)top; }
+        if (left + width < x1) { x1 = (int)(left + width); }
+        if (top + height < y1) { y1 = (int)(top + height); }
+        s.MarkDirty(x0, y0, x1, y1);
+        uint[] dst = s.CpuPixels;
+        nint dBase = (nint)dst;
+        int count = x1 - x0;
+        for (int py = y0; py < y1; py = py + 1) {
+            long off = ((long)py - top) * (long)stridePx + ((long)x0 - left);
+            nint row = pixelsPtr + (nint)(off * 4L);
+            Span<uint> src = new Span<uint>(row, count);
+            int dRow = py * s.Stride + x0;
+            int x = 0;
+            while (x < count) {
+                int end = count;
+                if (count - x >= 16) {
+                    nint at = row + (nint)(x * 4);
+                    Vector128 a = Vector128.Load(at);
+                    Vector128 b = Vector128.Load(at + (nint)16);
+                    Vector128 c = Vector128.Load(at + (nint)32);
+                    Vector128 d = Vector128.Load(at + (nint)48);
+                    Vector128 both = Vector128.And(Vector128.And(a, b), Vector128.And(c, d));
+                    if ((((both.Low & both.High) >>> 24) & 0xFF000000FFL) == 0xFF000000FFL) {
+                        nint outPtr = dBase + (nint)((long)(dRow + x) * 4L);
+                        Vector128.Store(outPtr, a);
+                        Vector128.Store(outPtr + (nint)16, b);
+                        Vector128.Store(outPtr + (nint)32, c);
+                        Vector128.Store(outPtr + (nint)48, d);
+                        x = x + 16;
+                        continue;
+                    }
+                    end = x + 16;
+                }
+                while (x < end) {
+                    uint sp = src[x];
+                    uint sa = sp >> 24;
+                    if (sa == 255U) { dst[dRow + x] = sp; }
+                    else if (sa != 0U) { dst[dRow + x] = GuiColorOps.BlendOver(dst[dRow + x], sp); }
+                    x = x + 1;
+                }
+            }
+        }
+        return true;
+    }
+
+    public static bool BlitYuv(
+        GuiSurface s,
+        int format,
+        int colorSpace,
+        nint yPtr, int yStride,
+        nint uPtr, int uStride,
+        nint vPtr, int vStride,
+        int width, int height,
+        int dx, int dy, int dw, int dh,
+        int sx, int sy, int sw, int sh
+    ) {
+        if (s == null || !s.PrepareCpuPixels() || yPtr == (nint)0 || uPtr == (nint)0 || width <= 0 || height <= 0) {
+            return false;
+        }
+        if (format != 1 && format != 2) { return false; }
+        if (format == 1 && vPtr == (nint)0) { return false; }
+        int isx = sw <= 0 ? 0 : sx;
+        int isy = sh <= 0 ? 0 : sy;
+        int isw = sw <= 0 ? width : sw;
+        int ish = sh <= 0 ? height : sh;
+        int idw = dw <= 0 ? isw : dw;
+        int idh = dh <= 0 ? ish : dh;
+        if (idw <= 0 || idh <= 0 || isw <= 0 || ish <= 0) { return true; }
+        int x0 = dx > s.ClipX0 ? dx : s.ClipX0;
+        int y0 = dy > s.ClipY0 ? dy : s.ClipY0;
+        long ex = (long)dx + (long)idw;
+        long ey = (long)dy + (long)idh;
+        int x1 = ex < (long)s.ClipX1 ? (int)ex : s.ClipX1;
+        int y1 = ey < (long)s.ClipY1 ? (int)ey : s.ClipY1;
+        if (x1 <= x0 || y1 <= y0) { return true; }
+        s.MarkDirty(x0, y0, x1, y1);
+
+        int cw = (width + 1) / 2;
+        int ch = (height + 1) / 2;
+        int ys = yStride >= width ? yStride : width;
+        int us = format == 2
+            ? (uStride >= cw * 2 ? uStride : cw * 2)
+            : (uStride >= cw ? uStride : cw);
+        int vs = format == 1 ? (vStride >= cw ? vStride : cw) : 0;
+
+        Span<byte> ySpan = new Span<byte>(yPtr, (height - 1) * ys + width);
+        Span<byte> uSpan = new Span<byte>(uPtr, (ch - 1) * us + (format == 2 ? cw * 2 : cw));
+        Span<byte> vSpan = format == 1 ? new Span<byte>(vPtr, (ch - 1) * vs + cw) : uSpan;
+        uint[] dpx = s.CpuPixels;
+
+        for (int py = y0; py < y1; py = py + 1) {
+            int srcY = isy + (int)(((long)(py - dy) * (long)ish) / (long)idh);
+            if (srcY < 0) { srcY = 0; } else if (srcY >= height) { srcY = height - 1; }
+            int yRow = srcY * ys;
+            int cy = srcY >> 1;
+            if (cy >= ch) { cy = ch - 1; }
+            int uRow = cy * us;
+            int vRow = cy * vs;
+            int dRow = py * s.Stride;
+            for (int px = x0; px < x1; px = px + 1) {
+                int srcX = isx + (int)(((long)(px - dx) * (long)isw) / (long)idw);
+                if (srcX < 0) { srcX = 0; } else if (srcX >= width) { srcX = width - 1; }
+                int yv = (int)ySpan[yRow + srcX];
+                int cx = srcX >> 1;
+                if (cx >= cw) { cx = cw - 1; }
+                int uv = format == 2 ? (int)uSpan[uRow + cx * 2] : (int)uSpan[uRow + cx];
+                int vv = format == 2 ? (int)uSpan[uRow + cx * 2 + 1] : (int)vSpan[vRow + cx];
+                dpx[dRow + px] = CpuGuiBlitOps.YuvSampleToArgb(yv, uv, vv, colorSpace);
+            }
+        }
+        return true;
+    }
+
+    private static uint YuvSampleToArgb(int y, int u, int v, int colorSpace) {
+        int d = u - 128;
+        int e = v - 128;
+        int r;
+        int g;
+        int b;
+        if (colorSpace == 1) {
+            r = y + ((359 * e + 128) >> 8);
+            g = y - ((88 * d + 183 * e + 128) >> 8);
+            b = y + ((454 * d + 128) >> 8);
+        } else if (colorSpace == 2) {
+            int c = y - 16;
+            r = (298 * c + 459 * e + 128) >> 8;
+            g = (298 * c - 55 * d - 136 * e + 128) >> 8;
+            b = (298 * c + 541 * d + 128) >> 8;
+        } else if (colorSpace == 3) {
+            r = y + ((403 * e + 128) >> 8);
+            g = y - ((48 * d + 120 * e + 128) >> 8);
+            b = y + ((475 * d + 128) >> 8);
+        } else {
+            int c = y - 16;
+            r = (298 * c + 409 * e + 128) >> 8;
+            g = (298 * c - 100 * d - 208 * e + 128) >> 8;
+            b = (298 * c + 516 * d + 128) >> 8;
+        }
+        if (r < 0) { r = 0; } else if (r > 255) { r = 255; }
+        if (g < 0) { g = 0; } else if (g > 255) { g = 255; }
+        if (b < 0) { b = 0; } else if (b > 255) { b = 255; }
+        return 0xFF000000U | ((uint)r << 16) | ((uint)g << 8) | (uint)b;
+    }
+
+    private static void WriteBlitPixel(uint[] dst, int idx, uint sp, uint tint) {
+        uint mod = GuiColorOps.ModulateTint(sp, tint);
+        uint sa = (mod >> 24) & 255U;
+        if (sa == 0U) { return; }
+        dst[idx] = sa == 255U ? mod : GuiColorOps.BlendOver(dst[idx], mod);
+    }
+
+    internal static void DropScaledCaches() {
+        if (CpuGuiBlitOps.scaledOwners != null) {
+            for (int i = 0; i < CpuGuiBlitOps.scaledOwners.Count; i = i + 1) {
+                GuiBitmap owner = CpuGuiBlitOps.scaledOwners[i].Target;
+                if (owner != null) { owner.FreeScaledCaches(); }
+            }
+            CpuGuiBlitOps.scaledOwners.Clear();
+        }
+        CpuGuiBlitOps.scaledCacheBytes = 0L;
+    }
+
+    private static GuiScaledImage GetScaledEntry(GuiBitmap bitmap, int isx, int isy, int isw, int ish, int idw, int idh, bool bilinear) {
+        if (!bitmap.ScaleCacheable || idw > GuiSurface.MaxDimension || idh > GuiSurface.MaxDimension
+            || (long)idw * (long)idh > (long)CpuGuiBlitOps.MaxScaledCachePixels) { return null; }
+        CpuGuiBlitOps.scaledCacheTick = CpuGuiBlitOps.scaledCacheTick + 1L;
+        uint bSerial = bitmap.Serial;
+        GuiScaledImage e = bitmap.ScaledHead;
+        int n = 0;
+        GuiScaledImage oldest = e;
+        GuiScaledImage beforeOldest = null;
+        GuiScaledImage prev = null;
+        while (e != null) {
+            if (e.SourceSerial == bSerial && e.Dw == idw && e.Dh == idh && e.Sx == isx && e.Sy == isy && e.Sw == isw && e.Sh == ish && e.Bilinear == bilinear) {
+                e.Stamp = CpuGuiBlitOps.scaledCacheTick;
+                CpuGuiBackend.ScaledCacheHits = CpuGuiBackend.ScaledCacheHits + 1L;
+                return e;
+            }
+            if (e.Stamp < oldest.Stamp) { oldest = e; beforeOldest = prev; }
+            prev = e;
+            n = n + 1;
+            e = e.Next;
+        }
+        GuiScaledImage ne = null;
+        int total = idw * idh;
+        long bytes = (long)total * 4L;
+        if (n >= 4) {
+            if (beforeOldest == null) { bitmap.ScaledHead = oldest.Next; }
+            else { beforeOldest.Next = oldest.Next; }
+            oldest.Next = null;
+            CpuGuiBlitOps.scaledCacheBytes = CpuGuiBlitOps.scaledCacheBytes - (long)oldest.Dw * (long)oldest.Dh * 4L;
+            // 平移源矩形时复用淘汰项。越界采样会跳过写入，须清掉上次留下的像素。
+            if (oldest.NativePixels != (nint)0 && oldest.PixelCap >= total) {
+                ne = oldest;
+                if (isx < 0 || isy < 0 || isx > bitmap.Width - isw || isy > bitmap.Height - ish) {
+                    NativeMemory.Fill(ne.NativePixels, 0, (nint)bytes);
+                }
+            } else if (oldest.NativePixels != (nint)0) {
+                NativeMemory.Free(oldest.NativePixels);
+                oldest.NativePixels = (nint)0;
+                oldest.PixelCap = 0;
+            }
+        }
+        if (CpuGuiBlitOps.scaledCacheBytes + bytes > CpuGuiBackend.MaxScaledCacheBytes
+            || (bitmap.ScaledHead == null && CpuGuiBlitOps.scaledOwners != null
+                && CpuGuiBlitOps.scaledOwners.Count >= MaxScaledOwners)) {
+            CpuGuiBlitOps.DropScaledCaches();
+            if (ne != null && ne.NativePixels != (nint)0) {
+                NativeMemory.Free(ne.NativePixels);
+                ne.NativePixels = (nint)0;
+                ne.PixelCap = 0;
+                ne = null;
+            }
+        }
+        if (ne == null) {
+            nint ptr = NativeMemory.Alloc((nint)bytes);
+            if (ptr == (nint)0) { return null; }
+            ne = new GuiScaledImage();
+            ne.NativePixels = ptr;
+            ne.PixelCap = total;
+            if (isx < 0 || isy < 0 || isx > bitmap.Width - isw || isy > bitmap.Height - ish) {
+                NativeMemory.Fill(ne.NativePixels, 0, (nint)bytes);
+            }
+        }
+        uint[] tmp = new uint[total];
+        CpuGuiBlitOps.BlitScaledDirect(tmp, idw, bitmap, 0, 0, isx, isy, isw, ish, idw, idh, 0, 0, idw, idh, bilinear, 0xFFFFFFFFU, true);
+        NativeMemory.Copy(ne.NativePixels, (nint)tmp, (nint)bytes);
+        uint andA = 0xFF000000U;
+        for (int i = 0; i < total; i = i + 1) {
+            andA = andA & tmp[i];
+            if (andA != 0xFF000000U) { break; }
+        }
+        ne.SourceSerial = bSerial;
+        ne.Sx = isx; ne.Sy = isy; ne.Sw = isw; ne.Sh = ish; ne.Dw = idw; ne.Dh = idh; ne.Bilinear = bilinear;
+        ne.AllOpaque = andA == 0xFF000000U;
+        ne.Stamp = CpuGuiBlitOps.scaledCacheTick;
+        ne.Next = bitmap.ScaledHead;
+        if (bitmap.ScaledHead == null) {
+            if (CpuGuiBlitOps.scaledOwners == null) { CpuGuiBlitOps.scaledOwners = new List<WeakReference<GuiBitmap>>(); }
+            CpuGuiBlitOps.scaledOwners.Add(new WeakReference<GuiBitmap>(bitmap));
+        }
+        bitmap.ScaledHead = ne;
+        CpuGuiBlitOps.scaledCacheBytes = CpuGuiBlitOps.scaledCacheBytes + bytes;
+        CpuGuiBackend.ScaledCacheBuilds = CpuGuiBackend.ScaledCacheBuilds + 1L;
+        return ne;
+    }
+
+    public static void BlitPixelsFiltered(
+        GuiSurface s, GuiBitmap bitmap, int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh, bool bilinear, uint tint
+    ) {
+        if (s == null || !s.PrepareCpuPixels() || bitmap == null || !bitmap.IsValid()) { return; }
+        int isx = sw <= 0 ? 0 : sx; int isy = sh <= 0 ? 0 : sy;
+        int isw = sw <= 0 ? bitmap.Width : sw; int ish = sh <= 0 ? bitmap.Height : sh;
+        int idw = dw <= 0 ? isw : dw; int idh = dh <= 0 ? ish : dh;
+
+        if (idw == isw && idh == ish && tint == 0xFFFFFFFFU && (nint)bitmap.Pixels != (nint)s.CpuPixels) {
+            CpuGuiBlitOps.BlitNativePixels(s, (nint)bitmap.Pixels, bitmap.Width, bitmap.Height, bitmap.StridePixels,
+                                           dx, dy, idw, idh, isx, isy, isw, ish);
+            return;
+        }
+        int x0 = dx > s.ClipX0 ? dx : s.ClipX0;
+        int y0 = dy > s.ClipY0 ? dy : s.ClipY0;
+        long ex = (long)dx + (long)idw; long ey = (long)dy + (long)idh;
+        int x1 = ex < (long)s.ClipX1 ? (int)ex : s.ClipX1;
+        int y1 = ey < (long)s.ClipY1 ? (int)ey : s.ClipY1;
+        if (idw <= 0 || idh <= 0 || x1 <= x0 || y1 <= y0) { return; }
+        s.MarkDirty(x0, y0, x1, y1);
+        if (idw != isw || idh != ish) {
+            GuiScaledImage se = CpuGuiBlitOps.GetScaledEntry(bitmap, isx, isy, isw, ish, idw, idh, bilinear);
+            if (se != null && se.NativePixels != (nint)0) {
+                uint[] dpx = s.CpuPixels;
+                int spanW = x1 - x0;
+                if (tint == 0xFFFFFFFFU && se.AllOpaque) {
+                    nint sBase = se.NativePixels + (nint)(((long)(y0 - dy) * (long)idw + (long)(x0 - dx)) * 4L);
+                    nint dBase = (nint)dpx + (nint)(((long)y0 * (long)s.Stride + (long)x0) * 4L);
+                    NativeMemory.Copy2D(dBase, s.Stride * 4, sBase, idw * 4, spanW * 4, y1 - y0);
+                    return;
+                }
+                Span<uint> scaled = new Span<uint>(se.NativePixels, idw * idh);
+                if (tint == 0xFFFFFFFFU) {
+                    for (int py = y0; py < y1; py = py + 1) {
+                        int sRow = (py - dy) * idw - dx;
+                        int dRow = py * s.Stride;
+                        for (int px = x0; px < x1; px = px + 1) {
+                            uint sp = scaled[sRow + px];
+                            uint sa = sp >> 24;
+                            if (sa == 0U) { continue; }
+                            dpx[dRow + px] = sa == 255U ? sp : GuiColorOps.BlendOver(dpx[dRow + px], sp);
+                        }
+                    }
+                    return;
+                }
+                for (int py = y0; py < y1; py = py + 1) {
+                    int sRow = (py - dy) * idw - dx;
+                    int dRow = py * s.Stride;
+                    for (int px = x0; px < x1; px = px + 1) {
+                        uint sp = scaled[sRow + px];
+                        if (sp == 0U) { continue; }
+                        CpuGuiBlitOps.WriteBlitPixel(s.CpuPixels, dRow + px, sp, tint);
+                    }
+                }
+                return;
+            }
+        }
+        CpuGuiBlitOps.BlitScaledDirect(s.CpuPixels, s.Stride, bitmap, dx, dy, isx, isy, isw, ish, idw, idh, x0, y0, x1, y1, bilinear, tint, false);
+    }
+
+    private static void BlitScaledDirect(
+        uint[] dst, int stride, GuiBitmap bitmap, int dx, int dy, int isx, int isy, int isw, int ish, int idw, int idh,
+        int x0, int y0, int x1, int y1, bool bilinear, uint tint, bool rawStore
+    ) {
+        int bStride = bitmap.StridePixels;
+
+        if (idw == isw && idh == ish) {
+            for (int py = y0; py < y1; py = py + 1) {
+                int srcY = isy + (py - dy);
+                if (srcY < 0 || srcY >= bitmap.Height) { continue; }
+                int sRow = srcY * bStride; int dRow = py * stride;
+                for (int px = x0; px < x1; px = px + 1) {
+                    int srcX = isx + (px - dx);
+                    if (srcX >= 0 && srcX < bitmap.Width) { CpuGuiBlitOps.WriteBlitPixel(dst, dRow + px, bitmap.Pixels[sRow + srcX], tint); }
+                }
+            }
+            return;
+        }
+
+        if (bilinear && idw >= isw && idh >= ish) {
+            int maxSx = isx + isw - 1 < bitmap.Width - 1 ? isx + isw - 1 : bitmap.Width - 1;
+            int maxSy = isy + ish - 1 < bitmap.Height - 1 ? isy + ish - 1 : bitmap.Height - 1;
+            int minSx = isx > 0 ? isx : 0; int minSy = isy > 0 ? isy : 0;
+            for (int py = y0; py < y1; py = py + 1) {
+                double fyF = (((double)(py - dy) + 0.5) * (double)ish / (double)idh) - 0.5 + (double)isy;
+                int iy0 = (int)Math.Floor(fyF);
+                int fy = (int)((fyF - (double)iy0) * 256.0 + 0.5);
+                int sRow0 = GuiColorOps.ClampInt(iy0, minSy, maxSy) * bStride;
+                int sRow1 = GuiColorOps.ClampInt(iy0 + 1, minSy, maxSy) * bStride;
+                int dRow = py * stride;
+                for (int px = x0; px < x1; px = px + 1) {
+                    double fxF = (((double)(px - dx) + 0.5) * (double)isw / (double)idw) - 0.5 + (double)isx;
+                    int ix0 = (int)Math.Floor(fxF);
+                    int fx = (int)((fxF - (double)ix0) * 256.0 + 0.5);
+                    int sx0 = GuiColorOps.ClampInt(ix0, minSx, maxSx);
+                    int sx1 = GuiColorOps.ClampInt(ix0 + 1, minSx, maxSx);
+                    uint sp = GuiColorOps.SampleBilinear(bitmap.Pixels[sRow0 + sx0], bitmap.Pixels[sRow0 + sx1],
+                                                         bitmap.Pixels[sRow1 + sx0], bitmap.Pixels[sRow1 + sx1], fx, fy);
+                    if (rawStore) { dst[dRow + px] = sp; } else { CpuGuiBlitOps.WriteBlitPixel(dst, dRow + px, sp, tint); }
+                }
+            }
+            return;
+        }
+
+        bool boxX = idw < isw; bool boxY = idh < ish;
+        for (int py = y0; py < y1; py = py + 1) {
+            int sy0 = boxY ? (isy + (int)(((long)(py - dy) * (long)ish) / (long)idh))
+                           : (isy + (int)((((long)(py - dy) * 2L + 1L) * (long)ish) / (2L * (long)idh)));
+            int sy1 = boxY ? (isy + (int)(((long)(py - dy + 1) * (long)ish + (long)idh - 1L) / (long)idh)) : (sy0 + 1);
+            if (sy1 <= sy0) { sy1 = sy0 + 1; }
+            if (sy0 < 0 || sy1 > bitmap.Height) { continue; }
+            int dRow = py * stride;
+            for (int px = x0; px < x1; px = px + 1) {
+                int sx0 = boxX ? (isx + (int)(((long)(px - dx) * (long)isw) / (long)idw))
+                               : (isx + (int)((((long)(px - dx) * 2L + 1L) * (long)isw) / (2L * (long)idw)));
+                int sx1 = boxX ? (isx + (int)(((long)(px - dx + 1) * (long)isw + (long)idw - 1L) / (long)idw)) : (sx0 + 1);
+                if (sx1 <= sx0) { sx1 = sx0 + 1; }
+                if (sx0 < 0 || sx1 > bitmap.Width) { continue; }
+                int count = (sx1 - sx0) * (sy1 - sy0);
+                uint sp;
+                if (count == 1) {
+                    sp = bitmap.Pixels[sy0 * bStride + sx0];
+                } else if (count <= 257) {
+                    // 每通道占 16 位，257 × 255 恰好不进位。低到高为 B、R、G、A。
+                    ulong sum = 0UL;
+                    for (int yy = sy0; yy < sy1; yy++) {
+                        int row = yy * bStride;
+                        for (int xx = sx0; xx < sx1; xx++) {
+                            ulong p = (ulong)bitmap.Pixels[row + xx];
+                            sum += (p | (p << 24)) & 0x00FF00FF00FF00FFUL;
+                        }
+                    }
+                    sp = GuiColorOps.PackAverage((int)(sum >> 48), (int)((sum >> 16) & 65535UL),
+                        (int)((sum >> 32) & 65535UL), (int)(sum & 65535UL), count >> 1, GuiColorOps.AverageReciprocal(count));
+                } else {
+                    long sa = 0L; long sr = 0L; long sg = 0L; long sb = 0L;
+                    for (int yy = sy0; yy < sy1; yy++) {
+                        int row = yy * bStride;
+                        for (int xx = sx0; xx < sx1; xx++) {
+                            uint p = bitmap.Pixels[row + xx];
+                            sa += (long)(p >> 24); sr += (long)((p >> 16) & 255U);
+                            sg += (long)((p >> 8) & 255U); sb += (long)(p & 255U);
+                        }
+                    }
+                    long half = (long)(count >> 1);
+                    sp = ((uint)((sa + half) / count) << 24) | ((uint)((sr + half) / count) << 16) |
+                         ((uint)((sg + half) / count) << 8) | (uint)((sb + half) / count);
+                }
+                if (rawStore) { dst[dRow + px] = sp; } else { CpuGuiBlitOps.WriteBlitPixel(dst, dRow + px, sp, tint); }
+            }
+        }
+    }
+
+    private static void BlitRotatedQuad(
+        GuiSurface s, GuiBitmap bitmap, double dx, double dy, double dw, double dh,
+        int sx, int sy, int sw, int sh, uint tint, double deg
+    ) {
+        if (dw <= 0.0 || dh <= 0.0 || sw <= 0 || sh <= 0) { return; }
+        double rad = deg * (CpuGuiBlitOps.Pi / 180.0);
+        double cosA = Math.Cos(rad); double sinA = Math.Sin(rad);
+        double dstCx = dx + dw * 0.5; double dstCy = dy + dh * 0.5;
+        double halfW = (Math.Abs(cosA) * dw + Math.Abs(sinA) * dh) * 0.5;
+        double halfH = (Math.Abs(sinA) * dw + Math.Abs(cosA) * dh) * 0.5;
+
+        int ox0 = GuiColorOps.ClampInt((int)Math.Floor(dstCx - halfW) - 1, s.ClipX0, s.ClipX1);
+        int oy0 = GuiColorOps.ClampInt((int)Math.Floor(dstCy - halfH) - 1, s.ClipY0, s.ClipY1);
+        int ox1 = GuiColorOps.ClampInt((int)Math.Ceiling(dstCx + halfW) + 1, s.ClipX0, s.ClipX1);
+        int oy1 = GuiColorOps.ClampInt((int)Math.Ceiling(dstCy + halfH) + 1, s.ClipY0, s.ClipY1);
+        if (ox1 <= ox0 || oy1 <= oy0) { return; }
+        s.MarkDirty(ox0, oy0, ox1, oy1);
+
+        int bStride = bitmap.StridePixels;
+        double scaleX = (double)sw / dw; double scaleY = (double)sh / dh;
+        double srcCx = (double)sx + (double)sw * 0.5; double srcCy = (double)sy + (double)sh * 0.5;
+        int minSx = sx > 0 ? sx : 0; int minSy = sy > 0 ? sy : 0;
+        int maxSx = sx + sw - 1 < bitmap.Width - 1 ? sx + sw - 1 : bitmap.Width - 1;
+        int maxSy = sy + sh - 1 < bitmap.Height - 1 ? sy + sh - 1 : bitmap.Height - 1;
+
+        for (int py = oy0; py < oy1; py = py + 1) {
+            double rdy = (double)py + 0.5 - dstCy;
+            int dRow = py * s.Stride;
+            for (int px = ox0; px < ox1; px = px + 1) {
+                double rdx = (double)px + 0.5 - dstCx;
+                double u = (rdx * cosA + rdy * sinA) * scaleX + srcCx - 0.5;
+                double v = (-rdx * sinA + rdy * cosA) * scaleY + srcCy - 0.5;
+                if (u < (double)sx - 0.5 || v < (double)sy - 0.5 || u > (double)(sx + sw) - 0.5 || v > (double)(sy + sh) - 0.5) {
+                    continue;
+                }
+                int ix0 = (int)Math.Floor(u); int iy0 = (int)Math.Floor(v);
+                int fx = (int)((u - (double)ix0) * 256.0 + 0.5);
+                int fy = (int)((v - (double)iy0) * 256.0 + 0.5);
+                int cx0 = GuiColorOps.ClampInt(ix0, minSx, maxSx); int cx1 = GuiColorOps.ClampInt(ix0 + 1, minSx, maxSx);
+                int cy0 = GuiColorOps.ClampInt(iy0, minSy, maxSy); int cy1 = GuiColorOps.ClampInt(iy0 + 1, minSy, maxSy);
+                uint sp = GuiColorOps.SampleBilinear(bitmap.Pixels[cy0 * bStride + cx0], bitmap.Pixels[cy0 * bStride + cx1],
+                                                     bitmap.Pixels[cy1 * bStride + cx0], bitmap.Pixels[cy1 * bStride + cx1], fx, fy);
+                CpuGuiBlitOps.WriteBlitPixel(s.CpuPixels, dRow + px, sp, tint);
+            }
+        }
+    }
+
+    public static void BlitPixelsBatch(GuiSurface surface, GuiBitmap bitmap, float[] quads, int count) {
+        if (surface == null || !surface.PrepareCpuPixels() || bitmap == null || !bitmap.IsValid() || quads == null || count <= 0) { return; }
+        int maxCount = quads.Length / 10;
+        int limit = count < maxCount ? count : maxCount;
+        for (int i = 0; i < limit; i = i + 1) {
+            int off = i * 10;
+            double dx = (double)quads[off];     double dy = (double)quads[off + 1];
+            double dw = (double)quads[off + 2]; double dh = (double)quads[off + 3];
+            int sx = (int)quads[off + 4]; int sy = (int)quads[off + 5];
+            int sw = (int)quads[off + 6]; int sh = (int)quads[off + 7];
+            uint tint = unchecked((uint)BitConverter.SingleToInt32Bits(quads[off + 8]));
+            double rotDeg = (double)quads[off + 9];
+            if (Math.Abs(rotDeg) > 1e-4) {
+                int effSw = sw <= 0 ? bitmap.Width : sw; int effSh = sh <= 0 ? bitmap.Height : sh;
+                CpuGuiBlitOps.BlitRotatedQuad(surface, bitmap, dx, dy, dw <= 0.0 ? (double)effSw : dw, dh <= 0.0 ? (double)effSh : dh,
+                                              sw <= 0 ? 0 : sx, sh <= 0 ? 0 : sy, effSw, effSh, tint, rotDeg);
+            } else {
+                CpuGuiBlitOps.BlitPixelsFiltered(surface, bitmap, (int)dx, (int)dy, (int)dw, (int)dh, sx, sy, sw, sh, false, tint);
+            }
+        }
+    }
+
+    public static void BlendTile(GuiSurface s, uint[] pixels, int x, int y, int w, int h) {
+        if (s == null || !s.PrepareCpuPixels() || pixels == null || w <= 0 || h <= 0 || pixels.Length < w * h) { return; }
+        int x0 = x > s.ClipX0 ? x : s.ClipX0;
+        int y0 = y > s.ClipY0 ? y : s.ClipY0;
+        int x1 = x + w < s.ClipX1 ? x + w : s.ClipX1;
+        int y1 = y + h < s.ClipY1 ? y + h : s.ClipY1;
+        if (x1 <= x0 || y1 <= y0) { return; }
+        s.MarkDirty(x0, y0, x1, y1);
+        uint[] dst = s.CpuPixels;
+        for (int py = y0; py < y1; py = py + 1) {
+            int sRow = (py - y) * w - x;
+            int dRow = py * s.Stride;
+            for (int px = x0; px < x1; px = px + 1) {
+                uint sp = pixels[sRow + px];
+                uint sa = sp >> 24;
+                if (sa == 0U) { continue; }
+                int di = dRow + px;
+                if (sa == 255U) { dst[di] = sp; continue; }
+                uint d = dst[di];
+                dst[di] = (d >> 24) == 255U
+                    ? GuiColorOps.BlendOverOpaqueFast(d, (sp >> 16) & 255U, (sp >> 8) & 255U, sp & 255U, sa)
+                    : GuiColorOps.BlendOver(d, sp);
+            }
+        }
+    }
+
+    public static GuiSavedRegion SaveRegion(GuiSurface s, int x, int y, int w, int h) {
+        uint[] px = CpuGuiBlitOps.ReadRegion(s, x, y, w, h);
+        if (px == null) { return null; }
+        GuiSavedRegion r = new GuiSavedRegion();
+        r.Pixels = px;
+        return r;
+    }
+
+    public static void ReleaseSavedRegion(GuiSavedRegion r) {
+        if (r != null && r.Texture == 0U) { r.Pixels = null; }
+    }
+
+    public static uint[] ReadRegion(GuiSurface s, int x, int y, int w, int h) {
+        if (s == null || !s.PrepareCpuPixels() || w <= 0 || h <= 0) { return null; }
+        uint[] outPx = new uint[w * h];
+        for (int j = 0; j < h; j = j + 1) {
+            int py = y + j;
+            if (py < 0 || py >= s.Height) { continue; }
+            int i0 = x < 0 ? -x : 0;
+            int i1 = x + w > s.Width ? s.Width - x : w;
+            if (i1 > i0) { GuiColorOps.CopyPx(s.CpuPixels, py * s.Stride + x + i0, outPx, j * w + i0, i1 - i0); }
+        }
+        return outPx;
+    }
+
+    public static void RestoreMasked(GuiSurface s, uint[] saved, byte[] mask, int x, int y, int w, int h) {
+        if (s == null || !s.PrepareCpuPixels() || saved == null || mask == null || w <= 0 || h <= 0) { return; }
+        int x0 = x < 0 ? 0 : x;
+        int y0 = y < 0 ? 0 : y;
+        int x1 = x + w > s.Width ? s.Width : x + w;
+        int y1 = y + h > s.Height ? s.Height : y + h;
+        if (x1 <= x0 || y1 <= y0) { return; }
+        s.MarkDirty(x0, y0, x1, y1);
+        uint[] dst = s.CpuPixels;
+        for (int py = y0; py < y1; py = py + 1) {
+            int row = (py - y) * w - x;
+            int dRow = py * s.Stride;
+            for (int px = x0; px < x1; px = px + 1) {
+                uint m = (uint)mask[row + px];
+                if (m == 255U) { continue; }
+                uint sv = saved[row + px];
+                int di = dRow + px;
+                if (m == 0U) { dst[di] = sv; continue; }
+                dst[di] = CpuGuiBlitOps.LerpPremul(sv, dst[di], m);
+            }
+        }
+    }
+
+    private static uint LerpPremul(uint a0px, uint a1px, uint m) {
+        uint im = 255U - m;
+        uint a0 = a0px >> 24; uint a1 = a1px >> 24;
+        uint ax = a1 * m + a0 * im;
+        uint oa = (ax + 1U + (ax >>> 8)) >>> 8;
+        if (oa == 0U) { return 0U; }
+        uint w0 = a0 * im; uint w1 = a1 * m;
+        uint den = w0 + w1;
+        uint half = den >> 1;
+        uint r = (((a0px >> 16) & 255U) * w0 + ((a1px >> 16) & 255U) * w1 + half) / den;
+        uint g = (((a0px >> 8) & 255U) * w0 + ((a1px >> 8) & 255U) * w1 + half) / den;
+        uint b = ((a0px & 255U) * w0 + (a1px & 255U) * w1 + half) / den;
+        return (oa << 24) | (r << 16) | (g << 8) | b;
+    }
+
+    private static void AccumulateTap(uint[] srcPix, int stride, int rw, int rh, int x, int y, uint w, uint[] sums) {
+        if (x < 0 || x >= rw || y < 0 || y >= rh) { return; }
+        uint p = srcPix[y * stride + x];
+        uint a = (p >> 24) & 255U;
+        if (a == 0U) { return; }
+        uint wa = a * w;
+        sums[0] = sums[0] + wa;
+        sums[1] = sums[1] + ((p >> 16) & 255U) * wa;
+        sums[2] = sums[2] + ((p >> 8) & 255U) * wa;
+        sums[3] = sums[3] + (p & 255U) * wa;
+    }
+
+    public static void CompositeSurface(
+        GuiSurface dst, GuiSurface src, int x, int y, int w, int h, int scalePm, int degTenths, int opacityPm, uint[] sums
+    ) {
+        if (dst == null || src == null || !dst.PrepareCpuPixels() || !src.PrepareCpuPixels() || dst == src) { return; }
+        int rw = w > src.Width ? src.Width : w;
+        int rh = h > src.Height ? src.Height : h;
+        int op = opacityPm > 1000 ? 1000 : opacityPm;
+        if (rw <= 0 || rh <= 0 || scalePm <= 0 || op <= 0) { return; }
+        int deg = degTenths % 3600;
+        if (deg < 0) { deg = deg + 3600; }
+
+        if (deg == 0 && scalePm == 1000) {
+            int sx0 = 0; int sy0 = 0; int dx0 = x; int dy0 = y; int cw = rw; int ch = rh;
+            if (dx0 < dst.ClipX0) { int cut = dst.ClipX0 - dx0; dx0 = dx0 + cut; sx0 = sx0 + cut; cw = cw - cut; }
+            if (dy0 < dst.ClipY0) { int cut = dst.ClipY0 - dy0; dy0 = dy0 + cut; sy0 = sy0 + cut; ch = ch - cut; }
+            if (dx0 + cw > dst.ClipX1) { cw = dst.ClipX1 - dx0; }
+            if (dy0 + ch > dst.ClipY1) { ch = dst.ClipY1 - dy0; }
+            if (cw <= 0 || ch <= 0) { return; }
+            dst.MarkDirty(dx0, dy0, dx0 + cw, dy0 + ch);
+            if (src.CpuPixels != null && dst.CpuPixels != null
+                && (long)(sy0 + ch - 1) * (long)src.Stride + (long)(sx0 + cw) <= (long)src.CpuPixels.Length
+                && (long)(dy0 + ch - 1) * (long)dst.Stride + (long)(dx0 + cw) <= (long)dst.CpuPixels.Length) {
+                nint srcBase = (nint)src.CpuPixels;
+                nint dstBase = (nint)dst.CpuPixels;
+                for (int row = 0; row < ch; row = row + 1) {
+                    nint sp = srcBase + ((nint)(sy0 + row) * (nint)src.Stride + (nint)sx0) * 4;
+                    nint dp = dstBase + ((nint)(dy0 + row) * (nint)dst.Stride + (nint)dx0) * 4;
+                    nint end = sp + (nint)cw * 4;
+                    while (sp < end) {
+                        uint sPx = unchecked((uint)Marshal.ReadInt32(sp));
+                        uint sa = (sPx >> 24) & 255U;
+                        if (sa != 0U) {
+                            if (op < 1000) { sa = (sa * (uint)op + 500U) / 1000U; }
+                            if (sa != 0U) {
+                                uint outCol = (sa << 24) | (sPx & 0x00FFFFFFU);
+                                if (sa == 255U) {
+                                    Marshal.WriteInt32(dp, unchecked((int)outCol));
+                                } else {
+                                    uint dPx = unchecked((uint)Marshal.ReadInt32(dp));
+                                    Marshal.WriteInt32(dp, unchecked((int)GuiColorOps.BlendOver(dPx, outCol)));
+                                }
+                            }
+                        }
+                        sp = sp + 4;
+                        dp = dp + 4;
+                    }
+                }
+            }
+            return;
+        }
+
+        double scale = (double)scalePm / 1000.0;
+        double invScale = 1.0 / scale;
+        double rad = ((double)deg * 0.1) * (CpuGuiBlitOps.Pi / 180.0);
+        double cosA = Math.Cos(rad); double sinA = Math.Sin(rad);
+        double cx = (double)rw * 0.5; double cy = (double)rh * 0.5;
+        double dstCx = (double)x + cx; double dstCy = (double)y + cy;
+        double halfW = (Math.Abs(cosA) * (double)rw + Math.Abs(sinA) * (double)rh) * 0.5 * scale;
+        double halfH = (Math.Abs(sinA) * (double)rw + Math.Abs(cosA) * (double)rh) * 0.5 * scale;
+
+        int ox0 = GuiColorOps.ClampInt((int)Math.Floor(dstCx - halfW) - 1, dst.ClipX0, dst.ClipX1);
+        int oy0 = GuiColorOps.ClampInt((int)Math.Floor(dstCy - halfH) - 1, dst.ClipY0, dst.ClipY1);
+        int ox1 = GuiColorOps.ClampInt((int)Math.Ceiling(dstCx + halfW) + 1, dst.ClipX0, dst.ClipX1);
+        int oy1 = GuiColorOps.ClampInt((int)Math.Ceiling(dstCy + halfH) + 1, dst.ClipY0, dst.ClipY1);
+        if (ox1 <= ox0 || oy1 <= oy0) { return; }
+        dst.MarkDirty(ox0, oy0, ox1, oy1);
+
+        double invA = cosA * invScale; double invB = sinA * invScale;
+        double invC = -sinA * invScale; double invD = cosA * invScale;
+        long dsdx = (long)Math.Floor(invA * 65536.0 + 0.5); long dsdy = (long)Math.Floor(invB * 65536.0 + 0.5);
+        long dtdx = (long)Math.Floor(invC * 65536.0 + 0.5); long dtdy = (long)Math.Floor(invD * 65536.0 + 0.5);
+        double startDx = (double)ox0 + 0.5 - dstCx; double startDy = (double)oy0 + 0.5 - dstCy;
+        long rowSx = (long)Math.Floor((startDx * invA + startDy * invB + cx - 0.5) * 65536.0 + 0.5);
+        long rowSy = (long)Math.Floor((startDx * invC + startDy * invD + cy - 0.5) * 65536.0 + 0.5);
+        ulong opU = (ulong)op;
+
+        for (int py = oy0; py < oy1; py = py + 1) {
+            long sxFp = rowSx; long syFp = rowSy;
+            rowSx = rowSx + dsdy; rowSy = rowSy + dtdy;
+            int dRow = py * dst.Stride;
+            for (int px = ox0; px < ox1; px = px + 1) {
+                int ix = (int)((sxFp + 0x40000000L) >> 16) - 16384;
+                int iy = (int)((syFp + 0x40000000L) >> 16) - 16384;
+                int fx = (int)((sxFp - ((long)ix << 16) + 128L) >> 8);
+                int fy = (int)((syFp - ((long)iy << 16) + 128L) >> 8);
+                sxFp = sxFp + dsdx; syFp = syFp + dtdx;
+                if (ix < -1 || iy < -1 || ix >= rw || iy >= rh) { continue; }
+                int omx = 256 - fx; int omy = 256 - fy;
+                sums[0] = 0U; sums[1] = 0U; sums[2] = 0U; sums[3] = 0U;
+                CpuGuiBlitOps.AccumulateTap(src.CpuPixels, src.Stride, rw, rh, ix,     iy,     (uint)((omx * omy) >> 4), sums);
+                CpuGuiBlitOps.AccumulateTap(src.CpuPixels, src.Stride, rw, rh, ix + 1, iy,     (uint)((fx  * omy) >> 4), sums);
+                CpuGuiBlitOps.AccumulateTap(src.CpuPixels, src.Stride, rw, rh, ix,     iy + 1, (uint)((omx * fy)  >> 4), sums);
+                CpuGuiBlitOps.AccumulateTap(src.CpuPixels, src.Stride, rw, rh, ix + 1, iy + 1, (uint)((fx  * fy)  >> 4), sums);
+                uint sumA = sums[0];
+                if (sumA < 2048U) { continue; }
+                uint oa = (uint)(((ulong)sumA * opU + 2048000UL) / 4096000UL);
+                if (oa == 0U) { continue; }
+                if (oa > 255U) { oa = 255U; }
+                uint halfA = sumA >> 1;
+                uint orC = (sums[1] + halfA) / sumA; if (orC > 255U) { orC = 255U; }
+                uint ogC = (sums[2] + halfA) / sumA; if (ogC > 255U) { ogC = 255U; }
+                uint obC = (sums[3] + halfA) / sumA; if (obC > 255U) { obC = 255U; }
+                uint outPx = (oa << 24) | (orC << 16) | (ogC << 8) | obC;
+                dst.CpuPixels[dRow + px] = oa == 255U ? outPx : GuiColorOps.BlendOver(dst.CpuPixels[dRow + px], outPx);
+            }
+        }
+    }
+
+    public static void CompositeSurfaceMatrix(
+        GuiSurface dst,
+        GuiSurface src,
+        int srcW,
+        int srcH,
+        double dstCx,
+        double dstCy,
+        double outX0,
+        double outY0,
+        double outX1,
+        double outY1,
+        double invA,
+        double invC,
+        double invB,
+        double invD,
+        int opacityPm,
+        uint[] sums
+    ) {
+        if (dst == null || src == null || !dst.PrepareCpuPixels() || !src.PrepareCpuPixels() || dst == src) { return; }
+        int rw = srcW > src.Width ? src.Width : srcW;
+        int rh = srcH > src.Height ? src.Height : srcH;
+        int op = opacityPm > 1000 ? 1000 : opacityPm;
+        if (rw <= 0 || rh <= 0 || op <= 0) { return; }
+
+        int ox0 = GuiColorOps.ClampInt((int)Math.Floor(outX0), dst.ClipX0, dst.ClipX1);
+        int oy0 = GuiColorOps.ClampInt((int)Math.Floor(outY0), dst.ClipY0, dst.ClipY1);
+        int ox1 = GuiColorOps.ClampInt((int)Math.Ceiling(outX1), dst.ClipX0, dst.ClipX1);
+        int oy1 = GuiColorOps.ClampInt((int)Math.Ceiling(outY1), dst.ClipY0, dst.ClipY1);
+        if (ox1 <= ox0 || oy1 <= oy0) { return; }
+        dst.MarkDirty(ox0, oy0, ox1, oy1);
+
+        double cx = (double)rw * 0.5;
+        double cy = (double)rh * 0.5;
+        long dsdx = (long)Math.Floor(invA * 65536.0 + 0.5);
+        long dsdy = (long)Math.Floor(invC * 65536.0 + 0.5);
+        long dtdx = (long)Math.Floor(invB * 65536.0 + 0.5);
+        long dtdy = (long)Math.Floor(invD * 65536.0 + 0.5);
+        double startDx = (double)ox0 + 0.5 - dstCx;
+        double startDy = (double)oy0 + 0.5 - dstCy;
+        long rowSx = (long)Math.Floor((startDx * invA + startDy * invC + cx - 0.5) * 65536.0 + 0.5);
+        long rowSy = (long)Math.Floor((startDx * invB + startDy * invD + cy - 0.5) * 65536.0 + 0.5);
+        ulong opU = (ulong)op;
+
+        for (int py = oy0; py < oy1; py = py + 1) {
+            long sxFp = rowSx;
+            long syFp = rowSy;
+            rowSx = rowSx + dsdy;
+            rowSy = rowSy + dtdy;
+            int dRow = py * dst.Stride;
+            for (int px = ox0; px < ox1; px = px + 1) {
+                int ix = (int)((sxFp + 0x40000000L) >> 16) - 16384;
+                int iy = (int)((syFp + 0x40000000L) >> 16) - 16384;
+                int fx = (int)((sxFp - ((long)ix << 16) + 128L) >> 8);
+                int fy = (int)((syFp - ((long)iy << 16) + 128L) >> 8);
+                sxFp = sxFp + dsdx;
+                syFp = syFp + dtdx;
+                if (ix < -1 || iy < -1 || ix >= rw || iy >= rh) { continue; }
+                int omx = 256 - fx;
+                int omy = 256 - fy;
+                sums[0] = 0U; sums[1] = 0U; sums[2] = 0U; sums[3] = 0U;
+                CpuGuiBlitOps.AccumulateTap(src.CpuPixels, src.Stride, rw, rh, ix,     iy,     (uint)((omx * omy) >> 4), sums);
+                CpuGuiBlitOps.AccumulateTap(src.CpuPixels, src.Stride, rw, rh, ix + 1, iy,     (uint)((fx  * omy) >> 4), sums);
+                CpuGuiBlitOps.AccumulateTap(src.CpuPixels, src.Stride, rw, rh, ix,     iy + 1, (uint)((omx * fy)  >> 4), sums);
+                CpuGuiBlitOps.AccumulateTap(src.CpuPixels, src.Stride, rw, rh, ix + 1, iy + 1, (uint)((fx  * fy)  >> 4), sums);
+                uint sumA = sums[0];
+                if (sumA < 2048U) { continue; }
+                uint oa = (uint)(((ulong)sumA * opU + 2048000UL) / 4096000UL);
+                if (oa == 0U) { continue; }
+                if (oa > 255U) { oa = 255U; }
+                uint halfA = sumA >> 1;
+                uint orC = (sums[1] + halfA) / sumA; if (orC > 255U) { orC = 255U; }
+                uint ogC = (sums[2] + halfA) / sumA; if (ogC > 255U) { ogC = 255U; }
+                uint obC = (sums[3] + halfA) / sumA; if (obC > 255U) { obC = 255U; }
+                uint outPx = (oa << 24) | (orC << 16) | (ogC << 8) | obC;
+                dst.CpuPixels[dRow + px] = oa == 255U ? outPx : GuiColorOps.BlendOver(dst.CpuPixels[dRow + px], outPx);
+            }
+        }
+    }
+}

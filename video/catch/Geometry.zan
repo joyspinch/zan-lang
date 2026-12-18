@@ -1,0 +1,138 @@
+using System;
+using System.Numerics;
+using Zan.Game.Animation;
+using Zan.Game.Render3D.Streaming;
+using Zan.Game.Render3D.Modeling;
+
+class FilmPacket {
+    public SurfaceBatch3D Moving=new SurfaceBatch3D(24576);
+    public SurfaceBatch3D Cast;
+    public float[] Pose=new float[27*32], Params=new float[12];
+    public int[] Set, Type;
+    public int Top, Bottom;
+    public FilmPacket(int width,int height) {
+        Set=new int[width*height/4]; Type=new int[width*height];
+    }
+    public void Cover(int a,int b) { Top=Math.Min(Top,a); Bottom=Math.Max(Bottom,b); }
+    public void Reset(int w,int h) {
+        Moving.Reset(); Cast=null;
+        if (Bottom>Top) { NativeMemory.Fill((nint)Type+Top*w*4,0,(Bottom-Top)*w*4); }
+        Top=h; Bottom=0;
+    }
+}
+
+public partial class CatchFilm {
+    FilmPacket packet;
+    static SurfaceBatch3D castBatch;
+    // Lofts use 0..5 and 10..11. Legs use 6..9, hair uses 12..23.
+    static int[] loftPair=new int[] {-1,-1,-1,-1,0,-1,-1,1,-1,2,-1,3,-1,4,-1,-1,5,-1,-1,-1,-1,-1,-1,-1,10,-1,11};
+    // The first upload uses the same bind positions and normal differences as
+    // the still renderer. Every subsequent dance pose only changes matrices.
+    public static void PrepareGeometry() {
+        if (castBatch!=null) { return; }
+        CatchFilm film=new CatchFilm();
+        if (film.tall) { film.FitBody(); }
+        film.grid=new Vertex[28000]; film.zoom=1.0;
+        SurfaceBatch3D batch=new SurfaceBatch3D(65536);
+        for (int key=0; key<liveRest.Length; key++) {
+            LoftMesh m=liveRest[key];
+            if (m==null) { continue; }
+            for (int i=0; i<m.Points.Length; i++) {
+                LoftPoint q=m.Points[i];
+                Vertex v=new Vertex();
+                v.X=q.X*Unit; v.Y=(q.Y-Sole)*Unit; v.Z=q.Z*Unit;
+                if (film.tall && (key==Shirt*3+1 || key==Skirt*3+1)) {
+                    v.X=q.X*film.DressWidth(q.Y); v.Y= -film.DressHeight(q.Y); v.Z=q.Z*0.0069;
+                }
+                v.Paint=q.Paint; v.U=q.Weight; film.grid[i]=v;
+            }
+            film.Normals(m.Cols,m.Rows);
+            film.PackGrid(batch,m.Cols,m.Rows,film.tall && key==HeadPart*3+1 ? SkinMat : AtlasMat,0,loftPair[key],190+key);
+        }
+        film.live=true; film.BuildHair(batch);
+        film.PackFootwear(batch,-1); film.PackFootwear(batch,1);
+        film.profiles[Skirt]=new LoftProfile(film.skirt);
+        film.Pose(0,0,0,0,0,0); film.costume=true;
+        if (!film.tall) { film.ApronPanel(batch); }
+        castBatch=batch;
+    }
+    public void PrepareStream(int width) {
+        w=width; h=w*9/16; live=true; rest=liveRest;
+        grid=new Vertex[28000];
+    }
+    public bool StageFrame(FilmPacket frame,byte[] samples,double time) {
+        frame.Reset(w,h); packet=frame; backdrop=frame.Set;
+        bool ok=Draw(frame.Type,samples,time);
+        float[] args=frame.Params;
+        args[8]=(float)(frame.Bottom>frame.Top ? frame.Top : 0); args[9]=(float)frame.Bottom;
+        args[10]=Between(13.24,22.660) ? 1.0f : 0.0f;
+        args[11]=tall ? 1.0f : 0.0f;
+        packet=null; image=null; backdrop=null;
+        return ok;
+    }
+    void SetCamera() {
+        float[] args=packet.Params;
+        args[0]=(float)(w*0.5-pan*zoom); args[1]=(float)(h*0.5+lift*zoom); args[2]=(float)zoom;
+        args[4]=(float)sxLight; args[5]=(float)syLight; args[6]=(float)szLight; args[7]=(float)bubbleSize;
+        if (desk) { packet.Cover(0,h); }
+    }
+    void Bone(int at,double x,double y,double z) {
+        float[] m=packet.Pose;
+        m[at]=(float)xx; m[at+1]=(float)yx; m[at+2]=(float)zx;
+        m[at+4]=(float)xy; m[at+5]=(float)yy; m[at+6]=(float)zy;
+        m[at+8]=(float)xz; m[at+9]=(float)yz; m[at+10]=(float)zz;
+        m[at+12]=(float)(ox+(xx*x+xy*y+xz*z)*Unit);
+        m[at+13]=(float)(oy+(yx*x+yy*y+yz*z)*Unit);
+        m[at+14]=(float)(oz+(zx*x+zy*y+zz*z)*Unit); m[at+15]=1.0f;
+    }
+    void BindPart(int part,int sign,double swing) {
+        packet.Cast=castBatch;
+        int at=loftPair[part*3+sign+1]*32;
+        Bone(at,0,0,0); Bone(at+16,part==Curl || part==Mane ? swing : 0.0,0,0);
+    }
+    void LegMatrix(int at,Transform3D m) {
+        float[] data=packet.Pose;
+        Bone(at,m.Position.X/Unit,m.Position.Y/Unit,m.Position.Z/Unit);
+        for (int col=0; col<3; col++) {
+            Vector3 v=m.TransformDirection(col==0 ? Vector3.UnitX : (col==1 ? Vector3.UnitY : Vector3.UnitZ));
+            int j=at+4*col;
+            data[j]=(float)(xx*v.X+xy*v.Y+xz*v.Z);
+            data[j+1]=(float)(yx*v.X+yy*v.Y+yz*v.Z);
+            data[j+2]=(float)(zx*v.X+zy*v.Y+zz*v.Z);
+        }
+    }
+    void EmitGrid(int cols,int rows,int mat,int ink) {
+        int id=mat==HandMat && ink==0 ? 251 : (mat==CorneaMat ? 253 : 1+patch%188);
+        PackGrid(packet.Moving,cols,rows,mat,ink,-1,id);
+    }
+    void PackGrid(SurfaceBatch3D batch,int cols,int rows,int mat,int ink,int joint,int id) {
+        int offset=batch.Grid(cols,rows);
+        float[] data=batch.Data;
+        double inv=1.0/zoom;
+        for (int k=0; k<(cols+1)*(rows+1); k++) {
+            Vertex q=grid[k];
+            data[offset]=(float)((q.X-w*0.5)*inv+pan);
+            data[offset+1]=(float)((h*0.5-q.Y)*inv+lift); data[offset+2]=(float)q.Z;
+            data[offset+3]=(float)q.Nx; data[offset+4]=(float)q.Ny; data[offset+5]=(float)q.Nz;
+            data[offset+6]=(float)q.U; data[offset+7]=(float)q.V;
+            data[offset+8]=(float)(mat==AtlasMat || mat==SkinMat || mat==HairMat || mat>=Footwear.Knit ? q.Paint : ink);
+            data[offset+9]=(float)mat; data[offset+10]=(float)id;
+            data[offset+11]=joint<0 ? 0.0f : (float)q.U; data[offset+12]=(float)joint;
+            offset+=SurfaceBatch3D.Stride;
+        }
+    }
+    // Swept spheres use exact ray intersections in the fragment shader.
+    void EmitOval(double x,double y,double z,double a,double b,double c,double r,int ink) {
+        if (r<=0.0) { return; }
+        SurfaceBatch3D batch=packet.Moving;
+        int at=batch.Grid(1,1);
+        float[] d=batch.Data;
+        for (int i=0; i<4; i++) {
+            d[at]=(float)x; d[at+1]=(float)y; d[at+2]=(float)z;
+            d[at+3]=(float)a; d[at+4]=(float)b; d[at+5]=(float)c;
+            d[at+6]=i%2==0 ? -1.0f : 1.0f; d[at+7]=i<2 ? -1.0f : 1.0f;
+            d[at+8]=(float)ink; d[at+9]=0.0f; d[at+10]=0.0f; d[at+11]=(float)r; d[at+12]= -1.0f;
+            at+=SurfaceBatch3D.Stride;
+        }
+    }
+}
