@@ -1,0 +1,134 @@
+using System;
+using System.Threading;
+
+// 验证并发标准库补齐：
+// 1. SemaphoreSlim.WaitAsync() / WaitAsync(timeoutMs)：快路径、竞争唤醒、超时、Cancel、TaskTree 隐式取消；
+// 2. ChannelSelect.Select2 / Select3：就绪快路径、异步等待慢路径、TaskTree 隐式取消；
+// 3. TaskJoin.WithTimeout：已完成快路径、无超时直等、超时取消、TaskTree 隐式取消。
+class Probe {
+    public int semCancel;
+    public int selCancel;
+    public int wtCancel;
+}
+
+class Program {
+    static async void HoldAndRelease(SemaphoreSlim sem, int delayMs) {
+        await Task.Delay(delayMs);
+        sem.Release();
+    }
+
+    static async void DelayedWrite(Channel<int> ch, int v, int delayMs) {
+        await Task.Delay(delayMs);
+        await ch.Write(v);
+    }
+
+    static async int SlowJob(int delayMs) {
+        await Task.Delay(delayMs);
+        return 7;
+    }
+
+    static async int CancelSemAndTimeoutWorker(Probe p) {
+        TaskTree.CancelTree(TaskTree.Current());
+
+        SemaphoreSlim sem = new SemaphoreSlim(1);
+        try {
+            await sem.WaitAsync();
+        } catch (OperationCanceledException ex) {
+            p.semCancel = 1;
+        }
+        sem.Dispose();
+
+        long jobH = Task.Spawn(Program.SlowJob(500));
+        try {
+            bool done = await TaskJoin.WithTimeout(jobH, 500);
+            if (!done) { p.wtCancel = 2; }
+        } catch (OperationCanceledException ex) {
+            p.wtCancel = 1;
+        }
+        await Task.HandleToTask(jobH);
+        return 0;
+    }
+
+    static async int CancelSelectWorker(Probe p) {
+        TaskTree.CancelTree(TaskTree.Current());
+        Channel<int> ch1 = Channel<int>.CreateBounded(2);
+        Channel<int> ch2 = Channel<int>.CreateBounded(2);
+        // 隐式取消生效时 Select2 同步返回已完成任务（不挂起），随后 await 立即协作退出
+        Task<Select2Result<int, int>> selTask = ChannelSelect.Select2<int, int>(ch1, ch2);
+        if (Task.CheckCompleted((object)selTask) != 0) {
+            p.selCancel = 1;
+        }
+        ch1.Dispose();
+        ch2.Dispose();
+        return 0;
+    }
+
+    static async void Main() {
+        // 1. SemaphoreSlim.WaitAsync: fast-path + contention + timeout + release
+        SemaphoreSlim sem = new SemaphoreSlim(1);
+        await sem.WaitAsync();
+        bool try0 = await sem.WaitAsync(0);
+        bool timeoutRes = await sem.WaitAsync(15);
+        long relH = Task.Spawn(Program.HoldAndRelease(sem, 10));
+        bool gotAfterRelease = await sem.WaitAsync(500);
+        await Task.HandleToTask(relH);
+        sem.Release();
+        Console.WriteLine("sem=" + (try0 ? "1" : "0") + "," + (timeoutRes ? "1" : "0") + "," + (gotAfterRelease ? "1" : "0") + "," + Convert.ToString(sem.Active()));
+        sem.Dispose();
+
+        // 2. ChannelSelect.Select2: fast-path ready + slow-path wake
+        Channel<int> c1 = Channel<int>.CreateBounded(2);
+        Channel<int> c2 = Channel<int>.CreateBounded(2);
+        await c1.Write(11);
+        Select2Result<int, int> fastR = await ChannelSelect.Select2<int, int>(c1, c2);
+        int fastV = 0;
+        switch (fastR) {
+            case Select2Result<int, int>.First(var v):
+                fastV = v;
+                break;
+            case Select2Result<int, int>.Second(var _):
+            case Select2Result<int, int>.Closed:
+            case Select2Result<int, int>.Cancelled:
+                break;
+        }
+
+        long wH = Task.Spawn(Program.DelayedWrite(c2, 22, 10));
+        Select2Result<int, int> slowR = await ChannelSelect.Select2<int, int>(c1, c2);
+        int slowV = 0;
+        switch (slowR) {
+            case Select2Result<int, int>.Second(var v):
+                slowV = v;
+                break;
+            case Select2Result<int, int>.First(var _):
+            case Select2Result<int, int>.Closed:
+            case Select2Result<int, int>.Cancelled:
+                break;
+        }
+        await Task.HandleToTask(wH);
+        Console.WriteLine("select=" + Convert.ToString(fastV) + "," + Convert.ToString(slowV));
+        c1.Dispose();
+        c2.Dispose();
+
+        // 3. TaskJoin.WithTimeout: normal completion, infinite wait, timeout cancel
+        long fastJob = Task.Spawn(Program.SlowJob(5));
+        bool okFast = await TaskJoin.WithTimeout(fastJob, 500);
+        await Task.HandleToTask(fastJob);
+
+        long noTmoJob = Task.Spawn(Program.SlowJob(5));
+        bool okNoTmo = await TaskJoin.WithTimeout(noTmoJob, 0);
+        await Task.HandleToTask(noTmoJob);
+
+        long slowJob = Task.Spawn(Program.SlowJob(500));
+        bool okSlow = await TaskJoin.WithTimeout(slowJob, 15);
+        await Task.HandleToTask(slowJob);
+        Console.WriteLine("wt=" + (okFast ? "1" : "0") + "," + (okNoTmo ? "1" : "0") + "," + (okSlow ? "1" : "0"));
+
+        // 4. Implicit TaskTree cancellation across SemaphoreSlim, ChannelSelect, TaskJoin.WithTimeout
+        Probe p = new Probe();
+        long cwH = Task.Spawn(Program.CancelSemAndTimeoutWorker(p));
+        await Task.HandleToTask(cwH);
+        long csH = Task.Spawn(Program.CancelSelectWorker(p));
+        await Task.HandleToTask(csH);
+        Console.WriteLine("cancel=" + Convert.ToString(p.semCancel) + "," + Convert.ToString(p.selCancel) + "," + Convert.ToString(p.wtCancel));
+    }
+}

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Zan.Compiler.Base;
 using Zan.Compiler.Frontend;
 using Zan.Compiler.Sema;
@@ -13,33 +14,61 @@ public class StaticArithmeticPass {
     private long[] values;
     private int[] blocks;
     private int[] positions;
+    private int[] defs;
+    private bool[] reachable;
+    private int[] bfsQueue;
+
+    private StaticArithmeticPass(MirModule mod) {
+        this.mod = mod;
+        this.literal = new bool[64];
+        this.values = new long[64];
+        this.blocks = new int[64];
+        this.positions = new int[64];
+        this.defs = new int[64];
+        this.reachable = new bool[32];
+        this.bfsQueue = new int[32];
+    }
 
     public static void Run(MirModule mod, DiagEngine diag, bool strict) {
-        if (mod == null || diag == null) { return; }
-        for (int f = 0; f < mod.Funcs.Count; f = f + 1) {
-            MirFunc fn = mod.Funcs[f];
-            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
-            StaticArithmeticPass facts = null;
-            bool[] reachable = null;
-            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
-                MirBlock block = fn.Blocks[b];
-                for (int i = 0; i < block.Insts.Count; i = i + 1) {
-                    MirInst inst = block.Insts[i];
-                    if (inst.Op != MirOp.Binary && inst.Op != MirOp.Unary && inst.Op != MirOp.Cast) { continue; }
-                    if (inst.TokenOp != TokenKind.Slash && inst.TokenOp != TokenKind.Percent &&
-                        (inst.Flags & MirInstFlags.Checked()) == 0) { continue; }
-                    if (!inst.Span.IsValid() || !mod.Types.IsInteger(inst.TypeId)) { continue; }
-                    if (facts == null) {
-                        reachable = MirCfgUtil.ComputeReachability(fn);
-                        facts = new StaticArithmeticPass();
-                        facts.Build(mod, fn, reachable);
+        if (mod == null || diag == null || mod.Funcs.Count == 0) { return; }
+        StaticArithmeticPass pass = null;
+        int checkedFlag = MirInstFlags.Checked();
+        int divZeroHandler = MirInstFlags.HandlesDivideByZero();
+        List<MirFunc> funcs = mod.Funcs;
+        int fc = funcs.Count;
+        for (int f = 0; f < fc; f = f + 1) {
+            MirFunc fn = funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsExtern) { continue; }
+            List<MirBlock> fnBlocks = fn.Blocks;
+            int nb = fnBlocks.Count;
+            if (nb == 0) { continue; }
+            bool built = false;
+            for (int b = 0; b < nb; b = b + 1) {
+                List<MirInst> insts = fnBlocks[b].Insts;
+                int ni = insts.Count;
+                for (int i = 0; i < ni; i = i + 1) {
+                    MirInst inst = insts[i];
+                    MirOp op = inst.Op;
+                    if (op == MirOp.Binary) {
+                        if (inst.TokenOp != TokenKind.Slash && inst.TokenOp != TokenKind.Percent &&
+                            (inst.Flags & checkedFlag) == 0) { continue; }
+                    } else if (op == MirOp.Unary || op == MirOp.Cast) {
+                        if ((inst.Flags & checkedFlag) == 0) { continue; }
+                    } else {
+                        continue;
                     }
-                    if (!reachable[b]) { continue; }
+                    if (!inst.Span.IsValid() || !mod.Types.IsInteger(inst.TypeId)) { continue; }
+                    if (!built) {
+                        if (pass == null) { pass = new StaticArithmeticPass(mod); }
+                        pass.Build(fn);
+                        built = true;
+                    }
+                    if (!pass.reachable[b]) { continue; }
                     int handler = 0;
-                    string risk = facts.Fault(inst, out handler);
+                    string risk = pass.Fault(inst, out handler);
                     if (risk == null) { continue; }
                     if (strict && (inst.Flags & handler) == 0) {
-                        string type = handler == MirInstFlags.HandlesDivideByZero() ? "DivideByZeroException" : "OverflowException";
+                        string type = handler == divZeroHandler ? "DivideByZeroException" : "OverflowException";
                         diag.Error("E3111", risk, inst.Span, "no unconditional local handler for " + type);
                     }
                     else { diag.Warning("W2213", risk, inst.Span); }
@@ -48,47 +77,156 @@ public class StaticArithmeticPass {
         }
     }
 
-    private void Build(MirModule mod, MirFunc fn, bool[] reachable) {
-        this.mod = mod;
+    private void ComputeReachableFast(MirFunc fn, int nb) {
+        if (this.reachable.Length < nb) {
+            int cap = nb + 32;
+            this.reachable = new bool[cap];
+            this.bfsQueue = new int[cap];
+        }
+        bool[] vis = this.reachable;
+        if (nb == 1) {
+            vis[0] = true;
+            return;
+        }
+        for (int b = 0; b < nb; b = b + 1) { vis[b] = false; }
+        int[] queue = this.bfsQueue;
+        List<MirBlock> fnBlocks = fn.Blocks;
+        List<MirSwitchCase> switchCases = fn.SwitchCases;
+        int nCases = switchCases.Count;
+        vis[0] = true;
+        queue[0] = 0;
+        int head = 0;
+        int tail = 1;
+        while (head < tail) {
+            int cur = queue[head];
+            head = head + 1;
+            MirTerm bt = fnBlocks[cur].Term;
+            switch (bt.Kind) {
+                case MirTermKind.Goto:
+                    if (bt.TargetA >= 0 && bt.TargetA < nb && !vis[bt.TargetA]) {
+                        vis[bt.TargetA] = true;
+                        queue[tail] = bt.TargetA;
+                        tail = tail + 1;
+                    }
+                    break;
+                case MirTermKind.Branch:
+                case MirTermKind.Invoke:
+                case MirTermKind.TryEnter:
+                    if (bt.TargetA >= 0 && bt.TargetA < nb && !vis[bt.TargetA]) {
+                        vis[bt.TargetA] = true;
+                        queue[tail] = bt.TargetA;
+                        tail = tail + 1;
+                    }
+                    if (bt.TargetB >= 0 && bt.TargetB < nb && !vis[bt.TargetB]) {
+                        vis[bt.TargetB] = true;
+                        queue[tail] = bt.TargetB;
+                        tail = tail + 1;
+                    }
+                    break;
+                case MirTermKind.Switch:
+                    if (bt.TargetA >= 0 && bt.TargetA < nb && !vis[bt.TargetA]) {
+                        vis[bt.TargetA] = true;
+                        queue[tail] = bt.TargetA;
+                        tail = tail + 1;
+                    }
+                    for (int c = 0; c < bt.CaseLen; c = c + 1) {
+                        if (bt.CaseStart + c < nCases) {
+                            int tgt = switchCases[bt.CaseStart + c].TargetBlock;
+                            if (tgt >= 0 && tgt < nb && !vis[tgt]) {
+                                vis[tgt] = true;
+                                queue[tail] = tgt;
+                                tail = tail + 1;
+                            }
+                        }
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+
+    private void Build(MirFunc fn) {
         this.fn = fn;
+        int nb = fn.Blocks.Count;
+        this.ComputeReachableFast(fn, nb);
         int n = fn.Locals.Count;
-        this.literal = new bool[n];
-        this.values = new long[n];
-        this.blocks = new int[n];
-        this.positions = new int[n];
-        int[] defs = MirCfgUtil.CountDefs(fn);
-        for (int l = 0; l < n; l = l + 1) { this.blocks[l] = -1; }
-        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
-            if (!reachable[b]) { continue; }
-            MirBlock block = fn.Blocks[b];
-            for (int i = 0; i < block.Insts.Count; i = i + 1) {
-                MirInst inst = block.Insts[i];
-                // An address can be taken before or after the defining instruction.
-                if (inst.Op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < n) {
-                    defs[inst.SrcA] = -1;
-                    this.literal[inst.SrcA] = false;
-                    this.blocks[inst.SrcA] = -1;
+        if (this.literal.Length < n) {
+            int cap = n + 32;
+            this.literal = new bool[cap];
+            this.values = new long[cap];
+            this.blocks = new int[cap];
+            this.positions = new int[cap];
+            this.defs = new int[cap];
+        }
+        bool[] lit = this.literal;
+        long[] vals = this.values;
+        int[] blks = this.blocks;
+        int[] pos = this.positions;
+        int[] defCount = this.defs;
+        bool[] vis = this.reachable;
+
+        for (int l = 0; l < n; l = l + 1) {
+            lit[l] = false;
+            blks[l] = -1;
+            defCount[l] = 0;
+        }
+
+        // Single pass over all blocks: count all defs (including Invoke RetLocal) and record candidate single-def sites.
+        List<MirBlock> fnBlocks = fn.Blocks;
+        for (int b = 0; b < nb; b = b + 1) {
+            MirBlock block = fnBlocks[b];
+            bool isReach = vis[b];
+            List<MirInst> insts = block.Insts;
+            int ni = insts.Count;
+            for (int i = 0; i < ni; i = i + 1) {
+                MirInst inst = insts[i];
+                if (isReach && inst.Op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < n) {
+                    defCount[inst.SrcA] = -1;
+                    lit[inst.SrcA] = false;
+                    blks[inst.SrcA] = -1;
                 }
                 int dst = inst.DstLocal;
-                if (dst < 0 || dst >= n || defs[dst] != 1) { continue; }
-                this.blocks[dst] = b;
-                this.positions[dst] = i;
-                if (inst.Op == MirOp.ConstInt) {
-                    this.literal[dst] = true;
-                    this.values[dst] = inst.IntVal;
+                if (dst < 0 || dst >= n) { continue; }
+                int dc = defCount[dst];
+                if (dc < 0) { continue; }
+                dc = dc + 1;
+                defCount[dst] = dc;
+                if (dc == 1) {
+                    if (isReach) {
+                        blks[dst] = b;
+                        pos[dst] = i;
+                        if (inst.Op == MirOp.ConstInt) {
+                            lit[dst] = true;
+                            vals[dst] = inst.IntVal;
+                        }
+                    }
+                } else {
+                    lit[dst] = false;
+                    blks[dst] = -1;
+                }
+            }
+            if (block.Term.Kind == MirTermKind.Invoke) {
+                int r = block.Term.RetLocal;
+                if (r >= 0 && r < n && defCount[r] >= 0) {
+                    defCount[r] = defCount[r] + 1;
+                    if (defCount[r] > 1) {
+                        lit[r] = false;
+                        blks[r] = -1;
+                    }
                 }
             }
         }
         // Propagate only value-preserving copies. Address-taken and multi-def
         // locals have no entry, even if the mutation occurs later in the block.
         for (int l = 0; l < n; l = l + 1) {
-            if (this.blocks[l] < 0) { continue; }
-            MirInst d = fn.Blocks[this.blocks[l]].Insts[this.positions[l]];
+            if (blks[l] < 0) { continue; }
+            MirInst d = fnBlocks[blks[l]].Insts[pos[l]];
             if (d.Op != MirOp.Copy && d.Op != MirOp.Move && d.Op != MirOp.Cast) { continue; }
             long v = 0L;
-            if (this.TryValue(d.SrcA, out v) && MirCfgUtil.LocalIntValueFits(mod, fn, l, v)) {
-                this.literal[l] = true;
-                this.values[l] = v;
+            if (this.TryValue(d.SrcA, out v) && MirCfgUtil.LocalIntValueFits(this.mod, fn, l, v)) {
+                lit[l] = true;
+                vals[l] = v;
             }
         }
     }

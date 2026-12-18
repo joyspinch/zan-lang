@@ -1,0 +1,108 @@
+using System;
+using System.Threading;
+
+// 隐式作用域取消：
+// 1. 同步辅助函数内通过 TLS 无锁探针 TaskTree.IsCurrentCancelled / ThrowIfCurrentCancelled 感知外层协程取消；
+// 2. AsyncLock、AsyncRwLock、Channel 默认感知当前协程作用域取消并抛出 OperationCanceledException，无需透传 CancellationToken；
+// 3. 协程退出后 RunProfiled 正确恢复外层 CurrentFrame，不残留悬空取消状态。
+class CancelProbe {
+    public int sawCancelInSyncHelper;
+    public int sawThrowInSyncHelper;
+    public int sawLockCancelled;
+    public int sawRwReadCancelled;
+    public int sawRwWriteCancelled;
+    public int sawChanWriteCancelled;
+    public int sawChanReadCancelled;
+    public int sawWaitAsyncCancelled;
+}
+
+class Program {
+    static void SyncHelperCheck(CancelProbe p) {
+        if (TaskTree.IsCurrentCancelled()) {
+            p.sawCancelInSyncHelper = 1;
+        }
+        try {
+            TaskTree.ThrowIfCurrentCancelled();
+        } catch (OperationCanceledException ex) {
+            p.sawThrowInSyncHelper = 1;
+        }
+    }
+
+    static async int Worker(CancelProbe p, AsyncLock lk, AsyncRwLock rwl, Channel<int> ch) {
+        if (TaskTree.IsCurrentCancelled()) {
+            return -1;
+        }
+        // 在协程运行期间取消当前作用域（无需显式透传 CancellationToken）
+        TaskTree.CancelTree(TaskTree.Current());
+        Program.SyncHelperCheck(p);
+        try {
+            await lk.Enter();
+            lk.Exit();
+        } catch (OperationCanceledException ex) {
+            p.sawLockCancelled = 1;
+        }
+        try {
+            await rwl.EnterRead();
+            rwl.ExitRead();
+        } catch (OperationCanceledException ex) {
+            p.sawRwReadCancelled = 1;
+        }
+        try {
+            await rwl.EnterWrite();
+            rwl.ExitWrite();
+        } catch (OperationCanceledException ex) {
+            p.sawRwWriteCancelled = 1;
+        }
+        try {
+            await ch.Write(42);
+        } catch (OperationCanceledException ex) {
+            p.sawChanWriteCancelled = 1;
+        }
+        try {
+            int v = 0;
+            await ch.Read(out v);
+        } catch (OperationCanceledException ex) {
+            p.sawChanReadCancelled = 1;
+        }
+        TaskCompletionSource<int> pendingTcs = new TaskCompletionSource<int>();
+        Task<int> pendingTask = pendingTcs.Task;
+        try {
+            await pendingTask.WaitAsync(TimeSpan.FromSeconds(5));
+        } catch (OperationCanceledException ex) {
+            p.sawWaitAsyncCancelled = 1;
+        }
+        pendingTcs.SetResult(1);
+        await pendingTask;
+        pendingTcs.Close();
+        return 0;
+    }
+
+    static async void Main() {
+        bool before = TaskTree.IsCurrentCancelled();
+        Console.WriteLine("before=" + (before ? "1" : "0"));
+
+        CancelProbe p = new CancelProbe();
+        AsyncLock lk = new AsyncLock();
+        AsyncRwLock rwl = new AsyncRwLock();
+        Channel<int> ch = Channel<int>.CreateBounded(4);
+        long h = Task.Spawn(Program.Worker(p, lk, rwl, ch));
+        await Task.HandleToTask(h);
+
+        bool afterParent = TaskTree.IsCurrentCancelled();
+        Console.WriteLine("sync_probe=" + Convert.ToString(p.sawCancelInSyncHelper));
+        Console.WriteLine("sync_throw=" + Convert.ToString(p.sawThrowInSyncHelper));
+        Console.WriteLine("lock_cancel=" + Convert.ToString(p.sawLockCancelled));
+        Console.WriteLine("rw_read_cancel=" + Convert.ToString(p.sawRwReadCancelled));
+        Console.WriteLine("rw_write_cancel=" + Convert.ToString(p.sawRwWriteCancelled));
+        Console.WriteLine("chan_write_cancel=" + Convert.ToString(p.sawChanWriteCancelled));
+        Console.WriteLine("chan_read_cancel=" + Convert.ToString(p.sawChanReadCancelled));
+        Console.WriteLine("wait_async_cancel=" + Convert.ToString(p.sawWaitAsyncCancelled));
+        Console.WriteLine("lock_held=" + (lk.IsHeld() ? "1" : "0"));
+        Console.WriteLine("rw_clean=" + ((rwl.ReaderCount() == 0 && !rwl.IsWriteLocked()) ? "1" : "0"));
+        Console.WriteLine("chan_count=" + Convert.ToString(ch.Count()));
+        Console.WriteLine("parent_clean=" + (afterParent ? "0" : "1"));
+        lk.Close();
+        rwl.Close();
+        ch.Dispose();
+    }
+}

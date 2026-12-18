@@ -16,6 +16,145 @@ internal class MirNaturalLoop {
     }
 }
 
+internal class LicmWorkState {
+    public bool[] Reachable;
+    public byte[] DfsState;
+    public int[] StkBlk;
+    public int[] StkEdge;
+    public int[] PostOrder;
+    public int[] PostNum;
+    public int[] Rpo;
+    public int[] Idom;
+    public int[] PredCount;
+    public int[] PredOff;
+    public int[] PredCursor;
+    public int[] PredPool;
+    public int[] InLoopStamp;
+    public int[] ExpandQueue;
+    public int[] LatchHead;
+    public int[] LatchBlk;
+    public int[] LatchNext;
+    public int LoopStamp;
+
+    public bool[] AddrTaken;
+    public int[] DefCount;
+    public int[] DefBlock;
+    public int[] InvStamp;
+    public int CurInvStamp;
+
+    public List<int> OutsidePreds;
+    public List<MirInst> Hoisted;
+    public List<int> HoistedBlk;
+    public List<int> HoistedIdx;
+
+    public LicmWorkState() {
+        this.Reachable = new bool[64];
+        this.DfsState = new byte[64];
+        this.StkBlk = new int[64];
+        this.StkEdge = new int[64];
+        this.PostOrder = new int[64];
+        this.PostNum = new int[64];
+        this.Rpo = new int[64];
+        this.Idom = new int[64];
+        this.PredCount = new int[64];
+        this.PredOff = new int[65];
+        this.PredCursor = new int[64];
+        this.PredPool = new int[128];
+        this.InLoopStamp = new int[64];
+        this.ExpandQueue = new int[64];
+        this.LatchHead = new int[64];
+        this.LatchBlk = new int[64];
+        this.LatchNext = new int[64];
+        this.LoopStamp = 0;
+
+        this.AddrTaken = new bool[128];
+        this.DefCount = new int[128];
+        this.DefBlock = new int[128];
+        this.InvStamp = new int[128];
+        this.CurInvStamp = 0;
+
+        this.OutsidePreds = new List<int>();
+        this.Hoisted = new List<MirInst>();
+        this.HoistedBlk = new List<int>();
+        this.HoistedIdx = new List<int>();
+    }
+
+    public void EnsureBlockCapacity(int nBlocks) {
+        if (nBlocks <= this.Reachable.Length) { return; }
+        int cap = this.Reachable.Length;
+        if (cap < 64) { cap = 64; }
+        while (cap < nBlocks) { cap = cap * 2; }
+        this.Reachable = new bool[cap];
+        this.DfsState = new byte[cap];
+        this.StkBlk = new int[cap];
+        this.StkEdge = new int[cap];
+        this.PostOrder = new int[cap];
+        this.PostNum = new int[cap];
+        this.Rpo = new int[cap];
+        this.Idom = new int[cap];
+        this.PredCount = new int[cap];
+        this.PredOff = new int[cap + 1];
+        this.PredCursor = new int[cap];
+        this.InLoopStamp = new int[cap];
+        this.ExpandQueue = new int[cap];
+        this.LatchHead = new int[cap];
+        this.LoopStamp = 0;
+    }
+
+    public void EnsurePredPoolCapacity(int totalEdges) {
+        if (totalEdges <= this.PredPool.Length) { return; }
+        int cap = this.PredPool.Length;
+        if (cap < 128) { cap = 128; }
+        while (cap < totalEdges) { cap = cap * 2; }
+        this.PredPool = new int[cap];
+    }
+
+    public void EnsureLatchCapacity(int needed) {
+        if (needed <= this.LatchBlk.Length) { return; }
+        int cap = this.LatchBlk.Length;
+        if (cap < 64) { cap = 64; }
+        while (cap < needed) { cap = cap * 2; }
+        int[] nb = new int[cap];
+        int[] nn = new int[cap];
+        for (int i = 0; i < this.LatchBlk.Length; i = i + 1) {
+            nb[i] = this.LatchBlk[i];
+            nn[i] = this.LatchNext[i];
+        }
+        this.LatchBlk = nb;
+        this.LatchNext = nn;
+    }
+
+    public void EnsureLocalCapacity(int nLocals) {
+        if (nLocals <= this.DefCount.Length) { return; }
+        int cap = this.DefCount.Length;
+        if (cap < 128) { cap = 128; }
+        while (cap < nLocals) { cap = cap * 2; }
+        this.AddrTaken = new bool[cap];
+        this.DefCount = new int[cap];
+        this.DefBlock = new int[cap];
+        this.InvStamp = new int[cap];
+        this.CurInvStamp = 0;
+    }
+
+    public int NextLoopStamp(int nBlocks) {
+        if (this.LoopStamp >= 2000000000) {
+            for (int i = 0; i < nBlocks; i = i + 1) { this.InLoopStamp[i] = 0; }
+            this.LoopStamp = 0;
+        }
+        this.LoopStamp = this.LoopStamp + 1;
+        return this.LoopStamp;
+    }
+
+    public int NextInvStamp(int nLocals) {
+        if (this.CurInvStamp >= 2000000000) {
+            for (int i = 0; i < nLocals; i = i + 1) { this.InvStamp[i] = 0; }
+            this.CurInvStamp = 0;
+        }
+        this.CurInvStamp = this.CurInvStamp + 1;
+        return this.CurInvStamp;
+    }
+}
+
 /// <summary>
 /// MIR Loop-Invariant Code Motion (LICM) pass.
 /// Discovers natural loops via dominator-tree back-edges, processes loops from innermost to
@@ -30,17 +169,18 @@ public class MirLicmPass {
             return stats;
         }
 
+        LicmWorkState ws = new LicmWorkState();
         for (int f = 0; f < mod.Funcs.Count; f = f + 1) {
             MirFunc fn = mod.Funcs[f];
             if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count <= 1 || fn.Locals.Count == 0) {
                 continue;
             }
-            MirLicmPass.OptimizeFunc(mod, fn);
+            MirLicmPass.OptimizeFunc(mod, fn, ws);
         }
         return stats;
     }
 
-    private static void OptimizeFunc(MirModule mod, MirFunc fn) {
+    private static void OptimizeFunc(MirModule mod, MirFunc fn, LicmWorkState ws) {
         int nBlocks = fn.Blocks.Count;
         if (nBlocks > 4096) { return; }
 
@@ -48,42 +188,43 @@ public class MirLicmPass {
         // guaranteeing a topological DAG with zero cycles.
         if (!MirLicmPass.HasAnyNonForwardEdge(fn, nBlocks)) { return; }
 
+        ws.EnsureBlockCapacity(nBlocks);
         bool hasCycle = false;
-        bool[] reachable = MirLicmPass.ComputeReachabilityAndCycle(fn, nBlocks, out hasCycle);
+        int poCount = MirLicmPass.ComputeReachabilityCycleAndPostOrder(fn, nBlocks, ws, out hasCycle);
         if (!hasCycle) { return; }
 
-        List<List<int>> preds = MirCfgUtil.BuildPreds(fn, reachable);
-        int[] idom = MirCfgUtil.ComputeIdom(nBlocks, reachable, preds);
+        MirLicmPass.BuildFlatPreds(fn, nBlocks, ws);
+        MirLicmPass.ComputeFlatIdom(nBlocks, poCount, ws);
 
-        List<MirNaturalLoop> loops = MirLicmPass.DiscoverNaturalLoops(fn, nBlocks, reachable, preds, idom);
+        List<MirNaturalLoop> loops = MirLicmPass.DiscoverNaturalLoops(fn, nBlocks, ws);
         if (loops.Count == 0) { return; }
 
         int nLocals = fn.Locals.Count;
-        bool[] addrTaken = MirLicmPass.ComputeAddrTaken(mod, fn, nLocals);
-        int[] defCount = MirCfgUtil.CountDefs(fn);
-        int[] defBlock = MirLicmPass.ComputeSingleDefBlocks(fn, nBlocks, nLocals, reachable, defCount);
+        ws.EnsureLocalCapacity(nLocals);
+        MirLicmPass.ScanLocalDefsAndAddrTaken(mod, fn, nBlocks, nLocals, ws);
 
         for (int li = 0; li < loops.Count; li = li + 1) {
             // Recompute CFG dominance if an earlier inner loop synthesized a new preheader block.
             if (fn.Blocks.Count != nBlocks) {
                 nBlocks = fn.Blocks.Count;
-                reachable = MirCfgUtil.ComputeReachability(fn);
-                preds = MirCfgUtil.BuildPreds(fn, reachable);
-                idom = MirCfgUtil.ComputeIdom(nBlocks, reachable, preds);
-                if (fn.Locals.Count != nLocals) {
-                    nLocals = fn.Locals.Count;
-                    addrTaken = MirLicmPass.ComputeAddrTaken(mod, fn, nLocals);
-                }
-                defCount = MirCfgUtil.CountDefs(fn);
-                defBlock = MirLicmPass.ComputeSingleDefBlocks(fn, nBlocks, nLocals, reachable, defCount);
+                ws.EnsureBlockCapacity(nBlocks);
+                bool dummyCycle = false;
+                poCount = MirLicmPass.ComputeReachabilityCycleAndPostOrder(fn, nBlocks, ws, out dummyCycle);
+                MirLicmPass.BuildFlatPreds(fn, nBlocks, ws);
+                MirLicmPass.ComputeFlatIdom(nBlocks, poCount, ws);
+                nLocals = fn.Locals.Count;
+                ws.EnsureLocalCapacity(nLocals);
+                MirLicmPass.ScanLocalDefsAndAddrTaken(mod, fn, nBlocks, nLocals, ws);
             }
-            MirLicmPass.HoistLoop(mod, fn, loops[li], nBlocks, reachable, preds, idom, addrTaken, defCount, defBlock);
+            MirLicmPass.HoistLoop(mod, fn, loops[li], nBlocks, nLocals, ws);
         }
     }
 
     private static bool HasAnyNonForwardEdge(MirFunc fn, int nBlocks) {
+        List<MirBlock> blocks = fn.Blocks;
+        List<MirSwitchCase> switchCases = fn.SwitchCases;
         for (int b = 0; b < nBlocks; b = b + 1) {
-            MirTerm t = fn.Blocks[b].Term;
+            MirTerm t = blocks[b].Term;
             switch (t.Kind) {
                 case MirTermKind.Goto:
                     if (t.TargetA >= 0 && t.TargetA <= b) { return true; }
@@ -97,8 +238,8 @@ public class MirLicmPass {
                     if (t.TargetA >= 0 && t.TargetA <= b) { return true; }
                     for (int c = 0; c < t.CaseLen; c = c + 1) {
                         int ci = t.CaseStart + c;
-                        if (ci < fn.SwitchCases.Count) {
-                            int target = fn.SwitchCases[ci].TargetBlock;
+                        if (ci < switchCases.Count) {
+                            int target = switchCases[ci].TargetBlock;
                             if (target >= 0 && target <= b) { return true; }
                         }
                     }
@@ -110,18 +251,26 @@ public class MirLicmPass {
         return false;
     }
 
-    // Iterative 3-color DFS from entry block 0 computing both reachability and whether any
-    // directed cycle exists (`state == 1` active ancestor on the DFS stack).
-    private static bool[] ComputeReachabilityAndCycle(MirFunc fn, int nBlocks, out bool hasCycle) {
+    // Iterative 3-color DFS from entry block 0 computing reachability, cycle presence,
+    // and post-order numbering in one zero-allocation pass.
+    private static int ComputeReachabilityCycleAndPostOrder(MirFunc fn, int nBlocks, LicmWorkState ws, out bool hasCycle) {
         hasCycle = false;
-        bool[] reachable = new bool[nBlocks];
-        if (nBlocks == 0) { return reachable; }
+        bool[] reachable = ws.Reachable;
+        byte[] state = ws.DfsState;
+        int[] stkBlk = ws.StkBlk;
+        int[] stkEdge = ws.StkEdge;
+        int[] postOrder = ws.PostOrder;
+        int[] postNum = ws.PostNum;
 
-        byte[] state = new byte[nBlocks];
-        int[] stkBlk = new int[nBlocks];
-        int[] stkEdge = new int[nBlocks];
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            reachable[b] = false;
+            state[b] = (byte)0;
+            postNum[b] = -1;
+        }
+        if (nBlocks == 0) { return 0; }
+
         int sp = 0;
-
+        int poCount = 0;
         state[0] = (byte)1;
         reachable[0] = true;
         stkBlk[0] = 0;
@@ -156,6 +305,9 @@ public class MirLicmPass {
 
             if (!hasMore) {
                 state[b] = (byte)2;
+                postOrder[poCount] = b;
+                postNum[b] = poCount;
+                poCount = poCount + 1;
                 sp = sp - 1;
                 continue;
             }
@@ -171,78 +323,259 @@ public class MirLicmPass {
                 }
             }
         }
-        return reachable;
+        return poCount;
     }
 
-    private static int[] ComputeSingleDefBlocks(MirFunc fn, int nBlocks, int nLocals, bool[] reachable, int[] defCount) {
-        int[] defBlock = new int[nLocals];
-        for (int l = 0; l < nLocals; l = l + 1) { defBlock[l] = -1; }
+    private static void BuildFlatPreds(MirFunc fn, int nBlocks, LicmWorkState ws) {
+        bool[] reachable = ws.Reachable;
+        int[] predCount = ws.PredCount;
+        int[] predOff = ws.PredOff;
+        int[] predCursor = ws.PredCursor;
+        for (int b = 0; b < nBlocks; b = b + 1) { predCount[b] = 0; }
+
+        int totalEdges = 0;
         for (int b = 0; b < nBlocks; b = b + 1) {
             if (!reachable[b]) { continue; }
-            MirBlock blk = fn.Blocks[b];
-            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-                int d = blk.Insts[i].DstLocal;
-                if (d >= 0 && d < nLocals && defCount[d] == 1) {
-                    defBlock[d] = b;
-                }
-            }
-            if (blk.Term.Kind == MirTermKind.Invoke && blk.Term.RetLocal >= 0 && blk.Term.RetLocal < nLocals &&
-                defCount[blk.Term.RetLocal] == 1) {
-                defBlock[blk.Term.RetLocal] = b;
+            MirTerm t = fn.Blocks[b].Term;
+            switch (t.Kind) {
+                case MirTermKind.Goto:
+                    if (t.TargetA >= 0 && t.TargetA < nBlocks && reachable[t.TargetA]) {
+                        predCount[t.TargetA] = predCount[t.TargetA] + 1;
+                        totalEdges = totalEdges + 1;
+                    }
+                    break;
+                case MirTermKind.Branch:
+                case MirTermKind.Invoke:
+                case MirTermKind.TryEnter:
+                    if (t.TargetA >= 0 && t.TargetA < nBlocks && reachable[t.TargetA]) {
+                        predCount[t.TargetA] = predCount[t.TargetA] + 1;
+                        totalEdges = totalEdges + 1;
+                    }
+                    if (t.TargetB >= 0 && t.TargetB < nBlocks && reachable[t.TargetB] && t.TargetB != t.TargetA) {
+                        predCount[t.TargetB] = predCount[t.TargetB] + 1;
+                        totalEdges = totalEdges + 1;
+                    }
+                    break;
+                case MirTermKind.Switch:
+                    if (t.TargetA >= 0 && t.TargetA < nBlocks && reachable[t.TargetA]) {
+                        predCount[t.TargetA] = predCount[t.TargetA] + 1;
+                        totalEdges = totalEdges + 1;
+                    }
+                    for (int c = 0; c < t.CaseLen; c = c + 1) {
+                        int ci = t.CaseStart + c;
+                        if (ci < fn.SwitchCases.Count) {
+                            int tb = fn.SwitchCases[ci].TargetBlock;
+                            if (tb >= 0 && tb < nBlocks && reachable[tb]) {
+                                predCount[tb] = predCount[tb] + 1;
+                                totalEdges = totalEdges + 1;
+                            }
+                        }
+                    }
+                    break;
+                default:
+                    break;
             }
         }
-        return defBlock;
+
+        int off = 0;
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            predOff[b] = off;
+            predCursor[b] = off;
+            off = off + predCount[b];
+        }
+        predOff[nBlocks] = off;
+
+        ws.EnsurePredPoolCapacity(totalEdges);
+        int[] predPool = ws.PredPool;
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            if (!reachable[b]) { continue; }
+            MirTerm t = fn.Blocks[b].Term;
+            switch (t.Kind) {
+                case MirTermKind.Goto:
+                    if (t.TargetA >= 0 && t.TargetA < nBlocks && reachable[t.TargetA]) {
+                        int pos = predCursor[t.TargetA];
+                        predPool[pos] = b;
+                        predCursor[t.TargetA] = pos + 1;
+                    }
+                    break;
+                case MirTermKind.Branch:
+                case MirTermKind.Invoke:
+                case MirTermKind.TryEnter:
+                    if (t.TargetA >= 0 && t.TargetA < nBlocks && reachable[t.TargetA]) {
+                        int pos = predCursor[t.TargetA];
+                        predPool[pos] = b;
+                        predCursor[t.TargetA] = pos + 1;
+                    }
+                    if (t.TargetB >= 0 && t.TargetB < nBlocks && reachable[t.TargetB] && t.TargetB != t.TargetA) {
+                        int pos = predCursor[t.TargetB];
+                        predPool[pos] = b;
+                        predCursor[t.TargetB] = pos + 1;
+                    }
+                    break;
+                case MirTermKind.Switch:
+                    if (t.TargetA >= 0 && t.TargetA < nBlocks && reachable[t.TargetA]) {
+                        int pos = predCursor[t.TargetA];
+                        predPool[pos] = b;
+                        predCursor[t.TargetA] = pos + 1;
+                    }
+                    for (int c = 0; c < t.CaseLen; c = c + 1) {
+                        int ci = t.CaseStart + c;
+                        if (ci < fn.SwitchCases.Count) {
+                            int tb = fn.SwitchCases[ci].TargetBlock;
+                            if (tb >= 0 && tb < nBlocks && reachable[tb]) {
+                                int pos = predCursor[tb];
+                                predPool[pos] = b;
+                                predCursor[tb] = pos + 1;
+                            }
+                        }
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
     }
 
-    private static bool[] ComputeAddrTaken(MirModule mod, MirFunc fn, int nLocals) {
-        bool[] addrTaken = new bool[nLocals];
-        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
-            MirBlock blk = fn.Blocks[b];
-            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-                MirInst inst = blk.Insts[i];
-                if (inst.Op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < nLocals) {
+    // Cooper-Harvey-Kennedy iterative dominator algorithm over flat CSR preds.
+    private static void ComputeFlatIdom(int nBlocks, int poCount, LicmWorkState ws) {
+        int[] idom = ws.Idom;
+        int[] postOrder = ws.PostOrder;
+        int[] postNum = ws.PostNum;
+        int[] rpo = ws.Rpo;
+        int[] predOff = ws.PredOff;
+        int[] predPool = ws.PredPool;
+
+        for (int b = 0; b < nBlocks; b = b + 1) { idom[b] = -1; }
+        for (int i = 0; i < poCount; i = i + 1) {
+            rpo[i] = postOrder[poCount - 1 - i];
+        }
+        if (poCount == 0) { return; }
+        idom[0] = 0;
+
+        bool changed = true;
+        int guard = 0;
+        while (changed && guard < 128) {
+            changed = false;
+            guard = guard + 1;
+            for (int ri = 1; ri < poCount; ri = ri + 1) {
+                int b = rpo[ri];
+                int pStart = predOff[b];
+                int pEnd = predOff[b + 1];
+                int newIdom = -1;
+                for (int pi = pStart; pi < pEnd; pi = pi + 1) {
+                    int p = predPool[pi];
+                    if (idom[p] >= 0) {
+                        if (newIdom < 0) {
+                            newIdom = p;
+                        } else {
+                            int f1 = p;
+                            int f2 = newIdom;
+                            while (f1 != f2) {
+                                while (postNum[f1] < postNum[f2]) { f1 = idom[f1]; }
+                                while (postNum[f2] < postNum[f1]) { f2 = idom[f2]; }
+                            }
+                            newIdom = f1;
+                        }
+                    }
+                }
+                if (newIdom >= 0 && idom[b] != newIdom) {
+                    idom[b] = newIdom;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // Fused single pass: computes DefCount, single-def DefBlock, and AddrTaken in one walk.
+    private static void ScanLocalDefsAndAddrTaken(
+        MirModule mod,
+        MirFunc fn,
+        int nBlocks,
+        int nLocals,
+        LicmWorkState ws
+    ) {
+        List<MirBlock> blocks = fn.Blocks;
+        List<MirLocal> locals = fn.Locals;
+        int[] defCount = ws.DefCount;
+        int[] defBlock = ws.DefBlock;
+        bool[] addrTaken = ws.AddrTaken;
+        bool[] reachable = ws.Reachable;
+
+        for (int l = 0; l < nLocals; l = l + 1) {
+            defCount[l] = locals[l].IsParam ? 1 : 0;
+            defBlock[l] = -1;
+            addrTaken[l] = false;
+        }
+
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            MirBlock blk = blocks[b];
+            List<MirInst> insts = blk.Insts;
+            bool isReach = reachable[b];
+            int instCount = insts.Count;
+            for (int i = 0; i < instCount; i = i + 1) {
+                MirInst inst = insts[i];
+                int d = inst.DstLocal;
+                if (d >= 0 && d < nLocals) {
+                    int c = defCount[d] + 1;
+                    defCount[d] = c;
+                    if (isReach) {
+                        defBlock[d] = c == 1 ? b : -1;
+                    }
+                }
+                MirOp op = inst.Op;
+                if (op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < nLocals) {
                     addrTaken[inst.SrcA] = true;
-                } else if (inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect) {
-                    ConstFoldAndDcePass.MarkRefCallArgs(mod, fn, inst.Op, inst.SymId, inst.Flags, inst.SrcA, inst.ArgStart, inst.ArgLen, addrTaken);
+                } else if (inst.ArgLen > 0 && (op == MirOp.Call || op == MirOp.CallVirtual || op == MirOp.CallIndirect)) {
+                    ConstFoldAndDcePass.MarkRefCallArgs(mod, fn, op, inst.SymId, inst.Flags, inst.SrcA, inst.ArgStart, inst.ArgLen, addrTaken);
                 }
             }
             if (blk.Term.Kind == MirTermKind.Invoke) {
-                ConstFoldAndDcePass.MarkRefCallArgs(mod, fn, MirOp.Call, blk.Term.CallSymId, blk.Term.Flags, -1, blk.Term.ArgStart, blk.Term.ArgLen, addrTaken);
+                int r = blk.Term.RetLocal;
+                if (r >= 0 && r < nLocals) {
+                    int c = defCount[r] + 1;
+                    defCount[r] = c;
+                    if (isReach) {
+                        defBlock[r] = c == 1 ? b : -1;
+                    }
+                }
+                if (blk.Term.ArgLen > 0) {
+                    ConstFoldAndDcePass.MarkRefCallArgs(mod, fn, MirOp.Call, blk.Term.CallSymId, blk.Term.Flags, -1, blk.Term.ArgStart, blk.Term.ArgLen, addrTaken);
+                }
             }
         }
-        return addrTaken;
     }
 
     private static List<MirNaturalLoop> DiscoverNaturalLoops(
         MirFunc fn,
         int nBlocks,
-        bool[] reachable,
-        List<List<int>> preds,
-        int[] idom
+        LicmWorkState ws
     ) {
-        List<List<int>> latchesByHeader = new List<List<int>>();
-        for (int b = 0; b < nBlocks; b = b + 1) {
-            latchesByHeader.Add(null);
-        }
+        bool[] reachable = ws.Reachable;
+        int[] idom = ws.Idom;
+        int[] predOff = ws.PredOff;
+        int[] predPool = ws.PredPool;
+        int[] latchHead = ws.LatchHead;
+        for (int b = 0; b < nBlocks; b = b + 1) { latchHead[b] = -1; }
+        int latchCount = 0;
 
         for (int b = 0; b < nBlocks; b = b + 1) {
             if (!reachable[b]) { continue; }
             MirTerm t = fn.Blocks[b].Term;
             switch (t.Kind) {
                 case MirTermKind.Goto:
-                    MirLicmPass.RecordBackEdge(b, t.TargetA, nBlocks, reachable, idom, latchesByHeader);
+                    MirLicmPass.RecordBackEdge(b, t.TargetA, nBlocks, ws, ref latchCount);
                     break;
                 case MirTermKind.Branch:
                 case MirTermKind.Invoke:
                 case MirTermKind.TryEnter:
-                    MirLicmPass.RecordBackEdge(b, t.TargetA, nBlocks, reachable, idom, latchesByHeader);
-                    MirLicmPass.RecordBackEdge(b, t.TargetB, nBlocks, reachable, idom, latchesByHeader);
+                    MirLicmPass.RecordBackEdge(b, t.TargetA, nBlocks, ws, ref latchCount);
+                    MirLicmPass.RecordBackEdge(b, t.TargetB, nBlocks, ws, ref latchCount);
                     break;
                 case MirTermKind.Switch:
-                    MirLicmPass.RecordBackEdge(b, t.TargetA, nBlocks, reachable, idom, latchesByHeader);
+                    MirLicmPass.RecordBackEdge(b, t.TargetA, nBlocks, ws, ref latchCount);
                     for (int c = 0; c < t.CaseLen; c = c + 1) {
                         if (t.CaseStart + c < fn.SwitchCases.Count) {
-                            MirLicmPass.RecordBackEdge(b, fn.SwitchCases[t.CaseStart + c].TargetBlock, nBlocks, reachable, idom, latchesByHeader);
+                            MirLicmPass.RecordBackEdge(b, fn.SwitchCases[t.CaseStart + c].TargetBlock, nBlocks, ws, ref latchCount);
                         }
                     }
                     break;
@@ -252,32 +585,38 @@ public class MirLicmPass {
         }
 
         List<MirNaturalLoop> loops = new List<MirNaturalLoop>();
+        if (latchCount == 0) { return loops; }
+
+        int[] inLoopStamp = ws.InLoopStamp;
         for (int h = 1; h < nBlocks; h = h + 1) {
-            List<int> latches = latchesByHeader[h];
-            if (latches == null || latches.Count == 0) { continue; }
+            int lh = latchHead[h];
+            if (lh < 0) { continue; }
             MirBlock hBlk = fn.Blocks[h];
             if (hBlk.IsUnwind || MirLicmPass.BlockHasLandingPad(hBlk)) { continue; }
 
-            bool[] inLoop = new bool[nBlocks];
+            int stamp = ws.NextLoopStamp(nBlocks);
             List<int> body = new List<int>();
-            inLoop[h] = true;
+            inLoopStamp[h] = stamp;
             body.Add(h);
-            for (int i = 0; i < latches.Count; i = i + 1) {
-                int latch = latches[i];
-                if (!inLoop[latch]) {
-                    inLoop[latch] = true;
+            int curIdx = lh;
+            while (curIdx >= 0) {
+                int latch = ws.LatchBlk[curIdx];
+                if (inLoopStamp[latch] != stamp) {
+                    inLoopStamp[latch] = stamp;
                     body.Add(latch);
                 }
+                curIdx = ws.LatchNext[curIdx];
             }
             int q = 1;
             while (q < body.Count) {
                 int cur = body[q];
                 q = q + 1;
-                List<int> ps = preds[cur];
-                for (int i = 0; i < ps.Count; i = i + 1) {
-                    int p = ps[i];
-                    if (p >= 0 && p < nBlocks && reachable[p] && !inLoop[p]) {
-                        inLoop[p] = true;
+                int pStart = predOff[cur];
+                int pEnd = predOff[cur + 1];
+                for (int pi = pStart; pi < pEnd; pi = pi + 1) {
+                    int p = predPool[pi];
+                    if (p >= 0 && p < nBlocks && reachable[p] && inLoopStamp[p] != stamp) {
+                        inLoopStamp[p] = stamp;
                         body.Add(p);
                     }
                 }
@@ -314,20 +653,21 @@ public class MirLicmPass {
         int latch,
         int target,
         int nBlocks,
-        bool[] reachable,
-        int[] idom,
-        List<List<int>> latchesByHeader
+        LicmWorkState ws,
+        ref int latchCount
     ) {
-        if (target <= 0 || target >= nBlocks || !reachable[target]) { return; }
-        if (!MirCfgUtil.Dominates(idom, target, latch, nBlocks)) { return; }
-        if (latchesByHeader[target] == null) {
-            latchesByHeader[target] = new List<int>();
+        if (target <= 0 || target >= nBlocks || !ws.Reachable[target]) { return; }
+        if (!MirCfgUtil.Dominates(ws.Idom, target, latch, nBlocks)) { return; }
+        int cur = ws.LatchHead[target];
+        while (cur >= 0) {
+            if (ws.LatchBlk[cur] == latch) { return; }
+            cur = ws.LatchNext[cur];
         }
-        List<int> list = latchesByHeader[target];
-        for (int i = 0; i < list.Count; i = i + 1) {
-            if (list[i] == latch) { return; }
-        }
-        list.Add(latch);
+        ws.EnsureLatchCapacity(latchCount + 1);
+        ws.LatchBlk[latchCount] = latch;
+        ws.LatchNext[latchCount] = ws.LatchHead[target];
+        ws.LatchHead[target] = latchCount;
+        latchCount = latchCount + 1;
     }
 
     private static bool BlockHasLandingPad(MirBlock blk) {
@@ -343,50 +683,68 @@ public class MirLicmPass {
         MirFunc fn,
         MirNaturalLoop loop,
         int nBlocks,
-        bool[] reachable,
-        List<List<int>> preds,
-        int[] idom,
-        bool[] addrTaken,
-        int[] defCount,
-        int[] defBlock
+        int nLocals,
+        LicmWorkState ws
     ) {
+        bool[] reachable = ws.Reachable;
+        int[] idom = ws.Idom;
+        int[] predOff = ws.PredOff;
+        int[] predPool = ws.PredPool;
+        bool[] addrTaken = ws.AddrTaken;
+        int[] defCount = ws.DefCount;
+        int[] defBlock = ws.DefBlock;
+
         int header = loop.Header;
         if (header <= 0 || header >= nBlocks || !reachable[header]) { return; }
 
-        bool[] inLoop = new bool[nBlocks];
+        int loopStamp = ws.NextLoopStamp(nBlocks);
+        int[] inLoopStamp = ws.InLoopStamp;
+        int[] expand = ws.ExpandQueue;
+        int expTail = 0;
         for (int i = 0; i < loop.Blocks.Count; i = i + 1) {
             int b = loop.Blocks[i];
-            if (b >= 0 && b < nBlocks) { inLoop[b] = true; }
+            if (b >= 0 && b < nBlocks && inLoopStamp[b] != loopStamp) {
+                inLoopStamp[b] = loopStamp;
+                if (b != header) {
+                    expand[expTail] = b;
+                    expTail = expTail + 1;
+                }
+            }
         }
         // Any preheader synthesized earlier for a nested inner loop whose header is inside `loop`
         // lies on paths between blocks of `loop`, so pull it into `inLoop` via backward closure.
-        List<int> expand = new List<int>();
-        for (int b = 0; b < nBlocks; b = b + 1) {
-            if (inLoop[b] && b != header) { expand.Add(b); }
-        }
-        for (int q = 0; q < expand.Count; q = q + 1) {
-            List<int> ps = preds[expand[q]];
-            for (int i = 0; i < ps.Count; i = i + 1) {
-                int p = ps[i];
-                if (p >= 0 && p < nBlocks && reachable[p] && !inLoop[p] &&
+        for (int q = 0; q < expTail; q = q + 1) {
+            int cur = expand[q];
+            int pStart = predOff[cur];
+            int pEnd = predOff[cur + 1];
+            for (int pi = pStart; pi < pEnd; pi = pi + 1) {
+                int p = predPool[pi];
+                if (p >= 0 && p < nBlocks && reachable[p] && inLoopStamp[p] != loopStamp &&
                     MirCfgUtil.Dominates(idom, header, p, nBlocks)) {
-                    inLoop[p] = true;
+                    inLoopStamp[p] = loopStamp;
                     loop.Blocks.Add(p);
-                    expand.Add(p);
+                    expand[expTail] = p;
+                    expTail = expTail + 1;
                 }
             }
         }
 
-        List<int> outsidePreds = new List<int>();
-        List<int> hPreds = preds[header];
-        for (int i = 0; i < hPreds.Count; i = i + 1) {
-            int p = hPreds[i];
-            if (!inLoop[p]) {
+        List<int> outsidePreds = ws.OutsidePreds;
+        outsidePreds.Clear();
+        int hStart = predOff[header];
+        int hEnd = predOff[header + 1];
+        for (int pi = hStart; pi < hEnd; pi = pi + 1) {
+            int p = predPool[pi];
+            if (inLoopStamp[p] != loopStamp) {
                 MirTermKind ptk = fn.Blocks[p].Term.Kind;
                 if (ptk != MirTermKind.Goto && ptk != MirTermKind.Branch && ptk != MirTermKind.Switch) {
                     return;
                 }
-                outsidePreds.Add(p);
+                bool dup = false;
+                for (int k = 0; k < outsidePreds.Count; k = k + 1) {
+                    if (outsidePreds[k] == p) { dup = true; break; }
+                }
+                if (!dup) { outsidePreds.Add(p); }
             }
         }
         if (outsidePreds.Count == 0) { return; }
@@ -400,26 +758,30 @@ public class MirLicmPass {
             }
         }
 
-        int nLocals = fn.Locals.Count;
-
         // Seed loop-invariant locals: single-def non-addrTaken params or defs outside `inLoop` dominating `header`.
-        bool[] invLocal = new bool[nLocals];
+        int invStamp = ws.NextInvStamp(nLocals);
+        int[] invLocalStamp = ws.InvStamp;
         for (int l = 0; l < nLocals; l = l + 1) {
+            if (defCount[l] != 1 || addrTaken[l]) { continue; }
             MirLocal loc = fn.Locals[l];
-            if (defCount[l] != 1 || addrTaken[l] || loc.IsRef || loc.AsyncFrameOffset >= 0) {
-                continue;
-            }
+            if (loc.IsRef || loc.AsyncFrameOffset >= 0) { continue; }
             if (loc.IsParam) {
-                invLocal[l] = true;
-            } else if (defBlock[l] >= 0 && !inLoop[defBlock[l]] &&
-                       MirCfgUtil.Dominates(idom, defBlock[l], header, nBlocks)) {
-                invLocal[l] = true;
+                invLocalStamp[l] = invStamp;
+            } else {
+                int db = defBlock[l];
+                if (db >= 0 && inLoopStamp[db] != loopStamp &&
+                    MirCfgUtil.Dominates(idom, db, header, nBlocks)) {
+                    invLocalStamp[l] = invStamp;
+                }
             }
         }
 
-        List<MirInst> hoisted = new List<MirInst>();
-        List<int> hoistedBlk = new List<int>();
-        List<int> hoistedIdx = new List<int>();
+        List<MirInst> hoisted = ws.Hoisted;
+        List<int> hoistedBlk = ws.HoistedBlk;
+        List<int> hoistedIdx = ws.HoistedIdx;
+        hoisted.Clear();
+        hoistedBlk.Clear();
+        hoistedIdx.Clear();
         bool hasNonConstHoist = false;
         bool progress = true;
         int guard = 0;
@@ -431,11 +793,12 @@ public class MirLicmPass {
                 if (b < 0 || b >= nBlocks || !reachable[b]) { continue; }
                 MirBlock blk = fn.Blocks[b];
                 if (blk.IsUnwind) { continue; }
-                for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                int instCount = blk.Insts.Count;
+                for (int i = 0; i < instCount; i = i + 1) {
                     MirInst inst = blk.Insts[i];
                     if (inst.Op == MirOp.Nop || inst.Op == MirOp.Phi) { continue; }
                     int dst = inst.DstLocal;
-                    if (dst < 0 || dst >= nLocals || invLocal[dst] || defCount[dst] != 1 || addrTaken[dst]) {
+                    if (dst < 0 || dst >= nLocals || invLocalStamp[dst] == invStamp || defCount[dst] != 1 || addrTaken[dst]) {
                         continue;
                     }
                     MirLocal dstLoc = fn.Locals[dst];
@@ -446,7 +809,7 @@ public class MirLicmPass {
                     if (!MirLicmPass.IsHoistablePureInst(mod, fn, inst)) {
                         continue;
                     }
-                    if (!MirLicmPass.OperandsInvariant(inst, invLocal)) {
+                    if (!MirLicmPass.OperandsInvariant(inst, invLocalStamp, nLocals, invStamp)) {
                         continue;
                     }
                     if (inst.Op != MirOp.ConstInt && inst.Op != MirOp.ConstFloat && inst.Op != MirOp.ConstBool) {
@@ -456,7 +819,7 @@ public class MirLicmPass {
                     hoistedBlk.Add(b);
                     hoistedIdx.Add(i);
                     blk.Insts[i] = MirInst.MakeNop(inst.Span);
-                    invLocal[dst] = true;
+                    invLocalStamp[dst] = invStamp;
                     progress = true;
                 }
             }
@@ -476,7 +839,7 @@ public class MirLicmPass {
 
         int preheader = existingPreheader >= 0
             ? existingPreheader
-            : MirLicmPass.SynthesizePreheader(fn, header, outsidePreds, inLoop);
+            : MirLicmPass.SynthesizePreheader(fn, header, outsidePreds, inLoopStamp, nBlocks, loopStamp);
 
         MirBlock preBlk = fn.Blocks[preheader];
         for (int i = 0; i < hoisted.Count; i = i + 1) {
@@ -484,7 +847,14 @@ public class MirLicmPass {
         }
     }
 
-    private static int SynthesizePreheader(MirFunc fn, int header, List<int> outsidePreds, bool[] inLoop) {
+    private static int SynthesizePreheader(
+        MirFunc fn,
+        int header,
+        List<int> outsidePreds,
+        int[] inLoopStamp,
+        int nBlocks,
+        int loopStamp
+    ) {
         int preId = fn.AddBlock();
         MirBlock preBlk = fn.Blocks[preId];
         preBlk.IsReachable = true;
@@ -528,7 +898,7 @@ public class MirLicmPass {
             for (int a = 0; a + 1 < inst.ArgLen; a = a + 2) {
                 int pb = fn.ArgPool[inst.ArgStart + a];
                 int inLoc = fn.ArgPool[inst.ArgStart + a + 1];
-                if (pb >= 0 && pb < inLoop.Length && !inLoop[pb]) {
+                if (pb >= 0 && pb < nBlocks && inLoopStamp[pb] != loopStamp) {
                     outArgs.Add(pb);
                     outArgs.Add(inLoc);
                     if (commonOutLocal == -2) { commonOutLocal = inLoc; }
@@ -573,11 +943,11 @@ public class MirLicmPass {
         return preId;
     }
 
-    private static bool OperandsInvariant(MirInst inst, bool[] invLocal) {
+    private static bool OperandsInvariant(MirInst inst, int[] invLocalStamp, int nLocals, int invStamp) {
         if (inst.ArgLen > 0) { return false; }
-        if (inst.SrcA >= 0 && (inst.SrcA >= invLocal.Length || !invLocal[inst.SrcA])) { return false; }
-        if (inst.SrcB >= 0 && (inst.SrcB >= invLocal.Length || !invLocal[inst.SrcB])) { return false; }
-        if (inst.SrcC >= 0 && (inst.SrcC >= invLocal.Length || !invLocal[inst.SrcC])) { return false; }
+        if (inst.SrcA >= 0 && (inst.SrcA >= nLocals || invLocalStamp[inst.SrcA] != invStamp)) { return false; }
+        if (inst.SrcB >= 0 && (inst.SrcB >= nLocals || invLocalStamp[inst.SrcB] != invStamp)) { return false; }
+        if (inst.SrcC >= 0 && (inst.SrcC >= nLocals || invLocalStamp[inst.SrcC] != invStamp)) { return false; }
         return true;
     }
 

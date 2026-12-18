@@ -39,6 +39,14 @@ public class MirPrunePass {
     private bool[] scannedInstTypes;
     private bool[] scannedStoredTypes;
     private short[] symIntrinsicCache;
+    // Flat O(1) caches indexed by symId to avoid repeated Dictionary/HashSet lookups in hot loops.
+    private bool[] scannedCallSyms;
+    private byte[] scannedVCallSyms;
+    private byte[] reflectNameArgState;
+    private bool[] reachableTypeFlags;
+    private bool[] instantiatedTypeFlags;
+    private bool[] reachableStaticGlobalFlags;
+    private int[] symToFidCache; // 0 = uncached, 1 = not found (-1), >= 2 = fid + 2
     private int nameToString;
     private int nameEquals;
     private int nameGetHashCode;
@@ -101,6 +109,13 @@ public class MirPrunePass {
         this.scannedStoredTypes = new bool[typeCap];
         int symCap = mod.Symbols != null ? mod.Symbols.SymbolCount() : 0;
         this.symIntrinsicCache = new short[symCap];
+        this.scannedCallSyms = new bool[symCap];
+        this.scannedVCallSyms = new byte[symCap];
+        this.reflectNameArgState = new byte[symCap];
+        this.reachableTypeFlags = new bool[symCap];
+        this.instantiatedTypeFlags = new bool[symCap];
+        this.reachableStaticGlobalFlags = new bool[symCap];
+        this.symToFidCache = new int[symCap];
         this.nameToString = mod.Interner != null ? mod.Interner.Intern("ToString") : -1;
         this.nameEquals = mod.Interner != null ? mod.Interner.Intern("Equals") : -1;
         this.nameGetHashCode = mod.Interner != null ? mod.Interner.Intern("GetHashCode") : -1;
@@ -128,6 +143,18 @@ public class MirPrunePass {
         this.usesReflectInvokeStatic = false;
         this.usesReflectInvokeDynamic = false;
         this.reflectInvokeNames = new HashSet<string>();
+    }
+
+    private int LookupFuncBySymCached(int symId) {
+        if (symId <= 0) { return -1; }
+        if (symId < this.symToFidCache.Length) {
+            int enc = this.symToFidCache[symId];
+            if (enc != 0) { return enc - 2; }
+            int fid = this.mod.LookupFuncBySym(symId);
+            this.symToFidCache[symId] = fid + 2;
+            return fid;
+        }
+        return this.mod.LookupFuncBySym(symId);
     }
 
     private IntrinsicKind ResolveIntrinsicCached(int symId) {
@@ -290,35 +317,47 @@ public class MirPrunePass {
 
     private void MarkTypeReferenced(int typeSymId) {
         if (typeSymId <= 0 || this.mod.Symbols == null) { return; }
-        if (this.mod.ReachableTypes.Add(typeSymId)) {
-            if (this.staticInitPhase) {
-                int cctorFid = this.mod.GetTypeStaticInitFunc(typeSymId);
-                if (cctorFid >= 0) {
-                    this.MarkFuncReachable(cctorFid);
-                }
+        if (typeSymId < this.reachableTypeFlags.Length) {
+            if (this.reachableTypeFlags[typeSymId]) { return; }
+            this.reachableTypeFlags[typeSymId] = true;
+            this.mod.ReachableTypes.Add(typeSymId);
+        } else if (!this.mod.ReachableTypes.Add(typeSymId)) {
+            return;
+        }
+        if (this.staticInitPhase) {
+            int cctorFid = this.mod.GetTypeStaticInitFunc(typeSymId);
+            if (cctorFid >= 0) {
+                this.MarkFuncReachable(cctorFid);
             }
-            // A `~Copyable` struct's destructor runs implicitly wherever a value is dropped.
-            int structDtor = MirLowerHelper.FindStructDtor(this.mod.Symbols, typeSymId);
-            if (structDtor > 0) {
-                this.MarkFuncReachable(this.mod.LookupFuncBySym(structDtor));
-            }
-            Symbol ts = this.mod.Symbols.GetSymbol(typeSymId);
-            if (ts.IsValid() && ts.BaseSymId > 0 && ts.BaseSymId != typeSymId) {
-                this.MarkTypeReferenced(ts.BaseSymId);
-            }
-            if (ts.IsValid() && ts.TypeId > 0) {
-                MirGenericSpec spec = this.mod.FindGenericSpec(ts.TypeId);
-                if (spec != null) {
-                    this.MarkGenericSpecReachable(spec.SpecId);
-                }
+        }
+        // A `~Copyable` struct's destructor runs implicitly wherever a value is dropped.
+        int structDtor = MirLowerHelper.FindStructDtor(this.mod.Symbols, typeSymId);
+        if (structDtor > 0) {
+            this.MarkFuncReachable(this.LookupFuncBySymCached(structDtor));
+        }
+        Symbol ts = this.mod.Symbols.GetSymbol(typeSymId);
+        if (ts.IsValid() && ts.BaseSymId > 0 && ts.BaseSymId != typeSymId) {
+            this.MarkTypeReferenced(ts.BaseSymId);
+        }
+        if (ts.IsValid() && ts.TypeId > 0) {
+            MirGenericSpec spec = this.mod.FindGenericSpec(ts.TypeId);
+            if (spec != null) {
+                this.MarkGenericSpecReachable(spec.SpecId);
             }
         }
     }
 
     private void MarkTypeInstantiated(int typeSymId) {
         if (typeSymId <= 0 || this.mod.Symbols == null) { return; }
-        this.MarkTypeReferenced(typeSymId);
-        if (!this.instantiatedTypes.Add(typeSymId)) { return; }
+        if (typeSymId < this.instantiatedTypeFlags.Length) {
+            if (this.instantiatedTypeFlags[typeSymId]) { return; }
+            this.MarkTypeReferenced(typeSymId);
+            this.instantiatedTypeFlags[typeSymId] = true;
+            this.instantiatedTypes.Add(typeSymId);
+        } else {
+            this.MarkTypeReferenced(typeSymId);
+            if (!this.instantiatedTypes.Add(typeSymId)) { return; }
+        }
         this.instantiatedTypesList.Add(typeSymId);
 
         Symbol ts = this.mod.Symbols.GetSymbol(typeSymId);
@@ -346,7 +385,7 @@ public class MirPrunePass {
             Symbol ms = this.mod.Symbols.GetSymbol(mid);
             if (!ms.IsValid()) { continue; }
             if (ms.Kind == SymbolKind.Dtor) {
-                int dfid = this.mod.LookupFuncBySym(mid);
+                int dfid = this.LookupFuncBySymCached(mid);
                 if (dfid >= 0) { this.MarkFuncReachable(dfid); }
             } else if (ms.Kind == SymbolKind.Method && !ms.IsStatic()) {
                 bool isVirtual = (ms.Flags & (AstFlags.Virtual() | AstFlags.Override())) != 0;
@@ -369,7 +408,7 @@ public class MirPrunePass {
                     }
                 }
                 if (keepMethod) {
-                    int mfid = this.mod.LookupFuncBySym(mid);
+                    int mfid = this.LookupFuncBySymCached(mid);
                     if (mfid >= 0) { this.MarkFuncReachable(mfid); }
                 }
             } else if (ms.Kind == SymbolKind.Property && !ms.IsStatic()) {
@@ -418,7 +457,7 @@ public class MirPrunePass {
                     Symbol ms = this.mod.Symbols.GetSymbol(mid);
                     if (ms.Kind == SymbolKind.Method && !ms.IsStatic() && ms.NameId == ims.NameId &&
                         this.mod.Symbols.GetParamCount(mid) == pCnt) {
-                        int fid = this.mod.LookupFuncBySym(mid);
+                        int fid = this.LookupFuncBySymCached(mid);
                         if (fid >= 0) { this.MarkFuncReachable(fid); }
                     }
                 }
@@ -474,7 +513,7 @@ public class MirPrunePass {
                 if (ms.Kind != SymbolKind.Method || ms.IsStatic()) { continue; }
                 if ((ms.Flags & (AstFlags.Virtual() | AstFlags.Override())) == 0) { continue; }
                 if (ms.SlotIndex == slot) {
-                    int fid = this.mod.LookupFuncBySym(mid);
+                    int fid = this.LookupFuncBySymCached(mid);
                     if (fid >= 0) { this.MarkFuncReachable(fid); }
                 }
             }
@@ -572,7 +611,7 @@ public class MirPrunePass {
                     Symbol ms = this.mod.Symbols.GetSymbol(mid);
                     if (ms.Kind == SymbolKind.Method && !ms.IsStatic() && ms.NameId == ims.NameId &&
                         this.mod.Symbols.GetParamCount(mid) == pCnt) {
-                        int fid = this.mod.LookupFuncBySym(mid);
+                        int fid = this.LookupFuncBySymCached(mid);
                         if (fid >= 0) { this.MarkFuncReachable(fid); }
                     }
                 }
@@ -744,7 +783,7 @@ public class MirPrunePass {
             int mid = this.mod.Symbols.GetMember(typeSymId, i);
             Symbol ms = this.mod.Symbols.GetSymbol(mid);
             if (ms.IsValid() && ms.Kind == SymbolKind.Ctor && !ms.IsStatic() && this.mod.Symbols.GetTypeParamCount(mid) == 0) {
-                int cfid = this.mod.LookupFuncBySym(mid);
+                int cfid = this.LookupFuncBySymCached(mid);
                 if (cfid >= 0) { this.MarkFuncReachable(cfid); }
             }
         }
@@ -839,7 +878,7 @@ public class MirPrunePass {
             Symbol ms = this.mod.Symbols.GetSymbol(mid);
             if (!ms.IsValid() || !ms.IsStatic()) { continue; }
             if (ms.Kind == SymbolKind.Field) {
-                this.mod.ReachableStaticGlobals.Add(mid);
+                this.MarkStaticGlobalReachable(mid);
             } else if (ms.Kind == SymbolKind.Property) {
                 int gfid = this.mod.FindPropGetterFunc(mid);
                 if (gfid >= 0) { this.MarkFuncReachable(gfid); }
@@ -879,7 +918,7 @@ public class MirPrunePass {
                     string nm = ms.NameId > 0 ? this.mod.Interner.Get(ms.NameId) : "";
                     bool optIn = (ms.ExtraFlags & SymExtraFlags.Reflectable()) != 0;
                     if (!optIn && !this.IsInvokeNameAllowed(nm)) { continue; }
-                    int fid = this.mod.LookupFuncBySym(mid);
+                    int fid = this.LookupFuncBySymCached(mid);
                     if (fid >= 0 && fid < this.reachableFuncs.Length && !this.reachableFuncs[fid]) {
                         this.MarkFuncReachable(fid);
                         any = true;
@@ -972,9 +1011,8 @@ public class MirPrunePass {
         bool anyReflect = this.usesReflectCreateInstance || this.usesReflectFieldGet || this.usesReflectFieldSet ||
             this.usesReflectSFieldGet || this.usesReflectSFieldSet ||
             this.usesReflectInvokeInstance || this.usesReflectInvokeStatic;
-        if (anyReflect) {
-            this.SeedReflectableTypes();
-        }
+        if (!anyReflect) { return; }
+        this.SeedReflectableTypes();
         bool changed = true;
         while (changed) {
             changed = false;
@@ -1127,6 +1165,23 @@ public class MirPrunePass {
         return false;
     }
 
+    private void MarkStaticGlobalReachable(int symId) {
+        if (symId <= 0) { return; }
+        if (symId < this.reachableStaticGlobalFlags.Length) {
+            if (this.reachableStaticGlobalFlags[symId]) { return; }
+            this.reachableStaticGlobalFlags[symId] = true;
+            this.mod.ReachableStaticGlobals.Add(symId);
+        } else if (!this.mod.ReachableStaticGlobals.Add(symId)) {
+            return;
+        }
+        if (this.mod.Symbols != null && symId < this.mod.Symbols.SymbolCount()) {
+            Symbol fs = this.mod.Symbols.GetSymbol(symId);
+            if (fs.IsValid() && fs.ParentSymId > 0) {
+                this.MarkTypeReferenced(fs.ParentSymId);
+            }
+        }
+    }
+
     private void MarkGenericSpecReachable(int specId) {
         if (specId <= 0) { return; }
         MirGenericSpec spec = this.mod.GetGenericSpecById(specId);
@@ -1255,11 +1310,7 @@ public class MirPrunePass {
             } else if (sd.Kind == MirGctxSlotKind.StaticFieldPtr) {
                 if (sd.ResolvedOwnerSpecId > 0) { this.MarkGenericSpecReachable(sd.ResolvedOwnerSpecId); }
                 if (sd.SymId > 0) {
-                    this.mod.ReachableStaticGlobals.Add(sd.SymId);
-                    if (this.mod.Symbols != null && sd.SymId < this.mod.Symbols.SymbolCount()) {
-                        Symbol fs = this.mod.Symbols.GetSymbol(sd.SymId);
-                        if (fs.IsValid() && fs.ParentSymId > 0) { this.MarkTypeReferenced(fs.ParentSymId); }
-                    }
+                    this.MarkStaticGlobalReachable(sd.SymId);
                 }
             } else if (sd.Kind == MirGctxSlotKind.NewObjThunk) {
                 if (sd.ResolvedSpecId > 0) {
@@ -1364,9 +1415,17 @@ public class MirPrunePass {
 
     private void ScanFunc(MirFunc fn) {
         if (fn == null) { return; }
-        this.ScanTypeId(fn.ReturnTypeId, false);
+        int rtid = fn.ReturnTypeId;
+        if (rtid > 0 && (rtid >= this.scannedRefTypes.Length || !this.scannedRefTypes[rtid])) {
+            this.ScanTypeId(rtid, false);
+        }
+        bool[] storedScanned = this.scannedStoredTypes;
+        int storedLen = storedScanned.Length;
         for (int l = 0; l < fn.Locals.Count; l = l + 1) {
-            this.ScanStoredType(fn.Locals[l].TypeId);
+            int ltid = fn.Locals[l].TypeId;
+            if (ltid > 0 && (ltid >= storedLen || !storedScanned[ltid])) {
+                this.ScanStoredType(ltid);
+            }
         }
 
         if (fn.IsExtern) {
@@ -1427,7 +1486,11 @@ public class MirPrunePass {
             return;
         }
         if (symOrFid <= 0) { return; }
-        int targetFid = this.mod.LookupFuncBySym(symOrFid);
+        if (symOrFid < this.scannedCallSyms.Length) {
+            if (this.scannedCallSyms[symOrFid]) { return; }
+            this.scannedCallSyms[symOrFid] = true;
+        }
+        int targetFid = this.LookupFuncBySymCached(symOrFid);
         if (targetFid >= 0) {
             this.MarkFuncReachable(targetFid);
         }
@@ -1502,13 +1565,36 @@ public class MirPrunePass {
 
     private void RecordReflectNameArgDemand(MirFunc fn, MirInst inst, int symId) {
         if (symId <= 0 || this.mod.Symbols == null) { return; }
-        List<int> regs = this.mod.Symbols.GetReflectNameArgs(symId);
-        if (regs == null || regs.Count == 0) { return; }
-        Symbol cs = this.mod.Symbols.GetSymbol(symId);
-        if (!cs.IsValid()) { return; }
-        int skip = cs.IsStatic() ? 0 : 1;
-        for (int r = 0; r < regs.Count; r = r + 1) {
-            int argPos = skip + SymbolTable.ReflectNameArgParam(regs[r]);
+        if (symId < this.reflectNameArgState.Length) {
+            byte st = this.reflectNameArgState[symId];
+            if (st == (byte)1) { return; }
+            List<int> regs = this.mod.Symbols.GetReflectNameArgs(symId);
+            if (regs == null || regs.Count == 0) {
+                this.reflectNameArgState[symId] = (byte)1;
+                return;
+            }
+            this.reflectNameArgState[symId] = (byte)2;
+            Symbol cs = this.mod.Symbols.GetSymbol(symId);
+            if (!cs.IsValid()) { return; }
+            int skip = cs.IsStatic() ? 0 : 1;
+            for (int r = 0; r < regs.Count; r = r + 1) {
+                int argPos = skip + SymbolTable.ReflectNameArgParam(regs[r]);
+                string lit = "";
+                if (this.TryResolveConstStringArg(fn, inst.ArgStart, inst.ArgLen, argPos, out lit)) {
+                    if (lit.Length > 0) { this.reflectInvokeNames.Add(lit); }
+                } else if (argPos < inst.ArgLen) {
+                    this.usesReflectInvokeDynamic = true;
+                }
+            }
+            return;
+        }
+        List<int> regs2 = this.mod.Symbols.GetReflectNameArgs(symId);
+        if (regs2 == null || regs2.Count == 0) { return; }
+        Symbol cs2 = this.mod.Symbols.GetSymbol(symId);
+        if (!cs2.IsValid()) { return; }
+        int skip2 = cs2.IsStatic() ? 0 : 1;
+        for (int r = 0; r < regs2.Count; r = r + 1) {
+            int argPos = skip2 + SymbolTable.ReflectNameArgParam(regs2[r]);
             string lit = "";
             if (this.TryResolveConstStringArg(fn, inst.ArgStart, inst.ArgLen, argPos, out lit)) {
                 if (lit.Length > 0) { this.reflectInvokeNames.Add(lit); }
@@ -1696,7 +1782,10 @@ public class MirPrunePass {
     }
 
     private void ScanInst(MirFunc fn, MirInst inst) {
-        this.ScanTypeId(inst.TypeId, false);
+        int itid = inst.TypeId;
+        if (itid > 0 && (itid >= this.scannedRefTypes.Length || !this.scannedRefTypes[itid])) {
+            this.ScanTypeId(itid, false);
+        }
         switch (inst.Op) {
             case MirOp.Call:
                 if ((inst.Flags & MirInstFlags.DirectFuncId()) == 0) {
@@ -1706,10 +1795,13 @@ public class MirPrunePass {
                     } else {
                         this.RecordReflectNameArgDemand(fn, inst, inst.SymId);
                     }
-                } else if (inst.SymId >= 0 && inst.SymId < this.mod.Funcs.Count && this.mod.Funcs[inst.SymId] != null) {
-                    this.RecordReflectNameArgDemand(fn, inst, this.mod.Funcs[inst.SymId].SymId);
+                    this.ScanCallTarget(inst.SymId, false);
+                } else {
+                    if (inst.SymId >= 0 && inst.SymId < this.mod.Funcs.Count && this.mod.Funcs[inst.SymId] != null) {
+                        this.RecordReflectNameArgDemand(fn, inst, this.mod.Funcs[inst.SymId].SymId);
+                    }
+                    this.MarkFuncReachable(inst.SymId);
                 }
-                this.ScanCallTarget(inst.SymId, (inst.Flags & MirInstFlags.DirectFuncId()) != 0);
                 break;
             case MirOp.BlockingStart:
                 this.ScanCallTarget(inst.SymId, false);
@@ -1717,19 +1809,30 @@ public class MirPrunePass {
 
             case MirOp.CallVirtual:
                 if (this.demandVSlots && inst.SymId > 0 && this.mod.Symbols != null) {
-                    Symbol vs = this.mod.Symbols.GetSymbol(inst.SymId);
-                    if (vs.IsValid()) {
-                        if (vs.ParentSymId > 0) { this.MarkTypeReferenced(vs.ParentSymId); }
-                        bool isIfaceTarget = (inst.Flags & MirInstFlags.InterfaceCall()) != 0 ||
-                            (vs.ParentSymId > 0 && this.mod.Symbols.GetSymbol(vs.ParentSymId).Kind == SymbolKind.Interface);
-                        if (vs.Kind == SymbolKind.Property) {
-                            this.MarkVirtualPropCalled(vs.NameId);
-                        } else if (isIfaceTarget) {
-                            this.MarkIfaceMethodCalled(inst.SymId);
-                        } else if (vs.SlotIndex >= 0) {
-                            this.MarkVirtualSlotCalled(vs.SlotIndex);
+                    byte vBit = (inst.Flags & MirInstFlags.InterfaceCall()) != 0 ? (byte)2 : (byte)1;
+                    bool needScanVCall = true;
+                    if (inst.SymId < this.scannedVCallSyms.Length) {
+                        if ((this.scannedVCallSyms[inst.SymId] & vBit) != (byte)0) {
+                            needScanVCall = false;
                         } else {
-                            this.ScanCallTarget(inst.SymId, false);
+                            this.scannedVCallSyms[inst.SymId] = (byte)(this.scannedVCallSyms[inst.SymId] | vBit);
+                        }
+                    }
+                    if (needScanVCall) {
+                        Symbol vs = this.mod.Symbols.GetSymbol(inst.SymId);
+                        if (vs.IsValid()) {
+                            if (vs.ParentSymId > 0) { this.MarkTypeReferenced(vs.ParentSymId); }
+                            bool isIfaceTarget = vBit == (byte)2 ||
+                                (vs.ParentSymId > 0 && this.mod.Symbols.GetSymbol(vs.ParentSymId).Kind == SymbolKind.Interface);
+                            if (vs.Kind == SymbolKind.Property) {
+                                this.MarkVirtualPropCalled(vs.NameId);
+                            } else if (isIfaceTarget) {
+                                this.MarkIfaceMethodCalled(inst.SymId);
+                            } else if (vs.SlotIndex >= 0) {
+                                this.MarkVirtualSlotCalled(vs.SlotIndex);
+                            } else {
+                                this.ScanCallTarget(inst.SymId, false);
+                            }
                         }
                     }
                 } else {
@@ -1761,7 +1864,9 @@ public class MirPrunePass {
                         this.MarkTypeInstantiated(inst.SymId);
                     }
                 }
-                this.ScanTypeId(inst.TypeId, true);
+                if (itid > 0 && (itid >= this.scannedInstTypes.Length || !this.scannedInstTypes[itid])) {
+                    this.ScanTypeId(itid, true);
+                }
                 break;
 
             case MirOp.GetField:
@@ -1772,13 +1877,7 @@ public class MirPrunePass {
                         this.MarkGenericSpecReachable(inst.FieldIdx);
                     }
                     if (inst.SymId > 0) {
-                        this.mod.ReachableStaticGlobals.Add(inst.SymId);
-                        if (this.mod.Symbols != null && inst.SymId < this.mod.Symbols.SymbolCount()) {
-                            Symbol fs = this.mod.Symbols.GetSymbol(inst.SymId);
-                            if (fs.IsValid() && fs.ParentSymId > 0) {
-                                this.MarkTypeReferenced(fs.ParentSymId);
-                            }
-                        }
+                        this.MarkStaticGlobalReachable(inst.SymId);
                     }
                 }
                 break;
@@ -1791,17 +1890,23 @@ public class MirPrunePass {
                         TypeKind sk = this.mod.Types.GetType(sTid).Kind;
                         fromRawPtr = sk == TypeKind.Ptr || sk == TypeKind.NInt || sk == TypeKind.NUInt;
                     }
-                    this.KeepInvalidCastException(sTid, inst.TypeId);
+                    if (!this.keptInvalidCastException) {
+                        this.KeepInvalidCastException(sTid, itid);
+                    }
                 }
-                this.ScanTypeId(inst.TypeId, fromRawPtr);
+                if (fromRawPtr && itid > 0 && (itid >= this.scannedInstTypes.Length || !this.scannedInstTypes[itid])) {
+                    this.ScanTypeId(itid, true);
+                }
                 break;
             }
 
             case MirOp.IsInst:
             case MirOp.AsInst:
-                this.ScanTypeId(inst.TypeId, false);
                 if ((inst.Flags & MirInstFlags.GctxSlot()) == 0 && inst.FieldIdx > 0) {
-                    this.ScanTypeId(inst.FieldIdx, false);
+                    int ftid = inst.FieldIdx;
+                    if (ftid >= this.scannedRefTypes.Length || !this.scannedRefTypes[ftid]) {
+                        this.ScanTypeId(ftid, false);
+                    }
                 }
                 if (inst.SymId > 0) {
                     this.MarkTypeReferenced(inst.SymId);
@@ -1869,8 +1974,9 @@ public class MirPrunePass {
         }
     }
 
-    private void AddInitDep(int u, int targetInitIdx, List<int> depList, HashSet<int> depSet) {
-        if (targetInitIdx >= 0 && targetInitIdx != u && depSet.Add(targetInitIdx)) {
+    private void AddInitDep(int u, int targetInitIdx, List<int> depList, int[] depStamp, int stamp) {
+        if (targetInitIdx >= 0 && targetInitIdx != u && depStamp[targetInitIdx] != stamp) {
+            depStamp[targetInitIdx] = stamp;
             depList.Add(targetInitIdx);
         }
     }
@@ -1880,10 +1986,11 @@ public class MirPrunePass {
         int selfInitFid,
         int u,
         Dictionary<int, int> ownerSymToInitIdx,
-        HashSet<int> seenFuncs,
+        int[] seenFuncStamp,
+        int stamp,
         List<int> queue,
         List<int> depList,
-        HashSet<int> depSet
+        int[] depStamp
     ) {
         if (fid < 0 || fid >= this.mod.Funcs.Count || !this.reachableFuncs[fid]) { return; }
         MirFunc fn = this.mod.Funcs[fid];
@@ -1892,10 +1999,11 @@ public class MirPrunePass {
         if (fn.OwnerTypeSymId > 0) {
             int depIdx = -1;
             if (ownerSymToInitIdx.TryGetValue(fn.OwnerTypeSymId, out depIdx)) {
-                this.AddInitDep(u, depIdx, depList, depSet);
+                this.AddInitDep(u, depIdx, depList, depStamp, stamp);
             }
         }
-        if (seenFuncs.Add(fid)) {
+        if (seenFuncStamp[fid] != stamp) {
+            seenFuncStamp[fid] = stamp;
             queue.Add(fid);
         }
     }
@@ -1904,12 +2012,14 @@ public class MirPrunePass {
         int u,
         int selfInitFid,
         Dictionary<int, int> ownerSymToInitIdx,
-        Dictionary<int, int> specIdToInitIdx
+        Dictionary<int, int> specIdToInitIdx,
+        int[] seenFuncStamp,
+        int[] depStamp,
+        int stamp,
+        List<int> queue
     ) {
         List<int> depList = new List<int>();
-        HashSet<int> depSet = new HashSet<int>();
-        HashSet<int> seenFuncs = new HashSet<int>();
-        List<int> queue = new List<int>();
+        queue.Clear();
         HashSet<int> bfsInstTypes = new HashSet<int>();
         HashSet<int> bfsInstSpecs = new HashSet<int>();
         HashSet<int> bfsMetaTypes = new HashSet<int>();
@@ -1921,7 +2031,7 @@ public class MirPrunePass {
         bool bfsReflSField = false;
         bool bfsReflInvokeStatic = false;
 
-        this.EnqueueStaticInitScanFunc(selfInitFid, selfInitFid, u, ownerSymToInitIdx, seenFuncs, queue, depList, depSet);
+        this.EnqueueStaticInitScanFunc(selfInitFid, selfInitFid, u, ownerSymToInitIdx, seenFuncStamp, stamp, queue, depList, depStamp);
 
         int head = 0;
         bool outerChanged = true;
@@ -1939,7 +2049,7 @@ public class MirPrunePass {
                         switch (ins.Op) {
                             case MirOp.Call:
                                 if ((ins.Flags & MirInstFlags.DirectFuncId()) != 0) {
-                                    this.EnqueueStaticInitScanFunc(ins.SymId, selfInitFid, u, ownerSymToInitIdx, seenFuncs, queue, depList, depSet);
+                                    this.EnqueueStaticInitScanFunc(ins.SymId, selfInitFid, u, ownerSymToInitIdx, seenFuncStamp, stamp, queue, depList, depStamp);
                                 } else {
                                     IntrinsicKind ik = this.ResolveIntrinsicCached(ins.SymId);
                                     if (ik == IntrinsicKind.ReflectTiCreateInstance) { bfsReflCreate = true; }
@@ -1948,16 +2058,16 @@ public class MirPrunePass {
                                     else if (ik >= IntrinsicKind.ReflectObjInvoke && ik <= IntrinsicKind.ReflectObjInvokeTaskAt) { bfsReflInvoke = true; }
                                     else if (ik >= IntrinsicKind.ReflectTiGetSFieldInt && ik <= IntrinsicKind.ReflectTiSetSFieldObject) { bfsReflSField = true; }
                                     else if (ik >= IntrinsicKind.ReflectTiInvokeStatic && ik <= IntrinsicKind.ReflectTiInvokeStaticTask) { bfsReflInvokeStatic = true; }
-                                    int cfid = this.mod.LookupFuncBySym(ins.SymId);
+                                    int cfid = this.LookupFuncBySymCached(ins.SymId);
                                     if (cfid >= 0) {
-                                        this.EnqueueStaticInitScanFunc(cfid, selfInitFid, u, ownerSymToInitIdx, seenFuncs, queue, depList, depSet);
+                                        this.EnqueueStaticInitScanFunc(cfid, selfInitFid, u, ownerSymToInitIdx, seenFuncStamp, stamp, queue, depList, depStamp);
                                     }
                                     if (this.mod.Symbols != null && ins.SymId > 0 && ins.SymId < this.mod.Symbols.SymbolCount()) {
                                         Symbol cs = this.mod.Symbols.GetSymbol(ins.SymId);
                                         if (cs.IsValid() && cs.ParentSymId > 0) {
                                             int depIdx = -1;
                                             if (ownerSymToInitIdx.TryGetValue(cs.ParentSymId, out depIdx)) {
-                                                this.AddInitDep(u, depIdx, depList, depSet);
+                                                this.AddInitDep(u, depIdx, depList, depStamp, stamp);
                                             }
                                         }
                                     }
@@ -1965,12 +2075,12 @@ public class MirPrunePass {
                                 break;
 
                             case MirOp.CallVirtual: {
-                                int cfid = this.mod.LookupFuncBySym(ins.SymId);
+                                int cfid = this.LookupFuncBySymCached(ins.SymId);
                                 if (cfid >= 0) {
-                                    this.EnqueueStaticInitScanFunc(cfid, selfInitFid, u, ownerSymToInitIdx, seenFuncs, queue, depList, depSet);
+                                    this.EnqueueStaticInitScanFunc(cfid, selfInitFid, u, ownerSymToInitIdx, seenFuncStamp, stamp, queue, depList, depStamp);
                                 }
                                 if ((ins.Flags & MirInstFlags.DirectFuncId()) != 0 && ins.FieldIdx >= 0) {
-                                    this.EnqueueStaticInitScanFunc(ins.FieldIdx, selfInitFid, u, ownerSymToInitIdx, seenFuncs, queue, depList, depSet);
+                                    this.EnqueueStaticInitScanFunc(ins.FieldIdx, selfInitFid, u, ownerSymToInitIdx, seenFuncStamp, stamp, queue, depList, depStamp);
                                 }
                                 break;
                             }
@@ -1979,10 +2089,10 @@ public class MirPrunePass {
                                 MirClosureInfo ci = this.mod.GetClosure(ins.FieldIdx);
                                 if (ci != null) {
                                     if (ci.WrapperFuncId >= 0) {
-                                        this.EnqueueStaticInitScanFunc(ci.WrapperFuncId, selfInitFid, u, ownerSymToInitIdx, seenFuncs, queue, depList, depSet);
+                                        this.EnqueueStaticInitScanFunc(ci.WrapperFuncId, selfInitFid, u, ownerSymToInitIdx, seenFuncStamp, stamp, queue, depList, depStamp);
                                     }
                                     if (ci.DirectFuncId >= 0) {
-                                        this.EnqueueStaticInitScanFunc(ci.DirectFuncId, selfInitFid, u, ownerSymToInitIdx, seenFuncs, queue, depList, depSet);
+                                        this.EnqueueStaticInitScanFunc(ci.DirectFuncId, selfInitFid, u, ownerSymToInitIdx, seenFuncStamp, stamp, queue, depList, depStamp);
                                     }
                                 }
                                 break;
@@ -1994,13 +2104,13 @@ public class MirPrunePass {
                                         bfsInstSpecs.Add(ins.FieldIdx);
                                         int depIdx = -1;
                                         if (specIdToInitIdx.TryGetValue(ins.FieldIdx, out depIdx)) {
-                                            this.AddInitDep(u, depIdx, depList, depSet);
+                                            this.AddInitDep(u, depIdx, depList, depStamp, stamp);
                                         }
                                     } else if (ins.SymId > 0) {
                                         bfsInstTypes.Add(ins.SymId);
                                         int depIdx = -1;
                                         if (ownerSymToInitIdx.TryGetValue(ins.SymId, out depIdx)) {
-                                            this.AddInitDep(u, depIdx, depList, depSet);
+                                            this.AddInitDep(u, depIdx, depList, depStamp, stamp);
                                         }
                                     }
                                 }
@@ -2013,7 +2123,7 @@ public class MirPrunePass {
                                     if ((ins.Flags & MirInstFlags.GctxSlot()) == 0 && (ins.Flags & MirInstFlags.GenericSpecObj()) != 0 && ins.FieldIdx > 0) {
                                         int depIdx = -1;
                                         if (specIdToInitIdx.TryGetValue(ins.FieldIdx, out depIdx)) {
-                                            this.AddInitDep(u, depIdx, depList, depSet);
+                                            this.AddInitDep(u, depIdx, depList, depStamp, stamp);
                                         }
                                     }
                                     if (this.mod.Symbols != null && ins.SymId > 0 && ins.SymId < this.mod.Symbols.SymbolCount()) {
@@ -2021,7 +2131,7 @@ public class MirPrunePass {
                                         if (fs.IsValid() && fs.ParentSymId > 0) {
                                             int depIdx = -1;
                                             if (ownerSymToInitIdx.TryGetValue(fs.ParentSymId, out depIdx)) {
-                                                this.AddInitDep(u, depIdx, depList, depSet);
+                                                this.AddInitDep(u, depIdx, depList, depStamp, stamp);
                                             }
                                         }
                                     }
@@ -2051,14 +2161,14 @@ public class MirPrunePass {
                                             if (sd.Kind == MirGctxSlotKind.StaticFieldPtr && sd.ResolvedOwnerSpecId > 0) {
                                                 int depIdx = -1;
                                                 if (specIdToInitIdx.TryGetValue(sd.ResolvedOwnerSpecId, out depIdx)) {
-                                                    this.AddInitDep(u, depIdx, depList, depSet);
+                                                    this.AddInitDep(u, depIdx, depList, depStamp, stamp);
                                                 }
                                             } else if (sd.Kind == MirGctxSlotKind.NewObjThunk) {
                                                 if (sd.ResolvedSpecId > 0) {
                                                     bfsInstSpecs.Add(sd.ResolvedSpecId);
                                                     int depIdx = -1;
                                                     if (specIdToInitIdx.TryGetValue(sd.ResolvedSpecId, out depIdx)) {
-                                                        this.AddInitDep(u, depIdx, depList, depSet);
+                                                        this.AddInitDep(u, depIdx, depList, depStamp, stamp);
                                                     }
                                                 } else if (sd.ResolvedTypeId > 0 && this.mod.Types != null) {
                                                     SemaType nt = this.mod.Types.GetType(sd.ResolvedTypeId);
@@ -2066,12 +2176,12 @@ public class MirPrunePass {
                                                         bfsInstTypes.Add(nt.SymId);
                                                         int depIdx = -1;
                                                         if (ownerSymToInitIdx.TryGetValue(nt.SymId, out depIdx)) {
-                                                            this.AddInitDep(u, depIdx, depList, depSet);
+                                                            this.AddInitDep(u, depIdx, depList, depStamp, stamp);
                                                         }
                                                     }
                                                 }
                                                 if (sd.CtorFuncId >= 0) {
-                                                    this.EnqueueStaticInitScanFunc(sd.CtorFuncId, selfInitFid, u, ownerSymToInitIdx, seenFuncs, queue, depList, depSet);
+                                                    this.EnqueueStaticInitScanFunc(sd.CtorFuncId, selfInitFid, u, ownerSymToInitIdx, seenFuncStamp, stamp, queue, depList, depStamp);
                                                 }
                                             } else if (sd.Kind == MirGctxSlotKind.TypeInfo && sd.ResolvedTypeId > 0 && this.mod.Types != null) {
                                                 SemaType qti = this.mod.Types.GetType(sd.ResolvedTypeId);
@@ -2094,9 +2204,9 @@ public class MirPrunePass {
                     if (blk.Term.Kind == MirTermKind.Invoke) {
                         int cfid = (blk.Term.Flags & MirInstFlags.DirectFuncId()) != 0
                             ? blk.Term.CallSymId
-                            : this.mod.LookupFuncBySym(blk.Term.CallSymId);
+                            : this.LookupFuncBySymCached(blk.Term.CallSymId);
                         if (cfid >= 0) {
-                            this.EnqueueStaticInitScanFunc(cfid, selfInitFid, u, ownerSymToInitIdx, seenFuncs, queue, depList, depSet);
+                            this.EnqueueStaticInitScanFunc(cfid, selfInitFid, u, ownerSymToInitIdx, seenFuncStamp, stamp, queue, depList, depStamp);
                         }
                     }
                 }
@@ -2117,15 +2227,15 @@ public class MirPrunePass {
                             if (ms.Kind == SymbolKind.Property) {
                                 if (bfsReflGet || bfsReflInvoke) {
                                     int gfid = this.mod.FindPropGetterFunc(mid);
-                                    if (gfid >= 0) { this.EnqueueStaticInitScanFunc(gfid, selfInitFid, u, ownerSymToInitIdx, seenFuncs, queue, depList, depSet); }
+                                    if (gfid >= 0) { this.EnqueueStaticInitScanFunc(gfid, selfInitFid, u, ownerSymToInitIdx, seenFuncStamp, stamp, queue, depList, depStamp); }
                                 }
                                 if (bfsReflSet || bfsReflInvoke) {
                                     int sfid = this.mod.FindPropSetterFunc(mid);
-                                    if (sfid >= 0) { this.EnqueueStaticInitScanFunc(sfid, selfInitFid, u, ownerSymToInitIdx, seenFuncs, queue, depList, depSet); }
+                                    if (sfid >= 0) { this.EnqueueStaticInitScanFunc(sfid, selfInitFid, u, ownerSymToInitIdx, seenFuncStamp, stamp, queue, depList, depStamp); }
                                 }
                             } else if (ms.Kind == SymbolKind.Method && bfsReflInvoke) {
-                                int mfid = this.mod.LookupFuncBySym(mid);
-                                if (mfid >= 0) { this.EnqueueStaticInitScanFunc(mfid, selfInitFid, u, ownerSymToInitIdx, seenFuncs, queue, depList, depSet); }
+                                int mfid = this.LookupFuncBySymCached(mid);
+                                if (mfid >= 0) { this.EnqueueStaticInitScanFunc(mfid, selfInitFid, u, ownerSymToInitIdx, seenFuncStamp, stamp, queue, depList, depStamp); }
                             }
                         }
                         Symbol cs = this.mod.Symbols.GetSymbol(cur);
@@ -2138,17 +2248,17 @@ public class MirPrunePass {
                     if (sp == null) { continue; }
                     if (bfsReflGet || bfsReflInvoke) {
                         foreach (int gfid in sp.PropGetterFuncs.Values) {
-                            this.EnqueueStaticInitScanFunc(gfid, selfInitFid, u, ownerSymToInitIdx, seenFuncs, queue, depList, depSet);
+                            this.EnqueueStaticInitScanFunc(gfid, selfInitFid, u, ownerSymToInitIdx, seenFuncStamp, stamp, queue, depList, depStamp);
                         }
                     }
                     if (bfsReflSet || bfsReflInvoke) {
                         foreach (int sfid in sp.PropSetterFuncs.Values) {
-                            this.EnqueueStaticInitScanFunc(sfid, selfInitFid, u, ownerSymToInitIdx, seenFuncs, queue, depList, depSet);
+                            this.EnqueueStaticInitScanFunc(sfid, selfInitFid, u, ownerSymToInitIdx, seenFuncStamp, stamp, queue, depList, depStamp);
                         }
                     }
                     if (bfsReflInvoke) {
                         foreach (int mfid in sp.MethodFuncs.Values) {
-                            this.EnqueueStaticInitScanFunc(mfid, selfInitFid, u, ownerSymToInitIdx, seenFuncs, queue, depList, depSet);
+                            this.EnqueueStaticInitScanFunc(mfid, selfInitFid, u, ownerSymToInitIdx, seenFuncStamp, stamp, queue, depList, depStamp);
                         }
                     }
                 }
@@ -2157,11 +2267,11 @@ public class MirPrunePass {
                 foreach (int tSym in bfsMetaTypes) {
                     int depIdx = -1;
                     if (ownerSymToInitIdx.TryGetValue(tSym, out depIdx)) {
-                        this.AddInitDep(u, depIdx, depList, depSet);
+                        this.AddInitDep(u, depIdx, depList, depStamp, stamp);
                     }
                     if (bfsReflCreate) {
                         int df = this.mod.FindDefaultCtorFunc(tSym);
-                        if (df >= 0) { this.EnqueueStaticInitScanFunc(df, selfInitFid, u, ownerSymToInitIdx, seenFuncs, queue, depList, depSet); }
+                        if (df >= 0) { this.EnqueueStaticInitScanFunc(df, selfInitFid, u, ownerSymToInitIdx, seenFuncStamp, stamp, queue, depList, depStamp); }
                     }
                     int mCount = this.mod.Symbols.GetMemberCount(tSym);
                     for (int m = 0; m < mCount; m = m + 1) {
@@ -2169,23 +2279,23 @@ public class MirPrunePass {
                         Symbol ms = this.mod.Symbols.GetSymbol(mid);
                         if (!ms.IsValid()) { continue; }
                         if (bfsReflCreate && ms.Kind == SymbolKind.Ctor && !ms.IsStatic()) {
-                            int cf = this.mod.LookupFuncBySym(mid);
-                            if (cf >= 0) { this.EnqueueStaticInitScanFunc(cf, selfInitFid, u, ownerSymToInitIdx, seenFuncs, queue, depList, depSet); }
+                            int cf = this.LookupFuncBySymCached(mid);
+                            if (cf >= 0) { this.EnqueueStaticInitScanFunc(cf, selfInitFid, u, ownerSymToInitIdx, seenFuncStamp, stamp, queue, depList, depStamp); }
                         } else if (bfsReflInvokeStatic && ms.Kind == SymbolKind.Method && ms.IsStatic()) {
-                            int mf = this.mod.LookupFuncBySym(mid);
-                            if (mf >= 0) { this.EnqueueStaticInitScanFunc(mf, selfInitFid, u, ownerSymToInitIdx, seenFuncs, queue, depList, depSet); }
+                            int mf = this.LookupFuncBySymCached(mid);
+                            if (mf >= 0) { this.EnqueueStaticInitScanFunc(mf, selfInitFid, u, ownerSymToInitIdx, seenFuncStamp, stamp, queue, depList, depStamp); }
                         } else if (bfsReflSField && ms.Kind == SymbolKind.Property && ms.IsStatic()) {
                             int gf = this.mod.FindPropGetterFunc(mid);
-                            if (gf >= 0) { this.EnqueueStaticInitScanFunc(gf, selfInitFid, u, ownerSymToInitIdx, seenFuncs, queue, depList, depSet); }
+                            if (gf >= 0) { this.EnqueueStaticInitScanFunc(gf, selfInitFid, u, ownerSymToInitIdx, seenFuncStamp, stamp, queue, depList, depStamp); }
                             int sf = this.mod.FindPropSetterFunc(mid);
-                            if (sf >= 0) { this.EnqueueStaticInitScanFunc(sf, selfInitFid, u, ownerSymToInitIdx, seenFuncs, queue, depList, depSet); }
+                            if (sf >= 0) { this.EnqueueStaticInitScanFunc(sf, selfInitFid, u, ownerSymToInitIdx, seenFuncStamp, stamp, queue, depList, depStamp); }
                         }
                     }
                 }
                 foreach (int spId in bfsMetaSpecs) {
                     int depIdx = -1;
                     if (specIdToInitIdx.TryGetValue(spId, out depIdx)) {
-                        this.AddInitDep(u, depIdx, depList, depSet);
+                        this.AddInitDep(u, depIdx, depList, depStamp, stamp);
                     }
                 }
             }
@@ -2256,8 +2366,11 @@ public class MirPrunePass {
         List<int> orderedTypeInits = liveTypeInits;
         if (liveTypeInits.Count > 1) {
             List<List<int>> deps = new List<List<int>>();
+            int[] seenFuncStamp = new int[this.mod.Funcs.Count];
+            int[] depStamp = new int[liveTypeInits.Count];
+            List<int> queue = new List<int>();
             for (int u = 0; u < liveTypeInits.Count; u = u + 1) {
-                deps.Add(this.ComputeStaticInitDeps(u, liveTypeInits[u], ownerSymToInitIdx, specIdToInitIdx));
+                deps.Add(this.ComputeStaticInitDeps(u, liveTypeInits[u], ownerSymToInitIdx, specIdToInitIdx, seenFuncStamp, depStamp, u + 1, queue));
             }
             int[] state = new int[liveTypeInits.Count];
             orderedTypeInits = new List<int>();

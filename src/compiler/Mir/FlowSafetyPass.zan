@@ -25,6 +25,96 @@ internal struct NullCondFact {
     }
 }
 
+internal class FlowSafetyWorkspace {
+    public bool[] IsNullableRef;
+    public bool[] TrackLocal;
+    public bool[] IsCondTarget;
+    public bool[] CanCarryCond;
+    public bool[] IsConstBool;
+    public int[] DefStamp;
+    public bool[] CrossMask;
+    public int[] CrossLocals;
+    public int[] CrossCondLocals;
+    public int[] CondLocals;
+    public int[] CurInit;
+    public int[] CurNull;
+    public NullCondFact[] CondFacts;
+    public List<int> PropSrc;
+    public List<int> PropDst;
+
+    public bool[] Reachable;
+    public bool[] BlockEntered;
+    public bool[] Dirty;
+    public int[] Post;
+    public int[] StackBlk;
+    public int[] StackStep;
+    public int[] RpoOrder;
+
+    public byte[] InState;
+    public int[] InTrueNonNull;
+    public int[] InFalseNonNull;
+    public int[] InTrueNull;
+    public int[] InFalseNull;
+
+    public FlowSafetyWorkspace() {
+        this.PropSrc = new List<int>();
+        this.PropDst = new List<int>();
+        this.EnsureLocalCapacity(64);
+        this.EnsureBlockCapacity(32);
+    }
+
+    public void EnsureLocalCapacity(int nLocals) {
+        if (this.IsNullableRef != null && this.IsNullableRef.Length >= nLocals) { return; }
+        int cap = this.IsNullableRef != null ? this.IsNullableRef.Length * 2 : 64;
+        if (cap < nLocals) { cap = nLocals; }
+        this.IsNullableRef = new bool[cap];
+        this.TrackLocal = new bool[cap];
+        this.IsCondTarget = new bool[cap];
+        this.CanCarryCond = new bool[cap];
+        this.IsConstBool = new bool[cap];
+        this.DefStamp = new int[cap];
+        this.CrossMask = new bool[cap];
+        this.CrossLocals = new int[cap];
+        this.CrossCondLocals = new int[cap];
+        this.CondLocals = new int[cap];
+        this.CurInit = new int[cap];
+        this.CurNull = new int[cap];
+        this.CondFacts = new NullCondFact[cap];
+    }
+
+    public void EnsureBlockCapacity(int nBlocks) {
+        if (this.Reachable != null && this.Reachable.Length >= nBlocks) { return; }
+        int cap = this.Reachable != null ? this.Reachable.Length * 2 : 32;
+        if (cap < nBlocks) { cap = nBlocks; }
+        this.Reachable = new bool[cap];
+        this.BlockEntered = new bool[cap];
+        this.Dirty = new bool[cap];
+        this.Post = new int[cap];
+        this.StackBlk = new int[cap];
+        this.StackStep = new int[cap];
+        this.RpoOrder = new int[cap];
+    }
+
+    public void EnsureStateCells(int totalCells) {
+        if (totalCells <= 0) { return; }
+        if (this.InState != null && this.InState.Length >= totalCells) { return; }
+        int cap = this.InState != null ? this.InState.Length * 2 : 256;
+        if (cap < totalCells) { cap = totalCells; }
+        this.InState = new byte[cap];
+    }
+
+    public void EnsureCondCells(int totalCondCells) {
+        if (totalCondCells <= 0) { return; }
+        if (this.InTrueNonNull != null && this.InTrueNonNull.Length >= totalCondCells) { return; }
+        int cap = this.InTrueNonNull != null ? this.InTrueNonNull.Length * 2 : 128;
+        if (cap < totalCondCells) { cap = totalCondCells; }
+        this.InTrueNonNull = new int[cap];
+        this.InFalseNonNull = new int[cap];
+        this.InTrueNull = new int[cap];
+        this.InFalseNull = new int[cap];
+    }
+}
+
 /// <summary>
 /// Flow-sensitive definite-assignment and null-safety forward dataflow pass over MIR CFG.
 /// Tracks per-local initialization, nullability, and inter-block boolean null-guard implications
@@ -62,12 +152,13 @@ public class FlowSafetyPass {
             typeIsNullTracked[t] = FlowSafetyPass.IsNullTrackedType(mod, t);
         }
 
+        FlowSafetyWorkspace ws = new FlowSafetyWorkspace();
         for (int f = 0; f < mod.Funcs.Count; f = f + 1) {
             MirFunc fn = mod.Funcs[f];
             if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fn.Locals.Count == 0) {
                 continue;
             }
-            FlowSafetyPass.AnalyzeFunc(mod, fn, typeIsNullTracked, diag, ref stats);
+            FlowSafetyPass.AnalyzeFunc(mod, fn, typeIsNullTracked, ws, diag, ref stats);
         }
         return stats;
     }
@@ -101,15 +192,19 @@ public class FlowSafetyPass {
         MirModule mod,
         MirFunc fn,
         bool[] isNullableRef,
+        bool anyTrackInit,
+        bool anyTrackNull,
+        FlowSafetyWorkspace ws,
         DiagEngine diag,
         ref MirOptStats stats
     ) {
-        int nLocals = fn.Locals.Count;
-        int[] curInit = new int[nLocals];
-        int[] curNull = new int[nLocals];
+        List<MirLocal> locals = fn.Locals;
+        int nLocals = locals.Count;
+        int[] curInit = ws.CurInit;
+        int[] curNull = ws.CurNull;
 
         for (int l = 0; l < nLocals; l = l + 1) {
-            MirLocal loc = fn.Locals[l];
+            MirLocal loc = locals[l];
             if (loc.IsParam) {
                 curInit[l] = InitDef;
                 curNull[l] = (!fn.IsStatic && l == 0 && isNullableRef[l]) ? NullDefNonNull : NullMaybe;
@@ -119,16 +214,17 @@ public class FlowSafetyPass {
             }
         }
 
-        MirBlock blk = fn.Blocks[0];
+        List<MirInst> insts = fn.Blocks[0].Insts;
+        int instCount = insts.Count;
         int lastErrLocal = -1;
         int lastErrStart = -1;
-        for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-            MirInst inst = blk.Insts[i];
+        for (int i = 0; i < instCount; i = i + 1) {
+            MirInst inst = insts[i];
             FlowSafetyPass.CheckInstDiagnostics(
-                mod, fn, inst, isNullableRef, curInit, curNull, false, diag,
+                mod, fn, inst, isNullableRef, curInit, curNull, anyTrackInit, anyTrackNull, false, diag,
                 ref lastErrLocal, ref lastErrStart, ref stats
             );
-            FlowSafetyPass.StepInst(fn, inst, isNullableRef, null, null, curInit, curNull, null);
+            FlowSafetyPass.StepInst(fn, inst, nLocals, isNullableRef, null, null, 0, curInit, curNull, null);
         }
     }
 
@@ -136,20 +232,23 @@ public class FlowSafetyPass {
         MirModule mod,
         MirFunc fn,
         bool[] typeIsNullTracked,
+        FlowSafetyWorkspace ws,
         DiagEngine diag,
         ref MirOptStats stats
     ) {
-        int nBlocks = fn.Blocks.Count;
-        int nLocals = fn.Locals.Count;
+        List<MirBlock> blocks = fn.Blocks;
+        List<MirLocal> locals = fn.Locals;
+        int nBlocks = blocks.Count;
+        int nLocals = locals.Count;
         int typeCap = typeIsNullTracked.Length;
 
-        // Identify reference/nullable locals and user-named locals requiring init/null tracking.
-        bool[] isNullableRef = new bool[nLocals];
-        bool[] trackLocal = new bool[nLocals];
+        ws.EnsureLocalCapacity(nLocals);
+        bool[] isNullableRef = ws.IsNullableRef;
+        bool[] trackLocal = ws.TrackLocal;
         bool anyTrackInit = false;
         bool anyTrackNull = false;
         for (int l = 0; l < nLocals; l = l + 1) {
-            MirLocal loc = fn.Locals[l];
+            MirLocal loc = locals[l];
             int tid = loc.TypeId;
             bool isRef = tid > 0 && tid < typeCap && typeIsNullTracked[tid];
             isNullableRef[l] = isRef;
@@ -157,9 +256,7 @@ public class FlowSafetyPass {
             bool tNull = isRef || tid <= 0;
             if (tInit) { anyTrackInit = true; }
             if (isRef) { anyTrackNull = true; }
-            if (tInit || tNull) {
-                trackLocal[l] = true;
-            }
+            trackLocal[l] = tInit || tNull;
         }
 
         if (!anyTrackInit && !anyTrackNull) {
@@ -167,8 +264,8 @@ public class FlowSafetyPass {
         }
 
         // Fast path for single-block acyclic functions (no inter-block branch edges exist).
-        if (nBlocks == 1 && !FlowSafetyPass.TermCanLoopToZero(fn, fn.Blocks[0].Term)) {
-            FlowSafetyPass.AnalyzeSingleBlockFast(mod, fn, isNullableRef, diag, ref stats);
+        if (nBlocks == 1 && !FlowSafetyPass.TermCanLoopToZero(fn, blocks[0].Term)) {
+            FlowSafetyPass.AnalyzeSingleBlockFast(mod, fn, isNullableRef, anyTrackInit, anyTrackNull, ws, diag, ref stats);
             return;
         }
 
@@ -178,52 +275,68 @@ public class FlowSafetyPass {
         bool[] canCarryCond = null;
         bool[] isConstBool = null;
         bool anyCondTarget = false;
-        List<int> propSrc = null;
-        List<int> propDst = null;
+        List<int> propSrc = ws.PropSrc;
+        List<int> propDst = ws.PropDst;
+        propSrc.Clear();
+        propDst.Clear();
+
         if (anyTrackNull) {
             for (int cb = 0; cb < nBlocks; cb = cb + 1) {
-                MirBlock cblk = fn.Blocks[cb];
-                for (int ci = 0; ci < cblk.Insts.Count; ci = ci + 1) {
-                    MirInst cin = cblk.Insts[ci];
+                List<MirInst> cInsts = blocks[cb].Insts;
+                int cCount = cInsts.Count;
+                for (int ci = 0; ci < cCount; ci = ci + 1) {
+                    MirInst cin = cInsts[ci];
+                    MirOp op = cin.Op;
                     int d = cin.DstLocal;
-                    if (cin.Op == MirOp.ConstNull && d >= 0 && d < nLocals) {
-                        trackLocal[d] = true;
+                    if (op == MirOp.ConstNull) {
+                        if (d >= 0 && d < nLocals) { trackLocal[d] = true; }
                         continue;
                     }
-                    if (cin.Op == MirOp.ConstBool && d >= 0 && d < nLocals) {
-                        if (isConstBool == null) { isConstBool = new bool[nLocals]; }
-                        isConstBool[d] = true;
-                        continue;
-                    }
-                    if ((cin.Op == MirOp.Copy || cin.Op == MirOp.Move ||
-                         (cin.Op == MirOp.Unary && cin.TokenOp == TokenKind.Bang)) &&
-                        d >= 0 && d < nLocals && cin.SrcA >= 0 && cin.SrcA < nLocals) {
-                        if (propSrc == null) {
-                            propSrc = new List<int>();
-                            propDst = new List<int>();
+                    if (op == MirOp.ConstBool) {
+                        if (d >= 0 && d < nLocals) {
+                            if (isConstBool == null) {
+                                isConstBool = ws.IsConstBool;
+                                for (int k = 0; k < nLocals; k = k + 1) { isConstBool[k] = false; }
+                            }
+                            isConstBool[d] = true;
                         }
-                        propSrc.Add(cin.SrcA);
-                        propDst.Add(d);
                         continue;
                     }
-                    if (cin.Op != MirOp.Cmp || (cin.TokenOp != TokenKind.EqEq && cin.TokenOp != TokenKind.BangEq)) {
+                    if (op == MirOp.Copy || op == MirOp.Move ||
+                        (op == MirOp.Unary && cin.TokenOp == TokenKind.Bang)) {
+                        if (d >= 0 && d < nLocals && cin.SrcA >= 0 && cin.SrcA < nLocals) {
+                            propSrc.Add(cin.SrcA);
+                            propDst.Add(d);
+                        }
+                        continue;
+                    }
+                    if (op != MirOp.Cmp || (cin.TokenOp != TokenKind.EqEq && cin.TokenOp != TokenKind.BangEq)) {
                         continue;
                     }
                     bool hasRefOperand = false;
                     if (cin.SrcA >= 0 && cin.SrcA < nLocals && isNullableRef[cin.SrcA]) {
-                        if (isCondTarget == null) { isCondTarget = new bool[nLocals]; }
+                        if (isCondTarget == null) {
+                            isCondTarget = ws.IsCondTarget;
+                            for (int k = 0; k < nLocals; k = k + 1) { isCondTarget[k] = false; }
+                        }
                         isCondTarget[cin.SrcA] = true;
                         anyCondTarget = true;
                         hasRefOperand = true;
                     }
                     if (cin.SrcB >= 0 && cin.SrcB < nLocals && isNullableRef[cin.SrcB]) {
-                        if (isCondTarget == null) { isCondTarget = new bool[nLocals]; }
+                        if (isCondTarget == null) {
+                            isCondTarget = ws.IsCondTarget;
+                            for (int k = 0; k < nLocals; k = k + 1) { isCondTarget[k] = false; }
+                        }
                         isCondTarget[cin.SrcB] = true;
                         anyCondTarget = true;
                         hasRefOperand = true;
                     }
                     if (hasRefOperand && d >= 0 && d < nLocals) {
-                        if (canCarryCond == null) { canCarryCond = new bool[nLocals]; }
+                        if (canCarryCond == null) {
+                            canCarryCond = ws.CanCarryCond;
+                            for (int k = 0; k < nLocals; k = k + 1) { canCarryCond[k] = false; }
+                        }
                         canCarryCond[d] = true;
                     }
                 }
@@ -231,11 +344,12 @@ public class FlowSafetyPass {
         }
 
         int[] condLocals = null;
+        int nCond = 0;
         if (anyCondTarget && canCarryCond != null) {
-            if (propSrc != null) {
+            int nEdges = propSrc.Count;
+            if (nEdges > 0) {
                 bool propChanged = true;
                 int propGuard = 0;
-                int nEdges = propSrc.Count;
                 while (propChanged && propGuard < 8) {
                     propChanged = false;
                     propGuard = propGuard + 1;
@@ -263,17 +377,13 @@ public class FlowSafetyPass {
                     }
                 }
             }
-            int nCond = 0;
+            condLocals = ws.CondLocals;
             for (int l = 0; l < nLocals; l = l + 1) {
                 if (canCarryCond[l]) {
                     trackLocal[l] = true;
+                    condLocals[nCond] = l;
                     nCond = nCond + 1;
                 }
-            }
-            condLocals = new int[nCond];
-            int ck = 0;
-            for (int l = 0; l < nLocals; l = l + 1) {
-                if (canCarryCond[l]) { condLocals[ck] = l; ck = ck + 1; }
             }
         } else {
             anyCondTarget = false;
@@ -281,29 +391,26 @@ public class FlowSafetyPass {
             canCarryCond = null;
         }
 
-        bool[] reachable = MirCfgUtil.ComputeReachability(fn);
-        bool[] crossMask = FlowSafetyPass.ComputeCrossBlockMask(fn, reachable, trackLocal);
+        ws.EnsureBlockCapacity(nBlocks);
+        bool[] reachable = ws.Reachable;
+        int[] rpoOrder = ws.RpoOrder;
+        bool hasAnyTry = false;
+        int rpoLen = FlowSafetyPass.BuildReachableAndRpo(fn, ws, out hasAnyTry);
+
+        bool[] crossMask = ws.CrossMask;
+        FlowSafetyPass.ComputeCrossBlockMask(fn, reachable, trackLocal, ws.DefStamp, crossMask);
+
+        int[] crossLocals = ws.CrossLocals;
+        int[] crossCondLocals = ws.CrossCondLocals;
         int nCross = 0;
         int nCrossCond = 0;
         for (int l = 0; l < nLocals; l = l + 1) {
             if (crossMask[l]) {
+                crossLocals[nCross] = l;
                 nCross = nCross + 1;
                 if (anyCondTarget && canCarryCond[l]) {
+                    crossCondLocals[nCrossCond] = l;
                     nCrossCond = nCrossCond + 1;
-                }
-            }
-        }
-        int[] crossLocals = new int[nCross];
-        int[] crossCondLocals = nCrossCond > 0 ? new int[nCrossCond] : null;
-        int xk = 0;
-        int xck = 0;
-        for (int l = 0; l < nLocals; l = l + 1) {
-            if (crossMask[l]) {
-                crossLocals[xk] = l;
-                xk = xk + 1;
-                if (anyCondTarget && canCarryCond[l]) {
-                    crossCondLocals[xck] = l;
-                    xck = xck + 1;
                 }
             }
         }
@@ -311,17 +418,31 @@ public class FlowSafetyPass {
         // Only upward-exposed tracked cross-block locals have observable block-entry state.
         // Pack 2-bit Init (bits 0..1) and 2-bit Null (bits 2..3) into one byte per cell.
         int totalCells = nBlocks * nCross;
-        byte[] inState = new byte[totalCells];
-        bool[] blockEntered = new bool[nBlocks];
+        ws.EnsureStateCells(totalCells);
+        byte[] inState = ws.InState;
+        for (int c = 0; c < totalCells; c = c + 1) {
+            inState[c] = (byte)0;
+        }
+        bool[] blockEntered = ws.BlockEntered;
+        bool[] dirty = ws.Dirty;
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            blockEntered[b] = false;
+            dirty[b] = false;
+        }
 
         bool withinCondBudget = anyCondTarget && (long)nBlocks * (long)nLocals <= MaxInterBlockCondCells;
         bool trackInterCond = withinCondBudget && nCrossCond > 0;
         int totalCondCells = nBlocks * nCrossCond;
-        int[] inTrueNonNull = trackInterCond ? new int[totalCondCells] : null;
-        int[] inFalseNonNull = trackInterCond ? new int[totalCondCells] : null;
-        int[] inTrueNull = trackInterCond ? new int[totalCondCells] : null;
-        int[] inFalseNull = trackInterCond ? new int[totalCondCells] : null;
+        int[] inTrueNonNull = null;
+        int[] inFalseNonNull = null;
+        int[] inTrueNull = null;
+        int[] inFalseNull = null;
         if (trackInterCond) {
+            ws.EnsureCondCells(totalCondCells);
+            inTrueNonNull = ws.InTrueNonNull;
+            inFalseNonNull = ws.InFalseNonNull;
+            inTrueNull = ws.InTrueNull;
+            inFalseNull = ws.InFalseNull;
             for (int c = 0; c < totalCondCells; c = c + 1) {
                 inTrueNonNull[c] = CondBottom;
                 inFalseNonNull[c] = CondBottom;
@@ -333,7 +454,7 @@ public class FlowSafetyPass {
         blockEntered[0] = true;
         for (int xi = 0; xi < nCross; xi = xi + 1) {
             int l = crossLocals[xi];
-            MirLocal loc = fn.Locals[l];
+            MirLocal loc = locals[l];
             int initV = loc.IsParam ? InitDef : InitUninit;
             int nullV = (loc.IsParam && !fn.IsStatic && l == 0 && isNullableRef[l]) ? NullDefNonNull : NullMaybe;
             inState[xi] = (byte)(initV | (nullV << 2));
@@ -347,13 +468,11 @@ public class FlowSafetyPass {
             }
         }
 
-        int[] rpoOrder = FlowSafetyPass.BuildRpoOrder(fn, reachable);
-        bool[] dirty = new bool[nBlocks];
         dirty[0] = true;
         bool anyDirty = true;
 
-        int[] curInit = new int[nLocals];
-        int[] curNull = new int[nLocals];
+        int[] curInit = ws.CurInit;
+        int[] curNull = ws.CurNull;
         for (int l = 0; l < nLocals; l = l + 1) {
             curInit[l] = InitDef;
             curNull[l] = NullMaybe;
@@ -361,7 +480,7 @@ public class FlowSafetyPass {
         NullCondFact[] condFacts = null;
         NullCondFact topFact = FlowSafetyPass.MakeTopFact();
         if (anyCondTarget) {
-            condFacts = new NullCondFact[nLocals];
+            condFacts = ws.CondFacts;
             for (int l = 0; l < nLocals; l = l + 1) {
                 condFacts[l] = topFact;
             }
@@ -371,7 +490,7 @@ public class FlowSafetyPass {
         int steps = 0;
         while (anyDirty && steps < maxSteps) {
             anyDirty = false;
-            for (int ri = 0; ri < rpoOrder.Length; ri = ri + 1) {
+            for (int ri = 0; ri < rpoLen; ri = ri + 1) {
                 int b = rpoOrder[ri];
                 if (!dirty[b]) { continue; }
                 dirty[b] = false;
@@ -405,14 +524,16 @@ public class FlowSafetyPass {
                     }
                 }
 
-                MirBlock blk = fn.Blocks[b];
-                for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-                    FlowSafetyPass.StepInst(fn, blk.Insts[i], isNullableRef, isCondTarget, condLocals, curInit, curNull, condFacts);
+                MirBlock blk = blocks[b];
+                List<MirInst> insts = blk.Insts;
+                int instCount = insts.Count;
+                for (int i = 0; i < instCount; i = i + 1) {
+                    FlowSafetyPass.StepInst(fn, insts[i], nLocals, isNullableRef, isCondTarget, condLocals, nCond, curInit, curNull, condFacts);
                 }
 
                 FlowSafetyPass.PropagateTerm(
                     fn, blk.Term, nBlocks, nLocals, reachable,
-                    crossLocals, crossCondLocals, curInit, curNull, condFacts,
+                    crossLocals, nCross, crossCondLocals, nCrossCond, curInit, curNull, condFacts,
                     inState,
                     inTrueNonNull, inFalseNonNull, inTrueNull, inFalseNull,
                     blockEntered, dirty, ref anyDirty
@@ -424,7 +545,7 @@ public class FlowSafetyPass {
             return;
         }
 
-        bool[] inTryBlock = FlowSafetyPass.ComputeTryBodyBlocks(fn, reachable);
+        bool[] inTryBlock = hasAnyTry ? FlowSafetyPass.ComputeTryBodyBlocks(fn, reachable) : null;
 
         for (int b = 0; b < nBlocks; b = b + 1) {
             if (!reachable[b] || !blockEntered[b]) { continue; }
@@ -451,19 +572,80 @@ public class FlowSafetyPass {
                     condFacts[crossCondLocals[ci]] = topFact;
                 }
             }
-            MirBlock blk = fn.Blocks[b];
+            List<MirInst> insts = blocks[b].Insts;
+            int instCount = insts.Count;
             int lastErrLocal = -1;
             int lastErrStart = -1;
-            bool blockInTry = inTryBlock[b];
-            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-                MirInst inst = blk.Insts[i];
+            bool blockInTry = inTryBlock != null && inTryBlock[b];
+            for (int i = 0; i < instCount; i = i + 1) {
+                MirInst inst = insts[i];
                 FlowSafetyPass.CheckInstDiagnostics(
-                    mod, fn, inst, isNullableRef, curInit, curNull, blockInTry, diag,
+                    mod, fn, inst, isNullableRef, curInit, curNull, anyTrackInit, anyTrackNull, blockInTry, diag,
                     ref lastErrLocal, ref lastErrStart, ref stats
                 );
-                FlowSafetyPass.StepInst(fn, inst, isNullableRef, isCondTarget, condLocals, curInit, curNull, condFacts);
+                FlowSafetyPass.StepInst(fn, inst, nLocals, isNullableRef, isCondTarget, condLocals, nCond, curInit, curNull, condFacts);
             }
         }
+    }
+
+    private static int BuildReachableAndRpo(MirFunc fn, FlowSafetyWorkspace ws, out bool hasAnyTry) {
+        hasAnyTry = false;
+        List<MirBlock> blocks = fn.Blocks;
+        int n = blocks.Count;
+        bool[] vis = ws.Reachable;
+        for (int b = 0; b < n; b = b + 1) { vis[b] = false; }
+        int[] post = ws.Post;
+        int[] stackBlk = ws.StackBlk;
+        int[] stackStep = ws.StackStep;
+        int postLen = 0;
+        vis[0] = true;
+        stackBlk[0] = 0;
+        stackStep[0] = 0;
+        int sp = 1;
+        while (sp > 0) {
+            int top = sp - 1;
+            int b = stackBlk[top];
+            int st = stackStep[top];
+            MirTerm t = blocks[b].Term;
+            int nextSucc = -1;
+            if (st == 0) {
+                stackStep[top] = 1;
+                if (t.Kind == MirTermKind.TryEnter) { hasAnyTry = true; }
+                if (t.Kind == MirTermKind.Goto || t.Kind == MirTermKind.Branch ||
+                    t.Kind == MirTermKind.Invoke || t.Kind == MirTermKind.TryEnter ||
+                    t.Kind == MirTermKind.Switch) {
+                    nextSucc = t.TargetA;
+                }
+            } else if (st == 1) {
+                stackStep[top] = 2;
+                if (t.Kind == MirTermKind.Branch || t.Kind == MirTermKind.Invoke ||
+                    t.Kind == MirTermKind.TryEnter) {
+                    nextSucc = t.TargetB;
+                }
+            } else if (t.Kind == MirTermKind.Switch && st - 2 < t.CaseLen) {
+                int cIdx = st - 2;
+                stackStep[top] = st + 1;
+                if (t.CaseStart + cIdx < fn.SwitchCases.Count) {
+                    nextSucc = fn.SwitchCases[t.CaseStart + cIdx].TargetBlock;
+                }
+            } else {
+                sp = sp - 1;
+                post[postLen] = b;
+                postLen = postLen + 1;
+                continue;
+            }
+            if (nextSucc >= 0 && nextSucc < n && !vis[nextSucc]) {
+                vis[nextSucc] = true;
+                stackBlk[sp] = nextSucc;
+                stackStep[sp] = 0;
+                sp = sp + 1;
+            }
+        }
+        int[] rpo = ws.RpoOrder;
+        for (int i = 0; i < postLen; i = i + 1) {
+            rpo[i] = post[postLen - 1 - i];
+        }
+        return postLen;
     }
 
     /// <summary>
@@ -571,27 +753,39 @@ public class FlowSafetyPass {
         }
     }
 
-    private static bool[] ComputeCrossBlockMask(MirFunc fn, bool[] reachable, bool[] trackLocal) {
-        int nLocals = fn.Locals.Count;
-        int[] defStamp = new int[nLocals];
-        bool[] cross = new bool[nLocals];
+    private static void ComputeCrossBlockMask(MirFunc fn, bool[] reachable, bool[] trackLocal, int[] defStamp, bool[] cross) {
+        List<MirLocal> locals = fn.Locals;
+        int nLocals = locals.Count;
         for (int l = 0; l < nLocals; l = l + 1) {
             defStamp[l] = -1;
-            if (fn.Locals[l].IsParam && trackLocal[l]) { cross[l] = true; }
+            cross[l] = locals[l].IsParam && trackLocal[l];
         }
-        int poolLen = fn.ArgPool.Count;
-        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+        List<int> argPool = fn.ArgPool;
+        int poolLen = argPool.Count;
+        List<MirBlock> blocks = fn.Blocks;
+        int nBlocks = blocks.Count;
+        for (int b = 0; b < nBlocks; b = b + 1) {
             if (!reachable[b]) { continue; }
-            MirBlock blk = fn.Blocks[b];
-            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-                MirInst inst = blk.Insts[i];
-                FlowSafetyPass.NoteUse(inst.SrcA, b, nLocals, trackLocal, defStamp, cross);
-                FlowSafetyPass.NoteUse(inst.SrcB, b, nLocals, trackLocal, defStamp, cross);
-                FlowSafetyPass.NoteUse(inst.SrcC, b, nLocals, trackLocal, defStamp, cross);
-                for (int a = 0; a < inst.ArgLen; a = a + 1) {
-                    int ai = inst.ArgStart + a;
-                    if (ai >= 0 && ai < poolLen) {
-                        FlowSafetyPass.NoteUse(fn.ArgPool[ai], b, nLocals, trackLocal, defStamp, cross);
+            MirBlock blk = blocks[b];
+            List<MirInst> insts = blk.Insts;
+            int instCount = insts.Count;
+            for (int i = 0; i < instCount; i = i + 1) {
+                MirInst inst = insts[i];
+                int sa = inst.SrcA;
+                if (sa >= 0 && sa < nLocals && trackLocal[sa] && defStamp[sa] != b) { cross[sa] = true; }
+                int sb = inst.SrcB;
+                if (sb >= 0 && sb < nLocals && trackLocal[sb] && defStamp[sb] != b) { cross[sb] = true; }
+                int sc = inst.SrcC;
+                if (sc >= 0 && sc < nLocals && trackLocal[sc] && defStamp[sc] != b) { cross[sc] = true; }
+                int aLen = inst.ArgLen;
+                if (aLen > 0) {
+                    int aStart = inst.ArgStart;
+                    for (int a = 0; a < aLen; a = a + 1) {
+                        int ai = aStart + a;
+                        if (ai >= 0 && ai < poolLen) {
+                            int al = argPool[ai];
+                            if (al >= 0 && al < nLocals && trackLocal[al] && defStamp[al] != b) { cross[al] = true; }
+                        }
                     }
                 }
                 int d = inst.DstLocal;
@@ -600,21 +794,22 @@ public class FlowSafetyPass {
                 }
             }
             MirTerm t = blk.Term;
-            FlowSafetyPass.NoteUse(t.CondLocal, b, nLocals, trackLocal, defStamp, cross);
-            FlowSafetyPass.NoteUse(t.RetLocal, b, nLocals, trackLocal, defStamp, cross);
-            for (int a = 0; a < t.ArgLen; a = a + 1) {
-                int ai = t.ArgStart + a;
-                if (ai >= 0 && ai < poolLen) {
-                    FlowSafetyPass.NoteUse(fn.ArgPool[ai], b, nLocals, trackLocal, defStamp, cross);
+            int tc = t.CondLocal;
+            if (tc >= 0 && tc < nLocals && trackLocal[tc] && defStamp[tc] != b) { cross[tc] = true; }
+            int tr = t.RetLocal;
+            if (tr >= 0 && tr < nLocals && trackLocal[tr] && defStamp[tr] != b) { cross[tr] = true; }
+            int tLen = t.ArgLen;
+            if (tLen > 0) {
+                int tStart = t.ArgStart;
+                for (int a = 0; a < tLen; a = a + 1) {
+                    int ai = tStart + a;
+                    if (ai >= 0 && ai < poolLen) {
+                        int al = argPool[ai];
+                        if (al >= 0 && al < nLocals && trackLocal[al] && defStamp[al] != b) { cross[al] = true; }
+                    }
                 }
             }
         }
-        return cross;
-    }
-
-    private static void NoteUse(int local, int b, int nLocals, bool[] trackLocal, int[] defStamp, bool[] cross) {
-        if (local < 0 || local >= nLocals || !trackLocal[local]) { return; }
-        if (defStamp[local] != b) { cross[local] = true; }
     }
 
     private static bool IsNullTrackedType(MirModule mod, int typeId) {
@@ -635,20 +830,6 @@ public class FlowSafetyPass {
         return false;
     }
 
-    private static int JoinInit(int a, int b) {
-        if (a == InitBottom) { return b; }
-        if (b == InitBottom) { return a; }
-        if (a == b) { return a; }
-        return InitMaybe;
-    }
-
-    private static int JoinNull(int a, int b) {
-        if (a == NullBottom) { return b; }
-        if (b == NullBottom) { return a; }
-        if (a == b) { return a; }
-        return NullMaybe;
-    }
-
     private static int JoinCond(int a, int b) {
         if (a == CondBottom) { return b; }
         if (b == CondBottom) { return a; }
@@ -656,71 +837,14 @@ public class FlowSafetyPass {
         return CondTop;
     }
 
-    private static int[] BuildRpoOrder(MirFunc fn, bool[] reachable) {
-        int n = fn.Blocks.Count;
-        bool[] vis = new bool[n];
-        int[] post = new int[n];
-        int postLen = 0;
-        int[] stackBlk = new int[n];
-        int[] stackStep = new int[n];
-        int sp = 0;
-        if (reachable[0]) {
-            vis[0] = true;
-            stackBlk[0] = 0;
-            stackStep[0] = 0;
-            sp = 1;
-        }
-        while (sp > 0) {
-            int top = sp - 1;
-            int b = stackBlk[top];
-            int st = stackStep[top];
-            MirTerm t = fn.Blocks[b].Term;
-            int nextSucc = -1;
-            if (st == 0) {
-                stackStep[top] = 1;
-                if (t.Kind == MirTermKind.Goto || t.Kind == MirTermKind.Branch ||
-                    t.Kind == MirTermKind.Invoke || t.Kind == MirTermKind.TryEnter ||
-                    t.Kind == MirTermKind.Switch) {
-                    nextSucc = t.TargetA;
-                }
-            } else if (st == 1) {
-                stackStep[top] = 2;
-                if (t.Kind == MirTermKind.Branch || t.Kind == MirTermKind.Invoke ||
-                    t.Kind == MirTermKind.TryEnter) {
-                    nextSucc = t.TargetB;
-                }
-            } else if (t.Kind == MirTermKind.Switch && st - 2 < t.CaseLen) {
-                int cIdx = st - 2;
-                stackStep[top] = st + 1;
-                if (t.CaseStart + cIdx < fn.SwitchCases.Count) {
-                    nextSucc = fn.SwitchCases[t.CaseStart + cIdx].TargetBlock;
-                }
-            } else {
-                sp = sp - 1;
-                post[postLen] = b;
-                postLen = postLen + 1;
-                continue;
-            }
-            if (nextSucc >= 0 && nextSucc < n && reachable[nextSucc] && !vis[nextSucc]) {
-                vis[nextSucc] = true;
-                stackBlk[sp] = nextSucc;
-                stackStep[sp] = 0;
-                sp = sp + 1;
-            }
-        }
-        int[] rpo = new int[postLen];
-        for (int i = 0; i < postLen; i = i + 1) {
-            rpo[i] = post[postLen - 1 - i];
-        }
-        return rpo;
-    }
-
     private static void MergeEdge(
         int targetBB,
         int nBlocks,
         bool[] reachable,
         int[] crossLocals,
+        int nCross,
         int[] crossCondLocals,
+        int nCrossCond,
         int[] outInit,
         int[] outNull,
         NullCondFact[] outCond,
@@ -736,11 +860,38 @@ public class FlowSafetyPass {
         ref bool anyDirty
     ) {
         if (targetBB < 0 || targetBB >= nBlocks || !reachable[targetBB]) { return; }
-        int nCross = crossLocals.Length;
         int baseOff = targetBB * nCross;
-        bool changed = !blockEntered[targetBB];
-        blockEntered[targetBB] = true;
+        bool wasEntered = blockEntered[targetBB];
+        if (!wasEntered) {
+            blockEntered[targetBB] = true;
+            for (int xi = 0; xi < nCross; xi = xi + 1) {
+                int l = crossLocals[xi];
+                int srcI = outInit[l];
+                int srcN = outNull[l];
+                if (l == refineNonNullLocal) {
+                    srcN = NullDefNonNull;
+                } else if (l == refineNullLocal) {
+                    srcN = NullDefNull;
+                }
+                inState[baseOff + xi] = (byte)(srcI | (srcN << 2));
+            }
+            if (inTrueNonNull != null) {
+                int condOff = targetBB * nCrossCond;
+                for (int ci = 0; ci < nCrossCond; ci = ci + 1) {
+                    int cCell = condOff + ci;
+                    NullCondFact cf = outCond[crossCondLocals[ci]];
+                    inTrueNonNull[cCell] = cf.TrueNonNull;
+                    inFalseNonNull[cCell] = cf.FalseNonNull;
+                    inTrueNull[cCell] = cf.TrueNull;
+                    inFalseNull[cCell] = cf.FalseNull;
+                }
+            }
+            dirty[targetBB] = true;
+            anyDirty = true;
+            return;
+        }
 
+        bool changed = false;
         for (int xi = 0; xi < nCross; xi = xi + 1) {
             int cell = baseOff + xi;
             int oldSt = (int)inState[cell];
@@ -755,8 +906,8 @@ public class FlowSafetyPass {
             } else if (l == refineNullLocal) {
                 srcN = NullDefNull;
             }
-            int mergedI = FlowSafetyPass.JoinInit(oldI, srcI);
-            int mergedN = FlowSafetyPass.JoinNull(oldN, srcN);
+            int mergedI = oldI == srcI ? oldI : (oldI == 0 ? srcI : (srcI == 0 ? oldI : 3));
+            int mergedN = oldN == srcN ? oldN : (oldN == 0 ? srcN : (srcN == 0 ? oldN : 3));
             int mergedSt = mergedI | (mergedN << 2);
             if (mergedSt != oldSt) {
                 inState[cell] = (byte)mergedSt;
@@ -765,7 +916,6 @@ public class FlowSafetyPass {
         }
 
         if (inTrueNonNull != null) {
-            int nCrossCond = crossCondLocals.Length;
             int condOff = targetBB * nCrossCond;
             for (int ci = 0; ci < nCrossCond; ci = ci + 1) {
                 int cCell = condOff + ci;
@@ -798,7 +948,9 @@ public class FlowSafetyPass {
         int nLocals,
         bool[] reachable,
         int[] crossLocals,
+        int nCross,
         int[] crossCondLocals,
+        int nCrossCond,
         int[] curInit,
         int[] curNull,
         NullCondFact[] condFacts,
@@ -814,7 +966,7 @@ public class FlowSafetyPass {
         switch (t.Kind) {
             case MirTermKind.Goto:
                 FlowSafetyPass.MergeEdge(
-                    t.TargetA, nBlocks, reachable, crossLocals, crossCondLocals, curInit, curNull, condFacts, -1, -1,
+                    t.TargetA, nBlocks, reachable, crossLocals, nCross, crossCondLocals, nCrossCond, curInit, curNull, condFacts, -1, -1,
                     inState, inTrueNonNull, inFalseNonNull, inTrueNull, inFalseNull,
                     blockEntered, dirty, ref anyDirty
                 );
@@ -833,12 +985,12 @@ public class FlowSafetyPass {
                     if (cf.FalseNull >= 0) { falseNull = cf.FalseNull; }
                 }
                 FlowSafetyPass.MergeEdge(
-                    t.TargetA, nBlocks, reachable, crossLocals, crossCondLocals, curInit, curNull, condFacts, trueNonNull, trueNull,
+                    t.TargetA, nBlocks, reachable, crossLocals, nCross, crossCondLocals, nCrossCond, curInit, curNull, condFacts, trueNonNull, trueNull,
                     inState, inTrueNonNull, inFalseNonNull, inTrueNull, inFalseNull,
                     blockEntered, dirty, ref anyDirty
                 );
                 FlowSafetyPass.MergeEdge(
-                    t.TargetB, nBlocks, reachable, crossLocals, crossCondLocals, curInit, curNull, condFacts, falseNonNull, falseNull,
+                    t.TargetB, nBlocks, reachable, crossLocals, nCross, crossCondLocals, nCrossCond, curInit, curNull, condFacts, falseNonNull, falseNull,
                     inState, inTrueNonNull, inFalseNonNull, inTrueNull, inFalseNull,
                     blockEntered, dirty, ref anyDirty
                 );
@@ -847,14 +999,14 @@ public class FlowSafetyPass {
 
             case MirTermKind.Switch:
                 FlowSafetyPass.MergeEdge(
-                    t.TargetA, nBlocks, reachable, crossLocals, crossCondLocals, curInit, curNull, condFacts, -1, -1,
+                    t.TargetA, nBlocks, reachable, crossLocals, nCross, crossCondLocals, nCrossCond, curInit, curNull, condFacts, -1, -1,
                     inState, inTrueNonNull, inFalseNonNull, inTrueNull, inFalseNull,
                     blockEntered, dirty, ref anyDirty
                 );
                 for (int c = 0; c < t.CaseLen; c = c + 1) {
                     if (t.CaseStart + c < fn.SwitchCases.Count) {
                         FlowSafetyPass.MergeEdge(
-                            fn.SwitchCases[t.CaseStart + c].TargetBlock, nBlocks, reachable, crossLocals, crossCondLocals,
+                            fn.SwitchCases[t.CaseStart + c].TargetBlock, nBlocks, reachable, crossLocals, nCross, crossCondLocals, nCrossCond,
                             curInit, curNull, condFacts, -1, -1,
                             inState, inTrueNonNull, inFalseNonNull, inTrueNull, inFalseNull,
                             blockEntered, dirty, ref anyDirty
@@ -865,12 +1017,12 @@ public class FlowSafetyPass {
 
             case MirTermKind.TryEnter:
                 FlowSafetyPass.MergeEdge(
-                    t.TargetA, nBlocks, reachable, crossLocals, crossCondLocals, curInit, curNull, condFacts, -1, -1,
+                    t.TargetA, nBlocks, reachable, crossLocals, nCross, crossCondLocals, nCrossCond, curInit, curNull, condFacts, -1, -1,
                     inState, inTrueNonNull, inFalseNonNull, inTrueNull, inFalseNull,
                     blockEntered, dirty, ref anyDirty
                 );
                 FlowSafetyPass.MergeEdge(
-                    t.TargetB, nBlocks, reachable, crossLocals, crossCondLocals, curInit, curNull, condFacts, -1, -1,
+                    t.TargetB, nBlocks, reachable, crossLocals, nCross, crossCondLocals, nCrossCond, curInit, curNull, condFacts, -1, -1,
                     inState, inTrueNonNull, inFalseNonNull, inTrueNull, inFalseNull,
                     blockEntered, dirty, ref anyDirty
                 );
@@ -891,7 +1043,7 @@ public class FlowSafetyPass {
                     }
                 }
                 FlowSafetyPass.MergeEdge(
-                    t.TargetA, nBlocks, reachable, crossLocals, crossCondLocals, curInit, curNull, condFacts, -1, -1,
+                    t.TargetA, nBlocks, reachable, crossLocals, nCross, crossCondLocals, nCrossCond, curInit, curNull, condFacts, -1, -1,
                     inState, inTrueNonNull, inFalseNonNull, inTrueNull, inFalseNull,
                     blockEntered, dirty, ref anyDirty
                 );
@@ -903,7 +1055,7 @@ public class FlowSafetyPass {
                     }
                 }
                 FlowSafetyPass.MergeEdge(
-                    t.TargetB, nBlocks, reachable, crossLocals, crossCondLocals, curInit, curNull, condFacts, -1, -1,
+                    t.TargetB, nBlocks, reachable, crossLocals, nCross, crossCondLocals, nCrossCond, curInit, curNull, condFacts, -1, -1,
                     inState, inTrueNonNull, inFalseNonNull, inTrueNull, inFalseNull,
                     blockEntered, dirty, ref anyDirty
                 );
@@ -915,8 +1067,8 @@ public class FlowSafetyPass {
         }
     }
 
-    private static void InvalidateCondRefs(NullCondFact[] condFacts, int[] condLocals, int targetLocal) {
-        for (int i = 0; i < condLocals.Length; i = i + 1) {
+    private static void InvalidateCondRefs(NullCondFact[] condFacts, int[] condLocals, int nCond, int targetLocal) {
+        for (int i = 0; i < nCond; i = i + 1) {
             int k = condLocals[i];
             NullCondFact cf = condFacts[k];
             bool dirty = false;
@@ -933,23 +1085,23 @@ public class FlowSafetyPass {
     private static void StepInst(
         MirFunc fn,
         MirInst inst,
+        int nLocals,
         bool[] isNullableRef,
         bool[] isCondTarget,
         int[] condLocals,
+        int nCond,
         int[] curInit,
         int[] curNull,
         NullCondFact[] condFacts
     ) {
-        int nLocals = fn.Locals.Count;
-
-        if (inst.Op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < nLocals) {
+        MirOp op = inst.Op;
+        if (op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < nLocals) {
             curInit[inst.SrcA] = InitDef;
             curNull[inst.SrcA] = NullMaybe;
             if (condFacts != null && isCondTarget[inst.SrcA]) {
-                FlowSafetyPass.InvalidateCondRefs(condFacts, condLocals, inst.SrcA);
+                FlowSafetyPass.InvalidateCondRefs(condFacts, condLocals, nCond, inst.SrcA);
             }
-        }
-        if (inst.Op == MirOp.SetField && (inst.Flags & MirInstFlags.StaticField()) == 0 &&
+        } else if (op == MirOp.SetField && (inst.Flags & MirInstFlags.StaticField()) == 0 &&
             inst.SrcA >= 0 && inst.SrcA < nLocals && !isNullableRef[inst.SrcA]) {
             curInit[inst.SrcA] = InitDef;
         }
@@ -961,7 +1113,7 @@ public class FlowSafetyPass {
 
         if (condFacts != null) {
             if (isCondTarget[dst]) {
-                FlowSafetyPass.InvalidateCondRefs(condFacts, condLocals, dst);
+                FlowSafetyPass.InvalidateCondRefs(condFacts, condLocals, nCond, dst);
             }
             condFacts[dst] = FlowSafetyPass.MakeTopFact();
         }
@@ -974,7 +1126,7 @@ public class FlowSafetyPass {
 
         curInit[dst] = InitDef;
 
-        switch (inst.Op) {
+        switch (op) {
             case MirOp.ConstNull:
                 curNull[dst] = NullDefNull;
                 break;
@@ -1066,6 +1218,8 @@ public class FlowSafetyPass {
         bool[] isNullableRef,
         int[] curInit,
         int[] curNull,
+        bool anyTrackInit,
+        bool anyTrackNull,
         bool blockInTry,
         DiagEngine diag,
         ref int lastErrLocal,
@@ -1073,105 +1227,109 @@ public class FlowSafetyPass {
         ref MirOptStats stats
     ) {
         int nLocals = fn.Locals.Count;
+        MirOp op = inst.Op;
 
-        int derefLocal = -1;
-        string derefKind = "";
-        switch (inst.Op) {
-            case MirOp.GetField:
-                if ((inst.Flags & MirInstFlags.StaticField()) == 0 &&
-                    (inst.Flags & MirInstFlags.NullableHasValue()) == 0 &&
-                    (inst.Flags & MirInstFlags.ArrayLength()) == 0 &&
-                    (inst.Flags & MirInstFlags.StringLength()) == 0 &&
-                    inst.SrcA >= 0 && inst.SrcA < nLocals && isNullableRef[inst.SrcA]) {
-                    derefLocal = inst.SrcA;
-                    derefKind = "field read";
-                }
-                break;
-
-            case MirOp.SetField:
-                if ((inst.Flags & MirInstFlags.StaticField()) == 0 &&
-                    inst.SrcA >= 0 && inst.SrcA < nLocals && isNullableRef[inst.SrcA]) {
-                    derefLocal = inst.SrcA;
-                    derefKind = "field write";
-                }
-                break;
-
-            case MirOp.GetElem:
-            case MirOp.SetElem:
-                if ((inst.Flags & MirInstFlags.SoftBoundsCheck()) == 0 &&
-                    inst.SrcA >= 0 && inst.SrcA < nLocals && isNullableRef[inst.SrcA]) {
-                    derefLocal = inst.SrcA;
-                    derefKind = "array indexing";
-                }
-                break;
-
-            case MirOp.BoundsCheck:
-                if (inst.SrcA >= 0 && inst.SrcA < nLocals && isNullableRef[inst.SrcA]) {
-                    derefLocal = inst.SrcA;
-                    derefKind = "array indexing";
-                }
-                break;
-
-            case MirOp.CallVirtual:
-                if (inst.ArgLen > 0 && inst.ArgStart < fn.ArgPool.Count) {
-                    int recv = fn.ArgPool[inst.ArgStart];
-                    if (recv >= 0 && recv < nLocals && isNullableRef[recv]) {
-                        derefLocal = recv;
-                        derefKind = "virtual method call";
+        if (anyTrackNull) {
+            int derefLocal = -1;
+            string derefKind = "";
+            switch (op) {
+                case MirOp.GetField:
+                    if ((inst.Flags & MirInstFlags.StaticField()) == 0 &&
+                        (inst.Flags & MirInstFlags.NullableHasValue()) == 0 &&
+                        (inst.Flags & MirInstFlags.ArrayLength()) == 0 &&
+                        (inst.Flags & MirInstFlags.StringLength()) == 0 &&
+                        inst.SrcA >= 0 && inst.SrcA < nLocals && isNullableRef[inst.SrcA]) {
+                        derefLocal = inst.SrcA;
+                        derefKind = "field read";
                     }
-                }
-                break;
+                    break;
 
-            default:
-                break;
-        }
+                case MirOp.SetField:
+                    if ((inst.Flags & MirInstFlags.StaticField()) == 0 &&
+                        inst.SrcA >= 0 && inst.SrcA < nLocals && isNullableRef[inst.SrcA]) {
+                        derefLocal = inst.SrcA;
+                        derefKind = "field write";
+                    }
+                    break;
 
-        if (derefLocal >= 0) {
-            int nState = curNull[derefLocal];
-            if (nState == NullDefNonNull) {
-                stats.NullChecksProven = stats.NullChecksProven + 1;
-            } else if (nState == NullDefNull && inst.Span.IsValid() && !fn.Locals[derefLocal].IsTemp) {
-                if (derefLocal != lastErrLocal || inst.Span.Start != lastErrStart) {
-                    lastErrLocal = derefLocal;
-                    lastErrStart = inst.Span.Start;
-                    stats.DefiniteNullErrors = stats.DefiniteNullErrors + 1;
-                    if (diag != null) {
-                        string locName = FlowSafetyPass.FormatLocalName(mod, fn, derefLocal);
-                        string ctxSuffix = blockInTry ? " (inside try block)" : "";
-                        diag.ReportRich(
-                            DiagSeverity.Warning,
-                            "W2202",
-                            "null-safety",
-                            "definite null dereference of '" + locName + "' during " + derefKind + ctxSuffix,
-                            inst.Span,
-                            "initialize '" + locName + "' or guard with 'if (" + locName + " != null)' before dereferencing",
-                            null,
-                            null
-                        );
+                case MirOp.GetElem:
+                case MirOp.SetElem:
+                    if ((inst.Flags & MirInstFlags.SoftBoundsCheck()) == 0 &&
+                        inst.SrcA >= 0 && inst.SrcA < nLocals && isNullableRef[inst.SrcA]) {
+                        derefLocal = inst.SrcA;
+                        derefKind = "array indexing";
+                    }
+                    break;
+
+                case MirOp.BoundsCheck:
+                    if (inst.SrcA >= 0 && inst.SrcA < nLocals && isNullableRef[inst.SrcA]) {
+                        derefLocal = inst.SrcA;
+                        derefKind = "array indexing";
+                    }
+                    break;
+
+                case MirOp.CallVirtual:
+                    if (inst.ArgLen > 0 && inst.ArgStart < fn.ArgPool.Count) {
+                        int recv = fn.ArgPool[inst.ArgStart];
+                        if (recv >= 0 && recv < nLocals && isNullableRef[recv]) {
+                            derefLocal = recv;
+                            derefKind = "virtual method call";
+                        }
+                    }
+                    break;
+
+                default:
+                    break;
+            }
+
+            if (derefLocal >= 0) {
+                int nState = curNull[derefLocal];
+                if (nState == NullDefNonNull) {
+                    stats.NullChecksProven = stats.NullChecksProven + 1;
+                } else if (nState == NullDefNull && inst.Span.IsValid() && !fn.Locals[derefLocal].IsTemp) {
+                    if (derefLocal != lastErrLocal || inst.Span.Start != lastErrStart) {
+                        lastErrLocal = derefLocal;
+                        lastErrStart = inst.Span.Start;
+                        stats.DefiniteNullErrors = stats.DefiniteNullErrors + 1;
+                        if (diag != null) {
+                            string locName = FlowSafetyPass.FormatLocalName(mod, fn, derefLocal);
+                            string ctxSuffix = blockInTry ? " (inside try block)" : "";
+                            diag.ReportRich(
+                                DiagSeverity.Warning,
+                                "W2202",
+                                "null-safety",
+                                "definite null dereference of '" + locName + "' during " + derefKind + ctxSuffix,
+                                inst.Span,
+                                "initialize '" + locName + "' or guard with 'if (" + locName + " != null)' before dereferencing",
+                                null,
+                                null
+                            );
+                        }
                     }
                 }
             }
         }
 
-        if (inst.Op == MirOp.Nop || inst.Op == MirOp.Release || inst.Op == MirOp.Drop ||
-            inst.Op == MirOp.WeakRelease || inst.Op == MirOp.AddrOfLocal) {
+        if (!anyTrackInit) { return; }
+        if (op == MirOp.Nop || op == MirOp.Release || op == MirOp.Drop ||
+            op == MirOp.WeakRelease || op == MirOp.AddrOfLocal) {
             return;
         }
         if (!inst.Span.IsValid()) { return; }
-        bool skipSrcAUninit = inst.Op == MirOp.SetField && (inst.Flags & MirInstFlags.StaticField()) == 0 &&
+        bool skipSrcAUninit = op == MirOp.SetField && (inst.Flags & MirInstFlags.StaticField()) == 0 &&
                               inst.SrcA >= 0 && inst.SrcA < nLocals && !isNullableRef[inst.SrcA];
         if (!skipSrcAUninit) {
-            FlowSafetyPass.CheckUninitUse(mod, fn, inst.SrcA, curInit, inst.Span, diag);
+            FlowSafetyPass.CheckUninitUse(mod, fn, inst.SrcA, nLocals, curInit, inst.Span, diag);
         }
-        FlowSafetyPass.CheckUninitUse(mod, fn, inst.SrcB, curInit, inst.Span, diag);
-        FlowSafetyPass.CheckUninitUse(mod, fn, inst.SrcC, curInit, inst.Span, diag);
+        FlowSafetyPass.CheckUninitUse(mod, fn, inst.SrcB, nLocals, curInit, inst.Span, diag);
+        FlowSafetyPass.CheckUninitUse(mod, fn, inst.SrcC, nLocals, curInit, inst.Span, diag);
     }
 
-    private static void CheckUninitUse(MirModule mod, MirFunc fn, int localId, int[] curInit, SourceSpan span, DiagEngine diag) {
-        if (localId < 0 || localId >= fn.Locals.Count) { return; }
+    private static void CheckUninitUse(MirModule mod, MirFunc fn, int localId, int nLocals, int[] curInit, SourceSpan span, DiagEngine diag) {
+        if (localId < 0 || localId >= nLocals || curInit[localId] != InitUninit) { return; }
         MirLocal loc = fn.Locals[localId];
         if (loc.IsTemp || loc.IsParam || loc.NameId <= 0) { return; }
-        if (curInit[localId] == InitUninit && diag != null) {
+        if (diag != null) {
             string name = FlowSafetyPass.FormatLocalName(mod, fn, localId);
             diag.ReportRich(
                 DiagSeverity.Warning,

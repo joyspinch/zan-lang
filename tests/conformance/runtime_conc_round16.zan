@@ -1,0 +1,125 @@
+using System;
+using System.Buffers;
+using System.Threading;
+
+namespace RuntimeConcRound16Test;
+
+public class Program {
+    public static int Main() {
+        // 1. ArrayPool 构造负数/零参数校验
+        bool poolBadMaxLen = false;
+        try {
+            ArrayPool p = ArrayPool.Create(0, 4);
+            p.Dispose();
+        } catch (ArgumentOutOfRangeException) {
+            poolBadMaxLen = true;
+        }
+        Console.WriteLine("pool_bad_maxlen=" + poolBadMaxLen);
+
+        bool poolBadMaxPerBucket = false;
+        try {
+            ArrayPool p = ArrayPool.Create(64, 0);
+            p.Dispose();
+        } catch (ArgumentOutOfRangeException) {
+            poolBadMaxPerBucket = true;
+        }
+        Console.WriteLine("pool_bad_maxcount=" + poolBadMaxPerBucket);
+
+        // 2. ArrayPool.Rent 负数长度拒绝 + 0 长度兼容
+        bool rentNegRejected = false;
+        bool rentZeroOk = false;
+        using (ArrayPool pool = ArrayPool.Create(128, 4)) {
+            try {
+                byte[] b = pool.Rent(-1);
+                pool.Return(b);
+            } catch (ArgumentOutOfRangeException) {
+                rentNegRejected = true;
+            }
+            byte[] z = pool.Rent(0);
+            rentZeroOk = z != null && z.Length == 16;
+            pool.Return(z, true);
+        }
+        Console.WriteLine("pool_rent_neg=" + rentNegRejected);
+        Console.WriteLine("pool_rent_zero=" + rentZeroOk);
+
+        // 3. ByteArrayBucket 构造边界校验
+        bool bucketBadLen = false;
+        try {
+            ByteArrayBucket bk = new ByteArrayBucket(0, 4);
+            bk.Dispose();
+        } catch (ArgumentOutOfRangeException) {
+            bucketBadLen = true;
+        }
+        bool bucketBadCount = false;
+        try {
+            ByteArrayBucket bk = new ByteArrayBucket(16, -1);
+            bk.Dispose();
+        } catch (ArgumentOutOfRangeException) {
+            bucketBadCount = true;
+        }
+        Console.WriteLine("bucket_bad_len=" + bucketBadLen);
+        Console.WriteLine("bucket_bad_count=" + bucketBadCount);
+
+        // 4. RwLock 未持写锁 ExitWrite / 未持读锁 ExitRead 不破坏互斥
+        bool rwSafe = false;
+        using (RwLock rw = new RwLock()) {
+            rw.ExitRead();
+            rw.ExitWrite();
+            rw.EnterRead();
+            rw.ExitWrite(); // 未持写锁误调，不应破坏当前读者状态
+            rwSafe = rw.readers == 1 && !rw.writer;
+            rw.ExitRead();
+            rw.EnterWrite();
+            rw.ExitWrite();
+            rw.ExitWrite(); // 重复 ExitWrite 安全无害
+            rwSafe = rwSafe && rw.readers == 0 && !rw.writer;
+        }
+        Console.WriteLine("rwlock_unheld_exit=" + rwSafe);
+
+        // 5. AsyncRwLock 未持写锁 ExitWrite 不破坏互斥
+        bool asyncRwSafe = false;
+        using (AsyncRwLock arw = new AsyncRwLock()) {
+            arw.ExitRead();
+            arw.ExitWrite();
+            bool gotW = arw.TryEnterWrite();
+            arw.ExitWrite();
+            arw.ExitWrite(); // 重复 ExitWrite 安全无害
+            asyncRwSafe = gotW && !arw.IsWriteLocked() && arw.ReaderCount() == 0;
+        }
+        Console.WriteLine("async_rwlock_unheld_exit=" + asyncRwSafe);
+
+        // 6. SemaphoreSlim active==0 时多余 Release 不破坏计数/不发幽灵信号
+        bool semSlimSafe = false;
+        using (SemaphoreSlim sem = new SemaphoreSlim(1)) {
+            sem.Release();
+            sem.Release();
+            bool t1 = sem.TryWait();
+            bool t2 = sem.TryWait();
+            sem.Release();
+            sem.Release(); // 多余 Release
+            bool t3 = sem.TryWait();
+            sem.Release();
+            semSlimSafe = t1 && !t2 && t3 && sem.Active() == 0;
+        }
+        Console.WriteLine("semslim_extra_release=" + semSlimSafe);
+
+        // 7. ThreadLocal 正常读写与释放后拒绝
+        bool tlOk = false;
+        bool tlDisposedRejected = false;
+        ThreadLocal<int> tl = new ThreadLocal<int>(() => 42);
+        tlOk = tl.Value == 42;
+        tl.Value = 99;
+        tlOk = tlOk && tl.Value == 99 && tl.IsValueCreated;
+        tl.Dispose();
+        try {
+            int v = tl.Value;
+            tlDisposedRejected = v == -999999;
+        } catch (ObjectDisposedException) {
+            tlDisposedRejected = true;
+        }
+        Console.WriteLine("threadlocal_ok=" + tlOk);
+        Console.WriteLine("threadlocal_disposed=" + tlDisposedRejected);
+
+        return 0;
+    }
+}

@@ -24,6 +24,232 @@ internal class PhiPlacement {
     }
 }
 
+// Reusable per-pass scratch workspace eliminating per-function heap allocations
+// across CFG reachability, flat predecessor/dominator/DF graphs, liveness, and renaming.
+internal class SsaWorkState {
+    public int[] DefCount;
+    public bool[] HasOwnedProducer;
+    public bool[] HasInstDef;
+    public bool[] Pinned;
+    public int[] CandIdx;
+
+    public bool[] Reachable;
+    public bool[] InUnwind;
+    public int[] DfsStack;
+    public int[] PostOrder;
+    public int[] RpoOrder;
+    public int[] RpoNum;
+    public int[] PredHead;
+    public int[] LastPred;
+    public int[] PredFrom;
+    public int[] PredNext;
+    public int PredEdgeCount;
+    public int[] Idom;
+    public int[] DomHead;
+    public int[] DomNext;
+
+    public int[] DfHead;
+    public int[] DfStamp;
+    public int DfCurStamp;
+    public int[] DfTo;
+    public int[] DfNext;
+    public int DfEdgeCount;
+
+    public ulong[] UseBits1;
+    public ulong[] DefBits1;
+    public ulong[] LiveInBits1;
+
+    public int[] PhiStamp;
+    public int[] WorkStamp;
+    public int CurPhiWorkStamp;
+    public int[] WorkQueue;
+    public int[] UwQueue;
+
+    public int[] Candidates;
+    public bool[] SkipCand;
+    public int[] CurVer;
+    public int[] DefHead;
+    public int[] DefLastBlk;
+    public int[] DefBlk;
+    public int[] DefNext;
+    public int DefEdgeCount;
+
+    public List<PhiPlacement>[] PhisByBlock;
+    public int[] PhiDirtyBlocks;
+    public int PhiDirtyCount;
+    public List<PhiPlacement> PhiPool;
+    public int PhiPoolUsed;
+
+    public int[] TrailCand;
+    public int[] TrailPrev;
+    public List<int> PhiArgs;
+    public ulong[] SymRefParamMask;
+
+    public SsaWorkState() {
+        this.EnsureLocalCapacity(128);
+        this.EnsureBlockCapacity(64);
+        this.EnsureCandCapacity(64);
+        this.DfsStack = new int[256];
+        this.PredFrom = new int[256];
+        this.PredNext = new int[256];
+        this.DfTo = new int[256];
+        this.DfNext = new int[256];
+        this.DefBlk = new int[256];
+        this.DefNext = new int[256];
+        this.TrailCand = new int[256];
+        this.TrailPrev = new int[256];
+        this.PhiArgs = new List<int>();
+        this.PhiPool = new List<PhiPlacement>();
+        this.PhiPoolUsed = 0;
+        this.SymRefParamMask = null;
+    }
+
+    public PhiPlacement AllocPhi(int blockId, int candIdx, int origLocal) {
+        PhiPlacement pp = null;
+        if (this.PhiPoolUsed < this.PhiPool.Count) {
+            pp = this.PhiPool[this.PhiPoolUsed];
+            pp.BlockId = blockId;
+            pp.CandIdx = candIdx;
+            pp.OrigLocal = origLocal;
+            pp.DstLocal = -1;
+            pp.PredBlocks.Clear();
+            pp.PredLocals.Clear();
+        } else {
+            pp = new PhiPlacement(blockId, candIdx, origLocal);
+            this.PhiPool.Add(pp);
+        }
+        this.PhiPoolUsed = this.PhiPoolUsed + 1;
+        return pp;
+    }
+
+    public void EnsureLocalCapacity(int nLocals) {
+        if (this.DefCount != null && this.DefCount.Length >= nLocals) { return; }
+        int cap = this.DefCount != null ? this.DefCount.Length * 2 : 128;
+        if (cap < nLocals) { cap = nLocals; }
+        this.DefCount = new int[cap];
+        this.HasOwnedProducer = new bool[cap];
+        this.HasInstDef = new bool[cap];
+        this.Pinned = new bool[cap];
+        this.CandIdx = new int[cap];
+    }
+
+    public void EnsureBlockCapacity(int nBlocks) {
+        if (this.Reachable != null && this.Reachable.Length >= nBlocks) { return; }
+        int cap = this.Reachable != null ? this.Reachable.Length * 2 : 64;
+        if (cap < nBlocks) { cap = nBlocks; }
+        this.Reachable = new bool[cap];
+        this.InUnwind = new bool[cap];
+        this.PostOrder = new int[cap];
+        this.RpoOrder = new int[cap];
+        this.RpoNum = new int[cap];
+        this.PredHead = new int[cap];
+        this.LastPred = new int[cap];
+        this.Idom = new int[cap];
+        this.DomHead = new int[cap];
+        this.DomNext = new int[cap];
+        this.DfHead = new int[cap];
+        this.DfStamp = new int[cap];
+        this.DfCurStamp = 0;
+        this.UseBits1 = new ulong[cap];
+        this.DefBits1 = new ulong[cap];
+        this.LiveInBits1 = new ulong[cap];
+        this.PhiStamp = new int[cap];
+        this.WorkStamp = new int[cap];
+        this.CurPhiWorkStamp = 0;
+        this.WorkQueue = new int[cap];
+        this.UwQueue = new int[cap];
+        this.PhisByBlock = new List<PhiPlacement>[cap];
+        this.PhiDirtyBlocks = new int[cap];
+    }
+
+    public void EnsureCandCapacity(int m) {
+        if (this.Candidates != null && this.Candidates.Length >= m) { return; }
+        int cap = this.Candidates != null ? this.Candidates.Length * 2 : 64;
+        if (cap < m) { cap = m; }
+        int[] nextCand = new int[cap];
+        if (this.Candidates != null) {
+            for (int i = 0; i < this.Candidates.Length; i = i + 1) {
+                nextCand[i] = this.Candidates[i];
+            }
+        }
+        this.Candidates = nextCand;
+        this.SkipCand = new bool[cap];
+        this.CurVer = new int[cap];
+        this.DefHead = new int[cap];
+        this.DefLastBlk = new int[cap];
+    }
+
+    public void EnsureTrailCapacity(int minCap) {
+        if (this.TrailCand.Length >= minCap) { return; }
+        int cap = this.TrailCand.Length * 2;
+        if (cap < minCap) { cap = minCap; }
+        this.TrailCand = new int[cap];
+        this.TrailPrev = new int[cap];
+    }
+
+    public void GrowDfsStack(int minCap) {
+        int cap = this.DfsStack.Length * 2;
+        if (cap < minCap) { cap = minCap; }
+        int[] ns = new int[cap];
+        for (int i = 0; i < this.DfsStack.Length; i = i + 1) { ns[i] = this.DfsStack[i]; }
+        this.DfsStack = ns;
+    }
+
+    public void GrowPredEdges(int minEdges) {
+        int cap = this.PredFrom.Length * 2;
+        if (cap < minEdges) { cap = minEdges; }
+        int[] nf = new int[cap];
+        int[] nn = new int[cap];
+        for (int i = 0; i < this.PredEdgeCount; i = i + 1) {
+            nf[i] = this.PredFrom[i];
+            nn[i] = this.PredNext[i];
+        }
+        this.PredFrom = nf;
+        this.PredNext = nn;
+    }
+
+    public void GrowDfEdges(int minEdges) {
+        int cap = this.DfTo.Length * 2;
+        if (cap < minEdges) { cap = minEdges; }
+        int[] nt = new int[cap];
+        int[] nn = new int[cap];
+        for (int i = 0; i < this.DfEdgeCount; i = i + 1) {
+            nt[i] = this.DfTo[i];
+            nn[i] = this.DfNext[i];
+        }
+        this.DfTo = nt;
+        this.DfNext = nn;
+    }
+
+    public void GrowDefEdges(int minEdges) {
+        int cap = this.DefBlk.Length * 2;
+        if (cap < minEdges) { cap = minEdges; }
+        int[] nb = new int[cap];
+        int[] nn = new int[cap];
+        for (int i = 0; i < this.DefEdgeCount; i = i + 1) {
+            nb[i] = this.DefBlk[i];
+            nn[i] = this.DefNext[i];
+        }
+        this.DefBlk = nb;
+        this.DefNext = nn;
+    }
+
+    public void ResetPhiStamps(int nBlocks) {
+        this.CurPhiWorkStamp = 0;
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            this.PhiStamp[b] = 0;
+            this.WorkStamp[b] = 0;
+        }
+    }
+
+    public void ResetDfStamps(int nBlocks) {
+        this.DfCurStamp = 0;
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            this.DfStamp[b] = 0;
+        }
+    }
+}
+
 /// <summary>
 /// SSA construction & Ownership/Effect annotation pass:
 ///   1. Computes module-wide callee side-effect summaries (Pure/Read/Write/Alloc/Throw/ARC)
@@ -80,18 +306,17 @@ public class MirSsaPass {
             fnRefParamMask[f] = mask;
         }
 
-        int symCap = mod.Symbols != null ? mod.Symbols.SymbolCount() : 0;
-        ulong[] symRefParamMask = symCap > 0 ? new ulong[symCap] : null;
-
         bool[] fnHasCall = null;
         int[] fnEffects = MirSsaPass.ComputeModuleEffects(mod, out fnHasCall);
+        SsaWorkState ws = new SsaWorkState();
         for (int f = 0; f < nFuncs; f = f + 1) {
             MirFunc fn = mod.Funcs[f];
             if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) {
                 continue;
             }
-            int[] defCount = MirSsaPass.AnnotateFuncEffectsAndOwnership(mod, fn, fnEffects, fnHasCall[f]);
-            MirSsaPass.ConvertFuncToSsa(mod, fn, defCount, typeIsStruct, typeIsRef, fnRefParamMask, symRefParamMask, emitDebugInfo);
+            MirSsaPass.ProcessFunc(
+                mod, fn, fnEffects, fnHasCall[f],
+                typeIsStruct, typeIsRef, fnRefParamMask, emitDebugInfo, ws);
         }
         return stats;
     }
@@ -136,8 +361,10 @@ public class MirSsaPass {
                         }
                     } else {
                         int ie = MirSsaPass.LocalInstEffectNoCall(inst);
-                        inst.Effects = ie;
-                        blk.Insts[i] = inst;
+                        if (inst.Effects != ie) {
+                            inst.Effects = ie;
+                            blk.Insts[i] = inst;
+                        }
                         localEff = localEff | ie;
                     }
                 }
@@ -271,215 +498,492 @@ public class MirSsaPass {
         return MirEffectFlags.ReadMem() | MirEffectFlags.WriteMem() | MirEffectFlags.IoOrUnknown();
     }
 
-    private static int[] AnnotateFuncEffectsAndOwnership(
-        MirModule mod, MirFunc fn, int[] fnEffects, bool hasCall
-    ) {
-        int nLocals = fn.Locals.Count;
-        int[] defCount = new int[nLocals];
-        bool[] hasOwnedProducer = new bool[nLocals];
-        bool[] hasInstDef = new bool[nLocals];
-        for (int l = 0; l < nLocals; l = l + 1) {
-            if (fn.Locals[l].IsParam) {
-                defCount[l] = 1;
+    private static void PushDfsAndPred(SsaWorkState ws, int fromBlk, int tgt, int nBlocks, ref int sp) {
+        if (tgt < 0 || tgt >= nBlocks || tgt == fromBlk) { return; }
+        if (ws.LastPred[tgt] != fromBlk) {
+            ws.LastPred[tgt] = fromBlk;
+            int e = ws.PredEdgeCount;
+            if (e >= ws.PredFrom.Length) { ws.GrowPredEdges(e + 1); }
+            ws.PredFrom[e] = fromBlk;
+            ws.PredNext[e] = ws.PredHead[tgt];
+            ws.PredHead[tgt] = e;
+            ws.PredEdgeCount = e + 1;
+            if (!ws.Reachable[tgt]) {
+                if (sp >= ws.DfsStack.Length) { ws.GrowDfsStack(sp + 1); }
+                ws.DfsStack[sp] = tgt;
+                sp = sp + 1;
+            }
+        }
+    }
+
+    // Single-pass flat DFS computing Reachable, flat predecessor linked lists, and PostOrder.
+    private static int BuildFlatReachAndPreds(MirFunc fn, int nBlocks, SsaWorkState ws, out bool hasAnyUnwind) {
+        hasAnyUnwind = false;
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            ws.Reachable[b] = false;
+            ws.PredHead[b] = -1;
+            ws.LastPred[b] = -1;
+            ws.Idom[b] = -1;
+            ws.DomHead[b] = -1;
+            ws.DomNext[b] = -1;
+        }
+        ws.PredEdgeCount = 0;
+        ws.DfsStack[0] = 0;
+        int sp = 1;
+        int poCount = 0;
+
+        while (sp > 0) {
+            sp = sp - 1;
+            int entry = ws.DfsStack[sp];
+            if (entry < 0) {
+                ws.PostOrder[poCount] = ~entry;
+                poCount = poCount + 1;
+                continue;
+            }
+            int b = entry;
+            if (ws.Reachable[b]) { continue; }
+            ws.Reachable[b] = true;
+            if (sp >= ws.DfsStack.Length) { ws.GrowDfsStack(sp + 1); }
+            ws.DfsStack[sp] = ~b;
+            sp = sp + 1;
+
+            MirBlock blk = fn.Blocks[b];
+            if (blk.IsUnwind) { hasAnyUnwind = true; }
+            MirTerm t = blk.Term;
+            switch (t.Kind) {
+                case MirTermKind.Goto:
+                    MirSsaPass.PushDfsAndPred(ws, b, t.TargetA, nBlocks, ref sp);
+                    break;
+                case MirTermKind.Branch:
+                    if (t.TargetB != t.TargetA) {
+                        MirSsaPass.PushDfsAndPred(ws, b, t.TargetB, nBlocks, ref sp);
+                    }
+                    MirSsaPass.PushDfsAndPred(ws, b, t.TargetA, nBlocks, ref sp);
+                    break;
+                case MirTermKind.Invoke:
+                case MirTermKind.TryEnter:
+                    hasAnyUnwind = true;
+                    if (t.TargetB != t.TargetA) {
+                        MirSsaPass.PushDfsAndPred(ws, b, t.TargetB, nBlocks, ref sp);
+                    }
+                    MirSsaPass.PushDfsAndPred(ws, b, t.TargetA, nBlocks, ref sp);
+                    break;
+                case MirTermKind.Switch:
+                    for (int c = t.CaseLen - 1; c >= 0; c = c - 1) {
+                        if (t.CaseStart + c < fn.SwitchCases.Count) {
+                            MirSsaPass.PushDfsAndPred(ws, b, fn.SwitchCases[t.CaseStart + c].TargetBlock, nBlocks, ref sp);
+                        }
+                    }
+                    MirSsaPass.PushDfsAndPred(ws, b, t.TargetA, nBlocks, ref sp);
+                    break;
+                default:
+                    break;
+            }
+        }
+        return poCount;
+    }
+
+    private static void ComputeFlatDomTreeAndDf(int nBlocks, int poCount, SsaWorkState ws) {
+        if (poCount <= 1) {
+            ws.Idom[0] = 0;
+            for (int b = 0; b < nBlocks; b = b + 1) { ws.DfHead[b] = -1; }
+            ws.DfEdgeCount = 0;
+            return;
+        }
+        for (int i = 0; i < poCount; i = i + 1) {
+            int rb = ws.PostOrder[poCount - 1 - i];
+            ws.RpoOrder[i] = rb;
+            ws.RpoNum[rb] = i;
+        }
+        ws.Idom[0] = 0;
+        if (poCount == 2) {
+            int c1 = ws.PostOrder[0];
+            ws.Idom[c1] = 0;
+            ws.DomHead[0] = c1;
+        } else {
+            bool changed = true;
+            while (changed) {
+                changed = false;
+                for (int ri = 1; ri < poCount; ri = ri + 1) {
+                    int b = ws.RpoOrder[ri];
+                    int newIdom = -1;
+                    int e = ws.PredHead[b];
+                    while (e >= 0) {
+                        int p = ws.PredFrom[e];
+                        if (ws.Idom[p] >= 0) {
+                            if (newIdom < 0) {
+                                newIdom = p;
+                            } else if (newIdom != p) {
+                                int f1 = p;
+                                int f2 = newIdom;
+                                while (f1 != f2) {
+                                    while (ws.RpoNum[f1] > ws.RpoNum[f2]) { f1 = ws.Idom[f1]; }
+                                    while (ws.RpoNum[f2] > ws.RpoNum[f1]) { f2 = ws.Idom[f2]; }
+                                }
+                                newIdom = f1;
+                            }
+                        }
+                        e = ws.PredNext[e];
+                    }
+                    if (newIdom >= 0 && ws.Idom[b] != newIdom) {
+                        ws.Idom[b] = newIdom;
+                        changed = true;
+                    }
+                }
+            }
+            for (int ri = poCount - 1; ri >= 1; ri = ri - 1) {
+                int b = ws.RpoOrder[ri];
+                int p = ws.Idom[b];
+                if (p >= 0 && p != b) {
+                    ws.DomNext[b] = ws.DomHead[p];
+                    ws.DomHead[p] = b;
+                }
             }
         }
 
-        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+        // Compute flat dominance frontiers using O(1) stamp deduplication.
+        for (int b = 0; b < nBlocks; b = b + 1) { ws.DfHead[b] = -1; }
+        ws.DfEdgeCount = 0;
+        for (int ri = 0; ri < poCount; ri = ri + 1) {
+            int b = ws.RpoOrder[ri];
+            int e0 = ws.PredHead[b];
+            if (e0 < 0 || ws.PredNext[e0] < 0) { continue; }  // < 2 predecessors
+            int idomB = ws.Idom[b];
+            ws.DfCurStamp = ws.DfCurStamp + 1;
+            if (ws.DfCurStamp >= 2147483600) {
+                ws.ResetDfStamps(nBlocks);
+                ws.DfCurStamp = 1;
+            }
+            int st = ws.DfCurStamp;
+            int e = e0;
+            while (e >= 0) {
+                int runner = ws.PredFrom[e];
+                int guard = 0;
+                while (runner >= 0 && runner != idomB && guard < nBlocks) {
+                    if (ws.DfStamp[runner] != st) {
+                        ws.DfStamp[runner] = st;
+                        int dfe = ws.DfEdgeCount;
+                        if (dfe >= ws.DfTo.Length) { ws.GrowDfEdges(dfe + 1); }
+                        ws.DfTo[dfe] = b;
+                        ws.DfNext[dfe] = ws.DfHead[runner];
+                        ws.DfHead[runner] = dfe;
+                        ws.DfEdgeCount = dfe + 1;
+                    }
+                    if (runner == 0 || ws.Idom[runner] == runner) { break; }
+                    runner = ws.Idom[runner];
+                    guard = guard + 1;
+                }
+                e = ws.PredNext[e];
+            }
+        }
+    }
+
+    private static void ProcessFunc(
+        MirModule mod,
+        MirFunc fn,
+        int[] fnEffects,
+        bool hasCall,
+        bool[] typeIsStruct,
+        bool[] typeIsRef,
+        ulong[] fnRefParamMask,
+        bool emitDebugInfo,
+        SsaWorkState ws
+    ) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        if (nLocals == 0) { return; }
+
+        ws.EnsureLocalCapacity(nLocals);
+        int[] defCount = ws.DefCount;
+        bool[] hasOwnedProducer = ws.HasOwnedProducer;
+        bool[] hasInstDef = ws.HasInstDef;
+        bool[] pinned = ws.Pinned;
+        int[] candIdx = ws.CandIdx;
+
+        bool canConvertSsa = nBlocks <= 4096 && nLocals <= 16384;
+        for (int l = 0; l < nLocals; l = l + 1) {
+            MirLocal loc = fn.Locals[l];
+            defCount[l] = loc.IsParam ? 1 : 0;
+            hasOwnedProducer[l] = false;
+            hasInstDef[l] = false;
+            pinned[l] = loc.IsWeak || loc.IsRef || loc.AsyncFrameOffset >= 0 || loc.DropFlag >= 0;
+            candIdx[l] = -1;
+        }
+        if (canConvertSsa) {
+            for (int l = 0; l < nLocals; l = l + 1) {
+                int dfIdx = fn.Locals[l].DropFlag;
+                if (dfIdx >= 0 && dfIdx < nLocals) { pinned[dfIdx] = true; }
+            }
+            if (fn.EhCleanups != null && fn.EhCleanups.Count > 0) {
+                for (int c = 0; c < fn.EhCleanups.Count; c = c + 1) {
+                    int[] items = fn.EhCleanups[c];
+                    if (items == null) { continue; }
+                    for (int i = 0; i < items.Length; i = i + 1) {
+                        int id = items[i] >= 0 ? items[i] : -(items[i] + 1);
+                        if (id >= 0 && id < nLocals) { pinned[id] = true; }
+                    }
+                }
+            }
+        }
+
+        int poCount = 1;
+        bool[] reachable = null;
+        bool[] inUnwind = null;
+        bool hasAnyUnwind = false;
+        if (canConvertSsa) {
+            ws.EnsureBlockCapacity(nBlocks);
+            reachable = ws.Reachable;
+            inUnwind = ws.InUnwind;
+            if (nBlocks == 1) {
+                reachable[0] = true;
+                hasAnyUnwind = fn.Blocks[0].IsUnwind;
+                if (hasAnyUnwind) { inUnwind[0] = true; }
+            } else {
+                poCount = MirSsaPass.BuildFlatReachAndPreds(fn, nBlocks, ws, out hasAnyUnwind);
+                if (hasAnyUnwind) {
+                    for (int b = 0; b < nBlocks; b = b + 1) { inUnwind[b] = false; }
+                    int uwTail = 0;
+                    for (int b = 0; b < nBlocks; b = b + 1) {
+                        if (!reachable[b]) { continue; }
+                        MirBlock blk = fn.Blocks[b];
+                        if (blk.IsUnwind && !inUnwind[b]) {
+                            inUnwind[b] = true;
+                            ws.UwQueue[uwTail] = b;
+                            uwTail = uwTail + 1;
+                        }
+                        MirTermKind tk = blk.Term.Kind;
+                        if ((tk == MirTermKind.TryEnter || tk == MirTermKind.Invoke) &&
+                            blk.Term.TargetB >= 0 && blk.Term.TargetB < nBlocks &&
+                            !inUnwind[blk.Term.TargetB]) {
+                            inUnwind[blk.Term.TargetB] = true;
+                            ws.UwQueue[uwTail] = blk.Term.TargetB;
+                            uwTail = uwTail + 1;
+                        }
+                    }
+                    for (int q = 0; q < uwTail; q = q + 1) {
+                        MirTerm t = fn.Blocks[ws.UwQueue[q]].Term;
+                        if (t.Kind == MirTermKind.Goto) {
+                            MirSsaPass.EnqueueUnwind(t.TargetA, nBlocks, reachable, inUnwind, ws.UwQueue, ref uwTail);
+                        } else if (t.Kind == MirTermKind.Branch || t.Kind == MirTermKind.Invoke || t.Kind == MirTermKind.TryEnter) {
+                            MirSsaPass.EnqueueUnwind(t.TargetA, nBlocks, reachable, inUnwind, ws.UwQueue, ref uwTail);
+                            MirSsaPass.EnqueueUnwind(t.TargetB, nBlocks, reachable, inUnwind, ws.UwQueue, ref uwTail);
+                        } else if (t.Kind == MirTermKind.Switch) {
+                            MirSsaPass.EnqueueUnwind(t.TargetA, nBlocks, reachable, inUnwind, ws.UwQueue, ref uwTail);
+                            for (int c = 0; c < t.CaseLen; c = c + 1) {
+                                if (t.CaseStart + c < fn.SwitchCases.Count) {
+                                    MirSsaPass.EnqueueUnwind(fn.SwitchCases[t.CaseStart + c].TargetBlock, nBlocks, reachable, inUnwind, ws.UwQueue, ref uwTail);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Single fused scan over all blocks/instructions: Call effect tagging + defCount/ownership + pinned locals.
+        int typeCap = typeIsStruct.Length;
+        for (int b = 0; b < nBlocks; b = b + 1) {
             MirBlock blk = fn.Blocks[b];
+            bool checkPin = canConvertSsa && reachable[b];
+            bool pinAllUses = checkPin && hasAnyUnwind && inUnwind[b];
             for (int i = 0; i < blk.Insts.Count; i = i + 1) {
                 MirInst inst = blk.Insts[i];
-                if (hasCall && inst.Op == MirOp.Call) {
-                    inst.Effects = MirSsaPass.CallInstEffect(mod, inst, fnEffects);
-                    blk.Insts[i] = inst;
+                MirOp iop = inst.Op;
+                if (hasCall && iop == MirOp.Call) {
+                    int ce = MirSsaPass.CallInstEffect(mod, inst, fnEffects);
+                    if (inst.Effects != ce) {
+                        inst.Effects = ce;
+                        blk.Insts[i] = inst;
+                    }
                 }
                 int d = inst.DstLocal;
                 if (d >= 0 && d < nLocals) {
                     defCount[d] = defCount[d] + 1;
                     hasInstDef[d] = true;
-                    if (inst.Op == MirOp.NewObj || inst.Op == MirOp.NewArray ||
-                        inst.Op == MirOp.StrConcat || inst.Op == MirOp.MakeClosure ||
-                        inst.Op == MirOp.Move) {
+                    if (iop == MirOp.NewObj || iop == MirOp.NewArray ||
+                        iop == MirOp.StrConcat || iop == MirOp.MakeClosure ||
+                        iop == MirOp.Move) {
                         hasOwnedProducer[d] = true;
                     }
                 }
-            }
-            if (blk.Term.Kind == MirTermKind.Invoke && blk.Term.RetLocal >= 0 && blk.Term.RetLocal < nLocals) {
-                defCount[blk.Term.RetLocal] = defCount[blk.Term.RetLocal] + 1;
-            }
-        }
-
-        for (int l = 0; l < nLocals; l = l + 1) {
-            MirLocal loc = fn.Locals[l];
-            if (!loc.NeedsArc) {
-                loc.Ownership = loc.IsWeak ? MirOwnership.Unowned : MirOwnership.Value;
-            } else if (loc.IsWeak) {
-                loc.Ownership = MirOwnership.Unowned;
-            } else if (loc.IsParam && !hasInstDef[l] && !loc.IsRef) {
-                loc.Ownership = MirOwnership.Borrowed;
-            } else if (hasOwnedProducer[l] && defCount[l] == 1) {
-                loc.Ownership = MirOwnership.Owned;
-            }
-            fn.Locals[l] = loc;
-        }
-        return defCount;
-    }
-
-    private static void ConvertFuncToSsa(
-        MirModule mod,
-        MirFunc fn,
-        int[] defCount,
-        bool[] typeIsStruct,
-        bool[] typeIsRef,
-        ulong[] fnRefParamMask,
-        ulong[] symRefParamMask,
-        bool emitDebugInfo
-    ) {
-        int nBlocks = fn.Blocks.Count;
-        int nLocals = fn.Locals.Count;
-        if (nBlocks == 0 || nLocals == 0 || nBlocks > 4096 || nLocals > 16384) {
-            return;
-        }
-
-        bool[] reachable = null;
-        if (nBlocks == 1) {
-            reachable = new bool[1];
-            reachable[0] = true;
-        } else {
-            reachable = MirCfgUtil.ComputeReachability(fn);
-        }
-        bool[] inUnwindSubgraph = new bool[nBlocks];
-        bool[] pinned = MirSsaPass.ComputePinnedLocals(
-            mod, fn, reachable, inUnwindSubgraph, typeIsStruct, typeIsRef, fnRefParamMask, symRefParamMask);
-
-        int[] candIdx = new int[nLocals];
-        List<int> candidates = new List<int>();
-        for (int l = 0; l < nLocals; l = l + 1) {
-            candIdx[l] = -1;
-            if (pinned[l]) { continue; }
-            if (defCount[l] <= 1) {
-                MirLocal loc = fn.Locals[l];
-                loc.IsSsa = true;
-                fn.Locals[l] = loc;
-            } else if (emitDebugInfo && !fn.Locals[l].IsTemp && fn.Locals[l].NameId > 0) {
-                // DeclareLocal binds the source name to its original stack slot.
-                // Renaming every write would leave DWARF pointing at stale storage.
-                continue;
-            } else if (nBlocks > 1) {
-                candIdx[l] = candidates.Count;
-                candidates.Add(l);
-            }
-        }
-
-        int m = candidates.Count;
-        if (m == 0 || nBlocks <= 1) {
-            return;
-        }
-
-        List<List<int>> preds = MirCfgUtil.BuildPreds(fn, reachable);
-        int[] idom = MirCfgUtil.ComputeIdom(nBlocks, reachable, preds);
-        List<int>[] domChildren = MirSsaPass.BuildDomChildren(nBlocks, reachable, idom);
-        List<int>[] df = MirSsaPass.ComputeDominanceFrontiers(nBlocks, reachable, preds, idom);
-
-        int stride = (m + 63) >> 6;
-        ulong[] liveInBits = stride == 1
-            ? MirSsaPass.ComputeCandLiveInSingleWord(fn, nBlocks, reachable, candIdx)
-            : MirSsaPass.ComputeCandLiveInBits(fn, nBlocks, stride, reachable, candIdx);
-
-        bool[] hasPhi = new bool[nBlocks * m];
-        bool[] inWork = new bool[nBlocks * m];
-        List<int>[] defBlocks = new List<int>[m];
-        int totalCandDefs = 0;
-        for (int b = 0; b < nBlocks; b = b + 1) {
-            if (!reachable[b]) { continue; }
-            MirBlock blk = fn.Blocks[b];
-            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-                int d = blk.Insts[i].DstLocal;
-                if (d >= 0 && d < nLocals && candIdx[d] >= 0) {
-                    int k = candIdx[d];
-                    totalCandDefs = totalCandDefs + 1;
-                    if (!inWork[b * m + k]) {
-                        inWork[b * m + k] = true;
-                        if (defBlocks[k] == null) { defBlocks[k] = new List<int>(); }
-                        defBlocks[k].Add(b);
+                if (checkPin) {
+                    if (iop == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                        pinned[inst.SrcA] = true;
+                    } else if ((iop == MirOp.FieldAddr || iop == MirOp.SetField) &&
+                               inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                        int stid = fn.Locals[inst.SrcA].TypeId;
+                        if (stid > 0 && stid < typeCap && typeIsStruct[stid]) {
+                            pinned[inst.SrcA] = true;
+                        }
+                    } else if ((iop == MirOp.Call || iop == MirOp.CallVirtual || iop == MirOp.CallIndirect) &&
+                               inst.ArgLen > 0) {
+                        MirSsaPass.MarkRefArgsPinned(
+                            mod, fn, iop, inst.SymId, inst.Flags, inst.SrcA, inst.ArgStart, inst.ArgLen,
+                            typeIsRef, fnRefParamMask, ws, pinned, nLocals);
+                    }
+                    if (pinAllUses) {
+                        MirSsaPass.PinInstLocals(fn, inst, pinned, nLocals);
                     }
                 }
             }
+            MirTerm term = blk.Term;
+            if (term.Kind == MirTermKind.Invoke) {
+                if (term.RetLocal >= 0 && term.RetLocal < nLocals) {
+                    defCount[term.RetLocal] = defCount[term.RetLocal] + 1;
+                    if (checkPin) { pinned[term.RetLocal] = true; }
+                }
+                if (checkPin && term.ArgLen > 0) {
+                    MirSsaPass.MarkRefArgsPinned(
+                        mod, fn, MirOp.Call, term.CallSymId, term.Flags, -1, term.ArgStart, term.ArgLen,
+                        typeIsRef, fnRefParamMask, ws, pinned, nLocals);
+                }
+            }
+            if (pinAllUses) {
+                MirSsaPass.PinTermLocals(fn, term, pinned, nLocals);
+            }
         }
 
-        List<PhiPlacement>[] phisByBlock = new List<PhiPlacement>[nBlocks];
-        bool[] skipCand = new bool[m];
-        List<int> work = new List<int>();
+        // Single pass over fn.Locals to write both Ownership and IsSsa + collect multi-def SSA candidates.
+        int m = 0;
+        for (int l = 0; l < nLocals; l = l + 1) {
+            MirLocal loc = fn.Locals[l];
+            MirOwnership nextOwn = loc.Ownership;
+            if (!loc.NeedsArc) {
+                nextOwn = loc.IsWeak ? MirOwnership.Unowned : MirOwnership.Value;
+            } else if (loc.IsWeak) {
+                nextOwn = MirOwnership.Unowned;
+            } else if (loc.IsParam && !hasInstDef[l] && !loc.IsRef) {
+                nextOwn = MirOwnership.Borrowed;
+            } else if (hasOwnedProducer[l] && defCount[l] == 1) {
+                nextOwn = MirOwnership.Owned;
+            }
+            bool nextSsa = loc.IsSsa;
+            if (canConvertSsa && !pinned[l]) {
+                if (defCount[l] <= 1) {
+                    nextSsa = true;
+                } else if (nBlocks > 1 && !(emitDebugInfo && !loc.IsTemp && loc.NameId > 0)) {
+                    ws.EnsureCandCapacity(m + 1);
+                    candIdx[l] = m;
+                    ws.Candidates[m] = l;
+                    m = m + 1;
+                }
+            }
+            if (nextOwn != loc.Ownership || nextSsa != loc.IsSsa) {
+                loc.Ownership = nextOwn;
+                loc.IsSsa = nextSsa;
+                fn.Locals[l] = loc;
+            }
+        }
+
+        if (!canConvertSsa || m == 0 || nBlocks <= 1) {
+            return;
+        }
+
+        MirSsaPass.ComputeFlatDomTreeAndDf(nBlocks, poCount, ws);
+
+        int stride = (m + 63) >> 6;
+        int totalCandDefs = 0;
+        ulong[] liveInBits = stride == 1
+            ? MirSsaPass.ComputeCandLiveInSingleWord(fn, nBlocks, reachable, candIdx, nLocals, m, ws, out totalCandDefs)
+            : MirSsaPass.ComputeCandLiveInBits(fn, nBlocks, stride, reachable, candIdx, nLocals, m, ws, out totalCandDefs);
+
+        List<PhiPlacement>[] phisByBlock = ws.PhisByBlock;
+        ws.PhiDirtyCount = 0;
+        ws.PhiPoolUsed = 0;
         int totalPhis = 0;
+        bool anySkipped = false;
         for (int k = 0; k < m; k = k + 1) {
-            List<int> dbs = defBlocks[k];
-            if (dbs == null) { continue; }
-            int origLoc = candidates[k];
+            int de = ws.DefHead[k];
+            if (de < 0) { continue; }
+            int origLoc = ws.Candidates[k];
             int kWord = k >> 6;
             ulong kMask = 1UL << (k & 63);
-            work.Clear();
-            for (int i = 0; i < dbs.Count; i = i + 1) {
-                work.Add(dbs[i]);
+            ws.CurPhiWorkStamp = ws.CurPhiWorkStamp + 1;
+            if (ws.CurPhiWorkStamp >= 2147483600) {
+                ws.ResetPhiStamps(nBlocks);
+                ws.CurPhiWorkStamp = 1;
             }
-            for (int q = 0; q < work.Count; q = q + 1) {
-                int x = work[q];
-                List<int> front = df[x];
-                if (front == null) { continue; }
-                for (int j = 0; j < front.Count; j = j + 1) {
-                    int y = front[j];
-                    if (inUnwindSubgraph[y]) {
-                        skipCand[k] = true;
+            int st = ws.CurPhiWorkStamp;
+            int wTail = 0;
+            while (de >= 0) {
+                int db = ws.DefBlk[de];
+                ws.WorkStamp[db] = st;
+                ws.WorkQueue[wTail] = db;
+                wTail = wTail + 1;
+                de = ws.DefNext[de];
+            }
+            for (int q = 0; q < wTail; q = q + 1) {
+                int x = ws.WorkQueue[q];
+                int dfe = ws.DfHead[x];
+                while (dfe >= 0) {
+                    int y = ws.DfTo[dfe];
+                    if (hasAnyUnwind && inUnwind[y]) {
+                        ws.SkipCand[k] = true;
+                        anySkipped = true;
                         candIdx[origLoc] = -1;
                         break;
                     }
-                    int key = y * m + k;
-                    if (hasPhi[key] || (liveInBits[y * stride + kWord] & kMask) == 0UL) { continue; }
-                    hasPhi[key] = true;
-                    if (phisByBlock[y] == null) { phisByBlock[y] = new List<PhiPlacement>(); }
-                    phisByBlock[y].Add(new PhiPlacement(y, k, origLoc));
-                    totalPhis = totalPhis + 1;
-                    if (!inWork[key]) {
-                        inWork[key] = true;
-                        work.Add(y);
+                    if (ws.PhiStamp[y] != st && (liveInBits[y * stride + kWord] & kMask) != 0UL) {
+                        ws.PhiStamp[y] = st;
+                        List<PhiPlacement> yList = phisByBlock[y];
+                        if (yList == null) {
+                            yList = new List<PhiPlacement>();
+                            phisByBlock[y] = yList;
+                        }
+                        if (yList.Count == 0) {
+                            ws.PhiDirtyBlocks[ws.PhiDirtyCount] = y;
+                            ws.PhiDirtyCount = ws.PhiDirtyCount + 1;
+                        }
+                        yList.Add(ws.AllocPhi(y, k, origLoc));
+                        totalPhis = totalPhis + 1;
+                        if (ws.WorkStamp[y] != st) {
+                            ws.WorkStamp[y] = st;
+                            ws.WorkQueue[wTail] = y;
+                            wTail = wTail + 1;
+                        }
+                    }
+                    dfe = ws.DfNext[dfe];
+                }
+                if (ws.SkipCand[k]) { break; }
+            }
+        }
+
+        if (anySkipped) {
+            for (int di = 0; di < ws.PhiDirtyCount; di = di + 1) {
+                List<PhiPlacement> bps = phisByBlock[ws.PhiDirtyBlocks[di]];
+                for (int i = bps.Count - 1; i >= 0; i = i - 1) {
+                    if (ws.SkipCand[bps[i].CandIdx]) {
+                        bps.RemoveAt(i);
                     }
                 }
-                if (skipCand[k]) { break; }
             }
         }
 
-        for (int b = 0; b < nBlocks; b = b + 1) {
-            List<PhiPlacement> bps = phisByBlock[b];
-            if (bps == null) { continue; }
-            for (int i = bps.Count - 1; i >= 0; i = i - 1) {
-                if (skipCand[bps[i].CandIdx]) {
-                    bps.RemoveAt(i);
-                }
-            }
-        }
-
-        // Rename across dominator tree using flat version table + undo trail (zero per-block list allocs).
-        int[] curVer = new int[m];
+        // Rename across dominator tree using flat version table + reusable undo trail.
+        int[] curVer = ws.CurVer;
         for (int k = 0; k < m; k = k + 1) {
-            curVer[k] = candidates[k];
+            curVer[k] = ws.Candidates[k];
         }
-        int trailCap = totalCandDefs + totalPhis + 4;
-        int[] trailCand = new int[trailCap];
-        int[] trailPrev = new int[trailCap];
+        ws.EnsureTrailCapacity(totalCandDefs + totalPhis + 4);
         int trailTop = 0;
 
         MirSsaPass.RenameBlock(
-            fn, 0, reachable, candIdx, curVer, trailCand, trailPrev, ref trailTop, phisByBlock, domChildren);
+            fn, 0, nLocals, reachable, candIdx, curVer, ws.TrailCand, ws.TrailPrev, ref trailTop,
+            phisByBlock, ws.DomHead, ws.DomNext);
 
-        // Prepend emitted MirOp.Phi instructions at top of each join block.
-        for (int b = 0; b < nBlocks; b = b + 1) {
+        // Prepend emitted MirOp.Phi instructions at top of each join block & reset reusable lists.
+        List<int> phiArgs = ws.PhiArgs;
+        for (int di = 0; di < ws.PhiDirtyCount; di = di + 1) {
+            int b = ws.PhiDirtyBlocks[di];
             List<PhiPlacement> bps = phisByBlock[b];
             if (bps == null || bps.Count == 0) { continue; }
             MirBlock blk = fn.Blocks[b];
-            List<MirInst> nextInsts = new List<MirInst>();
+            List<MirInst> nextInsts = new List<MirInst>(bps.Count + blk.Insts.Count);
             for (int p = 0; p < bps.Count; p = p + 1) {
                 PhiPlacement pp = bps[p];
                 if (pp.DstLocal < 0 || pp.PredBlocks.Count == 0) { continue; }
                 MirLocal origLoc = fn.Locals[pp.OrigLocal];
-                List<int> phiArgs = new List<int>();
+                phiArgs.Clear();
                 for (int pi = 0; pi < pp.PredBlocks.Count; pi = pi + 1) {
                     phiArgs.Add(pp.PredBlocks[pi]);
                     phiArgs.Add(pp.PredLocals[pi]);
@@ -493,132 +997,19 @@ public class MirSsaPass {
                 nextInsts.Add(blk.Insts[i]);
             }
             blk.Insts = nextInsts;
+            bps.Clear();
         }
     }
 
-    private static bool[] ComputePinnedLocals(
-        MirModule mod,
-        MirFunc fn,
-        bool[] reachable,
-        bool[] inUnwindSubgraph,
-        bool[] typeIsStruct,
-        bool[] typeIsRef,
-        ulong[] fnRefParamMask,
-        ulong[] symRefParamMask
-    ) {
-        int nBlocks = fn.Blocks.Count;
-        int nLocals = fn.Locals.Count;
-        bool[] pinned = new bool[nLocals];
-        int typeCap = typeIsStruct.Length;
-
-        for (int l = 0; l < nLocals; l = l + 1) {
-            MirLocal loc = fn.Locals[l];
-            if (loc.IsWeak || loc.IsRef || loc.AsyncFrameOffset >= 0 || loc.DropFlag >= 0) {
-                pinned[l] = true;
-            }
-            if (loc.DropFlag >= 0 && loc.DropFlag < nLocals) {
-                pinned[loc.DropFlag] = true;
-            }
-        }
-
-        if (fn.EhCleanups != null && fn.EhCleanups.Count > 0) {
-            for (int c = 0; c < fn.EhCleanups.Count; c = c + 1) {
-                int[] items = fn.EhCleanups[c];
-                if (items == null) { continue; }
-                for (int i = 0; i < items.Length; i = i + 1) {
-                    int id = items[i] >= 0 ? items[i] : -(items[i] + 1);
-                    if (id >= 0 && id < nLocals) { pinned[id] = true; }
-                }
-            }
-        }
-
-        List<int> uwQueue = null;
-        for (int b = 0; b < nBlocks; b = b + 1) {
-            if (!reachable[b]) { continue; }
-            MirBlock blk = fn.Blocks[b];
-            if (blk.IsUnwind && !inUnwindSubgraph[b]) {
-                inUnwindSubgraph[b] = true;
-                if (uwQueue == null) { uwQueue = new List<int>(); }
-                uwQueue.Add(b);
-            }
-            MirTermKind tk = blk.Term.Kind;
-            if ((tk == MirTermKind.TryEnter || tk == MirTermKind.Invoke) &&
-                blk.Term.TargetB >= 0 && blk.Term.TargetB < nBlocks &&
-                !inUnwindSubgraph[blk.Term.TargetB]) {
-                inUnwindSubgraph[blk.Term.TargetB] = true;
-                if (uwQueue == null) { uwQueue = new List<int>(); }
-                uwQueue.Add(blk.Term.TargetB);
-            }
-        }
-        if (uwQueue != null) {
-            for (int q = 0; q < uwQueue.Count; q = q + 1) {
-                MirTerm t = fn.Blocks[uwQueue[q]].Term;
-                if (t.Kind == MirTermKind.Goto) {
-                    MirSsaPass.EnqueueBlock(t.TargetA, nBlocks, reachable, inUnwindSubgraph, uwQueue);
-                } else if (t.Kind == MirTermKind.Branch || t.Kind == MirTermKind.Invoke || t.Kind == MirTermKind.TryEnter) {
-                    MirSsaPass.EnqueueBlock(t.TargetA, nBlocks, reachable, inUnwindSubgraph, uwQueue);
-                    MirSsaPass.EnqueueBlock(t.TargetB, nBlocks, reachable, inUnwindSubgraph, uwQueue);
-                } else if (t.Kind == MirTermKind.Switch) {
-                    MirSsaPass.EnqueueBlock(t.TargetA, nBlocks, reachable, inUnwindSubgraph, uwQueue);
-                    for (int c = 0; c < t.CaseLen; c = c + 1) {
-                        if (t.CaseStart + c < fn.SwitchCases.Count) {
-                            MirSsaPass.EnqueueBlock(fn.SwitchCases[t.CaseStart + c].TargetBlock, nBlocks, reachable, inUnwindSubgraph, uwQueue);
-                        }
-                    }
-                }
-            }
-        }
-
-        for (int b = 0; b < nBlocks; b = b + 1) {
-            if (!reachable[b]) { continue; }
-            MirBlock blk = fn.Blocks[b];
-            bool pinAllUses = inUnwindSubgraph[b];
-            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-                MirInst inst = blk.Insts[i];
-                MirOp iop = inst.Op;
-                if (iop == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < nLocals) {
-                    pinned[inst.SrcA] = true;
-                } else if ((iop == MirOp.FieldAddr || iop == MirOp.SetField) &&
-                           inst.SrcA >= 0 && inst.SrcA < nLocals) {
-                    int stid = fn.Locals[inst.SrcA].TypeId;
-                    if (stid > 0 && stid < typeCap && typeIsStruct[stid]) {
-                        pinned[inst.SrcA] = true;
-                    }
-                } else if ((iop == MirOp.Call || iop == MirOp.CallVirtual || iop == MirOp.CallIndirect) &&
-                           inst.ArgLen > 0) {
-                    MirSsaPass.MarkRefArgsPinned(
-                        mod, fn, iop, inst.SymId, inst.Flags, inst.SrcA, inst.ArgStart, inst.ArgLen,
-                        typeIsRef, fnRefParamMask, symRefParamMask, pinned);
-                }
-                if (pinAllUses) {
-                    MirSsaPass.PinInstLocals(fn, inst, pinned);
-                }
-            }
-            MirTerm term = blk.Term;
-            if (term.Kind == MirTermKind.Invoke) {
-                if (term.RetLocal >= 0 && term.RetLocal < nLocals) { pinned[term.RetLocal] = true; }
-                if (term.ArgLen > 0) {
-                    MirSsaPass.MarkRefArgsPinned(
-                        mod, fn, MirOp.Call, term.CallSymId, term.Flags, -1, term.ArgStart, term.ArgLen,
-                        typeIsRef, fnRefParamMask, symRefParamMask, pinned);
-                }
-            }
-            if (pinAllUses) {
-                MirSsaPass.PinTermLocals(fn, term, pinned);
-            }
-        }
-        return pinned;
-    }
-
-    private static void EnqueueBlock(int tgt, int nBlocks, bool[] reachable, bool[] vis, List<int> queue) {
+    private static void EnqueueUnwind(int tgt, int nBlocks, bool[] reachable, bool[] vis, int[] queue, ref int tail) {
         if (tgt >= 0 && tgt < nBlocks && reachable[tgt] && !vis[tgt]) {
             vis[tgt] = true;
-            queue.Add(tgt);
+            queue[tail] = tgt;
+            tail = tail + 1;
         }
     }
 
-    private static void PinInstLocals(MirFunc fn, MirInst inst, bool[] pinned) {
-        int n = pinned.Length;
+    private static void PinInstLocals(MirFunc fn, MirInst inst, bool[] pinned, int n) {
         if (inst.DstLocal >= 0 && inst.DstLocal < n) { pinned[inst.DstLocal] = true; }
         if (inst.SrcA >= 0 && inst.SrcA < n) { pinned[inst.SrcA] = true; }
         if (inst.SrcB >= 0 && inst.SrcB < n) { pinned[inst.SrcB] = true; }
@@ -636,8 +1027,7 @@ public class MirSsaPass {
         }
     }
 
-    private static void PinTermLocals(MirFunc fn, MirTerm t, bool[] pinned) {
-        int n = pinned.Length;
+    private static void PinTermLocals(MirFunc fn, MirTerm t, bool[] pinned, int n) {
         if (t.CondLocal >= 0 && t.CondLocal < n) { pinned[t.CondLocal] = true; }
         if (t.RetLocal >= 0 && t.RetLocal < n) { pinned[t.RetLocal] = true; }
         if (t.Kind == MirTermKind.Invoke) {
@@ -659,11 +1049,11 @@ public class MirSsaPass {
         int argLen,
         bool[] typeIsRef,
         ulong[] fnRefParamMask,
-        ulong[] symRefParamMask,
-        bool[] pinned
+        SsaWorkState ws,
+        bool[] pinned,
+        int n
     ) {
         if (argLen <= 0 || argStart < 0 || mod == null) { return; }
-        int n = pinned.Length;
         int typeCap = typeIsRef.Length;
         if (op == MirOp.Call) {
             int calleeFid = (flags & MirInstFlags.DirectFuncId()) != 0 ? symId : mod.LookupFuncBySym(symId);
@@ -695,6 +1085,14 @@ public class MirSsaPass {
             }
         }
         if ((op == MirOp.Call || op == MirOp.CallVirtual) && symId > 0 && mod.Symbols != null) {
+            ulong[] symRefParamMask = ws.SymRefParamMask;
+            if (symRefParamMask == null) {
+                int symCap = mod.Symbols.SymbolCount();
+                if (symCap > 0) {
+                    symRefParamMask = new ulong[symCap];
+                    ws.SymRefParamMask = symRefParamMask;
+                }
+            }
             if (symRefParamMask != null && symId < symRefParamMask.Length) {
                 ulong entry = symRefParamMask[symId];
                 if ((entry & MirSsaPass.SymCacheComputedBit) == 0UL) {
@@ -769,102 +1167,86 @@ public class MirSsaPass {
         }
     }
 
-    private static List<int>[] BuildDomChildren(int nBlocks, bool[] reachable, int[] idom) {
-        List<int>[] children = new List<int>[nBlocks];
-        for (int b = 1; b < nBlocks; b = b + 1) {
-            if (!reachable[b]) { continue; }
-            int p = idom[b];
-            if (p >= 0 && p < nBlocks && p != b) {
-                if (children[p] == null) { children[p] = new List<int>(); }
-                children[p].Add(b);
-            }
+    private static ulong[] ComputeCandLiveInSingleWord(
+        MirFunc fn, int nBlocks, bool[] reachable, int[] candIdx, int nLocals,
+        int m, SsaWorkState ws, out int totalCandDefs
+    ) {
+        ulong[] useBits = ws.UseBits1;
+        ulong[] defBits = ws.DefBits1;
+        ulong[] liveInBits = ws.LiveInBits1;
+        for (int k = 0; k < m; k = k + 1) {
+            ws.DefHead[k] = -1;
+            ws.DefLastBlk[k] = -1;
+            ws.SkipCand[k] = false;
         }
-        return children;
-    }
-
-    private static List<int>[] ComputeDominanceFrontiers(int nBlocks, bool[] reachable, List<List<int>> preds, int[] idom) {
-        List<int>[] df = new List<int>[nBlocks];
-        for (int b = 0; b < nBlocks; b = b + 1) {
-            if (!reachable[b]) { continue; }
-            List<int> ps = preds[b];
-            if (ps.Count < 2) { continue; }
-            for (int i = 0; i < ps.Count; i = i + 1) {
-                int runner = ps[i];
-                int guard = 0;
-                while (runner >= 0 && runner != idom[b] && guard < nBlocks) {
-                    if (df[runner] == null) { df[runner] = new List<int>(); }
-                    MirSsaPass.AddUniqueInt(df[runner], b);
-                    if (runner == 0 || idom[runner] == runner) { break; }
-                    runner = idom[runner];
-                    guard = guard + 1;
-                }
-            }
-        }
-        return df;
-    }
-
-    private static void AddUniqueInt(List<int> list, int val) {
-        for (int i = 0; i < list.Count; i = i + 1) {
-            if (list[i] == val) { return; }
-        }
-        list.Add(val);
-    }
-
-    private static ulong[] ComputeCandLiveInSingleWord(MirFunc fn, int nBlocks, bool[] reachable, int[] candIdx) {
-        ulong[] useBits = new ulong[nBlocks];
-        ulong[] defBits = new ulong[nBlocks];
-        ulong[] liveInBits = new ulong[nBlocks];
-        int nLocals = candIdx.Length;
+        ws.DefEdgeCount = 0;
+        totalCandDefs = 0;
 
         for (int b = 0; b < nBlocks; b = b + 1) {
-            if (!reachable[b]) { continue; }
+            liveInBits[b] = 0UL;
+            if (!reachable[b]) {
+                useBits[b] = 0UL;
+                defBits[b] = 0UL;
+                continue;
+            }
             MirBlock blk = fn.Blocks[b];
             ulong u = 0UL;
             ulong d = 0UL;
             for (int i = 0; i < blk.Insts.Count; i = i + 1) {
                 MirInst inst = blk.Insts[i];
                 if (inst.SrcA >= 0 && inst.SrcA < nLocals && candIdx[inst.SrcA] >= 0) {
-                    ulong m = 1UL << candIdx[inst.SrcA];
-                    if ((d & m) == 0UL) { u = u | m; }
+                    ulong km = 1UL << candIdx[inst.SrcA];
+                    if ((d & km) == 0UL) { u = u | km; }
                 }
                 if (inst.SrcB >= 0 && inst.SrcB < nLocals && candIdx[inst.SrcB] >= 0) {
-                    ulong m = 1UL << candIdx[inst.SrcB];
-                    if ((d & m) == 0UL) { u = u | m; }
+                    ulong km = 1UL << candIdx[inst.SrcB];
+                    if ((d & km) == 0UL) { u = u | km; }
                 }
                 if (inst.SrcC >= 0 && inst.SrcC < nLocals && candIdx[inst.SrcC] >= 0) {
-                    ulong m = 1UL << candIdx[inst.SrcC];
-                    if ((d & m) == 0UL) { u = u | m; }
+                    ulong km = 1UL << candIdx[inst.SrcC];
+                    if ((d & km) == 0UL) { u = u | km; }
                 }
                 if (MirSsaPass.HasArgPoolLocals(inst.Op, inst.ArgLen)) {
                     for (int a = 0; a < inst.ArgLen; a = a + 1) {
                         int al = fn.ArgPool[inst.ArgStart + a];
                         if (al >= 0 && al < nLocals && candIdx[al] >= 0) {
-                            ulong m = 1UL << candIdx[al];
-                            if ((d & m) == 0UL) { u = u | m; }
+                            ulong km = 1UL << candIdx[al];
+                            if ((d & km) == 0UL) { u = u | km; }
                         }
                     }
                 }
                 if (inst.DstLocal >= 0 && inst.DstLocal < nLocals && candIdx[inst.DstLocal] >= 0) {
-                    d = d | (1UL << candIdx[inst.DstLocal]);
+                    int dk = candIdx[inst.DstLocal];
+                    d = d | (1UL << dk);
+                    totalCandDefs = totalCandDefs + 1;
+                    if (ws.DefLastBlk[dk] != b) {
+                        ws.DefLastBlk[dk] = b;
+                        int de = ws.DefEdgeCount;
+                        if (de >= ws.DefBlk.Length) { ws.GrowDefEdges(de + 1); }
+                        ws.DefBlk[de] = b;
+                        ws.DefNext[de] = ws.DefHead[dk];
+                        ws.DefHead[dk] = de;
+                        ws.DefEdgeCount = de + 1;
+                    }
                 }
             }
             MirTerm t = blk.Term;
             if (t.Kind == MirTermKind.Branch || t.Kind == MirTermKind.Switch) {
                 if (t.CondLocal >= 0 && t.CondLocal < nLocals && candIdx[t.CondLocal] >= 0) {
-                    ulong m = 1UL << candIdx[t.CondLocal];
-                    if ((d & m) == 0UL) { u = u | m; }
+                    ulong km = 1UL << candIdx[t.CondLocal];
+                    if ((d & km) == 0UL) { u = u | km; }
                 }
             } else if (t.Kind == MirTermKind.Return || t.Kind == MirTermKind.Throw) {
                 if (t.RetLocal >= 0 && t.RetLocal < nLocals && candIdx[t.RetLocal] >= 0) {
-                    ulong m = 1UL << candIdx[t.RetLocal];
-                    if ((d & m) == 0UL) { u = u | m; }
+                    ulong km = 1UL << candIdx[t.RetLocal];
+                    if ((d & km) == 0UL) { u = u | km; }
                 }
             } else if (t.Kind == MirTermKind.Invoke) {
                 for (int a = 0; a < t.ArgLen; a = a + 1) {
                     int al = fn.ArgPool[t.ArgStart + a];
                     if (al >= 0 && al < nLocals && candIdx[al] >= 0) {
-                        ulong m = 1UL << candIdx[al];
-                        if ((d & m) == 0UL) { u = u | m; }
+                        ulong km = 1UL << candIdx[al];
+                        if ((d & km) == 0UL) { u = u | km; }
                     }
                 }
                 if (t.RetLocal >= 0 && t.RetLocal < nLocals && candIdx[t.RetLocal] >= 0) {
@@ -916,12 +1298,21 @@ public class MirSsaPass {
         return liveInBits;
     }
 
-    private static ulong[] ComputeCandLiveInBits(MirFunc fn, int nBlocks, int stride, bool[] reachable, int[] candIdx) {
+    private static ulong[] ComputeCandLiveInBits(
+        MirFunc fn, int nBlocks, int stride, bool[] reachable, int[] candIdx, int nLocals,
+        int m, SsaWorkState ws, out int totalCandDefs
+    ) {
         int totalWords = nBlocks * stride;
         ulong[] useBits = new ulong[totalWords];
         ulong[] defBits = new ulong[totalWords];
         ulong[] liveInBits = new ulong[totalWords];
-        int nLocals = candIdx.Length;
+        for (int k = 0; k < m; k = k + 1) {
+            ws.DefHead[k] = -1;
+            ws.DefLastBlk[k] = -1;
+            ws.SkipCand[k] = false;
+        }
+        ws.DefEdgeCount = 0;
+        totalCandDefs = 0;
 
         for (int b = 0; b < nBlocks; b = b + 1) {
             if (!reachable[b]) { continue; }
@@ -940,6 +1331,16 @@ public class MirSsaPass {
                 if (inst.DstLocal >= 0 && inst.DstLocal < nLocals && candIdx[inst.DstLocal] >= 0) {
                     int dk = candIdx[inst.DstLocal];
                     defBits[row + (dk >> 6)] = defBits[row + (dk >> 6)] | (1UL << (dk & 63));
+                    totalCandDefs = totalCandDefs + 1;
+                    if (ws.DefLastBlk[dk] != b) {
+                        ws.DefLastBlk[dk] = b;
+                        int de = ws.DefEdgeCount;
+                        if (de >= ws.DefBlk.Length) { ws.GrowDefEdges(de + 1); }
+                        ws.DefBlk[de] = b;
+                        ws.DefNext[de] = ws.DefHead[dk];
+                        ws.DefHead[dk] = de;
+                        ws.DefEdgeCount = de + 1;
+                    }
                 }
             }
             MirTerm t = blk.Term;
@@ -1027,6 +1428,7 @@ public class MirSsaPass {
     private static void RenameBlock(
         MirFunc fn,
         int b,
+        int origN,
         bool[] reachable,
         int[] candIdx,
         int[] curVer,
@@ -1034,15 +1436,15 @@ public class MirSsaPass {
         int[] trailPrev,
         ref int trailTop,
         List<PhiPlacement>[] phisByBlock,
-        List<int>[] domChildren
+        int[] domHead,
+        int[] domNext
     ) {
         if (!reachable[b]) { return; }
-        int origN = candIdx.Length;
         int savedTop = trailTop;
 
         // 1. Allocate SSA versions for Phis at top of block `b`.
         List<PhiPlacement> bps = phisByBlock[b];
-        if (bps != null) {
+        if (bps != null && bps.Count > 0) {
             for (int p = 0; p < bps.Count; p = p + 1) {
                 PhiPlacement pp = bps[p];
                 MirLocal origLoc = fn.Locals[pp.OrigLocal];
@@ -1064,13 +1466,27 @@ public class MirSsaPass {
         MirBlock blk = fn.Blocks[b];
         for (int i = 0; i < blk.Insts.Count; i = i + 1) {
             MirInst inst = blk.Insts[i];
-            inst.SrcA = MirSsaPass.MapUse(inst.SrcA, origN, candIdx, curVer);
-            inst.SrcB = MirSsaPass.MapUse(inst.SrcB, origN, candIdx, curVer);
-            inst.SrcC = MirSsaPass.MapUse(inst.SrcC, origN, candIdx, curVer);
+            bool changed = false;
+            if (inst.SrcA >= 0 && inst.SrcA < origN) {
+                int ka = candIdx[inst.SrcA];
+                if (ka >= 0 && curVer[ka] != inst.SrcA) { inst.SrcA = curVer[ka]; changed = true; }
+            }
+            if (inst.SrcB >= 0 && inst.SrcB < origN) {
+                int kb = candIdx[inst.SrcB];
+                if (kb >= 0 && curVer[kb] != inst.SrcB) { inst.SrcB = curVer[kb]; changed = true; }
+            }
+            if (inst.SrcC >= 0 && inst.SrcC < origN) {
+                int kc = candIdx[inst.SrcC];
+                if (kc >= 0 && curVer[kc] != inst.SrcC) { inst.SrcC = curVer[kc]; changed = true; }
+            }
             if (MirSsaPass.HasArgPoolLocals(inst.Op, inst.ArgLen)) {
                 for (int a = 0; a < inst.ArgLen; a = a + 1) {
                     int idx = inst.ArgStart + a;
-                    fn.ArgPool[idx] = MirSsaPass.MapUse(fn.ArgPool[idx], origN, candIdx, curVer);
+                    int al = fn.ArgPool[idx];
+                    if (al >= 0 && al < origN) {
+                        int kal = candIdx[al];
+                        if (kal >= 0 && curVer[kal] != al) { fn.ArgPool[idx] = curVer[kal]; }
+                    }
                 }
             }
             if (inst.DstLocal >= 0 && inst.DstLocal < origN && candIdx[inst.DstLocal] >= 0) {
@@ -1086,34 +1502,50 @@ public class MirSsaPass {
                 trailPrev[trailTop] = curVer[ck];
                 trailTop = trailTop + 1;
                 curVer[ck] = newDst;
+                changed = true;
             }
-            blk.Insts[i] = inst;
+            if (changed) {
+                blk.Insts[i] = inst;
+            }
         }
 
         // 3. Rename terminator uses.
         MirTerm term = blk.Term;
+        bool termChanged = false;
         if (term.Kind == MirTermKind.Branch || term.Kind == MirTermKind.Switch) {
-            term.CondLocal = MirSsaPass.MapUse(term.CondLocal, origN, candIdx, curVer);
+            if (term.CondLocal >= 0 && term.CondLocal < origN) {
+                int kc = candIdx[term.CondLocal];
+                if (kc >= 0 && curVer[kc] != term.CondLocal) { term.CondLocal = curVer[kc]; termChanged = true; }
+            }
         } else if (term.Kind == MirTermKind.Return || term.Kind == MirTermKind.Throw) {
-            term.RetLocal = MirSsaPass.MapUse(term.RetLocal, origN, candIdx, curVer);
+            if (term.RetLocal >= 0 && term.RetLocal < origN) {
+                int kr = candIdx[term.RetLocal];
+                if (kr >= 0 && curVer[kr] != term.RetLocal) { term.RetLocal = curVer[kr]; termChanged = true; }
+            }
         } else if (term.Kind == MirTermKind.Invoke) {
             for (int a = 0; a < term.ArgLen; a = a + 1) {
                 int idx = term.ArgStart + a;
-                fn.ArgPool[idx] = MirSsaPass.MapUse(fn.ArgPool[idx], origN, candIdx, curVer);
+                int al = fn.ArgPool[idx];
+                if (al >= 0 && al < origN) {
+                    int kal = candIdx[al];
+                    if (kal >= 0 && curVer[kal] != al) { fn.ArgPool[idx] = curVer[kal]; }
+                }
             }
         }
-        blk.Term = term;
+        if (termChanged) {
+            blk.Term = term;
+        }
 
         // 4. Fill Phi incoming edges for all successors of `b`.
         MirSsaPass.FillSuccPhis(fn, b, term, phisByBlock, curVer);
 
-        // 5. Recurse on dominator-tree children.
-        List<int> ch = domChildren[b];
-        if (ch != null) {
-            for (int i = 0; i < ch.Count; i = i + 1) {
-                MirSsaPass.RenameBlock(
-                    fn, ch[i], reachable, candIdx, curVer, trailCand, trailPrev, ref trailTop, phisByBlock, domChildren);
-            }
+        // 5. Recurse on dominator-tree children via flat linked list.
+        int child = domHead[b];
+        while (child >= 0) {
+            MirSsaPass.RenameBlock(
+                fn, child, origN, reachable, candIdx, curVer, trailCand, trailPrev, ref trailTop,
+                phisByBlock, domHead, domNext);
+            child = domNext[child];
         }
 
         // 6. Pop versions pushed in block `b`.
@@ -1121,12 +1553,6 @@ public class MirSsaPass {
             trailTop = trailTop - 1;
             curVer[trailCand[trailTop]] = trailPrev[trailTop];
         }
-    }
-
-    private static int MapUse(int loc, int origN, int[] candIdx, int[] curVer) {
-        if (loc < 0 || loc >= origN) { return loc; }
-        int k = candIdx[loc];
-        return k >= 0 ? curVer[k] : loc;
     }
 
     private static void FillSuccPhis(
@@ -1161,7 +1587,7 @@ public class MirSsaPass {
     ) {
         if (succBlk < 0 || succBlk >= phisByBlock.Length) { return; }
         List<PhiPlacement> bps = phisByBlock[succBlk];
-        if (bps == null) { return; }
+        if (bps == null || bps.Count == 0) { return; }
         for (int i = 0; i < bps.Count; i = i + 1) {
             PhiPlacement pp = bps[i];
             bool dup = false;

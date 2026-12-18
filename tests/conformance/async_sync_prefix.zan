@@ -1,0 +1,144 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+
+// 验证 AsyncLowerPass 同步前缀早退零分配与死参数裁剪：
+// 1. 有 await 的 async 函数在首个 await 前命中缓存/守卫早退（void / bool / int / string / >8B struct + out 参数）；
+// 2. 未命中时平滑落入慢路径并把前缀里算出的 ARC 局部变量移交到 ZCOF 帧跨 await 存活；
+// 3. 同步前缀抛异常时惰性分配 faulted 帧并正确释放前缀局部 ARC 对象（零泄漏）；
+// 4. 未使用的参数不占帧槽且不影响正常运行。
+struct BigPair {
+    public long a;
+    public long b;
+    public long c;
+
+    public BigPair(long a, long b, long c) {
+        this.a = a;
+        this.b = b;
+        this.c = c;
+    }
+}
+
+class CacheBox {
+    Dictionary<string, int> map;
+
+    public CacheBox() {
+        this.map = new Dictionary<string, int>();
+        this.map["hit0"] = 0;
+        this.map["hit1"] = 1;
+        this.map["hit42"] = 42;
+    }
+
+    public bool TryGet(string key, out int val) {
+        return this.map.TryGetValue(key, out val);
+    }
+
+    public async Task<int> GetOrFetchAsync(string key, int unusedParam, string tag) {
+        if (key == "throw") {
+            string tmp = "boom-" + tag;
+            throw new InvalidOperationException(tmp);
+        }
+        int cached = 0;
+        if (this.TryGet(key, out cached)) {
+            return cached;
+        }
+        string prefix = tag + ":" + key;
+        await Task.Delay(1);
+        return prefix.Length;
+    }
+
+    public async Task EnsureReadyAsync(bool alreadyReady, int unusedA, long unusedB) {
+        if (alreadyReady) {
+            return;
+        }
+        await Task.Delay(1);
+    }
+
+    public async Task<bool> CheckFlagAsync(int mode) {
+        if (mode == 0) { return false; }
+        if (mode == 1) { return true; }
+        await Task.Delay(1);
+        return mode > 10;
+    }
+
+    public async Task<string> LookupNameAsync(int id, string fallbackPrefix) {
+        if (id == 0) { return null; }
+        if (id == 1) { return "cached-one"; }
+        string built = fallbackPrefix + "-" + Convert.ToString(id);
+        await Task.Delay(1);
+        return built;
+    }
+
+    public async Task<BigPair> GetPairAsync(bool fast, long x) {
+        if (fast) {
+            return new BigPair(x, x + 1L, x + 2L);
+        }
+        long y = x * 10L;
+        await Task.Delay(1);
+        return new BigPair(y, y + 1L, y + 2L);
+    }
+
+    // 慢路径含 try/catch/finally（origEhCount > 0）时，同步前缀仍走零分配早退，
+    // 未命中时跨 slowBridge 移交前缀 ARC 局部并在 catch/finally 中正确使用。
+    public async Task<string> FetchWithEhSlowPath(string key, string fallback, List<string> trace) {
+        if (key == null || key.Length == 0) {
+            return "empty";
+        }
+        string label = fallback + ":" + key;
+        try {
+            await Task.Delay(1);
+            if (key == "fail") {
+                throw new InvalidOperationException("slow-fail");
+            }
+            return "ok-" + label;
+        } catch (InvalidOperationException ex) {
+            return "caught-" + label + "-" + ex.Message;
+        } finally {
+            trace.Add("fin:" + key);
+        }
+    }
+}
+
+class Program {
+    static async void Main() {
+        CacheBox box = new CacheBox();
+        int r0 = await box.GetOrFetchAsync("hit0", 99, "t");
+        int r1 = await box.GetOrFetchAsync("hit1", 99, "t");
+        int r42 = await box.GetOrFetchAsync("hit42", 99, "t");
+        int rMiss = await box.GetOrFetchAsync("miss", 99, "slow");
+        Console.WriteLine("int=" + Convert.ToString(r0) + "," + Convert.ToString(r1) + "," + Convert.ToString(r42) + "," + Convert.ToString(rMiss));
+
+        string caught = "none";
+        try {
+            int rThrow = await box.GetOrFetchAsync("throw", 0, "err");
+            caught = Convert.ToString(rThrow);
+        } catch (InvalidOperationException ex) {
+            caught = ex.Message;
+        }
+        Console.WriteLine("throw=" + caught);
+
+        await box.EnsureReadyAsync(true, 1, 2L);
+        await box.EnsureReadyAsync(false, 1, 2L);
+        Console.WriteLine("void=ok");
+
+        bool b0 = await box.CheckFlagAsync(0);
+        bool b1 = await box.CheckFlagAsync(1);
+        bool b2 = await box.CheckFlagAsync(20);
+        Console.WriteLine("bool=" + (b0 ? "1" : "0") + "," + (b1 ? "1" : "0") + "," + (b2 ? "1" : "0"));
+
+        string s0 = await box.LookupNameAsync(0, "p");
+        string s1 = await box.LookupNameAsync(1, "p");
+        string s2 = await box.LookupNameAsync(7, "slow");
+        Console.WriteLine("str=" + (s0 == null ? "null" : s0) + "," + s1 + "," + s2);
+
+        BigPair pFast = await box.GetPairAsync(true, 5L);
+        BigPair pSlow = await box.GetPairAsync(false, 3L);
+        Console.WriteLine("pair=" + Convert.ToString(pFast.a) + ":" + Convert.ToString(pFast.c) + "," + Convert.ToString(pSlow.a) + ":" + Convert.ToString(pSlow.c));
+
+        List<string> trace = new List<string>();
+        string eh0 = await box.FetchWithEhSlowPath("", "fb", trace);
+        string eh1 = await box.FetchWithEhSlowPath("good", "fb", trace);
+        string eh2 = await box.FetchWithEhSlowPath("fail", "fb", trace);
+        Console.WriteLine("eh=" + eh0 + "|" + eh1 + "|" + eh2 + "|fin=" + Convert.ToString(trace.Count));
+    }
+}

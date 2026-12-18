@@ -311,10 +311,45 @@ public class Channel<T> : IDisposable {
     }
 
     // 异步写入一项。
+    // 无界或缓冲区未满且未取消时走同步零分配快路径直接返回 Task<bool> 单例；
     // 若有界通道已满，协程将真正挂起在调度器上，直到消费者取走数据让出空位。
-    // 若通道已关闭，则返回 false。
-    public async bool Write(T item) {
+    // 若通道已关闭，则返回 false；默认感知当前协程作用域的隐式取消。
+    public Task<bool> Write(T item) {
+        if (!TaskTree.IsCurrentCancelled()) {
+            nint m = this.mtx;
+            if (m == 0) {
+                return Task.FromResult(false);
+            }
+            Mutex.Lock(m);
+            if (this.disposed) {
+                Mutex.Unlock(m);
+                return Task.FromResult(false);
+            }
+            if (this.isClosed) {
+                AsyncGate wgClose = (this.writeWaiters > 0) ? this.writeGate : null;
+                Mutex.Unlock(m);
+                if (wgClose != null) { wgClose.Signal(); }
+                return Task.FromResult(false);
+            }
+            if (this.capacity == 0 || this.count < this.capacity) {
+                this.PushLocked(item);
+                AsyncGate rg = (this.readWaiters > 0) ? this.readGate : null;
+                AsyncGate swSingle = null;
+                List<AsyncGate> swList = null;
+                this.TakeSelectWaitersLocked(out swSingle, out swList);
+                Mutex.Unlock(m);
+                if (rg != null) { rg.Signal(); }
+                this.SignalSelectWaiters(swSingle, swList, false);
+                return Task.FromResult(true);
+            }
+            Mutex.Unlock(m);
+        }
+        return this.WriteSlow(item);
+    }
+
+    private async Task<bool> WriteSlow(T item) {
         while (true) {
+            TaskTree.ThrowIfCurrentCancelled();
             nint m = this.mtx;
             if (m == 0) {
                 return false;
@@ -391,10 +426,47 @@ public class Channel<T> : IDisposable {
     }
 
     // 异步读取一项。
+    // 缓冲区有数据或通道已关闭且未取消时走同步零分配快路径直接返回 Task<bool> 单例；
     // 若缓冲区为空且通道未关闭，协程挂起等待生产者投递。
-    // 若通道关闭且缓冲区排空，返回 false；正常读到项返回 true。
-    public async bool Read(out T item) {
+    // 若通道关闭且缓冲区排空，返回 false；正常读到项返回 true；默认感知隐式作用域取消。
+    public Task<bool> Read(out T item) {
+        if (!TaskTree.IsCurrentCancelled()) {
+            nint m = this.mtx;
+            if (m == 0) {
+                item = this.defaultVal;
+                return Task.FromResult(false);
+            }
+            Mutex.Lock(m);
+            if (this.disposed) {
+                Mutex.Unlock(m);
+                item = this.defaultVal;
+                return Task.FromResult(false);
+            }
+            if (this.count > 0) {
+                item = this.PopLocked();
+                AsyncGate wg = (this.capacity > 0 && this.writeWaiters > 0) ? this.writeGate : null;
+                Mutex.Unlock(m);
+                if (wg != null) { wg.Signal(); }
+                return Task.FromResult(true);
+            }
+            if (this.isClosed) {
+                item = this.defaultVal;
+                AsyncGate rgClose = (this.readWaiters > 0) ? this.readGate : null;
+                Mutex.Unlock(m);
+                if (rgClose != null) { rgClose.Signal(); }
+                return Task.FromResult(false);
+            }
+            Mutex.Unlock(m);
+        }
+        return this.ReadSlow(out item);
+    }
+
+    private async Task<bool> ReadSlow(out T item) {
         while (true) {
+            if (TaskTree.IsCurrentCancelled()) {
+                item = this.defaultVal;
+                throw new OperationCanceledException("The operation was canceled.");
+            }
             nint m = this.mtx;
             if (m == 0) {
                 item = this.defaultVal;

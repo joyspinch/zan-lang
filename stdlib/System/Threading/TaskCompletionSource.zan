@@ -29,70 +29,91 @@ public class TaskCompletionSource<T> : IDisposable {
         }
     }
 
+    private static async Task<T> CompletedValue(T value) {
+        return value;
+    }
+
     // 将底层操作转换为可 await 的 Task<T>。
+    // 快路径：若已完成且无异常，直接走零 await 快路径（复用永生单例或无锁完成帧），
+    // 免去异步状态机帧与 Gate 分配。
     // 多等待者安全：每个等待者在锁下登记一把私有门，完成方持锁快照并清空
     // 登记列表、解锁后逐个唤醒——旧实现全部等待者共用单门且完成只 Signal
     // 一次，N 个挂起者只有一个被唤醒拿到结果，其余永久挂死；登记与挂起之间
     // 的窗口由私有门的暂存信号语义兜住（唤醒后锁下重查完成标志）。
     // TCS 已 Close 且未完成时抛异常（此前会永久挂死）。
-    public async Task<T> Task {
+    public Task<T> Task {
         get {
-            Gate mine = null;
-            bool waiting = false;
-            bool wasClosed = false;
+            bool fastOk = false;
+            T fastVal = default;
             lock (this) {
-                if (!this.isCompleted) {
-                    if (!this.closed) {
-                        mine = new Gate();
-                        this.waiters.Add(mine);
-                        waiting = true;
-                    } else {
-                        wasClosed = true;
-                    }
+                if (this.isCompleted && this.error == null) {
+                    fastOk = true;
+                    fastVal = this.result;
                 }
             }
-            if (mine != null) {
-                try {
-                    while (waiting) {
-                        await mine.Wait();
-                        lock (this) {
-                            if (this.isCompleted) {
-                                waiting = false;
-                            } else if (this.closed) {
-                                waiting = false;
-                                wasClosed = true;
-                            }
-                        }
-                    }
-                } finally {
-                    lock (this) {
-                        if (this.waiters != null) {
-                            for (int i = 0; i < this.waiters.Count; i = i + 1) {
-                                if (this.waiters[i] == mine) {
-                                    this.waiters.RemoveAt(i);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    mine.Close();
-                }
+            if (fastOk) {
+                return TaskCompletionSource<T>.CompletedValue(fastVal);
             }
-            Exception err = null;
-            lock (this) {
-                if (!this.isCompleted) {
-                    wasClosed = true;
-                } else if (this.error != null) {
-                    err = this.error;
-                } else {
-                    return this.result;
-                }
-            }
-            if (wasClosed) {
-                throw new Exception("TaskCompletionSource was closed before completion.");
-            }
-            throw err;
+            return this.WaitTaskAsync();
         }
+    }
+
+    private async Task<T> WaitTaskAsync() {
+        Gate mine = null;
+        bool waiting = false;
+        bool wasClosed = false;
+        lock (this) {
+            if (!this.isCompleted) {
+                if (!this.closed) {
+                    mine = new Gate();
+                    this.waiters.Add(mine);
+                    waiting = true;
+                } else {
+                    wasClosed = true;
+                }
+            }
+        }
+        if (mine != null) {
+            try {
+                while (waiting) {
+                    await mine.Wait();
+                    lock (this) {
+                        if (this.isCompleted) {
+                            waiting = false;
+                        } else if (this.closed) {
+                            waiting = false;
+                            wasClosed = true;
+                        }
+                    }
+                }
+            } finally {
+                lock (this) {
+                    if (this.waiters != null) {
+                        for (int i = 0; i < this.waiters.Count; i = i + 1) {
+                            if (this.waiters[i] == mine) {
+                                this.waiters.RemoveAt(i);
+                                break;
+                            }
+                        }
+                    }
+                }
+                mine.Close();
+            }
+        }
+        Exception err = null;
+        lock (this) {
+            if (!this.isCompleted) {
+                wasClosed = true;
+            } else if (this.error != null) {
+                err = this.error;
+            } else {
+                return this.result;
+            }
+        }
+        if (wasClosed) {
+            throw new Exception("TaskCompletionSource was closed before completion.");
+        }
+        throw err;
     }
 
     // 须持锁调用：取走全部登记的私有等待门并重置登记列表。

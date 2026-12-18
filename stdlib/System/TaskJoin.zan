@@ -127,30 +127,53 @@ public class TaskJoin {
     // 为单个异步协程提供带超时的等待门面。
     // 至多等待 timeoutMs 毫秒：若任务在超时前完成，返回 true；
     // 若超时到期而任务未完成，自动调用 Task.Cancel(handle) 级联取消该任务并返回 false。
-    // timeoutMs <= 0 时退化为永久等待。
+    // timeoutMs <= 0 时退化为永久等待；感知当前协程作用域的隐式取消信号。
     public static async bool WithTimeout(long handle, int timeoutMs) {
         if (handle == 0) { return true; }
         if (Task.IsDone(handle) != 0) { return true; }
+        if (TaskTree.IsCurrentCancelled()) {
+            Task.Cancel(handle);
+            TaskTree.ThrowIfCurrentCancelled();
+        }
         if (timeoutMs <= 0) {
-            List<long> single = new List<long>();
-            single.Add(handle);
-            await TaskJoin.WhenAll(single);
+            await Task.HandleToTask(handle);
             return true;
         }
 
         long timerH = Task.Spawn(TaskJoin.DelayHelper(timeoutMs));
         try {
+            long entry = Task.JoinNew(2, 1);
+            if (entry != 0) {
+                try {
+                    Task.JoinBind(entry, handle, 0);
+                    Task.JoinBind(entry, timerH, 1);
+                } catch {
+                    Task.JoinCancel(entry);
+                    throw;
+                }
+                int r = await Task.JoinWaitOwned(entry);
+                if (r != 2) {
+                    if (Task.IsDone(handle) != 0) {
+                        Task.Cancel(timerH);
+                        return true;
+                    }
+                    Task.Cancel(handle);
+                    Task.Cancel(timerH);
+                    TaskTree.ThrowIfCurrentCancelled();
+                    return false;
+                }
+            }
             List<long> waitBoth = new List<long>();
             waitBoth.Add(handle);
             waitBoth.Add(timerH);
-            int winner = await TaskJoin.WhenAny(waitBoth);
+            int winner = await TaskJoin.WhenAnyPoll(waitBoth);
             if (winner == 0) {
                 Task.Cancel(timerH);
                 return true;
-            } else {
-                Task.Cancel(handle);
-                return false;
             }
+            Task.Cancel(handle);
+            TaskTree.ThrowIfCurrentCancelled();
+            return false;
         } catch {
             Task.Cancel(timerH);
             throw;

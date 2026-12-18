@@ -51,6 +51,20 @@ public partial class MirCodegen {
                 }
                 return false;
 
+            default:
+                break;
+        }
+        if (this.TryEmitAsyncSocketIntrinsic(kind, dstLocal, argStart, argLen)) {
+            return true;
+        }
+        if (this.TryEmitAsyncJoinIntrinsic(kind, dstLocal, argStart, argLen)) {
+            return true;
+        }
+        return this.TryEmitAsyncTaskHandleIntrinsic(kind, dstLocal, argStart, argLen);
+    }
+
+    private bool TryEmitAsyncSocketIntrinsic(IntrinsicKind kind, int dstLocal, int argStart, int argLen) {
+        switch (kind) {
             case IntrinsicKind.TaskSocketWait:
                 if (argLen >= 2) {
                     nint fdVal = this.LoadArgAsI64(argStart, 0);
@@ -131,6 +145,13 @@ public partial class MirCodegen {
                 }
                 return false;
 
+            default:
+                return false;
+        }
+    }
+
+    private bool TryEmitAsyncJoinIntrinsic(IntrinsicKind kind, int dstLocal, int argStart, int argLen) {
+        switch (kind) {
             case IntrinsicKind.TaskJoinNew:
                 if (argLen >= 2) {
                     int nLoc = this.curFunc.ArgPool[argStart];
@@ -210,10 +231,42 @@ public partial class MirCodegen {
                 }
                 return false;
 
+            default:
+                return false;
+        }
+    }
+
+    private bool TryEmitAsyncTaskHandleIntrinsic(IntrinsicKind kind, int dstLocal, int argStart, int argLen) {
+        switch (kind) {
             case IntrinsicKind.TaskFromResult:
                 if (argLen >= 1) {
                     int valLocal = this.curFunc.ArgPool[argStart];
                     int valTid = this.curFunc.Locals[valLocal].TypeId;
+                    int unrefTid = this.mir.Types.UnwrapRef(valTid);
+                    if (unrefTid == this.mir.Types.TypeBool) {
+                        nint rawBool = this.CoerceValue(this.LoadLocal(valLocal), valTid, this.mir.Types.TypeBool);
+                        nint boolTask = this.asyncCg.EmitCompletedBoolTaskPtr(this.builder, rawBool);
+                        if (dstLocal >= 0) {
+                            this.StoreLocalRaw(dstLocal, boolTask, this.curFunc.Locals[dstLocal].TypeId);
+                        }
+                        return true;
+                    }
+                    if (unrefTid == this.mir.Types.TypeI32 || unrefTid == this.mir.Types.TypeI64) {
+                        nint valI64 = this.CoerceValue(this.LoadLocal(valLocal), valTid, this.mir.Types.TypeI64);
+                        nint intTask = this.asyncCg.EmitTaskFromSmallInt(this.builder, valI64);
+                        if (dstLocal >= 0) {
+                            this.StoreLocalRaw(dstLocal, intTask, this.curFunc.Locals[dstLocal].TypeId);
+                        }
+                        return true;
+                    }
+                    if (this.IsTaskArcResultType(valTid)) {
+                        nint rawRef = this.LoadLocal(valLocal);
+                        nint refTask = this.asyncCg.EmitTaskFromRef(this.builder, rawRef, true);
+                        if (dstLocal >= 0) {
+                            this.StoreLocalRaw(dstLocal, refTask, this.curFunc.Locals[dstLocal].TypeId);
+                        }
+                        return true;
+                    }
                     int ptrSize = this.mir.Target != null ? this.mir.Target.PointerSize() : 8;
                     int valSize = MirGenericBuilder.ComputeTypeSize(this.mir, valTid, ptrSize);
                     this.EmitArcRetain(valLocal);
@@ -375,6 +428,43 @@ public partial class MirCodegen {
     }
 
     private void EmitAsyncFrameAllocInst(MirInst inst) {
+        if (inst.SymId == -2 && inst.FieldIdx == 0) {
+            nint completed = this.asyncCg.EmitCompletedVoidTaskPtr();
+            if (inst.DstLocal >= 0) {
+                this.StoreLocalRaw(inst.DstLocal, completed, this.curFunc.Locals[inst.DstLocal].TypeId);
+            }
+            return;
+        }
+        if (inst.SymId == -3 && inst.FieldIdx == 0) {
+            nint boolVal = inst.SrcA >= 0
+                ? this.CoerceValue(this.LoadLocal(inst.SrcA), this.curFunc.Locals[inst.SrcA].TypeId, this.mir.Types.TypeBool)
+                : this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false);
+            nint completed = this.asyncCg.EmitCompletedBoolTaskPtr(this.builder, boolVal);
+            if (inst.DstLocal >= 0) {
+                this.StoreLocalRaw(inst.DstLocal, completed, this.curFunc.Locals[inst.DstLocal].TypeId);
+            }
+            return;
+        }
+        if (inst.SymId == -4 && inst.FieldIdx == 0) {
+            nint intVal = inst.SrcA >= 0
+                ? this.CoerceValue(this.LoadLocal(inst.SrcA), this.curFunc.Locals[inst.SrcA].TypeId, this.mir.Types.TypeI64)
+                : this.ctx.ConstInt(this.ctx.Int64Type(), 0UL, false);
+            nint completed = this.asyncCg.EmitTaskFromSmallInt(this.builder, intVal);
+            if (inst.DstLocal >= 0) {
+                this.StoreLocalRaw(inst.DstLocal, completed, this.curFunc.Locals[inst.DstLocal].TypeId);
+            }
+            return;
+        }
+        if (inst.SymId == -5 && inst.FieldIdx == 0) {
+            nint refVal = inst.SrcA >= 0
+                ? this.LoadLocal(inst.SrcA)
+                : this.ctx.ConstPointerNull(this.ctx.PtrType());
+            nint completed = this.asyncCg.EmitTaskFromRef(this.builder, refVal, false);
+            if (inst.DstLocal >= 0) {
+                this.StoreLocalRaw(inst.DstLocal, completed, this.curFunc.Locals[inst.DstLocal].TypeId);
+            }
+            return;
+        }
         nint resumeFnVal = 0;
         if (inst.SymId >= 0 && inst.SymId < this.funcDecls.Count) {
             resumeFnVal = this.funcDecls[inst.SymId].FnVal;
@@ -635,7 +725,11 @@ public partial class MirCodegen {
                     }
                 }
             }
-            this.asyncCg.EmitComplete(this.builder, frame, 1, 0);
+            if ((inst.Flags & MirInstFlags.AsyncCompleteFresh()) != 0) {
+                this.asyncCg.EmitCompleteFreshOk(this.builder, frame);
+            } else {
+                this.asyncCg.EmitComplete(this.builder, frame, 1, 0);
+            }
         } else {
             nint excVal = inst.SrcB >= 0 ? this.LoadLocal(inst.SrcB) : 0;
             this.asyncCg.EmitComplete(this.builder, frame, 2, excVal);

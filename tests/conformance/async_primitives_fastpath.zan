@@ -1,0 +1,144 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+
+// 覆盖异步原语零分配快路径与事件驱动取消等待：
+// 1. AsyncLock.Enter() 无竞争快路径 + Enter(timeoutMs) 零超时/超时/中途唤醒；
+// 2. AsyncRwLock.EnterRead()/EnterWrite() 无竞争快路径；
+// 3. Channel.Write/Read 与 ChannelAsyncEnumerator.MoveNextAsync 零分配快路径；
+// 4. TaskGroup.WaitAll 空组/已完成快路径；
+// 5. CancellationToken.WaitHandle(timeoutMs) 与 Task.Delay(ms, token) 事件驱动零轮询唤醒；
+// 6. Task.WhenAll / Task.WhenAny / Task.WhenAnyIndex 快路径。
+class Program {
+    static async Task ReleaseAfter(AsyncLock lk, int ms) {
+        await Task.Delay(ms);
+        lk.Exit();
+    }
+
+    static async Task CancelAfter(CancellationTokenSource cts, int ms) {
+        await Task.Delay(ms);
+        cts.Cancel();
+    }
+
+    static async Task ProduceDelayed(Channel<int> ch, int v, int ms) {
+        await Task.Delay(ms);
+        await ch.Write(v);
+        ch.Complete();
+    }
+
+    static async Task ShortJob() {
+        await Task.Delay(5);
+    }
+
+    static async void Main() {
+        // 1. AsyncLock fast-path + timed Enter(timeoutMs)
+        using (AsyncLock lk = new AsyncLock()) {
+            await lk.Enter();
+            bool zeroBusy = await lk.Enter(0);
+            bool timedFail = await lk.Enter(15);
+            Task releaser = Program.ReleaseAfter(lk, 15);
+            bool timedOk = await lk.Enter(500);
+            await releaser;
+            if (timedOk) { lk.Exit(); }
+            bool zeroFree = await lk.Enter(0);
+            if (zeroFree) { lk.Exit(); }
+            Console.WriteLine("lock=" + (zeroBusy ? "1" : "0") + "," + (timedFail ? "1" : "0") + "," +
+                (timedOk ? "1" : "0") + "," + (zeroFree ? "1" : "0"));
+        }
+
+        // 2. AsyncRwLock uncontended fast-path
+        using (AsyncRwLock rwl = new AsyncRwLock()) {
+            await rwl.EnterRead();
+            await rwl.EnterRead();
+            int rc = rwl.ReaderCount();
+            rwl.ExitRead();
+            rwl.ExitRead();
+            await rwl.EnterWrite();
+            bool wl = rwl.IsWriteLocked();
+            rwl.ExitWrite();
+            Console.WriteLine("rw=" + Convert.ToString(rc) + "," + (wl ? "1" : "0") + "," + (rwl.IsWriteLocked() ? "1" : "0"));
+        }
+
+        // 3. Channel fast-path + await foreach buffered & async slow-path
+        using (Channel<int> ch = Channel<int>.CreateBounded(4)) {
+            bool w1 = await ch.Write(10);
+            bool w2 = await ch.Write(20);
+            int r1 = 0;
+            bool ok1 = await ch.Read(out r1);
+            await ch.Write(30);
+            Task prod = Program.ProduceDelayed(ch, 40, 10);
+            int sum = 0;
+            await foreach (int x in ch.ReadAllAsync()) {
+                sum = sum + x;
+            }
+            await prod;
+            Console.WriteLine("chan=" + (w1 && w2 && ok1 ? "1" : "0") + "," + Convert.ToString(r1) + "," + Convert.ToString(sum));
+        }
+
+        // 4. TaskGroup empty + already-done fast-path
+        using (TaskGroup tg = new TaskGroup()) {
+            bool emptyOk = await tg.WaitAll();
+            long hDone = Task.Spawn(Program.ShortJob());
+            await Task.HandleToTask(hDone);
+            tg.Add(hDone);
+            bool doneFastOk = await tg.WaitAll();
+            Console.WriteLine("tg=" + (emptyOk ? "1" : "0") + "," + (doneFastOk ? "1" : "0"));
+        }
+
+        // 5. CancellationToken.WaitHandle(timeoutMs) & event-driven Task.Delay(ms, token)
+        using (CancellationTokenSource cts = new CancellationTokenSource()) {
+            CancellationToken tok = cts.Token;
+            bool whZero = await tok.WaitHandle(0);
+            bool whTimeout = await tok.WaitHandle(15);
+            await Task.Delay(0, tok);
+            await Task.Delay(10, CancellationToken.None);
+
+            long t0 = Stopwatch.GetTimestamp();
+            Task canceler = Program.CancelAfter(cts, 15);
+            bool whCancelled = await tok.WaitHandle(5000);
+            double whMs = Stopwatch.GetElapsedTimeMilliseconds(t0);
+            await canceler;
+            bool whFast = await tok.WaitHandle(5000);
+            Console.WriteLine("ct_wh=" + (whZero ? "1" : "0") + "," + (whTimeout ? "1" : "0") + "," +
+                (whCancelled ? "1" : "0") + "," + (whFast ? "1" : "0") + "," + (whMs < 1500.0 ? "1" : "0"));
+        }
+
+        using (CancellationTokenSource cts2 = new CancellationTokenSource()) {
+            long t1 = Stopwatch.GetTimestamp();
+            Task canceler2 = Program.CancelAfter(cts2, 15);
+            bool delayCancelled = false;
+            try {
+                await Task.Delay(5000, cts2.Token);
+            } catch (OperationCanceledException ex) {
+                delayCancelled = true;
+            }
+            double delayMs = Stopwatch.GetElapsedTimeMilliseconds(t1);
+            await canceler2;
+            Console.WriteLine("delay_tok=" + (delayCancelled ? "1" : "0") + "," + (delayMs < 1500.0 ? "1" : "0"));
+        }
+
+        // 6. Task.WhenAll / Task.WhenAny / Task.WhenAnyIndex fast-paths
+        await Task.WhenAll();
+        List<Task> emptyList = new List<Task>();
+        await Task.WhenAll(emptyList);
+        List<Task> oneList = new List<Task>();
+        oneList.Add(Task.CompletedTask);
+        await Task.WhenAll(oneList);
+        int[] emptyRes = await Task.WhenAll<int>();
+        List<Task<int>> emptyTyped = new List<Task<int>>();
+        int[] emptyTypedRes = await Task.WhenAll<int>(emptyTyped);
+
+        TaskCompletionSource<int> pendingTcs = new TaskCompletionSource<int>();
+        Task<int> pending = pendingTcs.Task;
+        Task<int> ready = Task.FromResult(99);
+        Task<int> winner = await Task.WhenAny<int>(pending, ready);
+        int winIdx = await Task.WhenAnyIndex(pending, ready);
+        int winVal = await winner;
+        pendingTcs.SetResult(1);
+        await pending;
+        pendingTcs.Close();
+        Console.WriteLine("when=" + Convert.ToString(emptyRes.Length) + "," + Convert.ToString(emptyTypedRes.Length) + "," +
+            Convert.ToString(winIdx) + "," + Convert.ToString(winVal));
+        Console.WriteLine("ok");
+    }
+}

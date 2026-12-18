@@ -6,6 +6,120 @@ using Zan.Compiler.Sema;
 
 namespace Zan.Compiler.Mir;
 
+internal class ArcOptWorkState {
+    public int[] DefCount;
+    public byte[] LocalFlags;
+    public int[] NullBlock;
+    public byte[] BlkFlags;
+    public ulong[] UseSet1;
+    public ulong[] DefSet1;
+    public ulong[] LiveIn1;
+    public ulong[] LiveOut1;
+    public ulong[] UseSetM;
+    public ulong[] DefSetM;
+    public ulong[] LiveInM;
+    public ulong[] LiveOutM;
+    public bool[] Reachable;
+    public int[] DfsStack;
+    public int[] InRegionStamp;
+    public int[] SeseWork;
+    public int[] PredOffset;
+    public int[] PredEnd;
+    public int[] PredData;
+    public int[] Idom;
+    public int[] AncStamp;
+    public int[] ReleaseBlocks;
+    public int SeseStamp;
+
+    public ArcOptWorkState() {
+        this.DefCount = new int[128];
+        this.LocalFlags = new byte[128];
+        this.NullBlock = new int[128];
+        this.BlkFlags = new byte[64];
+        this.UseSet1 = new ulong[64];
+        this.DefSet1 = new ulong[64];
+        this.LiveIn1 = new ulong[64];
+        this.LiveOut1 = new ulong[64];
+        this.UseSetM = new ulong[0];
+        this.DefSetM = new ulong[0];
+        this.LiveInM = new ulong[0];
+        this.LiveOutM = new ulong[0];
+        this.Reachable = new bool[64];
+        this.DfsStack = new int[64];
+        this.InRegionStamp = new int[64];
+        this.SeseWork = new int[64];
+        this.PredOffset = new int[65];
+        this.PredEnd = new int[64];
+        this.PredData = new int[128];
+        this.Idom = new int[64];
+        this.AncStamp = new int[64];
+        this.ReleaseBlocks = new int[64];
+        this.SeseStamp = 0;
+    }
+
+    public void EnsureLocalCapacity(int nLocals) {
+        if (nLocals <= this.DefCount.Length) { return; }
+        int cap = this.DefCount.Length;
+        if (cap < 128) { cap = 128; }
+        while (cap < nLocals) { cap = cap * 2; }
+        this.DefCount = new int[cap];
+        this.LocalFlags = new byte[cap];
+        this.NullBlock = new int[cap];
+    }
+
+    public void EnsureBlockCapacity(int nBlocks) {
+        if (nBlocks <= this.BlkFlags.Length) { return; }
+        int cap = this.BlkFlags.Length;
+        if (cap < 64) { cap = 64; }
+        while (cap < nBlocks) { cap = cap * 2; }
+        this.BlkFlags = new byte[cap];
+        this.UseSet1 = new ulong[cap];
+        this.DefSet1 = new ulong[cap];
+        this.LiveIn1 = new ulong[cap];
+        this.LiveOut1 = new ulong[cap];
+        this.Reachable = new bool[cap];
+        this.DfsStack = new int[cap];
+        this.InRegionStamp = new int[cap];
+        this.SeseWork = new int[cap];
+        this.PredOffset = new int[cap + 1];
+        this.PredEnd = new int[cap];
+        this.Idom = new int[cap];
+        this.AncStamp = new int[cap];
+        this.ReleaseBlocks = new int[cap];
+        this.SeseStamp = 0;
+    }
+
+    public void EnsurePredDataCapacity(int needed) {
+        if (needed <= this.PredData.Length) { return; }
+        int cap = this.PredData.Length;
+        if (cap < 128) { cap = 128; }
+        while (cap < needed) { cap = cap * 2; }
+        this.PredData = new int[cap];
+    }
+
+    public void EnsureMultiWordCapacity(int totalWords) {
+        if (totalWords <= this.UseSetM.Length) { return; }
+        int cap = this.UseSetM.Length;
+        if (cap < 128) { cap = 128; }
+        while (cap < totalWords) { cap = cap * 2; }
+        this.UseSetM = new ulong[cap];
+        this.DefSetM = new ulong[cap];
+        this.LiveInM = new ulong[cap];
+        this.LiveOutM = new ulong[cap];
+    }
+
+    public int NextSeseStamp(int nBlocks) {
+        if (this.SeseStamp >= 2000000000) {
+            for (int i = 0; i < nBlocks; i = i + 1) {
+                this.InRegionStamp[i] = 0;
+            }
+            this.SeseStamp = 0;
+        }
+        this.SeseStamp = this.SeseStamp + 1;
+        return this.SeseStamp;
+    }
+}
+
 // Pass 3: ARC optimization pass (Swift SIL style):
 //  - Non-ARC & ConstNull Retain/Release elimination
 //  - Copy(y, x) + Retain(y) + Release(x) [x dead after] -> Move(y, x)
@@ -16,104 +130,104 @@ public class ArcOptPass {
         MirOptStats stats = MirOptStats.Zero();
         if (mod == null) { return stats; }
 
+        ArcOptWorkState ws = new ArcOptWorkState();
         for (int i = 0; i < mod.Funcs.Count; i = i + 1) {
             MirFunc fn = mod.Funcs[i];
             if (fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
-            MirOptStats fnStats = ArcOptPass.OptimizeFunc(fn);
+            MirOptStats fnStats = ArcOptPass.OptimizeFunc(fn, ws);
             stats = MirOptStats.Add(stats, fnStats);
         }
         return stats;
     }
 
     private static void CompactBlockNopsLazy(MirBlock blk) {
-        int count = blk.Insts.Count;
-        List<MirInst> compact = null;
+        List<MirInst> insts = blk.Insts;
+        int count = insts.Count;
+        int write = 0;
         for (int i = 0; i < count; i = i + 1) {
-            MirInst inst = blk.Insts[i];
-            if (inst.Op == MirOp.Nop) {
-                if (compact == null) {
-                    compact = new List<MirInst>(count - 1);
-                    for (int j = 0; j < i; j = j + 1) { compact.Add(blk.Insts[j]); }
-                }
-            } else if (compact != null) {
-                compact.Add(inst);
+            MirInst inst = insts[i];
+            if (inst.Op != MirOp.Nop) {
+                if (write != i) { insts[write] = inst; }
+                write = write + 1;
             }
         }
-        if (compact != null) {
-            blk.Insts = compact;
+        while (insts.Count > write) {
+            insts.RemoveAt(insts.Count - 1);
         }
     }
 
-    private static MirOptStats OptimizeFunc(MirFunc fn) {
+    private static MirOptStats OptimizeFunc(MirFunc fn, ArcOptWorkState ws) {
         MirOptStats stats = MirOptStats.Zero();
-        int nBlocks = fn.Blocks.Count;
-        int nLocals = fn.Locals.Count;
+        List<MirBlock> blocks = fn.Blocks;
+        List<MirLocal> locals = fn.Locals;
+        int nBlocks = blocks.Count;
+        int nLocals = locals.Count;
         if (nLocals == 0) { return stats; }
 
-        // Fused single-pass pre-scan: simultaneously detects ARC/Nop presence, counts local defs,
-        // seeds single-def ConstNull candidates, and classifies per-block Retain/Release/Copy masks.
-        int[] defCount = new int[nLocals];
+        ws.EnsureLocalCapacity(nLocals);
+        ws.EnsureBlockCapacity(nBlocks);
+        int[] defCount = ws.DefCount;
+        byte[] localFlags = ws.LocalFlags;
+        byte[] blkFlags = ws.BlkFlags;
+
+        // LocalFlags bits: 1 = sawConstNull, 2 = mutatedInPlace, 4 = singleDefNull
+        // BlkFlags bits:   1 = hasRetain, 2 = hasRelease, 4 = hasDrop, 8 = hasArcCopy, 16 = hasNop, 32 = hasCrossRelease
         for (int l = 0; l < nLocals; l = l + 1) {
-            if (fn.Locals[l].IsParam) { defCount[l] = 1; }
+            defCount[l] = locals[l].IsParam ? 1 : 0;
+            localFlags[l] = (byte)0;
         }
-        bool[] sawConstNull = new bool[nLocals];
-        bool[] mutatedInPlace = new bool[nLocals];
-        bool[] blkHasRetain = new bool[nBlocks];
-        bool[] blkHasRelease = new bool[nBlocks];
-        bool[] blkHasArcCopy = new bool[nBlocks];
-        bool[] blkHasNop = new bool[nBlocks];
+
         bool anyArcOp = false;
         bool hasRetain = false;
         bool anyNop = false;
         bool anyMoveCandBlock = false;
+        bool anyConstNull = false;
 
         for (int b = 0; b < nBlocks; b = b + 1) {
-            MirBlock blk = fn.Blocks[b];
-            bool bRet = false;
-            bool bRel = false;
-            bool bCopy = false;
-            bool bNop = false;
-            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-                MirInst inst = blk.Insts[i];
+            MirBlock blk = blocks[b];
+            List<MirInst> insts = blk.Insts;
+            byte bf = (byte)0;
+            int instCount = insts.Count;
+            for (int i = 0; i < instCount; i = i + 1) {
+                MirInst inst = insts[i];
                 MirOp op = inst.Op;
                 int dst = inst.DstLocal;
                 if (dst >= 0 && dst < nLocals) {
                     defCount[dst] = defCount[dst] + 1;
                 }
                 if (op == MirOp.Retain) {
-                    bRet = true;
+                    bf = (byte)(bf | (byte)1);
                     hasRetain = true;
                     anyArcOp = true;
                 } else if (op == MirOp.Release) {
-                    bRel = true;
+                    bf = (byte)(bf | (byte)2);
                     anyArcOp = true;
                 } else if (op == MirOp.Drop) {
+                    bf = (byte)(bf | (byte)4);
                     anyArcOp = true;
                 } else if (op == MirOp.Nop) {
-                    bNop = true;
+                    bf = (byte)(bf | (byte)16);
                     anyNop = true;
                 } else if (op == MirOp.Copy) {
                     int y = dst;
                     int x = inst.SrcA;
-                    if (y >= 0 && y < nLocals && x >= 0 && x < nLocals && y != x && fn.Locals[y].NeedsArc) {
-                        bCopy = true;
+                    if (y >= 0 && y < nLocals && x >= 0 && x < nLocals && y != x && locals[y].NeedsArc) {
+                        bf = (byte)(bf | (byte)8);
                     }
                 } else if (op == MirOp.ConstNull && dst >= 0 && dst < nLocals) {
-                    sawConstNull[dst] = true;
+                    localFlags[dst] = (byte)(localFlags[dst] | (byte)1);
+                    anyConstNull = true;
                 }
                 if ((op == MirOp.SetField || op == MirOp.FieldAddr || op == MirOp.AddrOfLocal) &&
                     inst.SrcA >= 0 && inst.SrcA < nLocals) {
-                    mutatedInPlace[inst.SrcA] = true;
+                    localFlags[inst.SrcA] = (byte)(localFlags[inst.SrcA] | (byte)2);
                 }
             }
             if (blk.Term.Kind == MirTermKind.Invoke && blk.Term.RetLocal >= 0 && blk.Term.RetLocal < nLocals) {
                 defCount[blk.Term.RetLocal] = defCount[blk.Term.RetLocal] + 1;
             }
-            blkHasRetain[b] = bRet;
-            blkHasRelease[b] = bRel;
-            blkHasArcCopy[b] = bCopy;
-            blkHasNop[b] = bNop;
-            if (bRet && bRel && bCopy) {
+            blkFlags[b] = bf;
+            if ((bf & (byte)11) == (byte)11) {
                 anyMoveCandBlock = true;
             }
         }
@@ -121,18 +235,21 @@ public class ArcOptPass {
         if (!anyArcOp) {
             if (anyNop) {
                 for (int b = 0; b < nBlocks; b = b + 1) {
-                    if (blkHasNop[b]) {
-                        ArcOptPass.CompactBlockNopsLazy(fn.Blocks[b]);
+                    if ((blkFlags[b] & (byte)16) != (byte)0) {
+                        ArcOptPass.CompactBlockNopsLazy(blocks[b]);
                     }
                 }
             }
             return stats;
         }
 
-        bool[] singleDefNull = new bool[nLocals];
-        for (int l = 0; l < nLocals; l = l + 1) {
-            if (sawConstNull[l] && defCount[l] == 1 && !mutatedInPlace[l]) {
-                singleDefNull[l] = true;
+        int[] nullBlock = ws.NullBlock;
+        if (anyConstNull) {
+            for (int l = 0; l < nLocals; l = l + 1) {
+                if ((localFlags[l] & (byte)3) == (byte)1 && defCount[l] == 1) {
+                    localFlags[l] = (byte)(localFlags[l] | (byte)4);
+                }
+                nullBlock[l] = 0;
             }
         }
 
@@ -140,55 +257,79 @@ public class ArcOptPass {
         ulong[] liveOut = null;
         if (anyMoveCandBlock && nBlocks > 1) {
             liveOut = stride == 1
-                ? ArcOptPass.ComputeLiveOutSingleWord(fn, nBlocks, nLocals)
-                : ArcOptPass.ComputeLiveOut(fn, nBlocks, nLocals, stride);
+                ? ArcOptPass.ComputeLiveOutSingleWord(fn, nBlocks, nLocals, ws)
+                : ArcOptPass.ComputeLiveOut(fn, nBlocks, nLocals, stride, ws);
         }
         bool singleBlockFn = nBlocks == 1;
-        int[] nullBlock = new int[nLocals];
 
         for (int b = 0; b < nBlocks; b = b + 1) {
-            MirBlock blk = fn.Blocks[b];
+            byte bf = blkFlags[b];
+            if ((bf & (byte)7) == (byte)0) { continue; }
+            MirBlock blk = blocks[b];
+            List<MirInst> insts = blk.Insts;
+            int count = insts.Count;
 
             // 1. Elide Retain/Release on ConstNull or non-ARC locals.
-            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-                MirInst inst = blk.Insts[i];
-                if (inst.Op == MirOp.ConstNull && inst.DstLocal >= 0) {
-                    nullBlock[inst.DstLocal] = b + 1;
-                } else if (inst.DstLocal >= 0) {
-                    nullBlock[inst.DstLocal] = 0;
-                }
-                if ((inst.Op == MirOp.SetField || inst.Op == MirOp.FieldAddr || inst.Op == MirOp.AddrOfLocal) &&
-                    inst.SrcA >= 0 && inst.SrcA < nLocals) {
-                    nullBlock[inst.SrcA] = 0;
-                }
+            if (anyConstNull) {
+                int bTag = b + 1;
+                for (int i = 0; i < count; i = i + 1) {
+                    MirInst inst = insts[i];
+                    MirOp op = inst.Op;
+                    if (op == MirOp.ConstNull && inst.DstLocal >= 0) {
+                        nullBlock[inst.DstLocal] = bTag;
+                    } else if (inst.DstLocal >= 0) {
+                        nullBlock[inst.DstLocal] = 0;
+                    }
+                    if ((op == MirOp.SetField || op == MirOp.FieldAddr || op == MirOp.AddrOfLocal) &&
+                        inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                        nullBlock[inst.SrcA] = 0;
+                    }
 
-                if (ArcOptPass.IsArcOp(inst.Op)) {
-                    int x = inst.SrcA;
-                    bool nonArc = x < 0 || x >= nLocals || !fn.Locals[x].NeedsArc;
-                    bool isNull = x >= 0 && x < nLocals && (singleDefNull[x] || nullBlock[x] == b + 1);
-                    if (nonArc || isNull) {
-                        blk.Insts[i] = MirInst.MakeNop(inst.Span);
-                        blkHasNop[b] = true;
-                        if (inst.Op == MirOp.Retain || inst.Op == MirOp.WeakRetain) {
-                            stats.RetainsElided = stats.RetainsElided + 1;
-                        } else {
-                            stats.ReleasesElided = stats.ReleasesElided + 1;
+                    if (ArcOptPass.IsArcOp(op)) {
+                        int x = inst.SrcA;
+                        bool nonArc = x < 0 || x >= nLocals || !locals[x].NeedsArc;
+                        bool isNull = !nonArc && ((localFlags[x] & (byte)4) != (byte)0 || nullBlock[x] == bTag);
+                        if (nonArc || isNull) {
+                            insts[i] = MirInst.MakeNop(inst.Span);
+                            bf = (byte)(bf | (byte)16);
+                            if (op == MirOp.Retain || op == MirOp.WeakRetain) {
+                                stats.RetainsElided = stats.RetainsElided + 1;
+                            } else {
+                                stats.ReleasesElided = stats.ReleasesElided + 1;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (int i = 0; i < count; i = i + 1) {
+                    MirInst inst = insts[i];
+                    MirOp op = inst.Op;
+                    if (ArcOptPass.IsArcOp(op)) {
+                        int x = inst.SrcA;
+                        if (x < 0 || x >= nLocals || !locals[x].NeedsArc) {
+                            insts[i] = MirInst.MakeNop(inst.Span);
+                            bf = (byte)(bf | (byte)16);
+                            if (op == MirOp.Retain || op == MirOp.WeakRetain) {
+                                stats.RetainsElided = stats.RetainsElided + 1;
+                            } else {
+                                stats.ReleasesElided = stats.ReleasesElided + 1;
+                            }
                         }
                     }
                 }
             }
+            blkFlags[b] = bf;
 
-            if (!blkHasRetain[b] || !blkHasRelease[b]) { continue; }
+            if ((bf & (byte)3) != (byte)3) { continue; }
 
-            int count = blk.Insts.Count;
-            if (blkHasArcCopy[b]) {
+            if ((bf & (byte)8) != (byte)0) {
                 // 2. Copy(y, x) + Retain(y) + Release(x) -> Move(y, x) when x is dead after Release(x).
                 for (int i = 0; i < count; i = i + 1) {
-                    MirInst copyInst = blk.Insts[i];
+                    MirInst copyInst = insts[i];
                     if (copyInst.Op != MirOp.Copy) { continue; }
                     int y = copyInst.DstLocal;
                     int x = copyInst.SrcA;
-                    if (y < 0 || x < 0 || y == x || !fn.Locals[y].NeedsArc) { continue; }
+                    if (y < 0 || x < 0 || y == x || !locals[y].NeedsArc) { continue; }
 
                     int retainIdx = ArcOptPass.FindMatchingRetainAfterCopy(fn, blk, i, y, x);
                     if (retainIdx < 0) { continue; }
@@ -197,10 +338,10 @@ public class ArcOptPass {
                     if (releaseIdx < 0) { continue; }
 
                     if (ArcOptPass.IsLocalDeadAfter(fn, blk, b, releaseIdx, x, liveOut, stride, singleBlockFn)) {
-                        blk.Insts[i] = MirInst.MakeMove(y, copyInst.TypeId, x, copyInst.Span);
-                        blk.Insts[retainIdx] = MirInst.MakeNop(blk.Insts[retainIdx].Span);
-                        blk.Insts[releaseIdx] = MirInst.MakeNop(blk.Insts[releaseIdx].Span);
-                        blkHasNop[b] = true;
+                        insts[i] = MirInst.MakeMove(y, copyInst.TypeId, x, copyInst.Span);
+                        insts[retainIdx] = MirInst.MakeNop(insts[retainIdx].Span);
+                        insts[releaseIdx] = MirInst.MakeNop(insts[releaseIdx].Span);
+                        bf = (byte)(bf | (byte)16);
                         stats.RetainsElided = stats.RetainsElided + 1;
                         stats.ReleasesElided = stats.ReleasesElided + 1;
                     }
@@ -208,31 +349,31 @@ public class ArcOptPass {
 
                 // 2b. Retain(x) + Release(y) + Copy(y, x) + Release(x) -> Release(y) + Move(y, x)
                 for (int i = 0; i < count; i = i + 1) {
-                    MirInst rInst = blk.Insts[i];
+                    MirInst rInst = insts[i];
                     if (rInst.Op != MirOp.Retain) { continue; }
                     int x = rInst.SrcA;
-                    if (x < 0 || x >= nLocals || !fn.Locals[x].NeedsArc) { continue; }
+                    if (x < 0 || x >= nLocals || !locals[x].NeedsArc) { continue; }
 
                     int relYIdx = ArcOptPass.NextNonNop(blk, i + 1);
                     if (relYIdx < 0) { continue; }
-                    MirInst relY = blk.Insts[relYIdx];
+                    MirInst relY = insts[relYIdx];
                     if (relY.Op != MirOp.Release) { continue; }
                     int y = relY.SrcA;
                     if (y < 0 || y >= nLocals || y == x) { continue; }
 
                     int copyIdx = ArcOptPass.NextNonNop(blk, relYIdx + 1);
                     if (copyIdx < 0) { continue; }
-                    MirInst cInst = blk.Insts[copyIdx];
+                    MirInst cInst = insts[copyIdx];
                     if (cInst.Op != MirOp.Copy || cInst.DstLocal != y || cInst.SrcA != x) { continue; }
 
                     int relXIdx = ArcOptPass.FindMatchingReleaseAfterRetain(fn, blk, copyIdx, y, x);
                     if (relXIdx < 0) { continue; }
 
                     if (ArcOptPass.IsLocalDeadAfter(fn, blk, b, relXIdx, x, liveOut, stride, singleBlockFn)) {
-                        blk.Insts[i] = MirInst.MakeNop(rInst.Span);
-                        blk.Insts[copyIdx] = MirInst.MakeMove(y, cInst.TypeId, x, cInst.Span);
-                        blk.Insts[relXIdx] = MirInst.MakeNop(blk.Insts[relXIdx].Span);
-                        blkHasNop[b] = true;
+                        insts[i] = MirInst.MakeNop(rInst.Span);
+                        insts[copyIdx] = MirInst.MakeMove(y, cInst.TypeId, x, cInst.Span);
+                        insts[relXIdx] = MirInst.MakeNop(insts[relXIdx].Span);
+                        bf = (byte)(bf | (byte)16);
                         stats.RetainsElided = stats.RetainsElided + 1;
                         stats.ReleasesElided = stats.ReleasesElided + 1;
                     }
@@ -241,31 +382,32 @@ public class ArcOptPass {
 
             // 3. Redundant intra-block Retain(x) ... Release(x) pair elimination.
             for (int i = 0; i < count; i = i + 1) {
-                MirInst rInst = blk.Insts[i];
+                MirInst rInst = insts[i];
                 if (rInst.Op != MirOp.Retain) { continue; }
                 int x = rInst.SrcA;
                 if (x < 0) { continue; }
 
                 int matchRel = ArcOptPass.FindRedundantRelease(fn, blk, i, x);
                 if (matchRel > i) {
-                    blk.Insts[i] = MirInst.MakeNop(rInst.Span);
-                    blk.Insts[matchRel] = MirInst.MakeNop(blk.Insts[matchRel].Span);
-                    blkHasNop[b] = true;
+                    insts[i] = MirInst.MakeNop(rInst.Span);
+                    insts[matchRel] = MirInst.MakeNop(insts[matchRel].Span);
+                    bf = (byte)(bf | (byte)16);
                     stats.RetainsElided = stats.RetainsElided + 1;
                     stats.ReleasesElided = stats.ReleasesElided + 1;
                 }
             }
+            blkFlags[b] = bf;
         }
 
         // 4. Cross-block redundant Retain(x) ... Release(x) pair elimination.
         if (hasRetain && nBlocks > 1) {
-            ArcOptPass.EliminateCrossBlockPairs(fn, blkHasNop, ref stats);
+            ArcOptPass.EliminateCrossBlockPairs(fn, ws, ref stats);
         }
 
         // Compact Nops only in blocks that actually contain Nops.
         for (int b = 0; b < nBlocks; b = b + 1) {
-            if (blkHasNop[b]) {
-                ArcOptPass.CompactBlockNopsLazy(fn.Blocks[b]);
+            if ((blkFlags[b] & (byte)16) != (byte)0) {
+                ArcOptPass.CompactBlockNopsLazy(blocks[b]);
             }
         }
 
@@ -327,21 +469,22 @@ public class ArcOptPass {
     }
 
     private static bool IsPairBarrier(MirFunc fn, MirInst inst, int x, bool crossBlock) {
-        if (inst.Op == MirOp.Nop) { return false; }
+        MirOp op = inst.Op;
+        if (op == MirOp.Nop) { return false; }
         if (ArcOptPass.CleanupHoldsLocal(fn, inst, x)) { return true; }
         if (inst.DstLocal == x) { return true; }
-        if (ArcOptPass.IsCallOp(inst.Op)) { return true; }
-        if (inst.Op == MirOp.Release || inst.Op == MirOp.Drop || inst.Op == MirOp.WeakRelease) { return true; }
-        if (inst.Op == MirOp.Retain && inst.SrcA == x) { return true; }
-        if (crossBlock && (inst.Op == MirOp.SetField || inst.Op == MirOp.SetElem || inst.Op == MirOp.Store)) {
+        if (ArcOptPass.IsCallOp(op)) { return true; }
+        if (op == MirOp.Release || op == MirOp.Drop || op == MirOp.WeakRelease) { return true; }
+        if (op == MirOp.Retain && inst.SrcA == x) { return true; }
+        if (crossBlock && (op == MirOp.SetField || op == MirOp.SetElem || op == MirOp.Store)) {
             return true;
         }
-        if (inst.Op == MirOp.SetField && (inst.SrcB == x || inst.SrcA == x)) { return true; }
-        if (inst.Op == MirOp.FieldAddr && inst.SrcA == x) { return true; }
-        if (inst.Op == MirOp.SetElem && inst.SrcC == x) { return true; }
-        if (inst.Op == MirOp.Store && inst.SrcB == x) { return true; }
-        if (inst.Op == MirOp.AddrOfLocal && inst.SrcA == x) { return true; }
-        if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move || inst.Op == MirOp.Cast || inst.Op == MirOp.AsInst) && inst.SrcA == x) {
+        if (op == MirOp.SetField && (inst.SrcB == x || inst.SrcA == x)) { return true; }
+        if (op == MirOp.FieldAddr && inst.SrcA == x) { return true; }
+        if (op == MirOp.SetElem && inst.SrcC == x) { return true; }
+        if (op == MirOp.Store && inst.SrcB == x) { return true; }
+        if (op == MirOp.AddrOfLocal && inst.SrcA == x) { return true; }
+        if ((op == MirOp.Copy || op == MirOp.Move || op == MirOp.Cast || op == MirOp.AsInst) && inst.SrcA == x) {
             return true;
         }
         return false;
@@ -364,54 +507,318 @@ public class ArcOptPass {
         return true;
     }
 
-    private static void EliminateCrossBlockPairs(MirFunc fn, bool[] blkHasNop, ref MirOptStats stats) {
-        int nBlocks = fn.Blocks.Count;
-        int nLocals = fn.Locals.Count;
+    private static void ComputeReachableZeroAlloc(MirFunc fn, int nBlocks, ArcOptWorkState ws) {
+        List<MirBlock> blocks = fn.Blocks;
+        List<MirSwitchCase> switchCases = fn.SwitchCases;
+        int switchCaseCount = switchCases.Count;
+        bool[] reachable = ws.Reachable;
+        int[] stack = ws.DfsStack;
+        for (int b = 0; b < nBlocks; b = b + 1) { reachable[b] = false; }
+        if (nBlocks == 0) { return; }
+        reachable[0] = true;
+        stack[0] = 0;
+        int sp = 1;
+        while (sp > 0) {
+            sp = sp - 1;
+            int b = stack[sp];
+            MirTerm t = blocks[b].Term;
+            switch (t.Kind) {
+                case MirTermKind.Goto:
+                    if (t.TargetA >= 0 && t.TargetA < nBlocks && !reachable[t.TargetA]) {
+                        reachable[t.TargetA] = true;
+                        stack[sp] = t.TargetA;
+                        sp = sp + 1;
+                    }
+                    break;
+                case MirTermKind.Branch:
+                case MirTermKind.Invoke:
+                case MirTermKind.TryEnter:
+                    if (t.TargetA >= 0 && t.TargetA < nBlocks && !reachable[t.TargetA]) {
+                        reachable[t.TargetA] = true;
+                        stack[sp] = t.TargetA;
+                        sp = sp + 1;
+                    }
+                    if (t.TargetB >= 0 && t.TargetB < nBlocks && !reachable[t.TargetB]) {
+                        reachable[t.TargetB] = true;
+                        stack[sp] = t.TargetB;
+                        sp = sp + 1;
+                    }
+                    break;
+                case MirTermKind.Switch:
+                    if (t.TargetA >= 0 && t.TargetA < nBlocks && !reachable[t.TargetA]) {
+                        reachable[t.TargetA] = true;
+                        stack[sp] = t.TargetA;
+                        sp = sp + 1;
+                    }
+                    for (int c = 0; c < t.CaseLen; c = c + 1) {
+                        int ci = t.CaseStart + c;
+                        if (ci < switchCaseCount) {
+                            int tb = switchCases[ci].TargetBlock;
+                            if (tb >= 0 && tb < nBlocks && !reachable[tb]) {
+                                reachable[tb] = true;
+                                stack[sp] = tb;
+                                sp = sp + 1;
+                            }
+                        }
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+
+    private static void BuildFlatPredsZeroAlloc(MirFunc fn, int nBlocks, ArcOptWorkState ws) {
+        List<MirBlock> blocks = fn.Blocks;
+        List<MirSwitchCase> switchCases = fn.SwitchCases;
+        int switchCaseCount = switchCases.Count;
+        bool[] reachable = ws.Reachable;
+        int[] predOffset = ws.PredOffset;
+        int[] predEnd = ws.PredEnd;
+        for (int b = 0; b <= nBlocks; b = b + 1) { predOffset[b] = 0; }
+
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            if (!reachable[b]) { continue; }
+            MirTerm t = blocks[b].Term;
+            switch (t.Kind) {
+                case MirTermKind.Goto:
+                    if (t.TargetA >= 0 && t.TargetA < nBlocks) { predOffset[t.TargetA + 1] = predOffset[t.TargetA + 1] + 1; }
+                    break;
+                case MirTermKind.Branch:
+                case MirTermKind.Invoke:
+                case MirTermKind.TryEnter:
+                    if (t.TargetA >= 0 && t.TargetA < nBlocks) { predOffset[t.TargetA + 1] = predOffset[t.TargetA + 1] + 1; }
+                    if (t.TargetB >= 0 && t.TargetB < nBlocks && t.TargetB != t.TargetA) {
+                        predOffset[t.TargetB + 1] = predOffset[t.TargetB + 1] + 1;
+                    }
+                    break;
+                case MirTermKind.Switch:
+                    if (t.TargetA >= 0 && t.TargetA < nBlocks) { predOffset[t.TargetA + 1] = predOffset[t.TargetA + 1] + 1; }
+                    for (int c = 0; c < t.CaseLen; c = c + 1) {
+                        int ci = t.CaseStart + c;
+                        if (ci < switchCaseCount) {
+                            int tb = switchCases[ci].TargetBlock;
+                            if (tb >= 0 && tb < nBlocks) { predOffset[tb + 1] = predOffset[tb + 1] + 1; }
+                        }
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            predOffset[b + 1] = predOffset[b + 1] + predOffset[b];
+            predEnd[b] = predOffset[b];
+        }
+        ws.EnsurePredDataCapacity(predOffset[nBlocks]);
+        int[] predData = ws.PredData;
+
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            if (!reachable[b]) { continue; }
+            MirTerm t = blocks[b].Term;
+            switch (t.Kind) {
+                case MirTermKind.Goto:
+                    if (t.TargetA >= 0 && t.TargetA < nBlocks) {
+                        int tgt = t.TargetA;
+                        int end = predEnd[tgt];
+                        if (end == predOffset[tgt] || predData[end - 1] != b) {
+                            predData[end] = b;
+                            predEnd[tgt] = end + 1;
+                        }
+                    }
+                    break;
+                case MirTermKind.Branch:
+                case MirTermKind.Invoke:
+                case MirTermKind.TryEnter:
+                    if (t.TargetA >= 0 && t.TargetA < nBlocks) {
+                        int tgt = t.TargetA;
+                        int end = predEnd[tgt];
+                        if (end == predOffset[tgt] || predData[end - 1] != b) {
+                            predData[end] = b;
+                            predEnd[tgt] = end + 1;
+                        }
+                    }
+                    if (t.TargetB >= 0 && t.TargetB < nBlocks && t.TargetB != t.TargetA) {
+                        int tgt = t.TargetB;
+                        int end = predEnd[tgt];
+                        if (end == predOffset[tgt] || predData[end - 1] != b) {
+                            predData[end] = b;
+                            predEnd[tgt] = end + 1;
+                        }
+                    }
+                    break;
+                case MirTermKind.Switch:
+                    if (t.TargetA >= 0 && t.TargetA < nBlocks) {
+                        int tgt = t.TargetA;
+                        int end = predEnd[tgt];
+                        if (end == predOffset[tgt] || predData[end - 1] != b) {
+                            predData[end] = b;
+                            predEnd[tgt] = end + 1;
+                        }
+                    }
+                    for (int c = 0; c < t.CaseLen; c = c + 1) {
+                        int ci = t.CaseStart + c;
+                        if (ci < switchCaseCount) {
+                            int tgt = switchCases[ci].TargetBlock;
+                            if (tgt >= 0 && tgt < nBlocks) {
+                                int end = predEnd[tgt];
+                                if (end == predOffset[tgt] || predData[end - 1] != b) {
+                                    predData[end] = b;
+                                    predEnd[tgt] = end + 1;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+
+    private static int IntersectDomFlat(int[] idom, int b1, int b2, int n, int[] ancStamp, int stamp) {
+        if (b1 == b2) { return b1; }
+        int walk = b1;
+        int g = 0;
+        while (walk >= 0 && g < n) {
+            ancStamp[walk] = stamp;
+            if (walk == 0 || idom[walk] == walk) { break; }
+            walk = idom[walk];
+            g = g + 1;
+        }
+        walk = b2;
+        g = 0;
+        while (walk >= 0 && g < n) {
+            if (ancStamp[walk] == stamp) { return walk; }
+            if (walk == 0 || idom[walk] == walk) { break; }
+            walk = idom[walk];
+            g = g + 1;
+        }
+        return 0;
+    }
+
+    private static int[] ComputeIdomFlatZeroAlloc(int n, ArcOptWorkState ws) {
+        int[] idom = ws.Idom;
+        int[] ancStamp = ws.AncStamp;
+        bool[] reachable = ws.Reachable;
+        int[] predOffset = ws.PredOffset;
+        int[] predEnd = ws.PredEnd;
+        int[] predData = ws.PredData;
+        for (int i = 0; i < n; i = i + 1) {
+            idom[i] = -1;
+            ancStamp[i] = 0;
+        }
+        if (n == 0) { return idom; }
+        idom[0] = 0;
+
+        int stamp = 0;
+        bool changed = true;
+        int iter = 0;
+        int maxIter = n * 4 + 8;
+        while (changed && iter < maxIter) {
+            changed = false;
+            iter = iter + 1;
+            for (int b = 1; b < n; b = b + 1) {
+                if (!reachable[b]) { continue; }
+                int pStart = predOffset[b];
+                int pEnd = predEnd[b];
+                int newIdom = -1;
+                for (int i = pStart; i < pEnd; i = i + 1) {
+                    int p = predData[i];
+                    if (idom[p] >= 0) {
+                        if (newIdom < 0) {
+                            newIdom = p;
+                        } else if (newIdom != p) {
+                            stamp = stamp + 1;
+                            newIdom = ArcOptPass.IntersectDomFlat(idom, p, newIdom, n, ancStamp, stamp);
+                        }
+                    }
+                }
+                if (newIdom >= 0 && idom[b] != newIdom) {
+                    idom[b] = newIdom;
+                    changed = true;
+                }
+            }
+        }
+        return idom;
+    }
+
+    private static void EliminateCrossBlockPairs(MirFunc fn, ArcOptWorkState ws, ref MirOptStats stats) {
+        List<MirBlock> blocks = fn.Blocks;
+        List<MirLocal> locals = fn.Locals;
+        int nBlocks = blocks.Count;
+        int nLocals = locals.Count;
+        byte[] blkFlags = ws.BlkFlags;
 
         bool hasCrossCandidate = false;
         bool hasAnyReleaseBlk = false;
         for (int b = 0; b < nBlocks; b = b + 1) {
-            MirBlock blk = fn.Blocks[b];
+            byte bf = blkFlags[b];
+            if ((bf & (byte)3) == (byte)0) { continue; }
+            MirBlock blk = blocks[b];
             MirTermKind tk = blk.Term.Kind;
-            bool canStartCross = tk == MirTermKind.Goto || tk == MirTermKind.Branch;
-            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-                MirInst inst = blk.Insts[i];
+            bool canStartCross = !hasCrossCandidate && (bf & (byte)1) != (byte)0 &&
+                (tk == MirTermKind.Goto || tk == MirTermKind.Branch);
+            bool needRel = !hasAnyReleaseBlk && (bf & (byte)2) != (byte)0;
+            if (!canStartCross && !needRel) { continue; }
+            List<MirInst> insts = blk.Insts;
+            int instCount = insts.Count;
+            for (int i = 0; i < instCount; i = i + 1) {
+                MirInst inst = insts[i];
                 if (inst.Op == MirOp.Release) {
                     hasAnyReleaseBlk = true;
-                } else if (canStartCross && !hasCrossCandidate && inst.Op == MirOp.Retain) {
+                    needRel = false;
+                    if (!canStartCross) { break; }
+                } else if (canStartCross && inst.Op == MirOp.Retain) {
                     int x = inst.SrcA;
-                    if (x >= 0 && x < nLocals && fn.Locals[x].NeedsArc &&
+                    if (x >= 0 && x < nLocals && locals[x].NeedsArc &&
                         ArcOptPass.BlockIsBarrierFree(fn, blk, i + 1, x)) {
                         hasCrossCandidate = true;
+                        canStartCross = false;
+                        if (!needRel) { break; }
                     }
                 }
             }
+            if (hasCrossCandidate && hasAnyReleaseBlk) { break; }
         }
         if (!hasCrossCandidate || !hasAnyReleaseBlk) { return; }
 
-        bool[] reachable = MirCfgUtil.ComputeReachability(fn);
-        List<List<int>> preds = MirCfgUtil.BuildPreds(fn, reachable);
-        int[] idom = null;
-        bool[] blkHasRelease = new bool[nBlocks];
+        ArcOptPass.ComputeReachableZeroAlloc(fn, nBlocks, ws);
+        bool[] reachable = ws.Reachable;
+        ArcOptPass.BuildFlatPredsZeroAlloc(fn, nBlocks, ws);
+        int[] predOffset = ws.PredOffset;
+        int[] predEnd = ws.PredEnd;
+        int[] releaseBlocks = ws.ReleaseBlocks;
+        int relBlkCount = 0;
         for (int b = 0; b < nBlocks; b = b + 1) {
-            if (!reachable[b]) { continue; }
-            MirBlock blk = fn.Blocks[b];
-            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-                if (blk.Insts[i].Op == MirOp.Release) { blkHasRelease[b] = true; break; }
+            if (!reachable[b] || (blkFlags[b] & (byte)2) == (byte)0) { continue; }
+            List<MirInst> insts = blocks[b].Insts;
+            int instCount = insts.Count;
+            for (int i = 0; i < instCount; i = i + 1) {
+                if (insts[i].Op == MirOp.Release) {
+                    blkFlags[b] = (byte)(blkFlags[b] | (byte)32);
+                    releaseBlocks[relBlkCount] = b;
+                    relBlkCount = relBlkCount + 1;
+                    break;
+                }
             }
         }
+        if (relBlkCount == 0) { return; }
 
+        int[] idom = null;
         for (int bR = 0; bR < nBlocks; bR = bR + 1) {
-            if (!reachable[bR]) { continue; }
-            MirBlock blkR = fn.Blocks[bR];
+            if (!reachable[bR] || (blkFlags[bR] & (byte)1) == (byte)0) { continue; }
+            MirBlock blkR = blocks[bR];
             MirTerm tR = blkR.Term;
             if (tR.Kind != MirTermKind.Goto && tR.Kind != MirTermKind.Branch) { continue; }
+            List<MirInst> instsR = blkR.Insts;
 
-            for (int iR = blkR.Insts.Count - 1; iR >= 0; iR = iR - 1) {
-                MirInst rInst = blkR.Insts[iR];
+            for (int iR = instsR.Count - 1; iR >= 0; iR = iR - 1) {
+                MirInst rInst = instsR[iR];
                 if (rInst.Op != MirOp.Retain) { continue; }
                 int x = rInst.SrcA;
-                if (x < 0 || x >= nLocals || !fn.Locals[x].NeedsArc) { continue; }
+                if (x < 0 || x >= nLocals || !locals[x].NeedsArc) { continue; }
                 if (!ArcOptPass.BlockIsBarrierFree(fn, blkR, iR + 1, x)) { continue; }
 
                 if (tR.Kind == MirTermKind.Branch) {
@@ -419,17 +826,17 @@ public class ArcOptPass {
                     int b2 = tR.TargetB;
                     if (b1 >= 0 && b1 < nBlocks && b2 >= 0 && b2 < nBlocks &&
                         b1 != b2 && b1 != bR && b2 != bR &&
-                        blkHasRelease[b1] && blkHasRelease[b2] &&
-                        preds[b1].Count == 1 && preds[b2].Count == 1) {
-                        int rel1 = ArcOptPass.FindLeadingReleaseInBlock(fn, fn.Blocks[b1], x);
-                        int rel2 = rel1 >= 0 ? ArcOptPass.FindLeadingReleaseInBlock(fn, fn.Blocks[b2], x) : -1;
+                        (blkFlags[b1] & (byte)32) != (byte)0 && (blkFlags[b2] & (byte)32) != (byte)0 &&
+                        (predEnd[b1] - predOffset[b1]) == 1 && (predEnd[b2] - predOffset[b2]) == 1) {
+                        int rel1 = ArcOptPass.FindLeadingReleaseInBlock(fn, blocks[b1], x);
+                        int rel2 = rel1 >= 0 ? ArcOptPass.FindLeadingReleaseInBlock(fn, blocks[b2], x) : -1;
                         if (rel1 >= 0 && rel2 >= 0) {
-                            blkR.Insts[iR] = MirInst.MakeNop(rInst.Span);
-                            fn.Blocks[b1].Insts[rel1] = MirInst.MakeNop(fn.Blocks[b1].Insts[rel1].Span);
-                            fn.Blocks[b2].Insts[rel2] = MirInst.MakeNop(fn.Blocks[b2].Insts[rel2].Span);
-                            blkHasNop[bR] = true;
-                            blkHasNop[b1] = true;
-                            blkHasNop[b2] = true;
+                            instsR[iR] = MirInst.MakeNop(rInst.Span);
+                            blocks[b1].Insts[rel1] = MirInst.MakeNop(blocks[b1].Insts[rel1].Span);
+                            blocks[b2].Insts[rel2] = MirInst.MakeNop(blocks[b2].Insts[rel2].Span);
+                            blkFlags[bR] = (byte)(blkFlags[bR] | (byte)16);
+                            blkFlags[b1] = (byte)(blkFlags[b1] | (byte)16);
+                            blkFlags[b2] = (byte)(blkFlags[b2] | (byte)16);
                             stats.RetainsElided = stats.RetainsElided + 1;
                             stats.ReleasesElided = stats.ReleasesElided + 2;
                             continue;
@@ -438,15 +845,15 @@ public class ArcOptPass {
                 }
 
                 if (idom == null) {
-                    idom = MirCfgUtil.ComputeIdom(nBlocks, reachable, preds);
+                    idom = ArcOptPass.ComputeIdomFlatZeroAlloc(nBlocks, ws);
                 }
                 int matchBlk = -1;
                 int matchIdx = -1;
-                if (ArcOptPass.TryFindClosedSeseRelease(fn, reachable, blkHasRelease, preds, idom, bR, x, out matchBlk, out matchIdx)) {
-                    blkR.Insts[iR] = MirInst.MakeNop(rInst.Span);
-                    fn.Blocks[matchBlk].Insts[matchIdx] = MirInst.MakeNop(fn.Blocks[matchBlk].Insts[matchIdx].Span);
-                    blkHasNop[bR] = true;
-                    blkHasNop[matchBlk] = true;
+                if (ArcOptPass.TryFindClosedSeseRelease(fn, ws, relBlkCount, idom, bR, x, out matchBlk, out matchIdx)) {
+                    instsR[iR] = MirInst.MakeNop(rInst.Span);
+                    blocks[matchBlk].Insts[matchIdx] = MirInst.MakeNop(blocks[matchBlk].Insts[matchIdx].Span);
+                    blkFlags[bR] = (byte)(blkFlags[bR] | (byte)16);
+                    blkFlags[matchBlk] = (byte)(blkFlags[matchBlk] | (byte)16);
                     stats.RetainsElided = stats.RetainsElided + 1;
                     stats.ReleasesElided = stats.ReleasesElided + 1;
                 }
@@ -455,22 +862,29 @@ public class ArcOptPass {
     }
 
     private static bool TryFindClosedSeseRelease(
-        MirFunc fn, bool[] reachable, bool[] blkHasRelease, List<List<int>> preds, int[] idom,
+        MirFunc fn, ArcOptWorkState ws, int relBlkCount, int[] idom,
         int bR, int x, out int outBlk, out int outIdx
     ) {
         outBlk = -1;
         outIdx = -1;
-        int nBlocks = fn.Blocks.Count;
+        List<MirBlock> blocks = fn.Blocks;
+        int nBlocks = blocks.Count;
+        int[] releaseBlocks = ws.ReleaseBlocks;
+        int[] predOffset = ws.PredOffset;
+        int[] predEnd = ws.PredEnd;
+        int[] predData = ws.PredData;
+        int[] inRegion = ws.InRegionStamp;
+        int[] work = ws.SeseWork;
 
-        for (int bD = 0; bD < nBlocks; bD = bD + 1) {
-            if (bD == bR || !reachable[bD] || !blkHasRelease[bD]) { continue; }
-            int relIdx = ArcOptPass.FindLeadingReleaseInBlock(fn, fn.Blocks[bD], x);
+        for (int ri = 0; ri < relBlkCount; ri = ri + 1) {
+            int bD = releaseBlocks[ri];
+            if (bD == bR) { continue; }
+            int relIdx = ArcOptPass.FindLeadingReleaseInBlock(fn, blocks[bD], x);
             if (relIdx < 0) { continue; }
             if (!MirCfgUtil.Dominates(idom, bR, bD, nBlocks)) { continue; }
 
-            bool[] inRegion = new bool[nBlocks];
-            int[] work = new int[nBlocks];
-            inRegion[bR] = true;
+            int stamp = ws.NextSeseStamp(nBlocks);
+            inRegion[bR] = stamp;
             work[0] = bR;
             int head = 0;
             int tail = 1;
@@ -480,16 +894,16 @@ public class ArcOptPass {
             while (head < tail && ok) {
                 int cur = work[head];
                 head = head + 1;
-                if (cur != bR && !ArcOptPass.BlockIsBarrierFree(fn, fn.Blocks[cur], 0, x)) {
+                if (cur != bR && !ArcOptPass.BlockIsBarrierFree(fn, blocks[cur], 0, x)) {
                     ok = false;
                     break;
                 }
-                MirTerm t = fn.Blocks[cur].Term;
+                MirTerm t = blocks[cur].Term;
                 if (t.Kind == MirTermKind.Goto) {
                     int tgt = t.TargetA;
                     if (tgt < 0 || tgt >= nBlocks || tgt == bR) { ok = false; break; }
                     if (tgt == bD) { reachedD = true; }
-                    else if (!inRegion[tgt]) { inRegion[tgt] = true; work[tail] = tgt; tail = tail + 1; }
+                    else if (inRegion[tgt] != stamp) { inRegion[tgt] = stamp; work[tail] = tgt; tail = tail + 1; }
                 } else if (t.Kind == MirTermKind.Branch) {
                     int ta = t.TargetA;
                     int tb = t.TargetB;
@@ -498,9 +912,9 @@ public class ArcOptPass {
                         break;
                     }
                     if (ta == bD) { reachedD = true; }
-                    else if (!inRegion[ta]) { inRegion[ta] = true; work[tail] = ta; tail = tail + 1; }
+                    else if (inRegion[ta] != stamp) { inRegion[ta] = stamp; work[tail] = ta; tail = tail + 1; }
                     if (tb == bD) { reachedD = true; }
-                    else if (!inRegion[tb]) { inRegion[tb] = true; work[tail] = tb; tail = tail + 1; }
+                    else if (inRegion[tb] != stamp) { inRegion[tb] = stamp; work[tail] = tb; tail = tail + 1; }
                 } else {
                     ok = false;
                     break;
@@ -508,9 +922,10 @@ public class ArcOptPass {
             }
             if (!ok || !reachedD) { continue; }
 
-            List<int> dPreds = preds[bD];
-            for (int p = 0; p < dPreds.Count; p = p + 1) {
-                if (!inRegion[dPreds[p]]) {
+            int pStart = predOffset[bD];
+            int pEnd = predEnd[bD];
+            for (int p = pStart; p < pEnd; p = p + 1) {
+                if (inRegion[predData[p]] != stamp) {
                     ok = false;
                     break;
                 }
@@ -561,18 +976,23 @@ public class ArcOptPass {
     }
 
     // Register-backed single-word fast path for functions with <= 64 locals.
-    private static ulong[] ComputeLiveOutSingleWord(MirFunc fn, int nBlocks, int nLocals) {
-        ulong[] useSet = new ulong[nBlocks];
-        ulong[] defSet = new ulong[nBlocks];
-        ulong[] liveIn = new ulong[nBlocks];
-        ulong[] liveOut = new ulong[nBlocks];
+    private static ulong[] ComputeLiveOutSingleWord(MirFunc fn, int nBlocks, int nLocals, ArcOptWorkState ws) {
+        List<MirBlock> blocks = fn.Blocks;
+        List<int> argPool = fn.ArgPool;
+        List<MirSwitchCase> switchCases = fn.SwitchCases;
+        ulong[] useSet = ws.UseSet1;
+        ulong[] defSet = ws.DefSet1;
+        ulong[] liveIn = ws.LiveIn1;
+        ulong[] liveOut = ws.LiveOut1;
 
         for (int b = 0; b < nBlocks; b = b + 1) {
-            MirBlock blk = fn.Blocks[b];
+            MirBlock blk = blocks[b];
+            List<MirInst> insts = blk.Insts;
+            int instCount = insts.Count;
             ulong u = 0UL;
             ulong d = 0UL;
-            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-                MirInst inst = blk.Insts[i];
+            for (int i = 0; i < instCount; i = i + 1) {
+                MirInst inst = insts[i];
                 if (inst.SrcA >= 0 && inst.SrcA < nLocals) {
                     ulong bit = 1UL << inst.SrcA;
                     if ((d & bit) == 0UL) { u = u | bit; }
@@ -585,23 +1005,24 @@ public class ArcOptPass {
                     ulong bit = 1UL << inst.SrcC;
                     if ((d & bit) == 0UL) { u = u | bit; }
                 }
-                if (inst.Op == MirOp.Phi) {
-                    for (int a = 1; a < inst.ArgLen; a = a + 2) {
-                        int al = fn.ArgPool[inst.ArgStart + a];
-                        if (al >= 0 && al < nLocals) {
-                            ulong bit = 1UL << al;
-                            if ((d & bit) == 0UL) { u = u | bit; }
+                if (inst.ArgLen > 0) {
+                    if (inst.Op == MirOp.Phi) {
+                        for (int a = 1; a < inst.ArgLen; a = a + 2) {
+                            int al = argPool[inst.ArgStart + a];
+                            if (al >= 0 && al < nLocals) {
+                                ulong bit = 1UL << al;
+                                if ((d & bit) == 0UL) { u = u | bit; }
+                            }
                         }
-                    }
-                } else if (inst.ArgLen > 0 &&
-                    (ArcOptPass.IsCallOp(inst.Op) || inst.Op == MirOp.StrConcat ||
-                     inst.Op == MirOp.NewArray || inst.Op == MirOp.GetElem ||
-                     inst.Op == MirOp.SetElem || inst.Op == MirOp.IndexAddr)) {
-                    for (int a = 0; a < inst.ArgLen; a = a + 1) {
-                        int al = fn.ArgPool[inst.ArgStart + a];
-                        if (al >= 0 && al < nLocals) {
-                            ulong bit = 1UL << al;
-                            if ((d & bit) == 0UL) { u = u | bit; }
+                    } else if (ArcOptPass.IsCallOp(inst.Op) || inst.Op == MirOp.StrConcat ||
+                               inst.Op == MirOp.NewArray || inst.Op == MirOp.GetElem ||
+                               inst.Op == MirOp.SetElem || inst.Op == MirOp.IndexAddr) {
+                        for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                            int al = argPool[inst.ArgStart + a];
+                            if (al >= 0 && al < nLocals) {
+                                ulong bit = 1UL << al;
+                                if ((d & bit) == 0UL) { u = u | bit; }
+                            }
                         }
                     }
                 }
@@ -622,7 +1043,7 @@ public class ArcOptPass {
                 }
             } else if (t.Kind == MirTermKind.Invoke) {
                 for (int a = 0; a < t.ArgLen; a = a + 1) {
-                    int al = fn.ArgPool[t.ArgStart + a];
+                    int al = argPool[t.ArgStart + a];
                     if (al >= 0 && al < nLocals) {
                         ulong bit = 1UL << al;
                         if ((d & bit) == 0UL) { u = u | bit; }
@@ -634,6 +1055,8 @@ public class ArcOptPass {
             }
             useSet[b] = u;
             defSet[b] = d;
+            liveIn[b] = 0UL;
+            liveOut[b] = 0UL;
         }
 
         bool changed = true;
@@ -642,7 +1065,7 @@ public class ArcOptPass {
             changed = false;
             guard = guard + 1;
             for (int b = nBlocks - 1; b >= 0; b = b - 1) {
-                MirTerm t = fn.Blocks[b].Term;
+                MirTerm t = blocks[b].Term;
                 ulong outWord = 0UL;
                 switch (t.Kind) {
                     case MirTermKind.Goto:
@@ -657,7 +1080,7 @@ public class ArcOptPass {
                     case MirTermKind.Switch:
                         if (t.TargetA >= 0 && t.TargetA < nBlocks) { outWord = liveIn[t.TargetA]; }
                         for (int c = 0; c < t.CaseLen; c = c + 1) {
-                            int tgt = fn.SwitchCases[t.CaseStart + c].TargetBlock;
+                            int tgt = switchCases[t.CaseStart + c].TargetBlock;
                             if (tgt >= 0 && tgt < nBlocks) { outWord = outWord | liveIn[tgt]; }
                         }
                         break;
@@ -678,31 +1101,64 @@ public class ArcOptPass {
     }
 
     // One bit per local, with each block starting on a fresh word boundary.
-    private static ulong[] ComputeLiveOut(MirFunc fn, int nBlocks, int nLocals, int stride) {
+    private static ulong[] ComputeLiveOut(MirFunc fn, int nBlocks, int nLocals, int stride, ArcOptWorkState ws) {
+        List<MirBlock> blocks = fn.Blocks;
+        List<int> argPool = fn.ArgPool;
+        List<MirSwitchCase> switchCases = fn.SwitchCases;
         int total = nBlocks * stride;
-        ulong[] useSet = new ulong[total];
-        ulong[] defSet = new ulong[total];
-        ulong[] liveIn = new ulong[total];
-        ulong[] liveOut = new ulong[total];
+        ws.EnsureMultiWordCapacity(total);
+        ulong[] useSet = ws.UseSetM;
+        ulong[] defSet = ws.DefSetM;
+        ulong[] liveIn = ws.LiveInM;
+        ulong[] liveOut = ws.LiveOutM;
+        for (int k = 0; k < total; k = k + 1) {
+            useSet[k] = 0UL;
+            defSet[k] = 0UL;
+            liveIn[k] = 0UL;
+            liveOut[k] = 0UL;
+        }
 
         for (int b = 0; b < nBlocks; b = b + 1) {
-            MirBlock blk = fn.Blocks[b];
+            MirBlock blk = blocks[b];
+            List<MirInst> insts = blk.Insts;
+            int instCount = insts.Count;
             int row = b * stride;
-            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-                MirInst inst = blk.Insts[i];
-                ArcOptPass.RecordUse(useSet, defSet, row, inst.SrcA, nLocals);
-                ArcOptPass.RecordUse(useSet, defSet, row, inst.SrcB, nLocals);
-                ArcOptPass.RecordUse(useSet, defSet, row, inst.SrcC, nLocals);
-                if (inst.Op == MirOp.Phi) {
-                    for (int a = 1; a < inst.ArgLen; a = a + 2) {
-                        ArcOptPass.RecordUse(useSet, defSet, row, fn.ArgPool[inst.ArgStart + a], nLocals);
-                    }
-                } else if (inst.ArgLen > 0 &&
-                    (ArcOptPass.IsCallOp(inst.Op) || inst.Op == MirOp.StrConcat ||
-                     inst.Op == MirOp.NewArray || inst.Op == MirOp.GetElem ||
-                     inst.Op == MirOp.SetElem || inst.Op == MirOp.IndexAddr)) {
-                    for (int a = 0; a < inst.ArgLen; a = a + 1) {
-                        ArcOptPass.RecordUse(useSet, defSet, row, fn.ArgPool[inst.ArgStart + a], nLocals);
+            for (int i = 0; i < instCount; i = i + 1) {
+                MirInst inst = insts[i];
+                int sa = inst.SrcA;
+                if (sa >= 0 && sa < nLocals) {
+                    int slot = row + (sa >> 6);
+                    useSet[slot] = useSet[slot] | ((1UL << (sa & 63)) & ~defSet[slot]);
+                }
+                int sb = inst.SrcB;
+                if (sb >= 0 && sb < nLocals) {
+                    int slot = row + (sb >> 6);
+                    useSet[slot] = useSet[slot] | ((1UL << (sb & 63)) & ~defSet[slot]);
+                }
+                int sc = inst.SrcC;
+                if (sc >= 0 && sc < nLocals) {
+                    int slot = row + (sc >> 6);
+                    useSet[slot] = useSet[slot] | ((1UL << (sc & 63)) & ~defSet[slot]);
+                }
+                if (inst.ArgLen > 0) {
+                    if (inst.Op == MirOp.Phi) {
+                        for (int a = 1; a < inst.ArgLen; a = a + 2) {
+                            int al = argPool[inst.ArgStart + a];
+                            if (al >= 0 && al < nLocals) {
+                                int slot = row + (al >> 6);
+                                useSet[slot] = useSet[slot] | ((1UL << (al & 63)) & ~defSet[slot]);
+                            }
+                        }
+                    } else if (ArcOptPass.IsCallOp(inst.Op) || inst.Op == MirOp.StrConcat ||
+                               inst.Op == MirOp.NewArray || inst.Op == MirOp.GetElem ||
+                               inst.Op == MirOp.SetElem || inst.Op == MirOp.IndexAddr) {
+                        for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                            int al = argPool[inst.ArgStart + a];
+                            if (al >= 0 && al < nLocals) {
+                                int slot = row + (al >> 6);
+                                useSet[slot] = useSet[slot] | ((1UL << (al & 63)) & ~defSet[slot]);
+                            }
+                        }
                     }
                 }
                 if (inst.DstLocal >= 0 && inst.DstLocal < nLocals) {
@@ -712,12 +1168,22 @@ public class ArcOptPass {
             }
             MirTerm t = blk.Term;
             if (t.Kind == MirTermKind.Branch || t.Kind == MirTermKind.Switch) {
-                ArcOptPass.RecordUse(useSet, defSet, row, t.CondLocal, nLocals);
+                if (t.CondLocal >= 0 && t.CondLocal < nLocals) {
+                    int slot = row + (t.CondLocal >> 6);
+                    useSet[slot] = useSet[slot] | ((1UL << (t.CondLocal & 63)) & ~defSet[slot]);
+                }
             } else if (t.Kind == MirTermKind.Return || t.Kind == MirTermKind.Throw) {
-                ArcOptPass.RecordUse(useSet, defSet, row, t.RetLocal, nLocals);
+                if (t.RetLocal >= 0 && t.RetLocal < nLocals) {
+                    int slot = row + (t.RetLocal >> 6);
+                    useSet[slot] = useSet[slot] | ((1UL << (t.RetLocal & 63)) & ~defSet[slot]);
+                }
             } else if (t.Kind == MirTermKind.Invoke) {
                 for (int a = 0; a < t.ArgLen; a = a + 1) {
-                    ArcOptPass.RecordUse(useSet, defSet, row, fn.ArgPool[t.ArgStart + a], nLocals);
+                    int al = argPool[t.ArgStart + a];
+                    if (al >= 0 && al < nLocals) {
+                        int slot = row + (al >> 6);
+                        useSet[slot] = useSet[slot] | ((1UL << (al & 63)) & ~defSet[slot]);
+                    }
                 }
                 if (t.RetLocal >= 0 && t.RetLocal < nLocals) {
                     int slot = row + (t.RetLocal >> 6);
@@ -733,15 +1199,75 @@ public class ArcOptPass {
             guard = guard + 1;
             for (int b = nBlocks - 1; b >= 0; b = b - 1) {
                 int row = b * stride;
-                MirTerm t = fn.Blocks[b].Term;
+                MirTerm t = blocks[b].Term;
+                MirTermKind tk = t.Kind;
 
-                for (int w = 0; w < stride; w = w + 1) {
-                    ulong outWord = ArcOptPass.SuccLiveWord(fn, t, w, liveIn, nBlocks, stride);
-                    ulong inWord = useSet[row + w] | (outWord & ~defSet[row + w]);
-                    liveOut[row + w] = outWord;
-                    if (inWord != liveIn[row + w]) {
-                        liveIn[row + w] = inWord;
-                        changed = true;
+                if (tk == MirTermKind.Goto) {
+                    int ta = t.TargetA;
+                    if (ta >= 0 && ta < nBlocks) {
+                        int rowA = ta * stride;
+                        for (int w = 0; w < stride; w = w + 1) {
+                            ulong outWord = liveIn[rowA + w];
+                            ulong inWord = useSet[row + w] | (outWord & ~defSet[row + w]);
+                            liveOut[row + w] = outWord;
+                            if (inWord != liveIn[row + w]) {
+                                liveIn[row + w] = inWord;
+                                changed = true;
+                            }
+                        }
+                    } else {
+                        for (int w = 0; w < stride; w = w + 1) {
+                            ulong inWord = useSet[row + w];
+                            liveOut[row + w] = 0UL;
+                            if (inWord != liveIn[row + w]) {
+                                liveIn[row + w] = inWord;
+                                changed = true;
+                            }
+                        }
+                    }
+                } else if (tk == MirTermKind.Branch || tk == MirTermKind.Invoke || tk == MirTermKind.TryEnter) {
+                    int ta = t.TargetA;
+                    int tb = t.TargetB;
+                    bool validA = ta >= 0 && ta < nBlocks;
+                    bool validB = tb >= 0 && tb < nBlocks;
+                    int rowA = validA ? ta * stride : 0;
+                    int rowB = validB ? tb * stride : 0;
+                    for (int w = 0; w < stride; w = w + 1) {
+                        ulong outWord = 0UL;
+                        if (validA) { outWord = liveIn[rowA + w]; }
+                        if (validB) { outWord = outWord | liveIn[rowB + w]; }
+                        ulong inWord = useSet[row + w] | (outWord & ~defSet[row + w]);
+                        liveOut[row + w] = outWord;
+                        if (inWord != liveIn[row + w]) {
+                            liveIn[row + w] = inWord;
+                            changed = true;
+                        }
+                    }
+                } else if (tk == MirTermKind.Switch) {
+                    int ta = t.TargetA;
+                    bool validA = ta >= 0 && ta < nBlocks;
+                    int rowA = validA ? ta * stride : 0;
+                    for (int w = 0; w < stride; w = w + 1) {
+                        ulong outWord = validA ? liveIn[rowA + w] : 0UL;
+                        for (int c = 0; c < t.CaseLen; c = c + 1) {
+                            int tgt = switchCases[t.CaseStart + c].TargetBlock;
+                            if (tgt >= 0 && tgt < nBlocks) { outWord = outWord | liveIn[tgt * stride + w]; }
+                        }
+                        ulong inWord = useSet[row + w] | (outWord & ~defSet[row + w]);
+                        liveOut[row + w] = outWord;
+                        if (inWord != liveIn[row + w]) {
+                            liveIn[row + w] = inWord;
+                            changed = true;
+                        }
+                    }
+                } else {
+                    for (int w = 0; w < stride; w = w + 1) {
+                        ulong inWord = useSet[row + w];
+                        liveOut[row + w] = 0UL;
+                        if (inWord != liveIn[row + w]) {
+                            liveIn[row + w] = inWord;
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -749,37 +1275,6 @@ public class ArcOptPass {
 
         if (changed) { return null; }
         return liveOut;
-    }
-
-    private static void RecordUse(ulong[] useSet, ulong[] defSet, int row, int localId, int nLocals) {
-        if (localId < 0 || localId >= nLocals) { return; }
-        int slot = row + (localId >> 6);
-        ulong bit = 1UL << (localId & 63);
-        useSet[slot] = useSet[slot] | (bit & ~defSet[slot]);
-    }
-
-    private static ulong SuccLiveWord(MirFunc fn, MirTerm t, int w, ulong[] liveIn, int nBlocks, int stride) {
-        ulong result = 0UL;
-        switch (t.Kind) {
-            case MirTermKind.Goto:
-            case MirTermKind.Branch:
-            case MirTermKind.Invoke:
-            case MirTermKind.TryEnter:
-            case MirTermKind.Switch:
-                if (t.TargetA >= 0 && t.TargetA < nBlocks) { result = liveIn[t.TargetA * stride + w]; }
-                break;
-            default:
-                return 0UL;
-        }
-        if (t.Kind == MirTermKind.Switch) {
-            for (int c = 0; c < t.CaseLen; c = c + 1) {
-                int tgt = fn.SwitchCases[t.CaseStart + c].TargetBlock;
-                if (tgt >= 0 && tgt < nBlocks) { result = result | liveIn[tgt * stride + w]; }
-            }
-        } else if (t.Kind != MirTermKind.Goto && t.TargetB >= 0 && t.TargetB < nBlocks) {
-            result = result | liveIn[t.TargetB * stride + w];
-        }
-        return result;
     }
 
     private static bool IsArcOp(MirOp op) {

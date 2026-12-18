@@ -50,9 +50,34 @@ public class AsyncLock : IDisposable {
         }
     }
 
-    // 获取互斥访问。已在持有时直接返回；否则挂起等待，绝不占 worker 线程。
-    public async void Enter() {
+    // 获取互斥访问。空闲且未取消时走同步零分配快路径直接返回 Task.CompletedTask；
+    // 否则挂起等待，绝不占 worker 线程。默认感知当前协程作用域的隐式取消信号。
+    public Task Enter() {
+        if (!TaskTree.IsCurrentCancelled()) {
+            AsyncGate wake = null;
+            bool acquired = false;
+            lock (this) {
+                if (!this.closed && this.held == 0) {
+                    this.held = 1;
+                    acquired = true;
+                    if (this.waiters > 0) {
+                        wake = this.gate;
+                    }
+                }
+            }
+            if (acquired) {
+                if (wake != null) {
+                    wake.Signal();
+                }
+                return Task.CompletedTask;
+            }
+        }
+        return this.EnterSlow();
+    }
+
+    private async Task EnterSlow() {
         while (true) {
+            TaskTree.ThrowIfCurrentCancelled();
             AsyncGate wake = null;
             bool acquired = false;
             lock (this) {
@@ -79,6 +104,88 @@ public class AsyncLock : IDisposable {
             bool ok = false;
             try {
                 ok = await this.gate.Wait();
+            } finally {
+                lock (this) {
+                    if (this.waiters > 0) {
+                        this.waiters = this.waiters - 1;
+                    }
+                }
+            }
+            if (!ok) {
+                throw new ObjectDisposedException("AsyncLock");
+            }
+        }
+    }
+
+    // 带超时的互斥获取（毫秒）：超时前获取返回 true，超时返回 false；timeoutMs < 0 退化为无超时等待。
+    public Task<bool> Enter(int timeoutMs) {
+        if (!TaskTree.IsCurrentCancelled()) {
+            AsyncGate wake = null;
+            bool acquired = false;
+            bool closedNow = false;
+            lock (this) {
+                if (this.closed) {
+                    closedNow = true;
+                } else if (this.held == 0) {
+                    this.held = 1;
+                    acquired = true;
+                    if (this.waiters > 0) {
+                        wake = this.gate;
+                    }
+                }
+            }
+            if (acquired) {
+                if (wake != null) {
+                    wake.Signal();
+                }
+                return Task.FromResult(true);
+            }
+            if (!closedNow && timeoutMs == 0) {
+                return Task.FromResult(false);
+            }
+        }
+        return this.EnterTimedSlow(timeoutMs);
+    }
+
+    private async Task<bool> EnterTimedSlow(int timeoutMs) {
+        if (timeoutMs < 0) {
+            await this.EnterSlow();
+            return true;
+        }
+        long start = Stopwatch.GetTimestamp();
+        while (true) {
+            TaskTree.ThrowIfCurrentCancelled();
+            AsyncGate wake = null;
+            bool acquired = false;
+            lock (this) {
+                if (this.closed) {
+                    throw new ObjectDisposedException("AsyncLock");
+                }
+                if (this.held == 0) {
+                    this.held = 1;
+                    acquired = true;
+                    if (this.waiters > 0) {
+                        wake = this.gate;
+                    }
+                } else {
+                    if (timeoutMs == 0) { return false; }
+                    double elapsed = Stopwatch.GetElapsedTimeMilliseconds(start);
+                    if (elapsed >= (double)timeoutMs) { return false; }
+                    this.waiters = this.waiters + 1;
+                }
+            }
+            if (acquired) {
+                if (wake != null) {
+                    wake.Signal();
+                }
+                return true;
+            }
+            double spent = Stopwatch.GetElapsedTimeMilliseconds(start);
+            int remaining = timeoutMs - (int)spent;
+            if (remaining < 1) { remaining = 1; }
+            bool ok = false;
+            try {
+                ok = await this.gate.Wait(remaining);
             } finally {
                 lock (this) {
                     if (this.waiters > 0) {

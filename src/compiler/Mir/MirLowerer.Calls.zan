@@ -22,8 +22,8 @@ public partial class MirLowerer {
     }
 
     private int TryLowerNativeCall(int nodeId, AstNode n, int callSymId, int fullNameId) {
-        string name = fullNameId > 0 ? this.Interner.Get(fullNameId) : "";
-        if (name == "System.NativeMemory.Add" && n.ListLen == 2 && n.B >= 0) {
+        if (fullNameId <= 0) { return -1; }
+        if (fullNameId == this.fnNativeMemAdd && n.ListLen == 2 && n.B >= 0) {
             List<int> mta = this.ResolveCallMethodTypeArgs(n, callSymId, 0, null);
             int elemTid = mta.Count > 0 ? mta[0] : this.Sema.Types.TypeU8;
             int ptrSz = this.Target != null ? this.Target.PointerSize() : 8;
@@ -39,7 +39,7 @@ public partial class MirLowerer {
             this.Emit(MirInst.MakeBinary(resLoc, this.Sema.Types.TypeNInt, TokenKind.Plus, baseLoc, offLoc, MirInstFlags.None(), n.Span));
             return resLoc;
         }
-        if (name == "System.NativeMemory.FunctionPointer" && n.ListLen == 1) {
+        if (fullNameId == this.fnNativeMemFnPtr && n.ListLen == 1) {
             int targetArgNode = this.Arena.GetChild(nodeId, 0);
             int targetSymId = this.Sema.GetNodeSymbol(targetArgNode);
             int directFid = targetSymId > 0 ? this.module.LookupFuncBySym(targetSymId) : -1;
@@ -96,7 +96,7 @@ public partial class MirLowerer {
 
     private int LowerIndirectCallee(AstNode n, AstNode callee) {
         bool isDelegateInvoke = false;
-        if (callee.Kind == AstKind.MemberAccess && this.Interner != null && this.Interner.Get(callee.NameId) == "Invoke") {
+        if (callee.Kind == AstKind.MemberAccess && this.nameInvoke > 0 && callee.NameId == this.nameInvoke) {
             int rTy = this.RecvTypeSubst(callee.A);
             SemaType rTi = this.Sema.Types.GetType(rTy);
             if (rTi.Kind == TypeKind.Func || rTi.Kind == TypeKind.Delegate ||
@@ -190,10 +190,10 @@ public partial class MirLowerer {
                 SemaType rTi = rType > 0 ? this.Sema.Types.GetType(rType) : new SemaType(TypeKind.Error, 0, 0, 0, 0, 0, 0, 0);
                 int rSym = rTi.SymId;
                 if (rSym <= 0 && rType > 0) {
-                    if (rTi.Kind == TypeKind.String && this.Interner != null) {
-                        rSym = this.Sema.Symbols.LookupFullName(this.Interner.Intern("System.String"));
-                    } else if (rTi.Kind == TypeKind.Object && this.Interner != null) {
-                        rSym = this.Sema.Symbols.LookupFullName(this.Interner.Intern("System.Object"));
+                    if (rTi.Kind == TypeKind.String) {
+                        rSym = this.GetSystemStringSym();
+                    } else if (rTi.Kind == TypeKind.Object) {
+                        rSym = this.GetSystemObjectSym();
                     }
                 }
                 int dynSym = rSym > 0 ? this.FindMethodInHierarchyByArity(rSym, callee.NameId, n.ListLen) : 0;
@@ -218,7 +218,7 @@ public partial class MirLowerer {
                 } else if (this.curTpSyms != null && this.curTpSyms.Count > 0 &&
                            rTi.Kind != TypeKind.Delegate && rTi.Kind != TypeKind.Func &&
                            (rSym <= 0 || this.LookupMemberInHierarchy(rSym, callee.NameId) <= 0) &&
-                           (this.Interner == null || this.Interner.Get(callee.NameId) != "Invoke")) {
+                           (this.nameInvoke <= 0 || callee.NameId != this.nameInvoke)) {
                     // Open-generic template forward stub: unresolved member call on concrete T
                     // evaluates arguments and returns default(exprType) cleanly.
                     for (int ai = 0; ai < n.ListLen; ai = ai + 1) {
@@ -228,9 +228,9 @@ public partial class MirLowerer {
                 }
             }
         }
-        if (callee.Kind == AstKind.Ident) {
-            string bareName = this.Interner != null ? this.Interner.Get(callee.NameId) : "";
-            if (bareName == "offsetof") {
+        if (callee.Kind == AstKind.Ident && callee.NameId > 0) {
+            int bareId = callee.NameId;
+            if (bareId == this.nameOffsetof) {
                 int fieldOff = 0;
                 if (callSymId > 0) {
                     Symbol fs = this.Sema.Symbols.GetSymbol(callSymId);
@@ -246,10 +246,10 @@ public partial class MirLowerer {
                 return dst;
             }
             if (callSymId <= 0) {
-                if (bareName == "static_assert") {
+                if (bareId == this.nameStaticAssert) {
                     return -1;
                 }
-                if (n.ListLen == 1 && (bareName == "likely" || bareName == "unlikely" || bareName == "comptime")) {
+                if (n.ListLen == 1 && (bareId == this.nameLikely || bareId == this.nameUnlikely || bareId == this.nameComptime)) {
                     return this.LowerExpr(this.Arena.GetChild(nodeId, 0));
                 }
             }
@@ -355,23 +355,23 @@ public partial class MirLowerer {
             Symbol callSym = this.Sema.Symbols.GetSymbol(callSymId);
             bool hasRecvArg = !callSym.IsStatic();
             this.FinalizeCallArgs(callSymId, ownerGenericTypeId, argLocals, actualArgTypes, hasRecvArg, n.Span, nodeId);
-            string callFull = callSym.FullNameId > 0 ? this.Interner.Get(callSym.FullNameId) : "";
-            bool isNativeInvokeWithCC = callFull == "System.NativeMemory.InvokeWithCC" || callFull == "System.NativeMemory.InvokeVoidWithCC";
+            int callFullId = callSym.FullNameId;
+            bool isNativeInvokeWithCC = callFullId > 0 && (callFullId == this.fnNativeMemInvokeWithCC || callFullId == this.fnNativeMemInvokeVoidWithCC);
             if (isNativeInvokeWithCC && argLocals.Count >= 2) {
                 List<int> fwdArgs = new List<int>();
                 for (int ai = 1; ai < argLocals.Count; ai = ai + 1) {
                     fwdArgs.Add(argLocals[ai]);
                 }
                 argLocals = fwdArgs;
-                string targetName = callFull == "System.NativeMemory.InvokeVoidWithCC" ? "InvokeVoid" : "Invoke";
+                string targetName = callFullId == this.fnNativeMemInvokeVoidWithCC ? "InvokeVoid" : "Invoke";
                 int fwdSym = this.Sema.Symbols.LookupMember(callSym.ParentSymId, this.Interner.Intern(targetName));
                 if (fwdSym > 0) {
                     callSymId = fwdSym;
                 }
             }
-            bool isVariadicNativeInvoke = callFull == "System.NativeMemory.Invoke" || callFull == "System.NativeMemory.InvokeVoid" ||
-                callFull == "System.NativeMemory.InvokeVariadic" || callFull == "System.NativeMemory.InvokeVariadicVoid" ||
-                isNativeInvokeWithCC;
+            bool isVariadicNativeInvoke = isNativeInvokeWithCC || (callFullId > 0 &&
+                (callFullId == this.fnNativeMemInvoke || callFullId == this.fnNativeMemInvokeVoid ||
+                 callFullId == this.fnNativeMemInvokeVariadic || callFullId == this.fnNativeMemInvokeVariadicVoid));
             if (!isVariadicNativeInvoke && ownerGenericTypeId <= 0 && callSym.ParentSymId > 0 &&
                 this.Sema.Symbols.GetTypeParamCount(callSym.ParentSymId) > 0) {
                 ownerGenericTypeId = MirGenericBuilder.InferOwnerGenericType(this.Sema, callSymId, actualArgTypes, exprType);
@@ -451,7 +451,7 @@ public partial class MirLowerer {
         bool isExtern = (cs.Flags & AstFlags.Extern()) != 0 || (cs.ExtraFlags & SymExtraFlags.DllImport()) != 0;
         if (!isExtern) { return; }
         int linkName = cs.LinkNameId > 0 ? cs.LinkNameId : cs.NameId;
-        if (linkName <= 0 || this.Interner.Get(linkName) != "free") { return; }
+        if (linkName <= 0 || linkName != this.nameFree) { return; }
         AstNode callNode = this.Arena.GetNode(callNodeId);
         if (callNode.ListLen != 1) { return; }
 
@@ -549,8 +549,8 @@ public partial class MirLowerer {
                 // the Zan core runtime bridge (`DllImport("zanrt_core")`, ZanCoreRt.*): skip those.
                 bool ownedRet = cs.ParentSymId > 0 &&
                     (this.Sema.Symbols.GetSymbol(cs.ParentSymId).ExtraFlags & SymExtraFlags.IsIntrinsic()) != 0;
-                if (!ownedRet && cs.DllNameId > 0 && this.Interner != null) {
-                    ownedRet = this.Interner.Get(cs.DllNameId) == "zanrt_core";
+                if (!ownedRet && cs.DllNameId > 0 && this.nameZanrtCore > 0) {
+                    ownedRet = cs.DllNameId == this.nameZanrtCore;
                 }
                 // Bare `extern` without [DllImport] is a compiler builtin (ZanCoreRt.BytesToStr): owned.
                 if (!ownedRet && (cs.ExtraFlags & SymExtraFlags.DllImport()) != 0) {

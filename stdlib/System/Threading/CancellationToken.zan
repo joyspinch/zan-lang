@@ -47,7 +47,13 @@ public class CancellationToken : IDisposable {
     // 一次，N 个挂起者只有一个被唤醒，其余永久挂死；登记与挂起之间的窗口
     // 由私有门的暂存信号语义兜住（唤醒后锁下重查标志）。已取消返回 true；
     // 令牌已 Close（未取消）返回 false 并唤醒挂起者，不再挂死。
-    public async bool WaitHandle() {
+    public Task<bool> WaitHandle() {
+        if (this.isCancellationRequested) { return Task.FromResult(true); }
+        if (this.closed) { return Task.FromResult(false); }
+        return this.WaitHandleSlow();
+    }
+
+    private async Task<bool> WaitHandleSlow() {
         if (this.isCancellationRequested) { return true; }
         Gate mine = null;
         bool waiting = false;
@@ -73,6 +79,50 @@ public class CancellationToken : IDisposable {
                             waiting = false;
                         }
                     }
+                }
+            } finally {
+                lock (this) {
+                    if (this.waiters != null) {
+                        for (int i = 0; i < this.waiters.Count; i = i + 1) {
+                            if (this.waiters[i] == mine) {
+                                this.waiters.RemoveAt(i);
+                                break;
+                            }
+                        }
+                    }
+                }
+                mine.Close();
+            }
+        }
+        return canceled;
+    }
+
+    // 带超时的事件驱动取消等待（基于 Gate.zan_gate_arm_ms，零轮询）：
+    // 已取消返回 true；超时或令牌已 Close（未取消）返回 false；timeoutMs < 0 退化为无超时等待。
+    public Task<bool> WaitHandle(int timeoutMs) {
+        if (this.isCancellationRequested) { return Task.FromResult(true); }
+        if (timeoutMs == 0 || this.closed) { return Task.FromResult(false); }
+        if (timeoutMs < 0) { return this.WaitHandle(); }
+        return this.WaitHandleTimedSlow(timeoutMs);
+    }
+
+    private async Task<bool> WaitHandleTimedSlow(int timeoutMs) {
+        if (this.isCancellationRequested) { return true; }
+        Gate mine = null;
+        bool canceled = false;
+        lock (this) {
+            if (this.isCancellationRequested) {
+                canceled = true;
+            } else if (!this.closed) {
+                mine = new Gate();
+                this.waiters.Add(mine);
+            }
+        }
+        if (mine != null) {
+            try {
+                await mine.Wait(timeoutMs);
+                lock (this) {
+                    canceled = this.isCancellationRequested;
                 }
             } finally {
                 lock (this) {

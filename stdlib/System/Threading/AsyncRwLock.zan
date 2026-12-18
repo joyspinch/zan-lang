@@ -15,7 +15,6 @@ public class AsyncRwLock : IDisposable {
     public int readersWaiting;
     public AsyncGate readGate;
     public AsyncGate writeGate;
-    public nint mtx;
     private bool closed;
     private object syncLock;
 
@@ -26,15 +25,38 @@ public class AsyncRwLock : IDisposable {
         this.readersWaiting = 0;
         this.readGate = new AsyncGate();
         this.writeGate = new AsyncGate();
-        this.mtx = 0;
         this.closed = false;
         this.syncLock = new object();
     }
 
-    // 获取共享（读）访问；当写者持有锁
-    // 或正在等待锁时挂起。无竞争快路径零额外信号。
-    public async void EnterRead() {
+    // 获取共享（读）访问；当写者持有锁或正在等待锁时挂起。
+    // 无竞争且未取消时走同步零分配快路径直接返回 Task.CompletedTask，默认感知隐式作用域取消。
+    public Task EnterRead() {
+        if (!TaskTree.IsCurrentCancelled()) {
+            AsyncGate rgWake = null;
+            bool acquired = false;
+            lock (this.syncLock) {
+                if (!this.closed && !this.writer && this.writersWaiting == 0) {
+                    this.readers = this.readers + 1;
+                    acquired = true;
+                    if (this.readersWaiting > 0) {
+                        rgWake = this.readGate;
+                    }
+                }
+            }
+            if (acquired) {
+                if (rgWake != null) {
+                    rgWake.Signal();
+                }
+                return Task.CompletedTask;
+            }
+        }
+        return this.EnterReadSlow();
+    }
+
+    private async Task EnterReadSlow() {
         while (true) {
+            TaskTree.ThrowIfCurrentCancelled();
             AsyncGate rg = null;
             AsyncGate rgWake = null;
             bool acquired = false;
@@ -95,9 +117,26 @@ public class AsyncRwLock : IDisposable {
         }
     }
 
-    // 获取排他（写）访问；挂起直到所有读线程
-    // 以及当前写线程都释放。
-    public async void EnterWrite() {
+    // 获取排他（写）访问；无读者、无写者且无排队写者时走同步零分配单锁快路径，
+    // 否则挂起直到所有读线程以及当前写线程都释放，默认感知隐式作用域取消。
+    public Task EnterWrite() {
+        if (!TaskTree.IsCurrentCancelled()) {
+            bool acquired = false;
+            lock (this.syncLock) {
+                if (!this.closed && !this.writer && this.readers == 0 && this.writersWaiting == 0) {
+                    this.writer = true;
+                    acquired = true;
+                }
+            }
+            if (acquired) {
+                return Task.CompletedTask;
+            }
+        }
+        return this.EnterWriteSlow();
+    }
+
+    private async Task EnterWriteSlow() {
+        TaskTree.ThrowIfCurrentCancelled();
         lock (this.syncLock) {
             if (this.closed) {
                 throw new ObjectDisposedException("AsyncRwLock");
@@ -107,6 +146,7 @@ public class AsyncRwLock : IDisposable {
         bool acquired = false;
         try {
             while (true) {
+                TaskTree.ThrowIfCurrentCancelled();
                 AsyncGate wg = null;
                 lock (this.syncLock) {
                     if (this.closed) {
@@ -159,7 +199,7 @@ public class AsyncRwLock : IDisposable {
         AsyncGate wg = null;
         AsyncGate rg = null;
         lock (this.syncLock) {
-            if (this.closed) {
+            if (this.closed || !this.writer) {
                 return;
             }
             this.writer = false;
