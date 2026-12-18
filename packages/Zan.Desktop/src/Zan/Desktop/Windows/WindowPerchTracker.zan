@@ -1,10 +1,13 @@
 using System;
+using System.Diagnostics;
 
 namespace Zan.Desktop.Windows;
 
 // 活动窗口标题栏栖息追踪器（商业桌宠标志交互：坐在 Chrome/IDE/记事本窗口顶边巡逻与下落）：
-// Windows 下通过 user32!GetForegroundWindow + GetWindowRect + IsWindowVisible + IsIconic + IsZoomed
-// 实时检测可栖息的非最大化前景窗口顶边，自动排除自身句柄、桌面壳与过窄/无顶部净空窗口。
+// Windows 下通过 user32!GetForegroundWindow + GetWindowRect 实时检测非最大化前景窗口顶边；
+// macOS 下通过 CoreGraphics CGWindowListCopyWindowInfo 检测前台应用 layer=0 窗口；
+// Linux X11 下通过 xprop + xwininfo 检测前景非最大化窗口；
+// 自动排除自身句柄/进程、桌面壳与过窄/无顶部净空窗口。
 public static class WindowPerchTracker {
     #if WINDOWS
     [DllImport("user32", EntryPoint = "GetForegroundWindow")]
@@ -33,6 +36,7 @@ public static class WindowPerchTracker {
     // minWidthPx: 窗口最小宽度要求；topHeadroomPx: 窗口顶边距屏幕顶部最小留空（防止宠物脑袋被裁出屏外）。
     public static WindowPerchSurface QueryForegroundPerch(nint selfHwnd, int minWidthPx, int topHeadroomPx) {
         WindowPerchSurface empty = new WindowPerchSurface();
+        int minW = minWidthPx > 0 ? minWidthPx : 120;
         #if WINDOWS
         nint fg = WinGetForegroundWindow();
         if (fg == 0 || fg == selfHwnd) { return empty; }
@@ -51,16 +55,154 @@ public static class WindowPerchTracker {
             int right = r[2];
             int bottom = r[3];
             int width = right - left;
-            int minW = minWidthPx > 0 ? minWidthPx : 120;
             bool valid = width >= minW && top >= topHeadroomPx && bottom > top + 40;
             return WindowPerchSurface.FromRect(fg, left, top, right, bottom, valid);
         } finally {
             NativeMemory.Free(rectBuf);
         }
+        #elif MACOS
+        string script = "ObjC.import('AppKit'); ObjC.import('CoreGraphics');\n"
+            + "var selfPid = " + Convert.ToString(Environment.ProcessId) + ";\n"
+            + "var screens = $.NSScreen.screens;\n"
+            + "if (Number(screens.count) == 0) { ''; } else {\n"
+            + "  var app = $.NSWorkspace.sharedWorkspace.frontmostApplication;\n"
+            + "  if (app.isNil()) { ''; } else {\n"
+            + "    var pid = Number(app.processIdentifier);\n"
+            + "    if (pid == selfPid) { ''; } else {\n"
+            + "      var list = ObjC.castRefToObject($.CGWindowListCopyWindowInfo(17, 0));\n"
+            + "      var out = '';\n"
+            + "      for (var i = 0; i < Number(list.count); i++) {\n"
+            + "        var w = list.objectAtIndex(i);\n"
+            + "        if (Number(w.objectForKey('kCGWindowOwnerPID').intValue) != pid) { continue; }\n"
+            + "        if (Number(w.objectForKey('kCGWindowLayer').intValue) != 0) { continue; }\n"
+            + "        var b = w.objectForKey('kCGWindowBounds');\n"
+            + "        if (!b.isNil()) {\n"
+            + "          var x = Math.round(Number(b.objectForKey('X').doubleValue));\n"
+            + "          var y = Math.round(Number(b.objectForKey('Y').doubleValue));\n"
+            + "          var ww = Math.round(Number(b.objectForKey('Width').doubleValue));\n"
+            + "          var wh = Math.round(Number(b.objectForKey('Height').doubleValue));\n"
+            + "          var wid = Number(w.objectForKey('kCGWindowNumber').intValue);\n"
+            + "          if (ww > 0 && wh > 0) { out = wid + ',' + x + ',' + y + ',' + (x + ww) + ',' + (y + wh); break; }\n"
+            + "        }\n"
+            + "      }\n"
+            + "      out;\n"
+            + "    }\n"
+            + "  }\n"
+            + "}";
+        List<string> args = new List<string>();
+        args.Add("-l");
+        args.Add("JavaScript");
+        args.Add("-e");
+        args.Add(script);
+        ProcessResult res = Process.CaptureSafe("/usr/bin/osascript", args);
+        if (res.exitCode != 0) { return empty; }
+        List<int> nums = WindowPerchTracker.ParseSignedInts(res.Text());
+        if (nums.Count >= 5) {
+            nint winId = (nint)nums[0];
+            if (selfHwnd != 0 && winId == selfHwnd) { return empty; }
+            int left = nums[1];
+            int top = nums[2];
+            int right = nums[3];
+            int bottom = nums[4];
+            bool valid = (right - left) >= minW && top >= topHeadroomPx && bottom > top + 40;
+            return WindowPerchSurface.FromRect(winId, left, top, right, bottom, valid);
+        }
+        return empty;
+        #elif LINUX
+        List<string> a1 = new List<string>();
+        a1.Add("-root");
+        a1.Add("_NET_ACTIVE_WINDOW");
+        ProcessResult r1 = Process.CaptureSafe("xprop", a1);
+        if (r1.exitCode != 0) { return empty; }
+        string txt = r1.Text();
+        int hx = txt.IndexOf("0x");
+        if (hx < 0) { return empty; }
+        int end = hx + 2;
+        while (end < txt.Length) {
+            int c = txt[end] & 255;
+            bool ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+            if (!ok) { break; }
+            end = end + 1;
+        }
+        string winIdStr = txt.Substring(hx, end - hx);
+        if (winIdStr == "0x0" || winIdStr.Length <= 2) { return empty; }
+        List<string> a2 = new List<string>();
+        a2.Add("-id");
+        a2.Add(winIdStr);
+        a2.Add("_NET_WM_STATE");
+        ProcessResult r2 = Process.CaptureSafe("xprop", a2);
+        if (r2.exitCode == 0) {
+            string st = r2.Text();
+            if (st.IndexOf("_NET_WM_STATE_FULLSCREEN") >= 0
+                || st.IndexOf("_NET_WM_STATE_MAXIMIZED_VERT") >= 0
+                || st.IndexOf("_NET_WM_STATE_HIDDEN") >= 0) {
+                return empty;
+            }
+        }
+        List<string> a3 = new List<string>();
+        a3.Add("-id");
+        a3.Add(winIdStr);
+        ProcessResult r3 = Process.CaptureSafe("xwininfo", a3);
+        if (r3.exitCode != 0 || r3.lines == null) { return empty; }
+        int left = 0;
+        int top = 0;
+        int width = 0;
+        int height = 0;
+        bool hasX = false;
+        bool hasY = false;
+        for (int i = 0; i < r3.lines.Count; i = i + 1) {
+            string ln = r3.lines[i].Trim();
+            if (ln.StartsWith("Absolute upper-left X:")) {
+                List<int> ns = WindowPerchTracker.ParseSignedInts(ln);
+                if (ns.Count > 0) { left = ns[0]; hasX = true; }
+            } else if (ln.StartsWith("Absolute upper-left Y:")) {
+                List<int> ns = WindowPerchTracker.ParseSignedInts(ln);
+                if (ns.Count > 0) { top = ns[0]; hasY = true; }
+            } else if (ln.StartsWith("Width:")) {
+                List<int> ns = WindowPerchTracker.ParseSignedInts(ln);
+                if (ns.Count > 0) { width = ns[0]; }
+            } else if (ln.StartsWith("Height:")) {
+                List<int> ns = WindowPerchTracker.ParseSignedInts(ln);
+                if (ns.Count > 0) { height = ns[0]; }
+            }
+        }
+        if (hasX && hasY && width > 0 && height > 0) {
+            int right = left + width;
+            int bottom = top + height;
+            bool valid = width >= minW && top >= topHeadroomPx && height > 40;
+            return WindowPerchSurface.FromRect((nint)1, left, top, right, bottom, valid);
+        }
+        return empty;
         #else
         return empty;
         #endif
     }
+
+    #if !WINDOWS
+    private static List<int> ParseSignedInts(string s) {
+        List<int> outList = new List<int>();
+        if (s == null) { return outList; }
+        int i = 0;
+        while (i < s.Length) {
+            int c = s[i] & 255;
+            if ((c >= 48 && c <= 57) || (c == 45 && i + 1 < s.Length && (s[i + 1] & 255) >= 48 && (s[i + 1] & 255) <= 57)) {
+                bool neg = false;
+                if (c == 45) { neg = true; i = i + 1; }
+                long v = 0L;
+                bool overflow = false;
+                while (i < s.Length && (s[i] & 255) >= 48 && (s[i] & 255) <= 57) {
+                    v = v * 10L + (long)((s[i] & 255) - 48);
+                    if (v > 2147483647L) { overflow = true; }
+                    i = i + 1;
+                }
+                if (!overflow) { outList.Add(neg ? (int)(0L - v) : (int)v); }
+            } else {
+                i = i + 1;
+            }
+        }
+        return outList;
+    }
+    #endif
 
     // 判定宠物脚底是否刚好落在前景窗口顶边吸附带内（向上起跳 velY < -20 时不吸附，避免起跳即粘住）。
     public static bool CanAttachToPerch(int petX, int petY, int petWidth, int petHeight,
