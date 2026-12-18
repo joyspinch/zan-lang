@@ -39,13 +39,12 @@ Following aardio's model:
 
 There is no `native/{win,linux,macos}/` tree. Native driver binaries live in a
 `drivers/` subdirectory of the module that owns them, one subdirectory per
-target (named after the cross-compile toolchain, see `zan_driver_subdir` in
-`src/compiler_c/main.c`):
+target (named after the cross-compile toolchain, see `src/compiler/Driver/`):
 
 ```
-packages/Zan.Gui/src/Zan/Gui/drivers/           # GUI native driver (zan_gui)
-├── driver.manifest           # one `-l` basename per line, e.g. "zan_gui"
-├── win-x64/                  # zan_gui.dll + import lib + WebView2 loader
+<module>/drivers/             # example native driver layout
+├── driver.manifest           # one `-l` basename per line, e.g. "sqlite3"
+├── win-x64/                  # native DLL + import lib
 ├── win-arm64/
 ├── linux-x64/
 ├── linux-arm64/
@@ -53,16 +52,16 @@ packages/Zan.Gui/src/Zan/Gui/drivers/           # GUI native driver (zan_gui)
 └── macos-arm64/
 ```
 
-`zanc` discovers every `drivers/driver.manifest` under the stdlib root at
-compile time (`zan_discover_drivers`, `src/compiler_c/main.c`); on `--publish`
+`zanc` discovers every `drivers/driver.manifest` under the `stdlib` and `packages` roots at
+compile time (in `src/compiler/Driver/`); on `--publish`
 the listed libraries are copied next to the executable (default
 `--link-mode shared`; `--link-mode static` folds a driver into the exe where
 a static archive exists).
 
 Cross-platform code is written with conditional compilation. The predefined
 symbols are `WINDOWS`, `WIN32`, `LINUX`, `MACOS`, `APPLE`, `ARM64`, `X86_64`,
-`RISCV64`, `WASM32`, `WASI`, `MUSL` and `ZAN` (defined in `src/compiler/
-main.c`); stdlib code tests them directly, e.g.:
+`RISCV64`, `WASM32`, `WASI`, `MUSL` and `ZAN` (defined in `src/compiler/Driver/`);
+stdlib code tests them directly, e.g.:
 
 ```csharp
 using System;
@@ -94,8 +93,8 @@ DateTime, Guid, Random…). Thematic groups — exceptions, FFI/interop,
 extension methods — live in same-namespace subdirectories (`Exceptions/`,
 `Interop/`, `Extensions/`, like the pre-existing `Models/`): their files
 still declare `namespace System`, and the compiler pulls them in exactly
-like root files (first-file namespace probe in `glob_stdlib_dir`,
-`src/compiler_c/main.c` — one level deep, every file in such a subdirectory
+like root files (first-file namespace probe in `src/compiler/Driver/`
+— one level deep, every file in such a subdirectory
 must declare the parent namespace). Keep new non-primitive files out of
 the root: everything loose there gets compiled into every `using System;`
 program.
@@ -203,7 +202,7 @@ packages/                            # 独立拆解的高性能可复用包生�
 
 **Compiler builtins vs. stdlib files.** `Console`, `Math`, `String`, `List<T>`,
 `Dict<K,V>`, `StringBuilder` and the array/string types are implemented inside
-the compiler (`src/compiler_c/builtin_api.c`), so there are no `System/Console.zan`,
+the compiler (`src/compiler/Sema/`), so there are no `System/Console.zan`,
 `System/Math.zan`, `System/String.zan`, `Collections/List.zan` or
 `Text/StringBuilder.zan` files. `Convert` and `Environment` have compiler
 builtins complemented by source extensions in `stdlib/System/Convert.zan` and
@@ -216,7 +215,7 @@ a namespace is simply a directory (see §4).
 
 ### 3.1 System.Console
 
-`Console` is a **compiler builtin** (`src/compiler_c/builtin_api.c`) — there is
+`Console` is a **compiler builtin** (`src/compiler/Sema/`) — there is
 no `System/Console.zan` file. Its members are:
 
 ```csharp
@@ -317,7 +316,7 @@ and game-side math in this repository is `double`-dominant).
 ### 3.3 System.Collections.List<T>
 
 `List<T>` is a **compiler builtin** (dynamic array with copy-on-write
-semantics; `src/compiler_c/builtin_api.c`). Its built-in members are:
+semantics; `src/compiler/Sema/`). Its built-in members are:
 
 ```csharp
 // Properties
@@ -849,7 +848,7 @@ length) rather than library types — they are the only zero-copy view over
 native memory; there is no managed `ArraySegment<T>`.
 
 The async I/O stack is implemented end to end and verified on Linux, macOS and
-Windows: one readiness/completion reactor (`src/runtime_c/rt_io.c`) with `epoll`
+Windows: one readiness/completion reactor (`src/runtime/`) with `epoll`
 (Linux), `kqueue` (macOS/BSD), `IOCP` (Windows) and `select` (fallback)
 backends; `Socket.*Async` / `AsyncSocket` / `TcpClient` / `TcpListener` /
 `UdpClient` suspend on it.
@@ -1145,13 +1144,12 @@ Sources: [Control lifecycle](../packages/Zan.Gui/src/Gui/Core/Control/Control.Li
 
 When the compiler encounters `using System.IO`, it **auto-includes every
 `*.zan` file in the `System/IO/` directory** of the stdlib root
-(`scan_using_tokens` → `auto_include_namespace` → `glob_stdlib_dir` in
-`src/compiler_c/main.c`):
+(in `src/compiler/Driver/`):
 
 1. All `*.zan` files directly under `<stdlib_path>/System/IO/` (one level —
    subdirectories are separate namespaces that need their own `using`).
 2. Any additional `*.zan` files found under the same namespace in installed
-   packages (`.zan-packages/`, resolved via `zan_pkg_find_namespace`).
+   packages (`.zan-packages/`, resolved by the package loader in `src/compiler/Driver/`).
 
 There is **no `<project_root>/lib/` override** and no `mod.zan` entry point:
 a `using` maps directly to a directory glob. `using System;` imports the
@@ -1174,7 +1172,7 @@ subdirectory:
    On macOS, a versioned driver may provide `<lib>.bundle`; when
    `lib<lib>.dylib` is absent, the compiler links the first safe filename in
    that manifest.
-2. `zan_discover_drivers` (`src/compiler_c/main.c`) scans the stdlib root for
+2. The driver discovery pass (`src/compiler/Driver/`) scans the `stdlib` and `packages` roots for
    every manifest and indexes the per-target driver directories
    (`win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`, `linux-riscv64`,
    `macos-x64`, `macos-arm64` — matching the cross-compile toolchain names).
@@ -1189,7 +1187,7 @@ subdirectory:
 
 Platform-specific code uses `#if` directives with the predefined symbols
 `WINDOWS`, `WIN32`, `LINUX`, `MACOS`, `APPLE`, `ARM64`, `X86_64`, `RISCV64`,
-`WASM32`, `WASI`, `MUSL` and `ZAN` (defined in `src/compiler_c/main.c`; the
+`WASM32`, `WASI`, `MUSL` and `ZAN` (defined in `src/compiler/Driver/`; the
 stdlib itself is written against these, e.g. `#if WINDOWS`):
 
 ```csharp

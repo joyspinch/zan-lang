@@ -19,7 +19,7 @@
    号不变；golden 期望值随文案一次性重生成。
 5. **唯一事实源**：本表是两代编译器全部诊断编号的唯一事实源。
    `scripts/gen_diag_codes.py` 从本表生成纯 Zan 侧注册表
-   `src/compiler/Base/DiagCodes.zan`；C 侧 `src/compiler_c/diag_codes.h` 属**冻结 C
+   `src/compiler/Base/DiagCodes.zan`；历史 Stage0 C 侧 `diag_codes.h` 属**冻结 C
    归档**，不再随本表重新生成（重新生成需 `ZAN_ALLOW_STAGE0_C=1` 放行，放行只允许
    自举致命维护用），门禁改为**语义比对**：C 头的编号集合与号值必须与本表 E/W 行
    一致，注释文本不再权威。纯 Zan 侧新增诊断一律用家族前缀，不得占用 E/W 号段
@@ -27,7 +27,7 @@
 
 ## 机制
 
-- C 侧：`zan_diag_emit_code(diag, level, loc, code, fmt, ...)`（`src/compiler_c/diag.c`）
+- 历史 Stage0 C 侧：`zan_diag_emit_code(diag, level, loc, code, fmt, ...)`（`diag.c`）
   在格式化时拼前缀；`zan_diag_emit(...)` 是 code=0（不编号）的便捷入口。
 - 捕获模式（LSP）：编号随 `zan_diag_entry_t.code` 结构化携带，前缀只是打印层。
 - 前缀计入 512 字节消息缓冲，文案加号后仍受同一上限约束。
@@ -40,7 +40,7 @@
 
 ## 0001–0999 语法/词法段（本段全部位于 C 前端）
 
-### 词法（src/compiler_c/lexer.c）
+### 词法（历史 Stage0 C 前端 `lexer.c`）
 
 | 号  | 级 | 消息 |
 |-----|----|------|
@@ -76,7 +76,7 @@
 | W0030 | W | unterminated #if/#ifdef (missing #endif) |
 | E0031 | E | unexpected character '%c' (0x%02x) |
 
-### 语法（src/compiler_c/parser.c）
+### 语法（历史 Stage0 C 前端 `parser.c`）
 
 | 号  | 级 | 消息 |
 |-----|----|------|
@@ -113,7 +113,7 @@
 
 表中 `%s`/`%d` 等为文案里的格式占位符，非文档转义。
 
-### 名字/绑定（src/compiler_c/binder.c + nsresolve.c，段 1000–1999）
+### 名字/绑定（历史 Stage0 C 前端 `binder.c` + `nsresolve.c`，段 1000–1999）
 
 | 号  | 级 | 消息 |
 |-----|----|------|
@@ -138,7 +138,7 @@
 | E1018 | E | enum member '%.*s' initializer must be an integer constant expression |
 | E1019 | E | ambiguous type '%.*s'; qualify it with its namespace |
 
-### 类型/约束（src/compiler_c/checker.c + definite.c + irgen_builtins.c + irgen_expr_core.c，段 2000–2999）
+### 类型/约束（历史 Stage0 C 前端 `checker.c` + `definite.c` + `irgen_builtins.c` + `irgen_expr_core.c`，段 2000–2999）
 
 | 号  | 级 | 消息 |
 |-----|----|------|
@@ -366,12 +366,12 @@
 | E3100 | E | generic instantiation did not reach a fixed point within %d iterations; the type graph may be recursively dependent or too large. Also the [NoAlloc] contract (Stage0 and zanc2 `NoAllocChecker`): "%s is not allowed in a [NoAlloc] method" (`new` class/array, string concatenation/interpolation, escaping lambda), "[NoAlloc] method cannot call Console.%s" / "non-[NoAlloc] method '%s'" / "allocating stdlib method '%s'", and overrides/implementations of [NoAlloc] methods that drop [NoAlloc] |
 | E3101 | E | out of memory recording obfuscated string literals (%d recorded) |
 | E3102 | E | entry point 'Main' cannot be declared in a generic class -- move it to a non-generic type (C# parity) |
-| E3103 | E | expression tree lambda: …（树 lambda 不可译形状 fail-closed——decimal 字面、不支持的运算符/方法、lambda 参数自身引用、外层变量捕获、非 `x.F` 直接成员访问、LIKE 实参非常量等；见 src/compiler_c/irgen_expr_lambda.c。树 lambda = 显式 `(ExprNode x) => …` / `(Expr&lt;T&gt; x) => …` 单参表达式体，在 irgen emit_lambda_typed 降级为 ExprNode 构造树，静默降级会把 ORM 谓词变成全表扫） |
+| E3103 | E | expression tree lambda: …（树 lambda 不可译形状 fail-closed——decimal 字面、不支持的运算符/方法、lambda 参数自身引用、外层变量捕获、非 `x.F` 直接成员访问、LIKE 实参非常量等；见历史 Stage0 C 前端 `irgen_expr_lambda.c`。树 lambda = 显式 `(ExprNode x) => …` / `(Expr&lt;T&gt; x) => …` 单参表达式体，在 irgen emit_lambda_typed 降级为 ExprNode 构造树，静默降级会把 ORM 谓词变成全表扫） |
 | E3104 | E | cannot convert a lambda to an async delegate with an incompatible signature |
 | E3105 | E | Binding.target is non-owning and cannot reference an owned temporary; keep the target in an owning local or field（显式 target 与自动 Binding 共用借用 ABI；赋值不 retain，也不释放旧借用，owner 必须活过 Get/Set；该 object 槽不提供 tracked weak 自动置 null） |
 | E3106 | E | argument %d of '%.*s' must be passed with 'ref'/'out' (or mismatched 'in' modifier) |
 
-### 互操作/运行时契约（src/compiler_c/irgen_abi.c + irgen_expr_core.c + checker.c，段 4000–4999）
+### 互操作/运行时契约（历史 Stage0 C 前端 `irgen_abi.c` + `irgen_expr_core.c` + `checker.c`，段 4000–4999）
 
 | 号  | 级 | 消息 |
 |-----|----|------|
@@ -381,7 +381,7 @@
 
 ### 纯 Zan 编译器诊断码（`src/compiler/`）
 
-Stage0 C 宿主的 E/W 号段是**冻结**的：`src/compiler_c/diag_codes.h` 属冻结 C 归档，
+Stage0 C 宿主的 E/W 号段是**冻结**的：历史 Stage0 C 侧 `diag_codes.h` 属冻结 C 归档，
 重新生成需要 `ZAN_ALLOW_STAGE0_C=1` 放行，而放行只允许"自举致命维护"用。
 纯 Zan 编译器因此走**自己的家族前缀**，号在**家族内**唯一：
 
@@ -532,7 +532,7 @@ N 节点互引，报文为 "mutual strong-reference cycle detected"）；纯 Zan
 | W2215 | W | 抛出的字符串可能逃逸。`catch (Exception)` 无法捕获字符串，改抛异常对象或用 `catch (string)` / 无类型 `catch` 处理。 |
 | W2216 | W | 用户代码显式抛出的类对象可能逃出 `Main` 或延后执行的回调。应在请求处理、事件回调或等待任务处捕获相应类型或其基类。 |
 | E3107 | E | W2210 在 `--strict-sendable` 下的错误形态：非 Sendable 值跨线程共享 / 被捕获变量交接后仍被写 |
-| E3108 | E | `--strict-null` 在用户代码中拒绝可能为空的引用流入非空目标或被解引用。局部变量和可空参数在 `if` 合流后须在每条可达路径上均非空。支持 `if (x == null) { x = new T(); }`，分支内重新置空或传给可写 `ref` / `out` 后需再次判空。默认档分别报 S0203、S0202，字面 `null` 仅严格档检查。stdlib/packages 未标注的参数、字段、属性按 oblivious 处理。 |
+| E3108 | E | `--strict-null` 在用户代码中拒绝可能为空的引用流入非空目标或被解引用。局部变量和可空参数在 `if` 合流后须在每条可达路径上均非空。支持 `if (x == null) { x = new T(); }`，分支内重新置空或传给可写 `ref` / `out` 后需再次判空。默认档分别报 S0203、S0202，字面 `null` 仅严格档检查。`stdlib` 与 `packages` 中未标注的参数、字段、属性按 oblivious 处理。 |
 | E3109 | E | W2211 under `--strict-sendable`: UI thread ownership violation from a background thread |
 | E3110 | E | `--strict-parse` 下，W2212 中存在异常可传到 `Main` 的静态调用路径。`--publish` / `--release` 默认启用。 |
 | E3111 | E | `--strict-arithmetic` 下，当前函数内不能确认有处理器接住已知的 `DivideByZeroException` 或 `OverflowException`。仅有清理、类型不匹配、过滤条件可能拒绝或重抛后未再捕获时均报错。`--publish` / `--release` 默认启用。 |
