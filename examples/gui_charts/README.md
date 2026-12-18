@@ -72,11 +72,10 @@ Windows 下 `--cadence` 还会在没有自动化输入的情况下，通过上�
 
 `--sweep` 以默认 1160 × 760 画布导出静态图到 `_scratch/sweep/`。像素检查覆盖全部精选配置。窗口测试通过真实控件操作检查换肤、语言、悬停、缩放、选项切换、动效重播、地图点选与复位、动态更新和暂停恢复，以及看板的季度与区域联动。
 
-旧版从 [Apache ECharts 示例](https://echarts.apache.org/examples/) 迁移的配置中，保留有专项测试依赖的部分到 [测试数据目录](../../tests/fixtures/gui_charts)。这些文件不进入演示程序。要额外检查 45 份历史渲染样本，运行以下命令。
+旧版从 Apache ECharts 示例迁移的配置中，专项测试样本已随 `Zan.Gui.Charts` 迁至独立包仓库（`github:joyspinch/zan-gui-charts`），不进入演示程序。若本地备有历史样本目录，可通过 `--fixtures <目录>` 额外检查：
 
 ```powershell
-./build/charts_test.exe --sweep --fixtures tests/fixtures/gui_charts
-python tests/gui/charts_gallery_visual.py
+./build/charts_test.exe --sweep --fixtures <fixtures_dir>
 ```
 
 `--parsecheck` 和 `--census` 分别检查精选配置的解析与数据负载。`./build/charts_test.exe line-simple --bench` 预热后测量 25 次离屏静态快照，结果写入 `_scratch/bench.txt`。该计时不包含交互和动态更新。
