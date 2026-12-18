@@ -1,11 +1,14 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using Zan.Desktop.Input;
 using Zan.Desktop.Management;
 
 namespace Zan.Desktop.Windows;
 
-// 跨进程单实例防双开互斥锁（Win32 CreateMutexW + ERROR_ALREADY_EXISTS；非 Windows 进程内兜底）。
+// 跨进程单实例防双开互斥锁：
+// Windows 使用 CreateMutexW + ERROR_ALREADY_EXISTS；
+// POSIX（macOS / Linux）使用 fopen + fileno + flock(LOCK_EX | LOCK_NB) 跨进程文件锁 + 进程内重入表。
 public class SingleInstanceGuard : IDisposable {
     #if WINDOWS
     [DllImport("kernel32", EntryPoint = "CreateMutexW")]
@@ -16,8 +19,21 @@ public class SingleInstanceGuard : IDisposable {
 
     [DllImport("kernel32", EntryPoint = "CloseHandle")]
     private static extern int WinCloseHandle(nint handle);
+    #else
+    [DllImport("crt", EntryPoint = "fopen")]
+    private static extern nint PosixFopen(string path, string mode);
+
+    [DllImport("crt", EntryPoint = "fileno")]
+    private static extern int PosixFileno(nint fp);
+
+    [DllImport("crt", EntryPoint = "flock")]
+    private static extern int PosixFlock(int fd, int operation);
+
+    [DllImport("crt", EntryPoint = "fclose")]
+    private static extern int PosixFclose(nint fp);
     #endif
 
+    private static object guardLock = new object();
     private static List<string> localHeld = new List<string>();
     private nint handle;
     private string key;
@@ -26,6 +42,39 @@ public class SingleInstanceGuard : IDisposable {
         this.handle = handle;
         this.key = key;
     }
+
+    #if !WINDOWS
+    private static string SafeLockFileName(string appId) {
+        string result = "";
+        int limit = appId.Length < 96 ? appId.Length : 96;
+        bool mutated = appId.Length > 96;
+        for (int i = 0; i < limit; i = i + 1) {
+            int c = appId[i] & 255;
+            bool ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90)
+                || (c >= 97 && c <= 122) || c == 95 || c == 45 || c == 46;
+            if (ok) {
+                result = result + appId.Substring(i, 1);
+            } else {
+                result = result + "_";
+                mutated = true;
+            }
+        }
+        if (result == "" || result == "." || result == "..") {
+            result = "app";
+            mutated = true;
+        }
+        if (mutated) {
+            // FNV-1a 32-bit 避免不同非法字符 appId 碰撞到同一个锁文件
+            uint h = 2166136261u;
+            for (int i = 0; i < appId.Length; i = i + 1) {
+                h = h ^ (uint)(appId[i] & 255);
+                h = unchecked(h * 16777619u);
+            }
+            result = result + "_" + Convert.ToString((long)h);
+        }
+        return "zan_single_instance_" + result + ".lock";
+    }
+    #endif
 
     // 尝试获取应用单实例锁；成功返回持锁对象（退出前 Dispose 释放），已被其他实例持有返回 null。
     public static SingleInstanceGuard TryAcquire(string appId) {
@@ -48,11 +97,29 @@ public class SingleInstanceGuard : IDisposable {
         }
         return new SingleInstanceGuard(h, fullKey);
         #else
-        for (int i = 0; i < SingleInstanceGuard.localHeld.Count; i = i + 1) {
-            if (SingleInstanceGuard.localHeld[i] == fullKey) { return null; }
+        lock (SingleInstanceGuard.guardLock) {
+            for (int i = 0; i < SingleInstanceGuard.localHeld.Count; i = i + 1) {
+                if (SingleInstanceGuard.localHeld[i] == fullKey) { return null; }
+            }
+            string dir = Path.GetTempPath();
+            if (dir == null || dir == "") { dir = "/tmp/"; }
+            if (!dir.EndsWith("/")) { dir = dir + "/"; }
+            string lockPath = dir + SingleInstanceGuard.SafeLockFileName(appId);
+            nint fp = SingleInstanceGuard.PosixFopen(lockPath, "ab");
+            if (fp == 0) { return null; }
+            int fd = SingleInstanceGuard.PosixFileno(fp);
+            if (fd < 0) {
+                SingleInstanceGuard.PosixFclose(fp);
+                return null;
+            }
+            int rc = SingleInstanceGuard.PosixFlock(fd, 6 /* LOCK_EX(2) | LOCK_NB(4) */);
+            if (rc != 0) {
+                SingleInstanceGuard.PosixFclose(fp);
+                return null;
+            }
+            SingleInstanceGuard.localHeld.Add(fullKey);
+            return new SingleInstanceGuard(fp, fullKey);
         }
-        SingleInstanceGuard.localHeld.Add(fullKey);
-        return new SingleInstanceGuard(1, fullKey);
         #endif
     }
 
@@ -62,14 +129,21 @@ public class SingleInstanceGuard : IDisposable {
         if (this.handle == 0) { return; }
         #if WINDOWS
         SingleInstanceGuard.WinCloseHandle(this.handle);
+        this.handle = 0;
         #else
-        for (int i = SingleInstanceGuard.localHeld.Count - 1; i >= 0; i = i - 1) {
-            if (SingleInstanceGuard.localHeld[i] == this.key) {
-                SingleInstanceGuard.localHeld.RemoveAt(i);
-                break;
+        lock (SingleInstanceGuard.guardLock) {
+            if (this.handle == 0) { return; }
+            int fd = SingleInstanceGuard.PosixFileno(this.handle);
+            if (fd >= 0) { SingleInstanceGuard.PosixFlock(fd, 8 /* LOCK_UN */); }
+            SingleInstanceGuard.PosixFclose(this.handle);
+            for (int i = SingleInstanceGuard.localHeld.Count - 1; i >= 0; i = i - 1) {
+                if (SingleInstanceGuard.localHeld[i] == this.key) {
+                    SingleInstanceGuard.localHeld.RemoveAt(i);
+                    break;
+                }
             }
+            this.handle = 0;
         }
         #endif
-        this.handle = 0;
     }
 }

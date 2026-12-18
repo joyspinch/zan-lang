@@ -1,19 +1,20 @@
 using System;
 using System.IO;
+#if MACOS
+using System.Diagnostics;
+#endif
 
 namespace Zan.Desktop.Management;
 
 // 设备的只读枚举。Windows 上走 SetupAPI：Present() 返回当前
 // 存在的设备，All() 还包括不存在的设备节点，每次查询覆盖
 // 所有安装类。Linux 上走 sysfs（/sys/bus/&lt;bus&gt;/devices）：
-// className 是总线名，hardwareIds 是 MODALIAS，classGuid 总为 ""
-// （Linux 没有设备类 GUID）；sysfs 只暴露当前存在的设备，
-// 因此 All() 与 Present() 结果相同。macOS 没有对应实现（需要
-// IOKit/ioreg），仍抛出 PlatformNotSupportedException。
+// className 是总线名，hardwareIds 是 MODALIAS，classGuid 总为 ""。
+// macOS 上走 IOKit（/usr/sbin/ioreg）枚举 USB/Net/PCI/Disk/HID
+// 硬件节点；sysfs 与 IOKit 仅暴露当前存在设备，All() 与 Present() 相同。
 public class Device {
-    // 枚举所有安装类中当前存在的设备。Windows 上失败或无
-    // 设备时返回空列表；Linux 同 All()；macOS 抛
-    // PlatformNotSupportedException。
+    // 枚举所有安装类中当前存在的设备。Windows/Linux/macOS 失败或无
+    // 设备时返回空列表。
     public static List<DeviceInfo> Present() {
         return Device.List(true);
     }
@@ -109,17 +110,108 @@ public class Device {
     #endif
 
     // 枚举所有安装类。presentOnly=true 等价 Present()，
-    // false 等价 All()。macOS 抛 PlatformNotSupportedException。
+    // false 等价 All()。
     public static List<DeviceInfo> List(bool presentOnly) {
         #if WINDOWS
         return Device.WinList(presentOnly);
         #elif LINUX
         return Device.SysfsList();
+        #elif MACOS
+        return Device.MacList();
         #else
         throw new PlatformNotSupportedException(
-            "Device enumeration on macOS/other platforms requires IOKit.");
+            "Device enumeration is only supported on Windows, Linux, and macOS.");
         #endif
     }
+
+    #if MACOS
+    private static List<DeviceInfo> MacList() {
+        List<DeviceInfo> list = new List<DeviceInfo>();
+        Device.MacCollectClass(list, "IOUSBHostDevice", "USB");
+        Device.MacCollectClass(list, "IONetworkInterface", "Net");
+        Device.MacCollectClass(list, "IOPCIDevice", "PCI");
+        Device.MacCollectClass(list, "IOBlockStorageDevice", "Disk");
+        Device.MacCollectClass(list, "IOHIDDevice", "HID");
+        return list;
+    }
+
+    private static void MacCollectClass(List<DeviceInfo> list, string ioClass, string category) {
+        List<string> args = new List<string>();
+        args.Add("-r");
+        args.Add("-c");
+        args.Add(ioClass);
+        args.Add("-d");
+        args.Add("1");
+        args.Add("-w");
+        args.Add("0");
+        ProcessResult r = Process.CaptureSafe("/usr/sbin/ioreg", args);
+        if (r.exitCode != 0 || r.lines == null) { return; }
+        DeviceInfo cur = null;
+        for (int i = 0; i < r.lines.Count; i = i + 1) {
+            string line = r.lines[i];
+            int nodePos = line.IndexOf("+-o ");
+            if (nodePos >= 0) {
+                int nameStart = nodePos + 4;
+                int clsOpen = line.IndexOf("<class ", nameStart);
+                string nodeName = clsOpen > nameStart
+                    ? line.Substring(nameStart, clsOpen - nameStart).Trim()
+                    : line.Substring(nameStart, line.Length - nameStart).Trim();
+                string clsName = ioClass;
+                string regId = "";
+                if (clsOpen >= 0) {
+                    int clsStart = clsOpen + 7;
+                    int clsComma = line.IndexOf(",", clsStart);
+                    if (clsComma > clsStart) {
+                        clsName = line.Substring(clsStart, clsComma - clsStart).Trim();
+                    }
+                    int idPos = line.IndexOf(", id ", clsOpen);
+                    if (idPos >= 0) {
+                        int idStart = idPos + 5;
+                        int idEnd = line.IndexOf(",", idStart);
+                        if (idEnd < 0) { idEnd = line.IndexOf(">", idStart); }
+                        if (idEnd > idStart) {
+                            regId = line.Substring(idStart, idEnd - idStart).Trim();
+                        }
+                    }
+                }
+                cur = new DeviceInfo();
+                cur.instanceId = regId != "" ? (clsName + "/" + regId) : (category + "/" + nodeName);
+                cur.classGuid = "";
+                cur.className = category;
+                cur.friendlyName = nodeName;
+                cur.description = clsName;
+                cur.manufacturer = "";
+                cur.hardwareIds = new List<string>();
+                cur.hardwareIds.Add("IOKIT\\" + clsName);
+                list.Add(cur);
+                continue;
+            }
+            if (cur == null) { continue; }
+            string val = Device.MacPropString(line, "USB Product Name");
+            if (val != "") { cur.friendlyName = val; continue; }
+            val = Device.MacPropString(line, "Product");
+            if (val != "") { cur.friendlyName = val; continue; }
+            val = Device.MacPropString(line, "BSD Name");
+            if (val != "") { cur.hardwareIds.Add("BSD\\" + val); continue; }
+            val = Device.MacPropString(line, "USB Vendor Name");
+            if (val != "") { cur.manufacturer = val; continue; }
+            val = Device.MacPropString(line, "Manufacturer");
+            if (val != "") { cur.manufacturer = val; continue; }
+            val = Device.MacPropString(line, "Vendor Name");
+            if (val != "") { cur.manufacturer = val; continue; }
+        }
+    }
+
+    private static string MacPropString(string line, string key) {
+        string needle = "\"" + key + "\" = \"";
+        int p = line.IndexOf(needle);
+        if (p < 0) { return ""; }
+        int start = p + needle.Length;
+        int end = line.IndexOf("\"", start);
+        if (end <= start) { return ""; }
+        return line.Substring(start, end - start);
+    }
+    #endif
 
     #if LINUX
     // 枚举 /sys/bus/<bus>/devices/*。每个节点的 uevent 是内核向
@@ -229,11 +321,51 @@ public class Device {
                 return texts;
             }
 
-            texts.Add(Wide.Read(start));
+            texts.Add(Device.DecodeUtf16(start, chars));
             hasString = true;
             used = used + 2;
         }
         return new List<string>();
+    }
+
+    // 跨平台解码 UTF-16LE（REG_MULTI_SZ 固定为 2 字节 ushort，不能在 POSIX 上直接调 wchar_t 版的 Wide.Read）。
+    private static string DecodeUtf16(nint start, int chars) {
+        if (start == 0 || chars <= 0) { return ""; }
+        Span<ushort> units = new Span<ushort>(start, chars);
+        byte[] buf = new byte[chars * 3 + 4];
+        int len = 0;
+        int i = 0;
+        while (i < chars) {
+            int cp = (int)units[i];
+            i = i + 1;
+            if (cp >= 0xD800 && cp <= 0xDBFF && i < chars) {
+                int lo = (int)units[i];
+                if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    i = i + 1;
+                }
+            }
+            if (cp < 0x80) {
+                buf[len] = (byte)cp;
+                len = len + 1;
+            } else if (cp < 0x800) {
+                buf[len] = (byte)(0xC0 | (cp >> 6));
+                buf[len + 1] = (byte)(0x80 | (cp & 0x3F));
+                len = len + 2;
+            } else if (cp < 0x10000) {
+                buf[len] = (byte)(0xE0 | (cp >> 12));
+                buf[len + 1] = (byte)(0x80 | ((cp >> 6) & 0x3F));
+                buf[len + 2] = (byte)(0x80 | (cp & 0x3F));
+                len = len + 3;
+            } else {
+                buf[len] = (byte)(0xF0 | (cp >> 18));
+                buf[len + 1] = (byte)(0x80 | ((cp >> 12) & 0x3F));
+                buf[len + 2] = (byte)(0x80 | ((cp >> 6) & 0x3F));
+                buf[len + 3] = (byte)(0x80 | (cp & 0x3F));
+                len = len + 4;
+            }
+        }
+        return buf.ToStr(0, len);
     }
 
     #if WINDOWS
