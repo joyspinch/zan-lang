@@ -565,9 +565,11 @@ GUI 窗口 HTML 与片段在发布时逐项声明，每项传入 `--embed <文�
 
 ### Web 原生 DOM 发布
 
+使用解压后的 SDK 时，见[跨平台发布与部署指南](../examples/web_counter/README.md)。在源码仓库根目录可直接执行以下命令。
+
 ```powershell
 build/zanc examples/web_counter/Counter.zan --auto-stdlib --target web --publish -o dist/web
-python -m http.server 8080 --directory dist/web
+python -m http.server 8080 --bind 127.0.0.1 --directory dist/web
 ```
 
 打开 `http://localhost:8080/`。把输出目录整体部署到 HTTP(S) 静态站点即可，也可部署在子路径下。服务器按 JavaScript 模块提供 `.js`，建议为 `.wasm` 设置 `application/wasm`。浏览器须支持 ES 模块和 WebAssembly。无需跨源隔离、SharedArrayBuffer、Worker、WebGL 或 Node.js 服务。双击 `file://` 可能受到模块及 fetch 的来源限制。

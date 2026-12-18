@@ -177,6 +177,9 @@ DOM 事件。保持 `WebReactor` 缓存区分、`--no-entry` 和显式导出，�
 `case_zanc2_web_dom`、`case_zanc2_wasm32_gui_present_smoke`。跨边界的字符串
 使用 UTF-8 字节长度，判空后的 `string?` 和数组仍须按实际负载读取
 `Length`，回归用例为 `case_nullable_reference_length`。
+发布 SDK 时，压缩包验收须带 `--web`。本地可用
+`node tests/wasm32/web_sdk.mjs <SDK根目录> _scratch/web-sdk-check`
+验证包内依赖与事件分派，详见 `docs/BUILD_TOOLCHAIN.md`。
 
 37. **驱动运行时打包与 LLVM 模块生命周期顺序**：
    - 动作：驱动 manifest 中的条件依赖符号前缀（如 `WebView`, `Cef` 等）必须在释放 LLVM 模块前预缓存至 `prefix_cache`，禁止在 `zan_irgen_release_llvm` 后调用模块遍历 API。

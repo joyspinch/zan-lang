@@ -161,6 +161,13 @@ exe**，于是 A 用例的输出被拿去和 B 用例的 golden 比，报出与 
 依赖它的轮询/消息泵整个静默失效（gui-webapp 模板的桥消息泵就因此死过，
 前端 RPC 与窗口控制全无响应）。构造后紧跟 Start，并实跑验证回调确实在触发。
 
+## 浏览器静态网页发布
+
+单个声明式 `Form` 和同步事件可用 `build/zanc examples/web_counter/Counter.zan --auto-stdlib --target web --publish -o dist/web`。
+浏览器先显示 HTML/CSS，再由 WASM 接管 `bind` 和 `@click`。首屏文字直接写进 HTML。
+用 HTTP(S) 预览并验证输入、点击、禁用状态。整体部署新输出目录，`assets/` 仅放公开文件。
+绘制循环和 Canvas 宿主继续用 `--target wasm32`。见 `examples/web_counter/README.md`。
+
 ## 6b. Writing windows in HTML (Gui P5)
 
 Windows can be described in plain HTML + CSS instead of hand-built control

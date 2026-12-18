@@ -150,6 +150,9 @@ This bundle ships the Zan compiler and CLIs as an SDK:
 Build and run a program with the host C toolchain (cc on PATH):
   /path/to/${name}/toolchain/zanc hello.zan -o hello --auto-stdlib
   ./hello
+
+Publish a static page with WebAssembly (see examples/web_counter/README.md):
+  ./toolchain/zanc examples/web_counter/Counter.zan --auto-stdlib --target web --publish -o ../counter-site
 EOF
 
 archive="${name}.tar.gz"

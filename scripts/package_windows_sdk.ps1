@@ -159,6 +159,9 @@ Zan SDK for Windows x64
 
 Build a program with toolchain\zanc.exe hello.zan --auto-stdlib -o hello.exe.
 Set up MCP in a project with tools\zan-mcp.exe --init-agent <project-path>.
+
+Publish a static page with WebAssembly (see examples\web_counter\README.md):
+  .\toolchain\zanc.exe examples\web_counter\Counter.zan --auto-stdlib --target web --publish -o ..\counter-site
 '@ | Set-Content -LiteralPath (Join-Path $dist 'README.txt') -Encoding UTF8
 & (Join-Path $PSScriptRoot 'gen_ai_index.ps1') -Dist $dist
 Assert-SdkFile (Join-Path $dist 'llms.txt')

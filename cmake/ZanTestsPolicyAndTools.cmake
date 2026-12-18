@@ -1818,7 +1818,8 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(zanc2_fixedpoint_protocol PROPERTIES TIMEOUT 60)
   add_test(NAME sdk_stage_contract
     COMMAND ${Python3_EXECUTABLE} -I -B ${CMAKE_SOURCE_DIR}/tests/test_sdk_stage.py)
-  set_tests_properties(sdk_stage_contract PROPERTIES TIMEOUT 120)
+  # Windows exercises multiple Git fixtures and PowerShell staging processes.
+  set_tests_properties(sdk_stage_contract PROPERTIES TIMEOUT 300)
   add_test(NAME lsp_diag_external_types
     COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/tests/lsp/run_lsp_diag_suppress_test.py
       --exe ${_zan_lsp_exe})

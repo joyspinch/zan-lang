@@ -1,0 +1,52 @@
+# 发布静态 HTML、CSS 和 WebAssembly
+
+`Counter.html` 提供浏览器直接显示的首屏，`Counter.css` 负责样式。`Counter.zan`
+中的 `Form` 处理点击和输入。编译器生成浏览器端的 JavaScript 和 WASM，
+无需手写 JavaScript 或运行应用服务器。
+
+## 从解压后的 SDK 试用
+
+在 SDK 根目录执行。示例把网页写到 SDK 旁边的 `counter-site` 目录，请使用空目录。
+
+Windows PowerShell
+
+```powershell
+.\toolchain\zanc.exe .\examples\web_counter\Counter.zan --auto-stdlib --target web --publish -o ..\counter-site
+python -m http.server 8080 --bind 127.0.0.1 --directory ..\counter-site
+```
+
+Linux 和 macOS
+
+```sh
+./toolchain/zanc examples/web_counter/Counter.zan --auto-stdlib --target web --publish -o ../counter-site
+python3 -m http.server 8080 --bind 127.0.0.1 --directory ../counter-site
+```
+
+从源码仓库运行时将编译器路径改为 `build/zanc`。自己的项目可在任意目录调用
+SDK 编译器的绝对路径，把输入换成自己的 `.zan` 入口。`-o` 指向输出目录。
+
+打开 <http://127.0.0.1:8080/>，点击加号，修改计数名称，勾选锁定后确认按钮禁用，
+解除锁定后清零。Python 仅用于本地预览。`file://` 会受到浏览器模块和来源限制。
+
+## 改成自己的页面
+
+- 入口声明一个 `partial class` 继承 `Form`，视图采用同名 HTML 或 `[HtmlView("...")]`，
+  同名 CSS 自动发布。把首屏文字直接写进 HTML，下载 WASM 期间页面仍能阅读。
+- `bind` 双向同步字段，`:text` 和 `:disabled` 根据字段更新元素。
+  `@click` 连接无参或单 `string` 参数方法，`data-arg` 指定参数。
+  `Main` 和事件方法应及时返回。平台专用代码用 `#if WEB` 和 `#if !WEB` 区分。
+- 当前适合单个声明式表单和同步交互。依赖自有绘制循环的 Canvas 应用沿用
+  `--target wasm32` 和对应宿主。
+
+## 上线与排查
+
+1. 每次发布到新的空目录。输出包括 `index.html`、`app.css`、`zan-web.js`、
+   `app.wasm` 和 `assets/`。所有资源都对访客公开。只上传输出目录的内容，
+   用相对地址引用 `assets/`，可整体部署到网站子路径。
+2. 使用 HTTP(S) 静态托管，`.js` 提供 JavaScript MIME 类型，`.wasm` 使用
+   `application/wasm`。保持同一版本的文件一起切换，固定文件名建议启用缓存再验证
+   （`Cache-Control: no-cache` 配合 ETag），避免新旧脚本与模块混用。
+3. 需要支持 ES 模块和 WebAssembly 的浏览器。无需跨源隔离、Worker 或共享内存。
+   页面能显示却不能交互时，查看 `<html data-zan="ready">` 是否出现。
+   `data-zan="error"` 表示启动失败。检查浏览器控制台和网络面板，确认脚本及
+   WASM 返回正确文件，未被站点的 HTML 回退规则替换。

@@ -59,6 +59,23 @@ class SdkStageTests(unittest.TestCase):
         return build
 
     @unittest.skipUnless(POWERSHELL and os.name == "nt", "Windows PowerShell staging contract")
+    def test_web_host_must_be_complete_and_current_before_staging(self):
+        build = self.stage_fixture()
+        dest = self.base / "stage"
+        for name in ("libc.a", "crt1.o", "libclang_rt.builtins-wasm32.a", "zanrt_ehtag.o"):
+            self.write(build / "wasm32" / name)
+        for name in ("Form.zan", "zan-dom.css"):
+            path = Path("wasm32/web") / name
+            (build / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / "toolchain" / path, build / path)
+        command = (POWERSHELL, "-NoProfile", "-File", ROOT / "scripts/stage_dev_toolchain.ps1",
+                   "-Build", build, "-Dest", dest, "-PreflightOnly")
+        self.assertIn("zan-dom.js", self.call(*command, success=False).stderr)
+        self.write(build / "wasm32/web/zan-dom.js", "stale")
+        self.assertIn("stale wasm32", self.call(*command, success=False).stderr)
+        self.assertFalse(dest.exists())
+
+    @unittest.skipUnless(POWERSHELL and os.name == "nt", "Windows PowerShell staging contract")
     def test_stale_native_runtime_rejected_before_staging(self):
         build = self.stage_fixture()
         self.write(build / "linux-musl/libzancrypto.a", "old C archive")
@@ -185,12 +202,14 @@ class SdkStageTests(unittest.TestCase):
     @unittest.skipUnless(POWERSHELL and os.name == "nt", "Windows toolchain staging contract")
     def test_stale_gui_binaries_are_not_staged_as_toolchain_inputs(self):
         build = self.stage_fixture()
+        self.write(build / "riscv64/zanrt_io.o", "obsolete sysroot")
         self.write(build / "zan_gui.bundle", "zan_gui.dll")
         self.write(build / "zan_gui.dll", "stale driver")
         dest = self.base / "stage"
         self.call(POWERSHELL, "-NoProfile", "-File", ROOT / "scripts/stage_dev_toolchain.ps1",
                   "-Build", build, "-Dest", dest)
         self.assertTrue((dest / "zanc.exe").is_file())
+        self.assertFalse((dest / "riscv64").exists())
         self.assertEqual(list(dest.glob("zan_gui.*")), [])
 
     @unittest.skipUnless(POWERSHELL and os.name == "nt", "Windows SDK stage contract")
@@ -397,10 +416,15 @@ class SdkStageTests(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {"SystemRoot": str(self.base / "Windows"), "ZAN_CLANG": "developer-clang"}), \
                 mock.patch.object(WINDOWS_ARCHIVE.shutil, "which", return_value=str(self.base / "cmake.exe")), \
-                mock.patch.object(WINDOWS_ARCHIVE.subprocess, "run", side_effect=consume) as consumer:
-            WINDOWS_ARCHIVE.consume_archive(sdk, archive, output)
+                mock.patch.object(WINDOWS_ARCHIVE.subprocess, "run", side_effect=consume) as consumer, \
+                mock.patch.object(WINDOWS_ARCHIVE.stage, "probe_web", return_value={"passed": True}) as web:
+            WINDOWS_ARCHIVE.consume_archive(sdk, archive, output, web=True)
             consumer.assert_called_once()
+            web.assert_called_once()
+            self.assertEqual(web.call_args.args[0].name, root)
+            self.assertEqual(web.call_args.args[0].parent.parent, output)
         receipt = SDK.load(output / "sdk-consumption.json")
+        self.assertEqual(receipt["web"], {"passed": True})
         self.assertEqual(receipt["phase"], "archive-consumed")
         self.assertEqual(receipt["archive"], SDK.identity.required_identity(archive))
         self.assertFalse(list(output.glob("extract-*")))
@@ -1069,7 +1093,7 @@ fi
                 self.assertLess(job.index("--target pure_zan_runtime"), job.index("release_source_manifest.py seal"))
                 self.assertIn("--artifact-list build/test-out/runtime-artifacts.json", job)
                 self.assertIn("ZAN_SDK_RUNTIME_BUNDLES=1 bash scripts/package_bundle.sh", job)
-                consume = job.index("sdk_stage_manifest.py consume-archive")
+                consume = job.index("sdk_stage_manifest.py consume-archive --web")
                 upload = job.index(f"name: zan-sdk-{platform}-")
                 self.assertLess(job.index("-P scripts/release_quality_gate.cmake"), pack)
                 self.assertLess(pack, consume)
@@ -1102,7 +1126,7 @@ fi
         self.assertLess(seal, gate)
         self.assertLess(gate, publish)
         package = windows.index("sdk_windows_archive.py write --sdk dist/win-x64")
-        consume = windows.index("sdk_windows_archive.py consume --sdk dist/win-x64")
+        consume = windows.index("sdk_windows_archive.py consume --sdk dist/win-x64 --web")
         upload = windows.index("name: zan-sdk-win-x64")
         self.assertLess(publish, package)
         self.assertLess(package, consume)
