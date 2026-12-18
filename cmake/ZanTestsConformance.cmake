@@ -1630,7 +1630,7 @@ if(WIN32)
   list(APPEND _conf_skip_cases eh_native_foreign_frames)
 endif()
 
-set(_stage2_smoke_cases case_async_cancel case_generic_constraints)
+set(_stage2_smoke_cases case_async_cancel case_async_semaphore_select case_generic_constraints)
 # These GUI cases also use the conformance compiler selection above.
 list(APPEND _stage2_conformance_tests
   conformance_gui_vector_draw conformance_gui_text_gpu_backend

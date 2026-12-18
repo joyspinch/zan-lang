@@ -38,9 +38,14 @@ set(_budget
   "packages/Zan.Gui/src/Zan/Gui/Graphics/Font/MorxShaper.zan=1"          # AAT morx subtable flag/offset bitfields
   "packages/Zan.Gui/src/Zan/Gui/Graphics/Font/ScriptRunShaper.zan=27"    # OpenType per-script feature tag lists
   "packages/Zan.Gui/src/Zan/Gui/Graphics/Font/WinDirectWrite.zan=2"      # DirectWrite COM IID words
-  "packages/Zan.Gui/src/Zan/Gui/Graphics/D3D12/D3d12Api.zan=14"          # DXGI/D3D12 COM IID words
-  "packages/Zan.Gui/src/Zan/Gui/Graphics/Gl/GuiGlBackend.zan=1"          # byte-to-RGBA splat multiplier (0x01010101)
-  "packages/Zan.Gui/src/Zan/Gui/Graphics/GuiRuntime.zan=2"               # streaming texture serial high-bit range
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/D3D12/D3d12Api.zan=15"          # DXGI/D3D12 COM IID words + 64-bit hash constants
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Gl/GuiGlBackend.zan=2"          # RGB 24-bit channel mask (0x00FFFFFF) + byte-to-RGBA splat (0x01010101)
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/GuiRuntime.zan=4"               # streaming texture serial high-bit range (0x80000000)
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Cpu/CpuGuiBlitOps.zan=6"        # RGB 24-bit mask, SIMD unpack mask, 16.16 fixed-point bias (0x40000000)
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Icons/IconFont.zan=1"           # Unicode max codepoint sentinel (0x10FFFF)
+  "packages/Zan.Gui/src/Zan/Gui/Frames/FrameTimer.zan=1"                 # Win32 timer access mask (SYNCHRONIZE | TIMER_MODIFY_STATE = 0x100002)
+  "packages/Zan.Gui/src/Zan/Gui/Core/Styling/MaterialFeedback.zan=21"    # surface-optics specular/refraction highlight presets in styling layer
+  "packages/Zan.Gui.ActiveX/src/Zan/Gui/ActiveX/ActiveXNative.zan=1"     # Win32 WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN flag (0x46000000)
   "packages/Zan.Gui/src/Zan/Gui/Core/Styling/StyleSheet/StyleSheetBinary.zan=1"  # "ZCSS" binary magic
   "packages/Zan.Gui/src/Zan/Gui/Dialogs/WinFileDialog.zan=2"             # SIGDN_FILESYSPATH / HRESULT_FROM_WIN32(ERROR_CANCELLED)
   "packages/Zan.Gui.Cad/src/Zan/Gui/Cad/Gpu/CadSoftEngine.zan=2"        # selection highlight, mirrors the tint baked into CadShaders (CPU/GPU parity)
