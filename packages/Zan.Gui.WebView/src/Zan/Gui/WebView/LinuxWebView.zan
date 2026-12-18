@@ -12,6 +12,9 @@ internal static class LinuxWebView {
     private static nint wkLib = (nint)0;
     private static nint gtkLib = (nint)0;
     private static nint gdkLib = (nint)0;
+    private static nint gobjLib = (nint)0;
+    private static nint glibLib = (nint)0;
+    private static nint jscLib = (nint)0;
 
     private static nint fnGtkInitCheck = (nint)0;
     private static nint fnGtkEventsPending = (nint)0;
@@ -60,6 +63,11 @@ internal static class LinuxWebView {
     private static nint fnInspectorShow = (nint)0;
     private static nint fnWvGetDataManager = (nint)0;
     private static nint fnDataManagerClear = (nint)0;
+    private static nint fnGSignalConnectData = (nint)0;
+    private static nint fnGSignalDisconnect = (nint)0;
+    private static nint fnGFree = (nint)0;
+    private static nint fnJsResultGetVal = (nint)0;
+    private static nint fnJscValToStr = (nint)0;
 
     private static int nextHandle = 1;
     private static Dict<int, LinuxWebViewInstance> instances;
@@ -80,6 +88,12 @@ internal static class LinuxWebView {
         }
         LinuxWebView.gtkLib = Interop.Load("libgtk-3.so.0");
         LinuxWebView.gdkLib = Interop.Load("libgdk-3.so.0");
+        LinuxWebView.gobjLib = Interop.Load("libgobject-2.0.so.0");
+        LinuxWebView.glibLib = Interop.Load("libglib-2.0.so.0");
+        LinuxWebView.jscLib = Interop.Load("libjavascriptcoregtk-4.1.so.0");
+        if (LinuxWebView.jscLib == (nint)0) {
+            LinuxWebView.jscLib = Interop.Load("libjavascriptcoregtk-4.0.so.18");
+        }
         if (LinuxWebView.wkLib == (nint)0 || LinuxWebView.gtkLib == (nint)0) {
             LinuxWebView.ready = false;
             return false;
@@ -134,6 +148,14 @@ internal static class LinuxWebView {
         LinuxWebView.fnInspectorShow = LinuxWebView.Sym(LinuxWebView.wkLib, "webkit_web_inspector_show");
         LinuxWebView.fnWvGetDataManager = LinuxWebView.Sym(LinuxWebView.wkLib, "webkit_web_view_get_website_data_manager");
         LinuxWebView.fnDataManagerClear = LinuxWebView.Sym(LinuxWebView.wkLib, "webkit_website_data_manager_clear");
+        LinuxWebView.fnGSignalConnectData = LinuxWebView.Sym(LinuxWebView.gobjLib, "g_signal_connect_data");
+        LinuxWebView.fnGSignalDisconnect = LinuxWebView.Sym(LinuxWebView.gobjLib, "g_signal_handler_disconnect");
+        LinuxWebView.fnGFree = LinuxWebView.Sym(LinuxWebView.glibLib, "g_free");
+        LinuxWebView.fnJsResultGetVal = LinuxWebView.Sym(LinuxWebView.wkLib, "webkit_javascript_result_get_js_value");
+        LinuxWebView.fnJscValToStr = LinuxWebView.Sym(LinuxWebView.jscLib, "jsc_value_to_string");
+        if (LinuxWebView.fnJscValToStr == (nint)0) {
+            LinuxWebView.fnJscValToStr = LinuxWebView.Sym(LinuxWebView.wkLib, "jsc_value_to_string");
+        }
 
         if (LinuxWebView.fnGtkInitCheck == (nint)0 || LinuxWebView.fnWvNewWithUcm == (nint)0 || LinuxWebView.fnUcmNew == (nint)0) {
             LinuxWebView.ready = false;
@@ -492,8 +514,39 @@ internal static class LinuxWebView {
         }
     }
 
+    [UnmanagedCallersOnly]
+    private static void OnScriptMessage(nint ucm, nint jsResult, nint userData) {
+        long packed = (long)userData;
+        int h = (int)(packed >> 16);
+        int idx = (int)(packed & 0xFFFFL);
+        LinuxWebViewInstance inst = LinuxWebView.Get(h);
+        if (inst == null || idx < 0 || idx >= inst.HandlerNames.Count) { return; }
+        string name = inst.HandlerNames[idx];
+        string body = "";
+        if (jsResult != (nint)0 && LinuxWebView.fnJsResultGetVal != (nint)0 && LinuxWebView.fnJscValToStr != (nint)0) {
+            nint jscVal = NativeMemory.InvokeWithCC<nint>("c", LinuxWebView.fnJsResultGetVal, jsResult);
+            if (jscVal != (nint)0) {
+                nint cstr = NativeMemory.InvokeWithCC<nint>("c", LinuxWebView.fnJscValToStr, jscVal);
+                if (cstr != (nint)0) {
+                    string s = Marshal.PtrToStringUtf8(cstr);
+                    if (s != null) { body = s; }
+                    if (LinuxWebView.fnGFree != (nint)0) {
+                        NativeMemory.InvokeWithCC<int>("c", LinuxWebView.fnGFree, cstr);
+                    }
+                }
+            }
+        }
+        if (inst.MsgQueue.Count >= 256) {
+            inst.DroppedCount = inst.DroppedCount + 1;
+            return;
+        }
+        inst.MsgQueue.Add(name + "\t" + body);
+    }
+
     public static bool HasBridge() {
-        return LinuxWebView.EnsureLoaded() && LinuxWebView.fnUcmRegHandler != (nint)0;
+        return LinuxWebView.EnsureLoaded()
+            && LinuxWebView.fnUcmRegHandler != (nint)0
+            && LinuxWebView.fnGSignalConnectData != (nint)0;
     }
 
     public static bool AddHandler(int h, string handlerName) {
@@ -501,22 +554,48 @@ internal static class LinuxWebView {
         if (inst == null || handlerName == null || handlerName == "" || LinuxWebView.fnUcmRegHandler == (nint)0) {
             return false;
         }
+        if (inst.HandlerSignalIds.ContainsKey(handlerName)) { return true; }
         nint p = Marshal.StringToHGlobalUtf8(handlerName);
         if (p == (nint)0) { return false; }
+        int ok = 0;
         try {
-            int ok = NativeMemory.InvokeWithCC<int>("c", LinuxWebView.fnUcmRegHandler, inst.UserContent, p);
-            if (ok != 0) { inst.HandlerNames.Add(handlerName); }
-            return ok != 0;
+            ok = NativeMemory.InvokeWithCC<int>("c", LinuxWebView.fnUcmRegHandler, inst.UserContent, p);
         } finally {
             Marshal.FreeHGlobal(p);
         }
+        if (ok == 0) { return false; }
+
+        int idx = inst.HandlerNames.Count;
+        inst.HandlerNames.Add(handlerName);
+        if (LinuxWebView.fnGSignalConnectData != (nint)0 && idx <= 0xFFFF) {
+            string sig = "script-message-received::" + handlerName;
+            nint pSig = Marshal.StringToHGlobalUtf8(sig);
+            if (pSig != (nint)0) {
+                try {
+                    nint cb = NativeMemory.FunctionPointer(LinuxWebView.OnScriptMessage);
+                    nint udata = (nint)(((long)h << 16) | (long)idx);
+                    ulong sigId = NativeMemory.InvokeWithCC<ulong>("c", LinuxWebView.fnGSignalConnectData,
+                        inst.UserContent, pSig, cb, udata, (nint)0, 0);
+                    inst.HandlerSignalIds[handlerName] = sigId;
+                } finally {
+                    Marshal.FreeHGlobal(pSig);
+                }
+            }
+        }
+        return true;
     }
 
     public static void RemoveHandler(int h, string handlerName) {
         LinuxWebViewInstance inst = LinuxWebView.Get(h);
-        if (inst == null || handlerName == null || handlerName == "" || LinuxWebView.fnUcmUnregHandler == (nint)0) {
-            return;
+        if (inst == null || handlerName == null || handlerName == "") { return; }
+        if (inst.HandlerSignalIds.ContainsKey(handlerName)) {
+            ulong sigId = inst.HandlerSignalIds[handlerName];
+            inst.HandlerSignalIds.Remove(handlerName);
+            if (sigId != 0UL && LinuxWebView.fnGSignalDisconnect != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", LinuxWebView.fnGSignalDisconnect, inst.UserContent, sigId);
+            }
         }
+        if (LinuxWebView.fnUcmUnregHandler == (nint)0) { return; }
         nint p = Marshal.StringToHGlobalUtf8(handlerName);
         if (p == (nint)0) { return; }
         try {
