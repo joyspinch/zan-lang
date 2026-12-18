@@ -39,8 +39,8 @@ AI 时代写代码的边际成本趋近于零，瓶颈转移到两处：
 
 - 新增关键字、生命周期标注、强制效果注解。
 - 自然语言编程、语言内嵌 prompt（不可验证，与本标准方向相反）。
-- 语言层 LLM 关键字：Schema 派生、tool-calling 绑定等做成 `packages/` 里的库
-  （如 `packages/Zan.Ai`），不进语法。
+- 语言层 LLM 关键字：Schema 派生、tool-calling 绑定等做成独立包
+  （如 `Zan.Ai`），不进语法。
 - 线上停顿型循环回收器（cycle collector）：会破坏 ARC 的确定性尾延迟卖点；静态具体类型环由 §3 的 S11 检查与 S12 事件弱捕获拦截，经 `interface`/`object`/泛型容器/任意闭包形成的动态环在理论上不可静态判定，由 debug 试删环诊断（S13）与清晰的所有权/弱引用规范兜底（不夸大 S11 对动态环的覆盖率）。
 
 ---
@@ -74,7 +74,7 @@ AI 工作循环收敛为：**改代码 → `zan check` → 应用 fix-it**。
 
 ### 2.1 S6 上下文感知的插值字符串（已落地）
 
-**已落地**：见 `stdlib/System/SqlInterpolation.zan`、`stdlib/System/HtmlInterpolation.zan`、`stdlib/System/ArgvInterpolation.zan`、`stdlib/System/Diagnostics/Process.zan`、`packages/Zan.Data/src/Zan/Data/DbExecutorInterpolationExtensions.zan`、`packages/Zan.Web/src/Zan/Web/HttpContext.Response.zan` 及诊断 `S0134`（默认告警）/ `S0135`（`--publish` 报错）。直接传入 `$"..."` 时自动优先匹配上下文安全处理器重载（SQL 参数化、HTML 自动转义、Argv 拆分不经 shell）；拼接成普通 `string` 再传入时发 `S0134`/`S0135`。
+**已落地**：见 `stdlib/System/SqlInterpolation.zan`、`stdlib/System/HtmlInterpolation.zan`、`stdlib/System/ArgvInterpolation.zan`、`stdlib/System/Diagnostics/Process.zan`、独立包 `Zan.Data`（`DbExecutorInterpolationExtensions`）、独立包 `Zan.Web`（`HttpContext.Response`）及诊断 `S0134`（默认告警）/ `S0135`（`--publish` 报错）。直接传入 `$"..."` 时自动优先匹配上下文安全处理器重载（SQL 参数化、HTML 自动转义、Argv 拆分不经 shell）；拼接成普通 `string` 再传入时发 `S0134`/`S0135`。
 
 ### 2.2 S7 包能力清单（已落地）
 
@@ -215,7 +215,7 @@ zan run app.zan --ui-dump json   # 输出当前窗口语义树快照
 
 **S23 强类型 UI 测试 API**（已落地为 `Gui.Testing.UiTest`，与 S24 同一套：S20 定为只做
 编译期检查、不生成类型化字段，所以按名操作、在用到时对照真实控件树校验，写错给
-"did you mean"；用法见 `packages/Zan.Gui/src/Zan/Gui/README.md`「脱窗 UI 测试」）（由 S20 生成的类型驱动，替代字符串脚本）：
+"did you mean"；用法见独立包 `Zan.Gui` 的 README「脱窗 UI 测试」）（由 S20 生成的类型驱动，替代字符串脚本）：
 
 ```csharp
 var f = ui.Open<LoginForm>();
@@ -235,13 +235,11 @@ ui.Snapshot("login_ok");   // 语义树快照为主（文本、可 diff），像
 
 ### 6.1 当前实现
 
-- `Zan.Game.Foundation` 提供固定步长时钟与确定性随机
-  （`packages/Zan.Game/src/Zan/Game/Foundation/FixedStepClock.zan`、
-  `DeterministicRandom.zan`）。
-- `Netcode` 提供回滚会话、快照与校验和
-  （`packages/Zan.Game/src/Zan/Game/Netcode/RollbackSession.zan`、`Snapshot.zan`、
-  `Checksum.zan`）。
-- 游戏模块约定平台中立，窗口/输入/渲染在 `Gui`（见 `packages/Zan.Game/src/Zan/Game/README.md`）。
+- `Zan.Game.Foundation`（独立包 `Zan.Game`）提供固定步长时钟与确定性随机
+  （`FixedStepClock`、`DeterministicRandom`）。
+- `Netcode`（独立包 `Zan.Game.Net`）提供回滚会话、快照与校验和
+  （`RollbackSession`、`Snapshot`、`Checksum`）。
+- 游戏模块约定平台中立，窗口/输入/渲染在 `Zan.Gui`（见独立包 `Zan.Game` README）。
 
 问题：确定性与逻辑/表现分离目前是**库的约定**，违反时不会被发现。
 

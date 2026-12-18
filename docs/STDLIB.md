@@ -347,7 +347,7 @@ There is no `Capacity`, `Find`, `FindAll`, `Map`, `Aggregate`, `ToArray` or
 - `System.ListExtensions` (`stdlib/System/Extensions/ListExtensions.zan`):
   `Remove(item)`, `GetRange(start, count)`, and `Sort()` overloads for
   `List<int>`, `List<double>` and `List<string>`.
-- `Zan.Linq.Enumerable` (`packages/Zan.Linq/src/Zan/Linq/Enumerable.zan`, see §3.6):
+- `Zan.Linq.Enumerable` (independent package `Zan.Linq`, see §3.6):
   `Where`, `Select`, `SelectMany`, `Any`, `All`, `Count`, `First(OrDefault)`,
   `Last(OrDefault)`, `Single(OrDefault)`, `Take`, `Skip`, `Reverse`,
   `OrderBy*`, `GroupBy`, `Contains`, `Distinct`, `In`, `Like`, `Aggregate`,
@@ -441,7 +441,7 @@ See the [HTTP examples](../packages/Zan.Net/README.md#typed-json) for policy and
 // HttpClient: using Zan.Net.Http.Client;
 // HttpResponse: using Zan.Net.Http;
 
-class HttpClient {                       // packages/Zan.Net/src/Zan/Net/Http/Client/HttpClient.zan
+class HttpClient {                       // independent package Zan.Net (Http/Client/HttpClient.zan)
     HttpClient(string host, int port);   // host:port base; no base-URL form
 
     // configuration (fluent, return this)
@@ -583,8 +583,7 @@ class HttpForwarder {
 - https upstreams go through `TlsStream`, so the forwarder itself needs no
   extra TLS plumbing.
 
-See the `tests/conformance/http_forwarder_stream.zan` and
-`tests/conformance/http_forwarder_tunnel.zan` conformance cases.
+See the `http_forwarder_stream` and `http_forwarder_tunnel` regression cases in independent package `Zan.Net`.
 
 ---
 
@@ -855,8 +854,7 @@ backends; `Socket.*Async` / `AsyncSocket` / `TcpClient` / `TcpListener` /
 
 ### 3.8 Zan.Configuration — 配置 provider 体系
 
-`Zan.Configuration` lives in `packages/Zan.Configuration/src/Zan/Configuration/`
-(package `Zan.Configuration`, providing `namespace Zan.Configuration`). A
+`Zan.Configuration` lives in independent package `Zan.Configuration` (`github:joyspinch/zan-configuration`, providing `namespace Zan.Configuration`). A
 configuration is a **chain of providers**; the root reads them in reverse
 order (the **last added wins**) and every provider answers
 `TryGet(key) / Set(key, value) / Load() / GetKeys()`.
@@ -1177,7 +1175,7 @@ subdirectory:
    (`win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`, `linux-riscv64`,
    `macos-x64`, `macos-arm64` — matching the cross-compile toolchain names).
 3. Native code is called from Zan through `[DllImport]`/`extern` declarations
-   (e.g. `packages/Zan.Gui/src/Zan/Gui/Platform/Windows/Win32Shell.Window.zan`); the driver DLL/SO is loaded at
+   (e.g. `Win32Shell.Window.zan` in independent package `Zan.Gui`); the driver DLL/SO is loaded at
    runtime.
 4. On `--publish`, the manifest's libraries are copied next to the output
    executable (`--link-mode shared`, the default) or folded in where a static

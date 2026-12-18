@@ -34,6 +34,8 @@ IGNORED_TOKENS = {
     "stdlib/X/Y", "src/main.zan", "src/lib.zan", "src/App.zan", "src/App.html", "src/MainWindow.html",
     "src/Order.zan", "src/Slots.zan", "src/TableUi.zan", "src/controller", "src/model",
     "src/Controller", "src/Model", "src/Dao", "src/Feature", "src/Framework",
+    # Package-repo test runner paths & gitignored local override file cited in docs/PACKAGE_MIGRATION.md
+    "tests/cases.json", "tests/run.py", "tools/sdk_packages/local.txt",
 }
 
 # Regex to capture repo relative paths

@@ -355,7 +355,7 @@ public class OrderLine  // A priced line in an order.
   Native）。全程序一遍：调用图强连通分量定顺序，集合按方法记、分量内迭代到不动点。
   分配不进摘要（几乎每个方法都分配，只是噪音）；契约列待 P4。
 - 首行 `// zan-summary 1: …` 是格式版本；末行给类型/成员计数。
-- 实测：`packages/Zan.Gui/src` 460 个类型、6350 个成员（1421 行带效果列），约 1.4 秒。
+- 实测：独立包 `Zan.Gui` 源码 460 个类型、6350 个成员（1421 行带效果列），约 1.4 秒。
 - 钉：`summary_surface`（`tests/summary/`）。
 
 ### 1.7a 符号查询（`--query`，S2）

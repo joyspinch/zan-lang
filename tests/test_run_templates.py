@@ -311,6 +311,51 @@ class TemplateGateTests(unittest.TestCase):
         self.assertTrue(row["artifact"].endswith("/out.dll"))
         self.assertEqual(Path(args[0]).read_text(), "PASS TplProbe")
 
+    def test_zan_pkg_placeholder_substitution(self):
+        project = self.project("console/with-pkg")
+        (project.parent / "zan.pkg").write_text(
+            'name = "{{NAME}}"\nversion = "0.1.0"\n\n[dependencies]\n'
+            'Zan.Cli = { version = "^1.0.0", source = "github:joyspinch/zan-cli#main" }\n',
+            encoding="utf-8",
+        )
+        self.assert_exit(self.run_gate(), True)
+        scaffolded_pkg = (self.work / "console_with-pkg/zan.pkg").read_text(encoding="utf-8")
+        self.assertIn('name = "TplProbe"', scaffolded_pkg)
+        self.assertNotIn("{{NAME}}", scaffolded_pkg)
+
+    def test_repo_template_and_example_manifests_match_sdk_lock(self):
+        import re
+        sdk_deps = {}
+        for line in (ROOT / "tools/sdk_packages/zan.pkg").read_text(encoding="utf-8-sig").splitlines():
+            m = re.fullmatch(
+                r'(Zan(?:\.[A-Za-z0-9]+)+)\s*=\s*\{\s*version\s*=\s*"([^"]+)",\s*source\s*=\s*"([^"]+)"\s*\}',
+                line.strip(),
+            )
+            if m:
+                sdk_deps[m.group(1)] = (m.group(2), m.group(3))
+        dep_re = re.compile(
+            r'(Zan(?:\.[A-Za-z0-9]+)+)\s*=\s*\{\s*version\s*=\s*"([^"]+)",\s*source\s*=\s*"([^"]+)"\s*\}'
+        )
+        for group, pattern in (("templates", "*/*/zan.proj"), ("examples", "*/README.md")):
+            for marker in sorted((ROOT / group).glob(pattern)):
+                proj_dir = marker.parent
+                uses_zan = any(
+                    re.search(r"^\s*using\s+Zan\.", p.read_text(encoding="utf-8", errors="ignore"), re.M)
+                    for p in proj_dir.rglob("*.zan")
+                )
+                pkg_file = proj_dir / "zan.pkg"
+                if not uses_zan:
+                    continue
+                self.assertTrue(pkg_file.is_file(), f"missing zan.pkg for {proj_dir.relative_to(ROOT)}")
+                text = pkg_file.read_text(encoding="utf-8")
+                if group == "templates":
+                    self.assertIn('name = "{{NAME}}"', text, f"missing {{{{NAME}}}} in {pkg_file}")
+                deps = dep_re.findall(text)
+                self.assertTrue(deps, f"no dependencies declared in {pkg_file}")
+                for name, ver, src in deps:
+                    self.assertIn(name, sdk_deps, f"unknown SDK package {name} in {pkg_file}")
+                    self.assertEqual((ver, src), sdk_deps[name], f"mismatched source/version for {name} in {pkg_file}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
