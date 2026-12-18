@@ -417,7 +417,7 @@ import type {
   ServerSideDatasource,
   SortModelItem
 } from '../src/types'
-import { matchesFilterItemValue } from '../src/utils/filter'
+import { compileFilterModel, compileQuickFilter } from '../src/utils/filter'
 import StatusRenderer from './components/StatusRenderer.vue'
 import StatusEditor from './components/StatusEditor.vue'
 
@@ -1943,53 +1943,6 @@ const createServerDatasource = (size: number): ServerSideDatasource => {
     return row?.[field]
   }
 
-  const rowMatchesFiltersByRow = (row: any, filterModel: FilterModelItem[]) => {
-    if (!Array.isArray(filterModel) || filterModel.length === 0) {
-      return true
-    }
-
-    for (const filterItem of filterModel) {
-      if (!matchesFilterItemValue(getFieldValueFromRow(row, filterItem.field), filterItem)) {
-        return false
-      }
-    }
-
-    return true
-  }
-
-  const rowMatchesQuickFilterByRow = (row: any, quickFilterText: string, fields: string[]) => {
-    const query = String(quickFilterText || '').toLowerCase().trim()
-    if (!query) {
-      return true
-    }
-
-    return fields.some((field) => String(getFieldValueFromRow(row, field) ?? '').toLowerCase().includes(query))
-  }
-
-  const rowMatchesFilters = (index: number, filterModel: FilterModelItem[]) => {
-    if (!Array.isArray(filterModel) || filterModel.length === 0) {
-      return true
-    }
-
-    for (const filterItem of filterModel) {
-      const value = getFieldValue(index, filterItem.field)
-      if (!matchesFilterItemValue(value, filterItem)) {
-        return false
-      }
-    }
-
-    return true
-  }
-
-  const rowMatchesQuickFilter = (index: number, quickFilterText: string, fields: string[]) => {
-    const query = String(quickFilterText || '').toLowerCase().trim()
-    if (!query) {
-      return true
-    }
-
-    return fields.some((field) => String(getFieldValue(index, field) ?? '').toLowerCase().includes(query))
-  }
-
   const getSetFilterOptions = (
     field: string,
     filterModel: FilterModelItem[],
@@ -2002,25 +1955,17 @@ const createServerDatasource = (size: number): ServerSideDatasource => {
     const effectiveFilterModel = Array.isArray(filterModel)
       ? filterModel.filter(item => !(item.field === field && item.type === 'set'))
       : []
-    const effectiveQuickFilter = String(quickFilterText || '').trim()
-    const fields = columns.value.map(column => column.field)
+    const filter = compileFilterModel(effectiveFilterModel, getFieldValue)
+    const quick = compileQuickFilter(columns.value.map(column => column.field), quickFilterText, getFieldValue)
     const counts = new Map<string, number>()
 
     for (let index = 0; index < size; index += 1) {
-      if (!rowMatchesFilters(index, effectiveFilterModel)) {
-        continue
-      }
-      if (!rowMatchesQuickFilter(index, effectiveQuickFilter, fields)) {
-        continue
-      }
-
+      if ((filter && !filter(index)) || (quick && !quick(index))) continue
       const value = String(getFieldValue(index, field) ?? '')
       counts.set(value, (counts.get(value) || 0) + 1)
     }
 
-    return [...counts.entries()]
-      .sort((left, right) => left[0].localeCompare(right[0], undefined, { numeric: true, sensitivity: 'base' }))
-      .map(([value, count]) => ({ value, count }))
+    return Array.from(counts, ([value, count]) => ({ value, count }))
   }
 
   const getMutatedSetFilterOptions = (
@@ -2035,13 +1980,13 @@ const createServerDatasource = (size: number): ServerSideDatasource => {
     const effectiveFilterModel = Array.isArray(filterModel)
       ? filterModel.filter(item => !(item.field === field && item.type === 'set'))
       : []
-    const effectiveQuickFilter = String(quickFilterText || '').trim()
-    const fields = columns.value.map(column => column.field)
+    const filter = compileFilterModel(effectiveFilterModel, getFieldValueFromRow)
+    const quick = compileQuickFilter(columns.value.map(column => column.field), quickFilterText, getFieldValueFromRow)
     const counts = new Map<string, number>()
     const state = getState()
 
     state.prependedRows.forEach((row) => {
-      if (!rowMatchesFiltersByRow(row, effectiveFilterModel) || !rowMatchesQuickFilterByRow(row, effectiveQuickFilter, fields)) {
+      if ((filter && !filter(row)) || (quick && !quick(row))) {
         return
       }
 
@@ -2055,7 +2000,7 @@ const createServerDatasource = (size: number): ServerSideDatasource => {
       }
 
       const row = resolveMutatedRowById(rowId)
-      if (!row || !rowMatchesFiltersByRow(row, effectiveFilterModel) || !rowMatchesQuickFilterByRow(row, effectiveQuickFilter, fields)) {
+      if (!row || (filter && !filter(row)) || (quick && !quick(row))) {
         continue
       }
 
@@ -2064,7 +2009,7 @@ const createServerDatasource = (size: number): ServerSideDatasource => {
     }
 
     state.appendedRows.forEach((row) => {
-      if (!rowMatchesFiltersByRow(row, effectiveFilterModel) || !rowMatchesQuickFilterByRow(row, effectiveQuickFilter, fields)) {
+      if ((filter && !filter(row)) || (quick && !quick(row))) {
         return
       }
 
@@ -2072,9 +2017,7 @@ const createServerDatasource = (size: number): ServerSideDatasource => {
       counts.set(value, (counts.get(value) || 0) + 1)
     })
 
-    return [...counts.entries()]
-      .sort((left, right) => left[0].localeCompare(right[0], undefined, { numeric: true, sensitivity: 'base' }))
-      .map(([value, count]) => ({ value, count }))
+    return Array.from(counts, ([value, count]) => ({ value, count }))
   }
 
   const compareValues = (left: any, right: any) => {
@@ -2696,13 +2639,10 @@ const createServerDatasource = (size: number): ServerSideDatasource => {
         }
 
         const matchedRows: any[] = []
+        const filter = compileFilterModel(effectiveFilterModel, getFieldValueFromRow)
+        const quick = compileQuickFilter(fields, quickFilterQuery, getFieldValueFromRow)
         await iterateAllRows((row) => {
-          if (!rowMatchesFiltersByRow(row, effectiveFilterModel)) {
-            return
-          }
-          if (!rowMatchesQuickFilterByRow(row, quickFilterQuery, fields)) {
-            return
-          }
+          if ((filter && !filter(row)) || (quick && !quick(row))) return
           matchedRows.push(row)
         })
 
@@ -2853,16 +2793,13 @@ const createServerDatasource = (size: number): ServerSideDatasource => {
         const matched: number[] = hasFilterOrQuick ? [] : Array.from({ length: size }, (_, index) => index)
 
         if (hasFilterOrQuick) {
+          const filter = compileFilterModel(effectiveFilterModel, getFieldValue)
+          const quick = compileQuickFilter(fields, quickFilterQuery, getFieldValue)
           for (let start = 0; start < size; start += FILTER_SCAN_CHUNK) {
             const end = Math.min(size, start + FILTER_SCAN_CHUNK)
 
             for (let index = start; index < end; index += 1) {
-              if (!rowMatchesFilters(index, effectiveFilterModel)) {
-                continue
-              }
-              if (!rowMatchesQuickFilter(index, quickFilterQuery, fields)) {
-                continue
-              }
+              if ((filter && !filter(index)) || (quick && !quick(index))) continue
               matched.push(index)
             }
 

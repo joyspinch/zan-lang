@@ -6,7 +6,7 @@ import { controlForeground } from '../../theme/contrast.ts';
 import { mergeThemeSettings, resolveGridRowHeight, themeSettings } from '../../theme/settings.ts';
 import { changedFields, createPageQuery } from './page-query.ts';
 import { handleSaveShortcut, mergeLiveValues, patchTabValues } from './forms/form-interaction.ts';
-import { actionField, restoreTablePreferences, tablePreferences, tableScopeKey } from './table-preferences.ts';
+import { actionField, restoreTablePreferences, showDataColumns, tablePreferences, tableScopeKey } from './table-preferences.ts';
 import {
   matchesRowSelectableRule,
   normalizeSummaryCards,
@@ -76,6 +76,19 @@ test('table scope separates operators, tenants, contexts and subpages without st
   ]) {
     assert.notEqual(tableScopeKey({ ...scope, ...change }), key);
   }
+});
+
+test('showing matches preserves pinning, order and action visibility, and ignores empty matches', () => {
+  const layout = [
+    { field: 'name', hide: false },
+    { field: actionField, hide: true },
+    { field: 'phone', pinned: 'left' as const, width: 140, hide: true }
+  ];
+  assert.equal(showDataColumns(layout, ['deleted', actionField]), layout);
+  assert.deepEqual(showDataColumns(layout, ['phone', actionField]), [
+    { field: 'name', hide: true }, layout[1], { field: 'phone', pinned: 'left', width: 140, hide: false }
+  ]);
+  assert.equal(layout[2].hide, true);
 });
 
 test('table layout saves only deliberate overrides and restores against the current server schema', () => {

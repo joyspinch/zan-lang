@@ -25,10 +25,7 @@ const normalizeDateKey = (input: any): string | null => {
   }
 
   const text = String(input)
-  const ymd = text.match(/^(\d{4})-(\d{2})-(\d{2})/)
-  if (ymd) {
-    return `${ymd[1]}-${ymd[2]}-${ymd[3]}`
-  }
+  if (/^\d{4}-\d{2}-\d{2}/.test(text)) return text.slice(0, 10)
 
   const date = new Date(input)
   if (Number.isNaN(date.getTime())) {
@@ -39,13 +36,6 @@ const normalizeDateKey = (input: any): string | null => {
   const month = String(date.getMonth() + 1).padStart(2, '0')
   const day = String(date.getDate()).padStart(2, '0')
   return `${year}-${month}-${day}`
-}
-
-const normalizeConditionOperator = (operator: any): 'eq' | 'gt' | 'lt' | 'between' => {
-  if (operator === 'gt' || operator === 'lt' || operator === 'between') {
-    return operator
-  }
-  return 'eq'
 }
 
 const removeFiltersForFieldTypes = (
@@ -116,14 +106,14 @@ export const buildNumberFilterConditionValue = (
   operator: FilterConditionOperator,
   secondaryValue?: string
 ): any => {
-  const primaryNumber = Number(value.trim())
-  if (!Number.isFinite(primaryNumber)) {
+  const primaryNumber = parseStrictNumber(value)
+  if (primaryNumber === null) {
     return null
   }
 
   if (operator === 'between') {
-    const secondaryNumber = Number((secondaryValue || '').trim())
-    if (!Number.isFinite(secondaryNumber)) {
+    const secondaryNumber = parseStrictNumber(secondaryValue)
+    if (secondaryNumber === null) {
       return null
     }
     return primaryNumber <= secondaryNumber
@@ -258,206 +248,32 @@ export const updateSetFilterModel = (
   return next
 }
 
-const applyTextFilter = (value: any, query: any) => {
-  if (query === null || query === undefined || query === '') {
-    return true
+// Normalize the comparison operands once, including legacy { min, max } and { eq } queries.
+const compileOrderedFilter = <T extends string | number>(
+  query: any, parse: (value: any) => T | null, scalarType: 'string' | 'number'
+): ((value: any) => boolean) => {
+  if (typeof query === scalarType) {
+    const expected = parse(query)
+    return value => expected !== null && parse(value) === expected
   }
-
-  if (query && typeof query === 'object' && Array.isArray(query.conditions)) {
-    const normalizedSource = normalizeText(value)
-    const conditions = query.conditions
-      .map((item: any) => ({
-        mode: item?.mode === 'exact' ? 'exact' : 'fuzzy',
-        value: String(item?.value ?? '').trim()
-      }))
-      .filter((item: { mode: 'exact' | 'fuzzy'; value: string }) => item.value !== '')
-
-    if (conditions.length === 0) {
-      return true
-    }
-
-    const relation = query.relation === 'or' ? 'or' : 'and'
-    const matches = conditions.map((item: { mode: 'exact' | 'fuzzy'; value: string }) => {
-      const normalizedNeedle = normalizeText(item.value)
-      if (item.mode === 'exact') {
-        return normalizedSource === normalizedNeedle
-      }
-      return normalizedSource.includes(normalizedNeedle)
-    })
-
-    return relation === 'or'
-      ? matches.some(Boolean)
-      : matches.every(Boolean)
-  }
-
-  return normalizeText(value).includes(normalizeText(query))
-}
-
-const applyNumberFilter = (value: any, query: any) => {
-  if (query === null || query === undefined || query === '') {
-    return true
-  }
-
-  const target = parseStrictNumber(value)
-  if (target === null) {
-    return false
-  }
-
-  if (typeof query === 'number') {
-    return target === query
-  }
-
-  if (query && typeof query === 'object') {
-    const hasOperator = query.operator === 'eq'
-      || query.operator === 'gt'
-      || query.operator === 'lt'
-      || query.operator === 'between'
-
-    let operator: 'eq' | 'gt' | 'lt' | 'between' = hasOperator
-      ? normalizeConditionOperator(query.operator)
-      : 'between'
-
-    if (!hasOperator && query.eq !== undefined) {
-      operator = 'eq'
-    }
-
-    if (operator === 'eq') {
-      const needle = parseStrictNumber(query.value ?? query.eq)
-      if (needle === null) {
-        return false
-      }
-      return target === needle
-    }
-
-    if (operator === 'gt') {
-      const needle = parseStrictNumber(query.value ?? query.gt)
-      if (needle === null) {
-        return false
-      }
-      return target > needle
-    }
-
-    if (operator === 'lt') {
-      const needle = parseStrictNumber(query.value ?? query.lt)
-      if (needle === null) {
-        return false
-      }
-      return target < needle
-    }
-
-    const from = parseStrictNumber(query.from ?? query.min)
-    const to = parseStrictNumber(query.to ?? query.max)
-
-    if (from !== null && target < from) {
-      return false
-    }
-    if (to !== null && target > to) {
-      return false
-    }
-    return true
-  }
-
-  return true
-}
-
-const applyDateFilter = (value: any, query: any) => {
-  if (!query) {
-    return true
-  }
-
-  const currentKey = normalizeDateKey(value)
-  if (!currentKey) {
-    return false
-  }
-
-  if (typeof query === 'string') {
-    const queryKey = normalizeDateKey(query)
-    if (!queryKey) {
-      return false
-    }
-    return queryKey === currentKey
-  }
-
-  if (typeof query === 'object') {
-    const hasOperator = query.operator === 'eq'
-      || query.operator === 'gt'
-      || query.operator === 'lt'
-      || query.operator === 'between'
-
-    let operator: 'eq' | 'gt' | 'lt' | 'between' = hasOperator
-      ? normalizeConditionOperator(query.operator)
-      : 'between'
-
-    if (!hasOperator && query.eq !== undefined) {
-      operator = 'eq'
-    }
-
-    if (operator === 'eq') {
-      const key = normalizeDateKey(query.value ?? query.eq)
-      if (!key) {
-        return false
-      }
-      return currentKey === key
-    }
-
-    if (operator === 'gt') {
-      const key = normalizeDateKey(query.value ?? query.gt)
-      if (!key) {
-        return false
-      }
-      return currentKey > key
-    }
-
-    if (operator === 'lt') {
-      const key = normalizeDateKey(query.value ?? query.lt)
-      if (!key) {
-        return false
-      }
-      return currentKey < key
-    }
-
-    const fromKey = query.from ? normalizeDateKey(query.from) : (query.min ? normalizeDateKey(query.min) : null)
-    const toKey = query.to ? normalizeDateKey(query.to) : (query.max ? normalizeDateKey(query.max) : null)
-    if (fromKey && currentKey < fromKey) {
-      return false
-    }
-    if (toKey && currentKey > toKey) {
-      return false
+  if (typeof query !== 'object') return value => parse(value) !== null
+  const operator = query.operator === 'eq' || query.operator === 'gt' || query.operator === 'lt' || query.operator === 'between'
+    ? query.operator : query.eq !== undefined ? 'eq' : 'between'
+  if (operator === 'between') {
+    const from = parse(scalarType === 'string' ? query.from || query.min || null : query.from ?? query.min)
+    const to = parse(scalarType === 'string' ? query.to || query.max || null : query.to ?? query.max)
+    return value => {
+      const current = parse(value)
+      return current !== null && (from === null || current >= from) && (to === null || current <= to)
     }
   }
-
-  return true
-}
-
-const applySetFilter = (value: any, query: any) => {
-  if (!Array.isArray(query)) {
-    return true
+  const expected = parse(query.value ?? query[operator])
+  if (expected === null) return () => false
+  return value => {
+    const current = parse(value)
+    if (current === null) return false
+    return operator === 'gt' ? current > expected : operator === 'lt' ? current < expected : current === expected
   }
-
-  const selected = query.map(item => String(item ?? ''))
-
-  if (selected.length === 0) {
-    return true
-  }
-
-  const normalized = String(value ?? '')
-  return selected.includes(normalized)
-}
-
-export const matchesFilterItemValue = (value: any, item: FilterModelItem): boolean => {
-  if (item.type === 'text') {
-    return applyTextFilter(value, item.value)
-  }
-  if (item.type === 'number') {
-    return applyNumberFilter(value, item.value)
-  }
-  if (item.type === 'date') {
-    return applyDateFilter(value, item.value)
-  }
-  if (item.type === 'set') {
-    return applySetFilter(value, item.value)
-  }
-  return true
 }
 
 const getRowFilterValue = (row: any, field: string) => {
@@ -487,7 +303,11 @@ const getRowFilterValue = (row: any, field: string) => {
   return row?.[field]
 }
 
-const compileFilterItemPredicate = (item: FilterModelItem): ((value: any) => boolean) => {
+export const compileFilterItemPredicate = (item: FilterModelItem): ((value: any) => boolean) => {
+  const query = item.value
+  if (query === null || query === undefined || query === '') return () => true
+  if (item.type === 'number') return compileOrderedFilter(query, parseStrictNumber, 'number')
+  if (item.type === 'date') return query ? compileOrderedFilter(query, normalizeDateKey, 'string') : () => true
   if (item.type === 'set') {
     if (!Array.isArray(item.value) || item.value.length === 0) {
       return () => true
@@ -496,14 +316,6 @@ const compileFilterItemPredicate = (item: FilterModelItem): ((value: any) => boo
     return (value: any) => selectedSet.has(String(value ?? ''))
   }
   if (item.type === 'text') {
-    const query = item.value
-    if (query === null || query === undefined || query === '') {
-      return () => true
-    }
-    if (typeof query === 'string') {
-      const needle = normalizeText(query)
-      return (value: any) => normalizeText(value).includes(needle)
-    }
     if (query && typeof query === 'object' && Array.isArray(query.conditions)) {
       const conditions = query.conditions
         .map((c: any) => ({
@@ -520,11 +332,20 @@ const compileFilterItemPredicate = (item: FilterModelItem): ((value: any) => boo
           : conditions.every((c: { mode: string; needle: string }) => c.mode === 'exact' ? src === c.needle : src.includes(c.needle))
       }
     }
+    const needle = normalizeText(query)
+    return value => normalizeText(value).includes(needle)
   }
-  return (value: any) => matchesFilterItemValue(value, item)
+  return () => true
 }
 
-export const compileFilterModel = (filterModel: FilterModelItem[] | null | undefined): ((row: any) => boolean) | null => {
+export const matchesFilterItemValue = (value: any, item: FilterModelItem): boolean => {
+  return compileFilterItemPredicate(item)(value)
+}
+
+export const compileFilterModel = (
+  filterModel: FilterModelItem[] | null | undefined,
+  getValue = getRowFilterValue
+): ((row: any) => boolean) | null => {
   if (!filterModel || filterModel.length === 0) {
     return null
   }
@@ -537,7 +358,7 @@ export const compileFilterModel = (filterModel: FilterModelItem[] | null | undef
   return (row: any) => {
     for (let i = 0; i < compiled.length; i += 1) {
       const entry = compiled[i]
-      if (!entry.matches(getRowFilterValue(row, entry.field))) {
+      if (!entry.matches(getValue(row, entry.field))) {
         return false
       }
     }
@@ -553,14 +374,17 @@ export const applyFilters = (rows: any[], filterModel: FilterModelItem[]): any[]
   return rows.filter(predicate)
 }
 
-export const compileQuickFilter = (fields: string[], quickFilterText: string): ((row: any) => boolean) | null => {
+export const compileQuickFilter = (
+  fields: string[], quickFilterText: string,
+  getValue = (row: any, field: string) => row?.[field]
+): ((row: any) => boolean) | null => {
   const text = normalizeText(quickFilterText).trim()
   if (!text) {
     return null
   }
   return (row: any) => {
     for (let i = 0; i < fields.length; i += 1) {
-      if (normalizeText(row?.[fields[i]]).includes(text)) {
+      if (normalizeText(getValue(row, fields[i])).includes(text)) {
         return true
       }
     }

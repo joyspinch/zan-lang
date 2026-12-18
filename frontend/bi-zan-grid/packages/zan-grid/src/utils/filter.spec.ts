@@ -6,6 +6,7 @@ import {
   buildNumberFilterConditionValue,
   cloneFilterModelItems,
   cloneFilterValue,
+  compileFilterItemPredicate,
   createClearedGridFilterRuntimeState,
   removeFilterModelItemsByField,
   updateDateFilterModel,
@@ -16,6 +17,27 @@ import {
 } from './filter'
 
 describe('filter utils', () => {
+  test('blank numeric bounds do not turn into zero', () => {
+    expect(buildNumberFilterConditionValue('  ', 'eq')).toBeNull()
+    expect(buildNumberFilterConditionValue('8', 'between', '')).toBeNull()
+    expect(buildNumberFilterConditionValue('8', 'between', '0')).toEqual({ operator: 'between', from: 0, to: 8 })
+  })
+
+  test('compiled comparisons retain their original boundaries and set membership', () => {
+    const amount = { min: '0', max: 9 }
+    const date = { operator: 'gt', value: '2026-12-01' }
+    const selected = ['1', '2']
+    const inRange = compileFilterItemPredicate({ field: 'a', type: 'number', value: amount })
+    const after = compileFilterItemPredicate({ field: 'b', type: 'date', value: date })
+    const included = compileFilterItemPredicate({ field: 'c', type: 'set', value: selected })
+    amount.max = 0
+    date.value = '2026-12-31'
+    selected.pop()
+    expect([null, '', false, -1, 0, '9', 10].filter(inRange)).toEqual([0, '9'])
+    expect(['2026-12-01T23:59:00', '2026-12-02', null].filter(after)).toEqual(['2026-12-02'])
+    expect([1, 2, 3].filter(included)).toEqual([1, 2])
+  })
+
   const rows = [
     { id: 1, name: 'Alice', age: 20 },
     { id: 2, name: 'Bob', age: 30 },

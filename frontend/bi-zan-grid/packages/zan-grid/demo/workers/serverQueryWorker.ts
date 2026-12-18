@@ -1,5 +1,5 @@
 import type { AggFunc, FilterModelItem, SortModelItem } from '../../src/types'
-import { matchesFilterItemValue } from '../../src/utils/filter'
+import { compileFilterModel, compileQuickFilter } from '../../src/utils/filter'
 
 interface ServerQueryWorkerRequest {
   token: number
@@ -152,30 +152,6 @@ const getFieldValue = (index: number, field: string): any => {
   }
 
   return ''
-}
-
-const rowMatchesFilters = (index: number, filterModel: FilterModelItem[]) => {
-  if (!Array.isArray(filterModel) || filterModel.length === 0) {
-    return true
-  }
-
-  for (const filterItem of filterModel) {
-    const value = getFieldValue(index, filterItem.field)
-    if (!matchesFilterItemValue(value, filterItem)) {
-      return false
-    }
-  }
-
-  return true
-}
-
-const rowMatchesQuickFilter = (index: number, quickFilterText: string, fields: string[]) => {
-  const query = String(quickFilterText || '').toLowerCase().trim()
-  if (!query) {
-    return true
-  }
-
-  return fields.some((field) => String(getFieldValue(index, field) ?? '').toLowerCase().includes(query))
 }
 
 const compareValues = (left: any, right: any) => {
@@ -460,18 +436,14 @@ const handleQuery = async (
 
   if (!cachedQueryData) {
     const filterStartedAt = nowMs()
+    const filter = compileFilterModel(filterModel, getFieldValue)
+    const quick = compileQuickFilter(fields, quickFilterText, getFieldValue)
     const matched: number[] = []
     for (let index = 0; index < size; index += 1) {
       if (shouldAbort(token, startCanceledUptoToken)) {
         return
       }
-      if (!rowMatchesFilters(index, filterModel)) {
-        continue
-      }
-      if (!rowMatchesQuickFilter(index, quickFilterText, fields)) {
-        continue
-      }
-      matched.push(index)
+      if ((!filter || filter(index)) && (!quick || quick(index))) matched.push(index)
 
       if (index > 0 && index % WORKER_YIELD_EVERY === 0) {
         await yieldToEventLoop()

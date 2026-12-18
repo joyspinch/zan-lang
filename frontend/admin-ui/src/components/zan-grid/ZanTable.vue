@@ -36,7 +36,7 @@ import { useAuthStore } from '@/store/modules/auth';
 import {
   getCurrentAccountKey, getScopedLocalStorageItem, removeScopedLocalStorageItem, setScopedLocalStorageItem
 } from '@/utils/account';
-import { actionField, restoreTablePreferences, tablePreferences, tableScopeKey, type TablePreferences } from './table-preferences';
+import { actionField, restoreTablePreferences, showDataColumns, tablePreferences, tableScopeKey, type TablePreferences } from './table-preferences';
 import { useThemeStore } from '@/store/modules/theme';
 import { useDictStore } from '@/store/modules/dict';
 import { useShellStore } from '@/store/modules/shell';
@@ -851,14 +851,16 @@ const buildColumns = computed<ColumnDef[]>(() => {
 });
 
 const view = computed(() => restoreTablePreferences(buildColumns.value, preferences.value));
+const columnLabels = computed(() => new Map(buildColumns.value.map(column => [column.field, column.header || column.field])));
 const columnOptions = computed(() => {
-  const labels = new Map(buildColumns.value.map(column => [column.field, column.header || column.field]));
   const search = columnSearch.value.trim().toLowerCase();
-  return view.value.layout.map(({ field, pinned }) => ({ field, pinned, label: labels.get(field) || field }))
-    .filter(item => `${item.label} ${item.field}`.toLowerCase().includes(search));
+  return view.value.layout.map(({ field, pinned }) => ({ field, pinned, label: columnLabels.value.get(field) || field }))
+    .filter(item => !search || `${item.label} ${item.field}`.toLowerCase().includes(search));
 });
+const matchingDataFields = computed(() => columnOptions.value.map(item => item.field).filter(field => field !== actionField));
 const visibleFields = computed(() => view.value.layout.filter(item => !item.hide).map(item => item.field));
 const visibleDataFields = computed(() => visibleFields.value.filter(field => field !== actionField));
+const lastVisibleField = computed(() => visibleDataFields.value.length === 1 ? visibleDataFields.value[0] : undefined);
 const activeColumnPreset = computed(() => {
   const visible = new Set(visibleDataFields.value);
   return columnPresets.value.find(preset => preset.fields.length === visible.size && preset.fields.every(f => visible.has(f)))?.key;
@@ -906,6 +908,12 @@ function handleLayoutChange(layout: GridColumnLayout[]) {
 function setVisibleColumns(values: (string | number)[]) {
   const visible = new Set(values);
   handleLayoutChange(view.value.layout.map(item => ({ ...item, hide: !visible.has(item.field) })));
+}
+
+function pinColumn(field: string, event: Event) {
+  const value = (event.target as HTMLSelectElement).value;
+  const pinned = value === 'left' || value === 'right' ? value : undefined;
+  handleLayoutChange(view.value.layout.map(item => item.field === field ? { ...item, pinned } : item));
 }
 
 function resetLayout() {
@@ -1028,8 +1036,7 @@ const clearLocalCaches = () => {
 const applyColumnPreset = (presetKey: string) => {
   const preset = columnPresets.value.find(p => p.key === presetKey);
   if (!preset) return;
-  const fields = new Set(preset.fields);
-  handleLayoutChange(view.value.layout.map(item => item.field === actionField ? item : { ...item, hide: !fields.has(item.field) }));
+  handleLayoutChange(showDataColumns(view.value.layout, preset.fields));
 };
 
 const loadTableConf = async (
@@ -1493,7 +1500,7 @@ onBeforeUnmount(() => {
               </template>
             </NButton>
           </template>
-          <div class="column-chooser">
+          <div class="column-chooser" @keydown.esc.stop="columnPopoverVisible = false">
             <div class="column-heading">
               <strong>显示列 · {{ visibleFields.length }}/{{ view.layout.length }}</strong>
               <NButton text size="small" type="primary" title="重置列宽、顺序、固定、显示列及排序" @click="resetLayout">
@@ -1501,14 +1508,26 @@ onBeforeUnmount(() => {
               </NButton>
             </div>
             <NInput v-model:value="columnSearch" clearable size="small" placeholder="搜索列名或字段" />
+            <div class="column-heading">
+              <span class="column-note">{{ columnSearch.trim() ? `匹配 ${columnOptions.length} 列` : '列名与固定位置' }}</span>
+              <NButton v-if="columnSearch.trim()" text size="small" type="primary" :disabled="!matchingDataFields.length"
+                @click="handleLayoutChange(showDataColumns(view.layout, matchingDataFields))">仅显示匹配列</NButton>
+              <NButton v-else text size="small" type="primary" :disabled="visibleFields.length === view.layout.length"
+                @click="setVisibleColumns(view.layout.map(item => item.field))">显示全部</NButton>
+            </div>
             <NCheckboxGroup class="column-options" :value="visibleFields" @update:value="setVisibleColumns">
-              <NCheckbox
-                v-for="option in columnOptions" :key="option.field" :value="option.field"
-                :disabled="visibleDataFields.length === 1 && visibleDataFields[0] === option.field"
-              >
-                {{ option.label }}
-                <span v-if="option.pinned" class="column-note">{{ option.pinned === 'left' ? '左固定' : '右固定' }}</span>
-              </NCheckbox>
+              <div v-for="option in columnOptions" :key="option.field" class="column-option">
+                <NCheckbox :value="option.field" :title="option.label"
+                  :disabled="lastVisibleField === option.field" :aria-disabled="lastVisibleField === option.field">
+                  {{ option.label }}
+                </NCheckbox>
+                <select :aria-label="`${option.label}固定位置`" :value="option.pinned || ''" :class="{ pinned: option.pinned }"
+                  @change="pinColumn(option.field, $event)">
+                  <option value="">不固定</option>
+                  <option value="left">左固定</option>
+                  <option value="right">右固定</option>
+                </select>
+              </div>
               <span v-if="!columnOptions.length" class="column-note">没有匹配的列</span>
             </NCheckboxGroup>
             <div class="column-note" role="status">{{ layoutSaved ? '列布局与排序自动保存在此浏览器' : '无法保存，改动仅本次有效' }}</div>
@@ -1682,20 +1701,42 @@ onBeforeUnmount(() => {
 }
 
 .column-chooser {
-  width: min(260px, calc(100vw - 64px));
+  width: min(310px, calc(100vw - 64px));
+  max-height: calc(100dvh - 100px);
+  overflow-y: auto;
   display: grid;
   gap: 12px;
 }
 .column-heading { display: flex; align-items: center; justify-content: space-between; }
 .column-options {
   display: grid;
-  gap: 10px;
+  gap: 2px;
   max-height: min(320px, 40vh);
   overflow: auto;
   padding: 2px;
 }
 .column-note { font-size: 12px; color: var(--zan-muted); }
-.column-options .column-note { margin-inline-start: 6px; }
+.column-option {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: var(--zan-control-radius);
+}
+.column-option:hover, .column-option:focus-within { background: var(--zan-subtle); }
+.column-option :deep(.n-checkbox__label) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.column-option select {
+  background: var(--zan-surface);
+  border: 1px solid var(--zan-line);
+  border-radius: var(--zan-control-radius);
+  color: var(--zan-muted);
+  font-size: 12px;
+  padding: 3px 5px;
+  cursor: pointer;
+}
+.column-option select.pinned { color: var(--zan-accent); }
+.column-option select:focus-visible { outline: 2px solid var(--zan-accent); }
 .column-chooser > .column-note {
   border-top: 1px solid var(--zan-line);
   padding-top: 10px;
