@@ -733,6 +733,8 @@ private async void Save() {
 | `ZAN_GENERATOR_TIMEOUT_MS` | **编译期安全**：单个包代码生成器的执行超时毫秒数（默认 `60000`，`0` 表示不限时），超时主动终止进程防构建挂死 |
 | `ZAN_STACK_PROTECTOR` | **代码生成安全**：macOS/iOS/Linux/Android/OHOS 默认对栈缓冲区函数开启 `sspstrong` 栈金丝雀保护；设为 `0` / `off` 可在基准测试场景关闭 |
 | `ZAN_WINDOWS_DEBUG_FORMAT` | **调试信息格式**：Windows 目标默认发射 `DWARF` 以兼容 `gdb`/`zan-dap`；设为 `codeview` 或 `pdb` 时发射原生 `CodeView`（PDB）以适配 WinDbg / Visual Studio / Crashpad |
+| `ZAN_REPRODUCIBLE_PATHS` | **路径隐私与可复现构建**：设为 `1` 时对调试信息（DIFile）、泄漏/堆追踪站点及协程 profile 源码路径剥离宿主绝对路径前缀，仅保留 basename；`--publish` 模式默认自动开启 |
+| `ZAN_DEBUG_PREFIX_MAP` | **源码路径前缀重映射**：按 `old=new[;old2=new2]` 重映射调试与诊断中的源文件路径前缀（类似 `-fdebug-prefix-map`），优先于 `ZAN_REPRODUCIBLE_PATHS` 生效，且自动纳入 `BuildCache` 缓存键 |
 | `ZAN_LEAK_LOG` | `--check-leaks` 产物退出时把泄漏报表副本追加到此路径（默认工作目录下 `zan_leaks.log`；设为空串只打印不落盘）。测试驱动指向 `build/test-out/leaks/<用例>.log`，不再污染仓库根 |
 | `ZAN_RT_HARD` | 非空且非 `0` 时守卫失败硬退出（等效 `--strict-runtime`）；`=0` 显式强制软模式 |
 | `ZAN_CO_WORKERS` | 多 worker 协程调度器的 worker 数（native 64-bit 目标默认即多 worker 驱动，无需任何构建旗标；默认=min(逻辑核数，4)，见 `AsyncRuntime.SetWorkers` 优先） |
