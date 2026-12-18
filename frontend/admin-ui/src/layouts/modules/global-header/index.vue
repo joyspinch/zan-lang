@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { defineAsyncComponent, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
-import { useFullscreen } from '@vueuse/core';
+import { onKeyStroke, useFullscreen } from '@vueuse/core';
 import { NBadge, NButton, NSelect, NTag } from 'naive-ui';
 import { GLOBAL_HEADER_MENU_ID } from '@/constants/app';
 import { useAppStore } from '@/store/modules/app';
@@ -40,6 +40,11 @@ const taskStore = useTaskStore();
 const shellStore = useShellStore();
 const { isFullscreen, toggle } = useFullscreen();
 
+const displayOptionsOpen = ref(false);
+onKeyStroke('Escape', () => {
+  displayOptionsOpen.value = false;
+});
+
 const taskDrawerMounted = ref(taskStore.drawerVisible);
 watch(
   () => taskStore.drawerVisible,
@@ -54,14 +59,14 @@ const toggleTaskDrawer = () => {
 </script>
 
 <template>
-  <DarkModeContainer class="h-full flex-y-center px-12px shadow-header">
+  <DarkModeContainer class="zan-header h-full flex-y-center px-12px shadow-header">
     <GlobalLogo v-if="showLogo" class="h-full" :style="{ width: themeStore.sider.width + 'px' }" />
     <MenuToggler v-if="showMenuToggler" :collapsed="appStore.siderCollapse" @click="appStore.toggleSiderCollapse" />
     <div v-if="showMenu" :id="GLOBAL_HEADER_MENU_ID" class="h-full flex-y-center flex-1-hidden"></div>
     <div v-else class="h-full flex-y-center flex-1-hidden">
       <GlobalBreadcrumb v-if="!appStore.isMobile" class="ml-12px" />
     </div>
-    <div class="h-full flex-y-center justify-end gap-4px">
+    <div class="header-context">
       <div
         v-if="shellStore.tenantSwitcher && shellStore.tenantSwitcher.options.length > 0"
         id="saas-tenant-switcher"
@@ -160,23 +165,13 @@ const toggleTaskDrawer = () => {
           </NTag>
         </template>
       </div>
+    </div>
+    <div class="header-actions flex-y-center gap-4px">
       <GlobalSearch v-if="themeStore.header.globalSearch.visible" />
-      <FullScreen v-if="!appStore.isMobile" :full="isFullscreen" @click="toggle" />
-      <LangSwitch
-        v-if="themeStore.header.multilingual.visible"
-        :lang="appStore.locale"
-        :lang-options="appStore.localeOptions"
-        @change-lang="appStore.changeLocale"
-      />
-      <ThemeSchemaSwitch
-        :theme-schema="themeStore.themeScheme"
-        :is-dark="themeStore.darkMode"
-        @switch="themeStore.toggleThemeScheme"
-      />
       <NotifyBell v-if="authStore.isLogin && shellStore.notifyConfig?.unreadUrl" />
       <div class="relative">
         <ButtonIcon id="task-drawer-btn" tooltip-content="任务与窗口中心" @click="toggleTaskDrawer">
-          <SvgIcon icon="carbon:task" class="text-icon-large" />
+          <icon-lucide-list-checks />
         </ButtonIcon>
         <NBadge
           v-if="taskStore.badgeCount > 0"
@@ -185,6 +180,27 @@ const toggleTaskDrawer = () => {
           class="pointer-events-none absolute -right-1 -top-1"
         />
       </div>
+      <NPopover v-model:show="displayOptionsOpen" trigger="click" placement="bottom-end">
+        <template #trigger>
+          <NButton quaternary :aria-expanded="displayOptionsOpen" :aria-label="appStore.locale === 'en-US' ? 'Display options' : '显示选项'">
+            <icon-lucide-ellipsis class="text-18px" />
+          </NButton>
+        </template>
+        <div class="flex-y-center gap-4px">
+          <FullScreen v-if="!appStore.isMobile" :full="isFullscreen" @click="toggle" />
+          <LangSwitch
+            v-if="themeStore.header.multilingual.visible"
+            :lang="appStore.locale"
+            :lang-options="appStore.localeOptions"
+            @change-lang="appStore.changeLocale"
+          />
+          <ThemeSchemaSwitch
+            :theme-schema="themeStore.themeScheme"
+            :is-dark="themeStore.darkMode"
+            @switch="themeStore.toggleThemeScheme"
+          />
+        </div>
+      </NPopover>
       <UserAvatar />
     </div>
   </DarkModeContainer>
@@ -192,4 +208,16 @@ const toggleTaskDrawer = () => {
   <TaskDrawer v-if="taskDrawerMounted" :show="taskStore.drawerVisible" @update:show="val => (taskStore.drawerVisible = val)" />
 </template>
 
-<style scoped></style>
+<style scoped>
+.zan-header { min-width: 0; }
+.header-actions { flex: none; }
+.header-context { display: flex; align-items: center; overflow: auto; max-width: 48%; }
+.header-context > div { flex: none; }
+.header-context:empty { display: none; }
+@media (max-width: 900px) {
+  .header-context:not(:empty) { max-width: min(40%, 100vw - 240px); }
+  .header-context :deep(.n-select) { width: 112px; }
+  .header-context > div > span.text-xs { display: none; }
+  .zan-header { padding-inline: 4px; }
+}
+</style>

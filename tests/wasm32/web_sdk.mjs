@@ -6,6 +6,7 @@ import {createHash} from 'node:crypto';
 import {mkdirSync, readFileSync, realpathSync, writeFileSync} from 'node:fs';
 import {join, resolve, sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {gunzipSync} from 'node:zlib';
 
 const sdk = realpathSync(process.argv[2]);
 const work = resolve(process.argv[3]);
@@ -25,11 +26,10 @@ for (const file of ['libc.a', 'crt1.o', 'libclang_rt.builtins-wasm32.a', 'zanrt_
 const guide = text(example, 'README.md').replaceAll('\r\n', '\n');
 assert.match(guide, /--target web --publish/);
 mkdirSync(work);
-if (windows) {
-  assert.match(text(sdk, 'ai/skills/zan-development/SKILL.md'), /--target web --publish/);
-  assert.match(text(sdk, 'llms.txt'), /examples\/web_counter\/README.md/);
+function checkTopic(name, folder, files) {
+  assert.ok(text(sdk, 'llms.txt').includes(`${folder}/README.md`));
   const request = {jsonrpc: '2.0', id: 1, method: 'tools/call',
-    params: {name: 'zan_example', arguments: {topic: 'web-counter'}}};
+    params: {name: 'zan_example', arguments: {topic: name}}};
   const mcp = spawnSync(join(sdk, 'tools/zan-mcp.exe'), ['--stdio', work, '--read-only', '--no-exec'],
     {input: JSON.stringify(request) + '\n', encoding: 'utf8', cwd: work, timeout: 30000});
   if (mcp.error) throw mcp.error;
@@ -37,11 +37,17 @@ if (windows) {
   const response = JSON.parse(mcp.stdout).result;
   assert.ok(!response.isError, mcp.stdout);
   const topic = JSON.parse(response.content[0].text);
-  assert.equal(topic.topic, 'web-counter');
-  for (const file of ['Counter.zan', 'Counter.html', 'Counter.css', 'assets/book.svg', 'README.md']) {
-    const entry = topic.files.find(e => e.path === `examples/web_counter/${file}`);
-    assert.equal(entry?.content, text(example, file), file);
+  assert.equal(topic.topic, name);
+  for (const file of files) {
+    const entry = topic.files.find(e => e.path === `${folder}/${file}`);
+    assert.equal(entry?.content, text(sdk, `${folder}/${file}`), file);
   }
+}
+const orders = 'templates/web/web-orders';
+if (windows) {
+  assert.match(text(sdk, 'ai/skills/zan-development/SKILL.md'), /--target web --publish/);
+  checkTopic('web-counter', 'examples/web_counter', ['Counter.zan', 'Counter.html', 'Counter.css', 'assets/book.svg', 'README.md']);
+  checkTopic('web-orders', orders, ['src/Orders.zan', 'src/Orders.html', 'src/Orders.css', 'zan.proj', 'README.md']);
 }
 
 const site = join(work, 'site');
@@ -62,9 +68,18 @@ function publish(source, output, allowed = []) {
     assert.ok(path.startsWith(sdk + sep) || allowed.includes(path), `Dependency outside SDK: ${path}`);
   }
   for (const file of host) assert.ok(deps.has(realpathSync(join(sdk, file))), file);
+  for (const file of ['index.html', 'app.css', 'zan-web.js', 'app.wasm']) {
+    assert.deepEqual(gunzipSync(read(output, file + '.gz')), read(output, file), file);
+  }
   return deps;
 }
 const deps = publish(join(example, 'Counter.zan'), site);
+const desk = join(work, 'orders-site');
+assert.match(text(sdk, orders + '/README.md'), /--target web --publish/);
+publish(join(sdk, orders, 'src/Orders.zan'), desk);
+assert.match(text(desk, 'index.html'), /data-zweb-route="\/orders"/);
+assert.match(text(desk, 'index.html'), /data-zweb-routing/);
+assert.ok(WebAssembly.validate(read(desk, 'app.wasm')));
 
 const html = text(site, 'index.html');
 assert.match(html, /<h1\b[^>]*>阅读页数<\/h1>/);
@@ -148,4 +163,4 @@ try {
   assert.equal(requested, 'assets/note.txt');
   assert.deepEqual(list.children, [{localName: 'li', textContent: '阅读 📚'}]);
 } finally { globalThis.fetch = originalFetch; }
-console.log(`SDK web-counter and notes passed (${wasm.length} counter WASM bytes, ${deps.size} SDK dependencies)`);
+console.log(`SDK web-orders, web-counter and notes passed (${wasm.length} counter WASM bytes, ${deps.size} SDK dependencies)`);

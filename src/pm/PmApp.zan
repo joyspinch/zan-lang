@@ -113,6 +113,7 @@ public class PmApp {
             if (arg == "--json") { opts.UseJson = true; continue; }
             if (arg == "--frozen") { opts.Frozen = true; continue; }
             if (arg == "--update") { opts.Update = true; continue; }
+            if (arg == "--all" && opts.Command == "update") { continue; }
             if (arg == "--global") { opts.GlobalClean = true; continue; }
             if (arg.StartsWith("-")) {
                 Console.ErrorWriteLine("error: unknown option '" + arg + "'");
@@ -138,7 +139,14 @@ public class PmApp {
         if (opts.Command == "add") { return PmApp.CmdAdd(opts); }
         if (opts.Command == "remove") { return PmApp.CmdRemove(opts); }
         if (opts.Command == "install" || opts.Command == "restore") { return PmApp.CmdInstall(opts, false); }
-        if (opts.Command == "update") { opts.Update = true; return PmApp.CmdInstall(opts, false); }
+        if (opts.Command == "update" || opts.Command == "outdated") {
+            if (opts.Frozen || opts.Args.Count > 0) {
+                Console.ErrorWriteLine("error: " + opts.Command + " resolves the whole project and cannot use --frozen or package arguments");
+                return 1;
+            }
+            opts.Update = true;
+            return PmApp.CmdInstall(opts, opts.Command == "outdated");
+        }
         if (opts.Command == "lock") { return PmApp.CmdInstall(opts, true); }
         if (opts.Command == "list") { return PmApp.CmdList(opts); }
         if (opts.Command == "tree") { return PmApp.CmdTree(opts); }
@@ -164,7 +172,8 @@ public class PmApp {
         Console.WriteLine("  add <name> [constraint]  Add or update a dependency in the manifest");
         Console.WriteLine("  remove <name>            Remove a dependency from the manifest");
         Console.WriteLine("  install / restore        Resolve, store, materialize packages, and write zan.lock");
-        Console.WriteLine("  update                   Re-solve dependencies ignoring zan.lock and materialize");
+        Console.WriteLine("  outdated                 Preview dependency changes without changing the project");
+        Console.WriteLine("  update [--all]           Resolve and install all dependencies and refresh zan.lock");
         Console.WriteLine("  lock                     Resolve dependencies and write zan.lock");
         Console.WriteLine("  list                     Display package metadata and declared dependencies");
         Console.WriteLine("  tree                     Display resolved dependency graph as a tree");
@@ -391,6 +400,57 @@ public class PmApp {
         return true;
     }
 
+    private static string PackageLabel(LockedPackage pkg) {
+        if (pkg == null) { return "(none)"; }
+        string label = pkg.Version;
+        if (pkg.GitCommit.Length > 0) {
+            label = label + " " + pkg.Source + "@" + pkg.GitCommit.Substring(0, 12);
+        } else if (pkg.Integrity.Length >= 19) {
+            label = label + " " + pkg.Integrity.Substring(0, 19);
+        }
+        return label;
+    }
+
+    private static void ReportChanges(Lockfile before, Lockfile after) {
+        int changes = 0;
+        for (int i = 0; i < after.Packages.Count; i = i + 1) {
+            LockedPackage next = after.Packages[i];
+            LockedPackage old = before.FindPackage(next.Name);
+            if (old != null && old.Version == next.Version && old.GitCommit == next.GitCommit
+                && old.Source == next.Source && old.Integrity == next.Integrity) { continue; }
+            Console.WriteLine(next.Name + "  " + PmApp.PackageLabel(old) + " -> " + PmApp.PackageLabel(next));
+            changes = changes + 1;
+        }
+        for (int i = 0; i < before.Packages.Count; i = i + 1) {
+            LockedPackage old = before.Packages[i];
+            if (after.FindPackage(old.Name) != null) { continue; }
+            Console.WriteLine(old.Name + "  " + PmApp.PackageLabel(old) + " -> (removed from lock)");
+            changes = changes + 1;
+        }
+        if (changes == 0) { Console.WriteLine("All dependencies are up to date."); }
+        else { Console.WriteLine(Convert.ToString(changes) + " package change(s)"); }
+    }
+
+    // Check the complete set before replacing even the first installed GitHub package.
+    private static bool CanUpdate(ContentStore store, string dir, Lockfile before, Lockfile after) {
+        for (int i = 0; i < after.Packages.Count; i = i + 1) {
+            LockedPackage next = after.Packages[i];
+            LockedPackage old = before != null ? before.FindPackage(next.Name) : null;
+            if (!GitHubSource.IsGitHub(next.Source) && (old == null || !GitHubSource.IsGitHub(old.Source))) { continue; }
+            string path = Path.Combine(dir, next.Name);
+            if (!Directory.ExistsOnDisk(path)) { continue; }
+            string actual = "";
+            string error = "";
+            if (Directory.IsSymlink(dir) || Directory.IsSymlink(path) || Directory.ExistsOnDisk(Path.Combine(path, ".git"))
+                || File.Exists(Path.Combine(path, ".git")) || old == null || old.Integrity.Length == 0
+                || !store.VerifyDirectory(path, old.Integrity, out actual, out error)) {
+                Console.ErrorWriteLine("error: local changes or unmanaged package at '" + path + "'; back it up before updating");
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static int CmdInstall(PmOptions opts, bool lockOnly) {
         string manifestPath = PackageManifest.ResolveManifestPath(opts.ProjectDir);
         PackageManifest manifest = null;
@@ -415,6 +475,10 @@ public class PmApp {
         Lockfile existingLock = null;
         string lockLoadErr = "";
         bool hasLock = File.Exists(lockPath) && Lockfile.TryLoadFile(lockPath, out existingLock, out lockLoadErr);
+        if (!hasLock && (opts.Command == "outdated" || (opts.Update && File.Exists(lockPath)))) {
+            Console.ErrorWriteLine("error: missing or invalid zan.lock; check the lockfile and run install first");
+            return 1;
+        }
         if (hasLock && opts.RegistryPath.Length == 0) { registry.GitRegistry = existingLock.GitRegistry; }
         bool sameRegistry = hasLock && registry.GitRegistry == existingLock.GitRegistry;
 
@@ -484,14 +548,6 @@ public class PmApp {
                 }
             }
 
-            if (!lockOnly && storeObjPath.Length > 0) {
-                string installedAt = "";
-                if (!store.MaterializeToProject(storeObjPath, digest, projectPkgsDir, pkgName, out installedAt, out err)) {
-                    Console.ErrorWriteLine("error: failed to materialize package '" + pkgName + "': " + err);
-                    return 1;
-                }
-            }
-
             LockedPackage lp = new LockedPackage(rec.Name, rec.Version.ToString(), digest, rec.Source, rec.LocalDir);
             lp.GitCommit = rec.GitCommit;
             lp.ArchiveSha256 = rec.ArchiveSha256;
@@ -507,6 +563,21 @@ public class PmApp {
             newLock.UpsertPackage(lp);
         }
 
+        if (opts.Update && hasLock) { PmApp.ReportChanges(existingLock, newLock); }
+        if (opts.Command == "outdated") { return 0; }
+        if (!lockOnly) {
+            if (opts.Update && !PmApp.CanUpdate(store, projectPkgsDir, existingLock, newLock)) { return 1; }
+            for (int i = 0; i < newLock.Packages.Count; i = i + 1) {
+                LockedPackage lp = newLock.Packages[i];
+                if (lp.Integrity.Length == 0 || !store.HasObject(lp.Integrity)) { continue; }
+                string installedAt = "";
+                if (!store.MaterializeToProject(store.ObjectPath(lp.Integrity), lp.Integrity, projectPkgsDir,
+                                                lp.Name, out installedAt, out err)) {
+                    Console.ErrorWriteLine("error: failed to materialize package '" + lp.Name + "': " + err);
+                    return 1;
+                }
+            }
+        }
         if (!newLock.SaveFile(lockPath, out err)) {
             Console.ErrorWriteLine("error: failed to write '" + lockPath + "': " + err);
             return 1;

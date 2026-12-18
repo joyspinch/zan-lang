@@ -60,11 +60,22 @@ def required_identity(path):
     return {"path": str(Path(path).absolute()), **identity}
 
 
+def locked_package_paths(repo):
+    """Include the verified external package inputs, even though Git ignores them."""
+    if not (repo / "tools/sdk_packages/zan.lock").is_file():
+        return set()
+    subprocess.run([sys.executable, "-I", "-B", str(repo / "scripts/restore_sdk_packages.py"),
+                    "--check"], check=True, stdout=sys.stderr)
+    return {os.fsencode(path.relative_to(repo).as_posix()) for path in (repo / "packages").rglob("*")
+            if path.is_file()}
+
+
 def source_snapshot(repo, generated=()):
     actual = Path(os.fsdecode(git(repo, "rev-parse", "--show-toplevel")).strip()).resolve()
     if actual != repo:
         raise ValueError("Source root must be the Git worktree root")
-    paths = sorted(set(git(repo, "ls-files", "--cached", "--others", "--exclude-standard", "-z").split(b"\0")) - {b""})
+    paths = sorted((set(git(repo, "ls-files", "--cached", "--others", "--exclude-standard", "-z").split(b"\0"))
+                    | locked_package_paths(repo)) - {b""})
     entries = []
     excluded = set(generated)
     for raw in paths:

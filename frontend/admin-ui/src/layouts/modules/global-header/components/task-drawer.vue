@@ -96,7 +96,7 @@ const getProgressStatus = (status: TaskItem['status']) => {
 </script>
 
 <template>
-  <NDrawer :show="show" :width="440" placement="right" @update:show="handleClose">
+  <NDrawer :show="show" width="min(440px, 100vw)" placement="right" @update:show="handleClose">
     <NDrawerContent closable>
       <template #header>
         <div class="flex items-center justify-between gap-2 w-full pr-6">

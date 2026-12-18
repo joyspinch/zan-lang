@@ -109,19 +109,20 @@ def collect(root, args):
             raise ValueError('源仓存在未解决的合并冲突，请先单独保存各版本并人工核对')
         untracked = names(root, 'ls-files', '--others', '--exclude-standard')
         paths |= untracked | names(root, *diff, '--cached', tip) | names(root, *diff, base, tip)
-    # Never interpret the upstream removal of an entire SDK as personal deletions.
+    # A cutover commit can remove every package at once. Never interpret it
+    # as personal file deletions, even if ignored installations exist on disk.
     removed = set()
-    for sdk in SDKS:
-        package = 'Zan.Sdk.' + sdk
-        manifest = 'packages/' + package + '/zan.pkg'
-        if manifest in paths and not entries(root, tip, [manifest]):
-            removed.add(package)
+    manifests = [p for p in paths if re.fullmatch(r'packages/Zan(?:\.[A-Za-z0-9]+)+/zan\.pkg', p)]
+    present = entries(root, tip, manifests)
+    for manifest in manifests:
+        if manifest not in present:
+            removed.add(manifest.split('/')[1])
     if removed:
         deleted = names(root, 'diff', '--no-renames', '--name-only', '--diff-filter=D', base, tip)
         paths -= {p for p in deleted - untracked if mapping(p) and mapping(p)[0] in removed}
         if not args.ref:
             paths |= names(root, *diff, '--cached', tip)
-        print('SKIP upstream SDK removals', ', '.join(sorted(removed)))
+        print('SKIP upstream package removals', ', '.join(sorted(removed)))
     mapped = {p: pair for p in sorted(paths) if (pair := mapping(p))}
     selected = [p for p, (pkg, _) in mapped.items() if not args.package or pkg == args.package]
     before = entries(root, base, selected)

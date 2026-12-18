@@ -40,6 +40,12 @@ class Program {
 
 ## Building
 
+Configure with Git and Python 3.10+ available. CMake populates `packages/` from the
+[SDK lockfile](tools/sdk_packages/zan.lock) before configuring tests. The first
+build needs GitHub access unless the locked packages are cached. To prepare
+the sources separately, run `python -I -B scripts/restore_sdk_packages.py`.
+See [package migration](docs/PACKAGE_MIGRATION.md) and [using GitHub packages](docs/PM_GITHUB.md).
+
 ```bash
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
@@ -60,7 +66,8 @@ src/
 ├── fmt/ doc/ check/   # Formatter (zan-fmt), doc generator (zan-doc), unified checker (zan-check)
 └── *_c/               # Frozen Stage0 C bootstrap archive (scheduled for retirement)
 stdlib/                # Standard library (.zan source)
-packages/              # Reusable Zan.* packages (GUI, Game, Render3D, Net, Data, Web, Office, AI, ...)
+tools/sdk_packages/    # SDK package manifest and pinned commits
+packages/              # Restored package sources, ignored by Git
 templates/             # Project templates (console, gui, game, server, library)
 examples/              # Curated, runnable example programs (each with its own README)
 tests/                 # Comprehensive test suite (conformance, abi, runtime, gui, lsp, dap)

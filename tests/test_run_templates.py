@@ -38,7 +38,12 @@ if "FAIL" in source:
     sys.exit(7)
 if "NO_ARTIFACT" in source:
     sys.exit(0)
-Path(args[args.index("-o") + 1]).write_text(
+output = Path(args[args.index("-o") + 1])
+if "--target" in args and args[args.index("--target") + 1] == "web":
+    assert "--publish" in args and "--emit-lib" not in args
+    output.mkdir()
+    output = output / "app.wasm"
+output.write_text(
     "" if "EMPTY_ARTIFACT" in source else "fake artifact", encoding="utf-8"
 )
 '''
@@ -101,6 +106,16 @@ class TemplateGateTests(unittest.TestCase):
         for name, source in sources:
             self.project(name, source)
         self.project("examples/html_gallery", "PASS", external=True)
+
+    def test_web_publishes_directory_and_checks_wasm(self):
+        manifest = "type = web\ntarget = exe\nentry = src/main.zan\n"
+        self.project("web/orders", manifest=manifest)
+        self.project("web/empty", "EMPTY_ARTIFACT", manifest)
+        self.assert_exit(self.run_gate("^web/"), False)
+        rows = {row["template"]: row for row in self.results()["rows"]}
+        self.assertEqual(rows["web/orders"]["status"], "pass")
+        self.assertTrue(rows["web/orders"]["artifact"].endswith("/site/app.wasm"))
+        self.assertIn("artifact is empty", rows["web/empty"]["result"])
 
     def test_acceptance_two_workers_and_journal(self):
         self.acceptance_fixtures([(f"console/item{i}", "TRACK") for i in range(4)])

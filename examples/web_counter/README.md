@@ -71,6 +71,14 @@ private async void LoadNote() {
 `books` 为 `List<Book>` 字段，公开成员 `Id` 是稳定的唯一主键，`Title` 为文本。
 每行一个根元素，行内事件默认传入主键。布尔成员可通过 `:if` 控制节点的插入与移除。
 
+## 增加导航
+
+从[书店发货台](../../templates/web/web-orders/README.md)开始，或在页面加入
+`<a href="#/orders">订单</a>`，给各区域设置 `data-route="/"`、`data-route="/orders"`
+和 `data-route="*"`。刷新或前进后退时，浏览器按路径显示相应区域，无需服务器重写。
+`OnRoute(string route)` 会收到 `/orders?open=1` 这样的完整路径，`Form.Navigate("/orders")`
+可在事件里切换页面。静态 HTML 在接管前应保留有意义的首屏，见模板的 `Orders.css`。
+
 ## 上线与排查
 
 1. 每次发布到新的空目录。输出包括 `index.html`、`app.css`、`zan-web.js`、
@@ -80,7 +88,12 @@ private async void LoadNote() {
    `application/wasm`。发布器自动为 CSS、JS、WASM 和 HTML/CSS 引用的本地图片添加内容版本。
    让 CDN 按完整查询串区分缓存，`index.html` 建议用 `Cache-Control: no-cache` 配合 ETag。
    文件名固定，整套产物一起切换。代码中的 `GetText` 地址和自带查询串的资源自行管理缓存。
-3. 需要支持 ES 模块和 WebAssembly 的浏览器。无需跨源隔离、Worker 或共享内存。
+3. `--publish` 给四个入口文件额外生成同名 `.gz` 文件。保留原文件，页面继续请求原 URL。
+   支持预压缩的服务器按 `Accept-Encoding` 选择 gzip，对压缩响应设置 `Content-Encoding: gzip`，
+   对两种响应都设置 `Vary: Accept-Encoding`，保留原文件的 MIME 类型。Nginx 可启用
+   `gzip_static on` 和 `gzip_vary on`。Python 预览服务器直接发送原文件也能运行。
+   `application/wasm` 启用浏览器流式实例化，缺少流式 API 或 MIME 不匹配时自动读取完整响应。
+4. 需要支持 ES 模块和 WebAssembly 的浏览器。无需跨源隔离、Worker 或共享内存。
    页面能显示却不能交互时，查看 `<html data-zan="ready">` 是否出现。
    `data-zan="error"` 表示启动失败。检查浏览器控制台和网络面板，确认脚本及
    WASM 返回正确文件，未被站点的 HTML 回退规则替换。

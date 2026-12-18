@@ -15,5 +15,6 @@ declare global {
   }
 
   /** Build time of the project */
+  export const ZAN_SHELL_ICONS: Parameters<typeof import('@iconify/vue').addCollection>[0][];
   export const BUILD_TIME: string;
 }

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
-import { NCard, NResult, NSpin } from 'naive-ui';
+import { NButton, NCard, NResult, NSkeleton } from 'naive-ui';
 import { listConfAsync } from '@/service/api/common';
 import { useShellStore } from '@/store/modules/shell';
 
@@ -115,14 +115,17 @@ const handleDataReload = (_tableData: any[]) => {};
 </script>
 
 <template>
-  <div class="min-h-500px flex-col-stretch gap-16px overflow-hidden lt-sm:overflow-auto">
-    <NCard :bordered="false" size="small" class="card-wrapper sm:flex-1-hidden">
-      <div v-if="loading" class="h-full min-h-300px flex-center">
-        <NSpin size="medium" />
+  <div class="min-h-0 flex-col-stretch overflow-hidden">
+    <NCard :bordered="false" size="small" class="card-wrapper flex-1-hidden">
+      <div v-if="loading" class="h-full" role="status" aria-label="正在加载页面">
+        <NSkeleton text width="30%" :height="28" />
+        <NSkeleton text :repeat="5" :height="36" />
       </div>
-      <NResult v-else-if="loadError" status="warning" title="页面配置加载失败" :description="loadError" />
+      <NResult v-else-if="loadError" status="warning" title="页面配置加载失败" :description="loadError">
+        <template #footer><NButton @click="loadPageConf">重新加载</NButton></template>
+      </NResult>
       <ZanTable
-        v-else-if="pageType === 'table' || pageType === 'vlist'"
+        v-else-if="pageType === 'crud' || pageType === 'table' || pageType === 'vlist'"
         :table-name="tableName"
         :api-obj="apiObj"
         :tab="tab"

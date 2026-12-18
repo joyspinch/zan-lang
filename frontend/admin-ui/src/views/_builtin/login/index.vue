@@ -163,19 +163,21 @@ const displayTitle = computed(() => {
 </script>
 
 <template>
-  <div class="login-shell relative size-full flex-center overflow-hidden px-16px py-24px">
-    <div class="login-backdrop" aria-hidden="true" />
-    <div class="login-grid" aria-hidden="true" />
-    <NCard :bordered="false" class="login-card relative z-4 max-w-420px w-full">
+  <div class="login-shell">
+    <div class="login-panel">
+      <aside class="login-brand" aria-hidden="true">
+        <strong>Zan<span>.</span></strong>
+        <img src="@/assets/zanzi.webp" alt="" width="400" height="400" />
+      </aside>
       <div class="login-card-inner">
         <header class="flex-y-center justify-between gap-12px">
           <div class="flex-y-center gap-12px min-w-0">
             <SystemLogo class="size-42px shrink-0 lt-sm:size-36px" />
             <div class="min-w-0">
-              <h1 class="m-0 truncate text-20px font-600 tracking--0.015em lt-sm:text-18px">
+              <h1 class="m-0 break-words text-20px font-600 tracking--0.015em lt-sm:text-18px">
                 {{ displayTitle }}
               </h1>
-              <p v-if="shellStore.loginSubtitle && !hasExternalAuth" class="m-0 mt-2px truncate text-12px opacity-65">
+              <p v-if="shellStore.loginSubtitle && !hasExternalAuth" class="m-0 mt-2px text-12px opacity-65">
                 {{ shellStore.loginSubtitle }}
               </p>
             </div>
@@ -272,60 +274,63 @@ const displayTitle = computed(() => {
             </NTabPane>
           </NTabs>
           <template v-else>
-            <div class="mb-16px text-13px font-500 opacity-65">
+            <div class="mb-16px text-15px font-600">
               {{ $t(loginModuleRecord['pwd-login']) }}
             </div>
             <PwdLogin />
           </template>
         </main>
       </div>
-    </NCard>
+    </div>
   </div>
 </template>
 
 <style scoped>
 .login-shell {
-  background-color: rgb(var(--layout-bg-color));
+  display: flex;
+  height: 100%;
+  overflow: auto;
+  padding: var(--zan-gutter);
+  background: var(--zan-canvas);
 }
-
-.login-backdrop {
+.login-panel {
+  margin: auto;
+  width: min(100%, 920px);
+  display: grid;
+  grid-template-columns: 1fr 1.12fr;
+  background: var(--zan-surface);
+  border: 1px solid var(--zan-line);
+  border-radius: 20px;
+  overflow: hidden;
+  box-shadow: 0 20px 64px rgb(15 20 40 / 8%);
+}
+.login-brand {
+  position: relative;
+  background: var(--zan-volt);
+  color: white;
+  min-height: 510px;
+}
+.login-brand strong {
+  display: block;
+  padding: 24px 36px;
+  font: 900 58px/1.1 system-ui, sans-serif;
+  letter-spacing: -.07em;
+}
+.login-brand span { color: var(--zan-spark); }
+.login-brand img {
   position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background:
-    radial-gradient(620px 360px at 50% 0%, rgba(var(--primary-color), 0.12), transparent 68%),
-    radial-gradient(520px 320px at 85% 100%, rgba(var(--primary-color), 0.07), transparent 65%);
+  width: 94%;
+  height: auto;
+  left: 3%;
+  bottom: -2%;
 }
-
-.login-grid {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background-image: radial-gradient(rgba(var(--base-text-color), 0.08) 1px, transparent 1px);
-  background-size: 24px 24px;
-  mask-image: radial-gradient(ellipse 68% 64% at 50% 45%, #000 35%, transparent 100%);
-}
-
-.login-card {
-  border-radius: 14px;
-  border: 1px solid rgba(var(--base-text-color), 0.08);
-  box-shadow:
-    0 1px 2px rgba(15, 23, 42, 0.04),
-    0 18px 40px -12px rgba(15, 23, 42, 0.1);
-}
-
-:global(.dark) .login-card {
-  border-color: rgba(255, 255, 255, 0.1);
-  box-shadow: 0 24px 56px -12px rgba(0, 0, 0, 0.52);
-}
-
 .login-card-inner {
-  padding: 20px 18px 16px;
+  min-width: 0;
+  align-self: center;
+  padding: clamp(22px, 4vw, 56px);
 }
-
-@media (max-width: 640px) {
-  .login-card-inner {
-    padding: 12px 6px 8px;
-  }
+@media (max-width: 800px) {
+  .login-panel { width: min(100%, 448px); grid-template-columns: 100%; }
+  .login-brand { display: none; }
 }
 </style>

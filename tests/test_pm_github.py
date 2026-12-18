@@ -31,12 +31,12 @@ def main():
                 assert p.returncode == 0, (args, output)
             return output.strip()
 
-        def package(repo, name, deps='', content='first'):
+        def package(repo, name, deps='', content='first', version='1.2.0'):
             folder = upstream / (repo + '.git')
             if not folder.exists():
                 folder.mkdir(parents=True)
                 run(folder, 'git', 'init', '-q', '-b', 'main')
-            (folder / 'zan.pkg').write_text(f'name = "{name}"\nversion = "1.2.0"\n[dependencies]\n{deps}\n', encoding='utf8')
+            (folder / 'zan.pkg').write_text(f'name = "{name}"\nversion = "{version}"\n[dependencies]\n{deps}\n', encoding='utf8')
             (folder / 'payload.txt').write_text(content, encoding='utf8')
             run(folder, 'git', 'add', '--', 'zan.pkg', 'payload.txt')
             run(folder, 'git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
@@ -60,6 +60,7 @@ def main():
             cli('add', 'Bad', '--source', invalid, fail='expected github:')
         cli('add', 'Bad', '--source', 'github:owner/repo', '--path', '.', fail='expected github:')
         cli('add', 'Acme.Chart', '^1.0.0', '--source', 'github:alice/unrelated-name#main')
+        cli('outdated', fail='missing or invalid zan.lock')
         cli('install', '--registry', 'github:team')
         lock = project / 'zan.lock'
         original = lock.read_bytes()
@@ -71,12 +72,28 @@ def main():
         assert packages['Common.Log']['source'] == 'github:team/common-log'
         assert all('resolvedPath' not in item for item in packages.values())
         cli('verify')
+        assert 'up to date' in cli('outdated')
+        cli('update', '--frozen', fail='cannot use --frozen')
+        cli('update', 'Acme.Chart', fail='package arguments')
         cli('install', '--frozen', '--registry', 'github:another', fail='out of sync')
         # A second machine with no cache must fetch the locked commit, even after main moves.
-        latest = package('alice/unrelated-name', 'Acme.Chart', content='second')
+        latest = package('alice/unrelated-name', 'Acme.Chart',
+                         'Other.Util = { source = "github:bob/utility#v1.2.0" }\nCommon.Log = "^1.0.0"', 'second')
+        transitive = package('team/common-log', 'Common.Log', content='new log', version='1.3.0')
+        package('bob/utility', 'Other.Util', content='not tagged', version='2.0.0')
+        payload = project / '.zan-packages/Acme.Chart/payload.txt'
+        log = project / '.zan-packages/Common.Log/payload.txt'
+        preview = cli('outdated')
+        assert 'Acme.Chart' in preview and first[:12] in preview and latest[:12] in preview, preview
+        assert 'Common.Log' in preview and '1.3.0' in preview and transitive[:12] in preview, preview
+        assert 'Other.Util' not in preview and '2 package change' in preview, preview
+        assert payload.read_text() == log.read_text() == 'first' and lock.read_bytes() == original
+        payload.write_text('local change')
+        cli('update', '--all', fail='local changes')
+        assert payload.read_text() == 'local change' and log.read_text() == 'first' and lock.read_bytes() == original
+        payload.write_text('first')
         cli('clean')
         cli('install', '--frozen', store='second machine')
-        payload = project / '.zan-packages/Acme.Chart/payload.txt'
         assert payload.read_text() == 'first' and lock.read_bytes() == original
         cli('clean')
         cli('install', store='third machine')
@@ -86,6 +103,11 @@ def main():
         cached = root / 'third machine/objects/sha256' / digest[:2] / digest / 'payload.txt'
         cached.write_text('changed')
         cli('restore', '--frozen', store='third machine', fail='integrity mismatch')
+        cli('update', '--all')
+        assert payload.read_text() == 'second' and log.read_text() == 'new log'
+        assert transitive in lock.read_text() and latest in lock.read_text()
+        assert 'up to date' in cli('outdated')
+        cli('verify')
         cli('add', 'Acme.Chart', '--source', 'github:mallory/impostor')
         cli('install', '--frozen', fail='out of sync')
         cli('install', fail="expected 'Acme.Chart'")
@@ -99,6 +121,9 @@ def main():
         cli('update')
         assert payload.read_text() == 'second' and latest in lock.read_text()
         cli('verify')
+        package('alice/unrelated-name', 'Acme.Chart', content='standalone')
+        preview = cli('outdated')
+        assert 'Other.Util' in preview and 'Common.Log' in preview and preview.count('(removed from lock)') == 2
         # JSON manifests and a fully explicit source need no default registry.
         project = root / 'json'
         project.mkdir()

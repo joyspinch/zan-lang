@@ -54,6 +54,16 @@ macOS/Linux 可用 `cmake --build build --target pure_zan_runtime` 或 `scripts/
 
 `.github/workflows/release.yml` 在上传前用 `sdk_windows_archive.py consume` 或 `sdk_stage_manifest.py consume-archive` 加 `--web` 验收最终压缩包。验收机需安装 Node.js 20 或更高版本。检查结果保存在 `build/test-out/release-sdk-consumption/web.json`，成功时 `sdk-consumption.json` 记录日志与 WASM 摘要。Node 只用于测试。
 
+Windows 修改模板、示例或 `tools/mcp_server/gallery.json` 后，先用 `Prepare` 重新生成 `build/knowledge/gallery.json` 和 MCP 工具。`StageCandidate` 直接读取已有索引，跳过准备步骤可能造成包内有模板却查不到主题。以下操作写入共享构建产物，按仓库约定串行执行，输出目录须为新路径。
+
+```powershell
+& ./scripts/build_gate.ps1 -Script {
+    & ./scripts/package_windows_sdk.ps1 -Action Prepare
+    & ./scripts/package_windows_sdk.ps1 -Action StageCandidate -SelfhostBuild build -OutDir _scratch/web-sdk
+}
+node tests/wasm32/web_sdk.mjs _scratch/web-sdk _scratch/web-sdk-check
+```
+
 本地已有解压目录时，可从仓库根目录运行以下命令。第二个参数须是尚不存在的独立目录。
 
 ```sh
@@ -61,6 +71,7 @@ node tests/wasm32/web_sdk.mjs <SDK根目录> _scratch/web-sdk-check
 ```
 
 该测试从包内编译 `examples/web_counter`，检查依赖清单没有引用包外文件，按实际文件的 SHA-256 核对 CSS、JS、WASM 与图片的版本参数，再用模拟 DOM 执行生成的 JS 和 WASM，验证点击、中文输入和禁用状态。Windows 还会从独立项目通过 MCP 读取示例。
+同时从包内发布 `templates/web/web-orders`，逐字节校验四个 gzip 副本。Windows 执行 `zan_example` 的 `web-orders` 主题并核对模板内容。浏览器矩阵覆盖 gzip 响应、流式实例化、缺少流式 API、错误 MIME、子目录深链接、刷新、前进后退及订单操作。
 
 验收还会提取包内示例指南中的 HTML 和 Zan 代码块，生成临时页面，用 SDK 编译并执行异步 GET 和列表更新。仓库内的 `case_zanc2_web_dom` 另验增量读取次数、输入法、列表节点复用、请求乱序完成和失败分支。正式上线前仍应通过 HTTP(S) 在目标浏览器验证加载和布局，检查 CDN 转发并区分完整的查询串。
 

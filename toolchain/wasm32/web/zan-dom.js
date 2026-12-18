@@ -56,7 +56,15 @@ async function instantiate(bytes) {
     },
     proc_exit(code) { throw new Error(`Zan exited with status ${code}`); },
   };
-  const {instance} = await WebAssembly.instantiate(bytes, {wasi_snapshot_preview1: wasi});
+  const imports = {wasi_snapshot_preview1: wasi};
+  // Decide before consuming the body. Generic static hosts often send
+  // octet-stream. A real compile/link error must not cause a second startup.
+  const response = typeof bytes.arrayBuffer === 'function';
+  const stream = response && typeof WebAssembly.instantiateStreaming === 'function' &&
+    bytes.headers.get('content-type')?.toLowerCase() === 'application/wasm';
+  const {instance} = stream
+    ? await WebAssembly.instantiateStreaming(bytes, imports)
+    : await WebAssembly.instantiate(response ? await bytes.arrayBuffer() : bytes, imports);
   app = instance.exports;
   const code = app.main(0, 0);
   if (code !== 0 || app.zan_length() === -2) throw new Error('Zan Main did not show a Form');
@@ -221,6 +229,33 @@ function requests(complete) {
   };
 }
 
+function routePath(route) {
+  const path = route.split('?', 1)[0];
+  try { return decodeURI(path); } catch { return path; }
+}
+
+function router(view, panels, links, notify) {
+  let previous;
+  function sync() {
+    const hash = view.location.hash;
+    const route = hash.startsWith('#/') ? hash.slice(1) : '/';
+    if (route === previous) return;
+    previous = route;
+    const path = routePath(route);
+    const active = panels.has(path) ? path : '*';
+    for (const [key, elements] of panels) {
+      for (const el of elements) el.toggleAttribute('data-zweb-inactive', key !== active);
+    }
+    for (const [el, key] of links) {
+      if (key === path) el.setAttribute('aria-current', 'page');
+      else el.removeAttribute('aria-current');
+    }
+    notify(route);
+  }
+  view.addEventListener('hashchange', sync);
+  sync();
+}
+
 export async function mount(root, bytes) {
   const edited = new WeakSet();
   const remember = e => {
@@ -259,6 +294,8 @@ export async function mount(root, bytes) {
   };
   const request = requests(invoke);
   const repeats = new Map();
+  const panels = new Map(), links = new Map();
+  let onRoute = false;
   let timer;
   function render() {
     clearTimeout(timer);
@@ -269,6 +306,7 @@ export async function mount(root, bytes) {
       if (slot < 0) {
         const code = app.zan_row();
         if (code === -8) timer = setTimeout(render, Math.min(Number(value), 2147483647));
+        else if (code === -9) root.defaultView.location.hash = '#' + value;
         else request(slot, code, value);
         continue;
       }
@@ -285,9 +323,18 @@ export async function mount(root, bytes) {
   }
   for (const el of root.querySelectorAll('*')) {
     for (const {name, value} of el.attributes) {
+      if (el.localName === 'a' && name === 'href' && value.startsWith('#/')) {
+        links.set(el, routePath(value.slice(1)));
+      }
       if (!name.startsWith('data-zweb-')) continue;
       const prop = name.slice(10), slot = Number(value);
-      if (prop === 'repeat') {
+      if (prop === 'routing') {
+        onRoute = true;
+      } else if (prop === 'route') {
+        const path = routePath(value);
+        if (!panels.has(path)) panels.set(path, []);
+        panels.get(path).push(el);
+      } else if (prop === 'repeat') {
         repeats.set(slot, repeat(el, invoke));
       } else if (prop.startsWith('on-')) {
         const type = prop.slice(3);
@@ -331,7 +378,12 @@ export async function mount(root, bytes) {
       });
     }
   }
-  render();
+  if (onRoute || panels.size) {
+    router(root.defaultView, panels, links, route => {
+      if (onRoute) dispatch(0, route);
+      render();
+    });
+  } else render();
 }
 
 if (typeof document !== 'undefined') {
@@ -341,7 +393,7 @@ if (typeof document !== 'undefined') {
     if (version) url.searchParams.set('v', version);
     const response = await fetch(url);
     if (!response.ok) throw new Error(`app.wasm: HTTP ${response.status}`);
-    return response.arrayBuffer();
+    return response;
   })();
   mount(document, bytes).then(() => {
     document.documentElement.dataset.zan = 'ready';

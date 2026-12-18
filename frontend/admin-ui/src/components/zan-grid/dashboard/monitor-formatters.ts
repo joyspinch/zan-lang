@@ -5,8 +5,8 @@ export interface KpiCardItem {
   subText: string;
   badgeText?: string;
   icon: string;
-  gradient: string;
-  accent: string;
+  path?: string;
+  tone?: 'success' | 'warning' | 'error';
 }
 
 export interface QuickLinkItem {
@@ -96,13 +96,18 @@ export function buildLiveSeriesRows(series: Array<Record<string, any>>, nowSec =
   });
 }
 
-const BUSINESS_KPI_STYLES = [
-  { icon: 'mdi:clipboard-check-outline', gradient: 'linear-gradient(135deg, #2563eb 0%, #3b82f6 100%)', accent: '#3b82f6' },
-  { icon: 'mdi:checkbox-marked-circle-outline', gradient: 'linear-gradient(135deg, #0891b2 0%, #06b6d4 100%)', accent: '#06b6d4' },
-  { icon: 'mdi:cash-multiple', gradient: 'linear-gradient(135deg, #059669 0%, #10b981 100%)', accent: '#10b981' },
-  { icon: 'mdi:file-document-check-outline', gradient: 'linear-gradient(135deg, #d97706 0%, #f59e0b 100%)', accent: '#f59e0b' },
-  { icon: 'mdi:account-tie-outline', gradient: 'linear-gradient(135deg, #db2777 0%, #ec4899 100%)', accent: '#ec4899' }
-];
+export function buildBusinessKpis(stats: unknown): KpiCardItem[] {
+  if (!Array.isArray(stats)) return [];
+  return stats.map((st, idx) => ({
+    key: `stat-${idx}-${String(st?.label || idx)}`,
+    label: String(st?.label || '业务指标'),
+    value: st?.value ?? '0',
+    subText: String(st?.description || ''),
+    path: String(st?.path || '').trim(),
+    icon: String(st?.icon || 'mdi:chart-bar'),
+    tone: st?.tone
+  }));
+}
 
 export function buildOverviewKpis(
   overviewData: Record<string, any>,
@@ -124,28 +129,12 @@ export function buildOverviewKpis(
         : '数据库连接健康'
       : scopeDesc,
     badgeText: '账号',
-    icon: 'mdi:account-group-outline',
-    gradient: 'linear-gradient(135deg, #7c3aed 0%, #a855f7 100%)',
-    accent: '#8b5cf6'
+    icon: 'mdi:account-group-outline'
   };
   if (!showGlobalMetrics) {
     const cards: KpiCardItem[] = [];
     if (showUsers) cards.push(userCard);
-    const stats = Array.isArray(overviewData.stats) ? overviewData.stats : [];
-    const subHint = overviewData.scopeLabel ? `数据视角：${overviewData.scopeLabel}` : '当前权限范围统计';
-    stats.forEach((st: any, idx: number) => {
-      const style = BUSINESS_KPI_STYLES[idx % BUSINESS_KPI_STYLES.length];
-      cards.push({
-        key: `stat-${idx}-${String(st?.label || idx)}`,
-        label: String(st?.label || '业务指标'),
-        value: st?.value ?? '0',
-        subText: subHint,
-        badgeText: '业务',
-        icon: style.icon,
-        gradient: style.gradient,
-        accent: style.accent
-      });
-    });
+    cards.push(...buildBusinessKpis(overviewData.stats));
     return cards;
   }
   const errs = Number(overviewData.errors ?? 0);
@@ -157,9 +146,7 @@ export function buildOverviewKpis(
       value: fmtCount(overviewData.requests ?? 0),
       subText: sseConnected ? 'SSE 实时流采集' : '当前实例总吞吐',
       badgeText: '流量',
-      icon: 'mdi:chart-areaspline',
-      gradient: 'linear-gradient(135deg, #1d4ed8 0%, #2563eb 100%)',
-      accent: '#2563eb'
+      icon: 'mdi:chart-areaspline'
     },
     {
       key: 'errors',
@@ -168,11 +155,7 @@ export function buildOverviewKpis(
       subText: `错误率 ${overviewData.errorRate || '0.0%'} · 成功率 ${successRatePct}%`,
       badgeText: errs === 0 ? '零异常' : '需关注',
       icon: errs === 0 ? 'mdi:shield-check-outline' : 'mdi:alert-circle-outline',
-      gradient:
-        errs === 0
-          ? 'linear-gradient(135deg, #059669 0%, #10b981 100%)'
-          : 'linear-gradient(135deg, #e11d48 0%, #f43f5e 100%)',
-      accent: errs === 0 ? '#10b981' : '#f43f5e'
+      tone: errs === 0 ? 'success' : 'error'
     },
     {
       key: 'avg',
@@ -180,9 +163,7 @@ export function buildOverviewKpis(
       value: String(overviewData.avg || '0 µs'),
       subText: latencyGrade,
       badgeText: '延迟',
-      icon: 'mdi:lightning-bolt-outline',
-      gradient: 'linear-gradient(135deg, #0284c7 0%, #0ea5e9 100%)',
-      accent: '#0ea5e9'
+      icon: 'mdi:lightning-bolt-outline'
     },
     {
       key: 'uptime',
@@ -190,9 +171,7 @@ export function buildOverviewKpis(
       value: uptimeDisplay,
       subText: '服务进程持续在线',
       badgeText: '在线',
-      icon: 'mdi:clock-outline',
-      gradient: 'linear-gradient(135deg, #d97706 0%, #f59e0b 100%)',
-      accent: '#f59e0b'
+      icon: 'mdi:clock-outline'
     },
     userCard
   ];
@@ -207,9 +186,7 @@ export function buildMonitorKpis(todayData: Record<string, any>): KpiCardItem[] 
       value: fmtCount(todayData.calls ?? 0),
       subText: '当日累计处理请求数',
       badgeText: '吞吐',
-      icon: 'mdi:chart-areaspline',
-      gradient: 'linear-gradient(135deg, #1d4ed8 0%, #2563eb 100%)',
-      accent: '#2563eb'
+      icon: 'mdi:chart-areaspline'
     },
     {
       key: 'today_errors',
@@ -218,11 +195,7 @@ export function buildMonitorKpis(todayData: Record<string, any>): KpiCardItem[] 
       subText: errs === 0 ? '无 5xx / 异常错误' : '建议查看错误日志',
       badgeText: errs === 0 ? '健康' : '告警',
       icon: errs === 0 ? 'mdi:shield-check-outline' : 'mdi:alert-circle-outline',
-      gradient:
-        errs === 0
-          ? 'linear-gradient(135deg, #059669 0%, #10b981 100%)'
-          : 'linear-gradient(135deg, #e11d48 0%, #f43f5e 100%)',
-      accent: errs === 0 ? '#10b981' : '#f43f5e'
+      tone: errs === 0 ? 'success' : 'error'
     },
     {
       key: 'today_avg',
@@ -230,9 +203,7 @@ export function buildMonitorKpis(todayData: Record<string, any>): KpiCardItem[] 
       value: fmtDurUs(todayData.avg_us),
       subText: '所有路由加权均值',
       badgeText: '均值',
-      icon: 'mdi:lightning-bolt-outline',
-      gradient: 'linear-gradient(135deg, #0284c7 0%, #0ea5e9 100%)',
-      accent: '#0ea5e9'
+      icon: 'mdi:lightning-bolt-outline'
     },
     {
       key: 'today_max',
@@ -240,9 +211,7 @@ export function buildMonitorKpis(todayData: Record<string, any>): KpiCardItem[] 
       value: fmtDurUs(todayData.max_us),
       subText: '单请求最大耗时峰值',
       badgeText: '峰值',
-      icon: 'mdi:speedometer',
-      gradient: 'linear-gradient(135deg, #d97706 0%, #f59e0b 100%)',
-      accent: '#f59e0b'
+      icon: 'mdi:speedometer'
     }
   ];
 }
@@ -255,18 +224,14 @@ export function buildHistoryKpis(historyData: Record<string, any>): KpiCardItem[
       label: '统计窗口',
       value: String(historyData.window || '24 小时'),
       subText: '当前聚合时间范围',
-      icon: 'mdi:calendar-clock',
-      gradient: 'linear-gradient(135deg, #2563eb 0%, #3b82f6 100%)',
-      accent: '#2563eb'
+      icon: 'mdi:calendar-clock'
     },
     {
       key: 'calls',
       label: '总调用量',
       value: fmtCount(historyData.calls ?? 0),
       subText: '窗口内总请求次数',
-      icon: 'mdi:chart-bar',
-      gradient: 'linear-gradient(135deg, #0284c7 0%, #38bdf8 100%)',
-      accent: '#0ea5e9'
+      icon: 'mdi:chart-bar'
     },
     {
       key: 'errs',
@@ -274,29 +239,28 @@ export function buildHistoryKpis(historyData: Record<string, any>): KpiCardItem[
       value: fmtCount(errs),
       subText: errs === 0 ? '零异常记录' : '窗口内累计错误',
       icon: errs === 0 ? 'mdi:shield-check-outline' : 'mdi:alert-circle-outline',
-      gradient:
-        errs === 0
-          ? 'linear-gradient(135deg, #059669 0%, #34d399 100%)'
-          : 'linear-gradient(135deg, #e11d48 0%, #fb7185 100%)',
-      accent: errs === 0 ? '#10b981' : '#f43f5e'
+      tone: errs === 0 ? 'success' : 'error'
     },
     {
       key: 'avg_qps',
       label: '平均 QPS',
       value: String(historyData.avgQps || '0.0'),
       subText: '每秒平均吞吐量',
-      icon: 'mdi:pulse',
-      gradient: 'linear-gradient(135deg, #7c3aed 0%, #a78bfa 100%)',
-      accent: '#8b5cf6'
+      icon: 'mdi:pulse'
     },
     {
       key: 'peak_qps',
       label: '峰值 QPS',
       value: String(historyData.peakQps || '0.0'),
       subText: '时间桶内最高峰值',
-      icon: 'mdi:flash-outline',
-      gradient: 'linear-gradient(135deg, #d97706 0%, #fbbf24 100%)',
-      accent: '#f59e0b'
+      icon: 'mdi:flash-outline'
     }
   ];
+}
+
+/** Limit dashboard drill-down to configured application routes, preserving their filters. */
+export function metricTarget(path: string | undefined, allowed: ReadonlySet<string>) {
+  if (!path || !path.startsWith('/') || path.startsWith('//')) return undefined;
+  const [route] = path.split(/[?#]/);
+  return allowed.has(route) ? path : undefined;
 }

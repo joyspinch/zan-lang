@@ -82,7 +82,7 @@ test('catalog includes every current manifest and actual namespaces without remo
   assert.ok(packages.find(item => item.name === 'Zan.Formats'));
   const ai = packages.find(item => item.name === 'Zan.Ai');
   assert.deepEqual(ai.namespaces, ['Zan.Ai', 'Zan.Ai.Mcp', 'Zan.Ai.Rag']);
-  assert.equal(packages.find(item => item.name === 'Zan.Commercial').license, 'Proprietary');
+  assert.equal(packages.find(item => item.name === 'Zan.Commercial').license, 'MIT');
   const { ecosystemPackages, ecosystemGroups } = await import('../../build/zan-site/src/ecosystem.js');
   assert.deepEqual(ecosystemPackages.map(item => item.name), packages.map(item => item.name));
   assert.equal(ecosystemGroups.flatMap(item => item.packages).length, packages.length);

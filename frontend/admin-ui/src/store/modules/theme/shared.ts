@@ -268,6 +268,17 @@ export function getNaiveTheme(
       fontFamilyMono:
         "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace"
     },
+    Menu: {
+      itemHeight: settings.header.height <= 44 ? '34px' : '40px',
+      itemIconSize: '18px',
+      itemBorderRadius: `${settings.themeRadius}px`,
+      itemColorActive: 'var(--zan-active)',
+      itemColorActiveHover: 'var(--zan-active)',
+      itemTextColorActive: 'var(--zan-accent)',
+      itemTextColorActiveHover: 'var(--zan-accent)',
+      itemIconColorActive: 'var(--zan-accent)',
+      itemTextColorChildActive: 'var(--zan-accent)'
+    },
     Card: {
       borderRadius: `${Math.min(14, settings.themeRadius + 2)}px`,
       color: surfaceBg,

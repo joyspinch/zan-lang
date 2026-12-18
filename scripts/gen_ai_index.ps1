@@ -54,6 +54,9 @@ if (Test-Staged 'AI_README.md') {
 if (Test-Staged 'docs/AI_ONBOARDING.md') {
     $lines.Add("- [docs/AI_ONBOARDING.md](docs/AI_ONBOARDING.md): connect Claude Code / Cursor / Copilot / Windsurf (MCP config, zan-lsp, zan-dap)")
 }
+if (Test-Staged 'templates/web/web-orders/README.md') {
+    $lines.Add("- [Build a routed WebAssembly order desk](templates/web/web-orders/README.md) with --target web --publish")
+}
 if (Test-Staged 'examples/web_counter/README.md') {
     $lines.Add("- [Publish a static HTML/CSS page with WebAssembly](examples/web_counter/README.md) using --target web --publish")
 }

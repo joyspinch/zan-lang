@@ -158,6 +158,10 @@ foreach ($t in $tpls) {
     # 不用 --deny-warnings：基线不干净时它会把 stdlib 既有告警升成错误，
     # 让每个模板都假红（实测 TaskCompletionSource.zan:101 的闭包捕获告警）。
     $argv = @($inputs) + @('--auto-stdlib', '--emit-lib', '-o', ("`"$out`""))
+    if ($proj['type'] -eq 'web') {
+        $out = Join-Path $dst 'site'
+        $argv = @($inputs) + @('--auto-stdlib', '--target', 'web', '--publish', '-o', ("`"$out`""))
+    }
     $compiler = $Zanc
     if ($proj['mvcRoutes']) {
         $compiler = Join-Path (Split-Path -Parent $Zanc) ('zan-mvc' + [IO.Path]::GetExtension($Zanc))
