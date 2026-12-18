@@ -273,6 +273,20 @@ describe('column sizing', () => {
     expect(width).toBe(124)
   })
 
+  it('stops at the sample limit after exclusions, including blank formatted cells', () => {
+    let visited = 0
+    const input = {
+      column: { field: 'value' },
+      rows: Array.from({ length: 100000 }, (_, index) => index),
+      isExcludedRow: (row: number) => { visited += 1; return row % 10 === 0 },
+      formatCell: (row: number) => row === 1 ? null : String(row)
+    }
+    measureGridAutoColumnWidth({ ...input, sampleSize: 0 })
+    expect(visited).toBe(0)
+    measureGridAutoColumnWidth(input)
+    expect(visited).toBe(45)
+  })
+
   it('limits auto column width by sample size and min max bounds', () => {
     const column: ColumnDef = { field: 'name', header: 'Name' }
     const rows = [

@@ -1,5 +1,5 @@
 import { markRaw } from 'vue'
-import type { ColumnDef, GridState } from '../types'
+import type { ColumnDef, GridColumnLayout, GridState } from '../types'
 import { normalizeAggFuncForColumn, sanitizeColumnsAggFunc } from './gridAggregation'
 import { reorderColumnsByFields } from './columnOrder'
 
@@ -21,6 +21,23 @@ export const cloneColumnsForState = (source: ColumnDef[]): ColumnDef[] => source
 
 export const prepareGridColumnsForState = (source: ColumnDef[]): ColumnDef[] => {
   return sanitizeColumnsAggFunc(cloneColumnsForState(source))
+}
+
+// Layout snapshots never replace renderers, aggregate settings or conditional formats.
+export const applyGridColumnLayout = (columns: ColumnDef[], layout: GridColumnLayout[]): ColumnDef[] => {
+  const byField = new Map(layout.map(item => [item.field, item]))
+  const ordered = reorderColumnsByFields(columns, [...byField.keys()])
+  let changed = false
+  const result = ordered.map((column, index) => {
+    if (column !== columns[index]) changed = true
+    const item = byField.get(column.field)
+    if (!item || (item.width === column.width && item.pinned === column.pinned && !!item.hide === !!column.hide)) {
+      return column
+    }
+    changed = true
+    return { ...column, width: item.width, pinned: item.pinned, hide: item.hide }
+  })
+  return changed ? result : columns
 }
 
 export const buildGridColumnStateSnapshot = (

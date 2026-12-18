@@ -24,7 +24,8 @@ export interface ZanTableFilterStrategyProvider {
   remove(input: { tableKey: string; id: string }): Promise<void> | void;
 }
 
-interface IndexedDbStrategyRecord extends ZanTableFilterStrategyItem {
+interface IndexedDbStrategyRecord extends Omit<ZanTableFilterStrategyItem, 'id'> {
+  id: [string, string] | string;
   tableKey: string;
   model?: GridAdvancedFilterModel | null;
 }
@@ -306,7 +307,9 @@ export const createIndexedDbFilterStrategyProvider = (): ZanTableFilterStrategyP
         request.onsuccess = () => {
           const rows = Array.isArray(request.result) ? request.result as IndexedDbStrategyRecord[] : [];
           resolve(rows
-            .map(({ tableKey: _tableKey, ...item }) => normalizeStrategyItem(item))
+            .map(({ id, tableKey: _tableKey, ...item }) => normalizeStrategyItem({
+              ...item, id: Array.isArray(id) ? id[1] : id
+            }))
             .sort((left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt))));
         };
         request.onerror = () => reject(request.error || new Error('读取过滤策略失败'));
@@ -322,6 +325,8 @@ export const createIndexedDbFilterStrategyProvider = (): ZanTableFilterStrategyP
 
     const record: IndexedDbStrategyRecord = {
       ...strategy,
+      // Use a compound IDB key so updates and deletes are scoped just like reads.
+      id: [input.tableKey, strategy.id],
       tableKey: input.tableKey
     };
 
@@ -337,7 +342,7 @@ export const createIndexedDbFilterStrategyProvider = (): ZanTableFilterStrategyP
   async remove(input) {
     return withStore('readwrite', async (store) => {
       await new Promise<void>((resolve, reject) => {
-        const request = store.delete(input.id);
+        const request = store.delete([input.tableKey, input.id]);
         request.onsuccess = () => resolve();
         request.onerror = () => reject(request.error || new Error('删除过滤策略失败'));
       });

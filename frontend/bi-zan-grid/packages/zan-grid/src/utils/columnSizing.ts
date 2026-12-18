@@ -392,22 +392,17 @@ export const measureGridAutoColumnWidth = (input: GridAutoColumnWidthInput): num
   const upperBound = Math.max(resolvedMinWidth, resolvedMaxWidth)
   const resolvedSampleSize = Math.max(0, Math.floor(Number.isFinite(sampleSize) ? sampleSize : 40))
   const resolvedPadding = Number.isFinite(padding) ? padding : 52
-  const samples: string[] = [String(column.header || column.field || '')]
-  const sampleRows = rows
-    .filter(row => !(isExcludedRow?.(row)))
-    .slice(0, resolvedSampleSize)
-
-  sampleRows.forEach((row) => {
+  let measured = estimateGridTextPixelWidth(String(column.header || column.field || ''))
+  let sampled = 0
+  for (let index = 0; index < rows.length && sampled < resolvedSampleSize; index += 1) {
+    const row = rows[index]
+    if (isExcludedRow?.(row)) continue
+    sampled += 1
     const formatted = formatCell(row, column)
-    if (formatted === null || formatted === undefined) {
-      return
+    if (formatted != null) {
+      measured = Math.max(measured, estimateGridTextPixelWidth(String(formatted)))
     }
-    samples.push(String(formatted))
-  })
-
-  const measured = samples.reduce((max, sample) => {
-    return Math.max(max, estimateGridTextPixelWidth(sample))
-  }, 0)
+  }
 
   return Math.max(lowerBound, Math.min(upperBound, measured + resolvedPadding))
 }

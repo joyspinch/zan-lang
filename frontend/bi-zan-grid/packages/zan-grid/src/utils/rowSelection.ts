@@ -58,13 +58,6 @@ export interface GridHeaderSelectableRowsInput {
   isSelectableRow: (row: any) => boolean
 }
 
-export interface GridHeaderSelectedRowCountInput {
-  rowModelType?: 'client' | 'server'
-  selectableHeaderRows: GridSelectableRowItem[]
-  selectedRowIdSet: Set<string | number>
-  serverSelectedRowCount: number
-}
-
 export interface GridClientSelectedRowPruneInput {
   rowModelType?: 'client' | 'server'
   rows: any[]
@@ -165,65 +158,23 @@ export const buildGridSelectableRowItems = (
   getRowId: (row: any, index: number) => string | number,
   isSelectableRow: (row: any) => boolean
 ): GridSelectableRowItem[] => {
-  return rows
-    .map((row, index) => ({
-      row,
-      rowId: getRowId(row, index),
-      sourceIndex: index
-    }))
-    .filter(item => isSelectableRow(item.row))
-}
-
-export const countGridSelectedRowItems = (
-  rows: GridSelectableRowItem[],
-  selectedRowIdSet: Set<string | number>
-): number => {
-  return rows.filter(item => selectedRowIdSet.has(item.rowId)).length
-}
-
-export const getGridSelectedRows = (
-  rows: any[],
-  getRowId: (row: any, index: number) => string | number,
-  isSelectableRow: (row: any) => boolean,
-  selectedRowIdSet: Set<string | number>
-): any[] => {
-  if (selectedRowIdSet.size === 0) {
-    return []
-  }
-  const result: any[] = []
-  for (let index = 0; index < rows.length; index += 1) {
-    const row = rows[index]
-    if (!isSelectableRow(row)) {
-      continue
-    }
-    const rowId = getRowId(row, index)
-    if (selectedRowIdSet.has(rowId)) {
-      result.push(row)
-    }
-  }
+  const result: GridSelectableRowItem[] = []
+  rows.forEach((row, index) => {
+    if (isSelectableRow(row)) result.push({ row, rowId: getRowId(row, index), sourceIndex: index })
+  })
   return result
 }
 
-export const countGridClientSelectedRows = (
-  rows: any[],
-  getRowId: (row: any, index: number) => string | number,
-  isSelectableRow: (row: any) => boolean,
+// Reuse the header's selectable rows in display order, including duplicate IDs.
+export const getGridSelectedRows = (
+  items: GridSelectableRowItem[],
   selectedRowIdSet: Set<string | number>
-): number => {
-  if (selectedRowIdSet.size === 0) {
-    return 0
+): any[] => {
+  const result: any[] = []
+  for (const item of items) {
+    if (selectedRowIdSet.has(item.rowId)) result.push(item.row)
   }
-  let count = 0
-  for (let index = 0; index < rows.length; index += 1) {
-    const row = rows[index]
-    if (!isSelectableRow(row)) {
-      continue
-    }
-    if (selectedRowIdSet.has(getRowId(row, index))) {
-      count += 1
-    }
-  }
-  return count
+  return result
 }
 
 export const isGridRowSelectionChecked = (
@@ -287,27 +238,21 @@ export const buildGridHeaderSelectableRowItems = (
   )
 }
 
-export const countGridHeaderSelectedRowItems = (
-  input: GridHeaderSelectedRowCountInput
-): number => {
-  if (input.rowModelType === 'server') {
-    return Math.max(0, Number(input.serverSelectedRowCount) || 0)
-  }
-
-  return countGridSelectedRowItems(input.selectableHeaderRows, input.selectedRowIdSet)
-}
-
 export const pruneGridClientSelectedRowIdSet = (
   input: GridClientSelectedRowPruneInput
 ): Set<string | number> => {
-  if (input.rowModelType === 'server') {
+  if (input.rowModelType === 'server' || !input.selectedRowIdSet.size) {
     return input.selectedRowIdSet
   }
 
-  const visibleIds = new Set(
-    buildGridSelectableRowItems(input.rows, input.getRowId, input.isSelectableRow)
-      .map(item => item.rowId)
-  )
+  const visibleIds = new Set<string | number>()
+  for (let index = 0; index < input.rows.length; index += 1) {
+    const row = input.rows[index]
+    if (!input.isSelectableRow(row)) continue
+    const id = input.getRowId(row, index)
+    if (input.selectedRowIdSet.has(id)) visibleIds.add(id)
+    if (visibleIds.size === input.selectedRowIdSet.size) return input.selectedRowIdSet
+  }
 
   return new Set([...input.selectedRowIdSet].filter(id => visibleIds.has(id)))
 }

@@ -5,6 +5,7 @@ import { applySkin, makeSkin, matchesSkin } from '../../theme/skins.ts';
 import { controlForeground } from '../../theme/contrast.ts';
 import { mergeThemeSettings, resolveGridRowHeight, themeSettings } from '../../theme/settings.ts';
 import { changedFields, createPageQuery } from './page-query.ts';
+import { actionField, restoreTablePreferences, tablePreferences, tableScopeKey } from './table-preferences.ts';
 import {
   matchesRowSelectableRule,
   normalizeSummaryCards,
@@ -18,6 +19,59 @@ import {
 const skins = ['porcelain', 'graphite', 'obsidian', 'linen', 'luxe', 'compact'].map(id => {
   const source = JSON.parse(readFileSync(new URL(`../../theme/preset/${id}.json`, import.meta.url), 'utf8'));
   return makeSkin(id, source);
+});
+
+test('table scope separates operators, tenants, contexts and subpages without storing URL parameters', () => {
+  const scope = {
+    userId: 12, tenantId: 3, companyCode: 'HQ', context: { site: 'a' },
+    api: '/admin/orders/open?key=secret#private', table: 'orders', tab: 'day'
+  };
+  const key = tableScopeKey(scope);
+  assert.equal(key, tableScopeKey({ ...scope, api: '/admin/orders/open' }));
+  for (const change of [
+    { userId: 13 }, { tenantId: 4 }, { companyCode: 'branch' }, { context: { site: 'b' } },
+    { api: '/admin/orders/done' }, { table: 'audit' }, { tab: 'month' }
+  ]) {
+    assert.notEqual(tableScopeKey({ ...scope, ...change }), key);
+  }
+});
+
+test('table layout saves only deliberate overrides and restores against the current server schema', () => {
+  const columns = [
+    { field: 'name', pinned: 'left' as const, width: 150 },
+    { field: 'amount', width: 120 }, { field: 'status', hide: true }
+  ];
+  const initial = restoreTablePreferences(columns, null);
+  assert.deepEqual(tablePreferences(columns, initial.layout, []), {});
+  const saved = tablePreferences(columns, [
+    { field: 'amount', width: 208 }, { field: 'name', width: 150 }, { field: 'status', hide: false }
+  ], [{ field: 'amount', sort: 'desc' }]);
+  assert.deepEqual(saved.overrides, [
+    { field: 'amount', width: 208 }, { field: 'name', pinned: null }, { field: 'status', hide: false }
+  ]);
+  const updated = restoreTablePreferences([
+    { ...columns[0], width: 180 }, { field: 'created' }, columns[1], columns[2]
+  ], saved);
+  assert.deepEqual(updated.layout.map(item => item.field), ['amount', 'created', 'name', 'status']);
+  assert.equal(updated.layout[2].width, 180);
+  assert.equal(updated.layout[2].pinned, undefined);
+  assert.equal(updated.layout[3].hide, false);
+  assert.deepEqual(updated.sort, saved.sort);
+});
+
+test('corrupt preferences cannot inject removed fields, hide all data or sort a disabled column', () => {
+  const columns = [{ field: 'a', width: 140 }, { field: 'b', sortable: false }, { field: actionField, sortable: false }];
+  const { layout, sort } = restoreTablePreferences(columns, {
+    order: ['deleted', 'a', 'a'],
+    overrides: [null, { field: 'deleted' }, { field: 'a', hide: true, width: 1e8, pinned: 'none' }, { field: 'b', hide: true }],
+    sort: [null, { field: 'deleted', sort: 'desc' }, { field: 'b', sort: 'asc' }, { field: 'a', sort: 'up' },
+      { field: 'a', sort: 'desc' }, { field: 'a', sort: 'asc' }]
+  });
+  assert.deepEqual(layout.map(item => item.field), ['a', 'b', actionField]);
+  assert.equal(layout[0].width, 140);
+  assert.equal(layout[0].hide, false);
+  assert.deepEqual(sort, [{ field: 'a', sort: 'desc' }]);
+  assert.deepEqual(restoreTablePreferences(columns, { sort: {}, overrides: 1 }), restoreTablePreferences(columns, null));
 });
 
 test('solid controls keep readable labels across all skins and custom primary colors', () => {

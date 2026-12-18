@@ -9,6 +9,7 @@ export default defineConfig(({ command }) => {
   }
   const sourceResolve = {
     alias: sourceAliases,
+    dedupe: ['vue'],
     extensions: ['.ts', '.mts', '.tsx', '.js', '.mjs', '.jsx', '.json', '.vue']
   }
 

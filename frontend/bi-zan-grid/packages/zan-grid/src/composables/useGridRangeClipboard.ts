@@ -68,6 +68,7 @@ export const useGridRangeClipboard = (options: UseGridRangeClipboardOptions) => 
   const cellRangeSelections = ref<CellRange[]>([])
   const cellRangePreserveSelectionOnDrag = ref(false)
   const suppressNextCellClickAfterRangeDrag = ref(false)
+  let rangeMoved = false
   const fillHandleDragState = ref<GridFillHandleDragState | null>(null)
 
   const renderColumnFields = computed(() => options.getRenderColumns().map(column => column.field))
@@ -299,6 +300,7 @@ export const useGridRangeClipboard = (options: UseGridRangeClipboardOptions) => 
       return
     }
 
+    rangeMoved = false
     cellRangeDragActive.value = true
     cellRangeAnchor.value = dragState.anchor
     cellRangePreserveSelectionOnDrag.value = dragState.preserveSelectionOnDrag
@@ -312,6 +314,8 @@ export const useGridRangeClipboard = (options: UseGridRangeClipboardOptions) => 
   }
 
   const extendCellRangeSelection = (rowIndex: number, field: string) => {
+    const anchor = cellRangeAnchor.value
+    if (!rangeMoved && anchor?.rowIndex === rowIndex && anchor.field === field) return
     const nextState = resolveGridCellRangeDragUpdate({
       active: cellRangeDragActive.value,
       anchor: cellRangeAnchor.value,
@@ -325,6 +329,7 @@ export const useGridRangeClipboard = (options: UseGridRangeClipboardOptions) => 
       return
     }
 
+    rangeMoved = true
     cellRangePreserveSelectionOnDrag.value = nextState.preserveSelectionOnDrag
     cellRangeSelections.value = nextState.selections
     cellRangeSelection.value = nextState.selection
@@ -376,6 +381,8 @@ export const useGridRangeClipboard = (options: UseGridRangeClipboardOptions) => 
     cellRangeDragActive.value = false
     cellRangeAnchor.value = null
     cellRangePreserveSelectionOnDrag.value = false
+    // A plain mouse click also starts a range. Only suppress the click after a real drag.
+    if (!rangeMoved) return
     suppressNextCellClickAfterRangeDrag.value = true
     window.setTimeout(() => {
       suppressNextCellClickAfterRangeDrag.value = false

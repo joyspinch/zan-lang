@@ -19,7 +19,7 @@ import {
 import { buildGridStatusNumericSummaries } from './gridStatusBar'
 import { buildGroupedRows } from './grouping'
 import { buildGridDataRowPrefixCounts, buildGridRenderRows } from './rowKind'
-import { countGridClientSelectedRows, getGridSelectedRows } from './rowSelection'
+import { buildGridSelectableRowItems, getGridSelectedRows } from './rowSelection'
 import { multiSortRows } from './sort'
 import { filterTreeRows, updateTreeSelection } from './treeData'
 import {
@@ -327,7 +327,7 @@ describe('zan-grid deep optimization & enterprise regressions', () => {
     expect(selected.has('p1')).toBe(true)
   })
 
-  it('counts selected client rows without allocating intermediate arrays', () => {
+  it('reuses resolved client IDs across selection changes without rescanning row data', () => {
     const rows = [
       { id: 1 },
       { __kind: 'group', __groupKey: 'g1' },
@@ -336,9 +336,10 @@ describe('zan-grid deep optimization & enterprise regressions', () => {
     ]
     const selectedSet = new Set<string | number>([1, 3, 999])
     const isSelectable = (r: any) => !r.__kind
-    const getRowId = (r: any, i: number) => r.id ?? i
-    expect(countGridClientSelectedRows(rows, getRowId, isSelectable, selectedSet))
-      .toBe(getGridSelectedRows(rows, getRowId, isSelectable, selectedSet).length)
-    expect(countGridClientSelectedRows(rows, getRowId, isSelectable, selectedSet)).toBe(2)
+    let reads = 0
+    const items = buildGridSelectableRowItems(rows, row => { reads += 1; return row.id }, isSelectable)
+    expect(getGridSelectedRows(items, selectedSet)).toEqual([rows[0], rows[3]])
+    expect(getGridSelectedRows(items, new Set([2]))).toEqual([rows[2]])
+    expect(reads).toBe(3)
   })
 })
