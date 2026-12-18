@@ -1,10 +1,10 @@
 import type { GlobalThemeOverrides } from 'naive-ui';
 import { defu } from 'defu';
-import { addColorAlpha, getColorPalette, getPaletteColorByNumber, getRgb } from '@sa/color';
+import { addColorAlpha, getColorPalette, getRgb } from '@sa/color';
 import { DARK_CLASS } from '@/constants/app';
 import { toggleHtmlClass } from '@/utils/common';
 import { getScopedLocalStorageItem, setScopedLocalStorageItem } from '@/utils/account';
-import { overrideThemeSettings, themeSettings } from '@/theme/settings';
+import { mergeThemeSettings, overrideThemeSettings, themeSettings } from '@/theme/settings';
 import { themeVars } from '@/theme/vars';
 
 /** Init theme settings */
@@ -12,19 +12,19 @@ export function initThemeSettings() {
   const isProd = import.meta.env.PROD;
 
   // if it is development mode, the theme settings will not be cached, by update `themeSettings` in `src/theme/settings.ts` to update theme settings
-  if (!isProd) return themeSettings;
+  if (!isProd) return structuredClone(themeSettings);
 
   // if it is production mode, the theme settings will be cached in localStorage
   // if want to update theme settings when publish new version, please update `overrideThemeSettings` in `src/theme/settings.ts`
 
   const localSettings = getScopedLocalStorageItem<App.Theme.ThemeSetting>('themeSettings');
 
-  let settings = defu(localSettings, themeSettings);
+  let settings = mergeThemeSettings(localSettings ?? {});
 
   const isOverride = getScopedLocalStorageItem<string>('overrideThemeFlag') === BUILD_TIME;
 
   if (!isOverride) {
-    settings = defu(overrideThemeSettings, settings);
+    settings = mergeThemeSettings(overrideThemeSettings, settings);
 
     setScopedLocalStorageItem('overrideThemeFlag', BUILD_TIME);
   }
@@ -35,18 +35,10 @@ export function initThemeSettings() {
 /**
  * create theme token css vars value by theme settings
  *
- * @param colors Theme colors
- * @param tokens Theme setting tokens
- * @param [recommended=false] Use recommended color. Default is `false`
+ * @param paletteColors Shared with the component theme
  */
-export function createThemeToken(
-  colors: App.Theme.ThemeColor,
-  tokens?: App.Theme.ThemeSetting['tokens'],
-  recommended = false
-) {
-  const paletteColors = createThemePaletteColors(colors, recommended);
-
-  const { light, dark } = tokens || themeSettings.tokens;
+export function createThemeToken(paletteColors: App.Theme.ThemePaletteColor, tokens: App.Theme.ThemeSetting['tokens']) {
+  const { light, dark } = tokens;
 
   const themeTokens: App.Theme.ThemeTokenCSSVars = {
     colors: {
@@ -82,7 +74,7 @@ export function createThemeToken(
  * @param colors Theme colors
  * @param [recommended=false] Use recommended color. Default is `false`
  */
-function createThemePaletteColors(colors: App.Theme.ThemeColor, recommended = false) {
+export function createThemePaletteColors(colors: App.Theme.ThemeColor, recommended = false) {
   const colorKeys = Object.keys(colors) as App.Theme.ThemeColorKey[];
   const colorPaletteVar = {} as App.Theme.ThemePaletteColor;
 
@@ -158,13 +150,13 @@ export function addThemeVarsToGlobal(tokens: App.Theme.BaseToken, darkTokens: Ap
 
   const styleId = 'theme-vars';
 
-  const style = document.querySelector(`#${styleId}`) || document.createElement('style');
-
-  style.id = styleId;
-
-  style.textContent = css + darkCss;
-
-  document.head.appendChild(style);
+  const style = document.getElementById(styleId) || document.createElement('style');
+  const text = css + darkCss;
+  if (style.textContent !== text) style.textContent = text;
+  if (!style.isConnected) {
+    style.id = styleId;
+    document.head.appendChild(style);
+  }
 }
 
 /**
@@ -198,38 +190,15 @@ export function toggleAuxiliaryColorModes(grayscaleMode = false, colourWeakness 
 type NaiveColorScene = '' | 'Suppl' | 'Hover' | 'Pressed' | 'Active';
 type NaiveColorKey = `${App.Theme.ThemeColorKey}Color${NaiveColorScene}`;
 type NaiveThemeColor = Partial<Record<NaiveColorKey, string>>;
-interface NaiveColorAction {
-  scene: NaiveColorScene;
-  handler: (color: string) => string;
-}
-
-/**
- * Get naive theme colors
- *
- * @param colors Theme colors
- * @param [recommended=false] Use recommended color. Default is `false`
- */
-function getNaiveThemeColors(colors: App.Theme.ThemeColor, recommended = false) {
-  const colorActions: NaiveColorAction[] = [
-    { scene: '', handler: color => color },
-    { scene: 'Suppl', handler: color => color },
-    { scene: 'Hover', handler: color => getPaletteColorByNumber(color, 500, recommended) },
-    { scene: 'Pressed', handler: color => getPaletteColorByNumber(color, 700, recommended) },
-    { scene: 'Active', handler: color => addColorAlpha(color, 0.1) }
-  ];
-
+function getNaiveThemeColors(colors: App.Theme.ThemeColor, palette: App.Theme.ThemePaletteColor) {
   const themeColors: NaiveThemeColor = {};
-
-  const colorEntries = Object.entries(colors) as [App.Theme.ThemeColorKey, string][];
-
-  colorEntries.forEach(color => {
-    colorActions.forEach(action => {
-      const [colorType, colorValue] = color;
-      const colorKey: NaiveColorKey = `${colorType}Color${action.scene}`;
-      themeColors[colorKey] = action.handler(colorValue);
-    });
-  });
-
+  for (const key of Object.keys(colors) as App.Theme.ThemeColorKey[]) {
+    themeColors[`${key}Color`] = colors[key];
+    themeColors[`${key}ColorSuppl`] = colors[key];
+    themeColors[`${key}ColorHover`] = palette[`${key}-500`];
+    themeColors[`${key}ColorPressed`] = palette[`${key}-700`];
+    themeColors[`${key}ColorActive`] = addColorAlpha(colors[key], 0.1);
+  }
   return themeColors;
 }
 
@@ -242,6 +211,7 @@ function getNaiveThemeColors(colors: App.Theme.ThemeColor, recommended = false) 
  */
 export function getNaiveTheme(
   colors: App.Theme.ThemeColor,
+  palette: App.Theme.ThemePaletteColor,
   settings: App.Theme.ThemeSetting,
   darkMode = false,
   overrides?: GlobalThemeOverrides
@@ -255,7 +225,7 @@ export function getNaiveTheme(
 
   const theme: GlobalThemeOverrides = {
     common: {
-      ...getNaiveThemeColors(colors, settings.recommendColor),
+      ...getNaiveThemeColors(colors, palette),
       bodyColor: layoutBg,
       cardColor: surfaceBg,
       modalColor: surfaceBg,
@@ -278,6 +248,11 @@ export function getNaiveTheme(
       itemTextColorActiveHover: 'var(--zan-accent)',
       itemIconColorActive: 'var(--zan-accent)',
       itemTextColorChildActive: 'var(--zan-accent)'
+    },
+    DataTable: {
+      thColor: 'color-mix(in srgb, var(--zan-ink) 5%, var(--zan-surface))',
+      tdColor: surfaceBg,
+      tdColorHover: 'color-mix(in srgb, var(--zan-accent) 6%, var(--zan-surface))'
     },
     Card: {
       borderRadius: `${Math.min(14, settings.themeRadius + 2)}px`,

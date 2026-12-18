@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const distDir = path.resolve(__dirname, '../dist/assets/js');
@@ -16,6 +17,7 @@ function formatBytes(bytes) {
 function analyzeDistFiles() {
   if (!fs.existsSync(distDir)) {
     console.log('❌ dist/assets/js 目录不存在，请先执行 build');
+    process.exitCode = 1;
     return;
   }
 
@@ -31,7 +33,7 @@ function analyzeDistFiles() {
       // 检查是否有对应的 gzip 和 brotli 文件
       const gzPath = `${filePath}.gz`;
       const brPath = `${filePath}.br`;
-      const gzSize = fs.existsSync(gzPath) ? fs.statSync(gzPath).size : null;
+      const gzSize = fs.existsSync(gzPath) ? fs.statSync(gzPath).size : gzipSync(fs.readFileSync(filePath)).length;
       const brSize = fs.existsSync(brPath) ? fs.statSync(brPath).size : null;
 
       return {
@@ -93,16 +95,22 @@ function analyzeDistFiles() {
     console.log('✅ 所有文件都小于 1MB，分包效果良好！\n');
   }
 
-  // 首屏加载分析
-  const coreFiles = jsFiles.filter(
-    f => f.name.includes('vue-core') || f.name.includes('index') || f.name.includes('naive-ui')
-  );
-  const coreSize = coreFiles.reduce((sum, f) => sum + (f.brSize || f.gzSize || f.size), 0);
-  console.log(`📦 首屏核心文件 (压缩后): ${formatBytes(coreSize)}`);
-  if (coreSize > 500 * 1024) {
-    console.log('   ⚠️  首屏加载较大，建议优化');
-  } else {
-    console.log('   ✅ 首屏加载大小合理');
+  // Only static HTML entry points and modulepreloads. Route chunks load separately.
+  const html = fs.readFileSync(path.resolve(distDir, '../../index.html'), 'utf8');
+  const entry = new Set();
+  for (const [tag] of html.matchAll(/<(?:script|link)\b[^>]*>/gi)) {
+    if (!/\b(?:type=["']module|rel=["']modulepreload)["']/i.test(tag)) continue;
+    const url = tag.match(/\b(?:src|href)=["']([^"']+)["']/i)?.[1];
+    if (url) entry.add(path.basename(new URL(url, 'http://localhost').pathname));
+  }
+  const coreFiles = jsFiles.filter(file => entry.has(file.name));
+  if (!entry.size || coreFiles.length !== entry.size) throw new Error('无法核对入口脚本，请检查 dist/index.html');
+  const coreSize = coreFiles.reduce((sum, file) => sum + file.gzSize, 0);
+  console.log(`HTML 入口与预加载脚本共 ${coreFiles.length} 个，gzip 合计 ${formatBytes(coreSize)}`);
+  const unexpected = coreFiles.filter(file => /^(zan-grid|zan-charts|naive-extra|naive-date|xlsx)-/.test(file.name));
+  if (unexpected.length) {
+    console.error('业务依赖被提前加载', unexpected.map(file => file.name));
+    process.exitCode = 1;
   }
 }
 

@@ -14,6 +14,7 @@ function handleUpdateColor(color: string, key: App.Theme.ThemeColorKey) {
 }
 
 const swatches: string[] = [
+  '#2b5cff',
   '#285ec7',
   '#2563eb',
   '#78a6f4',

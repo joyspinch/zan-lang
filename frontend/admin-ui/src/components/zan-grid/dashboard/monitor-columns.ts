@@ -13,8 +13,8 @@ export const LOGIN_TABLE_COLUMNS: DataTableColumns<any> = [
         h(
           'span',
           {
-            class:
-              'inline-flex h-24px w-24px items-center justify-center rounded-full bg-indigo-500/15 text-11px font-semibold text-indigo-600 dark:text-indigo-300'
+            class: 'inline-flex h-24px w-24px items-center justify-center rounded-full text-11px font-semibold',
+            style: { color: 'var(--zan-accent)', background: 'var(--zan-active)' }
           },
           String(row.username || '?').slice(0, 1).toUpperCase()
         ),

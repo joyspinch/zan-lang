@@ -12,9 +12,10 @@ import { useShellStore } from '@/store/modules/shell';
 import GlobalLogo from '../global-logo/index.vue';
 import GlobalBreadcrumb from '../global-breadcrumb/index.vue';
 import GlobalSearch from '../global-search/index.vue';
-import NotifyBell from './components/notify-bell.vue';
+import ThemeButton from './components/theme-button.vue';
 import UserAvatar from './components/user-avatar.vue';
 
+const NotifyBell = defineAsyncComponent(() => import('./components/notify-bell.vue'));
 const TaskDrawer = defineAsyncComponent(() => import('./components/task-drawer.vue'));
 
 defineOptions({
@@ -180,6 +181,7 @@ const toggleTaskDrawer = () => {
           class="pointer-events-none absolute -right-1 -top-1"
         />
       </div>
+      <ThemeButton />
       <NPopover v-model:show="displayOptionsOpen" trigger="click" placement="bottom-end">
         <template #trigger>
           <NButton quaternary :aria-expanded="displayOptionsOpen" :aria-label="appStore.locale === 'en-US' ? 'Display options' : '显示选项'">
@@ -215,7 +217,7 @@ const toggleTaskDrawer = () => {
 .header-context > div { flex: none; }
 .header-context:empty { display: none; }
 @media (max-width: 900px) {
-  .header-context:not(:empty) { max-width: min(40%, 100vw - 240px); }
+  .header-context:not(:empty) { max-width: clamp(0px, 100vw - 302px, 40%); }
   .header-context :deep(.n-select) { width: 112px; }
   .header-context > div > span.text-xs { display: none; }
   .zan-header { padding-inline: 4px; }

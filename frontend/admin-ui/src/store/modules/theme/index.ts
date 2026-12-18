@@ -1,10 +1,11 @@
-import { computed, effectScope, onScopeDispose, ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import type { Ref } from 'vue';
 import dayjs from 'dayjs';
-import { useDebounceFn, useEventListener, useNow, usePreferredColorScheme } from '@vueuse/core';
+import { useDebounceFn, useNow, usePreferredColorScheme } from '@vueuse/core';
 import { defineStore } from 'pinia';
 import { getPaletteColorByNumber } from '@sa/color';
 import { getThemeSettingsAsync, saveThemeSettingsAsync } from '@/service/api/common';
+import { mergeThemeSettings, themeSettings } from '@/theme/settings';
 import { localStg } from '@/utils/storage';
 import { setScopedLocalStorageItem } from '@/utils/account';
 import { SetupStoreId } from '@/enum';
@@ -12,6 +13,7 @@ import { useAuthStore } from '../auth';
 import { useShellStore } from '../shell';
 import {
   addThemeVarsToGlobal,
+  createThemePaletteColors,
   createThemeToken,
   getNaiveTheme,
   initThemeSettings,
@@ -21,7 +23,6 @@ import {
 
 /** Theme store */
 export const useThemeStore = defineStore(SetupStoreId.Theme, () => {
-  const scope = effectScope();
   const osTheme = usePreferredColorScheme();
   const authStore = useAuthStore();
   const shellStore = useShellStore();
@@ -29,11 +30,12 @@ export const useThemeStore = defineStore(SetupStoreId.Theme, () => {
   /** Theme settings */
   const settings: Ref<App.Theme.ThemeSetting> = ref(initThemeSettings());
 
-  /** Optional NaiveUI theme overrides from preset */
-  const naiveThemeOverrides: Ref<App.Theme.NaiveUIThemeOverride | undefined> = ref(undefined);
-
   /** Watermark time instance with controls */
-  const { now: watermarkTime, pause: pauseWatermarkTime, resume: resumeWatermarkTime } = useNow({ controls: true });
+  const { now: watermarkTime, pause: pauseWatermarkTime, resume: resumeWatermarkTime } = useNow({
+    controls: true,
+    interval: 1000,
+    immediate: false
+  });
 
   /** Dark mode */
   const darkMode = computed(() => {
@@ -62,16 +64,13 @@ export const useThemeStore = defineStore(SetupStoreId.Theme, () => {
     return colors;
   });
 
+  const palette = computed(() => createThemePaletteColors(themeColors.value, settings.value.recommendColor));
+
   /** Naive theme */
   const naiveTheme = computed(() =>
-    getNaiveTheme(themeColors.value, settings.value, darkMode.value, naiveThemeOverrides.value)
+    getNaiveTheme(themeColors.value, palette.value, settings.value, darkMode.value, settings.value.naiveui)
   );
 
-  /**
-   * Settings json
-   *
-   * It is for copy settings
-   */
   const settingsJson = computed(() => JSON.stringify(settings.value));
 
   /** Watermark time date formatter */
@@ -101,9 +100,7 @@ export const useThemeStore = defineStore(SetupStoreId.Theme, () => {
 
   /** Reset store */
   function resetStore() {
-    const themeStore = useThemeStore();
-
-    themeStore.$reset();
+    settings.value = structuredClone(themeSettings);
   }
 
   /**
@@ -168,66 +165,14 @@ export const useThemeStore = defineStore(SetupStoreId.Theme, () => {
     }
   }
 
-  /**
-   * Set theme layout
-   *
-   * @param mode Theme layout mode
-   */
-  function setThemeLayout(mode: UnionKey.ThemeLayoutMode) {
-    settings.value.layout.mode = mode;
-  }
-
-  /** Setup theme vars to global */
-  function setupThemeVarsToGlobal() {
-    const { themeTokens, darkThemeTokens } = createThemeToken(
-      themeColors.value,
-      settings.value.tokens,
-      settings.value.recommendColor
-    );
-    addThemeVarsToGlobal(themeTokens, darkThemeTokens);
-  }
-
-  /** Apply theme settings to the UI */
-  function applyThemeSettings() {
-    // 重新应用所有主题相关的设置
-    setupThemeVarsToGlobal();
-    toggleCssDarkMode(darkMode.value);
-    toggleAuxiliaryColorModes(grayscaleMode.value, colourWeaknessMode.value);
-  }
-
-  let inFlightThemeInit: Promise<boolean> | null = null;
-  let serverSettingsSynced = false;
-
-  /** Initialize theme settings from server (single-flight, deduplicated) */
-  function initThemeSettingsFromServer(force = false): Promise<boolean> {
-    if (inFlightThemeInit) return inFlightThemeInit;
-    if (serverSettingsSynced && !force) return Promise.resolve(true);
-
-    inFlightThemeInit = (async () => {
-      try {
-        const serverSettings = await loadThemeSettingsFromServer();
-        if (serverSettings) {
-          serverSettingsSynced = true;
-          const currentSettingsStr = JSON.stringify(settings.value);
-          const serverSettingsStr = JSON.stringify(serverSettings);
-
-          if (currentSettingsStr !== serverSettingsStr) {
-            settings.value = serverSettings;
-            cacheThemeSettings();
-            applyThemeSettings();
-          }
-          return true;
-        }
-      } catch (error) {
-        // eslint-disable-next-line no-console
-        console.warn('从服务器加载主题设置失败，使用本地配置:', error);
-      } finally {
-        inFlightThemeInit = null;
-      }
-      return false;
-    })();
-
-    return inFlightThemeInit;
+  // Authentication owns preference loading. A late response must never overwrite a newer login or edit.
+  async function initThemeSettingsFromServer() {
+    const userId = authStore.userInfo.UserID;
+    const initial = settingsJson.value;
+    const serverSettings = await loadThemeSettingsFromServer();
+    if (!serverSettings || userId !== authStore.userInfo.UserID || initial !== settingsJson.value) return false;
+    if (JSON.stringify(serverSettings) !== initial) settings.value = serverSettings;
+    return true;
   }
 
   /**
@@ -256,21 +201,13 @@ export const useThemeStore = defineStore(SetupStoreId.Theme, () => {
     }
   }
 
-  /**
-   * Set NaiveUI theme overrides
-   *
-   * @param overrides NaiveUI theme overrides or undefined to clear
-   */
-  function setNaiveThemeOverrides(overrides?: App.Theme.NaiveUIThemeOverride) {
-    naiveThemeOverrides.value = overrides;
-  }
-
   /** Only run timer when watermark is visible and time display is enabled */
   function updateWatermarkTimer() {
     const { watermark } = settings.value;
     const shouldRunTimer = watermark.visible && watermark.enableTime;
 
     if (shouldRunTimer) {
+      watermarkTime.value = new Date();
       resumeWatermarkTime();
     } else {
       pauseWatermarkTime();
@@ -282,21 +219,6 @@ export const useThemeStore = defineStore(SetupStoreId.Theme, () => {
     setScopedLocalStorageItem('themeSettings', settings.value);
   }
 
-  /** Save theme settings to server */
-  async function saveThemeSettingsToServer() {
-    try {
-      // Use settingsJson to ensure we save the current computed settings
-      // settingsJson is a computed property that always reflects the current settings.value
-      const currentSettings = JSON.parse(settingsJson.value) as App.Theme.ThemeSetting;
-      await saveThemeSettingsAsync(currentSettings);
-      return true;
-    } catch (error) {
-      // eslint-disable-next-line no-console
-      console.warn('保存主题设置到服务器失败:', error);
-      return false;
-    }
-  }
-
   /** Load theme settings from server */
   async function loadThemeSettingsFromServer() {
     try {
@@ -306,12 +228,12 @@ export const useThemeStore = defineStore(SetupStoreId.Theme, () => {
       if (responseData && 'Theme' in responseData && responseData.Theme) {
         // Theme field is a JSON string, parse it
         try {
-          const themeSettings = JSON.parse(responseData.Theme as string);
-          return themeSettings as App.Theme.ThemeSetting;
+          const parsed = JSON.parse(responseData.Theme as string);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+          return mergeThemeSettings(parsed);
         } catch (parseError) {
           // eslint-disable-next-line no-console
           console.warn('解析主题设置 JSON 失败:', parseError);
-          console.warn('原始数据:', responseData.Theme);
           return null;
         }
       }
@@ -324,223 +246,58 @@ export const useThemeStore = defineStore(SetupStoreId.Theme, () => {
     }
   }
 
-  /** Save theme settings (to both local and server) */
-  async function saveThemeSettings(saveToServer = true) {
-    // Always save to local storage first
+  async function saveThemeSettings() {
     cacheThemeSettings();
-
-    // Optionally save to server
-    if (saveToServer) {
-      return await saveThemeSettingsToServer();
-    }
-    return true;
+    const { error } = await saveThemeSettingsAsync(settings.value);
+    return !error;
   }
 
-  // cache theme settings when page is closed or refreshed
-  /*
-  useEventListener(window, 'beforeunload', () => {
-    cacheThemeSettings();
-    // Also try to save to server on page unload
-    saveThemeSettingsToServer().catch(() => {
-      // Ignore errors on page unload
+  // Pinia disposes these watchers with the store.
+  watch(darkMode, value => {
+    toggleCssDarkMode(value);
+    localStg.set('darkMode', value);
+  }, { immediate: true });
+  watch([grayscaleMode, colourWeaknessMode], ([gray, weak]) => {
+    toggleAuxiliaryColorModes(gray, weak);
+  }, { immediate: true });
+  watch([palette, () => settings.value.tokens], ([colors, tokens]) => {
+    const { themeTokens, darkThemeTokens } = createThemeToken(colors, tokens);
+    addThemeVarsToGlobal(themeTokens, darkThemeTokens);
+    localStg.set('themeColor', themeColors.value.primary);
+  }, { immediate: true });
+  watch(() => settings.value.themeRadius, radius => {
+    document.documentElement.style.setProperty('--zan-radius', `${radius}px`);
+  }, { immediate: true });
+  watch(() => [settings.value.watermark.visible, settings.value.watermark.enableTime], updateWatermarkTimer, { immediate: true });
+  watch(settingsJson, useDebounceFn(cacheThemeSettings, 200));
+
+  // Resolve through the current object after a preset, reset or account change.
+  function setting<K extends keyof App.Theme.ThemeSetting>(key: K) {
+    return computed({
+      get: () => settings.value[key],
+      set: (value: App.Theme.ThemeSetting[K]) => { settings.value[key] = value; }
     });
-  });
-  */
-  // watch store
-  scope.run(() => {
-    // watch dark mode
-    watch(
-      darkMode,
-      val => {
-        toggleCssDarkMode(val);
-        localStg.set('darkMode', val);
-      },
-      { immediate: true }
-    );
-
-    watch(
-      [grayscaleMode, colourWeaknessMode],
-      val => {
-        toggleAuxiliaryColorModes(val[0], val[1]);
-      },
-      { immediate: true }
-    );
-
-    // themeColors change, update css vars and storage theme color
-    watch(
-      themeColors,
-      val => {
-        setupThemeVarsToGlobal();
-        localStg.set('themeColor', val.primary);
-      },
-      { immediate: true }
-    );
-
-    // watch watermark settings to control timer
-    watch(
-      () => [settings.value.watermark.visible, settings.value.watermark.enableTime],
-      () => {
-        updateWatermarkTimer();
-      },
-      { immediate: true }
-    );
-
-    const debouncedCacheThemeSettings = useDebounceFn(cacheThemeSettings, 200);
-
-    // Watch serialized settings JSON and save to local storage automatically (debounced, avoids deep watch)
-    watch(settingsJson, () => {
-      debouncedCacheThemeSettings();
-    });
-  });
-
-  /** On scope dispose */
-  onScopeDispose(() => {
-    scope.stop();
-  });
-
-  // Create computed refs for all simple properties to ensure reactivity
-  const themeScheme = computed({
-    get: () => settings.value.themeScheme,
-    set: value => {
-      settings.value.themeScheme = value;
-    }
-  });
-
-  const grayscale = computed({
-    get: () => settings.value.grayscale,
-    set: value => {
-      settings.value.grayscale = value;
-    }
-  });
-
-  const colourWeakness = computed({
-    get: () => settings.value.colourWeakness,
-    set: value => {
-      settings.value.colourWeakness = value;
-    }
-  });
-
-  const recommendColor = computed({
-    get: () => settings.value.recommendColor,
-    set: value => {
-      settings.value.recommendColor = value;
-    }
-  });
-
-  const themeColor = computed({
-    get: () => settings.value.themeColor,
-    set: value => {
-      settings.value.themeColor = value;
-    }
-  });
-
-  const themeRadius = computed({
-    get: () => settings.value.themeRadius,
-    set: value => {
-      settings.value.themeRadius = value;
-    }
-  });
-
-  const otherColor = computed({
-    get: () => settings.value.otherColor,
-    set: value => {
-      settings.value.otherColor = value;
-    }
-  });
-
-  const isInfoFollowPrimary = computed({
-    get: () => settings.value.isInfoFollowPrimary,
-    set: value => {
-      settings.value.isInfoFollowPrimary = value;
-    }
-  });
-
-  const fixedHeaderAndTab = computed({
-    get: () => settings.value.fixedHeaderAndTab,
-    set: value => {
-      settings.value.fixedHeaderAndTab = value;
-    }
-  });
-
-  const tokens = computed({
-    get: () => settings.value.tokens,
-    set: value => {
-      settings.value.tokens = value;
-    }
-  });
-
-  // Create computed refs for nested objects to ensure reactivity
-  // This ensures that changes to nested properties (e.g., footer.visible) are tracked
-  const footer = computed({
-    get: () => settings.value.footer,
-    set: value => {
-      settings.value.footer = value;
-    }
-  });
-
-  const header = computed({
-    get: () => settings.value.header,
-    set: value => {
-      settings.value.header = value;
-    }
-  });
-
-  const tab = computed({
-    get: () => settings.value.tab,
-    set: value => {
-      settings.value.tab = value;
-    }
-  });
-
-  const sider = computed({
-    get: () => settings.value.sider,
-    set: value => {
-      settings.value.sider = value;
-    }
-  });
-
-  const page = computed({
-    get: () => settings.value.page,
-    set: value => {
-      settings.value.page = value;
-    }
-  });
-
-  const layout = computed({
-    get: () => settings.value.layout,
-    set: value => {
-      settings.value.layout = value;
-    }
-  });
-
-  const watermark = computed({
-    get: () => settings.value.watermark,
-    set: value => {
-      settings.value.watermark = value;
-    }
-  });
+  }
 
   return {
-    // Return settings as a ref so changes are tracked
     settings,
-    // Use computed for all properties to ensure reactivity
-    themeScheme,
-    grayscale,
-    colourWeakness,
-    recommendColor,
-    themeColor,
-    themeRadius,
-    otherColor,
-    isInfoFollowPrimary,
-    fixedHeaderAndTab,
-    tokens,
-    footer,
-    header,
-    tab,
-    sider,
-    page,
-    layout,
-    watermark,
+    themeScheme: setting('themeScheme'),
+    grayscale: setting('grayscale'),
+    colourWeakness: setting('colourWeakness'),
+    recommendColor: setting('recommendColor'),
+    themeColor: setting('themeColor'),
+    themeRadius: setting('themeRadius'),
+    otherColor: setting('otherColor'),
+    isInfoFollowPrimary: setting('isInfoFollowPrimary'),
+    fixedHeaderAndTab: setting('fixedHeaderAndTab'),
+    tokens: setting('tokens'),
+    footer: setting('footer'),
+    header: setting('header'),
+    tab: setting('tab'),
+    sider: setting('sider'),
+    page: setting('page'),
+    layout: setting('layout'),
+    watermark: setting('watermark'),
     darkMode,
     themeColors,
     naiveTheme,
@@ -552,13 +309,9 @@ export const useThemeStore = defineStore(SetupStoreId.Theme, () => {
     setThemeScheme,
     toggleThemeScheme,
     updateThemeColors,
-    setThemeLayout,
     setWatermarkEnableUserName,
     setWatermarkEnableTime,
-    setNaiveThemeOverrides,
     saveThemeSettings,
-    loadThemeSettingsFromServer,
-    initThemeSettingsFromServer,
-    applyThemeSettings
+    initThemeSettingsFromServer
   };
 });

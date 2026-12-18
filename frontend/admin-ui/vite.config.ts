@@ -64,13 +64,12 @@ export default defineConfig(configEnv => {
       // 使用 esbuild 压缩（比 terser 快 20-40 倍）
       minify: 'esbuild',
       target: 'es2020',
-      // 禁用 CSS 代码分割可以加快构建
       cssCodeSplit: true,
       rollupOptions: {
         output: {
           // 分包策略：
           // 1) vue-core / naive-ui / vendor 承载首屏外壳核心运行时；
-          // 2) naive-date (date-picker/time-picker/calendar + date-fns) 与 naive-extra (data-table/tree/upload/color-picker/form 等)
+          // 2) naive-date 与 naive-extra (data-table/tree/upload/color-picker 等)
           //    以及 zan-grid / zan-charts / zan-admin-form 仅在异步路由/业务页按需加载，不进入首屏 modulepreload
           manualChunks(id) {
             const normalizedId = id.replace(/\\/g, '/');
@@ -81,6 +80,8 @@ export default defineConfig(configEnv => {
               return 'vue-core';
             }
             if (normalizedId.includes('node_modules')) {
+              // The workspace path contains "zan-grid" even for its optional Excel exporter.
+              if (normalizedId.includes('/node_modules/xlsx/')) return 'xlsx';
               const isDateFnsLocaleHelper =
                 /\/date-fns\/(?:locale\/|(?:_lib\/(?:defaultOptions|normalizeDates)|constants|constructFrom|isSameWeek|startOfWeek|toDate)\.[cm]?js$)/.test(
                   normalizedId
@@ -95,14 +96,16 @@ export default defineConfig(configEnv => {
               ) {
                 return 'naive-date';
               }
+              // The password and external login forms share a small subset of the advanced controls.
+              if (/\/naive-ui\/es\/(form|grid|alert|collapse|tabs|spin)\/src\//.test(normalizedId) || normalizedId.includes('/async-validator/')) {
+                return 'naive-form';
+              }
               const isNaiveCoreInterface = /\/naive-ui\/es\/drawer\/src\/interface\.mjs$/.test(normalizedId);
               if (
-                normalizedId.includes('/async-validator/') ||
-                normalizedId.includes('/.pnpm/async-validator@') ||
-                (!isNaiveCoreInterface &&
-                  /\/naive-ui\/es\/(data-table|table|pagination|tree|tree-select|cascader|upload|color-picker|transfer|form|input-number|slider|switch|radio|tabs|collapse|descriptions|drawer|alert|progress|skeleton|image|steps|timeline|rate|statistic|grid|flex|divider|auto-complete|dynamic-input|dynamic-tags|mention|code|log|carousel|avatar|list|popconfirm|popselect|spin)\/src\//.test(
-                    normalizedId
-                  ))
+                !isNaiveCoreInterface &&
+                /\/naive-ui\/es\/(data-table|table|pagination|tree|tree-select|cascader|upload|color-picker|transfer|input-number|slider|switch|radio|descriptions|drawer|progress|skeleton|image|steps|timeline|rate|statistic|flex|divider|auto-complete|dynamic-input|dynamic-tags|mention|code|log|carousel|avatar|list|popconfirm|popselect)\/src\//.test(
+                  normalizedId
+                )
               ) {
                 return 'naive-extra';
               }

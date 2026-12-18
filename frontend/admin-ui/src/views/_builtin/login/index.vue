@@ -64,7 +64,6 @@ watch(
 
 onMounted(() => {
   qnInfo.value = detectQianniuEnv();
-  shellStore.initShellMeta(true);
 });
 
 async function submitExternalPayload(url: string, data: Record<string, any>, successMsg: string) {

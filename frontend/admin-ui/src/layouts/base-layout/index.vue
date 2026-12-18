@@ -32,11 +32,11 @@ watch(
 const layoutMode = computed(() => {
   const vertical: LayoutMode = 'vertical';
   const horizontal: LayoutMode = 'horizontal';
-  return themeStore.layout.mode.includes(vertical) ? vertical : horizontal;
+  return appStore.menuMode.includes(vertical) ? vertical : horizontal;
 });
 
 const headerProps = computed(() => {
-  const { mode } = themeStore.layout;
+  const mode = appStore.menuMode;
 
   const headerPropsConfig: Record<UnionKey.ThemeLayoutMode, App.Global.HeaderProps> = {
     vertical: {
@@ -74,15 +74,15 @@ const headerProps = computed(() => {
   return headerPropsConfig[mode];
 });
 
-const siderVisible = computed(() => themeStore.layout.mode !== 'horizontal');
+const siderVisible = computed(() => appStore.menuMode !== 'horizontal');
 
-const isVerticalMix = computed(() => themeStore.layout.mode === 'vertical-mix');
+const isVerticalMix = computed(() => appStore.menuMode === 'vertical-mix');
 
-const isVerticalHybridHeaderFirst = computed(() => themeStore.layout.mode === 'vertical-hybrid-header-first');
+const isVerticalHybridHeaderFirst = computed(() => appStore.menuMode === 'vertical-hybrid-header-first');
 
-const isTopHybridSidebarFirst = computed(() => themeStore.layout.mode === 'top-hybrid-sidebar-first');
+const isTopHybridSidebarFirst = computed(() => appStore.menuMode === 'top-hybrid-sidebar-first');
 
-const isTopHybridHeaderFirst = computed(() => themeStore.layout.mode === 'top-hybrid-header-first');
+const isTopHybridHeaderFirst = computed(() => appStore.menuMode === 'top-hybrid-header-first');
 
 const siderWidth = computed(() => getSiderAndCollapsedWidth(false));
 

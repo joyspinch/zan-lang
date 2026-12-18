@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { applySkin, makeSkin, matchesSkin } from '../../theme/skins.ts';
+import { mergeThemeSettings, themeSettings } from '../../theme/settings.ts';
 import {
   matchesRowSelectableRule,
   normalizeTableConfResponse
@@ -8,6 +11,49 @@ import {
   buildZanFormFields,
   normalizeLegacyFormItem
 } from './forms/schema-adapter.ts';
+
+const skins = ['porcelain', 'graphite', 'obsidian', 'linen', 'luxe', 'compact'].map(id => {
+  const source = JSON.parse(readFileSync(new URL(`../../theme/preset/${id}.json`, import.meta.url), 'utf8'));
+  return makeSkin(id, source);
+});
+
+test('each Zan skin has one active match and retains user preferences across switches', () => {
+  let current = mergeThemeSettings({ grayscale: true });
+  current.layout.mode = 'horizontal';
+  current.header.globalSearch.visible = false;
+  current.watermark.text = 'team';
+  for (const skin of [...skins, skins[0]]) {
+    current = applySkin(current, skin);
+    assert.deepEqual(skins.filter(item => matchesSkin(current, item)).map(item => item.id), [skin.id]);
+    assert.equal(current.grayscale, true);
+    assert.equal(current.layout.mode, 'horizontal');
+    assert.equal(current.header.globalSearch.visible, false);
+    assert.equal(current.watermark.text, 'team');
+    assert.equal(current.footer.visible, skin.id !== 'compact');
+    assert.equal(current.header.height, skin.id === 'compact' ? 44 : 52);
+    assert.equal('i18nkey' in current, false);
+  }
+  assert.equal(themeSettings.watermark.text, '');
+});
+
+test('editing a skin cannot change the preset or reset defaults', () => {
+  const customized = applySkin(themeSettings, skins[1]);
+  customized.otherColor.error = '#fff000';
+  customized.tokens.light.colors.layout = 'black';
+  assert.equal(matchesSkin(customized, skins[1]), false);
+  assert.notEqual(skins[1].settings.tokens.light.colors.layout, 'black');
+  const restored = applySkin(customized, skins[1]);
+  assert.equal(matchesSkin(restored, skins[1]), true);
+  assert.notEqual(restored.otherColor.error, '#fff000');
+});
+
+test('table density only supplies missing row heights and honors both protocol spellings', () => {
+  const height = (Conf: Record<string, number>) => normalizeTableConfResponse({ Conf }).conf?.rowHeight;
+  assert.equal(height({}), undefined);
+  assert.equal(height({ rowHeight: 36 }), 36);
+  assert.equal(height({ RowHeight: 48 }), 48);
+  assert.equal(height({ rowHeight: 21 }), 28);
+});
 
 test('normalizeTableConfResponse parses v1.2 columnPresets, charts, summary and selectableWhen', () => {
   const normalized = normalizeTableConfResponse({
