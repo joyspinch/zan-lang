@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Zan.Xml;
 using Zan.Pdf;
 using Zan.Office.Core;
+using Zan.Office.Format;
 using Zan.Pptx;
 using Zan.TextLayout;
 
@@ -428,37 +429,19 @@ public static class PptxPdfExporter {
             if (sp.isConnector || geom == "line" || geom == "straightConnector1"
                 || geom.StartsWith("bentConnector") || geom.StartsWith("curvedConnector")) {
                 if (vis.hasLine) {
-                    double lx1 = vis.flipH ? (w * 0.5) : (-w * 0.5);
-                    double ly1 = vis.flipV ? (h * 0.5) : (-h * 0.5);
-                    double lx2 = 0.0 - lx1;
-                    double ly2 = 0.0 - ly1;
-                    double mcx = x + w * 0.5;
-                    double mcy = y + h * 0.5;
-                    double sx1 = mcx + lx1;
-                    double sy1 = mcy + ly1;
-                    double sx2 = mcx + lx2;
-                    double sy2 = mcy + ly2;
-                    if (vis.rotDeg != 0.0) {
-                        double rad = vis.rotDeg * 3.141592653589793 / 180.0;
-                        double cs = Math.Cos(rad);
-                        double sn = Math.Sin(rad);
-                        sx1 = mcx + lx1 * cs - ly1 * sn;
-                        sy1 = mcy + lx1 * sn + ly1 * cs;
-                        sx2 = mcx + lx2 * cs - ly2 * sn;
-                        sy2 = mcy + lx2 * sn + ly2 * cs;
-                    }
-                    canvas.DrawLine(sx1, sy1, sx2, sy2, vis.lineColor, vis.lineWidth, vis.lineDashed);
-                    double dx = sx2 - sx1;
-                    double dy = sy2 - sy1;
-                    double segLen = Math.Sqrt(dx * dx + dy * dy);
-                    if (segLen > 0.5) {
-                        double ux = dx / segLen;
-                        double uy = dy / segLen;
-                        if (vis.lineHeadEnd != null && vis.lineHeadEnd != "" && vis.lineHeadEnd != "none") {
-                            PptxPdfExporter.DrawPdfArrowHead(canvas, sx1, sy1, -ux, -uy, vis.lineColor, vis.lineWidth, vis.lineHeadEnd);
-                        }
-                        if (vis.lineTailEnd != null && vis.lineTailEnd != "" && vis.lineTailEnd != "none") {
-                            PptxPdfExporter.DrawPdfArrowHead(canvas, sx2, sy2, ux, uy, vis.lineColor, vis.lineWidth, vis.lineTailEnd);
+                    PptConnectorPath path = PptConnectorPath.Build(geom, sp.geomXml, x, y, w, h, vis.flipH, vis.flipV, vis.rotDeg);
+                    canvas.StrokePath(path.xs, path.ys, path.count, path.cubic, vis.lineColor, vis.lineWidth, vis.lineDashed);
+                    for (int side = 0; side < 2; side++) {
+                        string arrow = side == 0 ? vis.lineHeadEnd : vis.lineTailEnd;
+                        if (arrow == null || arrow == "" || arrow == "none") { continue; }
+                        int tip = side == 0 ? 0 : path.count - 1;
+                        int near = path.TangentPoint(side == 1);
+                        double dx = path.xs[tip] - path.xs[near];
+                        double dy = path.ys[tip] - path.ys[near];
+                        double length = Math.Sqrt(dx * dx + dy * dy);
+                        if (length > 0.0) {
+                            PptxPdfExporter.DrawPdfArrowHead(canvas, path.xs[tip], path.ys[tip], dx / length, dy / length,
+                                vis.lineColor, vis.lineWidth, arrow);
                         }
                     }
                 }
@@ -770,6 +753,9 @@ public static class PptxPdfExporter {
         softPalette[3] = PdfColor.FromRgb(254, 202, 202);
         softPalette[4] = PdfColor.FromRgb(221, 214, 254);
         softPalette[5] = PdfColor.FromRgb(165, 243, 252);
+        for (int si = 0; si < serList.Count && si < 6; si++) {
+            if (serList[si].color != 0) { palette[si] = PdfCanvas.ColorFromArgb(new Argb(serList[si].color), palette[si]); }
+        }
 
         bool multiSer = serList.Count > 1 && ch.chartKind != PptChartKind.Pie;
         bool legTwoRows = false;
@@ -824,6 +810,11 @@ public static class PptxPdfExporter {
         }
         double radMax = maxV > 0.0 ? maxV : 1.0;
         if (maxV > 0.0 && ch.chartKind != PptChartKind.Radar) { maxV = maxV * 1.18; }
+        if (ch.chartKind == PptChartKind.Bar && ph > 32.0) {
+            double reserve = (maxV - minV) * 10.0 / (ph - 26.0);
+            if (maxV <= 0.0) { maxV += reserve; }
+            if (minV < 0.0) { minV -= reserve; }
+        }
         double valSpan = maxV - minV;
         if (valSpan <= 0.0 || (valSpan - valSpan) != 0.0) { maxV = 1.0; minV = 0.0; valSpan = 1.0; }
         double plotH = ph - 6.0;
@@ -892,7 +883,6 @@ public static class PptxPdfExporter {
             int barCount = combo && sc > 1 ? sc - 1 : sc;
             double bw = (slot * (combo ? 0.66 : 0.68)) / (double)barCount;
             double inset = combo ? 0.17 : 0.16;
-            if (bw < 3.0) { bw = 3.0; }
             canvas.PushClip(px, py, pw, ph);
             for (int si = 0; si < barCount; si = si + 1) {
                 if (serList[si] == null || serList[si].values == null) { continue; }
@@ -903,13 +893,17 @@ public static class PptxPdfExporter {
                     double vy = py + 3.0 + ((maxV - v) / valSpan) * plotH;
                     double by = v >= 0.0 ? vy : zeroY;
                     double bh = v >= 0.0 ? (zeroY - vy) : (vy - zeroY);
-                    if (bh <= 0.0) { continue; }
+                    PptChartSeries series = serList[si];
                     double bx = px + i * slot + slot * inset + (double)si * bw;
-                    canvas.FillRect(bx, by, bw, bh, !combo && sc == 1 ? palette[i % 6] : palette[si % 6]);
-                    if (!combo && v >= 0.0 && cnt <= 8 && sc <= 2 && by >= py + 10.0) {
-                        string vLbl = (Math.Abs(v - Math.Round(v)) < 0.05) ? ((long)Math.Round(v)).ToString() : ((double)Math.Round(v * 10.0) / 10.0).ToString();
+                    bool vary = sc == 1 && series.varyColors && !series.explicitColor;
+                    if (bh > 0.0) { canvas.FillRect(bx, by, bw, bh, palette[vary ? i % 6 : si % 6]); }
+                    if (!combo && series.showValues != 0 && (series.showValues == 1 || (cnt <= 8 && sc <= 2))) {
+                        string vLbl = FormatCode.Format(v, series.DisplayFormat());
                         double lw = PdfFontMetrics.MeasureString(vLbl, 7.0, false);
-                        canvas.DrawTextRun(bx + (bw - lw) * 0.5, by - 3.0, vLbl, 7.0, PdfColor.FromRgb(100, 116, 139), false, false, false, false);
+                        double baseline = v < 0.0 ? vy + 8.0 : vy - 3.0;
+                        if (lw <= slot / sc - 2.0 && baseline >= py + 7.0 && baseline <= py + ph - 1.0) {
+                            canvas.DrawTextRun(bx + (bw - lw) * 0.5, baseline, vLbl, 7.0, PdfColor.FromRgb(100, 116, 139), false, false, false, false);
+                        }
                     }
                 }
             }
@@ -919,7 +913,10 @@ public static class PptxPdfExporter {
             canvas.PopClip();
             for (int i = 0; i < cnt; i = i + 1) {
                 string lbl = (ch.categories != null && i < ch.categories.Count) ? ch.categories[i] : ("项" + (i + 1).ToString());
-                canvas.DrawTextRun(px + i * slot + slot * 0.25, py + ph + 10.0, lbl, 7.5, PdfColor.FromRgb(100, 116, 139), false, false, false, false);
+                double width = PdfFontMetrics.MeasureString(lbl, 7.5, false);
+                canvas.PushClip(px + i * slot, py + ph, slot, 14.0);
+                canvas.DrawTextRun(px + i * slot + Math.Max(0.0, (slot - width) * 0.5), py + ph + 10.0, lbl, 7.5, PdfColor.FromRgb(100, 116, 139), false, false, false, false);
+                canvas.PopClip();
             }
         } else if (ch.chartKind == PptChartKind.Area) {
             canvas.PushClip(px, py, pw, ph);
