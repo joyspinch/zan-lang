@@ -1,7 +1,7 @@
 <script lang="ts" setup>
 import { computed, nextTick, ref, shallowRef, watch } from 'vue';
 import { useRouter } from 'vue-router';
-import { onKeyStroke, useDebounceFn } from '@vueuse/core';
+import { useDebounceFn } from '@vueuse/core';
 import { NSpin, NTag } from 'naive-ui';
 import type { InputInst } from 'naive-ui';
 import { useRouteStore } from '@/store/modules/route';
@@ -11,6 +11,7 @@ import { request } from '@/service/request';
 import { $t } from '@/locales';
 import SearchFooter from './search-footer.vue';
 
+defineProps<{ placeholder: string }>();
 defineOptions({ name: 'SearchModal' });
 
 interface RemoteSearchHit {
@@ -39,11 +40,14 @@ const remoteHits = shallowRef<RemoteSearchHit[]>([]);
 const remoteLoading = ref(false);
 let searchSeq = 0;
 
-const handleSearch = useDebounceFn(search, 220);
+const requestHits = useDebounceFn(search, 220);
+const remoteFailed = ref(false);
 
 const visible = defineModel<boolean>('show', { required: true });
 
-const defaultMenus = computed<App.Global.Menu[]>(() => routeStore.searchMenus.slice(0, 8));
+const defaultMenus = computed<App.Global.Menu[]>(() =>
+  routeStore.recentMenus.length ? routeStore.recentMenus : routeStore.searchMenus.slice(0, 8)
+);
 
 const displayedMenus = computed<App.Global.Menu[]>(() =>
   keyword.value.trim().length > 0 ? resultOptions.value : defaultMenus.value
@@ -68,6 +72,7 @@ const flatEntries = computed<SearchEntry[]>(() => {
 });
 
 watch(visible, open => {
+  if (!open) resetSearchState();
   if (open) {
     activeIndex.value = 0;
     nextTick(() => {
@@ -84,7 +89,11 @@ watch(flatEntries, entries => {
   }
 });
 
-async function search() {
+// Local matches must be current even when Enter follows the last keystroke immediately.
+watch(keyword, () => {
+  const seq = ++searchSeq;
+  remoteHits.value = [];
+  remoteFailed.value = false;
   const trimKeyword = keyword.value.trim();
   const lower = trimKeyword.toLocaleLowerCase();
   resultOptions.value = lower
@@ -96,13 +105,12 @@ async function search() {
   activeIndex.value = 0;
 
   const searchUrl = shellStore.globalSearchUrl;
-  const seq = ++searchSeq;
-  if (!searchUrl || trimKeyword.length < 2) {
-    remoteHits.value = [];
-    remoteLoading.value = false;
-    return;
-  }
-  remoteLoading.value = true;
+  remoteLoading.value = Boolean(searchUrl && trimKeyword.length >= 2);
+  if (remoteLoading.value) requestHits(seq, searchUrl, trimKeyword);
+}, { flush: 'sync' });
+
+async function search(seq: number, searchUrl: string, trimKeyword: string) {
+  if (seq !== searchSeq || !visible.value) return;
   try {
     const res = await request<{ items?: any[] }>({
       url: searchUrl,
@@ -110,6 +118,7 @@ async function search() {
       params: { kw: trimKeyword }
     });
     if (seq !== searchSeq) return;
+    if (res.error) throw res.error;
     const rawItems = Array.isArray(res?.data?.items)
       ? res.data.items
       : Array.isArray(res?.data)
@@ -122,9 +131,9 @@ async function search() {
         title: String(it?.title || '').trim(),
         link: String(it?.link || '').trim()
       }))
-      .filter(it => Boolean(it.title));
+      .filter(it => it.title && /^(?:\/(?!\/)|https?:\/\/)/i.test(it.link));
   } catch {
-    if (seq === searchSeq) remoteHits.value = [];
+    if (seq === searchSeq) remoteFailed.value = true;
   } finally {
     if (seq === searchSeq) remoteLoading.value = false;
   }
@@ -149,7 +158,7 @@ function openRemoteHit(hit: RemoteSearchHit) {
   handleClose();
   if (hit.link.startsWith('/')) {
     router.push(hit.link);
-  } else if (hit.link.startsWith('http://') || hit.link.startsWith('https://')) {
+  } else if (/^https?:\/\//i.test(hit.link)) {
     window.open(hit.link, '_blank', 'noopener,noreferrer');
   }
 }
@@ -177,7 +186,7 @@ function handleClose() {
 
 /** key up */
 function handleUp(ev: KeyboardEvent) {
-  if (!visible.value) return;
+  if (!visible.value || ev.isComposing || ev.keyCode === 229) return;
   const { length } = flatEntries.value;
   if (length === 0) return;
   ev.preventDefault();
@@ -187,7 +196,7 @@ function handleUp(ev: KeyboardEvent) {
 
 /** key down */
 function handleDown(ev: KeyboardEvent) {
-  if (!visible.value) return;
+  if (!visible.value || ev.isComposing || ev.keyCode === 229) return;
   const { length } = flatEntries.value;
   if (length === 0) return;
   ev.preventDefault();
@@ -197,21 +206,13 @@ function handleDown(ev: KeyboardEvent) {
 
 /** key enter */
 function handleEnter(ev: KeyboardEvent) {
-  if (!visible.value) return;
+  if (!visible.value || ev.isComposing || ev.keyCode === 229) return;
   const entry = flatEntries.value[activeIndex.value];
   if (!entry) return;
   ev.preventDefault();
   openEntry(entry);
 }
 
-function registerShortcut() {
-  onKeyStroke('Escape', handleClose);
-  onKeyStroke('Enter', handleEnter);
-  onKeyStroke('ArrowUp', handleUp);
-  onKeyStroke('ArrowDown', handleDown);
-}
-
-registerShortcut();
 </script>
 
 <template>
@@ -223,15 +224,19 @@ registerShortcut();
     footer-style="padding: 0; margin: 0"
     class="fixed left-0 right-0"
     :class="[isMobile ? 'size-full top-0px rounded-0' : 'w-630px top-50px']"
-    @after-leave="resetSearchState"
+    @after-enter="inputRef?.focus()"
+    :aria-label="placeholder"
   >
     <NInputGroup>
       <NInput
         ref="inputRef"
         v-model:value="keyword"
         clearable
-        :placeholder="$t('common.keywordSearch')"
-        @input="handleSearch"
+        :placeholder="placeholder"
+        :input-props="{ 'aria-label': placeholder }"
+        @keydown.up="handleUp"
+        @keydown.down="handleDown"
+        @keydown.enter="handleEnter"
       >
         <template #prefix>
           <icon-uil-search class="text-15px text-#94a3b8" />
@@ -240,17 +245,20 @@ registerShortcut();
       <NButton v-if="isMobile" type="primary" ghost @click="handleClose">{{ $t('common.cancel') }}</NButton>
     </NInputGroup>
 
-    <div class="mt-16px">
-      <NSpin :show="remoteLoading">
-        <NEmpty v-if="flatEntries.length === 0" :description="$t('common.noData')" />
-        <NScrollbar v-else style="max-height: 360px">
+    <div class="mt-16px" aria-live="polite">
+      <div>
+        <div v-if="remoteFailed" role="status" class="mb-8px text-13px">业务记录查询失败，请稍后重试</div>
+        <NEmpty v-if="!remoteFailed && !remoteLoading && flatEntries.length === 0" :description="$t('common.noData')" />
+        <NScrollbar v-else style="max-height: min(360px, 56vh)">
           <div class="flex flex-col gap-10px pb-6px pr-4px">
             <div v-if="displayedMenus.length > 0">
               <div class="mb-6px text-12px font-medium opacity-60">
-                {{ isDefaultMode ? '快捷菜单' : '菜单导航' }}
+                {{ isDefaultMode ? (routeStore.recentMenus.length ? '最近访问' : '快捷菜单') : '菜单导航' }}
               </div>
               <div class="flex flex-col gap-5px">
-                <div
+                <button
+                  type="button"
+                  tabindex="-1"
                   v-for="(menu, idx) in displayedMenus"
                   :key="menu.routePath"
                   :data-search-active="activeIndex === idx ? 'true' : undefined"
@@ -267,7 +275,7 @@ registerShortcut();
                     <span class="truncate text-11.5px opacity-50 font-mono">{{ menu.routePath }}</span>
                   </div>
                   <icon-ant-design-enter-outlined class="ml-8px shrink-0 text-15px opacity-60" />
-                </div>
+                </button>
               </div>
             </div>
 
@@ -278,7 +286,9 @@ registerShortcut();
             >
               <div class="mb-6px text-12px font-medium opacity-60">业务记录</div>
               <div class="flex flex-col gap-5px">
-                <div
+                <button
+                  type="button"
+                  tabindex="-1"
                   v-for="(hit, idx) in remoteHits"
                   :key="`${hit.module}-${hit.link}-${idx}`"
                   :data-search-active="activeIndex === displayedMenus.length + idx ? 'true' : undefined"
@@ -292,12 +302,13 @@ registerShortcut();
                     <span class="truncate text-13px">{{ hit.title }}</span>
                   </div>
                   <icon-ant-design-enter-outlined class="ml-8px shrink-0 text-15px opacity-60" />
-                </div>
+                </button>
               </div>
             </div>
           </div>
         </NScrollbar>
-      </NSpin>
+        <NSpin v-if="remoteLoading" size="small" />
+      </div>
     </div>
     <template #footer>
       <SearchFooter v-if="!isMobile" />
@@ -314,13 +325,13 @@ registerShortcut();
   border-radius: 8px;
   cursor: pointer;
   border: 1px solid transparent;
-  background: rgba(var(--base-text-color), 0.03);
+  background: transparent;
   transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 
 .search-item.is-active {
-  background: rgba(var(--primary-color), 0.12);
-  border-color: rgba(var(--primary-color), 0.28);
-  color: rgb(var(--primary-color));
+  background: var(--zan-active);
+  border-color: rgb(var(--primary-color) / 28%);
+  color: var(--zan-accent);
 }
 </style>

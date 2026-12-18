@@ -1,57 +1,57 @@
 <script setup lang="ts">
 import { computed } from 'vue';
+import { useRoute } from 'vue-router';
 import { useAuthStore } from '@/store/modules/auth';
 import { useShellStore } from '@/store/modules/shell';
+import { useRouteStore } from '@/store/modules/route';
+import { useTabStore } from '@/store/modules/tab';
+import { $t } from '@/locales';
 
-defineOptions({
-  name: 'HomePage'
+defineOptions({ name: 'HomePage' });
+const route = useRoute();
+const auth = useAuthStore();
+const shell = useShellStore();
+const routes = useRouteStore();
+const tabs = useTabStore();
+const modules = computed(() => {
+  const resumed = new Set(tabs.resumeTabs.map(tab => tab.fullPath));
+  return routes.searchMenus.filter(menu => menu.routePath !== route.path && !resumed.has(menu.routePath));
 });
-
-const authStore = useAuthStore();
-const shellStore = useShellStore();
-const displayName = computed(() => authStore.userInfo.NickName || authStore.userInfo.UserName || '管理员');
-const workspaceTitle = computed(() => shellStore.displayBrand || '管理控制台');
 </script>
 
 <template>
-  <div class="h-full flex-center p-24px">
-    <NCard :bordered="false" class="home-welcome-card max-w-560px w-full">
-      <div class="flex items-start gap-16px p-8px">
-        <SystemLogo class="size-44px shrink-0 mt-2px" />
-        <div class="min-w-0 flex-1">
-          <div class="text-12px font-600 tracking-0.06em uppercase text-primary opacity-85">
-            {{ workspaceTitle }}
-          </div>
-          <h2 class="m-0 mt-4px text-20px font-600 tracking--0.015em">
-            欢迎回来，{{ displayName }}
-          </h2>
-          <p class="m-0 mt-8px text-13.5px leading-1.6 opacity-70">
-            从左侧导航栏选择业务模块开始工作，或按 <kbd class="home-kbd">Ctrl+K</kbd> 快速搜索菜单与业务数据。
-          </p>
+  <main class="min-h-0 overflow-auto">
+    <div class="workspace">
+      <header class="zan-page-heading flex-y-center gap-12px">
+        <SystemLogo class="size-44px" />
+        <div>
+          <h2>{{ shell.displayBrand || $t('system.title') }}</h2>
+          <p>欢迎回来，{{ auth.userInfo.NickName || auth.userInfo.UserName || '管理员' }}</p>
         </div>
-      </div>
-    </NCard>
-  </div>
+      </header>
+      <ResumeWork />
+      <nav v-if="modules.length" aria-label="业务模块">
+        <RouterLink v-for="menu in modules" :key="menu.key" :to="menu.routePath">
+          <component :is="menu.icon" v-if="menu.icon" class="text-18px shrink-0 text-primary" />
+          <span class="truncate">{{ menu.label }}</span>
+          <icon-lucide-arrow-up-right class="ml-auto shrink-0 opacity-60" />
+        </RouterLink>
+      </nav>
+      <NEmpty v-else-if="!tabs.resumeTabs.length" description="当前账号没有其他可用模块，请联系管理员分配权限。" />
+    </div>
+  </main>
 </template>
 
 <style scoped>
-.home-welcome-card {
-  border-radius: 12px;
-  border: 1px solid rgba(var(--base-text-color), 0.08);
-  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+.workspace {
+  display: grid;
+  gap: 20px;
+  padding: var(--zan-gutter);
+  background: var(--zan-surface);
+  border-radius: var(--zan-radius);
+  border: 1px solid var(--zan-line);
 }
-
-:global(.dark) .home-welcome-card {
-  border-color: rgba(255, 255, 255, 0.1);
-}
-
-.home-kbd {
-  display: inline-block;
-  padding: 1px 6px;
-  border-radius: 5px;
-  font-size: 12px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  background: rgba(var(--base-text-color), 0.06);
-  border: 1px solid rgba(var(--base-text-color), 0.14);
-}
+nav { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 10px; }
+a { display: flex; align-items: center; gap: 10px; padding: 14px; background: var(--zan-subtle); border-radius: 8px; }
+a:hover { background: var(--zan-active); color: var(--zan-accent); }
 </style>

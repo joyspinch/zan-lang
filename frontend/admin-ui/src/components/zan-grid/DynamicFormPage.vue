@@ -128,7 +128,7 @@ const tabs = computed<FormTabSpec[]>(() => {
 const zanFormWidgets = getFormWidgetRegistry();
 
 function buildTabSchema(tab: FormTabSpec): ZanFormSchema {
-  const showInnerTitle = tabs.value.length <= 1;
+  const showInnerTitle = tabs.value.length === 1 && tab.label !== title.value;
   const normalized = normalizeFormConfig(
     {
       title: showInnerTitle ? tab.label : '',
@@ -214,29 +214,24 @@ function applyPreset(preset: PresetAction) {
 }
 
 async function submitTab(tab: FormTabSpec) {
-  const formComp = formRefMap[tab.key];
-  if (formComp?.submitForm) {
-    const ok = formComp.submitForm();
-    if (ok === false) return;
-  } else if (formComp?.validate) {
-    const ok = await formComp.validate();
-    if (ok === false) return;
-  }
-
-  const fields = new Set(tab.formItems.map((it: any) => String(it?.field || '')).filter(Boolean));
-  const payload: Record<string, any> = {};
-  const allValues = formValues.value || {};
-  if (props.conf?.submitAllTabs) {
-    Object.assign(payload, allValues);
-  } else {
-    for (const k of fields) {
-      if (k in allValues) payload[k] = allValues[k];
-    }
-  }
-
+  if (tab.hideSubmit || submitting.value) return;
   submitting.value = true;
-  lastResult.value = null;
   try {
+    const form = formRefMap[tab.key];
+    const valid = form?.submitForm ? await form.submitForm() : await form?.validate?.();
+    if (valid === false) return;
+
+    const fields = new Set(tab.formItems.map((it: any) => String(it?.field || '')).filter(Boolean));
+    const payload: Record<string, any> = {};
+    const allValues = formValues.value || {};
+    if (props.conf?.submitAllTabs) {
+      Object.assign(payload, allValues);
+    } else {
+      for (const k of fields) {
+        if (k in allValues) payload[k] = allValues[k];
+      }
+    }
+    lastResult.value = null;
     const url = resolveCrudActionUrl(props.apiObj, tab.submitUrl || defaultSubmitUrl.value);
     const { data, error, response } = await request({
       url,
@@ -321,7 +316,7 @@ function handleGlobalKeydown(e: KeyboardEvent) {
     const activeEl = document.activeElement as HTMLElement | null;
     if (activeEl && activeEl.closest('.n-modal')) return;
     const currentTab = tabs.value.find(t => t.key === activeTab.value) || tabs.value[0];
-    if (!currentTab || submitting.value) return;
+    if (!currentTab || currentTab.hideSubmit || submitting.value || e.isComposing || e.repeat || promptState.visible) return;
     e.preventDefault();
     submitTab(currentTab);
   }
@@ -337,10 +332,10 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="rootRef" class="dynamic-form-page h-full w-full overflow-auto">
+  <div ref="rootRef" class="dynamic-form-page h-full w-full overflow-hidden">
     <NSpin :show="loading">
-      <div class="w-full flex flex-col gap-16px">
-        <div class="form-page-hero flex flex-wrap items-center justify-between gap-3">
+      <div class="h-full w-full flex flex-col gap-16px">
+        <div class="zan-page-heading flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 class="text-lg font-semibold">{{ title }}</h2>
             <p v-if="subtitle" class="mt-0.5 text-xs opacity-70">{{ subtitle }}</p>
@@ -363,44 +358,45 @@ onBeforeUnmount(() => {
           <NEmpty v-if="!tabs.length" description="暂无配置项" />
           <NTabs v-else v-model:value="activeTab" type="line" animated @update:value="lastResult = null">
             <NTabPane v-for="tab in tabs" :key="tab.key" :name="tab.key" :tab="tab.label">
-              <div class="flex flex-col gap-4 pt-2">
-                <NAlert v-if="tab.description" type="info" :show-icon="false">
-                  {{ tab.description }}
-                </NAlert>
+              <div class="h-full flex flex-col">
+                <div class="form-scroll flex flex-col gap-4 pt-2">
+                  <NAlert v-if="tab.description" type="info" :show-icon="false">
+                    {{ tab.description }}
+                  </NAlert>
 
-                <div v-if="tab.presets?.length" class="flex flex-wrap items-center gap-2 rounded bg-black/3 p-2.5 dark:bg-white/5">
-                  <span class="text-xs font-medium opacity-70">官方预设：</span>
-                  <NButton
-                    v-for="(preset, pIdx) in tab.presets"
-                    :key="pIdx"
-                    size="tiny"
-                    secondary
-                    type="primary"
-                    @click="applyPreset(preset)"
+                  <div v-if="tab.presets?.length" class="flex flex-wrap items-center gap-2 rounded bg-black/3 p-2.5 dark:bg-white/5">
+                    <span class="text-xs font-medium opacity-70">官方预设：</span>
+                    <NButton
+                      v-for="(preset, pIdx) in tab.presets"
+                      :key="pIdx"
+                      size="tiny"
+                      secondary
+                      type="primary"
+                      @click="applyPreset(preset)"
+                    >
+                      {{ preset.label }}
+                    </NButton>
+                  </div>
+
+                  <ZanNaiveFormRenderer
+                    :ref="(el: any) => setTabFormRef(tab.key, el)"
+                    v-model="formValues"
+                    :schema="buildTabSchema(tab)"
+                    :custom-components="zanFormWidgets"
+                    :show-actions="false"
+                  />
+
+                  <NAlert
+                    v-if="lastResult"
+                    :type="lastResult.type"
+                    :title="lastResult.title"
+                    closable
+                    @close="lastResult = null"
                   >
-                    {{ preset.label }}
-                  </NButton>
+                    <pre v-if="lastResult.detail" class="mt-1 whitespace-pre-wrap text-xs opacity-85">{{ lastResult.detail }}</pre>
+                  </NAlert>
                 </div>
-
-                <ZanNaiveFormRenderer
-                  :ref="(el: any) => setTabFormRef(tab.key, el)"
-                  v-model="formValues"
-                  :schema="buildTabSchema(tab)"
-                  :custom-components="zanFormWidgets"
-                  :show-actions="false"
-                />
-
-                <NAlert
-                  v-if="lastResult"
-                  :type="lastResult.type"
-                  :title="lastResult.title"
-                  closable
-                  @close="lastResult = null"
-                >
-                  <pre v-if="lastResult.detail" class="mt-1 whitespace-pre-wrap text-xs opacity-85">{{ lastResult.detail }}</pre>
-                </NAlert>
-
-                <div class="flex flex-wrap items-center justify-between gap-2 border-t border-black/8 pt-3 dark:border-white/10">
+                <div class="form-actions flex flex-wrap items-center justify-between gap-2">
                   <NSpace>
                     <NButton
                       v-for="(act, aIdx) in tab.actions || []"
@@ -414,7 +410,7 @@ onBeforeUnmount(() => {
                     </NButton>
                   </NSpace>
                   <div v-if="!tab.hideSubmit" class="ml-auto flex items-center gap-3">
-                    <span class="text-11px opacity-50">快捷键 Ctrl+S 保存</span>
+                    <span class="zan-kbd lt-sm:hidden">Ctrl / ⌘ S</span>
                     <NButton type="primary" :loading="submitting" @click="submitTab(tab)">
                       {{ tab.submitLabel || '保存' }}
                     </NButton>
@@ -449,14 +445,23 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.form-page-hero {
-  padding: 14px 18px;
-  border-radius: 10px;
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  background: linear-gradient(135deg, rgba(99, 102, 241, 0.06) 0%, rgba(14, 165, 233, 0.03) 100%);
+.form-actions {
+  background: var(--zan-surface);
+  padding-block: 12px;
+  border-top: 1px solid var(--zan-line);
 }
+.form-page-body :deep(.n-tabs) { display: flex; flex-direction: column; }
 .form-page-body {
-  width: 100%;
-  padding: 4px 2px 0;
+  min-height: 0;
+  flex: 1;
+}
+.dynamic-form-page :deep(.n-spin-container),
+.dynamic-form-page :deep(.n-spin-content),
+.form-page-body :deep(.n-tabs) { height: 100%; }
+.form-page-body :deep(.n-tabs-pane-wrapper) { flex: 1; min-height: 0; }
+.form-scroll { flex: 1; overflow: auto; padding-inline: 3px 10px; }
+@media (max-height: 560px) {
+  .dynamic-form-page { overflow: auto; }
+  .dynamic-form-page :deep(.n-spin-container) { min-height: 460px; }
 }
 </style>

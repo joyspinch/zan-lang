@@ -13,6 +13,24 @@
 - `/api/shell/login` / `/api/shell/logout` / `/api/shell/me` / `/api/shell/prefs`：会话、MFA 与主题偏好同步
 - `PUT <route>/conf`：各业务控制器声明页面形态（`crud` 表格、`dashboard` 看板、`bi` 驾驶舱、`form` 表单、`api-docs`、`wiki`、`media`、`coder`）
 
+## Zan 工作台
+
+登录页和启动页使用仓库 `assets/brand/` 中的 Z-Goose 标志和赞宝立绘。站点与租户名称仍由 `shell/meta` 决定。默认瓷白和高密度预设使用 Zan Volt，切换暗色时默认蓝色调整为 Zan Sky，已保存的自定义色不变。
+
+- `Ctrl+K` 或 `⌘K` 打开搜索。菜单在本地匹配，最近访问仅在当前会话内保留菜单键。配置 `globalSearchUrl` 后，输入至少两个字符可同时查业务记录。
+- 概览页的「继续工作」可返回已打开的页签、恢复最小化窗口或查看运行中和失败的任务。动态路由仍以服务端下发的首个业务页为入口。
+- 列表按可用宽度保留一至三个常用筛选。选中记录后展示行操作，关闭已选数量标签即可取消选择。动态表单支持 `Ctrl+S` 或 `⌘S` 保存当前可提交的分组。
+
+`dashboard` 概览的 `summary` 响应可在 `stats` 中给业务指标设置 `path`，点击后带着查询条件进入当前账号已注册的路由。未配置路径或目标不可用时只显示数值。业务接口仍需自行校验数据权限。
+
+```json
+{
+  "stats": [
+    { "label": "待审核", "value": 36, "tone": "warning", "path": "/admin/orders?status=pending" }
+  ]
+}
+```
+
 ## Zan 同源皮肤预设
 
 内置 6 套与桌面端 [`packages/Zan.Gui`](../../packages/Zan.Gui) 同源的皮肤预设（[`src/theme/preset/`](./src/theme/preset)），表面色、卡片、表单、弹窗与 `ZanGrid` 数据表全部联动：

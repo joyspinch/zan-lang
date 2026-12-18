@@ -21,6 +21,8 @@ const shellStore = useShellStore();
 const { routerPushByKey, toLogin } = useRouterPush();
 const { SvgIconVNode } = useSvgIcon();
 
+const displayName = computed(() => authStore.userInfo.NickName || authStore.userInfo.UserName || 'Zan');
+
 function loginOrRegister() {
   toLogin();
 }
@@ -101,13 +103,36 @@ function handleDropdown(key: DropdownKey) {
     {{ $t('page.login.common.loginOrRegister') }}
   </NButton>
   <NDropdown v-else placement="bottom" trigger="click" :options="options" @select="handleDropdown">
-    <div>
-      <ButtonIcon>
-        <SvgIcon icon="ph:user-circle" class="text-icon-large" />
-        <span class="text-16px font-medium">{{ authStore.userInfo.UserName }}</span>
-      </ButtonIcon>
-    </div>
+    <button type="button" class="profile" :aria-label="displayName" :title="displayName">
+      <span class="initial">{{ Array.from(displayName)[0] }}</span>
+      <span class="truncate lt-lg:hidden">{{ displayName }}</span>
+      <icon-lucide-chevron-down class="shrink-0 lt-lg:hidden" />
+    </button>
   </NDropdown>
 </template>
 
-<style scoped></style>
+<style scoped>
+.profile {
+  background: transparent;
+  color: inherit;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 6px;
+  border-radius: var(--zan-radius);
+  font-size: 14px;
+  max-width: 160px;
+}
+.profile:hover { background: var(--zan-subtle); }
+.initial {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex: none;
+  font-weight: 650;
+  border-radius: 50%;
+  color: var(--zan-accent);
+  background: var(--zan-active);
+}
+</style>

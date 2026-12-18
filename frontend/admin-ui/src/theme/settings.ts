@@ -4,7 +4,7 @@ export const themeSettings: App.Theme.ThemeSetting = {
   grayscale: false,
   colourWeakness: false,
   recommendColor: false,
-  themeColor: '#285ec7',
+  themeColor: '#2b5cff',
   themeRadius: 8,
   otherColor: {
     info: '#0284c7',
@@ -68,9 +68,9 @@ export const themeSettings: App.Theme.ThemeSetting = {
     light: {
       colors: {
         container: 'rgb(255, 255, 255)',
-        layout: 'rgb(246, 247, 249)',
-        inverted: 'rgb(23, 35, 55)',
-        'base-text': 'rgb(32, 41, 56)'
+        layout: 'rgb(245, 247, 252)',
+        inverted: 'rgb(15, 20, 40)',
+        'base-text': 'rgb(15, 20, 40)'
       },
       boxShadow: {
         header: '0 1px 0 rgb(32 41 56 / 0.07)',

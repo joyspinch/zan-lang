@@ -45,8 +45,8 @@ function resetScroll() {
           :is="Component"
           v-if="appStore.reloadFlag"
           :key="tabStore.getCacheKey(route.path)"
-          :class="{ 'p-5px': showPadding }"
-          class="flex-grow bg-layout transition-300"
+          :class="{ 'zan-content': showPadding }"
+          class="flex-grow bg-layout"
         />
       </KeepAlive>
     </Transition>

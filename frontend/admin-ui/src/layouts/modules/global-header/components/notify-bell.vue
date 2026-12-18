@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { useWindowSize } from '@vueuse/core';
 import { useRouter } from 'vue-router';
 import { NBadge, NButton, NEmpty, NPopover, NScrollbar, NSpin, NTag } from 'naive-ui';
 import { useAuthStore } from '@/store/modules/auth';
@@ -19,6 +20,7 @@ interface NotifyItem {
   createdAt: string;
 }
 
+const { width } = useWindowSize();
 const router = useRouter();
 const authStore = useAuthStore();
 const shellStore = useShellStore();
@@ -191,13 +193,13 @@ onBeforeUnmount(() => {
     v-model:show="visible"
     trigger="click"
     placement="bottom-end"
-    :width="360"
+    :width="Math.min(360, width - 16)"
     raw
   >
     <template #trigger>
       <div class="relative">
         <ButtonIcon id="shell-notify-bell-btn" tooltip-content="消息通知">
-          <SvgIcon icon="mdi:bell-outline" class="text-icon-large" />
+          <icon-lucide-bell />
         </ButtonIcon>
         <NBadge
           v-if="unreadCount > 0"

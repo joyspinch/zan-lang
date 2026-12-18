@@ -20,10 +20,12 @@ import { createChart, type ZanChartHandle } from 'zan-charts';
 import { resolveCrudActionUrl } from '@/service/protocol';
 import { request } from '@/service/request';
 import { useAuthStore } from '@/store/modules/auth';
+import { useTabStore } from '@/store/modules/tab';
 import { downloadUrlInPlace } from '@/utils/download';
 import {
   type QuickLinkItem,
   buildHistoryKpis,
+  buildBusinessKpis,
   buildLiveSeriesRows as buildSeriesRows,
   buildMonitorKpis,
   buildOverviewKpis,
@@ -39,6 +41,7 @@ import {
   createHistoryRouteColumns,
   createTopRouteColumns
 } from './dashboard/monitor-columns';
+import DashboardMetrics from './dashboard/DashboardMetrics.vue';
 import MonitorTracesDrawer from './dashboard/MonitorTracesDrawer.vue';
 import MonitorDiagnosticsDrawer from './dashboard/MonitorDiagnosticsDrawer.vue';
 
@@ -50,6 +53,7 @@ interface Props {
 const props = defineProps<Props>();
 const router = useRouter();
 const authStore = useAuthStore();
+const tabStore = useTabStore();
 
 const mode = computed<'overview' | 'monitor' | 'history'>(() => {
   const m = String(props.conf?.mode || 'overview').toLowerCase();
@@ -62,7 +66,7 @@ const subtitle = computed(() => String(props.conf?.subtitle || ''));
 const meta = computed<Record<string, any>>(() =>
   props.conf?.meta && typeof props.conf.meta === 'object' ? props.conf.meta : {}
 );
-const currentUserName = computed(() => String((authStore.userInfo as any)?.UserName || '管理员'));
+const currentUserName = computed(() => String(authStore.userInfo.NickName || authStore.userInfo.UserName || '管理员'));
 
 const greetingText = computed(() => {
   const hr = new Date().getHours();
@@ -215,17 +219,11 @@ const overviewKpis = computed(() =>
     showServerMetrics.value
   )
 );
+const businessKpis = computed(() => buildBusinessKpis(overviewData.value.stats));
 const monitorKpis = computed(() => buildMonitorKpis(todayData.value));
 const historyKpis = computed(() => buildHistoryKpis(historyData.value));
 
-const QUICK_LINK_PALETTE = [
-  { color: 'rgb(var(--primary-color))', bg: 'rgba(var(--primary-color), 0.1)' },
-  { color: '#0284c7', bg: 'rgba(2, 132, 199, 0.1)' },
-  { color: '#16a34a', bg: 'rgba(22, 163, 74, 0.1)' },
-  { color: '#d97706', bg: 'rgba(217, 119, 6, 0.1)' },
-  { color: '#7c3aed', bg: 'rgba(124, 58, 237, 0.1)' },
-  { color: '#e11d48', bg: 'rgba(225, 29, 72, 0.1)' }
-];
+const quickLinkStyle = { color: 'var(--zan-accent)', bg: 'var(--zan-active)' };
 
 const monitorUrl = computed(() => String(props.conf?.monitorUrl || '').trim());
 const docsUrl = computed(() => String(props.conf?.docsUrl || '').trim());
@@ -235,34 +233,33 @@ const quickLinks = computed<QuickLinkItem[]>(() => {
   const rawList = Array.isArray(props.conf?.quickLinks) ? props.conf.quickLinks : [];
   if (rawList.length > 0) {
     return rawList
-      .map((item: any, idx: number) => {
-        const pal = QUICK_LINK_PALETTE[idx % QUICK_LINK_PALETTE.length];
+      .map((item: any) => {
         return {
           label: String(item?.label || item?.title || ''),
-          desc: String(item?.desc || item?.group || '快捷入口'),
+          desc: String(item?.desc || item?.group || ''),
           icon: String(item?.icon || 'mdi:view-grid-outline'),
-          color: String(item?.color || pal.color),
-          bg: String(item?.bg || pal.bg),
+          color: String(item?.color || quickLinkStyle.color),
+          bg: String(item?.bg || quickLinkStyle.bg),
           path: String(item?.path || '').trim()
         };
       })
       .filter((item: QuickLinkItem) => Boolean(item.path) && hasRoutePermission(item.path));
   }
   const currentPath = String(props.apiObj || '').split('?')[0];
+  const resumed = new Set(tabStore.resumeTabs.map(tab => tab.fullPath));
   const fallback: QuickLinkItem[] = [];
   for (const r of router.getRoutes()) {
     if (fallback.length >= 6) break;
     const p = String(r.path || '').trim();
     const meta = (r.meta || {}) as Record<string, any>;
-    if (!p || p === currentPath || meta.hideInMenu || meta.constant || r.children?.length) continue;
+    if (!p || p === currentPath || resumed.has(p) || meta.hideInMenu || meta.constant || r.children?.length) continue;
     if (!meta.title) continue;
-    const pal = QUICK_LINK_PALETTE[fallback.length % QUICK_LINK_PALETTE.length];
     fallback.push({
       label: String(meta.title),
-      desc: '快捷入口',
+      desc: '',
       icon: String(meta.icon || 'mdi:view-grid-outline'),
-      color: pal.color,
-      bg: pal.bg,
+      color: quickLinkStyle.color,
+      bg: quickLinkStyle.bg,
       path: p
     });
   }
@@ -780,8 +777,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="dynamic-dashboard-page h-full flex flex-col gap-3 overflow-auto p-1">
-    <!-- Commercial Hero Header Banner -->
-    <div class="dash-hero">
+    <div class="zan-page-heading dash-hero">
       <div class="dash-hero-left">
         <div class="dash-hero-icon">
           <SvgIcon
@@ -816,7 +812,7 @@ onBeforeUnmount(() => {
             </NTag>
           </div>
           <p class="dash-hero-sub">
-            {{ subtitle || '系统运行态势、实时吞吐与近期安全活动总览' }}
+            {{ subtitle || (mode === 'overview' ? title : '系统运行态势与请求分析') }}
           </p>
         </div>
       </div>
@@ -871,55 +867,16 @@ onBeforeUnmount(() => {
     <NSpin :show="loading">
       <!-- OVERVIEW MODE -->
       <template v-if="mode === 'overview'">
-        <!-- Commercial Gradient KPI Cards (server metrics only when authorized; business KPIs unified when scoped) -->
-        <div
-          v-if="overviewKpis.length > 0"
-          class="grid grid-cols-1 gap-3"
-          :class="
-            showServerMetrics
-              ? 'md:grid-cols-3 sm:grid-cols-2 xl:grid-cols-5'
-              : overviewKpis.length <= 3
-                ? 'sm:grid-cols-2 lg:grid-cols-3'
-                : overviewKpis.length === 4
-                  ? 'sm:grid-cols-2 lg:grid-cols-4'
-                  : 'sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-5'
-          "
-        >
-          <div
-            v-for="card in overviewKpis"
-            :key="card.key"
-            class="kpi-gradient-card"
-            :style="{ backgroundImage: card.gradient }"
-          >
-            <div class="kpi-glow" />
-            <div class="kpi-top">
-              <span class="kpi-label">{{ card.label }}</span>
-              <span v-if="card.badgeText" class="kpi-badge">{{ card.badgeText }}</span>
-            </div>
-            <div class="kpi-middle">
-              <div class="kpi-icon-wrap">
-                <SvgIcon :icon="card.icon" class="text-22px" />
-              </div>
-              <div class="kpi-value tabular-nums">{{ card.value }}</div>
-            </div>
-            <div class="kpi-foot">{{ card.subText }}</div>
-          </div>
-        </div>
+        <DashboardMetrics :cards="overviewKpis" :allowed-paths="authorizedPaths" />
 
-        <!-- Extra Business Hook Stats (shown below server metrics row when ops monitoring is enabled) -->
-        <div v-if="showServerMetrics && Array.isArray(overviewData.stats) && overviewData.stats.length" class="mt-3 grid grid-cols-2 gap-3 lg:grid-cols-4">
-          <div v-for="(st, idx) in overviewData.stats" :key="idx" class="metric-soft-card">
-            <div class="metric-soft-label">{{ st.label }}</div>
-            <div class="metric-soft-value tabular-nums">{{ st.value }}</div>
-          </div>
-        </div>
+        <DashboardMetrics v-if="showServerMetrics" class="mt-3" :cards="businessKpis" :allowed-paths="authorizedPaths" />
+        <ResumeWork class="mt-3" />
 
         <!-- Middle Analytical Cockpit: Live Traffic Chart (monitor-authorized only) + Quick Links -->
         <div v-if="showServerMetrics || quickLinks.length > 0" class="mt-3 grid grid-cols-1 gap-3 lg:grid-cols-12">
           <NCard v-if="showServerMetrics" size="small" class="panel-card lg:col-span-8" :bordered="false">
             <template #header>
               <div class="flex items-center gap-2">
-                <span class="panel-accent-dot" style="background: rgb(var(--primary-color))" />
                 <span class="font-semibold">实时请求吞吐与延迟趋势</span>
               </div>
             </template>
@@ -950,8 +907,7 @@ onBeforeUnmount(() => {
           >
             <template #header>
               <div class="flex items-center gap-2">
-                <span class="panel-accent-dot" style="background: #10b981" />
-                <span class="font-semibold">{{ showServerMetrics ? '服务健康与快捷入口' : '常用快捷入口' }}</span>
+                <span class="font-semibold">{{ showServerMetrics ? (quickLinks.length ? '服务健康与快捷入口' : '服务健康') : '快捷入口' }}</span>
               </div>
             </template>
 
@@ -989,8 +945,9 @@ onBeforeUnmount(() => {
                 </span>
                 <span class="quick-text">
                   <span class="quick-label">{{ item.label }}</span>
-                  <span class="quick-desc">{{ item.desc }}</span>
+                  <span v-if="item.desc" class="quick-desc">{{ item.desc }}</span>
                 </span>
+                <icon-lucide-arrow-up-right class="ml-auto shrink-0 opacity-60" />
               </button>
             </div>
           </NCard>
@@ -1000,7 +957,6 @@ onBeforeUnmount(() => {
         <NCard size="small" class="panel-card mt-3" :bordered="false">
           <template #header>
             <div class="flex items-center gap-2">
-              <span class="panel-accent-dot" style="background: #0ea5e9" />
               <span class="font-semibold">最近登录记录</span>
             </div>
           </template>
@@ -1017,6 +973,7 @@ onBeforeUnmount(() => {
           </template>
           <NDataTable
             size="small"
+            :scroll-x="720"
             :columns="loginColumns"
             :data="Array.isArray(overviewData.logins) ? overviewData.logins : []"
             :bordered="false"
@@ -1026,27 +983,7 @@ onBeforeUnmount(() => {
 
       <!-- MONITOR MODE -->
       <template v-else-if="mode === 'monitor'">
-        <div class="grid grid-cols-1 gap-3 lg:grid-cols-4 sm:grid-cols-2">
-          <div
-            v-for="card in monitorKpis"
-            :key="card.key"
-            class="kpi-gradient-card"
-            :style="{ backgroundImage: card.gradient }"
-          >
-            <div class="kpi-glow" />
-            <div class="kpi-top">
-              <span class="kpi-label">{{ card.label }}</span>
-              <span v-if="card.badgeText" class="kpi-badge">{{ card.badgeText }}</span>
-            </div>
-            <div class="kpi-middle">
-              <div class="kpi-icon-wrap">
-                <SvgIcon :icon="card.icon" class="text-22px" />
-              </div>
-              <div class="kpi-value tabular-nums">{{ card.value }}</div>
-            </div>
-            <div class="kpi-foot">{{ card.subText }}</div>
-          </div>
-        </div>
+        <DashboardMetrics :cards="monitorKpis" :allowed-paths="authorizedPaths" />
 
         <div class="mt-3 grid grid-cols-1 gap-3 lg:grid-cols-2">
           <NCard size="small" class="panel-card" :bordered="false" title="实时吞吐与响应延迟（SSE）">
@@ -1127,26 +1064,7 @@ onBeforeUnmount(() => {
           </div>
         </NCard>
 
-        <div class="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3 sm:grid-cols-2 xl:grid-cols-5">
-          <div
-            v-for="card in historyKpis"
-            :key="card.key"
-            class="kpi-gradient-card"
-            :style="{ backgroundImage: card.gradient }"
-          >
-            <div class="kpi-glow" />
-            <div class="kpi-top">
-              <span class="kpi-label">{{ card.label }}</span>
-            </div>
-            <div class="kpi-middle">
-              <div class="kpi-icon-wrap">
-                <SvgIcon :icon="card.icon" class="text-22px" />
-              </div>
-              <div class="kpi-value tabular-nums">{{ card.value }}</div>
-            </div>
-            <div class="kpi-foot">{{ card.subText }}</div>
-          </div>
-        </div>
+        <DashboardMetrics class="mt-3" :cards="historyKpis" :allowed-paths="authorizedPaths" />
 
         <NCard size="small" class="panel-card mt-3" :bordered="false" title="历史吞吐与延迟趋势">
           <div ref="historyChartEl" class="min-h-260px w-full" />
@@ -1204,44 +1122,18 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px 18px;
-  border-radius: 12px;
-  border: 1px solid rgba(99, 102, 241, 0.16);
-  background: linear-gradient(120deg, rgba(99, 102, 241, 0.08) 0%, rgba(14, 165, 233, 0.05) 55%, rgba(16, 185, 129, 0.05) 100%);
 }
-
-.dash-hero-left {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-}
-
+.dash-hero-left { display: flex; align-items: center; gap: 12px; }
 .dash-hero-icon {
+  display: grid;
+  place-items: center;
   width: 44px;
   height: 44px;
-  border-radius: 12px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #fff;
-  background: linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%);
-  box-shadow: 0 6px 14px rgba(79, 70, 229, 0.28);
-  flex-shrink: 0;
+  flex: none;
+  border-radius: var(--zan-radius);
+  color: var(--zan-accent);
+  background: var(--zan-active);
 }
-
-.dash-hero-title {
-  margin: 0;
-  font-size: 17px;
-  font-weight: 700;
-  letter-spacing: -0.01em;
-}
-
-.dash-hero-sub {
-  margin: 3px 0 0;
-  font-size: 12px;
-  opacity: 0.68;
-}
-
 .live-pill {
   display: inline-flex;
   align-items: center;
@@ -1283,136 +1175,11 @@ onBeforeUnmount(() => {
   }
 }
 
-.kpi-gradient-card {
-  position: relative;
-  overflow: hidden;
-  border-radius: 12px;
-  padding: 15px 16px 13px;
-  color: #fff;
-  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.08);
-  transition: transform 0.2s ease, box-shadow 0.2s ease;
-}
-
-.kpi-gradient-card:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 10px 22px rgba(15, 23, 42, 0.14);
-}
-
-.kpi-glow {
-  position: absolute;
-  right: -24px;
-  top: -28px;
-  width: 108px;
-  height: 108px;
-  border-radius: 999px;
-  background: radial-gradient(circle, rgba(255, 255, 255, 0.26) 0%, rgba(255, 255, 255, 0) 70%);
-  pointer-events: none;
-}
-
-.kpi-top {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.kpi-label {
-  font-size: 13px;
-  font-weight: 500;
-  opacity: 0.92;
-}
-
-.kpi-badge {
-  font-size: 11px;
-  padding: 1px 8px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.2);
-  backdrop-filter: blur(4px);
-}
-
-.kpi-middle {
-  position: relative;
-  margin-top: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.kpi-icon-wrap {
-  width: 38px;
-  height: 38px;
-  border-radius: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: rgba(255, 255, 255, 0.2);
-  flex-shrink: 0;
-}
-
-.kpi-value {
-  font-size: 25px;
-  font-weight: 700;
-  line-height: 1.15;
-  letter-spacing: -0.02em;
-  font-variant-numeric: tabular-nums;
-  text-align: right;
-  white-space: nowrap;
-}
-
-.kpi-foot {
-  position: relative;
-  margin-top: 10px;
-  padding-top: 8px;
-  border-top: 1px solid rgba(255, 255, 255, 0.18);
-  font-size: 11.5px;
-  opacity: 0.88;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.metric-soft-card {
-  padding: 12px 14px;
-  border-radius: 10px;
-  border: 1px solid var(--n-border-color, rgba(148, 163, 184, 0.24));
-  border-left: 3px solid rgb(var(--primary-color));
-  background: var(--n-card-color, rgb(var(--container-bg-color)));
-  color: rgb(var(--base-text-color));
-}
-
-:global(.dark) .metric-soft-card {
-  background: rgb(var(--container-bg-color));
-  border-color: rgba(255, 255, 255, 0.12);
-  border-left-color: rgb(var(--primary-color));
-}
-
-.metric-soft-label {
-  font-size: 12px;
-  opacity: 0.68;
-}
-
-.metric-soft-value {
-  margin-top: 4px;
-  font-size: 20px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-}
-
 .panel-card {
-  border-radius: 12px;
-  border: 1px solid var(--n-border-color, rgba(148, 163, 184, 0.22));
-  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.03);
+  border: 1px solid var(--zan-line);
+  border-radius: var(--zan-radius);
 }
-
-.panel-accent-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 999px;
-  display: inline-block;
-}
-
+.panel-card :deep(.n-card-header__main) { font-size: 15px; font-weight: 600; }
 .health-box {
   padding: 10px 12px;
   border-radius: 10px;
@@ -1422,37 +1189,22 @@ onBeforeUnmount(() => {
 
 .quick-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
   gap: 8px;
 }
-
 .quick-item {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 9px 10px;
-  border-radius: 10px;
-  border: 1px solid var(--n-border-color, rgba(148, 163, 184, 0.24));
-  background: var(--n-card-color, rgb(var(--container-bg-color)));
-  color: var(--n-text-color, inherit);
+  padding: 10px;
+  border-radius: var(--zan-radius);
   text-align: left;
-  cursor: pointer;
-  transition: border-color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
+  background: var(--zan-subtle);
 }
-
-:global(.dark) .quick-item {
-  background: rgb(var(--container-bg-color));
-  border-color: rgba(255, 255, 255, 0.12);
-}
-
-.quick-item:hover {
-  border-color: rgba(var(--primary-color), 0.45);
-  transform: translateY(-1px);
-  box-shadow: 0 4px 10px rgba(var(--primary-color), 0.1);
-}
+.quick-item:hover { background: var(--zan-active); color: var(--zan-accent); }
 
 .quick-item:focus-visible {
-  outline: 2px solid rgba(var(--primary-color), 0.5);
+  outline: 2px solid var(--zan-accent);
   outline-offset: 2px;
 }
 

@@ -6,7 +6,6 @@
 import type { RouteRecordRaw, RouteComponent } from 'vue-router';
 import type { ElegantConstRoute } from '@elegant-router/vue';
 import type { RouteMap, RouteKey, RoutePath } from '@elegant-router/types';
-import { defineComponent } from 'vue';
 
 /**
  * transform elegant const routes to vue routes
@@ -102,26 +101,9 @@ function transformElegantRouteToVueRoute(
           return comp;
         }
         
-        // 使用 defineComponent 包装并设置 name
         if (comp && typeof comp === 'object') {
-          const setupFn =
-            typeof comp.setup === 'function'
-              ? comp.setup
-              : typeof comp.__sfc_setup === 'function'
-                ? comp.__sfc_setup
-                : undefined;
-
-          return defineComponent({
-            name,
-            ...(setupFn ? { setup: setupFn } : {}),
-            ...(comp.props ? { props: comp.props } : {}),
-            ...(comp.emits ? { emits: comp.emits } : {}),
-            ...(comp.components ? { components: comp.components } : {}),
-            ...(comp.directives ? { directives: comp.directives } : {}),
-            ...(comp.inheritAttrs !== undefined ? { inheritAttrs: comp.inheritAttrs } : {}),
-            ...(comp.expose ? { expose: comp.expose } : {}),
-            ...(comp.render ? { render: comp.render } : {})
-          });
+          // Keep the compiled SFC metadata (notably its scoped CSS id) on each cached route.
+          return { ...comp, name };
         }
         
         return comp;

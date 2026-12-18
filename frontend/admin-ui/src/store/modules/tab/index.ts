@@ -42,6 +42,12 @@ export const useTabStore = defineStore(SetupStoreId.Tab, () => {
   /** Get all tabs */
   const allTabs = computed(() => getAllTabs(tabs.value, homeTab.value));
 
+  const resumeTabs = computed(() => {
+    const menuPaths = new Set(routeStore.searchMenus.map(item => item.routePath));
+    const current = router.currentRoute.value.path;
+    return allTabs.value.filter(tab => tab.routePath !== current && menuPaths.has(tab.routePath)).slice(-6);
+  });
+
   /** Active tab id */
   const activeTabId = ref<string>('');
 
@@ -450,6 +456,7 @@ export const useTabStore = defineStore(SetupStoreId.Tab, () => {
   return {
     /** All tabs */
     tabs: allTabs,
+    resumeTabs,
     activeTabId,
     homeTab,
     /** Dynamic cache list for KeepAlive - based on current open tabs */

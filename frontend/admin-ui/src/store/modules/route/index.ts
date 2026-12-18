@@ -1,4 +1,4 @@
-import { computed, ref, shallowRef } from 'vue';
+import { computed, ref, shallowRef, watch } from 'vue';
 import type { RouteRecordRaw } from 'vue-router';
 import { defineStore } from 'pinia';
 import { useBoolean } from '@sa/hooks';
@@ -71,6 +71,17 @@ export const useRouteStore = defineStore(SetupStoreId.Route, () => {
   /** Global menus */
   const menus = ref<App.Global.Menu[]>([]);
   const searchMenus = computed(() => transformMenuToSearchMenus(menus.value));
+
+  // Keep only menu keys in memory. Never retain search terms, record ids or query strings.
+  const recentKeys = ref<string[]>([]);
+  const recentMenus = computed(() => recentKeys.value.flatMap(key => {
+    const menu = searchMenus.value.find(item => item.key === key);
+    return menu && key !== router.currentRoute.value.name ? [menu] : [];
+  }));
+  watch(() => router.currentRoute.value.name, name => {
+    if (typeof name !== 'string' || !searchMenus.value.some(menu => menu.key === name)) return;
+    recentKeys.value = [name, ...recentKeys.value.filter(key => key !== name)].slice(0, 9);
+  });
 
   /** Get global menus */
   function getGlobalMenus(routes: ElegantConstRoute[]) {
@@ -375,6 +386,8 @@ export const useRouteStore = defineStore(SetupStoreId.Route, () => {
     routeHome,
     menus,
     searchMenus,
+    recentKeys,
+    recentMenus,
     updateGlobalMenusByLocale,
     cacheRoutes,
     breadcrumbs,

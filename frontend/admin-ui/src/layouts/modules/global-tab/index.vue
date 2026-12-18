@@ -90,7 +90,7 @@ function scrollByClientX(clientX: number) {
     const rightX = maxScrollX - leftX;
     const update = deltaX > 0 ? Math.max(-deltaX, rightX) : Math.min(-deltaX, -leftX);
 
-    scrollBy(update, 0, 300);
+    scrollBy(update, 0, window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 180);
   }
 }
 
@@ -234,10 +234,15 @@ init();
             v-for="tab in tabStore.tabs"
             :key="tab.id"
             :[TAB_DATA_ID]="tab.id"
+            role="link"
+            tabindex="0"
+            :aria-current="tab.id === tabStore.activeTabId ? 'page' : undefined"
+            @keydown.enter.self="tabStore.switchRouteByTab(tab)"
+            @keydown.delete.self="!tabStore.isTabRetain(tab.id) && handleCloseTab(tab)"
             :mode="themeStore.tab.mode"
             :dark-mode="themeStore.darkMode"
             :active="tab.id === tabStore.activeTabId"
-            :active-color="themeStore.themeColor"
+            :active-color="themeStore.themeColors.primary"
             :closable="!tabStore.isTabRetain(tab.id)"
             @pointerdown="switchTab($event, tab)"
             @mousedown="handleMousedown($event, tab)"

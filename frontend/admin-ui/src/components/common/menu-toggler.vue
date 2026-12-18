@@ -1,5 +1,4 @@
 <script lang="ts" setup>
-import { computed } from 'vue';
 import { $t } from '@/locales';
 
 defineOptions({ name: 'MenuToggler' });
@@ -12,41 +11,24 @@ interface Props {
   zIndex?: number;
 }
 
-const props = withDefaults(defineProps<Props>(), {
+withDefaults(defineProps<Props>(), {
   arrowIcon: false,
   zIndex: 98
 });
 
-type NumberBool = 0 | 1;
-
-const icon = computed(() => {
-  const icons: Record<NumberBool, Record<NumberBool, string>> = {
-    0: {
-      0: 'line-md:menu-fold-left',
-      1: 'line-md:menu-fold-right'
-    },
-    1: {
-      0: 'ph-caret-double-left-bold',
-      1: 'ph-caret-double-right-bold'
-    }
-  };
-
-  const arrowIcon = Number(props.arrowIcon || false) as NumberBool;
-
-  const collapsed = Number(props.collapsed || false) as NumberBool;
-
-  return icons[arrowIcon][collapsed];
-});
 </script>
 
 <template>
   <ButtonIcon
-    :key="String(collapsed)"
+    :aria-expanded="!collapsed"
     :tooltip-content="collapsed ? $t('icon.expand') : $t('icon.collapse')"
     tooltip-placement="bottom-start"
     :z-index="zIndex"
   >
-    <SvgIcon :icon="icon" />
+    <icon-lucide-chevrons-right v-if="arrowIcon && collapsed" />
+    <icon-lucide-chevrons-left v-else-if="arrowIcon" />
+    <icon-lucide-panel-left-open v-else-if="collapsed" />
+    <icon-lucide-panel-left-close v-else />
   </ButtonIcon>
 </template>
 

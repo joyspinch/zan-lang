@@ -16,6 +16,7 @@ import {
 import {
   buildLiveSeriesRows,
   buildOverviewKpis,
+  metricTarget,
   computeLatencyGrade,
   computeSuccessRatePct,
   fmtDurUs,
@@ -107,6 +108,33 @@ test('monitor-formatters formats durations, uptimes, latency grades, series, and
   const kpis = buildOverviewKpis({ requests: 500, errors: 0, avg: '12 ms', users: 10 }, 60000, true, 100, '响应极快');
   assert.equal(kpis.length, 5);
   assert.equal(kpis[3].value, '00:01:00');
+});
+
+test('cached views preserve scoped styles and keep route names independent', async () => {
+  const { transformElegantRoutesToVueRoutes } = await import('../../router/elegant/transform');
+  const view = { name: 'Shared', __scopeId: 'data-v-test', render() {} };
+  const routes = transformElegantRoutesToVueRoutes(
+    ['orders', 'accounts'].map(name => ({ name, path: `/${name}`, component: 'layout.base$view.vlist' })),
+    { base: {} },
+    { vlist: async () => view }
+  );
+  const views = await Promise.all(routes.map(route => route.children[0].component()));
+  assert.deepEqual(views.map(item => item.name), ['/orders', '/accounts']);
+  assert.ok(views.every(item => item.__scopeId === view.__scopeId && item.render === view.render));
+  assert.equal(view.name, 'Shared');
+});
+
+test('business metrics retain zero counts and drill down only to registered routes', () => {
+  const stats = [{ label: '待审核', value: 0, path: '/admin/review?state=pending', tone: 'warning' }];
+  const cards = buildOverviewKpis({ showUsersCard: false, stats }, 0, false, 100, '', false);
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].value, 0);
+  assert.equal(cards[0].tone, 'warning');
+  const allowed = new Set(['/admin/review']);
+  assert.equal(metricTarget(cards[0].path, allowed), stats[0].path);
+  for (const path of [undefined, '', '/admin/hidden', '//example.com', 'https://example.com']) {
+    assert.equal(metricTarget(path, allowed), undefined);
+  }
 });
 
 test('api-docs-parser parses OpenAPI schemas, text params, sections, and cURL previews', () => {

@@ -17,13 +17,9 @@ import {
   NButton,
   NCheckbox,
   NCheckboxGroup,
-  NCollapse,
-  NCollapseItem,
   NDropdown,
   NForm,
   NFormItem,
-  NGi,
-  NGrid,
   NPagination,
   NPopover,
   NRadioButton,
@@ -31,7 +27,7 @@ import {
   NSpace,
   NTag
 } from 'naive-ui';
-import { LAYOUT_SCROLL_EL_ID } from '@sa/materials';
+import { useElementSize } from '@vueuse/core';
 import type { CellRendererParams, ColumnDef, GridApi, GridContextMenuContext } from 'zan-grid';
 import { Grid } from 'zan-grid';
 import { fieldAsync, getListAsync, listConfAsync } from '@/service/api/common';
@@ -137,14 +133,17 @@ const LegacyIconEditor = markRaw(LegacyIconCellEditor);
 const gridRef = ref<GridApi | null>(null);
 const formRef = ref<any>(null);
 const tableMainRef = ref<HTMLElement | null>(null);
-const paginationRef = ref<HTMLElement | null>(null);
 
 const loading = ref(false);
 const rows = shallowRef<any[]>([]);
 const inferredColumnTypes = shallowRef<Record<string, ColumnDef['type']>>({});
 const total = ref(0);
 const currentPage = ref(1);
-const searchExpanded = ref<string[]>(['1']);
+const searchExpanded = ref(false);
+const listError = ref('');
+const { width: tableWidth, height: tableHeight } = useElementSize(tableMainRef);
+const compact = computed(() => tableWidth.value < 700);
+const visibleFilterCount = computed(() => compact.value ? 1 : tableWidth.value < 1040 ? 2 : 3);
 const tabs = ref<any[]>([]);
 const tabMode = ref<'pages' | 'tags'>('tags');
 const activeApiObj = ref('');
@@ -165,7 +164,6 @@ const leftPanel = ref<LeftPanelSpec | null>(null);
 const leftPanelRef = ref<InstanceType<typeof LeftMasterPanel> | null>(null);
 const leftPanelSelectedValue = ref<string | number | null>(null);
 const columnPopoverVisible = ref(false);
-const tableMainHeight = ref(0);
 
 const params = reactive<Record<string, any>>({});
 const conf = reactive({
@@ -199,13 +197,12 @@ const pageSizesArray = computed(() =>
     .filter(item => !Number.isNaN(item))
 );
 
-const gridHeight = computed(() => {
-  if (tableMainHeight.value > 0) {
-    return `${tableMainHeight.value}px`;
-  }
-
-  return '100%';
-});
+const gridHeight = computed(() => tableHeight.value ? `${Math.floor(tableHeight.value)}px` : '100%');
+const moreFilters = computed(() => formItems.value.slice(visibleFilterCount.value));
+const hiddenFilterNames = computed(() => moreFilters.value.filter(item => {
+  const value = params[item.Field || item.field];
+  return Array.isArray(value) ? value.length > 0 : value != null && value !== '';
+}).map(item => item.Name || item.label || item.Field || item.field));
 
 const isPageTabs = computed(() => tabMode.value === 'pages');
 const activeTabKey = computed(() => (isPageTabs.value ? activePageTab.value : String(params.tab || '')));
@@ -297,52 +294,6 @@ const resolveTabMode = (data: any): 'pages' | 'tags' => {
   return Array.isArray(data?.Tabs) && data.Tabs.length > 0 && (!Array.isArray(data?.Columns) || data.Columns.length === 0)
     ? 'pages'
     : 'tags';
-};
-
-let tableMainResizeObserver: ResizeObserver | null = null;
-let resizeRafId: number | null = null;
-
-const cancelScheduledResize = () => {
-  if (resizeRafId !== null) {
-    window.cancelAnimationFrame(resizeRafId);
-    resizeRafId = null;
-  }
-};
-
-const syncTableMainHeight = () => {
-  if (isUnmounted || !isPageActive) return;
-  const tableMainRect = tableMainRef.value?.getBoundingClientRect();
-  if (!tableMainRect || (tableMainRect.width === 0 && tableMainRect.height === 0)) return;
-
-  const modalBodyEl = props.embedded
-    ? (tableMainRef.value?.closest('.zan-subtable-modal-body') as HTMLElement | null)
-    : null;
-  const layoutScrollEl = modalBodyEl ? null : document.querySelector<HTMLElement>(`#${LAYOUT_SCROLL_EL_ID}`);
-  const viewportBottom =
-    modalBodyEl?.getBoundingClientRect().bottom || layoutScrollEl?.getBoundingClientRect().bottom || window.innerHeight;
-  const layoutContentEl = modalBodyEl
-    ? null
-    : (tableMainRef.value?.closest('.flex-grow.bg-layout.transition-300') as HTMLElement | null) || null;
-  const layoutContentBottomInset = modalBodyEl
-    ? 14
-    : layoutContentEl
-      ? Math.ceil(parseFloat(getComputedStyle(layoutContentEl).paddingBottom || '0'))
-      : 8;
-  const paginationHeight = conf.showPages ? Math.ceil(paginationRef.value?.getBoundingClientRect().height || 0) : 0;
-  const nextHeight = Math.max(180, Math.floor(viewportBottom - tableMainRect.top - paginationHeight - layoutContentBottomInset));
-
-  if (nextHeight !== tableMainHeight.value) {
-    tableMainHeight.value = nextHeight;
-  }
-};
-
-const scheduleSyncTableMainHeight = () => {
-  if (isUnmounted || !isPageActive) return;
-  if (resizeRafId !== null) return;
-  resizeRafId = window.requestAnimationFrame(() => {
-    resizeRafId = null;
-    syncTableMainHeight();
-  });
 };
 
 const fallbackRowIds = new WeakMap<object, string>();
@@ -526,23 +477,18 @@ const visibleToolbarTools = computed<any[]>(() =>
   (tools.value || []).filter(item => !item.Tabs || item.Tabs.length === 0 || item.Tabs.includes(activeTabKey.value))
 );
 
-// Keep toolbar clean: always show primary non-row buttons + up to 2 key row buttons; collapse extra row actions into "更多操作"
-const primaryToolbarTools = computed<any[]>(() => {
-  const all = visibleToolbarTools.value;
-  if (all.length <= 4) return all;
-  const nonRow = all.filter(it => !isToolNeedRow(it));
-  const rowOnly = all.filter(it => isToolNeedRow(it));
-  const prioritizedRow = [...rowOnly].sort((a, b) => {
-    const score = (x: any) => {
-      const n = String(x.Name || '');
-      if (/^编辑/.test(n)) return 1;
-      if (/^删除|^移出/.test(n)) return 2;
-      return 10;
-    };
-    return score(a) - score(b);
-  });
-  return [...nonRow, ...prioritizedRow.slice(0, 2)];
+// Keep row commands reachable in the overflow menu until a selection makes them relevant.
+const primaryToolbarTools = computed(() => {
+  const tools = visibleToolbarTools.value;
+  const general = tools.filter(item => !isToolNeedRow(item));
+  const selected = selectedRowCount.value ? tools.filter(isToolNeedRow) : [];
+  return [...selected, ...general].slice(0, compact.value ? 2 : 4);
 });
+
+function clearSelection() {
+  gridRef.value?.setSelectedRows([]);
+  selectedRowCount.value = 0;
+}
 
 const overflowToolbarTools = computed<any[]>(() => {
   const primarySet = new Set(primaryToolbarTools.value);
@@ -563,17 +509,19 @@ const handleOverflowToolbarSelect = (key: string | number) => {
   openActionLayer(item.Action, item);
 };
 
-const handleFilterFieldChange = (item: any) => {
-  if (isInstantFilterType(item?.Type || item?.type)) {
-    currentPage.value = 1;
-    refresh();
-  }
-};
-
-const handleFilterInputClear = () => {
+function queryList(event?: KeyboardEvent) {
+  if (event?.isComposing || event?.keyCode === 229) return;
   currentPage.value = 1;
-  refresh();
-};
+  getData();
+}
+
+function handleFilterFieldChange(item: any) {
+  if (isInstantFilterType(item.Type || item.type)) queryList();
+}
+
+function handleFilterInputClear(item: any) {
+  if (!isInstantFilterType(item.Type || item.type)) nextTick(() => queryList());
+}
 
 const getSelection = () => gridRef.value?.getSelectedRows() || [];
 const resolvedFilterStrategyProvider = computed(() => props.filterStrategyProvider || defaultFilterStrategyProvider);
@@ -982,11 +930,13 @@ const getData = async () => {
     const res: any = await getListAsync(conf.Local, apiObj, requestData, controller.signal);
     if (isUnmounted || seq !== dataRequestSeq || controller.signal.aborted) return;
 
+    if (res?.error) throw res.error;
     const responseData = res?.data ?? {};
     const data = Array.isArray(responseData)
       ? responseData
       : responseData.data ?? responseData.Data ?? responseData.rows ?? responseData.items ?? [];
 
+    listError.value = '';
     syncRows(data);
     total.value = responseData.total ?? responseData.Count ?? responseData.count ?? data.length;
     if (Array.isArray(responseData.summary) || Array.isArray(responseData.Summary)) {
@@ -1000,7 +950,10 @@ const getData = async () => {
     emit('dataReload', data);
   } catch (error: any) {
     if (error?.code === 'ERR_CANCELED' || controller.signal.aborted) return;
-    console.error('获取数据失败:', error);
+    if (isUnmounted || seq !== dataRequestSeq) return;
+    listError.value = error?.response?.data?.msg || error?.message || '请检查网络后重试';
+    syncRows([]);
+    total.value = 0;
   } finally {
     if (seq === dataRequestSeq) {
       clearLoadingDelayTimer();
@@ -1065,6 +1018,7 @@ const loadTableConf = async (
   columnPresets.value = normalized.columnPresets;
   headerCharts.value = normalized.charts;
   leftPanel.value = normalized.leftPanel;
+  searchExpanded.value = false;
   formItems.value = normalized.filters;
   rightFormItems.value = normalized.filterRight;
   columnConfigs.value = normalized.columns;
@@ -1139,9 +1093,6 @@ const navigateToApiObj = async (
   if (!leftPanel.value) {
     await getData();
   }
-  if (isUnmounted || currentNav !== navSeq) return;
-  await nextTick();
-  syncTableMainHeight();
 };
 
 const handleCustomContextMenuItemClick = async (key: string, context: GridContextMenuContext) => {
@@ -1226,18 +1177,13 @@ const switchPageTab = async (tabIndex: string, overrideParams?: Record<string, a
 
 const reset = () => {
   formRef.value?.restoreValidation?.();
-  Object.keys(params).forEach(key => {
-    params[key] = undefined;
-  });
-  if (tabs.value.length > 0) {
-    const firstTab = tabs.value[0];
-    const initialVal = getTabIndex(firstTab);
-    const field = getTabField(firstTab);
-    params[field] = initialVal;
-    params.tab = initialVal;
+  for (const item of [...formItems.value, ...rightFormItems.value]) {
+    const field = item.Field || item.field;
+    if (field && field !== leftPanel.value?.paramField && (!tabs.value.length || field !== activeTabField.value)) {
+      delete params[field];
+    }
   }
-  currentPage.value = 1;
-  getData();
+  queryList();
 };
 
 const handleSortChange = (sortModel: Array<{ field: string; sort: string }>) => {
@@ -1328,33 +1274,6 @@ let isUnmounted = false;
 
 onMounted(() => {
   isUnmounted = false;
-  nextTick(() => {
-    if (isUnmounted) return;
-    syncTableMainHeight();
-
-    if (typeof ResizeObserver !== 'undefined' && tableMainRef.value) {
-      tableMainResizeObserver = new ResizeObserver(() => {
-        scheduleSyncTableMainHeight();
-      });
-
-      tableMainResizeObserver.observe(tableMainRef.value);
-
-      const modalBodyEl = props.embedded
-        ? (tableMainRef.value?.closest('.zan-subtable-modal-body') as HTMLElement | null)
-        : null;
-      const layoutScrollEl = modalBodyEl ? null : document.querySelector<HTMLElement>(`#${LAYOUT_SCROLL_EL_ID}`);
-      if (paginationRef.value) {
-        tableMainResizeObserver.observe(paginationRef.value);
-      }
-      if (modalBodyEl) {
-        tableMainResizeObserver.observe(modalBodyEl);
-      } else if (layoutScrollEl) {
-        tableMainResizeObserver.observe(layoutScrollEl);
-      }
-    }
-  });
-
-  window.addEventListener('resize', scheduleSyncTableMainHeight);
   init();
 });
 
@@ -1373,7 +1292,6 @@ watch(
 
 onActivated(() => {
   isPageActive = true;
-  scheduleSyncTableMainHeight();
   if (pendingContextRefresh && !isUnmounted && (activeApiObj.value || props.apiObj)) {
     pendingContextRefresh = false;
     currentPage.value = 1;
@@ -1383,7 +1301,6 @@ onActivated(() => {
 
 onDeactivated(() => {
   isPageActive = false;
-  cancelScheduledResize();
   clearLoadingDelayTimer();
   dataAbortController?.abort();
   confAbortController?.abort();
@@ -1393,20 +1310,16 @@ onBeforeUnmount(() => {
   isUnmounted = true;
   isPageActive = false;
   clearLoadingDelayTimer();
-  cancelScheduledResize();
   dataAbortController?.abort();
   confAbortController?.abort();
   dataAbortController = null;
   confAbortController = null;
-  tableMainResizeObserver?.disconnect();
-  tableMainResizeObserver = null;
-  window.removeEventListener('resize', scheduleSyncTableMainHeight);
   clearLocalCaches();
 });
 </script>
 
 <template>
-  <div class="h-full flex min-h-0">
+  <div class="zan-table-page h-full flex min-h-0">
     <LeftMasterPanel
       v-if="leftPanel"
       ref="leftPanelRef"
@@ -1424,25 +1337,8 @@ onBeforeUnmount(() => {
       <span class="text-12px text-#888">{{ activeApiObj }}</span>
     </div>
 
-    <div
-      v-if="summaryCards.length > 0"
-      class="grid gap-10px mb-10px"
-      :class="
-        summaryCards.length >= 6
-          ? 'grid-cols-2 md:grid-cols-3 xl:grid-cols-6'
-          : summaryCards.length === 5
-            ? 'grid-cols-2 md:grid-cols-3 xl:grid-cols-5'
-            : summaryCards.length === 3
-              ? 'grid-cols-1 sm:grid-cols-3'
-              : 'grid-cols-2 sm:grid-cols-4'
-      "
-    >
-      <div
-        v-for="(card, idx) in summaryCards"
-        :key="idx"
-        class="summary-kpi-card"
-        :style="{ '--kpi-accent': ['rgb(var(--primary-color))', '#0ea5e9', '#7c3aed', '#16a34a'][idx % 4] }"
-      >
+    <div v-if="summaryCards.length && !listError" class="zan-summary">
+      <div v-for="(card, idx) in summaryCards" :key="idx" class="summary-kpi-card" :data-tone="card.tone">
         <div class="summary-kpi-label">{{ card.label }}</div>
         <div class="summary-kpi-value tabular-nums">
           {{ card.value }}<span v-if="card.suffix" class="summary-kpi-suffix">{{ card.suffix }}</span>
@@ -1451,75 +1347,48 @@ onBeforeUnmount(() => {
     </div>
 
     <HeaderChartStrip
-      v-if="headerCharts.length > 0"
+      v-if="headerCharts.length > 0 && !listError"
       :charts="headerCharts"
       :rows="rows"
       :columns="columnConfigs"
     />
 
-    <div v-if="formItems.length > 0 && formItems.length <= 3" class="zan-table-header zan-table-inline-filter">
-      <NForm ref="formRef" :model="params" inline label-placement="left" label-width="auto" :show-feedback="false" size="small" class="inline-filter-form">
+    <div v-if="formItems.length" class="zan-table-header">
+      <NForm ref="formRef" :model="params" label-placement="left" label-width="auto" :show-feedback="false" size="small" class="inline-filter-form" @submit.prevent>
         <NFormItem
-          v-for="item in formItems"
+          v-for="(item, idx) in formItems"
+          v-show="searchExpanded || idx < visibleFilterCount"
           :key="item.Field || item.field"
           :label="item.Name || item.label"
           :path="item.Field || item.field"
           class="inline-filter-item"
         >
           <component
-            :is="getFormComponent(item.Type)"
-            v-model:value="params[item.Field]"
+            :is="getFormComponent(item.Type || item.type)"
+            v-model:value="params[item.Field || item.field]"
             v-bind="getComponentProps(item)"
             size="small"
             :placeholder="getFilterPlaceholder(item)"
-            style="min-width: 170px; width: 190px"
+            class="w-full min-w-0"
             @update:value="handleFilterFieldChange(item)"
-            @clear="handleFilterInputClear"
-            @keyup.enter="refresh"
+            @clear="handleFilterInputClear(item)"
+            @keydown.enter="!isInstantFilterType(item.Type || item.type) && queryList($event)"
           />
         </NFormItem>
         <div class="inline-filter-actions">
-          <NButton size="small" type="primary" @click="refresh">查询</NButton>
-          <NButton size="small" @click="reset">重置</NButton>
+          <NButton size="small" type="primary" secondary :loading="loading" @click="queryList()">查询</NButton>
+          <NButton size="small" quaternary @click="reset">重置</NButton>
+          <NButton v-if="moreFilters.length" size="small" text :aria-expanded="searchExpanded" @click="searchExpanded = !searchExpanded">
+            {{ searchExpanded ? '收起筛选' : '更多筛选' }}
+            <span v-if="!searchExpanded && hiddenFilterNames.length">（{{ hiddenFilterNames.length }}）</span>
+            <icon-lucide-chevron-down class="ml-4px" :class="{ 'rotate-180': searchExpanded }" />
+          </NButton>
         </div>
       </NForm>
+      <div v-if="!searchExpanded && hiddenFilterNames.length" class="active-filters">
+        已填写的其他条件 · {{ hiddenFilterNames.join('、') }}
+      </div>
     </div>
-
-    <NCollapse v-else-if="formItems.length > 3" v-model:expanded-names="searchExpanded" class="zan-table-header">
-      <NCollapseItem name="1">
-        <template #header>
-          <div class="search-header">
-            <span class="search-title">搜索</span>
-          </div>
-        </template>
-
-        <div class="search-form-wrapper">
-          <NForm ref="formRef" :model="params" label-placement="left" label-width="auto" :show-feedback="false" size="small">
-            <NGrid :cols="4" :x-gap="12" :y-gap="8" responsive="screen" class="search-form-items">
-              <NGi v-for="item in formItems" :key="item.Field || item.field">
-                <NFormItem :label="item.Name || item.label" :path="item.Field || item.field">
-                  <component
-                    :is="getFormComponent(item.Type)"
-                    v-model:value="params[item.Field]"
-                    v-bind="getComponentProps(item)"
-                    size="small"
-                    :placeholder="getFilterPlaceholder(item)"
-                    style="width: 100%"
-                    @update:value="handleFilterFieldChange(item)"
-                    @clear="handleFilterInputClear"
-                    @keyup.enter="refresh"
-                  />
-                </NFormItem>
-              </NGi>
-            </NGrid>
-            <div class="search-actions">
-              <NButton size="small" @click="reset">重置</NButton>
-              <NButton size="small" type="primary" @click="refresh">查询</NButton>
-            </div>
-          </NForm>
-        </div>
-      </NCollapseItem>
-    </NCollapse>
 
     <div v-if="tabs.length > 0" class="zan-table-tabs">
       <NRadioGroup v-if="isPageTabs" v-model:value="activePageTab" size="small" @update:value="switchPageTab">
@@ -1540,13 +1409,14 @@ onBeforeUnmount(() => {
       </NRadioGroup>
     </div>
 
-    <div class="zan-table-toolbar">
+    <div class="zan-table-toolbar" :class="{ selecting: selectedRowCount }">
       <div class="left-panel">
         <NButton
           v-for="(item, index) in primaryToolbarTools"
           :key="`${item.Action || item.Name || index}`"
           size="small"
           :type="getButtonType(item.Type)"
+          :secondary="(index > 0 && item.Type === 'primary') || item.Type === 'danger'"
           :disabled="isToolDisabled(item)"
           :title="isToolDisabled(item) ? '请先点击或勾选至少一条记录' : undefined"
           @click="openActionLayer(item.Action, item)"
@@ -1563,28 +1433,28 @@ onBeforeUnmount(() => {
             更多操作 ▾
           </NButton>
         </NDropdown>
-        <NTag v-if="selectedRowCount > 0" size="small" :bordered="false" type="info" round>
+        <NTag v-if="selectedRowCount > 0" size="small" :bordered="false" type="info" closable @close="clearSelection">
           已选 {{ selectedRowCount }} 项
         </NTag>
       </div>
 
       <div class="right-panel">
         <div v-if="rightFormItems.length > 0" class="right-form">
-          <div v-for="item in rightFormItems" :key="item.Field" class="right-form-item">
+          <div v-for="item in rightFormItems" :key="item.Field || item.field" class="right-form-item">
             <component
-              :is="getFormComponent(item.Type)"
-              v-model:value="params[item.Field]"
+              :is="getFormComponent(item.Type || item.type)"
+              v-model:value="params[item.Field || item.field]"
               v-bind="getComponentProps(item)"
               :placeholder="item.Name || item.placeholder"
               class="right-form-component"
               @update:value="handleFilterFieldChange(item)"
-              @clear="handleFilterInputClear"
-              @keyup.enter="refresh"
+              @clear="handleFilterInputClear(item)"
+              @keydown.enter="!isInstantFilterType(item.Type || item.type) && queryList($event)"
             />
           </div>
         </div>
 
-        <NButton v-if="rightFormItems.length > 0" type="primary" size="small" @click="refresh">
+        <NButton v-if="rightFormItems.length && !formItems.length" type="primary" secondary size="small" @click="queryList()">
           <template #icon>
             <SvgIcon icon="carbon:search" />
           </template>
@@ -1602,25 +1472,23 @@ onBeforeUnmount(() => {
 
         <NButton v-if="conf.export" size="small" @click="exportCurrentPage">
           <template #icon>
-            <SvgIcon icon="material-symbols:file-upload" />
+            <SvgIcon icon="mdi:download-outline" />
           </template>
           导出
         </NButton>
 
-        <NButton size="small" title="刷新列表" @click="refresh">
+        <NButton size="small" quaternary aria-label="刷新列表" title="刷新列表" :loading="loading" @click="refresh">
           <template #icon>
             <SvgIcon icon="mdi:refresh" />
           </template>
-          刷新
         </NButton>
 
         <NPopover v-model:show="columnPopoverVisible" trigger="click" placement="bottom-end">
           <template #trigger>
-            <NButton size="small" title="显示/隐藏列">
+            <NButton size="small" quaternary aria-label="显示列" title="显示/隐藏列">
               <template #icon>
                 <SvgIcon icon="mdi:view-column-outline" />
               </template>
-              列
             </NButton>
           </template>
           <div class="column-chooser">
@@ -1639,10 +1507,17 @@ onBeforeUnmount(() => {
     <div
       ref="tableMainRef"
       class="zan-table-main"
+      :aria-busy="loading"
       @click.capture="handleGridCaptureClick"
       @dblclick.capture="handleGridCaptureDblClick"
     >
+      <div v-if="listError" class="h-full flex-center flex-col gap-10px" role="alert">
+        <strong>列表加载失败</strong>
+        <span>{{ listError }}</span>
+        <NButton size="small" :loading="loading" @click="refresh">重新加载</NButton>
+      </div>
       <Grid
+        v-else
         ref="gridRef"
         :columns="buildColumns"
         :rows="rows"
@@ -1664,15 +1539,17 @@ onBeforeUnmount(() => {
       />
     </div>
 
-    <div v-if="conf.showPages" ref="paginationRef" class="zan-table-pagination">
+    <div v-if="conf.showPages && !listError" class="zan-table-pagination">
+      <span class="tabular-nums">共 {{ total }} 条</span>
       <NPagination
         v-model:page="currentPage"
+        :simple="compact"
         :page-size="conf.pageSize"
         :page-sizes="pageSizesArray"
         :item-count="total"
         size="small"
-        show-size-picker
-        show-quick-jumper
+        :show-size-picker="!compact"
+        :show-quick-jumper="!compact"
         @update:page="getData"
         @update:page-size="handlePageSizeChange"
       />
@@ -1686,118 +1563,44 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   height: 100%;
-  overflow: hidden;
+  overflow: auto;
 }
-
-.zan-table-header,
-.zan-table-tabs,
-.zan-table-toolbar {
-  flex-shrink: 0;
-  padding: 8px 10px;
-  background: var(--n-color);
-  border-bottom: 1px solid var(--n-border-color);
+.zan-table-header, .zan-table-tabs, .zan-table-toolbar, .zan-summary {
+  flex: none;
+  padding: 12px var(--zan-gutter);
+  border-bottom: 1px solid var(--zan-line);
 }
-
-.summary-kpi-card {
-  position: relative;
-  overflow: hidden;
-  border-radius: 10px;
-  padding: 10px 14px;
-  border: 1px solid var(--n-border-color, rgba(148, 163, 184, 0.24));
-  border-left: 3px solid var(--kpi-accent, rgb(var(--primary-color)));
-  background: var(--n-color, rgb(var(--container-bg-color)));
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
-  transition: border-color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
-}
-
-.summary-kpi-card:hover {
-  border-color: color-mix(in srgb, var(--kpi-accent, rgb(var(--primary-color))) 35%, var(--n-border-color, rgba(148, 163, 184, 0.24)));
-  transform: translateY(-1px);
-  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06);
-}
-
-.summary-kpi-label {
-  font-size: 12px;
-  opacity: 0.68;
-}
-
-.summary-kpi-value {
-  margin-top: 4px;
-  font-size: 19px;
-  font-weight: 700;
-  letter-spacing: -0.01em;
-  font-variant-numeric: tabular-nums;
-}
-
-.summary-kpi-suffix {
-  font-size: 12px;
-  font-weight: 400;
-  margin-left: 4px;
-  opacity: 0.65;
-}
-
-.zan-table-inline-filter {
-  padding: 8px 12px;
-}
-
-.inline-filter-form {
+.zan-table-tabs { overflow-x: auto; }
+.zan-summary { display: flex; overflow-x: auto; padding-block: 16px; }
+.summary-kpi-card { flex: 1 0 120px; padding-inline: var(--zan-gutter); }
+.summary-kpi-card:first-child { padding-left: 0; }
+.summary-kpi-card + .summary-kpi-card { border-left: 1px solid var(--zan-line); }
+.summary-kpi-label, .summary-kpi-suffix, .active-filters { font-size: 13px; color: var(--zan-muted); }
+.summary-kpi-suffix { margin-left: 4px; font-weight: 400; }
+.summary-kpi-value { font-size: 23px; font-weight: 650; line-height: 1.35; margin-top: 4px; }
+.summary-kpi-card:first-child, .summary-kpi-card[data-tone='primary'] { color: var(--zan-accent); }
+.summary-kpi-card[data-tone='warning'] { color: rgb(var(--warning-color)); }
+.summary-kpi-card[data-tone='error'] { color: rgb(var(--error-color)); }
+.summary-kpi-card[data-tone='success'] { color: rgb(var(--success-color)); }
+.inline-filter-form, .inline-filter-actions, .zan-table-toolbar, .left-panel, .right-panel {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px 14px;
-}
-
-.inline-filter-item {
-  margin-right: 0 !important;
-}
-
-.inline-filter-actions {
-  display: flex;
-  align-items: center;
   gap: 8px;
 }
-
-.search-form-wrapper {
-  padding-top: 8px;
-}
-
-.search-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-}
-
-.search-title {
-  font-weight: 600;
-}
-
-.zan-table-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: nowrap;
-}
-
-.left-panel {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: nowrap;
-}
-
-.right-panel {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  flex-wrap: nowrap;
-  margin-left: auto;
-  min-width: 0;
-}
-
+.inline-filter-form { column-gap: 16px; }
+.inline-filter-item { flex: 1 1 205px; max-width: 340px; min-width: 0; }
+.inline-filter-actions { flex: none; }
+.active-filters { margin-top: 8px; }
+.zan-table-header { max-height: 38vh; overflow-y: auto; }
+.zan-table-toolbar { padding-block: 10px; }
+.zan-table-toolbar.selecting { background: var(--zan-active); }
+.left-panel, .right-panel { min-width: 0; }
+.right-panel { margin-left: auto; gap: 4px; }
+.right-panel :deep(.n-radio-group) { overflow-x: auto; max-width: 100%; }
 .right-form {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   margin-right: 4px;
@@ -1814,11 +1617,14 @@ onBeforeUnmount(() => {
 
 .zan-table-main {
   flex: 1;
-  min-height: 0;
+  min-height: 200px;
   overflow: hidden;
 }
 
 .zan-table-main :deep(.zan-grid) {
+  border: 0;
+  border-radius: 0;
+  font-variant-numeric: tabular-nums;
   min-height: 0;
 }
 
@@ -1835,12 +1641,21 @@ onBeforeUnmount(() => {
 }
 
 .zan-table-pagination {
-  flex-shrink: 0;
-  padding: 10px;
+  flex: none;
   display: flex;
-  justify-content: flex-end;
-  border-top: 1px solid var(--n-border-color);
-  background: var(--n-color);
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 12px var(--zan-gutter);
+  color: var(--zan-muted);
+  font-size: 13px;
+  border-top: 1px solid var(--zan-line);
+}
+@media (max-width: 700px) {
+  .zan-summary { padding-block: 10px; }
+  .summary-kpi-card { flex-basis: 96px; }
+  .summary-kpi-value { font-size: 19px; }
+  .inline-filter-item { max-width: none; flex-basis: 100%; }
 }
 
 .column-chooser {

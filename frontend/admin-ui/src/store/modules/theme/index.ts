@@ -52,10 +52,12 @@ export const useThemeStore = defineStore(SetupStoreId.Theme, () => {
   /** Theme colors */
   const themeColors = computed(() => {
     const { themeColor, otherColor, isInfoFollowPrimary } = settings.value;
+    // Use Zan Sky for the default blue in dark mode without changing the saved palette.
+    const primary = darkMode.value && themeColor.toLowerCase() === '#2b5cff' ? '#7da2ff' : themeColor;
     const colors: App.Theme.ThemeColor = {
-      primary: themeColor,
+      primary,
       ...otherColor,
-      info: isInfoFollowPrimary ? themeColor : otherColor.info
+      info: isInfoFollowPrimary ? primary : otherColor.info
     };
     return colors;
   });

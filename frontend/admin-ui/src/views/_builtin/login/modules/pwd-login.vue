@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive } from 'vue';
-import { NButton, NForm, NFormItem, NInput, NSpace } from 'naive-ui';
+import { NButton, NForm, NFormItem, NInput } from 'naive-ui';
 import { useAuthStore } from '@/store/modules/auth';
 import { useFormRules, useNaiveForm } from '@/hooks/common/form';
 import { $t } from '@/locales';
@@ -32,35 +32,35 @@ const rules = computed<Record<string, App.Global.FormRule[]>>(() => {
 });
 
 async function handleSubmit() {
+  if (authStore.loginLoading) return;
   await validate();
+  if (authStore.loginLoading) return;
   const urlCompany = new URLSearchParams(window.location.search).get('company')?.trim() || '';
   await authStore.login(model.userName, model.password, true, urlCompany || undefined);
 }
 </script>
 
 <template>
-  <NForm ref="formRef" :model="model" :rules="rules" size="large" :show-label="false" @keyup.enter="handleSubmit">
-    <NFormItem path="userName">
+  <NForm ref="formRef" :model="model" :rules="rules" size="large" label-placement="top" @submit.prevent="handleSubmit">
+    <NFormItem path="userName" :label="$t('page.login.common.userNameLabel')" label-for="zan-user">
       <NInput
         v-model:value="model.userName"
-        :input-props="{ autocomplete: 'username' }"
+        :input-props="{ id: 'zan-user', autocomplete: 'username' }"
         :placeholder="$t('page.login.common.userNamePlaceholder')"
       />
     </NFormItem>
-    <NFormItem path="password">
+    <NFormItem path="password" :label="$t('page.login.common.passwordLabel')" label-for="zan-password">
       <NInput
         v-model:value="model.password"
         type="password"
         show-password-on="click"
-        :input-props="{ autocomplete: 'current-password' }"
+        :input-props="{ id: 'zan-password', autocomplete: 'current-password' }"
         :placeholder="$t('page.login.common.passwordPlaceholder')"
       />
     </NFormItem>
-    <NSpace vertical :size="20">
-      <NButton type="primary" size="large" block :loading="authStore.loginLoading" @click="handleSubmit">
-        {{ $t('common.confirm') }}
-      </NButton>
-    </NSpace>
+    <NButton type="primary" size="large" block :loading="authStore.loginLoading" attr-type="submit">
+      {{ $t('route.login') }}
+    </NButton>
   </NForm>
 </template>
 
