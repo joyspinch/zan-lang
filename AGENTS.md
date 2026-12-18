@@ -13,7 +13,7 @@ Guidance for humans and AI agents working in this repo. **本文件只是一行�
 |---|---|
 | `src/compiler` `src/runtime` `src/drivers` `src/lsp` `src/dap` `src/pm` | 纯 Zan 正式主干：编译器前后端 / 核心语言微运行时（ARC、IO、调度、同步）/ 平台原生驱动 / 语言服务器 / 调试适配器 / 包管理 |
 | `src/fmt` `src/doc` `src/check` | 格式化 / 文档生成 / 静态检查 |
-| `stdlib` `packages` | 标准库（.zan + 原生驱动束）/ 可复用包 Zan.* |
+| `stdlib` `packages` | 标准库 / 由 `tools/sdk_packages/zan.lock` 恢复的包。`packages/` 已忽略，包源码在独立仓修改并提交，详见 `docs/PACKAGE_MIGRATION.md` |
 | `examples` `templates` `tests` `docs` | 示例 / 项目模板 / 测试 / 文档 |
 | `cmake` `scripts` | 构建系统与维护脚本 |
 | `build` `dist` `_scratch` | 构建/发布产物与一次性工作（均 git-ignored，绝不提交） |
@@ -40,7 +40,7 @@ git hooks（`core.hooksPath`，`cmake -B build` 自动配置）每次 commit/mer
 11. **并发会话验证过即提交**；stash 前 git status、路径限定；冲突逐文件手工合并、UU 清零，禁止一切单边回退。— §11
 12. **回退是决定不是调试手段**，默认向前修；仅限用户点名或有证据的陈旧重复。— §12
 13. **验证过的教训进 skills**：先进工作区 `.agents/skills/`；发布副本 `tools/ai_pack/skills/` 与全局副本可在紧随其后的单独提交里同步（`sync_skills.ps1 -SyncGlobal`）。— §13
-14. **公共机制进 `packages/`，模板只放"这个游戏"本身**（判据：换个游戏还成立吗）。— §14
+14. **公共机制进独立包仓，模板只放"这个游戏"本身**（判据：换个游戏还成立吗）。— §14
 15. **测试产物收口**：一用例 = 一条 ctest = 一个 exe，只进 `build\cases\`；日志归 `build\test-out\`；清扫用 `scripts/clean_build.ps1`。— §15
 16. **多任务并行走调度器**：`scripts/sched.ps1 register/heartbeat/finish`，同题拒重、超限排队；裸 ctest 也自动排队。— §16
 17. **代码规范机器硬拦截**：增量提交由 pre-commit 自动机检（禁手写 `__` 标识符、禁 stdlib 反向依赖 packages、公开 API 统一 PascalCase、新建文件 ≤3000 行、单函数 ≤400 行、生产源码文件名与主类型同名、包目录与命名空间对齐，按增量检查）。— §17

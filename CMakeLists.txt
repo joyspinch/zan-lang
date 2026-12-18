@@ -10,6 +10,20 @@ endif()
 # CXX is enabled so that targets linking LLVM's C++ static libraries can be
 # driven by the C++ linker where needed (see the MinGW case below).
 project(zan-lang C CXX)
+find_program(ZAN_PYTHON_EXE NAMES python3 python)
+if(NOT ZAN_PYTHON_EXE)
+    message(FATAL_ERROR "Python 3 is required to restore locked SDK packages")
+endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/tools/sdk_packages/zan.pkg"
+    "${CMAKE_SOURCE_DIR}/tools/sdk_packages/zan.lock"
+    "${CMAKE_SOURCE_DIR}/scripts/restore_sdk_packages.py")
+execute_process(
+    COMMAND "${ZAN_PYTHON_EXE}" -I -B "${CMAKE_SOURCE_DIR}/scripts/restore_sdk_packages.py" --dev
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" RESULT_VARIABLE _zan_pkg_rc)
+if(NOT _zan_pkg_rc EQUAL 0)
+    message(FATAL_ERROR "Locked SDK package restore failed. See docs/PACKAGE_MIGRATION.md")
+endif()
 include("${CMAKE_SOURCE_DIR}/cmake/ZanToolchain.cmake")
 
 # ---- Git gate hooks (docs/WORKSPACE_CONVENTIONS.md §0) ----
@@ -312,7 +326,6 @@ set(ZAN_RT_CO_OBJ "${CMAKE_BINARY_DIR}/zanrt_co${CMAKE_C_OUTPUT_EXTENSION}")
 
 
 # Install consumes a completed candidate. Promote keeps the source available.
-find_program(ZAN_PYTHON_EXE NAMES python3 python)
 if(ZAN_PYTHON_EXE)
   set(_publisher_dep "${CMAKE_SOURCE_DIR}/scripts/publish_compiler.py")
   set(_publisher "${ZAN_PYTHON_EXE}" -I -B "${_publisher_dep}")

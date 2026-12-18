@@ -92,6 +92,18 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(b'2\n', (self.source / self.golden).read_bytes())
         self.assertFalse(git(self.repo, 'diff', '--cached', '--name-only'))
 
+    def test_non_sdk_cutover_not_replayed(self):
+        paths = ('packages/Zan.Xml/zan.pkg', 'packages/Zan.Xml/src/Xml.zan')
+        for name in paths:
+            write(self.source, name, b'old')
+        base = commit(self.source, *paths)
+        for name in paths:
+            (self.source / name).unlink()
+        tip = commit(self.source, *paths)
+        report = self.invoke('--base', base, '--ref', tip, '--package', 'Zan.Xml')
+        self.assertIn('SKIP upstream package removals Zan.Xml', report)
+        self.assertNotIn('DELETE', report)
+
     def test_partial_index_backup_and_untracked(self):
         write(self.source, self.file, b'staged')
         git(self.source, 'add', '--', self.file)

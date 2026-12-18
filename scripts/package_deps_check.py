@@ -27,6 +27,7 @@
 
 import argparse
 import re
+import subprocess
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -271,6 +272,11 @@ def main():
     args = ap.parse_args()
     root = Path(args.root)
 
+    if (root / "tools/sdk_packages/zan.lock").is_file():
+        if args.sync_manifests:
+            sys.exit("Edit manifests in the standalone package repositories, then refresh tools/sdk_packages/zan.lock.")
+        if subprocess.call([sys.executable, "-I", "-B", str(root / "scripts/restore_sdk_packages.py"), "--dev"]):
+            return 1
     packages, deps, evidence, errors = build_graph(root)
     if args.sync_manifests:
         n = sync_manifests(root, packages, deps)

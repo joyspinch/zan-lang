@@ -284,7 +284,9 @@ def stage_posix_sources(repo, sdk):
     paths = identity.git(repo, "ls-files", "--cached", "--others", "--exclude-standard", "-z",
                          "--", "VERSION", "stdlib", "templates", "examples", "src/runtime", "src/accel")
     canonical_paths = {}
-    for raw in sorted(set(paths.split(b"\0")) - {b""}):
+    package_paths = {p for p in identity.locked_package_paths(repo)
+                     if Path(os.fsdecode(p)).name not in EXCLUDED_FILES}
+    for raw in sorted((set(paths.split(b"\0")) | package_paths) - {b""}):
         relative = os.fsdecode(raw)
         if safe_relative(relative) != relative:
             raise ValueError("Invalid SDK source path: " + relative)
