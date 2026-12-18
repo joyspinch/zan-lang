@@ -1,10 +1,13 @@
 using System;
+using System.Diagnostics;
 
 namespace Zan.Desktop.Windows;
 
 // 全局用户活跃/离席（AFK）与连续专注久坐监测器：
 // Windows 下通过 user32!GetLastInputInfo + kernel32!GetTickCount 采集系统级键鼠空闲时长
 // （采用无符号 32-bit 差值自动免疫 49.7 天系统运行回绕）；
+// macOS 下通过 IOKit IOHIDSystem HIDIdleTime 采集系统空闲时长；
+// Linux 下通过 xprintidle 采集 X11 空闲时长；
 // 同时暴露确定性 Update(nowMs, idleMs) 供跨平台与自动化测试直接驱动。
 public class UserActivityMonitor {
     #if WINDOWS
@@ -45,7 +48,7 @@ public class UserActivityMonitor {
         this.lastUpdateMs = 0;
     }
 
-    // 读取当前 OS 全局键鼠空闲毫秒数（不可用或非 Windows 返回 -1）。
+    // 读取当前 OS 全局键鼠空闲毫秒数（不可用时返回 -1）。
     public static long QuerySystemIdleMs() {
         #if WINDOWS
         nint buf = NativeMemory.Alloc(8);
@@ -63,10 +66,50 @@ public class UserActivityMonitor {
         } finally {
             NativeMemory.Free(buf);
         }
+        #elif MACOS
+        List<string> args = new List<string>();
+        args.Add("-r");
+        args.Add("-c");
+        args.Add("IOHIDSystem");
+        args.Add("-d");
+        args.Add("1");
+        ProcessResult r = Process.CaptureSafe("/usr/sbin/ioreg", args);
+        if (r.exitCode != 0 || r.lines == null) { return -1; }
+        for (int i = 0; i < r.lines.Count; i = i + 1) {
+            string line = r.lines[i];
+            int idx = line.IndexOf("\"HIDIdleTime\"");
+            if (idx < 0) { continue; }
+            int eq = line.IndexOf("=", idx);
+            if (eq < 0) { continue; }
+            string numStr = line.Substring(eq + 1, line.Length - eq - 1).Trim();
+            long ns = UserActivityMonitor.ParseNonNegLong(numStr);
+            if (ns >= 0L) { return ns / 1000000L; }
+        }
+        return -1;
+        #elif LINUX
+        List<string> args = new List<string>();
+        ProcessResult r = Process.CaptureSafe("xprintidle", args);
+        if (r.exitCode != 0 || r.lines == null || r.lines.Count == 0) { return -1; }
+        return UserActivityMonitor.ParseNonNegLong(r.lines[0].Trim());
         #else
         return -1;
         #endif
     }
+
+    #if !WINDOWS
+    private static long ParseNonNegLong(string s) {
+        if (s == null || s.Length == 0) { return -1L; }
+        long v = 0L;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c < 48 || c > 57) { return -1L; }
+            long d = (long)(c - 48);
+            if (v > (9223372036854775807L - d) / 10L) { return -1L; }
+            v = v * 10L + d;
+        }
+        return v;
+    }
+    #endif
 
     // 推进一步状态机；返回本步是否发生了 Active/Idle/Afk 状态切换。
     public bool Update(long nowMs, long idleMs) {

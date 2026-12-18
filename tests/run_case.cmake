@@ -55,14 +55,17 @@ if(_leak_gate AND NOT "--check-leaks" IN_LIST ZANC_ARGS)
 endif()
 # Production static gates are exercised by their own diagnostic tests. Generic
 # conformance cases may predate them; opt out explicitly here so a publish build
-# keeps testing codegen/runtime behavior instead of failing on unrelated null or
-# sendable diagnostics. A case that wants the gates can pass --strict-* itself.
+# keeps testing codegen/runtime behavior instead of failing on unrelated null,
+# sendable, or throws diagnostics. A case that wants the gates can pass --strict-* itself.
 if(";${ZANC_ARGS};" MATCHES ";(--publish|--release);")
   if(NOT ";${ZANC_ARGS};" MATCHES ";(--strict-null|--no-strict-null);")
     list(APPEND ZANC_ARGS --no-strict-null)
   endif()
   if(NOT ";${ZANC_ARGS};" MATCHES ";(--strict-sendable|--no-strict-sendable);")
     list(APPEND ZANC_ARGS --no-strict-sendable)
+  endif()
+  if(NOT ";${ZANC_ARGS};" MATCHES ";(--strict-throws|--no-strict-throws);")
+    list(APPEND ZANC_ARGS --no-strict-throws)
   endif()
 endif()
 get_filename_component(_case_stem "${OUT_EXE}" NAME_WE)

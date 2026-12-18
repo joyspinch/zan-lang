@@ -1,10 +1,11 @@
 using System;
 using System.IO;
+using System.Diagnostics;
 
 namespace Zan.Hardware;
 
 // 跨平台网络连接感知门面（Network）：
-// 在 Windows/Linux 桌面与服务端直接通过操作系统原生接口无头探测活动网卡，
+// 在 Windows/Linux/macOS 桌面与服务端直接通过操作系统原生接口无头探测活动网卡，
 // 不依赖任何 GUI 后端；若上层注册了 HardwareHost，优先委派宿主探测。
 public class Network {
     static object mockLock = new object();
@@ -59,6 +60,8 @@ public class Network {
         return Network.WinProbeNetwork();
         #elif LINUX && !ANDROID && !OHOS
         return Network.LinuxProbeNetwork();
+        #elif MACOS
+        return Network.MacProbeNetwork();
         #else
         return NetworkType.Unknown;
         #endif
@@ -190,6 +193,122 @@ public class Network {
         } catch (Exception _ex) {
             return NetworkType.Unknown;
         }
+    }
+    #endif
+
+    #if MACOS
+    static NetworkType MacProbeNetwork() {
+        try {
+            // 1) 优先查默认路由出口网卡（/sbin/route -n get default）
+            List<string> rArgs = new List<string>();
+            rArgs.Add("-n");
+            rArgs.Add("get");
+            rArgs.Add("default");
+            ProcessResult routeRes = Process.CaptureSafe("/sbin/route", rArgs);
+            string defIface = "";
+            if (routeRes.exitCode == 0 && routeRes.lines != null) {
+                for (int i = 0; i < routeRes.lines.Count; i = i + 1) {
+                    string line = routeRes.lines[i].Trim();
+                    if (line.StartsWith("interface:")) {
+                        defIface = line.Substring(10, line.Length - 10).Trim();
+                        break;
+                    }
+                }
+            }
+            if (defIface != "" && Network.MacIfaceActive(defIface)) {
+                return Network.MacClassifyIface(defIface);
+            }
+            // 2) 无默认公网路由时（如纯内网），扫描 IOKit IONetworkInterface 列表中的活动网卡
+            List<string> ioArgs = new List<string>();
+            ioArgs.Add("-r");
+            ioArgs.Add("-c");
+            ioArgs.Add("IONetworkInterface");
+            ioArgs.Add("-d");
+            ioArgs.Add("1");
+            ioArgs.Add("-w");
+            ioArgs.Add("0");
+            ProcessResult ioRes = Process.CaptureSafe("/usr/sbin/ioreg", ioArgs);
+            if (ioRes.exitCode != 0 || ioRes.lines == null) {
+                return NetworkType.Unknown;
+            }
+            bool sawEthernet = false;
+            bool curWifi = false;
+            for (int i = 0; i < ioRes.lines.Count; i = i + 1) {
+                string line = ioRes.lines[i];
+                if (line.IndexOf("+-o ") >= 0) {
+                    string lo = line.ToLower();
+                    curWifi = lo.IndexOf("80211") >= 0 || lo.IndexOf("wifi") >= 0 || lo.IndexOf("airport") >= 0;
+                }
+                int bsdIdx = line.IndexOf("\"BSD Name\" = \"");
+                if (bsdIdx >= 0) {
+                    int start = bsdIdx + 14;
+                    int end = line.IndexOf("\"", start);
+                    if (end > start) {
+                        string bsd = line.Substring(start, end - start);
+                        if (bsd != "lo0" && Network.MacIfaceActive(bsd)) {
+                            if (curWifi) { return NetworkType.Wifi; }
+                            if (bsd.StartsWith("pdp_ip")) { return NetworkType.Cellular; }
+                            sawEthernet = true;
+                        }
+                    }
+                }
+            }
+            if (sawEthernet) { return NetworkType.Ethernet; }
+            return NetworkType.None;
+        } catch (Exception _ex) {
+            return NetworkType.Unknown;
+        }
+    }
+
+    static bool MacIfaceActive(string iface) {
+        if (iface == null || iface.Length == 0 || iface.Length > 32) { return false; }
+        for (int i = 0; i < iface.Length; i = i + 1) {
+            int c = iface[i] & 255;
+            bool ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90)
+                || (c >= 97 && c <= 122) || c == 95 || c == 45;
+            if (!ok) { return false; }
+        }
+        List<string> args = new List<string>();
+        args.Add(iface);
+        ProcessResult r = Process.CaptureSafe("/sbin/ifconfig", args);
+        if (r.exitCode != 0 || r.lines == null) { return false; }
+        bool hasUpRunning = false;
+        bool hasAddr = false;
+        for (int i = 0; i < r.lines.Count; i = i + 1) {
+            string line = r.lines[i].Trim();
+            if (line.IndexOf("status: active") >= 0) { return true; }
+            if (line.IndexOf("UP") >= 0 && line.IndexOf("RUNNING") >= 0) { hasUpRunning = true; }
+            if (line.StartsWith("inet ") || line.StartsWith("inet6 ")) { hasAddr = true; }
+        }
+        return hasUpRunning && hasAddr;
+    }
+
+    static NetworkType MacClassifyIface(string iface) {
+        if (iface.StartsWith("pdp_ip")) { return NetworkType.Cellular; }
+        List<string> ioArgs = new List<string>();
+        ioArgs.Add("-r");
+        ioArgs.Add("-c");
+        ioArgs.Add("IONetworkInterface");
+        ioArgs.Add("-d");
+        ioArgs.Add("1");
+        ioArgs.Add("-w");
+        ioArgs.Add("0");
+        ProcessResult ioRes = Process.CaptureSafe("/usr/sbin/ioreg", ioArgs);
+        if (ioRes.exitCode == 0 && ioRes.lines != null) {
+            bool curWifi = false;
+            string needle = "\"BSD Name\" = \"" + iface + "\"";
+            for (int i = 0; i < ioRes.lines.Count; i = i + 1) {
+                string line = ioRes.lines[i];
+                if (line.IndexOf("+-o ") >= 0) {
+                    string lo = line.ToLower();
+                    curWifi = lo.IndexOf("80211") >= 0 || lo.IndexOf("wifi") >= 0 || lo.IndexOf("airport") >= 0;
+                }
+                if (line.IndexOf(needle) >= 0) {
+                    return curWifi ? NetworkType.Wifi : NetworkType.Ethernet;
+                }
+            }
+        }
+        return NetworkType.Ethernet;
     }
     #endif
 }

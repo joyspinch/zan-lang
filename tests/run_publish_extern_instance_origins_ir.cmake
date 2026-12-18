@@ -52,7 +52,7 @@ foreach(_case IN ITEMS struct_return array_return struct_out delegate_return cal
   endif()
   execute_process(
     COMMAND "${ZANC}" "${_src}" --auto-stdlib --package-project "${WORKDIR}"
-            --publish --no-strict-null --no-strict-sendable --no-check-leaks --no-arc-guard --emit-ir
+            --publish --no-strict-null --no-strict-sendable --no-strict-throws --no-check-leaks --no-arc-guard --emit-ir
     WORKING_DIRECTORY "${WORKDIR}"
     OUTPUT_VARIABLE _ir
     ERROR_VARIABLE _err
@@ -62,7 +62,7 @@ foreach(_case IN ITEMS struct_return array_return struct_out delegate_return cal
   file(WRITE "${_ir_dir}/${_case}.stderr.log" "${_err}")
   if(NOT "${_rc}" STREQUAL "0")
     message(FATAL_ERROR
-      "${_case}: zanc --publish --no-strict-null --no-strict-sendable --emit-ir failed (rc=${_rc})\n${_err}")
+      "${_case}: zanc --publish --no-strict-null --no-strict-sendable --no-strict-throws --emit-ir failed (rc=${_rc})\n${_err}")
   endif()
 
   # Prevent empty or unrelated IR from satisfying the negative assertions.
@@ -90,7 +90,7 @@ foreach(_case IN ITEMS struct_return array_return struct_out delegate_return cal
     set(_native_symbols ExternScalarBytes ExternScalarString ExternScalarStruct ExternScalarAction)
   endif()
   foreach(_symbol IN LISTS _native_symbols)
-    string(REGEX MATCH "call[^\n]*@${_symbol}\\(" _native_call "${_ir}")
+    string(REGEX MATCH "(call|invoke)[^\n]*@${_symbol}\\(" _native_call "${_ir}")
     if(_native_call STREQUAL "")
       message(FATAL_ERROR "${_case}: publish IR lacks the extern call ${_symbol}")
     endif()

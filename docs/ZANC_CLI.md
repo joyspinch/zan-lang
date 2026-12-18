@@ -3,7 +3,7 @@
 一份把 zanc 的命令面说全的文档：全部参数、全部交叉目标、全部环境变量、
 各场景的标准配方（可直接复制）、以及反复踩过的坑。会话里"命令搞不清"
 时先查这里；本文与 `zanc --help` / `--list-targets` 同步维护，改了参数
-解析（纯 Zan 驱动 `src/compiler/Driver/CompileOptions.zan`，`src/compiler_c/` 为冻结归档）或帮助文本
+解析（纯 Zan 驱动 `src/compiler/Driver/CompileOptions.zan`；历史 Stage0 C 宿主已于 `B-ID238` 退役）或帮助文本
 必须同提交更新本文。
 
 --------------------------------------------------------------------------------
@@ -90,7 +90,7 @@ apksigner。zanc2 同样支持 `--emit-ipa` / `-o x.ipa`，以及鸿蒙 `--emit-
 
 ```bash
 build/zanc src/lib.zan --auto-stdlib --emit-lib -o foo.dll   # 共享库（.so/.dylib 同理；src/lib.zan 指你自己的源码）
-build/zanc src/mod.zan --auto-stdlib --emit-zmod -o mod.zmod  # 独立模块 .zmod 二进制制品（含 MODK/META/DEPS/OBJ0 段）
+build/zanc src/main.zan --auto-stdlib --emit-zmod -o mod.zmod  # 独立模块 .zmod 二进制制品（含 MODK/META/DEPS/OBJ0 段）
 build/zanc src/main.zan --auto-stdlib --zmod mod.zmod -o app   # 消费 .zmod 制品参与链接
 build/zanc --emit-symbols index.json src/...                 # 类型/成员索引（IDE 补全）后退出
 build/zanc --gen-meta meta.json src/...                      # 编译单元元数据 JSON 后退出
@@ -412,7 +412,7 @@ GUI 或常驻进程用 `--no-run` 只做编译诊断，或用 `--timeout` 给出
 
 > 分组与 `zanc --help` 一致：**常用 / 发布 / 调试 / 打包 / 内部（未稳定）**。
 > 默认值与联动关系以纯 Zan 驱动 `src/compiler/Driver/CompileOptions.zan` 与
-> `src/compiler/Driver/Program.zan` 的落值为准；`src/compiler_c/` 为冻结归档；标「(内部/未稳定)」的不是公共契约。
+> `src/compiler/Driver/Program.zan` 的落值为准（历史 Stage0 C 宿主已于 `B-ID238` 退役）；标「(内部/未稳定)」的不是公共契约。
 
 ### 2.1 常用（Common）
 | 参数 | 取值 / 默认 | 说明 |
@@ -815,7 +815,7 @@ smoke/standard/full 会把 CPU 打满几十分钟，**只在用户明确要求�
 
 ## 7. 维护
 
-改参数解析（`src/compiler_c/main_options_parse.h` 或纯 Zan 驱动
+改参数解析（纯 Zan 驱动
 `src/compiler/Driver/Program.zan`）或加新参数 → 同提交更新本文对应章节与
 `zanc --help` / `zanc2 --help` 文案。本文与 help 冲突时以代码解析与
 `--help` 为准并修本文。
@@ -889,7 +889,7 @@ python3 scripts/zanc2_diff_gate.py --zanc build/zanc.exe --zanc2 build/zanc2.exe
 
 包的 `zan.pkg` 可在首个节之前声明 `namespace_root = "Acme.Pay"`，表示 `src/` 下所有源码只声明 `Acme.Pay` 及其子命名空间。编译器在首次查找该范围内的命名空间时才为这个源目录建立索引。`Acme` 和 `Acme.Payment` 都不会触发索引。实际加载仍按精确声明匹配，`using Acme.Pay;` 不会引入 `Acme.Pay.Models`。跨多个根命名空间的包应省略此字段，保留原有搜索行为。
 
-目录布局严格的大包还可以在同一清单头部声明 `namespace_layout = "directory"`。每条声明必须逐段匹配相对 `src/` 的目录（含大小写），也允许源文件放在对应目录的直属 `Models/` 中。例如，`src/Acme/Pay/Models/` 中的文件可声明 `Acme.Pay` 或 `Acme.Pay.Models`。后者仍需显式导入。
+目录布局严格的大包还可以在同一清单头部声明 `namespace_layout = "directory"`。每条声明必须逐段匹配相对 `src/` 的目录（含大小写），也允许源文件放在对应目录的直属 `Models/` 中。例如，包内 `Acme/Pay/Models/` 中的文件可声明 `Acme.Pay` 或 `Acme.Pay.Models`。后者仍需显式导入。
 
 编译器从 `namespace_root` 沿目标路径逐级索引直属文件，并在每一级沿 `Models/` 链补齐可能属于父命名空间的声明。不会遍历其余子树。未指定布局或编译器不识别该值时沿用原有搜索行为。仓库中的 `python scripts/package_deps_check.py` 会检查布局值、根声明和文件路径，第三方包需自行保证该约定。
 
@@ -950,7 +950,7 @@ Windows、Linux 和 macOS 的 `--publish` 或 `--release` 可执行文件默认�
 | `--strict-string-throws` / `--no-strict-string-throws` | `--publish`/`--release` 开，其余关 | 将可能沿直接调用和可追踪的任务等待传播到 `Main` 的字符串抛出从 `W2215` 升为 `E3112`。仅有回调等不确定调用路径时保留告警。 |
 | `--strict-parse` / `--no-strict-parse` | `--publish`/`--release` 开，其余关 | 对 `Int32/Int64/Single/Double/Boolean/DateTime.Parse(string)`（含 `int` 等别名）和 `new Guid(string)`，沿直接调用、同步委托、构造函数和可追踪的任务等待检查 `FormatException` 与整数 `OverflowException`。可能传到 `Main` 的风险由 `W2212` 升为 `E3110`。`--no-strict-parse` 将其保留为告警。 |
 | `--strict-sendable` / `--no-strict-sendable` | `--publish`/`--release` 开，其余关 | 把 S16 跨线程共享诊断从告警 `W2210` 升级为错误 `E3107`（编译直接失败）；S19 UI 线程归属违规同步从 `W2211` 升为 `E3109`。默认告警只保留给非发布构建；发布档必须显式 `--no-strict-sendable` 才降级。规则见 `docs/DIAGNOSTIC_CODES.md` W2210 与 `docs/ZAN_STANDARD.md` §4.1 |
-| `--strict-null` / `--no-strict-null` | `--publish`/`--release` 开，其余关 | 用户代码里未标注的引用类型视为**非空**：字面 `null` 或未经空检查收窄的 `T?` 流入非空局部变量、字段/属性、参数或返回值，以及对未收窄 `T?` 的解引用，一律报错误 `E3108`。非发布构建默认只有 `T?` 值触发告警 `S0203`/`S0202`，字面 `null` 照旧合法。stdlib/packages 不受影响。规则见 `docs/ZAN_STANDARD.md` §2.3 |
+| `--strict-null` / `--no-strict-null` | `--publish`/`--release` 开，其余关 | 用户代码里未标注的引用类型视为**非空**：字面 `null` 或未经空检查收窄的 `T?` 流入非空局部变量、字段/属性、参数或返回值，以及对未收窄 `T?` 的解引用，一律报错误 `E3108`。非发布构建默认只有 `T?` 值触发告警 `S0203`/`S0202`，字面 `null` 照旧合法。`stdlib` 与 `packages` 不受影响。规则见 `docs/ZAN_STANDARD.md` §2.3 |
 | `--cache-dir <dir>` | — | 在 `<dir>` 启用基于内容哈希的增量目标文件缓存 |
 | `--codegen-units <n>` | `0`（自动） | 可执行文件的并行 LLVM 代码生成单元数：`0` 按 MIR 规模自动（约每 4 万条 MIR 指令一个单元，最多 8 个；小程序仍为单单元），`1` 关闭，`N` 固定 N 个（≤64）。所有函数声明完成后 fork N 个子进程，各自完整降级但只保留自己的函数体，独立跑优化与出码，最后一起链接。产物只取决于程序和单元数，与核数无关（可复现）。仅限 POSIX 宿主、非 Windows/WASM 目标的可执行文件；`-g`、`--emit-ll/bc`、`-c`、`--cache-dir`、`--embed` 及带 `[Alias]` 的程序自动退回单单元 |
 | `--emit-mir [path]` | — | 导出可读 MIR 反汇编（默认 stdout 或写入 `<path>`） |

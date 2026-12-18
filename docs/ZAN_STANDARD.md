@@ -104,7 +104,7 @@ AI 工作循环收敛为：**改代码 → `zan check` → 应用 fix-it**。
 - `ref`/`out` 实参和 `params` 数组；
 - 数组元素的默认 null；
 - 构造函数结束时未赋值的非空字段（C# CS8618 的等价物）；
-- stdlib/packages 内部的签名。stdlib 与 packages 的签名尚未标注，按 oblivious 处理。
+- `stdlib` 与 `packages` 内部的签名。`stdlib` 与 `packages` 的签名尚未标注，按 oblivious 处理。
 
 ### 2.4 S9 无未定义行为
 

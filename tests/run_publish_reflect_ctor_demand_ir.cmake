@@ -20,7 +20,7 @@ endif()
 
 execute_process(
   COMMAND "${ZANC}" "${SRC}" --auto-stdlib --package-project "${WORKDIR}"
-          --publish --no-strict-null --no-strict-sendable --no-check-leaks --no-arc-guard --emit-ir
+          --publish --no-strict-null --no-strict-sendable --no-strict-throws --no-check-leaks --no-arc-guard --emit-ir
   WORKING_DIRECTORY "${WORKDIR}"
   OUTPUT_VARIABLE _ir
   ERROR_VARIABLE _err

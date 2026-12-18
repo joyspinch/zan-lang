@@ -70,7 +70,7 @@ BORROWED_TYPE = {
 RE_KIND = re.compile(
     r'override\s+string\s+Kind\(\)\s*(?:\{\s*return\s*"([A-Za-z0-9]+)"|;\s*return\s+([A-Za-z0-9]+))')
 RE_METHOD_DECL = re.compile(
-    r'^[ \t]*(?:public |private |protected )?(static )?(?:override |virtual |abstract )*'
+    r'^[ \t]*(?:public |private |protected |internal )?(static )?(?:override |virtual |abstract )*'
     r'[A-Za-z_][\w<>\[\], .]*\s+([A-Za-z_]\w*)\s*\(', re.M)
 RE_STYLETYPE = re.compile(r'override\s+string\s+StyleType\(\)\s*\{?\s*return\s*"([a-z0-9_-]+)"')
 RE_SIZEFIELD = re.compile(r'Binding<string>\s+Size\s*;')

@@ -103,9 +103,8 @@ dllimport 调 `_set_errno`，而 msvcrt 版 CRT 只静态实现它，所以 `lib
 额外带一个 `__imp__set_errno` 成员（源码 `toolchain/win-x64/mingw/zan_set_errno_imp.c`）。
 IO 模块引用的崩溃报告器由 Zan 运行时构建为 `libzancrash.a`，不在 MinGW 目录维护。
 
-在 macOS 上用 `scripts/refresh_cross_bundles.sh`（需要 Zig 0.17+ 与 llvm-ar；
-下载按 sha256 校验）刷新该包，然后重建 zanc 重新暂存 `toolchain/`。
-（GUI 已是纯 Zan，原先一并刷新的 linux-x64 `libzan_gui.a` 已删除。）
+在 macOS 上可通过校验后的 MSYS2 快照更新该包并重新暂存 `toolchain/`。
+（GUI 已是纯 Zan，原先一并刷新的 linux-x64 `libzan_gui.a` 与旧刷新脚本已删除。）
 
 ## 外部工具链怎么被找到
 

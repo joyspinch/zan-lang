@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""Check that the bundled Mach-O runtime objects import nothing outside the
-bundled libSystem stub.
+"""Check that bundled or built Mach-O runtime objects import nothing outside the
+bundled Apple TBD stubs (`toolchain/macos/libSystem.tbd` and `libc++abi.tbd`).
 
 Every symbol a cross-linked macOS program pulls in must be exported by
-toolchain/macos/libSystem.tbd or defined by another bundled object in the same
-arch directory, otherwise `zanc --target macos-*` fails at link time on the
-user's machine. `zan_co_ready` is provided by the compiled program itself and
-is the only expected exception.
+toolchain/macos/*.tbd or defined by another object in the same arch directory,
+otherwise `zanc --target macos-*` fails at link time. `zan_co_ready` is
+provided by the compiled program itself and is the only expected exception.
 
-No GUI object is bundled any more (the GUI is pure Zan), so there is no
-driver-provided import to allow for.
+Pure-Zan runtime bundles live under `toolchain/runtime-bundles/macos-{arm64,x64}`
+(release SDK) or `build/pure-zan-rt/macos-{arm64,x64}` (local build). Pass
+`--runtime-dir <dir>` to check a specific bundle root.
 
     python3 scripts/check_macos_rt.py
+    python3 scripts/check_macos_rt.py --runtime-dir build/pure-zan-rt
 """
+import argparse
 import os
 import re
 import struct
@@ -46,26 +48,70 @@ def symbols(path):
     return undef, defined
 
 
+def find_arch_dirs(root, runtime_dir):
+    """Return list of (label, dir_path) pairs containing Mach-O .o files."""
+    candidates = []
+    if runtime_dir:
+        for arch in ("arm64", "x64"):
+            candidates.append((f"macos-{arch}", os.path.join(runtime_dir, f"macos-{arch}")))
+            candidates.append((arch, os.path.join(runtime_dir, arch)))
+    else:
+        for base in (
+            os.path.join(root, "toolchain", "runtime-bundles"),
+            os.path.join(root, "build", "pure-zan-rt"),
+        ):
+            for arch in ("arm64", "x64"):
+                candidates.append((f"macos-{arch}", os.path.join(base, f"macos-{arch}")))
+        for arch in ("arm64", "x64"):
+            candidates.append((arch, os.path.join(root, "toolchain", "macos", arch)))
+
+    found = []
+    seen = set()
+    for label, path in candidates:
+        if label in seen or not os.path.isdir(path):
+            continue
+        objs = [f for f in os.listdir(path) if f.endswith(".o")]
+        if objs:
+            seen.add(label)
+            found.append((label, path, sorted(objs)))
+    return found
+
+
 def main():
+    parser = argparse.ArgumentParser(description="Verify macOS Mach-O runtime symbol imports against bundled TBDs.")
+    parser.add_argument("--runtime-dir", default="", help="Optional runtime bundle root containing macos-arm64/macos-x64")
+    args = parser.parse_args()
+
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     mac = os.path.join(root, "toolchain", "macos")
-    exported = set(re.findall(
-        r"_[A-Za-z0-9_$.]+", open(os.path.join(mac, "libSystem.tbd")).read()))
+    tbd_files = [f for f in ("libSystem.tbd", "libc++abi.tbd") if os.path.isfile(os.path.join(mac, f))]
+    if "libSystem.tbd" not in tbd_files:
+        print(f"ERROR: missing {os.path.join(mac, 'libSystem.tbd')}", file=sys.stderr)
+        return 1
+
+    exported = set()
+    for tbd in tbd_files:
+        exported |= set(re.findall(r"_[A-Za-z0-9_$.]+", open(os.path.join(mac, tbd)).read()))
+
+    arch_dirs = find_arch_dirs(root, args.runtime_dir)
+    if not arch_dirs:
+        if args.runtime_dir:
+            print(f"ERROR: no Mach-O .o files found under {args.runtime_dir}", file=sys.stderr)
+            return 1
+        print(f"ok: verified {len(tbd_files)} macOS TBD stub(s) ({len(exported)} exported symbols); "
+              "no prebuilt macOS .o bundles present (build pure_zan_runtime or pass --runtime-dir to inspect objects)")
+        return 0
+
     bad = 0
-    for sub in ("arm64", "x64"):
-        objects = sorted(f for f in os.listdir(os.path.join(mac, sub))
-                         if f.endswith(".o"))
-        # zanc links the whole arch directory, so an import one sibling object
-        # defines is resolved at link time and is not a missing symbol.
+    for label, sub_dir, objects in arch_dirs:
         bundled = set()
         for name in objects:
-            bundled |= symbols(os.path.join(mac, sub, name))[1]
+            bundled |= symbols(os.path.join(sub_dir, name))[1]
         provided = bundled | PROVIDED_BY_PROGRAM
         for name in objects:
-            path = os.path.join(mac, sub, name)
-            missing = sorted(
-                symbols(path)[0] - exported - provided)
-            print(f"{sub}/{name}: {'ok' if not missing else 'MISSING ' + ', '.join(missing)}")
+            path = os.path.join(sub_dir, name)
+            missing = sorted(symbols(path)[0] - exported - provided)
+            print(f"{label}/{name}: {'ok' if not missing else 'MISSING ' + ', '.join(missing)}")
             bad += len(missing)
     return 1 if bad else 0
 

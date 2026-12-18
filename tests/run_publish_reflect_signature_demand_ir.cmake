@@ -5,7 +5,7 @@ endif()
 foreach(_case names late)
   execute_process(
     COMMAND "${ZANC}" "${WORKDIR}/tests/conformance/publish_reflect_signature_demand_${_case}.zan"
-      --auto-stdlib --publish --no-strict-null --no-strict-sendable --emit-ir
+      --auto-stdlib --publish --no-strict-null --no-strict-sendable --no-strict-throws --emit-ir
     WORKING_DIRECTORY "${WORKDIR}"
     OUTPUT_VARIABLE _ir ERROR_VARIABLE _err RESULT_VARIABLE _rc)
   if(NOT _rc EQUAL 0)

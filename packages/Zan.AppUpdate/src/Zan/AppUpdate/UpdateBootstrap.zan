@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Text;
 using System.Diagnostics;
 using System.Collections.Generic;
 using Zan.Security.Cryptography;
@@ -21,6 +22,18 @@ public class UpdateBootstrap {
     private static extern int GetProcessTimes(nint handle, nint created, nint exited, nint kernel, nint user);
     [DllImport("kernel32", EntryPoint = "QueryFullProcessImageNameW")]
     private static extern int QueryFullProcessImageName(nint handle, int flags, nint path, nint length);
+    #elif MACOS
+    [DllImport("crt", EntryPoint = "kill")]
+    private static extern int PosixKill(int pid, int sig);
+    [DllImport("crt", EntryPoint = "proc_pidpath")]
+    private static extern int MacProcPidPath(int pid, nint buffer, int bufferSize);
+    [DllImport("crt", EntryPoint = "proc_pidinfo")]
+    private static extern int MacProcPidInfo(int pid, int flavor, long arg, nint buffer, int bufferSize);
+    #elif LINUX
+    [DllImport("crt", EntryPoint = "kill")]
+    private static extern int PosixKill(int pid, int sig);
+    [DllImport("crt", EntryPoint = "readlink")]
+    private static extern long PosixReadlink(string path, nint buffer, long bufferSize);
     #endif
     private static string Full(string path) {
         if (path == null || path.Length == 0) { return ""; }
@@ -28,11 +41,34 @@ public class UpdateBootstrap {
     }
     private static bool Same(string a, string b) {
         string fa = Full(a); string fb = Full(b);
-        return fa.Length > 0 && fb.Length > 0 && fa.ToLower() == fb.ToLower();
+        if (fa.Length == 0 || fb.Length == 0) { return false; }
+        #if LINUX
+        return fa == fb;
+        #else
+        return fa.ToLower() == fb.ToLower();
+        #endif
     }
     private static bool Below(string root, string path) {
         string fr = Full(root); string fp = Full(path);
-        return fr.Length > 0 && fp.Length > 0 && fp.ToLower().StartsWith(fr.ToLower() + "/");
+        if (fr.Length == 0 || fp.Length == 0) { return false; }
+        #if LINUX
+        return fp.StartsWith(fr + "/");
+        #else
+        return fp.ToLower().StartsWith(fr.ToLower() + "/");
+        #endif
+    }
+    private static bool IsNativeLibrary(string name) {
+        if (name == null || name.Length == 0) { return false; }
+        string lo = name.ToLower();
+        #if WINDOWS
+        return lo.EndsWith(".dll");
+        #elif MACOS
+        return lo.EndsWith(".dylib");
+        #elif LINUX
+        return lo.EndsWith(".so") || lo.IndexOf(".so.") > 0;
+        #else
+        return false;
+        #endif
     }
     private static string FileHash(string path) {
         if (path == null || path.Length == 0 || !File.Exists(path)) { return ""; }
@@ -56,13 +92,71 @@ public class UpdateBootstrap {
         if (QueryFullProcessImageName(handle, 0, (nint)buffer, (nint)length) == 0) { return ""; }
         return Wide.Read((nint)buffer);
     }
+    #elif MACOS || LINUX
+    private static bool PosixAlive(int pid) {
+        if (pid <= 0) { return false; }
+        return PosixKill(pid, 0) == 0;
+    }
+    private static string PosixCreated(int pid) {
+        if (pid <= 0) { return ""; }
+        #if MACOS
+        // PROC_PIDTBSDINFO (flavor=3, sizeof=136): pbi_start_tvsec @ 120, pbi_start_tvusec @ 128
+        byte[] info = new byte[136];
+        if (MacProcPidInfo(pid, 3, 0L, (nint)info, 136) < 136) { return ""; }
+        byte[] stamp = new byte[16];
+        for (int i = 0; i < 16; i = i + 1) { stamp[i] = info[120 + i]; }
+        return Hex.Encode(stamp, 16);
+        #else
+        string statPath = "/proc/" + Convert.ToString(pid) + "/stat";
+        if (!File.Exists(statPath)) { return ""; }
+        try {
+            string text = File.ReadAllText(statPath);
+            int rparen = text.LastIndexOf(")");
+            if (rparen < 0 || rparen + 2 >= text.Length) { return ""; }
+            string tail = text.Substring(rparen + 2, text.Length - (rparen + 2)).Trim();
+            List<string> parts = tail.Split(" ");
+            // Field 22 (starttime) is index 19 after comm (field 2)
+            if (parts.Count > 19) { return parts[19].Trim(); }
+        } catch (Exception ex) { }
+        return "";
+        #endif
+    }
+    private static string PosixImage(int pid) {
+        if (pid <= 0) { return ""; }
+        byte[] buffer = new byte[4096];
+        #if MACOS
+        int n = MacProcPidPath(pid, (nint)buffer, 4096);
+        if (n <= 0 || n > 4096) { return ""; }
+        return Encoding.UTF8.GetString(buffer, 0, n);
+        #else
+        long n = PosixReadlink("/proc/" + Convert.ToString(pid) + "/exe", (nint)buffer, 4095L);
+        if (n <= 0L || n > 4095L) { return ""; }
+        return Encoding.UTF8.GetString(buffer, 0, (int)n);
+        #endif
+    }
+    private static bool PosixWaitExit(int pid, string expectedCreated, int timeoutMs) {
+        int steps = timeoutMs / 50;
+        if (steps < 1) { steps = 1; }
+        for (int i = 0; i < steps; i = i + 1) {
+            if (!PosixAlive(pid)) { return true; }
+            if (i % 10 == 0) {
+                string cur = PosixCreated(pid);
+                if (cur == "" || cur != expectedCreated) { return true; }
+            }
+            Thread.Sleep(50);
+        }
+        return !PosixAlive(pid);
+    }
     #endif
     // True means the helper holds this exact process and has acknowledged ready.
     // Caller then returns from Main without constructing the application UI.
     public static bool Begin(string targetRoot, string pendingRoot, string workRoot,
             UpdateManifest manifest, string[] relaunchArgs) {
+        #if WINDOWS || MACOS || LINUX
         #if WINDOWS
-        nint parent = 0; string staged = ""; bool acknowledged = false;
+        nint parent = 0;
+        #endif
+        string staged = ""; bool acknowledged = false;
         try {
             string host = Full(Environment.ProcessPath);
             string target = Full(targetRoot); string pending = Full(pendingRoot); string work = Full(workRoot);
@@ -81,28 +175,37 @@ public class UpdateBootstrap {
                 || manifestSize <= 0L || manifestSize > 524288L
                 || FileHash(releaseZip) != manifest.packageSha256.ToLower()
                 || FileHash(sourceManifest) == "") { return false; }
+            #if WINDOWS
             parent = OpenProcess(1048576 | 4096, 0, Environment.ProcessId);
             string created = parent != 0 ? Created(parent) : "";
             if (created == "" || !Same(Image(parent), host)) { return false; }
+            #else
+            int selfPid = Environment.ProcessId;
+            string created = PosixCreated(selfPid);
+            if (created == "" || !Same(PosixImage(selfPid), host)) { return false; }
+            #endif
             byte[] tokBytes = System.RandomNumberGenerator.GetBytes(16);
             if (tokBytes == null || tokBytes.Length < 16) { return false; }
             string token = Hex.Encode(tokBytes, 16);
             string dir = work + "/" + token;
             if (Directory.Exists(dir) || File.Exists(dir)) { return false; }
             Directory.CreateDirectoryRecursive(dir); staged = dir;
-            // Runnable PE artifact + adjacent native DLL dependency contract.
+            // Runnable executable artifact + adjacent native library dependency contract.
             string helper = dir + "/" + name; File.Copy(host, helper);
+            #if !WINDOWS
+            if (!File.SetExecutable(helper, true)) { return false; }
+            #endif
             if (FileHash(host) != FileHash(helper)) { return false; }
             JsonValue dependencies = JsonValue.NewArray();
-            List<string> dlls = Directory.GetFiles(target);
-            for (int i = 0; i < dlls.Count; i = i + 1) {
-                string dll = Path.GetFileName(dlls[i]);
-                if (!dll.ToLower().EndsWith(".dll")) { continue; }
-                if (!AppUpdater.SafeDestination(target, dll)) { return false; }
-                File.Copy(target + "/" + dll, dir + "/" + dll);
-                string dllSha = FileHash(target + "/" + dll);
-                if (!AppUpdater.IsHex(dllSha, 64, 64) || dllSha != FileHash(dir + "/" + dll)) { return false; }
-                JsonValue item = JsonValue.NewObject(); item.PutStr("name", dll); item.PutStr("sha256", dllSha);
+            List<string> libs = Directory.GetFiles(target);
+            for (int i = 0; i < libs.Count; i = i + 1) {
+                string lib = Path.GetFileName(libs[i]);
+                if (!IsNativeLibrary(lib)) { continue; }
+                if (!AppUpdater.SafeDestination(target, lib)) { return false; }
+                File.Copy(target + "/" + lib, dir + "/" + lib);
+                string libSha = FileHash(target + "/" + lib);
+                if (!AppUpdater.IsHex(libSha, 64, 64) || libSha != FileHash(dir + "/" + lib)) { return false; }
+                JsonValue item = JsonValue.NewObject(); item.PutStr("name", lib); item.PutStr("sha256", libSha);
                 dependencies.Append(item);
             }
             JsonValue args = JsonValue.NewArray();
@@ -139,7 +242,9 @@ public class UpdateBootstrap {
             return false;
         } catch (Exception ex) { return false; }
         finally {
+            #if WINDOWS
             if (parent != 0) { CloseHandle(parent); }
+            #endif
             if (!acknowledged && staged != "") {
                 try { File.WriteAllText(staged + "/cancel", "cancel"); } catch (Exception ex) { }
                 Result(staged, "handoff-failed");
@@ -158,7 +263,7 @@ public class UpdateBootstrap {
     // Bounded, flat artifact cleanup only. Windows refuses deleting a loaded PE;
     // delete it first and leave every dependency intact while it still exists.
     private static void Cleanup(string work, string hostName) {
-        #if WINDOWS
+        #if WINDOWS || MACOS || LINUX
         try {
             if (!Plain(work) || !Directory.Exists(work)) { return; }
             List<string> dirs = Directory.GetDirectories(work);
@@ -186,8 +291,11 @@ public class UpdateBootstrap {
     // installed configuration inside apply, never from request-supplied key paths.
     public static int Handle(string[] args, BootstrapApply apply) {
         if (args == null || args.Length == 0 || args[0] != UpdateBootstrap.Argument) { return -1; }
+        #if WINDOWS || MACOS || LINUX
         #if WINDOWS
-        nint parent = 0; string dir = "";
+        nint parent = 0;
+        #endif
+        string dir = "";
         try {
             if (args.Length != 3 || !AppUpdater.IsHex(args[2], 64, 64) || FileHash(args[1]) != args[2]) { return 31; }
             string self = Full(Environment.ProcessPath); dir = Path.GetDirectoryName(self);
@@ -208,7 +316,7 @@ public class UpdateBootstrap {
                 JsonValue item = dependencies.At(i); if (item == null) { return 31; }
                 string name = item.Str("name", "");
                 string depSha = item.Str("sha256", "").ToLower();
-                if (name != Path.GetFileName(name) || !name.ToLower().EndsWith(".dll")
+                if (name != Path.GetFileName(name) || !IsNativeLibrary(name)
                     || !AppUpdater.IsHex(depSha, 64, 64)
                     || !AppUpdater.SafeDestination(dir, name) || !AppUpdater.SafeDestination(target, name)
                     || FileHash(dir + "/" + name) != depSha
@@ -223,14 +331,25 @@ public class UpdateBootstrap {
                     || arg.AsString("") == UpdateBootstrap.Argument) { return 31; }
                 launchArgs.Add(arg.AsString(""));
             }
+            #if WINDOWS
             parent = OpenProcess(1048576 | 4096, 0, request.Int("parent_pid", 0));
             if (parent == 0 || Created(parent) != request.Str("parent_created", "") || !Same(Image(parent), host)
                 || WaitForSingleObject(parent, 0) != 258) { return 32; }
+            #else
+            int parentPid = request.Int("parent_pid", 0);
+            string parentCreated = request.Str("parent_created", "");
+            if (parentPid <= 0 || parentCreated == "" || !PosixAlive(parentPid)
+                || PosixCreated(parentPid) != parentCreated || !Same(PosixImage(parentPid), host)) { return 32; }
+            #endif
             if (FileHash(pending + "/manifest.json") != manifestHash || apply == null
                 || apply(target, pending, manifestHash, false) <= 0) { Result(dir, "policy-rejected"); return 33; }
             File.WriteAllText(dir + "/ready", token);
+            #if WINDOWS
             if (WaitForSingleObject(parent, 120000) != 0) { Result(dir, "parent-timeout"); return 34; }
             CloseHandle(parent); parent = 0;
+            #else
+            if (!PosixWaitExit(parentPid, parentCreated, 120000)) { Result(dir, "parent-timeout"); return 34; }
+            #endif
             if (File.Exists(dir + "/cancel") || FileHash(args[1]) != args[2] || FileHash(pending + "/manifest.json") != manifestHash) {
                 Result(dir, "pending-changed"); return 35;
             }
@@ -249,14 +368,16 @@ public class UpdateBootstrap {
             List<string> nativeFiles = Directory.GetFileNames(target);
             for (int i = 0; i < nativeFiles.Count; i = i + 1) {
                 string name = nativeFiles[i];
-                if (name.ToLower().EndsWith(".dll") && expected.FindFile(name) == null) { Result(dir, "unmanaged-native-dependency"); return 37; }
+                if (IsNativeLibrary(name) && expected.FindFile(name) == null) { Result(dir, "unmanaged-native-dependency"); return 37; }
             }
             Directory.SetCurrentDirectory(target);
             if (Process.StartDetachedSafe(host, launchArgs) != 0) { Result(dir, "relaunch-failed"); return 38; }
             Result(dir, "relaunched"); File.Delete(args[1]); File.Delete(dir + "/ready"); return 0;
         } catch (Exception ex) { if (dir != "") { Result(dir, "helper-failed"); } return 39; }
         finally {
+            #if WINDOWS
             if (parent != 0) { CloseHandle(parent); }
+            #endif
             if (dir != "" && !File.Exists(dir + "/result.json")) { Result(dir, "validation-rejected"); }
         }
         #else

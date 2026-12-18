@@ -1,6 +1,6 @@
 # 控件目录（ControlCatalog）——编译器生成的控件清单
 
-> **状态**：已落地并运行于纯 Zan 编译器（`src/compiler/Driver/ControlCatalogSynth.zan` / `src/compiler/Sema/CatalogPullIn.zan`）；待存量 GUI 全面切齐 `zan-gui-aot` 后随 `TASKS.md` `B-ID232 ③` 退场。取代原 `ControlBootstrap` / `DataTableBootstrap` / `CefControlBootstrap` 手工注册梯子。
+> **状态**：已落地并运行于纯 Zan 编译器（`src/compiler/Driver/` 合成与 `src/compiler/Driver/PackageDiscovery.zan` 按需拉入）；待存量 GUI 全面切齐 `zan-gui-aot` 后随 `TASKS.md` `B-ID244` 退场。取代原 `ControlBootstrap` / `DataTableBootstrap` / `CefControlBootstrap` 手工注册梯子。
 
 ## 现状与问题
 
@@ -16,18 +16,17 @@
 
 ## 落地实现
 
-- **合成**（`src/compiler_c/driver/main_synth.c` `zan_synth_control_catalog`）：编译单元含
+- **合成**（原 Stage0 `zan_synth_control_catalog`，现由纯 Zan 编译器 `src/compiler/Driver/` 驱动）：编译单元含
   `Gui.ControlFactory` 时，扫描全部类声明，凡 public（非 internal/private）、非抽象、
   非静态、继承链上有 `Gui.Control`、有可访问无参构造器（或未声明构造器）的类按
   类名入目录；生成 `__ZanControlCatalog.Create(kind)`（逐 kind 字符串比较）与 `Kinds()`。
-- **纯 Zan 编译器（zanc2）**：合成在 `src/compiler/Driver/ControlCatalogSynth.zan`（解析后、
-  语义分析前按 AST 收集同一判据，生成源码单元 `<control-catalog>`）；拉入在
-  `src/compiler/Sema/CatalogPullIn.zan`（由 `ModuleLoader` 驱动，包根取自包搜索根的
-  `zan.pkg`）。`Binder` 只保留签名桩，供不走该管线的宿主（LSP）。用例
+- **纯 Zan 编译器（zanc2）**：解析后、语义分析前按 AST 收集同一判据，生成源码单元 `<control-catalog>`；
+  拉入由 `src/compiler/Driver/PackageDiscovery.zan` 驱动，包根取自包搜索根的 `zan.pkg`。
+  `Binder` 只保留签名桩，供不走该管线的宿主（LSP）。用例
   `case_zanc2_gui_control_catalog` / `case_zanc2_gui_html_props_equivalence`。
 - **`[ControlKind]`**：`Name`（额外 kind，默认类名）、`Factory`（静态工厂方法名）、
   `Of`（泛型闭合实参）。泛型控件只有声明了 `Of` 才入目录。
-- **拉入**（`src/compiler_c/driver/prune_reach.c` `pi_catalog_*`）：`zan.pkg` 顶层
+- **拉入**（`src/compiler/Driver/PackageDiscovery.zan`）：`zan.pkg` 顶层
   `catalog = "Ns1 Ns2"` 声明目录命名空间。程序引用了 `ControlFactory`、且某个已编译文件
   `using` 了该命名空间时，**声明包自己的**、声明命名空间恰为该命名空间的文件整体拉入。
   兄弟包写进同一命名空间的文件（如 Zan.Gui.Workplace 的 `Gui.Widget`）不随之拉入；
@@ -58,7 +57,7 @@ checker 在编译单元里收集**控件类**：非抽象、继承链上有 `Gui
 有可访问的无参构造器（或带 `[ControlKind]` 工厂，见 3）。在唯一的调用点
 `ControlCatalog.Synthesized()` 原地合成一个工厂委托实参（合成静态类
 `__ZanControlCatalog`，`Create(string kind)` 是按 kind 的字符串分派、`Kinds()`
-返回名单），与 `__ZanActionDispatch` 同一合成路径（`src/compiler_c/driver/main_synth.c`）。
+返回名单），与 `__ZanActionDispatch` 同一编译器合成路径（`src/compiler/Driver/`）。
 
 - kind = 类名（与 `Control.Kind()` 默认值一致，见阶段 2b）；大小写不敏感匹配保留。
 - 泛型控件不参与默认发现；需要时用 `[ControlKind]` 指定闭合类型（见 3）。

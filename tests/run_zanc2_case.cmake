@@ -22,14 +22,17 @@ endif()
 if(DEFINED EXTRA_FLAGS)
   list(APPEND _cmd ${EXTRA_FLAGS})
 endif()
-# Generic codegen cases opt out of the production null/sendable gates; dedicated
-# diagnostic tests own those gates. Explicit --strict-* in EXTRA_FLAGS wins.
+# Generic codegen cases opt out of the production null/sendable/throws gates;
+# dedicated diagnostic tests own those gates. Explicit --strict-* in EXTRA_FLAGS wins.
 if(DEFINED EXTRA_FLAGS AND ";${EXTRA_FLAGS};" MATCHES ";(--publish|--release);")
   if(NOT ";${EXTRA_FLAGS};" MATCHES ";(--strict-null|--no-strict-null);")
     list(APPEND _cmd --no-strict-null)
   endif()
   if(NOT ";${EXTRA_FLAGS};" MATCHES ";(--strict-sendable|--no-strict-sendable);")
     list(APPEND _cmd --no-strict-sendable)
+  endif()
+  if(NOT ";${EXTRA_FLAGS};" MATCHES ";(--strict-throws|--no-strict-throws);")
+    list(APPEND _cmd --no-strict-throws)
   endif()
 endif()
 if(DEFINED EXPECT_INTERNAL_IR_SYMBOL)

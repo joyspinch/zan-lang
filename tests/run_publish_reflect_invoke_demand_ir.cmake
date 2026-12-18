@@ -7,7 +7,7 @@ endif()
 foreach(_case literal dynamic)
   set(_src "${WORKDIR}/tests/conformance/publish_reflect_invoke_demand_${_case}.zan")
   execute_process(
-    COMMAND "${ZANC}" "${_src}" --auto-stdlib --publish --no-strict-null --no-strict-sendable --emit-ir
+    COMMAND "${ZANC}" "${_src}" --auto-stdlib --publish --no-strict-null --no-strict-sendable --no-strict-throws --emit-ir
     WORKING_DIRECTORY "${WORKDIR}"
     OUTPUT_VARIABLE _ir
     ERROR_VARIABLE _err
