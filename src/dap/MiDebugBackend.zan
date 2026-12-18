@@ -11,6 +11,8 @@ namespace Zan.Dap;
 // Real GDB/MI and LLDB-MI debugger backend driving gdb / lldb-mi over ProcessSpawn pipes.
 public class MiDebugBackend : IDebugBackend {
     private const int MaxOutputChars = 16384;
+    private const int MaxLineBufferBytes = 4194304;
+    private const int MaxDynamicVarRefs = 4096;
 
     #if WINDOWS
     [DllImport("kernel32", EntryPoint = "OpenProcess")]
@@ -30,6 +32,7 @@ public class MiDebugBackend : IDebugBackend {
     private string programPath;
     private int miToken;
     private string lineBuffer;
+    private int lineBufPos;
     private DapWaitHook waitHook;
 
     private DapSessionState state;
@@ -70,6 +73,7 @@ public class MiDebugBackend : IDebugBackend {
         this.programPath = "";
         this.miToken = 0;
         this.lineBuffer = "";
+        this.lineBufPos = 0;
         this.waitHook = null;
 
         this.state = DapSessionState.Idle;
@@ -291,6 +295,7 @@ public class MiDebugBackend : IDebugBackend {
         string lowerExe = dbgExe.ToLower();
         this.isLldbMi = lowerExe.Contains("lldb-mi");
         this.lineBuffer = "";
+        this.lineBufPos = 0;
         this.miToken = 0;
 
         List<string> args = new List<string>();
@@ -318,28 +323,67 @@ public class MiDebugBackend : IDebugBackend {
         this.proc.Close();
         this.proc = null;
         this.lineBuffer = "";
+        this.lineBufPos = 0;
+    }
+
+    private static bool ContainsMiLineBreak(string text) {
+        if (text == null) { return false; }
+        for (int i = 0; i < text.Length; i = i + 1) {
+            int b = text[i] & 255;
+            if (b == 10 || b == 13 || b == 0) { return true; }
+        }
+        return false;
+    }
+
+    private bool AppendLineChunk(string chunk) {
+        int curLen = this.lineBuffer.Length;
+        if (this.lineBufPos >= curLen) {
+            this.lineBuffer = "";
+            this.lineBufPos = 0;
+            curLen = 0;
+        } else if (this.lineBufPos > 0 && (this.lineBufPos >= 4096 || this.lineBufPos * 2 >= curLen)) {
+            this.lineBuffer = this.lineBuffer.Substring(this.lineBufPos, curLen - this.lineBufPos);
+            this.lineBufPos = 0;
+            curLen = this.lineBuffer.Length;
+        }
+        int unread = curLen - this.lineBufPos;
+        if (unread + chunk.Length > MiDebugBackend.MaxLineBufferBytes) {
+            this.lineBuffer = "";
+            this.lineBufPos = 0;
+            return false;
+        }
+        this.lineBuffer = this.lineBuffer + chunk;
+        return true;
     }
 
     private string ReadNextLine(bool pollWaitHook) {
         if (this.proc == null) { return null; }
         for (;;) {
-            int nl = this.lineBuffer.IndexOf("\n");
-            if (nl >= 0) {
-                string line = this.lineBuffer.Substring(0, nl);
-                if (nl + 1 < this.lineBuffer.Length) {
-                    this.lineBuffer = this.lineBuffer.Substring(nl + 1, this.lineBuffer.Length - nl - 1);
-                } else {
-                    this.lineBuffer = "";
+            int curLen = this.lineBuffer.Length;
+            int nl = -1;
+            for (int i = this.lineBufPos; i < curLen; i = i + 1) {
+                if ((this.lineBuffer[i] & 255) == 10) {
+                    nl = i;
+                    break;
                 }
-                if (line.EndsWith("\r")) {
-                    line = line.Substring(0, line.Length - 1);
+            }
+            if (nl >= 0) {
+                int lineEnd = nl;
+                if (lineEnd > this.lineBufPos && (this.lineBuffer[lineEnd - 1] & 255) == 13) {
+                    lineEnd = lineEnd - 1;
+                }
+                string line = this.lineBuffer.Substring(this.lineBufPos, lineEnd - this.lineBufPos);
+                this.lineBufPos = nl + 1;
+                if (this.lineBufPos >= curLen) {
+                    this.lineBuffer = "";
+                    this.lineBufPos = 0;
                 }
                 return line;
             }
 
             string chunk = this.proc.ReadAvailable(65536);
             if (chunk != null && chunk.Length > 0) {
-                this.lineBuffer = this.lineBuffer + chunk;
+                if (!this.AppendLineChunk(chunk)) { return null; }
                 continue;
             }
 
@@ -353,15 +397,18 @@ public class MiDebugBackend : IDebugBackend {
             if (this.proc.HasExitCode() || (exitCheck != 0 - 258 && exitCheck != 0 - 1)) {
                 string tail = this.proc.ReadAvailable(65536);
                 if (tail != null && tail.Length > 0) {
-                    this.lineBuffer = this.lineBuffer + tail;
+                    if (!this.AppendLineChunk(tail)) { return null; }
                     continue;
                 }
-                if (this.lineBuffer.Length > 0) {
-                    string last = this.lineBuffer;
-                    this.lineBuffer = "";
-                    if (last.EndsWith("\r")) {
-                        last = last.Substring(0, last.Length - 1);
+                int rem = this.lineBuffer.Length - this.lineBufPos;
+                if (rem > 0) {
+                    int lineEnd = this.lineBuffer.Length;
+                    if (lineEnd > this.lineBufPos && (this.lineBuffer[lineEnd - 1] & 255) == 13) {
+                        lineEnd = lineEnd - 1;
                     }
+                    string last = this.lineBuffer.Substring(this.lineBufPos, lineEnd - this.lineBufPos);
+                    this.lineBuffer = "";
+                    this.lineBufPos = 0;
                     return last;
                 }
                 return null;
@@ -491,7 +538,8 @@ public class MiDebugBackend : IDebugBackend {
     }
 
     private MiRecord SendCommandCaptureConsole(string command, List<string> consoleLines) {
-        if (this.proc == null) { return null; }
+        if (this.proc == null || command == null) { return null; }
+        if (MiDebugBackend.ContainsMiLineBreak(command)) { return null; }
         this.miToken = this.miToken + 1;
         int tok = this.miToken;
         if (!this.proc.WriteLine(Convert.ToString(tok) + command)) {
@@ -1171,6 +1219,9 @@ public class MiDebugBackend : IDebugBackend {
             if (this.dynamicVarRefs[i] == varObjName) {
                 return DapConstants.VarRefDynamicBase + i;
             }
+        }
+        if (this.dynamicVarRefs.Count >= MiDebugBackend.MaxDynamicVarRefs) {
+            return 0;
         }
         int dynIdx = this.dynamicVarRefs.Count;
         this.dynamicVarRefs.Add(varObjName);
