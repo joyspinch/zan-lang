@@ -10,13 +10,14 @@ namespace Zan.Compiler.Codegen;
 
 /// <summary>
 /// Emits LLVM 20 DWARF / CodeView debug metadata via LlvmDiBuilder when compiling with -g.
-/// Creates DICompileUnit, DIFile cache, basic/pointer DITypes, DISubprograms, and per-instruction
-/// DILocation nodes mapped from SourceMap spans.
+/// Creates DICompileUnit, DIFile cache, basic/pointer/struct/class/enum DITypes,
+/// DISubprograms, local/parameter variables, and per-instruction DILocation nodes.
 /// </summary>
 public class DebugInfoBuilder {
     private const int FlagBehaviorWarning = 1;
     private const uint DwarfLangC = 1U;
     private const uint DwarfEmissionFull = 1U;
+    private const uint DwTagStructureType = 19U;
 
     private const uint DwAteBoolean = 2U;
     private const uint DwAteFloat = 4U;
@@ -29,6 +30,7 @@ public class DebugInfoBuilder {
     private LlvmDiBuilder dib;
     private MirModule mir;
     private SourceMap sourceMap;
+    private LlvmTypeMapper mapper;
     private bool enabled;
     private bool isOptimized;
     private bool publishMode;
@@ -37,6 +39,8 @@ public class DebugInfoBuilder {
     private nint primaryFileMd;
     private nint emptyExprMd;
     private Dictionary<int, nint> fileCache;
+    private Dictionary<int, nint> typeCache;
+    private ulong ptrBits;
 
     private nint diBool;
     private nint diI8;
@@ -64,13 +68,15 @@ public class DebugInfoBuilder {
         string targetTriple,
         bool emitDebugInfo,
         bool isOptimized,
-        bool publishMode = false
+        bool publishMode = false,
+        LlvmTypeMapper mapper = null
     ) {
         this.ctx = ctx;
         this.mod = mod;
         this.dib = null;
         this.mir = mir;
         this.sourceMap = sourceMap;
+        this.mapper = mapper;
         this.enabled = false;
         this.isOptimized = isOptimized;
         this.publishMode = publishMode;
@@ -78,6 +84,8 @@ public class DebugInfoBuilder {
         this.primaryFileMd = 0;
         this.emptyExprMd = 0;
         this.fileCache = new Dictionary<int, nint>();
+        this.typeCache = new Dictionary<int, nint>();
+        this.ptrBits = 64UL;
 
         this.diBool = 0;
         this.diI8 = 0;
@@ -160,8 +168,8 @@ public class DebugInfoBuilder {
         this.diF32 = this.dib.CreateBasicType("float", 32UL, DwAteFloat, 0U);
         this.diF64 = this.dib.CreateBasicType("double", 64UL, DwAteFloat, 0U);
 
-        ulong ptrBits = (this.mir != null && this.mir.Target != null) ? ((ulong)this.mir.Target.PointerSize() * 8UL) : 64UL;
-        this.diPtr = this.dib.CreatePointerType(this.diU8, ptrBits, (uint)ptrBits, "ptr");
+        this.ptrBits = (this.mir != null && this.mir.Target != null) ? ((ulong)this.mir.Target.PointerSize() * 8UL) : 64UL;
+        this.diPtr = this.dib.CreatePointerType(this.diU8, this.ptrBits, (uint)this.ptrBits, "ptr");
         this.emptyExprMd = this.dib.CreateExpression();
 
         this.enabled = true;
@@ -248,9 +256,231 @@ public class DebugInfoBuilder {
         return norm;
     }
 
+    private ulong FieldSizeBits(int typeId) {
+        if (this.mapper != null) {
+            int sz = this.mapper.GetTypeSizeBytes(typeId);
+            if (sz > 0) { return (ulong)sz * 8UL; }
+        }
+        if (this.mir != null && this.mir.Types != null && typeId > 0) {
+            SemaType ti = this.mir.Types.GetType(typeId);
+            if (ti.SizeBytes > 0) { return (ulong)ti.SizeBytes * 8UL; }
+        }
+        return this.ptrBits;
+    }
+
+    private uint FieldAlignBits(int typeId) {
+        if (this.mapper != null) {
+            int al = this.mapper.GetTypeAlignBytes(typeId);
+            if (al > 0) { return (uint)al * 8U; }
+        }
+        if (this.mir != null && this.mir.Types != null && typeId > 0) {
+            SemaType ti = this.mir.Types.GetType(typeId);
+            if (ti.AlignBytes > 0) { return (uint)ti.AlignBytes * 8U; }
+        }
+        return (uint)this.ptrBits;
+    }
+
+    private nint BuildEnumDiType(int typeId, SemaType ti) {
+        if (this.dib == null || this.mir == null || this.mir.Symbols == null || ti.SymId <= 0) {
+            return this.diI32;
+        }
+        Symbol sym = this.mir.Symbols.GetSymbol(ti.SymId);
+        string name = (sym.NameId > 0 && this.mir.Interner != null) ? this.mir.Interner.Get(sym.NameId) : ("enum_" + Convert.ToString(typeId));
+        nint fileMd = this.primaryFileMd;
+        uint lineNo = 1U;
+
+        int baseTypeId = ti.ElemTypeId > 0 ? ti.ElemTypeId : this.mir.Types.TypeI32;
+        nint baseDiTy = this.MapDiType(baseTypeId);
+        if (baseDiTy == 0) { baseDiTy = this.diI32; }
+        ulong sizeBits = this.FieldSizeBits(baseTypeId);
+        uint alignBits = this.FieldAlignBits(baseTypeId);
+        bool isUnsigned = this.mapper != null && !this.mapper.IsSignedIntType(baseTypeId);
+
+        List<nint> elems = new List<nint>();
+        int mCount = this.mir.Symbols.GetMemberCount(ti.SymId);
+        for (int i = 0; i < mCount; i = i + 1) {
+            Symbol ms = this.mir.Symbols.GetSymbol(this.mir.Symbols.GetMember(ti.SymId, i));
+            if (ms.Kind != SymbolKind.EnumMember || ms.NameId <= 0) { continue; }
+            string mName = this.mir.Interner != null ? this.mir.Interner.Get(ms.NameId) : "";
+            if (mName == null || mName.Length == 0) { continue; }
+            nint eMd = this.dib.CreateEnumerator(mName, ms.ConstValue, isUnsigned);
+            if (eMd != 0) { elems.Add(eMd); }
+        }
+        nint[] elemArr = new nint[elems.Count];
+        for (int i = 0; i < elems.Count; i = i + 1) { elemArr[i] = elems[i]; }
+
+        nint enumMd = this.dib.CreateEnumerationType(
+            this.cuMd,
+            name,
+            fileMd,
+            lineNo,
+            sizeBits,
+            alignBits,
+            elemArr,
+            baseDiTy);
+        if (enumMd == 0) { enumMd = baseDiTy; }
+        this.typeCache[typeId] = enumMd;
+        return enumMd;
+    }
+
+    private nint BuildCompositeDiType(int typeId, SemaType ti) {
+        if (this.dib == null || this.mir == null || this.mir.Symbols == null) {
+            return this.diPtr;
+        }
+        MirGenericSpec spec = ti.Kind == TypeKind.GenericInst ? this.mir.FindGenericSpec(typeId) : null;
+        bool isStruct = ti.Kind == TypeKind.Struct || (spec != null && spec.IsStruct);
+        if (!isStruct && ti.Kind == TypeKind.GenericInst && ti.SymId > 0) {
+            isStruct = this.mir.Symbols.GetSymbol(ti.SymId).Kind == SymbolKind.Struct;
+        }
+        if (ti.SymId <= 0 && spec == null) {
+            return this.diPtr;
+        }
+
+        string name = "type_" + Convert.ToString(typeId);
+        nint fileMd = this.primaryFileMd;
+        uint lineNo = 1U;
+        if (ti.SymId > 0) {
+            Symbol sym = this.mir.Symbols.GetSymbol(ti.SymId);
+            if (sym.NameId > 0 && this.mir.Interner != null) {
+                name = this.mir.Interner.Get(sym.NameId);
+            }
+        }
+
+        int payloadBytes = 0;
+        int alignBytes = 0;
+        if (spec != null) {
+            payloadBytes = spec.PayloadSize;
+            alignBytes = spec.AlignBytes;
+        } else if (isStruct) {
+            payloadBytes = this.mapper != null ? this.mapper.GetTypeSizeBytes(typeId) : ti.SizeBytes;
+            alignBytes = this.mapper != null ? this.mapper.GetTypeAlignBytes(typeId) : ti.AlignBytes;
+        } else {
+            payloadBytes = this.mapper != null ? this.mapper.GetClassPayloadSize(typeId, ti.SymId) : ti.PayloadSize;
+            alignBytes = (int)(this.ptrBits / 8UL);
+        }
+        if (payloadBytes < 1) { payloadBytes = 1; }
+        if (alignBytes < 1) { alignBytes = 1; }
+        ulong sizeBits = (ulong)payloadBytes * 8UL;
+        uint alignBits = (uint)alignBytes * 8U;
+
+        // Break recursive self-references (e.g. Node -> Node next) with a replaceable temporary node.
+        nint tmpStruct = this.dib.CreateReplaceableCompositeType(
+            DwTagStructureType,
+            name,
+            this.cuMd,
+            fileMd,
+            lineNo,
+            DwarfLangC,
+            sizeBits,
+            alignBits,
+            0U,
+            "");
+        if (tmpStruct == 0) {
+            this.typeCache[typeId] = this.diPtr;
+            return this.diPtr;
+        }
+
+        nint cachedHandle = isStruct
+            ? tmpStruct
+            : this.dib.CreatePointerType(tmpStruct, this.ptrBits, (uint)this.ptrBits, "");
+        if (cachedHandle == 0) { cachedHandle = this.diPtr; }
+        this.typeCache[typeId] = cachedHandle;
+
+        List<nint> members = new List<nint>();
+        if (spec != null) {
+            for (int i = 0; i < spec.FieldOrder.Count; i = i + 1) {
+                int fid = spec.FieldOrder[i];
+                int fOff = spec.GetFieldOffset(fid);
+                int fTid = spec.GetFieldType(fid);
+                if (fOff < 0 || fid <= 0) { continue; }
+                Symbol fs = this.mir.Symbols.GetSymbol(fid);
+                string fName = (fs.NameId > 0 && this.mir.Interner != null) ? this.mir.Interner.Get(fs.NameId) : ("field_" + Convert.ToString(i));
+                nint fDiTy = this.MapDiType(fTid);
+                if (fDiTy == 0) { fDiTy = this.diPtr; }
+                nint memMd = this.dib.CreateMemberType(
+                    tmpStruct,
+                    fName,
+                    fileMd,
+                    lineNo,
+                    this.FieldSizeBits(fTid),
+                    this.FieldAlignBits(fTid),
+                    (ulong)fOff * 8UL,
+                    0U,
+                    fDiTy);
+                if (memMd != 0) { members.Add(memMd); }
+            }
+        } else if (ti.SymId > 0) {
+            // Walk inheritance chain base-to-derived so class layouts include inherited fields.
+            List<int> chain = new List<int>();
+            int curSymId = ti.SymId;
+            int depth = 0;
+            while (curSymId > 0 && depth < 32) {
+                chain.Add(curSymId);
+                Symbol cs = this.mir.Symbols.GetSymbol(curSymId);
+                if (cs.BaseTypeId <= 0) { break; }
+                SemaType bt = this.mir.Types.GetType(cs.BaseTypeId);
+                if (bt.SymId <= 0 || bt.SymId == curSymId) { break; }
+                curSymId = bt.SymId;
+                depth = depth + 1;
+            }
+            for (int ci = chain.Count - 1; ci >= 0; ci = ci - 1) {
+                int ownerSym = chain[ci];
+                int mCount = this.mir.Symbols.GetMemberCount(ownerSym);
+                for (int i = 0; i < mCount; i = i + 1) {
+                    Symbol ms = this.mir.Symbols.GetSymbol(this.mir.Symbols.GetMember(ownerSym, i));
+                    if (!ms.HasInstanceStorage() || ms.SlotIndex < 0) { continue; }
+                    string fName = (ms.NameId > 0 && this.mir.Interner != null) ? this.mir.Interner.Get(ms.NameId) : ("field_" + Convert.ToString(i));
+                    nint fDiTy = this.MapDiType(ms.TypeId);
+                    if (fDiTy == 0) { fDiTy = this.diPtr; }
+                    nint memMd = this.dib.CreateMemberType(
+                        tmpStruct,
+                        fName,
+                        fileMd,
+                        lineNo,
+                        this.FieldSizeBits(ms.TypeId),
+                        this.FieldAlignBits(ms.TypeId),
+                        (ulong)ms.SlotIndex * 8UL,
+                        0U,
+                        fDiTy);
+                    if (memMd != 0) { members.Add(memMd); }
+                }
+            }
+        }
+
+        nint[] memArr = new nint[members.Count];
+        for (int i = 0; i < members.Count; i = i + 1) { memArr[i] = members[i]; }
+
+        nint realStruct = this.dib.CreateStructType(
+            this.cuMd,
+            name,
+            fileMd,
+            lineNo,
+            sizeBits,
+            alignBits,
+            0U,
+            0,
+            memArr,
+            DwarfLangC,
+            0,
+            "zan.di.t" + Convert.ToString(typeId));
+        if (realStruct != 0) {
+            this.dib.ReplaceAllUsesWith(tmpStruct, realStruct);
+            if (isStruct) {
+                this.typeCache[typeId] = realStruct;
+                return realStruct;
+            }
+            return cachedHandle;
+        }
+        return cachedHandle;
+    }
+
     private nint MapDiType(int typeId) {
         if (this.mir == null || this.mir.Types == null || typeId <= 0) {
             return 0;
+        }
+        nint cached = 0;
+        if (this.typeCache.TryGetValue(typeId, out cached)) {
+            return cached;
         }
         SemaType ti = this.mir.Types.GetType(typeId);
         switch (ti.Kind) {
@@ -262,7 +492,6 @@ public class DebugInfoBuilder {
             case TypeKind.U16: return this.diU16;
             case TypeKind.I32:
             case TypeKind.Char:
-            case TypeKind.Enum:
                 return this.diI32;
             case TypeKind.U32: return this.diU32;
             case TypeKind.I64: return this.diI64;
@@ -270,9 +499,19 @@ public class DebugInfoBuilder {
             case TypeKind.F32: return this.diF32;
             case TypeKind.F64: return this.diF64;
             case TypeKind.NInt:
+                return this.ptrBits == 32UL ? this.diI32 : this.diI64;
             case TypeKind.NUInt:
-            case TypeKind.String:
+                return this.ptrBits == 32UL ? this.diU32 : this.diU64;
+            case TypeKind.Enum:
+                if (this.mir.Symbols != null && ti.SymId > 0 && !MirLowerHelper.IsAdtEnumSym(this.mir.Symbols, ti.SymId)) {
+                    return this.BuildEnumDiType(typeId, ti);
+                }
+                return this.diPtr;
+            case TypeKind.Struct:
             case TypeKind.Class:
+            case TypeKind.GenericInst:
+                return this.BuildCompositeDiType(typeId, ti);
+            case TypeKind.String:
             case TypeKind.Interface:
             case TypeKind.Array:
             case TypeKind.Ptr:

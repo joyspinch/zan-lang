@@ -222,7 +222,8 @@ public partial class MirCodegen {
                 triple,
                 this.opts.EmitDebugInfo,
                 this.opts.OptLevel > 0,
-                this.opts.Publish || this.opts.Reproducible);
+                this.opts.Publish || this.opts.Reproducible,
+                this.mapper);
             this.intrinsics = new IntrinsicCodegen(this.ctx, this.mod, this.builder, this.mapper, this.mir);
 
             this.DeclareStaticGlobals();
@@ -304,6 +305,25 @@ public partial class MirCodegen {
                 mir.Sema = null;
             }
             string earlyPasses = Environment.GetEnvironmentVariable("ZAN_EARLY_PASSES");
+            string dumpOptIr = Environment.GetEnvironmentVariable("ZAN_DUMP_OPT_IR");
+            string singleUnitKey = "";
+            if (hasObj && !hasIr && !hasBc && !this.opts.IsLtoEnabled() &&
+                this.opts.CacheDir != null && this.opts.CacheDir.Length > 0 &&
+                (dumpOptIr == null || dumpOptIr.Length == 0)) {
+                string envFlags = Environment.GetEnvironmentVariable("ZAN_LLVM_FLAGS");
+                string cachePipe = passPipeline + "|" + (earlyPasses != null ? earlyPasses : "");
+                if (envFlags != null && envFlags.Length > 0) { cachePipe = cachePipe + "|flags:" + envFlags; }
+                singleUnitKey = ZmodArtifact.ComputeUnitKey(
+                    this.opts.CacheSchemaVersion + ":single",
+                    triple,
+                    cpu,
+                    features,
+                    cachePipe,
+                    this.mod.PrintToString());
+                if (ZmodArtifact.TryRestoreUnitObject(this.opts.CacheDir, singleUnitKey, this.opts.EmitObjPath)) {
+                    return true;
+                }
+            }
             if (earlyPasses != null && earlyPasses.Length > 0 && (this.opts.OptLevel > 0 || this.opts.OptimizeForSize || this.opts.MinSize)) {
                 string earlyErr = "";
                 if (!this.tm.RunPasses(this.mod, earlyPasses, out earlyErr)) {
@@ -343,7 +363,6 @@ public partial class MirCodegen {
                 msClosure = profCg ? Stopwatch.GetElapsedTimeMilliseconds(tCg0) : 0.0;
             }
 
-            string dumpOptIr = Environment.GetEnvironmentVariable("ZAN_DUMP_OPT_IR");
             if (dumpOptIr != null && dumpOptIr.Length > 0) {
                 File.WriteAllText(dumpOptIr, this.mod.PrintToString());
             }
@@ -385,6 +404,9 @@ public partial class MirCodegen {
                     if (!this.tm.EmitToFile(this.mod, this.opts.EmitObjPath, LlvmCodeGenFileType.ObjectFile, out emitErr)) {
                         this.ReportError("C0007", "failed to emit object file: " + emitErr);
                         return false;
+                    }
+                    if (singleUnitKey.Length > 0) {
+                        ZmodArtifact.StoreUnitObject(this.opts.CacheDir, singleUnitKey, this.opts.EmitObjPath);
                     }
                 }
             }
@@ -809,7 +831,9 @@ public partial class MirCodegen {
         List<int>[] entryUnwindBbs = null;
         this.ComputeFuncEhBlocks(fn, out entryUnwindSlots, out entryUnwindBbs, out this.curBlockIsTryTarget);
 
-        if (this.debugInfo != null && this.debugInfo.IsEnabled) {
+        bool emitDi = this.debugInfo != null && this.debugInfo.IsEnabled &&
+            (this.unitSharder == null || this.unitSharder.Owns(this.curFuncIdx));
+        if (emitDi) {
             string dispName = decl.MangledName;
             bool isLocal = !fn.IsEntry;
             if (fn.SymId > 0 && this.mir.Symbols != null && this.mir.Interner != null) {
@@ -878,7 +902,7 @@ public partial class MirCodegen {
                 this.ZeroLocalSlot(slot, loc.TypeId, llTy);
             }
 
-            if (this.debugInfo != null && this.debugInfo.IsEnabled) {
+            if (emitDi) {
                 this.debugInfo.DeclareLocal(loc, loc.IsParam ? paramIdx : 0, slot, this.builder);
             }
 
@@ -964,7 +988,7 @@ public partial class MirCodegen {
 
             for (int k = 0; k < blk.Insts.Count; k = k + 1) {
                 if (blk.Insts[k].Op == MirOp.Phi) { continue; }
-                if (this.debugInfo != null && this.debugInfo.IsEnabled) {
+                if (emitDi) {
                     this.debugInfo.SetLocation(blk.Insts[k].Span, this.builder);
                 }
                 this.curInstEhCleanup = blk.Insts[k].EhCleanup;
@@ -981,7 +1005,7 @@ public partial class MirCodegen {
 
             nint activeBb = this.builder.GetInsertBlock();
             if (activeBb != 0 && this.mod.GetBasicBlockTerminator(activeBb) == 0) {
-                if (this.debugInfo != null && this.debugInfo.IsEnabled) {
+                if (emitDi) {
                     this.debugInfo.SetLocation(blk.Term.Span, this.builder);
                 }
                 this.EmitTerm(blk.Term);
@@ -1034,7 +1058,7 @@ public partial class MirCodegen {
             }
         }
 
-        if (this.debugInfo != null && this.debugInfo.IsEnabled) {
+        if (emitDi) {
             this.debugInfo.EndFunction(this.builder);
         }
     }
