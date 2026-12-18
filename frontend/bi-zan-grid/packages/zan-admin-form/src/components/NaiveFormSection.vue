@@ -190,9 +190,10 @@ const activeFields = computed(() => getActiveSectionFields(props.section, props.
           :required="isFieldRequired(field)"
           :rule="getItemRule(field)"
           :feedback="getFeedback(field)"
+          :show-feedback="fieldErrors[field.field] ? true : undefined"
           :validation-status="getValidationStatus(field)"
         >
-          <div class="zan-naive-form__control-stack">
+          <div class="zan-naive-form__control-stack" :data-zan-field="field.field">
             <NInput
               v-if="field.component === 'input' || field.component === 'text'"
               :value="toTextValue(formData[field.field])"

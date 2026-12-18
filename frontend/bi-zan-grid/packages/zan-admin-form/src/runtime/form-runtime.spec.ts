@@ -52,6 +52,23 @@ const schema: ZanFormSchema = {
 };
 
 describe('zan-form runtime', () => {
+  it('localizes fallback errors across tabs while preserving explicit rule messages', () => {
+    const tabs: ZanFormSchema = {
+      tabs: [
+        { id: 'first', label: '基本信息', sections: [{ fields: [
+          { field: 'name', component: 'input', label: '名称', required: true },
+          { field: 'code', component: 'input', label: '编号', rules: [{ min: 3 }] }
+        ] }] },
+        { id: 'second', label: '联系信息', sections: [{ fields: [
+          { field: 'contact', component: 'input', label: '联系人', rules: [{ required: true, message: '请填写联系人' }] }
+        ] }] }
+      ]
+    };
+    expect(validateForm(tabs, { code: 'A' }, 'zh-CN').map(error => error.message))
+      .toEqual(['名称不能为空', '编号长度不能小于 3', '请填写联系人']);
+    expect(validateForm(tabs, {})[0].message).toBe('名称 is required');
+  });
+
   it('normalizes sections and required rules', () => {
     const normalized = normalizeSchema(schema);
     expect(normalized.layout?.labelWidth).toBe(96);

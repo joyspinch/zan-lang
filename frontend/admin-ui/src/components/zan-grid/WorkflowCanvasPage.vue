@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { isTopLayer } from 'zan-layer';
+import { handleSaveShortcut } from './forms/form-interaction';
 import { useEventListener } from '@vueuse/core';
 import {
   NButton,
@@ -1000,6 +1002,7 @@ function handleMinimapClick(ev: MouseEvent) {
 }
 
 async function handleSave() {
+  if (saving.value) return;
   saving.value = true;
   try {
     const payload = cloneGraph(graph.value);
@@ -1212,16 +1215,17 @@ function isEditableTarget(target: EventTarget | null): boolean {
 }
 
 useEventListener(window, 'keydown', (ev: KeyboardEvent) => {
-  if (ev.code === 'Space' && !isEditableTarget(ev.target)) {
+  if (ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) return;
+  if (isEditableTarget(ev.target) && !((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's')) return;
+  if (!stageRef.value?.offsetParent || !isTopLayer() || document.querySelector('.n-modal, .n-dialog, .n-drawer')) return;
+  if (ev.code === 'Space') {
     spaceHeld.value = true;
     return;
   }
   if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
-    ev.preventDefault();
-    void handleSave();
+    handleSaveShortcut(ev, handleSave);
     return;
   }
-  if (isEditableTarget(ev.target)) return;
   if (ev.key === 'Escape') {
     quickAddPopup.value = null;
     contextMenu.value = null;

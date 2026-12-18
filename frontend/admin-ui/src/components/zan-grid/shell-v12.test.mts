@@ -5,6 +5,7 @@ import { applySkin, makeSkin, matchesSkin } from '../../theme/skins.ts';
 import { controlForeground } from '../../theme/contrast.ts';
 import { mergeThemeSettings, resolveGridRowHeight, themeSettings } from '../../theme/settings.ts';
 import { changedFields, createPageQuery } from './page-query.ts';
+import { handleSaveShortcut, mergeLiveValues, patchTabValues } from './forms/form-interaction.ts';
 import { actionField, restoreTablePreferences, tablePreferences, tableScopeKey } from './table-preferences.ts';
 import {
   matchesRowSelectableRule,
@@ -19,6 +20,47 @@ import {
 const skins = ['porcelain', 'graphite', 'obsidian', 'linen', 'luxe', 'compact'].map(id => {
   const source = JSON.parse(readFileSync(new URL(`../../theme/preset/${id}.json`, import.meta.url), 'utf8'));
   return makeSkin(id, source);
+});
+
+test('tab input drops inactive branches and preserves unrelated drafts and metadata', () => {
+  const model = { mode: 'manual', amount: 100, company: '草稿', id: 15 };
+  patchTabValues(model, new Set(['mode', 'amount']), { mode: 'auto' });
+  assert.deepEqual(model, { mode: 'auto', company: '草稿', id: 15 });
+  const payload = {};
+  patchTabValues(payload, new Set(['company']), { company: '新公司' });
+  assert.deepEqual(payload, { company: '新公司' });
+});
+
+test('save refresh updates only submitted fields and respects explicit cleared values', () => {
+  const current = { phone: '草稿', company: '新公司', active: true, suffix: '旧值', id: 2 };
+  const data = { phone: '旧号码', company: '新公司有限公司', active: false, suffix: null };
+  const saved = mergeLiveValues(current, data, new Set(['company', 'active', 'suffix', 'id']));
+  assert.deepEqual(saved, { ...data, phone: '草稿', id: 2 });
+  assert.deepEqual(mergeLiveValues(current, data), { ...data, id: 2 });
+  assert.equal(current.company, '新公司');
+});
+
+test('save shortcuts accept Ctrl and Command once and leave IME and other shortcuts alone', () => {
+  let saves = 0;
+  let prevented = 0;
+  const key = (options: Partial<KeyboardEvent>, enter = false) => handleSaveShortcut({
+    key: 's', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, keyCode: 83,
+    repeat: false, isComposing: false, defaultPrevented: false, preventDefault: () => { prevented++; },
+    ...options
+  }, () => { saves++; }, enter);
+  key({});
+  key({ key: 'S', ctrlKey: false, metaKey: true });
+  key({ key: 'Enter' }, true);
+  key({ repeat: true });
+  key({ key: 'Enter' });
+  key({ isComposing: true });
+  key({ keyCode: 229 });
+  key({ ctrlKey: false });
+  key({ defaultPrevented: true });
+  key({ shiftKey: true });
+  key({ altKey: true });
+  assert.equal(saves, 3);
+  assert.equal(prevented, 4);
 });
 
 test('table scope separates operators, tenants, contexts and subpages without storing URL parameters', () => {

@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { isTopLayer, useLayerCloseGuard } from 'zan-layer';
+import { handleSaveShortcut } from './form-interaction';
 import { useEventListener } from '@vueuse/core';
 import { NAlert, NButton, NEmpty, NResult, NSpace, NSpin } from 'naive-ui';
 import { ZanNaiveFormRenderer, type ZanFormData, type ZanFormSchema, type ZanFormSubmitResult } from 'zan-admin-form/naive';
@@ -80,6 +82,9 @@ const customWidgets = getFormWidgetRegistry();
 const loading = ref(true);
 const submitting = ref(false);
 const error = ref('');
+const saveError = ref('');
+const confirmDiscard = ref(false);
+const continueButton = ref<InstanceType<typeof NButton>>();
 const previewText = ref('');
 const previewType = ref<'info' | 'warning' | 'success' | 'error'>('info');
 let previewTimer: ReturnType<typeof setTimeout> | null = null;
@@ -108,6 +113,8 @@ function hasSectionFields(schema: ZanFormSchema) {
 }
 
 const hasFormItems = computed(() => hasSectionFields(schemaConfig.value));
+
+const submitBlocked = computed(() => loading.value || submitting.value || !!error.value || !hasFormItems.value || confirmDiscard.value);
 
 const showSelectedBanner = computed(() => {
   if (props.chooseRow.length === 0) return false;
@@ -171,7 +178,6 @@ async function refreshDependentOptions() {
     });
     const sig = `${field.field}:${optionsUrl}:${JSON.stringify(params)}`;
     if (dynamicOptionCache.get(field.field) === sig) continue;
-    dynamicOptionCache.set(field.field, sig);
 
     try {
       const res = await request<any>({
@@ -188,6 +194,7 @@ async function refreshDependentOptions() {
         value: opt?.value ?? opt?.Value ?? opt?.id ?? '',
         disabled: Boolean(opt?.disabled)
       }));
+      dynamicOptionCache.set(field.field, sig);
       mutated = true;
     } catch {
       // keep previous options on transient error
@@ -397,7 +404,10 @@ async function loadEditData() {
   const response = customEditUrl
     ? await postDataAsync(props.local, resolveCrudActionUrl(props.apiObj, customEditUrl), editPayload)
     : await editDataAsync(props.local, props.apiObj, editPayload);
-  if (!isSuccessfulResponse(response) || !response?.data) return;
+  if (isUnmounted) return;
+  if (!isSuccessfulResponse(response) || !response?.data || typeof response.data !== 'object' || Array.isArray(response.data)) {
+    throw new Error(response?.error?.response?.data?.msg || '读取编辑数据失败');
+  }
 
   const responseData = response.data as Record<string, any>;
   const mergedValues = { ...initialFormModel.value };
@@ -483,6 +493,8 @@ async function loadFormConfig() {
       ? { data: inlineSchema }
       : await listConfAsync(resolveCrudActionUrl(props.apiObj, confAction), confRequestParams, controller.signal);
     if (isUnmounted || controller.signal.aborted) return;
+    if (!isSuccessfulResponse(initData)) throw new Error('加载表单配置失败');
+    dynamicOptionCache.clear();
     applyFormRuntimeConfig(initData?.data);
 
     if (!hasFormItems.value) {
@@ -510,7 +522,9 @@ async function loadFormConfig() {
     };
     applyInitialModel(buildInitialVisibleValues(), initialSubmitBase);
     await loadEditData();
+    if (isUnmounted) return;
     await refreshDependentOptions();
+    if (isUnmounted) return;
     schedulePreview();
     await nextTick();
     syncLayerHeightFromFormConfig();
@@ -518,6 +532,8 @@ async function loadFormConfig() {
     error.value = err.message || '加载表单配置失败';
   } finally {
     loading.value = false;
+    await nextTick();
+    if (isTopLayer(props.layerId)) void schemaFormRef.value?.focusField();
   }
 }
 
@@ -538,13 +554,10 @@ function buildRequestData(result: ZanFormSubmitResult) {
 }
 
 async function handleRendererSubmit(result: ZanFormSubmitResult) {
+  if (submitBlocked.value || isUnmounted) return;
+  submitting.value = true;
+  saveError.value = '';
   try {
-    if (!hasFormItems.value) {
-      window.$message?.warning('当前操作未配置表单项');
-      return;
-    }
-
-    submitting.value = true;
     const saveAction = String(
       runtimeSaveUrl.value ||
         props.data?.saveUrl ||
@@ -558,42 +571,55 @@ async function handleRendererSubmit(result: ZanFormSubmitResult) {
       buildRequestData(result)
     );
 
-    if (!response?.error) {
+    if (isUnmounted) return;
+    if (isSuccessfulResponse(response)) {
       window.$message?.success('提交成功');
       props.onRefresh?.();
       props.onClose?.();
     } else {
-      const message = response.error?.response?.data?.msg || response.error?.message || '提交失败';
-      window.$message?.error(message);
+      saveError.value = response?.error?.response?.data?.msg || response?.error?.message || '提交失败，请重试';
     }
   } catch (err: any) {
-    window.$message?.error(err?.message || '提交失败');
+    saveError.value = err?.message || '提交失败，请重试';
   } finally {
     submitting.value = false;
   }
 }
 
-function handleValidationFailed(errors: Array<{ message?: string }>) {
-  window.$message?.error(errors[0]?.message || '表单验证失败，请检查输入');
-}
-
 function handleSubmit() {
-  if (!hasFormItems.value) {
-    window.$message?.warning('当前操作未配置表单项');
-    return;
-  }
-
+  if (submitBlocked.value) return;
+  saveError.value = '';
   schemaFormRef.value?.submitForm();
 }
 
-async function handleReset() {
-  formModel.value = cloneFormValue(initialFormModel.value) || {};
-  await nextTick();
-  schemaFormRef.value?.resetForm();
+function handleReset() {
+  if (submitting.value) return;
+  saveError.value = '';
+  schemaFormRef.value?.resetForm(cloneFormValue(initialFormModel.value));
+  void schemaFormRef.value?.focusField();
 }
 
+function resumeEditing() {
+  confirmDiscard.value = false;
+  void schemaFormRef.value?.focusField();
+}
+
+function canDismiss() {
+  if (submitting.value) return false;
+  if (confirmDiscard.value) {
+    resumeEditing();
+    return false;
+  }
+  if (!props.showActions || !schemaFormRef.value?.isChanged(initialFormModel.value)) return true;
+  confirmDiscard.value = true;
+  nextTick(() => continueButton.value?.$el.focus());
+  return false;
+}
+
+useLayerCloseGuard(canDismiss);
+
 function handleCancel() {
-  props.onClose?.();
+  if (canDismiss()) props.onClose();
 }
 
 async function validate() {
@@ -614,14 +640,9 @@ const isMac = typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(naviga
 const saveShortcutLabel = isMac ? '⌘S' : 'Ctrl+S';
 
 useEventListener(window, 'keydown', (ev: KeyboardEvent) => {
-  if (!props.showActions || loading.value || submitting.value || !hasFormItems.value) return;
-  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey) {
-    const key = ev.key.toLowerCase();
-    if (key === 's' || ev.key === 'Enter') {
-      ev.preventDefault();
-      void handleSubmit();
-    }
-  }
+  if (!props.showActions || !(ev.ctrlKey || ev.metaKey)) return;
+  if (!isTopLayer(props.layerId) || document.querySelector('.n-modal, .n-dialog, .n-drawer')) return;
+  handleSaveShortcut(ev, handleSubmit, true);
 });
 
 onBeforeUnmount(() => {
@@ -649,7 +670,9 @@ onBeforeUnmount(() => {
       <NSpin size="large" />
     </div>
     <div v-else-if="error" class="error-container">
-      <NResult status="error" :title="error" />
+      <NResult status="error" :title="error">
+        <template #footer><NButton @click="loadFormConfig">重新加载</NButton></template>
+      </NResult>
     </div>
     <div v-else-if="!hasFormItems" class="empty-container">
       <NEmpty description="当前操作未配置表单项" />
@@ -673,23 +696,33 @@ onBeforeUnmount(() => {
         :size="formConfig.size || 'medium'"
         :label-placement="formConfig.labelPlacement || 'left'"
         :show-feedback="false"
+        validation-locale="zh-CN"
+        :disabled="submitting || confirmDiscard"
         @submit="handleRendererSubmit"
-        @validation-failed="handleValidationFailed"
+        @field-change="saveError = ''"
       />
       <NAlert v-if="previewText" :type="previewType" :bordered="false" class="mt-10px">
         {{ previewText }}
       </NAlert>
     </div>
     <div v-if="showActions" class="form-actions-fixed">
-      <NSpace>
-        <NButton type="primary" :loading="submitting" :disabled="!hasFormItems" @click="handleSubmit">
+      <NAlert v-if="saveError" type="error" role="alert" class="save-error">{{ saveError }}</NAlert>
+      <template v-if="confirmDiscard">
+        <span role="alert" class="draft-warning">有未保存的修改</span>
+        <NSpace>
+          <NButton ref="continueButton" type="primary" @click="resumeEditing">继续编辑</NButton>
+          <NButton type="error" secondary @click="onClose()">放弃修改</NButton>
+        </NSpace>
+      </template>
+      <NSpace v-else>
+        <NButton type="primary" :loading="submitting" :disabled="submitBlocked" @click="handleSubmit">
           <template #icon>
             <SvgIcon icon="material-symbols:save" />
           </template>
           <span>{{ submitText }}</span>
           <span class="ml-6px text-11px opacity-70 font-mono lt-sm:hidden">{{ saveShortcutLabel }}</span>
         </NButton>
-        <NButton :disabled="submitting || !hasFormItems" @click="handleReset">
+        <NButton :disabled="submitBlocked" @click="handleReset">
           {{ resetText }}
         </NButton>
         <NButton :disabled="submitting" @click="handleCancel">
@@ -731,9 +764,15 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
   display: flex;
   justify-content: flex-end;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
   padding: 10px 16px;
-  border-top: 1px solid var(--n-border-color);
-  background: var(--n-color);
+  border-top: 1px solid var(--zan-line);
+  background: var(--zan-surface);
   box-sizing: border-box;
 }
+
+.save-error { flex-basis: 100%; max-height: 7em; overflow: auto; }
+.draft-warning { margin-inline-end: auto; color: var(--zan-ink); font-weight: 500; }
 </style>

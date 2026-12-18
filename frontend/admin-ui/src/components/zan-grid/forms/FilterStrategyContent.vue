@@ -119,6 +119,7 @@ const removeStrategy = async (strategy: ZanTableFilterStrategyItem) => {
 };
 
 const saveCurrentStrategy = async () => {
+  if (saving.value) return;
   if (!canSaveCurrentModel.value) {
     return;
   }
@@ -189,7 +190,7 @@ onMounted(() => {
       </div>
       <div class="filter-strategy-content__field">
         <span class="filter-strategy-content__label">策略名：</span>
-        <NInput v-model:value="strategyName" placeholder="请输入策略名称" @keydown.enter.prevent="saveCurrentStrategy" />
+        <NInput v-model:value="strategyName" placeholder="请输入策略名称" :disabled="saving" @keydown.enter="!$event.isComposing && !$event.repeat && saveCurrentStrategy()" />
       </div>
       <div class="filter-strategy-content__actions">
         <NButton type="primary" ghost :disabled="!selectedStrategy" @click="applySelectedStrategy">

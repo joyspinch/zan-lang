@@ -25,7 +25,6 @@ import {
   inject,
   useSlots,
   nextTick,
-  onMounted,
   onUnmounted,
   StyleValue,
 } from 'vue'
@@ -56,6 +55,7 @@ import { useMove, useResize } from '../composable/useDragable'
 import { nextIndex, zIndexKey } from '../tokens'
 import ZanRender from './Render.vue'
 
+import { isTopLayer, provideLayerGuards, registerLayer } from '../composable/layerKeyboard'
 import '../styles/index.css'
 
 defineOptions({
@@ -113,6 +113,7 @@ const props = withDefaults(defineProps<LayerProps>(), {
 
 const emit = defineEmits(['close', 'update:modelValue', 'opened'])
 
+const canDismiss = provideLayerGuards()
 const slots = useSlots()
 const max: Ref<boolean> = ref(false)
 const min: Ref<boolean> = ref(false)
@@ -383,6 +384,7 @@ const minHandle = async () => {
     if (_t.value) t.value = _t.value
     if (_l.value) l.value = _l.value
     min.value = false
+    setTop()
     listenDocument()
     props.revert(id.value)
   } else {
@@ -425,7 +427,6 @@ watch(
       firstOpenDelayCalculation()
       setIndex()
       listenDocument()
-      attachKeydownListener()
       nextTick(() => {
         props.success(id.value)
       })
@@ -433,7 +434,6 @@ watch(
     }
 
     detachDragListeners()
-    detachKeydownListener()
     removeListener()
     beforeCloseSaveData()
     if (previousVisible !== undefined) {
@@ -553,24 +553,14 @@ const supportMove = function () {
   })
 }
 
-const handleKeydown = (event: KeyboardEvent) => {
-  if (event.key !== 'Escape' || !visible.value) return
-  if (props.closeBtn === false || type === 3 || type === 6) return
-  closeHandle()
-}
-
-let keydownAttached = false
-const attachKeydownListener = () => {
-  if (keydownAttached || typeof document === 'undefined') return
-  document.addEventListener('keydown', handleKeydown)
-  keydownAttached = true
-}
-
-const detachKeydownListener = () => {
-  if (!keydownAttached || typeof document === 'undefined') return
-  document.removeEventListener('keydown', handleKeydown)
-  keydownAttached = false
-}
+// Register only visible, interactive layers. Minimized windows release keyboard ownership.
+watch([visible, min, layerRef], ([shown, minimized, element], _, onCleanup) => {
+  if (!shown || minimized || !element || type === 3 || type === 6 || props.isMessage) return
+  onCleanup(registerLayer({
+    id: id.value, element, modal: !!props.shade,
+    dismiss: () => { if (props.closeBtn !== false) closeHandle() }
+  }))
+}, { immediate: true, flush: 'post' })
 
 const htmlFragmentContent = computed(() => {
   const raw =
@@ -616,6 +606,10 @@ const contentClasses = computed(() => {
  * 关闭操作
  */
 const closeHandle = () => {
+  if (!canDismiss()) {
+    if (min.value) void minHandle()
+    return
+  }
   if (typeof props.beforeClose === 'function') {
     const result = props.beforeClose(id.value)
     // @ts-ignore
@@ -741,10 +735,10 @@ const resetCalculationPohtosArea = function (photoIndex: number) {
 }
 
 /**
- * 指定弹出层, 在点击标题时, 设置当前弹出层为最上层
+ * 激活窗口时同步视觉和键盘层级
  */
 const setTop = function () {
-  if (!props.zIndex) {
+  if (!props.zIndex && !isTopLayer(id.value)) {
     index.value = nextIndex()
   }
 }
@@ -841,15 +835,8 @@ const handleAfterEnter = () => {
   emit('opened')
 }
 
-/**
- * 当 content 高度发生变化时, 重新计算 offset 偏移量
- */
-onMounted(() => {
-})
-
 onUnmounted(() => {
   detachDragListeners()
-  detachKeydownListener()
   removeListener()
   if (min.value) {
     updateMinArrays(id.value, false)
@@ -984,6 +971,7 @@ const revert = () => {
 
   min.value = false
   max.value = false
+  setTop()
   w.value = _w.value
   h.value = _h.value
   if (_t.value) t.value = _t.value
@@ -998,7 +986,7 @@ const resizeTo = (size: LayerResizeOptions) => {
   })
 }
 
-defineExpose({ reset, open, close, full, min: mini, revert, resize: resizeTo })
+defineExpose({ reset, open, close, requestClose: closeHandle, full, min: mini, revert, resize: resizeTo })
 </script>
 
 <template>
@@ -1022,6 +1010,9 @@ defineExpose({ reset, open, close, full, min: mini, revert, resize: resizeTo })
         class="zan-layer zan-layer-border"
         :id="id"
         role="dialog"
+        tabindex="-1"
+        @pointerdown.capture="setTop"
+        :aria-label="typeof title === 'string' ? title : undefined"
         :aria-modal="shade ? 'true' : undefined"
         :class="[boxClasses, { 'zan-layer-min': min }]"
         :style="styles"
@@ -1033,7 +1024,6 @@ defineExpose({ reset, open, close, full, min: mini, revert, resize: resizeTo })
           :title="title"
           :titleStyle="titleStyle"
           :move="move"
-          @mousedown="setTop"
         >
           <slot name="title"></slot>
         </Title>

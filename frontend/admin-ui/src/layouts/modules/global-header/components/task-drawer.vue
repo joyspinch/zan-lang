@@ -37,8 +37,16 @@ const handleClose = () => {
   emit('update:show', false);
 };
 
+// Wait for the drawer to release its focus trap before restoring the window or its draft prompt.
+let pendingLayerAction: (() => void) | undefined;
+function afterDrawerLeave() {
+  const action = pendingLayerAction;
+  pendingLayerAction = undefined;
+  action?.();
+}
+
 const handleRestoreLayer = (id: string) => {
-  taskStore.restoreMinimizedLayer(id);
+  pendingLayerAction = () => taskStore.restoreMinimizedLayer(id);
   handleClose();
 };
 
@@ -49,7 +57,8 @@ const handleCloseLayer = (id: string) => {
     positiveText: '确定',
     negativeText: '取消',
     onPositiveClick: () => {
-      taskStore.closeMinimizedLayer(id);
+      pendingLayerAction = () => taskStore.closeMinimizedLayer(id);
+      handleClose();
     }
   });
 };
@@ -96,7 +105,7 @@ const getProgressStatus = (status: TaskItem['status']) => {
 </script>
 
 <template>
-  <NDrawer :show="show" width="min(440px, 100vw)" placement="right" @update:show="handleClose">
+  <NDrawer :show="show" width="min(440px, 100vw)" placement="right" @update:show="handleClose" @after-leave="afterDrawerLeave">
     <NDrawerContent closable>
       <template #header>
         <div class="flex items-center justify-between gap-2 w-full pr-6">
@@ -119,15 +128,15 @@ const getProgressStatus = (status: TaskItem['status']) => {
 
       <NEmpty v-if="totalCount === 0" description="暂无最小化窗口或后台任务" class="py-16">
         <template #extra>
-          <p class="mx-6 text-xs text-gray-500 leading-relaxed text-center">
-            弹窗点击最小化后会收起到这里，点击即可原位还原；后端异步批量任务也会在此实时展示进度。
+          <p class="mx-6 text-xs task-caption leading-relaxed text-center">
+            最小化的窗口会收在这里，点击即可还原。后台任务的进度也会在这里更新。
           </p>
         </template>
       </NEmpty>
 
       <div v-else class="flex flex-col gap-4">
         <div v-if="minimizedLayers.length > 0">
-          <div class="mb-2 text-xs font-semibold text-gray-500">已最小化窗口（点击还原）</div>
+          <div class="mb-2 text-xs font-semibold task-caption">已最小化窗口（点击还原）</div>
           <div class="flex flex-col gap-2">
             <NCard
               v-for="item in minimizedLayers"
@@ -159,7 +168,7 @@ const getProgressStatus = (status: TaskItem['status']) => {
         </div>
 
         <div v-if="backgroundTasks.length > 0">
-          <div class="mb-2 text-xs font-semibold text-gray-500">后台异步任务</div>
+          <div class="mb-2 text-xs font-semibold task-caption">后台异步任务</div>
           <div class="flex flex-col gap-3">
             <NCard v-for="task in backgroundTasks" :key="task.id" size="small">
               <div class="flex items-center justify-between gap-2 mb-2">
@@ -187,7 +196,7 @@ const getProgressStatus = (status: TaskItem['status']) => {
                 class="mb-2"
               />
 
-              <div class="flex items-center justify-between text-xs text-gray-500 mb-2">
+              <div class="flex items-center justify-between text-xs task-caption mb-2">
                 <span class="truncate">{{ task.msg }}</span>
                 <span class="flex-shrink-0 ml-2">{{ task.createDate }}</span>
               </div>
@@ -250,3 +259,7 @@ const getProgressStatus = (status: TaskItem['status']) => {
     </NDrawerContent>
   </NDrawer>
 </template>
+
+<style scoped>
+.task-caption { color: var(--zan-muted); }
+</style>

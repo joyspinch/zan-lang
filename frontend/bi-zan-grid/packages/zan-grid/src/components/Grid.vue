@@ -5628,13 +5628,8 @@ const isMenuInteractionTarget = (target: EventTarget | null) => {
 const handleTransientMenuOutsideInteraction = (event: Event) => {
   if (event.type === 'focusin') {
     const root = gridRootRef.value
-    const target = event.target as Node | null
     const elementTarget = event.target as HTMLElement | null
-    if (root && target && root.contains(target)) {
-      isGridInteractionActive.value = true
-    } else if (!elementTarget?.closest('.zan-layer')) {
-      isGridInteractionActive.value = false
-    }
+    isGridInteractionActive.value = !!root && elementTarget?.closest('.zan-grid') === root
   }
 
   if (!headerMenu.value.visible && !headerActionMenu.value.visible && !contextMenu.value.visible) {

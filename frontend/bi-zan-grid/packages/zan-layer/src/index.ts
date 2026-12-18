@@ -235,6 +235,12 @@ export const layer = {
     return layerId;
   },
 
+  // User dismissal honors beforeClose and unsaved form guards.
+  requestClose: (id: string) => {
+    const instance = findById(id);
+    instance?.modalInstance.component?.exposed?.requestClose();
+  },
+
   // 关闭弹窗
   close: (id: any) => {
     const instance = findById(id);
@@ -313,6 +319,7 @@ const ZanLayerPlugin = {
 };
 
 export { ZanLayer, layer as zanLayer };
+export { isTopLayer, useLayerCloseGuard } from './composable/layerKeyboard';
 export default ZanLayerPlugin;
 export * from './types';
 

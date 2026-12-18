@@ -6,39 +6,6 @@ import { useAppStore } from '@/store/modules/app';
 import { useThemeStore } from '@/store/modules/theme';
 import { useTaskStore } from '@/store/modules/task';
 
-// Global LIFO stack of open zan-layer modals so pressing Esc closes only the topmost layer
-const globalLayerStack: Array<{ id: string; close: () => void }> = [];
-let escListenerBound = false;
-
-function handleGlobalLayerEsc(e: KeyboardEvent) {
-  if (e.key !== 'Escape' || e.isComposing || globalLayerStack.length === 0) return;
-  // Let open dropdown/popover/select menus handle Esc first
-  if (document.querySelector('.n-dropdown-menu, .n-base-select-menu, .n-popover')) return;
-  const top = globalLayerStack[globalLayerStack.length - 1];
-  if (!top) return;
-  e.preventDefault();
-  top.close();
-}
-
-function registerGlobalLayer(id: string, close: () => void) {
-  if (!escListenerBound && typeof window !== 'undefined') {
-    window.addEventListener('keydown', handleGlobalLayerEsc);
-    escListenerBound = true;
-  }
-  const idx = globalLayerStack.findIndex(item => item.id === id);
-  if (idx >= 0) globalLayerStack.splice(idx, 1);
-  globalLayerStack.push({ id, close });
-}
-
-function unregisterGlobalLayer(id: string) {
-  const idx = globalLayerStack.findIndex(item => item.id === id);
-  if (idx >= 0) globalLayerStack.splice(idx, 1);
-  if (globalLayerStack.length === 0 && escListenerBound && typeof window !== 'undefined') {
-    window.removeEventListener('keydown', handleGlobalLayerEsc);
-    escListenerBound = false;
-  }
-}
-
 export interface OpenNaiveLayerOptions {
   title: string;
   component: any;
@@ -72,7 +39,6 @@ export function useLayerScope() {
   const closeAll = () => {
     for (const id of Array.from(activeLayerIds)) {
       activeLayerIds.delete(id);
-      unregisterGlobalLayer(id);
       taskStore.unregisterLayer(id);
       try {
         layer.close(id);
@@ -102,7 +68,6 @@ export function useLayerScope() {
       onClose: () => {
         if (!layerId) return;
         activeLayerIds.delete(layerId);
-        unregisterGlobalLayer(layerId);
         taskStore.unregisterLayer(layerId);
         layer.close(layerId);
       }
@@ -158,7 +123,6 @@ export function useLayerScope() {
       end: () => {
         if (layerId) {
           activeLayerIds.delete(layerId);
-          unregisterGlobalLayer(layerId);
           taskStore.unregisterLayer(layerId);
         }
         options.onEnd?.();
@@ -168,7 +132,6 @@ export function useLayerScope() {
     if (layerId) {
       reactiveProps.layerId = layerId;
       activeLayerIds.add(layerId);
-      registerGlobalLayer(layerId, () => reactiveProps.onClose());
     }
 
     return layerId;

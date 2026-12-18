@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, nextTick, reactive, ref, watch } from 'vue';
 import {
   NButton,
   NForm,
@@ -16,9 +16,9 @@ import type {
   ZanFormSubmitResult
 } from '../schema/types';
 import { normalizeSchema } from '../schema/normalize';
-import { getActiveSchemaFields, isFieldDisabled, isFieldReadonly, isFieldRequired } from '../runtime/dynamic';
+import { getActiveSchemaFields, getActiveSectionFields, isFieldDisabled, isFieldReadonly, isFieldRequired } from '../runtime/dynamic';
 import { cloneDefaultValue, deepEqual } from '../runtime/equal';
-import { validateForm, type ZanFormValidationError } from '../runtime/validation';
+import { validateForm, type ValidationLocale, type ZanFormValidationError } from '../runtime/validation';
 import { buildSubmitPayload } from '../runtime/value-path';
 import NaiveFormSection from './NaiveFormSection.vue';
 
@@ -36,6 +36,7 @@ const props = withDefaults(
     size?: 'small' | 'medium' | 'large';
     labelPlacement?: 'left' | 'top';
     showFeedback?: boolean;
+    validationLocale?: ValidationLocale;
   }>(),
   {
     modelValue: () => ({}),
@@ -59,6 +60,7 @@ const emit = defineEmits<{
   'field-change': [field: string, value: unknown, values: ZanFormData];
 }>();
 
+const root = ref<HTMLElement>();
 const formData = reactive<ZanFormData>({});
 const activeTabId = ref('');
 const validationErrors = ref<ZanFormValidationError[]>([]);
@@ -159,27 +161,55 @@ function updateField(field: ZanFormField, value: unknown) {
   const values = { ...formData };
   emit('update:modelValue', values);
   emit('field-change', field.field, value, values);
+  if (!validationErrors.value.length) return;
   const activeFieldKeys = new Set(getActiveSchemaFields(schemaConfig.value, formData).map(item => item.field));
   validationErrors.value = validationErrors.value.filter(error => error.field !== field.field && activeFieldKeys.has(error.field));
 }
 
-function resetForm() {
-  const defaults = buildActiveFormData({});
-  replaceFormData(defaults);
+function resetForm(source: ZanFormData = {}) {
+  replaceFormData(buildActiveFormData(source));
   validationErrors.value = [];
   emit('update:modelValue', { ...formData });
 }
 
-function submitForm() {
-  const values = buildActiveFormData(formData);
-  const errors = validateForm(schemaConfig.value, values);
-  validationErrors.value = errors;
+async function focusField(key?: string) {
+  if (key) {
+    const tab = schemaConfig.value.tabs?.find(item => item.sections.some(section =>
+      getActiveSectionFields(section, formData).some(field => field.field === key)
+    ));
+    if (tab) activeTabId.value = tab.id;
+  }
+  await nextTick();
+  const controls = root.value?.querySelectorAll<HTMLElement>('[data-zan-field]');
+  if (!controls) return;
+  for (const control of Array.from(controls)) {
+    if (key && control.dataset.zanField !== key) continue;
+    const candidates = control.querySelectorAll<HTMLElement>('input, textarea, select, button, [tabindex], [contenteditable="true"]');
+    const target = Array.from(candidates).find(el => el.tabIndex >= 0 && el.getClientRects().length &&
+      !el.matches(':disabled, [readonly], [aria-disabled="true"]'));
+    if (!target && !key) continue;
+    target?.focus({ preventScroll: true });
+    control.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    return;
+  }
+}
 
+function validate() {
+  if (props.disabled || props.readonly) return false;
+  const values = buildActiveFormData(formData);
+  const errors = validateForm(schemaConfig.value, values, props.validationLocale);
+  validationErrors.value = errors;
   if (errors.length) {
     emit('validation-failed', errors);
+    void focusField(errors[0].field);
     return false;
   }
+  return values;
+}
 
+function submitForm() {
+  const values = validate();
+  if (!values) return false;
   emit('submit', {
     values,
     payload: buildSubmitPayload(schemaConfig.value, values, props.submitContext)
@@ -188,13 +218,16 @@ function submitForm() {
 }
 
 defineExpose({
+  focusField,
+  validate,
+  isChanged: (source: ZanFormData) => !deepEqual(formData, buildActiveFormData(source)),
   resetForm,
   submitForm
 });
 </script>
 
 <template>
-  <section class="zan-naive-form">
+  <section ref="root" class="zan-naive-form">
     <header v-if="schemaConfig.title || schemaConfig.description" class="zan-naive-form__header">
       <h2 v-if="schemaConfig.title">{{ schemaConfig.title }}</h2>
       <p v-if="schemaConfig.description">{{ schemaConfig.description }}</p>
@@ -239,7 +272,7 @@ defineExpose({
 
       <footer v-if="showActions && !readonly" class="zan-naive-form__actions">
         <NSpace justify="end">
-          <NButton :disabled="disabled" @click="resetForm">
+          <NButton :disabled="disabled" @click="resetForm()">
             {{ resetLabel }}
           </NButton>
           <NButton type="primary" :disabled="disabled" attr-type="submit">
