@@ -29,7 +29,10 @@ internal struct CrashBuf4096 {
 
 public static class CoreEh {
     // ---- Structured crash metadata (S14: sched_seed & recent input frames) ----
+    // Protected by a seqlock (s_crashMetaSeq: odd=writing, even=consistent) so async-signal
+    // readers (CrashSigHandler) are wait-free and never deadlock on a spinlock.
     static int s_crashMetaLock = 0;
+    static uint s_crashMetaSeq = 0U;
     static ulong s_crashSchedSeed = 0UL;
     static int s_crashSchedSeedSet = 0;
     static InlineArray<8, CrashInputFrameSlot> s_inputFrames;
@@ -46,21 +49,24 @@ public static class CoreEh {
     public static void CrashSetSchedSeed(ulong seed) {
         nint lk = NativeMemory.AddressOf(ref s_crashMetaLock);
         CoreCrt.SpinLockWord(lk);
+        uint seq = Atomic.Load(ref s_crashMetaSeq, MemoryOrder.Relaxed);
+        Atomic.Store(ref s_crashMetaSeq, seq + 1U, MemoryOrder.Release);
         s_crashSchedSeed = seed;
         s_crashSchedSeedSet = 1;
+        Atomic.Store(ref s_crashMetaSeq, seq + 2U, MemoryOrder.Release);
         CoreCrt.SpinUnlockWord(lk);
     }
 
     [Export("zan_crash_has_sched_seed")]
     [NoAlloc]
     public static int CrashHasSchedSeed() {
-        return s_crashSchedSeedSet;
+        return Atomic.Load(ref s_crashSchedSeedSet, MemoryOrder.Acquire);
     }
 
     [Export("zan_crash_get_sched_seed")]
     [NoAlloc]
     public static ulong CrashGetSchedSeed() {
-        return s_crashSchedSeed;
+        return Atomic.Load(ref s_crashSchedSeed, MemoryOrder.Acquire);
     }
 
     [Export("zan_crash_record_input_frame")]
@@ -68,6 +74,8 @@ public static class CoreEh {
     public static void CrashRecordInputFrame(ulong frameId, nint label) {
         nint lk = NativeMemory.AddressOf(ref s_crashMetaLock);
         CoreCrt.SpinLockWord(lk);
+        uint seq = Atomic.Load(ref s_crashMetaSeq, MemoryOrder.Relaxed);
+        Atomic.Store(ref s_crashMetaSeq, seq + 1U, MemoryOrder.Release);
         int slotIdx = s_inputFrameHead;
         s_inputFrameHead = (s_inputFrameHead + 1) & 7;
         if (s_inputFrameCount < 8) { s_inputFrameCount = s_inputFrameCount + 1; }
@@ -85,25 +93,35 @@ public static class CoreEh {
                 i = i + 1;
             }
         }
+        Atomic.Store(ref s_crashMetaSeq, seq + 2U, MemoryOrder.Release);
         CoreCrt.SpinUnlockWord(lk);
     }
 
     [Export("zan_crash_get_input_frame_count")]
     [NoAlloc]
     public static int CrashGetInputFrameCount() {
-        return s_inputFrameCount;
+        uint seq = Atomic.Load(ref s_crashMetaSeq, MemoryOrder.Acquire);
+        if ((seq & 1U) != 0U) return 0;
+        int cnt = Atomic.Load(ref s_inputFrameCount, MemoryOrder.Acquire);
+        if (Atomic.Load(ref s_crashMetaSeq, MemoryOrder.Acquire) != seq) return 0;
+        return cnt;
     }
 
     [Export("zan_crash_get_input_frame")]
     [NoAlloc]
     public static int CrashGetInputFrame(int idx, nint outFrameIdPtr, nint outBuf, int bufCap) {
-        if (idx < 0 || idx >= s_inputFrameCount) return 0;
-        int start = (s_inputFrameHead - s_inputFrameCount) & 7;
+        uint seq1 = Atomic.Load(ref s_crashMetaSeq, MemoryOrder.Acquire);
+        if ((seq1 & 1U) != 0U) return 0;
+        int cnt = s_inputFrameCount;
+        int head = s_inputFrameHead;
+        if (idx < 0 || idx >= cnt) return 0;
+        int start = (head - cnt) & 7;
         int slotIdx = (start + idx) & 7;
         nint baseP = NativeMemory.AddressOf(ref s_inputFrames);
         nint slotP = baseP + (nint)((long)slotIdx * (long)sizeof(CrashInputFrameSlot));
+        ulong fid = NativeMemory.Read<ulong>(slotP);
         if (outFrameIdPtr != (nint)0) {
-            NativeMemory.Write<ulong>(outFrameIdPtr, NativeMemory.Read<ulong>(slotP));
+            NativeMemory.Write<ulong>(outFrameIdPtr, fid);
         }
         if (outBuf != (nint)0 && bufCap > 0) {
             nint lblP = slotP + (nint)8;
@@ -111,11 +129,12 @@ public static class CoreEh {
             while (i < bufCap - 1 && i < 63) {
                 byte b = NativeMemory.At<byte>(lblP, (long)i);
                 NativeMemory.At<byte>(outBuf, (long)i) = b;
-                if (b == (byte)0) return 1;
+                if (b == (byte)0) break;
                 i = i + 1;
             }
             NativeMemory.At<byte>(outBuf, (long)i) = (byte)0;
         }
+        if (Atomic.Load(ref s_crashMetaSeq, MemoryOrder.Acquire) != seq1) return 0;
         return 1;
     }
 
@@ -228,25 +247,60 @@ public static class CoreEh {
             }
         }
     }
-    // ---- Runtime exception class-hierarchy parent table (child -> parent) ----
+    // ---- Runtime exception class-hierarchy parent hash table (child -> parent, O(1) lookup) ----
     const int MaxParentDepth = 32;
     static int s_ehParentLock = 0;
     static nint s_ehParents = (nint)0;
     static int s_ehParentCount = 0;
-    static int s_ehParentCap = 0;
+    static int s_ehParentCap = 0; // power of two
+
+    [NoAlloc]
+    static ulong HashCStr(nint s) {
+        ulong h = 14695981039346656037UL;
+        if (s == (nint)0) return h;
+        long i = 0L;
+        while (i < 512L) {
+            byte b = NativeMemory.At<byte>(s, i);
+            if (b == (byte)0) break;
+            h = (h ^ (ulong)b) * 1099511628211UL;
+            i = i + 1L;
+        }
+        return h;
+    }
 
     [NoAlloc]
     static nint FindParentEntryLocked(nint childName) {
         nint tbl = s_ehParents;
-        int cnt = s_ehParentCount;
-        for (int i = 0; i < cnt; i++) {
-            nint p = tbl + (nint)((long)i * (long)sizeof(EhParentEntry));
+        int cap = s_ehParentCap;
+        if (tbl == (nint)0 || cap <= 0) return (nint)0;
+        ulong mask = (ulong)(cap - 1);
+        ulong idx = HashCStr(childName) & mask;
+        for (int step = 0; step < cap; step++) {
+            nint p = tbl + (nint)(idx * (ulong)sizeof(EhParentEntry));
             nint c = NativeMemory.AsRef<EhParentEntry>(p).Child;
+            if (c == (nint)0) return (nint)0;
             if (c == childName || CoreCrt.CStrcmp(c, childName) == 0) {
                 return p;
             }
+            idx = (idx + 1UL) & mask;
         }
         return (nint)0;
+    }
+
+    [NoAlloc]
+    static void InsertParentIntoTable(nint tbl, int cap, nint childName, nint parentName) {
+        ulong mask = (ulong)(cap - 1);
+        ulong idx = HashCStr(childName) & mask;
+        while (true) {
+            nint p = tbl + (nint)(idx * (ulong)sizeof(EhParentEntry));
+            ref EhParentEntry e = ref NativeMemory.AsRef<EhParentEntry>(p);
+            if (e.Child == (nint)0) {
+                e.Child = childName;
+                e.Parent = parentName;
+                return;
+            }
+            idx = (idx + 1UL) & mask;
+        }
     }
 
     // ---- Per-thread TLS for active exception slot ----
@@ -550,6 +604,7 @@ public static class CoreEh {
 
     // Registers an exception inheritance edge (childTypeName -> parentTypeName).
     // Type-name pointers must have static/process lifetime (standard type metadata).
+    // Heap allocation/free happens outside s_ehParentLock to avoid holding spinlocks across malloc.
     [Export("zan_eh_register_parent")]
     [NoAlloc]
     public static void EhRegisterParent(nint childTypeName, nint parentTypeName) {
@@ -558,25 +613,48 @@ public static class CoreEh {
             return;
         }
         nint lockAddr = NativeMemory.AddressOf(ref s_ehParentLock);
-        CoreCrt.SpinLockWord(lockAddr);
-        nint existing = FindParentEntryLocked(childTypeName);
-        if (existing != (nint)0) {
-            NativeMemory.AsRef<EhParentEntry>(existing).Parent = parentTypeName;
-        } else {
-            int cnt = s_ehParentCount;
-            nint tbl = s_ehParents;
-            if (cnt >= s_ehParentCap) {
-                int newCap = (s_ehParentCap == 0) ? 16 : (s_ehParentCap * 2);
-                tbl = CoreMem.ReallocRaw(tbl, (ulong)newCap * (ulong)sizeof(EhParentEntry));
-                s_ehParents = tbl;
-                s_ehParentCap = newCap;
+        while (true) {
+            CoreCrt.SpinLockWord(lockAddr);
+            nint existing = FindParentEntryLocked(childTypeName);
+            if (existing != (nint)0) {
+                NativeMemory.AsRef<EhParentEntry>(existing).Parent = parentTypeName;
+                CoreCrt.SpinUnlockWord(lockAddr);
+                return;
             }
-            ref EhParentEntry slot = ref NativeMemory.AsRef<EhParentEntry>(tbl + (nint)((long)cnt * (long)sizeof(EhParentEntry)));
-            slot.Child = childTypeName;
-            slot.Parent = parentTypeName;
-            Atomic.Store(ref s_ehParentCount, cnt + 1, MemoryOrder.Release);
+            int cnt = s_ehParentCount;
+            int cap = s_ehParentCap;
+            if (cap > 0 && (cnt + 1) * 2 <= cap) {
+                InsertParentIntoTable(s_ehParents, cap, childTypeName, parentTypeName);
+                Atomic.Store(ref s_ehParentCount, cnt + 1, MemoryOrder.Release);
+                CoreCrt.SpinUnlockWord(lockAddr);
+                return;
+            }
+            int newCap = (cap == 0) ? 32 : (cap * 2);
+            CoreCrt.SpinUnlockWord(lockAddr);
+
+            nint newTbl = CoreMem.AllocZero((ulong)newCap, (ulong)sizeof(EhParentEntry));
+            nint oldTbl = (nint)0;
+            CoreCrt.SpinLockWord(lockAddr);
+            if (s_ehParentCap < newCap) {
+                oldTbl = s_ehParents;
+                int oldCap = s_ehParentCap;
+                if (oldTbl != (nint)0 && oldCap > 0) {
+                    for (int i = 0; i < oldCap; i++) {
+                        nint p = oldTbl + (nint)((long)i * (long)sizeof(EhParentEntry));
+                        ref EhParentEntry e = ref NativeMemory.AsRef<EhParentEntry>(p);
+                        if (e.Child != (nint)0) {
+                            InsertParentIntoTable(newTbl, newCap, e.Child, e.Parent);
+                        }
+                    }
+                }
+                s_ehParents = newTbl;
+                s_ehParentCap = newCap;
+                newTbl = (nint)0;
+            }
+            CoreCrt.SpinUnlockWord(lockAddr);
+            if (oldTbl != (nint)0) CoreMem.FreeRaw(oldTbl);
+            if (newTbl != (nint)0) CoreMem.FreeRaw(newTbl);
         }
-        CoreCrt.SpinUnlockWord(lockAddr);
     }
 
     [Export("zan_eh_type_matches")]

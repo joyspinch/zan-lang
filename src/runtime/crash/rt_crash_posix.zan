@@ -54,24 +54,28 @@ namespace ZanCrashRuntime {
         const int SIGBUS = 10;
         const int SA_SIGINFO = 0x0040;
         const int SA_ONSTACK = 0x0001;
-        const uint SA_RESETHAND = 0x0004U;
         const int SS_DISABLE = 4;
         const int F_DUPFD_CLOEXEC = 67;
         const int O_CREAT = 0x0200;
         const int O_TRUNC = 0x0400;
         const int O_APPEND = 0x0008;
         const int O_NONBLOCK = 0x0004;
+        const int O_NOFOLLOW = 0x0100;
 #else
         const int SIGBUS = 7;
         const int SA_SIGINFO = 4;
         const int SA_ONSTACK = 0x08000000;
-        const uint SA_RESETHAND = 0x80000000U;
         const int SS_DISABLE = 2;
         const int F_DUPFD_CLOEXEC = 1030;
         const int O_CREAT = 64;
         const int O_TRUNC = 512;
         const int O_APPEND = 1024;
         const int O_NONBLOCK = 2048;
+#if ARM64
+        const int O_NOFOLLOW = 0x10000;
+#else
+        const int O_NOFOLLOW = 0x20000;
+#endif
 #endif
 
         [DllImport("crt", EntryPoint = "write")]
@@ -148,6 +152,20 @@ namespace ZanCrashRuntime {
         [DllImport("crt", EntryPoint = "dladdr")]
         static extern int PosixDladdr(nint addr, nint info);
 
+        [DllImport("crt", EntryPoint = "pthread_self")]
+        static extern ulong PosixPthreadSelf();
+
+#if APPLE || ANDROID || MUSL
+        [DllImport("crt", EntryPoint = "sigsetjmp")]
+        static extern int PosixSigSetJmp(nint env, int saveSigs);
+#else
+        [DllImport("crt", EntryPoint = "__sigsetjmp")]
+        static extern int PosixSigSetJmp(nint env, int saveSigs);
+#endif
+
+        [DllImport("crt", EntryPoint = "siglongjmp")]
+        static extern void PosixSigLongJmp(nint env, int val);
+
         [DllImport("crt", EntryPoint = "memcpy")]
         static extern nint CMemcpy(nint dst, nint src, ulong n);
 
@@ -163,9 +181,6 @@ namespace ZanCrashRuntime {
 
         [DllImport("crt", EntryPoint = "_NSGetExecutablePath")]
         static extern int MacGetExecutablePath(nint buf, nint bufSizePtr);
-
-        [DllImport("crt", EntryPoint = "backtrace")]
-        static extern int MacBacktrace(nint frames, int maxFrames);
 #elif ANDROID
         [DllImport("crt", EntryPoint = "__errno")]
         static extern nint PosixErrnoPtr();
@@ -189,11 +204,51 @@ namespace ZanCrashRuntime {
         static int s_installed = 0;
         static int s_errFd = -1;
         static int s_jsonFormat = 0;
+        static int s_symbolize = 0;
+        static long s_guardRecovered = 0L;
+        // 64 per-thread guard slots, each 16 bytes: [0]=tid (ulong), [8]=top frame ptr (nint)
+        static InlineArray<128, ulong> s_guardSlots;
         static Buf4096 s_jsonPath;
         static Buf4096 s_exe;
         static Buf4096 s_logDir;
         static Buf32 s_wid;
         static AltStack64K s_altStack;
+
+        // Guard frame layout (528 bytes, 8-byte aligned via InlineArray<66, ulong>):
+        //   0: Prev (nint)
+        //   8: Armed (int)
+        //  12: FaultSig (int)
+        //  16: JmpBuf (512 bytes)
+        const ulong GF_PREV = 0UL;
+        const ulong GF_ARMED = 8UL;
+        const ulong GF_SIG = 12UL;
+        const ulong GF_JMPBUF = 16UL;
+
+        static nint GuardSlotAddr(int idx) {
+            nint baseP = NativeMemory.AddressOf(ref s_guardSlots);
+            return (nint)((ulong)baseP + (ulong)idx * 16UL);
+        }
+
+        static nint FindOrAllocGuardSlot(bool create) {
+            ulong tid = PosixPthreadSelf() | 1UL;
+            uint start = (uint)((tid * 11400714819323198485UL) >> 58) & 63U;
+            for (uint i = 0U; i < 64U; i++) {
+                nint sp = GuardSlotAddr((int)((start + i) & 63U));
+                if (Atomic.LoadAt<ulong>(sp, MemoryOrder.Acquire) == tid) return sp;
+            }
+            if (!create) return (nint)0;
+            for (uint i = 0U; i < 64U; i++) {
+                nint sp = GuardSlotAddr((int)((start + i) & 63U));
+                if (Atomic.CompareExchangeBoolAt<ulong>(sp, 0UL, tid, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+                    return sp;
+                }
+            }
+            return (nint)0;
+        }
+
+        static bool IsRecoverableSignal(int sig) {
+            return sig == SIGSEGV || sig == SIGBUS || sig == SIGFPE || sig == SIGILL;
+        }
 
         static int GetErrno() {
             nint p = PosixErrnoPtr();
@@ -328,46 +383,94 @@ namespace ZanCrashRuntime {
             return (nint)("signal");
         }
 
+        // Async-signal-safe frame writer by default (raw PC hex only).
+        // Set ZAN_CRASH_SYMBOLIZE=1 to opt into dladdr() symbolization when debugging.
         static void WriteFrame(int fd, nint pc) {
             WrStr(fd, (nint)("  # "));
-            DlInfoBuf32 di = new DlInfoBuf32();
-            nint diP = NativeMemory.AddressOf(ref di);
-            CMemset(diP, 0, 32UL);
-            if (PosixDladdr(pc, diP) != 0) {
-                nint fname = NativeMemory.AsRef<nint>(diP);
-                nint fbase = NativeMemory.AsRef<nint>((nint)((ulong)diP + 8UL));
-                nint sname = NativeMemory.AsRef<nint>((nint)((ulong)diP + 16UL));
-                if (fname != (nint)0) {
-                    WrStr(fd, fname);
-                    WrStr(fd, (nint)("+0x"));
-                    WrHex(fd, (ulong)pc - (ulong)fbase, false);
-                    if (sname != (nint)0) {
-                        WrStr(fd, (nint)(" ("));
-                        WrStr(fd, sname);
-                        WrStr(fd, (nint)(")"));
+            if (s_symbolize != 0) {
+                DlInfoBuf32 di = new DlInfoBuf32();
+                nint diP = NativeMemory.AddressOf(ref di);
+                CMemset(diP, 0, 32UL);
+                if (PosixDladdr(pc, diP) != 0) {
+                    nint fname = NativeMemory.AsRef<nint>(diP);
+                    nint fbase = NativeMemory.AsRef<nint>((nint)((ulong)diP + 8UL));
+                    nint sname = NativeMemory.AsRef<nint>((nint)((ulong)diP + 16UL));
+                    if (fname != (nint)0) {
+                        WrStr(fd, fname);
+                        WrStr(fd, (nint)("+0x"));
+                        WrHex(fd, (ulong)pc - (ulong)fbase, false);
+                        if (sname != (nint)0) {
+                            WrStr(fd, (nint)(" ("));
+                            WrStr(fd, sname);
+                            WrStr(fd, (nint)(")"));
+                        }
+                        WrStr(fd, (nint)("\n"));
+                        return;
                     }
-                    WrStr(fd, (nint)("\n"));
-                    return;
                 }
             }
             WrHex(fd, (ulong)pc, true);
             WrStr(fd, (nint)("\n"));
         }
 
-        static void WalkFrames(int fd, ulong fp) {
-            int n = 0;
-            while (fp != 0UL && n < 48) {
-                if ((fp & 7UL) != 0UL) break;
-                ulong next = NativeMemory.AsRef<ulong>((nint)fp);
-                nint ret = NativeMemory.AsRef<nint>((nint)(fp + 8UL));
-                if (ret == (nint)0) break;
-                WriteFrame(fd, ret);
-                n++;
-                if ((next & 7UL) != 0UL) break;
-                if (next <= fp) break;
-                if (next - fp > 1048576UL) break;
-                fp = next;
+        // Async-signal-safe frame-pointer backtrace collector from ucontext_t across all POSIX targets.
+        static int CollectFramesFromUctx(nint uctx, nint outFrames, int maxFrames, out nint outPc, out ulong outSp, out ulong outFp) {
+            outPc = (nint)0;
+            outSp = 0UL;
+            outFp = 0UL;
+            if (uctx == (nint)0 || outFrames == (nint)0 || maxFrames <= 0) return 0;
+
+            nint pc = (nint)0;
+            ulong fp = 0UL;
+            ulong sp = 0UL;
+#if APPLE && ARM64
+            nint mctx = NativeMemory.AsRef<nint>((nint)((ulong)uctx + 48UL));
+            if (mctx != (nint)0) {
+                fp = NativeMemory.AsRef<ulong>((nint)((ulong)mctx + 248UL));
+                sp = NativeMemory.AsRef<ulong>((nint)((ulong)mctx + 264UL));
+                pc = NativeMemory.AsRef<nint>((nint)((ulong)mctx + 272UL));
             }
+#elif APPLE && X86_64
+            nint mctx = NativeMemory.AsRef<nint>((nint)((ulong)uctx + 48UL));
+            if (mctx != (nint)0) {
+                fp = NativeMemory.AsRef<ulong>((nint)((ulong)mctx + 64UL));
+                sp = NativeMemory.AsRef<ulong>((nint)((ulong)mctx + 72UL));
+                pc = NativeMemory.AsRef<nint>((nint)((ulong)mctx + 144UL));
+            }
+#elif X86_64
+            // Linux x86_64 ucontext_t: uc_mcontext.gregs starts at offset 40; REG_RBP=10 (120), REG_RSP=15 (160), REG_RIP=16 (168)
+            fp = NativeMemory.AsRef<ulong>((nint)((ulong)uctx + 120UL));
+            sp = NativeMemory.AsRef<ulong>((nint)((ulong)uctx + 160UL));
+            pc = NativeMemory.AsRef<nint>((nint)((ulong)uctx + 168UL));
+#elif ARM64
+            // Linux aarch64 ucontext_t: regs[29]=fp (416), sp (432), pc (440)
+            fp = NativeMemory.AsRef<ulong>((nint)((ulong)uctx + 416UL));
+            sp = NativeMemory.AsRef<ulong>((nint)((ulong)uctx + 432UL));
+            pc = NativeMemory.AsRef<nint>((nint)((ulong)uctx + 440UL));
+#endif
+            outPc = pc;
+            outSp = sp;
+            outFp = fp;
+
+            int count = 0;
+            if (pc != (nint)0) {
+                NativeMemory.At<nint>(outFrames, count) = pc;
+                count++;
+            }
+            ulong curFp = fp;
+            while (curFp != 0UL && count < maxFrames) {
+                if ((curFp & 7UL) != 0UL) break;
+                ulong next = NativeMemory.AsRef<ulong>((nint)curFp);
+                nint ret = NativeMemory.AsRef<nint>((nint)(curFp + 8UL));
+                if (ret == (nint)0) break;
+                NativeMemory.At<nint>(outFrames, count) = ret;
+                count++;
+                if ((next & 7UL) != 0UL) break;
+                if (next <= curFp) break;
+                if (next - curFp > 1048576UL) break;
+                curFp = next;
+            }
+            return count;
         }
 
         static bool PrepareDir(nint dir) {
@@ -523,46 +626,29 @@ namespace ZanCrashRuntime {
             WrStr(fd, (nint)(") addr="));
             WrHex(fd, (ulong)addr, true);
             WrStr(fd, (nint)("\n"));
-#if APPLE
+
             InlineArray<48, nint> btFrames = new InlineArray<48, nint>();
             nint btP = NativeMemory.AddressOf(ref btFrames);
-            int btN = MacBacktrace(btP, 48);
-            WrStr(fd, (nint)("backtrace:\n"));
-            for (int i = 0; i < btN; i++) {
-                WriteFrame(fd, NativeMemory.At<nint>(btP, i));
-            }
-#elif X86_64
-            if (uctx != (nint)0) {
-                // Linux x86_64 ucontext_t: uc_mcontext.gregs starts at offset 40; REG_RBP=10 (120), REG_RIP=16 (168)
-                nint rip = NativeMemory.AsRef<nint>((nint)((ulong)uctx + 168UL));
-                ulong rbp = NativeMemory.AsRef<ulong>((nint)((ulong)uctx + 120UL));
-                WrStr(fd, (nint)("faulting ip:\n"));
-                WriteFrame(fd, rip);
-                WrStr(fd, (nint)("backtrace (frame-pointer walk):\n"));
-                if ((rbp & 7UL) == 0UL) WalkFrames(fd, rbp);
-                else WrStr(fd, (nint)("  # <frame pointer not preserved>\n"));
-            }
-#elif ARM64
-            if (uctx != (nint)0) {
-                // Linux aarch64 ucontext_t: uc_flags(0), uc_link(8), uc_stack(16..39),
-                // uc_sigmask(40..167), pad(168..175), uc_mcontext.fault_address(176),
-                // regs[0..30](184..431) => fp=regs[29](416), sp(432), pc(440)
-                nint pc = NativeMemory.AsRef<nint>((nint)((ulong)uctx + 440UL));
-                ulong sp = NativeMemory.AsRef<ulong>((nint)((ulong)uctx + 432UL));
-                ulong fp = NativeMemory.AsRef<ulong>((nint)((ulong)uctx + 416UL));
+            nint pc = (nint)0;
+            ulong sp = 0UL;
+            ulong fp = 0UL;
+            int btN = CollectFramesFromUctx(uctx, btP, 48, out pc, out sp, out fp);
+            if (pc != (nint)0 || sp != 0UL || fp != 0UL) {
                 WrStr(fd, (nint)("pc="));
                 WrHex(fd, (ulong)pc, true);
                 WrStr(fd, (nint)(" sp="));
                 WrHex(fd, sp, true);
                 WrStr(fd, (nint)(" fp="));
                 WrHex(fd, fp, true);
-                WrStr(fd, (nint)("\nfaulting ip:\n"));
-                WriteFrame(fd, pc);
-                WrStr(fd, (nint)("backtrace (frame-pointer walk):\n"));
-                if ((fp & 7UL) == 0UL) WalkFrames(fd, fp);
-                else WrStr(fd, (nint)("  # <frame pointer not preserved>\n"));
+                WrStr(fd, (nint)("\n"));
             }
-#endif
+            WrStr(fd, (nint)("backtrace:\n"));
+            for (int i = 0; i < btN; i++) {
+                WriteFrame(fd, NativeMemory.At<nint>(btP, i));
+            }
+            if (btN == 0) {
+                WrStr(fd, (nint)("  # <unavailable>\n"));
+            }
             WrStr(fd, (nint)("\n"));
         }
 
@@ -611,36 +697,53 @@ namespace ZanCrashRuntime {
             }
             WrStr(fd, (nint)",\"recent_input_frames\":[");
             int fCnt = CrashGetInputFrameCount();
+            int written = 0;
             for (int i = 0; i < fCnt; i++) {
-                if (i > 0) WrStr(fd, (nint)",");
                 ulong fid = 0UL;
                 Buf32 lblA = new Buf32();
                 nint lp = NativeMemory.AddressOf(ref lblA);
-                CrashGetInputFrame(i, NativeMemory.AddressOf(ref fid), lp, 32);
+                if (CrashGetInputFrame(i, NativeMemory.AddressOf(ref fid), lp, 32) == 0) continue;
+                if (written > 0) WrStr(fd, (nint)",");
                 WrStr(fd, (nint)"{\"frame\":");
                 WrDec(fd, fid);
                 WrStr(fd, (nint)",\"label\":\"");
                 WrJsonEscaped(fd, lp);
                 WrStr(fd, (nint)"\"}");
+                written++;
             }
             WrStr(fd, (nint)"],\"frames\":[");
-#if APPLE
             InlineArray<32, nint> btFrames = new InlineArray<32, nint>();
             nint btP = NativeMemory.AddressOf(ref btFrames);
-            int btN = MacBacktrace(btP, 32);
+            nint pc = (nint)0;
+            ulong sp = 0UL;
+            ulong fp = 0UL;
+            int btN = CollectFramesFromUctx(uctx, btP, 32, out pc, out sp, out fp);
             for (int i = 0; i < btN; i++) {
                 if (i > 0) WrStr(fd, (nint)",");
                 WrStr(fd, (nint)"\"");
                 WrHex(fd, (ulong)NativeMemory.At<nint>(btP, i), true);
                 WrStr(fd, (nint)"\"");
             }
-#endif
             WrStr(fd, (nint)"]}\n");
         }
 
         [Export("__zan_crash_sig_handler")]
         [Visibility("hidden")]
         static void CrashSigHandler(int sig, nint info, nint uctx) {
+            if (IsRecoverableSignal(sig)) {
+                nint slot = FindOrAllocGuardSlot(false);
+                if (slot != (nint)0) {
+                    nint gPtr = Atomic.LoadAt<nint>((nint)((ulong)slot + 8UL), MemoryOrder.Acquire);
+                    if (gPtr != (nint)0) {
+                        if (Atomic.CompareExchangeBoolAt<int>((nint)((ulong)gPtr + GF_ARMED), 1, 0, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+                            NativeMemory.AsRef<int>((nint)((ulong)gPtr + GF_SIG)) = sig;
+                            Atomic.FetchAdd(ref s_guardRecovered, 1L, MemoryOrder.Relaxed);
+                            PosixSigLongJmp((nint)((ulong)gPtr + GF_JMPBUF), 1);
+                        }
+                    }
+                }
+            }
+
 #if APPLE
             nint addr = (info != (nint)0) ? NativeMemory.AsRef<nint>((nint)((ulong)info + 24UL)) : (nint)0;
 #else
@@ -684,7 +787,7 @@ namespace ZanCrashRuntime {
             }
             nint jsonPathP = NativeMemory.AddressOf(ref s_jsonPath);
             if (NativeMemory.At<byte>(jsonPathP, 0) != (byte)0) {
-                int jfd = PosixOpen3(jsonPathP, O_WRONLY | O_CREAT | O_TRUNC, 0x1A4U);
+                int jfd = PosixOpen3(jsonPathP, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0x1A4U);
                 if (jfd >= 0) {
                     WritePosixJsonRecord(jfd, sig, addr, sp, uctx);
                     PosixClose(jfd);
@@ -694,7 +797,7 @@ namespace ZanCrashRuntime {
             Buf4096 path = new Buf4096();
             nint pathP = NativeMemory.AddressOf(ref path);
             if (BuildLogPath(y, mo, da, pathP, 4096)) {
-                int fd = PosixOpen3(pathP, O_WRONLY | O_CREAT | O_APPEND, 0x1A4U); // 0644
+                int fd = PosixOpen3(pathP, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0x1A4U); // 0644
                 if (fd >= 0) {
                     StatBuf144 a = new StatBuf144();
                     StatBuf144 b = new StatBuf144();
@@ -736,6 +839,10 @@ namespace ZanCrashRuntime {
                 NativeMemory.At<byte>(fmtEnv, 4) == (byte)0) {
                 s_jsonFormat = 1;
             }
+            nint symEnv = PosixGetenv((nint)"ZAN_CRASH_SYMBOLIZE");
+            if (symEnv != (nint)0 && NativeMemory.At<byte>(symEnv, 0) == (byte)49 && NativeMemory.At<byte>(symEnv, 1) == (byte)0) {
+                s_symbolize = 1;
+            }
             nint jsonEnv = PosixGetenv((nint)"ZAN_CRASH_JSON");
             if (jsonEnv != (nint)0 && NativeMemory.At<byte>(jsonEnv, 0) != (byte)0) {
                 SBAppendCStr(NativeMemory.AddressOf(ref s_jsonPath), 0, 4096, jsonEnv);
@@ -771,7 +878,9 @@ namespace ZanCrashRuntime {
             SigActionBuf152 sa = new SigActionBuf152();
             nint saP = NativeMemory.AddressOf(ref sa);
             CMemset(saP, 0, 152UL);
-            uint saFlags = (uint)SA_SIGINFO | (uint)SA_ONSTACK | SA_RESETHAND;
+            // Omit SA_RESETHAND so GuardCall can recover multiple faults; unrecovered fatal
+            // signals explicitly reset SIG_DFL and re-raise at the end of CrashSigHandler.
+            uint saFlags = (uint)SA_SIGINFO | (uint)SA_ONSTACK;
 #if APPLE
             // Darwin struct sigaction: sa_sigaction @ 0 (8B), sa_mask @ 8 (4B), sa_flags @ 12 (4B)
             NativeMemory.AsRef<nint>(saP) = NativeMemory.FunctionPointer(CrashSigHandler);
@@ -815,15 +924,45 @@ namespace ZanCrashRuntime {
 
         [Export("zan__guard_call")]
         public static int GuardCall(nint fn, nint arg) {
-            if (fn != (nint)0) {
+            if (fn == (nint)0) return 1;
+            Install();
+            nint slot = FindOrAllocGuardSlot(true);
+            if (slot == (nint)0) {
                 NativeMemory.InvokeVoidWithCC<nint>("c", fn, arg);
+                return 1;
             }
-            return 1;
+            InlineArray<66, ulong> g = new InlineArray<66, ulong>();
+            nint gPtr = NativeMemory.AddressOf(ref g);
+            nint topAddr = (nint)((ulong)slot + 8UL);
+            nint prev = Atomic.LoadAt<nint>(topAddr, MemoryOrder.Acquire);
+            NativeMemory.AsRef<nint>((nint)((ulong)gPtr + GF_PREV)) = prev;
+            NativeMemory.AsRef<int>((nint)((ulong)gPtr + GF_ARMED)) = 0;
+            NativeMemory.AsRef<int>((nint)((ulong)gPtr + GF_SIG)) = 0;
+            Atomic.StoreAt<nint>(topAddr, gPtr, MemoryOrder.Release);
+
+            if (PosixSigSetJmp((nint)((ulong)gPtr + GF_JMPBUF), 1) == 0) {
+                Atomic.StoreAt<int>((nint)((ulong)gPtr + GF_ARMED), 1, MemoryOrder.Release);
+                NativeMemory.InvokeVoidWithCC<nint>("c", fn, arg);
+                Atomic.StoreAt<int>((nint)((ulong)gPtr + GF_ARMED), 0, MemoryOrder.Release);
+                Atomic.StoreAt<nint>(topAddr, prev, MemoryOrder.Release);
+                return 1;
+            }
+
+            // Re-fetch slot/top after siglongjmp to avoid relying on register state across non-local jump.
+            nint rSlot = FindOrAllocGuardSlot(false);
+            if (rSlot != (nint)0) {
+                nint rTopAddr = (nint)((ulong)rSlot + 8UL);
+                nint rCur = Atomic.LoadAt<nint>(rTopAddr, MemoryOrder.Acquire);
+                if (rCur != (nint)0) {
+                    Atomic.StoreAt<nint>(rTopAddr, NativeMemory.AsRef<nint>((nint)((ulong)rCur + GF_PREV)), MemoryOrder.Release);
+                }
+            }
+            return 0;
         }
 
         [Export("zan__guard_recovered_count")]
         public static long GuardRecoveredCount() {
-            return 0L;
+            return Atomic.Load(ref s_guardRecovered, MemoryOrder.Relaxed);
         }
     }
 

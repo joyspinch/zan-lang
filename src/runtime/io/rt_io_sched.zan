@@ -7,7 +7,8 @@ namespace Zan.Runtime.Io;
 
 #if ZAN_CO_DRIVER
 static partial class IoSched {
-    const int ZAN_CO_MAXW = 256;
+    const int ZAN_CO_MAXW = 1024;
+    const int ZAN_CO_NONEMPTY_WORDS = 16; // 16 * 64 = 1024 workers
     const uint ZAN_LQ_CAP = 256U;
     const uint ZAN_LQ_MASK = 255U;
     const int ZAN_LIFO_BUDGET = 3;
@@ -29,9 +30,10 @@ static partial class IoSched {
     const uint PFX_CLASS_MASK = 0xFFU;
     const long CO_HDR_DONE = 20L;
     const long CO_HDR_CANCEL = 92L;
-    const int ZAN_CO_EXT_SLOTS = 8;
+    const int ZAN_CO_EXT_SLOTS = 32;
     const ulong ZAN_CO_EXT_DONE_SPAN = 64UL;
-    const int ZAN_CO_EXT_SPIN = 2048;
+    const int ZAN_CO_EXT_SPIN_DEFAULT = 256;
+    const int ZAN_CO_EXT_SPIN_MAX = 4096;
     const long ZAN_CO_EXT_BACKSTOP_MS = 20L;
 
     // Frame header (at frame + 0)
@@ -96,10 +98,7 @@ static partial class IoSched {
     static int s_injLen = 0;
     static int s_injPushExt = 0;
 
-    static ulong s_nonempty0 = 0UL;
-    static ulong s_nonempty1 = 0UL;
-    static ulong s_nonempty2 = 0UL;
-    static ulong s_nonempty3 = 0UL;
+    static IoBuf128 s_nonempty; // 16 * ulong = 1024 worker bits
 
     static int s_timerOwner = 0;
     // B-ID239(6) S18：单线程确定性驱动模式。置位后不起后台 worker 池、
@@ -115,7 +114,8 @@ static partial class IoSched {
     // External waiter notification (zan_co_sched_run_until)
     static int s_extWaiters = 0;
     static int s_extOverflow = 0;
-    static IoBuf64 s_extSlots; // 8 * nint
+    static int s_extSpinLimit = -1;
+    static IoBuf256 s_extSlots; // 32 * nint
 #if WINDOWS
     static ulong s_extSrw = 0UL;
     static ulong s_extCv = 0UL;
@@ -179,65 +179,42 @@ static partial class IoSched {
 
     static void MarkNonempty(int idx) {
         int w = idx >> 6;
+        if (w < 0 || w >= ZAN_CO_NONEMPTY_WORDS) return;
         ulong bit = 1UL << (idx & 63);
-        if (w == 0) {
-            if ((Atomic.Load(ref s_nonempty0, MemoryOrder.Relaxed) & bit) == 0UL)
-                Atomic.FetchOr(ref s_nonempty0, bit, MemoryOrder.Release);
-        } else if (w == 1) {
-            if ((Atomic.Load(ref s_nonempty1, MemoryOrder.Relaxed) & bit) == 0UL)
-                Atomic.FetchOr(ref s_nonempty1, bit, MemoryOrder.Release);
-        } else if (w == 2) {
-            if ((Atomic.Load(ref s_nonempty2, MemoryOrder.Relaxed) & bit) == 0UL)
-                Atomic.FetchOr(ref s_nonempty2, bit, MemoryOrder.Release);
-        } else if (w == 3) {
-            if ((Atomic.Load(ref s_nonempty3, MemoryOrder.Relaxed) & bit) == 0UL)
-                Atomic.FetchOr(ref s_nonempty3, bit, MemoryOrder.Release);
-        }
+        nint p = NativeMemory.AddressOf(ref s_nonempty) + (nint)((long)w * 8L);
+        if ((Atomic.LoadAt<ulong>(p, MemoryOrder.Relaxed) & bit) == 0UL)
+            Atomic.FetchOrAt<ulong>(p, bit, MemoryOrder.Release);
     }
 
     static void ClearEmpty(int idx) {
         int w = idx >> 6;
+        if (w < 0 || w >= ZAN_CO_NONEMPTY_WORDS) return;
         ulong bit = 1UL << (idx & 63);
-        if (w == 0) {
-            if ((Atomic.Load(ref s_nonempty0, MemoryOrder.Relaxed) & bit) != 0UL)
-                Atomic.FetchAnd(ref s_nonempty0, ~bit, MemoryOrder.Release);
-        } else if (w == 1) {
-            if ((Atomic.Load(ref s_nonempty1, MemoryOrder.Relaxed) & bit) != 0UL)
-                Atomic.FetchAnd(ref s_nonempty1, ~bit, MemoryOrder.Release);
-        } else if (w == 2) {
-            if ((Atomic.Load(ref s_nonempty2, MemoryOrder.Relaxed) & bit) != 0UL)
-                Atomic.FetchAnd(ref s_nonempty2, ~bit, MemoryOrder.Release);
-        } else if (w == 3) {
-            if ((Atomic.Load(ref s_nonempty3, MemoryOrder.Relaxed) & bit) != 0UL)
-                Atomic.FetchAnd(ref s_nonempty3, ~bit, MemoryOrder.Release);
-        }
+        nint p = NativeMemory.AddressOf(ref s_nonempty) + (nint)((long)w * 8L);
+        if ((Atomic.LoadAt<ulong>(p, MemoryOrder.Relaxed) & bit) != 0UL)
+            Atomic.FetchAndAt<ulong>(p, ~bit, MemoryOrder.Release);
     }
 
     static bool WorkerHasWork(int idx) {
         int w = idx >> 6;
+        if (w < 0 || w >= ZAN_CO_NONEMPTY_WORDS) return false;
         ulong bit = 1UL << (idx & 63);
-        if (w == 0) return (Atomic.Load(ref s_nonempty0, MemoryOrder.Acquire) & bit) != 0UL;
-        if (w == 1) return (Atomic.Load(ref s_nonempty1, MemoryOrder.Acquire) & bit) != 0UL;
-        if (w == 2) return (Atomic.Load(ref s_nonempty2, MemoryOrder.Acquire) & bit) != 0UL;
-        if (w == 3) return (Atomic.Load(ref s_nonempty3, MemoryOrder.Acquire) & bit) != 0UL;
-        return false;
+        nint p = NativeMemory.AddressOf(ref s_nonempty) + (nint)((long)w * 8L);
+        return (Atomic.LoadAt<ulong>(p, MemoryOrder.Acquire) & bit) != 0UL;
     }
 
     static bool AnyNonemptyOther(int selfIdx) {
         int sw = selfIdx >> 6;
         ulong sbit = 1UL << (selfIdx & 63);
-        ulong m0 = Atomic.Load(ref s_nonempty0, MemoryOrder.Acquire);
-        if (sw == 0) m0 &= ~sbit;
-        if (m0 != 0UL) return true;
-        ulong m1 = Atomic.Load(ref s_nonempty1, MemoryOrder.Acquire);
-        if (sw == 1) m1 &= ~sbit;
-        if (m1 != 0UL) return true;
-        ulong m2 = Atomic.Load(ref s_nonempty2, MemoryOrder.Acquire);
-        if (sw == 2) m2 &= ~sbit;
-        if (m2 != 0UL) return true;
-        ulong m3 = Atomic.Load(ref s_nonempty3, MemoryOrder.Acquire);
-        if (sw == 3) m3 &= ~sbit;
-        return m3 != 0UL;
+        int words = (s_coWorkers + 63) >> 6;
+        if (words > ZAN_CO_NONEMPTY_WORDS) words = ZAN_CO_NONEMPTY_WORDS;
+        nint basePtr = NativeMemory.AddressOf(ref s_nonempty);
+        for (int w = 0; w < words; w++) {
+            ulong m = Atomic.LoadAt<ulong>(basePtr + (nint)((long)w * 8L), MemoryOrder.Acquire);
+            if (w == sw) m &= ~sbit;
+            if (m != 0UL) return true;
+        }
+        return false;
     }
 
     static void WakeShard(int shard) {
@@ -938,10 +915,35 @@ static partial class IoSched {
 #endif
     }
 
+    static int ExtSpinLimit() {
+        int v = Atomic.Load(ref s_extSpinLimit, MemoryOrder.Acquire);
+        if (v >= 0) return v;
+        int lim = ZAN_CO_EXT_SPIN_DEFAULT;
+#if WINDOWS
+        IoBuf32 envBuf = new IoBuf32();
+        nint ep = NativeMemory.AddressOf(ref envBuf);
+        uint r = IoPlat.WinGetEnvA((nint)"ZAN_CO_EXT_SPIN", ep, 32U);
+        if (r > 0U && r < 32U) lim = IoPlat.CAtoi(ep);
+        else {
+            nint e = IoPlat.CGetEnv((nint)"ZAN_CO_EXT_SPIN");
+            if (e != (nint)0 && NativeMemory.AsRef<byte>(e) != 0) lim = IoPlat.CAtoi(e);
+        }
+#else
+        nint e = IoPlat.CGetEnv((nint)"ZAN_CO_EXT_SPIN");
+        if (e != (nint)0 && NativeMemory.AsRef<byte>(e) != 0) lim = IoPlat.CAtoi(e);
+#endif
+        if (lim < 0) lim = 0;
+        if (lim > ZAN_CO_EXT_SPIN_MAX) lim = ZAN_CO_EXT_SPIN_MAX;
+        Atomic.Store(ref s_extSpinLimit, lim, MemoryOrder.Release);
+        return lim;
+    }
+
     static void ExtWait(nint donePtr) {
-        for (int i = 0; i < ZAN_CO_EXT_SPIN; i++) {
+        int spinLimit = ExtSpinLimit();
+        for (int i = 0; i < spinLimit; i++) {
             if (Atomic.LoadAt<int>(donePtr, MemoryOrder.Acquire) != 0) return;
-            Atomic.Pause();
+            if ((i & 63) == 63) IoPlat.YieldCpu();
+            else Atomic.Pause();
         }
         int slot = -1;
         nint slots = NativeMemory.AddressOf(ref s_extSlots);
