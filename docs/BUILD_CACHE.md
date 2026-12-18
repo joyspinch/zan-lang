@@ -2,8 +2,8 @@
 
 > **状态**：阶段 1–2 原在历史 Stage0 C 宿主落地（语义见
 > [`ZANC_CLI.md`](ZANC_CLI.md) `--no-build-cache`、`ZAN_CACHE_*` 与 `ZAN_PARTITION`）；
-> 纯 Zan 编译器主干（`src/compiler/`）已落地多进程分片并行 Codegen（`B-ID234`），
-> 阶段 3（前端缓存与 `.zmod` 独立模块制品）归 `TASKS.md` `B-ID237`，落地前不为真。
+> 纯 Zan 编译器主干（`src/compiler/`）已落地多进程分片并行 Codegen 与内容寻址缓存（`BuildCache.zan`），
+> 阶段 3（前端缓存与 `.zmod` 独立模块制品）作为后续演进方向，落地前不为真。
 > Stage0 C 宿主已于 2026-12-10（`B-ID238`）退役移除；本文保留阶段 1–2 设计与契约说明供纯 Zan 演进对照。
 
 ## 1. 问题

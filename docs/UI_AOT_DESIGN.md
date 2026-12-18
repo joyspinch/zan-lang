@@ -1,6 +1,6 @@
-# UI AOT 通道设计契约（已落地主干 · 存量收口见 `TASKS.md` B-ID244）
+# UI AOT 通道设计契约（主干已落地）
 
-> **状态**：主干已落地（`[HtmlView]` + `zan-gui-aot` 编译期 HTML+CSS 生成器 + `.rodata` ZCSS 预索引 + `Signal<T>` 绑定，AOT 最小多控件发布体达 `1.18 MiB`）。存量模板全面切齐并退役运行期 `PropSpec`/`DocWire` 反射见 `TASKS.md` `B-ID244` / `B-ID232 ③`。下文保留原架构契约以备对照。
+> **状态**：主干已落地（`[HtmlView]` + `zan-gui-aot` 编译期 HTML+CSS 生成器 + `.rodata` ZCSS 预索引 + `Signal<T>` 绑定，AOT 最小多控件发布体达 `1.18 MiB`）。存量模板持续向 AOT 通道迁移，完成后退役运行期 `PropSpec`/`DocWire` 反射。下文保留原架构契约以备对照。
 
 ## 0. 目标与非目标
 
