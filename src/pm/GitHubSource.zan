@@ -1,0 +1,195 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+
+namespace Zan.Pm;
+
+// A GitHub source names a repository, not a package namespace. Only the
+// explicitly selected registry may infer a repository from an unqualified name.
+public class GitHubSource {
+    public static bool IsGitHub(string source) {
+        return source != null && source.StartsWith("github:");
+    }
+
+    private static bool ValidPart(string part, bool owner) {
+        if (part.Length == 0 || part.StartsWith("-") || part.StartsWith(".")
+            || part.EndsWith(".") || part.Contains("..")) { return false; }
+        for (int i = 0; i < part.Length; i = i + 1) {
+            int c = part[i] & 255;
+            if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+                || c == 45 || (!owner && (c == 95 || c == 46))) { continue; }
+            return false;
+        }
+        return true;
+    }
+
+    public static bool ValidRegistry(string value) {
+        return GitHubSource.IsGitHub(value) && GitHubSource.ValidPart(value.Substring(7, value.Length - 7), true);
+    }
+
+    public static bool Parse(string source, out string repo, out string revision) {
+        repo = "";
+        revision = "HEAD";
+        if (!GitHubSource.IsGitHub(source)) { return false; }
+        int hash = source.IndexOf("#");
+        if (hash >= 0) {
+            revision = source.Substring(hash + 1, source.Length - hash - 1);
+            if (revision.Length == 0 || revision.Length > 255 || revision.StartsWith("-")) { return false; }
+            int start = 0;
+            for (int i = 0; i <= revision.Length; i = i + 1) {
+                if (i == revision.Length || revision[i] == '/') {
+                    string part = revision.Substring(start, i - start);
+                    if (!GitHubSource.ValidPart(part, false) || part.EndsWith(".lock")) { return false; }
+                    start = i + 1;
+                }
+            }
+        } else {
+            hash = source.Length;
+        }
+        repo = source.Substring(7, hash - 7);
+        int slash = repo.IndexOf("/");
+        return slash > 0 && GitHubSource.ValidPart(repo.Substring(0, slash), true)
+            && GitHubSource.ValidPart(repo.Substring(slash + 1, repo.Length - slash - 1), false);
+    }
+
+    public static bool IsHex(string value, int size) {
+        if (value == null || value.Length != size) { return false; }
+        for (int i = 0; i < size; i = i + 1) {
+            int c = value[i] & 255;
+            if ((c < 48 || c > 57) && (c < 97 || c > 102)) { return false; }
+        }
+        return true;
+    }
+
+    public static string ForSpec(DependencySpec dep, string registry) {
+        if (GitHubSource.IsGitHub(dep.Source)) { return dep.Source; }
+        if (registry.Length == 0 || dep.IsLocalPath() || dep.Source.Length > 0) { return ""; }
+        return registry + "/" + dep.Name.ToLower().Replace(".", "-");
+    }
+
+    private static ProcessResult Git(string dir, params string[] command) {
+        List<string> args = new List<string>();
+        args.Add("-C");
+        args.Add(dir);
+        args.Add("-c");
+        args.Add("core.autocrlf=false");
+        args.Add("-c");
+        args.Add("credential.interactive=false");
+        for (int i = 0; i < command.Length; i = i + 1) { args.Add(command[i]); }
+        return Process.CaptureSafe("git", args, 120000);
+    }
+
+    // Git marks both loose objects and pack files read-only on Windows.
+    private static void MakeObjectsWritable(string dir) {
+        if (!Directory.ExistsOnDisk(dir) || Directory.IsSymlink(dir)) { return; }
+        List<string> shards = Directory.GetDirectories(dir);
+        for (int i = 0; i < shards.Count; i = i + 1) {
+            string shard = Path.Combine(dir, shards[i]);
+            if (Directory.IsSymlink(shard)) { continue; }
+            List<string> files = Directory.GetFileNames(shard);
+            for (int j = 0; j < files.Count; j = j + 1) {
+                string path = Path.Combine(shard, files[j]);
+                if (!Directory.IsSymlink(path)) {
+                    FileInfo info = new FileInfo(path);
+                    if (info.IsReadOnly()) { info.SetReadOnly(false); }
+                }
+            }
+        }
+    }
+
+    // A bare fetch plus archive avoids checkout filters, hooks, and local EOL conversion.
+    private static bool Download(ContentStore store, string source, string pin,
+                                 out string commit, out string digest, out string path, out string error) {
+        commit = "";
+        digest = "";
+        path = "";
+        error = "";
+        string repo = "";
+        string revision = "";
+        if (!GitHubSource.Parse(source, out repo, out revision)) {
+            error = "expected github:OWNER/REPO[#REF]";
+            return false;
+        }
+        if (pin.Length > 0) { revision = pin; }
+        string stage = Path.Combine(store.StagingDir(), ".github-" + Guid.New());
+        Directory.CreateDirectory(stage);
+        try {
+            if (!GitHubSource.Git(stage, "init", "--quiet", "--bare").Ok()) {
+                error = "failed to initialize temporary Git repository (Git is required)";
+                return false;
+            }
+            string url = "https://github.com/" + repo + ".git";
+            if (!GitHubSource.Git(stage, "fetch", "--quiet", "--no-tags", "--depth=1", "--", url, revision).Ok()) {
+                error = "failed to fetch " + source + " at " + revision + " (check Git access and ref)";
+                return false;
+            }
+            ProcessResult result = GitHubSource.Git(stage, "rev-parse", "--verify", "FETCH_HEAD^{commit}");
+            if (!result.Ok() || result.lines.Count == 0) {
+                error = "failed to resolve Git commit for " + source;
+                return false;
+            }
+            commit = result.lines[0].Trim();
+            if (!GitHubSource.IsHex(commit, 40) || (GitHubSource.IsHex(revision, 40) && commit != revision)) {
+                error = "unexpected Git commit for " + source;
+                return false;
+            }
+            if (!GitHubSource.Git(stage, "archive", "--format=zip", "-0", "--output=package.zip", commit).Ok()) {
+                error = "failed to archive " + source;
+                return false;
+            }
+            return store.StoreArchive(Path.Combine(stage, "package.zip"), out digest, out path, out error);
+        } finally {
+            #if WINDOWS
+            GitHubSource.MakeObjectsWritable(Path.Combine(stage, "objects"));
+            #endif
+            if (!Directory.DeleteRecursive(stage)) {
+                Console.ErrorWriteLine("warning: could not clean Git staging directory " + stage);
+            }
+        }
+    }
+
+    public static bool Resolve(ContentStore store, string name, string source, LockedPackage locked,
+                               out PackageRecord record, out string error) {
+        record = null;
+        string commit = locked != null ? locked.GitCommit : "";
+        string digest = locked != null ? locked.Integrity : "";
+        string path = "";
+        if (locked != null && store.HasObject(digest)) {
+            path = store.ObjectPath(digest);
+        } else {
+            string pin = commit;
+            if (!GitHubSource.Download(store, source, pin, out commit, out digest, out path, out error)) { return false; }
+        }
+        if (locked != null && digest != locked.Integrity) {
+            error = "integrity mismatch for " + source;
+            return false;
+        }
+        string actual = "";
+        if (!store.VerifyDirectory(path, digest, out actual, out error)) { return false; }
+        PackageManifest manifest = null;
+        if (!PackageManifest.TryLoadFile(PackageManifest.ResolveManifestPath(path), out manifest, out error)
+            || !manifest.Validate(out error)) { return false; }
+        if (manifest.Name != name) {
+            error = source + " declares '" + manifest.Name + "', expected '" + name + "'";
+            return false;
+        }
+        SemVer version = null;
+        if (!SemVer.TryParse(manifest.Version, out version)
+            || (locked != null && version.ToString() != locked.Version)) {
+            error = "invalid or mismatched version for " + source;
+            return false;
+        }
+        record = new PackageRecord(name, version, source, "", digest);
+        record.GitCommit = commit;
+        for (int i = 0; i < manifest.Dependencies.Count; i = i + 1) {
+            DependencySpec dep = manifest.Dependencies[i];
+            if (dep.IsLocalPath() || (dep.Source.Length > 0 && !GitHubSource.IsGitHub(dep.Source))) {
+                error = source + " must use a package name or github: source for " + dep.Name;
+                return false;
+            }
+            record.Dependencies.Add(dep);
+        }
+        return true;
+    }
+}

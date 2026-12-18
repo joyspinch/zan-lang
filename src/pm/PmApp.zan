@@ -179,12 +179,12 @@ public class PmApp {
         Console.WriteLine("Options:");
         Console.WriteLine("  --project <dir>          Target project directory (default: current directory)");
         Console.WriteLine("  --store <dir>            Override content-addressed global store root");
-        Console.WriteLine("  --registry <path|url>    Registry index JSON, local package dir, or https:// registry URL");
+        Console.WriteLine("  --registry <path|url>    Local index/dir, HTTPS registry, or github:OWNER for unqualified names");
         Console.WriteLine("  --registry-key <pem>     Pinned P-256 PUBLIC KEY PEM for a remote registry index");
         Console.WriteLine("  --signature <file>       Detached signature file for verify-index (default: <index>.sig)");
         Console.WriteLine("  -o, --output <file>      Output archive file path for 'pack'");
         Console.WriteLine("  --path <dir>             Local path dependency target for 'add'");
-        Console.WriteLine("  --source <path|url>      Package source locator for 'add'");
+        Console.WriteLine("  --source <locator>       Package source for 'add', e.g. github:OWNER/REPO[#REF]");
         Console.WriteLine("  --dev                    Target dev-dependencies for 'add' / include in 'install'/'tree'");
         Console.WriteLine("  --json                   Generate zan.json instead of zan.pkg for 'init'");
         Console.WriteLine("  --frozen                 Fail 'install' if zan.lock is missing or out of sync");
@@ -253,6 +253,10 @@ public class PmApp {
         }
 
         DependencySpec dep = new DependencySpec(name, constraint, opts.DepPath, opts.DepSource, opts.IsDev);
+        if (!dep.ValidateSource(out err)) {
+            Console.ErrorWriteLine("error: " + err);
+            return 1;
+        }
         manifest.SetDependency(dep);
 
         if (!manifest.SaveFile(manifestPath, out err)) {
@@ -297,8 +301,15 @@ public class PmApp {
     private static PackageRegistry BuildRegistry(PmOptions opts, ContentStore store, out string error) {
         error = "";
         PackageRegistry registry = new PackageRegistry();
+        registry.GitStore = store;
         if (opts.RegistryPath.Length > 0) {
-            if (RemoteRegistryClient.IsHttpUrl(opts.RegistryPath)) {
+            if (GitHubSource.IsGitHub(opts.RegistryPath)) {
+                if (!GitHubSource.ValidRegistry(opts.RegistryPath)) {
+                    error = "expected --registry github:OWNER";
+                    return null;
+                }
+                registry.GitRegistry = opts.RegistryPath;
+            } else if (RemoteRegistryClient.IsHttpUrl(opts.RegistryPath)) {
                 if (!registry.LoadRemoteRegistry(opts.RegistryPath, opts.RegistryKeyPath, out error)) {
                     return null;
                 }
@@ -339,6 +350,8 @@ public class PmApp {
     private static bool LockSatisfiesSpec(DependencySpec spec, Lockfile lockfile) {
         LockedPackage lp = lockfile.FindPackage(spec.Name);
         if (lp == null) { return false; }
+        string source = GitHubSource.ForSpec(spec, lockfile.GitRegistry);
+        if ((source.Length > 0 || GitHubSource.IsGitHub(lp.Source)) && lp.Source != source) { return false; }
         if (lp.Source.StartsWith("workspace:")) { return true; }
         VersionRange range = null;
         if (!VersionRange.TryParse(spec.Constraint, out range)) { return false; }
@@ -348,9 +361,32 @@ public class PmApp {
     private static bool LockfileObjectsAvailable(Lockfile lockfile, ContentStore store) {
         for (int i = 0; i < lockfile.Packages.Count; i = i + 1) {
             LockedPackage lp = lockfile.Packages[i];
+            if (GitHubSource.IsGitHub(lp.Source)) { continue; }
             if (lp.Integrity.Length > 0 && store.HasObject(lp.Integrity)) { continue; }
             if (lp.ResolvedPath.Length > 0 && Directory.ExistsOnDisk(lp.ResolvedPath)) { continue; }
             return false;
+        }
+        return true;
+    }
+
+    private static bool CheckGitDependencies(PackageRecord record, PackageManifest manifest,
+                                             Lockfile lockfile, bool includeDev, out string error) {
+        error = "";
+        for (int i = 0; i < record.Dependencies.Count; i = i + 1) {
+            DependencySpec dep = record.Dependencies[i];
+            DependencySpec direct = manifest.FindDependency(dep.Name);
+            if (direct == null && includeDev) { direct = manifest.FindDevDependency(dep.Name); }
+            string source = GitHubSource.ForSpec(dep, lockfile.GitRegistry);
+            if (dep.Source.Length == 0 && direct != null) {
+                source = GitHubSource.ForSpec(direct, lockfile.GitRegistry);
+            }
+            LockedPackage child = lockfile.FindPackage(dep.Name);
+            VersionRange range = null;
+            if (child == null || (source.Length > 0 && source != child.Source)
+                || !VersionRange.TryParse(dep.Constraint, out range) || !range.SatisfiesString(child.Version)) {
+                error = "locked dependency '" + dep.Name + "' does not match " + record.Source;
+                return false;
+            }
         }
         return true;
     }
@@ -379,20 +415,22 @@ public class PmApp {
         Lockfile existingLock = null;
         string lockLoadErr = "";
         bool hasLock = File.Exists(lockPath) && Lockfile.TryLoadFile(lockPath, out existingLock, out lockLoadErr);
+        if (hasLock && opts.RegistryPath.Length == 0) { registry.GitRegistry = existingLock.GitRegistry; }
+        bool sameRegistry = hasLock && registry.GitRegistry == existingLock.GitRegistry;
 
         if (opts.Frozen) {
             if (!hasLock) {
                 Console.ErrorWriteLine("error: --frozen specified but '" + lockPath + "' is missing or invalid");
                 return 1;
             }
-            if (!PmApp.LockfileSatisfiesManifest(manifest, existingLock, opts.IsDev)) {
+            if (!sameRegistry || !PmApp.LockfileSatisfiesManifest(manifest, existingLock, opts.IsDev)) {
                 Console.ErrorWriteLine("error: '" + lockPath + "' is out of sync with '" + manifestPath + "'");
                 return 1;
             }
             return PmApp.MaterializeFromLockfile(opts, manifest, existingLock, store, lockOnly);
         }
 
-        if (!opts.Update && hasLock
+        if (!opts.Update && sameRegistry
             && PmApp.LockfileSatisfiesManifest(manifest, existingLock, opts.IsDev)
             && PmApp.LockfileObjectsAvailable(existingLock, store)) {
             return PmApp.MaterializeFromLockfile(opts, manifest, existingLock, store, lockOnly);
@@ -414,6 +452,7 @@ public class PmApp {
         }
 
         Lockfile newLock = new Lockfile();
+        newLock.GitRegistry = registry.GitRegistry;
         newLock.RootName = manifest.Name;
         newLock.RootVersion = manifest.Version;
         string projectPkgsDir = Path.Combine(opts.ProjectDir, ".zan-packages");
@@ -454,6 +493,7 @@ public class PmApp {
             }
 
             LockedPackage lp = new LockedPackage(rec.Name, rec.Version.ToString(), digest, rec.Source, rec.LocalDir);
+            lp.GitCommit = rec.GitCommit;
             lp.ArchiveSha256 = rec.ArchiveSha256;
             for (int d = 0; d < rec.Dependencies.Count; d = d + 1) {
                 string depName = rec.Dependencies[d].Name;
@@ -492,7 +532,15 @@ public class PmApp {
             string digest = lp.Integrity;
             string err = "";
 
-            if (digest.Length > 0 && store.HasObject(digest)) {
+            if (GitHubSource.IsGitHub(lp.Source)) {
+                PackageRecord restored = null;
+                if (!GitHubSource.Resolve(store, lp.Name, lp.Source, lp, out restored, out err)
+                    || !PmApp.CheckGitDependencies(restored, manifest, lockfile, opts.IsDev, out err)) {
+                    Console.ErrorWriteLine("error: failed to restore " + lp.Source + ": " + err);
+                    return 1;
+                }
+                sourceObj = store.ObjectPath(digest);
+            } else if (digest.Length > 0 && store.HasObject(digest)) {
                 sourceObj = store.ObjectPath(digest);
             } else if (lp.ResolvedPath.Length > 0 && Directory.ExistsOnDisk(lp.ResolvedPath)) {
                 string computed = "";
@@ -687,13 +735,9 @@ public class PmApp {
                 allOk = false;
                 continue;
             }
-            if (!lp.Source.StartsWith("workspace:")) {
-                VersionRange rng = null;
-                if (!VersionRange.TryParse(dep.Constraint, out rng) || !rng.SatisfiesString(lp.Version)) {
-                    Console.ErrorWriteLine("error: locked version '" + lp.Version + "' for '" + dep.Name
-                        + "' does not satisfy manifest constraint '" + dep.Constraint + "'");
-                    allOk = false;
-                }
+            if (!PmApp.LockSatisfiesSpec(dep, lockfile)) {
+                Console.ErrorWriteLine("error: locked source or version for '" + dep.Name + "' does not match manifest");
+                allOk = false;
             }
         }
 

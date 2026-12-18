@@ -15,6 +15,7 @@ internal class ConstraintOrigin {
     public string Chain;
     public string LocalPath;
     public string ResolvedLocalDir;
+    public string GitSource;
 
     public ConstraintOrigin(string packageName, string rawConstraint, VersionRange range,
                             string chain, string localPath, string resolvedLocalDir) {
@@ -24,6 +25,7 @@ internal class ConstraintOrigin {
         this.Chain = chain;
         this.LocalPath = localPath;
         this.ResolvedLocalDir = resolvedLocalDir;
+        this.GitSource = "";
     }
 }
 
@@ -41,6 +43,7 @@ public class DependencySolver {
     private int bestFailureDepth;
     private string bestError;
     private List<string> bestTrace;
+    private Dictionary<string, string> rootSources;
 
     public static ResolutionResult Solve(PackageManifest root, string rootDir,
                                          PackageRegistry registry, bool includeDev) {
@@ -76,6 +79,7 @@ public class DependencySolver {
         solver.bestFailureDepth = -1;
         solver.bestError = "";
         solver.bestTrace = new List<string>();
+        solver.rootSources = new Dictionary<string, string>();
 
         List<ConstraintOrigin> worklist = new List<ConstraintOrigin>();
         string rootLabel = root.Name + "@" + root.Version;
@@ -107,7 +111,7 @@ public class DependencySolver {
     }
 
     private bool EnqueueSpecs(List<DependencySpec> specs, string chain, string baseDir,
-                              List<ConstraintOrigin> worklist, ResolutionResult failResult) {
+                              List<ConstraintOrigin> worklist, ResolutionResult failResult, bool root = true) {
         for (int i = 0; i < specs.Count; i = i + 1) {
             DependencySpec spec = specs[i];
             VersionRange rng = null;
@@ -126,7 +130,8 @@ public class DependencySolver {
                     return false;
                 }
                 resolvedLocalDir = localRec.LocalDir;
-            } else if (spec.Source.Length > 0 && !RemoteRegistryClient.IsHttpUrl(spec.Source)) {
+            } else if (root && spec.Source.Length > 0 && !GitHubSource.IsGitHub(spec.Source)
+                       && !RemoteRegistryClient.IsHttpUrl(spec.Source)) {
                 string candDir = Path.IsPathRooted(spec.Source)
                     ? spec.Source
                     : Path.Combine(baseDir != null && baseDir.Length > 0 ? baseDir : ".", spec.Source);
@@ -138,7 +143,14 @@ public class DependencySolver {
                     }
                 }
             }
-            worklist.Add(new ConstraintOrigin(spec.Name, spec.Constraint, rng, chain, spec.Path, resolvedLocalDir));
+            ConstraintOrigin request = new ConstraintOrigin(spec.Name, spec.Constraint, rng, chain, spec.Path, resolvedLocalDir);
+            request.GitSource = GitHubSource.ForSpec(spec, this.registry.GitRegistry);
+            if (root) {
+                this.rootSources[spec.Name] = request.GitSource;
+            } else if (!spec.IsLocalPath() && spec.Source.Length == 0 && this.rootSources.ContainsKey(spec.Name)) {
+                request.GitSource = this.rootSources[spec.Name];
+            }
+            worklist.Add(request);
         }
         return true;
     }
@@ -183,6 +195,12 @@ public class DependencySolver {
 
         PackageRecord already = null;
         if (chosen.TryGetValue(pkg, out already)) {
+            if (req.GitSource.Length > 0 && req.GitSource != already.Source) {
+                this.RecordFailure(idx, "source conflict on '" + pkg + "': " + already.Source
+                    + " vs " + req.GitSource, this.BuildConflictTrace(pkg, pkgConstraints, already));
+                pkgConstraints.RemoveAt(pkgConstraints.Count - 1);
+                return false;
+            }
             bool verOk = req.Range.Satisfies(already.Version)
                 || (this.allowWorkspaceVersionFallback && already.FromWorkspace && already.Source.StartsWith("workspace:"));
             bool ok = verOk
@@ -200,6 +218,17 @@ public class DependencySolver {
         }
 
         List<PackageRecord> allCandidates = this.registry.GetCandidates(pkg);
+        if (req.GitSource.Length > 0) {
+            PackageRecord candidate = null;
+            string fetchError = "";
+            if (!this.registry.ResolveGitHub(pkg, req.GitSource, out candidate, out fetchError)) {
+                this.RecordFailure(idx, fetchError, this.BuildConflictTrace(pkg, pkgConstraints, null));
+                pkgConstraints.RemoveAt(pkgConstraints.Count - 1);
+                return false;
+            }
+            allCandidates = new List<PackageRecord>();
+            allCandidates.Add(candidate);
+        }
         if (allCandidates.Count == 0) {
             List<string> trace = this.BuildConflictTrace(pkg, pkgConstraints, null);
             this.RecordFailure(idx, "package '" + pkg + "' not found in workspace or registry", trace);
@@ -242,34 +271,10 @@ public class DependencySolver {
             chosen[pkg] = cand;
             int prevWorkCount = worklist.Count;
             string nextChain = req.Chain + " -> " + cand.Name + "@" + cand.Version.ToString();
-            bool enqOk = true;
-            for (int d = 0; d < cand.Dependencies.Count; d = d + 1) {
-                DependencySpec dep = cand.Dependencies[d];
-                VersionRange depRange = null;
-                if (!VersionRange.TryParse(dep.Constraint, out depRange)) {
-                    List<string> tr = new List<string>();
-                    tr.Add(nextChain + " declares invalid constraint '" + dep.Constraint + "' for '" + dep.Name + "'");
-                    this.RecordFailure(idx + 1, "invalid transitive constraint on '" + dep.Name + "'", tr);
-                    enqOk = false;
-                    break;
-                }
-                string depLocalDir = "";
-                if (dep.IsLocalPath()) {
-                    PackageRecord localRec = null;
-                    string loadErr = "";
-                    if (!this.registry.RegisterLocalPath(dep.Name, cand.LocalDir, dep.Path, out localRec, out loadErr)) {
-                        List<string> tr = new List<string>();
-                        tr.Add(nextChain + " -> " + dep.Name + " (path: " + dep.Path + "): " + loadErr);
-                        this.RecordFailure(idx + 1, loadErr, tr);
-                        enqOk = false;
-                        break;
-                    }
-                    depLocalDir = localRec.LocalDir;
-                }
-                worklist.Add(new ConstraintOrigin(dep.Name, dep.Constraint, depRange, nextChain, dep.Path, depLocalDir));
-            }
-
-            if (enqOk && this.Backtrack(worklist, idx + 1, chosen, activeConstraints)) {
+            ResolutionResult failure = new ResolutionResult();
+            if (!this.EnqueueSpecs(cand.Dependencies, nextChain, cand.LocalDir, worklist, failure, false)) {
+                this.RecordFailure(idx + 1, failure.ErrorMessage, failure.ConflictTrace);
+            } else if (this.Backtrack(worklist, idx + 1, chosen, activeConstraints)) {
                 return true;
             }
 
@@ -316,6 +321,7 @@ public class DependencySolver {
             if (c.LocalPath.Length > 0) {
                 desc = desc + " (path: " + c.LocalPath + ")";
             }
+            if (c.GitSource.Length > 0) { desc = desc + " (" + c.GitSource + ")"; }
             lines.Add(desc);
         }
         if (picked != null) {

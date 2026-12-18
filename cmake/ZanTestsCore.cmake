@@ -112,6 +112,12 @@ add_test(NAME unit_zan_pm_cli
       -P ${CMAKE_SOURCE_DIR}/tests/run_pm_cli.cmake)
 set_tests_properties(unit_zan_pm_cli PROPERTIES TIMEOUT 30)
 
+if(ZAN_PYTHON_EXE)
+  add_test(NAME unit_zan_pm_github
+    COMMAND ${ZAN_PYTHON_EXE} -I -B ${CMAKE_SOURCE_DIR}/tests/test_pm_github.py ${_zan_pm_exe})
+  set_tests_properties(unit_zan_pm_github PROPERTIES TIMEOUT 120)
+endif()
+
 # C# 对照语料接进门禁（tests/csharp_compat/）：.expected 就是 C# 程序的实测
 # 输出，所以门禁只跑 Zan 一侧、不需要 .NET SDK。pass 用例必须逐字节吻合；
 # xfail 用例必须仍然不吻合——否则 xfail 标记过期，run_oracle.py 会报 XPASS，

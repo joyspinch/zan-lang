@@ -2,6 +2,8 @@
 
 拆分基线是 `96618e3bef640fdd1f9ea9029b743043670c98ac`。108 个包都已有独立仓，`Zan.Office.Pdf` 对应 `joyspinch/zan-office-pdf`，以此类推。`zan-commercial` 为私有仓。主仓在 `01c2f22882` 移除了微信、巨量引擎、淘宝、聚水潭和京东 SDK。其余 103 个包（含 `Zan.Sdk.Core`）仍留在主仓供现有构建使用。两边没有自动同步，也没有包中心发布流程。
 
+业务项目可以通过 [zan-pm 按需安装不同作者的 GitHub 包](PM_GITHUB.md)。只有需要编辑包源码时才需要在本机保留对应的开发仓库。
+
 ## 每台旧电脑先备份，再更新主仓
 
 暂停对包的编辑。在原 `zan-lang` 根目录用 PowerShell 和 Python 3.10+ 执行以下命令。先保留原有提交、暂存区、未跟踪文件和 stash。不要先执行 pull、rebase、reset、clean 或 stash pop。
