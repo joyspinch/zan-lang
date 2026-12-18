@@ -168,6 +168,10 @@ exe**，于是 A 用例的输出被拿去和 B 用例的 golden 比，报出与 
 `bind` 先于同一输入事件的方法执行，事件结束后按字段增量同步。`<ul :items="notes"></ul>` 或 `ol`
 绑定已初始化的 `List<string>`，按下标更新纯文本行。`Form.GetText(url, this.OnReply)` 异步 GET，
 回调 `void OnReply(int status, string body)` 按完成顺序执行，处理非 2xx 及状态 0 的网络错误。
+`async void` 事件或 `OnLoad` 中用 `WebReply reply = await Form.SendAsync(request)`，避免同步等待。
+`new WebRequest(url)` 每次新建，可调 `Header`、`Json`（POST），设置 `TimeoutMs`，调用 `Cancel()`。
+取消返回 -1，超时返回 -2。`<template data-for="books" data-key="Id"><li :text="Title"></li></template>`
+绑定 `List<Book>`，每行一个根元素，主键稳定且唯一。行内事件传主键，`:if` 插入或移除节点。
 发布器为 CSS、JS、WASM 和常规 `assets/` 引用加内容版本，CDN 缓存键须保留完整查询串。
 用 HTTP(S) 预览并验证输入、点击、禁用状态。整体部署新输出目录，`assets/` 仅放公开文件。
 绘制循环和 Canvas 宿主继续用 `--target wasm32`。见 `examples/web_counter/README.md`。

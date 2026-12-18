@@ -15,6 +15,10 @@ async function instantiate(bytes) {
   // is no filesystem. Unknown imports fail to link instead of feigning success.
   const badFd = () => 8;
   const wasi = {
+    // Async handlers yield to the browser via the cooperative idle hook.
+    // WASI libc may link its blocking sleep path, which must never run here.
+    sched_yield: () => 0,
+    poll_oneoff() { throw new Error('Blocking WASI waits are unavailable in a browser'); },
     args_sizes_get: empty, args_get: () => 0,
     environ_sizes_get: empty, environ_get: () => 0,
     fd_prestat_get: badFd, fd_prestat_dir_name: badFd, fd_close: badFd,
@@ -98,6 +102,125 @@ function updateRows(item, row, value) {
   li.textContent = value;
 }
 
+function apply(item, value) {
+  if (item.prop !== 'if') return update(item.el, item.prop, value);
+  if (!item.anchor) item.anchor = item.el.ownerDocument.createComment('if');
+  if (value.toLowerCase() === 'true') item.anchor.replaceWith(item.el);
+  else item.el.replaceWith(item.anchor);
+}
+
+// Keep a stable DOM subtree and event handlers for each key. Reorder after the
+// whole batch, since a swap can transiently put the same key at two indices.
+function repeat(template, invoke) {
+  const nodes = new Map(), order = [];
+  let current, dirty = false;
+  function create(key) {
+    const content = template.content;
+    if (content.childElementCount !== 1) throw new Error('A row template needs one root element');
+    const root = content.firstElementChild.cloneNode(true);
+    const cells = [];
+    const row = {root, cells, node: root};
+    for (const el of [root, ...root.querySelectorAll('*')]) {
+      for (const {name, value} of el.attributes) {
+        if (name.startsWith('data-zweb-cell-')) {
+          const prop = name.slice(15);
+          const cell = {el, prop};
+          if (prop === 'if' && el === root) cell.row = row;
+          cells[Number(value)] = cell;
+        } else if (name.startsWith('data-zweb-on-')) {
+          const type = name.slice(13);
+          el.addEventListener(type, e => {
+            if (e.isComposing) return;
+            if (type === 'submit') e.preventDefault();
+            invoke(Number(value), el.getAttribute('data-arg') ?? key);
+          });
+        }
+      }
+    }
+    return row;
+  }
+  return {
+    change(code, value) {
+      if (code === -1) {
+        order.length = Number(value);
+        dirty = true;
+      } else if (code < -1) {
+        const index = -2 - code;
+        if (!nodes.has(value)) nodes.set(value, create(value));
+        current = nodes.get(value);
+        if (order[index] !== value) dirty = true;
+        order[index] = value;
+      } else {
+        const cell = current.cells[code];
+        if (cell.row) {
+          if (!cell.anchor) cell.anchor = template.ownerDocument.createComment('if');
+          const node = value.toLowerCase() === 'true' ? current.root : cell.anchor;
+          if (node !== current.node) {
+            current.node.replaceWith(node);
+            current.node = node;
+          }
+        } else apply(cell, value);
+      }
+    },
+    finish() {
+      if (!dirty) return;
+      dirty = false;
+      const live = new Set(order);
+      for (const [key, row] of nodes) {
+        if (!live.has(key)) { row.node.remove(); nodes.delete(key); }
+      }
+      let before = template;
+      for (let i = order.length - 1; i >= 0; --i) {
+        const {node} = nodes.get(order[i]);
+        if (node.nextSibling !== before) before.parentNode.insertBefore(node, before);
+        before = node;
+      }
+    },
+  };
+}
+
+function requests(complete) {
+  const pending = new Map();
+  function finish(slot, status, body) {
+    const request = pending.get(slot);
+    if (!request) return;
+    pending.delete(slot);
+    clearTimeout(request.timer);
+    if (status < 0) request.controller.abort();
+    complete(slot, body, status);
+  }
+  async function send(slot, url, request) {
+    let status = 0, body = '';
+    try {
+      const {method, headers, controller} = request;
+      const response = await fetch(url, {method, headers, signal: controller.signal, body: request.body});
+      body = await response.text();
+      status = response.status;
+    } catch {
+      // HTTP errors keep their status and text. CORS/network errors return 0.
+    }
+    finish(slot, status, body);
+  }
+  return (slot, code, value) => {
+    if (code === -2) {
+      // Complete outside the current WASM batch, even for a same-turn cancel.
+      queueMicrotask(() => finish(slot, -1, ''));
+      return;
+    }
+    if (!pending.has(slot)) pending.set(slot, {method: 'GET', headers: [], controller: new AbortController()});
+    const request = pending.get(slot);
+    if (code === -3) request.name = value;
+    if (code === -4) request.headers.push([request.name, value]);
+    if (code === -5) request.method = value;
+    if (code === -6) request.body = value;
+    if (code === -7) request.timeout = Number(value);
+    if (code === -1) {
+      if (request.timeout) request.timer = setTimeout(() => finish(slot, -2, ''), request.timeout);
+      Promise.resolve().then(() => send(slot, value, request)).catch(console.error);
+    }
+  };
+}
+
 export async function mount(root, bytes) {
   const edited = new WeakSet();
   const remember = e => {
@@ -130,39 +253,43 @@ export async function mount(root, bytes) {
     }
     app.zan_dispatch(slot, data.length, status);
   };
-  async function getText(slot, url) {
-    let status = 0, body = '';
-    try {
-      const response = await fetch(url);
-      body = await response.text();
-      status = response.status;
-    } catch {
-      // Network/CORS failure or unreadable response. HTTP errors keep their body.
-    }
-    dispatch(slot, body, status);
+  const invoke = (slot, text, status) => {
+    dispatch(slot, text, status);
     render();
-  }
+  };
+  const request = requests(invoke);
+  const repeats = new Map();
+  let timer;
   function render() {
+    clearTimeout(timer);
     for (let slot; (slot = app.zan_next()) !== 0;) {
       const ptr = app.zan_read();
       const size = app.zan_length();
       const value = decode.decode(new Uint8Array(app.memory.buffer, ptr, size));
       if (slot < 0) {
-        // Even a synchronous fetch failure must complete after this batch.
-        Promise.resolve().then(() => getText(slot, value)).catch(console.error);
+        const code = app.zan_row();
+        if (code === -8) timer = setTimeout(render, Math.min(Number(value), 2147483647));
+        else request(slot, code, value);
+        continue;
+      }
+      if (repeats.has(slot)) {
+        repeats.get(slot).change(app.zan_row(), value);
         continue;
       }
       for (const item of bindings.get(slot) ?? []) {
         if (item.prop === 'items') updateRows(item, app.zan_row(), value);
-        else update(item.el, item.prop, value);
+        else apply(item, value);
       }
     }
+    for (const rows of repeats.values()) rows.finish();
   }
   for (const el of root.querySelectorAll('*')) {
     for (const {name, value} of el.attributes) {
       if (!name.startsWith('data-zweb-')) continue;
       const prop = name.slice(10), slot = Number(value);
-      if (prop.startsWith('on-')) {
+      if (prop === 'repeat') {
+        repeats.set(slot, repeat(el, invoke));
+      } else if (prop.startsWith('on-')) {
         const type = prop.slice(3);
         const enter = type === 'submit' && el.localName === 'input';
         handlersFor(el, enter ? 'keydown' : type).push(e => {

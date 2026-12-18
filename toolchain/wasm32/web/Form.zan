@@ -5,9 +5,39 @@ namespace Zan.Gui.Markup.Forms;
 
 public delegate void WebResponse(int status, string body);
 
-internal class WebRequest {
-    public int Slot;
-    public WebResponse Done;
+public class WebReply {
+    public int Status;
+    public string Body;
+}
+
+public class WebRequest {
+    public string Url;
+    public string Method = "GET";
+    public string Body = "";
+    public int TimeoutMs;
+    internal List<string> Headers = new List<string>();
+    internal int Slot;
+    internal WebResponse? Done;
+    internal WebReply Reply;
+    internal nint Frame;
+    internal nint Step;
+
+    public WebRequest(string url) { this.Url = url; }
+
+    public void Header(string name, string value) {
+        this.Headers.Add(name);
+        this.Headers.Add(value);
+    }
+
+    public void Json(string json) {
+        this.Method = "POST";
+        this.Header("Content-Type", "application/json");
+        this.Body = json;
+    }
+
+    public void Cancel() {
+        if (this.Slot < 0) { Form.WebChange(this.Slot, -2, ""); }
+    }
 }
 
 internal class WebUpdate {
@@ -46,15 +76,93 @@ public class Form {
         Form.changes.Add(change);
     }
 
-    // Negative slots are unique outstanding GETs, positive slots are bindings.
+    // Negative slots identify requests. Queue options first and the URL last.
     public static void GetText(string url, WebResponse done) {
-        WebRequest request = new WebRequest();
+        Form.Send(new WebRequest(url), done);
+    }
+
+    public static void Send(WebRequest request, WebResponse done) {
+        if (request.Slot != 0) { throw new Exception("WebRequest can only be sent once"); }
+        request.Done = done;
+        Form.StartRequest(request);
+    }
+
+    private static void StartRequest(WebRequest request) {
+        if (request.Slot != 0) { throw new Exception("WebRequest can only be sent once"); }
         Form.nextRequest--;
         request.Slot = Form.nextRequest;
-        request.Done = done;
         Form.pending.Add(request);
-        Form.WebChange(request.Slot, -1, url);
+        for (int i = 0; i < request.Headers.Count; i += 2) {
+            Form.WebChange(request.Slot, -3, request.Headers[i]);
+            Form.WebChange(request.Slot, -4, request.Headers[i + 1]);
+        }
+        if (request.Method != "GET") { Form.WebChange(request.Slot, -5, request.Method); }
+        if (request.Body != "") { Form.WebChange(request.Slot, -6, request.Body); }
+        if (request.TimeoutMs > 0) { Form.WebChange(request.Slot, -7, Convert.ToString(request.TimeoutMs)); }
+        Form.WebChange(request.Slot, -1, request.Url ?? "");
     }
+
+    #if WEB_ASYNC
+    // Gate parking retains the compiler's continuation until the host responds.
+    // No native I/O workers, sleeps or busy-wait loops on the browser thread.
+    [Intrinsic("task.gate_park")]
+    private static extern Task Park(long slot);
+    [DllImport("zanrt", EntryPoint = "zan_co_ready")]
+    private static extern void Ready(nint frame, nint step);
+    [DllImport("zanrt", EntryPoint = "zan_co_sched_run")]
+    private static extern void RunReady();
+    [DllImport("zanrt", EntryPoint = "zan_co_set_idle")]
+    private static extern void SetIdle(nint fn);
+    [DllImport("zanrt", EntryPoint = "zan_timer_dispatch_due")]
+    private static extern long DispatchTimers();
+    [DllImport("zanrt", EntryPoint = "zan_timer_next_timeout")]
+    private static extern long NextTimer();
+
+    [UnmanagedCallersOnly]
+    private static int ReturnToBrowser() { return 0; }
+    private static List<long> jobs = new List<long>();
+    public static void WebOwn(long handle) { Form.jobs.Add(handle); }
+
+    private static void Pump() {
+        Form.SetIdle(NativeMemory.FunctionPointer(Form.ReturnToBrowser));
+        Form.DispatchTimers();
+        Form.RunReady();
+        for (int i = Form.jobs.Count - 1; i >= 0; i--) {
+            long handle = Form.jobs[i];
+            if (Task.IsDone(handle) == 0) { continue; }
+            Form.jobs.RemoveAt(i);
+            try { await Task.HandleToTask(handle); }
+            catch (Exception error) { Console.ErrorWriteLine(error.Message); }
+            finally { Task.Release(handle); }
+        }
+        long wait = Form.NextTimer();
+        if (wait >= 0) { Form.WebChange(-1, -8, Convert.ToString(wait)); }
+    }
+
+    [Export("zan_gate_park")]
+    public static void ParkRequest(long slot, nint frame, nint step) {
+        for (int i = 0; i < Form.pending.Count; i++) {
+            WebRequest request = Form.pending[i];
+            if (request.Slot == slot) {
+                request.Frame = frame;
+                request.Step = step;
+                return;
+            }
+        }
+        throw new Exception("unknown browser request");
+    }
+
+    [Export("zan_gate_park_ticket")]
+    public static void ParkTicket(long slot, long ticket, nint frame, nint step) {
+        Form.ParkRequest(slot, frame, step);
+    }
+
+    public static async Task<WebReply> SendAsync(WebRequest request) {
+        Form.StartRequest(request);
+        await Park(request.Slot);
+        return request.Reply;
+    }
+    #endif
 
     // Only one synchronous caller. Input lives until dispatch copies it, output
     // stays rooted until the batch is drained. Both lengths count UTF-8 bytes.
@@ -82,7 +190,20 @@ public class Form {
             WebRequest request = Form.pending[i];
             if (request.Slot == slot) {
                 Form.pending.RemoveAt(i);
-                WebResponse done = request.Done;
+                request.Slot = 1;
+                #if WEB_ASYNC
+                if (request.Frame != 0) {
+                    WebReply reply = new WebReply();
+                    reply.Status = status;
+                    reply.Body = payload;
+                    request.Reply = reply;
+                    Form.Ready(request.Frame, request.Step);
+                    request.Frame = 0;
+                    return;
+                }
+                #endif
+                WebResponse done = request.Done!;
+                request.Done = null;
                 done(status, payload);
                 return;
             }
@@ -92,6 +213,9 @@ public class Form {
     [Export("zan_next")]
     public static int Next() {
         if (Form.cursor == 0) {
+            #if WEB_ASYNC
+            Form.Pump();
+            #endif
             Form.active?.WebCollect(!Form.started);
             Form.started = true;
         }
@@ -120,6 +244,60 @@ public class Form {
         if (Form.cursor == 0) { return -1; }
         return Form.changes[Form.cursor - 1].Value.Length;
     }
+}
+
+// A row marker (-2-index) selects a key. Only changed cells follow it.
+// The count (-1) is emitted on resize, including an initially empty list.
+public class WebKeyRows {
+    private List<string> keys = new List<string>();
+    private List<List<string>> cells = new List<List<string>>();
+    private HashSet<string> seen = new HashSet<string>();
+    private int slot;
+    private int index;
+    private bool selected;
+
+    public void Begin(int slot, int count) {
+        if (this.slot == 0 || this.keys.Count != count) {
+            Form.WebChange(slot, -1, Convert.ToString(count));
+        }
+        this.slot = slot;
+        while (this.keys.Count > count) {
+            this.keys.RemoveAt(this.keys.Count - 1);
+            this.cells.RemoveAt(this.cells.Count - 1);
+        }
+    }
+
+    public void Row(int index, string key) {
+        if (key == null || key == "" || !this.seen.Add(key)) { throw new Exception("missing or duplicate row key"); }
+        this.index = index;
+        this.selected = false;
+        if (index == this.keys.Count) {
+            this.keys.Add(key);
+            this.cells.Add(new List<string>());
+        } else if (this.keys[index] == key) { return; }
+        else {
+            this.keys[index] = key;
+            this.cells[index].Clear();
+        }
+        this.SelectRow();
+    }
+
+    private void SelectRow() {
+        Form.WebChange(this.slot, -2 - this.index, this.keys[this.index]);
+        this.selected = true;
+    }
+
+    public void Cell(int column, string text) {
+        List<string> row = this.cells[this.index];
+        string value = text ?? "";
+        if (row.Count == column) { row.Add(value); }
+        else if (row[column] == value) { return; }
+        else { row[column] = value; }
+        if (!this.selected) { this.SelectRow(); }
+        Form.WebChange(this.slot, column, value);
+    }
+
+    public void End() { this.seen.Clear(); }
 }
 
 public class WebRows {

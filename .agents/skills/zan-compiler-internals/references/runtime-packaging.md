@@ -178,7 +178,12 @@ DOM 事件。保持 `WebReactor` 缓存区分、`--no-entry` 和显式导出，�
 使用 UTF-8 字节长度，判空后的 `string?` 和数组仍须按实际负载读取
 `Length`，回归用例为 `case_nullable_reference_length`。
 `WebDocument` 生成字段快照，同一字段共用槽号。`zan_next` 按批返回正数绑定槽、
-负数 GET 请求槽，0 结束该批。`zan_row` 为 -1 时列表传长度，否则传对应行。
+负数请求或计时器槽，0 结束该批。列表 `zan_row` 为 -1 时传长度。文本列表用非负行号，
+对象列表用 `-2-index` 选中行主键，再传非负列号。整批结束后按主键移动节点。
+`WEB_ASYNC` 仅在绑定异步处理器时注入宿主。浏览器通过 idle hook 取回控制权；
+响应到达后把挂起帧放回就绪队列，禁止阻塞式 `poll_oneoff`。`task.gate_park` 的票据标志
+在 `LowerCallRaw` 中生成，须覆盖同类直接调用和限定调用。回归 `case_async_gate_lifetime`、
+`case_zanc2_web_async` 和 `tests/wasm32/web_browsers.cjs`。
 调用下一批前读完 UTF-8，Fetch 回调须在当前批次结束后分派。更改协议时同步
 `Form.zan`、`zan-dom.js`、链接导出和 Web 缓存版本。资源版本按发布后的字节计算，
 模块 URL 中的 `wasm` 参数必须传给实际的 WASM 请求。

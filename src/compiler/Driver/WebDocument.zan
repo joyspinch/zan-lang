@@ -15,6 +15,13 @@ internal class WebDocument {
     private Dictionary<string, string> methods = new Dictionary<string, string>();
     private HashSet<string> members = new HashSet<string>();
     private HashSet<string> statics = new HashSet<string>();
+    private HashSet<string> asyncMethods = new HashSet<string>();
+    private HashSet<string> lists = new HashSet<string>();
+    public bool NeedsAsync;
+    private bool inTemplate;
+    private string repeat = "";
+    private string rowCache;
+    private int columns;
     private string owner;
     private HashSet<string> ids = new HashSet<string>();
     private StringBuilder declarations = new StringBuilder();
@@ -47,13 +54,14 @@ internal class WebDocument {
             if (m.Kind == AstKind.FieldDecl && m.A >= 0) {
                 AstNode type = arena.GetNode(m.A);
                 string fieldType = names.Get(type.NameId);
-                if (type.Kind == AstKind.TypeGeneric && (fieldType == "List" || fieldType == "System.Collections.Generic.List") &&
-                    type.ListLen == 1 && names.Get(arena.GetNode(arena.GetChild(m.A, 0)).NameId) == "string") {
-                    fieldType = "List<string>";
+                if (type.Kind == AstKind.TypeGeneric && (fieldType == "List" || fieldType == "System.Collections.Generic.List") && type.ListLen == 1) {
+                    this.lists.Add(key);
+                    if (names.Get(arena.GetNode(arena.GetChild(m.A, 0)).NameId) == "string") { fieldType = "List<string>"; }
                 }
                 this.fields[key] = fieldType;
             }
             if (m.Kind != AstKind.MethodDecl) { continue; }
+            if ((m.Flags & AstFlags.Async()) != 0) { this.asyncMethods.Add(key); }
             string arg = "";
             for (int j = 0; j < m.ListLen; j++) {
                 AstNode p = arena.GetNode(arena.GetChild(mid, j));
@@ -73,6 +81,15 @@ internal class WebDocument {
         return (this.statics.Contains(key) ? this.owner : "this") + "." + key;
     }
 
+    private string Call(string name, string arg) {
+        string call = this.Member(name) + "(" + arg + ")";
+        if (this.asyncMethods.Contains(name)) {
+            this.NeedsAsync = true;
+            call = "Form.WebOwn(Task.Run(" + call + "))";
+        }
+        return call + ";";
+    }
+
     private string Event(string ev, string name) {
         if (ev != "click" && ev != "input" && ev != "change" && ev != "submit" && ev != "focus" && ev != "blur" &&
             ev != "keydown" && ev != "keyup" && ev != "dblclick") { throw new Exception("unsupported DOM event @" + ev); }
@@ -81,7 +98,7 @@ internal class WebDocument {
             throw new Exception("@" + ev + " requires a method with zero arguments or one string: " + name);
         }
         string slot = this.Slot();
-        this.events.Append("if (slot == " + slot + ") { " + this.Member(name) + "(" + (arg == "" ? "" : "payload") + "); return; }\n");
+        this.events.Append("if (slot == " + slot + ") { " + this.Call(name, arg == "" ? "" : "payload") + " return; }\n");
         return "data-zweb-on-" + ev + "=\"" + slot + "\"";
     }
 
@@ -107,7 +124,47 @@ internal class WebDocument {
         return slot;
     }
 
+    private static bool Identifier(string name) {
+        if (name == "") { return false; }
+        for (int i = 0; i < name.Length; i++) {
+            int c = name[i] & 255;
+            if (c != 95 && !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) && !(i > 0 && c >= 48 && c <= 57)) { return false; }
+        }
+        return true;
+    }
+
+    private string BeginRows(string name, string key) {
+        if (!this.lists.Contains(name) || !WebDocument.Identifier(key)) {
+            throw new Exception("template requires data-for pointing to a List<T> and data-key naming its key member");
+        }
+        this.repeat = this.Slot();
+        this.columns = 0;
+        string cache = "webRows" + this.repeat;
+        while (this.names.Contains(cache)) { cache = cache + "X"; }
+        this.rowCache = "this." + cache;
+        this.declarations.Append("private WebKeyRows " + cache + " = new WebKeyRows();\n");
+        string field = this.Member(name);
+        this.collect.Append(this.rowCache + ".Begin(" + this.repeat + ", " + field + ".Count);\n" +
+            "for (int webIndex = 0; webIndex < " + field + ".Count; webIndex++) {\n" +
+            "var webItem = " + field + "[webIndex];\n" +
+            this.rowCache + ".Row(webIndex, Convert.ToString(webItem." + key + "));\n");
+        return " data-zweb-repeat=\"" + this.repeat + "\"";
+    }
+
     private string Binding(string tag, string prop, string name) {
+        bool flag = prop == "visible" || prop == "disabled" || prop == "checked" || prop == "if";
+        if (this.repeat != "") {
+            if ((!flag && prop != "text" && prop != "class" && prop != "value") || !WebDocument.Identifier(name)) {
+                throw new Exception("expected a one-way row binding to a member: " + name);
+            }
+            string column = Convert.ToString(this.columns);
+            this.columns++;
+            string expr = "webItem." + name;
+            if (flag) { expr = "(" + expr + " ? \"true\" : \"false\")"; }
+            else { expr = "Convert.ToString(" + expr + ")"; }
+            this.collect.Append(this.rowCache + ".Cell(" + column + ", " + expr + ");\n");
+            return "data-zweb-cell-" + prop + "=\"" + column + "\"";
+        }
         string type = "";
         this.fields.TryGetValue(name, out type);
         if (prop == "items") {
@@ -116,12 +173,13 @@ internal class WebDocument {
             }
             return "data-zweb-items=\"" + this.Watch(this.Member(name), type) + "\"";
         }
-        if (prop != "bind" && prop != "text" && prop != "class" && prop != "value" && prop != "visible" &&
-            prop != "disabled" && prop != "checked") { throw new Exception("unsupported web binding: " + prop); }
+        if (prop != "bind" && prop != "text" && prop != "class" && prop != "value" && !flag) {
+            throw new Exception("unsupported web binding: " + prop);
+        }
         if (type != "string" && type != "int" && type != "bool" && type != "double") {
             throw new Exception("expected a string, int, double or bool field for " + prop + ": " + name);
         }
-        if ((prop == "visible" || prop == "disabled" || prop == "checked") && type != "bool") {
+        if (flag && type != "bool") {
             throw new Exception(prop + " requires a bool field: " + name);
         }
         string field = this.Member(name);
@@ -142,10 +200,7 @@ internal class WebDocument {
         if (id == "") { return ""; }
         if (!this.ids.Add(id)) { throw new Exception("duplicate HTML id: " + id); }
         if (this.members.Contains(id) || !this.names.Contains(id)) { return ""; }
-        for (int i = 0; i < id.Length; i++) {
-            int c = id[i] & 255;
-            if (c != 95 && !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) && !(i > 0 && c >= 48 && c <= 57)) { return ""; }
-        }
+        if (!WebDocument.Identifier(id)) { return ""; }
         int tag = 0;
         this.names.InternSliceWithHashAndTag(id, 0, id.Length, StringInterner.HashSlice(id, 0, id.Length), out tag);
         if (tag != 0) { return ""; }
@@ -164,6 +219,9 @@ internal class WebDocument {
         string id = "";
         string label = "";
         string options = "";
+        string list = "";
+        string rowKey = "";
+        bool hasRepeat = false;
         bool check = tag == "switch" || tag == "checkbox";
         if (check) {
             result.Append("<input type=\"checkbox\"" + (tag == "switch" ? " role=\"switch\"" : ""));
@@ -210,7 +268,11 @@ internal class WebDocument {
             else if (key.StartsWith("z-on:") || key.StartsWith("v-on:")) { replace = this.Event(key.Substring(5), value); }
             else if (key.StartsWith("data-on-")) { replace = this.Event(key.Substring(8), value); }
             else if (key == "bind" || key.StartsWith(":")) { replace = this.Binding(tag, key == "bind" ? key : key.Substring(1), value); }
-            else if (key.StartsWith("data-zweb-") || key == "data-for") { throw new Exception("unsupported or reserved web directive: " + key); }
+            else if (tag == "template" && (key == "data-for" || key == "data-key")) {
+                if (key == "data-for") { list = value; } else { rowKey = value; }
+                hasRepeat = true;
+                replace = " ";
+            } else if (key.StartsWith("data-zweb-") || key == "data-for") { throw new Exception("unsupported or reserved web directive: " + key); }
             else if (check && key == "label") { label = value.Replace("<", "&lt;"); replace = " "; }
             else if (tag == "radio-group" && key == "data-options") { options = value; }
             if (replace != "") {
@@ -220,7 +282,13 @@ internal class WebDocument {
             }
         }
         result.Append(raw.Substring(keep, p - keep));
+        if (this.repeat != "" && id != "") { throw new Exception("repeated elements cannot have a fixed id: " + id); }
         result.Append(this.Element(id));
+        if (tag == "template") {
+            if (this.inTemplate) { throw new Exception("nested templates are unsupported"); }
+            this.inTemplate = true;
+            if (hasRepeat) { result.Append(this.BeginRows(list, rowKey)); }
+        }
         result.Append(raw.Substring(p));
         string markup = result.ToString();
         if (tag == "radio-group") {
@@ -272,6 +340,13 @@ internal class WebDocument {
             string raw = html.Substring(start, end - start + 1);
             pos = end + 1;
             if (closing) {
+                if (tag == "template") {
+                    if (this.repeat != "") {
+                        this.collect.Append("}\n" + this.rowCache + ".End();\n");
+                        this.repeat = "";
+                    }
+                    this.inTemplate = false;
+                }
                 if (tag == "head") { this.headEnd = outHtml.Length; }
                 if (tag == "body") { this.bodyEnd = outHtml.Length; }
                 if (tag == "html") { this.htmlEnd = outHtml.Length; }
@@ -289,6 +364,7 @@ internal class WebDocument {
                 pos = close;
             }
         }
+        if (this.inTemplate) { throw new Exception("missing closing tag: template"); }
         string page = outHtml.ToString();
         string head = this.viewport ? "" : "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">";
         if (!this.linkedCss) { head = head + "<link rel=\"stylesheet\" href=\"" + this.urls.Reference("app.css") + "\">"; }
@@ -314,7 +390,7 @@ internal class WebDocument {
         code.Append(this.declarations.ToString());
         string arg = "";
         if (this.methods.TryGetValue("OnLoad", out arg)) {
-            code.Append("public override void WebLoad() { " + this.Member("OnLoad") + "(" + (arg == "" ? "" : "this") + "); }\n");
+            code.Append("public override void WebLoad() { " + this.Call("OnLoad", arg == "" ? "" : "this") + " }\n");
         }
         code.Append("public override void WebDispatch(int slot, string payload) {\n" + this.events.ToString() + "}\n");
         code.Append("public override void WebCollect(bool first) {\n" + this.collect.ToString() + "}\n}\n");

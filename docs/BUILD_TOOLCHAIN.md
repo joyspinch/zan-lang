@@ -64,6 +64,17 @@ node tests/wasm32/web_sdk.mjs <SDK根目录> _scratch/web-sdk-check
 
 验收还会提取包内示例指南中的 HTML 和 Zan 代码块，生成临时页面，用 SDK 编译并执行异步 GET 和列表更新。仓库内的 `case_zanc2_web_dom` 另验增量读取次数、输入法、列表节点复用、请求乱序完成和失败分支。正式上线前仍应通过 HTTP(S) 在目标浏览器验证加载和布局，检查 CDN 转发并区分完整的查询串。
 
+`case_zanc2_web_async` 使用本地模拟响应验证协程恢复、并发、取消、超时和 JSON。Windows 发布任务还用暂存 SDK 跑真实浏览器验收。在已安装 Chrome 和 Edge 的 Windows 开发机上可执行以下命令。
+
+```powershell
+npm install --prefix _scratch/web-tools --ignore-scripts --no-audit --no-fund playwright@1.62.1
+$env:NODE_PATH = (Resolve-Path _scratch/web-tools/node_modules).Path
+node "$env:NODE_PATH/playwright/cli.js" install firefox webkit
+node tests/wasm32/web_browsers.cjs build/zanc.exe _scratch/web-pages
+```
+
+默认依次测试 Chrome、Edge、Firefox 和 Playwright WebKit，可在最后追加 `firefox webkit` 等名称选择子集。测试服务只绑定回环地址，覆盖延迟加载、375px 布局、HTTP POST、超时与取消、主键重排和条件渲染。WebKit 测试不能覆盖 Safari 应用界面、iOS 键盘和系统策略，上线前仍需在目标设备验证。
+
 ## Linux 静态交叉运行时
 
 `linux-x64` 与 `linux-musl` 使用 `toolchain/linux-musl/`，ARM64 使用 `linux-arm64/`。保留 `linux-riscv64/` 系统库，现有编译器没有 Linux RISC-V 64 目标。`llvm-ar` 依次在 zanc 同目录、clang 同目录、`$ZAN_LLVM_ROOT/bin`、PATH 查找。缺少所需归档工具时构建失败。

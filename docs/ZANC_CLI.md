@@ -580,7 +580,7 @@ python -m http.server 8080 --bind 127.0.0.1 --directory dist/web
 - `@click="Save"` 等事件连接同一视图类中的无参或单 `string` 参数方法。支持 `click`、`dblclick`、`input`、`change`、`submit`、`focus`、`blur`、`keydown` 和 `keyup`。参数优先取 `data-arg`，否则取按键名称或控件值。输入框回车也触发 `@submit`。事件按编号分派，开发者无需写 JS。
 - `bind="name"` 读写 `string`、`int`、`double`、`bool` 字段。支持原生文本框、选择框、复选框、滑块和 Zan `checkbox`、`switch`、`radio-group`（`data-options` 用 `|` 分隔，绑定选项序号）。单向绑定支持 `:text`、`:class`、`:visible`、`:disabled`、`:checked`、`:value`。支持用作 Zan 标识符的元素 ID 进行 `.Text` 和 `.Visible` 赋值。字符串写入 `textContent` 或 `value`。动态绑定在加载和事件处理后同步，首屏文字请直接写在 HTML 中。
 - `--check-only` 检查视图与事件绑定。`--emit-deps <path>` 包含模板、CSS、资产和 Web 宿主。`web` 使用内置 WASI 工具链生成浏览器模块，`-c`、非可执行文件输出、自定义 sysroot、`--linker clang` 和 `--check-leaks` 不适用。
-- 当前支持单个声明式表单、浏览器异步 GET 和文本列表。任意动态建树、多窗口、完整桌面控件和 CSS 方言、原生文件系统、后台任务调度及 3D 渲染不在此目标的支持范围。依赖 Zan.Gui 绘制和游戏循环的应用继续使用 `--target wasm32` 及其 Canvas 宿主。
+- 当前支持单个声明式表单、浏览器异步请求、文本和对象列表。任意动态建树、多窗口、完整桌面控件和 CSS 方言、原生文件系统、后台线程及 3D 渲染不在此目标的支持范围。依赖 Zan.Gui 绘制和游戏循环的应用继续使用 `--target wasm32` 及其 Canvas 宿主。
 
 #### 增量绑定、请求和列表
 
@@ -613,9 +613,40 @@ private void Received(int status, string body) {
 }
 ```
 
-`Form.GetText` 在浏览器中发起异步 GET，立即返回。相对地址按页面 URL 解析，跨域遵循 Fetch/CORS。回调收到 HTTP 状态和 UTF-8 文本，包括 4xx、5xx 响应体。网络、跨域或读取失败返回 `0` 和空字符串。多个请求按实际完成顺序回调，每次回调后自动刷新。需要只展示最后一次查询结果时，由应用区分请求。当前 API 采用回调，不提供同步等待、`await`、POST 或二进制响应。
+`Form.GetText` 在浏览器中发起异步 GET，立即返回。相对地址按页面 URL 解析，跨域遵循 Fetch/CORS。回调收到 HTTP 状态和 UTF-8 文本，包括 4xx、5xx 响应体。网络、跨域或读取失败返回 `0` 和空字符串。多个请求按实际完成顺序回调，每次回调后自动刷新。需要只展示最后一次查询结果时，由应用区分请求。
 
 `:items` 用于 `ul` 或 `ol`，字段须为已初始化的 `List<string>`。首轮绑定替换静态占位内容，之后按下标更新 `li`，保留已有节点并在尾部增删。内容只写入 `textContent`，不会解释为 HTML。列表容器的内容交给 `:items` 管理，不要在同一元素上另设 `:text` 或 `.Text`。
+
+#### 异步事件和 JSON 请求
+
+绑定到 HTML 的事件或 `OnLoad` 可声明为 `async void`。编译器为这类页面启用浏览器协程支持。`await Form.SendAsync(request)` 挂起当前处理器，页面仍能处理其他事件。可用 `await Task.Delay(ms)` 延时。避免同步等待、`.Result` 或阻塞主线程。请求和响应目前均为文本。
+
+```zan
+private async void Save() {
+    WebRequest request = new WebRequest("api/books");
+    request.TimeoutMs = 5000;
+    request.Header("X-View", "books");
+    request.Json(Json.Serialize<Book>(this.books[0]));
+    WebReply reply = await Form.SendAsync(request);
+    if (reply.Status == 201) {
+        this.books.Add(Json.Deserialize<Book>(reply.Body));
+    }
+}
+```
+
+上例需要 `using Zan.Json;`、非空的 `List<Book> books` 和返回新书 JSON 的服务端。`Json` 设置 POST 和 `application/json`，也可分别指定 `Method`、`Body` 和 `Header`。默认 GET，`TimeoutMs` 为正时限时。每个 `WebRequest` 只发一次，可保留引用供另一事件调用 `Cancel()`。显式取消返回 `-1`，超时返回 `-2`，正文为空，迟到响应被忽略。HTTP 响应保留原始状态码。回调写法使用 `Form.Send(request, this.Received)`。
+
+#### 对象列表和条件渲染
+
+```html
+<ol>
+  <template data-for="books" data-key="Id">
+    <li><button @click="Pick" :text="Title"></button><span :if="Favorite">收藏</span></li>
+  </template>
+</ol>
+```
+
+`data-for` 指向已初始化的 `List<T>` 字段，`data-key` 指向对象的公开成员。主键转成字符串后须唯一、非空且稳定。每行只有一个根元素，行内不使用固定 `id`、嵌套模板或 `bind`。行内单向属性读取当前对象的成员，事件调用页面方法。`Pick(string key)` 接收行主键，显式 `data-arg` 优先。重排或删除时按主键保留已有 DOM 节点。`:if` 按布尔值移出和重新插入节点，`:visible` 保留节点并切换 `hidden`。完整例子见 [Books.zan](../tests/wasm32/web_app/Books.zan) 和 [Books.html](../tests/wasm32/web_app/Books.html)。
 
 #### 发布资源与缓存
 

@@ -52,15 +52,24 @@ SDK 编译器的绝对路径，把输入换成自己的 `.zan` 入口。`-o` 指
 
 ```zan
 private List<string> notes = new List<string>();
-private void LoadNote() { Form.GetText("assets/note.txt", this.OnNote); }
-private void OnNote(int status, string body) {
-    if (status == 200) { this.notes.Add(body); }
-    else { this.notes.Add(status == 0 ? "请求失败" : "HTTP " + Convert.ToString(status)); }
+private async void LoadNote() {
+    WebRequest request = new WebRequest("assets/note.txt");
+    request.TimeoutMs = 5000;
+    WebReply reply = await Form.SendAsync(request);
+    if (reply.Status == 200) { this.notes.Add(reply.Body); }
+    else { this.notes.Add("请求失败 " + Convert.ToString(reply.Status)); }
 }
 ```
 
-浏览器按页面地址解析相对路径。`Form.GetText` 立即返回，回调按实际完成顺序执行。
-网络或跨域失败时状态为 `0`，正文为空。列表按下标更新 `li`，正文只作为文本显示。
+浏览器按页面地址解析相对路径。等待期间仍能点击计数按钮。网络或跨域失败时状态为 `0`，
+主动调用 `request.Cancel()` 为 `-1`，超时为 `-2`。HTTP 响应保留状态码和文本。
+回调写法也可用 `Form.GetText(url, this.OnReply)`，方法签名为 `void OnReply(int status, string body)`。
+每个请求对象只发一次。`request.Header(name, value)` 添加请求头，`request.Json(json)` 设置 JSON POST。
+静态站点上的 POST 需要另有服务端接口支持。
+
+对象列表可用 `<template data-for="books" data-key="Id"><li :text="Title"></li></template>`。
+`books` 为 `List<Book>` 字段，公开成员 `Id` 是稳定的唯一主键，`Title` 为文本。
+每行一个根元素，行内事件默认传入主键。布尔成员可通过 `:if` 控制节点的插入与移除。
 
 ## 上线与排查
 
