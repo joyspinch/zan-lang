@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using Zan.Desktop.Management;
 
 namespace Zan.Desktop.Windows;
@@ -37,7 +38,7 @@ public static class DesktopDock {
     }
     #endif
 
-    // 查询主显示器扣除任务栏后的可用工作区；不支持或失败时回退到 ScreenWidth x ScreenHeight。
+    // 查询主显示器扣除任务栏/Dock/菜单栏后的可用工作区；不支持或失败时回退到 ScreenWidth x ScreenHeight。
     public static WorkAreaRect GetPrimaryWorkArea() {
         #if WINDOWS
         nint rectBuf = NativeMemory.Alloc(16);
@@ -56,6 +57,12 @@ public static class DesktopDock {
         } finally {
             NativeMemory.Free(rectBuf);
         }
+        #elif MACOS
+        WorkAreaRect macArea = DesktopDock.MacPrimaryWorkArea();
+        if (macArea != null) { return macArea; }
+        #elif LINUX
+        WorkAreaRect x11Area = DesktopDock.LinuxPrimaryWorkArea();
+        if (x11Area != null) { return x11Area; }
         #endif
         int w = Screen.ScreenWidth();
         int h = Screen.ScreenHeight();
@@ -122,9 +129,106 @@ public static class DesktopDock {
         } finally {
             NativeMemory.Free(probe);
         }
-        #endif
         return DesktopDock.GetPrimaryWorkArea();
+        #else
+        List<MonitorWorkArea> mons = DesktopDock.GetMonitors();
+        MonitorWorkArea nearest = null;
+        long bestDist = 9223372036854775807L;
+        for (int i = 0; i < mons.Count; i = i + 1) {
+            MonitorWorkArea m = mons[i];
+            if (m == null || m.Bounds == null || m.WorkArea == null) { continue; }
+            WorkAreaRect b = m.Bounds;
+            if (x >= b.Left && x < b.Right && y >= b.Top && y < b.Bottom) {
+                return m.WorkArea;
+            }
+            long dx = 0L;
+            if (x < b.Left) { dx = (long)(b.Left - x); }
+            else if (x >= b.Right) { dx = (long)(x - b.Right + 1); }
+            long dy = 0L;
+            if (y < b.Top) { dy = (long)(b.Top - y); }
+            else if (y >= b.Bottom) { dy = (long)(y - b.Bottom + 1); }
+            long dist = dx * dx + dy * dy;
+            if (dist < bestDist) {
+                bestDist = dist;
+                nearest = m;
+            }
+        }
+        if (nearest != null) { return nearest.WorkArea; }
+        return DesktopDock.GetPrimaryWorkArea();
+        #endif
     }
+
+    #if MACOS
+    private static WorkAreaRect MacPrimaryWorkArea() {
+        string script = "ObjC.import('AppKit');\n"
+            + "var s = $.NSScreen.screens;\n"
+            + "if (Number(s.count) > 0) {\n"
+            + "  var sc = s.objectAtIndex(0);\n"
+            + "  var f = sc.frame; var vf = sc.visibleFrame;\n"
+            + "  var l = Math.round(Number(vf.origin.x));\n"
+            + "  var t = Math.round(Number(f.size.height) - Number(vf.origin.y) - Number(vf.size.height));\n"
+            + "  var r = l + Math.round(Number(vf.size.width));\n"
+            + "  var b = t + Math.round(Number(vf.size.height));\n"
+            + "  l + ',' + t + ',' + r + ',' + b;\n"
+            + "} else { ''; }";
+        List<string> args = new List<string>();
+        args.Add("-l");
+        args.Add("JavaScript");
+        args.Add("-e");
+        args.Add(script);
+        ProcessResult res = Process.CaptureSafe("/usr/bin/osascript", args);
+        if (res.exitCode != 0) { return null; }
+        List<int> nums = DesktopDock.ParseSignedInts(res.Text());
+        if (nums.Count >= 4 && nums[2] > nums[0] && nums[3] > nums[1]) {
+            return new WorkAreaRect(nums[0], nums[1], nums[2], nums[3]);
+        }
+        return null;
+    }
+    #endif
+
+    #if LINUX
+    private static WorkAreaRect LinuxPrimaryWorkArea() {
+        List<string> args = new List<string>();
+        args.Add("-root");
+        args.Add("_NET_WORKAREA");
+        ProcessResult res = Process.CaptureSafe("xprop", args);
+        if (res.exitCode != 0) { return null; }
+        string txt = res.Text();
+        int eq = txt.IndexOf("=");
+        if (eq < 0) { return null; }
+        List<int> nums = DesktopDock.ParseSignedInts(txt.Substring(eq + 1, txt.Length - eq - 1));
+        if (nums.Count >= 4 && nums[2] > 0 && nums[3] > 0) {
+            return new WorkAreaRect(nums[0], nums[1], nums[0] + nums[2], nums[1] + nums[3]);
+        }
+        return null;
+    }
+    #endif
+
+    #if !WINDOWS
+    private static List<int> ParseSignedInts(string s) {
+        List<int> outList = new List<int>();
+        if (s == null) { return outList; }
+        int i = 0;
+        while (i < s.Length) {
+            int c = s[i] & 255;
+            if ((c >= 48 && c <= 57) || (c == 45 && i + 1 < s.Length && (s[i + 1] & 255) >= 48 && (s[i + 1] & 255) <= 57)) {
+                bool neg = false;
+                if (c == 45) { neg = true; i = i + 1; }
+                long v = 0L;
+                bool overflow = false;
+                while (i < s.Length && (s[i] & 255) >= 48 && (s[i] & 255) <= 57) {
+                    v = v * 10L + (long)((s[i] & 255) - 48);
+                    if (v > 2147483647L) { overflow = true; }
+                    i = i + 1;
+                }
+                if (!overflow) { outList.Add(neg ? (int)(0L - v) : (int)v); }
+            } else {
+                i = i + 1;
+            }
+        }
+        return outList;
+    }
+    #endif
 
     // 计算窗口停靠在指定显示器索引（0 = 主屏，1..N = 副屏）四角/居中时的安全坐标。
     public static DockPosition ComputeMonitorCorner(int monitorIndex, int winW, int winH,

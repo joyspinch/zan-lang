@@ -1,9 +1,12 @@
 using System;
+using System.Diagnostics;
 
 namespace Zan.Desktop.Windows;
 
 // 桌宠全局光标追踪与“摸头手势（Headpat）”识别器：
-// Windows 下通过只读 Win32 user32!GetCursorPos 跨多屏采集真实鼠标位置（即使桌宠窗口处于 WS_EX_TRANSPARENT 鼠标穿透状态也能实时眼神跟随与检测抚摸！），
+// Windows 下通过 user32!GetCursorPos 跨多屏采集真实鼠标位置；
+// macOS 下通过 AppKit NSEvent.mouseLocation 采集（无需第三方 cliclick）；
+// Linux X11 下通过 xdotool getmouselocation 采集；
 // 并提供水平往返抚摸（左右反转计次）手势触发与屏幕四角热区识别。
 public class GlobalCursorTracker {
     #if WINDOWS
@@ -36,7 +39,7 @@ public class GlobalCursorTracker {
         this.cooldownUntilMs = 0;
     }
 
-    // 采集当前 OS 全局桌面光标位置（Windows 走 user32!GetCursorPos）。
+    // 采集当前 OS 全局桌面光标位置（Windows: GetCursorPos，macOS: AppKit，Linux: xdotool）。
     public static CursorPoint QueryCursorPos() {
         #if WINDOWS
         nint buf = NativeMemory.Alloc(8);
@@ -50,9 +53,72 @@ public class GlobalCursorTracker {
         } finally {
             NativeMemory.Free(buf);
         }
+        #elif MACOS
+        string script = "ObjC.import('AppKit');\n"
+            + "var p = $.NSEvent.mouseLocation;\n"
+            + "var sc = $.NSScreen.screens;\n"
+            + "var h = Number(sc.count) > 0 ? Number(sc.objectAtIndex(0).frame.size.height) : 0;\n"
+            + "Math.round(Number(p.x)) + ',' + Math.round(h - Number(p.y));";
+        List<string> args = new List<string>();
+        args.Add("-l");
+        args.Add("JavaScript");
+        args.Add("-e");
+        args.Add(script);
+        ProcessResult r = Process.CaptureSafe("/usr/bin/osascript", args);
+        if (r.exitCode == 0) {
+            string txt = r.Text().Trim();
+            int comma = txt.IndexOf(",");
+            if (comma > 0) {
+                int x = GlobalCursorTracker.ParseSignedInt(txt.Substring(0, comma));
+                int y = GlobalCursorTracker.ParseSignedInt(txt.Substring(comma + 1, txt.Length - comma - 1));
+                return new CursorPoint(x, y);
+            }
+        }
+        #elif LINUX
+        List<string> args = new List<string>();
+        args.Add("getmouselocation");
+        args.Add("--shell");
+        ProcessResult r = Process.CaptureSafe("xdotool", args);
+        if (r.exitCode == 0 && r.lines != null) {
+            int x = 0;
+            int y = 0;
+            bool gotX = false;
+            bool gotY = false;
+            for (int i = 0; i < r.lines.Count; i = i + 1) {
+                string ln = r.lines[i].Trim();
+                if (ln.StartsWith("X=")) {
+                    x = GlobalCursorTracker.ParseSignedInt(ln.Substring(2, ln.Length - 2));
+                    gotX = true;
+                } else if (ln.StartsWith("Y=")) {
+                    y = GlobalCursorTracker.ParseSignedInt(ln.Substring(2, ln.Length - 2));
+                    gotY = true;
+                }
+            }
+            if (gotX && gotY) { return new CursorPoint(x, y); }
+        }
         #endif
         return new CursorPoint(0, 0);
     }
+
+    #if !WINDOWS
+    private static int ParseSignedInt(string s) {
+        if (s == null) { return 0; }
+        string t = s.Trim();
+        if (t.Length == 0) { return 0; }
+        int i = 0;
+        bool neg = false;
+        if ((t[0] & 255) == 45) { neg = true; i = 1; }
+        long v = 0L;
+        while (i < t.Length) {
+            int c = t[i] & 255;
+            if (c < 48 || c > 57) { break; }
+            v = v * 10L + (long)(c - 48);
+            if (v > 2147483647L) { return 0; }
+            i = i + 1;
+        }
+        return neg ? (int)(0L - v) : (int)v;
+    }
+    #endif
 
     public void ResetGesture() {
         this.hasPrev = false;
