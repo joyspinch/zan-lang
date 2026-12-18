@@ -85,6 +85,14 @@ const local: App.I18n.Schema = {
       themeRadius: {
         title: 'Theme Radius'
       },
+      gridDensity: {
+        title: 'Table density',
+        auto: 'Auto',
+        compact: 'Compact',
+        standard: 'Standard',
+        comfortable: 'Roomy',
+        hint: 'Your choice applies across skins. Page-specific row heights take priority.'
+      },
       recommendColor: 'Apply Recommended Color Algorithm',
       recommendColorDesc: 'The recommended color algorithm refers to',
       preset: {

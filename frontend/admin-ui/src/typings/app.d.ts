@@ -6,6 +6,7 @@ declare namespace App {
 
     /** NaiveUI theme overrides that can be specified in preset */
     type NaiveUIThemeOverride = import('naive-ui').GlobalThemeOverrides;
+    type GridDensity = 'auto' | 'compact' | 'standard' | 'comfortable';
 
     /** Theme setting */
     interface ThemeSetting {
@@ -22,6 +23,8 @@ declare namespace App {
       themeColor: string;
       /** Theme radius */
       themeRadius: number;
+      compactLayout: boolean;
+      gridDensity: GridDensity;
       /** Other color */
       otherColor: OtherColor;
       /** Whether info color is followed by the primary color */
@@ -389,6 +392,7 @@ declare namespace App {
           themeRadius: {
             title: string;
           };
+          gridDensity: { title: string; hint: string } & Record<Theme.GridDensity, string>;
           preset: {
             title: string;
             hint: string;

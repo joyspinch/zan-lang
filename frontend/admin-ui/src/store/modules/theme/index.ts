@@ -5,7 +5,7 @@ import { useDebounceFn, useNow, usePreferredColorScheme } from '@vueuse/core';
 import { defineStore } from 'pinia';
 import { getPaletteColorByNumber } from '@sa/color';
 import { getThemeSettingsAsync, saveThemeSettingsAsync } from '@/service/api/common';
-import { mergeThemeSettings, themeSettings } from '@/theme/settings';
+import { mergeThemeSettings, resolveGridRowHeight, themeSettings } from '@/theme/settings';
 import { localStg } from '@/utils/storage';
 import { setScopedLocalStorageItem } from '@/utils/account';
 import { SetupStoreId } from '@/enum';
@@ -287,6 +287,7 @@ export const useThemeStore = defineStore(SetupStoreId.Theme, () => {
     recommendColor: setting('recommendColor'),
     themeColor: setting('themeColor'),
     themeRadius: setting('themeRadius'),
+    gridRowHeight: computed(() => resolveGridRowHeight(settings.value)),
     otherColor: setting('otherColor'),
     isInfoFollowPrimary: setting('isInfoFollowPrimary'),
     fixedHeaderAndTab: setting('fixedHeaderAndTab'),

@@ -148,14 +148,14 @@ defineEmits<{
 }
 
 .zan-grid-pagination button.zan-grid-page-number.is-active {
-  border-color: var(--zan-grid-accent-color, #2563eb);
-  background: var(--zan-grid-accent-color, #2563eb);
-  color: #ffffff;
+  border-color: var(--zan-grid-accent-color, var(--zan-grid-accent, #2563eb));
+  background: var(--zan-grid-accent-color, var(--zan-grid-accent, #2563eb));
+  color: var(--zan-on-primary, #ffffff);
   font-weight: 600;
 }
 
 .zan-grid-pagination button:disabled {
-  opacity: 0.45;
+  color: var(--zan-grid-disabled-text-color, #9ca3af);
   cursor: not-allowed;
 }
 </style>

@@ -19,6 +19,7 @@ import { useThemeStore } from '@/store/modules/theme';
 import { $t } from '@/locales';
 
 const theme = useThemeStore();
+const densities = ['auto', 'compact', 'standard', 'comfortable'] as const;
 function label(skin: Skin, field: 'name' | 'desc') {
   if (!skin.i18nkey) return skin[field];
   const key = `${skin.i18nkey}.${field}` as App.I18n.I18nKey;
@@ -55,6 +56,22 @@ function select(skin: Skin) {
       </button>
     </div>
     <p class="skin-hint">{{ $t('theme.appearance.preset.hint') }}</p>
+    <div class="skin-heading">
+      <strong id="grid-density-label">{{ $t('theme.appearance.gridDensity.title') }}</strong>
+      <span aria-live="polite">{{ theme.gridRowHeight }} px</span>
+    </div>
+    <NRadioGroup
+      v-model:value="theme.settings.gridDensity"
+      name="grid-density"
+      role="radiogroup"
+      aria-labelledby="grid-density-label"
+      class="grid-density"
+    >
+      <NRadioButton v-for="density in densities" :key="density" :value="density">
+        {{ $t(`theme.appearance.gridDensity.${density}`) }}
+      </NRadioButton>
+    </NRadioGroup>
+    <p class="skin-hint">{{ $t('theme.appearance.gridDensity.hint') }}</p>
   </section>
 </template>
 
@@ -80,6 +97,8 @@ function select(skin: Skin) {
 .skin-title { width: 100%; font-size: 13px; font-weight: 600; line-height: 1.5; }
 .skin-desc, .skin-hint { color: var(--zan-muted); font-size: 12px; line-height: 1.6; }
 .skin-hint { margin: 14px 0 0; }
+.grid-density { display: flex; width: 100%; }
+.grid-density :deep(.n-radio-button) { flex: 1 0 auto; padding-inline: 3px; text-align: center; }
 @media (max-width: 420px) {
   .skin-list { grid-template-columns: 1fr; gap: 8px; }
   .skin-card { display: grid; grid-template-columns: 70px 1fr; gap: 2px 12px; }

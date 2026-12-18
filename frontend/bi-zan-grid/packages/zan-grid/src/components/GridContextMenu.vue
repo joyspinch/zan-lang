@@ -96,7 +96,7 @@ onBeforeUnmount(() => {
   max-height: min(420px, calc(100vh - 16px));
   border: 1px solid var(--zan-grid-menu-border);
   background: var(--zan-grid-menu-bg);
-  border-radius: 6px;
+  border-radius: var(--zan-control-radius, 6px);
   box-shadow: var(--zan-grid-menu-shadow);
   padding: 4px;
   display: flex;
@@ -120,7 +120,7 @@ onBeforeUnmount(() => {
   min-height: 28px;
   padding: 4px 10px;
   border: 1px solid transparent;
-  border-radius: 6px;
+  border-radius: var(--zan-control-radius, 6px);
   background: transparent;
   color: var(--zan-grid-text-color);
   font-size: 12px;
@@ -154,7 +154,6 @@ onBeforeUnmount(() => {
 .zan-grid-context-menu .zan-grid-context-menu-item:disabled,
 .zan-grid-context-submenu .zan-grid-context-menu-item:disabled {
   color: var(--zan-grid-disabled-text-color);
-  opacity: 0.5;
   cursor: not-allowed;
 }
 

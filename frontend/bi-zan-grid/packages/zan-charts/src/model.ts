@@ -497,7 +497,7 @@ export const buildChartModel = (options: ZanChartOptions): ChartModel => {
     categoryField: options.categoryField,
     theme,
     showLegend: options.showLegend !== false,
-    enableZoom: options.enableZoom,
+    enableZoom: options.enableZoom !== false,
     legendRows,
     headerLayout,
     totalCategoryCount,

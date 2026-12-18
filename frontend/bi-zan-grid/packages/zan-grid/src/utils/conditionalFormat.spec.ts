@@ -42,15 +42,10 @@ describe('conditional format helpers', () => {
   it('builds and applies header menu conditional format presets for numeric data columns', () => {
     expect(buildGridConditionalFormatPreset('dataBar')).toEqual({
       type: 'dataBar',
-      mode: 'percentOfMax',
-      color: '#2563eb',
-      negativeColor: '#dc2626'
+      mode: 'percentOfMax'
     })
     expect(buildGridConditionalFormatPreset('colorScale')).toEqual({
-      type: 'colorScale',
-      minColor: '#fee2e2',
-      midColor: '#fef3c7',
-      maxColor: '#dcfce7'
+      type: 'colorScale'
     })
     expect(buildGridConditionalFormatPreset('iconSet')).toEqual({
       type: 'iconSet',
@@ -62,10 +57,7 @@ describe('conditional format helpers', () => {
 
     const nextColumns = updateGridColumnConditionalFormat(columns, 'amount', 'colorScale', isSpecialColumn)
     expect(nextColumns[0].conditionalFormat).toEqual({
-      type: 'colorScale',
-      minColor: '#fee2e2',
-      midColor: '#fef3c7',
-      maxColor: '#dcfce7'
+      type: 'colorScale'
     })
     expect(updateGridColumnConditionalFormat(nextColumns, 'amount', 'clear', isSpecialColumn)[0].conditionalFormat).toBeUndefined()
     expect(updateGridColumnConditionalFormat(columns, 'name', 'dataBar', isSpecialColumn)[2]).toBe(columns[2])

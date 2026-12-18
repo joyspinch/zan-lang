@@ -114,32 +114,8 @@ const formatSemanticNumber = (value: number | null | undefined) => {
 }
 
 const mixColor = (from: string, to: string, ratio: number) => {
-  const normalizedRatio = clampRatio(ratio)
-  const parseHex = (color: string) => {
-    const normalized = color.replace('#', '').trim()
-    const expanded = normalized.length === 3
-      ? normalized.split('').map(char => `${char}${char}`).join('')
-      : normalized
-
-    if (!/^[0-9a-fA-F]{6}$/.test(expanded)) {
-      return null
-    }
-
-    return {
-      r: parseInt(expanded.slice(0, 2), 16),
-      g: parseInt(expanded.slice(2, 4), 16),
-      b: parseInt(expanded.slice(4, 6), 16)
-    }
-  }
-
-  const start = parseHex(from)
-  const end = parseHex(to)
-  if (!start || !end) {
-    return from
-  }
-
-  const channel = (left: number, right: number) => Math.round(left + ((right - left) * normalizedRatio))
-  return `rgb(${channel(start.r, end.r)}, ${channel(start.g, end.g)}, ${channel(start.b, end.b)})`
+  const weight = clampRatio(ratio) * 100
+  return `color-mix(in srgb, ${from}, ${to} ${weight}%)`
 }
 
 const normalizedRatio = computed(() => {
@@ -246,8 +222,8 @@ const dataBarVisual = computed(() => {
   return {
     enabled: true,
     color: isNegative
-      ? (dataBarFormat.value.negativeColor || '#fca5a5')
-      : (dataBarFormat.value.color || '#93c5fd')
+      ? (dataBarFormat.value.negativeColor || 'var(--zan-grid-error-text, #fca5a5)')
+      : (dataBarFormat.value.color || 'var(--zan-grid-accent, #2563eb)')
   }
 })
 
@@ -259,9 +235,9 @@ const colorScaleVisual = computed(() => {
     }
   }
 
-  const minColor = colorScaleFormat.value.minColor || '#ecfeff'
-  const midColor = colorScaleFormat.value.midColor || '#fef3c7'
-  const maxColor = colorScaleFormat.value.maxColor || '#dcfce7'
+  const minColor = colorScaleFormat.value.minColor || 'var(--zan-grid-scale-min, #fee2e2)'
+  const midColor = colorScaleFormat.value.midColor || 'var(--zan-grid-scale-mid, #fef3c7)'
+  const maxColor = colorScaleFormat.value.maxColor || 'var(--zan-grid-scale-max, #dcfce7)'
   const ratio = normalizedRatio.value
   const background = ratio <= 0.5
     ? mixColor(minColor, midColor, ratio * 2)
@@ -287,7 +263,7 @@ const iconSetVisual = computed(() => {
   const low = typeof iconSetFormat.value.lowThreshold === 'number' ? iconSetFormat.value.lowThreshold : 0.33
   const high = typeof iconSetFormat.value.highThreshold === 'number' ? iconSetFormat.value.highThreshold : 0.66
   const level = ratio >= high ? 2 : (ratio >= low ? 1 : 0)
-  const palette = ['#ef4444', '#f59e0b', '#22c55e']
+  const palette = ['var(--zan-grid-error-text, #ef4444)', 'rgb(var(--warning-color, 245 158 11))', 'rgb(var(--success-color, 34 197 94))']
 
   return {
     enabled: true,
@@ -450,7 +426,7 @@ const barStyle = computed(() => {
   height: 62%;
   transform: translateY(-50%);
   border-radius: 3px;
-  opacity: 0.55;
+  opacity: var(--zan-grid-bar-opacity, 0.55);
   pointer-events: none;
 }
 
@@ -459,7 +435,7 @@ const barStyle = computed(() => {
   top: 18%;
   width: 1px;
   height: 64%;
-  background: rgba(71, 85, 105, 0.45);
+  background: var(--zan-grid-disabled-text-color, rgba(71, 85, 105, 0.45));
   transform: translateX(-50%);
   pointer-events: none;
 }

@@ -29,8 +29,7 @@ import {
 import { useElementSize } from '@vueuse/core';
 import type { CellRendererParams, ColumnDef, GridApi, GridContextMenuContext } from 'zan-grid';
 import { Grid } from 'zan-grid';
-import 'zan-grid/style';
-import '@/styles/css/empty-zan-grid.css';
+import '@/styles/css/zan-grid.css';
 import { fieldAsync, getListAsync, listConfAsync } from '@/service/api/common';
 import { resolveCrudActionUrl } from '@/service/protocol';
 import { useThemeStore } from '@/store/modules/theme';
@@ -705,6 +704,8 @@ const buildColumns = computed<ColumnDef[]>(() => {
         filterable: column.filter !== '' && column.filter !== false,
         editable: Boolean(column.editable) && !['button', 'image', 'media-info', 'media', 'tag', 'tags', 'progress', 'switch', 'boolean', 'bool'].includes(type),
         type: valueType,
+        sparkline: column.sparkline,
+        conditionalFormat: column.conditionalFormat,
         aggFunc,
         aggFormula: resolveColumnAggFormula(column, aggFunc),
         formatter: (_value: any, row: any) => formatCellValue(column, row)
@@ -1463,7 +1464,7 @@ onBeforeUnmount(() => {
         :columns="buildColumns"
         :rows="rows"
         :height="gridHeight"
-        :row-height="conf.rowHeight || (themeStore.header.height <= 44 ? 30 : 36)"
+        :row-height="conf.rowHeight ?? themeStore.gridRowHeight"
         :show-row-numbers="true"
         :row-number-offset="currentPageOffset"
         row-selection="multiple"

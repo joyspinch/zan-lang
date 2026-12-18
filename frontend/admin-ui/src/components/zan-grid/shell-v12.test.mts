@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { applySkin, makeSkin, matchesSkin } from '../../theme/skins.ts';
-import { mergeThemeSettings, themeSettings } from '../../theme/settings.ts';
+import { controlForeground } from '../../theme/contrast.ts';
+import { mergeThemeSettings, resolveGridRowHeight, themeSettings } from '../../theme/settings.ts';
 import { changedFields, createPageQuery } from './page-query.ts';
 import {
   matchesRowSelectableRule,
@@ -17,6 +18,15 @@ import {
 const skins = ['porcelain', 'graphite', 'obsidian', 'linen', 'luxe', 'compact'].map(id => {
   const source = JSON.parse(readFileSync(new URL(`../../theme/preset/${id}.json`, import.meta.url), 'utf8'));
   return makeSkin(id, source);
+});
+
+test('solid controls keep readable labels across all skins and custom primary colors', () => {
+  for (const skin of skins) {
+    const [r, g, b] = skin.settings.themeColor.match(/[a-f0-9]{2}/gi)!.map(channel => parseInt(channel, 16));
+    assert.equal(controlForeground({ r, g, b }), skin.dark ? '#000' : '#fff', skin.id);
+  }
+  assert.equal(controlForeground({ r: 255, g: 220, b: 12 }), '#000');
+  assert.equal(controlForeground({ r: 30, g: 10, b: 65 }), '#fff');
 });
 
 test('page reads merge in-flight duplicates without caching completed results', () => {
@@ -83,6 +93,28 @@ test('each Zan skin has one active match and retains user preferences across swi
     assert.equal('i18nkey' in current, false);
   }
   assert.equal(themeSettings.watermark.text, '');
+});
+
+test('legacy compact layouts migrate once and later header edits leave table density intact', () => {
+  const migrated = mergeThemeSettings({ header: { ...themeSettings.header, height: 44 } });
+  assert.equal(resolveGridRowHeight(migrated), 30);
+  migrated.header.height = 60;
+  assert.equal(resolveGridRowHeight(mergeThemeSettings(migrated)), 30);
+  assert.equal(resolveGridRowHeight(applySkin(migrated, skins[0])), 36);
+  assert.equal(resolveGridRowHeight(mergeThemeSettings({ gridDensity: 'invalid' as any })), 36);
+});
+
+test('table density survives skin changes and explicit protocol heights keep priority', () => {
+  let settings = mergeThemeSettings({ gridDensity: 'comfortable' });
+  for (const skin of skins) {
+    settings = applySkin(settings, skin);
+    assert.equal(resolveGridRowHeight(settings), 42);
+    assert.ok(matchesSkin(settings, skin));
+  }
+  settings.gridDensity = 'auto';
+  assert.equal(resolveGridRowHeight(settings), 30);
+  const { conf } = normalizeTableConfResponse({ Conf: { RowHeight: 48 } });
+  assert.equal(conf?.rowHeight ?? resolveGridRowHeight(settings), 48);
 });
 
 test('editing a skin cannot change the preset or reset defaults', () => {

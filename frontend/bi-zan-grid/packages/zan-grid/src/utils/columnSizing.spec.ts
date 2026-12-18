@@ -301,6 +301,15 @@ describe('column sizing', () => {
     })).toBe(120)
   })
 
+  it('leaves pinned cell colors and outlines to the active CSS state', () => {
+    for (const pinned of ['left', 'right'] as const) {
+      const cell = buildGridColumnStyle({ column: { field: 'name', pinned }, width: 90 })
+      expect(cell.backgroundColor).toBeUndefined()
+      expect(cell.background).toBeUndefined()
+      expect(cell.boxShadow).toBeUndefined()
+    }
+  })
+
   it('builds pinned column styles for header, cell and footer sections', () => {
     const leftOffsets = new Map([['name', 40]])
     const rightOffsets = new Map([['amount', 20]])
@@ -330,8 +339,7 @@ describe('column sizing', () => {
       position: 'sticky',
       right: '20px',
       zIndex: 20,
-      backgroundColor: 'var(--zan-grid-cell-bg, #ffffff)',
-      boxShadow: '-1px 0 0 var(--zan-grid-header-divider, #e5e7eb)'
+      '--zan-grid-pinned-divider': '-1px 0 0 var(--zan-grid-header-divider, #e5e7eb)'
     })
 
     expect(buildGridColumnStyle({

@@ -30,7 +30,7 @@ export function matchesSkin(current: Settings, skin: Skin) {
     current.themeRadius === target.themeRadius &&
     current.recommendColor === target.recommendColor &&
     current.isInfoFollowPrimary === target.isInfoFollowPrimary &&
-    (current.header.height <= 44) === (target.header.height <= 44) &&
+    current.compactLayout === target.compactLayout &&
     (Object.keys(target.otherColor) as (keyof Settings['otherColor'])[]).every(key => current.otherColor[key] === target.otherColor[key]);
 }
 
@@ -42,13 +42,14 @@ export function applySkin(current: Settings, skin: Skin): Settings {
     themeScheme: target.themeScheme,
     themeColor: target.themeColor,
     themeRadius: target.themeRadius,
+    compactLayout: target.compactLayout,
     otherColor: { ...target.otherColor },
     isInfoFollowPrimary: target.isInfoFollowPrimary,
     recommendColor: target.recommendColor,
     tokens: structuredClone(target.tokens),
     naiveui: target.naiveui && structuredClone(target.naiveui)
   };
-  if ((current.header.height <= 44) !== (target.header.height <= 44)) {
+  if (current.compactLayout !== target.compactLayout) {
     next.header = { ...current.header, height: target.header.height };
     next.tab = { ...current.tab, height: target.tab.height };
     next.sider = { ...current.sider, width: target.sider.width, collapsedWidth: target.sider.collapsedWidth };

@@ -8,6 +8,8 @@ export const themeSettings: App.Theme.ThemeSetting = {
   recommendColor: false,
   themeColor: '#2b5cff',
   themeRadius: 8,
+  compactLayout: false,
+  gridDensity: 'auto',
   otherColor: {
     info: '#0284c7',
     success: '#16a34a',
@@ -95,9 +97,22 @@ export const themeSettings: App.Theme.ThemeSetting = {
   }
 };
 
+const gridRowHeights = { compact: 30, standard: 36, comfortable: 42 } as const;
+
+export function resolveGridRowHeight({ gridDensity, compactLayout }: App.Theme.ThemeSetting) {
+  return gridDensity === 'auto' ? gridRowHeights[compactLayout ? 'compact' : 'standard'] : gridRowHeights[gridDensity];
+}
+
 /** Merge older partial account preferences without sharing writable defaults. */
 export function mergeThemeSettings(values: Partial<App.Theme.ThemeSetting>, defaults = themeSettings): App.Theme.ThemeSetting {
   const merged = defu(values, structuredClone(defaults));
+  // Older accounts inferred compact mode from the header. Only migrate it on import.
+  if (values.compactLayout == null && values.header?.height != null) {
+    merged.compactLayout = values.header.height <= 44;
+  }
+  if (merged.gridDensity !== 'auto' && !Object.prototype.hasOwnProperty.call(gridRowHeights, merged.gridDensity)) {
+    merged.gridDensity = 'auto';
+  }
   return { ...merged, naiveui: merged.naiveui ?? undefined };
 }
 
