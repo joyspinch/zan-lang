@@ -1,0 +1,1509 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using Zan.Common;
+
+namespace Zan.Dap;
+
+// Native LLDB-DAP debugger backend driving lldb-dap over Content-Length framed stdio pipes.
+// Enables full debugging on macOS (Command Line Tools / Xcode / Homebrew LLVM) and any platform
+// with lldb-dap installed, without requiring gdb or lldb-mi.
+public class LldbDapBackend : IDebugBackend {
+    private const int MaxOutputChars = 16384;
+
+    private ProcessSpawn proc;
+    private RpcFramer framer;
+    private string debuggerPath;
+    private string programPath;
+    private int nextSeq;
+    private DapWaitHook waitHook;
+
+    private DapSessionState state;
+    private string stopReason;
+    private string currentFile;
+    private int currentLine;
+    private int currentCol;
+    private int currentThread;
+    private int activeFrameIndex;
+    private int activeLocalsDapRef;
+    private int lastExitCode;
+    private int lastHitBkptNo;
+    private bool initializedEventSeen;
+    private bool supportsDataBreakpoints;
+    private bool supportsCompletions;
+    private bool supportsExceptionInfo;
+
+    private bool breakOnThrow;
+    private bool breakOnCatch;
+    private bool breakOnUnhandled;
+    private ExceptionInfo lastException;
+
+    private StringBuilder outputBuf;
+    private List<ThreadInfo> threads;
+    private List<StackFrameInfo> callStack;
+    private List<VariableInfo> locals;
+    private List<int> childDapRefs;
+    private List<VerifiedBreakpoint> trackedBreakpoints;
+
+    public LldbDapBackend() {
+        this.proc = null;
+        this.framer = new RpcFramer();
+        this.debuggerPath = "";
+        this.programPath = "";
+        this.nextSeq = 1;
+        this.waitHook = null;
+
+        this.state = DapSessionState.Idle;
+        this.stopReason = "";
+        this.currentFile = "";
+        this.currentLine = 0;
+        this.currentCol = 1;
+        this.currentThread = 1;
+        this.activeFrameIndex = 0;
+        this.activeLocalsDapRef = 0;
+        this.lastExitCode = 0;
+        this.lastHitBkptNo = -1;
+        this.initializedEventSeen = false;
+        this.supportsDataBreakpoints = false;
+        this.supportsCompletions = false;
+        this.supportsExceptionInfo = false;
+
+        this.breakOnThrow = false;
+        this.breakOnCatch = false;
+        this.breakOnUnhandled = true;
+        this.lastException = new ExceptionInfo();
+
+        this.outputBuf = new StringBuilder();
+        this.threads = new List<ThreadInfo>();
+        this.callStack = new List<StackFrameInfo>();
+        this.locals = new List<VariableInfo>();
+        this.childDapRefs = new List<int>();
+        this.trackedBreakpoints = new List<VerifiedBreakpoint>();
+    }
+
+    public void SetDebuggerPath(string path) {
+        this.debuggerPath = path != null ? path : "";
+    }
+
+    public void SetWaitHook(DapWaitHook hook) {
+        this.waitHook = hook;
+    }
+
+    public bool IsActive() {
+        return this.proc != null;
+    }
+
+    public DapSessionState State() { return this.state; }
+    public string StopReason() { return this.stopReason; }
+    public string CurrentFile() { return this.currentFile; }
+    public int CurrentLine() { return this.currentLine; }
+    public int CurrentColumn() { return this.currentCol; }
+    public int CurrentThreadId() { return this.currentThread; }
+    public int LastExitCode() { return this.lastExitCode; }
+    public int LastHitBreakpointNumber() { return this.lastHitBkptNo; }
+
+    public string DrainOutput() {
+        if (this.outputBuf.Length == 0) { return ""; }
+        string text = this.outputBuf.ToString();
+        this.outputBuf.Clear();
+        return text;
+    }
+
+    private void AppendOutput(string text) {
+        if (text == null || text.Length == 0) { return; }
+        if (this.outputBuf.Length + text.Length > LldbDapBackend.MaxOutputChars) {
+            string existing = this.outputBuf.ToString();
+            int keep = existing.Length / 2;
+            this.outputBuf.Clear();
+            if (keep > 0) {
+                this.outputBuf.Append(existing.Substring(existing.Length - keep, keep));
+            }
+        }
+        this.outputBuf.Append(text);
+    }
+
+    // ---- lldb-dap executable discovery ----
+
+    private static string CleanDirEntry(string dir) {
+        if (dir == null || dir.Length == 0) { return ""; }
+        int start = 0;
+        int end = dir.Length;
+        if (start < end && (dir[start] & 255) == 34) { start = start + 1; }
+        while (end > start) {
+            int c = dir[end - 1] & 255;
+            if (c == 34 || c == 92 || c == 47) { end = end - 1; }
+            else { break; }
+        }
+        if (end <= start) { return ""; }
+        return dir.Substring(start, end - start);
+    }
+
+    private static string TryFileInDir(string dir, string exeName) {
+        string clean = LldbDapBackend.CleanDirEntry(dir);
+        if (clean.Length == 0) { return ""; }
+        string cand = Path.Combine(clean, exeName);
+        return File.Exists(cand) ? cand : "";
+    }
+
+    private static string FindExeInPath(string exeName) {
+        string pathEnv = Environment.GetEnvironmentVariable("PATH");
+        if (pathEnv == null || pathEnv.Length == 0) { return ""; }
+        string sep = OperatingSystem.IsWindows() ? ";" : ":";
+        List<string> entries = pathEnv.Split(sep);
+        for (int i = 0; i < entries.Count; i = i + 1) {
+            string hit = LldbDapBackend.TryFileInDir(entries[i], exeName);
+            if (hit.Length > 0) { return hit; }
+        }
+        return "";
+    }
+
+    public static string FindAvailableLldbDap() {
+        string env = Environment.GetEnvironmentVariable("ZAN_LLDB_DAP");
+        if (env != null && env.Length > 0 && File.Exists(env)) {
+            return env;
+        }
+
+        string exeName = OperatingSystem.IsWindows() ? "lldb-dap.exe" : "lldb-dap";
+
+        string selfExe = Environment.ProcessPath;
+        string selfDir = Path.GetDirectoryName(selfExe);
+        if (selfDir != null && selfDir.Length > 0) {
+            string c1 = Path.Combine(selfDir, exeName);
+            if (File.Exists(c1)) { return c1; }
+            string c2 = Path.Combine(Path.Combine(Path.Combine(selfDir, "debugger"), "bin"), exeName);
+            if (File.Exists(c2)) { return c2; }
+        }
+
+        string inPath = LldbDapBackend.FindExeInPath(exeName);
+        if (inPath.Length > 0) { return inPath; }
+
+        if (!OperatingSystem.IsWindows()) {
+            List<string> candidates = new List<string>();
+            candidates.Add("/Library/Developer/CommandLineTools/usr/bin/lldb-dap");
+            candidates.Add("/Applications/Xcode.app/Contents/Developer/usr/bin/lldb-dap");
+            candidates.Add("/opt/homebrew/opt/llvm/bin/lldb-dap");
+            candidates.Add("/usr/local/opt/llvm/bin/lldb-dap");
+            candidates.Add("/usr/bin/lldb-dap");
+            candidates.Add("/usr/local/bin/lldb-dap");
+
+            string home = Environment.GetEnvironmentVariable("HOME");
+            if (home != null && home.Length > 0) {
+                candidates.Add(Path.Combine(home, ".homebrew/opt/llvm/bin/lldb-dap"));
+            }
+
+            for (int i = 0; i < candidates.Count; i = i + 1) {
+                if (File.Exists(candidates[i])) {
+                    return candidates[i];
+                }
+            }
+        }
+        return "";
+    }
+
+    public static bool HasAvailableLldbDap() {
+        return LldbDapBackend.FindAvailableLldbDap().Length > 0;
+    }
+
+    private string ResolveDebuggerExecutable() {
+        if (this.debuggerPath != null && this.debuggerPath.Length > 0) {
+            return this.debuggerPath;
+        }
+        string found = LldbDapBackend.FindAvailableLldbDap();
+        if (found.Length > 0) { return found; }
+        return OperatingSystem.IsWindows() ? "lldb-dap.exe" : "lldb-dap";
+    }
+
+    // ---- Wire framing & DAP child RPC ----
+
+    private bool SpawnChild(string cwd) {
+        string dbgExe = this.ResolveDebuggerExecutable();
+        this.framer.Reset();
+        this.nextSeq = 1;
+        this.initializedEventSeen = false;
+        List<string> args = new List<string>();
+        this.proc = ProcessSpawn.Spawn(dbgExe, args, cwd != null ? cwd : "");
+        return this.proc != null;
+    }
+
+    private void CloseChild(bool sendDisconnect) {
+        if (this.proc == null) { return; }
+        if (sendDisconnect) {
+            JsonValue dargs = JsonValue.Object();
+            dargs.SetBool("terminateDebuggee", true);
+            this.SendRequest("disconnect", dargs);
+        }
+        int rc = this.proc.WaitExitCode(1500);
+        if (rc == 0 - 258) {
+            this.proc.Kill();
+            this.proc.WaitExitCode(1500);
+        }
+        this.proc.Close();
+        this.proc = null;
+        this.framer.Reset();
+    }
+
+    private int SendRequest(string command, JsonValue arguments) {
+        if (this.proc == null) { return -1; }
+        int seq = this.nextSeq;
+        this.nextSeq = this.nextSeq + 1;
+
+        JsonValue req = JsonValue.Object();
+        req.SetInt("seq", seq);
+        req.SetString("type", "request");
+        req.SetString("command", command);
+        if (arguments != null) {
+            req.Set("arguments", arguments);
+        }
+
+        byte[] frame = RpcFramer.EncodeJsonBytes(req);
+        if (!this.proc.WriteBytes(frame)) {
+            return -1;
+        }
+        return seq;
+    }
+
+    private JsonValue ReadNextMessage(bool pollWaitHook) {
+        if (this.proc == null) { return null; }
+        for (;;) {
+            string payload;
+            string err;
+            RpcFrameStatus st = this.framer.TryReadFrame(out payload, out err);
+            if (st == RpcFrameStatus.FrameReady) {
+                JsonParseResult parsed = JsonParser.Parse(payload);
+                if (parsed.Ok && parsed.Value != null && parsed.Value.IsObject()) {
+                    return parsed.Value;
+                }
+                continue;
+            }
+            if (st == RpcFrameStatus.Error) {
+                this.AppendOutput("[DBG] lldb-dap framing error: " + err + "\n");
+                return null;
+            }
+
+            string chunk = this.proc.ReadAvailable(65536);
+            if (chunk != null && chunk.Length > 0) {
+                this.framer.FeedString(chunk);
+                continue;
+            }
+
+            if (pollWaitHook && this.waitHook != null) {
+                this.waitHook();
+            }
+
+            int exitCheck = this.proc.WaitExitCode(5);
+            if (this.proc.HasExitCode() || (exitCheck != 0 - 258 && exitCheck != 0 - 1)) {
+                string tail = this.proc.ReadAvailable(65536);
+                if (tail != null && tail.Length > 0) {
+                    this.framer.FeedString(tail);
+                    continue;
+                }
+                RpcFrameStatus finalSt = this.framer.TryReadFrame(out payload, out err);
+                if (finalSt == RpcFrameStatus.FrameReady) {
+                    JsonParseResult parsed = JsonParser.Parse(payload);
+                    if (parsed.Ok && parsed.Value != null && parsed.Value.IsObject()) {
+                        return parsed.Value;
+                    }
+                }
+                return null;
+            }
+        }
+    }
+
+    private static string FormatLocation(string file, int line) {
+        if (file == null || file.Length == 0) { return ""; }
+        if (line > 0) { return file + ":" + Convert.ToString(line); }
+        return file;
+    }
+
+    private void DispatchEvent(JsonValue msg) {
+        JsonValue evVal = msg.Get("event");
+        string ev = evVal != null ? evVal.AsString("") : "";
+        JsonValue body = msg.Get("body");
+
+        if (ev == "initialized") {
+            this.initializedEventSeen = true;
+            return;
+        }
+        if (ev == "output") {
+            if (body != null && body.IsObject()) {
+                JsonValue outVal = body.Get("output");
+                if (outVal != null && outVal.IsString()) {
+                    this.AppendOutput(outVal.AsString(""));
+                }
+            }
+            return;
+        }
+        if (ev == "continued") {
+            this.state = DapSessionState.Running;
+            return;
+        }
+        if (ev == "exited") {
+            if (body != null && body.IsObject()) {
+                JsonValue ecVal = body.Get("exitCode");
+                if (ecVal != null) {
+                    this.lastExitCode = ecVal.AsInt(0);
+                }
+            }
+            return;
+        }
+        if (ev == "terminated") {
+            this.state = DapSessionState.Terminated;
+            return;
+        }
+        if (ev == "stopped") {
+            this.state = DapSessionState.Paused;
+            this.lastHitBkptNo = -1;
+            this.lastException = new ExceptionInfo();
+            string reason = "breakpoint";
+            if (body != null && body.IsObject()) {
+                JsonValue rVal = body.Get("reason");
+                if (rVal != null && rVal.IsString() && rVal.AsString("").Length > 0) {
+                    reason = rVal.AsString("");
+                }
+                JsonValue tidVal = body.Get("threadId");
+                if (tidVal != null && tidVal.AsInt(0) > 0) {
+                    this.currentThread = tidVal.AsInt(0);
+                }
+                JsonValue hitIds = body.Get("hitBreakpointIds");
+                if (hitIds != null && hitIds.IsArray() && hitIds.Count() > 0) {
+                    JsonValue firstHit = hitIds.At(0);
+                    if (firstHit != null) {
+                        this.lastHitBkptNo = firstHit.AsInt(-1);
+                    }
+                }
+                if (reason == "exception") {
+                    ExceptionInfo ex = new ExceptionInfo();
+                    ex.HasException = true;
+                    JsonValue descVal = body.Get("description");
+                    JsonValue textVal = body.Get("text");
+                    ex.ExceptionId = (descVal != null && descVal.AsString("").Length > 0)
+                        ? descVal.AsString("") : "Exception";
+                    ex.Description = (textVal != null && textVal.AsString("").Length > 0)
+                        ? textVal.AsString("") : ex.ExceptionId;
+                    ex.Message = ex.Description;
+                    ex.BreakMode = "always";
+                    this.lastException = ex;
+                }
+            }
+            this.stopReason = reason;
+        }
+    }
+
+    private JsonValue SendAndWaitResponse(string command, JsonValue arguments, bool pollWaitHook) {
+        int seq = this.SendRequest(command, arguments);
+        if (seq < 0) { return null; }
+        for (;;) {
+            JsonValue msg = this.ReadNextMessage(pollWaitHook);
+            if (msg == null) { return null; }
+            JsonValue typeVal = msg.Get("type");
+            string msgType = typeVal != null ? typeVal.AsString("") : "";
+            if (msgType == "event") {
+                this.DispatchEvent(msg);
+                continue;
+            }
+            if (msgType == "response") {
+                JsonValue rseq = msg.Get("request_seq");
+                if (rseq != null && rseq.AsInt(-1) == seq) {
+                    return msg;
+                }
+            }
+        }
+    }
+
+    private static bool IsResponseOk(JsonValue resp) {
+        if (resp == null || !resp.IsObject()) { return false; }
+        JsonValue okVal = resp.Get("success");
+        return okVal != null && okVal.AsBool(false);
+    }
+
+    private static string ResponseErrorMessage(JsonValue resp) {
+        if (resp == null || !resp.IsObject()) { return "no response from lldb-dap"; }
+        JsonValue msgVal = resp.Get("message");
+        if (msgVal != null && msgVal.IsString() && msgVal.AsString("").Length > 0) {
+            return msgVal.AsString("");
+        }
+        return "lldb-dap request failed";
+    }
+
+    private void WaitUntilStoppedOrTerminated() {
+        while (this.state != DapSessionState.Paused && this.state != DapSessionState.Terminated) {
+            JsonValue msg = this.ReadNextMessage(true);
+            if (msg == null) {
+                this.state = DapSessionState.Terminated;
+                return;
+            }
+            JsonValue typeVal = msg.Get("type");
+            if (typeVal != null && typeVal.AsString("") == "event") {
+                this.DispatchEvent(msg);
+            }
+        }
+    }
+
+    private static JsonValue SplitArgsToJsonArray(string rawArgs) {
+        JsonValue arr = JsonValue.Array();
+        if (rawArgs == null || rawArgs.Length == 0) { return arr; }
+        StringBuilder cur = new StringBuilder();
+        bool inToken = false;
+        bool inQuote = false;
+        int len = rawArgs.Length;
+        int i = 0;
+        while (i < len) {
+            int c = rawArgs[i] & 255;
+            if (c == 92 && i + 1 < len) { // '\'
+                i = i + 1;
+                cur.Append(rawArgs.Substring(i, 1));
+                inToken = true;
+                i = i + 1;
+                continue;
+            }
+            if (c == 34) { // '"'
+                inQuote = !inQuote;
+                inToken = true;
+                i = i + 1;
+                continue;
+            }
+            if (!inQuote && (c == 32 || c == 9 || c == 10 || c == 13)) {
+                if (inToken) {
+                    arr.Add(JsonValue.String(cur.ToString()));
+                    cur.Clear();
+                    inToken = false;
+                }
+                i = i + 1;
+                continue;
+            }
+            cur.Append(rawArgs.Substring(i, 1));
+            inToken = true;
+            i = i + 1;
+        }
+        if (inToken) {
+            arr.Add(JsonValue.String(cur.ToString()));
+        }
+        return arr;
+    }
+
+    private int RegisterChildDapRef(int backendVarRef) {
+        if (backendVarRef <= 0) { return 0; }
+        for (int i = 0; i < this.childDapRefs.Count; i = i + 1) {
+            if (this.childDapRefs[i] == backendVarRef) {
+                return DapConstants.VarRefDynamicBase + i;
+            }
+        }
+        int idx = this.childDapRefs.Count;
+        this.childDapRefs.Add(backendVarRef);
+        return DapConstants.VarRefDynamicBase + idx;
+    }
+
+    private int TranslateToBackendVarRef(int variablesReference) {
+        if (variablesReference == DapConstants.VarRefLocals) {
+            return this.activeLocalsDapRef;
+        }
+        if (variablesReference >= DapConstants.VarRefDynamicBase &&
+            variablesReference < DapConstants.VarRefDynamicBase + this.childDapRefs.Count) {
+            return this.childDapRefs[variablesReference - DapConstants.VarRefDynamicBase];
+        }
+        return 0;
+    }
+
+    private int ResolveBackendFrameId(int frameId) {
+        if (this.callStack.Count == 0) { return -1; }
+        if (frameId >= 0) {
+            for (int i = 0; i < this.callStack.Count; i = i + 1) {
+                if (this.callStack[i].Id == frameId) {
+                    return this.callStack[i].Id;
+                }
+            }
+            if (frameId < this.callStack.Count) {
+                return this.callStack[frameId].Id;
+            }
+        }
+        if (this.activeFrameIndex >= 0 && this.activeFrameIndex < this.callStack.Count) {
+            return this.callStack[this.activeFrameIndex].Id;
+        }
+        return this.callStack[0].Id;
+    }
+
+    private string FormatCallStackSummary() {
+        if (this.callStack.Count == 0) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        int maxFrames = this.callStack.Count < 16 ? this.callStack.Count : 16;
+        for (int i = 0; i < maxFrames; i = i + 1) {
+            StackFrameInfo f = this.callStack[i];
+            if (i > 0) { sb.Append("\n"); }
+            sb.Append("#");
+            sb.Append(Convert.ToString(i));
+            sb.Append(" ");
+            sb.Append(f.Name);
+            if (f.File != null && f.File.Length > 0) {
+                sb.Append(" at ");
+                sb.Append(f.File);
+                if (f.Line > 0) {
+                    sb.Append(":");
+                    sb.Append(Convert.ToString(f.Line));
+                }
+            }
+        }
+        return sb.ToString();
+    }
+
+    private void RefreshExceptionInfoFromChild() {
+        if (!this.supportsExceptionInfo || this.proc == null || this.state != DapSessionState.Paused) {
+            return;
+        }
+        JsonValue args = JsonValue.Object();
+        args.SetInt("threadId", this.currentThread > 0 ? this.currentThread : 1);
+        JsonValue resp = this.SendAndWaitResponse("exceptionInfo", args, false);
+        if (!LldbDapBackend.IsResponseOk(resp)) { return; }
+        JsonValue body = resp?.Get("body");
+        if (body == null || !body.IsObject()) { return; }
+
+        ExceptionInfo ex = new ExceptionInfo();
+        ex.HasException = true;
+        JsonValue idVal = body.Get("exceptionId");
+        JsonValue descVal = body.Get("description");
+        JsonValue modeVal = body.Get("breakMode");
+        ex.ExceptionId = (idVal != null && idVal.AsString("").Length > 0) ? idVal.AsString("") : "Exception";
+        ex.Description = descVal != null ? descVal.AsString("") : "";
+        ex.BreakMode = (modeVal != null && modeVal.AsString("").Length > 0) ? modeVal.AsString("") : "always";
+        ex.Message = ex.Description;
+        ex.Source = LldbDapBackend.FormatLocation(this.currentFile, this.currentLine);
+
+        JsonValue details = body.Get("details");
+        if (details != null && details.IsObject()) {
+            JsonValue msgVal = details.Get("message");
+            JsonValue tyVal = details.Get("typeName");
+            JsonValue fullTyVal = details.Get("fullTypeName");
+            JsonValue stVal = details.Get("stackTrace");
+            if (msgVal != null && msgVal.AsString("").Length > 0) { ex.Message = msgVal.AsString(""); }
+            if (tyVal != null && tyVal.AsString("").Length > 0) { ex.TypeName = tyVal.AsString(""); }
+            if (fullTyVal != null && fullTyVal.AsString("").Length > 0) { ex.FullTypeName = fullTyVal.AsString(""); }
+            if (stVal != null && stVal.AsString("").Length > 0) { ex.StackTrace = stVal.AsString(""); }
+        }
+        if (ex.StackTrace.Length == 0) {
+            ex.StackTrace = this.FormatCallStackSummary();
+        }
+        this.lastException = ex;
+    }
+
+    private void AfterStop() {
+        this.RefreshThreads();
+        this.RefreshCallStack();
+        this.activeFrameIndex = 0;
+        if (this.callStack.Count > 0) {
+            this.currentFile = this.callStack[0].File;
+            this.currentLine = this.callStack[0].Line;
+            this.currentCol = this.callStack[0].Column;
+            if (this.callStack[0].Name.StartsWith("__zan_eh_")) {
+                bool unhandled = this.callStack[0].Name.Contains("unhandled");
+                this.stopReason = unhandled ? "unhandled exception" : "exception thrown";
+                this.callStack.RemoveAt(0);
+                if (this.callStack.Count > 0) {
+                    this.currentFile = this.callStack[0].File;
+                    this.currentLine = this.callStack[0].Line;
+                }
+                ExceptionInfo ex = new ExceptionInfo();
+                ex.HasException = true;
+                ex.ExceptionId = unhandled ? "ZanUnhandledException" : "ZanThrownException";
+                ex.Description = unhandled ? "Unhandled Zan exception" : "Zan exception thrown";
+                ex.BreakMode = unhandled ? "unhandled" : "always";
+                ex.TypeName = "ZanException";
+                ex.FullTypeName = "ZanException";
+                ex.Message = ex.Description;
+                ex.Source = LldbDapBackend.FormatLocation(this.currentFile, this.currentLine);
+                ex.StackTrace = this.FormatCallStackSummary();
+                this.lastException = ex;
+            }
+        }
+        if (this.stopReason == "exception" || (this.lastException != null && this.lastException.HasException)) {
+            this.RefreshExceptionInfoFromChild();
+            if (this.lastException != null && this.lastException.HasException && this.lastException.StackTrace.Length == 0) {
+                this.lastException.StackTrace = this.FormatCallStackSummary();
+            }
+        }
+        this.RefreshLocals();
+    }
+
+    private void SendSourceBreakpointsForFile(string filePath) {
+        if (this.proc == null || filePath == null || filePath.Length == 0) { return; }
+        List<VerifiedBreakpoint> forFile = new List<VerifiedBreakpoint>();
+        JsonValue bpArr = JsonValue.Array();
+        for (int i = 0; i < this.trackedBreakpoints.Count; i = i + 1) {
+            VerifiedBreakpoint bp = this.trackedBreakpoints[i];
+            if (!bp.Enabled || bp.File != filePath) { continue; }
+            forFile.Add(bp);
+            JsonValue item = JsonValue.Object();
+            item.SetInt("line", bp.Line);
+            if (bp.Condition != null && bp.Condition.Length > 0) {
+                item.SetString("condition", bp.Condition);
+            }
+            if (bp.HitCountTarget > 0) {
+                item.SetString("hitCondition", Convert.ToString(bp.HitCountTarget));
+            }
+            // Note: DapSession evaluates LogPoint templates using BackendNumber when paused,
+            // so we register logpoints as normal breakpoints in lldb-dap and let DapSession emit them.
+            bpArr.Add(item);
+        }
+
+        JsonValue srcObj = JsonValue.Object();
+        srcObj.SetString("path", filePath);
+        JsonValue args = JsonValue.Object();
+        args.Set("source", srcObj);
+        args.Set("breakpoints", bpArr);
+
+        JsonValue resp = this.SendAndWaitResponse("setBreakpoints", args, false);
+        if (!LldbDapBackend.IsResponseOk(resp)) {
+            string err = LldbDapBackend.ResponseErrorMessage(resp);
+            for (int i = 0; i < forFile.Count; i = i + 1) {
+                forFile[i].Verified = false;
+                forFile[i].BackendNumber = -1;
+                forFile[i].Message = err;
+            }
+            return;
+        }
+
+        JsonValue body = resp?.Get("body");
+        JsonValue resBps = body != null ? body.Get("breakpoints") : null;
+        for (int i = 0; i < forFile.Count; i = i + 1) {
+            VerifiedBreakpoint bp = forFile[i];
+            JsonValue rbp = (resBps != null && resBps.IsArray() && i < resBps.Count()) ? resBps.At(i) : null;
+            if (rbp != null && rbp.IsObject()) {
+                JsonValue vVal = rbp.Get("verified");
+                JsonValue idVal = rbp.Get("id");
+                JsonValue lnVal = rbp.Get("line");
+                JsonValue msgVal = rbp.Get("message");
+                bp.Verified = vVal != null ? vVal.AsBool(true) : true;
+                bp.BackendNumber = idVal != null ? idVal.AsInt(-1) : -1;
+                int resolvedLine = lnVal != null ? lnVal.AsInt(0) : 0;
+                if (resolvedLine > 0) { bp.Line = resolvedLine; }
+                if (msgVal != null && msgVal.AsString("").Length > 0) {
+                    bp.Message = msgVal.AsString("");
+                }
+            }
+        }
+    }
+
+    private void SendAllTrackedSourceBreakpoints() {
+        List<string> files = new List<string>();
+        for (int i = 0; i < this.trackedBreakpoints.Count; i = i + 1) {
+            string f = this.trackedBreakpoints[i].File;
+            if (f == null || f.Length == 0) { continue; }
+            bool seen = false;
+            for (int k = 0; k < files.Count; k = k + 1) {
+                if (files[k] == f) { seen = true; break; }
+            }
+            if (!seen) { files.Add(f); }
+        }
+        for (int i = 0; i < files.Count; i = i + 1) {
+            this.SendSourceBreakpointsForFile(files[i]);
+        }
+    }
+
+    private bool HandshakeAndConfigure(string startCmd, JsonValue startArgs,
+                                       List<VerifiedBreakpoint> breakpoints) {
+        JsonValue initArgs = JsonValue.Object();
+        initArgs.SetString("clientID", "zan-dap");
+        initArgs.SetString("clientName", "Zan Debug Adapter");
+        initArgs.SetString("adapterID", "lldb-dap");
+        initArgs.SetString("pathFormat", "path");
+        initArgs.SetBool("linesStartAt1", true);
+        initArgs.SetBool("columnsStartAt1", true);
+        initArgs.SetBool("supportsVariableType", true);
+        initArgs.SetBool("supportsVariablePaging", false);
+
+        JsonValue initResp = this.SendAndWaitResponse("initialize", initArgs, false);
+        if (!LldbDapBackend.IsResponseOk(initResp)) {
+            this.AppendOutput("[DBG] lldb-dap initialize failed: " + LldbDapBackend.ResponseErrorMessage(initResp) + "\n");
+            return false;
+        }
+        JsonValue caps = initResp?.Get("body");
+        if (caps != null && caps.IsObject()) {
+            JsonValue dbpCap = caps.Get("supportsDataBreakpoints");
+            JsonValue cmpCap = caps.Get("supportsCompletionsRequest");
+            JsonValue excCap = caps.Get("supportsExceptionInfoRequest");
+            this.supportsDataBreakpoints = dbpCap != null && dbpCap.AsBool(false);
+            this.supportsCompletions = cmpCap != null && cmpCap.AsBool(false);
+            this.supportsExceptionInfo = excCap != null && excCap.AsBool(false);
+        }
+
+        // Send launch/attach; lldb-dap emits `initialized` event before replying to launch/attach.
+        int startSeq = this.SendRequest(startCmd, startArgs);
+        if (startSeq < 0) {
+            this.AppendOutput("[DBG] failed to send " + startCmd + " to lldb-dap\n");
+            return false;
+        }
+
+        JsonValue startResp = null;
+        while (!this.initializedEventSeen && startResp == null) {
+            JsonValue msg = this.ReadNextMessage(false);
+            if (msg == null) {
+                this.AppendOutput("[DBG] lldb-dap exited unexpectedly during " + startCmd + "\n");
+                return false;
+            }
+            JsonValue typeVal = msg.Get("type");
+            string msgType = typeVal != null ? typeVal.AsString("") : "";
+            if (msgType == "event") {
+                this.DispatchEvent(msg);
+            } else if (msgType == "response") {
+                JsonValue rseq = msg.Get("request_seq");
+                if (rseq != null && rseq.AsInt(-1) == startSeq) {
+                    startResp = msg;
+                }
+            }
+        }
+
+        if (startResp != null && !LldbDapBackend.IsResponseOk(startResp)) {
+            this.AppendOutput("[DBG] lldb-dap " + startCmd + " failed: " + LldbDapBackend.ResponseErrorMessage(startResp) + "\n");
+            return false;
+        }
+
+        this.trackedBreakpoints.Clear();
+        if (breakpoints != null) {
+            for (int i = 0; i < breakpoints.Count; i = i + 1) {
+                this.trackedBreakpoints.Add(breakpoints[i]);
+            }
+            this.SendAllTrackedSourceBreakpoints();
+        }
+
+        if (this.breakOnThrow || this.breakOnCatch || this.breakOnUnhandled) {
+            this.SetExceptionBreakpoints(this.breakOnThrow, this.breakOnCatch, this.breakOnUnhandled);
+        }
+
+        JsonValue cfgResp = this.SendAndWaitResponse("configurationDone", JsonValue.Object(), false);
+        if (cfgResp != null && !LldbDapBackend.IsResponseOk(cfgResp)) {
+            this.AppendOutput("[DBG] lldb-dap configurationDone failed: " + LldbDapBackend.ResponseErrorMessage(cfgResp) + "\n");
+            return false;
+        }
+
+        while (startResp == null) {
+            JsonValue msg = this.ReadNextMessage(true);
+            if (msg == null) {
+                this.state = DapSessionState.Terminated;
+                return false;
+            }
+            JsonValue typeVal = msg.Get("type");
+            string msgType = typeVal != null ? typeVal.AsString("") : "";
+            if (msgType == "event") {
+                this.DispatchEvent(msg);
+            } else if (msgType == "response") {
+                JsonValue rseq = msg.Get("request_seq");
+                if (rseq != null && rseq.AsInt(-1) == startSeq) {
+                    startResp = msg;
+                }
+            }
+        }
+
+        if (!LldbDapBackend.IsResponseOk(startResp)) {
+            this.AppendOutput("[DBG] lldb-dap " + startCmd + " failed: " + LldbDapBackend.ResponseErrorMessage(startResp) + "\n");
+            return false;
+        }
+        return true;
+    }
+
+    // ---- IDebugBackend lifecycle operations ----
+
+    public bool Start(string program, string args, string cwd, bool stopOnEntry,
+                      List<VerifiedBreakpoint> breakpoints, bool breakOnThrow, bool breakOnUnhandled) {
+        if (this.proc != null) { this.Stop(); }
+        if (program == null || program.Length == 0) { return false; }
+        this.programPath = program;
+        this.breakOnThrow = breakOnThrow;
+        this.breakOnUnhandled = breakOnUnhandled;
+
+        if (!this.SpawnChild(cwd)) {
+            this.AppendOutput("[DBG] Failed to launch lldb-dap for " + program + "\n");
+            this.state = DapSessionState.Terminated;
+            return false;
+        }
+
+        this.state = DapSessionState.Running;
+        this.lastExitCode = 0;
+
+        JsonValue launchArgs = JsonValue.Object();
+        launchArgs.SetString("program", program);
+        launchArgs.Set("args", LldbDapBackend.SplitArgsToJsonArray(args));
+        if (cwd != null && cwd.Length > 0) {
+            launchArgs.SetString("cwd", cwd);
+        }
+        launchArgs.SetBool("stopOnEntry", stopOnEntry);
+
+        if (!this.HandshakeAndConfigure("launch", launchArgs, breakpoints)) {
+            this.CloseChild(true);
+            this.state = DapSessionState.Terminated;
+            return false;
+        }
+
+        this.AppendOutput("[DBG] Launched under lldb-dap: " + program + "\n");
+        this.WaitUntilStoppedOrTerminated();
+        if (this.state == DapSessionState.Paused) {
+            this.AfterStop();
+        }
+        return true;
+    }
+
+    public bool Attach(string program, int pid, List<VerifiedBreakpoint> breakpoints,
+                       bool breakOnThrow, bool breakOnUnhandled) {
+        if (pid <= 0) { return false; }
+        if (this.proc != null) { this.Stop(); }
+        this.programPath = program != null ? program : "";
+        this.breakOnThrow = breakOnThrow;
+        this.breakOnUnhandled = breakOnUnhandled;
+
+        if (!this.SpawnChild("")) {
+            this.AppendOutput("[DBG] Failed to launch lldb-dap for attach\n");
+            this.state = DapSessionState.Terminated;
+            return false;
+        }
+
+        this.state = DapSessionState.Running;
+        this.lastExitCode = 0;
+
+        JsonValue attachArgs = JsonValue.Object();
+        attachArgs.SetInt("pid", pid);
+        if (this.programPath.Length > 0) {
+            attachArgs.SetString("program", this.programPath);
+        }
+
+        if (!this.HandshakeAndConfigure("attach", attachArgs, breakpoints)) {
+            this.CloseChild(true);
+            this.state = DapSessionState.Terminated;
+            return false;
+        }
+
+        this.AppendOutput("[DBG] Attached via lldb-dap to pid " + Convert.ToString(pid) + ".\n");
+        this.WaitUntilStoppedOrTerminated();
+        if (this.state == DapSessionState.Paused) {
+            this.AfterStop();
+        }
+        return true;
+    }
+
+    public void Stop() {
+        if (this.proc != null) {
+            this.CloseChild(true);
+            this.AppendOutput("[DBG] Debugging session terminated.\n");
+        }
+        this.state = DapSessionState.Terminated;
+        this.locals.Clear();
+        this.childDapRefs.Clear();
+        this.callStack.Clear();
+        this.threads.Clear();
+        this.trackedBreakpoints.Clear();
+        this.activeLocalsDapRef = 0;
+        this.lastException = new ExceptionInfo();
+        this.lastHitBkptNo = -1;
+    }
+
+    private void StepOrContinue(string command) {
+        if (this.proc == null || this.state != DapSessionState.Paused) { return; }
+        JsonValue args = JsonValue.Object();
+        args.SetInt("threadId", this.currentThread > 0 ? this.currentThread : 1);
+        this.state = DapSessionState.Running;
+        JsonValue resp = this.SendAndWaitResponse(command, args, true);
+        if (resp == null) {
+            this.state = DapSessionState.Terminated;
+            return;
+        }
+        if (!LldbDapBackend.IsResponseOk(resp)) {
+            this.AppendOutput("[DBG] " + LldbDapBackend.ResponseErrorMessage(resp) + "\n");
+            this.state = DapSessionState.Paused;
+            return;
+        }
+        this.WaitUntilStoppedOrTerminated();
+        if (this.state == DapSessionState.Paused) {
+            this.AfterStop();
+        }
+    }
+
+    public void Continue() {
+        if (this.state != DapSessionState.Paused) { return; }
+        this.AppendOutput("[DBG] Continuing...\n");
+        this.StepOrContinue("continue");
+    }
+
+    public void StepOver() {
+        this.StepOrContinue("next");
+    }
+
+    public void StepInto() {
+        this.StepOrContinue("stepIn");
+    }
+
+    public void StepOut() {
+        this.StepOrContinue("stepOut");
+    }
+
+    public bool Interrupt() {
+        if (this.proc == null || this.state != DapSessionState.Running) {
+            return false;
+        }
+        this.AppendOutput("[DBG] Interrupt requested\n");
+        JsonValue args = JsonValue.Object();
+        args.SetInt("threadId", this.currentThread > 0 ? this.currentThread : 1);
+        return this.SendRequest("pause", args) > 0;
+    }
+
+    public void WaitStop() {
+        if (this.state != DapSessionState.Running) { return; }
+        this.WaitUntilStoppedOrTerminated();
+        if (this.state == DapSessionState.Paused) {
+            this.AfterStop();
+        }
+    }
+
+    // ---- Breakpoints ----
+
+    public void SyncSourceBreakpoints(List<int> oldBackendNumbers, List<VerifiedBreakpoint> newBreakpoints) {
+        if (this.proc == null || this.state != DapSessionState.Paused) { return; }
+
+        List<string> affectedFiles = new List<string>();
+        if (oldBackendNumbers != null && oldBackendNumbers.Count > 0) {
+            for (int i = this.trackedBreakpoints.Count - 1; i >= 0; i = i - 1) {
+                int bnum = this.trackedBreakpoints[i].BackendNumber;
+                bool match = false;
+                for (int k = 0; k < oldBackendNumbers.Count; k = k + 1) {
+                    if (oldBackendNumbers[k] == bnum) { match = true; break; }
+                }
+                if (match) {
+                    string f = this.trackedBreakpoints[i].File;
+                    if (f.Length > 0 && !affectedFiles.Contains(f)) {
+                        affectedFiles.Add(f);
+                    }
+                    this.trackedBreakpoints.RemoveAt(i);
+                }
+            }
+        }
+        if (newBreakpoints != null) {
+            for (int i = 0; i < newBreakpoints.Count; i = i + 1) {
+                VerifiedBreakpoint bp = newBreakpoints[i];
+                if (bp == null) { continue; }
+                this.trackedBreakpoints.Add(bp);
+                if (bp.File.Length > 0 && !affectedFiles.Contains(bp.File)) {
+                    affectedFiles.Add(bp.File);
+                }
+            }
+        }
+        for (int i = 0; i < affectedFiles.Count; i = i + 1) {
+            this.SendSourceBreakpointsForFile(affectedFiles[i]);
+        }
+    }
+
+    public void SyncDataBreakpoints(List<int> oldBackendNumbers, List<DataBreakpoint> newBreakpoints) {
+        if (this.proc == null || this.state != DapSessionState.Paused) { return; }
+        JsonValue bpArr = JsonValue.Array();
+        if (newBreakpoints != null) {
+            for (int i = 0; i < newBreakpoints.Count; i = i + 1) {
+                DataBreakpoint dbp = newBreakpoints[i];
+                if (dbp == null) { continue; }
+                JsonValue item = JsonValue.Object();
+                item.SetString("dataId", dbp.DataId);
+                item.SetString("accessType", dbp.AccessType);
+                if (dbp.Condition != null && dbp.Condition.Length > 0) {
+                    item.SetString("condition", dbp.Condition);
+                }
+                if (dbp.HitCountTarget > 0) {
+                    item.SetString("hitCondition", Convert.ToString(dbp.HitCountTarget));
+                }
+                bpArr.Add(item);
+            }
+        }
+        JsonValue args = JsonValue.Object();
+        args.Set("breakpoints", bpArr);
+        JsonValue resp = this.SendAndWaitResponse("setDataBreakpoints", args, false);
+        if (!LldbDapBackend.IsResponseOk(resp)) {
+            string err = LldbDapBackend.ResponseErrorMessage(resp);
+            if (newBreakpoints != null) {
+                for (int i = 0; i < newBreakpoints.Count; i = i + 1) {
+                    newBreakpoints[i].Verified = false;
+                    newBreakpoints[i].Message = err;
+                }
+            }
+            return;
+        }
+        JsonValue body = resp?.Get("body");
+        JsonValue resBps = body != null ? body.Get("breakpoints") : null;
+        if (newBreakpoints != null && resBps != null && resBps.IsArray()) {
+            for (int i = 0; i < newBreakpoints.Count && i < resBps.Count(); i = i + 1) {
+                JsonValue rbp = resBps.At(i);
+                if (rbp == null || !rbp.IsObject()) { continue; }
+                JsonValue vVal = rbp.Get("verified");
+                JsonValue idVal = rbp.Get("id");
+                JsonValue msgVal = rbp.Get("message");
+                newBreakpoints[i].Verified = vVal != null ? vVal.AsBool(true) : true;
+                newBreakpoints[i].BackendNumber = idVal != null ? idVal.AsInt(-1) : -1;
+                if (msgVal != null && msgVal.AsString("").Length > 0) {
+                    newBreakpoints[i].Message = msgVal.AsString("");
+                }
+            }
+        }
+    }
+
+    public int SetExceptionBreakpoints(bool onThrow, bool onUnhandled) {
+        return this.SetExceptionBreakpoints(onThrow, this.breakOnCatch, onUnhandled);
+    }
+
+    public int SetExceptionBreakpoints(bool onThrow, bool onCatch, bool onUnhandled) {
+        this.breakOnThrow = onThrow;
+        this.breakOnCatch = onCatch;
+        this.breakOnUnhandled = onUnhandled;
+        if (this.proc == null) { return 0; }
+
+        int placed = 0;
+        JsonValue filters = JsonValue.Array();
+        if (onThrow) { filters.Add(JsonValue.String("cpp_throw")); placed = placed + 1; }
+        if (onCatch) { filters.Add(JsonValue.String("cpp_catch")); placed = placed + 1; }
+        JsonValue excArgs = JsonValue.Object();
+        excArgs.Set("filters", filters);
+        this.SendAndWaitResponse("setExceptionBreakpoints", excArgs, false);
+
+        // Also mirror Zan runtime exception hooks via function breakpoints.
+        JsonValue fnBps = JsonValue.Array();
+        if (onThrow) {
+            JsonValue fb = JsonValue.Object();
+            fb.SetString("name", "__zan_eh_throw");
+            fnBps.Add(fb);
+        }
+        if (onUnhandled) {
+            JsonValue fb = JsonValue.Object();
+            fb.SetString("name", "__zan_eh_unhandled");
+            fnBps.Add(fb);
+            placed = placed + 1;
+        }
+        JsonValue fnArgs = JsonValue.Object();
+        fnArgs.Set("breakpoints", fnBps);
+        this.SendAndWaitResponse("setFunctionBreakpoints", fnArgs, false);
+        return placed;
+    }
+
+    // ---- Inspection: threads, stack, variables, evaluation ----
+
+    public List<ThreadInfo> RefreshThreads() {
+        this.threads.Clear();
+        if (this.proc == null || this.state != DapSessionState.Paused) {
+            return this.threads;
+        }
+        JsonValue resp = this.SendAndWaitResponse("threads", JsonValue.Object(), false);
+        if (!LldbDapBackend.IsResponseOk(resp)) { return this.threads; }
+        JsonValue body = resp?.Get("body");
+        JsonValue tlist = body != null ? body.Get("threads") : null;
+        if (tlist == null || !tlist.IsArray()) { return this.threads; }
+
+        for (int i = 0; i < tlist.Count(); i = i + 1) {
+            JsonValue item = tlist.At(i);
+            if (item == null || !item.IsObject()) { continue; }
+            JsonValue idVal = item.Get("id");
+            JsonValue nameVal = item.Get("name");
+            int id = idVal != null ? idVal.AsInt(0) : 0;
+            if (id <= 0) { continue; }
+            string name = nameVal != null ? nameVal.AsString("") : "";
+            this.threads.Add(new ThreadInfo(id, name, false));
+        }
+        if (this.threads.Count > 0 && this.currentThread <= 0) {
+            this.currentThread = this.threads[0].Id;
+        }
+        return this.threads;
+    }
+
+    public bool SelectThread(int threadId) {
+        if (this.proc == null || threadId <= 0) { return false; }
+        this.currentThread = threadId;
+        this.activeFrameIndex = 0;
+        this.RefreshCallStack();
+        this.RefreshLocals();
+        return true;
+    }
+
+    public List<StackFrameInfo> RefreshCallStack() {
+        this.callStack.Clear();
+        if (this.proc == null || this.state != DapSessionState.Paused) {
+            return this.callStack;
+        }
+        JsonValue args = JsonValue.Object();
+        args.SetInt("threadId", this.currentThread > 0 ? this.currentThread : 1);
+        args.SetInt("startFrame", 0);
+        args.SetInt("levels", 64);
+
+        JsonValue resp = this.SendAndWaitResponse("stackTrace", args, false);
+        if (!LldbDapBackend.IsResponseOk(resp)) { return this.callStack; }
+        JsonValue body = resp?.Get("body");
+        JsonValue frames = body != null ? body.Get("stackFrames") : null;
+        if (frames == null || !frames.IsArray()) { return this.callStack; }
+
+        for (int i = 0; i < frames.Count(); i = i + 1) {
+            JsonValue f = frames.At(i);
+            if (f == null || !f.IsObject()) { continue; }
+            JsonValue idVal = f.Get("id");
+            JsonValue nameVal = f.Get("name");
+            JsonValue lineVal = f.Get("line");
+            JsonValue colVal = f.Get("column");
+            JsonValue srcObj = f.Get("source");
+
+            int fid = idVal != null ? idVal.AsInt(i) : i;
+            string fname = nameVal != null ? nameVal.AsString("??") : "??";
+            int line = lineVal != null ? lineVal.AsInt(0) : 0;
+            int col = colVal != null ? colVal.AsInt(1) : 1;
+            string file = "";
+            if (srcObj != null && srcObj.IsObject()) {
+                JsonValue pathVal = srcObj.Get("path");
+                if (pathVal != null && pathVal.AsString("").Length > 0) {
+                    file = pathVal.AsString("");
+                } else {
+                    JsonValue snVal = srcObj.Get("name");
+                    if (snVal != null) { file = snVal.AsString(""); }
+                }
+            }
+            this.callStack.Add(new StackFrameInfo(fid, fname, file, line, col));
+        }
+        return this.callStack;
+    }
+
+    public List<StackFrameInfo> GetCallStack() {
+        return this.callStack;
+    }
+
+    public void SelectFrame(int frameIndex) {
+        if (frameIndex < 0 || frameIndex >= this.callStack.Count) { return; }
+        if (frameIndex == this.activeFrameIndex) { return; }
+        this.activeFrameIndex = frameIndex;
+        StackFrameInfo f = this.callStack[frameIndex];
+        this.currentFile = f.File;
+        this.currentLine = f.Line;
+        this.currentCol = f.Column;
+        this.RefreshLocals();
+    }
+
+    private List<VariableInfo> FetchVariablesByBackendRef(int backendVarRef) {
+        List<VariableInfo> result = new List<VariableInfo>();
+        if (this.proc == null || this.state != DapSessionState.Paused || backendVarRef <= 0) {
+            return result;
+        }
+        JsonValue args = JsonValue.Object();
+        args.SetInt("variablesReference", backendVarRef);
+        JsonValue resp = this.SendAndWaitResponse("variables", args, false);
+        if (!LldbDapBackend.IsResponseOk(resp)) { return result; }
+        JsonValue body = resp?.Get("body");
+        JsonValue vars = body != null ? body.Get("variables") : null;
+        if (vars == null || !vars.IsArray()) { return result; }
+
+        for (int i = 0; i < vars.Count(); i = i + 1) {
+            JsonValue v = vars.At(i);
+            if (v == null || !v.IsObject()) { continue; }
+            JsonValue nameVal = v.Get("name");
+            JsonValue valVal = v.Get("value");
+            JsonValue tyVal = v.Get("type");
+            JsonValue refVal = v.Get("variablesReference");
+            JsonValue evalVal = v.Get("evaluateName");
+
+            string name = nameVal != null ? nameVal.AsString("") : "";
+            string val = valVal != null ? valVal.AsString("") : "";
+            string ty = tyVal != null ? tyVal.AsString("") : "";
+            int rawRef = refVal != null ? refVal.AsInt(0) : 0;
+            int mappedRef = rawRef > 0 ? this.RegisterChildDapRef(rawRef) : 0;
+
+            VariableInfo vi = new VariableInfo(name, val, ty, mappedRef);
+            if (evalVal != null && evalVal.AsString("").Length > 0) {
+                vi.EvaluateName = evalVal.AsString("");
+            }
+            result.Add(vi);
+        }
+        return result;
+    }
+
+    public List<VariableInfo> RefreshLocals() {
+        this.locals.Clear();
+        this.childDapRefs.Clear();
+        this.activeLocalsDapRef = 0;
+        if (this.proc == null || this.state != DapSessionState.Paused || this.callStack.Count == 0) {
+            return this.locals;
+        }
+
+        int frameId = this.ResolveBackendFrameId(-1);
+        if (frameId < 0) { return this.locals; }
+
+        JsonValue scopeArgs = JsonValue.Object();
+        scopeArgs.SetInt("frameId", frameId);
+        JsonValue resp = this.SendAndWaitResponse("scopes", scopeArgs, false);
+        if (!LldbDapBackend.IsResponseOk(resp)) { return this.locals; }
+
+        JsonValue body = resp?.Get("body");
+        JsonValue scopes = body != null ? body.Get("scopes") : null;
+        if (scopes == null || !scopes.IsArray()) { return this.locals; }
+
+        int localsRef = 0;
+        for (int i = 0; i < scopes.Count(); i = i + 1) {
+            JsonValue sc = scopes.At(i);
+            if (sc == null || !sc.IsObject()) { continue; }
+            JsonValue nameVal = sc.Get("name");
+            JsonValue hintVal = sc.Get("presentationHint");
+            JsonValue refVal = sc.Get("variablesReference");
+            int sref = refVal != null ? refVal.AsInt(0) : 0;
+            if (sref <= 0) { continue; }
+            string sname = nameVal != null ? nameVal.AsString("").ToLower() : "";
+            string shint = hintVal != null ? hintVal.AsString("").ToLower() : "";
+            if (shint == "locals" || sname == "locals" || sname == "local") {
+                localsRef = sref;
+                break;
+            }
+            if (localsRef == 0) {
+                localsRef = sref;
+            }
+        }
+
+        this.activeLocalsDapRef = localsRef;
+        if (localsRef > 0) {
+            this.locals = this.FetchVariablesByBackendRef(localsRef);
+        }
+        return this.locals;
+    }
+
+    public List<VariableInfo> GetLocals() {
+        return this.locals;
+    }
+
+    public List<VariableInfo> ExpandVariable(int variablesReference) {
+        int backendRef = this.TranslateToBackendVarRef(variablesReference);
+        if (backendRef <= 0) {
+            return new List<VariableInfo>();
+        }
+        return this.FetchVariablesByBackendRef(backendRef);
+    }
+
+    public bool Evaluate(string expression, out string result) {
+        string typeName;
+        int vref;
+        return this.EvaluateInFrame(expression, -1, out result, out typeName, out vref);
+    }
+
+    public bool EvaluateInFrame(string expression, int frameId, out string result, out string typeName, out int variablesReference) {
+        result = "";
+        typeName = "";
+        variablesReference = 0;
+        if (this.proc == null || this.state != DapSessionState.Paused) {
+            result = "<not paused>";
+            return false;
+        }
+        if (expression == null || expression.Length == 0) {
+            return false;
+        }
+
+        JsonValue args = JsonValue.Object();
+        args.SetString("expression", expression);
+        args.SetString("context", "watch");
+        int fid = this.ResolveBackendFrameId(frameId);
+        if (fid >= 0) {
+            args.SetInt("frameId", fid);
+        }
+
+        JsonValue resp = this.SendAndWaitResponse("evaluate", args, false);
+        if (!LldbDapBackend.IsResponseOk(resp)) {
+            result = LldbDapBackend.ResponseErrorMessage(resp);
+            return false;
+        }
+        JsonValue body = resp?.Get("body");
+        if (body != null && body.IsObject()) {
+            JsonValue resVal = body.Get("result");
+            JsonValue tyVal = body.Get("type");
+            JsonValue refVal = body.Get("variablesReference");
+            result = resVal != null ? resVal.AsString("") : "";
+            typeName = tyVal != null ? tyVal.AsString("") : "";
+            int rawRef = refVal != null ? refVal.AsInt(0) : 0;
+            if (rawRef > 0) {
+                variablesReference = this.RegisterChildDapRef(rawRef);
+            }
+        }
+        return true;
+    }
+
+    public bool SetVariable(string name, string value) {
+        string updatedVal;
+        string typeName;
+        int vref;
+        return this.SetVariableInScope(DapConstants.VarRefLocals, name, value, out updatedVal, out typeName, out vref);
+    }
+
+    public bool SetVariableInScope(int variablesReference, string name, string value, out string updatedValue, out string typeName, out int updatedVarRef) {
+        updatedValue = value != null ? value : "";
+        typeName = "";
+        updatedVarRef = 0;
+        if (this.proc == null || this.state != DapSessionState.Paused) { return false; }
+        if (name == null || name.Length == 0 || value == null || value.Length == 0) { return false; }
+
+        int backendRef = this.TranslateToBackendVarRef(variablesReference);
+        if (backendRef <= 0) {
+            backendRef = this.activeLocalsDapRef;
+        }
+        if (backendRef <= 0) { return false; }
+
+        JsonValue args = JsonValue.Object();
+        args.SetInt("variablesReference", backendRef);
+        args.SetString("name", name);
+        args.SetString("value", value);
+
+        JsonValue resp = this.SendAndWaitResponse("setVariable", args, false);
+        if (!LldbDapBackend.IsResponseOk(resp)) {
+            return false;
+        }
+        JsonValue body = resp?.Get("body");
+        if (body != null && body.IsObject()) {
+            JsonValue valVal = body.Get("value");
+            JsonValue tyVal = body.Get("type");
+            JsonValue refVal = body.Get("variablesReference");
+            if (valVal != null && valVal.IsString()) { updatedValue = valVal.AsString(""); }
+            if (tyVal != null && tyVal.IsString()) { typeName = tyVal.AsString(""); }
+            int rawRef = refVal != null ? refVal.AsInt(0) : 0;
+            if (rawRef > 0) {
+                updatedVarRef = this.RegisterChildDapRef(rawRef);
+            }
+        }
+        if (variablesReference == DapConstants.VarRefLocals) {
+            for (int i = 0; i < this.locals.Count; i = i + 1) {
+                if (this.locals[i].Name == name) {
+                    this.locals[i].Value = updatedValue;
+                    if (typeName.Length > 0) { this.locals[i].Type = typeName; }
+                    if (updatedVarRef > 0) { this.locals[i].VariablesReference = updatedVarRef; }
+                    break;
+                }
+            }
+        }
+        return true;
+    }
+
+    public bool ResolveDataBreakpointInfo(int variablesReference, string name, int frameId, out string dataId, out string description, out bool canPersist) {
+        dataId = "";
+        description = "";
+        canPersist = false;
+        if (this.proc == null || this.state != DapSessionState.Paused || name == null || name.Length == 0) {
+            return false;
+        }
+
+        JsonValue args = JsonValue.Object();
+        int backendRef = this.TranslateToBackendVarRef(variablesReference);
+        if (backendRef > 0) {
+            args.SetInt("variablesReference", backendRef);
+        }
+        args.SetString("name", name);
+        int fid = this.ResolveBackendFrameId(frameId);
+        if (fid >= 0) {
+            args.SetInt("frameId", fid);
+        }
+
+        JsonValue resp = this.SendAndWaitResponse("dataBreakpointInfo", args, false);
+        if (!LldbDapBackend.IsResponseOk(resp)) {
+            return false;
+        }
+        JsonValue body = resp?.Get("body");
+        if (body == null || !body.IsObject()) { return false; }
+
+        JsonValue idVal = body.Get("dataId");
+        JsonValue descVal = body.Get("description");
+        JsonValue persistVal = body.Get("canPersist");
+        if (idVal == null || idVal.IsNull() || idVal.AsString("").Length == 0) {
+            return false;
+        }
+        dataId = idVal.AsString("");
+        description = descVal != null ? descVal.AsString("") : dataId;
+        canPersist = persistVal != null && persistVal.AsBool(false);
+        return true;
+    }
+
+    public bool GetExceptionInfo(out string info) {
+        info = "";
+        if (this.lastException != null && this.lastException.HasException) {
+            info = this.lastException.ExceptionId;
+            return true;
+        }
+        if (this.state == DapSessionState.Paused && this.stopReason.Contains("exception")) {
+            info = "Exception at " + LldbDapBackend.FormatLocation(this.currentFile, this.currentLine);
+            return true;
+        }
+        return false;
+    }
+
+    public ExceptionInfo GetDetailedExceptionInfo() {
+        if (this.lastException != null && this.lastException.HasException) {
+            return this.lastException;
+        }
+        ExceptionInfo fallback = new ExceptionInfo();
+        if (this.state == DapSessionState.Paused && this.stopReason.Contains("exception")) {
+            fallback.HasException = true;
+            fallback.ExceptionId = "Exception";
+            fallback.Description = "Exception at " + LldbDapBackend.FormatLocation(this.currentFile, this.currentLine);
+            fallback.BreakMode = "always";
+            fallback.Message = fallback.Description;
+            fallback.Source = LldbDapBackend.FormatLocation(this.currentFile, this.currentLine);
+            fallback.StackTrace = this.FormatCallStackSummary();
+        } else {
+            fallback.ExceptionId = "unknown";
+            fallback.Description = "No active exception";
+            fallback.BreakMode = "never";
+        }
+        return fallback;
+    }
+
+    private static void AddUniqueCompletion(List<CompletionItem> items, string label, string text, string type, int start, int length) {
+        if (label == null || label.Length == 0) { return; }
+        for (int i = 0; i < items.Count; i = i + 1) {
+            if (items[i].Label == label) { return; }
+        }
+        items.Add(new CompletionItem(label, text, type, start, length));
+    }
+
+    public List<CompletionItem> GetCompletions(string text, int column, int frameId) {
+        List<CompletionItem> items = new List<CompletionItem>();
+        string src = text != null ? text : "";
+        int col = column > 0 ? column : (src.Length + 1);
+
+        if (this.proc != null && this.state == DapSessionState.Paused && this.supportsCompletions) {
+            JsonValue args = JsonValue.Object();
+            args.SetString("text", src);
+            args.SetInt("column", col);
+            int fid = this.ResolveBackendFrameId(frameId);
+            if (fid >= 0) {
+                args.SetInt("frameId", fid);
+            }
+            JsonValue resp = this.SendAndWaitResponse("completions", args, false);
+            if (LldbDapBackend.IsResponseOk(resp)) {
+                JsonValue body = resp?.Get("body");
+                JsonValue targets = body != null ? body.Get("targets") : null;
+                if (targets != null && targets.IsArray()) {
+                    for (int i = 0; i < targets.Count(); i = i + 1) {
+                        JsonValue t = targets.At(i);
+                        if (t == null || !t.IsObject()) { continue; }
+                        JsonValue lblVal = t.Get("label");
+                        JsonValue txtVal = t.Get("text");
+                        JsonValue tyVal = t.Get("type");
+                        JsonValue stVal = t.Get("start");
+                        JsonValue lenVal = t.Get("length");
+                        string lbl = lblVal != null ? lblVal.AsString("") : "";
+                        string txt = txtVal != null ? txtVal.AsString("") : "";
+                        string ty = tyVal != null ? tyVal.AsString("variable") : "variable";
+                        int st = stVal != null ? stVal.AsInt(-1) : -1;
+                        int ln = lenVal != null ? lenVal.AsInt(-1) : -1;
+                        LldbDapBackend.AddUniqueCompletion(items, lbl, txt, ty, st, ln);
+                    }
+                }
+            }
+        }
+
+        // Supplement with local variables & frame names for quick prefix completion.
+        int cursor = col > 0 ? (col - 1) : src.Length;
+        if (cursor < 0) { cursor = 0; }
+        if (cursor > src.Length) { cursor = src.Length; }
+        string prefix = src.Substring(0, cursor);
+        if (!prefix.Contains(".") && !prefix.Contains("->")) {
+            for (int i = 0; i < this.locals.Count; i = i + 1) {
+                string lname = this.locals[i].Name;
+                if (prefix.Length == 0 || lname.StartsWith(prefix)) {
+                    LldbDapBackend.AddUniqueCompletion(items, lname, "", "variable", 1, prefix.Length);
+                }
+            }
+            for (int i = 0; i < this.callStack.Count; i = i + 1) {
+                string fname = this.callStack[i].Name;
+                if (fname.Length > 0 && (prefix.Length == 0 || fname.StartsWith(prefix))) {
+                    LldbDapBackend.AddUniqueCompletion(items, fname, "", "function", 1, prefix.Length);
+                }
+            }
+        }
+        return items;
+    }
+}
