@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {mkdirSync, readFileSync} from 'node:fs';
+import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {gunzipSync} from 'node:zlib';
@@ -165,4 +165,27 @@ try {
   assert.equal(reply.textContent, '0 ');
   assert.equal(second.textContent, '204 ');
 } finally { globalThis.fetch = originalFetch; }
+assert.doesNotMatch(html, /rel="manifest"/);
+assert.doesNotMatch(js.toString(), /serviceWorker\.register/);
+const wrong = compile('--target', 'wasm32', '--pwa', '--check-only');
+assert.notEqual(wrong.status, 0);
+assert.match(wrong.stderr, /--pwa requires --target web --publish/);
+const unrelated = join(dest, 'assets', 'unrelated.txt');
+writeFileSync(unrelated, 'not a source asset');
+function republish(...args) {
+  const result = compile(...args);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  return read('zan-sw.js').toString();
+}
+const worker = republish('--pwa');
+assert.equal(JSON.parse(read('manifest.webmanifest')).name, 'Program');
+assert.match(read('index.html').toString(), /<head>.*rel="manifest".*<\/head>/);
+assert.doesNotMatch(worker, /unrelated\.txt/);
+for (const file of ['index.html', 'app.css', 'app.wasm', 'zan-web.js', 'manifest.webmanifest', 'assets/tile.svg']) {
+  assert.ok(worker.includes(createHash('sha256').update(read(file)).digest('hex')), file);
+}
+assert.equal(republish('--pwa'), worker);
+assert.match(republish(), /const files = \[\s*\]/);
+assert.deepEqual(read('zan-web.js'), js);
+assert.equal(readFileSync(unrelated, 'utf8'), 'not a source asset');
 console.log('Zan static DOM and WebAssembly bindings passed');

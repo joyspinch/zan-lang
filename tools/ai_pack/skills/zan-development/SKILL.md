@@ -177,6 +177,11 @@ exe**，于是 A 用例的输出被拿去和 B 用例的 golden 比，报出与 
 收到含查询串的路径，`Form.Navigate("/orders?open=1")` 写入历史。见 `templates/web/web-orders/README.md` 或 `zan_example` 的 `web-orders` 主题。
 `--publish` 另生成四个 `.gz` 副本。保留原文件，按 `Accept-Encoding` 协商并返回 `Content-Encoding: gzip`
 和 `Vary: Accept-Encoding`。`.wasm` 使用 `application/wasm` 以启用流式实例化。
+离线安装用 `--target web --publish --pwa`，示例见 `templates/web/web-orders/README.md`。在独立的 HTTPS
+目录或本机回环地址部署。名称取 `<title>`，可提供 `assets/icon-192.png`、`assets/icon-512.png`。
+`zan-sw.js` 保持原 URL 并设置 `Cache-Control: no-cache`，清单使用 `application/manifest+json`。
+离线缓存包括入口、清单、图标及全部 `assets/`。业务请求仍需联网。首次联网激活后断网重开 `#/orders`，
+验收更新时关闭全部旧标签页再打开。停用时在原 PWA 输出目录去掉 `--pwa` 重发，保留生成的注销脚本。
 在异步事件或异步 `OnLoad` 中 `await WebStorage.GetAsync(WebStore.Local, "view")`，同样可用
 `SetAsync(store, key, value)` 和 `RemoveAsync(store, key)`。`WebStore.Session` 保存标签页状态，
 `WebStore.IndexedDB` 按键保存记录。项目清单声明 `Native` 以调用宿主等待接口。读取 `WebReply.Status`

@@ -6,6 +6,7 @@ const {mkdirSync, readFileSync} = require('node:fs');
 const {createServer} = require('node:http');
 const {join} = require('node:path');
 const {chromium, firefox, webkit} = require('playwright');
+const pwa = require('./web_pwa.cjs');
 
 const [compiler, work, ...names] = process.argv.slice(2);
 const engines = {chrome: [chromium, 'chrome'], edge: [chromium, 'msedge'], firefox: [firefox], webkit: [webkit]};
@@ -78,8 +79,10 @@ async function check(name) {
     await new Promise((resolve, reject) => server.on('error', reject).listen(0, '127.0.0.1', resolve));
     const base = `http://127.0.0.1:${server.address().port}/demo/`;
     const context = await browser.newContext({viewport: {width: 375, height: 800}});
+    context.setDefaultTimeout(15000);
+    // On Windows, WebKit may start a separate process for a second tab.
+    if (name === 'webkit') context.setDefaultNavigationTimeout(60000);
     const page = await context.newPage();
-    page.setDefaultTimeout(15000);
     await page.addInitScript(() => {
       window.streams = 0;
       const stream = WebAssembly.instantiateStreaming;
@@ -215,7 +218,6 @@ async function check(name) {
     await page.waitForURL(orders + '#/orders?open=1');
     // A separate tab shares IndexedDB and preferences but has no clerk.
     const tab = await context.newPage();
-    tab.setDefaultTimeout(15000);
     await tab.goto(orders + '#/orders');
     await tab.fill('#clerk', '小林');
     await tab.press('#clerk', 'Enter');
@@ -243,6 +245,8 @@ async function check(name) {
     assert.match(await page.innerText('aside'), /重新登记/);
     for (const path of files.keys()) if (!path.endsWith('.html')) assert.ok(loaded.has(path), path);
     assert.deepEqual(errors, []);
+    await context.close();
+    await pwa.check(browser, channel);
     console.log(`${name} ${browser.version()} passed`);
   } finally {
     await browser.close();
@@ -252,6 +256,7 @@ async function check(name) {
 
 (async () => {
   publish();
+  pwa.publish(compiler, work);
   for (const name of names.length ? names : Object.keys(engines)) {
     try { await check(name); }
     catch (error) { console.error(name, error); process.exitCode = 1; }

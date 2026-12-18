@@ -79,6 +79,19 @@ private async void LoadNote() {
 `OnRoute(string route)` 会收到 `/orders?open=1` 这样的完整路径，`Form.Navigate("/orders")`
 可在事件里切换页面。静态 HTML 在接管前应保留有意义的首屏，见模板的 `Orders.css`。
 
+## 可选的离线安装
+
+在 SDK 根目录运行 `./toolchain/zanc examples/web_counter/Counter.zan --auto-stdlib --target web --publish --pwa -o ../counter-pwa`。
+将整个目录部署到独立的 HTTPS 路径，或在回环地址预览。首次联网访问并等待 Service Worker 激活后，
+目录首页、`index.html` 和 `#` 路由可离线打开。浏览器提供安装入口时可安装到桌面。
+使用 `<title>` 设置应用名称，可用 `assets/icon-192.png`、`assets/icon-512.png` 替换对应尺寸的默认图标。
+
+清单 `manifest.webmanifest` 使用 `application/manifest+json`，`zan-sw.js` 使用 JavaScript MIME 和
+`Cache-Control: no-cache`。缓存包含页面、CSS、脚本、WASM、清单、图标及全部 `assets/`，请控制大小。
+网络接口、自定义查询串和外链不保证离线可用。保持产物字节不变，整套切换。更新校验失败时旧版仍可使用，
+成功后关闭所有应用窗口和标签页再打开。要停用，在原 PWA 输出目录去掉 `--pwa` 重新发布，
+在原 URL 保留此次生成的 `zan-sw.js`，让回访用户自动注销旧服务。更多操作见[发货台示例](../../templates/web/web-orders/README.md)。
+
 ## 上线与排查
 
 1. 每次发布到新的空目录。输出包括 `index.html`、`app.css`、`zan-web.js`、

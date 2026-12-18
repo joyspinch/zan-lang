@@ -187,6 +187,10 @@ DOM 事件。保持 `WebReactor` 缓存区分、`--no-entry` 和显式导出，�
 `WebStorage` 复用负请求槽和 `Park`。行号 `-10` 传写入值（含空串），`-11` 到 `-13` 分别传
 Local、Session、IndexedDB 的键，`-14` 到 `-16` 删除对应键。读取和写入都在当前批结束后回调。
 仅在 IndexedDB 事务 `complete` 后报告成功。`case_zanc2_web_async` 覆盖事务回滚及配额不足。
+`--pwa` 只用于 Web 发布。`WebPwa` 用本次输入列出资源，避免旧输出和无关文件进入离线缓存。
+`zan-sw.js` 在安装时逐项核对完整 SHA-256，激活后才清理同作用域旧缓存。不要提前 `skipWaiting()`，
+以免未关闭的页面混用新旧资源。用 `web_pwa.cjs` 验证单字节损坏、离线片段路由、激活与注销。
+Chromium 隐身模式会拒绝安装，验收安装条件需要临时普通配置。
 
 37. **驱动运行时打包与 LLVM 模块生命周期顺序**：
    - 动作：驱动 manifest 中的条件依赖符号前缀（如 `WebView`, `Cef` 等）必须在释放 LLVM 模块前预缓存至 `prefix_cache`，禁止在 `zan_irgen_release_llvm` 后调用模块遍历 API。

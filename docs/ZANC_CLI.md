@@ -597,6 +597,23 @@ python -m http.server 8080 --bind 127.0.0.1 --directory dist/web
 两种响应都设置 `Vary: Accept-Encoding`。`application/wasm` 支持边下载边编译，流式 API 缺失或
 MIME 不符时从同一响应读取字节。无需浏览器直接请求 `.gz`。
 
+#### PWA 离线发布和安装
+
+```powershell
+build/zanc templates/web/web-orders/src/Orders.zan --auto-stdlib --target web --publish --pwa -o dist/orders-pwa
+python -m http.server 8080 --bind 127.0.0.1 --directory dist/orders-pwa
+```
+
+`--pwa` 要求 Web 发布模式。默认静态页面不会注册 Service Worker。启用后发布器生成
+`manifest.webmanifest`、`zan-sw.js` 和两张默认 PNG，安装名称取页面 `<title>` 或视图类名。
+可在 HTML 旁的 `assets/` 放 `icon-192.png` 和 `icon-512.png` 分别替换默认图标，使用对应边长的正方形 PNG。
+不要在页面中另设 `<base>` 或重复声明 manifest。应用的身份和作用域都是部署目录，启动地址为 `./index.html`。
+
+- 在线访问一次 HTTPS 站点或本机回环地址。等 Service Worker 激活后，目录首页和 `index.html` 及其 `#` 路由可离线打开。安装入口由浏览器和系统提供。禁用 Service Worker 时仍可在线使用普通页面。浏览器清理站点数据后需要联网重新缓存。
+- 缓存包含四个入口文件、清单、图标及本次发布的全部 `assets/`，按目录和版本隔离。大文件会增加首次安装流量和空间。外链、业务接口、POST、Range 和自定义查询串不在预缓存范围。离线提交和后端同步由应用实现。
+- 整套文件一起部署。`zan-sw.js` 使用 JavaScript MIME 和 `Cache-Control: no-cache`，清单使用 `application/manifest+json`。不要让 CDN 改写文件内容或丢弃版本参数。浏览器检测到更新后逐个校验解压后的 SHA-256。下载或校验失败会保留旧版，成功后关闭所有旧页面和已安装应用窗口，再打开使用新版。
+- 撤销离线功能时，在上一次 PWA 输出目录中去掉 `--pwa` 重新发布，连同生成的注销脚本 `zan-sw.js` 一起上线并保留在原 URL，供回访用户更新。仅删除脚本可能使旧缓存继续生效。注销只清理该应用的离线缓存，保留本机业务数据。
+
 #### 浏览器存储
 
 在 `async void OnLoad()` 或异步事件中使用 `Zan.Gui.Markup.Forms` 下的 `WebStorage`。键和值都是字符串。项目包含 `zan.proj` 时，将 `"Native"` 加入 `capabilities`，以声明宿主等待接口 `Form.Park` 的 `extern` 调用。完整用法见[订单模板](../templates/web/web-orders/README.md)。
