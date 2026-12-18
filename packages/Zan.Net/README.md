@@ -34,6 +34,13 @@ with a loopback URL such as `http://127.0.0.1:8080/`. Set `Redirects` explicitly
 on a custom policy if needed. `ExternalTarget.RequestPath()` preserves the
 original path and query as sent on the wire.
 
+Verified HTTPS on port 443 supports system TUN proxies that map DNS names
+to `198.18.0.0/15`. TLS still checks the original host. IP literals, cleartext
+HTTP and connections with certificate verification disabled get no mapping
+exception. `ExternalCallPolicy.Default().DenyFakeIp()` disables this behavior.
+Use `AllowFakeIpForHttps("api.example.com")` to restrict it to one DNS name.
+HTTP clients and SDK timeout overrides preserve both settings.
+
 ### Typed JSON
 
 `using Zan.Net.Http.Typed;` includes the text helpers and adds JSON mapping.
