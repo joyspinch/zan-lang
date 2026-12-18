@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using Zan.Compiler.Base;
 
@@ -21,6 +22,12 @@ public class BuildCache {
         ulong hB = CompilerHash.FnvOffsetB;
 
         CompilerHash.MixString(ref hA, ref hB, compilerVersion != null ? compilerVersion : "");
+        string procPath = Environment.ProcessPath;
+        if (procPath != null && procPath.Length > 0 && File.Exists(procPath)) {
+            CompilerHash.MixString(ref hA, ref hB, procPath);
+            CompilerHash.MixLong(ref hA, ref hB, FileInfo.GetLength(procPath));
+            CompilerHash.MixLong(ref hA, ref hB, FileInfo.GetLastWriteTime(procPath));
+        }
         CompilerHash.MixString(ref hA, ref hB, target != null ? target.Triple : "");
         if (target != null && target.IsWeb) { CompilerHash.MixString(ref hA, ref hB, "web-reactor-v4"); }
         CompilerHash.MixString(ref hA, ref hB, target != null ? target.Cpu : "");
@@ -155,8 +162,89 @@ public class BuildCache {
         string tmp = cached + ".tmp." + Convert.ToString(Environment.ProcessId);
         if (File.Exists(tmp)) { File.Delete(tmp); }
         File.Copy(srcPath, tmp);
-        if (File.Exists(cached)) { File.Delete(cached); }
-        File.Move(tmp, cached);
+        try {
+            File.Move(tmp, cached, true);
+        } catch (Exception) {
+            if (File.Exists(tmp)) { File.Delete(tmp); }
+            return;
+        }
+        BuildCache.PruneIfNeeded(cacheDir);
+    }
+
+    private static void PruneIfNeeded(string cacheDir) {
+        long maxMb = BuildCache.ReadEnvLong("ZAN_CACHE_MAX_MB", 2048L);
+        long maxFiles = BuildCache.ReadEnvLong("ZAN_CACHE_MAX_FILES", 2048L);
+        if (maxMb <= 0L && maxFiles <= 0L) { return; }
+        long maxBytes = maxMb > 0L ? (maxMb * 1024L * 1024L) : 0L;
+        try {
+            List<string> raw = Directory.GetFiles(cacheDir, "*", false);
+            if (raw == null || raw.Count == 0) { return; }
+            List<string> files = new List<string>();
+            long totalBytes = 0L;
+            for (int i = 0; i < raw.Count; i = i + 1) {
+                string f = raw[i];
+                if (f == null || f.Length == 0 || f.Contains(".tmp.")) { continue; }
+                long sz = FileInfo.GetLength(f);
+                if (sz < 0L) { continue; }
+                files.Add(f);
+                totalBytes = totalBytes + sz;
+            }
+            bool overBytes = maxBytes > 0L && totalBytes > maxBytes;
+            bool overCount = maxFiles > 0L && (long)files.Count > maxFiles;
+            if (!overBytes && !overCount) { return; }
+
+            int n = files.Count;
+            long[] mtimes = new long[n];
+            long[] sizes = new long[n];
+            for (int i = 0; i < n; i = i + 1) {
+                mtimes[i] = FileInfo.GetLastWriteTime(files[i]);
+                sizes[i] = FileInfo.GetLength(files[i]);
+            }
+            for (int i = 1; i < n; i = i + 1) {
+                string kf = files[i];
+                long km = mtimes[i];
+                long ks = sizes[i];
+                int j = i - 1;
+                while (j >= 0 && mtimes[j] > km) {
+                    files[j + 1] = files[j];
+                    mtimes[j + 1] = mtimes[j];
+                    sizes[j + 1] = sizes[j];
+                    j = j - 1;
+                }
+                files[j + 1] = kf;
+                mtimes[j + 1] = km;
+                sizes[j + 1] = ks;
+            }
+            long targetBytes = maxBytes > 0L ? ((maxBytes * 4L) / 5L) : 0L;
+            long targetFiles = maxFiles > 0L ? ((maxFiles * 4L) / 5L) : 0L;
+            int remaining = n;
+            for (int i = 0; i < n; i = i + 1) {
+                bool stillOverBytes = targetBytes > 0L && totalBytes > targetBytes;
+                bool stillOverFiles = targetFiles > 0L && (long)remaining > targetFiles;
+                if (!stillOverBytes && !stillOverFiles) { break; }
+                try {
+                    File.Delete(files[i]);
+                    totalBytes = totalBytes - (sizes[i] > 0L ? sizes[i] : 0L);
+                    remaining = remaining - 1;
+                } catch (Exception) {
+                }
+            }
+        } catch (Exception) {
+        }
+    }
+
+    private static long ReadEnvLong(string name, long fallback) {
+        string v = Environment.GetEnvironmentVariable(name);
+        if (v == null || v.Length == 0) { return fallback; }
+        string t = v.Trim();
+        if (t.Length == 0 || t.Length > 12) { return fallback; }
+        long acc = 0L;
+        for (int i = 0; i < t.Length; i = i + 1) {
+            int c = (int)t[i] & 255;
+            if (c < 48 || c > 57) { return fallback; }
+            acc = acc * 10L + (long)(c - 48);
+        }
+        return acc;
     }
 
     private static bool IsValidObjectHeader(string path) {

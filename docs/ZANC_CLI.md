@@ -700,8 +700,8 @@ private async void Save() {
 | `ZAN_CODEGEN_TIME=1` | 向 stderr 输出 `[codegen-time]` 函数体生成、LLVM 优化、闭包内联及目标文件生成耗时。配合 `--no-build-cache` 可避免命中缓存跳过代码生成。 |
 | `ZAN_LLVM_ARGS` | 空格分隔的额外 LLVM 选项（如 `-time-passes`），编译器性能诊断；设置时自动关闭构建缓存（命中会吞掉旁路输出，`ZAN_DUMP_OPT_IR` 同理） |
 | `ZAN_BUILD_CACHE` | `=0`/`off`/`false` 关闭构建缓存（同 `--no-build-cache`） |
-| `ZAN_CACHE_DIR` | 构建缓存根目录（条目在其下 `backend/`；`backend/` 建为 0700，条目 0600；POSIX 上 `backend/` 必须归当前用户且不可被组/他人写（自己的会被收紧），其父目录须归当前用户或 root 且不可被他人写（带粘滞位的如 `/tmp` 除外），否则告警并关缓存；读取时条目不是当前用户所有的普通文件或可被他人写即视为未命中重建）；缺省为平台用户缓存目录下 `zan/backend`（macOS `~/Library/Caches`、Linux `$XDG_CACHE_HOME` 或 `~/.cache`、Windows `%LOCALAPPDATA%`） |
-| `ZAN_CACHE_PRUNE` | 构建缓存清理策略（LLVM `pruneCache` 语法），缺省 `prune_interval=20m:prune_after=168h:cache_size_bytes=4g` |
+| `ZAN_CACHE_DIR` | 构建缓存目录（等效 `--cache-dir`）；缓存键自动包含当前 `zanc` 二进制指纹（路径/大小/mtime）、目标三元组、优化与 strict 开关、`-D` 定义、导出清单内容及源码内容，写入走原子替换 |
+| `ZAN_CACHE_MAX_MB` / `ZAN_CACHE_MAX_FILES` | 构建缓存自动淘汰上限（默认 `2048` MiB / `2048` 个文件；设为 `0` 关闭对应维度）；超限时按最久未修改时间自动清理至 80% 水位，防止长期运行占满磁盘 |
 | `ZAN_PARTITION` | `=0` 关闭分区后端（[`BUILD_CACHE.md`](BUILD_CACHE.md) 阶段 2）。缺省开：本机原生、非 `--publish`、`-O1` 及以上的可执行构建，单元函数体合计不少于 `ZAN_PART_MIN_INSNS` 条指令时，按来源单元（stdlib/包目录、每个用户源文件）切成独立模块并行优化、出码，按单元内容缓存；改用户代码只重编该文件的单元与剩余模块。`ZAN_OPT_PIPELINE`、`ZAN_DUMP_OPT_IR`、`ZAN_SHARD=1`、`-g`、库输出自动走整模块 |
 | `ZAN_PART_MIN_INSNS` | 分区门槛（单元函数体合计指令数），缺省 20000；`=0` 小程序也分区（测试用） |
 | `ZAN_PART_DUMP` | 调试：把每个单元的规范模块以 `<序号>-<单元>.ll` 写进该目录，对比两次构建哪个单元变了（不进缓存键） |
