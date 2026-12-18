@@ -191,6 +191,9 @@ DOM 事件。保持 `WebReactor` 缓存区分、`--no-entry` 和显式导出，�
 `zan_next()` 返回 0 仍表示批次结束。`--compress-relocations` 仅用于无调试信息的 Web 发布。
 `.gz` 按最终文件生成，解压后须逐字节一致。仅对 `application/wasm` 流式实例化，
 缺少 API 或 MIME 不符时复用同一次响应。用 `web-orders` 检查子目录深链接、前进后退及压缩响应。
+`WebStorage` 复用负请求槽和 `Park`。行号 `-10` 传写入值（含空串），`-11` 到 `-13` 分别传
+Local、Session、IndexedDB 的键，`-14` 到 `-16` 删除对应键。读取和写入都在当前批结束后回调。
+仅在 IndexedDB 事务 `complete` 后报告成功。`case_zanc2_web_async` 覆盖事务回滚及配额不足。
 发布 SDK 时，压缩包验收须带 `--web`。本地可用
 `node tests/wasm32/web_sdk.mjs <SDK根目录> _scratch/web-sdk-check`
 验证包内依赖与事件分派，详见 `docs/BUILD_TOOLCHAIN.md`。

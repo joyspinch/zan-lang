@@ -23,6 +23,16 @@ for (const [, tag, id, attrs] of html.matchAll(/<(button|output) id="(\w+)"([^>]
   el.getAttribute = key => el.attributes.find(a => a.name === key)?.value ?? null;
 }
 root.querySelectorAll = () => Object.values(controls);
+const local = new Map(), session = new Map();
+const storage = map => ({
+  getItem: key => map.get(key) ?? null,
+  setItem: (key, value) => map.set(key, value),
+  removeItem: key => map.delete(key),
+});
+root.defaultView = {
+  location: {pathname: '/books/index.html'},
+  localStorage: storage(local), sessionStorage: storage(session),
+};
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const click = id => controls[id].dispatchEvent(new Event('click'));
 const status = () => controls.status.textContent;
@@ -31,6 +41,48 @@ const pending = [];
 globalThis.fetch = (url, options) => new Promise((resolve, reject) => pending.push({url, options, resolve, reject}));
 try {
   await mount(root, read('app.wasm'));
+  for (const area of ['local', 'session']) {
+    click(area);
+    await tick();
+    assert.equal(controls.stored.textContent, `${area} 卷一📖 200 200 200  200 404`);
+    assert.equal(local.size + session.size, 0);
+  }
+  root.defaultView.localStorage.setItem = () => { throw new DOMException('full', 'QuotaExceededError'); };
+  click('local');
+  await tick();
+  assert.equal(controls.stored.textContent, '507');
+  click('indexed');
+  await tick();
+  assert.equal(controls.stored.textContent, '503');
+  // Completing a put request does not guarantee a committed transaction.
+  // Deliver a late quota abort and check the suspended handler resumes once.
+  let transaction;
+  root.defaultView.indexedDB = {open(name) {
+    assert.equal(name, 'zan-web:/books/:v1');
+    const request = {result: {
+      transaction(table, mode) {
+        assert.equal(table, 'items');
+        assert.equal(mode, 'readwrite');
+        transaction = {
+          objectStore: () => ({put(value, key) {
+            assert.deepEqual([key, value], ['图书📚', '卷一📖']);
+            return {result: key};
+          }}),
+        };
+        return transaction;
+      },
+    }};
+    queueMicrotask(() => request.onsuccess());
+    return request;
+  }};
+  click('indexed');
+  await tick();
+  assert.equal(controls.stored.textContent, '503');
+  transaction.error = new DOMException('rollback', 'QuotaExceededError');
+  transaction.onabort();
+  await tick();
+  assert.equal(controls.stored.textContent, '507');
+  assert.equal(pending.length, 0);
   click('delay');
   assert.equal(status(), 'sleep');
   await new Promise(resolve => setTimeout(resolve, 80));
@@ -70,4 +122,4 @@ try {
   await tick();
   assert.equal(status(), '201');
 } finally { globalThis.fetch = original; }
-console.log('Web async handlers, timers, cancellation, timeout and JSON POST passed');
+console.log('Web async handlers, storage, timers, cancellation, timeout and JSON POST passed');
