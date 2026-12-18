@@ -74,11 +74,10 @@ if ($IncludeSelfhost -or $selfhostCompiler -ne 'zanc.exe') {
 Add-StageInput (Join-Path $Build 'mingw') 'mingw' -Directory -Required
 Add-StageInput (Find-HostLlvmAr $Build) 'llvm-ar.exe' -Required
 foreach ($sub in @('linux-musl', 'linux-arm64', 'linux-riscv64', 'win-x64', 'win-arm64', 'wasm32',
-                   'riscv64', 'macos', 'ios', 'ohos-x64', 'ohos-arm64')) {
+                   'macos', 'ios', 'ohos-x64', 'ohos-arm64')) {
     $src = Join-Path $Build $sub
     if (-not (Test-Path -LiteralPath $src -PathType Container)) { $src = Join-Path (Join-Path $root 'toolchain') $sub }
-    # The advertised Linux x64 target is part of the Windows SDK contract.
-    Add-StageInput $src $sub -Directory -Required:($sub -eq 'linux-musl')
+    Add-StageInput $src $sub -Directory -Required:($sub -in @('linux-musl', 'wasm32'))
 }
 # All self-developed Windows native drivers (gui/image/audio/video/game) are
 # now pure-Zan inside packages/; nothing to stage here.
@@ -101,6 +100,16 @@ foreach ($file in @('lib\crt2.o', 'lib\libmingw32.a', 'lib\libkernel32.a')) { As
 $linux = $actions | Where-Object { $_.name -eq 'linux-musl' } | Select-Object -First 1
 foreach ($file in @('libc.a', 'crt1.o', 'crti.o', 'crtn.o')) {
     Assert-SdkFile (Join-Path $linux.source $file)
+}
+$wasi = $actions | Where-Object { $_.name -eq 'wasm32' } | Select-Object -First 1
+foreach ($file in @('libc.a', 'crt1.o', 'libclang_rt.builtins-wasm32.a', 'zanrt_ehtag.o',
+                     'web/Form.zan', 'web/zan-dom.js', 'web/zan-dom.css')) {
+    $inputFile = Join-Path $wasi.source $file
+    Assert-SdkFile $inputFile
+    if ($file.StartsWith('web/') -and
+        (Get-FileHash -LiteralPath $inputFile).Hash -ne (Get-FileHash -LiteralPath (Join-Path $root "toolchain/wasm32/$file")).Hash) {
+        throw "STAGE_FAILED: stale wasm32/$file, rebuild cross_sysroots"
+    }
 }
 # Inventory expands actual directories, not an independently maintained file list.
 $inputs = @($actions | ForEach-Object {

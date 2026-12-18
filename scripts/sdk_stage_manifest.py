@@ -724,7 +724,19 @@ def audit_macos_commands(sdk, output, env):
         raise ValueError("macOS SDK commands reference unbundled non-system dylibs:\n  " + "\n  ".join(sorted(external)))
 
 
-def consume_archive(archive, output):
+def probe_web(sdk, output, env):
+    # Resolve the test runner before dropping developer tools from PATH.
+    node = shutil.which("node")
+    if not node:
+        raise ValueError("Web SDK acceptance requires Node.js")
+    script = Path(__file__).resolve().parents[1] / "tests/wasm32/web_sdk.mjs"
+    log = output / "web.json"
+    run_sdk_probe_step([node, str(script), str(sdk), str(output / "web")], output, env, log, 150)
+    return {"log": identity.required_identity(log),
+            "wasm": identity.required_identity(output / "web/site/app.wasm")}
+
+
+def consume_archive(archive, output, *, web=False):
     _, platform = posix_archive_metadata(archive)
     output.mkdir(parents=True, exist_ok=False)
     home, temp = output / "home", output / "tmp"
@@ -741,6 +753,7 @@ def consume_archive(archive, output):
         if not cmake:
             raise ValueError("SDK template acceptance requires CMake")
         compiler = sdk / "toolchain/zanc"
+        web_evidence = probe_web(sdk, output, env) if web else None
         probe_runtime_selection(sdk, compiler, output, env)
         command, selected, runs = consume_templates(sdk, acceptance, compiler, "^console/console-args$", env, cmake)
         if selected != 1 or len(runs) != 1:
@@ -758,6 +771,7 @@ def consume_archive(archive, output):
         if not members.strip():
             raise ValueError("SDK static library has no members; see " + str(members_log))
     identity.atomic_json(output / "sdk-consumption.json", {"schema": SCHEMA, "phase": "archive-consumed",
+        "web": web_evidence,
         "archive": record, "command": command, "selected": selected, "runs": runs,
         "results": identity.required_identity(acceptance / "results.json"),
         "static_library": {"artifact": identity.required_identity(artifact),
@@ -801,6 +815,7 @@ def main():
     parser.add_argument("--archiver", type=Path)
     parser.add_argument("--linker", type=Path)
     parser.add_argument("--local-stage", action="store_true")
+    parser.add_argument("--web", action="store_true", help="Publish and exercise web-counter from the final archive")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--filter", default="^console/console-args$")
     parser.add_argument("--native-dir", action="append", type=Path, default=[])
@@ -911,7 +926,7 @@ def main():
     elif args.mode == "consume-archive":
         if not args.archive or not args.output:
             parser.error("consume-archive requires --archive --output")
-        consume_archive(args.archive.absolute(), args.output.resolve())
+        consume_archive(args.archive.absolute(), args.output.resolve(), web=args.web)
     elif args.mode == "verify":
         verify_sdk(args.sdk.resolve())
     else:

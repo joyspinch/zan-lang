@@ -26,8 +26,8 @@ export const differences = [
   {
     label: 'EXACT NAMESPACE PRUNING',
     title: '源码全透明，按 using 精确裁剪——绝不级联吞并。',
-    description: '标准库与 88 个第一方包均以 .zan 源码形式交付，using X; 只加载精确声明 namespace X; 的文件，不会隐式拖入 X.Y 子命名空间或无关模块。',
-    detail: '即使是包含 213 个 API、5326 个模型的庞大微信 SDK，按 131 个子域隔离后，用哪个接口就只编译哪几十行；--publish 发布档还会自动完成闭世界裁剪、ICF 合并与活跃原生驱动收集。',
+    description: '标准库与 第一方包均以 .zan 源码形式交付，using X; 只加载精确声明 namespace X; 的文件，不会隐式拖入 X.Y 子命名空间或无关模块。',
+    detail: '--publish 发布档还会自动完成闭世界裁剪、ICF 合并与活跃原生驱动收集。',
     source: 'src/compiler/Sema/NamespaceIndex.zan',
     linkLabel: '查看按需裁剪与发布规则',
   },

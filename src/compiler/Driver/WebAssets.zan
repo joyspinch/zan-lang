@@ -1,0 +1,140 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Zan.Compiler.Packaging;
+
+namespace Zan.Compiler.Driver;
+
+// Version only URLs emitted by the HTML/CSS parsers. Hash the published bytes
+// after linking and copying, so --check-only never has to read large assets.
+internal class WebAssets {
+    private HashSet<string> files = new HashSet<string>();
+    private Dictionary<string, string> versions = new Dictionary<string, string>();
+    private List<string> targets = new List<string>();
+    private string marker = "ZAN_WEB_URL_";
+    private string directory;
+
+    public WebAssets(string html, string directory) {
+        while (html.Contains(this.marker)) { this.marker = this.marker + "X"; }
+        this.directory = directory + "/";
+    }
+
+    public void Add(string path) { this.files.Add(path); }
+
+    private string Version(string path) {
+        string value = "";
+        if (this.versions.TryGetValue(path, out value)) { return value; }
+        Sha256 digest = new Sha256();
+        FileStream stream = FileStream.OpenRead(this.directory + path);
+        try {
+            byte[] bytes = new byte[65536];
+            while (true) {
+                int n = stream.ReadInto((nint)bytes, bytes.Length);
+                if (n <= 0) { break; }
+                digest.Update(bytes, 0, n);
+            }
+        } finally { stream.Close(); }
+        value = digest.FinalHex().Substring(0, 16);
+        this.versions[path] = value;
+        return value;
+    }
+
+    private string Local(string url) {
+        string path = url.StartsWith("./") ? url.Substring(2) : url;
+        int hash = path.IndexOf("#");
+        if (hash >= 0) { path = path.Substring(0, hash); }
+        return this.files.Contains(path) ? path : "";
+    }
+
+    public string Reference(string url) {
+        string path = url == "app.css" || url == "./zan-web.js" ? url : this.Local(url);
+        if (path == "") { return url; }
+        string token = this.marker + Convert.ToString(this.targets.Count) + "_";
+        this.targets.Add(path);
+        return WebAssets.Query(url, token);
+    }
+
+    private static string Query(string url, string version) {
+        int hash = url.IndexOf("#");
+        if (hash < 0) { return url + "?v=" + version; }
+        return url.Substring(0, hash) + "?v=" + version + url.Substring(hash);
+    }
+
+    public string Html(string html) {
+        StringBuilder result = new StringBuilder();
+        int pos = 0;
+        while (pos < html.Length) {
+            int start = html.IndexOf(this.marker, pos);
+            if (start < 0) { break; }
+            result.Append(html.Substring(pos, start - pos));
+            int first = start + this.marker.Length;
+            int end = html.IndexOf("_", first);
+            int index = 0;
+            if (end < 0 || !Int32.TryParse(html.Substring(first, end - first), out index) ||
+                index < 0 || index >= this.targets.Count) {
+                throw new Exception("invalid web asset placeholder");
+            }
+            string path = this.targets[index];
+            result.Append(this.Version(path));
+            if (path == "./zan-web.js") { result.Append("&amp;wasm=" + this.Version("app.wasm")); }
+            pos = end + 1;
+        }
+        result.Append(html.Substring(pos));
+        return result.ToString();
+    }
+
+    private static int SkipString(string css, int pos) {
+        int quote = css[pos];
+        pos++;
+        while (pos < css.Length && css[pos] != quote) { pos = pos + (css[pos] == 92 ? 2 : 1); }
+        return pos + 1;
+    }
+
+    // Skip comments and strings (including content: "url(...)"). Leave
+    // external, data and already query-versioned URLs untouched.
+    public string Css(string css) {
+        StringBuilder result = new StringBuilder();
+        int keep = 0;
+        int pos = 0;
+        while (pos < css.Length) {
+            int c = css[pos];
+            if (c == '/' && pos + 1 < css.Length && css[pos + 1] == '*') {
+                int end = css.IndexOf("*/", pos + 2);
+                if (end < 0) { break; }
+                pos = end + 2;
+                continue;
+            }
+            if (c == 34 || c == 39) {
+                pos = WebAssets.SkipString(css, pos);
+                continue;
+            }
+            if ((c != 'u' && c != 'U') || pos + 4 > css.Length || css.Substring(pos, 4).ToLower() != "url(") {
+                pos++;
+                continue;
+            }
+            pos = pos + 4;
+            int close = pos;
+            while (close < css.Length && css[close] != ')') {
+                if (css[close] == 34 || css[close] == 39) { close = WebAssets.SkipString(css, close); }
+                else { close = close + (css[close] == 92 ? 2 : 1); }
+            }
+            if (close >= css.Length) { break; }
+            string arg = css.Substring(pos, close - pos).Trim();
+            string url = arg;
+            if (arg.Length >= 2 && (arg[0] == 34 || arg[0] == 39) && arg[arg.Length - 1] == arg[0]) {
+                url = arg.Substring(1, arg.Length - 2);
+            }
+            string path = this.Local(url);
+            if (path != "") {
+                int offset = css.IndexOf(url, pos);
+                result.Append(css.Substring(keep, offset - keep));
+                result.Append(WebAssets.Query(url, this.Version(path)));
+                keep = offset + url.Length;
+            }
+            pos = close + 1;
+        }
+        result.Append(css.Substring(keep));
+        return result.ToString();
+    }
+}

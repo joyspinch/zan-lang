@@ -137,7 +137,7 @@ def extract_archive(sdk, archive, destination, *, candidate=False):
     return extracted, record
 
 
-def consume_archive(sdk, archive, output):
+def consume_archive(sdk, archive, output, *, web=False):
     cmake = shutil.which("cmake")
     if not cmake:
         raise ValueError("SDK template acceptance requires CMake")
@@ -154,6 +154,8 @@ def consume_archive(sdk, archive, output):
                    "consume", "--sdk", str(extracted), "--output", str(acceptance)]
         subprocess.run(command, check=True, env=env, cwd=output)
         receipt = stage.load(extracted / RECEIPT)
+        if web:
+            receipt["web"] = stage.probe_web(extracted, output, env)
     if stage.identity.required_identity(archive) != record:
         raise ValueError("Windows SDK archive changed during consumption")
     receipt.update(phase="archive-consumed", archive=record)
@@ -262,6 +264,7 @@ def main():
     parser.add_argument("--sdk", type=Path, required=True)
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--output", type=Path, help="New directory for acceptance logs and receipt")
+    parser.add_argument("--web", action="store_true", help="Publish and exercise web-counter from the final ZIP")
     args = parser.parse_args()
     sdk = args.sdk.resolve()
     archive = args.archive.resolve() if args.archive else None
@@ -282,7 +285,7 @@ def main():
     elif args.mode == "accept-bootstrap":
         accept_bootstrap(sdk, args.output.resolve(), archive)
     else:
-        consume_archive(sdk, archive, args.output.resolve())
+        consume_archive(sdk, archive, args.output.resolve(), web=args.web)
     print(f"Windows SDK {args.mode} passed: {archive or sdk}")
 
 

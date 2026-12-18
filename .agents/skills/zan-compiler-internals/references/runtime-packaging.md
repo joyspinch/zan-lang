@@ -169,6 +169,23 @@ b.weakF` 每执行一次泄漏一个对象，stdlib `LinkedList.Remove` 的
 
 ## 四、编译发布与驱动链接（Packaging & Cross-Linking）
 
+**浏览器 DOM 目标与 WASI 命令的生命周期**。`web` 和 `wasm32` 共用
+`wasm32-wasi` triple，但前者的 `main(0, 0)` 只初始化页面，返回后还要处理
+DOM 事件。保持 `WebReactor` 缓存区分、`--no-entry` 和显式导出，避免
+`crt1.o`、静态字段清理或阻塞式消息循环。改动 Web 宿主后通过
+`scripts/build.ps1 -Target cross_sysroots` 更新 `build/wasm32`。验证
+`case_zanc2_web_dom`、`case_zanc2_wasm32_gui_present_smoke`。跨边界的字符串
+使用 UTF-8 字节长度，判空后的 `string?` 和数组仍须按实际负载读取
+`Length`，回归用例为 `case_nullable_reference_length`。
+`WebDocument` 生成字段快照，同一字段共用槽号。`zan_next` 按批返回正数绑定槽、
+负数 GET 请求槽，0 结束该批。`zan_row` 为 -1 时列表传长度，否则传对应行。
+调用下一批前读完 UTF-8，Fetch 回调须在当前批次结束后分派。更改协议时同步
+`Form.zan`、`zan-dom.js`、链接导出和 Web 缓存版本。资源版本按发布后的字节计算，
+模块 URL 中的 `wasm` 参数必须传给实际的 WASM 请求。
+发布 SDK 时，压缩包验收须带 `--web`。本地可用
+`node tests/wasm32/web_sdk.mjs <SDK根目录> _scratch/web-sdk-check`
+验证包内依赖与事件分派，详见 `docs/BUILD_TOOLCHAIN.md`。
+
 37. **驱动运行时打包与 LLVM 模块生命周期顺序**：
    - 动作：驱动 manifest 中的条件依赖符号前缀（如 `WebView`, `Cef` 等）必须在释放 LLVM 模块前预缓存至 `prefix_cache`，禁止在 `zan_irgen_release_llvm` 后调用模块遍历 API。
    - 理由：LLVM 模块销毁后指针置空，再次遍历会导致进程异常崩溃。

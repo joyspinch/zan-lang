@@ -557,10 +557,71 @@ GUI 窗口 HTML 与片段在发布时逐项声明，每项传入 `--embed <文�
 | linux-x64-musl（别名 linux-musl） / linux-arm64-musl | musl 静态 | 容器/服务器单文件 |
 | riscv32（别名 esp32c3） | bare-metal | ESP32-C3/C6；仅 .o 输出 |
 | macos-x64 / macos-arm64 | Apple | macOS |
+| web | wasm32-wasi | 浏览器原生 DOM，`-o` 指定静态站点目录。下节给出完整发布命令。 |
 | wasm32 | WASI | 浏览器/Node；EH 已支持；socket 不支持（清晰报错）；zanc2：`zanc2 app.zan --auto-stdlib --target wasm32 -o app.wasm`（别名即 `wasm32-wasi`，运行时自动从源码编入；GUI/音频程序须用 `build/zanc2`，Stage0 `build/zanc` 的 wasm32 下转检查有缺陷）。浏览器 GUI：`node toolchain/wasm32/web/serve.mjs <含 app.wasm 的目录>` 后打开 `http://localhost:8080/index.html?wasm=app.wasm`（可加 `&fonts=ui.ttf,cjk.otf`）；Worker 支持 OffscreenCanvas + WebGL2 时 2D GUI 与 3D（Render3D / Game / CAD）走 WebGL2（GL 调用编成命令流经 `/dev/zan-gui` 成批交给 Worker，上屏 `transferToImageBitmap`），否则或加 `&webgl=0` 走 CPU；页面必须跨源隔离（`Cross-Origin-Opener-Policy: same-origin` + `Cross-Origin-Embedder-Policy: require-corp`，serve.mjs 已带），否则启动后的输入无法经 SharedArrayBuffer 送达程序 |
 | android-x64 / android-arm64 | bionic API 28+ | 配 --emit-apk 出 APK |
 | ios-arm64 | Apple iOS | iPhone/iPad；配 --emit-ipa 或 -o <app.ipa> 出免证书 Ad-hoc 签名 IPA |
 | ohos-x64 / ohos-arm64 | musl 静态 | OpenHarmony；zanc2 配 --emit-hap 或 -o <app.hap> 出 HAP（libentry.so 为 NAPI 共享库） |
+
+### Web 原生 DOM 发布
+
+使用解压后的 SDK 时，见[跨平台发布与部署指南](../examples/web_counter/README.md)。在源码仓库根目录可直接执行以下命令。
+
+```powershell
+build/zanc examples/web_counter/Counter.zan --auto-stdlib --target web --publish -o dist/web
+python -m http.server 8080 --bind 127.0.0.1 --directory dist/web
+```
+
+打开 `http://localhost:8080/`。把输出目录整体部署到 HTTP(S) 静态站点即可，也可部署在子路径下。服务器按 JavaScript 模块提供 `.js`，建议为 `.wasm` 设置 `application/wasm`。浏览器须支持 ES 模块和 WebAssembly。无需跨源隔离、SharedArrayBuffer、Worker、WebGL 或 Node.js 服务。双击 `file://` 可能受到模块及 fetch 的来源限制。
+
+- `-o` 表示独立目录，默认 `dist/web`。产物含 `index.html`、`app.css`、`zan-web.js`、`app.wasm` 及视图旁 `assets/` 下的公开资源。静态内容可在 WASM 下载前显示。只在 `assets/` 放可公开的文件，其他本地依赖请改为该目录下的相对 URL。重复发布覆盖同名文件，保留目录中的其他文件，部署时宜用干净目录。
+- 在显式输入的 `.zan` 源文件中声明一个继承 `Form` 的页面。支持 `[HtmlView("Page.html")]` 或同名 `.html`，支持完整文档和片段。HTML 同名 `.css` 自动发布，普通 CSS、内嵌 `<style>` 和标准 HTML 由浏览器处理。带 `data-zan-design` 的页面会加载基础主题变量和表单样式。`gui-empty`、`gui-components` 模板和 `examples/web_counter` 可参考。
+- `Main` 调用 `new Page().Show()`，无 `Main` 时自动生成。可用 `OnLoad()` 或 `OnLoad(Form form)` 初始化。`Main` 和事件处理器应及时返回，浏览器主线程接管事件循环。`#if WEB` 可选择浏览器代码，`#if !WEB` 可隔离原生窗口初始化及其 `using`。此目标同时定义 `WASM` 和 `WASI`。
+- `@click="Save"` 等事件连接同一视图类中的无参或单 `string` 参数方法。支持 `click`、`dblclick`、`input`、`change`、`submit`、`focus`、`blur`、`keydown` 和 `keyup`。参数优先取 `data-arg`，否则取按键名称或控件值。输入框回车也触发 `@submit`。事件按编号分派，开发者无需写 JS。
+- `bind="name"` 读写 `string`、`int`、`double`、`bool` 字段。支持原生文本框、选择框、复选框、滑块和 Zan `checkbox`、`switch`、`radio-group`（`data-options` 用 `|` 分隔，绑定选项序号）。单向绑定支持 `:text`、`:class`、`:visible`、`:disabled`、`:checked`、`:value`。支持用作 Zan 标识符的元素 ID 进行 `.Text` 和 `.Visible` 赋值。字符串写入 `textContent` 或 `value`。动态绑定在加载和事件处理后同步，首屏文字请直接写在 HTML 中。
+- `--check-only` 检查视图与事件绑定。`--emit-deps <path>` 包含模板、CSS、资产和 Web 宿主。`web` 使用内置 WASI 工具链生成浏览器模块，`-c`、非可执行文件输出、自定义 sysroot、`--linker clang` 和 `--check-leaks` 不适用。
+- 当前支持单个声明式表单、浏览器异步 GET 和文本列表。任意动态建树、多窗口、完整桌面控件和 CSS 方言、原生文件系统、后台任务调度及 3D 渲染不在此目标的支持范围。依赖 Zan.Gui 绘制和游戏循环的应用继续使用 `--target wasm32` 及其 Canvas 宿主。
+
+#### 增量绑定、请求和列表
+
+同一元素的 `bind` 先写入字段，再运行 `@input` 或 `@change`，最后统一刷新。WASM 比较上次的字段值，只向浏览器传输变化值。同一字段供多个元素使用时只传一次。中文输入法组字期间延迟处理。每次刷新仍要比较已绑定的字段和列表项，大列表建议分页。
+
+```html
+<button @click="Load">加载一条</button>
+<output :text="message"></output>
+<ul :items="entries"><li>尚未加载</li></ul>
+```
+
+在视图文件中导入 `System`、`System.Collections.Generic` 和 `Zan.Gui.Markup.Forms`，在 `Form` 子类内加入以下成员。
+
+```zan
+private List<string> entries = new List<string>();
+private string message = "";
+
+private void Load() {
+    this.message = "正在加载";
+    Form.GetText("assets/news.txt", this.Received);
+}
+
+private void Received(int status, string body) {
+    if (status >= 200 && status < 300) {
+        this.entries.Add(body);
+        this.message = "已加载";
+    } else {
+        this.message = status == 0 ? "网络请求失败" : "HTTP " + Convert.ToString(status);
+    }
+}
+```
+
+`Form.GetText` 在浏览器中发起异步 GET，立即返回。相对地址按页面 URL 解析，跨域遵循 Fetch/CORS。回调收到 HTTP 状态和 UTF-8 文本，包括 4xx、5xx 响应体。网络、跨域或读取失败返回 `0` 和空字符串。多个请求按实际完成顺序回调，每次回调后自动刷新。需要只展示最后一次查询结果时，由应用区分请求。当前 API 采用回调，不提供同步等待、`await`、POST 或二进制响应。
+
+`:items` 用于 `ul` 或 `ol`，字段须为已初始化的 `List<string>`。首轮绑定替换静态占位内容，之后按下标更新 `li`，保留已有节点并在尾部增删。内容只写入 `textContent`，不会解释为 HTML。列表容器的内容交给 `:items` 管理，不要在同一元素上另设 `:text` 或 `.Text`。
+
+#### 发布资源与缓存
+
+发布器按实际输出字节的 SHA-256 前 16 位十六进制字符添加 `?v=`。模块 URL 附带 `wasm` 参数，宿主据此请求 `app.wasm?v=…`。HTML 的 `src`、`href`、`poster` 以及同名 CSS 的 `url(...)` 支持 `assets/`、`./assets/` 下的文件，保留 `#` 片段。已有查询串、外部 URL、`srcset`、内嵌样式和代码里的请求地址由作者管理。
+
+建议让 `index.html` 每次重新验证，CDN 缓存键包含完整查询串。文件名固定，版本参数无法找回已被覆盖的旧文件。应整体切换目录，需长期保留历史版本时为各版使用独立路径。
 
 ## 4. 环境变量
 
@@ -757,8 +818,8 @@ python3 scripts/zanc2_diff_gate.py --zanc build/zanc.exe --zanc2 build/zanc2.exe
 | `--export-map <文件>` | 无 | 独立原生共享库使用显式 `[Export("符号名")]`，关闭隐式 `类型_方法` 导出。传入目标链接器的原生清单，Windows 用 `.def`，ELF 用 version script，Apple 用带前导下划线的 exported symbols list。示例见 `scripts/build_pure_zan_drivers.ps1` |
 | `--emit <kind>` | `exe` | 产物类型：`exe` \| `obj` \| `ll` \| `bc` \| `lib` \| `dll` |
 | `--entry <file>` | 自动 | 显式指定入口源文件（覆盖目录 `zan.proj` 里的 `entry`） |
-| `--target <alias\|triple>` | 宿主目标 | 交叉编译目标别名或 LLVM triple（如 `win-x64`、`linux-arm64`、`macos-arm64`、`wasm32`） |
-| `--list-targets` | — | 列出全部支持的商用交叉编译目标（`win-x64`/`win-arm64`/`linux-x64`/`linux-x64-musl`/`linux-arm64`/`linux-arm64-musl`/`macos-x64`/`macos-arm64`/`wasm32`/`wasm32-wasi`/`android-arm64`/`ios-arm64`/`ohos-arm64`） |
+| `--target <alias\|triple>` | 宿主目标 | 交叉编译目标别名或 LLVM triple（如 `win-x64`、`linux-arm64`、`macos-arm64`、`wasm32`、`web`） |
+| `--list-targets` | — | 列出全部支持的商用交叉编译目标（`win-x64`/`win-arm64`/`linux-x64`/`linux-x64-musl`/`linux-arm64`/`linux-arm64-musl`/`macos-x64`/`macos-arm64`/`wasm32`/`wasm32-wasi`/`web`/`android-arm64`/`ios-arm64`/`ohos-arm64`） |
 | `--cpu <mcpu>` | 目标默认 | 覆盖 LLVM 目标 CPU 型号（如 `generic`、`x86-64-v3`、`apple-m1`） |
 | `--sysroot <dir>` | — | 传递给链接驱动的目标 sysroot 目录 |
 | `--linker <mode>` | `auto` | 链接器驱动模式：`auto`（Windows x64 优先捆绑 `ld.lld` + `mingw/lib`） \| `lld` \| `clang` |

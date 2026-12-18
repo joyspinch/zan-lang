@@ -48,6 +48,22 @@ python -B tests/driver_platform/runtime_bundle.py --zanc build/zanc.exe --matrix
 
 macOS/Linux 可用 `cmake --build build --target pure_zan_runtime` 或 `scripts/build_pure_zan_rt.sh all`。`build/pure-zan-rt/<目标>/zan-runtime.sha256` 记录目标信息和应用所需的对象与归档。只分发清单及其中列出的文件。归档成员的中间对象无需分发。`--runtime-dir` 只校验清单和产物的一致性，不验证发行方签名。切换编译器或修改运行时后应重建。详见 [CLI](ZANC_CLI.md)。
 
+## SDK 的 Web 发布验收
+
+用户发布网页的步骤见[计数器指南](../examples/web_counter/README.md)。维护 SDK 时，改动 `toolchain/wasm32/web/` 后运行 `pwsh -File scripts/build.ps1 -Target cross_sysroots`，在 Linux 或 macOS 可用 `cmake --build build --target cross_sysroots`。Windows 暂存前会检查 WASI 库及 `Form.zan`、`zan-dom.js`、`zan-dom.css`，旧宿主会被拒绝。单独验证 `--target wasm32` 无法覆盖 DOM 事件。
+
+`.github/workflows/release.yml` 在上传前用 `sdk_windows_archive.py consume` 或 `sdk_stage_manifest.py consume-archive` 加 `--web` 验收最终压缩包。验收机需安装 Node.js 20 或更高版本。检查结果保存在 `build/test-out/release-sdk-consumption/web.json`，成功时 `sdk-consumption.json` 记录日志与 WASM 摘要。Node 只用于测试。
+
+本地已有解压目录时，可从仓库根目录运行以下命令。第二个参数须是尚不存在的独立目录。
+
+```sh
+node tests/wasm32/web_sdk.mjs <SDK根目录> _scratch/web-sdk-check
+```
+
+该测试从包内编译 `examples/web_counter`，检查依赖清单没有引用包外文件，按实际文件的 SHA-256 核对 CSS、JS、WASM 与图片的版本参数，再用模拟 DOM 执行生成的 JS 和 WASM，验证点击、中文输入和禁用状态。Windows 还会从独立项目通过 MCP 读取示例。
+
+验收还会提取包内示例指南中的 HTML 和 Zan 代码块，生成临时页面，用 SDK 编译并执行异步 GET 和列表更新。仓库内的 `case_zanc2_web_dom` 另验增量读取次数、输入法、列表节点复用、请求乱序完成和失败分支。正式上线前仍应通过 HTTP(S) 在目标浏览器验证加载和布局，检查 CDN 转发并区分完整的查询串。
+
 ## Linux 静态交叉运行时
 
 `linux-x64` 与 `linux-musl` 使用 `toolchain/linux-musl/`，ARM64 使用 `linux-arm64/`。保留 `linux-riscv64/` 系统库，现有编译器没有 Linux RISC-V 64 目标。`llvm-ar` 依次在 zanc 同目录、clang 同目录、`$ZAN_LLVM_ROOT/bin`、PATH 查找。缺少所需归档工具时构建失败。

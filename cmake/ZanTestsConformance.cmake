@@ -1211,20 +1211,6 @@ add_test(NAME policy_http_media
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 set_tests_properties(policy_http_media PROPERTIES TIMEOUT 120)
 
-# SDK clients must expose one policy injection surface across MP, Work, V2,
-# and legacy media/payment paths; this smoke stays offline and avoids generated
-# API network calls.
-add_test(NAME policy_sdk_wechat
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_zanc2_tool_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/sdk/wechat_policy.zan
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/sdk/wechat_policy.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/policy_sdk_wechat${_exe_ext}
-    -DSTDLIB_STAMP=${_stdlib_stamp}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(policy_sdk_wechat PROPERTIES TIMEOUT 120)
-
-
 # Gui cases used to pass --driver-dir at the C zan_gui build output; the GUI
 # runtime is pure Zan now, so both spellings stay empty (kept so call sites
 # that append them need no change).
@@ -2251,6 +2237,10 @@ if(ZAN_NODE_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/toolchain/wasm32/libc.a"
               --wasm-node "${ZAN_NODE_EXECUTABLE}")
     set_tests_properties(compiler_wasm32_runtime_bundle PROPERTIES TIMEOUT 300 LABELS "full;standard")
   endif()
+  add_test(NAME case_zanc2_web_dom
+    COMMAND "${ZAN_NODE_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/wasm32/web_dom.mjs"
+      "${_zanc2_tool_compiler}" "${CMAKE_BINARY_DIR}/cases/case_zanc2_web_dom")
+  set_tests_properties(case_zanc2_web_dom PROPERTIES TIMEOUT 300)
   add_test(NAME case_zanc2_wasm32_cast_rtti
     COMMAND ${CMAKE_COMMAND}
       -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
@@ -2458,7 +2448,7 @@ set_tests_properties(conformance_nsresolve_ancestor PROPERTIES TIMEOUT 120)
 #      (Json.Serialize) cannot resolve there. The case's own unreferenced
 #      JsonBoom package keeps parent-side non-interference covered; the
 #      child-isolation behavior stays pinned by the repo's own packages
-#      (Zan.Mvc/Zan.Gui/Zan.Sdk.Jd all carry Json.Serialize calls), which
+#      (Zan.Mvc and Zan.Gui both carry Json.Serialize calls), which
 #      poisoned every such compile pre-fix. ----
 add_test(NAME conformance_gen_pkg_isolation
   COMMAND ${CMAKE_COMMAND}

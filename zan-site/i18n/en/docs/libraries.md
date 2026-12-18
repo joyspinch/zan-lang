@@ -6,7 +6,7 @@ Reviewed **2026-12-09**. Package availability, maturity and native dependencies 
 
 1. **Compiler builtins.** Some operations on `string`, `Console`, `List<T>`, `Dictionary<K,V>`, `StringBuilder`, `Task` and `Span<T>` live in the compiler. A missing file in `stdlib/` does not mean a feature is absent.
 2. **Core source library.** The SDK supplies `.zan` sources for I/O, threading, diagnostics, interop and Vector128/256 operations.
-3. **Packages.** Install optional functionality separately. A `System.*` declaration can come from a package. `using X;` selects files declaring exactly `namespace X;`, not `X.Y`. The WeChat SDK uses this separation to isolate business domains.
+3. **Packages.** Install optional functionality separately. A `System.*` declaration can come from a package. `using X;` selects files declaring exactly `namespace X;`, not `X.Y`.
 
 ## Package and namespace reference
 
@@ -66,7 +66,7 @@ Combine `Zan.Office.Collab` with `Zan.Office.Collab.Net` for real-time collabora
 
 `Zan.Ai` supplies model clients, tools and retrieval. It is distinct from the [coding assistant workflow](ai.md). `Zan.Game` separates fixed-step simulation from rendering. Add the relevant gameplay module or `Zan.Resources` for asset bundles.
 
-`Zan.Sdk.Core` supplies shared transport for integrations such as WeChat, Taobao, Ocean Engine, JD, Jushuitan, Hikvision and Steam. Other packages cover cryptography, object storage, Web3, updates and Lua scripting.
+`Zan.Sdk.Core` supplies shared transport for the Hikvision and Steam integrations. Other packages cover cryptography, object storage, Web3, updates and Lua scripting.
 
 ## How to select a package
 

@@ -1,0 +1,192 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Driver;
+
+// The Web target consumes the same view declaration as GUI AOT. Resolve the
+// declaration before Sema so the generated partial participates in normal
+// type checking, reachability and ARC. No desktop UI package is linked.
+internal class WebPublisher {
+    public string DirectoryPath;
+    private string host;
+    private string htmlPath;
+    private string cssPath;
+    private string page;
+    private string css;
+    private WebAssets urls;
+    private List<string> assets = new List<string>();
+    private string assetDir;
+    private string viewName;
+    private string viewNamespace;
+    private int viewId = -1;
+    private bool hasMain;
+
+    public static void ProvideNamespaces(HashSet<string> names) {
+        names.Add("Zan.Gui");
+        names.Add("Zan.Gui.Widget");
+        names.Add("Zan.Gui.Markup");
+        names.Add("Zan.Gui.Markup.Forms");
+    }
+
+    private void FindView(AstArena arena, StringInterner names, int parent, string ns) {
+        for (int i = 0; i < arena.ChildCount(parent); i++) {
+            int id = arena.GetChild(parent, i);
+            AstNode node = arena.GetNode(id);
+            if (node.Kind == AstKind.Namespace) {
+                string next = (ns == "" ? "" : ns + ".") + names.Get(node.NameId);
+                if ((node.Flags & AstFlags.FileScoped()) != 0) { ns = next; }
+                else { this.FindView(arena, names, id, next); }
+                continue;
+            }
+            if (node.Kind != AstKind.ClassDecl) { continue; }
+            for (int j = 0; j < node.ListLen; j++) {
+                AstNode m = arena.GetNode(arena.GetChild(id, j));
+                if (m.Kind == AstKind.MethodDecl && names.Get(m.NameId) == "Main" && (m.Flags & AstFlags.Static()) != 0) { this.hasMain = true; }
+            }
+            if (arena.ChildCount(node.B) == 0) { continue; }
+            string baseName = names.Get(arena.GetNode(arena.GetChild(node.B, 0)).NameId);
+            if (baseName != "Form" && baseName != "Zan.Gui.Markup.Forms.Form") { continue; }
+            if (this.viewId >= 0) { throw new Exception("web supports one Form per page"); }
+            this.viewId = id;
+            this.viewName = names.Get(node.NameId);
+            this.viewNamespace = ns;
+            this.htmlPath = this.viewName + ".html";
+            for (int a = 0; a < arena.ChildCount(node.C); a++) {
+                int attrId = arena.GetChild(node.C, a);
+                AstNode attr = arena.GetNode(attrId);
+                string key = names.Get(attr.NameId);
+                if (key != "HtmlView" && key != "HtmlViewAttribute") { continue; }
+                if (attr.ListLen == 0) { continue; }
+                AstNode arg = arena.GetNode(arena.GetChild(attrId, 0));
+                if (arg.Kind != AstKind.LitString) { throw new Exception("HtmlView requires a literal HTML path"); }
+                this.htmlPath = names.Get(arg.NameId);
+            }
+            node.Flags = node.Flags | AstFlags.Partial();
+            arena.SetNode(id, node);
+        }
+    }
+
+    private void CollectAssets(string dir) {
+        if (File.IsReparsePoint(dir)) { throw new Exception("linked asset directory: " + dir); }
+        List<string> files = Directory.GetFiles(dir, "*", false);
+        for (int i = 0; i < files.Count; i++) {
+            if (File.IsReparsePoint(files[i])) { throw new Exception("linked asset: " + files[i]); }
+            this.assets.Add(CompilerPath.NormPath(files[i]));
+        }
+        List<string> dirs = Directory.GetDirectories(dir, "*", false);
+        for (int i = 0; i < dirs.Count; i++) { this.CollectAssets(dirs[i]); }
+    }
+
+    private void CheckDestination(string path) {
+        if (File.IsReparsePoint(path) || Directory.Exists(path)) {
+            throw new Exception("expected an ordinary output file: " + path);
+        }
+    }
+
+    private void Inject(string path, string text, SourceMap map, StringInterner names, DiagEngine diag,
+        TargetSpec target, Parser parser, List<int> roots) {
+        int fid = map.AddFile(path, text);
+        Lexer lexer = new Lexer(fid, text, names, diag, target);
+        roots.Add(parser.ParseUnit(fid, lexer.Tokenize()));
+    }
+
+    public void Generate(AstArena arena, StringInterner names, SourceMap map, List<int> roots,
+        List<string> entries, TargetSpec target, DiagEngine diag, Parser parser, string output) {
+        try {
+            HashSet<string> inputs = new HashSet<string>();
+            for (int i = 0; i < entries.Count; i++) { inputs.Add(CompilerPath.CanonicalKey(entries[i])); }
+            for (int i = 0; i < roots.Count; i++) {
+                SourceFile file = map.GetFile(arena.GetNode(roots[i]).Span.FileId);
+                if (file != null && inputs.Contains(CompilerPath.CanonicalKey(file.Path))) {
+                    this.FindView(arena, names, roots[i], "");
+                }
+            }
+            if (this.viewId < 0) { throw new Exception("expected an HTML view class deriving from Form in the input sources"); }
+            AstNode view = arena.GetNode(this.viewId);
+            SourceFile source = map.GetFile(view.Span.FileId);
+            if (source == null) { throw new Exception("missing web view source"); }
+            string dir = Path.GetDirectoryName(source.Path);
+            this.htmlPath = CompilerPath.NormPath(Path.Combine(dir, this.htmlPath));
+            if (!this.htmlPath.ToLower().EndsWith(".html") || !File.Exists(this.htmlPath)) {
+                throw new Exception("missing HTML view: " + this.htmlPath);
+            }
+            dir = Path.GetDirectoryName(this.htmlPath);
+            this.DirectoryPath = CompilerPath.TrimTrailingSlash(CompilerPath.NormPath(output == "" ? "dist/web" : output));
+            string dest = CompilerPath.CanonicalKey(this.DirectoryPath);
+            this.assetDir = CompilerPath.NormPath(Path.Combine(dir, "assets"));
+            string src = CompilerPath.CanonicalKey(dir);
+            if (dest == src || (dest + "/").StartsWith(CompilerPath.CanonicalKey(this.assetDir) + "/") ||
+                (src + "/").StartsWith(dest + "/assets/")) {
+                throw new Exception("choose a separate web output directory outside the source assets");
+            }
+            if (File.Exists(this.DirectoryPath)) { throw new Exception("expected an output directory: " + this.DirectoryPath); }
+            this.CheckDestination(this.DirectoryPath + "/index.html");
+            this.CheckDestination(this.DirectoryPath + "/app.wasm");
+            this.CheckDestination(this.DirectoryPath + "/app.wasm.o");
+            this.CheckDestination(this.DirectoryPath + "/app.css");
+            this.CheckDestination(this.DirectoryPath + "/zan-web.js");
+            if (Directory.Exists(this.assetDir)) { this.CollectAssets(this.assetDir); }
+            this.cssPath = this.htmlPath.Substring(0, this.htmlPath.Length - 5) + ".css";
+            this.css = File.Exists(this.cssPath) ? File.ReadAllText(this.cssPath) : "";
+            this.host = RuntimeLocator.FindWasiSysroot() + "/web/";
+            if (!File.Exists(this.host + "Form.zan") || !File.Exists(this.host + "zan-dom.js") || !File.Exists(this.host + "zan-dom.css")) {
+                throw new Exception("missing Web runtime in " + this.host + " (rebuild cross_sysroots)");
+            }
+            string html = File.ReadAllText(this.htmlPath);
+            this.urls = new WebAssets(html, this.DirectoryPath);
+            for (int i = 0; i < this.assets.Count; i++) {
+                this.urls.Add("assets" + this.assets[i].Substring(this.assetDir.Length));
+            }
+            WebDocument doc = new WebDocument(arena, names, this.viewId, this.urls);
+            this.page = doc.Render(html, Path.GetFileName(this.cssPath));
+            if (this.page.Contains("data-zan-design")) {
+                this.css = File.ReadAllText(this.host + "zan-dom.css") + "\n" + this.css;
+            }
+            string generated = doc.Source(this.viewName, this.viewNamespace, this.hasMain);
+            this.Inject(this.host + "Form.zan", File.ReadAllText(this.host + "Form.zan"), map, names, diag, target, parser, roots);
+            this.Inject("<web.generated.zan>", generated, map, names, diag, target, parser, roots);
+        } catch (Exception e) {
+            diag.Error("D0011", "web: " + e.Message, this.viewId >= 0 ? arena.GetNode(this.viewId).Span : SourceSpan.Invalid());
+        }
+    }
+
+    public List<string> Dependencies(List<string> sources) {
+        List<string> result = new List<string>();
+        for (int i = 0; i < sources.Count; i++) { result.Add(sources[i]); }
+        result.Add(this.htmlPath);
+        if (File.Exists(this.cssPath)) { result.Add(this.cssPath); }
+        result.Add(this.host + "Form.zan");
+        result.Add(this.host + "zan-dom.js");
+        result.Add(this.host + "zan-dom.css");
+        for (int i = 0; i < this.assets.Count; i++) { result.Add(this.assets[i]); }
+        return result;
+    }
+
+    public bool Publish(DiagEngine diag) {
+        try {
+            string dir = this.DirectoryPath + "/";
+            for (int i = 0; i < this.assets.Count; i++) {
+                string src = this.assets[i];
+                string dest = dir + "assets" + src.Substring(this.assetDir.Length);
+                this.CheckDestination(dest);
+                string parent = Path.GetDirectoryName(dest);
+                while (parent.Length >= dir.Length) {
+                    if (File.IsReparsePoint(parent)) { throw new Exception("linked output directory: " + parent); }
+                    parent = Path.GetDirectoryName(parent);
+                }
+                Directory.CreateDirectory(Path.GetDirectoryName(dest));
+                File.Copy(src, dest);
+            }
+            File.Copy(this.host + "zan-dom.js", dir + "zan-web.js");
+            File.WriteAllText(dir + "app.css", this.urls.Css(this.css));
+            File.WriteAllText(dir + "index.html", this.urls.Html(this.page));
+            return true;
+        } catch (Exception e) {
+            diag.Error("K0002", "web: " + e.Message, SourceSpan.Invalid());
+            return false;
+        }
+    }
+}

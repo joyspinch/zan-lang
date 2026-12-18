@@ -29,6 +29,7 @@ public class CompilerPipeline {
     private bool logVerbose;
     private bool quietStdout;
     private bool mobilePackage;
+    private WebPublisher web;
     private List<string> entryFiles;
     private List<string> sourceFiles;
     private List<string> genWorkDirs;
@@ -98,6 +99,14 @@ public class CompilerPipeline {
             return this.Fail(1);
         }
         this.mobilePackage = MobilePostLink.Wanted(opts);
+        if (this.target.IsWeb) {
+            if (opts.EmitKind != "exe" || opts.CompileOnly || opts.EmitIrStdout || opts.Linker == "clang" ||
+                opts.Sysroot.Length > 0 || this.mobilePackage || opts.NoPrelude || opts.CheckLeaks) {
+                this.diag.Error("D0005", "--target web requires an executable with the bundled WASI toolchain and page lifetime (no --check-leaks)", SourceSpan.Invalid());
+                return this.Fail(1);
+            }
+            this.web = new WebPublisher();
+        }
         if (this.mobilePackage) {
             string mobileErr = "";
             if (!MobilePostLink.Validate(opts, this.target, out mobileErr)) {
@@ -197,7 +206,9 @@ public class CompilerPipeline {
         }
 
         if (opts.EmitDepsPath != null && opts.EmitDepsPath.Length > 0) {
-            CompilerPipeline.EmitDependencies(opts.EmitDepsPath, this.sourceFiles);
+            List<string> deps = this.sourceFiles;
+            if (this.web != null) { deps = this.web.Dependencies(deps); }
+            CompilerPipeline.EmitDependencies(opts.EmitDepsPath, deps);
         }
 
         // 4. MIR lowering and verification/optimization passes.
@@ -329,6 +340,12 @@ public class CompilerPipeline {
             this.metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(this.totalStart);
             if (!opts.DumpTokens && opts.DumpAst) { FrontendDumper.DumpAstUnits(this.arena, this.interner, this.unitRoots); }
             return CompileResult.Ok("", "", "", MirOptStats.Zero(), this.diag.WarningCount(), this.metrics);
+        }
+
+        if (this.web != null) {
+            this.web.Generate(this.arena, this.interner, this.sourceMap, this.unitRoots, this.entryFiles,
+                this.target, this.diag, parser, opts.OutputPath);
+            if (this.diag.HasErrors()) { return this.Fail(1); }
         }
 
         // Metadata and zmod exports classify declarations by generator package
@@ -503,7 +520,7 @@ public class CompilerPipeline {
         string emitKind = (opts.EmitKind != null && opts.EmitKind.Length > 0) ? opts.EmitKind : "exe";
         // Bare metal has no OS to link an executable against: the firmware build links the object.
         if (this.target.IsBareMetal && (emitKind == "exe" || emitKind == "dll" || emitKind == "lib")) { emitKind = "obj"; }
-        string outPath = CompilerPipeline.ResolveOutputPath(opts, this.target, emitKind);
+        string outPath = this.web != null ? this.web.DirectoryPath + "/app.wasm" : CompilerPipeline.ResolveOutputPath(opts, this.target, emitKind);
         CompilerPipeline.EnsureParentDirectory(outPath);
         if (opts.EmitIrPath != null && opts.EmitIrPath.Length > 0) {
             CompilerPipeline.EnsureParentDirectory(opts.EmitIrPath);
@@ -592,6 +609,7 @@ public class CompilerPipeline {
             cgOpts.EmitBcPath = emitBcOnly ? outPath : "";
             cgOpts.VerifyModule = true;
             cgOpts.EmitDebugInfo = opts.EmitDebugInfo;
+            cgOpts.WebReactor = this.target.IsWeb;
             cgOpts.CheckLeaks = opts.CheckLeaks;
             cgOpts.ArcGuard = opts.ArcGuard;
             cgOpts.StrictRuntime = opts.StrictRuntime;
@@ -763,7 +781,9 @@ public class CompilerPipeline {
             return this.Fail(1);
         }
 
-        if (this.mobilePackage) {
+        if (this.web != null) {
+            if (!this.web.Publish(this.diag)) { return this.Fail(1); }
+        } else if (this.mobilePackage) {
             // Driver libraries travel inside the package instead of next to the output.
             string pkgErr = "";
             List<string> pkgWarnings = new List<string>();
@@ -1053,6 +1073,9 @@ public class CompilerPipeline {
         }
 
         ModuleLoader loader = new ModuleLoader(target, opts != null ? opts.Defines : null);
+        if (target.IsWeb) {
+            WebPublisher.ProvideNamespaces(loader.ProvidedNamespaces);
+        }
         loader.NoPullInFilter = opts != null && opts.NoPullInFilter;
         // Keep a bounded snapshot across header, reference and parser scans. The
         // index and all unselected text die when resolution returns.

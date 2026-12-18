@@ -96,7 +96,7 @@ byte[] out = w.Save(doc);
 |---|---|---|
 | 开关（bold/italic/strike/pageBreakBefore） | `DocTriState.Inherit` | `On` / `Off`（显式关可覆盖样式的开） |
 | 字符串（jc/underline/highlight/styleId/rStyle/字体） | `""` | 原文（underline 保留 val 原文："none" 是显式无下划线） |
-| 数值（szHalf/before/after/line/ind*/firstLine/hanging/ilvl） | `0` | 原值 |
+| 数值（szHalf/line/ind*/firstLine/hanging/ilvl） | `0` | 原值 |
 | 编号组（numId） | `-1` | 0=显式脱离编号；≥1=编号组 |
 | 颜色（color） | `Argb.None()` | `Argb`（docx 不承载 alpha，写侧只出 RRGGBB） |
 
@@ -239,9 +239,7 @@ string error;  List<string> warnings
   `w:noBreakHyphen` → U+2011 文本。
 - **表格级格式**（tblPr：边框/底纹/对齐/宽）与行属性（trPr）不建模；嵌套表格
   递归解析（深度帽 8）但样式不参与表格样式链。
-- **显式 0 与未设置不分**（before/after/ind）：样式里 `<w:spacing w:before="0"/>`
-  这类"抵消 docDefaults"的写法合并时会被基底覆盖——需要时加显式集合标志位
-  （字段尾部追加，不破坏现有消费方）。
+- 段前、段后距离用 `beforeSpecified` 和 `afterSpecified` 区分显式零与继承。缩进仍以零表示未设置。
 - **szCs/bCs/iCs**（复杂脚本变体）忽略；`color val="auto"` 按未设置处理。
 - **段落内 sectPr**（分节符）只读 body 级一处；多节文档的节属性 v1 丢弃。
 - 段落标记的 rPr（¶ 格式）忽略。
