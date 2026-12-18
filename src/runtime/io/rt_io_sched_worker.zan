@@ -9,7 +9,9 @@ static partial class IoSched {
     public static void CoSchedInit() {
         if (s_coInited == 0) {
             IoPlat.MutexInit(NativeMemory.AddressOf(ref s_coLock));
-            IoPlat.MutexInit(NativeMemory.AddressOf(ref s_injLock));
+            for (int si = 0; si < ZAN_INJ_SHARDS; si++) {
+                IoPlat.MutexInit(InjShardAt(si) + (nint)INJ_SH_LOCK);
+            }
             s_coInited = 1;
         }
         int nw = ComputeWorkerCount();
@@ -35,17 +37,24 @@ static partial class IoSched {
         Atomic.Store(ref s_timerPumpedUs, 0L, MemoryOrder.Release);
         Atomic.Store(ref s_timerNextMs, -1L, MemoryOrder.Release);
 
-        IoPlat.MutexLock(NativeMemory.AddressOf(ref s_injLock));
-        while (s_injHead != (nint)0) {
-            nint n = s_injHead;
-            s_injHead = NativeMemory.AsRef<nint>((n) + (nint)(ND_NEXT));
-            NativeMemory.AsRef<nint>((n) + (nint)(ND_NEXT)) = s_injFree;
-            s_injFree = n;
+        for (int si = 0; si < ZAN_INJ_SHARDS; si++) {
+            nint sh = InjShardAt(si);
+            IoPlat.MutexLock(sh + (nint)INJ_SH_LOCK);
+            nint head = NativeMemory.AsRef<nint>(sh + (nint)INJ_SH_HEAD);
+            while (head != (nint)0) {
+                nint n = head;
+                head = NativeMemory.AsRef<nint>(n + (nint)ND_NEXT);
+                NativeMemory.AsRef<nint>(n + (nint)ND_NEXT) = NativeMemory.AsRef<nint>(sh + (nint)INJ_SH_FREE);
+                NativeMemory.AsRef<nint>(sh + (nint)INJ_SH_FREE) = n;
+            }
+            NativeMemory.AsRef<nint>(sh + (nint)INJ_SH_HEAD) = (nint)0;
+            NativeMemory.AsRef<nint>(sh + (nint)INJ_SH_TAIL) = (nint)0;
+            NativeMemory.AsRef<int>(sh + (nint)INJ_SH_LEN) = 0;
+            IoPlat.MutexUnlock(sh + (nint)INJ_SH_LOCK);
         }
-        s_injTail = (nint)0;
+        Atomic.Store(ref s_injMask, 0U, MemoryOrder.Release);
         Atomic.Store(ref s_injLen, 0, MemoryOrder.Release);
         Atomic.Store(ref s_injPushExt, 0, MemoryOrder.Release);
-        IoPlat.MutexUnlock(NativeMemory.AddressOf(ref s_injLock));
 
         for (int i = 0; i < s_coWorkers; i++) {
             nint w = WorkerAt(i);
@@ -437,14 +446,14 @@ static partial class IoSched {
         if (Atomic.LoadAt<int>(w + (nint)WK_BGGEN, MemoryOrder.Acquire) != poolGen || poolGen == 0)
             return;
         if (Atomic.FetchAdd(ref s_poolOut, -1, MemoryOrder.AcqRel) != 1) return;
-        IoPlat.MutexLock(NativeMemory.AddressOf(ref s_injLock));
+        IoPlat.MutexLock(NativeMemory.AddressOf(ref s_coLock));
         if (Atomic.Load(ref s_injLen, MemoryOrder.SeqCst) > 0) {
-            IoPlat.MutexUnlock(NativeMemory.AddressOf(ref s_injLock));
+            IoPlat.MutexUnlock(NativeMemory.AddressOf(ref s_coLock));
             PoolStartBackground();
             return;
         }
         Atomic.Store(ref s_poolLive, 0, MemoryOrder.Release);
-        IoPlat.MutexUnlock(NativeMemory.AddressOf(ref s_injLock));
+        IoPlat.MutexUnlock(NativeMemory.AddressOf(ref s_coLock));
     }
 
     static void WorkerMain(int workerIdx) {
@@ -580,9 +589,9 @@ static partial class IoSched {
         if (made < w) {
             int diff = w - made;
             if (Atomic.FetchAdd(ref s_poolOut, -diff, MemoryOrder.AcqRel) == diff) {
-                IoPlat.MutexLock(NativeMemory.AddressOf(ref s_injLock));
+                IoPlat.MutexLock(NativeMemory.AddressOf(ref s_coLock));
                 Atomic.Store(ref s_poolLive, 0, MemoryOrder.Release);
-                IoPlat.MutexUnlock(NativeMemory.AddressOf(ref s_injLock));
+                IoPlat.MutexUnlock(NativeMemory.AddressOf(ref s_coLock));
             }
         }
     }

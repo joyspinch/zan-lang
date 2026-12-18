@@ -1126,14 +1126,99 @@ static class RtTimerTask {
     // 每个子 entry 持有下一兄弟（E_NEXT/INC）与父亲（E_PARENT/INC）。
     // 全部链接以 (frame, incarnation) 双要素校验，退化节点由遍历方惰性摘除。
 
-    // 结构化取消传播的最大树深度（防护；超出即停止下行，本层照样取消）。
-    const int CANCEL_MAX_DEPTH = 64;
-    // 单层兄弟展开上限（防护，避免病态环把传播拖死）。
-    const int CANCEL_MAX_SIBLINGS = 256;
+    // 迭代工作队列式结构化取消传播：无固定深度/兄弟数截断，inline 栈缓冲（21 项×24B）+ 堆自动扩容，
+    // 以 TaskCapacityBound()*2+64 作为病态环安全上界。
+    const ulong CANCEL_WORK_ITEM_BYTES = 24UL;
+    const ulong CANCEL_INLINE_CAP = 21UL; // 21 * 24 = 504 <= 512 (Buf512)
+
+    static void CancelWorkPush(ref nint buf, ref ulong sp, ref ulong cap, ref nint heapBuf,
+                               nint frame, ulong inc, ulong followNext) {
+        if (frame == (nint)0) return;
+        if (sp >= cap) {
+            ulong nextCap = cap * 2UL;
+            if (nextCap < cap || nextCap > RtAbi.SIZE_MAX_U64 / CANCEL_WORK_ITEM_BYTES) return;
+            nint nb = (nint)0;
+            if (heapBuf == (nint)0) {
+                nb = RtPlat.CMalloc(nextCap * CANCEL_WORK_ITEM_BYTES);
+                if (nb == (nint)0) return;
+                RtPlat.CMemcpy(nb, buf, sp * CANCEL_WORK_ITEM_BYTES);
+            } else {
+                nb = RtPlat.CRealloc(heapBuf, nextCap * CANCEL_WORK_ITEM_BYTES);
+                if (nb == (nint)0) return;
+            }
+            heapBuf = nb;
+            buf = nb;
+            cap = nextCap;
+        }
+        nint slot = buf + (nint)((long)(sp * CANCEL_WORK_ITEM_BYTES));
+        NativeMemory.Write<ulong>(slot, (ulong)frame);
+        NativeMemory.Write<ulong>(slot + (nint)8, inc);
+        NativeMemory.Write<ulong>(slot + (nint)16, followNext);
+        sp++;
+    }
+
+    static void CancelIterative(nint edgeChild, ulong edgeInc, nint head, ulong headInc) {
+        if (edgeChild == (nint)0 && head == (nint)0) return;
+        Buf512 inlineBuf = new Buf512();
+        nint buf = NativeMemory.AddressOf(ref inlineBuf);
+        nint heapBuf = (nint)0;
+        ulong cap = CANCEL_INLINE_CAP;
+        ulong sp = 0UL;
+        CancelWorkPush(ref buf, ref sp, ref cap, ref heapBuf, head, headInc, 1UL);
+        CancelWorkPush(ref buf, ref sp, ref cap, ref heapBuf, edgeChild, edgeInc, 0UL);
+        ulong maxVisits = TaskCapacityBound() * 2UL + 64UL;
+        ulong visits = 0UL;
+        while (sp > 0UL && visits < maxVisits) {
+            visits++;
+            sp--;
+            nint slot = buf + (nint)((long)(sp * CANCEL_WORK_ITEM_BYTES));
+            nint frame = (nint)NativeMemory.Read<ulong>(slot);
+            ulong inc = NativeMemory.Read<ulong>(slot + (nint)8);
+            ulong followNext = NativeMemory.Read<ulong>(slot + (nint)16);
+            nint csh = ShardOf(frame);
+            TaskLock(csh);
+            nint c = TaskFrame(csh, frame);
+            if (c == (nint)0 || NativeMemory.Read<ulong>(c + (nint)TaskOff.E_INC) != inc) {
+                TaskUnlock(csh);
+                continue;
+            }
+            nint next = (nint)0;
+            ulong nextInc = 0UL;
+            if (followNext != 0UL) {
+                next = NativeMemory.Read<nint>(c + (nint)TaskOff.E_NEXT);
+                nextInc = NativeMemory.Read<ulong>(c + (nint)TaskOff.E_NEXT_INC);
+            }
+            nint cEdge = (nint)0;
+            ulong cEdgeInc = 0UL;
+            nint cHead = (nint)0;
+            ulong cHeadInc = 0UL;
+            if (NativeMemory.Read<nint>(c + (nint)TaskOff.E_RETIRE) == (nint)0) {
+                nint cancelPtr = NativeMemory.Read<nint>(c + (nint)TaskOff.E_CANCEL);
+                if (cancelPtr != (nint)0) {
+                    Atomic.StoreAt<int>(cancelPtr, 1, MemoryOrder.Release);
+                }
+                cEdge = NativeMemory.Read<nint>(c + (nint)TaskOff.E_CHILD);
+                cEdgeInc = NativeMemory.Read<ulong>(c + (nint)TaskOff.E_CHILD_INC);
+                cHead = NativeMemory.Read<nint>(c + (nint)TaskOff.E_LIST_HEAD);
+                cHeadInc = NativeMemory.Read<ulong>(c + (nint)TaskOff.E_LIST_INC);
+            }
+            TaskUnlock(csh);
+            if (followNext != 0UL && next != (nint)0) {
+                CancelWorkPush(ref buf, ref sp, ref cap, ref heapBuf, next, nextInc, 1UL);
+            }
+            if (cHead != (nint)0) {
+                CancelWorkPush(ref buf, ref sp, ref cap, ref heapBuf, cHead, cHeadInc, 1UL);
+            }
+            if (cEdge != (nint)0) {
+                CancelWorkPush(ref buf, ref sp, ref cap, ref heapBuf, cEdge, cEdgeInc, 0UL);
+            }
+        }
+        if (heapBuf != (nint)0) RtPlat.CFree(heapBuf);
+    }
 
     // 取消一棵子树：调用方持 entry 所在分片的 TaskLock；返回前释放。
     // 覆盖 await 单边（E_CHILD）与 1-to-N 子链表（E_LIST_HEAD）两条边。
-    static void CancelTreeLocked(nint sh, nint entry, int depth) {
+    static void CancelTreeLocked(nint sh, nint entry) {
         if (entry == (nint)0) {
             TaskUnlock(sh);
             return;
@@ -1151,42 +1236,7 @@ static class RtTimerTask {
         nint head = NativeMemory.Read<nint>(entry + (nint)TaskOff.E_LIST_HEAD);
         ulong headInc = NativeMemory.Read<ulong>(entry + (nint)TaskOff.E_LIST_INC);
         TaskUnlock(sh);
-        CancelEdgeChild(edgeChild, edgeInc, depth);
-        CancelListChildren(head, headInc, depth);
-    }
-
-    // 取消一条 await 子边指向的子树。
-    static void CancelEdgeChild(nint child, ulong inc, int depth) {
-        if (child == (nint)0 || depth >= CANCEL_MAX_DEPTH) return;
-        nint csh = ShardOf(child);
-        TaskLock(csh);
-        nint c = TaskFrame(csh, child);
-        if (c == (nint)0 || NativeMemory.Read<ulong>(c + (nint)TaskOff.E_INC) != inc) {
-            TaskUnlock(csh);
-            return;
-        }
-        CancelTreeLocked(csh, c, depth + 1);
-    }
-
-    // 沿兄弟子链表下行取消，并惰性摘除陈旧节点（保持链表有界）。
-    static void CancelListChildren(nint head, ulong headInc, int depth) {
-        int budget = CANCEL_MAX_SIBLINGS;
-        while (head != (nint)0 && budget > 0) {
-            budget--;
-            if (depth >= CANCEL_MAX_DEPTH) return;
-            nint hsh = ShardOf(head);
-            TaskLock(hsh);
-            nint h = TaskFrame(hsh, head);
-            if (h == (nint)0 || NativeMemory.Read<ulong>(h + (nint)TaskOff.E_INC) != headInc) {
-                TaskUnlock(hsh);
-                return;
-            }
-            nint next = NativeMemory.Read<nint>(h + (nint)TaskOff.E_NEXT);
-            ulong nextInc = NativeMemory.Read<ulong>(h + (nint)TaskOff.E_NEXT_INC);
-            CancelTreeLocked(hsh, h, depth + 1);
-            head = next;
-            headInc = nextInc;
-        }
+        CancelIterative(edgeChild, edgeInc, head, headInc);
     }
 
     // Serialize mutations of the opt-in sibling lists. Shard locks protect
@@ -1209,7 +1259,8 @@ static class RtTimerTask {
         ulong prevInc = parentInc;
         long link = TaskOff.E_LIST_HEAD;
         long generation = TaskOff.E_LIST_INC;
-        for (int i = 0; i < CANCEL_MAX_SIBLINGS; i++) {
+        ulong limit = TaskCapacityBound() + 64UL;
+        for (ulong i = 0UL; i < limit; i++) {
             nint sh = ShardOf(prev);
             TaskLock(sh);
             nint entry = TaskFrame(sh, prev);
@@ -1240,7 +1291,7 @@ static class RtTimerTask {
         TreeLock();
         nint sh = ShardOfToken(token);
         TaskLock(sh);
-        CancelTreeLocked(sh, TaskFind(sh, token), 0);
+        CancelTreeLocked(sh, TaskFind(sh, token));
         TreeUnlock();
     }
 
@@ -1250,7 +1301,7 @@ static class RtTimerTask {
         TreeLock();
         nint sh = ShardOf(frame);
         TaskLock(sh);
-        CancelTreeLocked(sh, TaskFrame(sh, frame), 0);
+        CancelTreeLocked(sh, TaskFrame(sh, frame));
         TreeUnlock();
     }
 
@@ -1288,7 +1339,7 @@ static class RtTimerTask {
             if (c != (nint)0 && NativeMemory.Read<ulong>(c + (nint)TaskOff.E_INC) != inc) {
                 c = (nint)0;
             }
-            CancelTreeLocked(cs, c, 0);
+            CancelTreeLocked(cs, c);
             TreeUnlock();
         }
     }
@@ -1365,7 +1416,7 @@ static class RtTimerTask {
         TaskUnlock(ps);
         if (closed) {
             TaskDetachFromParent(child);
-            CancelEdgeChild(child, childInc, 0);
+            CancelIterative(child, childInc, (nint)0, 0UL);
         }
         return 1;
     }
@@ -1409,7 +1460,8 @@ static class RtTimerTask {
         nint cur = NativeMemory.Read<nint>(p + (nint)TaskOff.E_LIST_HEAD);
         ulong curInc = NativeMemory.Read<ulong>(p + (nint)TaskOff.E_LIST_INC);
         TaskUnlock(psh);
-        for (int guard = 0; cur != (nint)0 && guard < CANCEL_MAX_SIBLINGS; guard++) {
+        ulong limit = TaskCapacityBound() + 64UL;
+        for (ulong guard = 0UL; cur != (nint)0 && guard < limit; guard++) {
             nint csh = ShardOf(cur);
             TaskLock(csh);
             nint c = TaskFrame(csh, cur);
@@ -1474,8 +1526,7 @@ static class RtTimerTask {
             NativeMemory.Write<ulong>(entry + (nint)TaskOff.E_LIST_INC, 0UL);
         }
         TaskUnlock(sh);
-        CancelEdgeChild(edgeChild, edgeInc, 0);
-        CancelListChildren(head, headInc, 0);
+        CancelIterative(edgeChild, edgeInc, head, headInc);
     }
 
     // Completion ends the structured scope even when a handle keeps the

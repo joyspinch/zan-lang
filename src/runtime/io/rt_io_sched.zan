@@ -75,9 +75,19 @@ static partial class IoSched {
     const long WK_CNT_OUT = 4372L;  // int
     const ulong WK_SIZE = 4480UL;
 
+    // 16-shard cache-line-isolated global injector (128B per shard: 64B mutex + 64B pointers/len)
+    const int ZAN_INJ_SHARDS = 16;
+    const int ZAN_INJ_SHARD_MASK = 15;
+    const long INJ_SH_LOCK = 0L;
+    const long INJ_SH_HEAD = 64L;
+    const long INJ_SH_TAIL = 72L;
+    const long INJ_SH_FREE = 80L;
+    const long INJ_SH_LEN = 88L;
+    const ulong INJ_SH_SIZE = 128UL;
+
     // Scheduler globals
     static IoBuf64 s_coLock;
-    static IoBuf64 s_injLock;
+    static IoBuf2048 s_injShards; // 16 * 128B
     static int s_coInited = 0;
     static int s_coWorkers = 0;
     static nint s_wk = (nint)0;
@@ -92,10 +102,10 @@ static partial class IoSched {
     static int s_poolGen = 0;
     static int s_poolOut = 0;
 
-    static nint s_injHead = (nint)0;
-    static nint s_injTail = (nint)0;
-    static nint s_injFree = (nint)0;
     static int s_injLen = 0;
+    static uint s_injMask = 0U;
+    static uint s_injPushRr = 0U;
+    static uint s_injPopRr = 0U;
     static int s_injPushExt = 0;
 
     static IoBuf128 s_nonempty; // 16 * ulong = 1024 worker bits
@@ -283,87 +293,146 @@ static partial class IoSched {
         return x;
     }
 
-    // ---- Global Injector ----
+    // ---- 16-Shard Global Injector ----
+    static nint InjShardAt(int idx) {
+        return NativeMemory.AddressOf(ref s_injShards) + (nint)((long)(idx & ZAN_INJ_SHARD_MASK) * (long)INJ_SH_SIZE);
+    }
+
+    static int InjPickPushShard() {
+        nint w = CoSelf();
+        if (w != (nint)0) return NativeMemory.AsRef<int>(w + (nint)WK_INDEX) & ZAN_INJ_SHARD_MASK;
+        return (int)(Atomic.FetchAdd(ref s_injPushRr, 1U, MemoryOrder.Relaxed) & (uint)ZAN_INJ_SHARD_MASK);
+    }
+
+    static int InjPickPopStart() {
+        nint w = CoSelf();
+        if (w != (nint)0) return NativeMemory.AsRef<int>(w + (nint)WK_INDEX) & ZAN_INJ_SHARD_MASK;
+        return (int)(Atomic.FetchAdd(ref s_injPopRr, 1U, MemoryOrder.Relaxed) & (uint)ZAN_INJ_SHARD_MASK);
+    }
+
     static void InjPush(nint frame, nint step) {
-        IoPlat.MutexLock(NativeMemory.AddressOf(ref s_injLock));
-        nint n = s_injFree;
+        int idx = InjPickPushShard();
+        nint sh = InjShardAt(idx);
+        IoPlat.MutexLock(sh + (nint)INJ_SH_LOCK);
+        nint freeHead = NativeMemory.AsRef<nint>(sh + (nint)INJ_SH_FREE);
+        nint n = freeHead;
         if (n != (nint)0) {
-            s_injFree = NativeMemory.AsRef<nint>((n) + (nint)(ND_NEXT));
+            NativeMemory.AsRef<nint>(sh + (nint)INJ_SH_FREE) = NativeMemory.AsRef<nint>(n + (nint)ND_NEXT);
         } else {
             n = IoPlat.CMalloc(ND_SIZE);
             if (n == (nint)0) IoPlat.RtFatal((nint)"oom", (nint)"io: injection node alloc failed");
         }
-        NativeMemory.AsRef<nint>((n) + (nint)(ND_NEXT)) = (nint)0;
-        NativeMemory.AsRef<nint>((n) + (nint)(ND_FRAME)) = frame;
-        NativeMemory.AsRef<nint>((n) + (nint)(ND_STEP)) = step;
-        if (s_injTail != (nint)0) NativeMemory.AsRef<nint>((s_injTail) + (nint)(ND_NEXT)) = n;
-        else s_injHead = n;
-        s_injTail = n;
+        NativeMemory.AsRef<nint>(n + (nint)ND_NEXT) = (nint)0;
+        NativeMemory.AsRef<nint>(n + (nint)ND_FRAME) = frame;
+        NativeMemory.AsRef<nint>(n + (nint)ND_STEP) = step;
+        nint tail = NativeMemory.AsRef<nint>(sh + (nint)INJ_SH_TAIL);
+        if (tail != (nint)0) NativeMemory.AsRef<nint>(tail + (nint)ND_NEXT) = n;
+        else NativeMemory.AsRef<nint>(sh + (nint)INJ_SH_HEAD) = n;
+        NativeMemory.AsRef<nint>(sh + (nint)INJ_SH_TAIL) = n;
+        NativeMemory.AsRef<int>(sh + (nint)INJ_SH_LEN) += 1;
+        Atomic.FetchOr(ref s_injMask, 1U << idx, MemoryOrder.Release);
         Atomic.FetchAdd(ref s_injLen, 1, MemoryOrder.AcqRel);
-        IoPlat.MutexUnlock(NativeMemory.AddressOf(ref s_injLock));
+        IoPlat.MutexUnlock(sh + (nint)INJ_SH_LOCK);
     }
 
     static void InjPushBatch(nint tasks, ulong count) {
         if (tasks == (nint)0 || count == 0UL) return;
-        IoPlat.MutexLock(NativeMemory.AddressOf(ref s_injLock));
+        int idx = InjPickPushShard();
+        nint sh = InjShardAt(idx);
+        IoPlat.MutexLock(sh + (nint)INJ_SH_LOCK);
         nint hBatch = (nint)0;
         nint tBatch = (nint)0;
         for (ulong i = 0UL; i < count; i++) {
-            nint n = s_injFree;
+            nint n = NativeMemory.AsRef<nint>(sh + (nint)INJ_SH_FREE);
             if (n != (nint)0) {
-                s_injFree = NativeMemory.AsRef<nint>((n) + (nint)(ND_NEXT));
+                NativeMemory.AsRef<nint>(sh + (nint)INJ_SH_FREE) = NativeMemory.AsRef<nint>(n + (nint)ND_NEXT);
             } else {
                 n = IoPlat.CMalloc(ND_SIZE);
                 if (n == (nint)0) IoPlat.RtFatal((nint)"oom", (nint)"io: injection node alloc failed");
             }
-            NativeMemory.AsRef<nint>((n) + (nint)(ND_NEXT)) = (nint)0;
-            NativeMemory.AsRef<nint>((n) + (nint)(ND_FRAME)) = NativeMemory.AsRef<nint>((tasks) + (nint)((long)i * 16L));
-            NativeMemory.AsRef<nint>((n) + (nint)(ND_STEP)) = NativeMemory.AsRef<nint>((tasks) + (nint)((long)i * 16L + 8L));
-            if (tBatch != (nint)0) NativeMemory.AsRef<nint>((tBatch) + (nint)(ND_NEXT)) = n;
+            NativeMemory.AsRef<nint>(n + (nint)ND_NEXT) = (nint)0;
+            NativeMemory.AsRef<nint>(n + (nint)ND_FRAME) = NativeMemory.AsRef<nint>(tasks + (nint)((long)i * 16L));
+            NativeMemory.AsRef<nint>(n + (nint)ND_STEP) = NativeMemory.AsRef<nint>(tasks + (nint)((long)i * 16L + 8L));
+            if (tBatch != (nint)0) NativeMemory.AsRef<nint>(tBatch + (nint)ND_NEXT) = n;
             else hBatch = n;
             tBatch = n;
         }
-        if (s_injTail != (nint)0) NativeMemory.AsRef<nint>((s_injTail) + (nint)(ND_NEXT)) = hBatch;
-        else s_injHead = hBatch;
-        s_injTail = tBatch;
+        nint tail = NativeMemory.AsRef<nint>(sh + (nint)INJ_SH_TAIL);
+        if (tail != (nint)0) NativeMemory.AsRef<nint>(tail + (nint)ND_NEXT) = hBatch;
+        else NativeMemory.AsRef<nint>(sh + (nint)INJ_SH_HEAD) = hBatch;
+        NativeMemory.AsRef<nint>(sh + (nint)INJ_SH_TAIL) = tBatch;
+        NativeMemory.AsRef<int>(sh + (nint)INJ_SH_LEN) += (int)count;
+        Atomic.FetchOr(ref s_injMask, 1U << idx, MemoryOrder.Release);
         Atomic.FetchAdd(ref s_injLen, (int)count, MemoryOrder.AcqRel);
-        IoPlat.MutexUnlock(NativeMemory.AddressOf(ref s_injLock));
+        IoPlat.MutexUnlock(sh + (nint)INJ_SH_LOCK);
     }
 
     static bool InjPop(ref nint outFrame, ref nint outStep) {
         if (Atomic.Load(ref s_injLen, MemoryOrder.SeqCst) <= 0) return false;
-        IoPlat.MutexLock(NativeMemory.AddressOf(ref s_injLock));
-        nint n = s_injHead;
-        if (n != (nint)0) {
-            s_injHead = NativeMemory.AsRef<nint>((n) + (nint)(ND_NEXT));
-            if (s_injHead == (nint)0) s_injTail = (nint)0;
-            outFrame = NativeMemory.AsRef<nint>((n) + (nint)(ND_FRAME));
-            outStep = NativeMemory.AsRef<nint>((n) + (nint)(ND_STEP));
-            NativeMemory.AsRef<nint>((n) + (nint)(ND_NEXT)) = s_injFree;
-            s_injFree = n;
-            Atomic.FetchAdd(ref s_injLen, -1, MemoryOrder.AcqRel);
+        uint mask = Atomic.Load(ref s_injMask, MemoryOrder.Acquire);
+        int start = InjPickPopStart();
+        for (int k = 0; k < ZAN_INJ_SHARDS; k++) {
+            int idx = (start + k) & ZAN_INJ_SHARD_MASK;
+            if (mask != 0U && (mask & (1U << idx)) == 0U) continue;
+            nint sh = InjShardAt(idx);
+            IoPlat.MutexLock(sh + (nint)INJ_SH_LOCK);
+            nint n = NativeMemory.AsRef<nint>(sh + (nint)INJ_SH_HEAD);
+            if (n != (nint)0) {
+                nint next = NativeMemory.AsRef<nint>(n + (nint)ND_NEXT);
+                NativeMemory.AsRef<nint>(sh + (nint)INJ_SH_HEAD) = next;
+                if (next == (nint)0) {
+                    NativeMemory.AsRef<nint>(sh + (nint)INJ_SH_TAIL) = (nint)0;
+                    Atomic.FetchAnd(ref s_injMask, ~(1U << idx), MemoryOrder.Release);
+                }
+                outFrame = NativeMemory.AsRef<nint>(n + (nint)ND_FRAME);
+                outStep = NativeMemory.AsRef<nint>(n + (nint)ND_STEP);
+                NativeMemory.AsRef<nint>(n + (nint)ND_NEXT) = NativeMemory.AsRef<nint>(sh + (nint)INJ_SH_FREE);
+                NativeMemory.AsRef<nint>(sh + (nint)INJ_SH_FREE) = n;
+                NativeMemory.AsRef<int>(sh + (nint)INJ_SH_LEN) -= 1;
+                Atomic.FetchAdd(ref s_injLen, -1, MemoryOrder.AcqRel);
+                IoPlat.MutexUnlock(sh + (nint)INJ_SH_LOCK);
+                return true;
+            }
+            Atomic.FetchAnd(ref s_injMask, ~(1U << idx), MemoryOrder.Release);
+            IoPlat.MutexUnlock(sh + (nint)INJ_SH_LOCK);
         }
-        IoPlat.MutexUnlock(NativeMemory.AddressOf(ref s_injLock));
-        return n != (nint)0;
+        return false;
     }
 
     static int InjPopBatch(nint outArr, int max) {
-        if (Atomic.Load(ref s_injLen, MemoryOrder.SeqCst) <= 0) return 0;
-        IoPlat.MutexLock(NativeMemory.AddressOf(ref s_injLock));
-        int n = 0;
-        while (n < max && s_injHead != (nint)0) {
-            nint nd = s_injHead;
-            s_injHead = NativeMemory.AsRef<nint>((nd) + (nint)(ND_NEXT));
-            if (s_injHead == (nint)0) s_injTail = (nint)0;
-            NativeMemory.AsRef<nint>((outArr) + (nint)((long)n * 16L)) = NativeMemory.AsRef<nint>((nd) + (nint)(ND_FRAME));
-            NativeMemory.AsRef<nint>((outArr) + (nint)((long)n * 16L + 8L)) = NativeMemory.AsRef<nint>((nd) + (nint)(ND_STEP));
-            NativeMemory.AsRef<nint>((nd) + (nint)(ND_NEXT)) = s_injFree;
-            s_injFree = nd;
-            n++;
+        if (max <= 0 || Atomic.Load(ref s_injLen, MemoryOrder.SeqCst) <= 0) return 0;
+        uint mask = Atomic.Load(ref s_injMask, MemoryOrder.Acquire);
+        int start = InjPickPopStart();
+        for (int k = 0; k < ZAN_INJ_SHARDS; k++) {
+            int idx = (start + k) & ZAN_INJ_SHARD_MASK;
+            if (mask != 0U && (mask & (1U << idx)) == 0U) continue;
+            nint sh = InjShardAt(idx);
+            IoPlat.MutexLock(sh + (nint)INJ_SH_LOCK);
+            int n = 0;
+            nint head = NativeMemory.AsRef<nint>(sh + (nint)INJ_SH_HEAD);
+            while (n < max && head != (nint)0) {
+                nint nd = head;
+                head = NativeMemory.AsRef<nint>(nd + (nint)ND_NEXT);
+                NativeMemory.AsRef<nint>(outArr + (nint)((long)n * 16L)) = NativeMemory.AsRef<nint>(nd + (nint)ND_FRAME);
+                NativeMemory.AsRef<nint>(outArr + (nint)((long)n * 16L + 8L)) = NativeMemory.AsRef<nint>(nd + (nint)ND_STEP);
+                NativeMemory.AsRef<nint>(nd + (nint)ND_NEXT) = NativeMemory.AsRef<nint>(sh + (nint)INJ_SH_FREE);
+                NativeMemory.AsRef<nint>(sh + (nint)INJ_SH_FREE) = nd;
+                n++;
+            }
+            NativeMemory.AsRef<nint>(sh + (nint)INJ_SH_HEAD) = head;
+            if (head == (nint)0) {
+                NativeMemory.AsRef<nint>(sh + (nint)INJ_SH_TAIL) = (nint)0;
+                Atomic.FetchAnd(ref s_injMask, ~(1U << idx), MemoryOrder.Release);
+            }
+            if (n > 0) {
+                NativeMemory.AsRef<int>(sh + (nint)INJ_SH_LEN) -= n;
+                Atomic.FetchAdd(ref s_injLen, -n, MemoryOrder.AcqRel);
+                IoPlat.MutexUnlock(sh + (nint)INJ_SH_LOCK);
+                return n;
+            }
+            IoPlat.MutexUnlock(sh + (nint)INJ_SH_LOCK);
         }
-        if (n > 0) Atomic.FetchAdd(ref s_injLen, -n, MemoryOrder.AcqRel);
-        IoPlat.MutexUnlock(NativeMemory.AddressOf(ref s_injLock));
-        return n;
+        return 0;
     }
 
     // ---- Per-Worker Lock-Free Work-Stealing Ring Queue (Tokio packed-head protocol) ----

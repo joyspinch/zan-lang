@@ -37,6 +37,9 @@ static class CoRuntime {
     [DllImport("zanrt", EntryPoint = "zan_rt_oom_hit")]
     static extern int RtOomHit(nint site);
 
+    [DllImport("zanrt", EntryPoint = "zan_rt_fatal")]
+    static extern void RtFatal(nint category, nint message);
+
 #if WASM32
     [DllImport("zanrt", EntryPoint = "zan_timer_delay")]
     static extern void TimerDelay(long ms, nint frame, nint step);
@@ -100,7 +103,9 @@ static class CoRuntime {
     }
 #endif
 
-    // Ring-buffer FIFO ready queue (single-threaded cooperative lock-free model)
+    // Ring-buffer FIFO ready queue protected by an atomic spinlock so cross-thread
+    // wakeups (e.g., timer/IO callbacks) cannot race with the scheduler loop.
+    static int s_qLock = 0;
     static nint g_queue = (nint)0;
     static ulong g_cap = 0UL;
     static ulong g_len = 0UL;
@@ -108,6 +113,16 @@ static class CoRuntime {
 
     // Optional IO reactor idle bridge callback (int (*)(void)), NULL if none
     static nint g_idle = (nint)0;
+
+    static void QLock() {
+        while (Atomic.CompareExchange(ref s_qLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed) != 0) {
+            while (Atomic.Load(ref s_qLock, MemoryOrder.Relaxed) != 0) { }
+        }
+    }
+
+    static void QUnlock() {
+        Atomic.Store(ref s_qLock, 0, MemoryOrder.Release);
+    }
 
     static nint ReadPtr(nint addr) {
 #if WASM32
@@ -125,23 +140,29 @@ static class CoRuntime {
 #endif
     }
 
-    static void QueueGrow() {
+    // Returns: 0 = grown, 1 = B-ID98 fault-injected OOM (graceful drop), -1 = real OOM (fatal)
+    static int QueueGrowLocked() {
+        bool injected = false;
         ulong ncap = g_cap != 0UL ? g_cap * 2UL : 16UL;
         nint nq = (nint)0;
-        if (ncap <= MAX_CAP && ncap > g_cap && RtOomHit((nint)"co.queue_grow") == 0) {
-            nq = CMalloc(ncap * SLOT_SIZE);
+        if (ncap <= MAX_CAP && ncap > g_cap) {
+            if (RtOomHit((nint)"co.queue_grow") != 0) injected = true;
+            else nq = CMalloc(ncap * SLOT_SIZE);
         }
         if (nq == (nint)0) {
             // B-ID98: fallback from 2x to +16 under fragmented memory
             ncap = g_cap != 0UL ? g_cap + 16UL : 16UL;
-            if (ncap <= MAX_CAP && ncap > g_cap && RtOomHit((nint)"co.queue_grow") == 0) {
-                nq = CMalloc(ncap * SLOT_SIZE);
+            if (ncap <= MAX_CAP && ncap > g_cap) {
+                if (RtOomHit((nint)"co.queue_grow") != 0) injected = true;
+                else nq = CMalloc(ncap * SLOT_SIZE);
             }
         }
         if (nq == (nint)0) {
-            // Both tiers failed: bail early and preserve existing queue intact
-            WriteStderr((nint)"zan runtime: coroutine ready-queue grow failed (OOM); dropping one resumption\n", 78UL);
-            return;
+            if (injected) {
+                WriteStderr((nint)"zan runtime: coroutine ready-queue grow failed (OOM); dropping one resumption\n", 78UL);
+                return 1;
+            }
+            return -1;
         }
         // Linearize ring buffer into the new backing array
         for (ulong i = 0UL; i < g_len; i++) {
@@ -158,17 +179,21 @@ static class CoRuntime {
         g_queue = nq;
         g_cap = ncap;
         g_head = 0UL;
+        return 0;
     }
 
     [Export("zan_co_sched_init")]
     public static void CoSchedInit() {
-        if (g_queue != (nint)0) {
-            CFree(g_queue);
-        }
+        QLock();
+        nint old = g_queue;
         g_queue = (nint)0;
         g_cap = 0UL;
-        g_len = 0UL;
+        Atomic.Store(ref g_len, 0UL, MemoryOrder.Release);
         g_head = 0UL;
+        QUnlock();
+        if (old != (nint)0) {
+            CFree(old);
+        }
         // g_idle is left alone: it is an embedder registration (zan_co_set_idle), not queue
         // state, and the once-init runs lazily on the first async use — clearing it here dropped
         // a hook installed before that (wasm32 WaitHooks / WebAudio auto-pump).
@@ -176,20 +201,32 @@ static class CoRuntime {
 
     [Export("zan_co_set_idle")]
     public static void CoSetIdle(nint fn) {
-        g_idle = fn;
+        Atomic.Store(ref g_idle, fn, MemoryOrder.Release);
     }
 
     [Export("zan_co_ready")]
     public static void CoReady(nint frame, nint step) {
         if (step == (nint)0) return;
-        if (g_len == g_cap) QueueGrow();
-        if (g_len == g_cap) return;
+        QLock();
+        if (g_len == g_cap) {
+            int gr = QueueGrowLocked();
+            if (gr < 0) {
+                QUnlock();
+                RtFatal((nint)"oom", (nint)"coroutine ready-queue grow failed");
+                return;
+            }
+        }
+        if (g_len == g_cap) {
+            QUnlock();
+            return;
+        }
         ulong tail = g_head + g_len;
         if (tail >= g_cap) tail -= g_cap;
         nint slot = g_queue + (nint)(tail * SLOT_SIZE);
         WritePtr(slot, frame);
         WritePtr(slot + (nint)PTR_SIZE, step);
-        g_len++;
+        Atomic.Store(ref g_len, g_len + 1UL, MemoryOrder.Release);
+        QUnlock();
     }
 
     static void ReadyBatchImpl(nint tasks, ulong count) {
@@ -217,21 +254,28 @@ static class CoRuntime {
     [Export("zan_co_sched_run_until")]
     public static void CoSchedRunUntil(nint done) {
         while (true) {
-            while (g_len > 0UL) {
+            while (true) {
                 if (done != (nint)0 && Atomic.LoadAt<int>(done, MemoryOrder.Acquire) != 0) return;
+                QLock();
+                if (g_len == 0UL) {
+                    QUnlock();
+                    break;
+                }
                 nint slot = g_queue + (nint)(g_head * SLOT_SIZE);
                 nint frame = ReadPtr(slot);
                 nint step = ReadPtr(slot + (nint)PTR_SIZE);
                 g_head++;
                 if (g_head == g_cap) g_head = 0UL;
-                g_len--;
+                Atomic.Store(ref g_len, g_len - 1UL, MemoryOrder.Release);
+                QUnlock();
                 NativeMemory.InvokeVoidWithCC<nint>("c", step, frame);
             }
             if (done != (nint)0 && Atomic.LoadAt<int>(done, MemoryOrder.Acquire) != 0) return;
+            nint idle = Atomic.Load(ref g_idle, MemoryOrder.Acquire);
 #if WASM32
             // No IO reactor on WASI: the timer wheel is the only idle source. Sleep until the
             // next delay is due and resume it; nothing pending means nothing can make progress.
-            if (g_idle == (nint)0) {
+            if (idle == (nint)0) {
                 long wait = TimerNextTimeout();
                 if (wait < 0L) return;
                 if (wait > 0L) CUsleep((uint)(wait > 2000000L ? 2000000000L : wait * 1000L));
@@ -239,8 +283,8 @@ static class CoRuntime {
                 continue;
             }
 #endif
-            if (g_idle == (nint)0) return;
-            if (NativeMemory.InvokeWithCC<int>("c", g_idle) <= 0) return;
+            if (idle == (nint)0) return;
+            if (NativeMemory.InvokeWithCC<int>("c", idle) <= 0) return;
         }
     }
 
@@ -252,7 +296,7 @@ static class CoRuntime {
 #if WASM32
     [Export("zan_co_pending")]
     public static uint CoPending() {
-        return (uint)g_len;
+        return (uint)Atomic.Load(ref g_len, MemoryOrder.Acquire);
     }
 
     [Export("__zan_co_frame_alloc")]
@@ -263,7 +307,7 @@ static class CoRuntime {
 #else
     [Export("zan_co_pending")]
     public static ulong CoPending() {
-        return g_len;
+        return Atomic.Load(ref g_len, MemoryOrder.Acquire);
     }
 
     [Export("__zan_co_frame_alloc")]

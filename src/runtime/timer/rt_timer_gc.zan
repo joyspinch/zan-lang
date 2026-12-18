@@ -822,129 +822,148 @@ static partial class RtTimerGc {
             return 0L;
         }
 
-        LiveLockAll();
+        // Per-stripe snapshot: never hold all 32 stripe locks simultaneously across malloc,
+        // graph traversal, or stderr I/O. Lock each stripe briefly one at a time.
+        ulong totalCount = 0UL;
+        for (int s = 0; s < GcOff.LIVE_STRIPES; s++) {
+            nint st = StripeAt(s);
+            RtPlat.MutexLock(st);
+            totalCount += NativeMemory.Read<ulong>(st + (nint)GcOff.STRIPE_COUNT);
+            RtPlat.MutexUnlock(st);
+        }
+
+        nint entriesSnap = (nint)0;
         nint nodes = (nint)0;
         nint queue = (nint)0;
         ObjMap map = new ObjMap();
         map.Entries = (nint)0; map.Capacity = 0UL; map.Mask = 0UL;
         long orphanCount = -1L;
 
-        ulong totalCount = 0UL;
-        for (int s = 0; s < GcOff.LIVE_STRIPES; s++) {
-            totalCount += NativeMemory.Read<ulong>(StripeAt(s) + (nint)GcOff.STRIPE_COUNT);
-        }
         if (totalCount == 0UL) {
             orphanCount = 0L;
-        } else if (totalCount <= 0x7FFFFFFFUL && totalCount <= RtAbi.SIZE_MAX_U64 / (ulong)GcOff.CN_SIZE) {
-            nodes = RtPlat.CMalloc(totalCount * (ulong)GcOff.CN_SIZE);
-            queue = RtPlat.CMalloc(totalCount * 4UL);
-            ObjMapInit(ref map, totalCount);
-            if (nodes != (nint)0 && queue != (nint)0 && map.Entries != (nint)0) {
-                ulong idx = 0UL;
-                for (int s = 0; s < GcOff.LIVE_STRIPES; s++) {
-                    nint st = StripeAt(s);
-                    nint buckets = NativeMemory.Read<nint>(st + (nint)GcOff.STRIPE_BUCKETS);
-                    ulong bcnt = NativeMemory.Read<ulong>(st + (nint)GcOff.STRIPE_BCNT);
-                    for (ulong b = 0UL; b < bcnt; b++) {
-                        nint entry = NativeMemory.At<nint>(buckets, (long)b);
-                        while (entry != (nint)0 && idx < totalCount) {
-                            long rc = LiveReadRc(entry);
-                            if (rc != 0L) {
-                                nint nd = nodes + (nint)((long)idx * GcOff.CN_SIZE);
-                                NativeMemory.Write<nint>(nd + (nint)GcOff.CN_ENTRY, entry);
-                                NativeMemory.Write<long>(nd + (nint)GcOff.CN_RC, rc);
-                                NativeMemory.Write<long>(nd + (nint)GcOff.CN_INTERNAL, 0L);
-                                NativeMemory.Write<int>(nd + (nint)GcOff.CN_MARKED, 0);
-                                ObjMapPut(ref map, NativeMemory.Read<nint>(entry + (nint)GcOff.LE_OBJ), (int)idx);
-                                idx++;
+        } else {
+            ulong snapCap = totalCount + 64UL;
+            if (snapCap > totalCount &&
+                snapCap <= 0x7FFFFFFFUL &&
+                snapCap <= RtAbi.SIZE_MAX_U64 / (ulong)GcOff.LE_SIZE &&
+                snapCap <= RtAbi.SIZE_MAX_U64 / (ulong)GcOff.CN_SIZE) {
+                entriesSnap = RtPlat.CMalloc(snapCap * (ulong)GcOff.LE_SIZE);
+                nodes = RtPlat.CMalloc(snapCap * (ulong)GcOff.CN_SIZE);
+                queue = RtPlat.CMalloc(snapCap * 4UL);
+                ObjMapInit(ref map, snapCap);
+                if (entriesSnap != (nint)0 && nodes != (nint)0 && queue != (nint)0 && map.Entries != (nint)0) {
+                    ulong idx = 0UL;
+                    for (int s = 0; s < GcOff.LIVE_STRIPES; s++) {
+                        nint st = StripeAt(s);
+                        RtPlat.MutexLock(st);
+                        nint buckets = NativeMemory.Read<nint>(st + (nint)GcOff.STRIPE_BUCKETS);
+                        ulong bcnt = NativeMemory.Read<ulong>(st + (nint)GcOff.STRIPE_BCNT);
+                        for (ulong b = 0UL; b < bcnt; b++) {
+                            nint entry = NativeMemory.At<nint>(buckets, (long)b);
+                            while (entry != (nint)0 && idx < snapCap) {
+                                long rc = LiveReadRc(entry);
+                                if (rc != 0L) {
+                                    nint snap = entriesSnap + (nint)((long)idx * GcOff.LE_SIZE);
+                                    RtPlat.CMemcpy(snap, entry, (ulong)GcOff.LE_SIZE);
+                                    NativeMemory.Write<nint>(snap + (nint)GcOff.LE_NEXT, (nint)0);
+                                    nint nd = nodes + (nint)((long)idx * GcOff.CN_SIZE);
+                                    NativeMemory.Write<nint>(nd + (nint)GcOff.CN_ENTRY, snap);
+                                    NativeMemory.Write<long>(nd + (nint)GcOff.CN_RC, rc);
+                                    NativeMemory.Write<long>(nd + (nint)GcOff.CN_INTERNAL, 0L);
+                                    NativeMemory.Write<int>(nd + (nint)GcOff.CN_MARKED, 0);
+                                    ObjMapPut(ref map, NativeMemory.Read<nint>(snap + (nint)GcOff.LE_OBJ), (int)idx);
+                                    idx++;
+                                }
+                                entry = NativeMemory.Read<nint>(entry + (nint)GcOff.LE_NEXT);
                             }
-                            entry = NativeMemory.Read<nint>(entry + (nint)GcOff.LE_NEXT);
+                        }
+                        RtPlat.MutexUnlock(st);
+                    }
+                    // All stripe locks are now released; perform graph analysis & reporting lock-free.
+                    ulong actualCount = idx;
+                    for (ulong i = 0UL; i < actualCount; i++) {
+                        nint e = NativeMemory.Read<nint>(nodes + (nint)((long)i * GcOff.CN_SIZE) + (nint)GcOff.CN_ENTRY);
+                        WalkEdgesForCount(e, nodes, ref map);
+                    }
+
+                    ulong qhead = 0UL;
+                    ulong qtail = 0UL;
+                    for (ulong i = 0UL; i < actualCount; i++) {
+                        nint nd = nodes + (nint)((long)i * GcOff.CN_SIZE);
+                        long rc = NativeMemory.Read<long>(nd + (nint)GcOff.CN_RC);
+                        long irc = NativeMemory.Read<long>(nd + (nint)GcOff.CN_INTERNAL);
+                        if (rc < 0L || rc > irc) {
+                            NativeMemory.Write<int>(nd + (nint)GcOff.CN_MARKED, 1);
+                            NativeMemory.At<int>(queue, (long)qtail) = (int)i;
+                            qtail++;
                         }
                     }
-                }
-                ulong actualCount = idx;
-                for (ulong i = 0UL; i < actualCount; i++) {
-                    nint e = NativeMemory.Read<nint>(nodes + (nint)((long)i * GcOff.CN_SIZE) + (nint)GcOff.CN_ENTRY);
-                    WalkEdgesForCount(e, nodes, ref map);
-                }
-
-                ulong qhead = 0UL;
-                ulong qtail = 0UL;
-                for (ulong i = 0UL; i < actualCount; i++) {
-                    nint nd = nodes + (nint)((long)i * GcOff.CN_SIZE);
-                    long rc = NativeMemory.Read<long>(nd + (nint)GcOff.CN_RC);
-                    long irc = NativeMemory.Read<long>(nd + (nint)GcOff.CN_INTERNAL);
-                    if (rc < 0L || rc > irc) {
-                        NativeMemory.Write<int>(nd + (nint)GcOff.CN_MARKED, 1);
-                        NativeMemory.At<int>(queue, (long)qtail) = (int)i;
-                        qtail++;
+                    while (qhead < qtail) {
+                        int u = NativeMemory.At<int>(queue, (long)qhead);
+                        qhead++;
+                        nint e = NativeMemory.Read<nint>(nodes + (nint)((long)u * GcOff.CN_SIZE) + (nint)GcOff.CN_ENTRY);
+                        WalkEdgesForBfs(e, nodes, ref map, queue, ref qtail);
                     }
-                }
-                while (qhead < qtail) {
-                    int u = NativeMemory.At<int>(queue, (long)qhead);
-                    qhead++;
-                    nint e = NativeMemory.Read<nint>(nodes + (nint)((long)u * GcOff.CN_SIZE) + (nint)GcOff.CN_ENTRY);
-                    WalkEdgesForBfs(e, nodes, ref map, queue, ref qtail);
-                }
 
-                orphanCount = 0L;
-                ulong orphanBytes = 0UL;
-                for (ulong i = 0UL; i < actualCount; i++) {
-                    nint nd = nodes + (nint)((long)i * GcOff.CN_SIZE);
-                    if (NativeMemory.Read<int>(nd + (nint)GcOff.CN_MARKED) == 0) {
-                        orphanCount++;
-                        nint e = NativeMemory.Read<nint>(nd + (nint)GcOff.CN_ENTRY);
-                        orphanBytes += NativeMemory.Read<ulong>(e + (nint)GcOff.LE_BYTES);
-                    }
-                }
-
-                if (orphanCount > 0L) {
-                    Buf512 line = new Buf512();
-                    nint lp = NativeMemory.AddressOf(ref line);
-                    ulong pos = RtPlat.BufAppendCStr(lp, 512UL, 0UL, (nint)"[zan-gc] cycle detection: ");
-                    pos = RtPlat.BufAppendI64(lp, 512UL, pos, orphanCount);
-                    pos = RtPlat.BufAppendCStr(lp, 512UL, pos, (nint)" unreachable object(s) in orphan cycles (");
-                    pos = RtPlat.BufAppendU64(lp, 512UL, pos, orphanBytes);
-                    pos = RtPlat.BufAppendCStr(lp, 512UL, pos, (nint)" bytes):\n");
-                    RtPlat.WriteStderrBytes(lp, pos);
-
-                    int printed = 0;
-                    for (ulong i = 0UL; i < actualCount && printed < 20; i++) {
+                    orphanCount = 0L;
+                    ulong orphanBytes = 0UL;
+                    for (ulong i = 0UL; i < actualCount; i++) {
                         nint nd = nodes + (nint)((long)i * GcOff.CN_SIZE);
                         if (NativeMemory.Read<int>(nd + (nint)GcOff.CN_MARKED) == 0) {
+                            orphanCount++;
                             nint e = NativeMemory.Read<nint>(nd + (nint)GcOff.CN_ENTRY);
-                            ulong site = WordSite(NativeMemory.Read<ulong>(e + (nint)GcOff.LE_SITE) & ~RtAbi.OBJ_STACK_FLAG);
-                            ulong p = RtPlat.BufAppendCStr(lp, 512UL, 0UL, (nint)"  - [");
-                            p = RtPlat.BufAppendCStr(lp, 512UL, p, GetObjectTyname(e));
-                            p = RtPlat.BufAppendCStr(lp, 512UL, p, (nint)"] at ");
-                            p = RtPlat.BufAppendHexPtr(lp, 512UL, p, (ulong)NativeMemory.Read<nint>(e + (nint)GcOff.LE_OBJ));
-                            p = RtPlat.BufAppendCStr(lp, 512UL, p, (nint)" (rc=");
-                            p = RtPlat.BufAppendI64(lp, 512UL, p, NativeMemory.Read<long>(nd + (nint)GcOff.CN_RC));
-                            p = RtPlat.BufAppendCStr(lp, 512UL, p, (nint)", internal_rc=");
-                            p = RtPlat.BufAppendI64(lp, 512UL, p, NativeMemory.Read<long>(nd + (nint)GcOff.CN_INTERNAL));
-                            p = RtPlat.BufAppendCStr(lp, 512UL, p, (nint)", size=");
-                            p = RtPlat.BufAppendU64(lp, 512UL, p, NativeMemory.Read<ulong>(e + (nint)GcOff.LE_BYTES));
-                            p = RtPlat.BufAppendCStr(lp, 512UL, p, (nint)", site=");
-                            p = RtPlat.BufAppendU64(lp, 512UL, p, site);
-                            p = RtPlat.BufAppendCStr(lp, 512UL, p, (nint)")\n");
-                            RtPlat.WriteStderrBytes(lp, p);
-                            printed++;
+                            orphanBytes += NativeMemory.Read<ulong>(e + (nint)GcOff.LE_BYTES);
                         }
                     }
-                    if (orphanCount > 20L) {
-                        ulong p = RtPlat.BufAppendCStr(lp, 512UL, 0UL, (nint)"  ... and ");
-                        p = RtPlat.BufAppendI64(lp, 512UL, p, orphanCount - 20L);
-                        p = RtPlat.BufAppendCStr(lp, 512UL, p, (nint)" more orphan object(s)\n");
-                        RtPlat.WriteStderrBytes(lp, p);
+
+                    if (orphanCount > 0L) {
+                        Buf512 line = new Buf512();
+                        nint lp = NativeMemory.AddressOf(ref line);
+                        ulong pos = RtPlat.BufAppendCStr(lp, 512UL, 0UL, (nint)"[zan-gc] cycle detection: ");
+                        pos = RtPlat.BufAppendI64(lp, 512UL, pos, orphanCount);
+                        pos = RtPlat.BufAppendCStr(lp, 512UL, pos, (nint)" unreachable object(s) in orphan cycles (");
+                        pos = RtPlat.BufAppendU64(lp, 512UL, pos, orphanBytes);
+                        pos = RtPlat.BufAppendCStr(lp, 512UL, pos, (nint)" bytes):\n");
+                        RtPlat.WriteStderrBytes(lp, pos);
+
+                        int printed = 0;
+                        for (ulong i = 0UL; i < actualCount && printed < 20; i++) {
+                            nint nd = nodes + (nint)((long)i * GcOff.CN_SIZE);
+                            if (NativeMemory.Read<int>(nd + (nint)GcOff.CN_MARKED) == 0) {
+                                nint e = NativeMemory.Read<nint>(nd + (nint)GcOff.CN_ENTRY);
+                                ulong site = WordSite(NativeMemory.Read<ulong>(e + (nint)GcOff.LE_SITE) & ~RtAbi.OBJ_STACK_FLAG);
+                                ulong p = RtPlat.BufAppendCStr(lp, 512UL, 0UL, (nint)"  - [");
+                                p = RtPlat.BufAppendCStr(lp, 512UL, p, GetObjectTyname(e));
+                                p = RtPlat.BufAppendCStr(lp, 512UL, p, (nint)"] at ");
+                                p = RtPlat.BufAppendHexPtr(lp, 512UL, p, (ulong)NativeMemory.Read<nint>(e + (nint)GcOff.LE_OBJ));
+                                p = RtPlat.BufAppendCStr(lp, 512UL, p, (nint)" (rc=");
+                                p = RtPlat.BufAppendI64(lp, 512UL, p, NativeMemory.Read<long>(nd + (nint)GcOff.CN_RC));
+                                p = RtPlat.BufAppendCStr(lp, 512UL, p, (nint)", internal_rc=");
+                                p = RtPlat.BufAppendI64(lp, 512UL, p, NativeMemory.Read<long>(nd + (nint)GcOff.CN_INTERNAL));
+                                p = RtPlat.BufAppendCStr(lp, 512UL, p, (nint)", size=");
+                                p = RtPlat.BufAppendU64(lp, 512UL, p, NativeMemory.Read<ulong>(e + (nint)GcOff.LE_BYTES));
+                                p = RtPlat.BufAppendCStr(lp, 512UL, p, (nint)", site=");
+                                p = RtPlat.BufAppendU64(lp, 512UL, p, site);
+                                p = RtPlat.BufAppendCStr(lp, 512UL, p, (nint)")\n");
+                                RtPlat.WriteStderrBytes(lp, p);
+                                printed++;
+                            }
+                        }
+                        if (orphanCount > 20L) {
+                            ulong p = RtPlat.BufAppendCStr(lp, 512UL, 0UL, (nint)"  ... and ");
+                            p = RtPlat.BufAppendI64(lp, 512UL, p, orphanCount - 20L);
+                            p = RtPlat.BufAppendCStr(lp, 512UL, p, (nint)" more orphan object(s)\n");
+                            RtPlat.WriteStderrBytes(lp, p);
+                        }
                     }
                 }
             }
         }
 
+        RtPlat.CFree(entriesSnap);
         RtPlat.CFree(queue);
         ObjMapFree(ref map);
         RtPlat.CFree(nodes);
-        LiveUnlockAll();
         GateUnlock();
         return orphanCount;
     }
