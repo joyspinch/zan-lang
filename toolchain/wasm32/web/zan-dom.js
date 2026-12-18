@@ -229,6 +229,79 @@ function requests(complete) {
   };
 }
 
+// Keep independent deployments on the same origin separate. Never probe a
+// storage getter at boot: privacy policies can make even the getter throw.
+function storage(view, complete) {
+  const values = new Map();
+  let database;
+  function open(name) {
+    if (database) return database;
+    database = new Promise((resolve, reject) => {
+      const request = view.indexedDB.open(name, 1);
+      let expired = false;
+      const fail = () => {
+        expired = true;
+        clearTimeout(timer);
+        reject(request.readyState === 'done' ? request.error : null);
+      };
+      const timer = setTimeout(fail, 5000);
+      request.onerror = request.onblocked = fail;
+      request.onupgradeneeded = () => {
+        if (expired) request.transaction.abort();
+        else request.result.createObjectStore('items');
+      };
+      request.onsuccess = () => {
+        clearTimeout(timer);
+        const db = request.result;
+        if (expired) { db.close(); return; }
+        db.onclose = db.onversionchange = () => { database = undefined; db.close(); };
+        resolve(db);
+      };
+    }).catch(error => { database = undefined; throw error; });
+    return database;
+  }
+  async function indexed(name, key, value, remove) {
+    const db = await open(name);
+    const read = !remove && value === undefined;
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('items', read ? 'readonly' : 'readwrite');
+      const items = tx.objectStore('items');
+      const request = read ? items.get(key) : remove ? items.delete(key) : items.put(value, key);
+      // A successful request can still be rolled back at transaction commit.
+      tx.oncomplete = () => resolve(read ? request.result : '');
+      tx.onabort = () => reject(tx.error);
+    });
+  }
+  async function run(slot, code, key, value) {
+    let status = 200, result = '';
+    try {
+      const path = view.location.pathname;
+      const prefix = 'zan-web:' + path.slice(0, path.lastIndexOf('/') + 1) + ':';
+      const remove = code <= -14;
+      const area = (remove ? -14 : -11) - code;
+      if (area === 2) result = await indexed(prefix + 'v1', key, value, remove);
+      else {
+        const store = area === 0 ? view.localStorage : view.sessionStorage;
+        if (remove) store.removeItem(prefix + key);
+        else if (value === undefined) result = store.getItem(prefix + key);
+        else store.setItem(prefix + key, value);
+      }
+      if (result == null) status = 404;
+      else if (typeof result !== 'string') status = 422;
+    } catch (error) {
+      status = error?.name === 'QuotaExceededError' ? 507 : 503;
+    }
+    complete(slot, status === 200 ? result : '', status);
+  }
+  return (slot, code, text) => {
+    if (code === -10) { values.set(slot, text); return; }
+    const value = values.get(slot);
+    values.delete(slot);
+    // Return control to WASM only after its current change batch is drained.
+    queueMicrotask(() => run(slot, code, text, value).catch(console.error));
+  };
+}
+
 function routePath(route) {
   const path = route.split('?', 1)[0];
   try { return decodeURI(path); } catch { return path; }
@@ -293,6 +366,7 @@ export async function mount(root, bytes) {
     render();
   };
   const request = requests(invoke);
+  const store = storage(root.defaultView, invoke);
   const repeats = new Map();
   const panels = new Map(), links = new Map();
   let onRoute = false;
@@ -307,6 +381,7 @@ export async function mount(root, bytes) {
         const code = app.zan_row();
         if (code === -8) timer = setTimeout(render, Math.min(Number(value), 2147483647));
         else if (code === -9) root.defaultView.location.hash = '#' + value;
+        else if (code <= -10 && code >= -16) store(slot, code, value);
         else request(slot, code, value);
         continue;
       }

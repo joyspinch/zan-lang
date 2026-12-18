@@ -56,12 +56,12 @@ class NamespaceRootTests(unittest.TestCase):
                 else:
                     self.assertFalse(errors)
 
-    def test_shared_game_packages_keep_their_real_scope(self):
-        packages = Path(__file__).resolve().parents[1] / 'packages'
-        for name in ('Zan.Game.Gui', 'Zan.Game.Net'):
-            with self.subTest(name=name):
-                manifest = (packages / name / 'zan.pkg').read_text(encoding='utf-8')
-                self.assertEqual(namespace_settings(manifest)[0], 'Zan.Game')
+    def test_sibling_packages_can_share_a_namespace_root(self):
+        for name in ('Shop.Plugins.View', 'Shop.Plugins.Storage'):
+            manifest = f'name = "{name}"\nnamespace_root = "Shop.Plugins"'
+            root, _ = namespace_settings(manifest)
+            self.assertIsNone(check_namespace_root('namespace Shop.Plugins.Shared;', root))
+            self.assertTrue(check_namespace_root('namespace Shop.Other;', root))
 
 
 if __name__ == '__main__':

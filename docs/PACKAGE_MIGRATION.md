@@ -16,7 +16,9 @@
 
 ## 新电脑首次构建
 
-先安装 Git 和 Python 3.10+。CMake 配置时自动按 [清单](../tools/sdk_packages/zan.pkg) 和 [锁文件](../tools/sdk_packages/zan.lock) 恢复到主仓 `packages/`。若要在配置前运行独立脚本、生成网站或查看源码，可以先执行以下命令。
+默认构建只使用编译器、运行时和标准库等主仓源码。日常 `pwsh -File scripts/build.ps1` 和 `scripts/test.ps1 -Match ...` 无需下载、验包或检查外部包源码。`python -I -B scripts/package_deps_check.py` 只读发行清单、策略和锁文件，`--sources` 才检查本地已安装的源码，两种模式都不会自动下载。
+
+需要构建完整 SDK 时使用 `pwsh -File scripts/build.ps1 -Sdk`，其他平台给 CMake 传 `-DZAN_BUILD_SDK=ON`。该模式按 [清单](../tools/sdk_packages/zan.pkg) 和 [锁文件](../tools/sdk_packages/zan.lock) 恢复到 `packages/`，构建 MVC、GUI AOT、文档和检查工具，并启用依赖这些工具或 SDK 的编译器、模板集成检查。只需准备包源码时可单独执行以下命令。
 
 ```powershell
 python -I -B scripts/restore_sdk_packages.py
@@ -24,7 +26,21 @@ python -I -B scripts/restore_sdk_packages.py --check
 python -I -B scripts/package_deps_check.py
 ```
 
-恢复优先使用已安装目录和 `zan-pm` 缓存，缺失时通过 Git 下载指定提交，按包校验 SHA-256。首次下载无需预装 `zan-pm`。`--check` 只在本地校验。CMake、测试、编译器及 SDK 打包继续使用原来的 `packages/<包名>/` 路径，Git 忽略这些目录。主仓根目录不放 `zan.lock`，避免影响使用 `--package-project` 的测试。
+恢复优先使用已安装目录和 `zan-pm` 缓存，缺失时通过 Git 下载指定提交，按包校验 SHA-256。首次下载无需预装 `zan-pm`。`--check` 只在本地校验。SDK 工具和发行打包使用 `packages/<包名>/` 路径，Git 忽略这些目录。主仓根目录不放 `zan.lock`，避免影响使用 `--package-project` 的测试。
+
+## 在包仓运行回归测试
+
+本次迁出的 103 个包各自维护 `tests/cases.json`、`tests/run.py` 和金样。进入目标仓后执行以下命令。示例假设源码仓和 `zan-packages-split` 同级，父目录只放可信的包仓。单包项目也可以将依赖安装到该包的 `.zan-packages/` 后省略 `--deps`。测试不自动下载依赖。
+
+```powershell
+Set-Location ../zan-packages-split/zan-linq
+python -B tests/run.py --list
+python -B tests/run.py --zanc ../../zan-lang/build/zanc.exe --deps .. linq_chained
+```
+
+省略用例名会运行本平台清单内的所有用例。平台、外部数据库、性能或原生工具相关检查按各包脚本执行。先前独立的五个商业 SDK 保留各仓的测试入口。主仓维护语言语义、生成代码、标准库和包管理契约，使用小型夹具验证包发现、恢复和隔离。
+
+旧电脑先快进更新独立仓，再在旧源码仓运行新版 `migrate_package_changes.py`。脚本按本地独立仓的 `tests/` 相对路径匹配迁出用例。多个包共享的测试需要人工合并。缺少独立仓时会提示 `UNMAPPED`，这类文件不在自动备份范围内，应在切换前另行保存。
 
 ## 维护工具链用包
 
@@ -39,7 +55,7 @@ python -I -B scripts/restore_sdk_packages.py --check
 python -I -B scripts/package_deps_check.py
 ```
 
-清单为工具链的每个包显式填写 `github:作者/仓库#main` 和 `^X.Y.Z` 约束。新增依赖时同步补上清单条目。按需跑受影响测试，提交清单和锁文件。清单、锁文件更新后，CMake 会在下次构建时重新配置。
+清单为工具链的每个包显式填写 `github:作者/仓库#main` 和 `^X.Y.Z` 约束。新增依赖时同步补上清单条目。按需跑受影响测试，提交清单和锁文件。清单、锁文件更新后，开启 SDK 模式的 CMake 会在下次构建时重新配置。
 
 `packages/` 是构建输入，独立仓才保存开发历史。恢复工具遇到不认识的目录、修改或删除的文件会停止。先把改动安全合并到开发仓，确认备份后再将该包的旧目录移出 `packages/` 并恢复。过渡期本机若须继续使用已修改的包，可以将包名逐行放入 Git 忽略的 `tools/sdk_packages/local.txt`，通过 `python -I -B scripts/restore_sdk_packages.py --dev` 或普通 CMake 配置保留原目录。此选项不会同步独立仓的编辑。CI、严格检查和发布验证不接受这些未锁定内容。清单移除的包也需先检查，再将旧目录移出 `packages/`。
 

@@ -40,10 +40,10 @@ class Program {
 
 ## Building
 
-Configure with Git and Python 3.10+ available. CMake populates `packages/` from the
-[SDK lockfile](tools/sdk_packages/zan.lock) before configuring tests. The first
-build needs GitHub access unless the locked packages are cached. To prepare
-the sources separately, run `python -I -B scripts/restore_sdk_packages.py`.
+The default build and core tests require no SDK package downloads. Use
+`pwsh -File scripts/build.ps1 -Sdk` on Windows or configure CMake with
+`-DZAN_BUILD_SDK=ON` to restore the [SDK lockfile](tools/sdk_packages/zan.lock)
+and build the SDK companion tools. Package tests run in their own repositories.
 See [package migration](docs/PACKAGE_MIGRATION.md) and [using GitHub packages](docs/PM_GITHUB.md).
 
 ```bash

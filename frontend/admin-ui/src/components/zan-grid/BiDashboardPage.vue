@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, h, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, h, reactive, ref, shallowRef, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import {
   NAlert,
@@ -8,10 +8,8 @@ import {
   NDataTable,
   NEmpty,
   NProgress,
-  NSpace,
   NSpin,
-  NTag,
-  useThemeVars
+  NTag
 } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
 import { resolveCrudActionUrl } from '@/service/protocol';
@@ -21,8 +19,11 @@ import { downloadUrlInPlace } from '@/utils/download';
 import { DictCell, InlineRowActionsCell, MediaInfoCell, ProgressCell, TagCell } from './cells';
 import { getButtonType } from './column-helpers';
 import { getFilterPlaceholder, getFormComponent, isInstantFilterType, useZanFilterBar } from './composables/useZanFilterBar';
+import { useVisiblePage } from './composables/useVisiblePage';
+import DashboardMetrics from './dashboard/DashboardMetrics.vue';
+import { createPageQuery } from './page-query';
 import { useLayerScope } from './layer-helper';
-import { normalizeHeaderCharts, normalizeSummaryCards, type HeaderChartSpec, type SummaryCardItem } from './protocol-normalizer';
+import { normalizeHeaderCharts, normalizeSummaryCards, type HeaderChartSpec } from './protocol-normalizer';
 
 const HeaderChartStrip = defineAsyncComponent(() => import('./HeaderChartStrip.vue'));
 const GeneralForm = defineAsyncComponent(() => import('./forms/GeneralForm.vue'));
@@ -37,16 +38,17 @@ interface Props {
 const props = defineProps<Props>();
 const router = useRouter();
 const shellStore = useShellStore();
-const themeVars = useThemeVars();
+const authorizedPaths = computed(() => new Set(router.getRoutes().map(route => route.path)));
 const { openNaiveLayer } = useLayerScope();
 
 const loading = ref(false);
 const loadError = ref('');
-const liveData = ref<Record<string, any>>({});
+const liveData = shallowRef<Record<string, any>>({});
 const filterParams = reactive<Record<string, any>>({});
-let refreshTimer: ReturnType<typeof setInterval> | null = null;
-let isActive = true;
-let isUnmounted = false;
+let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+let appliedFilters: Record<string, any> = {};
+let needsRefresh = true;
+const reportQuery = createPageQuery<{ url: string; method: string; payload: Record<string, any> }>();
 
 const title = computed(() => String(props.conf?.title || props.conf?.Title || '数据总览'));
 const subtitle = computed(() => String(props.conf?.subtitle || props.conf?.description || ''));
@@ -58,7 +60,7 @@ const filterItems = computed<any[]>(() =>
   Array.isArray(props.conf?.Filters) ? props.conf.Filters : Array.isArray(props.conf?.filters) ? props.conf.filters : []
 );
 const emptyRightFilters = ref<any[]>([]);
-const { initFormItemOptions, getComponentProps } = useZanFilterBar({
+const { initFormItemOptions, clearOptionsCache, getComponentProps } = useZanFilterBar({
   formItems: filterItems,
   rightFormItems: emptyRightFilters,
   isLocal: () => false
@@ -73,18 +75,15 @@ const alerts = computed<Array<Record<string, any>>>(() => {
   return Array.isArray(raw) ? raw : [];
 });
 
-const summaryCards = computed<Array<SummaryCardItem & { subtitle?: string; trend?: string; route?: string }>>(() => {
+const summaryCards = computed(() => {
   const raw = liveData.value?.summary ?? liveData.value?.Summary ?? props.conf?.summary ?? props.conf?.Summary;
-  if (!Array.isArray(raw)) return [];
-  return normalizeSummaryCards(raw).map((base, idx) => {
-    const src = raw[idx] || {};
-    return {
-      ...base,
-      subtitle: src.subtitle ? String(src.subtitle) : undefined,
-      trend: src.trend ? String(src.trend) : undefined,
-      route: src.route ? String(src.route) : undefined
-    };
-  });
+  return normalizeSummaryCards(raw).map((card, index) => ({
+    ...card,
+    key: `${index}-${card.label}`,
+    subText: card.subtitle || '',
+    icon: 'mdi:chart-bar',
+    path: card.route
+  }));
 });
 
 const charts = computed<HeaderChartSpec[]>(() => {
@@ -134,37 +133,61 @@ function initDefaultFilters() {
   }
 }
 
-async function fetchData() {
-  if (!dataUrl.value || isUnmounted) return;
-  loading.value = true;
-  loadError.value = '';
-  try {
-    const url = resolveCrudActionUrl(props.apiObj, dataUrl.value);
-    const reqPayload: Record<string, any> = { ...shellStore.contextParams };
-    Object.entries(filterParams).forEach(([k, v]) => {
-      if (v !== undefined && v !== null && v !== '') {
-        reqPayload[k] = v;
-      }
-    });
-    const res =
-      dataMethod.value === 'post'
-        ? await request<any>({ url, method: 'post', data: reqPayload })
-        : await request<any>({ url, method: 'get', params: reqPayload });
-    if (isUnmounted) return;
-    if (res?.error) {
-      loadError.value = (res.error as any)?.response?.data?.msg || res.error.message || '加载面板数据失败';
-      return;
-    }
-    liveData.value = (res?.data && typeof res.data === 'object' ? res.data : {}) as Record<string, any>;
-  } catch (err: any) {
-    if (!isUnmounted) {
-      loadError.value = err?.message || '加载面板数据失败';
-    }
-  } finally {
-    if (!isUnmounted) {
-      loading.value = false;
+function fetchData() {
+  // A scheduled refresh must never submit a partially typed search.
+  appliedFilters = {};
+  for (const [key, value] of Object.entries(filterParams)) {
+    if (value !== undefined && value !== null && value !== '') {
+      appliedFilters[key] = Array.isArray(value) ? [...value] : value;
     }
   }
+  return loadReport();
+}
+
+function stopRefresh() {
+  clearTimeout(refreshTimer);
+  refreshTimer = undefined;
+  if (reportQuery.cancel()) needsRefresh = true;
+  loading.value = false;
+}
+
+async function loadReport(background = false) {
+  if (!dataUrl.value) return;
+  if (!isVisible()) {
+    needsRefresh = true;
+    return;
+  }
+  const url = resolveCrudActionUrl(props.apiObj, dataUrl.value);
+  const method = dataMethod.value === 'post' ? 'post' : 'get';
+  const payload = { ...shellStore.contextParams, ...appliedFilters };
+  const read = reportQuery.start({ url, method, payload });
+  if (!read) return;
+  needsRefresh = false;
+  clearTimeout(refreshTimer);
+  loading.value = !background;
+  try {
+    const res = await request<any>({
+      url, method, signal: read.signal,
+      ...(method === 'post' ? { data: payload } : { params: payload })
+    });
+    if (read.signal.aborted) return;
+    if (res?.error) throw res.error;
+    loadError.value = '';
+    liveData.value = res?.data && typeof res.data === 'object' ? res.data : {};
+  } catch (err: any) {
+    if (!read.signal.aborted) loadError.value = err?.response?.data?.msg || err?.message || '加载面板数据失败';
+  } finally {
+    if (read.finish()) {
+      loading.value = false;
+      if (autoRefreshSec.value > 0 && isVisible()) {
+        refreshTimer = setTimeout(() => loadReport(true), autoRefreshSec.value * 1000);
+      }
+    }
+  }
+}
+
+function submitFilter(event: KeyboardEvent) {
+  if (!event.isComposing && event.keyCode !== 229) fetchData();
 }
 
 function handleFilterChange(item: any) {
@@ -286,74 +309,43 @@ function buildTableColumns(tbl: Record<string, any>): DataTableColumns<any> {
   return mapped;
 }
 
-function toneClass(tone?: string): string {
-  if (tone === 'success') return 'text-emerald-600 dark:text-emerald-400';
-  if (tone === 'warning') return 'text-amber-600 dark:text-amber-400';
-  if (tone === 'error' || tone === 'danger') return 'text-rose-600 dark:text-rose-400';
-  if (tone === 'primary' || tone === 'info') return 'text-indigo-600 dark:text-indigo-400';
-  return '';
-}
+const tableColumns = computed(() => tables.value.map(buildTableColumns));
 
-function startAutoRefresh() {
-  if (refreshTimer) {
-    clearInterval(refreshTimer);
-    refreshTimer = null;
-  }
-  if (autoRefreshSec.value > 0 && dataUrl.value) {
-    refreshTimer = setInterval(() => {
-      if (isActive && !isUnmounted) fetchData();
-    }, autoRefreshSec.value * 1000);
-  }
-}
+const isVisible = useVisiblePage(() => {
+  if (needsRefresh || autoRefreshSec.value > 0) loadReport(!needsRefresh);
+}, stopRefresh);
 
 watch(
-  () => props.conf,
-  async () => {
+  [() => props.apiObj, () => props.conf],
+  () => {
+    stopRefresh();
+    liveData.value = {};
+    loadError.value = '';
+    clearOptionsCache();
+    for (const key of Object.keys(filterParams)) delete filterParams[key];
     initDefaultFilters();
-    await initFormItemOptions();
-    await fetchData();
-    startAutoRefresh();
+    void initFormItemOptions();
+    fetchData();
   },
   { immediate: true }
 );
 
-watch(
-  () => shellStore.contextRevision,
-  () => {
-    if (isActive && !isUnmounted) fetchData();
-  }
-);
-
-onMounted(() => {
-  isActive = true;
-});
-
-onActivated(() => {
-  isActive = true;
-});
-
-onDeactivated(() => {
-  isActive = false;
-});
-
-onBeforeUnmount(() => {
-  isUnmounted = true;
-  if (refreshTimer) {
-    clearInterval(refreshTimer);
-    refreshTimer = null;
-  }
+watch(() => shellStore.contextRevision, () => {
+  stopRefresh();
+  liveData.value = {};
+  loadReport();
 });
 </script>
 
 <template>
-  <div class="bi-dashboard-page flex flex-col gap-12px">
-    <div class="flex flex-wrap items-center justify-between gap-10px">
+  <div class="bi-dashboard-page h-full overflow-auto">
+    <div class="zan-page-heading flex flex-wrap items-center justify-between gap-10px mb-4">
       <div>
-        <div class="flex items-center gap-8px">
-          <h2 class="text-16px font-600 m-0">{{ title }}</h2>
+        <div class="flex flex-wrap items-center gap-8px">
+          <h2>{{ title }}</h2>
           <NTag v-if="updatedAtText" size="tiny" :bordered="false" type="info">更新于 {{ updatedAtText }}</NTag>
         </div>
-        <div v-if="subtitle" class="text-12px opacity-65 mt-2px">{{ subtitle }}</div>
+        <p v-if="subtitle">{{ subtitle }}</p>
       </div>
 
       <div class="flex flex-wrap items-center gap-8px">
@@ -364,9 +356,9 @@ onBeforeUnmount(() => {
             v-bind="getComponentProps(item)"
             size="small"
             :placeholder="getFilterPlaceholder(item)"
-            style="width: 148px"
+            style="width: 148px; max-width: 100%"
             @update:value="handleFilterChange(item)"
-            @keyup.enter="fetchData"
+            @keydown.enter="submitFilter"
           />
         </template>
 
@@ -380,13 +372,20 @@ onBeforeUnmount(() => {
           {{ act.Name || act.label }}
         </NButton>
 
-        <NButton v-if="dataUrl" size="small" :loading="loading" @click="fetchData">刷新</NButton>
+        <NButton v-if="dataUrl" type="primary" size="small" :loading="loading" @click="fetchData">
+          <template #icon>
+            <icon-lucide-search v-if="filterItems.length" />
+            <icon-lucide-refresh-cw v-else />
+          </template>
+          {{ filterItems.length ? '查询' : '刷新' }}
+        </NButton>
       </div>
     </div>
 
     <NAlert
       v-for="(al, idx) in alerts"
       :key="`alert_${idx}`"
+      class="mb-3"
       :type="(al.type || 'info') as any"
       :title="al.title"
       :show-icon="true"
@@ -399,47 +398,15 @@ onBeforeUnmount(() => {
       </div>
     </NAlert>
 
-    <NAlert v-if="loadError" type="warning" :title="loadError" />
+    <NAlert v-if="loadError" type="warning" class="mb-3" role="alert">
+      {{ loadError }}
+      <NButton size="small" text type="warning" class="ml-3" :loading="loading" @click="loadReport()">重新加载</NButton>
+    </NAlert>
 
     <NSpin :show="loading">
       <div class="flex flex-col gap-12px">
-        <div
-          v-if="summaryCards.length > 0"
-          class="grid gap-10px"
-          :class="
-            summaryCards.length >= 6
-              ? 'grid-cols-2 md:grid-cols-3 xl:grid-cols-6'
-              : summaryCards.length === 5
-                ? 'grid-cols-2 md:grid-cols-3 xl:grid-cols-5'
-                : summaryCards.length === 3
-                  ? 'grid-cols-1 sm:grid-cols-3'
-                  : 'grid-cols-2 sm:grid-cols-4'
-          "
-        >
-          <div
-            v-for="(card, idx) in summaryCards"
-            :key="`kpi_${idx}`"
-            class="bi-kpi-card"
-            :class="{ 'cursor-pointer hover:border-primary': Boolean(card.route) }"
-            :style="{
-              '--kpi-accent': ['rgb(var(--primary-color))', '#0ea5e9', '#16a34a', '#d97706', '#7c3aed', '#e11d48'][idx % 6],
-              backgroundColor: themeVars.cardColor,
-              borderColor: themeVars.borderColor
-            }"
-            @click="card.route && navigateToRoute(card.route)"
-          >
-            <div class="text-12px opacity-70">{{ card.label }}</div>
-            <div class="text-20px font-700 tabular-nums mt-4px" :class="toneClass(card.tone)">
-              {{ card.value }}<span v-if="card.suffix" class="text-12px font-normal opacity-70 ml-2px">{{ card.suffix }}</span>
-            </div>
-            <div v-if="card.subtitle || card.trend" class="text-11px opacity-65 mt-4px flex items-center justify-between">
-              <span>{{ card.subtitle }}</span>
-              <span v-if="card.trend" class="font-500">{{ card.trend }}</span>
-            </div>
-          </div>
-        </div>
-
-        <HeaderChartStrip v-if="charts.length > 0" :charts="charts" :rows="[]" :columns="[]" />
+        <DashboardMetrics :cards="summaryCards" :allowed-paths="authorizedPaths" />
+        <HeaderChartStrip v-if="charts.length" :charts="charts" />
 
         <div
           v-if="panels.length > 0"
@@ -462,10 +429,12 @@ onBeforeUnmount(() => {
               class="grid gap-8px"
               :style="{ gridTemplateColumns: `repeat(${Number(panel.columns) || 2}, minmax(0, 1fr))` }"
             >
-              <div
+              <component
+                :is="item.route ? 'button' : 'div'"
                 v-for="(item, iIdx) in panel.items || []"
+                :type="item.route ? 'button' : undefined"
                 :key="`pitem_${iIdx}`"
-                class="rounded-6px border border-[var(--n-border-color)] px-10px py-8px transition-colors"
+                class="text-left min-w-0 rounded-6px border border-[var(--zan-line)] px-10px py-8px transition-colors"
                 :class="{ 'cursor-pointer hover:border-primary': Boolean(item.route) }"
                 @click="item.route && navigateToRoute(item.route, item.query)"
               >
@@ -487,7 +456,7 @@ onBeforeUnmount(() => {
                   :show-indicator="false"
                   :height="5"
                 />
-              </div>
+              </component>
             </div>
           </NCard>
         </div>
@@ -508,7 +477,7 @@ onBeforeUnmount(() => {
             size="small"
             :bordered="true"
             :single-line="false"
-            :columns="buildTableColumns(tbl)"
+            :columns="tableColumns[tIdx]"
             :data="tbl.rows"
             :max-height="tbl.maxHeight || 360"
             :scroll-x="tbl.scrollX || undefined"
@@ -519,28 +488,3 @@ onBeforeUnmount(() => {
     </NSpin>
   </div>
 </template>
-
-<style scoped>
-.bi-kpi-card {
-  position: relative;
-  padding: 12px 14px 12px 16px;
-  border-radius: 8px;
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
-  overflow: hidden;
-  transition: border-color 0.2s, box-shadow 0.2s;
-}
-.bi-kpi-card:hover {
-  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06);
-}
-.bi-kpi-card::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 0;
-  bottom: 0;
-  width: 3px;
-  background: var(--kpi-accent, rgb(var(--primary-color)));
-}
-</style>

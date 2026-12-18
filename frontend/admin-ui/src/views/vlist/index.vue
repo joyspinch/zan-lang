@@ -4,6 +4,7 @@ import { useRoute } from 'vue-router';
 import { NButton, NCard, NResult, NSkeleton } from 'naive-ui';
 import { listConfAsync } from '@/service/api/common';
 import { useShellStore } from '@/store/modules/shell';
+import { usePageActivity } from '@/components/zan-grid/composables/useVisiblePage';
 
 const ZanTable = defineAsyncComponent(() => import('@/components/zan-grid/ZanTable.vue'));
 const BiDashboardPage = defineAsyncComponent(() => import('@/components/zan-grid/BiDashboardPage.vue'));
@@ -17,6 +18,7 @@ const WorkflowCanvasPage = defineAsyncComponent(() => import('@/components/zan-g
 
 const route = useRoute();
 const shellStore = useShellStore();
+const active = usePageActivity();
 
 // Lock this KeepAlive component instance to the route path it was mounted for so
 // navigating to other routes never causes inactive cached pages to re-fetch their conf.
@@ -24,12 +26,10 @@ const boundPath = route.path;
 const boundName = (route.name as string) || 'default';
 
 const activeQuery = ref<Record<string, any>>({ ...route.query });
-const activeFullPath = ref<string>(route.fullPath);
+const apiObj = ref<string>(route.fullPath);
 
-const tableName = computed(() => boundName);
-const apiObj = computed(() => activeFullPath.value);
 const tab = computed(() => (activeQuery.value.tab as string) || '');
-const routeQueryParams = computed<Record<string, any>>(() => {
+const tableParams = computed<Record<string, any>>(() => {
   const out: Record<string, any> = {};
   for (const [k, v] of Object.entries(activeQuery.value || {})) {
     if (k === 'tab') continue;
@@ -38,13 +38,11 @@ const routeQueryParams = computed<Record<string, any>>(() => {
   }
   return out;
 });
-const tableParams = computed(() => ({ ...routeQueryParams.value }));
 
 const loading = ref(true);
 const loadError = ref('');
 const pageConf = ref<Record<string, any> | null>(null);
 let confAbortController: AbortController | null = null;
-let confSeq = 0;
 
 const pageType = computed(() => {
   const raw = pageConf.value?.PageType ?? pageConf.value?.pageType ?? 'table';
@@ -58,18 +56,18 @@ function isAbortError(err: any): boolean {
 async function loadPageConf() {
   if (!apiObj.value) return;
   confAbortController?.abort();
+  loading.value = true;
+  if (!active.value) return;
   const controller = new AbortController();
   confAbortController = controller;
-  const reqId = ++confSeq;
-  loading.value = true;
   loadError.value = '';
   try {
     const res = await listConfAsync(
       apiObj.value,
-      { ...shellStore.contextParams, ...routeQueryParams.value },
+      { ...shellStore.contextParams, ...tableParams.value },
       controller.signal
     );
-    if (reqId !== confSeq || controller.signal.aborted) return;
+    if (controller.signal.aborted) return;
     if (res?.error) {
       if (isAbortError(res.error)) return;
       loadError.value = (res.error as any)?.response?.data?.msg || res.error.message || '加载页面配置失败';
@@ -78,40 +76,38 @@ async function loadPageConf() {
     }
     pageConf.value = (res?.data && typeof res.data === 'object' ? res.data : {}) as Record<string, any>;
   } catch (err: any) {
-    if (reqId !== confSeq || isAbortError(err)) return;
+    if (controller.signal.aborted || isAbortError(err)) return;
     loadError.value = err?.message || '加载页面配置失败';
     pageConf.value = null;
   } finally {
-    if (reqId === confSeq) {
-      loading.value = false;
-    }
+    if (!controller.signal.aborted) loading.value = false;
   }
 }
 
-onMounted(() => {
-  loadPageConf();
+onMounted(loadPageConf);
+onBeforeUnmount(() => confAbortController?.abort());
+
+watch(active, visible => {
+  if (!loading.value) return;
+  if (visible) loadPageConf();
+  else confAbortController?.abort();
 });
 
-onBeforeUnmount(() => {
-  confSeq += 1;
-  confAbortController?.abort();
-  confAbortController = null;
+watch(() => shellStore.contextRevision, () => {
+  if (loading.value) loadPageConf();
 });
 
 watch(
   () => route.fullPath,
   nextFullPath => {
     if (route.path !== boundPath) return;
-    if (nextFullPath && nextFullPath !== activeFullPath.value) {
+    if (nextFullPath && nextFullPath !== apiObj.value) {
       activeQuery.value = { ...route.query };
-      activeFullPath.value = nextFullPath;
+      apiObj.value = nextFullPath;
       loadPageConf();
     }
   }
 );
-
-const handleDataChange = (_res: any, _tableData: any[]) => {};
-const handleDataReload = (_tableData: any[]) => {};
 </script>
 
 <template>
@@ -126,13 +122,11 @@ const handleDataReload = (_tableData: any[]) => {};
       </NResult>
       <ZanTable
         v-else-if="pageType === 'crud' || pageType === 'table' || pageType === 'vlist'"
-        :table-name="tableName"
+        :table-name="boundName"
         :api-obj="apiObj"
         :tab="tab"
         :table-params="tableParams"
         :prefetched-conf="pageConf"
-        @data-change="handleDataChange"
-        @data-reload="handleDataReload"
       />
       <BiDashboardPage
         v-else-if="pageType === 'bi'"

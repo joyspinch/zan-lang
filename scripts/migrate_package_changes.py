@@ -17,7 +17,7 @@ SCRIPTS = {
     'generate_oceanengine_sdk.py': 'OceanEngine', 'generate_jd_sdk.py': 'Jd',
 }
 MIXED = ('opt_wave34_core', 'opt_wave35_core', 'platform_sdk_hardening')
-SCOPE = ('packages', 'tests/conformance', 'tests/sdk', 'scripts')
+SCOPE = ('packages', 'tests', 'scripts')
 
 
 def git(root, *args):
@@ -53,6 +53,27 @@ def mapping(path):
         if name.rpartition('.')[0] in MIXED:
             return 'MANUAL', path
     return None
+
+
+def test_owners(store, paths):
+    """Match retained relative paths in local package checkouts, without a central test list."""
+    candidates = {p for p in paths if p.startswith('tests/') and not mapping(p)}
+    owners = {}
+    if not candidates:
+        return owners
+    for manifest in store.glob('zan-*/zan.pkg'):
+        repo = manifest.parent
+        if repo.resolve() != repo or not (repo / 'tests').is_dir():
+            continue
+        header = manifest.read_text(encoding='utf-8-sig').split('[', 1)[0]
+        match = re.search(r'^name\s*=\s*"(Zan(?:\.[a-zA-Z0-9]+)+)"', header, re.M)
+        if not match or match[1].lower().replace('.', '-') != repo.name:
+            continue
+        for test in (repo / 'tests').rglob('*'):
+            rel = test.relative_to(repo).as_posix()
+            if rel in candidates and test.is_file():
+                owners[rel] = ('MANUAL' if rel in owners else match[1], rel)
+    return owners
 
 
 def names(root, *args):
@@ -124,6 +145,20 @@ def collect(root, args):
             paths |= names(root, *diff, '--cached', tip)
         print('SKIP upstream package removals', ', '.join(sorted(removed)))
     mapped = {p: pair for p in sorted(paths) if (pair := mapping(p))}
+    owners = test_owners(root.parent / 'zan-packages-split', paths)
+    if owners:
+        # A deletion already committed upstream is the migration itself. Keep
+        # personal deletions on old branches visible for explicit review.
+        deleted = names(root, 'diff', '--no-renames', '--name-only', '--diff-filter=D', base, tip)
+        if deleted:
+            upstream = names(root, 'diff', '--no-renames', '--name-only', '--diff-filter=D', base, 'origin/main')
+            for path in (deleted & upstream) - untracked:
+                owners.pop(path, None)
+                mapped.pop(path, None)
+        mapped.update(owners)
+    for path in sorted(paths - mapped.keys()):
+        if path.startswith('tests/') and path not in owners:
+            print('UNMAPPED test (core or missing split checkout)', path)
     selected = [p for p, (pkg, _) in mapped.items() if not args.package or pkg == args.package]
     before = entries(root, base, selected)
     after = entries(root, tip if args.ref else None, selected)

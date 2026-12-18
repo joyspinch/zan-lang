@@ -89,12 +89,13 @@ export function batchDeleteAsync(_local: boolean, apiObj: string, conf: any) {
   } as any);
 }
 
-export function optionsAsync(_local: boolean, apiObj: string, conf: any) {
+export function optionsAsync(_local: boolean, apiObj: string, conf: any, signal?: AbortSignal) {
   const baseUrl = getBaseUrl(apiObj);
   return request<Api.Common.Response<any>>({
     url: `${baseUrl}/options`,
     method: 'get',
-    params: conf
+    params: conf,
+    signal
   } as any);
 }
 

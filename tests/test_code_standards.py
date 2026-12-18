@@ -18,6 +18,14 @@ def source(size, name='Run', body='', owner='Example'):
 
 
 class SourceNames(unittest.TestCase):
+    def test_package_namespace_is_manifest_driven(self):
+        path = 'packages/NewVendor.Widget/src/Other/Example.zan'
+        check = standards.check_new_package_namespace_alignment
+        with patch.object(standards, 'package_namespace_root', return_value='NewVendor'):
+            self.assertIn('NewVendor', check(path, ['namespace Other;']))
+        with patch.object(standards, 'package_namespace_root', return_value='Other'):
+            self.assertIsNone(check(path, ['namespace Other;']))
+
     def test_only_namespace_level_types_count(self):
         text = ('/* class Wrong {} */ namespace Shop { [Route("x{y}")] public sealed class Orders<T> { '
                 'class Wrong {} string label = "class Wrong {}"; } struct Helper {} }')
@@ -59,7 +67,8 @@ class SourceNames(unittest.TestCase):
                 ('M', wrong, valid, 1), ('M', valid, wrong, 0), ('M', wrong + ' // note', wrong, 0),
                 ('M', moved, valid, 1), ('M', moved + ' // note', moved, 0), ('M', wrong, wrong.replace('Shipments', 'Bills'), 1)]:
             old = 'packages/Shop/src/Shop/Shipments.zan' if kind == 'R' else None
-            data = {':' + path: after.encode(), 'HEAD:' + (old or path): before.encode()}
+            data = {':' + path: after.encode(), 'HEAD:' + (old or path): before.encode(),
+                    ':packages/Shop/zan.pkg': b'namespace_root = "Shop"'}
             with self.subTest(kind=kind, after=after), \
                  patch.object(standards, 'parse_staged_diff', return_value={}), \
                  patch.object(staged_files, 'staged_entries', return_value=[(kind, path, old)]), \

@@ -4,9 +4,7 @@ import {
   defineAsyncComponent,
   markRaw,
   nextTick,
-  onActivated,
   onBeforeUnmount,
-  onDeactivated,
   onMounted,
   reactive,
   ref,
@@ -14,6 +12,7 @@ import {
   watch
 } from 'vue';
 import {
+  NAlert,
   NButton,
   NCheckbox,
   NCheckboxGroup,
@@ -77,12 +76,9 @@ import {
 } from './column-helpers';
 import {
   SERVER_MENU_ACTION_KEY_PREFIX,
-  buildNavigateParams,
   getServerMenuAction,
   getServerMenuChildren,
-  getServerMenuName,
   isServerMenuSeparator,
-  normalizeNavigateTarget,
   resolveServerMenuRowRequirement,
   useZanContextMenu
 } from './composables/useZanContextMenu';
@@ -92,6 +88,8 @@ import {
   isInstantFilterType,
   useZanFilterBar
 } from './composables/useZanFilterBar';
+import { changedFields, createPageQuery } from './page-query';
+import { usePageActivity } from './composables/useVisiblePage';
 import { useZanActionDispatcher } from './composables/useZanActionDispatcher';
 import type { ZanTableFilterStrategyProvider } from './filter-strategy-storage';
 import { cloneFilterStrategyState, defaultFilterStrategyProvider } from './filter-strategy-storage';
@@ -150,7 +148,6 @@ const visibleFilterCount = computed(() => compact.value ? 1 : tableWidth.value <
 const tabs = ref<any[]>([]);
 const tabMode = ref<'pages' | 'tags'>('tags');
 const activeApiObj = ref('');
-const currentApiRoot = ref('');
 const activePageTab = ref('');
 const tools = ref<any[]>([]);
 const menuItems = ref<any[] | Record<string, any[]>>([]);
@@ -158,7 +155,6 @@ const summaryCards = ref<SummaryCardItem[]>([]);
 const columnPresets = ref<ColumnPresetItem[]>([]);
 const activeColumnPreset = ref('');
 const headerCharts = ref<HeaderChartSpec[]>([]);
-const navigationStack = ref<Array<{ apiObj: string; title: string; params: Record<string, any> }>>([]);
 const formItems = ref<any[]>([]);
 const rightFormItems = ref<any[]>([]);
 const columnConfigs = ref<any[]>([]);
@@ -184,13 +180,15 @@ const conf = reactive({
   selectableWhen: null as RowSelectableRule | null
 });
 
-const lastRowsSnapshot = shallowRef<Record<string, Record<string, any>>>({});
+type ListQuery = { apiObj: string; data: Record<string, any> };
+const listQuery = createPageQuery<ListQuery>();
+let interruptedQuery: ListQuery | undefined;
+let displayedKey = '';
+const refreshError = ref('');
 const ignoredUpdates = new Set<string>();
-let dataAbortController: AbortController | null = null;
 let confAbortController: AbortController | null = null;
-let dataRequestSeq = 0;
 let navSeq = 0;
-let isPageActive = true;
+const isPageActive = usePageActivity();
 let pendingContextRefresh = false;
 
 const pageSizesArray = computed(() =>
@@ -227,7 +225,7 @@ const splitApiObj = (apiObj: string) => {
   };
 };
 
-const getCurrentApiRoot = () => currentApiRoot.value || props.apiObj;
+const getCurrentApiRoot = () => props.apiObj;
 
 const replaceApiController = (apiObj: string, controllerName: string) => {
   const { path, query, hash } = splitApiObj(apiObj);
@@ -254,16 +252,7 @@ const activeTabField = computed(() => {
   return getTabField(tabs.value[0]);
 });
 
-const activeFilterTabValue = computed({
-  get: () => String(params[activeTabField.value] ?? params.tab ?? ''),
-  set: (val: string) => {
-    const field = activeTabField.value;
-    params[field] = val;
-    if (field !== 'tab') {
-      params.tab = val;
-    }
-  }
-});
+const activeFilterTabValue = computed(() => String(params[activeTabField.value] ?? params.tab ?? ''));
 
 const handleFilterTabChange = (val: string) => {
   const matched = tabs.value.find(item => getTabIndex(item) === val);
@@ -317,21 +306,12 @@ const getRowId = (row: any) => {
   return String(row ?? '');
 };
 
-const normalizeSnapshot = (list: any[]) => {
-  const snapshot: Record<string, Record<string, any>> = {};
-  list.forEach(item => {
-    snapshot[String(getRowId(item))] = { ...item };
-  });
-  return snapshot;
-};
-
 const selectedRowCount = ref(0);
 
 const syncRows = (list: any[]) => {
   const nextList = Array.isArray(list) ? list : [];
   rows.value = nextList;
   updateInferredColumnTypes(nextList);
-  lastRowsSnapshot.value = normalizeSnapshot(nextList);
   selectedRowCount.value = 0;
 };
 
@@ -600,12 +580,6 @@ const resetQueryParams = () => {
   });
 };
 
-const applyQueryParams = (nextParams: Record<string, any>) => {
-  Object.entries(nextParams).forEach(([key, value]) => {
-    params[key] = value;
-  });
-};
-
 const { getCurrentServerMenuItems, getContextActionRows, findServerMenuItemByKey, buildContextMenuItems } =
   useZanContextMenu({
     menuItems,
@@ -658,7 +632,7 @@ const { openActionLayer } = useZanActionDispatcher({
   leftPanel,
   leftPanelSelectedValue,
   refreshLeftPanel: () => leftPanelRef.value?.refresh(),
-  refreshTable: () => refresh(),
+  refreshTable: () => getData(true),
   onSwitchTab: (targetTab: string, nextParams: Record<string, any>) => {
     if (isPageTabs.value) {
       void switchPageTab(targetTab, nextParams);
@@ -898,42 +872,44 @@ const clearLoadingDelayTimer = () => {
   }
 };
 
-const getData = async () => {
+function cancelListRead() {
+  clearLoadingDelayTimer();
+  loading.value = false;
+  return listQuery.cancel();
+}
+
+function getData(force = false) {
   const apiObj = activeApiObj.value || props.apiObj;
   if (!apiObj || isUnmounted) return;
+  const data: Record<string, any> = {
+    ...shellStore.contextParams,
+    page: currentPage.value,
+    pageSize: conf.pageSize,
+    ...params,
+    ...props.tableParams
+  };
+  for (const [key, value] of Object.entries(data)) {
+    if (value === 'NaN') data[key] = undefined;
+    else if (Array.isArray(value)) data[key] = value.join(',');
+  }
+  return readPage({ apiObj, data }, force);
+}
 
-  dataAbortController?.abort();
-  const controller = new AbortController();
-  dataAbortController = controller;
-  const seq = ++dataRequestSeq;
+async function readPage(input: ListQuery, force = false) {
+  if (!isPageActive.value) {
+    interruptedQuery = input;
+    return;
+  }
+  const read = listQuery.start(input, force);
+  if (!read) return;
   clearLoadingDelayTimer();
   loadingDelayTimer = setTimeout(() => {
-    if (!isUnmounted && seq === dataRequestSeq) {
-      loading.value = true;
-    }
+    loading.value = true;
   }, 120);
 
   try {
-    const requestData: Record<string, any> = {
-      ...shellStore.contextParams,
-      page: currentPage.value,
-      pageSize: conf.pageSize,
-      ...params,
-      ...props.tableParams
-    };
-
-    Object.keys(requestData).forEach(key => {
-      const value = requestData[key];
-      if (value === undefined || value === 'NaN') {
-        requestData[key] = undefined;
-      } else if (Array.isArray(value)) {
-        requestData[key] = value.join(',');
-      }
-    });
-
-    const res: any = await getListAsync(conf.Local, apiObj, requestData, controller.signal);
-    if (isUnmounted || seq !== dataRequestSeq || controller.signal.aborted) return;
-
+    const res: any = await getListAsync(conf.Local, input.apiObj, input.data, read.signal);
+    if (read.signal.aborted) return;
     if (res?.error) throw res.error;
     const responseData = res?.data ?? {};
     const data = Array.isArray(responseData)
@@ -941,6 +917,8 @@ const getData = async () => {
       : responseData.data ?? responseData.Data ?? responseData.rows ?? responseData.items ?? [];
 
     listError.value = '';
+    refreshError.value = '';
+    displayedKey = read.key;
     syncRows(data);
     total.value = responseData.total ?? responseData.Count ?? responseData.count ?? data.length;
     if (Array.isArray(responseData.summary) || Array.isArray(responseData.Summary)) {
@@ -953,24 +931,33 @@ const getData = async () => {
     emit('dataChange', res, data);
     emit('dataReload', data);
   } catch (error: any) {
-    if (error?.code === 'ERR_CANCELED' || controller.signal.aborted) return;
-    if (isUnmounted || seq !== dataRequestSeq) return;
-    listError.value = error?.response?.data?.msg || error?.message || '请检查网络后重试';
-    syncRows([]);
-    total.value = 0;
+    if (read.signal.aborted || error?.code === 'ERR_CANCELED') return;
+    const reason = error?.response?.data?.msg || error?.message || '请检查网络后重试';
+    if (displayedKey === read.key) {
+      refreshError.value = reason;
+    } else {
+      listError.value = reason;
+      refreshError.value = '';
+      displayedKey = '';
+      syncRows([]);
+      total.value = 0;
+    }
   } finally {
-    if (seq === dataRequestSeq) {
+    if (read.finish()) {
       clearLoadingDelayTimer();
       loading.value = false;
     }
   }
-};
+}
 
 const refresh = () => {
   getData();
 };
 
 const clearLocalCaches = () => {
+  displayedKey = '';
+  refreshError.value = '';
+  interruptedQuery = undefined;
   clearOptionsCache();
   inferredColumnTypes.value = {};
   ignoredUpdates.clear();
@@ -1040,7 +1027,8 @@ const loadTableConf = async (
     params.tab = initialVal;
   }
 
-  await initFormItemOptions();
+  // Options only populate the controls. The row request does not depend on them.
+  void initFormItemOptions();
 };
 
 const handleLeftPanelSelect = (value: string | number) => {
@@ -1059,27 +1047,17 @@ const handleLeftPanelAction = (actionItem: Record<string, any>, selectedItem?: R
   });
 };
 
-const navigateBack = async () => {
-  const previous = navigationStack.value.pop();
-  if (!previous) return;
-  await navigateToApiObj(previous.apiObj, previous.params);
-};
-
-const navigateToApiObj = async (
-  nextApiObj: string,
-  nextParams: Record<string, any> = {},
-  initialRawConf?: Record<string, any> | null
-) => {
-  if (!nextApiObj || isUnmounted) return;
+const loadTable = async (initialRawConf?: Record<string, any> | null) => {
+  if (!props.apiObj || isUnmounted) return;
   const currentNav = ++navSeq;
-  dataAbortController?.abort();
-
+  cancelListRead();
   resetQueryParams();
   currentPage.value = 1;
   activePageTab.value = '';
   leftPanelSelectedValue.value = null;
-  currentApiRoot.value = nextApiObj;
-  activeApiObj.value = nextApiObj;
+  activeApiObj.value = props.apiObj;
+  syncRows([]);
+  total.value = 0;
 
   await loadTableConf(activeApiObj.value, { rawConf: initialRawConf });
   if (isUnmounted || currentNav !== navSeq) return;
@@ -1092,7 +1070,6 @@ const navigateToApiObj = async (
     if (isUnmounted || currentNav !== navSeq) return;
   }
 
-  applyQueryParams(nextParams);
   if (!leftPanel.value) {
     await getData();
   }
@@ -1105,7 +1082,6 @@ const handleCustomContextMenuItemClick = async (key: string, context: GridContex
 
     const action = getServerMenuAction(serverItem);
     const normalizedAction = action.toLowerCase();
-    const navigateTarget = normalizeNavigateTarget(action);
     const contextRows = getContextActionRows(context);
 
     if (normalizedAction === 'refresh') {
@@ -1115,11 +1091,6 @@ const handleCustomContextMenuItemClick = async (key: string, context: GridContex
 
     if (normalizedAction === 'selectall') {
       gridRef.value?.setSelectedRows(rows.value);
-      return;
-    }
-
-    if (navigateTarget) {
-      openActionLayer(action, serverItem, contextRows);
       return;
     }
 
@@ -1156,7 +1127,9 @@ const handleCustomContextMenuItemClick = async (key: string, context: GridContex
 const switchPageTab = async (tabIndex: string, overrideParams?: Record<string, any>) => {
   if (!tabIndex || isUnmounted) return;
   const currentNav = ++navSeq;
-  dataAbortController?.abort();
+  cancelListRead();
+  syncRows([]);
+  total.value = 0;
 
   const sharedSet = new Set(conf.sharedFilterFields || []);
   const preserved: Record<string, any> = {};
@@ -1175,7 +1148,7 @@ const switchPageTab = async (tabIndex: string, overrideParams?: Record<string, a
   activeApiObj.value = appendApiPath(getCurrentApiRoot(), tabIndex);
   await loadTableConf(activeApiObj.value, { keepTabs: true, confParams: { ...preserved, ...(overrideParams || {}) } });
   if (isUnmounted || currentNav !== navSeq) return;
-  await getData();
+  if (!leftPanel.value) await getData();
 };
 
 const reset = () => {
@@ -1205,21 +1178,7 @@ const handleSortChange = (sortModel: Array<{ field: string; sort: string }>) => 
 };
 
 const handleRowsUpdate = async (nextRows: any[]) => {
-  const changes: Array<{ row: any; field: string; value: any }> = [];
-
-  nextRows.forEach(row => {
-    const rowId = String(getRowId(row));
-    const previous = lastRowsSnapshot.value[rowId];
-
-    if (!previous) return;
-
-    Object.keys(row).forEach(field => {
-      if (row[field] !== previous[field]) {
-        changes.push({ row, field, value: row[field] });
-      }
-    });
-  });
-
+  const changes = changedFields(rows.value, nextRows, row => String(getRowId(row)));
   syncRows(nextRows);
 
   for (const change of changes) {
@@ -1263,60 +1222,42 @@ const handlePageSizeChange = (size: number) => {
   getData();
 };
 
-const init = async () => {
-  if (!props.apiObj) return;
-
-  try {
-    await navigateToApiObj(props.apiObj, {}, props.prefetchedConf);
-  } catch (error) {
-    console.error('初始化列表失败:', error);
-  }
-};
-
 let isUnmounted = false;
 
-onMounted(() => {
-  isUnmounted = false;
-  init();
-});
+onMounted(() => loadTable(props.prefetchedConf));
 
 watch(
   () => shellStore.contextRevision,
   () => {
     if (isUnmounted || !(activeApiObj.value || props.apiObj)) return;
-    if (!isPageActive) {
+    if (!isPageActive.value) {
       pendingContextRefresh = true;
       return;
     }
-    currentPage.value = 1;
-    navigateToApiObj(activeApiObj.value || props.apiObj);
+    loadTable();
   }
 );
 
-onActivated(() => {
-  isPageActive = true;
-  if (pendingContextRefresh && !isUnmounted && (activeApiObj.value || props.apiObj)) {
-    pendingContextRefresh = false;
-    currentPage.value = 1;
-    navigateToApiObj(activeApiObj.value || props.apiObj);
+watch(isPageActive, active => {
+  if (!active) {
+    // Replay only the submitted read, never a filter draft.
+    interruptedQuery = cancelListRead() ?? interruptedQuery;
+    return;
   }
-});
-
-onDeactivated(() => {
-  isPageActive = false;
-  clearLoadingDelayTimer();
-  dataAbortController?.abort();
-  confAbortController?.abort();
+  if (pendingContextRefresh) {
+    pendingContextRefresh = false;
+    loadTable();
+  } else if (interruptedQuery) {
+    const input = interruptedQuery;
+    interruptedQuery = undefined;
+    readPage(input);
+  }
 });
 
 onBeforeUnmount(() => {
   isUnmounted = true;
-  isPageActive = false;
-  clearLoadingDelayTimer();
-  dataAbortController?.abort();
+  cancelListRead();
   confAbortController?.abort();
-  dataAbortController = null;
-  confAbortController = null;
   clearLocalCaches();
 });
 </script>
@@ -1333,13 +1274,6 @@ onBeforeUnmount(() => {
       @action="handleLeftPanelAction"
     />
     <div class="zan-table-container flex-1 min-w-0">
-    <div v-if="navigationStack.length > 0" class="flex items-center gap-8px mb-8px">
-      <NButton size="small" quaternary type="primary" @click="navigateBack">
-        ← 返回上一级
-      </NButton>
-      <span class="text-12px text-#888">{{ activeApiObj }}</span>
-    </div>
-
     <div v-if="summaryCards.length && !listError" class="zan-summary">
       <div v-for="(card, idx) in summaryCards" :key="idx" class="summary-kpi-card" :data-tone="card.tone">
         <div class="summary-kpi-label">{{ card.label }}</div>
@@ -1507,6 +1441,10 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <NAlert v-if="refreshError" type="warning" :bordered="false" class="refresh-warning" role="alert">
+      <span>刷新失败，仍显示上次结果。{{ refreshError }}</span>
+      <NButton size="small" text type="warning" :loading="loading" @click="refresh">重新加载</NButton>
+    </NAlert>
     <div
       ref="tableMainRef"
       class="zan-table-main"
@@ -1553,7 +1491,7 @@ onBeforeUnmount(() => {
         size="small"
         :show-size-picker="!compact"
         :show-quick-jumper="!compact"
-        @update:page="getData"
+        @update:page="getData()"
         @update:page-size="handlePageSizeChange"
       />
     </div>
@@ -1618,6 +1556,8 @@ onBeforeUnmount(() => {
   width: 180px;
 }
 
+.refresh-warning { flex: none; }
+.refresh-warning .n-button { margin-inline-start: 12px; }
 .zan-table-main {
   flex: 1;
   min-height: 200px;

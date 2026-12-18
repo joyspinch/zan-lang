@@ -2,11 +2,13 @@ export interface KpiCardItem {
   key: string;
   label: string;
   value: string | number;
+  suffix?: string;
+  trend?: string;
   subText: string;
   badgeText?: string;
   icon: string;
   path?: string;
-  tone?: 'success' | 'warning' | 'error';
+  tone?: 'default' | 'primary' | 'info' | 'success' | 'warning' | 'error';
 }
 
 export interface QuickLinkItem {

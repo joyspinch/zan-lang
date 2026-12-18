@@ -35,8 +35,10 @@ from typing import List, Tuple, Dict, Optional
 
 if __package__:
     from . import staged_files
+    from .package_deps_check import namespace_settings
 else:
     import staged_files
+    from package_deps_check import namespace_settings
 
 REPO_ROOT = staged_files.REPO_ROOT
 
@@ -256,98 +258,23 @@ def parse_staged_diff() -> Dict[str, List[Tuple[int, str]]]:
     return files_added_lines
 
 
-PREFIX_ALIGNED_PACKAGES = {
-    "Zan.Ai",
-    "Zan.AppUpdate",
-    "Zan.Barcode",
-    "Zan.Bench",
-    "Zan.Bitable.Core",
-    "Zan.Caching",
-    "Zan.Cli",
-    "Zan.Commercial",
-    "Zan.Companion",
-    "Zan.Configuration",
-    "Zan.Data",
-    "Zan.DataFrame",
-    "Zan.Desktop",
-    "Zan.Diagnostics",
-    "Zan.Docx",
-    "Zan.Drawing",
-    "Zan.Formats",
-    "Zan.Game",
-    "Zan.Game.Arpg",
-    "Zan.Game.Board",
-    "Zan.Game.Cards",
-    "Zan.Game.Extraction",
-    "Zan.Game.Factory",
-    "Zan.Game.Gui",
-    "Zan.Game.Idle",
-    "Zan.Game.Net",
-    "Zan.Game.Tactics",
-    "Zan.Globalization",
-    "Zan.Gui",
-    "Zan.Gui.Barcode",
-    "Zan.Gui.Browser",
-    "Zan.Gui.Cad",
-    "Zan.Gui.Cef",
-    "Zan.Gui.Charts",
-    "Zan.Gui.DataTable",
-    "Zan.Gui.Firefox",
-    "Zan.Gui.Markup",
-    "Zan.Gui.Media",
-    "Zan.Gui.Testing",
-    "Zan.Gui.WebView",
-    "Zan.Gui.Workflow",
-    "Zan.Gui.Workplace",
-    "Zan.Hardware",
-    "Zan.Hosting",
-    "Zan.IO",
-    "Zan.Industrial",
-    "Zan.Jobs",
-    "Zan.Json",
-    "Zan.Kafka",
-    "Zan.Linq",
-    "Zan.Mapping",
-    "Zan.Media",
-    "Zan.Messaging",
-    "Zan.Mvc",
-    "Zan.Net",
-    "Zan.Office.Collab",
-    "Zan.Office.Collab.Net",
-    "Zan.Office.Core",
-    "Zan.Office.Format",
-    "Zan.Office.Pdf",
-    "Zan.Office.Workflow",
-    "Zan.Oss",
-    "Zan.Pdf",
-    "Zan.Pptx",
-    "Zan.RabbitMQ",
-    "Zan.Render3D",
-    "Zan.Resilience",
-    "Zan.Resources",
-    "Zan.Scripting",
-    "Zan.Sdk.Core",
-    "Zan.Sdk.Hikvision",
-    "Zan.Sdk.Steam",
-    "Zan.Security",
-    "Zan.Ssh",
-    "Zan.Tensor",
-    "Zan.Testing",
-    "Zan.Text",
-    "Zan.TextLayout",
-    "Zan.Validation",
-    "Zan.Web",
-    "Zan.Web3",
-    "Zan.Workflow",
-    "Zan.Xlsx",
-    "Zan.Xml",
-}
+def package_namespace_root(package: str, indexed: bool) -> str:
+    """The package header owns its namespace, including shared parent scopes."""
+    if indexed:
+        spec = f':packages/{package}/zan.pkg'
+        content = staged_files.git_batch_read([spec]).get(spec)
+        return namespace_settings(staged_files.normalize(content) or '')[0]
+    try:
+        with open(os.path.join(REPO_ROOT, 'packages', package, 'zan.pkg'), encoding='utf-8-sig') as f:
+            return namespace_settings(f.read())[0]
+    except FileNotFoundError:
+        return ''
 
 
-def check_new_package_namespace_alignment(rel_path: str, lines: List[str]) -> Optional[str]:
+def check_new_package_namespace_alignment(rel_path: str, lines: List[str], indexed: bool = False) -> Optional[str]:
     """Rule 8: Newly added .zan files under packages/<Pkg>/src/<Dir>/ must declare
     a namespace matching their directory path (Models/ leaf folder may use parent ns),
-    and aligned packages must enforce package-name == root-dir == namespace-prefix."""
+    and respect any namespace_root declared by the package."""
     norm = rel_path.replace("\\", "/")
     if not norm.endswith(".zan") or not norm.startswith("packages/"):
         return None
@@ -366,10 +293,9 @@ def check_new_package_namespace_alignment(rel_path: str, lines: List[str]) -> Op
     decl_ns = match[1] if match else None
     if not decl_ns:
         return None
-    if pkg_name in PREFIX_ALIGNED_PACKAGES and decl_ns != pkg_name and not decl_ns.startswith(pkg_name + "."):
-        return (
-            f"已归位包 '{pkg_name}' 的源码命名空间 '{decl_ns}' 必须以包名作为前缀（期望 '{pkg_name}' 或 '{pkg_name}.*'）。"
-        )
+    root = package_namespace_root(pkg_name, indexed)
+    if root and decl_ns != root and not decl_ns.startswith(root + "."):
+        return f"包 '{pkg_name}' 的命名空间 '{decl_ns}' 必须位于清单指定的 '{root}' 下。"
     if decl_ns not in allowed:
         return (
             f"包源码命名空间 '{decl_ns}' 与目录 '{dir_rel}' 不一致（期望 {' 或 '.join(sorted(allowed))}）。\n"
@@ -549,7 +475,7 @@ def filename_issue(path: str, text: str) -> Optional[str]:
     return '文件名与顶层类型不一致，请按主类型拆分或命名 ' + ', '.join(names)
 
 
-def naming_violations(path: str, text: str, base: Optional[str] = None) -> Dict[str, str]:
+def naming_violations(path: str, text: str, base: Optional[str] = None, *, indexed: bool = False) -> Dict[str, str]:
     """Only unchanged historical mismatches at the same path are grandfathered."""
     if not production_source(path):
         return {}
@@ -558,8 +484,8 @@ def naming_violations(path: str, text: str, base: Optional[str] = None) -> Dict[
     if error and (base is None or error != filename_issue(path, base)):
         issues["filename"] = error
     if path.replace('\\', '/').startswith('packages/'):
-        error = check_new_package_namespace_alignment(path, text.splitlines())
-        if error and (base is None or error != check_new_package_namespace_alignment(path, base.splitlines())):
+        error = check_new_package_namespace_alignment(path, text.splitlines(), indexed)
+        if error and (base is None or error != check_new_package_namespace_alignment(path, base.splitlines(), indexed)):
             issues["namespace"] = error
     return issues
 
@@ -584,7 +510,7 @@ def audit_names(paths: List[str]) -> int:
                 raise RuntimeError(f'无法读取 {path}')
             row = counts.setdefault(path.split('/')[0], [0, 0, 0, 0])
             row[0] += 1
-            errors = naming_violations(path, text)
+            errors = naming_violations(path, text, indexed=True)
             if errors:
                 row[1] += 1
                 for rule, error in errors.items():
@@ -765,7 +691,7 @@ def check_staged() -> int:
         if path.endswith('.zan'):
             base = staged_files.normalize(baseline.get('HEAD:' + old)) or ''
             violations.extend(function_violations(path, text, base))
-            for error in naming_violations(path, text, base if kind == 'M' else None).values():
+            for error in naming_violations(path, text, base if kind == 'M' else None, indexed=True).values():
                 violations.append(f'[FAIL] {path}:1 - {error}')
             violations.extend(mvc_hygiene_violations(path, text, base if kind == 'M' else None))
         if kind != 'A':

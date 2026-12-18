@@ -73,7 +73,7 @@ add_custom_command(OUTPUT ${ZAN_NATIVE_CPU_GATE_EXE}
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/cases"
     COMMAND "${_zanc2_tool_compiler}"
         "${CMAKE_SOURCE_DIR}/tests/native_cpu_feature_gates.zan"
-        --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags}
+        --auto-stdlib --no-packages --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags}
         -O2 -o ${ZAN_NATIVE_CPU_GATE_EXE}
     DEPENDS "${CMAKE_SOURCE_DIR}/tests/native_cpu_feature_gates.zan"
         ${_zanc2_tool_rt_deps} ${_zan_accel_zan_srcs}
@@ -141,106 +141,6 @@ add_test(NAME diag_html_input_rejected
     "-DEXPECT_REGEX=html_input_rejected\.html.: the compile-time HTML channel has been removed"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_html_input_rejected PROPERTIES TIMEOUT 60)
-
-# B-ID147：窗口引导的两条边界。type=gui 工程里用户写了 static Main 时
-# type=gui 工程显式 Main 回归（B-ID222：合成入口废除，入口只有用户
-# Main 一种来源）。既有 Main 又无 gui 工程门的程序维持现行缺入口链接错误。
-add_test(NAME conformance_gui_docapp_user_main
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/docapp_user_main/UserMainWins.zan
-    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_docapp_user_main.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_docapp_user_main${_exe_ext}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_docapp_user_main PROPERTIES
-    TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-
-# 分区后端下类型名驻留串必须唯一：is/强转按指针比较，单元各复制一份即
-# 跨单元强转失败（GUI 程序在 Form.Create 抛 InvalidCastException）。
-# --check-leaks 与 -O0（conf_gui_ 默认）都会掩盖此缺陷：本例关泄漏门并钉 -O2。
-add_test(NAME conformance_gui_partition_form_cast
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/partition_cast/FormCreateCast.zan
-    "-DZANC_ARGS=--auto-stdlib;--no-check-leaks;-O2${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_partition_form_cast.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_partition_form_cast${_exe_ext}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_partition_form_cast PROPERTIES
-    TIMEOUT 300 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-
-# HeavyControls 查表大小写不敏感（HTML 标签规范小写化 vs PascalCase
-# 注册键）：精确 miss 后必须走不敏感兜底，否则自定义控件静默回落
-# Element——kind 串还在、无任何诊断，事件/布局整体失效。
-add_test(NAME conformance_gui_heavy_caseless_lookup
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/heavy_caseless_lookup_test.zan
-    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/heavy_caseless_lookup.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_heavy_caseless${_exe_ext}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_heavy_caseless_lookup PROPERTIES
-    TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-
-# ChildWindow 装配全在框架（窗代码零装载语句，EnsureDesign 为 private）：
-# OpenHost 自动装载（DesignName 覆写优先，否则类名同名 html）→ OnCreate
-# 钩子 → ViewModel() 换挂 → z-mount 挂载 → 声明式接线；:options 绑
-# List<string>、:disabled 绑 bool。Directory.GetDirectories 裸名口径下递归
-# 必须拼回父路径，否则 Forms/** 嵌套设计稿在 plain 构建下永远 MISS。
-add_test(NAME conformance_gui_cw_docscan
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/cwdocscan/cwdocscan_test.zan
-    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/cwdocscan/cwdocscan.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_cw_docscan${_exe_ext}
-    -DWORKDIR=${CMAKE_SOURCE_DIR}/tests/gui/cwdocscan
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_cw_docscan PROPERTIES
-    TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-
-# 运行期诊断：子窗 html 声明了未注册的处理器 → OpenHost 装配期
-# fail-fast 并列出缺失名（DocWire.CheckHandlers）。
-add_test(NAME diag_cw_missing_handler
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_zanc2_tool_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/cwdocscan/rt/diag_missing_handler.zan
-    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/cwdocscan/diag_missing_handler.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_cw_missing_handler${_exe_ext}
-    -DWORKDIR=${CMAKE_SOURCE_DIR}/tests/gui/cwdocscan
-    -DEXPECT_RC=1
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(diag_cw_missing_handler PROPERTIES
-    TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-
-# 运行期诊断：:prop="field" 引用不存在的字段 → 启动期 bind 对账 exit 1
-# （DocWire.CheckBinds）。静态值写普通属性（data-tip="literal"）——:属性 只收
-# 模型路径，表达式/字面量由 S20 编译期 E2115 拒绝、运行期建树抛异常。
-add_test(NAME diag_cw_bad_bindprop
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_zanc2_tool_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/cwdocscan/rt/diag_bad_bindprop.zan
-    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/cwdocscan/diag_bad_bindprop.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_cw_bad_bindprop${_exe_ext}
-    -DWORKDIR=${CMAKE_SOURCE_DIR}/tests/gui/cwdocscan
-    -DEXPECT_RC=1
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(diag_cw_bad_bindprop PROPERTIES
-    TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-
-add_test(NAME diag_docapp_no_entry
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_zanc2_tool_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/docapp_no_entry.zan
-    "-DZANC_ARGS=--auto-stdlib"
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_docapp_no_entry${_exe_ext}
-    [=[-DEXPECT_REGEX=undefined (reference to [`'](WinMain|main)'|symbol: (WinMain|main)([^a-zA-Z0-9_]|$))|"_main", referenced from:]=]
-    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
-set_tests_properties(diag_docapp_no_entry PROPERTIES TIMEOUT 120)
 
 
 # A class that declares constructors has no implicit parameterless one, so
@@ -725,7 +625,7 @@ add_test(NAME diag_await_socket_ready_outside_async
   COMMAND ${CMAKE_COMMAND}
     -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/await_socket_ready_outside_async.zan
-    "-DZANC_ARGS=--auto-stdlib"
+    "-DZANC_ARGS=--auto-stdlib;--no-packages"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_await_socket_ready_outside_async${_exe_ext}
     "-DEXPECT_REGEX=\\[E3034\\] await Socket.ReadReady is only supported inside an async method"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)

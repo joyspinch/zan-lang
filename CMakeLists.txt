@@ -11,6 +11,8 @@ endif()
 # driven by the C++ linker where needed (see the MinGW case below).
 project(zan-lang C CXX)
 find_program(ZAN_PYTHON_EXE NAMES python3 python)
+option(ZAN_BUILD_SDK "Restore locked SDK packages and build companion tools" OFF)
+if(ZAN_BUILD_SDK)
 if(NOT ZAN_PYTHON_EXE)
     message(FATAL_ERROR "Python 3 is required to restore locked SDK packages")
 endif()
@@ -23,6 +25,7 @@ execute_process(
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" RESULT_VARIABLE _zan_pkg_rc)
 if(NOT _zan_pkg_rc EQUAL 0)
     message(FATAL_ERROR "Locked SDK package restore failed. See docs/PACKAGE_MIGRATION.md")
+endif()
 endif()
 include("${CMAKE_SOURCE_DIR}/cmake/ZanToolchain.cmake")
 
@@ -369,7 +372,7 @@ set(_zan_lsp_exe "${CMAKE_BINARY_DIR}/zan-lsp${CMAKE_EXECUTABLE_SUFFIX}")
 add_custom_command(OUTPUT "${_zan_lsp_exe}"
     COMMAND "${_zanc2_tool_compiler}"
             ${_zan_lsp_srcs}
-            --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o "${_zan_lsp_exe}"
+            --no-packages --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o "${_zan_lsp_exe}"
     DEPENDS ${_zanc2_tool_rt_deps} ${_zan_lsp_srcs}
     COMMENT "Building pure-Zan zan-lsp")
 add_custom_target(zan_lsp_tool ALL DEPENDS "${_zan_lsp_exe}")
@@ -391,7 +394,7 @@ set(_zan_dap_exe "${CMAKE_BINARY_DIR}/zan-dap${CMAKE_EXECUTABLE_SUFFIX}")
 add_custom_command(OUTPUT "${_zan_dap_exe}"
     COMMAND "${_zanc2_tool_compiler}"
             ${_zan_dap_srcs}
-            --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o "${_zan_dap_exe}"
+            --no-packages --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o "${_zan_dap_exe}"
     DEPENDS ${_zanc2_tool_rt_deps} ${_zan_dap_srcs}
     COMMENT "Building pure-Zan zan-dap")
 add_custom_target(zan_dap_tool ALL DEPENDS "${_zan_dap_exe}")
@@ -415,7 +418,7 @@ set(_zan_pm_exe "${CMAKE_BINARY_DIR}/zan-pm${CMAKE_EXECUTABLE_SUFFIX}")
 add_custom_command(OUTPUT "${_zan_pm_exe}"
     COMMAND "${_zanc2_tool_compiler}"
             ${_zan_pm_srcs}
-            --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o "${_zan_pm_exe}"
+            --no-packages --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o "${_zan_pm_exe}"
     DEPENDS ${_zanc2_tool_rt_deps} ${_zan_pm_srcs}
     COMMENT "Building pure-Zan zan-pm")
 add_custom_target(zan_pm_tool ALL DEPENDS "${_zan_pm_exe}")
@@ -425,22 +428,6 @@ endif()
 
 
 # ---- GUI / image / audio / video / game drivers ----
-# All self-developed drivers are pure Zan (packages/Zan.Gui, src/drivers, ...)
-# and compile into each program; the retired C driver sources are gone and
-# nothing builds a zan_gui/zan_image/zan_audio/zan_video/
-# zan_game library. ZAN_GUI_AVAILABLE only gates the Gui conformance tests on
-# hosts that have a windowing system.
-if(WIN32 OR APPLE)
-    set(ZAN_GUI_AVAILABLE TRUE)
-else()
-    find_package(X11)
-    set(ZAN_GUI_AVAILABLE ${X11_FOUND})
-endif()
-
-# CEF (Zan.Gui.Cef) uses a pure-Zan C-API engine built directly into the package
-# (packages/Zan.Gui.Cef/src/Zan/Gui/Cef/CefEngine.zan) and needs no
-# C driver build target.
-
 include("${CMAKE_SOURCE_DIR}/cmake/ZanTestsCore.cmake")
 include("${CMAKE_SOURCE_DIR}/cmake/ZanTestsConformance.cmake")
 include("${CMAKE_SOURCE_DIR}/cmake/ZanTestsPackages.cmake")

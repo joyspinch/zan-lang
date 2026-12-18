@@ -12,6 +12,7 @@
 param(
     [string]$Target = '',
     [switch]$Configure,
+    [switch]$Sdk,
     [switch]$SkipGate,
     [string]$Build = (Join-Path $PSScriptRoot '../build'),
     [switch]$ReleaseIdentity,
@@ -34,8 +35,12 @@ if (-not (Test-Path (Join-Path $buildDir 'CMakeCache.txt'))) {
     $Configure = $true
 }
 
+$sdkMode = if ($Sdk) { 'ON' } else { 'OFF' }
+if (-not $Configure -and -not (Select-String -LiteralPath (Join-Path $buildDir 'CMakeCache.txt') -Pattern "^ZAN_BUILD_SDK:BOOL=$sdkMode$" -Quiet)) {
+    $Configure = $true
+}
 $doConfigure = {
-    & cmake -B $buildDir -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+    & cmake -B $buildDir -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo "-DZAN_BUILD_SDK=$sdkMode"
     if ($global:LASTEXITCODE -ne 0) { throw "cmake configure 失败 exit=$global:LASTEXITCODE" }
 }
 

@@ -80,6 +80,21 @@ class MigrationTests(unittest.TestCase):
     def apply(self, *args, **kwargs):
         return self.invoke('--package', self.package, '--apply', *args, **kwargs)
 
+    def test_discover_package_test_and_ignore_upstream_cutover(self):
+        path = 'tests/conformance/example.out'
+        write(self.repo, 'zan.pkg', b'name = "Zan.Sdk.Wechat"\n')
+        write(self.repo, path, b'one\r\n')
+        self.remote = commit(self.repo, 'zan.pkg', path)
+        write(self.source, path, b'one\n')
+        base = commit(self.source, path)
+        write(self.source, path, b'two\n')
+        self.assertIn('WRITE', self.apply('--base', base))
+        self.assertEqual((self.repo / path).read_bytes(), b'two\r\n')
+        (self.source / path).unlink()
+        tip = commit(self.source, path)
+        git(self.source, 'update-ref', 'refs/remotes/origin/main', tip)
+        self.assertIn('No matching package changes', self.invoke('--base', base, '--ref', tip))
+
     def test_local_commit_and_worktree(self):
         write(self.source, self.file, b'committed\n')
         commit(self.source, self.file)

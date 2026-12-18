@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, shallowRef, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onDeactivated, reactive, ref, shallowRef, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import {
   NAlert,
@@ -41,6 +41,7 @@ import {
   createHistoryRouteColumns,
   createTopRouteColumns
 } from './dashboard/monitor-columns';
+import { useVisiblePage } from './composables/useVisiblePage';
 import DashboardMetrics from './dashboard/DashboardMetrics.vue';
 import MonitorTracesDrawer from './dashboard/MonitorTracesDrawer.vue';
 import MonitorDiagnosticsDrawer from './dashboard/MonitorDiagnosticsDrawer.vue';
@@ -83,7 +84,7 @@ let eventSource: EventSource | null = null;
 let uptimeTimer: ReturnType<typeof setInterval> | null = null;
 
 // Overview state
-const overviewData = ref<Record<string, any>>({});
+const overviewData = shallowRef<Record<string, any>>({});
 const liveUptimeMs = ref(0);
 
 // Monitor state
@@ -152,13 +153,21 @@ function stopUptimeTicker() {
   }
 }
 
-function startUptimeTicker() {
-  stopUptimeTicker();
-  uptimeTimer = setInterval(() => {
-    if (liveUptimeMs.value > 0) {
-      liveUptimeMs.value += 1000;
-    }
-  }, 1000);
+let uptimeOrigin = 0;
+
+function syncUptime(value: number) {
+  if (!showServerMetrics.value || !(value > 0)) {
+    stopUptimeTicker();
+    liveUptimeMs.value = 0;
+    return;
+  }
+  liveUptimeMs.value = value;
+  uptimeOrigin = performance.now() - value;
+  if (uptimeTimer === null) {
+    uptimeTimer = setInterval(() => {
+      liveUptimeMs.value = performance.now() - uptimeOrigin;
+    }, 1000);
+  }
 }
 
 let seriesRenderRafId: number | null = null;
@@ -171,10 +180,10 @@ function cancelSeriesRenderRaf() {
 }
 
 function scheduleSeriesChartRender() {
-  if (isUnmounted || !isPageActive || seriesRenderRafId !== null) return;
+  if (!isVisible() || seriesRenderRafId !== null) return;
   seriesRenderRafId = window.requestAnimationFrame(() => {
     seriesRenderRafId = null;
-    if (isUnmounted || !isPageActive) return;
+    if (!isVisible()) return;
     if (mode.value === 'monitor') renderLiveChart();
     else if (mode.value === 'overview') renderOverviewChart();
   });
@@ -390,53 +399,41 @@ function unwrapRawOrEnvelope(res: any): any {
   return null;
 }
 
-async function loadOverview(genArg?: number | Event) {
-  const gen = typeof genArg === 'number' ? genArg : ++initGeneration;
-  const signal = resetFetchController();
-  loading.value = true;
-  try {
-    const url = resolveCrudActionUrl(props.apiObj, String(props.conf?.dataUrl || 'summary'));
-    const seriesUrl = String(props.conf?.seriesUrl || '').trim();
-    const [res, serRes] = await Promise.all([
-      request({ url, method: 'GET', signal }),
-      seriesUrl
-        ? fetch(seriesUrl, { credentials: 'include', signal })
-            .then(r => (r.ok ? r.json() : null))
-            .catch(() => null)
-        : Promise.resolve(null)
-    ]);
-    if (!isInvocationAlive(gen)) return;
-    const d = unwrapRawOrEnvelope(res);
-    if (d) {
-      overviewData.value = d;
-      if (Number(d.uptimeMs) > 0) {
-        liveUptimeMs.value = Number(d.uptimeMs);
-        startUptimeTicker();
-      }
-    }
-    if (serRes) {
-      const pts = Array.isArray(serRes) ? serRes : Array.isArray(serRes.points) ? serRes.points : [];
-      liveSeries.value = pts;
-    }
-    await loadAlerts(signal);
-    if (!isInvocationAlive(gen)) return;
-    await nextTick();
-    if (!isInvocationAlive(gen)) return;
-    renderOverviewChart();
-  } finally {
-    if (gen === initGeneration) loading.value = false;
+async function loadOverview(signal: AbortSignal) {
+  const url = resolveCrudActionUrl(props.apiObj, String(props.conf?.dataUrl || 'summary'));
+  const seriesUrl = props.conf?.showGlobalMetrics === false ? '' : String(props.conf?.seriesUrl || '').trim();
+  const [res, serRes] = await Promise.all([
+    request({ url, method: 'GET', signal }),
+    seriesUrl
+      ? fetch(seriesUrl, { credentials: 'include', signal })
+          .then(r => (r.ok ? r.json() : null))
+          .catch(() => null)
+      : Promise.resolve(null)
+  ]);
+  if (signal.aborted) return;
+  const d = unwrapRawOrEnvelope(res);
+  if (d) {
+    overviewData.value = d;
+    syncUptime(Number(d.uptimeMs));
   }
+  if (serRes) {
+    const pts = Array.isArray(serRes) ? serRes : Array.isArray(serRes.points) ? serRes.points : [];
+    liveSeries.value = pts;
+  }
+  await nextTick();
+  if (signal.aborted) return;
+  renderOverviewChart();
 }
 
-async function loadAlerts(signal?: AbortSignal) {
+async function loadAlerts(signal: AbortSignal) {
   const aUrl = props.conf?.alertsUrl;
   if (!aUrl) return;
   try {
     const resp = await fetch(String(aUrl), { credentials: 'include', signal });
-    if (isUnmounted || !isPageActive) return;
+    if (signal.aborted) return;
     if (resp.ok) {
       const json = await resp.json();
-      if (isUnmounted || !isPageActive) return;
+      if (signal.aborted) return;
       alerts.value = Array.isArray(json?.alerts) ? json.alerts : [];
     }
   } catch {
@@ -444,72 +441,56 @@ async function loadAlerts(signal?: AbortSignal) {
   }
 }
 
-async function loadMonitor(genArg?: number | Event) {
-  const gen = typeof genArg === 'number' ? genArg : ++initGeneration;
-  const signal = resetFetchController();
-  loading.value = true;
-  try {
-    const todayBase = resolveCrudActionUrl(props.apiObj, String(props.conf?.todayUrl || 'today'));
-    const todayUrl = monitorDay.value ? `${todayBase}?d=${encodeURIComponent(monitorDay.value)}` : todayBase;
-    const snapUrl = resolveCrudActionUrl(props.apiObj, String(props.conf?.snapshotUrl || 'snapshot'));
-    const seriesUrl = resolveCrudActionUrl(props.apiObj, String(props.conf?.seriesUrl || 'series'));
+async function loadMonitor(signal: AbortSignal) {
+  const todayBase = resolveCrudActionUrl(props.apiObj, String(props.conf?.todayUrl || 'today'));
+  const todayUrl = monitorDay.value ? `${todayBase}?d=${encodeURIComponent(monitorDay.value)}` : todayBase;
+  const snapUrl = resolveCrudActionUrl(props.apiObj, String(props.conf?.snapshotUrl || 'snapshot'));
+  const seriesUrl = resolveCrudActionUrl(props.apiObj, String(props.conf?.seriesUrl || 'series'));
 
-    const [todayRes, snapRes, serRes] = await Promise.all([
-      fetch(todayUrl, { credentials: 'include', signal }).then(r => (r.ok ? r.json() : null)).catch(() => null),
-      fetch(snapUrl, { credentials: 'include', signal }).then(r => (r.ok ? r.json() : null)).catch(() => null),
-      fetch(seriesUrl, { credentials: 'include', signal }).then(r => (r.ok ? r.json() : null)).catch(() => null)
-    ]);
-    if (!isInvocationAlive(gen)) return;
+  const [todayRes, snapRes, serRes] = await Promise.all([
+    fetch(todayUrl, { credentials: 'include', signal }).then(r => (r.ok ? r.json() : null)).catch(() => null),
+    fetch(snapUrl, { credentials: 'include', signal }).then(r => (r.ok ? r.json() : null)).catch(() => null),
+    fetch(seriesUrl, { credentials: 'include', signal }).then(r => (r.ok ? r.json() : null)).catch(() => null)
+  ]);
+  if (signal.aborted) return;
 
-    if (todayRes) {
-      todayData.value = todayRes;
-      if (!monitorDay.value && todayRes.day) monitorDay.value = String(todayRes.day);
-    }
-    if (snapRes) snapshotData.value = snapRes;
-    if (serRes) {
-      const pts = Array.isArray(serRes) ? serRes : Array.isArray(serRes.points) ? serRes.points : [];
-      liveSeries.value = pts;
-    }
-    await loadAlerts(signal);
-    if (!isInvocationAlive(gen)) return;
-    await nextTick();
-    if (!isInvocationAlive(gen)) return;
-    renderLiveChart();
-    renderDayChart();
-  } finally {
-    if (gen === initGeneration) loading.value = false;
+  if (todayRes) {
+    todayData.value = todayRes;
+    if (!monitorDay.value && todayRes.day) monitorDay.value = String(todayRes.day);
   }
+  if (snapRes) snapshotData.value = snapRes;
+  if (serRes) {
+    const pts = Array.isArray(serRes) ? serRes : Array.isArray(serRes.points) ? serRes.points : [];
+    liveSeries.value = pts;
+  }
+  await nextTick();
+  if (signal.aborted) return;
+  renderLiveChart();
+  renderDayChart();
 }
 
-async function loadHistory(genArg?: number | Event) {
-  const gen = typeof genArg === 'number' ? genArg : ++initGeneration;
-  const signal = resetFetchController();
-  loading.value = true;
-  try {
-    const url = resolveCrudActionUrl(props.apiObj, String(props.conf?.dataUrl || 'data'));
-    const res = await request({
-      url,
-      method: 'POST',
-      signal,
-      data: {
-        h: Number(historyQuery.h) || 24,
-        d: historyQuery.d.trim(),
-        d2: historyQuery.d2.trim(),
-        g: historyQuery.g,
-        m: historyQuery.m,
-        route: historyQuery.route.trim(),
-        by: historyQuery.by
-      }
-    });
-    if (!isInvocationAlive(gen)) return;
-    const d = unwrapRawOrEnvelope(res);
-    if (d) historyData.value = d;
-    await nextTick();
-    if (!isInvocationAlive(gen)) return;
-    renderHistoryChart();
-  } finally {
-    if (gen === initGeneration) loading.value = false;
-  }
+async function loadHistory(signal: AbortSignal) {
+  const url = resolveCrudActionUrl(props.apiObj, String(props.conf?.dataUrl || 'data'));
+  const res = await request({
+    url,
+    method: 'POST',
+    signal,
+    data: {
+      h: Number(historyQuery.h) || 24,
+      d: historyQuery.d.trim(),
+      d2: historyQuery.d2.trim(),
+      g: historyQuery.g,
+      m: historyQuery.m,
+      route: historyQuery.route.trim(),
+      by: historyQuery.by
+    }
+  });
+  if (signal.aborted) return;
+  const d = unwrapRawOrEnvelope(res);
+  if (d) historyData.value = d;
+  await nextTick();
+  if (signal.aborted) return;
+  renderHistoryChart();
 }
 
 function connectSse() {
@@ -520,12 +501,13 @@ function connectSse() {
     const es = new EventSource(String(sUrl), { withCredentials: true });
     eventSource = es;
     es.onopen = () => {
-      sseConnected.value = true;
+      if (es === eventSource) sseConnected.value = true;
     };
     es.onerror = () => {
-      sseConnected.value = false;
+      if (es === eventSource) sseConnected.value = false;
     };
     es.addEventListener('metrics', (ev: MessageEvent) => {
+      if (es !== eventSource) return;
       try {
         const snap = JSON.parse(ev.data);
         snapshotData.value = snap;
@@ -542,7 +524,7 @@ function connectSse() {
             avg: fmtDurUs(snap.requests.avg_us ?? 0)
           };
           if (Number(snap.uptime_ms) > 0) {
-            liveUptimeMs.value = Number(snap.uptime_ms);
+            syncUptime(Number(snap.uptime_ms));
           }
         }
       } catch {
@@ -550,6 +532,7 @@ function connectSse() {
       }
     });
     es.addEventListener('series', (ev: MessageEvent) => {
+      if (es !== eventSource) return;
       try {
         const payload = JSON.parse(ev.data);
         const pts = Array.isArray(payload) ? payload : Array.isArray(payload?.points) ? payload.points : [];
@@ -608,7 +591,7 @@ async function openTraces(reset = true) {
     if (!reset && tracesDrawer.nextBefore > 0) qs.set('before', String(tracesDrawer.nextBefore));
     const resp = await fetch(`${base}?${qs.toString()}`, { credentials: 'include', signal: controller.signal });
     const json = await safeParseJson(resp);
-    if (reqId !== tracesSeq || isUnmounted) return;
+    if (reqId !== tracesSeq) return;
     if (!resp.ok) {
       tracesDrawer.error =
         resp.status === 503
@@ -620,7 +603,7 @@ async function openTraces(reset = true) {
     tracesDrawer.items = reset ? list : [...tracesDrawer.items, ...list];
     tracesDrawer.nextBefore = Number(json?.next_before || 0);
   } catch (err: any) {
-    if (reqId !== tracesSeq || isUnmounted || err?.name === 'AbortError') return;
+    if (reqId !== tracesSeq || err?.name === 'AbortError') return;
     tracesDrawer.error = err?.message || '加载请求追踪失败';
   } finally {
     clearTimeout(timer);
@@ -652,14 +635,14 @@ async function openDiagnostics(method: string, route: string) {
     const qs = new URLSearchParams({ hours: String(diagDrawer.hours), method, route });
     const resp = await fetch(`${base}?${qs.toString()}`, { credentials: 'include', signal: controller.signal });
     const json = await safeParseJson(resp);
-    if (reqId !== diagSeq || isUnmounted) return;
+    if (reqId !== diagSeq) return;
     if (!resp.ok) {
       diagDrawer.error = json?.msg || `路由诊断加载失败（HTTP ${resp.status}）`;
       return;
     }
     diagDrawer.data = json;
   } catch (err: any) {
-    if (reqId !== diagSeq || isUnmounted || err?.name === 'AbortError') return;
+    if (reqId !== diagSeq || err?.name === 'AbortError') return;
     diagDrawer.error = err?.message || '路由诊断加载失败';
   } finally {
     clearTimeout(timer);
@@ -691,88 +674,68 @@ const topRouteColumns = createTopRouteColumns(openDiagnostics);
 const historyBucketColumns = HISTORY_BUCKET_COLUMNS;
 const historyRouteColumns = createHistoryRouteColumns(openDiagnostics);
 
-let isUnmounted = false;
-let isPageActive = true;
-let initGeneration = 0;
 let activeFetchController: AbortController | null = null;
+let needsRefresh = true;
 
-function resetFetchController(): AbortSignal {
-  activeFetchController?.abort();
-  activeFetchController = new AbortController();
-  return activeFetchController.signal;
-}
-
-function abortActiveFetches() {
+function pauseDashboard() {
+  needsRefresh ||= Boolean(activeFetchController) || mode.value === 'monitor' ||
+    (mode.value === 'overview' && showServerMetrics.value);
   activeFetchController?.abort();
   activeFetchController = null;
+  loading.value = false;
+  stopUptimeTicker();
+  closeSse();
   tracesSeq += 1;
   tracesAbortController?.abort();
   tracesAbortController = null;
+  tracesDrawer.loading = false;
   diagSeq += 1;
   diagAbortController?.abort();
   diagAbortController = null;
+  diagDrawer.loading = false;
 }
 
-function isInvocationAlive(gen: number): boolean {
-  return !isUnmounted && isPageActive && gen === initGeneration;
-}
-
-async function initByMode() {
-  const gen = ++initGeneration;
-  abortActiveFetches();
-  destroyCharts();
-  closeSse();
-  stopUptimeTicker();
-  if (!isInvocationAlive(gen)) return;
-
-  if (mode.value === 'overview') {
-    await loadOverview(gen);
-    if (isInvocationAlive(gen)) connectSse();
-  } else if (mode.value === 'monitor') {
-    await loadMonitor(gen);
-    if (isInvocationAlive(gen)) connectSse();
-  } else {
-    await loadHistory(gen);
+async function refreshDashboard() {
+  if (!isVisible()) return;
+  needsRefresh = false;
+  activeFetchController?.abort();
+  const controller = new AbortController();
+  activeFetchController = controller;
+  const { signal } = controller;
+  loading.value = true;
+  try {
+    if (mode.value === 'history') {
+      await loadHistory(signal);
+    } else {
+      await Promise.all([mode.value === 'monitor' ? loadMonitor(signal) : loadOverview(signal), loadAlerts(signal)]);
+      if (signal.aborted) return;
+      if (mode.value === 'overview' && !showServerMetrics.value) closeSse();
+      else if (!eventSource) connectSse();
+    }
+  } finally {
+    if (!signal.aborted) {
+      activeFetchController = null;
+      loading.value = false;
+    }
   }
 }
 
-onMounted(() => {
-  isUnmounted = false;
-  isPageActive = true;
-  initByMode();
-});
+const isVisible = useVisiblePage(() => {
+  if (needsRefresh) refreshDashboard();
+}, pauseDashboard);
 
-onActivated(() => {
-  if (isPageActive) return;
-  isPageActive = true;
-  initByMode();
+watch([() => props.apiObj, () => props.conf], () => {
+  pauseDashboard();
+  destroyCharts();
+  needsRefresh = true;
+  refreshDashboard();
 });
 
 onDeactivated(() => {
-  isPageActive = false;
-  initGeneration += 1;
-  abortActiveFetches();
-  stopUptimeTicker();
-  closeSse();
-});
-
-watch(
-  () => [props.apiObj, props.conf],
-  () => {
-    if (!isPageActive || isUnmounted) return;
-    initByMode();
-  }
-);
-
-onBeforeUnmount(() => {
-  isUnmounted = true;
-  isPageActive = false;
-  initGeneration += 1;
-  abortActiveFetches();
-  stopUptimeTicker();
-  closeSse();
+  needsRefresh = true;
   destroyCharts();
 });
+onBeforeUnmount(destroyCharts);
 </script>
 
 <template>
@@ -820,7 +783,7 @@ onBeforeUnmount(() => {
       <NSpace align="center" :size="8">
         <template v-if="mode === 'monitor'">
           <NInput v-model:value="monitorDay" size="small" placeholder="YYYY-MM-DD" style="width: 136px" />
-          <NButton size="small" type="primary" secondary @click="loadMonitor">
+          <NButton size="small" type="primary" secondary :loading="loading" @click="refreshDashboard">
             <template #icon><SvgIcon icon="mdi:refresh" /></template>
             查询 / 刷新
           </NButton>
@@ -848,7 +811,7 @@ onBeforeUnmount(() => {
             <template #icon><SvgIcon icon="mdi:api" /></template>
             接口文档
           </NButton>
-          <NButton size="small" type="primary" @click="loadOverview">
+          <NButton size="small" type="primary" :loading="loading" @click="refreshDashboard">
             <template #icon><SvgIcon icon="mdi:refresh" /></template>
             刷新数据
           </NButton>
@@ -1060,7 +1023,7 @@ onBeforeUnmount(() => {
                 { label: '按总耗时排序', value: 'time' }
               ]"
             />
-            <NButton size="small" type="primary" @click="loadHistory">查询</NButton>
+            <NButton size="small" type="primary" :loading="loading" @click="refreshDashboard">查询</NButton>
           </div>
         </NCard>
 

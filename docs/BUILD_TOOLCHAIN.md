@@ -75,7 +75,7 @@ node tests/wasm32/web_sdk.mjs <SDK根目录> _scratch/web-sdk-check
 
 验收还会提取包内示例指南中的 HTML 和 Zan 代码块，生成临时页面，用 SDK 编译并执行异步 GET 和列表更新。仓库内的 `case_zanc2_web_dom` 另验增量读取次数、输入法、列表节点复用、请求乱序完成和失败分支。正式上线前仍应通过 HTTP(S) 在目标浏览器验证加载和布局，检查 CDN 转发并区分完整的查询串。
 
-`case_zanc2_web_async` 使用本地模拟响应验证协程恢复、并发、取消、超时和 JSON。Windows 发布任务还用暂存 SDK 跑真实浏览器验收。在已安装 Chrome 和 Edge 的 Windows 开发机上可执行以下命令。
+`case_zanc2_web_async` 使用本地模拟响应验证协程恢复、并发、取消、超时、JSON、存储配额和 IndexedDB 事务回滚。浏览器矩阵还验证三种存储的中文与空值读写、刷新恢复、跨标签页隔离、交班清除和存储禁用时的提示。启用 SDK 模式的构建树用 `pwsh -File scripts/build.ps1 -Sdk -Target cross_sysroots` 更新宿主并保留 SDK 测试注册。Windows 发布任务还用暂存 SDK 跑真实浏览器验收。在已安装 Chrome 和 Edge 的 Windows 开发机上可执行以下命令。
 
 ```powershell
 npm install --prefix _scratch/web-pw --ignore-scripts --no-audit --no-fund playwright@1.62.1

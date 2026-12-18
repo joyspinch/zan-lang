@@ -77,7 +77,8 @@ async function check(name) {
   try {
     await new Promise((resolve, reject) => server.on('error', reject).listen(0, '127.0.0.1', resolve));
     const base = `http://127.0.0.1:${server.address().port}/demo/`;
-    const page = await browser.newPage({viewport: {width: 375, height: 800}});
+    const context = await browser.newContext({viewport: {width: 375, height: 800}});
+    const page = await context.newPage();
     page.setDefaultTimeout(15000);
     await page.addInitScript(() => {
       window.streams = 0;
@@ -155,6 +156,11 @@ async function check(name) {
     assert.deepEqual(JSON.parse(posted.body), {Id: 10, Title: '第一本', Favorite: true});
     assert.deepEqual(await titles.allTextContents(), ['第一本', '<b>第三本</b>']);
     assert.equal(await page.locator('li b').count(), 0);
+    for (const area of ['local', 'session', 'indexed']) {
+      await page.click('#' + area);
+      await page.waitForFunction(expected => document.querySelector('#stored').textContent === expected,
+        `${area} 卷一📖 200 200 200  200 404`);
+    }
     const orders = base + 'orders/index.html';
     const download = page.waitForResponse(r => r.url().includes('/orders/app.wasm?'));
     await page.goto(orders + '#/orders?open=1');
@@ -174,12 +180,14 @@ async function check(name) {
     assert.equal(await page.textContent('nav [aria-current=page]'), '订单');
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     await rows.first().locator('button').click();
+    await page.waitForFunction(() => document.querySelector('tbody').rows.length === 2);
     assert.equal(await rows.count(), 2);
     assert.equal(await page.textContent('[role=status]'), 'A107 已发货');
     await page.click('.toolbar button');
-    await page.waitForURL(orders + '#/orders');
+    await page.waitForURL(orders + '#/orders?open=0');
     await page.waitForSelector('tbody tr:nth-child(5)');
     await rows.first().locator('button').click();
+    await page.waitForFunction(() => document.querySelector('[role=status]').textContent.includes('已恢复'));
     assert.equal(await page.textContent('[role=status]'), 'A107 已恢复为待发货');
     await page.goBack();
     await page.waitForFunction(() => document.querySelectorAll('tbody tr').length === 3);
@@ -192,14 +200,47 @@ async function check(name) {
     await page.waitForSelector('section[data-zweb-route="*"]');
     await page.click('section[data-zweb-route="*"] a');
     await page.click('section a.primary');
+    await page.waitForSelector('tbody tr');
+    await rows.first().locator('button').click();
+    await page.waitForFunction(() => document.querySelector('tbody').rows.length === 2);
     await page.reload();
     await page.waitForSelector('html[data-zan=ready]');
-    await enter('小林');
     await page.waitForSelector('tbody tr');
-    assert.equal(await rows.count(), 3);
+    assert.equal(await rows.count(), 2);
+    assert.equal(await page.textContent('.kicker span'), '小溪');
+    await page.click('.toolbar button');
+    await page.waitForSelector('tbody tr:nth-child(5)');
+    assert.equal(await rows.first().locator('button').textContent(), '撤销');
+    await page.click('.toolbar button');
+    await page.waitForURL(orders + '#/orders?open=1');
+    // A separate tab shares IndexedDB and preferences but has no clerk.
+    const tab = await context.newPage();
+    tab.setDefaultTimeout(15000);
+    await tab.goto(orders + '#/orders');
+    await tab.fill('#clerk', '小林');
+    await tab.press('#clerk', 'Enter');
+    await tab.waitForSelector('tbody tr');
+    assert.equal(await tab.locator('tbody tr').count(), 2);
+    await tab.goto(orders + '#/orders?open=0');
+    await tab.waitForSelector('tbody tr:nth-child(5)');
+    await tab.close();
     await page.click('.leave');
     await page.waitForURL(orders + '#/');
+    await page.reload();
+    await page.waitForSelector('#clerk');
     assert.equal(await page.inputValue('#clerk'), '');
+    await page.addInitScript(() => {
+      for (const prop of ['indexedDB', 'localStorage', 'sessionStorage']) {
+        Object.defineProperty(window, prop, {get() { throw new DOMException('disabled', 'SecurityError'); }});
+      }
+    });
+    await page.reload();
+    await enter('临时值班');
+    await page.click('section a.primary');
+    await rows.first().locator('button').click();
+    await page.waitForFunction(() => document.querySelector('[role=status]').textContent.includes('未保存'));
+    assert.equal(await rows.count(), 2);
+    assert.match(await page.innerText('aside'), /重新登记/);
     for (const path of files.keys()) if (!path.endsWith('.html')) assert.ok(loaded.has(path), path);
     assert.deepEqual(errors, []);
     console.log(`${name} ${browser.version()} passed`);

@@ -1,3 +1,11 @@
+# Local input fixtures keep package-manager tests offline and independent of SDK releases.
+function(make_fixture name version)
+  set(dir "${WORK_DIR}/packages/Fixture.${name}")
+  file(MAKE_DIRECTORY "${dir}/src")
+  file(WRITE "${dir}/zan.pkg" "name = \"Fixture.${name}\"\nversion = \"${version}\"\n")
+  file(WRITE "${dir}/src/Item.zan" "namespace Fixture.${name};\npublic class Item {}\n")
+endfunction()
+
 # run_pm_cli.cmake: tests zan-pm CLI end-to-end
 if(NOT DEFINED ZAN_PM OR NOT DEFINED WORK_DIR)
     message(FATAL_ERROR "ZAN_PM and WORK_DIR must be defined")
@@ -5,6 +13,9 @@ endif()
 
 file(REMOVE_RECURSE "${WORK_DIR}")
 file(MAKE_DIRECTORY "${WORK_DIR}")
+make_fixture(Linq 1.2.0)
+make_fixture(Data 0.2.0)
+make_fixture(Caching 1.0.0)
 
 # 1. zan-pm init
 execute_process(
@@ -45,7 +56,7 @@ endif()
 file(READ "${WORK_DIR}/zan.pkg" init_pkg)
 file(WRITE "${WORK_DIR}/zan.pkg" "namespace_root = \"Example.Sample\"\nnamespace_layout = \"directory\"\n${init_pkg}")
 execute_process(
-    COMMAND "${ZAN_PM}" add Zan.Linq "^1.2.0" --project "${WORK_DIR}"
+    COMMAND "${ZAN_PM}" add Fixture.Linq "^1.2.0" --project "${WORK_DIR}"
     RESULT_VARIABLE res
     OUTPUT_VARIABLE out
     ERROR_VARIABLE err
@@ -75,8 +86,8 @@ execute_process(
 if(NOT res EQUAL 0)
     message(FATAL_ERROR "zan-pm list failed (${res}): ${out}\n${err}")
 endif()
-if(NOT out MATCHES "Zan\\.Linq")
-    message(FATAL_ERROR "zan-pm list did not output Zan.Linq: ${out}")
+if(NOT out MATCHES "Fixture\\.Linq")
+    message(FATAL_ERROR "zan-pm list did not output Fixture.Linq: ${out}")
 endif()
 
 # 4. zan-pm lock
@@ -96,14 +107,14 @@ endif()
 
 # 4b. A file occupying the installation path must survive a failed directory
 # move. Report the package error and clean up the temporary directory.
-set(blocker "${WORK_DIR}/.zan-packages/Zan.Linq")
+set(blocker "${WORK_DIR}/.zan-packages/Fixture.Linq")
 file(MAKE_DIRECTORY "${WORK_DIR}/.zan-packages")
 file(WRITE "${blocker}" "keep")
 execute_process(COMMAND "${ZAN_PM}" restore --project "${WORK_DIR}"
     RESULT_VARIABLE res OUTPUT_VARIABLE out ERROR_VARIABLE err)
 file(GLOB leftovers "${WORK_DIR}/.zan-packages/.stage-*")
 file(READ "${blocker}" contents)
-if(res EQUAL 0 OR NOT err MATCHES "failed to materialize package 'Zan.Linq'" OR leftovers OR NOT contents STREQUAL "keep")
+if(res EQUAL 0 OR NOT err MATCHES "failed to materialize package 'Fixture.Linq'" OR leftovers OR NOT contents STREQUAL "keep")
     message(FATAL_ERROR "unexpected restore conflict result (${res}): ${out} ${err} ${leftovers}")
 endif()
 file(REMOVE "${blocker}")
@@ -118,8 +129,8 @@ execute_process(
 if(NOT res EQUAL 0)
     message(FATAL_ERROR "zan-pm restore on zan.pkg failed (${res}): ${out}\n${err}")
 endif()
-if(NOT IS_DIRECTORY "${WORK_DIR}/.zan-packages/Zan.Linq")
-    message(FATAL_ERROR "zan-pm restore did not download Zan.Linq into .zan-packages")
+if(NOT IS_DIRECTORY "${WORK_DIR}/.zan-packages/Fixture.Linq")
+    message(FATAL_ERROR "zan-pm restore did not download Fixture.Linq into .zan-packages")
 endif()
 
 # 5. zan-pm check
@@ -135,7 +146,7 @@ endif()
 
 # 6. zan-pm remove
 execute_process(
-    COMMAND "${ZAN_PM}" remove Zan.Linq --project "${WORK_DIR}"
+    COMMAND "${ZAN_PM}" remove Fixture.Linq --project "${WORK_DIR}"
     RESULT_VARIABLE res
     OUTPUT_VARIABLE out
     ERROR_VARIABLE err
@@ -146,6 +157,9 @@ endif()
 
 file(REMOVE_RECURSE "${WORK_DIR}")
 file(MAKE_DIRECTORY "${WORK_DIR}")
+make_fixture(Linq 1.2.0)
+make_fixture(Data 0.2.0)
+make_fixture(Caching 1.0.0)
 
 # 7. zan-pm init --json (JSON manifest workflow)
 execute_process(
@@ -164,7 +178,7 @@ endif()
 
 # 8. zan-pm add with zan.json
 execute_process(
-    COMMAND "${ZAN_PM}" add Zan.Data "^0.2.0" --project "${WORK_DIR}"
+    COMMAND "${ZAN_PM}" add Fixture.Data "^0.2.0" --project "${WORK_DIR}"
     RESULT_VARIABLE res
     OUTPUT_VARIABLE out
     ERROR_VARIABLE err
@@ -183,8 +197,8 @@ execute_process(
 if(NOT res EQUAL 0)
     message(FATAL_ERROR "zan-pm list on zan.json failed (${res}): ${out}\n${err}")
 endif()
-if(NOT out MATCHES "Zan\\.Data")
-    message(FATAL_ERROR "zan-pm list did not output Zan.Data: ${out}")
+if(NOT out MATCHES "Fixture\\.Data")
+    message(FATAL_ERROR "zan-pm list did not output Fixture.Data: ${out}")
 endif()
 
 # 10. zan-pm restore with zan.json
@@ -197,8 +211,8 @@ execute_process(
 if(NOT res EQUAL 0)
     message(FATAL_ERROR "zan-pm restore failed (${res}): ${out}\n${err}")
 endif()
-if(NOT IS_DIRECTORY "${WORK_DIR}/.zan-packages/Zan.Data")
-    message(FATAL_ERROR "zan-pm restore did not download Zan.Data into .zan-packages")
+if(NOT IS_DIRECTORY "${WORK_DIR}/.zan-packages/Fixture.Data")
+    message(FATAL_ERROR "zan-pm restore did not download Fixture.Data into .zan-packages")
 endif()
 
 # 11. zan-pm publish with zan.json
@@ -213,10 +227,13 @@ if(NOT res EQUAL 0)
 endif()
 
 # 12. Use independent packages so a transitive dependency cannot mask a
-# missing array element. The JSON case above already restores the Zan.Data tree.
+# missing array element. The JSON case above already restores the Fixture.Data tree.
 file(REMOVE_RECURSE "${WORK_DIR}")
 file(MAKE_DIRECTORY "${WORK_DIR}")
-file(WRITE "${WORK_DIR}/zan.pkg" "name = \"ArrayDepApp\"\nversion = \"1.0.0\"\ndeps = [\n  \"Zan.Caching\",\n  \"Zan.Linq >= 1.0.0\"\n]\n")
+make_fixture(Linq 1.2.0)
+make_fixture(Data 0.2.0)
+make_fixture(Caching 1.0.0)
+file(WRITE "${WORK_DIR}/zan.pkg" "name = \"ArrayDepApp\"\nversion = \"1.0.0\"\ndeps = [\n  \"Fixture.Caching\",\n  \"Fixture.Linq >= 1.0.0\"\n]\n")
 execute_process(
     COMMAND "${ZAN_PM}" restore --project "${WORK_DIR}"
     RESULT_VARIABLE res
@@ -226,7 +243,7 @@ execute_process(
 if(NOT res EQUAL 0)
     message(FATAL_ERROR "zan-pm restore with top-level deps array failed (${res}): ${out}\n${err}")
 endif()
-if(NOT IS_DIRECTORY "${WORK_DIR}/.zan-packages/Zan.Caching" OR NOT IS_DIRECTORY "${WORK_DIR}/.zan-packages/Zan.Linq")
+if(NOT IS_DIRECTORY "${WORK_DIR}/.zan-packages/Fixture.Caching" OR NOT IS_DIRECTORY "${WORK_DIR}/.zan-packages/Fixture.Linq")
     message(FATAL_ERROR "zan-pm restore did not restore packages from top-level deps array")
 endif()
 

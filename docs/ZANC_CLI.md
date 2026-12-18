@@ -597,6 +597,22 @@ python -m http.server 8080 --bind 127.0.0.1 --directory dist/web
 两种响应都设置 `Vary: Accept-Encoding`。`application/wasm` 支持边下载边编译，流式 API 缺失或
 MIME 不符时从同一响应读取字节。无需浏览器直接请求 `.gz`。
 
+#### 浏览器存储
+
+在 `async void OnLoad()` 或异步事件中使用 `Zan.Gui.Markup.Forms` 下的 `WebStorage`。键和值都是字符串。项目包含 `zan.proj` 时，将 `"Native"` 加入 `capabilities`，以声明宿主等待接口 `Form.Park` 的 `extern` 调用。完整用法见[订单模板](../templates/web/web-orders/README.md)。
+
+```zan
+WebReply saved = await WebStorage.SetAsync(WebStore.Local, "view", "compact");
+WebReply current = await WebStorage.GetAsync(WebStore.Local, "view");
+WebReply removed = await WebStorage.RemoveAsync(WebStore.Local, "view");
+```
+
+`WebStore.Local` 适合小型偏好，`WebStore.Session` 适合当前标签页内的临时状态，`WebStore.IndexedDB` 适合按键存取较大记录。前两者的浏览器底层读写仍是同步操作，避免用它们频繁读写大文本。IndexedDB 在事务提交后返回成功。不同操作独立完成，依赖上一次结果的操作要依次 `await`。
+
+`WebReply.Status` 为宿主本地状态码，存储操作不会发送 HTTP 请求。`200` 成功，读取时 `Body` 是原值（包括空字符串），删除不存在的键也成功。`404` 表示读取的键不存在，`422` 表示已有值不是字符串，`503` 表示存储不可用、被禁用或发生其他错误，`507` 表示配额不足。只有成功读取时才使用 `Body`。首次打开数据库被阻止或超过 5 秒时返回 `503`。
+
+按当前页面的源和目录划分存储。Web Storage 键前缀是 `zan-web:<目录路径>:`，IndexedDB 库名为该前缀加 `v1`，表名为 `items`。查询串和片段不改变目录。前缀只用于避免误覆盖，同源脚本仍能读取数据。不要写入凭证或用本机记录做身份校验。浏览器可能清理本机数据，重要记录应由服务端持久化。
+
 #### 增量绑定、请求和列表
 
 同一元素的 `bind` 先写入字段，再运行 `@input` 或 `@change`，最后统一刷新。WASM 比较上次的字段值，只向浏览器传输变化值。同一字段供多个元素使用时只传一次。中文输入法组字期间延迟处理。每次刷新仍要比较已绑定的字段和列表项，大列表建议分页。

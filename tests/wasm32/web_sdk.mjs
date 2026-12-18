@@ -1,5 +1,5 @@
-// Run with Node 20+ against an extracted SDK. Only the fixed counter's DOM
-// is simulated. The compiler, example, browser host and WASM must work together.
+// Run with Node 20+ against an extracted SDK. Simulate the DOM and storage
+// while exercising the packaged compiler, templates, browser host and WASM.
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
@@ -46,6 +46,7 @@ function checkTopic(name, folder, files) {
 const orders = 'templates/web/web-orders';
 if (windows) {
   assert.match(text(sdk, 'ai/skills/zan-development/SKILL.md'), /--target web --publish/);
+  assert.match(text(sdk, 'ai/skills/zan-development/SKILL.md'), /WebStorage\.GetAsync/);
   checkTopic('web-counter', 'examples/web_counter', ['Counter.zan', 'Counter.html', 'Counter.css', 'assets/book.svg', 'README.md']);
   checkTopic('web-orders', orders, ['src/Orders.zan', 'src/Orders.html', 'src/Orders.css', 'zan.proj', 'README.md']);
 }
@@ -92,6 +93,25 @@ assert.deepEqual(read(site, 'app.css'), read(example, 'Counter.css'));
 const js = read(site, 'zan-web.js');
 assert.deepEqual(js, read(tool, 'wasm32/web/zan-dom.js'));
 const {mount} = await import('data:text/javascript;base64,' + js.toString('base64'));
+// The real browser suite covers IndexedDB commits. With IndexedDB absent,
+// the bundled template should still read preferences and the current shift.
+const deskRoot = new EventTarget();
+const deskWindow = deskRoot.defaultView = new EventTarget();
+deskWindow.location = {pathname: '/demo/index.html', hash: '#/orders'};
+const lookups = [];
+deskWindow.sessionStorage = {getItem(key) { lookups.push(key); return '小溪'; }};
+deskWindow.localStorage = {getItem(key) { lookups.push(key); return '1'; }};
+const deskHtml = text(desk, 'index.html');
+const output = pattern => ({attributes: [{name: 'data-zweb-text', value: deskHtml.match(pattern)[1]}]});
+const clerk = output(/<span data-zweb-text="(\d+)"/);
+const filter = output(/<button [^>]*data-zweb-text="(\d+)"[^>]*><\/button>/);
+const routing = {attributes: [{name: 'data-zweb-routing', value: ''}]};
+deskRoot.querySelectorAll = () => [clerk, filter, routing];
+await mount(deskRoot, read(desk, 'app.wasm'));
+await new Promise(resolve => setImmediate(resolve));
+assert.deepEqual(lookups, ['zan-web:/demo/:orders.clerk', 'zan-web:/demo/:orders.open']);
+assert.equal(clerk.textContent, '小溪');
+assert.equal(filter.textContent, '查看全部订单');
 const root = new EventTarget();
 const nodes = [];
 for (const [, localName, attrs] of html.matchAll(/<(button|output|input|h1)\b([^>]*)>/g)) {

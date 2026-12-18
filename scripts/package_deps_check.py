@@ -2,11 +2,11 @@
 # -*- coding: utf-8 -*-
 """packages/ 依赖门禁：包间不得成环，基础层不得向上依赖（WC §14/§17）。
 
-从源码重建依赖图，核对 zan.pkg 的显式依赖及可选的 namespace_root 声明。
+主仓默认只检查 SDK 锁文件。指定 --sources 后从已安装源码重建依赖图，并核对声明。
 检查以下约束：
 
   1. 包依赖图无环（强连通分量大小必须为 1）；
-  2. 基础层（FOUNDATION）只能依赖基础层——它们被几乎所有包依赖，向上依赖
+  2. 基础层（tools/sdk_packages/policy.json）只能依赖基础层——它们被几乎所有包依赖，向上依赖
      会把上层整包拖进每个程序的编译图。
   3. 声明 namespace_root 的包只能在该范围内声明类型，防止延迟索引漏掉源码。
      namespace_layout = "directory" 还要求声明逐段匹配目录，允许直属 Models/。
@@ -21,32 +21,16 @@
     下声明的类型名，才成边。
   - 包内 `tests/` 目录不计（测试可依赖 Zan.Testing 等）。
 
-用法：python3 scripts/package_deps_check.py [--root REPO] [--graph]
+用法：python3 scripts/package_deps_check.py [--root REPO] [--graph] [--sources]
 退出码：0 干净；1 有违规（逐条打到 stdout）。
 """
 
 import argparse
 import re
-import subprocess
+import json
 import sys
 from collections import defaultdict
 from pathlib import Path
-
-# 基础层：只能依赖本集合内的包。新增基础包或放宽时改这里并写明理由。
-FOUNDATION = {
-    "Zan.IO",
-    "Zan.Text",
-    "Zan.Json",
-    "Zan.Security",
-    "Zan.Diagnostics",
-    "Zan.Linq",
-    "Zan.Testing",
-}
-
-# S25 确定性隔离门禁：Zan.Game 核心包不得反向依赖 GUI/Markup/Socket（已拆至 Zan.Game.Gui / Zan.Game.Net）。
-S25_FORBIDDEN_DEPS = {
-    "Zan.Game": {"Zan.Gui", "Zan.Gui.Markup", "Zan.Net"},
-}
 
 NS_RE = re.compile(r"^\s*namespace\s+([\w.]+)\s*;", re.M)
 USING_RE = re.compile(r"^\s*using\s+([\w.]+)\s*;", re.M)
@@ -269,15 +253,34 @@ def main():
     ap.add_argument("--root", default=str(Path(__file__).resolve().parent.parent))
     ap.add_argument("--graph", action="store_true", help="打印完整依赖图")
     ap.add_argument("--sync-manifests", action="store_true", help="同步显式 [dependencies] 到 packages/*/zan.pkg")
+    ap.add_argument("--sources", action="store_true", help="检查已安装源码，不下载或修改包")
     args = ap.parse_args()
     root = Path(args.root)
 
-    if (root / "tools/sdk_packages/zan.lock").is_file():
+    project = root / "tools/sdk_packages"
+    policy_file = project / "policy.json"
+    policy = json.loads(read(policy_file)) if policy_file.is_file() else {}
+    foundation = set(policy.get("foundation", []))
+    forbidden_deps = policy.get("forbidden", {})
+    locked = None
+    if (project / "zan.lock").is_file():
         if args.sync_manifests:
-            sys.exit("Edit manifests in the standalone package repositories, then refresh tools/sdk_packages/zan.lock.")
-        if subprocess.call([sys.executable, "-I", "-B", str(root / "scripts/restore_sdk_packages.py"), "--dev"]):
-            return 1
-    packages, deps, evidence, errors = build_graph(root)
+            sys.exit("Edit manifests in the standalone repositories, then refresh the SDK lock.")
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from restore_sdk_packages import load_lock
+        locked = load_lock(project)
+    check_sources = args.sources or locked is None
+    if check_sources:
+        if not (root / "packages").is_dir():
+            sys.exit("No installed package sources found")
+        packages, deps, evidence, errors = build_graph(root)
+        if locked and set(locked) - set(packages):
+            errors.append("missing sources: " + ", ".join(sorted(set(locked) - set(packages))))
+    else:
+        packages = sorted(locked)
+        deps = {p: {d.partition("@")[0] for d in locked[p]["dependencies"]} for p in packages}
+        evidence = {(p, q): "zan.lock" for p in packages for q in deps[p]}
+        errors = []
     if args.sync_manifests:
         n = sync_manifests(root, packages, deps)
         print(f"package-deps: synced [dependencies] in {n} zan.pkg manifests")
@@ -290,14 +293,14 @@ def main():
             ]
             errors.append("dependency cycle: " + " <-> ".join(comp) + "\n" + "\n".join(edges))
 
-    for p in sorted(FOUNDATION):
+    for p in sorted(foundation):
         for q in sorted(deps.get(p, ())):
-            if q not in FOUNDATION:
+            if q not in foundation:
                 errors.append(
                     f"foundation package {p} depends on non-foundation {q}: {evidence[(p, q)]}"
                 )
 
-    for p, forbidden in sorted(S25_FORBIDDEN_DEPS.items()):
+    for p, forbidden in sorted(forbidden_deps.items()):
         for q in sorted(deps.get(p, ())):
             if q in forbidden:
                 errors.append(
@@ -305,7 +308,7 @@ def main():
                 )
 
     pkg_root = root / "packages"
-    for p in packages:
+    for p in packages if check_sources else ():
         declared = set(parse_declared_deps(pkg_root / p / "zan.pkg").keys())
         actual = set(deps.get(p, ()))
         missing = sorted(actual - declared)
@@ -323,7 +326,8 @@ def main():
         for e in errors:
             print("package-deps: " + e)
         return 1
-    print(f"package-deps OK: {len(packages)} packages, no cycles, foundation layer closed, namespace roots checked, manifests synced")
+    mode = "installed sources" if check_sources else "offline SDK lock"
+    print(f"package-deps OK: {len(packages)} packages ({mode})")
     return 0
 
 
