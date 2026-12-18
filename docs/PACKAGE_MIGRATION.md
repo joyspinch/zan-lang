@@ -4,6 +4,33 @@
 
 业务项目可以通过 [zan-pm 按需安装不同作者的 GitHub 包](PM_GITHUB.md)。只有需要编辑包源码时才需要在本机保留对应的开发仓库。
 
+## 以后在哪儿更新
+
+| 场景 | 检查 | 同步 |
+| --- | --- | --- |
+| 业务项目跟进上游 | `zan-pm outdated` | `zan-pm update --all`，验证后提交项目的 `zan.lock` |
+| 团队成员复现项目 | `git diff -- zan.lock` | 取得团队提交后执行 `zan-pm install --frozen` 和 `zan-pm verify` |
+| 维护多个包的源码 | `python -B scripts/sync_package_repos.py` | `python -B scripts/sync_package_repos.py --apply` |
+
+最后一行在 `zan-lang` 根目录运行，默认扫描同级 `zan-packages-split` 下已有的独立仓。可以用 `--root <目录>` 指定其他独立包开发目录。只对信任的本地仓库使用。脚本从每个仓库的 GitHub `origin` 读取 `main`，支持不同作者。`different` 只表示提交不同。加 `--apply` 会逐仓获取并尝试快进，保留未提交修改、独有提交和分叉，需人工处理的仓库列为 `review` 并返回非零。已成功的仓库不会回退。脚本不推送，也不改业务项目的锁文件。
+
+## 主仓移除剩余源码的顺序
+
+1. **先锁定公开依赖。** [工具链包清单](../tools/sdk_packages/zan.pkg) 和 [对应的锁文件](../tools/sdk_packages/zan.lock) 记录主仓仍使用的 102 个公开包。清单按包显式指定 GitHub 来源，锁文件固定提交和内容摘要。`Zan.Commercial` 仍受专有许可约束，未列入公开清单。清单放在独立目录，避免在主仓根目录引入 `zan.lock`，现有 `--package-project` 会拒绝带锁的显式工程根。
+2. **处理各台电脑的差异。** 按下文逐包备份、合并并推送。之后只在独立仓维护包源码。在移除对应目录前，核对主仓最后一次提交、工作区和锁定版本，确保所有改动都有去处。主仓现有包仍参与构建，更新锁文件暂时不会切换它们。
+3. **让全新检出可以自举。** 在 CMake 配置前准备能读该锁文件的 `zan-pm`，在开发机和 CI 使用同一份锁。先验证空缓存恢复，再调整 `cmake/ZanTestsConformance.cmake`、`cmake/ZanTestsPackages.cmake`、`scripts/package_deps_check.py` 和各平台 SDK 打包脚本，使其使用同一份恢复结果，保留驱动、工具和资源文件。过渡期间避免同时加载两份同名源码。
+4. **按批切换。** 先切换没有其他包依赖的包，逐批运行受影响的用例，再迁移 GUI、MVC 和基础包。`Zan.Sdk.Core` 在依赖它的工程完成验证前继续保留。若 `Zan.Commercial` 仍私有，将 `commercial_industrial_hardening`、`trusted_public_key_rotation` 中依赖它的断言迁入私仓，保留公开部分。如果改为公开许可，先同步授权信息并将其加入公开清单。完成全新检出的编译、测试和 SDK 安装验证后，再移除最后一批源码。移除当前目录不会抹去 Git 历史。
+
+Windows 下可以独立检查该清单。`outdated` 会联网，`lock --update` 仅在准备更新锁文件时运行。首次验证已有锁文件时可直接用 `install --frozen` 恢复到 `tools/sdk_packages/.zan-packages`。
+
+```powershell
+.\build\zan-pm.exe outdated --project tools\sdk_packages
+.\build\zan-pm.exe lock --update --project tools\sdk_packages
+git diff -- tools/sdk_packages/zan.lock
+.\build\zan-pm.exe install --frozen --project tools\sdk_packages
+.\build\zan-pm.exe verify --project tools\sdk_packages
+```
+
 ## 每台旧电脑先备份，再更新主仓
 
 暂停对包的编辑。在原 `zan-lang` 根目录用 PowerShell 和 Python 3.10+ 执行以下命令。先保留原有提交、暂存区、未跟踪文件和 stash。不要先执行 pull、rebase、reset、clean 或 stash pop。
