@@ -92,6 +92,7 @@ internal sealed class GuiCommandStream : IDisposable {
     private int[] polyCountsScratch;
     private float[] quadBatchScratch;
     private float[] colorMatScratch;
+    private GuiBitmap rawBmpScratch;
 
     public GuiCommandStream() {
         this.buf = (nint)0;
@@ -301,6 +302,10 @@ internal sealed class GuiCommandStream : IDisposable {
         this.polyPtsScratch = null;
         this.polyCountsScratch = null;
         this.quadBatchScratch = null;
+        if (this.rawBmpScratch != null) {
+            this.rawBmpScratch.FreeNative();
+            this.rawBmpScratch = null;
+        }
     }
 
     private void ClearManagedPools() {
@@ -728,6 +733,16 @@ internal sealed class GuiCommandStream : IDisposable {
         return this.quadBatchScratch;
     }
 
+    private GuiBitmap EnsureRawBmpScratch(int width, int height) {
+        GuiBitmap bmp = this.rawBmpScratch;
+        if (bmp == null || !bmp.IsValid() || bmp.Width != width || bmp.Height != height) {
+            if (bmp != null) { bmp.FreeNative(); }
+            bmp = new GuiBitmap(width, height);
+            this.rawBmpScratch = bmp;
+        }
+        return bmp;
+    }
+
     private void ReplayExtendedOp(GuiHost host, IGuiBackend be, GuiSurface s, int op, int sid, nint p, long b) {
         if (op == OpBlur) {
             be.Blur(s,
@@ -838,7 +853,7 @@ internal sealed class GuiCommandStream : IDisposable {
             if (width > 0 && height > 0 && this.payloadBuf != (nint)0 && off >= 0L) {
                 nint rawPtr = this.payloadBuf + (nint)off;
                 if (!host.TryBlitNativePixels(sid, rawPtr, width, height, width, serial, dx, dy, dw, dh, sx, sy, sw, sh)) {
-                    GuiBitmap bmp = new GuiBitmap(width, height);
+                    GuiBitmap bmp = this.EnsureRawBmpScratch(width, height);
                     if (bmp.IsValid()) {
                         NativeMemory.Copy((nint)bmp.Pixels, rawPtr, (nint)((long)width * (long)height * 4L));
                         uint s32 = (uint)(serial & 0xFFFFFFFFUL);
@@ -876,7 +891,7 @@ internal sealed class GuiCommandStream : IDisposable {
                 return;
             }
             if (bmp == null && rawPtr != (nint)0 && width > 0 && height > 0) {
-                bmp = new GuiBitmap(width, height);
+                bmp = this.EnsureRawBmpScratch(width, height);
                 if (bmp.IsValid()) {
                     NativeMemory.Copy((nint)bmp.Pixels, rawPtr, (nint)((long)width * (long)height * 4L));
                     uint s32 = (uint)(serial & 0xFFFFFFFFUL);
@@ -1259,6 +1274,212 @@ internal sealed class GuiCommandStream : IDisposable {
             w == NativeMemory.At<int>(p, b + 4L) && h == NativeMemory.At<int>(p, b + 5L);
     }
 
+    private static bool TryIntermediateDrawBounds(
+        nint p, long nb, int op, string[] strs,
+        int simX0, int simY0, int simX1, int simY1,
+        out int bx0, out int by0, out int bx1, out int by1
+    ) {
+        bx0 = 0; by0 = 0; bx1 = 0; by1 = 0;
+        if (op == OpFillRect || op == OpFillRound || op == OpDrawRound || op == OpSurfaceRound
+            || op == OpFillVGrad || op == OpFillGrad || op == OpBlit) {
+            int x = NativeMemory.At<int>(p, nb + 2L);
+            int y = NativeMemory.At<int>(p, nb + 3L);
+            int w = NativeMemory.At<int>(p, nb + 4L);
+            int h = NativeMemory.At<int>(p, nb + 5L);
+            if (w <= 0 || h <= 0) { return true; }
+            bx0 = x > simX0 ? x : simX0;
+            by0 = y > simY0 ? y : simY0;
+            long ex = (long)x + (long)w;
+            long ey = (long)y + (long)h;
+            bx1 = ex < (long)simX1 ? (int)ex : simX1;
+            by1 = ey < (long)simY1 ? (int)ey : simY1;
+            return true;
+        }
+        if (op == OpShadowRound) {
+            int x = NativeMemory.At<int>(p, nb + 2L);
+            int y = NativeMemory.At<int>(p, nb + 3L);
+            int w = NativeMemory.At<int>(p, nb + 4L);
+            int h = NativeMemory.At<int>(p, nb + 5L);
+            int blur = NativeMemory.At<int>(p, nb + 7L);
+            int pad = blur > 0 ? blur * 2 + 4 : 2;
+            bx0 = (x - pad) > simX0 ? (x - pad) : simX0;
+            by0 = (y - pad) > simY0 ? (y - pad) : simY0;
+            long ex = (long)x + (long)w + (long)pad;
+            long ey = (long)y + (long)h + (long)pad;
+            bx1 = ex < (long)simX1 ? (int)ex : simX1;
+            by1 = ey < (long)simY1 ? (int)ey : simY1;
+            return true;
+        }
+        if (op == OpFillCircle || op == OpDrawCircle || op == OpFillRadial || op == OpFillSector) {
+            int cx = NativeMemory.At<int>(p, nb + 2L);
+            int cy = NativeMemory.At<int>(p, nb + 3L);
+            int rad = NativeMemory.At<int>(p, nb + 4L);
+            int pad = (op == OpDrawCircle ? NativeMemory.At<int>(p, nb + 6L) : 0) + rad + 4;
+            bx0 = (cx - pad) > simX0 ? (cx - pad) : simX0;
+            by0 = (cy - pad) > simY0 ? (cy - pad) : simY0;
+            bx1 = (cx + pad) < simX1 ? (cx + pad) : simX1;
+            by1 = (cy + pad) < simY1 ? (cy + pad) : simY1;
+            return true;
+        }
+        if (op == OpDrawLine) {
+            int x0 = NativeMemory.At<int>(p, nb + 2L);
+            int y0 = NativeMemory.At<int>(p, nb + 3L);
+            int x1 = NativeMemory.At<int>(p, nb + 4L);
+            int y1 = NativeMemory.At<int>(p, nb + 5L);
+            int th = NativeMemory.At<int>(p, nb + 7L);
+            int pad = (th > 1 ? th : 1) + 3;
+            int lx = (x0 < x1 ? x0 : x1) - pad;
+            int ly = (y0 < y1 ? y0 : y1) - pad;
+            int rx = (x0 > x1 ? x0 : x1) + pad + 1;
+            int ry = (y0 > y1 ? y0 : y1) + pad + 1;
+            bx0 = lx > simX0 ? lx : simX0;
+            by0 = ly > simY0 ? ly : simY0;
+            bx1 = rx < simX1 ? rx : simX1;
+            by1 = ry < simY1 ? ry : simY1;
+            return true;
+        }
+        if (op == OpDrawText) {
+            int ty = NativeMemory.At<int>(p, nb + 3L);
+            int fs = (int)Math.Ceiling((double)NativeMemory.At<float>(p, nb + 5L));
+            int ang = NativeMemory.At<int>(p, nb + 7L);
+            int tSlot = NativeMemory.At<int>(p, nb + 8L);
+            string txt = (strs != null && tSlot >= 0 && tSlot < strs.Length) ? strs[tSlot] : null;
+            bool single = ang == 0 && fs > 0 && fs <= 128 && txt != null;
+            if (single) {
+                for (int k = 0; k < txt.Length; k = k + 1) {
+                    char ch = txt[k];
+                    if (ch == '\n' || ch == '\r') { single = false; break; }
+                }
+            }
+            if (single) {
+                int top = ty - fs - 4;
+                int bot = ty + fs * 2 + 8;
+                bx0 = simX0;
+                bx1 = simX1;
+                by0 = top > simY0 ? top : simY0;
+                by1 = bot < simY1 ? bot : simY1;
+            } else {
+                bx0 = simX0; by0 = simY0; bx1 = simX1; by1 = simY1;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static bool TrimOccludedRect(
+        nint p, int idx, int n, int sid, GuiSurface s, string[] strs,
+        ref int rx0, ref int ry0, ref int rx1, ref int ry1
+    ) {
+        int cX0 = s.ClipX0 > 0 ? s.ClipX0 : 0;
+        int cY0 = s.ClipY0 > 0 ? s.ClipY0 : 0;
+        int cX1 = s.ClipX1 < s.Width ? s.ClipX1 : s.Width;
+        int cY1 = s.ClipY1 < s.Height ? s.ClipY1 : s.Height;
+        if (rx0 < cX0) { rx0 = cX0; }
+        if (ry0 < cY0) { ry0 = cY0; }
+        if (rx1 > cX1) { rx1 = cX1; }
+        if (ry1 > cY1) { ry1 = cY1; }
+        if (rx1 <= rx0 || ry1 <= ry0) { return true; }
+
+        int simX0 = cX0; int simY0 = cY0; int simX1 = cX1; int simY1 = cY1;
+        int stkDepth = 0;
+        int s0x0 = 0; int s0y0 = 0; int s0x1 = 0; int s0y1 = 0;
+        int s1x0 = 0; int s1y0 = 0; int s1x1 = 0; int s1y1 = 0;
+        int dX0 = cX1; int dY0 = cY1; int dX1 = cX0; int dY1 = cY0;
+        int maxJ = idx + 24 < n ? idx + 24 : n - 1;
+        for (int j = idx + 1; j <= maxJ; j = j + 1) {
+            long nb = (long)j * (long)StrideInts;
+            int op = NativeMemory.At<int>(p, nb);
+            if (IsTwoSlotOp(op) || NativeMemory.At<int>(p, nb + 1L) != sid) { break; }
+            if (op == OpPushClip) {
+                if (stkDepth >= 2) { break; }
+                if (stkDepth == 0) { s0x0 = simX0; s0y0 = simY0; s0x1 = simX1; s0y1 = simY1; }
+                else { s1x0 = simX0; s1y0 = simY0; s1x1 = simX1; s1y1 = simY1; }
+                stkDepth = stkDepth + 1;
+                int px = NativeMemory.At<int>(p, nb + 2L);
+                int py = NativeMemory.At<int>(p, nb + 3L);
+                int pw = NativeMemory.At<int>(p, nb + 4L);
+                int ph = NativeMemory.At<int>(p, nb + 5L);
+                if (pw <= 0 || ph <= 0) { simX1 = simX0; simY1 = simY0; continue; }
+                if (px > simX0) { simX0 = px; }
+                if (py > simY0) { simY0 = py; }
+                long px1 = (long)px + (long)pw;
+                long py1 = (long)py + (long)ph;
+                if (px1 < (long)simX1) { simX1 = (int)px1; }
+                if (py1 < (long)simY1) { simY1 = (int)py1; }
+                continue;
+            }
+            if (op == OpPopClip) {
+                if (NativeMemory.At<int>(p, nb + 2L) != 0) {
+                    simX0 = 0; simY0 = 0; simX1 = s.Width; simY1 = s.Height;
+                    stkDepth = 0;
+                    continue;
+                }
+                if (stkDepth <= 0) { break; }
+                stkDepth = stkDepth - 1;
+                if (stkDepth == 0) { simX0 = s0x0; simY0 = s0y0; simX1 = s0x1; simY1 = s0y1; }
+                else { simX0 = s1x0; simY0 = s1y0; simX1 = s1x1; simY1 = s1y1; }
+                continue;
+            }
+            bool isOpaqueWrite = op == OpClear || op == OpClearRect
+                || (op == OpFillRect && (NativeMemory.At<int>(p, nb + 6L) & 0xff000000) == 0xff000000);
+            if (!isOpaqueWrite) {
+                int bx0; int by0; int bx1; int by1;
+                if (!TryIntermediateDrawBounds(p, nb, op, strs, simX0, simY0, simX1, simY1, out bx0, out by0, out bx1, out by1)) {
+                    break;
+                }
+                if (bx1 > bx0 && by1 > by0) {
+                    if (bx0 < dX0) { dX0 = bx0; }
+                    if (by0 < dY0) { dY0 = by0; }
+                    if (bx1 > dX1) { dX1 = bx1; }
+                    if (by1 > dY1) { dY1 = by1; }
+                }
+                continue;
+            }
+            int wx0 = 0; int wy0 = 0; int wx1 = 0; int wy1 = 0;
+            if (op == OpClear) {
+                wx0 = simX0; wy0 = simY0; wx1 = simX1; wy1 = simY1;
+            } else {
+                int fx = NativeMemory.At<int>(p, nb + 2L);
+                int fy = NativeMemory.At<int>(p, nb + 3L);
+                int fw = NativeMemory.At<int>(p, nb + 4L);
+                int fh = NativeMemory.At<int>(p, nb + 5L);
+                if (fw <= 0 || fh <= 0) { continue; }
+                wx0 = fx > simX0 ? fx : simX0;
+                wy0 = fy > simY0 ? fy : simY0;
+                long fxEnd = (long)fx + (long)fw;
+                long fyEnd = (long)fy + (long)fh;
+                wx1 = fxEnd < (long)simX1 ? (int)fxEnd : simX1;
+                wy1 = fyEnd < (long)simY1 ? (int)fyEnd : simY1;
+            }
+            if (wx1 <= wx0 || wy1 <= wy0) { continue; }
+            if (dX1 > dX0 && dY1 > dY0 && dX0 < wx1 && dX1 > wx0 && dY0 < wy1 && dY1 > wy0) {
+                int botH = wy1 - (dY1 > wy0 ? dY1 : wy0);
+                int topH = (dY0 < wy1 ? dY0 : wy1) - wy0;
+                if (botH >= topH && botH > 0) { wy0 = dY1 > wy0 ? dY1 : wy0; }
+                else if (topH > 0) { wy1 = dY0 < wy1 ? dY0 : wy1; }
+                else {
+                    int rgtW = wx1 - (dX1 > wx0 ? dX1 : wx0);
+                    int lftW = (dX0 < wx1 ? dX0 : wx1) - wx0;
+                    if (rgtW >= lftW && rgtW > 0) { wx0 = dX1 > wx0 ? dX1 : wx0; }
+                    else if (lftW > 0) { wx1 = dX0 < wx1 ? dX0 : wx1; }
+                    else { continue; }
+                }
+            }
+            if (wx1 <= wx0 || wy1 <= wy0) { continue; }
+            if (wx0 <= rx0 && wy0 <= ry0 && wx1 >= rx1 && wy1 >= ry1) { return true; }
+            if (wx0 <= rx0 && wx1 >= rx1) {
+                if (wy0 <= ry0 && wy1 > ry0) { ry0 = wy1; }
+                else if (wy1 >= ry1 && wy0 < ry1) { ry1 = wy0; }
+            }
+            if (wy0 <= ry0 && wy1 >= ry1) {
+                if (wx0 <= rx0 && wx1 > rx0) { rx0 = wx1; }
+                else if (wx1 >= rx1 && wx0 < rx1) { rx1 = wx0; }
+            }
+            if (rx1 <= rx0 || ry1 <= ry0) { return true; }
+        }
+        return false;
+    }
+
 #if !ZAN_GUI_CPU_ONLY
     private void ExecuteGpu(GuiHost host, GuiGlBackend gpu, nint p, int n) {
         Action[] jobs = this.jobPool;
@@ -1466,6 +1687,7 @@ internal sealed class GuiCommandStream : IDisposable {
 #endif
 
     private void ExecuteGeneric(GuiHost host, nint p, int n) {
+        string[] strs = this.strPool;
         Action[] jobs = this.jobPool;
         IGuiBackend be = host.ActiveBackend;
         int cachedSid = -1;
@@ -1491,12 +1713,23 @@ internal sealed class GuiCommandStream : IDisposable {
             }
             GuiSurface s = cachedSurf;
             if (s == null || !s.IsValid()) { continue; }
-            if ((op == OpClear || op == OpClearRect) && i + 1 < n && ReplacesClear(p, b, sid, s)) { continue; }
             if (op == OpFillRect) {
-                be.FillRect(s,
-                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
-                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
-                    (uint)NativeMemory.At<int>(p, b + 6L));
+                int fx = NativeMemory.At<int>(p, b + 2L);
+                int fy = NativeMemory.At<int>(p, b + 3L);
+                int fw = NativeMemory.At<int>(p, b + 4L);
+                int fh = NativeMemory.At<int>(p, b + 5L);
+                uint fcol = (uint)NativeMemory.At<int>(p, b + 6L);
+                if ((fcol >> 24) == 255U && fw > 0 && fh > 0 && (long)fw * (long)fh >= 16384L && i + 1 < n) {
+                    int rx0 = fx; int ry0 = fy;
+                    long rx1L = (long)fx + (long)fw;
+                    long ry1L = (long)fy + (long)fh;
+                    int rx1 = rx1L > (long)s.Width ? s.Width : (int)rx1L;
+                    int ry1 = ry1L > (long)s.Height ? s.Height : (int)ry1L;
+                    if (TrimOccludedRect(p, i, n, sid, s, strs, ref rx0, ref ry0, ref rx1, ref ry1)) { continue; }
+                    be.FillRect(s, rx0, ry0, rx1 - rx0, ry1 - ry0, fcol);
+                } else {
+                    be.FillRect(s, fx, fy, fw, fh, fcol);
+                }
             } else if (op == OpFillRound) {
                 be.FillRound(s,
                     NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
@@ -1504,12 +1737,21 @@ internal sealed class GuiCommandStream : IDisposable {
                     NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L),
                     (uint)NativeMemory.At<int>(p, b + 8L));
             } else if (op == OpClear) {
-                be.ClearRect(s, 0, 0, s.Width, s.Height, (uint)NativeMemory.At<int>(p, b + 2L));
+                int rx0 = 0; int ry0 = 0; int rx1 = s.Width; int ry1 = s.Height;
+                if (i + 1 < n && TrimOccludedRect(p, i, n, sid, s, strs, ref rx0, ref ry0, ref rx1, ref ry1)) { continue; }
+                be.ClearRect(s, rx0, ry0, rx1 - rx0, ry1 - ry0, (uint)NativeMemory.At<int>(p, b + 2L));
             } else if (op == OpClearRect) {
-                be.ClearRect(s,
-                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
-                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
-                    (uint)NativeMemory.At<int>(p, b + 6L));
+                int cx = NativeMemory.At<int>(p, b + 2L);
+                int cy = NativeMemory.At<int>(p, b + 3L);
+                int cw = NativeMemory.At<int>(p, b + 4L);
+                int ch = NativeMemory.At<int>(p, b + 5L);
+                int rx0 = cx; int ry0 = cy;
+                long rx1L = (long)cx + (long)cw;
+                long ry1L = (long)cy + (long)ch;
+                int rx1 = rx1L > (long)s.Width ? s.Width : (int)rx1L;
+                int ry1 = ry1L > (long)s.Height ? s.Height : (int)ry1L;
+                if (i + 1 < n && TrimOccludedRect(p, i, n, sid, s, strs, ref rx0, ref ry0, ref rx1, ref ry1)) { continue; }
+                be.ClearRect(s, rx0, ry0, rx1 - rx0, ry1 - ry0, (uint)NativeMemory.At<int>(p, b + 6L));
             } else if (op == OpDrawRound) {
                 be.DrawRound(s,
                     NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),

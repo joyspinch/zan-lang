@@ -1,11 +1,11 @@
-// GuiGlTileAtlas.zan: 矢量图块的共享上传图集。
+// GuiGlTileAtlas.zan: 矢量图块的跨帧持久内容哈希图集。
 //
-// 矢量绘制在 CPU 上产出直通 alpha 图块（Gui.Graphics.Vector），GL 后端原先每个图块
-// 单独 Flush + 上传 + 再 Flush。这里把连续多个图块按行架（shelf）摆进一张 CPU 暂存图集，
-// 只在批次真正提交（GuiGlBatcher.Flush）前把脏区一次性上传，于是许多图块共用一次
-// 上传、一次绘制调用。暂存按 GL 纹理行序（自下而上）存放：图块像素 (ix, iy) 位于
-// 纹理 (ox + ix, Edge - 1 - (oy + iy))，与 KindLayer 精确取texel 的寻址一致。
-// 批次里已无引用图集的四边形时（无待画四边形或绑定了别的纹理）即可整张复位重摆。
+// 矢量绘制在 CPU 上产出直通 alpha 图块（Gui.Graphics.Vector）。本图集把连续图块按
+// 行架（shelf）摆进一张 CPU 暂存图集，并通过 4 路组相联内容哈希表跨帧驻留重复图块：
+// 同一图块再次绘制时直接复用图集坐标，免去每帧行架重置、像素拷入与 GPU 纹理重复上传。
+// 仅在行架真正满载或图集扩容时由调用方 Flush 并 Reset 重摆。
+// 暂存按 GL 纹理行序（自下而上）存放：图块像素 (ix, iy) 位于
+// 纹理 (ox + ix, Edge - 1 - (oy + iy))，与 KindLayer 精确取 texel 的寻址一致。
 
 using System;
 using Zan.Gui.Graphics.Cpu;
@@ -15,6 +15,10 @@ namespace Zan.Gui.Graphics.Gl;
 
 public class GuiGlTileAtlas {
     public const int Size = 1024;
+
+    private const int CacheSets = 128;
+    private const int CacheWays = 4;
+    private const int CacheSlots = CacheSets * CacheWays;
 
     private uint tex;
     private uint[] staging;
@@ -27,8 +31,30 @@ public class GuiGlTileAtlas {
     private int dx1;
     private int dy1;
 
+    // 4 路组相联内容缓存（扁平数组，零托管对象分配）
+    private ulong[] cacheHash;
+    private int[] cacheW;
+    private int[] cacheH;
+    private int[] cacheOx;
+    private int[] cacheOy;
+    private int[] cacheStamp;
+    private int cacheClock;
+
+    public long CacheHits;
+    public long CacheMisses;
+
     public uint Texture { get { return this.tex; } }
     internal int Edge;
+
+    public GuiGlTileAtlas() {
+        this.cacheHash = new ulong[CacheSlots];
+        this.cacheW = new int[CacheSlots];
+        this.cacheH = new int[CacheSlots];
+        this.cacheOx = new int[CacheSlots];
+        this.cacheOy = new int[CacheSlots];
+        this.cacheStamp = new int[CacheSlots];
+        this.cacheClock = 0;
+    }
 
     public bool Ensure(IGpuDevice dev) {
         return this.EnsureEdge(dev, Size);
@@ -55,6 +81,91 @@ public class GuiGlTileAtlas {
         this.shelfX = 0;
         this.shelfY = 0;
         this.shelfH = 0;
+        if (this.cacheW != null) {
+            for (int i = 0; i < CacheSlots; i = i + 1) {
+                this.cacheW[i] = 0;
+                this.cacheStamp[i] = 0;
+            }
+        }
+        this.cacheClock = 0;
+    }
+
+    private static ulong HashTilePixels(uint[] pixels, int w, int h) {
+        ulong hash = 14695981039346656037UL;
+        hash = (hash ^ (ulong)(uint)w) * 1099511628211UL;
+        hash = (hash ^ (ulong)(uint)h) * 1099511628211UL;
+        int n = w * h;
+        if (n <= 64) {
+            for (int i = 0; i < n; i = i + 1) {
+                hash = (hash ^ (ulong)pixels[i]) * 1099511628211UL;
+            }
+        } else {
+            // 抽样 64 个均匀分布像素 + 首尾像素，碰撞由 MatchesTile 精确逐像素校验兜底
+            int step = n / 64;
+            if (step < 1) { step = 1; }
+            for (int i = 0; i < n; i = i + step) {
+                hash = (hash ^ (ulong)pixels[i]) * 1099511628211UL;
+            }
+            hash = (hash ^ (ulong)pixels[n - 1]) * 1099511628211UL;
+        }
+        return hash == 0UL ? 1UL : hash;
+    }
+
+    private bool MatchesTile(uint[] pixels, int w, int h, int ox, int oy) {
+        uint[] st = this.staging;
+        if (st == null || ox < 0 || oy < 0 || ox + w > Edge || oy + h > Edge) { return false; }
+        for (int r = 0; r < h; r = r + 1) {
+            int src = r * w;
+            int dst = (Edge - 1 - (oy + r)) * Edge + ox;
+            for (int c = 0; c < w; c = c + 1) {
+                if (pixels[src + c] != st[dst + c]) { return false; }
+            }
+        }
+        return true;
+    }
+
+    // 优先命中跨帧驻留缓存（免拷贝与免纹理上传）；未命中则摆入行架并登记缓存。
+    public bool TryGetOrPlace(uint[] pixels, int w, int h, out int ox, out int oy) {
+        ox = 0;
+        oy = 0;
+        if (this.tex == 0U || pixels == null || w <= 0 || h <= 0 || w > Edge || h > Edge) { return false; }
+        ulong hval = GuiGlTileAtlas.HashTilePixels(pixels, w, h);
+        int setIdx = (int)((hval ^ (hval >> 17)) & (ulong)(CacheSets - 1));
+        int baseSlot = setIdx * CacheWays;
+        int victim = baseSlot;
+        int oldestStamp = 2147483647;
+        for (int way = 0; way < CacheWays; way = way + 1) {
+            int slot = baseSlot + way;
+            if (this.cacheW[slot] == w && this.cacheH[slot] == h && this.cacheHash[slot] == hval) {
+                int cox = this.cacheOx[slot];
+                int coy = this.cacheOy[slot];
+                if (this.MatchesTile(pixels, w, h, cox, coy)) {
+                    this.cacheClock = this.cacheClock + 1;
+                    this.cacheStamp[slot] = this.cacheClock;
+                    this.CacheHits = this.CacheHits + 1L;
+                    ox = cox;
+                    oy = coy;
+                    return true;
+                }
+            }
+            if (this.cacheW[slot] == 0) {
+                victim = slot;
+                oldestStamp = -1;
+            } else if (oldestStamp >= 0 && this.cacheStamp[slot] < oldestStamp) {
+                oldestStamp = this.cacheStamp[slot];
+                victim = slot;
+            }
+        }
+        if (!this.TryPlace(pixels, w, h, out ox, out oy)) { return false; }
+        this.CacheMisses = this.CacheMisses + 1L;
+        this.cacheClock = this.cacheClock + 1;
+        this.cacheHash[victim] = hval;
+        this.cacheW[victim] = w;
+        this.cacheH[victim] = h;
+        this.cacheOx[victim] = ox;
+        this.cacheOy[victim] = oy;
+        this.cacheStamp[victim] = this.cacheClock;
+        return true;
     }
 
     // 把 w×h 图块摆进图集，返回其左上角 (ox, oy)；放不下返回 false（调用方 Flush 后 Reset 重试）。
@@ -116,5 +227,6 @@ public class GuiGlTileAtlas {
         this.staging = null;
         this.Edge = 0;
         this.dirty = false;
+        this.Reset();
     }
 }

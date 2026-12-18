@@ -1,0 +1,325 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace Zan.Keychain;
+
+// 跨平台原生凭据存储实现（macOS Security.framework + Windows Advapi32.dll + Linux secret-tool）。
+public class PlatformKeychainStore : IKeychainStore {
+    public string StoreName() {
+#if MACOS
+        return "macOS.Security.Keychain";
+#elif WINDOWS
+        return "Windows.CredMan";
+#elif LINUX
+        return "Linux.SecretService";
+#else
+        return "Unsupported.Keychain";
+#endif
+    }
+
+    private const int MaxKeyLength = 4096;
+    private const int MaxSecretBytes = 16777216;
+
+    private static bool IsValidKeyPart(string value) {
+        if (value == null || value.Length == 0 || value.Length > PlatformKeychainStore.MaxKeyLength) {
+            return false;
+        }
+        int n = value.Length;
+        Span<byte> sp = new Span<byte>((nint)value, n);
+        for (int i = 0; i < n; i = i + 1) {
+            int c = sp[i] & 255;
+            if (c == 0 || c == 10 || c == 13) { return false; }
+        }
+        return true;
+    }
+
+    public bool SetSecret(string service, string account, byte[] secret) {
+        if (!PlatformKeychainStore.IsValidKeyPart(service) ||
+            !PlatformKeychainStore.IsValidKeyPart(account) ||
+            secret == null ||
+            secret.Length > PlatformKeychainStore.MaxSecretBytes) {
+            throw new KeychainException(KeychainError.InvalidArgument, "Service, account, and secret are required and must be within valid bounds.");
+        }
+#if MACOS
+        nint sec = Interop.Load("/System/Library/Frameworks/Security.framework/Security");
+        nint cf = Interop.Load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
+        if (sec == (nint)0) { return false; }
+        nint fnFind = Interop.Symbol(sec, "SecKeychainFindGenericPassword");
+        nint fnAdd = Interop.Symbol(sec, "SecKeychainAddGenericPassword");
+        nint fnMod = Interop.Symbol(sec, "SecKeychainItemModifyAttributesAndData");
+        nint fnRelease = cf != (nint)0 ? Interop.Symbol(cf, "CFRelease") : (nint)0;
+        if (fnAdd == (nint)0) { return false; }
+
+        byte[] svcBytes = Encoding.UTF8.GetBytes(service);
+        byte[] accBytes = Encoding.UTF8.GetBytes(account);
+        nint svcPtr = NativeMemory.Alloc(svcBytes.Length);
+        nint accPtr = NativeMemory.Alloc(accBytes.Length);
+        nint secPtr = secret.Length > 0 ? NativeMemory.Alloc(secret.Length) : (nint)0;
+        if (svcPtr == (nint)0 || accPtr == (nint)0 || (secret.Length > 0 && secPtr == (nint)0)) {
+            if (secPtr != (nint)0) { NativeMemory.Free(secPtr); }
+            if (accPtr != (nint)0) { NativeMemory.Free(accPtr); }
+            if (svcPtr != (nint)0) { NativeMemory.Free(svcPtr); }
+            return false;
+        }
+        NativeMemory.Copy(svcPtr, (nint)svcBytes, svcBytes.Length);
+        NativeMemory.Copy(accPtr, (nint)accBytes, accBytes.Length);
+        if (secPtr != (nint)0) { NativeMemory.Copy(secPtr, (nint)secret, secret.Length); }
+
+        bool ok = false;
+        // 先查找已存在条目，存在则更新，否则新增
+        if (fnFind != (nint)0 && fnMod != (nint)0) {
+            nint itemRefOut = NativeMemory.Alloc(8);
+            if (itemRefOut != (nint)0) {
+                Marshal.WriteIntPtr(itemRefOut, (nint)0);
+                int findStatus = NativeMemory.InvokeWithCC<int>(
+                    "c", fnFind,
+                    (nint)0, svcBytes.Length, svcPtr, accBytes.Length, accPtr,
+                    (nint)0, (nint)0, itemRefOut);
+                nint itemRef = Marshal.ReadIntPtr(itemRefOut);
+                NativeMemory.Free(itemRefOut);
+                if (findStatus == 0 && itemRef != (nint)0) {
+                    int modStatus = NativeMemory.InvokeWithCC<int>("c", fnMod, itemRef, (nint)0, secret.Length, secPtr);
+                    if (fnRelease != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnRelease, itemRef); }
+                    ok = modStatus == 0;
+                } else {
+                    int addStatus = NativeMemory.InvokeWithCC<int>(
+                        "c", fnAdd,
+                        (nint)0, svcBytes.Length, svcPtr, accBytes.Length, accPtr,
+                        secret.Length, secPtr, (nint)0);
+                    ok = addStatus == 0;
+                }
+            }
+        } else {
+            int addStatus = NativeMemory.InvokeWithCC<int>(
+                "c", fnAdd,
+                (nint)0, svcBytes.Length, svcPtr, accBytes.Length, accPtr,
+                secret.Length, secPtr, (nint)0);
+            ok = addStatus == 0;
+        }
+        if (secPtr != (nint)0) {
+            NativeMemory.Fill(secPtr, 0, secret.Length);
+            NativeMemory.Free(secPtr);
+        }
+        NativeMemory.Free(accPtr);
+        NativeMemory.Free(svcPtr);
+        return ok;
+#elif WINDOWS
+        nint adv = Interop.Load("Advapi32.dll");
+        if (adv == (nint)0) { return false; }
+        nint fnWrite = Interop.Symbol(adv, "CredWriteA");
+        if (fnWrite == (nint)0) { return false; }
+        string target = service + ":" + account;
+        nint targetPtr = Marshal.StringToHGlobalUtf8(target);
+        nint userPtr = Marshal.StringToHGlobalUtf8(account);
+        nint blobPtr = secret.Length > 0 ? NativeMemory.Alloc(secret.Length) : (nint)0;
+        if (secret.Length > 0 && blobPtr == (nint)0) {
+            Marshal.FreeHGlobal(userPtr);
+            Marshal.FreeHGlobal(targetPtr);
+            return false;
+        }
+        if (blobPtr != (nint)0) { NativeMemory.Copy(blobPtr, (nint)secret, secret.Length); }
+
+        // CREDENTIALA (64-bit Windows): 80 bytes
+        // 0:Flags(4), 4:Type(4)=1(CRED_TYPE_GENERIC), 8:TargetName(8), 16:Comment(8),
+        // 24:LastWritten(8), 32:CredentialBlobSize(4), 40:CredentialBlob(8),
+        // 48:Persist(4)=2(CRED_PERSIST_LOCAL_MACHINE), 52:AttributeCount(4), 56:Attributes(8),
+        // 64:TargetAlias(8), 72:UserName(8)
+        nint cred = NativeMemory.Alloc(80);
+        if (cred == (nint)0) {
+            if (blobPtr != (nint)0) {
+                NativeMemory.Fill(blobPtr, 0, secret.Length);
+                NativeMemory.Free(blobPtr);
+            }
+            Marshal.FreeHGlobal(userPtr);
+            Marshal.FreeHGlobal(targetPtr);
+            return false;
+        }
+        NativeMemory.Fill(cred, 0, 80);
+        Marshal.WriteInt32(cred + 4, 1);
+        Marshal.WriteIntPtr(cred + 8, targetPtr);
+        Marshal.WriteInt32(cred + 32, secret.Length);
+        Marshal.WriteIntPtr(cred + 40, blobPtr);
+        Marshal.WriteInt32(cred + 48, 2);
+        Marshal.WriteIntPtr(cred + 72, userPtr);
+
+        int rc = NativeMemory.InvokeWithCC<int>("c", fnWrite, cred, 0);
+        NativeMemory.Free(cred);
+        if (blobPtr != (nint)0) {
+            NativeMemory.Fill(blobPtr, 0, secret.Length);
+            NativeMemory.Free(blobPtr);
+        }
+        Marshal.FreeHGlobal(userPtr);
+        Marshal.FreeHGlobal(targetPtr);
+        return rc != 0;
+#else
+        return false;
+#endif
+    }
+
+    public byte[] GetSecret(string service, string account) {
+        if (!PlatformKeychainStore.IsValidKeyPart(service) || !PlatformKeychainStore.IsValidKeyPart(account)) {
+            return null;
+        }
+#if MACOS
+        nint sec = Interop.Load("/System/Library/Frameworks/Security.framework/Security");
+        if (sec == (nint)0) { return null; }
+        nint fnFind = Interop.Symbol(sec, "SecKeychainFindGenericPassword");
+        nint fnFree = Interop.Symbol(sec, "SecKeychainItemFreeContent");
+        if (fnFind == (nint)0) { return null; }
+
+        byte[] svcBytes = Encoding.UTF8.GetBytes(service);
+        byte[] accBytes = Encoding.UTF8.GetBytes(account);
+        nint svcPtr = NativeMemory.Alloc(svcBytes.Length);
+        nint accPtr = NativeMemory.Alloc(accBytes.Length);
+        NativeMemory.Copy(svcPtr, (nint)svcBytes, svcBytes.Length);
+        NativeMemory.Copy(accPtr, (nint)accBytes, accBytes.Length);
+
+        nint lenOut = NativeMemory.Alloc(4);
+        nint dataOut = NativeMemory.Alloc(8);
+        Marshal.WriteInt32(lenOut, 0);
+        Marshal.WriteIntPtr(dataOut, (nint)0);
+
+        int status = NativeMemory.InvokeWithCC<int>(
+            "c", fnFind,
+            (nint)0, svcBytes.Length, svcPtr, accBytes.Length, accPtr,
+            lenOut, dataOut, (nint)0);
+
+        byte[] result = null;
+        if (status == 0) {
+            int dataLen = Marshal.ReadInt32(lenOut);
+            nint dataPtr = Marshal.ReadIntPtr(dataOut);
+            if (dataLen >= 0 && dataLen <= PlatformKeychainStore.MaxSecretBytes) {
+                result = new byte[dataLen];
+                if (dataLen > 0 && dataPtr != (nint)0) {
+                    NativeMemory.Copy((nint)result, dataPtr, dataLen);
+                }
+            }
+            if (fnFree != (nint)0 && dataPtr != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", fnFree, (nint)0, dataPtr);
+            }
+        }
+        NativeMemory.Free(dataOut);
+        NativeMemory.Free(lenOut);
+        NativeMemory.Free(accPtr);
+        NativeMemory.Free(svcPtr);
+        return result;
+#elif WINDOWS
+        nint adv = Interop.Load("Advapi32.dll");
+        if (adv == (nint)0) { return null; }
+        nint fnRead = Interop.Symbol(adv, "CredReadA");
+        nint fnFree = Interop.Symbol(adv, "CredFree");
+        if (fnRead == (nint)0) { return null; }
+        string target = service + ":" + account;
+        nint targetPtr = Marshal.StringToHGlobalUtf8(target);
+        nint credOut = NativeMemory.Alloc(8);
+        Marshal.WriteIntPtr(credOut, (nint)0);
+        int rc = NativeMemory.InvokeWithCC<int>("c", fnRead, targetPtr, 1, 0, credOut);
+        nint credPtr = Marshal.ReadIntPtr(credOut);
+        NativeMemory.Free(credOut);
+        Marshal.FreeHGlobal(targetPtr);
+        if (rc == 0 || credPtr == (nint)0) { return null; }
+
+        int blobSize = Marshal.ReadInt32(credPtr + 32);
+        nint blobPtr = Marshal.ReadIntPtr(credPtr + 40);
+        byte[] result = null;
+        if (blobSize >= 0 && blobSize <= PlatformKeychainStore.MaxSecretBytes) {
+            result = new byte[blobSize];
+            if (blobSize > 0 && blobPtr != (nint)0) {
+                NativeMemory.Copy((nint)result, blobPtr, blobSize);
+            }
+        }
+        if (fnFree != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnFree, credPtr); }
+        return result;
+#elif LINUX
+        List<string> args = new List<string>();
+        args.Add("lookup");
+        args.Add("service");
+        args.Add(service);
+        args.Add("account");
+        args.Add(account);
+        ProcessResult res = Process.CaptureSafe("secret-tool", args, 3000);
+        if (res.exitCode != 0 || res.lines.Count == 0) { return null; }
+        return Encoding.UTF8.GetBytes(res.lines[0]);
+#else
+        return null;
+#endif
+    }
+
+    public bool DeleteSecret(string service, string account) {
+        if (!PlatformKeychainStore.IsValidKeyPart(service) || !PlatformKeychainStore.IsValidKeyPart(account)) {
+            return false;
+        }
+#if MACOS
+        nint sec = Interop.Load("/System/Library/Frameworks/Security.framework/Security");
+        nint cf = Interop.Load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
+        if (sec == (nint)0) { return false; }
+        nint fnFind = Interop.Symbol(sec, "SecKeychainFindGenericPassword");
+        nint fnDel = Interop.Symbol(sec, "SecKeychainItemDelete");
+        nint fnRelease = cf != (nint)0 ? Interop.Symbol(cf, "CFRelease") : (nint)0;
+        if (fnFind == (nint)0 || fnDel == (nint)0) { return false; }
+
+        byte[] svcBytes = Encoding.UTF8.GetBytes(service);
+        byte[] accBytes = Encoding.UTF8.GetBytes(account);
+        nint svcPtr = NativeMemory.Alloc(svcBytes.Length);
+        nint accPtr = NativeMemory.Alloc(accBytes.Length);
+        if (svcPtr == (nint)0 || accPtr == (nint)0) {
+            if (accPtr != (nint)0) { NativeMemory.Free(accPtr); }
+            if (svcPtr != (nint)0) { NativeMemory.Free(svcPtr); }
+            return false;
+        }
+        NativeMemory.Copy(svcPtr, (nint)svcBytes, svcBytes.Length);
+        NativeMemory.Copy(accPtr, (nint)accBytes, accBytes.Length);
+
+        nint itemRefOut = NativeMemory.Alloc(8);
+        if (itemRefOut == (nint)0) {
+            NativeMemory.Free(accPtr);
+            NativeMemory.Free(svcPtr);
+            return false;
+        }
+        Marshal.WriteIntPtr(itemRefOut, (nint)0);
+        int findStatus = NativeMemory.InvokeWithCC<int>(
+            "c", fnFind,
+            (nint)0, svcBytes.Length, svcPtr, accBytes.Length, accPtr,
+            (nint)0, (nint)0, itemRefOut);
+        nint itemRef = Marshal.ReadIntPtr(itemRefOut);
+        NativeMemory.Free(itemRefOut);
+        NativeMemory.Free(accPtr);
+        NativeMemory.Free(svcPtr);
+        if (findStatus != 0 || itemRef == (nint)0) { return false; }
+        int delStatus = NativeMemory.InvokeWithCC<int>("c", fnDel, itemRef);
+        if (fnRelease != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnRelease, itemRef); }
+        return delStatus == 0;
+#elif WINDOWS
+        nint adv = Interop.Load("Advapi32.dll");
+        if (adv == (nint)0) { return false; }
+        nint fnDel = Interop.Symbol(adv, "CredDeleteA");
+        if (fnDel == (nint)0) { return false; }
+        nint targetPtr = Marshal.StringToHGlobalUtf8(service + ":" + account);
+        int rc = NativeMemory.InvokeWithCC<int>("c", fnDel, targetPtr, 1, 0);
+        Marshal.FreeHGlobal(targetPtr);
+        return rc != 0;
+#elif LINUX
+        List<string> args = new List<string>();
+        args.Add("clear");
+        args.Add("service");
+        args.Add(service);
+        args.Add("account");
+        args.Add(account);
+        return Process.RunSafe("secret-tool", args, 3000) == 0;
+#else
+        return false;
+#endif
+    }
+
+    public bool HasSecret(string service, string account) {
+        byte[] raw = this.GetSecret(service, account);
+        if (raw == null) { return false; }
+        if (raw.Length > 0) {
+            NativeMemory.Fill((nint)raw, 0, raw.Length);
+        }
+        return true;
+    }
+}

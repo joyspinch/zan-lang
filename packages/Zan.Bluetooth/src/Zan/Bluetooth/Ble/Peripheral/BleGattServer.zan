@@ -1,0 +1,90 @@
+using System;
+using System.Collections.Generic;
+using Zan.Bluetooth;
+using Zan.Bluetooth.Ble;
+
+namespace Zan.Bluetooth.Ble.Peripheral;
+
+// 本地 BLE GATT Server：托管服务表、响应中心设备读写请求并向订阅者广播 Notify。
+public class BleGattServer {
+    private object sync = new object();
+    private Dict<string, BleServiceInfo> services = new Dict<string, BleServiceInfo>();
+    private Dict<string, byte[]> values = new Dict<string, byte[]>();
+    private Dict<string, Action<BleNotificationEvent>> subscribers = new Dict<string, Action<BleNotificationEvent>>();
+
+    public Action<string, string, byte[]> OnWriteReceived;
+
+    public void AddService(BleServiceInfo service) {
+        if (service == null || service.Uuid.Length == 0) { return; }
+        lock (this.sync) {
+            this.services[service.Uuid] = service;
+        }
+    }
+
+    public void SetValue(string serviceUuid, string charUuid, byte[] value) {
+        string key = BleGattServer.Key(serviceUuid, charUuid);
+        byte[] copy = new byte[value != null ? value.Length : 0];
+        if (copy.Length > 0) {
+            NativeMemory.Copy((nint)copy, (nint)value, copy.Length);
+        }
+        lock (this.sync) {
+            this.values[key] = copy;
+        }
+    }
+
+    public byte[] HandleRead(string serviceUuid, string charUuid) {
+        string key = BleGattServer.Key(serviceUuid, charUuid);
+        lock (this.sync) {
+            if (!this.values.ContainsKey(key)) { return new byte[0]; }
+            byte[] src = this.values[key];
+            byte[] copy = new byte[src.Length];
+            if (src.Length > 0) { NativeMemory.Copy((nint)copy, (nint)src, src.Length); }
+            return copy;
+        }
+    }
+
+    public void HandleWrite(string serviceUuid, string charUuid, byte[] data) {
+        string sNorm = BluetoothUuid.Normalize(serviceUuid);
+        string cNorm = BluetoothUuid.Normalize(charUuid);
+        this.SetValue(sNorm, cNorm, data);
+        Action<string, string, byte[]> cb = this.OnWriteReceived;
+        if (cb != null) {
+            cb(sNorm, cNorm, data != null ? data : new byte[0]);
+        }
+    }
+
+    public void RegisterSubscriber(string clientId, string serviceUuid, string charUuid, Action<BleNotificationEvent> sink) {
+        if (clientId == null || clientId.Length == 0 || sink == null) { return; }
+        string subKey = clientId + "|" + BleGattServer.Key(serviceUuid, charUuid);
+        lock (this.sync) {
+            this.subscribers[subKey] = sink;
+        }
+    }
+
+    public int NotifySubscribers(string serviceUuid, string charUuid, byte[] data) {
+        string sNorm = BluetoothUuid.Normalize(serviceUuid);
+        string cNorm = BluetoothUuid.Normalize(charUuid);
+        string suffix = "|" + sNorm + "|" + cNorm;
+        this.SetValue(sNorm, cNorm, data);
+        List<Action<BleNotificationEvent>> targets = new List<Action<BleNotificationEvent>>();
+        lock (this.sync) {
+            foreach (string k in this.subscribers.Keys) {
+                if (k.EndsWith(suffix)) {
+                    targets.Add(this.subscribers[k]);
+                }
+            }
+        }
+        for (int i = 0; i < targets.Count; i = i + 1) {
+            targets[i](new BleNotificationEvent("local-gatt-server", sNorm, cNorm, data));
+        }
+        return targets.Count;
+    }
+
+    public int ServiceCount() {
+        lock (this.sync) { return this.services.Count; }
+    }
+
+    private static string Key(string serviceUuid, string charUuid) {
+        return BluetoothUuid.Normalize(serviceUuid) + "|" + BluetoothUuid.Normalize(charUuid);
+    }
+}

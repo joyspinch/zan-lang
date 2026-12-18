@@ -1,0 +1,183 @@
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace Zan.Can;
+
+// Linux 原生 SocketCAN (AF_CAN / CAN_RAW) 传输（带静态 FFI 符号缓存；非 Linux 平台安全降级）。
+public class SocketCanTransport : ICanTransport {
+#if LINUX
+    private static bool sLoaded = false;
+    private static nint sFnSocket = (nint)0;
+    private static nint sFnIoctl = (nint)0;
+    private static nint sFnBind = (nint)0;
+    private static nint sFnWrite = (nint)0;
+    private static nint sFnRead = (nint)0;
+    private static nint sFnPoll = (nint)0;
+    private static nint sFnClose = (nint)0;
+#endif
+
+    private int _fd;
+    private bool _open;
+
+    public SocketCanTransport() {
+        this._fd = -1;
+        this._open = false;
+    }
+
+    public string TransportName() {
+#if LINUX
+        return "Linux.SocketCAN";
+#elif MACOS
+        return "macOS.SocketCAN.Stub";
+#elif WINDOWS
+        return "Windows.SocketCAN.Stub";
+#else
+        return "Unsupported.SocketCAN";
+#endif
+    }
+
+    public bool IsOpen() {
+        return this._open;
+    }
+
+    public bool Open(string channel, int bitrate) {
+        if (channel == null || channel.Length == 0) { return false; }
+#if LINUX
+        if (!SocketCanTransport.EnsureSymbols()) { return false; }
+        this.Close();
+        // AF_CAN = 29, SOCK_RAW = 3, CAN_RAW = 1
+        int fd = NativeMemory.InvokeWithCC<int>("c", SocketCanTransport.sFnSocket, 29, 3, 1);
+        if (fd < 0) { return false; }
+
+        // struct ifreq (40 bytes): ifr_name[16] + ifr_ifindex (int32 @ 16)
+        nint ifr = NativeMemory.Alloc(40);
+        NativeMemory.Fill(ifr, 0, 40);
+        byte[] nameBytes = Encoding.UTF8.GetBytes(channel);
+        int nameLen = nameBytes.Length > 15 ? 15 : nameBytes.Length;
+        for (int i = 0; i < nameLen; i = i + 1) {
+            Marshal.WriteByte(ifr + i, nameBytes[i]);
+        }
+        // SIOCGIFINDEX = 0x8933 (35123)
+        int irc = NativeMemory.InvokeWithCC<int>("c", SocketCanTransport.sFnIoctl, fd, 35123L, ifr);
+        int ifIndex = Marshal.ReadInt32(ifr + 16);
+        NativeMemory.Free(ifr);
+        if (irc < 0 || ifIndex <= 0) {
+            NativeMemory.InvokeWithCC<int>("c", SocketCanTransport.sFnClose, fd);
+            return false;
+        }
+
+        // struct sockaddr_can (16 bytes): can_family (u16=29 @ 0), can_ifindex (int32 @ 4)
+        nint addr = NativeMemory.Alloc(16);
+        NativeMemory.Fill(addr, 0, 16);
+        Marshal.WriteInt16(addr, (short)29);
+        Marshal.WriteInt32(addr + 4, ifIndex);
+        int brc = NativeMemory.InvokeWithCC<int>("c", SocketCanTransport.sFnBind, fd, addr, 16);
+        NativeMemory.Free(addr);
+        if (brc < 0) {
+            NativeMemory.InvokeWithCC<int>("c", SocketCanTransport.sFnClose, fd);
+            return false;
+        }
+        this._fd = fd;
+        this._open = true;
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    public void Close() {
+#if LINUX
+        if (this._fd >= 0 && SocketCanTransport.sFnClose != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", SocketCanTransport.sFnClose, this._fd);
+        }
+#endif
+        this._fd = -1;
+        this._open = false;
+    }
+
+    public bool Send(CanFrame frame) {
+        if (!this._open || frame == null) { return false; }
+#if LINUX
+        if (this._fd < 0 || SocketCanTransport.sFnWrite == (nint)0) { return false; }
+        // struct can_frame (16 bytes): can_id (u32 @ 0), can_dlc (u8 @ 4), data[8] (@ 8)
+        nint raw = NativeMemory.Alloc(16);
+        NativeMemory.Fill(raw, 0, 16);
+        int canId = frame.Id;
+        if (frame.IsExtended) { canId = canId | (-2147483648); } // CAN_EFF_FLAG 0x80000000
+        if (frame.IsRtr) { canId = canId | 1073741824; }       // CAN_RTR_FLAG 0x40000000
+        Marshal.WriteInt32(raw, canId);
+        int dlc = frame.Data != null ? frame.Data.Length : 0;
+        if (dlc > 8) { dlc = 8; }
+        Marshal.WriteByte(raw + 4, (byte)dlc);
+        for (int i = 0; i < dlc; i = i + 1) {
+            Marshal.WriteByte(raw + 8 + i, frame.Data[i]);
+        }
+        long written = NativeMemory.InvokeWithCC<long>("c", SocketCanTransport.sFnWrite, this._fd, raw, 16L);
+        NativeMemory.Free(raw);
+        return written == 16L;
+#else
+        return false;
+#endif
+    }
+
+    public CanFrame Receive(int timeoutMs) {
+        if (!this._open) { return null; }
+#if LINUX
+        if (this._fd < 0 || SocketCanTransport.sFnRead == (nint)0) { return null; }
+        int waitMs = timeoutMs > 0 ? timeoutMs : 1000;
+        if (SocketCanTransport.sFnPoll != (nint)0) {
+            nint pfd = NativeMemory.Alloc(8);
+            Marshal.WriteInt32(pfd, this._fd);
+            Marshal.WriteInt16(pfd + 4, (short)1);
+            Marshal.WriteInt16(pfd + 6, (short)0);
+            int prc = NativeMemory.InvokeWithCC<int>("c", SocketCanTransport.sFnPoll, pfd, 1, waitMs);
+            NativeMemory.Free(pfd);
+            if (prc <= 0) { return null; }
+        }
+        nint raw = NativeMemory.Alloc(16);
+        long got = NativeMemory.InvokeWithCC<long>("c", SocketCanTransport.sFnRead, this._fd, raw, 16L);
+        if (got < 16L) {
+            NativeMemory.Free(raw);
+            return null;
+        }
+        int rawId = Marshal.ReadInt32(raw);
+        bool isEff = (rawId & (-2147483648)) != 0;
+        bool isRtr = (rawId & 1073741824) != 0;
+        int id = isEff ? (rawId & 536870911) : (rawId & 2047);
+        int dlc = (int)Marshal.ReadByte(raw + 4);
+        if (dlc > 8) { dlc = 8; }
+        byte[] data = new byte[dlc];
+        for (int i = 0; i < dlc; i = i + 1) {
+            data[i] = Marshal.ReadByte(raw + 8 + i);
+        }
+        NativeMemory.Free(raw);
+        return new CanFrame(id, data, isEff, isRtr, false);
+#else
+        return null;
+#endif
+    }
+
+#if LINUX
+    private static bool EnsureSymbols() {
+        if (SocketCanTransport.sLoaded) {
+            return SocketCanTransport.sFnSocket != (nint)0 && SocketCanTransport.sFnIoctl != (nint)0 &&
+                   SocketCanTransport.sFnBind != (nint)0 && SocketCanTransport.sFnWrite != (nint)0 &&
+                   SocketCanTransport.sFnRead != (nint)0 && SocketCanTransport.sFnClose != (nint)0;
+        }
+        SocketCanTransport.sLoaded = true;
+        nint libc = Interop.Load("libc.so.6");
+        if (libc == (nint)0) { return false; }
+        SocketCanTransport.sFnSocket = Interop.Symbol(libc, "socket");
+        SocketCanTransport.sFnIoctl = Interop.Symbol(libc, "ioctl");
+        SocketCanTransport.sFnBind = Interop.Symbol(libc, "bind");
+        SocketCanTransport.sFnWrite = Interop.Symbol(libc, "write");
+        SocketCanTransport.sFnRead = Interop.Symbol(libc, "read");
+        SocketCanTransport.sFnPoll = Interop.Symbol(libc, "poll");
+        SocketCanTransport.sFnClose = Interop.Symbol(libc, "close");
+        return SocketCanTransport.sFnSocket != (nint)0 && SocketCanTransport.sFnIoctl != (nint)0 &&
+               SocketCanTransport.sFnBind != (nint)0 && SocketCanTransport.sFnWrite != (nint)0 &&
+               SocketCanTransport.sFnRead != (nint)0 && SocketCanTransport.sFnClose != (nint)0;
+    }
+#endif
+}

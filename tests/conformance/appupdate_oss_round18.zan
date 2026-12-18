@@ -1,0 +1,93 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.AppUpdate;
+using Zan.Oss;
+
+class Program {
+    static async Task Main() {
+        // 1. AppUpdater.SafeDestination 控制字符与路径包含校验
+        Console.WriteLine(AppUpdater.SafeDestination("/private/tmp/app\n", "a.txt") ? "FAIL" : "OK:safe_dest_ctrl");
+        Console.WriteLine(AppUpdater.SafeDestination("/private/tmp", "a.txt") ? "OK:safe_dest_ok" : "FAIL");
+        Console.WriteLine(AppUpdater.SafeDestination("/private/tmp", "../etc/passwd") ? "FAIL" : "OK:safe_dest_trav");
+
+        // 2. AppUpdater.HasNewVersion 大整数版本不溢出截断
+        Console.WriteLine(AppUpdater.HasNewVersion("1.0.2147483647", "1.0.2147483648") ? "OK:ver_big_gt" : "FAIL");
+        Console.WriteLine(AppUpdater.HasNewVersion("1.0.2147483648", "1.0.2147483647") ? "FAIL" : "OK:ver_big_lt");
+        Console.WriteLine(AppUpdater.HasNewVersion("1.0.0-alpha.2147483647", "1.0.0-alpha.2147483648") ? "OK:ver_pre_big" : "FAIL");
+
+        // 3. UpdateManifest.LoadFromFile & VerifyZipPackage 拒绝目录路径
+        Console.WriteLine(UpdateManifest.LoadFromFile("/private/tmp") == null ? "OK:manifest_dir" : "FAIL");
+        string dummySha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        Console.WriteLine(AppUpdater.VerifyZipPackage("/private/tmp", dummySha, null) ? "FAIL" : "OK:zip_dir");
+
+        // 4. ReleasePackager.Pack 允许空元信息字段并正常过滤临时文件
+        string tmpDir = "/private/tmp/zan_r18_appupdate_pack";
+        if (File.Exists(tmpDir + "/hello.txt")) { File.Delete(tmpDir + "/hello.txt"); }
+        if (File.Exists(tmpDir + "/skip.tmp")) { File.Delete(tmpDir + "/skip.tmp"); }
+        if (Directory.Exists(tmpDir)) { Directory.Delete(tmpDir); }
+        Directory.CreateDirectory(tmpDir);
+        File.WriteAllText(tmpDir + "/hello.txt", "round18");
+        File.WriteAllText(tmpDir + "/skip.tmp", "ignored");
+        string outZip = "/private/tmp/zan_r18_appupdate_pack.zip";
+        string outMan = "/private/tmp/zan_r18_appupdate_pack.json";
+        if (File.Exists(outZip)) { File.Delete(outZip); }
+        if (File.Exists(outMan)) { File.Delete(outMan); }
+        UpdateManifest packed = ReleasePackager.Pack(tmpDir, outZip, outMan, null, null, null, null, null);
+        Console.WriteLine((packed != null && packed.files.Count == 1 && packed.appName == "") ? "OK:pack_null_meta" : "FAIL");
+        if (File.Exists(outZip)) { File.Delete(outZip); }
+        if (File.Exists(outMan)) { File.Delete(outMan); }
+        if (File.Exists(tmpDir + "/hello.txt")) { File.Delete(tmpDir + "/hello.txt"); }
+        if (File.Exists(tmpDir + "/skip.tmp")) { File.Delete(tmpDir + "/skip.tmp"); }
+        if (Directory.Exists(tmpDir)) { Directory.Delete(tmpDir); }
+
+        // 5. S3Signer & S3Client 注入防护
+        Console.WriteLine(S3Signer.Authorization("ak\r\nX-Evil: 1", "scope", "host", "sig") == "" ? "OK:s3_auth_crlf" : "FAIL");
+        OssConfig s3Cfg = new OssConfig();
+        s3Cfg.driver = "s3";
+        s3Cfg.endpoint = "https://s3.example.com";
+        s3Cfg.bucket = "mybucket";
+        s3Cfg.region = "us-east-1";
+        s3Cfg.accessKey = "AKID123";
+        s3Cfg.secretKey = "SECRET123";
+        S3Client s3 = new S3Client(s3Cfg);
+        Console.WriteLine(s3.GeneratePresignedUrlV4("dir/a\r\nb.txt", 300, "GET") == "" ? "OK:s3_presign_crlf" : "FAIL");
+        string s3Url = s3.GeneratePresignedUrlV4("dir/ok.txt", 300, "GET");
+        Console.WriteLine(s3Url.IndexOf("X-Amz-Signature=") > 0 ? "OK:s3_presign_ok" : "FAIL");
+
+        // 6. TencentCosSigner & TencentCosClient 注入防护与 KeyTime 溢出钳制
+        Console.WriteLine(TencentCosSigner.Authorization("ak&q-signature=evil", "sk", "GET", "a.txt", "1;2") == "" ? "OK:cos_auth_amp" : "FAIL");
+        Console.WriteLine(TencentCosSigner.KeyTime(9223372036854775800L, 900) == "9223372036854775800;9223372036854775807" ? "OK:cos_keytime_clamp" : "FAIL");
+        OssConfig cosCfg = new OssConfig();
+        cosCfg.driver = "tencent_cos";
+        cosCfg.bucket = "mybucket-1250000000";
+        cosCfg.region = "ap-guangzhou";
+        cosCfg.accessKey = "AK&evil=1";
+        cosCfg.secretKey = "SK123";
+        TencentCosClient cosBad = new TencentCosClient(cosCfg);
+        Console.WriteLine(cosBad.GeneratePresignedUrl("a.txt", 300, "GET") == "" ? "OK:cos_presign_amp" : "FAIL");
+
+        // 7. OssClient 分块编号、控制字符与目录路径校验
+        OssResult rPutKey = await s3.Put("bad\nkey", new byte[1], "text/plain");
+        Console.WriteLine(!rPutKey.ok ? "OK:oss_put_key_crlf" : "FAIL");
+        OssResult rPutCt = await s3.Put("ok.txt", new byte[1], "text/plain\r\nX-Hdr: 1");
+        Console.WriteLine(!rPutCt.ok ? "OK:oss_put_ct_crlf" : "FAIL");
+        OssResult rPartLow = await s3.UploadPart("ok.txt", "uid1", 0, new byte[1]);
+        Console.WriteLine(!rPartLow.ok ? "OK:oss_part_low" : "FAIL");
+        OssResult rPartHigh = await s3.UploadPart("ok.txt", "uid1", 10001, new byte[1]);
+        Console.WriteLine(!rPartHigh.ok ? "OK:oss_part_high" : "FAIL");
+        OssResult rPartUid = await s3.UploadPart("ok.txt", "uid\r\n1", 1, new byte[1]);
+        Console.WriteLine(!rPartUid.ok ? "OK:oss_part_uid_crlf" : "FAIL");
+        List<OssUploadPart> badParts = new List<OssUploadPart>();
+        badParts.Add(new OssUploadPart(0, "etag1"));
+        OssResult rComp = await s3.CompleteMultipartUpload("ok.txt", "uid1", badParts);
+        Console.WriteLine(!rComp.ok ? "OK:oss_comp_part_oob" : "FAIL");
+        OssResult rPutDir = await s3.PutFromFile("ok.txt", "/private/tmp", "text/plain");
+        Console.WriteLine(!rPutDir.ok ? "OK:oss_putfile_dir" : "FAIL");
+        OssResult rGetDir = await s3.GetToFile("ok.txt", "/private/tmp");
+        Console.WriteLine(!rGetDir.ok ? "OK:oss_getfile_dir" : "FAIL");
+
+        s3.Dispose();
+        cosBad.Dispose();
+    }
+}

@@ -15,10 +15,14 @@ Validates code changes against core quality baselines:
   7. Non-GUI packages (e.g. Zan.Hardware, Zan.Web, Zan.Data, Zan.Desktop) must never depend on Gui.* / Zan.Gui.*.
   8. Newly added package .zan files must align declared namespace with src/ directory path.
   9. Production filenames follow their main type. Check additions, renames and changed declarations.
+ 10. MVC/ORM anti-bloat ratchet: no new pure-shell BaseRepository<T> DAO subclasses, no redundant
+     [Route("<convention>/[action]")] matching __AttrRoutes.ConventionPath, and no hardcoded
+     self-route prefixes in ListPage/FormPage helpers.
 
 Usage:
     python scripts/check_code_standards.py --staged          # Check staged git changes (pre-commit)
     python scripts/check_code_standards.py --audit-packages  # Print full-tree packages/ governance report
+    python scripts/check_code_standards.py --audit-mvc       # Audit MVC/ORM pure-shell DAOs & hardcoded routes
     python scripts/check_code_standards.py --audit-names [path...]  # Inspect tracked production files in the index
     python scripts/check_code_standards.py [files...]        # Check specific files
 """
@@ -597,6 +601,144 @@ def audit_names(paths: List[str]) -> int:
     return 0
 
 
+_MVC_STRIP_NS = {"zan", "mvc", "controller", "controllers"}
+_DAO_BOILERPLATE_METHODS = {"ById", "All", "Count", "Insert", "Delete"}
+
+
+def _mvc_convention_path(ns: str, cls: str) -> str:
+    parts = [p.lower() for p in ns.split(".") if p.lower() not in _MVC_STRIP_NS]
+    short = cls[:-10] if cls.endswith("Controller") and len(cls) > 10 else cls
+    short_l = short.lower()
+    if parts and parts[-1] == "api" and len(short_l) > 3 and short_l.endswith("api"):
+        short_l = short_l[:-3]
+    parts.append(short_l)
+    return "/" + "/".join(parts)
+
+
+def _mvc_hygiene_findings(rel_path: str, text: str) -> List[Tuple[str, str]]:
+    """Return (key, message) pairs for Rule 10 MVC/ORM anti-bloat checks."""
+    norm = rel_path.replace("\\", "/")
+    if not norm.endswith(".zan"):
+        return []
+    if not (norm.startswith("packages/Zan.Mvc/src/") or norm.startswith("templates/server/")):
+        return []
+    findings: List[Tuple[str, str]] = []
+    clean = declaration_text(text)
+
+    # 10a. Pure-shell DAO/Repo subclass of BaseRepository<T> (standalone or inline)
+    for m in re.finditer(r"\bclass\s+(\w+)\s*:\s*BaseRepository<([\w\.]+)>\s*\{", clean):
+        cls, model = m.group(1), m.group(2)
+        depth = 0
+        body_start = m.end() - 1
+        i = body_start
+        while i < len(clean):
+            ch = clean[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        body = clean[body_start + 1 : i]
+        methods = re.findall(
+            r"(?:public|protected|private|internal)?\s*(?:static\s+)?(?:async\s+)?[\w<>\[\]\.]+\s+(\w+)\s*\(",
+            body,
+        )
+        non_ctor = [x for x in methods if x != cls and x not in ("if", "for", "while", "switch", "catch", "return")]
+        extra = [x for x in non_ctor if x not in _DAO_BOILERPLATE_METHODS]
+        if not extra:
+            findings.append((
+                f"shell-dao:{cls}",
+                f"禁止新增空壳仓储子类 '{cls} : BaseRepository<{model}>'（无自定义业务查询方法）。\n"
+                f"       请直接在控制器中使用 this.Repo<{model}>() 或在服务层使用 new BaseRepository<{model}>(db)。",
+            ))
+
+    # 10b / 10c. Redundant convention [Route] and hardcoded self-URLs in ListPage/FormPage
+    ns_m = re.search(r"(?:^|;)\s*namespace\s+([\w\.]+)\s*;", clean, re.M)
+    cls_m = re.search(r"(?:public\s+|internal\s+)?(?:partial\s+)?class\s+(\w+)\s*:", clean)
+    if ns_m and cls_m:
+        conv = _mvc_convention_path(ns_m.group(1), cls_m.group(1))
+        rel_conv = conv.lstrip("/")
+        if re.search(rf'^\[Route\("{re.escape(rel_conv)}/\[action\]"\)\]', text, re.M):
+            findings.append((
+                f"redundant-route:{rel_conv}",
+                f"控制器路由 [Route(\"{rel_conv}/[action]\")] 与约定路由 '{conv}' 完全一致，属于冗余硬编码。请直接省略该特性。",
+            ))
+        cls_name = cls_m.group(1)
+        short = cls_name[:-10].lower() if cls_name.endswith("Controller") and len(cls_name) > 10 else cls_name.lower()
+        if conv == f"/{short}" and re.search(r'^\[Route\("\[controller\]/\[action\]"\)\]', text, re.M):
+            findings.append((
+                f"redundant-route:{short}",
+                f"控制器路由 [Route(\"[controller]/[action]\")] 与约定路由 '{conv}' 完全一致，属于冗余硬编码。请直接省略该特性。",
+            ))
+        if re.search(
+            rf'^[ \t]*\[Route\("{re.escape(conv)}"\)\]\r?\n(?=(?:[ \t]*\[[^\n]+\]\r?\n)*[ \t]*(?:public\s+)?(?:async\s+)?void\s+Index\s*\()',
+            text,
+            re.M,
+        ):
+            findings.append((
+                f"redundant-index-route:{conv}",
+                f"Index() 上的 [Route(\"{conv}\")] 与约定路由一致，请直接省略该特性。",
+            ))
+        for m in re.finditer(
+            rf'(TbarAdd|TbarCustom|TbarDownload|OpsEdit|OpsDel|Ops|TbarAct|FormPage\.Of)\([^;\n]*"{re.escape(conv)}/([^"/]+)"',
+            text,
+        ):
+            helper, action = m.group(1), m.group(2)
+            findings.append((
+                f"self-url:{helper}:{action}",
+                f"{helper}(...) 硬编码了本控制器前缀 '{conv}/{action}'。请改用无参重载或相对动作名 '{action}'。",
+            ))
+    return findings
+
+
+def mvc_hygiene_violations(rel_path: str, text: str, base: Optional[str] = None) -> List[str]:
+    """Incremental Rule 10 check: block newly introduced MVC/ORM boilerplate."""
+    cur = _mvc_hygiene_findings(rel_path, text)
+    if not cur:
+        return []
+    old_keys = {k for k, _ in _mvc_hygiene_findings(rel_path, base)} if base is not None else set()
+    out = []
+    seen = set()
+    for k, msg in cur:
+        if k in old_keys or k in seen:
+            continue
+        seen.add(k)
+        out.append(f"[FAIL] {rel_path}:1 - {msg}")
+    return out
+
+
+def audit_mvc() -> int:
+    """Audit packages/Zan.Mvc and templates/server for Rule 10 MVC/ORM hygiene."""
+    roots = [os.path.join(REPO_ROOT, "packages", "Zan.Mvc", "src"), os.path.join(REPO_ROOT, "templates", "server")]
+    counts = {"files": 0, "shell_dao": 0, "redundant_route": 0, "self_url": 0}
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for dp, _, fns in os.walk(root):
+            for fn in sorted(fns):
+                if not fn.endswith(".zan"):
+                    continue
+                full = os.path.join(dp, fn)
+                rel = os.path.relpath(full, REPO_ROOT).replace("\\", "/")
+                counts["files"] += 1
+                text = open(full, "r", encoding="utf-8", errors="replace").read()
+                for k, msg in _mvc_hygiene_findings(rel, text):
+                    if k.startswith("shell-dao:"):
+                        counts["shell_dao"] += 1
+                    elif k.startswith("redundant-"):
+                        counts["redundant_route"] += 1
+                    elif k.startswith("self-url:"):
+                        counts["self_url"] += 1
+                    print(f"{rel}: {msg.splitlines()[0]}")
+    print(
+        f"MVC audit: files={counts['files']} shell_dao={counts['shell_dao']} "
+        f"redundant_route={counts['redundant_route']} self_url={counts['self_url']}"
+    )
+    return 0
+
+
 def line_violations(path: str, number: int, line: str) -> List[str]:
     stripped = strip_comments_and_strings(line)
     violations = []
@@ -630,6 +772,7 @@ def check_staged() -> int:
             violations.extend(function_violations(path, text, base))
             for error in naming_violations(path, text, base if kind == 'M' else None).values():
                 violations.append(f'[FAIL] {path}:1 - {error}')
+            violations.extend(mvc_hygiene_violations(path, text, base if kind == 'M' else None))
         if kind != 'A':
             continue
         lines = text.splitlines()
@@ -683,6 +826,7 @@ def check_files(paths: List[str]) -> int:
             violations.extend(function_violations(rel_path, text))
             for error in naming_violations(rel_path, text).values():
                 violations.append(f'[FAIL] {rel_path}:1 - {error}')
+            violations.extend(mvc_hygiene_violations(rel_path, text))
         for idx, raw_line in enumerate(lines, start=1):
             violations.extend(line_violations(rel_path, idx, raw_line))
 
@@ -749,6 +893,134 @@ def audit_packages() -> int:
     return 0
 
 
+def audit_route_map(args: List[str]) -> int:
+    """Print Route -> Controller -> Source -> DB Table traceability map."""
+    if args:
+        scan_roots = [os.path.abspath(a) for a in args]
+    else:
+        scan_roots = [
+            os.path.join(REPO_ROOT, "packages", "Zan.Mvc", "src"),
+            os.path.join(REPO_ROOT, "templates", "server"),
+        ]
+    lookup_roots = list(dict.fromkeys([os.path.join(REPO_ROOT, "packages", "Zan.Mvc", "src")] + scan_roots))
+
+    model_to_table: Dict[str, str] = {}
+    dao_to_model: Dict[str, str] = {}
+    prop_to_table: Dict[str, str] = {}
+
+    for root in lookup_roots:
+        if not os.path.isdir(root):
+            continue
+        for dp, _, fns in os.walk(root):
+            for fn in sorted(fns):
+                if not fn.endswith(".zan"):
+                    continue
+                full = os.path.join(dp, fn)
+                text = open(full, "r", encoding="utf-8", errors="replace").read()
+                for m in re.finditer(
+                    r'\[Table\((?:Name\s*=\s*)?"([^"]+)"\)\][\s\S]{0,200}?\bclass\s+(\w+)',
+                    text,
+                ):
+                    model_to_table[m.group(2)] = m.group(1)
+                for m in re.finditer(r'\bclass\s+(\w+)\s*:\s*BaseRepository<([\w\.]+)>', text):
+                    dao_to_model[m.group(1)] = m.group(2).split(".")[-1]
+
+    for root in lookup_roots:
+        if not os.path.isdir(root):
+            continue
+        for dp, _, fns in os.walk(root):
+            for fn in sorted(fns):
+                if not fn.endswith(".zan"):
+                    continue
+                full = os.path.join(dp, fn)
+                text = open(full, "r", encoding="utf-8", errors="replace").read()
+                for m in re.finditer(r'\bBaseRepository<([\w\.]+)>\s+(\w+)\s*\{', text):
+                    mdl = m.group(1).split(".")[-1]
+                    prop_to_table[m.group(2)] = model_to_table.get(mdl, mdl)
+                for m in re.finditer(r'\b(\w+Dao)\s+(\w+)\s*\{', text):
+                    mdl = dao_to_model.get(m.group(1))
+                    if mdl:
+                        prop_to_table[m.group(2)] = model_to_table.get(mdl, mdl)
+
+    ctrl_bases = {
+        "Controller", "AppController", "AdminController", "ApiController",
+        "AdminApiController", "CrudScreenController", "Zan.Mvc.AdminApiController",
+        "LicAdminController", "CollabAdminController",
+    }
+    rows: List[Tuple[str, str, str, str]] = []
+    seen_tables = set()
+
+    for root in scan_roots:
+        if not os.path.isdir(root):
+            continue
+        for dp, _, fns in os.walk(root):
+            for fn in sorted(fns):
+                if not fn.endswith(".zan"):
+                    continue
+                full = os.path.join(dp, fn)
+                rel = os.path.relpath(full, REPO_ROOT).replace("\\", "/")
+                text = open(full, "r", encoding="utf-8", errors="replace").read()
+                clean = declaration_text(text)
+                ns_m = re.search(r'(?:^|;)\s*namespace\s+([\w\.]+)\s*;', clean, re.M)
+                cls_m = re.search(
+                    r'(?:public\s+|internal\s+)?(?:partial\s+)?class\s+(\w+)\s*:\s*([\w\.]+)',
+                    clean,
+                )
+                if not ns_m or not cls_m:
+                    continue
+                cls_name, base_name = cls_m.group(1), cls_m.group(2)
+                if base_name not in ctrl_bases and not base_name.endswith("Controller"):
+                    continue
+                if re.search(rf'\babstract\s+class\s+{re.escape(cls_name)}\b', clean):
+                    continue
+
+                raw_cls_m = re.search(
+                    rf'(?:public\s+|internal\s+)?(?:partial\s+)?class\s+{re.escape(cls_name)}\s*:',
+                    text,
+                )
+                cls_pos = raw_cls_m.start() if raw_cls_m else 0
+                cls_line = text[:cls_pos].count("\n") + 1
+                header_slice = text[max(0, cls_pos - 400):cls_pos]
+                rt_m = re.search(r'\[Route\("([^"]+)"\)\]', header_slice)
+                if rt_m:
+                    raw_rt = rt_m.group(1).replace("/[action]", "").strip("/")
+                    base_route = "/" + raw_rt if raw_rt else "/"
+                else:
+                    base_route = _mvc_convention_path(ns_m.group(1), cls_name)
+
+                tables = []
+                def add_tbl(t: str) -> None:
+                    if t and t not in tables:
+                        tables.append(t)
+                        seen_tables.add(t)
+
+                for m in re.finditer(r'(?:Repo|BaseRepository)<([\w\.]+)>', text):
+                    mdl = m.group(1).split(".")[-1]
+                    add_tbl(model_to_table.get(mdl, mdl))
+                for m in re.finditer(r'\b(\w+Dao)\b', text):
+                    mdl = dao_to_model.get(m.group(1))
+                    if mdl:
+                        add_tbl(model_to_table.get(mdl, mdl))
+                for m in re.finditer(r'\bthis\.(\w+)\b', text):
+                    t = prop_to_table.get(m.group(1))
+                    if t:
+                        add_tbl(t)
+                for m in re.finditer(r'CrudConf\.Of\(\s*"([^"]+)"', text):
+                    add_tbl(m.group(1))
+                for m in re.finditer(r'(?:DbTable\.Of\([^,]+,|\.Table\()\s*"([^"]+)"', text):
+                    add_tbl(m.group(1))
+
+                tbl_str = ", ".join(tables) if tables else "-"
+                rows.append((base_route, cls_name, f"{rel}:{cls_line}", tbl_str))
+
+    rows.sort(key=lambda r: (r[0], r[2]))
+    print(f"{'Route':<34} {'Controller':<24} {'Tables':<32} Source")
+    for rt, cls_name, loc, tbl_str in rows:
+        print(f"{rt:<34} {cls_name:<24} {tbl_str:<32} {loc}")
+    print(f"\nRoute map: controllers={len(rows)} tables={len(seen_tables)}")
+    return 0
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--staged":
         sys.exit(check_staged())
@@ -756,6 +1028,10 @@ def main():
         sys.exit(audit_names(sys.argv[2:]))
     elif len(sys.argv) > 1 and sys.argv[1] == "--audit-packages":
         sys.exit(audit_packages())
+    elif len(sys.argv) > 1 and sys.argv[1] == "--audit-mvc":
+        sys.exit(audit_mvc())
+    elif len(sys.argv) > 1 and sys.argv[1] == "--route-map":
+        sys.exit(audit_route_map(sys.argv[2:]))
     elif len(sys.argv) > 1:
         sys.exit(check_files(sys.argv[1:]))
     else:

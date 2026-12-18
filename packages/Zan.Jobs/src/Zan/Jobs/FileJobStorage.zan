@@ -22,6 +22,7 @@ namespace Zan.Jobs;
 public class FileJobStorage : JobStorage {
     // 所有实例共享的进程内写锁（.rodata 常量监视器，零静态 OS Mutex 句柄泄漏）。
     private static object writeLock = new object();
+    private const long MaxStorageFileBytes = 67108864L;
 
     string path;
     string lockPath;
@@ -30,13 +31,31 @@ public class FileJobStorage : JobStorage {
     private long cachedSize;
     private long cachedMtime;
 
+    private static bool HasUnsafePathChars(string value) {
+        if (value == null || value.Length == 0) { return true; }
+        int n = value.Length;
+        Span<byte> sp = new Span<byte>((nint)value, n);
+        for (int i = 0; i < n; i = i + 1) {
+            int c = sp[i] & 255;
+            if (c == 0 || c == 10 || c == 13) { return true; }
+        }
+        return false;
+    }
+
     // 用 `path` 作为存储文件；同目录下的 `path + ".lock"` 是跨进程锁文件。
     public FileJobStorage(string path) {
-        if (path == null || path.Length == 0) {
-            throw new JobException(JobError.StorageFailure, "storage path is empty");
+        if (FileJobStorage.HasUnsafePathChars(path)) {
+            throw new JobException(JobError.StorageFailure, "storage path is empty or contains control characters");
+        }
+        if (Directory.Exists(path) || File.IsReparsePoint(path)) {
+            throw new JobException(JobError.StorageFailure, "storage path must not be a directory or symlink: " + path);
+        }
+        string lp = path + ".lock";
+        if (Directory.Exists(lp) || File.IsReparsePoint(lp)) {
+            throw new JobException(JobError.StorageFailure, "storage lock path must not be a directory or symlink: " + lp);
         }
         this.path = path;
-        this.lockPath = path + ".lock";
+        this.lockPath = lp;
         this.index = new Dictionary<string, JobRecord>();
         this.cacheLoaded = false;
         this.cachedSize = -2;
@@ -88,8 +107,14 @@ public class FileJobStorage : JobStorage {
 
     // 须同时持 writeLock 与跨进程文件锁调用：文件尺寸与修改时间未变时跳过全量重读。
     void ReloadInternal() {
+        if (Directory.Exists(this.path) || File.IsReparsePoint(this.path)) {
+            throw new JobException(JobError.StorageFailure, "storage path must not be a directory or symlink: " + this.path);
+        }
         bool exists = File.Exists(this.path);
         long sz = exists ? File.GetSize64(this.path) : -1;
+        if (exists && (sz < 0L || sz > FileJobStorage.MaxStorageFileBytes)) {
+            throw new JobException(JobError.StorageFailure, "storage file size invalid or exceeds 64 MiB limit: " + this.path);
+        }
         long mt = exists ? File.GetLastWriteTime(this.path) : -1;
         if (this.cacheLoaded && sz == this.cachedSize && mt == this.cachedMtime) {
             return;
@@ -267,6 +292,9 @@ public class FileJobStorage : JobStorage {
                     sb.Append("\n");
                 }
                 string tmp = this.path + ".tmp";
+                if (Directory.Exists(tmp) || File.IsReparsePoint(tmp) || File.IsReparsePoint(this.path)) {
+                    throw new JobException(JobError.StorageFailure, "refusing to compact through symlink or directory: " + tmp);
+                }
                 File.WriteAllText(tmp, sb.ToString());
                 File.Move(tmp, this.path);
                 this.RefreshStatLocked();

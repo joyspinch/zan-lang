@@ -109,6 +109,14 @@ public class Lua {
     }
 
     public static void LoadPath(string libPath) {
+        if (libPath == null || libPath.Length == 0) {
+            throw new ArgumentException("Lua 动态库路径不能为空");
+        }
+        for (int i = 0; i < libPath.Length; i = i + 1) {
+            if ((libPath[i] & 255) == 0) {
+                throw new ArgumentException("Lua 动态库路径包含非法 NUL 字节");
+            }
+        }
         lock (Lua.stateLock) {
             Lua.Finalize();
             Lua.mod = Interop.Load(libPath);
@@ -185,14 +193,29 @@ public class Lua {
         return Lua.instructionLimit;
     }
 
-    // 沙箱：移除进程/文件/环境变量/模块、调试库、字节码转储与 GC 操控入口，保留纯计算标准库。
+    // 沙箱：移除进程/文件/环境变量/模块、调试库、字节码转储与 GC 操控入口，
+    // 并对 string.rep 施加 1 MiB 输出上限防止单次 C 调用绕过指令配额触发 OOM。
     public static void Sandbox() {
         Lua.EnsureReady();
         Lua.Exec("if os ~= nil then os.execute = nil; os.remove = nil; os.rename = nil; os.exit = nil; os.getenv = nil; os.tmpname = nil; os.setlocale = nil end\n" +
                  "io = nil\ndebug = nil\ncollectgarbage = nil\n" +
-                 "if string ~= nil then string.dump = nil end\n" +
+                 "if string ~= nil then\n" +
+                 "  string.dump = nil\n" +
+                 "  local _orig_rep = string.rep\n" +
+                 "  if _orig_rep ~= nil then\n" +
+                 "    string.rep = function(s, n, sep)\n" +
+                 "      s = tostring(s or '')\n" +
+                 "      n = tonumber(n) or 0\n" +
+                 "      sep = sep ~= nil and tostring(sep) or ''\n" +
+                 "      if n > 0 and (#s * n + #sep * (n - 1)) > 1048576 then\n" +
+                 "        error('string.rep output exceeds sandbox 1 MiB limit')\n" +
+                 "      end\n" +
+                 "      return _orig_rep(s, n, sep)\n" +
+                 "    end\n" +
+                 "  end\n" +
+                 "end\n" +
                  "if package ~= nil and package.loaded ~= nil then for k in pairs(package.loaded) do package.loaded[k] = nil end end\n" +
-                 "dofile = nil; loadfile = nil; load = nil\nrequire = nil; package = nil\n");
+                 "dofile = nil; loadfile = nil; load = nil; loadstring = nil\nrequire = nil; package = nil\n");
     }
 
     public static void Sandbox(int maxInstructions) {
@@ -809,6 +832,10 @@ public class Lua {
     public static void LoadBytes(byte[] chunk, string chunkName) {
         if (chunk == null || chunk.Length == 0) {
             throw new InvalidOperationException("Lua chunk 为空");
+        }
+        if ((chunk[0] & 255) == 27) {
+            for (int i = 0; i < chunk.Length; i = i + 1) { chunk[i] = 0; }
+            throw new InvalidOperationException("Lua 拒绝加载预编译二进制字节码 (mode is 't')");
         }
         if (Lua.addr_loadbufferx == 0) {
             for (int i = 0; i < chunk.Length; i = i + 1) { chunk[i] = 0; }

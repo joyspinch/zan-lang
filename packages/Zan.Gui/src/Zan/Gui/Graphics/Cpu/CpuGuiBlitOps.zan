@@ -11,11 +11,89 @@ namespace Zan.Gui.Graphics.Cpu;
 internal static class CpuGuiBlitOps {
     private const double Pi = 3.14159265358979323846;
     private const int MaxScaledCachePixels = 4 * 1024 * 1024;
+    private const long BlitParallelMinPx = 131072L;
+    private const int BlitParallelMinRows = 32;
     private static long scaledCacheBytes;
     private static long scaledCacheTick;
     // 原图拥有缩放结果。全局预算只登记弱引用，不能让小缩略图延长整张原图的寿命。
     private const int MaxScaledOwners = 1024;
     private static List<WeakReference<GuiBitmap>> scaledOwners;
+    private static int[] nativeScaleXMap;
+    private static uint[] scaledTmpScratch;
+
+    private static bool BlitNativePixelsScaled(
+        GuiSurface s, nint pixelsPtr, int width, int height, int stridePx,
+        int dx, int dy, int idw, int idh, int isx, int isy, int isw, int ish
+    ) {
+        if (idw <= 0 || idh <= 0 || isw <= 0 || ish <= 0) { return true; }
+        int x0 = dx > s.ClipX0 ? dx : s.ClipX0;
+        int y0 = dy > s.ClipY0 ? dy : s.ClipY0;
+        long ex = (long)dx + (long)idw; long ey = (long)dy + (long)idh;
+        int x1 = ex < (long)s.ClipX1 ? (int)ex : s.ClipX1;
+        int y1 = ey < (long)s.ClipY1 ? (int)ey : s.ClipY1;
+        if (x1 <= x0 || y1 <= y0) { return true; }
+        s.MarkDirty(x0, y0, x1, y1);
+        int count = x1 - x0;
+        int[] xMap = CpuGuiBlitOps.nativeScaleXMap;
+        if (xMap == null || xMap.Length < count) {
+            xMap = new int[count < 2048 ? 2048 : count];
+            CpuGuiBlitOps.nativeScaleXMap = xMap;
+        }
+        // 预计算水平采样索引（免内层逐像素 64 位除法）
+        long denX = 2L * (long)idw;
+        for (int i = 0; i < count; i = i + 1) {
+            int sxIdx = isx + (int)((((long)(x0 + i - dx) * 2L + 1L) * (long)isw) / denX);
+            if (sxIdx < 0) { sxIdx = 0; } else if (sxIdx >= width) { sxIdx = width - 1; }
+            xMap[i] = sxIdx;
+        }
+        uint[] dst = s.CpuPixels;
+        int dstStride = s.Stride;
+        nint dBase = (nint)dst;
+        long denY = 2L * (long)idh;
+        int rows = y1 - y0;
+        if ((long)count * (long)rows >= CpuGuiBlitOps.BlitParallelMinPx && rows >= CpuGuiBlitOps.BlitParallelMinRows) {
+            Parallel.ForRange(y0, y1, (int ya, int yb) => {
+                CpuGuiBlitOps.BlitNativePixelsScaledRows(dst, dBase, dstStride, pixelsPtr, width, height, stridePx, dy, isy, ish, denY, x0, count, xMap, ya, yb);
+            });
+        } else {
+            CpuGuiBlitOps.BlitNativePixelsScaledRows(dst, dBase, dstStride, pixelsPtr, width, height, stridePx, dy, isy, ish, denY, x0, count, xMap, y0, y1);
+        }
+        return true;
+    }
+
+    private static void BlitNativePixelsScaledRows(
+        uint[] dst, nint dBase, int dstStride, nint pixelsPtr, int width, int height, int stridePx,
+        int dy, int isy, int ish, long denY, int x0, int count, int[] xMap, int ya, int yb
+    ) {
+        int prevSrcY = -1;
+        int prevDstY = -1;
+        bool prevRowOpaque = false;
+        for (int py = ya; py < yb; py = py + 1) {
+            int srcY = isy + (int)((((long)(py - dy) * 2L + 1L) * (long)ish) / denY);
+            if (srcY < 0) { srcY = 0; } else if (srcY >= height) { srcY = height - 1; }
+            int dRow = py * dstStride + x0;
+            // 放大时相邻目标行常映射到同一源行：若上一行全不透明，直接 memcpy 复制整行
+            if (srcY == prevSrcY && prevRowOpaque && prevDstY >= 0) {
+                nint prevPtr = dBase + (nint)((long)(prevDstY * dstStride + x0) * 4L);
+                nint curPtr = dBase + (nint)((long)dRow * 4L);
+                NativeMemory.Copy(curPtr, prevPtr, (long)count * 4L);
+                continue;
+            }
+            nint srcRowPtr = pixelsPtr + (nint)((long)srcY * (long)stridePx * 4L);
+            Span<uint> srcRow = new Span<uint>(srcRowPtr, width);
+            uint andA = 0xFF000000U;
+            for (int i = 0; i < count; i = i + 1) {
+                uint sp = srcRow[xMap[i]];
+                andA = andA & sp;
+                uint sa = sp >> 24;
+                if (sa == 255U) { dst[dRow + i] = sp; }
+                else if (sa != 0U) { dst[dRow + i] = GuiColorOps.BlendOver(dst[dRow + i], sp); }
+            }
+            prevSrcY = srcY;
+            prevDstY = py;
+            prevRowOpaque = (andA == 0xFF000000U);
+        }
+    }
 
     public static bool BlitNativePixels(
         GuiSurface s, nint pixelsPtr, int width, int height, int stridePx,
@@ -25,7 +103,9 @@ internal static class CpuGuiBlitOps {
         int isx = sw <= 0 ? 0 : sx; int isy = sh <= 0 ? 0 : sy;
         int isw = sw <= 0 ? width : sw; int ish = sh <= 0 ? height : sh;
         int idw = dw <= 0 ? isw : dw; int idh = dh <= 0 ? ish : dh;
-        if (idw != isw || idh != ish) { return false; }
+        if (idw != isw || idh != ish) {
+            return CpuGuiBlitOps.BlitNativePixelsScaled(s, pixelsPtr, width, height, stridePx, dx, dy, idw, idh, isx, isy, isw, ish);
+        }
         int x0 = dx > s.ClipX0 ? dx : s.ClipX0;
         int y0 = dy > s.ClipY0 ? dy : s.ClipY0;
         long ex = (long)dx + (long)idw; long ey = (long)dy + (long)idh;
@@ -41,13 +121,28 @@ internal static class CpuGuiBlitOps {
         if (top + height < y1) { y1 = (int)(top + height); }
         s.MarkDirty(x0, y0, x1, y1);
         uint[] dst = s.CpuPixels;
+        int dstStride = s.Stride;
         nint dBase = (nint)dst;
         int count = x1 - x0;
-        for (int py = y0; py < y1; py = py + 1) {
+        int rows = y1 - y0;
+        if ((long)count * (long)rows >= CpuGuiBlitOps.BlitParallelMinPx && rows >= CpuGuiBlitOps.BlitParallelMinRows) {
+            Parallel.ForRange(y0, y1, (int ya, int yb) => {
+                CpuGuiBlitOps.BlitNativePixelsRows(dst, dBase, dstStride, pixelsPtr, stridePx, left, top, x0, count, ya, yb);
+            });
+        } else {
+            CpuGuiBlitOps.BlitNativePixelsRows(dst, dBase, dstStride, pixelsPtr, stridePx, left, top, x0, count, y0, y1);
+        }
+        return true;
+    }
+
+    private static void BlitNativePixelsRows(
+        uint[] dst, nint dBase, int dstStride, nint pixelsPtr, int stridePx, long left, long top, int x0, int count, int ya, int yb
+    ) {
+        for (int py = ya; py < yb; py = py + 1) {
             long off = ((long)py - top) * (long)stridePx + ((long)x0 - left);
             nint row = pixelsPtr + (nint)(off * 4L);
             Span<uint> src = new Span<uint>(row, count);
-            int dRow = py * s.Stride + x0;
+            int dRow = py * dstStride + x0;
             int x = 0;
             while (x < count) {
                 int end = count;
@@ -78,7 +173,6 @@ internal static class CpuGuiBlitOps {
                 }
             }
         }
-        return true;
     }
 
     public static bool BlitYuv(
@@ -260,7 +354,11 @@ internal static class CpuGuiBlitOps {
                 NativeMemory.Fill(ne.NativePixels, 0, (nint)bytes);
             }
         }
-        uint[] tmp = new uint[total];
+        uint[] tmp = CpuGuiBlitOps.scaledTmpScratch;
+        if (tmp == null || tmp.Length < total) {
+            tmp = new uint[total];
+            CpuGuiBlitOps.scaledTmpScratch = tmp;
+        }
         CpuGuiBlitOps.BlitScaledDirect(tmp, idw, bitmap, 0, 0, isx, isy, isw, ish, idw, idh, 0, 0, idw, idh, bilinear, 0xFFFFFFFFU, true);
         NativeMemory.Copy(ne.NativePixels, (nint)tmp, (nint)bytes);
         uint andA = 0xFF000000U;
@@ -308,10 +406,21 @@ internal static class CpuGuiBlitOps {
             if (se != null && se.NativePixels != (nint)0) {
                 uint[] dpx = s.CpuPixels;
                 int spanW = x1 - x0;
+                int spanH = y1 - y0;
                 if (tint == 0xFFFFFFFFU && se.AllOpaque) {
-                    nint sBase = se.NativePixels + (nint)(((long)(y0 - dy) * (long)idw + (long)(x0 - dx)) * 4L);
-                    nint dBase = (nint)dpx + (nint)(((long)y0 * (long)s.Stride + (long)x0) * 4L);
-                    NativeMemory.Copy2D(dBase, s.Stride * 4, sBase, idw * 4, spanW * 4, y1 - y0);
+                    nint sePtr = se.NativePixels;
+                    int dStride = s.Stride;
+                    if ((long)spanW * (long)spanH >= CpuGuiBlitOps.BlitParallelMinPx && spanH >= CpuGuiBlitOps.BlitParallelMinRows) {
+                        Parallel.ForRange(y0, y1, (int ya, int yb) => {
+                            nint sBase = sePtr + (nint)(((long)(ya - dy) * (long)idw + (long)(x0 - dx)) * 4L);
+                            nint dBase = (nint)dpx + (nint)(((long)ya * (long)dStride + (long)x0) * 4L);
+                            NativeMemory.Copy2D(dBase, dStride * 4, sBase, idw * 4, spanW * 4, yb - ya);
+                        });
+                    } else {
+                        nint sBase = sePtr + (nint)(((long)(y0 - dy) * (long)idw + (long)(x0 - dx)) * 4L);
+                        nint dBase = (nint)dpx + (nint)(((long)y0 * (long)dStride + (long)x0) * 4L);
+                        NativeMemory.Copy2D(dBase, dStride * 4, sBase, idw * 4, spanW * 4, spanH);
+                    }
                     return;
                 }
                 Span<uint> scaled = new Span<uint>(se.NativePixels, idw * idh);

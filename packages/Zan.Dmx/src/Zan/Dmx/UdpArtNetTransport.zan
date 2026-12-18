@@ -1,0 +1,190 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+namespace Zan.Dmx;
+
+// 跨平台原生 Art-Net UDP 传输（静态 FFI 符号缓存 + 持久化复用 UDP Socket + Windows WinSock2 支持）。
+public class UdpArtNetTransport : IDmxTransport, IDisposable {
+#if MACOS || LINUX
+    private static bool sLoaded = false;
+    private static nint sFnSocket = (nint)0;
+    private static nint sFnSetSockOpt = (nint)0;
+    private static nint sFnSendTo = (nint)0;
+    private static nint sFnClose = (nint)0;
+#elif WINDOWS
+    private static bool sLoaded = false;
+    private static nint sFnWsaStartup = (nint)0;
+    private static nint sFnSocket = (nint)0;
+    private static nint sFnSetSockOpt = (nint)0;
+    private static nint sFnSendTo = (nint)0;
+    private static nint sFnCloseSocket = (nint)0;
+#endif
+
+    private int _fd;
+    private bool _disposed;
+
+    public UdpArtNetTransport() {
+        this._fd = -1;
+        this._disposed = false;
+    }
+
+    public string TransportName() {
+#if MACOS
+        return "macOS.UDP.ArtNet";
+#elif LINUX
+        return "Linux.UDP.ArtNet";
+#elif WINDOWS
+        return "Windows.WinSock2.ArtNet";
+#else
+        return "Unsupported.ArtNet";
+#endif
+    }
+
+    public bool SendPacket(string targetHost, int port, byte[] packet) {
+        if (this._disposed || targetHost == null || targetHost.Length == 0 || port <= 0 || packet == null || packet.Length == 0) {
+            return false;
+        }
+#if MACOS || LINUX
+        if (!UdpArtNetTransport.EnsureSymbols()) { return false; }
+        if (this._fd < 0) {
+            int fd = NativeMemory.InvokeWithCC<int>("c", UdpArtNetTransport.sFnSocket, 2, 2, 17);
+            if (fd < 0) { return false; }
+            if (UdpArtNetTransport.sFnSetSockOpt != (nint)0) {
+                nint one = NativeMemory.Alloc(4);
+                Marshal.WriteInt32(one, 1);
+#if MACOS
+                NativeMemory.InvokeWithCC<int>("c", UdpArtNetTransport.sFnSetSockOpt, fd, 65535, 32, one, 4);
+#else
+                NativeMemory.InvokeWithCC<int>("c", UdpArtNetTransport.sFnSetSockOpt, fd, 1, 6, one, 4);
+#endif
+                NativeMemory.Free(one);
+            }
+            this._fd = fd;
+        }
+
+        nint sa = NativeMemory.Alloc(16);
+        NativeMemory.Fill(sa, 0, 16);
+#if MACOS
+        Marshal.WriteByte(sa, (byte)16);
+        Marshal.WriteByte(sa + 1, (byte)2);
+#else
+        Marshal.WriteInt16(sa, (short)2);
+#endif
+        Marshal.WriteByte(sa + 2, (byte)((port >> 8) & 255));
+        Marshal.WriteByte(sa + 3, (byte)(port & 255));
+        UdpArtNetTransport.WriteIpv4(sa + 4, targetHost);
+
+        nint buf = NativeMemory.Alloc(packet.Length);
+        NativeMemory.Copy(buf, (nint)packet, packet.Length);
+        long sent = NativeMemory.InvokeWithCC<long>("c", UdpArtNetTransport.sFnSendTo, this._fd, buf, (long)packet.Length, 0, sa, 16);
+        NativeMemory.Free(buf);
+        NativeMemory.Free(sa);
+        return sent == (long)packet.Length;
+#elif WINDOWS
+        if (!UdpArtNetTransport.EnsureSymbols()) { return false; }
+        if (this._fd < 0) {
+            int fd = NativeMemory.InvokeWithCC<int>("c", UdpArtNetTransport.sFnSocket, 2, 2, 17);
+            if (fd < 0) { return false; }
+            if (UdpArtNetTransport.sFnSetSockOpt != (nint)0) {
+                nint one = NativeMemory.Alloc(4);
+                Marshal.WriteInt32(one, 1);
+                // Windows SOL_SOCKET = 0xFFFF (65535), SO_BROADCAST = 0x0020 (32)
+                NativeMemory.InvokeWithCC<int>("c", UdpArtNetTransport.sFnSetSockOpt, fd, 65535, 32, one, 4);
+                NativeMemory.Free(one);
+            }
+            this._fd = fd;
+        }
+
+        nint sa = NativeMemory.Alloc(16);
+        NativeMemory.Fill(sa, 0, 16);
+        Marshal.WriteInt16(sa, (short)2);
+        Marshal.WriteByte(sa + 2, (byte)((port >> 8) & 255));
+        Marshal.WriteByte(sa + 3, (byte)(port & 255));
+        UdpArtNetTransport.WriteIpv4(sa + 4, targetHost);
+
+        nint buf = NativeMemory.Alloc(packet.Length);
+        NativeMemory.Copy(buf, (nint)packet, packet.Length);
+        int sent = NativeMemory.InvokeWithCC<int>("c", UdpArtNetTransport.sFnSendTo, this._fd, buf, packet.Length, 0, sa, 16);
+        NativeMemory.Free(buf);
+        NativeMemory.Free(sa);
+        return sent == packet.Length;
+#else
+        return false;
+#endif
+    }
+
+    public void Close() {
+        if (this._fd < 0) { return; }
+#if MACOS || LINUX
+        if (UdpArtNetTransport.sFnClose != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", UdpArtNetTransport.sFnClose, this._fd);
+        }
+#elif WINDOWS
+        if (UdpArtNetTransport.sFnCloseSocket != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", UdpArtNetTransport.sFnCloseSocket, this._fd);
+        }
+#endif
+        this._fd = -1;
+    }
+
+    public void Dispose() {
+        if (this._disposed) { return; }
+        this._disposed = true;
+        this.Close();
+    }
+
+#if MACOS || LINUX
+    private static bool EnsureSymbols() {
+        if (UdpArtNetTransport.sLoaded) {
+            return UdpArtNetTransport.sFnSocket != (nint)0 && UdpArtNetTransport.sFnSendTo != (nint)0 && UdpArtNetTransport.sFnClose != (nint)0;
+        }
+        UdpArtNetTransport.sLoaded = true;
+#if MACOS
+        nint libc = Interop.Load("/usr/lib/libSystem.B.dylib");
+#else
+        nint libc = Interop.Load("libc.so.6");
+#endif
+        if (libc == (nint)0) { return false; }
+        UdpArtNetTransport.sFnSocket = Interop.Symbol(libc, "socket");
+        UdpArtNetTransport.sFnSetSockOpt = Interop.Symbol(libc, "setsockopt");
+        UdpArtNetTransport.sFnSendTo = Interop.Symbol(libc, "sendto");
+        UdpArtNetTransport.sFnClose = Interop.Symbol(libc, "close");
+        return UdpArtNetTransport.sFnSocket != (nint)0 && UdpArtNetTransport.sFnSendTo != (nint)0 && UdpArtNetTransport.sFnClose != (nint)0;
+    }
+#elif WINDOWS
+    private static bool EnsureSymbols() {
+        if (UdpArtNetTransport.sLoaded) {
+            return UdpArtNetTransport.sFnSocket != (nint)0 && UdpArtNetTransport.sFnSendTo != (nint)0 && UdpArtNetTransport.sFnCloseSocket != (nint)0;
+        }
+        UdpArtNetTransport.sLoaded = true;
+        nint ws2 = Interop.Load("ws2_32.dll");
+        if (ws2 == (nint)0) { return false; }
+        UdpArtNetTransport.sFnWsaStartup = Interop.Symbol(ws2, "WSAStartup");
+        UdpArtNetTransport.sFnSocket = Interop.Symbol(ws2, "socket");
+        UdpArtNetTransport.sFnSetSockOpt = Interop.Symbol(ws2, "setsockopt");
+        UdpArtNetTransport.sFnSendTo = Interop.Symbol(ws2, "sendto");
+        UdpArtNetTransport.sFnCloseSocket = Interop.Symbol(ws2, "closesocket");
+        if (UdpArtNetTransport.sFnWsaStartup != (nint)0) {
+            nint wsaData = NativeMemory.Alloc(512);
+            NativeMemory.Fill(wsaData, 0, 512);
+            NativeMemory.InvokeWithCC<int>("c", UdpArtNetTransport.sFnWsaStartup, 0x0202, wsaData);
+            NativeMemory.Free(wsaData);
+        }
+        return UdpArtNetTransport.sFnSocket != (nint)0 && UdpArtNetTransport.sFnSendTo != (nint)0 && UdpArtNetTransport.sFnCloseSocket != (nint)0;
+    }
+#endif
+
+#if MACOS || LINUX || WINDOWS
+    private static void WriteIpv4(nint dst, string ip) {
+        List<string> parts = ip.Split(".");
+        for (int i = 0; i < 4; i = i + 1) {
+            int octet = 0;
+            if (i < parts.Count) {
+                int.TryParse(parts[i], out octet);
+            }
+            Marshal.WriteByte(dst + i, (byte)(octet & 255));
+        }
+    }
+#endif
+}

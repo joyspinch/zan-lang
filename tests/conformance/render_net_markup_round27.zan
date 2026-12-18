@@ -1,0 +1,117 @@
+using System;
+using Zan.Render3D.Assets;
+using Zan.Gui.Markup;
+using Zan.Game.Net;
+
+namespace RenderNetMarkupRound27;
+
+public static class Program {
+    private static void WriteU32LE(byte[] b, int off, uint v) {
+        b[off] = (byte)(v & 255u);
+        b[off + 1] = (byte)((v >> 8) & 255u);
+        b[off + 2] = (byte)((v >> 16) & 255u);
+        b[off + 3] = (byte)((v >> 24) & 255u);
+    }
+
+    private static void WriteU32BE(byte[] b, int off, uint v) {
+        b[off] = (byte)((v >> 24) & 255u);
+        b[off + 1] = (byte)((v >> 16) & 255u);
+        b[off + 2] = (byte)((v >> 8) & 255u);
+        b[off + 3] = (byte)(v & 255u);
+    }
+
+    private static byte[] MakePng(uint w, uint h, byte colorType, byte[] idat) {
+        int total = 8 + (12 + 13) + (12 + idat.Length) + 12;
+        byte[] b = new byte[total];
+        b[0] = 0x89; b[1] = 0x50; b[2] = 0x4E; b[3] = 0x47;
+        b[4] = 0x0D; b[5] = 0x0A; b[6] = 0x1A; b[7] = 0x0A;
+        int p = 8;
+        WriteU32BE(b, p, 13u);
+        WriteU32BE(b, p + 4, 0x49484452u); // IHDR
+        WriteU32BE(b, p + 8, w);
+        WriteU32BE(b, p + 12, h);
+        b[p + 16] = 8;
+        b[p + 17] = colorType;
+        p = p + 25;
+        WriteU32BE(b, p, (uint)idat.Length);
+        WriteU32BE(b, p + 4, 0x49444154u); // IDAT
+        for (int i = 0; i < idat.Length; i = i + 1) { b[p + 8 + i] = idat[i]; }
+        p = p + 12 + idat.Length;
+        WriteU32BE(b, p, 0u);
+        WriteU32BE(b, p + 4, 0x49454E44u); // IEND
+        return b;
+    }
+
+    public static void Main() {
+        // 1. glTF JSON 深度递归拒绝 (>64)
+        string deep = "";
+        for (int i = 0; i < 80; i = i + 1) { deep = deep + "{\"a\":"; }
+        deep = deep + "1";
+        for (int i = 0; i < 80; i = i + 1) { deep = deep + "}"; }
+        GltfScene3D sDeep = GltfLoader3D.ParseGltfJsonAndBin(deep, null, -1, 0);
+        Console.WriteLine("deep_json_rejected=" + (sDeep == null ? "true" : "false"));
+
+        // 2. glTF 循环场景图防栈溢出
+        string cycJson = "{\"nodes\":[{\"children\":[1]},{\"children\":[2]},{\"children\":[1]}]}";
+        GltfScene3D sCyc = GltfLoader3D.ParseGltfJsonAndBin(cycJson, null, -1, 0);
+        bool cycOk = (sCyc != null && sCyc.Nodes.Count == 3);
+        if (sCyc != null) { sCyc.Dispose(); }
+        Console.WriteLine("cyclic_nodes_safe=" + (cycOk ? "true" : "false"));
+
+        // 3. GLB 32 位块长度溢出拒绝
+        byte[] badGlb = new byte[24];
+        WriteU32LE(badGlb, 0, 0x46546C67u);
+        WriteU32LE(badGlb, 4, 2u);
+        WriteU32LE(badGlb, 8, 24u);
+        WriteU32LE(badGlb, 12, 0x80000001u);
+        WriteU32LE(badGlb, 16, 0x4E4F534Au);
+        GltfScene3D sGlb = GltfLoader3D.LoadGlbFromBytes(badGlb);
+        Console.WriteLine("glb_overflow_rejected=" + (sGlb == null ? "true" : "false"));
+
+        // 4. glTF 超大顶点数拒绝分配
+        string hugeMeshJson = "{\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":100000000,\"type\":\"VEC3\"}],\"bufferViews\":[{\"byteOffset\":0,\"byteLength\":12}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}]}";
+        GltfScene3D sHuge = GltfLoader3D.ParseGltfJsonAndBin(hugeMeshJson, new byte[16], 0, 16);
+        bool hugeOk = (sHuge != null && sHuge.Meshes.Count == 1 && sHuge.Meshes[0].Primitives.Count == 0);
+        if (sHuge != null) { sHuge.Dispose(); }
+        Console.WriteLine("huge_mesh_rejected=" + (hugeOk ? "true" : "false"));
+
+        // 5. PNG 超大像素数拒绝 (8192x4096 = 33.5M > 16M)
+        GltfImage3D imgHuge = new GltfImage3D();
+        imgHuge.EncodedBytes = MakePng(8192u, 4096u, (byte)6, new byte[] { 0x78, 0x01, 0x01, 0x00, 0x00, 0xFF, 0xFF });
+        bool hugePngDecoded = GltfLoader3D.DecodeEmbeddedImage(imgHuge);
+        imgHuge.Dispose();
+        Console.WriteLine("huge_png_rejected=" + (!hugePngDecoded ? "true" : "false"));
+
+        // 6. PNG Zlib 解压炸弹拒绝 (1x1 RGB 期望 4 字节，Stored 块尝试输出 16 字节)
+        byte[] bombZlib = new byte[2 + 5 + 16 + 4];
+        bombZlib[0] = 0x78; bombZlib[1] = 0x01;
+        bombZlib[2] = 0x01; // bfinal=1, btype=0
+        bombZlib[3] = 16; bombZlib[4] = 0;
+        bombZlib[5] = 0xEF; bombZlib[6] = 0xFF;
+        GltfImage3D imgBomb = new GltfImage3D();
+        imgBomb.EncodedBytes = MakePng(1u, 1u, (byte)2, bombZlib);
+        bool bombDecoded = GltfLoader3D.DecodeEmbeddedImage(imgBomb);
+        imgBomb.Dispose();
+        Console.WriteLine("zlib_bomb_rejected=" + (!bombDecoded ? "true" : "false"));
+
+        // 7. HtmlParser 样式表路径遍历与绝对路径阻断
+        bool hrefOk = !HtmlParser.IsSafeRelativeHref("../../etc/passwd")
+            && !HtmlParser.IsSafeRelativeHref("/etc/passwd")
+            && !HtmlParser.IsSafeRelativeHref("file:///etc/passwd")
+            && !HtmlParser.IsSafeRelativeHref("a\\b.css")
+            && HtmlParser.IsSafeRelativeHref("styles/app.css");
+        WDoc doc = HtmlParser.Parse("<head><link rel=\"stylesheet\" href=\"/etc/hosts\"><link rel=\"stylesheet\" href=\"../../etc/hosts\"></head><body>ok</body>", "/tmp");
+        bool cssBlocked = hrefOk && doc != null && doc.css == "";
+        Console.WriteLine("css_traversal_blocked=" + (cssBlocked ? "true" : "false"));
+
+        // 8. NatRendezvousHub 信令令牌注入与超长校验
+        string longTok = "";
+        for (int i = 0; i < 65; i = i + 1) { longTok = longTok + "a"; }
+        bool natOk = NatRendezvousHub.IsSafeToken("room_1")
+            && !NatRendezvousHub.IsSafeToken("bad|pipe")
+            && !NatRendezvousHub.IsSafeToken("bad\nline")
+            && !NatRendezvousHub.IsSafeToken("")
+            && !NatRendezvousHub.IsSafeToken(longTok);
+        Console.WriteLine("nat_token_guarded=" + (natOk ? "true" : "false"));
+    }
+}

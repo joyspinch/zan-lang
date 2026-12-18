@@ -5,6 +5,9 @@ namespace Zan.Sdk.Hikvision.Rtsp;
 // RFC 6184 H.264 RTP 解包器：支持 Single NALU (1..23)、STAP-A (24) 与 FU-A (28) 分片重组，
 // 输出带 Annex-B 起始码（00 00 00 01）的标准 H.264 NALU 字节流。
 public class RtspH264Assembler {
+    // 单个 Annex-B NALU 重组缓冲区上限（16 MiB），防止恶意超长 FU-A / STAP-A 流触发 int32 溢出或 OOM。
+    public const int MaxNaluBytes = 16777216;
+
     byte[] fuBuffer;
     int fuLen;
     bool inFu;
@@ -30,6 +33,7 @@ public class RtspH264Assembler {
         if (nalType >= 1 && nalType <= 23) {
             this.inFu = false;
             this.fuLen = 0;
+            if (payload.Length > RtspH264Assembler.MaxNaluBytes - 4) { return null; }
             return RtspH264Assembler.WrapAnnexB(payload, 0, payload.Length);
         }
 
@@ -50,16 +54,20 @@ public class RtspH264Assembler {
             int reconstructedNalHeader = (header & 224) | origType;
 
             if (isStart) {
+                int bodyLen = payload.Length - 2;
+                if (5L + (long)bodyLen > (long)RtspH264Assembler.MaxNaluBytes) {
+                    this.Reset();
+                    return null;
+                }
                 this.inFu = true;
                 this.fuLen = 0;
-                this.EnsureCapacity(4 + 1 + (payload.Length - 2));
+                this.EnsureCapacity(5 + bodyLen);
                 this.fuBuffer[0] = 0;
                 this.fuBuffer[1] = 0;
                 this.fuBuffer[2] = 0;
                 this.fuBuffer[3] = 1;
                 this.fuBuffer[4] = (byte)reconstructedNalHeader;
                 this.fuLen = 5;
-                int bodyLen = payload.Length - 2;
                 if (bodyLen > 0) {
                     NativeMemory.Copy((nint)this.fuBuffer + (nint)this.fuLen, (nint)payload + 2, bodyLen);
                     this.fuLen = this.fuLen + bodyLen;
@@ -73,6 +81,10 @@ public class RtspH264Assembler {
             if (!this.inFu) { return null; }
             int fragLen = payload.Length - 2;
             if (fragLen > 0) {
+                if ((long)this.fuLen + (long)fragLen > (long)RtspH264Assembler.MaxNaluBytes) {
+                    this.Reset();
+                    return null;
+                }
                 this.EnsureCapacity(this.fuLen + fragLen);
                 NativeMemory.Copy((nint)this.fuBuffer + (nint)this.fuLen, (nint)payload + 2, fragLen);
                 this.fuLen = this.fuLen + fragLen;
@@ -105,9 +117,16 @@ public class RtspH264Assembler {
 
     private void EnsureCapacity(int needed) {
         if (needed <= this.fuBuffer.Length) { return; }
-        int newCap = this.fuBuffer.Length * 2;
-        while (newCap < needed) { newCap = newCap * 2; }
-        byte[] next = new byte[newCap];
+        long cap = (long)this.fuBuffer.Length;
+        long maxCap = (long)RtspH264Assembler.MaxNaluBytes;
+        long target = (long)needed;
+        if (target > maxCap) { target = maxCap; }
+        if (cap < 1L) { cap = 65536L; }
+        while (cap < target) {
+            cap = cap * 2L;
+            if (cap > maxCap) { cap = maxCap; break; }
+        }
+        byte[] next = new byte[(int)cap];
         if (this.fuLen > 0) {
             NativeMemory.Copy((nint)next, (nint)this.fuBuffer, this.fuLen);
         }
@@ -127,17 +146,18 @@ public class RtspH264Assembler {
     }
 
     private static byte[] UnpackStapA(byte[] payload) {
-        int totalOut = 0;
+        long totalOutL = 0L;
         int pos = 1;
         while (pos + 2 <= payload.Length) {
             int sz = ((payload[pos] & 255) << 8) | (payload[pos + 1] & 255);
             pos = pos + 2;
             if (sz <= 0 || pos + sz > payload.Length) { break; }
-            totalOut = totalOut + 4 + sz;
+            totalOutL = totalOutL + 4L + (long)sz;
+            if (totalOutL > (long)RtspH264Assembler.MaxNaluBytes) { return null; }
             pos = pos + sz;
         }
-        if (totalOut == 0) { return null; }
-        byte[] outBuf = new byte[totalOut];
+        if (totalOutL <= 0L) { return null; }
+        byte[] outBuf = new byte[(int)totalOutL];
         int dst = 0;
         pos = 1;
         while (pos + 2 <= payload.Length) {

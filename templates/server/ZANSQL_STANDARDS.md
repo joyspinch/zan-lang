@@ -12,18 +12,18 @@ Zan 现已完全对齐 C# ZanSql 的现代 ORM 架构与最佳实践，彻底淘
    - 杜绝在业务代码中频繁传递、开启裸连接 `IDbConnection`。
 
 2. **强类型通用泛型仓储 `BaseRepository<T>`**
-   - 所有业务 DAO 必须继承 `BaseRepository<T>`（如 `class SysUserDao : BaseRepository<SysUser>`）；
-   - 开箱即用标准 CRUD：`ById` / `Insert` / `InsertIdentity` / `InsertBatch` / `Update` / `Delete` / `SelectAll` / `Count`；
-   - DAO 仅编写特定领域查询与业务过滤逻辑，统一使用 `this.GetExecutor().Select<T>()` / `Insert<T>()` / `Update<T>()` / `Delete<T>()`。
+   - 控制器中对仅需标准 CRUD 的表，直接使用 `this.Repo<T>()`，禁止定义空壳 `*Dao` / `*Repo` 子类；
+   - 开箱即用标准 CRUD：`ById` / `All` / `Insert` / `InsertIdentityAsync` / `InsertBatch` / `Update` / `Delete` / `SelectAll` / `Count`；
+   - 仅当表存在特定领域查询或聚合逻辑时才创建自定义 DAO（继承 `BaseRepository<T>`），不要重复实现已由父类提供的 `ById` / `Delete` / `All` / `Update`。
 
-3. **双构造器支持**
+3. **双构造器支持（仅自定义 DAO）**
    ```zan
    class SysUserDao : BaseRepository<SysUser> {
-       SysUserDao(IZanSql fsql) : base(fsql) {}
-       SysUserDao(IDbConnection db) : base(ZanSql.FromConnection(db)) {}
+       public SysUserDao(IZanSql fsql) : base(fsql) {}
+       public SysUserDao(IDbConnection db) : base(db) {}
    }
    ```
-   同时兼容依赖注入现代 `IZanSql` 与遗留单元调用。
+   同时兼容依赖注入现代 `IZanSql` 与连接级调用。
 
 4. **CodeFirst 结构同步**
    - 使用 `fsql.CodeFirst().SyncStructure<T>()` 进行表结构幂等同步，替代旧版硬编码 DDL。

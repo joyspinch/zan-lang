@@ -418,6 +418,10 @@ public static class BitableAutomationEngine {
         string actor = "自动化:" + rule.name;
 
         if (rule.actionKind == AutomationActionKind.SetCell) {
+            if (rec == null) {
+                b.AppendAutomationLog(rule, tbl.id, "", "无目标记录可执行更新", false);
+                return false;
+            }
             FieldDef tf = tbl.GetField(rule.actionFieldId);
             if (tf == null || FieldKindUtil.IsComputed(tf.kind) || tf.kind == FieldKind.Relation) {
                 b.AppendAutomationLog(rule, tbl.id, rec.id, "目标字段无效或只读", false);
@@ -446,7 +450,7 @@ public static class BitableAutomationEngine {
                 ? b.GetTable(rule.actionTargetTableId)
                 : tbl;
             if (targetTbl == null) {
-                b.AppendAutomationLog(rule, tbl.id, rec.id, "目标数据表不存在", false);
+                b.AppendAutomationLog(rule, tbl.id, rec != null ? rec.id : "", "目标数据表不存在", false);
                 return false;
             }
             budget[0] = budget[0] - 1;
@@ -466,6 +470,10 @@ public static class BitableAutomationEngine {
         }
 
         if (rule.actionKind == AutomationActionKind.AddComment) {
+            if (rec == null) {
+                b.AppendAutomationLog(rule, tbl.id, "", "无目标记录可追加评论", false);
+                return false;
+            }
             budget[0] = budget[0] - 1;
             string msg = rendered != "" ? rendered : ("触发规则：" + rule.name);
             b.AddRecordComment(tbl.id, rec.id, actor, msg);
@@ -492,6 +500,7 @@ public static class BitableAutomationEngine {
         }
 
         // AppendLog
+        budget[0] = budget[0] - 1;
         string note = rendered != "" ? rendered : ("命中规则：" + rule.name);
         rule.runCount = rule.runCount + 1;
         b.AppendAutomationLog(rule, tbl.id, rec != null ? rec.id : "", note, true);
@@ -550,8 +559,84 @@ public static class BitableAutomationEngine {
         return jo.ToJson();
     }
 
+    public static bool IsAllowedWebhookMethod(string method) {
+        return method == "GET" || method == "POST" || method == "PUT"
+            || method == "PATCH" || method == "DELETE";
+    }
+
+    public static bool IsSafeWebhookHeader(string name, string value) {
+        if (name == null || name.Length == 0 || name.Length > 128) { return false; }
+        for (int i = 0; i < name.Length; i = i + 1) {
+            int b = name[i] & 255;
+            if (b <= 32 || b >= 127) { return false; }
+            if (b == 40 || b == 41 || b == 60 || b == 62 || b == 64 || b == 44
+                || b == 59 || b == 58 || b == 92 || b == 34 || b == 47 || b == 91
+                || b == 93 || b == 63 || b == 61 || b == 123 || b == 125) {
+                return false;
+            }
+        }
+        string low = name.ToLower();
+        if (low == "host" || low == "content-length" || low == "transfer-encoding"
+            || low == "connection" || low == "keep-alive" || low == "proxy-connection"
+            || low == "te" || low == "upgrade" || low == "proxy-authorization") {
+            return false;
+        }
+        if (value != null) {
+            if (value.Length > 4096) { return false; }
+            for (int i = 0; i < value.Length; i = i + 1) {
+                int b = value[i] & 255;
+                if (b == 10 || b == 13 || b == 0 || b == 127 || (b < 32 && b != 9)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    static bool ValidateWebhookHeaders(string headers, out string err) {
+        err = "";
+        if (headers == null || headers == "") { return true; }
+        int pos = 0;
+        int count = 0;
+        while (pos < headers.Length) {
+            int nl = headers.IndexOf("\n", pos);
+            string line = nl >= 0 ? headers.Substring(pos, nl - pos) : headers.Substring(pos);
+            pos = nl >= 0 ? (nl + 1) : headers.Length;
+            if (line.Length > 0 && (line[line.Length - 1] & 255) == 13) {
+                line = line.Substring(0, line.Length - 1);
+            }
+            if (line.Trim() == "") { continue; }
+            count = count + 1;
+            if (count > 64) {
+                err = "Webhook 请求头数量超过上限";
+                return false;
+            }
+            int colIdx = line.IndexOf(":");
+            if (colIdx <= 0) {
+                err = "无效的 Webhook 请求头格式";
+                return false;
+            }
+            string hk = line.Substring(0, colIdx).Trim();
+            string hv = line.Substring(colIdx + 1).Trim();
+            if (!BitableAutomationEngine.IsSafeWebhookHeader(hk, hv)) {
+                err = "包含非法或受限的 Webhook 请求头";
+                return false;
+            }
+        }
+        return true;
+    }
+
     static bool DispatchWebhook(string method, string url, string body, string headers, out string statusOut) {
         statusOut = "";
+        if (!BitableAutomationEngine.IsAllowedWebhookMethod(method)) {
+            statusOut = "不支持的 Webhook HTTP 方法（仅允许 GET/POST/PUT/PATCH/DELETE）";
+            return false;
+        }
+        string hdrErr = "";
+        if (!BitableAutomationEngine.ValidateWebhookHeaders(headers, out hdrErr)) {
+            statusOut = hdrErr;
+            return false;
+        }
         if (BitableAutomationEngine.customWebhookSender != null) {
             string[] box = new string[] { "" };
             bool res = BitableAutomationEngine.customWebhookSender(method, url, body, headers, box);
@@ -583,11 +668,16 @@ public static class BitableAutomationEngine {
                         int nl = headers.IndexOf("\n", pos);
                         string line = nl >= 0 ? headers.Substring(pos, nl - pos) : headers.Substring(pos);
                         pos = nl >= 0 ? (nl + 1) : headers.Length;
+                        if (line.Length > 0 && (line[line.Length - 1] & 255) == 13) {
+                            line = line.Substring(0, line.Length - 1);
+                        }
                         int colIdx = line.IndexOf(":");
                         if (colIdx > 0) {
                             string hk = line.Substring(0, colIdx).Trim();
                             string hv = line.Substring(colIdx + 1).Trim();
-                            if (hk != "") { cli.SetHeader(hk, hv); }
+                            if (BitableAutomationEngine.IsSafeWebhookHeader(hk, hv)) {
+                                cli.SetHeader(hk, hv);
+                            }
                         }
                     }
                 }

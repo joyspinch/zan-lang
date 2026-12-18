@@ -1,0 +1,181 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Bluetooth;
+using Zan.Bluetooth.Ble;
+using Zan.Bluetooth.Ble.Peripheral;
+using Zan.Bluetooth.Classic;
+using Zan.Bluetooth.Testing;
+
+public class Program {
+    public static int Main() {
+        // 1. BluetoothUuid 16/32/128-bit 解析与规范化
+        BluetoothUuid u16 = BluetoothUuid.Parse("0x180F");
+        BluetoothUuid u16Short = BluetoothUuid.Parse("180f");
+        BluetoothUuid u32 = BluetoothUuid.FromShort32(0x0000180DL);
+        BluetoothUuid u128 = BluetoothUuid.Parse("6E400001B5A3F393E0A9E50E24DCCA9E");
+        Console.WriteLine("uuid_eq=" + (u16.EqualsUuid(u16Short) ? "1" : "0") + "|" + u16.ShortString() + "|" + (u16.Value == BluetoothUuid.BatteryService ? "1" : "0"));
+        Console.WriteLine("uuid_32=" + (u32.Value == BluetoothUuid.HeartRateService ? "1" : "0") + "|" + (u128.Value == BluetoothUuid.NordicUartService ? "1" : "0"));
+        Console.WriteLine("uuid_bad=" + (BluetoothUuid.TryParse("not-a-uuid") == null ? "1" : "0"));
+
+        // 2. BluetoothAddress MAC 与平台标识解析
+        BluetoothAddress mac1 = BluetoothAddress.Parse("aa-bb-cc-dd-ee-ff");
+        BluetoothAddress mac2 = BluetoothAddress.FromUInt64(0xAABBCCDDEEFFL);
+        BluetoothAddress appleId = BluetoothAddress.Parse("550e8400-e29b-41d4-a716-446655440000");
+        Console.WriteLine("addr=" + mac1.Value + "|" + (mac1.EqualsAddress(mac2) ? "1" : "0") + "|" + (mac1.IsMacAddress ? "1" : "0") + "|" + (appleId.IsMacAddress ? "1" : "0"));
+
+        // 3. BleAdvertisement LTV 广播包字节流解析
+        // [02 01 06] Flags=0x06
+        // [03 03 0F 18] 16-bit Service UUID 0x180F (Battery)
+        // [07 09 'Z' 'a' 'n' 'B' 'L' 'E'] Complete Local Name "ZanBLE"
+        // [02 0A F8] TxPower = -8 dBm
+        // [05 FF 4C 00 02 15] ManufacturerData company=0x004C payload=[0x02, 0x15]
+        byte[] rawAdv = new byte[24];
+        rawAdv[0] = 2; rawAdv[1] = 0x01; rawAdv[2] = 0x06;
+        rawAdv[3] = 3; rawAdv[4] = 0x03; rawAdv[5] = 0x0F; rawAdv[6] = 0x18;
+        rawAdv[7] = 7; rawAdv[8] = 0x09; rawAdv[9] = 90; rawAdv[10] = 97; rawAdv[11] = 110; rawAdv[12] = 66; rawAdv[13] = 76; rawAdv[14] = 69;
+        rawAdv[15] = 2; rawAdv[16] = 0x0A; rawAdv[17] = 0xF8;
+        rawAdv[18] = 5; rawAdv[19] = 0xFF; rawAdv[20] = 0x4C; rawAdv[21] = 0x00; rawAdv[22] = 0x02; rawAdv[23] = 0x15;
+
+        BleAdvertisement adv = BleAdvertisement.ParseAdStructures(rawAdv);
+        byte[] mfg = adv.ManufacturerData.ContainsKey(0x004C) ? adv.ManufacturerData[0x004C] : new byte[0];
+        Console.WriteLine("adv=" + adv.LocalName + "|" + adv.Flags.ToString() + "|" + adv.TxPowerLevel.ToString() + "|" + (adv.HasServiceUuid("180f") ? "1" : "0") + "|" + mfg.Length.ToString());
+
+        // 4. MockBluetoothBackend 全链路测试
+        MockBluetoothBackend mock = new MockBluetoothBackend();
+        mock.SetAdapterName("ZanTestAdapter");
+
+        VirtualBleDevice dev1 = new VirtualBleDevice("dev-01", "ZanSensor-A", -48, "11:22:33:44:55:66");
+        dev1.Mtu = 185;
+        byte[] batInit = new byte[1];
+        batInit[0] = 87;
+        VirtualBleCharacteristic batChar = new VirtualBleCharacteristic(
+            BluetoothUuid.BatteryLevelCharacteristic,
+            BleCharacteristicProperties.Read | BleCharacteristicProperties.Notify,
+            batInit);
+        VirtualBleService batSvc = new VirtualBleService(BluetoothUuid.BatteryService);
+        batSvc.AddCharacteristic(batChar);
+        dev1.AddService(batSvc);
+
+        int writtenCount = 0;
+        VirtualBleCharacteristic rxChar = new VirtualBleCharacteristic(
+            BluetoothUuid.NordicUartRxCharacteristic,
+            BleCharacteristicProperties.Write | BleCharacteristicProperties.WriteWithoutResponse);
+        rxChar.OnWritten = (byte[] data, bool withResp) => {
+            writtenCount = writtenCount + data.Length;
+        };
+        VirtualBleService uartSvc = new VirtualBleService(BluetoothUuid.NordicUartService);
+        uartSvc.AddCharacteristic(rxChar);
+        dev1.AddService(uartSvc);
+
+        VirtualBleDevice dev2 = new VirtualBleDevice("dev-02", "OtherLamp", -90, "22:33:44:55:66:77");
+        mock.AddDevice(dev1);
+        mock.AddDevice(dev2);
+
+        BluetoothBackendRegistry.Register(mock);
+        BluetoothAdapter adapter = BluetoothAdapter.Default();
+        Console.WriteLine("adapter=" + adapter.BackendName() + "|" + adapter.Name() + "|" + (adapter.IsPoweredOn() ? "1" : "0"));
+
+        BleScanner scanner = new BleScanner();
+        int scanHits = 0;
+        scanner.OnDiscovered = (BleDeviceInfo d) => {
+            scanHits = scanHits + 1;
+        };
+        BleScanFilter filter = new BleScanFilter()
+            .WithServiceUuid("180F")
+            .WithNamePrefix("Zan")
+            .WithMinRssi(-70);
+        scanner.Start(filter);
+        List<BleDeviceInfo> found = scanner.Devices();
+        scanner.Stop();
+        Console.WriteLine("scan=" + found.Count.ToString() + "|" + scanHits.ToString() + "|" + (found.Count > 0 ? found[0].Name : ""));
+
+        // 5. BleClient 连接、发现服务、读写与 Notify 订阅
+        BleClient client = new BleClient("dev-01");
+        int discEvents = 0;
+        client.OnDisconnected = (string id) => {
+            discEvents = discEvents + 1;
+        };
+        bool connOk = client.Connect(2000);
+        List<BleServiceInfo> services = client.DiscoverServices(2000);
+        byte[] batRead = client.Read(BluetoothUuid.BatteryService, BluetoothUuid.BatteryLevelCharacteristic);
+        Console.WriteLine("gatt=" + (connOk ? "1" : "0") + "|" + client.Mtu.ToString() + "|" + client.ReadRssi().ToString() + "|" + services.Count.ToString() + "|" + (batRead[0] & 255).ToString());
+
+        byte[] cmd = Encoding.UTF8.GetBytes("PING");
+        bool w1 = client.Write(BluetoothUuid.NordicUartService, BluetoothUuid.NordicUartRxCharacteristic, cmd);
+        bool w2 = client.WriteWithoutResponse(BluetoothUuid.NordicUartService, BluetoothUuid.NordicUartRxCharacteristic, cmd);
+        Console.WriteLine("write=" + (w1 ? "1" : "0") + "|" + (w2 ? "1" : "0") + "|" + writtenCount.ToString());
+
+        int notifyVal = -1;
+        bool subOk = client.Subscribe(BluetoothUuid.BatteryService, BluetoothUuid.BatteryLevelCharacteristic, (BleNotificationEvent ev) => {
+            if (ev.Value.Length > 0) { notifyVal = ev.Value[0] & 255; }
+        });
+        byte[] batNew = new byte[1];
+        batNew[0] = 64;
+        bool pushed = mock.PushNotification("dev-01", BluetoothUuid.BatteryService, BluetoothUuid.BatteryLevelCharacteristic, batNew);
+        bool unsubOk = client.Unsubscribe(BluetoothUuid.BatteryService, BluetoothUuid.BatteryLevelCharacteristic);
+        Console.WriteLine("notify=" + (subOk ? "1" : "0") + "|" + (pushed ? "1" : "0") + "|" + notifyVal.ToString() + "|" + (unsubOk ? "1" : "0"));
+
+        // 6. 模拟断连与异常校验
+        mock.SimulateDisconnect("dev-01");
+        int errCode = 0;
+        try {
+            client.Read(BluetoothUuid.BatteryService, BluetoothUuid.BatteryLevelCharacteristic);
+        } catch (BluetoothException ex) {
+            errCode = (int)ex.Code;
+        }
+        client.Dispose();
+        Console.WriteLine("disc=" + discEvents.ToString() + "|" + (client.IsConnected ? "1" : "0") + "|" + errCode.ToString());
+
+        // 7. 经典蓝牙 RFCOMM / SPP 串口流测试
+        MockRfcommTransport mockRfcomm = new MockRfcommTransport(true);
+        RfcommClient rfcomm = new RfcommClient(mockRfcomm);
+        bool rfConn = rfcomm.Connect("AA:BB:CC:DD:EE:FF", 1, 2000);
+        int rfWrote = rfcomm.WriteText("HELLO-SPP");
+        byte[] rfRead = rfcomm.ReadBytes(64, 1000);
+        string rfEcho = Encoding.UTF8.GetString(rfRead);
+        rfcomm.Dispose();
+        Console.WriteLine("rfcomm=" + (rfConn ? "1" : "0") + "|" + rfWrote.ToString() + "|" + rfEcho + "|" + (rfcomm.IsConnected ? "1" : "0"));
+
+        // 8. BLE Peripheral 广播 LTV 往返编码与本地 GATT Server 测试
+        byte[] mfgPayload = new byte[2];
+        mfgPayload[0] = 0x10;
+        mfgPayload[1] = 0x20;
+        BleAdvertisingData advData = new BleAdvertisingData()
+            .WithLocalName("ZanPeriph")
+            .WithFlags(0x06)
+            .WithTxPower(-4)
+            .WithServiceUuid("180F")
+            .WithManufacturerData(0x004C, mfgPayload);
+        BleAdvertiser advertiser = new BleAdvertiser();
+        advertiser.Start(advData);
+        BleAdvertisement parsedRoundtrip = BleAdvertisement.ParseAdStructures(advertiser.CurrentPayload);
+        advertiser.Stop();
+        Console.WriteLine("periph_adv=" + parsedRoundtrip.LocalName + "|" + parsedRoundtrip.TxPowerLevel.ToString() + "|" + (parsedRoundtrip.HasServiceUuid("180F") ? "1" : "0") + "|" + (advertiser.IsAdvertising ? "1" : "0"));
+
+        BleGattServer gattServer = new BleGattServer();
+        gattServer.AddService(new BleServiceInfo(BluetoothUuid.BatteryService, true));
+        int serverWriteLen = 0;
+        gattServer.OnWriteReceived = (string s, string c, byte[] d) => {
+            serverWriteLen = d.Length;
+        };
+        int serverNotifyVal = -1;
+        gattServer.RegisterSubscriber("central-1", BluetoothUuid.BatteryService, BluetoothUuid.BatteryLevelCharacteristic, (BleNotificationEvent ev) => {
+            if (ev.Value.Length > 0) { serverNotifyVal = ev.Value[0] & 255; }
+        });
+        byte[] srvVal = new byte[1];
+        srvVal[0] = 92;
+        gattServer.HandleWrite(BluetoothUuid.BatteryService, BluetoothUuid.BatteryLevelCharacteristic, srvVal);
+        byte[] srvRead = gattServer.HandleRead(BluetoothUuid.BatteryService, BluetoothUuid.BatteryLevelCharacteristic);
+        byte[] srvPush = new byte[1];
+        srvPush[0] = 77;
+        int notifiedCount = gattServer.NotifySubscribers(BluetoothUuid.BatteryService, BluetoothUuid.BatteryLevelCharacteristic, srvPush);
+        Console.WriteLine("gatt_srv=" + gattServer.ServiceCount().ToString() + "|" + serverWriteLen.ToString() + "|" + (srvRead[0] & 255).ToString() + "|" + notifiedCount.ToString() + "|" + serverNotifyVal.ToString());
+
+        // 9. 清除注入并探测平台原生后端名
+        BluetoothBackendRegistry.Clear();
+        string nativeName = BluetoothAdapter.Default().BackendName();
+        Console.WriteLine("native_ok=" + (nativeName.Length > 0 ? "1" : "0"));
+        return 0;
+    }
+}

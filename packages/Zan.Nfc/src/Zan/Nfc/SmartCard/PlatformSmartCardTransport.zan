@@ -1,0 +1,221 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Zan.Nfc;
+
+namespace Zan.Nfc.SmartCard;
+
+// 跨平台原生 PC/SC 智能卡传输（macOS PCSC.framework + Linux libpcsclite.so.1 + Windows WinSCard.dll）。
+public class PlatformSmartCardTransport : ISmartCardTransport {
+    private object sync = new object();
+    private bool connected = false;
+    private nint hContext = (nint)0;
+    private nint hCard = (nint)0;
+    private int activeProtocol = 1; // SCARD_PROTOCOL_T0 = 1, T1 = 2
+
+    public string TransportName() {
+#if MACOS
+        return "macOS.PCSC";
+#elif LINUX
+        return "Linux.PCSCLite";
+#elif WINDOWS
+        return "Windows.WinSCard";
+#else
+        return "Unsupported.SmartCard";
+#endif
+    }
+
+    public List<string> ListReaders() {
+        List<string> readers = new List<string>();
+#if MACOS || LINUX || WINDOWS
+        nint lib = PlatformSmartCardTransport.LoadPcsc();
+        if (lib == (nint)0) { return readers; }
+        nint fnEst = Interop.Symbol(lib, "SCardEstablishContext");
+        nint fnRel = Interop.Symbol(lib, "SCardReleaseContext");
+        nint fnList = Interop.Symbol(lib, PlatformSmartCardTransport.ListReadersSymbol());
+        if (fnEst == (nint)0 || fnList == (nint)0) { return readers; }
+
+        nint ctxOut = NativeMemory.Alloc(8);
+        Marshal.WriteIntPtr(ctxOut, (nint)0);
+        // SCARD_SCOPE_SYSTEM = 2
+        int rc = NativeMemory.InvokeWithCC<int>("c", fnEst, 2, (nint)0, (nint)0, ctxOut);
+        nint ctx = Marshal.ReadIntPtr(ctxOut);
+        NativeMemory.Free(ctxOut);
+        if (rc != 0 || ctx == (nint)0) { return readers; }
+
+        nint lenPtr = NativeMemory.Alloc(8);
+        Marshal.WriteInt32(lenPtr, 0);
+        int rcLen = NativeMemory.InvokeWithCC<int>("c", fnList, ctx, (nint)0, (nint)0, lenPtr);
+        int bufLen = Marshal.ReadInt32(lenPtr);
+        if (rcLen == 0 && bufLen > 1 && bufLen < 65536) {
+            nint buf = NativeMemory.Alloc(bufLen);
+            NativeMemory.Fill(buf, 0, bufLen);
+            int rcRead = NativeMemory.InvokeWithCC<int>("c", fnList, ctx, (nint)0, buf, lenPtr);
+            if (rcRead == 0) {
+                int pos = 0;
+                while (pos < bufLen) {
+                    if ((Marshal.ReadByte(buf + pos) & 255) == 0) { break; }
+                    string name = Marshal.PtrToStringUtf8(buf + pos);
+                    if (name != null && name.Length > 0) {
+                        readers.Add(name);
+                        pos = pos + name.Length + 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            NativeMemory.Free(buf);
+        }
+        NativeMemory.Free(lenPtr);
+        if (fnRel != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnRel, ctx); }
+#endif
+        return readers;
+    }
+
+    public bool Connect(string readerName) {
+        if (readerName == null || readerName.Length == 0) {
+            throw new NfcException(NfcError.InvalidArgument, "Reader name cannot be empty.");
+        }
+        lock (this.sync) {
+            if (this.connected) { this.DisconnectLocked(); }
+#if MACOS || LINUX || WINDOWS
+            nint lib = PlatformSmartCardTransport.LoadPcsc();
+            if (lib == (nint)0) { return false; }
+            nint fnEst = Interop.Symbol(lib, "SCardEstablishContext");
+            nint fnConn = Interop.Symbol(lib, PlatformSmartCardTransport.ConnectSymbol());
+            if (fnEst == (nint)0 || fnConn == (nint)0) { return false; }
+
+            nint ctxOut = NativeMemory.Alloc(8);
+            Marshal.WriteIntPtr(ctxOut, (nint)0);
+            int rc = NativeMemory.InvokeWithCC<int>("c", fnEst, 2, (nint)0, (nint)0, ctxOut);
+            nint ctx = Marshal.ReadIntPtr(ctxOut);
+            NativeMemory.Free(ctxOut);
+            if (rc != 0 || ctx == (nint)0) { return false; }
+
+            nint namePtr = Marshal.StringToHGlobalUtf8(readerName);
+            nint cardOut = NativeMemory.Alloc(8);
+            nint protoOut = NativeMemory.Alloc(4);
+            Marshal.WriteIntPtr(cardOut, (nint)0);
+            Marshal.WriteInt32(protoOut, 0);
+            // SCARD_SHARE_SHARED = 2, SCARD_PROTOCOL_T0 | T1 = 3
+            int crc = NativeMemory.InvokeWithCC<int>("c", fnConn, ctx, namePtr, 2, 3, cardOut, protoOut);
+            nint card = Marshal.ReadIntPtr(cardOut);
+            int proto = Marshal.ReadInt32(protoOut);
+            NativeMemory.Free(protoOut);
+            NativeMemory.Free(cardOut);
+            Marshal.FreeHGlobal(namePtr);
+
+            if (crc != 0 || card == (nint)0) {
+                nint fnRel = Interop.Symbol(lib, "SCardReleaseContext");
+                if (fnRel != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnRel, ctx); }
+                return false;
+            }
+            this.hContext = ctx;
+            this.hCard = card;
+            this.activeProtocol = proto != 0 ? proto : 1;
+            this.connected = true;
+            return true;
+#else
+            return false;
+#endif
+        }
+    }
+
+    public void Disconnect() {
+        lock (this.sync) { this.DisconnectLocked(); }
+    }
+
+    public bool IsConnected() {
+        lock (this.sync) { return this.connected; }
+    }
+
+    public byte[] Transmit(byte[] apduCommand) {
+        lock (this.sync) {
+            if (!this.connected) {
+                throw new NfcException(NfcError.NotConnected, "Smart card reader is not connected.");
+            }
+            if (apduCommand == null || apduCommand.Length == 0) { return new byte[0]; }
+#if MACOS || LINUX || WINDOWS
+            nint lib = PlatformSmartCardTransport.LoadPcsc();
+            if (lib == (nint)0) { return new byte[0]; }
+            nint fnTx = Interop.Symbol(lib, "SCardTransmit");
+            if (fnTx == (nint)0) { return new byte[0]; }
+
+            // SCARD_IO_REQUEST: { dwProtocol (4), cbPciLength (4) }
+            nint sendPci = NativeMemory.Alloc(8);
+            Marshal.WriteInt32(sendPci, this.activeProtocol);
+            Marshal.WriteInt32(sendPci + 4, 8);
+
+            nint sendBuf = NativeMemory.Alloc(apduCommand.Length);
+            NativeMemory.Copy(sendBuf, (nint)apduCommand, apduCommand.Length);
+            nint recvBuf = NativeMemory.Alloc(512);
+            nint recvLenPtr = NativeMemory.Alloc(8);
+            Marshal.WriteInt32(recvLenPtr, 512);
+
+            int rc = NativeMemory.InvokeWithCC<int>(
+                "c", fnTx,
+                this.hCard, sendPci, sendBuf, apduCommand.Length,
+                (nint)0, recvBuf, recvLenPtr);
+            int got = rc == 0 ? Marshal.ReadInt32(recvLenPtr) : 0;
+            byte[] resp = new byte[got > 0 ? got : 0];
+            if (got > 0) { NativeMemory.Copy((nint)resp, recvBuf, got); }
+
+            NativeMemory.Free(recvLenPtr);
+            NativeMemory.Free(recvBuf);
+            NativeMemory.Free(sendBuf);
+            NativeMemory.Free(sendPci);
+            return resp;
+#else
+            return new byte[0];
+#endif
+        }
+    }
+
+    private void DisconnectLocked() {
+        if (!this.connected) { return; }
+#if MACOS || LINUX || WINDOWS
+        nint lib = PlatformSmartCardTransport.LoadPcsc();
+        if (lib != (nint)0) {
+            nint fnDisc = Interop.Symbol(lib, "SCardDisconnect");
+            nint fnRel = Interop.Symbol(lib, "SCardReleaseContext");
+            if (fnDisc != (nint)0 && this.hCard != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", fnDisc, this.hCard, 0);
+            }
+            if (fnRel != (nint)0 && this.hContext != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", fnRel, this.hContext);
+            }
+        }
+#endif
+        this.hCard = (nint)0;
+        this.hContext = (nint)0;
+        this.connected = false;
+    }
+
+#if MACOS || LINUX || WINDOWS
+    private static nint LoadPcsc() {
+#if MACOS
+        return Interop.Load("/System/Library/Frameworks/PCSC.framework/PCSC");
+#elif LINUX
+        return Interop.Load("libpcsclite.so.1");
+#else
+        return Interop.Load("WinSCard.dll");
+#endif
+    }
+
+    private static string ListReadersSymbol() {
+#if WINDOWS
+        return "SCardListReadersA";
+#else
+        return "SCardListReaders";
+#endif
+    }
+
+    private static string ConnectSymbol() {
+#if WINDOWS
+        return "SCardConnectA";
+#else
+        return "SCardConnect";
+#endif
+    }
+#endif
+}

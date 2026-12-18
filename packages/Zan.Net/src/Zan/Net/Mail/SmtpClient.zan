@@ -273,21 +273,55 @@ public class SmtpClient : IDisposable {
 
     // ---- MIME 编码 ----
 
+    // 清理单行头字段中的控制字符（\r/\n/\0/C0/DEL），可选同时剥离引号、反斜杠与空白。
+    private static string SanitizeHeaderValue(string text, bool stripTokenChars) {
+        if (text == null || text.Length == 0) { return ""; }
+        bool dirty = false;
+        for (int i = 0; i < text.Length; i = i + 1) {
+            int c = text[i] & 255;
+            if (c <= 31 || c == 127 || (stripTokenChars && (c == 32 || c == 34 || c == 92 || c == 60 || c == 62))) {
+                dirty = true;
+                break;
+            }
+        }
+        if (!dirty) { return text; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < text.Length; i = i + 1) {
+            int c = text[i] & 255;
+            if (c <= 31 || c == 127 || (stripTokenChars && (c == 32 || c == 34 || c == 92 || c == 60 || c == 62))) {
+                continue;
+            }
+            sb.Append((char)c);
+        }
+        return sb.ToString();
+    }
+
+    private static bool HasControlChars(string text) {
+        if (text == null) { return false; }
+        for (int i = 0; i < text.Length; i = i + 1) {
+            int c = text[i] & 255;
+            if (c <= 31 || c == 127) { return true; }
+        }
+        return false;
+    }
+
     // RFC 2047 B 词编码：=?UTF-8?B?<base64>?=（主题等头字段用）。
     public static string HeaderWord(string text) {
+        if (text == null || text.Length == 0) { return ""; }
         bool needs = false;
         for (int i = 0; i < text.Length; i = i + 1) {
             int c = text[i] & 255;
-            if (c >= 128 || c < 32) { needs = true; break; }
+            if (c >= 127 || c < 32) { needs = true; break; }
         }
         if (!needs) { return text; }
         return "=?UTF-8?B?" + Base64.Encode(Encoding.UTF8.GetBytes(text)) + "?=";
     }
 
-    // 地址头：显示名（可含中文）+ <addr>；无显示名退化为裸地址。
+    // 地址头：显示名（可含中文）+ <addr>；无显示名退化为裸地址，并清理地址中的控制字符。
     public static string AddrHeader(string displayName, string addr) {
-        if (displayName == null || displayName.Length == 0) { return addr; }
-        return HeaderWord(displayName) + " <" + addr + ">";
+        string safeAddr = SmtpClient.SanitizeHeaderValue(addr, true);
+        if (displayName == null || displayName.Length == 0) { return safeAddr; }
+        return HeaderWord(displayName) + " <" + safeAddr + ">";
     }
 
     // 提取并强校验 RFC 5321 信封邮箱地址（防 CRLF 命令走私与注入）。
@@ -375,8 +409,12 @@ public class SmtpClient : IDisposable {
     // 仍做一次防冲突校验。
     public string MimeText(MailMessage msg, string boundary, string dateLine, string messageId) {
         StringBuilder sb = new StringBuilder();
+        string safeBoundary = SmtpClient.SanitizeHeaderValue(boundary, true);
+        if (safeBoundary.Length == 0) { safeBoundary = "zan-boundary"; }
+        string safeDateLine = SmtpClient.SanitizeHeaderValue(dateLine, false);
+        string safeMessageId = SmtpClient.SanitizeHeaderValue(messageId, true);
         string fromHdr = msg.from;
-        if (fromHdr != null && (fromHdr.IndexOf("\r", 0) >= 0 || fromHdr.IndexOf("\n", 0) >= 0)) {
+        if (fromHdr != null && SmtpClient.HasControlChars(fromHdr)) {
             string safeFrom = CleanEnvelopeAddress(fromHdr);
             fromHdr = safeFrom != null ? safeFrom : "invalid@localhost";
         }
@@ -389,17 +427,17 @@ public class SmtpClient : IDisposable {
         sb.Append(SmtpClient.HeaderWord(msg.subject));
         sb.Append("\r\n");
         sb.Append("Date: ");
-        sb.Append(dateLine);
+        sb.Append(safeDateLine);
         sb.Append("\r\n");
         sb.Append("Message-ID: <");
-        sb.Append(messageId);
+        sb.Append(safeMessageId);
         sb.Append(">\r\n");
         sb.Append("MIME-Version: 1.0\r\n");
         for (int i = 0; i < msg.extraHeaders.Count; i = i + 1) {
             string eh = msg.extraHeaders[i];
             if (eh == null || eh.Length == 0) { continue; }
-            if (eh.IndexOf("\r", 0) >= 0 || eh.IndexOf("\n", 0) >= 0) {
-                continue; // 过滤含换行符的非法附加头，阻止 MIME 头部走私
+            if (SmtpClient.HasControlChars(eh)) {
+                continue; // 过滤含换行符或控制字符的非法附加头，阻止 MIME 头部走私
             }
             sb.Append(eh);
             sb.Append("\r\n");
@@ -426,12 +464,12 @@ public class SmtpClient : IDisposable {
         sb.Append("Content-Type: ");
         sb.Append(ct);
         sb.Append("; boundary=\"");
-        sb.Append(boundary);
+        sb.Append(safeBoundary);
         sb.Append("\"\r\n\r\n");
         for (int i = 0; i < msg.parts.Count; i = i + 1) {
             MailPart p = msg.parts[i];
             sb.Append("--");
-            sb.Append(boundary);
+            sb.Append(safeBoundary);
             sb.Append("\r\n");
             if (p.kind == 2) {
                 sb.Append("Content-Type: application/octet-stream; name=\"");
@@ -454,7 +492,7 @@ public class SmtpClient : IDisposable {
             sb.Append("\r\n");
         }
         sb.Append("--");
-        sb.Append(boundary);
+        sb.Append(safeBoundary);
         sb.Append("--\r\n");
         return sb.ToString();
     }
@@ -466,7 +504,7 @@ public class SmtpClient : IDisposable {
         int emitted = 0;
         for (int i = 0; i < addrs.Count; i = i + 1) {
             string a = addrs[i];
-            if (a == null || a.IndexOf("\r", 0) >= 0 || a.IndexOf("\n", 0) >= 0) {
+            if (a == null || SmtpClient.HasControlChars(a)) {
                 continue;
             }
             if (emitted > 0) { sb.Append(", "); }
@@ -481,7 +519,7 @@ public class SmtpClient : IDisposable {
         bool needEscape = false;
         for (int i = 0; i < name.Length; i = i + 1) {
             int c = name[i] & 255;
-            if (c == 34 || c == 92 || c == 13 || c == 10) {
+            if (c == 34 || c == 92 || c <= 31 || c == 127) {
                 needEscape = true;
                 break;
             }
@@ -490,7 +528,7 @@ public class SmtpClient : IDisposable {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < name.Length; i = i + 1) {
             int c = name[i] & 255;
-            if (c == 34 || c == 92 || c == 13 || c == 10) { continue; }
+            if (c == 34 || c == 92 || c <= 31 || c == 127) { continue; }
             sb.Append((char)c);
         }
         return sb.ToString();
@@ -781,6 +819,9 @@ public class SmtpClient : IDisposable {
 
     // AUTH PLAIN 优先，服务器不认就退 AUTH LOGIN。
     private async SmtpResult AuthAsync() {
+        if (SmtpClient.HasControlChars(this.user) || SmtpClient.HasControlChars(this.pass)) {
+            return SmtpResult.Fail("auth", 0, "凭据包含非法控制字符");
+        }
         string plain = this.user + "\0" + this.user + "\0" + this.pass;
         string b64 = Base64.Encode(Encoding.UTF8.GetBytes(plain));
         if (!await this.writeLine("AUTH PLAIN " + b64)) {

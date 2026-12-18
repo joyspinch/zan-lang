@@ -1,0 +1,260 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace Zan.Discovery.Mdns;
+
+// RFC 6762 / RFC 6763 mDNS / DNS-SD 报文编解码器。
+public class MdnsPacket {
+    // 构造标准 mDNS PTR 查询报文（如 "_http._tcp.local"）。
+    public static byte[] BuildPtrQuery(string serviceType) {
+        List<byte> buf = new List<byte>();
+        // 12-byte DNS header: ID=0, Flags=0, QDCOUNT=1, AN=0, NS=0, AR=0
+        MdnsPacket.WriteU16(buf, 0);
+        MdnsPacket.WriteU16(buf, 0);
+        MdnsPacket.WriteU16(buf, 1);
+        MdnsPacket.WriteU16(buf, 0);
+        MdnsPacket.WriteU16(buf, 0);
+        MdnsPacket.WriteU16(buf, 0);
+
+        MdnsPacket.WriteName(buf, serviceType);
+        MdnsPacket.WriteU16(buf, MdnsRecord.TypePtr); // QTYPE = PTR (12)
+        MdnsPacket.WriteU16(buf, 1);                  // QCLASS = IN (1)
+        return MdnsPacket.ToArray(buf);
+    }
+
+    // 构造完整的 DNS-SD 服务应答包（PTR + SRV + TXT + A 四条记录）。
+    public static byte[] BuildServiceResponse(
+        string instanceName,
+        string serviceType,
+        string hostName,
+        string ipv4,
+        int port,
+        Dict<string, string> txtRecords = null,
+        int ttl = 120) {
+        List<byte> buf = new List<byte>();
+        // DNS response header: Flags=0x8400 (QR=1, AA=1), ANCOUNT=4
+        MdnsPacket.WriteU16(buf, 0);
+        MdnsPacket.WriteU16(buf, 0x8400);
+        MdnsPacket.WriteU16(buf, 0);
+        MdnsPacket.WriteU16(buf, 4);
+        MdnsPacket.WriteU16(buf, 0);
+        MdnsPacket.WriteU16(buf, 0);
+
+        string fullInstance = instanceName + "." + serviceType;
+
+        // 1. PTR: serviceType -> fullInstance
+        List<byte> ptrRdata = new List<byte>();
+        MdnsPacket.WriteName(ptrRdata, fullInstance);
+        MdnsPacket.WriteResourceRecord(buf, serviceType, MdnsRecord.TypePtr, ttl, ptrRdata);
+
+        // 2. SRV: fullInstance -> priority=0, weight=0, port, hostName
+        List<byte> srvRdata = new List<byte>();
+        MdnsPacket.WriteU16(srvRdata, 0);
+        MdnsPacket.WriteU16(srvRdata, 0);
+        MdnsPacket.WriteU16(srvRdata, port);
+        MdnsPacket.WriteName(srvRdata, hostName);
+        MdnsPacket.WriteResourceRecord(buf, fullInstance, MdnsRecord.TypeSrv, ttl, srvRdata);
+
+        // 3. TXT: key=val pairs
+        List<byte> txtRdata = new List<byte>();
+        if (txtRecords != null && txtRecords.Count > 0) {
+            foreach (string k in txtRecords.Keys) {
+                string kv = k + "=" + txtRecords[k];
+                byte[] kvBytes = Encoding.UTF8.GetBytes(kv);
+                int n = kvBytes.Length > 255 ? 255 : kvBytes.Length;
+                txtRdata.Add((byte)n);
+                for (int i = 0; i < n; i = i + 1) { txtRdata.Add(kvBytes[i]); }
+            }
+        } else {
+            txtRdata.Add((byte)0);
+        }
+        MdnsPacket.WriteResourceRecord(buf, fullInstance, MdnsRecord.TypeTxt, ttl, txtRdata);
+
+        // 4. A: hostName -> 4-byte IPv4
+        List<byte> aRdata = new List<byte>();
+        List<string> octets = ipv4 != null ? ipv4.Split(".") : new List<string>();
+        for (int i = 0; i < 4; i = i + 1) {
+            int o = 0;
+            if (i < octets.Count) { int.TryParse(octets[i], out o); }
+            aRdata.Add((byte)(o & 255));
+        }
+        MdnsPacket.WriteResourceRecord(buf, hostName, MdnsRecord.TypeA, ttl, aRdata);
+
+        return MdnsPacket.ToArray(buf);
+    }
+
+    private static const int MaxPacketBytes = 65536;
+    private static const int MaxQuestions = 256;
+    private static const int MaxRecords = 512;
+    private static const int MaxTxtEntries = 256;
+    private static const int MaxNameLength = 255;
+
+    // 解析 mDNS 响应报文中的所有 Answer / Additional 资源记录（支持 0xC0 指针解压缩）。
+    public static List<MdnsRecord> ParseResponse(byte[] packet) {
+        List<MdnsRecord> records = new List<MdnsRecord>();
+        if (packet == null || packet.Length < 12 || packet.Length > MdnsPacket.MaxPacketBytes) { return records; }
+
+        int qdCount = MdnsPacket.ReadU16(packet, 4);
+        int anCount = MdnsPacket.ReadU16(packet, 6);
+        int nsCount = MdnsPacket.ReadU16(packet, 8);
+        int arCount = MdnsPacket.ReadU16(packet, 10);
+        int totalRr = anCount + nsCount + arCount;
+        if (qdCount > MdnsPacket.MaxQuestions || totalRr > MdnsPacket.MaxRecords) {
+            return records;
+        }
+
+        int pos = 12;
+        for (int q = 0; q < qdCount; q = q + 1) {
+            int nextPos = 0;
+            MdnsPacket.ReadName(packet, pos, out nextPos);
+            if (nextPos <= pos || nextPos + 4 > packet.Length) { return records; }
+            pos = nextPos + 4;
+        }
+
+        for (int i = 0; i < totalRr; i = i + 1) {
+            if (pos >= packet.Length) { break; }
+            int afterName = 0;
+            string name = MdnsPacket.ReadName(packet, pos, out afterName);
+            if (afterName <= pos) { break; }
+            pos = afterName;
+            if (pos + 10 > packet.Length) { break; }
+
+            int rtype = MdnsPacket.ReadU16(packet, pos);
+            int ttl = MdnsPacket.ReadI32(packet, pos + 4);
+            int rdlen = MdnsPacket.ReadU16(packet, pos + 8);
+            pos = pos + 10;
+            if (pos + rdlen > packet.Length) { break; }
+
+            MdnsRecord rec = new MdnsRecord(name, rtype, ttl);
+            if (rtype == MdnsRecord.TypePtr) {
+                int tmp = 0;
+                rec.Target = MdnsPacket.ReadName(packet, pos, out tmp);
+            } else if (rtype == MdnsRecord.TypeSrv && rdlen >= 6) {
+                rec.Port = MdnsPacket.ReadU16(packet, pos + 4);
+                int tmp = 0;
+                rec.Target = MdnsPacket.ReadName(packet, pos + 6, out tmp);
+            } else if (rtype == MdnsRecord.TypeA && rdlen == 4) {
+                rec.IpAddress = (packet[pos] & 255).ToString() + "." +
+                    (packet[pos + 1] & 255).ToString() + "." +
+                    (packet[pos + 2] & 255).ToString() + "." +
+                    (packet[pos + 3] & 255).ToString();
+            } else if (rtype == MdnsRecord.TypeTxt) {
+                int p = pos;
+                int end = pos + rdlen;
+                int txtCount = 0;
+                while (p < end && txtCount < MdnsPacket.MaxTxtEntries) {
+                    int segLen = packet[p] & 255;
+                    p = p + 1;
+                    if (segLen == 0 || p + segLen > end) { break; }
+                    byte[] seg = new byte[segLen];
+                    NativeMemory.Copy((nint)seg, (nint)packet + p, segLen);
+                    string kv = Encoding.UTF8.GetString(seg);
+                    int eq = kv.IndexOf("=");
+                    if (eq > 0) {
+                        rec.TxtRecords[kv.Substring(0, eq)] = kv.Substring(eq + 1);
+                    } else if (kv.Length > 0) {
+                        rec.TxtRecords[kv] = "";
+                    }
+                    txtCount = txtCount + 1;
+                    p = p + segLen;
+                }
+            }
+            records.Add(rec);
+            pos = pos + rdlen;
+        }
+        return records;
+    }
+
+    private static void WriteResourceRecord(List<byte> buf, string name, int rtype, int ttl, List<byte> rdata) {
+        MdnsPacket.WriteName(buf, name);
+        MdnsPacket.WriteU16(buf, rtype);
+        MdnsPacket.WriteU16(buf, 1); // CLASS IN
+        MdnsPacket.WriteI32(buf, ttl);
+        MdnsPacket.WriteU16(buf, rdata.Count);
+        for (int i = 0; i < rdata.Count; i = i + 1) { buf.Add(rdata[i]); }
+    }
+
+    private static void WriteName(List<byte> buf, string name) {
+        if (name != null && name.Length > 0) {
+            List<string> labels = name.Split(".");
+            for (int i = 0; i < labels.Count; i = i + 1) {
+                string label = labels[i];
+                if (label.Length == 0) { continue; }
+                byte[] lb = Encoding.UTF8.GetBytes(label);
+                int n = lb.Length > 63 ? 63 : lb.Length;
+                buf.Add((byte)n);
+                for (int j = 0; j < n; j = j + 1) { buf.Add(lb[j]); }
+            }
+        }
+        buf.Add((byte)0);
+    }
+
+    private static string ReadName(byte[] pkt, int startPos, out int nextPos) {
+        StringBuilder sb = new StringBuilder();
+        int pos = startPos;
+        bool jumped = false;
+        nextPos = startPos;
+        int guard = 0;
+        int maxPtr = pkt.Length;
+        while (pos >= 0 && pos < pkt.Length && guard < 64) {
+            guard = guard + 1;
+            int len = pkt[pos] & 255;
+            if (len == 0) {
+                if (!jumped) { nextPos = pos + 1; }
+                break;
+            }
+            if ((len & 0xC0) == 0xC0) {
+                if (pos + 1 >= pkt.Length) { break; }
+                int ptr = ((len & 0x3F) << 8) | (pkt[pos + 1] & 255);
+                if (ptr >= pkt.Length || ptr == pos || ptr >= maxPtr) { break; }
+                if (!jumped) {
+                    nextPos = pos + 2;
+                    jumped = true;
+                }
+                maxPtr = pos;
+                pos = ptr;
+                continue;
+            }
+            // Reject reserved DNS label compression bits (01 / 10) and > 63 byte labels.
+            if ((len & 0xC0) != 0 || len > 63) { break; }
+            pos = pos + 1;
+            if (pos + len > pkt.Length) { break; }
+            int addLen = (sb.Length > 0 ? 1 : 0) + len;
+            if (sb.Length + addLen > MdnsPacket.MaxNameLength) { break; }
+            if (sb.Length > 0) { sb.Append("."); }
+            byte[] seg = new byte[len];
+            NativeMemory.Copy((nint)seg, (nint)pkt + pos, len);
+            sb.Append(Encoding.UTF8.GetString(seg));
+            pos = pos + len;
+            if (!jumped) { nextPos = pos; }
+        }
+        return sb.ToString();
+    }
+
+    private static void WriteU16(List<byte> buf, int val) {
+        buf.Add((byte)((val >> 8) & 255));
+        buf.Add((byte)(val & 255));
+    }
+
+    private static void WriteI32(List<byte> buf, int val) {
+        buf.Add((byte)((val >> 24) & 255));
+        buf.Add((byte)((val >> 16) & 255));
+        buf.Add((byte)((val >> 8) & 255));
+        buf.Add((byte)(val & 255));
+    }
+
+    private static int ReadU16(byte[] pkt, int pos) {
+        return ((pkt[pos] & 255) << 8) | (pkt[pos + 1] & 255);
+    }
+
+    private static int ReadI32(byte[] pkt, int pos) {
+        return ((pkt[pos] & 255) << 24) | ((pkt[pos + 1] & 255) << 16) | ((pkt[pos + 2] & 255) << 8) | (pkt[pos + 3] & 255);
+    }
+
+    private static byte[] ToArray(List<byte> list) {
+        byte[] arr = new byte[list.Count];
+        for (int i = 0; i < list.Count; i = i + 1) { arr[i] = list[i]; }
+        return arr;
+    }
+}

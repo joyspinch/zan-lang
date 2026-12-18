@@ -1,0 +1,163 @@
+#if LINUX
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using Zan.Bluetooth;
+using Zan.Bluetooth.Ble;
+
+namespace Zan.Bluetooth.Native;
+
+// Linux 原生蓝牙后端：通过 sysfs (/sys/class/bluetooth/hci0) 与 libdbus-1.so.3 (org.bluez)
+// 探测适配器状态并操作 BlueZ D-Bus。
+public class LinuxBluezBackend : IBluetoothBackend {
+    private static bool loaded = false;
+    private static nint dbusLib = (nint)0;
+    private static nint fnBusGet = (nint)0;
+    private static nint fnErrorInit = (nint)0;
+    private static nint fnErrorFree = (nint)0;
+    private static nint fnMsgNewMethodCall = (nint)0;
+    private static nint fnSendWithReplyAndBlock = (nint)0;
+    private static nint fnMsgUnref = (nint)0;
+
+    private bool scanning = false;
+
+    private static bool EnsureLoaded() {
+        if (LinuxBluezBackend.loaded) {
+            return LinuxBluezBackend.fnBusGet != (nint)0;
+        }
+        LinuxBluezBackend.loaded = true;
+        LinuxBluezBackend.dbusLib = Interop.Load("libdbus-1.so.3");
+        if (LinuxBluezBackend.dbusLib == (nint)0) {
+            LinuxBluezBackend.dbusLib = Interop.Load("libdbus-1.so");
+        }
+        if (LinuxBluezBackend.dbusLib != (nint)0) {
+            LinuxBluezBackend.fnBusGet = Interop.Symbol(LinuxBluezBackend.dbusLib, "dbus_bus_get");
+            LinuxBluezBackend.fnErrorInit = Interop.Symbol(LinuxBluezBackend.dbusLib, "dbus_error_init");
+            LinuxBluezBackend.fnErrorFree = Interop.Symbol(LinuxBluezBackend.dbusLib, "dbus_error_free");
+            LinuxBluezBackend.fnMsgNewMethodCall = Interop.Symbol(LinuxBluezBackend.dbusLib, "dbus_message_new_method_call");
+            LinuxBluezBackend.fnSendWithReplyAndBlock = Interop.Symbol(LinuxBluezBackend.dbusLib, "dbus_connection_send_with_reply_and_block");
+            LinuxBluezBackend.fnMsgUnref = Interop.Symbol(LinuxBluezBackend.dbusLib, "dbus_message_unref");
+        }
+        return LinuxBluezBackend.fnBusGet != (nint)0;
+    }
+
+    public string BackendName() { return "Linux.BlueZ"; }
+
+    public BluetoothAdapterState AdapterState() {
+        if (!Directory.Exists("/sys/class/bluetooth/hci0")) {
+            return BluetoothAdapterState.Unsupported;
+        }
+        try {
+            if (File.Exists("/sys/class/bluetooth/hci0/rfkill0/state")) {
+                string s = File.ReadAllText("/sys/class/bluetooth/hci0/rfkill0/state").Trim();
+                if (s == "0") { return BluetoothAdapterState.PoweredOff; }
+            }
+        } catch (Exception _ex) {
+            // rfkill 节点缺失时按 sysfs 存在状态回退
+        }
+        return LinuxBluezBackend.EnsureLoaded() ? BluetoothAdapterState.PoweredOn : BluetoothAdapterState.Unknown;
+    }
+
+    public string AdapterName() {
+        if (!Directory.Exists("/sys/class/bluetooth/hci0")) { return ""; }
+        try {
+            if (File.Exists("/sys/class/bluetooth/hci0/name")) {
+                return File.ReadAllText("/sys/class/bluetooth/hci0/name").Trim();
+            }
+        } catch (Exception _ex) {
+            return "hci0";
+        }
+        return "hci0";
+    }
+
+    private bool CallAdapterMethod(string methodName) {
+        if (!LinuxBluezBackend.EnsureLoaded()) { return false; }
+        if (LinuxBluezBackend.fnMsgNewMethodCall == (nint)0 || LinuxBluezBackend.fnSendWithReplyAndBlock == (nint)0) {
+            return false;
+        }
+        nint errBuf = NativeMemory.Alloc(64);
+        if (errBuf == (nint)0) { return false; }
+        NativeMemory.Fill(errBuf, 0, 64);
+        nint pDest = Marshal.StringToHGlobalUtf8("org.bluez");
+        nint pPath = Marshal.StringToHGlobalUtf8("/org/bluez/hci0");
+        nint pIface = Marshal.StringToHGlobalUtf8("org.bluez.Adapter1");
+        nint pMethod = Marshal.StringToHGlobalUtf8(methodName);
+        try {
+            if (LinuxBluezBackend.fnErrorInit != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", LinuxBluezBackend.fnErrorInit, errBuf);
+            }
+            // DBUS_BUS_SYSTEM = 1
+            nint conn = NativeMemory.InvokeWithCC<nint>("c", LinuxBluezBackend.fnBusGet, 1, errBuf);
+            if (conn == (nint)0) { return false; }
+            nint msg = NativeMemory.InvokeWithCC<nint>("c", LinuxBluezBackend.fnMsgNewMethodCall, pDest, pPath, pIface, pMethod);
+            if (msg == (nint)0) { return false; }
+            nint reply = NativeMemory.InvokeWithCC<nint>("c", LinuxBluezBackend.fnSendWithReplyAndBlock, conn, msg, 3000, errBuf);
+            if (LinuxBluezBackend.fnMsgUnref != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", LinuxBluezBackend.fnMsgUnref, msg);
+                if (reply != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", LinuxBluezBackend.fnMsgUnref, reply);
+                }
+            }
+            return reply != (nint)0;
+        } finally {
+            if (LinuxBluezBackend.fnErrorFree != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", LinuxBluezBackend.fnErrorFree, errBuf);
+            }
+            NativeMemory.Free(errBuf);
+            Marshal.FreeHGlobal(pDest);
+            Marshal.FreeHGlobal(pPath);
+            Marshal.FreeHGlobal(pIface);
+            Marshal.FreeHGlobal(pMethod);
+        }
+    }
+
+    public bool StartScan(BleScanFilter filter, Action<BleDeviceInfo> onDevice) {
+        if (this.AdapterState() != BluetoothAdapterState.PoweredOn) { return false; }
+        bool ok = this.CallAdapterMethod("StartDiscovery");
+        this.scanning = ok;
+        return ok;
+    }
+
+    public void StopScan() {
+        if (this.scanning) {
+            this.CallAdapterMethod("StopDiscovery");
+            this.scanning = false;
+        }
+    }
+
+    public bool IsScanning() { return this.scanning; }
+
+    public bool Connect(string deviceId, int timeoutMs, Action<string> onDisconnected) {
+        throw new BluetoothException(BluetoothError.Unsupported, "Linux BlueZ GATT D-Bus connection requires org.bluez.Device1 object path binding.");
+    }
+
+    public void Disconnect(string deviceId) { }
+    public bool IsConnected(string deviceId) { return false; }
+    public int GetMtu(string deviceId) { return 23; }
+
+    public int ReadRssi(string deviceId, int timeoutMs) {
+        throw new BluetoothException(BluetoothError.Unsupported, "Linux BlueZ GATT D-Bus connection is not active.");
+    }
+
+    public List<BleServiceInfo> DiscoverServices(string deviceId, int timeoutMs) {
+        throw new BluetoothException(BluetoothError.Unsupported, "Linux BlueZ GATT D-Bus connection is not active.");
+    }
+
+    public byte[] ReadCharacteristic(string deviceId, string serviceUuid, string charUuid, int timeoutMs) {
+        throw new BluetoothException(BluetoothError.Unsupported, "Linux BlueZ GATT D-Bus connection is not active.");
+    }
+
+    public bool WriteCharacteristic(string deviceId, string serviceUuid, string charUuid, byte[] data, bool withResponse, int timeoutMs) {
+        throw new BluetoothException(BluetoothError.Unsupported, "Linux BlueZ GATT D-Bus connection is not active.");
+    }
+
+    public bool SubscribeCharacteristic(string deviceId, string serviceUuid, string charUuid, Action<BleNotificationEvent> onNotification, int timeoutMs) {
+        throw new BluetoothException(BluetoothError.Unsupported, "Linux BlueZ GATT D-Bus connection is not active.");
+    }
+
+    public bool UnsubscribeCharacteristic(string deviceId, string serviceUuid, string charUuid, int timeoutMs) {
+        return false;
+    }
+}
+#endif

@@ -67,8 +67,10 @@ public class CircuitBreaker : IDisposable {
                 return true;
             }
             if (this.state == CircuitState.HalfOpen) {
-                // 限制半开态并发探测数不超过剩余所需成功阈值，防止恢复瞬间惊群击穿。
-                if (this.halfOpenInFlight + this.consecutiveSuccesses < this.successThreshold) {
+                // 限制半开态并发探测数不超过剩余所需成功阈值，防止恢复瞬间惊群击穿与整数溢出。
+                int reqSuccess = this.successThreshold > 0 ? this.successThreshold : 1;
+                int remaining = reqSuccess - this.consecutiveSuccesses;
+                if (remaining > 0 && this.halfOpenInFlight < remaining) {
                     this.halfOpenInFlight = this.halfOpenInFlight + 1;
                     token = this.generation;
                     return true;
@@ -81,31 +83,32 @@ public class CircuitBreaker : IDisposable {
 
     // 记录一次成功调用。
     public void RecordSuccess() {
-        this.RecordSuccessInternal(-1);
+        this.RecordSuccessInternal(false, 0);
     }
 
-    // 按代数令牌记录成功调用；过期周期的迟到回报将被忽略。
+    // 按代数令牌记录成功调用；非法令牌（<=0）或过期周期的迟到回报将被忽略。
     public void RecordSuccess(int token) {
-        this.RecordSuccessInternal(token);
+        this.RecordSuccessInternal(true, token);
     }
 
-    private void RecordSuccessInternal(int token) {
+    private void RecordSuccessInternal(bool checkToken, int token) {
         lock (this.gate) {
             if (this.disposed) { return; }
-            if (token >= 0 && token != this.generation) { return; }
+            if (checkToken && (token <= 0 || token != this.generation)) { return; }
             if (this.state == CircuitState.HalfOpen) {
                 if (this.halfOpenInFlight > 0) {
                     this.halfOpenInFlight = this.halfOpenInFlight - 1;
                 }
                 this.consecutiveSuccesses = this.consecutiveSuccesses + 1;
-                if (this.consecutiveSuccesses >= this.successThreshold) {
+                int reqSuccess = this.successThreshold > 0 ? this.successThreshold : 1;
+                if (this.consecutiveSuccesses >= reqSuccess) {
                     // 半开探测通过，自动愈合恢复至 Closed
                     this.state = CircuitState.Closed;
                     this.consecutiveFailures = 0;
                     this.consecutiveSuccesses = 0;
                     this.trippedAtMs = 0;
                     this.halfOpenInFlight = 0;
-                    this.generation = (this.generation + 1) & 0x7FFFFFFF;
+                    this.AdvanceGeneration();
                 }
             } else if (this.state == CircuitState.Closed) {
                 this.consecutiveFailures = 0;
@@ -115,18 +118,18 @@ public class CircuitBreaker : IDisposable {
 
     // 记录一次失败调用。
     public void RecordFailure() {
-        this.RecordFailureInternal(-1);
+        this.RecordFailureInternal(false, 0);
     }
 
-    // 按代数令牌记录失败调用；过期周期的迟到失败不会误熔断新周期。
+    // 按代数令牌记录失败调用；非法令牌（<=0）或过期周期的迟到失败不会误熔断新周期。
     public void RecordFailure(int token) {
-        this.RecordFailureInternal(token);
+        this.RecordFailureInternal(true, token);
     }
 
-    private void RecordFailureInternal(int token) {
+    private void RecordFailureInternal(bool checkToken, int token) {
         lock (this.gate) {
             if (this.disposed) { return; }
-            if (token >= 0 && token != this.generation) { return; }
+            if (checkToken && (token <= 0 || token != this.generation)) { return; }
             long now = CircuitBreaker.NowMs();
             if (this.state == CircuitState.HalfOpen) {
                 // 半开探测失败，立即重新触发熔断
@@ -134,16 +137,17 @@ public class CircuitBreaker : IDisposable {
                 this.trippedAtMs = now;
                 this.consecutiveSuccesses = 0;
                 this.halfOpenInFlight = 0;
-                this.generation = (this.generation + 1) & 0x7FFFFFFF;
+                this.AdvanceGeneration();
             } else if (this.state == CircuitState.Closed) {
                 this.consecutiveFailures = this.consecutiveFailures + 1;
-                if (this.consecutiveFailures >= this.failureThreshold) {
+                int reqFailure = this.failureThreshold > 0 ? this.failureThreshold : 1;
+                if (this.consecutiveFailures >= reqFailure) {
                     // 连续错误达到阈值，触发熔断切为 Open
                     this.state = CircuitState.Open;
                     this.trippedAtMs = now;
                     this.consecutiveSuccesses = 0;
                     this.halfOpenInFlight = 0;
-                    this.generation = (this.generation + 1) & 0x7FFFFFFF;
+                    this.AdvanceGeneration();
                 }
             }
         }
@@ -158,18 +162,29 @@ public class CircuitBreaker : IDisposable {
             this.consecutiveSuccesses = 0;
             this.trippedAtMs = 0;
             this.halfOpenInFlight = 0;
-            this.generation = (this.generation + 1) & 0x7FFFFFFF;
+            this.AdvanceGeneration();
+        }
+    }
+
+    private void AdvanceGeneration() {
+        this.generation = (this.generation + 1) & 0x7FFFFFFF;
+        if (this.generation == 0) {
+            this.generation = 1;
         }
     }
 
     private void UpdateStateInternal() {
         if (this.state == CircuitState.Open) {
             long now = CircuitBreaker.NowMs();
-            if (now - this.trippedAtMs >= this.breakDurationMs) {
+            if (now < this.trippedAtMs) {
+                this.trippedAtMs = now;
+            }
+            long duration = this.breakDurationMs > 0L ? this.breakDurationMs : 1L;
+            if (now - this.trippedAtMs >= duration) {
                 this.state = CircuitState.HalfOpen;
                 this.consecutiveSuccesses = 0;
                 this.halfOpenInFlight = 0;
-                this.generation = (this.generation + 1) & 0x7FFFFFFF;
+                this.AdvanceGeneration();
             }
         }
     }

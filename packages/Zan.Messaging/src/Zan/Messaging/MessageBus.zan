@@ -15,12 +15,17 @@ public class MessageBus {
     private Action<Exception, object> errorHandler;
     // 累计投递的订阅者次数。
     private int delivered;
+    // 当前重入投递深度（防止循环发布导致栈溢出）。
+    private int dispatchDepth;
+    public static int MaxDispatchDepth = 64;
+    public static int MaxMiddlewareCount = 256;
 
     public MessageBus() {
         this.channels = new List<MessageChannelBase>();
         this.middleware = new List<MessageMiddleware>();
         this.errorHandler = null;
         this.delivered = 0;
+        this.dispatchDepth = 0;
     }
 
     // 登记一个通道（同一通道登记两次会收到两遍消息）。
@@ -61,6 +66,10 @@ public class MessageBus {
             throw new MessageException(MessageError.InvalidHandler, null,
                 "MessageBus.Use: the middleware must not be null");
         }
+        if (this.middleware.Count >= MessageBus.MaxMiddlewareCount) {
+            throw new MessageException(MessageError.InvalidHandler, null,
+                "MessageBus.Use: middleware limit exceeded");
+        }
         this.middleware.Add(handler);
         return this;
     }
@@ -81,7 +90,16 @@ public class MessageBus {
             throw new MessageException(MessageError.InvalidMessage, null,
                 "MessageBus.Publish: the message must not be null");
         }
-        return this.DispatchDelivery(message);
+        if (this.dispatchDepth >= MessageBus.MaxDispatchDepth) {
+            throw new MessageException(MessageError.InvalidMessage, message,
+                "MessageBus.Publish: max re-entrant dispatch depth exceeded");
+        }
+        this.dispatchDepth = this.dispatchDepth + 1;
+        try {
+            return this.DispatchDelivery(message);
+        } finally {
+            this.dispatchDepth = this.dispatchDepth - 1;
+        }
     }
 
     private int CountHandlers(object message) {
@@ -131,28 +149,37 @@ public class MessageBus {
             throw new MessageException(MessageError.TooManyHandlers, command,
                 "MessageBus.Send: expected exactly one handler, got " + handlers.ToString());
         }
-        if (this.middleware.Count == 0) {
-            int called = this.DeliverDirect(command);
-            this.delivered = this.delivered + called;
-            return;
+        if (this.dispatchDepth >= MessageBus.MaxDispatchDepth) {
+            throw new MessageException(MessageError.InvalidMessage, command,
+                "MessageBus.Send: max re-entrant dispatch depth exceeded");
         }
-        MessageBus self = this;
-        MessageHolder holder = new MessageHolder(command);
-        MessageDelivery delivery = new MessageDelivery(this, this.channels, holder);
-        Action finalAction = () => {
-            int now = self.CountHandlers(holder.Value);
-            if (now == 0) {
-                throw new MessageException(MessageError.NoHandler, holder.Value,
-                    "MessageBus.Send: no handler is registered for this command");
+        this.dispatchDepth = this.dispatchDepth + 1;
+        try {
+            if (this.middleware.Count == 0) {
+                int called = this.DeliverDirect(command);
+                this.delivered = this.delivered + called;
+                return;
             }
-            if (now > 1) {
-                throw new MessageException(MessageError.TooManyHandlers, holder.Value,
-                    "MessageBus.Send: expected exactly one handler, got " + now.ToString());
-            }
-            delivery.Run();
-        };
-        this.RunMiddleware(0, this.middleware.Count, holder, finalAction);
-        this.delivered = this.delivered + delivery.Delivered();
+            MessageBus self = this;
+            MessageHolder holder = new MessageHolder(command);
+            MessageDelivery delivery = new MessageDelivery(this, this.channels, holder);
+            Action finalAction = () => {
+                int now = self.CountHandlers(holder.Value);
+                if (now == 0) {
+                    throw new MessageException(MessageError.NoHandler, holder.Value,
+                        "MessageBus.Send: no handler is registered for this command");
+                }
+                if (now > 1) {
+                    throw new MessageException(MessageError.TooManyHandlers, holder.Value,
+                        "MessageBus.Send: expected exactly one handler, got " + now.ToString());
+                }
+                delivery.Run();
+            };
+            this.RunMiddleware(0, this.middleware.Count, holder, finalAction);
+            this.delivered = this.delivered + delivery.Delivered();
+        } finally {
+            this.dispatchDepth = this.dispatchDepth - 1;
+        }
     }
 
     private int DispatchDelivery(object message) {
@@ -172,12 +199,21 @@ public class MessageBus {
 
     // 跑中间件链（公开给查询端点用）。
     public void RunPipeline(object message, Action finalAction) {
-        int mc = this.middleware.Count;
-        if (mc == 0) {
-            if (finalAction != null) { finalAction(); }
-            return;
+        if (this.dispatchDepth >= MessageBus.MaxDispatchDepth) {
+            throw new MessageException(MessageError.InvalidMessage, message,
+                "MessageBus.RunPipeline: max re-entrant dispatch depth exceeded");
         }
-        this.RunMiddleware(0, mc, new MessageHolder(message), finalAction);
+        this.dispatchDepth = this.dispatchDepth + 1;
+        try {
+            int mc = this.middleware.Count;
+            if (mc == 0) {
+                if (finalAction != null) { finalAction(); }
+                return;
+            }
+            this.RunMiddleware(0, mc, new MessageHolder(message), finalAction);
+        } finally {
+            this.dispatchDepth = this.dispatchDepth - 1;
+        }
     }
 
     // 报告订阅者的异常（登记了错误处理器时用）。

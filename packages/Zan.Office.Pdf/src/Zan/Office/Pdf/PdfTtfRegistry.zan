@@ -266,6 +266,11 @@ public class PdfTtfFontData {
                     f.locaOffsets[g] = PdfTtfFontData.ReadU32(locaData, g * 4);
                 }
             }
+            for (int g = 0; g < needLocaEntries; g = g + 1) {
+                long off = f.locaOffsets[g];
+                if (off < 0L || off > f.glyfTableLength) { return null; }
+                if (g > 0 && off < f.locaOffsets[g - 1]) { return null; }
+            }
 
             // cmap
             byte[] cmapData = PdfTtfFontData.ReadExact(fs, cmapOff, (int)cmapLen);
@@ -358,26 +363,36 @@ public class PdfTtfFontData {
     bool ParseFormat4(byte[] data, int soff) {
         if (soff + 16 > data.Length) { return false; }
         int segCountX2 = PdfTtfFontData.ReadU16(data, soff + 6);
+        if ((segCountX2 & 1) != 0) { return false; }
         int segCount = segCountX2 / 2;
         if (segCount <= 0 || soff + 16 + 8 * segCount > data.Length) { return false; }
-        this.cmapBytes = data;
-        this.f4SubOffset = soff;
-        this.f4SegCount = segCount;
-        this.f4End = new int[segCount];
-        this.f4Start = new int[segCount];
-        this.f4Delta = new int[segCount];
-        this.f4RangeOff = new int[segCount];
+        int[] ends = new int[segCount];
+        int[] starts = new int[segCount];
+        int[] deltas = new int[segCount];
+        int[] rangeOffs = new int[segCount];
 
         int endBase = soff + 14;
         int startBase = soff + 16 + 2 * segCount;
         int deltaBase = soff + 16 + 4 * segCount;
         int rangeBase = soff + 16 + 6 * segCount;
+        int prevEnd = -1;
         for (int s = 0; s < segCount; s = s + 1) {
-            this.f4End[s] = PdfTtfFontData.ReadU16(data, endBase + s * 2);
-            this.f4Start[s] = PdfTtfFontData.ReadU16(data, startBase + s * 2);
-            this.f4Delta[s] = PdfTtfFontData.ReadI16(data, deltaBase + s * 2);
-            this.f4RangeOff[s] = PdfTtfFontData.ReadU16(data, rangeBase + s * 2);
+            int ec = PdfTtfFontData.ReadU16(data, endBase + s * 2);
+            int sc = PdfTtfFontData.ReadU16(data, startBase + s * 2);
+            if (sc > ec || (s > 0 && ec <= prevEnd)) { return false; }
+            prevEnd = ec;
+            ends[s] = ec;
+            starts[s] = sc;
+            deltas[s] = PdfTtfFontData.ReadI16(data, deltaBase + s * 2);
+            rangeOffs[s] = PdfTtfFontData.ReadU16(data, rangeBase + s * 2);
         }
+        this.cmapBytes = data;
+        this.f4SubOffset = soff;
+        this.f4SegCount = segCount;
+        this.f4End = ends;
+        this.f4Start = starts;
+        this.f4Delta = deltas;
+        this.f4RangeOff = rangeOffs;
         return true;
     }
 
@@ -988,6 +1003,7 @@ public class PdfTtfUsage {
 //   5 = CJK Bold      (DengXian-Bold)
 public static class PdfTtfRegistry {
     public const int SlotCount = 6;
+    private static object registryLock = new object();
     private static bool initialized = false;
     private static PdfTtfFontData[] defaultFonts = null;
     private static Dictionary<string, PdfTtfFontData> familyCache = null;
@@ -1220,19 +1236,21 @@ public static class PdfTtfRegistry {
 
     public static PdfTtfFontData LoadFamilyVariant(string normFam, bool bold, bool italic) {
         if (normFam == null || normFam == "") { return null; }
-        PdfTtfRegistry.EnsureFamilyCache();
         string key = normFam + "|" + (bold ? "B" : "") + (italic ? "I" : "");
-        if (PdfTtfRegistry.familyTried.ContainsKey(key)) {
-            return PdfTtfRegistry.familyCache.ContainsKey(key) ? PdfTtfRegistry.familyCache[key] : null;
+        lock (PdfTtfRegistry.registryLock) {
+            PdfTtfRegistry.EnsureFamilyCache();
+            if (PdfTtfRegistry.familyTried.ContainsKey(key)) {
+                return PdfTtfRegistry.familyCache.ContainsKey(key) ? PdfTtfRegistry.familyCache[key] : null;
+            }
+            PdfTtfRegistry.familyTried[key] = true;
+            string psFallback = "";
+            string[] paths = PdfTtfRegistry.FamilyCandidatePaths(normFam, bold, italic, out psFallback);
+            PdfTtfFontData loaded = paths.Length > 0 ? PdfTtfRegistry.LoadFirstExisting(paths, psFallback) : null;
+            if (loaded != null) {
+                PdfTtfRegistry.familyCache[key] = loaded;
+            }
+            return loaded;
         }
-        PdfTtfRegistry.familyTried[key] = true;
-        string psFallback = "";
-        string[] paths = PdfTtfRegistry.FamilyCandidatePaths(normFam, bold, italic, out psFallback);
-        PdfTtfFontData loaded = paths.Length > 0 ? PdfTtfRegistry.LoadFirstExisting(paths, psFallback) : null;
-        if (loaded != null) {
-            PdfTtfRegistry.familyCache[key] = loaded;
-        }
-        return loaded;
     }
 
     static PdfTtfFontData TryResolveInFamily(string normFam, int cp, bool bold, bool italic, out bool synthBold) {
@@ -1335,6 +1353,7 @@ public static class PdfTtfRegistry {
     }
 
     public static PdfTtfFontData[] DefaultFonts() {
+        lock (PdfTtfRegistry.registryLock) {
         if (!PdfTtfRegistry.initialized) {
             PdfTtfRegistry.initialized = true;
             PdfTtfFontData[] arr = new PdfTtfFontData[PdfTtfRegistry.SlotCount];
@@ -1447,6 +1466,7 @@ public static class PdfTtfRegistry {
             PdfTtfRegistry.defaultFonts = arr;
         }
         return PdfTtfRegistry.defaultFonts;
+        }
     }
 
     static PdfTtfFontData LoadFirstExisting(string[] paths, string fallbackName) {
@@ -1515,19 +1535,23 @@ public static class PdfTtfRegistry {
     // 预解析指定 (latinFamily, eastAsiaFamily, bold, italic) 的候选字体族槽位，
     // 消除逐码点重复 NormalizeFamily / 拼接字典键 / 双次 LookupGid 开销，并按归一化组合缓存复用。
     public static PdfTtfRunResolver CreateResolver(string latinFamily, string eastAsiaFamily, bool bold, bool italic) {
-        if (PdfTtfRegistry.resolverCache == null) {
-            PdfTtfRegistry.resolverCache = new Dictionary<string, PdfTtfRunResolver>();
-        }
         string normLat = PdfTtfRegistry.NormalizeFamily(latinFamily);
         string normEa = PdfTtfRegistry.NormalizeFamily(eastAsiaFamily);
         string key = normLat + "|" + normEa + "|" + (bold ? "B" : "") + (italic ? "I" : "");
-        PdfTtfRunResolver cached = null;
-        if (PdfTtfRegistry.resolverCache.TryGetValue(key, out cached) && cached != null) {
-            return cached;
+        lock (PdfTtfRegistry.registryLock) {
+            if (PdfTtfRegistry.resolverCache == null) {
+                PdfTtfRegistry.resolverCache = new Dictionary<string, PdfTtfRunResolver>();
+            }
+            PdfTtfRunResolver cached = null;
+            if (PdfTtfRegistry.resolverCache.TryGetValue(key, out cached) && cached != null) {
+                return cached;
+            }
         }
         PdfTtfRunResolver created = new PdfTtfRunResolver(normLat, normEa, bold, italic);
-        if (PdfTtfRegistry.resolverCache.Count < 256) {
-            PdfTtfRegistry.resolverCache[key] = created;
+        lock (PdfTtfRegistry.registryLock) {
+            if (PdfTtfRegistry.resolverCache.Count < 256) {
+                PdfTtfRegistry.resolverCache[key] = created;
+            }
         }
         return created;
     }

@@ -1,0 +1,268 @@
+using System;
+using System.Collections.Generic;
+using Zan.Bluetooth;
+using Zan.Bluetooth.Ble;
+
+namespace Zan.Bluetooth.Testing;
+
+// 纯内存全链路蓝牙仿真后端，实现 IBluetoothBackend，支持无硬件环境下的 CI 回归测试。
+public class MockBluetoothBackend : IBluetoothBackend {
+    private object sync = new object();
+    private BluetoothAdapterState state = BluetoothAdapterState.PoweredOn;
+    private string adapterName = "Zan Virtual Bluetooth Adapter";
+    private Dict<string, VirtualBleDevice> devices = new Dict<string, VirtualBleDevice>();
+    private List<string> deviceOrder = new List<string>();
+    private Dict<string, Action<string>> connected = new Dict<string, Action<string>>();
+    private Dict<string, Action<BleNotificationEvent>> subscriptions = new Dict<string, Action<BleNotificationEvent>>();
+    private bool scanning = false;
+    private Action<BleDeviceInfo> scanCallback;
+
+    public void SetState(BluetoothAdapterState newState) {
+        lock (this.sync) { this.state = newState; }
+    }
+
+    public void SetAdapterName(string name) {
+        lock (this.sync) { this.adapterName = name != null ? name : ""; }
+    }
+
+    public void AddDevice(VirtualBleDevice dev) {
+        if (dev == null || dev.Id.Length == 0) { return; }
+        Action<BleDeviceInfo> cb = null;
+        BleDeviceInfo snap = null;
+        lock (this.sync) {
+            if (!this.devices.ContainsKey(dev.Id)) {
+                this.deviceOrder.Add(dev.Id);
+            }
+            this.devices[dev.Id] = dev;
+            if (this.scanning && this.scanCallback != null) {
+                cb = this.scanCallback;
+                snap = dev.ToInfo();
+            }
+        }
+        if (cb != null && snap != null) {
+            cb(snap);
+        }
+    }
+
+    // 主动向已订阅的客户端推送一条 Notify/Indicate 数据包。
+    public bool PushNotification(string deviceId, string serviceUuid, string charUuid, byte[] value) {
+        string key = MockBluetoothBackend.SubKey(deviceId, serviceUuid, charUuid);
+        Action<BleNotificationEvent> cb = null;
+        lock (this.sync) {
+            if (!this.connected.ContainsKey(deviceId)) { return false; }
+            if (this.subscriptions.ContainsKey(key)) {
+                cb = this.subscriptions[key];
+            }
+        }
+        if (cb == null) { return false; }
+        cb(new BleNotificationEvent(deviceId, serviceUuid, charUuid, value));
+        return true;
+    }
+
+    // 模拟外设意外掉线。
+    public void SimulateDisconnect(string deviceId) {
+        Action<string> cb = null;
+        lock (this.sync) {
+            if (this.connected.ContainsKey(deviceId)) {
+                cb = this.connected[deviceId];
+                this.connected.Remove(deviceId);
+            }
+            this.RemoveSubscriptionsForDeviceLocked(deviceId);
+        }
+        if (cb != null) { cb(deviceId); }
+    }
+
+    public string BackendName() { return "Mock"; }
+
+    public BluetoothAdapterState AdapterState() {
+        lock (this.sync) { return this.state; }
+    }
+
+    public string AdapterName() {
+        lock (this.sync) { return this.adapterName; }
+    }
+
+    public bool StartScan(BleScanFilter filter, Action<BleDeviceInfo> onDevice) {
+        List<BleDeviceInfo> initial = new List<BleDeviceInfo>();
+        lock (this.sync) {
+            if (this.state != BluetoothAdapterState.PoweredOn) { return false; }
+            this.scanning = true;
+            this.scanCallback = onDevice;
+            for (int i = 0; i < this.deviceOrder.Count; i = i + 1) {
+                string id = this.deviceOrder[i];
+                if (this.devices.ContainsKey(id)) {
+                    initial.Add(this.devices[id].ToInfo());
+                }
+            }
+        }
+        if (onDevice != null) {
+            for (int i = 0; i < initial.Count; i = i + 1) {
+                onDevice(initial[i]);
+            }
+        }
+        return true;
+    }
+
+    public void StopScan() {
+        lock (this.sync) {
+            this.scanning = false;
+            this.scanCallback = null;
+        }
+    }
+
+    public bool IsScanning() {
+        lock (this.sync) { return this.scanning; }
+    }
+
+    public bool Connect(string deviceId, int timeoutMs, Action<string> onDisconnected) {
+        lock (this.sync) {
+            if (this.state != BluetoothAdapterState.PoweredOn) {
+                throw new BluetoothException(BluetoothError.PoweredOff, "Adapter is not powered on.");
+            }
+            if (!this.devices.ContainsKey(deviceId)) {
+                throw new BluetoothException(BluetoothError.DeviceNotFound, "Device not found: " + deviceId);
+            }
+            VirtualBleDevice dev = this.devices[deviceId];
+            if (!dev.Connectable) {
+                throw new BluetoothException(BluetoothError.ConnectionFailed, "Device is not connectable: " + deviceId);
+            }
+            this.connected[deviceId] = onDisconnected;
+            return true;
+        }
+    }
+
+    public void Disconnect(string deviceId) {
+        Action<string> cb = null;
+        lock (this.sync) {
+            if (this.connected.ContainsKey(deviceId)) {
+                cb = this.connected[deviceId];
+                this.connected.Remove(deviceId);
+            }
+            this.RemoveSubscriptionsForDeviceLocked(deviceId);
+        }
+        if (cb != null) { cb(deviceId); }
+    }
+
+    public bool IsConnected(string deviceId) {
+        lock (this.sync) { return this.connected.ContainsKey(deviceId); }
+    }
+
+    public int GetMtu(string deviceId) {
+        lock (this.sync) {
+            if (this.connected.ContainsKey(deviceId) && this.devices.ContainsKey(deviceId)) {
+                return this.devices[deviceId].Mtu;
+            }
+            return 23;
+        }
+    }
+
+    public int ReadRssi(string deviceId, int timeoutMs) {
+        lock (this.sync) {
+            if (!this.connected.ContainsKey(deviceId) || !this.devices.ContainsKey(deviceId)) {
+                throw new BluetoothException(BluetoothError.Disconnected, "Device is not connected: " + deviceId);
+            }
+            return this.devices[deviceId].Rssi;
+        }
+    }
+
+    public List<BleServiceInfo> DiscoverServices(string deviceId, int timeoutMs) {
+        List<BleServiceInfo> list = new List<BleServiceInfo>();
+        lock (this.sync) {
+            if (!this.connected.ContainsKey(deviceId) || !this.devices.ContainsKey(deviceId)) {
+                throw new BluetoothException(BluetoothError.Disconnected, "Device is not connected: " + deviceId);
+            }
+            VirtualBleDevice dev = this.devices[deviceId];
+            for (int i = 0; i < dev.Services.Count; i = i + 1) {
+                list.Add(dev.Services[i].ToInfo());
+            }
+        }
+        return list;
+    }
+
+    public byte[] ReadCharacteristic(string deviceId, string serviceUuid, string charUuid, int timeoutMs) {
+        lock (this.sync) {
+            VirtualBleCharacteristic ch = this.ResolveCharLocked(deviceId, serviceUuid, charUuid);
+            if (!BleCharacteristicProperties.CanRead(ch.Properties)) {
+                throw new BluetoothException(BluetoothError.IoError, "Characteristic does not support Read.");
+            }
+            return ch.ReadCopy();
+        }
+    }
+
+    public bool WriteCharacteristic(string deviceId, string serviceUuid, string charUuid, byte[] data, bool withResponse, int timeoutMs) {
+        Action<byte[], bool> hook = null;
+        byte[] copy = new byte[data != null ? data.Length : 0];
+        if (copy.Length > 0) {
+            NativeMemory.Copy((nint)copy, (nint)data, copy.Length);
+        }
+        lock (this.sync) {
+            VirtualBleCharacteristic ch = this.ResolveCharLocked(deviceId, serviceUuid, charUuid);
+            if (withResponse && !BleCharacteristicProperties.CanWrite(ch.Properties)) {
+                throw new BluetoothException(BluetoothError.IoError, "Characteristic does not support Write.");
+            }
+            if (!withResponse && !BleCharacteristicProperties.CanWriteWithoutResponse(ch.Properties)) {
+                throw new BluetoothException(BluetoothError.IoError, "Characteristic does not support WriteWithoutResponse.");
+            }
+            ch.SetValue(copy);
+            hook = ch.OnWritten;
+        }
+        if (hook != null) { hook(copy, withResponse); }
+        return true;
+    }
+
+    public bool SubscribeCharacteristic(string deviceId, string serviceUuid, string charUuid, Action<BleNotificationEvent> onNotification, int timeoutMs) {
+        lock (this.sync) {
+            VirtualBleCharacteristic ch = this.ResolveCharLocked(deviceId, serviceUuid, charUuid);
+            if (!BleCharacteristicProperties.CanNotify(ch.Properties) && !BleCharacteristicProperties.CanIndicate(ch.Properties)) {
+                throw new BluetoothException(BluetoothError.IoError, "Characteristic does not support Notify or Indicate.");
+            }
+            string key = MockBluetoothBackend.SubKey(deviceId, serviceUuid, charUuid);
+            this.subscriptions[key] = onNotification;
+            return true;
+        }
+    }
+
+    public bool UnsubscribeCharacteristic(string deviceId, string serviceUuid, string charUuid, int timeoutMs) {
+        lock (this.sync) {
+            string key = MockBluetoothBackend.SubKey(deviceId, serviceUuid, charUuid);
+            if (this.subscriptions.ContainsKey(key)) {
+                this.subscriptions.Remove(key);
+                return true;
+            }
+            return false;
+        }
+    }
+
+    private VirtualBleCharacteristic ResolveCharLocked(string deviceId, string serviceUuid, string charUuid) {
+        if (!this.connected.ContainsKey(deviceId) || !this.devices.ContainsKey(deviceId)) {
+            throw new BluetoothException(BluetoothError.Disconnected, "Device is not connected: " + deviceId);
+        }
+        VirtualBleDevice dev = this.devices[deviceId];
+        VirtualBleService svc = dev.FindService(serviceUuid);
+        if (svc == null) {
+            throw new BluetoothException(BluetoothError.ServiceNotFound, "Service not found: " + serviceUuid);
+        }
+        VirtualBleCharacteristic ch = svc.FindCharacteristic(charUuid);
+        if (ch == null) {
+            throw new BluetoothException(BluetoothError.CharacteristicNotFound, "Characteristic not found: " + charUuid);
+        }
+        return ch;
+    }
+
+    private void RemoveSubscriptionsForDeviceLocked(string deviceId) {
+        string prefix = deviceId + "|";
+        List<string> toRemove = new List<string>();
+        foreach (string k in this.subscriptions.Keys) {
+            if (k.StartsWith(prefix)) {
+                toRemove.Add(k);
+            }
+        }
+        for (int i = 0; i < toRemove.Count; i = i + 1) {
+            this.subscriptions.Remove(toRemove[i]);
+        }
+    }
+
+    private static string SubKey(string deviceId, string serviceUuid, string charUuid) {
+        return deviceId + "|" + BluetoothUuid.Normalize(serviceUuid) + "|" + BluetoothUuid.Normalize(charUuid);
+    }
+}

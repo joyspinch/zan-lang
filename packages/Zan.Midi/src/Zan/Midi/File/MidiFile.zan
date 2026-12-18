@@ -1,0 +1,164 @@
+using System.Collections.Generic;
+using Zan.Midi;
+
+namespace Zan.Midi.File;
+
+// 标准 MIDI 文件（SMF Type 0/1）编解码器（MThd + MTrk + VLQ Delta-Time）。
+public class MidiFile {
+    public int Format = 0;
+    public int TicksPerQuarterNote = 480;
+    public List<MidiTrackEvent> Events = new List<MidiTrackEvent>();
+
+    public MidiFile(int ticksPerQuarterNote = 480) {
+        this.TicksPerQuarterNote = ticksPerQuarterNote > 0 ? ticksPerQuarterNote : 480;
+    }
+
+    public MidiFile AddEvent(int deltaTicks, MidiMessage message) {
+        if (message != null) { this.Events.Add(new MidiTrackEvent(deltaTicks, message)); }
+        return this;
+    }
+
+    public byte[] Encode() {
+        List<byte> track = new List<byte>();
+        for (int i = 0; i < this.Events.Count; i = i + 1) {
+            MidiTrackEvent ev = this.Events[i];
+            MidiFile.WriteVlq(track, ev.DeltaTicks);
+            byte[] raw = ev.Message.ToBytes();
+            for (int j = 0; j < raw.Length; j = j + 1) { track.Add(raw[j]); }
+        }
+        // End of Track meta-event: delta=0, FF 2F 00
+        track.Add((byte)0x00);
+        track.Add((byte)0xFF);
+        track.Add((byte)0x2F);
+        track.Add((byte)0x00);
+
+        List<byte> file = new List<byte>();
+        // MThd header (14 bytes)
+        file.Add((byte)77); file.Add((byte)84); file.Add((byte)104); file.Add((byte)100); // "MThd"
+        MidiFile.WriteI32(file, 6);
+        MidiFile.WriteU16(file, this.Format);
+        MidiFile.WriteU16(file, 1); // 1 track
+        MidiFile.WriteU16(file, this.TicksPerQuarterNote);
+
+        // MTrk chunk
+        file.Add((byte)77); file.Add((byte)84); file.Add((byte)114); file.Add((byte)107); // "MTrk"
+        MidiFile.WriteI32(file, track.Count);
+        for (int i = 0; i < track.Count; i = i + 1) { file.Add(track[i]); }
+
+        byte[] arr = new byte[file.Count];
+        for (int i = 0; i < file.Count; i = i + 1) { arr[i] = file[i]; }
+        return arr;
+    }
+
+    public const int MaxEvents = 1000000;
+
+    public static MidiFile Decode(byte[] data) {
+        if (data == null || data.Length < 22) { return null; }
+        if (data[0] != 77 || data[1] != 84 || data[2] != 104 || data[3] != 100) { return null; } // "MThd"
+        long hdrLenL = MidiFile.ReadU32(data, 4);
+        if (hdrLenL < 6L || 8L + hdrLenL > (long)data.Length) { return null; }
+        int format = MidiFile.ReadU16(data, 8);
+        int tpq = MidiFile.ReadU16(data, 12);
+        MidiFile mf = new MidiFile(tpq);
+        mf.Format = format;
+
+        int pos = (int)(8L + hdrLenL);
+        if (pos + 8 > data.Length) { return mf; }
+        if (data[pos] != 77 || data[pos + 1] != 84 || data[pos + 2] != 114 || data[pos + 3] != 107) { return mf; } // "MTrk"
+        long trkLenL = MidiFile.ReadU32(data, pos + 4);
+        pos = pos + 8;
+        long endL = (long)pos + trkLenL;
+        if (endL > (long)data.Length) { endL = (long)data.Length; }
+        int end = (int)endL;
+
+        while (pos < end) {
+            if (mf.Events.Count >= MidiFile.MaxEvents) { break; }
+            int nextPos = pos;
+            int delta = MidiFile.ReadVlq(data, pos, out nextPos);
+            pos = nextPos;
+            if (pos >= end) { break; }
+            int status = data[pos] & 255;
+            if (status == 0xFF) {
+                // Meta event: FF <type> <len> <bytes>
+                if (pos + 2 >= end) { break; }
+                int metaType = data[pos + 1] & 255;
+                int afterLen = pos + 2;
+                int metaLen = MidiFile.ReadVlq(data, pos + 2, out afterLen);
+                if (metaLen < 0 || (long)afterLen + (long)metaLen > (long)end) { break; }
+                pos = afterLen + metaLen;
+                if (metaType == 0x2F) { break; }
+                continue;
+            }
+            if (status == 0xF0 || status == 0xF7) {
+                // SysEx event: F0/F7 <len> <bytes>
+                if (pos + 1 >= end) { break; }
+                int afterLen = pos + 1;
+                int sysLen = MidiFile.ReadVlq(data, pos + 1, out afterLen);
+                if (sysLen < 0 || (long)afterLen + (long)sysLen > (long)end) { break; }
+                pos = afterLen + sysLen;
+                continue;
+            }
+            int typeBits = status & 0xF0;
+            int msgLen = (typeBits == 0xC0 || typeBits == 0xD0) ? 2 : 3;
+            if (pos + msgLen > end) { break; }
+            byte[] slice = new byte[msgLen];
+            NativeMemory.Copy((nint)slice, (nint)data + pos, msgLen);
+            MidiMessage msg = MidiMessage.Parse(slice);
+            if (msg != null) { mf.Events.Add(new MidiTrackEvent(delta, msg)); }
+            pos = pos + msgLen;
+        }
+        return mf;
+    }
+
+    private static long ReadU32(byte[] data, int pos) {
+        return ((long)(data[pos] & 255) << 24)
+            | ((long)(data[pos + 1] & 255) << 16)
+            | ((long)(data[pos + 2] & 255) << 8)
+            | (long)(data[pos + 3] & 255);
+    }
+
+    private static void WriteVlq(List<byte> buf, int val) {
+        int v = val >= 0 ? val : 0;
+        List<byte> tmp = new List<byte>();
+        tmp.Add((byte)(v & 0x7F));
+        v = v >> 7;
+        while (v > 0) {
+            tmp.Add((byte)((v & 0x7F) | 0x80));
+            v = v >> 7;
+        }
+        for (int i = tmp.Count - 1; i >= 0; i = i - 1) { buf.Add(tmp[i]); }
+    }
+
+    private static int ReadVlq(byte[] data, int pos, out int nextPos) {
+        int val = 0;
+        int p = pos;
+        for (int i = 0; i < 4 && p < data.Length; i = i + 1) {
+            int b = data[p] & 255;
+            p = p + 1;
+            val = (val << 7) | (b & 0x7F);
+            if ((b & 0x80) == 0) { break; }
+        }
+        nextPos = p;
+        return val;
+    }
+
+    private static void WriteU16(List<byte> buf, int val) {
+        buf.Add((byte)((val >> 8) & 255));
+        buf.Add((byte)(val & 255));
+    }
+
+    private static void WriteI32(List<byte> buf, int val) {
+        buf.Add((byte)((val >> 24) & 255));
+        buf.Add((byte)((val >> 16) & 255));
+        buf.Add((byte)((val >> 8) & 255));
+        buf.Add((byte)(val & 255));
+    }
+
+    private static int ReadU16(byte[] data, int pos) {
+        return ((data[pos] & 255) << 8) | (data[pos + 1] & 255);
+    }
+
+    private static int ReadI32(byte[] data, int pos) {
+        return ((data[pos] & 255) << 24) | ((data[pos + 1] & 255) << 16) | ((data[pos + 2] & 255) << 8) | (data[pos + 3] & 255);
+    }
+}

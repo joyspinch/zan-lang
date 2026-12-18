@@ -1,0 +1,168 @@
+#if WINDOWS
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+using Zan.Bluetooth;
+using Zan.Bluetooth.Ble;
+
+namespace Zan.Bluetooth.Native;
+
+// Windows 原生蓝牙后端：动态加载 BluetoothAPIs.dll 探测本地蓝牙适配器与名称，
+// 并按需初始化 WinRT combase.dll 环境。
+public class WindowsBluetoothBackend : IBluetoothBackend {
+    private static bool loaded = false;
+    private static nint bthLib = (nint)0;
+    private static nint kernel32 = (nint)0;
+    private static nint fnFindFirstRadio = (nint)0;
+    private static nint fnFindRadioClose = (nint)0;
+    private static nint fnGetRadioInfo = (nint)0;
+    private static nint fnCloseHandle = (nint)0;
+
+    private static bool EnsureLoaded() {
+        if (WindowsBluetoothBackend.loaded) {
+            return WindowsBluetoothBackend.fnFindFirstRadio != (nint)0;
+        }
+        WindowsBluetoothBackend.loaded = true;
+        WindowsBluetoothBackend.bthLib = Interop.Load("BluetoothAPIs.dll");
+        WindowsBluetoothBackend.kernel32 = Interop.Load("kernel32.dll");
+        if (WindowsBluetoothBackend.bthLib != (nint)0) {
+            WindowsBluetoothBackend.fnFindFirstRadio = Interop.Symbol(WindowsBluetoothBackend.bthLib, "BluetoothFindFirstRadio");
+            WindowsBluetoothBackend.fnFindRadioClose = Interop.Symbol(WindowsBluetoothBackend.bthLib, "BluetoothFindRadioClose");
+            WindowsBluetoothBackend.fnGetRadioInfo = Interop.Symbol(WindowsBluetoothBackend.bthLib, "BluetoothGetRadioInfo");
+        }
+        if (WindowsBluetoothBackend.kernel32 != (nint)0) {
+            WindowsBluetoothBackend.fnCloseHandle = Interop.Symbol(WindowsBluetoothBackend.kernel32, "CloseHandle");
+        }
+        return WindowsBluetoothBackend.fnFindFirstRadio != (nint)0;
+    }
+
+    public string BackendName() { return "Windows.WinRT"; }
+
+    public BluetoothAdapterState AdapterState() {
+        if (!WindowsBluetoothBackend.EnsureLoaded()) {
+            return BluetoothAdapterState.Unsupported;
+        }
+        nint findParams = NativeMemory.Alloc(8);
+        nint radioHandleBuf = NativeMemory.Alloc(8);
+        if (findParams == (nint)0 || radioHandleBuf == (nint)0) {
+            if (findParams != (nint)0) { NativeMemory.Free(findParams); }
+            if (radioHandleBuf != (nint)0) { NativeMemory.Free(radioHandleBuf); }
+            return BluetoothAdapterState.Unknown;
+        }
+        try {
+            // BLUETOOTH_FIND_RADIO_PARAMS { DWORD dwSize = 4; }
+            Marshal.WriteInt32(findParams, 0, 4);
+            Marshal.WriteIntPtr(radioHandleBuf, 0, (nint)0);
+            nint hFind = NativeMemory.InvokeWithCC<nint>("c", WindowsBluetoothBackend.fnFindFirstRadio, findParams, radioHandleBuf);
+            if (hFind == (nint)0) {
+                return BluetoothAdapterState.PoweredOff;
+            }
+            nint hRadio = Marshal.ReadIntPtr(radioHandleBuf, 0);
+            if (WindowsBluetoothBackend.fnFindRadioClose != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", WindowsBluetoothBackend.fnFindRadioClose, hFind);
+            }
+            if (hRadio != (nint)0 && WindowsBluetoothBackend.fnCloseHandle != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", WindowsBluetoothBackend.fnCloseHandle, hRadio);
+            }
+            return BluetoothAdapterState.PoweredOn;
+        } finally {
+            NativeMemory.Free(findParams);
+            NativeMemory.Free(radioHandleBuf);
+        }
+    }
+
+    public string AdapterName() {
+        if (!WindowsBluetoothBackend.EnsureLoaded() || WindowsBluetoothBackend.fnGetRadioInfo == (nint)0) {
+            return "";
+        }
+        nint findParams = NativeMemory.Alloc(8);
+        nint radioHandleBuf = NativeMemory.Alloc(8);
+        nint radioInfo = NativeMemory.Alloc(520);
+        if (findParams == (nint)0 || radioHandleBuf == (nint)0 || radioInfo == (nint)0) {
+            if (findParams != (nint)0) { NativeMemory.Free(findParams); }
+            if (radioHandleBuf != (nint)0) { NativeMemory.Free(radioHandleBuf); }
+            if (radioInfo != (nint)0) { NativeMemory.Free(radioInfo); }
+            return "";
+        }
+        try {
+            Marshal.WriteInt32(findParams, 0, 4);
+            Marshal.WriteIntPtr(radioHandleBuf, 0, (nint)0);
+            nint hFind = NativeMemory.InvokeWithCC<nint>("c", WindowsBluetoothBackend.fnFindFirstRadio, findParams, radioHandleBuf);
+            if (hFind == (nint)0) { return ""; }
+            nint hRadio = Marshal.ReadIntPtr(radioHandleBuf, 0);
+            string name = "";
+            if (hRadio != (nint)0) {
+                // BLUETOOTH_RADIO_INFO: dwSize=520 at 0, address at 8, szName[248] (UTF-16LE) at 16
+                NativeMemory.Fill(radioInfo, 0, 520);
+                Marshal.WriteInt32(radioInfo, 0, 520);
+                int rc = NativeMemory.InvokeWithCC<int>("c", WindowsBluetoothBackend.fnGetRadioInfo, hRadio, radioInfo);
+                if (rc == 0) {
+                    StringBuilder sb = new StringBuilder();
+                    for (int i = 0; i < 248; i = i + 1) {
+                        int ch = (Marshal.ReadByte(radioInfo, 16 + i * 2) & 255)
+                            | ((Marshal.ReadByte(radioInfo, 16 + i * 2 + 1) & 255) << 8);
+                        if (ch == 0) { break; }
+                        if (ch < 128) {
+                            byte[] b = new byte[1];
+                            b[0] = (byte)ch;
+                            sb.Append(Encoding.UTF8.GetString(b));
+                        }
+                    }
+                    name = sb.ToString();
+                }
+                if (WindowsBluetoothBackend.fnCloseHandle != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", WindowsBluetoothBackend.fnCloseHandle, hRadio);
+                }
+            }
+            if (WindowsBluetoothBackend.fnFindRadioClose != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", WindowsBluetoothBackend.fnFindRadioClose, hFind);
+            }
+            return name;
+        } finally {
+            NativeMemory.Free(findParams);
+            NativeMemory.Free(radioHandleBuf);
+            NativeMemory.Free(radioInfo);
+        }
+    }
+
+    public bool StartScan(BleScanFilter filter, Action<BleDeviceInfo> onDevice) {
+        throw new BluetoothException(BluetoothError.Unsupported, "Windows WinRT BLE scanner requires Windows Runtime activation; inject a host or use MockBluetoothBackend in headless tests.");
+    }
+
+    public void StopScan() { }
+    public bool IsScanning() { return false; }
+
+    public bool Connect(string deviceId, int timeoutMs, Action<string> onDisconnected) {
+        throw new BluetoothException(BluetoothError.Unsupported, "Windows WinRT BLE GATT client is not yet active in this build.");
+    }
+
+    public void Disconnect(string deviceId) { }
+    public bool IsConnected(string deviceId) { return false; }
+    public int GetMtu(string deviceId) { return 23; }
+
+    public int ReadRssi(string deviceId, int timeoutMs) {
+        throw new BluetoothException(BluetoothError.Unsupported, "Windows WinRT BLE GATT client is not yet active in this build.");
+    }
+
+    public List<BleServiceInfo> DiscoverServices(string deviceId, int timeoutMs) {
+        throw new BluetoothException(BluetoothError.Unsupported, "Windows WinRT BLE GATT client is not yet active in this build.");
+    }
+
+    public byte[] ReadCharacteristic(string deviceId, string serviceUuid, string charUuid, int timeoutMs) {
+        throw new BluetoothException(BluetoothError.Unsupported, "Windows WinRT BLE GATT client is not yet active in this build.");
+    }
+
+    public bool WriteCharacteristic(string deviceId, string serviceUuid, string charUuid, byte[] data, bool withResponse, int timeoutMs) {
+        throw new BluetoothException(BluetoothError.Unsupported, "Windows WinRT BLE GATT client is not yet active in this build.");
+    }
+
+    public bool SubscribeCharacteristic(string deviceId, string serviceUuid, string charUuid, Action<BleNotificationEvent> onNotification, int timeoutMs) {
+        throw new BluetoothException(BluetoothError.Unsupported, "Windows WinRT BLE GATT client is not yet active in this build.");
+    }
+
+    public bool UnsubscribeCharacteristic(string deviceId, string serviceUuid, string charUuid, int timeoutMs) {
+        return false;
+    }
+}
+#endif

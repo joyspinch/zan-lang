@@ -136,7 +136,9 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
     private ulong pipelineCache;
     private bool pipelineCacheLoadedFromDisk;
 
+    private const int FastBufferCap = 4096;
     private Dictionary<long, VkBufferEntry> buffers;
+    private VkBufferEntry[] fastBuffers;
     private long nextBufHandle = 1L;
     private bool batchRecording;
     private bool batchPending;
@@ -152,6 +154,16 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         this.caps = new GpuCapabilities3D();
         this.caps.Backend = GpuBackendKind3D.Vulkan;
         this.buffers = new Dictionary<long, VkBufferEntry>();
+        this.fastBuffers = new VkBufferEntry[FastBufferCap];
+    }
+
+    [AlwaysInline]
+    private VkBufferEntry ResolveBuffer(long bufferHandle) {
+        if (bufferHandle > 0L && bufferHandle < (long)FastBufferCap && this.fastBuffers != null) {
+            return this.fastBuffers[(int)bufferHandle];
+        }
+        VkBufferEntry e;
+        return (this.buffers != null && this.buffers.TryGetValue(bufferHandle, out e)) ? e : null;
     }
 
     public GpuBackendKind3D BackendKind { get { return GpuBackendKind3D.Vulkan; } }
@@ -353,11 +365,14 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
     }
 
     internal ulong GetVkBufferHandle(long bufferHandle) {
-        VkBufferEntry e;
-        if (this.buffers != null && this.buffers.TryGetValue(bufferHandle, out e) && e != null) {
-            return e.Buffer;
-        }
-        return 0UL;
+        VkBufferEntry e = this.ResolveBuffer(bufferHandle);
+        return e != null ? e.Buffer : 0UL;
+    }
+
+    internal nint MappedPointer(long bufferHandle, long bytes) {
+        VkBufferEntry e = this.ResolveBuffer(bufferHandle);
+        if (e == null || !e.HostVisible || bytes < 0L || bytes > e.Size) { return (nint)0; }
+        return e.MappedPtr;
     }
 
     // 创建可用于顶点/索引缓冲的 Vulkan 显存缓冲（同时兼容 Upload/DeviceLocal/Transfer）
@@ -1144,13 +1159,16 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
             if (mrc == VkSuccess && mapped != (nint)0) { e.MappedPtr = mapped; }
         }
         this.buffers[e.Handle] = e;
+        if (e.Handle > 0L && e.Handle < (long)FastBufferCap && this.fastBuffers != null) {
+            this.fastBuffers[(int)e.Handle] = e;
+        }
         return e.Handle;
     }
 
     public bool UploadBuffer(long bufferHandle, nint srcPtr, long sizeBytes, long dstOffset) {
         if (!this.ready || srcPtr == (nint)0 || sizeBytes <= 0L || !this.WaitForFrameBatch()) { return false; }
-        VkBufferEntry e;
-        if (!this.buffers.TryGetValue(bufferHandle, out e) || e == null || !e.HostVisible) { return false; }
+        VkBufferEntry e = this.ResolveBuffer(bufferHandle);
+        if (e == null || !e.HostVisible) { return false; }
         if (dstOffset < 0L || dstOffset + sizeBytes > e.Size) { return false; }
         if (e.MappedPtr != (nint)0) {
             NativeMemory.Copy(e.MappedPtr + (nint)dstOffset, srcPtr, sizeBytes);
@@ -1170,8 +1188,8 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
 
     internal bool ReadBuffer(long bufferHandle, nint dstPtr, long sizeBytes, long srcOffset, bool swapRedBlue) {
         if (!this.ready || dstPtr == (nint)0 || sizeBytes <= 0L || !this.WaitForFrameBatch()) { return false; }
-        VkBufferEntry e;
-        if (!this.buffers.TryGetValue(bufferHandle, out e) || e == null || !e.HostVisible) { return false; }
+        VkBufferEntry e = this.ResolveBuffer(bufferHandle);
+        if (e == null || !e.HostVisible) { return false; }
         if (srcOffset < 0L || sizeBytes > e.Size - srcOffset) { return false; }
         if (swapRedBlue && ((srcOffset | sizeBytes) & 3L) != 0L) { return false; }
         nint src = e.MappedPtr;
@@ -1213,10 +1231,9 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
 
     public bool CopyBuffer(long srcBuffer, long srcOffset, long dstBuffer, long dstOffset, long sizeBytes) {
         if (!this.ready || sizeBytes <= 0L || srcOffset < 0L || dstOffset < 0L) { return false; }
-        VkBufferEntry src;
-        VkBufferEntry dst;
-        if (!this.buffers.TryGetValue(srcBuffer, out src) || !this.buffers.TryGetValue(dstBuffer, out dst)
-            || src == null || dst == null) {
+        VkBufferEntry src = this.ResolveBuffer(srcBuffer);
+        VkBufferEntry dst = this.ResolveBuffer(dstBuffer);
+        if (src == null || dst == null) {
             return false;
         }
         if (srcOffset > src.Size - sizeBytes || dstOffset > dst.Size - sizeBytes) { return false; }
@@ -1237,10 +1254,9 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
     // 在原生 Vulkan 1.2 硬件队列上编译 SPIR-V 计算着色器并派发（支持 2 个 Storage Buffer：binding 0 输入、binding 1 输出）。
     public bool RunSpirvCompute1D(uint[] spirvWords, long inBufHandle, long outBufHandle, uint groupCountX) {
         if (!this.ready || spirvWords == null || spirvWords.Length < 5 || groupCountX == 0u) { return false; }
-        VkBufferEntry inBuf;
-        VkBufferEntry outBuf;
-        if (!this.buffers.TryGetValue(inBufHandle, out inBuf) || !this.buffers.TryGetValue(outBufHandle, out outBuf)
-            || inBuf == null || outBuf == null) {
+        VkBufferEntry inBuf = this.ResolveBuffer(inBufHandle);
+        VkBufferEntry outBuf = this.ResolveBuffer(outBufHandle);
+        if (inBuf == null || outBuf == null) {
             return false;
         }
         int codeBytes = spirvWords.Length * 4;
@@ -1384,10 +1400,13 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
     }
 
     public void DestroyBuffer(long bufferHandle) {
-        VkBufferEntry e;
-        if (!this.buffers.TryGetValue(bufferHandle, out e) || e == null) { return; }
+        VkBufferEntry e = this.ResolveBuffer(bufferHandle);
+        if (e == null) { return; }
         if (!this.WaitForFrameBatch()) { return; }
         this.buffers.Remove(bufferHandle);
+        if (bufferHandle > 0L && bufferHandle < (long)FastBufferCap && this.fastBuffers != null) {
+            this.fastBuffers[(int)bufferHandle] = null;
+        }
         if (this.device != (nint)0) {
             if (e.SlabId == 0 && e.MappedPtr != (nint)0 && e.Memory != 0UL && this.fnUnmapMemory != (nint)0) {
                 NativeMemory.InvokeVoid(this.fnUnmapMemory, this.device, e.Memory);

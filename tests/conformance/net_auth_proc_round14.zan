@@ -1,0 +1,102 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using Zan.Net.Dns;
+using Zan.Net.Http.Client;
+using Zan.Net.Mail;
+using Zan.Security.Cryptography;
+
+class Program {
+    static void Main() {
+        // 1. DnsPacket: Additional 区段畸形指针（防 d[-1] 越界读）
+        byte[] badAdd = new byte[14];
+        badAdd[11] = 1; // ARCOUNT = 1
+        badAdd[12] = 0xC0;
+        badAdd[13] = 12; // self-loop compression pointer -> outPos = -1
+        Console.WriteLine(DnsPacket.Parse(badAdd, badAdd.Length) == null);
+
+        // DnsPacket: Authority 区段保留标签 0x40（防 SkipNameSpan 空转）
+        byte[] badNs = new byte[24];
+        badNs[9] = 1; // NSCOUNT = 1
+        badNs[12] = 0x40; // reserved label type
+        Console.WriteLine(DnsPacket.Parse(badNs, badNs.Length) == null);
+
+        // DnsPacket: Answer CNAME RDATA 循环指针
+        byte[] badCname = new byte[25];
+        badCname[7] = 1; // ANCOUNT = 1
+        badCname[12] = 0; // root name
+        badCname[13] = 0; badCname[14] = 5; // TYPE CNAME
+        badCname[15] = 0; badCname[16] = 1; // CLASS IN
+        badCname[21] = 0; badCname[22] = 2; // RDLENGTH = 2
+        badCname[23] = 0xC0; badCname[24] = 23; // self-loop in RDATA
+        Console.WriteLine(DnsPacket.Parse(badCname, badCname.Length) == null);
+
+        // DnsPacket: 正常应答报文仍解析成功
+        List<string> ips = new List<string>();
+        ips.Add("93.184.216.34");
+        byte[] okDns = DnsPacket.BuildMockResponse(42, "example.com", DnsRecordType.A, ips, 60);
+        DnsPacket parsed = DnsPacket.Parse(okDns, okDns.Length);
+        Console.WriteLine(parsed != null && parsed.answers.Count == 1 && parsed.answers[0].value == "93.184.216.34");
+
+        // 2. CookieJar: CRLF/NUL 注入拦截与 Max-Age 防溢出
+        CookieJar jar = new CookieJar();
+        jar.SetCookie("example.com", "/", "evil=1\r\nX-Injected: yes");
+        jar.SetCookie("example.com", "/", "bad\r\nname=1");
+        jar.SetCookie("example.com", "/", "nul=a\0b");
+        jar.SetCookie("example.com", "/", "good=ok; Max-Age=99999999999999999999999");
+        jar.SetCookie("example.com", "/", "badexp=v; Expires=Thu, 99 Jan 2020 99:99:99 GMT");
+        Console.WriteLine(jar.Count() == 2);
+        Console.WriteLine(jar.Get("evil") == "" && jar.Get("good") == "ok" && jar.Get("badexp") == "v");
+        Console.WriteLine(jar.HeaderValue("example.com", "/", true).IndexOf("\r") < 0);
+
+        // 3. SmtpClient: MIME 头边界与 AddrHeader/HeaderWord 清理
+        using (SmtpClient smtp = new SmtpClient("127.0.0.1", 25)) {
+            MailMessage msg = new MailMessage();
+            msg.From("a@example.com").To("b@example.com").Subject("ok");
+            msg.Body("hello");
+            msg.Attach(new byte[1], "a\"\0\r\n.txt");
+            string mime = smtp.MimeText(msg, "b1\"\r\nBcc: evil@x.com", "Thu, 01 Jan 2026\r\nX-Bad: 1", "id1\r\nX-Id: 2@example.com");
+            Console.WriteLine(mime.IndexOf("\r\nBcc:") < 0 && mime.IndexOf("\r\nX-Bad:") < 0 && mime.IndexOf("\r\nX-Id:") < 0);
+        }
+        string addrHdr = SmtpClient.AddrHeader("Alice", "a@b.com\r\nBcc: evil@x.com");
+        Console.WriteLine(addrHdr.IndexOf("\r") < 0 && addrHdr.IndexOf("\n") < 0);
+        string delWord = SmtpClient.HeaderWord("ab" + ((char)127).ToString());
+        Console.WriteLine(delWord.IndexOf("=?UTF-8?B?") == 0);
+
+        // 4. Jwt: RFC 7515 crit 扩展头拒绝
+        string secret = "super-secret-key-round14";
+        string critHeader = "{\"alg\":\"HS256\",\"typ\":\"JWT\",\"crit\":[\"exp\"]}";
+        string payload = "{\"sub\":\"u1\",\"exp\":2000000000}";
+        string signing = Jwt.Base64UrlEncode(critHeader, critHeader.Length) + "." + Jwt.Base64UrlEncode(payload, payload.Length);
+        byte[] mac = Hmac.Sha256Mac(secret, secret.Length, signing, signing.Length);
+        string critTok = signing + "." + Jwt.Base64UrlEncode(mac, 32);
+        JwtToken critRes = Jwt.ParseHs256(critTok, secret, secret.Length, 1000, "", "");
+        Console.WriteLine(!critRes.valid && critRes.error == "unsupported crit header");
+        string okTok = Jwt.CreateHs256(payload, secret, secret.Length);
+        JwtToken okRes = Jwt.ParseHs256(okTok, secret, secret.Length, 1000, "", "");
+        Console.WriteLine(okRes.valid);
+
+        // 5. Otp: 负 counter / 负 unixTime 拒绝与 epoch=0 窗口边界
+        string otpKey = "12345678901234567890";
+        bool negHotp = false;
+        try { Otp.Hotp(otpKey, otpKey.Length, -1, 6, Otp.SHA1); } catch (ArgumentException) { negHotp = true; }
+        bool negTotp = false;
+        try { Otp.Totp(otpKey, otpKey.Length, -30, 30, 6, Otp.SHA1); } catch (ArgumentException) { negTotp = true; }
+        bool negVerify = false;
+        try { Otp.VerifyTotp(otpKey, otpKey.Length, -1, 30, 6, Otp.SHA1, "000000", 1); } catch (ArgumentException) { negVerify = true; }
+        string epoch0 = Otp.Totp(otpKey, otpKey.Length, 0, 30, 6, Otp.SHA1);
+        bool epoch0Ok = Otp.VerifyTotp(otpKey, otpKey.Length, 0, 30, 6, Otp.SHA1, epoch0, 1);
+        Console.WriteLine(negHotp && negTotp && negVerify && epoch0Ok);
+
+        // 6. Process / ProcessSpawn: NUL 字节截断防护与 QuoteArg 空白转义
+        List<string> badArgs = new List<string>();
+        badArgs.Add("ok\0evil");
+        Console.WriteLine(Process.RunSafe("/bin/echo", badArgs) == -1);
+        Console.WriteLine(Process.CaptureSafe("/bin/echo\0evil", new List<string>()).exitCode == -1);
+        Console.WriteLine(Process.StartProgram("/bin/echo", "/tmp/a\0b.log") == -1);
+        Console.WriteLine(Process.BuildCommandLine("/bin/echo", badArgs) == "");
+        Console.WriteLine(Process.QuoteArg("a\vb") == "\"a\vb\"");
+        Console.WriteLine(ProcessSpawn.Spawn("/bin/echo", badArgs, "") == null);
+        Console.WriteLine(ProcessSpawn.Spawn("/bin/echo", new List<string>(), "/tmp\0bad") == null);
+    }
+}

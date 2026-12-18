@@ -7,6 +7,8 @@ public class GvspAssembler {
     public const int FormatLeader = 1;
     public const int FormatTrailer = 2;
     public const int FormatPayload = 3;
+    // 单帧 GVSP 重组缓冲区上限（64 MiB），防止恶意超长流触发 int32 溢出或 OOM。
+    public const int MaxFrameBytes = 67108864;
 
     GvspFrame current;
     byte[] buffer;
@@ -25,12 +27,21 @@ public class GvspAssembler {
 
     // 喂入单个 GVSP UDP 报文；收到对应帧的 Trailer 时返回重组完整的 GvspFrame，否则返回 null。
     public GvspFrame PushPacket(byte[] pkt, int length) {
-        if (pkt == null || length < 8) { return null; }
+        if (pkt == null || length < 8 || length > pkt.Length) { return null; }
         int blockId = GvcpPacket.ReadUInt16BE(pkt, 2);
         int fmt = pkt[4] & 255;
 
         if (fmt == GvspAssembler.FormatLeader) {
             if (length < 36) { return null; }
+            int width = GvcpPacket.ReadInt32BE(pkt, 24);
+            int height = GvcpPacket.ReadInt32BE(pkt, 28);
+            int offsetX = 0;
+            int offsetY = 0;
+            if (length >= 40) {
+                offsetX = GvcpPacket.ReadInt32BE(pkt, 32);
+                offsetY = GvcpPacket.ReadInt32BE(pkt, 36);
+            }
+            if (width < 0 || height < 0 || offsetX < 0 || offsetY < 0) { return null; }
             GvspFrame f = new GvspFrame();
             f.BlockId = blockId;
             f.PayloadType = GvcpPacket.ReadUInt16BE(pkt, 10);
@@ -38,12 +49,10 @@ public class GvspAssembler {
             long tsLo = ((long)GvcpPacket.ReadInt32BE(pkt, 16)) & 4294967295L;
             f.Timestamp = (tsHi << 32) | tsLo;
             f.PixelFormat = GvcpPacket.ReadInt32BE(pkt, 20);
-            f.Width = GvcpPacket.ReadInt32BE(pkt, 24);
-            f.Height = GvcpPacket.ReadInt32BE(pkt, 28);
-            if (length >= 40) {
-                f.OffsetX = GvcpPacket.ReadInt32BE(pkt, 32);
-                f.OffsetY = GvcpPacket.ReadInt32BE(pkt, 36);
-            }
+            f.Width = width;
+            f.Height = height;
+            f.OffsetX = offsetX;
+            f.OffsetY = offsetY;
             this.current = f;
             this.written = 0;
             return null;
@@ -53,6 +62,10 @@ public class GvspAssembler {
             if (this.current == null || this.current.BlockId != blockId) { return null; }
             int payloadLen = length - 8;
             if (payloadLen > 0) {
+                if ((long)this.written + (long)payloadLen > (long)GvspAssembler.MaxFrameBytes) {
+                    this.Reset();
+                    return null;
+                }
                 this.EnsureCapacity(this.written + payloadLen);
                 NativeMemory.Copy((nint)this.buffer + (nint)this.written, (nint)pkt + 8, payloadLen);
                 this.written = this.written + payloadLen;
@@ -91,8 +104,12 @@ public class GvspAssembler {
         return pkt;
     }
 
-    // 构造标准 GVSP DATA_PAYLOAD 报文。
+    // 构造标准 GVSP DATA_PAYLOAD 报文；参数越界时返回空数组。
     public static byte[] BuildPayloadPacket(int blockId, int packetId, byte[] chunk, int off, int len) {
+        if (len < 0 || len > GvspAssembler.MaxFrameBytes) { return new byte[0]; }
+        if (len > 0 && (chunk == null || off < 0 || (long)off + (long)len > (long)chunk.Length)) {
+            return new byte[0];
+        }
         byte[] pkt = new byte[8 + len];
         GvcpPacket.WriteUInt16BE(pkt, 0, 0);
         GvcpPacket.WriteUInt16BE(pkt, 2, blockId);
@@ -122,9 +139,16 @@ public class GvspAssembler {
 
     private void EnsureCapacity(int needed) {
         if (needed <= this.buffer.Length) { return; }
-        int newCap = this.buffer.Length * 2;
-        while (newCap < needed) { newCap = newCap * 2; }
-        byte[] next = new byte[newCap];
+        long cap = (long)this.buffer.Length;
+        long maxCap = (long)GvspAssembler.MaxFrameBytes;
+        long target = (long)needed;
+        if (target > maxCap) { target = maxCap; }
+        if (cap < 1L) { cap = 65536L; }
+        while (cap < target) {
+            cap = cap * 2L;
+            if (cap > maxCap) { cap = maxCap; break; }
+        }
+        byte[] next = new byte[(int)cap];
         if (this.written > 0) {
             NativeMemory.Copy((nint)next, (nint)this.buffer, this.written);
         }

@@ -5,6 +5,9 @@ namespace Zan.Sdk.Hikvision.Rtsp;
 // RFC 7798 H.265 / HEVC RTP 解包器：支持 Single NALU (0..47)、AP 聚合包 (48) 与 FU 分片包 (49)，
 // 输出带 Annex-B 起始码（00 00 00 01）的标准 HEVC NALU 字节流（适配海康 H.265 / Smart265 摄像机）。
 public class RtspH265Assembler {
+    // 单个 Annex-B HEVC NALU 重组缓冲区上限（16 MiB），防止恶意超长 FU / AP 流触发 int32 溢出或 OOM。
+    public const int MaxNaluBytes = 16777216;
+
     byte[] fuBuffer;
     int fuLen;
     bool inFu;
@@ -31,6 +34,7 @@ public class RtspH265Assembler {
         if (nalType <= 47) {
             this.inFu = false;
             this.fuLen = 0;
+            if (payload.Length > RtspH265Assembler.MaxNaluBytes - 4) { return null; }
             return RtspH265Assembler.WrapAnnexB(payload, 0, payload.Length);
         }
 
@@ -51,10 +55,14 @@ public class RtspH265Assembler {
             int reconstructedB0 = (b0 & 129) | (origType << 1);
 
             if (isStart) {
+                int bodyLen = payload.Length - 3;
+                if (6L + (long)bodyLen > (long)RtspH265Assembler.MaxNaluBytes) {
+                    this.Reset();
+                    return null;
+                }
                 this.inFu = true;
                 this.fuLen = 0;
-                int bodyLen = payload.Length - 3;
-                this.EnsureCapacity(4 + 2 + bodyLen);
+                this.EnsureCapacity(6 + bodyLen);
                 this.fuBuffer[0] = 0;
                 this.fuBuffer[1] = 0;
                 this.fuBuffer[2] = 0;
@@ -73,6 +81,10 @@ public class RtspH265Assembler {
             if (!this.inFu) { return null; }
             int fragLen = payload.Length - 3;
             if (fragLen > 0) {
+                if ((long)this.fuLen + (long)fragLen > (long)RtspH265Assembler.MaxNaluBytes) {
+                    this.Reset();
+                    return null;
+                }
                 this.EnsureCapacity(this.fuLen + fragLen);
                 NativeMemory.Copy((nint)this.fuBuffer + (nint)this.fuLen, (nint)payload + 3, fragLen);
                 this.fuLen = this.fuLen + fragLen;
@@ -108,9 +120,16 @@ public class RtspH265Assembler {
 
     private void EnsureCapacity(int needed) {
         if (needed <= this.fuBuffer.Length) { return; }
-        int newCap = this.fuBuffer.Length * 2;
-        while (newCap < needed) { newCap = newCap * 2; }
-        byte[] next = new byte[newCap];
+        long cap = (long)this.fuBuffer.Length;
+        long maxCap = (long)RtspH265Assembler.MaxNaluBytes;
+        long target = (long)needed;
+        if (target > maxCap) { target = maxCap; }
+        if (cap < 1L) { cap = 65536L; }
+        while (cap < target) {
+            cap = cap * 2L;
+            if (cap > maxCap) { cap = maxCap; break; }
+        }
+        byte[] next = new byte[(int)cap];
         if (this.fuLen > 0) {
             NativeMemory.Copy((nint)next, (nint)this.fuBuffer, this.fuLen);
         }
@@ -130,17 +149,18 @@ public class RtspH265Assembler {
     }
 
     private static byte[] UnpackAp(byte[] payload) {
-        int totalOut = 0;
+        long totalOutL = 0L;
         int pos = 2;
         while (pos + 2 <= payload.Length) {
             int sz = ((payload[pos] & 255) << 8) | (payload[pos + 1] & 255);
             pos = pos + 2;
             if (sz <= 0 || pos + sz > payload.Length) { break; }
-            totalOut = totalOut + 4 + sz;
+            totalOutL = totalOutL + 4L + (long)sz;
+            if (totalOutL > (long)RtspH265Assembler.MaxNaluBytes) { return null; }
             pos = pos + sz;
         }
-        if (totalOut == 0) { return null; }
-        byte[] outBuf = new byte[totalOut];
+        if (totalOutL <= 0L) { return null; }
+        byte[] outBuf = new byte[(int)totalOutL];
         int dst = 0;
         pos = 2;
         while (pos + 2 <= payload.Length) {

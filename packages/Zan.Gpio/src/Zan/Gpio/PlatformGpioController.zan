@@ -1,0 +1,295 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+
+namespace Zan.Gpio;
+
+// 跨平台原生 GPIO/I2C/SPI/PWM 控制器（Linux 静态 FFI 符号缓存 + SPI_IOC_MESSAGE 真全双工 + gpiochip 探测 + sysfs 回退）。
+public class PlatformGpioController : IGpioController {
+#if LINUX
+    private static bool sLoaded = false;
+    private static nint sFnOpen = (nint)0;
+    private static nint sFnIoctl = (nint)0;
+    private static nint sFnRead = (nint)0;
+    private static nint sFnWrite = (nint)0;
+    private static nint sFnClose = (nint)0;
+#endif
+
+    public string ControllerName() {
+#if LINUX
+        return PlatformGpioController.HasGpioChipDevice() ? "Linux.GpioChip+Devfs" : "Linux.Sysfs.Devfs";
+#elif MACOS
+        return "macOS.Gpio.Stub";
+#elif WINDOWS
+        return "Windows.Gpio.Stub";
+#else
+        return "Unsupported.Gpio";
+#endif
+    }
+
+    public static bool HasGpioChipDevice() {
+#if LINUX
+        return File.Exists("/dev/gpiochip0");
+#else
+        return false;
+#endif
+    }
+
+    public static List<string> ListLinuxDevices() {
+        List<string> found = new List<string>();
+#if LINUX
+        if (Directory.Exists("/dev")) {
+            List<string> files = Directory.GetFiles("/dev");
+            for (int i = 0; i < files.Count; i = i + 1) {
+                string path = files[i];
+                if (path.Contains("gpiochip") || path.Contains("i2c-") || path.Contains("spidev")) {
+                    found.Add(path);
+                }
+            }
+        }
+#endif
+        return found;
+    }
+
+    public bool OpenPin(int pinNumber, PinMode mode) {
+        if (pinNumber < 0) { return false; }
+#if LINUX
+        string gpioDir = "/sys/class/gpio/gpio" + pinNumber.ToString();
+        if (!Directory.Exists(gpioDir)) {
+            if (!File.Exists("/sys/class/gpio/export")) { return false; }
+            File.WriteAllText("/sys/class/gpio/export", pinNumber.ToString());
+        }
+        return this.SetPinMode(pinNumber, mode);
+#else
+        return false;
+#endif
+    }
+
+    public bool ClosePin(int pinNumber) {
+        if (pinNumber < 0) { return false; }
+#if LINUX
+        if (!File.Exists("/sys/class/gpio/unexport")) { return false; }
+        File.WriteAllText("/sys/class/gpio/unexport", pinNumber.ToString());
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    public bool SetPinMode(int pinNumber, PinMode mode) {
+        if (pinNumber < 0) { return false; }
+#if LINUX
+        string dirPath = "/sys/class/gpio/gpio" + pinNumber.ToString() + "/direction";
+        if (!File.Exists(dirPath)) { return false; }
+        string dir = mode == PinMode.Output ? "out" : "in";
+        File.WriteAllText(dirPath, dir);
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    public bool Write(int pinNumber, PinValue value) {
+        if (pinNumber < 0) { return false; }
+#if LINUX
+        string valPath = "/sys/class/gpio/gpio" + pinNumber.ToString() + "/value";
+        if (!File.Exists(valPath)) { return false; }
+        File.WriteAllText(valPath, value == PinValue.High ? "1" : "0");
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    public PinValue Read(int pinNumber) {
+        if (pinNumber < 0) { return PinValue.Low; }
+#if LINUX
+        string valPath = "/sys/class/gpio/gpio" + pinNumber.ToString() + "/value";
+        if (!File.Exists(valPath)) { return PinValue.Low; }
+        string text = File.ReadAllText(valPath).Trim();
+        return text == "1" ? PinValue.High : PinValue.Low;
+#else
+        return PinValue.Low;
+#endif
+    }
+
+    public bool I2cWrite(int busId, int deviceAddress, byte[] data) {
+        if (busId < 0 || deviceAddress < 0 || deviceAddress > 127 || data == null || data.Length == 0) {
+            return false;
+        }
+#if LINUX
+        if (!PlatformGpioController.EnsureSymbols()) { return false; }
+        int fd = PlatformGpioController.OpenI2cDeviceFd(busId, deviceAddress);
+        if (fd < 0) { return false; }
+        nint buf = NativeMemory.Alloc(data.Length);
+        NativeMemory.Copy(buf, (nint)data, data.Length);
+        long written = NativeMemory.InvokeWithCC<long>("c", PlatformGpioController.sFnWrite, fd, buf, (long)data.Length);
+        NativeMemory.Free(buf);
+        NativeMemory.InvokeWithCC<int>("c", PlatformGpioController.sFnClose, fd);
+        return written == (long)data.Length;
+#else
+        return false;
+#endif
+    }
+
+    public const int MaxTransferBytes = 65536;
+
+    public byte[] I2cRead(int busId, int deviceAddress, int length) {
+        if (busId < 0 || deviceAddress < 0 || deviceAddress > 127 || length <= 0 || length > PlatformGpioController.MaxTransferBytes) {
+            return new byte[0];
+        }
+#if LINUX
+        if (!PlatformGpioController.EnsureSymbols()) { return new byte[0]; }
+        int fd = PlatformGpioController.OpenI2cDeviceFd(busId, deviceAddress);
+        if (fd < 0) { return new byte[0]; }
+        nint buf = NativeMemory.Alloc(length);
+        long got = NativeMemory.InvokeWithCC<long>("c", PlatformGpioController.sFnRead, fd, buf, (long)length);
+        byte[] result = got > 0 ? new byte[(int)got] : new byte[0];
+        if (got > 0) {
+            NativeMemory.Copy((nint)result, buf, (int)got);
+        }
+        NativeMemory.Free(buf);
+        NativeMemory.InvokeWithCC<int>("c", PlatformGpioController.sFnClose, fd);
+        return result;
+#else
+        return new byte[0];
+#endif
+    }
+
+    public byte[] I2cWriteRead(int busId, int deviceAddress, byte[] writeData, int readLength) {
+        if (!this.I2cWrite(busId, deviceAddress, writeData)) {
+            return new byte[0];
+        }
+        return this.I2cRead(busId, deviceAddress, readLength);
+    }
+
+    // Linux 下使用 SPI_IOC_MESSAGE(1) ioctl 执行单事务真全双工传输（避免片选 CS 在读写间抖动）。
+    public byte[] SpiTransfer(int busId, int chipSelect, byte[] writeBuffer) {
+        if (busId < 0 || chipSelect < 0 || writeBuffer == null || writeBuffer.Length == 0 || writeBuffer.Length > PlatformGpioController.MaxTransferBytes) {
+            return new byte[0];
+        }
+#if LINUX
+        if (!PlatformGpioController.EnsureSymbols()) { return new byte[0]; }
+        string devPath = "/dev/spidev" + busId.ToString() + "." + chipSelect.ToString();
+        nint pPath = Marshal.StringToHGlobalUtf8(devPath);
+        int fd = NativeMemory.InvokeWithCC<int>("c", PlatformGpioController.sFnOpen, pPath, 2);
+        Marshal.FreeHGlobal(pPath);
+        if (fd < 0) { return new byte[0]; }
+
+        nint tx = NativeMemory.Alloc(writeBuffer.Length);
+        nint rx = NativeMemory.Alloc(writeBuffer.Length);
+        NativeMemory.Copy(tx, (nint)writeBuffer, writeBuffer.Length);
+        NativeMemory.Fill(rx, 0, writeBuffer.Length);
+
+        // struct spi_ioc_transfer (32 bytes on 64-bit Linux):
+        // offset 0: tx_buf (u64), 8: rx_buf (u64), 16: len (u32), 20: speed_hz (u32), 24: delay_usecs (u16), 26: bits_per_word (u8)
+        nint xfer = NativeMemory.Alloc(32);
+        NativeMemory.Fill(xfer, 0, 32);
+        Marshal.WriteIntPtr(xfer, tx);
+        Marshal.WriteIntPtr(xfer + 8, rx);
+        Marshal.WriteInt32(xfer + 16, writeBuffer.Length);
+        Marshal.WriteInt32(xfer + 20, 1000000);
+        Marshal.WriteByte(xfer + 26, (byte)8);
+
+        // SPI_IOC_MESSAGE(1) = _IOW('k', 0, char[32]) = 0x40206b00 (1075866368)
+        int rc = NativeMemory.InvokeWithCC<int>("c", PlatformGpioController.sFnIoctl, fd, 1075866368L, xfer);
+        byte[] result = rc >= 0 ? new byte[writeBuffer.Length] : new byte[0];
+        if (rc >= 0) {
+            NativeMemory.Copy((nint)result, rx, writeBuffer.Length);
+        }
+
+        NativeMemory.Free(xfer);
+        NativeMemory.Free(rx);
+        NativeMemory.Free(tx);
+        NativeMemory.InvokeWithCC<int>("c", PlatformGpioController.sFnClose, fd);
+        return result;
+#else
+        return new byte[0];
+#endif
+    }
+
+    public bool PwmConfigure(int chip, int channel, int frequencyHz, double dutyCycle) {
+        if (chip < 0 || channel < 0 || frequencyHz <= 0 || (dutyCycle - dutyCycle) != 0.0) { return false; }
+#if LINUX
+        double clamped = dutyCycle < 0.0 ? 0.0 : (dutyCycle > 1.0 ? 1.0 : dutyCycle);
+        long periodNs = 1000000000L / (long)frequencyHz;
+        long dutyNs = (long)((double)periodNs * clamped);
+        string chipDir = "/sys/class/pwm/pwmchip" + chip.ToString();
+        string pwmDir = chipDir + "/pwm" + channel.ToString();
+        if (!Directory.Exists(pwmDir)) {
+            string expPath = chipDir + "/export";
+            if (!File.Exists(expPath)) { return false; }
+            File.WriteAllText(expPath, channel.ToString());
+        }
+        if (!File.Exists(pwmDir + "/period") || !File.Exists(pwmDir + "/duty_cycle")) {
+            return false;
+        }
+        File.WriteAllText(pwmDir + "/period", periodNs.ToString());
+        File.WriteAllText(pwmDir + "/duty_cycle", dutyNs.ToString());
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    public bool PwmStart(int chip, int channel) {
+        if (chip < 0 || channel < 0) { return false; }
+#if LINUX
+        string enPath = "/sys/class/pwm/pwmchip" + chip.ToString() + "/pwm" + channel.ToString() + "/enable";
+        if (!File.Exists(enPath)) { return false; }
+        File.WriteAllText(enPath, "1");
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    public bool PwmStop(int chip, int channel) {
+        if (chip < 0 || channel < 0) { return false; }
+#if LINUX
+        string enPath = "/sys/class/pwm/pwmchip" + chip.ToString() + "/pwm" + channel.ToString() + "/enable";
+        if (!File.Exists(enPath)) { return false; }
+        File.WriteAllText(enPath, "0");
+        return true;
+#else
+        return false;
+#endif
+    }
+
+#if LINUX
+    private static bool EnsureSymbols() {
+        if (PlatformGpioController.sLoaded) {
+            return PlatformGpioController.sFnOpen != (nint)0 && PlatformGpioController.sFnIoctl != (nint)0 &&
+                   PlatformGpioController.sFnRead != (nint)0 && PlatformGpioController.sFnWrite != (nint)0 &&
+                   PlatformGpioController.sFnClose != (nint)0;
+        }
+        PlatformGpioController.sLoaded = true;
+        nint libc = Interop.Load("libc.so.6");
+        if (libc == (nint)0) { return false; }
+        PlatformGpioController.sFnOpen = Interop.Symbol(libc, "open");
+        PlatformGpioController.sFnIoctl = Interop.Symbol(libc, "ioctl");
+        PlatformGpioController.sFnRead = Interop.Symbol(libc, "read");
+        PlatformGpioController.sFnWrite = Interop.Symbol(libc, "write");
+        PlatformGpioController.sFnClose = Interop.Symbol(libc, "close");
+        return PlatformGpioController.sFnOpen != (nint)0 && PlatformGpioController.sFnIoctl != (nint)0 &&
+               PlatformGpioController.sFnRead != (nint)0 && PlatformGpioController.sFnWrite != (nint)0 &&
+               PlatformGpioController.sFnClose != (nint)0;
+    }
+
+    private static int OpenI2cDeviceFd(int busId, int deviceAddress) {
+        string devPath = "/dev/i2c-" + busId.ToString();
+        nint pPath = Marshal.StringToHGlobalUtf8(devPath);
+        int fd = NativeMemory.InvokeWithCC<int>("c", PlatformGpioController.sFnOpen, pPath, 2);
+        Marshal.FreeHGlobal(pPath);
+        if (fd < 0) { return -1; }
+        // I2C_SLAVE = 0x0703 (1795)
+        int rc = NativeMemory.InvokeWithCC<int>("c", PlatformGpioController.sFnIoctl, fd, 1795L, (long)deviceAddress);
+        if (rc < 0) {
+            NativeMemory.InvokeWithCC<int>("c", PlatformGpioController.sFnClose, fd);
+            return -1;
+        }
+        return fd;
+    }
+#endif
+}

@@ -1,0 +1,278 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Zan.Office.Pdf;
+using Zan.Bitable.Core;
+using Zan.DataFrame;
+
+class Program {
+    static void WriteU16(byte[] b, int off, int val) {
+        b[off] = (byte)((val >> 8) & 255);
+        b[off + 1] = (byte)(val & 255);
+    }
+
+    static void WriteU32(byte[] b, int off, long val) {
+        b[off] = (byte)((val >> 24) & 255);
+        b[off + 1] = (byte)((val >> 16) & 255);
+        b[off + 2] = (byte)((val >> 8) & 255);
+        b[off + 3] = (byte)(val & 255);
+    }
+
+    static void WriteTag(byte[] b, int off, string tag) {
+        b[off] = tag[0];
+        b[off + 1] = tag[1];
+        b[off + 2] = tag[2];
+        b[off + 3] = tag[3];
+    }
+
+    // 构造最小合成 TTF 文件（7 表：cmap/glyf/head/hhea/hmtx/loca/maxp），可注入坏 loca 或坏 cmap4。
+    static byte[] BuildSyntheticTtf(bool badLoca, bool badCmap4) {
+        int nTables = 7;
+        int dirEnd = 12 + nTables * 16; // 124
+
+        // head (54B)
+        byte[] head = new byte[54];
+        Program.WriteU16(head, 18, 1000); // unitsPerEm
+        Program.WriteU16(head, 50, 1);    // indexToLocFormat = 1 (32-bit)
+
+        // hhea (36B)
+        byte[] hhea = new byte[36];
+        Program.WriteU16(hhea, 34, 2);    // numberOfHMetrics = 2
+
+        // maxp (6B)
+        byte[] maxp = new byte[6];
+        Program.WriteU16(maxp, 4, 2);     // numGlyphs = 2
+
+        // hmtx (8B)
+        byte[] hmtx = new byte[8];
+        Program.WriteU16(hmtx, 0, 500);
+        Program.WriteU16(hmtx, 4, 500);
+
+        // glyf (16B)
+        byte[] glyf = new byte[16];
+
+        // loca ((2+1)*4 = 12B)
+        byte[] loca = new byte[12];
+        if (badLoca) {
+            Program.WriteU32(loca, 0, 8L);
+            Program.WriteU32(loca, 4, 4L); // 非单调递减
+            Program.WriteU32(loca, 8, 12L);
+        } else {
+            Program.WriteU32(loca, 0, 0L);
+            Program.WriteU32(loca, 4, 8L);
+            Program.WriteU32(loca, 8, 16L);
+        }
+
+        // cmap: header(4) + 1 record(8) + format4(16 + 8*2 = 32) = 44B
+        byte[] cmap = new byte[44];
+        Program.WriteU16(cmap, 0, 0);
+        Program.WriteU16(cmap, 2, 1);     // numTables = 1
+        Program.WriteU16(cmap, 4, 3);     // platformID = 3
+        Program.WriteU16(cmap, 6, 1);     // encodingID = 1
+        Program.WriteU32(cmap, 8, 12L);   // subtable offset = 12
+        int f4 = 12;
+        Program.WriteU16(cmap, f4, 4);        // format = 4
+        Program.WriteU16(cmap, f4 + 2, 32);   // length = 32
+        Program.WriteU16(cmap, f4 + 6, 4);    // segCountX2 = 4 (segCount = 2)
+        // endCodes at f4 + 14 (2 * 2B)
+        if (badCmap4) {
+            Program.WriteU16(cmap, f4 + 14, 100);
+            Program.WriteU16(cmap, f4 + 16, 50);  // 非单调
+        } else {
+            Program.WriteU16(cmap, f4 + 14, 65);
+            Program.WriteU16(cmap, f4 + 16, 65535);
+        }
+        // startCodes at f4 + 20
+        Program.WriteU16(cmap, f4 + 20, 65);
+        Program.WriteU16(cmap, f4 + 22, 65535);
+
+        string[] tags = new string[] { "cmap", "glyf", "head", "hhea", "hmtx", "loca", "maxp" };
+        byte[][] tbls = new byte[][] { cmap, glyf, head, hhea, hmtx, loca, maxp };
+
+        int total = dirEnd;
+        int[] offs = new int[nTables];
+        for (int i = 0; i < nTables; i = i + 1) {
+            offs[i] = total;
+            total = total + ((tbls[i].Length + 3) & (~3));
+        }
+
+        byte[] outBytes = new byte[total];
+        Program.WriteU32(outBytes, 0, 0x00010000L);
+        Program.WriteU16(outBytes, 4, nTables);
+        for (int i = 0; i < nTables; i = i + 1) {
+            int p = 12 + i * 16;
+            Program.WriteTag(outBytes, p, tags[i]);
+            Program.WriteU32(outBytes, p + 8, (long)offs[i]);
+            Program.WriteU32(outBytes, p + 12, (long)tbls[i].Length);
+            Array.Copy(tbls[i], 0, outBytes, offs[i], tbls[i].Length);
+        }
+        return outBytes;
+    }
+
+    static int webhookCalls = 0;
+
+    static bool FakeWebhook(string method, string url, string body, string headers, string[] statusOut) {
+        Program.webhookCalls = Program.webhookCalls + 1;
+        statusOut[0] = "HTTP 200";
+        return true;
+    }
+
+    static void Main() {
+        // 1. PdfCanvas URI 白名单与光栅边界
+        PdfCanvas canvas = new PdfCanvas();
+        PdfCanvasPage page = canvas.AddPage(595.0, 842.0);
+        canvas.AddLinkAnnotation(10.0, 10.0, 50.0, 20.0, "https://example.com/ok");
+        canvas.AddLinkAnnotation(10.0, 40.0, 50.0, 20.0, "mailto:test@example.com");
+        canvas.AddLinkAnnotation(10.0, 70.0, 50.0, 20.0, "tel:+123456");
+        canvas.AddLinkAnnotation(10.0, 100.0, 50.0, 20.0, "#section-1");
+        canvas.AddLinkAnnotation(10.0, 130.0, 50.0, 20.0, "javascript:alert(1)");
+        canvas.AddLinkAnnotation(10.0, 160.0, 50.0, 20.0, "file:///etc/passwd");
+        canvas.AddLinkAnnotation(10.0, 190.0, 50.0, 20.0, "data:text/html,hi");
+        canvas.AddLinkAnnotation(10.0, 220.0, 50.0, 20.0, "https://evil.com\r\n/S /Launch");
+        Console.WriteLine("pdf_links=" + page.links.Count.ToString());
+
+        byte[] tinyRgb = new byte[12];
+        double nanVal = 0.0 / 0.0;
+        bool rgbOk = canvas.DrawRgbBytes(0.0, 0.0, 10.0, 10.0, 2, 2, tinyRgb);
+        bool rgbBigRejected = !canvas.DrawRgbBytes(0.0, 0.0, 10.0, 10.0, 5000, 5000, tinyRgb);
+        bool rgbNanRejected = !canvas.DrawRgbBytes(nanVal, 0.0, 10.0, 10.0, 2, 2, tinyRgb);
+        byte[] dummyImg = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 };
+        bool cropBadRejected = !canvas.DrawImageBytesTransformed(0.0, 0.0, 10.0, 10.0, dummyImg, 0.0, false, false, true, 0.6, 0.0, 0.5, 0.0);
+        bool rotNanRejected = !canvas.DrawImageBytesTransformed(0.0, 0.0, 10.0, 10.0, dummyImg, nanVal, false, false, false, 0.0, 0.0, 0.0, 0.0);
+        Console.WriteLine("pdf_img_guards=" + (rgbOk && rgbBigRejected && rgbNanRejected && cropBadRejected && rotNanRejected ? "ok" : "fail"));
+
+        // 2. PdfTtfFontData 畸形 loca / cmap Format 4 校验
+        string badLocaPath = "/tmp/zan_r24_bad_loca.ttf";
+        string badCmapPath = "/tmp/zan_r24_bad_cmap4.ttf";
+        string goodTtfPath = "/tmp/zan_r24_good.ttf";
+        File.WriteAllBytes(badLocaPath, Program.BuildSyntheticTtf(true, false));
+        File.WriteAllBytes(badCmapPath, Program.BuildSyntheticTtf(false, true));
+        File.WriteAllBytes(goodTtfPath, Program.BuildSyntheticTtf(false, false));
+        PdfTtfFontData fBadLoca = PdfTtfFontData.LoadFromFile(badLocaPath, "BadLoca");
+        PdfTtfFontData fBadCmap = PdfTtfFontData.LoadFromFile(badCmapPath, "BadCmap");
+        PdfTtfFontData fGood = PdfTtfFontData.LoadFromFile(goodTtfPath, "GoodFont");
+        try { File.Delete(badLocaPath); } catch (Exception) { }
+        try { File.Delete(badCmapPath); } catch (Exception) { }
+        try { File.Delete(goodTtfPath); } catch (Exception) { }
+        Console.WriteLine("ttf_guards=" + (fBadLoca == null && fBadCmap == null && fGood != null ? "ok" : "fail"));
+
+        // 3. BitableAutomationEngine Webhook 方法/请求头白名单、空表安全与预算扣减
+        bool mOk = BitableAutomationEngine.IsAllowedWebhookMethod("POST")
+            && !BitableAutomationEngine.IsAllowedWebhookMethod("TRACE")
+            && !BitableAutomationEngine.IsAllowedWebhookMethod("POST / HTTP/1.1");
+        bool hOk = BitableAutomationEngine.IsSafeWebhookHeader("X-Token", "abc123")
+            && !BitableAutomationEngine.IsSafeWebhookHeader("Host", "evil.com")
+            && !BitableAutomationEngine.IsSafeWebhookHeader("Transfer-Encoding", "chunked")
+            && !BitableAutomationEngine.IsSafeWebhookHeader("X-Foo", "bar\r\nEvil: 1");
+        Console.WriteLine("webhook_validators=" + (mOk && hOk ? "ok" : "fail"));
+
+        BitableBase b = new BitableBase("R24Test");
+        BitableTable tbl = b.AddTable("Tasks");
+        FieldDef fTitle = tbl.AddField("Title", FieldKind.Text);
+
+        BitableAutomationEngine.customWebhookSender = Program.FakeWebhook;
+        Program.webhookCalls = 0;
+
+        AutomationRule rBadMethod = new AutomationRule("a1", "BadMethod", tbl.id);
+        rBadMethod.triggerKind = AutomationTriggerKind.Scheduled;
+        rBadMethod.scheduleIntervalSec = 10;
+        rBadMethod.actionKind = AutomationActionKind.HttpWebhook;
+        rBadMethod.webhookUrl = "https://example.com/hook";
+        rBadMethod.webhookMethod = "TRACE";
+
+        AutomationRule rBadHdr = new AutomationRule("a2", "BadHdr", tbl.id);
+        rBadHdr.triggerKind = AutomationTriggerKind.Scheduled;
+        rBadHdr.scheduleIntervalSec = 10;
+        rBadHdr.actionKind = AutomationActionKind.HttpWebhook;
+        rBadHdr.webhookUrl = "https://example.com/hook";
+        rBadHdr.webhookMethod = "POST";
+        rBadHdr.webhookHeaders = "Host: evil.com";
+
+        AutomationRule rGoodHook = new AutomationRule("a3", "GoodHook", tbl.id);
+        rGoodHook.triggerKind = AutomationTriggerKind.Scheduled;
+        rGoodHook.scheduleIntervalSec = 10;
+        rGoodHook.actionKind = AutomationActionKind.HttpWebhook;
+        rGoodHook.webhookUrl = "https://example.com/hook";
+        rGoodHook.webhookMethod = "POST";
+        rGoodHook.webhookHeaders = "X-Token: safe-value";
+
+        // 空表上触发 SetCell 与 AddComment 不应抛 NRE
+        AutomationRule rEmptySet = new AutomationRule("a4", "EmptySet", tbl.id);
+        rEmptySet.triggerKind = AutomationTriggerKind.Scheduled;
+        rEmptySet.scheduleIntervalSec = 10;
+        rEmptySet.actionKind = AutomationActionKind.SetCell;
+        rEmptySet.actionFieldId = fTitle.id;
+        rEmptySet.actionValue = "hello";
+
+        AutomationRule rEmptyCmt = new AutomationRule("a5", "EmptyCmt", tbl.id);
+        rEmptyCmt.triggerKind = AutomationTriggerKind.Scheduled;
+        rEmptyCmt.scheduleIntervalSec = 10;
+        rEmptyCmt.actionKind = AutomationActionKind.AddComment;
+        rEmptyCmt.actionValue = "hi";
+
+        b.automations.Add(rBadMethod);
+        b.automations.Add(rBadHdr);
+        b.automations.Add(rGoodHook);
+        b.automations.Add(rEmptySet);
+        b.automations.Add(rEmptyCmt);
+
+        int firedEmpty = BitableAutomationEngine.TickScheduledRules(b, 1000000L);
+        BitableAutomationEngine.customWebhookSender = null;
+        Console.WriteLine("scheduled_empty=" + firedEmpty.ToString() + ",hook_calls=" + Program.webhookCalls.ToString());
+
+        // AppendLog 预算扣减（60 行受 MaxTotalExecutions = 50 限制）
+        BitableBase b2 = new BitableBase("BudgetTest");
+        BitableTable t2 = b2.AddTable("Items");
+        t2.AddField("Name", FieldKind.Text);
+        for (int i = 0; i < 60; i = i + 1) {
+            t2.AddRecord();
+        }
+        AutomationRule rLog = new AutomationRule("a_log", "LogRule", t2.id);
+        rLog.triggerKind = AutomationTriggerKind.Scheduled;
+        rLog.scheduleIntervalSec = 10;
+        rLog.actionKind = AutomationActionKind.AppendLog;
+        rLog.actionValue = "tick";
+        b2.automations.Add(rLog);
+        int logFired = BitableAutomationEngine.TickScheduledRules(b2, 1000000L);
+        Console.WriteLine("appendlog_budget=" + logFired.ToString());
+
+        // 4. BitableCodec 反序列化钳位与附件路径过滤
+        StringBuilder sb = new StringBuilder();
+        sb.Append("{\"version\":1,\"name\":\"CapTest\",\"tables\":[");
+        for (int ti = 0; ti < 70; ti = ti + 1) {
+            if (ti > 0) { sb.Append(","); }
+            sb.Append("{\"id\":\"tbl_");
+            sb.Append((ti + 1).ToString());
+            sb.Append("\",\"name\":\"T");
+            sb.Append((ti + 1).ToString());
+            sb.Append("\",\"fields\":[{\"id\":\"fld_1\",\"name\":\"Att\",\"kind\":13,\"widthPx\":99999}],\"records\":[");
+            if (ti == 0) {
+                sb.Append("{\"id\":\"rec_1\",\"cells\":{\"fld_1\":[\"ok.pdf\",\"bad\\npath.pdf\",\"bad\\rpath.pdf\"]}}");
+            }
+            sb.Append("],\"views\":[]}");
+        }
+        sb.Append("]}");
+        string err = "";
+        BitableBase loaded = BitableCodec.FromJson(sb.ToString(), out err);
+        int widthClamped = loaded != null ? loaded.tables[0].fields[0].widthPx : -1;
+        CellData attCell = loaded != null ? loaded.tables[0].records[0].GetCell("fld_1") : null;
+        int attCount = attCell != null ? attCell.selected.Count : -1;
+        Console.WriteLine("codec_tables=" + (loaded != null ? loaded.tables.Count.ToString() : "-1")
+            + ",width=" + widthClamped.ToString()
+            + ",atts=" + attCount.ToString());
+
+        // 5. DataFrame Aggregate 空检查与 Join/Merge 正常路径
+        DataFrame df = DataFrame.FromCsv("id,val\n1,10\n2,20\n");
+        bool aggNullThrew = false;
+        try {
+            df.Aggregate(null, "val", Agg.Sum);
+        } catch (ArgumentNullException) {
+            aggNullThrew = true;
+        }
+        DataFrame df2 = DataFrame.FromCsv("id,score\n1,100\n2,200\n");
+        DataFrame joined = df.Join(df2, "id", "id");
+        DataFrame merged = Merge.MergeTables(df, df2, "id", "id", MergeKind.Inner);
+        Console.WriteLine("df_guards=" + (aggNullThrew && joined.Rows() == 2 && merged.Rows() == 2 ? "ok" : "fail"));
+    }
+}

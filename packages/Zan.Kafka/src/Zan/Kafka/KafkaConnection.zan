@@ -39,6 +39,11 @@ public class KafkaConnection {
     }
 
     public static async KafkaConnection ConnectAsync(string host, int port) {
+        if (host == null || host.Length == 0 || port <= 0 || port > 65535) { return null; }
+        for (int i = 0; i < host.Length; i = i + 1) {
+            int c = host[i] & 255;
+            if (c <= 32 || c == 127) { return null; }
+        }
         KafkaConnection conn = new KafkaConnection(host, port);
         Socket.Initialize();
         TcpClient client = await TcpClient.ConnectAsync(host, port);
@@ -207,12 +212,21 @@ public class KafkaConnection {
                 return null;
             }
 
-            // 4. 读取完整的响应内容体
-            byte[] respBuf = new byte[respLen];
-            int rBody = await this.ReadExactAsync(s, respBuf, respLen);
-            if (rBody < respLen) {
-                this.Shutdown();
-                return null;
+            // 4. 读取完整的响应内容体（>64 KiB 增量读取，防止 4 字节帧头诱导 64 MiB 预分配 DoS）
+            byte[] respBuf = null;
+            if (respLen <= 65536) {
+                respBuf = new byte[respLen];
+                int rBody = await this.ReadExactAsync(s, respBuf, respLen);
+                if (rBody < respLen) {
+                    this.Shutdown();
+                    return null;
+                }
+            } else {
+                respBuf = await this.ReadIncrementalResponseAsync(s, respLen);
+                if (respBuf == null) {
+                    this.Shutdown();
+                    return null;
+                }
             }
 
             // 5. 解析 Response Header (读取 correlation_id 并校验匹配)
@@ -264,6 +278,33 @@ public class KafkaConnection {
             pipe.AdvanceWriter(n);
         }
         return received;
+    }
+
+    private async byte[] ReadIncrementalResponseAsync(nint s, int totalLen) {
+        if (s < 0 || totalLen <= 0) { return null; }
+        int cap = 65536;
+        if (cap > totalLen) { cap = totalLen; }
+        byte[] buf = new byte[cap];
+        int received = 0;
+        while (received < totalLen) {
+            int want = totalLen - received;
+            if (want > 65536) { want = 65536; }
+            if (received + want > cap) {
+                long nc = (long)cap * 2L;
+                if (nc < (long)(received + want)) { nc = (long)(received + want); }
+                if (nc > (long)totalLen) { nc = (long)totalLen; }
+                byte[] grown = new byte[(int)nc];
+                if (received > 0) { NativeMemory.Copy((nint)grown, (nint)buf, received); }
+                buf = grown;
+                cap = (int)nc;
+            }
+            byte[] chunkBuf = new byte[want];
+            int got = await this.ReadExactAsync(s, chunkBuf, want);
+            if (got < want) { return null; }
+            NativeMemory.Copy((nint)buf + (nint)received, (nint)chunkBuf, want);
+            received = received + want;
+        }
+        return buf;
     }
 
     void Shutdown() {

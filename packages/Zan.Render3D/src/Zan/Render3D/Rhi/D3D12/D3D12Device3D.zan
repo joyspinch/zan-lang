@@ -172,102 +172,117 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D {
     }
 
     public bool Initialize() {
-        return this.InitializeInternal(-1, false);
+        return this.InitializeInternal(-1, false, (nint)0);
+    }
+
+    // 复用外部已有 ID3D12Device（如 Zan.Gui D3D12 2D 后端）创建独立 3D 命令队列，打通同设备零拷贝纹理共享。
+    public bool InitializeWithSharedDevice(nint sharedD3d12Device) {
+        if (sharedD3d12Device == (nint)0) { return this.InitializeInternal(-1, false, (nint)0); }
+        return this.InitializeInternal(-1, false, sharedD3d12Device);
     }
 
     // 按 DXGI 适配器索引显式初始化（支持在多卡机器上分别验证 NVIDIA 独显 / Intel 核显 / WARP 软设备）。
     public bool InitializeByAdapterIndex(int adapterIndex) {
         if (adapterIndex < 0) { return false; }
-        return this.InitializeInternal(adapterIndex, false);
+        return this.InitializeInternal(adapterIndex, false, (nint)0);
     }
 
     // 强制初始化 Microsoft Basic Render Driver (WARP) CPU 软件 D3D12 设备（无 GPU 服务器/CI 保底）。
     public bool InitializeWarpSoftware() {
-        return this.InitializeInternal(-1, true);
+        return this.InitializeInternal(-1, true, (nint)0);
     }
 
-    private bool InitializeInternal(int forcedIndex, bool preferWarp) {
+    private bool InitializeInternal(int forcedIndex, bool preferWarp, nint sharedDevice) {
         if (this.ready) { return true; }
         if (!D3D12Com.Load()) { return false; }
-
-        nint factory = (nint)0;
-        int hr = NativeMemory.Invoke<int>(D3D12Com.FnCreateDXGIFactory1, D3D12Com.IidDxgiFactory1, ref factory);
-        if (hr < 0 || factory == (nint)0) { return false; }
-        this.dxgiFactory = factory;
-
-        // 枚举 DXGI 适配器：优先最强硬件 GPU，无硬件 GPU 时自动回落 WARP 软件适配器
-        nint fnEnum = D3D12Com.VtblSlot(factory, 12); // IDXGIFactory1::EnumAdapters1
-        nint descBuf = NativeMemory.Alloc(320);
-        nint bestAdapter = (nint)0;
-        long bestVram = -1L;
         string bestName = "Direct3D 12 GPU";
         uint bestVendor = 0u;
-        bool bestIsSw = false;
-        nint warpAdapter = (nint)0;
-        string warpName = "Microsoft Basic Render Driver";
-        uint warpVendor = 0x1414u;
-        int count = 0;
+        long bestVram = 0L;
+        int apiMaj = 12;
+        int apiMin = 0;
+        int hr = 0;
+        if (sharedDevice != (nint)0) {
+            // COM AddRef 外部 ID3D12Device，保持独立生命周期，Dispose 时对称 Release。
+            NativeMemory.Invoke<uint>(D3D12Com.VtblSlot(sharedDevice, 1), sharedDevice);
+            this.device = sharedDevice;
+            this.isSoftwareAdapter = false;
+            bestName = "Direct3D 12 Shared GPU";
+        } else {
+            nint factory = (nint)0;
+            hr = NativeMemory.Invoke<int>(D3D12Com.FnCreateDXGIFactory1, D3D12Com.IidDxgiFactory1, ref factory);
+            if (hr < 0 || factory == (nint)0) { return false; }
+            this.dxgiFactory = factory;
 
-        for (uint i = 0u; i < 16u; i = i + 1u) {
-            nint cand = (nint)0;
-            hr = NativeMemory.Invoke<int>(fnEnum, factory, i, ref cand);
-            if (hr < 0 || cand == (nint)0) { break; }
-            count = count + 1;
-            nint fnGetDesc1 = D3D12Com.VtblSlot(cand, 10); // IDXGIAdapter1::GetDesc1
-            NativeMemory.Fill(descBuf, 0, 320);
-            hr = NativeMemory.Invoke<int>(fnGetDesc1, cand, descBuf);
-            if (hr < 0) { D3D12Com.Release(ref cand); continue; }
+            // 枚举 DXGI 适配器：优先最强硬件 GPU，无硬件 GPU 时自动回落 WARP 软件适配器
+            nint fnEnum = D3D12Com.VtblSlot(factory, 12); // IDXGIFactory1::EnumAdapters1
+            nint descBuf = NativeMemory.Alloc(320);
+            nint bestAdapter = (nint)0;
+            bestVram = -1L;
+            bool bestIsSw = false;
+            nint warpAdapter = (nint)0;
+            string warpName = "Microsoft Basic Render Driver";
+            uint warpVendor = 0x1414u;
+            int count = 0;
 
-            uint flags = NativeMemory.Read<uint>(descBuf + (nint)304);
-            bool isSw = (flags & 2u) != 0u;
-            long vram = (long)NativeMemory.Read<ulong>(descBuf + (nint)272);
-            uint vid = NativeMemory.Read<uint>(descBuf + (nint)256);
-            string nm = D3D12Com.ReadUtf16Z(descBuf, 128);
+            for (uint i = 0u; i < 16u; i = i + 1u) {
+                nint cand = (nint)0;
+                hr = NativeMemory.Invoke<int>(fnEnum, factory, i, ref cand);
+                if (hr < 0 || cand == (nint)0) { break; }
+                count = count + 1;
+                nint fnGetDesc1 = D3D12Com.VtblSlot(cand, 10); // IDXGIAdapter1::GetDesc1
+                NativeMemory.Fill(descBuf, 0, 320);
+                hr = NativeMemory.Invoke<int>(fnGetDesc1, cand, descBuf);
+                if (hr < 0) { D3D12Com.Release(ref cand); continue; }
 
-            if (forcedIndex >= 0) {
-                if ((int)i == forcedIndex) {
-                    bestAdapter = cand; bestVram = vram; bestVendor = vid; bestName = nm; bestIsSw = isSw;
+                uint flags = NativeMemory.Read<uint>(descBuf + (nint)304);
+                bool isSw = (flags & 2u) != 0u;
+                long vram = (long)NativeMemory.Read<ulong>(descBuf + (nint)272);
+                uint vid = NativeMemory.Read<uint>(descBuf + (nint)256);
+                string nm = D3D12Com.ReadUtf16Z(descBuf, 128);
+
+                if (forcedIndex >= 0) {
+                    if ((int)i == forcedIndex) {
+                        bestAdapter = cand; bestVram = vram; bestVendor = vid; bestName = nm; bestIsSw = isSw;
+                    } else {
+                        D3D12Com.Release(ref cand);
+                    }
+                    continue;
+                }
+                if (isSw) {
+                    if (warpAdapter == (nint)0) { warpAdapter = cand; warpName = nm; warpVendor = vid; }
+                    else { D3D12Com.Release(ref cand); }
+                    continue;
+                }
+                if (!preferWarp && vram > bestVram) {
+                    if (bestAdapter != (nint)0) { D3D12Com.Release(ref bestAdapter); }
+                    bestAdapter = cand; bestVram = vram; bestVendor = vid; bestName = nm; bestIsSw = false;
                 } else {
                     D3D12Com.Release(ref cand);
                 }
-                continue;
             }
-            if (isSw) {
-                if (warpAdapter == (nint)0) { warpAdapter = cand; warpName = nm; warpVendor = vid; }
-                else { D3D12Com.Release(ref cand); }
-                continue;
-            }
-            if (!preferWarp && vram > bestVram) {
+            NativeMemory.Free(descBuf);
+            this.availableAdapterCount = count;
+
+            if (preferWarp || bestAdapter == (nint)0) {
                 if (bestAdapter != (nint)0) { D3D12Com.Release(ref bestAdapter); }
-                bestAdapter = cand; bestVram = vram; bestVendor = vid; bestName = nm; bestIsSw = false;
-            } else {
-                D3D12Com.Release(ref cand);
+                if (warpAdapter == (nint)0) { this.Dispose(); return false; }
+                bestAdapter = warpAdapter; bestName = warpName; bestVendor = warpVendor; bestVram = 0L; bestIsSw = true;
+                warpAdapter = (nint)0;
             }
-        }
-        NativeMemory.Free(descBuf);
-        this.availableAdapterCount = count;
+            if (warpAdapter != (nint)0) { D3D12Com.Release(ref warpAdapter); }
+            this.adapter = bestAdapter;
+            this.isSoftwareAdapter = bestIsSw;
 
-        if (preferWarp || bestAdapter == (nint)0) {
-            if (bestAdapter != (nint)0) { D3D12Com.Release(ref bestAdapter); }
-            if (warpAdapter == (nint)0) { this.Dispose(); return false; }
-            bestAdapter = warpAdapter; bestName = warpName; bestVendor = warpVendor; bestVram = 0L; bestIsSw = true;
-            warpAdapter = (nint)0;
+            // 创建 ID3D12Device（优先 Feature Level 12.0，回落 11.0）
+            nint dev = (nint)0;
+            hr = NativeMemory.Invoke<int>(D3D12Com.FnD3D12CreateDevice, this.adapter, FeatureLevel12_0, D3D12Com.IidD3D12Device, ref dev);
+            if (hr < 0 || dev == (nint)0) {
+                apiMaj = 11; apiMin = 0;
+                hr = NativeMemory.Invoke<int>(D3D12Com.FnD3D12CreateDevice, this.adapter, FeatureLevel11_0, D3D12Com.IidD3D12Device, ref dev);
+            }
+            if (hr < 0 || dev == (nint)0) { this.Dispose(); return false; }
+            this.device = dev;
         }
-        if (warpAdapter != (nint)0) { D3D12Com.Release(ref warpAdapter); }
-        this.adapter = bestAdapter;
-        this.isSoftwareAdapter = bestIsSw;
-
-        // 创建 ID3D12Device（优先 Feature Level 12.0，回落 11.0）
-        nint dev = (nint)0;
-        int apiMaj = 12;
-        int apiMin = 0;
-        hr = NativeMemory.Invoke<int>(D3D12Com.FnD3D12CreateDevice, this.adapter, FeatureLevel12_0, D3D12Com.IidD3D12Device, ref dev);
-        if (hr < 0 || dev == (nint)0) {
-            apiMaj = 11; apiMin = 0;
-            hr = NativeMemory.Invoke<int>(D3D12Com.FnD3D12CreateDevice, this.adapter, FeatureLevel11_0, D3D12Com.IidD3D12Device, ref dev);
-        }
-        if (hr < 0 || dev == (nint)0) { this.Dispose(); return false; }
-        this.device = dev;
 
         // 创建 DIRECT CommandQueue
         nint qDesc = NativeMemory.Alloc(16);

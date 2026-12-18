@@ -6,6 +6,8 @@ namespace Zan.Companion.Platform;
 // 无防火墙弹窗、跨平台原子文件信箱 IPC：
 // 副实例以“写 .tmp 临时文件 → 原子 File.Move 改名 .msg”投递命令，主实例轮询消费并自动剔除超过 TTL 的过期信封。
 public class CompanionIpcMailbox {
+    public const int MaxMessageBytes = 65536;
+    public const int MaxPollMessages = 256;
     private string mailboxDir;
     public long MessageTtlMs;
     private int sendSeq;
@@ -18,14 +20,25 @@ public class CompanionIpcMailbox {
 
     public string DirectoryPath { get { return this.mailboxDir; } }
 
+    private static bool HasNul(string s) {
+        if (s == null) { return false; }
+        for (int i = 0; i < s.Length; i = i + 1) {
+            if ((s[i] & 255) == 0) { return true; }
+        }
+        return false;
+    }
+
     // 投递一条原子 IPC 命令到目标信箱目录；返回是否投递成功。
     public bool SendCommand(string command, string payload, long nowMs) {
         if (this.mailboxDir == "" || command == null || command == "") { return false; }
+        string rawPay = payload != null ? payload : "";
+        if (CompanionIpcMailbox.HasNul(command) || CompanionIpcMailbox.HasNul(rawPay)) { return false; }
+        string cleanCmd = command.Replace("\r", " ").Replace("\n", " ");
+        string cleanPay = rawPay.Replace("\r", " ").Replace("\n", " ");
+        string body = Convert.ToString(nowMs) + "\n" + cleanCmd + "\n" + cleanPay;
+        if (body.Length > CompanionIpcMailbox.MaxMessageBytes) { return false; }
         Directory.CreateDirectory(this.mailboxDir);
         this.sendSeq = this.sendSeq + 1;
-        string cleanCmd = command.Replace("\r", " ").Replace("\n", " ");
-        string cleanPay = (payload != null ? payload : "").Replace("\r", " ").Replace("\n", " ");
-        string body = Convert.ToString(nowMs) + "\n" + cleanCmd + "\n" + cleanPay;
 
         string stem = "ipc_" + Convert.ToString(nowMs) + "_" + Convert.ToString(this.sendSeq);
         string tmpPath = Path.Combine(this.mailboxDir, stem + ".tmp");
@@ -36,7 +49,7 @@ public class CompanionIpcMailbox {
         return true;
     }
 
-    // 轮询并消费全部未过期的 .msg 命令信封（消费后立刻删除文件，超时信封静默清理）。
+    // 轮询并消费全部未过期的 .msg 命令信封（消费后立刻删除文件，超大或超时信封静默清理）。
     public List<IpcCommandMessage> PollCommands(long nowMs) {
         List<IpcCommandMessage> result = new List<IpcCommandMessage>();
         if (this.mailboxDir == "" || !Directory.Exists(this.mailboxDir)) { return result; }
@@ -51,11 +64,16 @@ public class CompanionIpcMailbox {
                 }
             }
         }
-        for (int i = 0; i < files.Count; i = i + 1) {
+        for (int i = 0; i < files.Count && result.Count < CompanionIpcMailbox.MaxPollMessages; i = i + 1) {
             string path = files[i];
             if (!path.EndsWith(".msg")) { continue; }
             string raw = "";
             if (File.Exists(path)) {
+                long fsz = File.GetSize64(path);
+                if (fsz < 0L || fsz > (long)CompanionIpcMailbox.MaxMessageBytes) {
+                    File.Delete(path);
+                    continue;
+                }
                 raw = File.ReadAllText(path);
                 File.Delete(path);
             }

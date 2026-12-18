@@ -1,0 +1,253 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using Zan.Usb;
+
+namespace Zan.Usb.Hid;
+
+// 跨平台原生 HID 传输实现（macOS IOKit + Linux /dev/hidraw + Windows hid.dll/kernel32）。
+public class PlatformHidTransport : IHidTransport {
+    private object sync = new object();
+    private bool open = false;
+    private int posixFd = -1;
+    private nint winHandle = (nint)0;
+
+    public string TransportName() {
+#if MACOS
+        return "macOS.IOKit.HID";
+#elif LINUX
+        return "Linux.hidraw";
+#elif WINDOWS
+        return "Windows.HID";
+#else
+        return "Unsupported.HID";
+#endif
+    }
+
+    public List<UsbDeviceInfo> Enumerate(int vendorId = 0, int productId = 0) {
+        List<UsbDeviceInfo> devices = new List<UsbDeviceInfo>();
+#if LINUX
+        try {
+            List<string> files = Directory.GetFiles("/dev");
+            for (int i = 0; i < files.Count; i = i + 1) {
+                if (files[i].StartsWith("/dev/hidraw")) {
+                    devices.Add(new UsbDeviceInfo(vendorId, productId, files[i], "", "HIDRaw Device"));
+                }
+            }
+        } catch { }
+#elif MACOS
+        nint iokit = Interop.Load("/System/Library/Frameworks/IOKit.framework/IOKit");
+        if (iokit != (nint)0) {
+            nint fnCreate = Interop.Symbol(iokit, "IOHIDManagerCreate");
+            nint fnMatch = Interop.Symbol(iokit, "IOHIDManagerSetDeviceMatching");
+            nint fnOpen = Interop.Symbol(iokit, "IOHIDManagerOpen");
+            nint fnClose = Interop.Symbol(iokit, "IOHIDManagerClose");
+            nint cf = Interop.Load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
+            nint fnRelease = cf != (nint)0 ? Interop.Symbol(cf, "CFRelease") : (nint)0;
+            if (fnCreate != (nint)0 && fnOpen != (nint)0) {
+                nint mgr = NativeMemory.InvokeWithCC<nint>("c", fnCreate, (nint)0, 0);
+                if (mgr != (nint)0) {
+                    if (fnMatch != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnMatch, mgr, (nint)0); }
+                    NativeMemory.InvokeWithCC<int>("c", fnOpen, mgr, 0);
+                    if (fnClose != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnClose, mgr, 0); }
+                    if (fnRelease != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnRelease, mgr); }
+                }
+            }
+        }
+#endif
+        return devices;
+    }
+
+    public bool Open(string devicePath) {
+        if (devicePath == null || devicePath.Length == 0) {
+            throw new UsbException(UsbError.InvalidArgument, "Device path cannot be empty.");
+        }
+        lock (this.sync) {
+            if (this.open) { throw new UsbException(UsbError.AlreadyOpen, "HID device already open."); }
+#if LINUX
+            nint libc = Interop.Load("libc.so.6");
+            if (libc == (nint)0) { return false; }
+            nint fnOpen = Interop.Symbol(libc, "open");
+            if (fnOpen == (nint)0) { return false; }
+            nint p = Marshal.StringToHGlobalUtf8(devicePath);
+            int fd = NativeMemory.InvokeWithCC<int>("c", fnOpen, p, 2 | 0x0800, 0); // O_RDWR | O_NONBLOCK
+            Marshal.FreeHGlobal(p);
+            if (fd < 0) { return false; }
+            this.posixFd = fd;
+            this.open = true;
+            return true;
+#elif WINDOWS
+            nint k32 = Interop.Load("kernel32.dll");
+            if (k32 == (nint)0) { return false; }
+            nint fnCreate = Interop.Symbol(k32, "CreateFileA");
+            if (fnCreate == (nint)0) { return false; }
+            nint p = Marshal.StringToHGlobalUtf8(devicePath);
+            nint h = NativeMemory.InvokeWithCC<nint>("c", fnCreate, p, unchecked((int)0xC0000000), 3, (nint)0, 3, 0, (nint)0);
+            Marshal.FreeHGlobal(p);
+            if (h == (nint)0 || h == (nint)(-1)) { return false; }
+            this.winHandle = h;
+            this.open = true;
+            return true;
+#else
+            return false;
+#endif
+        }
+    }
+
+    public void Close() {
+        lock (this.sync) {
+            if (!this.open) { return; }
+#if LINUX
+            if (this.posixFd >= 0) {
+                nint libc = Interop.Load("libc.so.6");
+                if (libc != (nint)0) {
+                    nint fnClose = Interop.Symbol(libc, "close");
+                    if (fnClose != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnClose, this.posixFd); }
+                }
+                this.posixFd = -1;
+            }
+#elif WINDOWS
+            if (this.winHandle != (nint)0) {
+                nint k32 = Interop.Load("kernel32.dll");
+                if (k32 != (nint)0) {
+                    nint fnClose = Interop.Symbol(k32, "CloseHandle");
+                    if (fnClose != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnClose, this.winHandle); }
+                }
+                this.winHandle = (nint)0;
+            }
+#endif
+            this.open = false;
+        }
+    }
+
+    public bool IsOpen() {
+        lock (this.sync) { return this.open; }
+    }
+
+    public int WriteReport(byte reportId, byte[] payload) {
+        lock (this.sync) {
+            if (!this.open) { throw new UsbException(UsbError.NotOpen, "HID device is not open."); }
+            int pLen = payload != null ? payload.Length : 0;
+            int total = 1 + pLen;
+            nint buf = NativeMemory.Alloc(total);
+            Marshal.WriteByte(buf, reportId);
+            if (pLen > 0) { NativeMemory.Copy(buf + 1, (nint)payload, pLen); }
+            int wrote = 0;
+#if LINUX
+            nint libc = Interop.Load("libc.so.6");
+            if (libc != (nint)0) {
+                nint fnWrite = Interop.Symbol(libc, "write");
+                if (fnWrite != (nint)0) {
+                    long rc = NativeMemory.InvokeWithCC<long>("c", fnWrite, this.posixFd, buf, (long)total);
+                    wrote = rc > 0 ? (int)rc : 0;
+                }
+            }
+#elif WINDOWS
+            nint k32 = Interop.Load("kernel32.dll");
+            if (k32 != (nint)0) {
+                nint fnWrite = Interop.Symbol(k32, "WriteFile");
+                if (fnWrite != (nint)0) {
+                    nint outLen = NativeMemory.Alloc(4);
+                    Marshal.WriteInt32(outLen, 0);
+                    int ok = NativeMemory.InvokeWithCC<int>("c", fnWrite, this.winHandle, buf, total, outLen, (nint)0);
+                    wrote = ok != 0 ? Marshal.ReadInt32(outLen) : 0;
+                    NativeMemory.Free(outLen);
+                }
+            }
+#endif
+            NativeMemory.Free(buf);
+            return wrote;
+        }
+    }
+
+    public byte[] ReadReport(int maxBytes, int timeoutMs) {
+        lock (this.sync) {
+            if (!this.open) { throw new UsbException(UsbError.NotOpen, "HID device is not open."); }
+            int cap = maxBytes > 0 ? maxBytes : 64;
+#if LINUX
+            nint libc = Interop.Load("libc.so.6");
+            if (libc == (nint)0) { return new byte[0]; }
+            nint fnPoll = Interop.Symbol(libc, "poll");
+            nint fnRead = Interop.Symbol(libc, "read");
+            if (fnRead == (nint)0) { return new byte[0]; }
+            if (fnPoll != (nint)0 && timeoutMs > 0) {
+                nint pfd = NativeMemory.Alloc(8);
+                Marshal.WriteInt32(pfd, this.posixFd);
+                Marshal.WriteInt16(pfd + 4, (short)1);
+                Marshal.WriteInt16(pfd + 6, (short)0);
+                int prc = NativeMemory.InvokeWithCC<int>("c", fnPoll, pfd, 1, timeoutMs);
+                NativeMemory.Free(pfd);
+                if (prc <= 0) { return new byte[0]; }
+            }
+            nint buf = NativeMemory.Alloc(cap);
+            long got = NativeMemory.InvokeWithCC<long>("c", fnRead, this.posixFd, buf, (long)cap);
+            byte[] res = new byte[got > 0 ? (int)got : 0];
+            if (got > 0) { NativeMemory.Copy((nint)res, buf, (int)got); }
+            NativeMemory.Free(buf);
+            return res;
+#elif WINDOWS
+            nint k32 = Interop.Load("kernel32.dll");
+            if (k32 == (nint)0) { return new byte[0]; }
+            nint fnRead = Interop.Symbol(k32, "ReadFile");
+            if (fnRead == (nint)0) { return new byte[0]; }
+            nint buf = NativeMemory.Alloc(cap);
+            nint outLen = NativeMemory.Alloc(4);
+            Marshal.WriteInt32(outLen, 0);
+            int ok = NativeMemory.InvokeWithCC<int>("c", fnRead, this.winHandle, buf, cap, outLen, (nint)0);
+            int got = ok != 0 ? Marshal.ReadInt32(outLen) : 0;
+            byte[] res = new byte[got > 0 ? got : 0];
+            if (got > 0) { NativeMemory.Copy((nint)res, buf, got); }
+            NativeMemory.Free(outLen);
+            NativeMemory.Free(buf);
+            return res;
+#else
+            return new byte[0];
+#endif
+        }
+    }
+
+    public bool SendFeatureReport(byte reportId, byte[] payload) {
+        lock (this.sync) {
+            if (!this.open) { throw new UsbException(UsbError.NotOpen, "HID device is not open."); }
+#if WINDOWS
+            nint hid = Interop.Load("hid.dll");
+            if (hid == (nint)0) { return false; }
+            nint fnSet = Interop.Symbol(hid, "HidD_SetFeature");
+            if (fnSet == (nint)0) { return false; }
+            int pLen = payload != null ? payload.Length : 0;
+            nint buf = NativeMemory.Alloc(1 + pLen);
+            Marshal.WriteByte(buf, reportId);
+            if (pLen > 0) { NativeMemory.Copy(buf + 1, (nint)payload, pLen); }
+            int ok = NativeMemory.InvokeWithCC<int>("c", fnSet, this.winHandle, buf, 1 + pLen);
+            NativeMemory.Free(buf);
+            return ok != 0;
+#else
+            return false;
+#endif
+        }
+    }
+
+    public byte[] GetFeatureReport(byte reportId, int maxBytes) {
+        lock (this.sync) {
+            if (!this.open) { throw new UsbException(UsbError.NotOpen, "HID device is not open."); }
+#if WINDOWS
+            nint hid = Interop.Load("hid.dll");
+            if (hid == (nint)0) { return new byte[0]; }
+            nint fnGet = Interop.Symbol(hid, "HidD_GetFeature");
+            if (fnGet == (nint)0) { return new byte[0]; }
+            int cap = maxBytes > 1 ? maxBytes : 64;
+            nint buf = NativeMemory.Alloc(cap);
+            NativeMemory.Fill(buf, 0, cap);
+            Marshal.WriteByte(buf, reportId);
+            int ok = NativeMemory.InvokeWithCC<int>("c", fnGet, this.winHandle, buf, cap);
+            byte[] res = new byte[ok != 0 ? cap : 0];
+            if (ok != 0) { NativeMemory.Copy((nint)res, buf, cap); }
+            NativeMemory.Free(buf);
+            return res;
+#else
+            return new byte[0];
+#endif
+        }
+    }
+}

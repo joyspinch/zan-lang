@@ -219,6 +219,8 @@ public sealed class UniversalRenderer3D {
     public const int VertexStrideBytes = 48; // pos(12) + normal(12) + uv(8) + color(16)
     public const int DeviceIndexAuto = -1;
     public const int DeviceIndexSoftwareWarp = -2;
+    private const int FastMeshCap = 4096;
+    private const int FastCpuTexCap = 1024;
 
     private bool ready;
     private int width;
@@ -233,6 +235,7 @@ public sealed class UniversalRenderer3D {
     private VulkanRasterPipeline3D vkPipe;
     private VulkanSwapchain3D vkSwap;
     private D3D12Device3D d3dDev;
+    private nint sharedNativeDevice;
     private D3D12RasterPipeline3D d3dPipe;
     private D3D12Swapchain3D d3dSwap;
     private MetalDevice3D mtlDev;
@@ -266,7 +269,9 @@ public sealed class UniversalRenderer3D {
     private ulong nativeBitmapSerial;
 
     private Dictionary<long, UniversalMeshEntry3D> meshes;
+    private UniversalMeshEntry3D[] fastMeshes;
     private Dictionary<long, UniversalCpuTex3D> cpuTextures;
+    private UniversalCpuTex3D[] fastCpuTex;
     private long nextMeshHandle = 1L;
     private long nextCpuTexHandle = 1L;
 
@@ -276,7 +281,25 @@ public sealed class UniversalRenderer3D {
         this.activeVendorName = "Unknown";
         this.activeTier = RenderDeviceTier3D.Software;
         this.meshes = new Dictionary<long, UniversalMeshEntry3D>();
+        this.fastMeshes = new UniversalMeshEntry3D[FastMeshCap];
         this.cpuTextures = new Dictionary<long, UniversalCpuTex3D>();
+        this.fastCpuTex = new UniversalCpuTex3D[FastCpuTexCap];
+    }
+
+    [AlwaysInline]
+    private UniversalMeshEntry3D ResolveMesh(long handle) {
+        if (handle <= 0L) { return null; }
+        if (handle < (long)FastMeshCap && this.fastMeshes != null) { return this.fastMeshes[(int)handle]; }
+        UniversalMeshEntry3D e;
+        return (this.meshes != null && this.meshes.TryGetValue(handle, out e)) ? e : null;
+    }
+
+    [AlwaysInline]
+    private UniversalCpuTex3D ResolveCpuTex(long handle) {
+        if (handle <= 0L) { return null; }
+        if (handle < (long)FastCpuTexCap && this.fastCpuTex != null) { return this.fastCpuTex[(int)handle]; }
+        UniversalCpuTex3D ct;
+        return (this.cpuTextures != null && this.cpuTextures.TryGetValue(handle, out ct)) ? ct : null;
     }
 
     public bool IsReady { get { return this.ready; } }
@@ -465,6 +488,11 @@ public sealed class UniversalRenderer3D {
 #endif
     }
 
+    // 注入与 2D GUI 后端共享的原生 GPU 设备句柄（MTLDevice / ID3D12Device），打通 3D->2D 零拷贝纹理合成。
+    public void SetSharedNativeDevice(nint nativeDevice) {
+        this.sharedNativeDevice = nativeDevice;
+    }
+
     // 自动按当前平台与硬件探测并初始化最优 3D 渲染后端（任何环境均可成功就绪，永不因无 GPU 失败）。
     public bool InitializeAuto(int targetWidth, int targetHeight) {
         if (targetWidth <= 0 || targetHeight <= 0) { return false; }
@@ -473,6 +501,9 @@ public sealed class UniversalRenderer3D {
         if (this.InitializeBackend(GpuBackendKind3D.Vulkan, targetWidth, targetHeight, DeviceIndexAuto)) { return true; }
         return this.InitializeBackend(GpuBackendKind3D.Software, targetWidth, targetHeight, DeviceIndexAuto);
 #elif WINDOWS
+        if (this.sharedNativeDevice != (nint)0) {
+            if (this.InitializeBackend(GpuBackendKind3D.Direct3D12, targetWidth, targetHeight, DeviceIndexAuto)) { return true; }
+        }
         if (this.InitializeBackend(GpuBackendKind3D.Vulkan, targetWidth, targetHeight, DeviceIndexAuto)) { return true; }
         if (this.InitializeBackend(GpuBackendKind3D.Direct3D12, targetWidth, targetHeight, DeviceIndexAuto)) { return true; }
         if (this.InitializeBackend(GpuBackendKind3D.DesktopGl33, targetWidth, targetHeight, DeviceIndexAuto)) { return true; }
@@ -523,6 +554,9 @@ public sealed class UniversalRenderer3D {
                 ok = dd.InitializeWarpSoftware();
             } else if (deviceIndex >= 0) {
                 ok = dd.InitializeByAdapterIndex(deviceIndex);
+            } else if (this.sharedNativeDevice != (nint)0) {
+                ok = dd.InitializeWithSharedDevice(this.sharedNativeDevice);
+                if (!ok) { ok = dd.Initialize(); }
             } else {
                 ok = dd.Initialize();
             }
@@ -544,7 +578,11 @@ public sealed class UniversalRenderer3D {
 
         if (backend == GpuBackendKind3D.Metal) {
             MetalDevice3D md = new MetalDevice3D();
-            if (!md.Initialize()) { md.Dispose(); return false; }
+            bool ok = this.sharedNativeDevice != (nint)0
+                ? md.InitializeWithSharedDevice(this.sharedNativeDevice)
+                : md.Initialize();
+            if (!ok && this.sharedNativeDevice != (nint)0) { ok = md.Initialize(); }
+            if (!ok) { md.Dispose(); return false; }
             MetalRasterPipeline3D mp = new MetalRasterPipeline3D(md);
             if (!mp.Initialize(targetWidth, targetHeight)) { mp.Dispose(); md.Dispose(); return false; }
             this.mtlDev = md;
@@ -628,6 +666,9 @@ public sealed class UniversalRenderer3D {
             ct.AvgG = (int)(sg / total);
             ct.AvgB = (int)(sb / total);
             this.cpuTextures[ct.Handle] = ct;
+            if (ct.Handle > 0L && ct.Handle < (long)FastCpuTexCap && this.fastCpuTex != null) {
+                this.fastCpuTex[(int)ct.Handle] = ct;
+            }
             return ct.Handle;
         }
         return 0L;
@@ -645,6 +686,9 @@ public sealed class UniversalRenderer3D {
             this.glPipe.DestroyTexture(texHandle);
         } else if (this.activeBackend == GpuBackendKind3D.Software && this.cpuTextures != null) {
             this.cpuTextures.Remove(texHandle);
+            if (texHandle > 0L && texHandle < (long)FastCpuTexCap && this.fastCpuTex != null) {
+                this.fastCpuTex[(int)texHandle] = null;
+            }
         }
     }
 
@@ -710,13 +754,19 @@ public sealed class UniversalRenderer3D {
         entry.Handle = this.nextMeshHandle;
         this.nextMeshHandle = this.nextMeshHandle + 1L;
         this.meshes[entry.Handle] = entry;
+        if (entry.Handle > 0L && entry.Handle < (long)FastMeshCap && this.fastMeshes != null) {
+            this.fastMeshes[(int)entry.Handle] = entry;
+        }
         return entry.Handle;
     }
 
     public void DestroyMesh(long meshHandle) {
-        UniversalMeshEntry3D entry;
-        if (this.meshes == null || !this.meshes.TryGetValue(meshHandle, out entry) || entry == null) { return; }
+        UniversalMeshEntry3D entry = this.ResolveMesh(meshHandle);
+        if (entry == null) { return; }
         this.meshes.Remove(meshHandle);
+        if (meshHandle > 0L && meshHandle < (long)FastMeshCap && this.fastMeshes != null) {
+            this.fastMeshes[(int)meshHandle] = null;
+        }
         this.FreeMeshResources(entry);
     }
 
@@ -827,7 +877,8 @@ public sealed class UniversalRenderer3D {
             UniversalDrawItem3D u = items[i];
             if (u == null) { continue; }
             if (e == null || e.Handle != u.MeshHandle) {
-                if (!this.meshes.TryGetValue(u.MeshHandle, out e) || e == null) { continue; }
+                e = this.ResolveMesh(u.MeshHandle);
+                if (e == null) { continue; }
             }
             float[] mdl = (u.ModelColMajor != null && u.ModelColMajor.Length >= 16) ? u.ModelColMajor : l.ModelColMajor;
             if (this.CullMesh(e, mdl)) { continue; }
@@ -862,7 +913,8 @@ public sealed class UniversalRenderer3D {
             UniversalDrawItem3D u = items[i];
             if (u == null) { continue; }
             if (e == null || e.Handle != u.MeshHandle) {
-                if (!this.meshes.TryGetValue(u.MeshHandle, out e) || e == null) { continue; }
+                e = this.ResolveMesh(u.MeshHandle);
+                if (e == null) { continue; }
             }
             float[] mdl = (u.ModelColMajor != null && u.ModelColMajor.Length >= 16) ? u.ModelColMajor : l.ModelColMajor;
             if (this.CullMesh(e, mdl)) { continue; }
@@ -901,7 +953,8 @@ public sealed class UniversalRenderer3D {
             UniversalDrawItem3D u = items[i];
             if (u == null) { continue; }
             if (e == null || e.Handle != u.MeshHandle) {
-                if (!this.meshes.TryGetValue(u.MeshHandle, out e) || e == null) { continue; }
+                e = this.ResolveMesh(u.MeshHandle);
+                if (e == null) { continue; }
             }
             float[] mdl = (u.ModelColMajor != null && u.ModelColMajor.Length >= 16) ? u.ModelColMajor : l.ModelColMajor;
             if (this.CullMesh(e, mdl)) { continue; }
@@ -951,7 +1004,8 @@ public sealed class UniversalRenderer3D {
             UniversalDrawItem3D u = items[i];
             if (u == null) { continue; }
             if (e == null || e.Handle != u.MeshHandle) {
-                if (!this.meshes.TryGetValue(u.MeshHandle, out e) || e == null) { continue; }
+                e = this.ResolveMesh(u.MeshHandle);
+                if (e == null) { continue; }
             }
             float[] model = u.ModelColMajor != null && u.ModelColMajor.Length >= 16 ? u.ModelColMajor : l.ModelColMajor;
             if (this.CullMesh(e, model)) { continue; }
@@ -979,7 +1033,8 @@ public sealed class UniversalRenderer3D {
             UniversalDrawItem3D u = items[i];
             if (u == null) { continue; }
             if (e == null || e.Handle != u.MeshHandle) {
-                if (!this.meshes.TryGetValue(u.MeshHandle, out e) || e == null) { continue; }
+                e = this.ResolveMesh(u.MeshHandle);
+                if (e == null) { continue; }
             }
             float[] mdl = (u.ModelColMajor != null && u.ModelColMajor.Length >= 16) ? u.ModelColMajor : l.ModelColMajor;
             if (this.CullMesh(e, mdl)) { continue; }
@@ -992,8 +1047,8 @@ public sealed class UniversalRenderer3D {
                 }
             }
             float tr = u.AlbedoR; float tg = u.AlbedoG; float tb = u.AlbedoB;
-            UniversalCpuTex3D ct;
-            if (u.TextureHandle != 0L && this.cpuTextures != null && this.cpuTextures.TryGetValue(u.TextureHandle, out ct) && ct != null) {
+            UniversalCpuTex3D ct = this.ResolveCpuTex(u.TextureHandle);
+            if (ct != null) {
                 tr = tr * ((float)ct.AvgR / 255.0f);
                 tg = tg * ((float)ct.AvgG / 255.0f);
                 tb = tb * ((float)ct.AvgB / 255.0f);

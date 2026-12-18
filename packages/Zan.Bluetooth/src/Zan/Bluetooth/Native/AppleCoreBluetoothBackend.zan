@@ -1,0 +1,793 @@
+#if APPLE
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading;
+using Zan.Bluetooth;
+using Zan.Bluetooth.Ble;
+
+namespace Zan.Bluetooth.Native;
+
+// macOS / iOS 纯 Zan CoreBluetooth 后端（动态加载 libobjc / CoreBluetooth / Foundation / libdispatch，
+// 通过 objc_allocateClassPair 注册 CBCentralManagerDelegate + CBPeripheralDelegate，零 C/C++ 胶水）。
+public class AppleCoreBluetoothBackend : IBluetoothBackend {
+    private static object sync = new object();
+    private static bool loaded = false;
+    private static bool initOk = false;
+
+    private static nint objcLib = (nint)0;
+    private static nint sysLib = (nint)0;
+    private static nint foundationLib = (nint)0;
+    private static nint cbLib = (nint)0;
+
+    private static nint fnGetClass = (nint)0;
+    private static nint fnSel = (nint)0;
+    private static nint fnSend = (nint)0;
+    private static nint fnAllocClass = (nint)0;
+    private static nint fnAddMethod = (nint)0;
+    private static nint fnRegClass = (nint)0;
+    private static nint fnDispatchQueueCreate = (nint)0;
+
+    private static nint delegateCls = (nint)0;
+    private static nint delegateObj = (nint)0;
+    private static nint queueObj = (nint)0;
+    private static nint centralObj = (nint)0;
+
+    private static int cbState = 0; // CBManagerState: 0=Unknown,1=Resetting,2=Unsupported,3=Unauthorized,4=PoweredOff,5=PoweredOn
+    private static bool stateReady = false;
+    private static bool scanning = false;
+    private static Action<BleDeviceInfo> scanCallback;
+
+    private static Dict<string, nint> peripherals = new Dict<string, nint>();
+    private static Dict<string, bool> connectedSet = new Dict<string, bool>();
+    private static Dict<string, Action<string>> disconnectCallbacks = new Dict<string, Action<string>>();
+    private static Dict<string, Action<BleNotificationEvent>> notifyCallbacks = new Dict<string, Action<BleNotificationEvent>>();
+
+    // 同步等待槽位（由 GCD 串行队列回调写入并置 done）
+    private static bool connectDone = false;
+    private static bool connectOk = false;
+    private static string connectTargetId = "";
+
+    private static bool discoverDone = false;
+    private static string discoverTargetId = "";
+    private static int pendingCharServices = 0;
+
+    private static bool readDone = false;
+    private static bool readOk = false;
+    private static byte[] readValue = new byte[0];
+    private static string readKey = "";
+
+    private static bool writeDone = false;
+    private static bool writeOk = false;
+    private static string writeKey = "";
+
+    private static bool notifyDone = false;
+    private static bool notifyOk = false;
+    private static string notifyKey = "";
+
+    private static bool rssiDone = false;
+    private static bool rssiOk = false;
+    private static int rssiValue = -127;
+
+    private static nint Cls(string name) {
+        if (AppleCoreBluetoothBackend.fnGetClass == (nint)0) { return (nint)0; }
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.InvokeWithCC<nint>("c", AppleCoreBluetoothBackend.fnGetClass, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private static nint Sel(string name) {
+        if (AppleCoreBluetoothBackend.fnSel == (nint)0) { return (nint)0; }
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.InvokeWithCC<nint>("c", AppleCoreBluetoothBackend.fnSel, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private static nint Msg0(nint obj, string sel) {
+        if (obj == (nint)0 || AppleCoreBluetoothBackend.fnSend == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", AppleCoreBluetoothBackend.fnSend, obj, AppleCoreBluetoothBackend.Sel(sel));
+    }
+
+    private static nint Msg1(nint obj, string sel, nint a0) {
+        if (obj == (nint)0 || AppleCoreBluetoothBackend.fnSend == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", AppleCoreBluetoothBackend.fnSend, obj, AppleCoreBluetoothBackend.Sel(sel), a0);
+    }
+
+    private static nint Msg2(nint obj, string sel, nint a0, nint a1) {
+        if (obj == (nint)0 || AppleCoreBluetoothBackend.fnSend == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", AppleCoreBluetoothBackend.fnSend, obj, AppleCoreBluetoothBackend.Sel(sel), a0, a1);
+    }
+
+    private static nint Msg3(nint obj, string sel, nint a0, nint a1, nint a2) {
+        if (obj == (nint)0 || AppleCoreBluetoothBackend.fnSend == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", AppleCoreBluetoothBackend.fnSend, obj, AppleCoreBluetoothBackend.Sel(sel), a0, a1, a2);
+    }
+
+    private static nint NsString(string text) {
+        nint cls = AppleCoreBluetoothBackend.Cls("NSString");
+        if (cls == (nint)0) { return (nint)0; }
+        nint utf8 = Marshal.StringToHGlobalUtf8(text != null ? text : "");
+        if (utf8 == (nint)0) { return (nint)0; }
+        try { return AppleCoreBluetoothBackend.Msg1(cls, "stringWithUTF8String:", utf8); }
+        finally { Marshal.FreeHGlobal(utf8); }
+    }
+
+    private static string ReadNsString(nint nsStr) {
+        if (nsStr == (nint)0) { return ""; }
+        nint cstr = AppleCoreBluetoothBackend.Msg0(nsStr, "UTF8String");
+        if (cstr == (nint)0) { return ""; }
+        string s = Marshal.PtrToStringUtf8(cstr);
+        return s != null ? s : "";
+    }
+
+    private static byte[] ReadNsData(nint nsData) {
+        if (nsData == (nint)0) { return new byte[0]; }
+        long len = (long)AppleCoreBluetoothBackend.Msg0(nsData, "length");
+        if (len <= 0L || len > 65536L) { return new byte[0]; }
+        nint ptr = AppleCoreBluetoothBackend.Msg0(nsData, "bytes");
+        if (ptr == (nint)0) { return new byte[0]; }
+        byte[] buf = new byte[(int)len];
+        NativeMemory.Copy((nint)buf, ptr, (int)len);
+        return buf;
+    }
+
+    private static nint MakeNsData(byte[] data) {
+        nint cls = AppleCoreBluetoothBackend.Cls("NSData");
+        if (cls == (nint)0) { return (nint)0; }
+        if (data == null || data.Length == 0) {
+            return AppleCoreBluetoothBackend.Msg0(cls, "data");
+        }
+        return AppleCoreBluetoothBackend.Msg2(cls, "dataWithBytes:length:", (nint)data, (nint)data.Length);
+    }
+
+    private static string ReadCbUuid(nint cbUuid) {
+        if (cbUuid == (nint)0) { return ""; }
+        string raw = AppleCoreBluetoothBackend.ReadNsString(AppleCoreBluetoothBackend.Msg0(cbUuid, "UUIDString"));
+        string norm = BluetoothUuid.Normalize(raw);
+        return norm.Length > 0 ? norm : raw;
+    }
+
+    private static string PeripheralId(nint peripheral) {
+        if (peripheral == (nint)0) { return ""; }
+        nint uuid = AppleCoreBluetoothBackend.Msg0(peripheral, "identifier");
+        if (uuid == (nint)0) { return ""; }
+        return AppleCoreBluetoothBackend.ReadNsString(AppleCoreBluetoothBackend.Msg0(uuid, "UUIDString"));
+    }
+
+    private static void AddMethod(nint cls, string selector, nint fn, string sig) {
+        nint types = Marshal.StringToHGlobalUtf8(sig);
+        if (types == (nint)0) { return; }
+        try {
+            NativeMemory.InvokeWithCC<int>("c", AppleCoreBluetoothBackend.fnAddMethod, cls, AppleCoreBluetoothBackend.Sel(selector), fn, types);
+        } finally {
+            Marshal.FreeHGlobal(types);
+        }
+    }
+
+    private static bool EnsureLoaded() {
+        lock (AppleCoreBluetoothBackend.sync) {
+            if (AppleCoreBluetoothBackend.loaded) { return AppleCoreBluetoothBackend.initOk; }
+            AppleCoreBluetoothBackend.loaded = true;
+
+            AppleCoreBluetoothBackend.objcLib = Interop.Load("/usr/lib/libobjc.A.dylib");
+            AppleCoreBluetoothBackend.sysLib = Interop.Load("/usr/lib/libSystem.B.dylib");
+            AppleCoreBluetoothBackend.foundationLib = Interop.Load("/System/Library/Frameworks/Foundation.framework/Foundation");
+            AppleCoreBluetoothBackend.cbLib = Interop.Load("/System/Library/Frameworks/CoreBluetooth.framework/CoreBluetooth");
+            if (AppleCoreBluetoothBackend.objcLib == (nint)0 || AppleCoreBluetoothBackend.cbLib == (nint)0) {
+                return false;
+            }
+
+            AppleCoreBluetoothBackend.fnGetClass = Interop.Symbol(AppleCoreBluetoothBackend.objcLib, "objc_getClass");
+            AppleCoreBluetoothBackend.fnSel = Interop.Symbol(AppleCoreBluetoothBackend.objcLib, "sel_registerName");
+            AppleCoreBluetoothBackend.fnSend = Interop.Symbol(AppleCoreBluetoothBackend.objcLib, "objc_msgSend");
+            AppleCoreBluetoothBackend.fnAllocClass = Interop.Symbol(AppleCoreBluetoothBackend.objcLib, "objc_allocateClassPair");
+            AppleCoreBluetoothBackend.fnAddMethod = Interop.Symbol(AppleCoreBluetoothBackend.objcLib, "class_addMethod");
+            AppleCoreBluetoothBackend.fnRegClass = Interop.Symbol(AppleCoreBluetoothBackend.objcLib, "objc_registerClassPair");
+            if (AppleCoreBluetoothBackend.sysLib != (nint)0) {
+                AppleCoreBluetoothBackend.fnDispatchQueueCreate = Interop.Symbol(AppleCoreBluetoothBackend.sysLib, "dispatch_queue_create");
+            }
+            if (AppleCoreBluetoothBackend.fnSend == (nint)0 || AppleCoreBluetoothBackend.fnAllocClass == (nint)0) {
+                return false;
+            }
+
+            nint nsObj = AppleCoreBluetoothBackend.Cls("NSObject");
+            nint cbMgrCls = AppleCoreBluetoothBackend.Cls("CBCentralManager");
+            if (nsObj == (nint)0 || cbMgrCls == (nint)0) { return false; }
+
+            nint clsName = Marshal.StringToHGlobalUtf8("ZanCbCentralDelegate");
+            AppleCoreBluetoothBackend.delegateCls = NativeMemory.InvokeWithCC<nint>("c", AppleCoreBluetoothBackend.fnAllocClass, nsObj, clsName, 0L);
+            Marshal.FreeHGlobal(clsName);
+            if (AppleCoreBluetoothBackend.delegateCls == (nint)0) {
+                AppleCoreBluetoothBackend.delegateCls = AppleCoreBluetoothBackend.Cls("ZanCbCentralDelegate");
+            } else {
+                AppleCoreBluetoothBackend.AddMethod(AppleCoreBluetoothBackend.delegateCls, "centralManagerDidUpdateState:", NativeMemory.FunctionPointer(AppleCoreBluetoothBackend.OnCentralState), "v@:@");
+                AppleCoreBluetoothBackend.AddMethod(AppleCoreBluetoothBackend.delegateCls, "centralManager:didDiscoverPeripheral:advertisementData:RSSI:", NativeMemory.FunctionPointer(AppleCoreBluetoothBackend.OnDiscoverPeripheral), "v@:@@@@");
+                AppleCoreBluetoothBackend.AddMethod(AppleCoreBluetoothBackend.delegateCls, "centralManager:didConnectPeripheral:", NativeMemory.FunctionPointer(AppleCoreBluetoothBackend.OnConnectPeripheral), "v@:@@");
+                AppleCoreBluetoothBackend.AddMethod(AppleCoreBluetoothBackend.delegateCls, "centralManager:didFailToConnectPeripheral:error:", NativeMemory.FunctionPointer(AppleCoreBluetoothBackend.OnFailConnectPeripheral), "v@:@@@");
+                AppleCoreBluetoothBackend.AddMethod(AppleCoreBluetoothBackend.delegateCls, "centralManager:didDisconnectPeripheral:error:", NativeMemory.FunctionPointer(AppleCoreBluetoothBackend.OnDisconnectPeripheral), "v@:@@@");
+                AppleCoreBluetoothBackend.AddMethod(AppleCoreBluetoothBackend.delegateCls, "peripheral:didDiscoverServices:", NativeMemory.FunctionPointer(AppleCoreBluetoothBackend.OnDiscoverServices), "v@:@@");
+                AppleCoreBluetoothBackend.AddMethod(AppleCoreBluetoothBackend.delegateCls, "peripheral:didDiscoverCharacteristicsForService:error:", NativeMemory.FunctionPointer(AppleCoreBluetoothBackend.OnDiscoverCharacteristics), "v@:@@@");
+                AppleCoreBluetoothBackend.AddMethod(AppleCoreBluetoothBackend.delegateCls, "peripheral:didUpdateValueForCharacteristic:error:", NativeMemory.FunctionPointer(AppleCoreBluetoothBackend.OnUpdateValue), "v@:@@@");
+                AppleCoreBluetoothBackend.AddMethod(AppleCoreBluetoothBackend.delegateCls, "peripheral:didWriteValueForCharacteristic:error:", NativeMemory.FunctionPointer(AppleCoreBluetoothBackend.OnWriteValue), "v@:@@@");
+                AppleCoreBluetoothBackend.AddMethod(AppleCoreBluetoothBackend.delegateCls, "peripheral:didUpdateNotificationStateForCharacteristic:error:", NativeMemory.FunctionPointer(AppleCoreBluetoothBackend.OnUpdateNotifyState), "v@:@@@");
+                AppleCoreBluetoothBackend.AddMethod(AppleCoreBluetoothBackend.delegateCls, "peripheral:didReadRSSI:error:", NativeMemory.FunctionPointer(AppleCoreBluetoothBackend.OnReadRssi), "v@:@@@");
+                NativeMemory.InvokeWithCC<int>("c", AppleCoreBluetoothBackend.fnRegClass, AppleCoreBluetoothBackend.delegateCls);
+            }
+
+            AppleCoreBluetoothBackend.delegateObj = AppleCoreBluetoothBackend.Msg0(AppleCoreBluetoothBackend.delegateCls, "new");
+            if (AppleCoreBluetoothBackend.delegateObj == (nint)0) { return false; }
+
+            if (AppleCoreBluetoothBackend.fnDispatchQueueCreate != (nint)0) {
+                nint qLabel = Marshal.StringToHGlobalUtf8("org.zan.bluetooth.central");
+                if (qLabel != (nint)0) {
+                    AppleCoreBluetoothBackend.queueObj = NativeMemory.InvokeWithCC<nint>("c", AppleCoreBluetoothBackend.fnDispatchQueueCreate, qLabel, (nint)0);
+                    Marshal.FreeHGlobal(qLabel);
+                }
+            }
+
+            nint allocMgr = AppleCoreBluetoothBackend.Msg0(cbMgrCls, "alloc");
+            AppleCoreBluetoothBackend.centralObj = AppleCoreBluetoothBackend.Msg2(allocMgr, "initWithDelegate:queue:", AppleCoreBluetoothBackend.delegateObj, AppleCoreBluetoothBackend.queueObj);
+            if (AppleCoreBluetoothBackend.centralObj == (nint)0) { return false; }
+
+            AppleCoreBluetoothBackend.cbState = (int)AppleCoreBluetoothBackend.Msg0(AppleCoreBluetoothBackend.centralObj, "state");
+            if (AppleCoreBluetoothBackend.cbState != 0) {
+                AppleCoreBluetoothBackend.stateReady = true;
+            }
+            AppleCoreBluetoothBackend.initOk = true;
+            return true;
+        }
+    }
+
+    private static BluetoothAdapterState MapState(int raw) {
+        if (raw == 1) { return BluetoothAdapterState.Resetting; }
+        if (raw == 2) { return BluetoothAdapterState.Unsupported; }
+        if (raw == 3) { return BluetoothAdapterState.Unauthorized; }
+        if (raw == 4) { return BluetoothAdapterState.PoweredOff; }
+        if (raw == 5) { return BluetoothAdapterState.PoweredOn; }
+        return BluetoothAdapterState.Unknown;
+    }
+
+    // ---- Objective-C Delegate Callbacks ----
+
+    [UnmanagedCallersOnly]
+    private static void OnCentralState(nint self, nint cmd, nint central) {
+        int st = (int)AppleCoreBluetoothBackend.Msg0(central, "state");
+        lock (AppleCoreBluetoothBackend.sync) {
+            AppleCoreBluetoothBackend.cbState = st;
+            AppleCoreBluetoothBackend.stateReady = true;
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OnDiscoverPeripheral(nint self, nint cmd, nint central, nint peripheral, nint advDict, nint rssiNum) {
+        string id = AppleCoreBluetoothBackend.PeripheralId(peripheral);
+        if (id.Length == 0) { return; }
+        string name = AppleCoreBluetoothBackend.ReadNsString(AppleCoreBluetoothBackend.Msg0(peripheral, "name"));
+        int rssi = rssiNum != (nint)0 ? (int)AppleCoreBluetoothBackend.Msg0(rssiNum, "intValue") : -127;
+
+        BleAdvertisement adv = new BleAdvertisement();
+        bool connectable = true;
+        if (advDict != (nint)0) {
+            nint localNameObj = AppleCoreBluetoothBackend.Msg1(advDict, "objectForKey:", AppleCoreBluetoothBackend.NsString("kCBAdvDataLocalName"));
+            if (localNameObj != (nint)0) {
+                adv.LocalName = AppleCoreBluetoothBackend.ReadNsString(localNameObj);
+                if (name.Length == 0) { name = adv.LocalName; }
+            }
+            nint connObj = AppleCoreBluetoothBackend.Msg1(advDict, "objectForKey:", AppleCoreBluetoothBackend.NsString("kCBAdvDataIsConnectable"));
+            if (connObj != (nint)0) {
+                connectable = ((int)AppleCoreBluetoothBackend.Msg0(connObj, "intValue")) != 0;
+                adv.Connectable = connectable;
+            }
+            nint txObj = AppleCoreBluetoothBackend.Msg1(advDict, "objectForKey:", AppleCoreBluetoothBackend.NsString("kCBAdvDataTxPowerLevel"));
+            if (txObj != (nint)0) {
+                adv.TxPowerLevel = (int)AppleCoreBluetoothBackend.Msg0(txObj, "intValue");
+                adv.HasTxPower = true;
+            }
+            nint svcArr = AppleCoreBluetoothBackend.Msg1(advDict, "objectForKey:", AppleCoreBluetoothBackend.NsString("kCBAdvDataServiceUUIDs"));
+            if (svcArr != (nint)0) {
+                long cnt = (long)AppleCoreBluetoothBackend.Msg0(svcArr, "count");
+                for (long i = 0L; i < cnt; i = i + 1L) {
+                    nint item = AppleCoreBluetoothBackend.Msg1(svcArr, "objectAtIndex:", (nint)i);
+                    string u = AppleCoreBluetoothBackend.ReadCbUuid(item);
+                    if (u.Length > 0) { adv.AddServiceUuid(u); }
+                }
+            }
+            nint mfgObj = AppleCoreBluetoothBackend.Msg1(advDict, "objectForKey:", AppleCoreBluetoothBackend.NsString("kCBAdvDataManufacturerData"));
+            if (mfgObj != (nint)0) {
+                byte[] mfgBytes = AppleCoreBluetoothBackend.ReadNsData(mfgObj);
+                if (mfgBytes.Length >= 2) {
+                    int companyId = (mfgBytes[0] & 255) | ((mfgBytes[1] & 255) << 8);
+                    int payloadLen = mfgBytes.Length - 2;
+                    byte[] payload = new byte[payloadLen];
+                    if (payloadLen > 0) {
+                        NativeMemory.Copy((nint)payload, (nint)mfgBytes + (nint)2, payloadLen);
+                    }
+                    adv.ManufacturerData[companyId] = payload;
+                }
+            }
+        }
+
+        Action<BleDeviceInfo> cb = null;
+        lock (AppleCoreBluetoothBackend.sync) {
+            if (!AppleCoreBluetoothBackend.peripherals.ContainsKey(id)) {
+                AppleCoreBluetoothBackend.Msg0(peripheral, "retain");
+                AppleCoreBluetoothBackend.peripherals[id] = peripheral;
+            }
+            cb = AppleCoreBluetoothBackend.scanCallback;
+        }
+        if (cb != null) {
+            cb(new BleDeviceInfo(id, id, name, rssi, connectable, adv));
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OnConnectPeripheral(nint self, nint cmd, nint central, nint peripheral) {
+        string id = AppleCoreBluetoothBackend.PeripheralId(peripheral);
+        AppleCoreBluetoothBackend.Msg1(peripheral, "setDelegate:", AppleCoreBluetoothBackend.delegateObj);
+        lock (AppleCoreBluetoothBackend.sync) {
+            AppleCoreBluetoothBackend.connectedSet[id] = true;
+            if (AppleCoreBluetoothBackend.connectTargetId == id) {
+                AppleCoreBluetoothBackend.connectOk = true;
+                AppleCoreBluetoothBackend.connectDone = true;
+            }
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OnFailConnectPeripheral(nint self, nint cmd, nint central, nint peripheral, nint error) {
+        string id = AppleCoreBluetoothBackend.PeripheralId(peripheral);
+        lock (AppleCoreBluetoothBackend.sync) {
+            if (AppleCoreBluetoothBackend.connectTargetId == id) {
+                AppleCoreBluetoothBackend.connectOk = false;
+                AppleCoreBluetoothBackend.connectDone = true;
+            }
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OnDisconnectPeripheral(nint self, nint cmd, nint central, nint peripheral, nint error) {
+        string id = AppleCoreBluetoothBackend.PeripheralId(peripheral);
+        Action<string> cb = null;
+        lock (AppleCoreBluetoothBackend.sync) {
+            AppleCoreBluetoothBackend.connectedSet.Remove(id);
+            if (AppleCoreBluetoothBackend.disconnectCallbacks.ContainsKey(id)) {
+                cb = AppleCoreBluetoothBackend.disconnectCallbacks[id];
+                AppleCoreBluetoothBackend.disconnectCallbacks.Remove(id);
+            }
+        }
+        if (cb != null) { cb(id); }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OnDiscoverServices(nint self, nint cmd, nint peripheral, nint error) {
+        string id = AppleCoreBluetoothBackend.PeripheralId(peripheral);
+        if (error != (nint)0) {
+            lock (AppleCoreBluetoothBackend.sync) {
+                if (AppleCoreBluetoothBackend.discoverTargetId == id) {
+                    AppleCoreBluetoothBackend.discoverDone = true;
+                }
+            }
+            return;
+        }
+        nint services = AppleCoreBluetoothBackend.Msg0(peripheral, "services");
+        long count = services != (nint)0 ? (long)AppleCoreBluetoothBackend.Msg0(services, "count") : 0L;
+        if (count <= 0L) {
+            lock (AppleCoreBluetoothBackend.sync) {
+                if (AppleCoreBluetoothBackend.discoverTargetId == id) {
+                    AppleCoreBluetoothBackend.discoverDone = true;
+                }
+            }
+            return;
+        }
+        lock (AppleCoreBluetoothBackend.sync) {
+            if (AppleCoreBluetoothBackend.discoverTargetId == id) {
+                AppleCoreBluetoothBackend.pendingCharServices = (int)count;
+            }
+        }
+        for (long i = 0L; i < count; i = i + 1L) {
+            nint svc = AppleCoreBluetoothBackend.Msg1(services, "objectAtIndex:", (nint)i);
+            AppleCoreBluetoothBackend.Msg2(peripheral, "discoverCharacteristics:forService:", (nint)0, svc);
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OnDiscoverCharacteristics(nint self, nint cmd, nint peripheral, nint service, nint error) {
+        string id = AppleCoreBluetoothBackend.PeripheralId(peripheral);
+        lock (AppleCoreBluetoothBackend.sync) {
+            if (AppleCoreBluetoothBackend.discoverTargetId == id) {
+                AppleCoreBluetoothBackend.pendingCharServices = AppleCoreBluetoothBackend.pendingCharServices - 1;
+                if (AppleCoreBluetoothBackend.pendingCharServices <= 0) {
+                    AppleCoreBluetoothBackend.discoverDone = true;
+                }
+            }
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OnUpdateValue(nint self, nint cmd, nint peripheral, nint characteristic, nint error) {
+        string id = AppleCoreBluetoothBackend.PeripheralId(peripheral);
+        nint svc = AppleCoreBluetoothBackend.Msg0(characteristic, "service");
+        string sUuid = AppleCoreBluetoothBackend.ReadCbUuid(AppleCoreBluetoothBackend.Msg0(svc, "UUID"));
+        string cUuid = AppleCoreBluetoothBackend.ReadCbUuid(AppleCoreBluetoothBackend.Msg0(characteristic, "UUID"));
+        byte[] val = error == (nint)0 ? AppleCoreBluetoothBackend.ReadNsData(AppleCoreBluetoothBackend.Msg0(characteristic, "value")) : new byte[0];
+        string key = id + "|" + sUuid + "|" + cUuid;
+
+        Action<BleNotificationEvent> subCb = null;
+        lock (AppleCoreBluetoothBackend.sync) {
+            if (!AppleCoreBluetoothBackend.readDone && AppleCoreBluetoothBackend.readKey == key) {
+                AppleCoreBluetoothBackend.readOk = (error == (nint)0);
+                AppleCoreBluetoothBackend.readValue = val;
+                AppleCoreBluetoothBackend.readDone = true;
+            }
+            if (error == (nint)0 && AppleCoreBluetoothBackend.notifyCallbacks.ContainsKey(key)) {
+                subCb = AppleCoreBluetoothBackend.notifyCallbacks[key];
+            }
+        }
+        if (subCb != null) {
+            subCb(new BleNotificationEvent(id, sUuid, cUuid, val));
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OnWriteValue(nint self, nint cmd, nint peripheral, nint characteristic, nint error) {
+        string id = AppleCoreBluetoothBackend.PeripheralId(peripheral);
+        nint svc = AppleCoreBluetoothBackend.Msg0(characteristic, "service");
+        string sUuid = AppleCoreBluetoothBackend.ReadCbUuid(AppleCoreBluetoothBackend.Msg0(svc, "UUID"));
+        string cUuid = AppleCoreBluetoothBackend.ReadCbUuid(AppleCoreBluetoothBackend.Msg0(characteristic, "UUID"));
+        string key = id + "|" + sUuid + "|" + cUuid;
+        lock (AppleCoreBluetoothBackend.sync) {
+            if (!AppleCoreBluetoothBackend.writeDone && AppleCoreBluetoothBackend.writeKey == key) {
+                AppleCoreBluetoothBackend.writeOk = (error == (nint)0);
+                AppleCoreBluetoothBackend.writeDone = true;
+            }
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OnUpdateNotifyState(nint self, nint cmd, nint peripheral, nint characteristic, nint error) {
+        string id = AppleCoreBluetoothBackend.PeripheralId(peripheral);
+        nint svc = AppleCoreBluetoothBackend.Msg0(characteristic, "service");
+        string sUuid = AppleCoreBluetoothBackend.ReadCbUuid(AppleCoreBluetoothBackend.Msg0(svc, "UUID"));
+        string cUuid = AppleCoreBluetoothBackend.ReadCbUuid(AppleCoreBluetoothBackend.Msg0(characteristic, "UUID"));
+        string key = id + "|" + sUuid + "|" + cUuid;
+        lock (AppleCoreBluetoothBackend.sync) {
+            if (!AppleCoreBluetoothBackend.notifyDone && AppleCoreBluetoothBackend.notifyKey == key) {
+                AppleCoreBluetoothBackend.notifyOk = (error == (nint)0);
+                AppleCoreBluetoothBackend.notifyDone = true;
+            }
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OnReadRssi(nint self, nint cmd, nint peripheral, nint rssiNum, nint error) {
+        int rssi = (error == (nint)0 && rssiNum != (nint)0) ? (int)AppleCoreBluetoothBackend.Msg0(rssiNum, "intValue") : -127;
+        lock (AppleCoreBluetoothBackend.sync) {
+            AppleCoreBluetoothBackend.rssiValue = rssi;
+            AppleCoreBluetoothBackend.rssiOk = (error == (nint)0);
+            AppleCoreBluetoothBackend.rssiDone = true;
+        }
+    }
+
+    // ---- IBluetoothBackend Implementation ----
+
+    public string BackendName() {
+        #if IOS
+        return "iOS.CoreBluetooth";
+        #else
+        return "macOS.CoreBluetooth";
+        #endif
+    }
+
+    public BluetoothAdapterState AdapterState() {
+        if (!AppleCoreBluetoothBackend.EnsureLoaded()) {
+            return BluetoothAdapterState.Unsupported;
+        }
+        long deadline = Stopwatch.GetMilliseconds() + 1000L;
+        while (Stopwatch.GetMilliseconds() < deadline) {
+            lock (AppleCoreBluetoothBackend.sync) {
+                if (AppleCoreBluetoothBackend.stateReady) {
+                    return AppleCoreBluetoothBackend.MapState(AppleCoreBluetoothBackend.cbState);
+                }
+            }
+            Thread.Sleep(10);
+        }
+        lock (AppleCoreBluetoothBackend.sync) {
+            int raw = (int)AppleCoreBluetoothBackend.Msg0(AppleCoreBluetoothBackend.centralObj, "state");
+            return AppleCoreBluetoothBackend.MapState(raw);
+        }
+    }
+
+    public string AdapterName() {
+        return AppleCoreBluetoothBackend.EnsureLoaded() ? "Apple CoreBluetooth" : "";
+    }
+
+    public bool StartScan(BleScanFilter filter, Action<BleDeviceInfo> onDevice) {
+        if (this.AdapterState() != BluetoothAdapterState.PoweredOn) { return false; }
+        lock (AppleCoreBluetoothBackend.sync) {
+            AppleCoreBluetoothBackend.scanCallback = onDevice;
+            AppleCoreBluetoothBackend.scanning = true;
+        }
+        AppleCoreBluetoothBackend.Msg2(AppleCoreBluetoothBackend.centralObj, "scanForPeripheralsWithServices:options:", (nint)0, (nint)0);
+        return true;
+    }
+
+    public void StopScan() {
+        lock (AppleCoreBluetoothBackend.sync) {
+            AppleCoreBluetoothBackend.scanning = false;
+            AppleCoreBluetoothBackend.scanCallback = null;
+        }
+        if (AppleCoreBluetoothBackend.centralObj != (nint)0) {
+            AppleCoreBluetoothBackend.Msg0(AppleCoreBluetoothBackend.centralObj, "stopScan");
+        }
+    }
+
+    public bool IsScanning() {
+        lock (AppleCoreBluetoothBackend.sync) { return AppleCoreBluetoothBackend.scanning; }
+    }
+
+    private static nint LookupPeripheral(string deviceId) {
+        lock (AppleCoreBluetoothBackend.sync) {
+            if (AppleCoreBluetoothBackend.peripherals.ContainsKey(deviceId)) {
+                return AppleCoreBluetoothBackend.peripherals[deviceId];
+            }
+        }
+        return (nint)0;
+    }
+
+    public bool Connect(string deviceId, int timeoutMs, Action<string> onDisconnected) {
+        if (!AppleCoreBluetoothBackend.EnsureLoaded()) {
+            throw new BluetoothException(BluetoothError.Unsupported, "CoreBluetooth failed to load.");
+        }
+        nint p = AppleCoreBluetoothBackend.LookupPeripheral(deviceId);
+        if (p == (nint)0) {
+            throw new BluetoothException(BluetoothError.DeviceNotFound, "Peripheral not discovered: " + deviceId);
+        }
+        lock (AppleCoreBluetoothBackend.sync) {
+            AppleCoreBluetoothBackend.connectTargetId = deviceId;
+            AppleCoreBluetoothBackend.connectDone = false;
+            AppleCoreBluetoothBackend.connectOk = false;
+            if (onDisconnected != null) {
+                AppleCoreBluetoothBackend.disconnectCallbacks[deviceId] = onDisconnected;
+            }
+        }
+        AppleCoreBluetoothBackend.Msg2(AppleCoreBluetoothBackend.centralObj, "connectPeripheral:options:", p, (nint)0);
+        long deadline = Stopwatch.GetMilliseconds() + (long)(timeoutMs > 0 ? timeoutMs : 10000);
+        while (Stopwatch.GetMilliseconds() < deadline) {
+            lock (AppleCoreBluetoothBackend.sync) {
+                if (AppleCoreBluetoothBackend.connectDone) {
+                    if (!AppleCoreBluetoothBackend.connectOk) {
+                        throw new BluetoothException(BluetoothError.ConnectionFailed, "CoreBluetooth failed to connect: " + deviceId);
+                    }
+                    return true;
+                }
+            }
+            Thread.Sleep(5);
+        }
+        throw new BluetoothException(BluetoothError.Timeout, "BLE connection timed out: " + deviceId);
+    }
+
+    public void Disconnect(string deviceId) {
+        nint p = AppleCoreBluetoothBackend.LookupPeripheral(deviceId);
+        if (p != (nint)0 && AppleCoreBluetoothBackend.centralObj != (nint)0) {
+            AppleCoreBluetoothBackend.Msg1(AppleCoreBluetoothBackend.centralObj, "cancelPeripheralConnection:", p);
+        }
+        lock (AppleCoreBluetoothBackend.sync) {
+            AppleCoreBluetoothBackend.connectedSet.Remove(deviceId);
+        }
+    }
+
+    public bool IsConnected(string deviceId) {
+        lock (AppleCoreBluetoothBackend.sync) {
+            return AppleCoreBluetoothBackend.connectedSet.ContainsKey(deviceId);
+        }
+    }
+
+    public int GetMtu(string deviceId) {
+        nint p = AppleCoreBluetoothBackend.LookupPeripheral(deviceId);
+        if (p == (nint)0) { return 23; }
+        // CBCharacteristicWriteWithoutResponse = 1
+        long maxLen = (long)AppleCoreBluetoothBackend.Msg1(p, "maximumWriteValueLengthForType:", (nint)1);
+        return maxLen > 0L ? (int)maxLen + 3 : 23;
+    }
+
+    public int ReadRssi(string deviceId, int timeoutMs) {
+        nint p = AppleCoreBluetoothBackend.LookupPeripheral(deviceId);
+        if (p == (nint)0) {
+            throw new BluetoothException(BluetoothError.DeviceNotFound, "Peripheral not found: " + deviceId);
+        }
+        lock (AppleCoreBluetoothBackend.sync) {
+            AppleCoreBluetoothBackend.rssiDone = false;
+            AppleCoreBluetoothBackend.rssiOk = false;
+        }
+        AppleCoreBluetoothBackend.Msg0(p, "readRSSI");
+        long deadline = Stopwatch.GetMilliseconds() + (long)(timeoutMs > 0 ? timeoutMs : 5000);
+        while (Stopwatch.GetMilliseconds() < deadline) {
+            lock (AppleCoreBluetoothBackend.sync) {
+                if (AppleCoreBluetoothBackend.rssiDone) {
+                    if (!AppleCoreBluetoothBackend.rssiOk) {
+                        throw new BluetoothException(BluetoothError.IoError, "Failed to read RSSI.");
+                    }
+                    return AppleCoreBluetoothBackend.rssiValue;
+                }
+            }
+            Thread.Sleep(5);
+        }
+        throw new BluetoothException(BluetoothError.Timeout, "ReadRssi timed out.");
+    }
+
+    public List<BleServiceInfo> DiscoverServices(string deviceId, int timeoutMs) {
+        nint p = AppleCoreBluetoothBackend.LookupPeripheral(deviceId);
+        if (p == (nint)0) {
+            throw new BluetoothException(BluetoothError.DeviceNotFound, "Peripheral not found: " + deviceId);
+        }
+        lock (AppleCoreBluetoothBackend.sync) {
+            AppleCoreBluetoothBackend.discoverTargetId = deviceId;
+            AppleCoreBluetoothBackend.discoverDone = false;
+            AppleCoreBluetoothBackend.pendingCharServices = 0;
+        }
+        AppleCoreBluetoothBackend.Msg1(p, "discoverServices:", (nint)0);
+        long deadline = Stopwatch.GetMilliseconds() + (long)(timeoutMs > 0 ? timeoutMs : 10000);
+        while (Stopwatch.GetMilliseconds() < deadline) {
+            lock (AppleCoreBluetoothBackend.sync) {
+                if (AppleCoreBluetoothBackend.discoverDone) {
+                    return AppleCoreBluetoothBackend.SnapshotServices(p);
+                }
+            }
+            Thread.Sleep(5);
+        }
+        throw new BluetoothException(BluetoothError.Timeout, "DiscoverServices timed out.");
+    }
+
+    private static List<BleServiceInfo> SnapshotServices(nint peripheral) {
+        List<BleServiceInfo> result = new List<BleServiceInfo>();
+        nint services = AppleCoreBluetoothBackend.Msg0(peripheral, "services");
+        if (services == (nint)0) { return result; }
+        long sCount = (long)AppleCoreBluetoothBackend.Msg0(services, "count");
+        for (long i = 0L; i < sCount; i = i + 1L) {
+            nint svc = AppleCoreBluetoothBackend.Msg1(services, "objectAtIndex:", (nint)i);
+            string sUuid = AppleCoreBluetoothBackend.ReadCbUuid(AppleCoreBluetoothBackend.Msg0(svc, "UUID"));
+            bool isPrimary = (((int)AppleCoreBluetoothBackend.Msg0(svc, "isPrimary")) & 255) != 0;
+            BleServiceInfo sInfo = new BleServiceInfo(sUuid, isPrimary);
+            nint chars = AppleCoreBluetoothBackend.Msg0(svc, "characteristics");
+            if (chars != (nint)0) {
+                long cCount = (long)AppleCoreBluetoothBackend.Msg0(chars, "count");
+                for (long j = 0L; j < cCount; j = j + 1L) {
+                    nint ch = AppleCoreBluetoothBackend.Msg1(chars, "objectAtIndex:", (nint)j);
+                    string cUuid = AppleCoreBluetoothBackend.ReadCbUuid(AppleCoreBluetoothBackend.Msg0(ch, "UUID"));
+                    int props = (int)AppleCoreBluetoothBackend.Msg0(ch, "properties");
+                    sInfo.Characteristics.Add(new BleCharacteristicInfo(sUuid, cUuid, props));
+                }
+            }
+            result.Add(sInfo);
+        }
+        return result;
+    }
+
+    private static nint FindCbCharacteristic(nint peripheral, string serviceUuid, string charUuid) {
+        string sNorm = BluetoothUuid.Normalize(serviceUuid);
+        string cNorm = BluetoothUuid.Normalize(charUuid);
+        nint services = AppleCoreBluetoothBackend.Msg0(peripheral, "services");
+        if (services == (nint)0) { return (nint)0; }
+        long sCount = (long)AppleCoreBluetoothBackend.Msg0(services, "count");
+        for (long i = 0L; i < sCount; i = i + 1L) {
+            nint svc = AppleCoreBluetoothBackend.Msg1(services, "objectAtIndex:", (nint)i);
+            string sUuid = AppleCoreBluetoothBackend.ReadCbUuid(AppleCoreBluetoothBackend.Msg0(svc, "UUID"));
+            if (sUuid != sNorm) { continue; }
+            nint chars = AppleCoreBluetoothBackend.Msg0(svc, "characteristics");
+            if (chars == (nint)0) { return (nint)0; }
+            long cCount = (long)AppleCoreBluetoothBackend.Msg0(chars, "count");
+            for (long j = 0L; j < cCount; j = j + 1L) {
+                nint ch = AppleCoreBluetoothBackend.Msg1(chars, "objectAtIndex:", (nint)j);
+                string cUuid = AppleCoreBluetoothBackend.ReadCbUuid(AppleCoreBluetoothBackend.Msg0(ch, "UUID"));
+                if (cUuid == cNorm) { return ch; }
+            }
+        }
+        return (nint)0;
+    }
+
+    public byte[] ReadCharacteristic(string deviceId, string serviceUuid, string charUuid, int timeoutMs) {
+        nint p = AppleCoreBluetoothBackend.LookupPeripheral(deviceId);
+        if (p == (nint)0) { throw new BluetoothException(BluetoothError.DeviceNotFound, "Peripheral not found."); }
+        nint ch = AppleCoreBluetoothBackend.FindCbCharacteristic(p, serviceUuid, charUuid);
+        if (ch == (nint)0) { throw new BluetoothException(BluetoothError.CharacteristicNotFound, "Characteristic not found."); }
+        string key = deviceId + "|" + BluetoothUuid.Normalize(serviceUuid) + "|" + BluetoothUuid.Normalize(charUuid);
+        lock (AppleCoreBluetoothBackend.sync) {
+            AppleCoreBluetoothBackend.readKey = key;
+            AppleCoreBluetoothBackend.readDone = false;
+            AppleCoreBluetoothBackend.readOk = false;
+            AppleCoreBluetoothBackend.readValue = new byte[0];
+        }
+        AppleCoreBluetoothBackend.Msg1(p, "readValueForCharacteristic:", ch);
+        long deadline = Stopwatch.GetMilliseconds() + (long)(timeoutMs > 0 ? timeoutMs : 5000);
+        while (Stopwatch.GetMilliseconds() < deadline) {
+            lock (AppleCoreBluetoothBackend.sync) {
+                if (AppleCoreBluetoothBackend.readDone) {
+                    if (!AppleCoreBluetoothBackend.readOk) {
+                        throw new BluetoothException(BluetoothError.IoError, "CoreBluetooth read failed.");
+                    }
+                    return AppleCoreBluetoothBackend.readValue;
+                }
+            }
+            Thread.Sleep(5);
+        }
+        throw new BluetoothException(BluetoothError.Timeout, "ReadCharacteristic timed out.");
+    }
+
+    public bool WriteCharacteristic(string deviceId, string serviceUuid, string charUuid, byte[] data, bool withResponse, int timeoutMs) {
+        nint p = AppleCoreBluetoothBackend.LookupPeripheral(deviceId);
+        if (p == (nint)0) { throw new BluetoothException(BluetoothError.DeviceNotFound, "Peripheral not found."); }
+        nint ch = AppleCoreBluetoothBackend.FindCbCharacteristic(p, serviceUuid, charUuid);
+        if (ch == (nint)0) { throw new BluetoothException(BluetoothError.CharacteristicNotFound, "Characteristic not found."); }
+        nint nsData = AppleCoreBluetoothBackend.MakeNsData(data);
+        if (nsData == (nint)0) { throw new BluetoothException(BluetoothError.IoError, "Failed to allocate NSData."); }
+
+        if (!withResponse) {
+            // CBCharacteristicWriteWithoutResponse = 1
+            AppleCoreBluetoothBackend.Msg3(p, "writeValue:forCharacteristic:type:", nsData, ch, (nint)1);
+            return true;
+        }
+        string key = deviceId + "|" + BluetoothUuid.Normalize(serviceUuid) + "|" + BluetoothUuid.Normalize(charUuid);
+        lock (AppleCoreBluetoothBackend.sync) {
+            AppleCoreBluetoothBackend.writeKey = key;
+            AppleCoreBluetoothBackend.writeDone = false;
+            AppleCoreBluetoothBackend.writeOk = false;
+        }
+        // CBCharacteristicWriteWithResponse = 0
+        AppleCoreBluetoothBackend.Msg3(p, "writeValue:forCharacteristic:type:", nsData, ch, (nint)0);
+        long deadline = Stopwatch.GetMilliseconds() + (long)(timeoutMs > 0 ? timeoutMs : 5000);
+        while (Stopwatch.GetMilliseconds() < deadline) {
+            lock (AppleCoreBluetoothBackend.sync) {
+                if (AppleCoreBluetoothBackend.writeDone) {
+                    if (!AppleCoreBluetoothBackend.writeOk) {
+                        throw new BluetoothException(BluetoothError.IoError, "CoreBluetooth write failed.");
+                    }
+                    return true;
+                }
+            }
+            Thread.Sleep(5);
+        }
+        throw new BluetoothException(BluetoothError.Timeout, "WriteCharacteristic timed out.");
+    }
+
+    public bool SubscribeCharacteristic(string deviceId, string serviceUuid, string charUuid, Action<BleNotificationEvent> onNotification, int timeoutMs) {
+        nint p = AppleCoreBluetoothBackend.LookupPeripheral(deviceId);
+        if (p == (nint)0) { throw new BluetoothException(BluetoothError.DeviceNotFound, "Peripheral not found."); }
+        nint ch = AppleCoreBluetoothBackend.FindCbCharacteristic(p, serviceUuid, charUuid);
+        if (ch == (nint)0) { throw new BluetoothException(BluetoothError.CharacteristicNotFound, "Characteristic not found."); }
+        string key = deviceId + "|" + BluetoothUuid.Normalize(serviceUuid) + "|" + BluetoothUuid.Normalize(charUuid);
+        lock (AppleCoreBluetoothBackend.sync) {
+            AppleCoreBluetoothBackend.notifyCallbacks[key] = onNotification;
+            AppleCoreBluetoothBackend.notifyKey = key;
+            AppleCoreBluetoothBackend.notifyDone = false;
+            AppleCoreBluetoothBackend.notifyOk = false;
+        }
+        AppleCoreBluetoothBackend.Msg2(p, "setNotifyValue:forCharacteristic:", (nint)1, ch);
+        long deadline = Stopwatch.GetMilliseconds() + (long)(timeoutMs > 0 ? timeoutMs : 5000);
+        while (Stopwatch.GetMilliseconds() < deadline) {
+            lock (AppleCoreBluetoothBackend.sync) {
+                if (AppleCoreBluetoothBackend.notifyDone) {
+                    return AppleCoreBluetoothBackend.notifyOk;
+                }
+            }
+            Thread.Sleep(5);
+        }
+        throw new BluetoothException(BluetoothError.Timeout, "SubscribeCharacteristic timed out.");
+    }
+
+    public bool UnsubscribeCharacteristic(string deviceId, string serviceUuid, string charUuid, int timeoutMs) {
+        nint p = AppleCoreBluetoothBackend.LookupPeripheral(deviceId);
+        string key = deviceId + "|" + BluetoothUuid.Normalize(serviceUuid) + "|" + BluetoothUuid.Normalize(charUuid);
+        lock (AppleCoreBluetoothBackend.sync) {
+            AppleCoreBluetoothBackend.notifyCallbacks.Remove(key);
+        }
+        if (p == (nint)0) { return false; }
+        nint ch = AppleCoreBluetoothBackend.FindCbCharacteristic(p, serviceUuid, charUuid);
+        if (ch == (nint)0) { return false; }
+        AppleCoreBluetoothBackend.Msg2(p, "setNotifyValue:forCharacteristic:", (nint)0, ch);
+        return true;
+    }
+}
+#endif

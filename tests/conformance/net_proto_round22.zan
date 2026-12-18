@@ -1,0 +1,97 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Discovery.Mdns;
+using Zan.Discovery.Ssdp;
+using Zan.Snmp;
+using Zan.Industrial.Hmi;
+using Zan.Ai;
+using Zan.Ai.Mcp;
+using Zan.Web3.Encoding;
+using Zan.Web3.Types;
+using Zan.Office.Collab.Net;
+
+class Program {
+    static void Main() {
+        // 1. mDNS: reject absurd RR count & self-referential compression pointer loop
+        byte[] badMdns = new byte[16];
+        badMdns[6] = (byte)0x10; // anCount = 4096 > MaxRecords(512)
+        List<MdnsRecord> r1 = MdnsPacket.ParseResponse(badMdns);
+        Console.WriteLine("mdns_over_rr=" + (r1.Count == 0 ? "rejected" : "bad"));
+
+        byte[] loopMdns = new byte[20];
+        loopMdns[7] = (byte)1; // anCount = 1
+        loopMdns[12] = (byte)0xC0;
+        loopMdns[13] = (byte)12; // pointer to self (offset 12)
+        List<MdnsRecord> r2 = MdnsPacket.ParseResponse(loopMdns);
+        Console.WriteLine("mdns_ptr_loop=" + (r2.Count == 0 ? "rejected" : "bad"));
+
+        // 2. SSDP: strip CRLF injection and reject oversized message
+        string msearch = SsdpPacket.BuildMSearch("ssdp:all\r\nX-Injected: 1", 999);
+        Console.WriteLine("ssdp_crlf=" + (msearch.IndexOf("X-Injected:") >= 0 && msearch.IndexOf("\r\nX-Injected:") < 0 ? "sanitized" : "bad"));
+        StringBuilder bigSsdp = new StringBuilder();
+        bigSsdp.Append("HTTP/1.1 200 OK\r\n");
+        for (int i = 0; i < 600; i = i + 1) {
+            bigSsdp.Append("X-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n");
+        }
+        Console.WriteLine("ssdp_oversize=" + (SsdpPacket.Parse(bigSsdp.ToString()) == null ? "rejected" : "bad"));
+
+        // 3. SNMP: reject invalid IpAddress length & OID base-128 overflow
+        byte[] badOid = new byte[7];
+        badOid[0] = (byte)43;
+        badOid[1] = (byte)0x8F;
+        badOid[2] = (byte)0xFF;
+        badOid[3] = (byte)0xFF;
+        badOid[4] = (byte)0xFF;
+        badOid[5] = (byte)0xFF;
+        badOid[6] = (byte)0x01;
+        SnmpOid oid = SnmpOid.DecodeValueBytes(badOid, 0, badOid.Length);
+        Console.WriteLine("snmp_oid_ovf=" + (oid.Arcs.Count == 0 ? "rejected" : "bad"));
+
+        byte[] oversizedSnmp = new byte[70000];
+        oversizedSnmp[0] = (byte)0x30;
+        Console.WriteLine("snmp_oversize=" + (SnmpPacket.Decode(oversizedSnmp) == null ? "rejected" : "bad"));
+
+        // 4. Industrial AlarmBuffer: bounds check & null Scan safety
+        AlarmBuffer buf = new AlarmBuffer();
+        buf.Scan(null);
+        bool oob1 = false;
+        bool oob2 = false;
+        try { AlarmItem _a = buf.At(-1); } catch (Exception) { oob1 = true; }
+        try { AlarmItem _b = buf.At(0); } catch (Exception) { oob2 = true; }
+        Console.WriteLine("alarm_oob=" + (oob1 && oob2 ? "safe" : "bad"));
+
+        // 5. AiEndpoint & McpEndpoint: reject oversized URL
+        StringBuilder longUrl = new StringBuilder();
+        longUrl.Append("https://api.example.com/");
+        for (int i = 0; i < 9000; i = i + 1) { longUrl.Append("a"); }
+        string lu = longUrl.ToString();
+        Console.WriteLine("ai_url_long=" + (AiEndpoint.Parse(lu) == null ? "rejected" : "bad"));
+        Console.WriteLine("mcp_url_long=" + (McpEndpoint.Parse(lu) == null ? "rejected" : "bad"));
+
+        // 6. Web3 RLP depth limit & KeystoreV3 excessive PBKDF2 iterations
+        RlpItem deep = RlpItem.FromBytes(new byte[1]);
+        for (int i = 0; i < 70; i = i + 1) {
+            List<RlpItem> list = new List<RlpItem>();
+            list.Add(deep);
+            deep = RlpItem.FromList(list);
+        }
+        bool rlpCaught = false;
+        try {
+            byte[] _enc = Rlp.Encode(deep);
+        } catch (Exception) {
+            rlpCaught = true;
+        }
+        Console.WriteLine("rlp_deep=" + (rlpCaught ? "rejected" : "bad"));
+
+        string heavyKs = "{\"version\":3,\"crypto\":{\"cipher\":\"aes-128-ctr\",\"ciphertext\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"cipherparams\":{\"iv\":\"00000000000000000000000000000000\"},\"kdf\":\"pbkdf2\",\"kdfparams\":{\"c\":5000000,\"dklen\":32,\"prf\":\"hmac-sha256\",\"salt\":\"00112233445566778899aabbccddeeff\"},\"mac\":\"0000000000000000000000000000000000000000000000000000000000000000\"}}";
+        Console.WriteLine("ks_heavy_kdf=" + (KeystoreV3.Decrypt(heavyKs, "pw") == null ? "rejected" : "bad"));
+
+        // 7. CollabJwt: reject deeply nested JSON payload
+        StringBuilder deepJwt = new StringBuilder();
+        for (int i = 0; i < 70; i = i + 1) { deepJwt.Append("{\"a\":"); }
+        deepJwt.Append("1");
+        for (int i = 0; i < 70; i = i + 1) { deepJwt.Append("}"); }
+        Console.WriteLine("jwt_deep=" + (CollabJwt.SignHs256(deepJwt.ToString(), "secret-key") == "" ? "rejected" : "bad"));
+    }
+}

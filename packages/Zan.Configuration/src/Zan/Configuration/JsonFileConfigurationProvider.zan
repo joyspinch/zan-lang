@@ -37,6 +37,18 @@ public class JsonFileConfigurationProvider : ConfigurationProvider {
     }
 
     private const long MAX_CONFIG_FILE_BYTES = 67108864L;
+    private const int MAX_FLATTEN_DEPTH = 128;
+
+    private static bool HasUnsafePathChars(string value) {
+        if (value == null || value.Length == 0) { return true; }
+        int n = value.Length;
+        Span<byte> sp = new Span<byte>((nint)value, n);
+        for (int i = 0; i < n; i = i + 1) {
+            int c = sp[i] & 255;
+            if (c == 0 || c == 10 || c == 13) { return true; }
+        }
+        return false;
+    }
 
     // 读文件、解析 JSON、重建内容。文件缺失：optional 为真则跳过，
     // 否则抛 FileNotFoundException；JSON 格式错误由 JsonValue.Parse 抛
@@ -49,13 +61,26 @@ public class JsonFileConfigurationProvider : ConfigurationProvider {
             }
             throw new FileNotFoundException("Configuration file path is empty");
         }
+        if (JsonFileConfigurationProvider.HasUnsafePathChars(this.path)) {
+            throw new IOException("Configuration file path contains control characters");
+        }
+        if (Directory.Exists(this.path) || File.IsReparsePoint(this.path)) {
+            throw new IOException("Configuration path must not be a directory or symlink: " + this.path);
+        }
         string text = null;
         try {
             long sz = File.GetSize64(this.path);
+            if (File.Exists(this.path) && sz < 0L) {
+                throw new IOException("Configuration file size is invalid: " + this.path);
+            }
             if (sz > JsonFileConfigurationProvider.MAX_CONFIG_FILE_BYTES) {
                 throw new IOException("Configuration file exceeds 64 MiB limit: " + this.path);
             }
             text = File.ReadAllText(this.path);
+            if (text == null) { text = ""; }
+            if ((long)text.Length > JsonFileConfigurationProvider.MAX_CONFIG_FILE_BYTES) {
+                throw new IOException("Configuration file exceeds 64 MiB limit: " + this.path);
+            }
         } catch (FileNotFoundException e) {
             if (this.optional) {
                 this.data = new Dictionary<string, string>();
@@ -69,7 +94,9 @@ public class JsonFileConfigurationProvider : ConfigurationProvider {
         if (this.rootSection != null && this.rootSection.Length > 0) {
             basePrefix = ConfigurationKeys.Canonical(this.rootSection);
         }
-        this.FlattenDocInto(next, basePrefix, doc, doc.root);
+        if (doc != null) {
+            this.FlattenDocInto(next, basePrefix, doc, doc.root, 0);
+        }
         // 原子替换整张字典，避免并发读看到半清空状态或解析失败破坏旧配置
         this.data = next;
     }
@@ -81,7 +108,10 @@ public class JsonFileConfigurationProvider : ConfigurationProvider {
     }
 
     // 基于 JsonDoc 扁平磁带展开键值对（零 DOM 节点分配）。
-    private void FlattenDocInto(Dictionary<string, string> target, string prefix, JsonDoc doc, int at) {
+    private void FlattenDocInto(Dictionary<string, string> target, string prefix, JsonDoc doc, int at, int depth) {
+        if (depth > JsonFileConfigurationProvider.MAX_FLATTEN_DEPTH) {
+            throw new IOException("JSON configuration nesting exceeds maximum depth of 128");
+        }
         if (doc == null || at < 0 || at >= doc.slotCount) { return; }
         int k = doc.KindAt(at);
         if (k == 5) {
@@ -92,7 +122,7 @@ public class JsonFileConfigurationProvider : ConfigurationProvider {
                 JsonPair pair = doc.pairs[p];
                 string key = pair.keyStart < 0 ? doc.escPool[pair.keyLen] : doc.src.Substring(pair.keyStart, pair.keyLen);
                 string child = prefix.Length > 0 ? prefix + ":" + key : key;
-                this.FlattenDocInto(target, child, doc, pair.valueSlot);
+                this.FlattenDocInto(target, child, doc, pair.valueSlot, depth + 1);
                 p = pair.nextPair;
                 seen = seen + 1;
             }
@@ -104,7 +134,7 @@ public class JsonFileConfigurationProvider : ConfigurationProvider {
             for (int i = 0; i < n; i = i + 1) {
                 string idx = Convert.ToString(i);
                 string child = prefix.Length > 0 ? prefix + ":" + idx : idx;
-                this.FlattenDocInto(target, child, doc, c);
+                this.FlattenDocInto(target, child, doc, c, depth + 1);
                 c = doc.NextSibling(c);
             }
             return;
@@ -125,11 +155,18 @@ public class JsonFileConfigurationProvider : ConfigurationProvider {
 
     // 把 JSON 树摊平成配置键。
     protected void Flatten(string prefix, JsonValue node) {
+        this.FlattenDepth(prefix, node, 0);
+    }
+
+    private void FlattenDepth(string prefix, JsonValue node, int depth) {
+        if (depth > JsonFileConfigurationProvider.MAX_FLATTEN_DEPTH) {
+            throw new IOException("JSON configuration nesting exceeds maximum depth of 128");
+        }
         if (node == null) { return; }
         if (node.IsObject()) {
             for (int i = 0; i < node.Count(); i = i + 1) {
                 string child = prefix.Length > 0 ? prefix + ":" + node.KeyAt(i) : node.KeyAt(i);
-                this.Flatten(child, node.ValAt(i));
+                this.FlattenDepth(child, node.ValAt(i), depth + 1);
             }
             return;
         }
@@ -137,7 +174,7 @@ public class JsonFileConfigurationProvider : ConfigurationProvider {
             for (int i = 0; i < node.Count(); i = i + 1) {
                 string idx = Convert.ToString(i);
                 string child = prefix.Length > 0 ? prefix + ":" + idx : idx;
-                this.Flatten(child, node.At(i));
+                this.FlattenDepth(child, node.At(i), depth + 1);
             }
             return;
         }

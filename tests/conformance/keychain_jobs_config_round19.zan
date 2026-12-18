@@ -1,0 +1,111 @@
+using System;
+using System.IO;
+using System.Text;
+using Zan.Configuration;
+using Zan.Jobs;
+using Zan.Keychain;
+using Zan.Keychain.Testing;
+
+public class Program {
+    private static string RepeatStr(string s, int n) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < n; i = i + 1) { sb.Append(s); }
+        return sb.ToString();
+    }
+
+    public static int Main() {
+        // 1. Zan.Keychain: key collision fix, control char rejection, length bounds, delete zeroing
+        MockKeychainStore mock = new MockKeychainStore();
+        Keychain kc = new Keychain(mock);
+        kc.Set("a:b", "c", "val1");
+        kc.Set("a", "b:c", "val2");
+        Console.WriteLine("kc_nocollide=" + (kc.Get("a:b", "c") == "val1" && kc.Get("a", "b:c") == "val2" && mock.Count == 2 ? "1" : "0"));
+
+        bool kcBadCtrl = false;
+        try { kc.Set("svc\nbad", "acc", "v"); } catch (KeychainException ex) { kcBadCtrl = ex.Code == KeychainError.InvalidArgument; }
+        Console.WriteLine("kc_ctrl_reject=" + (kcBadCtrl ? "1" : "0"));
+
+        bool kcBadLong = false;
+        string longKey = Program.RepeatStr("k", 4097);
+        try { kc.Set(longKey, "acc", "v"); } catch (KeychainException ex) { kcBadLong = ex.Code == KeychainError.InvalidArgument; }
+        Console.WriteLine("kc_long_reject=" + (kcBadLong ? "1" : "0"));
+
+        PlatformKeychainStore native = new PlatformKeychainStore();
+        bool nativeBadSet = false;
+        try { native.SetSecret("svc\r\n", "acc", new byte[1]); } catch (KeychainException ex) { nativeBadSet = ex.Code == KeychainError.InvalidArgument; }
+        Console.WriteLine("kc_native_ctrl=" + (nativeBadSet && native.GetSecret("svc\n", "acc") == null && !native.DeleteSecret("svc\r", "acc") && !native.HasSecret("svc\n", "acc") ? "1" : "0"));
+
+        bool delOk = kc.Delete("a:b", "c");
+        Console.WriteLine("kc_del=" + (delOk && !kc.Has("a:b", "c") && kc.Has("a", "b:c") ? "1" : "0"));
+
+        // 2. Zan.Jobs: FileJobStorage path/dir guards & CronExpression length/overflow guards
+        string tmpDir = "/tmp/zan_r19_test_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
+        Directory.CreateDirectory(tmpDir);
+
+        bool jobCtrlReject = false;
+        try { new FileJobStorage(tmpDir + "/bad\n.log"); } catch (JobException ex) { jobCtrlReject = ex.error == JobError.StorageFailure; }
+        Console.WriteLine("job_ctrl_reject=" + (jobCtrlReject ? "1" : "0"));
+
+        bool jobDirReject = false;
+        try { new FileJobStorage(tmpDir); } catch (JobException ex) { jobDirReject = ex.error == JobError.StorageFailure; }
+        Console.WriteLine("job_dir_reject=" + (jobDirReject ? "1" : "0"));
+
+        string longCron = Program.RepeatStr(" ", 1025) + "* * * * *";
+        bool cronLongReject = false;
+        try { CronExpression.Parse(longCron); } catch (ArgumentException ex) { cronLongReject = true; }
+        Console.WriteLine("cron_long_reject=" + (cronLongReject && CronExpression.ParseHosting(longCron) == null ? "1" : "0"));
+
+        CronExpression hostCron = CronExpression.ParseHosting("* * * * *");
+        DateTime maxDt = new DateTime(9223372036854775807L, 0);
+        Console.WriteLine("cron_host_overflow=" + (hostCron != null && hostCron.GetNext(maxDt) == null ? "1" : "0"));
+
+        // 3. Zan.Configuration: Env & JSON path/dir guards + JSON nesting depth cap + normal load
+        bool envCtrlReject = false;
+        try { new EnvFileConfigurationProvider(tmpDir + "/a\nb.env").Load(); } catch (IOException ex) { envCtrlReject = true; }
+        Console.WriteLine("env_ctrl_reject=" + (envCtrlReject ? "1" : "0"));
+
+        bool envDirReject = false;
+        try { new EnvFileConfigurationProvider(tmpDir).Load(); } catch (IOException ex) { envDirReject = true; }
+        Console.WriteLine("env_dir_reject=" + (envDirReject ? "1" : "0"));
+
+        bool jsonCtrlReject = false;
+        try { new JsonFileConfigurationProvider(tmpDir + "/a\rb.json").Load(); } catch (IOException ex) { jsonCtrlReject = true; }
+        Console.WriteLine("json_ctrl_reject=" + (jsonCtrlReject ? "1" : "0"));
+
+        bool jsonDirReject = false;
+        try { new JsonFileConfigurationProvider(tmpDir).Load(); } catch (IOException ex) { jsonDirReject = true; }
+        Console.WriteLine("json_dir_reject=" + (jsonDirReject ? "1" : "0"));
+
+        // Valid .env & .json round-trip
+        string envPath = tmpDir + "/app.env";
+        string jsonPath = tmpDir + "/app.json";
+        File.WriteAllText(envPath, "APP__NAME=zan-r19\n");
+        File.WriteAllText(jsonPath, "{\"App\":{\"Port\":8080}}");
+        EnvFileConfigurationProvider envProv = new EnvFileConfigurationProvider(envPath);
+        envProv.Load();
+        JsonFileConfigurationProvider jsonProv = new JsonFileConfigurationProvider(jsonPath);
+        jsonProv.Load();
+        string envVal = "";
+        string jsonVal = "";
+        envProv.TryGet("app:name", out envVal);
+        jsonProv.TryGet("app:port", out jsonVal);
+        Console.WriteLine("cfg_valid=" + (envVal == "zan-r19" && jsonVal == "8080" ? "1" : "0"));
+
+        // Deeply nested JSON (> 128 levels) rejected cleanly
+        string deepPath = tmpDir + "/deep.json";
+        StringBuilder deepSb = new StringBuilder();
+        for (int i = 0; i < 140; i = i + 1) { deepSb.Append("{\"a\":"); }
+        deepSb.Append("1");
+        for (int i = 0; i < 140; i = i + 1) { deepSb.Append("}"); }
+        File.WriteAllText(deepPath, deepSb.ToString());
+        bool jsonDeepReject = false;
+        try { new JsonFileConfigurationProvider(deepPath).Load(); } catch (Exception ex) { jsonDeepReject = true; }
+        Console.WriteLine("json_deep_reject=" + (jsonDeepReject ? "1" : "0"));
+
+        File.Delete(envPath);
+        File.Delete(jsonPath);
+        File.Delete(deepPath);
+        Directory.Delete(tmpDir);
+        return 0;
+    }
+}
