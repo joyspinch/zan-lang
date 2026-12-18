@@ -1,0 +1,109 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+namespace Zan.Compiler.Driver;
+
+// A module has a fixed set of public files. Never ship the input directory
+// recursively: it may contain build logs, source files or stale artifacts.
+internal class WebModulesBundle {
+    public HashSet<string> Tags = new HashSet<string>();
+    public List<string> Inputs = new List<string>();
+    public List<string> Outputs = new List<string>();
+    public bool Canvas;
+    public string Fragments = "";
+    private List<string> sources = new List<string>();
+    private List<string> hashes = new List<string>();
+    private List<string> names = new List<string>();
+    private List<string> views = new List<string>();
+    private string directory;
+
+    public static bool ValidTag(string tag) {
+        if (tag.Length < 3 || tag.Length > 80 || !tag.Contains("-") || tag.EndsWith("-") || tag.StartsWith("xml")) { return false; }
+        for (int i = 0; i < tag.Length; i++) {
+            int c = tag[i];
+            if (c >= 'a' && c <= 'z') { continue; }
+            if (i == 0 || (c != '-' && (c < '0' || c > '9'))) { return false; }
+        }
+        return tag != "annotation-xml" && tag != "color-profile" && tag != "font-face" && tag != "font-face-src" &&
+            tag != "font-face-uri" && tag != "font-face-format" && tag != "font-face-name" && tag != "missing-glyph" && tag != "radio-group";
+    }
+
+    public static string Header(string tag, bool canvas, WebAssets urls) {
+        return "<!-- zan-web-v1 " + tag + (canvas ? " canvas " : " dom ") + urls.Digest("app.css") + " " + urls.Digest("app.wasm") + " -->\n";
+    }
+
+    private string Input(string folder, string name) {
+        string path = folder + "/" + name;
+        if (!File.Exists(path) || File.IsReparsePoint(path)) { throw new Exception("missing or linked WebComponent file: " + path); }
+        this.Inputs.Add(path);
+        return path;
+    }
+
+    public WebModulesBundle(List<string> folders, string output) {
+        this.directory = output + "/modules";
+        if (File.IsReparsePoint(this.directory) || File.Exists(this.directory)) { throw new Exception("invalid modules directory"); }
+        StringBuilder all = new StringBuilder();
+        for (int i = 0; i < folders.Count; i++) {
+            string folder = CompilerPath.TrimTrailingSlash(CompilerPath.NormPath(folders[i]));
+            if (File.IsReparsePoint(folder) || CompilerPath.CanonicalKey(folder) == CompilerPath.CanonicalKey(output)) {
+                throw new Exception("use a separate ordinary WebComponent directory: " + folder);
+            }
+            string view = File.ReadAllText(this.Input(folder, "component.html"));
+            int end = view.IndexOf("\n");
+            if (end < 0) { throw new Exception("invalid component.html in " + folder); }
+            List<string> fields = view.Substring(0, end).Trim().Split(" ");
+            if (fields.Count != 7 || fields[0] != "<!--" || fields[1] != "zan-web-v1" || !WebModulesBundle.ValidTag(fields[2]) ||
+                (fields[3] != "dom" && fields[3] != "canvas") || fields[6] != "-->") {
+                throw new Exception("invalid component.html in " + folder);
+            }
+            string tag = fields[2];
+            if (!this.Tags.Add(tag)) { throw new Exception("duplicate WebComponent: " + tag); }
+            if (fields[3] == "canvas") { this.Canvas = true; }
+            string dest = this.directory + "/" + tag;
+            if (File.IsReparsePoint(dest) || File.Exists(dest) || CompilerPath.CanonicalKey(folder) == CompilerPath.CanonicalKey(dest)) {
+                throw new Exception("invalid component destination: " + dest);
+            }
+            this.names.Add(tag);
+            this.views.Add(view.Substring(end + 1));
+            all.Append(view);
+            // Reject mixed builds before linking the page or touching its output.
+            WebAssets input = new WebAssets("", folder);
+            for (int k = 0; k < 2; k++) {
+                string file = k == 0 ? "app.css" : "app.wasm";
+                this.sources.Add(this.Input(folder, file));
+                if (input.Digest(file) != fields[4 + k]) { throw new Exception("inconsistent WebComponent build: " + folder + "/" + file); }
+                this.Outputs.Add("modules/" + tag + "/" + file);
+                this.hashes.Add(fields[4 + k]);
+            }
+        }
+        this.Fragments = all.ToString();
+    }
+
+    public string Templates(WebAssets urls) {
+        StringBuilder result = new StringBuilder();
+        for (int i = 0; i < this.names.Count; i++) {
+            string css = this.Outputs[2 * i];
+            string wasm = this.Outputs[2 * i + 1];
+            urls.Add(css);
+            urls.Add(wasm);
+            result.Append("<template data-zan-module=\"" + this.names[i] + "\" data-wasm=\"" + urls.Reference(wasm) +
+                "\"><link rel=\"stylesheet\" href=\"" + urls.Reference(css) + "\">" + this.views[i] + "</template>");
+        }
+        return result.ToString();
+    }
+
+    public void Publish(string dir, WebAssets urls, bool publish) {
+        for (int i = 0; i < this.Outputs.Count; i++) {
+            string path = dir + this.Outputs[i];
+            if (File.IsReparsePoint(path) || File.IsReparsePoint(path + ".gz") || Directory.Exists(path) || Directory.Exists(path + ".gz")) {
+                throw new Exception("invalid component output: " + path);
+            }
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            File.Copy(this.sources[i], path);
+            if (urls.Digest(this.Outputs[i]) != this.hashes[i]) { throw new Exception("inconsistent WebComponent build: " + this.sources[i]); }
+            WebPublisher.Gzip(path, publish);
+        }
+    }
+}

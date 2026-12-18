@@ -119,10 +119,13 @@ exports.check = async (browser, channel) => {
         await new Promise(resolve => setTimeout(resolve, 100));
       }
     };
-    await waitFor(() => observer.evaluate(async ({base, first}) => {
-      const registration = await navigator.serviceWorker.getRegistration(base);
-      return registration?.active?.state === 'activated' && !(await caches.has(first));
-    }, {base, first}));
+    // WebKit can retain a stale registration in the observer's JS realm
+    // across activation. Wait for the new worker's cleanup first, then
+    // verify its actual state in a fresh document outside the app scope.
+    await waitFor(() => observer.evaluate(async key => !(await caches.has(key)), first));
+    await observer.reload();
+    await waitFor(() => observer.evaluate(async url =>
+      (await navigator.serviceWorker.getRegistration(url))?.active?.state === 'activated', base));
     const second = (await keys()).find(key => key !== sibling);
     assert.ok(second && second !== first, JSON.stringify(await keys()));
     const desk = await context.newPage();
@@ -130,6 +133,7 @@ exports.check = async (browser, channel) => {
     if (channel) await context.setOffline(true);
     await desk.goto(base + 'index.html#/orders?open=1');
     await desk.waitForSelector('html[data-zan=ready]');
+    assert.equal(await desk.evaluate(() => navigator.serviceWorker.controller?.scriptURL), base + 'zan-sw.js');
     await desk.fill('#clerk', '小溪');
     await desk.press('#clerk', 'Enter');
     await desk.waitForSelector('tbody tr:nth-child(3)');

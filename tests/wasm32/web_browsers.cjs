@@ -7,6 +7,7 @@ const {createServer} = require('node:http');
 const {join} = require('node:path');
 const {chromium, firefox, webkit} = require('playwright');
 const pwa = require('./web_pwa.cjs');
+const components = require('./web_components.cjs');
 
 const [compiler, work, ...names] = process.argv.slice(2);
 const engines = {chrome: [chromium, 'chrome'], edge: [chromium, 'msedge'], firefox: [firefox], webkit: [webkit]};
@@ -81,7 +82,8 @@ async function check(name) {
     const context = await browser.newContext({viewport: {width: 375, height: 800}});
     context.setDefaultTimeout(15000);
     // On Windows, WebKit may start a separate process for a second tab.
-    if (name === 'webkit') context.setDefaultNavigationTimeout(60000);
+    const navigation = {timeout: name === 'webkit' ? 60000 : 15000};
+    context.setDefaultNavigationTimeout(navigation.timeout);
     const page = await context.newPage();
     await page.addInitScript(() => {
       window.streams = 0;
@@ -95,9 +97,10 @@ async function check(name) {
     page.on('pageerror', error => { errors.push(String(error)); console.error(name, error); });
     page.on('console', msg => { if (msg.type() === 'error' && !/404|Failed to load resource/.test(msg.text())) console.error(name, msg.text()); });
     await page.route('https://example.org/**', route => route.abort());
-    const wasm = page.waitForRequest(r => r.url().includes('/dom/app.wasm?'));
-    await page.goto(base + 'dom/index.html', {waitUntil: 'domcontentloaded'});
-    await wasm;
+    await Promise.all([
+      page.waitForRequest(r => r.url().includes('/dom/app.wasm?'), navigation),
+      page.goto(base + 'dom/index.html', {waitUntil: 'domcontentloaded'}),
+    ]);
     assert.equal(await page.textContent('h1'), '静态首屏');
     assert.equal(await page.textContent('#rows li'), '静态占位');
     await page.fill('#topicInput', '预输入');
@@ -168,10 +171,12 @@ async function check(name) {
         `${area} 卷一📖 200 200 200  200 404`);
     }
     const orders = base + 'orders/index.html';
-    const download = page.waitForResponse(r => r.url().includes('/orders/app.wasm?'));
-    await page.goto(orders + '#/orders?open=1');
+    const [download] = await Promise.all([
+      page.waitForResponse(r => r.url().includes('/orders/app.wasm?'), navigation),
+      page.goto(orders + '#/orders?open=1'),
+    ]);
     await page.waitForSelector('html[data-zan=ready]');
-    assert.equal((await download).headers()['content-encoding'], 'gzip');
+    assert.equal(download.headers()['content-encoding'], 'gzip');
     assert.equal(await page.evaluate(() => window.streams), 1);
     const enter = async clerk => {
       await page.fill('#clerk', clerk);
@@ -250,6 +255,7 @@ async function check(name) {
     assert.deepEqual(errors, []);
     await context.close();
     await pwa.check(browser, channel);
+    await components.check(browser);
     console.log(`${name} ${browser.version()} passed`);
   } finally {
     await browser.close();
@@ -260,6 +266,7 @@ async function check(name) {
 (async () => {
   publish();
   pwa.publish(compiler, work);
+  components.publish(compiler, work);
   for (const name of names.length ? names : Object.keys(engines)) {
     try { await check(name); }
     catch (error) { console.error(name, error); process.exitCode = 1; }

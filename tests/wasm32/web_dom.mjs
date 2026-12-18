@@ -209,3 +209,50 @@ assert.match(republish(), /const files = \[\s*\]/);
 assert.deepEqual(read('zan-web.js'), js);
 assert.equal(readFileSync(unrelated, 'utf8'), 'not a source asset');
 console.log('Zan static DOM and WebAssembly bindings passed');
+
+const components = join(dirname(dest), 'web-component');
+const sample = fileURLToPath(new URL('../../examples/web_components/', import.meta.url));
+function componentBuild(source, name, ...args) {
+  const p = spawnSync(compiler, [join(sample, `${source}.zan`), '--auto-stdlib', '--target', 'web',
+    '--publish', '-o', join(components, name), ...args], {encoding: 'utf8'});
+  if (p.error) throw p.error;
+  return p;
+}
+function reject(source, diagnostic, ...args) {
+  const p = componentBuild(source, 'invalid', ...args);
+  assert.notEqual(p.status, 0, args.join(' '));
+  assert.match(p.stderr + p.stdout, diagnostic);
+}
+const tracker = join(components, 'tracker');
+const flags = ['--web-component', 'book-tracker'];
+const include = ['--web-module', tracker];
+mkdirSync(components, {recursive: true});
+reject('Tracker', /--web-component/, '--check-only');
+reject('Tracker', /custom element/, '--web-component', '../bad-tag', '--check-only');
+reject('Tracker', /containing page/, ...flags, '--pwa', '--check-only');
+reject('Board', /registered --web-module/, '--check-only');
+const compiled = componentBuild('Tracker', 'tracker', ...flags);
+assert.equal(compiled.status, 0, compiled.stderr);
+reject('Board', /duplicate WebComponent/, ...include, ...include, '--check-only');
+const built = componentBuild('Board', 'site', ...include, '--pwa');
+assert.equal(built.status, 0, built.stderr);
+const page = file => readFileSync(join(components, 'site', file));
+assert.match(page('index.html').toString(), /<template data-zan-module="book-tracker"/);
+for (const file of ['app.wasm', 'app.css']) {
+  const name = `modules/book-tracker/${file}`;
+  const bytes = page(name);
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  assert.ok(page('index.html').includes(`${name}?v=${digest.slice(0, 16)}`));
+  assert.ok(page('zan-sw.js').includes(digest));
+  assert.deepEqual(bytes, gunzipSync(page(name + '.gz')));
+}
+const altered = readFileSync(join(tracker, 'app.css'));
+altered[0] ^= 1;
+writeFileSync(join(tracker, 'app.css'), altered);
+reject('Board', /inconsistent WebComponent build/, ...include, '--check-only');
+const previous = page('modules/book-tracker/app.css');
+const mixed = componentBuild('Board', 'site', ...include, '--pwa');
+assert.notEqual(mixed.status, 0);
+assert.match(mixed.stderr + mixed.stdout, /inconsistent WebComponent build/);
+assert.deepEqual(page('modules/book-tracker/app.css'), previous);
+console.log('WebComponent packaging, diagnostics and content versions passed');

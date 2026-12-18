@@ -177,6 +177,13 @@ exe**，于是 A 用例的输出被拿去和 B 用例的 golden 比，报出与 
 收到含查询串的路径，`Form.Navigate("/orders?open=1")` 写入历史。见 `templates/web/web-orders/README.md` 或 `zan_example` 的 `web-orders` 主题。
 `--publish` 另生成四个 `.gz` 副本。保留原文件，按 `Accept-Encoding` 协商并返回 `Content-Encoding: gzip`
 和 `Vary: Accept-Encoding`。`.wasm` 使用 `application/wasm` 以启用流式实例化。
+可复用组件见 `examples/web_components/README.md`（`zan_example` 主题 `web-components`）。先用
+`--target web --publish --web-component book-tracker -o build/tracker` 编译 `WebComponent` 和 HTML 片段，
+再为父页面加 `--web-module build/tracker`，多个目录可重复传入。部署父页面输出目录，保留 `modules/`。
+`param-step="5"` 和 `:param-title="title"` 通过 `OnParameter` 传字符串，挂载用 `OnMount()`，
+`Emit(message)` 对应父页面 `@message`，移除时在 `OnUnmount()` 做同步清理。`loading="lazy"` 可见时加载，
+`loading="manual"` 点击 `data-zan-load` 加载，下载失败后同一按钮可重试。PWA 接管后需联网加载一次该模块才能离线使用。
+
 局部标准控件用 `--target web --web-canvas --publish`，见 `examples/web_canvas/README.md`（`zan_example` 主题 `web-canvas`）。
 `<canvas :surface="ring">` 在模板外独占一个 `WebCanvas` 字段，`OnLoad()` 中用 `new WebCanvas(control)` 初始化。
 CSS 明确宽高，DOM 保留输入和文字。事件中更新控件后调用 `Invalidate()`，动画用 `Animate(this.Tick)`，

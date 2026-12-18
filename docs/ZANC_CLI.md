@@ -582,6 +582,18 @@ python -m http.server 8080 --bind 127.0.0.1 --directory dist/web
 - `--check-only` 检查视图与事件绑定。`--emit-deps <path>` 包含模板、CSS、资产和 Web 宿主。`web` 使用内置 WASI 工具链生成浏览器模块，`-c`、非可执行文件输出、自定义 sysroot、`--linker clang` 和 `--check-leaks` 不适用。
 - 当前支持单个声明式表单、浏览器异步请求、文本和对象列表。任意动态建树、多窗口、完整桌面控件和 CSS 方言、原生文件系统、后台线程及 3D 渲染不在此目标的支持范围。需要整页 GUI 主循环或游戏循环的应用继续使用 `--target wasm32` 及其 Canvas 宿主。
 
+#### 可复用组件和按需加载
+
+```powershell
+build/zanc examples/web_components/Tracker.zan --auto-stdlib --target web --publish --web-component book-tracker -o build/tracker
+build/zanc examples/web_components/Board.zan --auto-stdlib --target web --publish --web-module build/tracker --pwa -o dist/web-components
+```
+
+- `--web-component <tag>` 编译一个 `WebComponent` 和同名 HTML 片段，定义 `WEB_COMPONENT`。标签使用含连字符的小写自定义元素名，例如 `book-tracker`。输出为 `component.html`、`app.css` 和 `app.wasm`。可加 `--web-canvas`。路由、资源目录、`--pwa` 和 `--web-module` 由父页面管理。
+- `--web-module <dir>` 每次引入一个可信组件目录，可重复指定，标签须唯一。`--check-only` 也会核对 CSS 与 WASM 摘要。`--emit-deps` 记录组件三件文件和专用宿主。页面嵌入模板并按标签发布 `modules/<tag>/app.css` 和 `app.wasm`，发布模式生成 gzip 副本。不要使用 `<base>`。
+- `param-step="5"` 传常量，`:param-title="title"` 绑定标量字段。组件先收到 `OnParameter(name, value)`，再执行 `OnMount()`。参数值均为字符串。`Emit(message)` 通过 `@message` 回传。每次从 DOM 移除已挂载的组件都会执行 `OnUnmount()`。同一标签共享编译结果，每个实例有独立内存和 Shadow DOM。
+- 默认立即加载，`loading="lazy"` 等待进入视口，`loading="manual"` 等待点击 `data-zan-load` 或调用 `load()`。下载失败后可重试。浏览器需支持自定义元素和 Shadow DOM。完整示例与离线验收见[阅读手账](../examples/web_components/README.md)。
+
 #### 局部 Canvas 控件
 
 ```powershell
@@ -629,6 +641,7 @@ python -m http.server 8080 --bind 127.0.0.1 --directory dist/orders-pwa
 - 在线访问一次 HTTPS 站点或本机回环地址。等 Service Worker 激活后，目录首页和 `index.html` 及其 `#` 路由可离线打开。安装入口由浏览器和系统提供。禁用 Service Worker 时仍可在线使用普通页面。浏览器清理站点数据后需要联网重新缓存。
 - 缓存包含四个入口文件、清单、图标及本次发布的全部 `assets/`，按目录和版本隔离。大文件会增加首次安装流量和空间。外链、业务接口、POST、Range 和自定义查询串不在预缓存范围。离线提交和后端同步由应用实现。
 - 整套文件一起部署。`zan-sw.js` 使用 JavaScript MIME 和 `Cache-Control: no-cache`，清单使用 `application/manifest+json`。不要让 CDN 改写文件内容或丢弃版本参数。浏览器检测到更新后逐个校验解压后的 SHA-256。下载或校验失败会保留旧版，成功后关闭所有旧页面和已安装应用窗口，再打开使用新版。
+- 安装时跳过 `modules/`。Service Worker 接管页面后，模块 CSS 和 WASM 首次联网请求时逐个校验摘要并缓存，成功后可离线重开。更新版本后需重新加载所需模块。
 - 撤销离线功能时，在上一次 PWA 输出目录中去掉 `--pwa` 重新发布，连同生成的注销脚本 `zan-sw.js` 一起上线并保留在原 URL，供回访用户更新。仅删除脚本可能使旧缓存继续生效。注销只清理该应用的离线缓存，保留本机业务数据。
 
 #### 浏览器存储

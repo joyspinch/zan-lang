@@ -1,6 +1,6 @@
 // Included only with --web-canvas. Zan.Gui owns layout and rendering.
 // Canvas is a presentation surface, never the source of input or DOM state.
-function webCanvas(el, slot, app) {
+function webCanvas(el, slot, app, scope) {
   const view = el.ownerDocument.defaultView;
   let context, image, pending = false, previous, active = !view.IntersectionObserver;
   function schedule() {
@@ -60,16 +60,27 @@ function webCanvas(el, slot, app) {
       console.warn('Zan Web canvas unavailable', error);
     }
   }
-  if (view.ResizeObserver) new view.ResizeObserver(schedule).observe(el);
+  const resize = view.ResizeObserver && new view.ResizeObserver(schedule);
+  resize?.observe(el);
+  let visibility;
   if (view.IntersectionObserver) {
-    new view.IntersectionObserver(([entry]) => {
+    visibility = new view.IntersectionObserver(([entry]) => {
       active = entry.isIntersecting;
       if (active) schedule();
       else previous = undefined;
-    }).observe(el);
+    });
+    visibility.observe(el);
   }
   view.addEventListener('resize', schedule);
   el.ownerDocument.addEventListener('visibilitychange', schedule);
   el.addEventListener('contextrestored', schedule);
+  scope?.cleanup.push(() => {
+    active = false;
+    resize?.disconnect();
+    visibility?.disconnect();
+    view.removeEventListener('resize', schedule);
+    el.ownerDocument.removeEventListener('visibilitychange', schedule);
+    el.removeEventListener('contextrestored', schedule);
+  });
   return schedule;
 }
