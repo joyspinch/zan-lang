@@ -1,0 +1,283 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Driver;
+
+// Keep the author's HTML (including text, entities and whitespace) intact.
+// Only directives on start tags are lowered. No HTML value becomes executable
+// source: identifiers must resolve to declarations, data-arg stays in the DOM.
+internal class WebDocument {
+    private StringInterner names;
+    private Dictionary<string, string> fields = new Dictionary<string, string>();
+    private Dictionary<string, string> methods = new Dictionary<string, string>();
+    private HashSet<string> members = new HashSet<string>();
+    private HashSet<string> statics = new HashSet<string>();
+    private string owner;
+    private HashSet<string> ids = new HashSet<string>();
+    private StringBuilder declarations = new StringBuilder();
+    private StringBuilder events = new StringBuilder();
+    private StringBuilder reads = new StringBuilder();
+    private int nextSlot;
+    private string cssName;
+    private bool linkedCss;
+    private bool viewport;
+    private int headEnd = -1;
+    private int bodyEnd = -1;
+    private int htmlStart = -1;
+    private int bodyStart = -1;
+    private int htmlEnd = -1;
+
+    public WebDocument(AstArena arena, StringInterner names, int view) {
+        this.names = names;
+        this.owner = names.Get(arena.GetNode(view).NameId);
+        this.members.Add(this.owner);
+        for (int i = 0; i < arena.ChildCount(view); i++) {
+            int mid = arena.GetChild(view, i);
+            AstNode m = arena.GetNode(mid);
+            string key = names.Get(m.NameId);
+            this.members.Add(key);
+            if ((m.Flags & AstFlags.Static()) != 0) { this.statics.Add(key); }
+            if (m.Kind == AstKind.FieldDecl && m.A >= 0) {
+                this.fields[key] = names.Get(arena.GetNode(m.A).NameId);
+            }
+            if (m.Kind != AstKind.MethodDecl) { continue; }
+            string arg = "";
+            for (int j = 0; j < m.ListLen; j++) {
+                AstNode p = arena.GetNode(arena.GetChild(mid, j));
+                if (p.Kind != AstKind.ParamDecl) { continue; }
+                arg = arg == "" ? names.Get(arena.GetNode(p.A).NameId) : "multiple";
+            }
+            this.methods[key] = arg;
+        }
+    }
+
+    private string Slot() {
+        this.nextSlot++;
+        return Convert.ToString(this.nextSlot);
+    }
+
+    private string Member(string key) {
+        return (this.statics.Contains(key) ? this.owner : "this") + "." + key;
+    }
+
+    private string Event(string ev, string name) {
+        if (ev != "click" && ev != "input" && ev != "change" && ev != "submit" && ev != "focus" && ev != "blur" &&
+            ev != "keydown" && ev != "keyup" && ev != "dblclick") { throw new Exception("unsupported DOM event @" + ev); }
+        string arg = "";
+        if (!this.methods.TryGetValue(name, out arg) || (arg != "" && arg != "string")) {
+            throw new Exception("@" + ev + " requires a method with zero arguments or one string: " + name);
+        }
+        string slot = this.Slot();
+        this.events.Append("if (slot == " + slot + ") { " + this.Member(name) + "(" + (arg == "" ? "" : "payload") + "); return; }\n");
+        return "data-zweb-on-" + ev + "=\"" + slot + "\"";
+    }
+
+    private string Binding(string prop, string name) {
+        if (prop != "bind" && prop != "text" && prop != "class" && prop != "value" && prop != "visible" &&
+            prop != "disabled" && prop != "checked") { throw new Exception("unsupported web binding: " + prop); }
+        string type = "";
+        if (!this.fields.TryGetValue(name, out type) || (type != "string" && type != "int" && type != "bool" && type != "double")) {
+            throw new Exception("expected a string, int, double or bool field for " + prop + ": " + name);
+        }
+        if ((prop == "visible" || prop == "disabled" || prop == "checked") && type != "bool") {
+            throw new Exception(prop + " requires a bool field: " + name);
+        }
+        string slot = this.Slot();
+        string field = this.Member(name);
+        string expr = type == "string" ? "(" + field + " ?? \"\")" : "Convert.ToString(" + field + ")";
+        this.reads.Append("if (slot == " + slot + ") { return " + expr + "; }\n");
+        if (prop == "bind") {
+            string assign = field + " = payload;";
+            if (type == "bool") { assign = field + " = payload == \"true\";"; }
+            if (type == "int" || type == "double") {
+                string parser = type == "int" ? "Int32" : "Double";
+                assign = type + " parsed = 0; if (" + parser + ".TryParse(payload, out parsed)) { " + field + " = parsed; }";
+            }
+            this.events.Append("if (slot == " + slot + ") { " + assign + " return; }\n");
+        }
+        return "data-zweb-" + prop + "=\"" + slot + "\"";
+    }
+
+    private string Element(string id) {
+        if (id == "") { return ""; }
+        if (!this.ids.Add(id)) { throw new Exception("duplicate HTML id: " + id); }
+        if (this.members.Contains(id) || !this.names.Contains(id)) { return ""; }
+        for (int i = 0; i < id.Length; i++) {
+            int c = id[i] & 255;
+            if (c != 95 && !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) && !(i > 0 && c >= 48 && c <= 57)) { return ""; }
+        }
+        int tag = 0;
+        this.names.InternSliceWithHashAndTag(id, 0, id.Length, StringInterner.HashSlice(id, 0, id.Length), out tag);
+        if (tag != 0) { return ""; }
+        string slot = this.Slot();
+        this.declarations.Append("private WebElement " + id + " = new WebElement();\n");
+        this.reads.Append("if (slot == " + slot + ") { return this." + id + ".Text; }\n");
+        this.events.Append("if (slot == " + slot + ") { this." + id + ".Text = payload; return; }\n");
+        string visible = this.Slot();
+        this.reads.Append("if (slot == " + visible + ") { return this." + id + ".Visibility; }\n");
+        return " data-zweb-element=\"" + slot + "\" data-zweb-element-visible=\"" + visible + "\"";
+    }
+
+    private static bool Space(int c) { return c == 32 || c == 10 || c == 13 || c == 9 || c == 12; }
+
+    private string Open(string raw, string tag, int p) {
+        StringBuilder result = new StringBuilder();
+        int keep = 0;
+        string id = "";
+        string label = "";
+        string options = "";
+        bool check = tag == "switch" || tag == "checkbox";
+        if (check) {
+            result.Append("<input type=\"checkbox\"" + (tag == "switch" ? " role=\"switch\"" : ""));
+            keep = p;
+        }
+        while (p < raw.Length - 1) {
+            while (p < raw.Length && WebDocument.Space(raw[p])) { p++; }
+            if (p >= raw.Length - 1 || raw[p] == '/') { break; }
+            int start = p;
+            while (p < raw.Length - 1 && raw[p] != '=' && raw[p] != '/' && !WebDocument.Space(raw[p])) { p++; }
+            if (p == start) { throw new Exception("malformed attribute on <" + tag + ">"); }
+            string key = raw.Substring(start, p - start).ToLower();
+            while (p < raw.Length && WebDocument.Space(raw[p])) { p++; }
+            string value = "";
+            if (p < raw.Length && raw[p] == '=') {
+                p++;
+                while (p < raw.Length && WebDocument.Space(raw[p])) { p++; }
+                if (p >= raw.Length - 1) { throw new Exception("missing value for " + key); }
+                int q = raw[p];
+                if (q == 34 || q == 39) {
+                    p++;
+                    int first = p;
+                    while (p < raw.Length && raw[p] != q) { p++; }
+                    value = raw.Substring(first, p - first);
+                    p++;
+                } else {
+                    int first = p;
+                    while (p < raw.Length - 1 && !WebDocument.Space(raw[p])) { p++; }
+                    value = raw.Substring(first, p - first);
+                }
+            }
+            string replace = "";
+            if (key == "id") { id = value; }
+            if (tag == "meta" && key == "name" && value.ToLower() == "viewport") { this.viewport = true; }
+            if (tag == "link" && key == "href" && (value == this.cssName || value == "./" + this.cssName || value == "app.css")) {
+                replace = "href=\"app.css\"";
+                this.linkedCss = true;
+            } else if (key.StartsWith("@")) { replace = this.Event(key.Substring(1), value); }
+            else if (key.StartsWith("z-on:") || key.StartsWith("v-on:")) { replace = this.Event(key.Substring(5), value); }
+            else if (key.StartsWith("data-on-")) { replace = this.Event(key.Substring(8), value); }
+            else if (key == "bind" || key.StartsWith(":")) { replace = this.Binding(key == "bind" ? key : key.Substring(1), value); }
+            else if (key.StartsWith("data-zweb-") || key == "data-for") { throw new Exception("unsupported or reserved web directive: " + key); }
+            else if (check && key == "label") { label = value.Replace("<", "&lt;"); replace = " "; }
+            else if (tag == "radio-group" && key == "data-options") { options = value; }
+            if (replace != "") {
+                result.Append(raw.Substring(keep, start - keep));
+                result.Append(replace);
+                keep = p;
+            }
+        }
+        result.Append(raw.Substring(keep, p - keep));
+        result.Append(this.Element(id));
+        result.Append(raw.Substring(p));
+        string markup = result.ToString();
+        if (tag == "radio-group") {
+            if (options == "" || markup.EndsWith("/>")) { throw new Exception("radio-group requires data-options and a closing tag"); }
+            List<string> labels = options.Split("|");
+            string group = "zan-radio-" + this.Slot();
+            for (int i = 0; i < labels.Count; i++) {
+                markup = markup + "<label><input type=\"radio\" name=\"" + group + "\" value=\"" + Convert.ToString(i) +
+                    "\">" + labels[i].Replace("<", "&lt;") + "</label>";
+            }
+        }
+        return label == "" ? markup : "<label>" + markup + label + "</label>";
+    }
+
+    public string Render(string html, string cssName) {
+        this.cssName = cssName;
+        string lower = html.ToLower();
+        StringBuilder outHtml = new StringBuilder();
+        int pos = 0;
+        while (pos < html.Length) {
+            int start = html.IndexOf("<", pos);
+            if (start < 0) { outHtml.Append(html.Substring(pos)); break; }
+            outHtml.Append(html.Substring(pos, start - pos));
+            if (start + 4 <= html.Length && html.Substring(start, 4) == "<!--") {
+                int endComment = html.IndexOf("-->", start + 4);
+                if (endComment < 0) { throw new Exception("unterminated HTML comment"); }
+                pos = endComment + 3;
+                outHtml.Append(html.Substring(start, pos - start));
+                continue;
+            }
+            bool closing = start + 1 < html.Length && html[start + 1] == '/';
+            int first = start + (closing ? 2 : 1);
+            if (first >= html.Length || (lower[first] != '!' && (lower[first] < 'a' || lower[first] > 'z'))) {
+                outHtml.Append("<"); pos = start + 1; continue;
+            }
+            int p = first;
+            while (p < html.Length && html[p] != '>' && html[p] != '/' && !WebDocument.Space(html[p])) { p++; }
+            string tag = lower.Substring(first, p - first);
+            int q = 0;
+            int end = p;
+            while (end < html.Length) {
+                int c = html[end];
+                if (q != 0) { if (c == q) { q = 0; } }
+                else if (c == 34 || c == 39) { q = c; }
+                else if (c == 62) { break; }
+                end++;
+            }
+            if (end >= html.Length) { throw new Exception("unterminated HTML tag: " + tag); }
+            string raw = html.Substring(start, end - start + 1);
+            pos = end + 1;
+            if (closing) {
+                if (tag == "head") { this.headEnd = outHtml.Length; }
+                if (tag == "body") { this.bodyEnd = outHtml.Length; }
+                if (tag == "html") { this.htmlEnd = outHtml.Length; }
+                if (tag != "switch" && tag != "checkbox") { outHtml.Append(raw); }
+                continue;
+            }
+            if (tag.StartsWith("!")) { outHtml.Append(raw); continue; }
+            if (tag == "body") { this.bodyStart = outHtml.Length; }
+            outHtml.Append(this.Open(raw, tag, p - start));
+            if (tag == "html") { this.htmlStart = outHtml.Length; }
+            if (tag == "style" || tag == "script" || tag == "textarea" || tag == "title") {
+                int close = lower.IndexOf("</" + tag, pos);
+                if (close < 0) { throw new Exception("missing closing tag: " + tag); }
+                outHtml.Append(html.Substring(pos, close - pos));
+                pos = close;
+            }
+        }
+        string page = outHtml.ToString();
+        string head = this.viewport ? "" : "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">";
+        if (!this.linkedCss) { head = head + "<link rel=\"stylesheet\" href=\"app.css\">"; }
+        string script = "<script type=\"module\" src=\"./zan-web.js\"></script>";
+        if (this.htmlStart < 0 && this.bodyStart < 0 && this.headEnd < 0) {
+            return "<!doctype html>\n<html><head><meta charset=\"utf-8\">" + head + "</head><body>" + page + script + "</body></html>\n";
+        }
+        int tail = this.bodyEnd >= 0 ? this.bodyEnd : (this.htmlEnd >= 0 ? this.htmlEnd : page.Length);
+        page = page.Substring(0, tail) + script + page.Substring(tail);
+        if (this.headEnd < 0) {
+            this.headEnd = this.htmlStart >= 0 ? this.htmlStart : this.bodyStart;
+            head = "<head><meta charset=\"utf-8\">" + head + "</head>";
+        }
+        return page.Substring(0, this.headEnd) + head + page.Substring(this.headEnd);
+    }
+
+    public string Source(string name, string ns, bool main) {
+        StringBuilder code = new StringBuilder();
+        code.Append("using System;\nusing Zan.Gui.Markup.Forms;\n");
+        if (ns != "") { code.Append("namespace " + ns + ";\n"); }
+        code.Append("partial class " + name + " {\n");
+        if (!main) { code.Append("public static void Main() { new " + name + "().Show(); }\n"); }
+        code.Append(this.declarations.ToString());
+        string arg = "";
+        if (this.methods.TryGetValue("OnLoad", out arg)) {
+            code.Append("public override void WebLoad() { " + this.Member("OnLoad") + "(" + (arg == "" ? "" : "this") + "); }\n");
+        }
+        code.Append("public override void WebDispatch(int slot, string payload) {\n" + this.events.ToString() + "}\n");
+        code.Append("public override string? WebRead(int slot) {\n" + this.reads.ToString() + "return null;\n}\n}\n");
+        return code.ToString();
+    }
+}

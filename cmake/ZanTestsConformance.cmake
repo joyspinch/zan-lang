@@ -2248,6 +2248,10 @@ if(ZAN_NODE_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/toolchain/wasm32/libc.a"
               --wasm-node "${ZAN_NODE_EXECUTABLE}")
     set_tests_properties(compiler_wasm32_runtime_bundle PROPERTIES TIMEOUT 300 LABELS "full;standard")
   endif()
+  add_test(NAME case_zanc2_web_dom
+    COMMAND "${ZAN_NODE_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/wasm32/web_dom.mjs"
+      "${_zanc2_tool_compiler}" "${CMAKE_BINARY_DIR}/cases/case_zanc2_web_dom")
+  set_tests_properties(case_zanc2_web_dom PROPERTIES TIMEOUT 300)
   add_test(NAME case_zanc2_wasm32_cast_rtti
     COMMAND ${CMAKE_COMMAND}
       -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
