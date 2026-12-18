@@ -74,15 +74,13 @@ Set-Location D:/project/zan-lang
 build/pin-circle/PinCircle.exe
 ```
 
-入口 `main.zan` 排在首位，随后 `src` 目录递归纳入 `PinWorld`、`PinView`、Entities、Scenes 和 HUD 的全部源码，已列入口不会重复纳入。`--package-project .` 使用当前主仓的 `packages/`。`--embed 磁盘路径=内嵌前缀` 把模板素材放到程序内的 `assets/`，运行时不需要另找模板目录。生成的原生驱动文件应与程序保持在同一目录。
+入口 `main.zan` 排在首位，随后 `src` 目录递归纳入 `PinWorld`、`PinView`、Entities、Scenes 和 HUD 的全部源码，已列入口不会重复纳入。在已恢复 SDK 包（`scripts/restore_sdk_packages.py`）的主仓内用 `--package-project .` 复用锁定的 `packages/`；`--embed 磁盘路径=内嵌前缀` 把模板素材放到程序内的 `assets/`，运行时不需要另找模板目录。生成的原生驱动文件应与程序保持在同一目录。
 
-使用模板时保留 `assets/` 目录，普通运行从项目资源目录读取；发布可显式使用 `--embed` 内嵌资源。以下从项目根目录编译，使用当前主仓编译器和包：
+使用模板新建独立项目时，先按 `zan.pkg` 安装依赖（`zan-pm install --registry github:joyspinch`），再从项目根目录编译（编译器会自动发现 `.zan-packages/`）：
 
 ```powershell
-& D:/project/zan-lang/scripts/build_gate.ps1 -Name build -Script {
-    New-Item -ItemType Directory -Force build | Out-Null
-    D:/project/zan-lang/build/zanc.exe src/main.zan src --auto-stdlib --package-project D:/project/zan-lang --embed assets=assets --publish --subsystem windows -o build/game.exe
-}
+zan-pm install --registry github:joyspinch
+zanc src/main.zan src --auto-stdlib --embed assets=assets --publish --subsystem windows -o build/game.exe
 build/game.exe
 ```
 

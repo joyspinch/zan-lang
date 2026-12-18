@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     把仓库里的游戏模板导出成仓库外的独立项目。
 
@@ -257,7 +257,7 @@ $profile = $profiles[$templateName]
 if ($profile) { $rules += $profile }
 if ($assetGames -contains $templateName) { $rules += $assetGameRules }
 
-$textExtensions = @('.ps1', '.py', '.zan', '.md', '.json', '.proj', '.manifest', '.css',
+$textExtensions = @('.ps1', '.py', '.zan', '.md', '.json', '.proj', '.pkg', '.manifest', '.css',
     '.html', '.txt', '.js', '.yml', '.yaml', '.toml', '.cfg', '.ini', '.bat', '.cmd', '.sh')
 
 function Copy-Tree([string]$from, [string]$to) {

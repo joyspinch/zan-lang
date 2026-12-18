@@ -87,7 +87,7 @@
 
 ## 运行与编译
 
-在主仓根目录：
+在独立项目根目录先执行 `zan-pm install --registry github:joyspinch` 安装 `zan.pkg` 依赖，再编译运行；或在启用 SDK 包（`scripts/restore_sdk_packages.py`）的主仓根目录执行：
 
 ```powershell
 Set-Location D:/project/zan-lang

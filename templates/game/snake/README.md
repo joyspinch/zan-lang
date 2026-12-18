@@ -92,7 +92,7 @@ Set-Location D:/project/zan-lang
 build/snake.exe
 ```
 
-首个参数指定 `Main` 所在文件，随后 `src` 目录递归纳入游戏、Entities、Scenes 和 HUD 的全部 `.zan`，已列入口不会重复纳入。`--package-project .` 使用当前主仓的 `packages/`。`--embed 磁盘路径=内嵌前缀` 将图片和 `assets/scenes/*.html` 一起内嵌到 `assets/`；HTML 是运行期资源，不作为编译输入。生成的原生驱动文件应与程序保持在同一目录。
+首个参数指定 `Main` 所在文件，随后 `src` 目录递归纳入游戏、Entities、Scenes 和 HUD 的全部 `.zan`，已列入口不会重复纳入。独立项目先运行 `zan-pm install --registry github:joyspinch` 安装 `zan.pkg` 依赖（在已恢复 SDK 包的主仓根目录可用 `--package-project .`）。`--embed 磁盘路径=内嵌前缀` 将图片和 `assets/scenes/*.html` 一起内嵌到 `assets/`；HTML 是运行期资源，不作为编译输入。生成的原生驱动文件应与程序保持在同一目录。
 
 源码分工
 --------

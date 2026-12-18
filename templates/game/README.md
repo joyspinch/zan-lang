@@ -58,20 +58,20 @@ snake 的 `SnGame.CreateHeadless` 就是为此从界面里拆出来的）。
 
 ## 引擎模块在哪
 
-游戏引擎在 `packages/Zan.Game`（按品类分模块）：
+游戏引擎拆分为独立包仓库（基础底座 `Zan.Game` 与各品类子包 `Zan.Game.*`，通过模板根目录的 `zan.pkg` + `zan-pm install --registry github:joyspinch` 按需安装）：
 
-| 模块 | 职责 | 谁在用 |
+| 包 / 模块 | 职责 | 谁在用 |
 |------|------|--------|
-| `Game.Core` | Scene / Entity / GameClock / Camera2D / SceneManager | 全品类 |
-| `Game.Foundation` | 确定性随机、对象池、Tween、输入映射、场景路由 | 肉鸽、放置 |
-| `Game.Arcade2D` | 几何、碰撞、动画、实体池 | 街机、平台 |
-| `Game.Board` | 网格、回合、命令校验、快照 | 棋类、解谜 |
-| `Game.Cards` | 牌目录、三区牌堆、战斗结算、演播队列 | 斗地主、肉鸽 |
-| `Game.Tactics` | 流场寻路、RVO 避障、炮塔、波次、弹道池 | 塔防、RTS |
-| `Game.Idle` | 大数、飘字池、离线收益、钱包、放置状态机（IdleState/IdleBuilding） | 放置 |
-| `Game.Arpg` | 地图、战斗、装备、成长、存档、服务器 | 传奇、无为 |
+| `Zan.Game` (`Zan.Game.Core`) | Scene / Entity / GameClock / Camera2D / SceneManager | 全品类 |
+| `Zan.Game` (`Zan.Game.Foundation`) | 确定性随机、对象池、Tween、输入映射、场景路由 | 肉鸽、放置 |
+| `Zan.Game` (`Zan.Game.Arcade2D`) | 几何、碰撞、动画、实体池 | 街机、平台 |
+| `Zan.Game.Board` | 网格、回合、命令校验、快照 | 棋类、解谜 |
+| `Zan.Game.Cards` | 牌目录、三区牌堆、战斗结算、演播队列 | 斗地主、肉鸽 |
+| `Zan.Game.Tactics` | 流场寻路、RVO 避障、炮塔、波次、弹道池 | 塔防、RTS |
+| `Zan.Game.Idle` | 大数、飘字池、离线收益、钱包、放置状态机（IdleState/IdleBuilding） | 放置 |
+| `Zan.Game.Arpg` | 地图、战斗、装备、成长、存档、服务器 | 传奇、无为 |
 
-`packages/Zan.Game/src/Game/README.md` 有模块全景图。
+模块全景图见独立包 `Zan.Game`（`github:joyspinch/zan-game`）的 README。
 
 ## 模板与包的边界
 
@@ -89,15 +89,15 @@ snake 的 `SnGame.CreateHeadless` 就是为此从界面里拆出来的）。
 
 **共享的是机制与通用资源；不共享模板本身。**
 
-- ✅ 共享：`packages/` 里的通用机制、`assets/game/` 里的色板/纹理/UI 底板、
+- ✅ 共享：独立包仓库里的通用机制（经 `zan.pkg` 安装到 `.zan-packages/`）、`assets/game/` 里的色板/纹理/UI 底板、
   `scripts/gen_game_art.ps1` 的统一风格串。
-- ❌ 不共享：**不存在"公共模板"**。每个模板是**独立项目**：自己的 `src/`、
+- ❌ 不共享：**不存在"公共模板"**。每个模板是**独立项目**：自己的 `zan.pkg`、自己的 `src/`、
   自己的 `assets/`、自己的入口与玩法。模板之间不许互相引用文件，
   `templates/` 下也不许出现 `_common` / `base` / `shared` 这类公共骨架目录。
 
 为什么：模板是"怎么做一个游戏"的示范，被当成公共骨架后，每个项目都要改一遍
-公共代码，改动互相打架，修复也无法回流。要复用就抽包（`packages/`），
-项目里 `using` 调包，而不是"复制公共模板再改"。
+公共代码，改动互相打架，修复也无法回流。要复用就抽成独立包，
+项目里声明 `zan.pkg` 并 `using` 调包，而不是"复制公共模板再改"。
 
 这两条由门禁自动检查（`scripts/check_game_templates.py`，已接进
 `scripts/gate_templates.ps1`）：

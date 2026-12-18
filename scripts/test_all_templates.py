@@ -46,7 +46,7 @@ ZANC = os.path.join(ROOT, "build", "zanc2")
 ZAN_MVC = os.path.join(ROOT, "build", "zan-mvc")
 WORK = os.path.join(ROOT, "build", "test_all_templates")
 NAME = "TplProbe"
-TEXT_EXTS = {".zan", ".proj", ".json", ".css", ".html", ".md", ".txt"}
+TEXT_EXTS = {".zan", ".proj", ".pkg", ".json", ".css", ".html", ".md", ".txt"}
 
 
 def manifest_value(text, key):

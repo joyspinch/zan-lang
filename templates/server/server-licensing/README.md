@@ -3,10 +3,7 @@
 C 端成品软件的官方授权服务模板（从 server-mvc 复制裁剪而来）：发布后的
 软件通过**激活码**或**账号密码**在本服务激活，支持按月/季/年/终身的有效期、
 限制或不限制设备、限制并发在线终端数；管理后台发放授权、解绑设备、
-封停授权。客户端侧的接入 SDK 是
-[packages/Zan.Commercial/src/System/Commercial/LicenseClient.zan](../../../packages/Zan.Commercial/src/System/Commercial/LicenseClient.zan)
-（约五行接入），配套示例见
-[examples/licensed_app](../../../examples/licensed_app)。
+封停授权。客户端侧的接入 SDK 位于独立包 `Zan.Commercial`（`github:joyspinch/zan-commercial`，`LicenseClient`，约五行接入）。
 
 框架本身不在模板里：路由/请求上下文/钩子/视图/会话/限流等都在 `Zan.Web`
 （与 `Zan.Mvc`）；模板只保留授权业务自己的东西——配置、库表、授权流程、
@@ -100,9 +97,8 @@ zan-mvc zanc app @sources --auto-stdlib -o build/licensing_server.exe
 
 管理后台 `http://127.0.0.1:8096/admin`；客户端 SDK 指向
 `http://127.0.0.1:8096` 即可。其余部署细节（worker 数、守护、SQLite/MySQL、
-发布目录四件套）与 Zan.Mvc 基座一致，见
-[Zan.Mvc README](../../../packages/Zan.Mvc/README.md)（server-mvc 模板已整体
-迁移为该包）。
+发布目录四件套）与 `Zan.Mvc` 基座一致，见独立包 `Zan.Mvc`（`github:joyspinch/zan-mvc`，server-mvc 模板已整体
+迁移为该包；独立项目先运行 `zan-pm install --registry github:joyspinch` 安装依赖）。
 
 **探活**：`GET /health` 免鉴权答进程事实（uptime/requests/pid/worker），
 `?deep=1` 追加 `SELECT 1` 探主库、不可达答 503——给负载均衡与进程监督用，

@@ -90,8 +90,7 @@
 不变量检查俯仰钳制、命中距离、标记计数、计时/倒计时、连击与奖励上限、玩家在场内且不嵌进建筑、
 准星"可标记"状态与踏台规则一致。
 `replays/bot.replay` 由 `Replay.Fuzz(new FpsSim(), "FpsSim", 20261125, 1200, FpsSim.Bot, 0)` 录制；
-改了关卡布局、移动、跳跃或视角参数导致回放分叉时，按 `packages/Zan.Game/src/Game/Foundation/README.md`
-重新录制。
+改了关卡布局、移动、跳跃或视角参数导致回放分叉时，按独立包 `Zan.Game`（`github:joyspinch/zan-game`）中的 Foundation 回放说明重新录制。
 
 ## 运行与编译
 
@@ -107,4 +106,4 @@ build/fps3d.exe
 
 `main.zan` 必须排在首位，随后 `src` 目录递归纳入其余源码（`FpsGame` 规则与物理、`FpsStages` 关卡数据、
 `FpsScene` 世界渲染、`FpsHud` / `FpsMenu` 界面、`FpsSkin` 皮肤、`FpsCrosshair` 准星、`FpsMarker` 目标指示、`FpsSim` 回放）。
-`--package-project .` 使用当前主仓的 `packages/`；本模板没有素材目录（全部程序化）。生成的原生驱动文件应与程序保持在同一目录。
+独立项目先运行 `zan-pm install --registry github:joyspinch` 安装 `zan.pkg` 依赖，再用 `zanc src/main.zan src --auto-stdlib --publish -o build/fps3d.exe` 编译；在已恢复 SDK 包的主仓根目录则用 `--package-project .`。本模板没有素材目录（全部程序化），生成的原生驱动文件应与程序保持在同一目录。

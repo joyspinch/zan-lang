@@ -1,6 +1,6 @@
 # Gem Cascade — Match-3 模板
 
-基于 Zan.Game 三消底座 `Match3Board`（`packages/Zan.Game` 的 `Game.Match3`）做的完整三消游戏：
+基于独立包 `Zan.Game` 的三消底座 `Match3Board`（`Zan.Game.Match3`）做的完整三消游戏：
 24 关关卡地图、四类目标、特殊宝石与组合技、提示与自动洗牌、1-3 星评价与存档。
 
 ## 玩法
@@ -101,6 +101,7 @@
 ## 运行与编译
 
 ```bash
-zanc src/main.zan src --auto-stdlib --package-project <zan-lang-root> -o match3.exe
+zan-pm install --registry github:joyspinch
+zanc src/main.zan src --auto-stdlib -o match3.exe
 ./match3.exe
 ```

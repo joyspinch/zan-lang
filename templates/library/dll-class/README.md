@@ -34,8 +34,7 @@ Zan 包以源码分发、按需编译，类型与泛型都完整可用：
    version = "1.0.0"
    description = "..."
    ```
-2. 把整个工程目录（含 `zan.pkg` 与 `src/`）复制到使用方工程的
-   `.zan-packages/{{NAME}}/` 下（或 SDK 的 `packages/` 下供所有工程共用）。
+2. 推送到独立 Git 仓库，由使用方在项目的 `zan.pkg` 中通过 `source = "github:<owner>/<repo>#main"` 声明依赖，并执行 `zan-pm install` 安装到 `.zan-packages/{{NAME}}/`（本地调试时也可直接复制到 `.zan-packages/{{NAME}}/`）。
 3. 使用方源码里 `using {{NAME}};`，编译器自动发现并拉入。
 
 ## 编译成二进制共享库

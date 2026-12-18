@@ -76,9 +76,10 @@ zan Roguelike Deckbuilder — 肉鸽爬塔（模板版）
 编译
 ----
 
+    zan-pm install --registry github:joyspinch
     zanc src/main.zan src --auto-stdlib --embed assets=assets -o roguelike.exe
 
-在仓库里：
+在已恢复 SDK 包（`scripts/restore_sdk_packages.py`）的主仓根目录：
 
     zanc templates/game/roguelike/src/main.zan templates/game/roguelike/src --auto-stdlib \
         --package-project . --embed templates/game/roguelike/assets=assets -o roguelike.exe

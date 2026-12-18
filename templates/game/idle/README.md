@@ -86,7 +86,7 @@ Windows `%LOCALAPPDATA%\ZanGames`、Linux `~/.local/share/ZanGames`；设置环�
 
 | 位置 | 内容 |
 |---|---|
-| `packages/Zan.Game.Idle`（`namespace Game.Idle`） | `IdleState` / `IdleBuilding`（金币、点击、等级、1.15 成本倍率）、离线收益、大数、飘字、挤压回弹 |
+| `Zan.Game.Idle`（独立包，见 `zan.pkg`） | `IdleState` / `IdleBuilding`（金币、点击、等级、1.15 成本倍率）、离线收益、大数、飘字、挤压回弹 |
 | `src/Model/MineEconomy.zan` | 本游戏规则：里程碑、批量购买、金矿石、超载、成就判定、地心转生、事件队列 |
 | `src/Model/MineCatalog.zan` / `MineAchievements.zan` | 内容表：八座矿机、十六个成就 |
 | `src/main.zan` | 界面搭建、点击反馈、音效/静音、自动存档与离线结算、调试捷径 |

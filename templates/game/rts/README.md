@@ -140,8 +140,11 @@
 
 编译
 ----
-根目录下（公共包在 zan-lang 仓库的 packages/ 下，编译要带 --package-project）。
-传 `src` 目录即可带上其下全部 .zan：
+独立项目先运行 `zan-pm install --registry github:joyspinch` 安装 `zan.pkg` 声明的依赖，再在项目根执行：
+
+    zanc src/main.zan src --auto-stdlib --embed assets=assets -o build/rts/Rts.exe
+
+若在已恢复 SDK 包（`scripts/restore_sdk_packages.py`）的主仓根目录编译，传入 `--package-project .`：
 
     build/zanc templates/game/rts/src/main.zan templates/game/rts/src ^
                --auto-stdlib --package-project . ^

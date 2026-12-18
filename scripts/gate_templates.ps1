@@ -1,4 +1,4 @@
-﻿# gate-templates.ps1 - compile every shipped template from a substituted copy.
+# gate-templates.ps1 - compile every shipped template from a substituted copy.
 # 这是仓库里最贵的一类漏改的门禁：改了 stdlib/包的公共面，模板自此编不过。
 #
 # 配方来自模板自带的声明，不手搓：
@@ -114,7 +114,7 @@ foreach ($t in $tpls) {
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     Get-ChildItem -Recurse -File $dst | ForEach-Object {
         $ext = $_.Extension.ToLower()
-        if (@('.zan', '.html', '.htm', '.proj', '.manifest', '.json', '.css', '.js', '.md', '.txt', '.toml') -contains $ext) {
+        if (@('.zan', '.html', '.htm', '.proj', '.pkg', '.manifest', '.json', '.css', '.js', '.md', '.txt', '.toml') -contains $ext) {
             $bytes = [System.IO.File]::ReadAllBytes($_.FullName)
             $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
             $src = [System.IO.File]::ReadAllText($_.FullName, [System.Text.Encoding]::UTF8)
