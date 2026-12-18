@@ -1,10 +1,7 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { defineAsyncComponent, ref, watch } from 'vue';
 import { useAppStore } from '@/store/modules/app';
 import { $t } from '@/locales';
-import AppearanceSettings from './modules/appearance/index.vue';
-import LayoutSettings from './modules/layout/index.vue';
-import GeneralSettings from './modules/general/index.vue';
 import ConfigOperation from './modules/config-operation.vue';
 import PresetSettings from './modules/preset/index.vue';
 
@@ -15,20 +12,16 @@ defineOptions({
 const appStore = useAppStore();
 const activeTab = ref('preset');
 
-const drawerWidth = computed(() => {
-  const width = 400;
-
-  // On mobile devices, use 90% of viewport width with a maximum of 400px
-  if (appStore.isMobile) {
-    return `min(90vw, ${width}px)`;
-  }
-
-  return width;
+const AppearanceSettings = defineAsyncComponent(() => import('./modules/appearance/index.vue'));
+const LayoutSettings = defineAsyncComponent(() => import('./modules/layout/index.vue'));
+const GeneralSettings = defineAsyncComponent(() => import('./modules/general/index.vue'));
+watch(() => appStore.themeDrawerVisible, open => {
+  if (open) activeTab.value = 'preset';
 });
 </script>
 
 <template>
-  <NDrawer v-model:show="appStore.themeDrawerVisible" display-directive="show" :width="drawerWidth">
+  <NDrawer v-model:show="appStore.themeDrawerVisible" width="min(100vw, 448px)">
     <NDrawerContent :title="$t('theme.themeDrawerTitle')" :native-scrollbar="false" closable>
       <NTabs v-model:value="activeTab" type="segment" size="medium" class="mb-16px">
         <NTab name="preset" :tab="$t('theme.tabs.preset')"></NTab>
@@ -37,14 +30,10 @@ const drawerWidth = computed(() => {
         <NTab name="general" :tab="$t('theme.tabs.general')"></NTab>
       </NTabs>
 
-      <div class="min-h-400px">
-        <KeepAlive>
-          <AppearanceSettings v-if="activeTab === 'appearance'" />
-          <LayoutSettings v-else-if="activeTab === 'layout'" />
-          <GeneralSettings v-else-if="activeTab === 'general'" />
-          <PresetSettings v-else-if="activeTab === 'preset'" />
-        </KeepAlive>
-      </div>
+      <AppearanceSettings v-if="activeTab === 'appearance'" />
+      <LayoutSettings v-else-if="activeTab === 'layout'" />
+      <GeneralSettings v-else-if="activeTab === 'general'" />
+      <PresetSettings v-else />
 
       <template #footer>
         <ConfigOperation />

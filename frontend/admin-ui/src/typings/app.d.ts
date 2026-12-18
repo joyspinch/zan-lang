@@ -9,6 +9,7 @@ declare namespace App {
 
     /** Theme setting */
     interface ThemeSetting {
+      naiveui?: NaiveUIThemeOverride;
       /** Theme scheme */
       themeScheme: UnionKey.ThemeScheme;
       /** grayscale mode */
@@ -390,8 +391,8 @@ declare namespace App {
           };
           preset: {
             title: string;
-            apply: string;
-            applySuccess: string;
+            hint: string;
+            custom: string;
             [key: string]:
               | {
                   name: string;
@@ -473,10 +474,9 @@ declare namespace App {
           saveConfig: string;
           saveSuccessMsg: string;
           saveErrorMsg: string;
-          copyConfig: string;
-          copySuccessMsg: string;
+          undo: string;
+          localOnly: string;
           resetConfig: string;
-          resetSuccessMsg: string;
         };
       };
       route: Record<I18nRouteKey, string>;
@@ -528,62 +528,6 @@ declare namespace App {
           bindWeChat: {
             title: string;
           };
-        };
-        home: {
-          branchDesc: string;
-          greeting: string;
-          weatherDesc: string;
-          projectCount: string;
-          todo: string;
-          message: string;
-          downloadCount: string;
-          registerCount: string;
-          schedule: string;
-          study: string;
-          work: string;
-          rest: string;
-          entertainment: string;
-          visitCount: string;
-          turnover: string;
-          dealCount: string;
-          lineTrend: {
-            chartTitle: string;
-            referenceTarget: string;
-            emptyTitle: string;
-            emptySubtitle: string;
-          };
-          zanChart: {
-            cardTitle: string;
-            cardSubtitle: string;
-            chartTitle: string;
-            axisLeadVolume: string;
-            axisConversionRate: string;
-            seriesDirectLeads: string;
-            seriesChannelLeads: string;
-            seriesConversionRate: string;
-            referenceLeadTarget: string;
-            referenceHealthyBand: string;
-            emptyTitle: string;
-            emptySubtitle: string;
-            capabilityDualAxis: string;
-            capabilityStacked: string;
-            capabilityLabels: string;
-            capabilityTooltip: string;
-            summaryObservedWindows: string;
-            summaryLeadVolume: string;
-            summaryAverageConversion: string;
-            summaryPeakWindow: string;
-          };
-          projectNews: {
-            title: string;
-            moreNews: string;
-            desc1: string;
-            desc2: string;
-            desc3: string;
-            desc4: string;
-            desc5: string;
-          };
-          creativity: string;
         };
       };
       form: {

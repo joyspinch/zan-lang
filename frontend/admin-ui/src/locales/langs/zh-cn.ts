@@ -89,31 +89,31 @@ const local: App.I18n.Schema = {
       recommendColorDesc: '推荐颜色的算法参照',
       preset: {
         title: 'Zan 皮肤预设',
-        apply: '应用',
-        applySuccess: '皮肤已切换',
+        hint: '点选即可预览，保存后同步到账号。',
+        custom: '自定义',
         porcelain: {
           name: '瓷白 Porcelain',
-          desc: '清透浅灰画布与钴蓝点缀，与 Zan.Gui 默认皮肤同源'
+          desc: '瓷白配 Zan 蓝，适合日常办公'
         },
         graphite: {
           name: '石墨 Graphite',
-          desc: '中性低眩光深石墨工作台，适合长时间业务与数据作业'
+          desc: '柔和深灰，适合长时间处理数据'
         },
         obsidian: {
           name: '黑曜 Obsidian',
-          desc: '极深黑曜沉浸暗色与明晰对比，适合监控与 IoT 运维看板'
+          desc: '深黑配蓝紫，适合监控看板'
         },
         linen: {
           name: '亚麻 Linen',
-          desc: '温润暖纸质感与琥珀棕点缀，适合文档中心与审批阅读'
+          desc: '暖纸色，适合阅读与审批'
         },
         luxe: {
           name: '黑金 Luxe',
-          desc: '乌木底面配克制拉丝金点缀，适合高阶管理驾驶舱'
+          desc: '深棕配金色，突出经营指标'
         },
         compact: {
           name: '高密工作台 Compact',
-          desc: '压缩顶栏与页签留白，最大化 ERP/WMS 多列数据视野'
+          desc: '紧凑行距，一屏查看更多记录'
         }
       }
     },
@@ -221,11 +221,10 @@ const local: App.I18n.Schema = {
     configOperation: {
       saveConfig: '保存配置',
       saveSuccessMsg: '配置保存成功',
+      undo: '撤销更改',
+      localOnly: '已保留本机设置，账号同步失败，请重试。',
       saveErrorMsg: '配置保存失败',
-      copyConfig: '复制配置',
-      copySuccessMsg: '复制成功，请替换 src/theme/settings.ts 中的变量 themeSettings',
-      resetConfig: '重置配置',
-      resetSuccessMsg: '重置成功'
+      resetConfig: '重置配置'
     }
   },
   route: {
@@ -285,63 +284,6 @@ const local: App.I18n.Schema = {
       bindWeChat: {
         title: '绑定微信'
       }
-    },
-    home: {
-      branchDesc:
-        '为了方便大家开发和更新合并，我们对main分支的代码进行了精简，只保留了首页菜单，其余内容已移至example分支进行维护。预览地址显示的内容即为example分支的内容。',
-      greeting: '早安，{userName}, 今天又是充满活力的一天!',
-      weatherDesc: '今日多云转晴，20℃ - 25℃!',
-      projectCount: '项目数',
-      todo: '待办',
-      message: '消息',
-      downloadCount: '下载量',
-      registerCount: '注册量',
-      schedule: '作息安排',
-      study: '学习',
-      work: '工作',
-      rest: '休息',
-      entertainment: '娱乐',
-      visitCount: '访问量',
-      turnover: '成交额',
-      dealCount: '成交量',
-      lineTrend: {
-        chartTitle: '下载与注册趋势',
-        referenceTarget: '目标线',
-        emptyTitle: '暂无趋势数据',
-        emptySubtitle: '真实统计接入后会自动替换示例数据。'
-      },
-      zanChart: {
-        cardTitle: 'Zan Charts 真实能力接入示例',
-        cardSubtitle: '首页直接接入新版本 zan-charts，展示堆叠柱、双轴平滑线、参考区间、共享 tooltip 和缩放导出能力。',
-        chartTitle: '线索体量与转化率',
-        axisLeadVolume: '线索量',
-        axisConversionRate: '转化率',
-        seriesDirectLeads: '直营线索',
-        seriesChannelLeads: '渠道线索',
-        seriesConversionRate: '转化率',
-        referenceLeadTarget: '本周目标',
-        referenceHealthyBand: '健康区间',
-        emptyTitle: '暂无线索数据',
-        emptySubtitle: '接入真实数据后可直接替换示例数据。',
-        capabilityDualAxis: '双轴',
-        capabilityStacked: '堆叠',
-        capabilityLabels: '标签',
-        capabilityTooltip: '共享提示',
-        summaryObservedWindows: '观测窗口',
-        summaryLeadVolume: '总线索量',
-        summaryAverageConversion: '平均转化率',
-        summaryPeakWindow: '峰值窗口'
-      },
-      projectNews: {
-        title: '项目动态',
-        moreNews: '更多动态',
-        desc1: '工作台已就绪，可开始日常协同与业务处理。',
-        desc2: '系统角色权限与数据范围策略已完成同步。',
-        desc3: '动态协议视图与审批流程模块正常运行中。',
-        desc4: '操作审计日志与安全防护策略已开启。',
-        desc5: '核心服务运行状态健康。'
-      },
-      creativity: '创意'
     }
   },
   form: {

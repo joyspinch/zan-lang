@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useWindowSize } from '@vueuse/core';
 import { useRouter } from 'vue-router';
 import { NBadge, NButton, NEmpty, NPopover, NScrollbar, NSpin, NTag } from 'naive-ui';
@@ -30,8 +30,8 @@ const loading = ref(false);
 const marking = ref(false);
 const unreadCount = ref(0);
 const items = ref<NotifyItem[]>([]);
+let pending: AbortController | null = null;
 let eventSource: EventSource | null = null;
-let pollTimer: ReturnType<typeof setInterval> | null = null;
 
 const cfg = computed(() => shellStore.notifyConfig);
 
@@ -51,28 +51,27 @@ function closeStream() {
   }
 }
 
-function stopPoll() {
-  if (pollTimer) {
-    clearInterval(pollTimer);
-    pollTimer = null;
-  }
-}
-
 async function fetchUnread(silent = true) {
   const unreadUrl = cfg.value?.unreadUrl;
   if (!unreadUrl || !authStore.isLogin) return;
-  if (!silent) loading.value = true;
+  if (pending && silent) return;
+  pending?.abort();
+  const controller = new AbortController();
+  pending = controller;
+  loading.value = !silent;
   try {
     const headers: Record<string, string> = {};
     const auth = getAuthorization();
     if (auth) headers.Authorization = auth;
     const res = await fetch(unreadUrl, {
       method: 'GET',
+      signal: controller.signal,
       headers,
       credentials: 'same-origin'
     });
     if (!res.ok) return;
     const raw = await res.json();
+    if (controller.signal.aborted) return;
     const body = raw && typeof raw === 'object' && 'data' in raw && raw.data && typeof raw.data === 'object' ? raw.data : raw;
     unreadCount.value = Math.max(0, Number(body?.count ?? 0) || 0);
     const list = Array.isArray(body?.items) ? body.items : [];
@@ -86,7 +85,10 @@ async function fetchUnread(silent = true) {
   } catch {
     // ignore background polling errors
   } finally {
-    if (!silent) loading.value = false;
+    if (pending === controller) {
+      loading.value = false;
+      pending = null;
+    }
   }
 }
 
@@ -122,12 +124,12 @@ async function markRead(id = 0) {
   if (!readUrl || marking.value) return;
   marking.value = true;
   try {
-    await request({
+    const { error } = await request({
       url: readUrl,
       method: 'post',
       data: id > 0 ? { id } : {}
     });
-    await fetchUnread(true);
+    if (!error && cfg.value?.readUrl === readUrl) await fetchUnread(false);
   } finally {
     marking.value = false;
   }
@@ -159,32 +161,28 @@ watch(visible, show => {
 });
 
 watch(
-  () => cfg.value?.unreadUrl,
-  url => {
-    closeStream();
-    stopPoll();
-    if (url && authStore.isLogin) {
-      fetchUnread(true);
-      connectStream();
-      pollTimer = setInterval(() => fetchUnread(true), 60000);
-    } else {
-      unreadCount.value = 0;
-      items.value = [];
-    }
+  [() => cfg.value?.unreadUrl, () => cfg.value?.streamUrl, () => authStore.isLogin],
+  ([url, , loggedIn], _, onCleanup) => {
+    unreadCount.value = 0;
+    items.value = [];
+    if (!url || !loggedIn) return;
+    fetchUnread();
+    connectStream();
+    const refresh = () => {
+      if (!document.hidden && (!eventSource || eventSource.readyState !== EventSource.OPEN)) fetchUnread();
+    };
+    const timer = setInterval(refresh, 60000);
+    document.addEventListener('visibilitychange', refresh);
+    onCleanup(() => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', refresh);
+      pending?.abort();
+      pending = null;
+      closeStream();
+    });
   },
   { immediate: true }
 );
-
-onMounted(() => {
-  if (cfg.value?.unreadUrl && authStore.isLogin) {
-    fetchUnread(true);
-  }
-});
-
-onBeforeUnmount(() => {
-  closeStream();
-  stopPoll();
-});
 </script>
 
 <template>

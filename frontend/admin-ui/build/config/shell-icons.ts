@@ -10,7 +10,7 @@ const names = {
     clipboard-check-outline clipboard-list clock-outline code-braces cog cog-outline comment-check console-line contacts
     content-save-all database-export database-search database-sync-outline devices domain email file-document
     file-document-check-outline file-document-outline file-outline file-tree folder-multiple-image folder-outline
-    folder-text form-textbox gauge history image-area key-chain laptop lightning-bolt-outline login megaphone memory
+    folder-text form-textbox gauge help-circle history image-area key-chain laptop lightning-bolt-outline login megaphone memory
     menu monitor-dashboard package-variant package-variant-closed pencil pulse refresh shape-outline shield-account
     shield-check-outline sitemap speedometer store storefront table table-cog table-plus target view-column-outline
     view-dashboard view-dashboard-outline view-grid-outline warehouse webhook wrench window-restore flash-outline`,

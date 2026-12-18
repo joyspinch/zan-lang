@@ -30,8 +30,11 @@ import {
 import { useElementSize } from '@vueuse/core';
 import type { CellRendererParams, ColumnDef, GridApi, GridContextMenuContext } from 'zan-grid';
 import { Grid } from 'zan-grid';
+import 'zan-grid/style';
+import '@/styles/css/empty-zan-grid.css';
 import { fieldAsync, getListAsync, listConfAsync } from '@/service/api/common';
 import { resolveCrudActionUrl } from '@/service/protocol';
+import { useThemeStore } from '@/store/modules/theme';
 import { useDictStore } from '@/store/modules/dict';
 import { useShellStore } from '@/store/modules/shell';
 import { resolveContextChartCandidate as resolveGridContextChartCandidate } from './chart-adapter';
@@ -170,7 +173,7 @@ const conf = reactive({
   showPages: true,
   pageSize: 20,
   pageSizes: '10,20,50,100',
-  rowHeight: 36,
+  rowHeight: undefined as number | undefined,
   sharedFilterFields: [] as string[],
   TreeData: false,
   Local: false,
@@ -197,6 +200,7 @@ const pageSizesArray = computed(() =>
     .filter(item => !Number.isNaN(item))
 );
 
+const themeStore = useThemeStore();
 const gridHeight = computed(() => tableHeight.value ? `${Math.floor(tableHeight.value)}px` : '100%');
 const moreFilters = computed(() => formItems.value.slice(visibleFilterCount.value));
 const hiddenFilterNames = computed(() => moreFilters.value.filter(item => {
@@ -1003,9 +1007,8 @@ const loadTableConf = async (
   if (isUnmounted || controller.signal.aborted) return;
   const normalized = normalizeTableConfResponse(rawConf);
 
-  if (normalized.conf) {
-    Object.assign(conf, normalized.conf);
-  }
+  if (normalized.conf) Object.assign(conf, normalized.conf);
+  else conf.rowHeight = undefined;
 
   if (!options.keepTabs) {
     tabs.value = normalized.tabs;
@@ -1522,7 +1525,7 @@ onBeforeUnmount(() => {
         :columns="buildColumns"
         :rows="rows"
         :height="gridHeight"
-        :row-height="conf.rowHeight || 36"
+        :row-height="conf.rowHeight || (themeStore.header.height <= 44 ? 30 : 36)"
         :show-row-numbers="true"
         :row-number-offset="currentPageOffset"
         row-selection="multiple"

@@ -1,0 +1,58 @@
+import { mergeThemeSettings } from './settings';
+
+type Settings = App.Theme.ThemeSetting;
+export type SkinSource = Partial<Settings> & { name: string; desc: string; i18nkey?: string };
+
+export function makeSkin(id: string, source: SkinSource) {
+  const { name, desc, i18nkey, ...values } = source;
+  const settings = mergeThemeSettings(values);
+  const dark = settings.themeScheme === 'dark';
+  const colors = dark ? settings.tokens.dark?.colors : settings.tokens.light.colors;
+  return {
+    id, name, desc, i18nkey, settings, dark,
+    preview: {
+      '--sample-bg': colors?.layout,
+      '--sample-surface': colors?.container,
+      '--sample-text': colors?.['base-text'],
+      '--sample-accent': settings.themeColor
+    }
+  };
+}
+
+export type Skin = ReturnType<typeof makeSkin>;
+
+export function matchesSkin(current: Settings, skin: Skin) {
+  const target = skin.settings;
+  const mode = skin.dark ? 'dark' : 'light';
+  return current.themeScheme === target.themeScheme &&
+    current.themeColor.toLowerCase() === target.themeColor.toLowerCase() &&
+    current.tokens[mode]?.colors?.layout === target.tokens[mode]?.colors?.layout &&
+    current.themeRadius === target.themeRadius &&
+    current.recommendColor === target.recommendColor &&
+    current.isInfoFollowPrimary === target.isInfoFollowPrimary &&
+    (current.header.height <= 44) === (target.header.height <= 44) &&
+    (Object.keys(target.otherColor) as (keyof Settings['otherColor'])[]).every(key => current.otherColor[key] === target.otherColor[key]);
+}
+
+/** Skin changes leave navigation, accessibility, watermark and feature switches alone. */
+export function applySkin(current: Settings, skin: Skin): Settings {
+  const target = skin.settings;
+  const next = {
+    ...current,
+    themeScheme: target.themeScheme,
+    themeColor: target.themeColor,
+    themeRadius: target.themeRadius,
+    otherColor: { ...target.otherColor },
+    isInfoFollowPrimary: target.isInfoFollowPrimary,
+    recommendColor: target.recommendColor,
+    tokens: structuredClone(target.tokens),
+    naiveui: target.naiveui && structuredClone(target.naiveui)
+  };
+  if ((current.header.height <= 44) !== (target.header.height <= 44)) {
+    next.header = { ...current.header, height: target.header.height };
+    next.tab = { ...current.tab, height: target.tab.height };
+    next.sider = { ...current.sider, width: target.sider.width, collapsedWidth: target.sider.collapsedWidth };
+    next.footer = { ...current.footer, visible: target.footer.visible, height: target.footer.height };
+  }
+  return next;
+}

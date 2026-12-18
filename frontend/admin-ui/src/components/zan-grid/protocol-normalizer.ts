@@ -38,7 +38,7 @@ export interface NormalizedTableConf {
   showPages: boolean;
   pageSize: number;
   pageSizes: string;
-  rowHeight: number;
+  rowHeight: number | undefined;
   sharedFilterFields: string[];
   TreeData: boolean;
   import: boolean;
@@ -185,6 +185,7 @@ export function matchesConditionRules(
 export function normalizeTableConfResponse(rawData: any): NormalizedTableSchema {
   const data = (rawData && typeof rawData === 'object' ? rawData : {}) as Record<string, any>;
   const confData = data.Conf ?? data.conf;
+  const rowHeight = Number(confData?.rowHeight ?? confData?.RowHeight);
   const rawShared = confData?.sharedFilterFields ?? confData?.SharedFilterFields ?? data.sharedFilterFields ?? data.SharedFilterFields;
 
   const conf: NormalizedTableConf | null = confData
@@ -194,7 +195,7 @@ export function normalizeTableConfResponse(rawData: any): NormalizedTableSchema 
         pageSizes: Array.isArray(confData.pageSizes)
           ? confData.pageSizes.join(',')
           : String(confData.pageSizes || '10,20,50,100'),
-        rowHeight: Math.max(28, Number(confData.rowHeight ?? confData.RowHeight) || 36),
+        rowHeight: Number.isFinite(rowHeight) && rowHeight > 0 ? Math.max(28, rowHeight) : undefined,
         sharedFilterFields: Array.isArray(rawShared) ? rawShared.map((f: any) => String(f)).filter(Boolean) : [],
         TreeData: Boolean(confData.TreeData === 1 || confData.TreeData === true || confData.treeData === true),
         import: Boolean(confData.import),

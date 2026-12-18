@@ -196,7 +196,7 @@ export const useShellStore = defineStore('shell', () => {
       .filter(Boolean) as ShellContextOption[];
   }
 
-  async function loadContextOptions(cfg: ShellContextSwitcherConfig) {
+  async function loadContextOptions(cfg: ShellContextSwitcherConfig, revision: number) {
     let options = normalizeOptions(cfg.options);
     if (options.length === 0 && cfg.optionsUrl) {
       try {
@@ -208,6 +208,7 @@ export const useShellStore = defineStore('shell', () => {
         // keep empty fallback
       }
     }
+    if (revision !== metaRevision) return;
     contextOptions.value = options;
 
     let saved = '';
@@ -225,6 +226,7 @@ export const useShellStore = defineStore('shell', () => {
     contextValue.value = preferred;
   }
 
+  let metaRevision = 0;
   let initShellMetaPromise: Promise<void> | null = null;
 
   async function initShellMeta(force = false, companyOverride?: string) {
@@ -236,10 +238,11 @@ export const useShellStore = defineStore('shell', () => {
         ? String(companyOverride).trim()
         : new URLSearchParams(window.location.search).get('company')?.trim() || '';
 
+    const revision = ++metaRevision;
     const run = (async () => {
       try {
         const res = await getShellMetaAsync(urlCompany || undefined);
-        if (res?.error || !res?.data) return;
+        if (revision !== metaRevision || res?.error || !res?.data) return;
         const meta = res.data as Record<string, any>;
         protocolVersion.value = String(meta.protocolVersion || '1.1');
         const rawSiteTitle = String(meta.siteTitle || '').trim();
@@ -333,28 +336,29 @@ export const useShellStore = defineStore('shell', () => {
 
         if (meta.contextSwitcher && typeof meta.contextSwitcher === 'object' && meta.contextSwitcher.paramName) {
           contextSwitcher.value = meta.contextSwitcher as ShellContextSwitcherConfig;
-          await loadContextOptions(contextSwitcher.value);
+          await loadContextOptions(contextSwitcher.value, revision);
         } else {
           contextSwitcher.value = null;
           contextOptions.value = [];
           contextValue.value = '';
         }
-        loaded.value = true;
+        if (revision === metaRevision) loaded.value = true;
       } catch {
         // non-fatal during startup
       }
     })();
 
-    initShellMetaPromise = run.finally(() => {
-      if (initShellMetaPromise === run) {
-        initShellMetaPromise = null;
-      }
-    });
-
-    return initShellMetaPromise;
+    initShellMetaPromise = run;
+    try {
+      await run;
+    } finally {
+      if (initShellMetaPromise === run) initShellMetaPromise = null;
+    }
   }
 
   function clearTenantSwitcher() {
+    metaRevision += 1;
+    initShellMetaPromise = null;
     loaded.value = false;
     tenantSwitcher.value = null;
     notifyConfig.value = null;

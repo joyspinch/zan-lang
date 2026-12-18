@@ -2,15 +2,12 @@
 import { computed, onMounted } from 'vue';
 import { NButton, NConfigProvider, NModal, NResult, NSpace, darkTheme } from 'naive-ui';
 import type { GlobalThemeOverrides, WatermarkProps } from 'naive-ui';
-import { getToken } from '@/store/modules/auth/shared';
 import { syncAccountKeyFromLocation } from '@/utils/account';
 import { isSafeUrl } from '@/utils/sanitize-html';
 import { useAppStore } from './store/modules/app';
 import { useShellStore } from './store/modules/shell';
 import { useThemeStore } from './store/modules/theme';
 import { naiveDateLocales, naiveLocales } from './locales/naive';
-import 'zan-grid/style';
-import './styles/css/empty-zan-grid.css';
 
 defineOptions({
   name: 'App'
@@ -60,12 +57,6 @@ const watermarkProps = computed<WatermarkProps>(() => {
 
 onMounted(() => {
   syncAccountKeyFromLocation();
-  shellStore.initShellMeta();
-
-  const token = getToken();
-  if (token) {
-    void themeStore.initThemeSettingsFromServer();
-  }
 });
 </script>
 

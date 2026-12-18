@@ -11,10 +11,13 @@ const appStore = useAppStore();
 
 <template>
   <ButtonIcon
-    icon="majesticons:color-swatch-line"
+    id="zan-skin-switch"
     :tooltip-content="$t('icon.themeConfig')"
+    aria-haspopup="dialog"
+    :aria-expanded="appStore.themeDrawerVisible"
     @click="appStore.openThemeDrawer"
-  />
+  >
+    <icon-lucide-palette class="text-18px text-primary" />
+    <span class="text-13px lt-xl:hidden">{{ $t('theme.tabs.preset') }}</span>
+  </ButtonIcon>
 </template>
-
-<style scoped></style>

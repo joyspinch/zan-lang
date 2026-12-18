@@ -2,6 +2,8 @@
 import { computed, defineComponent, h, markRaw } from 'vue';
 import type { CellRendererParams, ColumnDef } from 'zan-grid';
 import { Grid } from 'zan-grid';
+import 'zan-grid/style';
+import '@/styles/css/empty-zan-grid.css';
 import type { SimpleGridColumn } from './types';
 
 interface Props {

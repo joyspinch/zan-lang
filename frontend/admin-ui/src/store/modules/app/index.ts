@@ -1,4 +1,4 @@
-import { effectScope, nextTick, onScopeDispose, ref, watch } from 'vue';
+import { computed, effectScope, onScopeDispose, ref, watch } from 'vue';
 import { breakpointsTailwind, useBreakpoints, useEventListener, useTitle } from '@vueuse/core';
 import { defineStore } from 'pinia';
 import { useBoolean } from '@sa/hooks';
@@ -30,6 +30,7 @@ export const useAppStore = defineStore(SetupStoreId.App, () => {
 
   /** Is mobile layout */
   const isMobile = breakpoints.smaller('sm');
+  const menuMode = computed(() => isMobile.value ? 'vertical' : themeStore.layout.mode);
 
   /**
    * Reload page
@@ -82,35 +83,12 @@ export const useAppStore = defineStore(SetupStoreId.App, () => {
 
   // watch store
   scope.run(() => {
-    // watch isMobile, if is mobile, collapse sider
-    watch(
-      isMobile,
-      newValue => {
-        if (newValue) {
-          // backup theme setting before is mobile
-          localStg.set('backupThemeSettingBeforeIsMobile', {
-            layout: themeStore.layout.mode,
-            siderCollapse: siderCollapse.value
-          });
-
-          themeStore.setThemeLayout('vertical');
-          setSiderCollapse(true);
-        } else {
-          // when is not mobile, recover the backup theme setting
-          const backup = localStg.get('backupThemeSettingBeforeIsMobile');
-
-          if (backup) {
-            nextTick(() => {
-              themeStore.setThemeLayout(backup.layout);
-              setSiderCollapse(backup.siderCollapse);
-
-              localStg.remove('backupThemeSettingBeforeIsMobile');
-            });
-          }
-        }
-      },
-      { immediate: true }
-    );
+    // Small screens use a temporary side menu. Keep the saved desktop layout intact.
+    let desktopCollapsed = false;
+    watch(isMobile, mobile => {
+      if (mobile) desktopCollapsed = siderCollapse.value;
+      setSiderCollapse(mobile || desktopCollapsed);
+    }, { immediate: true });
 
     // watch locale
     watch(locale, () => {
@@ -143,6 +121,7 @@ export const useAppStore = defineStore(SetupStoreId.App, () => {
 
   return {
     isMobile,
+    menuMode,
     reloadFlag,
     reloadPage,
     fullContent,

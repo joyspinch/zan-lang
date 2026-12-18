@@ -1,3 +1,5 @@
+import { defu } from 'defu';
+
 /** Default theme settings */
 export const themeSettings: App.Theme.ThemeSetting = {
   themeScheme: 'light',
@@ -92,6 +94,12 @@ export const themeSettings: App.Theme.ThemeSetting = {
     }
   }
 };
+
+/** Merge older partial account preferences without sharing writable defaults. */
+export function mergeThemeSettings(values: Partial<App.Theme.ThemeSetting>, defaults = themeSettings): App.Theme.ThemeSetting {
+  const merged = defu(values, structuredClone(defaults));
+  return { ...merged, naiveui: merged.naiveui ?? undefined };
+}
 
 /**
  * Override theme settings
