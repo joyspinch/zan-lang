@@ -3,8 +3,10 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { applySkin, makeSkin, matchesSkin } from '../../theme/skins.ts';
 import { mergeThemeSettings, themeSettings } from '../../theme/settings.ts';
+import { changedFields, createPageQuery } from './page-query.ts';
 import {
   matchesRowSelectableRule,
+  normalizeSummaryCards,
   normalizeTableConfResponse
 } from './protocol-normalizer.ts';
 import {
@@ -15,6 +17,53 @@ import {
 const skins = ['porcelain', 'graphite', 'obsidian', 'linen', 'luxe', 'compact'].map(id => {
   const source = JSON.parse(readFileSync(new URL(`../../theme/preset/${id}.json`, import.meta.url), 'utf8'));
   return makeSkin(id, source);
+});
+
+test('page reads merge in-flight duplicates without caching completed results', () => {
+  const query = createPageQuery<{ page: number; filter: string }>();
+  const input = { page: 1, filter: '上海' };
+  const first = query.start(input)!;
+  assert.equal(query.start({ ...input }), undefined);
+  assert.equal(first.signal.aborted, false);
+  assert.equal(first.finish(), true);
+  const refresh = query.start(input)!;
+  const afterSave = query.start(input, true)!;
+  assert.equal(refresh.signal.aborted, true);
+  assert.equal(refresh.finish(), false);
+  assert.equal(afterSave.finish(), true);
+  assert.equal(query.cancel(), undefined);
+});
+
+test('interrupted reads resume the submitted parameters and ignore late completion', () => {
+  const query = createPageQuery<{ api: string; page: number }>();
+  const first = query.start({ api: '/customers', page: 1 })!;
+  const next = query.start({ api: '/customers', page: 2 })!;
+  assert.equal(first.signal.aborted, true);
+  assert.equal(first.finish(), false);
+  const submitted = query.cancel()!;
+  assert.deepEqual(submitted, { api: '/customers', page: 2 });
+  assert.equal(next.signal.aborted, true);
+  const resumed = query.start(submitted)!;
+  assert.equal(next.finish(), false);
+  const other = query.start({ ...submitted, api: '/orders' })!;
+  assert.equal(resumed.signal.aborted, true);
+  assert.equal(other.finish(), true);
+});
+
+test('grid edits compare by row identity, even when rows were reordered', () => {
+  const before = [{ id: '0', name: '甲', active: true }, { id: '__proto__', name: '乙', active: true }];
+  const edited = { ...before[1], active: false };
+  const next = [edited, { ...before[0] }, { ...before[0], id: 'new' }];
+  assert.deepEqual(changedFields(before, next, row => row.id), [{ row: edited, field: 'active', value: false }]);
+  assert.equal(before[1].active, true);
+});
+
+test('invalid summary entries never shift BI navigation or trend metadata onto another card', () => {
+  const cards = normalizeSummaryCards([null, { route: '/wrong' },
+    { Label: '客户', Value: 0, Suffix: '家', route: '/customers', trend: '+8%', subtitle: '本月' }]);
+  assert.deepEqual(cards, [
+    { label: '客户', value: 0, suffix: '家', tone: 'default', route: '/customers', trend: '+8%', subtitle: '本月' }
+  ]);
 });
 
 test('each Zan skin has one active match and retains user preferences across switches', () => {

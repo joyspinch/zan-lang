@@ -54,6 +54,9 @@ export interface SummaryCardItem {
   value: string | number;
   tone?: 'default' | 'primary' | 'success' | 'warning' | 'error' | 'info';
   suffix?: string;
+  subtitle?: string;
+  trend?: string;
+  route?: string;
 }
 
 export interface LeftPanelSpec {
@@ -99,7 +102,10 @@ export function normalizeSummaryCards(raw: unknown): SummaryCardItem[] {
       label: String(item.label ?? item.Label ?? item.title ?? ''),
       value: item.value ?? item.Value ?? 0,
       tone: (item.tone ?? item.Tone ?? 'default') as SummaryCardItem['tone'],
-      suffix: item.suffix ?? item.Suffix ? String(item.suffix ?? item.Suffix) : undefined
+      suffix: item.suffix ?? item.Suffix ? String(item.suffix ?? item.Suffix) : undefined,
+      subtitle: item.subtitle ? String(item.subtitle) : undefined,
+      trend: item.trend ? String(item.trend) : undefined,
+      route: item.route ? String(item.route) : undefined
     }));
 }
 

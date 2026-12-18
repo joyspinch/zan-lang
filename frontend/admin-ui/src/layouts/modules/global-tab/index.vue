@@ -1,13 +1,11 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue';
+import { onBeforeUnmount, reactive, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
-import { useElementBounding } from '@vueuse/core';
+import { useResizeObserver } from '@vueuse/core';
 import { PageTab } from '@sa/materials';
 import { useAppStore } from '@/store/modules/app';
 import { useThemeStore } from '@/store/modules/theme';
 import { useTabStore } from '@/store/modules/tab';
-import { isPC } from '@/utils/agent';
-import BetterScroll from '@/components/custom/better-scroll.vue';
 import ContextMenu from './context-menu.vue';
 
 defineOptions({
@@ -19,80 +17,39 @@ const appStore = useAppStore();
 const themeStore = useThemeStore();
 const tabStore = useTabStore();
 
-let scrollTimer: ReturnType<typeof setTimeout> | null = null;
 let contextMenuTimer: ReturnType<typeof setTimeout> | null = null;
 
 onBeforeUnmount(() => {
-  if (scrollTimer) {
-    clearTimeout(scrollTimer);
-    scrollTimer = null;
-  }
   if (contextMenuTimer) {
     clearTimeout(contextMenuTimer);
     contextMenuTimer = null;
   }
 });
 
-const bsWrapper = ref<HTMLElement>();
-const { width: bsWrapperWidth, left: bsWrapperLeft } = useElementBounding(bsWrapper);
-const bsScroll = ref<InstanceType<typeof BetterScroll>>();
-const tabRef = ref<HTMLElement>();
-const isPCFlag = isPC();
+const viewport = ref<HTMLElement>();
+const tabStrip = ref<HTMLElement>();
 
-const TAB_DATA_ID = 'data-tab-id';
-const MIDDLE_MOUSE_BUTTON = 1;
-const RIGHT_MOUSE_BUTTON = 2;
-
-type TabNamedNodeMap = NamedNodeMap & {
-  [TAB_DATA_ID]: Attr;
-};
-
-async function scrollToActiveTab() {
-  await nextTick();
-  if (!tabRef.value) return;
-
-  const { children } = tabRef.value;
-
-  for (let i = 0; i < children.length; i += 1) {
-    const child = children[i];
-
-    const tabDataIdAttr = (child.attributes as TabNamedNodeMap)[TAB_DATA_ID];
-    if (!tabDataIdAttr) {
-      // 跳过没有 tabDataId 属性的元素
-      // eslint-disable-next-line no-continue
-      continue;
-    }
-
-    const { value: tabId } = tabDataIdAttr;
-
-    if (tabId === tabStore.activeTabId) {
-      const { left, width } = child.getBoundingClientRect();
-      const clientX = left + width / 2;
-
-      if (scrollTimer) clearTimeout(scrollTimer);
-      scrollTimer = setTimeout(() => {
-        scrollTimer = null;
-        scrollByClientX(clientX);
-      }, 50);
-
-      break;
-    }
-  }
+function revealActiveTab(animate = false) {
+  const tab = tabStrip.value?.querySelector<HTMLElement>('[aria-current="page"]');
+  if (!tab || !viewport.value) return;
+  const bounds = viewport.value.getBoundingClientRect();
+  const { left, right } = tab.getBoundingClientRect();
+  if (left >= bounds.left && right <= bounds.right) return;
+  viewport.value.scrollBy({
+    left: (left + right - bounds.left - bounds.right) / 2,
+    behavior: animate && !window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'smooth' : 'auto'
+  });
 }
 
-function scrollByClientX(clientX: number) {
-  const currentX = clientX - bsWrapperLeft.value;
-  const deltaX = currentX - bsWrapperWidth.value / 2;
-
-  if (bsScroll.value?.instance) {
-    const { maxScrollX, x: leftX, scrollBy } = bsScroll.value.instance;
-
-    const rightX = maxScrollX - leftX;
-    const update = deltaX > 0 ? Math.max(-deltaX, rightX) : Math.min(-deltaX, -leftX);
-
-    scrollBy(update, 0, window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 180);
-  }
+function handleWheel(event: WheelEvent) {
+  const el = viewport.value;
+  if (!el || el.scrollWidth <= el.clientWidth || event.ctrlKey || event.shiftKey) return;
+  if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+  event.preventDefault();
+  el.scrollLeft += event.deltaY * (event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16 : 1);
 }
+
+useResizeObserver([viewport, tabStrip], () => revealActiveTab());
 
 function getContextMenuDisabledKeys(tabId: string) {
   const disabledKeys: App.Global.DropdownKey[] = [];
@@ -110,7 +67,7 @@ function handleCloseTab(tab: App.Global.Tab) {
 }
 
 function handleMousedown(e: MouseEvent, tab: App.Global.Tab) {
-  const isMiddleClick = e.button === MIDDLE_MOUSE_BUTTON;
+  const isMiddleClick = e.button === 1;
   if (!isMiddleClick || !themeStore.tab.closeTabByMiddleClick) {
     return;
   }
@@ -121,12 +78,6 @@ function handleMousedown(e: MouseEvent, tab: App.Global.Tab) {
 
   e.preventDefault();
   handleCloseTab(tab);
-}
-
-function switchTab(e: MouseEvent, tab: App.Global.Tab) {
-  if ([MIDDLE_MOUSE_BUTTON, RIGHT_MOUSE_BUTTON].includes(e.button)) return;
-
-  tabStore.switchRouteByTab(tab);
 }
 
 async function refresh() {
@@ -193,69 +144,47 @@ async function handleContextMenu(e: MouseEvent, tabId: string) {
   }, DURATION);
 }
 
-function init() {
-  tabStore.initTabStore(route);
-}
+watch(() => route.fullPath, () => tabStore.addTab(route));
+watch(() => tabStore.activeTabId, () => revealActiveTab(true), { flush: 'post' });
 
-function removeFocus() {
-  (document.activeElement as HTMLElement)?.blur();
-}
-
-// watch
-watch(
-  () => route.fullPath,
-  () => {
-    tabStore.addTab(route);
-  }
-);
-watch(
-  () => tabStore.activeTabId,
-  () => {
-    scrollToActiveTab();
-  }
-);
-
-// init
-init();
+tabStore.initTabStore(route);
 </script>
 
 <template>
   <DarkModeContainer class="size-full flex-y-center px-16px shadow-tab">
-    <div ref="bsWrapper" class="h-full flex-1-hidden">
-      <BetterScroll ref="bsScroll" :options="{ scrollX: true, scrollY: false, click: !isPCFlag }" @click="removeFocus">
-        <div
-          ref="tabRef"
-          class="h-full flex pr-18px"
-          :class="[
-            themeStore.tab.mode === 'chrome' || themeStore.tab.mode === 'slider' ? 'items-end' : 'items-center gap-12px'
-          ]"
+    <div ref="viewport" class="tab-viewport h-full min-w-0 flex-1 overflow-x-auto overflow-y-hidden" @wheel="handleWheel">
+      <div
+        ref="tabStrip"
+        class="h-full w-max flex pr-12px"
+        :class="[
+          themeStore.tab.mode === 'chrome' || themeStore.tab.mode === 'slider' ? 'items-end' : 'items-center gap-12px'
+        ]"
+      >
+        <PageTab
+          v-for="tab in tabStore.tabs"
+          :key="tab.id"
+          :data-tab-id="tab.id"
+          role="link"
+          tabindex="0"
+          :aria-current="tab.id === tabStore.activeTabId ? 'page' : undefined"
+          @keydown.enter.self="tabStore.switchRouteByTab(tab)"
+          @keydown.delete.self="!tabStore.isTabRetain(tab.id) && handleCloseTab(tab)"
+          :mode="themeStore.tab.mode"
+          :dark-mode="themeStore.darkMode"
+          :active="tab.id === tabStore.activeTabId"
+          :active-color="themeStore.themeColors.primary"
+          :closable="!tabStore.isTabRetain(tab.id)"
+          @click="tabStore.switchRouteByTab(tab)"
+          @mousedown="handleMousedown($event, tab)"
+          @close="handleCloseTab(tab)"
+          @contextmenu="handleContextMenu($event, tab.id)"
         >
-          <PageTab
-            v-for="tab in tabStore.tabs"
-            :key="tab.id"
-            :[TAB_DATA_ID]="tab.id"
-            role="link"
-            tabindex="0"
-            :aria-current="tab.id === tabStore.activeTabId ? 'page' : undefined"
-            @keydown.enter.self="tabStore.switchRouteByTab(tab)"
-            @keydown.delete.self="!tabStore.isTabRetain(tab.id) && handleCloseTab(tab)"
-            :mode="themeStore.tab.mode"
-            :dark-mode="themeStore.darkMode"
-            :active="tab.id === tabStore.activeTabId"
-            :active-color="themeStore.themeColors.primary"
-            :closable="!tabStore.isTabRetain(tab.id)"
-            @pointerdown="switchTab($event, tab)"
-            @mousedown="handleMousedown($event, tab)"
-            @close="handleCloseTab(tab)"
-            @contextmenu="handleContextMenu($event, tab.id)"
-          >
-            <template #prefix>
-              <SvgIcon :icon="tab.icon" :local-icon="tab.localIcon" class="inline-block align-text-bottom text-16px" />
-            </template>
-            <div class="max-w-240px ellipsis-text">{{ tab.label }}</div>
-          </PageTab>
-        </div>
-      </BetterScroll>
+          <template #prefix>
+            <SvgIcon :icon="tab.icon" :local-icon="tab.localIcon" class="inline-block align-text-bottom text-16px" />
+          </template>
+          <div class="max-w-240px ellipsis-text">{{ tab.label }}</div>
+        </PageTab>
+      </div>
     </div>
     <ReloadButton :loading="!appStore.reloadFlag" @click="refresh" />
     <FullScreen :full="appStore.fullContent" @click="appStore.toggleFullContent" />
@@ -270,4 +199,8 @@ init();
   />
 </template>
 
-<style scoped></style>
+<style scoped>
+.tab-viewport { scrollbar-width: none; }
+.tab-viewport::-webkit-scrollbar { display: none; }
+.tab-viewport [data-tab-id]:focus-visible { outline: 2px solid var(--zan-accent); outline-offset: -2px; }
+</style>

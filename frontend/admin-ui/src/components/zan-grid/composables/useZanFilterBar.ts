@@ -1,4 +1,4 @@
-import { reactive, type Ref } from 'vue';
+import { onBeforeUnmount, reactive, type Ref } from 'vue';
 import {
   NAutoComplete,
   NCascader,
@@ -119,6 +119,7 @@ export function getFormComponent(type: string) {
 export function useZanFilterBar(options: UseZanFilterBarOptions) {
   const dictStore = useDictStore();
   const formItemOptionsCache = reactive<Record<string, any[]>>({});
+  let optionsController: AbortController | undefined;
 
   const getFormItemOptions = (item: any) => {
     let opts: any[] = [];
@@ -161,8 +162,11 @@ export function useZanFilterBar(options: UseZanFilterBarOptions) {
 
     if (!optionsUrl || !cacheKey || formItemOptionsCache[cacheKey]) return;
 
+    optionsController ??= new AbortController();
+    const { signal } = optionsController;
     try {
-      const res = await optionsAsync(options.isLocal(), optionsUrl, {});
+      const res = await optionsAsync(options.isLocal(), optionsUrl, {}, signal);
+      if (signal.aborted || res.error) return;
       let list = res.data?.data || res.data || [];
 
       const labelField = item.OptionsLabelField || item.optionsLabelField || 'label';
@@ -171,13 +175,13 @@ export function useZanFilterBar(options: UseZanFilterBarOptions) {
       if (Array.isArray(list)) {
         list = list.map((option: any) => ({
           label: option[labelField] || option.label || option.name || option.Name,
-          value: option[valueField] || option.value || option.id || option.Id
+          value: option[valueField] ?? option.value ?? option.id ?? option.Id
         }));
       }
 
       formItemOptionsCache[cacheKey] = list;
     } catch (error) {
-      console.error(`加载选项失败: ${optionsUrl}`, error);
+      if (!signal.aborted) console.error(`加载选项失败: ${optionsUrl}`, error);
     }
   };
 
@@ -187,10 +191,13 @@ export function useZanFilterBar(options: UseZanFilterBarOptions) {
   };
 
   const clearOptionsCache = () => {
+    optionsController?.abort();
+    optionsController = undefined;
     Object.keys(formItemOptionsCache).forEach(key => {
       delete formItemOptionsCache[key];
     });
   };
+  onBeforeUnmount(() => optionsController?.abort());
 
   const getComponentProps = (item: any) => {
     const componentProps: Record<string, any> = { ...(item.props || {}) };
