@@ -55,6 +55,15 @@ test('MVC delivers the same releases as static hosts, with language, query and p
     assert.ok(page.includes(path==='/'?'Package center':'包中心'));
     assert.doesNotMatch(page,/{{|@@/);
     assert.ok(page.includes('../developers/'));
+    for(const route of ['packages/Zan.Gui.Charts/','publishers/official/']) {
+      assert.ok(page.includes(`href="${route.startsWith('packages')?'./Zan.Gui.Charts/':'../publishers/official/'}"`));
+      const response=await request(path+route);
+      assert.equal(response.status,200);
+      assert.equal((await response.text()).trim(),(await read(path.slice(1)+route+'index.html')).trim());
+    }
+    for(const route of ['packages/Demo.Missing/','publishers/'+'0'.repeat(64)+'/']) {
+      assert.equal((await request(path+route)).status,404);
+    }
     const developers = await (await request(path+'developers/')).text();
     assert.ok(developers.includes(path==='/'?'Developer publishing center':'开发者发布中心'));
     assert.ok(developers.includes(`(${snapshot.packages.length})`));
@@ -66,5 +75,7 @@ test('MVC delivers the same releases as static hosts, with language, query and p
   assert.deepEqual((await (await request(`${route}?pricing=paid`)).json()).packages,snapshot.packages.filter(p=>p.pricing==='paid'));
   assert.equal((await request(`${route}?pricing=other`)).status,400);
   assert.equal(request('/private'),null);
+  assert.equal(request('/packages/Zan.Gui/private/'),null);
+  assert.equal(request('/publishers/test/'),null);
   assert.equal(catalogResponse(new URL(route,origin),origin,'POST'),null);
 });

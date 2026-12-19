@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { catalogReceipt, checkUpdate, payload, verifyRelease, limit } from '../../zan-site/assets/release.js';
 import { review, verifyDependencies } from '../../scripts/package-release.mjs';
 import { reviewedIndex, requireAppendOnly, visibility } from '../../zan-site/scripts/center.mjs';
+import { buildShowcase } from '../../zan-site/scripts/showcase.mjs';
 import { desk } from '../../zan-site/scripts/reviews.mjs';
 import { reportId } from '../../zan-site/scripts/submissions.mjs';
 import { loadLocales } from '../../zan-site/scripts/locales.mjs';
@@ -84,6 +85,48 @@ test('delisting hides affected version chains without losing publisher history',
   assert.throws(()=>view([event,event]));
   assert.throws(()=>view([{...event,name:'Zan.Json'}]));
   assert.throws(()=>view([{...event,note:'private'}]));
+});
+
+test('detail pages keep signed identities separate and incremental builds remove delisted releases and profiles',async t=>{
+  mkdirSync('_scratch',{recursive:true});
+  const root=mkdtempSync(resolve('_scratch','showcase-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const output=join(root,'public'),views=join(root,'zan-site-mvc/views');
+  const ensureDirectory=dir=>mkdirSync(dir,{recursive:true});
+  ensureDirectory(views);
+  const issue=author(),other=author(),languages=await loadLocales();
+  const entries=[issue(),issue({version:'2.0.0',description:'<img> {{total}}'}),
+    issue({name:'Demo.Dashboard',dependencies:['Demo.Charts@1.0.0']}),
+    other({name:'Demo.Solo',author:'Demo',pricing:'free',purchase:''})];
+  const packages=await reviewedIndex([],entries,languages);
+  const [charts,dashboard,solo]=packages;
+  assert.equal(charts.publisherId,dashboard.publisherId);
+  assert.notEqual(charts.publisherId,solo.publisherId);
+  const screen={name:charts.name,publisherId:charts.publisherId,gitCommit:charts.gitCommit,path:'docs/example.png',zh:'图表',en:'Chart'};
+  const source={profiles:{[charts.publisherId]:{zh:'开发者简介',en:'Developer profile',website:'https://example.org'}},screens:[screen]};
+  const build=releases=>buildShowcase({output,languages,releases,source,catalog:[],courses:[],ensureDirectory});
+  await build(packages);
+  const page=name=>join(output,'packages',name,'index.html');
+  const profile=id=>join(output,'publishers',id,'index.html');
+  const read=file=>readFileSync(file,'utf8');
+  const detail=read(page(charts.name));
+  assert.match(detail,/&lt;img&gt; &#123;&#123;total&#125;&#125;/);
+  assert.ok(detail.includes(`href="${base.purchase}"`));
+  assert.ok(detail.includes(`raw.githubusercontent.com/demo/charts/${charts.gitCommit}/docs/example.png`));
+  assert.match(detail,/id="v1\.0\.0"/);
+  assert.match(read(page(dashboard.name)),/Demo.Charts\/#v1\.0\.0/);
+  assert.doesNotMatch(read(page(solo.name)),/example.org\/buy|class="screen"/);
+  assert.match(read(profile(charts.publisherId)),/Developer profile/);
+  assert.doesNotMatch(read(profile(charts.publisherId)),/Demo.Solo/);
+  assert.doesNotMatch(read(profile(solo.publisherId)),/Demo.Charts|Developer profile/);
+  const visible=visibility(packages,entries,[{name:charts.name,version:'2.0.0',action:'hide',at:new Date().toISOString()}]).visible;
+  await build(visible);
+  for(const file of [page(charts.name),page(dashboard.name),profile(charts.publisherId),
+    join(output,'zh-cn/packages/Demo.Charts/index.html'),join(views,'Package.Demo.Charts.en.html'),
+    join(views,`Publisher.${charts.publisherId}.zh.html`)]) assert.equal(existsSync(file),false,file);
+  assert.ok(existsSync(page(solo.name)));
+  screen.path='../image.png';
+  await assert.rejects(build(packages),/screenshot/);
 });
 
 test('review desk separates public files, corrupt items and interrupted decisions',async t=>{

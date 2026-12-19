@@ -16,7 +16,10 @@ const sources = (await readdir(new URL('../src/', import.meta.url))).filter(name
 assert.equal(languages.find(item => item.path === '').lang, 'en');
 assert.equal(languages.find(item => item.lang === 'zh-CN').path, 'zh-cn/');
 const ids = ['index', ...languages[0].documents.map(item => item.id)];
-const pages = ['', 'learn/', ...ids.map(id => `docs/${id}.html`)];
+const releases=(await json('api/v1/packages.json')).packages;
+const pages = ['', 'learn/', ...ids.map(id => `docs/${id}.html`),
+  ...releases.map(pkg=>`packages/${pkg.name}/`), ...new Set(releases.map(pkg=>`publishers/${pkg.publisherId}/`))];
+const sitemap=site && await read('sitemap.xml');
 const markup = new Map();
 const examples = new Map();
 let count = 0;
@@ -51,9 +54,9 @@ for (const { lang, path, ui, home, documents } of languages) {
     markup.set(file, html);
     assert.ok(html.includes(`<html lang="${lang}">`), file);
     assert.doesNotMatch(html, /{{\w+}}|\$\{msg\.|<!-- (languages|fragments) -->/, file);
-    if (page==='learn/') {
-      const alternate=html.match(/id="switch" href="([^"]+)"/)?.[1];
-      assert.equal(new URL(alternate,new URL(file,root)).href,new URL(path?'learn/':'zh-cn/learn/',root).href,file);
+    if (page.endsWith('/')) {
+      const alternate=html.match(/id="(?:switch|other)" href="([^"]+)"/)?.[1];
+      assert.equal(new URL(alternate,new URL(file,root)).href,new URL((path?'':'zh-cn/')+page,root).href,file);
     } else {
       assert.ok(html.includes('class="languages"'), file);
       assert.equal(html.includes(' data-default '), !path, file);
@@ -63,7 +66,7 @@ for (const { lang, path, ui, home, documents } of languages) {
     if (site) {
       const canonical = new URL(path + page, site).href;
       assert.ok(html.includes(`rel="canonical" href="${canonical}"`), file);
-      assert.ok((await read('sitemap.xml')).includes(`<loc>${canonical}</loc>`), canonical);
+      assert.ok(sitemap.includes(`<loc>${canonical}</loc>`), canonical);
       for (const alt of [...languages, { lang: 'x-default', path: '' }]) {
         assert.ok(html.includes(`hreflang="${alt.lang}" href="${new URL(alt.path + page, site).href}"`), `${file} → ${alt.lang}`);
       }

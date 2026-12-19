@@ -18,9 +18,10 @@ export function siteResponse(url, country) {
 
 // Forward only public, read-only catalog routes. Never relay credentials or user headers.
 export function catalogResponse(url, origin, method) {
-  if (!origin || !['GET','HEAD'].includes(method) ||
-      !['/','/zh-cn/','/api/v1/packages.json','/packages/','/zh-cn/packages/','/developers/','/zh-cn/developers/',
-        '/learn/','/zh-cn/learn/','/api/v1/courses.json'].includes(url.pathname)) return null;
+  if (!origin || !['GET','HEAD'].includes(method)) return null;
+  const detail=/^\/(?:zh-cn\/)?(?:packages\/[a-zA-Z]\w*(?:\.\w+)*|publishers\/(?:official|[a-f0-9]{64}))\/$/.test(url.pathname);
+  if (!detail && !['/','/zh-cn/','/api/v1/packages.json','/packages/','/zh-cn/packages/','/developers/','/zh-cn/developers/',
+    '/learn/','/zh-cn/learn/','/api/v1/courses.json'].includes(url.pathname)) return null;
   const target = new URL(url.pathname, origin);
   target.search = url.search;
   return fetch(target, {redirect: 'error', signal: AbortSignal.timeout(8000)});

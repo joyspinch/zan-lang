@@ -1,5 +1,6 @@
 import { buildCenter } from './center.mjs';
 import { buildLearning } from './learning.mjs';
+import { buildShowcase } from './showcase.mjs';
 import { copyFile, readFile, lstat, mkdir, readdir, unlink, writeFile } from 'node:fs/promises';
 import { loadLocales, switcher, alternateLinks } from './locales.mjs';
 import { documentationDate } from '../src/documentation.js';
@@ -167,7 +168,7 @@ for (const locale of languages) {
   }
   html = html.replace('</head>', meta.join('\n') + '\n</head>');
   await writeFile(join(output, `../zan-site-mvc/views/Home.Index.${path ? 'zh' : 'en'}.html`), html);
-  await writeFile(join(dest, 'index.html'), html.replaceAll('{{releaseCount}}', String(releases)));
+  await writeFile(join(dest, 'index.html'), html.replaceAll('{{releaseCount}}', String(releases.length)));
   await writeFile(join(dest, '404.html'), notFoundHtml(locale, base?.pathname || `/${path}`));
   const result = await generateDocs(root, dest, { locale, base, catalog, source });
   chapters[lang] = result.chapters;
@@ -196,7 +197,9 @@ for (const [id, original] of Object.entries(chapters[sourceLang])) {
     await writeFile(file, html.replace('<!-- fragments -->', `<script type="application/json" id="fragments">${JSON.stringify(map)}</script>`));
   }
 }
-await buildLearning(output,languages,chapters,ensureDirectory,site);
+const courses = await buildLearning(output,languages,chapters,ensureDirectory,site);
+const pages = await buildShowcase({output,languages,releases,courses,catalog,ensureDirectory,site});
+if (site) for (const page of pages) urls.push(new URL(page,site).href);
 await writeFile(join(output, '_headers'), cloudflareHeaders(languages.map(locale => locale.path)));
 await writeFile(join(output, 'robots.txt'), `User-agent: *\nAllow: /\n${site ? `\nSitemap: ${new URL('sitemap.xml', site).href}\n` : ''}`);
 const sitemap = join(output, 'sitemap.xml');

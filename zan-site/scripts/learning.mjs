@@ -23,7 +23,7 @@ function renderArticle(row,t,lang,root) {
       <input type="checkbox" hidden data-key="${key}" title="${html(t.complete)}" aria-label="${html(t.complete+' · '+lesson[lang])}"></li>`;
   }).join('\n');
   const source=sample?`<div class="resource"><h3>${html(t.source)}</h3><code>${html(sample)}</code><a href="https://github.com/joyspinch/zanlang" ${external}>${html(t.getSdk)} ↗</a></div>`:'';
-  const related=packages.length?`<div class="resource"><h3>${html(t.related)}</h3>${packages.map(name=>`<a href="../packages/#${html(name)}">${html(name)} →</a>`).join('')}</div>`:'';
+  const related=packages.length?`<div class="resource"><h3>${html(t.related)}</h3>${packages.map(name=>`<a href="../packages/${html(name)}/">${html(name)} →</a>`).join('')}</div>`:'';
   return `<article id="course-${id}" data-id="${id}" data-topic="${topic}" data-price="${pricing}">
     <div class="banner"><div><span>${html(t.topics[topic])} &nbsp;/&nbsp; ${html(video?t.video:t.guide)} &nbsp;/&nbsp; ${html(t[pricing])}</span>
     <h2>${html(row.title[lang])}</h2><p>${html(row.intro[lang])}</p></div>${image}</div>${watch}
@@ -62,4 +62,5 @@ export async function buildLearning(output,languages,chapters,ensureDirectory,si
     await writeFile(join(dest,'index.html'),page);
     await writeFile(join(output,`../zan-site-mvc/views/Learn.Index.${locale}.html`),page);
   }
+  return courses;
 }

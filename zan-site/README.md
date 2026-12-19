@@ -19,6 +19,18 @@
 
 `GET /api/v1/courses.json` 返回 `schema: 1` 和双语 `courses` 数组。章节的 `href.zh` 和 `href.en` 分别相对中文和英文学习中心页面解析，外部章节则使用完整 HTTPS 地址。
 
+## 扩展详情和发布者主页
+
+包中心展开后点「查看扩展详情」，或从课程的关联扩展进入，例如 `/zh-cn/packages/Zan.Gui.Charts/`。详情页列出固定提交的下载和安装命令、许可协议、直接依赖、版本记录和相关课程。依赖锁定旧版本时，链接定位到对应发行记录。付费包在作者的网站购买。关注和举报仍由包中心处理。
+
+`GET /api/v1/packages.json` 中的 `publisherId` 用于拼接 `/zh-cn/publishers/<publisherId>/`。英文页面去掉 `/zh-cn` 前缀。官方目录使用 `official`，第三方使用原始 65 字节签名公钥的 SHA-256 小写十六进制指纹。第三方页面按相同签名公钥聚合，原始作者署名仅供参考，不代表已核实的真实姓名。公钥变更不会自动合并主页。
+
+公开的扩展与课程由构建器自动关联。维护者可以在 `snapshots/showcase.json` 补充已核实的资料，核对来源后随站点发布。
+
+- `profiles` 以 `publisherId` 为键，值包含 `zh`、`en` 双语简介及选填的 `website` 公开 HTTPS 网址。
+- `screens` 每项填写 `publisherId`、`name`、`gitCommit`、仓库内的 `path` 和 `zh`、`en` 图片说明。图片支持 PNG、JPEG 和 WebP。只显示与当前发行提交完全匹配的记录，浏览器从固定提交的 GitHub 原始文件地址加载图片。发布前应检查访问权限和图片内容。
+- 构建会移除下架的详情和没有公开扩展的发布者页面。部署静态资产时也须同步移除旧文件，刷新 CDN 缓存并更新 MVC 实例。管理后台的包审核与课程编辑流程保持独立。
+
 ## 开发者投稿收件箱
 
 `GET /api/v1/submissions` 返回 `enabled` 状态。未配置存储或限流时默认关闭在线投稿，页面提供手动提交 GitHub 议题的入口。开启后，`POST /api/v1/submissions` 接受至多 16 KiB 的签名 JSON。首次入队返回 HTTP 202，重复投稿返回 HTTP 200 和相同回执。收件接口不接受源码归档、私钥或客户授权文件。线上页面需要 HTTPS 才能使用浏览器验签。

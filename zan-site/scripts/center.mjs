@@ -1,4 +1,5 @@
 import { readFile, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { escapeHtml } from './markdown.mjs';
 import { checkUpdate, validPurchase, verifyRelease } from '../assets/release.js';
@@ -32,7 +33,9 @@ export function releaseIndex(entries, languages, releases = []) {
       history:releases.filter(r=>r.name===name && r.version!==version).map(r=>({
         version:r.version, gitCommit:r.gitCommit, integrity:r.integrity, pricing:r.pricing
       })).reverse()} : {};
-    return {name, version, source, gitCommit, integrity, dependencies, author, license, pricing, purchase, ...provenance,
+    const publisherId = p.publisher ? createHash('sha256').update(p.publisher,'hex').digest('hex') :
+      (name.startsWith('Zan.') && repo[1]==='joyspinch' ? 'official' : '');
+    return {name, version, source, gitCommit, integrity, dependencies, author, license, pricing, purchase, publisherId, ...provenance,
       en, zh, search, command, repository, download: `${repository}/archive/${gitCommit}.zip`, requires: dependencies.join(', ') || '—'};
   }).sort((a,b) => a.name.localeCompare(b.name, 'en'));
 }
@@ -133,5 +136,5 @@ export async function buildCenter(output, languages, ensureDirectory) {
     await ensureDirectory(join(output,path,'developers'));
     await writeFile(join(output,path,'developers/index.html'),developer.replace('{{total}}',packages.length));
   }
-  return packages.length;
+  return packages;
 }
