@@ -1,15 +1,8 @@
-import { defineComponent, h, markRaw, ref, watch } from 'vue';
+import { defineAsyncComponent, defineComponent, h, markRaw, ref, watch } from 'vue';
 import { NSelect } from 'naive-ui';
-import IconPicker from '@/components/common/IconPicker.vue';
-import {
-  type LegacyEditorConfig,
-  type LegacySelectOption,
-  normalizeLegacyOptions,
-  resolveLegacyEditorConfig
-} from './legacy-column-compat-core';
+import type { LegacySelectOption } from './legacy-column-compat-core';
 
-export type { LegacyEditorConfig, LegacySelectOption } from './legacy-column-compat-core';
-export { normalizeLegacyOptions, resolveLegacyEditorConfig } from './legacy-column-compat-core';
+const IconPicker = defineAsyncComponent(() => import('@/components/common/IconPicker.vue'));
 
 export const LegacySelectCellEditor = markRaw(
   defineComponent({

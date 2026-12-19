@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
-import { NButton, NDataTable, NDescriptions, NDescriptionsItem, NEmpty, NPopconfirm, NResult, NSpace, NSpin, NTag } from 'naive-ui';
+import { NButton, NDataTable, NDescriptions, NDescriptionsItem, NEmpty, NPopconfirm, NResult, NSpace, NSpin } from 'naive-ui';
 import { resolveCrudActionUrl } from '@/service/protocol';
 import { request } from '@/service/request';
 import { copyText } from '@/utils/clipboard';
-import { useDictStore } from '@/store/modules/dict';
-import { getDictColor } from '@/utils/dictColor';
+import { DictCell } from '../cells';
+import { indexDictColumn, type LegacySelectOption } from '../legacy-column-compat-core';
+import { resolveColumnComponentType } from '../column-helpers';
 import { normalizeSummaryCards, type SummaryCardItem } from '../protocol-normalizer';
 
 interface DetailItem {
@@ -13,6 +14,8 @@ interface DetailItem {
   value: any;
   type?: 'text' | 'dict' | 'json' | 'date' | 'code';
   dictKey?: string;
+  option?: LegacySelectOption;
+  tone?: string;
   span?: number;
 }
 
@@ -58,22 +61,10 @@ const props = withDefaults(defineProps<Props>(), {
   onRefresh: () => {}
 });
 
-const dictStore = useDictStore();
 const loading = ref(false);
 const actionBusy = ref('');
 const error = ref('');
 const remoteDetail = ref<any>(null);
-
-type TagType = 'default' | 'primary' | 'info' | 'success' | 'warning' | 'error';
-
-const VALID_TAG_TYPES = new Set<TagType>(['default', 'primary', 'info', 'success', 'warning', 'error']);
-
-function resolveTagType(item: DetailItem): TagType {
-  if (!item.dictKey) return 'info';
-  const res = getDictColor(item.dictKey, item.value);
-  const candidate = (typeof res === 'string' ? res : res?.type) as TagType | undefined;
-  return candidate && VALID_TAG_TYPES.has(candidate) ? candidate : 'info';
-}
 
 function formatJsonValue(value: any): string {
   if (typeof value === 'string') {
@@ -111,20 +102,6 @@ function formatDateValue(value: any): string {
   return String(value);
 }
 
-function resolveOptionLabel(column: any, value: any): string | null {
-  const opts = column?.options || column?.Options;
-  if (Array.isArray(opts)) {
-    const matched = opts.find((o: any) => String(o?.value ?? o?.Value) === String(value));
-    if (matched) return String(matched.label ?? matched.Label ?? value);
-  }
-  const dictKey = column?.context?.dict || column?.dictKey || column?.DictKey;
-  if (dictKey) {
-    const label = dictStore.getDictLabel(dictKey, value);
-    if (label && label !== String(value)) return label;
-  }
-  return null;
-}
-
 const sections = computed<DetailSection[]>(() => {
   const payload = remoteDetail.value ?? props.chooseRow?.[0] ?? null;
   if (!payload || typeof payload !== 'object') return [];
@@ -137,33 +114,28 @@ const sections = computed<DetailSection[]>(() => {
     }));
   }
 
-  const colMap = new Map<string, any>();
-  (props.columns || []).forEach((col: any) => {
-    const field = String(col?.field || col?.prop || '').trim();
-    if (field) colMap.set(field, col);
-  });
-
   const seen = new Set<string>();
   const items: DetailItem[] = [];
 
   (props.columns || []).forEach((col: any) => {
     const field = String(col?.field || col?.prop || '').trim();
     if (!field || seen.has(field)) return;
-    if (String(col?.type || col?.component || '').toLowerCase() === 'button') return;
+    const colType = resolveColumnComponentType(col);
+    if (colType === 'button') return;
     if (!(field in payload)) return;
     seen.add(field);
 
     const raw = payload[field];
-    const colType = String(col?.type || col?.component || '').toLowerCase();
-    const dictKey = col?.context?.dict || col?.dictKey || col?.DictKey;
-    const optLabel = resolveOptionLabel(col, raw);
+    const hasDict = col.context?.dict || col.dictKey || col.DictKey;
+    const dict = colType === 'dict' || hasDict || col.options || col.Options ? indexDictColumn(col) : undefined;
+    const option = dict?.byValue.get(String(raw));
+    const dictKey = colType === 'dict' ? dict?.dictKey : hasDict;
 
     let type: DetailItem['type'] = 'text';
     let displayValue: any = raw;
 
-    if (optLabel !== null) {
+    if (option || dictKey || colType === 'dict') {
       type = 'dict';
-      displayValue = optLabel;
     } else if (colType === 'date' || colType === 'datetime') {
       type = 'date';
       displayValue = formatDateValue(raw);
@@ -176,7 +148,7 @@ const sections = computed<DetailSection[]>(() => {
       label: String(col?.headerName || col?.label || field),
       value: displayValue,
       type,
-      dictKey,
+      dictKey, option,
       span: type === 'json' || String(displayValue ?? '').length > 60 ? 2 : 1
     });
   });
@@ -354,13 +326,8 @@ onMounted(() => {
             :label="item.label"
             :span="item.span || 1"
           >
-            <NTag
-              v-if="item.type === 'dict'"
-              size="small"
-              :type="resolveTagType(item)"
-            >
-              {{ item.value ?? '-' }}
-            </NTag>
+            <DictCell v-if="item.type === 'dict'" :value="item.value" :dict-key="item.dictKey"
+              :option="item.option" :tone="item.tone" />
             <pre v-else-if="item.type === 'json' || item.type === 'code'" class="detail-json">{{ item.value }}</pre>
             <span v-else class="detail-text">{{ item.value === '' || item.value == null ? '-' : item.value }}</span>
           </NDescriptionsItem>

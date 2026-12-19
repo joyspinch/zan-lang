@@ -100,6 +100,8 @@ export function createThemePaletteColors(colors: App.Theme.ThemeColor, recommend
  */
 function getCssVarByTokens(tokens: App.Theme.BaseToken) {
   const styles: string[] = [];
+  const ink = getRgb(tokens.colors['base-text']);
+  const surface = getRgb(tokens.colors.container);
 
   function removeVarPrefix(value: string) {
     return value.replace('var(', '').replace(')', '');
@@ -117,9 +119,11 @@ function getCssVarByTokens(tokens: App.Theme.BaseToken) {
       if (key === 'colors') {
         cssVarsKey = removeRgbPrefix(cssVarsKey);
         const rgb = getRgb(cssValue);
-        if (tokenKey === 'primary') {
-          const accent = accentText(rgb, getRgb(tokens.colors['base-text']), getRgb(tokens.colors.container));
-          styles.push(`--zan-on-primary: ${controlForeground(rgb)}`, `--zan-accent: rgb(${accent.r} ${accent.g} ${accent.b})`);
+        if (['primary', 'info', 'success', 'warning', 'error'].includes(tokenKey)) {
+          const accent = accentText(rgb, ink, surface);
+          const fg = `rgb(${accent.r} ${accent.g} ${accent.b})`;
+          if (tokenKey === 'primary') styles.push(`--zan-on-primary: ${controlForeground(rgb)}`, `--zan-accent: ${fg}`);
+          else styles.push(`--zan-status-${tokenKey}-text: ${fg}`);
         }
         const { r, g, b } = rgb;
         cssValue = `${r} ${g} ${b}`;
@@ -280,6 +284,7 @@ export function getNaiveTheme(
       colorLoading
     },
     Tag: {
+      ...workbench.Tag,
       borderRadius: `${Math.max(4, settings.themeRadius - 2)}px`
     }
   };

@@ -2,12 +2,13 @@ import { ref, shallowRef } from 'vue';
 import { defineStore } from 'pinia';
 import { getDictAsync } from '@/service/api/common';
 import { SetupStoreId } from '@/enum';
+import { dictTone, type DictTone } from '@/utils/dictColor';
 
 export interface DictItem {
   label: string;
   value: string | number;
   color?: string;
-  type?: 'success' | 'error' | 'warning' | 'info' | 'default';
+  type?: DictTone;
 }
 
 export interface DictConfig {
@@ -99,60 +100,9 @@ export const useDictStore = defineStore(SetupStoreId.Dict, () => {
 
     Object.keys(data).forEach(dictName => {
       const dictItems = data[dictName];
-      config[dictName] = Object.entries(dictItems).map(([key, value]) => {
-        // 根据字典名称和键值设置默认的颜色和类型
-        let type: DictItem['type'] = 'default';
-
-        // 状态类字典的颜色映射
-        if (dictName === 'Status' || dictName === 'On') {
-          switch (key) {
-            case '1':
-              type = 'success';
-              break;
-            case '0':
-              type = 'error';
-              break;
-            default:
-              type = 'default';
-          }
-        } else if (dictName === 'MoneyStatus') {
-          switch (key) {
-            case '10':
-              type = 'success';
-              break;
-            case '0':
-              type = 'warning';
-              break;
-            case '20':
-            case '30':
-            case '40':
-              type = 'error';
-              break;
-            default:
-              type = 'default';
-          }
-        } else if (dictName === 'OrderStatus') {
-          switch (key) {
-            case '20':
-              type = 'success';
-              break;
-            case '10':
-              type = 'warning';
-              break;
-            case '80':
-              type = 'error';
-              break;
-            default:
-              type = 'default';
-          }
-        }
-
-        return {
-          label: value,
-          value: key,
-          type
-        };
-      });
+      config[dictName] = Object.entries(dictItems).map(([value, label]) => ({
+        label, value, type: dictTone(value, label, undefined, dictName)
+      }));
     });
 
     dictConfig.value = config;
@@ -200,10 +150,7 @@ export const useDictStore = defineStore(SetupStoreId.Dict, () => {
    * 获取字典项的类型（用于标签颜色）
    */
   function getDictType(dictName: string, value: string | number): DictItem['type'] {
-    const config = getDictConfig(dictName);
-    const key = String(value);
-    const dictItem = config.find(item => String(item.value) === key);
-    return dictItem?.type || 'default';
+    return dictTone(value, getDict(dictName)[String(value)], undefined, dictName);
   }
 
   /**

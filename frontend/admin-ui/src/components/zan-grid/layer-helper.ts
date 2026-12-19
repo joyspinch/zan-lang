@@ -1,6 +1,5 @@
-import { defineComponent, getCurrentInstance, h, onBeforeUnmount, reactive } from 'vue';
+import { defineComponent, getCurrentInstance, h, onBeforeUnmount, onDeactivated, reactive } from 'vue';
 import { NConfigProvider, darkTheme } from 'naive-ui';
-import { layer, setupLayer } from '@/plugins/layer';
 import { naiveDateLocales, naiveLocales } from '@/locales/naive';
 import { useAppStore } from '@/store/modules/app';
 import { useThemeStore } from '@/store/modules/theme';
@@ -35,24 +34,42 @@ export function useLayerScope() {
   const taskStore = useTaskStore();
   const instance = getCurrentInstance();
   const activeLayerIds = new Set<string>();
+  let plugin: typeof import('@/plugins/layer') | undefined;
+  let pending: symbol | undefined;
 
   const closeAll = () => {
+    pending = undefined;
     for (const id of Array.from(activeLayerIds)) {
       activeLayerIds.delete(id);
       taskStore.unregisterLayer(id);
       try {
-        layer.close(id);
+        plugin?.layer.close(id);
       } catch {
         // ignore already closed layers
       }
     }
   };
 
-  onBeforeUnmount(() => {
-    closeAll();
-  });
+  onBeforeUnmount(closeAll);
+  onDeactivated(() => { pending = undefined; });
 
-  const openNaiveLayer = (options: OpenNaiveLayerOptions): string => {
+  const openNaiveLayer = async (options: OpenNaiveLayerOptions) => {
+    if (!plugin) {
+      if (pending) return;
+      const request = Symbol();
+      pending = request;
+      try {
+        const loaded = await import('@/plugins/layer');
+        if (pending !== request) return;
+        plugin = loaded;
+      } catch {
+        if (pending === request) window.$message?.error('窗口组件加载失败，请重试');
+        return;
+      } finally {
+        if (pending === request) pending = undefined;
+      }
+    }
+    const { layer, setupLayer } = plugin;
     if (instance?.appContext?.app) {
       setupLayer(instance.appContext.app);
     }

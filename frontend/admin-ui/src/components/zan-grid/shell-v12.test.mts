@@ -5,6 +5,8 @@ import { applySkin, makeSkin, matchesSkin } from '../../theme/skins.ts';
 import { getRgb } from '@sa/color';
 import { accentText, contrastRatio, controlForeground } from '../../theme/contrast.ts';
 import { workbenchTheme } from '../../theme/workbench.ts';
+import { dictTone } from '../../utils/dictColor.ts';
+import { indexDictColumn } from './legacy-column-compat-core.ts';
 import { mergeThemeSettings, resolveGridRowHeight, themeSettings } from '../../theme/settings.ts';
 import { changedFields, createPageQuery } from './page-query.ts';
 import { handleSaveShortcut, mergeLiveValues, patchTabValues } from './forms/form-interaction.ts';
@@ -22,6 +24,35 @@ import {
 const skins = ['porcelain', 'graphite', 'obsidian', 'linen', 'luxe', 'compact'].map(id => {
   const source = JSON.parse(readFileSync(new URL(`../../theme/preset/${id}.json`, import.meta.url), 'utf8'));
   return makeSkin(id, source);
+});
+
+test('dictionary labels match complete states, with explicit tones taking precedence', () => {
+  for (const label of ['未启用', '未完成', 'inactive', '2026年度', '订单10', 'not approved', 'constructor']) {
+    assert.equal(dictTone(1, label), 'default', label);
+  }
+  assert.equal(dictTone(1, '未通过'), 'error');
+  assert.equal(dictTone(1, '审核未通过'), 'error');
+  assert.equal(dictTone(0, '待审核'), 'warning');
+  assert.equal(dictTone(0, ' APPROVED '), 'success');
+  assert.equal(dictTone(1, '启用', 'default'), 'default');
+  assert.equal(dictTone(0, '未通过', 'info'), 'info');
+  assert.equal(dictTone(1, '失败', 'unknown'), 'error');
+  assert.equal(dictTone(1, undefined, undefined, 'Product'), 'default');
+  assert.equal(dictTone(1, '2026年度', undefined, 'Status'), 'default');
+  assert.equal(dictTone(20, '自定义', undefined, 'OrderStatus'), 'success');
+  assert.equal(dictTone(20, '自定义', undefined, 'MoneyStatus'), 'error');
+  assert.equal(dictTone(0, undefined, undefined, 'On'), 'error');
+});
+
+test('dictionary option index preserves explicit label, type and legacy key precedence', () => {
+  const dict = indexDictColumn({ Options: [
+    { Value: 0, Label: '停用', Type: 'warning' }, { value: '0', label: '重复' }, { value: 1, label: '启用' }
+  ] });
+  assert.deepEqual(dict.byValue.get('0'), { value: 0, label: '停用', type: 'warning' });
+  assert.equal(dict.byValue.get('1')?.label, '启用');
+  assert.equal(dict.dictKey, '');
+  assert.equal(indexDictColumn({ context: { dict: 'OrderStatus' } }).dictKey, 'OrderStatus');
+  assert.equal(indexDictColumn({ options: { 0: '否' } }).byValue.get('0')?.label, '否');
 });
 
 test('tab input drops inactive branches and preserves unrelated drafts and metadata', () => {
@@ -156,7 +187,7 @@ test('workbench controls share surfaces and keep readable text on selected items
     assert.equal(theme.DatePicker.itemTextColorActive, theme.Checkbox.checkMarkColor);
     assert.ok(contrastRatio(getRgb(theme.Empty.textColor), surface) >= 4.5);
     assert.ok(contrastRatio(getRgb(theme.DatePicker.itemTextColorActive), getRgb(themeColor)) >= 4.5);
-    for (const primary of [themeColor, '#ffffff', '#000000', '#ffe000', '#34d399'].map(getRgb)) {
+    for (const primary of [themeColor, ...Object.values(skin.settings.otherColor), '#ffffff', '#000000', '#ffe000', '#34d399'].map(getRgb)) {
       const accent = accentText(primary, ink, surface);
       const channel = (key: 'r' | 'g' | 'b') => Math.round(surface[key] * 0.9 + primary[key] * 0.1);
       assert.ok(contrastRatio(accent, surface) >= 4.5, skin.id);

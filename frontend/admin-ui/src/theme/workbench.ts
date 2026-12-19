@@ -14,6 +14,7 @@ export function workbenchTheme(surface: string, ink: string, primary: string, co
   const onPrimary = controlForeground(getRgb(primary));
   const popupShadow = 'var(--zan-popup-shadow)';
   const panelPadding = compact ? '10px 14px' : '14px 20px';
+  const statusBackground = (tone: string) => `color-mix(in srgb, rgb(var(--${tone}-color)) 10%, var(--zan-surface))`;
   return {
     common: {
       textColor1: ink,
@@ -42,6 +43,14 @@ export function workbenchTheme(surface: string, ink: string, primary: string, co
     Dialog: { color: surface, titleFontSize: '16px', titleFontWeight: '600', closeSize: '28px' },
     Modal: { color: surface, textColor: ink },
     Button: { textColorPrimary: onPrimary },
+    Tag: {
+      color: divider, colorBordered: divider, textColor: ink,
+      colorPrimary: statusBackground('primary'), colorBorderedPrimary: statusBackground('primary'), textColorPrimary: accent,
+      colorInfo: statusBackground('info'), colorBorderedInfo: statusBackground('info'), textColorInfo: 'var(--zan-status-info-text)',
+      colorSuccess: statusBackground('success'), colorBorderedSuccess: statusBackground('success'), textColorSuccess: 'var(--zan-status-success-text)',
+      colorWarning: statusBackground('warning'), colorBorderedWarning: statusBackground('warning'), textColorWarning: 'var(--zan-status-warning-text)',
+      colorError: statusBackground('error'), colorBorderedError: statusBackground('error'), textColorError: 'var(--zan-status-error-text)'
+    },
     Input: { color: surface, colorFocus: surface, border: `1px solid ${border}` },
     InternalSelection: { color: surface, colorActive: surface, border: `1px solid ${border}` },
     InternalSelectMenu: {

@@ -1,11 +1,10 @@
-import { onBeforeUnmount, reactive, type Ref } from 'vue';
+import { defineAsyncComponent, onBeforeUnmount, reactive, type Ref } from 'vue';
 import {
   NAutoComplete,
   NCascader,
   NCheckbox,
   NCheckboxGroup,
   NColorPicker,
-  NDatePicker,
   NInput,
   NInputNumber,
   NMention,
@@ -14,13 +13,32 @@ import {
   NSelect,
   NSlider,
   NSwitch,
-  NTimePicker,
   NTransfer,
   NTreeSelect,
   NUpload
 } from 'naive-ui';
 import { optionsAsync } from '@/service/api/common';
 import { useDictStore } from '@/store/modules/dict';
+
+// Import the two public components through a narrow entry so Rollup can tree-shake the rest of Naive UI.
+const NDatePicker = defineAsyncComponent(() => import('./calendar-controls').then(m => m.NDatePicker));
+const NTimePicker = defineAsyncComponent(() => import('./calendar-controls').then(m => m.NTimePicker));
+
+export function filterControlValue(item: any, params: Record<string, unknown>) {
+  const value = params[item.Field || item.field];
+  if (value != null) return value;
+  // Keep cleared controls controlled without adding empty values to the submitted query.
+  switch (String(item.Type || item.type).toLowerCase()) {
+    case 'transfer':
+    case 'checkboxgroup': return [];
+    case 'slider': return item.props?.range ? [item.min ?? 0, item.max ?? 100] : item.min ?? 0;
+    case 'rate': return 0;
+    case 'switch':
+    case 'bool':
+    case 'boolean': return item.uncheckedValue ?? false;
+    default: return null;
+  }
+}
 
 export interface UseZanFilterBarOptions {
   formItems: Ref<any[]>;
@@ -30,13 +48,16 @@ export interface UseZanFilterBarOptions {
 
 const INSTANT_FILTER_TYPES = new Set([
   'select',
+  'dropdown',
   'treeselect',
   'cascader',
   'date',
+  'datepicker',
   'daterange',
   'datetime',
   'datetimerange',
-  'time'
+  'time',
+  'timepicker'
 ]);
 
 export function isInstantFilterType(type?: string): boolean {
@@ -217,29 +238,17 @@ export function useZanFilterBar(options: UseZanFilterBarOptions) {
         break;
       case 'date':
       case 'datepicker':
-        componentProps.type = item.dateType || 'date';
-        componentProps.clearable = item.clearable !== false;
-        componentProps.format = item.format || 'yyyy-MM-dd';
-        componentProps.valueFormat = item.valueFormat || 'yyyy-MM-dd';
-        break;
       case 'daterange':
-        componentProps.type = 'daterange';
-        componentProps.clearable = item.clearable !== false;
-        componentProps.format = item.format || 'yyyy-MM-dd';
-        componentProps.valueFormat = item.valueFormat || 'yyyy-MM-dd';
-        break;
       case 'datetime':
-        componentProps.type = 'datetime';
+      case 'datetimerange': {
+        const pickerType = type === 'date' || type === 'datepicker' ? item.dateType || 'date' : type;
+        const format = pickerType.startsWith('datetime') ? 'yyyy-MM-dd HH:mm:ss' : 'yyyy-MM-dd';
+        componentProps.type = pickerType;
         componentProps.clearable = item.clearable !== false;
-        componentProps.format = item.format || 'yyyy-MM-dd HH:mm:ss';
-        componentProps.valueFormat = item.valueFormat || 'yyyy-MM-dd HH:mm:ss';
+        componentProps.format = item.format || format;
+        componentProps.valueFormat = item.valueFormat || format;
         break;
-      case 'datetimerange':
-        componentProps.type = 'datetimerange';
-        componentProps.clearable = item.clearable !== false;
-        componentProps.format = item.format || 'yyyy-MM-dd HH:mm:ss';
-        componentProps.valueFormat = item.valueFormat || 'yyyy-MM-dd HH:mm:ss';
-        break;
+      }
       case 'switch':
       case 'boolean':
       case 'bool':

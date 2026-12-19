@@ -26,6 +26,8 @@
 - 表头的「集合筛选」可搜索候选值。全选和反选只影响搜索结果，之前勾选的其他值会保留。焦点在候选项时，用上下方向键移动，`PageUp` / `PageDown` 翻页，`Home` / `End` 跳到首尾，空格切换勾选。
 - 在表头拖动列、调整宽度或从菜单固定和隐藏列。工具栏的「显示列」支持按列名、字段搜索和逐列设置固定位置。「仅显示匹配列」保留操作列原有的显示状态，清空搜索后可选「显示全部」。「恢复默认布局」会还原当前表的列配置和排序，保留筛选条件与皮肤设置。
 - 列布局与排序只保存在当前浏览器，按账号、用户、租户、业务上下文和列表区分。新增列沿用服务端配置。切换皮肤或表格密度不会清除布局。
+- 列表、BI 表格和详情共用字典状态样式。选项可显式指定 `type`，例如 `{ value: 1, label: '待复核', type: 'warning' }`。可选值为 `default`、`primary`、`info`、`success`、`warning` 和 `error`，远程详情分组中的字典项使用 `tone`。未指定时按完整标签和已知状态码判断，无法识别时显示中性色。可用 `default` 强制显示中性色。
+- 日期筛选按字段渲染时加载，图标选择器和弹窗在首次打开时加载。普通列表无需提前下载这些控件。
 - 需要复用表格筛选时，在表格右键菜单中选择「保存筛选」，下次通过「应用筛选」手动加载。内置存储按用户隔离，旧版未标明归属的记录保留在本地，升级后需重新保存。自定义筛选提供器继续管理自己的数据归属。
 
 `dashboard` 概览的 `summary` 响应可在 `stats` 中给业务指标设置 `path`，点击后带着查询条件进入当前账号已注册的路由。未配置路径或目标不可用时只显示数值。业务接口仍需自行校验数据权限。
@@ -67,12 +69,15 @@ pnpm run build:zan
 # 统计 HTML 入口和 modulepreload 的脚本体积，检查是否提前加载表格、图表和 Excel 依赖
 pnpm run analyze
 
+# 构建生产版本并分析脚本体积
+pnpm run build:analyze
+
 # 类型检查与单元测试
 pnpm run typecheck
 pnpm run test
 ```
 
-浏览器回归使用本地构建和模拟接口。先在 `frontend/admin-ui` 安装依赖并执行 `pnpm run build:zan`，再在 `frontend/bi-zan-grid/packages/zan-grid` 安装依赖并执行 `pnpm exec playwright install chromium`。回到仓库根目录运行 `node --test tests/admin_ui_workbench.test.mjs`，检查窄屏分类、长列表键盘操作和六套皮肤切换。
+浏览器回归使用本地构建和模拟接口。先在 `frontend/admin-ui` 安装依赖并执行 `pnpm run build:zan`，再在 `frontend/bi-zan-grid/packages/zan-grid` 安装依赖并执行 `pnpm exec playwright install chromium`。回到仓库根目录运行 `node --test tests/admin_ui_workbench.test.mjs`，检查窄屏分类、长列表键盘操作、六套皮肤的状态标签对比度、列表与详情和 BI 的字典显示，以及控件按需加载。
 
 ## 同步到服务端工程
 

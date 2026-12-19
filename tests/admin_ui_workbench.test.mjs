@@ -11,7 +11,7 @@ const { chromium, expect } = requireGrid('@playwright/test');
 const dist = fileURLToPath(new URL('../frontend/admin-ui/dist/', import.meta.url));
 const origin = 'http://localhost:9370';
 
-async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [] } = {}) {
+async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [], config = {}, row = {} } = {}) {
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width, height: width < 600 ? 844 : 900 } });
@@ -37,16 +37,19 @@ async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [] } = 
       Charts: charts,
       Columns: [{ label: '客户名称', field: 'name', width: 180 }, { label: '积分', field: 'score', width: 180 }],
       Filters: [{ Type: 'input', Name: '客户名称', Field: 'name' }, { Type: 'date', Name: '签约日期', Field: 'day' }],
-      LeftPanel: { mode, title: '部门', dataUrl: 'departments', paramField: 'deptId', subtitleField: 'city' }
+      LeftPanel: mode ? { mode, title: '部门', dataUrl: 'departments', paramField: 'deptId', subtitleField: 'city' } : null,
+      ...config
     },
     departments
   };
   const reads = [];
+  const scripts = new Set();
   await page.route('**/*', async route => {
     const request = route.request();
     const url = new URL(request.url());
     if (url.origin !== origin) return route.fulfill({ json: {} });
     if (url.pathname.startsWith('/ui/')) {
+      if (url.pathname.endsWith('.js')) scripts.add(url.pathname.split('/').pop());
       const asset = resolve(dist, url.pathname.slice(4));
       const isAsset = asset.startsWith(dist) && !asset.endsWith(sep) && existsSync(asset) && asset !== resolve(dist);
       return route.fulfill({ path: isAsset ? asset : resolve(dist, 'index.html') });
@@ -60,7 +63,7 @@ async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [] } = 
     if (endpoint === 'list') {
       const query = request.postDataJSON();
       reads.push(query);
-      data = query.name ? { rows: [], total: 0 } : { rows: [{ id: 1, name: `客户 ${query.deptId}`, score: 20 }], total: 120 };
+      data = query.name ? { rows: [], total: 0 } : { rows: [{ id: 1, name: `客户 ${query.deptId ?? 1}`, score: 20, ...row }], total: 120 };
       if (query.deptId === 1) data.summary = [{ label: '部门客户数', value: 120 }];
     }
     return route.fulfill({ json: { code: 0, data } });
@@ -69,10 +72,111 @@ async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [] } = 
   await page.locator('#zan-user').fill('user');
   await page.locator('#zan-password').fill('example');
   await page.locator('button[type=submit]').click();
-  await page.getByText('客户总数', { exact: true }).click();
-  await expect(page.locator('td[data-field=name]')).toHaveText('客户 1');
-  return { page, reads, fixtures, departments };
+  const customers = page.getByText('客户总数', { exact: true });
+  await customers.waitFor();
+  scripts.clear();
+  await customers.click();
+  if (config.pageType !== 'bi') await expect(page.locator('td[data-field=name]')).toHaveText('客户 1');
+  return { page, reads, fixtures, departments, scripts };
 }
+
+async function tagColors(locator) {
+  return locator.evaluateAll(nodes => nodes.map(el => {
+    const css = getComputedStyle(el);
+    return [css.color, css.backgroundColor];
+  }));
+}
+
+function luminance(css) {
+  const channels = css.match(/[\d.]+/g).map(Number);
+  assert.equal(channels.length, 3, css);
+  const [r, g, b] = channels.map(channel => {
+    const c = css.startsWith('rgb(') ? channel / 255 : channel;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05;
+}
+
+test('plain list loads dates and dialogs only on demand and shares status tags with detail', async t => {
+  const options = ['未通过', '未启用', 'inactive', '2026年度', '待审核', '已完成', '草稿', '自定义'].map((label, i) => ({
+    value: i + 1, label, ...(i === 7 ? { type: 'success' } : {})
+  }));
+  const fields = options.map(({ value }) => `state${value}`);
+  const { page, reads, scripts } = await openWorkbench(t, null, {
+    width: 1680,
+    row: Object.fromEntries(fields.map((field, i) => [field, i + 1])),
+    config: {
+      Filters: [],
+      Tools: [{ Name: '详情', Action: 'Detail', NeedRow: true }],
+      Columns: [{ label: '客户名称', field: 'name', width: 140 },
+        ...fields.map(field => ({ label: field, field, width: 108, type: 'dict', options }))]
+    }
+  });
+  const tags = page.locator('td[data-field^="state"] .n-tag');
+  await expect(tags).toHaveCount(fields.length);
+  t.diagnostic([...scripts].join(', '));
+  assert.equal([...scripts].some(name => /^(naive-date|zan-layer|xlsx|IconPicker)-/.test(name)), false);
+  assert.deepEqual(await tags.evaluateAll(nodes => nodes.map(el => el.dataset.tone)),
+    ['error', 'default', 'default', 'default', 'warning', 'success', 'info', 'success']);
+  const light = await tagColors(tags);
+  assert.deepEqual(light[1], light[2]);
+  assert.deepEqual(light[1], light[3]);
+  assert.deepEqual(light[5], light[7]);
+  assert.equal(new Set(light.map(pair => pair.join())).size, 5);
+  let dark;
+  for (const index of [0, 1, 3, 4, 5, 2]) {
+    await page.getByText('皮肤', { exact: true }).click();
+    await page.locator('.skin-card').nth(index).click();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.n-drawer')).toBeHidden();
+    dark = await tagColors(tags);
+    for (const pair of dark) {
+      const [a, b] = pair.map(luminance);
+      const ratio = Math.max(a, b) / Math.min(a, b);
+      assert.ok(ratio >= 4.5, `Skin ${index} ${pair.join(' on ')} contrast ${ratio}`);
+    }
+  }
+  for (const [index, pair] of dark.entries()) assert.notDeepEqual(pair, light[index]);
+  await page.locator('td[data-field=name]').dblclick();
+  const detail = page.locator('.detail-drawer-container .n-tag');
+  await expect(detail).toHaveCount(fields.length);
+  assert.deepEqual(await tagColors(detail), dark);
+  assert.ok([...scripts].some(name => name.startsWith('zan-layer-')));
+  assert.equal(reads.length, 1);
+});
+
+test('inline icon editor is requested only when an editable cell is opened', async t => {
+  const { page, scripts } = await openWorkbench(t, null, {
+    row: { icon: 'carbon:search' },
+    config: {
+      Filters: [],
+      Columns: [{ label: '客户名称', field: 'name' }, { label: '图标', type: 'icon', field: 'icon', editable: true }]
+    }
+  });
+  const loaded = () => [...scripts].some(name => name.startsWith('IconPicker-'));
+  assert.equal(loaded(), false);
+  await page.locator('td[data-field=icon]').dblclick();
+  await expect(page.getByPlaceholder('搜索图标（支持中文名称）...')).toBeVisible();
+  assert.ok(loaded());
+});
+
+test('BI tables respect dictionary labels and explicit tones without a list request', async t => {
+  const { page, reads } = await openWorkbench(t, null, {
+    config: {
+      pageType: 'bi', Filters: [],
+      tables: [{
+        title: '审核状态',
+        columns: [{ field: 'status', label: '状态', type: 'dict',
+          Options: [{ Value: 1, Label: '未通过' }, { Value: 2, Label: '待复核', Type: 'info' }] }],
+        rows: [{ status: 1 }, { status: 2 }]
+      }]
+    }
+  });
+  const tags = page.locator('.n-data-table .n-tag');
+  await expect(tags).toHaveText(['未通过', '待复核']);
+  assert.deepEqual(await tags.evaluateAll(nodes => nodes.map(el => el.dataset.tone)), ['error', 'info']);
+  assert.equal(reads.length, 0);
+});
 
 test('narrow tree preserves ancestors and selection during reset and failed refresh', async t => {
   const { page, reads, fixtures, departments } = await openWorkbench(t, 'tree', { width: 390 });
