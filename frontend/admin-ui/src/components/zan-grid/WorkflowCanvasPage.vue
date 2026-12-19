@@ -3,10 +3,13 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { isTopLayer } from 'zan-layer';
 import { handleSaveShortcut } from './forms/form-interaction';
 import { useEventListener } from '@vueuse/core';
-import { NButton, NButtonGroup, NInput, NTag } from 'naive-ui';
+import { NTag } from 'naive-ui';
 import WorkflowTopBar from './workflow/WorkflowTopBar.vue';
 import WorkflowNodePalette from './workflow/WorkflowNodePalette.vue';
 import WorkflowInspectorPanel from './workflow/WorkflowInspectorPanel.vue';
+import WorkflowStageOverlays from './workflow/WorkflowStageOverlays.vue';
+import { useWorkflowHistory } from './workflow/useWorkflowHistory';
+import { useWorkflowRunner } from './workflow/useWorkflowRunner';
 import { request } from '@/service/request';
 import {
   PORT_TYPE_META,
@@ -38,15 +41,12 @@ import {
   portTypeColor,
   screenToWorld,
   snapCoord,
-  topologicalLayers,
   zoomAtPoint
 } from './workflow/workflow-engine';
 import {
   computeCollapsedGroupView,
-  computeNodeCacheKey,
   computeSmartSnap,
   deleteNodesWithStitch,
-  extractClipboardFragment,
   filterCompatibleTemplates,
   findEdgesCrossedByLine,
   findSpliceableEdgeForNode,
@@ -54,8 +54,6 @@ import {
   isEdgeInViewport,
   isLodOverview,
   isNodeInViewport,
-  parseSseChunk,
-  pasteClipboardFragment,
   spliceNodeIntoEdge
 } from './workflow/workflow-interactions';
 
@@ -94,7 +92,6 @@ const showPalette = ref(true);
 const showInspector = ref(true);
 const snapEnabled = ref(true);
 const wheelMode = ref<'mouse' | 'trackpad'>('mouse');
-const running = ref(false);
 const saving = ref(false);
 
 // Selection state
@@ -143,9 +140,6 @@ const groupDrag = ref<{
   moved: boolean;
 } | null>(null);
 
-// Node execution cache (maps nodeId -> { cacheKey, durationMs, preview })
-const runCache = ref<Map<string, { cacheKey: string; durationMs: number; previewValue: string }>>(new Map());
-let memoryClipboard = '';
 let cameraRaf = 0;
 
 function animateViewportTo(target: WorkflowViewport, durationMs = 180) {
@@ -169,32 +163,23 @@ function animateViewportTo(target: WorkflowViewport, durationMs = 180) {
   cameraRaf = requestAnimationFrame(step);
 }
 
-// Undo / redo history stack
-const historyPast = ref<ZanWorkflowGraph[]>([]);
-const historyFuture = ref<ZanWorkflowGraph[]>([]);
-const MAX_HISTORY = 60;
-
-function pushHistory() {
-  historyPast.value.push(cloneGraph(graph.value));
-  if (historyPast.value.length > MAX_HISTORY) historyPast.value.shift();
-  historyFuture.value = [];
-}
-
-function undo() {
-  if (historyPast.value.length === 0) return;
-  historyFuture.value.push(cloneGraph(graph.value));
-  graph.value = historyPast.value.pop()!;
-  selectedNodeIds.value = new Set();
-  selectedEdgeId.value = '';
-}
-
-function redo() {
-  if (historyFuture.value.length === 0) return;
-  historyPast.value.push(cloneGraph(graph.value));
-  graph.value = historyFuture.value.pop()!;
-  selectedNodeIds.value = new Set();
-  selectedEdgeId.value = '';
-}
+const {
+  historyPast,
+  historyFuture,
+  pushHistory,
+  undo,
+  redo,
+  beginInspectorEdit,
+  endInspectorEdit,
+  copySelectionToClipboard,
+  pasteFromClipboard
+} = useWorkflowHistory({
+  graph,
+  selectedNodeIds,
+  selectedEdgeId,
+  readOnly,
+  snapEnabled
+});
 
 // Interaction state
 const spaceHeld = ref(false);
@@ -443,17 +428,6 @@ function handleQuickAddEnter() {
   }
 }
 
-let inspectorUndoArmed = false;
-function beginInspectorEdit() {
-  if (!inspectorUndoArmed && !readOnly.value) {
-    pushHistory();
-    inspectorUndoArmed = true;
-  }
-}
-function endInspectorEdit() {
-  inspectorUndoArmed = false;
-}
-
 function handleStagePointerDown(ev: PointerEvent) {
   quickAddPopup.value = null;
   contextMenu.value = null;
@@ -610,39 +584,6 @@ function removeDynamicOutputPort(node: WorkflowNode, portId: string) {
   pushHistory();
   node.outputs = node.outputs.filter(p => p.id !== portId);
   graph.value.edges = graph.value.edges.filter(e => !(e.fromNode === node.id && e.fromPort === portId));
-}
-
-async function copySelectionToClipboard() {
-  const frag = extractClipboardFragment(graph.value, selectedNodeIds.value);
-  if (!frag) return;
-  const text = JSON.stringify(frag, null, 2);
-  memoryClipboard = text;
-  try {
-    await navigator.clipboard?.writeText(text);
-  } catch {
-    // fallback to in-memory clipboard
-  }
-  window.$message?.success(`已复制 ${frag.nodes.length} 个节点（可跨端粘贴到 Zan.Gui 桌面画布）`);
-}
-
-async function pasteFromClipboard(offsetX = 40, offsetY = 40) {
-  if (readOnly.value) return;
-  let text = memoryClipboard;
-  try {
-    const clip = await navigator.clipboard?.readText();
-    if (clip && clip.trim().startsWith('{')) text = clip;
-  } catch {
-    // use memoryClipboard
-  }
-  if (!text) return;
-  const pasted = pasteClipboardFragment(text, offsetX, offsetY, snapEnabled.value);
-  if (!pasted) return;
-  pushHistory();
-  graph.value.nodes.push(...pasted.nodes);
-  graph.value.edges.push(...pasted.edges);
-  selectedNodeIds.value = new Set(pasted.nodes.map(n => n.id));
-  selectedEdgeId.value = '';
-  window.$message?.success(`已粘贴 ${pasted.nodes.length} 个节点`);
 }
 
 function handleNodePointerDown(ev: PointerEvent, node: WorkflowNode) {
@@ -1035,162 +976,11 @@ async function handleImportFile(file: File) {
   }
 }
 
-let runCancelled = false;
-let runAbortCtrl: AbortController | null = null;
-
-function applySseEventToGraph(evt: ReturnType<typeof parseSseChunk>['events'][number]) {
-  if (!evt.nodeId) return;
-  const node = nodeById.value.get(evt.nodeId);
-  if (!node) return;
-  node.status = evt.status;
-  node.progress = evt.progress;
-  node.durationMs = evt.durationMs;
-  if (evt.cacheHit) {
-    node.preview = { kind: 'text', value: '缓存命中 · 0ms' };
-  } else if (evt.error) {
-    node.preview = { kind: 'text', value: evt.error };
-  } else if (evt.preview) {
-    node.preview = { kind: 'text', value: evt.preview };
-  }
-  for (const e of graph.value.edges) {
-    if (e.toNode === evt.nodeId) {
-      e.animated = evt.status === 'running';
-    }
-  }
-}
-
-async function handleRun() {
-  if (running.value) {
-    runCancelled = true;
-    runAbortCtrl?.abort();
-    runAbortCtrl = null;
-    running.value = false;
-    return;
-  }
-  runCancelled = false;
-  running.value = true;
-
-  for (const n of graph.value.nodes) {
-    n.status = 'idle';
-    n.progress = 0;
-    n.durationMs = 0;
-  }
-  for (const e of graph.value.edges) e.animated = false;
-
-  if (props.conf?.runUrl) {
-    runAbortCtrl = new AbortController();
-    try {
-      const resp = await fetch(props.conf.runUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json' },
-        body: JSON.stringify(cloneGraph(graph.value)),
-        signal: runAbortCtrl.signal
-      });
-      if (!resp.ok) {
-        window.$message?.error(`工作流运行失败（HTTP ${resp.status}）`);
-        return;
-      }
-      const ctype = resp.headers.get('content-type') || '';
-      if (ctype.includes('text/event-stream') && resp.body) {
-        const reader = resp.body.getReader();
-        const decoder = new TextDecoder();
-        let buf = '';
-        let cacheHits = 0;
-        while (!runCancelled) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buf += decoder.decode(value, { stream: true });
-          const parsed = parseSseChunk(buf);
-          buf = parsed.rest;
-          for (const evt of parsed.events) {
-            if (evt.cacheHit) cacheHits += 1;
-            applySseEventToGraph(evt);
-          }
-        }
-        if (!runCancelled) {
-          window.$message?.success(
-            cacheHits > 0 ? `服务端流式执行完成（${cacheHits} 个节点命中缓存）` : '服务端流式执行完成'
-          );
-        }
-      } else {
-        window.$message?.success('服务端已受理并完成工作流执行');
-      }
-    } catch (err: any) {
-      if (err?.name !== 'AbortError') {
-        window.$message?.error(err?.message || '工作流运行失败');
-      }
-    } finally {
-      for (const e of graph.value.edges) e.animated = false;
-      runAbortCtrl = null;
-      running.value = false;
-    }
-    return;
-  }
-
-  // 本地拓扑流式试跑（带节点级哈希缓存：未改动上游自动命中缓存秒跳过）
-  const layers = topologicalLayers(graph.value.nodes, graph.value.edges);
-  const resolvedKeys = new Map<string, string>();
-  let cacheHits = 0;
-
-  for (const layer of layers) {
-    if (runCancelled) break;
-    const layerSet = new Set(layer);
-    const toCompute: Array<{ node: WorkflowNode; key: string }> = [];
-
-    for (const id of layer) {
-      const node = nodeById.value.get(id);
-      if (!node) continue;
-      const upstream: Record<string, string> = {};
-      for (const e of graph.value.edges) {
-        if (e.toNode === id) {
-          upstream[`${e.toPort}<-${e.fromNode}.${e.fromPort}`] = resolvedKeys.get(e.fromNode) || '';
-        }
-      }
-      const key = computeNodeCacheKey(node, upstream);
-      resolvedKeys.set(id, key);
-      const cached = runCache.value.get(id);
-      if (cached && cached.cacheKey === key) {
-        cacheHits += 1;
-        node.status = 'done';
-        node.progress = 100;
-        node.durationMs = 0;
-        node.preview = { kind: 'text', value: `缓存命中 · 0ms` };
-      } else {
-        node.status = 'running';
-        node.progress = 35;
-        toCompute.push({ node, key });
-      }
-    }
-
-    if (toCompute.length > 0) {
-      for (const e of graph.value.edges) {
-        e.animated = layerSet.has(e.toNode);
-      }
-      await new Promise(resolve => setTimeout(resolve, 320));
-      if (runCancelled) break;
-      for (const { node, key } of toCompute) {
-        node.status = 'done';
-        node.progress = 100;
-        node.durationMs = 90 + Math.floor(Math.random() * 180);
-        const val = `已完成（${node.durationMs}ms）`;
-        node.preview = { kind: 'text', value: val };
-        runCache.value.set(node.id, { cacheKey: key, durationMs: node.durationMs, previewValue: val });
-      }
-    }
-  }
-  for (const e of graph.value.edges) e.animated = false;
-  running.value = false;
-  if (!runCancelled) {
-    window.$message?.success(
-      cacheHits > 0 ? `工作流试跑完成（${cacheHits} 个节点命中缓存跳过）` : '工作流试跑完成'
-    );
-  }
-}
-
-function clearRunCache() {
-  runCache.value.clear();
-  window.$message?.info('已清空节点运行缓存');
-}
+const { running, runCache, handleRun, clearRunCache, stopRun } = useWorkflowRunner({
+  graph,
+  nodeById,
+  getRunUrl: () => props.conf?.runUrl
+});
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -1286,8 +1076,7 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
-  runCancelled = true;
-  runAbortCtrl?.abort();
+  stopRun();
   stageResizeObs?.disconnect();
   stageResizeObs = null;
   if (cameraRaf) cancelAnimationFrame(cameraRaf);
@@ -1532,117 +1321,33 @@ const scenarioOptions = [
           </div>
         </div>
 
-        <!-- Shift 框选矩形 -->
-        <div v-if="marquee" class="wf-marquee" :style="marqueeStyle" />
-
-        <!-- 连线不兼容即时提示气泡 -->
-        <div
-          v-if="wireWarning"
-          class="wf-wire-warn"
-          :style="{ left: `${wireWarning.screenX}px`, top: `${wireWarning.screenY}px` }"
-        >
-          {{ wireWarning.text }}
-        </div>
-
-        <!-- 拖线落空快捷创建兼容节点菜单 -->
-        <div
-          v-if="quickAddPopup"
-          class="wf-quick-add"
-          :style="{ left: `${quickAddPopup.screenX}px`, top: `${quickAddPopup.screenY}px` }"
-          @pointerdown.stop
-        >
-          <div class="mb-6px flex items-center justify-between text-11px font-600 opacity-70">
-            <span>连接兼容节点 ({{ PORT_TYPE_META[quickAddPopup.fromType as keyof typeof PORT_TYPE_META]?.label || quickAddPopup.fromType }})</span>
-            <button type="button" class="cursor-pointer border-0 bg-transparent text-inherit opacity-60 hover:opacity-100" @click="quickAddPopup = null">✕</button>
-          </div>
-          <NInput
-            v-model:value="quickAddPopup.keyword"
-            size="tiny"
-            placeholder="筛选兼容节点，回车创建..."
-            autofocus
-            @keydown.enter.prevent="handleQuickAddEnter"
-          />
-          <div class="mt-6px max-h-180px overflow-y-auto">
-            <button
-              v-for="opt in quickAddOptions"
-              :key="opt.template.type"
-              type="button"
-              class="wf-quick-item"
-              @click="createNodeFromQuickAdd(opt.template, opt.targetPortId)"
-            >
-              <span class="wf-palette-dot" :style="{ backgroundColor: opt.template.color || 'rgb(var(--primary-color))' }" />
-              <span class="truncate text-12px font-500">{{ opt.template.title }}</span>
-            </button>
-            <div v-if="quickAddOptions.length === 0" class="py-8px text-center text-11.5px opacity-55">
-              无匹配兼容节点
-            </div>
-          </div>
-        </div>
-
-        <!-- 右键上下文菜单 -->
-        <div
-          v-if="contextMenu"
-          class="wf-ctx-menu"
-          :style="{ left: `${contextMenu.screenX}px`, top: `${contextMenu.screenY}px` }"
-          @pointerdown.stop
-        >
-          <template v-if="contextMenu.targetKind === 'node'">
-            <button type="button" class="wf-ctx-item" @click="duplicateSelected(); contextMenu = null">复制节点 (Ctrl+D)</button>
-            <button type="button" class="wf-ctx-item" @click="copySelectionToClipboard(); contextMenu = null">跨端复制 (Ctrl+C)</button>
-            <button type="button" class="wf-ctx-item" @click="handleGroupSelected()">编组选中节点 (Ctrl+G)</button>
-            <button type="button" class="wf-ctx-item" @click="deleteSelected(true)">缝合删除 (Shift+Del)</button>
-            <button type="button" class="wf-ctx-item is-danger" @click="deleteSelected(false)">删除节点 (Del)</button>
-          </template>
-          <template v-else-if="contextMenu.targetKind === 'edge'">
-            <button type="button" class="wf-ctx-item is-danger" @click="deleteSelected(false)">断开连线 (Del)</button>
-          </template>
-          <template v-else-if="contextMenu.targetKind === 'group'">
-            <button type="button" class="wf-ctx-item is-danger" @click="deleteSelected(false)">解散分组 (Del)</button>
-          </template>
-          <template v-else>
-            <button type="button" class="wf-ctx-item" @click="pasteFromClipboard(40, 40); contextMenu = null">粘贴节点 (Ctrl+V)</button>
-            <button type="button" class="wf-ctx-item" @click="handleAutoLayout(); contextMenu = null">一键拓扑整理</button>
-            <button type="button" class="wf-ctx-item" @click="fitToView(true); contextMenu = null">适配视口 (F)</button>
-          </template>
-        </div>
-
-        <!-- 左下角视口缩放 HUD -->
-        <div class="wf-hud" @pointerdown.stop>
-          <NButtonGroup size="tiny">
-            <NButton @click="stepZoom(1 / 1.15)">−</NButton>
-            <NButton class="tabular-nums" @click="resetZoom">{{ zoomPercent }}</NButton>
-            <NButton @click="stepZoom(1.15)">+</NButton>
-            <NButton @click="fitToView(true)">适应</NButton>
-          </NButtonGroup>
-          <span class="text-11px opacity-55 lt-md:hidden">Alt+划断边 · 拖线落空建节点 · Shift+Del 缝合删 · Ctrl+G 编组</span>
-        </div>
-
-        <!-- 右下角交互式小地图 -->
-        <div class="wf-minimap" title="点击跳转视口" @pointerdown.stop @click="handleMinimapClick">
-          <svg :width="MINIMAP_W" :height="MINIMAP_H">
-            <rect
-              v-for="item in minimapData.items"
-              :key="item.id"
-              :x="item.x"
-              :y="item.y"
-              :width="item.w"
-              :height="item.h"
-              rx="2"
-              :fill="item.selected ? 'rgb(var(--primary-color))' : item.color"
-              :opacity="item.selected ? 0.95 : 0.45"
-            />
-            <rect
-              :x="minimapData.vpRect.x"
-              :y="minimapData.vpRect.y"
-              :width="minimapData.vpRect.w"
-              :height="minimapData.vpRect.h"
-              rx="2"
-              fill="rgb(var(--primary-color) / 0.08)"
-              stroke="rgb(var(--primary-color))"
-              stroke-width="1"
-            />
-          </svg>
-        </div>
+        <WorkflowStageOverlays
+          :marquee-visible="Boolean(marquee)"
+          :marquee-style="marqueeStyle"
+          :wire-warning="wireWarning"
+          :quick-add-popup="quickAddPopup"
+          :quick-add-options="quickAddOptions"
+          :context-menu="contextMenu"
+          :zoom-percent="zoomPercent"
+          :minimap-width="MINIMAP_W"
+          :minimap-height="MINIMAP_H"
+          :minimap-data="minimapData"
+          @close-quick-add="quickAddPopup = null"
+          @update-quick-add-keyword="val => quickAddPopup && (quickAddPopup.keyword = val)"
+          @quick-add-enter="handleQuickAddEnter"
+          @create-node-from-quick-add="createNodeFromQuickAdd"
+          @close-context-menu="contextMenu = null"
+          @duplicate-selected="duplicateSelected"
+          @copy-selection="copySelectionToClipboard"
+          @group-selected="handleGroupSelected"
+          @delete-selected="deleteSelected"
+          @paste-from-clipboard="pasteFromClipboard(40, 40)"
+          @auto-layout="handleAutoLayout"
+          @step-zoom="stepZoom"
+          @reset-zoom="resetZoom"
+          @fit-to-view="fitToView(true)"
+          @minimap-click="handleMinimapClick"
+        />
       </main>
 
       <!-- 右侧属性检查器 -->
@@ -1923,42 +1628,6 @@ const scenarioOptions = [
   border: 1px solid rgb(var(--base-text-color) / 0.07);
 }
 
-.wf-marquee {
-  position: absolute;
-  border: 1px solid rgb(var(--primary-color));
-  background: rgb(var(--primary-color) / 0.1);
-  border-radius: 4px;
-  pointer-events: none;
-}
-
-.wf-hud {
-  position: absolute;
-  left: 12px;
-  bottom: 12px;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 4px 8px;
-  border-radius: 8px;
-  border: 1px solid rgb(var(--base-text-color) / 0.1);
-  background: color-mix(in srgb, rgb(var(--container-bg-color)) 92%, transparent);
-  backdrop-filter: blur(8px);
-}
-
-.wf-minimap {
-  position: absolute;
-  right: 12px;
-  bottom: 12px;
-  padding: 4px;
-  border-radius: 8px;
-  border: 1px solid rgb(var(--base-text-color) / 0.12);
-  background: color-mix(in srgb, rgb(var(--container-bg-color)) 90%, transparent);
-  backdrop-filter: blur(8px);
-  cursor: pointer;
-}
-
-
-
 .wf-stage.is-cutting {
   cursor: crosshair;
 }
@@ -2009,62 +1678,5 @@ const scenarioOptions = [
   stroke-width: 2.2;
   stroke-dasharray: 5 4;
   stroke-linecap: round;
-}
-
-.wf-wire-warn {
-  position: absolute;
-  z-index: 30;
-  pointer-events: none;
-  padding: 4px 8px;
-  border-radius: 6px;
-  font-size: 11.5px;
-  color: #fff;
-  background: #dc2626;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
-}
-
-.wf-quick-add,
-.wf-ctx-menu {
-  position: absolute;
-  z-index: 35;
-  width: 218px;
-  padding: 8px;
-  border-radius: 9px;
-  border: 1px solid rgb(var(--base-text-color) / 0.14);
-  background: rgb(var(--container-bg-color));
-  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.18);
-}
-
-.wf-ctx-menu {
-  width: 184px;
-  padding: 5px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.wf-quick-item,
-.wf-ctx-item {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 8px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: inherit;
-  font-size: 12px;
-  text-align: left;
-  cursor: pointer;
-}
-
-.wf-quick-item:hover,
-.wf-ctx-item:hover {
-  background: rgb(var(--primary-color) / 0.1);
-}
-
-.wf-ctx-item.is-danger {
-  color: #dc2626;
 }
 </style>
