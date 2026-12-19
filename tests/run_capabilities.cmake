@@ -156,4 +156,16 @@ if("${log}" MATCHES "S0133")
   message(FATAL_ERROR "[S7] virt_downstream_proj must not emit S0133:\n${log}")
 endif()
 
+# 8. App directory containing both zan.proj (declaring capabilities) and zan.pkg
+#    (declaring only [dependencies], as in all shipped project templates) must
+#    resolve zan.proj rather than letting zan.pkg shadow it.
+set(_dual_dir "${CAP_DIR}/dual_manifest_proj")
+zanc2_cap_run("--check-capabilities" "${_dual_dir}" "${_dual_dir}/Main.zan" "" rc log)
+if(NOT "${rc}" STREQUAL "0")
+  message(FATAL_ERROR "[S7] dual_manifest_proj --check-capabilities failed (rc=${rc}):\n${log}")
+endif()
+if("${log}" MATCHES "S0133")
+  message(FATAL_ERROR "[S7] dual_manifest_proj must not emit S0133:\n${log}")
+endif()
+
 message(STATUS "S7 capability manifest inference & --publish gate verified")
