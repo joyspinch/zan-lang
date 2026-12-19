@@ -5,6 +5,11 @@ import { postDataAsync } from '@/service/api/common';
 import { resolveCrudActionUrl } from '@/service/protocol';
 import { unwrapListPayload } from '@/utils/payload';
 import { createPageQuery } from './page-query';
+import {
+  buildMasterTreeOptions,
+  mapMasterItemActionType,
+  matchesMasterItem
+} from './left-master-helpers';
 import type { LeftPanelSpec } from './protocol-normalizer';
 
 interface Props {
@@ -46,9 +51,11 @@ const badgeField = computed(() => props.spec.badgeField || '');
 const subtitleField = computed(() => props.spec.subtitleField || '');
 
 function matches(item: Record<string, any>, term: string) {
-  return [labelField.value, subtitleField.value, valueField.value].some(field =>
-    field && String(item[field] ?? '').toLowerCase().includes(term)
-  );
+  return matchesMasterItem(item, term, {
+    labelField: labelField.value,
+    subtitleField: subtitleField.value,
+    valueField: valueField.value
+  });
 }
 
 const filteredItems = computed(() => pattern.value
@@ -87,34 +94,14 @@ function filterTree(term: string, option: TreeOption) {
   return matches(option._raw as Record<string, any>, term);
 }
 
-function buildTreeOptions(items: Record<string, any>[]): TreeOption[] {
-  const byId = new Map<string, TreeOption & { _raw: Record<string, any>; _parent: string }>();
-  items.forEach(item => {
-    const key = String(item[valueField.value] ?? item[idField.value] ?? '');
-    const idKey = String(item[idField.value] ?? key);
-    const parent = String(item[parentField.value] ?? '0');
-    byId.set(idKey, {
-      key,
-      label: String(item[labelField.value] ?? key),
-      _raw: item,
-      _parent: parent
-    });
-  });
-
-  const roots: TreeOption[] = [];
-  byId.forEach(node => {
-    const p = node._parent;
-    if (p && p !== '0' && byId.has(p) && p !== String(node._raw[idField.value])) {
-      const parent = byId.get(p)!;
-      (parent.children ??= []).push(node);
-    } else {
-      roots.push(node);
-    }
-  });
-  return roots;
-}
-
-const treeOptions = computed<TreeOption[]>(() => buildTreeOptions(rawItems.value));
+const treeOptions = computed<TreeOption[]>(() =>
+  buildMasterTreeOptions(rawItems.value, {
+    idField: idField.value,
+    valueField: valueField.value,
+    labelField: labelField.value,
+    parentField: parentField.value
+  })
+);
 
 const selectedKeys = computed(() => {
   if (props.selectedValue === null || props.selectedValue === undefined || props.selectedValue === '') return [];
@@ -127,13 +114,8 @@ const selectedItem = computed(() => {
   return rawItems.value.find(item => String(item[valueField.value] ?? '') === val) || null;
 });
 
-function mapItemActionType(act: Record<string, any>): 'primary' | 'error' | 'warning' | 'info' | 'default' {
-  const t = String(act?.Type || act?.type || '').toLowerCase();
-  const n = String(act?.Name || act?.name || '');
-  if (t === 'danger' || t === 'error' || /删除|移除/.test(n)) return 'error';
-  if (t === 'warning' || /禁用|停用/.test(n)) return 'warning';
-  if (t === 'primary' || /编辑|修改/.test(n)) return 'primary';
-  return 'default';
+function mapItemActionType(act: Record<string, any>) {
+  return mapMasterItemActionType(act);
 }
 
 function renderTreeSuffix({ option }: { option: TreeOption }) {
