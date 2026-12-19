@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, ref, watch } from 'vue';
+import { useRoute } from 'vue-router';
 import { AdminLayout, LAYOUT_SCROLL_EL_ID } from '@sa/materials';
 import type { LayoutMode } from '@sa/materials';
 import { useAppStore } from '@/store/modules/app';
+import { useTabStore } from '@/store/modules/tab';
 import { useThemeStore } from '@/store/modules/theme';
 import GlobalHeader from '../modules/global-header/index.vue';
 import GlobalSider from '../modules/global-sider/index.vue';
@@ -17,6 +19,13 @@ defineOptions({
 
 const appStore = useAppStore();
 const themeStore = useThemeStore();
+const tabStore = useTabStore();
+const route = useRoute();
+
+// The workspace owns its tabs even when the tab strip is hidden.
+tabStore.initTabStore(route);
+watch(() => route.fullPath, () => tabStore.addTab(route));
+
 const { secondLevelMenus, childLevelMenus, isActiveFirstLevelMenuHasChildren } = provideMixMenuContext();
 
 const GlobalMenu = defineAsyncComponent(() => import('../modules/global-menu/index.vue'));

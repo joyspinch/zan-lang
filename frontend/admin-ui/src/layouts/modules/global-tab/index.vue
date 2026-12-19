@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { onBeforeUnmount, reactive, ref, watch } from 'vue';
-import { useRoute } from 'vue-router';
 import { useResizeObserver } from '@vueuse/core';
 import { PageTab } from '@sa/materials';
 import { useAppStore } from '@/store/modules/app';
@@ -12,7 +11,6 @@ defineOptions({
   name: 'GlobalTab'
 });
 
-const route = useRoute();
 const appStore = useAppStore();
 const themeStore = useThemeStore();
 const tabStore = useTabStore();
@@ -80,20 +78,6 @@ function handleMousedown(e: MouseEvent, tab: App.Global.Tab) {
   handleCloseTab(tab);
 }
 
-async function refresh() {
-  // 获取当前活跃标签页
-  const currentTab = tabStore.tabs.find(tab => tab.id === tabStore.activeTabId);
-
-  // 如果找到当前标签页，清除其缓存
-  if (currentTab?.routePath) {
-    // 更新缓存 key，强制清除缓存
-    tabStore.updateCacheKey(currentTab.routePath);
-  }
-
-  // 重新加载页面
-  appStore.reloadPage(500);
-}
-
 interface DropdownConfig {
   visible: boolean;
   x: number;
@@ -144,10 +128,7 @@ async function handleContextMenu(e: MouseEvent, tabId: string) {
   }, DURATION);
 }
 
-watch(() => route.fullPath, () => tabStore.addTab(route));
 watch(() => tabStore.activeTabId, () => revealActiveTab(true), { flush: 'post' });
-
-tabStore.initTabStore(route);
 </script>
 
 <template>
@@ -186,7 +167,7 @@ tabStore.initTabStore(route);
         </PageTab>
       </div>
     </div>
-    <ReloadButton :loading="!appStore.reloadFlag" @click="refresh" />
+    <ReloadButton :loading="Boolean(tabStore.reloadingId)" @click="tabStore.reloadTab" />
     <FullScreen :full="appStore.fullContent" @click="appStore.toggleFullContent" />
   </DarkModeContainer>
   <ContextMenu

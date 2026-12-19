@@ -13,7 +13,6 @@ import { useAuthStore } from '../auth';
 import { useTabStore } from '../tab';
 import {
   getBreadcrumbsByRoute,
-  getCacheRouteNames,
   getGlobalMenusByAuthRoutes,
   getSelectedMenuKeyPathByKey,
   isRouteExistByRouteName,
@@ -91,18 +90,6 @@ export const useRouteStore = defineStore(SetupStoreId.Route, () => {
   /** Update global menus by locale */
   function updateGlobalMenusByLocale() {
     menus.value = updateLocaleOfGlobalMenus(menus.value);
-  }
-
-  /** Cache routes - use path as unique identifier */
-  const cacheRoutes = ref<string[]>([]);
-
-  /**
-   * Get cache routes
-   *
-   * @param routes Vue routes
-   */
-  function getCacheRoutes(routes: RouteRecordRaw[]) {
-    cacheRoutes.value = getCacheRouteNames(routes);
   }
 
   /** Global breadcrumbs */
@@ -280,8 +267,6 @@ export const useRouteStore = defineStore(SetupStoreId.Route, () => {
     addRoutesToVueRouter(vueRoutes);
 
     getGlobalMenus(sortRoutes);
-
-    getCacheRoutes(vueRoutes);
   }
 
   /**
@@ -389,7 +374,6 @@ export const useRouteStore = defineStore(SetupStoreId.Route, () => {
     recentKeys,
     recentMenus,
     updateGlobalMenusByLocale,
-    cacheRoutes,
     breadcrumbs,
     initConstantRoute,
     isInitConstantRoute,

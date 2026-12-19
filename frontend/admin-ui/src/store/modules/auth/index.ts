@@ -70,6 +70,7 @@ export const useAuthStore = defineStore(SetupStoreId.Auth, () => {
     }
 
     tabStore.cacheTabs();
+    tabStore.resetTabs();
     await routeStore.resetStore();
   }
 
@@ -86,9 +87,9 @@ export const useAuthStore = defineStore(SetupStoreId.Auth, () => {
   /**
    * Check if current login user is different from previous login user If different, clear all tabs
    *
-   * @returns {Promise<boolean>} Whether to clear all tabs
+   * @returns Whether the previous workspace was discarded
    */
-  async function checkTabClear(): Promise<boolean> {
+  function checkTabClear(): boolean {
     if (!userInfo.UserID) {
       return false;
     }
@@ -98,7 +99,7 @@ export const useAuthStore = defineStore(SetupStoreId.Auth, () => {
     // Clear all tabs if current user is different from previous user
     if (!lastLoginUserId || lastLoginUserId !== userInfo.UserID.toString()) {
       removeScopedLocalStorageItem('globalTabs');
-      await tabStore.clearTabs();
+      tabStore.resetTabs();
 
       removeScopedLocalStorageItem('lastLoginUserId');
       return true;
@@ -125,7 +126,7 @@ export const useAuthStore = defineStore(SetupStoreId.Auth, () => {
 
       if (pass) {
         // Check if the tab needs to be cleared
-        const isClear = await checkTabClear();
+        const isClear = checkTabClear();
         let needRedirect = redirect;
 
         if (isClear) {
@@ -202,7 +203,7 @@ export const useAuthStore = defineStore(SetupStoreId.Auth, () => {
       });
       if (pass) {
         clearExternalAuthAttemptFlag();
-        const isClear = await checkTabClear();
+        const isClear = checkTabClear();
         await redirectFromLogin(isClear ? false : redirect);
         return true;
       }

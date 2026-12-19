@@ -1,4 +1,4 @@
-import type { Router } from 'vue-router';
+import { stringifyQuery, type Router } from 'vue-router';
 import type { LastLevelRouteKey, RouteKey, RouteMap } from '@elegant-router/types';
 import { $t } from '@/locales';
 import { getRoutePath } from '@/router/elegant/transform';
@@ -42,21 +42,9 @@ function isFixedTab(tab: App.Global.Tab) {
 export function getTabIdByRoute(route: App.Global.TabRoute) {
   const { path, query = {}, meta } = route;
 
-  // Path is required for creating a valid tab
-  if (!path) {
-    return '';
-  }
-
-  let id = path;
-
-  if (meta?.multiTab) {
-    const queryKeys = Object.keys(query).sort();
-    const qs = queryKeys.map(key => `${key}=${query[key]}`).join('&');
-
-    id = `${path}?${qs}`;
-  }
-
-  return id;
+  if (!path || !meta?.multiTab) return path || '';
+  const ordered = Object.fromEntries(Object.keys(query).sort().map(key => [key, query[key]]));
+  return `${path}?${stringifyQuery(ordered)}`;
 }
 
 /**
@@ -66,24 +54,6 @@ export function getTabIdByRoute(route: App.Global.TabRoute) {
  */
 export function getTabByRoute(route: App.Global.TabRoute) {
   const { name, path, fullPath = path, meta } = route;
-
-  // Path is required for creating a valid tab - without path, we cannot navigate
-  if (!path) {
-    // eslint-disable-next-line no-console
-    console.warn('Route is missing path, cannot create tab:', route);
-    // Return a minimal tab object with empty id to indicate invalid route
-    return {
-      id: '',
-      label: 'Invalid Route',
-      routeKey: undefined as unknown as LastLevelRouteKey,
-      routePath: undefined as unknown as RouteMap[LastLevelRouteKey],
-      fullPath: '',
-      fixedIndex: undefined,
-      icon: undefined,
-      localIcon: undefined,
-      i18nKey: undefined
-    } as App.Global.Tab;
-  }
 
   const { title, i18nKey, fixedIndexInTab } = meta || {};
 
@@ -189,48 +159,19 @@ export function getDefaultHomeTab(router: Router, homeRouteName: LastLevelRouteK
   return homeTab;
 }
 
-/**
- * Is tab in tabs
- *
- * @param tab
- * @param tabs
- */
-export function isTabInTabs(tabId: string, tabs: App.Global.Tab[]) {
-  return tabs.some(tab => tab.id === tabId);
-}
-
-/**
- * Filter tabs by id
- *
- * @param tabId
- * @param tabs
- */
-export function filterTabsById(tabId: string, tabs: App.Global.Tab[]) {
-  return tabs.filter(tab => tab.id !== tabId);
-}
-
-/**
- * Filter tabs by ids
- *
- * @param tabIds
- * @param tabs
- */
-export function filterTabsByIds(tabIds: string[], tabs: App.Global.Tab[]) {
-  return tabs.filter(tab => !tabIds.includes(tab.id));
-}
-
-/**
- * extract tabs by all routes
- *
- * @param router
- * @param tabs
- */
-export function extractTabsByAllRoutes(router: Router, tabs: App.Global.Tab[]) {
-  const routes = router.getRoutes();
-
-  const routeNames = routes.map(route => route.path);
-
-  return tabs.filter(tab => routeNames.includes(tab.routeKey));
+/** Rebuild stored tabs from the currently registered routes, including dynamic menus. */
+export function extractTabsByAllRoutes(router: Router, saved: App.Global.Tab[]) {
+  const tabs = new Map<string, App.Global.Tab>();
+  for (const tab of saved) {
+    if (typeof tab?.fullPath !== 'string' || !tab.fullPath.startsWith('/') || tab.fullPath.startsWith('//')) continue;
+    const { name, path, fullPath, query, meta } = router.resolve(tab.fullPath);
+    if (!name || name !== tab.routeKey || path !== tab.routePath) continue;
+    const current = getTabByRoute({ name, path, fullPath, query, meta });
+    if (Number.isInteger(tab.fixedIndex)) current.fixedIndex = tab.fixedIndex;
+    if (typeof tab.newLabel === 'string') current.newLabel = tab.newLabel;
+    tabs.set(current.id, current);
+  }
+  return [...tabs.values()];
 }
 
 /**
@@ -309,10 +250,5 @@ export function updateTabsByI18nKey(tabs: App.Global.Tab[]) {
  * @param tabs
  */
 export function findTabByRouteName(name: RouteKey, tabs: App.Global.Tab[]) {
-  const routePath = getRoutePath(name);
-
-  const tabId = routePath;
-  const multiTabId = `${routePath}?`;
-
-  return tabs.find(tab => tab.id === tabId || tab.id.startsWith(multiTabId));
+  return tabs.find(tab => tab.routeKey === name);
 }

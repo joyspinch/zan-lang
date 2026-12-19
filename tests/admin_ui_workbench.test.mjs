@@ -11,7 +11,7 @@ const { chromium, expect } = requireGrid('@playwright/test');
 const dist = fileURLToPath(new URL('../frontend/admin-ui/dist/', import.meta.url));
 const origin = 'http://localhost:9370';
 
-async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [], config = {}, row = {}, listRows, saveField, beforeList } = {}) {
+async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [], config = {}, row = {}, listRows, saveField, beforeList, multiTab, stats = [] } = {}) {
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width, height: width < 600 ? 844 : 900 } });
@@ -29,9 +29,9 @@ async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [], con
     login: { ...profile, AccessToken: 'fixture' }, me: profile,
     menu: ['overview', 'customers'].map((name, i) => ({
       name, path: `/admin/${name}`, component: 'layout.base$view.vlist',
-      meta: { title: ['工作台', '客户管理'][i], order: i + 1, icon: 'lucide:users', keepAlive: true }
+      meta: { title: ['工作台', '客户管理'][i], order: i + 1, icon: 'lucide:users', keepAlive: true, multiTab: i === 1 && multiTab }
     })),
-    summary: { stats: [{ label: '客户总数', value: 120, path: '/admin/customers' }], showUsersCard: false, logins: [] },
+    summary: { stats: [{ label: '客户总数', value: 120, path: '/admin/customers' }, ...stats], showUsersCard: false, logins: [] },
     conf: {
       Conf: { showPages: true, pageSize: 10 },
       Charts: charts,
@@ -43,6 +43,7 @@ async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [], con
     departments
   };
   const reads = [];
+  const configurations = [];
   const optionReads = [];
   const writes = [];
   const scripts = new Set();
@@ -57,6 +58,7 @@ async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [], con
       return route.fulfill({ path: isAsset ? asset : resolve(dist, 'index.html') });
     }
     const endpoint = url.pathname.split('/').pop().toLowerCase();
+    if (endpoint === 'conf') configurations.push(url.pathname.split('/').at(-2));
     let data = fixtures[endpoint] ?? {};
     if (endpoint === 'conf' && url.pathname.includes('overview')) data = { pageType: 'dashboard', showGlobalMetrics: false };
     if (endpoint === 'departments' && !fixtures.departments) {
@@ -91,7 +93,7 @@ async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [], con
   await customers.click();
   if (config.pageType === 'form') await expect(page.locator('.dynamic-form-page')).toBeVisible();
   else if (config.pageType !== 'bi') await expect(page.locator('td[data-field=name]').first()).toHaveText('客户 1');
-  return { page, reads, fixtures, departments, scripts, optionReads, writes };
+  return { page, reads, fixtures, departments, scripts, optionReads, writes, configurations };
 }
 
 const inputField = (page, key) => page.locator(`[data-zan-field="${key}"] input:visible`).first();
@@ -283,6 +285,155 @@ function wideList(rowCount) {
     ] }
   };
 }
+
+const customerTabs = page => page.locator('.tab-viewport [data-tab-id]').filter({ hasText: '客户管理' });
+const overviewTab = page => page.locator('.tab-viewport [data-tab-id]').filter({ hasText: '工作台' });
+const customerCell = page => page.locator('td[data-field=name]').first();
+const reloadTab = page => page.getByRole('button', { name: '刷新页面', exact: true });
+
+async function chooseTabAction(page, tab, label) {
+  await tab.click({ button: 'right' });
+  await page.getByText(label, { exact: true }).click();
+}
+
+test('refreshing one tab never evicts the dashboard or reloads the page being closed', async t => {
+  const { page, reads, configurations } = await openWorkbench(t);
+  const cell = customerCell(page);
+  for (let i = 0; i < 10; i++) {
+    const previous = await cell.elementHandle();
+    await reloadTab(page).click();
+    await expect.poll(() => previous.evaluate(el => el.isConnected)).toBe(false);
+    await expect(cell).toHaveText('客户 1');
+  }
+  assert.equal(reads.length, 11);
+  await customerTabs(page).press('Delete');
+  await expect(page.getByText('客户总数', { exact: true })).toBeVisible();
+  await expect(customerTabs(page)).toHaveCount(0);
+  t.diagnostic(`configuration requests after 10 refreshes and close: ${configurations.join(', ')}`);
+  assert.equal(configurations.filter(name => name === 'overview').length, 1);
+  assert.equal(configurations.filter(name => name === 'customers').length, 11);
+});
+
+test('query-specific tabs retain independent drafts and close only their own page', async t => {
+  const { page, reads } = await openWorkbench(t, null, {
+    multiTab: true,
+    stats: [{ label: '第二部门', value: 20, path: '/admin/customers?deptId=2' }]
+  });
+  const input = page.getByPlaceholder('请输入客户名称');
+  const tabs = customerTabs(page);
+  await input.fill('全体草稿');
+  await overviewTab(page).click();
+  await page.getByText('第二部门', { exact: true }).click();
+  await expect(customerCell(page)).toHaveText('客户 2');
+  await expect(tabs).toHaveCount(2);
+  await input.fill('部门草稿');
+  await tabs.first().click();
+  await expect(customerCell(page)).toHaveText('客户 1');
+  await expect(input).toHaveValue('全体草稿');
+  await reloadTab(page).click();
+  await expect(input).toHaveValue('');
+  await expect(customerCell(page)).toHaveText('客户 1');
+  await input.fill('关闭时清除');
+  await tabs.last().click();
+  await expect(input).toHaveValue('部门草稿');
+  await tabs.first().press('Delete');
+  await expect(tabs).toHaveCount(1);
+  await expect(input).toHaveValue('部门草稿');
+  assert.deepEqual(reads.map(read => read.deptId), [undefined, '2', undefined]);
+  await overviewTab(page).click();
+  await page.getByText('客户总数', { exact: true }).click();
+  await expect(customerCell(page)).toHaveText('客户 1');
+  await expect(input).toHaveValue('');
+  assert.equal(reads.length, 4);
+});
+
+test('close all retains pinned tabs, but changing users releases even pinned pages', async t => {
+  const { page, fixtures } = await openWorkbench(t, null, {
+    multiTab: true,
+    stats: [{ label: '第二部门', value: 20, path: '/admin/customers?deptId=2' }]
+  });
+  const tabs = customerTabs(page);
+  await chooseTabAction(page, tabs, '固定标签');
+  await overviewTab(page).click();
+  await page.getByText('第二部门', { exact: true }).click();
+  await expect(customerCell(page)).toHaveText('客户 2');
+  await chooseTabAction(page, tabs.last(), '关闭所有');
+  await expect(tabs).toHaveCount(1);
+  await expect(customerCell(page)).toHaveText('客户 1');
+  await tabs.press('Delete');
+  await expect(tabs).toHaveCount(1);
+  await page.getByRole('button', { name: '示例用户' }).click();
+  await page.getByText('退出登录', { exact: true }).click();
+  await page.getByRole('button', { name: '确认', exact: true }).click();
+  await page.locator('#zan-user').fill('other');
+  fixtures.me = { ...fixtures.me, UserID: 12, UserName: 'other', NickName: '其他用户' };
+  await page.locator('#zan-password').fill('example');
+  await page.locator('button[type=submit]').click();
+  await expect(page.getByRole('button', { name: '其他用户' })).toBeVisible();
+  await expect(page.getByText('客户总数', { exact: true })).toBeVisible();
+  await expect(tabs).toHaveCount(0);
+});
+
+test('workspace restores open tabs after browser reload with the latest single-tab query', async t => {
+  const { page, reads, fixtures } = await openWorkbench(t, null, {
+    stats: [{ label: '第二部门', value: 20, path: '/admin/customers?deptId=2' }]
+  });
+  await overviewTab(page).click();
+  await page.getByText('第二部门', { exact: true }).click();
+  await expect(customerCell(page)).toHaveText('客户 2');
+  await expect(customerTabs(page)).toHaveCount(1);
+  await overviewTab(page).click();
+  await page.reload();
+  await expect(page.getByText('客户总数', { exact: true })).toBeVisible();
+  await expect(customerTabs(page)).toHaveCount(1);
+  await customerTabs(page).click();
+  await expect(customerCell(page)).toHaveText('客户 2');
+  assert.deepEqual(reads.map(read => read.deptId), [undefined, '2', '2']);
+  await overviewTab(page).click();
+  await expect(page.getByText('客户总数', { exact: true })).toBeVisible();
+  fixtures.menu.pop();
+  await page.reload();
+  await expect(page.getByText('客户总数', { exact: true })).toBeVisible();
+  await expect(customerTabs(page)).toHaveCount(0);
+});
+
+test('switching tenant discards the old workspace before the browser saves tabs on unload', async t => {
+  const { page, fixtures } = await openWorkbench(t);
+  fixtures.meta = {
+    tenantSwitcher: {
+      currentId: 0, switchUrl: '/api/shell/switch',
+      options: [{ value: 0, label: '平台' }, { value: 1, label: '企业甲' }]
+    }
+  };
+  fixtures.switch = { activeTenantId: 1, redirect: '/admin/overview' };
+  await page.reload();
+  await expect(customerCell(page)).toHaveText('客户 1');
+  await page.locator('#saas-tenant-switcher .n-select').click();
+  await page.getByText('企业甲', { exact: true }).click();
+  await expect(page.getByText('客户总数', { exact: true })).toBeVisible();
+  await expect(customerTabs(page)).toHaveCount(0);
+});
+
+test('hiding the tab strip keeps live drafts and disabling persistence clears the saved workspace', async t => {
+  const { page, fixtures, reads } = await openWorkbench(t);
+  fixtures.prefs = { Theme: JSON.stringify({ tab: { visible: false, cache: false } }) };
+  await page.reload();
+  await expect(customerCell(page)).toHaveText('客户 1');
+  await expect(page.locator('.tab-viewport')).toBeHidden();
+  const input = page.getByPlaceholder('请输入客户名称');
+  await input.fill('临时筛选');
+  await page.goBack();
+  await expect(page.getByText('客户总数', { exact: true })).toBeVisible();
+  await page.goForward();
+  await expect(input).toHaveValue('临时筛选');
+  assert.equal(reads.length, 2);
+  await page.goBack();
+  await expect(page.getByText('客户总数', { exact: true })).toBeVisible();
+  fixtures.prefs = { Theme: JSON.stringify({ tab: { visible: true, cache: true } }) };
+  await page.reload();
+  await expect(overviewTab(page)).toBeVisible();
+  await expect(customerTabs(page)).toHaveCount(0);
+});
 
 async function trackTableObservers(page) {
   await page.evaluate(() => {

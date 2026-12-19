@@ -1,4 +1,4 @@
-import type { RouteLocationNormalizedLoaded, RouteRecordRaw, _RouteRecordBase } from 'vue-router';
+import type { RouteLocationNormalizedLoaded, _RouteRecordBase } from 'vue-router';
 import type { ElegantConstRoute, RouteKey, RouteMap } from '@elegant-router/types';
 import { useSvgIcon } from '@/hooks/common/icon';
 import { $t } from '@/locales';
@@ -142,31 +142,6 @@ function getGlobalMenuByBaseRoute(route: RouteLocationNormalizedLoaded | Elegant
   };
 
   return menu;
-}
-
-/**
- * Get cache route names
- * Use route path as unique identifier instead of route name
- * This ensures different routes using the same component have independent keepAlive
- *
- * @param routes Vue routes (two levels)
- */
-export function getCacheRouteNames(routes: RouteRecordRaw[]) {
-  const cacheNames: string[] = [];
-
-  routes.forEach(route => {
-    // only get last two level route, which has component
-    route.children?.forEach(child => {
-      if (child.component && child.meta?.keepAlive) {
-        // Use full path as unique identifier instead of route name
-        // This ensures routes with same component but different paths have independent cache
-        const fullPath = child.path.startsWith('/') ? child.path : `${route.path}/${child.path}`.replace(/\/+/g, '/');
-        cacheNames.push(fullPath);
-      }
-    });
-  });
-
-  return cacheNames;
 }
 
 /**

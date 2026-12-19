@@ -145,8 +145,8 @@ const local: App.I18n.Schema = {
       tab: {
         title: '标签栏设置',
         visible: '显示标签栏',
-        cache: '标签栏信息缓存',
-        cacheTip: '一键开启/关闭全局 keepalive',
+        cache: '刷新后恢复标签',
+        cacheTip: '重新加载浏览器页面时恢复已打开的标签、固定状态和网址中的查询条件。未提交的草稿不会保存。',
         height: '标签栏高度',
         mode: {
           title: '标签栏风格',

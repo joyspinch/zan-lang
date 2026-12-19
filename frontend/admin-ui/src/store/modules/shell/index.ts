@@ -4,6 +4,7 @@ import { getShellMetaAsync } from '@/service/api/common';
 import { joinAppBaseUrl } from '@/service/protocol';
 import { request } from '@/service/request';
 import { setToken } from '@/store/modules/auth/shared';
+import { useTabStore } from '@/store/modules/tab';
 import { removeScopedLocalStorageItem } from '@/utils/account';
 
 export interface ShellContextOption {
@@ -428,6 +429,8 @@ export const useShellStore = defineStore('shell', () => {
     if (nextToken) {
       setToken(nextToken);
     }
+    // Otherwise beforeunload writes the previous tenant's tabs back on redirect.
+    useTabStore().resetTabs();
     try {
       removeScopedLocalStorageItem('globalTabs');
     } catch {

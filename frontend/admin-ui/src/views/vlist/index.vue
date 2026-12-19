@@ -20,8 +20,8 @@ const route = useRoute();
 const shellStore = useShellStore();
 const active = usePageActivity();
 
-// Lock this KeepAlive component instance to the route path it was mounted for so
-// navigating to other routes never causes inactive cached pages to re-fetch their conf.
+// Query-specific tabs have immutable filters. Only a single-tab route can
+// receive a different query in the same cached instance.
 const boundPath = route.path;
 const boundName = (route.name as string) || 'default';
 
@@ -97,17 +97,17 @@ watch(() => shellStore.contextRevision, () => {
   if (loading.value) loadPageConf();
 });
 
-watch(
-  () => route.fullPath,
-  nextFullPath => {
-    if (route.path !== boundPath) return;
-    if (nextFullPath && nextFullPath !== apiObj.value) {
+if (!route.meta.multiTab) {
+  watch(
+    () => route.fullPath,
+    nextFullPath => {
+      if (route.path !== boundPath || nextFullPath === apiObj.value) return;
       activeQuery.value = { ...route.query };
       apiObj.value = nextFullPath;
       loadPageConf();
     }
-  }
-);
+  );
+}
 </script>
 
 <template>

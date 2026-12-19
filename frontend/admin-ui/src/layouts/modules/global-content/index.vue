@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, defineComponent, type Component } from 'vue';
+import { useRoute } from 'vue-router';
 import { LAYOUT_SCROLL_EL_ID } from '@sa/materials';
 import { useAppStore } from '@/store/modules/app';
 import { useThemeStore } from '@/store/modules/theme';
@@ -21,8 +22,23 @@ withDefaults(defineProps<Props>(), {
 const appStore = useAppStore();
 const themeStore = useThemeStore();
 const tabStore = useTabStore();
+const route = useRoute();
+const tabId = computed(() => tabStore.getTabIdByRoute(route));
 
-const transitionName = computed(() => (themeStore.page.animate ? themeStore.page.animateMode : ''));
+// KeepAlive admits and prunes by name, but looks up instances by key. Query
+// tabs share a route component, so give each a stable name for its lifetime.
+const queryViews = computed<Map<string, Component>>(previous => {
+  const views = new Map<string, Component>();
+  for (const id of tabStore.cacheList) {
+    if (!id.includes('?')) continue;
+    views.set(id, previous?.get(id) ?? defineComponent({
+      name: id,
+      setup: (_, { slots }) => () => slots.default?.()[0]
+    }));
+  }
+  return views;
+});
+const queryView = computed(() => queryViews.value.get(tabId.value));
 
 function resetScroll() {
   const el = document.querySelector(`#${LAYOUT_SCROLL_EL_ID}`);
@@ -32,19 +48,23 @@ function resetScroll() {
 </script>
 
 <template>
-  <RouterView v-slot="{ Component, route }">
+  <RouterView v-slot="{ Component }">
     <Transition
-      :name="transitionName"
+      :name="themeStore.page.animateMode"
+      :css="themeStore.page.animate && !tabStore.reloadingId"
       mode="out-in"
       @before-leave="appStore.setContentXScrollable(true)"
       @after-leave="resetScroll"
       @after-enter="appStore.setContentXScrollable(false)"
     >
       <KeepAlive :include="tabStore.cacheList" :max="10">
+        <component :is="queryView" v-if="queryView" :key="tabId">
+          <component :is="Component" :class="{ 'zan-content': showPadding }" class="flex-grow bg-layout" />
+        </component>
         <component
           :is="Component"
-          v-if="appStore.reloadFlag"
-          :key="tabStore.getCacheKey(route.path)"
+          v-else-if="Component && tabStore.reloadingId !== tabId"
+          :key="tabId"
           :class="{ 'zan-content': showPadding }"
           class="flex-grow bg-layout"
         />

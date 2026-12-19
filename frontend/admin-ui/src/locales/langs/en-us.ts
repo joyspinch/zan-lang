@@ -148,8 +148,8 @@ const local: App.I18n.Schema = {
       tab: {
         title: 'Tab Settings',
         visible: 'Tab Visible',
-        cache: 'Tag Bar Info Cache',
-        cacheTip: 'One-click to open/close global keepalive',
+        cache: 'Restore tabs on reload',
+        cacheTip: 'Restore open tabs, pins and URL filters when the browser reloads. Unsaved drafts are lost.',
         height: 'Tab Height',
         mode: {
           title: 'Tab Mode',

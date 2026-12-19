@@ -1,23 +1,21 @@
-import { computed, ref } from 'vue';
+import { computed, nextTick, ref } from 'vue';
 import { useEventListener } from '@vueuse/core';
 import { defineStore } from 'pinia';
 import type { RouteKey } from '@elegant-router/types';
 import { router } from '@/router';
 import { useRouteStore } from '@/store/modules/route';
 import { useRouterPush } from '@/hooks/common/router';
-import { getScopedLocalStorageItem, setScopedLocalStorageItem } from '@/utils/account';
+import { getScopedLocalStorageItem, removeScopedLocalStorageItem, setScopedLocalStorageItem } from '@/utils/account';
 import { SetupStoreId } from '@/enum';
 import { useThemeStore } from '../theme';
 import {
   extractTabsByAllRoutes,
-  filterTabsByIds,
   findTabByRouteName,
   getAllTabs,
   getDefaultHomeTab,
   getFixedTabIds,
   getTabByRoute,
   getTabIdByRoute,
-  isTabInTabs,
   reorderFixedTabs,
   updateTabByI18nKey,
   updateTabsByI18nKey
@@ -26,7 +24,7 @@ import {
 export const useTabStore = defineStore(SetupStoreId.Tab, () => {
   const routeStore = useRouteStore();
   const themeStore = useThemeStore();
-  const { routerPush } = useRouterPush(false);
+  const { routerPush, routerPushByKey } = useRouterPush(false);
 
   /** Tabs */
   const tabs = ref<App.Global.Tab[]>([]);
@@ -41,6 +39,7 @@ export const useTabStore = defineStore(SetupStoreId.Tab, () => {
 
   /** Get all tabs */
   const allTabs = computed(() => getAllTabs(tabs.value, homeTab.value));
+  const fixedIds = computed(() => new Set(getFixedTabIds(tabs.value)));
 
   const resumeTabs = computed(() => {
     const menuPaths = new Set(routeStore.searchMenus.map(item => item.routePath));
@@ -51,74 +50,16 @@ export const useTabStore = defineStore(SetupStoreId.Tab, () => {
   /** Active tab id */
   const activeTabId = ref<string>('');
 
-  /**
-   * Cache key map - tracks which paths should be cached
-   * When a tab is closed, we update its key to force KeepAlive to clear the cache
-   * Note: Keys are cleaned up when tabs are removed to prevent memory leaks
-   */
-  const cacheKeyMap = ref<Record<string, number>>({});
+  // KeepAlive prunes entries by component name after rendering. Leave the
+  // current ID out for one render so a refresh replaces its only cached copy.
+  const reloadingId = ref('');
+  const cacheList = computed(() => allTabs.value.map(tab => tab.id).filter(id => id !== reloadingId.value));
 
-  /**
-   * Dynamic cache list for KeepAlive
-   * Based on current open tabs' route paths
-   * Use path directly as cache identifier (component name is set to path in router transform)
-   */
-  const cacheList = computed(() => {
-    const cachePaths: string[] = [];
-
-    // 先添加 homeTab 的缓存（如果存在）
-    if (homeTab.value?.routePath) {
-      cachePaths.push(homeTab.value.routePath);
-    }
-
-    // 添加其他 tabs 的缓存
-    tabs.value.forEach(tab => {
-      // Use routePath directly as cache identifier
-      // Component name is set to path in router transform
-      if (tab?.routePath && !cachePaths.includes(tab.routePath)) {
-        cachePaths.push(tab.routePath);
-      }
-    });
-
-    return cachePaths;
-  });
-
-  /**
-   * Update cache key for a path
-   * When key changes, KeepAlive will recreate the component
-   */
-  function updateCacheKey(path: string) {
-    cacheKeyMap.value[path] = (cacheKeyMap.value[path] || 0) + 1;
-  }
-
-  /**
-   * Get cache key for a path
-   */
-  function getCacheKey(path: string): string {
-    const key = cacheKeyMap.value[path] || 0;
-    return key > 0 ? `${path}_${key}` : path;
-  }
-
-  /**
-   * Clean up cache key for a path
-   * This prevents memory leaks when paths are no longer in use
-   */
-  function cleanupCacheKey(path: string) {
-    // Only cleanup if the path is not in the current cache list
-    // This ensures we don't remove keys for active tabs
-    if (!cacheList.value.includes(path)) {
-      // Use Reflect.deleteProperty instead of delete to avoid ESLint error
-      Reflect.deleteProperty(cacheKeyMap.value, path);
-    }
-  }
-
-  /**
-   * Set active tab id
-   *
-   * @param id Tab id
-   */
-  function setActiveTabId(id: string) {
-    activeTabId.value = id;
+  async function reloadTab() {
+    if (!activeTabId.value || reloadingId.value) return;
+    reloadingId.value = activeTabId.value;
+    await nextTick();
+    reloadingId.value = '';
   }
 
   /**
@@ -127,11 +68,11 @@ export const useTabStore = defineStore(SetupStoreId.Tab, () => {
    * @param currentRoute Current route
    */
   function initTabStore(currentRoute: App.Global.TabRoute) {
-    const storageTabs = getScopedLocalStorageItem<App.Global.Tab[]>('globalTabs');
-
-    if (themeStore.tab.cache && storageTabs) {
-      const extractedTabs = extractTabsByAllRoutes(router, storageTabs);
-      tabs.value = updateTabsByI18nKey(extractedTabs);
+    if (themeStore.tab.cache && !activeTabId.value) {
+      const saved = getScopedLocalStorageItem<App.Global.Tab[]>('globalTabs');
+      if (Array.isArray(saved)) {
+        tabs.value = extractTabsByAllRoutes(router, saved).filter(tab => tab.id !== homeTab.value?.id);
+      }
     }
 
     addTab(currentRoute);
@@ -144,31 +85,15 @@ export const useTabStore = defineStore(SetupStoreId.Tab, () => {
    * @param active Whether to activate the added tab
    */
   function addTab(route: App.Global.TabRoute, active = true) {
-    // Path is required for creating a valid tab - without path, we cannot navigate
-    if (!route.path) {
-      // eslint-disable-next-line no-console
-      console.warn('Cannot add tab: route is missing path', route);
-      return;
+    if (!route.path) return;
+    const id = getTabIdByRoute(route);
+    const existing = homeTab.value?.id === id ? homeTab.value : tabs.value.find(tab => tab.id === id);
+    if (existing) {
+      existing.fullPath = route.fullPath || route.path;
+    } else {
+      tabs.value.push(getTabByRoute(route));
     }
-
-    const tab = getTabByRoute(route);
-
-    // Validate tab has valid id and fullPath (both should be non-empty strings)
-    if (!tab.id || !tab.fullPath || tab.id === '' || tab.fullPath === '') {
-      // eslint-disable-next-line no-console
-      console.warn('Cannot add tab: tab is missing id or fullPath', tab);
-      return;
-    }
-
-    const isHomeTab = tab.id === homeTab.value?.id;
-
-    if (!isHomeTab && !isTabInTabs(tab.id, tabs.value)) {
-      tabs.value.push(tab);
-    }
-
-    if (active) {
-      setActiveTabId(tab.id);
-    }
+    if (active) activeTabId.value = id;
   }
 
   /**
@@ -177,34 +102,13 @@ export const useTabStore = defineStore(SetupStoreId.Tab, () => {
    * @param tabId Tab id
    */
   async function removeTab(tabId: string) {
-    const removeTabIndex = tabs.value.findIndex(tab => tab.id === tabId);
-    if (removeTabIndex === -1) return;
-
-    const tabToRemove = tabs.value[removeTabIndex];
-    const isRemoveActiveTab = activeTabId.value === tabId;
-
-    // if remove the last tab, then switch to the second last tab
-    const nextTab = tabs.value[removeTabIndex + 1] || tabs.value[removeTabIndex - 1] || homeTab.value;
-
-    // 清除该 tab 的缓存：更新 cacheKey 强制重新创建组件
-    if (tabToRemove?.routePath) {
-      // 更新 cacheKey，强制清除缓存
-      // 通过增加 key 值，确保下次打开时使用新的 key
-      updateCacheKey(tabToRemove.routePath);
-      // 清理旧的 cache key（延迟清理，确保组件已卸载）
-      // 使用 setTimeout 确保在下一个事件循环中清理，避免立即清理导致的问题
-      setTimeout(() => {
-        cleanupCacheKey(tabToRemove.routePath);
-      }, 0);
+    const index = tabs.value.findIndex(tab => tab.id === tabId);
+    if (index === -1 || isTabRetain(tabId)) return;
+    if (activeTabId.value === tabId) {
+      const next = tabs.value[index + 1] || tabs.value[index - 1] || homeTab.value;
+      if (!next || !(await switchRouteByTab(next))) return;
     }
-
-    // remove tab
-    tabs.value.splice(removeTabIndex, 1);
-
-    // if current tab is removed, then switch to next tab
-    if (isRemoveActiveTab && nextTab) {
-      await switchRouteByTab(nextTab);
-    }
+    tabs.value = tabs.value.filter(tab => tab.id !== tabId);
   }
 
   /** remove active tab */
@@ -230,46 +134,16 @@ export const useTabStore = defineStore(SetupStoreId.Tab, () => {
    * @param excludes Exclude tab ids
    */
   async function clearTabs(excludes: string[] = []) {
-    const remainTabIds = [...getFixedTabIds(tabs.value), ...excludes];
-
-    // Identify tabs to be removed and collect their routeKeys if strategy is 'close'
-    const tabsToRemove = tabs.value.filter(tab => !remainTabIds.includes(tab.id));
-    const removedPaths = tabsToRemove.map(tab => tab.routePath).filter(Boolean);
-
-    const removedTabsIds = tabsToRemove.map(tab => tab.id);
-
-    // If no tabs are actually being removed based on excludes and fixed tabs, exit
-    if (removedTabsIds.length === 0) {
-      return;
+    const keep = new Set([...fixedIds.value, ...excludes]);
+    const remove = new Set(tabs.value.filter(tab => !keep.has(tab.id)).map(tab => tab.id));
+    if (!remove.size) return;
+    if (remove.has(activeTabId.value)) {
+      const next = tabs.value.filter(tab => keep.has(tab.id)).at(-1) || homeTab.value;
+      if (!next || !(await switchRouteByTab(next))) return;
     }
-
-    const isRemoveActiveTab = removedTabsIds.includes(activeTabId.value);
-    // filterTabsByIds returns tabs NOT in removedTabsIds, so these are the tabs that will remain
-    const updatedTabs = filterTabsByIds(removedTabsIds, tabs.value);
-
-    function update() {
-      tabs.value = updatedTabs;
-      for (const routePath of removedPaths) {
-        updateCacheKey(routePath);
-        cleanupCacheKey(routePath);
-      }
-    }
-
-    if (!isRemoveActiveTab) {
-      update();
-    } else {
-      const activeTabCandidate = updatedTabs[updatedTabs.length - 1] || homeTab.value;
-
-      if (activeTabCandidate) {
-        // Ensure there's a tab to switch to
-        await switchRouteByTab(activeTabCandidate);
-      }
-      // Update the tabs array regardless of switch success or if a candidate was found
-      update();
-    }
+    tabs.value = tabs.value.filter(tab => !remove.has(tab.id));
   }
 
-  const { routerPushByKey } = useRouterPush();
   /**
    * Replace tab
    *
@@ -280,10 +154,10 @@ export const useTabStore = defineStore(SetupStoreId.Tab, () => {
     const oldTabId = activeTabId.value;
 
     // push new route
-    await routerPushByKey(key, options);
+    if (await routerPushByKey(key, options)) return;
 
     // remove old tab (exclude fixed tab)
-    if (!isTabRetain(oldTabId)) {
+    if (oldTabId !== activeTabId.value && !isTabRetain(oldTabId)) {
       await removeTab(oldTabId);
     }
   }
@@ -294,20 +168,14 @@ export const useTabStore = defineStore(SetupStoreId.Tab, () => {
    * @param tab
    */
   async function switchRouteByTab(tab: App.Global.Tab) {
-    if (!tab.fullPath) {
-      // eslint-disable-next-line no-console
-      console.warn('Tab fullPath is undefined, cannot switch route:', tab);
-      return;
-    }
-
+    if (!tab.fullPath) return false;
     try {
-      const fail = await routerPush(tab.fullPath);
-      if (!fail) {
-        setActiveTabId(tab.id);
-      }
+      const failure = await routerPush(tab.fullPath);
+      return !failure && getTabIdByRoute(router.currentRoute.value) === tab.id;
     } catch (error) {
       // eslint-disable-next-line no-console
       console.error('Failed to switch route by tab:', error, tab);
+      return false;
     }
   }
 
@@ -355,7 +223,7 @@ export const useTabStore = defineStore(SetupStoreId.Tab, () => {
     if (tabIndex === -1) return;
 
     const tab = tabs.value[tabIndex];
-    const fixedCount = getFixedTabIds(tabs.value).length;
+    const fixedCount = fixedIds.value.size;
     tab.fixedIndex = fixedCount;
 
     if (tabIndex !== fixedCount) {
@@ -378,7 +246,7 @@ export const useTabStore = defineStore(SetupStoreId.Tab, () => {
     const tab = tabs.value[tabIndex];
     tab.fixedIndex = undefined;
 
-    const fixedCount = getFixedTabIds(tabs.value).length;
+    const fixedCount = fixedIds.value.size;
     if (tabIndex !== fixedCount) {
       tabs.value.splice(tabIndex, 1);
       tabs.value.splice(fixedCount, 0, tab);
@@ -425,11 +293,7 @@ export const useTabStore = defineStore(SetupStoreId.Tab, () => {
    * @param tabId
    */
   function isTabRetain(tabId: string) {
-    if (tabId === homeTab.value?.id) return true;
-
-    const fixedTabIds = getFixedTabIds(tabs.value);
-
-    return fixedTabIds.includes(tabId);
+    return tabId === homeTab.value?.id || fixedIds.value.has(tabId);
   }
 
   /** Update tabs by locale */
@@ -443,15 +307,24 @@ export const useTabStore = defineStore(SetupStoreId.Tab, () => {
 
   /** Cache tabs */
   function cacheTabs() {
-    if (!themeStore.tab.cache) return;
+    if (!activeTabId.value) return;
+    if (!themeStore.tab.cache) {
+      removeScopedLocalStorageItem('globalTabs');
+      return;
+    }
 
     setScopedLocalStorageItem('globalTabs', tabs.value);
   }
 
+  /** End the workspace without navigating to a pinned page of the previous user. */
+  function resetTabs() {
+    tabs.value = [];
+    activeTabId.value = '';
+    homeTab.value = undefined;
+  }
+
   // cache tabs when page is closed or refreshed
-  useEventListener(window, 'beforeunload', () => {
-    cacheTabs();
-  });
+  useEventListener(window, 'beforeunload', cacheTabs);
 
   return {
     /** All tabs */
@@ -459,10 +332,12 @@ export const useTabStore = defineStore(SetupStoreId.Tab, () => {
     resumeTabs,
     activeTabId,
     homeTab,
-    /** Dynamic cache list for KeepAlive - based on current open tabs */
     cacheList,
+    reloadingId,
+    reloadTab,
     initHomeTab,
     initTabStore,
+    resetTabs,
     addTab,
     removeTab,
     removeActiveTab,
@@ -479,9 +354,6 @@ export const useTabStore = defineStore(SetupStoreId.Tab, () => {
     isTabRetain,
     updateTabsByLocale,
     getTabIdByRoute,
-    cacheTabs,
-    getCacheKey,
-    updateCacheKey,
-    cleanupCacheKey
+    cacheTabs
   };
 });
