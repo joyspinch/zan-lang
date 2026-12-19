@@ -155,8 +155,7 @@ static partial class RtTimerGc {
 
     // ---- 32-stripe live object registry ----
     static LiveStripe32 s_stripes;
-    internal static int s_stripesInited = 0;
-    static int s_stripesInitLock = 0;
+    internal static int s_stripesInited = 0; // 0=uninit, 1=initing, 2=ready
     static int s_liveEnabled = -1;
 
     internal static nint s_siteFieldGraphsReg = (nint)0;
@@ -210,9 +209,9 @@ static partial class RtTimerGc {
     }
 
     static void LiveEnsureInit() {
-        if (Atomic.Load(ref s_stripesInited, MemoryOrder.Acquire) != 0) return;
-        RtPlat.SpinLockWord(NativeMemory.AddressOf(ref s_stripesInitLock));
-        if (s_stripesInited == 0) {
+        int st = Atomic.Load(ref s_stripesInited, MemoryOrder.Acquire);
+        if (st == 2) return;
+        if (st == 0 && Atomic.CompareExchangeBool(ref s_stripesInited, 0, 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
             for (int i = 0; i < GcOff.LIVE_STRIPES; i++) {
                 nint s = StripeAt(i);
                 RtPlat.MutexInit(s);
@@ -225,9 +224,19 @@ static partial class RtTimerGc {
             if (RtPlat.CGetenv((nint)"ZAN_DETECT_LEAKS") != (nint)0) {
                 RtPlat.CAtexit(NativeMemory.FunctionPointer(LiveAtexitDetector));
             }
-            Atomic.Store(ref s_stripesInited, 1, MemoryOrder.Release);
+            Atomic.Store(ref s_stripesInited, 2, MemoryOrder.Release);
+            return;
         }
-        RtPlat.SpinUnlockWord(NativeMemory.AddressOf(ref s_stripesInitLock));
+        int spins = 0;
+        while (Atomic.Load(ref s_stripesInited, MemoryOrder.Acquire) != 2) {
+            spins++;
+            if (spins < 64) {
+                Atomic.Pause();
+            } else {
+                RtPlat.TimerYield();
+                spins = 0;
+            }
+        }
     }
 
     [Export("zan_rt_live_enable")]
@@ -358,7 +367,7 @@ static partial class RtTimerGc {
     [Export("zan_rt_live_unregister")]
     public static void LiveUnregister(nint obj) {
         if (obj == (nint)0) return;
-        if (Atomic.Load(ref s_stripesInited, MemoryOrder.Acquire) == 0) return;
+        if (Atomic.Load(ref s_stripesInited, MemoryOrder.Acquire) != 2) return;
         uint h = LiveHash((ulong)obj);
         int stripeIdx = (int)(h & (uint)(GcOff.LIVE_STRIPES - 1));
         nint s = StripeAt(stripeIdx);
@@ -817,7 +826,7 @@ static partial class RtTimerGc {
     [Export("zan_gc_detect_cycles")]
     public static long GcDetectCycles() {
         if (!HeapScanTryBegin()) return -1L;
-        if (Atomic.Load(ref s_stripesInited, MemoryOrder.Acquire) == 0) {
+        if (Atomic.Load(ref s_stripesInited, MemoryOrder.Acquire) != 2) {
             GateUnlock();
             return 0L;
         }

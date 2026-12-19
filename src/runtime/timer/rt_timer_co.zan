@@ -389,53 +389,62 @@ static class RtTimerCo {
         }
     }
 
+    static ulong JoinmapCountChain(nint frame) {
+        if (s_joinmapCap == 0UL) return 0UL;
+        ulong mask = s_joinmapCap - 1UL;
+        ulong i = LiveHash(frame) & mask;
+        while (true) {
+            nint cur = NativeMemory.At<nint>(s_joinmapSlots, (long)i);
+            if (cur == (nint)0) return 0UL;
+            if (cur != (nint)1 && NativeMemory.Read<nint>(cur + (nint)JoinOff.PAIR_FRAME) == frame) {
+                ulong count = 0UL;
+                while (cur != (nint)0) {
+                    count++;
+                    cur = NativeMemory.Read<nint>(cur + (nint)JoinOff.PAIR_NEXT);
+                }
+                return count;
+            }
+            i = (i + 1UL) & mask;
+        }
+    }
+
     static void JoinWakesAdd(nint wakesPtr, nint j) {
         nint joiner = NativeMemory.Read<nint>(j + (nint)JoinOff.J_JOINER);
         nint step = NativeMemory.Read<nint>(j + (nint)JoinOff.J_JOINER_STEP);
         if (joiner == (nint)0 || step == (nint)0) return;
 
         ulong cnt = NativeMemory.Read<ulong>(wakesPtr);
-        NativeMemory.Write<ulong>(wakesPtr, cnt + 1UL);
         if (cnt < (ulong)JOIN_INLINE_WAKES) {
             nint dst = wakesPtr + (nint)(24L + (long)cnt * 16L);
             NativeMemory.Write<nint>(dst, joiner);
             NativeMemory.Write<nint>(dst + (nint)8, step);
+            NativeMemory.Write<ulong>(wakesPtr, cnt + 1UL);
             return;
         }
         ulong ovIdx = cnt - (ulong)JOIN_INLINE_WAKES;
         ulong ovCap = NativeMemory.Read<ulong>(wakesPtr + (nint)8);
         nint ov = NativeMemory.Read<nint>(wakesPtr + (nint)16);
-        if (ovIdx == ovCap) {
-            ulong ncap = ovCap != 0UL ? ovCap * 2UL : (ulong)JOIN_INLINE_WAKES;
-            if (ncap < ovCap || ncap > RtAbi.SIZE_MAX_U64 / 16UL) {
-                RtTimerDiag.Fatal((nint)"oom", (nint)"join: wake list too large");
-            }
-            nint items = RtPlat.CRealloc(ov, ncap * 16UL);
-            if (items == (nint)0) {
-                RtTimerDiag.Fatal((nint)"oom", (nint)"join: wake list allocation failed");
-            }
-            ov = items;
-            NativeMemory.Write<nint>(wakesPtr + (nint)16, ov);
-            NativeMemory.Write<ulong>(wakesPtr + (nint)8, ncap);
-        }
+        if (ov == (nint)0 || ovIdx >= ovCap) return;
         nint dst2 = ov + (nint)((long)ovIdx * 16L);
         NativeMemory.Write<nint>(dst2, joiner);
         NativeMemory.Write<nint>(dst2 + (nint)8, step);
+        NativeMemory.Write<ulong>(wakesPtr, cnt + 1UL);
     }
 
     static void JoinWakesDispatch(nint wakesPtr) {
         ulong cnt = NativeMemory.Read<ulong>(wakesPtr);
-        if (cnt == 0UL) return;
-        nint hook = RtTimerCore.GetReadyHook();
         nint ov = NativeMemory.Read<nint>(wakesPtr + (nint)16);
-        if (hook != (nint)0) {
-            for (ulong i = 0UL; i < cnt; i++) {
-                nint src = (i < (ulong)JOIN_INLINE_WAKES)
-                    ? (wakesPtr + (nint)(24L + (long)i * 16L))
-                    : (ov + (nint)((long)(i - (ulong)JOIN_INLINE_WAKES) * 16L));
-                nint frame = NativeMemory.Read<nint>(src);
-                nint step = NativeMemory.Read<nint>(src + (nint)8);
-                NativeMemory.InvokeVoidWithCC<nint, nint>("c", hook, frame, step);
+        if (cnt != 0UL) {
+            nint hook = RtTimerCore.GetReadyHook();
+            if (hook != (nint)0) {
+                for (ulong i = 0UL; i < cnt; i++) {
+                    nint src = (i < (ulong)JOIN_INLINE_WAKES)
+                        ? (wakesPtr + (nint)(24L + (long)i * 16L))
+                        : (ov + (nint)((long)(i - (ulong)JOIN_INLINE_WAKES) * 16L));
+                    nint frame = NativeMemory.Read<nint>(src);
+                    nint step = NativeMemory.Read<nint>(src + (nint)8);
+                    NativeMemory.InvokeVoidWithCC<nint, nint>("c", hook, frame, step);
+                }
             }
         }
         if (ov != (nint)0) RtPlat.CFree(ov);
@@ -458,6 +467,40 @@ static class RtTimerCo {
     }
 
     static void JoinOnTaskEndLocked(nint frame, nint wakesPtr) {
+        // Pre-size overflow wake buffer off JoinLock before taking the chain so
+        // walking the taken chain never allocates or unlocks mid-walk.
+        while (true) {
+            ulong chainLen = JoinmapCountChain(frame);
+            if (chainLen <= (ulong)JOIN_INLINE_WAKES) break;
+            ulong needOv = chainLen - (ulong)JOIN_INLINE_WAKES;
+            ulong ovCap = NativeMemory.Read<ulong>(wakesPtr + (nint)8);
+            if (ovCap >= needOv) break;
+            nint ov = NativeMemory.Read<nint>(wakesPtr + (nint)16);
+            ulong ncap = ovCap != 0UL ? ovCap : (ulong)JOIN_INLINE_WAKES;
+            while (ncap < needOv) {
+                if (ncap > RtAbi.SIZE_MAX_U64 / 32UL) {
+                    ncap = needOv;
+                    break;
+                }
+                ncap *= 2UL;
+            }
+            if (ncap > RtAbi.SIZE_MAX_U64 / 16UL) {
+                JoinUnlock();
+                RtTimerDiag.Fatal((nint)"oom", (nint)"join: wake list too large");
+                JoinLock();
+                return;
+            }
+            JoinUnlock();
+            nint items = RtPlat.CRealloc(ov, ncap * 16UL);
+            if (items == (nint)0) {
+                RtTimerDiag.Fatal((nint)"oom", (nint)"join: wake list allocation failed");
+                JoinLock();
+                return;
+            }
+            NativeMemory.Write<nint>(wakesPtr + (nint)16, items);
+            NativeMemory.Write<ulong>(wakesPtr + (nint)8, ncap);
+            JoinLock();
+        }
         nint pr = JoinmapTake(frame);
         while (pr != (nint)0) {
             nint next = NativeMemory.Read<nint>(pr + (nint)JoinOff.PAIR_NEXT);
