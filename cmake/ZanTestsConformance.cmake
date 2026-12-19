@@ -319,7 +319,7 @@ add_test(NAME case_zanc2_noalloc_diag_parity
     -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/noalloc_violations.zan
     -DOUT_DIR=${CMAKE_BINARY_DIR}/cases
-    -DEXPECT_COUNT=9
+    -DEXPECT_COUNT=10
     -P ${CMAKE_SOURCE_DIR}/tests/run_noalloc_diag_parity.cmake)
 set_tests_properties(case_zanc2_noalloc_diag_parity PROPERTIES TIMEOUT 300)
 add_test(NAME case_zanc2_noalloc_library_calls
