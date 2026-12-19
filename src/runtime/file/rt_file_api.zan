@@ -66,24 +66,37 @@ partial class ZanFileRuntime {
 
     // ---- Thread-safe Generational File Handle Table ----
 
-    static void FhEnsure() {
-        if (s_fhTable != (nint)0) return;
-        nint tbl = CCalloc((long)ZAN_FH_CAP0, (long)sizeof(FileHandleSlot));
-        if (tbl == (nint)0) return;
-        s_fhTable = tbl;
-        s_fhCap = ZAN_FH_CAP0;
-    }
+    // Allocates or doubles s_fhTable completely outside FhLock().
+    // Caller enters with FhLock() held and returns with FhLock() held.
+    static bool FhGrowOffLock() {
+        uint curCap = s_fhCap;
+        uint ncap = (curCap == 0U) ? ZAN_FH_CAP0 : (curCap * 2U);
+        if (ncap > ZAN_FH_CAP_MAX || ncap <= curCap) return false;
+        FhUnlock();
 
-    static bool FhGrow() {
-        if (s_fhCap == 0U) return false;
-        uint ncap = s_fhCap * 2U;
-        if (ncap > ZAN_FH_CAP_MAX || ncap < s_fhCap) return false;
         nint ntab = CCalloc((long)ncap, (long)sizeof(FileHandleSlot));
-        if (ntab == (nint)0) return false;
-        CMemcpy(ntab, s_fhTable, (long)s_fhCap * (long)sizeof(FileHandleSlot));
-        CFree(s_fhTable);
-        s_fhTable = ntab;
-        s_fhCap = ncap;
+        if (ntab == (nint)0) {
+            FhLock();
+            return false;
+        }
+
+        FhLock();
+        nint toFree = (nint)0;
+        if (s_fhCap < ncap) {
+            if (s_fhTable != (nint)0 && s_fhCap > 0U) {
+                CMemcpy(ntab, s_fhTable, (long)s_fhCap * (long)sizeof(FileHandleSlot));
+                toFree = s_fhTable;
+            }
+            s_fhTable = ntab;
+            s_fhCap = ncap;
+        } else {
+            toFree = ntab;
+        }
+        if (toFree != (nint)0) {
+            FhUnlock();
+            CFree(toFree);
+            FhLock();
+        }
         return true;
     }
 
@@ -99,7 +112,6 @@ partial class ZanFileRuntime {
 
     static nint FhPin(long handle, ref long idxOut) {
         FhLock();
-        FhEnsure();
         long idx = FhIndex(handle);
         nint f = (nint)0;
         if (idx >= 0L) {
@@ -263,10 +275,9 @@ partial class ZanFileRuntime {
         if (f == (nint)0) return 0L;
 
         FhLock();
-        FhEnsure();
         long handle = 0L;
-        if (s_fhTable != (nint)0) {
-            while (true) {
+        while (true) {
+            if (s_fhTable != (nint)0) {
                 uint i = 0U;
                 while (i < s_fhCap) {
                     ref FileHandleSlot s = ref NativeMemory.At<FileHandleSlot>(s_fhTable, (long)i);
@@ -279,9 +290,9 @@ partial class ZanFileRuntime {
                     }
                     i++;
                 }
-                if (i < s_fhCap) break;
-                if (!FhGrow()) break;
+                if (handle != 0L) break;
             }
+            if (!FhGrowOffLock()) break;
         }
         FhUnlock();
         if (handle == 0L) {
@@ -353,7 +364,6 @@ partial class ZanFileRuntime {
     [Visibility("hidden")]
     public static long ExportFileClose(long handle) {
         FhLock();
-        FhEnsure();
         long idx = FhIndex(handle);
         nint f = (nint)0;
         bool deferred = false;
