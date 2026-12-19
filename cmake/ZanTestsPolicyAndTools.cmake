@@ -1025,7 +1025,7 @@ add_test(NAME diag_null_flow_publish_optout
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
 set_tests_properties(diag_null_flow_publish_optout PROPERTIES TIMEOUT 60)
 
-# S8 stdlib nullable return annotations (StreamReader/Guid/TimeZoneInfo/ProfileSession/ServiceProvider/DateTime/ProcessSpawn/PosixRule).
+# S8 stdlib nullable return annotations (StreamReader/Guid/TimeZoneInfo/ProfileSession/ServiceProvider/DateTime/ProcessSpawn/PosixRule/Convert/ExclusiveFileWriter/Buffer/Marshal).
 add_test(NAME diag_null_flow_stdlib_default
   COMMAND ${CMAKE_COMMAND}
     -DZANC=${_zanc2_tool_compiler}
@@ -1033,7 +1033,7 @@ add_test(NAME diag_null_flow_stdlib_default
     "-DZANC_ARGS=--auto-stdlib;--check-only"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_null_flow_stdlib_default${_exe_ext}
     "-DEXPECT_REGEX=warning: \\[S0203\\]"
-    "-DEXPECT_WARN_LINES=11;19;22;30;33;40;47;54;61;68;71"
+    "-DEXPECT_WARN_LINES=12;20;23;31;34;41;48;55;62;69;72;79;86;93;100"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
 set_tests_properties(diag_null_flow_stdlib_default PROPERTIES TIMEOUT 60)
 add_test(NAME diag_null_flow_stdlib_strict
@@ -1043,8 +1043,8 @@ add_test(NAME diag_null_flow_stdlib_strict
     "-DZANC_ARGS=--auto-stdlib;--strict-null;--check-only"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_null_flow_stdlib_strict${_exe_ext}
     "-DEXPECT_REGEX=error: \\[E3108\\]"
-    "-DEXPECT_ERROR_LINES=11;19;22;30;33;40;47;54;61;68;71"
-    "-DEXPECT_ERROR_COUNT=11"
+    "-DEXPECT_ERROR_LINES=12;20;23;31;34;41;48;55;62;69;72;79;86;93;100"
+    "-DEXPECT_ERROR_COUNT=15"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_null_flow_stdlib_strict PROPERTIES TIMEOUT 60)
 
