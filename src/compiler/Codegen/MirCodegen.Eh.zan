@@ -26,6 +26,9 @@ public partial class MirCodegen {
     // MirInst.EhCleanup of the call being emitted, and its lazily built cleanup block.
     private int curInstEhCleanup;
     private nint curInstEhCleanupBb;
+    // Per-function hash-consed suffix chain cache for eh.cleanup blocks: (nextBbId, item) -> bb.
+    private Dictionary<long, int> curEhCleanupBbIds;
+    private Dictionary<long, nint> curEhCleanupChain;
 
     private void ResetEhCodegenState() {
         this.funcCanThrow = new bool[0];
@@ -41,6 +44,8 @@ public partial class MirCodegen {
         this.curBlockIsTryTarget = new bool[0];
         this.curActiveUnwindSlots = new List<int>();
         this.curActiveUnwindBbs = new List<int>();
+        this.curEhCleanupBbIds = new Dictionary<long, int>();
+        this.curEhCleanupChain = new Dictionary<long, nint>();
     }
 
     private bool FuncMayThrow(int fid) {
@@ -674,6 +679,17 @@ public partial class MirCodegen {
     // Exceptional successor of the call being emitted: its cleanup block (releases what the
     // MIR lowering listed for this call, then continues to the active unwind block) or the
     // active unwind block itself.
+    private int GetEhCleanupBbId(nint bb) {
+        long key = (long)bb;
+        int id = 0;
+        if (this.curEhCleanupBbIds.TryGetValue(key, out id)) {
+            return id;
+        }
+        id = this.curEhCleanupBbIds.Count + 1;
+        this.curEhCleanupBbIds[key] = id;
+        return id;
+    }
+
     private nint GetCallUnwindLlvmBb() {
         nint target = this.GetActiveUnwindLlvmBb();
         if (this.curInstEhCleanup <= 0 || this.curFunc == null || this.curFunc.EhCleanups == null ||
@@ -682,11 +698,25 @@ public partial class MirCodegen {
         }
         if (this.curInstEhCleanupBb != 0) { return this.curInstEhCleanupBb; }
         int[] items = this.curFunc.EhCleanups[this.curInstEhCleanup - 1];
+        if (items.Length == 0) {
+            this.curInstEhCleanupBb = target;
+            return target;
+        }
         nint saved = this.builder.GetInsertBlock();
-        nint bb = this.mod.AppendBasicBlock(this.curLlvmFn, "eh.cleanup");
-        this.builder.PositionAtEnd(bb);
-        for (int i = 0; i < items.Length; i = i + 1) {
+        nint curBb = target;
+        // Hash-consed suffix chain of single-item cleanup blocks keyed by (nextBbId, item)
+        // so calls sharing a scope suffix share O(N) total IR instead of O(N^2).
+        for (int i = items.Length - 1; i >= 0; i = i - 1) {
             int it = items[i];
+            int nextId = this.GetEhCleanupBbId(curBb);
+            long chainKey = (((long)nextId) << 32) | (((long)it) & 4294967295L);
+            nint cached = 0;
+            if (this.curEhCleanupChain.TryGetValue(chainKey, out cached)) {
+                curBb = cached;
+                continue;
+            }
+            nint bb = this.mod.AppendBasicBlock(this.curLlvmFn, "eh.cleanup");
+            this.builder.PositionAtEnd(bb);
             if (it >= 0) {
                 if (it < this.curFunc.Locals.Count) { this.EmitArcRelease(it); }
             } else {
@@ -702,11 +732,15 @@ public partial class MirCodegen {
                     }
                 }
             }
+            this.builder.BuildBr(curBb);
+            this.curEhCleanupChain[chainKey] = bb;
+            curBb = bb;
         }
-        this.builder.BuildBr(target);
-        this.builder.PositionAtEnd(saved);
-        this.curInstEhCleanupBb = bb;
-        return bb;
+        if (saved != 0) {
+            this.builder.PositionAtEnd(saved);
+        }
+        this.curInstEhCleanupBb = curBb;
+        return curBb;
     }
 
     private void EmitPostCallEhCheck() {

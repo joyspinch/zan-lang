@@ -958,9 +958,27 @@ public partial class MirLowerer {
             }
         }
         this.FlushStmtTemps(n.Span);
+        this.EmitReturnTail(retLocal, n.Span);
+    }
+
+    private void EmitReturnTail(int retLocal, SourceSpan span) {
+        if (this.unwindStack.Count > 0 && this.unwindStack[this.unwindStack.Count - 1].SharedFinallyBB >= 0) {
+            UnwindFrame uf = this.unwindStack[this.unwindStack.Count - 1];
+            uf.UsedSharedReturn = true;
+            if (uf.FinRetValLocal >= 0 && retLocal >= 0) {
+                this.Emit(MirInst.MakeCopy(uf.FinRetValLocal, this.curFunc.Locals[uf.FinRetValLocal].TypeId, retLocal, span));
+            }
+            this.Emit(MirInst.MakeConstInt(uf.FinExitKindLocal, this.Sema.Types.TypeI32, 1L, span));
+            if (uf.InTryBody && uf.FrameSlotId >= 0) {
+                this.Emit(MirInst.MakeEhPop(uf.FrameSlotId, span));
+            }
+            this.EmitCleanupToDepth(uf.ScopeDepth, retLocal, span);
+            this.Terminate(MirTerm.MakeGoto(uf.SharedFinallyBB, span));
+            return;
+        }
         // Run the finally bodies this return leaves first: one of them may still transfer
         // elsewhere (goto/break/continue/throw/its own return) and discard this return.
-        this.EmitUnwindExitToDepth(0, retLocal, n.Span);
+        this.EmitUnwindExitToDepth(0, retLocal, span);
         // A return that completes leaves every finally region: a pending exception (or an
         // outer pending return) it carried is discarded, so the keeps taken for it are
         // released here. The reference the TLS CurrentExc slot holds for that same
@@ -968,11 +986,11 @@ public partial class MirLowerer {
         // in flight, and a discarded one must be emptied here rather than lingering until
         // the next throw on this thread or thread exit (which is a leak, not a deferred
         // release).
-        if (this.ReleasePendingExceptionKeeps(true, -1, n.Span)) {
-            this.Emit(MirInst.MakeEhSetCurrent(-1, n.Span));
+        if (this.ReleasePendingExceptionKeeps(true, -1, span)) {
+            this.Emit(MirInst.MakeEhSetCurrent(-1, span));
         }
-        this.EmitCleanupToDepth(0, retLocal, n.Span);
-        this.Terminate(MirTerm.MakeReturn(retLocal, n.Span));
+        this.EmitCleanupToDepth(0, retLocal, span);
+        this.Terminate(MirTerm.MakeReturn(retLocal, span));
     }
 
     private void LowerBreakStmt(SourceSpan span) {
@@ -1274,11 +1292,71 @@ public partial class MirLowerer {
         if (exLocal >= 0) {
             this.Emit(MirInst.MakeEhSetCurrent(exLocal, n.Span));
         }
+        if (exLocal >= 0 && this.TryEmitSharedThrowCleanup(targetDepth, exLocal, exType, releaseOwnedTemp, n.Span)) {
+            return;
+        }
         this.EmitCleanupToDepth(targetDepth, -1, n.Span);
         if (releaseOwnedTemp) {
             this.Emit(MirInst.MakeArcOp(MirOp.Release, exLocal, exType, n.Span));
         }
         this.Terminate(MirTerm.MakeThrow(exLocal, n.Span));
+    }
+
+    // Deduplicates pure ARC/weak throw-site scope cleanup blocks within a function so
+    // N sequential throw sites sharing the same live scopes emit O(1) per throw instead of O(N).
+    private bool TryEmitSharedThrowCleanup(int targetDepth, int exLocal, int exType, bool releaseOwnedTemp, SourceSpan span) {
+        if (this.curFunc == null) { return false; }
+        int totalItems = 0;
+        for (int d = this.scopes.Count - 1; d >= targetDepth; d = d - 1) {
+            CleanupScope sc = this.scopes[d];
+            int lockHandle = d < this.scopeLockHandles.Count ? this.scopeLockHandles[d] : -1;
+            if (sc.DeferStmts.Count > 0 || sc.UsingDisposeTargets.Count > 0 || lockHandle >= 0) {
+                return false;
+            }
+            totalItems = totalItems + sc.ArcLocals.Count + sc.WeakLocals.Count;
+        }
+        if (totalItems < 2) { return false; }
+
+        if (this.curThrowCleanupFunc != this.curFunc) {
+            this.curThrowCleanupBlocks.Clear();
+            this.curSharedThrowExLocal = -1;
+            this.curThrowCleanupFunc = this.curFunc;
+        }
+        int topSlot = this.unwindStack.Count > 0 ? this.unwindStack[this.unwindStack.Count - 1].FrameSlotId : -1;
+        string key = Convert.ToString(topSlot) + ":" + Convert.ToString(targetDepth);
+        for (int d = this.scopes.Count - 1; d >= targetDepth; d = d - 1) {
+            CleanupScope sc = this.scopes[d];
+            key = key + (sc.NullAfterRelease ? "|N:" : "|S:");
+            for (int i = sc.ArcLocals.Count - 1; i >= 0; i = i - 1) {
+                key = key + Convert.ToString(sc.ArcLocals[i]) + ",";
+            }
+            if (sc.WeakLocals.Count > 0) {
+                key = key + "W:";
+                for (int i = sc.WeakLocals.Count - 1; i >= 0; i = i - 1) {
+                    key = key + Convert.ToString(sc.WeakLocals[i]) + ",";
+                }
+            }
+        }
+
+        if (this.curSharedThrowExLocal < 0) {
+            this.curSharedThrowExLocal = this.curFunc.AddTemp(this.Sema.Types.TypeObject, false, span);
+        }
+        int sharedBB = -1;
+        if (!this.curThrowCleanupBlocks.TryGetValue(key, out sharedBB)) {
+            sharedBB = this.curFunc.AddBlock();
+            this.curThrowCleanupBlocks[key] = sharedBB;
+            int prevBB = this.curBlockId;
+            this.SwitchToBlock(sharedBB);
+            this.EmitCleanupToDepth(targetDepth, -1, span);
+            this.Terminate(MirTerm.MakeThrow(this.curSharedThrowExLocal, span));
+            this.SwitchToBlock(prevBB);
+        }
+        this.Emit(MirInst.MakeCopy(this.curSharedThrowExLocal, this.Sema.Types.TypeObject, exLocal, span));
+        if (releaseOwnedTemp) {
+            this.Emit(MirInst.MakeArcOp(MirOp.Release, exLocal, exType, span));
+        }
+        this.Terminate(MirTerm.MakeGoto(sharedBB, span));
+        return true;
     }
 
     private void LowerTryStmt(int nodeId) {
@@ -1301,6 +1379,19 @@ public partial class MirLowerer {
         int mergeBB = this.curFunc.AddBlock();
         int finallyBB = n.B >= 0 ? this.curFunc.AddBlock() : mergeBB;
 
+        int effRet = this.EffectiveBodyReturnType(this.curFunc);
+        bool allowSharedFinally = n.B >= 0 && !this.IsDropStructType(effRet);
+        int finExitKind = -1;
+        int finRetVal = -1;
+        if (allowSharedFinally) {
+            finExitKind = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
+            this.Emit(MirInst.MakeConstInt(finExitKind, this.Sema.Types.TypeI32, 0L, n.Span));
+            if (effRet > 0 && effRet != this.Sema.Types.TypeVoid) {
+                finRetVal = this.curFunc.AddTemp(effRet, this.NeedsArcType(effRet), n.Span);
+                this.EmitImplicitDefaultInitInto(finRetVal, effRet, n.Span);
+            }
+        }
+
         // Enter try scope (error-return channel, zero SJLJ): bumps CoreEhTls.TryDepth
         // and branches to the try body; the unwind edge is reached by the runtime
         // reporting a pending exception, not by setjmp/longjmp.
@@ -1309,6 +1400,11 @@ public partial class MirLowerer {
         // Lower try body.
         this.SwitchToBlock(tryBodyBB);
         UnwindFrame tryFrame = new UnwindFrame(unwindBB, this.scopes.Count, frameSlotId, n.B, true);
+        if (allowSharedFinally) {
+            tryFrame.SharedFinallyBB = finallyBB;
+            tryFrame.FinExitKindLocal = finExitKind;
+            tryFrame.FinRetValLocal = finRetVal;
+        }
         if (nodeId >= 0 && n.ListLen > 0) {
             int escapes = this.exceptionHandlers.Escaping(nodeId, n);
             if ((escapes & ExceptionHandlers.DivideByZero) == 0) {
@@ -1327,6 +1423,7 @@ public partial class MirLowerer {
             this.PopScopeWithCleanup(n.Span);
         } else { this.LowerStmt(n.A); }
         this.unwindStack.RemoveAt(this.unwindStack.Count - 1);
+        bool anySharedReturn = tryFrame.UsedSharedReturn;
 
         if (!this.IsCurTerminated()) {
             this.Emit(MirInst.MakeEhPop(frameSlotId, n.Span));
@@ -1423,15 +1520,24 @@ public partial class MirLowerer {
             }
             this.Emit(MirInst.MakeEhSetCurrent(-1, cc.Span));
             this.curCatchExLocal = catchKeep;
+            UnwindFrame catchFrame = null;
             if (n.B >= 0) {
-                UnwindFrame catchFrame = new UnwindFrame(catchUnwindBB, catchScopeDepth, catchFinSlot, n.B, catchFinSlot >= 0);
+                catchFrame = new UnwindFrame(catchUnwindBB, catchScopeDepth, catchFinSlot, n.B, catchFinSlot >= 0);
                 catchFrame.CatchExLocal = prevCatchEx;
                 catchFrame.JumpDepth = this.jumpStack.Count;
+                if (allowSharedFinally) {
+                    catchFrame.SharedFinallyBB = finallyBB;
+                    catchFrame.FinExitKindLocal = finExitKind;
+                    catchFrame.FinRetValLocal = finRetVal;
+                }
                 this.unwindStack.Add(catchFrame);
             }
             this.LowerStmt(cc.C);
             if (n.B >= 0) {
                 this.unwindStack.RemoveAt(this.unwindStack.Count - 1);
+                if (catchFrame != null && catchFrame.UsedSharedReturn) {
+                    anySharedReturn = true;
+                }
             }
             this.PopScopeWithCleanup(cc.Span);
             this.curCatchExLocal = exLocal;
@@ -1522,12 +1628,33 @@ public partial class MirLowerer {
 
         this.curCatchExLocal = prevCatchEx;
 
-        // Normal finally block.
+        // Normal finally block (shared by fallthrough and `return` exits when allowSharedFinally).
         if (n.B >= 0) {
             this.SwitchToBlock(finallyBB);
+            int retKeepMark = -1;
+            if (anySharedReturn && finRetVal >= 0 && this.curFunc.Locals[finRetVal].NeedsArc) {
+                retKeepMark = this.pendingExceptionKeeps.Count;
+                PendingExceptionKeep rk = new PendingExceptionKeep(this.curFunc, finRetVal, this.unwindStack.Count, this.scopes.Count);
+                rk.IsReturnValue = true;
+                this.pendingExceptionKeeps.Add(rk);
+            }
             this.LowerFinallyBody(n.B);
+            if (retKeepMark >= 0) {
+                this.DropPendingExceptionKeeps(retKeepMark);
+            }
             if (!this.IsCurTerminated()) {
-                this.Terminate(MirTerm.MakeGoto(mergeBB, n.Span));
+                if (anySharedReturn) {
+                    int zero = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
+                    this.Emit(MirInst.MakeConstInt(zero, this.Sema.Types.TypeI32, 0L, n.Span));
+                    int isRet = this.AllocTemp(this.Sema.Types.TypeBool, n.Span);
+                    this.Emit(MirInst.MakeCmp(isRet, this.Sema.Types.TypeBool, TokenKind.BangEq, finExitKind, zero, MirInstFlags.None(), n.Span));
+                    int finRetBB = this.curFunc.AddBlock();
+                    this.Terminate(MirTerm.MakeBranch(isRet, finRetBB, mergeBB, n.Span));
+                    this.SwitchToBlock(finRetBB);
+                    this.EmitReturnTail(finRetVal, n.Span);
+                } else {
+                    this.Terminate(MirTerm.MakeGoto(mergeBB, n.Span));
+                }
             }
         }
 

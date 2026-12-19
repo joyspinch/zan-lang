@@ -264,7 +264,10 @@ public partial class MirCodegen {
             if (passPipeline.Length > 0) {
                 LlvmLib.ApplyCommandLineOptionsOnce(this.opts.LlvmCommandLineFlags());
             }
-            if (hasObj && !hasIr && !hasBc && this.opts.CodegenUnits != 1) {
+            string cgManifestPath = Environment.GetEnvironmentVariable("ZAN_CODEGEN_MANIFEST_JSON");
+            bool hasCgManifest = cgManifestPath != null && cgManifestPath.Length > 0 &&
+                !this.opts.EmitLib && this.mir.EntryFuncId >= 0;
+            if (hasObj && !hasIr && !hasBc && !hasCgManifest && this.opts.CodegenUnits != 1) {
                 int unitRc = 0;
                 int unit = this.TryForkCodegenUnits(out unitRc);
                 if (unit == -1) {
@@ -285,6 +288,9 @@ public partial class MirCodegen {
                 return false;
             }
             double msBodies = profCg ? Stopwatch.GetElapsedTimeMilliseconds(tCg0) : 0.0;
+            if (hasCgManifest) {
+                this.EmitCodegenManifest(cgManifestPath);
+            }
             this.ApplyPerFunctionSections();
             this.ApplySanitizerAttributes();
             this.EmitPgoProfileFilename();
@@ -307,7 +313,7 @@ public partial class MirCodegen {
             string earlyPasses = Environment.GetEnvironmentVariable("ZAN_EARLY_PASSES");
             string dumpOptIr = Environment.GetEnvironmentVariable("ZAN_DUMP_OPT_IR");
             string singleUnitKey = "";
-            if (hasObj && !hasIr && !hasBc && !this.opts.IsLtoEnabled() &&
+            if (hasObj && !hasIr && !hasBc && !hasCgManifest && !this.opts.IsLtoEnabled() &&
                 this.opts.CacheDir != null && this.opts.CacheDir.Length > 0 &&
                 (dumpOptIr == null || dumpOptIr.Length == 0)) {
                 string envFlags = Environment.GetEnvironmentVariable("ZAN_LLVM_FLAGS");
@@ -700,6 +706,63 @@ public partial class MirCodegen {
         }
     }
 
+    private void EmitCodegenManifest(string path) {
+        if (path == null || path.Length == 0 || this.funcDecls == null || this.mir == null) {
+            return;
+        }
+        if (LlvmLib.FnIsDeclaration == 0 || LlvmLib.FnGetFirstBasicBlock == 0 || LlvmLib.FnGetNextBasicBlock == 0 ||
+            LlvmLib.FnGetFirstInstruction == 0 || LlvmLib.FnGetNextInstruction == 0) {
+            return;
+        }
+        List<string> entries = new List<string>();
+        int count = this.funcDecls.Count;
+        for (int f = 0; f < count; f = f + 1) {
+            FuncDeclInfo decl = this.funcDecls[f];
+            MirFunc fn = this.mir.Funcs[f];
+            if (decl == null || fn == null || decl.FnVal == 0 || fn.IsPruned || fn.IsExtern) {
+                continue;
+            }
+            if (NativeMemory.Invoke<int>(LlvmLib.FnIsDeclaration, decl.FnVal) != 0) {
+                continue;
+            }
+            int insns = 0;
+            nint bb = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstBasicBlock, decl.FnVal);
+            while (bb != 0) {
+                nint ins = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstInstruction, bb);
+                while (ins != 0) {
+                    insns = insns + 1;
+                    ins = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextInstruction, ins);
+                }
+                bb = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextBasicBlock, bb);
+            }
+            string rawName = (this.mir.Interner != null && fn.NameId > 0) ? this.mir.Interner.Get(fn.NameId) : "";
+            int resumePos = rawName.IndexOf("_async_resume_");
+            string kind = "func";
+            string dispName = decl.MangledName != null ? decl.MangledName : rawName;
+            if (resumePos > 0) {
+                kind = "async-resume";
+                string baseMethod = rawName.Substring(0, resumePos);
+                string ownerPrefix = "";
+                if (fn.OwnerTypeSymId > 0 && this.mir.Symbols != null && this.mir.Interner != null) {
+                    Symbol osym = this.mir.Symbols.GetSymbol(fn.OwnerTypeSymId);
+                    if (osym.IsValid() && osym.NameId > 0) {
+                        ownerPrefix = this.mir.Interner.Get(osym.NameId) + "_";
+                    }
+                }
+                dispName = ownerPrefix + baseMethod + "$resume";
+            }
+            string escName = MirCodegen.EscapeJsonStr(dispName);
+            entries.Add("{\"name\":\"" + escName + "\",\"kind\":\"" + kind + "\",\"insns\":" + Convert.ToString(insns) + "}");
+        }
+        string json = "{\"schema\":\"zan-cg-manifest-v1\",\"functions\":[" + string.Join(",", entries) + "]}\n";
+        File.WriteAllText(path, json);
+    }
+
+    private static string EscapeJsonStr(string s) {
+        if (s == null || s.Length == 0) { return ""; }
+        return s.Replace("\\", "\\\\").Replace("\"", "\\\"");
+    }
+
     private void EmitPgoProfileFilename() {
         if (this.opts == null || !this.opts.PgoGenerate ||
             this.opts.PgoGeneratePath == null || this.opts.PgoGeneratePath.Length == 0) {
@@ -805,6 +868,8 @@ public partial class MirCodegen {
         this.curUsesErrOut = false;
         this.curErrOutParamIdx = -1;
         this.curEhPropBb = 0;
+        this.curEhCleanupBbIds.Clear();
+        this.curEhCleanupChain.Clear();
         this.curLlvmFn = 0;
     }
 
@@ -821,6 +886,8 @@ public partial class MirCodegen {
         this.curUsesErrOut = decl.UsesErrOut;
         this.curErrOutParamIdx = decl.UsesErrOut ? decl.ParamTypeIds.Count : -1;
         this.curEhPropBb = 0;
+        this.curEhCleanupBbIds.Clear();
+        this.curEhCleanupChain.Clear();
         this.curBlockIdx = -1;
         if (this.curFuncIdx >= 0 && this.funcCanThrow != null && this.curFuncIdx < this.funcCanThrow.Length &&
             !this.funcCanThrow[this.curFuncIdx] && !this.IsEhRuntimeSelfFunc(this.curFuncIdx)) {

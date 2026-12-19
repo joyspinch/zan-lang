@@ -311,14 +311,29 @@ public partial class AsyncLowerPass {
             }
         }
 
-        // 4. Compute unified Task-is-Frame byte layout with liveness-based slot coloring.
+        // 4. Pin await-live/param locals with <= 16-byte alignment directly to their ZCOF
+        //    heap-frame slots (O(1) per-await IR instead of O(N) spill/reload per await).
+        //    Over-aligned (> 16B) locals keep spill/reload so stack alignment is preserved.
+        bool[] framePinned = new bool[nLocals];
+        for (int l = 0; l < nLocals; l = l + 1) {
+            if (addrTaken[l]) {
+                framePinned[l] = true;
+            } else if (needsSlot[l]) {
+                int al = MirGenericBuilder.ComputeTypeAlign(mod, fn.Locals[l].TypeId, ptrSize);
+                if (al <= 16) {
+                    framePinned[l] = true;
+                }
+            }
+        }
+
+        // Compute unified Task-is-Frame byte layout.
         AsyncFrameLayout layout = AsyncLowerPass.ComputeFrameLayout(
-            mod, fn, needsSlot, liveAcross, syncPrefix, addrTaken, sites.Count, origEhCount, ptrSize
+            mod, fn, needsSlot, liveAcross, syncPrefix, framePinned, sites.Count, origEhCount, ptrSize
         );
 
         // 5. Build the `<fn>$resume(Task frame)` state-machine function.
         int resumeFuncId = AsyncLowerPass.BuildResumeFunc(
-            mod, fn, sites, liveAcross, ownedAcross, syncPrefix, addrTaken, layout, origEhCount
+            mod, fn, sites, liveAcross, ownedAcross, syncPrefix, framePinned, layout, origEhCount
         );
 
         // 6. Populate the pre-allocated deferred launcher (`<fn>$defer`) if needed.
@@ -408,6 +423,61 @@ public partial class AsyncLowerPass {
         return pollBb;
     }
 
+    private static bool CanReachBlock(MirFunc fn, int startBb, int goalBb, int origCount) {
+        if (startBb < 0 || startBb >= origCount || goalBb < 0 || goalBb >= origCount) { return false; }
+        if (startBb == goalBb) { return true; }
+        bool[] vis = new bool[origCount];
+        List<int> queue = new List<int>();
+        vis[startBb] = true;
+        queue.Add(startBb);
+        for (int q = 0; q < queue.Count; q = q + 1) {
+            int cur = queue[q];
+            MirBlock blk = fn.Blocks[cur];
+            if (!blk.HasTerminator) { continue; }
+            MirTerm t = blk.Term;
+            switch (t.Kind) {
+                case MirTermKind.Goto:
+                    if (t.TargetA == goalBb) { return true; }
+                    if (t.TargetA >= 0 && t.TargetA < origCount && !vis[t.TargetA]) {
+                        vis[t.TargetA] = true;
+                        queue.Add(t.TargetA);
+                    }
+                    break;
+                case MirTermKind.Branch:
+                case MirTermKind.Invoke:
+                case MirTermKind.TryEnter:
+                    if (t.TargetA == goalBb || t.TargetB == goalBb) { return true; }
+                    if (t.TargetA >= 0 && t.TargetA < origCount && !vis[t.TargetA]) {
+                        vis[t.TargetA] = true;
+                        queue.Add(t.TargetA);
+                    }
+                    if (t.TargetB >= 0 && t.TargetB < origCount && !vis[t.TargetB]) {
+                        vis[t.TargetB] = true;
+                        queue.Add(t.TargetB);
+                    }
+                    break;
+                case MirTermKind.Switch:
+                    if (t.TargetA == goalBb) { return true; }
+                    if (t.TargetA >= 0 && t.TargetA < origCount && !vis[t.TargetA]) {
+                        vis[t.TargetA] = true;
+                        queue.Add(t.TargetA);
+                    }
+                    for (int c = 0; c < t.CaseLen; c = c + 1) {
+                        int sb = fn.SwitchCases[t.CaseStart + c].TargetBlock;
+                        if (sb == goalBb) { return true; }
+                        if (sb >= 0 && sb < origCount && !vis[sb]) {
+                            vis[sb] = true;
+                            queue.Add(sb);
+                        }
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+        return false;
+    }
+
     private static void InsertPreemptBackedges(MirModule mod, MirFunc fn) {
         int origCount = fn.Blocks.Count;
         if (origCount <= 1) { return; }
@@ -415,18 +485,19 @@ public partial class AsyncLowerPass {
             MirBlock blk = fn.Blocks[b];
             if (!blk.HasTerminator) { continue; }
             MirTerm term = blk.Term;
-            if (term.Kind == MirTermKind.Goto && term.TargetA >= 0 && term.TargetA <= b) {
+            if (term.Kind == MirTermKind.Goto && term.TargetA >= 0 && term.TargetA <= b &&
+                AsyncLowerPass.CanReachBlock(fn, term.TargetA, b, origCount)) {
                 int pollBb = AsyncLowerPass.EmitPreemptEdgeBlock(mod, fn, term.TargetA, term.Span);
                 blk.Term = MirTerm.MakeGoto(pollBb, term.Span);
             } else if (term.Kind == MirTermKind.Branch) {
                 int tA = term.TargetA;
                 int tB = term.TargetB;
                 bool changed = false;
-                if (tA >= 0 && tA <= b) {
+                if (tA >= 0 && tA <= b && AsyncLowerPass.CanReachBlock(fn, tA, b, origCount)) {
                     tA = AsyncLowerPass.EmitPreemptEdgeBlock(mod, fn, tA, term.Span);
                     changed = true;
                 }
-                if (tB >= 0 && tB <= b) {
+                if (tB >= 0 && tB <= b && AsyncLowerPass.CanReachBlock(fn, tB, b, origCount)) {
                     tB = AsyncLowerPass.EmitPreemptEdgeBlock(mod, fn, tB, term.Span);
                     changed = true;
                 }
