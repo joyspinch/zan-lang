@@ -182,7 +182,7 @@ export function useZanFilterBar(options: UseZanFilterBarOptions) {
     try {
       const res = await optionsAsync(options.isLocal(), url, {}, signal);
       if (signal.aborted || res.error) return;
-      const list = res.data?.data ?? res.data;
+      const list = Array.isArray(res.data) ? res.data : res.data?.data;
       if (Array.isArray(list)) sources.set(url, list.filter(Boolean));
     } finally {
       if (!signal.aborted) pending.delete(url);
