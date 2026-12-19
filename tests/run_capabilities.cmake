@@ -179,4 +179,24 @@ if("${log}" MATCHES "S0133")
   message(FATAL_ERROR "[S7] buffer_pure_proj must not emit S0133:\n${log}")
 endif()
 
+# 10. A non-stdlib package calling NativeMemory.Copy directly must NOT poison
+#     the shared stdlib NativeMemory.Copy method and transitively infect an
+#     unrelated pure package calling System.Buffer.CopyString / Array.Copy.
+set(_buf_poison_dir "${CAP_DIR}/buffer_no_stdlib_poison")
+execute_process(
+  COMMAND "${ZANC2}"
+          "${_buf_poison_dir}/pure_pkg/PureHelper.zan"
+          "${_buf_poison_dir}/raw_pkg/RawHelper.zan"
+          "${_buf_poison_dir}/Main.zan"
+          --auto-stdlib --check-capabilities --check-only
+  WORKING_DIRECTORY "${_buf_poison_dir}"
+  RESULT_VARIABLE rc OUTPUT_VARIABLE outp ERROR_VARIABLE errp TIMEOUT 300)
+set(log "${outp}\n${errp}")
+if(NOT "${rc}" STREQUAL "0")
+  message(FATAL_ERROR "[S7] buffer_no_stdlib_poison --check-capabilities failed (rc=${rc}):\n${log}")
+endif()
+if("${log}" MATCHES "S0133")
+  message(FATAL_ERROR "[S7] buffer_no_stdlib_poison must not emit S0133:\n${log}")
+endif()
+
 message(STATUS "S7 capability manifest inference & --publish gate verified")
