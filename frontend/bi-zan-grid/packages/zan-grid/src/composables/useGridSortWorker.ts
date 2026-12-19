@@ -1,4 +1,4 @@
-import { computed, onScopeDispose, ref, shallowRef, type ComputedRef, type ShallowRef } from 'vue'
+import { computed, onScopeDispose, ref, shallowRef, type ShallowRef } from 'vue'
 import type { ColumnDef, SortModelItem } from '../types'
 import { buildClientSortWorkerRequest, resolveClientSortWorkerRows } from '../utils/clientPipeline'
 import SortWorker from '../workers/sortWorker?worker&inline'
@@ -10,147 +10,95 @@ export interface UseGridSortWorkerOptions {
   threshold?: number
 }
 
+interface SortInput {
+  rows: any[]
+  sorts: SortModelItem[]
+  columns: ColumnDef[]
+}
+
 export function useGridSortWorker(options: UseGridSortWorkerOptions) {
   const threshold = options.threshold ?? 50000
 
-  const sortWorkerState = ref({
-    running: false,
-    fallback: false,
-    token: 0
-  })
-  const sortedRowsState = shallowRef<any[] | null>(null)
-  const sortWorkerErrorCount = ref(0)
-  const sortWorkerRowsSnapshot = shallowRef<{ token: number; rows: any[] } | null>(null)
-  let sortWorker: Worker | null = null
+  const sortWorkerState = ref({ running: false, fallback: false })
+  const completed = shallowRef<{ input: SortInput; rows: any[] } | null>(null)
+  const shouldUseSortWorker = computed(() =>
+    options.getRowModelType() !== 'server' && !options.isPivotMode() && options.localRows.value.length >= threshold
+  )
 
-  const shouldUseSortWorker = computed(() => {
-    return (
-      options.getRowModelType() !== 'server' &&
-      !options.isPivotMode() &&
-      options.localRows.value.length >= threshold
-    )
-  })
+  let worker: Worker | null = null
+  let token = 0
+  let active: SortInput | null = null
+  let pending: SortInput | null = null
 
-  const terminateSortWorker = () => {
-    if (sortWorker) {
-      sortWorker.terminate()
-      sortWorker = null
-    }
-    sortWorkerRowsSnapshot.value = null
+  // Synchronous API reads can precede Vue's batched watcher for the next input.
+  const getWorkerRows = (rows: any[], sorts: SortModelItem[], columns: ColumnDef[]) => {
+    const result = completed.value
+    const input = result?.input
+    return input && input.rows === rows && input.sorts === sorts && input.columns === columns ? result.rows : null
   }
 
-  const ensureSortWorker = (): Worker | null => {
-    if (typeof Worker === 'undefined') {
-      return null
+  const stop = () => {
+    if (worker) {
+      worker.onmessage = null
+      worker.onerror = null
+      worker.terminate()
+      worker = null
     }
-
-    if (sortWorker) {
-      return sortWorker
-    }
-
-    try {
-      sortWorker = new SortWorker()
-      sortWorker.onmessage = (event: MessageEvent<{ token: number; indices: number[] }>) => {
-        const payload = event.data
-        if (!payload || payload.token !== sortWorkerState.value.token) {
-          return
-        }
-
-        const snapshot = sortWorkerRowsSnapshot.value
-        if (!snapshot || snapshot.token !== payload.token || !Array.isArray(payload.indices)) {
-          sortedRowsState.value = null
-        } else {
-          sortedRowsState.value = resolveClientSortWorkerRows(snapshot.rows, payload.indices)
-        }
-
-        sortWorkerRowsSnapshot.value = null
-        sortWorkerState.value = {
-          ...sortWorkerState.value,
-          running: false
-        }
-      }
-
-      sortWorker.onerror = () => {
-        sortWorkerErrorCount.value += 1
-        sortWorkerState.value = {
-          ...sortWorkerState.value,
-          running: false,
-          fallback: true
-        }
-        sortedRowsState.value = null
-        terminateSortWorker()
-      }
-
-      return sortWorker
-    } catch {
-      sortWorkerState.value = {
-        ...sortWorkerState.value,
-        fallback: true
-      }
-      return null
-    }
+    pending = null
+    active = null
+    completed.value = null
+    sortWorkerState.value.running = false
   }
 
-  const startWorkerSortIfNeeded = (
-    quickFilteredRows: any[],
-    sorts: SortModelItem[],
-    columns: ColumnDef[]
-  ) => {
-    if (!shouldUseSortWorker.value || sortWorkerState.value.fallback || sorts.length === 0) {
+  const fallback = () => {
+    stop()
+    sortWorkerState.value.fallback = true
+  }
+
+  const receive = ({ data }: MessageEvent<{ token: number; indices: number[] }>) => {
+    if (!active || data?.token !== token) return
+    const input = active
+    active = null
+    if (pending) {
+      const next = pending
+      pending = null
+      startWorkerSortIfNeeded(next.rows, next.sorts, next.columns)
       return
     }
-
-    const worker = ensureSortWorker()
-    if (!worker) {
-      sortWorkerState.value = {
-        ...sortWorkerState.value,
-        fallback: true
-      }
+    const rows = resolveClientSortWorkerRows(input.rows, data.indices)
+    if (!rows || rows.length !== input.rows.length) {
+      fallback()
       return
     }
+    completed.value = { input, rows }
+    sortWorkerState.value.running = false
+  }
 
-    const nextToken = sortWorkerState.value.token + 1
-    sortWorkerState.value = {
-      ...sortWorkerState.value,
-      running: true,
-      token: nextToken
+  const startWorkerSortIfNeeded = (rows: any[], sorts: SortModelItem[], columns: ColumnDef[]) => {
+    if (!shouldUseSortWorker.value || !sorts.length || sortWorkerState.value.fallback) {
+      stop()
+      return
     }
-
-    const workerRequest = buildClientSortWorkerRequest(quickFilteredRows, sorts, columns)
-
-    sortWorkerRowsSnapshot.value = {
-      token: nextToken,
-      rows: quickFilteredRows
+    completed.value = null
+    if (active) {
+      // Delay projection and structured cloning until the worker can consume the latest request.
+      pending = { rows, sorts, columns }
+      return
     }
-
     try {
-      worker.postMessage({
-        token: nextToken,
-        rows: workerRequest.rows,
-        sortModel: workerRequest.sortModel,
-        columns: workerRequest.columns
-      })
-    } catch {
-      sortWorkerErrorCount.value += 1
-      sortWorkerRowsSnapshot.value = null
-      sortWorkerState.value = {
-        ...sortWorkerState.value,
-        running: false,
-        fallback: true
+      if (!worker) {
+        worker = new SortWorker()
+        worker.onmessage = receive
+        worker.onerror = fallback
       }
+      active = { rows, sorts, columns }
+      sortWorkerState.value.running = true
+      worker.postMessage({ token: ++token, ...buildClientSortWorkerRequest(rows, sorts, columns) })
+    } catch {
+      fallback()
     }
   }
 
-  onScopeDispose(terminateSortWorker)
-
-  return {
-    sortWorkerState,
-    sortedRowsState,
-    sortWorkerErrorCount,
-    sortWorkerRowsSnapshot,
-    shouldUseSortWorker,
-    ensureSortWorker,
-    startWorkerSortIfNeeded,
-    terminateSortWorker
-  }
+  onScopeDispose(stop)
+  return { sortWorkerState, getWorkerRows, shouldUseSortWorker, startWorkerSortIfNeeded }
 }

@@ -489,6 +489,62 @@ test.describe('grid ui regression', () => {
     await expect(statusBar).toContainText('显示: 100000')
   })
 
+  test('client worker shows the latest sort and filter after consecutive changes on 50k rows', async ({ page }) => {
+    await page.goto('/')
+    await page.getByTestId('mode-3k').click()
+    await expect(page.getByTestId('demo-row-count')).toContainText('3000')
+    await setDemoRowGroupFields(page, [])
+    const running = await page.evaluate(async () => {
+      const api = (window as any).__zanGridApiRef.value
+      api.setRows(Array.from({ length: 50000 }, (_, i) => ({
+        id: i + 1, name: `record-${i + 1}`, country: i % 2 ? 'US' : 'CN'
+      })))
+      api.setSortModel([{ field: 'id', sort: 'asc' }])
+      await Promise.resolve()
+      api.setQuickFilter('CN')
+      await Promise.resolve()
+      api.applyState({ sortModel: [{ field: 'id', sort: 'desc' }] })
+      await Promise.resolve()
+      return document.querySelector('.zan-grid-status-bar')?.textContent
+    })
+    expect(running).toContain('排序中')
+    const grid = getMainGrid(page)
+    const status = grid.locator('.zan-grid-status-bar')
+    await expect(status).toContainText('显示: 25000')
+    await expect(status).not.toContainText('排序')
+    const names = grid.locator('td[data-field="name"]')
+    await expect(names.first()).toContainText('record-49999')
+    await expect(names.nth(1)).toContainText('record-49997')
+    await page.evaluate(() => (window as any).__zanGridApiRef.value.setRows([{ id: 1, name: 'current', country: 'CN' }]))
+    await expect(names.first()).toContainText('current')
+    await expect(status).toContainText('显示: 1')
+  })
+
+  test('server state restore reads only the final query and keeps the restored selection', async ({ page }) => {
+    await page.goto('/')
+    await page.getByTestId('mode-100k').click()
+    await expect(page.locator('.zan-grid-status-bar')).toContainText('显示: 100000')
+    await page.clock.install()
+    const query = {
+      sortModel: [{ field: 'id', sort: 'desc' }],
+      filterModel: [{ field: 'country', type: 'text', value: 'CN' }],
+      quickFilterText: 'Alice'
+    }
+    await page.evaluate(state => {
+      const api = (window as any).__zanGridApiRef.value
+      const reads: unknown[] = (window as any).gridReads = []
+      api.$props.serverDatasource.getRows = ({ startRow, sortModel, filterModel, quickFilterText }: any) => {
+        reads.push({ startRow, sortModel, filterModel, quickFilterText })
+        return { rows: [{ id: 7, name: 'Alice', country: 'CN' }], totalRows: 1 }
+      }
+      api.applyState({ ...state, selection: { selectedRowIds: [7] } })
+    }, query)
+    await page.clock.runFor(300)
+    await expect(getMainGrid(page).locator('td[data-field="name"]').first()).toContainText('Alice')
+    expect(await page.evaluate(() => (window as any).gridReads)).toEqual([{ startRow: 0, ...query }])
+    expect(await page.evaluate(() => (window as any).__zanGridApiRef.value.getSelectedRowCount())).toBe(1)
+  })
+
   test('100k mode header select all targets the full server result set', async ({ page }) => {
     await page.goto('/')
 

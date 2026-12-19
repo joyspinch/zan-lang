@@ -14,7 +14,6 @@ function createEditor(rows: Array<{ id: string | number } & Record<string, unkno
     getRenderColumns: () => [],
     getProcessedRows: () => localRows.value,
     setActiveCell: vi.fn(),
-    clearSortedRowsState: vi.fn(),
     isStructuralColumn: () => false,
     resolveRowId: row => row.id,
     evaluateDiffRows: (_, next) => next,

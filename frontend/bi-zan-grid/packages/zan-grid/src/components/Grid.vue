@@ -1814,12 +1814,10 @@ import {
   toggleGridSortModelField
 } from '../utils/sort'
 import {
-  buildClientSortWorkerRequest,
   getClientPipelineQuickFilterFields,
   hasActiveClientPipelineFilter,
   resolveGridProcessedRows,
   resolveClientSortedRows,
-  resolveClientSortWorkerRows,
   runClientRowStructurePipeline,
   runClientFilterPipeline
 } from '../utils/clientPipeline'
@@ -1939,7 +1937,6 @@ const props = withDefaults(defineProps<{
   limitCellRenderersToViewport: true,
   rowModelType: 'client',
   serverBlockSize: 500,
-  serverRowCount: 0,
   toolbar: true,
   sideBar: true,
   statusBar: false,
@@ -2179,7 +2176,6 @@ const {
   getProcessedRows: () => processedRows.value,
   setActiveCell: (cell) => { activeCell.value = cell },
   onRestoreCellFocus: (rowId, field) => { focusGridCellElement(rowId, field) },
-  clearSortedRowsState: () => { sortedRowsState.value = null },
   isStructuralColumn: (col) => isStructuralColumn(col),
   resolveRowId,
   evaluateDiffRows,
@@ -2251,7 +2247,6 @@ const {
   isCellInSelectedRange,
   isCellRangeAnchor,
   isCellRangeHandle,
-  removeFillHandleListeners,
   beginFillHandleDrag,
   resolveRangeRowByIndex,
   getSelectedRangeMatrices,
@@ -2311,46 +2306,34 @@ let pendingBodyScrollTop = 0
 let pendingBodyScrollLeft = 0
 let cellRendererScrollIdleTimer: ReturnType<typeof setTimeout> | null = null
 let headerScrollFrameId: number | null = null
-let bodyHeaderSyncFrameId: number | null = null
 let syncingHeaderFromBody = false
-let syncingBodyFromHeader = false
 let scrollbarMeasureFrameId: number | null = null
 let bodyResizeObserver: ResizeObserver | null = null
 let clampScrollFrameId: number | null = null
 
-const WORKER_SORT_THRESHOLD = 50000
 const {
   sortWorkerState,
-  sortedRowsState,
-  sortWorkerErrorCount,
-  sortWorkerRowsSnapshot,
+  getWorkerRows,
   shouldUseSortWorker,
-  startWorkerSortIfNeeded,
-  terminateSortWorker
+  startWorkerSortIfNeeded
 } = useGridSortWorker({
   getRowModelType: () => props.rowModelType,
   isPivotMode: () => isPivotMode.value,
-  localRows,
-  threshold: WORKER_SORT_THRESHOLD
+  localRows
 })
 
 const {
   serverBlockCache,
-  serverBlockLoading,
   serverRowCount,
-  serverEditedCellMap,
   serverSummaryValues,
   serverSummaryScope,
   serverBlockSize,
-  bumpServerRequestVersion,
+  resetServerEdits,
   getLoadedServerRowEntries,
   getLoadedServerRows,
-  hasActiveServerQueryConstraints,
-  clearServerBlockCache,
   refreshServerData,
   areAllServerRowsLoaded,
   replaceLoadedServerRows,
-  setServerEditedRowValues,
   deleteServerEditedRowValues,
   queueServerRefreshAfterMutation,
   loadServerBlock,
@@ -2364,7 +2347,6 @@ const {
   getServerRowCountProp: () => props.serverRowCount,
   sortModel,
   filterModel,
-  quickFilterText,
   quickFilterAppliedText,
   getActiveSummaryFields: () => activeSummaryFields.value,
   resolveRowId,
@@ -2612,7 +2594,6 @@ const canUseClientPivot = computed(() => {
 })
 
 const resetClientStructureViewState = () => {
-  sortedRowsState.value = null
   editingCell.value = null
   activeCell.value = null
   if (hasGridCellRangeSelectionState(cellRangeSelections.value, cellRangeSelection.value)) {
@@ -3081,7 +3062,6 @@ const resetAdvancedFilterDraft = () => {
 
 const setAdvancedFilterModelInternal = (model: GridAdvancedFilterModel) => {
   advancedFilterModel.value = cloneAdvancedFilterModel(model)
-  sortedRowsState.value = null
   currentPage.value = 1
 }
 
@@ -3730,17 +3710,8 @@ const syncBodyScrollLeft = (scrollLeft: number) => {
   if (Math.abs(body.scrollLeft - scrollLeft) <= 1) {
     return
   }
-  syncingBodyFromHeader = true
-  markCellRendererScrollActive()
   body.scrollLeft = scrollLeft
   handleBodyScroll(new Event('scroll'))
-  if (bodyHeaderSyncFrameId !== null) {
-    cancelAnimationFrame(bodyHeaderSyncFrameId)
-  }
-  bodyHeaderSyncFrameId = requestAnimationFrame(() => {
-    bodyHeaderSyncFrameId = null
-    syncingBodyFromHeader = false
-  })
 }
 
 const clampBodyScrollPosition = () => {
@@ -3877,7 +3848,7 @@ const baseClientRows = computed<any[]>((): any[] => {
     columns: pipelineColumns.value,
     sortModel: sortModel.value,
     useWorkerSort: shouldUseSortWorker.value && !sortWorkerState.value.fallback,
-    workerRows: sortedRowsState.value
+    workerRows: getWorkerRows(quickFilteredClientRows.value, sortModel.value, pipelineColumns.value)
   })
 })
 
@@ -4359,9 +4330,10 @@ watch(() => props.columnLayout, layout => {
 })
 
 watch(
-  () => props.rows,
-  (nextRows) => {
-    if (props.rowModelType === 'server') {
+  [() => props.rows, () => props.rowModelType],
+  ([nextRows, mode]) => {
+    if (mode === 'server') {
+      lastEmittedRowsSnapshot = null
       localRows.value = []
       return
     }
@@ -4373,11 +4345,6 @@ watch(
     lastEmittedRowsSnapshot = null
 
     localRows.value = evaluateRows(cloneGridRows(nextRows))
-    sortedRowsState.value = null
-    sortWorkerState.value = {
-      ...sortWorkerState.value,
-      running: false
-    }
     initializeTreeExpansion(localRows.value)
     expandedDetailRowIds.value = new Set()
     renderedDetailRowIds.value = new Set()
@@ -4386,31 +4353,11 @@ watch(
   { immediate: true }
 )
 
-watch(
-  () => [props.rowModelType, props.serverDatasource, props.serverRowCount],
-  () => {
-    if (props.rowModelType !== 'server') {
-      return
-    }
-
-    refreshServerData()
-  },
-  { immediate: true }
-)
-
-watch(
-  () => props.serverDatasource,
-  () => {
-    serverEditedCellMap.value = new Map()
-  }
-)
+if (props.rowModelType === 'server') refreshServerData()
 
 watch(
   () => props.rowModelType,
-  (next, prev) => {
-    if (prev === 'server' && next !== 'server') {
-      serverEditedCellMap.value = new Map()
-    }
+  (next) => {
     if (next === 'server') {
       rollbackBatchEdit()
       undoStack.value = []
@@ -4469,7 +4416,6 @@ watch(
   () => props.quickFilterText,
   (text) => {
     quickFilterText.value = String(text || '')
-    sortedRowsState.value = null
   },
   { immediate: true }
 )
@@ -4518,52 +4464,30 @@ watch(
   { immediate: true }
 )
 
-watch(
-  quickFilterText,
-  (text) => {
-    if (quickFilterDebounceTimer) {
-      clearTimeout(quickFilterDebounceTimer)
-    }
-    quickFilterDebounceTimer = setTimeout(() => {
-      quickFilterAppliedText.value = text
-      sortedRowsState.value = null
-      currentPage.value = 1
-      if (props.rowModelType === 'server') {
-        refreshServerData()
-      }
-      quickFilterDebounceTimer = null
-    }, QUICK_FILTER_DEBOUNCE_MS)
-  }
-)
+const cancelQuickFilter = () => {
+  if (quickFilterDebounceTimer === null) return
+  clearTimeout(quickFilterDebounceTimer)
+  quickFilterDebounceTimer = null
+}
+
+const applyQuickFilterText = (text: string) => {
+  cancelQuickFilter()
+  quickFilterText.value = text
+  quickFilterAppliedText.value = text
+}
+
+watch(quickFilterText, text => {
+  cancelQuickFilter()
+  if (text === quickFilterAppliedText.value) return
+  quickFilterDebounceTimer = setTimeout(() => {
+    quickFilterDebounceTimer = null
+    setQuickFilter(text)
+  }, QUICK_FILTER_DEBOUNCE_MS)
+})
 
 watch(
-  [
-    () => quickFilteredClientRows.value,
-    () => sortModel.value,
-    () => pipelineColumns.value,
-    () => props.rowModelType
-  ],
-  ([rows, sorts, columns, rowModelType]) => {
-    if (rowModelType === 'server' || sorts.length === 0) {
-      sortedRowsState.value = null
-      sortWorkerState.value = {
-        ...sortWorkerState.value,
-        running: false
-      }
-      return
-    }
-
-    if (!shouldUseSortWorker.value || sortWorkerState.value.fallback) {
-      sortWorkerState.value = {
-        ...sortWorkerState.value,
-        running: false
-      }
-      return
-    }
-
-    startWorkerSortIfNeeded(rows, sorts, columns)
-  },
-  {}
+  [quickFilteredClientRows, sortModel, pipelineColumns, shouldUseSortWorker],
+  ([rows, sorts, columns]) => startWorkerSortIfNeeded(rows, sorts, columns)
 )
 
 watch(
@@ -4699,10 +4623,6 @@ onUnmounted(() => {
     cancelAnimationFrame(headerScrollFrameId)
     headerScrollFrameId = null
   }
-  if (bodyHeaderSyncFrameId !== null) {
-    cancelAnimationFrame(bodyHeaderSyncFrameId)
-    bodyHeaderSyncFrameId = null
-  }
   if (clampScrollFrameId !== null) {
     cancelAnimationFrame(clampScrollFrameId)
     clampScrollFrameId = null
@@ -4716,18 +4636,10 @@ onUnmounted(() => {
     cancelAnimationFrame(resizeFrameId)
     resizeFrameId = null
   }
-  terminateSortWorker()
-  if (quickFilterDebounceTimer) {
-    clearTimeout(quickFilterDebounceTimer)
-    quickFilterDebounceTimer = null
-  }
+  cancelQuickFilter()
   clearCellRendererScrollIdleState()
   cellRendererScrollActive.value = false
-  columnFilterDebounceTimers.forEach((timer) => clearTimeout(timer))
-  columnFilterDebounceTimers.clear()
-  sideBarConditionDebounceTimers.forEach((timer) => clearTimeout(timer))
-  sideBarConditionDebounceTimers.clear()
-  headerRowConditionFilterStateMap.value = {}
+  cancelColumnFilters()
   document.removeEventListener('click', closeHeaderMenu)
   document.removeEventListener('click', closeHeaderActionMenu)
   document.removeEventListener('click', closeContextMenu)
@@ -4738,7 +4650,6 @@ onUnmounted(() => {
   document.removeEventListener('keydown', handleGlobalKeydown)
   document.removeEventListener('mousemove', handleColumnResizeMove)
   document.removeEventListener('mousemove', extendCellRangeSelectionFromPointer)
-  removeFillHandleListeners()
   document.removeEventListener('mousemove', handlePointerRowDragMove)
   document.removeEventListener('mouseup', stopColumnResize)
   document.removeEventListener('mouseup', handlePointerRowDragEnd)
@@ -4861,9 +4772,8 @@ const hasColumnActiveFilter = (field: string) => {
   return filterModel.value.some(item => item.field === field)
 }
 
-const handleColumnTextFilter = (field: string, value: string) => {
-  filterModel.value = updateTextFilterModel(filterModel.value, field, value)
-  sortedRowsState.value = null
+const commitColumnFilters = (model: FilterModelItem[]) => {
+  filterModel.value = model
   currentPage.value = 1
   if (props.rowModelType === 'server') {
     refreshServerData()
@@ -4871,18 +4781,16 @@ const handleColumnTextFilter = (field: string, value: string) => {
   emit('filterChange', cloneFilterModelItems(filterModel.value))
 }
 
+const handleColumnTextFilter = (field: string, value: string) => {
+  commitColumnFilters(updateTextFilterModel(filterModel.value, field, value))
+}
+
 const handleColumnTextFilterConditions = (
   field: string,
   relation: HeaderMenuTextConditionRelation,
   conditions: HeaderMenuTextConditionItem[]
 ) => {
-  filterModel.value = updateTextConditionFilterModel(filterModel.value, field, relation, conditions)
-  sortedRowsState.value = null
-  currentPage.value = 1
-  if (props.rowModelType === 'server') {
-    refreshServerData()
-  }
-  emit('filterChange', cloneFilterModelItems(filterModel.value))
+  commitColumnFilters(updateTextConditionFilterModel(filterModel.value, field, relation, conditions))
 }
 
 const getHeaderMenuTextConditionPlaceholder = (column: ColumnDef | null) => {
@@ -4901,13 +4809,7 @@ const handleColumnNumberFilter = (
     clearSideBarConditionState(field)
     clearHeaderRowConditionState(field)
   }
-  filterModel.value = updateNumberFilterModel(filterModel.value, field, value, operator, secondaryValue)
-  sortedRowsState.value = null
-  currentPage.value = 1
-  if (props.rowModelType === 'server') {
-    refreshServerData()
-  }
-  emit('filterChange', cloneFilterModelItems(filterModel.value))
+  commitColumnFilters(updateNumberFilterModel(filterModel.value, field, value, operator, secondaryValue))
 }
 
 const handleColumnDateFilter = (
@@ -4921,23 +4823,11 @@ const handleColumnDateFilter = (
     clearSideBarConditionState(field)
     clearHeaderRowConditionState(field)
   }
-  filterModel.value = updateDateFilterModel(filterModel.value, field, value, operator, secondaryValue)
-  sortedRowsState.value = null
-  currentPage.value = 1
-  if (props.rowModelType === 'server') {
-    refreshServerData()
-  }
-  emit('filterChange', cloneFilterModelItems(filterModel.value))
+  commitColumnFilters(updateDateFilterModel(filterModel.value, field, value, operator, secondaryValue))
 }
 
 const applyColumnSetFilter = (field: string, values: string[]) => {
-  filterModel.value = updateSetFilterModel(filterModel.value, field, values)
-  sortedRowsState.value = null
-  currentPage.value = 1
-  if (props.rowModelType === 'server') {
-    refreshServerData()
-  }
-  emit('filterChange', cloneFilterModelItems(filterModel.value))
+  commitColumnFilters(updateSetFilterModel(filterModel.value, field, values))
 }
 
 const resolveColumnFilterInputState = (column: ColumnDef | null | undefined) => {
@@ -5059,19 +4949,27 @@ const handlePanelColumnDrop = (field: string, event: DragEvent) => {
   emitColumnLayout()
 }
 
-const clearAllFilters = () => {
+const cancelColumnFilters = () => {
   columnFilterDebounceTimers.forEach((timer) => clearTimeout(timer))
   columnFilterDebounceTimers.clear()
   sideBarConditionDebounceTimers.forEach((timer) => clearTimeout(timer))
   sideBarConditionDebounceTimers.clear()
+}
+
+const resetColumnFilterInputs = () => {
+  cancelColumnFilters()
   const clearedState = createClearedGridFilterRuntimeState()
   columnFilterInputMap.value = clearedState.columnFilterInputMap
   sideBarConditionFilterStateMap.value = clearedState.sideBarConditionFilterStateMap
   headerRowConditionFilterStateMap.value = {}
-  filterModel.value = clearedState.filterModel
+  return clearedState
+}
+
+const clearAllFilters = () => {
+  const clearedState = resetColumnFilterInputs()
   advancedFilterModel.value = clearedState.advancedFilterModel
   resetAdvancedFilterDraft()
-  emit('filterChange', [])
+  commitColumnFilters(clearedState.filterModel)
 }
 
 const rebuildFindMatches = (text: string) => {
@@ -7658,39 +7556,19 @@ const applyState = (state: Partial<GridState> | null | undefined) => {
 
   if (state.sortModel) {
     sortModel.value = cloneSortModelItems(state.sortModel)
-    sortedRowsState.value = null
-    if (props.rowModelType === 'server') {
-      refreshServerData()
-    }
   }
   if (state.filterModel) {
-    columnFilterDebounceTimers.forEach((timer) => clearTimeout(timer))
-    columnFilterDebounceTimers.clear()
-    sideBarConditionDebounceTimers.forEach((timer) => clearTimeout(timer))
-    sideBarConditionDebounceTimers.clear()
-    columnFilterInputMap.value = {}
-    sideBarConditionFilterStateMap.value = {}
-    headerRowConditionFilterStateMap.value = {}
+    resetColumnFilterInputs()
     filterModel.value = cloneFilterModelItems(state.filterModel)
-    sortedRowsState.value = null
-    if (props.rowModelType === 'server') {
-      refreshServerData()
-    }
   }
   if (Object.prototype.hasOwnProperty.call(state, 'advancedFilterModel')) {
     setAdvancedFilterModelInternal(state.advancedFilterModel || null)
   }
   if (typeof state.quickFilterText === 'string') {
-    quickFilterText.value = state.quickFilterText
-    quickFilterAppliedText.value = state.quickFilterText
-    if (quickFilterDebounceTimer) {
-      clearTimeout(quickFilterDebounceTimer)
-      quickFilterDebounceTimer = null
-    }
-    sortedRowsState.value = null
-    if (props.rowModelType === 'server') {
-      refreshServerData()
-    }
+    applyQuickFilterText(state.quickFilterText)
+  }
+  if (state.sortModel || state.filterModel || typeof state.quickFilterText === 'string') {
+    refreshServerData()
   }
   if (state.rowGroupFields || state.pivotFields) {
     applyInternalClientStructureState({
@@ -7732,8 +7610,7 @@ const applyState = (state: Partial<GridState> | null | undefined) => {
 
 const setRows = (rows: any[]) => {
   if (props.rowModelType === 'server') {
-    bumpServerRequestVersion()
-    serverEditedCellMap.value = new Map()
+    resetServerEdits()
     applyInternalClientStructureState({
       rowGroupFields: [],
       pivotFields: []
@@ -7748,7 +7625,6 @@ const setRows = (rows: any[]) => {
   }
 
   localRows.value = evaluateRows(cloneGridRows(rows))
-  sortedRowsState.value = null
   initializeTreeExpansion(localRows.value)
   expandedDetailRowIds.value = new Set()
   renderedDetailRowIds.value = new Set()
@@ -7769,7 +7645,6 @@ const refreshCells = () => {
     return
   }
   localRows.value = evaluateRows(cloneGridRows(localRows.value))
-  sortedRowsState.value = null
   emitClientRowsUpdate()
 }
 
@@ -7815,7 +7690,6 @@ const removeRow = (rowId: string | number) => {
 
   const nextRows = localRows.value.filter((row, rowIndex) => resolveRowId(row, rowIndex) !== rowId)
   localRows.value = nextRows
-  sortedRowsState.value = null
 
   emitClientRowsUpdate()
 }
@@ -7859,7 +7733,6 @@ const addRow = (data: any, index?: number) => {
     nextRows.push(nextRow)
   }
   localRows.value = nextRows
-  sortedRowsState.value = null
 
   emitClientRowsUpdate()
 }
@@ -7886,7 +7759,6 @@ const applyTransaction = (transaction: GridRowDataTransaction): GridRowTransacti
 
   const evaluatedPlan = evaluateTransactionPlanRows(plan.rows, plan.add, plan.update)
   localRows.value = evaluatedPlan.rows
-  sortedRowsState.value = null
   emitClientRowsUpdate()
   const txResult: GridRowTransactionResult = {
     add: evaluatedPlan.add,
@@ -8046,7 +7918,6 @@ const setSelectedRows = (rows: any[]) => {
 
 const setSortModel = (model: SortModelItem[]) => {
   sortModel.value = cloneSortModelItems(model)
-  sortedRowsState.value = null
   currentPage.value = 1
   if (props.rowModelType === 'server') {
     refreshServerData()
@@ -8055,20 +7926,8 @@ const setSortModel = (model: SortModelItem[]) => {
 }
 
 const setFilterModel = (model: FilterModelItem[]) => {
-  columnFilterDebounceTimers.forEach((timer) => clearTimeout(timer))
-  columnFilterDebounceTimers.clear()
-  sideBarConditionDebounceTimers.forEach((timer) => clearTimeout(timer))
-  sideBarConditionDebounceTimers.clear()
-  columnFilterInputMap.value = {}
-  sideBarConditionFilterStateMap.value = {}
-  headerRowConditionFilterStateMap.value = {}
-  filterModel.value = cloneFilterModelItems(model)
-  sortedRowsState.value = null
-  currentPage.value = 1
-  if (props.rowModelType === 'server') {
-    refreshServerData()
-  }
-  emit('filterChange', cloneFilterModelItems(filterModel.value))
+  resetColumnFilterInputs()
+  commitColumnFilters(cloneFilterModelItems(model))
 }
 
 const setAdvancedFilterModel = (model: GridAdvancedFilterModel) => {
@@ -8080,13 +7939,7 @@ const getAdvancedFilterModel = () => {
 }
 
 const setQuickFilter = (text: string) => {
-  quickFilterText.value = text
-  quickFilterAppliedText.value = text
-  sortedRowsState.value = null
-  if (quickFilterDebounceTimer) {
-    clearTimeout(quickFilterDebounceTimer)
-    quickFilterDebounceTimer = null
-  }
+  applyQuickFilterText(text)
   currentPage.value = 1
   if (props.rowModelType === 'server') {
     refreshServerData()

@@ -649,7 +649,6 @@ export const useGridRangeClipboard = (options: UseGridRangeClipboardOptions) => 
     isCellInSelectedRange,
     isCellRangeAnchor,
     isCellRangeHandle,
-    removeFillHandleListeners,
     beginFillHandleDrag,
     resolveRangeRowByIndex,
     getRangeMatrix,

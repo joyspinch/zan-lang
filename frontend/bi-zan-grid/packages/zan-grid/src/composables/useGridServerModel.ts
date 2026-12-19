@@ -1,4 +1,4 @@
-import { computed, onScopeDispose, ref, shallowRef, type Ref } from 'vue'
+import { computed, onScopeDispose, ref, shallowRef, watch, type Ref } from 'vue'
 import { cloneFilterModelItems } from '../utils/filter'
 import { clearFormulaField } from '../utils/formula'
 import { isGridLoadingRowData, isGridSyntheticRowData } from '../utils/rowKind'
@@ -24,7 +24,6 @@ export interface UseGridServerModelOptions {
   getServerRowCountProp: () => number | undefined
   sortModel: Ref<SortModelItem[]>
   filterModel: Ref<FilterModelItem[]>
-  quickFilterText: Ref<string>
   quickFilterAppliedText: Ref<string>
   getActiveSummaryFields: () => GridActiveSummaryField[]
   resolveRowId: (row: any, fallbackIndex: number) => string | number
@@ -40,20 +39,22 @@ export const useGridServerModel = (options: UseGridServerModelOptions) => {
   const serverBlockCache = shallowRef<Map<number, any[]>>(new Map())
   const serverBlockLoading = ref<Set<number>>(new Set())
   const serverRowCount = ref(0)
-  const serverEditedCellMap = ref<Map<string, Record<string, any>>>(new Map())
-  let serverRequestVersion = 0
+  const serverEditedCellMap = new Map<string | number, Record<string, any>>()
   const serverSummaryValues = ref<Record<string, string | number | null>>({})
   const serverSummaryScope = ref<'full' | 'loaded'>('loaded')
-  let pendingServerMutationCount = 0
-  let serverMutationRefreshScheduled = false
-  let queuedServerMutationRefreshOptions: ServerSideRefreshOptions | null = null
+  const createMutationBatch = () => ({
+    pending: 0,
+    scheduled: false,
+    refresh: null as ServerSideRefreshOptions | null
+  })
+  let mutations = createMutationBatch()
   let disposed = false
 
   const serverBlockSize = computed(() => Math.max(50, Number(options.getServerBlockSize() || 500)))
 
-  const bumpServerRequestVersion = () => {
-    serverRequestVersion += 1
-    return serverRequestVersion
+  const resetServerEdits = () => {
+    mutations = createMutationBatch()
+    serverEditedCellMap.clear()
   }
 
   const getLoadedServerRowEntries = (): LoadedServerRowEntry[] => {
@@ -90,7 +91,7 @@ export const useGridServerModel = (options: UseGridServerModelOptions) => {
       return true
     }
 
-    return String(options.quickFilterAppliedText.value || options.quickFilterText.value || '').trim().length > 0
+    return options.quickFilterAppliedText.value.trim().length > 0
   }
 
   const clearServerBlockCache = () => {
@@ -99,7 +100,7 @@ export const useGridServerModel = (options: UseGridServerModelOptions) => {
     serverSummaryValues.value = {}
     serverSummaryScope.value = 'loaded'
     options.onResetCacheMeta()
-    if (hasActiveServerQueryConstraints()) {
+    if (options.getRowModelType() !== 'server' || hasActiveServerQueryConstraints()) {
       serverRowCount.value = 0
       return
     }
@@ -124,8 +125,14 @@ export const useGridServerModel = (options: UseGridServerModelOptions) => {
   }
 
   const areAllServerRowsLoaded = () => {
-    const loadedCount = getLoadedServerRowEntries().length
-    return serverBlockLoading.value.size === 0 && loadedCount === Math.max(0, serverRowCount.value)
+    if (serverBlockLoading.value.size) return false
+    let loadedCount = 0
+    for (const block of serverBlockCache.value.values()) {
+      for (const row of block) {
+        if (row && !isGridSyntheticRowData(row) && !isGridLoadingRowData(row)) loadedCount++
+      }
+    }
+    return loadedCount === Math.max(0, serverRowCount.value)
   }
 
   const replaceLoadedServerRows = (rows: any[]) => {
@@ -151,7 +158,7 @@ export const useGridServerModel = (options: UseGridServerModelOptions) => {
   }
 
   const applyServerEditedValuesToRow = (row: any, rowId: string | number) => {
-    const patch = serverEditedCellMap.value.get(String(rowId))
+    const patch = serverEditedCellMap.get(rowId)
     if (!patch || typeof row !== 'object' || row === null) {
       return row
     }
@@ -167,35 +174,11 @@ export const useGridServerModel = (options: UseGridServerModelOptions) => {
       return
     }
 
-    const key = String(rowId)
-    const previous = serverEditedCellMap.value.get(key) || {}
-    const next = new Map(serverEditedCellMap.value)
-    next.set(key, {
-      ...previous,
-      ...data
-    })
-    serverEditedCellMap.value = next
+    serverEditedCellMap.set(rowId, { ...serverEditedCellMap.get(rowId), ...data })
   }
 
   const deleteServerEditedRowValues = (rowId: string | number) => {
-    const key = String(rowId)
-    if (!serverEditedCellMap.value.has(key)) {
-      return
-    }
-
-    const next = new Map(serverEditedCellMap.value)
-    next.delete(key)
-    serverEditedCellMap.value = next
-  }
-
-  const setServerBlockLoading = (blockIndex: number, loading: boolean) => {
-    const next = new Set(serverBlockLoading.value)
-    if (loading) {
-      next.add(blockIndex)
-    } else {
-      next.delete(blockIndex)
-    }
-    serverBlockLoading.value = next
+    serverEditedCellMap.delete(rowId)
   }
 
   const loadServerBlock = async (blockIndex: number) => {
@@ -206,12 +189,13 @@ export const useGridServerModel = (options: UseGridServerModelOptions) => {
     if (options.getRowModelType() !== 'server' || !datasource) {
       return
     }
-    if (serverBlockCache.value.has(blockIndex) || serverBlockLoading.value.has(blockIndex)) {
+    // A cache replacement owns a new set, even when it requests the same block.
+    const loading = serverBlockLoading.value
+    if (serverBlockCache.value.has(blockIndex) || loading.has(blockIndex)) {
       return
     }
 
-    setServerBlockLoading(blockIndex, true)
-    const version = serverRequestVersion
+    loading.add(blockIndex)
     const startRow = blockIndex * serverBlockSize.value
     const endRow = startRow + serverBlockSize.value
     const activeSummaryFields = options.getActiveSummaryFields()
@@ -227,16 +211,14 @@ export const useGridServerModel = (options: UseGridServerModelOptions) => {
         summaryFields: activeSummaryFields
       })
 
-      if (disposed || version !== serverRequestVersion) {
+      if (loading !== serverBlockLoading.value) {
         return
       }
 
       const rows = Array.isArray(result?.rows) ? result.rows : []
-      const patchedRows = options.evaluateRows(rows.map((row, rowIndex) => {
-        const fallbackIndex = startRow + rowIndex
-        const rowId = options.resolveRowId(row, fallbackIndex)
-        return applyServerEditedValuesToRow(row, rowId)
-      }))
+      const patchedRows = options.evaluateRows(serverEditedCellMap.size === 0 ? rows : rows.map((row, rowIndex) =>
+        applyServerEditedValuesToRow(row, options.resolveRowId(row, startRow + rowIndex))
+      ))
       mergeServerBlock(blockIndex, patchedRows)
 
       if (result?.summary && typeof result.summary === 'object') {
@@ -252,7 +234,7 @@ export const useGridServerModel = (options: UseGridServerModelOptions) => {
         serverSummaryScope.value = result.summaryScope === 'full' ? 'full' : 'loaded'
       }
 
-      const configuredTotal = Number(options.getServerRowCountProp() || 0)
+      const configuredTotal = Number(options.getServerRowCountProp())
       const returnedTotal = Number(result?.totalRows)
       if (!hasActiveServerQueryConstraints() && Number.isFinite(configuredTotal) && configuredTotal >= 0) {
         serverRowCount.value = configuredTotal
@@ -264,14 +246,9 @@ export const useGridServerModel = (options: UseGridServerModelOptions) => {
         serverRowCount.value = endRow + serverBlockSize.value
       }
     } catch {
-      if (disposed || version !== serverRequestVersion) {
-        return
-      }
+      // Leave failed blocks uncached so the next read can retry.
     } finally {
-      if (disposed) {
-        return
-      }
-      setServerBlockLoading(blockIndex, false)
+      loading.delete(blockIndex)
     }
   }
 
@@ -280,8 +257,7 @@ export const useGridServerModel = (options: UseGridServerModelOptions) => {
       return
     }
 
-    queuedServerMutationRefreshOptions = null
-    serverRequestVersion += 1
+    mutations.refresh = null
     clearServerBlockCache()
 
     if (refreshOptions?.resetViewport !== false) {
@@ -291,71 +267,37 @@ export const useGridServerModel = (options: UseGridServerModelOptions) => {
     void loadServerBlock(0)
   }
 
-  const mergeServerRefreshOptions = (
-    current: ServerSideRefreshOptions | null,
-    next?: ServerSideRefreshOptions
-  ): ServerSideRefreshOptions => {
-    return {
-      resetViewport: (current?.resetViewport === true) || (next?.resetViewport === true)
+  watch(
+    [options.getRowModelType, options.getServerDatasource, serverBlockSize, options.getServerRowCountProp],
+    ([mode, source], [previousMode, previousSource]) => {
+      if (mode !== previousMode || source !== previousSource) resetServerEdits()
+      if (mode === 'server') refreshServerData()
+      else if (previousMode === 'server') clearServerBlockCache()
     }
-  }
-
-  const scheduleQueuedServerMutationRefresh = () => {
-    if (serverMutationRefreshScheduled) {
-      return
-    }
-
-    serverMutationRefreshScheduled = true
-    void Promise.resolve().then(() => {
-      serverMutationRefreshScheduled = false
-
-      if (disposed || pendingServerMutationCount > 0 || !queuedServerMutationRefreshOptions) {
-        return
-      }
-
-      const refreshOptions = queuedServerMutationRefreshOptions
-      queuedServerMutationRefreshOptions = null
-      refreshServerData(refreshOptions)
-    })
-  }
-
-  const requestServerRefreshAfterMutation = (refreshOptions?: ServerSideRefreshOptions) => {
-    if (disposed) {
-      return
-    }
-    queuedServerMutationRefreshOptions = mergeServerRefreshOptions(queuedServerMutationRefreshOptions, refreshOptions)
-
-    if (pendingServerMutationCount > 0) {
-      return
-    }
-
-    scheduleQueuedServerMutationRefresh()
-  }
+  )
 
   const queueServerRefreshAfterMutation = (
     result: Promise<unknown> | unknown,
     refreshOptions?: ServerSideRefreshOptions
   ) => {
-    if (disposed) {
-      return
+    const batch = mutations
+    batch.pending++
+    const resetViewport = refreshOptions?.resetViewport === true
+    const settled = () => {
+      if (batch !== mutations || disposed) return
+      batch.pending--
+      batch.refresh = { resetViewport: resetViewport || !!batch.refresh?.resetViewport }
+      if (batch.pending || batch.scheduled) return
+      batch.scheduled = true
+      queueMicrotask(() => {
+        batch.scheduled = false
+        if (batch === mutations && !batch.pending && batch.refresh) refreshServerData(batch.refresh)
+      })
     }
-    const mergedOptions = mergeServerRefreshOptions(null, refreshOptions)
-
+    // Both successful and rejected optimistic edits need a readback.
     if (result && typeof (result as Promise<unknown>).then === 'function') {
-      pendingServerMutationCount += 1
-      void Promise.resolve(result)
-        .catch(() => undefined)
-        .finally(() => {
-          if (disposed) {
-            return
-          }
-          pendingServerMutationCount = Math.max(0, pendingServerMutationCount - 1)
-          requestServerRefreshAfterMutation(mergedOptions)
-        })
-      return
-    }
-
-    requestServerRefreshAfterMutation(mergedOptions)
+      void Promise.resolve(result).then(settled, settled)
+    } else settled()
   }
 
   const getServerRowAt = (index: number, allowFetch = true) => {
@@ -436,10 +378,7 @@ export const useGridServerModel = (options: UseGridServerModelOptions) => {
 
   onScopeDispose(() => {
     disposed = true
-    serverRequestVersion += 1
-    pendingServerMutationCount = 0
-    serverMutationRefreshScheduled = false
-    queuedServerMutationRefreshOptions = null
+    resetServerEdits()
     serverBlockLoading.value = new Set()
   })
 
@@ -447,11 +386,10 @@ export const useGridServerModel = (options: UseGridServerModelOptions) => {
     serverBlockCache,
     serverBlockLoading,
     serverRowCount,
-    serverEditedCellMap,
     serverSummaryValues,
     serverSummaryScope,
     serverBlockSize,
-    bumpServerRequestVersion,
+    resetServerEdits,
     getLoadedServerRowEntries,
     getLoadedServerRows,
     hasActiveServerQueryConstraints,
@@ -463,7 +401,6 @@ export const useGridServerModel = (options: UseGridServerModelOptions) => {
     applyServerEditedValuesToRow,
     setServerEditedRowValues,
     deleteServerEditedRowValues,
-    requestServerRefreshAfterMutation,
     queueServerRefreshAfterMutation,
     loadServerBlock,
     getServerRowAt,

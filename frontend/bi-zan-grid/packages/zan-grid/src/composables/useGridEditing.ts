@@ -47,7 +47,6 @@ export interface UseGridEditingOptions {
   getProcessedRows: () => any[]
   setActiveCell: (cell: { rowId: string | number; field: string } | null) => void
   onRestoreCellFocus?: (rowId: string | number, field: string) => void
-  clearSortedRowsState: () => void
   isStructuralColumn: (column?: ColumnDef | null) => boolean
   resolveRowId: (row: any, fallbackIndex: number) => string | number
   evaluateDiffRows: (previousRows: any[], nextRows: any[]) => any[]
@@ -312,7 +311,6 @@ export const useGridEditing = (options: UseGridEditingOptions) => {
     }
 
     options.localRows.value = options.evaluateDiffRows(options.localRows.value, result.rows)
-    options.clearSortedRowsState()
     options.emitClientRowsUpdate()
     return true
   }
@@ -366,7 +364,6 @@ export const useGridEditing = (options: UseGridEditingOptions) => {
     }
 
     options.localRows.value = options.evaluateDiffRows(options.localRows.value, result.rows)
-    options.clearSortedRowsState()
     recordEditHistory(result.changes)
     options.emitClientRowsUpdate()
     return true
@@ -405,7 +402,6 @@ export const useGridEditing = (options: UseGridEditingOptions) => {
     }
 
     options.localRows.value = options.evaluateDiffRows(options.localRows.value, result.rows)
-    options.clearSortedRowsState()
     recordEditHistory(result.changes)
     options.emitClientRowsUpdate()
   }
