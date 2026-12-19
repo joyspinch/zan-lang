@@ -70,8 +70,7 @@ struct ParJob {
     public int To;
     public int Chunk;
     public int IsRange;
-    public int NextIdx;
-    public int Pad;
+    public long NextIdx;
 }
 
 static class RtSyncThread {
@@ -89,8 +88,12 @@ static class RtSyncThread {
         nint rec = DelegateRecord(d);
         if (rec == (nint)0) return;
         nint rcPtr = rec + (nint)SyncAbi.RC_OFF;
-        if (Atomic.LoadAt<uint>(rcPtr, MemoryOrder.SeqCst) == SyncAbi.RC_IMMORTAL) return;
-        Atomic.FetchAddAt<uint>(rcPtr, 1U, MemoryOrder.SeqCst);
+        uint cur = Atomic.LoadAt<uint>(rcPtr, MemoryOrder.SeqCst);
+        while (cur != SyncAbi.RC_IMMORTAL) {
+            uint prev = Atomic.CompareExchangeAt<uint>(rcPtr, cur, cur + 1U, MemoryOrder.SeqCst, MemoryOrder.SeqCst);
+            if (prev == cur) return;
+            cur = prev;
+        }
     }
 
     [Export("zan_backend_delegate_release")]
@@ -342,7 +345,13 @@ static class RtSyncThread {
 
         ulong cur = Atomic.LoadAt<ulong>(sb + (nint)MonOff.SB_OWNER, MemoryOrder.Relaxed);
         if (cur == self) {
-            NativeMemory.Write<uint>(sb + (nint)MonOff.SB_REC, NativeMemory.Read<uint>(sb + (nint)MonOff.SB_REC) + 1U);
+            uint rec = NativeMemory.Read<uint>(sb + (nint)MonOff.SB_REC);
+            if (rec == 0xFFFFFFFFU) {
+                MonUnlock(b, fast);
+                if (excess != (nint)0) MonBlockDestroy(excess);
+                SyncPlat.RtFatal((nint)"monitor", (nint)"sync: monitor recursion overflow");
+            }
+            NativeMemory.Write<uint>(sb + (nint)MonOff.SB_REC, rec + 1U);
             MonUnlock(b, fast);
             if (excess != (nint)0) MonBlockDestroy(excess);
             return;
@@ -774,30 +783,30 @@ static class RtSyncThread {
     static void ParRunJob(nint jobPtr) {
         nint fnPtr = NativeMemory.Read<nint>(jobPtr);
         nint cloRec = NativeMemory.Read<nint>(jobPtr + (nint)8);
-        int to = NativeMemory.Read<int>(jobPtr + (nint)20);
-        int chunk = NativeMemory.Read<int>(jobPtr + (nint)24);
+        long toL = (long)NativeMemory.Read<int>(jobPtr + (nint)20);
+        long chunkL = (long)NativeMemory.Read<int>(jobPtr + (nint)24);
         int isRange = NativeMemory.Read<int>(jobPtr + (nint)28);
         nint nextPtr = jobPtr + (nint)32;
 
         while (true) {
-            int s = Atomic.FetchAddAt<int>(nextPtr, chunk, MemoryOrder.Relaxed);
-            if (s >= to) break;
-            int e = s + chunk;
-            if (e > to) e = to;
+            long sL = Atomic.FetchAddAt<long>(nextPtr, chunkL, MemoryOrder.Relaxed);
+            if (sL >= toL) break;
+            long eL = sL + chunkL;
+            if (eL > toL) eL = toL;
             if (isRange != 0) {
                 if (cloRec != (nint)0) {
-                    NativeMemory.InvokeVoidWithCC<nint, int, int>("c", fnPtr, cloRec, s, e);
+                    NativeMemory.InvokeVoidWithCC<nint, int, int>("c", fnPtr, cloRec, (int)sL, (int)eL);
                 } else {
-                    NativeMemory.InvokeVoidWithCC<int, int>("c", fnPtr, s, e);
+                    NativeMemory.InvokeVoidWithCC<int, int>("c", fnPtr, (int)sL, (int)eL);
                 }
             } else {
                 if (cloRec != (nint)0) {
-                    for (int i = s; i < e; i++) {
-                        NativeMemory.InvokeVoidWithCC<nint, int>("c", fnPtr, cloRec, i);
+                    for (long i = sL; i < eL; i++) {
+                        NativeMemory.InvokeVoidWithCC<nint, int>("c", fnPtr, cloRec, (int)i);
                     }
                 } else {
-                    for (int i = s; i < e; i++) {
-                        NativeMemory.InvokeVoidWithCC<int>("c", fnPtr, i);
+                    for (long i = sL; i < eL; i++) {
+                        NativeMemory.InvokeVoidWithCC<int>("c", fnPtr, (int)i);
                     }
                 }
             }
@@ -922,8 +931,8 @@ static class RtSyncThread {
         ParDecodeDelegate(body, out fnPtr, out cloRec);
         if (fnPtr == (nint)0) return;
 
-        int total = to - from;
-        if (ParInForGet() || total <= 1) {
+        long total = (long)to - (long)from;
+        if (ParInForGet() || total <= 1L) {
             if (isRange != 0) {
                 if (cloRec != (nint)0) {
                     NativeMemory.InvokeVoidWithCC<nint, int, int>("c", fnPtr, cloRec, from, to);
@@ -932,12 +941,12 @@ static class RtSyncThread {
                 }
             } else {
                 if (cloRec != (nint)0) {
-                    for (int i = from; i < to; i++) {
-                        NativeMemory.InvokeVoidWithCC<nint, int>("c", fnPtr, cloRec, i);
+                    for (long i = (long)from; i < (long)to; i++) {
+                        NativeMemory.InvokeVoidWithCC<nint, int>("c", fnPtr, cloRec, (int)i);
                     }
                 } else {
-                    for (int i = from; i < to; i++) {
-                        NativeMemory.InvokeVoidWithCC<int>("c", fnPtr, i);
+                    for (long i = (long)from; i < (long)to; i++) {
+                        NativeMemory.InvokeVoidWithCC<int>("c", fnPtr, (int)i);
                     }
                 }
             }
@@ -955,8 +964,10 @@ static class RtSyncThread {
 
         int nthreads = nw + 1;
         ulong denom = (ulong)(isRange != 0 ? (nthreads * 4) : (nthreads * 8));
-        int chunk = denom > 0UL ? (int)((ulong)total / denom) : 1;
-        if (chunk < 1) chunk = 1;
+        long chunkL = denom > 0UL ? (long)((ulong)total / denom) : 1L;
+        if (chunkL < 1L) chunkL = 1L;
+        if (chunkL > 0x7FFFFFFFL) chunkL = 0x7FFFFFFFL;
+        int chunk = (int)chunkL;
 
         ParJob job = new ParJob();
         job.FnPtr = fnPtr;
@@ -965,7 +976,7 @@ static class RtSyncThread {
         job.To = to;
         job.Chunk = chunk;
         job.IsRange = isRange;
-        job.NextIdx = from;
+        job.NextIdx = (long)from;
         nint jobPtr = NativeMemory.AddressOf(ref job);
 
         nint lk = NativeMemory.AddressOf(ref s_parLock);
