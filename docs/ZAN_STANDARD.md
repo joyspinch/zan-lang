@@ -29,9 +29,9 @@ AI 时代写代码的边际成本趋近于零，瓶颈转移到两处：
 
 | 档位 | 适用 | 行为 |
 |---|---|---|
-| `Learn` | 教学、脚本 | 只报错误，本标准新增检查（`S0134`/`S0136`/`S0202`–`S0204`/`W2111`/`W2201`–`W2203`/`W2205`/`W2209`–`W2216`）全部静默 |
+| `Learn` | 教学、脚本 | 只报错误，本标准新增检查（`S0134`/`S0136`/`S0202`–`S0204`/`W2111`/`W2201`–`W2205`/`W2209`–`W2216`）全部静默 |
 | `Standard` | 模板默认 | 安全/并发/泄漏问题报警告，并附 fix-it |
-| `Production` | `--publish` 强制 | 上述问题一律报错（含 `W2201`/`W2202`/`W2203` 升级为错误）；包能力必须显式声明 |
+| `Production` | `--publish` 强制 | 上述问题一律报错（含 `W2111`/`W2201`–`W2205`/`W2209` 升级为错误）；包能力必须显式声明 |
 
 新手体验与现在完全一致；严格只在发布门槛生效。
 
@@ -123,7 +123,7 @@ AI 工作循环收敛为：**改代码 → `zan check` → 应用 fix-it**。
 | 编号 | 能力 | 说明 |
 |---|---|---|
 | S10 | 泄漏门禁 | 已落地，见 docs/ZANC_CLI.md「泄漏门禁（S10）」：run_case 默认 `--check-leaks`，基线 `tests/leak_baseline.txt` 已清零（上线 12 例：7 例 Exit 误报由 S13 剔除、5 例修掉），此后泄漏一律要修 |
-| S11 | 类型图强环检查 | 已落地，见 docs/SPEC.md §6.4：W2111 报用户具体类之间的强引用环（含经集合/数组），fix-it 给回指针加 `weak`；范围限定在可静态判定的具体类型图，委托/接口/`object` 动态环留给 S12/S13，避免不可判定图引发高误报 |
+| S11 | 类型图强环检查 | 已落地，见 docs/SPEC.md §6.4：`W2111`/`W2209` 报用户具体类之间的强引用环（含经集合/数组），fix-it 给回指针加 `weak`（`Standard` 档告警、`Production`/`--publish` 档对用户代码升级为错误、`Learn` 档静默）；范围限定在可静态判定的具体类型图，委托/接口/`object` 动态环留给 S12/S13，避免不可判定图引发高误报 |
 | S12 | 事件订阅绑定订阅者生命周期 | 已落地，见 docs/SPEC.md §6.4：`+=` 目标以 this 为根时 lambda 弱捕获 this，订阅者释放即失效；其余目标保持强捕获 |
 | S13 | debug 环诊断 | 已落地，见 docs/ZANC_CLI.md §1.5：`--check-leaks` 退出报告试探删除残留对象，逐条打印孤儿环路径；`Environment.Exit` 只计孤儿环 |
 | S14 | 结构化崩溃报告 | **已落地**：`stdlib/System/Diagnostics/CrashReporter.zan`、`src/runtime/Core/CoreEh.zan`、`src/runtime/crash/rt_crash_posix.zan` 与 `rt_crash_win_{io,guard}.zan` 支持 `ZAN_CRASH_JSON=<路径>`（及 POSIX `ZAN_CRASH_FORMAT=json`），零堆分配输出 `zan-crash-v1` JSON（含信号/异常码、故障地址、调用栈、`sched_seed`、`recent_input_frames`） |
@@ -267,11 +267,10 @@ debug 下每帧检查。配合**机器人模糊测试**：无头仿真以千倍�
 
 **S28 设计结构可证（已落地）：**
 
-- 任务、AI、技能状态机以 `enum` + `switch` 表达；枚举/ADT/布尔穷尽 `switch` 检查 `W2205`（含缺失分支 fix-it）与确定性返回推导已落地（见 `src/compiler/Sema/TypeChecker.Patterns.zan`）。
+- 任务、AI、技能状态机以 `enum` + `switch` 表达；枚举/ADT/布尔穷尽 `switch` 检查 `W2205`（含缺失分支 fix-it，`Standard` 档告警、`Production`/`--publish` 档对用户代码升级为错误、`Learn` 档静默）与确定性返回推导已落地（见 `src/compiler/Sema/TypeChecker.Patterns.zan`）。
 - 配置表（`Zan.Game.Data`）类型校验与表间引用校验已落地：`TableSchema` 支持 `col:ref:target` / `col:ref?:target` 声明并通过 `TableSchema.ValidateCrossRefs` 校验物品/技能等跨表外键引用。
 
-**S29 帧预算静态检查。** `Update` / `FixedUpdate` 等每帧路径上的对象分配与高频
-引用计数增减 → 告警；可用 `[FrameHot]` 显式标注其他热路径。
+**S29 帧预算静态检查（已落地）。** `FrameHotPass`（`W2204`）检测 `[FrameHot]` 热路径上逃逸分析后仍残留的堆对象/数组/字符串拼接/闭包分配、传递分配调用及循环内 ARC 流量（`Standard` 档告警、`Production`/`--publish` 档对用户代码升级为错误、`Learn` 档静默）。
 
 ---
 
