@@ -1051,16 +1051,6 @@ function saveDetailDemoState() {
   savedDetailDemoState.value = nextState
 }
 
-const saveTreeDemoStateAfterFlush = async () => {
-  await nextTick()
-  saveTreeDemoState()
-}
-
-const saveDetailDemoStateAfterFlush = async () => {
-  await nextTick()
-  saveDetailDemoState()
-}
-
 interface ServerQueryWorkerRequest {
   token: number
   queryKey: string

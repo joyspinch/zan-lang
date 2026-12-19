@@ -1,10 +1,6 @@
 <script lang="ts" setup>
 import type {
-  BtnType,
-  ImgListType,
   PropsContentType,
-  MoveEndFn,
-  ResizeEndFn,
   LayerResizeOptions,
   LayerProps,
 } from '../types'
@@ -26,7 +22,6 @@ import {
   useSlots,
   nextTick,
   onUnmounted,
-  StyleValue,
 } from 'vue'
 import {
   nextId,
@@ -36,11 +31,8 @@ import {
   calculateArea,
   calculateOffset,
   calculateType,
-  minArea,
-  minOffset,
   updateMinArrays,
   getDrawerAnimationClass,
-  calculateDrawerArea,
   calculatePhotosArea,
   calculateNotifOffset,
   calculateSizeConstraint,

@@ -34,13 +34,6 @@ const cleanInstance = () => {
   layerInstance.splice(0, layerInstance.length);
 };
 
-// 是否存在
-const isExist = (id: any) => {
-  if (id == null) return false;
-  const key = String(id);
-  return layerInstance.some((item) => item.id === key);
-};
-
 const findById = (id: any): LayerInstanceRecord | null => {
   if (id == null) return null;
   const key = String(id);

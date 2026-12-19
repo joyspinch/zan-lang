@@ -1,4 +1,4 @@
-import { computed, getCurrentScope, onScopeDispose, ref, type Ref } from 'vue'
+import { computed, getCurrentScope, onScopeDispose, ref } from 'vue'
 import {
   buildGridCellRangeSelectionState,
   buildGridFillHandleDragTargetState,
@@ -69,7 +69,7 @@ export const useGridRangeClipboard = (options: UseGridRangeClipboardOptions) => 
   const cellRangePreserveSelectionOnDrag = ref(false)
   const suppressNextCellClickAfterRangeDrag = ref(false)
   let rangeMoved = false
-  const fillHandleDragState = ref<GridFillHandleDragState | null>(null)
+  const fillHandleDragState = ref<(GridFillHandleDragState & { originalRanges: CellRange[] }) | null>(null)
   let suppressNextCellClickTimer: number | null = null
 
   const renderColumnFields = computed(() => options.getRenderColumns().map(column => column.field))
@@ -227,7 +227,7 @@ export const useGridRangeClipboard = (options: UseGridRangeClipboardOptions) => 
       return
     }
 
-    fillHandleDragState.value = nextState
+    dragState.targetRange = nextState.targetRange
     setCellRangeSelection(nextState.targetRange)
   }
 
@@ -269,7 +269,7 @@ export const useGridRangeClipboard = (options: UseGridRangeClipboardOptions) => 
       return
     }
 
-    fillHandleDragState.value = dragState
+    fillHandleDragState.value = { ...dragState, originalRanges: cellRangeSelections.value }
     document.addEventListener('mousemove', extendFillHandleDrag)
     document.addEventListener('mouseup', finalizeFillHandleDrag)
   }
@@ -297,8 +297,8 @@ export const useGridRangeClipboard = (options: UseGridRangeClipboardOptions) => 
       return
     }
 
-    event.preventDefault()
-
+    // Cells already disable text selection in CSS. Keep native focus on mousedown
+    // so the keyboard follows the selection after clicking a toolbar or another grid.
     const dragState = buildInitialGridCellRangeDragState({
       rowIndex,
       field,
@@ -614,33 +614,34 @@ export const useGridRangeClipboard = (options: UseGridRangeClipboardOptions) => 
     clearCellRangeSelection()
   }
 
-  const dispose = () => {
+  const cancelRangeDrag = () => {
     clearSuppressNextCellClickTimer()
-    removeFillHandleListeners()
     cellRangeDragActive.value = false
     cellRangeAnchor.value = null
     cellRangePreserveSelectionOnDrag.value = false
     suppressNextCellClickAfterRangeDrag.value = false
-    fillHandleDragState.value = null
+    const fill = fillHandleDragState.value
+    if (fill) {
+      removeFillHandleListeners()
+      fillHandleDragState.value = null
+      cellRangeSelection.value = fill.sourceRange
+      cellRangeSelections.value = fill.originalRanges
+      options.emitRangeSelectionChange()
+    }
   }
 
   if (getCurrentScope()) {
-    onScopeDispose(dispose)
+    onScopeDispose(cancelRangeDrag)
   }
 
   return {
     cellRangeDragActive,
-    cellRangeAnchor,
+    cancelRangeDrag,
     cellRangeSelection,
     cellRangeSelections,
-    cellRangePreserveSelectionOnDrag,
     suppressNextCellClickAfterRangeDrag,
-    fillHandleDragState,
-    renderColumnFields,
     renderColumnFieldIndexMap,
-    normalizeCellRange,
     getActiveCellRangeSelections,
-    setCellRangeSelection,
     clearCellRangeSelection,
     beginCellRangeSelection,
     extendCellRangeSelection,
@@ -651,12 +652,10 @@ export const useGridRangeClipboard = (options: UseGridRangeClipboardOptions) => 
     isCellRangeHandle,
     beginFillHandleDrag,
     resolveRangeRowByIndex,
-    getRangeMatrix,
     getSelectedRangeMatrices,
     getSelectedRangeData,
     copyTextToClipboard,
     readClipboardText,
-    buildTabularText,
     resolveSingleCellSelectionContext,
     pasteTextToRange,
     copyCurrentSelection,

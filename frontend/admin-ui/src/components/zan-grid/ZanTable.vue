@@ -27,7 +27,7 @@ import {
   NSkeleton,
   NTag
 } from 'naive-ui';
-import { useElementSize } from '@vueuse/core';
+import { useResizeObserver } from '@vueuse/core';
 import type { ColumnDef, GridApi, GridColumnLayout, GridContextMenuContext, SortModelItem } from 'zan-grid';
 import { Grid } from 'zan-grid';
 import '@/styles/css/zan-grid.css';
@@ -114,7 +114,20 @@ const gridRef = ref<GridApi | null>(null);
 const formRef = ref<any>(null);
 const tableMainRef = ref<HTMLElement | null>(null);
 const pageRef = ref<HTMLElement | null>(null);
-const { width: pageWidth } = useElementSize(pageRef);
+const isPageActive = usePageActivity();
+const pageWidth = ref(0);
+const tableWidth = ref(0);
+const tableHeight = ref(0);
+// Keep the last visible dimensions while KeepAlive detaches the page.
+useResizeObserver(() => isPageActive.value ? [pageRef.value, tableMainRef.value] : [], entries => {
+  for (const { target, contentRect } of entries) {
+    if (target === pageRef.value) pageWidth.value = contentRect.width;
+    if (target === tableMainRef.value) {
+      tableWidth.value = contentRect.width;
+      tableHeight.value = contentRect.height;
+    }
+  }
+});
 const narrowPanel = computed(() => pageWidth.value < 840);
 
 const loading = ref(false);
@@ -126,7 +139,6 @@ const searchExpanded = ref(false);
 const listError = ref('');
 const filteredResult = ref(false);
 const pending = ref(false);
-const { width: tableWidth, height: tableHeight } = useElementSize(tableMainRef);
 const compact = computed(() => tableWidth.value < 700);
 const visibleFilterCount = computed(() => compact.value ? 1 : tableWidth.value < 1040 ? 2 : 3);
 const tabs = ref<any[]>([]);
@@ -178,7 +190,6 @@ let displayedKey = '';
 const refreshError = ref('');
 let confAbortController: AbortController | null = null;
 let navSeq = 0;
-const isPageActive = usePageActivity();
 let pendingContextRefresh = false;
 
 const pageSizesArray = computed(() =>

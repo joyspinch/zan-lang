@@ -168,20 +168,6 @@ const compareValues = (left: any, right: any) => {
   return textCollator.compare(String(left), String(right))
 }
 
-const compareBySortModel = (leftIndex: number, rightIndex: number, sortModel: SortModelItem[]) => {
-  for (const sortItem of sortModel) {
-    const direction = sortItem.sort === 'desc' ? -1 : 1
-    const leftValue = getFieldValue(leftIndex, sortItem.field)
-    const rightValue = getFieldValue(rightIndex, sortItem.field)
-    const result = compareValues(leftValue, rightValue) * direction
-    if (result !== 0) {
-      return result
-    }
-  }
-
-  return leftIndex - rightIndex
-}
-
 const sortIndicesByModel = async (
   matched: number[],
   sortModel: SortModelItem[],

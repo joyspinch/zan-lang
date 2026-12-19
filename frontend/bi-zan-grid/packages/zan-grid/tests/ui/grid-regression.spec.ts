@@ -3002,6 +3002,7 @@ test.describe('grid ui regression', () => {
 
     const firstNameCell = page.locator('tbody tr:not(.zan-grid-virtual-spacer)').nth(0).locator('td[data-field="name"]').first()
     await firstNameCell.click()
+    await expect(firstNameCell).toBeFocused()
     await page.keyboard.press(process.platform === 'darwin' ? 'Meta+C' : 'Control+C')
     await expect.poll(async () => page.evaluate(() => navigator.clipboard.readText())).toContain('用户 1')
 

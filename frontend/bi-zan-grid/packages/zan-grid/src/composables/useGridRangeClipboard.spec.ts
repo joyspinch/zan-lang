@@ -3,6 +3,35 @@ import { describe, expect, it, vi } from 'vitest'
 import { useGridRangeClipboard, type UseGridRangeClipboardOptions } from './useGridRangeClipboard'
 
 describe('grid mouse selection', () => {
+  it('restores all selected ranges and drops an unfinished fill when the grid is cached', () => {
+    const applyCellPatches = vi.fn()
+    const grid = useGridRangeClipboard({
+      getRenderColumns: () => [{ field: 'name' }],
+      emitRangeSelectionChange: vi.fn(),
+      applyCellPatches
+    } as unknown as UseGridRangeClipboardOptions)
+    const doc = new EventTarget()
+    vi.stubGlobal('document', Object.assign(doc, {
+      elementFromPoint: () => ({ closest: () => ({ dataset: { field: 'name', sourceIndex: '6' } }) })
+    }))
+    try {
+      for (const row of [0, 3]) {
+        grid.addCellRange({ startRowIndex: row, endRowIndex: row, startField: 'name', endField: 'name' })
+      }
+      const before = grid.getCellRanges()
+      grid.beginFillHandleDrag(3, 'name', { button: 0 } as MouseEvent)
+      doc.dispatchEvent(new Event('mousemove'))
+      expect(grid.cellRangeSelection.value?.endRowIndex).toBe(6)
+      grid.cancelRangeDrag()
+      doc.dispatchEvent(new Event('mouseup'))
+      expect(grid.getCellRanges()).toEqual(before)
+      expect(grid.cellRangeSelection.value).toEqual(before[1])
+      expect(applyCellPatches).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('preserves ordinary and Ctrl clicks and suppresses clicks only after crossing cells', () => {
     const grid = useGridRangeClipboard({
       getRenderColumns: () => [{ field: 'name' }],

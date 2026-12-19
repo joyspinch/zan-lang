@@ -11,7 +11,7 @@ const { chromium, expect } = requireGrid('@playwright/test');
 const dist = fileURLToPath(new URL('../frontend/admin-ui/dist/', import.meta.url));
 const origin = 'http://localhost:9370';
 
-async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [], config = {}, row = {}, listRows, saveField } = {}) {
+async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [], config = {}, row = {}, listRows, saveField, beforeList } = {}) {
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width, height: width < 600 ? 844 : 900 } });
@@ -86,6 +86,7 @@ async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [], con
   await page.locator('button[type=submit]').click();
   const customers = page.getByText('客户总数', { exact: true });
   await customers.waitFor();
+  if (beforeList) await beforeList(page);
   scripts.clear();
   await customers.click();
   if (config.pageType === 'form') await expect(page.locator('.dynamic-form-page')).toBeVisible();
@@ -282,6 +283,143 @@ function wideList(rowCount) {
     ] }
   };
 }
+
+async function trackTableObservers(page) {
+  await page.evaluate(() => {
+    const targets = new Map();
+    window.tableObserverCount = () => targets.size;
+    window.ResizeObserver = class extends ResizeObserver {
+      observe(element, options) {
+        if (element.matches('.zan-table-page, .zan-table-main, .zan-grid-body')) targets.set(element, this);
+        super.observe(element, options);
+      }
+      unobserve(element) {
+        targets.delete(element);
+        super.unobserve(element);
+      }
+      disconnect() {
+        for (const [element, observer] of targets) if (observer === this) targets.delete(element);
+        super.disconnect();
+      }
+    };
+  });
+}
+
+test('cached lists release global events and observers and resume the same virtual viewport', async t => {
+  const options = wideList(1000);
+  delete options.config.Filters;
+  const { page, reads } = await openWorkbench(t, null, { ...options, beforeList: trackTableObservers });
+  const cdp = await page.context().newCDPSession(page);
+  const gridScripts = new Set();
+  cdp.on('Debugger.scriptParsed', script => {
+    if (/\/zan-grid-[^/]+\.js$/.test(script.url)) gridScripts.add(script.scriptId);
+  });
+  await cdp.send('Debugger.enable');
+  const resources = async () => {
+    const types = [];
+    for (const expression of ['window', 'document']) {
+      const { result: { objectId } } = await cdp.send('Runtime.evaluate', { expression });
+      const { listeners } = await cdp.send('DOMDebugger.getEventListeners', { objectId });
+      for (const listener of listeners) if (gridScripts.has(listener.scriptId)) types.push(listener.type);
+      await cdp.send('Runtime.releaseObject', { objectId });
+    }
+    return { events: types.sort(), observed: await page.evaluate(() => window.tableObserverCount()) };
+  };
+  const body = page.locator('.zan-grid-body');
+  const input = page.getByPlaceholder('请输入客户名称');
+  await input.fill('未提交');
+  await body.evaluate(el => { el.scrollLeft = 79 * 130; el.scrollTop = el.scrollHeight / 2; });
+  const cell = body.locator('td[data-source-index="505"][data-field=m80]');
+  await cell.click();
+  await expect(page.getByText('已选 1 项', { exact: true })).toBeVisible();
+  const position = () => body.evaluate(el => [el.scrollLeft, el.scrollTop]);
+  const initial = await position();
+  const originalBody = await body.elementHandle();
+  const active = await resources();
+  assert.ok(active.events.includes('keydown') && active.observed > 0);
+  assert.ok(!active.events.includes('mousemove') && !active.events.includes('mouseup'));
+  const tab = page.locator('.tab-viewport [data-tab-id]').filter({ hasText: '客户管理' });
+  const overview = page.getByText('客户总数', { exact: true });
+  for (let i = 0; i < 2; i++) {
+    await page.goBack();
+    await expect(overview).toBeVisible();
+    if (i) await page.setViewportSize({ width: 1240, height: 900 });
+    const cached = await resources();
+    if (!i) t.diagnostic(`Grid listeners ${active.events.length} → ${cached.events.length}, observed elements ${active.observed} → ${cached.observed}`);
+    assert.deepEqual(cached, { events: [], observed: 0 });
+    await page.keyboard.press('ArrowRight');
+    await tab.click();
+    await expect(cell).toBeVisible();
+    assert.ok(await originalBody.evaluate(el => el.isConnected));
+    await expect.poll(position).toEqual(initial);
+    const header = page.locator('th.zan-grid-header-main-cell[data-field=m80]');
+    await expect.poll(async () => Math.abs((await header.boundingBox()).x - (await cell.boundingBox()).x)).toBeLessThan(2);
+    await expect(input).toHaveValue('未提交');
+    await expect(page.getByText('已选 1 项', { exact: true })).toBeVisible();
+    assert.deepEqual(await resources(), active);
+  }
+  await cell.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(body.locator('td[data-source-index="505"][data-field=m81]')).toBeFocused();
+  await body.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  const tail = body.locator('td[data-source-index="999"][data-field=m81]');
+  await expect(tail).toBeInViewport();
+  await page.goBack();
+  await expect(overview).toBeVisible();
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await tab.click();
+  await expect(tail).toBeInViewport();
+  await expect.poll(() => body.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThanOrEqual(1);
+  assert.equal(reads.length, 1);
+
+  await page.goBack();
+  await expect(overview).toBeVisible();
+  await tab.press('Delete');
+  await expect(tab).toHaveCount(0);
+  await overview.click();
+  await expect(body.locator('td[data-source-index="0"][data-field=name]')).toHaveText('客户 1');
+  await expect(input).toHaveValue('');
+  assert.equal(await originalBody.evaluate(el => el.isConnected), false);
+  assert.deepEqual(await resources(), active);
+  assert.equal(reads.length, 2);
+});
+
+test('leaving during column resize or fill cancels the preview without saving edits', async t => {
+  const options = wideList(8);
+  options.listRows.forEach((row, i) => { row.m0 = `值 ${i}`; });
+  const { page, reads, writes } = await openWorkbench(t, null, options);
+  const header = page.locator('th.zan-grid-header-main-cell[data-field=m0]');
+  const first = page.locator('td[data-field=m0][data-source-index="0"]');
+  const last = page.locator('td[data-field=m0][data-source-index="3"]');
+  const leaveDuringDrag = async () => {
+    await page.goBack();
+    const overview = page.getByText('客户总数', { exact: true });
+    await expect(overview).toBeVisible();
+    await page.mouse.up();
+    await overview.click();
+    await expect(first).toBeVisible();
+  };
+  await header.locator('.zan-grid-col-resizer').hover();
+  await page.mouse.down();
+  const box = await header.boundingBox();
+  await page.mouse.move(box.x + box.width + 45, box.y + 10);
+  await expect(header).not.toHaveCSS('width', '130px');
+  await leaveDuringDrag();
+  await expect(header).toHaveCSS('width', '130px');
+  await expect(page.locator('.zan-grid-body')).not.toHaveClass(/is-resizing/);
+
+  await first.click();
+  await first.locator('.zan-grid-fill-handle').hover();
+  await page.mouse.down();
+  await last.hover();
+  await expect(last).toHaveClass(/is-range-selected/);
+  await leaveDuringDrag();
+  await expect(first).toHaveClass(/is-range-selected/);
+  await expect(last).not.toHaveClass(/is-range-selected/);
+  await expect(last).toHaveText('值 3');
+  assert.deepEqual(writes, []);
+  assert.equal(reads.length, 1);
+});
 
 test('wide grids keep columns virtual during resize and align headers with resized cells', async t => {
   const { page, reads } = await openWorkbench(t, null, wideList(8));

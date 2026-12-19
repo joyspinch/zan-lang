@@ -185,7 +185,6 @@
                   :class="{
                     'is-spacer-column': !item.column,
                     'is-condition-filter': !!item.column && isConditionFilterColumn(item.column),
-                    'is-compact-condition-filter': !!item.column && isConditionFilterColumn(item.column) && item.width < 68,
                     'zan-grid-header-filter-cell': true
                   }"
                 >
@@ -1338,15 +1337,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, shallowReactive, shallowRef, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowReactive, shallowRef, watch } from 'vue'
 import GridSetFilterList from './GridSetFilterList.vue'
 import GridContextMenu from './GridContextMenu.vue'
 import GridHeaderActionMenu from './GridHeaderActionMenu.vue'
 import GridPaginationBar from './GridPaginationBar.vue'
 import GridStatusBar from './GridStatusBar.vue'
 import {
-  buildDateFilterConditionValue,
-  buildNumberFilterConditionValue,
   cloneFilterModelItems,
   createClearedGridFilterRuntimeState,
   removeFilterModelItemsByField,
@@ -1369,7 +1366,7 @@ import {
   removeGridAdvancedFilterConditionAt,
   type GridAdvancedFilterDraftState
 } from '../utils/advancedFilter'
-import { clearFormulaField, evaluateFormulasForRow, evaluateFormulasForRows } from '../utils/formula'
+import { evaluateFormulasForRow, evaluateFormulasForRows } from '../utils/formula'
 import { useGridAsyncTransactions } from '../composables/useGridAsyncTransactions'
 import { useGridCellSpans } from '../composables/useGridCellSpans'
 import { useGridEditing } from '../composables/useGridEditing'
@@ -1499,12 +1496,8 @@ import {
   type GridConditionalFormatColumnStatsEntry
 } from '../utils/conditionalFormat'
 import {
-  canStartGridCellEdit,
   canStartGridCellEditorFromClick,
   getGridCellDisplayContent,
-  getGridEditorInputValue,
-  isGridEditingCellMatch,
-  parseGridEditorValue,
   resolveGridCellClickStructuralAction,
   shouldClearGridCellRangeOnCellClick,
   shouldRenderGridCellRendererForRow,
@@ -1512,34 +1505,10 @@ import {
   shouldSuppressGridCellClickAfterRangeDrag
 } from '../utils/cellRendering'
 import {
-  buildGridFillHandlePatches,
-  buildGridFillHandleDragTargetState,
-  buildGridCellRangeSelectionState,
-  buildGridRangeMatrix,
-  buildGridRangeMatrixFromResolver,
-  buildGridRangeFillPatches,
-  buildGridRangeMatrices,
-  buildGridRangeMatricesFromResolver,
-  buildGridSelectedRangeData,
-  buildGridTabularText,
-  buildInitialGridCellRangeDragState,
-  buildInitialGridFillHandleDragState,
-  canBeginGridCellRangeSelection,
   clampGridCellRangeToRowCount,
-  getActiveGridCellRanges,
   hasGridCellRangeSelectionState,
   isGridActiveCell,
-  isGridCellInSelectedRange,
-  isGridCellRangeAnchor as isGridCellRangeAnchorFromRanges,
-  isGridCellRangeHandle as isGridCellRangeHandleFromRange,
-  normalizeGridCellRange,
-  parseGridClipboardMatrix,
-  resolveGridCellRangeDatasetPosition,
-  resolveGridCellRangeDragUpdate,
-  resolveGridFillHandleDatasetPosition,
-  type GridRangeMatrix,
-  type GridCellRange,
-  type GridFillHandleDragState
+  type GridCellRange
 } from '../utils/cellRange'
 import {
   buildGridDataRowPrefixCounts,
@@ -1635,10 +1604,8 @@ import {
   clearGridColumnAggregates,
   evaluateCustomAggregateFormula,
   getAggregateFormulaError as getAggregateFormulaErrorFromColumns,
-  getAggregateOptionLabel,
   getColumnAggregateOptions,
   getPinnedBottomAggregateDisplayText,
-  getPinnedBottomAggregateCellValue,
   getPinnedBottomAggregateTooltipText,
   hasGridServerSummaryValues,
   hasPartialGridServerPinnedBottomData,
@@ -1651,14 +1618,12 @@ import {
   updateGridColumnAggFunc
 } from '../utils/gridAggregation'
 import {
-  buildInitialGridRowDragState,
   buildInitialGridPointerRowDragState,
   buildTargetGridRowDragState,
   canBeginGridPointerRowDrag,
   canTargetGridRowDrag,
   canUseManagedClientRowDrag,
   getGridRowDragDropPosition,
-  isSameGridRowId,
   moveRowById,
   resolveGridRowDragOptions,
   resolveGridRowDropPosition,
@@ -1670,9 +1635,6 @@ import {
 import {
   buildGridContextMenuItems,
   buildGridContextMenuExtensionContext,
-  buildGridContextMenuClearPatches,
-  buildGridContextMenuPastePatches,
-  buildGridContextMenuPasteTargetMatrices,
   buildGridContextMenuPositionStyle,
   buildGridContextMenuRenderedSubmenus,
   canCutGridContextMenu,
@@ -1683,12 +1645,10 @@ import {
   createEmptyGridContextMenuDepthState,
   createOpenGridContextMenuState,
   getGridContextSubmenuPosition,
-  getGridClearedCellValue,
   getGridHeaderActionMenuPosition,
   getGridMenuBoundsFromElementRect,
   isGridContextMenuGroupTreeTarget,
   resolveGridContextMenuCopyContext,
-  resolveGridContextMenuClearTargetMatrices,
   resolveGridContextMenuCopyActionTarget,
   resolveGridContextMenuCustomItems,
   resolveGridContextMenuCutFallbackTarget,
@@ -1698,8 +1658,6 @@ import {
   resolveGridContextMenuGroupingActionTarget,
   resolveGridContextMenuGroupRowActionTarget,
   resolveGridContextMenuPasteActionTarget,
-  resolveGridContextMenuPasteFallbackTarget,
-  resolveGridContextMenuSingleCellSelection,
   resolveGridContextMenuClickDispatch,
   resolveGridContextMenuOpenField,
   resolveGridContextMenuTargetColumn,
@@ -1716,7 +1674,6 @@ import {
 } from '../utils/gridContextMenu'
 import {
   canOpenGridHeaderActionMenu as canOpenHeaderActionMenu,
-  canOpenGridHeaderMenu as canOpenHeaderMenu,
   canShowGridHeaderMenuActionsTab,
   canShowGridHeaderMenuAggregateTab,
   canShowGridHeaderMenuFilterSubTabs,
@@ -1756,7 +1713,6 @@ import {
   isGridSortableHeaderColumn as isSortableHeaderColumn,
   isGridSpecialColumn as isSpecialColumn,
   isGridStructuralColumn as isStructuralColumn,
-  normalizeGridHeaderMenuConditionOperator,
   normalizeGridHeaderMenuTextConditionInput,
   normalizeGridHeaderMenuTextConditionModeInput,
   resolveGridHeaderActionMenuActionIntent,
@@ -1767,7 +1723,6 @@ import {
   resolveGridHeaderMenuActionIntent,
   resolveGridHeaderMenuColumnHiddenToggle,
   resolveGridHeaderMenuDateConditionState,
-  resolveGridHeaderMenuDefaultFilterSubTab,
   resolveGridHeaderMenuFieldActionTarget,
   resolveGridHeaderMenuFilterApplyPlan,
   resolveGridHeaderMenuFilterClearPlan,
@@ -1804,7 +1759,6 @@ import {
   buildGridHeaderGroupExportRows,
   buildGridHeaderGroupRows,
   getGridHeaderGroupDepth,
-  getGridHeaderGroupPath as normalizeHeaderGroupPath,
   type GridHeaderGroupCell
 } from '../utils/gridHeaderGroups'
 import {
@@ -1835,8 +1789,6 @@ import type {
   CellRendererParams,
   ColumnDef,
   ConditionalFormatValueStats,
-  CsvExportOptions,
-  ExcelExportOptions,
   FilterModelItem,
   GridApi,
   GridAdvancedFilterModel,
@@ -1853,7 +1805,6 @@ import type {
   GridRowDragOptions,
   GridRowTransactionResult,
   GridSideBarConfig,
-  GridSelectedRangeData,
   GridState,
   GridStatusBarConfig,
   GridStatusPanelKey,
@@ -1862,7 +1813,6 @@ import type {
   HeaderGroupExportCell,
   MasterDetailColumnDef,
   ServerSideDatasource,
-  ServerSideRefreshOptions,
   SortDirection,
   SortModelItem
 } from '../types'
@@ -2157,7 +2107,6 @@ const {
   cancelCellEdit,
   commitCellEdit,
   handleCellEditorBlur,
-  applyRowPatch,
   updateRow,
   applyCellPatches,
   startBatchEdit,
@@ -2229,16 +2178,12 @@ const virtualScrollTop = ref(0)
 const virtualScrollLeft = ref(0)
 const {
   cellRangeDragActive,
-  cellRangeAnchor,
   cellRangeSelection,
   cellRangeSelections,
-  cellRangePreserveSelectionOnDrag,
   suppressNextCellClickAfterRangeDrag,
-  fillHandleDragState,
+  cancelRangeDrag,
   renderColumnFieldIndexMap,
-  normalizeCellRange,
   getActiveCellRangeSelections,
-  setCellRangeSelection,
   clearCellRangeSelection,
   beginCellRangeSelection,
   extendCellRangeSelection,
@@ -2310,6 +2255,7 @@ let syncingHeaderFromBody = false
 let scrollbarMeasureFrameId: number | null = null
 let bodyResizeObserver: ResizeObserver | null = null
 let clampScrollFrameId: number | null = null
+let viewportEvents: AbortController | null = null
 
 const {
   sortWorkerState,
@@ -2351,7 +2297,7 @@ const {
   getActiveSummaryFields: () => activeSummaryFields.value,
   resolveRowId,
   evaluateRows,
-  resetViewport: () => resetServerViewport(),
+  resetViewport,
   onResetCacheMeta: () => {
     selectedRowIdSet.value = new Set()
     serverSelectAllActive.value = false
@@ -2362,7 +2308,6 @@ const {
 })
 
 const DEFAULT_BASE_ROW_HEIGHT_PX = 36
-const DEFAULT_VIRTUAL_ROW_HEIGHT = DEFAULT_BASE_ROW_HEIGHT_PX
 const VIRTUAL_BUFFER_ROWS = 8
 const DOM_TOP_SNAP_ROWS = 12
 const DOM_BOTTOM_SNAP_ROWS = 4
@@ -2371,8 +2316,6 @@ const SCROLL_HEIGHT_PROBE_PX = 67_000_000
 const MAX_STABLE_VIRTUAL_CONTENT_HEIGHT_PX = 12_000_000
 const MAX_SINGLE_SPACER_HEIGHT_PX = 250_000
 const HORIZONTAL_BUFFER_PX = 240
-const HEADER_MAIN_HEIGHT_PX = 36
-const HEADER_FILTER_HEIGHT_PX = 36
 const STATUS_SUMMARY_MAX_SCAN_ROWS = 5000
 const CELL_RENDERER_SCROLL_IDLE_MS = 90
 const resolveBrowserMaxScrollHeight = () => {
@@ -2532,7 +2475,7 @@ const measureVerticalScrollbarWidth = () => {
 }
 
 const scheduleMeasureVerticalScrollbarWidth = () => {
-  if (scrollbarMeasureFrameId !== null) {
+  if (!viewportEvents || scrollbarMeasureFrameId !== null) {
     return
   }
   scrollbarMeasureFrameId = requestAnimationFrame(() => {
@@ -2540,27 +2483,6 @@ const scheduleMeasureVerticalScrollbarWidth = () => {
     measureVirtualRowHeight()
     measureVerticalScrollbarWidth()
   })
-}
-
-const bindBodyScrollbarObserver = () => {
-  if (bodyResizeObserver) {
-    bodyResizeObserver.disconnect()
-    bodyResizeObserver = null
-  }
-
-  if (typeof ResizeObserver === 'undefined') {
-    return
-  }
-
-  const body = bodyRef.value
-  if (!body) {
-    return
-  }
-
-  bodyResizeObserver = new ResizeObserver(() => {
-    scheduleMeasureVerticalScrollbarWidth()
-  })
-  bodyResizeObserver.observe(body)
 }
 
 const verticalScrollbarWidth = computed(() => {
@@ -2795,13 +2717,7 @@ type ConditionalFormatColumnStatsEntry = GridConditionalFormatColumnStatsEntry
 
 type CellRange = GridCellRange
 
-type RangeMatrix = GridRangeMatrix
-
 type HeaderGroupCell = GridHeaderGroupCell
-
-const normalizeHeaderMenuConditionOperator = (value: any): HeaderMenuConditionOperator => {
-  return normalizeGridHeaderMenuConditionOperator(value)
-}
 
 const resolveDefaultHeaderMenuSetFilterSource = (): HeaderMenuSetFilterSource => {
   return getGridHeaderMenuDefaultSetFilterSource(props.rowModelType)
@@ -3669,7 +3585,8 @@ const initializeTreeExpansion = (rows: any[]) => {
   expandedTreeRowIds.value = new Set()
 }
 
-const resetServerViewport = () => {
+function resetViewport() {
+  pendingBodyScrollTarget = null
   virtualScrollTop.value = 0
   virtualScrollLeft.value = 0
   lastBodyScrollTop = 0
@@ -3747,7 +3664,7 @@ const clampBodyScrollPosition = () => {
 }
 
 const scheduleClampBodyScrollPosition = () => {
-  if (clampScrollFrameId !== null) {
+  if (!viewportEvents || clampScrollFrameId !== null) {
     return
   }
 
@@ -4560,17 +4477,7 @@ watch(
     if (props.rowModelType === 'server') {
       return
     }
-    virtualScrollTop.value = 0
-    virtualScrollLeft.value = 0
-    lastBodyScrollTop = 0
-    lastBodyScrollLeft = 0
-    if (headerViewportRef.value) {
-      headerViewportRef.value.scrollLeft = 0
-    }
-    if (bodyRef.value) {
-      bodyRef.value.scrollTop = 0
-      bodyRef.value.scrollLeft = 0
-    }
+    resetViewport()
   },
   {}
 )
@@ -4588,41 +4495,49 @@ watch(
   {}
 )
 
-onMounted(() => {
-  bindBodyScrollbarObserver()
+function resumeViewport() {
+  // An async child may finish mounting in KeepAlive's detached container.
+  if (viewportEvents || !gridRootRef.value?.isConnected) return
+  viewportEvents = new AbortController()
+  const { signal } = viewportEvents
+  if (bodyRef.value && typeof ResizeObserver !== 'undefined') {
+    bodyResizeObserver = new ResizeObserver(scheduleMeasureVerticalScrollbarWidth)
+    bodyResizeObserver.observe(bodyRef.value)
+  }
+  // Detaching the body can reset both native offsets. Restore before clamping
+  // against the current viewport, even if virtualization is disabled.
+  if (bodyRef.value && (lastBodyScrollLeft || lastBodyScrollTop)) {
+    bodyRef.value.scrollLeft = lastBodyScrollLeft
+    bodyRef.value.scrollTop = lastBodyScrollTop
+  }
+  scheduleClampBodyScrollPosition()
   scheduleMeasureVerticalScrollbarWidth()
-  document.addEventListener('click', closeHeaderMenu)
-  document.addEventListener('click', closeHeaderActionMenu)
-  document.addEventListener('click', closeContextMenu)
-  document.addEventListener('pointerdown', handleTransientMenuOutsideInteraction, true)
-  document.addEventListener('contextmenu', handleTransientMenuOutsideInteraction, true)
-  document.addEventListener('focusin', handleTransientMenuOutsideInteraction, true)
-  document.addEventListener('visibilitychange', handleDocumentVisibilityChange)
-  document.addEventListener('keydown', handleGlobalKeydown)
-  document.addEventListener('mousemove', handleColumnResizeMove)
-  document.addEventListener('mousemove', extendCellRangeSelectionFromPointer)
-  document.addEventListener('mouseup', stopColumnResize)
-  document.addEventListener('mouseup', finalizeCellRangeSelection)
-  document.addEventListener('mouseup', finalizeRowNumberSelection)
-  document.addEventListener('mousedown', handleDocumentMouseDownForRange)
-  window.addEventListener('blur', handleWindowBlur)
-  window.addEventListener('resize', scheduleMeasureVerticalScrollbarWidth)
-})
+  document.addEventListener('click', closeTransientMenus, { signal })
+  for (const type of ['pointerdown', 'contextmenu', 'focusin']) {
+    document.addEventListener(type, handleTransientMenuOutsideInteraction, { capture: true, signal })
+  }
+  document.addEventListener('visibilitychange', handleDocumentVisibilityChange, { signal })
+  document.addEventListener('keydown', handleGlobalKeydown, { signal })
+  document.addEventListener('mousedown', handleDocumentMouseDownForRange, { signal })
+  window.addEventListener('blur', closeTransientMenus, { signal })
+  window.addEventListener('resize', scheduleMeasureVerticalScrollbarWidth, { signal })
+}
 
-onUnmounted(() => {
-  fullSetRequest++
+function pauseViewport() {
+  if (!viewportEvents) return
+  viewportEvents.abort()
+  viewportEvents = null
+  bodyResizeObserver?.disconnect()
+  bodyResizeObserver = null
   if (scrollbarMeasureFrameId !== null) {
     cancelAnimationFrame(scrollbarMeasureFrameId)
     scrollbarMeasureFrameId = null
-  }
-  if (bodyResizeObserver) {
-    bodyResizeObserver.disconnect()
-    bodyResizeObserver = null
   }
   if (headerScrollFrameId !== null) {
     cancelAnimationFrame(headerScrollFrameId)
     headerScrollFrameId = null
   }
+  syncingHeaderFromBody = false
   if (clampScrollFrameId !== null) {
     cancelAnimationFrame(clampScrollFrameId)
     clampScrollFrameId = null
@@ -4631,33 +4546,41 @@ onUnmounted(() => {
     cancelAnimationFrame(bodyScrollFrameId)
     bodyScrollFrameId = null
   }
+  if (pendingBodyScrollTarget) {
+    lastBodyScrollTop = pendingBodyScrollTop
+    lastBodyScrollLeft = pendingBodyScrollLeft
+  }
   pendingBodyScrollTarget = null
   if (resizeFrameId !== null) {
     cancelAnimationFrame(resizeFrameId)
     resizeFrameId = null
   }
-  cancelQuickFilter()
+  pendingResizeClientX = null
+  if (columnResizeState.value) {
+    setColumnWidth(columnResizeState.value.field, columnResizeState.value.startWidth)
+    columnResizeState.value = null
+  }
+  draggingHeaderField.value = ''
+  draggingPanelColumnField.value = ''
+  draggingPanelGroupField.value = ''
+  clearPointerRowDragState()
+  clearRowDragState()
+  clearRowSelectionDrag()
+  cancelRangeDrag()
+  closeTransientMenus()
+  isGridInteractionActive.value = false
   clearCellRendererScrollIdleState()
   cellRendererScrollActive.value = false
+}
+
+onMounted(resumeViewport)
+onActivated(resumeViewport)
+onDeactivated(pauseViewport)
+onBeforeUnmount(() => {
+  pauseViewport()
+  fullSetRequest++
+  cancelQuickFilter()
   cancelColumnFilters()
-  document.removeEventListener('click', closeHeaderMenu)
-  document.removeEventListener('click', closeHeaderActionMenu)
-  document.removeEventListener('click', closeContextMenu)
-  document.removeEventListener('pointerdown', handleTransientMenuOutsideInteraction, true)
-  document.removeEventListener('contextmenu', handleTransientMenuOutsideInteraction, true)
-  document.removeEventListener('focusin', handleTransientMenuOutsideInteraction, true)
-  document.removeEventListener('visibilitychange', handleDocumentVisibilityChange)
-  document.removeEventListener('keydown', handleGlobalKeydown)
-  document.removeEventListener('mousemove', handleColumnResizeMove)
-  document.removeEventListener('mousemove', extendCellRangeSelectionFromPointer)
-  document.removeEventListener('mousemove', handlePointerRowDragMove)
-  document.removeEventListener('mouseup', stopColumnResize)
-  document.removeEventListener('mouseup', handlePointerRowDragEnd)
-  document.removeEventListener('mouseup', finalizeCellRangeSelection)
-  document.removeEventListener('mouseup', finalizeRowNumberSelection)
-  document.removeEventListener('mousedown', handleDocumentMouseDownForRange)
-  window.removeEventListener('blur', handleWindowBlur)
-  window.removeEventListener('resize', scheduleMeasureVerticalScrollbarWidth)
 })
 
 watch(
@@ -4766,10 +4689,6 @@ const setHeaderMenuTextConditionInput = (value: string) => {
 
 const setHeaderMenuTextConditionMode = (mode: string) => {
   headerMenuTextConditionMode.value = normalizeGridHeaderMenuTextConditionModeInput(mode)
-}
-
-const hasColumnActiveFilter = (field: string) => {
-  return filterModel.value.some(item => item.field === field)
 }
 
 const commitColumnFilters = (model: FilterModelItem[]) => {
@@ -5083,6 +5002,7 @@ const isActiveFindMatch = (rowId: string | number, field: string) => {
 }
 
 const handleBodyScroll = (event: Event) => {
+  if (!viewportEvents) return
   const target = event.target as HTMLElement | null
   const effectiveTarget = target || bodyRef.value
   if (!effectiveTarget) {
@@ -5172,7 +5092,7 @@ const handleBodyScroll = (event: Event) => {
 }
 
 const handleHeaderScroll = (event: Event) => {
-  if (syncingHeaderFromBody) {
+  if (!viewportEvents || syncingHeaderFromBody) {
     return
   }
 
@@ -5266,13 +5186,9 @@ const clearContextMenuDepth = () => {
 }
 
 const closeTransientMenus = () => {
-  closeHeaderMenu()
-  closeHeaderActionMenu()
-  closeContextMenu()
-}
-
-const handleWindowBlur = () => {
-  closeTransientMenus()
+  if (headerMenu.value.visible) closeHeaderMenu()
+  if (headerActionMenu.value.visible) closeHeaderActionMenu()
+  if (contextMenu.value.visible) closeContextMenu()
 }
 
 const handleDocumentVisibilityChange = () => {
@@ -5815,23 +5731,6 @@ const resolveRowDragDropPosition = (event: DragEvent): GridRowDragDropPosition =
   return getGridRowDragDropPosition(event.clientY, bounds)
 }
 
-const handleRowDragStart = (row: any, rowId: string | number, event: DragEvent) => {
-  if (!canRenderRowDragHandle(row)) {
-    event.preventDefault()
-    return
-  }
-
-  clearCellRangeSelection()
-  clearRowSelectionDrag()
-  rowDragState.value = buildInitialGridRowDragState(rowId)
-
-  if (event.dataTransfer) {
-    event.dataTransfer.effectAllowed = 'move'
-    event.dataTransfer.dropEffect = 'move'
-    event.dataTransfer.setData('text/plain', String(rowId))
-  }
-}
-
 const handleRowDragOver = (row: any, rowId: string | number, event: DragEvent) => {
   const sourceRowId = resolveRowDragSourceId(event)
   const target = {
@@ -5894,10 +5793,6 @@ const handleRowDrop = (row: any, rowId: string | number, event: DragEvent) => {
   event.preventDefault()
   const dropPosition = resolveGridRowDropPosition(dragState, rowId, resolveRowDragDropPosition(event))
   applyClientRowDragSort(target.sourceRowId, rowId, dropPosition)
-  clearRowDragState()
-}
-
-const handleRowDragEnd = () => {
   clearRowDragState()
 }
 
@@ -5973,16 +5868,6 @@ const finalizePointerRowDrag = (event?: MouseEvent) => {
   clearRowDragState()
 }
 
-function handlePointerRowDragMove(event: MouseEvent) {
-  updatePointerRowDragTarget(event)
-}
-
-function handlePointerRowDragEnd(event: MouseEvent) {
-  document.removeEventListener('mousemove', handlePointerRowDragMove)
-  document.removeEventListener('mouseup', handlePointerRowDragEnd)
-  finalizePointerRowDrag(event)
-}
-
 const beginPointerRowDrag = (row: any, rowId: string | number, event: MouseEvent) => {
   if (!canBeginGridPointerRowDrag({
     handleVisible: canRenderRowDragHandle(row),
@@ -5996,8 +5881,6 @@ const beginPointerRowDrag = (row: any, rowId: string | number, event: MouseEvent
   const initialState = buildInitialGridPointerRowDragState(rowId)
   pointerRowDragState.value = initialState.pointerRowDragState
   rowDragState.value = initialState.rowDragState
-  document.addEventListener('mousemove', handlePointerRowDragMove)
-  document.addEventListener('mouseup', handlePointerRowDragEnd)
 }
 
 const setColumnWidth = (field: string, width: number) => {
@@ -6141,13 +6024,22 @@ const extendRowNumberSelection = (rowIndex: number) => {
   applyRowRangeSelection(dragState.anchorRowIndex, rowIndex, dragState.baseSelectedRowIds)
 }
 
-const finalizeRowNumberSelection = () => {
-  if (!rowSelectionDragState.value) {
-    return
-  }
-
-  clearRowSelectionDrag()
+function watchDrag(active: () => boolean, end: (event: MouseEvent) => void, move?: (event: MouseEvent) => void) {
+  watch(active, (dragging, _, cleanup) => {
+    if (!dragging || !viewportEvents) return
+    if (move) document.addEventListener('mousemove', move)
+    document.addEventListener('mouseup', end)
+    cleanup(() => {
+      if (move) document.removeEventListener('mousemove', move)
+      document.removeEventListener('mouseup', end)
+    })
+  }, { flush: 'sync' })
 }
+
+watchDrag(() => !!pointerRowDragState.value, finalizePointerRowDrag, updatePointerRowDragTarget)
+watchDrag(() => !!columnResizeState.value, stopColumnResize, handleColumnResizeMove)
+watchDrag(() => !!rowSelectionDragState.value, clearRowSelectionDrag)
+watchDrag(() => cellRangeDragActive.value, finalizeCellRangeSelection, extendCellRangeSelectionFromPointer)
 
 const handleDocumentMouseDownForRange = (event: MouseEvent) => {
   const root = gridRootRef.value
@@ -6169,9 +6061,7 @@ const handleDocumentMouseDownForRange = (event: MouseEvent) => {
     if (editingCell.value) {
       cancelCellEdit()
     }
-    closeHeaderActionMenu()
-    closeHeaderMenu()
-    closeContextMenu()
+    closeTransientMenus()
     return
   }
 
@@ -7235,10 +7125,6 @@ const handleRowClick = (row: any, index: number, event: MouseEvent) => {
   emitSelectionChange()
 }
 
-const getPinnedBottomCellValue = (column: ColumnDef) => {
-  return getPinnedBottomAggregateCellValue(column, pinnedBottomValueMap.value)
-}
-
 const getPinnedBottomCellText = (column: ColumnDef) => {
   return getPinnedBottomAggregateDisplayText(column, pinnedBottomValueMap.value)
 }
@@ -7488,8 +7374,6 @@ const formatCell = (row: any, column: ColumnDef, rowId?: string | number) => {
 }
 
 const {
-  getExportRows,
-  getExportColumns,
   exportCsvInternal,
   exportExcelInternal
 } = useGridExport({
