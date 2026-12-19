@@ -1,78 +1,16 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
-import {
-  NButton,
-  NCard,
-  NCheckbox,
-  NEmpty,
-  NForm,
-  NFormItem,
-  NInput,
-  NInputNumber,
-  NModal,
-  NPopconfirm,
-  NSelect,
-  NSpace,
-  NSpin,
-  NSwitch,
-  NTag,
-  useMessage
-} from 'naive-ui';
+import { NButton, NEmpty, NPopconfirm, NSpin, NTag, useMessage } from 'naive-ui';
 import { resolveCrudActionUrl } from '@/service/protocol';
 import { request } from '@/service/request';
 import { useLayerScope } from './layer-helper';
 import SubTableModal from './forms/SubTableModal.vue';
 import CoderPreviewDrawer from './coder/CoderPreviewDrawer.vue';
 import CoderAiDesignModal from './coder/CoderAiDesignModal.vue';
-
-interface GenTableItem {
-  id: number;
-  tableName: string;
-  entityName: string;
-  title: string;
-  section: string;
-  pageSize: number;
-  orderColumn: string;
-  orderDesc: number;
-  labelColumn: string;
-  menuIcon: string;
-  tabColumn: string;
-  exportEnabled: number;
-  apiEnabled: number;
-  hasCreate: number;
-  hasEdit: number;
-  hasDelete: number;
-  menuEnabled: number;
-  migrated: number;
-  generatedAt: number;
-  columns: number;
-}
-
-interface GenColumnItem {
-  id: number;
-  tableId: number;
-  name: string;
-  label: string;
-  kind: string;
-  size: number;
-  widget: string;
-  defValue: string;
-  dictType: string;
-  relTable: string;
-  relValue: string;
-  relLabel: string;
-  filterOp: string;
-  listWidth: string;
-  tabGroup: string;
-  sortOrder: number;
-  nullable: number;
-  inList: number;
-  inFilter: number;
-  inCreate: number;
-  inEdit: number;
-  inQuick: number;
-  required: number;
-}
+import CoderColumnGrid from './coder/CoderColumnGrid.vue';
+import CoderTableModal from './coder/CoderTableModal.vue';
+import CoderColumnModal from './coder/CoderColumnModal.vue';
+import type { ColModalState, GenColumnItem, GenTableItem, TableModalState } from './coder/coder-types';
 
 interface Props {
   apiObj: string;
@@ -95,11 +33,7 @@ const canUpdate = computed(() => Boolean(props.conf?.canUpdate));
 const canDelete = computed(() => Boolean(props.conf?.canDelete));
 const aiReady = computed(() => Boolean(props.conf?.aiReady));
 
-const KIND_OPTIONS = ['string', 'text', 'int', 'long', 'decimal', 'bool', 'datetime'].map(v => ({ label: v, value: v }));
-const WIDGET_OPTIONS = ['text', 'textarea', 'number', 'select', 'switch', 'date', 'richtext', 'upload'].map(v => ({ label: v, value: v }));
-const FILTER_OP_OPTIONS = ['auto', 'like', 'eq', 'select', 'range'].map(v => ({ label: v, value: v }));
-
-const tableModal = reactive({
+const tableModal = reactive<TableModalState>({
   visible: false,
   id: 0,
   tableName: '',
@@ -118,7 +52,7 @@ const tableModal = reactive({
   menuEnabled: true
 });
 
-const colModal = reactive({
+const colModal = reactive<ColModalState>({
   visible: false,
   id: 0,
   tableId: 0,
@@ -493,171 +427,32 @@ onMounted(() => {
 
     <!-- Right: Column Designer -->
     <div class="min-w-0 flex flex-1 flex-col gap-3 overflow-auto">
-      <template v-if="activeTable">
-        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-black/8 pb-2.5 dark:border-white/10">
-          <div>
-            <div class="flex items-center gap-2">
-              <h2 class="text-base font-semibold">{{ activeTable.title }}</h2>
-              <NTag size="small" class="font-mono">{{ activeTable.tableName }}</NTag>
-              <NTag size="small" type="info">{{ activeTable.entityName }}</NTag>
-            </div>
-          </div>
-          <NSpace>
-            <NButton v-if="canCreate" size="small" type="primary" @click="openColModal()">新增字段</NButton>
-            <NButton v-if="aiReady && canUpdate" size="small" secondary type="info" @click="aiModal.visible = true">
-              AI 生成字段
-            </NButton>
-            <NButton v-if="canUpdate" size="small" secondary type="success" :loading="busy" @click="migrateTable">
-              同步数据库
-            </NButton>
-            <NButton v-if="activeTable.migrated === 1" size="small" secondary @click="openDataScreen">管理数据</NButton>
-            <NButton size="small" secondary @click="openPreview">预览源码</NButton>
-            <NButton v-if="canUpdate" size="small" secondary type="warning" :loading="busy" @click="buildCode(0)">
-              生成代码
-            </NButton>
-            <NButton v-if="canUpdate" size="small" quaternary @click="toggleOwn">
-              {{ activeTable.generatedAt > 0 ? '取消接管' : '标记接管' }}
-            </NButton>
-          </NSpace>
-        </div>
-
-        <NSpin :show="loadingCols" class="min-h-0 flex-1">
-          <NEmpty v-if="!columns.length" class="py-16" description="暂无字段，点击「新增字段」或「AI 生成字段」开始设计" />
-          <div v-else class="overflow-x-auto">
-            <table class="w-full border-collapse text-xs">
-              <thead>
-                <tr class="border-b border-black/10 text-left opacity-70 dark:border-white/10">
-                  <th class="p-2">字段名</th>
-                  <th class="p-2">显示名</th>
-                  <th class="p-2">类型</th>
-                  <th class="p-2">控件</th>
-                  <th class="p-2">列表</th>
-                  <th class="p-2">筛选</th>
-                  <th class="p-2">新增</th>
-                  <th class="p-2">编辑</th>
-                  <th class="p-2">必填</th>
-                  <th class="p-2">排序</th>
-                  <th class="p-2 text-right">操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="col in columns" :key="col.id" class="border-b border-black/6 dark:border-white/8">
-                  <td class="p-2 font-mono font-medium">{{ col.name }}</td>
-                  <td class="p-2" style="min-width: 110px">
-                    <NInput
-                      :value="col.label"
-                      size="tiny"
-                      :disabled="!canUpdate"
-                      @update:value="v => (col.label = v)"
-                      @blur="inlinePatchColumn(col, 'label', col.label)"
-                    />
-                  </td>
-                  <td class="p-2" style="min-width: 100px">
-                    <NSelect
-                      :value="col.kind"
-                      size="tiny"
-                      :disabled="!canUpdate"
-                      :options="KIND_OPTIONS"
-                      @update:value="v => inlinePatchColumn(col, 'kind', v)"
-                    />
-                  </td>
-                  <td class="p-2" style="min-width: 105px">
-                    <NSelect
-                      :value="col.widget"
-                      size="tiny"
-                      :disabled="!canUpdate"
-                      :options="WIDGET_OPTIONS"
-                      @update:value="v => inlinePatchColumn(col, 'widget', v)"
-                    />
-                  </td>
-                  <td class="p-2"><NCheckbox :checked="col.inList === 1" :disabled="!canUpdate" @update:checked="v => inlinePatchColumn(col, 'inList', v)" /></td>
-                  <td class="p-2"><NCheckbox :checked="col.inFilter === 1" :disabled="!canUpdate" @update:checked="v => inlinePatchColumn(col, 'inFilter', v)" /></td>
-                  <td class="p-2"><NCheckbox :checked="col.inCreate === 1" :disabled="!canUpdate" @update:checked="v => inlinePatchColumn(col, 'inCreate', v)" /></td>
-                  <td class="p-2"><NCheckbox :checked="col.inEdit === 1" :disabled="!canUpdate" @update:checked="v => inlinePatchColumn(col, 'inEdit', v)" /></td>
-                  <td class="p-2"><NCheckbox :checked="col.required === 1" :disabled="!canUpdate" @update:checked="v => inlinePatchColumn(col, 'required', v)" /></td>
-                  <td class="p-2" style="width: 72px">
-                    <NInputNumber
-                      :value="col.sortOrder"
-                      size="tiny"
-                      :show-button="false"
-                      :disabled="!canUpdate"
-                      @update:value="v => inlinePatchColumn(col, 'sortOrder', v ?? 0)"
-                    />
-                  </td>
-                  <td class="p-2 text-right">
-                    <NSpace justify="end" :size="4">
-                      <NButton v-if="canUpdate" size="tiny" quaternary @click="openColModal(col)">详情</NButton>
-                      <NPopconfirm v-if="canDelete" @positive-click="deleteColumn(col.id)">
-                        <template #trigger>
-                          <NButton size="tiny" quaternary type="error">删</NButton>
-                        </template>
-                        确定从设计中移除字段「{{ col.name }}」？
-                      </NPopconfirm>
-                    </NSpace>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </NSpin>
-      </template>
-
+      <CoderColumnGrid
+        v-if="activeTable"
+        :table="activeTable"
+        :columns="columns"
+        :loading="loadingCols"
+        :busy="busy"
+        :can-create="canCreate"
+        :can-update="canUpdate"
+        :can-delete="canDelete"
+        :ai-ready="aiReady"
+        @add-column="openColModal()"
+        @edit-column="openColModal"
+        @delete-column="deleteColumn"
+        @inline-patch="inlinePatchColumn"
+        @open-ai="aiModal.visible = true"
+        @migrate="migrateTable"
+        @open-data="openDataScreen"
+        @preview="openPreview"
+        @build-code="buildCode(0)"
+        @toggle-own="toggleOwn"
+      />
       <NEmpty v-else class="py-24" description="选择或新建一张业务表开始设计" />
     </div>
 
-    <!-- Table Modal -->
-    <NModal v-model:show="tableModal.visible" preset="dialog" :title="tableModal.id ? '编辑表信息' : '新建业务表'" style="width: 520px">
-      <NForm label-placement="left" :label-width="90" size="small" class="pt-2">
-        <NFormItem label="物理表名"><NInput v-model:value="tableModal.tableName" placeholder="如 biz_orders" /></NFormItem>
-        <NFormItem label="中文名称"><NInput v-model:value="tableModal.title" placeholder="如 订单管理" /></NFormItem>
-        <NFormItem label="实体类名"><NInput v-model:value="tableModal.entityName" placeholder="留空自动 Pascal 化" /></NFormItem>
-        <NFormItem label="路由分区"><NInput v-model:value="tableModal.section" placeholder="如 content" /></NFormItem>
-        <NFormItem label="每页条数"><NInputNumber v-model:value="tableModal.pageSize" :min="5" :max="200" class="w-full" /></NFormItem>
-        <NFormItem label="开放能力">
-          <NSpace>
-            <NCheckbox v-model:checked="tableModal.hasCreate">新增</NCheckbox>
-            <NCheckbox v-model:checked="tableModal.hasEdit">编辑</NCheckbox>
-            <NCheckbox v-model:checked="tableModal.hasDelete">删除</NCheckbox>
-            <NCheckbox v-model:checked="tableModal.exportEnabled">导出</NCheckbox>
-            <NCheckbox v-model:checked="tableModal.apiEnabled">开放 API</NCheckbox>
-            <NCheckbox v-model:checked="tableModal.menuEnabled">显示菜单</NCheckbox>
-          </NSpace>
-        </NFormItem>
-      </NForm>
-      <template #action>
-        <NButton size="small" @click="tableModal.visible = false">取消</NButton>
-        <NButton size="small" type="primary" @click="saveTable">保存</NButton>
-      </template>
-    </NModal>
-
-    <!-- Column Modal -->
-    <NModal v-model:show="colModal.visible" preset="dialog" :title="colModal.id ? '编辑字段详情' : '新增字段'" style="width: 540px">
-      <NForm label-placement="left" :label-width="90" size="small" class="pt-2">
-        <NFormItem label="字段名"><NInput v-model:value="colModal.name" placeholder="小写下划线，如 order_no" /></NFormItem>
-        <NFormItem label="中文标签"><NInput v-model:value="colModal.label" placeholder="如 订单号" /></NFormItem>
-        <NFormItem label="存储类型"><NSelect v-model:value="colModal.kind" :options="KIND_OPTIONS" /></NFormItem>
-        <NFormItem label="字段长度"><NInputNumber v-model:value="colModal.size" :min="0" :max="4000" class="w-full" /></NFormItem>
-        <NFormItem label="表单控件"><NSelect v-model:value="colModal.widget" :options="WIDGET_OPTIONS" /></NFormItem>
-        <NFormItem label="筛选算子"><NSelect v-model:value="colModal.filterOp" :options="FILTER_OP_OPTIONS" /></NFormItem>
-        <NFormItem label="字典类型"><NInput v-model:value="colModal.dictType" placeholder="可选，如 order_status" /></NFormItem>
-        <NFormItem label="关联表"><NInput v-model:value="colModal.relTable" placeholder="可选，如 biz_customer" /></NFormItem>
-        <NFormItem label="默认值"><NInput v-model:value="colModal.defValue" /></NFormItem>
-        <NFormItem label="行为开关">
-          <NSpace>
-            <NCheckbox v-model:checked="colModal.inList">列表</NCheckbox>
-            <NCheckbox v-model:checked="colModal.inFilter">筛选</NCheckbox>
-            <NCheckbox v-model:checked="colModal.inCreate">新增</NCheckbox>
-            <NCheckbox v-model:checked="colModal.inEdit">编辑</NCheckbox>
-            <NCheckbox v-model:checked="colModal.required">必填</NCheckbox>
-            <NSwitch v-model:value="colModal.nullable" size="small"><template #checked>可空</template><template #unchecked>非空</template></NSwitch>
-          </NSpace>
-        </NFormItem>
-      </NForm>
-      <template #action>
-        <NButton size="small" @click="colModal.visible = false">取消</NButton>
-        <NButton size="small" type="primary" @click="saveColumn">保存</NButton>
-      </template>
-    </NModal>
+    <CoderTableModal :form="tableModal" @save="saveTable" />
+    <CoderColumnModal :form="colModal" @save="saveColumn" />
 
     <CoderPreviewDrawer
       v-model:show="previewDrawer.visible"
