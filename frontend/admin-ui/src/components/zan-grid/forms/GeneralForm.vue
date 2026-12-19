@@ -127,86 +127,61 @@ const previewUrl = computed(() =>
   String(props.data?.previewUrl || (schemaConfig.value as any)?.previewUrl || '').trim()
 );
 
-const dynamicOptionCache = new Map<string, string>();
+const loadedOptions = new WeakMap<object, string>();
 let isUnmounted = false;
 let formConfigController: AbortController | null = null;
 let dependentOptionsController: AbortController | null = null;
 let previewController: AbortController | null = null;
 let dependentOptionsTimer: ReturnType<typeof setTimeout> | null = null;
 
-const dependentSourceFields = computed<string[]>(() => {
-  const keys = new Set<string>();
-  const allFields = collectAllSchemaFields(schemaConfig.value);
-  for (const field of allFields) {
-    const optionsUrl = String(field?.props?.optionsUrl || field?.optionsUrl || '').trim();
-    if (!optionsUrl) continue;
-    const depends = Array.isArray(field?.props?.dependsOn)
-      ? field.props.dependsOn
-      : field?.props?.dependsOn
-        ? [String(field.props.dependsOn)]
-        : [];
-    depends.forEach((dep: string) => {
-      if (dep) keys.add(String(dep));
-    });
-  }
-  return Array.from(keys);
-});
+const optionSources = computed(() => collectAllSchemaFields(schemaConfig.value).flatMap(field => {
+  const path = String(field?.props?.optionsUrl || field?.optionsUrl || '').trim();
+  if (!path) return [];
+  const raw = field.props?.dependsOn;
+  const depends: string[] = (Array.isArray(raw) ? raw : [raw]).filter(Boolean).map(String).sort();
+  return [{ field, url: resolveCrudActionUrl(props.apiObj, path), depends }];
+}));
+
+const dependentSourceFields = computed(() => [...new Set(optionSources.value.flatMap(source => source.depends))]);
 
 async function refreshDependentOptions() {
   if (isUnmounted) return;
   dependentOptionsController?.abort();
   const controller = new AbortController();
   dependentOptionsController = controller;
-
-  const allFields = collectAllSchemaFields(schemaConfig.value);
-  let mutated = false;
-
-  for (const field of allFields) {
-    if (isUnmounted || controller.signal.aborted) return;
-    const optionsUrl = String(field?.props?.optionsUrl || field?.optionsUrl || '').trim();
-    if (!optionsUrl) continue;
-    const depends = Array.isArray(field?.props?.dependsOn)
-      ? field.props.dependsOn
-      : field?.props?.dependsOn
-        ? [String(field.props.dependsOn)]
-        : [];
-    const params: Record<string, any> = { ...shellStore.contextParams };
-    depends.forEach((dep: string) => {
-      if (formModel.value[dep] !== undefined) {
-        params[dep] = formModel.value[dep];
-      }
-    });
-    const sig = `${field.field}:${optionsUrl}:${JSON.stringify(params)}`;
-    if (dynamicOptionCache.get(field.field) === sig) continue;
-
-    try {
-      const res = await request<any>({
-        url: resolveCrudActionUrl(props.apiObj, optionsUrl),
-        method: 'get',
-        params,
-        signal: controller.signal
-      } as any);
-      if (isUnmounted || controller.signal.aborted) return;
-      if (res?.error) continue;
-      const raw = Array.isArray(res?.data) ? res.data : Array.isArray(res?.data?.data) ? res.data.data : [];
-      field.options = raw.map((opt: any) => ({
-        label: String(opt?.label ?? opt?.Label ?? opt?.name ?? opt?.value ?? ''),
-        value: opt?.value ?? opt?.Value ?? opt?.id ?? '',
-        disabled: Boolean(opt?.disabled)
-      }));
-      dynamicOptionCache.set(field.field, sig);
-      mutated = true;
-    } catch {
-      // keep previous options on transient error
+  const { signal } = controller;
+  const requests = new Map<string, { url: string; params: ZanFormData; fields: any[] }>();
+  for (const { field, url, depends } of optionSources.value) {
+    const params: ZanFormData = { ...shellStore.contextParams };
+    for (const dep of depends) {
+      if (formModel.value[dep] !== undefined) params[dep] = formModel.value[dep];
     }
+    const key = JSON.stringify([url, params]);
+    if (loadedOptions.get(field) === key) continue;
+    const group = requests.get(key);
+    if (group) group.fields.push(field);
+    else requests.set(key, { url, params, fields: [field] });
   }
 
-  if (mutated && !isUnmounted && !controller.signal.aborted) {
-    schemaConfig.value = { ...schemaConfig.value };
-  }
+  await Promise.all(Array.from(requests, async ([key, { url, params, fields }]) => {
+    const res = await request<any>({ url, method: 'get', params, signal });
+    if (signal.aborted || res.error) return;
+    const raw = Array.isArray(res.data) ? res.data : res.data?.data;
+    if (!Array.isArray(raw)) return;
+    const options = raw.map(opt => ({
+      label: String(opt?.label ?? opt?.Label ?? opt?.name ?? opt?.value ?? ''),
+      value: opt?.value ?? opt?.Value ?? opt?.id ?? '',
+      disabled: Boolean(opt?.disabled)
+    }));
+    for (const field of fields) {
+      field.options = options;
+      loadedOptions.set(field, key);
+    }
+  }));
 }
 
 function scheduleDependentOptionsRefresh() {
+  dependentOptionsController?.abort();
   if (dependentOptionsTimer) clearTimeout(dependentOptionsTimer);
   dependentOptionsTimer = setTimeout(() => {
     dependentOptionsTimer = null;
@@ -215,15 +190,13 @@ function scheduleDependentOptionsRefresh() {
 }
 
 function schedulePreview() {
-  if (!previewUrl.value) {
-    previewText.value = '';
-    return;
-  }
+  previewController?.abort();
+  previewText.value = '';
+  if (!previewUrl.value) return;
   if (previewTimer) clearTimeout(previewTimer);
   previewTimer = setTimeout(async () => {
     previewTimer = null;
     if (isUnmounted || !previewUrl.value) return;
-    previewController?.abort();
     const controller = new AbortController();
     previewController = controller;
     try {
@@ -254,7 +227,7 @@ function schedulePreview() {
 }
 
 watch(
-  () => dependentSourceFields.value.map(key => formModel.value[key]),
+  () => JSON.stringify(Object.fromEntries(dependentSourceFields.value.map(key => [key, formModel.value[key]]))),
   () => {
     if (!loading.value && dependentSourceFields.value.length > 0) {
       scheduleDependentOptionsRefresh();
@@ -262,17 +235,9 @@ watch(
   }
 );
 
-watch(
-  () => (previewUrl.value ? JSON.stringify(formModel.value) : ''),
-  () => {
-    if (!loading.value && previewUrl.value) {
-      schedulePreview();
-    }
-  }
-);
-
+const labeledSchema = computed(() => decorateSchemaLabels(schemaConfig.value));
 const formSchema = computed<ZanFormSchema>(() => {
-  const decorated = applyDynamicFieldRules(decorateSchemaLabels(schemaConfig.value), formModel.value);
+  const decorated = applyDynamicFieldRules(labeledSchema.value, formModel.value);
   if (props.layerId) {
     return {
       ...decorated,
@@ -359,6 +324,16 @@ function buildInitialVisibleValues() {
   });
 
   return initialValues;
+}
+
+// Preserve the reactive model so unrelated edits do not invalidate every rule and option source.
+function updateFormModel(values: ZanFormData) {
+  const target = formModel.value;
+  for (const key of Object.keys(target)) {
+    if (!Object.prototype.hasOwnProperty.call(values, key)) delete target[key];
+  }
+  Object.assign(target, values);
+  if (previewUrl.value && !loading.value) schedulePreview();
 }
 
 function applyInitialModel(values: ZanFormData, submitBase?: Record<string, any>) {
@@ -494,7 +469,6 @@ async function loadFormConfig() {
       : await listConfAsync(resolveCrudActionUrl(props.apiObj, confAction), confRequestParams, controller.signal);
     if (isUnmounted || controller.signal.aborted) return;
     if (!isSuccessfulResponse(initData)) throw new Error('加载表单配置失败');
-    dynamicOptionCache.clear();
     applyFormRuntimeConfig(initData?.data);
 
     if (!hasFormItems.value) {
@@ -537,20 +511,13 @@ async function loadFormConfig() {
   }
 }
 
-function normalizeSubmitData(values: ZanFormData, options: { joinTopLevelArrays?: boolean } = { joinTopLevelArrays: true }) {
-  return normalizeFormSubmitData(baseSubmitData.value, values, schemaConfig.value, batchRowsMetas.value, options);
-}
-
 function buildRequestData(result: ZanFormSubmitResult) {
   const hasMappedPayload = Object.keys(result.payload || {}).length > 0;
   const payload = hasMappedPayload ? result.payload : result.values;
-  return normalizeSubmitData(
-    {
-      ...cloneFormValue(baseSubmitData.value),
-      ...cloneFormValue(payload)
-    },
-    { joinTopLevelArrays: !hasMappedPayload }
-  );
+  return normalizeFormSubmitData(baseSubmitData.value, payload, schemaConfig.value, batchRowsMetas.value, {
+    joinTopLevelArrays: !hasMappedPayload,
+    activeValues: result.values
+  });
 }
 
 async function handleRendererSubmit(result: ZanFormSubmitResult) {
@@ -688,7 +655,8 @@ onBeforeUnmount(() => {
       />
       <ZanNaiveFormRenderer
         ref="schemaFormRef"
-        v-model="formModel"
+        :model-value="formModel"
+        @update:model-value="updateFormModel"
         :schema="formSchema"
         :custom-components="customWidgets"
         :submit-context="submitContext"
@@ -758,6 +726,10 @@ onBeforeUnmount(() => {
   padding: 12px 16px 8px;
   overflow-y: auto;
   box-sizing: border-box;
+}
+
+.form-content :deep(.zan-naive-form__section > .n-grid > .n-form-item) {
+  margin-block-end: 8px;
 }
 
 .form-actions-fixed {

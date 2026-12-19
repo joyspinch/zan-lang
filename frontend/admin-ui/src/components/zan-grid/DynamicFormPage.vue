@@ -115,16 +115,19 @@ const tabs = computed<FormTabSpec[]>(() => {
       resetAfterSubmit: Boolean(t.resetAfterSubmit),
       presets: Array.isArray(t.presets) ? t.presets : [],
       actions: Array.isArray(t.actions) ? t.actions : [],
-      formItems: Array.isArray(t.formItems) ? t.formItems : []
+      formItems: Array.isArray(t.formItems) ? t.formItems : Array.isArray(t.FormItems) ? t.FormItems : []
     }));
   }
-  const flatItems = Array.isArray(props.conf?.formItems) ? props.conf.formItems : [];
+  const flatItems = Array.isArray(props.conf?.formItems) ? props.conf.formItems
+    : Array.isArray(props.conf?.FormItems) ? props.conf.FormItems : [];
   return [
     {
       key: 'default',
       label: title.value,
       submitUrl: defaultSubmitUrl.value,
       submitLabel: String(props.conf?.submitLabel || '保存'),
+      hideSubmit: Boolean(props.conf?.hideSubmit),
+      resetAfterSubmit: Boolean(props.conf?.resetAfterSubmit),
       presets: Array.isArray(props.conf?.presets) ? props.conf.presets : [],
       actions: Array.isArray(props.conf?.actions) ? props.conf.actions : [],
       formItems: flatItems
@@ -135,20 +138,10 @@ const tabs = computed<FormTabSpec[]>(() => {
 const zanFormWidgets = getFormWidgetRegistry();
 
 function buildTabSchema(tab: FormTabSpec): ZanFormSchema {
-  const showInnerTitle = tabs.value.length === 1 && tab.label !== title.value;
-  const normalized = normalizeFormConfig(
-    {
-      title: showInnerTitle ? tab.label : '',
-      cols: 24,
-      labelWidth: 140,
-      labelPlacement: 'top',
-      formItems: tab.formItems
-    },
-    showInnerTitle ? tab.label : '',
-    false
-  );
+  const innerTitle = tabs.value.length === 1 && tab.label !== title.value ? tab.label : '';
+  const normalized = normalizeFormConfig({ formItems: tab.formItems }, innerTitle, false);
   return {
-    title: showInnerTitle ? tab.label : '',
+    title: innerTitle,
     layout: {
       labelWidth: 140,
       labelPlacement: 'top',
@@ -166,10 +159,24 @@ function buildTabSchema(tab: FormTabSpec): ZanFormSchema {
 
 const tabModels = computed(() => tabs.value.map(tab => {
   const schema = buildTabSchema(tab);
-  const keys = new Set<string>(collectAllSchemaFields(schema)
+  const keys = new Set<string>(collectAllSchemaFields(schema, true)
     .filter(field => field.field && field.component !== 'divider').map(field => field.field));
+  // Each renderer deep-watches its input. Subscribe only to this group's fields.
+  // Rule evaluation still sees the complete model for cross-group dependencies.
+  const model = computed(() => {
+    const values: Record<string, unknown> = {};
+    for (const key of keys) {
+      const value = formValues.value[key];
+      if (value !== undefined) values[key] = value;
+    }
+    return values;
+  });
   const resolved = computed(() => applyDynamicFieldRules(schema, formValues.value));
-  return { ...tab, keys, get schema() { return resolved.value; } };
+  return {
+    ...tab, keys, fields: schema.sections?.[0].fields ?? [],
+    get values() { return model.value; },
+    get schema() { return resolved.value; }
+  };
 }));
 type TabModel = typeof tabModels.value[number];
 
@@ -180,9 +187,9 @@ function updateTab(tab: TabModel, values: Record<string, unknown>) {
 
 function hydrateInitialValues() {
   const next: Record<string, any> = {};
-  for (const tab of tabs.value) {
-    for (const item of tab.formItems) {
-      if (item?.field && item.defaultValue !== undefined) {
+  for (const tab of tabModels.value) {
+    for (const item of tab.fields) {
+      if (item.field && item.component !== 'divider' && item.defaultValue !== undefined) {
         next[item.field] = cloneFormValue(item.defaultValue);
       }
     }
@@ -420,7 +427,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
 
                   <ZanNaiveFormRenderer
                     :ref="(el: any) => setTabFormRef(tab.key, el)"
-                    :model-value="formValues"
+                    :model-value="tab.values"
                     :schema="tab.schema"
                     :disabled="blocked"
                     validation-locale="zh-CN"

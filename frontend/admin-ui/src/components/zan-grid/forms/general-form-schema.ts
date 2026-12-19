@@ -16,20 +16,23 @@ export interface BatchRowsMeta {
   entries: Array<{ rowId: any; targetFormField: string; sourceFormField: string }>;
 }
 
-export function collectAllSchemaFields(schema: ZanFormSchema): any[] {
+export function collectAllSchemaFields(schema: ZanFormSchema, includeConditionalOptions = false): any[] {
   const out: any[] = [];
   const walkFields = (fields?: any[]) => {
     if (!Array.isArray(fields)) return;
     fields.forEach(f => {
       out.push(f);
-      (f?.options || []).forEach((opt: any) => {
-        walkFields(opt?.fields);
-        (opt?.sections || []).forEach((sec: any) => walkFields(sec?.fields));
-      });
-      (f?.children || []).forEach((br: any) => {
-        walkFields(br?.fields);
-        (br?.sections || []).forEach((sec: any) => walkFields(sec?.fields));
-      });
+      const visitBranch = (branch: any) => {
+        walkFields(branch?.fields);
+        branch?.sections?.forEach((section: any) => walkFields(section.fields));
+      };
+      f?.options?.forEach(visitBranch);
+      f?.children?.forEach(visitBranch);
+      if (includeConditionalOptions && Array.isArray(f?.optionsWhen)) {
+        for (const rule of f.optionsWhen) {
+          if (Array.isArray(rule?.options)) rule.options.forEach(visitBranch);
+        }
+      }
     });
   };
   (schema.sections || []).forEach(sec => walkFields(sec.fields));
@@ -277,12 +280,19 @@ export function normalizeFormSubmitData(
   values: ZanFormData,
   schema: ZanFormSchema,
   batchRowsMetas: BatchRowsMeta[],
-  options: { joinTopLevelArrays?: boolean } = { joinTopLevelArrays: true }
+  options: { joinTopLevelArrays?: boolean; activeValues?: ZanFormData } = {}
 ): Record<string, any> {
-  const submitData: Record<string, any> = {
-    ...cloneFormValue(baseSubmitData),
-    ...cloneFormValue(values)
-  };
+  const submitData = cloneFormValue(baseSubmitData);
+  const fields = collectAllSchemaFields(schema, true);
+  // An edit response can contain old branch values. Keep metadata and explicit submit mappings.
+  if (options.activeValues) {
+    for (const field of fields) {
+      if (field.field && !Object.prototype.hasOwnProperty.call(options.activeValues, field.field)) {
+        delete submitData[field.field];
+      }
+    }
+  }
+  Object.assign(submitData, cloneFormValue(values));
 
   if (batchRowsMetas.length > 0) {
     batchRowsMetas.forEach(meta => {
@@ -298,7 +308,7 @@ export function normalizeFormSubmitData(
   }
 
   const customFieldKeys = new Set(
-    collectAllSchemaFields(schema)
+    fields
       .filter(f => f?.component === 'custom' || f?.props?.joinArray === false)
       .map(f => String(f.field))
   );
@@ -325,87 +335,61 @@ export function normalizeFormSubmitData(
   return submitData;
 }
 
-export function applyDynamicFieldRules(schema: ZanFormSchema, values: Record<string, any>): ZanFormSchema {
-  const fields = collectAllSchemaFields(schema);
-  const hasDynamicRules = fields.some(
-    (f: any) => (Array.isArray(f?.optionsWhen) && f.optionsWhen.length > 0) || (Array.isArray(f?.propsWhen) && f.propsWhen.length > 0)
-  );
-  if (!hasDynamicRules) return schema;
-
-  const nextSchema = cloneFormValue(schema) || { sections: [] };
-
-  const patchFields = (list?: any[]): any[] => {
-    if (!Array.isArray(list)) return [];
-    return list.map(rawField => {
-      if (!rawField || typeof rawField !== 'object') return rawField;
-      let field = { ...rawField };
-
-      const optionsWhen = Array.isArray(field.optionsWhen) ? field.optionsWhen : [];
-      if (optionsWhen.length > 0) {
-        const matchedOpt = optionsWhen.find((rule: any) => matchesConditionRules(values, rule?.when));
-        if (matchedOpt && Array.isArray(matchedOpt.options)) {
-          field.options = matchedOpt.options.map((opt: any) => ({
-            label: String(opt?.label ?? opt?.Label ?? opt?.name ?? opt?.value ?? ''),
-            value: opt?.value ?? opt?.Value ?? '',
-            disabled: Boolean(opt?.disabled),
-            fields: opt?.fields,
-            sections: opt?.sections
-          }));
-        }
-      }
-
-      const propsWhen = Array.isArray(field.propsWhen) ? field.propsWhen : [];
-      if (propsWhen.length > 0) {
-        propsWhen.forEach((rule: any) => {
-          if (!matchesConditionRules(values, rule?.when)) return;
-          if (rule.props && typeof rule.props === 'object') {
-            field.props = { ...(field.props || {}), ...rule.props };
-          }
-          if (rule.label !== undefined) field.label = String(rule.label);
-          if (rule.placeholder !== undefined) field.placeholder = String(rule.placeholder);
-          if (rule.help !== undefined) field.help = String(rule.help);
-        });
-      }
-
-      if (Array.isArray(field.options)) {
-        field.options = field.options.map((opt: any) => ({
-          ...opt,
-          ...(Array.isArray(opt?.fields) ? { fields: patchFields(opt.fields) } : {}),
-          ...(Array.isArray(opt?.sections)
-            ? { sections: opt.sections.map((sec: any) => ({ ...sec, fields: patchFields(sec.fields) })) }
-            : {})
-        }));
-      }
-      if (Array.isArray(field.children)) {
-        field.children = field.children.map((br: any) => ({
-          ...br,
-          ...(Array.isArray(br?.fields) ? { fields: patchFields(br.fields) } : {}),
-          ...(Array.isArray(br?.sections)
-            ? { sections: br.sections.map((sec: any) => ({ ...sec, fields: patchFields(sec.fields) })) }
-            : {})
-        }));
-      }
-
-      return field;
-    });
-  };
-
-  if (nextSchema.sections?.length) {
-    nextSchema.sections = nextSchema.sections.map(sec => ({
-      ...sec,
-      fields: patchFields(sec.fields)
-    }));
+// Keep unchanged arrays and fields stable for the renderer, including large option lists.
+function mapChanged<T>(list: T[] | undefined, transform: (item: T) => T) {
+  if (!list?.length) return list;
+  let result: T[] | undefined;
+  for (let i = 0; i < list.length; i++) {
+    const next = transform(list[i]);
+    if (next === list[i]) continue;
+    result ??= list.slice();
+    result[i] = next;
   }
-  if (nextSchema.tabs?.length) {
-    nextSchema.tabs = nextSchema.tabs.map(tab => ({
-      ...tab,
-      sections: (tab.sections || []).map(sec => ({
-        ...sec,
-        fields: patchFields(sec.fields)
-      }))
-    }));
-  }
-
-  return nextSchema;
+  return result ?? list;
 }
 
+export function applyDynamicFieldRules(schema: ZanFormSchema, values: Record<string, any>): ZanFormSchema {
+  function patchBranch(branch: any): any {
+    if (!branch) return branch;
+    const fields = mapChanged(branch.fields, patchField);
+    const sections = mapChanged(branch.sections, patchBranch);
+    if (fields === branch.fields && sections === branch.sections) return branch;
+    return { ...branch, ...(fields && { fields }), ...(sections && { sections }) };
+  }
+
+  function patchField(field: any): any {
+    if (!field) return field;
+    let options = field.options;
+    if (Array.isArray(field.optionsWhen)) {
+      const matched = field.optionsWhen.find((rule: any) => matchesConditionRules(values, rule?.when));
+      if (Array.isArray(matched?.options)) {
+        options = matched.options.map((option: any) => ({
+          ...option,
+          label: String(option?.label ?? option?.Label ?? option?.name ?? option?.value ?? option?.Value ?? ''),
+          value: option?.value ?? option?.Value ?? '',
+          disabled: Boolean(option?.disabled)
+        }));
+      }
+    }
+    options = mapChanged(options, patchBranch);
+    const children = mapChanged(field.children, patchBranch);
+    let next = field;
+    if (options !== field.options || children !== field.children) next = { ...field, options, children };
+    if (Array.isArray(field.propsWhen)) {
+      for (const rule of field.propsWhen) {
+        if (!rule || !matchesConditionRules(values, rule.when)) continue;
+        if (next === field) next = { ...field };
+        if (rule.props && typeof rule.props === 'object') next.props = { ...next.props, ...rule.props };
+        if (rule.label !== undefined) next.label = String(rule.label);
+        if (rule.placeholder !== undefined) next.placeholder = String(rule.placeholder);
+        if (rule.help !== undefined) next.help = String(rule.help);
+      }
+    }
+    return next;
+  }
+
+  const sections = mapChanged(schema.sections, patchBranch);
+  const tabs = mapChanged(schema.tabs, patchBranch);
+  if (sections === schema.sections && tabs === schema.tabs) return schema;
+  return { ...schema, sections, tabs };
+}

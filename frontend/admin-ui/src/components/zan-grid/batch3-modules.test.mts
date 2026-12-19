@@ -34,12 +34,52 @@ import {
   parseTextParams
 } from './api-docs/api-docs-parser';
 import {
+  applyDynamicFieldRules,
   buildFallbackFormConfig,
   collectAllSchemaFields,
   decorateSchemaLabels,
   expandBatchRowsSchema,
   normalizeFormSubmitData
 } from './forms/general-form-schema';
+
+test('dynamic rules copy only the affected paths and preserve nested rule precedence', () => {
+  const when = { field: 'mode', equals: 'manual' };
+  const note = { field: 'note', component: 'input', props: { size: 'small' }, propsWhen: [
+    { when, label: '手工备注', props: { rows: 2 } },
+    { when, label: '备注详情', help: '可留空', props: { rows: 3 } }
+  ] };
+  const branch = { field: 'region', component: 'select', optionsWhen: [
+    { when, options: [{ Label: '北区', Value: 0, sections: [{ fields: [note] }] }] },
+    { when, options: [{ label: '重复', value: 1 }] }
+  ] };
+  const other = { field: 'kind', component: 'select', options: [{ label: 'A', value: 1 }] };
+  const schema: any = { tabs: [{ sections: [{ fields: [branch, other] }] }, { sections: [] }] };
+  assert.equal(applyDynamicFieldRules(schema, {}), schema);
+  const resolved: any = applyDynamicFieldRules(schema, { mode: 'manual' });
+  assert.equal(resolved.tabs[1], schema.tabs[1]);
+  const fields = resolved.tabs[0].sections[0].fields;
+  assert.equal(fields[1], other);
+  assert.equal(fields[0].options[0].value, 0);
+  const nested = fields[0].options[0].sections[0].fields[0];
+  assert.equal(nested.label, '备注详情');
+  assert.equal(nested.help, '可留空');
+  assert.deepEqual(nested.props, { size: 'small', rows: 3 });
+  assert.deepEqual(note.props, { size: 'small' });
+  assert.equal(applyDynamicFieldRules(schema, { mode: 'auto' }), schema);
+  assert.deepEqual(collectAllSchemaFields(schema, true).map(f => f.field), ['region', 'note', 'kind']);
+});
+
+test('editing omits dormant field values from the read response and keeps metadata and explicit mappings', () => {
+  const base = { id: 10, revision: 3, comment: '旧备注', limit: 12 };
+  const schema: any = { sections: [{ fields: [
+    { field: 'mode', component: 'select', children: [{ values: ['manual'], fields: [
+      { field: 'comment', component: 'input' }, { field: 'limit', component: 'input-number' }
+    ] }] }
+  ] }] };
+  const result = normalizeFormSubmitData(base, { mode: 'auto', limit: 0 }, schema, [], { activeValues: { mode: 'auto' } });
+  assert.deepEqual(result, { id: 10, revision: 3, mode: 'auto', limit: 0 });
+  assert.equal(base.comment, '旧备注');
+});
 
 test('column-helpers infers types from samples and formats cell values', () => {
   const sample = [

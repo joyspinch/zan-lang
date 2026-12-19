@@ -65,9 +65,9 @@ async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [], con
     if (endpoint === 'options') {
       const source = url.pathname.split('/').at(-2);
       optionReads.push(source);
-      data = [{ id: 0, name: `${source}名称`, code: 'N', title: `${source}简称` }];
+      data = [{ id: 0, name: `${url.searchParams.get('city') || source}名称`, code: 'N', title: `${source}简称` }];
     }
-    if (endpoint === 'field') {
+    if (endpoint === 'field' || endpoint === 'save' || endpoint === 'addsave') {
       const payload = request.postDataJSON();
       writes.push(payload);
       if (saveField) return route.fulfill({ json: await saveField(payload, writes.length) });
@@ -88,9 +88,129 @@ async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [], con
   await customers.waitFor();
   scripts.clear();
   await customers.click();
-  if (config.pageType !== 'bi') await expect(page.locator('td[data-field=name]')).toHaveText('客户 1');
+  if (config.pageType === 'form') await expect(page.locator('.dynamic-form-page')).toBeVisible();
+  else if (config.pageType !== 'bi') await expect(page.locator('td[data-field=name]')).toHaveText('客户 1');
   return { page, reads, fixtures, departments, scripts, optionReads, writes };
 }
+
+const inputField = (page, key) => page.locator(`[data-zan-field="${key}"] input:visible`).first();
+
+test('dynamic forms normalize defaults, focus invalid groups and omit inactive option branches', async t => {
+  const { page, writes } = await openWorkbench(t, null, {
+    config: {
+      pageType: 'form', submitAllTabs: true, values: { revision: 7, extra: '旧分支' },
+      tabs: [
+        { key: 'base', label: '基本信息', formItems: [
+          { field: 'limit', component: 'input-number', label: '额度', defaultValue: '12' },
+          { field: 'mode', component: 'input', label: '模式', defaultValue: '普通' }
+        ] },
+        { key: 'detail', label: '业务配置', formItems: [
+          { field: 'owner', label: '负责人', required: true,
+            propsWhen: [{ when: { field: 'mode', equals: '加急' }, placeholder: '填写加急负责人' }] },
+          { field: 'region', component: 'select', label: '地区', defaultValue: 'north',
+            optionsWhen: [{ when: { field: 'mode', equals: '加急' }, options: [
+              { value: 'north', label: '北区', fields: [{ field: 'extra', label: '附加', component: 'input' }] }
+            ] }] }
+        ] }
+      ]
+    }
+  });
+  await inputField(page, 'mode').press('Control+s');
+  await expect(page.getByText('负责人不能为空')).toBeVisible();
+  await expect(inputField(page, 'owner')).toBeFocused();
+  assert.equal(writes.length, 0);
+  await inputField(page, 'owner').fill('林知夏');
+  await page.getByText('基本信息', { exact: true }).click();
+  await inputField(page, 'mode').press('Control+s');
+  await expect.poll(() => writes.length).toBe(1);
+  assert.deepEqual(writes[0], { revision: 7, limit: 12, mode: '普通', owner: '林知夏', region: 'north' });
+  await inputField(page, 'mode').fill('加急');
+  await page.getByText('业务配置', { exact: true }).click();
+  await expect(inputField(page, 'owner')).toHaveAttribute('placeholder', '填写加急负责人');
+  await inputField(page, 'extra').fill('新分支');
+  await inputField(page, 'extra').press('Control+s');
+  await expect.poll(() => writes.length).toBe(2);
+  assert.equal(writes[1].extra, '新分支');
+});
+
+test('dialog fields share dependent options and refresh once for changed parameters', async t => {
+  const { page, optionReads, writes } = await openWorkbench(t, null, {
+    config: { Filters: [], Tools: [{ Action: 'Add', Name: '新建客户', schema: { sections: [{ fields: [
+      { field: 'city', label: '城市', component: 'input', defaultValue: '上海' },
+      { field: 'note', label: '备注', component: 'input' },
+      ...['owner', 'reviewer'].map(field => ({
+        field, label: field, component: 'select', props: { optionsUrl: '/staff/options', dependsOn: 'city' }
+      }))
+    ] }] } }] }
+  });
+  await page.getByText('新建客户', { exact: true }).click();
+  await expect(inputField(page, 'city')).toHaveValue('上海');
+  assert.deepEqual(optionReads, ['staff']);
+  let release;
+  const delayed = new Promise(resolve => { release = resolve; });
+  await page.route(url => url.pathname.endsWith('/staff/options') && url.searchParams.get('city') === '宁波', async route => {
+    await delayed;
+    await route.fulfill({ json: { code: 0, data: [{ id: 1, name: '旧候选' }] } });
+  });
+  try {
+    const slow = page.waitForRequest(request => new URL(request.url()).searchParams.get('city') === '宁波');
+    await inputField(page, 'city').fill('宁波');
+    await slow;
+    await inputField(page, 'city').fill('杭州');
+    await expect.poll(() => optionReads.length).toBe(2);
+  } finally {
+    release();
+  }
+  for (const key of ['owner', 'reviewer']) {
+    const select = page.locator(`[data-zan-field=${key}] .n-base-selection`);
+    await select.click();
+    await page.locator('.n-base-select-option:visible').getByText('杭州名称').click();
+    await expect(page.locator('.n-base-select-menu:visible')).toHaveCount(0);
+    await expect(select).toContainText('杭州名称');
+  }
+  await inputField(page, 'note').fill('保留输入');
+  await inputField(page, 'note').press('Control+Enter');
+  await expect(page.locator('.form-renderer-container')).toBeHidden();
+  assert.deepEqual(optionReads, ['staff', 'staff']);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].owner, 0);
+  assert.equal(writes[0].reviewer, 0);
+  assert.equal(writes[0].city, '杭州');
+  assert.equal(writes[0].note, '保留输入');
+});
+
+test('saving a group keeps sibling drafts through a rejected save, retry and server readback', async t => {
+  const { page, writes, fixtures } = await openWorkbench(t, null, {
+    config: {
+      pageType: 'form', dataUrl: 'settings',
+      tabs: [
+        { key: 'base', label: '基本信息', formItems: [{ field: 'company', label: '公司' }] },
+        { key: 'address', label: '联系信息', FormItems: [{ Field: 'city', Label: '城市', DefaultValue: '北京' }] }
+      ]
+    },
+    saveField: (_, n) => {
+      if (n === 1) return { code: 500, msg: '公司已存在' };
+      fixtures.settings = { company: '赞科技有限公司', city: '服务端旧值' };
+      return { code: 0 };
+    }
+  });
+  await page.getByText('联系信息', { exact: true }).click();
+  const city = inputField(page, 'city');
+  await expect(city).toHaveValue('北京');
+  await city.fill('南京');
+  await page.getByText('基本信息', { exact: true }).click();
+  const company = inputField(page, 'company');
+  await company.fill('赞');
+  await company.press('Control+s');
+  await expect(page.locator('.dynamic-form-page .n-alert')).toContainText('公司已存在');
+  await expect(company).toHaveValue('赞');
+  await company.fill('赞科技');
+  await company.press('Control+s');
+  await expect(company).toHaveValue('赞科技有限公司');
+  await page.getByText('联系信息', { exact: true }).click();
+  await expect(city).toHaveValue('南京');
+  assert.deepEqual(writes, [{ company: '赞' }, { company: '赞科技' }]);
+});
 
 test('collapsed filters defer controls and share option reads while keeping per-field labels and values', async t => {
   const select = (Field, OptionsUrl, extra) => ({ Type: 'select', Name: Field, Field, OptionsUrl, ...extra });
