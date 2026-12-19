@@ -39,11 +39,18 @@ class ZanEmbedRuntime {
 
     [NoAlloc]
     static nint EmptyStringPtr() {
-        if (Atomic.Load(ref s_emptyInit, MemoryOrder.Acquire) == 0) {
-            s_empty.W0 = STR_LIT_W0_EMPTY;
-            s_empty.W1 = STR_LIT_W1;
-            s_empty.Nul = (byte)0;
-            Atomic.Store(ref s_emptyInit, 1, MemoryOrder.Release);
+        int st = Atomic.Load(ref s_emptyInit, MemoryOrder.Acquire);
+        if (st != 2) {
+            if (st == 0 && Atomic.CompareExchangeBool(ref s_emptyInit, 0, 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+                s_empty.W0 = STR_LIT_W0_EMPTY;
+                s_empty.W1 = STR_LIT_W1;
+                s_empty.Nul = (byte)0;
+                Atomic.Store(ref s_emptyInit, 2, MemoryOrder.Release);
+            } else {
+                while (Atomic.Load(ref s_emptyInit, MemoryOrder.Acquire) != 2) {
+                    Atomic.Pause();
+                }
+            }
         }
         return NativeMemory.AddressOf(ref s_empty.Nul);
     }
@@ -83,9 +90,9 @@ class ZanEmbedRuntime {
 
     [NoAlloc]
     static nint FindEntry(nint name) {
-        nint tab = s_tab;
-        long cnt = s_cnt;
-        if (name == (nint)0 || tab == (nint)0) return (nint)0;
+        nint tab = Atomic.Load(ref s_tab, MemoryOrder.Acquire);
+        long cnt = Atomic.Load(ref s_cnt, MemoryOrder.Acquire);
+        if (name == (nint)0 || tab == (nint)0 || cnt <= 0L) return (nint)0;
         for (long i = 0L; i < cnt; i++) {
             ref ZanEmbedEnt e = ref NativeMemory.At<ZanEmbedEnt>(tab, i);
             if (e.Name != (nint)0 && CStrEq(e.Name, name) != 0) {
@@ -127,15 +134,16 @@ class ZanEmbedRuntime {
             }
             cur = v.Next;
         }
+        Atomic.Store(ref s_gate, 0, MemoryOrder.Release);
+
+        // Allocate and copy outside s_gate spinlock to avoid holding lock across heap ops.
         nint entryPtr = NativeMemory.Alloc((long)sizeof(ZanEmbedView));
         if (entryPtr == (nint)0) {
-            Atomic.Store(ref s_gate, 0, MemoryOrder.Release);
             return EmptyStringPtr();
         }
         nint text = AllocEmbedString(len);
         if (text == (nint)0) {
             NativeMemory.Free(entryPtr);
-            Atomic.Store(ref s_gate, 0, MemoryOrder.Release);
             return EmptyStringPtr();
         }
         if (len != 0UL) {
@@ -149,6 +157,22 @@ class ZanEmbedRuntime {
             }
             // ZAN_STR_LEN_OFF = -12
             NativeMemory.Write<uint>(text - (nint)12, (uint)visibleLen);
+        }
+
+        while (Atomic.Exchange(ref s_gate, 1, MemoryOrder.Acquire) != 0) {
+            Atomic.Pause();
+        }
+        nint check = s_views;
+        while (check != (nint)0) {
+            ref ZanEmbedView v = ref NativeMemory.AsRef<ZanEmbedView>(check);
+            if (v.Source == source && v.Len == len) {
+                nint existing = v.Text;
+                Atomic.Store(ref s_gate, 0, MemoryOrder.Release);
+                NativeMemory.Free(text - (nint)16);
+                NativeMemory.Free(entryPtr);
+                return existing;
+            }
+            check = v.Next;
         }
         ref ZanEmbedView ent = ref NativeMemory.AsRef<ZanEmbedView>(entryPtr);
         ent.Source = source;
@@ -164,8 +188,8 @@ class ZanEmbedRuntime {
     [Visibility("hidden")]
     [NoAlloc]
     public static void Register(nint tbl, long n) {
-        s_tab = tbl;
-        s_cnt = n;
+        Atomic.Store(ref s_cnt, n > 0L ? n : 0L, MemoryOrder.Release);
+        Atomic.Store(ref s_tab, tbl, MemoryOrder.Release);
     }
 
     [Export("zan_embed_read")]
@@ -198,6 +222,12 @@ class ZanEmbedRuntime {
             return (nint)0;
         }
         ref ZanEmbedEnt e = ref NativeMemory.AsRef<ZanEmbedEnt>(ep);
+        if (e.Len < 0L || e.Len > 2147483647L) {
+            if (outLen != (nint)0) {
+                NativeMemory.Write<int>(outLen, 0);
+            }
+            return (nint)0;
+        }
         if (outLen != (nint)0) {
             NativeMemory.Write<int>(outLen, (int)e.Len);
         }
@@ -208,9 +238,9 @@ class ZanEmbedRuntime {
     [Visibility("hidden")]
     [NoAlloc]
     public static long ListAlloc(nint prefix) {
-        nint tab = s_tab;
-        long count = s_cnt;
-        if (tab == (nint)0) return 0L;
+        nint tab = Atomic.Load(ref s_tab, MemoryOrder.Acquire);
+        long count = Atomic.Load(ref s_cnt, MemoryOrder.Acquire);
+        if (tab == (nint)0 || count <= 0L) return 0L;
         long prefixLen = (prefix != (nint)0) ? CStrLen(prefix) : 0L;
         long totalLen = 0L;
         for (long i = 0L; i < count; i++) {
