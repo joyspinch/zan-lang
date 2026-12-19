@@ -197,7 +197,7 @@ add_test(NAME diag_json_class_cycle
 set_tests_properties(diag_json_class_cycle PROPERTIES TIMEOUT 180)
 
 # S4（docs/ZAN_STANDARD.md §1）：zanc --summary 公开接口摘要金样——只列公开面、
-# 文档取注释块第一句、属性访问器不重复、方法类型参数与基类型保留。
+# 文档取注释块第一句、属性访问器不重复、方法类型参数与基类型保留，并输出契约列。
 add_test(NAME summary_surface
   COMMAND ${CMAKE_COMMAND}
     -DZANC=${_zanc2_tool_compiler}
@@ -205,6 +205,14 @@ add_test(NAME summary_surface
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/summary/summary_surface.out
     -P ${CMAKE_SOURCE_DIR}/tests/run_summary.cmake)
 set_tests_properties(summary_surface PROPERTIES TIMEOUT 120)
+
+add_test(NAME summary_contracts
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${_zanc2_tool_compiler}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/summary/summary_contracts.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/summary/summary_contracts.out
+    -P ${CMAKE_SOURCE_DIR}/tests/run_summary.cmake)
+set_tests_properties(summary_contracts PROPERTIES TIMEOUT 120)
 
 # S13（docs/ZAN_STANDARD.md §3）：--check-leaks 退出报告——孤儿环逐条打印路径；
 # Environment.Exit 时栈帧/静态字段持有的对象是根，不误报。

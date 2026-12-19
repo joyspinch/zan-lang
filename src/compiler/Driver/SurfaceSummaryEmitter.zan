@@ -31,6 +31,7 @@ public class SurfaceSummaryEmitter {
     private List<int> mCapKind; // -1 none, 0..5 Net/File/Process/Registry/Clipboard/Native
     private Dictionary<int, int> symToMethodIdx;
     private Dictionary<int, int> declToMethodIdx;
+    private Dictionary<int, int> declToTypeSymId;
 
     // Direct calls & method-group value refs per method index.
     private List<List<int>> mCalls;
@@ -76,6 +77,7 @@ public class SurfaceSummaryEmitter {
         this.mCapKind = new List<int>();
         this.symToMethodIdx = new Dictionary<int, int>();
         this.declToMethodIdx = new Dictionary<int, int>();
+        this.declToTypeSymId = new Dictionary<int, int>();
         this.mCalls = new List<List<int>>();
         this.mCallLines = new List<List<int>>();
         this.mValRefs = new List<List<int>>();
@@ -134,10 +136,16 @@ public class SurfaceSummaryEmitter {
         if (this.sema == null || this.sema.Symbols == null) { return; }
         int symCount = this.sema.Symbols.SymbolCount();
 
-        // 1. Collect every method & constructor across all loaded types.
+        // 1. Collect every type symbol (for S4 contract column) and every method & constructor.
         for (int sid = 1; sid < symCount; sid = sid + 1) {
             Symbol s = this.sema.Symbols.GetSymbol(sid);
             if (!s.IsValid()) { continue; }
+            if (s.Kind == SymbolKind.Class || s.Kind == SymbolKind.Struct || s.Kind == SymbolKind.Interface || s.Kind == SymbolKind.Enum) {
+                if (s.AstNodeId >= 0 && s.AstNodeId < this.arena.NodeCount()) {
+                    this.declToTypeSymId[s.AstNodeId] = sid;
+                }
+                continue;
+            }
             if (s.Kind != SymbolKind.Method && s.Kind != SymbolKind.Ctor) { continue; }
             if (s.AstNodeId < 0 || s.AstNodeId >= this.arena.NodeCount()) { continue; }
             if (s.ParentSymId <= 0) { continue; }
@@ -807,7 +815,7 @@ public class SurfaceSummaryEmitter {
         }
 
         sb.Append("\n");
-        this.EmitSummaryLine(sb, "", head.ToString(), d.Span, -1);
+        this.EmitSummaryLine(sb, "", head.ToString(), d.Span, nodeId, true);
         if (nsName != null && nsName.Length > 0) {
             sb.Append("  // namespace ");
             sb.Append(nsName);
@@ -839,12 +847,12 @@ public class SurfaceSummaryEmitter {
                     this.FormatAstType(m.A) + " " + mn +
                     (m.C >= 0 ? this.FormatTypeParamList(m.C) : "") +
                     this.FormatParamList(mid);
-                this.EmitSummaryLine(sb, "  ", sig, m.Span, mid);
+                this.EmitSummaryLine(sb, "  ", sig, m.Span, mid, false);
                 membersCount = membersCount + 1;
             } else if (m.Kind == AstKind.CtorDecl) {
                 if (!allVisible && (m.Flags & (AstFlags.Public() | AstFlags.Protected())) == 0) { continue; }
                 string sig = SurfaceSummaryEmitter.FormatModifiers(m.Flags) + tName + this.FormatParamList(mid);
-                this.EmitSummaryLine(sb, "  ", sig, m.Span, mid);
+                this.EmitSummaryLine(sb, "  ", sig, m.Span, mid, false);
                 membersCount = membersCount + 1;
             } else if (m.Kind == AstKind.PropertyDecl) {
                 if (!allVisible && (m.Flags & (AstFlags.Public() | AstFlags.Protected())) == 0) { continue; }
@@ -857,27 +865,27 @@ public class SurfaceSummaryEmitter {
                     acc = acc + (sName == "init" ? "init; " : "set; ");
                 }
                 string sig = SurfaceSummaryEmitter.FormatModifiers(m.Flags) + this.FormatAstType(m.A) + " " + pn + " { " + acc + "}";
-                this.EmitSummaryLine(sb, "  ", sig, m.Span, -1);
+                this.EmitSummaryLine(sb, "  ", sig, m.Span, -1, false);
                 membersCount = membersCount + 1;
             } else if (m.Kind == AstKind.FieldDecl) {
                 if (!allVisible && (m.Flags & (AstFlags.Public() | AstFlags.Protected())) == 0) { continue; }
                 string fn = m.NameId > 0 ? this.interner.Get(m.NameId) : "?";
                 string sig = SurfaceSummaryEmitter.FormatModifiers(m.Flags) + this.FormatAstType(m.A) + " " + fn;
-                this.EmitSummaryLine(sb, "  ", sig, m.Span, -1);
+                this.EmitSummaryLine(sb, "  ", sig, m.Span, -1, false);
                 membersCount = membersCount + 1;
             } else if (m.Kind == AstKind.EnumMember) {
                 string en = m.NameId > 0 ? this.interner.Get(m.NameId) : "?";
-                this.EmitSummaryLine(sb, "  ", en, m.Span, -1);
+                this.EmitSummaryLine(sb, "  ", en, m.Span, -1, false);
                 membersCount = membersCount + 1;
             }
         }
     }
 
-    private void EmitSummaryLine(StringBuilder sb, string indent, string sig, SourceSpan sp, int methodDeclNodeId) {
+    private void EmitSummaryLine(StringBuilder sb, string indent, string sig, SourceSpan sp, int declNodeId, bool isType) {
         sb.Append(indent);
         sb.Append(sig);
-        if (methodDeclNodeId >= 0) {
-            string fx = this.FormatEffectsTag(methodDeclNodeId);
+        if (declNodeId >= 0) {
+            string fx = isType ? this.FormatTypeContractTag(declNodeId) : this.FormatEffectsTag(declNodeId);
             if (fx.Length > 0) {
                 sb.Append("  [");
                 sb.Append(fx);
@@ -892,19 +900,66 @@ public class SurfaceSummaryEmitter {
         sb.Append("\n");
     }
 
+    private string FormatTypeContractTag(int typeDeclNodeId) {
+        int typeSymId = 0;
+        if (!this.declToTypeSymId.TryGetValue(typeDeclNodeId, out typeSymId)) { return ""; }
+        return this.FormatContractFlags(typeSymId, true);
+    }
+
+    private string FormatContractFlags(int symId, bool includeInheritedDet) {
+        if (symId <= 0 || this.sema == null || this.sema.Symbols == null) { return ""; }
+        Symbol s = this.sema.Symbols.GetSymbol(symId);
+        if (!s.IsValid()) { return ""; }
+        int ef = s.ExtraFlags;
+        bool isDet = (ef & SymExtraFlags.Deterministic()) != 0;
+        if (!isDet && includeInheritedDet) {
+            int cur = s.ParentSymId;
+            int guard = 0;
+            while (cur > 0 && guard < 16) {
+                guard = guard + 1;
+                Symbol p = this.sema.Symbols.GetSymbol(cur);
+                if (!p.IsValid()) { break; }
+                if ((p.ExtraFlags & SymExtraFlags.Deterministic()) != 0) {
+                    isDet = true;
+                    break;
+                }
+                cur = p.ParentSymId;
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        if ((ef & SymExtraFlags.ThreadSafe()) != 0) { SurfaceSummaryEmitter.AppendTag(sb, "ThreadSafe"); }
+        if ((ef & SymExtraFlags.UiThreadOnly()) != 0) { SurfaceSummaryEmitter.AppendTag(sb, "UiThreadOnly"); }
+        if ((ef & SymExtraFlags.UiDispatch()) != 0) { SurfaceSummaryEmitter.AppendTag(sb, "UiDispatch"); }
+        if (isDet) { SurfaceSummaryEmitter.AppendTag(sb, "Deterministic"); }
+        if ((ef & SymExtraFlags.FrameHot()) != 0) { SurfaceSummaryEmitter.AppendTag(sb, "FrameHot"); }
+        if ((ef & SymExtraFlags.NoAlloc()) != 0) { SurfaceSummaryEmitter.AppendTag(sb, "NoAlloc"); }
+        if ((ef & SymExtraFlags.NonCopyable()) != 0) { SurfaceSummaryEmitter.AppendTag(sb, "~Copyable"); }
+        return sb.ToString();
+    }
+
+    private static void AppendTag(StringBuilder sb, string tag) {
+        if (sb.Length > 0) { sb.Append(", "); }
+        sb.Append(tag);
+    }
+
     private string FormatEffectsTag(int methodDeclNodeId) {
         int idx = -1;
         if (!this.declToMethodIdx.TryGetValue(methodDeclNodeId, out idx)) { return ""; }
+        string contracts = this.FormatContractFlags(this.mSymIds[idx], false);
         List<string> throwsList = new List<string>();
         for (int i = 0; i < this.mEscapeKeys[idx].Count; i = i + 1) { throwsList.Add(this.mEscapeKeys[idx][i]); }
         SurfaceSummaryEmitter.SortStrings(throwsList);
         List<int> capIds = new List<int>();
         for (int i = 0; i < this.mCapKeys[idx].Count; i = i + 1) { capIds.Add(this.mCapKeys[idx][i]); }
         SurfaceSummaryEmitter.SortInts(capIds);
-        if (throwsList.Count == 0 && capIds.Count == 0) { return ""; }
+        if (contracts.Length == 0 && throwsList.Count == 0 && capIds.Count == 0) { return ""; }
 
         StringBuilder sb = new StringBuilder();
+        if (contracts.Length > 0) {
+            sb.Append(contracts);
+        }
         if (throwsList.Count > 0) {
+            if (sb.Length > 0) { sb.Append("; "); }
             sb.Append("throws ");
             for (int i = 0; i < throwsList.Count; i = i + 1) {
                 if (i > 0) { sb.Append(", "); }

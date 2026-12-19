@@ -351,14 +351,10 @@ public class OrderLine  // A priced line in an order.
   接口与枚举成员全列。属性降解出的 `get_X`/`set_X` 不重复列。
 - 文档：声明上方紧邻注释块（`//`、`///`，跳过 `[特性]` 行）的第一句，剥 XML
   标签，截到第一个 `。` 或 `. `。
-- 效果列 `[throws …; uses …]`（方法与构造器，有才出）：与 §1.7a `--query` 同一
-  口径——可能逃出该成员的异常类型（扣除沿途 catch，rethrow 不计，每个成员最多
-  列 6 个、超出记 `...`）与用到的能力（Net/File/Process/Registry/Clipboard/
-  Native）。全程序一遍：调用图强连通分量定顺序，集合按方法记、分量内迭代到不动点。
-  分配不进摘要（几乎每个方法都分配，只是噪音）；契约列待 P4。
+- 契约与效果列 `[契约; throws …; uses …]`（有才出）：类型头与方法/构造器自动输出编译期契约标记（`ThreadSafe`、`UiThreadOnly`、`UiDispatch`、`Deterministic`（类型含命名空间继承）、`FrameHot`、`NoAlloc`、`~Copyable`）；方法与构造器同时沿用 §1.7a `--query` 口径输出可能逃出的异常类型（扣除沿途 catch，rethrow 不计）与用到的能力（Net/File/Process/Registry/Clipboard/Native）。分配不进摘要（几乎每个方法都分配，只是噪音）。
 - 首行 `// zan-summary 1: …` 是格式版本；末行给类型/成员计数。
 - 实测：独立包 `Zan.Gui` 源码 460 个类型、6350 个成员（1421 行带效果列），约 1.4 秒。
-- 钉：`summary_surface`（`tests/summary/`）。
+- 钉：`summary_surface`、`summary_contracts`（`tests/summary/`）。
 
 ### 1.7a 符号查询（`--query`，S2）
 
