@@ -22,16 +22,16 @@ AI 时代写代码的边际成本趋近于零，瓶颈转移到两处：
 
 ### 0.2 三条铁律（不增加上手成本）
 
-1. **模块内默认推导，跨模块边界契约固化**。函数体与私有模块内部，新手什么都不写，编译器自动推导并在 IDE 悬停/文档里展示；显式写出来即成为不可退化的锁。但跨越 `public` / `interface` / 委托 / `.zmod` 独立编译边界时，能力/确定性/线程安全/分配效应必须以显式特性或 `.zmod` 固化契约摘要表达（未标注的虚方法、接口成员与委托一律保守视为可能分配、非确定性、可能跨线程并具默认副作用），**绝不以牺牲 `.zmod` 独立编译或制造 SemVer 传染性破坏为代价做全程序隐式穿透推导**。
+1. **模块内默认推导，跨模块边界契约固化**（已落地：`.zmod` 二进制产物内置 `CONTRACTS` 契约段，由 `SurfaceSummaryEmitter.ExportZmodContractsJson` 固化公开签名契约）。函数体与私有模块内部，新手什么都不写，编译器自动推导并在 IDE 悬停/文档里展示；显式写出来即成为不可退化的锁。但跨越 `public` / `interface` / 委托 / `.zmod` 独立编译边界时，能力/确定性/线程安全/分配效应必须以显式特性或 `.zmod` 固化契约摘要表达（未标注的虚方法、接口成员与委托一律保守视为可能分配、非确定性、可能跨线程并具默认副作用），**绝不以牺牲 `.zmod` 独立编译或制造 SemVer 传染性破坏为代价做全程序隐式穿透推导**。
 2. **只用 C# 开发者已认识的形式**：特性 `[...]`、接口、`where`、插值字符串、
    `switch`。**不新增关键字**（`weak` 已有）。
-3. **严格度分档**（参照 C# `<Nullable>enable</Nullable>`），在 `zan.proj` 中配置：
+3. **严格度分档**（已落地：`zan.proj` 支持 `strictness = Learn | Standard | Production`，CLI `--strictness=` 覆盖，参照 C# `<Nullable>enable</Nullable>`）：
 
 | 档位 | 适用 | 行为 |
 |---|---|---|
-| `Learn` | 教学、脚本 | 只报错误，本标准新增检查全部静默 |
+| `Learn` | 教学、脚本 | 只报错误，本标准新增检查（`S0134`/`S0136`/`S0202`–`S0204`/`W2111`/`W2201`–`W2203`/`W2205`/`W2209`–`W2216`）全部静默 |
 | `Standard` | 模板默认 | 安全/并发/泄漏问题报警告，并附 fix-it |
-| `Production` | `--publish` 强制 | 上述问题一律报错；包能力必须显式声明 |
+| `Production` | `--publish` 强制 | 上述问题一律报错（含 `W2201`/`W2202`/`W2203` 升级为错误）；包能力必须显式声明 |
 
 新手体验与现在完全一致；严格只在发布门槛生效。
 
@@ -93,6 +93,7 @@ AI 工作循环收敛为：**改代码 → `zan check` → 应用 fix-it**。
 | 对未收窄的 `T?` 解引用 | S0202 告警 | E3108 错误 |
 | `T?` 值流入非空目标：局部初始化、赋值、字段/属性及其初始化器、参数、返回值 | S0203 告警 | E3108 错误 |
 | 字面 `null` 流入未标注的引用类型 | 不报（视为 oblivious，兼容旧代码） | E3108 错误（未标注即非空） |
+| 构造函数结束时未赋值的非空实例字段/自动属性（C# CS8618 等价物） | 不报 | E3108 错误 |
 | 解引用「可能返回 null 的方法」的结果 | E2083 错误 | E2083 错误 |
 
 `--publish` / `--release` 默认按 `--strict-null` 处理；`--no-strict-null` 是显式降级口。
@@ -103,13 +104,11 @@ AI 工作循环收敛为：**改代码 → `zan check` → 应用 fix-it**。
 - 泛型参数 `T`；
 - `ref`/`out` 实参和 `params` 数组；
 - 数组元素的默认 null；
-- 构造函数结束时未赋值的非空字段（C# CS8618 的等价物）；
 - `stdlib` 与 `packages` 内部的未标注参数/字段仍按 oblivious 处理；`stdlib` 核心可能返回 null 的公开接口已标注 `T?`（`StreamReader.ReadLine`/`ReadLineAsync`、`Guid.Parse`/`NewV4`、`TimeZoneInfo.FromPosixString`/`FromTzData`、`PosixRule.Parse`、`PosixTransitionRule.Parse`、`DateTime.ParseDate`、`ProcessSpawn.Spawn*`、`ProfileSession.GetMetric`、`ServiceProvider.GetService`，钉 `diag_null_flow_stdlib_default`/`diag_null_flow_stdlib_strict`），其余签名持续渐进标注。
 
-### 2.4 S9 无未定义行为
+### 2.4 S9 无未定义行为（已落地）
 
-`unsafe` / `DllImport` 之外不存在未定义行为：边界检查常开；整数溢出 debug 下检查；
-未初始化读取在编译期拒绝。
+`unsafe` / `DllImport` 之外不存在未定义行为：边界检查常开（`StaticBoundsPass` + 运行期边界检查）；整数溢出在 `-g` debug 构建下默认启用 `CheckedArith`（`StaticArithmeticPass` + 运行期溢出检查）；未初始化局部变量读取由语义阶段 `E2098` 直接编译期拒绝，并由 MIR 层 `FlowSafetyPass`（`W2201`/`W2202`）做 CFG 级兜底与确定性空解引用检测（覆盖常规指令、调用参数池、`Return`/`Branch`/`Switch`/`Invoke` 终结符及条件分支 `InitMaybe`，`Standard` 档告警、`Production` / `--publish` 档对用户代码升级为编译错误，`Learn` 档静默）。
 
 ---
 
@@ -128,7 +127,7 @@ AI 工作循环收敛为：**改代码 → `zan check` → 应用 fix-it**。
 | S12 | 事件订阅绑定订阅者生命周期 | 已落地，见 docs/SPEC.md §6.4：`+=` 目标以 this 为根时 lambda 弱捕获 this，订阅者释放即失效；其余目标保持强捕获 |
 | S13 | debug 环诊断 | 已落地，见 docs/ZANC_CLI.md §1.5：`--check-leaks` 退出报告试探删除残留对象，逐条打印孤儿环路径；`Environment.Exit` 只计孤儿环 |
 | S14 | 结构化崩溃报告 | **已落地**：`stdlib/System/Diagnostics/CrashReporter.zan`、`src/runtime/Core/CoreEh.zan`、`src/runtime/crash/rt_crash_posix.zan` 与 `rt_crash_win_{io,guard}.zan` 支持 `ZAN_CRASH_JSON=<路径>`（及 POSIX `ZAN_CRASH_FORMAT=json`），零堆分配输出 `zan-crash-v1` JSON（含信号/异常码、故障地址、调用栈、`sched_seed`、`recent_input_frames`） |
-| S15 | 资源未释放告警 | 已落地：`DisposableLeakPass`（`W2203` + fix-it）检测未入 `using`/未释放且未转移所有权的局部 `IDisposable` |
+| S15 | 资源未释放告警 | 已落地：`DisposableLeakPass`（`W2203` + fix-it）检测未入 `using`/未释放且未转移所有权的局部 `IDisposable`（`Standard` 档告警、`Production`/`--publish` 档对用户代码升级为错误、`Learn` 档静默） |
 
 S11 + S12 预计覆盖 GUI 场景绝大部分泄漏来源（父子节点、事件回调）。
 
@@ -151,8 +150,8 @@ S11 + S12 预计覆盖 GUI 场景绝大部分泄漏来源（父子节点、事�
 `Thread.Start`、`Task.Run`/`Task.Spawn` 的 lambda 捕获（含隐式 `this`）、实例方法组的接收者，
 以及 `Channel`/`BlockingQueue`/`ConcurrentQueue` 的写入载荷。
 被捕获后又在线程体内或交接之后被写的局部变量按数据竞争报告，跨迭代共享的 `for` 头变量也算在内。
-`System.Threading` 与 `System.Collections.Concurrent` 的同步类型已标 `[ThreadSafe]`。
-非发布构建默认只告警，是因为「锁保护下的共享可变局部量」目前没有类型层面的表达（尚无 `Mutex<T>`）；`--publish`/`--release` 默认按错误处理（`--no-strict-sendable` 为显式降级）。
+`System.Threading` 与 `System.Collections.Concurrent` 的同步类型已标 `[ThreadSafe]`；类型级锁保护容器 `Locked<T>`（`stdlib/System/Threading/Locked.zan`，类似 Rust `Mutex<T>`）已落地，fix-it 提示用 `Locked<T>` 包装共享可变状态，且禁止将 `[UiThreadOnly]` 类型作为 `[ThreadSafe]` 泛型实参（报 `E3107`）。
+非发布构建默认告警，`--publish`/`--release` 默认按错误处理（`--no-strict-sendable` 为显式降级）。
 委托值、类型参数与 `async` 方法跨 `await` 换线程不在检查范围内。
 
 **附带性能收益（已落地）**：`EscapeAnalysisPass` 证明不逃逸但无法栈提升的堆对象自动标记 `MirInstFlags.ThreadConfined()`（`ObjTwNonAtomic = 0x10000000U`），`MirCodegen.ArcFast` 对 `ObjTwMark | ObjTwNonAtomic` 发射内联非原子 RC 加减与普通 32 位存储（绕过原子 RMW 与运行期慢路径），`CoreArc` 同步在 `ArcRetain`/`ArcRelease`/`WeakCreate`/`WeakUpgrade`/`ArcMarkShared` 走非原子分支，严禁跨线程并发清零 `ObjTwNonAtomic`。
