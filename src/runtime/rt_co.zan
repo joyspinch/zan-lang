@@ -405,7 +405,11 @@ static class CoRuntime {
     [Export("__zan_co_frame_alloc")]
     public static nint CoFrameAlloc(ulong size) {
         ulong req = size != 0UL ? size : 1UL;
-        return CCalloc(1UL, req);
+        nint raw = CCalloc(1UL, req);
+        if (raw == (nint)0) {
+            RtFatal((nint)"oom", (nint)"coroutine frame allocation failed");
+        }
+        return raw;
     }
 #endif
 
@@ -416,14 +420,24 @@ static class CoRuntime {
         }
     }
 
+    const uint CoFrameMagic = 0x5A434F46U; // "ZCOF"
+    const uint CoFrameFreedMagic = 0xDEAD434FU;
+
     // Called by compiler-emitted coroutine starts with an i64 size and the one frame header
     // layout of every target (done at +20, cancel flag at +92).
     [Export("__zan_co_frame_alloc_fast")]
     public static nint CoFrameAllocFast(ulong size) {
         ulong req = size != 0UL ? size : 1UL;
+        if (req > 0xFFFFFFFFFFFFFFEFUL) {
+            RtFatal((nint)"oom", (nint)"coroutine frame allocation size overflow");
+            return (nint)0;
+        }
         nint raw = CCalloc(1UL, 16UL + req);
-        if (raw == (nint)0) return (nint)0;
-        NativeMemory.Write<uint>(raw, 0x5A434F46U);
+        if (raw == (nint)0) {
+            RtFatal((nint)"oom", (nint)"coroutine frame allocation failed");
+            return (nint)0;
+        }
+        NativeMemory.Write<uint>(raw, CoFrameMagic);
         nint frame = raw + (nint)16;
         if (TaskProfileActive() != 0) {
             NativeMemory.Write<uint>(raw + (nint)4, 0x80000000U);
@@ -435,6 +449,12 @@ static class CoRuntime {
     [Export("__zan_co_frame_free_fast")]
     public static void CoFrameFreeFast(nint frame) {
         if (frame == (nint)0) return;
+        uint prevMagic = Atomic.CompareExchangeAt<uint>(
+            frame - (nint)16, CoFrameMagic, CoFrameFreedMagic, MemoryOrder.AcqRel, MemoryOrder.Acquire);
+        if (prevMagic != CoFrameMagic) {
+            RtFatal((nint)"arc-guard", (nint)"double-free or corrupt coroutine frame");
+            return;
+        }
         uint flags = NativeMemory.Read<uint>(frame - (nint)12);
         if ((flags & 0x80000000U) == 0U) {
             CFree(frame - (nint)16);
