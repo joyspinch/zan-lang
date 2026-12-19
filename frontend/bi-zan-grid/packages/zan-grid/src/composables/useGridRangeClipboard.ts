@@ -1,4 +1,4 @@
-import { computed, ref, type Ref } from 'vue'
+import { computed, getCurrentScope, onScopeDispose, ref, type Ref } from 'vue'
 import {
   buildGridCellRangeSelectionState,
   buildGridFillHandleDragTargetState,
@@ -70,6 +70,7 @@ export const useGridRangeClipboard = (options: UseGridRangeClipboardOptions) => 
   const suppressNextCellClickAfterRangeDrag = ref(false)
   let rangeMoved = false
   const fillHandleDragState = ref<GridFillHandleDragState | null>(null)
+  let suppressNextCellClickTimer: number | null = null
 
   const renderColumnFields = computed(() => options.getRenderColumns().map(column => column.field))
   const renderColumnFieldIndexMap = computed(() => {
@@ -186,8 +187,18 @@ export const useGridRangeClipboard = (options: UseGridRangeClipboardOptions) => 
   }
 
   function removeFillHandleListeners() {
+    if (typeof document === 'undefined') {
+      return
+    }
     document.removeEventListener('mousemove', extendFillHandleDrag)
     document.removeEventListener('mouseup', finalizeFillHandleDrag)
+  }
+
+  const clearSuppressNextCellClickTimer = () => {
+    if (suppressNextCellClickTimer !== null) {
+      clearTimeout(suppressNextCellClickTimer)
+      suppressNextCellClickTimer = null
+    }
   }
 
   function extendFillHandleDrag(event: MouseEvent) {
@@ -384,7 +395,9 @@ export const useGridRangeClipboard = (options: UseGridRangeClipboardOptions) => 
     // A plain mouse click also starts a range. Only suppress the click after a real drag.
     if (!rangeMoved) return
     suppressNextCellClickAfterRangeDrag.value = true
-    window.setTimeout(() => {
+    clearSuppressNextCellClickTimer()
+    suppressNextCellClickTimer = window.setTimeout(() => {
+      suppressNextCellClickTimer = null
       suppressNextCellClickAfterRangeDrag.value = false
     }, 0)
   }
@@ -599,6 +612,20 @@ export const useGridRangeClipboard = (options: UseGridRangeClipboardOptions) => 
 
   const clearRangeSelection = () => {
     clearCellRangeSelection()
+  }
+
+  const dispose = () => {
+    clearSuppressNextCellClickTimer()
+    removeFillHandleListeners()
+    cellRangeDragActive.value = false
+    cellRangeAnchor.value = null
+    cellRangePreserveSelectionOnDrag.value = false
+    suppressNextCellClickAfterRangeDrag.value = false
+    fillHandleDragState.value = null
+  }
+
+  if (getCurrentScope()) {
+    onScopeDispose(dispose)
   }
 
   return {

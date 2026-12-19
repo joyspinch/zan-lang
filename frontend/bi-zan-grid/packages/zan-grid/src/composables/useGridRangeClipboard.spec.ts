@@ -1,3 +1,4 @@
+import { effectScope } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
 import { useGridRangeClipboard, type UseGridRangeClipboardOptions } from './useGridRangeClipboard'
 
@@ -27,6 +28,38 @@ describe('grid mouse selection', () => {
       expect(grid.cellRangeSelection.value?.endRowIndex).toBe(2)
     } finally {
       vi.unstubAllGlobals()
+    }
+  })
+
+  it('clears the deferred click suppression when its scope is disposed', () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('window', { setTimeout })
+    const scope = effectScope()
+    try {
+      const grid = scope.run(() => useGridRangeClipboard({
+        getRenderColumns: () => [{ field: 'name' }],
+        getIsColumnResizing: () => false,
+        getIsEditing: () => false,
+        emitRangeSelectionChange: vi.fn()
+      } as unknown as UseGridRangeClipboardOptions))
+      if (!grid) {
+        throw new Error('range clipboard scope was not created')
+      }
+
+      grid.beginCellRangeSelection({}, 0, 'name', {
+        button: 0, ctrlKey: false, preventDefault: vi.fn()
+      } as unknown as MouseEvent)
+      grid.extendCellRangeSelection(2, 'name')
+      grid.finalizeCellRangeSelection()
+      expect(grid.suppressNextCellClickAfterRangeDrag.value).toBe(true)
+
+      scope.stop()
+      expect(vi.getTimerCount()).toBe(0)
+      expect(grid.suppressNextCellClickAfterRangeDrag.value).toBe(false)
+    } finally {
+      scope.stop()
+      vi.unstubAllGlobals()
+      vi.useRealTimers()
     }
   })
 })

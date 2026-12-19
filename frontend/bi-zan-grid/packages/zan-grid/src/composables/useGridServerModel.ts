@@ -1,4 +1,4 @@
-import { computed, ref, shallowRef, type Ref } from 'vue'
+import { computed, onScopeDispose, ref, shallowRef, type Ref } from 'vue'
 import { cloneFilterModelItems } from '../utils/filter'
 import { clearFormulaField } from '../utils/formula'
 import { isGridLoadingRowData, isGridSyntheticRowData } from '../utils/rowKind'
@@ -47,6 +47,7 @@ export const useGridServerModel = (options: UseGridServerModelOptions) => {
   let pendingServerMutationCount = 0
   let serverMutationRefreshScheduled = false
   let queuedServerMutationRefreshOptions: ServerSideRefreshOptions | null = null
+  let disposed = false
 
   const serverBlockSize = computed(() => Math.max(50, Number(options.getServerBlockSize() || 500)))
 
@@ -198,6 +199,9 @@ export const useGridServerModel = (options: UseGridServerModelOptions) => {
   }
 
   const loadServerBlock = async (blockIndex: number) => {
+    if (disposed) {
+      return
+    }
     const datasource = options.getServerDatasource()
     if (options.getRowModelType() !== 'server' || !datasource) {
       return
@@ -223,7 +227,7 @@ export const useGridServerModel = (options: UseGridServerModelOptions) => {
         summaryFields: activeSummaryFields
       })
 
-      if (version !== serverRequestVersion) {
+      if (disposed || version !== serverRequestVersion) {
         return
       }
 
@@ -260,16 +264,19 @@ export const useGridServerModel = (options: UseGridServerModelOptions) => {
         serverRowCount.value = endRow + serverBlockSize.value
       }
     } catch {
-      if (version !== serverRequestVersion) {
+      if (disposed || version !== serverRequestVersion) {
         return
       }
     } finally {
+      if (disposed) {
+        return
+      }
       setServerBlockLoading(blockIndex, false)
     }
   }
 
   const refreshServerData = (refreshOptions?: ServerSideRefreshOptions) => {
-    if (options.getRowModelType() !== 'server') {
+    if (disposed || options.getRowModelType() !== 'server') {
       return
     }
 
@@ -302,7 +309,7 @@ export const useGridServerModel = (options: UseGridServerModelOptions) => {
     void Promise.resolve().then(() => {
       serverMutationRefreshScheduled = false
 
-      if (pendingServerMutationCount > 0 || !queuedServerMutationRefreshOptions) {
+      if (disposed || pendingServerMutationCount > 0 || !queuedServerMutationRefreshOptions) {
         return
       }
 
@@ -313,6 +320,9 @@ export const useGridServerModel = (options: UseGridServerModelOptions) => {
   }
 
   const requestServerRefreshAfterMutation = (refreshOptions?: ServerSideRefreshOptions) => {
+    if (disposed) {
+      return
+    }
     queuedServerMutationRefreshOptions = mergeServerRefreshOptions(queuedServerMutationRefreshOptions, refreshOptions)
 
     if (pendingServerMutationCount > 0) {
@@ -326,6 +336,9 @@ export const useGridServerModel = (options: UseGridServerModelOptions) => {
     result: Promise<unknown> | unknown,
     refreshOptions?: ServerSideRefreshOptions
   ) => {
+    if (disposed) {
+      return
+    }
     const mergedOptions = mergeServerRefreshOptions(null, refreshOptions)
 
     if (result && typeof (result as Promise<unknown>).then === 'function') {
@@ -333,6 +346,9 @@ export const useGridServerModel = (options: UseGridServerModelOptions) => {
       void Promise.resolve(result)
         .catch(() => undefined)
         .finally(() => {
+          if (disposed) {
+            return
+          }
           pendingServerMutationCount = Math.max(0, pendingServerMutationCount - 1)
           requestServerRefreshAfterMutation(mergedOptions)
         })
@@ -417,6 +433,15 @@ export const useGridServerModel = (options: UseGridServerModelOptions) => {
       nextRow: evaluatedRow
     }
   }
+
+  onScopeDispose(() => {
+    disposed = true
+    serverRequestVersion += 1
+    pendingServerMutationCount = 0
+    serverMutationRefreshScheduled = false
+    queuedServerMutationRefreshOptions = null
+    serverBlockLoading.value = new Set()
+  })
 
   return {
     serverBlockCache,

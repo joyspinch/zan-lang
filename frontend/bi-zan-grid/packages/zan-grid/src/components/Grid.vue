@@ -2311,6 +2311,7 @@ let pendingBodyScrollTop = 0
 let pendingBodyScrollLeft = 0
 let cellRendererScrollIdleTimer: ReturnType<typeof setTimeout> | null = null
 let headerScrollFrameId: number | null = null
+let bodyHeaderSyncFrameId: number | null = null
 let syncingHeaderFromBody = false
 let syncingBodyFromHeader = false
 let scrollbarMeasureFrameId: number | null = null
@@ -3733,7 +3734,11 @@ const syncBodyScrollLeft = (scrollLeft: number) => {
   markCellRendererScrollActive()
   body.scrollLeft = scrollLeft
   handleBodyScroll(new Event('scroll'))
-  requestAnimationFrame(() => {
+  if (bodyHeaderSyncFrameId !== null) {
+    cancelAnimationFrame(bodyHeaderSyncFrameId)
+  }
+  bodyHeaderSyncFrameId = requestAnimationFrame(() => {
+    bodyHeaderSyncFrameId = null
     syncingBodyFromHeader = false
   })
 }
@@ -4693,6 +4698,10 @@ onUnmounted(() => {
   if (headerScrollFrameId !== null) {
     cancelAnimationFrame(headerScrollFrameId)
     headerScrollFrameId = null
+  }
+  if (bodyHeaderSyncFrameId !== null) {
+    cancelAnimationFrame(bodyHeaderSyncFrameId)
+    bodyHeaderSyncFrameId = null
   }
   if (clampScrollFrameId !== null) {
     cancelAnimationFrame(clampScrollFrameId)
