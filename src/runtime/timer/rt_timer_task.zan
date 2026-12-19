@@ -221,10 +221,8 @@ static class RtTimerTask {
         NativeMemory.At<uint>(index, (long)h) = (uint)(slot + 1UL);
     }
 
-    static void TaskIndexRebuild(nint sh, ulong cap) {
-        nint idx = RtPlat.CCalloc(cap, 4UL);
-        if (idx == (nint)0) RtPlat.CAbort();
-        RtPlat.CFree(NativeMemory.Read<nint>(sh + (nint)24));
+    static nint TaskIndexInstallLocked(nint sh, nint idx, ulong cap) {
+        nint oldIdx = NativeMemory.Read<nint>(sh + (nint)24);
         NativeMemory.Write<nint>(sh + (nint)24, idx);
         NativeMemory.Write<ulong>(sh + (nint)32, cap);
         nint entries = NativeMemory.Read<nint>(sh + (nint)8);
@@ -234,6 +232,7 @@ static class RtTimerTask {
                 TaskIndexInsert(sh, i);
             }
         }
+        return oldIdx;
     }
 
     static ulong TaskIndexPos(nint sh, nint frame) {
@@ -321,46 +320,79 @@ static class RtTimerTask {
     }
 
     static nint TaskSlot(nint sh, nint frame) {
-        nint entry = TaskFrame(sh, frame);
-        if (entry != (nint)0) return entry;
-        ulong freeN = NativeMemory.Read<ulong>(sh + (nint)48);
-        if (freeN == 0UL) {
+        while (true) {
+            nint entry = TaskFrame(sh, frame);
+            if (entry != (nint)0) return entry;
+            ulong freeN = NativeMemory.Read<ulong>(sh + (nint)48);
+            if (freeN > 0UL) {
+                freeN--;
+                NativeMemory.Write<ulong>(sh + (nint)48, freeN);
+                nint freeSlots = NativeMemory.Read<nint>(sh + (nint)40);
+                ulong slotIdx = (ulong)NativeMemory.At<uint>(freeSlots, (long)freeN);
+                nint entries2 = NativeMemory.Read<nint>(sh + (nint)8);
+                entry = entries2 + (nint)((long)slotIdx * TaskOff.E_SIZE);
+                NativeMemory.Write<nint>(entry + (nint)TaskOff.E_FRAME, frame);
+                ulong incSeq = NativeMemory.Read<ulong>(sh + (nint)56) + 1UL;
+                NativeMemory.Write<ulong>(sh + (nint)56, incSeq);
+                NativeMemory.Write<ulong>(entry + (nint)TaskOff.E_INC, incSeq * TASK_SHARDS + ShardIndexOf(sh));
+                TaskIndexInsert(sh, slotIdx);
+                return entry;
+            }
             ulong cap = NativeMemory.Read<ulong>(sh + (nint)16);
             ulong next = cap != 0UL ? cap * 2UL : 16UL;
             if (next < cap || next > 0xFFFFFFFEUL || next > RtAbi.SIZE_MAX_U64 / (ulong)TaskOff.E_SIZE) {
+                TaskUnlock(sh);
                 RtPlat.CAbort();
             }
-            nint oldEntries = NativeMemory.Read<nint>(sh + (nint)8);
-            nint entries = RtPlat.CRealloc(oldEntries, next * (ulong)TaskOff.E_SIZE);
-            if (entries == (nint)0) RtPlat.CAbort();
-            RtPlat.CMemset(entries + (nint)((long)cap * TaskOff.E_SIZE), 0, (next - cap) * (ulong)TaskOff.E_SIZE);
-            nint oldFl = NativeMemory.Read<nint>(sh + (nint)40);
-            nint fl = RtPlat.CRealloc(oldFl, next * 4UL);
-            if (fl == (nint)0) RtPlat.CAbort();
-            NativeMemory.Write<nint>(sh + (nint)40, fl);
-            ulong k = next;
-            while (k > cap) {
-                k--;
-                NativeMemory.At<uint>(fl, (long)freeN) = (uint)k;
-                freeN++;
+            TaskUnlock(sh);
+            nint newEntries = RtPlat.CCalloc(next, (ulong)TaskOff.E_SIZE);
+            nint newFl = RtPlat.CMalloc(next * 4UL);
+            nint newIdx = RtPlat.CCalloc(next * 2UL, 4UL);
+            if (newEntries == (nint)0 || newFl == (nint)0 || newIdx == (nint)0) {
+                if (newEntries != (nint)0) RtPlat.CFree(newEntries);
+                if (newFl != (nint)0) RtPlat.CFree(newFl);
+                if (newIdx != (nint)0) RtPlat.CFree(newIdx);
+                RtPlat.CAbort();
             }
-            NativeMemory.Write<ulong>(sh + (nint)48, freeN);
-            NativeMemory.Write<nint>(sh + (nint)8, entries);
-            Atomic.StoreAt<ulong>(sh + (nint)16, next, MemoryOrder.Relaxed);
-            TaskIndexRebuild(sh, next * 2UL);
+            nint freeA = (nint)0;
+            nint freeB = (nint)0;
+            nint freeC = (nint)0;
+            TaskLock(sh);
+            ulong curCap = NativeMemory.Read<ulong>(sh + (nint)16);
+            ulong curFreeN = NativeMemory.Read<ulong>(sh + (nint)48);
+            if (curFreeN == 0UL && curCap < next) {
+                nint oldEntries = NativeMemory.Read<nint>(sh + (nint)8);
+                nint oldFl = NativeMemory.Read<nint>(sh + (nint)40);
+                if (oldEntries != (nint)0 && curCap > 0UL) {
+                    RtPlat.CMemcpy(newEntries, oldEntries, curCap * (ulong)TaskOff.E_SIZE);
+                }
+                ulong fn = 0UL;
+                ulong k = next;
+                while (k > curCap) {
+                    k--;
+                    NativeMemory.At<uint>(newFl, (long)fn) = (uint)k;
+                    fn++;
+                }
+                NativeMemory.Write<nint>(sh + (nint)8, newEntries);
+                NativeMemory.Write<nint>(sh + (nint)40, newFl);
+                NativeMemory.Write<ulong>(sh + (nint)48, fn);
+                Atomic.StoreAt<ulong>(sh + (nint)16, next, MemoryOrder.Relaxed);
+                freeA = oldEntries;
+                freeB = oldFl;
+                freeC = TaskIndexInstallLocked(sh, newIdx, next * 2UL);
+            } else {
+                freeA = newEntries;
+                freeB = newFl;
+                freeC = newIdx;
+            }
+            if (freeA != (nint)0 || freeB != (nint)0 || freeC != (nint)0) {
+                TaskUnlock(sh);
+                if (freeA != (nint)0) RtPlat.CFree(freeA);
+                if (freeB != (nint)0) RtPlat.CFree(freeB);
+                if (freeC != (nint)0) RtPlat.CFree(freeC);
+                TaskLock(sh);
+            }
         }
-        freeN--;
-        NativeMemory.Write<ulong>(sh + (nint)48, freeN);
-        nint freeSlots = NativeMemory.Read<nint>(sh + (nint)40);
-        ulong slotIdx = (ulong)NativeMemory.At<uint>(freeSlots, (long)freeN);
-        nint entries2 = NativeMemory.Read<nint>(sh + (nint)8);
-        entry = entries2 + (nint)((long)slotIdx * TaskOff.E_SIZE);
-        NativeMemory.Write<nint>(entry + (nint)TaskOff.E_FRAME, frame);
-        ulong incSeq = NativeMemory.Read<ulong>(sh + (nint)56) + 1UL;
-        NativeMemory.Write<ulong>(sh + (nint)56, incSeq);
-        NativeMemory.Write<ulong>(entry + (nint)TaskOff.E_INC, incSeq * TASK_SHARDS + ShardIndexOf(sh));
-        TaskIndexInsert(sh, slotIdx);
-        return entry;
     }
 
     // ---- Task profiling ----
@@ -371,16 +403,19 @@ static class RtTimerTask {
         return 64 - RtPlat.Clz64(open);
     }
 
-    static void ProfileReleaseLocked(nint profile) {
-        if (profile == (nint)0) return;
+    static nint ProfileDecRefLocked(nint profile) {
+        if (profile == (nint)0) return (nint)0;
         ulong refs = NativeMemory.Read<ulong>(profile + (nint)TaskOff.P_REFS) - 1UL;
         NativeMemory.Write<ulong>(profile + (nint)TaskOff.P_REFS, refs);
-        if (refs == 0UL) {
-            RtPlat.CFree(NativeMemory.Read<nint>(profile + (nint)TaskOff.P_WAITS));
-            RtPlat.CFree(NativeMemory.Read<nint>(profile + (nint)TaskOff.P_EXECUTION));
-            RtPlat.CFree(NativeMemory.Read<nint>(profile + (nint)TaskOff.P_STAGES));
-            RtPlat.CFree(profile);
-        }
+        return refs == 0UL ? profile : (nint)0;
+    }
+
+    static void ProfileFree(nint profile) {
+        if (profile == (nint)0) return;
+        RtPlat.CFree(NativeMemory.Read<nint>(profile + (nint)TaskOff.P_WAITS));
+        RtPlat.CFree(NativeMemory.Read<nint>(profile + (nint)TaskOff.P_EXECUTION));
+        RtPlat.CFree(NativeMemory.Read<nint>(profile + (nint)TaskOff.P_STAGES));
+        RtPlat.CFree(profile);
     }
 
     static long ProfileCpu() {
@@ -564,16 +599,17 @@ static class RtTimerTask {
         nint prof = NativeMemory.Read<nint>(sp + (nint)TaskOff.SL_PROFILE);
         if (prof != (nint)0) {
             ProfileLock();
-            ProfileReleaseLocked(prof);
+            nint deadProf = ProfileDecRefLocked(prof);
             ProfileUnlock();
+            ProfileFree(deadProf);
         }
         ProfileResume(previous);
         SetCurrentFrame(prevFrame);
     }
 
-    static void ProfileDetachLocked(nint entry) {
+    static nint ProfileDetachLocked(nint entry) {
         nint profile = NativeMemory.Read<nint>(entry + (nint)TaskOff.E_PROFILE);
-        if (profile == (nint)0) return;
+        if (profile == (nint)0) return (nint)0;
         NativeMemory.Write<nint>(entry + (nint)TaskOff.E_PROFILE, (nint)0);
         NativeMemory.Write<int>(entry + (nint)TaskOff.E_PENDING_WAIT, 0);
         NativeMemory.Write<int>(entry + (nint)TaskOff.E_INHERITED_STAGE, 0);
@@ -585,7 +621,7 @@ static class RtTimerTask {
             NativeMemory.Write<long>(profile + (nint)TaskOff.P_UNFINISHED,
                 NativeMemory.Read<long>(profile + (nint)TaskOff.P_UNFINISHED) - 1L);
         }
-        ProfileReleaseLocked(profile);
+        return ProfileDecRefLocked(profile);
     }
 
     [Export("zan_task_profile_checkpoint")]
@@ -597,16 +633,19 @@ static class RtTimerTask {
         if (prof == (nint)0) return;
         ProfilePause(slice);
         nint sh = ShardOf(frame);
+        nint dead1 = (nint)0;
         TaskLock(sh);
         nint entry = TaskFrame(sh, frame);
         ProfileLock();
         if (entry != (nint)0 && NativeMemory.Read<nint>(entry + (nint)TaskOff.E_PROFILE) == prof) {
-            ProfileDetachLocked(entry);
+            dead1 = ProfileDetachLocked(entry);
         }
-        ProfileReleaseLocked(prof);
+        nint dead2 = ProfileDecRefLocked(prof);
         NativeMemory.Write<nint>(slice + (nint)TaskOff.SL_PROFILE, (nint)0);
         ProfileUnlock();
         TaskUnlock(sh);
+        ProfileFree(dead1);
+        if (dead2 != dead1) ProfileFree(dead2);
     }
 
     [Export("zan_task_profile_begin")]
@@ -638,7 +677,7 @@ static class RtTimerTask {
             NativeMemory.Read<nint>(entry + (nint)TaskOff.E_RETIRE) != (nint)0 ||
             NativeMemory.Read<nint>(entry + (nint)TaskOff.E_PROFILE) != (nint)0) {
             TaskUnlock(sh);
-            ProfileReleaseLocked(profile);
+            ProfileFree(profile);
             return 0;
         }
         ProfileLock();
@@ -705,37 +744,66 @@ static class RtTimerTask {
         nint profile = NativeMemory.Read<nint>(slice + (nint)TaskOff.SL_PROFILE);
         long startUs = RtTimerCore.CoPreciseUs();
         nint sh = ShardOf(frame);
-        TaskLock(sh);
-        nint entry = TaskFrame(sh, frame);
-        ProfileLock();
-        if (NativeMemory.Read<int>(profile + (nint)TaskOff.P_CLOSED) == 0 &&
-            entry != (nint)0 &&
-            NativeMemory.Read<nint>(entry + (nint)TaskOff.E_PROFILE) == profile &&
-            NativeMemory.Read<int>(entry + (nint)TaskOff.E_PENDING_WAIT) == 0) {
-            nint waits = NativeMemory.Read<nint>(profile + (nint)TaskOff.P_WAITS);
-            if (waits == (nint)0) {
-                waits = RtPlat.CMalloc((ulong)TaskOff.MAX_WAITS * (ulong)TaskOff.W_SIZE);
-                NativeMemory.Write<nint>(profile + (nint)TaskOff.P_WAITS, waits);
+        nint newWaits = (nint)0;
+        nint unusedWaits = (nint)0;
+        while (true) {
+            TaskLock(sh);
+            nint entry = TaskFrame(sh, frame);
+            ProfileLock();
+            if (NativeMemory.Read<int>(profile + (nint)TaskOff.P_CLOSED) == 0 &&
+                entry != (nint)0 &&
+                NativeMemory.Read<nint>(entry + (nint)TaskOff.E_PROFILE) == profile &&
+                NativeMemory.Read<int>(entry + (nint)TaskOff.E_PENDING_WAIT) == 0) {
+                nint waits = NativeMemory.Read<nint>(profile + (nint)TaskOff.P_WAITS);
+                if (waits == (nint)0) {
+                    if (newWaits == (nint)0) {
+                        ProfileUnlock();
+                        TaskUnlock(sh);
+                        newWaits = RtPlat.CMalloc((ulong)TaskOff.MAX_WAITS * (ulong)TaskOff.W_SIZE);
+                        if (newWaits == (nint)0) {
+                            TaskLock(sh);
+                            entry = TaskFrame(sh, frame);
+                            ProfileLock();
+                            if (NativeMemory.Read<int>(profile + (nint)TaskOff.P_CLOSED) == 0 &&
+                                entry != (nint)0 &&
+                                NativeMemory.Read<nint>(entry + (nint)TaskOff.E_PROFILE) == profile &&
+                                NativeMemory.Read<int>(entry + (nint)TaskOff.E_PENDING_WAIT) == 0) {
+                                NativeMemory.Write<long>(profile + (nint)TaskOff.P_OMITTED_WAITS,
+                                    NativeMemory.Read<long>(profile + (nint)TaskOff.P_OMITTED_WAITS) + 1L);
+                            }
+                            ProfileUnlock();
+                            TaskUnlock(sh);
+                            return;
+                        }
+                        continue;
+                    }
+                    waits = newWaits;
+                    newWaits = (nint)0;
+                    NativeMemory.Write<nint>(profile + (nint)TaskOff.P_WAITS, waits);
+                }
+                int wc = NativeMemory.Read<int>(profile + (nint)TaskOff.P_WAIT_COUNT);
+                if (waits != (nint)0 && wc < TaskOff.MAX_WAITS) {
+                    nint w = waits + (nint)((long)wc * TaskOff.W_SIZE);
+                    NativeMemory.Write<nint>(w, file);
+                    NativeMemory.Write<nint>(w + (nint)8, kind);
+                    NativeMemory.Write<int>(w + (nint)16, line);
+                    NativeMemory.Write<int>(w + (nint)20, column);
+                    NativeMemory.Write<long>(w + (nint)24, startUs);
+                    NativeMemory.Write<long>(w + (nint)32, -1L);
+                    wc++;
+                    NativeMemory.Write<int>(profile + (nint)TaskOff.P_WAIT_COUNT, wc);
+                    NativeMemory.Write<int>(entry + (nint)TaskOff.E_PENDING_WAIT, wc);
+                } else {
+                    NativeMemory.Write<long>(profile + (nint)TaskOff.P_OMITTED_WAITS,
+                        NativeMemory.Read<long>(profile + (nint)TaskOff.P_OMITTED_WAITS) + 1L);
+                }
             }
-            int wc = NativeMemory.Read<int>(profile + (nint)TaskOff.P_WAIT_COUNT);
-            if (waits != (nint)0 && wc < TaskOff.MAX_WAITS) {
-                nint w = waits + (nint)((long)wc * TaskOff.W_SIZE);
-                NativeMemory.Write<nint>(w, file);
-                NativeMemory.Write<nint>(w + (nint)8, kind);
-                NativeMemory.Write<int>(w + (nint)16, line);
-                NativeMemory.Write<int>(w + (nint)20, column);
-                NativeMemory.Write<long>(w + (nint)24, startUs);
-                NativeMemory.Write<long>(w + (nint)32, -1L);
-                wc++;
-                NativeMemory.Write<int>(profile + (nint)TaskOff.P_WAIT_COUNT, wc);
-                NativeMemory.Write<int>(entry + (nint)TaskOff.E_PENDING_WAIT, wc);
-            } else {
-                NativeMemory.Write<long>(profile + (nint)TaskOff.P_OMITTED_WAITS,
-                    NativeMemory.Read<long>(profile + (nint)TaskOff.P_OMITTED_WAITS) + 1L);
-            }
+            unusedWaits = newWaits;
+            ProfileUnlock();
+            TaskUnlock(sh);
+            break;
         }
-        ProfileUnlock();
-        TaskUnlock(sh);
+        if (unusedWaits != (nint)0) RtPlat.CFree(unusedWaits);
     }
 
     [Export("zan_task_profile_end")]
@@ -747,6 +815,7 @@ static class RtTimerTask {
         if (prof == (nint)0 || NativeMemory.Read<nint>(prof + (nint)TaskOff.P_ROOT) != frame) return (nint)0;
         ProfilePause(slice);
         nint sh = ShardOf(frame);
+        nint deadProf = (nint)0;
         TaskLock(sh);
         nint entry = TaskFrame(sh, frame);
         ProfileLock();
@@ -758,11 +827,12 @@ static class RtTimerTask {
         NativeMemory.Write<long>(slicesPtr, NativeMemory.Read<long>(prof + (nint)TaskOff.P_SLICES));
         NativeMemory.Write<long>(unfinishedPtr, NativeMemory.Read<long>(prof + (nint)TaskOff.P_UNFINISHED));
         if (entry != (nint)0 && NativeMemory.Read<nint>(entry + (nint)TaskOff.E_PROFILE) == prof) {
-            ProfileDetachLocked(entry);
+            deadProf = ProfileDetachLocked(entry);
         }
         NativeMemory.Write<nint>(slice + (nint)TaskOff.SL_PROFILE, (nint)0);
         ProfileUnlock();
         TaskUnlock(sh);
+        ProfileFree(deadProf);
         return prof;
     }
 
@@ -817,16 +887,18 @@ static class RtTimerTask {
     [Export("zan_task_profile_release_report")]
     public static void ProfileReleaseReport(nint report) {
         ProfileLock();
-        ProfileReleaseLocked(report);
+        nint deadProf = ProfileDecRefLocked(report);
         ProfileUnlock();
+        ProfileFree(deadProf);
     }
 
     // ---- Registry lifecycle & cancellation ----
 
-    static void TaskDrop(nint sh, nint entry) {
+    static nint TaskDrop(nint sh, nint entry) {
+        nint deadProf = (nint)0;
         if (NativeMemory.Read<nint>(entry + (nint)TaskOff.E_PROFILE) != (nint)0) {
             ProfileLock();
-            ProfileDetachLocked(entry);
+            deadProf = ProfileDetachLocked(entry);
             ProfileUnlock();
         }
         TaskIndexRemove(sh, NativeMemory.Read<nint>(entry + (nint)TaskOff.E_FRAME));
@@ -837,6 +909,7 @@ static class RtTimerTask {
         nint freeSlots = NativeMemory.Read<nint>(sh + (nint)40);
         NativeMemory.At<uint>(freeSlots, (long)freeN) = (uint)slot;
         NativeMemory.Write<ulong>(sh + (nint)48, freeN + 1UL);
+        return deadProf;
     }
 
     static ulong TaskCapacityBound() {
@@ -1119,6 +1192,7 @@ static class RtTimerTask {
     public static void TaskUnpin(nint frame) {
         if (frame == (nint)0) return;
         nint retire = (nint)0;
+        nint deadProf = (nint)0;
         nint sh = ShardOf(frame);
         TaskLock(sh);
         nint entry = TaskFrame(sh, frame);
@@ -1130,9 +1204,10 @@ static class RtTimerTask {
         NativeMemory.Write<ulong>(entry + (nint)TaskOff.E_PINS, pins);
         if (pins == 0UL && NativeMemory.Read<nint>(entry + (nint)TaskOff.E_RETIRE) != (nint)0) {
             retire = NativeMemory.Read<nint>(entry + (nint)TaskOff.E_RETIRE);
-            TaskDrop(sh, entry);
+            deadProf = TaskDrop(sh, entry);
         }
         TaskUnlock(sh);
+        ProfileFree(deadProf);
         if (retire != (nint)0) {
             NativeMemory.InvokeVoidWithCC<nint>("c", retire, frame);
         }
@@ -1580,6 +1655,7 @@ static class RtTimerTask {
         if (Atomic.Load(ref s_treeUsed, MemoryOrder.Acquire) != 0) { EndScope(frame); }
         else { TaskRetireChildren(frame); }
         bool deferred = false;
+        nint deadProf = (nint)0;
         nint sh = ShardOf(frame);
         TaskLock(sh);
         nint entry = TaskFrame(sh, frame);
@@ -1597,10 +1673,11 @@ static class RtTimerTask {
                 NativeMemory.Write<nint>(entry + (nint)TaskOff.E_RETIRE, release);
                 deferred = true;
             } else {
-                TaskDrop(sh, entry);
+                deadProf = TaskDrop(sh, entry);
             }
         }
         TaskUnlock(sh);
+        ProfileFree(deadProf);
         if (!deferred && release != (nint)0) {
             NativeMemory.InvokeVoidWithCC<nint>("c", release, frame);
         }

@@ -106,10 +106,7 @@ static class RtTimerCore {
 #endif
 
     internal static nint GetReadyHook() {
-        RtPlat.TimerLock();
-        nint hook = s_readyHook;
-        RtPlat.TimerUnlock();
-        return hook;
+        return Atomic.Load(ref s_readyHook, MemoryOrder.Acquire);
     }
 
     // ---- Clocks & Virtual Clock (S18) ----
@@ -738,13 +735,12 @@ static class RtTimerCore {
 
     [Export("zan_timer_set_ready_hook")]
     public static void SetReadyHook(nint ready) {
-        RtPlat.TimerLock();
-        s_readyHook = ready;
-        RtPlat.TimerUnlock();
+        Atomic.Store(ref s_readyHook, ready, MemoryOrder.Release);
     }
 
     [Export("zan_timer_runtime_reset")]
     public static void RuntimeReset() {
+        nint freeList = (nint)0;
         RtPlat.TimerLock();
         if (s_wheelBuckets != (nint)0) {
             for (int i = 0; i < WHEEL_TOTAL_BUCKETS; i++) {
@@ -752,7 +748,8 @@ static class RtTimerCore {
                 NativeMemory.Write<nint>(s_wheelBuckets + (nint)((long)i * 8L), (nint)0);
                 while (cur != (nint)0) {
                     nint next = NativeMemory.Read<nint>(cur + (nint)TimerEntryOff.WNEXT);
-                    RtPlat.CFree(cur);
+                    NativeMemory.Write<nint>(cur + (nint)TimerEntryOff.WNEXT, freeList);
+                    freeList = cur;
                     cur = next;
                 }
             }
@@ -764,7 +761,8 @@ static class RtTimerCore {
         s_overflowHead = (nint)0;
         while (ov != (nint)0) {
             nint next = NativeMemory.Read<nint>(ov + (nint)TimerEntryOff.WNEXT);
-            RtPlat.CFree(ov);
+            NativeMemory.Write<nint>(ov + (nint)TimerEntryOff.WNEXT, freeList);
+            freeList = ov;
             ov = next;
         }
         s_wheelTick = 0L;
@@ -785,6 +783,11 @@ static class RtTimerCore {
         s_sequence = 0UL;
         s_initialized = 1;
         RtPlat.TimerUnlock();
+        while (freeList != (nint)0) {
+            nint next = NativeMemory.Read<nint>(freeList + (nint)TimerEntryOff.WNEXT);
+            RtPlat.CFree(freeList);
+            freeList = next;
+        }
     }
 
     [Export("zan_timer_saturating_due")]
@@ -840,6 +843,7 @@ static class RtTimerCore {
     [Export("zan_timer_cancel_delay")]
     public static int TimerCancelDelay(nint frame) {
         int found = 0;
+        nint freeList = (nint)0;
         if (frame == (nint)0) return 0;
         RtPlat.TimerLock();
         ulong slot = DixFind(frame);
@@ -852,7 +856,8 @@ static class RtTimerCore {
                 NativeMemory.Write<int>(entry + (nint)TimerEntryOff.REMOVED, 1);
                 WheelUnlink(entry);
                 Atomic.FetchAdd(ref s_live, -1L, MemoryOrder.Relaxed);
-                RtPlat.CFree(entry);
+                NativeMemory.Write<nint>(entry + (nint)TimerEntryOff.WNEXT, freeList);
+                freeList = entry;
                 found++;
                 entry = next;
             }
@@ -874,6 +879,11 @@ static class RtTimerCore {
             RtPlat.TimerLock();
         }
         RtPlat.TimerUnlock();
+        while (freeList != (nint)0) {
+            nint next = NativeMemory.Read<nint>(freeList + (nint)TimerEntryOff.WNEXT);
+            RtPlat.CFree(freeList);
+            freeList = next;
+        }
         return found;
     }
 
@@ -989,7 +999,7 @@ static class RtTimerCore {
             long startedUs = CoPreciseUs();
             if (kind == TimerEntryOff.KIND_DELAY) {
                 RtPlat.TimerLock();
-                nint ready = s_readyHook;
+                nint ready = Atomic.Load(ref s_readyHook, MemoryOrder.Acquire);
                 int cancelled = NativeMemory.Read<int>(entry + (nint)TimerEntryOff.REMOVED);
                 if (cancelled == 0) {
                     NativeMemory.Write<int>(entry + (nint)TimerEntryOff.WAKING, 1);
@@ -1140,6 +1150,7 @@ static class RtTimerCore {
     [Export("zan_timer_clear_all")]
     public static long TimerClearAll() {
         long count = 0L;
+        nint freeList = (nint)0;
         RtPlat.TimerLock();
         while (s_pubHead != (nint)0) {
             nint entry = s_pubHead;
@@ -1148,7 +1159,8 @@ static class RtTimerCore {
             if (NativeMemory.Read<int>(entry + (nint)TimerEntryOff.WLOC) != TimerEntryOff.WLOC_NONE) {
                 WheelUnlink(entry);
                 Atomic.FetchAdd(ref s_live, -1L, MemoryOrder.Relaxed);
-                RtPlat.CFree(entry);
+                NativeMemory.Write<nint>(entry + (nint)TimerEntryOff.WNEXT, freeList);
+                freeList = entry;
             }
             count++;
         }
@@ -1159,6 +1171,11 @@ static class RtTimerCore {
             count++;
         }
         RtPlat.TimerUnlock();
+        while (freeList != (nint)0) {
+            nint next = NativeMemory.Read<nint>(freeList + (nint)TimerEntryOff.WNEXT);
+            RtPlat.CFree(freeList);
+            freeList = next;
+        }
         return count;
     }
 
