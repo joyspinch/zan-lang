@@ -164,6 +164,7 @@ static partial class IoReactor {
     }
 
     static bool ShardOpen(int i) {
+        if (i < 0 || i >= IoConst.ZAN_IO_MAXSHARD) return false;
         PrimeShards();
         if (s_shardArr == (nint)0) return false;
         nint sh = ShardAt(i);
@@ -720,15 +721,25 @@ static partial class IoReactor {
     static bool DeliverWaiter(int fd, nint w) {
         nint outAcc = NativeMemory.AsRef<nint>((w) + (nint)(WT_ACCEPT));
         if (outAcc != (nint)0) {
+            int cfd = -1;
+            for (;;) {
 #if APPLE
-            int cfd = IoPlat.SockAccept(fd, (nint)0, (nint)0);
+                cfd = IoPlat.SockAccept(fd, (nint)0, (nint)0);
+#else
+                cfd = IoPlat.SockAccept4(fd, (nint)0, (nint)0, IoConst.SOCK_NONBLOCK | IoConst.SOCK_CLOEXEC);
+#endif
+                if (cfd >= 0 || IoPlat.GetErrno() != IoConst.EINTR) break;
+            }
+            if (cfd < 0) {
+                int e = IoPlat.GetErrno();
+                if (e == IoConst.EAGAIN || e == IoConst.EWOULDBLOCK) return false;
+            }
+#if APPLE
             if (cfd >= 0) {
                 FdNonblockCloexec(cfd);
                 int one = 1;
                 IoPlat.SockSetOpt(cfd, IoConst.SOL_SOCKET, IoConst.SO_NOSIGPIPE, NativeMemory.AddressOf(ref one), 4U);
             }
-#else
-            int cfd = IoPlat.SockAccept4(fd, (nint)0, (nint)0, IoConst.SOCK_NONBLOCK | IoConst.SOCK_CLOEXEC);
 #endif
             NativeMemory.AsRef<nint>(outAcc) = (nint)cfd;
             return true;
@@ -862,8 +873,9 @@ static partial class IoReactor {
 
     static void Register(nint fd, int interest, nint co, nint step, nint rbuf, int rlen, nint outN, nint outAcc, nint rtoNode) {
         nint sh = ShardOfFd(fd);
-        int ifd = (int)fd;
-        if (s_broken != 0 || IoPlat.SocketAlive(fd) == 0 || !SlotsEnsure(ifd)) {
+        long fdL = (long)fd;
+        int ifd = (fdL >= 0L && fdL <= 0x7FFFFFFFL) ? (int)fdL : -1;
+        if (ifd < 0 || Atomic.Load(ref s_broken, MemoryOrder.Acquire) != 0 || IoPlat.SocketAlive(fd) == 0 || !SlotsEnsure(ifd)) {
             if (rtoNode != (nint)0) IoPlat.CFree(rtoNode);
             EnqueueDeadOffLock(sh, co, step, outN, outAcc);
             return;
@@ -879,7 +891,7 @@ static partial class IoReactor {
                 rtoArmed = true;
             }
             nint s = GetSlot(ifd);
-            if (s_broken != 0 || IoPlat.SocketAlive(fd) == 0 || s == (nint)0) {
+            if (Atomic.Load(ref s_broken, MemoryOrder.Acquire) != 0 || IoPlat.SocketAlive(fd) == 0 || s == (nint)0) {
                 if (rtoArmed) RtoDropLocked(sh, co, ref freeRto);
                 ShardUnlock(sh);
                 FreeRtoList(freeRto);
@@ -1027,8 +1039,8 @@ static partial class IoReactor {
             cur = NativeMemory.AsRef<nint>((cur) + (nint)(RTO_NEXT));
         }
         if (nearest < 0L) return callerMs;
-        long wait = nearest - IoPlat.NowMs();
-        if (wait < 0L) wait = 0L;
+        long now = IoPlat.NowMs();
+        long wait = nearest <= now ? 0L : (now < 0L && nearest > 0x7FFFFFFFFFFFFFFFL + now ? 0x7FFFFFFFFFFFFFFFL : nearest - now);
         if (callerMs < 0L) return wait;
         return wait < callerMs ? wait : callerMs;
     }
@@ -1150,7 +1162,7 @@ static partial class IoReactor {
     }
 
     static bool TryFastRecv(nint fd, nint buf, int len, nint frame, nint step, nint outN) {
-        if ((long)fd < 0L || buf == (nint)0 || len <= 0 || outN == (nint)0) return false;
+        if ((long)fd < 0L || (long)fd > 0x7FFFFFFFL || buf == (nint)0 || len <= 0 || outN == (nint)0) return false;
         nint tls = IoPlat.GetTls(true);
         if (tls == (nint)0) return false;
         int budget = NativeMemory.AsRef<int>((tls) + (nint)(IoConst.TLS_FAST_BUDGET));
@@ -1183,7 +1195,10 @@ static partial class IoReactor {
             NativeMemory.AsRef<nint>((rtoNode) + (nint)(RTO_FRAME)) = frame;
             NativeMemory.AsRef<nint>((rtoNode) + (nint)(RTO_STEP)) = step;
             NativeMemory.AsRef<nint>((rtoNode) + (nint)(RTO_OUTN)) = outN;
-            NativeMemory.AsRef<long>((rtoNode) + (nint)(RTO_DUE)) = IoPlat.NowMs() + (timeoutMs > 0L ? timeoutMs : 0L);
+            long now = IoPlat.NowMs();
+            long add = timeoutMs > 0L ? timeoutMs : 0L;
+            long due = (now > 0L && add > 0x7FFFFFFFFFFFFFFFL - now) ? 0x7FFFFFFFFFFFFFFFL : (now + add);
+            NativeMemory.AsRef<long>((rtoNode) + (nint)(RTO_DUE)) = due;
         }
         Register(fd, IoConst.ZAN_IO_READ, frame, step, buf, len, outN, (nint)0, rtoNode);
     }
@@ -1195,7 +1210,7 @@ static partial class IoReactor {
     }
 
     internal static int PollShardEx(int shard, long timeoutMs, bool park) {
-        if (s_shardArr == (nint)0) return 0;
+        if (s_shardArr == (nint)0 || shard < 0 || shard >= IoConst.ZAN_IO_MAXSHARD) return 0;
         nint sh = ShardAt(shard);
         ShardLock(sh);
         nint deadInit = DetachDeadLocked(sh);
@@ -1447,8 +1462,9 @@ static partial class IoReactor {
     [Export("zan_io_close_notify")]
     public static void CloseNotify(nint fdp) {
         if (s_shardArr == (nint)0) return;
-        int fd = (int)fdp;
-        if (fd < 0) return;
+        long fdL = (long)fdp;
+        if (fdL < 0L || fdL > 0x7FFFFFFFL) return;
+        int fd = (int)fdL;
         nint sh = ShardOfFd(fdp);
         IoBuf1024 readyBuf = new IoBuf1024();
         nint rbp = NativeMemory.AddressOf(ref readyBuf);
