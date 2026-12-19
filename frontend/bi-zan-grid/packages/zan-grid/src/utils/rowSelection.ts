@@ -6,9 +6,7 @@ export interface GridGroupRowSelectionState {
 
 export interface GridHeaderSelectionStateInput {
   hasSelectionColumn: boolean
-  rowModelType?: 'client' | 'server'
   displayedRowCount: number
-  selectableRowCount: number
   selectedRowCount: number
 }
 
@@ -17,10 +15,12 @@ export interface GridHeaderSelectionState {
   indeterminate: boolean
 }
 
-export interface GridSelectableRowItem {
-  row: any
-  rowId: string | number
-  sourceIndex: number
+type RowId = string | number
+
+export interface GridSelectionIndex {
+  ids: Array<RowId | undefined>
+  count: number
+  readonly positions: ReadonlyMap<RowId, number>
 }
 
 export interface GridRowSelectionCheckedInput {
@@ -39,31 +39,6 @@ export interface GridSelectionCheckboxInput {
   isLoadingRow: (row: any) => boolean
   isGroupRow: (row: any) => boolean
   isSelectableLeafRow: (row: any) => boolean
-}
-
-export interface GridSelectedRowCountInput {
-  rowModelType?: 'client' | 'server'
-  displayedRowCount: number
-  selectedRows: any[]
-  selectedRowIdSet: Set<string | number>
-  serverSelectAllActive: boolean
-  serverDeselectedRowIdSet: Set<string | number>
-}
-
-export interface GridHeaderSelectableRowsInput {
-  rowModelType?: 'client' | 'server'
-  selectableVisibleRows: GridSelectableRowItem[]
-  processedRows: any[]
-  getRowId: (row: any, index: number) => string | number
-  isSelectableRow: (row: any) => boolean
-}
-
-export interface GridClientSelectedRowPruneInput {
-  rowModelType?: 'client' | 'server'
-  rows: any[]
-  selectedRowIdSet: Set<string | number>
-  getRowId: (row: any, index: number) => string | number
-  isSelectableRow: (row: any) => boolean
 }
 
 export type GridRowClickAction = 'toggleGroup' | 'ignore' | 'select'
@@ -153,27 +128,61 @@ export const areGridRowIdSetsEqual = (
   return true
 }
 
-export const buildGridSelectableRowItems = (
+// Index the filtered, sorted result once, independent of the mounted virtual window.
+export const buildGridSelectionIndex = (
   rows: any[],
-  getRowId: (row: any, index: number) => string | number,
+  getRowId: (row: any, index: number) => RowId,
   isSelectableRow: (row: any) => boolean
-): GridSelectableRowItem[] => {
-  const result: GridSelectableRowItem[] = []
-  rows.forEach((row, index) => {
-    if (isSelectableRow(row)) result.push({ row, rowId: getRowId(row, index), sourceIndex: index })
-  })
-  return result
+): GridSelectionIndex => {
+  const ids = new Array<RowId | undefined>(rows.length)
+  let count = 0
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]
+    if (!isSelectableRow(row)) continue
+    ids[i] = getRowId(row, i)
+    count++
+  }
+  // A range or select-all needs only the ordered IDs. Build the reverse map on demand.
+  let positions: Map<RowId, number> | undefined
+  return {
+    ids, count,
+    get positions() {
+      if (!positions) {
+        positions = new Map()
+        for (let i = 0; i < ids.length; i++) {
+          const id = ids[i]
+          if (id !== undefined) positions.set(id, i)
+        }
+      }
+      return positions
+    }
+  }
 }
 
-// Reuse the header's selectable rows in display order, including duplicate IDs.
 export const getGridSelectedRows = (
-  items: GridSelectableRowItem[],
-  selectedRowIdSet: Set<string | number>
+  index: GridSelectionIndex,
+  selected: Set<RowId>,
+  rows: any[]
 ): any[] => {
-  const result: any[] = []
-  for (const item of items) {
-    if (selectedRowIdSet.has(item.rowId)) result.push(item.row)
+  if (!selected.size) return []
+  const { ids, count } = index
+  // Sort only sparse hits. A linear pass is cheaper for bulk selection and preserves duplicate IDs.
+  const positions = selected.size * 8 < count ? index.positions : undefined
+  if (positions?.size === count) {
+    const hits: number[] = []
+    for (const id of selected) {
+      const position = positions.get(id)
+      if (position !== undefined) hits.push(position)
+    }
+    return hits.sort((a, b) => a - b).map(i => rows[i])
   }
+  const result = new Array(Math.min(selected.size, count))
+  let written = 0
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i]
+    if (id !== undefined && selected.has(id)) result[written++] = rows[i]
+  }
+  result.length = written
   return result
 }
 
@@ -210,51 +219,16 @@ export const shouldRenderGridSelectionCheckbox = (
   return input.isSelectableLeafRow(input.row)
 }
 
-export const getGridSelectedRowCount = (
-  input: GridSelectedRowCountInput
-): number => {
-  if (input.rowModelType === 'server') {
-    return getGridServerSelectedRowCount(
-      input.displayedRowCount,
-      input.selectedRowIdSet,
-      input.serverSelectAllActive,
-      input.serverDeselectedRowIdSet
-    )
-  }
-  return input.selectedRows.length
-}
-
-export const buildGridHeaderSelectableRowItems = (
-  input: GridHeaderSelectableRowsInput
-): GridSelectableRowItem[] => {
-  if (input.rowModelType === 'server') {
-    return input.selectableVisibleRows
-  }
-
-  return buildGridSelectableRowItems(
-    input.processedRows,
-    input.getRowId,
-    input.isSelectableRow
-  )
-}
-
 export const pruneGridClientSelectedRowIdSet = (
-  input: GridClientSelectedRowPruneInput
-): Set<string | number> => {
-  if (input.rowModelType === 'server' || !input.selectedRowIdSet.size) {
-    return input.selectedRowIdSet
+  selected: Set<RowId>, positions: ReadonlyMap<RowId, number>
+): Set<RowId> => {
+  let next: Set<RowId> | undefined
+  for (const id of selected) {
+    if (positions.has(id)) continue
+    next ??= new Set(selected)
+    next.delete(id)
   }
-
-  const visibleIds = new Set<string | number>()
-  for (let index = 0; index < input.rows.length; index += 1) {
-    const row = input.rows[index]
-    if (!input.isSelectableRow(row)) continue
-    const id = input.getRowId(row, index)
-    if (input.selectedRowIdSet.has(id)) visibleIds.add(id)
-    if (visibleIds.size === input.selectedRowIdSet.size) return input.selectedRowIdSet
-  }
-
-  return new Set([...input.selectedRowIdSet].filter(id => visibleIds.has(id)))
+  return next ?? selected
 }
 
 export const updateGridRowSelectionSet = (
@@ -323,48 +297,20 @@ export const updateGridGroupSelectionSet = (
   return next
 }
 
-export const updateGridVisibleSelectionSet = (
-  selectedRowIdSet: Set<string | number>,
-  rows: GridSelectableRowItem[],
-  checked: boolean
-): Set<string | number> => {
-  const next = new Set(selectedRowIdSet)
-  rows.forEach((item) => {
-    if (checked) {
-      next.add(item.rowId)
-    } else {
-      next.delete(item.rowId)
-    }
-  })
-  return next
-}
-
-export const getGridSelectableVisibleRowsInRange = (
-  rows: GridSelectableRowItem[],
-  startRowIndex: number,
-  endRowIndex: number
-): GridSelectableRowItem[] => {
-  const minRowIndex = Math.min(startRowIndex, endRowIndex)
-  const maxRowIndex = Math.max(startRowIndex, endRowIndex)
-  return rows.filter(item => item.sourceIndex >= minRowIndex && item.sourceIndex <= maxRowIndex)
-}
-
-export const updateGridVisibleRangeSelectionSet = (
-  selectedRowIdSet: Set<string | number>,
-  rows: GridSelectableRowItem[],
-  startRowIndex: number,
-  endRowIndex: number,
-  preserveExisting: boolean,
-  baseSelectedRowIds?: Array<string | number>
-): Set<string | number> => {
-  const next = preserveExisting
-    ? new Set(baseSelectedRowIds || selectedRowIdSet)
-    : new Set<string | number>()
-
-  getGridSelectableVisibleRowsInRange(rows, startRowIndex, endRowIndex).forEach((item) => {
-    next.add(item.rowId)
-  })
-
+export const getGridPageRangeSelection = (
+  ids: GridSelectionIndex['ids'],
+  range?: { pageOffset: number; pageLength: number; anchor: number; target: number },
+  base?: RowId[]
+): Set<RowId> => {
+  const next = new Set(base)
+  const first = range ? range.pageOffset + Math.max(0, Math.min(range.anchor, range.target)) : 0
+  const last = range
+    ? range.pageOffset + Math.min(range.pageLength - 1, Math.max(range.anchor, range.target))
+    : ids.length - 1
+  for (let i = first; i <= last; i++) {
+    const id = ids[i]
+    if (id !== undefined) next.add(id)
+  }
   return next
 }
 
@@ -425,18 +371,8 @@ export const getGridServerSelectedRowCount = (
 export const getGridHeaderSelectionState = (
   input: GridHeaderSelectionStateInput
 ): GridHeaderSelectionState => {
-  if (!input.hasSelectionColumn) {
-    return {
-      checked: false,
-      indeterminate: false
-    }
-  }
-
-  const total = input.rowModelType === 'server'
-    ? input.displayedRowCount
-    : input.selectableRowCount
-
-  if (total <= 0) {
+  const total = input.displayedRowCount
+  if (!input.hasSelectionColumn || total <= 0) {
     return {
       checked: false,
       indeterminate: false

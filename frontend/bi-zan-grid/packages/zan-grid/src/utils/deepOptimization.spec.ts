@@ -19,7 +19,7 @@ import {
 import { buildGridStatusNumericSummaries } from './gridStatusBar'
 import { buildGroupedRows } from './grouping'
 import { buildGridDataRowPrefixCounts, buildGridRenderRows } from './rowKind'
-import { buildGridSelectableRowItems, getGridSelectedRows } from './rowSelection'
+import { buildGridSelectionIndex, getGridSelectedRows } from './rowSelection'
 import { multiSortRows } from './sort'
 import { filterTreeRows, updateTreeSelection } from './treeData'
 import {
@@ -337,9 +337,9 @@ describe('zan-grid deep optimization & enterprise regressions', () => {
     const selectedSet = new Set<string | number>([1, 3, 999])
     const isSelectable = (r: any) => !r.__kind
     let reads = 0
-    const items = buildGridSelectableRowItems(rows, row => { reads += 1; return row.id }, isSelectable)
-    expect(getGridSelectedRows(items, selectedSet)).toEqual([rows[0], rows[3]])
-    expect(getGridSelectedRows(items, new Set([2]))).toEqual([rows[2]])
+    const items = buildGridSelectionIndex(rows, row => { reads += 1; return row.id }, isSelectable)
+    expect(getGridSelectedRows(items, selectedSet, rows)).toEqual([rows[0], rows[3]])
+    expect(getGridSelectedRows(items, new Set([2]), rows)).toEqual([rows[2]])
     expect(reads).toBe(3)
   })
 })

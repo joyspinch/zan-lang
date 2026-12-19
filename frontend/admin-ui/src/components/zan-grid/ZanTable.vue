@@ -306,26 +306,26 @@ const selectedRowCount = ref(0);
 
 const syncRows = (list: any[]) => {
   cellSaves.detach();
+  if (selectedRowCount.value) clearSelection();
   const nextList = Array.isArray(list) ? list : [];
   rows.value = nextList;
   updateInferredColumnTypes(nextList);
-  selectedRowCount.value = 0;
 };
 
 const handleSelectionChange = (selectedRows: any[]) => {
   selectedRowCount.value = Array.isArray(selectedRows) ? selectedRows.length : 0;
 };
 
-const handleCellClick = (matchedRow: any, _column: ColumnDef, event: MouseEvent) => {
+const handleCellClick = (matchedRow: any, column: ColumnDef, event: MouseEvent) => {
+  // Grid has already applied the row-number range on mousedown.
+  if (column.kind === 'rowNumber' || column.kind === 'selection') return;
   const target = event.target as HTMLElement | null;
   if (target?.closest('button, a, input, select, textarea, .n-switch, .n-checkbox, .is-editing-cell')) return;
   if (event.ctrlKey || event.metaKey) {
     const current = getSelection();
-    const clickedKey = String(getRowId(matchedRow));
-    const exists = current.some(item => String(getRowId(item)) === clickedKey);
-    const next = exists
-      ? current.filter(item => String(getRowId(item)) !== clickedKey)
-      : [...current, matchedRow];
+    const clickedKey = getRowId(matchedRow);
+    const next = current.filter(item => getRowId(item) !== clickedKey);
+    if (next.length === current.length) next.push(matchedRow);
     gridRef.value?.setSelectedRows(next);
     return;
   }

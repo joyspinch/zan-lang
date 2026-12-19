@@ -372,7 +372,7 @@
                     columnItem.column &&
                     (
                       columnItem.column.kind === 'rowNumber'
-                        ? handleRowNumberCellClick(item.row, item.rowId, item.sourceIndex, $event as MouseEvent)
+                        ? handleRowNumberCellClick(item.row, item.rowId, $event as MouseEvent)
                         : handleCellClick(item.row, item.rowId, item.sourceIndex, columnItem.column, $event as MouseEvent)
                     )
                   "
@@ -1559,15 +1559,15 @@ import {
 } from '../utils/rowKind'
 import {
   areGridRowIdSetsEqual,
-  buildGridHeaderSelectableRowItems,
+  buildGridSelectionIndex,
   canBeginGridRowNumberSelection,
   canClickGridRowNumberCell,
   getGridGroupLeafRowIds,
   getGridGroupRowSelectionState,
   getGridHeaderSelectionState,
-  getGridSelectedRowCount,
+  getGridServerSelectedRowCount,
   getGridSelectedRows,
-  getGridSelectableVisibleRowsInRange,
+  getGridPageRangeSelection,
   isGridRowSelectionChecked,
   isGridRowVisualSelectionActive,
   isGridMultipleRowSelectionMode,
@@ -1580,9 +1580,7 @@ import {
   toggleGridRowSelectionSet,
   updateGridRowClickSelectionSet,
   updateGridGroupSelectionSet,
-  updateGridRowSelectionSet,
-  updateGridVisibleRangeSelectionSet,
-  updateGridVisibleSelectionSet
+  updateGridRowSelectionSet
 } from '../utils/rowSelection'
 import {
   applyGridColumnLayout,
@@ -1611,9 +1609,8 @@ import {
   buildGridStatusNumericSummaries,
   getGridSelectedRangeStatus,
   getGridServerAggregationHint,
-  getGridStatusDisplayedRows,
-  getGridStatusLoadedRows,
-  getGridStatusPageRows,
+  countGridStatusSelectableRows,
+  countGridStatusSelectableRowsInBlocks,
   getGridSortStatusText,
   getGridStatusSummaryScanRows,
   getGridStatusTotalRows,
@@ -2291,9 +2288,8 @@ const {
 })
 const rowDragState = ref<GridRowDragState | null>(null)
 const pointerRowDragState = ref<GridPointerRowDragState | null>(null)
-const rowSelectionDragState = ref<{
+const rowSelectionDragState = shallowRef<{
   anchorRowIndex: number
-  preserveExisting: boolean
   baseSelectedRowIds: Array<string | number>
 } | null>(null)
 const rowSelectionAnchorIndex = ref<number | null>(null)
@@ -3781,14 +3777,12 @@ const getSelectedRowCount = () => {
   if (props.rowModelType !== 'server') {
     return clientSelectedRows.value.length
   }
-  return getGridSelectedRowCount({
-    rowModelType: props.rowModelType,
-    displayedRowCount: statusDisplayedRows.value,
-    selectedRows: [],
-    selectedRowIdSet: selectedRowIdSet.value,
-    serverSelectAllActive: serverSelectAllActive.value,
-    serverDeselectedRowIdSet: serverDeselectedRowIdSet.value
-  })
+  return getGridServerSelectedRowCount(
+    statusDisplayedRows.value,
+    selectedRowIdSet.value,
+    serverSelectAllActive.value,
+    serverDeselectedRowIdSet.value
+  )
 }
 const shouldRenderSelectionCheckbox = (row: any) => {
   return shouldRenderGridSelectionCheckbox({
@@ -4426,56 +4420,32 @@ watch(
 const statusTotalRows = computed(() => {
   return getGridStatusTotalRows(props.rowModelType, localRows.value.length, serverRowCount.value)
 })
-const statusDisplayedRows = computed(() => {
-  return getGridStatusDisplayedRows(
-    props.rowModelType,
-    processedRows.value,
-    serverRowCount.value,
-    isSelectableLeafRow
-  )
-})
-const statusLoadedRows = computed(() => {
-  return getGridStatusLoadedRows(
-    props.rowModelType,
-    processedRows.value,
-    serverBlockCache.value.values(),
-    isSelectableLeafRow
-  )
-})
+// The render prefix already excludes synthetic and loading rows.
 const statusPageRows = computed(() => {
-  return getGridStatusPageRows(
-    props.rowModelType,
-    pagedRows.value,
-    serverRowCount.value,
-    isSelectableLeafRow
-  )
+  const prefix = pagedDataRowPrefixCounts.value
+  return prefix ? prefix[prefix.length - 1] : statusTotalRows.value
 })
+const statusDisplayedRows = computed(() => props.rowModelType === 'server' || !pagination.value.enabled
+  ? statusPageRows.value
+  : countGridStatusSelectableRows(processedRows.value, isSelectableLeafRow)
+)
+const statusLoadedRows = computed(() => props.rowModelType === 'server'
+  ? countGridStatusSelectableRowsInBlocks(serverBlockCache.value.values(), isSelectableLeafRow)
+  : statusDisplayedRows.value
+)
 const statusSelectedRows = computed(() => getSelectedRowCount())
-const selectableHeaderRows = computed(() => {
-  return buildGridHeaderSelectableRowItems({
-    rowModelType: props.rowModelType,
-    selectableVisibleRows: props.rowModelType === 'server' ? selectableVisibleRows.value : [],
-    processedRows: processedRows.value,
-    getRowId: resolveRowId,
-    isSelectableRow: isSelectableLeafRow
-  })
-})
-const selectableVisibleRows = computed(() => {
-  return renderRows.value.filter(item => isSelectableLeafRow(item.row))
-})
+const clientSelectionIndex = computed(() =>
+  buildGridSelectionIndex(processedRows.value, resolveRowId, isSelectableLeafRow)
+)
 const clientSelectedRows = computed(() => selectedRowIdSet.value.size
-  ? getGridSelectedRows(selectableHeaderRows.value, selectedRowIdSet.value)
+  ? getGridSelectedRows(clientSelectionIndex.value, selectedRowIdSet.value, processedRows.value)
   : []
 )
-const selectionHeaderState = computed(() => {
-  return getGridHeaderSelectionState({
-    hasSelectionColumn: !!selectionColumn.value,
-    rowModelType: props.rowModelType,
-    displayedRowCount: statusDisplayedRows.value,
-    selectableRowCount: selectableHeaderRows.value.length,
-    selectedRowCount: statusSelectedRows.value
-  })
-})
+const selectionHeaderState = computed(() => getGridHeaderSelectionState({
+  hasSelectionColumn: !!selectionColumn.value,
+  displayedRowCount: statusDisplayedRows.value,
+  selectedRowCount: statusSelectedRows.value
+}))
 const selectionHeaderChecked = computed(() => selectionHeaderState.value.checked)
 const selectionHeaderIndeterminate = computed(() => selectionHeaderState.value.indeterminate)
 const statusSummaryScanRows = computed(() => {
@@ -4740,16 +4710,10 @@ watch(
   () => {
     currentPage.value = clampGridCurrentPage(currentPage.value, totalPages.value)
 
-    if (props.rowModelType !== 'server') {
-      const nextSelectedRowIds = pruneGridClientSelectedRowIdSet({
-        rowModelType: props.rowModelType,
-        rows: processedRows.value,
-        selectedRowIdSet: selectedRowIdSet.value,
-        getRowId: resolveRowId,
-        isSelectableRow: isSelectableLeafRow
-      })
-      if (!areGridRowIdSetsEqual(selectedRowIdSet.value, nextSelectedRowIds)) {
-        selectedRowIdSet.value = nextSelectedRowIds
+    if (props.rowModelType !== 'server' && selectedRowIdSet.value.size) {
+      const next = pruneGridClientSelectedRowIdSet(selectedRowIdSet.value, clientSelectionIndex.value.positions)
+      if (next !== selectedRowIdSet.value) {
+        selectedRowIdSet.value = next
         emitSelectionChange()
       }
     }
@@ -4818,6 +4782,8 @@ watch(
 watch(
   pagedRows,
   () => {
+    rowSelectionAnchorIndex.value = null
+    rowSelectionDragState.value = null
     if (props.rowModelType === 'server') {
       return
     }
@@ -6357,23 +6323,22 @@ const getVisibleColumnIndexByField = (field: string): number => {
   return renderColumns.value.findIndex(column => column.field === field)
 }
 
-const getSelectableVisibleRowsInRange = (startRowIndex: number, endRowIndex: number) => {
-  return getGridSelectableVisibleRowsInRange(selectableVisibleRows.value, startRowIndex, endRowIndex)
-}
-
-const applyVisibleRowRangeSelection = (
-  startRowIndex: number,
-  endRowIndex: number,
-  options?: { preserveExisting?: boolean; baseSelectedRowIds?: Array<string | number> }
-) => {
-  selectedRowIdSet.value = updateGridVisibleRangeSelectionSet(
-    selectedRowIdSet.value,
-    selectableVisibleRows.value,
-    startRowIndex,
-    endRowIndex,
-    !!options?.preserveExisting,
-    options?.baseSelectedRowIds
-  )
+const applyRowRangeSelection = (anchor: number, target: number, base: Array<string | number>) => {
+  if (props.rowModelType === 'server') {
+    // The server model only knows IDs for loaded rows. Never fetch blocks for a selection.
+    const next = new Set(base)
+    const first = Math.min(anchor, target)
+    const last = Math.max(anchor, target)
+    for (const { row, rowId, sourceIndex } of renderRows.value) {
+      if (sourceIndex >= first && sourceIndex <= last && isSelectableLeafRow(row)) next.add(rowId)
+    }
+    selectedRowIdSet.value = next
+  } else {
+    const pageOffset = pagination.value.enabled ? (currentPage.value - 1) * pagination.value.pageSize : 0
+    selectedRowIdSet.value = getGridPageRangeSelection(clientSelectionIndex.value.ids, {
+      pageOffset, pageLength: pagedRows.value.length, anchor, target
+    }, base)
+  }
   emitSelectionChange()
 }
 
@@ -6411,16 +6376,13 @@ const beginRowNumberSelection = (
       event.shiftKey
     )
 
-    applyVisibleRowRangeSelection(anchorRowIndex, rowIndex, {
-      preserveExisting,
-      baseSelectedRowIds
-    })
-
-    rowSelectionDragState.value = {
-      anchorRowIndex,
-      preserveExisting,
-      baseSelectedRowIds
+    if (preserveExisting && !event.shiftKey && selectedRowIdSet.value.has(rowId)) {
+      selectedRowIdSet.value = toggleGridRowSelectionSet(selectedRowIdSet.value, rowId, true)
+      emitSelectionChange()
+    } else {
+      applyRowRangeSelection(anchorRowIndex, rowIndex, baseSelectedRowIds)
     }
+    rowSelectionDragState.value = { anchorRowIndex, baseSelectedRowIds }
     rowSelectionAnchorIndex.value = anchorRowIndex
     return
   }
@@ -6436,10 +6398,7 @@ const extendRowNumberSelection = (rowIndex: number) => {
     return
   }
 
-  applyVisibleRowRangeSelection(dragState.anchorRowIndex, rowIndex, {
-    preserveExisting: dragState.preserveExisting,
-    baseSelectedRowIds: dragState.baseSelectedRowIds
-  })
+  applyRowRangeSelection(dragState.anchorRowIndex, rowIndex, dragState.baseSelectedRowIds)
 }
 
 const finalizeRowNumberSelection = () => {
@@ -7185,7 +7144,6 @@ const handleCellClick = (
 const handleRowNumberCellClick = (
   row: any,
   rowId: string | number,
-  rowIndex: number,
   event: MouseEvent
 ) => {
   const column = rowNumberColumn.value
@@ -7202,7 +7160,6 @@ const handleRowNumberCellClick = (
   }
 
   activeCell.value = { rowId, field: column.field }
-  rowSelectionAnchorIndex.value = rowIndex
   emit('cellClick', row, column, event)
 }
 
@@ -7432,8 +7389,10 @@ const toggleVisibleRowSelection = (checked: boolean) => {
     return
   }
 
-  const targetRows = selectableHeaderRows.value
-  selectedRowIdSet.value = updateGridVisibleSelectionSet(selectedRowIdSet.value, targetRows, checked)
+  rowSelectionAnchorIndex.value = null
+  selectedRowIdSet.value = checked
+    ? getGridPageRangeSelection(clientSelectionIndex.value.ids)
+    : new Set()
   emitSelectionChange()
 }
 
@@ -8265,10 +8224,12 @@ const setColumnOrder = (orderedFields: string[]) => {
 }
 
 const setSelectedRows = (rows: any[]) => {
+  rowSelectionAnchorIndex.value = null
   serverSelectAllActive.value = false
   serverDeselectedRowIdSet.value = new Set()
-  const ids = rows.map((row, index) => resolveRowId(row, index))
-  selectedRowIdSet.value = new Set(ids)
+  const ids = new Set<string | number>()
+  rows.forEach((row, index) => ids.add(resolveRowId(row, index)))
+  selectedRowIdSet.value = ids
   emitSelectionChange()
 }
 

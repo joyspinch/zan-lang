@@ -11,7 +11,7 @@ const { chromium, expect } = requireGrid('@playwright/test');
 const dist = fileURLToPath(new URL('../frontend/admin-ui/dist/', import.meta.url));
 const origin = 'http://localhost:9370';
 
-async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [], config = {}, row = {}, saveField } = {}) {
+async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [], config = {}, row = {}, listRows, saveField } = {}) {
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width, height: width < 600 ? 844 : 900 } });
@@ -75,7 +75,7 @@ async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [], con
     if (endpoint === 'list') {
       const query = request.postDataJSON();
       reads.push(query);
-      data = query.name ? { rows: [], total: 0 } : { rows: [{ id: 1, name: `客户 ${query.deptId ?? 1}`, score: 20, ...row }], total: 120 };
+      data = query.name ? { rows: [], total: 0 } : { rows: listRows ?? [{ id: 1, name: `客户 ${query.deptId ?? 1}`, score: 20, ...row }], total: listRows?.length ?? 120 };
       if (query.deptId === 1) data.summary = [{ label: '部门客户数', value: 120 }];
     }
     return route.fulfill({ json: { code: 0, data } });
@@ -89,7 +89,7 @@ async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [], con
   scripts.clear();
   await customers.click();
   if (config.pageType === 'form') await expect(page.locator('.dynamic-form-page')).toBeVisible();
-  else if (config.pageType !== 'bi') await expect(page.locator('td[data-field=name]')).toHaveText('客户 1');
+  else if (config.pageType !== 'bi') await expect(page.locator('td[data-field=name]').first()).toHaveText('客户 1');
   return { page, reads, fixtures, departments, scripts, optionReads, writes };
 }
 
@@ -270,6 +270,58 @@ test('numeric and string row keys support switch saves and failures never trigge
     assert.deepEqual(writes.map(w => [w.data.id, w.field, w.value]), [[id, 'enabled', 1], [id, 'enabled', 0]]);
     assert.equal(reads.length, 1);
   }
+});
+
+test('row number ranges include offscreen rows and preserve the original Shift anchor', async t => {
+  const listRows = Array.from({ length: 10000 }, (_, i) => ({ id: i, name: `客户 ${i + 1}` }));
+  const { page, reads } = await openWorkbench(t, null, { listRows, config: { Filters: [], Conf: { showPages: false } } });
+  const number = i => page.locator(`td.is-row-number-cell[data-source-index="${i}"]`);
+  const selected = n => page.getByText(`已选 ${n} 项`, { exact: true });
+  const body = page.locator('.zan-grid-body');
+  assert.ok(await body.locator('td.is-row-number-cell').count() < 100);
+  await number(1).click();
+  await expect(selected(1)).toBeVisible();
+  await body.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await number(9999).click({ modifiers: ['Shift'] });
+  await expect(selected(9999)).toBeVisible();
+  await number(9997).click({ modifiers: ['Shift'] });
+  await expect(selected(9997)).toBeVisible();
+  await number(9999).click({ modifiers: ['Control'] });
+  await expect(selected(9998)).toBeVisible();
+  await number(9999).click({ modifiers: ['Control'] });
+  await expect(selected(9997)).toBeVisible();
+  await expect(page.getByRole('checkbox', { name: '全选当前结果集' })).toHaveJSProperty('indeterminate', true);
+  await body.evaluate(el => { el.scrollTop = 0; });
+  await expect(number(0).locator('..')).not.toHaveClass(/is-selected/);
+  await expect(number(1).locator('..')).toHaveAttribute('aria-selected', 'true');
+  await page.getByRole('checkbox', { name: '全选当前结果集' }).click();
+  await expect(selected(10000)).toBeVisible();
+  await page.getByRole('checkbox', { name: '全选当前结果集' }).click();
+  await expect(page.locator('tr.is-selected')).toHaveCount(0);
+  assert.equal(reads.length, 1);
+});
+
+test('a failed refresh preserves selection and a successful replacement clears it even with the same ID', async t => {
+  const row = { id: 0 };
+  const { page } = await openWorkbench(t, null, { row, config: { Filters: [] } });
+  const cell = page.locator('td[data-field=name]');
+  const refresh = page.getByRole('button', { name: '刷新列表' });
+  const selected = page.getByText('已选 1 项', { exact: true });
+  await cell.click();
+  await expect(selected).toBeVisible();
+  await page.route(url => url.pathname.endsWith('/list'), route => route.fulfill({ json: { code: 500, msg: '暂时无法加载' } }), { times: 1 });
+  await refresh.click();
+  await expect(page.locator('.refresh-warning')).toBeVisible();
+  await expect(selected).toBeVisible();
+  await expect(cell.locator('..')).toHaveAttribute('aria-selected', 'true');
+  row.name = '回读后的客户';
+  await refresh.click();
+  await expect(cell).toHaveText(row.name);
+  await expect(selected).toHaveCount(0);
+  await expect(page.locator('tr.is-selected')).toHaveCount(0);
+  await expect(page.getByRole('checkbox', { name: '选择当前行' })).not.toBeChecked();
+  await cell.click({ modifiers: ['Control'] });
+  await expect(selected).toBeVisible();
 });
 
 test('rejected inline edit restores the last saved cell without a list refresh or a second write', async t => {

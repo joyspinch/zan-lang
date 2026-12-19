@@ -5,9 +5,6 @@ import {
   countGridStatusSelectableRowsInBlocks,
   getGridSelectedRangeStatus,
   getGridServerAggregationHint,
-  getGridStatusDisplayedRows,
-  getGridStatusLoadedRows,
-  getGridStatusPageRows,
   getGridSortStatusText,
   getGridStatusSummaryScanRows,
   getGridStatusTotalRows,
@@ -36,12 +33,6 @@ describe('grid status bar utils', () => {
     expect(getGridStatusTotalRows('client', rows.length, 100)).toBe(3)
     expect(getGridStatusTotalRows('server', rows.length, 100)).toBe(100)
     expect(getGridStatusTotalRows('server', rows.length, -1)).toBe(0)
-    expect(getGridStatusDisplayedRows('client', rows, 100, isSelectableRow)).toBe(2)
-    expect(getGridStatusDisplayedRows('server', rows, 100, isSelectableRow)).toBe(100)
-    expect(getGridStatusLoadedRows('client', rows, blocks.values(), isSelectableRow)).toBe(2)
-    expect(getGridStatusLoadedRows('server', rows, blocks.values(), isSelectableRow)).toBe(2)
-    expect(getGridStatusPageRows('client', rows, 100, isSelectableRow)).toBe(2)
-    expect(getGridStatusPageRows('server', rows, 100, isSelectableRow)).toBe(100)
   })
 
   it('resolves sort status text for client worker state only', () => {

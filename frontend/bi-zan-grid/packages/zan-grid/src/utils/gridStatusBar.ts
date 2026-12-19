@@ -78,42 +78,6 @@ export const getGridStatusTotalRows = (
   return Math.max(0, localRowCount)
 }
 
-export const getGridStatusDisplayedRows = (
-  rowModelType: 'client' | 'server',
-  processedRows: Iterable<any>,
-  serverRowCount: number,
-  isSelectableRow: (row: any) => boolean
-): number => {
-  if (rowModelType === 'server') {
-    return Math.max(0, serverRowCount)
-  }
-  return countGridStatusSelectableRows(processedRows, isSelectableRow)
-}
-
-export const getGridStatusLoadedRows = (
-  rowModelType: 'client' | 'server',
-  processedRows: Iterable<any>,
-  serverRowBlocks: Iterable<Iterable<any>>,
-  isSelectableRow: (row: any) => boolean
-): number => {
-  if (rowModelType !== 'server') {
-    return countGridStatusSelectableRows(processedRows, isSelectableRow)
-  }
-  return countGridStatusSelectableRowsInBlocks(serverRowBlocks, isSelectableRow)
-}
-
-export const getGridStatusPageRows = (
-  rowModelType: 'client' | 'server',
-  pagedRows: Iterable<any>,
-  serverRowCount: number,
-  isSelectableRow: (row: any) => boolean
-): number => {
-  if (rowModelType === 'server') {
-    return Math.max(0, serverRowCount)
-  }
-  return countGridStatusSelectableRows(pagedRows, isSelectableRow)
-}
-
 export const getGridSortStatusText = (input: GridSortStatusInput) => {
   if (input.rowModelType === 'server') {
     return ''

@@ -1,16 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import {
   areGridRowIdSetsEqual,
-  buildGridHeaderSelectableRowItems,
-  buildGridSelectableRowItems,
+  buildGridSelectionIndex,
   canBeginGridRowNumberSelection,
   canClickGridRowNumberCell,
   getGridGroupLeafRowIds,
   getGridGroupRowSelectionState,
   getGridHeaderSelectionState,
-  getGridSelectedRowCount,
+  getGridPageRangeSelection,
   getGridSelectedRows,
-  getGridSelectableVisibleRowsInRange,
   getGridServerSelectedRowCount,
   isGridMultipleRowSelectionMode,
   isGridRowSelectionChecked,
@@ -24,28 +22,17 @@ import {
   toggleGridRowSelectionSet,
   updateGridRowClickSelectionSet,
   updateGridGroupSelectionSet,
-  updateGridRowSelectionSet,
-  updateGridVisibleRangeSelectionSet,
-  updateGridVisibleSelectionSet
+  updateGridRowSelectionSet
 } from './rowSelection'
 
 describe('row selection helpers', () => {
-  it('prunes with no scan for empty selections and stops once all selected IDs are found', () => {
-    let visited = 0
-    const input = {
-      rowModelType: 'client' as const,
-      rows: [1, 2, 3, 4],
-      selectedRowIdSet: new Set<number>(),
-      getRowId: (row: number) => row,
-      isSelectableRow: (row: number) => { visited += 1; return row !== 2 }
-    }
-    expect(pruneGridClientSelectedRowIdSet(input)).toBe(input.selectedRowIdSet)
-    expect(visited).toBe(0)
-    input.selectedRowIdSet = new Set([3, 1])
-    expect(pruneGridClientSelectedRowIdSet(input)).toBe(input.selectedRowIdSet)
-    expect(visited).toBe(3)
-    input.selectedRowIdSet.add(2)
-    expect([...pruneGridClientSelectedRowIdSet(input)]).toEqual([3, 1])
+  it('keeps valid selections by reference and removes missing and filtered IDs without changing order', () => {
+    const { positions } = buildGridSelectionIndex([1, 2, 3], row => row, row => row !== 2)
+    const selected = new Set([3, 1])
+    expect(pruneGridClientSelectedRowIdSet(selected, positions)).toBe(selected)
+    const stale = new Set([2, 3, 4, 1])
+    expect([...pruneGridClientSelectedRowIdSet(stale, positions)]).toEqual([3, 1])
+    expect([...stale]).toEqual([2, 3, 4, 1])
   })
 
   it('resolves row click structural actions before selection', () => {
@@ -173,72 +160,26 @@ describe('row selection helpers', () => {
     expect(areGridRowIdSetsEqual(new Set([1, 2]), new Set([1]))).toBe(false)
   })
 
-  it('builds selectable row items and counts selected items', () => {
-    const rows = [
-      { id: 1 },
-      { id: 2, disabled: true },
-      { id: 3 }
-    ]
-    const items = buildGridSelectableRowItems(
-      rows,
-      row => row.id,
-      row => !row.disabled
-    )
-
-    expect(items).toEqual([
-      { row: rows[0], rowId: 1, sourceIndex: 0 },
-      { row: rows[2], rowId: 3, sourceIndex: 2 }
-    ])
-    expect(getGridSelectedRows(items, new Set([2]))).toEqual([])
-    expect(getGridSelectedRows(items, new Set([3, 2, 1]))).toEqual([
-      rows[0],
-      rows[2]
-    ])
-    expect([...pruneGridClientSelectedRowIdSet({
-      rowModelType: 'client',
-      rows,
-      selectedRowIdSet: new Set([1, 2, 3, 4]),
-      getRowId: row => row.id,
-      isSelectableRow: row => !row.disabled
-    })]).toEqual([1, 3])
-    const serverSelection = new Set<string | number>([1, 4])
-    expect(pruneGridClientSelectedRowIdSet({
-      rowModelType: 'server',
-      rows,
-      selectedRowIdSet: serverSelection,
-      getRowId: row => row.id,
-      isSelectableRow: row => !row.disabled
-    })).toBe(serverSelection)
+  it('reads only sparse hits in display order and distinguishes zero from its string representation', () => {
+    const source = Array.from({ length: 10000 }, (_, i) => ({ id: i === 1 ? '0' : i }))
+    let reads = 0
+    const rows = new Proxy(source, { get(target, key, receiver) {
+      if (typeof key === 'string' && /^\d+$/.test(key)) reads++
+      return Reflect.get(target, key, receiver)
+    } })
+    const index = buildGridSelectionIndex(rows, row => row.id, row => row.id !== 5)
+    reads = 0
+    expect(getGridSelectedRows(index, new Set([9999, 0, 5, -1]), rows)).toEqual([source[0], source[9999]])
+    expect(getGridSelectedRows(index, new Set(['0']), rows)).toEqual([source[1]])
+    expect(reads).toBe(3)
   })
 
-  it('resolves header selectable rows and selected counts', () => {
-    const processedRows = [
-      { id: 1 },
-      { id: 2, disabled: true },
-      { id: 3 }
-    ]
-    const visibleRows = [
-      { row: processedRows[0], rowId: 1, sourceIndex: 0 }
-    ]
-    const isSelectableRow = (row: any) => !row.disabled
-
-    expect(buildGridHeaderSelectableRowItems({
-      rowModelType: 'server',
-      selectableVisibleRows: visibleRows,
-      processedRows,
-      getRowId: row => row.id,
-      isSelectableRow
-    })).toBe(visibleRows)
-
-    const clientHeaderRows = buildGridHeaderSelectableRowItems({
-      rowModelType: 'client',
-      selectableVisibleRows: visibleRows,
-      processedRows,
-      getRowId: row => row.id,
-      isSelectableRow
-    })
-    expect(clientHeaderRows.map(item => item.rowId)).toEqual([1, 3])
-    expect(getGridSelectedRows(clientHeaderRows, new Set([1, 2, 3]))).toEqual([processedRows[0], processedRows[2]])
+  it('keeps duplicate rows and excludes non-selectable entries in sparse and bulk selection', () => {
+    const rows = Array.from({ length: 64 }, (_, i) => ({ id: i === 63 ? 0 : i }))
+    const index = buildGridSelectionIndex(rows, row => row.id, row => row.id !== 3)
+    expect(getGridSelectedRows(index, new Set([0]), rows)).toEqual([rows[0], rows[63]])
+    expect(getGridSelectedRows(index, new Set(index.positions.keys()), rows)).toEqual(rows.filter(row => row.id !== 3))
+    expect(getGridSelectedRows(index, new Set(), rows)).toEqual([])
   })
 
   it('resolves row selection checked and visual active state', () => {
@@ -288,35 +229,22 @@ describe('row selection helpers', () => {
     expect([...selected]).toEqual([1, 2])
   })
 
-  it('updates group and visible row selection sets immutably', () => {
+  it('updates group selection sets immutably', () => {
     const selected = new Set<string | number>([1, 4])
-    const rows = [
-      { row: { id: 1 }, rowId: 1, sourceIndex: 0 },
-      { row: { id: 2 }, rowId: 2, sourceIndex: 1 },
-      { row: { id: 3 }, rowId: 3, sourceIndex: 2 }
-    ]
-
     expect([...updateGridGroupSelectionSet(selected, [2, 3], true)]).toEqual([1, 4, 2, 3])
     expect([...updateGridGroupSelectionSet(selected, [1, 4], false)]).toEqual([])
-    expect([...updateGridVisibleSelectionSet(selected, rows, true)]).toEqual([1, 4, 2, 3])
-    expect([...updateGridVisibleSelectionSet(selected, rows, false)]).toEqual([4])
     expect([...selected]).toEqual([1, 4])
   })
 
-  it('updates visible row range selection sets immutably', () => {
-    const selected = new Set<string | number>([1, 9])
-    const rows = [
-      { row: { id: 1 }, rowId: 1, sourceIndex: 0 },
-      { row: { id: 2 }, rowId: 2, sourceIndex: 2 },
-      { row: { id: 3 }, rowId: 3, sourceIndex: 4 },
-      { row: { id: 4 }, rowId: 4, sourceIndex: 6 }
-    ]
-
-    expect(getGridSelectableVisibleRowsInRange(rows, 5, 1).map(item => item.rowId)).toEqual([2, 3])
-    expect([...updateGridVisibleRangeSelectionSet(selected, rows, 1, 5, false)]).toEqual([2, 3])
-    expect([...updateGridVisibleRangeSelectionSet(selected, rows, 1, 5, true)]).toEqual([1, 9, 2, 3])
-    expect([...updateGridVisibleRangeSelectionSet(selected, rows, 1, 5, true, [8])]).toEqual([8, 2, 3])
-    expect([...selected]).toEqual([1, 9])
+  it('clamps reversed ranges to the current page, skips group rows and preserves the drag base', () => {
+    const ids = [1, 2, 3, 0, undefined, '5', 6]
+    const base = [2, 8]
+    const page = { pageOffset: 3, pageLength: 3 }
+    expect([...getGridPageRangeSelection(ids, { ...page, anchor: 2, target: 0 }, base)]).toEqual([2, 8, 0, '5'])
+    expect([...getGridPageRangeSelection(ids, { ...page, anchor: -1, target: 4 })]).toEqual([0, '5'])
+    expect([...getGridPageRangeSelection(ids, { ...page, anchor: 0, target: 1 }, base)]).toEqual([2, 8, 0])
+    expect([...getGridPageRangeSelection(ids)]).toEqual([1, 2, 3, 0, '5', 6])
+    expect(base).toEqual([2, 8])
   })
 
   it('resolves group leaf ids and selection state', () => {
@@ -347,51 +275,27 @@ describe('row selection helpers', () => {
     expect(getGridServerSelectedRowCount(10, new Set([1, 2]), false, new Set())).toBe(2)
     expect(getGridServerSelectedRowCount(10, new Set(), true, new Set([1, 2, 3]))).toBe(7)
     expect(getGridServerSelectedRowCount(2, new Set(), true, new Set([1, 2, 3]))).toBe(0)
-    expect(getGridSelectedRowCount({
-      rowModelType: 'server',
-      displayedRowCount: 10,
-      selectedRows: [{ id: 1 }],
-      selectedRowIdSet: new Set(),
-      serverSelectAllActive: true,
-      serverDeselectedRowIdSet: new Set([1, 2])
-    })).toBe(8)
-    expect(getGridSelectedRowCount({
-      rowModelType: 'client',
-      displayedRowCount: 10,
-      selectedRows: [{ id: 1 }, { id: 2 }],
-      selectedRowIdSet: new Set(),
-      serverSelectAllActive: false,
-      serverDeselectedRowIdSet: new Set()
-    })).toBe(2)
   })
 
   it('resolves header selection state for client and server rows', () => {
     expect(getGridHeaderSelectionState({
       hasSelectionColumn: false,
-      rowModelType: 'client',
-      displayedRowCount: 0,
-      selectableRowCount: 2,
+      displayedRowCount: 2,
       selectedRowCount: 2
     })).toEqual({ checked: false, indeterminate: false })
     expect(getGridHeaderSelectionState({
       hasSelectionColumn: true,
-      rowModelType: 'client',
-      displayedRowCount: 0,
-      selectableRowCount: 2,
+      displayedRowCount: 2,
       selectedRowCount: 1
     })).toEqual({ checked: false, indeterminate: true })
     expect(getGridHeaderSelectionState({
       hasSelectionColumn: true,
-      rowModelType: 'client',
-      displayedRowCount: 0,
-      selectableRowCount: 2,
+      displayedRowCount: 2,
       selectedRowCount: 2
     })).toEqual({ checked: true, indeterminate: false })
     expect(getGridHeaderSelectionState({
       hasSelectionColumn: true,
-      rowModelType: 'server',
       displayedRowCount: 5,
-      selectableRowCount: 2,
       selectedRowCount: 3
     })).toEqual({ checked: false, indeterminate: true })
   })
