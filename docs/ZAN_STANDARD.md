@@ -104,7 +104,7 @@ AI 工作循环收敛为：**改代码 → `zan check` → 应用 fix-it**。
 - `ref`/`out` 实参和 `params` 数组；
 - 数组元素的默认 null；
 - 构造函数结束时未赋值的非空字段（C# CS8618 的等价物）；
-- `stdlib` 与 `packages` 内部的签名。`stdlib` 与 `packages` 的签名尚未标注，按 oblivious 处理。
+- `stdlib` 与 `packages` 内部的未标注参数/字段仍按 oblivious 处理；`stdlib` 核心可能返回 null 的公开接口已首轮标注 `T?`（`StreamReader.ReadLine`/`ReadLineAsync`、`Guid.Parse`/`NewV4`、`TimeZoneInfo.FromPosixString`/`FromTzData`、`ProfileSession.GetMetric`、`ServiceProvider.GetService`，钉 `diag_null_flow_stdlib_default`/`diag_null_flow_stdlib_strict`），其余签名持续渐进标注。
 
 ### 2.4 S9 无未定义行为
 
@@ -298,7 +298,7 @@ debug 下每帧检查。配合**机器人模糊测试**：无头仿真以千倍�
 | **P1 地基** | ✅ 已落地 | S1–S5 AI 接口；S10 泄漏门禁；S11 环检查；S12 事件自动解绑；S13 环诊断 |
 | **P2 GUI** | ✅ 主干落地（存量持续向 AOT 迁移） | S20 标记编译 + `[HtmlView]` AOT；S21 语义树；S22 ui check（含对比度）；S23/S24 脱窗 UI 测试 |
 | **P3 游戏** | ✅ 已落地 | S25 确定性模式 + `DetMath`；S26 回放回归；S27 不变量 + 机器人；S28 穷尽 switch + 配置表跨表校验；S29 帧预算检查 |
-| **P4 安全与并发** | ✅ 主干落地（余 S8 stdlib 可空标注渐进演进） | S6 安全插值；S7 能力清单；S8 可空流分析；S9 零 UB；S14 三端 JSON 崩溃报告；S15–S19 并发与内联非原子 RC 闭环 |
+| **P4 安全与并发** | ✅ 主干落地（`stdlib` 核心可空返回已标注，其余渐进演进） | S6 安全插值；S7 能力清单；S8 可空流分析（含 `stdlib` 核心 `T?` 返回标注）；S9 零 UB；S14 三端 JSON 崩溃报告；S15–S19 并发与内联非原子 RC 闭环 |
 | **P5 规范** | ✅ 已落地 | S30–S33 语义规范补全、规则互锚、泛型双路径差分与跨平台一致性矩阵 |
 
 ## 9. 对外差异化验证

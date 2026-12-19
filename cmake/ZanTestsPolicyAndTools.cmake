@@ -1025,6 +1025,29 @@ add_test(NAME diag_null_flow_publish_optout
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
 set_tests_properties(diag_null_flow_publish_optout PROPERTIES TIMEOUT 60)
 
+# S8 stdlib nullable return annotations (StreamReader/Guid/TimeZoneInfo/ProfileSession/ServiceProvider).
+add_test(NAME diag_null_flow_stdlib_default
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${_zanc2_tool_compiler}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/null_flow_stdlib.zan
+    "-DZANC_ARGS=--auto-stdlib;--check-only"
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_null_flow_stdlib_default${_exe_ext}
+    "-DEXPECT_REGEX=warning: \\[S0203\\]"
+    "-DEXPECT_WARN_LINES=11;19;22;30;33;40;47"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
+set_tests_properties(diag_null_flow_stdlib_default PROPERTIES TIMEOUT 60)
+add_test(NAME diag_null_flow_stdlib_strict
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${_zanc2_tool_compiler}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/null_flow_stdlib.zan
+    "-DZANC_ARGS=--auto-stdlib;--strict-null;--check-only"
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_null_flow_stdlib_strict${_exe_ext}
+    "-DEXPECT_REGEX=error: \\[E3108\\]"
+    "-DEXPECT_ERROR_LINES=11;19;22;30;33;40;47"
+    "-DEXPECT_ERROR_COUNT=7"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
+set_tests_properties(diag_null_flow_stdlib_strict PROPERTIES TIMEOUT 60)
+
 # Source-level type and interface regressions: reject malformed inheritance,
 # mixed comparisons, invalid reference/delegate assignments, local mismatches,
 # narrowing conversions, and incomplete interface contracts before IR emission.
