@@ -122,7 +122,7 @@
      释放局部变量——弹 eh_slot 标记时弹掉的其实是栈顶那个**异常**——于是
      局部变量的标记滞留在栈上、栈深错位；后续异常展开二次释放同一个对象，
      读已释放对象头拿到垃圾描述符 → SIGSEGV。定位链：
-     `zan_rt_release_dyn` ← `__zan_eh_tmp_unwind` ← 业务帧。
+     `zan_arc_release`（原 Stage0 `zan_rt_release_dyn` 已退役）← `__zan_eh_tmp_unwind` ← 业务帧。
    - 边界：catch 块内**正常执行到底**的路径不走这套释放；只有"从 catch
      里跳出"的路径要成对释放异常与局部变量。
    - 判定器：`tests/conformance/catch_return_release.zan`。

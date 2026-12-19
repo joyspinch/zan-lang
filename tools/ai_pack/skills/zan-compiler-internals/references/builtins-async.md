@@ -174,7 +174,8 @@
       探针 pOff 系（同构类去掉 static 方法即恢复）。
 56. **覆写丢弃的引用字段旧值必须走 dyn 释放，浅释放会整串泄漏**：
     - 动作：任何"覆写引用字段/槽位"的发射路径（反射 SetFieldObject
-      的 FK_REF 分支等），丢旧值必须调 `zan_rt_release_dyn`（按对象头
+      的 FK_REF 分支等），丢旧值必须走动态/类型化释放（纯 Zan 现行入口为
+      `zan_arc_release`，旧 Stage0 `zan_rt_release_dyn` 已退役移除；按对象头
       的 dtor 分发到类型化释放体）；`zan_rt_release` 是浅释放——只减
       计数不 walk 字段。
     - 理由：旧值若是类实例，浅释放后它的 string/引用字段全部滞留——

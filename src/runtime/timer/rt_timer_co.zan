@@ -134,14 +134,9 @@ static class RtTimerCo {
         return NativeMemory.AddressOf(ref s_colive) + (nint)((long)shardIdx * 64L);
     }
 
-    static void LiveRehash(nint sh, ulong ncap) {
+    static nint LiveRehashWithBufLocked(nint sh, nint ns, ulong ncap) {
         nint old = NativeMemory.Read<nint>(sh + (nint)8);
         ulong ocap = NativeMemory.Read<ulong>(sh + (nint)16);
-        nint ns = RtPlat.CCalloc(ncap, (ulong)sizeof(nint));
-        if (ns == (nint)0) {
-            RtTimerDiag.Fatal((nint)"oom", (nint)"timer: coroutine-live table grow failed");
-            return;
-        }
         NativeMemory.Write<nint>(sh + (nint)8, ns);
         NativeMemory.Write<ulong>(sh + (nint)16, ncap);
         NativeMemory.Write<ulong>(sh + (nint)32, 0UL);
@@ -158,7 +153,7 @@ static class RtTimerCo {
             live++;
         }
         NativeMemory.Write<ulong>(sh + (nint)24, live);
-        RtPlat.CFree(old);
+        return old;
     }
 
     [Export("zan_co_live_add")]
@@ -170,9 +165,29 @@ static class RtTimerCo {
         ulong cap = NativeMemory.Read<ulong>(sh + (nint)16);
         ulong live = NativeMemory.Read<ulong>(sh + (nint)24);
         ulong dead = NativeMemory.Read<ulong>(sh + (nint)32);
-        if ((live + dead + 1UL) * 4UL > cap * 3UL) {
+        while ((live + dead + 1UL) * 4UL > cap * 3UL) {
             ulong ncap = cap != 0UL ? (live * 4UL > cap ? cap * 2UL : cap) : 32UL;
-            LiveRehash(sh, ncap);
+            RtPlat.SpinUnlockWord(sh);
+            nint ns = RtPlat.CCalloc(ncap, (ulong)sizeof(nint));
+            if (ns == (nint)0) {
+                RtTimerDiag.Fatal((nint)"oom", (nint)"timer: coroutine-live table grow failed");
+                return;
+            }
+            nint toFree = (nint)0;
+            RtPlat.SpinLockWord(sh);
+            cap = NativeMemory.Read<ulong>(sh + (nint)16);
+            live = NativeMemory.Read<ulong>(sh + (nint)24);
+            dead = NativeMemory.Read<ulong>(sh + (nint)32);
+            if ((live + dead + 1UL) * 4UL > cap * 3UL && ncap >= cap) {
+                toFree = LiveRehashWithBufLocked(sh, ns, ncap);
+                ns = (nint)0;
+            }
+            if (toFree != (nint)0 || ns != (nint)0) {
+                RtPlat.SpinUnlockWord(sh);
+                if (toFree != (nint)0) RtPlat.CFree(toFree);
+                if (ns != (nint)0) RtPlat.CFree(ns);
+                RtPlat.SpinLockWord(sh);
+            }
             cap = NativeMemory.Read<ulong>(sh + (nint)16);
             live = NativeMemory.Read<ulong>(sh + (nint)24);
             dead = NativeMemory.Read<ulong>(sh + (nint)32);
@@ -252,15 +267,11 @@ static class RtTimerCo {
 
     // ---- Join map (caller holds JoinLock) ----
 
-    static void JoinmapRehash(ulong ncap) {
-        nint nslots = RtPlat.CCalloc(ncap, (ulong)sizeof(nint));
-        if (nslots == (nint)0) {
-            RtTimerDiag.Fatal((nint)"oom", (nint)"joinmap: rehash failed");
-            return;
-        }
+    static nint JoinmapRehashWithBufLocked(nint nslots, ulong ncap) {
+        nint old = s_joinmapSlots;
         ulong nmask = ncap - 1UL;
         for (ulong i = 0UL; i < s_joinmapCap; i++) {
-            nint cur = NativeMemory.At<nint>(s_joinmapSlots, (long)i);
+            nint cur = NativeMemory.At<nint>(old, (long)i);
             if (cur == (nint)0 || cur == (nint)1) continue;
             nint frame = NativeMemory.Read<nint>(cur + (nint)JoinOff.PAIR_FRAME);
             ulong j = LiveHash(frame) & nmask;
@@ -269,10 +280,38 @@ static class RtTimerCo {
             }
             NativeMemory.At<nint>(nslots, (long)j) = cur;
         }
-        RtPlat.CFree(s_joinmapSlots);
         s_joinmapSlots = nslots;
         s_joinmapCap = ncap;
         s_joinmapDead = 0UL;
+        return old;
+    }
+
+    // Ensures joinmap has capacity for at least one more entry without allocating under JoinLock.
+    static void JoinmapEnsureCapacityLocked() {
+        while ((s_joinmapLive + s_joinmapDead + 1UL) * 4UL >= s_joinmapCap * 3UL) {
+            ulong ncap = s_joinmapCap != 0UL
+                ? (s_joinmapLive * 4UL > s_joinmapCap ? s_joinmapCap * 2UL : s_joinmapCap)
+                : 64UL;
+            JoinUnlock();
+            nint nslots = RtPlat.CCalloc(ncap, (ulong)sizeof(nint));
+            if (nslots == (nint)0) {
+                RtTimerDiag.Fatal((nint)"oom", (nint)"joinmap: rehash failed");
+                JoinLock();
+                return;
+            }
+            nint toFree = (nint)0;
+            JoinLock();
+            if ((s_joinmapLive + s_joinmapDead + 1UL) * 4UL >= s_joinmapCap * 3UL && ncap >= s_joinmapCap) {
+                toFree = JoinmapRehashWithBufLocked(nslots, ncap);
+                nslots = (nint)0;
+            }
+            if (toFree != (nint)0 || nslots != (nint)0) {
+                JoinUnlock();
+                if (toFree != (nint)0) RtPlat.CFree(toFree);
+                if (nslots != (nint)0) RtPlat.CFree(nslots);
+                JoinLock();
+            }
+        }
     }
 
     static void JoinmapPut(nint pr) {
@@ -280,12 +319,6 @@ static class RtTimerCo {
         nint frame = NativeMemory.Read<nint>(pr + (nint)JoinOff.PAIR_FRAME);
         if (frame == (nint)0) return;
         NativeMemory.Write<nint>(pr + (nint)JoinOff.PAIR_NEXT, (nint)0);
-        if ((s_joinmapLive + s_joinmapDead + 1UL) * 4UL >= s_joinmapCap * 3UL) {
-            ulong ncap = s_joinmapCap != 0UL
-                ? (s_joinmapLive * 4UL > s_joinmapCap ? s_joinmapCap * 2UL : s_joinmapCap)
-                : 64UL;
-            JoinmapRehash(ncap);
-        }
         ulong mask = s_joinmapCap - 1UL;
         ulong i = LiveHash(frame) & mask;
         ulong reuse = RtAbi.SIZE_MAX_U64;
@@ -537,6 +570,7 @@ static class RtTimerCo {
         int bound = 0;
         int done = 1;
         JoinLock();
+        JoinmapEnsureCapacityLocked();
         int mode = NativeMemory.Read<int>(j + (nint)JoinOff.J_ANY);
         bool stop = mode == JoinOff.WATCH_ALL && idx == -1;
         // The stop task is registered last. All children may already have

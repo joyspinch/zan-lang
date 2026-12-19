@@ -199,7 +199,7 @@
 - **委托实参的 EH 槽**：委托在 IR 里是函数指针，而展开器按 **i8ptr** 取回
   闭包指针再跑它的析构，所以入栈的槽必须是 i8ptr（位转换后存），槽种类用
   `ZAN_EH_SLOT_DLG`。存成函数指针类型会让展开器的 `load i8ptr` 类型不符
-  （非法 IR）；存成 `ZAN_EH_SLOT_OBJ` 更糟——`zan_rt_release_dyn` 会把闭包
+  （非法 IR）；存成 `ZAN_EH_SLOT_OBJ` 更糟——`zan_arc_release`（原 Stage0 `zan_rt_release_dyn` 已退役）会把闭包
   头字当成 site 下标去查析构表，读坏内存。
 - **展开顺序**：EH 临时栈是 LIFO。被捕获局部的 cell 由作用域绑定持有
   （`own_box_cell`，先入栈），闭包实参后入栈 → 展开时先放闭包（闭包析构
@@ -985,7 +985,7 @@ mandel 的 1.28× 全是 FMA：C 去掉 `-ffp-contract` 正好与 Zan 同速。�
 
 `Box<T>.Total()` 里 `items[i].Score()`（items 是 this 的字段）每次调用都钉住接收者：
 带闭包标签判定的 retain、临时栈 push/pop（两次 TSD）、"是串还是对象"的动态探测
-再外联 `zan_rt_release_dyn`——late ARC 认不出这种形态，内联后也消不掉。已有
+再外联 `zan_arc_release`（原 Stage0 `zan_rt_release_dyn` 已退役）——late ARC 认不出这种形态，内联后也消不掉。已有
 `zan_elem_receiver_needs_no_pin`（简单下标/实参 + leaf 被调者 = 窗口内无任何释放）
 只认**局部**数组基址；字段读同样无副作用，`this` 由调用者保活，leaf 规则也保证
 字段不会在窗口里被换掉，于是放宽到 this 的实例字段（裸 `items` 或 `this.items`）。

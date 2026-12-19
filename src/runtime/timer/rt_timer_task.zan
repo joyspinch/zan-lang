@@ -140,6 +140,13 @@ static class RtTimerTask {
     const int TASK_SHARD_BITS = 6;
     const ulong TASK_SHARDS = 64UL;
     const ulong TASK_SHARD_MASK = 63UL;
+    // Positive 63-bit token layout: [62..26]=37-bit seq | [25..6]=20-bit slot | [5..0]=6-bit shard.
+    // Slots never move across shard reallocs, making TaskFind O(1) up to 1,048,574 slots/shard.
+    const int TOKEN_SLOT_BITS = 20;
+    const ulong TOKEN_SLOT_MASK = 0xFFFFFUL;
+    const ulong TOKEN_SLOT_OVERFLOW = 0xFFFFFUL;
+    const int TOKEN_SEQ_SHIFT = 26;
+    const ulong TOKEN_SEQ_MAX = 0x1FFFFFFFFFUL;
 
     static TaskShard64 s_shards;
     static ulong s_generation = 0UL;
@@ -267,11 +274,33 @@ static class RtTimerTask {
         }
     }
 
+    static ulong MakeTokenLocked(nint sh, nint entry) {
+        nint entries = NativeMemory.Read<nint>(sh + (nint)8);
+        ulong slot = (ulong)((long)(entry - entries) / TaskOff.E_SIZE);
+        ulong encSlot = slot < TOKEN_SLOT_OVERFLOW ? slot : TOKEN_SLOT_OVERFLOW;
+        ulong seq = Atomic.FetchAdd(ref s_generation, 1UL, MemoryOrder.Relaxed) + 1UL;
+        if (seq > TOKEN_SEQ_MAX) {
+            TaskUnlock(sh);
+            RtPlat.CAbort();
+        }
+        return (seq << TOKEN_SEQ_SHIFT) | (encSlot << TASK_SHARD_BITS) | ShardIndexOf(sh);
+    }
+
     static nint TaskFind(nint sh, ulong generation) {
         if (generation == 0UL) return (nint)0;
         nint entries = NativeMemory.Read<nint>(sh + (nint)8);
         ulong cap = NativeMemory.Read<ulong>(sh + (nint)16);
-        for (ulong i = 0UL; i < cap; i++) {
+        ulong slot = (generation >> TASK_SHARD_BITS) & TOKEN_SLOT_MASK;
+        if (slot < TOKEN_SLOT_OVERFLOW) {
+            if (slot >= cap) return (nint)0;
+            nint e = entries + (nint)((long)slot * TaskOff.E_SIZE);
+            if (NativeMemory.Read<ulong>(e + (nint)TaskOff.E_GEN) == generation &&
+                NativeMemory.Read<nint>(e + (nint)TaskOff.E_FRAME) != (nint)0) {
+                return e;
+            }
+            return (nint)0;
+        }
+        for (ulong i = TOKEN_SLOT_OVERFLOW; i < cap; i++) {
             nint e = entries + (nint)((long)i * TaskOff.E_SIZE);
             if (NativeMemory.Read<ulong>(e + (nint)TaskOff.E_GEN) == generation &&
                 NativeMemory.Read<nint>(e + (nint)TaskOff.E_FRAME) != (nint)0) {
@@ -959,12 +988,7 @@ static class RtTimerTask {
             TaskUnlock(sh);
             return existing;
         }
-        ulong seq = Atomic.FetchAdd(ref s_generation, 1UL, MemoryOrder.Relaxed) + 1UL;
-        if (seq >= (ulong)RtAbi.LLONG_MAX_I64 / TASK_SHARDS) {
-            TaskUnlock(sh);
-            RtPlat.CAbort();
-        }
-        ulong token = seq * TASK_SHARDS + ShardIndexOf(sh);
+        ulong token = MakeTokenLocked(sh, entry);
         NativeMemory.Write<ulong>(entry + (nint)TaskOff.E_GEN, token);
         NativeMemory.Write<nint>(entry + (nint)TaskOff.E_DONE, done);
         TaskUnlock(sh);
@@ -1035,12 +1059,7 @@ static class RtTimerTask {
                 done = frame + (nint)CO_HDR_DONE;
                 NativeMemory.Write<nint>(entry + (nint)TaskOff.E_DONE, done);
             }
-            ulong seq = Atomic.FetchAdd(ref s_generation, 1UL, MemoryOrder.Relaxed) + 1UL;
-            if (seq >= (ulong)RtAbi.LLONG_MAX_I64 / TASK_SHARDS) {
-                TaskUnlock(sh);
-                RtPlat.CAbort();
-            }
-            token = seq * TASK_SHARDS + ShardIndexOf(sh);
+            token = MakeTokenLocked(sh, entry);
             NativeMemory.Write<ulong>(entry + (nint)TaskOff.E_GEN, token);
         }
         TaskUnlock(sh);
@@ -1051,9 +1070,6 @@ static class RtTimerTask {
     public static ulong TaskRegister(nint frame, nint done) {
         if (frame == (nint)0 || done == (nint)0) RtPlat.CAbort();
         nint sh = ShardOf(frame);
-        ulong seq = Atomic.FetchAdd(ref s_generation, 1UL, MemoryOrder.Relaxed) + 1UL;
-        if (seq >= (ulong)RtAbi.LLONG_MAX_I64 / TASK_SHARDS) RtPlat.CAbort();
-        ulong token = seq * TASK_SHARDS + ShardIndexOf(sh);
         TaskLock(sh);
         nint entry = TaskSlot(sh, frame);
         if (NativeMemory.Read<ulong>(entry + (nint)TaskOff.E_GEN) != 0UL ||
@@ -1061,6 +1077,7 @@ static class RtTimerTask {
             TaskUnlock(sh);
             RtPlat.CAbort();
         }
+        ulong token = MakeTokenLocked(sh, entry);
         NativeMemory.Write<ulong>(entry + (nint)TaskOff.E_GEN, token);
         NativeMemory.Write<nint>(entry + (nint)TaskOff.E_DONE, done);
         TaskUnlock(sh);

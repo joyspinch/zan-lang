@@ -303,42 +303,58 @@ public static class CoreArc {
             return;
         }
 
+        // O(1) snapshot detachment under s_leakLock: zero heap allocation or O(N) scan under spinlock.
         CoreCrt.SpinLockWord(NativeMemory.AddressOf(ref s_leakLock));
+        nint slotsSnap = s_leakSlots;
+        ulong capSnap = s_leakCap;
         ulong liveCount = s_leakCount;
+        s_leakSlots = (nint)0;
+        s_leakCap = 0UL;
+        s_leakCount = 0UL;
+        s_leakUsed = 0UL;
+        CoreCrt.SpinUnlockWord(NativeMemory.AddressOf(ref s_leakLock));
+
         ulong objCount = 0UL;
         nint siteLabels = (nint)0;
         nint siteCounts = (nint)0;
-        long siteUnique = 0L;
-        if (liveCount > 0UL && s_leakSlots != (nint)0 && s_leakCap > 0UL) {
-            for (ulong i = 0UL; i < s_leakCap; i++) {
-                nint sp = s_leakSlots + (nint)(i * (ulong)sizeof(LeakSlot));
+        ulong siteCap = 0UL;
+        if (liveCount > 0UL && slotsSnap != (nint)0 && capSnap > 0UL) {
+            siteCap = 16UL;
+            while (siteCap < liveCount * 2UL && siteCap < 0x40000000UL) {
+                siteCap = siteCap * 2UL;
+            }
+            ulong siteMask = siteCap - 1UL;
+            for (ulong i = 0UL; i < capSnap; i++) {
+                nint sp = slotsSnap + (nint)(i * (ulong)sizeof(LeakSlot));
                 ref LeakSlot sl = ref NativeMemory.AsRef<LeakSlot>(sp);
                 if (sl.Ptr != (nint)0 && sl.Ptr != (nint)1) {
                     if (sl.Kind == 0U) objCount++;
                     if (sl.SiteLabel != (nint)0 && (sl.Kind == 0U || cycHook == (nint)0)) {
                         if (siteLabels == (nint)0) {
-                            siteLabels = CoreMem.AllocZero(liveCount, (ulong)sizeof(nint));
-                            siteCounts = CoreMem.AllocZero(liveCount, 8UL);
+                            siteLabels = CoreMem.AllocZero(siteCap, (ulong)sizeof(nint));
+                            siteCounts = CoreMem.AllocZero(siteCap, 8UL);
                         }
-                        long found = -1L;
-                        for (long k = 0L; k < siteUnique; k++) {
-                            if (NativeMemory.At<nint>(siteLabels, k) == sl.SiteLabel) {
-                                found = k;
+                        ulong h = WeakHashPtr(sl.SiteLabel) & siteMask;
+                        for (ulong step = 0UL; step < siteCap; step++) {
+                            nint curLab = NativeMemory.At<nint>(siteLabels, (long)h);
+                            if (curLab == (nint)0) {
+                                NativeMemory.At<nint>(siteLabels, (long)h) = sl.SiteLabel;
+                                NativeMemory.At<ulong>(siteCounts, (long)h) = 1UL;
                                 break;
                             }
-                        }
-                        if (found >= 0L) {
-                            NativeMemory.At<ulong>(siteCounts, found) = NativeMemory.At<ulong>(siteCounts, found) + 1UL;
-                        } else {
-                            NativeMemory.At<nint>(siteLabels, siteUnique) = sl.SiteLabel;
-                            NativeMemory.At<ulong>(siteCounts, siteUnique) = 1UL;
-                            siteUnique++;
+                            if (curLab == sl.SiteLabel) {
+                                NativeMemory.At<ulong>(siteCounts, (long)h) = NativeMemory.At<ulong>(siteCounts, (long)h) + 1UL;
+                                break;
+                            }
+                            h = (h + 1UL) & siteMask;
                         }
                     }
                 }
             }
         }
-        CoreCrt.SpinUnlockWord(NativeMemory.AddressOf(ref s_leakLock));
+        if (slotsSnap != (nint)0) {
+            CoreMem.FreeRaw(slotsSnap);
+        }
 
         ulong reportedCount = (cycHook != (nint)0 && objCount > 0UL) ? objCount : liveCount;
         if (reportedCount == 0UL) {
@@ -355,15 +371,18 @@ public static class CoreArc {
         pos = CoreMem.BufAppendCStr(bp, 256UL, pos, (nint)" object(s) still reachable at exit\n");
         EmitLeakBytes(logFh, bp, pos);
 
-        for (long i = 0L; i < siteUnique; i++) {
-            nint label = NativeMemory.At<nint>(siteLabels, i);
-            ulong cnt = NativeMemory.At<ulong>(siteCounts, i);
-            ulong sp2 = CoreMem.BufAppendCStr(bp, 256UL, 0UL, (nint)"  ");
-            sp2 = CoreMem.BufAppendU64(bp, 256UL, sp2, cnt);
-            sp2 = CoreMem.BufAppendCStr(bp, 256UL, sp2, (nint)" object(s) leaked, allocated at ");
-            EmitLeakBytes(logFh, bp, sp2);
-            EmitLeakBytes(logFh, label, CoreCrt.CStrlen(label));
-            EmitLeakBytes(logFh, (nint)"\n", 1UL);
+        if (siteLabels != (nint)0) {
+            for (ulong i = 0UL; i < siteCap; i++) {
+                nint label = NativeMemory.At<nint>(siteLabels, (long)i);
+                if (label == (nint)0) continue;
+                ulong cnt = NativeMemory.At<ulong>(siteCounts, (long)i);
+                ulong sp2 = CoreMem.BufAppendCStr(bp, 256UL, 0UL, (nint)"  ");
+                sp2 = CoreMem.BufAppendU64(bp, 256UL, sp2, cnt);
+                sp2 = CoreMem.BufAppendCStr(bp, 256UL, sp2, (nint)" object(s) leaked, allocated at ");
+                EmitLeakBytes(logFh, bp, sp2);
+                EmitLeakBytes(logFh, label, CoreCrt.CStrlen(label));
+                EmitLeakBytes(logFh, (nint)"\n", 1UL);
+            }
         }
         CoreMem.FreeRaw(siteLabels);
         CoreMem.FreeRaw(siteCounts);
@@ -829,69 +848,6 @@ public static class CoreArc {
         return true;
     }
 
-    [Export("zan_rt_release_dyn")]
-    [NoAlloc]
-    public static void RtReleaseDyn(nint obj) {
-        if (obj == (nint)0) return;
-        ulong hdr = Atomic.LoadAt<ulong>(obj + (nint)CoreAbi.HdrWordOff, MemoryOrder.Relaxed);
-        uint tw = (uint)(hdr >> 32);
-        // Raw Stage0-style descriptor-pointer object (no ObjTwMark, not array, not string tag):
-        // bit 63 = ZAN_OBJ_STACK_FLAG; low 63 bits = pointer to void (*dtor)(void*).
-#if ZAN_ARR_HDR_16
-        if (!CoreAbi.IsArrTw(tw) && tw != CoreAbi.StrLitTagU32 &&
-            !CoreAbi.IsHeapStrTag(tw) && (tw & CoreAbi.ObjTwMark) == 0U) {
-#else
-        if (hdr != CoreAbi.ArrayMagic && tw != CoreAbi.StrLitTagU32 &&
-            !CoreAbi.IsHeapStrTag(tw) && (tw & CoreAbi.ObjTwMark) == 0U) {
-#endif
-            bool isStack = (long)hdr < 0L;
-            nint descPtr = (nint)(hdr & 0x7FFFFFFFFFFFFFFFUL);
-            if (descPtr == (nint)0) return;
-            nint dtorFn = NativeMemory.Read<nint>(descPtr);
-            if (dtorFn == (nint)0) return;
-            if (isStack) {
-                nint tlsp = CoreEh.ArcReleaseTls();
-                if (tlsp != (nint)0) {
-                    ref CoreEhTls tls = ref NativeMemory.AsRef<CoreEhTls>(tlsp);
-                    tls.ArcReleaseDepth = tls.ArcReleaseDepth + 1;
-                    NativeMemory.InvokeVoidWithCC<nint>("c", dtorFn, obj);
-                    if (tls.ArcReleaseDepth == 1) {
-                        DrainDeferred(ref tls);
-                    }
-                    tls.ArcReleaseDepth = tls.ArcReleaseDepth - 1;
-                } else {
-                    NativeMemory.InvokeVoidWithCC<nint>("c", dtorFn, obj);
-                }
-                return;
-            }
-            ArcReleaseDynGuarded(obj, dtorFn);
-            return;
-        }
-        ArcRelease(obj);
-    }
-
-    [NoAlloc]
-    static void ArcReleaseDynGuarded(nint obj, nint dtorFn) {
-        nint tlsp = CoreEh.ArcReleaseTls();
-        if (tlsp == (nint)0) {
-            NativeMemory.InvokeVoidWithCC<nint>("c", dtorFn, obj);
-            return;
-        }
-        ref CoreEhTls tls = ref NativeMemory.AsRef<CoreEhTls>(tlsp);
-        if (tls.ArcReleaseDepth >= ArcDeferDepthLimit) {
-            // Bit 0 marks a raw descriptor-pointer object (finalize via descPtr without FreeRaw).
-            if (TryPushDeferred(ref tls, (nint)((ulong)obj | 1UL))) {
-                return;
-            }
-        }
-        tls.ArcReleaseDepth = tls.ArcReleaseDepth + 1;
-        NativeMemory.InvokeVoidWithCC<nint>("c", dtorFn, obj);
-        if (tls.ArcReleaseDepth == 1) {
-            DrainDeferred(ref tls);
-        }
-        tls.ArcReleaseDepth = tls.ArcReleaseDepth - 1;
-    }
-
     [NoAlloc]
     static void DrainDeferred(ref CoreEhTls tls) {
         while (tls.ArcDeferHead != (nint)0) {
@@ -903,26 +859,14 @@ public static class CoreArc {
                 continue;
             }
             cnt = cnt - 1L;
-            nint tagged = NativeMemory.Read<nint>(chunk + (nint)(16L + cnt * 8L));
+            nint obj = NativeMemory.Read<nint>(chunk + (nint)(16L + cnt * 8L));
             if (cnt == 0L) {
                 tls.ArcDeferHead = NativeMemory.Read<nint>(chunk);
                 CoreMem.FreeRaw(chunk);
             } else {
                 NativeMemory.Write<long>(chunk + (nint)8, cnt);
             }
-            if (((ulong)tagged & 1UL) != 0UL) {
-                nint rawObj = (nint)((ulong)tagged & ~1UL);
-                ulong h = Atomic.LoadAt<ulong>(rawObj + (nint)CoreAbi.HdrWordOff, MemoryOrder.Relaxed);
-                nint dp = (nint)(h & 0x7FFFFFFFFFFFFFFFUL);
-                if (dp != (nint)0) {
-                    nint dfn = NativeMemory.Read<nint>(dp);
-                    if (dfn != (nint)0) {
-                        NativeMemory.InvokeVoidWithCC<nint>("c", dfn, rawObj);
-                    }
-                }
-            } else {
-                ArcFinalize(tagged);
-            }
+            ArcFinalize(obj);
         }
     }
 
