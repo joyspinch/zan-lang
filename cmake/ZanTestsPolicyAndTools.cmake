@@ -985,8 +985,8 @@ add_test(NAME diag_null_flow_strict
     "-DZANC_ARGS=--auto-stdlib;--strict-null"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_null_flow_strict${_exe_ext}
     "-DEXPECT_REGEX=error: \\[E3108\\]"
-    "-DEXPECT_ERROR_LINES=22;26;32;37;38;40;41;42;56;60;64;68;72;78;84;88;92;97"
-    "-DEXPECT_ERROR_COUNT=18"
+    "-DEXPECT_ERROR_LINES=10;22;26;32;37;38;40;41;42;56;60;64;68;72;78;84;88;92;97"
+    "-DEXPECT_ERROR_COUNT=19"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_null_flow_strict PROPERTIES TIMEOUT 60)
 
@@ -999,8 +999,8 @@ add_test(NAME diag_null_flow_publish
     "-DZANC_ARGS=--auto-stdlib;--publish;--check-only"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_null_flow_publish${_exe_ext}
     "-DEXPECT_REGEX=error: \\[E3108\\]"
-    "-DEXPECT_ERROR_LINES=22;26;32;37;38;40;41;42;56;60;64;68;72;78;84;88;92;97"
-    "-DEXPECT_ERROR_COUNT=18"
+    "-DEXPECT_ERROR_LINES=10;22;26;32;37;38;40;41;42;56;60;64;68;72;78;84;88;92;97"
+    "-DEXPECT_ERROR_COUNT=19"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_null_flow_publish PROPERTIES TIMEOUT 60)
 add_test(NAME diag_sendable_publish
