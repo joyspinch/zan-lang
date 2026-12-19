@@ -1,0 +1,211 @@
+#if LINUX && !ANDROID && (X86_64 || ARM64)
+using System;
+
+namespace System.IO;
+
+// An O_TMPFILE inode stays unnamed through validation. Replacing an existing
+// file requires a short linkat/renameat sequence. Always Close in a finally.
+public class AnonymousFileStage {
+    private int fd;
+    private int parent;
+    private int original;
+    private string directory;
+    private string name;
+    private byte[] expected;
+    private LinuxReplacement permissions;
+    private bool published;
+
+    [DllImport("crt", EntryPoint = "open", Variadic = true)]
+    private static extern int Open(string path, int flags);
+    [DllImport("crt", EntryPoint = "openat", Variadic = true)]
+    private static extern int OpenAt(int directory, string path, int flags);
+    [DllImport("crt", EntryPoint = "write")]
+    private static extern long WriteData(int fd, byte[] bytes, long length);
+    [DllImport("crt", EntryPoint = "pread")]
+    private static extern long ReadData(int fd, byte[] buffer, long count, long offset);
+    [DllImport("crt", EntryPoint = "fsync")]
+    private static extern int Flush(int fd);
+    [DllImport("crt", EntryPoint = "linkat")]
+    private static extern int Link(int from, string source, int to, string target, int flags);
+    [DllImport("crt", EntryPoint = "renameat")]
+    private static extern int Rename(int from, string source, int to, string target);
+    [DllImport("crt", EntryPoint = "unlinkat")]
+    private static extern int Unlink(int parent, string name, int flags);
+    [DllImport("crt", EntryPoint = "__errno_location")]
+    private static extern nint ErrorLocation();
+
+    private AnonymousFileStage(string directory, string name, byte[] data) {
+        this.fd = -1;
+        this.parent = -1;
+        this.original = -1;
+        this.directory = directory;
+        this.name = name;
+        this.expected = data;
+        this.published = false;
+    }
+
+    // O_CLOEXEC | O_DIRECTORY. Keep the descriptor for creation, linking
+    // and the directory durability barrier, even if a parent is renamed.
+#if ARM64
+    private const int DirectoryFlags = 0x84000;
+    private const int NoFollow = 0x8000;
+#else
+    private const int DirectoryFlags = 0x90000;
+    private const int NoFollow = 0x20000;
+#endif
+
+    private bool SameDirectory() {
+        int current = AnonymousFileStage.Open(this.directory, DirectoryFlags);
+        if (current < 0) { return false; }
+        try { return FileStage.Same((nint)this.parent, (nint)current); }
+        finally { PlatformNewFile.Close(current); }
+    }
+
+    // A null result means this filesystem or kernel cannot create unnamed
+    // inodes. No write or publication has occurred in that case.
+    public static AnonymousFileStage TryWrite(string destination, byte[] data, bool replacing = false) {
+        if (destination == null || destination == "" || data == null) {
+            throw new ArgumentException("Invalid anonymous file stage");
+        }
+        string target = Path.GetFullPath(destination);
+        string directory = Path.GetDirectoryName(target);
+        string name = Path.GetFileName(target);
+        if (name == "" || name == "." || name == "..") { throw new ArgumentException("Invalid file name"); }
+        AnonymousFileStage stage = new AnonymousFileStage(directory, name, data);
+        nint location = AnonymousFileStage.ErrorLocation();
+        stage.parent = AnonymousFileStage.Open(directory, DirectoryFlags);
+        if (stage.parent < 0) { throw new FilePermissionException("Cannot open publication directory"); }
+        // O_TMPFILE (includes O_DIRECTORY) | O_CLOEXEC | O_RDWR, mode 0600.
+        int file = AnonymousFileStage.OpenAt(stage.parent, ".", DirectoryFlags | 0x400002, 384);
+        if (file < 0) {
+            int error = new Span<int>(location, 1)[0];
+            stage.Close();
+            // EOPNOTSUPP, EISDIR, EINVAL or ENOSYS. Fail on ENOSPC, EACCES etc.
+            if (error == 95 || error == 21 || error == 22 || error == 38) { return null; }
+            throw new IOException("Cannot create anonymous file stage");
+        }
+        stage.fd = file;
+        try {
+            if (replacing) {
+                // O_PATH | O_CLOEXEC | O_NOFOLLOW. Retain the original inode
+                // even if a concurrent writer substitutes identical contents.
+                stage.original = AnonymousFileStage.OpenAt(stage.parent, name, 0x280000 | NoFollow);
+                if (stage.original < 0) { throw new FilePermissionException("Cannot pin replacement document"); }
+            }
+            stage.permissions = LinuxReplacement.Capture(file, true);
+            stage.permissions.RequirePrivateCreation();
+            if (AnonymousFileStage.WriteData(file, data, (long)data.Length) != (long)data.Length
+                || AnonymousFileStage.Flush(file) != 0) {
+                throw new IOException("Cannot write or flush anonymous file stage");
+            }
+            return stage;
+        } catch (Exception) {
+            stage.Close();
+            throw;
+        }
+    }
+
+    private bool MatchesData() {
+        int length = this.expected.Length;
+        byte[] block = new byte[65536];
+        int offset = 0;
+        while (offset < length) {
+            int remaining = length - offset;
+            int count = remaining < block.Length ? remaining : block.Length;
+            long got = AnonymousFileStage.ReadData(this.fd, block, (long)count, (long)offset);
+            if (got <= 0 || got > (long)count) { return false; }
+            for (int i = 0; i < (int)got; i = i + 1) {
+                if (block[i] != this.expected[offset + i]) { return false; }
+            }
+            offset = offset + (int)got;
+        }
+        return AnonymousFileStage.ReadData(this.fd, block, 1L, (long)length) == 0;
+    }
+
+    // linkat never overwrites a competing file or dangling link. Do not
+    // retry via a named temporary after an error or delete a competing name.
+    public bool PublishNew() {
+        if (this.fd < 0 || this.original >= 0 || this.published || !this.MatchesData()
+            || !this.permissions.Matches(this.fd, true) || !this.SameDirectory()) { return false; }
+        nint location = AnonymousFileStage.ErrorLocation();
+        // AT_EMPTY_PATH. Only the one final component is resolved at commit.
+        if (AnonymousFileStage.Link(this.fd, "", this.parent, this.name, 0x1000) != 0) {
+            if (new Span<int>(location, 1)[0] == 17) { return false; } // EEXIST
+            throw new IOException("Cannot publish anonymous file stage");
+        }
+        this.published = true;
+        if (AnonymousFileStage.Flush(this.parent) != 0 || !this.SameDirectory()) {
+            throw new IOException("File created but destination durability or location could not be confirmed");
+        }
+        return true;
+    }
+
+    private bool SameEntry(string entry, int expectedFile) {
+        int current = AnonymousFileStage.OpenAt(this.parent, entry, 0x280000 | NoFollow);
+        if (current < 0) { return false; }
+        try { return FileStage.Same((nint)expectedFile, (nint)current); }
+        finally { PlatformNewFile.Close(current); }
+    }
+
+    // Recheck the original through the pinned directory and apply the latest
+    // authorized ACL before giving the new inode a temporary name. Linux has
+    // no conditional rename by inode. Neither the last name checks nor cleanup
+    // protect against a concurrent rename between the check and the syscall.
+    public bool ReplaceExisting() {
+        if (this.fd < 0 || this.original < 0 || this.published || !this.SameDirectory()
+            || !this.SameEntry(this.name, this.original) || !this.MatchesData()) { return false; }
+        try {
+            if (!this.permissions.Matches(this.fd, true)) { return false; }
+        } catch (IOException) { return false; }
+        string id = Guid.New();
+        if (id == "") { throw new IOException("Could not allocate replacement name"); }
+        string sibling = ".zanmind-" + id + ".tmp";
+        // O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW
+        int source = AnonymousFileStage.OpenAt(this.parent, this.name, 0x80802 | NoFollow);
+        if (source < 0) { throw new FilePermissionException("Cannot open replacement document"); }
+        try {
+            if (!FileStage.Same((nint)source, (nint)this.original)) { return false; }
+            LinuxReplacement next = LinuxReplacement.Apply(source, this.fd, this.permissions, true);
+            if (next == null || !next.Matches(this.fd, true) || !next.Matches(source)
+                || !this.SameDirectory() || !this.SameEntry(this.name, source)) { return false; }
+            if (AnonymousFileStage.Link(this.fd, "", this.parent, sibling, 0x1000) != 0) {
+                throw new IOException("Cannot link staged replacement");
+            }
+            this.published = true;
+            bool renamed = false;
+            try {
+                if (!this.SameEntry(this.name, source) || !this.SameEntry(sibling, this.fd)) { return false; }
+                if (AnonymousFileStage.Rename(this.parent, sibling, this.parent, this.name) != 0) {
+                    throw new IOException("Cannot rename staged replacement");
+                }
+                renamed = true;
+            } finally {
+                if (!renamed && this.SameEntry(sibling, this.fd) && next.Matches(this.fd)
+                    && this.MatchesData() && this.SameEntry(sibling, this.fd)) {
+                    if (AnonymousFileStage.Unlink(this.parent, sibling, 0) != 0) {
+                        throw new IOException("Cannot remove failed replacement");
+                    }
+                }
+            }
+            if (AnonymousFileStage.Flush(this.parent) != 0 || !this.SameDirectory()
+                || !this.SameEntry(this.name, this.fd)) {
+                throw new IOException("Replacement durability or location could not be confirmed");
+            }
+            return true;
+        } finally { PlatformNewFile.Close(source); }
+    }
+
+    public void Close() {
+        int file = this.fd;
+        int directory = this.parent;
+        int source = this.original;
+        this.fd = -1;
+        this.parent = -1;
+        this.original = -1;
+        this.expected = null;
+        if (source >= 0) { PlatformNewFile.Close(source); }
+        if (file >= 0) { PlatformNewFile.Close(file); }
+        if (directory >= 0) { PlatformNewFile.Close(directory); }
+    }
+}
+#endif

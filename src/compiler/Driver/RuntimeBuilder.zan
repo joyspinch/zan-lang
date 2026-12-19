@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Threading;
 using Zan.Compiler.Base;
 
 namespace Zan.Compiler.Driver;
@@ -401,14 +402,7 @@ public class RuntimeBuilder {
             return useCache && RuntimeBuilder.IsCacheFresh(outPath, stampPath, digest) ? outPath : "";
         }
 
-        try {
-            File.Move(tmpPath, outPath, true);
-        } catch (Exception) {
-            if (File.Exists(tmpPath)) { File.Delete(tmpPath); }
-            return useCache && RuntimeBuilder.IsCacheFresh(outPath, stampPath, digest) ? outPath : "";
-        }
-        if (useCache) { File.WriteAllText(stampPath, digest); }
-        return outPath;
+        return RuntimeBuilder.PublishUnit(tmpPath, outPath, digest, useCache);
     }
 
     private static string BuildArchiveUnit(
@@ -454,14 +448,43 @@ public class RuntimeBuilder {
             return useCache && RuntimeBuilder.IsCacheFresh(archivePath, stampPath, digest) ? archivePath : "";
         }
 
+        return RuntimeBuilder.PublishUnit(tmpArchive, archivePath, digest, useCache);
+    }
+
+    // Serialize only publication, never compilation or the child compiler. Keep the
+    // lock file in place so waiters on POSIX always lock the same inode.
+    private static string PublishUnit(string temp, string dest, string digest, bool useCache) {
+        string stamp = dest + ".stamp";
+        string pending = temp + ".stamp";
+        long handle = 0L;
         try {
-            File.Move(tmpArchive, archivePath, true);
+            if (!useCache) {
+                File.Move(temp, dest, true);
+                return dest;
+            }
+            for (int i = 0; i < 100; i = i + 1) {
+                handle = File.TryLock(dest + ".lock");
+                if (handle != 0L) { break; }
+                Thread.Sleep(10);
+            }
+            // Another compiler may already be linking the identical result.
+            if (RuntimeBuilder.IsCacheFresh(dest, stamp, digest)) { return dest; }
+            if (handle == 0L) { return ""; }
+            File.WriteAllText(pending, digest);
+            if (File.ReadAllText(pending) != digest) { return ""; }
+            // Interruption must leave a cache miss rather than an old stamp
+            // describing new bytes. Commit the complete stamp last.
+            if (File.Exists(stamp)) { File.Delete(stamp); }
+            File.Move(temp, dest, true);
+            File.Move(pending, stamp, true);
+            return dest;
         } catch (Exception) {
-            if (File.Exists(tmpArchive)) { File.Delete(tmpArchive); }
-            return useCache && RuntimeBuilder.IsCacheFresh(archivePath, stampPath, digest) ? archivePath : "";
+            return "";
+        } finally {
+            if (handle != 0L) { File.Unlock(handle); }
+            if (File.Exists(temp)) { File.Delete(temp); }
+            if (File.Exists(pending)) { File.Delete(pending); }
         }
-        if (useCache) { File.WriteAllText(stampPath, digest); }
-        return archivePath;
     }
 
     private static void AddIoSources(string rtRoot, List<string> srcs) {
@@ -537,9 +560,12 @@ public class RuntimeBuilder {
             return false;
         }
         if (!File.Exists(stampPath)) { return false; }
-        string actual = File.ReadAllText(stampPath);
-        if (actual == null) { return false; }
-        return actual.Trim() == expectedDigest;
+        try {
+            string actual = File.ReadAllText(stampPath);
+            return actual != null && actual.Trim() == expectedDigest;
+        } catch (Exception) {
+            return false;
+        }
     }
 
     private static string ComputeUnitDigest(

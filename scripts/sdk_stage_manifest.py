@@ -282,7 +282,10 @@ def stage_posix_sources(repo, sdk):
     # Use the same file scope as the observed release build. Keep tracked
     # scaffold files and native assets even if they match an ignore rule.
     paths = identity.git(repo, "ls-files", "--cached", "--others", "--exclude-standard", "-z",
-                         "--", "VERSION", "stdlib", "templates", "examples", "src/runtime", "src/accel")
+                         "--", "VERSION", "stdlib", "templates", "examples", "src/runtime", "src/accel",
+                         "scripts/zan_installer.py", "scripts/zan_windows_installer.py",
+                         "scripts/zan_unix_installer.py", "scripts/zan_mobile_installer.py",
+                         "docs/APP_INSTALLER.md")
     canonical_paths = {}
     package_paths = {p for p in identity.locked_package_paths(repo)
                      if Path(os.fsdecode(p)).name not in EXCLUDED_FILES}

@@ -1,0 +1,166 @@
+using System;
+using System.Platform;
+
+namespace System.IO;
+
+// Keep the original file alive so its ID cannot be recycled during validation.
+// IsCurrent is a point-in-time check, not a lock or a conditional rename.
+// Close in a finally block. Close never removes or publishes a name.
+public class FileStage {
+    private string path;
+    private nint handle;
+    private bool active;
+
+    private FileStage(string path) {
+        this.path = path;
+        this.active = false;
+    }
+
+    public static FileStage Write(string path, byte[] data, string destination) {
+        if (path == null || path == "" || data == null) { throw new ArgumentException("Invalid file stage"); }
+#if WINDOWS || (LINUX && !ANDROID && (X86_64 || ARM64))
+        FileStage stage = new FileStage(path);
+        try {
+            PlatformNewFile.Write(path, data, destination, stage);
+            return stage;
+        } catch (Exception) {
+            stage.Close();
+            throw;
+        }
+#else
+        throw new PlatformNotSupportedException("File staging with identity is unavailable");
+#endif
+    }
+
+#if WINDOWS
+    private byte[] security;
+
+    internal void ExpectSecurity(byte[] applied) { this.security = applied; }
+
+    private nint Open() {
+        nint name = Wide.Of(this.path);
+        if (name == 0) { return -1; }
+        // READ_CONTROL | FILE_READ_ATTRIBUTES, share all, OPEN_REPARSE_POINT.
+        nint file = PlatformNewFile.Create(name, 0x20080U, 7, 0, 3, 0x200000, 0);
+        Wide.Free(name);
+        return file;
+    }
+
+    internal static bool Same(nint a, nint b) {
+        // FileIdInfo contains the volume serial and the full 128-bit file ID.
+        byte[] left = new byte[24];
+        byte[] right = new byte[24];
+        if (PlatformNewFile.StreamInfo(a, 18, left, 24) == 0
+            || PlatformNewFile.StreamInfo(b, 18, right, 24) == 0) { return false; }
+        bool valid = false;
+        for (int i = 0; i < 24; i = i + 1) {
+            if (left[i] != right[i]) { return false; }
+            if (i >= 8 && left[i] != 0) { valid = true; }
+        }
+        return valid;
+    }
+
+    private static void Release(nint file) { PlatformNewFile.Close(file); }
+#elif LINUX && !ANDROID && (X86_64 || ARM64)
+    private LinuxReplacement permissions;
+
+    [DllImport("crt", EntryPoint = "open", Variadic = true)]
+    private static extern int OpenFile(string path, int flags);
+    [DllImport("crt", EntryPoint = "fstat")]
+    private static extern int Stat(int fd, byte[] data);
+    [DllImport("crt", EntryPoint = "fcntl", Variadic = true)]
+    private static extern int Control(int fd, int command);
+
+    private nint Open() {
+        // O_PATH | O_CLOEXEC | O_NOFOLLOW. Never open a substituted FIFO for I/O.
+#if ARM64
+        return (nint)FileStage.OpenFile(this.path, 0x288000);
+#else
+        return (nint)FileStage.OpenFile(this.path, 0x2A0000);
+#endif
+    }
+
+    internal static bool Same(nint a, nint b) {
+        byte[] left = new byte[256];
+        byte[] right = new byte[256];
+        // st_dev and st_ino have the same offsets on Linux x64 and ARM64.
+        return FileStage.Stat((int)a, left) == 0 && FileStage.Stat((int)b, right) == 0
+            && BitConverter.ToInt64(left, 0) == BitConverter.ToInt64(right, 0)
+            && BitConverter.ToInt64(left, 8) == BitConverter.ToInt64(right, 8);
+    }
+
+    private static void Release(nint file) { PlatformNewFile.Close((int)file); }
+#endif
+
+#if WINDOWS || (LINUX && !ANDROID && (X86_64 || ARM64))
+    internal void Attach(nint created) {
+#if WINDOWS
+        this.handle = this.Open();
+#else
+        // F_DUPFD_CLOEXEC retains the original inode and permits flistxattr.
+        // The separate O_PATH lookup is only used to compare the name.
+        this.handle = (nint)FileStage.Control((int)created, 1030, 0);
+#endif
+        if (this.handle == -1) { throw new IOException("Cannot retain staged file"); }
+        if (!FileStage.Same(created, this.handle)) {
+            FileStage.Release(this.handle);
+            throw new IOException("Staged file changed during creation");
+        }
+        this.active = true;
+#if WINDOWS
+        this.security = PlatformNewFile.ReadSecurity(this.handle);
+#else
+        this.permissions = LinuxReplacement.Capture((int)this.handle);
+        this.permissions.RequirePrivateCreation();
+#endif
+    }
+#endif
+
+    // The name must still refer to the single staged file. A new link,
+    // data stream, changed permissions or unsupported xattr forbids both
+    // publication and cleanup, even when the main data still matches.
+    public bool IsCurrent() {
+#if WINDOWS || (LINUX && !ANDROID && (X86_64 || ARM64))
+        if (!this.active) { return false; }
+        nint current = this.Open();
+        if (current == -1) { return false; }
+        try {
+            if (!FileStage.Same(this.handle, current)) { return false; }
+#if WINDOWS
+            PlatformNewFile.RequireReplaceable(this.handle);
+            return this.security != null
+                && PlatformNewFile.SameSecurity(this.security, PlatformNewFile.ReadSecurity(this.handle));
+#else
+            return this.permissions != null && this.permissions.Matches((int)this.handle);
+#endif
+        } catch (IOException) { return false; }
+        finally { FileStage.Release(current); }
+#else
+        return false;
+#endif
+    }
+
+#if LINUX && !ANDROID && (X86_64 || ARM64)
+    // Apply permissions through the original descriptor. A path opened again
+    // here could belong to an unrelated file after the caller's last check.
+    public bool PrepareDocumentReplacement(string destination) {
+        if (destination == null || destination == "" || destination == this.path) {
+            throw new ArgumentException("Invalid replacement destination");
+        }
+        if (!this.IsCurrent()) { return false; }
+        LinuxReplacement next = LinuxReplacement.PreparePinned((int)this.handle, destination, this.permissions);
+        if (next == null) { return false; }
+        this.permissions = next;
+        return this.IsCurrent();
+    }
+#endif
+
+    public void Close() {
+#if WINDOWS || (LINUX && !ANDROID && (X86_64 || ARM64))
+        if (this.active) {
+            this.active = false;
+            FileStage.Release(this.handle);
+        }
+#endif
+    }
+}

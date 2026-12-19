@@ -1,0 +1,226 @@
+#if WINDOWS && (X86_64 || ARM64)
+using System;
+
+namespace System.IO;
+
+// NTFS only. The private handle retains delete-on-close for the temporary
+// name throughout publication. A rename would transfer deletion to the user's
+// destination. Publish a second name instead, then close in a finally block.
+public class WindowsFileStage {
+    private nint file;
+    private nint parent;
+    private nint original;
+    private string directory;
+    private string destination;
+    private string sibling;
+    private byte[] expected;
+    private byte[] security;
+    private bool committed;
+
+    [DllImport("kernel32", EntryPoint = "GetVolumeInformationByHandleW")]
+    private static extern int Volume(nint handle, nint label, int length, nint serial, nint maxName,
+        byte[] flags, byte[] systemName, int capacity);
+    [DllImport("kernel32", EntryPoint = "GetDriveTypeW")]
+    private static extern int DriveType(nint root);
+    [DllImport("kernel32", EntryPoint = "FlushFileBuffers")]
+    private static extern int Flush(nint handle);
+    [DllImport("kernel32", EntryPoint = "SetFilePointerEx")]
+    private static extern int Seek(nint handle, long offset, nint position, int origin);
+    [DllImport("kernel32", EntryPoint = "ReadFile")]
+    private static extern int Read(nint handle, byte[] buffer, int size, byte[] count, nint overlapped);
+    [DllImport("ntdll", EntryPoint = "NtSetInformationFile")]
+    private static extern int SetInfo(nint handle, byte[] status, byte[] info, int length, int kind);
+
+    private WindowsFileStage(string path, byte[] data) {
+        this.destination = path;
+        this.directory = Path.GetDirectoryName(path);
+        this.expected = data;
+        this.file = -1;
+        this.parent = -1;
+        this.original = -1;
+        this.committed = false;
+    }
+
+    private static nint Open(string path, uint access, int share, int disposition, int flags) {
+        nint name = Wide.Of(path);
+        if (name == 0) { throw new IOException("Invalid document path"); }
+        try { return PlatformNewFile.Create(name, access, share, 0, disposition, flags, 0); }
+        finally { Wide.Free(name); }
+    }
+
+    private static bool LocalDrive(string path) {
+        if (path.Length < 4 || path[1] != 58 || path[2] != 92) { return false; }
+        nint root = Wide.Of(path.Substring(0, 3));
+        if (root == 0) { return false; }
+        try { return WindowsFileStage.DriveType(root) == 3; }
+        finally { Wide.Free(root); }
+    }
+
+    private bool SupportsLinks() {
+        byte[] flags = new byte[4];
+        byte[] fs = new byte[64];
+        // FILE_SUPPORTS_HARD_LINKS and the UTF-16 string "NTFS".
+        return WindowsFileStage.Volume(this.parent, 0, 0, 0, 0, flags, fs, 32) != 0
+            && (BitConverter.ToUInt32(flags, 0) & 0x400000U) != 0U
+            && BitConverter.ToUInt32(fs, 0) == 0x0054004EU
+            && BitConverter.ToUInt32(fs, 4) == 0x00530046U && fs[8] == 0 && fs[9] == 0;
+    }
+
+    private static bool SamePath(string path, nint pinned, bool folder) {
+        nint current = WindowsFileStage.Open(path, 0x80U, 7, 3, folder ? 0x2000000 : 0x200000);
+        if (current == -1) { return false; }
+        try { return FileStage.Same(pinned, current); }
+        finally { PlatformNewFile.Close(current); }
+    }
+
+    // Open the document without truncating it. This verifies write access,
+    // refuses extra links/streams, and pins the file ID during validation.
+    private nint OpenDocument() {
+        nint handle = WindowsFileStage.Open(this.destination, 0x20082U, 7, 3, 0x200000);
+        if (handle == -1) { throw new FilePermissionException("Cannot write replacement destination"); }
+        try {
+            PlatformNewFile.RequireReplaceable(handle);
+            return handle;
+        } catch (Exception) {
+            PlatformNewFile.Close(handle);
+            throw;
+        }
+    }
+
+    // NT link creation bypasses Win32 DOS device and filename normalization.
+    private static void ValidateLeaf(string leaf) {
+        if (leaf == "" || leaf.EndsWith(".") || leaf.EndsWith(" ")) {
+            throw new IOException("Invalid document name");
+        }
+        for (int i = 0; i < leaf.Length; i = i + 1) {
+            int c = leaf[i] & 255;
+            if (c < 32 || c == 34 || c == 42 || c == 58 || c == 60 || c == 62 || c == 63 || c == 124) {
+                throw new IOException("Invalid document character");
+            }
+        }
+        int dot = leaf.IndexOf(".");
+        string stem = (dot < 0 ? leaf : leaf.Substring(0, dot)).Trim().ToUpper();
+        if (stem == "CON" || stem == "NUL" || stem == "AUX" || stem == "PRN"
+            || stem == "CONIN$" || stem == "CONOUT$") { throw new IOException("Reserved document name"); }
+        if (stem.StartsWith("COM") || stem.StartsWith("LPT")) {
+            string port = stem.Substring(3);
+            if ((port.Length == 1 && port[0] >= 49 && port[0] <= 57)
+                || port == "¹" || port == "²" || port == "³") { throw new IOException("Reserved port name"); }
+        }
+    }
+
+    // Only an unsupported volume may return null, before any data was written.
+    // A successful publication becomes readable when Close releases the handle.
+    public static WindowsFileStage TryWrite(string destination, byte[] data, bool replacing) {
+        if (destination == null || destination == "" || data == null) {
+            throw new ArgumentException("Invalid Windows stage");
+        }
+        WindowsFileStage.ValidateLeaf(Path.GetFileName(destination));
+        string path = Path.GetFullPath(destination);
+        if (!WindowsFileStage.LocalDrive(path)) { return null; }
+        WindowsFileStage.ValidateLeaf(Path.GetFileName(path));
+        WindowsFileStage stage = new WindowsFileStage(path, data);
+        try {
+            stage.parent = WindowsFileStage.Open(stage.directory, 0x80U, 3, 3, 0x2000000);
+            if (stage.parent == -1) { throw new FilePermissionException("Cannot pin document directory"); }
+            if (!stage.SupportsLinks()) { stage.Close(); return null; }
+            if (replacing) {
+                stage.original = stage.OpenDocument();
+                stage.security = PlatformNewFile.ReadSecurity(stage.original);
+            }
+            string id = Guid.New();
+            if (id == "") { throw new IOException("Cannot allocate staging name"); }
+            stage.sibling = Path.Combine(stage.directory, ".zanmind-" + id + ".tmp");
+            // GENERIC_READ | GENERIC_WRITE | DELETE, optional WRITE_DAC.
+            // CREATE_NEW, no sharing, FILE_FLAG_DELETE_ON_CLOSE.
+            uint access = replacing ? 0xC0050000U : 0xC0010000U;
+            stage.file = WindowsFileStage.Open(stage.sibling, access, 0, 1, 0x4000080);
+            if (stage.file == -1) { throw new FilePermissionException("Cannot create protected stage"); }
+            if (replacing) { PlatformNewFile.ApplySecurity(stage.file, stage.security); }
+            else { stage.security = PlatformNewFile.ReadSecurity(stage.file); }
+            byte[] written = new byte[4];
+            if (!WindowsFileStage.SamePath(stage.directory, stage.parent, true)
+                || PlatformNewFile.WriteFile(stage.file, data, data.Length, written, 0) == 0
+                || BitConverter.ToInt32(written, 0) != data.Length || WindowsFileStage.Flush(stage.file) == 0) {
+                throw new IOException("Cannot write or flush protected stage");
+            }
+            return stage;
+        } catch (Exception) {
+            stage.Close();
+            throw;
+        }
+    }
+
+    private bool MatchesData() {
+        if (WindowsFileStage.Seek(this.file, 0L, 0, 0) == 0) { return false; }
+        byte[] block = new byte[65536];
+        byte[] got = new byte[4];
+        int offset = 0;
+        while (offset < this.expected.Length) {
+            int count = this.expected.Length - offset;
+            if (count > block.Length) { count = block.Length; }
+            if (WindowsFileStage.Read(this.file, block, count, got, 0) == 0
+                || BitConverter.ToInt32(got, 0) != count) { return false; }
+            for (int i = 0; i < count; i = i + 1) {
+                if (block[i] != this.expected[offset + i]) { return false; }
+            }
+            offset = offset + count;
+        }
+        return WindowsFileStage.Read(this.file, block, 1, got, 0) != 0 && BitConverter.ToInt32(got, 0) == 0;
+    }
+
+    // FILE_LINK_INFORMATION on 64-bit Windows, relative to the held directory.
+    private byte[] LinkInfo(bool replace) {
+        nint name = Wide.Of(Path.GetFileName(this.destination));
+        if (name == 0) { throw new IOException("Cannot encode destination"); }
+        try {
+            int size = Wide.Length(name) * 2;
+            byte[] info = new byte[24 + size];
+            if (replace) { info[0] = 1; }
+            byte[] root = BitConverter.GetBytes((long)this.parent);
+            byte[] length = BitConverter.GetBytes(size);
+            for (int i = 0; i < 8; i = i + 1) { info[8 + i] = root[i]; }
+            for (int i = 0; i < 4; i = i + 1) { info[16 + i] = length[i]; }
+            Span<byte> bytes = new Span<byte>(name, size);
+            for (int i = 0; i < size; i = i + 1) { info[20 + i] = bytes[i]; }
+            return info;
+        } finally { Wide.Free(name); }
+    }
+
+    public bool Publish() {
+        if (this.file == -1 || this.committed || !this.MatchesData()) { return false; }
+        PlatformNewFile.RequireReplaceable(this.file);
+        if (!PlatformNewFile.SameSecurity(this.security, PlatformNewFile.ReadSecurity(this.file))
+            || !WindowsFileStage.SamePath(this.directory, this.parent, true)
+            || !WindowsFileStage.SamePath(this.sibling, this.file, false)) { return false; }
+        bool replace = this.original != -1;
+        byte[] info = this.LinkInfo(replace);
+        byte[] status = new byte[16];
+        if (replace) {
+            nint current = this.OpenDocument();
+            try {
+                if (!FileStage.Same(current, this.original)) { return false; }
+                if (!PlatformNewFile.SameSecurity(this.security, PlatformNewFile.ReadSecurity(current))) {
+                    throw new FilePermissionException("Document permissions changed");
+                }
+            } finally { PlatformNewFile.Close(current); }
+            // NTFS refuses replacement while the original remains open.
+            // This final check is not a conditional link by destination ID.
+            PlatformNewFile.Close(this.original);
+            this.original = -1;
+        }
+        this.committed = true;
+        int result = WindowsFileStage.SetInfo(this.file, status, info, info.Length, 11);
+        if (!replace && result == -1073741771) { return false; } // STATUS_OBJECT_NAME_COLLISION
+        if (result != 0) { throw new IOException("Cannot publish protected document"); }
+        return true;
+    }
+
+    public void Close() {
+        if (this.file != -1) { PlatformNewFile.Close(this.file); this.file = -1; }
+        if (this.original != -1) { PlatformNewFile.Close(this.original); this.original = -1; }
+        if (this.parent != -1) { PlatformNewFile.Close(this.parent); this.parent = -1; }
+        this.expected = null;
+    }
+}
+#endif

@@ -84,6 +84,10 @@ function New-SdkPlan([string]$PlanPath, [string]$ToolInputs) {
     Add-SdkCopy (Join-Path $root 'src/accel') 'accel' -Tree -SourceOnly
     foreach ($tree in @('examples', 'templates', 'tools')) { Add-SdkCopy (Join-Path $root $tree) $tree -Tree -SourceOnly }
     Add-SdkCopy (Join-Path $root 'VERSION') 'VERSION'
+    foreach ($name in @('zan_installer.py', 'zan_windows_installer.py', 'zan_unix_installer.py', 'zan_mobile_installer.py')) {
+        Add-SdkCopy (Join-Path $root "scripts/$name") "scripts/$name"
+    }
+    Add-SdkCopy (Join-Path $root 'docs/APP_INSTALLER.md') 'docs/APP_INSTALLER.md'
     $compilerList = Join-Path $PSScriptRoot 'compiler_sources.txt'
     Add-SdkCopy $compilerList 'bootstrap/compiler_sources.txt'
     foreach ($line in Get-Content -LiteralPath $compilerList) {
@@ -156,6 +160,7 @@ Zan SDK for Windows x64
   templates, examples         Project templates and sample code
   bootstrap                  Self-hosted compiler sources
   tools\zan-mcp.exe           MCP server for external AI clients
+  scripts\zan_installer.py    Application installers (Python 3.11+, docs\APP_INSTALLER.md)
 
 Build a program with toolchain\zanc.exe hello.zan --auto-stdlib -o hello.exe.
 Set up MCP in a project with tools\zan-mcp.exe --init-agent <project-path>.
