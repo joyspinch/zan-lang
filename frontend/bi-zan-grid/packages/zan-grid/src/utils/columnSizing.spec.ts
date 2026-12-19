@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
   buildGridColumnLayout,
-  buildGridColumnOffsetMap,
-  buildGridColumnPrefixWidths,
+  buildGridColumnWindow,
+  getGridColumnScrollLeft,
   buildGridColumnStyle,
   createGridDetailToggleColumn,
   createGridGroupTreeColumn,
@@ -13,8 +13,7 @@ import {
   buildGridRenderColumnStyle,
   buildGridSpacerColumnStyle,
   buildGridVisibleColumns,
-  buildGridVirtualRenderColumns,
-  canUseGridColumnVirtualization,
+  partitionGridColumns,
   estimateGridTextPixelWidth,
   getGridAutoFillColumnExtraWidth,
   getGridAutoFillColumnField,
@@ -27,8 +26,7 @@ import {
   getGridVisibleDataColumns,
   measureGridAutoColumnWidth,
   normalizeGridColumnWidth,
-  updateAllGridAutoColumnWidths,
-  updateGridAutoColumnWidth,
+  updateGridAutoColumnWidths,
   updateGridColumnWidth
 } from './columnSizing'
 import type { ColumnDef } from '../types'
@@ -163,9 +161,6 @@ describe('column sizing', () => {
       { field: 'name', width: 100 },
       { field: 'amount', width: 120 }
     ], column => Number(column.width || 0))).toBe(220)
-    expect(canUseGridColumnVirtualization(121, false)).toBe(true)
-    expect(canUseGridColumnVirtualization(121, true)).toBe(false)
-    expect(canUseGridColumnVirtualization(120, false)).toBe(false)
   })
 
   it('normalizes and updates column widths immutably', () => {
@@ -214,13 +209,17 @@ describe('column sizing', () => {
       { field: 'name', width: 100 },
       { field: 'amount', width: 120 }
     ]
-    const measure = (field: string) => field === 'name' ? 160 : 180
+    const measure = (column: ColumnDef) => column.field === 'name' ? 160 : 180
 
-    expect(updateGridAutoColumnWidth(source, 'name', measure)).toEqual([
+    const single = updateGridAutoColumnWidths(source, measure, 'name')
+    expect(single[1]).toBe(source[1])
+    expect(updateGridAutoColumnWidths(single, measure, 'name')).toBe(single)
+    expect(updateGridAutoColumnWidths(source, getWidth)).toBe(source)
+    expect(single).toEqual([
       { field: 'name', width: 160 },
       { field: 'amount', width: 120 }
     ])
-    expect(updateAllGridAutoColumnWidths(source, measure)).toEqual([
+    expect(updateGridAutoColumnWidths(source, measure)).toEqual([
       { field: 'name', width: 160 },
       { field: 'amount', width: 180 }
     ])
@@ -405,18 +404,16 @@ describe('column sizing', () => {
     expect(buildGridRenderColumnStyle({
       item: { key: 'name', column: { field: 'name', pinned: 'left' }, width: 120 },
       section: 'cell',
-      getColumnWidth: () => 140,
       pinnedLeftOffsetMap: new Map([['name', 30]])
     })).toMatchObject({
-      width: '140px',
+      width: '120px',
       position: 'sticky',
       left: '30px'
     })
 
     expect(buildGridRenderColumnStyle({
       item: { key: '__spacer__', column: null, width: 70 },
-      section: 'footer',
-      getColumnWidth: () => 140
+      section: 'footer'
     })).toMatchObject({
       width: '70px',
       position: 'sticky',
@@ -451,7 +448,8 @@ describe('column sizing', () => {
   })
 
   it('builds prefix widths, virtual ranges and render spacer columns', () => {
-    const prefix = buildGridColumnPrefixWidths(columns.slice(2, 5), getWidth)
+    const layout = buildGridColumnLayout(partitionGridColumns(columns.slice(1)), 260, getWidth)
+    const prefix = layout.centerPrefixWidths
     expect(prefix).toEqual([0, 80, 200, 290])
 
     const range = getGridColumnVirtualRange(3, prefix, 100, 90, 20, true)
@@ -464,14 +462,7 @@ describe('column sizing', () => {
       paddingRight: 0
     })
 
-    const virtualColumns = buildGridVirtualRenderColumns(
-      [columns[1]],
-      columns.slice(3, 5),
-      [columns[5]],
-      range.paddingLeft,
-      range.paddingRight,
-      getWidth
-    )
+    const { virtualRenderColumns: virtualColumns } = buildGridColumnWindow(layout, 100, 20, true)
     expect(virtualColumns.map(item => ({
       key: item.key,
       field: item.column?.field || null,
@@ -485,34 +476,52 @@ describe('column sizing', () => {
     ])
   })
 
-  it('builds pinned offset maps and full layout', () => {
-    expect([...buildGridColumnOffsetMap([columns[1]], getWidth, 'left')]).toEqual([['name', 0]])
-    expect([...buildGridColumnOffsetMap([columns[5], { field: 'tail', width: 30, pinned: 'right' }], getWidth, 'right')]).toEqual([
-      ['tail', 0],
-      ['actions', 30]
-    ])
-
-    const layout = buildGridColumnLayout({
-      visibleColumns: columns.slice(1),
-      bodyClientWidth: 240,
-      virtualScrollLeft: 100,
-      columnVirtualEnabled: true,
-      horizontalBufferPx: 20,
-      getRenderColumnWidth: getWidth
-    })
-
-    expect(layout.pinnedLeftColumns.map(column => column.field)).toEqual(['name'])
-    expect(layout.centerColumns.map(column => column.field)).toEqual(['age', 'amount', 'status'])
-    expect(layout.pinnedRightColumns.map(column => column.field)).toEqual(['actions'])
+  it('measures each column once and reuses the mounted items until a column boundary changes', () => {
+    let measures = 0
+    const partition = partitionGridColumns([...columns.slice(1), { field: 'tail', width: 30, pinned: 'right' }])
+    const layout = buildGridColumnLayout(partition, 270, col => { measures++; return getWidth(col) })
+    expect([...layout.pinnedLeftOffsetMap]).toEqual([['name', 0]])
+    expect([...layout.pinnedRightOffsetMap]).toEqual([['tail', 0], ['actions', 30]])
     expect(layout.centerViewportWidth).toBe(70)
-    expect([...layout.centerViewportColumnFieldSet]).toEqual(['amount'])
-    expect(layout.estimatedTotalTableWidth).toBe(460)
-    expect(layout.virtualRenderColumns.map(item => item.key)).toEqual([
-      'name',
-      '__center_left_spacer__',
-      'amount',
-      '__center_right_spacer__',
-      'actions'
+    expect(layout.estimatedTotalTableWidth).toBe(490)
+    const first = buildGridColumnWindow(layout, 100, 20, true)
+    expect([...first.centerViewportColumnFieldSet]).toEqual(['amount'])
+    expect(first.virtualRenderColumns.map(item => item.key)).toEqual([
+      'name', '__center_left_spacer__', 'amount', '__center_right_spacer__', 'actions', 'tail'
     ])
+    expect(buildGridColumnWindow(layout, 105, 20, true, first)).toBe(first)
+    const buffered = buildGridColumnWindow(layout, 125, 20, true, first)
+    expect(buffered.centerViewportColumnFieldSet).toBe(first.centerViewportColumnFieldSet)
+    expect(buffered.virtualRenderColumns).not.toBe(first.virtualRenderColumns)
+    const scrolled = buildGridColumnWindow(layout, 131, 20, true, buffered)
+    expect(scrolled.virtualRenderColumns).toBe(buffered.virtualRenderColumns)
+    expect([...scrolled.centerViewportColumnFieldSet]).toEqual(['amount', 'status'])
+    expect(measures).toBe(6)
+    const resized = buildGridColumnLayout(partition, 270, getWidth)
+    expect(buildGridColumnWindow(resized, 100, 20, true, first)).not.toBe(first)
+  })
+
+  it('clips stale offsets and exactly aligned boundaries without empty or extra columns', () => {
+    const prefix = [0, 80, 200, 290]
+    expect(getGridColumnVirtualRange(3, prefix, 80, 120, 0, true)).toEqual({
+      visibleStartIndex: 1, visibleEndIndex: 2, viewportStartIndex: 1, viewportEndIndex: 2,
+      paddingLeft: 80, paddingRight: 90
+    })
+    expect(getGridColumnVirtualRange(3, prefix, 5000, 90, 0, true)).toMatchObject({
+      visibleStartIndex: 2, visibleEndIndex: 3, paddingLeft: 200, paddingRight: 0
+    })
+    expect(getGridColumnVirtualRange(0, [0], 90, 100, 0, true).visibleEndIndex).toBe(0)
+    expect(getGridColumnVirtualRange(3, prefix, 80, 120, 0, false).visibleEndIndex).toBe(3)
+  })
+
+  it('keeps pinned columns stationary and reveals the entire target whenever it fits', () => {
+    const layout = buildGridColumnLayout(partitionGridColumns(columns.slice(1)), 310, getWidth)
+    expect(getGridColumnScrollLeft(layout, 0, 55)).toBe(55)
+    expect(getGridColumnScrollLeft(layout, 4, 55)).toBe(55)
+    expect(getGridColumnScrollLeft(layout, 1, 55)).toBe(0)
+    expect(getGridColumnScrollLeft(layout, 2, 55)).toBe(60)
+    expect(getGridColumnScrollLeft(layout, 3, 60)).toBe(150)
+    const narrow = buildGridColumnLayout(partitionGridColumns(columns.slice(1)), 240, getWidth)
+    expect(getGridColumnScrollLeft(narrow, 2, 10)).toBe(80)
   })
 })

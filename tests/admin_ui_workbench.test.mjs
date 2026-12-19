@@ -272,6 +272,78 @@ test('numeric and string row keys support switch saves and failures never trigge
   }
 });
 
+function wideList(rowCount) {
+  return {
+    listRows: Array.from({ length: rowCount }, (_, i) => ({ id: `client-${i}`, name: `客户 ${i + 1}`, score: i })),
+    config: { Filters: [], Conf: { showPages: false }, Columns: [
+      { field: 'name', label: '客户名称', pinned: 'left', width: 150 },
+      ...Array.from({ length: 160 }, (_, i) => ({ field: `m${i}`, label: `指标 ${i}`, width: 130, editable: true })),
+      { field: 'score', label: '积分', pinned: 'right', width: 110 }
+    ] }
+  };
+}
+
+test('wide grids keep columns virtual during resize and align headers with resized cells', async t => {
+  const { page, reads } = await openWorkbench(t, null, wideList(8));
+  const body = page.locator('.zan-grid-body');
+  const headers = page.locator('.zan-grid-header-main-cell[data-field]');
+  const header = page.locator('th.zan-grid-header-main-cell[data-field=m80]');
+  await body.evaluate(el => { el.scrollLeft = 79 * 130; });
+  await expect(header).toBeVisible();
+  const initial = await headers.count();
+  const handle = await header.locator('.zan-grid-col-resizer').boundingBox();
+  await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2);
+  await page.mouse.down();
+  let peak;
+  try {
+    await expect(body).toHaveClass(/is-resizing/);
+    peak = await headers.count();
+    for (const dx of [10, 20, 30, 42]) {
+      await page.mouse.move(handle.x + handle.width / 2 + dx, handle.y + handle.height / 2);
+      await expect(header).toHaveCSS('width', `${130 + dx}px`);
+      peak = Math.max(peak, await headers.count());
+    }
+  } finally {
+    await page.mouse.up();
+  }
+  t.diagnostic(`mounted headers before=${initial}, during resize=${peak}, after=${await headers.count()}`);
+  assert.ok(initial < 24 && peak < 24);
+  const cell = body.locator('td[data-field=m80]').first();
+  await expect(cell).toHaveCSS('width', '172px');
+  await expect.poll(async () => Math.abs((await header.boundingBox()).x - (await cell.boundingBox()).x)).toBeLessThan(2);
+  assert.equal(reads.length, 1);
+});
+
+test('keyboard navigation brings virtual cells between pinned columns and keeps string row IDs focused', async t => {
+  const { page, reads } = await openWorkbench(t, null, wideList(1000));
+  const body = page.locator('.zan-grid-body');
+  const cell = (i, field) => body.locator(`td[data-row-id="client-${i}"][data-field="${field}"]`);
+  await cell(0, 'name').focus();
+  await page.keyboard.press('Control+End');
+  await expect(cell(999, 'score')).toBeFocused();
+  await page.keyboard.press('ArrowLeft');
+  await expect(cell(999, 'm159')).toBeFocused();
+  const last = await cell(999, 'm159').boundingBox();
+  const right = await cell(999, 'score').boundingBox();
+  assert.ok(last.x + last.width <= right.x + 1);
+  const scrollLeft = await body.evaluate(el => el.scrollLeft);
+  assert.ok(scrollLeft > 0);
+  await page.keyboard.press('Home');
+  await expect(cell(999, 'name')).toBeFocused();
+  assert.equal(await body.evaluate(el => el.scrollLeft), scrollLeft);
+  await page.keyboard.press('ArrowRight');
+  await expect(cell(999, 'm0')).toBeFocused();
+  const left = await cell(999, 'name').boundingBox();
+  assert.ok((await cell(999, 'm0').boundingBox()).x >= left.x + left.width - 1);
+  await page.keyboard.press('F2');
+  await expect(cell(999, 'm0').locator('input')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(cell(999, 'm0')).toBeFocused();
+  await page.keyboard.press('Control+Home');
+  await expect(cell(0, 'name')).toBeFocused();
+  assert.equal(reads.length, 1);
+});
+
 test('row number ranges include offscreen rows and preserve the original Shift anchor', async t => {
   const listRows = Array.from({ length: 10000 }, (_, i) => ({ id: i, name: `客户 ${i + 1}` }));
   const { page, reads } = await openWorkbench(t, null, { listRows, config: { Filters: [], Conf: { showPages: false } } });

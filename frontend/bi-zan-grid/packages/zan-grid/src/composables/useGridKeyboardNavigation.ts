@@ -1,4 +1,4 @@
-import type { ComputedRef, Ref } from 'vue'
+import { computed, type ComputedRef, type Ref } from 'vue'
 import type { ColumnDef } from '../types'
 import type { GridActiveCellState, GridCellRange, GridRangeMatrix } from '../utils/cellRange'
 
@@ -36,15 +36,14 @@ export interface UseGridKeyboardNavigationOptions {
   redoLastEdit: () => boolean
   findNext: () => void
   findPrev: () => void
-  scrollCellIntoView: (rowIndex: number, field: string) => void
+  scrollCellIntoView: (rowId: string | number, field: string, sourceIndex: number) => void
   focusCell?: (rowId: string | number, field: string) => void
   emitRangeSelectionChange: () => void
 }
 
 export function useGridKeyboardNavigation(options: UseGridKeyboardNavigationOptions) {
-  const getNavigableColumns = () => {
-    return options.renderColumns.value.filter((col) => !options.isStructuralColumn(col))
-  }
+  const navigableColumns = computed(() => options.renderColumns.value.filter(col => !options.isStructuralColumn(col)))
+  const columnIndices = computed(() => new Map(navigableColumns.value.map((column, index) => [column.field, index])))
 
   const resolveActiveCellCoordinates = (navigableCols: ColumnDef[]) => {
     if (navigableCols.length === 0) {
@@ -61,13 +60,10 @@ export function useGridKeyboardNavigation(options: UseGridKeyboardNavigationOpti
     if (!current) {
       return { rowIndex: 0, colIndex: 0, totalRows }
     }
-    const colIndex = navigableCols.findIndex((col) => col.field === current.field)
-    const resolvedColIndex = colIndex >= 0 ? colIndex : 0
+    const resolvedColIndex = columnIndices.value.get(current.field) ?? 0
+    const visibleItem = options.renderRows.value.find(item => item.rowId === current.rowId)
+    if (visibleItem) return { rowIndex: visibleItem.sourceIndex, colIndex: resolvedColIndex, totalRows }
     if (options.getRowModelType() === 'server') {
-      const visibleItem = options.renderRows.value.find((item) => item.rowId === current.rowId)
-      if (visibleItem) {
-        return { rowIndex: visibleItem.sourceIndex, colIndex: resolvedColIndex, totalRows }
-      }
       const anchor = options.cellRangeSelections.value[options.cellRangeSelections.value.length - 1]
       const rowIndex = anchor ? Math.max(0, Math.min(totalRows - 1, anchor.endRowIndex)) : 0
       return { rowIndex, colIndex: resolvedColIndex, totalRows }
@@ -87,7 +83,7 @@ export function useGridKeyboardNavigation(options: UseGridKeyboardNavigationOpti
     if (options.hasOpenTransientMenu()) {
       return false
     }
-    const navigableCols = getNavigableColumns()
+    const navigableCols = navigableColumns.value
     const coords = resolveActiveCellCoordinates(navigableCols)
     if (!coords) {
       return false
@@ -181,7 +177,7 @@ export function useGridKeyboardNavigation(options: UseGridKeyboardNavigationOpti
       }
     }
 
-    options.scrollCellIntoView(targetRowIndex, targetCol.field)
+    options.scrollCellIntoView(targetRowId, targetCol.field, targetRowIndex)
     options.focusCell?.(targetRowId, targetCol.field)
     return true
   }
@@ -318,10 +314,5 @@ export function useGridKeyboardNavigation(options: UseGridKeyboardNavigationOpti
     }
   }
 
-  return {
-    getNavigableColumns,
-    resolveActiveCellCoordinates,
-    navigateGridCellByKey,
-    handleGlobalKeydown
-  }
+  return { handleGlobalKeydown }
 }

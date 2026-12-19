@@ -1433,32 +1433,32 @@ import {
 } from '../utils/masterDetail'
 import { moveColumnByField, reorderColumnsByFields } from '../utils/columnOrder'
 import {
-  buildGridColumnOffsetMap,
-  buildGridColumnPrefixWidths,
+  buildGridColumnLayout,
+  buildGridColumnWindow,
   buildGridHeaderGroupCellStyle,
   buildGridRenderColumnStyle,
   buildGridVisibleColumns,
-  buildGridVirtualRenderColumns,
   createGridDetailToggleColumn,
   createGridGroupTreeColumn,
   createGridRowNumberColumn,
   createGridSelectionColumn,
   createGridTreeToggleColumn,
-  canUseGridColumnVirtualization,
   measureGridAutoColumnWidth,
   getGridAutoFillColumnExtraWidth,
   getGridAutoFillColumnField,
   getGridColumnBaseWidth,
   getGridBaseTotalTableWidth,
-  getGridColumnVirtualRange,
+  getGridColumnScrollLeft,
   getGridRowNumberWidthBaseCount,
   getGridRowNumberColumnWidth,
   getGridRenderColumnWidth,
   getGridVisibleDataColumns,
   partitionGridColumns,
-  updateAllGridAutoColumnWidths,
-  updateGridAutoColumnWidth,
+  updateGridAutoColumnWidths,
   updateGridColumnWidth,
+  type GridColumnStyle,
+  type GridColumnStyleSection,
+  type GridColumnWindow,
   type GridVirtualRenderColumnItem
 } from '../utils/columnSizing'
 import {
@@ -1503,12 +1503,10 @@ import {
   canStartGridCellEditorFromClick,
   getGridCellDisplayContent,
   getGridEditorInputValue,
-  isGridCellRendererInViewport,
   isGridEditingCellMatch,
   parseGridEditorValue,
   resolveGridCellClickStructuralAction,
   shouldClearGridCellRangeOnCellClick,
-  shouldRenderGridCellRenderer,
   shouldRenderGridCellRendererForRow,
   shouldRenderGridSparklineCell,
   shouldSuppressGridCellClickAfterRangeDrag
@@ -3505,10 +3503,10 @@ const getColumnWidth = (column: ColumnDef) => {
 
 const baseColumnPartition = computed(() => partitionGridColumns(visibleColumns.value))
 const baseCenterColumns = computed(() => baseColumnPartition.value.centerColumns)
-const baseRenderColumns = computed(() => baseColumnPartition.value.renderColumns)
+const renderColumns = computed(() => baseColumnPartition.value.renderColumns)
 
 const baseTotalTableWidth = computed(() => {
-  return getGridBaseTotalTableWidth(baseRenderColumns.value, getColumnWidth)
+  return getGridBaseTotalTableWidth(renderColumns.value, getColumnWidth)
 })
 
 const autoFillColumnField = computed(() => {
@@ -3525,13 +3523,7 @@ const autoFillColumnExtraWidth = computed(() => {
 
 const COLUMN_VIRTUALIZATION_THRESHOLD = 48
 
-const columnVirtualEnabled = computed(() => {
-  return canUseGridColumnVirtualization(
-    baseCenterColumns.value.length,
-    !!columnResizeState.value,
-    COLUMN_VIRTUALIZATION_THRESHOLD
-  )
-})
+const columnVirtualEnabled = computed(() => baseCenterColumns.value.length > COLUMN_VIRTUALIZATION_THRESHOLD)
 
 const getRenderColumnWidth = (column: ColumnDef) => {
   const width = getColumnWidth(column)
@@ -3543,146 +3535,25 @@ const getRenderColumnWidth = (column: ColumnDef) => {
   )
 }
 
-const staticColumnLayout = computed(() => {
-  const {
-    pinnedLeftColumns,
-    centerColumns,
-    pinnedRightColumns,
-    renderColumns
-  } = baseColumnPartition.value
-
-  const centerPrefixWidths = buildGridColumnPrefixWidths(centerColumns, getRenderColumnWidth)
-  let leftPinnedTotalWidth = 0
-  for (let i = 0; i < pinnedLeftColumns.length; i += 1) {
-    leftPinnedTotalWidth += getRenderColumnWidth(pinnedLeftColumns[i])
-  }
-  let rightPinnedTotalWidth = 0
-  for (let i = 0; i < pinnedRightColumns.length; i += 1) {
-    rightPinnedTotalWidth += getRenderColumnWidth(pinnedRightColumns[i])
-  }
-
-  const centerTotalWidth = centerPrefixWidths[centerPrefixWidths.length - 1] || 0
-  const estimatedTotalTableWidth = Math.max(
-    leftPinnedTotalWidth + centerTotalWidth + rightPinnedTotalWidth,
-    bodyClientWidthRef.value
-  )
-  const centerViewportWidth = Math.max(
-    120,
-    (bodyClientWidthRef.value || estimatedTotalTableWidth) - leftPinnedTotalWidth - rightPinnedTotalWidth
-  )
-  const pinnedLeftOffsetMap = buildGridColumnOffsetMap(pinnedLeftColumns, getRenderColumnWidth, 'left')
-  const pinnedRightOffsetMap = buildGridColumnOffsetMap(pinnedRightColumns, getRenderColumnWidth, 'right')
-
-  const styleMaps: Record<'headerMain' | 'headerFilter' | 'cell' | 'footer', Map<string, Record<string, string | number | undefined>>> = {
-    headerMain: new Map(),
-    headerFilter: new Map(),
-    cell: new Map(),
-    footer: new Map()
-  }
-  const sections: Array<'headerMain' | 'headerFilter' | 'cell' | 'footer'> = ['headerMain', 'headerFilter', 'cell', 'footer']
-  for (let i = 0; i < renderColumns.length; i += 1) {
-    const column = renderColumns[i]
-    const key = column.kind === 'groupTree' ? `__group_tree__:${column.field}` : column.field
-    const width = getRenderColumnWidth(column)
-    const fakeItem: VirtualRenderColumnItem = { key, column, width }
-    for (let s = 0; s < sections.length; s += 1) {
-      const section = sections[s]
-      styleMaps[section].set(
-        key,
-        buildGridRenderColumnStyle({
-          item: fakeItem,
-          section,
-          getColumnWidth: getRenderColumnWidth,
-          pinnedLeftOffsetMap,
-          pinnedRightOffsetMap
-        })
-      )
-    }
-  }
-
-  return {
-    pinnedLeftColumns,
-    centerColumns,
-    pinnedRightColumns,
-    renderColumns,
-    centerPrefixWidths,
-    leftPinnedTotalWidth,
-    rightPinnedTotalWidth,
-    centerViewportWidth,
-    estimatedTotalTableWidth,
-    pinnedLeftOffsetMap,
-    pinnedRightOffsetMap,
-    styleMaps
-  }
-})
-
-const horizontalColumnWindow = computed(() => {
-  const layout = staticColumnLayout.value
-  const range = getGridColumnVirtualRange(
-    layout.centerColumns.length,
-    layout.centerPrefixWidths,
-    virtualScrollLeft.value,
-    layout.centerViewportWidth,
-    HORIZONTAL_BUFFER_PX,
-    columnVirtualEnabled.value
-  )
-  const centerVisibleColumns = columnVirtualEnabled.value
-    ? layout.centerColumns.slice(range.visibleStartIndex, range.visibleEndIndex)
-    : layout.centerColumns
-  const centerViewportColumns = columnVirtualEnabled.value
-    ? layout.centerColumns.slice(range.viewportStartIndex, range.viewportEndIndex)
-    : layout.centerColumns
-
-  return {
-    centerViewportColumnFieldSet: new Set(centerViewportColumns.map(column => column.field)),
-    virtualRenderColumns: buildGridVirtualRenderColumns(
-      layout.pinnedLeftColumns,
-      centerVisibleColumns,
-      layout.pinnedRightColumns,
-      range.paddingLeft,
-      range.paddingRight,
-      getRenderColumnWidth
-    )
-  }
-})
-
-const pinnedLeftColumns = computed(() => staticColumnLayout.value.pinnedLeftColumns)
-const centerColumns = computed(() => staticColumnLayout.value.centerColumns)
-const pinnedRightColumns = computed(() => staticColumnLayout.value.pinnedRightColumns)
-const renderColumns = computed(() => staticColumnLayout.value.renderColumns)
-
-const measureAutoColumnWidth = (field: string): number => {
-  const column = localColumns.value.find(item => item.field === field)
-  if (!column) {
-    return 120
-  }
-
-  const rows = pinnedBottomRows.value.length > 0 ? pinnedBottomRows.value : processedRows.value
-  return measureGridAutoColumnWidth({
-    column,
-    rows,
-    formatCell,
-    isExcludedRow: row => isSyntheticRowData(row) || isLoadingRowData(row)
-  })
-}
-
-const autoSizeColumn = (field: string) => {
-  localColumns.value = updateGridAutoColumnWidth(localColumns.value, field, measureAutoColumnWidth)
-  emitColumnLayout()
-}
-
-const autoSizeAllColumns = () => {
-  localColumns.value = updateAllGridAutoColumnWidths(localColumns.value, measureAutoColumnWidth)
-  emitColumnLayout()
-}
-
-const pinnedLeftOffsetMap = computed(() => staticColumnLayout.value.pinnedLeftOffsetMap)
-const centerPrefixWidths = computed(() => staticColumnLayout.value.centerPrefixWidths)
-const leftPinnedTotalWidth = computed(() => staticColumnLayout.value.leftPinnedTotalWidth)
-const rightPinnedTotalWidth = computed(() => staticColumnLayout.value.rightPinnedTotalWidth)
-const centerViewportWidth = computed(() => staticColumnLayout.value.centerViewportWidth)
+const staticColumnLayout = computed(() =>
+  buildGridColumnLayout(baseColumnPartition.value, bodyClientWidthRef.value, getRenderColumnWidth)
+)
+const horizontalColumnWindow = computed<GridColumnWindow>(previous => buildGridColumnWindow(
+  staticColumnLayout.value, virtualScrollLeft.value, HORIZONTAL_BUFFER_PX, columnVirtualEnabled.value, previous
+))
 const centerViewportColumnFieldSet = computed(() => horizontalColumnWindow.value.centerViewportColumnFieldSet)
-const virtualRenderColumns = computed<VirtualRenderColumnItem[]>(() => horizontalColumnWindow.value.virtualRenderColumns)
+const virtualRenderColumns = computed(() => horizontalColumnWindow.value.virtualRenderColumns)
+
+const autoSizeColumn = (field?: string) => {
+  const rows = pinnedBottomRows.value.length > 0 ? pinnedBottomRows.value : processedRows.value
+  const next = updateGridAutoColumnWidths(localColumns.value, column => measureGridAutoColumnWidth({
+    column, rows, formatCell,
+    isExcludedRow: row => isSyntheticRowData(row) || isLoadingRowData(row)
+  }), field)
+  if (next === localColumns.value) return
+  localColumns.value = next
+  emitColumnLayout()
+}
 
 const headerGroupDepth = computed(() => {
   return getGridHeaderGroupDepth(renderColumns.value)
@@ -3706,10 +3577,6 @@ const tableSizeStyle = computed(() => {
     baseTotalTableWidth.value,
     bodyClientWidthRef.value
   )
-})
-
-const pinnedRightOffsetMap = computed(() => {
-  return staticColumnLayout.value.pinnedRightOffsetMap
 })
 
 const canRenderDetailToggle = (row: any) => {
@@ -4935,27 +4802,23 @@ const getHeaderGroupCellStyle = (cell: HeaderGroupCell) => {
     firstField: cell.firstField,
     lastField: cell.lastField,
     isSpacer: cell.isSpacer,
-    pinnedLeftOffsetMap: pinnedLeftOffsetMap.value,
-    pinnedRightOffsetMap: pinnedRightOffsetMap.value
+    pinnedLeftOffsetMap: staticColumnLayout.value.pinnedLeftOffsetMap,
+    pinnedRightOffsetMap: staticColumnLayout.value.pinnedRightOffsetMap
   })
 }
 
-const getRenderColumnStyle = (
-  item: VirtualRenderColumnItem,
-  section: 'headerMain' | 'headerFilter' | 'cell' | 'footer' = 'cell'
-) => {
-  if (item.column) {
-    const cached = staticColumnLayout.value.styleMaps[section].get(item.key)
-    if (cached) {
-      return cached
-    }
+// Items belong to a single layout. Cache only sections actually mounted, including spacers.
+const columnStyles = new WeakMap<VirtualRenderColumnItem, Partial<Record<GridColumnStyleSection, GridColumnStyle>>>()
+const getRenderColumnStyle = (item: VirtualRenderColumnItem, section: GridColumnStyleSection) => {
+  let styles = columnStyles.get(item)
+  if (!styles) {
+    styles = {}
+    columnStyles.set(item, styles)
   }
-  return buildGridRenderColumnStyle({
-    item,
-    section,
-    getColumnWidth: getRenderColumnWidth,
-    pinnedLeftOffsetMap: pinnedLeftOffsetMap.value,
-    pinnedRightOffsetMap: pinnedRightOffsetMap.value
+  return styles[section] ??= buildGridRenderColumnStyle({
+    item, section,
+    pinnedLeftOffsetMap: staticColumnLayout.value.pinnedLeftOffsetMap,
+    pinnedRightOffsetMap: staticColumnLayout.value.pinnedRightOffsetMap
   })
 }
 
@@ -5225,61 +5088,35 @@ const scrollCellIntoView = (rowId: string | number, field: string, sourceIndex?:
     return false
   }
 
-  const renderRow = typeof sourceIndex === 'number'
-    ? renderRows.value.find(item => item.sourceIndex === sourceIndex) || renderRows.value.find(item => item.rowId === rowId)
-    : renderRows.value.find(item => item.rowId === rowId)
-  const column = renderColumns.value.find(item => item.field === field)
-    || visibleColumns.value.find(item => item.field === field)
-  const targetRowIndex = typeof sourceIndex === 'number' ? sourceIndex : renderRow?.sourceIndex
-  if (targetRowIndex === undefined || targetRowIndex === null || !column) {
-    return false
-  }
+  const columnIndex = renderColumnFieldIndexMap.value.get(field)
+  const targetRowIndex = sourceIndex ?? renderRows.value.find(item => item.rowId === rowId)?.sourceIndex
+  if (targetRowIndex === undefined || columnIndex === undefined) return false
 
+  const oldTop = body.scrollTop
+  const oldLeft = body.scrollLeft
   if (virtualEnabled.value) {
     const rowTop = targetRowIndex * virtualRowHeight.value
     const rowBottom = rowTop + virtualRowHeight.value
     const viewportTop = logicalVirtualScrollTop.value
     const viewportBottom = viewportTop + body.clientHeight
 
-    if (rowTop < viewportTop) {
+    if (rowTop < viewportTop || rowBottom > viewportBottom) {
       body.scrollTop = getGridEffectiveScrollTopForLogicalTop({
-        enabled: virtualEnabled.value,
-        logicalScrollTop: rowTop,
+        enabled: true,
+        logicalScrollTop: rowTop < viewportTop ? rowTop : Math.max(0, rowBottom - body.clientHeight),
         logicalScrollableHeight: logicalVirtualScrollableHeight.value,
         effectiveScrollableHeight: effectiveVirtualScrollableHeight.value
       })
-      handleBodyScroll(new Event('scroll'))
-    } else if (rowBottom > viewportBottom) {
-      body.scrollTop = getGridEffectiveScrollTopForLogicalTop({
-        enabled: virtualEnabled.value,
-        logicalScrollTop: Math.max(0, rowBottom - body.clientHeight),
-        logicalScrollableHeight: logicalVirtualScrollableHeight.value,
-        effectiveScrollableHeight: effectiveVirtualScrollableHeight.value
-      })
-      handleBodyScroll(new Event('scroll'))
     }
   }
 
-  const targetColumnIndex = getVisibleColumnIndexByField(field)
-  if (targetColumnIndex >= 0) {
-    const pinnedLeftWidth = leftPinnedTotalWidth.value
-    const centerColumnIndex = centerColumns.value.findIndex(item => item.field === field)
-    const targetColumnOffset = column.pinned === 'left'
-      ? (pinnedLeftOffsetMap.value.get(field) || 0)
-      : column.pinned === 'right'
-        ? Math.max(0, estimatedTotalTableWidth.value - rightPinnedTotalWidth.value + (pinnedRightOffsetMap.value.get(field) || 0))
-        : pinnedLeftWidth + (centerPrefixWidths.value[Math.max(0, centerColumnIndex)] || 0)
-    const targetColumnWidth = getRenderColumnWidth(column)
-    const viewportLeft = body.scrollLeft
-    const viewportRight = viewportLeft + body.clientWidth
-
-    if (targetColumnOffset < viewportLeft) {
-      body.scrollLeft = Math.max(0, Math.round(targetColumnOffset))
-      handleBodyScroll(new Event('scroll'))
-    } else if (targetColumnOffset + targetColumnWidth > viewportRight) {
-      body.scrollLeft = Math.max(0, Math.round(targetColumnOffset + targetColumnWidth - body.clientWidth))
-      handleBodyScroll(new Event('scroll'))
-    }
+  const left = getGridColumnScrollLeft(staticColumnLayout.value, columnIndex, oldLeft)
+  if (left !== oldLeft) body.scrollLeft = left
+  if (body.scrollTop !== oldTop || body.scrollLeft !== oldLeft) {
+    // Mount the destination before the keyboard focus callback runs on the next Vue tick.
+    if (virtualEnabled.value) virtualScrollTop.value = body.scrollTop
+    if (columnVirtualEnabled.value) virtualScrollLeft.value = body.scrollLeft
+    handleBodyScroll(new Event('scroll'))
   }
 
   const selector = `td[data-row-id="${escapeAttrSelector(rowId)}"][data-field="${escapeAttrSelector(field)}"]`
@@ -6319,10 +6156,6 @@ const stopColumnResize = () => {
   emitColumnLayout()
 }
 
-const getVisibleColumnIndexByField = (field: string): number => {
-  return renderColumns.value.findIndex(column => column.field === field)
-}
-
 const applyRowRangeSelection = (anchor: number, target: number, base: Array<string | number>) => {
   if (props.rowModelType === 'server') {
     // The server model only knows IDs for loaded rows. Never fetch blocks for a selection.
@@ -6806,7 +6639,7 @@ const executeContextMenuAction = async (action: ContextMenuAction) => {
   })
   if (globalIntent) {
     if (globalIntent === 'autoSizeAll') {
-      autoSizeAllColumns()
+      autoSizeColumn()
     } else if (globalIntent === 'showColumns') {
       toggleSideBar('columns')
     } else if (globalIntent === 'resetColumns') {
@@ -7067,7 +6900,7 @@ const applyHeaderActionMenuAction = (action: GridHeaderActionMenuAction) => {
   })
   if (globalIntent) {
     if (globalIntent === 'autoSizeAll') {
-      autoSizeAllColumns()
+      autoSizeColumn()
     } else if (globalIntent === 'showColumns') {
       toggleSideBar('columns')
     } else if (globalIntent === 'resetColumns') {
@@ -7539,30 +7372,6 @@ const buildCellRendererProps = (
     ...params,
     ...extra
   }
-}
-
-const isCellRendererInViewport = (rowIndex: number, column: ColumnDef) => {
-  return isGridCellRendererInViewport(rowIndex, column, {
-    limitCellRenderersToViewport: props.limitCellRenderersToViewport,
-    virtualEnabled: virtualEnabled.value,
-    viewportRowStartIndex: viewportRowStartIndex.value,
-    viewportRowEndIndex: viewportRowEndIndex.value,
-    columnVirtualEnabled: columnVirtualEnabled.value,
-    centerViewportColumnFieldSet: centerViewportColumnFieldSet.value
-  })
-}
-
-const shouldRenderCellRenderer = (rowIndex: number, column: ColumnDef) => {
-  return shouldRenderGridCellRenderer(rowIndex, column, {
-    deferCellRenderersOnScroll: props.deferCellRenderersOnScroll,
-    cellRendererScrollActive: cellRendererScrollActive.value,
-    limitCellRenderersToViewport: props.limitCellRenderersToViewport,
-    virtualEnabled: virtualEnabled.value,
-    viewportRowStartIndex: viewportRowStartIndex.value,
-    viewportRowEndIndex: viewportRowEndIndex.value,
-    columnVirtualEnabled: columnVirtualEnabled.value,
-    centerViewportColumnFieldSet: centerViewportColumnFieldSet.value
-  })
 }
 
 const shouldRenderCellRendererForRow = (row: any, rowIndex: number, column: ColumnDef) => {
@@ -8106,14 +7915,14 @@ const {
 
 const rovingTabCellKey = computed(() => {
   const rows = renderRows.value
-  const cols = renderColumns.value
+  const cols = virtualRenderColumns.value
   if (rows.length === 0 || cols.length === 0) {
     return ''
   }
   const current = activeCell.value
   if (current) {
     const hasRow = rows.some(item => item.rowId === current.rowId && !isDetailRowData(item.row))
-    const hasCol = cols.some(col => col.field === current.field)
+    const hasCol = cols.some(item => item.column?.field === current.field)
     if (hasRow && hasCol) {
       return `${String(current.rowId)}::${current.field}`
     }
@@ -8121,7 +7930,8 @@ const rovingTabCellKey = computed(() => {
   const fallbackRow =
     rows.find(item => !isDetailRowData(item.row) && !isSyntheticRowData(item.row) && !isLoadingRowData(item.row))
     || rows.find(item => !isDetailRowData(item.row))
-  const fallbackCol = cols.find(col => !isStructuralColumn(col)) || cols[0]
+  const fallbackCol = cols.find(item => item.column && !isStructuralColumn(item.column))?.column
+    ?? cols.find(item => item.column)?.column
   if (!fallbackRow || !fallbackCol) {
     return ''
   }
@@ -8138,17 +7948,9 @@ const focusGridCellElement = (rowId: string | number, field: string) => {
     if (!root) {
       return
     }
-    const rowIdText = String(rowId)
-    const cells = root.querySelectorAll<HTMLElement>('td[role="gridcell"][data-row-id][data-field]')
-    for (let i = 0; i < cells.length; i += 1) {
-      const cell = cells[i]
-      if (cell.getAttribute('data-row-id') === rowIdText && cell.getAttribute('data-field') === field) {
-        if (document.activeElement !== cell) {
-          cell.focus({ preventScroll: true })
-        }
-        return
-      }
-    }
+    const selector = `td[role="gridcell"][data-row-id="${escapeAttrSelector(rowId)}"][data-field="${escapeAttrSelector(field)}"]`
+    const cell = root.querySelector<HTMLElement>(selector)
+    if (cell && document.activeElement !== cell) cell.focus({ preventScroll: true })
   })
 }
 

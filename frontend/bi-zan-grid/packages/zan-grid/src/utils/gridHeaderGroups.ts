@@ -1,10 +1,7 @@
 import type { ColumnDef, HeaderGroupExportCell } from '../types'
 
-export interface GridVirtualRenderColumnItem {
-  key: string
-  column: ColumnDef | null
-  width: number
-}
+import type { GridVirtualRenderColumnItem } from './columnSizing'
+export type { GridVirtualRenderColumnItem } from './columnSizing'
 
 export interface GridHeaderGroupCell {
   key: string
