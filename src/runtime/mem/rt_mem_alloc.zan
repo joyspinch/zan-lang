@@ -436,7 +436,7 @@ partial class ZanMemRuntime {
 
     // ---- Empty-page trimming & decommit ----
 
-    static ulong TrimCachePages(nint cPtr, bool lockHeld) {
+    static ulong TrimCachePages(nint cPtr) {
         ulong trimmed = 0UL;
         DrainRemoteAll(cPtr);
         for (int cls = 0; cls < ZAN_MEM_NCLASS; cls++) {
@@ -526,14 +526,14 @@ partial class ZanMemRuntime {
                     m.TrimTouched = 0UL;
                     m.TrimNext = (nint)0;
                     if (reclaimed != 0UL) {
-                        if (!lockHeld) MemLock();
+                        MemLock();
                         m.ReclaimedMask |= reclaimed;
                         if (m.InReclaimedList == (byte)0) {
                             m.ReclaimedNext = s_reclaimedHead;
                             m.InReclaimedList = (byte)1;
                             Atomic.Store(ref s_reclaimedHead, mPtr, MemoryOrder.Release);
                         }
-                        if (!lockHeld) MemUnlock();
+                        MemUnlock();
                     }
                     mPtr = next;
                 }
@@ -668,12 +668,19 @@ partial class ZanMemRuntime {
     public static ulong ExportTrim() {
         if (Atomic.Load(ref s_classReady, MemoryOrder.Acquire) == 0) return 0UL;
         ulong totalTrimmed = 0UL;
-        // Fixed lock order: TrimLock -> MemLock (no deadlock)
+        // Fixed lock order: TrimLock -> MemLock (no deadlock).
+        // Detach retired caches in O(1) under MemLock so freelist scans and
+        // madvise/VirtualFree syscalls run completely outside MemLock.
         TrimLock();
         MemLock();
-        nint rcPtr = s_cachePool;
+        nint detached = s_cachePool;
+        Atomic.Store(ref s_cachePool, (nint)0, MemoryOrder.Release);
+        MemUnlock();
+
+        nint rcPtr = detached;
+        nint tail = (nint)0;
         while (rcPtr != (nint)0) {
-            totalTrimmed += TrimCachePages(rcPtr, true);
+            totalTrimmed += TrimCachePages(rcPtr);
             ref MemCache rc = ref NativeMemory.AsRef<MemCache>(rcPtr);
             if (rc.Bump != (nint)0 && rc.BumpEnd != (nint)0 && rc.BumpDecommitted == 0) {
                 ulong start = ((ulong)rc.Bump + 4095UL) & ~4095UL;
@@ -694,13 +701,19 @@ partial class ZanMemRuntime {
                     totalTrimmed += bytes;
                 }
             }
+            tail = rcPtr;
             rcPtr = rc.NextFree;
         }
-        MemUnlock();
+        if (detached != (nint)0) {
+            MemLock();
+            NativeMemory.AsRef<MemCache>(tail).NextFree = s_cachePool;
+            Atomic.Store(ref s_cachePool, detached, MemoryOrder.Release);
+            MemUnlock();
+        }
 
         nint self = CacheTlsGet();
         if (self != (nint)0) {
-            totalTrimmed += TrimCachePages(self, false);
+            totalTrimmed += TrimCachePages(self);
             ref MemCache sc = ref NativeMemory.AsRef<MemCache>(self);
             if (sc.Bump != (nint)0 && sc.BumpEnd != (nint)0 && sc.BumpDecommitted == 0) {
                 ulong start = ((ulong)sc.Bump + 4095UL) & ~4095UL;
