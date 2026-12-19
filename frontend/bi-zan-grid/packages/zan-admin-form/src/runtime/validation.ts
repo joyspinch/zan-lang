@@ -1,6 +1,8 @@
 import type { ZanFormData, ZanFormField, ZanFormRule, ZanFormSchema } from '../schema/types';
 import { getActiveSchemaFields, isFieldRequired } from './dynamic';
 
+export type ValidationLocale = 'en' | 'zh-CN';
+
 export interface ZanFormValidationError {
   field: string;
   label: string;
@@ -31,7 +33,15 @@ function getRules(field: ZanFormField, data: ZanFormData): ZanFormRule[] {
   return rules;
 }
 
-export function validateField(field: ZanFormField, value: unknown, data: ZanFormData = {}): ZanFormValidationError[] {
+function measureLabel(label: string, value: unknown) {
+  if (typeof value === 'number') return label;
+  return label + (Array.isArray(value) ? '的选项数' : '长度');
+}
+
+export function validateField(
+  field: ZanFormField, value: unknown, data: ZanFormData = {}, locale: ValidationLocale = 'en'
+): ZanFormValidationError[] {
+  const zh = locale === 'zh-CN';
   if (field.component === 'divider') {
     return [];
   }
@@ -43,7 +53,7 @@ export function validateField(field: ZanFormField, value: unknown, data: ZanForm
       errors.push({
         field: field.field,
         label: field.label,
-        message: rule.message || `${field.label} is required`
+        message: rule.message || (zh ? `${field.label}不能为空` : `${field.label} is required`)
       });
       continue;
     }
@@ -56,7 +66,7 @@ export function validateField(field: ZanFormField, value: unknown, data: ZanForm
         errors.push({
           field: field.field,
           label: field.label,
-          message: rule.message || `${field.label} must be at least ${rule.min}`
+          message: rule.message || (zh ? `${measureLabel(field.label, value)}不能小于 ${rule.min}` : `${field.label} must be at least ${rule.min}`)
         });
       }
     }
@@ -67,7 +77,7 @@ export function validateField(field: ZanFormField, value: unknown, data: ZanForm
         errors.push({
           field: field.field,
           label: field.label,
-          message: rule.message || `${field.label} must be at most ${rule.max}`
+          message: rule.message || (zh ? `${measureLabel(field.label, value)}不能大于 ${rule.max}` : `${field.label} must be at most ${rule.max}`)
         });
       }
     }
@@ -80,7 +90,7 @@ export function validateField(field: ZanFormField, value: unknown, data: ZanForm
         errors.push({
           field: field.field,
           label: field.label,
-          message: rule.message || `${field.label} pattern is invalid`
+          message: rule.message || (zh ? `${field.label}的校验规则无效` : `${field.label} pattern is invalid`)
         });
         continue;
       }
@@ -88,7 +98,7 @@ export function validateField(field: ZanFormField, value: unknown, data: ZanForm
         errors.push({
           field: field.field,
           label: field.label,
-          message: rule.message || `${field.label} format is invalid`
+          message: rule.message || (zh ? `${field.label}格式不正确` : `${field.label} format is invalid`)
         });
       }
     }
@@ -97,7 +107,7 @@ export function validateField(field: ZanFormField, value: unknown, data: ZanForm
   return errors;
 }
 
-export function validateForm(schema: ZanFormSchema, data: ZanFormData): ZanFormValidationError[] {
+export function validateForm(schema: ZanFormSchema, data: ZanFormData, locale?: ValidationLocale): ZanFormValidationError[] {
   return getActiveSchemaFields(schema, data)
-    .flatMap(field => validateField(field, data[field.field], data));
+    .flatMap(field => validateField(field, data[field.field], data, locale));
 }

@@ -2,6 +2,7 @@ import { defineComponent, isProxy, reactive } from 'vue'
 import { describe, expect, it } from 'vitest'
 import type { ColumnDef } from '../types'
 import {
+  applyGridColumnLayout,
   applyGridColumnStateSnapshot,
   buildGridColumnStateSnapshot,
   cloneColumnsForState,
@@ -12,6 +13,25 @@ import {
 } from './columnState'
 
 describe('cloneColumnsForState', () => {
+  it('merges display settings without overwriting column behavior or echoing a no-op', () => {
+    const columns: ColumnDef[] = [
+      { field: 'name', pinned: 'left' },
+      { field: 'total', aggFunc: 'sum', editable: true },
+      { field: 'new' }
+    ]
+    const layout = [
+      { field: 'removed' }, { field: 'total', width: 240 }, { field: 'total', width: 180 },
+      { field: 'name', hide: true }
+    ]
+    const result = applyGridColumnLayout(columns, layout)
+    expect(result.map(column => column.field)).toEqual(['total', 'name', 'new'])
+    expect(result[0]).toMatchObject({ width: 180, aggFunc: 'sum', editable: true })
+    expect(result[1].pinned).toBeUndefined()
+    expect(result[1].hide).toBe(true)
+    expect(result[2]).toBe(columns[2])
+    expect(applyGridColumnLayout(result, layout)).toBe(result)
+  })
+
   it('keeps renderer and editor components out of reactive proxies', () => {
     const CellRenderer = defineComponent({
       name: 'StatusCell',

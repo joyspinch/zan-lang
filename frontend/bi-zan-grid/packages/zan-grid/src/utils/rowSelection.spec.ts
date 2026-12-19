@@ -5,8 +5,6 @@ import {
   buildGridSelectableRowItems,
   canBeginGridRowNumberSelection,
   canClickGridRowNumberCell,
-  countGridHeaderSelectedRowItems,
-  countGridSelectedRowItems,
   getGridGroupLeafRowIds,
   getGridGroupRowSelectionState,
   getGridHeaderSelectionState,
@@ -32,6 +30,24 @@ import {
 } from './rowSelection'
 
 describe('row selection helpers', () => {
+  it('prunes with no scan for empty selections and stops once all selected IDs are found', () => {
+    let visited = 0
+    const input = {
+      rowModelType: 'client' as const,
+      rows: [1, 2, 3, 4],
+      selectedRowIdSet: new Set<number>(),
+      getRowId: (row: number) => row,
+      isSelectableRow: (row: number) => { visited += 1; return row !== 2 }
+    }
+    expect(pruneGridClientSelectedRowIdSet(input)).toBe(input.selectedRowIdSet)
+    expect(visited).toBe(0)
+    input.selectedRowIdSet = new Set([3, 1])
+    expect(pruneGridClientSelectedRowIdSet(input)).toBe(input.selectedRowIdSet)
+    expect(visited).toBe(3)
+    input.selectedRowIdSet.add(2)
+    expect([...pruneGridClientSelectedRowIdSet(input)]).toEqual([3, 1])
+  })
+
   it('resolves row click structural actions before selection', () => {
     expect(resolveGridRowClickAction({
       groupRow: true,
@@ -173,9 +189,8 @@ describe('row selection helpers', () => {
       { row: rows[0], rowId: 1, sourceIndex: 0 },
       { row: rows[2], rowId: 3, sourceIndex: 2 }
     ])
-    expect(countGridSelectedRowItems(items, new Set([1, 2, 3]))).toBe(2)
-    expect(countGridSelectedRowItems(items, new Set([2]))).toBe(0)
-    expect(getGridSelectedRows(rows, row => row.id, row => !row.disabled, new Set([1, 2, 3]))).toEqual([
+    expect(getGridSelectedRows(items, new Set([2]))).toEqual([])
+    expect(getGridSelectedRows(items, new Set([3, 2, 1]))).toEqual([
       rows[0],
       rows[2]
     ])
@@ -223,18 +238,7 @@ describe('row selection helpers', () => {
       isSelectableRow
     })
     expect(clientHeaderRows.map(item => item.rowId)).toEqual([1, 3])
-    expect(countGridHeaderSelectedRowItems({
-      rowModelType: 'client',
-      selectableHeaderRows: clientHeaderRows,
-      selectedRowIdSet: new Set([1, 2, 3]),
-      serverSelectedRowCount: 99
-    })).toBe(2)
-    expect(countGridHeaderSelectedRowItems({
-      rowModelType: 'server',
-      selectableHeaderRows: clientHeaderRows,
-      selectedRowIdSet: new Set([1, 2, 3]),
-      serverSelectedRowCount: 4
-    })).toBe(4)
+    expect(getGridSelectedRows(clientHeaderRows, new Set([1, 2, 3]))).toEqual([processedRows[0], processedRows[2]])
   })
 
   it('resolves row selection checked and visual active state', () => {

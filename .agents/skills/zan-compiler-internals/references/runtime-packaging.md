@@ -194,6 +194,20 @@ DOM 事件。保持 `WebReactor` 缓存区分、`--no-entry` 和显式导出，�
 `WebStorage` 复用负请求槽和 `Park`。行号 `-10` 传写入值（含空串），`-11` 到 `-13` 分别传
 Local、Session、IndexedDB 的键，`-14` 到 `-16` 删除对应键。读取和写入都在当前批结束后回调。
 仅在 IndexedDB 事务 `complete` 后报告成功。`case_zanc2_web_async` 覆盖事务回滚及配额不足。
+`--web-component` 输出 `component.html`、CSS 和 WASM。`--web-module` 由 `WebModulesBundle` 在链接前检查
+`zan-web-v1` 头和内容摘要，发布后再核对落盘字节。组件的分派槽 0 传参数和挂载、卸载通知，行号 -17 发送消息。
+`zan-component.js` 只共享编译结果，各实例独立挂载，断开时清理观察器和异步工作。PWA 安装跳过 `modules/`，
+受控请求通过完整摘要校验才缓存。用 `web_components.cjs` 验证损坏后重试、共享下载、重挂与离线刷新，
+`web_sdk.mjs` 验证包内 `web-components` 示例、宿主、依赖和压缩副本。
+
+`--web-canvas` 只对 Web 开启真实 Zan.Gui 包解析和 CPU 离屏控件。`WebCanvas.zan` 持有表面，
+`zan-canvas.js` 每帧在 `zan_present` 返回后重取内存，同步按像素步长复制 ARGB，避免跨内存扩容保留视图。
+改动时同步 `Form.zan`、发布依赖、导出和缓存键。`web_sdk.mjs` 对照普通网页与混合网页，
+`web_browsers.cjs` 验收实际像素和 DOM 降级。可空委托形参也要按底层签名解析方法组，见 `nullable_delegate_method_group`。
+`--pwa` 只用于 Web 发布。`WebPwa` 用本次输入列出资源，避免旧输出和无关文件进入离线缓存。
+`zan-sw.js` 在安装时逐项核对完整 SHA-256，激活后才清理同作用域旧缓存。不要提前 `skipWaiting()`，
+以免未关闭的页面混用新旧资源。用 `web_pwa.cjs` 验证单字节损坏、离线片段路由、激活与注销。
+Chromium 隐身模式会拒绝安装，验收安装条件需要临时普通配置。
 发布 SDK 时，压缩包验收须带 `--web`。本地可用
 `node tests/wasm32/web_sdk.mjs <SDK根目录> _scratch/web-sdk-check`
 验证包内依赖与事件分派，详见 `docs/BUILD_TOOLCHAIN.md`。

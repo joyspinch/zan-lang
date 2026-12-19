@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { computed } from 'vue'
 
 export interface HeaderBtnProps {
   maxmin?: boolean
@@ -17,50 +16,60 @@ const props = withDefaults(defineProps<HeaderBtnProps>(), {
 })
 const emits = defineEmits(['onMin', 'onMax', 'onClose'])
 
-const hanldeMin = () => {
+const handleMin = () => {
   emits('onMin')
 }
 
-const hanldeMax = () => {
+const handleMax = () => {
   emits('onMax')
 }
 
-const hanldeClose = () => {
+const handleClose = () => {
   emits('onClose')
 }
 </script>
 
 <template>
   <span class="zan-layer-setwin">
-    <i
+    <button type="button"
       v-if="props.maxmin && !props.max"
       class="zan-icon-btn"
       :class="props.min ? 'zan-icon-full' : 'zan-icon-min'"
-      @click.stop="hanldeMin"
+      :aria-label="props.min ? '还原' : '最小化'"
+      @click.stop="handleMin"
     >
       <span class="zan-tooltip">{{ props.min ? '还原' : '最小化' }}</span>
-    </i>
-    <i
+    </button>
+    <button type="button"
       v-if="props.maxmin && !props.min"
       class="zan-icon-btn"
       :class="props.max ? 'zan-icon-restore' : 'zan-icon-max'"
-      @click.stop="hanldeMax"
+      :aria-label="props.max ? '还原' : '最大化'"
+      @click.stop="handleMax"
     >
       <span class="zan-tooltip">{{ props.max ? '还原' : '最大化' }}</span>
-    </i>
-    <i
+    </button>
+    <button type="button"
       v-if="props.closeBtn"
       class="zan-icon-btn zan-icon-close-btn"
       :class="`zan-layer-close${closeBtn}`"
-      @click.stop="hanldeClose"
+      aria-label="关闭"
+      @click.stop="handleClose"
     >
       <span class="zan-tooltip">关闭</span>
-    </i>
+    </button>
   </span>
 </template>
 
 <style scoped>
+.zan-icon-btn:focus-visible {
+  outline: 2px solid var(--zan-layer-header-icon-hover-color, currentColor);
+  outline-offset: 2px;
+}
 .zan-icon-btn {
+  background: transparent;
+  border: 0;
+  box-sizing: content-box;
   position: relative;
   width: 20px;
   height: 20px;

@@ -85,7 +85,7 @@ function handleGoBack() {
   padding: 40px 32px;
   border-radius: 14px;
   background: rgb(var(--container-bg-color));
-  border: 1px solid rgba(var(--base-text-color), 0.08);
+  border: 1px solid rgb(var(--base-text-color) / 0.08);
   box-shadow: 0 2px 12px rgba(15, 23, 42, 0.04);
 }
 

@@ -405,6 +405,19 @@ gridRef.value?.exportExcel({
 
 ## 状态保存与恢复
 
+只同步列布局时，可使用 `column-layout` 和 `column-layout-change`。事件返回按列顺序排列的 `GridColumnLayout[]`，每项包含 `field`、`width`、`hide` 和 `pinned`。调整列宽在松开鼠标时触发一次。外部修改请替换整个数组，列定义中的渲染器、聚合和条件格式会保留。
+
+```vue
+<Grid
+  :columns="columns"
+  :rows="rows"
+  :column-layout="layout"
+  @column-layout-change="layout = $event"
+/>
+```
+
+保存完整工作状态时可调用 `getState`，恢复时调用 `applyState`。
+
 ```ts
 const state = gridRef.value?.getState()
 gridRef.value?.applyState(state)

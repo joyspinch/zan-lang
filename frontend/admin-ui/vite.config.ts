@@ -23,11 +23,8 @@ export default defineConfig(configEnv => {
         'naive-ui': fileURLToPath(new URL('./node_modules/naive-ui', import.meta.url)),
         'zan-charts': fileURLToPath(new URL('../bi-zan-grid/packages/zan-charts/src/index.ts', import.meta.url)),
         'zan-grid-charts': fileURLToPath(new URL('../bi-zan-grid/packages/zan-grid-charts/src/index.ts', import.meta.url)),
-        'zan-grid/style': fileURLToPath(new URL('../bi-zan-grid/packages/zan-grid/dist/style.css', import.meta.url)),
         'zan-grid': fileURLToPath(new URL('../bi-zan-grid/packages/zan-grid/src/index.ts', import.meta.url)),
-        'zan-layer/lib/index.css': fileURLToPath(new URL('../bi-zan-grid/packages/zan-layer/lib/index.css', import.meta.url)),
-        'zan-layer/style': fileURLToPath(new URL('../bi-zan-grid/packages/zan-layer/lib/index.css', import.meta.url)),
-        'zan-layer': fileURLToPath(new URL('../bi-zan-grid/packages/zan-layer/lib/zan-layer.js', import.meta.url)),
+        'zan-layer': fileURLToPath(new URL('../bi-zan-grid/packages/zan-layer/src/index.ts', import.meta.url)),
         'zan-admin-form/style': fileURLToPath(new URL('../bi-zan-grid/packages/zan-admin-form/src/styles/index.css', import.meta.url)),
         'zan-admin-form/naive': fileURLToPath(new URL('../bi-zan-grid/packages/zan-admin-form/src/naive.ts', import.meta.url)),
         'zan-admin-form': fileURLToPath(new URL('../bi-zan-grid/packages/zan-admin-form/src/index.ts', import.meta.url))

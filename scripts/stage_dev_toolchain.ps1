@@ -103,7 +103,8 @@ foreach ($file in @('libc.a', 'crt1.o', 'crti.o', 'crtn.o')) {
 }
 $wasi = $actions | Where-Object { $_.name -eq 'wasm32' } | Select-Object -First 1
 foreach ($file in @('libc.a', 'crt1.o', 'libclang_rt.builtins-wasm32.a', 'zanrt_ehtag.o',
-                     'web/Form.zan', 'web/zan-dom.js', 'web/zan-dom.css')) {
+                     'web/Form.zan', 'web/zan-dom.js', 'web/zan-dom.css', 'web/zan-sw.js',
+                     'web/zan-icon-192.png', 'web/zan-icon-512.png', 'web/WebCanvas.zan', 'web/zan-canvas.js', 'web/zan-component.js')) {
     $inputFile = Join-Path $wasi.source $file
     Assert-SdkFile $inputFile
     if ($file.StartsWith('web/') -and

@@ -6,6 +6,8 @@ const {mkdirSync, readFileSync} = require('node:fs');
 const {createServer} = require('node:http');
 const {join} = require('node:path');
 const {chromium, firefox, webkit} = require('playwright');
+const pwa = require('./web_pwa.cjs');
+const components = require('./web_components.cjs');
 
 const [compiler, work, ...names] = process.argv.slice(2);
 const engines = {chrome: [chromium, 'chrome'], edge: [chromium, 'msedge'], firefox: [firefox], webkit: [webkit]};
@@ -78,8 +80,11 @@ async function check(name) {
     await new Promise((resolve, reject) => server.on('error', reject).listen(0, '127.0.0.1', resolve));
     const base = `http://127.0.0.1:${server.address().port}/demo/`;
     const context = await browser.newContext({viewport: {width: 375, height: 800}});
+    context.setDefaultTimeout(15000);
+    // On Windows, WebKit may start a separate process for a second tab.
+    const navigation = {timeout: name === 'webkit' ? 60000 : 15000};
+    context.setDefaultNavigationTimeout(navigation.timeout);
     const page = await context.newPage();
-    page.setDefaultTimeout(15000);
     await page.addInitScript(() => {
       window.streams = 0;
       const stream = WebAssembly.instantiateStreaming;
@@ -92,9 +97,10 @@ async function check(name) {
     page.on('pageerror', error => { errors.push(String(error)); console.error(name, error); });
     page.on('console', msg => { if (msg.type() === 'error' && !/404|Failed to load resource/.test(msg.text())) console.error(name, msg.text()); });
     await page.route('https://example.org/**', route => route.abort());
-    const wasm = page.waitForRequest(r => r.url().includes('/dom/app.wasm?'));
-    await page.goto(base + 'dom/index.html', {waitUntil: 'domcontentloaded'});
-    await wasm;
+    await Promise.all([
+      page.waitForRequest(r => r.url().includes('/dom/app.wasm?'), navigation),
+      page.goto(base + 'dom/index.html', {waitUntil: 'domcontentloaded'}),
+    ]);
     assert.equal(await page.textContent('h1'), '静态首屏');
     assert.equal(await page.textContent('#rows li'), '静态占位');
     await page.fill('#topicInput', '预输入');
@@ -110,6 +116,9 @@ async function check(name) {
     await page.waitForSelector('#rows li:nth-child(3)');
     assert.equal(await page.locator('#rows li').last().textContent(), '响应📚 <b>文本</b>');
     assert.equal(await page.locator('#rows b').count(), 0);
+    // Only the DOM fixture references an external image. Leave subsequent
+    // requests, especially the cancellation test, on the native network path.
+    await page.unroute('https://example.org/**');
     await page.goto(base + 'counter/index.html');
     await page.waitForSelector('html[data-zan=ready]');
     assert.equal(await page.evaluate(() => window.streams), 0);
@@ -162,10 +171,12 @@ async function check(name) {
         `${area} 卷一📖 200 200 200  200 404`);
     }
     const orders = base + 'orders/index.html';
-    const download = page.waitForResponse(r => r.url().includes('/orders/app.wasm?'));
-    await page.goto(orders + '#/orders?open=1');
+    const [download] = await Promise.all([
+      page.waitForResponse(r => r.url().includes('/orders/app.wasm?'), navigation),
+      page.goto(orders + '#/orders?open=1'),
+    ]);
     await page.waitForSelector('html[data-zan=ready]');
-    assert.equal((await download).headers()['content-encoding'], 'gzip');
+    assert.equal(download.headers()['content-encoding'], 'gzip');
     assert.equal(await page.evaluate(() => window.streams), 1);
     const enter = async clerk => {
       await page.fill('#clerk', clerk);
@@ -215,7 +226,6 @@ async function check(name) {
     await page.waitForURL(orders + '#/orders?open=1');
     // A separate tab shares IndexedDB and preferences but has no clerk.
     const tab = await context.newPage();
-    tab.setDefaultTimeout(15000);
     await tab.goto(orders + '#/orders');
     await tab.fill('#clerk', '小林');
     await tab.press('#clerk', 'Enter');
@@ -243,6 +253,9 @@ async function check(name) {
     assert.match(await page.innerText('aside'), /重新登记/);
     for (const path of files.keys()) if (!path.endsWith('.html')) assert.ok(loaded.has(path), path);
     assert.deepEqual(errors, []);
+    await context.close();
+    await pwa.check(browser, channel);
+    await components.check(browser);
     console.log(`${name} ${browser.version()} passed`);
   } finally {
     await browser.close();
@@ -252,6 +265,8 @@ async function check(name) {
 
 (async () => {
   publish();
+  pwa.publish(compiler, work);
+  components.publish(compiler, work);
   for (const name of names.length ? names : Object.keys(engines)) {
     try { await check(name); }
     catch (error) { console.error(name, error); process.exitCode = 1; }

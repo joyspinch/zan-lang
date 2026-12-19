@@ -85,6 +85,14 @@ const local: App.I18n.Schema = {
       themeRadius: {
         title: '主题圆角'
       },
+      gridDensity: {
+        title: '表格行距',
+        auto: '跟随皮肤',
+        compact: '紧凑',
+        standard: '标准',
+        comfortable: '宽松',
+        hint: '手动选择后，换肤保留行距。页面指定的行高优先。'
+      },
       recommendColor: '应用推荐算法的颜色',
       recommendColorDesc: '推荐颜色的算法参照',
       preset: {

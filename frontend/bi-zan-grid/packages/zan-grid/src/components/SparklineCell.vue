@@ -69,9 +69,9 @@ const title = computed(() => {
 const styleVars = computed(() => {
   const options = resolvedOptions.value
   return {
-    '--zan-grid-sparkline-color': options.color || '#2563eb',
-    '--zan-grid-sparkline-fill': options.fillColor || 'rgba(37, 99, 235, 0.14)',
-    '--zan-grid-sparkline-negative': options.negativeColor || '#dc2626',
+    '--zan-grid-sparkline-color': options.color || 'var(--zan-grid-accent, #2563eb)',
+    '--zan-grid-sparkline-fill': options.fillColor || 'color-mix(in srgb, var(--zan-grid-sparkline-color) 14%, transparent)',
+    '--zan-grid-sparkline-negative': options.negativeColor || 'var(--zan-grid-error-text, #dc2626)',
     '--zan-grid-sparkline-stroke-width': `${Math.max(1, Number(options.strokeWidth || 2))}px`
   }
 })
@@ -115,7 +115,7 @@ const styleVars = computed(() => {
 
 .zan-grid-sparkline-value {
   min-width: 0;
-  color: #475569;
+  color: var(--zan-grid-secondary-text-color, #475569);
   font-variant-numeric: tabular-nums;
   overflow: hidden;
   text-overflow: ellipsis;

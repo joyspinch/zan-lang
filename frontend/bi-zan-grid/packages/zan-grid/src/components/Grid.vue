@@ -1559,12 +1559,8 @@ import {
 import {
   areGridRowIdSetsEqual,
   buildGridHeaderSelectableRowItems,
-  buildGridSelectableRowItems,
   canBeginGridRowNumberSelection,
   canClickGridRowNumberCell,
-  countGridClientSelectedRows,
-  countGridHeaderSelectedRowItems,
-  countGridSelectedRowItems,
   getGridGroupLeafRowIds,
   getGridGroupRowSelectionState,
   getGridHeaderSelectionState,
@@ -1588,6 +1584,7 @@ import {
   updateGridVisibleSelectionSet
 } from '../utils/rowSelection'
 import {
+  applyGridColumnLayout,
   applyGridColumnStateSnapshot,
   buildGridColumnStateSnapshot,
   prepareGridColumnsForState,
@@ -1870,6 +1867,7 @@ import type {
   GridApi,
   GridAdvancedFilterModel,
   GridBatchEditResult,
+  GridColumnLayout,
   GridConditionalFormatPreset,
   GridContextMenuContext,
   GridCustomContextMenuItem,
@@ -1898,6 +1896,7 @@ import type {
 
 const props = withDefaults(defineProps<{
   columns: ColumnDef[]
+  columnLayout?: GridColumnLayout[]
   rows: any[]
   pinnedTopRowData?: any[]
   pinnedBottomRowData?: any[]
@@ -1976,6 +1975,7 @@ const props = withDefaults(defineProps<{
 })
 
 const emit = defineEmits<{
+  columnLayoutChange: [layout: GridColumnLayout[]]
   rowClick: [data: any, event: MouseEvent]
   cellClick: [data: any, column: ColumnDef, event: MouseEvent]
   selectionChange: [selectedRows: any[]]
@@ -2016,52 +2016,26 @@ const ensureInternalRowId = (row: any): string | null => {
   return nextId
 }
 
+// Allocate fallback IDs only in resolveRowId. Formula copies retain an existing one.
+const inheritInternalRowId = (source: any, evaluated: any) => {
+  if (source === evaluated || !evaluated || typeof evaluated !== 'object') return
+  const sourceId = internalRowIdByObject.get(source)
+  if (sourceId) internalRowIdByObject.set(evaluated, sourceId)
+}
+
 const evaluateSingleRow = (row: any): any => {
-  ensureInternalRowId(row)
   const evaluated = evaluateFormulasForRow(row)
-  if (evaluated && typeof evaluated === 'object' && evaluated !== row) {
-    const sourceId = row && typeof row === 'object' ? internalRowIdByObject.get(row as object) : undefined
-    if (sourceId) {
-      internalRowIdByObject.set(evaluated as object, sourceId)
-    } else {
-      ensureInternalRowId(evaluated)
-    }
-  }
+  inheritInternalRowId(row, evaluated)
   return evaluated
 }
 
 const evaluateRows = (rows: any[]): any[] => {
-  for (let i = 0; i < rows.length; i += 1) {
-    ensureInternalRowId(rows[i])
-  }
   const evaluated = evaluateFormulasForRows(rows)
-  if (evaluated === rows) {
-    return rows
+  if (evaluated !== rows) {
+    for (let i = 0; i < evaluated.length; i += 1) {
+      inheritInternalRowId(rows[i], evaluated[i])
+    }
   }
-
-  for (let i = 0; i < evaluated.length; i += 1) {
-    const row = evaluated[i]
-    if (!row || typeof row !== 'object') {
-      continue
-    }
-
-    const currentId = internalRowIdByObject.get(row as object)
-    if (currentId) {
-      continue
-    }
-
-    const sourceRow = rows[i]
-    if (sourceRow && typeof sourceRow === 'object') {
-      const sourceId = internalRowIdByObject.get(sourceRow as object)
-      if (sourceId) {
-        internalRowIdByObject.set(row as object, sourceId)
-        continue
-      }
-    }
-
-    ensureInternalRowId(row)
-  }
-
   return evaluated
 }
 
@@ -2170,6 +2144,9 @@ const isStatusPanelVisible = (panel: GridStatusPanelKey) => {
 }
 
 const localColumns = ref<ColumnDef[]>(prepareGridColumnsForState(props.columns))
+const emitColumnLayout = () => {
+  emit('columnLayoutChange', localColumns.value.map(({ field, width, hide, pinned }) => ({ field, width, hide, pinned })))
+}
 const localRows = shallowRef<any[]>([])
 const aggregateFormulaInputRefs = new Map<string, HTMLInputElement>()
 const aggregateFormulaSelectionState = ref<Record<string, { start: number; end: number }>>({})
@@ -2190,7 +2167,8 @@ const advancedFilterDraft = ref<GridAdvancedFilterDraftState>({
 const currentPage = ref(1)
 const pageSize = ref(normalizeGridPageSize(props.pagination?.pageSize || 50))
 
-const selectedRowIdSet = ref<Set<string | number>>(new Set())
+// Selection operations replace the entire set. Avoid reactive has() calls for every row.
+const selectedRowIdSet = shallowRef<Set<string | number>>(new Set())
 const serverSelectAllActive = ref(false)
 const serverDeselectedRowIdSet = ref<Set<string | number>>(new Set())
 const {
@@ -3732,10 +3710,12 @@ const measureAutoColumnWidth = (field: string): number => {
 
 const autoSizeColumn = (field: string) => {
   localColumns.value = updateGridAutoColumnWidth(localColumns.value, field, measureAutoColumnWidth)
+  emitColumnLayout()
 }
 
 const autoSizeAllColumns = () => {
   localColumns.value = updateAllGridAutoColumnWidths(localColumns.value, measureAutoColumnWidth)
+  emitColumnLayout()
 }
 
 const pinnedLeftOffsetMap = computed(() => staticColumnLayout.value.pinnedLeftOffsetMap)
@@ -3837,12 +3817,7 @@ const isRowVisualSelectionActive = (row: any, rowId: string | number) => {
 }
 const getSelectedRowCount = () => {
   if (props.rowModelType !== 'server') {
-    return countGridClientSelectedRows(
-      processedRows.value,
-      resolveRowId,
-      isSelectableLeafRow,
-      selectedRowIdSet.value
-    )
+    return clientSelectedRows.value.length
   }
   return getGridSelectedRowCount({
     rowModelType: props.rowModelType,
@@ -4518,7 +4493,7 @@ const statusSelectedRows = computed(() => getSelectedRowCount())
 const selectableHeaderRows = computed(() => {
   return buildGridHeaderSelectableRowItems({
     rowModelType: props.rowModelType,
-    selectableVisibleRows: selectableVisibleRows.value,
+    selectableVisibleRows: props.rowModelType === 'server' ? selectableVisibleRows.value : [],
     processedRows: processedRows.value,
     getRowId: resolveRowId,
     isSelectableRow: isSelectableLeafRow
@@ -4527,21 +4502,17 @@ const selectableHeaderRows = computed(() => {
 const selectableVisibleRows = computed(() => {
   return renderRows.value.filter(item => isSelectableLeafRow(item.row))
 })
-const selectedHeaderRowCount = computed(() => {
-  return countGridHeaderSelectedRowItems({
-    rowModelType: props.rowModelType,
-    selectableHeaderRows: selectableHeaderRows.value,
-    selectedRowIdSet: selectedRowIdSet.value,
-    serverSelectedRowCount: getSelectedRowCount()
-  })
-})
+const clientSelectedRows = computed(() => selectedRowIdSet.value.size
+  ? getGridSelectedRows(selectableHeaderRows.value, selectedRowIdSet.value)
+  : []
+)
 const selectionHeaderState = computed(() => {
   return getGridHeaderSelectionState({
     hasSelectionColumn: !!selectionColumn.value,
     rowModelType: props.rowModelType,
     displayedRowCount: statusDisplayedRows.value,
     selectableRowCount: selectableHeaderRows.value.length,
-    selectedRowCount: selectedHeaderRowCount.value
+    selectedRowCount: statusSelectedRows.value
   })
 })
 const selectionHeaderChecked = computed(() => selectionHeaderState.value.checked)
@@ -4571,14 +4542,18 @@ const statusNumericSummaries = computed(() => {
 watch(
   () => props.columns,
   (nextColumns) => {
-    localColumns.value = reorderColumnsByFields(
-      prepareGridColumnsForState(nextColumns),
-      localColumns.value.map(column => column.field)
-    )
+    const prepared = prepareGridColumnsForState(nextColumns)
+    localColumns.value = props.columnLayout
+      ? applyGridColumnLayout(prepared, props.columnLayout)
+      : reorderColumnsByFields(prepared, localColumns.value.map(column => column.field))
     initialColumns.value = prepareGridColumnsForState(nextColumns)
   },
   { immediate: true, deep: true }
 )
+
+watch(() => props.columnLayout, layout => {
+  if (layout) localColumns.value = applyGridColumnLayout(localColumns.value, layout)
+})
 
 watch(
   () => props.rows,
@@ -5008,8 +4983,9 @@ function resolveRowId(row: any, fallbackIndex: number): string | number {
     return `detail_${String(row.__detailParentId)}_${fallbackIndex}`
   }
 
-  if (props.getRowId) {
-    const id = props.getRowId(row)
+  const getRowId = props.getRowId
+  if (getRowId) {
+    const id = getRowId(row)
     if (id !== null && id !== undefined) {
       return id
     }
@@ -5240,10 +5216,12 @@ const toggleSideBar = (panel: GridToolPanelKey) => {
 
 const setColumnPinned = (field: string, pinned: string) => {
   localColumns.value = updateGridColumnPinned(localColumns.value, field, pinned)
+  emitColumnLayout()
 }
 
 const setColumnHidden = (field: string, hidden: boolean) => {
   localColumns.value = updateGridColumnHidden(localColumns.value, field, hidden)
+  emitColumnLayout()
 }
 
 const setColumnConditionalFormat = (
@@ -5255,10 +5233,12 @@ const setColumnConditionalFormat = (
 
 const showAllColumns = () => {
   localColumns.value = showAllGridColumns(localColumns.value)
+  emitColumnLayout()
 }
 
 const resetColumnState = () => {
   localColumns.value = prepareGridColumnsForState(initialColumns.value)
+  emitColumnLayout()
   syncRowGroupFieldsFromProps(props.rowGroupFields, { force: true })
   syncPivotFieldsFromProps(props.pivotFields, { force: true })
 }
@@ -5278,6 +5258,7 @@ const handlePanelColumnDrop = (field: string, event: DragEvent) => {
     return
   }
   localColumns.value = moveColumnByField(localColumns.value, source, field)
+  emitColumnLayout()
 }
 
 const clearAllFilters = () => {
@@ -5647,13 +5628,8 @@ const isMenuInteractionTarget = (target: EventTarget | null) => {
 const handleTransientMenuOutsideInteraction = (event: Event) => {
   if (event.type === 'focusin') {
     const root = gridRootRef.value
-    const target = event.target as Node | null
     const elementTarget = event.target as HTMLElement | null
-    if (root && target && root.contains(target)) {
-      isGridInteractionActive.value = true
-    } else if (!elementTarget?.closest('.zan-layer')) {
-      isGridInteractionActive.value = false
-    }
+    isGridInteractionActive.value = !!root && elementTarget?.closest('.zan-grid') === root
   }
 
   if (!headerMenu.value.visible && !headerActionMenu.value.visible && !contextMenu.value.visible) {
@@ -6140,6 +6116,7 @@ const handleHeaderDrop = (targetField: string, event: DragEvent) => {
   }
 
   localColumns.value = moveColumnByField(localColumns.value, sourceField, targetField)
+  emitColumnLayout()
 }
 
 const clearRowDragState = () => {
@@ -6398,12 +6375,18 @@ const handleColumnResizeMove = (event: MouseEvent) => {
 }
 
 const stopColumnResize = () => {
+  const state = columnResizeState.value
+  if (!state) return
   if (resizeFrameId !== null) {
     cancelAnimationFrame(resizeFrameId)
     resizeFrameId = null
+    if (pendingResizeClientX !== null) {
+      setColumnWidth(state.field, state.startWidth + pendingResizeClientX - state.startX)
+    }
   }
   pendingResizeClientX = null
   columnResizeState.value = null
+  emitColumnLayout()
 }
 
 const getVisibleColumnIndexByField = (field: string): number => {
@@ -7519,7 +7502,7 @@ const getSelectedRows = () => {
     return rows
   }
 
-  return getGridSelectedRows(processedRows.value, resolveRowId, isSelectableLeafRow, selectedRowIdSet.value)
+  return clientSelectedRows.value.slice()
 }
 
 const handleRowClick = (row: any, index: number, event: MouseEvent) => {
@@ -8314,6 +8297,7 @@ const setPivotFields = (fields: string[]) => {
 
 const setColumnOrder = (orderedFields: string[]) => {
   localColumns.value = reorderColumnsByFields(localColumns.value, orderedFields)
+  emitColumnLayout()
 }
 
 const setSelectedRows = (rows: any[]) => {

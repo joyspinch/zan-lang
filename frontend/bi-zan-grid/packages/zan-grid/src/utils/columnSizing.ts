@@ -392,22 +392,17 @@ export const measureGridAutoColumnWidth = (input: GridAutoColumnWidthInput): num
   const upperBound = Math.max(resolvedMinWidth, resolvedMaxWidth)
   const resolvedSampleSize = Math.max(0, Math.floor(Number.isFinite(sampleSize) ? sampleSize : 40))
   const resolvedPadding = Number.isFinite(padding) ? padding : 52
-  const samples: string[] = [String(column.header || column.field || '')]
-  const sampleRows = rows
-    .filter(row => !(isExcludedRow?.(row)))
-    .slice(0, resolvedSampleSize)
-
-  sampleRows.forEach((row) => {
+  let measured = estimateGridTextPixelWidth(String(column.header || column.field || ''))
+  let sampled = 0
+  for (let index = 0; index < rows.length && sampled < resolvedSampleSize; index += 1) {
+    const row = rows[index]
+    if (isExcludedRow?.(row)) continue
+    sampled += 1
     const formatted = formatCell(row, column)
-    if (formatted === null || formatted === undefined) {
-      return
+    if (formatted != null) {
+      measured = Math.max(measured, estimateGridTextPixelWidth(String(formatted)))
     }
-    samples.push(String(formatted))
-  })
-
-  const measured = samples.reduce((max, sample) => {
-    return Math.max(max, estimateGridTextPixelWidth(sample))
-  }, 0)
+  }
 
   return Math.max(lowerBound, Math.min(upperBound, measured + resolvedPadding))
 }
@@ -426,34 +421,15 @@ export const buildGridColumnStyle = (input: GridColumnStyleInput): GridColumnSty
     maxWidth: `${width}px`
   }
 
-  if (column.pinned === 'left') {
+  if (column.pinned === 'left' || column.pinned === 'right') {
+    const left = column.pinned === 'left'
+    const offsets = left ? pinnedLeftOffsetMap : pinnedRightOffsetMap
     style.position = 'sticky'
-    style.left = `${pinnedLeftOffsetMap.get(column.field) || 0}px`
+    style[column.pinned] = `${offsets.get(column.field) || 0}px`
     style.zIndex = section === 'cell' ? 20 : (section === 'footer' ? 72 : 94)
-    if (section === 'cell') {
-      style.backgroundColor = column.kind === 'rowNumber'
-        ? 'var(--zan-grid-header-bg, #fafafa)'
-        : 'var(--zan-grid-cell-bg, #ffffff)'
-    } else {
-      style.background = section === 'footer'
-        ? 'var(--zan-grid-footer-bg, #f8fafc)'
-        : 'var(--zan-grid-header-bg, #fafafa)'
-    }
-    style.boxShadow = '1px 0 0 var(--zan-grid-header-divider, #e5e7eb)'
-  } else if (column.pinned === 'right') {
-    style.position = 'sticky'
-    style.right = `${pinnedRightOffsetMap.get(column.field) || 0}px`
-    style.zIndex = section === 'cell' ? 20 : (section === 'footer' ? 72 : 94)
-    if (section === 'cell') {
-      style.backgroundColor = column.kind === 'rowNumber'
-        ? 'var(--zan-grid-header-bg, #fafafa)'
-        : 'var(--zan-grid-cell-bg, #ffffff)'
-    } else {
-      style.background = section === 'footer'
-        ? 'var(--zan-grid-footer-bg, #f8fafc)'
-        : 'var(--zan-grid-header-bg, #fafafa)'
-    }
-    style.boxShadow = '-1px 0 0 var(--zan-grid-header-divider, #e5e7eb)'
+    // Keep cell colors and selection outlines in CSS, even for cached sticky columns.
+    const divider = `${left ? 1 : -1}px 0 0 var(--zan-grid-header-divider, #e5e7eb)`
+    style[section === 'cell' ? '--zan-grid-pinned-divider' : 'boxShadow'] = divider
   }
 
   if (section === 'headerMain') {

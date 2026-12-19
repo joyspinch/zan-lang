@@ -2,8 +2,8 @@
 import { computed, defineComponent, h, markRaw } from 'vue';
 import type { CellRendererParams, ColumnDef } from 'zan-grid';
 import { Grid } from 'zan-grid';
-import 'zan-grid/style';
-import '@/styles/css/empty-zan-grid.css';
+import { useThemeStore } from '@/store/modules/theme';
+import '@/styles/css/zan-grid.css';
 import type { SimpleGridColumn } from './types';
 
 interface Props {
@@ -13,10 +13,10 @@ interface Props {
   rowHeight?: number;
 }
 
+const themeStore = useThemeStore();
 const props = withDefaults(defineProps<Props>(), {
   rows: () => [],
-  height: 360,
-  rowHeight: 32
+  height: 360
 });
 
 const TextCell = markRaw(defineComponent({
@@ -118,7 +118,7 @@ const gridColumns = computed<ColumnDef[]>(() =>
     :columns="gridColumns"
     :rows="rows"
     :height="height"
-    :row-height="rowHeight"
+    :row-height="rowHeight ?? themeStore.gridRowHeight"
     row-selection="multiple"
     :status-bar="false"
     :pagination="{ enabled: false }"

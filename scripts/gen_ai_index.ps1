@@ -60,6 +60,12 @@ if (Test-Staged 'templates/web/web-orders/README.md') {
 if (Test-Staged 'examples/web_counter/README.md') {
     $lines.Add("- [Publish a static HTML/CSS page with WebAssembly](examples/web_counter/README.md) using --target web --publish")
 }
+if (Test-Staged 'examples/web_canvas/README.md') {
+    $lines.Add("- [Embed Zan.Gui controls in a static page](examples/web_canvas/README.md) using --target web --web-canvas --publish")
+}
+if (Test-Staged 'examples/web_components/README.md') {
+    $lines.Add("- [Publish reusable Web Components and lazy WASM modules](examples/web_components/README.md) using --web-component and --web-module")
+}
 $lines.Add("")
 
 # ---- agent rules ------------------------------------------------------------

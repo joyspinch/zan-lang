@@ -187,8 +187,18 @@ export function useGridKeyboardNavigation(options: UseGridKeyboardNavigationOpti
   }
 
   const handleGlobalKeydown = (event: KeyboardEvent) => {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+    const root = options.gridRootRef.value
+    if (!root?.isConnected) return
     const key = event.key.toLowerCase()
     const target = event.target as HTMLElement | null
+    // Selection survives dialogs and toolbar actions. Only the focused grid owns the keyboard.
+    // A virtualized cell can unmount mid-interaction and leave focus on the document body.
+    if (target === root.ownerDocument.body) {
+      if (!options.isGridInteractionActive.value) return
+    } else if (target?.closest?.('.zan-grid') !== root) {
+      return
+    }
 
     if (event.key === 'Escape' && options.hasOpenTransientMenu()) {
       event.preventDefault()
@@ -201,22 +211,6 @@ export function useGridKeyboardNavigation(options: UseGridKeyboardNavigationOpti
       event.preventDefault()
       options.cancelCellEdit(true)
       options.focusCell?.(prevCell.rowId, prevCell.field)
-      return
-    }
-
-    const root = options.gridRootRef.value
-    const isTargetInsideGrid = !!(root && target && root.contains(target))
-    const isEditingTarget = !!target && options.isEditorInteractionTarget(target)
-    if (!isTargetInsideGrid && isEditingTarget) {
-      return
-    }
-
-    const isGridScoped =
-      isTargetInsideGrid ||
-      options.isGridInteractionActive.value ||
-      !!options.activeCell.value ||
-      options.getActiveCellRangeSelections().length > 0
-    if (!isGridScoped) {
       return
     }
 
@@ -237,7 +231,8 @@ export function useGridKeyboardNavigation(options: UseGridKeyboardNavigationOpti
       return
     }
 
-    if (isEditingTarget) {
+    if (target && (options.isEditorInteractionTarget(target) ||
+      target.closest('input, textarea, select, button, a[href], [contenteditable="true"]'))) {
       return
     }
 

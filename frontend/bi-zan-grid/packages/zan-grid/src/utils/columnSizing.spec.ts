@@ -273,6 +273,20 @@ describe('column sizing', () => {
     expect(width).toBe(124)
   })
 
+  it('stops at the sample limit after exclusions, including blank formatted cells', () => {
+    let visited = 0
+    const input = {
+      column: { field: 'value' },
+      rows: Array.from({ length: 100000 }, (_, index) => index),
+      isExcludedRow: (row: number) => { visited += 1; return row % 10 === 0 },
+      formatCell: (row: number) => row === 1 ? null : String(row)
+    }
+    measureGridAutoColumnWidth({ ...input, sampleSize: 0 })
+    expect(visited).toBe(0)
+    measureGridAutoColumnWidth(input)
+    expect(visited).toBe(45)
+  })
+
   it('limits auto column width by sample size and min max bounds', () => {
     const column: ColumnDef = { field: 'name', header: 'Name' }
     const rows = [
@@ -299,6 +313,15 @@ describe('column sizing', () => {
       maxWidth: 120,
       padding: 20
     })).toBe(120)
+  })
+
+  it('leaves pinned cell colors and outlines to the active CSS state', () => {
+    for (const pinned of ['left', 'right'] as const) {
+      const cell = buildGridColumnStyle({ column: { field: 'name', pinned }, width: 90 })
+      expect(cell.backgroundColor).toBeUndefined()
+      expect(cell.background).toBeUndefined()
+      expect(cell.boxShadow).toBeUndefined()
+    }
   })
 
   it('builds pinned column styles for header, cell and footer sections', () => {
@@ -330,8 +353,7 @@ describe('column sizing', () => {
       position: 'sticky',
       right: '20px',
       zIndex: 20,
-      backgroundColor: 'var(--zan-grid-cell-bg, #ffffff)',
-      boxShadow: '-1px 0 0 var(--zan-grid-header-divider, #e5e7eb)'
+      '--zan-grid-pinned-divider': '-1px 0 0 var(--zan-grid-header-divider, #e5e7eb)'
     })
 
     expect(buildGridColumnStyle({

@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { isTopLayer } from 'zan-layer';
+import { handleSaveShortcut } from './forms/form-interaction';
 import { useEventListener } from '@vueuse/core';
 import {
   NButton,
@@ -1000,6 +1002,7 @@ function handleMinimapClick(ev: MouseEvent) {
 }
 
 async function handleSave() {
+  if (saving.value) return;
   saving.value = true;
   try {
     const payload = cloneGraph(graph.value);
@@ -1212,16 +1215,17 @@ function isEditableTarget(target: EventTarget | null): boolean {
 }
 
 useEventListener(window, 'keydown', (ev: KeyboardEvent) => {
-  if (ev.code === 'Space' && !isEditableTarget(ev.target)) {
+  if (ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) return;
+  if (isEditableTarget(ev.target) && !((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's')) return;
+  if (!stageRef.value?.offsetParent || !isTopLayer() || document.querySelector('.n-modal, .n-dialog, .n-drawer')) return;
+  if (ev.code === 'Space') {
     spaceHeld.value = true;
     return;
   }
   if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
-    ev.preventDefault();
-    void handleSave();
+    handleSaveShortcut(ev, handleSave);
     return;
   }
-  if (isEditableTarget(ev.target)) return;
   if (ev.key === 'Escape') {
     quickAddPopup.value = null;
     contextMenu.value = null;
@@ -1433,7 +1437,7 @@ const scenarioOptions = [
               top: `${grp.y}px`,
               width: `${grp.w}px`,
               height: grp.collapsed ? '42px' : `${grp.h}px`,
-              borderColor: selectedGroupId === grp.id ? 'rgb(var(--primary-color))' : grp.color || 'rgba(var(--primary-color), 0.32)'
+              borderColor: selectedGroupId === grp.id ? 'rgb(var(--primary-color))' : grp.color || 'rgb(var(--primary-color) / 0.32)'
             }"
             @contextmenu="openContextMenu($event, 'group', grp.id)"
           >
@@ -1702,7 +1706,7 @@ const scenarioOptions = [
               :width="minimapData.vpRect.w"
               :height="minimapData.vpRect.h"
               rx="2"
-              fill="rgba(var(--primary-color), 0.08)"
+              fill="rgb(var(--primary-color) / 0.08)"
               stroke="rgb(var(--primary-color))"
               stroke-width="1"
             />
@@ -1870,7 +1874,7 @@ const scenarioOptions = [
   min-height: 540px;
   border-radius: 10px;
   overflow: hidden;
-  border: 1px solid rgba(var(--base-text-color), 0.1);
+  border: 1px solid rgb(var(--base-text-color) / 0.1);
   background: rgb(var(--container-bg-color));
   color: rgb(var(--base-text-color));
 }
@@ -1883,7 +1887,7 @@ const scenarioOptions = [
   justify-content: space-between;
   gap: 12px;
   padding: 0 12px;
-  border-bottom: 1px solid rgba(var(--base-text-color), 0.09);
+  border-bottom: 1px solid rgb(var(--base-text-color) / 0.09);
   background: rgb(var(--container-bg-color));
 }
 
@@ -1902,8 +1906,8 @@ const scenarioOptions = [
 
 .wf-title-input:hover,
 .wf-title-input:focus {
-  border-color: rgba(var(--base-text-color), 0.16);
-  background: rgba(var(--base-text-color), 0.03);
+  border-color: rgb(var(--base-text-color) / 0.16);
+  background: rgb(var(--base-text-color) / 0.03);
 }
 
 .wf-body {
@@ -1918,7 +1922,7 @@ const scenarioOptions = [
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  border-right: 1px solid rgba(var(--base-text-color), 0.09);
+  border-right: 1px solid rgb(var(--base-text-color) / 0.09);
   background: rgb(var(--container-bg-color));
 }
 
@@ -1935,16 +1939,16 @@ const scenarioOptions = [
   gap: 9px;
   padding: 7px 9px;
   border-radius: 8px;
-  border: 1px solid rgba(var(--base-text-color), 0.09);
-  background: rgba(var(--base-text-color), 0.02);
+  border: 1px solid rgb(var(--base-text-color) / 0.09);
+  background: rgb(var(--base-text-color) / 0.02);
   color: rgb(var(--base-text-color));
   cursor: grab;
   transition: border-color 0.14s ease, background-color 0.14s ease, transform 0.12s ease;
 }
 
 .wf-palette-item:hover {
-  border-color: rgba(var(--primary-color), 0.42);
-  background: rgba(var(--primary-color), 0.06);
+  border-color: rgb(var(--primary-color) / 0.42);
+  background: rgb(var(--primary-color) / 0.06);
 }
 
 .wf-palette-item:active {
@@ -1966,7 +1970,7 @@ const scenarioOptions = [
   user-select: none;
   cursor: grab;
   background-color: rgb(var(--layout-bg-color));
-  background-image: radial-gradient(rgba(var(--base-text-color), 0.14) 1px, transparent 1px);
+  background-image: radial-gradient(rgb(var(--base-text-color) / 0.14) 1px, transparent 1px);
 }
 
 .wf-stage.is-panning {
@@ -1986,7 +1990,7 @@ const scenarioOptions = [
   position: absolute;
   border-radius: 12px;
   border: 1px dashed;
-  background: rgba(var(--primary-color), 0.04);
+  background: rgb(var(--primary-color) / 0.04);
   pointer-events: none;
 }
 
@@ -2040,7 +2044,7 @@ const scenarioOptions = [
 
 .wf-edge-label-bg {
   fill: rgb(var(--container-bg-color));
-  stroke: rgba(var(--base-text-color), 0.14);
+  stroke: rgb(var(--base-text-color) / 0.14);
   stroke-width: 1px;
 }
 
@@ -2061,7 +2065,7 @@ const scenarioOptions = [
 .wf-node {
   position: absolute;
   border-radius: 10px;
-  border: 1px solid rgba(var(--base-text-color), 0.12);
+  border: 1px solid rgb(var(--base-text-color) / 0.12);
   background: rgb(var(--container-bg-color));
   box-shadow: 0 2px 10px rgba(15, 23, 42, 0.06);
   cursor: move;
@@ -2076,7 +2080,7 @@ const scenarioOptions = [
 .wf-node.is-selected {
   border-color: rgb(var(--primary-color));
   box-shadow:
-    0 0 0 2px rgba(var(--primary-color), 0.24),
+    0 0 0 2px rgb(var(--primary-color) / 0.24),
     0 8px 24px rgba(15, 23, 42, 0.12);
 }
 
@@ -2094,7 +2098,7 @@ const scenarioOptions = [
   align-items: center;
   gap: 8px;
   padding: 0 10px 0 12px;
-  border-bottom: 1px solid rgba(var(--base-text-color), 0.07);
+  border-bottom: 1px solid rgb(var(--base-text-color) / 0.07);
   position: relative;
 }
 
@@ -2164,7 +2168,7 @@ const scenarioOptions = [
 .wf-port-row:hover .wf-port-dot,
 .wf-port-row.is-compatible .wf-port-dot {
   transform: scale(1.28);
-  box-shadow: 0 0 0 3px rgba(var(--primary-color), 0.22);
+  box-shadow: 0 0 0 3px rgb(var(--primary-color) / 0.22);
 }
 
 .wf-node-progress {
@@ -2172,7 +2176,7 @@ const scenarioOptions = [
   height: 4px;
   border-radius: 999px;
   overflow: hidden;
-  background: rgba(var(--base-text-color), 0.08);
+  background: rgb(var(--base-text-color) / 0.08);
 }
 
 .wf-node-progress-bar {
@@ -2185,14 +2189,14 @@ const scenarioOptions = [
   margin: 6px 10px 0;
   padding: 5px 8px;
   border-radius: 6px;
-  background: rgba(var(--base-text-color), 0.04);
-  border: 1px solid rgba(var(--base-text-color), 0.07);
+  background: rgb(var(--base-text-color) / 0.04);
+  border: 1px solid rgb(var(--base-text-color) / 0.07);
 }
 
 .wf-marquee {
   position: absolute;
   border: 1px solid rgb(var(--primary-color));
-  background: rgba(var(--primary-color), 0.1);
+  background: rgb(var(--primary-color) / 0.1);
   border-radius: 4px;
   pointer-events: none;
 }
@@ -2206,7 +2210,7 @@ const scenarioOptions = [
   gap: 10px;
   padding: 4px 8px;
   border-radius: 8px;
-  border: 1px solid rgba(var(--base-text-color), 0.1);
+  border: 1px solid rgb(var(--base-text-color) / 0.1);
   background: color-mix(in srgb, rgb(var(--container-bg-color)) 92%, transparent);
   backdrop-filter: blur(8px);
 }
@@ -2217,7 +2221,7 @@ const scenarioOptions = [
   bottom: 12px;
   padding: 4px;
   border-radius: 8px;
-  border: 1px solid rgba(var(--base-text-color), 0.12);
+  border: 1px solid rgb(var(--base-text-color) / 0.12);
   background: color-mix(in srgb, rgb(var(--container-bg-color)) 90%, transparent);
   backdrop-filter: blur(8px);
   cursor: pointer;
@@ -2228,7 +2232,7 @@ const scenarioOptions = [
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  border-left: 1px solid rgba(var(--base-text-color), 0.09);
+  border-left: 1px solid rgb(var(--base-text-color) / 0.09);
   background: rgb(var(--container-bg-color));
 }
 
@@ -2238,7 +2242,7 @@ const scenarioOptions = [
   align-items: center;
   justify-content: space-between;
   padding: 0 12px;
-  border-bottom: 1px solid rgba(var(--base-text-color), 0.08);
+  border-bottom: 1px solid rgb(var(--base-text-color) / 0.08);
 }
 
 .wf-inspector-body {
@@ -2270,7 +2274,7 @@ const scenarioOptions = [
 }
 
 .wf-group.is-selected {
-  box-shadow: 0 0 0 2px rgba(var(--primary-color), 0.25);
+  box-shadow: 0 0 0 2px rgb(var(--primary-color) / 0.25);
 }
 
 .wf-group-title {
@@ -2287,8 +2291,8 @@ const scenarioOptions = [
   height: 14px;
   cursor: nwse-resize;
   pointer-events: auto;
-  border-right: 2px solid rgba(var(--primary-color), 0.55);
-  border-bottom: 2px solid rgba(var(--primary-color), 0.55);
+  border-right: 2px solid rgb(var(--primary-color) / 0.55);
+  border-bottom: 2px solid rgb(var(--primary-color) / 0.55);
   border-radius: 0 0 6px 0;
 }
 
@@ -2330,7 +2334,7 @@ const scenarioOptions = [
   width: 218px;
   padding: 8px;
   border-radius: 9px;
-  border: 1px solid rgba(var(--base-text-color), 0.14);
+  border: 1px solid rgb(var(--base-text-color) / 0.14);
   background: rgb(var(--container-bg-color));
   box-shadow: 0 12px 28px rgba(0, 0, 0, 0.18);
 }
@@ -2361,7 +2365,7 @@ const scenarioOptions = [
 
 .wf-quick-item:hover,
 .wf-ctx-item:hover {
-  background: rgba(var(--primary-color), 0.1);
+  background: rgb(var(--primary-color) / 0.1);
 }
 
 .wf-ctx-item.is-danger {

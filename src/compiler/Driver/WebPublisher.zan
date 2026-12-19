@@ -9,9 +9,15 @@ namespace Zan.Compiler.Driver;
 
 // The Web target consumes the same view declaration as GUI AOT. Resolve the
 // declaration before Sema so the generated partial participates in normal
-// type checking, reachability and ARC. No desktop UI package is linked.
+// type checking, reachability and ARC. Only --web-canvas loads Zan.Gui controls.
 internal class WebPublisher {
     public string DirectoryPath;
+    public bool Pwa;
+    public bool Canvas;
+    public string Component;
+    public List<string> ModuleDirs;
+    private WebModulesBundle modules;
+    private WebPwa offline;
     private string host;
     private string htmlPath;
     private string cssPath;
@@ -26,9 +32,11 @@ internal class WebPublisher {
     private bool hasMain;
     private bool needsAsync;
 
-    public static void ProvideNamespaces(HashSet<string> names) {
-        names.Add("Zan.Gui");
-        names.Add("Zan.Gui.Widget");
+    public static void ProvideNamespaces(HashSet<string> names, bool canvas) {
+        if (!canvas) {
+            names.Add("Zan.Gui");
+            names.Add("Zan.Gui.Widget");
+        }
         names.Add("Zan.Gui.Markup");
         names.Add("Zan.Gui.Markup.Forms");
     }
@@ -50,7 +58,9 @@ internal class WebPublisher {
             }
             if (arena.ChildCount(node.B) == 0) { continue; }
             string baseName = names.Get(arena.GetNode(arena.GetChild(node.B, 0)).NameId);
-            if (baseName != "Form" && baseName != "Zan.Gui.Markup.Forms.Form") { continue; }
+            bool component = baseName == "WebComponent" || baseName == "Zan.Gui.Markup.Forms.WebComponent";
+            if (!component && baseName != "Form" && baseName != "Zan.Gui.Markup.Forms.Form") { continue; }
+            if (component != (this.Component != "")) { throw new Exception("WebComponent requires --web-component <tag>, Form requires a page build"); }
             if (this.viewId >= 0) { throw new Exception("web supports one Form per page"); }
             this.viewId = id;
             this.viewName = names.Get(node.NameId);
@@ -99,6 +109,8 @@ internal class WebPublisher {
         int fid = map.AddFile(path, text);
         Lexer lexer = new Lexer(fid, text, names, diag, target);
         if (this.needsAsync) { lexer.Define("WEB_ASYNC"); }
+        if (this.Canvas) { lexer.Define("WEB_CANVAS"); }
+        if (this.Component != "") { lexer.Define("WEB_COMPONENT"); }
         roots.Add(parser.ParseUnit(fid, lexer.Tokenize()));
     }
 
@@ -137,7 +149,8 @@ internal class WebPublisher {
             this.CheckDestination(this.DirectoryPath + "/app.wasm.o");
             this.CheckResource("app.css");
             this.CheckResource("zan-web.js");
-            if (Directory.Exists(this.assetDir)) { this.CollectAssets(this.assetDir); }
+            if (this.Component != "") { this.CheckDestination(this.DirectoryPath + "/component.html"); }
+            else if (Directory.Exists(this.assetDir)) { this.CollectAssets(this.assetDir); }
             this.cssPath = this.htmlPath.Substring(0, this.htmlPath.Length - 5) + ".css";
             this.css = File.Exists(this.cssPath) ? File.ReadAllText(this.cssPath) : "";
             this.host = RuntimeLocator.FindWasiSysroot() + "/web/";
@@ -145,18 +158,50 @@ internal class WebPublisher {
                 throw new Exception("missing Web runtime in " + this.host + " (rebuild cross_sysroots)");
             }
             string html = File.ReadAllText(this.htmlPath);
-            this.urls = new WebAssets(html, this.DirectoryPath);
+            if (this.ModuleDirs.Count > 0) {
+                this.modules = new WebModulesBundle(this.ModuleDirs, this.DirectoryPath);
+                if (!File.Exists(this.host + "zan-component.js") || (this.modules.Canvas && !File.Exists(this.host + "zan-canvas.js"))) {
+                    throw new Exception("missing WebComponent host, rebuild cross_sysroots");
+                }
+            }
+            this.urls = new WebAssets(this.modules == null ? html : html + this.modules.Fragments, this.DirectoryPath);
             for (int i = 0; i < this.assets.Count; i++) {
                 this.urls.Add("assets" + this.assets[i].Substring(this.assetDir.Length));
             }
+            string worker = this.DirectoryPath + "/zan-sw.js";
+            if (this.Pwa || (File.Exists(worker) && !File.IsReparsePoint(worker) && File.ReadAllText(worker).StartsWith(WebPwa.Marker()))) {
+                this.CheckDestination(worker);
+                this.offline = new WebPwa(this.DirectoryPath + "/", this.host, this.urls, this.Pwa);
+                if (this.Pwa) {
+                    this.CheckDestination(this.DirectoryPath + "/manifest.webmanifest");
+                    this.urls.Add("manifest.webmanifest");
+                    for (int i = 0; i < this.offline.Icons.Count; i++) {
+                        this.CheckDestination(this.DirectoryPath + "/" + this.offline.Icons[i]);
+                    }
+                }
+            }
             WebDocument doc = new WebDocument(arena, names, this.viewId, this.urls);
+            doc.Pwa = this.Pwa;
+            doc.Canvas = this.Canvas;
+            doc.Component = this.Component != "";
+            doc.Modules = this.modules;
             this.page = doc.Render(html, Path.GetFileName(this.cssPath));
+            if (this.Canvas && !doc.HasSurface) {
+                throw new Exception("--web-canvas requires a canvas with :surface bound to a WebCanvas field");
+            }
+            if (this.Pwa) { this.offline.Name = doc.Title == "" ? this.viewName : doc.Title; }
             if (this.page.Contains("data-zan-design")) {
                 this.css = File.ReadAllText(this.host + "zan-dom.css") + "\n" + this.css;
             }
             if (doc.HasRoutes) { this.css = this.css + "\n[data-zweb-inactive]{display:none!important}\n"; }
             string generated = doc.Source(this.viewName, this.viewNamespace, this.hasMain);
             this.needsAsync = doc.NeedsAsync;
+            if (this.Canvas) {
+                if (!File.Exists(this.host + "WebCanvas.zan") || !File.Exists(this.host + "zan-canvas.js")) {
+                    throw new Exception("missing Web Canvas host, rebuild cross_sysroots");
+                }
+                this.Inject(this.host + "WebCanvas.zan", File.ReadAllText(this.host + "WebCanvas.zan"), map, names, diag, target, parser, roots);
+            }
             this.Inject(this.host + "Form.zan", File.ReadAllText(this.host + "Form.zan"), map, names, diag, target, parser, roots);
             this.Inject("<web.generated.zan>", generated, map, names, diag, target, parser, roots);
         } catch (Exception e) {
@@ -172,13 +217,23 @@ internal class WebPublisher {
         result.Add(this.host + "Form.zan");
         result.Add(this.host + "zan-dom.js");
         result.Add(this.host + "zan-dom.css");
+        if (this.Canvas) {
+            result.Add(this.host + "WebCanvas.zan");
+            result.Add(this.host + "zan-canvas.js");
+        }
+        if (this.offline != null) { this.offline.Dependencies(result); }
+        if (this.modules != null) {
+            result.Add(this.host + "zan-component.js");
+            if (this.modules.Canvas && !this.Canvas) { result.Add(this.host + "zan-canvas.js"); }
+            for (int i = 0; i < this.modules.Inputs.Count; i++) { result.Add(this.modules.Inputs[i]); }
+        }
         for (int i = 0; i < this.assets.Count; i++) { result.Add(this.assets[i]); }
         return result;
     }
 
     // RFC 1952, zero mtime and no original filename for reproducible builds.
     // Refresh existing variants even on a debug rebuild into a published site.
-    private static void Gzip(string path, bool publish) {
+    internal static void Gzip(string path, bool publish) {
         string dest = path + ".gz";
         if (!publish && !File.Exists(dest)) { return; }
         byte[] data = File.ReadAllBytes(path);
@@ -198,6 +253,12 @@ internal class WebPublisher {
     public bool Publish(DiagEngine diag, bool publish) {
         try {
             string dir = this.DirectoryPath + "/";
+            if (this.Component != "") {
+                File.WriteAllText(dir + "app.css", this.css);
+                File.WriteAllText(dir + "component.html", WebModulesBundle.Header(this.Component, this.Canvas, this.urls) + this.page);
+                return true;
+            }
+            if (this.modules != null) { this.modules.Publish(dir, this.urls, publish); }
             for (int i = 0; i < this.assets.Count; i++) {
                 string src = this.assets[i];
                 string dest = dir + "assets" + src.Substring(this.assetDir.Length);
@@ -210,13 +271,21 @@ internal class WebPublisher {
                 Directory.CreateDirectory(Path.GetDirectoryName(dest));
                 File.Copy(src, dest);
             }
-            File.Copy(this.host + "zan-dom.js", dir + "zan-web.js");
+            if (this.Pwa || this.Canvas || this.modules != null) {
+                string js = File.ReadAllText(this.host + "zan-dom.js");
+                if (this.Canvas || (this.modules != null && this.modules.Canvas)) { js = js + "\n" + File.ReadAllText(this.host + "zan-canvas.js"); }
+                if (this.modules != null) { js = js + "\n" + File.ReadAllText(this.host + "zan-component.js"); }
+                if (this.Pwa) { js = js + this.offline.WriteManifest(); }
+                File.WriteAllText(dir + "zan-web.js", js);
+            }
+            else { File.Copy(this.host + "zan-dom.js", dir + "zan-web.js"); }
             File.WriteAllText(dir + "app.css", this.urls.Css(this.css));
             File.WriteAllText(dir + "index.html", this.urls.Html(this.page));
             WebPublisher.Gzip(dir + "app.wasm", publish);
             WebPublisher.Gzip(dir + "zan-web.js", publish);
             WebPublisher.Gzip(dir + "app.css", publish);
             WebPublisher.Gzip(dir + "index.html", publish);
+            if (this.offline != null) { this.offline.WriteWorker(this.assets, this.assetDir, this.modules); }
             return true;
         } catch (Exception e) {
             diag.Error("K0002", "web: " + e.Message, SourceSpan.Invalid());

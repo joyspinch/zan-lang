@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import {
   NAlert,
   NButton,
@@ -15,6 +15,9 @@ import {
 } from 'naive-ui';
 import { ZanNaiveFormRenderer, type ZanFormSchema } from 'zan-admin-form/naive';
 import 'zan-admin-form/style';
+import { useEventListener } from '@vueuse/core';
+import { isTopLayer } from 'zan-layer';
+import { handleSaveShortcut, mergeLiveValues, patchTabValues } from './forms/form-interaction';
 import { resolveCrudActionUrl } from '@/service/protocol';
 import { request } from '@/service/request';
 import {
@@ -22,7 +25,7 @@ import {
   cloneFormValue,
   normalizeFormConfig
 } from './forms/schema-adapter';
-import { applyDynamicFieldRules } from './forms/general-form-schema';
+import { applyDynamicFieldRules, collectAllSchemaFields } from './forms/general-form-schema';
 import { getFormWidgetRegistry } from './forms/widgets';
 
 interface PresetAction {
@@ -72,7 +75,11 @@ const loading = ref(false);
 const submitting = ref(false);
 const activeTab = ref('');
 const formValues = ref<Record<string, any>>({});
-const formRefMap = reactive<Record<string, any>>({});
+const formRefMap = new Map<string, InstanceType<typeof ZanNaiveFormRenderer>>();
+const readFailed = ref(false);
+const blocked = computed(() => loading.value || submitting.value || readFailed.value);
+let revision = 0;
+let readController: AbortController | undefined;
 const lastResult = ref<{ type: 'success' | 'error'; title: string; detail?: string } | null>(null);
 
 const promptState = reactive<{
@@ -140,7 +147,7 @@ function buildTabSchema(tab: FormTabSpec): ZanFormSchema {
     showInnerTitle ? tab.label : '',
     false
   );
-  const schema: ZanFormSchema = {
+  return {
     title: showInnerTitle ? tab.label : '',
     layout: {
       labelWidth: 140,
@@ -155,7 +162,20 @@ function buildTabSchema(tab: FormTabSpec): ZanFormSchema {
       }
     ]
   };
-  return applyDynamicFieldRules(schema, formValues.value);
+}
+
+const tabModels = computed(() => tabs.value.map(tab => {
+  const schema = buildTabSchema(tab);
+  const keys = new Set<string>(collectAllSchemaFields(schema)
+    .filter(field => field.field && field.component !== 'divider').map(field => field.field));
+  const resolved = computed(() => applyDynamicFieldRules(schema, formValues.value));
+  return { ...tab, keys, get schema() { return resolved.value; } };
+}));
+type TabModel = typeof tabModels.value[number];
+
+function updateTab(tab: TabModel, values: Record<string, unknown>) {
+  patchTabValues(formValues.value, tab.keys, values);
+  lastResult.value = null;
 }
 
 function hydrateInitialValues() {
@@ -174,35 +194,56 @@ function hydrateInitialValues() {
   formValues.value = next;
 }
 
-async function fetchLiveData() {
+async function fetchLiveData(afterSave = false, submitted?: Set<string>) {
   if (!dataUrl.value) return;
+  readController?.abort();
+  const controller = new AbortController();
+  readController = controller;
   loading.value = true;
   try {
     const url = resolveCrudActionUrl(props.apiObj, dataUrl.value);
-    const { data, error } = await request({ url, method: 'GET' });
-    if (!error && data && typeof data === 'object') {
-      formValues.value = { ...formValues.value, ...cloneFormValue(data as Record<string, any>) };
-    }
+    const { data, error } = await request({ url, method: 'GET', signal: controller.signal });
+    if (controller.signal.aborted) return;
+    if (error || !data || typeof data !== 'object') throw new Error('读取配置失败');
+    formValues.value = mergeLiveValues(formValues.value, data as Record<string, unknown>, submitted);
+    readFailed.value = false;
+  } catch {
+    if (controller.signal.aborted) return;
+    if (afterSave) message.warning('保存成功，未能刷新数据，已保留当前输入');
+    else readFailed.value = true;
   } finally {
-    loading.value = false;
+    if (!controller.signal.aborted) loading.value = false;
   }
 }
 
 watch(
-  () => props.conf,
-  async () => {
+  [() => props.conf, () => props.apiObj],
+  () => {
+    revision++;
+    readController?.abort();
+    loading.value = false;
+    submitting.value = false;
+    readFailed.value = false;
+    promptState.visible = false;
+    promptState.busy = false;
+    promptState.action = null;
+    promptState.value = '';
+    lastResult.value = null;
     hydrateInitialValues();
-    if (!activeTab.value || !tabs.value.some(t => t.key === activeTab.value)) {
-      activeTab.value = tabs.value[0]?.key || 'default';
-    }
-    await fetchLiveData();
+    if (!tabs.value.some(t => t.key === activeTab.value)) activeTab.value = tabs.value[0]?.key || 'default';
+    void fetchLiveData();
   },
   { immediate: true }
 );
 
-function setTabFormRef(key: string, el: any) {
-  if (el) formRefMap[key] = el;
-  else delete formRefMap[key];
+onBeforeUnmount(() => {
+  revision++;
+  readController?.abort();
+});
+
+function setTabFormRef(key: string, el: InstanceType<typeof ZanNaiveFormRenderer> | null) {
+  if (el) formRefMap.set(key, el);
+  else formRefMap.delete(key);
 }
 
 function applyPreset(preset: PresetAction) {
@@ -213,31 +254,29 @@ function applyPreset(preset: PresetAction) {
   message.info(`已填充「${preset.label}」预设参数，请填写密钥后保存`);
 }
 
-async function submitTab(tab: FormTabSpec) {
-  if (tab.hideSubmit || submitting.value) return;
+async function submitTab(tab: TabModel) {
+  if (tab.hideSubmit || blocked.value || promptState.visible) return;
+  const currentRevision = revision;
+  const all = Boolean(props.conf?.submitAllTabs);
+  const payload = all ? { ...formValues.value } : {};
+  lastResult.value = null;
+  for (const group of all ? tabModels.value : [tab]) {
+    const values = formRefMap.get(group.key)?.validate();
+    if (!values) {
+      activeTab.value = group.key;
+      return;
+    }
+    patchTabValues(payload, group.keys, values);
+  }
   submitting.value = true;
   try {
-    const form = formRefMap[tab.key];
-    const valid = form?.submitForm ? await form.submitForm() : await form?.validate?.();
-    if (valid === false) return;
-
-    const fields = new Set(tab.formItems.map((it: any) => String(it?.field || '')).filter(Boolean));
-    const payload: Record<string, any> = {};
-    const allValues = formValues.value || {};
-    if (props.conf?.submitAllTabs) {
-      Object.assign(payload, allValues);
-    } else {
-      for (const k of fields) {
-        if (k in allValues) payload[k] = allValues[k];
-      }
-    }
-    lastResult.value = null;
     const url = resolveCrudActionUrl(props.apiObj, tab.submitUrl || defaultSubmitUrl.value);
     const { data, error, response } = await request({
       url,
       method: 'POST',
       data: payload
     });
+    if (revision !== currentRevision) return;
     if (!error) {
       const msg = (response?.data as any)?.msg || '已保存';
       message.success(msg);
@@ -247,42 +286,50 @@ async function submitTab(tab: FormTabSpec) {
       }
       lastResult.value = { type: 'success', title: msg, detail };
       if (tab.resetAfterSubmit) {
-        for (const k of fields) {
+        for (const k of tab.keys) {
           formValues.value[k] = '';
         }
       } else {
-        await fetchLiveData();
+        await fetchLiveData(true, all ? undefined : tab.keys);
       }
     } else {
       const errMsg = (error as any)?.response?.data?.msg || (error as any)?.message || '执行失败';
       lastResult.value = { type: 'error', title: errMsg };
     }
+  } catch {
+    if (revision === currentRevision) lastResult.value = { type: 'error', title: '保存失败，请重试' };
   } finally {
-    submitting.value = false;
+    if (revision === currentRevision) submitting.value = false;
   }
 }
 
 async function runExtraAction(action: ExtraAction) {
+  if (blocked.value) return;
   if (action.promptField) {
     promptState.action = action;
     promptState.value = '';
     promptState.visible = true;
     return;
   }
-  const url = resolveCrudActionUrl(props.apiObj, action.url);
-  const { error, response } = await request({ url, method: 'POST', data: {} });
-  if (!error) {
-    message.success((response?.data as any)?.msg || '操作已完成');
+  const currentRevision = revision;
+  submitting.value = true;
+  try {
+    const url = resolveCrudActionUrl(props.apiObj, action.url);
+    const { error, response } = await request({ url, method: 'POST', data: {} });
+    if (currentRevision === revision && !error) message.success((response?.data as any)?.msg || '操作已完成');
+  } finally {
+    if (currentRevision === revision) submitting.value = false;
   }
 }
 
 async function confirmPromptAction() {
   const action = promptState.action;
-  if (!action || !action.promptField) return;
+  if (blocked.value || promptState.busy || !action?.promptField) return false;
   if (!promptState.value.trim()) {
     message.warning(`请填写${action.promptLabel || '内容'}`);
-    return;
+    return false;
   }
+  const currentRevision = revision;
   promptState.busy = true;
   try {
     const url = resolveCrudActionUrl(props.apiObj, action.url);
@@ -291,12 +338,13 @@ async function confirmPromptAction() {
       method: 'POST',
       data: { [action.promptField]: promptState.value.trim() }
     });
-    if (!error) {
+    if (!error && revision === currentRevision) {
       message.success((response?.data as any)?.msg || '执行成功');
       promptState.visible = false;
     }
+    return false;
   } finally {
-    promptState.busy = false;
+    if (revision === currentRevision) promptState.busy = false;
   }
 }
 
@@ -310,24 +358,11 @@ function mapTagType(tone?: string): 'default' | 'primary' | 'info' | 'success' |
 
 const rootRef = ref<HTMLElement | null>(null);
 
-function handleGlobalKeydown(e: KeyboardEvent) {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
-    if (!rootRef.value || rootRef.value.offsetParent === null) return;
-    const activeEl = document.activeElement as HTMLElement | null;
-    if (activeEl && activeEl.closest('.n-modal')) return;
-    const currentTab = tabs.value.find(t => t.key === activeTab.value) || tabs.value[0];
-    if (!currentTab || currentTab.hideSubmit || submitting.value || e.isComposing || e.repeat || promptState.visible) return;
-    e.preventDefault();
-    submitTab(currentTab);
-  }
-}
-
-onMounted(() => {
-  window.addEventListener('keydown', handleGlobalKeydown);
-});
-
-onBeforeUnmount(() => {
-  window.removeEventListener('keydown', handleGlobalKeydown);
+useEventListener(window, 'keydown', (event: KeyboardEvent) => {
+  if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 's') return;
+  if (!rootRef.value?.offsetParent || promptState.visible || !isTopLayer() || document.querySelector('.n-modal, .n-dialog, .n-drawer')) return;
+  const current = tabModels.value.find(tab => tab.key === activeTab.value);
+  if (current && !current.hideSubmit) handleSaveShortcut(event, () => submitTab(current));
 });
 </script>
 
@@ -355,16 +390,20 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="form-page-body">
-          <NEmpty v-if="!tabs.length" description="暂无配置项" />
+          <NAlert v-if="readFailed" type="error" title="读取配置失败">
+            <NButton :loading="loading" @click="fetchLiveData()">重新加载</NButton>
+          </NAlert>
+          <NEmpty v-else-if="!tabs.length" description="暂无配置项" />
           <NTabs v-else v-model:value="activeTab" type="line" animated @update:value="lastResult = null">
-            <NTabPane v-for="tab in tabs" :key="tab.key" :name="tab.key" :tab="tab.label">
+            <NTabPane v-for="tab in tabModels" :key="tab.key" :name="tab.key" :tab="tab.label"
+              :display-directive="conf.submitAllTabs ? 'show' : 'if'">
               <div class="h-full flex flex-col">
                 <div class="form-scroll flex flex-col gap-4 pt-2">
                   <NAlert v-if="tab.description" type="info" :show-icon="false">
                     {{ tab.description }}
                   </NAlert>
 
-                  <div v-if="tab.presets?.length" class="flex flex-wrap items-center gap-2 rounded bg-black/3 p-2.5 dark:bg-white/5">
+                  <div v-if="tab.presets?.length" class="flex flex-wrap items-center gap-2 rounded p-2.5 preset-bar">
                     <span class="text-xs font-medium opacity-70">官方预设：</span>
                     <NButton
                       v-for="(preset, pIdx) in tab.presets"
@@ -372,6 +411,7 @@ onBeforeUnmount(() => {
                       size="tiny"
                       secondary
                       type="primary"
+                      :disabled="blocked"
                       @click="applyPreset(preset)"
                     >
                       {{ preset.label }}
@@ -380,10 +420,13 @@ onBeforeUnmount(() => {
 
                   <ZanNaiveFormRenderer
                     :ref="(el: any) => setTabFormRef(tab.key, el)"
-                    v-model="formValues"
-                    :schema="buildTabSchema(tab)"
+                    :model-value="formValues"
+                    :schema="tab.schema"
+                    :disabled="blocked"
+                    validation-locale="zh-CN"
                     :custom-components="zanFormWidgets"
                     :show-actions="false"
+                    @update:model-value="updateTab(tab, $event)"
                   />
 
                   <NAlert
@@ -404,6 +447,7 @@ onBeforeUnmount(() => {
                       size="small"
                       secondary
                       :type="act.type || 'info'"
+                      :disabled="blocked"
                       @click="runExtraAction(act)"
                     >
                       {{ act.label }}
@@ -411,7 +455,7 @@ onBeforeUnmount(() => {
                   </NSpace>
                   <div v-if="!tab.hideSubmit" class="ml-auto flex items-center gap-3">
                     <span class="zan-kbd lt-sm:hidden">Ctrl / ⌘ S</span>
-                    <NButton type="primary" :loading="submitting" @click="submitTab(tab)">
+                    <NButton type="primary" :loading="submitting" :disabled="blocked" @click="submitTab(tab)">
                       {{ tab.submitLabel || '保存' }}
                     </NButton>
                   </div>
@@ -430,6 +474,10 @@ onBeforeUnmount(() => {
       :positive-text="'确定'"
       :negative-text="'取消'"
       :loading="promptState.busy"
+      :close-on-esc="!promptState.busy"
+      :mask-closable="!promptState.busy"
+      :closable="!promptState.busy"
+      :negative-button-props="{ disabled: promptState.busy }"
       @positive-click="confirmPromptAction"
     >
       <div class="flex flex-col gap-2 py-2">
@@ -437,7 +485,8 @@ onBeforeUnmount(() => {
         <NInput
           v-model:value="promptState.value"
           :placeholder="promptState.action?.promptPlaceholder || ''"
-          @keyup.enter="confirmPromptAction"
+          :disabled="promptState.busy"
+          @keydown.enter="!$event.isComposing && !$event.repeat && confirmPromptAction()"
         />
       </div>
     </NModal>
@@ -445,6 +494,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.preset-bar { background: color-mix(in srgb, var(--zan-ink) 4%, var(--zan-surface)); }
 .form-actions {
   background: var(--zan-surface);
   padding-block: 12px;

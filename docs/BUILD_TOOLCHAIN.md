@@ -50,7 +50,7 @@ macOS/Linux 可用 `cmake --build build --target pure_zan_runtime` 或 `scripts/
 
 ## SDK 的 Web 发布验收
 
-用户发布网页的步骤见[计数器指南](../examples/web_counter/README.md)。维护 SDK 时，改动 `toolchain/wasm32/web/` 后运行 `pwsh -File scripts/build.ps1 -Target cross_sysroots`，在 Linux 或 macOS 可用 `cmake --build build --target cross_sysroots`。Windows 暂存前会检查 WASI 库及 `Form.zan`、`zan-dom.js`、`zan-dom.css`，旧宿主会被拒绝。单独验证 `--target wasm32` 无法覆盖 DOM 事件。
+用户发布网页的步骤见[计数器指南](../examples/web_counter/README.md)。维护 SDK 时，改动 `toolchain/wasm32/web/` 后运行 `pwsh -File scripts/build.ps1 -Sdk -Target cross_sysroots`，在 Linux 或 macOS 可用 `cmake --build build --target cross_sysroots`。Windows 暂存前会检查 WASI 库及 `Form.zan`、`zan-dom.js`、`zan-dom.css`、`WebCanvas.zan`、`zan-canvas.js`、`zan-sw.js` 和默认 PNG 图标，旧宿主会被拒绝。单独验证 `--target wasm32` 无法覆盖 DOM 事件。
 
 `.github/workflows/release.yml` 在上传前用 `sdk_windows_archive.py consume` 或 `sdk_stage_manifest.py consume-archive` 加 `--web` 验收最终压缩包。验收机需安装 Node.js 20 或更高版本。检查结果保存在 `build/test-out/release-sdk-consumption/web.json`，成功时 `sdk-consumption.json` 记录日志与 WASM 摘要。Node 只用于测试。
 
@@ -71,7 +71,10 @@ node tests/wasm32/web_sdk.mjs <SDK根目录> _scratch/web-sdk-check
 ```
 
 该测试从包内编译 `examples/web_counter`，检查依赖清单没有引用包外文件，按实际文件的 SHA-256 核对 CSS、JS、WASM 与图片的版本参数，再用模拟 DOM 执行生成的 JS 和 WASM，验证点击、中文输入和禁用状态。Windows 还会从独立项目通过 MCP 读取示例。
-同时从包内发布 `templates/web/web-orders`，逐字节校验四个 gzip 副本。Windows 执行 `zan_example` 的 `web-orders` 主题并核对模板内容。浏览器矩阵覆盖 gzip 响应、流式实例化、缺少流式 API、错误 MIME、子目录深链接、刷新、前进后退及订单操作。
+`web_sdk.mjs` 还从包内发布[今日阅读](../examples/web_canvas/README.md)，核对 `--web-canvas` 专用宿主、依赖和 `zan_present` 导出。`web_browsers.cjs` 验证进度环像素、高分屏缩放、隐藏恢复、离线重开及 Canvas 不可用时的 DOM 交互。
+
+[阅读手账](../examples/web_components/README.md) 先用 `--web-component` 编译组件，再用 `--web-module` 发布父页面。SDK 验收检查 `zan-component.js`、组件依赖、模块资源和 `web-components` 示例。`web_browsers.cjs` 调用 `web_components.cjs` 验证首屏零模块请求、损坏重试、实例隔离、卸载重挂和按需离线缓存。
+同时从包内用 `--target web --publish --pwa` 发布 `templates/web/web-orders`，检查离线宿主、安装清单、图标、依赖和四个 gzip 副本。Windows 执行 `zan_example` 的 `web-orders` 主题并核对模板内容。浏览器矩阵覆盖 gzip 响应、流式实例化、缺少流式 API、错误 MIME、子目录深链接、刷新、前进后退及订单操作。`web_browsers.cjs` 还会调用 `web_pwa.cjs` 检查离线启动、损坏更新、版本激活、同源隔离与注销，Chrome 和 Edge 通过临时普通用户配置检查安装条件。
 
 验收还会提取包内示例指南中的 HTML 和 Zan 代码块，生成临时页面，用 SDK 编译并执行异步 GET 和列表更新。仓库内的 `case_zanc2_web_dom` 另验增量读取次数、输入法、列表节点复用、请求乱序完成和失败分支。正式上线前仍应通过 HTTP(S) 在目标浏览器验证加载和布局，检查 CDN 转发并区分完整的查询串。
 

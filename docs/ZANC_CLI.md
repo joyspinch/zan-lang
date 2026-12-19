@@ -580,7 +580,36 @@ python -m http.server 8080 --bind 127.0.0.1 --directory dist/web
 - `@click="Save"` 等事件连接同一视图类中的无参或单 `string` 参数方法。支持 `click`、`dblclick`、`input`、`change`、`submit`、`focus`、`blur`、`keydown` 和 `keyup`。参数优先取 `data-arg`，否则取按键名称或控件值。输入框回车也触发 `@submit`。事件按编号分派，开发者无需写 JS。
 - `bind="name"` 读写 `string`、`int`、`double`、`bool` 字段。支持原生文本框、选择框、复选框、滑块和 Zan `checkbox`、`switch`、`radio-group`（`data-options` 用 `|` 分隔，绑定选项序号）。单向绑定支持 `:text`、`:class`、`:visible`、`:disabled`、`:checked`、`:value`。支持用作 Zan 标识符的元素 ID 进行 `.Text` 和 `.Visible` 赋值。字符串写入 `textContent` 或 `value`。动态绑定在加载和事件处理后同步，首屏文字请直接写在 HTML 中。
 - `--check-only` 检查视图与事件绑定。`--emit-deps <path>` 包含模板、CSS、资产和 Web 宿主。`web` 使用内置 WASI 工具链生成浏览器模块，`-c`、非可执行文件输出、自定义 sysroot、`--linker clang` 和 `--check-leaks` 不适用。
-- 当前支持单个声明式表单、浏览器异步请求、文本和对象列表。任意动态建树、多窗口、完整桌面控件和 CSS 方言、原生文件系统、后台线程及 3D 渲染不在此目标的支持范围。依赖 Zan.Gui 绘制和游戏循环的应用继续使用 `--target wasm32` 及其 Canvas 宿主。
+- 当前支持单个声明式表单、浏览器异步请求、文本和对象列表。任意动态建树、多窗口、完整桌面控件和 CSS 方言、原生文件系统、后台线程及 3D 渲染不在此目标的支持范围。需要整页 GUI 主循环或游戏循环的应用继续使用 `--target wasm32` 及其 Canvas 宿主。
+
+#### 可复用组件和按需加载
+
+```powershell
+build/zanc examples/web_components/Tracker.zan --auto-stdlib --target web --publish --web-component book-tracker -o build/tracker
+build/zanc examples/web_components/Board.zan --auto-stdlib --target web --publish --web-module build/tracker --pwa -o dist/web-components
+```
+
+- `--web-component <tag>` 编译一个 `WebComponent` 和同名 HTML 片段，定义 `WEB_COMPONENT`。标签使用含连字符的小写自定义元素名，例如 `book-tracker`。输出为 `component.html`、`app.css` 和 `app.wasm`。可加 `--web-canvas`。路由、资源目录、`--pwa` 和 `--web-module` 由父页面管理。
+- `--web-module <dir>` 每次引入一个可信组件目录，可重复指定，标签须唯一。`--check-only` 也会核对 CSS 与 WASM 摘要。`--emit-deps` 记录组件三件文件和专用宿主。页面嵌入模板并按标签发布 `modules/<tag>/app.css` 和 `app.wasm`，发布模式生成 gzip 副本。不要使用 `<base>`。
+- `param-step="5"` 传常量，`:param-title="title"` 绑定标量字段。组件先收到 `OnParameter(name, value)`，再执行 `OnMount()`。参数值均为字符串。`Emit(message)` 通过 `@message` 回传。每次从 DOM 移除已挂载的组件都会执行 `OnUnmount()`。同一标签共享编译结果，每个实例有独立内存和 Shadow DOM。
+- 默认立即加载，`loading="lazy"` 等待进入视口，`loading="manual"` 等待点击 `data-zan-load` 或调用 `load()`。下载失败后可重试。浏览器需支持自定义元素和 Shadow DOM。完整示例与离线验收见[阅读手账](../examples/web_components/README.md)。
+
+#### 局部 Canvas 控件
+
+```powershell
+build/zanc examples/web_canvas/Reading.zan --auto-stdlib --target web --web-canvas --publish -o dist/web-canvas
+```
+
+`--web-canvas` 只用于 `--target web`，可与 `--pwa` 组合。它定义 `WEB_CANVAS` 和 `ZAN_GUI_CPU_ONLY`，
+允许加载 `Zan.Gui` 标准控件，并把呈现代码合入同一份 JS 和 WASM。普通网页可省略此选项以减小下载量。
+[今日阅读](../examples/web_canvas/README.md) 展示如何在原生滑块和数字旁嵌入 `Progress.Ring()`。
+
+- 在模板外使用 `<canvas :surface="ring" aria-hidden="true"></canvas>`，每个画布单独绑定一个 `WebCanvas` 字段。
+  在 `OnLoad()` 中用 `new WebCanvas(control)` 初始化，在 CSS 中指定宽高。事件、键盘和等价文字放在 DOM 中。
+- 更新控件后用 `Invalidate()` 合并到下一帧。`Animate(this.Tick)` 接受 `bool Tick(int elapsedMs)`，首帧为 0，
+  后续间隔上限为 100 毫秒，返回 `false` 时停止，传 `null` 取消。帧回调只更新控件，不触发 DOM 同步。
+- 浏览器主线程用 CPU 呈现。设备像素比上限 4，逻辑尺寸和位图均限制单边 4096，位图最多 4194304 像素。
+  超限或缺少 Canvas 2D 时该画布标记 `data-zan-canvas="error"`，表单保持可用。支持可见性观察的浏览器会暂停离屏动画。
 
 #### 静态站点路由和传输
 
@@ -596,6 +625,24 @@ python -m http.server 8080 --bind 127.0.0.1 --directory dist/web
 配置静态服务器按 `Accept-Encoding` 协商，压缩响应保留原 MIME 并设置 `Content-Encoding: gzip`，
 两种响应都设置 `Vary: Accept-Encoding`。`application/wasm` 支持边下载边编译，流式 API 缺失或
 MIME 不符时从同一响应读取字节。无需浏览器直接请求 `.gz`。
+
+#### PWA 离线发布和安装
+
+```powershell
+build/zanc templates/web/web-orders/src/Orders.zan --auto-stdlib --target web --publish --pwa -o dist/orders-pwa
+python -m http.server 8080 --bind 127.0.0.1 --directory dist/orders-pwa
+```
+
+`--pwa` 要求 Web 发布模式。默认静态页面不会注册 Service Worker。启用后发布器生成
+`manifest.webmanifest`、`zan-sw.js` 和两张默认 PNG，安装名称取页面 `<title>` 或视图类名。
+可在 HTML 旁的 `assets/` 放 `icon-192.png` 和 `icon-512.png` 分别替换默认图标，使用对应边长的正方形 PNG。
+不要在页面中另设 `<base>` 或重复声明 manifest。应用的身份和作用域都是部署目录，启动地址为 `./index.html`。
+
+- 在线访问一次 HTTPS 站点或本机回环地址。等 Service Worker 激活后，目录首页和 `index.html` 及其 `#` 路由可离线打开。安装入口由浏览器和系统提供。禁用 Service Worker 时仍可在线使用普通页面。浏览器清理站点数据后需要联网重新缓存。
+- 缓存包含四个入口文件、清单、图标及本次发布的全部 `assets/`，按目录和版本隔离。大文件会增加首次安装流量和空间。外链、业务接口、POST、Range 和自定义查询串不在预缓存范围。离线提交和后端同步由应用实现。
+- 整套文件一起部署。`zan-sw.js` 使用 JavaScript MIME 和 `Cache-Control: no-cache`，清单使用 `application/manifest+json`。不要让 CDN 改写文件内容或丢弃版本参数。浏览器检测到更新后逐个校验解压后的 SHA-256。下载或校验失败会保留旧版，成功后关闭所有旧页面和已安装应用窗口，再打开使用新版。
+- 安装时跳过 `modules/`。Service Worker 接管页面后，模块 CSS 和 WASM 首次联网请求时逐个校验摘要并缓存，成功后可离线重开。更新版本后需重新加载所需模块。
+- 撤销离线功能时，在上一次 PWA 输出目录中去掉 `--pwa` 重新发布，连同生成的注销脚本 `zan-sw.js` 一起上线并保留在原 URL，供回访用户更新。仅删除脚本可能使旧缓存继续生效。注销只清理该应用的离线缓存，保留本机业务数据。
 
 #### 浏览器存储
 

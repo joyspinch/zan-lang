@@ -309,6 +309,8 @@ export interface GridBatchEditResult {
   changes: GridEditChange[]
 }
 
+export type GridColumnLayout = Pick<ColumnDef, 'field' | 'width' | 'hide' | 'pinned'>
+
 export interface GridState {
   columns: Array<Pick<ColumnDef, 'field' | 'width' | 'hide' | 'pinned' | 'aggFunc' | 'aggFormula' | 'conditionalFormat'>>
   sortModel: SortModelItem[]
@@ -479,6 +481,7 @@ export interface GridApi {
 
 export interface GridProps {
   columns: ColumnDef[]
+  columnLayout?: GridColumnLayout[]
   rows: any[]
   pinnedTopRowData?: any[]
   pinnedBottomRowData?: any[]
@@ -521,6 +524,7 @@ export interface GridProps {
 }
 
 export interface GridEmits {
+  columnLayoutChange: [layout: GridColumnLayout[]]
   rowClick: [data: any, event: MouseEvent]
   cellClick: [data: any, column: ColumnDef, event: MouseEvent]
   selectionChange: [selectedRows: any[]]

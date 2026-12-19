@@ -3,6 +3,19 @@ import { buildChartModel } from './model'
 import { renderChartSvg } from './renderSvg'
 
 describe('renderChartSvg', () => {
+  it('enables the displayed zoom handles by default and honors explicit opt-out', () => {
+    const options = {
+      type: 'bar' as const, categoryField: 'name', series: [{ field: 'total' }],
+      data: [{ name: 'A', total: 12 }, { name: 'B', total: 14 }]
+    }
+    const model = buildChartModel(options)
+    expect(model.enableZoom).toBe(true)
+    expect(renderChartSvg(model)).toContain('zan-chart-brush-handle-left')
+    const disabled = buildChartModel({ ...options, enableZoom: false })
+    expect(disabled.enableZoom).toBe(false)
+    expect(renderChartSvg(disabled)).not.toContain('zan-chart-brush-handle-left')
+  })
+
   it('renders bar chart svg with rects', () => {
     const model = buildChartModel({
       type: 'bar',

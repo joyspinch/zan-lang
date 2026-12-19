@@ -1,0 +1,32 @@
+import { describe, expect, it, vi } from 'vitest'
+import { useGridRangeClipboard, type UseGridRangeClipboardOptions } from './useGridRangeClipboard'
+
+describe('grid mouse selection', () => {
+  it('preserves ordinary and Ctrl clicks and suppresses clicks only after crossing cells', () => {
+    const grid = useGridRangeClipboard({
+      getRenderColumns: () => [{ field: 'name' }],
+      getIsColumnResizing: () => false,
+      getIsEditing: () => false,
+      emitRangeSelectionChange: vi.fn()
+    } as unknown as UseGridRangeClipboardOptions)
+    const start = (ctrlKey: boolean) => grid.beginCellRangeSelection({}, 0, 'name', {
+      button: 0, ctrlKey, preventDefault: vi.fn()
+    } as unknown as MouseEvent)
+    vi.stubGlobal('window', { setTimeout: vi.fn() })
+    try {
+      for (const ctrlKey of [false, true]) {
+        start(ctrlKey)
+        grid.extendCellRangeSelection(0, 'name')
+        grid.finalizeCellRangeSelection()
+        expect(grid.suppressNextCellClickAfterRangeDrag.value).toBe(false)
+      }
+      start(false)
+      grid.extendCellRangeSelection(2, 'name')
+      grid.finalizeCellRangeSelection()
+      expect(grid.suppressNextCellClickAfterRangeDrag.value).toBe(true)
+      expect(grid.cellRangeSelection.value?.endRowIndex).toBe(2)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+})

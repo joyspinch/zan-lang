@@ -235,7 +235,7 @@ export const useTaskStore = defineStore('task', () => {
     if (!layerId) return;
     try {
       const { layer } = await import('@/plugins/layer');
-      layer.close(layerId);
+      layer.requestClose(layerId);
     } catch {
       // ignore already closed
     }

@@ -57,15 +57,19 @@ async function instantiate(bytes) {
     proc_exit(code) { throw new Error(`Zan exited with status ${code}`); },
   };
   const imports = {wasi_snapshot_preview1: wasi};
+  if (typeof webCanvas === 'function') {
+    // Offscreen controls may probe for fonts. No host filesystem is mounted.
+    wasi.fd_readdir = wasi.path_filestat_get = wasi.path_readlink = badFd;
+  }
   // Decide before consuming the body. Generic static hosts often send
   // octet-stream. A real compile/link error must not cause a second startup.
   const response = typeof bytes.arrayBuffer === 'function';
   const stream = response && typeof WebAssembly.instantiateStreaming === 'function' &&
     bytes.headers.get('content-type')?.toLowerCase() === 'application/wasm';
-  const {instance} = stream
+  const result = stream
     ? await WebAssembly.instantiateStreaming(bytes, imports)
     : await WebAssembly.instantiate(response ? await bytes.arrayBuffer() : bytes, imports);
-  app = instance.exports;
+  app = (result.instance || result).exports;
   const code = app.main(0, 0);
   if (code !== 0 || app.zan_length() === -2) throw new Error('Zan Main did not show a Form');
   return app;
@@ -79,7 +83,8 @@ function valueOf(el) {
 
 function update(el, prop, value) {
   const flag = value.toLowerCase() === 'true';
-  if (prop === 'visible' || prop === 'element-visible') el.hidden = !flag;
+  if (prop.startsWith('param-')) el.setAttribute(prop, value);
+  else if (prop === 'visible' || prop === 'element-visible') el.hidden = !flag;
   else if (prop === 'disabled' || prop === 'checked') el[prop] = flag;
   else if (prop === 'class') el.setAttribute('class', value);
   else if (prop === 'text') el.textContent = value;
@@ -140,7 +145,7 @@ function repeat(template, invoke) {
           el.addEventListener(type, e => {
             if (e.isComposing) return;
             if (type === 'submit') e.preventDefault();
-            invoke(Number(value), el.getAttribute('data-arg') ?? key);
+            invoke(Number(value), type === 'message' ? e.detail : el.getAttribute('data-arg') ?? key);
           });
         }
       }
@@ -187,8 +192,15 @@ function repeat(template, invoke) {
   };
 }
 
-function requests(complete) {
+function requests(complete, scope) {
   const pending = new Map();
+  scope?.cleanup.push(() => {
+    for (const item of pending.values()) {
+      clearTimeout(item.timer);
+      item.controller.abort();
+    }
+    pending.clear();
+  });
   function finish(slot, status, body) {
     const request = pending.get(slot);
     if (!request) return;
@@ -231,9 +243,10 @@ function requests(complete) {
 
 // Keep independent deployments on the same origin separate. Never probe a
 // storage getter at boot: privacy policies can make even the getter throw.
-function storage(view, complete) {
+function storage(view, complete, scope) {
   const values = new Map();
   let database;
+  scope?.cleanup.push(() => database?.then(db => db.close(), () => {}));
   function open(name) {
     if (database) return database;
     database = new Promise((resolve, reject) => {
@@ -329,7 +342,7 @@ function router(view, panels, links, notify) {
   sync();
 }
 
-export async function mount(root, bytes) {
+export async function mount(root, bytes, scope) {
   const edited = new WeakSet();
   const remember = e => {
     edited.add(e.target);
@@ -339,10 +352,14 @@ export async function mount(root, bytes) {
   root.addEventListener('input', remember, true);
   let app;
   try {
-    app = await instantiate(await bytes);
+    const source = await bytes;
+    if (scope?.dead) return;
+    app = await instantiate(source);
   } finally {
     root.removeEventListener('input', remember, true);
   }
+  if (scope?.dead) return;
+  const view = root.defaultView || root.ownerDocument?.defaultView;
   const bindings = new Map();
   const inputs = new Map();
   const events = new Map();
@@ -362,16 +379,18 @@ export async function mount(root, bytes) {
     app.zan_dispatch(slot, data.length, status);
   };
   const invoke = (slot, text, status) => {
+    if (scope?.dead) return;
     dispatch(slot, text, status);
     render();
   };
-  const request = requests(invoke);
-  const store = storage(root.defaultView, invoke);
+  const request = requests(invoke, scope);
+  const store = storage(view, invoke, scope);
   const repeats = new Map();
   const panels = new Map(), links = new Map();
   let onRoute = false;
   let timer;
   function render() {
+    if (scope?.dead) return;
     clearTimeout(timer);
     for (let slot; (slot = app.zan_next()) !== 0;) {
       const ptr = app.zan_read();
@@ -380,7 +399,8 @@ export async function mount(root, bytes) {
       if (slot < 0) {
         const code = app.zan_row();
         if (code === -8) timer = setTimeout(render, Math.min(Number(value), 2147483647));
-        else if (code === -9) root.defaultView.location.hash = '#' + value;
+        else if (code === -9) view.location.hash = '#' + value;
+        else if (code === -17) scope?.emit(value);
         else if (code <= -10 && code >= -16) store(slot, code, value);
         else request(slot, code, value);
         continue;
@@ -391,6 +411,7 @@ export async function mount(root, bytes) {
       }
       for (const item of bindings.get(slot) ?? []) {
         if (item.prop === 'items') updateRows(item, app.zan_row(), value);
+        else if (item.surface) item.surface();
         else apply(item, value);
       }
     }
@@ -418,11 +439,13 @@ export async function mount(root, bytes) {
           if (enter && e.key !== 'Enter') return;
           if (type === 'submit') e.preventDefault();
           const arg = el.getAttribute('data-arg');
-          dispatch(slot, arg !== null ? arg : (enter ? valueOf(el) : e.key || valueOf(el)));
+          dispatch(slot, type === 'message' ? e.detail : arg !== null ? arg : (enter ? valueOf(el) : e.key || valueOf(el)));
         });
       } else {
         if (!bindings.has(slot)) bindings.set(slot, []);
-        bindings.get(slot).push({el, prop});
+        const item = {el, prop};
+        if (prop === 'surface' && typeof webCanvas === 'function') item.surface = webCanvas(el, slot, app, scope);
+        bindings.get(slot).push(item);
         if (prop === 'bind' || (prop === 'element' && 'value' in el && !inputs.has(el))) {
           inputs.set(el, slot);
         }
@@ -444,17 +467,22 @@ export async function mount(root, bytes) {
   }
   for (const [el, listeners] of events) {
     for (const [type, handlers] of listeners) {
-      el.addEventListener(type, e => {
+      const listen = e => {
         if (e.isComposing) return;
         if ((type === 'input' || type === 'change') && inputs.has(el) &&
             (el.type !== 'radio' || el.checked)) dispatch(inputs.get(el), valueOf(el));
         for (const handle of handlers) handle(e);
         render();
-      });
+      };
+      el.addEventListener(type, listen);
+      scope?.cleanup.push(() => el.removeEventListener(type, listen));
     }
   }
-  if (onRoute || panels.size) {
-    router(root.defaultView, panels, links, route => {
+  if (scope) {
+    scope.cleanup.push(() => clearTimeout(timer));
+    scope.attach(dispatch, render);
+  } else if (onRoute || panels.size) {
+    router(view, panels, links, route => {
       if (onRoute) dispatch(0, route);
       render();
     });
@@ -471,6 +499,7 @@ if (typeof document !== 'undefined') {
     return response;
   })();
   mount(document, bytes).then(() => {
+    if (typeof registerWebComponents === 'function') registerWebComponents(document);
     document.documentElement.dataset.zan = 'ready';
   }).catch(error => {
     document.documentElement.dataset.zan = 'error';

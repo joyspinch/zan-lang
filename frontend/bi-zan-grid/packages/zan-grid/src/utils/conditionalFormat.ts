@@ -60,17 +60,12 @@ export const buildGridConditionalFormatPreset = (
   if (preset === 'dataBar') {
     return {
       type: 'dataBar',
-      mode: 'percentOfMax',
-      color: '#2563eb',
-      negativeColor: '#dc2626'
+      mode: 'percentOfMax'
     }
   }
   if (preset === 'colorScale') {
     return {
-      type: 'colorScale',
-      minColor: '#fee2e2',
-      midColor: '#fef3c7',
-      maxColor: '#dcfce7'
+      type: 'colorScale'
     }
   }
   if (preset === 'iconSet') {

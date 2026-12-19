@@ -1,4 +1,4 @@
-import { defaultTheme } from './theme.js'
+import { resolveChartTheme, sameTheme } from './theme.js'
 import { buildChartModel } from './model.js'
 import { renderChartSvg } from './renderSvg.js'
 import { resolveItemTooltipContent, resolveSharedTooltipContent } from './tooltip.js'
@@ -176,49 +176,6 @@ const getCategoryCrosshairPosition = (model: ChartModel, absoluteIndex: number) 
   }
 }
 
-const isRgbTriplet = (value: string) => {
-  return /^\d{1,3}(?:\.\d+)?[\s,]+\d{1,3}(?:\.\d+)?[\s,]+\d{1,3}(?:\.\d+)?$/.test(value)
-}
-
-const rgbVarToColor = (styles: CSSStyleDeclaration | null, name: string, fallback: string) => {
-  const value = styles?.getPropertyValue(name).trim() || ''
-  if (!value) {
-    return fallback
-  }
-  if (isRgbTriplet(value)) {
-    const parts = value.split(/[\s,]+/).slice(0, 3)
-    return `rgb(${parts.join(', ')})`
-  }
-  return value
-}
-
-const rgbaVarToColor = (styles: CSSStyleDeclaration | null, name: string, alpha: number, fallback: string) => {
-  const value = styles?.getPropertyValue(name).trim() || ''
-  if (!value) {
-    return fallback
-  }
-  if (isRgbTriplet(value)) {
-    const parts = value.split(/[\s,]+/).slice(0, 3)
-    return `rgba(${parts[0]}, ${parts[1]}, ${parts[2]}, ${alpha})`
-  }
-  return fallback
-}
-
-const resolveContainerTheme = (
-  container: HTMLElement,
-  theme?: Partial<ZanChartTheme>
-): ZanChartTheme => {
-  const styles = typeof getComputedStyle === 'function' ? getComputedStyle(container) : null
-  return {
-    background: theme?.background || rgbVarToColor(styles, '--container-bg-color', '#ffffff'),
-    border: theme?.border || rgbaVarToColor(styles, '--base-text-color', 0.12, '#e5e7eb'),
-    text: theme?.text || rgbVarToColor(styles, '--base-text-color', '#111827'),
-    axis: theme?.axis || rgbaVarToColor(styles, '--base-text-color', 0.64, '#6b7280'),
-    grid: theme?.grid || rgbaVarToColor(styles, '--base-text-color', 0.08, '#f3f4f6'),
-    palette: theme?.palette && theme.palette.length > 0 ? [...theme.palette] : [...defaultTheme.palette]
-  }
-}
-
 export const createChart = (container: HTMLElement, options: ZanChartOptions): ZanChartHandle => {
   const restoreHostStyles = ensureHost(container)
 
@@ -230,8 +187,7 @@ export const createChart = (container: HTMLElement, options: ZanChartOptions): Z
   tooltip.style.cssText = [
     'position:absolute',
     'pointer-events:none',
-    'background:rgba(17,24,39,0.94)',
-    'color:#fff',
+    'border:1px solid',
     'font:12px/1.45 -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif',
     'padding:8px 10px',
     'border-radius:8px',
@@ -251,7 +207,7 @@ export const createChart = (container: HTMLElement, options: ZanChartOptions): Z
     'display:none',
     'pointer-events:none',
     'z-index:9',
-    'background:rgba(59,130,246,0.35)'
+    'opacity:0.35'
   ].join(';')
   container.appendChild(crosshair)
 
@@ -269,19 +225,16 @@ export const createChart = (container: HTMLElement, options: ZanChartOptions): Z
   let themeOverrides: Partial<ZanChartTheme> = {
     ...(options.theme || {})
   }
+  const readTheme = () => resolveChartTheme(
+    typeof getComputedStyle === 'function' ? getComputedStyle(container) : null, themeOverrides
+  )
   let currentOptions = {
     ...options,
-    theme: resolveContainerTheme(container, themeOverrides),
+    theme: readTheme(),
     hiddenSeries: [...(options.hiddenSeries || [])],
     zoomWindow: normalizeZoomWindow(options.data?.length || 0, options.zoomWindow)
   }
-  if (currentOptions.autoFit !== false) {
-    currentOptions = {
-      ...currentOptions,
-      ...resolveContainerSize(container)
-    }
-  }
-  let currentModel = buildChartModel(currentOptions)
+  let currentModel: ChartModel
   let resizeObserver: ResizeObserver | null = null
   let themeObserver: MutationObserver | null = null
   let activeDragCleanup: (() => void) | null = null
@@ -366,6 +319,14 @@ export const createChart = (container: HTMLElement, options: ZanChartOptions): Z
       crosshair.style.height = `${currentModel.plotHeight}px`
       crosshair.style.transform = 'translateX(-0.5px)'
     }
+  }
+
+  const dragZoom = (startIndex: number, endIndex: number) => {
+    const previous = currentOptions.zoomWindow
+    if (previous.startIndex === startIndex && previous.endIndex === endIndex) return
+    currentOptions = { ...currentOptions, zoomWindow: { startIndex, endIndex } }
+    currentOptions.hooks?.onZoomChange?.(startIndex, endIndex)
+    render()
   }
 
   const bindLegendAndTooltip = () => {
@@ -463,7 +424,7 @@ export const createChart = (container: HTMLElement, options: ZanChartOptions): Z
     const leftHandle = host.querySelector<SVGRectElement>('.zan-chart-brush-handle-left')
     const rightHandle = host.querySelector<SVGRectElement>('.zan-chart-brush-handle-right')
 
-    if (brush && currentOptions.enableZoom) {
+    if (brush && currentModel.enableZoom) {
       if (brushTrack) {
         brushTrack.addEventListener('mousedown', (event) => {
           event.preventDefault()
@@ -475,27 +436,11 @@ export const createChart = (container: HTMLElement, options: ZanChartOptions): Z
           const total = Math.max(1, currentOptions.data.length - 1)
           const startRatio = (event.clientX - trackRect.left) / Math.max(1, trackRect.width)
           const startIndex = Math.max(0, Math.min(total, Math.round(startRatio * total)))
-          let endIndex = startIndex
-
           const onMoveDrag = (moveEvent: MouseEvent) => {
             const liveRect = getBrushTrackRect() || trackRect
             const ratio = (moveEvent.clientX - liveRect.left) / Math.max(1, liveRect.width)
-            endIndex = Math.max(0, Math.min(total, Math.round(ratio * total)))
-            const nextStart = Math.min(startIndex, endIndex)
-            const nextEnd = Math.min(total, Math.max(nextStart, Math.max(startIndex, endIndex)))
-
-            currentOptions = {
-              ...currentOptions,
-              zoomWindow: {
-                startIndex: nextStart,
-                endIndex: nextEnd
-              }
-            }
-            currentOptions.hooks?.onZoomChange?.(
-              currentOptions.zoomWindow.startIndex,
-              currentOptions.zoomWindow.endIndex
-            )
-            render()
+            const endIndex = Math.max(0, Math.min(total, Math.round(ratio * total)))
+            dragZoom(Math.min(startIndex, endIndex), Math.max(startIndex, endIndex))
           }
 
           registerWindowDrag(onMoveDrag)
@@ -522,16 +467,7 @@ export const createChart = (container: HTMLElement, options: ZanChartOptions): Z
           const nextStart = Math.max(0, Math.min(total - range, start + deltaIndex))
           const nextEnd = Math.min(total, nextStart + range)
 
-          currentOptions = {
-            ...currentOptions,
-            zoomWindow: {
-              startIndex: nextStart,
-              endIndex: nextEnd
-            }
-          }
-
-          currentOptions.hooks?.onZoomChange?.(nextStart, nextEnd)
-          render()
+          dragZoom(nextStart, nextEnd)
         }
 
         registerWindowDrag(onMoveDrag)
@@ -565,16 +501,7 @@ export const createChart = (container: HTMLElement, options: ZanChartOptions): Z
               nextEnd = Math.max(initial.startIndex + 1, Math.min(total, initial.endIndex + deltaIndex))
             }
 
-            currentOptions = {
-              ...currentOptions,
-              zoomWindow: {
-                startIndex: nextStart,
-                endIndex: nextEnd
-              }
-            }
-
-            currentOptions.hooks?.onZoomChange?.(nextStart, nextEnd)
-            render()
+            dragZoom(nextStart, nextEnd)
           }
 
           registerWindowDrag(onMoveDrag)
@@ -589,17 +516,17 @@ export const createChart = (container: HTMLElement, options: ZanChartOptions): Z
     svg?.addEventListener('mouseleave', hideTooltip)
   }
 
-  const render = () => {
-    currentOptions = {
-      ...currentOptions,
-      theme: resolveContainerTheme(container, themeOverrides)
-    }
-    if (currentOptions.autoFit !== false) {
-      currentOptions = {
-        ...currentOptions,
-        ...resolveContainerSize(container)
-      }
-    }
+  const render = (observed = false, theme = readTheme()) => {
+    const size = currentOptions.autoFit !== false ? resolveContainerSize(container) : null
+    if (observed && sameTheme(currentOptions.theme, theme) &&
+      (!size || (currentOptions.width === size.width && currentOptions.height === size.height))) return
+
+    currentOptions = { ...currentOptions, ...size, theme }
+    hideTooltip()
+    tooltip.style.backgroundColor = theme.background
+    tooltip.style.borderColor = theme.border
+    tooltip.style.color = theme.text
+    crosshair.style.backgroundColor = theme.palette[0]
     currentModel = renderIntoHost(host, currentOptions)
     bindLegendAndTooltip()
 
@@ -610,7 +537,7 @@ export const createChart = (container: HTMLElement, options: ZanChartOptions): Z
       return
     }
 
-    if (currentModel.type !== 'pie' && currentOptions.enableZoom !== false && toolbarOptions?.showResetZoom !== false) {
+    if (currentModel.type !== 'pie' && currentModel.enableZoom && toolbarOptions?.showResetZoom !== false) {
       toolbar.appendChild(createToolbarButton('重置缩放', () => {
         toolbarOptions?.onResetZoom?.()
         chartHandle.resetZoom()
@@ -647,7 +574,7 @@ export const createChart = (container: HTMLElement, options: ZanChartOptions): Z
     if (currentOptions.autoFit !== false) {
       if (!resizeObserver) {
         resizeObserver = new ResizeObserver(() => {
-          render()
+          render(true)
         })
         resizeObserver.observe(container)
       }
@@ -661,15 +588,18 @@ export const createChart = (container: HTMLElement, options: ZanChartOptions): Z
 
   if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
     themeObserver = new MutationObserver(() => {
-      render()
+      render(true)
     })
     themeObserver.observe(document.documentElement, {
       attributes: true,
       attributeFilter: ['class', 'style', 'data-theme']
     })
+    // AdminUI can replace just the palette, keeping the mode and radius unchanged.
+    const themeVars = document.getElementById('theme-vars')
+    if (themeVars) themeObserver.observe(themeVars, { childList: true })
   }
 
-  render()
+  render(false, currentOptions.theme)
 
   const chartHandle: ZanChartHandle = {
     update(next) {
@@ -693,7 +623,7 @@ export const createChart = (container: HTMLElement, options: ZanChartOptions): Z
       currentOptions = {
         ...currentOptions,
         ...next,
-        theme: resolveContainerTheme(container, themeOverrides),
+        theme: currentOptions.theme,
         data: nextData,
         series: next.series || currentOptions.series,
         hiddenSeries: next.hiddenSeries || currentOptions.hiddenSeries,

@@ -6,6 +6,7 @@ import { toggleHtmlClass } from '@/utils/common';
 import { getScopedLocalStorageItem, setScopedLocalStorageItem } from '@/utils/account';
 import { mergeThemeSettings, overrideThemeSettings, themeSettings } from '@/theme/settings';
 import { themeVars } from '@/theme/vars';
+import { controlForeground } from '@/theme/contrast';
 
 /** Init theme settings */
 export function initThemeSettings() {
@@ -114,7 +115,9 @@ function getCssVarByTokens(tokens: App.Theme.BaseToken) {
 
       if (key === 'colors') {
         cssVarsKey = removeRgbPrefix(cssVarsKey);
-        const { r, g, b } = getRgb(cssValue);
+        const rgb = getRgb(cssValue);
+        if (tokenKey === 'primary') styles.push(`--zan-on-primary: ${controlForeground(rgb)}`);
+        const { r, g, b } = rgb;
         cssValue = `${r} ${g} ${b}`;
       }
 
@@ -238,8 +241,14 @@ export function getNaiveTheme(
       fontFamilyMono:
         "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace"
     },
+    Button: {
+      textColorPrimary: controlForeground(getRgb(colors.primary)),
+      textColorHoverPrimary: controlForeground(getRgb(palette['primary-500'])),
+      textColorPressedPrimary: controlForeground(getRgb(palette['primary-700'])),
+      textColorFocusPrimary: controlForeground(getRgb(palette['primary-500']))
+    },
     Menu: {
-      itemHeight: settings.header.height <= 44 ? '34px' : '40px',
+      itemHeight: settings.compactLayout ? '34px' : '40px',
       itemIconSize: '18px',
       itemBorderRadius: `${settings.themeRadius}px`,
       itemColorActive: 'var(--zan-active)',

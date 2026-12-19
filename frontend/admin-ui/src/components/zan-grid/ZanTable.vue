@@ -19,20 +19,24 @@ import {
   NDropdown,
   NForm,
   NFormItem,
+  NInput,
   NPagination,
   NPopover,
   NRadioButton,
   NRadioGroup,
-  NSpace,
   NTag
 } from 'naive-ui';
 import { useElementSize } from '@vueuse/core';
-import type { CellRendererParams, ColumnDef, GridApi, GridContextMenuContext } from 'zan-grid';
+import type { CellRendererParams, ColumnDef, GridApi, GridColumnLayout, GridContextMenuContext, SortModelItem } from 'zan-grid';
 import { Grid } from 'zan-grid';
-import 'zan-grid/style';
-import '@/styles/css/empty-zan-grid.css';
+import '@/styles/css/zan-grid.css';
 import { fieldAsync, getListAsync, listConfAsync } from '@/service/api/common';
 import { resolveCrudActionUrl } from '@/service/protocol';
+import { useAuthStore } from '@/store/modules/auth';
+import {
+  getCurrentAccountKey, getScopedLocalStorageItem, removeScopedLocalStorageItem, setScopedLocalStorageItem
+} from '@/utils/account';
+import { actionField, restoreTablePreferences, tablePreferences, tableScopeKey, type TablePreferences } from './table-preferences';
 import { useThemeStore } from '@/store/modules/theme';
 import { useDictStore } from '@/store/modules/dict';
 import { useShellStore } from '@/store/modules/shell';
@@ -124,6 +128,7 @@ const emit = defineEmits<{
   dataReload: [tableData: any[]];
 }>();
 
+const authStore = useAuthStore();
 const dictStore = useDictStore();
 const shellStore = useShellStore();
 const { openNaiveLayer } = useLayerScope();
@@ -153,12 +158,17 @@ const tools = ref<any[]>([]);
 const menuItems = ref<any[] | Record<string, any[]>>([]);
 const summaryCards = ref<SummaryCardItem[]>([]);
 const columnPresets = ref<ColumnPresetItem[]>([]);
-const activeColumnPreset = ref('');
+const columnSearch = ref('');
+const preferences = shallowRef<TablePreferences>({});
+const layoutScope = ref('');
+const layoutSaved = ref(true);
+let accountKey = '';
+const memoryScope = `temporary-${Date.now()}-${Math.random()}`;
 const headerCharts = ref<HeaderChartSpec[]>([]);
 const formItems = ref<any[]>([]);
 const rightFormItems = ref<any[]>([]);
 const columnConfigs = ref<any[]>([]);
-const hiddenFields = ref<string[]>([]);
+const defaultHiddenFields = shallowRef(new Set<string>());
 const leftPanel = ref<LeftPanelSpec | null>(null);
 const leftPanelRef = ref<InstanceType<typeof LeftMasterPanel> | null>(null);
 const leftPanelSelectedValue = ref<string | number | null>(null);
@@ -292,8 +302,8 @@ const resolveTabMode = (data: any): 'pages' | 'tags' => {
 const fallbackRowIds = new WeakMap<object, string>();
 let nextFallbackRowId = 1;
 
-const getRowId = (row: any) => {
-  const rowId = row?.[conf.innerKey] ?? row?.id ?? row?.ID;
+const resolveRowKey = (row: any, key: string) => {
+  const rowId = row?.[key] ?? row?.id ?? row?.ID;
   if (rowId !== undefined && rowId !== null && rowId !== '') return rowId;
   if (row && typeof row === 'object') {
     let assigned = fallbackRowIds.get(row);
@@ -305,6 +315,11 @@ const getRowId = (row: any) => {
   }
   return String(row ?? '');
 };
+const gridRowId = computed(() => {
+  const key = conf.innerKey;
+  return (row: any) => resolveRowKey(row, key);
+});
+const getRowId = (row: any) => gridRowId.value(row);
 
 const selectedRowCount = ref(0);
 
@@ -319,38 +334,20 @@ const handleSelectionChange = (selectedRows: any[]) => {
   selectedRowCount.value = Array.isArray(selectedRows) ? selectedRows.length : 0;
 };
 
-const handleGridCaptureClick = (event: MouseEvent) => {
-  const target = event?.target as HTMLElement | null;
-  if (!target) return;
-  if (target.closest('button, a, input, select, textarea, .n-switch, .n-checkbox')) {
-    return;
-  }
-  const td = target.closest('tbody td[data-row-id]') as HTMLElement | null;
-  if (!td) return;
-  if (td.classList.contains('is-selection-cell') || td.classList.contains('is-editing-cell')) {
-    return;
-  }
-  const rowId = td.getAttribute('data-row-id');
-  const sourceIdxRaw = td.getAttribute('data-source-index');
-  const sourceIdx = sourceIdxRaw !== null ? Number(sourceIdxRaw) : -1;
-  const matchedRow =
-    rows.value.find(item => String(getRowId(item)) === String(rowId)) ??
-    (Number.isInteger(sourceIdx) && sourceIdx >= 0 ? rows.value[sourceIdx] : undefined);
-  if (!matchedRow) return;
-
-  const current = getSelection();
-  const clickedKey = String(getRowId(matchedRow));
+const handleCellClick = (matchedRow: any, _column: ColumnDef, event: MouseEvent) => {
+  const target = event.target as HTMLElement | null;
+  if (target?.closest('button, a, input, select, textarea, .n-switch, .n-checkbox, .is-editing-cell')) return;
   if (event.ctrlKey || event.metaKey) {
+    const current = getSelection();
+    const clickedKey = String(getRowId(matchedRow));
     const exists = current.some(item => String(getRowId(item)) === clickedKey);
     const next = exists
       ? current.filter(item => String(getRowId(item)) !== clickedKey)
       : [...current, matchedRow];
     gridRef.value?.setSelectedRows(next);
-    selectedRowCount.value = next.length;
     return;
   }
   gridRef.value?.setSelectedRows([matchedRow]);
-  selectedRowCount.value = 1;
 };
 
 const handleGridCaptureDblClick = (event: MouseEvent) => {
@@ -370,16 +367,16 @@ const handleGridCaptureDblClick = (event: MouseEvent) => {
     const colCfg = columnConfigs.value.find((c: any) => (c.field || c.prop) === fieldName);
     if (colCfg?.editable) return;
   }
+  const defaultAction = defaultRowDblClickAction.value;
+  if (!defaultAction) return;
   const rowId = td.getAttribute('data-row-id');
   const sourceIdxRaw = td.getAttribute('data-source-index');
   const sourceIdx = sourceIdxRaw !== null ? Number(sourceIdxRaw) : -1;
-  const matchedRow =
-    rows.value.find(item => String(getRowId(item)) === String(rowId)) ??
-    (Number.isInteger(sourceIdx) && sourceIdx >= 0 ? rows.value[sourceIdx] : undefined);
+  const candidate = rows.value[sourceIdx];
+  const matchedRow = candidate && String(getRowId(candidate)) === rowId
+    ? candidate
+    : rows.value.find(item => String(getRowId(item)) === rowId) ?? candidate;
   if (!matchedRow) return;
-
-  const defaultAction = defaultRowDblClickAction.value;
-  if (!defaultAction) return;
   openActionLayer(String(defaultAction.Action || defaultAction.action || ''), defaultAction, [matchedRow]);
 };
 
@@ -510,6 +507,10 @@ function handleFilterInputClear(item: any) {
 const getSelection = () => gridRef.value?.getSelectedRows() || [];
 const resolvedFilterStrategyProvider = computed(() => props.filterStrategyProvider || defaultFilterStrategyProvider);
 const filterStrategyTableKey = computed(() => {
+  if (resolvedFilterStrategyProvider.value === defaultFilterStrategyProvider) {
+    return JSON.stringify([accountKey || memoryScope, layoutScope.value, activeTabKey.value]);
+  }
+  // External providers own their namespace and retain the existing table key contract.
   return [
     String(getCurrentApiRoot() || 'unknown-api'),
     String(props.tableName || 'zan-table'),
@@ -529,14 +530,16 @@ const resolveContextChartCandidate = (context?: GridContextMenuContext | null) =
   resolveGridContextChartCandidate(gridRef.value, context);
 
 const openFilterStrategyLayer = () => {
+  const tableKey = filterStrategyTableKey.value;
   openNaiveLayer({
     title: '过滤策略',
     component: FilterStrategyContent,
     componentProps: {
       provider: resolvedFilterStrategyProvider.value,
-      tableKey: filterStrategyTableKey.value,
+      tableKey,
       currentState: getCurrentFilterStrategyState(),
       onApplyState: (state: any) => {
+        if (tableKey !== filterStrategyTableKey.value) return;
         gridRef.value?.setFilterModel(state?.filterModel || []);
         gridRef.value?.setAdvancedFilterModel(state?.advancedFilterModel || null);
       }
@@ -681,7 +684,6 @@ const currentPageOffset = computed(() => {
 
 const buildColumns = computed<ColumnDef[]>(() => {
   const dynamicColumns = columnConfigs.value
-    .filter(column => !hiddenFields.value.includes(column.field || column.prop))
     .map((column: any) => {
       const field = column.field || column.prop;
       const type = resolveColumnComponentType(column);
@@ -701,10 +703,13 @@ const buildColumns = computed<ColumnDef[]>(() => {
         header: column.headerName || column.label || field,
         width: column.width || (column.flex ? Math.max(120, Number(column.flex) * 120) : 140),
         pinned: column.pinned,
+        hide: defaultHiddenFields.value.has(field),
         sortable: column.sortable !== false,
         filterable: column.filter !== '' && column.filter !== false,
         editable: Boolean(column.editable) && !['button', 'image', 'media-info', 'media', 'tag', 'tags', 'progress', 'switch', 'boolean', 'bool'].includes(type),
         type: valueType,
+        sparkline: column.sparkline,
+        conditionalFormat: column.conditionalFormat,
         aggFunc,
         aggFormula: resolveColumnAggFormula(column, aggFunc),
         formatter: (_value: any, row: any) => formatCellValue(column, row)
@@ -826,7 +831,7 @@ const buildColumns = computed<ColumnDef[]>(() => {
     const gapsWidth = Math.max(0, primaryButtons.length + (actionList.length > 2 ? 1 : 0) - 1) * 8;
     const actionColWidth = Math.max(92, Math.min(280, Math.ceil(primaryWidth + overflowWidth + gapsWidth + 28)));
     dynamicColumns.push({
-      field: '__zan_inline_actions',
+      field: actionField,
       header: '操作',
       width: actionColWidth,
       pinned: 'right',
@@ -845,24 +850,81 @@ const buildColumns = computed<ColumnDef[]>(() => {
   return dynamicColumns;
 });
 
-const visibleColumnOptions = computed(() =>
-  columnConfigs.value.map(column => ({
-    label: column.headerName || column.label || column.field || column.prop,
-    value: column.field || column.prop
-  }))
-);
-
-const visibleColumnValues = computed({
-  get: () =>
-    visibleColumnOptions.value
-      .filter(option => !hiddenFields.value.includes(option.value))
-      .map(option => option.value),
-  set: (values: string[]) => {
-    hiddenFields.value = visibleColumnOptions.value
-      .map(option => option.value)
-      .filter(value => !values.includes(value));
-  }
+const view = computed(() => restoreTablePreferences(buildColumns.value, preferences.value));
+const columnOptions = computed(() => {
+  const labels = new Map(buildColumns.value.map(column => [column.field, column.header || column.field]));
+  const search = columnSearch.value.trim().toLowerCase();
+  return view.value.layout.map(({ field, pinned }) => ({ field, pinned, label: labels.get(field) || field }))
+    .filter(item => `${item.label} ${item.field}`.toLowerCase().includes(search));
 });
+const visibleFields = computed(() => view.value.layout.filter(item => !item.hide).map(item => item.field));
+const visibleDataFields = computed(() => visibleFields.value.filter(field => field !== actionField));
+const activeColumnPreset = computed(() => {
+  const visible = new Set(visibleDataFields.value);
+  return columnPresets.value.find(preset => preset.fields.length === visible.size && preset.fields.every(f => visible.has(f)))?.key;
+});
+
+function loadPreferences(api: string) {
+  accountKey = '';
+  const userId = authStore.userInfo.UserID;
+  layoutScope.value = `grid:v1:${tableScopeKey({
+    userId, tenantId: shellStore.tenantId, companyCode: shellStore.companyCode,
+    context: shellStore.contextParams, api, table: props.tableName, tab: props.tab
+  })}`;
+  preferences.value = {};
+  try {
+    if (userId) accountKey = getCurrentAccountKey();
+    if (accountKey) {
+      const stored = getScopedLocalStorageItem(layoutScope.value, accountKey);
+      const restored = restoreTablePreferences(buildColumns.value, stored);
+      preferences.value = tablePreferences(buildColumns.value, restored.layout, restored.sort);
+    }
+    layoutSaved.value = !!accountKey;
+  } catch {
+    layoutSaved.value = false;
+  }
+  syncServerSort(view.value.sort);
+  columnPopoverVisible.value = false;
+}
+
+function savePreferences(next: TablePreferences) {
+  preferences.value = next;
+  if (!accountKey) return;
+  try {
+    if (Object.keys(next).length) setScopedLocalStorageItem(layoutScope.value, next, accountKey);
+    else removeScopedLocalStorageItem(layoutScope.value, accountKey);
+    layoutSaved.value = true;
+  } catch {
+    layoutSaved.value = false;
+  }
+}
+
+function handleLayoutChange(layout: GridColumnLayout[]) {
+  savePreferences(tablePreferences(buildColumns.value, layout, view.value.sort));
+}
+
+function setVisibleColumns(values: (string | number)[]) {
+  const visible = new Set(values);
+  handleLayoutChange(view.value.layout.map(item => ({ ...item, hide: !visible.has(item.field) })));
+}
+
+function resetLayout() {
+  const sorted = view.value.sort.length > 0;
+  savePreferences({});
+  columnSearch.value = '';
+  if (!sorted) return;
+  gridRef.value?.applyState({ sortModel: [] });
+  syncServerSort([]);
+  if (conf.showPages) {
+    currentPage.value = 1;
+    getData();
+  }
+}
+
+watch(columnPopoverVisible, open => { if (!open) columnSearch.value = ''; });
+watch(gridRef, grid => {
+  if (grid && view.value.sort.length) grid.applyState({ sortModel: view.value.sort });
+}, { flush: 'post' });
 
 let loadingDelayTimer: ReturnType<typeof setTimeout> | null = null;
 const clearLoadingDelayTimer = () => {
@@ -964,13 +1026,10 @@ const clearLocalCaches = () => {
 };
 
 const applyColumnPreset = (presetKey: string) => {
-  activeColumnPreset.value = presetKey;
   const preset = columnPresets.value.find(p => p.key === presetKey);
   if (!preset) return;
-  const visibleSet = new Set(preset.fields);
-  hiddenFields.value = columnConfigs.value
-    .map((c: any) => String(c.field || c.prop || ''))
-    .filter(f => f && !visibleSet.has(f));
+  const fields = new Set(preset.fields);
+  handleLayoutChange(view.value.layout.map(item => item.field === actionField ? item : { ...item, hide: !fields.has(item.field) }));
 };
 
 const loadTableConf = async (
@@ -1012,12 +1071,11 @@ const loadTableConf = async (
   formItems.value = normalized.filters;
   rightFormItems.value = normalized.filterRight;
   columnConfigs.value = normalized.columns;
-  hiddenFields.value = normalized.hiddenFields;
-  if (columnPresets.value.length > 0) {
-    applyColumnPreset(columnPresets.value[0].key);
-  } else {
-    activeColumnPreset.value = '';
-  }
+  const preset = columnPresets.value[0];
+  const fields = new Set(preset?.fields);
+  defaultHiddenFields.value = new Set(preset
+    ? normalized.columns.map(column => column.field || column.prop).filter(field => !fields.has(field))
+    : normalized.hiddenFields);
 
   if (!isPageTabs.value && tabs.value.length > 0) {
     const firstTab = tabs.value[0];
@@ -1026,6 +1084,8 @@ const loadTableConf = async (
     params[field] = initialVal;
     params.tab = initialVal;
   }
+
+  loadPreferences(apiObj);
 
   // Options only populate the controls. The row request does not depend on them.
   void initFormItemOptions();
@@ -1162,7 +1222,7 @@ const reset = () => {
   queryList();
 };
 
-const handleSortChange = (sortModel: Array<{ field: string; sort: string }>) => {
+function syncServerSort(sortModel: SortModelItem[]) {
   if (!conf.showPages) return;
 
   if (sortModel.length > 0) {
@@ -1172,7 +1232,12 @@ const handleSortChange = (sortModel: Array<{ field: string; sort: string }>) => 
     delete params.sortField;
     delete params.sortOrder;
   }
+}
 
+const handleSortChange = (sortModel: SortModelItem[]) => {
+  savePreferences(tablePreferences(buildColumns.value, view.value.layout, sortModel));
+  if (!conf.showPages) return;
+  syncServerSort(sortModel);
   currentPage.value = 1;
   getData();
 };
@@ -1429,13 +1494,24 @@ onBeforeUnmount(() => {
             </NButton>
           </template>
           <div class="column-chooser">
-            <NCheckboxGroup v-model:value="visibleColumnValues">
-              <NSpace vertical size="small">
-                <NCheckbox v-for="option in visibleColumnOptions" :key="option.value" :value="option.value">
-                  {{ option.label }}
-                </NCheckbox>
-              </NSpace>
+            <div class="column-heading">
+              <strong>显示列 · {{ visibleFields.length }}/{{ view.layout.length }}</strong>
+              <NButton text size="small" type="primary" title="重置列宽、顺序、固定、显示列及排序" @click="resetLayout">
+                恢复默认布局
+              </NButton>
+            </div>
+            <NInput v-model:value="columnSearch" clearable size="small" placeholder="搜索列名或字段" />
+            <NCheckboxGroup class="column-options" :value="visibleFields" @update:value="setVisibleColumns">
+              <NCheckbox
+                v-for="option in columnOptions" :key="option.field" :value="option.field"
+                :disabled="visibleDataFields.length === 1 && visibleDataFields[0] === option.field"
+              >
+                {{ option.label }}
+                <span v-if="option.pinned" class="column-note">{{ option.pinned === 'left' ? '左固定' : '右固定' }}</span>
+              </NCheckbox>
+              <span v-if="!columnOptions.length" class="column-note">没有匹配的列</span>
             </NCheckboxGroup>
+            <div class="column-note" role="status">{{ layoutSaved ? '列布局与排序自动保存在此浏览器' : '无法保存，改动仅本次有效' }}</div>
           </div>
         </NPopover>
       </div>
@@ -1449,7 +1525,6 @@ onBeforeUnmount(() => {
       ref="tableMainRef"
       class="zan-table-main"
       :aria-busy="loading"
-      @click.capture="handleGridCaptureClick"
       @dblclick.capture="handleGridCaptureDblClick"
     >
       <div v-if="listError" class="h-full flex-center flex-col gap-10px" role="alert">
@@ -1459,11 +1534,16 @@ onBeforeUnmount(() => {
       </div>
       <Grid
         v-else
+        :key="layoutScope"
         ref="gridRef"
+        :column-layout="view.layout"
+        :get-row-id="gridRowId"
+        @column-layout-change="handleLayoutChange"
+        @cell-click="handleCellClick"
         :columns="buildColumns"
         :rows="rows"
         :height="gridHeight"
-        :row-height="conf.rowHeight || (themeStore.header.height <= 44 ? 30 : 36)"
+        :row-height="conf.rowHeight ?? themeStore.gridRowHeight"
         :show-row-numbers="true"
         :row-number-offset="currentPageOffset"
         row-selection="multiple"
@@ -1602,8 +1682,22 @@ onBeforeUnmount(() => {
 }
 
 .column-chooser {
-  min-width: 180px;
-  max-height: 260px;
+  width: min(260px, calc(100vw - 64px));
+  display: grid;
+  gap: 12px;
+}
+.column-heading { display: flex; align-items: center; justify-content: space-between; }
+.column-options {
+  display: grid;
+  gap: 10px;
+  max-height: min(320px, 40vh);
   overflow: auto;
+  padding: 2px;
+}
+.column-note { font-size: 12px; color: var(--zan-muted); }
+.column-options .column-note { margin-inline-start: 6px; }
+.column-chooser > .column-note {
+  border-top: 1px solid var(--zan-line);
+  padding-top: 10px;
 }
 </style>

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref } from 'vue';
-import { useEventListener } from '@vueuse/core';
+import { useLayerCloseGuard } from 'zan-layer';
 import { NAlert, NButton, NCard, NInput, NSpace } from 'naive-ui';
 import type { InputInst } from 'naive-ui';
 import { postDataAsync } from '@/service/api/common';
@@ -66,8 +66,8 @@ const confirmText = computed(
 
 const isAnswerCorrect = computed(() => {
   if (!requireDangerGuard.value) return true;
-  const parsed = Number.parseInt(String(answer.value || '').trim(), 10);
-  return !Number.isNaN(parsed) && parsed === mathQuestion.value.correctAnswer;
+  const value = answer.value.trim();
+  return /^\d+$/.test(value) && Number(value) === mathQuestion.value.correctAnswer;
 });
 
 const canConfirm = computed(() => {
@@ -184,24 +184,15 @@ async function handleConfirm() {
   }
 }
 
-useEventListener(window, 'keydown', (ev: KeyboardEvent) => {
-  if (submitting.value) return;
-  if (ev.key === 'Escape') {
-    ev.preventDefault();
-    props.onClose?.();
-  } else if (ev.key === 'Enter' && canConfirm.value) {
-    ev.preventDefault();
-    void handleConfirm();
-  }
-});
+useLayerCloseGuard(() => !submitting.value);
+const cancelButton = ref<InstanceType<typeof NButton>>();
+const confirmButton = ref<InstanceType<typeof NButton>>();
 
-onMounted(() => {
-  if (requireDangerGuard.value) {
-    generateMathQuestion();
-    nextTick(() => {
-      mathInputRef.value?.focus();
-    });
-  }
+onMounted(async () => {
+  if (requireDangerGuard.value) generateMathQuestion();
+  await nextTick();
+  if (requireDangerGuard.value) mathInputRef.value?.focus();
+  else (isDestructive.value ? cancelButton : confirmButton).value?.$el.focus();
 });
 </script>
 
@@ -235,10 +226,10 @@ onMounted(() => {
               :disabled="submitting"
               :status="answer && !isAnswerCorrect ? 'error' : undefined"
               style="width: 88px"
-              @keyup.enter="handleConfirm"
+              @keydown.enter="!$event.isComposing && !$event.repeat && handleConfirm()"
             />
           </div>
-          <div v-if="answer && !isAnswerCorrect" class="text-12px text-#dc2626 mt-6px">
+          <div v-if="answer && !isAnswerCorrect" class="text-12px text-error mt-6px">
             答案错误，请重新计算
           </div>
         </div>
@@ -248,6 +239,7 @@ onMounted(() => {
     <div class="confirm-actions">
       <NSpace>
         <NButton
+          ref="confirmButton"
           :type="isDestructive ? 'error' : 'primary'"
           :loading="submitting"
           :disabled="!canConfirm"
@@ -258,7 +250,7 @@ onMounted(() => {
           </template>
           确认执行
         </NButton>
-        <NButton :disabled="submitting" @click="onClose?.()">取消</NButton>
+        <NButton ref="cancelButton" :disabled="submitting" @click="onClose?.()">取消</NButton>
       </NSpace>
     </div>
   </div>
@@ -283,6 +275,6 @@ onMounted(() => {
   justify-content: flex-end;
   padding-top: 10px;
   margin-top: 10px;
-  border-top: 1px solid var(--n-border-color);
+  border-top: 1px solid var(--zan-line);
 }
 </style>

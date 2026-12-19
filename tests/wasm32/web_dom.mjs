@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {mkdirSync, readFileSync} from 'node:fs';
+import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {gunzipSync} from 'node:zlib';
@@ -26,12 +26,32 @@ assert.match(badItems.stderr, /:items.*List<string>.*entries/);
 const badRoute = compile('--check-only', '--define', 'BAD_ROUTE');
 assert.notEqual(badRoute.status, 0);
 assert.match(badRoute.stderr, /OnRoute requires one string/);
+const invalid = join(dirname(dest), 'invalid-surface');
+mkdirSync(invalid, {recursive: true});
+writeFileSync(join(invalid, 'View.zan'), `using Zan.Gui.Markup.Forms;
+partial class View : Form { private WebCanvas ring; private int amount; }`);
+for (const [args, html, diagnostic] of [
+  [['--target', 'wasm32', '--web-canvas'], '', /--web-canvas requires --target web/],
+  [['--target', 'web'], '<canvas :surface="ring"></canvas>', /:surface requires --web-canvas/],
+  [[], '<canvas></canvas>', /--web-canvas requires a canvas/],
+  [[], '<canvas :surface="amount"></canvas>', /WebCanvas field: amount/],
+  [[], '<div :surface="ring"></div>', /requires a canvas outside templates/],
+  [[], '<canvas :surface="ring"></canvas>'.repeat(2), /duplicate canvas surface/],
+  [[], '<canvas :surface="ring" :surface="ring"></canvas>', /only one :surface/],
+]) {
+  writeFileSync(join(invalid, 'View.html'), html);
+  const flags = args.length ? args : ['--target', 'web', '--web-canvas'];
+  const bad = spawnSync(compiler, [join(invalid, 'View.zan'), '--auto-stdlib', '--check-only', ...flags],
+    {encoding: 'utf8'});
+  assert.notEqual(bad.status, 0, html);
+  assert.match(bad.stderr, diagnostic);
+}
 const result = compile('--emit-deps', dest + '.deps');
 assert.equal(result.status, 0, result.stdout + result.stderr);
 assert.doesNotMatch(result.stderr, /signature mismatch/);
 const deps = readFileSync(dest + '.deps', 'utf8');
 for (const path of ['Page.html', 'Page.css', 'assets/tile.svg', 'Form.zan', 'zan-dom.js']) assert.ok(deps.includes(path), path);
-assert.doesNotMatch(deps, /packages\/Zan\.Gui\//);
+assert.doesNotMatch(deps, /packages\/Zan\.Gui\/|WebCanvas\.zan|zan-canvas\.js/);
 const read = file => readFileSync(join(dest, file));
 for (const file of ['index.html', 'app.css', 'zan-web.js', 'app.wasm']) {
   const gz = read(file + '.gz');
@@ -165,4 +185,74 @@ try {
   assert.equal(reply.textContent, '0 ');
   assert.equal(second.textContent, '204 ');
 } finally { globalThis.fetch = originalFetch; }
+assert.doesNotMatch(html, /rel="manifest"/);
+assert.doesNotMatch(js.toString(), /serviceWorker\.register/);
+const wrong = compile('--target', 'wasm32', '--pwa', '--check-only');
+assert.notEqual(wrong.status, 0);
+assert.match(wrong.stderr, /--pwa requires --target web --publish/);
+const unrelated = join(dest, 'assets', 'unrelated.txt');
+writeFileSync(unrelated, 'not a source asset');
+function republish(...args) {
+  const result = compile(...args);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  return read('zan-sw.js').toString();
+}
+const worker = republish('--pwa');
+assert.equal(JSON.parse(read('manifest.webmanifest')).name, 'Program');
+assert.match(read('index.html').toString(), /<head>.*rel="manifest".*<\/head>/);
+assert.doesNotMatch(worker, /unrelated\.txt/);
+for (const file of ['index.html', 'app.css', 'app.wasm', 'zan-web.js', 'manifest.webmanifest', 'assets/tile.svg']) {
+  assert.ok(worker.includes(createHash('sha256').update(read(file)).digest('hex')), file);
+}
+assert.equal(republish('--pwa'), worker);
+assert.match(republish(), /const files = \[\s*\]/);
+assert.deepEqual(read('zan-web.js'), js);
+assert.equal(readFileSync(unrelated, 'utf8'), 'not a source asset');
 console.log('Zan static DOM and WebAssembly bindings passed');
+
+const components = join(dirname(dest), 'web-component');
+const sample = fileURLToPath(new URL('../../examples/web_components/', import.meta.url));
+function componentBuild(source, name, ...args) {
+  const p = spawnSync(compiler, [join(sample, `${source}.zan`), '--auto-stdlib', '--target', 'web',
+    '--publish', '-o', join(components, name), ...args], {encoding: 'utf8'});
+  if (p.error) throw p.error;
+  return p;
+}
+function reject(source, diagnostic, ...args) {
+  const p = componentBuild(source, 'invalid', ...args);
+  assert.notEqual(p.status, 0, args.join(' '));
+  assert.match(p.stderr + p.stdout, diagnostic);
+}
+const tracker = join(components, 'tracker');
+const flags = ['--web-component', 'book-tracker'];
+const include = ['--web-module', tracker];
+mkdirSync(components, {recursive: true});
+reject('Tracker', /--web-component/, '--check-only');
+reject('Tracker', /custom element/, '--web-component', '../bad-tag', '--check-only');
+reject('Tracker', /containing page/, ...flags, '--pwa', '--check-only');
+reject('Board', /registered --web-module/, '--check-only');
+const compiled = componentBuild('Tracker', 'tracker', ...flags);
+assert.equal(compiled.status, 0, compiled.stderr);
+reject('Board', /duplicate WebComponent/, ...include, ...include, '--check-only');
+const built = componentBuild('Board', 'site', ...include, '--pwa');
+assert.equal(built.status, 0, built.stderr);
+const page = file => readFileSync(join(components, 'site', file));
+assert.match(page('index.html').toString(), /<template data-zan-module="book-tracker"/);
+for (const file of ['app.wasm', 'app.css']) {
+  const name = `modules/book-tracker/${file}`;
+  const bytes = page(name);
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  assert.ok(page('index.html').includes(`${name}?v=${digest.slice(0, 16)}`));
+  assert.ok(page('zan-sw.js').includes(digest));
+  assert.deepEqual(bytes, gunzipSync(page(name + '.gz')));
+}
+const altered = readFileSync(join(tracker, 'app.css'));
+altered[0] ^= 1;
+writeFileSync(join(tracker, 'app.css'), altered);
+reject('Board', /inconsistent WebComponent build/, ...include, '--check-only');
+const previous = page('modules/book-tracker/app.css');
+const mixed = componentBuild('Board', 'site', ...include, '--pwa');
+assert.notEqual(mixed.status, 0);
+assert.match(mixed.stderr + mixed.stdout, /inconsistent WebComponent build/);
+assert.deepEqual(page('modules/book-tracker/app.css'), previous);
+console.log('WebComponent packaging, diagnostics and content versions passed');
