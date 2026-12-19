@@ -117,7 +117,7 @@ AI 工作循环收敛为：**改代码 → `zan check` → 应用 fix-it**。
 
 ### 3.1 当前实现
 
-- S10–S13 已落地（`--check-leaks` 退出泄漏门禁基线清零、W2111 强引用环检查与 `weak` fix-it、事件 `+=` 弱捕获 `this`、debug 孤儿环试探删除诊断）；S14/S15 崩溃元数据与确定性复现持续演进中。
+- S10–S15 已全部落地（`--check-leaks` 退出泄漏门禁基线清零、W2111/W2209 强引用环检查与 `weak` fix-it、事件 `+=` 弱捕获 `this`、debug 孤儿环试探删除诊断、S14 三端结构化 `zan-crash-v1` JSON 崩溃报告、S15 `W2203` 资源未释放静态检查）。
 
 ### 3.2 目标设计
 
@@ -127,7 +127,7 @@ AI 工作循环收敛为：**改代码 → `zan check` → 应用 fix-it**。
 | S11 | 类型图强环检查 | 已落地，见 docs/SPEC.md §6.4：W2111 报用户具体类之间的强引用环（含经集合/数组），fix-it 给回指针加 `weak`；范围限定在可静态判定的具体类型图，委托/接口/`object` 动态环留给 S12/S13，避免不可判定图引发高误报 |
 | S12 | 事件订阅绑定订阅者生命周期 | 已落地，见 docs/SPEC.md §6.4：`+=` 目标以 this 为根时 lambda 弱捕获 this，订阅者释放即失效；其余目标保持强捕获 |
 | S13 | debug 环诊断 | 已落地，见 docs/ZANC_CLI.md §1.5：`--check-leaks` 退出报告试探删除残留对象，逐条打印孤儿环路径；`Environment.Exit` 只计孤儿环 |
-| S14 | 结构化崩溃报告 | 崩溃输出 JSON：调用栈、调度种子（§4.3）、最近输入帧（§6.2），可直接交给 AI |
+| S14 | 结构化崩溃报告 | **已落地**：`stdlib/System/Diagnostics/CrashReporter.zan`、`src/runtime/Core/CoreEh.zan`、`src/runtime/crash/rt_crash_posix.zan` 与 `rt_crash_win_{io,guard}.zan` 支持 `ZAN_CRASH_JSON=<路径>`（及 POSIX `ZAN_CRASH_FORMAT=json`），零堆分配输出 `zan-crash-v1` JSON（含信号/异常码、故障地址、调用栈、`sched_seed`、`recent_input_frames`） |
 | S15 | 资源未释放告警 | 已落地：`DisposableLeakPass`（`W2203` + fix-it）检测未入 `using`/未释放且未转移所有权的局部 `IDisposable` |
 
 S11 + S12 预计覆盖 GUI 场景绝大部分泄漏来源（父子节点、事件回调）。
@@ -157,19 +157,18 @@ S11 + S12 预计覆盖 GUI 场景绝大部分泄漏来源（父子节点、事�
 
 **附带性能收益**：编译器能证明不跨线程的对象，使用**非原子引用计数**（配合 `OBJECT_LAYOUT.md §1`：要么纯静态线程封闭、直接发射内联非原子加减且禁挂跨线程弱引用；要么在发送给其他线程之前由拥有者线程独占递归执行 `markShared`，**严禁跨线程运行期并发清零 `OBJ_TW_NON_ATOMIC`**）。跨 `.zmod` 公开边界需依托显式/固化契约签名。ARC 主要开销来自原子操作与冗余 retain/release 对，此项结合 MIR 借用消除预期使多数对象的 RC 开销显著下降（需基准证明，见 §8 P4）。
 
-### 4.2 S17 结构化并发
+### 4.2 S17 结构化并发（已落地）
 
-- 子任务生命周期不超出父作用域；取消信号自动向下传播；不存在孤儿任务。
-- `async` 任务中未被观察的异常 → 编译期告警。
+- **结构化任务树**：`stdlib/System/Threading/TaskGroup.zan` 与 `TaskTree.zan` 实现父子生命周期绑定、兄弟联动取消、超时取消与 `Dispose` 自动清理，消除孤儿任务。
+- **未观察异步任务告警**：`src/compiler/Sema/ParseRiskChecker.zan` 检测丢弃未 `await` / 未保存的 `Task` / `Task<T>` 表达式，默认发 `W2214`，`--publish` / `--release` 默认报错（`--no-strict-tasks` 为显式降级口）。
 
 ### 4.3 S18 确定性测试调度器（已落地主干）
 
-`AsyncRuntime` 单线程确定性驱动与虚拟时钟 API 已落地（见 `stdlib/System/Threading/`）；并发调度种子记录与 DAP 时间回溯调试作为后续扩展。
+`AsyncRuntime` 单线程确定性驱动与虚拟时钟 API 已落地（见 `stdlib/System/Threading/`）；并发调度种子记录与崩溃报告联动已落地（见 S14），DAP 时间回溯调试作为后续扩展。
 
-### 4.4 S19 UI 线程归属推导
+### 4.4 S19 UI 线程归属推导（已落地）
 
-`Control` 及其派生类成员自动归属 UI 线程；后台线程直接调用 → 编译错误，fix-it 为
-`await Ui.Post(...)`。
+`Control` 及其派生类已标注 `[UiThreadOnly]`；`src/compiler/Sema/SendableChecker.zan` 静态拦截从后台线程（`Thread.Start` / `Task.Run`）直接访问 UI 线程归属类型，默认发 `W2211`，`--strict-sendable` / `--publish` / `--release` 下报错 `E3109`。
 
 ---
 
@@ -205,7 +204,7 @@ zan run app.zan --ui-dump json   # 输出当前窗口语义树快照
 无障碍、UI 测试、AI agent 共用同一棵树。**AI 读文本即可理解界面，无需截图。**
 
 **S22 `zan ui check` 布局不变量。**（已落地：`Gui.Testing.UiCheck` + `zan-check` 的 ui 步，
-见 [CLI 检查报告](ZANC_CLI.md#18-一条命令的检查报告zan-checks5)；对比度暂未检查；full 档 `template_ui_check` 从 `templates/gui` 生成示例工程并运行布局检查）无头运行，自动遍历项目所有窗体：
+见 [CLI 检查报告](ZANC_CLI.md#18-一条命令的检查报告zan-checks5)；含 `offscreen` / `collapsed` / `truncated` / `small_target` / `overlap` 与 `low_contrast` WCAG 2.1 AA 对比度检查——常规文本 4.5:1、大号文本 ≥24px 或加粗 ≥19px 为 3.0:1，禁用控件与 `free-layout` 豁免，钉 `conformance_gui_uicheck_contrast`；full 档 `template_ui_check` 从 `templates/gui` 生成示例工程并运行布局检查）无头运行，自动遍历项目所有窗体：
 
 - 文字截断、可交互控件重叠、超出窗口、点击区域过小、对比度不足；
 - 100% / 150% / 200% DPI 各跑一遍；
@@ -267,11 +266,10 @@ ui.Snapshot("login_ok");   // 语义树快照为主（文本、可 diff），像
 debug 下每帧检查。配合**机器人模糊测试**：无头仿真以千倍速运行随机/AI 输入，
 自动发现崩溃、卡死（softlock）、经济溢出。
 
-**S28 设计结构可证：**
+**S28 设计结构可证（已落地）：**
 
-- 任务、AI、技能状态机以 `enum` + `switch` 表达；确定性模式下强制 `switch`
-  穷尽，编译器报告不可达状态与死状态。
-- 配置表（`Zan.Game.Data`）构建期对照类型校验；表间引用（物品/技能 ID）构建期验证。
+- 任务、AI、技能状态机以 `enum` + `switch` 表达；枚举/ADT/布尔穷尽 `switch` 检查 `W2205`（含缺失分支 fix-it）与确定性返回推导已落地（见 `src/compiler/Sema/TypeChecker.Patterns.zan`）。
+- 配置表（`Zan.Game.Data`）类型校验与表间引用校验已落地：`TableSchema` 支持 `col:ref:target` / `col:ref?:target` 声明并通过 `TableSchema.ValidateCrossRefs` 校验物品/技能等跨表外键引用。
 
 **S29 帧预算静态检查。** `Update` / `FixedUpdate` 等每帧路径上的对象分配与高频
 引用计数增减 → 告警；可用 `[FrameHot]` 显式标注其他热路径。
@@ -293,14 +291,14 @@ debug 下每帧检查。配合**机器人模糊测试**：无头仿真以千倍�
 
 按依赖与收益排序；每阶段落地即按 WC 附录 §7 把对应小节改写为当前实现。
 
-- **P3 游戏已落地主干**：S25 `[Deterministic]` 命名空间/类型/方法效果检查（`S0132`，禁墙钟/未加种随机/平台 `libm`/FMA/IO/线程/`Gui`/跨边界未标注调用 + 代码生成禁用 `--fp-contract`）与纯 Zan 确定性软实现数学库 `System.DetMath` 已落地；S26–S27 已落地；S28 枚举/ADT/布尔穷尽 `switch` 检查 `W2205` 与确定性返回推导已落地（仅余 `Zan.Game.Data` 配置表构建期校验）；S29 `[FrameHot]`/`[ZeroAlloc]` 已落地。
+- **P3 游戏已落地**：S25 `[Deterministic]` 命名空间/类型/方法效果检查（`S0132`，禁墙钟/未加种随机/平台 `libm`/FMA/IO/线程/`Gui`/跨边界未标注调用 + 代码生成禁用 `--fp-contract`）与纯 Zan 确定性软实现数学库 `System.DetMath` 已落地；S26–S27 已落地；S28 枚举/ADT/布尔穷尽 `switch` 检查 `W2205` 与 `Zan.Game.Data` 配置表跨表外键校验（`TableSchema.ValidateCrossRefs`）已落地；S29 `[FrameHot]`/`[ZeroAlloc]` 已落地。
 
 | 阶段 | 状态与台账映射 | 内容 |
 |---|---|---|
 | **P1 地基** | ✅ 已落地 | S1–S5 AI 接口；S10 泄漏门禁；S11 环检查；S12 事件自动解绑；S13 环诊断 |
-| **P2 GUI** | ✅ 主干落地（存量持续向 AOT 迁移） | S20 标记编译 + `[HtmlView]` AOT；S21 语义树；S22 ui check；S23/S24 脱窗 UI 测试 |
-| **P3 游戏** | ✅ 主干落地（S25/S26/S27/S29 + S28 穷尽 `switch` 已落地） | S25 确定性模式 + `DetMath`；S26 回放回归；S27 不变量 + 机器人；S28 穷尽 switch + 配置表校验；S29 帧预算检查 |
-| **P4 安全与并发** | 🔄 S18/S0131/S10–S13 已落地；其余并发与诊断细节持续补齐 | S6 安全插值；S7 能力清单；S8 可空流分析；S9 零 UB；S14–S17、S19 并发与诊断闭环 |
+| **P2 GUI** | ✅ 主干落地（存量持续向 AOT 迁移） | S20 标记编译 + `[HtmlView]` AOT；S21 语义树；S22 ui check（含对比度）；S23/S24 脱窗 UI 测试 |
+| **P3 游戏** | ✅ 已落地 | S25 确定性模式 + `DetMath`；S26 回放回归；S27 不变量 + 机器人；S28 穷尽 switch + 配置表跨表校验；S29 帧预算检查 |
+| **P4 安全与并发** | ✅ 主干落地（余 S16 非原子 RC 性能优化与 S8 stdlib 可空标注） | S6 安全插值；S7 能力清单；S8 可空流分析；S9 零 UB；S14 三端 JSON 崩溃报告；S15–S19 并发与诊断闭环 |
 | **P5 规范** | ✅ 已落地 | S30–S33 语义规范补全、规则互锚、泛型双路径差分与跨平台一致性矩阵 |
 
 ## 9. 对外差异化验证
