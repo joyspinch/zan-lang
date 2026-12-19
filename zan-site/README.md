@@ -1,6 +1,12 @@
 # Zan 官网与文档
 
-中英文展示站与语言文档站，采用原生 HTML、CSS、ES modules 和 Node 内置工具；没有第三方前端运行依赖。构建从当前仓库读取文档与包清单，输出可独立部署的静态站点。
+首页和包中心使用 Zan.Web 的 Controller、ViewData 和 View 实现 MVC。文档、中英文资源及 AI 索引仍预生成。静态站可独立运行，动态服务提供同一批数据的服务端渲染和筛选接口。发布流程见 [包中心与开发授权](../docs/PACKAGE_CENTER.md)。
+
+## MVC 源站
+
+在完整仓库运行，需要 Node.js 20+、已恢复的 SDK 包和 `build/zanc`（可用 `ZANC_PATH` 指定）。`npm --prefix zan-site run build:mvc` 同时生成静态站、`build/zan-site-mvc/views` 和原生服务。从仓库根目录运行 `build/zan-site-mvc/site.exe 4174`（Unix 去掉 `.exe`）。服务只监听环回地址，读取同一份 `build/zan-site/api/v1/packages.json`。发布时一同更新页面、视图和目录并重启实例。
+
+生产环境由反向代理或隧道将源站接到 HTTPS。给 Worker 配置独立的 `ZAN_MVC_ORIGIN`，例如 `https://origin.example.org`，不要指回网站本身。只有 `/`、`/zh-cn/`、`/packages/`、`/zh-cn/packages/` 和 `/api/v1/packages.json` 转发至 MVC，其他内容仍由静态资产和原有地区接口处理。未配置时默认使用静态页面和全量 JSON。`npm run deploy` 仅部署 Worker 和静态资产，无法启动原生进程。
 
 ## 本地预览
 
@@ -10,7 +16,7 @@
 npm --prefix zan-site run dev
 ```
 
-命令先构建，再启动 `http://127.0.0.1:4173/`。通过 `PORT` 环境变量可更换端口。服务统一读取 `build/zan-site/`，保证本地与部署后的文档、包目录、AI 导出一致。修改源码后重新运行构建并刷新页面；没有热更新。
+命令先构建并启动 MVC（`MVC_PORT` 默认 4174），再启动 `http://127.0.0.1:4173/`。通过 `PORT` 环境变量可更换端口。服务统一读取 `build/zan-site/`，保证本地与部署后的文档、包目录、AI 导出一致。修改源码后重新运行构建并刷新页面；没有热更新。
 
 已构建时只启动预览：
 
@@ -25,7 +31,7 @@ npm --prefix zan-site run check
 npm --prefix zan-site run build
 ```
 
-`check` 执行脚本语法检查、站点构建、多语言一致性检查，并在完整仓库中继续执行 `tests/site/docs.test.mjs`（独立站点压缩包没有该文件）。站点检查不替代使用目标 SDK 编译运行 Zan 程序。
+`check` 执行脚本语法检查、站点构建、多语言一致性检查，并在完整仓库中继续执行 `tests/site/docs.test.mjs`（测试需要主仓）。站点检查不替代使用目标 SDK 编译运行 Zan 程序。
 
 输出位于仓库 `build/zan-site/`。**务必部署构建后的 `build/zan-site/` 目录，绝不要直接上传或托管未构建的源码目录 `zan-site/`**（否则 `/assets/*`、`/src/package-catalog.js`、`/docs/*.html` 与 `/llms-full.txt` 会全部 404）。
 
@@ -66,7 +72,7 @@ npm run i18n:status -- --lang=en --record # 完成翻译和复核后才更新来
   ```
   `build:prod` 默认以 `SITE_URL=https://www.zanlang.top/` 生成 `sitemap.xml`、canonical、Open Graph 绝对 URL、UTF-8 `_headers`（保证 `.md` / `llms.txt` / `.json` 不乱码）与 `404.html`，再通过 `zan-site/wrangler.jsonc` 将 `../build/zan-site` 发布到 `zanlang` Worker。
 - **Cloudflare Pages / Workers Git 自动构建**：
-  - Root directory：仓库根目录 `.`（不要设为 `zan-site`，因为构建需要读取仓库根目录的 `packages/` 与 `assets/brand/`）
+  - Root directory：仓库根目录 `.`（不要设为 `zan-site`，因为构建需要 `tools/sdk_packages/zan.lock`，可选读取 `packages/` 与 `assets/brand/`）
   - Build command：`npm --prefix zan-site run build:prod`
   - Deploy / Build output directory：`build/zan-site`
 

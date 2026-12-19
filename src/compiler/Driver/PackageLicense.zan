@@ -1,0 +1,84 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Compiler.Packaging;
+
+namespace Zan.Compiler.Driver;
+
+// Offline publisher grants for package dependencies. Never contact a vendor or
+// include a developer's credential in emitted code, logs or project metadata.
+public class PackageLicense {
+    private static string Field(string text, string key) {
+        if (text.StartsWith("{")) return PackageDiscovery.ExtractJsonStringField(text, key);
+        List<string> lines = text.Split("\n");
+        for (int i = 0; i < lines.Count; i++) {
+            string line = lines[i].Trim();
+            if (line == "[package]") continue;
+            if (line.StartsWith("[")) break;
+            int eq = line.IndexOf("=");
+            if (eq <= 0 || line.Substring(0, eq).Trim() != key) continue;
+            return PackageDiscovery.UnquoteManifestValue(line.Substring(eq + 1).Trim());
+        }
+        return "";
+    }
+
+    private static bool Token(string value) {
+        if (value.Length == 0 || value.Length > 128 || value.StartsWith(".")) return false;
+        for (int i = 0; i < value.Length; i++) {
+            int c = value[i] & 255;
+            if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
+                c == 46 || c == 45 || c == 95 || c == 43) continue;
+            return false;
+        }
+        return true;
+    }
+
+    private static bool Hex(string value, int size) {
+        if (value.Length != size) return false;
+        return ByteBuf.Hex(ByteBuf.FromHex(value)) == value.ToLower();
+    }
+
+    public static string Check(string root, bool publish) {
+        string dir = Path.GetFileName(root).ToLower() == "src" ? Path.GetDirectoryName(root) : root;
+        string file = Path.Combine(dir, "zan.pkg");
+        if (!File.Exists(file)) file = Path.Combine(dir, "zan.json");
+        if (!File.Exists(file)) return "";
+        try {
+            string text = File.ReadAllText(file).Trim();
+            if (!text.Contains("pricing") && !text.Contains("license_key")) return "";
+            string pricing = Field(text, "pricing");
+            string key = Field(text, "license_key");
+            if ((pricing == "" || pricing == "free") && key == "") return "";
+            string name = Field(text, "name");
+            string version = Field(text, "version");
+            if (pricing != "paid" || !Token(name) || !Token(version) || !Hex(key, 130) || !key.StartsWith("04"))
+                return "invalid commercial package metadata in " + file;
+            string folder = Environment.GetEnvironmentVariable("ZAN_LICENSE_DIR");
+            string grant = name + "@" + version + ".license";
+            if (folder == null || !Path.IsPathRooted(folder) || !File.Exists(Path.Combine(folder, grant)))
+                return name + " requires a publisher license. Place " + grant + " in ZAN_LICENSE_DIR (absolute path)";
+            List<string> lines = File.ReadAllText(Path.Combine(folder, grant)).Trim().Split("\n");
+            string invalid = "invalid publisher license for " + name + "@" + version;
+            if (lines.Count != 4) return invalid;
+            string kind = lines[0].Trim();
+            string subject = lines[1].Trim();
+            string expiry = lines[2].Trim();
+            string signature = lines[3].Trim();
+            if ((kind != "paid" && kind != "trial") || !Token(subject) || !Hex(signature, 128) ||
+                expiry.Length == 0 || expiry.Length > 12) return invalid;
+            long until = 0L;
+            for (int i = 0; i < expiry.Length; i++) {
+                int digit = (expiry[i] & 255) - 48;
+                if (digit < 0 || digit > 9) return invalid;
+                until = until * 10L + digit;
+            }
+            string payload = "zan-development-v1\n" + name + "\n" + version + "\n" + kind + "\n" + subject + "\n" + expiry + "\n";
+            if (!P256.VerifyRaw(ByteBuf.FromHex(key), ByteBuf.FromString(payload), ByteBuf.FromHex(signature))) return invalid;
+            if (kind == "trial" && (until == 0L || publish)) return "trial cannot authorize publication or unlimited use of " + name;
+            if (until != 0L && DateTime.GetCurrentUnixMilliseconds() / 1000L >= until) return "expired publisher license for " + name;
+            return "";
+        } catch (Exception) {
+            return "cannot read package or publisher license for " + file;
+        }
+    }
+}

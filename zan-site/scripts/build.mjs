@@ -1,3 +1,4 @@
+import { buildCenter } from './center.mjs';
 import { copyFile, readFile, lstat, mkdir, readdir, unlink, writeFile } from 'node:fs/promises';
 import { loadLocales, switcher, alternateLinks } from './locales.mjs';
 import { documentationDate } from '../src/documentation.js';
@@ -113,6 +114,7 @@ const brandAssets = [
   ['banner/zan-banner.png', 'social.png'],
 ];
 const languages = await loadLocales();
+const releases = await buildCenter(output, languages, ensureDirectory);
 
 const site = siteBase(process.env.SITE_URL);
 const brand = resolve(root, '../assets/brand');
@@ -151,10 +153,10 @@ for (const locale of languages) {
     await moduleFile('package-guide', { packageTitles, packageDescriptions });
     await moduleFile('documentation', { documentationDate, documents });
   }
-  const values = { ...home, lang, assets: path ? '../assets' : './assets' };
+  const values = { ...home, lang, sdkCount: String(catalog.length), releaseCount: '{{releaseCount}}', assets: path ? '../assets' : './assets' };
   let html = template.replace(/{{(\w+)}}/g, (_, key) => {
     if (!Object.hasOwn(values, key)) throw new Error(`Unknown homepage key: ${key}`);
-    return escapeHtml(values[key]);
+    return escapeHtml(values[key].replaceAll('{count}', String(catalog.length)));
   }).replace('<!-- languages -->', switcher(locale, ''));
   html = html.replace(/<\/code> +(?=[.,)])/g, '</code>').replace(/([(\/]) +<code>/g, '$1<code>');
   const meta = [`<meta property="og:locale" content="${locale.og}">`];
@@ -162,11 +164,13 @@ for (const locale of languages) {
     html = html.replace(`content="${values.assets}/social.png"`, `content="${escapeHtml(new URL('assets/social.png', site).href)}"`);
     meta.push(`<link rel="canonical" href="${escapeHtml(base.href)}">`, `<meta property="og:url" content="${escapeHtml(base.href)}">`, alternateLinks(locale, '', base));
   }
-  await writeFile(join(dest, 'index.html'), html.replace('</head>', meta.join('\n') + '\n</head>'));
+  html = html.replace('</head>', meta.join('\n') + '\n</head>');
+  await writeFile(join(output, `../zan-site-mvc/views/Home.Index.${path ? 'zh' : 'en'}.html`), html);
+  await writeFile(join(dest, 'index.html'), html.replaceAll('{{releaseCount}}', String(releases)));
   await writeFile(join(dest, '404.html'), notFoundHtml(locale, base?.pathname || `/${path}`));
   const result = await generateDocs(root, dest, { locale, base, catalog, source });
   chapters[lang] = result.chapters;
-  if (site) for (const page of ['', ...result.pages]) urls.push(new URL(page, base).href);
+  if (site) for (const page of ['', 'packages/', ...result.pages]) urls.push(new URL(page, base).href);
   console.log(`${lang}: homepage and ${result.pages.length} chapters`);
 }
 // Pair translated headings against the source even when another language owns /.

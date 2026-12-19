@@ -14,8 +14,18 @@ export function siteResponse(url, country) {
   return null;
 }
 
+// Forward only public, read-only catalog routes. Never relay credentials or user headers.
+export function catalogResponse(url, origin, method) {
+  if (!origin || !['GET','HEAD'].includes(method) ||
+      !['/','/zh-cn/','/api/v1/packages.json','/packages/','/zh-cn/packages/'].includes(url.pathname)) return null;
+  const target = new URL(url.pathname, origin);
+  target.search = url.search;
+  return fetch(target, {redirect: 'error', signal: AbortSignal.timeout(8000)});
+}
+
 export default {
   fetch(request, env) {
-    return siteResponse(new URL(request.url), request.cf?.country) ?? env.ASSETS.fetch(request);
+    const url = new URL(request.url);
+    return siteResponse(url, request.cf?.country) ?? catalogResponse(url, env.ZAN_MVC_ORIGIN, request.method) ?? env.ASSETS.fetch(request);
   },
 };

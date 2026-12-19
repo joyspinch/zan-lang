@@ -37,7 +37,7 @@ Zan 是一门**语法简洁明了、上手简单、LLVM 原生 AOT 编译、ARC 
 | 并发 | `async/await` 状态机、`Task`、调度器、Channel 与取消 | [异步与并发](async.md) |
 | 原生接口 | 怎样声明 C 函数、检查布局、零拷贝视图和管理原生地址 | [原生互操作](interop.md) |
 | 工程 | 纯 Zan 自举编译器、调试/发布双档、移动打包与诊断 | [工具链](tooling.md) |
-| 能力查找 | 138 控件 GUI、3D、无头 Office、网络、数据、AI 与 88 包 | [标准库与包](libraries.md) |
+| 能力查找 | 138 控件 GUI、3D、无头 Office、网络、数据、AI 与扩展包 | [标准库与包](libraries.md) |
 | 目标环境 | 7 大平台与 RISC-V 的编译、运行、GUI 与打包状态 | [平台支持](platforms.md) |
 | AI 协作 | 怎样让模型基于真实签名、源码与编译证据闭环开发 | [AI 开发指南](ai.md) |
 

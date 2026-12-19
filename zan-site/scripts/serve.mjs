@@ -1,4 +1,4 @@
-import { siteResponse } from './worker.mjs';
+import { siteResponse, catalogResponse } from './worker.mjs';
 import { locales } from './locales.mjs';
 import { createServer } from 'node:http';
 import { readFile, realpath, stat } from 'node:fs/promises';
@@ -55,9 +55,12 @@ const server = createServer(async (request, response) => {
   if (!['GET', 'HEAD'].includes(request.method)) { sendError(405, 'Method not allowed', { Allow: 'GET, HEAD' }); return; }
   try {
     const candidate = safePath(request.url);
-    const route = siteResponse(new URL(request.url, `http://${request.headers.host}`), process.env.ZAN_COUNTRY);
+    const url = new URL(request.url, `http://${request.headers.host}`);
+    const route = siteResponse(url, process.env.ZAN_COUNTRY) ?? await catalogResponse(url, process.env.ZAN_MVC_ORIGIN, request.method);
     if (route) {
-      response.writeHead(route.status, Object.fromEntries(route.headers));
+      const headers = Object.fromEntries(route.headers);
+      for (const name of ['connection','transfer-encoding','content-encoding','content-length']) delete headers[name];
+      response.writeHead(route.status, headers);
       response.end(request.method === 'HEAD' ? undefined : await route.text());
       return;
     }

@@ -8,7 +8,7 @@ Zan is a statically typed language for native applications and systems software.
 
 1. **Native delivery with familiar syntax.** Write classes, generic types and async methods. The compiler emits machine code without requiring a managed VM or explicit lifetime annotations.
 2. **Desktop UI without a bundled browser.** Map HTML and CSS to 138 retained controls. Use `@layer`, `light-dark()`, `env()`, `<include>`, `Nav` and `GuiDevTools` within the supported markup subset. Add a browser engine only when the application needs one.
-3. **Source you can inspect.** The standard library and 88 first-party packages ship as `.zan` source. An exact `using` import selects the requested namespace. The offline index, editor tools and MCP server help developers and coding assistants check the same definitions.
+3. **Source you can inspect.** The standard library and first-party packages ship as `.zan` source. An exact `using` import selects the requested namespace. The offline index, editor tools and MCP server help developers and coding assistants check the same definitions.
 4. **Libraries beyond the core.** Build 2D and 3D interfaces, automate documents without a GUI, run network services, work with databases or integrate commercial APIs.
 
 ## Comparing toolchains
