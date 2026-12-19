@@ -1,0 +1,167 @@
+using System;
+using System.IO;
+using System.Interop;
+using System.Text;
+using System.Threading;
+using System.Collections.Generic;
+
+namespace System.Diagnostics;
+
+// 跨平台进程状态探测原语（收口 Win32 OpenProcess/GetProcessTimes/QueryFullProcessImageNameW
+// 与 POSIX kill/proc_pidpath/proc_pidinfo/readlink，消除上层更新器与守护进程的 Native 能力传染）。
+public partial class Process {
+    #if WINDOWS
+    [DllImport("kernel32", EntryPoint = "OpenProcess")]
+    private static extern nint InspectOpenProcess(int access, int inherit, int pid);
+    [DllImport("kernel32", EntryPoint = "CloseHandle")]
+    private static extern int InspectCloseHandle(nint handle);
+    [DllImport("kernel32", EntryPoint = "WaitForSingleObject")]
+    private static extern int InspectWaitForSingleObject(nint handle, int milliseconds);
+    [DllImport("kernel32", EntryPoint = "GetProcessTimes")]
+    private static extern int InspectGetProcessTimes(nint handle, nint created, nint exited, nint kernel, nint user);
+    [DllImport("kernel32", EntryPoint = "QueryFullProcessImageNameW")]
+    private static extern int InspectQueryFullProcessImageName(nint handle, int flags, nint path, nint length);
+    #elif MACOS
+    [DllImport("crt", EntryPoint = "kill")]
+    private static extern int InspectPosixKill(int pid, int sig);
+    [DllImport("crt", EntryPoint = "proc_pidpath")]
+    private static extern int InspectMacProcPidPath(int pid, nint buffer, int bufferSize);
+    [DllImport("crt", EntryPoint = "proc_pidinfo")]
+    private static extern int InspectMacProcPidInfo(int pid, int flavor, long arg, nint buffer, int bufferSize);
+    #elif LINUX && !ANDROID && !OHOS
+    [DllImport("crt", EntryPoint = "kill")]
+    private static extern int InspectPosixKill(int pid, int sig);
+    [DllImport("crt", EntryPoint = "readlink")]
+    private static extern long InspectPosixReadlink(string path, nint buffer, long bufferSize);
+    #endif
+
+    private static string InspectToHex(byte[] data, int offset, int count) {
+        if (data == null || count <= 0 || offset < 0 || offset + count > data.Length) { return ""; }
+        string digits = "0123456789abcdef";
+        byte[] outb = new byte[count * 2];
+        for (int i = 0; i < count; i = i + 1) {
+            int b = data[offset + i] & 255;
+            outb[i * 2] = (byte)(digits[(b >> 4) & 15] & 255);
+            outb[i * 2 + 1] = (byte)(digits[b & 15] & 255);
+        }
+        return Encoding.GetString(outb, 0, count * 2);
+    }
+
+    // 探测指定 PID 的进程当前是否存活。
+    public static bool IsAlive(int pid) {
+        if (pid <= 0) { return false; }
+        #if WINDOWS
+        nint h = Process.InspectOpenProcess(1048576 | 4096, 0, pid);
+        if (h == 0) { return false; }
+        bool alive = Process.InspectWaitForSingleObject(h, 0) == 258;
+        Process.InspectCloseHandle(h);
+        return alive;
+        #elif MACOS || (LINUX && !ANDROID && !OHOS)
+        return Process.InspectPosixKill(pid, 0) == 0;
+        #else
+        return false;
+        #endif
+    }
+
+    // 返回指定 PID 进程的启动时间戳令牌（防 PID 复用）；不可读或不存在返回空串。
+    public static string GetStartToken(int pid) {
+        if (pid <= 0) { return ""; }
+        #if WINDOWS
+        nint h = Process.InspectOpenProcess(4096, 0, pid);
+        if (h == 0) { return ""; }
+        try {
+            byte[] times = new byte[32];
+            if (Process.InspectGetProcessTimes(h, (nint)times, (nint)times + 8, (nint)times + 16, (nint)times + 24) == 0) {
+                return "";
+            }
+            return Process.InspectToHex(times, 0, 8);
+        } finally {
+            Process.InspectCloseHandle(h);
+        }
+        #elif MACOS
+        // PROC_PIDTBSDINFO (flavor=3, sizeof=136): pbi_start_tvsec @ 120, pbi_start_tvusec @ 128
+        byte[] info = new byte[136];
+        if (Process.InspectMacProcPidInfo(pid, 3, 0L, (nint)info, 136) < 136) { return ""; }
+        return Process.InspectToHex(info, 120, 16);
+        #elif LINUX && !ANDROID && !OHOS
+        string statPath = "/proc/" + Convert.ToString(pid) + "/stat";
+        if (!File.Exists(statPath)) { return ""; }
+        try {
+            string text = File.ReadAllText(statPath);
+            int rparen = text.LastIndexOf(")");
+            if (rparen < 0 || rparen + 2 >= text.Length) { return ""; }
+            string tail = text.Substring(rparen + 2, text.Length - (rparen + 2)).Trim();
+            List<string> parts = tail.Split(" ");
+            if (parts.Count > 19) { return parts[19].Trim(); }
+        } catch (Exception ex) { }
+        return "";
+        #else
+        return "";
+        #endif
+    }
+
+    // 返回指定 PID 进程的可执行映像完整路径；不可读或不存在返回空串。
+    public static string GetImagePath(int pid) {
+        if (pid <= 0) { return ""; }
+        #if WINDOWS
+        nint h = Process.InspectOpenProcess(4096, 0, pid);
+        if (h == 0) { return ""; }
+        try {
+            byte[] buffer = new byte[65536];
+            int[] length = new int[1];
+            length[0] = 32768;
+            if (Process.InspectQueryFullProcessImageName(h, 0, (nint)buffer, (nint)length) == 0) { return ""; }
+            return Wide.Read((nint)buffer);
+        } finally {
+            Process.InspectCloseHandle(h);
+        }
+        #elif MACOS
+        byte[] buffer = new byte[4096];
+        int n = Process.InspectMacProcPidPath(pid, (nint)buffer, 4096);
+        if (n <= 0 || n > 4096) { return ""; }
+        return Encoding.UTF8.GetString(buffer, 0, n);
+        #elif LINUX && !ANDROID && !OHOS
+        byte[] buffer = new byte[4096];
+        long n = Process.InspectPosixReadlink("/proc/" + Convert.ToString(pid) + "/exe", (nint)buffer, 4095L);
+        if (n <= 0L || n > 4095L) { return ""; }
+        return Encoding.UTF8.GetString(buffer, 0, (int)n);
+        #else
+        return "";
+        #endif
+    }
+
+    // 等待指定 PID 且启动令牌匹配的进程退出（timeoutMs 内退出返回 true，超时返回 false）。
+    public static bool WaitForExitByPid(int pid, string expectedStartToken, int timeoutMs) {
+        if (pid <= 0) { return true; }
+        #if WINDOWS
+        nint h = Process.InspectOpenProcess(1048576 | 4096, 0, pid);
+        if (h == 0) { return true; }
+        try {
+            if (expectedStartToken != null && expectedStartToken.Length > 0) {
+                byte[] times = new byte[32];
+                if (Process.InspectGetProcessTimes(h, (nint)times, (nint)times + 8, (nint)times + 16, (nint)times + 24) == 0) {
+                    return true;
+                }
+                if (Process.InspectToHex(times, 0, 8) != expectedStartToken) { return true; }
+            }
+            return Process.InspectWaitForSingleObject(h, timeoutMs) == 0;
+        } finally {
+            Process.InspectCloseHandle(h);
+        }
+        #elif MACOS || (LINUX && !ANDROID && !OHOS)
+        int steps = timeoutMs / 50;
+        if (steps < 1) { steps = 1; }
+        for (int i = 0; i < steps; i = i + 1) {
+            if (!Process.IsAlive(pid)) { return true; }
+            if (i % 10 == 0 && expectedStartToken != null && expectedStartToken.Length > 0) {
+                string cur = Process.GetStartToken(pid);
+                if (cur == "" || cur != expectedStartToken) { return true; }
+            }
+            Thread.Sleep(50);
+        }
+        return !Process.IsAlive(pid);
+        #else
+        return true;
+        #endif
+    }
+}
