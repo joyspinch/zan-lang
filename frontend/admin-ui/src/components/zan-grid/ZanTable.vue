@@ -13,31 +13,27 @@ import {
 import {
   NAlert,
   NButton,
-  NCheckbox,
-  NCheckboxGroup,
   NDropdown,
   NEmpty,
   NForm,
   NFormItem,
-  NInput,
   NPagination,
-  NPopover,
   NRadioButton,
   NRadioGroup,
   NSkeleton,
   NTag
 } from 'naive-ui';
 import { useResizeObserver } from '@vueuse/core';
-import type { ColumnDef, GridApi, GridColumnLayout, GridContextMenuContext, SortModelItem } from 'zan-grid';
+import type { ColumnDef, GridApi, GridContextMenuContext, SortModelItem } from 'zan-grid';
 import { Grid } from 'zan-grid';
 import '@/styles/css/zan-grid.css';
 import { fieldAsync, getListAsync, listConfAsync } from '@/service/api/common';
 import { resolveCrudActionUrl } from '@/service/protocol';
 import { useAuthStore } from '@/store/modules/auth';
-import {
-  getCurrentAccountKey, getScopedLocalStorageItem, removeScopedLocalStorageItem, setScopedLocalStorageItem
-} from '@/utils/account';
-import { actionField, restoreTablePreferences, showDataColumns, tablePreferences, tableScopeKey, type TablePreferences } from './table-preferences';
+import { tablePreferences } from './table-preferences';
+import { useZanTablePreferences } from './composables/useZanTablePreferences';
+import ZanTableColumnChooser from './table/ZanTableColumnChooser.vue';
+import ZanTableSummaryStrip from './table/ZanTableSummaryStrip.vue';
 import { useThemeStore } from '@/store/modules/theme';
 import { useShellStore } from '@/store/modules/shell';
 import { resolveContextChartCandidate as resolveGridContextChartCandidate } from './chart-adapter';
@@ -149,11 +145,6 @@ const tools = ref<any[]>([]);
 const menuItems = ref<any[] | Record<string, any[]>>([]);
 const summaryCards = ref<SummaryCardItem[]>([]);
 const columnPresets = ref<ColumnPresetItem[]>([]);
-const columnSearch = ref('');
-const preferences = shallowRef<TablePreferences>({});
-const layoutScope = ref('');
-const layoutSaved = ref(true);
-let accountKey = '';
 const memoryScope = `temporary-${Date.now()}-${Math.random()}`;
 const headerCharts = ref<HeaderChartSpec[]>([]);
 let configuredSummary: SummaryCardItem[] = [];
@@ -165,7 +156,6 @@ const defaultHiddenFields = shallowRef(new Set<string>());
 const leftPanel = ref<LeftPanelSpec | null>(null);
 const leftPanelRef = ref<InstanceType<typeof LeftMasterPanel> | null>(null);
 const leftPanelSelectedValue = ref<string | number | null>(null);
-const columnPopoverVisible = ref(false);
 
 const params = reactive<Record<string, any>>({});
 const conf = reactive({
@@ -502,7 +492,7 @@ const getSelection = () => gridRef.value?.getSelectedRows() || [];
 const resolvedFilterStrategyProvider = computed(() => props.filterStrategyProvider || defaultFilterStrategyProvider);
 const filterStrategyTableKey = computed(() => {
   if (resolvedFilterStrategyProvider.value === defaultFilterStrategyProvider) {
-    return JSON.stringify([accountKey || memoryScope, layoutScope.value, activeTabKey.value]);
+    return JSON.stringify([accountKey.value || memoryScope, layoutScope.value, activeTabKey.value]);
   }
   // External providers own their namespace and retain the existing table key contract.
   return [
@@ -706,89 +696,44 @@ const buildColumns = useZanColumns({
   columnConfigs, inferredColumnTypes, defaultHiddenFields, autoRowActions, handleToolAction, handleSwitchChange
 });
 
-const view = computed(() => restoreTablePreferences(buildColumns.value, preferences.value));
-const columnLabels = computed(() => new Map(buildColumns.value.map(column => [column.field, column.header || column.field])));
-const columnOptions = computed(() => {
-  const search = columnSearch.value.trim().toLowerCase();
-  return view.value.layout.map(({ field, pinned }) => ({ field, pinned, label: columnLabels.value.get(field) || field }))
-    .filter(item => !search || `${item.label} ${item.field}`.toLowerCase().includes(search));
-});
-const matchingDataFields = computed(() => columnOptions.value.map(item => item.field).filter(field => field !== actionField));
-const visibleFields = computed(() => view.value.layout.filter(item => !item.hide).map(item => item.field));
-const visibleDataFields = computed(() => visibleFields.value.filter(field => field !== actionField));
-const lastVisibleField = computed(() => visibleDataFields.value.length === 1 ? visibleDataFields.value[0] : undefined);
-const activeColumnPreset = computed(() => {
-  const visible = new Set(visibleDataFields.value);
-  return columnPresets.value.find(preset => preset.fields.length === visible.size && preset.fields.every(f => visible.has(f)))?.key;
-});
-
-function loadPreferences(api: string) {
-  accountKey = '';
-  const userId = authStore.userInfo.UserID;
-  layoutScope.value = `grid:v1:${tableScopeKey({
-    userId, tenantId: shellStore.tenantId, companyCode: shellStore.companyCode,
-    context: shellStore.contextParams, api, table: props.tableName, tab: props.tab
-  })}`;
-  preferences.value = {};
-  try {
-    if (userId) accountKey = getCurrentAccountKey();
-    if (accountKey) {
-      const stored = getScopedLocalStorageItem(layoutScope.value, accountKey);
-      const restored = restoreTablePreferences(buildColumns.value, stored);
-      preferences.value = tablePreferences(buildColumns.value, restored.layout, restored.sort);
-    }
-    layoutSaved.value = !!accountKey;
-  } catch {
-    layoutSaved.value = false;
-  }
-  syncServerSort(view.value.sort);
-  columnPopoverVisible.value = false;
-}
-
-function savePreferences(next: TablePreferences) {
-  preferences.value = next;
-  if (!accountKey) return;
-  try {
-    if (Object.keys(next).length) setScopedLocalStorageItem(layoutScope.value, next, accountKey);
-    else removeScopedLocalStorageItem(layoutScope.value, accountKey);
-    layoutSaved.value = true;
-  } catch {
-    layoutSaved.value = false;
-  }
-}
-
-function handleLayoutChange(layout: GridColumnLayout[]) {
-  savePreferences(tablePreferences(buildColumns.value, layout, view.value.sort));
-}
-
-function setVisibleColumns(values: (string | number)[]) {
-  const visible = new Set(values);
-  handleLayoutChange(view.value.layout.map(item => ({ ...item, hide: !visible.has(item.field) })));
-}
-
-function pinColumn(field: string, event: Event) {
-  const value = (event.target as HTMLSelectElement).value;
-  const pinned = value === 'left' || value === 'right' ? value : undefined;
-  handleLayoutChange(view.value.layout.map(item => item.field === field ? { ...item, pinned } : item));
-}
-
-function resetLayout() {
-  const sorted = view.value.sort.length > 0;
-  savePreferences({});
-  columnSearch.value = '';
-  if (!sorted) return;
-  gridRef.value?.applyState({ sortModel: [] });
-  syncServerSort([]);
-  if (conf.showPages) {
+const {
+  accountKey,
+  columnSearch,
+  columnPopoverVisible,
+  layoutScope,
+  layoutSaved,
+  view,
+  columnOptions,
+  matchingDataFields,
+  visibleFields,
+  lastVisibleField,
+  activeColumnPreset,
+  loadPreferences,
+  savePreferences,
+  handleLayoutChange,
+  setVisibleColumns,
+  showMatchingColumns,
+  showAllColumns,
+  pinColumn,
+  applyColumnPreset,
+  resetLayout
+} = useZanTablePreferences({
+  buildColumns,
+  columnPresets,
+  gridRef,
+  getUserId: () => authStore.userInfo.UserID,
+  getTenantId: () => shellStore.tenantId,
+  getCompanyCode: () => shellStore.companyCode,
+  getContextParams: () => shellStore.contextParams,
+  getTableName: () => props.tableName,
+  getTab: () => props.tab,
+  isShowPages: () => conf.showPages,
+  syncServerSort,
+  onResetSortReload: () => {
     currentPage.value = 1;
     getData();
   }
-}
-
-watch(columnPopoverVisible, open => { if (!open) columnSearch.value = ''; });
-watch(gridRef, grid => {
-  if (grid && view.value.sort.length) grid.applyState({ sortModel: view.value.sort });
-}, { flush: 'post' });
+});
 
 let loadingDelayTimer: ReturnType<typeof setTimeout> | null = null;
 const clearLoadingDelayTimer = () => {
@@ -896,11 +841,6 @@ const clearLocalCaches = () => {
   cellSaves.detach();
 };
 
-const applyColumnPreset = (presetKey: string) => {
-  const preset = columnPresets.value.find(p => p.key === presetKey);
-  if (!preset) return;
-  handleLayoutChange(showDataColumns(view.value.layout, preset.fields));
-};
 
 const loadTableConf = async (
   apiObj: string,
@@ -1202,14 +1142,7 @@ onBeforeUnmount(() => {
       @action="handleLeftPanelAction"
     />
     <div class="zan-table-container flex-1 min-w-0">
-    <div v-if="summaryCards.length && !listError" class="zan-summary">
-      <div v-for="(card, idx) in summaryCards" :key="idx" class="summary-kpi-card" :data-tone="card.tone">
-        <div class="summary-kpi-label">{{ card.label }}</div>
-        <div class="summary-kpi-value tabular-nums">
-          {{ card.value }}<span v-if="card.suffix" class="summary-kpi-suffix">{{ card.suffix }}</span>
-        </div>
-      </div>
-    </div>
+    <ZanTableSummaryStrip v-if="summaryCards.length && !listError" :cards="summaryCards" />
 
     <HeaderChartStrip
       v-if="headerCharts.length > 0 && !listError"
@@ -1347,47 +1280,21 @@ onBeforeUnmount(() => {
           </template>
         </NButton>
 
-        <NPopover v-model:show="columnPopoverVisible" trigger="click" placement="bottom-end">
-          <template #trigger>
-            <NButton size="small" quaternary aria-label="显示列" title="显示/隐藏列">
-              <template #icon>
-                <SvgIcon icon="mdi:view-column-outline" />
-              </template>
-            </NButton>
-          </template>
-          <div class="column-chooser" @keydown.esc.stop="columnPopoverVisible = false">
-            <div class="column-heading">
-              <strong>显示列 · {{ visibleFields.length }}/{{ view.layout.length }}</strong>
-              <NButton text size="small" type="primary" title="重置列宽、顺序、固定、显示列及排序" @click="resetLayout">
-                恢复默认布局
-              </NButton>
-            </div>
-            <NInput v-model:value="columnSearch" clearable size="small" placeholder="搜索列名或字段" />
-            <div class="column-heading">
-              <span class="column-note">{{ columnSearch.trim() ? `匹配 ${columnOptions.length} 列` : '列名与固定位置' }}</span>
-              <NButton v-if="columnSearch.trim()" text size="small" type="primary" :disabled="!matchingDataFields.length"
-                @click="handleLayoutChange(showDataColumns(view.layout, matchingDataFields))">仅显示匹配列</NButton>
-              <NButton v-else text size="small" type="primary" :disabled="visibleFields.length === view.layout.length"
-                @click="setVisibleColumns(view.layout.map(item => item.field))">显示全部</NButton>
-            </div>
-            <NCheckboxGroup class="column-options" :value="visibleFields" @update:value="setVisibleColumns">
-              <div v-for="option in columnOptions" :key="option.field" class="column-option">
-                <NCheckbox :value="option.field" :title="option.label"
-                  :disabled="lastVisibleField === option.field" :aria-disabled="lastVisibleField === option.field">
-                  {{ option.label }}
-                </NCheckbox>
-                <select :aria-label="`${option.label}固定位置`" :value="option.pinned || ''" :class="{ pinned: option.pinned }"
-                  @change="pinColumn(option.field, $event)">
-                  <option value="">不固定</option>
-                  <option value="left">左固定</option>
-                  <option value="right">右固定</option>
-                </select>
-              </div>
-              <span v-if="!columnOptions.length" class="column-note">没有匹配的列</span>
-            </NCheckboxGroup>
-            <div class="column-note" role="status">{{ layoutSaved ? '列布局与排序自动保存在此浏览器' : '无法保存，改动仅本次有效' }}</div>
-          </div>
-        </NPopover>
+        <ZanTableColumnChooser
+          v-model:show="columnPopoverVisible"
+          v-model:search="columnSearch"
+          :total-columns="view.layout.length"
+          :visible-fields="visibleFields"
+          :column-options="columnOptions"
+          :matching-count="matchingDataFields.length"
+          :last-visible-field="lastVisibleField"
+          :layout-saved="layoutSaved"
+          @reset-layout="resetLayout"
+          @show-matching="showMatchingColumns"
+          @show-all="showAllColumns"
+          @set-visible="setVisibleColumns"
+          @pin-column="pinColumn"
+        />
       </div>
     </div>
 
@@ -1481,23 +1388,13 @@ onBeforeUnmount(() => {
   min-height: 0;
   overflow: auto;
 }
-.zan-table-header, .zan-table-tabs, .zan-table-toolbar, .zan-summary {
+.zan-table-header, .zan-table-tabs, .zan-table-toolbar {
   flex: none;
   padding: 12px var(--zan-gutter);
   border-bottom: 1px solid var(--zan-line);
 }
 .zan-table-tabs { overflow-x: auto; }
-.zan-summary { display: flex; overflow-x: auto; padding-block: 16px; }
-.summary-kpi-card { flex: 1 0 120px; padding-inline: var(--zan-gutter); }
-.summary-kpi-card:first-child { padding-left: 0; }
-.summary-kpi-card + .summary-kpi-card { border-left: 1px solid var(--zan-line); }
-.summary-kpi-label, .summary-kpi-suffix, .active-filters { font-size: 13px; color: var(--zan-muted); }
-.summary-kpi-suffix { margin-left: 4px; font-weight: 400; }
-.summary-kpi-value { font-size: 23px; font-weight: 650; line-height: 1.35; margin-top: 4px; }
-.summary-kpi-card:first-child, .summary-kpi-card[data-tone='primary'] { color: var(--zan-accent); }
-.summary-kpi-card[data-tone='warning'] { color: rgb(var(--warning-color)); }
-.summary-kpi-card[data-tone='error'] { color: rgb(var(--error-color)); }
-.summary-kpi-card[data-tone='success'] { color: rgb(var(--success-color)); }
+.active-filters { font-size: 13px; color: var(--zan-muted); }
 .inline-filter-form, .inline-filter-actions, .zan-table-toolbar, .left-panel, .right-panel {
   display: flex;
   flex-wrap: wrap;
@@ -1580,51 +1477,6 @@ onBeforeUnmount(() => {
   border-top: 1px solid var(--zan-line);
 }
 @media (max-width: 700px) {
-  .zan-summary { padding-block: 10px; }
-  .summary-kpi-card { flex-basis: 96px; }
-  .summary-kpi-value { font-size: 19px; }
   .inline-filter-item { max-width: none; flex-basis: 100%; }
-}
-
-.column-chooser {
-  width: min(310px, calc(100vw - 64px));
-  max-height: calc(100dvh - 100px);
-  overflow-y: auto;
-  display: grid;
-  gap: 12px;
-}
-.column-heading { display: flex; align-items: center; justify-content: space-between; }
-.column-options {
-  display: grid;
-  gap: 2px;
-  max-height: min(320px, 40vh);
-  overflow: auto;
-  padding: 2px;
-}
-.column-note { font-size: 12px; color: var(--zan-muted); }
-.column-option {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 6px;
-  border-radius: var(--zan-control-radius);
-}
-.column-option:hover, .column-option:focus-within { background: var(--zan-subtle); }
-.column-option :deep(.n-checkbox__label) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.column-option select {
-  background: var(--zan-surface);
-  border: 1px solid var(--zan-line);
-  border-radius: var(--zan-control-radius);
-  color: var(--zan-muted);
-  font-size: 12px;
-  padding: 3px 5px;
-  cursor: pointer;
-}
-.column-option select.pinned { color: var(--zan-accent); }
-.column-option select:focus-visible { outline: 2px solid var(--zan-accent); }
-.column-chooser > .column-note {
-  border-top: 1px solid var(--zan-line);
-  padding-top: 10px;
 }
 </style>
