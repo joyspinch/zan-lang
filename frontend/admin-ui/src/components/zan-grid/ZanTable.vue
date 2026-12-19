@@ -11,11 +11,8 @@ import {
 import {
   NAlert,
   NButton,
-  NEmpty,
-  NPagination,
   NRadioButton,
-  NRadioGroup,
-  NSkeleton
+  NRadioGroup
 } from 'naive-ui';
 import { useResizeObserver } from '@vueuse/core';
 import type { GridApi, SortModelItem } from 'zan-grid';
@@ -35,7 +32,9 @@ import {
 } from './composables/useZanTableTabs';
 import { useZanTableTools } from './composables/useZanTableTools';
 import ZanTableColumnChooser from './table/ZanTableColumnChooser.vue';
+import ZanTableEmptyState from './table/ZanTableEmptyState.vue';
 import ZanTableFilterBar from './table/ZanTableFilterBar.vue';
+import ZanTablePagination from './table/ZanTablePagination.vue';
 import ZanTableSummaryStrip from './table/ZanTableSummaryStrip.vue';
 import ZanTableToolbar from './table/ZanTableToolbar.vue';
 import { useThemeStore } from '@/store/modules/theme';
@@ -633,49 +632,34 @@ const exportCurrentPage = () => {
           @update-rows="handleRowsUpdate"
         >
           <template #empty>
-            <div class="table-feedback" :style="{ width: `${Math.max(0, tableWidth - 18)}px` }">
-              <div v-if="pending && !rows.length" role="status" aria-label="正在加载列表">
-                <NSkeleton v-if="loading" text :repeat="4" />
-              </div>
-              <template v-else-if="leftPanel && leftPanelSelectedValue == null">
-                <NSkeleton v-if="!leftPanelRef || leftPanelRef.loading" text :repeat="4" />
-                <NEmpty
-                  v-else
-                  size="small"
-                  :description="
-                    leftPanelRef.failed
-                      ? `请重试加载${leftPanel.title || '分类'}`
-                      : `暂无可用${leftPanel.title || '分类'}`
-                  "
-                />
-              </template>
-              <NEmpty v-else-if="!rows.length && filteredResult" size="small" description="没有符合查询条件的记录">
-                <template #extra><NButton text type="primary" @click="reset">重置查询条件</NButton></template>
-              </NEmpty>
-              <NEmpty v-else-if="rows.length" size="small" description="没有符合表头筛选的记录">
-                <template #extra><NButton text type="primary" @click="clearColumnFilters">清除列筛选</NButton></template>
-              </NEmpty>
-              <NEmpty v-else size="small" description="暂无记录" />
-            </div>
+            <ZanTableEmptyState
+              :table-width="tableWidth"
+              :pending="pending"
+              :loading="loading"
+              :rows-length="rows.length"
+              :left-panel="leftPanel"
+              :left-panel-selected-value="leftPanelSelectedValue"
+              :left-panel-ready="Boolean(leftPanelRef)"
+              :left-panel-loading="Boolean(leftPanelRef?.loading)"
+              :left-panel-failed="Boolean(leftPanelRef?.failed)"
+              :filtered-result="filteredResult"
+              @reset="reset"
+              @clear-column-filters="clearColumnFilters"
+            />
           </template>
         </Grid>
       </div>
 
-      <div v-if="conf.showPages && !listError" class="zan-table-pagination">
-        <span class="tabular-nums">共 {{ total }} 条</span>
-        <NPagination
-          v-model:page="currentPage"
-          :simple="compact"
-          :page-size="conf.pageSize"
-          :page-sizes="pageSizesArray"
-          :item-count="total"
-          size="small"
-          :show-size-picker="!compact"
-          :show-quick-jumper="!compact"
-          @update:page="getData()"
-          @update:page-size="handlePageSizeChange"
-        />
-      </div>
+      <ZanTablePagination
+        v-if="conf.showPages && !listError"
+        v-model:page="currentPage"
+        :page-size="conf.pageSize"
+        :page-sizes="pageSizesArray"
+        :total="total"
+        :compact="compact"
+        @update:page="getData()"
+        @update:page-size="handlePageSizeChange"
+      />
     </div>
   </div>
 </template>
@@ -721,26 +705,5 @@ const exportCurrentPage = () => {
 .zan-table-main :deep(.zan-grid-body) {
   min-height: 0;
 }
-.table-feedback {
-  position: sticky;
-  left: 0;
-  box-sizing: border-box;
-  padding: 24px 12px;
-  white-space: normal;
-  line-height: 1.5;
-}
 
-.zan-table-pagination {
-  flex: none;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  white-space: nowrap;
-  padding: 12px var(--zan-gutter);
-  color: var(--zan-muted);
-  font-size: 13px;
-  border-top: 1px solid var(--zan-line);
-}
 </style>
