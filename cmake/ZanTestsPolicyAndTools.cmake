@@ -1898,6 +1898,11 @@ if(Python3_Interpreter_FOUND)
     COMMAND ${Python3_EXECUTABLE} -I -B ${CMAKE_SOURCE_DIR}/tests/run_zanc_semantic_refs.py
       --zanc ${_zanc2_tool_compiler})
   set_tests_properties(tool_zanc_semantic_refs PROPERTIES TIMEOUT 120)
+
+  add_test(NAME unit_empty_first_unit_desugar
+    COMMAND ${Python3_EXECUTABLE} -I -B ${CMAKE_SOURCE_DIR}/tests/test_empty_first_unit.py
+      --zanc ${_zanc2_tool_compiler} --root ${CMAKE_SOURCE_DIR})
+  set_tests_properties(unit_empty_first_unit_desugar PROPERTIES TIMEOUT 120)
 endif()
 
 # ---- ProcessSpawn (live-process pipe primitives, B-ID202) ----
