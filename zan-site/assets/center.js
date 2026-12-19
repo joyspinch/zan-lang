@@ -44,3 +44,56 @@ for (const row of rows) {
     setTimeout(() => { copy.textContent = label; }, 2500);
   });
 }
+
+// Following a package stores only the last version opened on this browser.
+const labels = document.querySelector('section[data-watch]').dataset;
+let historyRequest;
+async function showHistory(row) {
+  if (row.dataset.historyLoaded) return;
+  try {
+    historyRequest ??= fetch(labels.api,{cache:'no-cache'}).then(response=>response.json());
+    const {packages} = await historyRequest;
+    const pkg = packages.find(item=>item.name===row.id && item.version===row.dataset.version);
+    if (!pkg?.history?.length || row.dataset.historyLoaded) return;
+    const links = document.createElement('div');
+    links.className = 'links';
+    links.textContent = labels.history;
+    for (const entry of pkg.history) {
+      if (!/^[0-9a-f]{40}$/.test(entry.gitCommit)) continue;
+      const anchor = document.createElement('a');
+      const repo = row.querySelector('.repo').href;
+      anchor.href = `${repo}/archive/${entry.gitCommit}.zip`;
+      anchor.textContent = `v${entry.version} ↓`;
+      anchor.title = entry.integrity;
+      links.append(anchor);
+    }
+    row.dataset.historyLoaded='true';
+    row.querySelector('.body').append(links);
+  } catch { historyRequest=null; }
+}
+for (const row of rows) {
+  const key = `zan.watch.${row.id}`, version = row.dataset.version;
+  const watch = document.createElement('button');
+  watch.className = 'copy';
+  const badge = document.createElement('small');
+  badge.className = 'update';
+  badge.textContent = labels.update;
+  badge.hidden = true;
+  row.querySelector('summary strong').after(badge);
+  row.querySelector('.links').append(watch);
+  function refresh(action) {
+    try {
+      const previous = localStorage.getItem(key);
+      if (action==='toggle' && previous) localStorage.removeItem(key);
+      else if (action==='toggle' || (action==='open' && previous)) localStorage.setItem(key,version);
+      const saved = localStorage.getItem(key);
+      badge.hidden = !saved || saved===version;
+      watch.textContent = saved ? labels.watching : labels.watch;
+      watch.setAttribute('aria-pressed',String(!!saved));
+    } catch { watch.disabled=true; watch.textContent=labels.unavailable; }
+  }
+  watch.onclick=()=>refresh('toggle');
+  row.addEventListener('toggle',()=>{if(row.open){refresh('open');showHistory(row);}});
+  refresh(row.open?'open':'load');
+  if (row.open) showHistory(row);
+}

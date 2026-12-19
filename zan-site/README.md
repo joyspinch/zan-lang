@@ -1,12 +1,34 @@
 # Zan 官网与文档
 
-首页和包中心使用 Zan.Web 的 Controller、ViewData 和 View 实现 MVC。文档、中英文资源及 AI 索引仍预生成。静态站可独立运行，动态服务提供同一批数据的服务端渲染和筛选接口。发布流程见 [包中心与开发授权](../docs/PACKAGE_CENTER.md)。
+首页、包中心和开发者发布中心使用 Zan.Web 的 Controller、ViewData 和 View 实现 MVC。文档、中英文资源及 AI 索引仍预生成。静态站可独立运行，动态服务提供同一批数据的服务端渲染和筛选接口。作者签名和维护者审核流程见 [包中心与开发授权](../docs/PACKAGE_CENTER.md)。
 
 ## MVC 源站
 
 在完整仓库运行，需要 Node.js 20+、已恢复的 SDK 包和 `build/zanc`（可用 `ZANC_PATH` 指定）。`npm --prefix zan-site run build:mvc` 同时生成静态站、`build/zan-site-mvc/views` 和原生服务。从仓库根目录运行 `build/zan-site-mvc/site.exe 4174`（Unix 去掉 `.exe`）。服务只监听环回地址，读取同一份 `build/zan-site/api/v1/packages.json`。发布时一同更新页面、视图和目录并重启实例。
 
-生产环境由反向代理或隧道将源站接到 HTTPS。给 Worker 配置独立的 `ZAN_MVC_ORIGIN`，例如 `https://origin.example.org`，不要指回网站本身。只有 `/`、`/zh-cn/`、`/packages/`、`/zh-cn/packages/` 和 `/api/v1/packages.json` 转发至 MVC，其他内容仍由静态资产和原有地区接口处理。未配置时默认使用静态页面和全量 JSON。`npm run deploy` 仅部署 Worker 和静态资产，无法启动原生进程。
+生产环境由反向代理或隧道将源站接到 HTTPS。给 Worker 配置独立的 `ZAN_MVC_ORIGIN`，例如 `https://origin.example.org`，不要指回网站本身。只有中英文首页、`/packages/`、`/zh-cn/packages/`、`/developers/`、`/zh-cn/developers/` 和 `/api/v1/packages.json` 转发至只读 MVC。未配置时默认使用静态页面和全量 JSON。`npm run deploy` 仅部署 Worker 和静态资产，无法启动原生进程。
+
+## 开发者投稿收件箱
+
+`GET /api/v1/submissions` 返回 `enabled` 状态。未配置存储或限流时默认关闭在线投稿，页面提供手动提交 GitHub 议题的入口。开启后，`POST /api/v1/submissions` 接受至多 16 KiB 的签名 JSON。首次入队返回 HTTP 202，重复投稿返回 HTTP 200 和相同回执。收件接口不接受源码归档、私钥或客户授权文件。线上页面需要 HTTPS 才能使用浏览器验签。
+
+在本地从仓库根目录启动，可用以下 PowerShell 命令启用测试收件箱。只允许监听 `127.0.0.1`，目录须在构建后的站点之外。每分钟最多接收 10 次提交请求，文件按 `<回执号>.json` 保存。测试结束后清理临时目录并取消该环境变量。
+
+```powershell
+$env:ZAN_RELEASE_INBOX = (New-Item -ItemType Directory -Force -Path _scratch/zan-site-inbox).FullName
+npm --prefix zan-site run dev
+```
+
+生产环境由 Worker 单独接收。先准备私有 R2 存储桶，禁用公开访问，限制读取和清理权限。将下列字段加入部署环境的 Wrangler 配置，替换为实际桶名与该账户中独立的数字命名空间 ID。限流键使用访问者 IP，计数按 Cloudflare 节点执行。
+
+```json
+{
+  "r2_buckets": [{"binding": "RELEASE_INBOX", "bucket_name": "<私有桶名>"}],
+  "ratelimits": [{"name": "RELEASE_LIMITER", "namespace_id": "<数字ID>", "simple": {"limit": 10, "period": 60}}]
+}
+```
+
+Worker 仅向 `pending/<回执号>.json` 写入经验证的公开字段。没有公开列举、读取或批准接口。维护者从私有桶取件，独立安装后使用 `scripts/package-release.mjs review` 审核。批准并提交 `snapshots/releases.json` 后重新构建站点并同步更新 MVC。构建会复核签名和版本顺序，涉及该记录文件的拉取请求还会检查历史记录只能追加。不要把待审目录发布为静态资源。
 
 ## 本地预览
 

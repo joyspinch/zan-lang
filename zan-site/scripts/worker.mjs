@@ -1,3 +1,5 @@
+import { submission } from './submissions.mjs';
+
 // Shared with the local preview. Only Cloudflare provides the visitor's country.
 export function siteResponse(url, country) {
   if (url.pathname === '/api/region') {
@@ -17,7 +19,7 @@ export function siteResponse(url, country) {
 // Forward only public, read-only catalog routes. Never relay credentials or user headers.
 export function catalogResponse(url, origin, method) {
   if (!origin || !['GET','HEAD'].includes(method) ||
-      !['/','/zh-cn/','/api/v1/packages.json','/packages/','/zh-cn/packages/'].includes(url.pathname)) return null;
+      !['/','/zh-cn/','/api/v1/packages.json','/packages/','/zh-cn/packages/','/developers/','/zh-cn/developers/'].includes(url.pathname)) return null;
   const target = new URL(url.pathname, origin);
   target.search = url.search;
   return fetch(target, {redirect: 'error', signal: AbortSignal.timeout(8000)});
@@ -26,6 +28,24 @@ export function catalogResponse(url, origin, method) {
 export default {
   fetch(request, env) {
     const url = new URL(request.url);
+    if (url.pathname==='/api/v1/submissions') {
+      return submission(request, env.RELEASE_INBOX && env.RELEASE_LIMITER ? {
+        async allow() {
+          const result = await env.RELEASE_LIMITER.limit({key:request.headers.get('CF-Connecting-IP') || 'unknown'});
+          return result.success;
+        },
+        async catalog() {
+          const path = new URL('/api/v1/packages.json',url);
+          const res = await (catalogResponse(path,env.ZAN_MVC_ORIGIN,'GET') ?? env.ASSETS.fetch(new Request(path)));
+          const body = await res.json();
+          if (!res.ok || body.schema!==1 || !Array.isArray(body.packages) || !body.packages.length) throw Error('catalog');
+          return body.packages;
+        },
+        async save(name,body) {
+          return !!await env.RELEASE_INBOX.put(`pending/${name}`,body,{onlyIf:{etagDoesNotMatch:'*'}});
+        }
+      } : null);
+    }
     return siteResponse(url, request.cf?.country) ?? catalogResponse(url, env.ZAN_MVC_ORIGIN, request.method) ?? env.ASSETS.fetch(request);
   },
 };

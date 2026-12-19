@@ -170,7 +170,7 @@ for (const locale of languages) {
   await writeFile(join(dest, '404.html'), notFoundHtml(locale, base?.pathname || `/${path}`));
   const result = await generateDocs(root, dest, { locale, base, catalog, source });
   chapters[lang] = result.chapters;
-  if (site) for (const page of ['', 'packages/', ...result.pages]) urls.push(new URL(page, base).href);
+  if (site) for (const page of ['', 'packages/', 'developers/', ...result.pages]) urls.push(new URL(page, base).href);
   console.log(`${lang}: homepage and ${result.pages.length} chapters`);
 }
 // Pair translated headings against the source even when another language owns /.

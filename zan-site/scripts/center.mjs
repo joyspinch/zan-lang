@@ -1,6 +1,7 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { escapeHtml } from './markdown.mjs';
+import { checkUpdate, validPurchase, verifyRelease } from '../assets/release.js';
 
 const json = async name => JSON.parse(await readFile(new URL(name, import.meta.url), 'utf8'));
 const optional = {
@@ -10,8 +11,8 @@ const optional = {
 };
 
 // Only reviewed releases enter the download index. Never infer ownership from a local folder.
-export function releaseIndex(entries, languages) {
-  const versions = new Set(entries.map(p => `${p.name}@${p.version}`));
+export function releaseIndex(entries, languages, releases = []) {
+  const versions = new Set([...entries,...releases].map(p => `${p.name}@${p.version}`));
   const names = new Set();
   return entries.map(p => {
     const {name, version, source, gitCommit, integrity, dependencies, author, license, pricing, purchase = ''} = p;
@@ -20,19 +21,45 @@ export function releaseIndex(entries, languages) {
         (name.toLowerCase().startsWith('zan.') && repo[1] !== 'joyspinch') || !/^\d+\.\d+\.\d+$/.test(version) ||
         !/^[a-f0-9]{40}$/.test(gitCommit) || !/^sha256:[a-f0-9]{64}$/.test(integrity) || !license || !author ||
         !dependencies.every(d => versions.has(d)) || !['free','paid'].includes(pricing) ||
-        (pricing === 'paid' ? new URL(purchase).protocol !== 'https:' : purchase !== '')) throw Error(`Invalid release ${name}`);
+        (pricing === 'paid' ? !validPurchase(purchase) : purchase !== '')) throw Error(`Invalid release ${name}`);
     names.add(name.toLowerCase());
     const repository = `https://github.com/${repo[1]}/${repo[2]}`;
     const [en, zh] = ['en','zh-CN'].map(lang => languages.find(l => l.lang === lang).packageTitles[name] ||
       (lang === 'zh-CN' && optional[name]) || p.description);
     const search = [name, en, zh, p.description, author, ...(p.namespaces ?? [])].join(' ').toLowerCase();
     const command = `zan-pm add ${name} "${version}" --source "github:${repo[1]}/${repo[2]}#${gitCommit}"\nzan-pm install --registry github:joyspinch\nzan-pm verify`;
-    return {name, version, source, gitCommit, integrity, dependencies, author, license, pricing, purchase,
+    const provenance = p.publisher ? {publisher:p.publisher, signature:p.signature, description:p.description,
+      history:releases.filter(r=>r.name===name && r.version!==version).map(r=>({
+        version:r.version, gitCommit:r.gitCommit, integrity:r.integrity, pricing:r.pricing
+      })).reverse()} : {};
+    return {name, version, source, gitCommit, integrity, dependencies, author, license, pricing, purchase, ...provenance,
       en, zh, search, command, repository, download: `${repository}/archive/${gitCommit}.zip`, requires: dependencies.join(', ') || '—'};
   }).sort((a,b) => a.name.localeCompare(b.name, 'en'));
 }
 
-export async function buildCenter(output, languages, ensureDirectory) {
+// Keep the consumer API at one current row per name. All historical rows are
+// independently signed and must retain the original repository and publisher.
+export async function reviewedIndex(official, releases, languages) {
+  const current = new Map();
+  for (const pkg of releases) {
+    await verifyRelease(pkg);
+    const id = pkg.name.toLowerCase();
+    const old = checkUpdate(pkg,[...official,...current.values()]);
+    const history = old?.history ?? [];
+    if (old) history.push({version:old.version});
+    current.set(id,{...pkg,history});
+  }
+  return releaseIndex([...official,...current.values()],languages,releases);
+}
+
+export function requireAppendOnly(previous, next) {
+  if (!Array.isArray(previous) || !Array.isArray(next) || next.length<previous.length ||
+      previous.some((pkg,i)=>JSON.stringify(pkg)!==JSON.stringify(next[i]))) {
+    throw Error('Published releases cannot be removed, reordered or edited. Append a new signed version.');
+  }
+}
+
+export async function catalog(languages, releases) {
   const pinned = await json('../../tools/sdk_packages/zan.lock');
   const metadata = new Map((await json('../snapshots/packages.json')).packages.map(p => [p.name,p]));
   const entries = pinned.packages.map(pin => {
@@ -40,11 +67,18 @@ export async function buildCenter(output, languages, ensureDirectory) {
     if (!pkg || pkg.version !== pin.version || pkg.license !== 'MIT') throw Error(`Review SDK metadata for ${pin.name}`);
     return {...pkg, ...pin, pricing: 'free'};
   });
-  const packages = releaseIndex(entries.concat(await json('../snapshots/extensions.json')), languages);
+  const extra = await json('../snapshots/extensions.json');
+  if (extra.some(p=>!p.name.startsWith('Zan.') || p.publisher)) throw Error('Use signed releases for third-party packages');
+  return reviewedIndex(entries.concat(extra), releases ?? await json('../snapshots/releases.json'), languages);
+}
+
+export async function buildCenter(output, languages, ensureDirectory) {
+  const packages = await catalog(languages);
   const views = join(output, '../zan-site-mvc/views');
   for (const dir of ['api','api/v1','../zan-site-mvc','../zan-site-mvc/views']) await ensureDirectory(join(output, dir));
   await writeFile(join(output, 'api/v1/packages.json'), JSON.stringify({schema: 1, packages}));
   const template = await readFile(new URL('../views/Packages.Index.html', import.meta.url), 'utf8');
+  const publish = await readFile(new URL('../views/Developers.Index.html', import.meta.url), 'utf8');
   for (const {path,lang} of languages) {
     const locale = lang === 'zh-CN' ? 'zh' : 'en';
     const text = await json(`../i18n/${lang}/center.json`);
@@ -57,6 +91,13 @@ export async function buildCenter(output, languages, ensureDirectory) {
     await ensureDirectory(join(output, path));
     await ensureDirectory(join(output, path, 'packages'));
     await writeFile(join(output, path, 'packages/index.html'), fallback);
+    const labels = await json(`../i18n/${lang}/developers.json`);
+    const developer = publish.replaceAll('@@root', path ? '../../' : '../')
+      .replaceAll('@@switchPath', path ? '../../developers/' : '../zh-cn/developers/')
+      .replace(/@@(\w+)/g, (_,key) => escapeHtml(labels[key] ?? text[key] ?? (()=>{throw Error(`Missing ${key}`)})()));
+    await writeFile(join(views, `Developers.Index.${locale}.html`),developer);
+    await ensureDirectory(join(output,path,'developers'));
+    await writeFile(join(output,path,'developers/index.html'),developer.replace('{{total}}',packages.length));
   }
   return packages.length;
 }

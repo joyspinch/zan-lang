@@ -1,15 +1,55 @@
 # Zan 包中心与开发授权
 
-官网提供目录、版本信息、公开包下载链接和作者的购买入口。定价、签发、收款、退款、发票和售后由作者负责。下载或加入清单不产生订单。当前仅收录可公开下载的 GitHub 发布内容，勿提交私有源码、客户信息、密钥或许可证文件。
+官网提供目录、版本信息、公开包下载链接和作者的购买入口。定价、签发、收款、退款、发票和售后由作者负责。下载或加入清单不产生订单。当前仅收录可公开下载的 GitHub 发布内容。公开许可条款和作者公钥随包发布，私有源码、客户信息、私钥、内容密钥和客户凭证须留在发行仓库之外。
 
-## 申请收录
+## 作者提交新包或版本
 
-1. 在作者拥有发布权的独立仓库提供 `zan.pkg`、`src/`、示例和许可条款。第三方使用自己的命名空间，`Zan.*` 保留给官方。商业包需说明开发、试用和再分发范围、收费渠道及支持方式。
-2. 通过官网「提交扩展」提交仓库、完整提交号、包名、版本、依赖和授权说明。也可向 `zan-site/snapshots/extensions.json` 提交变更。提交号必须来自可公开下载的版本。`zan-pm publish` 仍是本地检查。
-3. 维护者核对仓库所有权、许可、定价、依赖和外链。用独立项目执行 `zan-pm add <包名> <版本> --source "github:作者/仓库#完整提交号"`，再执行 `zan-pm install` 和 `zan-pm verify`。未注明来源的官方依赖需要 `--registry github:joyspinch`。核对下载内容与清单，尤其是生成器、原生库和授权公钥。目录记录的 `integrity` 取自 `zan.lock` 的内容树摘要，不能填 ZIP 或清单的摘要。
-4. 审核通过后记录 `name`、`version`、`description`、`author`、`license`、`pricing`、`source`、`gitCommit`、`integrity`、`dependencies`。`source` 为 `github:作者/仓库#main`，实际下载固定 `gitCommit`。依赖格式为 `包名@版本`，必须全部收录。付费项另填 HTTPS `purchase`。每个包首版展示一个版本，更新需重新审核。已分发的版本由作者保留，官网不提供独立归档存储。
+从包中心进入「开发者发布中心」 `/zh-cn/developers/` 或 `/developers/`。表单生成本机命令，也可直接选择已签名的 `release.json`。以下示例在 `zan-lang` 根目录运行，使用 PowerShell 7、Node.js 20+ 和 `build/zan-pm`（可用 `ZAN_PM_PATH` 指定）。
 
-官网的 SDK 记录来自 `tools/sdk_packages/zan.lock` 和已审核的 `zan-site/snapshots/packages.json`。额外收录的包独立维护，不随 SDK 默认安装。`GET /api/v1/packages.json` 返回 `schema=1` 和 `packages` 数组。MVC 支持 `q`、`pricing=free|paid` 查询，静态站返回全量目录。ZanAgent 默认只自动下载官方仓库的包，第三方先在网页查看、核对后自行安装。
+1. 首次发布生成作者 P-256 密钥并备份。已有签发开发许可的私钥可直接沿用，只需设置 `$key` 并用 `node scripts/package-license.mjs $key` 读取公钥。`init` 拒绝覆盖已有文件。
+
+```powershell
+$key = "$HOME/zan-publisher.pem"
+node scripts/package-release.mjs init $key
+```
+
+2. 在自己控制的公开仓库提供 `src/`、示例和许可条款。`zan.pkg` 顶层用双引号填写 `name`、`version`、`author`、`description`、`license` 和 `pricing`。使用自己的命名空间和三段数字版本号，例如 `Demo.Charts` 和 `1.0.0`。`Zan.*` 保留给官方。依赖版本须先收录，建议固定每个依赖的完整提交号。
+   - 免费包设 `pricing = "free"`，将工具输出的公钥单独一行保存为包根目录的 `publisher.pub`。
+   - 付费包设 `pricing = "paid"`，将同一公钥写入 `license_key`。准备公开的 HTTPS 购买页，说明开发、试用、再分发和售后条款。需要隐藏实现时，按下文先生成加密模块再提交发行仓库。
+3. 推送公开版本，替换示例中的仓库与 40 位小写提交号。在新建的验证项目安装该提交。`sign` 会运行 `zan-pm verify` 和本地 `zan-pm publish`，检查公开文件、作者公钥及加密模块，从 `zan.lock` 读取内容树摘要和依赖。工具不会上传文件。
+
+```powershell
+New-Item -ItemType Directory -Force -Path _scratch -ErrorAction Stop | Out-Null
+$verify = New-Item -ItemType Directory -Path "_scratch/release-$([guid]::NewGuid())" -ErrorAction Stop
+./build/zan-pm init Release.Check --project $verify.FullName &&
+./build/zan-pm add Demo.Charts 1.0.0 --source 'github:demo/charts#<40位小写提交号>' --project $verify.FullName &&
+./build/zan-pm install --registry github:joyspinch --project $verify.FullName
+```
+
+4. 确认安装成功后签名。下面为付费包示例，免费包省略最后的购买地址。输出的回执号由签名覆盖的公开内容计算，同一份内容再次签名仍得到相同回执。
+
+```powershell
+$file = Join-Path $verify.FullName release.json
+node scripts/package-release.mjs sign $key $verify.FullName Demo.Charts $file 'https://example.org/buy'
+```
+
+5. 在发布中心选择 `$file`（最大 16 KiB），浏览器本地验签后显示摘要。核对提交号、公钥、依赖和购买地址后确认提交，保存回执。收到回执表示等待审核。站点未启用在线收件时，可按页面提示把完整 JSON 贴入 GitHub 议题的代码块，议题内容公开。每次更新均需使用原包名、原仓库、原公钥和更高版本号重新申请。目前没有自助换钥或转让包名功能。
+
+## 维护者审核与发布
+
+1. 从私有收件箱 `pending/<回执号>.json` 或公开议题取出 JSON，保存到站点以外的临时目录。首次发布需独立确认仓库控制权，例如让已核实的仓库所有者在仓库中确认回执号。验签只能证明签名者持有对应私钥。核对包名、作者、许可、购买域名及版本承诺，检查源码、生成器、原生库、外链和依赖来源。
+2. 在隔离环境中使用可信工具链和自己的全新验证项目，按上面第 3 步独立安装核对过的提交。不要使用投稿人提供的锁文件、缓存、验证项目或命令脚本。将 `$file` 指向收到的 JSON，`$verify` 指向自己新建的目录对象。先预览，再决定是否批准。
+
+```powershell
+node scripts/package-release.mjs review $file $verify.FullName
+# 比对回执、版本、签名内容和人工审核结果后执行
+node scripts/package-release.mjs review $file $verify.FullName --approve
+git diff -- zan-site/snapshots/releases.json
+```
+
+3. `review` 比对独立安装得到的发行元数据、依赖仓库、提交号和内容摘要。`--approve` 再次校验并向本地 `zan-site/snapshots/releases.json` 追加签名记录。首个批准的版本绑定包名、仓库和公钥。保留所有旧记录，修订时追加新版本。检查变更并提交，按[站点说明](../zan-site/README.md)重新构建、部署并重启 MVC 实例。审核结束后由维护者清理已处理的收件箱条目。
+
+SDK 记录来自 `tools/sdk_packages/zan.lock` 和 `zan-site/snapshots/packages.json`，`extensions.json` 只收录其他官方包。第三方包不随 SDK 默认安装。`GET /api/v1/packages.json` 返回 `schema=1`，每个包保留一条当前记录。第三方包的 `history` 提供旧版提交号和内容摘要。下载链接固定到 GitHub 提交，作者须保留历史版本。包中心的关注记录保存在当前浏览器，再次访问时提示版本变化。MVC 支持 `q`、`pricing=free|paid` 查询，静态站返回全量目录。ZanAgent 默认只自动下载官方仓库的包，第三方先在网页核对再自行安装。
 
 ## 作者签发开发许可
 

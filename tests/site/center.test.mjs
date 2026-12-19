@@ -48,6 +48,12 @@ test('MVC delivers the same releases as static hosts, with language, query and p
     assert.equal(page.match(/<details /g).length,snapshot.packages.length);
     assert.ok(page.includes(path==='/'?'Package center':'包中心'));
     assert.doesNotMatch(page,/{{|@@/);
+    assert.ok(page.includes('../developers/'));
+    const developers = await (await request(path+'developers/')).text();
+    assert.ok(developers.includes(path==='/'?'Developer publishing center':'开发者发布中心'));
+    assert.ok(developers.includes(`(${snapshot.packages.length})`));
+    assert.doesNotMatch(developers,/{{|@@/);
+    assert.equal(developers.trim(),(await read(path.slice(1)+'developers/index.html')).trim());
   }
   const results = await (await request(`${route}?q=WeChat&pricing=free`)).json();
   assert.ok(results.packages.some(p=>p.name==='Zan.Sdk.Wechat'));
