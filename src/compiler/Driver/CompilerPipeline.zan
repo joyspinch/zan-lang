@@ -41,6 +41,7 @@ public class CompilerPipeline {
     private StringInterner interner;
     private AstArena arena;
     private List<int> unitRoots;
+    private string zmodContractsJson = "";
 
     public static CompileResult Run(CompileOptions opts) {
         CompilerPipeline pipeline = new CompilerPipeline();
@@ -175,6 +176,39 @@ public class CompilerPipeline {
         if (this.diag.HasErrors()) {
             this.metrics.ModuleLoadMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
             return this.Fail(1);
+        }
+
+        // Resolve project strictness (zan.proj strictness = Learn | Standard | Production; CLI --strictness overrides).
+        string strictRoot = (opts.PackageProject != null && opts.PackageProject.Length > 0)
+            ? opts.PackageProject
+            : (this.entryFiles.Count > 0 ? this.entryFiles[0] : "");
+        if (strictRoot.Length > 0) {
+            string projStrictness = "";
+            string strictErr = "";
+            PackageDiscovery.TryReadProjectStrictness(strictRoot, out projStrictness, out strictErr);
+            if (strictErr.Length > 0) {
+                this.diag.Error("D0005", strictErr, SourceSpan.Invalid());
+                return this.Fail(1);
+            }
+            opts.ApplyEffectiveStrictness(projStrictness);
+        }
+        if (opts.IsLearnStrictness() && opts.WarnLevel != "error") {
+            this.diag.SuppressCode("S0134");
+            this.diag.SuppressCode("S0136");
+            this.diag.SuppressCode("S0202");
+            this.diag.SuppressCode("S0203");
+            this.diag.SuppressCode("S0204");
+            this.diag.SuppressCode("W2111");
+            this.diag.SuppressCode("W2203");
+            this.diag.SuppressCode("W2205");
+            this.diag.SuppressCode("W2209");
+            this.diag.SuppressCode("W2210");
+            this.diag.SuppressCode("W2211");
+            this.diag.SuppressCode("W2212");
+            this.diag.SuppressCode("W2213");
+            this.diag.SuppressCode("W2214");
+            this.diag.SuppressCode("W2215");
+            this.diag.SuppressCode("W2216");
         }
 
         bool missingNamespacesFound = false;
@@ -329,6 +363,11 @@ public class CompilerPipeline {
         // Fast AI inner-loop exit (--check-only skips LLVM codegen and linking).
         if (opts.CheckOnly) {
             return this.Finish("", "", "", false, mirDump, stats);
+        }
+        if (opts.EmitKind == "zmod") {
+            this.zmodContractsJson = SurfaceSummaryEmitter.ExportZmodContractsJson(
+                this.arena, this.interner, sema, this.sourceMap, this.unitRoots, this.entryFiles.Count
+            );
         }
         sema = null;
         return this.Emit(mir, mirDump, stats);
@@ -559,7 +598,7 @@ public class CompilerPipeline {
             Console.WriteLine("[sema] analyzing " + Convert.ToString(this.unitRoots.Count) + " compilation unit(s)");
         }
         long phaseStart = Stopwatch.GetTimestamp();
-        SemaResult sema = TypeChecker.Analyze(this.arena, this.interner, this.diag, this.target, this.unitRoots, this.sourceMap, opts.Publish, opts.StrictNull);
+        SemaResult sema = TypeChecker.Analyze(this.arena, this.interner, this.diag, this.target, this.unitRoots, this.sourceMap, opts.IsProductionStrictness(), opts.StrictNull);
         if (!this.diag.HasErrors()) {
             NoAllocChecker.Check(this.arena, sema, this.interner, this.diag, this.sourceMap, this.entryFiles);
         }
@@ -588,8 +627,8 @@ public class CompilerPipeline {
             this.metrics.AiGateMs = Stopwatch.GetElapsedTimeMilliseconds(aiStart);
         }
 
-        // 3a'. S7 package/project capability enforcement (--publish or --check-capabilities).
-        if (!this.diag.HasErrors() && (opts.Publish || opts.CheckCapabilities)) {
+        // 3a'. S7 package/project capability enforcement (--publish, Production strictness, or --check-capabilities).
+        if (!this.diag.HasErrors() && (opts.IsProductionStrictness() || opts.CheckCapabilities)) {
             SurfaceSummaryEmitter.CheckCapabilities(this.arena, this.interner, sema, this.sourceMap, this.unitRoots, this.entryFiles.Count, this.diag);
         }
 
@@ -787,9 +826,9 @@ public class CompilerPipeline {
                 depsSb.Append(this.sourceFiles[di]);
             }
             string depsText = depsSb.ToString();
-            string modKey = ZmodArtifact.ComputeDigest128(metaJson + "\n" + depsText);
+            string modKey = ZmodArtifact.ComputeDigest128(metaJson + "\n" + depsText + "\n" + this.zmodContractsJson);
             byte[] objBytes = File.Exists(objPath) ? File.ReadAllBytes(objPath) : new byte[0];
-            bool wroteZmod = ZmodArtifact.WriteArtifact(outPath, modKey, metaJson, depsText, objBytes);
+            bool wroteZmod = ZmodArtifact.WriteArtifact(outPath, modKey, metaJson, depsText, objBytes, this.zmodContractsJson);
             if (File.Exists(objPath)) { File.Delete(objPath); }
             if (!wroteZmod) {
                 this.diag.Error("D0010", "cannot write .zmod artifact '" + outPath + "'", SourceSpan.Invalid());

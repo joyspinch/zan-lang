@@ -129,6 +129,127 @@ public class SurfaceSummaryEmitter {
         return em.PrintQuery(queryName);
     }
 
+    /// <summary>
+    /// P0-2: Export deterministic zan-zmod-contracts-v1 JSON summarizing public type
+    /// contracts and public/protected method contracts, escaping throws, and capabilities
+    /// for embedding in .zmod CTRT sections.
+    /// </summary>
+    public static string ExportZmodContractsJson(
+        AstArena arena,
+        StringInterner interner,
+        SemaResult sema,
+        SourceMap sourceMap,
+        List<int> unitRoots,
+        int explicitFileCount
+    ) {
+        SurfaceSummaryEmitter em = new SurfaceSummaryEmitter(arena, interner, sema, sourceMap, explicitFileCount);
+        em.AnalyzeProgram(unitRoots);
+        return em.BuildZmodContractsJson();
+    }
+
+    private string BuildZmodContractsJson() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("{\"schema\":\"zan-zmod-contracts-v1\",\"types\":[");
+
+        // 1. Collect non-stdlib public types sorted by qualified name.
+        List<string> typeNames = new List<string>();
+        Dictionary<string, int> typeNameToSym = new Dictionary<string, int>();
+        if (this.sema != null && this.sema.Symbols != null) {
+            int symCount = this.sema.Symbols.SymbolCount();
+            for (int sid = 1; sid < symCount; sid = sid + 1) {
+                Symbol s = this.sema.Symbols.GetSymbol(sid);
+                if (!s.IsValid()) { continue; }
+                if (s.Kind != SymbolKind.Class && s.Kind != SymbolKind.Struct &&
+                    s.Kind != SymbolKind.Interface && s.Kind != SymbolKind.Enum) { continue; }
+                if (s.AstNodeId < 0 || s.AstNodeId >= this.arena.NodeCount()) { continue; }
+                AstNode d = this.arena.GetNode(s.AstNodeId);
+                if (this.IsStdlibSpan(d.Span)) { continue; }
+                if ((d.Flags & (AstFlags.Private() | AstFlags.Internal())) != 0) { continue; }
+                string tName = s.FullNameId > 0 ? this.interner.Get(s.FullNameId) : (s.NameId > 0 ? this.interner.Get(s.NameId) : "");
+                if (tName.Length == 0 || typeNameToSym.ContainsKey(tName)) { continue; }
+                typeNames.Add(tName);
+                typeNameToSym[tName] = sid;
+            }
+        }
+        SurfaceSummaryEmitter.SortStrings(typeNames);
+        for (int i = 0; i < typeNames.Count; i = i + 1) {
+            if (i > 0) { sb.Append(","); }
+            int sid = typeNameToSym[typeNames[i]];
+            sb.Append("{\"name\":");
+            DiagnosticRenderer.AppendJsonStr(sb, typeNames[i]);
+            sb.Append(",\"contracts\":[");
+            SurfaceSummaryEmitter.AppendCsvTagsJson(sb, this.FormatContractFlags(sid, true));
+            sb.Append("]}");
+        }
+
+        // 2. Collect non-stdlib public/protected methods & constructors sorted by label.
+        sb.Append("],\"methods\":[");
+        List<string> methodKeys = new List<string>();
+        Dictionary<string, int> methodKeyToIdx = new Dictionary<string, int>();
+        for (int i = 0; i < this.mSymIds.Count; i = i + 1) {
+            if (this.mIsStdlib[i]) { continue; }
+            AstNode md = this.arena.GetNode(this.mDeclIds[i]);
+            int oDeclId = this.mOwnerDeclIds[i];
+            bool allVisible = false;
+            if (oDeclId >= 0 && oDeclId < this.arena.NodeCount()) {
+                AstNode od = this.arena.GetNode(oDeclId);
+                if ((od.Flags & (AstFlags.Private() | AstFlags.Internal())) != 0) { continue; }
+                allVisible = od.Kind == AstKind.InterfaceDecl || od.Kind == AstKind.EnumDecl;
+            }
+            if (!allVisible && (md.Flags & (AstFlags.Public() | AstFlags.Protected())) == 0) { continue; }
+            string ns = this.mOwnerNs[i];
+            string qualLabel = (ns != null && ns.Length > 0) ? (ns + "." + this.mLabels[i]) : this.mLabels[i];
+            if (methodKeyToIdx.ContainsKey(qualLabel)) { continue; }
+            methodKeys.Add(qualLabel);
+            methodKeyToIdx[qualLabel] = i;
+        }
+        SurfaceSummaryEmitter.SortStrings(methodKeys);
+        for (int i = 0; i < methodKeys.Count; i = i + 1) {
+            if (i > 0) { sb.Append(","); }
+            int idx = methodKeyToIdx[methodKeys[i]];
+            sb.Append("{\"symbol\":");
+            DiagnosticRenderer.AppendJsonStr(sb, methodKeys[i]);
+            sb.Append(",\"contracts\":[");
+            SurfaceSummaryEmitter.AppendCsvTagsJson(sb, this.FormatContractFlags(this.mSymIds[idx], false));
+            sb.Append("],\"throws\":[");
+            List<string> throwsList = new List<string>();
+            for (int k = 0; k < this.mEscapeKeys[idx].Count; k = k + 1) { throwsList.Add(this.mEscapeKeys[idx][k]); }
+            SurfaceSummaryEmitter.SortStrings(throwsList);
+            for (int k = 0; k < throwsList.Count; k = k + 1) {
+                if (k > 0) { sb.Append(","); }
+                DiagnosticRenderer.AppendJsonStr(sb, throwsList[k]);
+            }
+            sb.Append("],\"capabilities\":[");
+            List<int> capIds = new List<int>();
+            for (int k = 0; k < this.mCapKeys[idx].Count; k = k + 1) { capIds.Add(this.mCapKeys[idx][k]); }
+            SurfaceSummaryEmitter.SortInts(capIds);
+            int emittedCaps = 0;
+            for (int k = 0; k < capIds.Count; k = k + 1) {
+                string cn = SurfaceSummaryEmitter.CapName(capIds[k]);
+                if (cn.Length == 0) { continue; }
+                if (emittedCaps > 0) { sb.Append(","); }
+                DiagnosticRenderer.AppendJsonStr(sb, cn);
+                emittedCaps = emittedCaps + 1;
+            }
+            sb.Append("]}");
+        }
+        sb.Append("]}");
+        return sb.ToString();
+    }
+
+    private static void AppendCsvTagsJson(StringBuilder sb, string csv) {
+        if (csv == null || csv.Length == 0) { return; }
+        List<string> parts = csv.Split(",");
+        int emitted = 0;
+        for (int i = 0; i < parts.Count; i = i + 1) {
+            string t = parts[i].Trim();
+            if (t.Length == 0) { continue; }
+            if (emitted > 0) { sb.Append(","); }
+            DiagnosticRenderer.AppendJsonStr(sb, t);
+            emitted = emitted + 1;
+        }
+    }
+
     private static string CapName(int cap) {
         switch (cap) {
             case 0: return "Net";
