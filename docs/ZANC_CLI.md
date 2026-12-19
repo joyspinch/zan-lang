@@ -304,6 +304,8 @@ build/zanc tests/diag/diag_json_missing_semicolon.zan --diag=json -o out 2> diag
 | `file` `line` `col` `offset` | 位置：`line`/`col` 1 起，**`col` 按字节计**；`offset` 0 起字节偏移 |
 | `end` | 诊断所在 token 的结束位置（不含）`{line, col, offset}`：按源码就地量出的标识符/数字/字面量/运算符长度；成员诊断落在 `.` 上时延到后面的成员名（区间覆盖 `.名字`）；量不出（跨行）时省略 |
 | `fixits[]` | 机器可应用补丁：把 `[offset, offset+length)` 字节替换为 `text`，`length = 0` 即插入；可能为空数组 |
+| `spec` | 指向对应规范条款或诊断表条目的锚点链接（如 `docs/SPEC.md#spec-arc-07`、`docs/DIAGNOSTIC_CODES.md#e0032`）；未编号诊断省略 |
+| `conformance` | 指向锚定该诊断规则的 conformance / diag 测试用例路径（如 `tests/conformance/closure_cycle_warning.zan`）；无登记锚点时省略 |
 | summary `errors` `warnings` `suppressed` | 计数；`suppressed` = 错误上限与单行级联帽丢弃的条数；进程退出前输出 |
 
 当前带 fix-it 的诊断（文本格式的消息里同样带 "did you mean"，补丁只在 JSON 里）：
