@@ -249,7 +249,7 @@ ui.Snapshot("login_ok");   // 语义树快照为主（文本、可 diff），像
 [Deterministic] namespace MyGame.Sim;
 ```
 
-借助效果推导（跨接口/`.zmod` 边界须显式标注 `[Deterministic]`），在该命名空间内禁止：`DateTime.Now`、未注入种子的随机数、依赖哈希迭代序的写法（运行时使用 siphash，需核实字典迭代序是否受种子影响）、线程与 IO、引用 `Gui`/渲染模块。浮点切换到严格模式（禁止 FMA 收缩等），**且禁止直调平台 `libm` 超越函数**（`Sin`/`Cos`/`Tan`/`Pow`/`Exp`/`Log` 等在 Windows UCRT / glibc / Apple libSystem 间存在 1–2 ULP 差异，会破坏 S33 跨平台回放校验和一致）；确定性仿真仅允许 IEEE-754 精确舍入运算（`+ - * / sqrt`）及纯 Zan 确定性软实现数学库（`DetMath`）。
+借助效果推导（跨接口/虚方法/委托/`.zmod` 边界须显式标注 `[Deterministic]`，未标注委托与虚/接口调用均保守报 `S0132`），在该命名空间内禁止：`DateTime.Now`、未注入种子的随机数、`Guid.NewV4`/`NewGuid`、线程/并发集合（`System.Collections.Concurrent.*`/`Locked<T>`）与 IO/`ProcessSpawn`、引用 `Gui`/渲染模块（已核实 `Dict<K, V>` 与 `HashSet<T>` 基于按插入序稠密键表遍历，迭代序不受 SipHash-1-3 随机盐影响）。浮点切换到严格模式（禁止 FMA 收缩等），**且禁止直调平台 `libm` 超越函数**（`Sin`/`Cos`/`Tan`/`Pow`/`Exp`/`Log` 等在 Windows UCRT / glibc / Apple libSystem 间存在 1–2 ULP 差异，会破坏 S33 跨平台回放校验和一致）；确定性仿真仅允许 IEEE-754 精确舍入运算（`+ - * / sqrt`）及纯 Zan 确定性软实现数学库（`DetMath`）。
 **逻辑/表现分离与跨平台逐字节可重放从约定变成编译保证。**
 
 **S26 回放即测试。**（已落地：`Zan.Game.Foundation` 的 `IReplaySim` / `ReplayLog` / `Replay.Record·Verify·Fuzz`，`zan-check` replay 步按 `replays/*.replay` 重放；全部 `templates/game` 带 `<名字>Sim` 与 `replays/bot.replay`，钉 `case_game_replay`、`zan_check_report` 与 full 档 `template_game_replay`；跨平台逐字节一致归 S33） 每次试玩记录种子 + 输入流；bug 报告即回放文件；CI 重放并逐帧
@@ -270,7 +270,7 @@ debug 下每帧检查。配合**机器人模糊测试**：无头仿真以千倍�
 - 任务、AI、技能状态机以 `enum` + `switch` 表达；枚举/ADT/布尔穷尽 `switch` 检查 `W2205`（含缺失分支 fix-it，`Standard` 档告警、`Production`/`--publish` 档对用户代码升级为错误、`Learn` 档静默）与确定性返回推导已落地（见 `src/compiler/Sema/TypeChecker.Patterns.zan`）。
 - 配置表（`Zan.Game.Data`）类型校验与表间引用校验已落地：`TableSchema` 支持 `col:ref:target` / `col:ref?:target` 声明并通过 `TableSchema.ValidateCrossRefs` 校验物品/技能等跨表外键引用。
 
-**S29 帧预算静态检查（已落地）。** `FrameHotPass`（`W2204`）检测 `[FrameHot]` 热路径上逃逸分析后仍残留的堆对象/数组/字符串拼接/闭包分配、传递分配调用及循环内 ARC 流量（`Standard` 档告警、`Production`/`--publish` 档对用户代码升级为错误、`Learn` 档静默）。
+**S29 帧预算静态检查（已落地）。** `FrameHotPass`（`W2204`）检测 `[FrameHot]` 热路径上逃逸分析后仍残留的堆对象/数组/字符串拼接/闭包分配、传递分配调用、未标注 `[NoAlloc]`/`[FrameHot]` 的虚/接口与委托间接调用及循环内 ARC 流量（`Standard` 档告警、`Production`/`--publish` 档对用户代码升级为错误、`Learn` 档静默）。
 
 ---
 

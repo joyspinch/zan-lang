@@ -351,14 +351,62 @@ public class DeterministicChecker {
         }
     }
 
+    private bool TryGetDelegateCalleeSym(int typeId, out int delegateSymId) {
+        delegateSymId = 0;
+        if (typeId <= 0) { return false; }
+        int tid = this.sema.Types.UnwrapNullable(this.sema.Types.UnwrapRef(typeId));
+        if (tid <= 0) { return false; }
+        SemaType ti = this.sema.Types.GetType(tid);
+        if (ti.Kind == TypeKind.Func) {
+            return true;
+        }
+        if (ti.Kind == TypeKind.Delegate) {
+            delegateSymId = ti.SymId;
+            return true;
+        }
+        if (ti.Kind == TypeKind.GenericInst && ti.ElemTypeId > 0) {
+            SemaType def = this.sema.Types.GetType(ti.ElemTypeId);
+            if (def.Kind == TypeKind.Delegate) {
+                delegateSymId = def.SymId;
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void CheckCallNode(int nodeId, AstNode n) {
         int sym = this.sema.GetNodeSymbol(nodeId);
         if (sym <= 0 && n.A >= 0) { sym = this.sema.GetNodeSymbol(n.A); }
-        if (sym <= 0) { return; }
-        Symbol cs = this.sema.Symbols.GetSymbol(sym);
-        if (!cs.IsValid()) { return; }
-        if (cs.Kind != SymbolKind.Method && cs.Kind != SymbolKind.Ctor) { return; }
-        this.CheckTargetCallable(cs, n.ListLen, n.Span);
+        if (sym > 0) {
+            Symbol cs = this.sema.Symbols.GetSymbol(sym);
+            if (cs.IsValid() && (cs.Kind == SymbolKind.Method || cs.Kind == SymbolKind.Ctor)) {
+                this.CheckTargetCallable(cs, n.ListLen, n.Span);
+                return;
+            }
+        }
+
+        // §0.2: Unannotated delegate invocations (`cb(...)` or `cb.Invoke(...)`) are conservatively
+        // treated as non-deterministic unless the delegate type itself carries [Deterministic].
+        int calleeTid = n.A >= 0 ? this.sema.GetNodeType(n.A) : 0;
+        int delSym = 0;
+        bool isDelegateCall = this.TryGetDelegateCalleeSym(calleeTid, out delSym);
+        if (!isDelegateCall && n.A >= 0) {
+            AstNode calleeNode = this.arena.GetNode(n.A);
+            if (calleeNode.Kind == AstKind.MemberAccess && calleeNode.A >= 0 &&
+                calleeNode.NameId > 0 && this.interner.Get(calleeNode.NameId) == "Invoke") {
+                int recvTid = this.sema.GetNodeType(calleeNode.A);
+                isDelegateCall = this.TryGetDelegateCalleeSym(recvTid, out delSym);
+            }
+        }
+        if (isDelegateCall) {
+            if (delSym <= 0 || !this.IsSymInDeterministicScope(delSym)) {
+                this.ReportError(
+                    "delegate invocation inside [Deterministic] code must target a [Deterministic] delegate type",
+                    n.Span,
+                    "use a direct [Deterministic] method call or mark the delegate type with [Deterministic]"
+                );
+            }
+        }
     }
 
     private void CheckTargetCallable(Symbol cs, int argCount, SourceSpan span) {
@@ -474,7 +522,8 @@ public class DeterministicChecker {
             );
             return;
         }
-        if (ownerFull == "System.Guid" && (memName == "NewGuid" || memName == "NewGuidString")) {
+        if (ownerFull == "System.Guid" &&
+            (memName == "NewGuid" || memName == "NewGuidString" || memName == "NewV4")) {
             this.ReportError(
                 "non-deterministic 'Guid." + memName + "' is not allowed in [Deterministic] code",
                 span,
@@ -518,7 +567,7 @@ public class DeterministicChecker {
 
         // IO / OS / Process / Console / Raw Interop
         if (ownerFull == "System.Console" || ownerFull == "System.Environment" ||
-            ownerFull == "System.Diagnostics.Process" ||
+            ownerFull == "System.Diagnostics.Process" || ownerFull == "System.Diagnostics.ProcessSpawn" ||
             ownerFull == "System.Marshal" || ownerFull == "System.Interop" || ownerFull == "System.InlineAsm" ||
             ownerFull == "System.IO.File" || ownerFull == "System.IO.FileInfo" ||
             ownerFull == "System.IO.Directory" || ownerFull == "System.IO.FileStream" ||
@@ -526,15 +575,17 @@ public class DeterministicChecker {
             return "OS/IO API '" + ownerFull + "' is not allowed in [Deterministic] simulation code";
         }
 
-        // Threading / Locks / Atomics / Tasks / Parallel / Channels
+        // Threading / Locks / Atomics / Tasks / Parallel / Channels / Concurrent Collections
         if (ownerFull == "System.Parallel" || ownerFull == "System.Atomic" || ownerFull == "System.Volatile" ||
             ownerFull == "System.Threading.Thread" || ownerFull == "System.Threading.Parallel" ||
             ownerFull == "System.Threading.Mutex" || ownerFull == "System.Threading.RwLock" ||
             ownerFull == "System.Threading.Semaphore" || ownerFull == "System.Threading.SemaphoreSlim" ||
             ownerFull == "System.Threading.AsyncLock" || ownerFull == "System.Threading.AsyncRwLock" ||
             ownerFull == "System.Threading.Timer" || ownerFull.StartsWith("System.Threading.ThreadLocal") ||
+            ownerFull.StartsWith("System.Threading.Locked") ||
             ownerFull.StartsWith("System.Threading.Channel") || ownerFull.StartsWith("System.Threading.BlockingQueue") ||
-            ownerFull.StartsWith("System.Threading.Task")) {
+            ownerFull.StartsWith("System.Threading.Task") ||
+            ownerFull.StartsWith("System.Collections.Concurrent.")) {
             return "threading/concurrency API '" + ownerFull + "' is not allowed in [Deterministic] code";
         }
 
