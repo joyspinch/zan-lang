@@ -69,7 +69,9 @@ git diff -- zan-site/snapshots/releases.json
 
 3. `review` 比对独立安装得到的发行元数据、依赖仓库、提交号和内容摘要。`--approve` 再次校验并向本地 `zan-site/snapshots/releases.json` 追加签名记录。首个批准的版本绑定包名、仓库和公钥。保留所有旧记录，修订时追加新版本。检查变更并提交，按[站点说明](../zan-site/README.md)重新构建、部署并重启 MVC 实例。审核结束后由维护者清理已处理的收件箱条目。
 
-SDK 记录来自 `tools/sdk_packages/zan.lock` 和 `zan-site/snapshots/packages.json`，`extensions.json` 只收录其他官方包。第三方包不随 SDK 默认安装。`GET /api/v1/packages.json` 返回 `schema=1`，每个包保留一条当前记录。第三方包的 `history` 提供旧版提交号和内容摘要。下载链接固定到 GitHub 提交，作者须保留历史版本。包中心的关注记录保存在当前浏览器，再次访问时提示版本变化。MVC 支持 `q`、`pricing=free|paid` 查询，静态站返回全量目录。ZanAgent 默认只自动下载官方仓库的包，第三方先在网页核对再自行安装。
+SDK 记录来自 `tools/sdk_packages/zan.lock` 和 `zan-site/snapshots/packages.json`，`extensions.json` 只收录其他官方包。第三方包不随 SDK 默认安装。`GET /api/v1/packages.json` 返回 `schema=1`，每个包保留一条当前记录。第三方包的 `history` 提供旧版提交号和内容摘要。下载链接固定到 GitHub 提交，作者须保留历史版本。包中心的关注记录保存在当前浏览器，再次访问时提示版本变化。MVC 支持 `q`、`pricing=free|paid` 查询，静态站返回全量目录。
+
+在 ZanAgent 的“依赖包 → 包中心”中，官方包可直接下载。第三方包先点“预览安装”，核对作者指纹、仓库、提交、摘要、许可和依赖后确认。签名无法保证代码安全。默认只安装一次。逐包勾选并安装成功后，AI 可在本次进程、当前工程和任务权限内下载同一作者、仓库及许可条件下的该包。退出或点击“清除此工程的信任”会清除这项权限，已安装文件和付费凭证会保留。缺少指定版本的完整发行记录时无法自动安装。已有 `zan.lock` 的工程继续用 `zan-pm` 管理。
 
 ## 举报与下架
 
