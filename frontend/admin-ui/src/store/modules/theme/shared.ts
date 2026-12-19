@@ -6,7 +6,8 @@ import { toggleHtmlClass } from '@/utils/common';
 import { getScopedLocalStorageItem, setScopedLocalStorageItem } from '@/utils/account';
 import { mergeThemeSettings, overrideThemeSettings, themeSettings } from '@/theme/settings';
 import { themeVars } from '@/theme/vars';
-import { controlForeground } from '@/theme/contrast';
+import { accentText, controlForeground } from '@/theme/contrast';
+import { workbenchTheme } from '@/theme/workbench';
 
 /** Init theme settings */
 export function initThemeSettings() {
@@ -116,7 +117,10 @@ function getCssVarByTokens(tokens: App.Theme.BaseToken) {
       if (key === 'colors') {
         cssVarsKey = removeRgbPrefix(cssVarsKey);
         const rgb = getRgb(cssValue);
-        if (tokenKey === 'primary') styles.push(`--zan-on-primary: ${controlForeground(rgb)}`);
+        if (tokenKey === 'primary') {
+          const accent = accentText(rgb, getRgb(tokens.colors['base-text']), getRgb(tokens.colors.container));
+          styles.push(`--zan-on-primary: ${controlForeground(rgb)}`, `--zan-accent: rgb(${accent.r} ${accent.g} ${accent.b})`);
+        }
         const { r, g, b } = rgb;
         cssValue = `${r} ${g} ${b}`;
       }
@@ -225,9 +229,12 @@ export function getNaiveTheme(
     : settings.tokens.light.colors;
   const surfaceBg = activeColors.container;
   const layoutBg = activeColors.layout;
+  const workbench = workbenchTheme(surfaceBg, activeColors['base-text'], colors.primary, settings.compactLayout);
 
   const theme: GlobalThemeOverrides = {
+    ...workbench,
     common: {
+      ...workbench.common,
       ...getNaiveThemeColors(colors, palette),
       bodyColor: layoutBg,
       cardColor: surfaceBg,
@@ -242,7 +249,7 @@ export function getNaiveTheme(
         "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace"
     },
     Button: {
-      textColorPrimary: controlForeground(getRgb(colors.primary)),
+      ...workbench.Button,
       textColorHoverPrimary: controlForeground(getRgb(palette['primary-500'])),
       textColorPressedPrimary: controlForeground(getRgb(palette['primary-700'])),
       textColorFocusPrimary: controlForeground(getRgb(palette['primary-500']))

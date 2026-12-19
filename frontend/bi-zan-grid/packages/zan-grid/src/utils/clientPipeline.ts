@@ -1,5 +1,5 @@
-import { applyAdvancedFilter } from './advancedFilter'
-import { applyFilters, applyQuickFilter } from './filter'
+import { compileAdvancedFilterModel } from './advancedFilter'
+import { compileFilterModel, compileQuickFilter } from './filter'
 import { buildGroupedRows } from './grouping'
 import { buildMasterDetailRows } from './masterDetail'
 import { isGridSyntheticRowData } from './rowKind'
@@ -74,11 +74,11 @@ export const hasActiveClientPipelineFilter = (
 
 export const runClientFilterPipeline = (input: ClientFilterPipelineInput): any[] => {
   const { rows, columns, filterModel, advancedFilterModel, quickFilterText } = input
-  const fields = getClientPipelineQuickFilterFields(columns)
-
-  const filtered = applyFilters(rows, filterModel)
-  const advancedFiltered = applyAdvancedFilter(filtered, advancedFilterModel || null)
-  return applyQuickFilter(advancedFiltered, fields, quickFilterText)
+  const filter = compileFilterModel(filterModel)
+  const advanced = compileAdvancedFilterModel(advancedFilterModel || null)
+  const quick = quickFilterText ? compileQuickFilter(getClientPipelineQuickFilterFields(columns), quickFilterText) : null
+  if (!filter && !advanced && !quick) return rows
+  return rows.filter(row => (!filter || filter(row)) && (!advanced || advanced(row)) && (!quick || quick(row)))
 }
 
 export const resolveClientSortedRows = (input: ClientSortedRowsInput): any[] => {

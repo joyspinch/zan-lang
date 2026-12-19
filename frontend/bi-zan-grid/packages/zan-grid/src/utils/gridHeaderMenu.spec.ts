@@ -108,6 +108,19 @@ const numberColumn: ColumnDef = {
 }
 
 describe('grid header menu', () => {
+  it('scans large numeric columns without treating missing values as zero', () => {
+    const rows = Array(200000).fill({ amount: 15 })
+    rows.push(...[null, '', '  ', true, false, '12', 37].map(amount => ({ amount })))
+    expect(getGridHeaderMenuNumberRangeFromRows({ rows, field: 'amount' })).toEqual({ min: 12, max: 37 })
+  })
+
+  it('counts duplicate options and sorts numbered labels naturally', () => {
+    const rows = ['客户 10', '客户 2', '客户 2'].map(name => ({ name }))
+    expect(buildGridHeaderMenuSetFilterOptionsFromRows(rows, 'name')).toEqual([
+      { value: '客户 2', count: 2 }, { value: '客户 10', count: 1 }
+    ])
+  })
+
   it('creates closed header menu states without shared references', () => {
     const headerMenu = createClosedGridHeaderMenuState()
     const headerActionMenu = createClosedGridHeaderActionMenuState()

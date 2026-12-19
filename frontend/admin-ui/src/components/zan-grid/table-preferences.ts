@@ -2,6 +2,14 @@ import type { ColumnDef, GridColumnLayout, SortModelItem } from 'zan-grid';
 
 export const actionField = '__zan_inline_actions';
 
+// Search and presets only determine data visibility. Preserve the action column and layout metadata.
+export function showDataColumns(layout: GridColumnLayout[], fields: string[]) {
+  const matches = new Set(fields);
+  matches.delete(actionField);
+  if (!layout.some(item => matches.has(item.field))) return layout;
+  return layout.map(item => item.field === actionField ? item : { ...item, hide: !matches.has(item.field) });
+}
+
 export function tableScopeKey(scope: {
   userId: number;
   tenantId: number;

@@ -50,41 +50,38 @@ export interface ApplyCellEditPlan<T> {
 }
 
 export const buildBatchEditChangeKey = (rowId: string | number, field: string) => {
-  return `${String(rowId)}::${field}`
+  // Preserve ID type and delimit the row by length, even for fields containing "::".
+  return typeof rowId === 'number' ? `n${rowId}:${field}` : `s${rowId.length}:${rowId}${field}`
 }
 
 export const upsertBatchEditChange = (
   source: Map<string, GridEditChange>,
   change: GridEditChange
 ): Map<string, GridEditChange> => {
-  const key = buildBatchEditChangeKey(change.rowId, change.field)
   const next = new Map(source)
-
-  if (change.oldValue === change.newValue) {
-    next.delete(key)
-    return next
-  }
-
-  const existing = next.get(key)
-  if (!existing) {
-    next.set(key, { ...change })
-    return next
-  }
-
-  const merged: GridEditChange = {
-    rowId: change.rowId,
-    field: change.field,
-    oldValue: existing.oldValue,
-    newValue: change.newValue
-  }
-
-  if (merged.oldValue === merged.newValue) {
-    next.delete(key)
-    return next
-  }
-
-  next.set(key, merged)
+  stageCellChange(next, change)
   return next
+}
+
+// Mutate only a private draft. Publish it once after processing the complete range.
+export const stageCellChange = (draft: Map<string, GridEditChange>, change: GridEditChange) => {
+  const key = buildBatchEditChangeKey(change.rowId, change.field)
+  const previous = draft.get(key)
+  const oldValue = previous ? previous.oldValue : change.oldValue
+  if (oldValue === change.newValue) {
+    draft.delete(key)
+  } else {
+    draft.set(key, { ...change, oldValue })
+  }
+}
+
+export const indexRowsById = <T>(rows: T[], getRowId: (row: T, index: number) => string | number) => {
+  const indices = new Map<string | number, number>()
+  for (let index = 0; index < rows.length; index++) {
+    const id = getRowId(rows[index], index)
+    if (!indices.has(id)) indices.set(id, index)
+  }
+  return indices
 }
 
 export const listBatchEditChanges = (source: Map<string, GridEditChange>): GridEditChange[] => {
@@ -188,17 +185,13 @@ export const applyFieldChangesToRows = <T>(
   }
 
   const grouped = groupFieldChangesByRow(changes, change => change[valueKey])
-  const rowIndexById = new Map<string, number>()
-  rows.forEach((row, index) => {
-    rowIndexById.set(String(getRowId(row, index)), index)
-  })
-
+  const rowIndexById = indexRowsById(rows, getRowId)
   const nextRows = [...rows]
   const changedFields: string[] = []
   let applied = false
 
   grouped.forEach((item) => {
-    const index = rowIndexById.get(String(item.rowId))
+    const index = rowIndexById.get(item.rowId)
     if (index === undefined) {
       return
     }
@@ -297,14 +290,7 @@ export const applyRowPatchesBatchToRows = <T>(
     }
   }
 
-  const indexByRowId = new Map<string | number, number>()
-  for (let i = 0; i < rows.length; i += 1) {
-    const id = getRowId(rows[i], i)
-    if (!indexByRowId.has(id)) {
-      indexByRowId.set(id, i)
-    }
-  }
-
+  const indexByRowId = indexRowsById(rows, getRowId)
   let nextRows: T[] | null = null
   const changes: GridEditChange[] = []
 

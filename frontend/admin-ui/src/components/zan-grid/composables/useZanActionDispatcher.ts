@@ -40,8 +40,7 @@ export interface UseZanActionDispatcherOptions {
   columnConfigs: Ref<any[]>;
   leftPanel: Ref<LeftPanelSpec | null>;
   leftPanelSelectedValue: Ref<string | number | null>;
-  refreshLeftPanel: () => void;
-  refreshTable: () => void;
+  refreshAfterAction: () => void;
   onSwitchTab?: (targetTab: string, nextParams: Record<string, any>) => void;
 }
 
@@ -81,7 +80,7 @@ export function resolveActionMode(action: string, item: any = {}): ShellActionMo
 }
 
 export function useZanActionDispatcher(options: UseZanActionDispatcherOptions) {
-  const openActionLayer = (action: string, item: any = {}, chooseRows: any[] = [], onAfterRefresh?: () => void) => {
+  const openActionLayer = (action: string, item: any = {}, chooseRows: any[] = [], source: 'table' | 'panel' = 'table') => {
     const rawSelectedRows = chooseRows.length > 0 ? chooseRows : options.getSelection();
     const selectableRule = (item?.selectableWhen || options.conf.selectableWhen) as RowSelectableRule | null;
     const selectedRows = selectableRule
@@ -181,7 +180,7 @@ export function useZanActionDispatcher(options: UseZanActionDispatcherOptions) {
       options.leftPanel.value &&
       options.leftPanelSelectedValue.value !== null &&
       options.leftPanelSelectedValue.value !== '' &&
-      !onAfterRefresh
+      source === 'table'
         ? {
             ...item,
             payload: {
@@ -235,16 +234,7 @@ export function useZanActionDispatcher(options: UseZanActionDispatcherOptions) {
         columns: options.columnConfigs.value,
         chooseRow: mode === 'picker' && !needRow ? [] : selectedRows,
         data: effectiveItem,
-        onRefresh: () => {
-          if (onAfterRefresh) {
-            onAfterRefresh();
-          } else {
-            if (options.leftPanel.value) {
-              options.refreshLeftPanel();
-            }
-            options.refreshTable();
-          }
-        }
+        onRefresh: options.refreshAfterAction
       },
       area: [width, height],
       maxmin: allowMaxMin,

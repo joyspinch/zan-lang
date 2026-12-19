@@ -161,6 +161,7 @@
                       <button
                         v-if="canOpenHeaderActionMenu(item.column)"
                         class="zan-grid-header-menu-trigger"
+                        :aria-label="`${item.column.header || item.column.field}列菜单`"
                         type="button"
                         @click.stop="openHeaderMenu(item.column.field, $event, 'filter')"
                       >
@@ -567,7 +568,7 @@
                   class="zan-grid-empty"
                   @contextmenu.prevent="openContextMenuForEmpty($event)"
                 >
-                  暂无数据
+                  <slot name="empty">暂无数据</slot>
                 </td>
               </tr>
             </tbody>
@@ -1124,8 +1125,7 @@
           class="zan-grid-header-menu-section"
           data-testid="header-set-filter-section"
         >
-          <label>集合筛选</label>
-          <div v-if="showHeaderMenuSetFilterSourceSwitch" class="zan-grid-header-menu-set-source" data-testid="header-set-filter-source">
+          <div v-if="showHeaderMenuSetFilterSourceSwitch && serverDatasource?.getSetFilterValues" class="zan-grid-header-menu-set-source" data-testid="header-set-filter-source">
             <span>来源</span>
             <label class="zan-grid-header-menu-set-option">
               <input
@@ -1153,42 +1153,44 @@
             data-testid="header-set-mini-filter"
             class="zan-grid-filter-input"
             type="text"
-            placeholder="迷你筛选"
+            placeholder="搜索候选值"
+            aria-label="搜索候选值"
           >
-          <label class="zan-grid-header-menu-set-option">
-            <input
-              type="checkbox"
-              data-testid="header-set-select-visible"
-              :checked="headerMenuSetFilterAllChecked"
-              @change="toggleHeaderMenuSetFilterAll(($event.target as HTMLInputElement).checked)"
-            >
-            <span>勾选可见项</span>
-          </label>
-          <button type="button" class="zan-grid-header-menu-set-invert" @click="invertHeaderMenuSetFilterVisible">反选可见项</button>
-          <div class="zan-grid-header-menu-set-list" data-testid="header-set-filter-list">
-            <label v-for="option in headerMenuVisibleSetFilterOptions" :key="option.value" class="zan-grid-header-menu-set-option">
+          <div class="zan-grid-header-menu-set-tools">
+            <label class="zan-grid-header-menu-set-option">
               <input
                 type="checkbox"
-                :checked="headerMenuSetFilterSelection.has(option.value)"
-                @change="toggleHeaderMenuSetFilterValue(option.value, ($event.target as HTMLInputElement).checked)"
+                data-testid="header-set-select-visible"
+                :checked="headerMenuSetFilterAllChecked"
+                :indeterminate="headerMenuSetFilterPartChecked"
+                :disabled="!headerMenuVisibleSetFilterOptions.length || headerMenuServerFullSetFilterLoading"
+                @change="toggleHeaderMenuSetFilterAll(($event.target as HTMLInputElement).checked)"
               >
-              <span class="zan-grid-header-menu-set-option-label">{{ formatSetFilterOptionLabel(option.value) }}</span>
-              <span class="zan-grid-header-menu-set-option-count">{{ option.count }}</span>
+              <span>全选匹配项</span>
             </label>
-            <div v-if="headerMenuVisibleSetFilterOptions.length === 0" class="zan-grid-header-menu-set-empty">无可选值</div>
+            <button type="button" class="zan-grid-header-menu-set-invert"
+              :disabled="!headerMenuVisibleSetFilterOptions.length || headerMenuServerFullSetFilterLoading"
+              @click="invertHeaderMenuSetFilterVisible">反选匹配项</button>
           </div>
-          <small class="zan-grid-header-menu-set-empty">
-            已选 {{ headerMenuSetFilterSelectionCount }} | 可见 {{ headerMenuVisibleSetFilterOptions.length }} / {{ headerMenuSetFilterOptions.length }}
+          <GridSetFilterList
+            :inert="headerMenuServerFullSetFilterLoading"
+            :options="headerMenuVisibleSetFilterOptions"
+            :selected="headerMenuSetFilterSelection"
+            @toggle="toggleHeaderMenuSetFilterValue"
+          />
+          <small v-if="headerMenuServerFullSetFilterLoading" role="status" class="zan-grid-header-menu-set-empty">
+            正在加载全量值…
           </small>
-          <small
-            v-if="headerMenuSetFilterSource === 'full' && headerMenuServerFullSetFilterLoading"
-            class="zan-grid-header-menu-set-empty"
-          >
-            正在加载全量值...
+          <small v-else class="zan-grid-header-menu-set-empty">
+            已选 {{ headerMenuSetFilterSelection.size }} · 匹配 {{ headerMenuVisibleSetFilterOptions.length }} / {{ headerMenuSetFilterOptions.length }}
+          </small>
+          <small v-if="fullSetLoadFailed" role="alert">
+            全量值加载失败，已切回已加载数据。可再次选择「全量」重试。
           </small>
           <div class="zan-grid-header-menu-inline-actions">
-            <button type="button" data-testid="header-set-apply" @click="applyHeaderMenuSetFilter">应用集合</button>
-            <button type="button" @click="clearHeaderMenuSetFilter">清空集合</button>
+            <button type="button" class="zan-grid-header-menu-apply" data-testid="header-set-apply"
+              :disabled="!headerMenuSetFilterSelection.size || headerMenuServerFullSetFilterLoading" @click="applyHeaderMenuSetFilter">应用筛选</button>
+            <button type="button" @click="clearHeaderMenuSetFilter">清除筛选</button>
           </div>
         </div>
       </div>
@@ -1336,14 +1338,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowReactive, shallowRef, watch } from 'vue'
+import GridSetFilterList from './GridSetFilterList.vue'
 import GridContextMenu from './GridContextMenu.vue'
 import GridHeaderActionMenu from './GridHeaderActionMenu.vue'
 import GridPaginationBar from './GridPaginationBar.vue'
 import GridStatusBar from './GridStatusBar.vue'
 import {
-  applyFilters,
-  applyQuickFilter,
   buildDateFilterConditionValue,
   buildNumberFilterConditionValue,
   cloneFilterModelItems,
@@ -1628,26 +1629,7 @@ import {
   normalizeGridPageSize,
   normalizeGridPageSizeOptions
 } from '../utils/gridPagination'
-import {
-  applyCellEditToRows,
-  applyRowPatchesBatchToRows,
-  applyRowPatchToRows,
-  applyRowTransactionToRows,
-  applyFieldChangesToRows,
-  createBatchEditResult,
-  deleteBatchEditChange,
-  getBatchEditStagedChange,
-  groupCellPatchesByRow,
-  listBatchEditChanges,
-  upsertBatchEditChange
-} from '../utils/batchEdit'
-import {
-  buildEditHistoryEntries,
-  pushUndoEntries,
-  shiftRedoToUndo,
-  shiftUndoToRedo,
-  type EditHistoryEntry
-} from '../utils/editHistory'
+import { applyRowTransactionToRows } from '../utils/batchEdit'
 import {
   buildActiveSummaryFields,
   buildAggregateFormulaPreviewState,
@@ -1758,7 +1740,6 @@ import {
   createOpenGridHeaderActionMenuState,
   createOpenGridHeaderMenuState,
   filterGridHeaderMenuSetFilterOptions,
-  formatGridHeaderMenuSetFilterOptionLabel,
   getGridGroupingUnavailableText,
   getGridHeaderGroupMenuActionLabel,
   getGridHeaderMenuConditionInputPlaceholder,
@@ -1871,7 +1852,6 @@ import type {
   GridConditionalFormatPreset,
   GridContextMenuContext,
   GridCustomContextMenuItem,
-  GridEditChange,
   GridExportKey,
   GridFindMatch,
   GridPivotChartData,
@@ -2174,7 +2154,6 @@ const serverDeselectedRowIdSet = ref<Set<string | number>>(new Set())
 const {
   editingCell,
   batchEditActive,
-  batchEditChangeMap,
   undoStack,
   redoStack,
   parseEditorValue,
@@ -2400,13 +2379,9 @@ const {
     selectedRowIdSet.value = new Set()
     serverSelectAllActive.value = false
     serverDeselectedRowIdSet.value = new Set()
-    headerMenuServerFullSetFilterOptions.value = {}
-    headerMenuServerFullSetFilterLoadingField.value = ''
+    invalidateFullSetOptions()
   },
-  onInvalidateServerSummaryMeta: () => {
-    headerMenuServerFullSetFilterOptions.value = {}
-    headerMenuServerFullSetFilterLoadingField.value = ''
-  }
+  onInvalidateServerSummaryMeta: () => invalidateFullSetOptions()
 })
 
 const DEFAULT_BASE_ROW_HEIGHT_PX = 36
@@ -2866,8 +2841,11 @@ const headerMenuTextConditionMode = ref<HeaderMenuTextConditionMode>('fuzzy')
 const headerMenuTextConditionInput = ref('')
 const headerMenuSetFilterSearch = ref('')
 const headerMenuSetFilterSource = ref<HeaderMenuSetFilterSource>(resolveDefaultHeaderMenuSetFilterSource())
-const headerMenuSetFilterSelection = ref<Set<string>>(new Set())
-const headerMenuServerFullSetFilterOptions = ref<Record<string, SetFilterOption[]>>({})
+const headerMenuSetFilterSelection = shallowRef<Set<string>>(new Set())
+const fullSetOptions = shallowReactive(new Map<string, SetFilterOption[]>())
+const fullSetLoadFailed = ref(false)
+let fullSetRequest = 0
+let setFilterDraft: Set<string> | null = null
 const headerMenuServerFullSetFilterLoadingField = ref('')
 const activeCell = ref<{ rowId: string | number; field: string } | null>(null)
 
@@ -3157,49 +3135,49 @@ const formatAdvancedFilterNodeLabel = (node: any): string => {
   return `${columnLabel} ${opLabel} ${formattedVal}`
 }
 
+function invalidateFullSetOptions() {
+  fullSetRequest++
+  fullSetOptions.clear()
+  headerMenuServerFullSetFilterLoadingField.value = ''
+  fullSetLoadFailed.value = false
+  if (props.rowModelType === 'server') headerMenuSetFilterSource.value = 'loaded'
+}
+
 const loadServerFullSetFilterOptions = async (field: string) => {
   if (!field || props.rowModelType !== 'server' || !props.serverDatasource?.getSetFilterValues) {
     return
   }
 
-  if (headerMenuServerFullSetFilterOptions.value[field]) {
+  if (fullSetOptions.has(field)) {
     return
   }
 
+  const request = ++fullSetRequest
   headerMenuServerFullSetFilterLoadingField.value = field
   try {
-  const requestFilterModel = cloneFilterModelItems(filterModel.value)
+    const requestFilterModel = cloneFilterModelItems(filterModel.value)
       .filter(item => item.field !== field)
     const result = await props.serverDatasource.getSetFilterValues({
       field,
       filterModel: requestFilterModel,
       quickFilterText: quickFilterAppliedText.value
     })
-    const normalizedResult = Array.isArray(result) ? result : []
-    const options = buildGridHeaderMenuSetFilterOptionsFromItems(normalizedResult)
-    headerMenuServerFullSetFilterOptions.value = {
-      ...headerMenuServerFullSetFilterOptions.value,
-      [field]: options
-    }
-
+    if (request !== fullSetRequest) return
+    const options = buildGridHeaderMenuSetFilterOptionsFromItems(Array.isArray(result) ? result : [])
+    fullSetOptions.set(field, options)
     if (headerMenu.value.visible && headerMenu.value.field === field && headerMenuSetFilterSource.value === 'full') {
-      const selectedFromModel = getSetFilterValueSet(field)
       headerMenuSetFilterSelection.value = resolveGridHeaderMenuSetFilterSelection({
-        optionValues: options.map(option => option.value),
-        selectedFromModel
+        optionValues: getGridHeaderMenuSetFilterOptionValues(options),
+        selectedFromModel: setFilterDraft ?? getSetFilterValueSet(field)
       })
     }
   } catch {
-    if (!headerMenuServerFullSetFilterOptions.value[field]) {
-      headerMenuServerFullSetFilterOptions.value = {
-        ...headerMenuServerFullSetFilterOptions.value,
-        [field]: []
-      }
+    if (request === fullSetRequest && headerMenu.value.visible && headerMenu.value.field === field && headerMenuSetFilterSource.value === 'full') {
+      headerMenuSetFilterSource.value = 'loaded'
+      fullSetLoadFailed.value = true
     }
   } finally {
-    if (headerMenuServerFullSetFilterLoadingField.value === field) {
-      headerMenuServerFullSetFilterLoadingField.value = ''
-    }
+    if (request === fullSetRequest) headerMenuServerFullSetFilterLoadingField.value = ''
   }
 }
 
@@ -3207,34 +3185,19 @@ const getHeaderMenuConditionInputPlaceholder = (column: ColumnDef, secondary = f
   return getGridHeaderMenuConditionInputPlaceholder(column.type, headerMenuConditionOperator.value, secondary)
 }
 
-const getSetFilterRowsBySource = (source: HeaderMenuSetFilterSource): any[] => {
-  if (props.rowModelType === 'server') {
-    return getLoadedServerRows()
-  }
-
-  const field = currentHeaderMenuColumn.value?.field || ''
-  const rows = field
-    ? applyFilters(localRows.value, removeFilterModelItemsByField(filterModel.value, field))
-    : localRows.value
-  const quickFilterFields = visibleColumns.value.map((col: ColumnDef) => col.field)
-  return applyQuickFilter(rows, quickFilterFields, quickFilterAppliedText.value)
-    .filter(row => !isSyntheticRowData(row) && !isLoadingRowData(row))
-}
-
-const getSetFilterOptionsBySource = (field: string, source: HeaderMenuSetFilterSource): SetFilterOption[] => {
-  return buildGridHeaderMenuSetFilterOptionsFromRows(getSetFilterRowsBySource(source), field)
-}
-
-const getDistinctColumnValues = (
-  field: string,
-  source: HeaderMenuSetFilterSource = headerMenuSetFilterSource.value
-): string[] => {
-  return getGridHeaderMenuSetFilterOptionValues(getSetFilterOptionsBySource(field, source))
-}
-
-const formatSetFilterOptionLabel = (value: string): string => {
-  return formatGridHeaderMenuSetFilterOptionLabel(value)
-}
+// Keep advanced and quick filters active while offering alternatives to this column's filter.
+const headerFilterRows = computed(() => {
+  const field = currentHeaderMenuColumn.value?.field
+  if (!field) return []
+  if (props.rowModelType === 'server') return getLoadedServerRows()
+  return runClientFilterPipeline({
+    rows: localRows.value,
+    columns: pipelineColumns.value,
+    filterModel: removeFilterModelItemsByField(filterModel.value, field),
+    advancedFilterModel: advancedFilterModel.value,
+    quickFilterText: quickFilterAppliedText.value
+  }).filter(isSelectableLeafRow)
+})
 
 const getSetFilterValueSet = (field: string): Set<string> | null => {
   return getGridHeaderMenuSetFilterValueSet({
@@ -3314,21 +3277,22 @@ const groupingUnavailableText = computed(() => {
   })
 })
 
-const headerMenuSetFilterOptions = computed(() => {
+const loadedSetOptions = computed(() => {
   const column = currentHeaderMenuColumn.value
-  if (!column || !showHeaderMenuSetFilter.value) {
-    return []
-  }
-
-  if (props.rowModelType === 'server' && headerMenuSetFilterSource.value === 'full') {
-    const cached = headerMenuServerFullSetFilterOptions.value[column.field]
-    if (cached) {
-      return cached
-    }
-  }
-
-  return getSetFilterOptionsBySource(column.field, headerMenuSetFilterSource.value)
+  if (!column || !showHeaderMenuSetFilter.value) return []
+  return buildGridHeaderMenuSetFilterOptionsFromRows(headerFilterRows.value, column.field)
 })
+
+const getSourceOptions = (source: HeaderMenuSetFilterSource) => {
+  const column = currentHeaderMenuColumn.value
+  if (column && props.rowModelType === 'server' && source === 'full') {
+    const cached = fullSetOptions.get(column.field)
+    if (cached) return cached
+  }
+  return loadedSetOptions.value
+}
+
+const headerMenuSetFilterOptions = computed(() => getSourceOptions(headerMenuSetFilterSource.value))
 
 const headerMenuVisibleSetFilterOptions = computed(() => {
   return filterGridHeaderMenuSetFilterOptions(headerMenuSetFilterOptions.value, headerMenuSetFilterSearch.value)
@@ -3341,7 +3305,10 @@ const headerMenuSetFilterAllChecked = computed(() => {
   )
 })
 
-const headerMenuSetFilterSelectionCount = computed(() => headerMenuSetFilterSelection.value.size)
+const headerMenuSetFilterPartChecked = computed(() =>
+  !headerMenuSetFilterAllChecked.value && headerMenuSetFilterSelection.value.size > 0 &&
+  headerMenuVisibleSetFilterOptions.value.some(option => headerMenuSetFilterSelection.value.has(option.value))
+)
 
 const headerMenuNumberRange = computed(() => {
   const column = currentHeaderMenuColumn.value
@@ -3349,12 +3316,7 @@ const headerMenuNumberRange = computed(() => {
     return null
   }
 
-  const rows = applyQuickFilter(
-    applyFilters(localRows.value, removeFilterModelItemsByField(filterModel.value, column.field)),
-    visibleColumns.value.map((item: ColumnDef) => item.field),
-    quickFilterAppliedText.value
-  )
-  return getGridHeaderMenuNumberRangeFromRows({ rows, field: column.field })
+  return getGridHeaderMenuNumberRangeFromRows({ rows: headerFilterRows.value, field: column.field })
 })
 
 const headerMenuNumberRangeStep = computed(() => {
@@ -4058,7 +4020,6 @@ const quickFilteredClientRows = computed<any[]>((): any[] => {
     return []
   }
 
-  const fields = getClientPipelineQuickFilterFields(pipelineColumns.value)
   if (props.treeData) {
     return filterTreeRows(localRows.value, {
       childrenField: props.treeChildrenField,
@@ -4066,7 +4027,7 @@ const quickFilteredClientRows = computed<any[]>((): any[] => {
       getRowId: resolveRowId,
       filterModel: filterModel.value,
       advancedFilterModel: advancedFilterModel.value,
-      quickFilterFields: fields,
+      quickFilterFields: getClientPipelineQuickFilterFields(pipelineColumns.value),
       quickFilterText: quickFilterAppliedText.value
     })
   }
@@ -4618,9 +4579,7 @@ watch(
 
 watch(
   () => [filterModel.value, quickFilterAppliedText.value],
-  () => {
-    headerMenuServerFullSetFilterOptions.value = {}
-  },
+  invalidateFullSetOptions,
   { deep: true }
 )
 
@@ -4889,6 +4848,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  fullSetRequest++
   if (scrollbarMeasureFrameId !== null) {
     cancelAnimationFrame(scrollbarMeasureFrameId)
     scrollbarMeasureFrameId = null
@@ -5574,6 +5534,7 @@ const closeHeaderMenu = () => {
   headerMenuTextConditionRelation.value = clearedFilterDraft.textConditionRelation
   headerMenuTextConditionMode.value = clearedFilterDraft.textConditionMode
   headerMenuTextConditionInput.value = clearedFilterDraft.textConditionInput
+  setFilterDraft = null
   headerMenuSetFilterSearch.value = ''
   headerMenuSetFilterSource.value = resolveDefaultHeaderMenuSetFilterSource()
   headerMenuSetFilterSelection.value = new Set()
@@ -5661,6 +5622,9 @@ const openHeaderMenu = (field: string, event: Event, defaultTab?: HeaderMenuTab)
     }
   }
 
+  fullSetLoadFailed.value = false
+  setFilterDraft = null
+  headerMenuSetFilterSearch.value = ''
   headerMenu.value = createOpenGridHeaderMenuState({
     field,
     x,
@@ -5700,22 +5664,16 @@ const openHeaderMenu = (field: string, event: Event, defaultTab?: HeaderMenuTab)
       headerMenuFilterSubTab.value = filterDraftState.filterSubTab
     }
 
-    if (column.type === 'number') {
-      headerMenuSetFilterSelection.value = new Set()
-    } else if (column.type === 'date') {
+    if (!showHeaderMenuSetFilter.value) {
       headerMenuSetFilterSelection.value = new Set()
     } else {
       headerMenuSetFilterSource.value = resolveDefaultHeaderMenuSetFilterSource()
       const selected = getSetFilterValueSet(column.field)
-      const sourceOptions = getDistinctColumnValues(column.field)
+      const sourceOptions = getGridHeaderMenuSetFilterOptionValues(headerMenuSetFilterOptions.value)
       headerMenuSetFilterSelection.value = resolveGridHeaderMenuSetFilterSelection({
         optionValues: sourceOptions,
         selectedFromModel: selected
       })
-
-      if (props.rowModelType === 'server' && headerMenuSetFilterSource.value === 'full') {
-        void loadServerFullSetFilterOptions(column.field)
-      }
     }
   }
 
@@ -5828,26 +5786,29 @@ const clearHeaderMenuFilter = () => {
 }
 
 const toggleHeaderMenuSetFilterValue = (value: string, checked: boolean) => {
-  headerMenuSetFilterSelection.value = toggleGridHeaderMenuSetFilterValue(
+  setFilterDraft = toggleGridHeaderMenuSetFilterValue(
     headerMenuSetFilterSelection.value,
     value,
     checked
   )
+  headerMenuSetFilterSelection.value = setFilterDraft
 }
 
 const toggleHeaderMenuSetFilterAll = (checked: boolean) => {
-  headerMenuSetFilterSelection.value = toggleGridHeaderMenuSetFilterVisibleValues(
+  setFilterDraft = toggleGridHeaderMenuSetFilterVisibleValues(
     headerMenuSetFilterSelection.value,
     headerMenuVisibleSetFilterOptions.value,
     checked
   )
+  headerMenuSetFilterSelection.value = setFilterDraft
 }
 
 const invertHeaderMenuSetFilterVisible = () => {
-  headerMenuSetFilterSelection.value = invertGridHeaderMenuSetFilterVisibleValues(
+  setFilterDraft = invertGridHeaderMenuSetFilterVisibleValues(
     headerMenuSetFilterSelection.value,
     headerMenuVisibleSetFilterOptions.value
   )
+  headerMenuSetFilterSelection.value = setFilterDraft
 }
 
 const getHeaderMenuNumberRangeText = () => {
@@ -5879,24 +5840,24 @@ const setHeaderMenuSetFilterSource = (source: HeaderMenuSetFilterSource) => {
     column,
     showSetFilter: showHeaderMenuSetFilter.value,
     rowModelType: props.rowModelType,
-    optionValues: column ? getDistinctColumnValues(column.field, source) : [],
+    optionValues: column ? getGridHeaderMenuSetFilterOptionValues(getSourceOptions(source)) : [],
     filterModel: filterModel.value,
-    currentSelection: headerMenuSetFilterSelection.value
+    draftSelection: setFilterDraft
   })
   if (!plan) {
     return
   }
 
+  fullSetLoadFailed.value = false
   headerMenuSetFilterSource.value = plan.source
   if (!plan.field || !plan.selection) {
     return
   }
 
+  headerMenuSetFilterSelection.value = plan.selection
   if (plan.shouldLoadServerFullOptions) {
     void loadServerFullSetFilterOptions(plan.field)
   }
-
-  headerMenuSetFilterSelection.value = plan.selection
 }
 
 const applyHeaderMenuSetFilter = () => {
@@ -5905,7 +5866,9 @@ const applyHeaderMenuSetFilter = () => {
     return
   }
 
+  if (headerMenuServerFullSetFilterLoading.value || !headerMenuSetFilterSelection.value.size) return
   applyColumnSetFilter(column.field, [...headerMenuSetFilterSelection.value])
+  closeHeaderMenu()
 }
 
 const clearHeaderMenuSetFilter = () => {
@@ -5914,6 +5877,7 @@ const clearHeaderMenuSetFilter = () => {
     return
   }
 
+  setFilterDraft = null
   applyColumnSetFilter(column.field, [])
   headerMenuSetFilterSelection.value = createGridHeaderMenuSetFilterSelectionFromOptions(headerMenuSetFilterOptions.value)
 }

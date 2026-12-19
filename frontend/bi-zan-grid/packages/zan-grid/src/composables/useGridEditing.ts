@@ -1,4 +1,4 @@
-import { nextTick, ref, type Ref } from 'vue'
+import { nextTick, ref, shallowRef, type Ref } from 'vue'
 import {
   applyCellEditToRows,
   applyFieldChangesToRows,
@@ -8,7 +8,9 @@ import {
   deleteBatchEditChange,
   getBatchEditStagedChange,
   groupCellPatchesByRow,
+  indexRowsById,
   listBatchEditChanges,
+  stageCellChange,
   upsertBatchEditChange
 } from '../utils/batchEdit'
 import {
@@ -74,7 +76,7 @@ export interface UseGridEditingOptions {
 export const useGridEditing = (options: UseGridEditingOptions) => {
   const editingCell = ref<{ rowId: string | number; field: string } | null>(null)
   const batchEditActive = ref(options.getRowModelType() === 'client' && !!options.getBatchEditProp())
-  const batchEditChangeMap = ref<Map<string, GridEditChange>>(new Map())
+  const batchEditChangeMap = shallowRef<Map<string, GridEditChange>>(new Map())
   const undoStack = ref<EditHistoryEntry[]>([])
   const redoStack = ref<EditHistoryEntry[]>([])
   let editOperationSeed = 0
@@ -272,16 +274,8 @@ export const useGridEditing = (options: UseGridEditingOptions) => {
       return false
     }
     const rows = options.localRows.value
-    const indexByRowId = new Map<string | number, number>()
-    for (let i = 0; i < rows.length; i += 1) {
-      const id = options.resolveRowId(rows[i], i)
-      if (!indexByRowId.has(id)) {
-        indexByRowId.set(id, i)
-      }
-    }
-
-    let nextMap = batchEditChangeMap.value
-    let applied = false
+    const indexByRowId = indexRowsById(rows, options.resolveRowId)
+    let draft: Map<string, GridEditChange> | undefined
     for (let i = 0; i < groupedPatches.length; i += 1) {
       const { rowId, data } = groupedPatches[i]
       const rowIndex = indexByRowId.get(rowId)
@@ -292,25 +286,13 @@ export const useGridEditing = (options: UseGridEditingOptions) => {
       const fields = Object.keys(data)
       for (let f = 0; f < fields.length; f += 1) {
         const field = fields[f]
-        const originalValue = (baseRow as any)?.[field]
-        const nextValue = data[field]
-        applied = true
-        if (originalValue === nextValue) {
-          nextMap = deleteBatchEditChange(nextMap, rowId, field)
-        } else {
-          nextMap = upsertBatchEditChange(nextMap, {
-            rowId,
-            field,
-            oldValue: originalValue,
-            newValue: nextValue
-          })
-        }
+        draft ??= new Map(batchEditChangeMap.value)
+        stageCellChange(draft, { rowId, field, oldValue: baseRow[field], newValue: data[field] })
       }
     }
-    if (nextMap !== batchEditChangeMap.value) {
-      batchEditChangeMap.value = nextMap
-    }
-    return applied
+    if (!draft) return false
+    batchEditChangeMap.value = draft
+    return true
   }
 
   const applyClientFieldChanges = (changes: GridEditChange[], valueKey: 'oldValue' | 'newValue') => {

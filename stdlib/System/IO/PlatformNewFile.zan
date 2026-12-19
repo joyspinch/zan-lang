@@ -1,0 +1,58 @@
+using System;
+using System.Platform;
+
+namespace System.IO;
+
+// Write through the handle acquired by exclusive creation. No path-based
+// truncate or chmod between creation and the first byte of user data.
+internal class PlatformNewFile {
+#if WINDOWS
+    [DllImport("kernel32", EntryPoint = "CreateFileW")]
+    private static extern nint Create(nint name, uint access, int share, nint sa, int disposition, int flags, nint templateFile);
+    [DllImport("kernel32", EntryPoint = "WriteFile")]
+    private static extern int WriteFile(nint file, byte[] data, int count, byte[] written, nint overlapped);
+    [DllImport("kernel32", EntryPoint = "CloseHandle")]
+    private static extern int Close(nint file);
+#elif LINUX || ANDROID || APPLE
+    [DllImport("crt", EntryPoint = "open", Variadic = true)]
+    private static extern int Create(string path, int flags);
+    [DllImport("crt", EntryPoint = "write")]
+    private static extern long WriteFile(int fd, byte[] data, long count);
+    [DllImport("crt", EntryPoint = "close")]
+    private static extern int Close(int fd);
+#endif
+
+    // A failed create never authorizes removing a pre-existing name.
+    internal static void Write(string path, byte[] data) {
+        bool complete = false;
+#if WINDOWS
+        byte[] written = new byte[4];
+        nint name = Wide.Of(path);
+        if (name == 0) { throw new IOException("Invalid file path"); }
+        nint file = PlatformNewFile.Create(name, 0x40000000U, 0, 0, 1, 0x80, 0); // GENERIC_WRITE, CREATE_NEW
+        Wide.Free(name);
+        if (file == -1 || file == 0) { throw new IOException("Could not create new file: " + path); }
+        int result = PlatformNewFile.WriteFile(file, data, data.Length, written, 0);
+        int closed = PlatformNewFile.Close(file);
+        complete = result != 0 && closed != 0 && BitConverter.ToInt32(written, 0) == data.Length;
+#elif LINUX || ANDROID || APPLE
+        // O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600 subject to umask.
+#if APPLE
+        int flags = 1 | 0x200 | 0x800 | 0x1000000;
+#else
+        int flags = 1 | 0x40 | 0x80 | 0x80000;
+#endif
+        int fd = PlatformNewFile.Create(path, flags, 384);
+        if (fd < 0) { throw new IOException("Could not create new file: " + path); }
+        long count = PlatformNewFile.WriteFile(fd, data, (long)data.Length);
+        int closed = PlatformNewFile.Close(fd);
+        complete = closed == 0 && count == (long)data.Length;
+#else
+        throw new PlatformNotSupportedException("Exclusive file creation is unavailable");
+#endif
+        if (!complete) {
+            try { Pal.FileSystem.DeleteFile(path); } catch (Exception) { }
+            throw new IOException("Could not write or close new file: " + path);
+        }
+    }
+}

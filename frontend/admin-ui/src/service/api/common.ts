@@ -99,11 +99,12 @@ export function optionsAsync(_local: boolean, apiObj: string, conf: any, signal?
   } as any);
 }
 
-export function postDataAsync(_local: boolean, apiObj: string, conf: any) {
+export function postDataAsync(_local: boolean, apiObj: string, conf: any, signal?: AbortSignal) {
   const baseUrl = getBaseUrl(apiObj);
   return request<Api.Common.Response<any>>({
     url: baseUrl,
     method: 'post',
-    data: conf
+    data: conf,
+    signal
   } as any);
 }

@@ -11,6 +11,7 @@ import type {
   TextFilterConditionMode,
   TextFilterConditionRelation
 } from './filter'
+import { parseStrictNumber } from './number'
 import { getGroupingMenuFieldLabel, isGroupTreeField, resolveMenuSourceField } from './gridGroupingDisplay'
 
 export type GridHeaderMenuSetFilterSource = 'full' | 'loaded'
@@ -289,6 +290,7 @@ export interface GridHeaderMenuSetFilterSourceSelectionInput {
 }
 
 export interface GridHeaderMenuSetFilterSourceChangeInput {
+  draftSelection?: Set<string> | null
   currentSource: GridHeaderMenuSetFilterSource
   nextSource: GridHeaderMenuSetFilterSource
   column: ColumnDef | null | undefined
@@ -1416,18 +1418,15 @@ export const getGridHeaderMenuNumberRangeFromRows = (
     return null
   }
 
-  const values = input.rows
-    .map(row => Number(row?.[field]))
-    .filter(value => Number.isFinite(value))
-
-  if (values.length === 0) {
-    return null
+  let min = Infinity
+  let max = -Infinity
+  for (const row of input.rows) {
+    const value = parseStrictNumber(row?.[field])
+    if (value === null) continue
+    if (value < min) min = value
+    if (value > max) max = value
   }
-
-  return {
-    min: Math.min(...values),
-    max: Math.max(...values)
-  }
+  return min === Infinity ? null : { min, max }
 }
 
 export const getGridHeaderMenuNumberRangeStep = (
@@ -1545,6 +1544,11 @@ export const formatGridHeaderMenuSetFilterOptionLabel = (
   return value === '' ? '(空值)' : value
 }
 
+const optionCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
+const sortedOptions = (counts: Map<string, number>): GridHeaderMenuSetFilterOption[] =>
+  Array.from(counts, ([value, count]) => ({ value, count }))
+    .sort((left, right) => optionCollator.compare(left.value, right.value))
+
 export const buildGridHeaderMenuSetFilterOptionsFromRows = (
   rows: any[],
   field: string
@@ -1559,9 +1563,7 @@ export const buildGridHeaderMenuSetFilterOptionsFromRows = (
     counts.set(value, (counts.get(value) || 0) + 1)
   })
 
-  return [...counts.entries()]
-    .sort((left, right) => left[0].localeCompare(right[0], undefined, { numeric: true, sensitivity: 'base' }))
-    .map(([value, count]) => ({ value, count }))
+  return sortedOptions(counts)
 }
 
 export const getGridHeaderMenuSetFilterOptionValues = (
@@ -1676,7 +1678,7 @@ export const invertGridHeaderMenuSetFilterVisibleValues = (
 export const resolveGridHeaderMenuSetFilterSelection = (
   input: GridHeaderMenuSetFilterSelectionInput
 ): Set<string> => {
-  const optionSet = new Set([...input.optionValues].map(value => String(value ?? '')))
+  const optionSet = new Set(input.optionValues)
 
   if (input.selectedFromModel) {
     return new Set(
@@ -1685,11 +1687,11 @@ export const resolveGridHeaderMenuSetFilterSelection = (
   }
 
   if (input.mode !== 'sourceChange') {
-    return new Set(optionSet)
+    return optionSet
   }
 
   if (!input.currentSelection || input.currentSelection.size === 0) {
-    return new Set(optionSet)
+    return optionSet
   }
 
   return new Set(
@@ -1732,12 +1734,14 @@ export const resolveGridHeaderMenuSetFilterSourceChangePlan = (
     source: input.nextSource,
     field,
     shouldLoadServerFullOptions: input.rowModelType === 'server' && input.nextSource === 'full',
-    selection: resolveGridHeaderMenuSetFilterSourceSelection({
-      field,
-      optionValues: input.optionValues,
-      filterModel: input.filterModel,
-      currentSelection: input.currentSelection
-    })
+    selection: input.draftSelection
+      ? resolveGridHeaderMenuSetFilterSelection({ optionValues: input.optionValues, selectedFromModel: input.draftSelection })
+      : resolveGridHeaderMenuSetFilterSourceSelection({
+        field,
+        optionValues: input.optionValues,
+        filterModel: input.filterModel,
+        currentSelection: input.currentSelection
+      })
   }
 }
 
@@ -1754,7 +1758,5 @@ export const buildGridHeaderMenuSetFilterOptionsFromItems = (
     merged.set(normalized.value, (merged.get(normalized.value) || 0) + normalized.count)
   })
 
-  return [...merged.entries()]
-    .sort((left, right) => left[0].localeCompare(right[0], undefined, { numeric: true, sensitivity: 'base' }))
-    .map(([value, count]) => ({ value, count }))
+  return sortedOptions(merged)
 }

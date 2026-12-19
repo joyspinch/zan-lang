@@ -2092,6 +2092,37 @@ test.describe('grid ui regression', () => {
     await expect(page.getByTestId('query-stage-metrics')).toContainText('阶段均值:', { timeout: 15000 })
   })
 
+  test('header set filter keeps offscreen selections during keyboard navigation and search', async ({ page }) => {
+    await page.goto('/')
+    await expect(page.locator('.demo-stats span').first()).toContainText('3000')
+    await openFullHeaderMenu(getMainGrid(page).locator('.zan-grid-header-main-cell[data-field="name"]').first())
+    const list = page.getByTestId('header-set-filter-list')
+    const all = page.getByTestId('header-set-select-visible')
+    const apply = page.getByTestId('header-set-apply')
+    await all.uncheck()
+    await expect(apply).toBeDisabled()
+    const first = list.locator('input[data-index="0"]')
+    await first.press('End')
+    const last = list.locator('input[data-index="2999"]')
+    await expect(last).toBeFocused()
+    expect(await list.locator('label').count()).toBeLessThan(20)
+    await last.press('Space')
+    await last.press('Shift+Tab')
+    await expect(page.getByRole('button', { name: '反选匹配项' })).toBeFocused()
+    await page.keyboard.press('Tab')
+    await expect(last).toBeFocused()
+    await last.press('Home')
+    await expect(first).toBeFocused()
+    await first.press('PageDown')
+    await expect(list.locator('input[data-index="5"]')).toBeFocused()
+    await page.getByTestId('header-set-mini-filter').fill('用户 12')
+    await all.check()
+    await page.getByRole('button', { name: '反选匹配项' }).click()
+    await expect(page.getByTestId('header-set-filter-section')).toContainText('已选 1 ')
+    await apply.click()
+    await expect.poll(() => readMainGridLeafColumnTexts(page, 'name')).toEqual(['用户 3000'])
+  })
+
   test('header set filter menu filters by selected values', async ({ page }) => {
     await page.goto('/')
 
@@ -2114,6 +2145,14 @@ test.describe('grid ui regression', () => {
 
     const cnOption = list.locator('label', { hasText: 'CN' }).first().locator('input[type="checkbox"]')
     await cnOption.check()
+
+    const sourceSwitch = page.getByTestId('header-set-filter-source')
+    await sourceSwitch.getByTestId('header-set-source-full').check()
+    await expect(setFilterSection).toContainText('已选 1 ')
+    await expect(cnOption).toBeChecked()
+    await sourceSwitch.getByTestId('header-set-source-loaded').check()
+    await expect(setFilterSection).toContainText('已选 1 ')
+    await expect(cnOption).toBeChecked()
 
     await setFilterSection.getByTestId('header-set-apply').click()
 
@@ -2187,6 +2226,40 @@ test.describe('grid ui regression', () => {
 
     expect(visibleCountries.length).toBeGreaterThan(0)
     expect(new Set(visibleCountries)).toEqual(new Set(['CN']))
+  })
+
+  test('header set filter retries failed requests and ignores late results', async ({ page }) => {
+    await page.goto('/')
+    await page.getByTestId('mode-100k').click()
+    await expect(page.locator('.demo-stats span').first()).toContainText('100000')
+    await page.evaluate(() => {
+      const datasource = (window as any).__zanGridApiRef.value.$props.serverDatasource
+      let calls = 0
+      datasource.getSetFilterValues = async () => {
+        calls++
+        if (calls === 1) throw new Error('Temporary failure')
+        if (calls === 2) return new Promise(resolve => { (window as any).finishSlowRequest = resolve })
+        return ['Current']
+      }
+    })
+    await openFullHeaderMenu(getMainGrid(page).locator('.zan-grid-header-main-cell[data-field="country"]').first())
+    const section = page.getByTestId('header-set-filter-section')
+    const full = section.getByTestId('header-set-source-full')
+    const loaded = section.getByTestId('header-set-source-loaded')
+    await full.click()
+    await expect(section.getByRole('alert')).toContainText('加载失败')
+    await expect(loaded).toBeChecked()
+    await full.check()
+    await expect(section.getByTestId('header-set-apply')).toBeDisabled()
+    await loaded.check()
+    await full.check()
+    const list = section.getByTestId('header-set-filter-list')
+    await expect(list).toContainText('Current')
+    await page.evaluate(() => (window as any).finishSlowRequest(['Stale']))
+    await loaded.check()
+    await full.check()
+    await expect(list).toContainText('Current')
+    await expect(section.getByTestId('header-set-apply')).toBeEnabled()
   })
 
   test('header set filter full source shows larger distinct count than loaded', async ({ page }) => {

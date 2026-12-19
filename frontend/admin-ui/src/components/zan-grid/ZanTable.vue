@@ -17,6 +17,7 @@ import {
   NCheckbox,
   NCheckboxGroup,
   NDropdown,
+  NEmpty,
   NForm,
   NFormItem,
   NInput,
@@ -24,6 +25,7 @@ import {
   NPopover,
   NRadioButton,
   NRadioGroup,
+  NSkeleton,
   NTag
 } from 'naive-ui';
 import { useElementSize } from '@vueuse/core';
@@ -36,7 +38,7 @@ import { useAuthStore } from '@/store/modules/auth';
 import {
   getCurrentAccountKey, getScopedLocalStorageItem, removeScopedLocalStorageItem, setScopedLocalStorageItem
 } from '@/utils/account';
-import { actionField, restoreTablePreferences, tablePreferences, tableScopeKey, type TablePreferences } from './table-preferences';
+import { actionField, restoreTablePreferences, showDataColumns, tablePreferences, tableScopeKey, type TablePreferences } from './table-preferences';
 import { useThemeStore } from '@/store/modules/theme';
 import { useDictStore } from '@/store/modules/dict';
 import { useShellStore } from '@/store/modules/shell';
@@ -139,6 +141,9 @@ const LegacyIconEditor = markRaw(LegacyIconCellEditor);
 const gridRef = ref<GridApi | null>(null);
 const formRef = ref<any>(null);
 const tableMainRef = ref<HTMLElement | null>(null);
+const pageRef = ref<HTMLElement | null>(null);
+const { width: pageWidth } = useElementSize(pageRef);
+const narrowPanel = computed(() => pageWidth.value < 840);
 
 const loading = ref(false);
 const rows = shallowRef<any[]>([]);
@@ -147,6 +152,8 @@ const total = ref(0);
 const currentPage = ref(1);
 const searchExpanded = ref(false);
 const listError = ref('');
+const filteredResult = ref(false);
+const pending = ref(false);
 const { width: tableWidth, height: tableHeight } = useElementSize(tableMainRef);
 const compact = computed(() => tableWidth.value < 700);
 const visibleFilterCount = computed(() => compact.value ? 1 : tableWidth.value < 1040 ? 2 : 3);
@@ -165,6 +172,8 @@ const layoutSaved = ref(true);
 let accountKey = '';
 const memoryScope = `temporary-${Date.now()}-${Math.random()}`;
 const headerCharts = ref<HeaderChartSpec[]>([]);
+let configuredSummary: SummaryCardItem[] = [];
+let configuredCharts: HeaderChartSpec[] = [];
 const formItems = ref<any[]>([]);
 const rightFormItems = ref<any[]>([]);
 const columnConfigs = ref<any[]>([]);
@@ -496,7 +505,24 @@ function queryList(event?: KeyboardEvent) {
   getData();
 }
 
-function handleFilterFieldChange(item: any) {
+function filterControlValue(item: any) {
+  const value = params[item.Field || item.field];
+  if (value != null) return value;
+  // Keep cleared controls controlled without adding empty values to the submitted query.
+  switch (String(item.Type || item.type).toLowerCase()) {
+    case 'transfer':
+    case 'checkboxgroup': return [];
+    case 'slider': return item.props?.range ? [item.min ?? 0, item.max ?? 100] : item.min ?? 0;
+    case 'rate': return 0;
+    case 'switch':
+    case 'bool':
+    case 'boolean': return item.uncheckedValue ?? false;
+    default: return null;
+  }
+}
+
+function handleFilterFieldChange(item: any, value: unknown) {
+  params[item.Field || item.field] = value;
   if (isInstantFilterType(item.Type || item.type)) queryList();
 }
 
@@ -634,8 +660,13 @@ const { openActionLayer } = useZanActionDispatcher({
   columnConfigs,
   leftPanel,
   leftPanelSelectedValue,
-  refreshLeftPanel: () => leftPanelRef.value?.refresh(),
-  refreshTable: () => getData(true),
+  async refreshAfterAction() {
+    const panel = leftPanelRef.value;
+    if (!panel) return getData(true);
+    // A successful panel reload selects the current category and requests its rows once.
+    await panel.refresh();
+    if (panel === leftPanelRef.value && panel.failed) return getData(true);
+  },
   onSwitchTab: (targetTab: string, nextParams: Record<string, any>) => {
     if (isPageTabs.value) {
       void switchPageTab(targetTab, nextParams);
@@ -851,14 +882,16 @@ const buildColumns = computed<ColumnDef[]>(() => {
 });
 
 const view = computed(() => restoreTablePreferences(buildColumns.value, preferences.value));
+const columnLabels = computed(() => new Map(buildColumns.value.map(column => [column.field, column.header || column.field])));
 const columnOptions = computed(() => {
-  const labels = new Map(buildColumns.value.map(column => [column.field, column.header || column.field]));
   const search = columnSearch.value.trim().toLowerCase();
-  return view.value.layout.map(({ field, pinned }) => ({ field, pinned, label: labels.get(field) || field }))
-    .filter(item => `${item.label} ${item.field}`.toLowerCase().includes(search));
+  return view.value.layout.map(({ field, pinned }) => ({ field, pinned, label: columnLabels.value.get(field) || field }))
+    .filter(item => !search || `${item.label} ${item.field}`.toLowerCase().includes(search));
 });
+const matchingDataFields = computed(() => columnOptions.value.map(item => item.field).filter(field => field !== actionField));
 const visibleFields = computed(() => view.value.layout.filter(item => !item.hide).map(item => item.field));
 const visibleDataFields = computed(() => visibleFields.value.filter(field => field !== actionField));
+const lastVisibleField = computed(() => visibleDataFields.value.length === 1 ? visibleDataFields.value[0] : undefined);
 const activeColumnPreset = computed(() => {
   const visible = new Set(visibleDataFields.value);
   return columnPresets.value.find(preset => preset.fields.length === visible.size && preset.fields.every(f => visible.has(f)))?.key;
@@ -908,6 +941,12 @@ function setVisibleColumns(values: (string | number)[]) {
   handleLayoutChange(view.value.layout.map(item => ({ ...item, hide: !visible.has(item.field) })));
 }
 
+function pinColumn(field: string, event: Event) {
+  const value = (event.target as HTMLSelectElement).value;
+  const pinned = value === 'left' || value === 'right' ? value : undefined;
+  handleLayoutChange(view.value.layout.map(item => item.field === field ? { ...item, pinned } : item));
+}
+
 function resetLayout() {
   const sorted = view.value.sort.length > 0;
   savePreferences({});
@@ -936,6 +975,7 @@ const clearLoadingDelayTimer = () => {
 
 function cancelListRead() {
   clearLoadingDelayTimer();
+  pending.value = false;
   loading.value = false;
   return listQuery.cancel();
 }
@@ -943,6 +983,7 @@ function cancelListRead() {
 function getData(force = false) {
   const apiObj = activeApiObj.value || props.apiObj;
   if (!apiObj || isUnmounted) return;
+  if (leftPanel.value && leftPanelSelectedValue.value == null) return;
   const data: Record<string, any> = {
     ...shellStore.contextParams,
     page: currentPage.value,
@@ -964,6 +1005,7 @@ async function readPage(input: ListQuery, force = false) {
   }
   const read = listQuery.start(input, force);
   if (!read) return;
+  pending.value = true;
   clearLoadingDelayTimer();
   loadingDelayTimer = setTimeout(() => {
     loading.value = true;
@@ -981,6 +1023,7 @@ async function readPage(input: ListQuery, force = false) {
     listError.value = '';
     refreshError.value = '';
     displayedKey = read.key;
+    filteredResult.value = resettableFields.value.some(field => input.data[field] != null && input.data[field] !== '');
     syncRows(data);
     total.value = responseData.total ?? responseData.Count ?? responseData.count ?? data.length;
     if (Array.isArray(responseData.summary) || Array.isArray(responseData.Summary)) {
@@ -1007,6 +1050,7 @@ async function readPage(input: ListQuery, force = false) {
   } finally {
     if (read.finish()) {
       clearLoadingDelayTimer();
+      pending.value = false;
       loading.value = false;
     }
   }
@@ -1018,6 +1062,8 @@ const refresh = () => {
 
 const clearLocalCaches = () => {
   displayedKey = '';
+  filteredResult.value = false;
+  listError.value = '';
   refreshError.value = '';
   interruptedQuery = undefined;
   clearOptionsCache();
@@ -1028,8 +1074,7 @@ const clearLocalCaches = () => {
 const applyColumnPreset = (presetKey: string) => {
   const preset = columnPresets.value.find(p => p.key === presetKey);
   if (!preset) return;
-  const fields = new Set(preset.fields);
-  handleLayoutChange(view.value.layout.map(item => item.field === actionField ? item : { ...item, hide: !fields.has(item.field) }));
+  handleLayoutChange(showDataColumns(view.value.layout, preset.fields));
 };
 
 const loadTableConf = async (
@@ -1063,9 +1108,11 @@ const loadTableConf = async (
 
   tools.value = normalized.tools;
   menuItems.value = normalized.menuItems;
-  summaryCards.value = normalized.summary;
+  configuredSummary = normalized.summary;
+  summaryCards.value = configuredSummary;
   columnPresets.value = normalized.columnPresets;
-  headerCharts.value = normalized.charts;
+  configuredCharts = normalized.charts;
+  headerCharts.value = configuredCharts;
   leftPanel.value = normalized.leftPanel;
   searchExpanded.value = false;
   formItems.value = normalized.filters;
@@ -1091,20 +1138,35 @@ const loadTableConf = async (
   void initFormItemOptions();
 };
 
-const handleLeftPanelSelect = (value: string | number) => {
-  if (!leftPanel.value) return;
-  leftPanelSelectedValue.value = value;
-  params[leftPanel.value.paramField] = value;
+function resetPanelResult() {
+  cancelListRead();
+  interruptedQuery = undefined;
+  displayedKey = '';
   currentPage.value = 1;
-  getData();
+  filteredResult.value = false;
+  listError.value = '';
+  refreshError.value = '';
+  summaryCards.value = configuredSummary;
+  headerCharts.value = configuredCharts;
+  syncRows([]);
+  total.value = 0;
+}
+
+const handleLeftPanelSelect = (value: string | number | null) => {
+  if (!leftPanel.value) return;
+  if (leftPanelSelectedValue.value !== value) resetPanelResult();
+  leftPanelSelectedValue.value = value;
+  if (value == null) {
+    delete params[leftPanel.value.paramField];
+    return;
+  }
+  params[leftPanel.value.paramField] = value;
+  getData(true);
 };
 
 const handleLeftPanelAction = (actionItem: Record<string, any>, selectedItem?: Record<string, any>) => {
   const rowsToPass = selectedItem ? [selectedItem] : [];
-  openActionLayer(String(actionItem.Action || 'Edit'), actionItem, rowsToPass, () => {
-    leftPanelRef.value?.refresh();
-    refresh();
-  });
+  openActionLayer(String(actionItem.Action || 'Edit'), actionItem, rowsToPass, 'panel');
 };
 
 const loadTable = async (initialRawConf?: Record<string, any> | null) => {
@@ -1115,6 +1177,7 @@ const loadTable = async (initialRawConf?: Record<string, any> | null) => {
   currentPage.value = 1;
   activePageTab.value = '';
   leftPanelSelectedValue.value = null;
+  leftPanel.value = null;
   activeApiObj.value = props.apiObj;
   syncRows([]);
   total.value = 0;
@@ -1134,6 +1197,11 @@ const loadTable = async (initialRawConf?: Record<string, any> | null) => {
     await getData();
   }
 };
+
+function clearColumnFilters() {
+  gridRef.value?.setFilterModel([]);
+  gridRef.value?.setAdvancedFilterModel(null);
+}
 
 const handleCustomContextMenuItemClick = async (key: string, context: GridContextMenuContext) => {
   if (key.startsWith(SERVER_MENU_ACTION_KEY_PREFIX)) {
@@ -1174,8 +1242,7 @@ const handleCustomContextMenuItemClick = async (key: string, context: GridContex
   }
 
   if (key === 'cancelFilterStrategy') {
-    gridRef.value?.setFilterModel([]);
-    gridRef.value?.setAdvancedFilterModel(null);
+    clearColumnFilters();
     return;
   }
 
@@ -1188,6 +1255,8 @@ const switchPageTab = async (tabIndex: string, overrideParams?: Record<string, a
   if (!tabIndex || isUnmounted) return;
   const currentNav = ++navSeq;
   cancelListRead();
+  leftPanel.value = null;
+  leftPanelSelectedValue.value = null;
   syncRows([]);
   total.value = 0;
 
@@ -1211,14 +1280,14 @@ const switchPageTab = async (tabIndex: string, overrideParams?: Record<string, a
   if (!leftPanel.value) await getData();
 };
 
+const resettableFields = computed(() => [...formItems.value, ...rightFormItems.value]
+  .map(item => item.Field || item.field)
+  .filter(field => field && !Object.prototype.hasOwnProperty.call(props.tableParams, field)
+    && field !== leftPanel.value?.paramField && (!tabs.value.length || field !== activeTabField.value)));
+
 const reset = () => {
   formRef.value?.restoreValidation?.();
-  for (const item of [...formItems.value, ...rightFormItems.value]) {
-    const field = item.Field || item.field;
-    if (field && field !== leftPanel.value?.paramField && (!tabs.value.length || field !== activeTabField.value)) {
-      delete params[field];
-    }
-  }
+  for (const field of resettableFields.value) delete params[field];
   queryList();
 };
 
@@ -1328,14 +1397,16 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="zan-table-page h-full flex min-h-0">
+  <div ref="pageRef" class="zan-table-page h-full flex min-h-0" :class="{ 'flex-col': narrowPanel }">
     <LeftMasterPanel
       v-if="leftPanel"
       ref="leftPanelRef"
       :spec="leftPanel"
+      :narrow="narrowPanel"
       :api-obj="activeApiObj || apiObj"
       :selected-value="leftPanelSelectedValue"
       @select="handleLeftPanelSelect"
+      @empty="handleLeftPanelSelect(null)"
       @action="handleLeftPanelAction"
     />
     <div class="zan-table-container flex-1 min-w-0">
@@ -1367,12 +1438,12 @@ onBeforeUnmount(() => {
         >
           <component
             :is="getFormComponent(item.Type || item.type)"
-            v-model:value="params[item.Field || item.field]"
+            :value="filterControlValue(item)"
             v-bind="getComponentProps(item)"
             size="small"
             :placeholder="getFilterPlaceholder(item)"
             class="w-full min-w-0"
-            @update:value="handleFilterFieldChange(item)"
+            @update:value="handleFilterFieldChange(item, $event)"
             @clear="handleFilterInputClear(item)"
             @keydown.enter="!isInstantFilterType(item.Type || item.type) && queryList($event)"
           />
@@ -1445,11 +1516,11 @@ onBeforeUnmount(() => {
           <div v-for="item in rightFormItems" :key="item.Field || item.field" class="right-form-item">
             <component
               :is="getFormComponent(item.Type || item.type)"
-              v-model:value="params[item.Field || item.field]"
+              :value="filterControlValue(item)"
               v-bind="getComponentProps(item)"
               :placeholder="item.Name || item.placeholder"
               class="right-form-component"
-              @update:value="handleFilterFieldChange(item)"
+              @update:value="handleFilterFieldChange(item, $event)"
               @clear="handleFilterInputClear(item)"
               @keydown.enter="!isInstantFilterType(item.Type || item.type) && queryList($event)"
             />
@@ -1493,7 +1564,7 @@ onBeforeUnmount(() => {
               </template>
             </NButton>
           </template>
-          <div class="column-chooser">
+          <div class="column-chooser" @keydown.esc.stop="columnPopoverVisible = false">
             <div class="column-heading">
               <strong>显示列 · {{ visibleFields.length }}/{{ view.layout.length }}</strong>
               <NButton text size="small" type="primary" title="重置列宽、顺序、固定、显示列及排序" @click="resetLayout">
@@ -1501,14 +1572,26 @@ onBeforeUnmount(() => {
               </NButton>
             </div>
             <NInput v-model:value="columnSearch" clearable size="small" placeholder="搜索列名或字段" />
+            <div class="column-heading">
+              <span class="column-note">{{ columnSearch.trim() ? `匹配 ${columnOptions.length} 列` : '列名与固定位置' }}</span>
+              <NButton v-if="columnSearch.trim()" text size="small" type="primary" :disabled="!matchingDataFields.length"
+                @click="handleLayoutChange(showDataColumns(view.layout, matchingDataFields))">仅显示匹配列</NButton>
+              <NButton v-else text size="small" type="primary" :disabled="visibleFields.length === view.layout.length"
+                @click="setVisibleColumns(view.layout.map(item => item.field))">显示全部</NButton>
+            </div>
             <NCheckboxGroup class="column-options" :value="visibleFields" @update:value="setVisibleColumns">
-              <NCheckbox
-                v-for="option in columnOptions" :key="option.field" :value="option.field"
-                :disabled="visibleDataFields.length === 1 && visibleDataFields[0] === option.field"
-              >
-                {{ option.label }}
-                <span v-if="option.pinned" class="column-note">{{ option.pinned === 'left' ? '左固定' : '右固定' }}</span>
-              </NCheckbox>
+              <div v-for="option in columnOptions" :key="option.field" class="column-option">
+                <NCheckbox :value="option.field" :title="option.label"
+                  :disabled="lastVisibleField === option.field" :aria-disabled="lastVisibleField === option.field">
+                  {{ option.label }}
+                </NCheckbox>
+                <select :aria-label="`${option.label}固定位置`" :value="option.pinned || ''" :class="{ pinned: option.pinned }"
+                  @change="pinColumn(option.field, $event)">
+                  <option value="">不固定</option>
+                  <option value="left">左固定</option>
+                  <option value="right">右固定</option>
+                </select>
+              </div>
               <span v-if="!columnOptions.length" class="column-note">没有匹配的列</span>
             </NCheckboxGroup>
             <div class="column-note" role="status">{{ layoutSaved ? '列布局与排序自动保存在此浏览器' : '无法保存，改动仅本次有效' }}</div>
@@ -1524,7 +1607,7 @@ onBeforeUnmount(() => {
     <div
       ref="tableMainRef"
       class="zan-table-main"
-      :aria-busy="loading"
+      :aria-busy="pending"
       @dblclick.capture="handleGridCaptureDblClick"
     >
       <div v-if="listError" class="h-full flex-center flex-col gap-10px" role="alert">
@@ -1557,7 +1640,27 @@ onBeforeUnmount(() => {
         @selection-change="handleSelectionChange"
         @sort-change="handleSortChange"
         @update-rows="handleRowsUpdate"
-      />
+      >
+        <template #empty>
+          <div class="table-feedback" :style="{ width: `${Math.max(0, tableWidth - 18)}px` }">
+            <div v-if="pending && !rows.length" role="status" aria-label="正在加载列表">
+              <NSkeleton v-if="loading" text :repeat="4" />
+            </div>
+            <template v-else-if="leftPanel && leftPanelSelectedValue == null">
+              <NSkeleton v-if="!leftPanelRef || leftPanelRef.loading" text :repeat="4" />
+              <NEmpty v-else size="small" :description="leftPanelRef.failed
+                ? `请重试加载${leftPanel.title || '分类'}` : `暂无可用${leftPanel.title || '分类'}`" />
+            </template>
+            <NEmpty v-else-if="!rows.length && filteredResult" size="small" description="没有符合查询条件的记录">
+              <template #extra><NButton text type="primary" @click="reset">重置查询条件</NButton></template>
+            </NEmpty>
+            <NEmpty v-else-if="rows.length" size="small" description="没有符合表头筛选的记录">
+              <template #extra><NButton text type="primary" @click="clearColumnFilters">清除列筛选</NButton></template>
+            </NEmpty>
+            <NEmpty v-else size="small" description="暂无记录" />
+          </div>
+        </template>
+      </Grid>
     </div>
 
     <div v-if="conf.showPages && !listError" class="zan-table-pagination">
@@ -1584,6 +1687,7 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   height: 100%;
+  min-height: 0;
   overflow: auto;
 }
 .zan-table-header, .zan-table-tabs, .zan-table-toolbar, .zan-summary {
@@ -1662,6 +1766,14 @@ onBeforeUnmount(() => {
 .zan-table-main :deep(.zan-grid-body) {
   min-height: 0;
 }
+.table-feedback {
+  position: sticky;
+  left: 0;
+  box-sizing: border-box;
+  padding: 24px 12px;
+  white-space: normal;
+  line-height: 1.5;
+}
 
 .zan-table-pagination {
   flex: none;
@@ -1669,6 +1781,8 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+  white-space: nowrap;
   padding: 12px var(--zan-gutter);
   color: var(--zan-muted);
   font-size: 13px;
@@ -1682,20 +1796,42 @@ onBeforeUnmount(() => {
 }
 
 .column-chooser {
-  width: min(260px, calc(100vw - 64px));
+  width: min(310px, calc(100vw - 64px));
+  max-height: calc(100dvh - 100px);
+  overflow-y: auto;
   display: grid;
   gap: 12px;
 }
 .column-heading { display: flex; align-items: center; justify-content: space-between; }
 .column-options {
   display: grid;
-  gap: 10px;
+  gap: 2px;
   max-height: min(320px, 40vh);
   overflow: auto;
   padding: 2px;
 }
 .column-note { font-size: 12px; color: var(--zan-muted); }
-.column-options .column-note { margin-inline-start: 6px; }
+.column-option {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: var(--zan-control-radius);
+}
+.column-option:hover, .column-option:focus-within { background: var(--zan-subtle); }
+.column-option :deep(.n-checkbox__label) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.column-option select {
+  background: var(--zan-surface);
+  border: 1px solid var(--zan-line);
+  border-radius: var(--zan-control-radius);
+  color: var(--zan-muted);
+  font-size: 12px;
+  padding: 3px 5px;
+  cursor: pointer;
+}
+.column-option select.pinned { color: var(--zan-accent); }
+.column-option select:focus-visible { outline: 2px solid var(--zan-accent); }
 .column-chooser > .column-note {
   border-top: 1px solid var(--zan-line);
   padding-top: 10px;
