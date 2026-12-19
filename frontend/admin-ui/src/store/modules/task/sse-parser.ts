@@ -1,7 +1,90 @@
+export type TaskStatus = 'minimized' | 'pending' | 'running' | 'completed' | 'error';
+
+export interface TaskStepItem {
+  seq?: number;
+  label: string;
+  status: 'pending' | 'running' | 'completed' | 'error';
+  message?: string;
+  dependsOnSeq?: number;
+}
+
+export interface ParsedTaskPayload {
+  id: string;
+  name: string;
+  msg: string;
+  progress: number;
+  status: TaskStatus;
+  streamUrl?: string;
+  cancelUrl?: string;
+  retryUrl?: string;
+  rollbackUrl?: string;
+  steps?: TaskStepItem[];
+}
+
 export interface ParsedSseMessage {
   event: string;
   data: string;
   id?: string;
+}
+
+export function normalizeTaskStatus(raw?: string): TaskStatus {
+  const s = String(raw || '').trim().toLowerCase();
+  if (['done', 'completed', 'success', 'succeeded', 'finished'].includes(s)) return 'completed';
+  if (['failed', 'error', 'cancelled', 'canceled'].includes(s)) return 'error';
+  if (['running', 'processing', 'in_progress', 'active'].includes(s)) return 'running';
+  return 'pending';
+}
+
+export function parseTaskPayload(value: any): ParsedTaskPayload | null {
+  if (!value || typeof value !== 'object') return null;
+  const candidate = value.task || value.data?.task || (value.taskId || value.data?.taskId ? value.data || value : null);
+  if (!candidate || typeof candidate !== 'object') return null;
+
+  const id = String(candidate.taskId ?? candidate.id ?? '').trim();
+  if (!id) return null;
+
+  const total = Number(candidate.totalCount ?? candidate.total ?? 0);
+  const done = Number(candidate.doneCount ?? candidate.done ?? candidate.completedCount ?? 0);
+  const status = normalizeTaskStatus(candidate.status);
+  const explicitProgress = Number(candidate.progress);
+  let progress = Number.isFinite(explicitProgress) ? explicitProgress : 0;
+  if (!Number.isFinite(explicitProgress)) {
+    if (total > 0) progress = Math.max(0, Math.min(100, Math.round((done / total) * 100)));
+    else if (status === 'completed') progress = 100;
+  }
+
+  const msg = String(
+    candidate.errorMessage ||
+      candidate.msg ||
+      candidate.message ||
+      (total > 0 ? `${done}/${total}` : status === 'completed' ? '任务完成' : status === 'error' ? '任务失败' : '执行中')
+  );
+
+  const steps: TaskStepItem[] | undefined = Array.isArray(candidate.steps)
+    ? candidate.steps.map((s: any, idx: number) => {
+        const stepStatus = normalizeTaskStatus(s?.status);
+        return {
+          seq: Number(s?.seq ?? idx + 1),
+          label: String(s?.label || s?.title || s?.action || `步骤 ${idx + 1}`),
+          status: stepStatus === 'minimized' ? 'pending' : stepStatus,
+          message: s?.message || s?.error || undefined,
+          dependsOnSeq: s?.dependsOnSeq == null ? undefined : Number(s.dependsOnSeq)
+        };
+      })
+    : undefined;
+
+  return {
+    id,
+    name: String(candidate.title || candidate.name || candidate.type || candidate.action || `后台任务 #${id}`).trim(),
+    msg,
+    progress: Math.max(0, Math.min(100, Math.round(progress))),
+    status,
+    streamUrl: candidate.streamUrl || value.streamUrl || value.data?.streamUrl || undefined,
+    cancelUrl: candidate.cancelUrl || value.cancelUrl || value.data?.cancelUrl || undefined,
+    retryUrl: candidate.retryUrl || value.retryUrl || value.data?.retryUrl || undefined,
+    rollbackUrl: candidate.rollbackUrl || value.rollbackUrl || value.data?.rollbackUrl || undefined,
+    steps
+  };
 }
 
 /**
