@@ -435,6 +435,7 @@ N 节点互引，报文为 "mutual strong-reference cycle detected"）；纯 Zan
 | D0010 | E | package generator staging failed |
 | D0011 | E | package generator could not be located or run |
 | D0012 | E | package generator blocked by policy (`ZAN_DISABLE_GENERATORS`, unsafe tool name, or not in `ZAN_ALLOWED_GENERATORS`) |
+| D0013 | E | package or protected `.zmod` license verification failed |
 | D0020 | W | `--runtime-from-source`: runtime sources not found; the prebuilt runtime is linked |
 | D0021 | W | `--runtime-from-source`: a global program type shadows a name the runtime sources use; the prebuilt runtime is linked |
 | K0001 | E | native linking failed |
@@ -461,6 +462,8 @@ N 节点互引，报文为 "mutual strong-reference cycle detected"）；纯 Zan
 | M0005 | E | branch condition local out of bounds in the basic block |
 | M0006 | E | switch case slice out of bounds in the basic block |
 | M0007 | E | MIR Phi instruction must precede non-Phi instructions in the basic block |
+| M0008 | E | MIR direct Call/Invoke funcId or MakeClosure closureId out of bounds in the basic block |
+| M0009 | E | MIR Phi predecessor block has no outgoing CFG edge to the basic block |
 | P0001 | E | expected |
 | P0002 | E | expected identifier |
 | P0003 | E | expected type declaration after modifiers |
