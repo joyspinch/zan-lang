@@ -119,4 +119,22 @@ foreach(_pat "S0133" "File" "zan\\.proj")
   endif()
 endforeach()
 
+# 6. Passing a pure dependency package before the entry file must not misattribute
+#    capabilities to method index 0 (TryGetValue out-default bug), and pure IEEE-754
+#    scalar bitcasts (BitConverter.DoubleToInt64Bits / NativeMemory.AsI64) must not
+#    require the Native capability.
+set(_order_dir "${CAP_DIR}/order_bitcast_proj")
+execute_process(
+  COMMAND "${ZANC2}" "${_order_dir}/packages/PkgPure/src/PkgPure.zan" "${_order_dir}/Main.zan"
+          --auto-stdlib --check-capabilities --check-only
+  WORKING_DIRECTORY "${_order_dir}"
+  RESULT_VARIABLE rc OUTPUT_VARIABLE outp ERROR_VARIABLE errp TIMEOUT 300)
+set(log "${outp}\n${errp}")
+if(NOT "${rc}" STREQUAL "0")
+  message(FATAL_ERROR "[S7] order_bitcast_proj --check-capabilities failed (rc=${rc}):\n${log}")
+endif()
+if("${log}" MATCHES "S0133")
+  message(FATAL_ERROR "[S7] order_bitcast_proj must not emit S0133:\n${log}")
+endif()
+
 message(STATUS "S7 capability manifest inference & --publish gate verified")
