@@ -168,4 +168,15 @@ if("${log}" MATCHES "S0133")
   message(FATAL_ERROR "[S7] dual_manifest_proj must not emit S0133:\n${log}")
 endif()
 
+# 9. Using bounds-checked System.Buffer primitives (BlockCopy/Fill/IndexOf/CopyString/GetString/Crc32C)
+#    must NOT require the Native capability, so pure managed packages stay capabilities = [].
+set(_buf_pure_dir "${CAP_DIR}/buffer_pure_proj")
+zanc2_cap_run("--check-capabilities" "${_buf_pure_dir}" "${_buf_pure_dir}/Main.zan" "" rc log)
+if(NOT "${rc}" STREQUAL "0")
+  message(FATAL_ERROR "[S7] buffer_pure_proj --check-capabilities failed (rc=${rc}):\n${log}")
+endif()
+if("${log}" MATCHES "S0133")
+  message(FATAL_ERROR "[S7] buffer_pure_proj must not emit S0133:\n${log}")
+endif()
+
 message(STATUS "S7 capability manifest inference & --publish gate verified")
