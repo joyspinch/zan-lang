@@ -8,21 +8,24 @@ namespace Zan.Compiler.Codegen;
 //
 // The common case -- a plain shared heap object (no Stack/NonAtomic/Immortal/Freed flag) whose
 // RC stays inside [1, RcSaturateThreshold) -- is one relaxed header load, a flag/range test and
-// one atomic RMW. Everything else goes to the runtime unchanged: strings, string literals and
-// arrays reach this path through Object/interface-typed locals, and their header words all carry
-// one of the tested bits ("ZANS"/"ZANARRAY" top byte 0x5A has Freed and NonAtomic set; literals
-// have Stack), as do stack-promoted, immortal and freed objects. Releases that may drop the last
-// reference (RC <= 1) take the runtime path too, so leak tracking, --arc-guard and the deep-release
-// guard see every final release; a fast-path decrement that loses a race to 0 hands the object
-// to zan_arc_release_last.
+// one atomic RMW. Thread-confined heap objects (ObjTwMark | ObjTwNonAtomic, proven non-escaping by
+// EscapeAnalysisPass) take an inline non-atomic RC add/sub + plain 32-bit store without an atomic
+// RMW or out-of-line runtime call. Everything else goes to the runtime unchanged: strings, string
+// literals and arrays reach this path through Object/interface-typed locals, and their header words
+// all carry one of the tested bits ("ZANS"/"ZANARRAY" top byte 0x5A has Freed and NonAtomic set;
+// literals have Stack), as do stack-promoted, immortal and freed objects. Releases that may drop
+// the last reference (RC <= 1) take the runtime path too, so leak tracking, --arc-guard and the
+// deep-release guard see every final release; a shared fast-path decrement that loses a race to 0
+// hands the object to zan_arc_release_last.
 //
 // zan_arc_retain_fast / zan_arc_release_fast stay calls through the main pipeline (the ARC calls
 // they replace were opaque there too) and ClosureInliner inlines them afterwards.
 public partial class MirCodegen {
     // Require ObjTwMark (0x40000000) set AND Stack/NonAtomic/Immortal/Freed (0x96000000) clear:
     // excludes strings, 1D arrays, AND rank-tagged multi-dim arrays (high 32 bits == 0) in one mask+cmp.
-    private const ulong ArcFastFlagMask = 0xD6000000UL; // ObjTwMark | Stack | NonAtomic | Immortal | Freed
-    private const ulong ArcFastFlagWant = 0x40000000UL; // ObjTwMark only
+    private const ulong ArcFastFlagMask = 0xD6000000UL;      // ObjTwMark | Stack | NonAtomic | Immortal | Freed
+    private const ulong ArcFastFlagWant = 0x40000000UL;      // ObjTwMark only (shared heap class object)
+    private const ulong ArcFastNonAtomicWant = 0x50000000UL; // ObjTwMark | ObjTwNonAtomic (thread-confined class object)
     private const ulong ArcRcSaturate = 0xFFFF0000UL;
 
     private nint arcRetainFastFn;
@@ -65,6 +68,8 @@ public partial class MirCodegen {
         nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
         nint chkBb = this.mod.AppendBasicBlock(fn, "chk");
         nint fastBb = this.mod.AppendBasicBlock(fn, "fast");
+        nint chkNaBb = this.mod.AppendBasicBlock(fn, "chkna");
+        nint naFastBb = this.mod.AppendBasicBlock(fn, "nafast");
         nint slowBb = this.mod.AppendBasicBlock(fn, "slow");
         nint doneBb = this.mod.AppendBasicBlock(fn, "done");
 
@@ -88,7 +93,7 @@ public partial class MirCodegen {
         nint rcOff = this.builder.BuildSub(rc, this.ctx.ConstInt(i32Ty, lo, false), "rcoff");
         nint rcOk = this.builder.BuildICmp(LlvmIntPredicate.Ult, rcOff, this.ctx.ConstInt(i32Ty, ArcRcSaturate - lo, false), "rcok");
         nint ok = this.builder.BuildAnd(flagsOk, rcOk, "ok");
-        this.builder.BuildCondBr(ok, fastBb, slowBb);
+        this.builder.BuildCondBr(ok, fastBb, chkNaBb);
 
         this.builder.PositionAtEnd(fastBb);
         nint one = this.ctx.ConstInt(i32Ty, 1UL, false);
@@ -108,6 +113,21 @@ public partial class MirCodegen {
             this.builder.BuildCall2(lastTy, lastFn, la, "");
             this.builder.BuildBr(doneBb);
         }
+
+        // Thread-confined non-atomic fast path: no other thread can access this object,
+        // and rcOk already guarantees rc >= 2 on release (so rc - 1 >= 1, never last release).
+        this.builder.PositionAtEnd(chkNaBb);
+        nint naFlagsOk = this.builder.BuildICmp(LlvmIntPredicate.Eq, masked, this.ctx.ConstInt(i64Ty, ArcFastNonAtomicWant << 32, false), "naflagsok");
+        nint naOk = this.builder.BuildAnd(naFlagsOk, rcOk, "naok");
+        this.builder.BuildCondBr(naOk, naFastBb, slowBb);
+
+        this.builder.PositionAtEnd(naFastBb);
+        nint newRc = retain
+            ? this.builder.BuildAdd(rc, one, "narc")
+            : this.builder.BuildSub(rc, one, "narc");
+        nint naStore = this.builder.BuildStore(newRc, hdrP);
+        this.builder.SetAlignment(naStore, 4U);
+        this.builder.BuildBr(doneBb);
 
         this.builder.PositionAtEnd(slowBb);
         nint[] sa = new nint[1];

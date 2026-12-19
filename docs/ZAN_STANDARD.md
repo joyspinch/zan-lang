@@ -155,7 +155,7 @@ S11 + S12 预计覆盖 GUI 场景绝大部分泄漏来源（父子节点、事�
 非发布构建默认只告警，是因为「锁保护下的共享可变局部量」目前没有类型层面的表达（尚无 `Mutex<T>`）；`--publish`/`--release` 默认按错误处理（`--no-strict-sendable` 为显式降级）。
 委托值、类型参数与 `async` 方法跨 `await` 换线程不在检查范围内。
 
-**附带性能收益**：编译器能证明不跨线程的对象，使用**非原子引用计数**（配合 `OBJECT_LAYOUT.md §1`：要么纯静态线程封闭、直接发射内联非原子加减且禁挂跨线程弱引用；要么在发送给其他线程之前由拥有者线程独占递归执行 `markShared`，**严禁跨线程运行期并发清零 `OBJ_TW_NON_ATOMIC`**）。跨 `.zmod` 公开边界需依托显式/固化契约签名。ARC 主要开销来自原子操作与冗余 retain/release 对，此项结合 MIR 借用消除预期使多数对象的 RC 开销显著下降（需基准证明，见 §8 P4）。
+**附带性能收益（已落地）**：`EscapeAnalysisPass` 证明不逃逸但无法栈提升的堆对象自动标记 `MirInstFlags.ThreadConfined()`（`ObjTwNonAtomic = 0x10000000U`），`MirCodegen.ArcFast` 对 `ObjTwMark | ObjTwNonAtomic` 发射内联非原子 RC 加减与普通 32 位存储（绕过原子 RMW 与运行期慢路径），`CoreArc` 同步在 `ArcRetain`/`ArcRelease`/`WeakCreate`/`WeakUpgrade`/`ArcMarkShared` 走非原子分支，严禁跨线程并发清零 `ObjTwNonAtomic`。
 
 ### 4.2 S17 结构化并发（已落地）
 
@@ -298,7 +298,7 @@ debug 下每帧检查。配合**机器人模糊测试**：无头仿真以千倍�
 | **P1 地基** | ✅ 已落地 | S1–S5 AI 接口；S10 泄漏门禁；S11 环检查；S12 事件自动解绑；S13 环诊断 |
 | **P2 GUI** | ✅ 主干落地（存量持续向 AOT 迁移） | S20 标记编译 + `[HtmlView]` AOT；S21 语义树；S22 ui check（含对比度）；S23/S24 脱窗 UI 测试 |
 | **P3 游戏** | ✅ 已落地 | S25 确定性模式 + `DetMath`；S26 回放回归；S27 不变量 + 机器人；S28 穷尽 switch + 配置表跨表校验；S29 帧预算检查 |
-| **P4 安全与并发** | ✅ 主干落地（余 S16 非原子 RC 性能优化与 S8 stdlib 可空标注） | S6 安全插值；S7 能力清单；S8 可空流分析；S9 零 UB；S14 三端 JSON 崩溃报告；S15–S19 并发与诊断闭环 |
+| **P4 安全与并发** | ✅ 主干落地（余 S8 stdlib 可空标注渐进演进） | S6 安全插值；S7 能力清单；S8 可空流分析；S9 零 UB；S14 三端 JSON 崩溃报告；S15–S19 并发与内联非原子 RC 闭环 |
 | **P5 规范** | ✅ 已落地 | S30–S33 语义规范补全、规则互锚、泛型双路径差分与跨平台一致性矩阵 |
 
 ## 9. 对外差异化验证
