@@ -568,7 +568,7 @@
                   class="zan-grid-empty"
                   @contextmenu.prevent="openContextMenuForEmpty($event)"
                 >
-                  暂无数据
+                  <slot name="empty">暂无数据</slot>
                 </td>
               </tr>
             </tbody>

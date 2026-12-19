@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { applySkin, makeSkin, matchesSkin } from '../../theme/skins.ts';
-import { controlForeground } from '../../theme/contrast.ts';
+import { getRgb } from '@sa/color';
+import { accentText, contrastRatio, controlForeground } from '../../theme/contrast.ts';
+import { workbenchTheme } from '../../theme/workbench.ts';
 import { mergeThemeSettings, resolveGridRowHeight, themeSettings } from '../../theme/settings.ts';
 import { changedFields, createPageQuery } from './page-query.ts';
 import { handleSaveShortcut, mergeLiveValues, patchTabValues } from './forms/form-interaction.ts';
@@ -136,6 +138,31 @@ test('solid controls keep readable labels across all skins and custom primary co
   }
   assert.equal(controlForeground({ r: 255, g: 220, b: 12 }), '#000');
   assert.equal(controlForeground({ r: 30, g: 10, b: 65 }), '#fff');
+});
+
+test('workbench controls share surfaces and keep readable text on selected items', () => {
+  for (const skin of skins) {
+    const { tokens, themeColor, compactLayout } = skin.settings;
+    const colors = { ...tokens.light.colors, ...(skin.dark ? tokens.dark?.colors : {}) };
+    const surface = getRgb(colors.container);
+    const ink = getRgb(colors['base-text']);
+    const theme = workbenchTheme(colors.container, colors['base-text'], themeColor, compactLayout);
+    for (const background of [
+      theme.Drawer.color, theme.Modal.color, theme.Dialog.color, theme.Input.color, theme.TreeSelect.menuColor,
+      theme.DatePicker.panelColor, theme.TimePicker.panelColor, theme.InternalSelectMenu.color
+    ]) assert.equal(background, colors.container, skin.id);
+    assert.equal(theme.Tree.nodeColorActive, theme.Pagination.itemColorActive);
+    assert.equal(theme.Tree.nodeHeight, compactLayout ? '28px' : '34px');
+    assert.equal(theme.DatePicker.itemTextColorActive, theme.Checkbox.checkMarkColor);
+    assert.ok(contrastRatio(getRgb(theme.Empty.textColor), surface) >= 4.5);
+    assert.ok(contrastRatio(getRgb(theme.DatePicker.itemTextColorActive), getRgb(themeColor)) >= 4.5);
+    for (const primary of [themeColor, '#ffffff', '#000000', '#ffe000', '#34d399'].map(getRgb)) {
+      const accent = accentText(primary, ink, surface);
+      const channel = (key: 'r' | 'g' | 'b') => Math.round(surface[key] * 0.9 + primary[key] * 0.1);
+      assert.ok(contrastRatio(accent, surface) >= 4.5, skin.id);
+      assert.ok(contrastRatio(accent, { r: channel('r'), g: channel('g'), b: channel('b') }) >= 4.5, skin.id);
+    }
+  }
 });
 
 test('page reads merge in-flight duplicates without caching completed results', () => {
