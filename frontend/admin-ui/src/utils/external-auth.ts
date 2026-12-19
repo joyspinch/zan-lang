@@ -323,7 +323,7 @@ export async function runExternalAuthPipeline(
           targetUrl = String(res.data.authorizeUrl || '').trim();
         }
       }
-      if (!resolvedMock && targetUrl) {
+      if (!resolvedMock && targetUrl && /^(?:\/(?!\/)|https?:\/\/)/i.test(targetUrl)) {
         markExternalAuthAttempted();
         window.location.assign(targetUrl);
         return { status: 'redirecting', url: targetUrl };
