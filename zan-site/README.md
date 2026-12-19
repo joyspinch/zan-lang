@@ -1,12 +1,23 @@
 # Zan 官网与文档
 
-首页、包中心和开发者发布中心使用 Zan.Web 的 Controller、ViewData 和 View 实现 MVC。文档、中英文资源及 AI 索引仍预生成。静态站可独立运行，动态服务提供同一批数据的服务端渲染和筛选接口。作者签名和维护者审核流程见 [包中心与开发授权](../docs/PACKAGE_CENTER.md)。
+首页、包中心、开发者发布中心和学习中心使用 Zan.Web 的 Controller、ViewData 和 View 实现 MVC。文档、中英文资源及 AI 索引仍预生成。静态站可独立运行，动态服务提供同一批数据的服务端渲染和包筛选接口。作者签名和维护者审核流程见 [包中心与开发授权](../docs/PACKAGE_CENTER.md)。
 
 ## MVC 源站
 
-在完整仓库运行，需要 Node.js 20+、已恢复的 SDK 包和 `build/zanc`（可用 `ZANC_PATH` 指定）。`npm --prefix zan-site run build:mvc` 同时生成静态站、`build/zan-site-mvc/views` 和原生服务。从仓库根目录运行 `build/zan-site-mvc/site.exe 4174`（Unix 去掉 `.exe`）。服务只监听环回地址，读取同一份 `build/zan-site/api/v1/packages.json`。发布时一同更新页面、视图和目录并重启实例。
+在完整仓库运行，需要 Node.js 20+、已恢复的 SDK 包和 `build/zanc`（可用 `ZANC_PATH` 指定）。`npm --prefix zan-site run build:mvc` 同时生成静态站、`build/zan-site-mvc/views` 和原生服务。从仓库根目录运行 `build/zan-site-mvc/site.exe 4174`（Unix 去掉 `.exe`）。服务只监听环回地址，读取 `build/zan-site/api/v1/` 下的 `packages.json` 和 `courses.json`。发布时一同更新页面、视图和目录并重启实例。
 
-生产环境由反向代理或隧道将源站接到 HTTPS。给 Worker 配置独立的 `ZAN_MVC_ORIGIN`，例如 `https://origin.example.org`，不要指回网站本身。只有中英文首页、`/packages/`、`/zh-cn/packages/`、`/developers/`、`/zh-cn/developers/` 和 `/api/v1/packages.json` 转发至只读 MVC。未配置时默认使用静态页面和全量 JSON。`npm run deploy` 仅部署 Worker 和静态资产，无法启动原生进程。
+生产环境由反向代理或隧道将源站接到 HTTPS。给 Worker 配置独立的 `ZAN_MVC_ORIGIN`，例如 `https://origin.example.org`，不要指回网站本身。只有中英文首页、包中心、开发者发布中心、学习中心以及 `/api/v1/packages.json` 和 `/api/v1/courses.json` 转发至只读 MVC。未配置时默认使用静态页面和全量 JSON。`npm run deploy` 仅部署 Worker 和静态资产，无法启动原生进程。
+
+## 学习中心与外部课程
+
+中文入口为 `/zh-cn/learn/`，英文入口为 `/learn/`。可以直接分享某门课，例如 `/zh-cn/learn/#course-web-counter`。页面在浏览器内按关键词、分类和免费或付费筛选。章节勾选保存在当前浏览器，同一站点的中英文页面共用进度。清除站点数据会清空进度。勾选与外部平台的订阅、观看记录和扩展包授权相互独立。
+
+1. 按下文「本机审核后台」启动服务，进入「课程管理」，新建课程或编辑已有课程。课程标识用于分享链接，创建后固定。填写双语标题和简介，选择分类和收费方式，可以先保存为草稿。
+2. 添加 1 至 40 个章节并调整顺序。文档小节按英文标题锚点记录，构建时映射到两种语言的对应章节。可填写 SDK 中 `examples/` 或 `templates/` 下的项目目录及包中心已收录的包名。构建后已下架的包会从关联扩展中隐藏。
+3. 视频课填写小鹅通等平台的公开课程页，可选填封面和各节的外部页面。付费课程发布前必须填写订阅入口。先在未登录状态核实链接、域名和访问权限。播放、收费与订阅验证均由外部平台负责。只填写可公开的 HTTPS 链接，禁止填入带令牌的地址、临时签名、私有播放源或兑换码。
+4. 选择「发布」或「下架」并保存。维护后台写入 `zan-site/snapshots/courses.json`，若其他编辑者已更新目录则拒绝覆盖。检查差异，运行 `npm --prefix zan-site run check` 和 `npm --prefix zan-site run build:mvc`，预览两种语言后提交目录。部署构建产物并重启 MVC 后生效。草稿和已下架课程保留在源码仓库中，公开页面与接口仅包含已发布课程。
+
+`GET /api/v1/courses.json` 返回 `schema: 1` 和双语 `courses` 数组。章节的 `href.zh` 和 `href.en` 分别相对中文和英文学习中心页面解析，外部章节则使用完整 HTTPS 地址。
 
 ## 开发者投稿收件箱
 

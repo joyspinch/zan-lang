@@ -1,8 +1,6 @@
+import {call} from './api.js';
 const get=id=>document.getElementById(id);
 const tabs=[...document.querySelectorAll('nav button')];
-const token=location.hash.slice(1)||sessionStorage.getItem('access');
-if (token) sessionStorage.setItem('access',token);
-history.replaceState(null,'',location.pathname+location.search);
 const actions={approve:'批准收录',reject:'驳回',verify:'验证安装',close:'结案',hide:'下架',restore:'恢复上架'};
 const reasons={safety:'安全风险',rights:'侵权或冒用身份',misleading:'虚假描述或交易问题',other:'其他问题'};
 const conflicts={hidden:'此包已下架',version:'版本未递增',owner:'包名、仓库或公钥冲突',dependencies:'存在未收录或下架的依赖'};
@@ -19,13 +17,6 @@ function node(tag,text,cls) {
 function message(text,error=false) {
   get('message').dataset.error=String(error);
   get('message').textContent=text;
-}
-async function call(path,body) {
-  const response=await fetch(path,{method:body?'POST':'GET',headers:{Authorization:`Bearer ${token}`,
-    'Content-Type':'application/json'},body:JSON.stringify(body),redirect:'error',cache:'no-store'});
-  const data=await response.json();
-  if (!response.ok) throw Error(data.error||'访问已失效，请使用终端中的本次启动链接。');
-  return data;
 }
 function status(row) {
   if(tab==='history') return actions[row.action]+' · '+new Date(row.at).toLocaleString('zh-CN');

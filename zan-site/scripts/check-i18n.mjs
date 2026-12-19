@@ -16,7 +16,7 @@ const sources = (await readdir(new URL('../src/', import.meta.url))).filter(name
 assert.equal(languages.find(item => item.path === '').lang, 'en');
 assert.equal(languages.find(item => item.lang === 'zh-CN').path, 'zh-cn/');
 const ids = ['index', ...languages[0].documents.map(item => item.id)];
-const pages = ['', ...ids.map(id => `docs/${id}.html`)];
+const pages = ['', 'learn/', ...ids.map(id => `docs/${id}.html`)];
 const markup = new Map();
 const examples = new Map();
 let count = 0;
@@ -46,15 +46,20 @@ for (const { lang, path, ui, home, documents } of languages) {
     }
   }
   for (const page of pages) {
-    const file = path + (page || 'index.html');
+    const file = path + (page.endsWith('.html') ? page : page + 'index.html');
     const html = await read(file);
     markup.set(file, html);
     assert.ok(html.includes(`<html lang="${lang}">`), file);
     assert.doesNotMatch(html, /{{\w+}}|\$\{msg\.|<!-- (languages|fragments) -->/, file);
-    assert.ok(html.includes('class="languages"'), file);
-    assert.equal(html.includes(' data-default '), !path, file);
-    const regionUrl = html.match(/data-region-url="([^"]+)"/)?.[1];
-    assert.equal(new URL(regionUrl, new URL(file, root)).href, new URL('api/region', root).href, file);
+    if (page==='learn/') {
+      const alternate=html.match(/id="switch" href="([^"]+)"/)?.[1];
+      assert.equal(new URL(alternate,new URL(file,root)).href,new URL(path?'learn/':'zh-cn/learn/',root).href,file);
+    } else {
+      assert.ok(html.includes('class="languages"'), file);
+      assert.equal(html.includes(' data-default '), !path, file);
+      const regionUrl = html.match(/data-region-url="([^"]+)"/)?.[1];
+      assert.equal(new URL(regionUrl, new URL(file, root)).href, new URL('api/region', root).href, file);
+    }
     if (site) {
       const canonical = new URL(path + page, site).href;
       assert.ok(html.includes(`rel="canonical" href="${canonical}"`), file);

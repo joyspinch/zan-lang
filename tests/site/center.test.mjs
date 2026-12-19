@@ -41,9 +41,15 @@ test('MVC delivers the same releases as static hosts, with language, query and p
   }
   assert.equal(snapshot.schema,1);
   assert.deepEqual(await (await request(route)).json(),snapshot);
+  const courses=JSON.parse(await read('api/v1/courses.json'));
+  assert.deepEqual(await (await request('/api/v1/courses.json')).json(),courses);
   for(const path of ['/','/zh-cn/']) {
     const home = await (await request(path)).text();
     assert.ok(home.includes(`(${snapshot.packages.length})`));
+    assert.ok(home.includes('href="./learn/"'));
+    const learn=await (await request(path+'learn/')).text();
+    assert.equal(learn.trim(),(await read(path.slice(1)+'learn/index.html')).trim());
+    assert.equal(learn.match(/<article /g)?.length||0,courses.courses.length);
     const page = await (await request(path+'packages/')).text();
     assert.equal(page.match(/<details /g).length,snapshot.packages.length);
     assert.ok(page.includes(path==='/'?'Package center':'包中心'));

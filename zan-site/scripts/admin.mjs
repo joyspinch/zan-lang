@@ -6,12 +6,15 @@ import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { desk } from './reviews.mjs';
 import { readJson } from './submissions.mjs';
+import { courseEditor } from './courses.mjs';
 
 // Separate listener. Never import this module into the public preview or Worker.
 export async function startAdmin(inbox,dir) {
   const reviews=desk(inbox,dir);
+  const courses=courseEditor(dir);
   const token=randomBytes(32).toString('hex');
   const files=new Map([['/',['index.html','text/html']],['/desk.js',['desk.js','text/javascript']],
+    ['/courses',['courses.html','text/html']],['/courses.js',['courses.js','text/javascript']],['/api.js',['api.js','text/javascript']],
     ['/desk.css',['desk.css','text/css']]].map(([path,[file,type]])=>[path,[readFileSync(new URL('../admin/'+file,import.meta.url)),type]]));
   const server=createServer(async(req,res)=>{
     const send=(status,data,type='application/json')=>{
@@ -27,11 +30,13 @@ export async function startAdmin(inbox,dir) {
     if (req.headers.authorization!==`Bearer ${token}`) return send(403,{});
     try {
       if (req.method==='GET' && req.url==='/state') return send(200,await reviews.state());
-      if (req.method==='POST' && ['/decision','/import'].includes(req.url)) {
+      if (req.method==='GET' && req.url==='/catalog') return send(200,await courses.load());
+      if (req.method==='POST' && ['/decision','/import','/catalog'].includes(req.url)) {
         if (req.headers.origin!==`http://${host}` || req.headers['content-type']!=='application/json') return send(403,{});
         const body=await readJson({body:Readable.toWeb(req)});
         if (req.url==='/import') return send(200,await reviews.importItem(body));
-        await reviews.decide(body);
+        if (req.url==='/catalog') await courses.save(body);
+        else await reviews.decide(body);
         return send(200,{ok:true});
       }
       send(404,{});
@@ -42,5 +47,5 @@ export async function startAdmin(inbox,dir) {
 }
 if (process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
   const {url}=await startAdmin(process.env.ZAN_RELEASE_INBOX);
-  console.log(`Zan 包审核后台 · 仅本机使用，请勿分享本次启动链接\n${url}`);
+  console.log(`Zan 包审核与课程管理 · 仅本机使用，请勿分享本次启动链接\n${url}`);
 }

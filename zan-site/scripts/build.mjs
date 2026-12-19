@@ -1,4 +1,5 @@
 import { buildCenter } from './center.mjs';
+import { buildLearning } from './learning.mjs';
 import { copyFile, readFile, lstat, mkdir, readdir, unlink, writeFile } from 'node:fs/promises';
 import { loadLocales, switcher, alternateLinks } from './locales.mjs';
 import { documentationDate } from '../src/documentation.js';
@@ -170,7 +171,7 @@ for (const locale of languages) {
   await writeFile(join(dest, '404.html'), notFoundHtml(locale, base?.pathname || `/${path}`));
   const result = await generateDocs(root, dest, { locale, base, catalog, source });
   chapters[lang] = result.chapters;
-  if (site) for (const page of ['', 'packages/', 'developers/', ...result.pages]) urls.push(new URL(page, base).href);
+  if (site) for (const page of ['', 'packages/', 'developers/', 'learn/', ...result.pages]) urls.push(new URL(page, base).href);
   console.log(`${lang}: homepage and ${result.pages.length} chapters`);
 }
 // Pair translated headings against the source even when another language owns /.
@@ -195,6 +196,7 @@ for (const [id, original] of Object.entries(chapters[sourceLang])) {
     await writeFile(file, html.replace('<!-- fragments -->', `<script type="application/json" id="fragments">${JSON.stringify(map)}</script>`));
   }
 }
+await buildLearning(output,languages,chapters,ensureDirectory,site);
 await writeFile(join(output, '_headers'), cloudflareHeaders(languages.map(locale => locale.path)));
 await writeFile(join(output, 'robots.txt'), `User-agent: *\nAllow: /\n${site ? `\nSitemap: ${new URL('sitemap.xml', site).href}\n` : ''}`);
 const sitemap = join(output, 'sitemap.xml');
