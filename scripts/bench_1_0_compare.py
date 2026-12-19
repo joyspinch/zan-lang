@@ -216,6 +216,10 @@ sealed class BenchMockGpuDevice : IGpuDevice {
     public void InvalidateState() {}
     public void Flush() {}
     public void Finish() {}
+    public int NativeBackendKind() { return 0; }
+    public nint NativeDevicePtr() { return (nint)0; }
+    public uint ImportExternalTexture(int backendKind, nint nativeDevice, nint nativeTex, int width, int height, uint resourceState) { return 0U; }
+    public void RestoreExternalTexture(uint tex) {}
     public bool Present(uint target, nint hostWindow, int width, int height) { return true; }
     public bool PresentRegion(uint target, nint hostWindow, int width, int height, int dx0, int dy0, int dx1, int dy1) { return true; }
     public void DropWindow(nint hostWindow) {}
@@ -298,9 +302,14 @@ class Program {
     }
 
     static void Main(string[] args) {
-        HttpServer server = new HttpServer("127.0.0.1", int.Parse(args[0]));
-        server.OnRequest(Handle);
-        await server.Start();
+        int port = 0;
+        if (args.Length < 1 || !int.TryParse(args[0], out port)) {
+            return;
+        }
+        using (HttpServer server = new HttpServer("127.0.0.1", port)) {
+            server.OnRequest(Handle);
+            await server.Start();
+        }
     }
 }
 """
@@ -558,6 +567,7 @@ def measure_pair(hello, compute, args):
 def main():
     parser = argparse.ArgumentParser(description="B-ID247 Commercial 1.0 Zan vs Go/Rust/C# NativeAOT Benchmark & Redline Gate")
     parser.add_argument("--zanc", default=os.path.join("build", "zanc2_stage2"), help="Path to zanc2 compiler")
+    parser.add_argument("--pkg-dir", default="", help="Optional package directory (default: <repo>/packages)")
     parser.add_argument("--startup-runs", type=int, default=15, help="Startup latency iterations")
     parser.add_argument("--compute-runs", type=int, default=5, help="Compute benchmark iterations")
     parser.add_argument("--skip-gui-jitter", action="store_true", help="Skip Zan GUI RHI frame jitter benchmark")
@@ -579,7 +589,7 @@ def main():
         return 2
 
     repo_root = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-    packages_dir = os.path.join(repo_root, "packages")
+    packages_dir = os.path.abspath(args.pkg_dir) if args.pkg_dir else os.path.join(repo_root, "packages")
 
     go_bin, go_ver = find_go()
     rustc_bin, rustc_ver = find_rustc()
