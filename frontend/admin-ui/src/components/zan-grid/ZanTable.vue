@@ -69,7 +69,8 @@ import {
   isInstantFilterType,
   useZanFilterBar
 } from './composables/useZanFilterBar';
-import { changedFields, createPageQuery } from './page-query';
+import { changedFields, createCellSaves } from './cell-edits';
+import { createPageQuery } from './page-query';
 import { usePageActivity } from './composables/useVisiblePage';
 import { useZanActionDispatcher } from './composables/useZanActionDispatcher';
 import type { ZanTableFilterStrategyProvider } from './filter-strategy-storage';
@@ -175,7 +176,6 @@ const listQuery = createPageQuery<ListQuery>();
 let interruptedQuery: ListQuery | undefined;
 let displayedKey = '';
 const refreshError = ref('');
-const ignoredUpdates = new Set<string>();
 let confAbortController: AbortController | null = null;
 let navSeq = 0;
 const isPageActive = usePageActivity();
@@ -190,6 +190,7 @@ const pageSizesArray = computed(() =>
 
 const themeStore = useThemeStore();
 const gridHeight = computed(() => tableHeight.value ? `${Math.floor(tableHeight.value)}px` : '100%');
+const visibleFilters = computed(() => searchExpanded.value ? formItems.value : formItems.value.slice(0, visibleFilterCount.value));
 const moreFilters = computed(() => formItems.value.slice(visibleFilterCount.value));
 const hiddenFilterNames = computed(() => moreFilters.value.filter(item => {
   const value = params[item.Field || item.field];
@@ -304,6 +305,7 @@ const getRowId = (row: any) => gridRowId.value(row);
 const selectedRowCount = ref(0);
 
 const syncRows = (list: any[]) => {
+  cellSaves.detach();
   const nextList = Array.isArray(list) ? list : [];
   rows.value = nextList;
   updateInferredColumnTypes(nextList);
@@ -577,10 +579,11 @@ const { getCurrentServerMenuItems, getContextActionRows, findServerMenuItemByKey
   });
 
 const { initFormItemOptions, clearOptionsCache, getComponentProps } = useZanFilterBar({
-  formItems,
-  rightFormItems,
+  items: computed(() => [...visibleFilters.value, ...rightFormItems.value]),
   isLocal: () => conf.Local
 });
+
+watch([visibleFilters, rightFormItems], initFormItemOptions, { flush: 'post' });
 
 const updateInferredColumnTypes = (list: any[]) => {
   if (!list.length || columnConfigs.value.length === 0) return;
@@ -638,30 +641,50 @@ const handleToolAction = (button: any, row: any) => {
   openActionLayer(button.Action, button, [row]);
 };
 
-const handleSwitchChange = async (row: any, field: string, value: number) => {
-  const rowId = String(getRowId(row));
-  const updateKey = `${rowId}:${field}`;
-  ignoredUpdates.add(updateKey);
-  gridRef.value?.updateRow(rowId, { [field]: value });
-
+// updateRow synchronously emits a new snapshot. A local patch must never submit that snapshot again.
+let patchingCell = false;
+function patchCell(id: string | number, field: string, value: unknown) {
+  patchingCell = true;
   try {
-    const res = await fieldAsync(conf.Local, activeApiObj.value || props.apiObj, {
-      data: row,
-      field,
-      value,
-      tab: params.tab
-    });
-    if (res?.error) {
-      throw res.error;
-    }
-    window.$message?.success('修改成功');
-  } catch (error) {
-    ignoredUpdates.delete(updateKey);
-    console.error('字段更新失败:', error);
-    window.$message?.error('修改失败');
-    gridRef.value?.updateRow(rowId, { [field]: row[field] });
+    gridRef.value?.updateRow(id, { [field]: value });
+  } finally {
+    patchingCell = false;
   }
-};
+}
+
+const cellSaves = createCellSaves(patchCell);
+function saveCell(row: any, field: string, previous: unknown, value: unknown, notify = false) {
+  const api = activeApiObj.value || props.apiObj;
+  const revision = shellStore.contextRevision;
+  const tenant = shellStore.tenantId;
+  const user = authStore.userInfo.UserID;
+  const sameContext = () => revision === shellStore.contextRevision && tenant === shellStore.tenantId && user === authStore.userInfo.UserID;
+  const local = conf.Local;
+  const payload = { data: row, field, value, tab: params.tab };
+  return cellSaves.save(getRowId(row), field, previous, value, async () => {
+    if (!sameContext()) return false;
+    const res = await fieldAsync(local, api, payload);
+    // The request service already displays the server error.
+    if (!res.error && notify && !isUnmounted && sameContext()) window.$message?.success('修改成功');
+    return !res.error;
+  });
+}
+
+function handleSwitchChange(row: any, field: string, value: number) {
+  const previous = row[field];
+  patchCell(getRowId(row), field, value);
+  return saveCell(row, field, previous, value, true);
+}
+
+function handleRowsUpdate(nextRows: any[]) {
+  const before = rows.value;
+  rows.value = nextRows;
+  if (patchingCell) return;
+  updateInferredColumnTypes(nextRows);
+  for (const change of changedFields(before, nextRows, getRowId)) {
+    void saveCell(change.row, change.field, change.previous, change.value);
+  }
+}
 
 const currentPageOffset = computed(() => {
   if (!conf.showPages) return 0;
@@ -859,7 +882,7 @@ const clearLocalCaches = () => {
   interruptedQuery = undefined;
   clearOptionsCache();
   inferredColumnTypes.value = {};
-  ignoredUpdates.clear();
+  cellSaves.detach();
 };
 
 const applyColumnPreset = (presetKey: string) => {
@@ -924,9 +947,6 @@ const loadTableConf = async (
   }
 
   loadPreferences(apiObj);
-
-  // Options only populate the controls. The row request does not depend on them.
-  void initFormItemOptions();
 };
 
 function resetPanelResult() {
@@ -1102,36 +1122,6 @@ const handleSortChange = (sortModel: SortModelItem[]) => {
   getData();
 };
 
-const handleRowsUpdate = async (nextRows: any[]) => {
-  const changes = changedFields(rows.value, nextRows, row => String(getRowId(row)));
-  syncRows(nextRows);
-
-  for (const change of changes) {
-    const rowId = String(getRowId(change.row));
-    const updateKey = `${rowId}:${change.field}`;
-
-    if (ignoredUpdates.has(updateKey)) {
-      ignoredUpdates.delete(updateKey);
-      continue;
-    }
-
-    try {
-      const res = await fieldAsync(conf.Local, activeApiObj.value || props.apiObj, {
-        data: change.row,
-        field: change.field,
-        value: change.value,
-        tab: params.tab
-      });
-      if (res?.error) {
-        throw res.error;
-      }
-    } catch (error) {
-      console.error('保存字段失败:', error);
-      window.$message?.error(`字段 ${change.field} 保存失败`);
-    }
-  }
-};
-
 const exportCurrentPage = () => {
   if (!rows.value.length) {
     window.$message?.warning('当前没有可导出的数据');
@@ -1220,8 +1210,7 @@ onBeforeUnmount(() => {
     <div v-if="formItems.length" class="zan-table-header">
       <NForm ref="formRef" :model="params" label-placement="left" label-width="auto" :show-feedback="false" size="small" class="inline-filter-form" @submit.prevent>
         <NFormItem
-          v-for="(item, idx) in formItems"
-          v-show="searchExpanded || idx < visibleFilterCount"
+          v-for="item in visibleFilters"
           :key="item.Field || item.field"
           :label="item.Name || item.label"
           :path="item.Field || item.field"

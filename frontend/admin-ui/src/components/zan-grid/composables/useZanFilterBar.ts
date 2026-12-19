@@ -1,4 +1,4 @@
-import { defineAsyncComponent, onBeforeUnmount, reactive, type Ref } from 'vue';
+import { computed, defineAsyncComponent, onBeforeUnmount, shallowReactive, type Ref } from 'vue';
 import {
   NAutoComplete,
   NCascader,
@@ -17,6 +17,7 @@ import {
   NTreeSelect,
   NUpload
 } from 'naive-ui';
+import { cleanApiBasePath } from '@/service/protocol';
 import { optionsAsync } from '@/service/api/common';
 import { useDictStore } from '@/store/modules/dict';
 
@@ -41,8 +42,7 @@ export function filterControlValue(item: any, params: Record<string, unknown>) {
 }
 
 export interface UseZanFilterBarOptions {
-  formItems: Ref<any[]>;
-  rightFormItems: Ref<any[]>;
+  items: Readonly<Ref<any[]>>;
   isLocal: () => boolean;
 }
 
@@ -139,88 +139,72 @@ export function getFormComponent(type: string) {
 
 export function useZanFilterBar(options: UseZanFilterBarOptions) {
   const dictStore = useDictStore();
-  const formItemOptionsCache = reactive<Record<string, any[]>>({});
-  let optionsController: AbortController | undefined;
+  // Share raw results only within this page configuration. Each field maps its own value and label.
+  const sources = shallowReactive(new Map<string, any[]>());
+  const pending = new Set<string>();
+  let controller: AbortController | undefined;
 
-  const getFormItemOptions = (item: any) => {
-    let opts: any[] = [];
+  function inlineOptions(item: any) {
+    return [item.options, item.Options].find(list => Array.isArray(list) ? list.length : list && Object.keys(list).length);
+  }
 
-    const hasOptions =
-      (item.options && (Array.isArray(item.options) ? item.options.length > 0 : Object.keys(item.options).length > 0)) ||
-      (item.Options && (Array.isArray(item.Options) ? item.Options.length > 0 : Object.keys(item.Options).length > 0));
+  function sourceUrl(item: any) {
+    const type = String(item.Type || item.type).toLowerCase();
+    if ((type !== 'select' && type !== 'dropdown') || item.DictKey || item.dictKey || inlineOptions(item)) return '';
+    return cleanApiBasePath(item.OptionsUrl || item.optionsUrl);
+  }
 
-    if (hasOptions) {
-      opts = item.options || item.Options;
+  function getFormItemOptions(item: any) {
+    const inline = inlineOptions(item);
+    const dictKey = item.DictKey || item.dictKey;
+    let opts: any[];
+    if (inline) {
+      opts = Array.isArray(inline) ? inline : Object.entries(inline).map(([value, label]) => ({ label, value }));
+    } else if (dictKey) {
+      opts = dictStore.getDictConfig(dictKey).map(({ label, value }) => ({ label, value }));
     } else {
-      const dictKey = item.DictKey || item.dictKey;
-      if (dictKey) {
-        const dictConfig = dictStore.getDictConfig(dictKey);
-        if (dictConfig?.length) {
-          opts = dictConfig.map(config => ({
-            label: config.label,
-            value: config.value
-          }));
-        }
-      } else {
-        const cacheKey = item.Field || item.field;
-        if (cacheKey && formItemOptionsCache[cacheKey]) {
-          opts = formItemOptionsCache[cacheKey];
-        }
-      }
+      const label = item.OptionsLabelField || item.optionsLabelField || 'label';
+      const value = item.OptionsValueField || item.optionsValueField || 'value';
+      opts = (sources.get(sourceUrl(item)) ?? []).map(option => ({
+        label: option[label] ?? option.label ?? option.name ?? option.Name,
+        value: option[value] ?? option.value ?? option.id ?? option.Id
+      }));
     }
+    return item.addEmptyOption !== false && item.AddEmptyOption !== false && opts.length
+      ? [{ label: '全部', value: '' }, ...opts] : opts;
+  }
 
-    const addEmptyOption = item.addEmptyOption !== false && item.AddEmptyOption !== false;
-    if (addEmptyOption && opts.length > 0) {
-      return [{ label: '全部', value: '' }, ...opts];
-    }
-
-    return opts;
-  };
-
-  const loadFormItemOptions = async (item: any) => {
-    const optionsUrl = item.OptionsUrl || item.optionsUrl;
-    const cacheKey = item.Field || item.field;
-
-    if (!optionsUrl || !cacheKey || formItemOptionsCache[cacheKey]) return;
-
-    optionsController ??= new AbortController();
-    const { signal } = optionsController;
+  async function loadOptions(url: string) {
+    if (!url || sources.has(url) || pending.has(url)) return;
+    pending.add(url);
+    controller ??= new AbortController();
+    const { signal } = controller;
     try {
-      const res = await optionsAsync(options.isLocal(), optionsUrl, {}, signal);
+      const res = await optionsAsync(options.isLocal(), url, {}, signal);
       if (signal.aborted || res.error) return;
-      let list = res.data?.data || res.data || [];
-
-      const labelField = item.OptionsLabelField || item.optionsLabelField || 'label';
-      const valueField = item.OptionsValueField || item.optionsValueField || 'value';
-
-      if (Array.isArray(list)) {
-        list = list.map((option: any) => ({
-          label: option[labelField] || option.label || option.name || option.Name,
-          value: option[valueField] ?? option.value ?? option.id ?? option.Id
-        }));
-      }
-
-      formItemOptionsCache[cacheKey] = list;
-    } catch (error) {
-      if (!signal.aborted) console.error(`加载选项失败: ${optionsUrl}`, error);
+      const list = res.data?.data ?? res.data;
+      if (Array.isArray(list)) sources.set(url, list.filter(Boolean));
+    } finally {
+      if (!signal.aborted) pending.delete(url);
     }
-  };
+  }
 
-  const initFormItemOptions = async () => {
-    const allItems = [...options.formItems.value, ...options.rightFormItems.value];
-    await Promise.all(allItems.filter(item => item.OptionsUrl || item.optionsUrl).map(loadFormItemOptions));
-  };
+  function initFormItemOptions() {
+    for (const item of options.items.value) {
+      const url = sourceUrl(item);
+      if (url) void loadOptions(url);
+    }
+  }
 
-  const clearOptionsCache = () => {
-    optionsController?.abort();
-    optionsController = undefined;
-    Object.keys(formItemOptionsCache).forEach(key => {
-      delete formItemOptionsCache[key];
-    });
-  };
-  onBeforeUnmount(() => optionsController?.abort());
+  function clearOptionsCache() {
+    controller?.abort();
+    controller = undefined;
+    pending.clear();
+    sources.clear();
+  }
+  onBeforeUnmount(clearOptionsCache);
 
-  const getComponentProps = (item: any) => {
+  const buildComponentProps = (item: any) => {
     const componentProps: Record<string, any> = { ...(item.props || {}) };
     const type = (item.Type || item.type || 'input').toLowerCase();
 
@@ -285,13 +269,11 @@ export function useZanFilterBar(options: UseZanFilterBarOptions) {
     return componentProps;
   };
 
-  return {
-    formItemOptionsCache,
-    getFormComponent,
-    getFormItemOptions,
-    loadFormItemOptions,
-    initFormItemOptions,
-    clearOptionsCache,
-    getComponentProps
-  };
+  // A keystroke or a row selection should not rebuild all select option arrays.
+  const controls = computed(() => new Map(options.items.value.map(item => [item, computed(() => buildComponentProps(item))])));
+  function getComponentProps(item: any) {
+    return controls.value.get(item)?.value;
+  }
+
+  return { initFormItemOptions, clearOptionsCache, getComponentProps };
 }

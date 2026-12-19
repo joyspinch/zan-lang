@@ -28,18 +28,3 @@ export function createPageQuery<T>() {
 
   return { start, cancel };
 }
-
-/** ZanGrid emits a fresh snapshot. Only build an index when an edit actually occurs. */
-export function changedFields<T extends Record<string, any>>(rows: T[], next: T[], rowId: (row: T) => string) {
-  const previous = new Map<string, T>();
-  for (const row of rows) previous.set(rowId(row), row);
-  const changes: Array<{ row: T; field: string; value: any }> = [];
-  for (const row of next) {
-    const before = previous.get(rowId(row));
-    if (!before) continue;
-    for (const field of Object.keys(row)) {
-      if (row[field] !== before[field]) changes.push({ row, field, value: row[field] });
-    }
-  }
-  return changes;
-}

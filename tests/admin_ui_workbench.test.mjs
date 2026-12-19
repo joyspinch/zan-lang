@@ -11,7 +11,7 @@ const { chromium, expect } = requireGrid('@playwright/test');
 const dist = fileURLToPath(new URL('../frontend/admin-ui/dist/', import.meta.url));
 const origin = 'http://localhost:9370';
 
-async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [], config = {}, row = {} } = {}) {
+async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [], config = {}, row = {}, saveField } = {}) {
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width, height: width < 600 ? 844 : 900 } });
@@ -43,6 +43,8 @@ async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [], con
     departments
   };
   const reads = [];
+  const optionReads = [];
+  const writes = [];
   const scripts = new Set();
   await page.route('**/*', async route => {
     const request = route.request();
@@ -59,6 +61,16 @@ async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [], con
     if (endpoint === 'conf' && url.pathname.includes('overview')) data = { pageType: 'dashboard', showGlobalMetrics: false };
     if (endpoint === 'departments' && !fixtures.departments) {
       return route.fulfill({ json: { code: 500, msg: '暂时无法读取' } });
+    }
+    if (endpoint === 'options') {
+      const source = url.pathname.split('/').at(-2);
+      optionReads.push(source);
+      data = [{ id: 0, name: `${source}名称`, code: 'N', title: `${source}简称` }];
+    }
+    if (endpoint === 'field') {
+      const payload = request.postDataJSON();
+      writes.push(payload);
+      if (saveField) return route.fulfill({ json: await saveField(payload, writes.length) });
     }
     if (endpoint === 'list') {
       const query = request.postDataJSON();
@@ -77,8 +89,112 @@ async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [], con
   scripts.clear();
   await customers.click();
   if (config.pageType !== 'bi') await expect(page.locator('td[data-field=name]')).toHaveText('客户 1');
-  return { page, reads, fixtures, departments, scripts };
+  return { page, reads, fixtures, departments, scripts, optionReads, writes };
 }
+
+test('collapsed filters defer controls and share option reads while keeping per-field labels and values', async t => {
+  const select = (Field, OptionsUrl, extra) => ({ Type: 'select', Name: Field, Field, OptionsUrl, ...extra });
+  const { page, optionReads, scripts, reads } = await openWorkbench(t, null, {
+    width: 1680,
+    config: { Filters: [
+      select('owner', '/staff'), select('reviewer', '/staff/', { OptionsLabelField: 'title', OptionsValueField: 'code' }),
+      select('kind', '/unused', { Options: [{ label: '固定', value: 1 }] }),
+      select('region', '/regions'), { Type: 'date', Name: '日期', Field: 'day' }
+    ] }
+  });
+  const fields = page.locator('.inline-filter-item');
+  const selectOption = async (index, label) => {
+    await fields.nth(index).locator('.n-base-selection').click();
+    await page.locator('.n-base-select-option').getByText(label, { exact: true }).click();
+  };
+  const calendar = () => [...scripts].some(name => name.startsWith('naive-date-'));
+  await expect(fields.nth(2)).toBeVisible();
+  await expect.poll(() => optionReads.length).toBeGreaterThan(0);
+  t.diagnostic(`initial options=${optionReads.join(',')} fields=${await fields.count()} calendar=${calendar()}`);
+  assert.deepEqual(optionReads, ['staff']);
+  assert.equal(calendar(), false);
+  await expect(fields).toHaveCount(3);
+  await selectOption(0, 'staff名称');
+  await selectOption(1, 'staff简称');
+  await expect.poll(() => reads.at(-1).reviewer).toBe('N');
+  assert.equal(reads.at(-1).owner, 0);
+  await page.getByText('更多筛选').click();
+  await expect(fields.nth(4).locator('.n-date-picker')).toBeVisible();
+  assert.ok(calendar());
+  await selectOption(3, 'regions名称');
+  await page.getByText('收起筛选').click();
+  await expect(page.locator('.active-filters')).toContainText('region');
+  await page.getByText('更多筛选').click();
+  await expect(fields.nth(3)).toContainText('regions名称');
+  assert.deepEqual(optionReads, ['staff', 'regions']);
+  assert.equal(reads.length, 4);
+});
+
+const editColumns = [
+  { label: '客户名称', field: 'name', editable: true },
+  { label: '启用', field: 'enabled', type: 'switch' }
+];
+
+test('numeric and string row keys support switch saves and failures never trigger a second write', async t => {
+  for (const id of [1, 'c1']) {
+    const { page, writes, reads } = await openWorkbench(t, null, {
+      row: { id, enabled: 0 }, config: { Filters: [], Columns: editColumns },
+      saveField: (_, n) => n === 1 ? { code: 0 } : { code: 500, msg: '无法修改状态' }
+    });
+    const toggle = page.locator('td[data-field=enabled] .n-switch');
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-checked', 'true');
+    await toggle.click();
+    await expect(page.getByText('无法修改状态')).toBeVisible();
+    await expect(toggle).toHaveAttribute('aria-checked', 'true');
+    assert.deepEqual(writes.map(w => [w.data.id, w.field, w.value]), [[id, 'enabled', 1], [id, 'enabled', 0]]);
+    assert.equal(reads.length, 1);
+  }
+});
+
+test('rejected inline edit restores the last saved cell without a list refresh or a second write', async t => {
+  const { page, writes, reads } = await openWorkbench(t, null, {
+    config: { Filters: [], Columns: editColumns },
+    saveField: () => ({ code: 500, msg: '名称不可用' })
+  });
+  const cell = page.locator('td[data-field=name]');
+  await cell.click();
+  const selected = page.getByText('已选 1 项', { exact: true });
+  await expect(selected).toBeVisible();
+  await cell.dblclick();
+  await cell.locator('input').fill('重复名称');
+  await cell.locator('input').press('Enter');
+  await expect(page.getByText('名称不可用')).toBeVisible();
+  await expect(cell).toHaveText('客户 1');
+  await expect(selected).toBeVisible();
+  assert.deepEqual(writes.map(w => [w.field, w.value]), [['name', '重复名称']]);
+  assert.equal(reads.length, 1);
+});
+
+test('late save failure cannot overwrite refreshed rows with the same primary key', async t => {
+  const row = { name: '客户 1' };
+  let rejectEdit;
+  const pending = new Promise(resolve => { rejectEdit = () => resolve({ code: 500, msg: '原记录已更新' }); });
+  const { page, writes, reads } = await openWorkbench(t, null, {
+    row, config: { Filters: [], Columns: editColumns }, saveField: () => pending
+  });
+  const cell = page.locator('td[data-field=name]');
+  try {
+    await cell.dblclick();
+    await cell.locator('input').fill('待保存');
+    await cell.locator('input').press('Enter');
+    await expect.poll(() => writes.length).toBe(1);
+    row.name = '新记录';
+    await page.getByRole('button', { name: '刷新列表' }).click();
+    await expect(cell).toHaveText('新记录');
+  } finally {
+    rejectEdit();
+  }
+  await expect(page.getByText('原记录已更新')).toBeVisible();
+  await expect(cell).toHaveText('新记录');
+  assert.equal(writes.length, 1);
+  assert.equal(reads.length, 2);
+});
 
 async function tagColors(locator) {
   return locator.evaluateAll(nodes => nodes.map(el => {
@@ -161,9 +277,12 @@ test('inline icon editor is requested only when an editable cell is opened', asy
 });
 
 test('BI tables respect dictionary labels and explicit tones without a list request', async t => {
-  const { page, reads } = await openWorkbench(t, null, {
+  const { page, reads, optionReads } = await openWorkbench(t, null, {
     config: {
-      pageType: 'bi', Filters: [],
+      pageType: 'bi', Filters: [
+        { type: 'select', field: 'seller', optionsUrl: 'staff' },
+        { type: 'dropdown', field: 'buyer', optionsUrl: '/staff/', optionsLabelField: 'title' }
+      ],
       tables: [{
         title: '审核状态',
         columns: [{ field: 'status', label: '状态', type: 'dict',
@@ -175,6 +294,9 @@ test('BI tables respect dictionary labels and explicit tones without a list requ
   const tags = page.locator('.n-data-table .n-tag');
   await expect(tags).toHaveText(['未通过', '待复核']);
   assert.deepEqual(await tags.evaluateAll(nodes => nodes.map(el => el.dataset.tone)), ['error', 'info']);
+  await page.locator('.bi-dashboard-page .n-base-selection').nth(1).click();
+  await expect(page.locator('.n-base-select-option').getByText('staff简称')).toBeVisible();
+  assert.deepEqual(optionReads, ['staff']);
   assert.equal(reads.length, 0);
 });
 

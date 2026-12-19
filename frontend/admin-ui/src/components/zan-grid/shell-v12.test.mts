@@ -7,8 +7,10 @@ import { accentText, contrastRatio, controlForeground } from '../../theme/contra
 import { workbenchTheme } from '../../theme/workbench.ts';
 import { dictTone } from '../../utils/dictColor.ts';
 import { indexDictColumn } from './legacy-column-compat-core.ts';
+import { formatCellValue } from './column-helpers.ts';
 import { mergeThemeSettings, resolveGridRowHeight, themeSettings } from '../../theme/settings.ts';
-import { changedFields, createPageQuery } from './page-query.ts';
+import { changedFields, createCellSaves } from './cell-edits.ts';
+import { createPageQuery } from './page-query.ts';
 import { handleSaveShortcut, mergeLiveValues, patchTabValues } from './forms/form-interaction.ts';
 import { actionField, restoreTablePreferences, showDataColumns, tablePreferences, tableScopeKey } from './table-preferences.ts';
 import {
@@ -50,6 +52,11 @@ test('dictionary option index preserves explicit label, type and legacy key prec
   ] });
   assert.deepEqual(dict.byValue.get('0'), { value: 0, label: '停用', type: 'warning' });
   assert.equal(dict.byValue.get('1')?.label, '启用');
+  const column = { prop: 'state', Component: 'dict' };
+  assert.equal(formatCellValue(column, { state: 0 }, dict.byValue), '停用');
+  assert.equal(formatCellValue(column, { state: '1' }, dict.byValue), '启用');
+  assert.equal(formatCellValue(column, { state: 7 }, dict.byValue), '7');
+  assert.equal(formatCellValue(column, { state: null }, dict.byValue), '-');
   assert.equal(dict.dictKey, '');
   assert.equal(indexDictColumn({ context: { dict: 'OrderStatus' } }).dictKey, 'OrderStatus');
   assert.equal(indexDictColumn({ options: { 0: '否' } }).byValue.get('0')?.label, '否');
@@ -231,8 +238,45 @@ test('grid edits compare by row identity, even when rows were reordered', () => 
   const before = [{ id: '0', name: '甲', active: true }, { id: '__proto__', name: '乙', active: true }];
   const edited = { ...before[1], active: false };
   const next = [edited, { ...before[0] }, { ...before[0], id: 'new' }];
-  assert.deepEqual(changedFields(before, next, row => row.id), [{ row: edited, field: 'active', value: false }]);
+  assert.deepEqual(changedFields(before, next, row => row.id), [{ row: edited, field: 'active', value: false, previous: true }]);
   assert.equal(before[1].active, true);
+});
+
+test('grid edits preserve primary key types and ignore unchanged copies', () => {
+  const rows = [{ id: 1, score: 0 }, { id: '1', score: 1 }, { id: 2, score: NaN }];
+  const next = rows.map(row => ({ ...row }));
+  next[0].score = 2;
+  assert.deepEqual(changedFields(rows, next, row => row.id), [
+    { row: next[0], field: 'score', previous: 0, value: 2 }
+  ]);
+});
+
+test('rapid saves restore the latest confirmed value only after the last failure', async () => {
+  const restored: unknown[] = [];
+  const edits = createCellSaves((id, field, value) => restored.push([id, field, value]));
+  let finish!: (ok: boolean) => void;
+  const first = new Promise<boolean>(resolve => { finish = resolve; });
+  const calls: number[] = [];
+  edits.save(1, 'score', 0, 1, async () => { calls.push(1); return first; });
+  edits.save(1, 'score', 1, 2, async () => { calls.push(2); return true; });
+  const last = edits.save(1, 'score', 2, 3, async () => { calls.push(3); throw new Error('offline'); });
+  await Promise.resolve();
+  assert.deepEqual(calls, [1]);
+  finish(false);
+  await last;
+  assert.deepEqual(calls, [1, 2, 3]);
+  assert.deepEqual(restored, [[1, 'score', 2]]);
+});
+
+test('consecutive failures restore the original value, late responses cannot change a new result', async () => {
+  const restored: unknown[] = [];
+  const edits = createCellSaves((_id, _field, value) => restored.push(value));
+  edits.save(0, 'name', '初始', '甲', async () => false);
+  await edits.save(0, 'name', '甲', '乙', async () => false);
+  edits.save(0, 'name', '初始', '丙', async () => false);
+  edits.detach();
+  await edits.save(0, 'name', '新结果', '丁', async () => false);
+  assert.deepEqual(restored, ['初始', '新结果']);
 });
 
 test('invalid summary entries never shift BI navigation or trend metadata onto another card', () => {

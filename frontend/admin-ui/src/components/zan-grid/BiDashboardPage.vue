@@ -60,10 +60,8 @@ const autoRefreshSec = computed(() => Math.max(0, Number(props.conf?.autoRefresh
 const filterItems = computed<any[]>(() =>
   Array.isArray(props.conf?.Filters) ? props.conf.Filters : Array.isArray(props.conf?.filters) ? props.conf.filters : []
 );
-const emptyRightFilters = ref<any[]>([]);
 const { initFormItemOptions, clearOptionsCache, getComponentProps } = useZanFilterBar({
-  formItems: filterItems,
-  rightFormItems: emptyRightFilters,
+  items: filterItems,
   isLocal: () => false
 });
 
@@ -327,7 +325,7 @@ watch(
     clearOptionsCache();
     for (const key of Object.keys(filterParams)) delete filterParams[key];
     initDefaultFilters();
-    void initFormItemOptions();
+    initFormItemOptions();
     fetchData();
   },
   { immediate: true }
@@ -336,6 +334,8 @@ watch(
 watch(() => shellStore.contextRevision, () => {
   stopRefresh();
   liveData.value = {};
+  clearOptionsCache();
+  initFormItemOptions();
   loadReport();
 });
 </script>

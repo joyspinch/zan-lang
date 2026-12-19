@@ -144,24 +144,18 @@ function formatEpochOrDateValue(rawValue: unknown, includeTime: boolean): string
   return String(rawValue);
 }
 
-export function formatCellValue(column: any, row: any): string {
-  const rawValue = row?.[column.field];
+export function formatCellValue(column: any, row: any, options?: ReadonlyMap<string, { label: string }>): string {
+  const rawValue = row?.[column.field || column.prop];
   if (rawValue === null || rawValue === undefined || rawValue === '') {
     return '-';
   }
 
-  switch (String(column.type || '').toLowerCase()) {
-    case 'dict': {
-      const opts = column.options || column.Options || column.context?.options || column.context?.data;
-      if (Array.isArray(opts)) {
-        const hit = opts.find((o: any) => String(o?.value ?? o?.Value ?? o?.id ?? o?.key) === String(rawValue));
-        if (hit) {
-          const lbl = hit.label ?? hit.Label ?? hit.name ?? hit.Name ?? hit.text ?? hit.Text;
-          if (lbl !== undefined && lbl !== null) return String(lbl);
-        }
-      }
-      return String(rawValue);
-    }
+  if (options) {
+    const key = String(rawValue);
+    return options.get(key)?.label ?? key;
+  }
+
+  switch (resolveColumnComponentType(column)) {
     case 'date':
       return formatEpochOrDateValue(rawValue, false);
     case 'datetime':

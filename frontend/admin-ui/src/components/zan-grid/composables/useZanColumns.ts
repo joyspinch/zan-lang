@@ -54,7 +54,7 @@ export function useZanColumns(options: ColumnOptions) {
           conditionalFormat: column.conditionalFormat,
           aggFunc,
           aggFormula: resolveColumnAggFormula(column, aggFunc),
-          formatter: (_value: any, row: any) => formatCellValue(column, row)
+          formatter: (_value: any, row: any) => formatCellValue(column, row, dict?.byValue)
         };
 
         if (type === 'button') {
