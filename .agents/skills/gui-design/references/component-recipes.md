@@ -158,15 +158,7 @@
 - **铁律:控件自己负责绘制,使用处只配置**(实例化→配属性→喂数据→摆位置)。
   禁止在使用处用 Canvas 原语重画已有控件——组件修好后示例还在按旧画法显示,
   就会"组件是对的,demo 是错的"。
-- **组件归属与命名空间以源码声明为准**：`Gui/Component/` 的基础复合控件
-  声明在 `Gui.Component`，例如 BandGrid；独立包继续使用自己的实际声明，
-  不因“组件”二字统一迁入此空间。限定名按命名空间解析，不能只猜类名末段。
-  “目录即命名空间”是迁移目标：Gui 根最终
-  只留 Point/Rect/Color 等基元，Core/Styling/Rendering 等分别归层；当前这些层
-  仍有 `namespace Gui`，不能提前按目标补 using。解析会沿当前命名空间链向上找
-  （`Gui.Component.DataTable` → `Gui.Component` → `Gui`）；无关命名空间的调用方
-  使用 `using Gui.Component;` 或限定名。全层迁名涉及所有 partial 声明与调用点，
-  必须按 P7 原子迁移，不能由单个控件的较小影响面推断全层改名成本。
+- **确认控件的包和命名空间**。根据源码的实际 `namespace` 逐个导入。`using Zan.Gui;` 不会引入 `Zan.Gui.Widget` 等子空间。跨包控件还要检查包依赖，避免根据目录或类型名猜测导入路径。
 - **宿主面板有专属入口时,不要在通用开关列表里再列一遍**(停靠面板教训):
   同一个面板既出现在功能区的「工作面」大按钮里、又出现在 dock 自动生成的
   「面板」开关列表里,用户会犯迷糊该点哪个。DockHost 给了 `SetNoSwitch`:
@@ -185,13 +177,7 @@
   标志),下一帧才认选择。
 - **提示气泡会盖住弹出的菜单**:菜单开着时撤掉触发按钮的气泡(宿主告知组件
   "菜单开着",如 `SetOverflowMenuOpen`),气泡画在菜单之上,会挡住菜单第一项。
-- 觉得某控件"不精美"→ 修 `packages/Zan.Gui/src/Gui/Widget/` 或 `skins/base.css` 里的规则,
-  让所有使用处一起变好;新皮肤值写进皮肤包的 `:root`,不散落。
-- **新增 Gui 类先查重名**:历史上有在 `Gui.Component` 下新增
-  彩带动画组件 `Ribbon`,把 SceneDesigner 等只 `using Gui.Component` 的文件里
-  裸写的 `Gui.Widget.Ribbon`(功能区控件)整体劫持到新类上,调用点报
-  "no member",离肇因提交很远——Zan 的名字解析按 using 就近绑定,同名类不警告。
-  新增类落名前 `grep -rn "class <Name>" packages/Zan.Gui/src/Gui/`;撞名要么改名、要么调用点限定名。
+- 多处控件存在共同样式问题时，在所属独立包检查主题令牌和 `skins/base.css`。添加公共类型前搜索相同名称并核对消费者的实际绑定。
 - **Tabs 交互依托真实子树与路由**：页签、关闭与新增按钮是 `navStrip` 的
   retained Button 子控件，内容页挂在 `contentBox`；通过标准 Click 接线，
   宿主订阅 `TabChanged/TabClosed/TabAdded`。命中由当前树的 HitTest 与路由处理，

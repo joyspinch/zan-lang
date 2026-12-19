@@ -4,7 +4,7 @@
 
 ## 现代游戏引擎架构与素材/混合方案（packages/Zan.Game）
 
-- **视差背景与贴图取景（Game.Kit）**：背景图放大到比视口宽（cover×1.2）后，
+- **视差背景与贴图取景（Zan.Game.Kit）**：背景图放大到比视口宽（cover×1.2）后，
   按相机偏移**裁源矩形**取景（`CDraw.BlitImageSrc` / `CKitBackdrop.Draw`），
   越界偏移夹取，取景永远落在图内——比"平移两张接起来"少一条竖直接缝。
   素材缺失一律矢量兜底：模板被拷到新项目、素材不在原位时游戏不能崩。
@@ -37,14 +37,14 @@
 
 ## 游戏基础设施定式（Tween 缓动 / 高级碰撞 / 音频总线 / Tilemap）
 
-- **动效与手感：Tween 缓动统一收拢进 `Game.Foundation.Tween`**：
+- **动效与手感：Tween 缓动统一收拢进 `Zan.Game.Foundation.Tween`**：
   - 严禁在 Update 里手写散乱的线性积分算百分比，UI 弹窗、受击果冻与击退位移统一使用 `Tween` / `Easing.Evaluate`。
   - 弹性与弹跳动效使用 `EaseType.BackOut`（轻微回弹）或 `EaseType.BounceOut`（落地弹跳）。
   - 批量临时动效放进 `TweenGroup`，每帧 `group.Update(deltaMs)`，完成态自动清理，不留悬挂对象。
-- **碰撞与物理：射线与流形计算收拢进 `Game.Arcade2D.Collision2D`**：
+- **碰撞与物理：射线与流形计算收拢进 `Zan.Game.Arcade2D.Collision2D`**：
   - 视线遮挡（LOS）、弹道轨迹统一使用 `RaycastAabb` 或 `RaycastCircle`，避免逐像素步进测试性能抖动。
   - 实体碰撞推开使用 `RectManifold(a, b)`，提取 `normal` 和 `depth`，位移修复公式：`pos += normal * depth`。
-- **音频系统：多总线管理统一使用 `Game.Foundation.AudioBus`**：
+- **音频系统：多总线管理统一使用 `Zan.Game.Foundation.AudioBus`**：
   - 严禁业务层直接硬编码播放音量，统一通过 `AudioBus` 按 `Master` / `Bgm` / `Sfx` / `Voice` 路由。
   - 切场景音乐使用 `FadeBgm(nextClip, fadeOutMs, fadeInMs, targetGain)` 平滑过渡，防突兀卡顿。
   - 连续触发音效使用 `PlaySfxThrottled(key, clip, cooldownMs, gain)` 设 50~150ms 冷却，防止同帧/快速多次重叠导致音频溢出爆音。
@@ -63,11 +63,11 @@
     抽出前的 `ForgeSave`）就是这样坏的——抽出成包、把无头测试修好后，
     240 条断言才第一次真正跑起来。
 
-## 2D 物理动力学定式（`Game.Physics2D`）
+## 2D 物理动力学定式（`Zan.Game.Physics2D`）
 
-几何检测（射线、AABB、分离轴粗筛）留在 `Game.Arcade2D.Collision2D`；
+几何检测（射线、AABB、分离轴粗筛）留在 `Zan.Game.Arcade2D.Collision2D`；
 **动力学层**（积分器、约束/关节、旋转体、穿透修正）在
-`packages/Zan.Game/src/Game/Physics2D/`（命名空间 `Game.Physics2D`）。下面是踩出来的
+`<zan-game>/src/Zan/Game/Physics2D/`（命名空间 `Zan.Game.Physics2D`）。下面是踩出来的
 数值纪律——**每一条都对应过一次"看起来对但就是不对"的现象**：
 
 - **SAT 分离量必须取顶点投影的最小值再跨面取最大**：沿某面法线把对方顶点投影，
@@ -107,10 +107,10 @@
 - **拉直（string pulling）要严格**：视线判定不许切角（对角穿过时两个正交
   邻格都必须可通行），否则"拉直"会把路径拉过墙角——路径点变少了，路径却
   穿墙了。
-- **共享目标用距离场，不要人人跑 A\***：`Game.Pathfinding.DistanceField`
+- **共享目标用距离场，不要人人跑 A\***：`Zan.Game.Pathfinding.DistanceField`
   一次 Dijkstra 算出**全图梯度**（每格到源的最短代价 + 朝源走一步的指针），
   个体 O(1) 查表——塔防怪群、工厂自动化的敌军都该用它。起终点各不相同、
-  数量少 → 仍用 A*；只要大致方向不求最优 → `Game.Tactics.FlowField`
+  数量少 → 仍用 A*；只要大致方向不求最优 → `Zan.Game.Tactics.FlowField`
   （波前扩散 + 向量场）。三者不是替代关系，别混用。
 - **距离场的代价语义是"离开一格"**：路径代价 = 沿途各格（**不含终点**）的
   代价之和。离开代价天然表达"挤在一格上互相拖累"（巷口窄、门只有一格宽）。
@@ -120,11 +120,8 @@
 - **带 decrease-key 的索引堆：交换堆槽必须同步 positions**：堆里维护
   "元素→槽位"映射时，`Swap` 换了元素与键却没换映射，`decrease-key` 就落到
   **别人的槽**上（键改了、元素没改），表现为弹出顺序错乱。坑出处：新写
-  `Game.Pathfinding.IndexedHeap` 时漏同步，被 conformance 用例当场抓到。
-- **包可以依赖包，且传递**：`using Game.Pathfinding;` 写在**包内**文件里同样
-  生效，编译器按轮次扫描 `using`（拉进来的文件自己也参与扫描），不需要中央
-  注册表。坑出处：`Zan.Game.Factory` 用 `Game.Pathfinding.DistanceField`
-  顶掉自己手搓的堆——公共包之间互相用是常态，不是特例。
+  `Zan.Game.Pathfinding.IndexedHeap` 时漏同步，被 conformance 用例当场抓到。
+- 跨包复用先在消费包清单声明依赖，再按实际类型导入 `Zan.Game.Pathfinding` 等命名空间。编译器只按精确声明加载，测试时确认项目使用了预期版本。
 
 ## 粒子系统定式（`Zan.Game.Particles`）
 
@@ -235,15 +232,15 @@
 - **容量硬上限 + 满了不新增并计数**：飘字层、标记层满了就丢弃并记
   `DroppedCount()`——静默吞掉会让"飘字偶尔不出现"这类 bug 查不出来。
 - **通用机制进包，模板只留"这个游戏"本身**：判据是"换个游戏还成立吗"。
-  成立 → 抽成 `packages/Zan.Game.<Module>`；模板里每套自带一份 Profile /
+  成立 → 归入相应的独立游戏包；模板里每套自带一份 Profile /
   Popup / 背包 / 冷却逻辑 = 该抽包的信号（坑出处：`templates/game` 16 套
   模板各有各的 key=value 存档解析与飘字字段，抄出三种口径）。已有专门包
   的机制**不重复造**（粒子在 `Zan.Game.Particles`）。
 
-## 放置挂机定式（`Game.Idle`）
+## 放置挂机定式（`Zan.Game.Idle`）
 
 - **机制与内容分离**：升级成本曲线、点击产出、每秒产出、定步结算归
-  `Game.Idle.IdleState` / `IdleBuilding`；"这个矿场有什么矿机"（名字、描述、
+  `Zan.Game.Idle.IdleState` / `IdleBuilding`；"这个矿场有什么矿机"（名字、描述、
   基础价、基础产出）留在模板的内容表里。判据还是"换个挂机游戏还成立吗"。
   坑出处：放置矿工模板把状态机抄在模板里，换个挂机游戏又要抄一遍。
 - **升级价 = 基础价 × 倍率^等级**（长整截断），默认倍率 1.15；0 级建筑
@@ -286,30 +283,30 @@
 ## 游戏基座引擎体系与各类型定式（Core / Tactics / Arpg / Cards）
 
 - **渲染引擎与游戏引擎职责严格解耦**：
-  - 渲染引擎（`packages/Zan.Gui/src/Gui/Graphics`、GPU Quad Batcher `SpriteBatch`、纹理烘焙 `BakeSprite`、`Canvas`）只管 GPU 显存纹理、视口裁剪与着色器四边形极速绘制（实测 10,000 精灵仅 0.085ms/frame），不包含任何血量、碰撞或游戏业务概念。
+  - 渲染引擎（`<zan-gui>/src/Zan/Gui/Graphics`、GPU Quad Batcher `SpriteBatch`、纹理烘焙 `BakeSprite`、`Canvas`）只管 GPU 显存纹理、视口裁剪与着色器四边形极速绘制（实测 10,000 精灵仅 0.085ms/frame），不包含任何血量、碰撞或游戏业务概念。
   - 游戏引擎（`packages/Zan.Game`）负责纯逻辑状态推进、定步时钟、空间检索、路径解算，向渲染引擎单向提交轻量绘制指令。
-- **L0 核心底座（Game.Core）**：
+- **L0 核心底座（Zan.Game.Core）**：
   - `GameClock`：固定时间步长（50Hz/60Hz），`InterpolationAlpha` 导出亚帧平滑插值比例，严格内置 `maxAccumulator` 熔断防止“螺旋死锁”。
   - `Camera2D`：支持阻尼指数衰减屏幕震颤（`Shake`）、平滑 Lerp 跟随及视锥矩形裁剪判定（`IsVisible`）。
   - `SpatialHash2D`：采用紧凑定长扁平数组与哈希桶链表，零 GC 内存预分配，万级实体范围查询与最近索敌保持在毫秒级以内。
-- **L2 塔防与 RTS 战术（Game.Tactics）**：
+- **L2 塔防与 RTS 战术（Zan.Game.Tactics）**：
   - `FlowField`（流场寻路）：千万群怪与兵团统一以目标基地为波前扩散（BFS/Dijkstra）计算集成场与 8 方向下坡向量场，单位采样移动方向复杂度降为纯 $O(1)$，彻底终结单兵 A* 路径规划导致的 CPU 耗尽。
   - `RvoSimulator`（互斥避障与微观推挤）：宏观向量场负责全局导向，微观群落狭路相逢时采用 RVO2/ORCA 原理，双向单位各承担 50% 垂直侧向偏移规避速度障碍锥（VO），若已深度重叠则施加反比物理强排斥力弹开，结合 `SpatialHash2D` 网格分桶，彻底杜绝人海卡死与穿模。
 
-- **L1 网络、录像与回放（Game.Net）**：
+- **L1 网络、录像与回放（Zan.Game.Net）**：
   - `LockstepManager`：定频逻辑帧（如 20Hz），收集原子指令桶 `FrameBucket` 驱动确定性推演，客户端延迟落后时无渲染极速追帧。
   - `ReplayRecorder` 与 `ReplayPlayer`：低开销记录战局元数据头与各帧指令，无缝支持 $1\times, 2\times, 4\times, 8\times$ 倍速播放、暂停与指定帧追溯，战局复盘零网络带宽消耗。
 
-- **L0 空间音频（Game.Foundation.SpatialAudio2D）**：
+- **L0 空间音频（Zan.Game.Foundation.SpatialAudio2D）**：
   - 2.5D 立体声像与距离衰减：基于听者与音源的横向偏差 $\Delta x$ 计算声相（Stereo Pan: $-1.0 \sim +1.0$），在最小半径 $r_{\min}$ 到最大听觉半径 $r_{\max}$ 之间实施平滑二次衰减，超出 $r_{\max}$ 自动静音裁剪节省混音开销。
 
   - `Tower` & `BulletPool`：支持 First/Closest/Strongest/Weakest 索敌策略与自动转向；投射物采用定长对象池管理直线、追踪制导与高抛 AOE 溅射。
   - `WaveSpawner`：统一管理战备倒计时、出怪节奏与波次结算。
-- **L1 等轴测 ARPG / 传奇类（Game.Arpg）**：
+- **L1 等轴测 ARPG / 传奇类（Zan.Game.Arpg）**：
   - `IsoTileMap`：工业级 2:1 菱形等轴测地砖双向映射与 8 方向（`GetDirection8`）旋转扇区朝向解算。
   - `YSortLayer`：采用原位快速排序解决玩家、怪物、NPC 与建筑间的 Y 轴脚底动态遮挡，零堆内存分配。
   - `LootScatter`：模拟经典“怪物大爆”物品 360 度四散抛射、重力加速度与地面弹性跳跃衰减物理收敛。
-- **L3 卡牌与策略（Game.Cards）**：
+- **L3 卡牌与策略（Zan.Game.Cards）**：
   - `HandFanLayout`：扇面弧度排布算法，动态计算间距、倾角与 Y 拱起曲线，配合悬停聚焦浮起与两侧推开。
   - `CardZoneManager`：支持卡槽包围盒与磁吸感应门限判定，防止已占用槽位吸附。
   - `ActionQueue`：阻塞式时序演播队列，保证回合制打牌中抽牌、伤害跳字、亡语触发依次连贯展现。
@@ -332,4 +329,3 @@
   - `SpriteSheet` & `DirectionalAnimator`：标准化 8 方向角色动作骨骼切片（`idle`, `walk`, `attack`, `die`），根据朝向与 FPS 自动映射 UV 纹理坐标，彻底消除手写零碎帧数计算。
   - `InputMapper`：将物理像素鼠标坐标自动逆投影为摄像机世界空间坐标与 2.5D 等轴测菱形地砖网格（`GetIsoGridMouse`），内置框选矩形辅助（`GetSelectionWorldBox`），并提供抽象动作语义映射（`BindAction` / `IsActionJustPressed`）。
   - `GameViewport`：继承自标准 `Gui.Control`，内置 dock 布局与固定时钟自驱动泵，底层无缝消费 GPU Canvas/SpriteBatch，顶层暴露 `SetHudRenderer` 叠加标准 Gui 控件；控件外观必须使用游戏专属皮肤，与游戏世界的美术风格一致。
-

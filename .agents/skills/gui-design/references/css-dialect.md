@@ -163,7 +163,7 @@
 
 - **百分比尺寸(宽/高)**:`width:50%`/`height:50%`
   (样式表与内联 alike)对**流内块**按包含块解析,Chrome 逐盒 0px
-  (oracle `tests/weboracle/pct.json`)。语义边界(都实测过):
+  (oracle `<zan-gui>/tests/weboracle/pct.json`)。语义边界(都实测过):
   ① 包含块必须**定尺寸**——父块 `width/height` 声明(px 或 %,% 一路
   向上解析到定尺寸祖先);② 容器 auto 高(按内容补齐)里子项 % 高
   按 auto 回落测量偏好,不是 0(浏览器同款,别指望 % 高撑开 auto
@@ -205,7 +205,7 @@
   `LastIndexOf("")` 作为首个 NUL 边界，再在当前区间内向前查找。
   分层媒体规则可复用层级与选择器优先级顺序。每次仍要按当前控件和视口求值，
   同一轮的条件全部判断完再应用声明，避免 `font-size` 改变后续 `em` 条件。
-  合并样式表后需同时验证普通规则和反向层序的 `!important`，用例见 `tests/gui/css_test.zan`。
+  合并样式表后需同时验证普通规则和反向层序的 `!important`，用例见 `<zan-gui>/tests/gui/css_test.zan`。
 - **评估"支持度"必须带语料**:`scripts/css_coverage_audit.py` 按出现次数计权,
   分三层报(选择器:接受/语法接受但永不匹配/整条被丢弃;声明:认得/空转/不认得;
   取值:白名单外单位的静默强转),外加"解析进盒子但没有绘制消费者"的静默失败

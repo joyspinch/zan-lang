@@ -79,8 +79,8 @@ description: 用 Zan.Gui 标准控件设计、实现和评审桌面窗口、表�
 3. 页面核对浅色、深色和目标皮肤。共享样式按 `Skin.BuiltInNames()` 遍历，组合样式后验证 `StyleBox` 与实际控件。交付说明列出实测范围和仍需实机确认的项目。
 4. 动画改动分别检查起始、中间、稳定画面和减少动效。背景循环另测关闭、重新开启与切换皮肤。用真实操作或冻结时间复现，静态截图只能验证单帧。
 
-## 五、仓库内维护
+## 五、维护 Zan.Gui 本身
 
-- 基础尺寸见 `packages/Zan.Gui/src/Zan/Gui/Core/Styling/` 下的 `Space.zan`、`Radius.zan`、`WidgetSize.zan`、`Motion.zan` 与 `Theme.zan`。令牌入口是 `Style/Style.Defaults.zan`。基础规则在 `packages/Zan.Gui/skins/base.css`。
-- 改基础样式或皮肤后运行 `python scripts/style_audit.py --all`。按仓库规则选取受影响的定向测试，覆盖禁止自绘、颜色与字号预算。图表相关改动用 `scripts/build_charts.ps1` 验证。
-- 表单回归见 `tests/gui/formgroup_test.zan`，皮肤注册和状态验证见 `references/skin-materials.md`。应用示例见 `examples/gui_gallery/src/DemoInputs.zan` 与 `DemoOverview.zan`。
+- 在 `Zan.Gui` 独立包仓修改 `src/Zan/Gui/` 和 `skins/`。`Core/Styling/` 提供尺寸、动效和主题，`skins/base.css` 提供基础规则。主仓 `packages/` 是按锁恢复的构建输入。
+- 在包仓执行 `python -B tests/run.py --list`，按 `<zan-gui>/tests/cases.json` 选择受影响用例。例如表单检查 `conformance_gui_formgroup`，状态检查见 [内置皮肤](references/skin-materials.md)。附册中的 `<zan-gui>` 表示该包仓根目录。旧案例名只用于定位场景，运行前核对当前清单。
+- 主仓消费示例见 `examples/gui_gallery/src/DemoInputs.zan` 和 `DemoOverview.zan`。集成验证先核对实际恢复的包版本，样式审计与图表脚本见 `scripts/style_audit.py` 和 `scripts/build_charts.ps1`。

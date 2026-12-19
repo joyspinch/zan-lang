@@ -1,11 +1,11 @@
 ---
 name: zan-compiler-internals
-description: Zan 编译器内部（纯 Zan 主干 src/compiler/、src/runtime/与 parser/checker/mir/codegen/ABI）设计契约与底层不变量规范。修改 src/compiler/*、src/runtime/*、交叉目标、模块裁剪或 conformance 测试时使用。
+description: 修改 Zan 编译器、运行时、交叉链接或语言回归时，按前端、MIR、LLVM、ARC 和 ABI 检查实现契约。
 ---
 
-# Zan 编译器内部设计契约与底层不变量
+# Zan 编译器与运行时
 
-定位：纯 Zan 正式编译器主干（`src/compiler/` → `zanc2` / `zanc2_stage2`）、纯 Zan 运行时（`src/runtime/`）开发和维护（Stage0 C 归档已删除，自举只走纯 Zan 种子 `ZAN_BOOTSTRAP_SEED`）的架构规范与底层契约总索引。按改动子系统按需加载对应参考文档：
+维护工具链源码时使用。程序开发、依赖安装和应用调试分别见 `zan-development`、`zan-debugging`。以下路径相对 zan-lang 源仓。实现定位以当前纯 Zan 源码为准，旧缺陷案例中的内部符号只用于理解行为。
 
 ## 一、专题参考索引
 
@@ -16,15 +16,18 @@ description: Zan 编译器内部（纯 Zan 主干 src/compiler/、src/runtime/�
 | Runtime / ARC / 发布与交叉链接 | [runtime-packaging.md](references/runtime-packaging.md) | [runtime-abi.md](references/runtime-abi.md) |
 | 内建成员表 / await / 协程调度 | [builtins-async.md](references/builtins-async.md) | — |
 
-> **主干与门禁**：正式编译器主干在 `src/compiler/`（`zanc2` / `zanc2_stage2`），门禁为 `zanc2_stage2` 自举 `--check-only`、`scripts/zanc2_diff_gate.py` 差分门与 `ZAN_CTEST_STAGE2_CONFORMANCE=ON` 全套 conformance（旧自举参考链已于 2026-12 退役移除）。
+## 二、构建与验证
 
-## 二、六大子系统铁律速览
+- `src/compiler/`、`src/runtime/`、`src/drivers/` 是纯 Zan 主干。首次配置提供 `ZAN_BOOTSTRAP_SEED`，已有构建可复用上次成功的 `build/zanc`。自举从种子生成 Core 和 `zanc2`，再生成第二阶段编译器并提升为 `build/zanc`。平台目标名见 `docs/BUILD_TOOLCHAIN.md`。Stage0 C 归档已删除。
+- 默认执行最小探针与受影响单例，整档仅用户要求或发布门槛使用。需要验证自举时，`selfhost_fixed_point` 检查归一化后的代际一致性，`scripts/zanc2_diff_gate.py` 对照两次编译运行。确认实际编译器输入，另用 conformance 金样检查语言语义。提交按 `scripts/hooks/commit-msg` 如实声明 `selfhost-verified:`。
+- 修改对象头、聚合类型、集合和协程帧前先核对 `docs/OBJECT_LAYOUT.md`，对照生成端和运行时读写端，分别覆盖正常、失败与清理路径。
 
-0. **纯 Zan 主干与双阶自举边界（2026-12 起）**：正式编译器实现在纯 Zan `src/compiler/`（CMake 目标 `zanc2`、`zanc2_stage2`），运行时在 `src/runtime/`；`src/*_c` 为冻结 Stage0 C 归档（pre-commit 默认硬锁，正常功能与缺陷修复只改纯 Zan 主干）。验证须同时跑 `zanc2_stage2` 自举、`scripts/zanc2_diff_gate.py` 差分门与受影响 ctest；**例外：在 `B-ID238` 切齐官方发行包前，`build/zanc`（Stage0）仍用于自举起点与部分打包脚本，影响产物正确性的代码生成/ABI 缺陷须视情况评估是否双端同步并给 Stage0 留孪生用例（`case_abi_struct_sysv_gen0{,_x64}`）**；`scripts/clean_build.ps1` 的 `$keepExe` 保留 `zanc2.exe` 与 `zanc2_stage2.exe`。
-1. **前端（ModuleLoader / Lexer / Parser / Binder / Checker）**：Rule 18 精确命名空间加载（`ModuleLoader`）必须按 `TargetSpec` + `--define` 评估 `#if`/`#elif`/`#else`/`#endif`/`#ifdef`/`#ifndef`/`#define`/`#undef` 后再收集活跃分支的 `using` 与 `namespace`，严禁级联加载子命名空间或拉入非目标 OS 的 `[DllImport]` 文件；类型位节点（`AST_TYPE_REF`）与表达式标识符严格隔离；限定名必须按命名空间祖先边界解析，禁止退化猜同名类；抽象方法须在检查器与虚表记账全路径拦截；可空守卫穿透 `lock` 等复合控制流。详情见 [frontend-contracts.md](references/frontend-contracts.md) 与 [frontend-binder.md](references/frontend-binder.md)。
+## 三、按子系统检查
+
+1. **前端1. **前端（ModuleLoader / Lexer / Parser / Binder / Checker）**：Rule 18 精确命名空间加载（`ModuleLoader`）必须按 `TargetSpec` + `--define` 评估 `#if`/`#elif`/`#else`/`#endif`/`#ifdef`/`#ifndef`/`#define`/`#undef` 后再收集活跃分支的 `using` 与 `namespace`，严禁级联加载子命名空间或拉入非目标 OS 的 `[DllImport]` 文件；类型节点与表达式标识符严格隔离；限定名必须按命名空间祖先边界解析，禁止退化猜同名类；抽象方法须在检查器与虚表记账全路径拦截；可空守卫穿透 `lock` 等复合控制流。详情见 [frontend-contracts.md](references/frontend-contracts.md) 与 [frontend-binder.md](references/frontend-binder.md)。
 2. **代码生成（IRGen / LLVM）**：调用发射严格区分静态/实例接收者槽位；结构体/值类型严守指针与边界拷贝契约；泛型方法与类按具体实参闭合实例化，禁止回退擦除桩；优化与 EH helper 防止 `-O2` 组合爆炸。详情见 [irgen-contracts.md](references/irgen-contracts.md) 与 [irgen-llvm.md](references/irgen-llvm.md)。
-3. **运行时与 ARC（Runtime / ABI）**：所有权（owned vs borrowed）在赋值、`as`/`is`、属性 setter、集合查找、接口调用与 EH unwind 路径同源判定，零泄漏且禁止 double-free；`Dict` 移除严格保插入序并清零尾部槽位；Windows TLS 重定位与栈对象同步析构不可破坏。详情见 [runtime-packaging.md](references/runtime-packaging.md) 与 [runtime-abi.md](references/runtime-abi.md)。
-4. **发布与交叉链接（Packaging & Cross-Linking）**：Windows 原生链接必须使用 bundled LLD；静态/发布模式剥离符号前须保留反射、HTML 事件处理器与入口根；驱动束产物须同步到对应包 `drivers/` 目录。详情见 [runtime-packaging.md](references/runtime-packaging.md)。
+3. **运行时与 ARC（Runtime / ABI）**：所有权（owned vs borrowed）在赋值、`as`/`is`、属性 setter、集合查找、接口调用与 EH unwind 路径同源判定，零泄漏且禁止 double-free；字典删除清除对应槽的键和值并保留有效条目的相对顺序；Windows TLS 重定位与栈对象同步析构不可破坏。详情见 [runtime-packaging.md](references/runtime-packaging.md) 与 [runtime-abi.md](references/runtime-abi.md)。
+4. **发布与交叉链接（Packaging & Cross-Linking）**：Windows 原生链接必须使用 bundled LLD；静态/发布模式剥离符号前须保留反射、HTML 事件处理器与入口根；随包发布的原生资源按独立包清单和目标核验。详情见 [runtime-packaging.md](references/runtime-packaging.md)。
 5. **内建成员表一致性**：内建类型（字符串、集合、数值、硬件/向量）在检查器成员表、IRGen 降级表与反射/LSP 元数据间必须单源一致，防止“能编译但运行期静默错值/崩溃”。详情见 [builtins-async.md](references/builtins-async.md)。
 6. **await / 协程调度与自举闭环**：`await` 跨挂起存活值必须落帧并在 resume 块重算；自举编译器（`src/compiler/`）遇到未实现能力一律 fail-closed，固定点仅证明自洽，行为对齐必须以差分门与 conformance 金标为准。详情见 [builtins-async.md](references/builtins-async.md)。
 7. **返回任务的委托分两处检查异常**。`ParseRiskChecker` 为委托调用及其返回的任务分别建节点。同步工厂在交出任务前抛错时看调用处的 `catch`，异步方法失败时看 `await`、`Wait` 或 `Result` 处的 `catch`。别名和形参转发要保留这两个节点，并按每个调用点分别传播。用 `async_callback_risk.zan` 同时核对已处理、未处理以及登记后去向未知的路径。
@@ -36,7 +39,7 @@ description: Zan 编译器内部（纯 Zan 主干 src/compiler/、src/runtime/�
 
 13. **索引器依据语义绑定连接异常路径**。`this[]` 的读写共用下标形参，需分别记录实际接收者。setter 隐含的 `value` 在形参表之外，只把简单赋值的右侧直接绑定给它。`op_index_set` 绑定在赋值节点上，左侧的 `op_index` 仅供定型。静态运算符的第一个实参是被索引对象。用 `dispatch_indexer` 和 `dispatch_indexer_recovery` 验证重载、捕获、任务等待及后续请求。普通数组取值不产生新任务。
 
-## 三、MIR 层静态诊断契约（编译期报出可证明的缺陷）
+## 四、MIR 层静态诊断契约（编译期报出可证明的缺陷）
 
 MIR 层诊断在编译期报出**可证明**的缺陷，是运行期守卫之外的唯一早期信号：越界的运行期软守卫默认是 no-op（严格模式才启用），越界在运行期可能**完全静默**——值变 0/null，程序继续跑。
 

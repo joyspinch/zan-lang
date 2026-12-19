@@ -251,7 +251,7 @@
   占比算得对不对"。所以先把数据算成**行模型**（label / value / share / 标志位），
   绘制层只负责把行摆成控件。反过来先画控件再抽逻辑，判据就被绑死在 GUI 上——
   既没法无头断言，也没法拿同一份数据出别的呈现。
-- **只有绘制层依赖 Gui，数据层不碰**：数据层的源文件不 `using Gui`，conformance
+- **只有绘制层依赖 Gui，数据层不碰**：数据层的源文件不 `using Zan.Gui`，conformance
   判定器才能在无头环境里直接断言行模型；绘制壳薄到只剩"一行 → 一个控件"，
   两份实现不会各走各的。坑出处：`Zan.Game.Debug` 的 10 个文件里只有
   `DebugPanel.zan` 碰 Gui。
@@ -384,5 +384,3 @@
   `_scratch/` 写一个覆盖各包边界路径的探针并带 `--auto-stdlib --check-leaks --arc-guard`
   编译运行，一次同时暴露不存在的 stdlib API、静态堆锁泄漏与空引用/越界回归，再跑锚定
   `scripts/test.ps1 -Match '^(...)$'` 收口。
-
-

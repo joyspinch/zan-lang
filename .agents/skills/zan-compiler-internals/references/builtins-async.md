@@ -2,13 +2,8 @@
 
 ## 五、内建类型成员表与代码生成的一致性契约
 
-43. **内建成员表签名必须与实际发射的返回类型一致**：
-   - 动作：`src/compiler_c/builtin_api.c` 的成员表（`members_*`）里声明的返回类型，必须与 `irgen_call.c` / `irgen_builtins.c` 中该成员实际发射的 LLVM 返回类型逐个对齐；改实现语义必须同改表里的签名（或反之）。
-   - 理由：类型检查只认成员表，代码生成只认发射代码，两边脱节时**类型检查先拒绝合法用法**，而运行期其实是对的——症状是"明明实现了却编不过"，极难定位。实例：`Dict.Remove` 表里写 `void Remove(K key)`，实现却返回 0/1 标志（`irgen_call.c` 命中置 1、落空置 0），于是 C# 惯用法 `bool rm = d.Remove(k)` 被判 `cannot convert 'void' to 'bool'`，`case_arc_lookup_owned_arg` 连带它的泄漏断言（同一次运行）一起红。
-   - 边界：内建集合方法（`Dict` / `List`）的"命中/落空"一律用 0/1 标志返回，对齐 C# `Dictionary.Remove` 的 bool 语义；不要把槽位下标当返回值暴露出去。
-44. **内建表就是公开面，改它等于改 API**：
-   - 动作：内建成员表是 LSP 补全的数据源（`zanc --emit-symbols` 写出的类型/成员索引），改签名后必须同步 `docs/STDLIB.md` 对应节，并留一条 conformance 用例钉住语义。
-   - 理由：表里的签名直接进 LSP 补全与类型检查；声明与实现不一致时，LSP 补出来的用法与编译器的判定会互相打架，用户看到的是"补全说能写、编译器说不能写"。
+43. **内建签名与返回值保持一致**。在 `src/compiler/Sema/TypeChecker.Builtins.zan` 核对签名，跟踪对应 MIR 和 LLVM 实现。布尔结果要同时测命中和落空，验证返回类型、数值与所有权。
+44. **把签名当作公开接口维护**。同步检查符号索引、LSP 补全和 `docs/STDLIB.md`。用实际调用验证编译和运行结果。
 45. **批量改可见性（`private` / `public`）属于跨边界公共面改动**：
    - 动作：把成员改成 `private` 或补 `public` 之前，先查它的跨包调用方（`tools/agent/impact.ps1` / `map.ps1 -Callers`），并定向跑受影响的用例。
    - 理由：可见性一改，**外部调用点立刻编译不过**，而这类破坏不会自己暴露——实例：`Socket.ResolveIpv4` 被规范成 `private` 后，`case_async_dns` / `case_async_mt` 两个用例从那天起一直红，直到有人手工重跑才发现（档位日志停在改动前一天）。
@@ -18,7 +13,7 @@
    - 理由：宽松放行会让"把无结果句柄当 `Task<T>` 用"一路通到 IR 与运行期，直到帧被释放两次才 abort；类型侧收口后，误用在编译期就被拒绝，运行期那条 double free 路径根本不可达。实例：`Task.Run(lambda)` 产出的是无结果 action 帧，把它声明成 `Task<int>` 去读 `.Result` 曾经是运行期 double free（已闭账，见 TASKS.md A380 的残留项）。
    - 边界：改检查器的定型前，先读 irgen 里同一调用的分支（哪个实参形态走 keep_result、哪个走 action 帧），两边必须对得上；类型说 A、代码生成做 B 是最难查的一类 bug。
 47. **内建成员表里的类型名不是可见符号，跨命名空间引用仍要显式 `using`**：
-   - 动作：`src/compiler_c/builtin_api.c` 的类型表（`BT("Aes", "Aes", ...)`）只服务于
+   - 动作：内建类型表只服务于
      **成员签名的类型定型**（`Aes.Encrypt` 的返回类型是 `Vector128`），不参与名字
      解析；引用某个类必须让它的命名空间真正进入作用域（文件头的 `using`）。
    - 理由：表里有 "Aes"（`System.Runtime.Intrinsics.X86.Aes` 硬件原语），但
@@ -113,7 +108,7 @@
    - 边界：这条讲的是**宿主平台**。交叉目标（esp32 / wasm32 等）走另一套：就绪队列没有
      worker 线程，必须由程序自己泵——两边的结论相反，别把一边的话抄到另一边。
    - 判定器：`tests/conformance/async_runtime_workers.zan`（worker 数可配）、
-     `tests/conformance/async_mt_pool.zan`；二进制指纹：生成的 exe 里有 `co_worker` /
+     `<zan-data>/tests/conformance/async_mt_pool.zan`；二进制指纹：生成的 exe 里有 `co_worker` /
      `co_worker_thunk` / `g_co_workers` 符号。
 
 52. **改了源码 ≠ 消费者用到的二进制变了**：
@@ -305,20 +300,7 @@
       `case_task_spawn_indirect`；运行时注册表单元
       `runtime_task_handle_registry`。
 
-65. **泛型实例发现与规范化必须按接口实现关系匹配接口扩展方法接收者**：
-    - 动作：`src/compiler_c/generics/generic_discover.c`（`disc_collect_call`）与
-      `src/compiler_c/generics/generic_canon.c`（`canon_chk`）查找扩展方法返回类型
-      以登记 `$__Canon` 泛型实例化时，不能只按 `p0->kind == rt->kind && p0->name == rt->name`
-      精确比对接收者——当扩展方法接收者是 `TYPE_INTERFACE`（如 `this IDbExecutor db`）
-      而调用点接收者是具体实现类 `TYPE_CLASS`（如 `SqliteConnection`）时，必须同步使用
-      `zan_binder_class_implements_iface(rt->sym, p0->sym)`（与 `expr_overload.c` 的
-      `ext_receiver_interface_match` 同口径）。
-    - 理由：若 `conn.Delete<Entity>().WhereEq(...).ExecuteAffrows()` 链路中没有显式声明
-      `DeleteQuery<Entity>` 局部类型，漏匹配会导致 `DeleteQuery<Entity>` 从未被登记到
-      `$__Canon` 单态化表，发码退化为未特化的 `call void @abort(); unreachable` 桩，
-      运行期静默 `RC=3` 崩溃。
-    - 判定器：`tests/conformance/generic_ext_iface_return.zan`（具体类调接口泛型扩展
-      链式返回且无显式局部声明）与 `case_arpg_save_repository`。
+65. **泛型实例收集需保留接口实现关系**。扩展方法接收者是接口、调用点是具体类型时，候选筛选和实例化应使用相同的兼容性规则。用链式调用验证类型实参从接收者传播到返回类型，再验证实际调用和接口分派。
 
 66. **任务完成通知与结果分开处理**。`WhenAny(Task[])` 在调用时保存任务快照，使用 Join
     登记的获胜位置，只在同一任务重复出现时取其首个位置。重新扫描 `IsCompleted` 会把
@@ -329,4 +311,3 @@
 67. **`using` 清理所有引用类型都要判空**。直接调用 `Dispose` 和虚调用共用空值检查，
     值类型保留直接调用。可选的取消注册为 null 时，漏掉直接调用的检查会让清理异常
     覆盖正常的超时结果。`using_null_resource` 覆盖挂起、正常退出和异常退出。
-

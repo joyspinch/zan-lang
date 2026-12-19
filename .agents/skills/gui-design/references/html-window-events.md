@@ -224,7 +224,7 @@
    - **语义样式用独立 canonical key**：Tabs 用 `tabStyle` 供 Props/GetProp/clone，兼容 `style=card/segment` 时只拦截声明支持的枚举值；inline CSS 继续走基类。验证 CSS getter、实际 padding/background 以及随后改语义样式时 CSS 仍保留，不能把 style 设为吞掉任意 CSS 的普遍 alias。
    - **比较已应用投影，正常更新复用 Binding**：公开字段或 Binding 可绕过 setter，early return 要比较已应用状态/实际节点；同值字段不代表投影已更新。已有文本 Binding 用 `.Set(...)`，仅 null 时补建；同色但旧 gradient 尾色未清仍须失效缓存。只撤销控件负责的颜色投影，保留业务节点自定义色；生成节点被移除/换 parent 后放弃旧身份，未变化时保留节点。Binding 身份/订阅持续性没有独立计数断言，不据此声称零分配。
 
-   验证定位：`tests/conformance/retained_property_contract.zan` 的 `case_retained_property_contract`，在
+   验证定位：`<zan-gui>/tests/conformance/retained_property_contract.zan` 的 `case_retained_property_contract`，在
    `build/test-out/gui-refactor-old-targeted-20261113-064300-431057/result.json` 与
    `build/test-out/gui-refactor-old-targeted-20261113-065950-731288/result.json` 中均正式及同 exe strict 通过，
    精确 stdout、空 runtime stderr、无泄漏、exe 不变，批次输入及编译器无漂移。
@@ -241,7 +241,7 @@
      不得被旧尾部覆盖；旧目标失效时不得继续派发旧 Move。
    - **观察引用与子控件回调避免保活环**：仅观察 sender 身份的 fixture 字段用 weak，避免 control→闭包→observer→control；Designer 自持 Palette TreeView 的回调捕获 `WeakReference<Designer>`，触发时取 Target、判空后临时调用，避免 owner→child→callback→owner 环。weak 不负责保活，也不表示整条 GUI 引用图都应弱化。
 
-   定位：`packages/Zan.Gui/src/Gui/Core/App/App.VisualTree.zan` 及原可视化设计器预览/面板交互回归（root viewport、SlotsAndReparent、click/drain 与 PreviewCancelReentry）。
+   定位：`<zan-gui>/src/Zan/Gui/Core/App/App.VisualTree.zan` 及原可视化设计器预览/面板交互回归（root viewport、SlotsAndReparent、click/drain 与 PreviewCancelReentry）。
    此结论只覆盖相应 fixture 版本，不替代产品构建门、原生窗口实机或整个 Gui 验收，也不推导零分配或普遍提速。
 
 ## 焦点业务通知与结构退休（2026-11-13 定向验证）
@@ -277,4 +277,3 @@ strict 探针收据：`build/test-out/gui-close-probe-20261113T130446.414248Z/cl
 - drain 回归勿在 `Task.Run(Action)` worker 内嵌套 `Task.Run(WaitGate(...)) + Wait()`，以免同步泵制造 drain 依赖环；取得 drain 后由测试独立推进 Complete。
 - DONE 可早于帧尾声释放；弱 owner 检查用有截止时间的 eventual 断言，轮询时避免强引用保活目标，不要求即时清空或无限等待。
 - 导航 strict probe：`build/test-out/navigation-work-20261113T141215.704486Z/report.json`，编译/运行 exit 0、精确 marker、runtime stderr 空、changed_inputs=[]；编译警告 W2072 不属于 runtime stderr。
-

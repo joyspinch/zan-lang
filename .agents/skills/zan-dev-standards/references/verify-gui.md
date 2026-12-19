@@ -2,10 +2,9 @@
 
 > 从 verification.md 拆出：并发预算、事件标识、工作面、保留树事件、帧预算、绘制原语、框架坑、Web 展示值。
 
-### GUI 完整编译的定向并发预算（2026-11-12）
+### GUI 回归入口
 
-- GUI 用例常各自编译数百个文件，不能把逻辑 CPU 数直接当作合适并发数。本轮32并发下，ScrollColumn 布局、Game pipeline 和两项滚动路由分别触及180/240秒上限；保持源码不变，以 `-Jobs 4` 仅复验失败项后，四项分别在65、69、103、104秒通过。后续同类批次先用4并发，按实际完成时间调整，不凭高 CPU 占用宣称卡死。
-- 超时保留失败状态与原日志；先区分编译尚未完成和运行断言失败。保留已通过项，只重验受资源竞争影响的失败项，不抬高全局超时、不重跑整个原组。模板总批次被截断时保留逐项 JSON，用官方脚本 FILTER 补验失败和未完成项目，不能把未运行项算通过。
+先在受影响的独立包仓查用例清单，按实际依赖、平台和内存预算确定范围。旧记录中的 `conformance_gui_*` 仅作为检索线索。区分编译超时、平台跳过和运行断言失败，保留日志，只复验受影响项。
 
 ### 停靠布局与工作面验证
 
@@ -154,21 +153,7 @@
   刷视图/配置一律 stop+start；master+worker 常驻时 exe 被运行进程占用，
   zanc 链接 `app.exe` 报 Permission denied，先 stop 并 netstat 复核再编
   （SSE 30s 断流修复部署即踩）；⑬ 浏览器整页截图连续超时（30s 连发）先 DOM 快照确认页面没坏再改 clip 小区域出图——是取帧层不稳，不是页面坏了（仪表盘验收 3 连超时，裁剪即出图）；⑭ 路由按注册串精确匹配，Route("/admin") 不收 /admin/ 尾斜杠——goto 得 {"code":"404"} JSON 先核尾斜杠再怀疑服务挂了；⑮ 浏览器窗口级截屏会把旁边开着的窗口拍进同一张图，图上出现"第二个应用副本/双份侧栏"≠DOM 有两个壳——先 elementFromPoint 或壳计数定真相再动手（coder 页验收把邻窗 8123 误读成页面复制体）；⑯ CSS 表格自动布局里 td/th 的 width 只是建议，列位紧张时被压到内容宽（zt-cell 定宽 36 被压到 13，勾选列贴死相邻列）——定宽列必须配 min-width 才是硬下限；overflow 容器裁剪绘制但 getBoundingClientRect 仍报全宽，量"是否溢出"要看 scrollWidth>clientWidth 或视觉，别信 rect（窄视口审计 zt-cell 压缩 + 部门/知识库两页 rect 误报）；⑰ grid 子项的 margin-bottom 参与轨道行高——为去双倍间距把它清零，会把"最后一行卡片借给容器的 12px"一起清掉，网格之间归零贴死；块级兄弟的纵向节奏要给唯一来源 `.parent > * + * { margin-top }`（与卡片残留 margin-bottom 自动折叠取一份），修一处别再靠多层 margin 叠加（监控页网格间 0 间距回归）；⑱ try 内 return 的返回值遇 finally 含 await 会写坏——返回值溢出到 $resume 入口 alloca，finally 挂起恢复时入口块重执行出未初始化栈格，裸 await/接住结果/循环三形态全坏、返回假 false 不进 catch（Schema.Ensure 静默失败定位；当晨 46a7e83a 修愈：溢出改走堆 frame RETSPILL 槽，常设用例 async_return_in_awaiting_finally 疤痕编译器考古独立复证四形全假→HEAD 全绿）。挂账时"裸语句是触发面/接住结果即安全"的归因是形状巧合，勿再引用；写跨 finally 挂起的 async 形态先跑该用例，包侧接住 async 调用结果再分支保留为可读性纪律；⑲ GUI 与 Game 排版统一以 Flex 流式与 Float 自由/九宫格锚定定位为唯一模型，彻底移除传统 Dock 停靠：Dock 存在切角顺序耦合且无法做主轴弹性拉伸，现代 UI（Web/Flutter/Game）全部收敛为 Flex 弹性流（Flow，direction/wrap/gap/align/grow）+ Float 脱离文档流浮动（left/top/right/bottom/anchor/z-index），旧设计稿中的 dockSide 转换为 Flow/Float 锚定，内部数据结构全面采用强类型实体（SceneDoc/FormField/SceneActionBinding）与枚举（FieldPositionMode/FieldAnchorMode），JsonValue 严格限制在磁盘读写边界，热路径禁止动态哈希查找与装箱分配。
-- **共享工作树上的测试归责：先隔离再定责**。smoke/e2e 结果异常先查
-  并发提交时间线（`git log --format="%h %ad %s" -3`）：共享树另一会话
-  在途编辑 stdlib/编译器期间跑测试，产物混进 WIP 源，无关测试假挂假绿
-  （GUI 拖拽 ctest 挂死 vs 手动快速 FAIL 二相性， targeted
-  `git stash push -- <自己的文件>` 复跑一次即证明与己无关，TASKS A368）。
-  同产物"ctest 挂死、手动跑通"先手动复跑再怀疑代码。编译器本身被并发
-  改动搞崩时（zanc 段错误/未改源也 Access violation），不碰 build/ 与
-  对方文件：用 `_scratch` 下的**普通目录拷贝**（不是 git worktree 副本——
-  上面那条"worktree 副本不拿当构建环境"是硬规矩）配主缓存同款编译参数
-  （clang/ninja/LLVM_DIR 见 build/CMakeCache.txt）自建干净 zanc 验证
-  自己的改动（表格修复验证即此法）。
-  进程静默死亡（无日志、无 WER 事件）同样先怀疑并行会话清场：按映像名的
-  `taskkill /IM` 扫荡会波及同名的演示实例——重启同一二进制若稳定存活即坐实
-  外部干扰，别急着改代码；可预配 WER LocalDumps（DumpFolder/DumpType/
-  DumpCount 三注册表键）兜底，真崩溃会留转储，无转储+可复现存活就是环境账。
+- **共享工作区的 GUI 验证**。固定程序版本、进程和窗口身份。使用同一二进制与输入比较测试脚本和手动复现，核对构建时是否有在途编辑。等待共享工具链稳定后再验证，不复制构建树或批量终止同名进程。
 - **探针先验证探针本身（阴性对照）**：用"必然失败"的探针（如语法垃圾文件）
   确认检测通道真的会报错，再采信"探针没报错=无罪"——探针不炸只说明被测
   代码根本没进检测路径（如包文件未进解析集），这类阴性结果才有信息量；
@@ -182,10 +167,7 @@
   错掩蔽成单错）；无 Main 的教学快照库按
   "零 error 行"判绿（不链接是预期）；单文件散装示例才逐文件独立编。
   拿不准就抄该目录 README/构建脚本的 zanc 命令行。
-- **zanc 失败退出码恒 0**：编译出错也返回 0（自身崩溃除外），脚本判定
-  必须 grep 输出里的 "error"，不能只看 `$?`。另注意 stdlib 跟 zanc 的
-  exe 目录走、包跟 cwd 走（向上找 zan.proj）——换 zanc 做 A/B 时包解析
-  随 cwd 变，对照组必须钉住同一 cwd。
+- **检查编译结果**。同时核对进程退出码、诊断和本次输出，防止运行上次构建的程序。
 - **PowerShell 合成点击四连坑（PrintWindow 抓窗 + mouse_event 注入流）**：
   ① 进程必须先 `SetProcessDpiAwarenessContext(-4)`——DPI 不感知时
   `GetWindowRect`/`SetCursorPos` 全在虚拟化坐标系，注入点整体漂 1.5 倍；
@@ -315,12 +297,7 @@
   "后面没画东西"，会把已生效的绘制当成缺陷，白走一圈排查。转场列表
   只回答"哪里变了"，不回答"那里是什么"：区间归属要么显式扫到终点，
   要么改用定点采样（读目标区域内部代表点）做正断言。
-- **多窗口/离屏事件分发中鼠标按下 blocker 必须严格判定几何（禁止 hitId < 0 一票否决）**：
-  在多窗口/子窗口与离屏设计器交互中，`ApplyEvent` 在鼠标按下（`kind == 2`）时记录 `pressOnBlocker`，
-  必须严格为 `hitId < 0 && hitTester.BlockerAt(mouseX, mouseY)`，绝不能写成 `hitId < 0`。
-  设计器画布、未注册几何热区的面板或空白工作区点击时 `hitId < 0` 是常态，若无条件置位 `pressOnBlocker = true`，
-  后续鼠标抬起（`kind == 3`）会误入阻挡逻辑清空 `clickTargetId = -1`，导致整窗的点击事件被全局吞噬静默瘫痪；
-  同时 FocusManager 的 `PushIds(first)` 分配段必须与 `PushId(first)` 作用域栈同步绑定，确保即时模式控件的 ID 跨帧连续且完全隔离。
+- **多窗口点击被吞**。分别在空白区、普通控件和弹层遮挡区按下再抬起，检查事件归属。未命中控件的坐标也可能只是空白区。调试框架时结合 `BlockerAt` 的几何判断与前后帧状态，验证关闭弹层后下层控件能继续接收点击。
 - 慢、卡、冻结先看帧节奏（每帧每段耗时），再看初始化路径（惰性初始化
   未预热是首操作卡顿的头号根因），最后才怀疑渲染。
 - **Windows 驱动脚本两条铁律**：PS 5.1 把无 BOM 的 .ps1 按 ANSI 读，
@@ -422,11 +399,7 @@
   会把布局误判成病根。看稳态要看 30 帧批次的分布（中位 + 慢帧计数），
   判卡顿看 slow16，判尖刺看日志里的 `spike whole_ms=...` 行（它带
   `top=`/`mark=`/`scope=`，直接指出是哪棵子树、哪个标记最贵）。
-- **自证工具：`Gui.Diagnostics.UiWatchdog`**（`packages/Zan.Gui/src/Gui/Diagnostics/`）。
-  `Enter(name)` / `Exit()` 把可疑代码括起来，退出时超过阈值（默认 2000ms）才报
-  `UIWATCHDOG stall stage=<name> blocked=<ms>ms`——**只有你自己括的区间才计时，
-  空闲期零误报**；`FrameBegin()` / `FrameEnd()` 统计慢帧与最差帧。排查顺序：
-  先整帧括一次（分清"渲染还是别的"），再细分到每一步（定位"卡在哪"）。
+- **分开查看渲染与呈现耗时**。在支持的版本用 `Zan.Gui.Diagnostics.GuiFrameProfiler.Enable(app)`，核对 `AvgRenderMs()` 和 `AvgPresentMs()`，另按帧记录慢帧和最长阻塞区间。平均值会掩盖单次长停顿。
 - **子窗渲染有单帧预算，但预算不是万能药——两个边界必须一起记**。子窗是在
   **主线程的主帧内同步渲染**的，单帧总时长 ≈ Σ(各子窗渲染)，子窗一多就能顶过
   Windows 的 5 秒未响应阈值（进程一直在跑、只是没泵消息）。库层为此给了
@@ -470,9 +443,7 @@
      绕过 `PeekMessageW`，超过 5 秒即被 Windows 判为 Ghost Window（未响应）。
      入口须无条件先做有界 `PeekMessageW(..., PM_REMOVE)`（如上限 64 条，见 `WM_NULL`
      返 1 防唤醒丢失）。
-  2. **GUI 驱动是纯 Zan，不存在要同步的驱动束**：`src/drivers_c/gui` 已冻结、CMake
-     不再构建 `zan_gui` 库、`packages/Zan.Gui` 下也没有 `drivers/` 目录；改 GUI 行为
-     只改 `packages/Zan.Gui` 的 Zan 源码，ctest 与 `--publish` 直接编进程序。
+  2. **Zan.Gui 包内实现**在独立包仓维护，按该仓的回归入口验证。应用复测前核对实际消费的包版本、目标和嵌入资源。
   3. **局部裁剪下 `cpu_blur` 圆角缓存恢复必须按裁剪盒夹紧左右端点**：
      `mid_x0` 须 `<= cx1`、`mid_x1` 须 `>= cx0`，否则局部裁剪块（如 `conformance_gui_static_glass_cache`
      的 8×8 圆角区）会越过 `cx1` 污染右侧像素。
@@ -739,12 +710,11 @@
   输出空串，`#if` 的 null 为假；列表单元格在 kind 分派前归一为 ""，再沿用
   该列既有空值占位。不要逐页面打补丁、改写持久化空值或丢失实际审核意见。
   回归覆盖 ViewData/行值、present-null 遮蔽、条件、各列类型及非空文本转义；
-  源仓库判定器为 `tests/conformance/web_view_else.zan` 与
-  `tests/conformance/mvc_listpage_null_values.zan`。
+  源仓库判定器为 `<zan-web>/tests/conformance/web_view_else.zan` 与
+  `<zan-mvc>/tests/conformance/mvc_listpage_null_values.zan`。
 - **健康检查成功不证明页面渲染安全**：master 存活、worker 自动重启或数据库
   探活通过，都可能与单页渲染崩溃并存。空白页先保留 crash/软错误的调用位置
   与时间，符号化故障地址，并核对 worker PID/启动时间，避免误判为池耗尽。
 - **渲染在 commit 前时，写入成功不等于业务已提交**：先核实真实动作顺序，
   渲染异常或 worker 崩溃可使事务回滚、连接关闭时撤销未提交写入。用隔离库
   只读计数/元数据证明提交状态；API 成功不能替代 Web 提交后渲染与持久化复验。
-

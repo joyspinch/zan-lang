@@ -2,6 +2,15 @@
 
 > 从 game-dev SKILL.md 拆出：门控渲染、合成契约、世界画布与 HUD 边界、资源内嵌加载、精灵合批。
 
+## GL 着色器启动耗时
+
+- 用同一路径的可执行文件交替测 `ZAN_GL_PROGRAM_CACHE_DIR=0` 和应用私有绝对目录，
+  分开统计首次编译、驱动已有缓存、跨进程二进制命中与退出开销。用
+  `GuiGlShaders.ProgramBinaryHits` 的增量和像素回读验证实际命中及渲染结果。
+- 驱动导出成本可能超过热编译。实测 Intel GL 上一次形状程序导出约 18～29 ms，
+  在持有当前上下文的应用循环退出或上下文销毁路径导出。源码、驱动变化或缓存损坏后验证
+  源码回退和下一次命中。小滤镜直接编译可能更快，默认只缓存合计至少 8 KiB 的 GLSL。
+
 - 音频驱动的实时 3D 场景要单测主角首次入镜。`video/catch` 开头只有桌面和鹅，
   首帧可见仍未用到角色常驻网格。第 219 帧首次提交时多轮测到 32–52 毫秒，
   此时队列中仍有四帧可用。可在启动音频前向离屏画布提交一次完整角色姿势，
@@ -51,7 +60,7 @@
   预置槽 0，准备三份独立状态。普通 GUI 可使用 `Zan.Gui.Frames.FrameProducer`，绘制前调用
   `Advance()`，隐藏时 `SetPaused(true)`，关闭时先 `Stop()` 再释放数据。单线程 WASM 启动返回 false。
   原 `Run` 的 Update 和 Render 共用窗口线程，不能把读写控件的逻辑直接搬入 Compute。
-- 用 `tests/perf/gui/frame_pipeline.zan` 检查独立性。分别设 `ZAN_FRAME_STALL=compute` 和 `render`，
+- 用 `<zan-gui>/tests/perf/gui/frame_pipeline.zan` 检查独立性。分别设 `ZAN_FRAME_STALL=compute` 和 `render`，
   看计算停顿时绘制是否继续、绘制停顿时序号是否跳过旧状态。相邻 Render 间隔、交换返回间隔和
   屏幕实际显示间隔需要分别测量。统计计算长帧时要包含未被取走的状态。
   同频时还要逐帧对照 `sequence` 和 `age_us`。序号反复停住再跳两份、快照年龄集中在零和一帧附近，
@@ -94,11 +103,23 @@
   没有人在看。
 - **降速闸门必须选"没人看"的真信号，输入空闲不算**（Gui App 帧循环对照
   条 用户实机反馈后删案）：App.zan `FxIntervalMs` 曾按输入
-  空闲把 BackdropFx 心跳 ×2/×4/×8（基值才 80-200ms，×2 起粒子漂移就
+  空闲把 BackdropFx 心跳 ×2/×4/×8（基值才 80–200ms，×2 起粒子漂移就
   肉眼可见地一卡一卡）——失焦可见窗首当其冲。前提"输入空闲=没人看"
   不成立：可见动画按显示节奏推进；CPU 节省来自**隐藏/最小化**暂停绘制、
   静态缓存和**条带裁剪**。页面与背景特效同拍合成后只提交一次，但仍须
   推进条带外特效并声明旧/新损伤，不能靠放慢可见动画或跳过特效来省提交。
+
+## 动态分辨率与场景构建
+
+- 需要本帧的动态 LOD 时，GPU 用 `renderer.DrawScene(canvas, plan, root)`，
+  软件光栅用 `soft.RenderScene(plan, root, surfaceId, x, y, w, h, clearArgb)`。
+  两个入口都先更新预算，再选网格并提交，调用方无需再调用 `Build` 或 `TickFrame`。
+  自行构建计划后调用 `Draw` 或 `Render` 时，新的偏置到下次构建才参与选网格。
+- 测帧预算要覆盖连续超时、交替丢刷新、正常抖动和暂停恢复。
+  用 `ItemAt` 核实本帧选中的网格，单看 `DynamicBudget().LodBias` 无法发现晚一帧生效的问题。
+- 验证 2D 流式位图时，同一帧连续提交两次序号为 0 的图像，检查第二次上传前
+  已提交第一次绘制。同尺寸更新应复用纹理存储。完全处于裁剪区外的精灵批和视频帧
+  应在上传前跳过，旋转精灵按旋转后的范围判定。
 
 - `Canvas.Width()`、`Height()` 与 `GuiRuntime.TryGetSurfaceSize` 只查已登记的尺寸。
   自定义渲染作业若创建或销毁表面，依赖其结果前调用 `SyncRenderThread()`。
@@ -212,9 +233,12 @@ RTS/动作游戏也遵守这条规则，高刷新率不是外部直绘 HUD 的�
   `SetInspectorVisible(false)` 或该层 `SetVisible(false)`，只退休本层输入。
 - **验收状态入口（2026-11-14）**：具体收据、版本与未验项按本节列出的
   单项结论与待验项为准。
-  ControlInputHost reentry、DynamicTags options 已有各自正式单项通过，不外推为完整产品验收。
-  Tag 当前缺陷及后续测试、素材工具新布局、AI 修订仍待验；Gallery 当前官方构建仍在运行，
-  整窗性能/帧预算仍待验。capture、首输入与重入按对应版本收据确认，历史局部通过不替代当前实窗证据。
+  用正式控件回归覆盖首次输入、重入和窗口切换。局部结果不能代替整窗验证。
+- **ScrollColumn/Cards 的 viewport cull 不改作者可见性**：新旧 ScrollColumn 与 Cards
+  收据验证 viewport cull 不覆写作者设置的 `visible`；绘制、命中与焦点统一使用
+  `ChildInViewport` eligibility，且该 eligibility 不参与 measure，避免上一轮视口结果改变内容
+  extent。保留 snapshot 与 generation/reentry 守卫，断言按当前真实 clip 更新，不用应用侧扩大
+  viewport 绕过生产裁剪或测量缺陷。
 - **聚合输入根须覆盖焦点与成员查询**：HudInputRoot 不收养 HUD 节点，必须通过 `Control.ContainsInputControl` / `FindInputFocus` 覆盖它聚合的子树。重排根仅取消已经离开新输入树的捕获；隐藏、Remove、Clear 调用 `App.ReleaseInputSubtree`，只释放本层状态。2026-11-12 GuiHost 原用例新增多层字符输入、重排/移出区域后捕获与隐藏隔离断言，以相同 golden/leak/guard 通过；测试循环持有 Button 时，Stop 必须解除反向强捕获的测试回调，否则测试自身成环。此结果不等于全部 HUD 已迁移。
 - **性能优化留在组件层**：静态缓存、变值更新、真实动画损伤、限速
   重绘与素材合批。帧预算包括世界、HUD 与最终提交，不能凭历史均值

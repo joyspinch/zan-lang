@@ -1,6 +1,7 @@
 # 排版原语纪律——界面为什么会重叠
 
 > SKILL.md 主干只留硬规则索引；判定顺序与逐坑细则在此。
+
 ## 排版原语纪律(硬规则)——界面为什么会重叠
 
 现代 Zan 运行时提供了基于标准 CSS 盒模型的完整布局原语：**HTML+CSS 模板声明**、
@@ -61,27 +62,26 @@ AI 生成的界面之所以"经常重叠在一起、尺寸位置乱七八糟"（
     `pagination { height: 20; font-size: 12; }` 即可），不要回去自绘、也不要在
     每个使用处补坐标。
 
-12. **图片类子项要声明宽高,否则被交叉轴 stretch 拉满整行**：行/列容器的默认
-    `align-items` 是 stretch，子项**没在样式里声明宽高**就按容器交叉轴铺满。
-    `Prefer(w,h)` 只钉住测量尺寸，不阻止拉伸——要按声明尺寸摆它，得用内联
-    CSS：`img.SetProp("style", "width: 88px; height: 88px;")`，或给容器
-    `AlignStart()`。为什么：stretch 判定读的是 `StyleDeclaresWidth/Height`
-    （样式表里有没有 width/height 声明），`Prefer` 不算；实测标题图被拉成
-    1920 宽的一条横幅，卡面图同理。
+
+13. **图片类子项要声明宽高,否则被交叉轴 stretch 拉满整行**:行/列容器的默认
+    `align-items` 是 stretch,子项**没在样式里声明宽高**就按容器交叉轴铺满。
+    `Prefer(w,h)` 只钉住测量尺寸,不阻止拉伸——要按声明尺寸摆它,得用内联
+    CSS:`img.SetProp("style", "width: 88px; height: 88px;")`,或给容器
+    `AlignStart()`。为什么:stretch 判定读的是 `StyleDeclaresWidth/Height`
+    (样式表里有没有 width/height 声明),`Prefer` 不算;实测标题图被拉成
+    1920 宽的一条横幅,卡面图同理。
 
 这两道闸门随工具链走:安装版 SDK 是发布时刻的冻结副本——早于对应闸门合入
 的安装里没有它们,环境变量静默无效(skill 跑在工具链前面时先查工具链日期,
 如安装目录 zanc.exe/stdlib 的时间戳)。正确动作是升级工具链后用内建闸门;
 不要在业务代码里自研扫描器当长期替代——内建语义更全(签名去重/免检牌/
-停靠+flex 两条出口),自研版升级即死代码。升级前的临时探针可以,但要标明
+布局与溢出诊断),自研版升级即死代码。升级前的临时探针可以,但要标明
 临时、升级后删。
 
 
-自定义控件的子类契约:写 `Control` 子类(自绘控件/画布图元)必须有显式
-构造器调用 `InitControl(名字, 兼容整数参数)`;隐式默认构造器不会跑基类字段初始化,
-`children` 为 null、`visible` 为 false,首次 `With`/`Arrange` 即段错误。
+应用与组件用标准控件和容器组合。新增组合后核对父子关系、可见性、测量、命中和键盘焦点。
 
-排版容器三条实测：
+排版容器检查：
 - **`Panel.Row/Column` 当前直接走 Flex 排布**：工厂设置 `flexFlow = 1`，
   `StyleDisplay()` 返回 Flex；Add/With 按顺序排布，方向来自容器 layout。
   子项增长按 `StyleGrow()` 的 CSS 计算值声明，不套用已删除的停靠引擎。

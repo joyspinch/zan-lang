@@ -15,31 +15,11 @@
   关闭重开后的迟到回调及跨窗事件顺序；只测短串或另写一份队列会漏掉截断、重放
   和错误删除。异步 selection 还须覆盖有界及无限等待的超时回收。
 
-### 验证是节奏问题，不是力气问题（2026-11-04，机器已落地）
+### 验证范围和时机
 
-- **"改几行测十几分钟"的三个行为根因（都已机检/成文）**：
-  1. **把 ctest 当编辑循环的默认动作**——每改一处就重跑一组。规则：一轮任务
-     **收口时验证一次**，编辑循环里只用编译/类型判定 + 探针；重跑只重跑输出
-     会变的那条。机检：`scripts/test.ps1` 对同一 `-Match` 组 10 分钟内重复跑
-     直接拒绝（`-Force` 才放行）。
-  2. **命中面失控**——旧映射给 stdlib 一律 `^conformance_`（1181 条 ≈92 CPU
-     分钟），且它匹配不到 `tests/conformance/*.zan` 生成的 `case_*` 用例（名字
-     是 `case_<b>`，不是 `conformance_*`——双重错误）。现状：`stdlib`、`packages`、
-     `examples` 由 `verify.ps1` 按 **import 依赖现推**最小命中面（最长命名空间
-     向短试），其余用已验证前缀；任何档位命中 >80 条 test.ps1 直接拒绝并给
-     收窄提示，裸 smoke（≈428 条）同样被拒。
-  3. **拉新文件夹复制一堆文件"验证"**——副本不消灭共享状态，只制造漂移和
-     重复构建（实测一次多出 2.7 GB 构建树副本）。规则：验证零复制——探针放
-     主树 `_scratch/`，主树 `build\zanc.exe --auto-stdlib` 就地编译；测试在
-     `tests/` 经 ctest。
-- **配套事实**：full 档实测 2860 条 ≈10.6 CPU·h（case_det_ 1189 条孪生每案双
-  编译）；单跑一条秒级（缓存失效 6–16s 现编）。单跑一律锚定
-  `ctest -R "^case_<name>$"`——不锚定误中 det 孪生把成本翻倍；定向 `-Match`
-  已自动排除 `^case_det_`。
-- **锁僵死处理**：一颗卡死的 `selfhost_diff` 孙进程让构建锁被占 10+ 小时，
-  另一会话在闸里陪等 10 小时没超时。排队前先 `build_gate.ps1 -Status`；持锁者
-  进程活着但长时间无进展 = 孤儿，**杀树**（租约按进程存活判定自动失效），
-  不要干等 30 分钟超时，更不要另建副本树去躲。
+- 编辑时先用编译、诊断和最小探针。收口时执行受影响的真实用例，确认命中数、产物、退出码和断言。使用项目已有工具链和独立输出，避免复制源码、包和工具链造成漂移。
+- zan-lang 用 `ctest --test-dir build -R "^case_<name>$"` 单跑。定向命中上限 80 条，同组 10 分钟内不重复执行，整档仅用户指定或发布要求时运行。包回归与主仓集成的选择见 `zan-sdk-agent`。
+- 已有编译器独立输出可并行。共享 CMake 写入和测试使用同一把锁，先看 `scripts/build_gate.ps1 -Status`。测试期间保持工具链、stamp 和测试产物稳定。
 
 ### 隔离发布构建：输出身份、退出码与输入证据
 
@@ -96,7 +76,7 @@
   签名字节的 hex 表示不在签名负载内，计划身份可归一这部分后再绑定。
 - **验证跨进程而非只模拟状态**：子进程发布部分文件后直接退出，下一进程经
   生产入口恢复；另测后续文件失败、新文件撤销、调用方旧备份、锁互斥、坏日志、
-  已提交清理与签名往返。坑出处：`tests/conformance/app_update.zan`；Windows
+  已提交清理与签名往返。坑出处：`<zan-appupdate>/tests/conformance/app_update.zan`；Windows
   定向用例与最终 `--check-leaks --arc-guard` 实跑通过，父进程 stderr 为空。
 
 ### 模板完整链接验收：单项有界、分片留证、产物实存
@@ -170,35 +150,13 @@
   `ARC guard`（大小写不敏感）即失败，JSON 记录诊断，成功标记不能覆盖它。
 - **脚手架先自检**：纯 Python 验证父立即退出而子持有 stdout、timeout 杀树、
   中断先清理再重抛、Job 分配失败不执行，以及 exit0+成功 JSON 仍拒绝诊断。
-  源仓库 `python -I tests/integration/test_net_interop_harness.py` 已在 Windows
+  在 `<zan-net>` 运行 `python -I tests/integration/test_net_interop_harness.py` 已在 Windows
   实跑 15 项通过；POSIX 分支仅 mock 验证，不能写成 POSIX 实测。
 
-### 改了共享底座文件，验证面要自己收窄（验证范围沉淀）
+### 共享底座的验证范围
 
-- **`tools/agent/verify.ps1` 对共享底座文件算出的 ctest 命中面会大到不可跑**：改
-  `packages/Zan.Net/src/System/Net/Http/Client/HttpClient.zan` 这种被几十个包
-  消费的底座，旧映射给出的命中是 **1181 条**（正则 `^conformance_` 全量），照着跑
-  就是一次 tier 级的长跑，违反"日常只跑 target 化测试"。
-  **做法**：现行 `verify.ps1` 已按 import 依赖自动收窄（如 HTTP 传输层收窄到
-  `conformance_(http|https|net_|web_|security_http|ws_)` 55 条），工具给不出
-  窄面时再按域手工收窄。改完只跑新增的那条是不够的：
-  共享函数（如重定向判定）的签名/语义改动会打到**别的**通道（本次改了
-  `RedirectReplay` 的签名，文本通道与字节通道两处调用点都要跟着变）。
-- **共享树里别的用例红了，先归因再动手**：同族跑出某个 Web API 文档用例红，
-  diff 是布尔渲染从 `1/0` 变成 `true/false`。**归因分两种，处置相反**：
-  - 红来自**另一个会话未提交的**编译器改动（在途）→ 不是本次造成的，
-    **不要去"顺手修好"**——那是回退别人的在途改动。做法：在交付说明里写清
-    归因（哪个文件、哪段 diff、为什么与本次无关），自己的用例单独跑绿作证。
-  - 红来自**已提交的行为变更**（某个 commit 改了渲染口径，golden 没跟着刷）
-    → golden **就是该跟着刷的**。照"只归因不修"走会留下长期假红，比本次红更糟。
-    判据：那次改动**在不在 HEAD**——`git log --oneline -1 <file>` 能看到
-    提交号即已提交（看不到就是未提交的在途改动）。
-- **"这个用例在 HEAD 上是不是已经红了"用一条命令定案，别一上来就考古**：
-  `git show HEAD:<file> | grep <符号>`——看见 `private` 就在 HEAD，读一次文件
-  就能定性。此后**只在状态确有差异时**才升级到 `git log` / `git log -L` / blame。
-  为什么：一次可见性回归的定性本该一条 `git show` 结束，实际做了七八条
-  （log / log -L / show / merge-base 轮着来）才收口——考古工具是二阶手段，
-  先用最直接的那个。
+- 公共方法的签名或语义变化要检查所有通道。例如 HTTP 重定向逻辑同时影响文本与字节接口。先看调用点，再从对应仓的测试清单选取受影响用例。
+- 用 `git diff HEAD -- <路径>` 比较工作区和已提交实现，再核对实际编译输入。历史提交存在不能证明本地没有其他改动。金样只在契约确实变更时更新。
 - **重跑只跑"输出会变的那条"，不要整组重跑**：改了某条用例的 golden 或某条
   断言，就只跑那一条；整组重跑是习惯不是规则。改共享底座（同一批用例都编译
   它）才值得整组跑一次——那是**一轮**，不是每修一处跑一轮。
@@ -206,16 +164,7 @@
   本次写 `ResolveLocation` 时用了 `string base = ...` 当局部变量，编译直接报
   "reserved word"，白费一轮构建。保留字清单在 skill 的代码规范一节。
 
-- **GUI 事件与标识纪律：杜绝硬编码号段魔数，必须走 Visual Tree 路由与作用域 Hash 栈**：
-  硬编码号段（如 820000、850000、900000、930000、940000 等）在即时模式与保留模式混合时是致命隐患：
-  ① **同屏多实例必撞车**：两个文件选择器或两张 DataTable 同屏时 ID 完全重叠，点击事件乱飞；
-  ② **步长越界踩踏**：列表按步长分配时，行内控件稍多即踩入下一行号段；
-  ③ **组件假互嵌与脏单例**：单例适配器（如 SwitchComp）保留实例字段在多行/多表渲染时状态串扰。
-  **正解**：
-  - 保留模式控件走真实的 Visual Tree 命中测试（`HitTest`）与标准路由派发（`Control.RouteEvent` 隧穿与冒泡）；
-  - 即时模式与池化隔离走作用域 Hash 栈（`WidgetId.Push(name/index)` / `Pop()`），由父级 Hash + 局部序号派生 ID；
-  - 槽位状态必须与 `WidgetPoolSlot` 控件实例绑定，单例适配器严禁持有有状态字段。
-
+- **GUI 事件隔离**。同屏放两份同类控件，交替点击、滚动和切换焦点，确认只有目标实例收到事件。应用使用标准控件及其事件绑定。维护框架时沿 `HitTest` 和 `Control.RouteEvent` 检查命中与传播，避免硬编码控件编号或在共享适配器中保存实例状态。
 
 ### 探针测量与脚本改文件的三条硬纪律（排查沉淀）
 
@@ -244,27 +193,7 @@
 - **先分清「语义」和「断言」再决定改哪边**：目录枚举的合并是设计，测试里的
   等值计数是假设。先确认用例量的到底是内嵌树还是并集，再决定是改测试还是改
   运行时；把设计的语义改掉去迁就一条脆弱断言，是拿产品能力换测试绿灯。
-- **跨包引用类型必须显式 `using`，编译器不会替你想起来**：某个 SDK 包里
-  `Aes.DecryptBlockEcb` 报 "'Aes' is not a known variable, type, or namespace"，
-  缺的是 `using System.Security.Cryptography;`——内建成员表里登记过 "Aes"
-  只说明编译器知道这个类型的成员签名，不代表它在你的文件里可见。同包的
-  另一个文件早就写了那行 `using`，这类"同一个包里一半文件能编一半不能编"
-  的报错，先比 `using` 行再怀疑编译器。
-- **跨包依赖必须显式声明在 `zan.pkg` 的 `[dependencies]`，保持基础包独立性**：
-  全仓各包均已通过 `zan.pkg` 的 `[dependencies]` 声明依赖并由 `pre-commit` 强校验
-  （历史上早期 Stage0 `src/compiler_c/main.c` 曾隐式并入全部包源根，导致未声明跨包
-  依赖在单独安装包时编不过）。
-  **对策**：给包加能力前先问「这个能力在 stdlib 里吗」——**stdlib 是所有包
-  都看得见的底座**；非要跨包拿，就走注入（调用方传回调/策略）或显式声明 `[dependencies]`，别让基础包
-  隐式耦合可选包；真需要共享就评估把最小必要的那部分下沉到 stdlib。
-  坑出处：给 `Zan.Net` 接 HTTP 自动解压时，gzip/deflate 编解码器在
-  `packages/Zan.IO/src/System/IO/Compression/`，`Zan.Net` 全树零引用；直接
-  `using System.IO.Compression;` 就把网络包绑死在压缩包上，压缩包一旦不装，
-  网络包连带编译不过。
-  **落地形态**（HTTP 内容编码解码）：网络包只留一个注入点
-  （`HttpClient.SetContentDecoder`），**实现放在压缩包里**（一个桥类把
-  `Content-Encoding` 映射到本包的编解码），两边都不绑死；应用侧一行装配：
-  `http.SetContentDecoder(System.IO.Compression.ContentCoding.Decode);`。
+- **分别验证依赖声明与名称解析**。跨包使用时在消费包的 `zan.pkg` 声明 `[dependencies]`，引用处按精确命名空间导入。复现时核对清单与锁，并用包的独立测试入口检查依赖。全量 SDK 已安装的环境可能掩盖缺失依赖。可选能力可通过回调或策略注入，基础包勿隐式依赖可选实现。
 - **注入式能力"缺实现"时必须报错，绝不能把"没做"的结果当"做了"交出去**：
   没装解码器又碰上 `Content-Encoding: gzip` 的响应时，客户端要么**抛错**
   （说清缺的是什么），要么明确返回"未解码"标记——**不能默默把压缩字节
@@ -277,35 +206,7 @@
   在 HTTP 里有裸 DEFLATE 流和 zlib 包装（2 字节头 + 尾 adler32）两种，
   服务器两种都发过。按 zlib 头判定（`CM==8` 且 `(CMF<<8|FLG)%31==0`）
   决定要不要跳过那 2 字节；猜错就会解出一堆垃圾或直接失败。
-- **同名类跨命名空间时，裸名按"成员命中"消歧，落在歧义上要显式限定**：编译器
-  解析裸名的顺序是 当前命名空间 → 祖先命名空间 → **本文件**的 `using` →
-  成员命中消歧 → 歧义诊断。同名类型多于一个时，`X.M` 这种成员访问先用"谁声明了
-  M"筛候选，唯一命中就用它（`Window.GetTickMs()` 命中 `Gui.Backend.Window`）；
-  仍然多命中就报 `ambiguous type 'X'; qualify it with its namespace`，这时只能
-  写全限定名或调整 import。
-  **导入按文件隔离**：别的文件 import 了什么跟你无关（修复前编译器把全工程的
-  using 合并成一个列表，任何文件都能被别人的 import 改掉绑定——A438，已修，
-  结论在 git 历史）。
-  对策不变但**理由变了**：用到哪个命名空间的类型就显式 import 哪个，既让歧义面
-  变小也让意图清楚；但不要再把它当绕行手段——编译器已经不串味了。
-  坑出处：ddz 加上 `using Game.Cards;` 后 `Window` 绑不到 `Gui.Backend.Window`
-  （当时 DataFrame 的 `System.Data.Window` 抢走了裸名，5 个仓库外项目集体编不过）。
-- **同名类在"全局命名空间 + using 包"时直接撞车（undefined type，不是绑错）**：
-  项目里原本有个全局类 `DataRow`，迁移到包时又 `using Game.Data;` 引入包里
-  同名的 `DataRow`，裸名 `DataRow` 就有两个候选，编译器**绑不了**，报
-  undefined type（不是"绑到另一个"）。**对策：迁移到包时把项目自研的同名类
-  删掉**，别留"适配层"——适配层同样会撞。坑出处：legend 客户端迁 Game.Data
-  时，自研的 `Models/DataRow.zan` + `using Game.Data;` 报 127 个 undefined
-  type，删掉自研类、改用包里的类型后一次过。
-- **做"旧版本对照编译"时别把包源副本放进仓内**：`--package-project <工程根>` 会
-  扫工程里**所有**包源根（`zan_collect_package_source_roots()`）。仓内再放一份
-  包的源，就变成**两个同名包根** → 同一类型有两个定义 → 凡是提到该类型的文件
-  全报 `ambiguous type`，几百条误报把真正的错误淹掉。对照编译要么在**仓外**
-  临时目录做，要么直接改工作区源看差异，**不要为了"留个底"往仓里拷包源**。
-  坑出处：一次站点 GEO 改造为对照 HEAD 行为，把 MVC 包源解压进仓内 `_scratch/`
-  做对照编译，结果 `--package-project zan-lang` 把 `_scratch/` 也当成包根，
-  `ZanWeb` 下每个类型都 ambiguous——自己制造的噪声比不做对照更慢，还多花一轮
-  清理。
+- **同名类消歧**。查看本文件的导入与命名空间链，必要时使用全限定名。迁移到包之前检查项目中是否仍有同名类型，核实行为和消费者后再处理重复定义。验证时统一项目根与包来源，避免额外的源码副本。
 - **把棋类 AI 迁到共享搜索包时，终局分的口径要一起搬**：共享的 alpha-beta
   包（如 `Game.Board.BoardSearch`）对终局只给固定 `±Mate`——只说"谁赢"，不说
   "几步赢"。于是"一步将死"和"四步将死"同分，搜索按走法顺序随便挑一个，
@@ -431,12 +332,12 @@
   rowid/复合键 2000 参数限额，超限显式失败，不能分批写入造成部分副作用。
 - 判定器使用同步 Query/Execute 均抛错、异步方法实际暂停的执行器，覆盖双谓词、
   SQL 参数、复用、暂停时改 SET/WHERE、零命中、文本/整型复合键和原始 SQL OR。
-  源仓库回归：`tests/conformance/orm_async_mutation_predicates.zan`。
+  源仓库回归：`<zan-data>/tests/conformance/orm_async_mutation_predicates.zan`。
 - mock 协议先由独立原始字节客户端跑通，再文件打点定位。Main 已抛异常但后台
   Serve/Ticker 仍存活也会表现为 180 秒超时，不能据此推定 reactor 阻塞；watchdog
   只改标志不足以收尾。finally 停池、取消 pending IO、等待 accept/session 清理，
   意外失败给非零退出；限时故障注入验证退出和端口立即可重绑。MySQL 自然 lambda
-  原路径与成功 golden 保留在 `tests/conformance/mysql_async_nonblocking.zan`。
+  原路径与成功 golden 保留在 `<zan-data>/tests/conformance/mysql_async_nonblocking.zan`。
 
 ### Web 事务提交失败：撤销未发送的成功响应（2026-11-12 实证）
 
@@ -450,7 +351,7 @@
 - 判定器走真实 TCP HTTP、属性路由与 SQLite 事务，覆盖 JSON/redirect/HTML 的
   成功对照、commit false/throw、实际写入回滚、成功头清除，以及 rollback/OnDone
   同时抛错时原提交错误和坏租约弃用。源仓库回归
-  `tests/conformance/mvc_commit_response.zan`（38 项断言）；与
+  `<zan-mvc>/tests/conformance/mvc_commit_response.zan`（38 项断言）；与
   `case_web_response_safety` 精确运行 normal golden/leak/ARC 门通过，不据此宣称
   业务消费者已经重建或端到端通过。
 
@@ -488,4 +389,3 @@
 - GUI/游戏验证:[verify-gui.md](verify-gui.md)
 - 流式/算法/协议/格式:[verify-streaming-algo.md](verify-streaming-algo.md)
 - 编辑器与 LSP 验证:[verify-editor.md](verify-editor.md)
-

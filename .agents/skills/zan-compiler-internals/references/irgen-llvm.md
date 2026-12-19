@@ -136,18 +136,8 @@
 - **动作**：内建转换/格式化特判一律先取实参的**静态类型**再分流：`string` →
   拷贝；数值 → 格式化；**类 / 结构体 / 数组 / 委托 → 报人话诊断
   （fail-closed）**，不要"猜一个能编译的路径"。
-- **只在能证明类型不对时才拦**：静态类型推不出来（类型参数、泛型实例化等）
-  时允许退回旧路径——否则 `Convert.ToString(T)` 这类泛型代码会被误伤。
-- **`object` 是特例，只能放行**：它是带标签的引用，编译期看不出里面装的是
-  字符串还是类实例；而 `object` 上**连通用 `ToString()` 都调不通**
-  （"this call could not be resolved to any callable"），所以没有正确的
-  实现可选。放行 `object` 的代价是它仍按 C 字符串读：里面装的是字符串时
-  结果正确，装的是类实例时仍会越界读。治本要等 `object` 的通用 `ToString`
-  或把 `Convert.ToString` 声明进 stdlib（见 TASKS.md A443 / A444）。
-- **配套事实**：这类内建特判是**编译器自造的接口**——`stdlib/System/Convert.zan`
-  里没有声明 `ToString`，`src/compiler_c/builtin_api.c` 的 `members_convert` 里
-  也没有（补全符号索引 `zanc --emit-symbols` 因此补全不出 `Convert.ToString`）。
-  公开面该住在 stdlib，别住在编译器里。
+- `object` 可能装着字符串、类或已装箱的值。按实际类型检查并分派，不能把任意对象地址交给字符串读取函数。对照静态声明和混合容器中的运行结果，覆盖不匹配和空值。
+
 ## 9. 内建数值 / 文本特判同样必须先判静态类型——`sitofp` 与 `atoi` 一样会咬人
 
 - **数值特判不能"先转再问"**：`Math.Sqrt/Sin/Cos/Tan/Log/Exp/Atan/Asin/Acos/
@@ -181,10 +171,6 @@
   "binary file matches" 而不给行号与上下文——看起来像"这个函数根本不存在"。
   根因是文件里混进了**裸 NUL（0x00）字节**，多半是手写注释时把 `\0`
   写成了真字节。
-  - 坑出处：2026-10-21 在 `src/compiler_c/irgen_call.c` 的注释
-    「无 \0 范围内的切片」里写进了真 NUL，ripgrep 随即把整个
-    `irgen_call.c` 当二进制跳过——"这个守卫写在哪个文件"直接落空，
-    一度让人以为守卫不存在。
 - **动作**：注释里要写 NUL 就写**转义** `\0`（两个字符），不要写真字节；
   怀疑文件被当二进制时用 `rg -a` / `grep -a` 复核；写完源码后顺手扫一遍
   裸 NUL 再提交。
@@ -392,7 +378,7 @@
   该证据仅覆盖这两项，不替代 UiWorkScope 或整个 Gui 批次验收。
 
 - **async native local catch 也须展开委托临时 owner**（2026-11-13 单项正式验证）：
-  `src/compiler_c/stmt/stmt_try.c` 的本地 catch 必须调用共享 EH 临时槽展开，不能因
+  本地 catch 必须调用共享 EH 临时槽展开，不能因
   已接住 callback 异常就跳过 owned 实参清理。async 的临时栈 mark 在每次 resume
   调用入口从当前线程 TLS 深度初始化；本次首次进入词法 try 时再覆盖为该处 mark。
   await 可能换线程恢复，不能把旧线程深度持久存入协程帧后继续使用。
@@ -427,7 +413,7 @@
   不以该单项通过代替批次或整个 Gui 验收。
 
 - **List.RemoveAt 的 owned 接收者须配对 own/drop，状态在索引求值后读取**（2026-11-13 正式验证）：
-  `src/compiler_c/call/call_collections.c` 的内建展开先且仅一次求值 receiver，立即用
+  集合内建展开先且仅一次求值 receiver，立即用
   `emit_intrinsic_own_recv` 登记 owned 临时接收者的 EH owner，再求值 index；完成删除后
   用 `emit_intrinsic_drop_recv` 撤槽并释放。属性 getter/调用结果返回的 +1 不能漏释放，
   借用 field/local 不能误释放；index 抛出与负数/Count 越界也须由共享 EH 协议清理。
@@ -875,11 +861,6 @@ retain 在 Make 里、release 在调用方；内联后 retain/release 自己也�
 全内联了，自举编译器 54s/1.6GB/8.3MB → 160s/4.2GB/23MB。必须恢复**原**属性交给
 代价模型。真实程序命中少（自举 17 对、gui_tabs 29 对），收益集中在 getter/属性
 链热循环；编译时间与产物大小不变。
-
-另：`selfhost_diff` 的 firebird_wire 5s 超时在机器 load 25+ 时必然抖（3s user
-→ 5–6s wall，无界空闲链版本同样超时）；先看 user 时间再下结论。owner 节点
-缓存深度改存在空闲链头节点里，少一个 thread_local（Mach-O 每次访问都是
-`_tlv_get_addr`）。
 
 ## 40. 对齐 C 先建对照基准，再逐项拆因（2026-11-24 Mac arm64 实证）
 

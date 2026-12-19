@@ -309,16 +309,7 @@
   与 `--check-leaks`，因为死块隔离区只吞不吐会导致长期运行的服务或桌面端 RSS
   无界膨胀；工程级 `strictMemory` 开关仅作用于本地非发布运行，绝不穿透覆盖发布配置。
 
-	- **AI 辅助工具链与包生态韧性（永远暴露、自动回退、缺包自愈）**：
-	  ① MCP 工具注册必须去条件化：核心工具（`zan_api_search`, `zan_lookup_symbol`,
-	  `zan_list_members`, `zan_example`）严禁因为项目目录缺少 `.zanmap` 离线文件
-	  就拒绝注册向 AI 隐藏，必须始终暴露，调用时自动向 `knowledge/` 或 SDK
-	  源码兜底；② 面向终端发布必须包含 `packages-catalog.json` 与 `pkg_*` 工具族
-	  （`pkg_list_installed`, `pkg_search`, `pkg_install`），遇到 `namespace not found`
-	  时由 AI 反向映射并自动安装，而非盲猜重写；③ 编译器内建 `zanc --api <symbol>`
-	  命令行直达查询，确保即使无 MCP 环境，AI 也能通过单行命令拿到真实类型与方法签名。
-	  坑出处：历史版本因未建 `.zanmap` 导致 MCP 工具静默全部隐藏，AI 退化为瞎猜接口；
-	  且未装扩展包时 AI 无法感知或安装已有官方包，反复重造已有基础设施。
+- **先核对 SDK 能力和包来源**。用 `zan_start_here` 与工具清单确认能力，用 `zan_api_search`、`zan_lookup_symbol` 和 `zan_list_members` 查接口。无 MCP 时查 SDK 的 `knowledge/symbols.json` 或源码。`pkg_search` 查询本地目录，`pkg_install` 从本地包或缓存复制。需要锁定版本或 GitHub 来源时用 `zan-pm`，参见 `zan-development`。
 - **原生栅格化与 Blit 裁剪必须做 64 位整数防溢出**：
   在计算目标裁剪右界和下界时，`dx + dw` 和 `dy + dh` 若直接用 32 位 `int` 相加，
   当坐标处于极端区间（如 `INT_MAX` 附近的平移或越界拖拽）会发生 signed integer
@@ -522,16 +513,9 @@
   高亮不生效的根因是"行内 style 压过 class"（实为没写那条 class 规则），
   `SetClassIn` 的 group 不含状态类会留下脏 class。
 
-- **协程入口与 `Task.Run` 静态析构竞态**：`Task.Run(AsyncFn())` 是即发即忘
-  （fire-and-forget）；从同步 `static void Main()` 调出后，主函数立刻返回并执行
-  `__zan_static_cleanup()`，把所有 `static` 字段（常量查找表、单例、零值对象）
-  释放并置空，正在后台跑的协程随后访问静态字段即空指针崩溃。需要等待协程跑完的
-  入口与探针必须声明 `static async void Main()`。
+- **入口生命周期**。只调用 `Task.Run(AsyncFn())` 就返回，后台协程可能在静态字段已释放后继续访问它们。依赖任务结果或副作用时，在入口返回前 `await AsyncFn()`。同步 `Main` 也能等待，但会阻塞当前线程，交互线程应使用异步调用链。
 
-- **容器与指针原语契约三则**：① `List<T>` 没有 `int` 容量构造器（`new List<T>(n)`
-  运行期崩溃），预分配一律 `new List<T>()` + `.Reserve(n)`；② `Queue<T>.Count()`
-  是方法而非属性（与 `List<T>.Count` 属性相反）；③ `nint` 构造器与形参不隐式接受
-  整型字面量 `0`，须显式强转 `(nint)0`。
+- **集合容量与计数**。`new List<T>(n)` 预留容量，已有列表可调用 `Reserve(n)`。`List<T>.Count` 是属性，标准库 `Queue<T>.Count()` 是方法。原生指针参数的空值可显式写成 `(nint)0`。
 
 - **无确定性 `Dispose()` 对象的异步串行化**：`AsyncRwLock` 内部创建 OS `Mutex`
   且必须显式 `Dispose()` 回收；对于没有确定性关闭生命周期的代理/会话对象，需要串行
@@ -579,7 +563,7 @@
   ② **算术溢出、浮点 NaN 与 32 位时间戳**：容量预检（`ByteBuffer.EnsureRoom`、`ZstdBuffer.Ensure`、`Tar`/`Zip.Create`）、像素矩形裁剪与步长偏移（`ImageBuffer.FillRect`/`Crop`/`Blit`）、分页偏移（`Select.Page`）和会话过期时间戳（`Sessions`/`SessionEntry.expiresAt`）必须在运算前或全程于 `long` 域校验上界；曲线/累计防回绕成 0 用饱和算术（`LongMax`）；浮点闭区间校验必须写 `!(v >= min && v <= max)` 拦截 `NaN`。
   ③ **协议/SQL/SSE 解析与序列化防线**：HTTP/2 控制帧（`SETTINGS`/`PING`/`WINDOW_UPDATE`/`RST_STREAM`/`PRIORITY`/`GOAWAY`）、MySQL 列定义/行包、Zstd 8 字节 `fcs`（防 MSB 置位变负）、TDS 累计消息体须先验载荷长度与上限再索引；`Dialect.QuoteIdentifier` 不得凭首尾字符盲信已加引号（须匹配当前方言并校验内部闭合引号均成对转义），DDL 列名走 `QueryBuilder.RequireIdent`；SSE 帧须剔除事件名 CR/LF 并按 `\r\n`/`\r`/`\n` 拆分 `data`；反射 JSON 序列化须设递归深度上限（512）防环引用栈溢出；Prometheus `Key()` 须转义标签值防撞键，累计直方图桶不可在 `Snapshot()` 二次累加。
   ④ **语言语义与句柄/队列模式**：Zan 中 `async void Foo()` 是标准可 `await` 的无返回异步签名；`JsonDoc.Parse` 返回整数节点句柄 `.root` 而非 `IDisposable`；持有 `FILE*`/OS `Mutex`/`SseSink`/`HttpResponse` 的类须实现 `IDisposable` 并在 `try/finally` 收口（`ZipWriter.Close`、`HttpFramer.Save*ToFile`、`AiStream.Pump`、`RwLock`/`TaskCompletionSource`、`Com.Create`）；有界缓冲淘汰用头索引摊还 $O(1)$ + 阈值紧凑替代 `List.RemoveAt(0)`，纯成员查重用 `HashSet<int>` 替代 `Dictionary<int, bool>`。
-  ⑤ **编译器泛型接口 `__Canon` 派发契约**：`ifc_edge_matches_inst`（`src/compiler/irgen_call_spec.c`）匹配实现泛型接口的类时，除泛型类的类型形参边外，非泛型类实现具体引用类型实参（如 `class UniqueEmailRule : IAsyncValidationRule<UserDto>` 在 `ValidationPlan<__Canon>` 内调用）同样须在 `sa->is_canon` 分支解析 `ea` 并校验 `type_is_canon_eligible`，否则运行期报 `interface dispatch has no implementation`。
+  ⑤ **泛型接口派发**。用具体类实现带引用类型实参的泛型接口，再从泛型容器调用。核对实际接口实参、方法槽及接收者，避免只处理泛型类自身的类型形参而漏掉具体实现。
 
 - **重度治理实证六则（Waves 20–22：协议/签名、加密/沙箱、并发/Dispose 与缓冲/PAL 边界）**：
   ① **对象存储与 HTTP 响应所有权**：OSS/S3/COS 请求路径须逐段 RFC 3986 编码且只编一次（`S3Client.SignRequestWithQuery` 直接复用已编码的 `RequestPath` 避免二次 `%2520` 编码），查询参数按编码后键值升序排序（SigV4 / 阿里云子资源），`PublicUrlFor` 须保留非默认端口与 pathStyle 前缀；同步提取 `HttpResponse` 的包装对象（`WechatRawResponse.FromHttp`）必须深拷贝 `headers` 列表并在 `try/finally` 释放 `HttpResponse`，避免 `Dispose()` 清空原列表导致悬空空头；下载失败应保留 `.progress` 并通过 `http.LastDownloadError()` 回传根因。
@@ -612,4 +596,3 @@
   ③ **无锁原子、托管锁与并发 Dispose 安全**：无确定性 `Dispose()` 的 SPSC 环形缓冲（`RingBuffer<T>`）可用 ARC 托管单元素 `long[1]` 搭配 `zan_atomic_int_load`/`store` 获得 C11 顺序一致内存屏障且零原生堆泄漏；`ThreadLocal<T>`/`ConcurrentQueue<T>` 等并发容器优先以 `lock (this)` + `bool disposed` 替代裸 OS `Mutex.Destroy` 杜绝析构竞态 UAF；多条带容器（`ConcurrentDictionary`）批量加锁必须使用局部快照数组并在中途抛错时逆序回滚已获取条带锁，`WeakEventManager.Raise` 须持有当前列表局部变量快照防止重入 `Purge()` 替换更短列表导致越界；超时等待（`BlockingQueue`）必须用单调钟 `Stopwatch.GetMilliseconds()` 而非墙钟；`CancellationTokenSource.CreateAfter(delayMs <= 0)` 须立即取消并在 `lock` 外释放联动回调句柄。
   ④ **文件系统、时间/时区与编码边界**：Windows 文件尺寸/时间戳的字节拼接须先强转 `long` 再移位组合（避免最高字节 `* 16777216` 有符号 32 位溢出变负）；POSIX 目录项 `d_type == DT_UNKNOWN (0)` 须回退 `stat`；`Directory.DeleteRecursive` 检查符号链接前须剥离尾斜杠；`MemoryStream` 越过 EOF seek 后写入须用 `NativeMemory.Fill` 清零空洞防暴露未初始化堆内存；`Convert.FromBase64String` 须拒绝 `(len & 3) != 0` 非法长度；`DateTime` 对 1970 年前负毫秒须用 `FloorDivL(unixMs, 1000)` 保证 `epoch * 1000 + ms == epochMs`，`ToUniversalTime` 用两趟偏移迭代消除夏令时切换边界误差；POSIX TZ `Jn` 规则在闰年且 `J >= 60` 时须 `+1` 跳过 2 月 29 日。
   ⑤ **数据库驱动、数据框与压缩/解析健壮性**：PostgreSQL/MySQL/SQLite/Redis/SQLServer 驱动须校验线协议帧长与字段计数防截断静默吞错并在失败路径回收 socket/TLS/缓冲；`Zan.DataFrame` 透视/连接/重采样/窗口算子须处理空表、缺失掩码传播与除零边界；`Zan.IO` 归档与压缩流（Zip/Tar/Gzip/Zstd/Lz4）须校验头魔数、防路径穿越与超长声明分配；`Zan.Json` 解析与补丁（JsonPatch/JsonSchema/JsonPath）须限制递归深度与非法索引；`Zan.Barcode`/`Zan.Drawing`/`Zan.Tensor` 须对零维/负步长/整数乘法溢出做前置 64 位检查。
-

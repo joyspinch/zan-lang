@@ -1,6 +1,7 @@
 # GUI 验证定式——截图还原/像素复核/实机操作
 
 > SKILL.md 主干只留收尾自查；验证的逐坑细则与截图还原流程在此。
+
 ## 验证
 
 - **延迟生命周期测试须用 `Post` 排队**：`TriggerEvent` 同步执行，验证 owner 释放后的回调应使用 `header.On.Click.Post()`；collapse 修正该测试后实际 17 项断言及正式单 case 重跑通过（50.41 秒），golden 与产品代码未为失败修改。
@@ -22,11 +23,11 @@
 - 依赖 Console 输出或 stdout golden 的 GUI 回归编译时显式加 `--subsystem console`；自动选择 Windows 子系统可能正常退出却没有 stdout，本轮样式探针已证。
 
 - **运行期守卫的错误只进 stderr，进程照样退出 0**：除零这类软错误由运行期
-  守卫打印到 stderr（并追加崩溃日志），**退出码仍是 0**——用例"绿"了，错误
-  却已经发生（设计器宿主模式窄区除零就是这么溜过去的：宿主只留下一行
+  守卫打印到 stderr（并追加 `zan_crash.log`），**退出码仍是 0**——用例"绿"了，
+  错误却已经发生（设计器宿主模式窄区除零就是这么溜过去的：宿主只留下一行
   stderr，画布照旧刷新，看着像没事）。盯这类错误要用独立门禁脚本把 stderr
-  合进输出一并判，别只比 stdout。
-- **设计器宿主模式（宿主把组件面板/属性面板挂进自己的 dock）下两栏宽度都
+  合进输出一并判（`<zan-gui>/tests/run_gui_no_runtime_error.cmake`），别只比 stdout。
+- **设计器宿主模式（宿主停靠组件面板和属性面板）下两栏宽度都
   归零**：三栏按比例压缩那句 `side * palW / sum` 的分母就是 0，编辑区一窄
   就除零。宿主模式要**整段跳过**压缩（画布照可用宽度铺满），不能靠"分母
   恒为正"的巧合——非宿主模式两栏才有固定宽度。
@@ -262,3 +263,13 @@
   SW_HIDE 会传给子进程,Zan 窗口创建即隐藏、事件循环立刻返回,症状像
   "窗口创建失败/进程秒退";这次被它带偏,顺着去查机器环境半小时。直接
   `Start-Process exe` 本体,要静默就最小化到任务栏。
+
+- **离屏像素用例与开合动效（2026-12 起）**：弹层（popover/datepicker/colorpicker/select/`.menu-pop`）、
+  `card.modal-surface`、`panel.drawer-surface.from-*`、`message` 轻提示带 CSS 入场关键帧（150–240ms，
+  不透明度从 0 起），Tooltip 120ms 淡入、CollapseItem 200ms 高度展开、Input 光标 530ms 闪烁。
+  冻结时钟后**打开当帧取样会拿到透明/未展开**：要么 `FreezeAnimClock(t + 400)` 再渲一帧，要么只验几何时
+  `app.reducedMotion = true`（一律直接落终态、光标常亮）。逐帧断言中间帧的写法见
+  `<zan-gui>/tests/gui/overlay_motion_test.zan`、`<zan-gui>/tests/gui/visual_transitions_test.zan`。
+- **控件样式类型看 `StyleType()`，不是构造参数**：`base("message")` / `InitControl(n)` 的字符串是控件
+  `name`；样式选择器类型名来自 `StyleType()`（默认取类名小写）。自定义 Control 想吃 `message {}` 规则
+  必须 `override string StyleType() { return "message"; }`，否则 `Box(app).bg == 0`、表面什么都不画。

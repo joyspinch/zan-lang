@@ -7,6 +7,10 @@ description: 用 Zan 直接做 3D 程序化建模、参数化道具、模块建�
 
 把模型做成可复用的 Zan 生成函数。优先沿用项目的网格类型、资产加载和预览入口。规则形体可直接生成并交给游戏使用，无需安装 Blender 或中转 GLB。已有角色骨架、复杂曲面或指定交换格式时，先查目标管线能保留哪些信息。
 
+多部件道具、曲面外壳或 Sculta 风格管线可用 `zan-model` 的 `.pipe` 子集。工具可用时先 `zan-model inspect item.pipe`，用 `zan-model studio item.pipe item.png 28 54` 检查透视，再用 `zan-model verify item.pipe <X> <Y> <Z> <容差>` 核对外包尺寸。局部间隙、贴图和粗糙度另在目标渲染器检查。源码仓示例见 `tools/zan-model/README.md`。
+
+预览与游戏共用 `.pipe`。确认 `Zan.Game.Render3D.Modeling.ModelPipe.Evaluate(source, colors, materials)` 可用后，传入两个独立的空 `List<int>`，按部件读取颜色和材质槽，−1 表示未指定。`rounded` 生成圆角箱，`material` 分配槽。宿主映射贴图，`IndustrialAssembly.PlaceUv` 保留手工 UV，`Place` 使用世界投影。MCP 网格快照使用网格 JSON，先转换几何。
+
 参数化几何优先查 `Zan.Modeling.Shapes` 的平倒角箱、轮廓拉伸、旋转成型和扫掠管。验证和预览用 `zan_model_validate`、`zan_model_snapshot` 读取 `MeshDocument.Encode` 生成的文件。未提供这些工具时直接用 `MeshInspector.Check` 和 `ModelPreview.Render`。接口、支持范围和示例命令见 [网格与预览](references/mesh.md)。
 
 工业建筑、装卸区和货架先查 `Zan.Modeling.Industrial`。组件包络、开洞、米制 UV 和 GPU 材质接法见 [工业构件与材质](references/industrial.md)。独立项目自带素材和来源记录，避免生成脚本或运行时依赖另一个游戏目录。

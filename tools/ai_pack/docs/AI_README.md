@@ -28,7 +28,7 @@
 
 ```
 AGENTS.md            AI 在 Zan 项目里必须守的规矩（短，先读它）
-.agents\skills\      三个技能（见 §4）
+.agents\skills\      随 SDK 安装的技能和附册（见 §4）
 .mcp.json            Claude Code 等大多数客户端
 .cursor\mcp.json     Cursor
 .vscode\mcp.json     VS Code / Copilot
@@ -54,7 +54,7 @@ AGENTS.md            AI 在 Zan 项目里必须守的规矩（短，先读它）
 | 验证——说完要能证 | `zan_compile`（编译一个片段，返回结构化诊断）、`zan_build_project`（编译整个工程）、`zan_gui_snapshot`（GUI 全景快照与排版约束诊断） |
 | 控件规格与示例 | `zan_example`（可编译的官方示例，带目录）、`zan_control_schema`（控件 PropSpec 目录：schema + Props/Events 规格） |
 | 文件与检索 | `list_dir` `read_file` `write_file` `edit_file` `search_text` `find_files` `run_command`、`mkdir`/`move_path`/`copy_path`/`delete_path`/`stat_path` |
-| 扩展包生态管理 | `pkg_list_installed`（查看项目已装包）、`pkg_search`（搜官方扩展包池）、`pkg_install`（自愈安装扩展包）、`pkg_info`（扩展包元数据详情） |
+| 扩展包生态管理 | `pkg_list_installed`（查看项目已装包）、`pkg_search`（查本地目录或索引）、`pkg_install`（从本地复制包，GitHub 依赖及锁文件用 `zan-pm`）、`pkg_info`（扩展包元数据详情） |
 | 索引维护 | `zan_refresh_index`（加过控制器/实体后重建语义索引）、`zan_refresh_knowledge`（重建 gallery） |
 | 技能 | `skills_list`（名字+一行摘要）、`skill_read`（读选中那一个的正文） |
 
@@ -63,13 +63,19 @@ AGENTS.md            AI 在 Zan 项目里必须守的规矩（短，先读它）
 
 ## 4. Skills（按需读一个，别全读）
 
-`skills_list` 只给名字和一行摘要，`skill_read(name)` 才取正文——省上下文。
+用 `skills_list` 查看当前可见的技能，再用 `skill_read(name)` 取正文。需要附册时传入相对技能目录的 `file`。
 
 | 技能 | 什么时候读 |
 | --- | --- |
 | `zan-development` | 任何写/改 Zan 代码的任务：固定流程 定位→查 API→改→编译→运行 |
 | `zan-debugging` | 编译失败、运行不对、内存可疑：诊断分层排查 + ARC 泄漏报告 + LSP/DAP |
 | `zan-mcp` | 接 MCP 客户端、MCP 行为异常、或要部署共享 HTTP 服务器 |
+| `zan-dev-standards`、`zan-workflow` | 编码约定、定向验证与版本协作 |
+| `gui-design`、`web-design`、`interaction-design` | 桌面控件、浏览器页面与交互状态 |
+| `game-dev`、`zan-modeling` | 游戏循环、HUD 和三维资产 |
+| `server-dev-standards`、`server-db-design`、`data-modeling` | 服务端、数据库与领域模型 |
+| `app-migration`、`zan-compiler-internals` | 应用迁移或工具链源码维护 |
+| `product-quality`、`quality-assurance`、`performance-engineering` | 需求完整性、回归证据与性能基准 |
 
 位置：模板在 SDK 的 `ai\skills\`，`--init-agent` 后进项目的 `.agents\skills\`。
 
@@ -80,9 +86,9 @@ AGENTS.md            AI 在 Zan 项目里必须守的规矩（短，先读它）
 
 | 文件 | 内容 | 谁在用 |
 | --- | --- | --- |
-| `symbols.json` | 标准库全量符号索引（名字/签名/文件：行/摘要） | `zan_api_search`、`zanc --api` |
+| `symbols.json` | 标准库全量符号索引（名字/签名/文件：行/摘要） | `zan_api_search` 或直接检索索引 |
 | `gallery.json` | 金标示例目录 | `zan_example` |
-| `packages-catalog.json` | 官方扩展包元数据索引（命名空间反查与生态清单） | `pkg_search`、`pkg_install` |
+| `packages-catalog.json` | 官方扩展包元数据索引（命名空间反查与生态清单） | `pkg_search` |
 | `examples-catalog.json` | 示例与模板特征索引（代码模式参考） | 示例发现工具 |
 | `controls.json` | 控件 PropSpec 目录与设计器规格 | `zan_control_schema`、GUI designer |
 

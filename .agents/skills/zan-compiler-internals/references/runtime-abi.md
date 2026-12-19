@@ -1,15 +1,10 @@
 # 运行时数据布局与 ARC 内存模型契约
 
-## 1. 内建 Dict 内存布局契约
+## 1. 字典存储与删除
 
-- **8 字段数据布局**：
-  `{i64 count, i64 capacity, i8** keys, i64* values, i64* index, i64 index_capacity, i64 indexed_count, ...}`。
-  - `keys` 和 `values` 是保持插入顺序的并行缓冲区。枚举顺序和 ARC 内存释放顺序均依赖此顺序。
-  - `index` 是开地址哈希索引表（存储 entry + 1，0 表示空槽位），由 `__zan_dict_find` 惰性重建。重建判据为 `indexed_count != count` 或 `index_capacity == 0`。
-- **Remove 操作严格保插入序**：
-  移除元素时严禁使用 swap-remove（将末项搬移至空位），否则会破坏遍历顺序并违反语义规范。正确做法是使用 memmove 整体向前搬移空位之上的所有条目，并将索引表整体置为失效（`indexed_count = 0`），由下一次查找触发重建。
-- **尾部槽位清零**：
-  在容量收缩或移除元素后，尾部槽位必须清零（memset 为 NULL/0），防止 ARC 遍历时访问到脏指针。
+- 核对当前编译器 `src/compiler/Driver/BuiltinPrelude.Collections.zan` 中的 `Dictionary<TKey, TValue>`。`buckets` 用于探测，`entries` 存放带哈希、键和值的 `DictionarySlot`。`count` 是有效项数，`entryEnd` 是遍历上界。两者之间可能有空槽。
+- `Remove` 将桶标记为已删除，递增 `tombstones`，将对应槽的 `Hash` 置为负值并清除键和值，收缩尾部无效区间，更新计数与版本。保留其他有效条目的相对顺序。验证中间删除、尾部删除、冲突键查找、重新插入、压缩和引用释放。
+- `Keys` 和 `Values` 跳过无效槽，各自生成新的列表。验证清空或重排这些列表后原字典仍可查到正确的值。引用类型元素仍指向原对象。
 
 ## 2. ARC 所有权与借用契约
 
@@ -143,49 +138,13 @@
   竞态只在 4 worker 长测暴露。最终 Clang 18 的 TSan、ASan/UBSan 与普通版本均按
   2/4 workers、1000×512、每进程 600 秒 watchdog 通过，保留丢失、重复和重入检查。
 
-## 7. 宿主 Task.Run action：取消也须在 DONE 发布前释放 owner（2026-11-11 已验证）
+## 7. Task.Run 的完成与所有权
 
-- **所有完成分支先清 owner，再发布完成**：`src/compiler_c/irgen_call_async.c`
-  的 `get_task_action_step_fn` 曾只在 invoke 返回后释放委托；entry 的取消分支
-  直接进入 done，跳过释放。把 load delegate → 清空帧槽 → release 统一放到
-  done 出口，早于 release-order 的 DONE=1、join 通知及 awaiter 唤醒。
-  正常返回、内部 catch 返回、执行前取消均只释放一次；cleanup 回调仍保留
-  load → 清槽 → release，读取 null 时为空操作。
-- **self-reaper 不等于 action cleanup**：`get_co_reap_fn`
-  （`src/compiler_c/generics/generic_str.c`）处理帧异常 owner、注销活表、取消延迟并
-  释放帧，不调用 action 的 ASYNC_FRAME_CLEANUP 回调。不能指望它补释放委托。
-  原取消路径既漏 owner，又允许 Wait 在 owner 尚未释放时观察 DONE 返回；
-  不应只解释成“稍后 cleanup 的 race”，也不能靠修改 observer 预期掩盖。
-- **Wait 的 acquire 必须对应完成前的清理**：`emit_task_member` 通过
-  `get_co_isdone_fn` acquire 读取 DONE；结果无关的 Wait 只观察完成，不负责释放
-  action 帧。把清理留在 DONE 之后或异步 reaper 中，不能保证 Wait 后的弱引用观察。
-- **验证证据与范围**：主会话报告原自然方法组 fixture
-  `tests/conformance/task_action_owner.zan` 原样运行 8 次通过，正式 case 通过
-  （3.21 秒）；保留 `.out`，取消后 observer 仍预期 false。该证据覆盖正常、
-  内部 catch、取消，不证明外逸异常清理、重复使用旧句柄或跨 worker 帧回收已闭合。
+检查正常返回、内部捕获和调用前取消。先释放任务持有的委托并清槽，再发布完成、通知等待者。完成后的帧回收不能代替完成前的资源清理。用 `tests/conformance/task_action_owner.zan` 检查取消后弱引用观察结果。
 
-## 8. action 外逸异常边界：已有契约与未验证范围（2026-11-11 只读核实）
+## 8. 异常交接
 
-- **worker 上未处理的 native 异常按现有机制终止进程**：
-  `src/compiler_c/emit/emit_main.c` 安装 `__zan_eh_terminate`，调用 unhandled hook、
-  报告异常并 exit(1)。`src/runtime_c/io/rt_io_co_sched.c` 的 worker thunk/step
-  调用外没有语言异常 catch guard；正常返回后的 `__zan_eh_release` 不是异常 guard。
-  GUI 的 `zan__guard_call` 不是 coroutine worker 的语言 EH 边界。
-- **不要把 async 帧异常协议推导成 action 故障存储协议**：
-  `emit_async_exc_epilogue` 把异常值、类型、ownership 移入帧，
-  `emit_async_check_sub_exc` 在 await 路径取回传播；当前 action step 未接入。
-  `docs/STDLIB.md` 明确无结果 Task.Wait 只观察完成、detached handle 无异常交接。
-  不新增 Wait 重抛，也不默认捕获 action 异常写入 Task 后让 worker 继续运行。
-- **同线程栈传播不是跨线程回提交者**：同步泵执行 action 时可能命中当前线程
-  外层 handler；worker 异常不能回到提交线程 handler。当前 host 使用 native
-  landing pad，不套用 selfhost 的 setjmp/longjmp 设计。
-- **尚未修复或验证**：action 外逸会绕过普通 done；EH temporary
-  `emit_eh_tmp_push_slot(..., ZAN_EH_SLOT_DLG)` 登记的是委托值，不是帧槽地址，
-  push 不 retain、pop 不 release，unwind 只清登记项后释放，不清帧 owner 或完成帧。
-  单加 push/pop 不能闭合；cleanup-only landing pad 在无 handler 的 native
-  异常上也不能保证 terminate 前执行。保证终止前清理需要明确的 native 终止边界；
-  若让异常穿过 co_run 后继续执行，还须处理其被跳过的 worker/sched 状态恢复。
-  这些均为只读设计边界，不能记作已修、运行验证通过或零泄漏保证。
+区分同步调用失败、任务的故障存储以及等待处的重抛。按实际调用和等待方式检查实现，核对 `src/compiler/Codegen/AsyncCodegen.zan`、`src/compiler/Codegen/EhCodegen.zan` 和运行时。测试跨挂起的异常类型、finally 次数和资源释放，单独验证无等待者时的行为。
 
 ## 9. Gate 的登记到挂起间隙必须保持每个等待者的身份与所有权
 
@@ -254,7 +213,7 @@
 - **AppUpdate 的 chmod fixture 要落在有真实权限语义的文件系统**：POSIX
   可执行位断言使用原生文件系统（如 `/tmp` 所在 ext4）；WSL DrvFS 未启用
   metadata 时不能建立 chmod/exec-bit 语义，不能据此判更新器权限逻辑正确或错误。
-- **进程中断 fixture 用 `_exit`**：`tests/conformance/app_update.zan` 模拟中断时
+- **进程中断 fixture 用 `_exit`**：`<zan-appupdate>/tests/conformance/app_update.zan` 模拟中断时
   需跳过回滚、解锁与 native atexit 泄漏钩子；`exit` 会执行正常退出处理，
   把故意遗留的进程状态报告为泄漏，改变 fixture 要模拟的边界。
 - **根因结论与最终验证分开记账**：以上记录已核实的机制与验证要求；待完成的
@@ -421,7 +380,7 @@ asyncchain（2M 次 await 一个不挂起的 `Step`）3.3 s 墙钟 / 5.3 s sys �
 - **借来的异常不能跨 finally**：`try { throw E; } finally { ... }` 的 finally 里若再抛 F，
   `pending_set(F)` 会 release 掉 E；若 E 的指针还挂在 MIR 局部变量上（编译器按 borrowed 用），
   后续对 E 的 `retain` 就打在已释放对象上 → `[zan-rt] guard (arc-guard): retain on freed object`
-  + 0xC0000005。Stage0 走 SJLJ、异常由栈帧持有，所以同源码在 Stage0 正常。
+  + 0xC0000005。
 - **跨 finally 必须自持保活份**：编译器在进 finally 前 `retain` 一份；finally 正常结束时按
   「先 `eh_set_current` 把异常交还运行时槽、再 `release` 保活份」的顺序归还——顺序反了对象
   会在两者之间析构。
@@ -436,14 +395,11 @@ asyncchain（2M 次 await 一个不挂起的 `Step`）3.3 s 墙钟 / 5.3 s sys �
 `--emit ll` 确认 `zan_eh_current_set` 真的进了 IR（MIR 有、IR 没有 = 被优化掉了）。
 回归用例：`tests/conformance/sync_catch_cleanup_finally.zan`；差分门 `scripts/zanc2_diff_gate.py`。
 
-**已知缺口**：catch 体抛出时，作用域清理（catch 局部变量的 release）落在已终结块被丢弃 →
-每个这类用例漏 1 个对象（Stage0 SJLJ 无此泄漏）。属 EH 所有权建模缺口，待立项。
+补测 catch 内重新抛出时的局部变量释放，检查 MIR 的终结块、异常出口和运行时泄漏报告。
 
-## wasm32（ILP32）指针宽度契约（zanc2，2026-12）
+## wasm32 指针宽度
 
-zanc2 编 wasm32 时运行时总是从源码编入（`--runtime-from-source` 对 wasm 强制，WASI 子集见
-`RuntimeLocator.CollectWasmRuntimeSources`），链接走 `toolchain/wasm32` 的 crt1.o + wasi-libc。
-在 64 位上「碰巧对」的写法到 4 字节指针全会坏，且多数不报错、只在运行期 trap 或静默错值：
+核对实际运行时来源和目标 sysroot。区分 WASI 命令和浏览器 DOM 生命周期，再查以下指针宽度问题。
 
 - **VTable 记录**是 LLVM 自然对齐的结构体 `{i64, ptr, i64, ptr, ptr×4, [N×ptr]}`：[+32]/[+40]/
   [+48]/[+56]/[+64+slot×8] 只在 64 位成立（wasm 是 +28/+32/+36/+40/+44+slot×4）。codegen 一律

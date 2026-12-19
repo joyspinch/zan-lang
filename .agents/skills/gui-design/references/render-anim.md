@@ -65,7 +65,7 @@
 - **半透明量程 0–255**:`Chart.WithAlpha` 直写 alpha 字节,传 256 会整型
   溢出成全透明——画了但看不见,极难排查。
 - **验证仪式**:离屏 `new Canvas(w, h)` + `GetPixel` 统计"纯色直贴纯背景"
-  的硬相接对数做阈值断言(仓库范式 `tests/gui/chart_fillaa_test.zan`、
+  的硬相接对数做阈值断言(仓库范式 `<zan-gui-charts>/tests/gui/chart_fillaa_test.zan`、
   `chart_stackedarea_aa_test.zan`:同一图形整数实现 56/152 处硬相接,
   亚像素实现 0/4);肉眼收尾用 PrintWindow 截图放大 6× 看角与斜边。
 
@@ -141,7 +141,7 @@
   也记真实像素，旧corner未计fill/blend，不能声称分类严格等额搬账。mixed rectangle不伪造
   单面积top；区间去重top不是首帧分项。融合blur/fill/sheen仅省遍历时，逐层floor与混合仍须计入。
   判定器：initial_shape_fill_test全source/destination alpha、隐藏RGB、AA/clip、真实计数及
-  multi/shadow/partial/ellipse回退、多DPI。前轮E2004编译红保留；测试按既有模式放namespace Gui
+  multi/shadow/partial/ellipse回退、多DPI。前轮E2004编译红保留；测试按现有包声明选择命名空间
   访问internal，禁止扩大生产public API。2026-11-16正式PASS110.30s，同轮4/4，日志
   targeted-20261116-011717.log（SHA256 cb45ad7ae3fc3a7fde49d364092673b51731c2f7954190089a4d96b527c00088）。
   PowerShell GUI exe探针需console或可靠等待/输出；正式run_case.cmake同步execute_process捕获stdout，

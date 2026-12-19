@@ -33,7 +33,7 @@ Zan.Game 的世界渲染属于游戏引擎，按其世界/视口渲染契约执�
 ### 内容、事件与模型
 
 - **Children 集合必须维护真实父链（2026-11-12 实证）**：自然嵌套 `new Row() { Children = { new Column() { Children = { input } } } }` 通过 getter 返回的集合逐项 `Add`，不会调用属性 setter；返回裸 `List<Control>` 会绕过 adoption，导致 parent/App 链断裂和输入捕获无法退休。`Control.Children` 现为 getter-only、缓存的 `ControlChildren` 门面，提供 Count、只读索引、Add/Remove/Clear 与 foreach；不再使用 `ChildrenCollection` 或向 Children 赋 List，Row/Column 的 `Children(List<Control>)` fluent 方法保留。业务结构修改走门面或 Control 的树方法，不直接改 backing `children`。
-- **移除、重挂先退休旧宿主输入**：共享 `Control.Remove` 在仍有旧父链时调用 `ReleaseInputSubtree`，再重查索引和父归属后摘除；Clear 用快照逐项 Remove，跨父/跨 App adoption 同样经过旧父 Remove。取消回调若已把节点挂到第三父或请求目标父，外层 Add/With/InsertAt 尊重新归属，不能重复追加或强抢。门面弱引用 owner，owner 释放后 Count=0、Add/Remove/Clear 无害，枚举快照仅持有子项；不得让门面或 enumerator 保活 owner。回归 `tests/gui/control_children_lifecycle_test.zan` 已以真实 offscreen 输入、嵌套初始化器、焦点/捕获退休、取消重入重挂及 weak 生命周期通过 strict/golden/leak/guard。
+- **移除、重挂先退休旧宿主输入**：共享 `Control.Remove` 在仍有旧父链时调用 `ReleaseInputSubtree`，再重查索引和父归属后摘除；Clear 用快照逐项 Remove，跨父/跨 App adoption 同样经过旧父 Remove。取消回调若已把节点挂到第三父或请求目标父，外层 Add/With/InsertAt 尊重新归属，不能重复追加或强抢。门面弱引用 owner，owner 释放后 Count=0、Add/Remove/Clear 无害，枚举快照仅持有子项；不得让门面或 enumerator 保活 owner。回归 `<zan-gui>/tests/gui/control_children_lifecycle_test.zan` 已以真实 offscreen 输入、嵌套初始化器、焦点/捕获退休、取消重入重挂及 weak 生命周期通过 strict/golden/leak/guard。
 
 - 文档声明结构、样式与事件名，code-behind 管状态和事件响应。
   优先用正典语义标签与 `zan-*` 控件标签；具体映射以

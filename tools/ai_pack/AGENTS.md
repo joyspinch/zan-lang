@@ -21,9 +21,7 @@ are spawned by the client, not run by hand. Until it is connected, work from
 
 ## 0a. Read once, precisely, then edit
 
-The expensive habit is not writing the wrong code, it is reading the same code
-four times. A tool result stays true until you change it, so treat every read as
-permanent knowledge:
+Use search and small source windows to locate the actual implementation. Refresh the relevant lines when concurrent edits or stale indexes may have changed them.
 
 1. `search_text("Foo.Bar")` → `path:line`. Do not open files to look for it.
 2. `read_file(path, from_line, max_lines)` → one numbered window around that
@@ -78,15 +76,12 @@ Zan is not C#, and looking similar is exactly the trap. Before you write a call
 you have not personally verified in this project:
 
 * `zan_api_search("Http.Post")` → exact signature, file, line.
-* `pkg_search("Data")` / `pkg_install("Zan.Data")` → when a namespace is missing
-  (e.g. `unknown namespace 'System.Data'`), search the official ecosystem and
-  install the package into `.zan-packages/` instead of rewriting or working around it.
+* Check the exact namespace declaration and the project manifest. `pkg_search` searches the local SDK catalog. `pkg_install` only copies a local package. For a locked project use `zan-pm install --frozen` and `zan-pm verify`. For a new dependency verify the author and source, then follow `zan-development` to add it and review `zan.lock`.
 * `zan_example("<topic>")` → a shipped, build-verified program to copy from
   (call it with no topic for the catalog).
 * Still unsure? `zan_compile` a five-line snippet and read the diagnostic.
 
-Without MCP, use `<ZAN_SDK>/toolchain/zanc --api <symbol>` to query signatures
-directly from the terminal.
+Without MCP, check `<ZAN_SDK>/knowledge/symbols.json` or the installed source and compile a small probe.
 
 Inventing a method or package that "should" exist is the single most expensive
 mistake in this language: it compiles in your head and nowhere else.
@@ -114,15 +109,14 @@ Say what you actually ran. "Should work" is not a result.
 
 * Static types, C#-like syntax, **ARC** memory management — no GC, no manual
   `free`. Cycles need care, not a collector.
-* `async`/`await` with a real scheduler; `await` only inside `async` members.
+* `async`/`await` with a real scheduler; synchronous methods can also wait with `await`. Keep blocking waits off the UI thread.
 * A member is reached through its class: `McpServer.Helper(...)`, not a bare
   `Helper(...)`, for static members of the enclosing class.
 * Nullability is checked: calling a member on something that may be null is an
   error. Store it, test it, then use it.
 * `#if WINDOWS` / `#else` selects platform code; `[DllImport("crt")]` binds a
   native symbol.
-* One compilation entry pulls in what it uses; `--auto-stdlib` finds the
-  standard library shipped next to the compiler.
+* Use the project's build command for multiple source files. `--auto-stdlib` handles library discovery. Import each required namespace explicitly, including subnamespaces.
 
 ## 4. Configuration is not code
 

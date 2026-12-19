@@ -162,7 +162,7 @@
 
 - **百分比尺寸(宽/高)**:`width:50%`/`height:50%`
   (样式表与内联 alike)对**流内块**按包含块解析,Chrome 逐盒 0px
-  (oracle `tests/weboracle/pct.json`)。语义边界(都实测过):
+  (oracle `<zan-gui>/tests/weboracle/pct.json`)。语义边界(都实测过):
   ① 包含块必须**定尺寸**——父块 `width/height` 声明(px 或 %,% 一路
   向上解析到定尺寸祖先);② 容器 auto 高(按内容补齐)里子项 % 高
   按 auto 回落测量偏好,不是 0(浏览器同款,别指望 % 高撑开 auto

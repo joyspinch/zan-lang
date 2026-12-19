@@ -9,8 +9,7 @@ description: The fixed workflow for Zan coding tasks — orient, look the API up
 
 MCP connected: `zan_start_here` → layout, entry point, build/test commands,
 which optional tools this installation actually has.
-No MCP: read `AGENTS.md` and `docs/AI_ONBOARDING.md` at the SDK root
-(in this repo: `tools/ai_pack/docs/AI_ONBOARDING.md`).
+No MCP: follow the project instructions and `<ZAN_SDK>/ai/docs/AI_ONBOARDING.md`.
 
 For 3D reconstruction from reference images, use the [Zan reference modeling workflow](../zan-modeling/references/reference-fit.md) before generating geometry.
 
@@ -21,17 +20,7 @@ For 3D reconstruction from reference images, use the [Zan reference modeling wor
 * `read_file(path, from_line, max_lines)` — the numbered window around that
   line, not the file. (`offset`/`limit` reads bytes, for binaries.)
 
-Reading a whole tree "to understand the project" is what `zan_start_here` and
-the symbol index exist to replace — and reading the same window twice is worse
-still: a tool result stays true until you change it, so use the one you have
-instead of asking again.
-
-* **搜不到 ≠ 不存在**：`src/compiler/irgen_*.c` 其实是 `#include` 进 `irgen.c`
-  的同一翻译单元（便于共用 `static` 辅助函数），文件里带 NUL 字节，
-  ripgrep 系工具会当二进制**整文件跳过**（只提示 "stopped searching binary
-  file"）。搜编译器内部实现时改用 `Select-String -Path <glob>`（PowerShell）
-  或 `grep -a`。另外 `irgen_call.c` 里的 `AddRange` / `Reserve` 等 List 内建
-  降级都在 `irgen_call.c`，不在 `irgen.c`。
+Use the index to locate the relevant code. Verify the declaration when versions, build flags or concurrent edits could have changed the result.
 
 * **事务持久化需按依赖顺序同步，重命名可见不等于屏障成功**：写并关闭临时文件
   → 文件同步 → 重命名 → 父目录同步；跨目录重命名同步源/目标目录。恢复快照、
@@ -62,8 +51,14 @@ zan_example("server-mvc")            → files of one of them, verbatim
 Copy the shape from an example; adapt names, not structure. Guessing a
 signature that "should" exist is the top cause of a broken build here.
 
-Without MCP the same index is a file: `knowledge/symbols.json` next to the SDK
-(one JSON record per line: name, kind, file, line, sig) — grep it.
+Without MCP, check `knowledge/symbols.json` in the SDK when available, then verify the signature against the installed source or a small compile probe.
+
+### Resolve a missing package
+
+1. Check the exact `namespace` declaration, target conditions and dependency manifest. `using Zan.Net.Http.Simple;` imports that namespace only. A parent import does not include descendants.
+2. For an existing lock, run `zan-pm install --frozen` and `zan-pm verify` in the project. Keep local changes out of `.zan-packages/` before restoring.
+3. For a new dependency, verify the author and source first. For example, `zan-pm add Zan.Xml "^1.0.0" --source "github:joyspinch/zan-xml#main"` writes the manifest. Run `zan-pm install` and `zan-pm verify`, then review the manifest and `zan.lock` together. A branch can move. The lock records the resolved commit and content digest.
+4. For an intentional project-wide upgrade, preview with `zan-pm outdated`, run `zan-pm update --all`, verify and test the resulting lock. Edit package source in its development repository.
 
 ## 3. Language facts that decide whether it compiles
 
@@ -80,8 +75,14 @@ Without MCP the same index is a file: `knowledge/symbols.json` next to the SDK
   from `ExternalTarget`, use `RequestPath()` because `Query()` already
   includes the leading `?`. Read borrowed response headers before consuming
   or reusing the receive buffer.
+* Import `Zan.Net.Http.Typed` for `await Http.GetJsonAsync<T>(url)` and
+  `await Http.PostJsonAsync<TRequest, TResponse>(url, data)`. The typed entry
+  point includes the text helpers and checks for HTTP success before decoding.
+* `using Zan.Configuration;` supports `config.GetSection("App").Get<Settings>()`
+  and `Config.Load<Settings>(path, "App")`. Bind public fields and use
+  `[Required]` for keys that must exist.
 * Platform-specific code: `#if WINDOWS` / `#else`; native symbols via
-  `[DllImport("crt", EntryPoint = "...")]`.
+  `[DllImport("crt", EntryPoint = "...")]`. See [native callbacks and host startup](references/native-interop.md) for platform integration.
 * Strings concatenate with `+`; `Convert.ToString(n)` for numbers.
 
 The full fact list — cast/`is` semantics, generics, strings, collections,
@@ -111,9 +112,9 @@ zan_compile(content)           # one snippet in an isolated dir
 Direct:
 
 ```
-build/zanc.exe <entry.zan> --auto-stdlib -o build/app
-build/zanc.exe <entry.zan> --auto-stdlib --publish -o app   # release
-build/zanc.exe <entry.zan> --auto-stdlib --check-leaks -o build/app
+<ZAN_SDK>/toolchain/zanc <entry.zan> --auto-stdlib -o build/app
+<ZAN_SDK>/toolchain/zanc <entry.zan> --auto-stdlib --publish -o build/app   # release
+<ZAN_SDK>/toolchain/zanc <entry.zan> --auto-stdlib --check-leaks -o build/app
 ```
 
 **多文件项目必须枚举全部 .zan 源**（实证）：`--auto-stdlib` 只自动
@@ -128,198 +129,19 @@ down: later errors are usually fallout.
 
 ## 6. Run / test
 
-`run_command("build/app")`, or the project's own test entry point if it has one
-(`zan_start_here` reports it when present). In the SDK repo itself the tiers are
-`scripts/test.ps1 smoke | standard | full` — take the smallest tier that covers
-the change.
+Run the actual executable or the project's test entry point. Record the exit status, output and observable behavior. Check stderr for leak diagnostics even after exit code zero. Give each probe a distinct output path and confirm the run used the intended build.
 
-**ctest green ≠ 当前工作区已验证**（实证）：conformance 用例的
-`run_case.cmake` 有 up-to-date check——STDLIB_STAMP 不变就复用旧 exe 直接
-回放，工作区**未提交**的 stdlib 改动不碰 stamp，于是出现"ctest passed 但
-同一源文件手编失败"的假绿。多会话并行的仓库里，凡结论依赖"刚改过的东西
-过没过"，必须手编直跑（`build/zanc.exe <case>.zan --auto-stdlib -o
-_scratch/x.exe && _scratch/x.exe`）当真值，ctest 只当台账。
-
-**同一个 OUT_EXE 连跑多个用例 = 比对的是上一个用例的程序**（实证）：手工调
-`tests/run_case.cmake` 批量回归时，若多个用例共用 `-DOUT_EXE=<同一个路径>`，
-up-to-date check 只看「产物比 SRC 新」——SRC 更旧就**直接复用上一个用例编出来的
-exe**，于是 A 用例的输出被拿去和 B 用例的 golden 比，报出与 A 毫无关系的
-"output mismatch"。每个用例必须用**各自的 exe 路径**（ctest 里是
-`conf_<name>.exe`，天然唯一），并且批量跑之前先把旧 exe 删掉。
-
-**stdout 抓不到 ≠ 程序没输出**（实证，Windows）：Zan 程序在**有控制台**时
-直接写控制台，PowerShell 的 `> file` 与 `$out = & exe` 都抓不到——重定向
-文件 0 字节，终端却打出了字（未改动的 conformance 用例同样如此）。要比对
-输出必须走 `tests/run_case.cmake`（cmake `execute_process` 用管道，子进程
-无控制台，捕获正常）或直接 `ctest -R <case>`；拿 PowerShell 重定向判"用例
-没输出"会把通过判成失败。**生成 golden 也只能走这条路**：PowerShell 写文件
-拿到的是 0 字节，得用一段 `cmake -P` 脚本 `execute_process(... OUTPUT_VARIABLE
-...)` 捕获后再 `file(WRITE ...)` 落盘（harness 自己就是这么比对的）。
+For SDK projects use the project’s own test runner. Package regression suites live in their development repositories.
 
 **`System.Threading.Timer` 构造后不自启**（实证）：`new Timer(50, cb)`
 只是注册，必须再调 `t.Start`，否则共享泵根本不投 tick——全程无任何报错，
 依赖它的轮询/消息泵整个静默失效（gui-webapp 模板的桥消息泵就因此死过，
 前端 RPC 与窗口控制全无响应）。构造后紧跟 Start，并实跑验证回调确实在触发。
 
-## 浏览器静态网页发布
+## 7. Choose the UI path
 
-单个声明式 `Form` 可用 `zanc Counter.zan --auto-stdlib --target web --publish -o dist/web`。
-从项目目录调用 SDK 的 `toolchain/zanc`。浏览器先显示 HTML/CSS，再由 WASM 接管 `bind` 和 `@click`。
-`bind` 先于同一输入事件的方法执行，事件结束后按字段增量同步。`<ul :items="notes"></ul>` 或 `ol`
-绑定已初始化的 `List<string>`，按下标更新纯文本行。`Form.GetText(url, this.OnReply)` 异步 GET，
-回调 `void OnReply(int status, string body)` 按完成顺序执行，处理非 2xx 及状态 0 的网络错误。
-`async void` 事件或 `OnLoad` 中用 `WebReply reply = await Form.SendAsync(request)`，避免同步等待。
-`new WebRequest(url)` 每次新建，可调 `Header`、`Json`（POST），设置 `TimeoutMs`，调用 `Cancel()`。
-取消返回 -1，超时返回 -2。`<template data-for="books" data-key="Id"><li :text="Title"></li></template>`
-绑定 `List<Book>`，每行一个根元素，主键稳定且唯一。行内事件传主键，`:if` 插入或移除节点。
-发布器为 CSS、JS、WASM 和常规 `assets/` 引用加内容版本，CDN 缓存键须保留完整查询串。
-静态多页签用 `<a href="#/orders">` 和 `data-route="/orders"`，`*` 兜底。`OnRoute(string route)`
-收到含查询串的路径，`Form.Navigate("/orders?open=1")` 写入历史。见 `templates/web/web-orders/README.md` 或 `zan_example` 的 `web-orders` 主题。
-`--publish` 另生成四个 `.gz` 副本。保留原文件，按 `Accept-Encoding` 协商并返回 `Content-Encoding: gzip`
-和 `Vary: Accept-Encoding`。`.wasm` 使用 `application/wasm` 以启用流式实例化。
-可复用组件见 `examples/web_components/README.md`（`zan_example` 主题 `web-components`）。先用
-`--target web --publish --web-component book-tracker -o build/tracker` 编译 `WebComponent` 和 HTML 片段，
-再为父页面加 `--web-module build/tracker`，多个目录可重复传入。部署父页面输出目录，保留 `modules/`。
-`param-step="5"` 和 `:param-title="title"` 通过 `OnParameter` 传字符串，挂载用 `OnMount()`，
-`Emit(message)` 对应父页面 `@message`，移除时在 `OnUnmount()` 做同步清理。`loading="lazy"` 可见时加载，
-`loading="manual"` 点击 `data-zan-load` 加载，下载失败后同一按钮可重试。PWA 接管后需联网加载一次该模块才能离线使用。
-
-局部标准控件用 `--target web --web-canvas --publish`，见 `examples/web_canvas/README.md`（`zan_example` 主题 `web-canvas`）。
-`<canvas :surface="ring">` 在模板外独占一个 `WebCanvas` 字段，`OnLoad()` 中用 `new WebCanvas(control)` 初始化。
-CSS 明确宽高，DOM 保留输入和文字。事件中更新控件后调用 `Invalidate()`，动画用 `Animate(this.Tick)`，
-`bool Tick(int elapsedMs)` 只更新控件并返回是否继续。用高分屏和禁用 Canvas 2D 两种环境验收。
-离线安装用 `--target web --publish --pwa`，示例见 `templates/web/web-orders/README.md`。在独立的 HTTPS
-目录或本机回环地址部署。名称取 `<title>`，可提供 `assets/icon-192.png`、`assets/icon-512.png`。
-`zan-sw.js` 保持原 URL 并设置 `Cache-Control: no-cache`，清单使用 `application/manifest+json`。
-离线缓存包括入口、清单、图标及全部 `assets/`。业务请求仍需联网。首次联网激活后断网重开 `#/orders`，
-验收更新时关闭全部旧标签页再打开。停用时在原 PWA 输出目录去掉 `--pwa` 重发，保留生成的注销脚本。
-在异步事件或异步 `OnLoad` 中 `await WebStorage.GetAsync(WebStore.Local, "view")`，同样可用
-`SetAsync(store, key, value)` 和 `RemoveAsync(store, key)`。`WebStore.Session` 保存标签页状态，
-`WebStore.IndexedDB` 按键保存记录。项目清单声明 `Native` 以调用宿主等待接口。读取 `WebReply.Status`
-区分成功 200、缺键 404、类型错误 422、不可用 503、配额不足 507。失败时提示未保存，禁止存放凭证。
-首屏文字直接写进 HTML。用 HTTP(S) 预览并验证输入、点击、禁用状态。整体部署新输出目录，
-`assets/` 仅放公开文件。整页 GUI 或游戏主循环继续用 `--target wasm32`。
-完整示例见 SDK 的 `examples/web_counter/README.md` 或 `zan_example` 的 `web-counter` 主题。
-
-## 6b. Writing windows in HTML (Gui P5)
-
-Windows can be described in plain HTML + CSS instead of hand-built control
-trees — use it whenever the user says "用网页/HTML 写界面" or the layout is
-web-shaped. One path (the compile-time HTML channel was removed; zanc
-rejects `.html` input with a targeted error):
-
-- **Runtime**: `Control root = app.LoadHtmlWith(html, handlers, baseDir);`
-  (fragments are fine — a missing body gets an implicit one). Ship the
-  markup inside the exe: publish with `--embed <file>=<alias>` — payloads
-  are compressed+encrypted and read back in memory (no loose files, no
-  temp extraction).
-
-Protocols: containers map to `Element` (UA stylesheet supplies web defaults
-— never write `display: block` by hand), `button`/`textarea`/`input`/`img`
-map to real widgets, `select` is a placeholder box. Events:
-`data-on-click="save"` wires the handler registered as
-`handlers.Add("save", ...)`; unknown names silently no-op by design.
-Handler args: `data-arg="apple"` on the same node passes the literal
-`"apple"` to an `handlers.AddArg("save", (string a) => ...)` entry
-(creation-time value snapshot — row identity goes through `data-bind`,
-not the arg; template rows share the prototype's arg).
-`style` attributes become `.zgen-N` class rules (class-level specificity,
-not browser inline specificity). Idempotent pitfalls: Button routes "Click"
-to its dedicated `Click` field — assert `((Button)b).Click.Count`, not
-`b.On.Click`; engine ledgers (inline x stepping ±3px, line-height rounding,
-block strut font-size) apply — write explicit `line-height`/`font-size`
-in fixtures. Lists and conditional visibility are declarative too
-(P8): `<template data-for="items">` clones its element children per array
-item (rows inserted right after the template; row binds scope to the item
-first, so `<span data-bind="name">` shows `item.name` — Element's default
-bind property is `text`), and `data-if="flag"` toggles `SetShown` by the
-path's truthiness (null/false/0/"" are false). Both are **consumed only by
-a model-hosting ChildWindow** (`SetRoot(tree, model)` + `Wire`); without
-a model they are inert (prototype stays hidden, conditions stay visible).
-Nested templates are not supported v1.
-Full spec: the gui-design skill's `references/html-window.md` and `references/css-dialect.md`.
-
-## 6c. Designer documents are .html (Gui P7a)
-
-The visual window designer's storage format is HTML — a doc whose
-`<body>` carries the bare `data-zan-design` marker. Every shipped
-GUI form template uses .html (the compile-time HTML
-channels were removed entirely: zanc rejects .html input with a targeted
-error; convert with `DesignerHtml.FromJsonDoc`, the canonical
-.html→.html converter); the JSON doc model is an internal
-representation (undo/redo snapshots, the JSON drawer, the LSP
-feed) — don't hand-write it, and write new designs as .html.
-
-- **Load channel**: every design doc is projected at runtime —
-  `FormBuilder.BuildWith`/`ProjectInto` for windows and designed
-  controls, `App.LoadHtmlWith` for pages. Publish bakes docs via
-  `--embed` (compressed+encrypted, in-memory).
-- **Round-trip is key-faithful** (tested): doc-level keys become body
-  `data-<kebab>` attrs, `on<Event>` becomes `data-on-<kebab>` (Pascal
-  restored on read), pass-through objects (`props`, `columns`) ride
-  `data-x-<kebab>` as compact JSON. Bare attributes mean `true` on read.
-- **Designer API**: `Designer.SaveHtml` / `LoadHtmlText(text)`. Loading
-  a non-design HTML imports it (tags fall back to kinds) — HTML has no
-  "corrupt" form, so `loadError` is nearly unreachable for .html input.
-- **Zan trap hit here**: `((char)c).ToString` returns the code point
-  ("M" -> "77") — capitalize via `char + string` concatenation instead
-  (`(char)(c - 32) + rest`).
-
-## 6d. Per-control inline CSS (Gui P7b)
-
-Any control takes inline CSS declarations via `ctl.SetProp("style",
-"background:#c00; padding:8px; border-radius:6px")` — one call applies them
-immediately (visual keys win over class rules; colors/functions reuse the
-full CSS parser). `GetProp`-driven docs and the HTML `style` attribute land
-on the same channel. Designer fields carry the same thing as the `style`
-key / element `style` attr, editable line-by-line in the Inspector's STYLE
-section.
-
-- **Design geometry owns layout**: for designer-placed fields the emitted
-  `logW`/`Prefer`/`logPad` (from X/Y/W/H, span, dock rows) is re-applied
-  every measure, so `width`/`height`/`x`/`y`/`dock`/`gap`/`pad` inside
-  `style` only stick where the design is silent. Visual keys (background/
-  color/border/border-radius/box-shadow/font-size/transition) always win
-  over class rules. Don't fight this by re-applying style after geometry.
-
-## 7. Evidence discipline (the anti-rework rules)
-
-Two real projects (a 420-file gateway port, a 634-file WinForms port) lost days
-to the loops below. These rules are what closed them.
-
-**Success must leave an artifact on disk.** A claim of "the repro passed" or
-"the server responded" is false until a log file with content, a screenshot, or
-a marker file proves it. One project burned hours on 8 repro variants whose
-logs were all empty — the "success" was assumed, then "fixes" were built on it.
-Before you treat a run as evidence, check the log is non-empty; before you fix
-based on a failure, make sure the failure is the one you think.
-
-**Compile after every coherent unit — not in batches.** A 600-file port that
-compiles only once per batch spends a whole unverified epoch per batch; when a
-build breaks there, every edit since the last green build is suspect at once.
-Compile per module/window and fix forward immediately. If a build is blocked by
-a file you must not touch (concurrent session, frozen stdlib), surface the
-blocker and stop changing that batch — do not "keep editing, compile later."
-
-**One command template, kept correct.** In one session `zanc` failed 4 times in
-a row with `cannot open file 'src/App.html'` because the working directory had
-drifted to `build/`. Commands that compile your project are project assets:
-keep the exact working form in the project's AGENTS.md/README and always paste
-it, including the `cd`, instead of retyping it from memory. Same for tool
-quirks: a `File has not been read yet` error is a full wasted round trip — read
-the window first, then edit.
-
-**Search the file, not the memory of the name.** 5 consecutive greps for a
-class that turned out to be named differently is 5 lost rounds. `find_files`
-for the file name first, read it, and take the API shapes you need from a
-sibling file that already does the same thing.
-
-**Claiming a compiler defect has a price tag.** If code compiles silently but
-is wrong (e.g. an `int` returned from a stdlib call assigned to an object
-variable, then dereferenced — crashes with a poison-value pointer), the defect
-itself is in scope: reduce it to a minimal snippet with `zan_compile` and
-report it. Do not spend session hours tiptoeing around an unreported defect;
-each later session re-pays the same discovery cost.
+- For desktop `Zan.Gui` forms, load the HTML design at runtime. Compile the Zan entry point and ship the markup with the resources. See [desktop HTML and CSS](references/html-windows.md).
+- For a browser DOM page, reusable Web component, embedded control or PWA, use [Web publishing](references/web-publish.md). Verify the published directory over HTTP(S). A `wasm32` build alone does not exercise DOM events.
 
 ## 8. Report
 
@@ -379,9 +201,9 @@ State the command you ran and what it printed. Separate "compiled", "ran" and
 * If the compiler itself looks wrong, reduce it to a minimal snippet with
   `zan_compile` and report the snippet — do not contort the code around it.
 * 给 `Binding<T>` 属性赋值（`Label.Text = ...` 同族）时，右值**别用裸字段左值**（`someObj.field`）：会合成活绑定逐帧读源对象，源是本次调用里新建的临时就活不过返回，绑定的 target 悬空，下一帧 MeasureText 读坏串崩（gui-wechat 名片页点击路径 30-50% 概率崩实测）。**先快照进局部变量再赋**——局部 → 常量绑定；右值本就被持有（`data[i]`、`cur = c`）则安全。
-* `out` 实参的目标是**实例字段**时（`Fill(out v)`），编译干净但字段没被写穿，后续读它 = 空指针崩。定式：先给字段赋值，再把字段当普通实参传。
+* 对 `out` 的写回有疑问时，用局部、实例字段与失败分支分别验证。查清调用约定再判断编译器是否有缺陷。
 * `TryGetValue(key, out v)` **未命中时不写 out 参数**——调用后 `v` 还是调用前的旧值（未初始化则是 null），拿它当"没找到"的信号必错。定式：调用前先赋哨兵值（`string v = "";`），命中与否用返回布尔判断，别用 out 值判空。
 * **lambda 不得捕获方法或构造器的 `ref/out` 形参**（E3043），同步与 async 都适用；不是可依赖的“捕获副本、不回传”语义。回调里累计到普通局部变量，回调完成后再写回 `out` 形参。普通局部在调用点用作 `out` 实参不改变其捕获资格，闭包内外仍共享同一单元。回归：`closure_ref_capture` / `closure_out_capture`、`async_closure_ref_capture` / `async_closure_out_capture`、`closure_constructor_ref_capture`。
-* `Dictionary.Keys` 返回的是**内部 List 本体**，不是副本——对它原地排序/增删会把键与值的配对打乱（排序后 `keys[i]` 对应的值还是旧槽位的）。需要排序先拷贝到新 List 再排。
-* `.html` 的设计名（或文件基名）**别叫 `App`**：与 stdlib `Gui.App` 同名时 nsresolve 会把 Chart 全家的 `App` 形参引用改坏（100 个 `undefined type 'App'`，100% 复现，TASKS A311）。模板 raw 编译要把 `{{NAME}}` 占位符换成真实项目名。要和并行会话彻底隔离：`git archive HEAD stdlib` 解到快照目录 + 复制 `zanc.exe` 和 `build/zanrt_*.obj` 进去（stdlib 按 exe 相对定位），再把 `LOCALAPPDATA` 指到私有目录隔离生成器缓存。
-* **析构器 `~X()` 不支持——声明即编译错误**（实证，2026-10-23）：它曾是死语法（binder/irgen 全程放行但从不发射、从不调用），1e4e7f7d7 起编译器当场拒绝并指路（ARC 释放链没有析构钩子）。确定性清理用显式 `Dispose`/`Close` 配 `using`；迁存量时直接删声明是零运行时差异（它们从未执行过），兜底逻辑保留在显式方法里。坑出处：编译器侧落地禁令时没迁调用点，仓内 29 处 `~X()` 让消费这些类型的应用重新编译失败——用户等修复等到以为「修复被回退」，实机报回归先对时间线（进程 StartTime + exe mtime vs 修复提交时间）。
+* `Dictionary.Keys` 和 `Values` 每次返回新的列表。键排序后按键查值，批量遍历时避免反复生成列表。
+* Instantiate templates through their generator to expand `{{NAME}}`, then compile the generated project with a task-specific output path.
+* Zan 不支持 `~X()` 析构器。需要确定性释放时实现 `IDisposable` 并使用 `using`，或在 `finally` 调用相应的 `Dispose` / `Close`。

@@ -1,6 +1,7 @@
 # 渲染质量与动画——毛刺/动画缓存/DPI 逐坑
 
 > 三部分：毛刺防治（斜线/曲线/圆角的抗锯齿）、动画与保留树缓存、缩放纪律（DPI）。
+
 ## 圆角、阴影与清晰度排查
 
 使用标准控件和样式构造最小场景，分别看原始画布、合成后快照和真实窗口。保持同一内容和尺寸，先完成两帧布局，再检查悬停、按下、滚动、动画中段、终态与减少动效。应用层避免用额外色块覆盖边缘。
@@ -64,7 +65,7 @@
 - **半透明量程 0–255**:`Chart.WithAlpha` 直写 alpha 字节,传 256 会整型
   溢出成全透明——画了但看不见,极难排查。
 - **验证仪式**:离屏 `new Canvas(w, h)` + `GetPixel` 统计"纯色直贴纯背景"
-  的硬相接对数做阈值断言(仓库范式 `tests/gui/chart_fillaa_test.zan`、
+  的硬相接对数做阈值断言(仓库范式 `<zan-gui-charts>/tests/gui/chart_fillaa_test.zan`、
   `chart_stackedarea_aa_test.zan`:同一图形整数实现 56/152 处硬相接,
   亚像素实现 0/4);肉眼收尾用 PrintWindow 截图放大 6× 看角与斜边。
 
@@ -87,6 +88,11 @@
   定时内容。相位必须按真实时间连续计算，并用实际像素变化断言验证；只把
   请求改快，90ms 整步的加载圆点仍会一格格跳。性能统计分开冷启动与预热后
   的 render/present，并按目标刷新率预算检查尾延迟。
+- 诊断游戏窗口首帧时，分别记录 `GuiHost` 的更新、`BeginFrame`、布局、场景、
+  HUD、标题栏和上屏。`ZAN_FRAME_PROF` 从 `BeginFrame` 开始计时，前面的网格
+  初始化不在帧内。初次取得窗口背景样式可能触发基础样式表解析。复测时固定
+  编译器与可执行文件路径，单列着色器首次链接和缓存命中的耗时。复用 CSS
+  变量展开结果时限定在同一组变量源内，同时保留逻辑值和物理长度标记。
 - 只绘制、不占流式尺寸的叠层仍须保存真实绘制几何，动画损伤覆盖旧/新像素。
   为什么：零测量高度的精灵叠层在姿态命令哈希变化时报告高度 0 的损伤，
   把局部动画交替升级成整窗帧。修复实际 bx/by/bw/bh，并用真实 partial 比例
@@ -135,7 +141,7 @@
   也记真实像素，旧corner未计fill/blend，不能声称分类严格等额搬账。mixed rectangle不伪造
   单面积top；区间去重top不是首帧分项。融合blur/fill/sheen仅省遍历时，逐层floor与混合仍须计入。
   判定器：initial_shape_fill_test全source/destination alpha、隐藏RGB、AA/clip、真实计数及
-  multi/shadow/partial/ellipse回退、多DPI。前轮E2004编译红保留；测试按既有模式放namespace Gui
+  multi/shadow/partial/ellipse回退、多DPI。前轮E2004编译红保留；测试按现有包声明选择命名空间
   访问internal，禁止扩大生产public API。2026-11-16正式PASS110.30s，同轮4/4，日志
   targeted-20261116-011717.log（SHA256 cb45ad7ae3fc3a7fde49d364092673b51731c2f7954190089a4d96b527c00088）。
   PowerShell GUI exe探针需console或可靠等待/输出；正式run_case.cmake同步execute_process捕获stdout，
@@ -188,15 +194,15 @@
 
 悬停/点击命中是缩放纪律的第三条战线:**鼠标坐标与画布坐标必须同一
 空间,且 DPI 缩放全链只准发生一次**。150% DPI 下窗口客户区是逻辑
-尺寸 ×1.5 的物理像素,画布 1:1 画在物理像素上,应用层鼠标坐标也是
+尺寸 ×1.5 的物理像素,画布 1:1 画在物理像素上,`app.mouseX/Y` 也是
 物理客户像素——三者本就同空间(进程内探针实证:鼠标坐标与
 GetCursorPos+ScreenToClient 的物理落点逐像素相等,实机悬停卡、轴
 指针全钉在光标处)。**遇到"悬停/命中整体偏移 ×DPI"的疑云,先怀疑
-测量工具**:DPI 不感知进程(默认的 PowerShell/脚本宿主)里
-SetCursorPos/GetCursorPos/GetClientRect 被 OS 按 DPI 虚拟化——拿
-它摆光标、算窗口原点,会伪造出恰 ×1.5 的"错位",引擎如实上报却被
-记成缺陷(真实案例:"全图表车道悬停右下偏 1.5 倍"挂账一轮,进程内
-对照定谳为工具伪影)。外部光标自动化必须先声明 DPI 感知;鼠标
-空间疑云的判据 = 探针进程内直接调用 GetCursorPos + ScreenToClient
-与应用鼠标坐标同帧对照,不用注入式 SetCursorPos 当证据。
-
+测量工具**:DPI 不感知进程(默认的 PowerShell)里 SetCursorPos/
+GetCursorPos/GetClientRect 被 OS 按 DPI 虚拟化——拿它摆光标、
+算窗口原点,会伪造出恰 ×1.5 的"错位",引擎如实上报却被记成缺陷
+(真实案例:"全图表车道悬停右下偏 1.5 倍"挂账一轮,进程内对照
+定谳为工具伪影)。外部光标自动化必须先 SetProcessDPIAware;鼠标
+空间疑云的判据 = 探针进程内直接 P/Invoke GetCursorPos +
+ScreenToClient 与应用鼠标坐标同帧对照,不用注入式 SetCursorPos
+当证据。

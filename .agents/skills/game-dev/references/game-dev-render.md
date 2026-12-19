@@ -60,7 +60,7 @@
   预置槽 0，准备三份独立状态。普通 GUI 可使用 `Zan.Gui.Frames.FrameProducer`，绘制前调用
   `Advance()`，隐藏时 `SetPaused(true)`，关闭时先 `Stop()` 再释放数据。单线程 WASM 启动返回 false。
   原 `Run` 的 Update 和 Render 共用窗口线程，不能把读写控件的逻辑直接搬入 Compute。
-- 用 `tests/perf/gui/frame_pipeline.zan` 检查独立性。分别设 `ZAN_FRAME_STALL=compute` 和 `render`，
+- 用 `<zan-gui>/tests/perf/gui/frame_pipeline.zan` 检查独立性。分别设 `ZAN_FRAME_STALL=compute` 和 `render`，
   看计算停顿时绘制是否继续、绘制停顿时序号是否跳过旧状态。相邻 Render 间隔、交换返回间隔和
   屏幕实际显示间隔需要分别测量。统计计算长帧时要包含未被取走的状态。
   同频时还要逐帧对照 `sequence` 和 `age_us`。序号反复停住再跳两份、快照年龄集中在零和一帧附近，
@@ -233,9 +233,7 @@ RTS/动作游戏也遵守这条规则，高刷新率不是外部直绘 HUD 的�
   `SetInspectorVisible(false)` 或该层 `SetVisible(false)`，只退休本层输入。
 - **验收状态入口（2026-11-14）**：具体收据、版本与未验项按本节列出的
   单项结论与待验项为准。
-  ControlInputHost reentry、DynamicTags options 已有各自正式单项通过，不外推为完整产品验收。
-  Tag 当前缺陷及后续测试、素材工具新布局、AI 修订仍待验；Gallery 当前官方构建仍在运行，
-  整窗性能/帧预算仍待验。capture、首输入与重入按对应版本收据确认，历史局部通过不替代当前实窗证据。
+  用正式控件回归覆盖首次输入、重入和窗口切换。局部结果不能代替整窗验证。
 - **ScrollColumn/Cards 的 viewport cull 不改作者可见性**：新旧 ScrollColumn 与 Cards
   收据验证 viewport cull 不覆写作者设置的 `visible`；绘制、命中与焦点统一使用
   `ChildInViewport` eligibility，且该 eligibility 不参与 measure，避免上一轮视口结果改变内容

@@ -5,56 +5,18 @@ description: Drive the Zan SDK through its MCP server (stdio or hosted HTTP) —
 
 # Using the Zan MCP server
 
-## Start it — or rather, let the client start it
+## Connect a project
 
-stdio servers are **spawned by the MCP client**, not run by hand: it launches
-the command from its config as a child process on project open and tears it
-down with the session. If no config exists in this project yet, write it
-yourself — no human needed:
+Use `build/zan-mcp.exe` in the Windows source tree or `<ZAN_SDK>/tools/zan-mcp.exe` in an installed SDK. Substitute the actual executable path for `<ZAN_MCP>` below. Run initialization only when configuring the project.
 
-```
-<ZAN_MCP> --init-agent .    # writes .mcp.json / .cursor\mcp.json / .vscode\mcp.json
-                            # (+ AGENTS.md, .agents\skills\) into the project;
-                            # existing files are kept; --force overwrites
+```text
+<ZAN_MCP> --init-agent .
+<ZAN_MCP> --stdio .
 ```
 
-Then reopen the project and the client starts the server itself. Diagnostics
-why a session did not come up: the config's `command` must be the **expanded**
-SDK path (`<ZAN_MCP>` placeholders are only valid inside the SDK's own `ai\`
-templates), and the trailing argument is the workspace root (`.` = the launch
-directory).
+The first command installs project guidance, skills and client configurations. It preserves existing files by default. Review local changes before any `--force` overwrite. Check the generated command path and working directory, then reopen the project. The client starts the stdio process. The second command is for a direct probe. Send one JSON-RPC object per line and keep logs on stderr.
 
-For a one-off probe you can still run it yourself:
-
-```
-<ZAN_MCP> --stdio .         # newline-delimited JSON-RPC 2.0 on stdin/stdout
-```
-
-stdout carries protocol messages only — one JSON object per line, no banner —
-so anything you want logged must go to stderr.
-
-Config templates ship in the SDK under `ai\`: `.mcp.json` (Claude Code and
-most clients), `.cursor\mcp.json`, `.vscode\mcp.json` — install them with
-`--init-agent`, not by hand-copying (the `<ZAN_MCP>` placeholder would stay
-literal and the client would fail to launch the server). Full guide:
-`docs/AI_ONBOARDING.md` (in this repo: `tools/ai_pack/docs/AI_ONBOARDING.md`).
-
-HTTP is the same API on `POST /`, `/mcp` or `/rpc`:
-
-```
-<ZAN_MCP> . --port 18848
-<ZAN_MCP> . --host 0.0.0.0 --token-env ZAN_MCP_TOKEN
-```
-
-A non-loopback host without a token is refused a clean bill of health for good
-reason: pass `--token-env` (the client then sends
-`Authorization: Bearer <token>`) and never write the token into a file you
-commit.
-
-Hosted, one server for every project and client: `scripts\serve-mcp.ps1` /
-`scripts\serve-mcp.sh` in the SDK wrap the flags that matter
-(`--frozen-tools`, `--token-env`, optionally `--read-only` / `--no-exec`) —
-see `docs\MCP_HOSTING.md`.
+For HTTP, use `<ZAN_MCP> . --port 18848` and POST to `/`, `/mcp` or `/rpc`. For shared hosting follow the SDK's `ai/docs/MCP_HOSTING.md`. Check the bind address, `--token-env`, `--read-only`, `--no-exec` and `--frozen-tools` before exposing the service. Keep tokens outside project files.
 
 ## Handshake
 
@@ -79,9 +41,9 @@ Ask-the-toolchain tools (use these before file tools):
 | `zan_compile` | `{content, filename?}` → compiles that snippet in an isolated directory and returns `{ok, exitCode, diagnostics[], raw}` with file/line/column. The cheapest way to settle a language question. |
 | `zan_build_project` | `{entry?}` (defaults to `src/App.zan` / `src/main.zan`) → builds the workspace project, same structured diagnostics. |
 | `pkg_list_installed` | `{}` → list installed packages in project's `.zan-packages/`. |
-| `pkg_search` | `{query}` → search packages in the ecosystem pool by name/namespace/description. |
-| `pkg_install` | `{name, scope?}` → install a package from ecosystem pool into project `.zan-packages/`. |
-| `pkg_info` | `{name}` → inspection of package metadata, license, exported namespaces, native drivers. |
+| `pkg_search` | `{query}` searches the local catalog by name, namespace or description. Without a catalog, only local package names are searched. |
+| `pkg_install` | `{name}` copies a locally available package to the project’s `.zan-packages/`. Check for local edits first. Use `zan-pm` for GitHub sources, dependency resolution and reproducible locks. |
+| `pkg_info` | `{name}` reads available local README and manifest data. |
 
 Workspace tools: `list_dir`, `read_file`, `write_file`, `edit_file`, `mkdir`,
 `delete_path`, `move_path`, `copy_path`, `stat_path`, `find_files`,

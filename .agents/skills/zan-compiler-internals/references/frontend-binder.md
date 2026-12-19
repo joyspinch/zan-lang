@@ -93,48 +93,13 @@
   （子命名空间按需加载），但对应能力不可用。看到这行要确认
   缺的是不是自己依赖的能力。
 
-## 6. 前端模糊测试的 harness 纪律
+## 6. 嵌套与错误恢复
 
-- **harness 必须和被测程序一样预留大栈**：编译 fuzz harness 时带上与 `zanc`
-  一致的栈预留（Windows MSVC 目标：`-Xlinker /STACK:33554432`；GNU ld：
-  `-Wl,--stack,33554432`）。
-  - 坑出处：不带时 harness 用的是进程默认 1MB 栈，**约 50 层括号嵌套就爆栈**，
-    1560 个变异体里 23 个报 stack-overflow，看着像编译器有内存缺陷；实际上解析器
-    有 `ZAN_PARSER_MAX_EXPR_DEPTH=512` 守卫（`src/compiler_c/parser.c:1573`），
-    真 `zanc` 上同样的输入报的是 "expression nesting too deep (max 512)"。
-  - 判定：肇事输入原样喂给真 `zanc`——真程序给诊断而 harness 崩，是 harness 的
-    栈配置问题；真 `zanc` 也崩才是产品缺陷。
-- **先拿 artifact 再下结论**：libFuzzer 把肇事输入写在 `-artifact_prefix` 指定的
-  目录；先拿那个文件单点复现，再判断是产品缺陷还是 harness 假阳性。
-- **Windows 下 ASan 是动态库**：`clang_rt.asan_dynamic-<arch>.dll` 必须与宿主架构
-  一致（x64 机器拷 aarch64 的会得到 0xC0000135 DLL 找不到），并放在 harness
-  可执行文件旁边或加入 PATH。
-- 现成入口：`tests/fuzz/fuzz_frontend.c`（libFuzzer 入口，覆盖
-  lexer/parser/nsresolve/binder/checker）+ `scripts/fuzz_frontend.ps1`
-  （编译 + 播种语料 + 跑 + 收集 artifact）。
+深层输入先核对实际工具进程和测试进程的栈限制。用最小输入区分解析深度诊断、栈耗尽和错误恢复循环。负例检查退出状态、首条诊断位置和后续有效声明。
 
-## 7. 前缀运算符表：两个后端必须逐项对齐（差分门抓不到语法层的分叉）
+## 7. 前缀运算符
 
-- **坑（2026-10-21 实测）**：C 宿主的解析器前缀表达式表少了一个 `+`
-  （一元正号），自举侧一直有。于是 `+x` 在 C 宿主是**解析期**报错
-  （`unexpected token '+'`），在自举侧照常编译。两个后端在**语法层**就分叉了，
-  而差分门**全程绿灯**：差分门比的是程序 stdout，而这个用例在 C 宿主侧根本
-  编译不过 → 连 conformance 套件都进不去，差分门自然无从比对。
-  - 同一类分叉还有一种更隐蔽的形态：**一边派发重载、一边恒等返回**。
-    实测类上的一元 `operator +`：C 宿主派发重载（输出 6/8/10），自举后端
-    原样返回操作数（输出 5/7/9）——差分门同样看不见。
-- **动作**：给任一后端增删改**运算符、关键字、字面量后缀**时，必须逐项对照
-  另一后端的同一张表（前缀表达式集合、中缀运算符集合、类型关键字表），
-  两边的表**一起改**。这类"语法表"目前**没有任何自动门**——差分门、conformance
-  套件都是建立在"宿主能编译"这个前提上的，语法层分叉天然在它们的视野外。
-- **口径**：差分门只能钉住"两边都能编译的程序输出一致"。**语法层**的分叉要
-  另外钉：把两端口径一致的形态写成 conformance 用例并进差分门用例清单
-  （例：`unary_plus`）；口径**不一致**的形态（例：类上的一元 `operator +`
-  重载）**不要**进清单——那会把分叉钉成"两边一致"，改登记成自举缺口，
-  免得差分门给假绿灯。
-- **排查法**：两后端对同一程序的结论不同时，先分清是"一边编译失败"还是
-  "输出不同"：前者是语法/检查层分叉（差分门看不见），后者才是降级层分叉
-  （差分门能看见）。
+同时核对词法、前缀解析、可赋值性和求值次数。分别测试前缀与后缀、非法操作数、返回值及副作用。只比较已能编译的程序会漏掉语法接受范围的变化。
 
 ## 8. `type_error` 哨兵**不发诊断**——返回它之前必须自己报
 
@@ -168,7 +133,7 @@
   字段，改成 `force == 0` 语义等价）与 `stdlib` `RandomExt.zan` 的 `!items`
   （`items` 是 `List<T>`，改成 `items == null`）。其余 5000+ 命中都是 bool。
 - **诊断落地与回归**：语义检查在纯 Zan 编译器主干（`src/compiler/Sema/`）实现，
-  并用 `tests/diag/` 负向诊断用例把报错码与措辞钉住（Stage0 归档若涉及同改须保持同口径）。
+  并用 `tests/diag/` 负向诊断用例把报错码与措辞钉住。
 
 ## 9. 语言能力缺口要堵在**编译期**——`new T()` 与 `where T : new()` 约束系统
 
@@ -250,24 +215,7 @@
   吃掉，后面一路报 `expected ':'`。
 - **`?` 后跟 `?.` / `??` 不是类型后缀**：`TK_QUESTION` 分支要继续排除 `?` 与 `.`
   （`a?.b` / `a ?? b` 是表达式）。
-- **纯 Zan 编译器前瞻对齐**：纯 Zan 主干 `src/compiler/Frontend/Parser.zan`
-  与 Stage0 `looks_like_var_decl` 判的是同一件事
-  ——「这一行是声明还是表达式」。一个后端认了、另一个没认，就是分叉；而差分门
-  只比"能编出来的程序"，看不出"一个能编、一个不能"。
-  - 坑出处（A481，2026-10-21）：自举的 `SkipType()` 把 `?` 一律当可空标记吃掉，
-    `IsDeclStart()` 又只要求"类型后跟一个标识符"、**不要求后面是 `;` 或 `=`**
-    → 语句开头的三元表达式 `flag ? a : b` 被拆成"类型 `flag?` + 名字 `a`"，
-    自举编译不过（宿主能编）。宿主在 `TK_QUESTION` 分支要求
-    「标识符 + `;` 或 `=`」，正是这条防线。
-  - 修法：`SkipType()` 报告是否吃到 `?`（`skipNullable` 字段），**只在类型带 `?`**
-    时追加"名字后面是 `;` 或 `=`"；类型不带 `?` 的局部函数（`int Add(int a) {}`）
-    走原来的宽松规则，不受影响。
-  - 判据一句话：**声明的名字后面必须是 `;` 或 `=`**；`?` 到底是可空标记还是三元
-    问号，靠这一条区分。
-- **教训**：前瞻这类"读几个 token 猜意图"的代码，**边界要拿矩阵测**。
-  探针只覆盖你想得到的形态，矩阵才暴露真正的分界线——而且前瞻改动波及
-  **全仓每个以标识符开头的语句**，回归面远大于看上去。
-
+- 对照 `flag ? a : b`、`T? item = value` 与局部函数。可空声明要检查变量名之后的标记，避免把三元表达式的第一臂当变量名。不要把局部函数的参数列表误报为非法声明。
 
 ## 13. Named array 前瞻与 Task 精确绑定（2026-11-11 实证）
 
@@ -313,18 +261,18 @@
 
 方法组匹配不能只返回“存在兼容重载”再按名字取首方法；checker、IR 发码和 ARC 的实例接收者/临时 owner 分类统一走 binder 的 `zan_binder_method_group`，按目标委托签名及类型/值接收者形状选择实际候选，保留字段/属性遮蔽。AST 经 `zan_binder_method_group_target` / `zan_binder_set_method_group_target` 只保存目标委托类型，IR 按当前泛型环境替换后重选，不能缓存某次实例化的候选。外层重载评分仅探测，胜出后才提交实参目标；否则未选候选会污染后续发码和清理。回归用 `method_group_selected_overload`、`method_group_selected_static` 观察实际调用与接收者生命周期，配套 `method_group_selected_receiver`、`method_group_selected_signature` 锁住 E2098；宿主通过不代表自举按名 `FindMethodUp` 的转换路径也已对齐。
 
-## 6. 纯 Zan 编译器（`src/compiler/`）ModuleLoader 条件 `using` 裁剪契约（2026-12-02 实证）
+## 14. 纯 Zan 编译器（`src/compiler/`）ModuleLoader 条件 `using` 裁剪契约（2026-12-02 实证）
 
 - **问题根因**：`CompilerPipeline.ResolveSourceFiles` 在全量 `Lexer` 之前运行 `ModuleLoader.CollectExactReachableFiles`。若 `ModuleLoader.ExtractFileHeader` 无条件跳过 `#` 预处理行，则 `#if WINDOWS using Foo.Win; #elif LINUX using Foo.Linux; #endif` 的非当前目标分支也会被拉入编译与链接（`NativeDriverLinker` 为所有 MIR `fn.IsExtern` `[DllImport]` 发射链接参数），迫使平台实现文件内部额外重复包裹 `#if <OS>`。
 - **硬性契约**：
   1. `ModuleLoader` 必须接收 `TargetSpec` 与 `--define` 列表（`CompilerPipeline`、`PackageDiscovery.EntryFilesNeedExternalPackages` 传入；无参构造/双参 `ExtractFileHeader` 默认 `TargetSpec.Host()` 保兼容）。
   2. `HeaderPreprocessor` 按 `Lexer` 同源规则求值 `#if`/`#elif`/`#else`/`#endif`/`#ifdef`/`#ifndef`/`#define`/`#undef`（含 `TargetSpec.DefaultDefines()`、`defined(...)`、布尔逻辑、嵌套 `#if`、`#define`/`#undef` 按文件 copy-on-write 不跨文件泄漏），并在非活跃分支跳过行（不解析其中的 `using`、`namespace`、`{`/`}` 或 `class`/`struct` 提前截断）。
   3. 仅收集活跃分支的 `using` / `using static` / `namespace`，使各平台实现目录可只做“抽象层 `#if <OS>` 导入，平台文件自身零 `#if <OS>`”的整洁分层。
-  4. 回归门禁：`compiler_conditional_using_prune`（`tests/run_conditional_using_prune.cmake`，同时覆盖 Stage0 `zanc` 与 `zanc2`，检验未命中平台分支含裸 `[DllImport]` + `#error` 不被装载/链接、`--define`/`-D` 生效、条件 `namespace` 切换与 `#if 0` 惰性分支畸形花括号隔离）。
+  4. 回归门禁：`compiler_conditional_using_prune`（`tests/run_conditional_using_prune.cmake`，检验未命中平台分支含裸 `[DllImport]` + `#error` 不被装载/链接、`--define`/`-D` 生效、条件 `namespace` 切换与 `#if 0` 惰性分支畸形花括号隔离）。
   5. 索引优化要分别验证递归覆盖和根目录回退。已递归扫描 `X` 可跳过已存在的 `X/Y`，但 `using X.Missing.Flat` 在目录缺失时仍可能命中 `-I` 根的平铺文件。`System` 的非递归包扫描不能覆盖子目录。用 `--emit-deps` 比较文件与顺序，另对全包 `ScanNamespaceIndex` 比较声明、导入和 `AlwaysInclude`，并记录耗时、进程 CPU 时间和峰值工作集。多线程读取在本机增加了 CPU 时间。
   6. 定位模块加载成本时分开计时递归列路径、读源文件、提取声明。对同一包树交替跑新旧探针，核对有序路径和声明摘要。`Directory.GetFiles(..., true)` 和 `ListNames` 通过 `Pal.EnumerateNames` 一次取两类名称，分别与内嵌项去重。递归先输出本层文件，只用通配符过滤文件。保留链接分类、原始内嵌路径和磁盘解析路径，测试 `directory_paths`、`file_embed_subdir` 以及 POSIX 下的 `file_reparse_point`。
 
-## 7. try/catch 末尾 continue 的确定赋值（2026-12-12）
+## 15. try/catch 末尾 continue 的确定赋值（2026-12-12）
 
 - `CheckStmt` 的返回值表示方法返回。`try` 或 `catch` 末尾的 `continue` 不走到同一次迭代的后续语句，不能把该分支并入 `CheckTryStmt` 的正常出口，也不能把它当成方法返回。`CheckLoopBody` 在循环更新或 `do-while` 条件之前合并当前循环的 `continue` 路径，经过 `finally` 时计入其中的赋值。
 - `case_try_catch` 覆盖成功路径赋值、异常路径继续下一轮的局部变量。修改时还需验证未赋值变量在 `for` 更新或 `do-while` 条件处仍报 E2098。

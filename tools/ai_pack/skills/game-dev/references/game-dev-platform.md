@@ -17,7 +17,7 @@
 - 测标准标题栏的内存时，同时记录系统字体的 `Data.Length` 和进程私有内存。大字库的 `glyf` 按需读取要测随机汉字首读、重复命中以及回退链重建后的句柄数。用 `RasterizeOutline` 对照全量字体的覆盖率，避免原生文字后端绕过轮廓解码。
 - `SetOpaque3D(true)` 只用于明确保证整个目标不透明的场景。离开绘制作用域时恢复标记，透明窗口与共享离屏表面保留原有混合语义。
 
-## 动态桌面壁纸：WorkerW 钉嵌定式（examples/gui_wallpaper）
+## 动态桌面壁纸：WorkerW 钉嵌定式
 
 - 钉嵌序列：`App.CreateDarkStage` 无框窗（客户区=物理 1:1）→ user32
   `FindWindowA("Progman")` 发 `0x052C` → `FindWindowExA(progman,0,"SHELLDLL_DefView")`
@@ -83,6 +83,7 @@
   present——症状是壳 chrome/标题正常、游戏场景全黑只剩 Clear 色，
   logcat 无任何错误、循环照跑。定式：Render 每帧把传入参数同步给
   游戏对象（`this.g.c = c;`），别在 Start 抓。坑出处：goldminer
+  （现为仓库外项目 D:/project/games/goldminer）
   APK 黑屏，探针逐段排除（v1 参数画全亮 → v2 复刻 goldminer 原语
   全亮）才定位到画布身份，不是图元/字体/资产问题。
 - **视口适配（StageViewport 契约，零黑边）**：GuiHost.Run 每帧在
@@ -128,16 +129,7 @@
   LoadNativeLibrary`。修法=守卫外的引用收进 `#ifdef _WIN32`（非
   Windows 设备永不 open，play 早已 return 0，该行不可达）。坑出处：
   goldminer v3 APK 装上即退，桌面全绿毫无征兆。
-- **Android 没声音 = AAudio 后端 + 链接行 + 库存根三处都要落**：zan_audio 原生混音此前只有 WASAPI（Windows），Android 侧
-  `zan_audio_open` 直接不开。定式：①zan_audio.c 增 AAudio 后端
-  （`__ANDROID_API__ >= 26` 全机可用，AAudioStreamBuilder 回调驱动
-  混音线程，与 WASAPI 同一套 voice 状态）；②`src/compiler/main.c`
-  Android 链接行补 `libaaudio.so`（NDK sysroot 有系统存根，链接期
-  解析符号）；③确认 `toolchain/android-{arm64,x64}/` 与
-  `build/android-{arm64,x64}/` 都有该存根（发布子集从 toolchain
-  拷贝）。验证：`adb logcat -d | grep -E "AAudio.*openStream"` 出
-  `returns 0 = AAUDIO_OK` + `requestStart returned 0` 即流已起
-  （模拟器无声卡也能看流状态）。坑出处：用户报"安卓手机没声音"。
+- **Android 没声音时分层验证**。核对实际音频后端、链接输入及目标 sysroot 中的系统存根。使用 AAudio 时，查看设备日志中的开流、启动结果和回调进度，再核对实际播放。模拟器的开流成功无法证明真机音量和路由正确。
 - **竖屏棋类布局定式（ GuiHost 逻辑宽高决定转向 + 绘制/命中同源）**：
   ①转向由壳驱动——`ant_set_orientation(width > height)` 按 GuiHost
   舞台逻辑宽高比定横竖屏，模板只要按竖屏传逻辑尺寸（如 720x1280）
@@ -163,4 +155,3 @@
 - **Android 上 Assets.Find 只回相对路径且 File.Exists=false**——纹理资产解析不通，BlitImage 拿不到路径，模板的矢量
   兜底就是真机上的实际画面；内嵌资产链路缺口已记 TASKS.md。验证
   场景渲染时别被"贴图缺失"骗过去，矢量兜底亮了就算渲染链路通。
-

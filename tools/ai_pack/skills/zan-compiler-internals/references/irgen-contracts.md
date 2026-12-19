@@ -72,21 +72,7 @@
      根因在 irgen，不在用户代码——不能要求用户绕开 `new T(...)`。
    - 边界：`ref` / `out` 形参的 LLVM 类型是指针，**不**走这条路径；
      类（引用类型）同样不走。
-11. **导出的 IR 只在编译器自己的目标特性下合法**：
-   - 动作：`zanc --emit-ir` 落出的 .ll 是给外部工具（llc/opt/lli）消费的，必须用
-     与编译器一致的目标特性去消费：编译器的 x86-64 档是 CPU `x86-64` + 特性
-     `+sse3,+ssse3,+sse4.1,+sse4.2,+crc32,+aes,+avx,+avx2,+fma,+bmi`
-     （`src/compiler_c/irgen_emit.c` 的 `zan_bind_target_layout` 建 TargetMachine 时
-     定的），llc 侧对应 `llc -mattr=+avx2`（`-mcpu=haswell` 等价）。
-   - 理由：编译器自己不受影响（TargetMachine 带着 AVX2），所以"zanc 能编过"**不能**
-     证明"导出的 IR 能编过"——两者用的目标档不同。llc 的默认 generic CPU 会把
-     256 位算子拆成 2×128 位，而函数里同时存在 `llvm.x86.avx2.pmovmskb` 这类
-     AVX2 内建函数时 256 位类型被判为合法、`<N x i1>` 却留在图里，
-     `SplitVectorOperand` 没有兜底 → fatal error
-     "Do not know how to split this operator's operand!"。
-   - 边界：函数级 `"target-cpu"`/`"target-features"` 属性在 LLVM 20 的 llc 上
-     **不参与**合法化，别指望写进 IR 就能免掉 `-mattr`；真要 IR 自洽，得让
-     Vector256 的降级路径不产生 256 位向量值（见 TASKS.md A388）。
+11. **导出 IR 要验证目标特性**。从实际编译参数、目标 triple、数据布局和函数属性确认 CPU 基线。外部 `llc` 使用匹配的特性集。对照构建和导出 IR 的优化路径，避免用本机向量扩展掩盖交叉目标的错误。
 12. **抽象方法要占虚表槽位，并配一个致命桩**：
    - 动作：抽象方法必须与 virtual 方法一样参与虚表槽位记账（见第一节第 5 条
      的四处），并为无实现体的抽象方法发射一个调用
@@ -97,175 +83,13 @@
      读空指针。
    - 边界：抽象方法强制 `is_async = false`（async 抽象方法没有可生成的
      协程帧）。
-13. **"调用解析不出来"的兜底必须按声明返回类型给默认值**：
-   - 动作：`emit_unresolved_call_result` 的兜底值要按被调方法的声明返回类型
-     给（指针/结构体 → null，浮点 → 0.0，整数 → 0），不能一律给 `i32 0`。
-   - 理由：兜底值要参与后续 IR 的类型校验，固定 `i32 0` 会让
-     `icmp eq i32 0, ptr %x` 这类比较直接触发 LLVM 校验失败
-     ("Both operands to ICmp instruction are not of the same type")，
-     编译期报错的位置离病因很远。
-   - 边界：兜底只保证**类型**正确，不保证**语义**——被丢弃的调用在 IR 里
-     根本不存在，运行期会静默取到默认值。排查"某个值莫名其妙是 0/null"
-     时，先看 IR 里这个 call 还在不在。
-14. **泛型基类的字段类型要按实例实参替换**：
-   - 动作：合并基类字段/属性到派生类成员表时，若基类是具体化实例
-     （`base_type->type_arg_count > 0`）且字段类型是类型参数，必须按实参
-     替换后再复制符号（`binder.c` 的 `binder_subst_type_param`）。
-   - 理由：不替换 → 继承来的方法在派生类上被发射成 `ret ptr null` 的空桩，
-     方法体整个消失（症状是"调用返回 null 且不报错"）。
-   - 边界：这条只管**字段类型**；泛型类作**基类**时的基类类型替换是另一处
-     缺口（见下一条）。
-15. **泛型的两处已知缺口（A418 / A419）**：
-   - 动作：写"泛型方法里按**方法级**类型参数实例化泛型类"（`new Foo<T,V>`，
-     V 是方法级类型参数）或"依赖型泛型基类"（`class V<T> : Plan<T>`）之前，
-     先知道这两条当前**不支持**：前者 `discover_generic_insts` 记不到 →
-     变体不发射 → 退化成擦除版、取值全是默认值（**静默失效**）；后者特化后
-     基类字段偏移错位 → 运行期空引用。
-   - 理由：这两类都是静默失效（不报错），比编译报错难查得多，且会诱使人
-     把"编译器不支持"误判成"自己代码写错"。
-   - 边界：可用的替代形态：类型实参留在**类级**（`class Base<T> { Inner<T>
-     inner; }` 正常）、具体实例化的基类（`class X : Base<Signup>` 正常）、
-     用 `Func<T,V>` 形参代替按 V 实例化。
-16. **泛型实参的实参类型必须被检查（`List<int>.Add("x")` 曾一路放行）**：
-   - 动作：给泛型容器/泛型类加成员时，实参类型要按**接收者的类型实参**
-     替换后再比：内建泛型从 `builtin_api.c` 的签名表取形参类型（T/K/V），
-     按 `recv->type_args` 替换；用户泛型类用 `zan_binder_subst_named` 替换
-     形参里的 T。两条路都要落到 `checker_arg_type_mismatch`。
-   - 理由：形参类型是**类型参数**时，旧的 `checker_arg_type_mismatch`
-     开头就 `return false`（"含类型参数就放行"）——于是
-     `List<int>.Add("字符串")` 编译通过，运行时把字符串指针存进 int
-     列表，读出来是**垃圾指针**（静默损坏，不是崩，比报错难查得多）。
-   - 根因（两条路都绕开了实参类型检查）：
-     - 内建泛型：`List`/`Dict` 没有 `sym`（成员签名在 `builtin_api.c` 的
-       表里，不是源码声明）→ `call_arg_signature` 拿不到签名 →
-       `check_call_arg_type` 从没被调用。
-     - 用户泛型类：`call_arg_signature` 看到 `recv->type_arg_count` 非零
-       就直接返回 NULL（怕泛型形参匹配不上）→ 实参检查整段被跳过。
-   - 边界：`checker_arg_type_mismatch` 本身对"值类型形参 + 引用类型实参"
-     这一格是放行的（只查"引用 ↔ 引用"）。所以泛型路径要**自己**补这一格，
-     别指望通用函数兜住——通用函数一收紧就会误伤 stdlib 里的 extern
-     原生调用（`NativeMemory.Base64Encode(nint, long)` 实参传 `byte[]`，
-     靠 irgen 侧的 `nm_arg` 转换）。
-17. **泛型类的 `this.field` 必须按当前实例替换类型实参**：
-   - 动作：`member_access_field_type`（`src/compiler_c/irgen_expr_core.c`）在
-     `this.x` / `base.x` 分支上要按 `g->cur_inst` 调
-     `subst_type_param_deep`，不能直接返回字段的**声明**类型。
-   - 理由：声明类型停在类型参数上时，元素类型判成"擦除的指针"——结构体
-     元素写进去的是临时对象的地址，读回来就是野指针（实测 0xC0000005）。
-     指针大小的元素（引用类型）恰好蒙对，所以这个缺陷能潜伏很久。
-   - 边界：**字段布局**是另一处（泛型类的结构体布局不随实例特化，值类型
-     字段仍会算错槽位大小，见 TASKS.md A421）——本条只管**表达式类型**，
-     两处要一起修才算彻底。
-18. **泛型类的字段布局不随实例特化（已知缺口，A421）**：
-   - 动作：写"泛型类持有值类型字段"（`class Box<T> { T value; }`）之前要知道
-     当前不支持：布局按声明处的字段类型算（类型参数 → 指针大小），具体实例
-     化时没有重算槽位大小 → 写超 → 堆损坏。
-   - 理由：症状是"构造时崩"或"读回是垃圾"，与用户的类型定义毫无关系，
-     定位成本极高。
-   - 边界：替代形态——把值类型放进 `List<T>`（元素类型走已替换的路径），
-     或让泛型类只持有引用类型字段。
-19. **运算符重载必须参与类型推导**：
-   - 动作：`infer_expr_type`（`src/compiler_c/irgen_expr_core.c`）的 `AST_BINARY`
-     分支，在走数值运算前先查有没有对应的 `op_*` 重载（`op_add` / `op_sub` /
-     `op_mul` / `op_div` / `op_mod` / `op_eq` / `op_neq` / `op_lt` / `op_gt` /
-     `op_le` / `op_ge`），查到就返回该方法的**返回类型**。
-   - 理由：推导返回 NULL → 重载分派被跳过 → 代码生成退化成**整数加法**，
-     LLVM 报 "Integer arithmetic operators only work with integral types"。
-     症状离病因很远：报的是加法不合法，真实问题是重载根本没被调用。
-   - 边界：运算符结果**再参与下一次运算**时最容易踩（`a * b + a`：第一
-     次的结果类型是 NULL，第二次运算就彻底失去类型信息）——推导必须能
-     链式传递。
-20. **运算符调用的实参形态要按期望类型归一化**：
-   - 动作：运算符调用路径（`src/compiler_c/irgen_expr.c`）拿接收者与第二个
-     实参时，若参数类型是 struct 而实参是指针槽位（`new 结构体(...)` 的
-     返回值），补一次 `LLVMBuildLoad2`；常规调用走 `coerce_args_to_params`，
-     运算符路径**不能假设**已经走过。
-   - 理由：否则报 "Call parameter type does not match function signature"，
-     而用户写的就是最普通的 `a + b`。
-   - 边界：标量与结构体的混合重载**只能标量在右**（`v * 2.0` 合法，
-     `2.0 * v` 编译器直接报 "cannot apply operator to 'double' and 'V'"）——
-     这是语言限制，不是缺陷，不要靠改编译器放宽。
-21. **跨编译单元的 struct 字段布局必须按需注册后取值**：
-   - 动作：`map_type`（`src/compiler_c/irgen.c`）的 `TYPE_STRUCT` / `TYPE_CLASS`
-     分支，在该类型尚未注册时按「有 `decl` 则先 `register_struct_type`」
-     再取字段类型——class 取**指针**，struct 取**值**；`map_tuple_struct`
-     的兜底分支同规则（原来写成 `if (!type->sym->decl)`，条件写反：有
-     声明、成员已绑定、能算布局时反而不注册）。
-   - 理由：漏注册 → 字段类型退化成 `i8*` → 类的字段布局整体错位 →
-     **静默内存损坏**（实测 `v 3,0.25` 把结构体的 y 读成了相邻的 double，
-     编译与运行都无报错）。这类缺陷比崩溃更难查：值是错的，不是没有。
-   - 边界：判定器是**跨文件**用例——结构体定义文件必须排在引用它的用户文件
-     **之后**编译，才命中旧的文件序缺陷（见
-     `tests/conformance/struct_field_layout/`）。
-22. **结构体类型注册表的条目指针在递归注册后失效**：
-   - 动作：`register_struct_type` 登记完自己就立刻记下
-     `int my_index = g->struct_type_count - 1;`，递归注册**之后**再用
-     `&g->struct_types[my_index]` 取条目取字段数据。
-   - 理由：递归注册会 realloc `g->struct_types`（数组搬家），事后用
-     `&g->struct_types[g->struct_type_count - 1]` 取到的是**别的类型**的
-     条目 → 字段数据互相覆盖 → 类型混淆 → **间歇性 0xC0000005**（同一
-     份代码 10 次编译崩 1 次）。
-   - 边界：任何"先记下元素指针、递归之后再解引用"的写法都要复查；**间歇性**
-     崩溃（同样输入时好时坏）优先怀疑缓存/表条目的生命周期，而不是随机性。
-23. **类布局的 vptr 槽必须整条继承**树**统一**（2026-11-25 起按树条件化）：
-   - 动作：`class_vptr_offset`（`src/compiler_c/irgen/irgen_type_map.c`）对"树根（最上层
-     非 object 祖先）的所有后代里有任一多态类（虚/抽象/覆写方法或接口）"的类返回 1，
-     否则 0；结构体与显式布局类型返回 0。计划由 `class_vptr_plan_compute` 在
-     `zan_irgen_emit` 注册任何类布局之前扫全部类型声明算出，计划外的类按旧口径留槽；
-     `ZAN_VPTR_ALWAYS=1` 退回一律留槽（二分用）。自举后端有自己的布局（`FieldBase`
-     一律留槽），与 C 宿主无须一致。
-   - 理由：曾按"本类或祖先多态"逐类决定，`Base`（无多态）与 `Derived : Base, IFace`
-     给同一字段两套下标（0 vs 1），派生类一继承就坏；后来一律留槽，又让 binary-trees
-     这类无多态节点白占 8 字节（槽恒 null）。按整棵树决定两头都对：同树同答案。
-   - 边界：字段下标只能有一个来源（`get_field_index` / `class_vptr_offset`），类型注册、
-     调试信息、ARC 释放、反射、字段走图都跟着它走。按首字比对身份的分派（接口分派、
-     object.ToString 候选链）只在有 vptr 的对象上命中，无 vptr 对象首字是字段值，
-     走兜底。判定器：`tests/conformance/inherit_interface_layout.zan`、
-     `tests/conformance/object_header_compact.zan`。
-24. **泛型类的每个实例化必须有自己的 vtable**：
-   - 动作：泛型类不能只发一张共享 vtable。`get_vtable_global_inst`
-     （`src/compiler_c/irgen_arc.c`）按实例实参生成 `__zan_vtable_<Class>$<token>`，
-     槽位指向该实例化的**特化版**方法体；`new` 表达式按实例化取表
-     （`src/compiler_c/irgen_expr.c`）。表**创建即填**（`emit_vtables` 在部分路径
-     上早于方法体发射，晚填会拿到全 null 的表）。**特化版与擦除版的 LLVM
-     签名不一致时退回擦除版**（值类型类型实参会改签名）。
-   - 理由：整类共享一张表时，槽位指向**擦除版**方法体 → 虚方法体里的 `is T`
-     拿不到类型实参 → 判定恒 false（**静默错值**，不报错）。特化版方法体早
-     就发射出来了，只是没被挂上——只看"方法体对不对"会误判成已修好。
-   - 边界：只管**虚调用槽**；非虚调用走类级实例化路由（`route_generic_method`）。
-     判定器 `tests/conformance/generic_virtual_dispatch.zan`。
-25. **形参↔实参映射口径：接收者不是第 0 个形参**：
-   - 动作：`infer_method_tp_bindings`（`src/compiler_c/irgen_expr.c`）的 `arg_base`
-     必须与发射端同口径：`(recv_expr && m_static) ? 1 : 0`——只有"静态方法经
-     实例表达式调用"时接收者才占第 0 个实参；**实例方法的接收者是 `this`**，
-     不是声明形参之一。`try_method_spec` / `emit_method_spec_call` 本来就是
-     这个口径。
-   - 理由：写成 `recv_expr ? 1 : 0` 时，实例泛型方法拿**接收者**去和形参类型
-     合一（形参 `Chan<T>` vs 接收者类，类型实参数对不上 → 一个都绑不上）→
-     `bind[0]` 保持 NULL → `get_or_create_method_spec` 的
-     `if (!bind[i] || !type_is_concrete(bind[i])) return -1` 拦下 → 调用退化成
-     **擦除版** → 体内 `is T` 折成常量 false（静默错值）。
-   - 边界：静态方法按推断调用本来就是对的（`recv_expr` 为 NULL）——别把"泛型
-     方法推断"整族当坏的，**实例/静态要分开看**；显式类型实参永远对。
-     判定器 `tests/conformance/generic_method_inference.zan`。
-26. **没有装箱设施：值类型↔引用类型的转换必须报错**：
-   - 动作：Zan **没有装箱**，`object` 只能装引用。值类型 → `object` 的三条
-     路径都要拦：① checker 的 `checker_cast_is_valid`（`dst->kind == TYPE_OBJECT`
-     时来源必须是引用类型）；② lambda 体类型 vs 委托返回类型
-     （`check_no_boxing_conversion`，表达式体在 `emit_lambda_typed`，块体的
-     `return` 在 `irgen_stmt.c` 且只在 `g->lambda_depth > 0` 时查）；③ 泛型
-     特化里的强转（`emit_expr_cast_expr`——checker 阶段类型参数还看不出来）。
-   - 理由：没拦住就是 `LLVMBuildIntToPtr`——`42` 变成指针 `0x2A`，之后任何
-     对象操作（ARC release 读头 / `is` 读 site 字）都在 `0x2A-16` 处读 →
-     **当场 access violation**（0xC0000005），退出时 ARC 再回收一次假对象 →
-     二次崩。lambda 那条还会先给出一个"非 null 的垃圾指针"，更难查。
-   - 边界：checker **不给 lambda 形参建类型**，也**不检查块形 lambda 的语句**
-     （`AST_LAMBDA` 分支直接 `return type_error`；`zan_checker_check_expr` 没有
-     `AST_BLOCK` 分支）——所以 lambda 的返回类型检查只能在 irgen 做。
-     `object → 具体类` 的下转照旧放行；真装箱（分配带类型描述符的堆对象）是
- 
-    独立战线，见 TASKS.md A454。
-27. **泛型值类型与 null 的比较必须在 IR 层折叠，不能直接发 `icmp`**：
+13. **未解析调用必须给诊断**。禁止用默认值掩盖失败。验证未绑定方法、错误参数、不可见成员及失败后的诊断恢复。
+14. **泛型字段与继承**。在当前闭合实例中替换字段、基类、参数与返回类型。检查跨单元结构体的大小、对齐、偏移及嵌套布局。递归构建布局可能扩容注册表，返回后重新取条目。
+15. **运算符重载**。语义绑定和发射使用同一目标。核对一元与二元形参、返回类型、值和地址的转换、操作数求值次数与临时结果释放。
+16. **虚表和调用槽**。在整棵继承树检查可选 vptr，验证通过基类型与接口调用时的具体实例、虚表槽和签名。接收者单独对齐，参数下标不能多偏移一位。用不同实参实例交叉调用，核对字段与 `is T`。
+17. **装箱与拆箱**。结构体通常按值传递，装入 `object` 或适用接口时保留类型身份和内联载荷。覆盖 `struct_boxing_implicit`、`struct_boxing_managed` 和 `cast_invalid_catch`。引用下转或拆箱失败抛出 `InvalidCastException`，引用型 `as` 不匹配返回 null。
+
+18. **泛型值类型与 null 的比较必须在 IR 层折叠，不能直接发 `icmp`**：
    - 动作：`emit_expr_binary` 里，当一侧是空指针常量、另一侧是**值类型**
      （struct / int / float）时，`==` 折叠成 false、`!=` 折叠成 true——值类型
      永远不是 null。两侧都要 `emit_release_owned_call_temp` 释放 owned 临时。
@@ -279,7 +103,7 @@
      `emit_binary_op_values`。语义口径：值类型 `v == null` 恒 false、
      `v != null` 恒 true；引用类型仍按指针比较。
    - 判定器：`tests/conformance/generic_value_null_compare.zan`。
-28. **表达式体 Lambda 返回结构体必须按值取出，不能直接 `ret` 求值地址**：
+19. **表达式体 Lambda 返回结构体必须按值取出，不能直接 `ret` 求值地址**：
    - 动作：`emit_lambda_typed` 的表达式体路径，当返回类型是 struct 且不是
      nullable 聚合时，先 `coerce_struct_value_arg(g, result, ret_type)` 按值
      取出再 `LLVMBuildRet`。
@@ -289,7 +113,7 @@
      块体 lambda 因为走 `emit_struct_value` 已经按值，**只有表达式体漏**。
    - 边界：nullable 聚合（`zan.nullable.*`）是另一种形态，跳过。
    - 判定器：`tests/conformance/lambda_struct_return.zan`。
-29. **catch 退出路径必须先释放异常对象、再释放局部变量；eh_slot 按 LIFO 弹**：
+20. **catch 退出路径必须先释放异常对象、再释放局部变量；eh_slot 按 LIFO 弹**：
    - 动作：所有从 catch 块退出的路径（return 带值 / return 无值 / break /
      continue / goto）都改成**先 `emit_release_active_catch_excs`、再
      `emit_release_owned_locals`**；`emit_release_owned_locals_except` 弹
@@ -302,7 +126,7 @@
    - 边界：catch 块内**正常执行到底**的路径不走这套释放；只有"从 catch
      里跳出"的路径要成对释放异常与局部变量。
    - 判定器：`tests/conformance/catch_return_release.zan`。
-30. **委托调用点必须按当前实例替换类型参数，否则与 lambda 的实际签名不一致**：
+21. **委托调用点必须按当前实例替换类型参数，否则与 lambda 的实际签名不一致**：
    - 动作：`emit_delegate_call` 里，若 `g->cur_inst` 非空且委托类型是
      `TYPE_DELEGATE`，先 `subst_type_param_deep(g, delegate_type, g->cur_inst)`
      替换类型参数，再用替换后的类型算形参/返回的 LLVM 类型；结构体实参走
@@ -313,9 +137,9 @@
      → `mov (%rcx),%eax` 崩溃（rcx=0）。
    - 边界：替换要**深替换**（`subst_type_param_deep`），嵌套在泛型实参里的
      类型参数也要换；只换顶层会漏掉 `Func<List<T>>` 这类形态。
-   - 判定器：`tests/conformance/mapping_profile.zan`（结构体目标）、
-     `tests/conformance/mapping_gen.zan`。
-31. **惰性构建的辅助函数会清掉"当前调试位置"——调用点必须兜底补 `!dbg`**：
+   - 判定器：`<zan-mapping>/tests/conformance/mapping_profile.zan`（结构体目标）、
+     `<zan-mapping>/tests/conformance/mapping_gen.zan`。
+22. **惰性构建的辅助函数会清掉"当前调试位置"——调用点必须兜底补 `!dbg`**：
    - 动作：`di_set_loc` 记下最近一次设置的位置（连同它属于哪个函数）；
      统一发调用的入口（`zan_call2`）在发码前检查"当前调试位置是否为空"，
      为空且**当前函数确实带 subprogram**、且那个位置**属于当前函数**时补回去。
@@ -338,7 +162,11 @@
      逐个试要试十几次。
    - 判定器：一条带 `-g` 编译的 conformance 用例（普通构建不产生调试信息，
      踩不到这条路径）。
-32. **`new List<T>(实参)` 必须按实参静态类型分流语义，数组实参不能落进集合初始化式**：
+   - 调试循环变量时，先用 GDB 核对断点命中次数和 `info locals`，再对照 `-g --emit-mir`。
+     `DebugInfoBuilder.DeclareLocal` 把源变量绑定到原栈槽。SSA 若将每次写入都改发到匿名临时量，
+     调试器会一直读到初值。保留调试构建中有名多次赋值变量的槽位，普通 `-O0` 仍可生成 phi。
+     `dap_integration` 在第 1000 次命中同时检查循环计数和累加值。
+23. **`new List<T>(实参)` 必须按实参静态类型分流语义，数组实参不能落进集合初始化式**：
    - 动作：`new List<T>(x)` 有两种语义——实参是 `List<T>` 时是拷贝构造
      （checker 置 `new_expr.list_copy`，irgen 按槽逐元素搬）；实参是 `T[]`
      时是**数组拷贝构造**（读 `zan_array_len`、逐元素取出后按槽步长写入）。
@@ -355,7 +183,7 @@
      不写任何文件，表象却是"自动安装反复触发"——三层排查全是假线索。
    - 判定器：`tests/conformance/list_array_ctor.zan`（string/int/空数组/
      快照独立性/结构体元素五组断言）。
-33. **手写 CFG 编辑必须同步维护 PHI 前驱表——VerifyModule 失败绝不能静默吞掉**：
+24. **手写 CFG 编辑必须同步维护 PHI 前驱表——VerifyModule 失败绝不能静默吞掉**：
    - 动作：optimizer 里折叠常量条件分支（`LLVMBuildBr(target)` + erase
      condbr）时，"本块→未选中后继"这条边同时消失，未选中后继块里每个
      PHI 中来自本块的 incoming 条目必须一并删除（LLVM-C 没有
@@ -378,8 +206,8 @@
      `module verification failed`——它出现即管线没跑。
    - 判定器：`tests/conformance/opt_constfold_branch_phi.zan`（注册处
      带 `-O1` 编译；普通 conformance 全在 -O0，永远踩不到这条路径）。
-34. **临时拥有接收者的成员赋值必须在赋值后释放该临时接收者**：
-   - 动作：在 `emit_expr_assignment`（`src/compiler_c/irgen_expr_ops.c`）处理
+25. **临时拥有接收者的成员赋值必须在赋值后释放该临时接收者**：
+   - 动作：在赋值表达式降低阶段处理
      `AST_MEMBER_ACCESS` 赋值（`obj.field = value` 或 `obj.prop = value`）时，若
      `obj_expr` 经由方法调用等表达式产生临时拥有对象（`expr_yields_owned_rc_value` 为真），
      必须在字段存储或属性 setter 调用完成之后，调用
@@ -393,7 +221,7 @@
      `emit_release_owned_call_temp` 内部识别并安全跳过）。
    - 判定器：`tests/conformance/arc_assign_call_temp_receiver.zan`。
 
-35. **软失败守卫的快路径要靠"版本化"而不是少查——合流点是性能杀手**：
+26. **软失败守卫的快路径要靠"版本化"而不是少查——合流点是性能杀手**：
    - 动作：try 外的守卫失败侧报告后合流回快路径（`phi(x, scratch)`、`safeidx`），
      合流之后 LLVM 不再知道 x 非空/下标在界，于是每次访问重查、经 phi 取址、
      不能 CSE/外提，夹在 retain 与 release 之间的守卫 invoke 还让 ARC 对消不掉
@@ -427,9 +255,29 @@
      stderr 逐字节相同）；`ZAN_NO_GUARD_VERSION=1` A/B，
      `ZAN_GUARD_VERSION_STATS=1/2` 看版本化了哪些环。
 
-36. **泛型接口要分别验证关联类型替换和静态成员分派**
+27. **按 `new` 站点内联的默认构造链必须断环——不能让降级随源码里的分配环无限递归**：
+   - 无显式构造函数的类没有 ctor 函数，每个 `new C()` 都在分配点内联 C 的字段/属性
+     初始化器与无参基类链（`EmitDefaultCtorChain`）。初始化器里只要有一条
+     `new` 能绕回正在展开的类（`Node Req = new Node2()` 且 `Node2 : Node`；
+     `Func<Node> F = () => new Node()`；泛型 `Box<T>? R = new Box<T>()`），旧实现
+     就在 MIR 降级里无限递归，编译器栈溢出（rc=139，种子同样）。
+   - 这些程序合法（条件/惰性分配可正常结束，真无限的按 C# 语义在运行期栈溢出），
+     所以修在降级而不是加编译错误：`MirLowerer.DefaultCtor` 维护内联栈，重入的类改为
+     调用离线合成的默认 ctor（与反射共用 `zan_def_ctor_<sym>` / `zan_def_gctor_<spec>`，
+     体在顶层 `DrainPendingLowering` 延后降级）；反射路径见已存在即复用，不重复合成。
+   - 判定器：`tests/conformance/default_ctor_init_cycle.zan`（`--check-leaks` 零泄漏）。
+
+28. **`using` 的异常出口必须执行 `Dispose`**
+   - `ComputeCallEhCleanup` 只记录 ARC 和弱引用清理。被调函数抛异常时，需要在资源初始化成功后建立异常帧，让传播路径通过 `EmitRethrowCleanup` 执行作用域清理。声明式 `using var` 保护所在块的剩余语句，包括后续资源初始化。
+   - 检查 `tests/conformance/using_var_inferred.zan` 的跨函数异常、嵌套逆序释放、内部捕获和提前返回。资源持有临时文件时，再检查工作线程取消后的临时目录，单独验证 ARC 不足以发现未关闭的文件句柄。
+
+29. **泛型接口要分别验证关联类型替换和静态成员分派**
    - `type Item` 是接口成员。只替换 `<T>` 会让正确实现 `Item Read()` 的类误报 E1015。
      校验签名前按成员符号补入具体绑定，继承的绑定沿泛型基类逐层替换。反例用不同的数组元素类型验证仍报 E1015。
    - `T.Code`、`T.Read()` 即使已绑定接口符号，生成调用时仍需要实现类。共享引用类型泛型体曾让两个类的不同返回值全变成 0。
      `MirGenericGctx` 检查类型参数上的静态接口成员，并把具体类型需求传递给转发函数。普通 `Echo<T>` 仍可共享。
    - 回归用例见 `interface_assoc_nested_signature`、`interface_assoc_bad_signature` 和 `static_abstract_reference_dispatch`。
+
+30. **静态字段省略运行时赋值前，确认后端能生成同一个初值**
+   - MIR 和 LLVM 两端共用 `StaticInitializer`。浮点字段的一元正负号可递归求浮点值，按位取反等整数表达式先按整数规则求值，再转换到浮点类型。曾因两端接受的表达式不同，`static double Mask = ~0` 在运行时读成了 0。
+   - 用 `static_float_initializer` 同时检查 `~0`、`-(~7)`、负浮点字面量以及只能在运行时执行一次的方法调用。另用 `publish_static_init_demand_ir` 检查启动代码保留哪些静态字段写入。

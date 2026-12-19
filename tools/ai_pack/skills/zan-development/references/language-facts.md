@@ -1,49 +1,27 @@
-# Language facts — the full list
+# Zan 语言与库用法
 
-> SKILL.md §3 keeps the highest-frequency compile blockers; this file holds
-> every fact: cast/`is` semantics, generics, strings, collections, async,
-> numerics, and each "it doesn't compile" trap. Read it before fighting
-> the compiler.
+## 类型推导、类型检查与所有权
 
-* Ternary `cond ? a : b` and type tests compose: `x is T ? a : b` parses
-  as the conditional (C# rule — `?` starts the true-arm when a top-level
-  `:` closes the construct). The nullable marker still wins when no `:`
-  follows: `x is int? i` tests against `int?`. **Unwrap patterns are not
-  supported**: `maybe is int n` (int? -> int) does not compile — test
-  `maybe is int?` instead. `as` on failure yields an empty string for
-  value-shaped targets, not null: check `!= ""`. （the parse
-  ambiguity was fixed in zanc; the old advice to write `(x is T) ? a : b`
-  is obsolete.)
-* **转型失败不抛异常，静默给目标类型的默认值**：`(string)某个非字符串对象`
-  得到 `""`，类转型失败同样静默。所以从 `object` 取值必须先 `is` 判类型，
-  别指望"转型失败"来暴露类型不对——它会把错误藏起来。（探针实测）
-* **泛型 `is T` 对字符串无效，具体类型的 `is string` 有效**：字符串装在
-  `object` 槽里没有分配点元数据，运行期类型名会报成 `object`；类类型不受
-  影响（`object o = new Box(); o is Box` 为真）。所以 `T Get<T>()` 里想用
-  `is T` 校验字符串会误判成"类型不符"——要判字符串就在注册时记类型标签
-  （`typeof(T).Name`），别指望运行期 `is`。
-* **`throw <表达式>` 按静态类型走**：`catch (Exception e) { throw e; }` 会把
-  具体异常类型退化成 `Exception`，外层的 `catch (MyEx)` 接不住（只接得住
-  `Exception`）。要保类型就 `catch (MyEx e) { throw e; }`，或者别在
-  `catch (Exception)` 里原样 rethrow——这条在"统一 catch 再抛"的包装层里
-  很容易踩，会让上层再也分不清异常种类。
-* **lambda 传给返回 `object` 的委托时，返回值必须显式是 `object`**：
-  `Factory f = () => { return "x"; };`（赋值给委托变量）能编过，但
-  `Take(() => { return "x"; })`（形参是返回 object 的委托）报
-  "no overload matches"——**传参位置**的 lambda 转换比赋值位置严格，写成
-  `return (object)"x";`。
-* **`object` 槽不装箱值类型**：`List<object>` 装不了 int。"任意值"容器
-  （参数化用例集合、异构结果表）只能收引用类型（string / 自定义类），
-  要装 int 就按类型分开收。
-* **委托不能装进 `object` 变量再比 null**：`object f = someDelegate;` 之后
-  `f == null` 会直接 access violation 崩掉。委托要留在类型化字段里
-  （`public delegate object Factory();` 这类具名委托类型可以直接用）。
-* **lambda 不能是 async；异步委托只能用方法组**：`async (JsonValue a) =>
-  {...}` 连解析都过不去（"unexpected token 'async' in expression"）。异步
-  委托的正规写法是**具名方法 + 方法组**：`MyFn f = h.Handle;`（`Handle` 是
-  `public async string Handle(JsonValue)`）——编译、运行都对。**最坑的是
-  同步 lambda 赋给 async 委托**：不报错，但**调用返回空串**（实测
-  `r3=` 空），静默错、还看不出错。所以异步委托一律用具名方法。
+* `var count = 10;` 由初始化表达式推导局部类型。字段、形参和没有初始值的声明写明确类型。`using (var resource = ...)` 在作用域结束时执行清理。
+* `object` 能保存装箱值。`var xs = new List<object>();` 后可 `xs.Add(42);`，再用 `xs[0] is int` 判断并以 `(int)xs[0]` 取回。需要同一类型的集合优先用 `List<T>`。
+* 引用下转和拆箱失败抛 `InvalidCastException`。引用型 `value as Dog` 不匹配时返回 `null`。先判断再解引用。`x is T ? a : b` 可用于条件表达式。
+* 结构体可作为数组元素。按值取出的是副本，修改副本后要写回目标。结构体装入 `object` 或实现的接口后仍保留具体类型，验证含受管字段的复制、覆盖与释放。
+* 异常传播要验证实际捕获类型。覆盖派生异常、`throw;` 重抛和跨异步等待的路径，防止包装层丢失原始异常。
+
+## 异步、文本与集合
+
+* `Func<int, Task<int>> next = async x => { await Task.Yield(); return x + 1; };`
+  支持在异步 lambda 内挂起。普通 lambda 内的 `await` 会报 E3032。
+  `static x => ...` 禁止捕获外层局部变量。异步委托仍须符合目标签名。
+* `Task<int> winner = await Task.WhenAny(a, b);` 后用 `await winner` 读取结果或异常。
+  需要下标时写 `await Task.WhenAnyIndex(a, b)`。`List<long>` 仍返回下标。
+  `task.IsCompleted` 是 `bool`。`await task.WaitAsync(timeout, token)` 只取消当前等待。
+* `new TimeSpan(ticks)` 单位是 100 纳秒。秒数用 `TimeSpan.FromSeconds(1.5)`。
+  `TotalSeconds` 属性保留小数，旧的 `TotalSeconds()` 方法向零截断。
+* `string.Length` 和字符串下标、切片按 UTF-8 字节计算。`"中😀"` 的
+  `ByteLength()`、`Utf16Length()`、`RuneCount()` 分别为 7、3、2。
+* `using Zan.Linq;` 后，`xs.AsDeferred().Where(...).Select(...)` 在枚举时读取列表。
+  直接调用 `xs.Where(...)` 仍在调用时创建结果列表。
 * **先保存任务，再统一等待**。`async string Fetch(string url)` 的调用可保存到
   `Task<string> t = Fetch(url);`。要取值，写 `string page = await t;`。
   `string[] pages = await Task.WhenAll(t, Fetch(b), Fetch(c), Fetch(d));`
@@ -66,13 +44,10 @@
   `F()[i]`、`F()[i].x` 曾让临时数组永不释放（`Queue<T>` 构造里的 `new T[1][0]`
   让每个 Queue 泄漏一块）。元素是**含受管字段的结构体**时数组仍按借用保留
   （取出的字段借用数组），热路径上先存局部再取（`index_temp_container_release`）。
-* **每次捕获异常曾泄漏约 136 字节**（2026-11-22 修复）：catch/重抛/协程根从不
-  结束 native `__cxa` 展开令牌。修复后 `std::uncaught_exceptions()` 在每次 catch
-  后归零（`eh_native_token_release`）；长驻服务里用异常做控制流不再线性涨内存。
 * **字符串方法是编译器内建，不在 stdlib 里**：`Trim` / `ToLower` /
   `ToUpper` / `StartsWith` / `EndsWith` / `Substring` / `IndexOf` /
   `LastIndexOf` / `Split` / `Replace` / `Contains` / `Equals` 定义在
-  `src/compiler/builtin_api.c` 的 `members_string`——grep `stdlib/**/*.zan`
+  `src/compiler/Sema/TypeChecker.Builtins.zan`——grep `stdlib/**/*.zan`
   找不到**不等于没有**。（同理 `StringBuilder`、`Task`、`Convert`、
   `Console` 也都是内建类型。）
 * **`JsonValue.Get` / `At` 的返回值可空**：`.Str(...)` 直接串上去会被编译器
@@ -84,55 +59,20 @@
   `JsonValue` 得用 `Put(key, value)`。把 `JsonValue` 传给 `PutJson` 报
   "cannot convert 'JsonValue' to 'string'"——`PutJson`/`AppendJson` 是
   "把一段**文本**解析进文档"，`Put`/`Append` 才是"放一个值"。
-* **接口里不能有字段**（Zan 的接口只有方法）。契约要暴露"上一次失败
-  的原因"就写成 `LastError()` 方法，实现类里**同时**留一个 `lastError`
-  字段给"直接用这个类"的调用方——仓库既有约定（`IRetriever` /
-  `IReranker` 都是这么写的）。
-* **构造函数不能 `this()` 链式调用**（实证，2026-10-27）：在构造函数体里
-  写 `this();` 报 "this call could not be resolved to any callable (no
-  method, delegate, operator or builtin matches)"。想复用初始化只能
-  **把初始化抄一遍**，或抽成静态工厂方法。想省事就别设计成"一个构造函数
-  调另一个构造函数"的形状。
 * **`string.IndexOf(needle, startIndex)` 的第二参是起始下标**（编译器内建，
   实证，2026-10-27）：从 `startIndex` 起找，返回**绝对下标**（找不到 -1）。
   自己写"查找第一个匹配位置"的辅助函数时**别写成"找到就继续往后找"**——
   那样只要找到过一次，函数最后仍会走到"没有更多匹配"那条分支，把已经
   找到的位置返回成 -1，"存在吗"这个问题永远得到"不存在"的答案。
-* **跨包 namespace 免声明**：`zanc --package-project <repo>` 会扫所有
-  `packages/*/src/`，跨包 `using` 直接可用，**不需要在 `zan.pkg` 里声明
-  依赖**（`Zan.Ai` 一直用 `Zan.Net` 的 `System.Net.Http.Client`，从没声明
-  过）。新加一个包只要 `packages/<Name>/src/<Ns>/...` + `zan.pkg`，
-  编译器就能解析到它的命名空间——不必先想好包名再改一堆引用。
-* **`Convert.ToString` 支持 int/long/double/bool**（编译器合成，stdlib 的
-  `Convert` 类里只写了 base64/hex 那套）——拼字符串时不用手写 `"" + n`。
+* 跨包依赖在 `zan.pkg` 的 `[dependencies]` 中声明，应用提交清单和 `zan.lock`。源码根可见不代表单独安装时依赖完整。用 `zan-pm install --frozen` 和 `zan-pm verify` 检查锁定版本。
 * Never list attribute names with `*/` inside a `/* ... */` comment —
   `data-on-*/data-if` closes the comment mid-sentence and the rest becomes
   code (209 cascading errors). Separate with `、` or spaces.
-* No C#-style collection initializers: `string[] xs = { "a", "b" };` fails
-  to parse (`unexpected token '{'`). Build a `List<string>` with `Add`
-  calls instead. （test-probe compile)
-* **Enums must be top-level** — `class Foo { public enum Bar { A } }` then
-  `Foo.Bar.A` fails with `cannot resolve member 'Bar'`. Declare the enum
-  at namespace scope (repo convention: one file per enum, e.g.
-  `Models/Agg.zan`, `Models/ColKind.zan`) and use the bare name.
-* **There is no NaN constant, but NaN is producible and detectable** —
-  `0.0/0.0` yields NaN and `v != v` detects it（`double` has no
-  `IsNaN`/`IsInfinity`; use `v != v` and a threshold for infinities）.
-  Still, don't use NaN as the "not computable" marker in a data table:
-  it renders platform-specifically through `Convert.ToString` and poisons
-  any downstream average. Leave the value unwritten and expose a separate
-  **validity mask**（a `List<bool>` parallel to the row indices）instead.
-* **Column stores truncate on type mismatch** — `DataCol.PutDouble` on an
-  `Int` column casts to `long`（16.67 → 16）. When a computed result is
-  fractional, write it to a **new Float column**, never over an integer
-  source column. （`Zan.DataFrame` window functions）
-* `new T[N]` is zero-initialized — a non-zero sentinel needs an explicit
-  constructor pass. Every slot reads `0` right after allocation; if an
-  incremental `Clear` only resets slots it has recorded (dirty buckets,
-  a used-slots list), the constructor — where nothing is recorded yet —
-  must loop-initialize all N slots itself, or the first insert chains onto
-  slot 0: self-loops, duplicated query hits, nearest-search hangs.
-  （spatial-hash probe hang)
+
+* `new T[N]` 创建默认初始化的数组。算法使用非零哨兵时显式填充。列式存储要确认列类型与写入方法相符，回读检查小数与边界值。
+
+## 网络与平台差异
+
 * TLS client trust roots differ per platform （MySQL/PG self-signed
   interop): Windows verifies via Crypt32 SSL chain policy against the system
   store; Linux auto-loads the distro CA bundle (`/etc/ssl/certs/
@@ -161,66 +101,19 @@
   方案重标记、密钥类型错配、长度与重复消息负例；不保留私钥。
   生产互操作再用默认 Python SSL 服务端、每次生成的 CA 与显式信任测试完整链、
   错 CA、错主机名、缺中间证书，检查负例仍失败，缺依赖显式 skip。
-  判定器：`tests/conformance/tls12_rsa_pss_exchange.zan` 与
-  `tests/integration/net_interop_test.py`（独立 Python/OpenSSL 实跑通过）。
-* **包级 static 持有 rc 集合 = 进程退出时的泄漏**（实证，2026-10-20）：编译器
-  退出期只释放**主编译单元**的静态字段，`packages/*/src/**` 里的
-  `static List<T>` / `static Dictionary<K,V>` 不参与回收——集合本身与它持有的
-  整条对象图都留到进程结束，`--check-leaks` 逐条报出。stdlib 的
-  `Activity.Current` 同理，靠 `Stop()` 显式清空。所以：**常驻可变状态放实例**
-  （使用者持有，生命周期跟着走），别放包级 static；确需进程级单例就提供
-  显式清空入口。
-* **值结构体没有运算符**（实证，2026-10-20）：`System.Numerics.Vector3` 只有
-  `Add`/`Subtract`/`Multiply`/`Dot`/`Cross` 等静态方法，**没有 `+ - *` 运算符**
-  ——写数学库必须逐分量展开（`new Vector3(a.X*b, a.Y*b, a.Z*b)`），
-  写 `a * 2.0f` 会在 codegen 阶段炸成 "Both operands to a binary operator are
-  not of the same type"。同理结构体字段不可用运算符表达式赋值。
-* **`new T(...)` 的值语义有坑**（实证，2026-10-20）：结构体构造临时对象在
-  表达式层面是**地址**，传给按值形参 / 存进集合槽位 / 赋给结构体字段时，
-  编译器需要按值取出——这条链路历史上没归一（`List<Vector3>.AddRange` 元素全 0、
-  `Vector3.Add(new Vector3(...), ...)` codegen 失败）。已在 irgen 收口
-  （`coerce_struct_value` / `coerce_args_to_params`）。写新代码时若又遇到
-  「结构体值莫名其妙变全零 / codegen 报 Call parameter type does not match」，
-  先怀疑这条链路，别改用户代码绕开。
-* **泛型实例化：类型实参在 `new` 处必须是具体类型**（实证，2026-10-21）：
-  具体类里写 `new Foo<Bar>()` 没问题；泛型类里写 `new Inner<T>()`（T 是**类级**
-  类型参数）也没问题——`Base<Signup>` 实例化时 T 就具体化了。但**泛型方法内**
-  `new Foo<T, V>`（V 是**方法级**类型参数）不行：变体不会被
-  `discover_generic_insts` 记录 → 不发射 → 调用退化成擦除版 → 取值一律
-  null/false/0，**不报错不抛异常**，规则静默失效。设计时把类型实参留在类级，
-  或改用 `Func<T, V>` 形参而不是按 V 实例化泛型类。（TASKS A418）
-* **依赖型泛型基类会算错字段偏移**（实证，2026-10-21）：`class Validator<T> :
-  Plan<T>` 能编译，但特化出的 `Validator<Signup>` 读基类字段的偏移是错的——
-  基类构造里字段还是好的，继承来的方法里再读就成了 null（"null reference
-  where an object is required"）。具体实例化的基类（`class X : Base<Signup>`）
-  正常；泛型类持有依赖型泛型**字段**（`class Base<T> { Inner<T> inner; }`）
-  正常。要"泛型基类的成员"就用组合（字段），别用依赖型基类。（TASKS A419）
-* **泛型类的虚方法体拿不到类型参数**（实证，2026-10-21）：`class Ch<T> : Base`
-  里 `Base.Accepts(object)` 是虚方法、`Ch<T>` 覆写它并写 `return m is T;`——
-  **经基类引用虚调用恒为 false**（`Base b = ch; b.Accepts(o)`），直接调用
-  `ch.Accepts(o)` 才对；虚方法体里转交非虚方法也没用。**方法组转委托同样
-  抹掉 `is T`**（`Func<object,bool> f = chan.Accepts;` → 恒 false），用
-  lambda 包一层才恢复。类型判定要**定型成委托放在派生类构造器里**
-  （`this.acceptsField = (object m) => { return m is T; };`），基类只调委托；
-  或者把 API 设计成非泛型。（TASKS A447）
-* **泛型方法在包单元里、类型实参靠推断 → 不单态化**（实证，2026-10-21）：
-  包里的 `Register<T>(Chan<T>)`，外面 `bus.Register(ch)`（推断）→ 方法体里的
-  `is T` 恒假（**静默不生效**：消息没人收）；写显式 `bus.Register<Order>(ch)`
-  就对。同一形状放单一编译单元里推断与显式都对。**跨单元调用泛型方法时，
-  类型实参要显式写**。（TASKS A448）
-* **值类型装不进 `object`**（实证，2026-10-21）：`object boxed = (object)v;`
-  （v 是 int）→ **当场 access violation**（0xC0000005），没有诊断也没有消息。
-  lambda 返回类型与委托返回类型不兼容（`Func<Order,object> f = (Order o) =>
-  o.id;`）→ **编译期不报错**，运行期给非 null 的垃圾指针，进程退出时 ARC 去
-  回收它再崩一次。凡是 `object` 参与的地方只放**引用类型**；值类型结果要用
-  泛型端点一路保留。（TASKS A449）
+  判定器：`<zan-net>/tests/conformance/tls12_rsa_pss_exchange.zan` 与
+  `<zan-net>/tests/integration/net_interop_test.py`（独立 Python/OpenSSL 实跑通过）。
+
+## ARC、委托与泛型
+
+* 对象字段持有回调时，核对回调是否强持有原对象。区分直接方法组、闭包与事件订阅，用释放后观察和泄漏报告验证。
 * **闭包捕获 `this` 会成引用环**（实证，2026-10-21）：把委托（闭包）存进自己
   的字段、闭包又捕获 `this` → 环 → ARC 回收不掉（`--check-leaks` 报出）。
   委托要捕获就捕获**独立的辅助对象**（如订阅表），别捕获宿主。
   控件内部子按钮事件同理：owner 持有子按钮、Click 闭包再强捕获 owner 也成环。
   用专用 action 对象保存 `weak` owner，闭包只捕获 action，触发时判 owner 存活；
   辅助对象不能再用强字段指回 owner。Tabs 曾因此留住 1006 个对象，修法见
-  `packages/Zan.Gui/src/Gui/Widget/Models/TabsAction.zan` 的 `weak Tabs owner`。
+  `packages/Zan.Gui/src/Zan/Gui/Widgets/Models/TabsAction.zan` 的 `weak Tabs owner`。
   验收同时真实触发 select/close/add 三条 Click 并断言行为，再做泄漏检查；
   `case_tabs_set_label` 已通过，不能只验证创建/销毁或编译通过。
   **S12 起**（2026-11-24）：`+=` 目标以 `this` 为根（`Click`、`btn.Click` 中
@@ -233,11 +126,6 @@
   装配不再成环；自写类似"宿主持有登记表、登记的闭包回指宿主"的结构照此办理。
   **S11 起**：类之间经字段（直接或经集合）声明出来的强环，编译器报 W2111 并给
   回指针加 `weak` 的 fix-it（`--diag=json` 里可直接应用）；见到 W2111 照改即可。
-* **`object.ToString()` 调不通**（实证，2026-10-21）：在 `object` 静态类型的
-  接收者上调 `ToString()` 报 "this call could not be resolved to any callable"。
-  用 `is` + 强转（`if (v is string) { string t = (string)v; }`）。装箱进
-  `List<object>` 的**值类型**在 `is` 下不认（探针里装箱 int 不匹配 `is int`），
-  别把值类型存进 `object` 再取回来。
 * **`Math.Min/Max` 按实参类型定型**：`int,int` 返回 `int`；`uint` 与有符号整数统一到 `long`，`ulong` 与有符号整数无可用重载、须显式转换，其余含 `long` 的整数对返回 `long`；有浮点实参时返回 `double`。不要因旧成员索引只列 double 就给全整数调用加收窄强转。类型检查与发码必须共用同一规则，长整数要用超过 `2^53` 的值验证，unsigned 高位还须验证无符号比较。
 * **计算属性可写**：`public bool IsValid { get { return ...; } }`（只有 getter
   形态）；`List<T>.Count`、`Dictionary<K,V>` 的 `Count`/`Keys`/`Values` 也是属性。
@@ -289,13 +177,6 @@
   name here"，而且**只报这一条**（改前是 "expected variable name" /
   "expected ')'" 这类通用消息，还跟一串级联报错，只能靠"换个名字就好了"
   反推）。写"分批解析"这类代码时容易撞上，起名用 `baseIndex` 之类。
-* **泛型容器的两条现状**（实证，2026-10-21）：
-  - 泛型类里的 `List<T>`（T 是类级类型参数）**装结构体元素**现在可用了：
-    元素类型会按实例替换，写入读回原样（`Zan.Game.Ecs` 的组件池就靠它）。
-  - 但**泛型类不能持有值类型字段**（`class Box<T> { T value; }`）：字段布局
-    不随实例特化，写入会超出槽位 → 堆损坏、读回是垃圾。要在泛型类里放值
-    类型，就放进 `List<T>`（或让泛型类只持有引用类型字段）。详见
-    `TASKS.md` A421。
 * **包级泛型委托可以自己声明**：`public delegate void EcsEach3<T1,T2,T3>(T1 a,
   T2 b, T3 c);` 合法，可作方法参数（依赖型实例化 `EcsEach3<int, T, U>` 也能用），
   写 ECS/事件这类"带类型参数的回调"不必绕开泛型。
@@ -303,21 +184,11 @@
   `public static V operator +(V a, V b)` 合法（同名同参的一组 `+ - * /`）。
   混合标量时**只能标量在右**：`v * 2.0` 合法，`2.0 * v` 编译器报
   "cannot apply operator to 'double' and 'V'"——语言限制，别绕。
-* **`List<T>` 取结构体元素是副本**（实证，2026-10-22）：`list[i].field = x`
-  改的是**副本**，不写回原元素。要就地累积（接触冲量、缓冲池槽位这类）就用
-  **类**元素（`List<ContactPoint>`），别用 struct。同理 `List<T>` 没有
-  `Sort` / `Remove(T)`，只有 `Count/Add/Reserve/AddRange/Insert/RemoveAt/
-  Clear/Contains/IndexOf/LastIndexOf/Reverse/ToArray`。
-* **结构体跨文件的字段布局曾被降级成指针**（实证，2026-10-22）：类的字段类型
-  声明在**另一个文件**时，旧编译器把字段类型降级成 `i8*` → 布局整体错位 →
-  **静默内存损坏**（值是错的，不是崩）。已修（`irgen.c` 的 `map_type`）。
-  判定器 `tests/conformance/struct_field_layout/`——新写"跨文件共享结构体"的
-  代码时先跑它，别自己判字段偏移。
-* **`List<T>.Count` 是属性，不是方法**（实证，2026-10-22）：写 `list.Count()`
-  编译器直接报 "'List<T>.Count' is a property, not a method: drop the '()'"。
-  内建 `Dictionary` 的 `Count`/`Keys`/`Values` 同理。**stdlib 的
-  Queue/Stack/HashSet/LinkedList 目前是 `Count()` 方法**（属性化改造未做）——
-  自己封装的类（`CellPath.Count()`）也是方法，**别把两类写法混用**。
+* **列表与字典**。`new List<int>(8)` 预留容量，`Count` 仍为零。已有列表可用 `Reserve(n)` 扩容。按值删除用 `Remove(item)`，按位置用 `RemoveAt(index)`，连续区间用 `RemoveRange(index, count)`。修改列表中的结构体时，读取到局部变量、更新字段后写回该索引。
+* `Sort()` 与 `Sort(comparison)` 原地排序。保留输入顺序时先构造 `var sorted = new List<int>(values);`，再调用 `sorted.Sort()`。比较器按负数、零、正数表示先后关系。
+* `List<T>.Count`、`Dictionary<K,V>.Count`、`Keys` 和 `Values` 是属性。每次读取 `Keys` 或 `Values` 都会构造新列表。按键排序后用 `map[key]` 取对应的值，避免把重新排序的键与原来的值逐下标配对。
+* 标准库的 `Queue<T>`、`Stack<T>`、`HashSet<T>`、`LinkedList<T>` 使用 `Count()`。对不同 SDK 版本或同名类型，核对实际导入的声明。
+* 跨文件共享结构体变更后，用不同字段值验证完整读写和传参，覆盖嵌套字段和数组元素。
 * **stdlib 集合全部可 foreach**（实证，2026-11-02）：Queue/Stack/LinkedList/HashSet
   实现 IEnumerable<T>，活枚举 + version 检测，迭代中修改下一次 MoveNext 抛
   InvalidOperationException；ConcurrentQueue 走 ToArray 快照（迭代中并发入队不影响
@@ -361,13 +232,6 @@
   不读 NUMBER_OF_PROCESSORS 环境变量（污染免疫、非 Windows 不再恒 1）；
   `string.AsView()` 返回非 owning {ptr,len} 视图，临时 string 上取视图
   ARC 释放后即悬垂（B-ID112，语言级生命周期缺口，勿脱离源对象生存期用）。
-* **ctest 用例选择速查**（实证，2026-11-03）：conformance 用例注册为
-  `case_<name>` 与 `case_det_<name>` 双变体，标签只有 full/standard（无
-  smoke）；单跑 `cd build && ctest -C Release -R "case_x|case_y"`；
-  test.ps1 参数是 `-Tier`/`-Match`（无 -Filter）。golden `.out` 只能用
-  cmake -P 的 execute_process 生成（PowerShell 重定向得 0 字节）；比对
-  用 stdout-only——`2>&1` 会把 stderr 软诊断（"runtime error: …"）混进
-  golden 造成假 DIFF。
 * **空安全是编译期硬检查**（实证，2026-10-22）：`JsonValue.Get(key)`、
   `List.First()` 等标为"可返回 null"的调用，其结果**直接取成员**会被编译器
   拦下（"'Get' can return null; accessing 'IsArray' on its result faults at
@@ -406,30 +270,13 @@
   不改现有数据库或停整个 distro。WSL 启动与 Windows loopback 转发探测带
   分阶段日志和有界超时，每轮报告进独立 `build/test-out/` 子目录。环境
   preflight 单独标 scope，不能当包验收通过；缺工具 explicit skip 且非零，
-  清理未确认也判失败。参考 `tests/integration/mysql_acceptance.py`，fixture
+  清理未确认也判失败。参考 `<zan-data>/tests/integration/mysql_acceptance.py`，fixture
   为同名 `.zan`；编译验收仍由持共享构建锁的会话执行。
-* **stdlib 的异常类型比想象中少**（实证，2026-10-22）：只有 `ArgumentException`、
-  `InvalidOperationException`、`IOException`（`FileNotFoundException` 继承它）、
-  `JsonException`、`NotSupportedException`、`TimeoutException` 等。
-  **没有** `DirectoryNotFoundException` / `UnauthorizedAccessException`——
-  写 catch 子句前先确认类型存在，否则编译报 "undefined type"。
-* **`out` 是保留字**：局部变量不能叫 `out`（报 "'out' is a reserved word
-  and cannot be used as a name here"）。`Math`、`String` 这类**大写标识符
-  按类型/命名空间解析**——`Math.PI` 在表达式里能用，但 `Math.PI.ToString()`
-  会报 "'PI' is not a known variable, type, or namespace"。
-* **`double` 没有 `IsNaN` / `IsInfinity`**（实证，2026-10-22）：用
-  `v != v` 判 NaN、用阈值比较判无穷（`v > 3.4028234663852886e+38`）。
-* **Zan 没有 `char` 类型**（实证，2026-10-23）：字符串是 UTF-8 字节串，
-  "单字符"就是长度为 1 的字符串；`s[i]` 返回**字节**（int）不是字符。
-  `string.Split` 的分隔符是 **string**（`s.Split(".")`；写 `s.Split('.')`
-  编译不过），**返回 `List<string>`**（不是 `string[]`），按字符拆用
-  `s.ToCharList()`，拼串用 `+`。
 * **`StringBuilder` 是编译器内建的**（实证，2026-10-26 复核修正）：
-  `src/compiler/builtin_api.c` 的 `BT("StringBuilder", ...)`——它**不是
+  见 `src/compiler/Sema/TypeChecker.Builtins.zan`——它**不是
   stdlib 源码**，但 `using System.Text;` 后可以直接用
   （`Append`/`AppendLine`/`ToString`/`Clear`）。stdlib 源码里搜不到
-  `class StringBuilder` 不代表它不存在——**内建类型要用
-  `src/compiler/builtin_api.c` 核实，别只看 stdlib 目录**。
+  `class StringBuilder` 不代表它不存在——**内建类型要查编译器内建表核实，别只看 stdlib 目录**。
   （`List<T>` 与 `Dictionary<K,V>` 同理，都是内建。）
 * **`JsonValue.Parse` 对坏 JSON 抛异常，不是返回 null**（实证，2026-10-26）：
   畸形 JSON 抛 `JsonException`（"Malformed JSON at position N"）。
@@ -437,20 +284,6 @@
   以为它返回 null 而直接 `if (root == null)` 判断的代码，遇到畸形响应
   会把异常抛给调用方。`JsonValue.ParseLenient` 是不抛的版本（返回
   已解析的部分）。
-* **包的命名空间按目录推导，`using` 要写到最深的那层**（实证，2026-10-26）：
-  `packages/Zan.Net/src/System/Net/Http/Client/HttpClient.zan` 声明的是
-  `namespace System.Net.Http.Client;`——`HttpClient` **不在**
-  `System.Net.Http` 里，`using System.Net.Http;` 拿不到它，必须
-  `using System.Net.Http.Client;`（`System.Net.Http` 里放的是
-  `HttpResponse`/`HttpRequest`）。判定方法：grep 目标类型所在文件的
-  `^namespace` 行，别按目录名猜。
-* **泛型方法从数组实参推不出类型参数**（实证，2026-10-23）：
-  `Pick(arr)`（`arr` 是 `string[]`）报 "could not be resolved to any callable"，
-  必须显式 `Pick<string>(arr)`；`List<T>` 实参则能推断（`rng.Pick(list)` 正常）。
-* **泛型 `T` 上调不到 `.Equals`**（实证，2026-10-23）：`List<T>` 元素上写
-  `items[i].Equals(value)` 报 "could not be resolved to any callable"。要按值
-  去重就用 `HashSet<T>`（相等规则：值类型按值、字符串按内容、其他引用类型
-  按身份）。
 * **实例方法组强持有接收者**：`callback = this.Handle` 与裸 `Handle` 都创建接收者闭包；对象持有委托、委托又持有对象就成强环，需清空或解除订阅。直接回挂当前对象触发 E2009，宿主返回当前实例方法组触发 E2072（自举尚缺此返回警告）；局部别名与任意对象图不在静态警告的完整覆盖范围内，不能把“无警告”当作“无环”。静态方法组、已有委托字段与同名局部遮蔽不得误报。回归：`method_group_this_cycle` / `method_group_this_return` / `method_group_this_clean`。
 * **闭包捕获 `this` 逃逸方法作用域会触发 ARC 警告**（实证，2026-10-23）：
   `return this.Of<string>(n, i => this.random.String())` 报 "returned closure
@@ -458,11 +291,6 @@
   变量（`Random r = this.random;`），lambda 里只用局部变量，警告消失。
 * **`int` 的十六进制字面量超过 0x7FFFFFFF 要 `unchecked`**：
   `unchecked((int)0x80000000)`；否则溢出编译报错。
-* **Zan 没有装箱：值类型装不进 `object`**（实证，2026-10-27）：`(object)42`
-  编译期报错 `cannot convert 'int' to 'object': value types cannot be boxed`。
-  `object` 只能装引用（类实例、字符串、数组、委托、接口）。要"擦除"一个
-  值类型的结果，就把类型一路保留在泛型里（`QueryEndpoint<T, TResult>`、
-  `Func<T, TResult>`），别指望 `object` 能兜住。
 * **lambda 的返回类型必须和委托的返回类型兼容**（实证，2026-10-27）：
   `Func<Order, object> f = (Order o) => o.id;` 编译期报错
   `cannot convert 'int' to 'object' in lambda return`——委托返回 `object` 时，
@@ -473,23 +301,19 @@
   经基类引用的虚调用现在判定正确（每个实例化一张 vtable）。早年的绕行
   "把类型判定挪进派生类构造器、定型成委托再交给基类调用" 现在**不必**了，
   但保留也无害。
-* **`default(T)`、顶层函数、`List<T>.At()` 都不存在**（实证，2026-10-28）：
-  `default(int)` 报 "unexpected token 'default' in expression"；文件级
-  函数报 "expected type declaration (class, struct, interface, enum, or
-  delegate)"；`list.At(0)` 报 "'List<T>' has no member 'At'"（只有下标
-  `list[0]`）。要"默认零值"就显式写 `int x = 0;`。
-* **泛型里 `new T()` 静默返回 null**（实证，2026-10-28）：`class Box<T> { public
-  T Make() { return new T(); } }` —— **编译期零诊断、运行期返回 null**（实测
-  `Box<string>.Make()` 得到 null）。编译器不检查 T 有没有无参构造器，也不
-  报"无法实例化类型参数"。凡是泛型工厂/容器要造 T，一律要求调用方传
-  **工厂委托**（Func<TTarget>`），调用点再判空兜底。
-  （已登记 TASKS.md A462，尚未修。）
+* **泛型里 `new T()` 需要 `where T : new()` 约束**（已修复，原 TASKS A462）：
+  未声明 `where T : new()` 时编译期直接报 `E2057`，不再静默返回 null；
+  或要求调用方传工厂委托（`Func<TTarget>`）。
+* **线程亲和与确定性检查改为特性驱动**（`[UiThreadOnly]` / `[UiDispatch]` / `[NonDeterministic]`）：
+  标记 `[UiThreadOnly]` 的类及其子类在后台线程（`Thread.Start` / `Task.Run`）直接访问
+  触发 W2211/E3109，经标记 `[UiDispatch]` 的方法投递的回调豁免；标记 `[NonDeterministic]`
+  的命名空间/类型/成员在 `[Deterministic]` 作用域内被拒绝（S0132）。
 * **结构体是值语义，成员赋值改的是副本**（实证，2026-10-28）：`Pt q = h.P;
   q.X = 99;` 之后 `h.P.X` 仍是原值——`q` 是副本。凡是"变换/映射/原地更新"
   类 API，签名必须**交还新值**（`Func<TSource, TTarget, TTarget>`），就地
   改成员改的是副本、调用方看不到。（`Zan.Mapping` 的成员规则按这条设计。）
 * **委托家族 C# 同名，多参按 arity 自动合成**（实证，2026-11-02）：
-  stdlib/Action.zan 声明 `Action<T>`、`Func<T,TResult>`、`Predicate<T>`
+  `stdlib/System/Action.zan` 声明 `Action<T>`、`Func<T,TResult>`、`Predicate<T>`
   遮蔽内建合成；0 参 `Action` 与 0 参 `Func<TResult>` 仍由内建提供；
   多参请求（`Action<T1,T2>`、`Func<T1,T2,TResult>`、`Action<T1,T2,T3>` 等）
   由编译器按泛型 arity 独立合成同名委托，无需声明直接可用，不同 arity
@@ -502,68 +326,21 @@
   句柄，返回 **0 是拿不到**（别的进程或别的句柄正持有）。同进程内第二次调用
   同样返回 0——所以它能当"单写者"闸门用，但**不要在同进程里嵌套调用**。
   配 `File.Unlock(handle)` 释放。
-* **`Dictionary` 是内建类型，不在 stdlib 目录里**（实证，2026-10-29）：
-  `src/compiler/builtin_api.c` 的 `members_dict`（同 `List<T>` / `StringBuilder`）。
-  `Count` / `Keys` / `Values` 都是**属性**不是方法，写 `map.Count()` 报
-  "'Dictionary<K,V>.Count' is a property, not a method"。
 * **泛型方法里可以创建捕获泛型形参的闭包**（实证，2026-10-29）：
   `void Register<T>(...)` 里把 `fromJson(argsJson)` 写进 lambda 再赋给
-  Func<string, R>` 能正常工作（`T` 在闭包里可用）。这条让"泛型强类型 +
+  `Func<string, R>` 能正常工作（`T` 在闭包里可用）。这条让"泛型强类型 +
   显式序列化委托"这种没有反射也能做的设计成立。
 * **`Directory.GetFiles` 返回完整路径（C# 口径，实证 2026-11-02）**：磁盘项拼 ReadPath 解析目录、内嵌项拼原始 path；裸文件名用 `Directory.GetFileNames`（承接旧裸名契约，内嵌枚举同语义）。注意 `GetDirectories` 仍是裸目录名（既有调用面大，迁移另行安排），完整目录路径用 `GetDirectoryPaths`。曾按裸名实现是 C# 移植陷阱，已迁 48 站点（27 处拼接裸名改 GetFileNames，叶子提取/计数类保持 GetFiles 自动升级）。
 * **`File.AppendAllText` 不加 BOM**（实证，2026-10-29）：追加的内容原样写入，
   换行按传入的字符串来（自己带 `\n`），不会替你补 BOM 或转成 CRLF。
   读回来用 `File.ReadAllText` / `ReadAllLines`。
-* **`var` 是保留字，不能作变量名**：局部变量写 `var x = 1;` 报 "'var' is a
-  reserved word and cannot be used as a name here"——和 `out` / `base` 同一类
-  坑。要类型就显式写类型。
-* **同名泛型与非泛型类型不能共存**（实证，2026-10-21）：同一作用域里写
-  `class Foo` 和 `class Foo<T>` 报 "duplicate type declaration 'Foo'"——绑定器
-  按**名字**占位（`src/compiler/binder.c` 的类型声明分支用 `scope_find` 查名字，
-  **不看类型参数个数**），同名即冲突，与泛型实参无关。要"同一概念的两种形态"
-  就让泛型版另起名（如 `BenchCase` / `BenchCaseT`）。
-* **嵌套类型不能做数组元素类型**（实证，2026-10-21）：`Outer.Inner[]` 报
-  `undefined type 'Outer.Inner'`。但 `Outer.Inner` 作**普通类型引用**、作
-  **泛型实参**都正常，**命名空间限定**的数组元素（`System.Text.Encoding[]`）
-  也正常——只有"嵌套类型 + 数组"这一格是坏的。数组路径会先解析"包装节点"自己
-  的名字，解析不到就早退，元素真正的解析（`array_element`）排在它后面。
-  要让嵌套类型进数组/列表元素位置，只能把它提到**命名空间层**。
-* **`Exception.message` 不可写**（实证，2026-10-21）：派生异常不能在构造后补
-  细节——`e.message = "..."` 编译不过。细节要在 `base(...)` 里拼好：把拼接提成
-  静态方法（`static string Combine(string text, string detail)`）再
-  `base(Combine(text, detail))`（base 参数里只能调表达式，提成静态方法才
-  拼得出来）。
-* **`Convert.ToDouble` / `Convert.ToInt64` 对坏输入静默返回 0**（实证，
-  2026-10-21）：`Convert.ToDouble("abc")` 给 0 且**不抛异常**——拿它当校验用，
-  坏输入会被当成"值就是 0"。诊断数据（账单 / 日志 / 外部 CSV）里一个写坏的
-  值因此变成"0 毫秒"而不是"这一行坏了"，把排序和统计整个带偏；诊断数据里
-  **错的值比没有值更坏**（人会照着假数据去优化）。要校验就自己严格解析：只接受
-  `[+-]?digits[.digits][(e|E)[+-]?digits]`，失败判失败（由调用方决定"跳过并
-  计数"还是"报错"）。坑出处：`packages/Zan.Game/src/Game/Data/README.md` 记过
-  一次（DataValues 的严格数值解析），`Zan.Game.Profiler` 的账单解析又踩一次。
-  **推论：`try { Convert.ToInt32(v) } catch { 回落默认值 }` 永远不会进 catch**
-  ——坏输入不抛异常、直接给 0，于是"解析失败就回落默认值"的语义实际变成"坏值
-  被读成 0"，而那圈 try/catch 是死代码。配置项、命令行参数这类"读进来再解析"
-  的地方要回落默认值，就得自己逐字符严格解析（逐位校验 + 失败返回 false），
-  别指望 catch。坑出处：标准库配置子系统的 `GetInt` 一直挂着这样的 try/catch，
-  坏配置被读成 0 而不是调用方给的默认值。
+* 用解析 API 验证外部文本。需要区分无效值和合法零值时检查 `TryParse` 的布尔结果，测试空输入、格式错误和超界值。
 * **`JsonValue.SetAt(i, v)` 只替换已有元素，不追加**（实证，2026-10-21）：它内部
   是 `if (i < items.Count) items[i] = v;`——对 `NewArray()` 建出来的空数组调
   `SetAt(0, ...)` **静默什么也不做**，序列化出来是 `[]`。追加元素要用
   `Append(v)`（另有 `AppendStr` / `AppendInt` / `AppendDouble` / `AppendBool`）。
   症状是"JSON 报告里数组永远是空的"，而 `Set` 写对象字段是好的——同一个类里
   一半正常一半为空，很容易怀疑是自己数据结构写错了。
-* **`List<T>` 没有 `Sort`**（实证，2026-10-22）：编译器内建成员表里没有它，
-  `list.Sort(...)` / `list.Sort((a, b) => ...)` 都不存在。要排序就自己写
-  **稳定归并排序**（读—改—写，不用原地交换的下标赋值语义），返回**新列表**
-  不改传入的列表——调用方的顺序往往带语义（"帧的时间顺序"），被排序函数改了
-  就没法再按时间看了。坑出处：`Zan.Game.Profiler` 的 `ProfSort` 已经踩过并
-  写好了可复用的实现；`Zan.Game.Debug` 的实体排序照它的路子写。
-* **`Convert.ToString` 不存在**（实证，2026-10-22）：`Convert` 里只有
-  Base64 / Hex 那几个（`ToBase64String` / `FromHexString` / `ToHexString`），
-  **没有 `ToString` 重载**——`Convert.ToString(5)` 编译不过。数字转文本直接用
-  数字自带的 `ToString()`（`5.ToString()`、`v.ToString()`）。浮点要定点格式
-  就自己写（`ProfNum.Fixed` 那种），别指望 `Convert.ToString(double)`。
 * **`Gui.Mat4` 是唯一能直接喂渲染管线的 4x4 矩阵，布局别搞反**（实证，
   2026-10-30）：`Gui.Mat4` 是**列向量**约定（`v' = M * v`）+ 行主序存储
   （`m[row*4+col]`）：
@@ -582,35 +359,26 @@
 * **编译器会检查可空返回值**（实证，2026-10-30）：可能返回 null 的方法
   （自己写的取值器，如 `ItemAt(i)`）直接取字段，编译器报 "'X' can return
   null; accessing 'Y' on its result faults at runtime"——先判空再用。
-* **结构体数组没有先例**（实证，2026-10-30）：生态里 `float[]` / `int[]` /
-  `string[]` / `byte[]` 一堆，`Vector3[]` / `Quaternion[]` 这类**结构体数组
-  一次都没出现过**——要存一组结构体（比如六个视锥平面）就用 `float[]` 摊平，
-  别赌语言支持。
-* **每帧热路径上的排序自己写**（实证，2026-10-30）：`Zan.Linq` 的
-  `OrderBy` / `MergeSort*` 每次调用都新分配一组 `T[]` + 键数组 + 结果 `List`
-  ——放在"每帧重建一次"的渲染计划这类热路径上就是纯 GC 压力。包内自带一份
-  **复用缓冲**的归并排序更合适（`List<T>` 没有 `Sort`，见上面那条）。
-* **`using` 指向不存在的命名空间是纯 no-op——只打一条 `ZANPKG_MISSING`
-  警告，不引入任何名字**（实证，2026-10-30）：编译器按"命名空间 = 目录"找包
-  （`src/compiler/main.c` 的 `auto_include_namespace` →
-  `zan_pkg_source_index_visit` → `pkg_index_find_namespace`），而包索引是按
-  文件**声明的命名空间**建桶的——`packages/Zan.Gui/src/Gui/Rendering/` 里的
-  文件声明的是 `namespace Gui;`，所以既没有 `namespace Gui.Rendering;` 可供
-  索引，那个目录**也不会**被当命名空间导入。找不到 = 只打警告。
-  - 两条推论：① 写 `using` 指向不存在的命名空间**不会编译失败**，只留一条
-    噪声——所以"能编过"不等于"写对了"；② 删掉这类 `using` **不改变任何名字
-    解析**，可以放心清。仓库里曾有 97 处这样的 `using`（三个 GUI 包），已清。
-* **命名空间与目录是解耦的**（实证，2026-10-30）：`packages/*/src/A/B/C/`
-  里的文件可以声明 `namespace A;`——目录只用来"给命名空间找包"，不决定
-  命名空间本身。写 `using A.B.C;` 之前先确认**真有这么个命名空间**
-  （`grep -rn '^namespace A.B.C' packages/ stdlib/`），别看着目录名就写。
-* **子命名空间的类型要显式 `using`**（实证，2026-10-30）：`using System;`
-  会把 `stdlib/System` 整棵子树拉进来，靠它"顺便"解析到 `System.Json` 的
-  `JsonValue` 是**依赖副作用**——要 `JsonValue` 就写 `using System.Json;`
-  （仓库里 6700+ 个文件都这么写），别指望父命名空间兜底。
+
+## 包和命名空间
+
+* `using X;` 只加载声明 `namespace X;` 的文件。引用 `X.Y` 的类型必须单独导入 `X.Y`。核对条件编译后的实际声明，目录名只能帮助定位。
+* 包若在清单头部声明 `namespace_root`，只为这个根和它的后代建索引。`namespace_layout = "directory"` 还要求 `src/` 下的路径与命名空间逐段匹配，注意大小写和 `Models/` 规则。目录布局不会改变精确导入语义。
 * **ORM 的 `Insert<T>` / `Select<T>` / `Update<T>` / `Delete<T>` 是扩展方法，
   不是 `IDbConnection` / `IDbExecutor` 的接口方法**：真身在纯反射 ORM 库
-  `packages/Zan.Data/src/System/Data/Orm/`（`DbExtensions.zan` 按反射物化
+  `packages/Zan.Data/src/Zan/Data/Orm/`（`DbExtensions.zan` 按反射物化
   实体行），静态绑定——泛型基类模板体里的 `db.Select<T>()` 也直接解析。
   看到"接口上没有 `Insert`"**不要去补接口**——补了只是多一份要同步的
   空契约；泛型仓储按惯例继承使用，由派生类把 `T` 落成具体实体。
+* **数值热循环的三条性能事实**（实证，2026-12-05，图像解码器提速 3–18 倍）：
+  ① `arr[i]` 每次都带空判 + 长度比较 + 从栈上重载数组指针，阻断向量化；对已证明
+  下标安全的内核，入口取一次 `nint p = (nint)arr;`（指向元素 0），内层用
+  `NativeMemory.At<T>(p, (long)i)` 读写（返回 ref，可赋值），探针里简单求和快
+  约 9 倍。数组须被局部变量持有以保活；越界不再有保护，下标必须由结构保证。
+  ② 热函数里**调用对象的方法**（如 `reader.Refill()`）会让整个函数带上 EH 临时
+  槽 / TLS 状态与参数 retain/release；把状态放进局部变量或 `long[]` 状态块（经
+  指针读写），只在慢路径调方法，或把被调方改成只收 `nint`/基本类型的 `static`。
+  ③ `Parallel.ForRange` 的循环体里**别反复从共享对象取数组/对象字段**——每次取都
+  是对同一引用计数的原子增减，多核下缓存行乒乓，比串行还慢；进并行区前把指针与
+  标量收进 `long[]`“计划表”，体内只碰它。另：`ForRange` 区间不足 64 时直接串行
+  执行，切勿在其中做线程间互等；真要两段流水线用 `Thread.Start` + `Semaphore`。

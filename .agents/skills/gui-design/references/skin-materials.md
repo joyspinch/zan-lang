@@ -37,6 +37,6 @@
 3. 检查 `Style.ApplySheet` 的控件、`Style.ApplyPartSheet` 的部件以及实际子控件。例如 `slider::thumb` 与 `.slider-thumb` 要同色，`checkbox::box` 与 `.checkbox-indicator` 都要能响应选中和禁用。状态变化后再用截图或像素采样查最终效果。
 4. 八位颜色按 `#AARRGGBB` 写。透明色须先合成再测。动画时长用 `--anim-fast` 等时间令牌。关闭动效时仍须能分辨当前状态。
 
-## 仓库内新增皮肤
+## 在 Zan.Gui 独立包仓新增皮肤
 
-在 `packages/Zan.Gui/skins/<name>/skin.css` 定义名称、顺序、明暗和令牌。在 `packages/Zan.Gui/src/Zan/Gui/Core/Styling/Skin.zan` 的 `BuiltInNames()` 与 `packages/Zan.Gui/zan.pkg` 的 `baseline=` 同步注册。改名要验证旧配置映射和用户自定义同名包。对照 `tests/conformance/gui_skin_theme_vars.zan` 和 `tests/gui/interaction_feedback_input_test.zan` 补状态与真实输入测试。检查组件陈列馆和主题抽屉，重新编译嵌入皮肤资源后再截图。
+在 `<zan-gui>/skins/<name>/skin.css` 定义名称、顺序、明暗和令牌。在 `<zan-gui>/src/Zan/Gui/Core/Styling/Skin.zan` 的 `BuiltInNames()` 与 `<zan-gui>/zan.pkg` 的 `baseline=` 同步注册。改名要验证旧配置映射和用户自定义同名包。对照 `<zan-gui>/tests/conformance/gui_skin_theme_vars.zan` 和 `<zan-gui>/tests/gui/interaction_feedback_input_test.zan` 补状态与真实输入测试。检查组件陈列馆和主题抽屉，重新编译嵌入皮肤资源后再截图。
