@@ -20,14 +20,23 @@ import {
   NSkeleton
 } from 'naive-ui';
 import { useResizeObserver } from '@vueuse/core';
-import type { ColumnDef, GridApi, GridContextMenuContext, SortModelItem } from 'zan-grid';
+import type { GridApi, SortModelItem } from 'zan-grid';
 import { Grid } from 'zan-grid';
 import '@/styles/css/zan-grid.css';
-import { fieldAsync, getListAsync, listConfAsync } from '@/service/api/common';
-import { resolveCrudActionUrl } from '@/service/protocol';
+import { getListAsync, listConfAsync } from '@/service/api/common';
 import { useAuthStore } from '@/store/modules/auth';
 import { tablePreferences } from './table-preferences';
+import { useZanTableCellEdits } from './composables/useZanTableCellEdits';
+import { useZanTableOverlays } from './composables/useZanTableOverlays';
 import { useZanTablePreferences } from './composables/useZanTablePreferences';
+import {
+  appendApiPath,
+  getTabField,
+  getTabIndex,
+  replaceApiController,
+  resolveTabMode,
+  useZanTableTabs
+} from './composables/useZanTableTabs';
 import { useZanTableTools } from './composables/useZanTableTools';
 import ZanTableColumnChooser from './table/ZanTableColumnChooser.vue';
 import ZanTableFilterBar from './table/ZanTableFilterBar.vue';
@@ -35,7 +44,6 @@ import ZanTableSummaryStrip from './table/ZanTableSummaryStrip.vue';
 import ZanTableToolbar from './table/ZanTableToolbar.vue';
 import { useThemeStore } from '@/store/modules/theme';
 import { useShellStore } from '@/store/modules/shell';
-import { resolveContextChartCandidate as resolveGridContextChartCandidate } from './chart-adapter';
 import { useLayerScope } from './layer-helper';
 import { useZanColumns } from './composables/useZanColumns';
 import {
@@ -48,24 +56,15 @@ import {
   type RowSelectableRule,
   type SummaryCardItem
 } from './protocol-normalizer';
-import { inferColumnValueTypeFromSample } from './column-helpers';
-import {
-  SERVER_MENU_ACTION_KEY_PREFIX,
-  getServerMenuAction,
-  useZanContextMenu
-} from './composables/useZanContextMenu';
+import { useZanContextMenu } from './composables/useZanContextMenu';
 import { isInstantFilterType, useZanFilterBar } from './composables/useZanFilterBar';
-import { changedFields, createCellSaves } from './cell-edits';
 import { createPageQuery } from './page-query';
 import { usePageActivity } from './composables/useVisiblePage';
 import { useZanActionDispatcher } from './composables/useZanActionDispatcher';
 import type { ZanTableFilterStrategyProvider } from './filter-strategy-storage';
-import { cloneFilterStrategyState, defaultFilterStrategyProvider } from './filter-strategy-storage';
 
 const HeaderChartStrip = defineAsyncComponent(() => import('./HeaderChartStrip.vue'));
 const LeftMasterPanel = defineAsyncComponent(() => import('./LeftMasterPanel.vue'));
-const FilterStrategyContent = defineAsyncComponent(() => import('./forms/FilterStrategyContent.vue'));
-const GridChartContent = defineAsyncComponent(() => import('./forms/GridChartContent.vue'));
 
 interface Props {
   tableName?: string;
@@ -118,7 +117,6 @@ const narrowPanel = computed(() => pageWidth.value < 840);
 
 const loading = ref(false);
 const rows = shallowRef<any[]>([]);
-const inferredColumnTypes = shallowRef<Record<string, ColumnDef['type']>>({});
 const total = ref(0);
 const currentPage = ref(1);
 const searchExpanded = ref(false);
@@ -127,10 +125,7 @@ const filteredResult = ref(false);
 const pending = ref(false);
 const compact = computed(() => tableWidth.value < 700);
 const visibleFilterCount = computed(() => compact.value ? 1 : tableWidth.value < 1040 ? 2 : 3);
-const tabs = ref<any[]>([]);
-const tabMode = ref<'pages' | 'tags'>('tags');
 const activeApiObj = ref('');
-const activePageTab = ref('');
 const tools = ref<any[]>([]);
 const menuItems = ref<any[] | Record<string, any[]>>([]);
 const summaryCards = ref<SummaryCardItem[]>([]);
@@ -188,115 +183,49 @@ const hiddenFilterNames = computed(() => moreFilters.value.filter(item => {
   return Array.isArray(value) ? value.length > 0 : value != null && value !== '';
 }).map(item => item.Name || item.label || item.Field || item.field));
 
-const isPageTabs = computed(() => tabMode.value === 'pages');
-const activeTabKey = computed(() => (isPageTabs.value ? activePageTab.value : String(params.tab || '')));
-
-const appendApiPath = (base: string, path: string) => resolveCrudActionUrl(base, path);
-
-const splitApiObj = (apiObj: string) => {
-  const source = String(apiObj || '').trim();
-  const hashIndex = source.indexOf('#');
-  const beforeHash = hashIndex >= 0 ? source.slice(0, hashIndex) : source;
-  const hash = hashIndex >= 0 ? source.slice(hashIndex) : '';
-  const queryIndex = beforeHash.indexOf('?');
-
-  return {
-    path: queryIndex >= 0 ? beforeHash.slice(0, queryIndex) : beforeHash,
-    query: queryIndex >= 0 ? beforeHash.slice(queryIndex + 1) : '',
-    hash
-  };
-};
-
 const getCurrentApiRoot = () => props.apiObj;
 
-const replaceApiController = (apiObj: string, controllerName: string) => {
-  const { path, query, hash } = splitApiObj(apiObj);
-  const segments = path
-    .split('/')
-    .map(segment => segment.trim())
-    .filter(Boolean);
-
-  if (segments.length === 0) return '';
-
-  segments[segments.length - 1] = String(controllerName || '').trim();
-  const nextPath = `/${segments.join('/')}`;
-  return `${nextPath}${query ? `?${query}` : ''}${hash}`;
-};
-
-const getTabIndex = (tab: any) =>
-  String(tab?.Index ?? tab?.index ?? tab?.Value ?? tab?.value ?? '').trim();
-
-const getTabField = (tab: any) =>
-  String(tab?.Field ?? tab?.field ?? '').trim() || 'tab';
-
-const activeTabField = computed(() => {
-  if (tabs.value.length === 0) return 'tab';
-  return getTabField(tabs.value[0]);
+const {
+  tabs,
+  tabMode,
+  activePageTab,
+  isPageTabs,
+  activeTabKey,
+  activeTabField,
+  activeFilterTabValue,
+  handleFilterTabChange
+} = useZanTableTabs({
+  params,
+  currentPage,
+  onRefresh: () => refresh()
 });
 
-const activeFilterTabValue = computed(() => String(params[activeTabField.value] ?? params.tab ?? ''));
-
-const handleFilterTabChange = (val: string) => {
-  const matched = tabs.value.find(item => getTabIndex(item) === val);
-  const field = matched ? getTabField(matched) : activeTabField.value;
-  params[field] = val;
-  if (field !== 'tab') {
-    params.tab = val;
-  }
-  currentPage.value = 1;
-  refresh();
-};
-
-const resolveTabMode = (data: any): 'pages' | 'tags' => {
-  const mode = String(
-    data?.Conf?.tabMode ||
-      data?.Conf?.TabMode ||
-      data?.Conf?.tabsMode ||
-      data?.Conf?.TabsMode ||
-      data?.tabMode ||
-      data?.TabMode ||
-      ''
-  ).toLowerCase();
-
-  if (['1', 'page', 'pages', 'tab', 'tabs', 'view', 'views'].includes(mode)) {
-    return 'pages';
-  }
-
-  if (['0', 'tag', 'tags', 'param', 'params', 'query', 'filter'].includes(mode)) {
-    return 'tags';
-  }
-
-  return Array.isArray(data?.Tabs) && data.Tabs.length > 0 && (!Array.isArray(data?.Columns) || data.Columns.length === 0)
-    ? 'pages'
-    : 'tags';
-};
-
-const fallbackRowIds = new WeakMap<object, string>();
-let nextFallbackRowId = 1;
-
-const resolveRowKey = (row: any, key: string) => {
-  const rowId = row?.[key] ?? row?.id ?? row?.ID;
-  if (rowId !== undefined && rowId !== null && rowId !== '') return rowId;
-  if (row && typeof row === 'object') {
-    let assigned = fallbackRowIds.get(row);
-    if (!assigned) {
-      assigned = `__row_${nextFallbackRowId++}`;
-      fallbackRowIds.set(row, assigned);
-    }
-    return assigned;
-  }
-  return String(row ?? '');
-};
-const gridRowId = computed(() => {
-  const key = conf.innerKey;
-  return (row: any) => resolveRowKey(row, key);
+const {
+  inferredColumnTypes,
+  gridRowId,
+  getRowId,
+  updateInferredColumnTypes,
+  handleSwitchChange,
+  handleRowsUpdate,
+  detachCellSaves,
+  clearInferredColumnTypes
+} = useZanTableCellEdits({
+  gridRef,
+  rows,
+  columnConfigs,
+  conf,
+  params,
+  getApiObj: () => activeApiObj.value || props.apiObj,
+  getUserId: () => authStore.userInfo.UserID,
+  getTenantId: () => shellStore.tenantId,
+  getContextRevision: () => shellStore.contextRevision,
+  isUnmounted: () => isUnmounted
 });
-const getRowId = (row: any) => gridRowId.value(row);
 
 const selectedRowCount = ref(0);
 
 const syncRows = (list: any[]) => {
-  cellSaves.detach();
+  detachCellSaves();
   if (selectedRowCount.value) clearSelection();
   const nextList = Array.isArray(list) ? list : [];
   rows.value = nextList;
@@ -305,52 +234,6 @@ const syncRows = (list: any[]) => {
 
 const handleSelectionChange = (selectedRows: any[]) => {
   selectedRowCount.value = Array.isArray(selectedRows) ? selectedRows.length : 0;
-};
-
-const handleCellClick = (matchedRow: any, column: ColumnDef, event: MouseEvent) => {
-  // Grid has already applied the row-number range on mousedown.
-  if (column.kind === 'rowNumber' || column.kind === 'selection') return;
-  const target = event.target as HTMLElement | null;
-  if (target?.closest('button, a, input, select, textarea, .n-switch, .n-checkbox, .is-editing-cell')) return;
-  if (event.ctrlKey || event.metaKey) {
-    const current = getSelection();
-    const clickedKey = getRowId(matchedRow);
-    const next = current.filter(item => getRowId(item) !== clickedKey);
-    if (next.length === current.length) next.push(matchedRow);
-    gridRef.value?.setSelectedRows(next);
-    return;
-  }
-  gridRef.value?.setSelectedRows([matchedRow]);
-};
-
-const handleGridCaptureDblClick = (event: MouseEvent) => {
-  const target = event?.target as HTMLElement | null;
-  if (!target) return;
-  if (target.closest('button, a, input, select, textarea, .n-switch, .n-checkbox')) {
-    return;
-  }
-  const td = target.closest('tbody td[data-row-id]') as HTMLElement | null;
-  if (!td) return;
-  if (td.classList.contains('is-selection-cell') || td.classList.contains('is-editing-cell')) {
-    return;
-  }
-  // Do not hijack inline-editable cells
-  const fieldName = td.getAttribute('data-field') || '';
-  if (fieldName) {
-    const colCfg = columnConfigs.value.find((c: any) => (c.field || c.prop) === fieldName);
-    if (colCfg?.editable) return;
-  }
-  const defaultAction = defaultRowDblClickAction.value;
-  if (!defaultAction) return;
-  const rowId = td.getAttribute('data-row-id');
-  const sourceIdxRaw = td.getAttribute('data-source-index');
-  const sourceIdx = sourceIdxRaw !== null ? Number(sourceIdxRaw) : -1;
-  const candidate = rows.value[sourceIdx];
-  const matchedRow = candidate && String(getRowId(candidate)) === rowId
-    ? candidate
-    : rows.value.find(item => String(getRowId(item)) === rowId) ?? candidate;
-  if (!matchedRow) return;
-  openActionLayer(String(defaultAction.Action || defaultAction.action || ''), defaultAction, [matchedRow]);
 };
 
 const {
@@ -391,76 +274,6 @@ function handleFilterInputClear(item: any) {
 }
 
 const getSelection = () => gridRef.value?.getSelectedRows() || [];
-const resolvedFilterStrategyProvider = computed(() => props.filterStrategyProvider || defaultFilterStrategyProvider);
-const filterStrategyTableKey = computed(() => {
-  if (resolvedFilterStrategyProvider.value === defaultFilterStrategyProvider) {
-    return JSON.stringify([accountKey.value || memoryScope, layoutScope.value, activeTabKey.value]);
-  }
-  // External providers own their namespace and retain the existing table key contract.
-  return [
-    String(getCurrentApiRoot() || 'unknown-api'),
-    String(props.tableName || 'zan-table'),
-    String(props.tab || activeTabKey.value || 'default-tab')
-  ].join('::');
-});
-
-const getCurrentFilterStrategyState = () => {
-  const gridState = gridRef.value?.getState();
-  return cloneFilterStrategyState({
-    filterModel: gridState?.filterModel || [],
-    advancedFilterModel: gridState?.advancedFilterModel || null
-  });
-};
-
-const resolveContextChartCandidate = (context?: GridContextMenuContext | null) =>
-  resolveGridContextChartCandidate(gridRef.value, context);
-
-const openFilterStrategyLayer = () => {
-  const tableKey = filterStrategyTableKey.value;
-  openNaiveLayer({
-    title: '过滤策略',
-    component: FilterStrategyContent,
-    componentProps: {
-      provider: resolvedFilterStrategyProvider.value,
-      tableKey,
-      currentState: getCurrentFilterStrategyState(),
-      onApplyState: (state: any) => {
-        if (tableKey !== filterStrategyTableKey.value) return;
-        gridRef.value?.setFilterModel(state?.filterModel || []);
-        gridRef.value?.setAdvancedFilterModel(state?.advancedFilterModel || null);
-      }
-    },
-    area: ['880px', '620px'],
-    maxmin: true,
-    resize: true,
-    shade: true,
-    closeBtn: true,
-    onErrorContext: { action: 'FilterStrategy' }
-  });
-};
-
-const openContextChartLayer = (context?: GridContextMenuContext | null) => {
-  const candidate = resolveContextChartCandidate(context);
-  if (!candidate) {
-    window.$message?.warning('当前上下文没有可用图表数据');
-    return;
-  }
-
-  openNaiveLayer({
-    title: '数据图表',
-    component: GridChartContent,
-    componentProps: {
-      candidate,
-      title: `${props.tableName || '列表'} 图表`
-    },
-    area: ['980px', '720px'],
-    maxmin: true,
-    resize: true,
-    shade: true,
-    closeBtn: true,
-    onErrorContext: { action: 'ContextChart' }
-  });
-};
 
 const resetQueryParams = () => {
   formRef.value?.restoreValidation?.();
@@ -477,8 +290,8 @@ const { getCurrentServerMenuItems, getContextActionRows, findServerMenuItemByKey
     loading,
     getRowId,
     getSelection,
-    getCurrentFilterStrategyState,
-    resolveContextChartCandidate
+    getCurrentFilterStrategyState: () => getCurrentFilterStrategyState(),
+    resolveContextChartCandidate: context => resolveContextChartCandidate(context)
   });
 
 const { initFormItemOptions, clearOptionsCache, getComponentProps } = useZanFilterBar({
@@ -487,26 +300,6 @@ const { initFormItemOptions, clearOptionsCache, getComponentProps } = useZanFilt
 });
 
 watch([visibleFilters, rightFormItems], initFormItemOptions, { flush: 'post' });
-
-const updateInferredColumnTypes = (list: any[]) => {
-  if (!list.length || columnConfigs.value.length === 0) return;
-  const current = inferredColumnTypes.value;
-  let next: Record<string, ColumnDef['type']> | null = null;
-
-  for (const col of columnConfigs.value) {
-    const field = String(col?.field || col?.prop || '');
-    if (!field || field in current) continue;
-    const inferred = inferColumnValueTypeFromSample(list, field);
-    if (inferred) {
-      if (!next) next = { ...current };
-      next[field] = inferred;
-    }
-  }
-
-  if (next) {
-    inferredColumnTypes.value = next;
-  }
-};
 
 const { openActionLayer } = useZanActionDispatcher({
   openNaiveLayer,
@@ -543,51 +336,6 @@ const { openActionLayer } = useZanActionDispatcher({
 const handleToolAction = (button: any, row: any) => {
   openActionLayer(button.Action, button, [row]);
 };
-
-// updateRow synchronously emits a new snapshot. A local patch must never submit that snapshot again.
-let patchingCell = false;
-function patchCell(id: string | number, field: string, value: unknown) {
-  patchingCell = true;
-  try {
-    gridRef.value?.updateRow(id, { [field]: value });
-  } finally {
-    patchingCell = false;
-  }
-}
-
-const cellSaves = createCellSaves(patchCell);
-function saveCell(row: any, field: string, previous: unknown, value: unknown, notify = false) {
-  const api = activeApiObj.value || props.apiObj;
-  const revision = shellStore.contextRevision;
-  const tenant = shellStore.tenantId;
-  const user = authStore.userInfo.UserID;
-  const sameContext = () => revision === shellStore.contextRevision && tenant === shellStore.tenantId && user === authStore.userInfo.UserID;
-  const local = conf.Local;
-  const payload = { data: row, field, value, tab: params.tab };
-  return cellSaves.save(getRowId(row), field, previous, value, async () => {
-    if (!sameContext()) return false;
-    const res = await fieldAsync(local, api, payload);
-    // The request service already displays the server error.
-    if (!res.error && notify && !isUnmounted && sameContext()) window.$message?.success('修改成功');
-    return !res.error;
-  });
-}
-
-function handleSwitchChange(row: any, field: string, value: number) {
-  const previous = row[field];
-  patchCell(getRowId(row), field, value);
-  return saveCell(row, field, previous, value, true);
-}
-
-function handleRowsUpdate(nextRows: any[]) {
-  const before = rows.value;
-  rows.value = nextRows;
-  if (patchingCell) return;
-  updateInferredColumnTypes(nextRows);
-  for (const change of changedFields(before, nextRows, getRowId)) {
-    void saveCell(change.row, change.field, change.previous, change.value);
-  }
-}
 
 const currentPageOffset = computed(() => {
   if (!conf.showPages) return 0;
@@ -635,6 +383,36 @@ const {
     currentPage.value = 1;
     getData();
   }
+});
+
+const {
+  getCurrentFilterStrategyState,
+  resolveContextChartCandidate,
+  handleCellClick,
+  handleGridCaptureDblClick,
+  handleCustomContextMenuItemClick
+} = useZanTableOverlays({
+  gridRef,
+  rows,
+  columnConfigs,
+  getRowId,
+  getSelection,
+  getCurrentApiRoot,
+  getTableName: () => props.tableName,
+  getPropTab: () => props.tab,
+  getFilterStrategyProvider: () => props.filterStrategyProvider,
+  accountKey,
+  layoutScope,
+  activeTabKey,
+  memoryScope,
+  defaultRowDblClickAction,
+  openNaiveLayer,
+  getCurrentServerMenuItems: () => getCurrentServerMenuItems(),
+  findServerMenuItemByKey,
+  getContextActionRows,
+  openActionLayer,
+  refresh: () => refresh(),
+  clearColumnFilters
 });
 
 let loadingDelayTimer: ReturnType<typeof setTimeout> | null = null;
@@ -739,8 +517,8 @@ const clearLocalCaches = () => {
   refreshError.value = '';
   interruptedQuery = undefined;
   clearOptionsCache();
-  inferredColumnTypes.value = {};
-  cellSaves.detach();
+  clearInferredColumnTypes();
+  detachCellSaves();
 };
 
 
@@ -866,54 +644,6 @@ function clearColumnFilters() {
   gridRef.value?.setFilterModel([]);
   gridRef.value?.setAdvancedFilterModel(null);
 }
-
-const handleCustomContextMenuItemClick = async (key: string, context: GridContextMenuContext) => {
-  if (key.startsWith(SERVER_MENU_ACTION_KEY_PREFIX)) {
-    const serverItem = findServerMenuItemByKey(getCurrentServerMenuItems(), key);
-    if (!serverItem) return;
-
-    const action = getServerMenuAction(serverItem);
-    const normalizedAction = action.toLowerCase();
-    const contextRows = getContextActionRows(context);
-
-    if (normalizedAction === 'refresh') {
-      refresh();
-      return;
-    }
-
-    if (normalizedAction === 'selectall') {
-      gridRef.value?.setSelectedRows(rows.value);
-      return;
-    }
-
-    openActionLayer(action, serverItem, contextRows);
-    return;
-  }
-
-  if (key === 'selectAll') {
-    gridRef.value?.setSelectedRows(rows.value);
-    return;
-  }
-
-  if (key === 'refresh') {
-    refresh();
-    return;
-  }
-
-  if (key === 'saveFilterStrategy' || key === 'applyFilterStrategy') {
-    openFilterStrategyLayer();
-    return;
-  }
-
-  if (key === 'cancelFilterStrategy') {
-    clearColumnFilters();
-    return;
-  }
-
-  if (key === 'openChart') {
-    openContextChartLayer(context);
-  }
-};
 
 const switchPageTab = async (tabIndex: string, overrideParams?: Record<string, any>) => {
   if (!tabIndex || isUnmounted) return;
