@@ -1,26 +1,9 @@
-function extractFilenameFromHeader(disposition: string | null): string {
-  if (!disposition) return '';
-  const utf8Match = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(disposition);
-  if (utf8Match?.[1]) {
-    try {
-      return decodeURIComponent(utf8Match[1].trim());
-    } catch {
-      return utf8Match[1].trim();
-    }
-  }
-  const plainMatch = /filename\s*=\s*"?([^";]+)"?/i.exec(disposition);
-  return plainMatch?.[1]?.trim() || '';
-}
-
-function extractFilenameFromUrl(url: string): string {
-  const clean = url.split('#')[0].split('?')[0];
-  const seg = clean.split('/').filter(Boolean).pop() || '';
-  try {
-    return decodeURIComponent(seg);
-  } catch {
-    return seg;
-  }
-}
+import {
+  extractFilenameFromHeader,
+  extractFilenameFromUrl,
+  isSafeDownloadUrl,
+  sanitizeDownloadFilename
+} from './download-helpers';
 
 /**
  * 在当前窗口静默下载文件，绝不弹出新的浏览器标签页或空白窗口。
@@ -31,7 +14,12 @@ export async function downloadUrlInPlace(
   timeoutMs = 60000
 ): Promise<boolean> {
   const target = String(url || '').trim();
-  if (!target) return false;
+  if (!isSafeDownloadUrl(target)) {
+    if (target) {
+      window.$message?.error('不支持的下载链接协议');
+    }
+    return false;
+  }
 
   const controller = new AbortController();
   const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
@@ -44,7 +32,8 @@ export async function downloadUrlInPlace(
     }
     const blob = await resp.blob();
     const headerName = extractFilenameFromHeader(resp.headers.get('content-disposition'));
-    const filename = headerName || fallbackFilename || extractFilenameFromUrl(target) || 'download';
+    const fallbackName = fallbackFilename ? sanitizeDownloadFilename(fallbackFilename, '') : '';
+    const filename = headerName || fallbackName || extractFilenameFromUrl(target) || 'download';
 
     const objectUrl = URL.createObjectURL(blob);
     const link = document.createElement('a');
