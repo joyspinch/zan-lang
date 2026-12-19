@@ -1,15 +1,10 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
-import { isTopLayer, useLayerCloseGuard } from 'zan-layer';
-import { handleSaveShortcut } from './form-interaction';
-import { useEventListener } from '@vueuse/core';
+import { computed, onMounted, ref } from 'vue';
 import { NAlert, NButton, NEmpty, NResult, NSpace, NSpin } from 'naive-ui';
-import { ZanNaiveFormRenderer, type ZanFormData, type ZanFormSchema, type ZanFormSubmitResult } from 'zan-admin-form/naive';
+import { ZanNaiveFormRenderer, type ZanFormData, type ZanFormSchema } from 'zan-admin-form/naive';
 import 'zan-admin-form/style';
 import type { FormConfig } from '@/typings/form';
 import SvgIcon from '@/components/custom/svg-icon.vue';
-import { postDataAsync } from '@/service/api/common';
-import { resolveCrudActionUrl } from '@/service/protocol';
 import { useDictStore } from '@/store/modules/dict';
 import { useShellStore } from '@/store/modules/shell';
 import ShowDataAlert from './ShowDataAlert.vue';
@@ -18,11 +13,11 @@ import { cloneFormValue } from './schema-adapter';
 import {
   type BatchRowsMeta,
   applyDynamicFieldRules,
-  decorateSchemaLabels as decorateLabels,
-  normalizeFormSubmitData
+  decorateSchemaLabels as decorateLabels
 } from './general-form-schema';
 import { useGeneralFormRemoteEffects } from './useGeneralFormRemoteEffects';
-import { hasSectionFields, isSuccessfulResponse, useGeneralFormLoader } from './useGeneralFormLoader';
+import { hasSectionFields, useGeneralFormLoader } from './useGeneralFormLoader';
+import { useGeneralFormSubmit } from './useGeneralFormSubmit';
 
 interface Props {
   apiObj: string;
@@ -70,10 +65,7 @@ const dictStore = useDictStore();
 const shellStore = useShellStore();
 const customWidgets = getFormWidgetRegistry();
 const loading = ref(true);
-const submitting = ref(false);
 const error = ref('');
-const saveError = ref('');
-const confirmDiscard = ref(false);
 const continueButton = ref<InstanceType<typeof NButton>>();
 const schemaFormRef = ref<InstanceType<typeof ZanNaiveFormRenderer> | null>(null);
 const formModel = ref<ZanFormData>({});
@@ -93,13 +85,7 @@ const formConfig = ref<FormConfig>({
   size: 'medium'
 });
 
-let isUnmounted = false;
-
 const hasFormItems = computed(() => hasSectionFields(schemaConfig.value));
-
-const submitBlocked = computed(
-  () => loading.value || submitting.value || !!error.value || !hasFormItems.value || confirmDiscard.value
-);
 
 const showSelectedBanner = computed(() => {
   if (props.chooseRow.length === 0) return false;
@@ -140,6 +126,36 @@ const { loadFormConfig } = useGeneralFormLoader({
   }
 });
 
+const {
+  submitting,
+  saveError,
+  confirmDiscard,
+  submitBlocked,
+  saveShortcutLabel,
+  updateFormModel,
+  handleRendererSubmit,
+  handleSubmit,
+  handleReset,
+  resumeEditing,
+  handleCancel,
+  validate
+} = useGeneralFormSubmit({
+  getProps: () => props,
+  loading,
+  error,
+  hasFormItems,
+  formModel,
+  initialFormModel,
+  baseSubmitData,
+  runtimeSaveUrl,
+  batchRowsMetas,
+  schemaConfig,
+  previewUrl,
+  schedulePreview,
+  schemaFormRef,
+  continueButton
+});
+
 const labeledSchema = computed(() => decorateLabels(schemaConfig.value, props.chooseRow?.length ?? 0));
 const formSchema = computed<ZanFormSchema>(() => {
   const decorated = applyDynamicFieldRules(labeledSchema.value, formModel.value);
@@ -163,98 +179,6 @@ const submitContext = computed<ZanFormData>(() => ({
   columns: cloneFormValue(props.columns || [])
 }));
 
-// Preserve the reactive model so unrelated edits do not invalidate every rule and option source.
-function updateFormModel(values: ZanFormData) {
-  const target = formModel.value;
-  for (const key of Object.keys(target)) {
-    if (!Object.prototype.hasOwnProperty.call(values, key)) delete target[key];
-  }
-  Object.assign(target, values);
-  if (previewUrl.value && !loading.value) schedulePreview();
-}
-
-function buildRequestData(result: ZanFormSubmitResult) {
-  const hasMappedPayload = Object.keys(result.payload || {}).length > 0;
-  const payload = hasMappedPayload ? result.payload : result.values;
-  return normalizeFormSubmitData(baseSubmitData.value, payload, schemaConfig.value, batchRowsMetas.value, {
-    joinTopLevelArrays: !hasMappedPayload,
-    activeValues: result.values
-  });
-}
-
-async function handleRendererSubmit(result: ZanFormSubmitResult) {
-  if (submitBlocked.value || isUnmounted) return;
-  submitting.value = true;
-  saveError.value = '';
-  try {
-    const saveAction = String(
-      runtimeSaveUrl.value ||
-        props.data?.saveUrl ||
-        props.data?.SaveUrl ||
-        props.data?.actionUrl ||
-        `${props.data.Action}Save`
-    );
-    const response = await postDataAsync(
-      props.local,
-      resolveCrudActionUrl(props.apiObj, saveAction),
-      buildRequestData(result)
-    );
-
-    if (isUnmounted) return;
-    if (isSuccessfulResponse(response)) {
-      window.$message?.success('提交成功');
-      props.onRefresh?.();
-      props.onClose?.();
-    } else {
-      saveError.value = response?.error?.response?.data?.msg || response?.error?.message || '提交失败，请重试';
-    }
-  } catch (err: any) {
-    saveError.value = err?.message || '提交失败，请重试';
-  } finally {
-    submitting.value = false;
-  }
-}
-
-function handleSubmit() {
-  if (submitBlocked.value) return;
-  saveError.value = '';
-  schemaFormRef.value?.submitForm();
-}
-
-function handleReset() {
-  if (submitting.value) return;
-  saveError.value = '';
-  schemaFormRef.value?.resetForm(cloneFormValue(initialFormModel.value));
-  void schemaFormRef.value?.focusField();
-}
-
-function resumeEditing() {
-  confirmDiscard.value = false;
-  void schemaFormRef.value?.focusField();
-}
-
-function canDismiss() {
-  if (submitting.value) return false;
-  if (confirmDiscard.value) {
-    resumeEditing();
-    return false;
-  }
-  if (!props.showActions || !schemaFormRef.value?.isChanged(initialFormModel.value)) return true;
-  confirmDiscard.value = true;
-  nextTick(() => continueButton.value?.$el.focus());
-  return false;
-}
-
-useLayerCloseGuard(canDismiss);
-
-function handleCancel() {
-  if (canDismiss()) props.onClose();
-}
-
-async function validate() {
-  return schemaFormRef.value?.submitForm() ?? false;
-}
-
 defineExpose({
   validate,
   reset: handleReset,
@@ -263,19 +187,6 @@ defineExpose({
 
 onMounted(() => {
   loadFormConfig();
-});
-
-const isMac = typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent);
-const saveShortcutLabel = isMac ? '⌘S' : 'Ctrl+S';
-
-useEventListener(window, 'keydown', (ev: KeyboardEvent) => {
-  if (!props.showActions || !(ev.ctrlKey || ev.metaKey)) return;
-  if (!isTopLayer(props.layerId) || document.querySelector('.n-modal, .n-dialog, .n-drawer')) return;
-  handleSaveShortcut(ev, handleSubmit, true);
-});
-
-onBeforeUnmount(() => {
-  isUnmounted = true;
 });
 </script>
 
