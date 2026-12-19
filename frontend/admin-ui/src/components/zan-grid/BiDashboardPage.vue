@@ -17,12 +17,13 @@ import { request } from '@/service/request';
 import { useShellStore } from '@/store/modules/shell';
 import { downloadUrlInPlace } from '@/utils/download';
 import { DictCell, InlineRowActionsCell, MediaInfoCell, ProgressCell, TagCell } from './cells';
-import { getButtonType } from './column-helpers';
-import { getFilterPlaceholder, getFormComponent, isInstantFilterType, useZanFilterBar } from './composables/useZanFilterBar';
+import { getButtonType, resolveColumnComponentType } from './column-helpers';
+import { filterControlValue, getFilterPlaceholder, getFormComponent, isInstantFilterType, useZanFilterBar } from './composables/useZanFilterBar';
 import { useVisiblePage } from './composables/useVisiblePage';
 import DashboardMetrics from './dashboard/DashboardMetrics.vue';
 import { createPageQuery } from './page-query';
 import { useLayerScope } from './layer-helper';
+import { indexDictColumn } from './legacy-column-compat-core';
 import { normalizeHeaderCharts, normalizeSummaryCards, type HeaderChartSpec } from './protocol-normalizer';
 
 const HeaderChartStrip = defineAsyncComponent(() => import('./HeaderChartStrip.vue'));
@@ -190,7 +191,8 @@ function submitFilter(event: KeyboardEvent) {
   if (!event.isComposing && event.keyCode !== 229) fetchData();
 }
 
-function handleFilterChange(item: any) {
+function handleFilterChange(item: any, value: unknown) {
+  filterParams[item.Field || item.field] = value;
   if (isInstantFilterType(item?.Type || item?.type) || String(item?.Type || item?.type || '').toLowerCase() === 'radio') {
     fetchData();
   }
@@ -246,7 +248,8 @@ function buildTableColumns(tbl: Record<string, any>): DataTableColumns<any> {
   const mapped: DataTableColumns<any> = cols.map((col: any) => {
     const key = String(col.field || col.key || col.prop || '');
     const titleText = String(col.headerName || col.title || col.label || key);
-    const type = String(col.type || col.component || 'text').toLowerCase();
+    const type = resolveColumnComponentType(col);
+    const dict = type === 'dict' ? indexDictColumn(col) : undefined;
     return {
       title: titleText,
       key,
@@ -264,11 +267,11 @@ function buildTableColumns(tbl: Record<string, any>): DataTableColumns<any> {
             badgeType: (col.badgeTypeField && row?.[col.badgeTypeField]) || col.badgeType || 'info'
           });
         }
-        if (type === 'dict') {
+        if (dict) {
           return h(DictCell, {
             value: val,
-            dictKey: col.dictKey || '',
-            options: Array.isArray(col.options) ? col.options : []
+            dictKey: dict.dictKey,
+            option: dict.byValue.get(String(val))
           });
         }
         if (type === 'tag' || type === 'tags') {
@@ -352,12 +355,12 @@ watch(() => shellStore.contextRevision, () => {
         <template v-for="(item, idx) in filterItems" :key="item.Field || item.field || idx">
           <component
             :is="getFormComponent(item.Type || item.type)"
-            v-model:value="filterParams[item.Field || item.field]"
+            :value="filterControlValue(item, filterParams)"
             v-bind="getComponentProps(item)"
             size="small"
             :placeholder="getFilterPlaceholder(item)"
             style="width: 148px; max-width: 100%"
-            @update:value="handleFilterChange(item)"
+            @update:value="handleFilterChange(item, $event)"
             @keydown.enter="submitFilter"
           />
         </template>

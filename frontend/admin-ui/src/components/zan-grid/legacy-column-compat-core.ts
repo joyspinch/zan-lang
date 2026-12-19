@@ -1,6 +1,9 @@
+import { resolveColumnComponentType } from './column-helpers';
+
 export interface LegacySelectOption {
   label: string;
   value: string | number;
+  type?: string;
 }
 
 export interface LegacyEditorConfig {
@@ -46,7 +49,8 @@ export const normalizeLegacyOptions = (rawOptions: any): LegacySelectOption[] =>
 
         return {
           label: String(label),
-          value
+          value,
+          ...((item.type ?? item.Type) ? { type: item.type ?? item.Type } : {})
         };
       })
       .filter(Boolean) as LegacySelectOption[];
@@ -62,11 +66,23 @@ export const normalizeLegacyOptions = (rawOptions: any): LegacySelectOption[] =>
   return [];
 };
 
+/** Normalize and index once per column, retaining the first entry for duplicate keys. */
+export function indexDictColumn(column: Record<string, any>) {
+  const options = normalizeLegacyOptions(column.options ?? column.Options ?? column.context?.options ?? column.context?.data);
+  const byValue = new Map<string, LegacySelectOption>();
+  for (const option of options) {
+    const key = String(option.value);
+    if (!byValue.has(key)) byValue.set(key, option);
+  }
+  const dictKey = column.context?.dict || column.DictKey || column.dictKey || (options.length ? '' : 'Status');
+  return { dictKey, options, byValue };
+}
+
 export const resolveLegacyEditorConfig = (
   column: Record<string, any>,
   dictOptions: LegacySelectOption[] = []
 ): LegacyEditorConfig | null => {
-  const type = String(column.type || column.component || '').toLowerCase();
+  const type = resolveColumnComponentType(column);
 
   if (LEGACY_ICON_TYPES.has(type)) {
     return { kind: 'icon' };

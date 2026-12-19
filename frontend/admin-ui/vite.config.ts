@@ -70,6 +70,8 @@ export default defineConfig(configEnv => {
           //    以及 zan-grid / zan-charts / zan-admin-form 仅在异步路由/业务页按需加载，不进入首屏 modulepreload
           manualChunks(id) {
             const normalizedId = id.replace(/\\/g, '/');
+            // Keep the async picker exports out of shared list and dialog helpers.
+            if (normalizedId.endsWith('/zan-grid/composables/calendar-controls.ts')) return 'naive-date';
             if (
               normalizedId.includes('vite/preload-helper') ||
               normalizedId.includes('plugin-vue:export-helper')

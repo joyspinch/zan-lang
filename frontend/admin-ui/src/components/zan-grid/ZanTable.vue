@@ -2,7 +2,6 @@
 import {
   computed,
   defineAsyncComponent,
-  markRaw,
   nextTick,
   onBeforeUnmount,
   onMounted,
@@ -29,7 +28,7 @@ import {
   NTag
 } from 'naive-ui';
 import { useElementSize } from '@vueuse/core';
-import type { CellRendererParams, ColumnDef, GridApi, GridColumnLayout, GridContextMenuContext, SortModelItem } from 'zan-grid';
+import type { ColumnDef, GridApi, GridColumnLayout, GridContextMenuContext, SortModelItem } from 'zan-grid';
 import { Grid } from 'zan-grid';
 import '@/styles/css/zan-grid.css';
 import { fieldAsync, getListAsync, listConfAsync } from '@/service/api/common';
@@ -40,10 +39,10 @@ import {
 } from '@/utils/account';
 import { actionField, restoreTablePreferences, showDataColumns, tablePreferences, tableScopeKey, type TablePreferences } from './table-preferences';
 import { useThemeStore } from '@/store/modules/theme';
-import { useDictStore } from '@/store/modules/dict';
 import { useShellStore } from '@/store/modules/shell';
 import { resolveContextChartCandidate as resolveGridContextChartCandidate } from './chart-adapter';
 import { useLayerScope } from './layer-helper';
+import { useZanColumns } from './composables/useZanColumns';
 import {
   normalizeHeaderCharts,
   normalizeSummaryCards,
@@ -54,32 +53,7 @@ import {
   type RowSelectableRule,
   type SummaryCardItem
 } from './protocol-normalizer';
-import {
-  LegacyIconCellEditor,
-  LegacySelectCellEditor,
-  normalizeLegacyOptions,
-  resolveLegacyEditorConfig
-} from './legacy-column-compat';
-import {
-  ActionButtonsCell,
-  DictCell,
-  IconCell,
-  ImageCell,
-  InlineRowActionsCell,
-  MediaInfoCell,
-  ProgressCell,
-  SwitchCell,
-  TagCell
-} from './cells';
-import {
-  formatCellValue,
-  getButtonType,
-  inferColumnValueTypeFromSample,
-  resolveColumnAggFormula,
-  resolveColumnAggFunc,
-  resolveColumnComponentType,
-  resolveColumnValueType
-} from './column-helpers';
+import { getButtonType, inferColumnValueTypeFromSample } from './column-helpers';
 import {
   SERVER_MENU_ACTION_KEY_PREFIX,
   getServerMenuAction,
@@ -89,6 +63,7 @@ import {
   useZanContextMenu
 } from './composables/useZanContextMenu';
 import {
+  filterControlValue,
   getFilterPlaceholder,
   getFormComponent,
   isInstantFilterType,
@@ -131,12 +106,8 @@ const emit = defineEmits<{
 }>();
 
 const authStore = useAuthStore();
-const dictStore = useDictStore();
 const shellStore = useShellStore();
 const { openNaiveLayer } = useLayerScope();
-
-const LegacySelectEditor = markRaw(LegacySelectCellEditor);
-const LegacyIconEditor = markRaw(LegacyIconCellEditor);
 
 const gridRef = ref<GridApi | null>(null);
 const formRef = ref<any>(null);
@@ -505,22 +476,6 @@ function queryList(event?: KeyboardEvent) {
   getData();
 }
 
-function filterControlValue(item: any) {
-  const value = params[item.Field || item.field];
-  if (value != null) return value;
-  // Keep cleared controls controlled without adding empty values to the submitted query.
-  switch (String(item.Type || item.type).toLowerCase()) {
-    case 'transfer':
-    case 'checkboxgroup': return [];
-    case 'slider': return item.props?.range ? [item.min ?? 0, item.max ?? 100] : item.min ?? 0;
-    case 'rate': return 0;
-    case 'switch':
-    case 'bool':
-    case 'boolean': return item.uncheckedValue ?? false;
-    default: return null;
-  }
-}
-
 function handleFilterFieldChange(item: any, value: unknown) {
   params[item.Field || item.field] = value;
   if (isInstantFilterType(item.Type || item.type)) queryList();
@@ -713,172 +668,8 @@ const currentPageOffset = computed(() => {
   return Math.max(0, (currentPage.value - 1) * conf.pageSize);
 });
 
-const buildColumns = computed<ColumnDef[]>(() => {
-  const dynamicColumns = columnConfigs.value
-    .map((column: any) => {
-      const field = column.field || column.prop;
-      const type = resolveColumnComponentType(column);
-      const valueType = resolveColumnValueType(column, field, inferredColumnTypes.value);
-      const aggFunc = resolveColumnAggFunc(column);
-      const dictKey = column.context?.dict || column.DictKey || column.dictKey;
-      const dictOptions = dictKey ? dictStore.getDictConfig(dictKey) : [];
-      const legacyEditor = resolveLegacyEditorConfig(
-        column,
-        dictOptions.map(option => ({
-          label: option.label,
-          value: option.value
-        }))
-      );
-      const columnDef: ColumnDef = {
-        field,
-        header: column.headerName || column.label || field,
-        width: column.width || (column.flex ? Math.max(120, Number(column.flex) * 120) : 140),
-        pinned: column.pinned,
-        hide: defaultHiddenFields.value.has(field),
-        sortable: column.sortable !== false,
-        filterable: column.filter !== '' && column.filter !== false,
-        editable: Boolean(column.editable) && !['button', 'image', 'media-info', 'media', 'tag', 'tags', 'progress', 'switch', 'boolean', 'bool'].includes(type),
-        type: valueType,
-        sparkline: column.sparkline,
-        conditionalFormat: column.conditionalFormat,
-        aggFunc,
-        aggFormula: resolveColumnAggFormula(column, aggFunc),
-        formatter: (_value: any, row: any) => formatCellValue(column, row)
-      };
-
-      if (type === 'button') {
-        columnDef.pinned = 'left';
-        columnDef.sortable = false;
-        columnDef.filterable = false;
-        columnDef.cellRenderer = ActionButtonsCell;
-        columnDef.cellRendererProps = ({ row }: CellRendererParams) => ({
-          buttons: column.context?.data || [],
-          row,
-          onAction: handleToolAction
-        });
-      } else if (type === 'dict') {
-        const inlineOptions = normalizeLegacyOptions(
-          column.options || column.Options || column.context?.options || column.context?.data
-        );
-        columnDef.cellRenderer = DictCell;
-        columnDef.cellRendererProps = ({ value }: CellRendererParams) => ({
-          value,
-          dictKey: dictKey || (inlineOptions.length === 0 ? 'Status' : ''),
-          options: inlineOptions
-        });
-      } else if (type === 'media-info' || type === 'media') {
-        const imageField = String(column.imageField || column.context?.imageField || 'imageUrl');
-        const subtitleField = String(column.subtitleField || column.context?.subtitleField || '');
-        const badgeField = String(column.badgeField || column.context?.badgeField || '');
-        const badgeTypeField = String(column.badgeTypeField || column.context?.badgeTypeField || '');
-        columnDef.sortable = false;
-        columnDef.cellRenderer = MediaInfoCell;
-        columnDef.cellRendererProps = ({ value, row }: CellRendererParams) => ({
-          row,
-          title: String(value ?? row?.[field] ?? '-'),
-          subtitle: subtitleField ? String(row?.[subtitleField] ?? '') : '',
-          image: imageField ? String(row?.[imageField] ?? '') : '',
-          badge: badgeField ? String(row?.[badgeField] ?? '') : '',
-          badgeType: (badgeTypeField && row?.[badgeTypeField]) || column.badgeType || 'info'
-        });
-      } else if (type === 'tag' || type === 'tags') {
-        const extraField = String(column.extraField || column.context?.extraField || '');
-        const typeField = String(column.typeField || column.context?.typeField || '');
-        const typeMap = (column.typeMap || column.context?.typeMap || {}) as Record<string, any>;
-        columnDef.cellRenderer = TagCell;
-        columnDef.cellRendererProps = ({ value, row }: CellRendererParams) => {
-          const text = value === undefined || value === null ? '-' : String(value);
-          const mappedType = typeField && row?.[typeField] ? row[typeField] : typeMap[text] || column.tagType || 'default';
-          return {
-            text,
-            type: mappedType,
-            extraText: extraField && row?.[extraField] !== undefined ? String(row[extraField]) : ''
-          };
-        };
-      } else if (type === 'progress') {
-        const statusField = String(column.statusField || column.context?.statusField || '');
-        columnDef.cellRenderer = ProgressCell;
-        columnDef.cellRendererProps = ({ value, row }: CellRendererParams) => ({
-          value,
-          status: (statusField && row?.[statusField]) || column.progressStatus || 'info'
-        });
-      } else if (['switch', 'boolean', 'bool'].includes(type)) {
-        const disabledField = String(column.disabledField || column.DisabledField || '').trim();
-        columnDef.sortable = false;
-        columnDef.filterable = false;
-        columnDef.cellRenderer = SwitchCell;
-        columnDef.cellRendererProps = ({ value, row }: CellRendererParams) => ({
-          value,
-          row,
-          field,
-          disabled: Boolean(column.disabled || (disabledField && row?.[disabledField])),
-          onChange: handleSwitchChange
-        });
-      } else if (type === 'image') {
-        columnDef.sortable = false;
-        columnDef.filterable = false;
-        columnDef.cellRenderer = ImageCell;
-        columnDef.cellRendererProps = ({ value }: CellRendererParams) => ({ value });
-      } else if (type === 'icon' || String(field || '').toLowerCase() === 'icon') {
-        columnDef.sortable = false;
-        columnDef.filterable = false;
-        columnDef.width = Math.max(Number(column.width || 0), 168);
-        columnDef.cellRenderer = IconCell;
-        columnDef.cellRendererProps = ({ value }: CellRendererParams) => ({ value });
-      }
-
-      if (legacyEditor?.kind === 'icon') {
-        columnDef.cellEditor = LegacyIconEditor;
-      } else if (legacyEditor?.kind === 'select') {
-        columnDef.cellEditor = LegacySelectEditor;
-        columnDef.cellEditorProps = {
-          options:
-            legacyEditor.options && legacyEditor.options.length > 0
-              ? legacyEditor.options
-              : normalizeLegacyOptions(column.options || column.Options || column.context?.options || column.context?.data),
-          multiple: legacyEditor.multiple === true
-        };
-      }
-
-      return columnDef;
-    });
-
-  const hasExplicitActionCol = dynamicColumns.some(col => col.cellRenderer === ActionButtonsCell);
-  if (!hasExplicitActionCol && autoRowActions.value.length > 0) {
-    const actionList = autoRowActions.value;
-    const primaryButtons = actionList.slice(0, 2);
-    const estimateLabelPx = (label: string) => {
-      let px = 8;
-      for (const ch of label) {
-        px += /[\u4e00-\u9fa5]/.test(ch) ? 12.5 : 7.2;
-      }
-      return px;
-    };
-    const primaryWidth = primaryButtons.reduce(
-      (sum, btn) => sum + estimateLabelPx(String(btn?.Name || btn?.name || btn?.Action || '操作')),
-      0
-    );
-    const overflowWidth = actionList.length > 2 ? 52 : 0;
-    const gapsWidth = Math.max(0, primaryButtons.length + (actionList.length > 2 ? 1 : 0) - 1) * 8;
-    const actionColWidth = Math.max(92, Math.min(280, Math.ceil(primaryWidth + overflowWidth + gapsWidth + 28)));
-    dynamicColumns.push({
-      field: actionField,
-      header: '操作',
-      width: actionColWidth,
-      pinned: 'right',
-      sortable: false,
-      filterable: false,
-      editable: false,
-      cellRenderer: InlineRowActionsCell,
-      cellRendererProps: ({ row }: CellRendererParams) => ({
-        actions: actionList,
-        row,
-        onAction: handleToolAction
-      })
-    });
-  }
-
-  return dynamicColumns;
+const buildColumns = useZanColumns({
+  columnConfigs, inferredColumnTypes, defaultHiddenFields, autoRowActions, handleToolAction, handleSwitchChange
 });
 
 const view = computed(() => restoreTablePreferences(buildColumns.value, preferences.value));
@@ -1438,7 +1229,7 @@ onBeforeUnmount(() => {
         >
           <component
             :is="getFormComponent(item.Type || item.type)"
-            :value="filterControlValue(item)"
+            :value="filterControlValue(item, params)"
             v-bind="getComponentProps(item)"
             size="small"
             :placeholder="getFilterPlaceholder(item)"
@@ -1516,7 +1307,7 @@ onBeforeUnmount(() => {
           <div v-for="item in rightFormItems" :key="item.Field || item.field" class="right-form-item">
             <component
               :is="getFormComponent(item.Type || item.type)"
-              :value="filterControlValue(item)"
+              :value="filterControlValue(item, params)"
               v-bind="getComponentProps(item)"
               :placeholder="item.Name || item.placeholder"
               class="right-form-component"

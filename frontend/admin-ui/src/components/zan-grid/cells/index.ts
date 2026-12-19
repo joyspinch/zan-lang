@@ -1,7 +1,8 @@
 import { defineComponent, h, markRaw } from 'vue';
 import { NButton, NDropdown, NPopconfirm, NProgress, NSpace, NSwitch, NTag } from 'naive-ui';
 import { useDictStore } from '@/store/modules/dict';
-import { getDictColor } from '@/utils/dictColor';
+import { dictTone } from '@/utils/dictColor';
+import type { LegacySelectOption } from '../legacy-column-compat-core';
 import SvgIcon from '@/components/custom/svg-icon.vue';
 import { getButtonType } from '../column-helpers';
 import { matchesConditionRules } from '../protocol-normalizer';
@@ -60,10 +61,8 @@ export const DictCell = markRaw(
         type: String,
         default: ''
       },
-      options: {
-        type: Array as () => Array<{ value: any; label: string }>,
-        default: () => []
-      }
+      option: Object as () => LegacySelectOption,
+      tone: String
     },
     setup(cellProps) {
       const dictStore = useDictStore();
@@ -72,27 +71,20 @@ export const DictCell = markRaw(
         if (cellProps.value === null || cellProps.value === undefined || cellProps.value === '') {
           return h('span', { class: 'opacity-45' }, '-');
         }
-        const matched = (cellProps.options || []).find(opt => String(opt.value) === String(cellProps.value));
-        const label =
-          matched?.label ||
-          (cellProps.dictKey ? dictStore.getDictLabel(cellProps.dictKey, cellProps.value) : '') ||
-          String(cellProps.value ?? '-');
-        const colorConfig = getDictColor(cellProps.value, label);
-        const tagType = colorConfig.type === 'info' ? 'default' : colorConfig.type;
+        const dict = !cellProps.option && cellProps.dictKey ? dictStore.getDict(cellProps.dictKey) : null;
+        const key = String(cellProps.value);
+        const label = cellProps.option?.label ?? (dict && Object.prototype.hasOwnProperty.call(dict, key) ? dict[key] : undefined);
+        const tone = dictTone(cellProps.value, label, cellProps.tone ?? cellProps.option?.type, cellProps.dictKey);
 
         return h(
           NTag,
           {
-            type: tagType as any,
+            type: tone,
             size: 'small',
             bordered: false,
-            style: {
-              background: colorConfig.bgColor,
-              color: colorConfig.color,
-              border: 'none'
-            }
+            'data-tone': tone
           },
-          () => label
+          () => label ?? String(cellProps.value)
         );
       };
     }
@@ -228,7 +220,7 @@ export const InlineRowActionsCell = markRaw(
             key: String(idx),
             label: btn.Name || btn.name || btn.Action || `操作${idx + 1}`,
             props: /删除|移除|移出|下线/.test(String(btn.Name || btn.name || ''))
-              ? { style: { color: '#d03050' } }
+              ? { style: { color: 'var(--zan-status-error-text)' } }
               : undefined
           }));
 
@@ -303,8 +295,8 @@ export const TagCell = markRaw(
     setup(cellProps) {
       return () =>
         h(NSpace, { size: 4, align: 'center', wrap: false }, () => [
-          h(NTag, { size: 'small', type: cellProps.type, bordered: false }, () => cellProps.text || '-'),
-          cellProps.extraText ? h('span', { class: 'text-11px text-gray-500 tabular-nums' }, cellProps.extraText) : null
+          h(NTag, { size: 'small', type: cellProps.type, bordered: false, 'data-tone': cellProps.type }, () => cellProps.text || '-'),
+          cellProps.extraText ? h('span', { class: 'text-11px tabular-nums', style: { color: 'var(--zan-muted)' } }, cellProps.extraText) : null
         ]);
     }
   })

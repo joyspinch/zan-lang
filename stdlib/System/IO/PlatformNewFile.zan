@@ -13,6 +13,65 @@ internal class PlatformNewFile {
     private static extern int WriteFile(nint file, byte[] data, int count, byte[] written, nint overlapped);
     [DllImport("kernel32", EntryPoint = "CloseHandle")]
     private static extern int Close(nint file);
+    [DllImport("advapi32", EntryPoint = "GetKernelObjectSecurity")]
+    private static extern int GetSecurity(nint file, uint info, byte[] descriptor, int size, byte[] needed);
+    [DllImport("advapi32", EntryPoint = "SetKernelObjectSecurity")]
+    private static extern int SetSecurity(nint file, uint info, byte[] descriptor);
+
+    // Request only OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
+    // Do not request privileges for audit ACLs. Reject incomplete descriptors.
+    private static byte[] ReadSecurity(nint file) {
+        byte[] needed = new byte[4];
+        byte[] empty = new byte[1];
+        PlatformNewFile.GetSecurity(file, 5U, empty, 0, needed);
+        int size = BitConverter.ToInt32(needed, 0);
+        if (size < 20 || size > 131072) { throw new FilePermissionException("Cannot size file permissions"); }
+        byte[] bytes = new byte[size];
+        if (PlatformNewFile.GetSecurity(file, 5U, bytes, size, needed) == 0
+            || BitConverter.ToInt32(needed, 0) != size) {
+            throw new FilePermissionException("Cannot read file permissions");
+        }
+        return bytes;
+    }
+
+    private static byte[] WritableSecurity(string path) {
+        nint name = Wide.Of(path);
+        if (name == 0) { throw new IOException("Invalid file path"); }
+        // READ_CONTROL | FILE_WRITE_DATA, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT.
+        nint file = PlatformNewFile.Create(name, 0x20002U, 7, 0, 3, 0x200000, 0);
+        Wide.Free(name);
+        if (file == -1 || file == 0) { throw new FilePermissionException("Cannot write replacement destination"); }
+        try { return PlatformNewFile.ReadSecurity(file); }
+        finally { PlatformNewFile.Close(file); }
+    }
+
+    private static bool SameSecurity(byte[] left, byte[] right) {
+        if (left.Length != right.Length) { return false; }
+        for (int i = 0; i < left.Length; i = i + 1) {
+            if (left[i] != right[i]) { return false; }
+        }
+        return true;
+    }
+
+    internal static bool Match(string path, string destination) {
+        return PlatformNewFile.SameSecurity(PlatformNewFile.WritableSecurity(path),
+                                            PlatformNewFile.WritableSecurity(destination));
+    }
+
+    private static void ApplySecurity(nint file, byte[] descriptor) {
+        if (PlatformNewFile.SameSecurity(descriptor, PlatformNewFile.ReadSecurity(file))) { return; }
+        // Self-relative SECURITY_DESCRIPTOR.Control at offset 2, SE_DACL_PROTECTED = 0x1000.
+        uint flags = (descriptor[3] & 16) != 0 ? 0x80000004U : 4U;
+        // Windows preserves SE_DACL_AUTO_INHERITED only when the setter also
+        // supplies SE_DACL_AUTO_INHERIT_REQ. Compare against the original.
+        byte control = descriptor[3];
+        if ((control & 4) != 0) { descriptor[3] = (byte)(control | 1); }
+        int applied = PlatformNewFile.SetSecurity(file, flags, descriptor);
+        descriptor[3] = control;
+        if (applied == 0 || !PlatformNewFile.SameSecurity(descriptor, PlatformNewFile.ReadSecurity(file))) {
+            throw new FilePermissionException("Cannot preserve file owner and permissions");
+        }
+    }
 #elif LINUX || ANDROID || APPLE
     [DllImport("crt", EntryPoint = "open", Variadic = true)]
     private static extern int Create(string path, int flags);
@@ -23,15 +82,25 @@ internal class PlatformNewFile {
 #endif
 
     // A failed create never authorizes removing a pre-existing name.
-    internal static void Write(string path, byte[] data) {
+    internal static void Write(string path, byte[] data, string destination) {
         bool complete = false;
 #if WINDOWS
+        byte[] descriptor = null;
+        if (destination != null) { descriptor = PlatformNewFile.WritableSecurity(destination); }
         byte[] written = new byte[4];
         nint name = Wide.Of(path);
         if (name == 0) { throw new IOException("Invalid file path"); }
-        nint file = PlatformNewFile.Create(name, 0x40000000U, 0, 0, 1, 0x80, 0); // GENERIC_WRITE, CREATE_NEW
+        uint access = destination == null ? 0x40000000U : 0x40060000U; // GENERIC_WRITE, optional READ_CONTROL | WRITE_DAC
+        nint file = PlatformNewFile.Create(name, access, 0, 0, 1, 0x80, 0);
         Wide.Free(name);
         if (file == -1 || file == 0) { throw new IOException("Could not create new file: " + path); }
+        try {
+            if (descriptor != null) { PlatformNewFile.ApplySecurity(file, descriptor); }
+        } catch (Exception) {
+            PlatformNewFile.Close(file);
+            try { Pal.FileSystem.DeleteFile(path); } catch (Exception) { }
+            throw;
+        }
         int result = PlatformNewFile.WriteFile(file, data, data.Length, written, 0);
         int closed = PlatformNewFile.Close(file);
         complete = result != 0 && closed != 0 && BitConverter.ToInt32(written, 0) == data.Length;
