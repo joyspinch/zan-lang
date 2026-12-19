@@ -13,6 +13,10 @@ internal class PlatformNewFile {
     private static extern int WriteFile(nint file, byte[] data, int count, byte[] written, nint overlapped);
     [DllImport("kernel32", EntryPoint = "CloseHandle")]
     private static extern int Close(nint file);
+    [DllImport("kernel32", EntryPoint = "GetFileInformationByHandle")]
+    private static extern int FileInfo(nint file, byte[] info);
+    [DllImport("kernel32", EntryPoint = "GetFileInformationByHandleEx")]
+    private static extern int StreamInfo(nint file, int kind, byte[] info, int size);
     [DllImport("advapi32", EntryPoint = "GetKernelObjectSecurity")]
     private static extern int GetSecurity(nint file, uint info, byte[] descriptor, int size, byte[] needed);
     [DllImport("advapi32", EntryPoint = "SetKernelObjectSecurity")]
@@ -34,14 +38,35 @@ internal class PlatformNewFile {
         return bytes;
     }
 
+    private static void RequireReplaceable(nint file) {
+        // BY_HANDLE_FILE_INFORMATION.nNumberOfLinks is at offset 40.
+        byte[] info = new byte[52];
+        if (PlatformNewFile.FileInfo(file, info) == 0 || BitConverter.ToUInt32(info, 40) != 1U
+            || (BitConverter.ToUInt32(info, 0) & 0x4417U) != 0U) {
+            // Read-only, hidden, system, directory, reparse point or EFS.
+            throw new FileMetadataException("Cannot preserve file attributes or linked names");
+        }
+        // FileStreamInfo: only the unnamed ::$DATA stream is representable.
+        // A larger result (including ERROR_MORE_DATA) is not safe to replace.
+        byte[] streams = new byte[64];
+        if (PlatformNewFile.StreamInfo(file, 7, streams, streams.Length) == 0
+            || BitConverter.ToUInt32(streams, 0) != 0U || BitConverter.ToUInt32(streams, 4) != 14U
+            || BitConverter.ToUInt32(streams, 24) != 0x003A003AU) {
+            throw new FileMetadataException("Cannot preserve file streams");
+        }
+    }
+
     private static byte[] WritableSecurity(string path) {
         nint name = Wide.Of(path);
         if (name == 0) { throw new IOException("Invalid file path"); }
-        // READ_CONTROL | FILE_WRITE_DATA, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT.
-        nint file = PlatformNewFile.Create(name, 0x20002U, 7, 0, 3, 0x200000, 0);
+        // READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_WRITE_DATA, OPEN_EXISTING, open the reparse point itself.
+        nint file = PlatformNewFile.Create(name, 0x20082U, 7, 0, 3, 0x200000, 0);
         Wide.Free(name);
         if (file == -1 || file == 0) { throw new FilePermissionException("Cannot write replacement destination"); }
-        try { return PlatformNewFile.ReadSecurity(file); }
+        try {
+            PlatformNewFile.RequireReplaceable(file);
+            return PlatformNewFile.ReadSecurity(file);
+        }
         finally { PlatformNewFile.Close(file); }
     }
 

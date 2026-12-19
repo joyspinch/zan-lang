@@ -7,6 +7,7 @@ namespace System.IO;
 // into a grant to the owning group, or revive inherited named entries.
 internal class LinuxReplacement {
     private const string AccessAcl = "system.posix_acl_access";
+    private const string SecurityLabel = "security.selinux";
     [DllImport("crt", EntryPoint = "open", Variadic = true)]
     private static extern int Open(string path, int flags);
     [DllImport("crt", EntryPoint = "close")]
@@ -19,6 +20,8 @@ internal class LinuxReplacement {
     private static extern int Flush(int fd);
     [DllImport("crt", EntryPoint = "fgetxattr")]
     private static extern long ReadAttr(int fd, string key, byte[] data, long size);
+    [DllImport("crt", EntryPoint = "flistxattr")]
+    private static extern long ListAttrs(int fd, byte[] data, long size);
     [DllImport("crt", EntryPoint = "fsetxattr")]
     private static extern int SetAttr(int fd, string key, byte[] data, long size, int flags);
     [DllImport("crt", EntryPoint = "fremovexattr")]
@@ -48,8 +51,41 @@ internal class LinuxReplacement {
         return true;
     }
 
+    private static bool KeyMatches(byte[] names, int start, int end, string key) {
+        if (end - start != key.Length) { return false; }
+        for (int i = 0; i < key.Length; i = i + 1) {
+            if (names[start + i] != key[i]) { return false; }
+        }
+        return true;
+    }
+
+    // The access ACL is copied separately. SELinux assigns a label at creation;
+    // verify it without relabeling the file. Never silently drop other xattrs.
+    private static byte[] CheckMetadata(int fd) {
+        byte[] names = new byte[65536];
+        long size = LinuxReplacement.ListAttrs(fd, names, 65536L);
+        if (size < 0 || size > 65536) { throw new FileMetadataException("Cannot list file attributes"); }
+        bool labeled = false;
+        int start = 0;
+        for (int i = 0; i < (int)size; i = i + 1) {
+            if (names[i] != 0) { continue; }
+            if (LinuxReplacement.KeyMatches(names, start, i, SecurityLabel)) { labeled = true; }
+            else if (!LinuxReplacement.KeyMatches(names, start, i, AccessAcl)) {
+                throw new FileMetadataException("Cannot preserve extended file attributes");
+            }
+            start = i + 1;
+        }
+        if (start != (int)size) { throw new FileMetadataException("Invalid file attribute list"); }
+        if (!labeled) { return new byte[0]; }
+        long length = LinuxReplacement.ReadAttr(fd, SecurityLabel, names, 65536L);
+        if (length <= 0 || length > 65536) { throw new FileMetadataException("Cannot read security label"); }
+        byte[] label = new byte[(int)length];
+        for (int i = 0; i < label.Length; i = i + 1) { label[i] = names[i]; }
+        return label;
+    }
+
     // Linux stat layouts match the file runtime's PosixStatMode.
-    private static uint Mode(int fd, byte[] data, bool staging) {
+    private static uint Mode(int fd, byte[] data) {
         if (LinuxReplacement.Stat(fd, data) != 0) { throw new FilePermissionException("Cannot read file metadata"); }
 #if X86_64
         uint mode = BitConverter.ToUInt32(data, 24);
@@ -58,7 +94,8 @@ internal class LinuxReplacement {
         uint mode = BitConverter.ToUInt32(data, 16);
         bool single = BitConverter.ToUInt32(data, 20) == 1U;
 #endif
-        if ((mode & 0xF000U) != 0x8000U || (staging && !single)) {
+        if (!single) { throw new FileMetadataException("Cannot replace linked file"); }
+        if ((mode & 0xF000U) != 0x8000U) {
             throw new FilePermissionException("Invalid replacement file");
         }
         return mode & 0xFFFU;
@@ -75,7 +112,7 @@ internal class LinuxReplacement {
     }
 
     internal static void RequirePrivate(int fd) {
-        uint mode = LinuxReplacement.Mode(fd, new byte[256], true);
+        uint mode = LinuxReplacement.Mode(fd, new byte[256]);
         if ((mode & 0xE7FU) != 0U) {
             throw new FilePermissionException("Filesystem did not enforce private creation");
         }
@@ -84,12 +121,16 @@ internal class LinuxReplacement {
     private static void Apply(int source, int staged) {
         byte[] original = new byte[256];
         byte[] temp = new byte[256];
-        uint mode = LinuxReplacement.Mode(source, original, false);
-        uint initial = LinuxReplacement.Mode(staged, temp, true);
+        uint mode = LinuxReplacement.Mode(source, original);
+        uint initial = LinuxReplacement.Mode(staged, temp);
         // Regular documents only. Do not copy executable, set-id or sticky bits.
         if ((mode & 0xE49U) != 0U || (mode & 0x92U) == 0U || initial != 384U
             || !LinuxReplacement.SameOwnerGroup(original, temp)) {
             throw new FilePermissionException("Cannot preserve document permissions");
+        }
+        byte[] label = LinuxReplacement.CheckMetadata(source);
+        if (!LinuxReplacement.Equal(label, LinuxReplacement.CheckMetadata(staged))) {
+            throw new FileMetadataException("Different security label on replacement");
         }
         byte[] acl = LinuxReplacement.ReadAcl(source);
         byte[] inherited = LinuxReplacement.ReadAcl(staged);
@@ -99,14 +140,18 @@ internal class LinuxReplacement {
         // Setting an extended ACL updates the mode in the same operation.
         int changed = acl.Length == 0 ? LinuxReplacement.SetMode(staged, mode)
             : LinuxReplacement.SetAttr(staged, AccessAcl, acl, (long)acl.Length, 0);
-        if (changed != 0 || LinuxReplacement.Mode(staged, temp, true) != mode
-            || LinuxReplacement.Mode(source, original, false) != mode
+        if (changed != 0 || LinuxReplacement.Mode(staged, temp) != mode
+            || LinuxReplacement.Mode(source, original) != mode
             || !LinuxReplacement.SameOwnerGroup(original, temp)
             || !LinuxReplacement.Equal(acl, LinuxReplacement.ReadAcl(staged))
             || !LinuxReplacement.Equal(acl, LinuxReplacement.ReadAcl(source))) {
             throw new FilePermissionException("Replacement permissions changed");
         }
         if (LinuxReplacement.Flush(staged) != 0) { throw new IOException("Cannot flush document permissions"); }
+        if (!LinuxReplacement.Equal(label, LinuxReplacement.CheckMetadata(source))
+            || !LinuxReplacement.Equal(label, LinuxReplacement.CheckMetadata(staged))) {
+            throw new FileMetadataException("Security label changed");
+        }
     }
 
     internal static void Prepare(string path, string destination) {
