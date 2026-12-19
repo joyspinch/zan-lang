@@ -1,29 +1,26 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, h, reactive, ref, shallowRef, watch } from 'vue';
+import { computed, defineAsyncComponent, reactive, ref, shallowRef, watch } from 'vue';
 import { useRouter } from 'vue-router';
-import {
-  NAlert,
-  NButton,
-  NCard,
-  NDataTable,
-  NEmpty,
-  NProgress,
-  NSpin,
-  NTag
-} from 'naive-ui';
-import type { DataTableColumns } from 'naive-ui';
+import { NAlert, NButton, NSpin, NTag } from 'naive-ui';
 import { resolveCrudActionUrl } from '@/service/protocol';
 import { request } from '@/service/request';
 import { useShellStore } from '@/store/modules/shell';
 import { downloadUrlInPlace } from '@/utils/download';
-import { DictCell, InlineRowActionsCell, MediaInfoCell, ProgressCell, TagCell } from './cells';
-import { getButtonType, resolveColumnComponentType } from './column-helpers';
-import { filterControlValue, getFilterPlaceholder, getFormComponent, isInstantFilterType, useZanFilterBar } from './composables/useZanFilterBar';
+import BiPanelsGrid from './bi-dashboard/BiPanelsGrid.vue';
+import BiTablesSection from './bi-dashboard/BiTablesSection.vue';
+import { resolveBiTables } from './bi-dashboard/bi-table-columns';
+import { getButtonType } from './column-helpers';
+import {
+  filterControlValue,
+  getFilterPlaceholder,
+  getFormComponent,
+  isInstantFilterType,
+  useZanFilterBar
+} from './composables/useZanFilterBar';
 import { useVisiblePage } from './composables/useVisiblePage';
 import DashboardMetrics from './dashboard/DashboardMetrics.vue';
 import { createPageQuery } from './page-query';
 import { useLayerScope } from './layer-helper';
-import { indexDictColumn } from './legacy-column-compat-core';
 import { normalizeHeaderCharts, normalizeSummaryCards, type HeaderChartSpec } from './protocol-normalizer';
 
 const HeaderChartStrip = defineAsyncComponent(() => import('./HeaderChartStrip.vue'));
@@ -95,27 +92,7 @@ const panels = computed<Array<Record<string, any>>>(() => {
   return Array.isArray(raw) ? raw : [];
 });
 
-const tables = computed<Array<Record<string, any>>>(() => {
-  const confTables = Array.isArray(props.conf?.tables) ? props.conf.tables : [];
-  const liveTables = Array.isArray(liveData.value?.tables) ? liveData.value.tables : [];
-  if (liveTables.length > 0 && confTables.length === 0) return liveTables;
-  if (confTables.length > 0) {
-    return confTables.map((tbl: any, idx: number) => {
-      const dataField = String(tbl?.dataField || '');
-      const liveTbl = liveTables[idx];
-      const resolvedRows =
-        (dataField && Array.isArray(liveData.value?.[dataField]) ? liveData.value[dataField] : null) ??
-        (Array.isArray(liveTbl?.rows) ? liveTbl.rows : null) ??
-        (Array.isArray(tbl?.rows) ? tbl.rows : []);
-      return {
-        ...tbl,
-        ...(liveTbl && typeof liveTbl === 'object' ? liveTbl : {}),
-        rows: resolvedRows
-      };
-    });
-  }
-  return [];
-});
+const tables = computed<Array<Record<string, any>>>(() => resolveBiTables(props.conf?.tables, liveData.value));
 
 const updatedAtText = computed(() => {
   const val = liveData.value?.updatedAt || props.conf?.updatedAt;
@@ -166,7 +143,9 @@ async function loadReport(background = false) {
   loading.value = !background;
   try {
     const res = await request<any>({
-      url, method, signal: read.signal,
+      url,
+      method,
+      signal: read.signal,
       ...(method === 'post' ? { data: payload } : { params: payload })
     });
     if (read.signal.aborted) return;
@@ -217,8 +196,7 @@ function openBiAction(act: any, row?: any) {
     fetchData();
     return;
   }
-  const comp =
-    mode === 'confirm' ? ConfirmActionModal : mode === 'detail' ? DetailDrawer : GeneralForm;
+  const comp = mode === 'confirm' ? ConfirmActionModal : mode === 'detail' ? DetailDrawer : GeneralForm;
   const rows = row ? [row] : [];
   openNaiveLayer({
     title: String(act.Name || act.label || '操作'),
@@ -241,77 +219,6 @@ function openBiAction(act: any, row?: any) {
   });
 }
 
-function buildTableColumns(tbl: Record<string, any>): DataTableColumns<any> {
-  const cols = Array.isArray(tbl.columns) ? tbl.columns : [];
-  const mapped: DataTableColumns<any> = cols.map((col: any) => {
-    const key = String(col.field || col.key || col.prop || '');
-    const titleText = String(col.headerName || col.title || col.label || key);
-    const type = resolveColumnComponentType(col);
-    const dict = type === 'dict' ? indexDictColumn(col) : undefined;
-    return {
-      title: titleText,
-      key,
-      width: col.width ? Number(col.width) : undefined,
-      ellipsis: type !== 'media-info' && type !== 'media' ? { tooltip: true } : false,
-      render(row: any) {
-        const val = row?.[key];
-        if (type === 'media-info' || type === 'media') {
-          return h(MediaInfoCell, {
-            row,
-            title: String(val ?? '-'),
-            subtitle: col.subtitleField ? String(row?.[col.subtitleField] ?? '') : '',
-            image: col.imageField ? String(row?.[col.imageField] ?? '') : String(row?.imageUrl ?? ''),
-            badge: col.badgeField ? String(row?.[col.badgeField] ?? '') : '',
-            badgeType: (col.badgeTypeField && row?.[col.badgeTypeField]) || col.badgeType || 'info'
-          });
-        }
-        if (dict) {
-          return h(DictCell, {
-            value: val,
-            dictKey: dict.dictKey,
-            option: dict.byValue.get(String(val))
-          });
-        }
-        if (type === 'tag' || type === 'tags') {
-          const text = val === undefined || val === null ? '-' : String(val);
-          const typeMap = (col.typeMap || {}) as Record<string, any>;
-          return h(TagCell, {
-            text,
-            type: (col.typeField && row?.[col.typeField]) || typeMap[text] || col.tagType || 'default',
-            extraText: col.extraField && row?.[col.extraField] !== undefined ? String(row[col.extraField]) : ''
-          });
-        }
-        if (type === 'progress') {
-          return h(ProgressCell, {
-            value: val,
-            status: (col.statusField && row?.[col.statusField]) || 'info'
-          });
-        }
-        return h('span', { class: type === 'number' ? 'tabular-nums' : undefined }, val === undefined || val === null || val === '' ? '-' : String(val));
-      }
-    };
-  });
-
-  if (Array.isArray(tbl.rowActions) && tbl.rowActions.length > 0) {
-    mapped.push({
-      title: '操作',
-      key: '__actions',
-      width: tbl.actionWidth ? Number(tbl.actionWidth) : 130,
-      fixed: 'right',
-      render(row: any) {
-        return h(InlineRowActionsCell, {
-          actions: tbl.rowActions,
-          row,
-          onAction: (btn: any, r: any) => openBiAction(btn, r)
-        });
-      }
-    });
-  }
-  return mapped;
-}
-
-const tableColumns = computed(() => tables.value.map(buildTableColumns));
-
 const isVisible = useVisiblePage(() => {
   if (needsRefresh || autoRefreshSec.value > 0) loadReport(!needsRefresh);
 }, stopRefresh);
@@ -331,13 +238,16 @@ watch(
   { immediate: true }
 );
 
-watch(() => shellStore.contextRevision, () => {
-  stopRefresh();
-  liveData.value = {};
-  clearOptionsCache();
-  initFormItemOptions();
-  loadReport();
-});
+watch(
+  () => shellStore.contextRevision,
+  () => {
+    stopRefresh();
+    liveData.value = {};
+    clearOptionsCache();
+    initFormItemOptions();
+    loadReport();
+  }
+);
 </script>
 
 <template>
@@ -410,83 +320,8 @@ watch(() => shellStore.contextRevision, () => {
       <div class="flex flex-col gap-12px">
         <DashboardMetrics :cards="summaryCards" :allowed-paths="authorizedPaths" />
         <HeaderChartStrip v-if="charts.length" :charts="charts" />
-
-        <div
-          v-if="panels.length > 0"
-          class="grid gap-12px"
-          :class="panels.length === 1 ? 'grid-cols-1' : 'grid-cols-1 lg:grid-cols-2'"
-        >
-          <NCard
-            v-for="(panel, pIdx) in panels"
-            :key="`panel_${pIdx}`"
-            size="small"
-            :title="panel.title"
-          >
-            <template v-if="panel.route" #header-extra>
-              <NButton size="tiny" text type="primary" @click="navigateToRoute(panel.route)">
-                {{ panel.routeLabel || '进入管理' }} →
-              </NButton>
-            </template>
-            <div v-if="panel.subtitle" class="text-12px opacity-65 mb-8px">{{ panel.subtitle }}</div>
-            <div
-              class="grid gap-8px"
-              :style="{ gridTemplateColumns: `repeat(${Number(panel.columns) || 2}, minmax(0, 1fr))` }"
-            >
-              <component
-                :is="item.route ? 'button' : 'div'"
-                v-for="(item, iIdx) in panel.items || []"
-                :type="item.route ? 'button' : undefined"
-                :key="`pitem_${iIdx}`"
-                class="text-left min-w-0 rounded-6px border border-[var(--zan-line)] px-10px py-8px transition-colors"
-                :class="{ 'cursor-pointer hover:border-primary': Boolean(item.route) }"
-                @click="item.route && navigateToRoute(item.route, item.query)"
-              >
-                <div class="flex items-center justify-between gap-6px">
-                  <span class="text-12px font-500 truncate">{{ item.label }}</span>
-                  <NTag v-if="item.badge" size="tiny" :type="item.badgeType || 'info'" :bordered="false">
-                    {{ item.badge }}
-                  </NTag>
-                </div>
-                <div class="text-15px font-600 tabular-nums mt-4px">
-                  {{ item.value }}<span v-if="item.suffix" class="text-11px opacity-70 ml-2px">{{ item.suffix }}</span>
-                </div>
-                <div v-if="item.subtitle" class="text-11px opacity-65 mt-2px truncate">{{ item.subtitle }}</div>
-                <NProgress
-                  v-if="item.progress !== undefined"
-                  class="mt-6px"
-                  type="line"
-                  :percentage="Number(item.progress) || 0"
-                  :show-indicator="false"
-                  :height="5"
-                />
-              </component>
-            </div>
-          </NCard>
-        </div>
-
-        <NCard
-          v-for="(tbl, tIdx) in tables"
-          :key="`tbl_${tIdx}`"
-          size="small"
-          :title="tbl.title"
-        >
-          <template v-if="tbl.route" #header-extra>
-            <NButton size="tiny" text type="primary" @click="navigateToRoute(tbl.route)">
-              {{ tbl.routeLabel || '查看更多' }} →
-            </NButton>
-          </template>
-          <NDataTable
-            v-if="tbl.rows && tbl.rows.length > 0"
-            size="small"
-            :bordered="true"
-            :single-line="false"
-            :columns="tableColumns[tIdx]"
-            :data="tbl.rows"
-            :max-height="tbl.maxHeight || 360"
-            :scroll-x="tbl.scrollX || undefined"
-          />
-          <NEmpty v-else :description="tbl.emptyText || '暂无数据'" class="py-16px" />
-        </NCard>
+        <BiPanelsGrid :panels="panels" @navigate="navigateToRoute" />
+        <BiTablesSection :tables="tables" @navigate="navigateToRoute" @row-action="openBiAction" />
       </div>
     </NSpin>
   </div>
