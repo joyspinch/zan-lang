@@ -207,7 +207,10 @@ public class NoAllocChecker {
             }
         }
         int called = this.ResolveCalledMethod(nodeId, n);
-        if (called <= 0) { return; }
+        if (called <= 0) {
+            this.CheckDelegateCallNode(n);
+            return;
+        }
         Symbol cs = this.sema.Symbols.GetSymbol(called);
         // Lambdas passed straight into a `noescape` parameter do not escape.
         int pc = this.sema.Symbols.GetParamCount(called);
@@ -244,6 +247,77 @@ public class NoAllocChecker {
         if (allocRet || allocOwner) {
             this.diag.Error("E3100", tag + " method cannot call allocating stdlib method '" + name + "'", n.Span);
         }
+    }
+
+    private bool TryGetDelegateCalleeSym(int typeId, out int delegateSymId) {
+        delegateSymId = 0;
+        if (typeId <= 0) { return false; }
+        int tid = this.sema.Types.UnwrapNullable(this.sema.Types.UnwrapRef(typeId));
+        if (tid <= 0) { return false; }
+        SemaType ti = this.sema.Types.GetType(tid);
+        if (ti.Kind == TypeKind.Func) { return true; }
+        if (ti.Kind == TypeKind.Delegate) {
+            delegateSymId = ti.SymId;
+            return true;
+        }
+        if (ti.Kind == TypeKind.GenericInst && ti.ElemTypeId > 0) {
+            SemaType def = this.sema.Types.GetType(ti.ElemTypeId);
+            if (def.Kind == TypeKind.Delegate) {
+                delegateSymId = def.SymId;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private bool IsNoEscapeDelegateRef(int exprNodeId) {
+        if (exprNodeId < 0) { return false; }
+        AstNode en = this.arena.GetNode(exprNodeId);
+        if (en.Kind != AstKind.Ident) { return false; }
+        int sym = this.sema.GetNodeSymbol(exprNodeId);
+        if (sym <= 0) { return false; }
+        Symbol ps = this.sema.Symbols.GetSymbol(sym);
+        return ps.Kind == SymbolKind.Param && (ps.Flags & AstFlags.NoEscape()) != 0;
+    }
+
+    private bool IsContractedNoAllocSym(int symId) {
+        int mask = SymExtraFlags.NoAlloc() | SymExtraFlags.NoRuntime();
+        int cur = symId;
+        int guard = 0;
+        while (cur > 0 && guard < 32) {
+            Symbol s = this.sema.Symbols.GetSymbol(cur);
+            if (!s.IsValid()) { break; }
+            if ((s.ExtraFlags & mask) != 0) { return true; }
+            if (s.ParentSymId == cur) { break; }
+            cur = s.ParentSymId;
+            guard = guard + 1;
+        }
+        return false;
+    }
+
+    private void CheckDelegateCallNode(AstNode n) {
+        if (n.A < 0) { return; }
+        int targetExpr = n.A;
+        int calleeTid = this.sema.GetNodeType(targetExpr);
+        int delSym = 0;
+        bool isDel = this.TryGetDelegateCalleeSym(calleeTid, out delSym);
+        if (!isDel) {
+            AstNode calleeNode = this.arena.GetNode(targetExpr);
+            if (calleeNode.Kind == AstKind.MemberAccess && calleeNode.A >= 0 &&
+                calleeNode.NameId > 0 && this.interner.Get(calleeNode.NameId) == "Invoke") {
+                targetExpr = calleeNode.A;
+                isDel = this.TryGetDelegateCalleeSym(this.sema.GetNodeType(targetExpr), out delSym);
+            }
+        }
+        if (!isDel) { return; }
+        if (this.IsNoEscapeDelegateRef(targetExpr)) { return; }
+        if (delSym > 0 && this.IsContractedNoAllocSym(delSym)) { return; }
+        string tag = this.curIsNoRuntime ? "[NoRuntime]" : "[NoAlloc]";
+        this.diag.Error(
+            "E3100",
+            tag + " method cannot invoke unannotated delegate (mark the delegate type [NoAlloc] or pass a 'noescape' parameter)",
+            n.Span
+        );
     }
 
     private int ResolveCalledMethod(int nodeId, AstNode n) {

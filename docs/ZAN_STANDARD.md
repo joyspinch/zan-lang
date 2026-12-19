@@ -148,7 +148,7 @@ S11 + S12 预计覆盖 GUI 场景绝大部分泄漏来源（父子节点、事�
 **落地状态**：`src/compiler/Sema/SendableChecker.zan` 已实现（诊断 `W2210`，
 `--strict-sendable` 下为错误 `E3107`）。检查的交接点包括：
 `Thread.Start`、`Task.Run`/`Task.Spawn` 的 lambda 捕获（含隐式 `this`）、实例方法组的接收者，
-以及 `Channel`/`BlockingQueue`/`ConcurrentQueue` 的写入载荷。
+以及 `Channel`/`BlockingQueue`/`ConcurrentQueue`/`ConcurrentDictionary`（`TryAdd`/`GetOrAdd`/索引写入）的写入载荷（若写入 `[UiThreadOnly]` 控件亦直接报 `W2211`/`E3109`）。
 被捕获后又在线程体内或交接之后被写的局部变量按数据竞争报告，跨迭代共享的 `for` 头变量也算在内。
 `System.Threading` 与 `System.Collections.Concurrent` 的同步类型已标 `[ThreadSafe]`；类型级锁保护容器 `Locked<T>`（`stdlib/System/Threading/Locked.zan`，类似 Rust `Mutex<T>`）已落地，fix-it 提示用 `Locked<T>` 包装共享可变状态，且禁止将 `[UiThreadOnly]` 类型作为 `[ThreadSafe]` 泛型实参（报 `E3107`）。
 非发布构建默认告警，`--publish`/`--release` 默认按错误处理（`--no-strict-sendable` 为显式降级）。
