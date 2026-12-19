@@ -26,9 +26,9 @@ export interface UseZanTablePreferencesOptions {
   buildColumns: ComputedRef<ColumnDef[]>;
   columnPresets: Ref<ColumnPresetItem[]>;
   gridRef: Ref<GridApi | null>;
-  getUserId: () => string | number | undefined;
-  getTenantId: () => string | number | undefined;
-  getCompanyCode: () => string | undefined;
+  getUserId: () => number;
+  getTenantId: () => number;
+  getCompanyCode: () => string;
   getContextParams: () => Record<string, any>;
   getTableName: () => string;
   getTab: () => string;

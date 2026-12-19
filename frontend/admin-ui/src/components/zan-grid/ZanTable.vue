@@ -13,15 +13,11 @@ import {
 import {
   NAlert,
   NButton,
-  NDropdown,
   NEmpty,
-  NForm,
-  NFormItem,
   NPagination,
   NRadioButton,
   NRadioGroup,
-  NSkeleton,
-  NTag
+  NSkeleton
 } from 'naive-ui';
 import { useResizeObserver } from '@vueuse/core';
 import type { ColumnDef, GridApi, GridContextMenuContext, SortModelItem } from 'zan-grid';
@@ -32,8 +28,11 @@ import { resolveCrudActionUrl } from '@/service/protocol';
 import { useAuthStore } from '@/store/modules/auth';
 import { tablePreferences } from './table-preferences';
 import { useZanTablePreferences } from './composables/useZanTablePreferences';
+import { useZanTableTools } from './composables/useZanTableTools';
 import ZanTableColumnChooser from './table/ZanTableColumnChooser.vue';
+import ZanTableFilterBar from './table/ZanTableFilterBar.vue';
 import ZanTableSummaryStrip from './table/ZanTableSummaryStrip.vue';
+import ZanTableToolbar from './table/ZanTableToolbar.vue';
 import { useThemeStore } from '@/store/modules/theme';
 import { useShellStore } from '@/store/modules/shell';
 import { resolveContextChartCandidate as resolveGridContextChartCandidate } from './chart-adapter';
@@ -49,22 +48,13 @@ import {
   type RowSelectableRule,
   type SummaryCardItem
 } from './protocol-normalizer';
-import { getButtonType, inferColumnValueTypeFromSample } from './column-helpers';
+import { inferColumnValueTypeFromSample } from './column-helpers';
 import {
   SERVER_MENU_ACTION_KEY_PREFIX,
   getServerMenuAction,
-  getServerMenuChildren,
-  isServerMenuSeparator,
-  resolveServerMenuRowRequirement,
   useZanContextMenu
 } from './composables/useZanContextMenu';
-import {
-  filterControlValue,
-  getFilterPlaceholder,
-  getFormComponent,
-  isInstantFilterType,
-  useZanFilterBar
-} from './composables/useZanFilterBar';
+import { isInstantFilterType, useZanFilterBar } from './composables/useZanFilterBar';
 import { changedFields, createCellSaves } from './cell-edits';
 import { createPageQuery } from './page-query';
 import { usePageActivity } from './composables/useVisiblePage';
@@ -363,115 +353,27 @@ const handleGridCaptureDblClick = (event: MouseEvent) => {
   openActionLayer(String(defaultAction.Action || defaultAction.action || ''), defaultAction, [matchedRow]);
 };
 
-const isToolNeedRow = (item: any) => {
-  const layerConfig = item?.LayerConfig || item?.layerConfig || {};
-  return (
-    item?.needRow === true ||
-    item?.NeedRow === true ||
-    resolveServerMenuRowRequirement(item) ||
-    layerConfig.NeedRow === true ||
-    layerConfig.needRow === true
-  );
-};
-
-const isToolDisabled = (item: any) => isToolNeedRow(item) && selectedRowCount.value === 0;
-
-// Collect unique row-level actions for the auto-synthesized right pinned "操作" column
-const autoRowActions = computed<any[]>(() => {
-  const seen = new Set<string>();
-  const collected: any[] = [];
-  const skipNames = new Set(['刷新', '全选', '-']);
-  const skipActions = new Set(['refresh', 'selectall']);
-
-  const pushCandidate = (item: any) => {
-    if (!item || typeof item !== 'object') return;
-    const name = String(item.Name || item.name || '').trim();
-    const action = String(item.Action || item.action || '').trim();
-    if (!name || skipNames.has(name) || skipActions.has(action.toLowerCase())) return;
-    if (item.Tabs && Array.isArray(item.Tabs) && item.Tabs.length > 0 && !item.Tabs.includes(activeTabKey.value)) {
-      return;
-    }
-    const mode = String(item.LayerConfig?.mode || item.layerConfig?.mode || '').toLowerCase();
-    if (mode === 'download') return;
-    const dedupeKey = `${action.toLowerCase()}::${name}`;
-    if (seen.has(dedupeKey)) return;
-    seen.add(dedupeKey);
-    collected.push(item);
-  };
-
-  // 1) Row-level tools (NeedRow=true)
-  for (const t of tools.value || []) {
-    if (isToolNeedRow(t)) pushCandidate(t);
-  }
-  // 2) Server context menu items (e.g. 查看详情, 编辑, 删除)
-  for (const m of getCurrentServerMenuItems()) {
-    if (m && !isServerMenuSeparator(m) && getServerMenuChildren(m).length === 0) {
-      pushCandidate(m);
-    }
-  }
-
-  const rankOf = (item: any) => {
-    const name = String(item.Name || item.name || '');
-    const mode = String(item.LayerConfig?.mode || item.layerConfig?.mode || '').toLowerCase();
-    if (/^编辑|修改/.test(name)) return 10;
-    if (mode === 'detail' || /详情/.test(name)) return 20;
-    if (/权限|角色|执行|日志|历史|范围/.test(name)) return 30;
-    if (/启用|禁用|重置|下线/.test(name)) return 40;
-    if (/移出|删除|移除/.test(name)) return 90;
-    return 50;
-  };
-
-  return collected.sort((a, b) => rankOf(a) - rankOf(b));
-});
-
-const defaultRowDblClickAction = computed<any | null>(() => {
-  const list = autoRowActions.value;
-  if (list.length === 0) return null;
-  const editAct = list.find(it => /^编辑|修改/.test(String(it.Name || it.name || '')));
-  if (editAct) return editAct;
-  const detailAct = list.find(
-    it =>
-      String(it.LayerConfig?.mode || it.layerConfig?.mode || '').toLowerCase() === 'detail' ||
-      /详情/.test(String(it.Name || it.name || ''))
-  );
-  return detailAct || null;
-});
-
-const visibleToolbarTools = computed<any[]>(() =>
-  (tools.value || []).filter(item => !item.Tabs || item.Tabs.length === 0 || item.Tabs.includes(activeTabKey.value))
-);
-
-// Keep row commands reachable in the overflow menu until a selection makes them relevant.
-const primaryToolbarTools = computed(() => {
-  const tools = visibleToolbarTools.value;
-  const general = tools.filter(item => !isToolNeedRow(item));
-  const selected = selectedRowCount.value ? tools.filter(isToolNeedRow) : [];
-  return [...selected, ...general].slice(0, compact.value ? 2 : 4);
+const {
+  isToolDisabled,
+  autoRowActions,
+  defaultRowDblClickAction,
+  primaryToolbarTools,
+  overflowToolbarTools,
+  overflowToolbarDropdownOptions,
+  handleOverflowToolbarSelect
+} = useZanTableTools({
+  tools,
+  activeTabKey,
+  selectedRowCount,
+  compact,
+  getCurrentServerMenuItems: () => getCurrentServerMenuItems(),
+  onAction: (action, item) => openActionLayer(action, item)
 });
 
 function clearSelection() {
   gridRef.value?.setSelectedRows([]);
   selectedRowCount.value = 0;
 }
-
-const overflowToolbarTools = computed<any[]>(() => {
-  const primarySet = new Set(primaryToolbarTools.value);
-  return visibleToolbarTools.value.filter(it => !primarySet.has(it));
-});
-
-const overflowToolbarDropdownOptions = computed(() =>
-  overflowToolbarTools.value.map((item, idx) => ({
-    key: String(idx),
-    label: item.Name || item.Action || `操作${idx + 1}`,
-    disabled: isToolDisabled(item)
-  }))
-);
-
-const handleOverflowToolbarSelect = (key: string | number) => {
-  const item = overflowToolbarTools.value[Number(key)];
-  if (!item || isToolDisabled(item)) return;
-  openActionLayer(item.Action, item);
-};
 
 function queryList(event?: KeyboardEvent) {
   if (event?.isComposing || event?.keyCode === 229) return;
@@ -1151,41 +1053,21 @@ onBeforeUnmount(() => {
       :columns="columnConfigs"
     />
 
-    <div v-if="formItems.length" class="zan-table-header">
-      <NForm ref="formRef" :model="params" label-placement="left" label-width="auto" :show-feedback="false" size="small" class="inline-filter-form" @submit.prevent>
-        <NFormItem
-          v-for="item in visibleFilters"
-          :key="item.Field || item.field"
-          :label="item.Name || item.label"
-          :path="item.Field || item.field"
-          class="inline-filter-item"
-        >
-          <component
-            :is="getFormComponent(item.Type || item.type)"
-            :value="filterControlValue(item, params)"
-            v-bind="getComponentProps(item)"
-            size="small"
-            :placeholder="getFilterPlaceholder(item)"
-            class="w-full min-w-0"
-            @update:value="handleFilterFieldChange(item, $event)"
-            @clear="handleFilterInputClear(item)"
-            @keydown.enter="!isInstantFilterType(item.Type || item.type) && queryList($event)"
-          />
-        </NFormItem>
-        <div class="inline-filter-actions">
-          <NButton size="small" type="primary" secondary :loading="loading" @click="queryList()">查询</NButton>
-          <NButton size="small" quaternary @click="reset">重置</NButton>
-          <NButton v-if="moreFilters.length" size="small" text :aria-expanded="searchExpanded" @click="searchExpanded = !searchExpanded">
-            {{ searchExpanded ? '收起筛选' : '更多筛选' }}
-            <span v-if="!searchExpanded && hiddenFilterNames.length">（{{ hiddenFilterNames.length }}）</span>
-            <icon-lucide-chevron-down class="ml-4px" :class="{ 'rotate-180': searchExpanded }" />
-          </NButton>
-        </div>
-      </NForm>
-      <div v-if="!searchExpanded && hiddenFilterNames.length" class="active-filters">
-        已填写的其他条件 · {{ hiddenFilterNames.join('、') }}
-      </div>
-    </div>
+    <ZanTableFilterBar
+      v-if="formItems.length"
+      ref="formRef"
+      v-model:expanded="searchExpanded"
+      :params="params"
+      :visible-filters="visibleFilters"
+      :more-filters-count="moreFilters.length"
+      :hidden-filter-names="hiddenFilterNames"
+      :loading="loading"
+      :get-component-props="getComponentProps"
+      @field-change="handleFilterFieldChange"
+      @field-clear="handleFilterInputClear"
+      @query="queryList"
+      @reset="reset"
+    />
 
     <div v-if="tabs.length > 0" class="zan-table-tabs">
       <NRadioGroup v-if="isPageTabs" v-model:value="activePageTab" size="small" @update:value="switchPageTab">
@@ -1206,97 +1088,46 @@ onBeforeUnmount(() => {
       </NRadioGroup>
     </div>
 
-    <div class="zan-table-toolbar" :class="{ selecting: selectedRowCount }">
-      <div class="left-panel">
-        <NButton
-          v-for="(item, index) in primaryToolbarTools"
-          :key="`${item.Action || item.Name || index}`"
-          size="small"
-          :type="getButtonType(item.Type)"
-          :secondary="(index > 0 && item.Type === 'primary') || item.Type === 'danger'"
-          :disabled="isToolDisabled(item)"
-          :title="isToolDisabled(item) ? '请先点击或勾选至少一条记录' : undefined"
-          @click="openActionLayer(item.Action, item)"
-        >
-          {{ item.Name }}
-        </NButton>
-        <NDropdown
-          v-if="overflowToolbarTools.length > 0"
-          trigger="click"
-          :options="overflowToolbarDropdownOptions"
-          @select="handleOverflowToolbarSelect"
-        >
-          <NButton size="small" secondary>
-            更多操作 ▾
-          </NButton>
-        </NDropdown>
-        <NTag v-if="selectedRowCount > 0" size="small" :bordered="false" type="info" closable @close="clearSelection">
-          已选 {{ selectedRowCount }} 项
-        </NTag>
-      </div>
-
-      <div class="right-panel">
-        <div v-if="rightFormItems.length > 0" class="right-form">
-          <div v-for="item in rightFormItems" :key="item.Field || item.field" class="right-form-item">
-            <component
-              :is="getFormComponent(item.Type || item.type)"
-              :value="filterControlValue(item, params)"
-              v-bind="getComponentProps(item)"
-              :placeholder="item.Name || item.placeholder"
-              class="right-form-component"
-              @update:value="handleFilterFieldChange(item, $event)"
-              @clear="handleFilterInputClear(item)"
-              @keydown.enter="!isInstantFilterType(item.Type || item.type) && queryList($event)"
-            />
-          </div>
-        </div>
-
-        <NButton v-if="rightFormItems.length && !formItems.length" type="primary" secondary size="small" @click="queryList()">
-          <template #icon>
-            <SvgIcon icon="carbon:search" />
-          </template>
-          查询
-        </NButton>
-
-        <NRadioGroup
-          v-if="columnPresets.length > 0"
-          :value="activeColumnPreset"
-          size="small"
-          @update:value="val => applyColumnPreset(String(val))"
-        >
-          <NRadioButton v-for="preset in columnPresets" :key="preset.key" :value="preset.key" :label="preset.label" />
-        </NRadioGroup>
-
-        <NButton v-if="conf.export" size="small" @click="exportCurrentPage">
-          <template #icon>
-            <SvgIcon icon="mdi:download-outline" />
-          </template>
-          导出
-        </NButton>
-
-        <NButton size="small" quaternary aria-label="刷新列表" title="刷新列表" :loading="loading" @click="refresh">
-          <template #icon>
-            <SvgIcon icon="mdi:refresh" />
-          </template>
-        </NButton>
-
-        <ZanTableColumnChooser
-          v-model:show="columnPopoverVisible"
-          v-model:search="columnSearch"
-          :total-columns="view.layout.length"
-          :visible-fields="visibleFields"
-          :column-options="columnOptions"
-          :matching-count="matchingDataFields.length"
-          :last-visible-field="lastVisibleField"
-          :layout-saved="layoutSaved"
-          @reset-layout="resetLayout"
-          @show-matching="showMatchingColumns"
-          @show-all="showAllColumns"
-          @set-visible="setVisibleColumns"
-          @pin-column="pinColumn"
-        />
-      </div>
-    </div>
+    <ZanTableToolbar
+      :primary-tools="primaryToolbarTools"
+      :overflow-tools-count="overflowToolbarTools.length"
+      :overflow-dropdown-options="overflowToolbarDropdownOptions"
+      :selected-row-count="selectedRowCount"
+      :is-tool-disabled="isToolDisabled"
+      :right-form-items="rightFormItems"
+      :show-right-query-button="Boolean(rightFormItems.length && !formItems.length)"
+      :params="params"
+      :get-component-props="getComponentProps"
+      :column-presets="columnPresets"
+      :active-column-preset="activeColumnPreset"
+      :show-export="conf.export"
+      :loading="loading"
+      @tool-click="item => openActionLayer(item.Action, item)"
+      @overflow-select="handleOverflowToolbarSelect"
+      @clear-selection="clearSelection"
+      @field-change="handleFilterFieldChange"
+      @field-clear="handleFilterInputClear"
+      @query="queryList"
+      @apply-preset="applyColumnPreset"
+      @export-csv="exportCurrentPage"
+      @refresh="refresh"
+    >
+      <ZanTableColumnChooser
+        v-model:show="columnPopoverVisible"
+        v-model:search="columnSearch"
+        :total-columns="view.layout.length"
+        :visible-fields="visibleFields"
+        :column-options="columnOptions"
+        :matching-count="matchingDataFields.length"
+        :last-visible-field="lastVisibleField"
+        :layout-saved="layoutSaved"
+        @reset-layout="resetLayout"
+        @show-matching="showMatchingColumns"
+        @show-all="showAllColumns"
+        @set-visible="setVisibleColumns"
+        @pin-column="pinColumn"
+      />
+    </ZanTableToolbar>
 
     <NAlert v-if="refreshError" type="warning" :bordered="false" class="refresh-warning" role="alert">
       <span>刷新失败，仍显示上次结果。{{ refreshError }}</span>
@@ -1388,44 +1219,11 @@ onBeforeUnmount(() => {
   min-height: 0;
   overflow: auto;
 }
-.zan-table-header, .zan-table-tabs, .zan-table-toolbar {
+.zan-table-tabs {
   flex: none;
   padding: 12px var(--zan-gutter);
   border-bottom: 1px solid var(--zan-line);
-}
-.zan-table-tabs { overflow-x: auto; }
-.active-filters { font-size: 13px; color: var(--zan-muted); }
-.inline-filter-form, .inline-filter-actions, .zan-table-toolbar, .left-panel, .right-panel {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-.inline-filter-form { column-gap: 16px; }
-.inline-filter-item { flex: 1 1 205px; max-width: 340px; min-width: 0; }
-.inline-filter-actions { flex: none; }
-.active-filters { margin-top: 8px; }
-.zan-table-header { max-height: 38vh; overflow-y: auto; }
-.zan-table-toolbar { padding-block: 10px; }
-.zan-table-toolbar.selecting { background: var(--zan-active); }
-.left-panel, .right-panel { min-width: 0; }
-.right-panel { margin-left: auto; gap: 4px; }
-.right-panel :deep(.n-radio-group) { overflow-x: auto; max-width: 100%; }
-.right-form {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-right: 4px;
-}
-
-.right-form-item {
-  display: flex;
-  align-items: center;
-}
-
-.right-form-component {
-  width: 180px;
+  overflow-x: auto;
 }
 
 .refresh-warning { flex: none; }
@@ -1475,8 +1273,5 @@ onBeforeUnmount(() => {
   color: var(--zan-muted);
   font-size: 13px;
   border-top: 1px solid var(--zan-line);
-}
-@media (max-width: 700px) {
-  .inline-filter-item { max-width: none; flex-basis: 100%; }
 }
 </style>

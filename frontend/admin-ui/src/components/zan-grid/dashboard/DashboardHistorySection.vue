@@ -18,7 +18,7 @@ interface Props {
   query: HistoryQueryState;
   loading: boolean;
   kpis: KpiCardItem[];
-  allowedPaths: ReadonlySet<string>;
+  allowedPaths: Set<string>;
   bucketColumns: DataTableColumns<any>;
   routeColumns: DataTableColumns<any>;
   rows: Array<Record<string, any>>;
