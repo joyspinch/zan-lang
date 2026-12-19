@@ -96,6 +96,8 @@ build/zanc --emit-symbols index.json src/...                 # 类型/成员索�
 build/zanc --gen-meta meta.json src/...                      # 编译单元元数据 JSON 后退出
 ```
 
+`--emit-zmod` 生成明文 v1，META 含 `moduleTarget`、`moduleTriple`、声明和作者路径。商业包作者应在私有目录用 `--publish --emit-zmod` 编译，再按[受保护模块发布流程](PACKAGE_CENTER.md#发布无实现源码的商业包)加密、签名。消费方可直接 `using` 包内接口，或用 `--zmod` 加载受保护的 v2。两种入口都要求与目标和包版本匹配的开发凭证，`--check-only` 也会检查。试用证不能用于 `--publish` 或 `--release`。受保护模块不能打进静态库。
+
 反射成员表采用宿主编译器的紧凑描述 ABI：TypeInfo 的 15 槽头部与公开 API
 语义保持，字段、方法、构造器表改为共享记录池、payload 指针池和每类型 i32
 成员索引。跨库传递 TypeInfo 时，消费 helper 使用该表携带的池基址。

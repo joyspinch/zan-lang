@@ -22,6 +22,8 @@ public class CompilerPipeline {
     // One pipeline per invocation. Only data shared across phases lives here.
     private CompileOptions opts;
     private TargetSpec target;
+    private PackageLicense licenses = new PackageLicense();
+    private List<string> plainModules = new List<string>();
     private SourceMap sourceMap;
     private DiagEngine diag;
     private PipelineMetrics metrics;
@@ -194,6 +196,24 @@ public class CompilerPipeline {
             return this.Fail(missingNamespacesFound ? 3 : 1);
         }
 
+        // Explicit modules must pass the same gate before generators and check-only exits.
+        for (int i = 0; i < opts.ZmodInputs.Count; i++) {
+            string path = opts.ZmodInputs[i];
+            try {
+                if (!File.Exists(path) || !ProtectedModule.IsProtected(File.ReadBytes(path, 0, 8))) {
+                    this.plainModules.Add(path);
+                    continue;
+                }
+                string reason = this.licenses.Load(File.ReadAllBytes(path), this.target, opts, "", "", "");
+                if (reason != "") {
+                    this.diag.Error("D0013", reason, SourceSpan.Invalid());
+                    return this.Fail(1);
+                }
+            } catch (Exception) {
+                this.diag.Error("D0001", "cannot read .zmod artifact '" + path + "'", SourceSpan.Invalid());
+                return this.Fail(1);
+            }
+        }
         this.interner = new StringInterner();
         this.arena = new AstArena();
         this.unitRoots = new List<int>();
@@ -368,7 +388,7 @@ public class CompilerPipeline {
                         if (!key.StartsWith(packageRoots[j])) { continue; }
                         if (!checkedLicenses[j]) {
                             checkedLicenses[j] = true;
-                            string reason = PackageLicense.Check(originalRoots[j], opts.Publish);
+                            string reason = this.licenses.Check(originalRoots[j], this.target, opts);
                             if (reason.Length > 0) {
                                 this.diag.Error("D0013", reason, SourceSpan.Invalid());
                                 return this.Fail(1);
@@ -755,6 +775,9 @@ public class CompilerPipeline {
             string metaJson = PackageGeneratorRunner.ExportDeclarationsJson(
                 this.arena, this.interner, this.sourceMap, this.unitRoots, this.pkgGenerators, PackageDiscovery.FindStdlibDir(), opts, ""
             );
+            if (metaJson.StartsWith("{") && ProtectedModule.Token(this.target.Triple) && ProtectedModule.Token(this.target.Alias)) {
+                metaJson = "{\"moduleTarget\":\"" + this.target.Alias + "\",\"moduleTriple\":\"" + this.target.Triple + "\"," + metaJson.Substring(1);
+            }
             StringBuilder depsSb = new StringBuilder();
             for (int di = 0; di < this.sourceFiles.Count; di = di + 1) {
                 if (di > 0) { depsSb.Append("\n"); }
@@ -828,9 +851,9 @@ public class CompilerPipeline {
                 }
             }
             if (this.diag.HasErrors()) { return this.Fail(1); }
-            if (opts.ZmodInputs != null) {
-                for (int zi = 0; zi < opts.ZmodInputs.Count; zi = zi + 1) {
-                    string zpath = opts.ZmodInputs[zi];
+            if (this.plainModules.Count > 0) {
+                for (int zi = 0; zi < this.plainModules.Count; zi = zi + 1) {
+                    string zpath = this.plainModules[zi];
                     string zKey = "";
                     int zSecs = 0;
                     if (!ZmodArtifact.TryVerifyArtifact(zpath, out zKey, out zSecs)) {
@@ -843,6 +866,21 @@ public class CompilerPipeline {
                         opts.LinkObjects.Add(zObj);
                     }
                 }
+            }
+            // Stage verified bytes only for the link, never in the object cache.
+            for (int zi = 0; zi < this.licenses.Objects.Count; zi++) {
+                byte[] nonce = new byte[16];
+                if (!PkgFile.RandomBytes(nonce)) {
+                    this.diag.Error("D0010", "cannot allocate protected object path", SourceSpan.Invalid());
+                    return this.Fail(1);
+                }
+                string staged = outPath + ".zmod-" + ByteBuf.Hex(nonce) + this.target.ObjectExt;
+                zmodObjs.Add(staged);
+                if (!PkgFile.WriteAllBytes(staged, this.licenses.Objects[zi])) {
+                    this.diag.Error("D0010", "cannot stage protected object", SourceSpan.Invalid());
+                    return this.Fail(1);
+                }
+                opts.LinkObjects.Add(staged);
             }
             attempted = true;
             linkOk = NativeLinker.Link(objPath, opts, linkOut, this.target, mir, driverPlan, out linkErr);

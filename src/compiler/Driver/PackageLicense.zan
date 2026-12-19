@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using Zan.Compiler.Base;
 using Zan.Compiler.Packaging;
 
 namespace Zan.Compiler.Driver;
@@ -22,49 +23,76 @@ public class PackageLicense {
         return "";
     }
 
-    private static bool Token(string value) {
-        if (value.Length == 0 || value.Length > 128 || value.StartsWith(".")) return false;
-        for (int i = 0; i < value.Length; i++) {
-            int c = value[i] & 255;
-            if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
-                c == 46 || c == 45 || c == 95 || c == 43) continue;
-            return false;
-        }
-        return true;
-    }
+    public List<byte[]> Objects = new List<byte[]>();
+    private HashSet<string> accepted = new HashSet<string>();
 
-    private static bool Hex(string value, int size) {
-        if (value.Length != size) return false;
-        return ByteBuf.Hex(ByteBuf.FromHex(value)) == value.ToLower();
-    }
-
-    public static string Check(string root, bool publish) {
+    public string Check(string root, TargetSpec target, CompileOptions opts) {
         string dir = Path.GetFileName(root).ToLower() == "src" ? Path.GetDirectoryName(root) : root;
+        string modules = Path.Combine(dir, "protected-zmod");
+        bool encrypted = Directory.Exists(modules);
         string file = Path.Combine(dir, "zan.pkg");
         if (!File.Exists(file)) file = Path.Combine(dir, "zan.json");
-        if (!File.Exists(file)) return "";
+        if (!File.Exists(file)) return encrypted ? "missing commercial manifest for " + dir : "";
         try {
             string text = File.ReadAllText(file).Trim();
-            if (!text.Contains("pricing") && !text.Contains("license_key")) return "";
+            if (!encrypted && !text.Contains("pricing") && !text.Contains("license_key")) return "";
             string pricing = Field(text, "pricing");
             string key = Field(text, "license_key");
-            if ((pricing == "" || pricing == "free") && key == "") return "";
+            if (!encrypted && (pricing == "" || pricing == "free") && key == "") return "";
             string name = Field(text, "name");
             string version = Field(text, "version");
-            if (pricing != "paid" || !Token(name) || !Token(version) || !Hex(key, 130) || !key.StartsWith("04"))
+            if (pricing != "paid" || !ProtectedModule.Token(name) || !ProtectedModule.Token(version) || !ProtectedModule.Hex(key, 130) || !key.StartsWith("04"))
                 return "invalid commercial package metadata in " + file;
+            if (encrypted) {
+                string path = Path.Combine(modules, target.Alias + ".zmod");
+                if (!File.Exists(path)) return "missing protected module for " + name + " on " + target.Alias;
+                return this.Load(File.ReadAllBytes(path), target, opts, name, version, key);
+            }
+            byte[] unused = null;
+            return CheckGrant(name, version, key, opts.Publish, out unused);
+        } catch (Exception) {
+            return "cannot read package or protected module for " + file;
+        }
+    }
+
+    public string Load(byte[] data, TargetSpec target, CompileOptions opts, string name, string version, string key) {
+        ProtectedModule mod = ProtectedModule.Verify(data);
+        if (mod == null) return "invalid protected module or publisher signature";
+        if (name != "" && (mod.Name != name || mod.Version != version || mod.Publisher != key.ToLower()))
+            return "protected module does not match package identity for " + name;
+        if (mod.Target != target.Alias || mod.Triple != target.Triple)
+            return "protected module target mismatch for " + mod.Name + ", expected " + target.Triple;
+        if (opts.EmitKind == "lib") return "cannot archive protected module objects in a static library";
+        string digest = Sha256.HashBytes(data);
+        if (this.accepted.Contains(digest)) return "";
+        byte[] moduleKey = null;
+        string reason = CheckGrant(mod.Name, mod.Version, mod.Publisher, opts.Publish, out moduleKey);
+        if (reason != "") return reason;
+        byte[] obj = null;
+        reason = mod.Open(moduleKey, out obj);
+        if (reason != "") return reason;
+        this.accepted.Add(digest);
+        this.Objects.Add(obj);
+        return "";
+    }
+
+    private static string CheckGrant(string name, string version, string key, bool publish, out byte[] moduleKey) {
+        moduleKey = null;
+        try {
             string folder = Environment.GetEnvironmentVariable("ZAN_LICENSE_DIR");
             string grant = name + "@" + version + ".license";
             if (folder == null || !Path.IsPathRooted(folder) || !File.Exists(Path.Combine(folder, grant)))
                 return name + " requires a publisher license. Place " + grant + " in ZAN_LICENSE_DIR (absolute path)";
             List<string> lines = File.ReadAllText(Path.Combine(folder, grant)).Trim().Split("\n");
             string invalid = "invalid publisher license for " + name + "@" + version;
-            if (lines.Count != 4) return invalid;
+            if (lines.Count != 4 && lines.Count != 5) return invalid;
             string kind = lines[0].Trim();
             string subject = lines[1].Trim();
             string expiry = lines[2].Trim();
-            string signature = lines[3].Trim();
-            if ((kind != "paid" && kind != "trial") || !Token(subject) || !Hex(signature, 128) ||
+            string signature = lines[lines.Count - 1].Trim();
+            string secret = lines.Count == 5 ? lines[3].Trim() : "";
+            if (lines.Count == 5 && !ProtectedModule.Hex(secret, 64)) return invalid;
+            if ((kind != "paid" && kind != "trial") || !ProtectedModule.Token(subject) || !ProtectedModule.Hex(signature, 128) ||
                 expiry.Length == 0 || expiry.Length > 12) return invalid;
             long until = 0L;
             for (int i = 0; i < expiry.Length; i++) {
@@ -72,13 +100,16 @@ public class PackageLicense {
                 if (digit < 0 || digit > 9) return invalid;
                 until = until * 10L + digit;
             }
-            string payload = "zan-development-v1\n" + name + "\n" + version + "\n" + kind + "\n" + subject + "\n" + expiry + "\n";
+            string schema = lines.Count == 5 ? "zan-development-v2" : "zan-development-v1";
+            string payload = schema + "\n" + name + "\n" + version + "\n" + kind + "\n" + subject + "\n" + expiry + "\n";
+            if (lines.Count == 5) payload = payload + secret + "\n";
             if (!P256.VerifyRaw(ByteBuf.FromHex(key), ByteBuf.FromString(payload), ByteBuf.FromHex(signature))) return invalid;
             if (kind == "trial" && (until == 0L || publish)) return "trial cannot authorize publication or unlimited use of " + name;
             if (until != 0L && DateTime.GetCurrentUnixMilliseconds() / 1000L >= until) return "expired publisher license for " + name;
+            if (secret.Length > 0) moduleKey = ByteBuf.FromHex(secret);
             return "";
         } catch (Exception) {
-            return "cannot read package or publisher license for " + file;
+            return "cannot read publisher license for " + name;
         }
     }
 }

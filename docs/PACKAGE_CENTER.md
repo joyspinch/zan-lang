@@ -1,6 +1,6 @@
 # Zan 包中心与开发授权
 
-官网提供目录、版本信息、源码下载链接和作者的购买入口。定价、签发、收款、退款、发票和售后由作者负责。下载或加入清单不产生订单。当前仅收录可公开下载的 GitHub 发布内容，勿提交私有源码、客户信息、密钥或许可证文件。
+官网提供目录、版本信息、公开包下载链接和作者的购买入口。定价、签发、收款、退款、发票和售后由作者负责。下载或加入清单不产生订单。当前仅收录可公开下载的 GitHub 发布内容，勿提交私有源码、客户信息、密钥或许可证文件。
 
 ## 申请收录
 
@@ -42,4 +42,73 @@ $env:ZAN_LICENSE_DIR = 'D:\licenses'
 
 凭证四行依次为类型、非敏感客户代号、到期 Unix 秒、P-256 SHA-256 签名的 IEEE P1363 十六进制编码。签名消息为 UTF-8 `zan-development-v1\n包名\n版本\n类型\n代号\n到期秒\n`，分隔符为 LF。凭证随包版本签发，客户代号只用于区分记录，无设备绑定或在线吊销。
 
-**保护范围**　这是一项适用于 `src/` 依赖的开发授权检查。它不加密源码，不覆盖单独链接的 `.zmod` 或外部宿主插件。可编辑源码、清单、编译器和本地时钟均在使用者控制下。作者仍需自行保护敏感实现。普通调试产物也可独立运行，禁止再分发的约束须写入协议。
+## 发布无实现源码的商业包
+
+有商业价值的实现可以留在作者的私有仓库。公开发行仓库只提交 `zan.pkg`、`src/` 接口、`protected-zmod/` 中的加密文件，以及文档、示例、许可证条款。请使用独立发行仓库，确认 Git 历史也不含私有文件。`zan.pkg` 沿用上面的付费清单，`license_key` 必须与签发工具打印的公钥一致。每个包版本、每个目标对应一个模块。
+
+### 作者构建与签发
+
+1. 在私有目录实现 `D:\private\PrivateCore.zan`。用唯一的 C ABI 符号导出入口，避免跨模块传递 Zan 对象、泛型、异常或需要跨边界释放的内存。示例只传整数。
+
+```zan
+namespace ImplementationOnly;
+public class PrivateCore {
+    [UnmanagedCallersOnly(EntryPoint = "demo_secret_sum")]
+    public static int Sum(int a, int b) { return a + b; }
+}
+```
+
+2. 在发行目录 `D:\release\Demo.Charts\src\Chart.zan` 放接口。将参数含义、返回值、错误和示例写进公开文档，编辑器和 AI 可以直接读取这些接口。
+
+```zan
+namespace Demo.Charts;
+public class Chart {
+    [DllImport("c", EntryPoint = "demo_secret_sum")]
+    private static extern int Add(int a, int b);
+    public static int Count() { return Add(19, 23); }
+}
+```
+
+3. 用新版编译器生成作者自己的明文中间文件，再用 Node.js 工具封装。以下命令沿用上文的密钥和清单，假定签发目录为空。作者侧 `protect` 只接收 `--publish` 的 v1 输出，发行目录须已存在。为支持其他平台，换 `--target`，对同一版本重复执行编译和封装。
+
+```powershell
+build/zanc D:\private\PrivateCore.zan --target win-x64 --publish --emit-zmod -o D:\private\core.zmod
+node scripts/package-license.mjs D:\keys\vendor.pem Demo.Charts 1.0.0 protect D:\private\core.zmod D:\release\Demo.Charts
+build/zan-pm verify D:\release\Demo.Charts\protected-zmod\win-x64.zmod
+build/zan-pm inspect-zmod D:\release\Demo.Charts\protected-zmod\win-x64.zmod
+```
+
+首次封装会在签名私钥所在目录生成随机的 `Demo.Charts@1.0.0.key`，同一版本的多个目标共用这个 32 字节内容密钥。请隔离并备份整个密钥目录，为不同作者使用不同目录。丢失内容密钥就无法再为原有文件签发可用凭证。明文 `core.zmod` 的 META 和 DEPS 可能包含私有声明、表达式和本地路径，只能留在私有构建目录。发行仓库只收录 `protect` 输出的 `protected-zmod/win-x64.zmod`。工具拒绝覆盖已存在的发行文件。公开后如需修订，请递增版本并重新签发。
+
+4. 为客户签发时追加 `--module`。四行的普通源码包凭证不能解密模块。以下两个命令分别签发正式证和限期试用证。客户通过作者的私密渠道接收 `.license`，严禁发送 `.pem`、`.key` 或将凭证提交到仓库、工单、AI 对话。
+
+```powershell
+node scripts/package-license.mjs D:\keys\vendor.pem Demo.Charts 1.0.0 paid buyer42 0 D:\grants\buyer42 --module
+$expiry = [DateTimeOffset]::UtcNow.AddDays(7).ToUnixTimeSeconds()
+node scripts/package-license.mjs D:\keys\vendor.pem Demo.Charts 1.0.0 trial tester9 $expiry D:\grants\tester9 --module
+```
+
+### 消费方安装与编译
+
+对照可信的发行记录检查整包来源和摘要。`zan-pm verify <模块>` 和 `inspect-zmod` 用模块内的公钥验签，无需购买。核对输出的公钥与已审核清单中的 `license_key`，仅靠内嵌公钥无法确认作者身份。模块签名不覆盖公开接口、生成器或其他包文件。以下示例使用已核验的本地发行目录和已有的项目目录。
+
+```powershell
+build/zanc --package-install D:\release\Demo.Charts --package-name Demo.Charts --package-project D:\app
+$env:ZAN_LICENSE_DIR = 'D:\licenses'
+build/zanc D:\app\main.zan --package-project D:\app --auto-stdlib --debug -o D:\app\demo.exe
+```
+
+```zan
+using Demo.Charts;
+class Program {
+    static int Main() { return Chart.Count() - 42; }
+}
+```
+
+`using` 导入接口后，编译器按目标别名选择 `protected-zmod/<目标>.zmod`，核对包名、版本、作者公钥、目标别名和 LLVM 三元组。缺失对应平台、签名错误、凭证无效或认证解密失败都会报 `D0013`。独立使用 `--zmod <文件>` 或位置参数时，同样要求有效凭证和目标匹配。相同模块重复传入只链接一次。编译主机需要运行时支持硬件 AES-GCM，缺少对应能力时拒绝使用加密模块。使用相同版本工具链构建和消费，先在每个支持的平台测试真实项目。当前不支持把解密目标文件归档进静态库。
+
+### 格式与保护边界
+
+- v2 模块以 `ZMOD`、小端 uint32 版本 2 和小端 uint32 字段长度开头。接下来是包名、版本、目标别名、LLVM 三元组、未压缩 P-256 公钥十六进制文本，以 LF 分隔，无尾部 LF。头和字段共同作为 AES-256-GCM 附加认证数据。之后依次为 12 字节随机 nonce、16 字节认证标签、目标码密文、64 字节 P-256/SHA-256 签名。签名采用 IEEE P1363 格式，覆盖签名前的所有字节。
+- v2 凭证在签名前增加一行内容密钥的十六进制文本，签名消息是 `zan-development-v2\n包名\n版本\n类型\n代号\n到期秒\n内容密钥\n`。**试用和正式凭证都含有本版本的解密密钥**，应按秘密管理。试用限制由可信编译器和本地时钟执行，无法阻止已获授权的客户复制凭证、提取目标码或转发调试程序。需要严格保密的逻辑应留在作者控制的服务端。
+- 验签、授权和解密均在本地完成。链接时会在输出目录短暂生成明文目标文件，链接成功或失败后清理。请在受控目录构建，异常断电或强制终止后检查残留文件。最终程序包含可执行机器码，不需要开发凭证或联网。普通源码包、明文 v1 和外部宿主插件不具备这层加密保护。

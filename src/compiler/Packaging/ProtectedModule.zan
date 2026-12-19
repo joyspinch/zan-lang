@@ -1,0 +1,72 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Compiler.Packaging;
+
+// ZMOD v2 carries a signed, encrypted native object. No source declarations,
+// build paths, plaintext object sections or credentials belong in this format.
+public class ProtectedModule {
+    public string Name;
+    public string Version;
+    public string Target;
+    public string Triple;
+    public string Publisher;
+    private byte[] artifact;
+    private int headerSize;
+
+    public static bool IsProtected(byte[] data) {
+        return data != null && data.Length >= 8 && data.ToStr(0, 4) == "ZMOD" && ByteBuf.ReadU32(data, 4) == 2U;
+    }
+
+    public static bool Token(string value) {
+        if (value.Length == 0 || value.Length > 128 || value.StartsWith(".")) return false;
+        for (int i = 0; i < value.Length; i++) {
+            int c = value[i] & 255;
+            if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
+                c == 46 || c == 45 || c == 95 || c == 43) continue;
+            return false;
+        }
+        return true;
+    }
+
+    public static bool Hex(string value, int size) {
+        return value.Length == size && ByteBuf.Hex(ByteBuf.FromHex(value)) == value.ToLower();
+    }
+
+    // Verifies internal consistency. The package manifest and customer grant
+    // independently pin the publisher. An embedded key alone asserts no trust.
+    public static ProtectedModule Verify(byte[] data) {
+        if (!IsProtected(data) || data.Length < 12 + 28 + 64) return null;
+        int size = (int)ByteBuf.ReadU32(data, 8);
+        if (size < 1 || size > 1024 || data.Length <= 12 + size + 28 + 64) return null;
+        List<string> fields = data.ToStr(12, size).Split("\n");
+        if (fields.Count != 5 || !Token(fields[0]) || !Token(fields[1]) || !Token(fields[2]) || !Token(fields[3]) ||
+            !Hex(fields[4], 130) || !fields[4].StartsWith("04")) return null;
+        int end = data.Length - 64;
+        if (!P256.VerifyRaw(ByteBuf.FromHex(fields[4]), ByteBuf.Slice(data, 0, end), ByteBuf.Slice(data, end, 64))) return null;
+        ProtectedModule result = new ProtectedModule();
+        result.Name = fields[0];
+        result.Version = fields[1];
+        result.Target = fields[2];
+        result.Triple = fields[3];
+        result.Publisher = fields[4].ToLower();
+        result.artifact = data;
+        result.headerSize = 12 + size;
+        return result;
+    }
+
+    public string Open(byte[] key, out byte[] obj) {
+        obj = null;
+        if (key == null || key.Length != 32) return "encrypted module requires a module license for " + this.Name;
+        int off = this.headerSize;
+        int count = this.artifact.Length - off - 28 - 64;
+        byte[] clear = new byte[count];
+        nint start = (nint)this.artifact;
+        long status = NativeMemory.AesGcmDecrypt(key, 256, start + off, start, (long)off,
+            start + off + 28, (long)count, start + off + 12, clear);
+        if (status == -1L) return "AES-GCM acceleration unavailable for protected module " + this.Name;
+        if (status != (long)count) return "module authentication failed for " + this.Name;
+        obj = clear;
+        return "";
+    }
+}
