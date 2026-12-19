@@ -1,57 +1,18 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
-import {
-  NButton,
-  NCard,
-  NEmpty,
-  NForm,
-  NFormItem,
-  NInput,
-  NInputNumber,
-  NModal,
-  NPopconfirm,
-  NSelect,
-  NSpace,
-  NSpin,
-  NTag,
-  useMessage
-} from 'naive-ui';
+import { NButton, NEmpty, NInput, NPopconfirm, NSpin, NTag, useMessage } from 'naive-ui';
 import { resolveCrudActionUrl } from '@/service/protocol';
 import { request } from '@/service/request';
-import { sanitizeHtml } from '@/utils/sanitize-html';
 import WikiRevisionDrawer from './wiki/WikiRevisionDrawer.vue';
-
-interface WikiSpace {
-  id: number;
-  name: string;
-  description: string;
-  icon: string;
-  departmentId: number;
-  sortOrder: number;
-  status: number;
-  count: number;
-}
-
-interface WikiDocSummary {
-  id: number;
-  spaceId: number;
-  title: string;
-  summary: string;
-  tags: string;
-  rev: number;
-  views: number;
-  status: number;
-  updatedBy: string;
-  updatedAt: string;
-}
-
-interface WikiDocDetail extends WikiDocSummary {
-  spaceName: string;
-  body: string;
-  bodyHtml: string;
-  tagList: string[];
-  minutes: number;
-}
+import WikiDocPane from './wiki/WikiDocPane.vue';
+import WikiSpaceModal from './wiki/WikiSpaceModal.vue';
+import type {
+  WikiDocDetail,
+  WikiDocFormState,
+  WikiDocSummary,
+  WikiSpace,
+  WikiSpaceModalState
+} from './wiki/wiki-types';
 
 interface Props {
   apiObj: string;
@@ -74,7 +35,7 @@ const docs = ref<WikiDocSummary[]>([]);
 const currentDoc = ref<WikiDocDetail | null>(null);
 const editMode = ref(false);
 
-const docForm = reactive({
+const docForm = reactive<WikiDocFormState>({
   id: 0,
   spaceId: 0,
   title: '',
@@ -84,7 +45,7 @@ const docForm = reactive({
   status: 1
 });
 
-const spaceModal = reactive({
+const spaceModal = reactive<WikiSpaceModalState>({
   visible: false,
   id: 0,
   name: '',
@@ -424,83 +385,25 @@ onMounted(() => {
     </div>
 
     <!-- Right: Reader / Editor -->
-    <div class="min-w-0 flex flex-1 flex-col overflow-auto">
-      <NSpin :show="loadingDoc" class="h-full">
-        <template v-if="editMode">
-          <div class="flex flex-col gap-3">
-            <div class="flex items-center justify-between">
-              <h3 class="text-base font-semibold">{{ docForm.id ? '编辑文档' : '新建文档' }}</h3>
-              <NSpace>
-                <NButton size="small" @click="editMode = false">取消</NButton>
-                <NButton size="small" type="primary" :loading="saving" @click="saveDoc">保存文档</NButton>
-              </NSpace>
-            </div>
-            <NInput v-model:value="docForm.title" placeholder="文档标题" />
-            <div class="flex gap-2">
-              <NInput v-model:value="docForm.tags" placeholder="标签（逗号分隔）" />
-              <NInput v-model:value="docForm.note" placeholder="修订说明（可选）" />
-            </div>
-            <NInput
-              v-model:value="docForm.body"
-              type="textarea"
-              placeholder="使用 Markdown 编写文档正文..."
-              :autosize="{ minRows: 18, maxRows: 30 }"
-              class="font-mono"
-            />
-          </div>
-        </template>
+    <WikiDocPane
+      :loading="loadingDoc"
+      :edit-mode="editMode"
+      :saving="saving"
+      :ai-working="aiWorking"
+      :ai-ready="aiReady"
+      :can-update="canUpdate"
+      :can-delete="canDelete"
+      :doc-form="docForm"
+      :current-doc="currentDoc"
+      @cancel-edit="editMode = false"
+      @save-doc="saveDoc"
+      @open-history="openHistory"
+      @ai-organize="runAiOrganize"
+      @start-edit="startEditDoc"
+      @delete-doc="deleteDoc"
+    />
 
-        <template v-else-if="currentDoc">
-          <div class="flex flex-col gap-3">
-            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-black/8 pb-2.5 dark:border-white/10">
-              <div>
-                <h2 class="text-lg font-semibold">{{ currentDoc.title }}</h2>
-                <div class="mt-1 flex flex-wrap items-center gap-2 text-xs opacity-65">
-                  <span>{{ currentDoc.spaceName }}</span>
-                  <span>· r{{ currentDoc.rev }}</span>
-                  <span>· 阅读 {{ currentDoc.views }}</span>
-                  <span>· 约 {{ currentDoc.minutes }} 分钟</span>
-                  <span>· {{ currentDoc.updatedBy }} 更新于 {{ currentDoc.updatedAt }}</span>
-                </div>
-              </div>
-              <NSpace>
-                <NButton size="small" secondary @click="openHistory">修订历史</NButton>
-                <NButton v-if="aiReady && canUpdate" size="small" secondary type="info" :loading="aiWorking" @click="runAiOrganize">
-                  AI 整理
-                </NButton>
-                <NButton v-if="canUpdate" size="small" type="primary" @click="startEditDoc">编辑</NButton>
-                <NPopconfirm v-if="canDelete" @positive-click="deleteDoc(currentDoc.id)">
-                  <template #trigger>
-                    <NButton size="small" quaternary type="error">删除</NButton>
-                  </template>
-                  确定删除文档及其所有历史版本吗？
-                </NPopconfirm>
-              </NSpace>
-            </div>
-            <div v-if="currentDoc.tagList?.length" class="flex flex-wrap gap-1.5">
-              <NTag v-for="t in currentDoc.tagList" :key="t" size="small" type="info">{{ t }}</NTag>
-            </div>
-            <div class="wiki-prose prose max-w-none text-sm leading-7" v-html="sanitizeHtml(currentDoc.bodyHtml)" />
-          </div>
-        </template>
-
-        <NEmpty v-else class="py-24" description="选择左侧文档阅读，或点击「新建」撰写文档" />
-      </NSpin>
-    </div>
-
-    <!-- Space Modal -->
-    <NModal v-model:show="spaceModal.visible" preset="dialog" :title="spaceModal.id ? '编辑空间' : '新建空间'">
-      <NForm label-placement="left" :label-width="76" size="small" class="pt-2">
-        <NFormItem label="空间名称"><NInput v-model:value="spaceModal.name" /></NFormItem>
-        <NFormItem label="描述"><NInput v-model:value="spaceModal.description" /></NFormItem>
-        <NFormItem label="归属部门"><NSelect v-model:value="spaceModal.departmentId" :options="deptOptions" /></NFormItem>
-        <NFormItem label="排序"><NInputNumber v-model:value="spaceModal.sortOrder" :min="0" class="w-full" /></NFormItem>
-      </NForm>
-      <template #action>
-        <NButton size="small" @click="spaceModal.visible = false">取消</NButton>
-        <NButton size="small" type="primary" @click="saveSpace">保存</NButton>
-      </template>
-    </NModal>
+    <WikiSpaceModal :form="spaceModal" :dept-options="deptOptions" @save="saveSpace" />
 
     <WikiRevisionDrawer
       v-model:show="historyDrawer.visible"
