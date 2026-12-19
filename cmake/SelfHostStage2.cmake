@@ -227,7 +227,12 @@ if(ZAN_CTEST_STAGE2_RUNTIME AND ZAN_PURE_ZAN_CTEST_LINK)
             "${_zanc2_rt_timer_gc}" "${_zanc2_rt_timer_sched}" "${_zanc2_rt_timer_diag}"
             "${_zanc2_rt_timer_base}" "${_zanc2_rt_timer_dbl}"
     COMMAND ${CMAKE_RANLIB} "${_zanc2_rt_timer_a}"
-    DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}" ${ZAN_RT_TIMER_ZAN_SRCS} ${ZAN_RT_TIMER_BRIDGE_SRC} ${ZAN_RT_TIMER_DIAG_BRIDGE_SRC}
+    DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}"
+            ${ZAN_RT_TIMER_BASE_ZAN_SRCS}
+            ${ZAN_RT_TIMER_DIAG_ZAN_SRCS}
+            ${ZAN_RT_TIMER_SCHED_ZAN_SRCS}
+            ${ZAN_RT_TIMER_GC_ZAN_SRCS}
+            ${ZAN_RT_TIMER_DBL_ZAN_SRC}
     COMMENT "Building Stage-2 pure-Zan 5-way timer archive (stage2_rt_test/libzantimer.a)")
 
   add_custom_command(OUTPUT "${_zanc2_rt_crash}" "${_zanc2_rt_crash_a}"
