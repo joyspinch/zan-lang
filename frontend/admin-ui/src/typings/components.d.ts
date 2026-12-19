@@ -12,7 +12,9 @@ export {}
 /* prettier-ignore */
 declare module 'vue' {
   export interface GlobalComponents {
+    ApiDocsDetailView: typeof import('./../components/zan-grid/api-docs/ApiDocsDetailView.vue')['default']
     ApiDocsPage: typeof import('./../components/zan-grid/ApiDocsPage.vue')['default']
+    ApiDocsSidebar: typeof import('./../components/zan-grid/api-docs/ApiDocsSidebar.vue')['default']
     ApiDocsTryPanel: typeof import('./../components/zan-grid/api-docs/ApiDocsTryPanel.vue')['default']
     AppProvider: typeof import('./../components/common/app-provider.vue')['default']
     BiDashboardPage: typeof import('./../components/zan-grid/BiDashboardPage.vue')['default']
@@ -134,7 +136,9 @@ declare module 'vue' {
 
 // For TSX support
 declare global {
+  const ApiDocsDetailView: typeof import('./../components/zan-grid/api-docs/ApiDocsDetailView.vue')['default']
   const ApiDocsPage: typeof import('./../components/zan-grid/ApiDocsPage.vue')['default']
+  const ApiDocsSidebar: typeof import('./../components/zan-grid/api-docs/ApiDocsSidebar.vue')['default']
   const ApiDocsTryPanel: typeof import('./../components/zan-grid/api-docs/ApiDocsTryPanel.vue')['default']
   const AppProvider: typeof import('./../components/common/app-provider.vue')['default']
   const BiDashboardPage: typeof import('./../components/zan-grid/BiDashboardPage.vue')['default']
