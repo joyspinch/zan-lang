@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { resolve, join, basename } from 'node:path';
 
 const ext = process.platform === 'win32' ? '.exe' : '';
@@ -82,6 +82,25 @@ public class Chart {
   build(['--emit=lib'],/cannot archive/);
   build(['--check-only','--target',basename(mod).startsWith('win')?'linux-x64':'win-x64',mod],/target mismatch/);
   const trial = readFileSync(grant,'utf8');
+  const incoming = join(root,'author grant.license');
+  const manage = (args,status) => {
+    const text = run(compiler,['--package-license',pkg,...args],['trial','paid'].includes(status) ? undefined : /"ok":false/);
+    const reply = JSON.parse(text);
+    assert.equal(reply.status,status);
+    assert.deepEqual(Object.keys(reply).sort(),['existing','expires','name','ok','status','version']);
+    assert.ok(!text.includes('client42') && !text.includes(trial.split('\n')[3]));
+    return reply;
+  };
+  assert.equal(manage([],'trial').expires,Number(trial.split('\n')[2]));
+  rmSync(grant);
+  assert.equal(manage([],'missing').existing,false);
+  writeFileSync(incoming,trial);
+  const apply = ['--import-license',incoming];
+  manage(apply,'trial');
+  manage(apply,'exists');
+  writeFileSync(incoming,trial.replace('trial','paid'));
+  manage([...apply,'--replace'],'invalid');
+  assert.equal(readFileSync(grant,'utf8'),trial);
   writeFileSync(grant,trial.replace('trial','paid'));
   build(['--check-only'],/invalid publisher license/);
   const signed = (expiry,contentKey) => {
@@ -91,10 +110,24 @@ public class Chart {
   };
   signed(1,trial.split('\n')[3]);
   build(['--check-only'],/expired publisher license/);
+  manage([],'expired');
   signed(0,randomBytes(32).toString('hex'));
   build(['--check-only'],/module authentication failed/);
+  manage([],'module');
   rmSync(grant);
   vendor([...info,'paid','client42','0',grants,'--module']);
+  writeFileSync(incoming,readFileSync(grant));
+  writeFileSync(grant,trial);
+  if (process.platform === 'win32') {
+    chmodSync(grant,0o400);
+    try {
+      manage([...apply,'--replace'],'io');
+      assert.equal(readFileSync(grant,'utf8'),trial);
+    } finally { chmodSync(grant,0o600); }
+  }
+  manage([...apply,'--replace'],'paid');
+  assert.equal(manage([],'paid').expires,0);
+  assert.deepEqual(readdirSync(grants),[basename(grant)]);
   const secret = readFileSync(grant,'utf8').split('\n')[3];
   assert.equal(encrypted.includes(Buffer.from(secret,'hex')),false);
   writeFileSync(manifestPath,manifest.replace('1.0.0','1.0.1'));

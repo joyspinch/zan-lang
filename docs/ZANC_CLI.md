@@ -539,6 +539,9 @@ C 宿主的 `-ferror-limit` 与单行限额仍生效。
 | `--package-api <url>` | — | 配置包市场 API（HTTPS；localhost 允许 HTTP）；必须与 `--package-install` 同用（内部/未稳定） |
 | `--package-list-missing` | — | 扫描输入并打印缺失命名空间诊断；有缺失退出 3（内部/未稳定） |
 | `--package-install <dir>` | — | 本地包安装；必须配 `--package-name`（内部/未稳定） |
+| `--package-license <包根目录>` | — | 独立命令。离线检查本机开发授权，目录中须有 `zan.pkg` 或 `zan.json`。受保护的包同时检查宿主平台的模块签名和解密结果，不执行包代码 |
+| `--import-license <文件.license>` | — | 仅跟在 `--package-license <包根目录>` 后。先验证作者签名、包名、版本、有效期及适用模块，再将已验证内容保存到 `ZAN_LICENSE_DIR` 指定的个人绝对路径。文件上限 4096 字节 |
+| `--replace` | 关闭 | 仅跟在 `--import-license <文件.license>` 后。允许替换同名同版本的已有凭证，默认拒绝覆盖。用法及 JSON 状态见[包中心与开发授权](PACKAGE_CENTER.md#查询和导入授权) |
 | `--package-name <name>` | — | 安装包名（内部/未稳定） |
 | `--package-scope <project\|global>` | `project` | 安装作用域（内部/未稳定） |
 | `--package-project <dir>` | 自动推断 | 指定包发现或项目级安装的工程根（内部/未稳定）。默认业务资源仍归首个用户输入所在工程。纯 Zan 编译器见 §8.2 |

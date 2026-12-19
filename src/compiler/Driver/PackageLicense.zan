@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Platform;
 using Zan.Compiler.Base;
 using Zan.Compiler.Packaging;
 
@@ -26,8 +27,75 @@ public class PackageLicense {
     public List<byte[]> Objects = new List<byte[]>();
     private HashSet<string> accepted = new HashSet<string>();
 
+    // Only the standalone command reports status. Never serialize the grant itself.
+    private string candidate = "";
+    private string destination = "";
+    private string verifiedText = "";
+    private string packageName = "";
+    private string packageVersion = "";
+    private string state = "invalid";
+    private long expires = 0L;
+    private bool existing = false;
+
+    public static int Command(string[] args) {
+        if ((args.Length != 2 && args.Length != 4 && args.Length != 5) || args[1].Length == 0 ||
+            (args.Length >= 4 && (args[2] != "--import-license" || args[3].Length == 0)) ||
+            (args.Length == 5 && args[4] != "--replace")) {
+            Console.ErrorWriteLine("Usage: zanc --package-license <package-dir> [--import-license <file> [--replace]]");
+            return 1;
+        }
+        PackageLicense check = new PackageLicense();
+        try {
+            if (args.Length >= 4) check.candidate = args[3];
+            string root = Path.GetFullPath(args[1]);
+            if (File.Exists(Path.Combine(root, "zan.pkg")) || File.Exists(Path.Combine(root, "zan.json"))) {
+                string reason = check.CheckDirectory(root, TargetSpec.Host(), new CompileOptions());
+                if (reason == "" && check.candidate != "") check.Import(args.Length == 5);
+                if (reason != "" && (check.state == "paid" || check.state == "trial")) check.state = "io";
+            }
+        } catch (Exception) { check.state = "io"; }
+        bool ok = check.state == "paid" || check.state == "trial" || check.state == "free";
+        // All string values are validated tokens or fixed status codes.
+        Console.WriteLine("{\"ok\":" + (ok ? "true" : "false") + ",\"status\":\"" + check.state +
+            "\",\"name\":\"" + check.packageName + "\",\"version\":\"" + check.packageVersion +
+            "\",\"expires\":" + check.expires.ToString() + ",\"existing\":" + (check.existing ? "true" : "false") + "}");
+        return ok ? 0 : 1;
+    }
+
+    private void Import(bool replace) {
+        if (this.verifiedText == "" || this.destination == "") { this.state = "invalid"; return; }
+        if (this.existing && !replace) { this.state = "exists"; return; }
+        string folder = Path.GetDirectoryName(this.destination);
+        Directory.CreateDirectoryRecursive(folder);
+        if (!Directory.ExistsOnDisk(folder) || Pal.FileSystem.IsReparsePoint(folder) || Pal.FileSystem.IsReparsePoint(this.destination)) {
+            this.state = "io";
+            return;
+        }
+        byte[] nonce = new byte[16];
+        if (!PkgFile.RandomBytes(nonce)) { this.state = "io"; return; }
+        string tmp = Path.Combine(folder, ".grant-" + ByteBuf.Hex(nonce));
+        byte[] data = this.verifiedText.ToBytes();
+        #if WINDOWS
+        // Replacing a grant must not broaden a more restrictive per-file ACL.
+        if (this.existing) File.WriteNewBytesForReplacement(tmp, data, this.destination);
+        else File.WriteNewBytes(tmp, data);
+        #else
+        File.WriteNewBytes(tmp, data);
+        #endif
+        try {
+            File.Move(tmp, this.destination, replace && this.existing);
+            this.existing = true;
+        } finally {
+            if (File.Exists(tmp)) File.Delete(tmp);
+        }
+    }
+
     public string Check(string root, TargetSpec target, CompileOptions opts) {
         string dir = Path.GetFileName(root).ToLower() == "src" ? Path.GetDirectoryName(root) : root;
+        return this.CheckDirectory(dir, target, opts);
+    }
+
+    private string CheckDirectory(string dir, TargetSpec target, CompileOptions opts) {
         string modules = Path.Combine(dir, "protected-zmod");
         bool encrypted = Directory.Exists(modules);
         string file = Path.Combine(dir, "zan.pkg");
@@ -35,21 +103,24 @@ public class PackageLicense {
         if (!File.Exists(file)) return encrypted ? "missing commercial manifest for " + dir : "";
         try {
             string text = File.ReadAllText(file).Trim();
-            if (!encrypted && !text.Contains("pricing") && !text.Contains("license_key")) return "";
+            if (!encrypted && !text.Contains("pricing") && !text.Contains("license_key")) { this.state = "free"; return ""; }
             string pricing = Field(text, "pricing");
             string key = Field(text, "license_key");
-            if (!encrypted && (pricing == "" || pricing == "free") && key == "") return "";
+            if (!encrypted && (pricing == "" || pricing == "free") && key == "") { this.state = "free"; return ""; }
             string name = Field(text, "name");
             string version = Field(text, "version");
             if (pricing != "paid" || !ProtectedModule.Token(name) || !ProtectedModule.Token(version) || !ProtectedModule.Hex(key, 130) || !key.StartsWith("04"))
                 return "invalid commercial package metadata in " + file;
+            this.packageName = name;
+            this.packageVersion = version;
             if (encrypted) {
+                this.state = "module";
                 string path = Path.Combine(modules, target.Alias + ".zmod");
                 if (!File.Exists(path)) return "missing protected module for " + name + " on " + target.Alias;
                 return this.Load(File.ReadAllBytes(path), target, opts, name, version, key);
             }
             byte[] unused = null;
-            return CheckGrant(name, version, key, opts.Publish, out unused);
+            return this.CheckGrant(name, version, key, opts.Publish, out unused);
         } catch (Exception) {
             return "cannot read package or protected module for " + file;
         }
@@ -66,25 +137,43 @@ public class PackageLicense {
         string digest = Sha256.HashBytes(data);
         if (this.accepted.Contains(digest)) return "";
         byte[] moduleKey = null;
-        string reason = CheckGrant(mod.Name, mod.Version, mod.Publisher, opts.Publish, out moduleKey);
+        string reason = this.CheckGrant(mod.Name, mod.Version, mod.Publisher, opts.Publish, out moduleKey);
         if (reason != "") return reason;
         byte[] obj = null;
         reason = mod.Open(moduleKey, out obj);
-        if (reason != "") return reason;
+        if (reason != "") { this.state = "module"; return reason; }
         this.accepted.Add(digest);
         this.Objects.Add(obj);
         return "";
     }
 
-    private static string CheckGrant(string name, string version, string key, bool publish, out byte[] moduleKey) {
+    private string CheckGrant(string name, string version, string key, bool publish, out byte[] moduleKey) {
         moduleKey = null;
         try {
             string folder = Environment.GetEnvironmentVariable("ZAN_LICENSE_DIR");
             string grant = name + "@" + version + ".license";
-            if (folder == null || !Path.IsPathRooted(folder) || !File.Exists(Path.Combine(folder, grant)))
+            this.state = "missing";
+            if (!Path.IsPathRooted(folder)) {
+                this.state = "directory";
                 return name + " requires a publisher license. Place " + grant + " in ZAN_LICENSE_DIR (absolute path)";
-            List<string> lines = File.ReadAllText(Path.Combine(folder, grant)).Trim().Split("\n");
+            }
+            #if WINDOWS
+            string normalized = folder.Replace("\\", "/");
+            if (!normalized.StartsWith("//") && (normalized.Length < 3 || normalized[1] != ':' || normalized[2] != '/')) {
+                this.state = "directory";
+                return "ZAN_LICENSE_DIR requires an absolute path";
+            }
+            #endif
+            this.destination = Path.Combine(folder, grant);
+            this.existing = File.Exists(this.destination);
+            if (this.candidate == "" && !this.existing)
+                return name + " requires a publisher license. Place " + grant + " in ZAN_LICENSE_DIR (absolute path)";
+            this.state = "invalid";
             string invalid = "invalid publisher license for " + name + "@" + version;
+            string path = this.candidate == "" ? this.destination : this.candidate;
+            if (!File.Exists(path) || !path.ToLower().EndsWith(".license") || File.GetSize(path) > 4096) return invalid;
+            string text = File.ReadAllText(path).Trim();
+            List<string> lines = text.Split("\n");
             if (lines.Count != 4 && lines.Count != 5) return invalid;
             string kind = lines[0].Trim();
             string subject = lines[1].Trim();
@@ -105,10 +194,17 @@ public class PackageLicense {
             if (lines.Count == 5) payload = payload + secret + "\n";
             if (!P256.VerifyRaw(ByteBuf.FromHex(key), ByteBuf.FromString(payload), ByteBuf.FromHex(signature))) return invalid;
             if (kind == "trial" && (until == 0L || publish)) return "trial cannot authorize publication or unlimited use of " + name;
-            if (until != 0L && DateTime.GetCurrentUnixMilliseconds() / 1000L >= until) return "expired publisher license for " + name;
+            this.expires = until;
+            if (until != 0L && DateTime.GetCurrentUnixMilliseconds() / 1000L >= until) {
+                this.state = "expired";
+                return "expired publisher license for " + name;
+            }
+            this.state = kind;
+            if (this.candidate != "") this.verifiedText = text + "\n";
             if (secret.Length > 0) moduleKey = ByteBuf.FromHex(secret);
             return "";
         } catch (Exception) {
+            this.state = "io";
             return "cannot read publisher license for " + name;
         }
     }

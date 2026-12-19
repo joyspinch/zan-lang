@@ -32,11 +32,23 @@ $expiry = [DateTimeOffset]::UtcNow.AddDays(7).ToUnixTimeSeconds()
 node scripts/package-license.mjs D:\keys\vendor.pem Demo.Charts 1.0.0 trial tester9 $expiry D:\grants\tester9
 ```
 
-将输出的 `Demo.Charts@1.0.0.license` 单独交给对应用户。购买者把凭证放入个人目录并在启动 ZanAgent 或 `zanc` 前设置绝对路径 `ZAN_LICENSE_DIR`。CI 使用自己的受控目录。凭证不进入项目、公开包、日志或最终应用。
+将输出的 `Demo.Charts@1.0.0.license` 单独交给对应用户。凭证不进入项目、公开包、日志或最终应用。
+
+## 查询和导入授权
+
+在 ZanAgent 的「代码调试 → 更多 → 依赖包 → 授权管理」选择已安装的包，点击「导入授权」，通过桌面文件选择器选择作者签发的 `.license`。续期或转正式时确认「替换授权」。使用同一目录和包版本的工程会共享结果。授权管理可离线使用，七天内到期会提示。需要联系作者时，在「包中心」核对购买页域名和版本。官方不处理付款。
+
+ZanAgent 优先使用启动前指定的 `ZAN_LICENSE_DIR`，否则在进程内采用 Windows 的 `%LOCALAPPDATA%\Zan\licenses` 或其他系统的 `$HOME/.zan/licenses`。使用工程外的个人目录，避免链接路径。独立终端中的 `zanc` 需要显式设置同一个绝对路径。CI 使用自己的受控目录。
 
 ```powershell
-$env:ZAN_LICENSE_DIR = 'D:\licenses'
+$env:ZAN_LICENSE_DIR = Join-Path $env:LOCALAPPDATA 'Zan\licenses'
+$pkg = 'D:\app\.zan-packages\Demo.Charts'
+build/zanc --package-license $pkg
+build/zanc --package-license $pkg --import-license 'D:\incoming\trial.license'
+build/zanc --package-license $pkg --import-license 'D:\incoming\paid.license' --replace
 ```
+
+命令接受包根目录，按宿主平台检查，跨平台发布仍以实际目标的构建结果为准。参数正确时输出一行 JSON，仅含 `ok`、`status`、`name`、`version`、`expires`（Unix 秒）和 `existing`（是否已有凭证）。`free`、`trial`、`paid` 返回 0。其他状态返回 1。`missing` 表示缺证，`expired` 表示过期，`invalid` 表示凭证或元数据无效，`module` 表示模块缺失或校验失败，`directory` 表示授权目录未配置或非绝对路径，`exists` 表示需要显式替换，`io` 表示读写失败。导入失败后重新查询即可查看原授权。免费包无需导入。
 
 `zanc` 按实际导入的包检查授权，包含间接导入、`--check-only`、开发和调试构建，检查发生在包生成器执行之前。缺证、版本不符、过期或签名失败会返回 `D0013`。`trial` 必须有到期时间，不能用于 `--publish`。`paid` 到期时间为 0 表示永久。已生成的应用无须联网或持有开发凭证。
 
