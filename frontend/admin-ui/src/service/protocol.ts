@@ -7,6 +7,7 @@
 export interface ShellProtocolEndpoints {
   login: string;
   logout: string;
+  refreshToken: string;
   userInfo: string;
   userConfig: string;
   menu: string;
@@ -18,6 +19,7 @@ export interface ShellProtocolEndpoints {
 export const shellEndpoints: ShellProtocolEndpoints = {
   login: '/api/shell/login',
   logout: '/api/shell/logout',
+  refreshToken: '/api/shell/refresh',
   userInfo: '/api/shell/me',
   userConfig: '/api/shell/prefs',
   menu: '/api/shell/menu',

@@ -25,6 +25,35 @@ test('sanitizeHtml strips scripts, iframes, inline event handlers, and javascrip
   assert.ok(!clean.toLowerCase().includes('onclick'));
   assert.ok(!clean.toLowerCase().includes('javascript:'));
   assert.ok(clean.includes('https://example.com/doc'));
+  assert.ok(clean.includes('rel="noopener noreferrer"'));
+});
+
+test('sanitizeHtml enforces strict allowlist against CSS injection, DOM clobbering, srcset, and svg/math', () => {
+  const dirty = [
+    '<div style="position:fixed;inset:0;background:url(javascript:alert(1))" id="location" name="cookie">Overlay</div>',
+    '<img src="/assets/ok.png" srcset="javascript:alert(1) 1x" alt="pic" />',
+    '<svg onload="alert(1)"><circle cx="10" cy="10" r="5" /></svg>',
+    '<math><mi xlink:href="javascript:alert(1)">x</mi></math>',
+    '<form action="/submit"><input name="pwd" /></form>',
+    '<a href="/docs/guide" target="_parent" id="clobber">Link</a>'
+  ].join('');
+
+  const clean = sanitizeHtml(dirty);
+
+  assert.ok(clean.includes('<div>Overlay</div>'));
+  assert.ok(clean.includes('src="/assets/ok.png"'));
+  assert.ok(clean.includes('alt="pic"'));
+  assert.ok(!clean.includes('style='));
+  assert.ok(!clean.includes('position:fixed'));
+  assert.ok(!clean.includes('id="location"'));
+  assert.ok(!clean.includes('name="cookie"'));
+  assert.ok(!clean.includes('srcset'));
+  assert.ok(!clean.includes('<svg'));
+  assert.ok(!clean.includes('<math'));
+  assert.ok(!clean.includes('<form'));
+  assert.ok(!clean.includes('<input'));
+  assert.ok(!clean.includes('target="_parent"'));
+  assert.ok(!clean.includes('id="clobber"'));
 });
 
 test('isSafeUrl and isSafeEmbedUrl reject dangerous protocols and allow safe paths', () => {

@@ -14,7 +14,7 @@ import { SetupStoreId } from '@/enum';
 import { $t } from '@/locales';
 import { useRouteStore } from '../route';
 import { useTabStore } from '../tab';
-import { clearAuthStorage, getToken, setToken } from './shared';
+import { clearAuthStorage, getToken, setRefreshToken, setToken } from './shared';
 import { clearExternalAuthAttemptFlag, extractExternalToken, markExternalAuthAttempted } from '@/utils/external-auth';
 
 export const useAuthStore = defineStore(SetupStoreId.Auth, () => {
@@ -171,9 +171,13 @@ export const useAuthStore = defineStore(SetupStoreId.Auth, () => {
     ]);
   }
 
-  async function loginByToken(loginToken: Api.Auth.LoginToken) {
+  async function loginByToken(loginToken: Api.Auth.LoginToken & { RefreshToken?: string; refreshToken?: string }) {
     // 1. stored in the localStorage, the later requests need it in headers
     setToken(loginToken.AccessToken);
+    const refreshToken = String(loginToken.RefreshToken || loginToken.refreshToken || '').trim();
+    if (refreshToken) {
+      setRefreshToken(refreshToken);
+    }
 
     // 2. get user info
     const pass = await getUserInfo();

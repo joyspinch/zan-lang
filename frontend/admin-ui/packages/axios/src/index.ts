@@ -95,6 +95,13 @@ function createCommonRequest<
     async (error: AxiosError<ResponseData>) => {
       cleanupAbortController(error.config);
 
+      if (opts.onHttpError) {
+        const recovered = await opts.onHttpError(error, instance);
+        if (recovered) {
+          return recovered;
+        }
+      }
+
       await opts.onError(error);
 
       return Promise.reject(error);
