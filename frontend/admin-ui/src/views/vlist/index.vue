@@ -3,18 +3,12 @@ import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch 
 import { useRoute } from 'vue-router';
 import { NButton, NCard, NResult, NSkeleton } from 'naive-ui';
 import { listConfAsync } from '@/service/api/common';
+import type { ListConfResponse } from '@/service/protocol';
 import { useShellStore } from '@/store/modules/shell';
 import { usePageActivity } from '@/components/zan-grid/composables/useVisiblePage';
+import { createPageTypeResolver, normalizePageType } from '@/components/zan-grid/page-type-registry';
 
-const ZanTable = defineAsyncComponent(() => import('@/components/zan-grid/ZanTable.vue'));
-const BiDashboardPage = defineAsyncComponent(() => import('@/components/zan-grid/BiDashboardPage.vue'));
-const DynamicFormPage = defineAsyncComponent(() => import('@/components/zan-grid/DynamicFormPage.vue'));
-const MediaGalleryPage = defineAsyncComponent(() => import('@/components/zan-grid/MediaGalleryPage.vue'));
-const DynamicDashboardPage = defineAsyncComponent(() => import('@/components/zan-grid/DynamicDashboardPage.vue'));
-const WikiSpacePage = defineAsyncComponent(() => import('@/components/zan-grid/WikiSpacePage.vue'));
-const CoderWorkbenchPage = defineAsyncComponent(() => import('@/components/zan-grid/CoderWorkbenchPage.vue'));
-const ApiDocsPage = defineAsyncComponent(() => import('@/components/zan-grid/ApiDocsPage.vue'));
-const WorkflowCanvasPage = defineAsyncComponent(() => import('@/components/zan-grid/WorkflowCanvasPage.vue'));
+const resolvePageTypeComponent = createPageTypeResolver(defineAsyncComponent);
 
 const route = useRoute();
 const shellStore = useShellStore();
@@ -25,12 +19,12 @@ const active = usePageActivity();
 const boundPath = route.path;
 const boundName = (route.name as string) || 'default';
 
-const activeQuery = ref<Record<string, any>>({ ...route.query });
+const activeQuery = ref<Record<string, unknown>>({ ...route.query });
 const apiObj = ref<string>(route.fullPath);
 
-const tab = computed(() => (activeQuery.value.tab as string) || '');
-const tableParams = computed<Record<string, any>>(() => {
-  const out: Record<string, any> = {};
+const tab = computed(() => String(activeQuery.value.tab || ''));
+const tableParams = computed<Record<string, unknown>>(() => {
+  const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(activeQuery.value || {})) {
     if (k === 'tab') continue;
     if (Array.isArray(v)) out[k] = v[0];
@@ -41,16 +35,39 @@ const tableParams = computed<Record<string, any>>(() => {
 
 const loading = ref(true);
 const loadError = ref('');
-const pageConf = ref<Record<string, any> | null>(null);
+const pageConf = ref<ListConfResponse | null>(null);
 let confAbortController: AbortController | null = null;
 
-const pageType = computed(() => {
-  const raw = pageConf.value?.PageType ?? pageConf.value?.pageType ?? 'table';
-  return String(raw || 'table').trim().toLowerCase() || 'table';
+const pageType = computed(() => normalizePageType(pageConf.value));
+const resolvedPage = computed(() => resolvePageTypeComponent(pageType.value));
+const resolvedPageProps = computed<Record<string, unknown>>(() => {
+  const entry = resolvedPage.value;
+  if (!entry) return {};
+  if (entry.kind === 'table') {
+    return {
+      tableName: boundName,
+      apiObj: apiObj.value,
+      tab: tab.value,
+      tableParams: tableParams.value,
+      prefetchedConf: pageConf.value
+    };
+  }
+  return {
+    apiObj: apiObj.value,
+    conf: pageConf.value || {}
+  };
 });
 
-function isAbortError(err: any): boolean {
-  return err?.code === 'ERR_CANCELED' || err?.name === 'CanceledError' || err?.name === 'AbortError';
+function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: string; name?: string };
+  return e.code === 'ERR_CANCELED' || e.name === 'CanceledError' || e.name === 'AbortError';
+}
+
+function extractErrorMessage(err: unknown): string {
+  if (!err || typeof err !== 'object') return '加载页面配置失败';
+  const e = err as { response?: { data?: { msg?: string } }; message?: string };
+  return e.response?.data?.msg || e.message || '加载页面配置失败';
 }
 
 async function loadPageConf() {
@@ -70,14 +87,14 @@ async function loadPageConf() {
     if (controller.signal.aborted) return;
     if (res?.error) {
       if (isAbortError(res.error)) return;
-      loadError.value = (res.error as any)?.response?.data?.msg || res.error.message || '加载页面配置失败';
+      loadError.value = extractErrorMessage(res.error);
       pageConf.value = null;
       return;
     }
-    pageConf.value = (res?.data && typeof res.data === 'object' ? res.data : {}) as Record<string, any>;
-  } catch (err: any) {
+    pageConf.value = (res?.data && typeof res.data === 'object' ? res.data : {}) as ListConfResponse;
+  } catch (err: unknown) {
     if (controller.signal.aborted || isAbortError(err)) return;
-    loadError.value = err?.message || '加载页面配置失败';
+    loadError.value = extractErrorMessage(err);
     pageConf.value = null;
   } finally {
     if (!controller.signal.aborted) loading.value = false;
@@ -93,9 +110,12 @@ watch(active, visible => {
   else confAbortController?.abort();
 });
 
-watch(() => shellStore.contextRevision, () => {
-  if (loading.value) loadPageConf();
-});
+watch(
+  () => shellStore.contextRevision,
+  () => {
+    if (loading.value) loadPageConf();
+  }
+);
 
 if (!route.meta.multiTab) {
   watch(
@@ -120,54 +140,7 @@ if (!route.meta.multiTab) {
       <NResult v-else-if="loadError" status="warning" title="页面配置加载失败" :description="loadError">
         <template #footer><NButton @click="loadPageConf">重新加载</NButton></template>
       </NResult>
-      <ZanTable
-        v-else-if="pageType === 'crud' || pageType === 'table' || pageType === 'vlist'"
-        :table-name="boundName"
-        :api-obj="apiObj"
-        :tab="tab"
-        :table-params="tableParams"
-        :prefetched-conf="pageConf"
-      />
-      <BiDashboardPage
-        v-else-if="pageType === 'bi'"
-        :api-obj="apiObj"
-        :conf="pageConf || {}"
-      />
-      <DynamicFormPage
-        v-else-if="pageType === 'form'"
-        :api-obj="apiObj"
-        :conf="pageConf || {}"
-      />
-      <MediaGalleryPage
-        v-else-if="pageType === 'media'"
-        :api-obj="apiObj"
-        :conf="pageConf || {}"
-      />
-      <DynamicDashboardPage
-        v-else-if="pageType === 'dashboard'"
-        :api-obj="apiObj"
-        :conf="pageConf || {}"
-      />
-      <WikiSpacePage
-        v-else-if="pageType === 'wiki'"
-        :api-obj="apiObj"
-        :conf="pageConf || {}"
-      />
-      <CoderWorkbenchPage
-        v-else-if="pageType === 'coder'"
-        :api-obj="apiObj"
-        :conf="pageConf || {}"
-      />
-      <ApiDocsPage
-        v-else-if="pageType === 'apidocs'"
-        :api-obj="apiObj"
-        :conf="pageConf || {}"
-      />
-      <WorkflowCanvasPage
-        v-else-if="pageType === 'workflow' || pageType === 'canvas'"
-        :api-obj="apiObj"
-        :conf="pageConf || {}"
-      />
+      <component :is="resolvedPage.component" v-else-if="resolvedPage" v-bind="resolvedPageProps" />
       <NResult
         v-else
         status="info"

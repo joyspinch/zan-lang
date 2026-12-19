@@ -3,16 +3,10 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { isTopLayer } from 'zan-layer';
 import { handleSaveShortcut } from './forms/form-interaction';
 import { useEventListener } from '@vueuse/core';
-import {
-  NButton,
-  NButtonGroup,
-  NInput,
-  NInputNumber,
-  NSelect,
-  NSwitch,
-  NTag,
-  NTooltip
-} from 'naive-ui';
+import { NButton, NButtonGroup, NInput, NTag } from 'naive-ui';
+import WorkflowTopBar from './workflow/WorkflowTopBar.vue';
+import WorkflowNodePalette from './workflow/WorkflowNodePalette.vue';
+import WorkflowInspectorPanel from './workflow/WorkflowInspectorPanel.vue';
 import { request } from '@/service/request';
 import {
   PORT_TYPE_META,
@@ -78,7 +72,6 @@ const props = withDefaults(defineProps<Props>(), {
 });
 
 const stageRef = ref<HTMLElement | null>(null);
-const fileInputRef = ref<HTMLInputElement | null>(null);
 
 const catalog = computed<WorkflowNodeTemplate[]>(() =>
   Array.isArray(props.conf?.catalog) && props.conf!.catalog!.length > 0
@@ -1028,14 +1021,7 @@ async function handleSave() {
   }
 }
 
-function triggerImportFile() {
-  fileInputRef.value?.click();
-}
-
-async function handleImportFile(ev: Event) {
-  const input = ev.target as HTMLInputElement;
-  const file = input.files?.[0];
-  if (!file) return;
+async function handleImportFile(file: File) {
   try {
     const raw = JSON.parse(await file.text());
     pushHistory();
@@ -1046,8 +1032,6 @@ async function handleImportFile(ev: Event) {
     window.$message?.success(`已导入工作流：${graph.value.name}`);
   } catch {
     window.$message?.error('无效的 .zanflow.json 文件');
-  } finally {
-    input.value = '';
   }
 }
 
@@ -1319,99 +1303,46 @@ const scenarioOptions = [
 <template>
   <div class="wf-shell">
     <!-- 顶部工程工具栏 -->
-    <header class="wf-topbar">
-      <div class="flex min-w-0 items-center gap-10px">
-        <NButton size="small" quaternary @click="showPalette = !showPalette">
-          {{ showPalette ? '收起节点库' : '节点库' }}
-        </NButton>
-        <input
-          v-model="graph.name"
-          class="wf-title-input"
-          :readonly="readOnly"
-          aria-label="工作流名称"
-        />
-        <NSelect
-          v-if="!conf?.dataUrl"
-          :value="activeScenario"
-          :options="scenarioOptions"
-          size="small"
-          style="width: 176px"
-          @update:value="handleSwitchScenario"
-        />
-      </div>
-
-      <div class="flex items-center gap-6px">
-        <NTooltip trigger="hover">
-          <template #trigger>
-            <NButton size="small" quaternary :disabled="historyPast.length === 0" @click="undo">撤销</NButton>
-          </template>
-          Ctrl+Z
-        </NTooltip>
-        <NTooltip trigger="hover">
-          <template #trigger>
-            <NButton size="small" quaternary :disabled="historyFuture.length === 0" @click="redo">重做</NButton>
-          </template>
-          Ctrl+Y
-        </NTooltip>
-        <NButton size="small" quaternary :disabled="readOnly || selectedNodeIds.size === 0" @click="handleGroupSelected">
-          编组
-        </NButton>
-        <NButton size="small" quaternary :disabled="readOnly" @click="handleAutoLayout">自动整理</NButton>
-        <NButton size="small" :type="snapEnabled ? 'primary' : 'default'" quaternary @click="snapEnabled = !snapEnabled">
-          {{ snapEnabled ? '网格吸附: 开' : '网格吸附: 关' }}
-        </NButton>
-        <NButton size="small" quaternary @click="wheelMode = wheelMode === 'mouse' ? 'trackpad' : 'mouse'">
-          {{ wheelMode === 'mouse' ? '滚轮: 缩放' : '触控板: 平移' }}
-        </NButton>
-        <NButton size="small" quaternary @click="triggerImportFile">导入</NButton>
-        <input ref="fileInputRef" type="file" accept=".json,.zanflow.json" class="hidden" @change="handleImportFile" />
-        <NButton size="small" :loading="saving" @click="handleSave">保存 / 导出</NButton>
-        <NTooltip v-if="runCache.size > 0" trigger="hover">
-          <template #trigger>
-            <NButton size="small" quaternary @click="clearRunCache">清缓存({{ runCache.size }})</NButton>
-          </template>
-          再次运行时未变动上游节点自动命中缓存跳过
-        </NTooltip>
-        <NButton size="small" :type="running ? 'error' : 'primary'" @click="handleRun">
-          {{ running ? '停止' : '运行试跑' }}
-        </NButton>
-        <NButton size="small" quaternary @click="showInspector = !showInspector">
-          {{ showInspector ? '收起属性' : '属性' }}
-        </NButton>
-      </div>
-    </header>
+    <WorkflowTopBar
+      v-model:name="graph.name"
+      :read-only="readOnly"
+      :show-palette="showPalette"
+      :show-inspector="showInspector"
+      :show-scenario-select="!conf?.dataUrl"
+      :active-scenario="activeScenario"
+      :scenario-options="scenarioOptions"
+      :can-undo="historyPast.length > 0"
+      :can-redo="historyFuture.length > 0"
+      :can-group="selectedNodeIds.size > 0"
+      :snap-enabled="snapEnabled"
+      :wheel-mode="wheelMode"
+      :saving="saving"
+      :running="running"
+      :run-cache-size="runCache.size"
+      @toggle-palette="showPalette = !showPalette"
+      @toggle-inspector="showInspector = !showInspector"
+      @switch-scenario="handleSwitchScenario"
+      @undo="undo"
+      @redo="redo"
+      @group-selected="handleGroupSelected"
+      @auto-layout="handleAutoLayout"
+      @toggle-snap="snapEnabled = !snapEnabled"
+      @toggle-wheel-mode="wheelMode = wheelMode === 'mouse' ? 'trackpad' : 'mouse'"
+      @import-file="handleImportFile"
+      @save="handleSave"
+      @clear-run-cache="clearRunCache"
+      @run="handleRun"
+    />
 
     <div class="wf-body">
       <!-- 左侧节点目录 -->
-      <aside v-if="showPalette" class="wf-palette">
-        <div class="p-10px pb-6px">
-          <NInput v-model:value="paletteSearch" size="small" clearable placeholder="搜索节点类型..." />
-        </div>
-        <div class="wf-palette-scroll">
-          <div v-for="grp in filteredCatalogGroups" :key="grp.key" class="mb-12px">
-            <div class="mb-6px px-4px text-11px font-600 uppercase tracking-0.04em opacity-55">
-              {{ grp.label }}
-            </div>
-            <div class="flex flex-col gap-6px">
-              <button
-                v-for="tpl in grp.items"
-                :key="tpl.type"
-                type="button"
-                class="wf-palette-item"
-                draggable="true"
-                @dragstart="handlePaletteDragStart($event, tpl)"
-                @click="addNodeFromTemplate(tpl)"
-              >
-                <span class="wf-palette-dot" :style="{ backgroundColor: tpl.color || 'rgb(var(--primary-color))' }" />
-                <div class="min-w-0 flex-1 text-left">
-                  <div class="truncate text-12.5px font-600">{{ tpl.title }}</div>
-                  <div class="truncate text-11px opacity-60">{{ tpl.subtitle }}</div>
-                </div>
-              </button>
-            </div>
-          </div>
-        </div>
-      </aside>
+      <WorkflowNodePalette
+        v-if="showPalette"
+        v-model:search="paletteSearch"
+        :groups="filteredCatalogGroups"
+        @drag-start="handlePaletteDragStart"
+        @add-node="addNodeFromTemplate"
+      />
 
       <!-- 中央无限画布 -->
       <main
@@ -1715,153 +1646,21 @@ const scenarioOptions = [
       </main>
 
       <!-- 右侧属性检查器 -->
-      <aside v-if="showInspector" class="wf-inspector">
-        <template v-if="selectedNode">
-          <div class="wf-inspector-head">
-            <span class="text-13px font-600">节点属性</span>
-            <NButton size="tiny" type="error" quaternary :disabled="readOnly" @click="deleteSelected(false)">删除</NButton>
-          </div>
-          <div class="wf-inspector-body" @focusin="beginInspectorEdit" @focusout="endInspectorEdit">
-            <label class="wf-field">
-              <span class="wf-field-label">节点名称</span>
-              <NInput v-model:value="selectedNode.title" size="small" :disabled="readOnly" />
-            </label>
-            <label class="wf-field">
-              <span class="wf-field-label">副标题说明</span>
-              <NInput v-model:value="selectedNode.subtitle" size="small" :disabled="readOnly" />
-            </label>
-
-            <div v-if="selectedNode.paramSchema && selectedNode.paramSchema.length > 0" class="mt-10px border-t border-black/8 pt-10px dark:border-white/10">
-              <div class="mb-8px text-11.5px font-600 opacity-65">节点参数</div>
-              <div v-for="field in selectedNode.paramSchema" :key="field.key" class="wf-field">
-                <span class="wf-field-label">{{ field.label }}</span>
-                <NSelect
-                  v-if="field.kind === 'select'"
-                  v-model:value="selectedNode.params[field.key]"
-                  size="small"
-                  :options="field.options || []"
-                  :disabled="readOnly"
-                />
-                <NInputNumber
-                  v-else-if="field.kind === 'number'"
-                  v-model:value="selectedNode.params[field.key]"
-                  size="small"
-                  :min="field.min"
-                  :max="field.max"
-                  :step="field.step || 1"
-                  :disabled="readOnly"
-                />
-                <NSwitch
-                  v-else-if="field.kind === 'boolean'"
-                  v-model:value="selectedNode.params[field.key]"
-                  size="small"
-                  :disabled="readOnly"
-                />
-                <NInput
-                  v-else-if="field.kind === 'textarea'"
-                  v-model:value="selectedNode.params[field.key]"
-                  type="textarea"
-                  :autosize="{ minRows: 2, maxRows: 5 }"
-                  size="small"
-                  :placeholder="field.placeholder"
-                  :disabled="readOnly"
-                />
-                <NInput
-                  v-else
-                  v-model:value="selectedNode.params[field.key]"
-                  size="small"
-                  :placeholder="field.placeholder"
-                  :disabled="readOnly"
-                />
-              </div>
-            </div>
-
-            <div class="mt-10px border-t border-black/8 pt-10px dark:border-white/10">
-              <div class="mb-6px flex items-center justify-between">
-                <span class="text-11.5px font-600 opacity-65">输出端口 ({{ selectedNode.outputs.length }})</span>
-                <NButton size="tiny" quaternary :disabled="readOnly" @click="addDynamicOutputPort(selectedNode)">+ 分支</NButton>
-              </div>
-              <div v-for="op in selectedNode.outputs" :key="op.id" class="mb-4px flex items-center justify-between gap-6px text-12px">
-                <NInput v-model:value="op.label" size="tiny" :disabled="readOnly" />
-                <NButton v-if="selectedNode.outputs.length > 1" size="tiny" quaternary type="error" :disabled="readOnly" @click="removeDynamicOutputPort(selectedNode, op.id)">✕</NButton>
-              </div>
-            </div>
-
-            <div class="mt-10px border-t border-black/8 pt-10px text-11.5px opacity-65 tabular-nums dark:border-white/10">
-              坐标：({{ Math.round(selectedNode.x) }}, {{ Math.round(selectedNode.y) }}) · 类型：{{ selectedNode.type }}
-            </div>
-          </div>
-        </template>
-
-        <template v-else-if="selectedEdge">
-          <div class="wf-inspector-head">
-            <span class="text-13px font-600">连线属性</span>
-            <NButton size="tiny" type="error" quaternary :disabled="readOnly" @click="deleteSelected(false)">断开</NButton>
-          </div>
-          <div class="wf-inspector-body" @focusin="beginInspectorEdit" @focusout="endInspectorEdit">
-            <label class="wf-field">
-              <span class="wf-field-label">分支/条件标签</span>
-              <NInput v-model:value="selectedEdge.label" size="small" placeholder="例如：score >= 0.85" :disabled="readOnly" />
-            </label>
-            <div class="text-11.5px opacity-65">
-              {{ selectedEdge.fromNode }}.{{ selectedEdge.fromPort }} → {{ selectedEdge.toNode }}.{{ selectedEdge.toPort }}
-            </div>
-          </div>
-        </template>
-
-        <template v-else-if="selectedGroup">
-          <div class="wf-inspector-head">
-            <span class="text-13px font-600">分组属性</span>
-            <NButton size="tiny" type="error" quaternary :disabled="readOnly" @click="deleteSelected(false)">解散</NButton>
-          </div>
-          <div class="wf-inspector-body" @focusin="beginInspectorEdit" @focusout="endInspectorEdit">
-            <label class="wf-field">
-              <span class="wf-field-label">分组名称</span>
-              <NInput v-model:value="selectedGroup.title" size="small" :disabled="readOnly" />
-            </label>
-            <div class="flex items-center justify-between py-4px text-12px">
-              <span class="opacity-70">折叠状态</span>
-              <NSwitch v-model:value="selectedGroup.collapsed" size="small" :disabled="readOnly" />
-            </div>
-          </div>
-        </template>
-
-        <template v-else>
-          <div class="wf-inspector-head">
-            <span class="text-13px font-600">画布概览</span>
-          </div>
-          <div class="wf-inspector-body text-12.5px">
-            <div class="flex justify-between py-4px tabular-nums">
-              <span class="opacity-65">节点数量</span>
-              <span class="font-600">{{ graph.nodes.length }}</span>
-            </div>
-            <div class="flex justify-between py-4px tabular-nums">
-              <span class="opacity-65">连线数量</span>
-              <span class="font-600">{{ graph.edges.length }}</span>
-            </div>
-            <div class="flex justify-between py-4px tabular-nums">
-              <span class="opacity-65">当前缩放</span>
-              <span class="font-600">{{ zoomPercent }}</span>
-            </div>
-            <div class="mt-12px border-t border-black/8 pt-10px dark:border-white/10">
-              <div class="mb-6px text-11.5px font-600 opacity-65">端口数据类型色标</div>
-              <div class="flex flex-wrap gap-6px">
-                <span
-                  v-for="(meta, key) in PORT_TYPE_META"
-                  :key="key"
-                  class="inline-flex items-center gap-5px rounded-full border border-black/8 px-8px py-2px text-11px dark:border-white/12"
-                >
-                  <span class="h-7px w-7px rounded-full" :style="{ backgroundColor: meta.color }" />
-                  {{ meta.label }}
-                </span>
-              </div>
-            </div>
-            <p class="mt-14px text-11.5px leading-1.6 opacity-60">
-              点选节点编辑参数；从右侧实心输出口拖拽至左侧兼容输入口连线；支持 Ctrl+Z/Y 撤销重做、Ctrl+D 复制、Delete 删除与 .zanflow.json 跨端互通。
-            </p>
-          </div>
-        </template>
-      </aside>
+      <WorkflowInspectorPanel
+        v-if="showInspector"
+        :selected-node="selectedNode"
+        :selected-edge="selectedEdge"
+        :selected-group="selectedGroup"
+        :node-count="graph.nodes.length"
+        :edge-count="graph.edges.length"
+        :zoom-percent="zoomPercent"
+        :read-only="readOnly"
+        @begin-edit="beginInspectorEdit"
+        @end-edit="endInspectorEdit"
+        @delete="deleteSelected"
+        @add-output-port="addDynamicOutputPort"
+        @remove-output-port="removeDynamicOutputPort"
+      />
     </div>
   </div>
 </template>
@@ -1879,80 +1678,11 @@ const scenarioOptions = [
   color: rgb(var(--base-text-color));
 }
 
-.wf-topbar {
-  height: 46px;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 0 12px;
-  border-bottom: 1px solid rgb(var(--base-text-color) / 0.09);
-  background: rgb(var(--container-bg-color));
-}
-
-.wf-title-input {
-  width: 210px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  padding: 4px 8px;
-  font-size: 13.5px;
-  font-weight: 600;
-  background: transparent;
-  color: rgb(var(--base-text-color));
-  outline: none;
-  transition: border-color 0.14s ease, background-color 0.14s ease;
-}
-
-.wf-title-input:hover,
-.wf-title-input:focus {
-  border-color: rgb(var(--base-text-color) / 0.16);
-  background: rgb(var(--base-text-color) / 0.03);
-}
-
 .wf-body {
   flex: 1;
   min-height: 0;
   display: flex;
   overflow: hidden;
-}
-
-.wf-palette {
-  width: 224px;
-  flex-shrink: 0;
-  display: flex;
-  flex-direction: column;
-  border-right: 1px solid rgb(var(--base-text-color) / 0.09);
-  background: rgb(var(--container-bg-color));
-}
-
-.wf-palette-scroll {
-  flex: 1;
-  overflow-y: auto;
-  padding: 6px 10px 12px;
-}
-
-.wf-palette-item {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  padding: 7px 9px;
-  border-radius: 8px;
-  border: 1px solid rgb(var(--base-text-color) / 0.09);
-  background: rgb(var(--base-text-color) / 0.02);
-  color: rgb(var(--base-text-color));
-  cursor: grab;
-  transition: border-color 0.14s ease, background-color 0.14s ease, transform 0.12s ease;
-}
-
-.wf-palette-item:hover {
-  border-color: rgb(var(--primary-color) / 0.42);
-  background: rgb(var(--primary-color) / 0.06);
-}
-
-.wf-palette-item:active {
-  transform: scale(0.985);
 }
 
 .wf-palette-dot {
@@ -2227,41 +1957,7 @@ const scenarioOptions = [
   cursor: pointer;
 }
 
-.wf-inspector {
-  width: 268px;
-  flex-shrink: 0;
-  display: flex;
-  flex-direction: column;
-  border-left: 1px solid rgb(var(--base-text-color) / 0.09);
-  background: rgb(var(--container-bg-color));
-}
 
-.wf-inspector-head {
-  height: 40px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 12px;
-  border-bottom: 1px solid rgb(var(--base-text-color) / 0.08);
-}
-
-.wf-inspector-body {
-  flex: 1;
-  overflow-y: auto;
-  padding: 12px;
-}
-
-.wf-field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin-bottom: 10px;
-}
-
-.wf-field-label {
-  font-size: 11.5px;
-  opacity: 0.72;
-}
 
 .wf-stage.is-cutting {
   cursor: crosshair;

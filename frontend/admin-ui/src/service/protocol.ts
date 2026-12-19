@@ -1,7 +1,8 @@
 /**
  * Zan.Mvc 通用壳前端唯一协议契约层（Single Protocol Contract）
  *
- * 集中管理壳层端点与 CRUD 动作路径，避免 URL 字符串散落在 store / API / 弹窗组件中。
+ * 集中管理壳层端点、CRUD 动作路径与核心协议 DTO 类型，
+ * 避免 URL 字符串和松散 `any` 散落在 store / API / 弹窗组件中。
  */
 
 export interface ShellProtocolEndpoints {
@@ -14,6 +15,46 @@ export interface ShellProtocolEndpoints {
   dict: string;
   routeExist: string;
   meta: string;
+}
+
+export type ProtocolRecord = Record<string, unknown>;
+
+export interface ThemeSettingsPayload {
+  Theme: string;
+  Config: string;
+}
+
+export interface ListConfResponse extends ProtocolRecord {
+  PageType?: string;
+  pageType?: string;
+  Title?: string;
+  title?: string;
+}
+
+export interface ListQueryResponse<TRow = ProtocolRecord> extends ProtocolRecord {
+  list?: TRow[];
+  rows?: TRow[];
+  items?: TRow[];
+  total?: number;
+  count?: number;
+}
+
+export type DictMapResponse = ProtocolRecord;
+export type ShellMetaResponse = ProtocolRecord;
+export type OptionsResponse = ProtocolRecord | unknown[];
+
+export interface FieldEditPayload extends ProtocolRecord {
+  id?: string | number;
+  field?: string;
+  value?: unknown;
+}
+
+export interface DeletePayload extends ProtocolRecord {
+  id?: string | number;
+}
+
+export interface BatchDeletePayload extends ProtocolRecord {
+  ids?: Array<string | number>;
 }
 
 export const shellEndpoints: ShellProtocolEndpoints = {
