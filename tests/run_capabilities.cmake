@@ -137,4 +137,23 @@ if("${log}" MATCHES "S0133")
   message(FATAL_ERROR "[S7] order_bitcast_proj must not emit S0133:\n${log}")
 endif()
 
+# 7. Downstream virtual/interface overrides in another package (PkgPlug) must not
+#    bleed capabilities back into an upstream pure framework package (PkgFw), while
+#    still being enforced on PkgPlug and the entry zan.proj.
+set(_virt_dir "${CAP_DIR}/virt_downstream_proj")
+execute_process(
+  COMMAND "${ZANC2}" "${_virt_dir}/packages/PkgFw/src/PkgFw.zan"
+          "${_virt_dir}/packages/PkgPlug/src/PkgPlug.zan"
+          "${_virt_dir}/Main.zan"
+          --auto-stdlib --check-capabilities --check-only
+  WORKING_DIRECTORY "${_virt_dir}"
+  RESULT_VARIABLE rc OUTPUT_VARIABLE outp ERROR_VARIABLE errp TIMEOUT 300)
+set(log "${outp}\n${errp}")
+if(NOT "${rc}" STREQUAL "0")
+  message(FATAL_ERROR "[S7] virt_downstream_proj --check-capabilities failed (rc=${rc}):\n${log}")
+endif()
+if("${log}" MATCHES "S0133")
+  message(FATAL_ERROR "[S7] virt_downstream_proj must not emit S0133:\n${log}")
+endif()
+
 message(STATUS "S7 capability manifest inference & --publish gate verified")

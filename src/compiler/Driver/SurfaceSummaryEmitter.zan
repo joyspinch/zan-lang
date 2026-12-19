@@ -52,6 +52,11 @@ public class SurfaceSummaryEmitter {
     // Converged capabilities per method: capIdx -> via chain.
     private List<Dictionary<int, string>> mCaps;
     private List<List<int>> mCapKeys;
+    // Package-local capabilities (excluding cross-package virtual/interface overrides injected by downstream consumers).
+    private string[] fileToManifest;
+    private List<List<bool>> mCallCrossPkgVirt;
+    private List<Dictionary<int, string>> mOwnCaps;
+    private List<List<int>> mOwnCapKeys;
 
     public SurfaceSummaryEmitter(
         AstArena arena,
@@ -91,6 +96,10 @@ public class SurfaceSummaryEmitter {
         this.mEscapeKeys = new List<List<string>>();
         this.mCaps = new List<Dictionary<int, string>>();
         this.mCapKeys = new List<List<int>>();
+        this.fileToManifest = null;
+        this.mCallCrossPkgVirt = new List<List<bool>>();
+        this.mOwnCaps = new List<Dictionary<int, string>>();
+        this.mOwnCapKeys = new List<List<int>>();
     }
 
     public static void EmitSummary(
@@ -189,6 +198,9 @@ public class SurfaceSummaryEmitter {
             this.mEscapeKeys.Add(new List<string>());
             this.mCaps.Add(new Dictionary<int, string>());
             this.mCapKeys.Add(new List<int>());
+            this.mCallCrossPkgVirt.Add(new List<bool>());
+            this.mOwnCaps.Add(new Dictionary<int, string>());
+            this.mOwnCapKeys.Add(new List<int>());
         }
 
         // Build virtual/interface dispatch map: baseMethodIdx -> list of implementing/overriding methodIdx.
@@ -254,9 +266,15 @@ public class SurfaceSummaryEmitter {
                 }
             }
             int cap = this.mCapKind[i];
-            if (cap >= 0 && !this.mCaps[i].ContainsKey(cap)) {
-                this.mCaps[i][cap] = this.mLabels[i];
-                this.mCapKeys[i].Add(cap);
+            if (cap >= 0) {
+                if (!this.mCaps[i].ContainsKey(cap)) {
+                    this.mCaps[i][cap] = this.mLabels[i];
+                    this.mCapKeys[i].Add(cap);
+                }
+                if (!this.mOwnCaps[i].ContainsKey(cap)) {
+                    this.mOwnCaps[i][cap] = this.mLabels[i];
+                    this.mOwnCapKeys[i].Add(cap);
+                }
             }
         }
 
@@ -269,6 +287,7 @@ public class SurfaceSummaryEmitter {
             for (int i = 0; i < this.mSymIds.Count; i = i + 1) {
                 List<int> calls = this.mCalls[i];
                 List<List<string>> guards = this.mCallCaughtTypes[i];
+                List<bool> crossVirt = this.mCallCrossPkgVirt[i];
                 for (int c = 0; c < calls.Count; c = c + 1) {
                     int callee = calls[c];
                     List<string> caughtHere = guards[c];
@@ -286,7 +305,7 @@ public class SurfaceSummaryEmitter {
                             }
                         }
                     }
-                    // Capabilities propagate regardless of catch.
+                    // Whole-program capabilities propagate regardless of catch.
                     List<int> cKeys = this.mCapKeys[callee];
                     if (cKeys.Count > 0) {
                         Dictionary<int, string> cCap = this.mCaps[callee];
@@ -296,6 +315,21 @@ public class SurfaceSummaryEmitter {
                                 this.mCaps[i][cap] = this.mLabels[i] + " -> " + cCap[cap];
                                 this.mCapKeys[i].Add(cap);
                                 changed = true;
+                            }
+                        }
+                    }
+                    // Package-local capabilities exclude cross-package virtual/interface overrides.
+                    if (!crossVirt[c]) {
+                        List<int> oKeys = this.mOwnCapKeys[callee];
+                        if (oKeys.Count > 0) {
+                            Dictionary<int, string> oCap = this.mOwnCaps[callee];
+                            for (int k = 0; k < oKeys.Count; k = k + 1) {
+                                int cap = oKeys[k];
+                                if (!this.mOwnCaps[i].ContainsKey(cap)) {
+                                    this.mOwnCaps[i][cap] = this.mLabels[i] + " -> " + oCap[cap];
+                                    this.mOwnCapKeys[i].Add(cap);
+                                    changed = true;
+                                }
                             }
                         }
                     }
@@ -312,6 +346,18 @@ public class SurfaceSummaryEmitter {
                             if (!this.mCaps[i].ContainsKey(cap)) {
                                 this.mCaps[i][cap] = this.mLabels[i] + " -> " + rCap[cap];
                                 this.mCapKeys[i].Add(cap);
+                                changed = true;
+                            }
+                        }
+                    }
+                    List<int> roKeys = this.mOwnCapKeys[target];
+                    if (roKeys.Count > 0) {
+                        Dictionary<int, string> roCap = this.mOwnCaps[target];
+                        for (int k = 0; k < roKeys.Count; k = k + 1) {
+                            int cap = roKeys[k];
+                            if (!this.mOwnCaps[i].ContainsKey(cap)) {
+                                this.mOwnCaps[i][cap] = this.mLabels[i] + " -> " + roCap[cap];
+                                this.mOwnCapKeys[i].Add(cap);
                                 changed = true;
                             }
                         }
@@ -349,20 +395,38 @@ public class SurfaceSummaryEmitter {
         }
     }
 
+    private string GetMethodManifest(int methodIdx) {
+        if (this.fileToManifest == null || methodIdx < 0 || methodIdx >= this.mDeclIds.Count) { return ""; }
+        SourceSpan sp = this.arena.GetNode(this.mDeclIds[methodIdx]).Span;
+        if (!sp.IsValid() || sp.FileId < 0 || sp.FileId >= this.fileToManifest.Length) { return ""; }
+        string m = this.fileToManifest[sp.FileId];
+        return m != null ? m : "";
+    }
+
     private void AddCallEdge(int fromIdx, int toIdx, int line, List<string> caughtStack, Dictionary<int, List<int>> virtTargets) {
         if (toIdx < 0) { return; }
         this.mCalls[fromIdx].Add(toIdx);
         this.mCallLines[fromIdx].Add(line);
+        this.mCallCrossPkgVirt[fromIdx].Add(false);
         List<string> snap = new List<string>();
         for (int i = 0; i < caughtStack.Count; i = i + 1) { snap.Add(caughtStack[i]); }
         this.mCallCaughtTypes[fromIdx].Add(snap);
 
         List<int> impls = null;
         if (virtTargets.TryGetValue(toIdx, out impls)) {
+            string fromM = this.GetMethodManifest(fromIdx);
             for (int k = 0; k < impls.Count; k = k + 1) {
                 int impl = impls[k];
                 this.mCalls[fromIdx].Add(impl);
                 this.mCallLines[fromIdx].Add(line);
+                bool crossPkg = false;
+                if (fromM.Length > 0) {
+                    string implM = this.GetMethodManifest(impl);
+                    if (implM.Length > 0 && fromM != implM) {
+                        crossPkg = true;
+                    }
+                }
+                this.mCallCrossPkgVirt[fromIdx].Add(crossPkg);
                 List<string> snap2 = new List<string>();
                 for (int i = 0; i < caughtStack.Count; i = i + 1) { snap2.Add(caughtStack[i]); }
                 this.mCallCaughtTypes[fromIdx].Add(snap2);
@@ -1417,20 +1481,22 @@ public class SurfaceSummaryEmitter {
         if (!anyManifestWithCaps && rootManifests.Count == 0) { return true; }
 
         SurfaceSummaryEmitter em = new SurfaceSummaryEmitter(arena, interner, sema, sourceMap, explicitFileCount);
+        em.fileToManifest = fileToManifest;
         em.AnalyzeProgram(unitRoots);
 
         bool allOk = true;
         HashSet<string> reported = new HashSet<string>();
         Dictionary<string, HashSet<int>> rootOwnCaps = new Dictionary<string, HashSet<int>>();
         for (int i = 0; i < em.mDeclIds.Count; i = i + 1) {
-            List<int> capKeys = em.mCapKeys[i];
-            if (capKeys.Count == 0) { continue; }
-
             AstNode md = arena.GetNode(em.mDeclIds[i]);
             SourceSpan sp = md.Span;
             if (!sp.IsValid() || sp.FileId < 0 || sp.FileId >= fileCount) { continue; }
             string mPath = fileToManifest[sp.FileId];
             if (mPath == null || mPath.Length == 0) { continue; }
+            bool isProj = mPath.EndsWith("zan.proj");
+            List<int> capKeys = isProj ? em.mCapKeys[i] : em.mOwnCapKeys[i];
+            if (capKeys.Count == 0) { continue; }
+
             bool hasDeclared = manifestHasCaps.ContainsKey(mPath) && manifestHasCaps[mPath];
             bool isRoot = rootManifestSet.Contains(mPath);
             if (!hasDeclared) {
@@ -1449,7 +1515,7 @@ public class SurfaceSummaryEmitter {
             }
 
             HashSet<string> declared = manifestDeclared[mPath];
-            Dictionary<int, string> capChains = em.mCaps[i];
+            Dictionary<int, string> capChains = isProj ? em.mCaps[i] : em.mOwnCaps[i];
             for (int k = 0; k < capKeys.Count; k = k + 1) {
                 int capId = capKeys[k];
                 string capName = SurfaceSummaryEmitter.CapName(capId);
