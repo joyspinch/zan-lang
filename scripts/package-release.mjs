@@ -20,7 +20,7 @@ function publicKey(key) {
   return '04'+Buffer.from(x,'base64url').toString('hex')+Buffer.from(y,'base64url').toString('hex');
 }
 
-function manifest(folder) {
+export function manifest(folder) {
   const file = join(folder,'zan.pkg');
   if (!existsSync(file)) return json(join(folder,'zan.json'));
   const text = read(file).trim();

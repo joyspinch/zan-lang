@@ -39,6 +39,7 @@ test('developer wizard generates commands, verifies locally and receives a priva
   await page.click('a[href="../developers/"]');
   await page.waitForSelector('#wizard');
   const read=selector=>page.$eval(selector,node=>node.textContent);
+  assert.equal(await read('#studio code'),'npm --prefix zan-site run studio');
   const choose=async path=>(await page.$('#file')).uploadFile(path);
   for(const [field,value] of Object.entries({pkg:pkg.name,version:pkg.version,repo:'demo/charts',commit:pkg.gitCommit})) await page.type('#'+field,value);
   await page.select('#pricing','paid');await page.type('#purchase',pkg.purchase);await page.click('#encrypted');

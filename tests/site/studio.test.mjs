@@ -1,0 +1,112 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,rmSync,writeFileSync} from 'node:fs';
+import {join,resolve,dirname} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {studio} from '../../zan-site/scripts/studio.mjs';
+import {verifyRelease} from '../../zan-site/assets/release.js';
+
+const item={name:'Demo.Charts',version:'1.0.0',mode:'protected',author:'Demo',license:'LicenseRef-Demo',description:'Chart components'};
+const read=path=>readFileSync(path,'utf8');
+const tool=name=>resolve('build',name+(process.platform==='win32'?'.exe':''));
+function fixture(t) {
+  mkdirSync('_scratch',{recursive:true});
+  const root=mkdtempSync(resolve('_scratch','publisher test '));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const home=join(root,'author'),origins=join(home,'exports');
+  const env={...process.env,GIT_CONFIG_GLOBAL:join(root,'gitconfig'),GIT_CONFIG_NOSYSTEM:'1',
+    GIT_CONFIG_COUNT:'0',GIT_ALLOW_PROTOCOL:'file',GIT_TERMINAL_PROMPT:'0',ZAN_CACHE_DIR:join(root,'cache')};
+  const run=(bin,args,success=true,extra={})=>{
+    const result=spawnSync(bin,args,{cwd:root,windowsHide:true,timeout:90000,encoding:'utf8',env:{...env,...extra}});
+    assert.ifError(result.error);
+    assert.equal(result.status===0,success,result.stdout+result.stderr);
+    return (result.stdout+result.stderr).trim();
+  };
+  return {root,home,env,origins,run,action:studio(home,env)};
+}
+
+test('author workspaces separate free and paid source, validate contents and refuse stale previews',async t=>{
+  const {home,action}=fixture(t);
+  assert.throws(()=>studio(resolve('zan-site')));
+  await assert.rejects(action('create',item),/密钥/);
+  const {publisher}=await action('init');
+  assert.match(publisher,/^04[a-f0-9]{128}$/);
+  assert.equal((await action('init')).publisher,publisher);
+  await assert.rejects(action('create',{...item,name:'Zan.Fake'}),/包名/);
+  await assert.rejects(action('inspect',{id:'../keys'}));
+  const free=await action('create',{...item,mode:'free'});
+  const scan=await action('inspect',free);
+  assert.ok(scan.files.some(row=>row.file==='publisher.pub'));
+  await assert.rejects(action('grant',free),/免费/);
+  const paid=await action('create',{...item,version:'2.0.0',mode:'paid'});
+  const folder=join(home,'exports',paid.id);
+  const request={...paid,subject:'client1',expires:0,kind:'paid',revision:(await action('inspect',paid)).revision};
+  await assert.rejects(action('grant',{...request,kind:'trial'}),/到期/);
+  await assert.rejects(action('grant',{...request,subject:'../client'}),/代号/);
+  assert.equal(read((await action('grant',request)).file).trim().split('\n').length,4);
+  writeFileSync(join(folder,'README.md'),'Updated');
+  await assert.rejects(action('grant',request),/重新检查/);
+  writeFileSync(join(folder,'README.md'),'-----BEGIN PRIVATE KEY-----');
+  await assert.rejects(action('inspect',paid),/密钥/);
+  writeFileSync(join(folder,'README.md'),'Updated');
+  writeFileSync(join(folder,'credential.license'),'fixture');
+  await assert.rejects(action('inspect',paid),/未获准/);
+  rmSync(join(home,'keys','author.pem'));
+  await assert.rejects(action('init'),/恢复/);
+  writeFileSync(join(home,'keys','publisher.pub'),'-----BEGIN PRIVATE KEY-----');
+  await assert.rejects(action('state'),/公钥文件异常/);
+});
+
+test('a protected project signs a matching local Git commit and issues compiler-usable grants',async t=>{
+  const {root,home,env,run,action}=fixture(t);
+  const {publisher}=await action('init');
+  const {id}=await action('create',item);
+  const repo=join(home,'exports',id);
+  const target=({win32:'win',darwin:'macos',linux:'linux'})[process.platform]+'-'+process.arch;
+  await assert.rejects(action('create',item),/已存在/);
+  await assert.rejects(action('protect',{id,target:'../other'}));
+  await assert.rejects(action('inspect',{id}),/构建/);
+  const {revision}=await action('protect',{id,target});
+  await assert.rejects(action('protect',{id,target}),/已有/);
+  assert.deepEqual(readdirSync(join(home,'work')),[]);
+  assert.deepEqual(readdirSync(repo).sort(),['README.md','protected-zmod','src','zan.pkg']);
+  const pm=process.env.ZANC_PATH||tool('zanc');
+  const project=join(root,'consumer');
+  mkdirSync(project);
+  run(pm,['--package-install',repo,'--package-name',item.name,'--package-project',project]);
+  const main=join(project,'main.zan');
+  writeFileSync(main,'using Demo.Charts; class Program { static int Main() { return Api.Add(19,23)-42; } }');
+  const binary=join(root,process.platform==='win32'?'sample.exe':'sample');
+  const build=(grant,mode,success=true)=>run(pm,[main,'--auto-stdlib','--package-project',project,mode,'-o',binary],
+    success,{ZAN_LICENSE_DIR:dirname(grant.file)});
+  const trial=await action('grant',{id,revision,kind:'trial',subject:'user42',expires:Math.floor(Date.now()/1000)+3600});
+  build(trial,'--debug');run(binary,[]);
+  assert.match(build(trial,'--publish',false),/D0013/);
+  const paid=await action('grant',{id,revision,kind:'paid',subject:'user42',expires:0});
+  assert.notEqual(trial.file,paid.file);
+  build(paid,'--publish');run(binary,[]);
+  const state=await studio(home,env)('state');
+  assert.equal(state.grants.length,2);
+  assert.ok(!JSON.stringify(state).includes(read(paid.file).split('\n')[3]));
+  assert.ok(!JSON.stringify(state).includes('BEGIN PRIVATE KEY'));
+  const git=(...args)=>run('git',['-C',repo,...args]);
+  git('init','-q');
+  git('add','--','zan.pkg','README.md','src','protected-zmod');
+  git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','fixture');
+  const commit=git('rev-parse','HEAD');
+  writeFileSync(env.GIT_CONFIG_GLOBAL,`[url "${pathToFileURL(repo).href}"]\n    insteadOf = https://github.com/demo/charts.git\n`);
+  const request={id,revision,repository:'demo/charts',commit,purchase:'https://example.org/buy'};
+  await assert.rejects(action('sign',{...request,commit:'main'}),/提交号/);
+  const result=await action('sign',request);
+  const pkg=JSON.parse(read(result.file));
+  assert.equal(pkg.publisher,publisher);
+  assert.equal(await verifyRelease(pkg),result.id);
+  assert.doesNotMatch(read(result.file),/user42|PRIVATE KEY|\.license/);
+  writeFileSync(join(repo,'README.md'),'New docs');
+  await assert.rejects(action('sign',{...request,revision:(await action('inspect',{id})).revision}),/不同/);
+  assert.deepEqual(readdirSync(join(home,'work')),[]);
+  rmSync(join(home,'keys',id+'.key'));
+  await assert.rejects(action('grant',{id,revision,kind:'paid',subject:'new',expires:0}),/内容密钥/);
+  assert.ok(existsSync(result.file));
+});

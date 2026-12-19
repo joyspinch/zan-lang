@@ -31,6 +31,10 @@
 - `screens` 每项填写 `publisherId`、`name`、`gitCommit`、仓库内的 `path` 和 `zh`、`en` 图片说明。图片支持 PNG、JPEG 和 WebP。只显示与当前发行提交完全匹配的记录，浏览器从固定提交的 GitHub 原始文件地址加载图片。发布前应检查访问权限和图片内容。
 - 构建会移除下架的详情和没有公开扩展的发布者页面。部署静态资产时也须同步移除旧文件，刷新 CDN 缓存并更新 MVC 实例。管理后台的包审核与课程编辑流程保持独立。
 
+## 本机扩展制作工具
+
+作者可从 `zan-lang` 根目录运行 `npm --prefix zan-site run studio`。使用 Node.js 20+、Git、`build/zan-pm` 和 `build/zanc`，按[作者指南](../docs/PACKAGE_CENTER.md#本机扩展制作工具)设置私有工作区。制作工具和维护者审核后台各自使用本机随机端口及独立访问令牌。请勿将两者接入线上 MVC、Worker 或公网代理。官网开发者发布中心提供启动说明和 `release.json` 投稿入口。
+
 ## 开发者投稿收件箱
 
 `GET /api/v1/submissions` 返回 `enabled` 状态。未配置存储或限流时默认关闭在线投稿，页面提供手动提交 GitHub 议题的入口。开启后，`POST /api/v1/submissions` 接受至多 16 KiB 的签名 JSON。首次入队返回 HTTP 202，重复投稿返回 HTTP 200 和相同回执。收件接口不接受源码归档、私钥或客户授权文件。线上页面需要 HTTPS 才能使用浏览器验签。
