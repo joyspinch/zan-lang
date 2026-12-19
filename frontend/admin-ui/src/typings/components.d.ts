@@ -115,6 +115,9 @@ declare module 'vue' {
     WikiRevisionDrawer: typeof import('./../components/zan-grid/wiki/WikiRevisionDrawer.vue')['default']
     WikiSpacePage: typeof import('./../components/zan-grid/WikiSpacePage.vue')['default']
     WorkflowCanvasPage: typeof import('./../components/zan-grid/WorkflowCanvasPage.vue')['default']
+    WorkflowInspectorPanel: typeof import('./../components/zan-grid/workflow/WorkflowInspectorPanel.vue')['default']
+    WorkflowNodePalette: typeof import('./../components/zan-grid/workflow/WorkflowNodePalette.vue')['default']
+    WorkflowTopBar: typeof import('./../components/zan-grid/workflow/WorkflowTopBar.vue')['default']
     ZanSimpleGrid: typeof import('./../components/zan-grid/ZanSimpleGrid.vue')['default']
     ZanTable: typeof import('./../components/zan-grid/ZanTable.vue')['default']
   }
@@ -225,6 +228,9 @@ declare global {
   const WikiRevisionDrawer: typeof import('./../components/zan-grid/wiki/WikiRevisionDrawer.vue')['default']
   const WikiSpacePage: typeof import('./../components/zan-grid/WikiSpacePage.vue')['default']
   const WorkflowCanvasPage: typeof import('./../components/zan-grid/WorkflowCanvasPage.vue')['default']
+  const WorkflowInspectorPanel: typeof import('./../components/zan-grid/workflow/WorkflowInspectorPanel.vue')['default']
+  const WorkflowNodePalette: typeof import('./../components/zan-grid/workflow/WorkflowNodePalette.vue')['default']
+  const WorkflowTopBar: typeof import('./../components/zan-grid/workflow/WorkflowTopBar.vue')['default']
   const ZanSimpleGrid: typeof import('./../components/zan-grid/ZanSimpleGrid.vue')['default']
   const ZanTable: typeof import('./../components/zan-grid/ZanTable.vue')['default']
 }

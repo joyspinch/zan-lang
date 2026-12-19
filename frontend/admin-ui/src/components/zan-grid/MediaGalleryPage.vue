@@ -228,14 +228,15 @@ onMounted(() => {
       </NSpace>
     </div>
 
-    <div
-      class="cursor-pointer rounded-lg border-2 border-dashed p-3 text-center text-xs transition-colors"
+    <button
+      type="button"
+      class="w-full cursor-pointer rounded-lg border-2 border-dashed bg-transparent p-3 text-center text-xs text-inherit transition-colors focus-visible:outline-2 focus-visible:outline-primary"
       :class="dragging ? 'border-primary bg-primary/8' : 'border-black/15 opacity-75 hover:border-primary/60 dark:border-white/20'"
       @click="triggerFilePick"
     >
       拖拽文件到此区域，或点击「上传文件」批量上传
       <span v-if="allowedText" class="ml-1 opacity-65">（支持：{{ allowedText }}）</span>
-    </div>
+    </button>
 
     <NSpin :show="loading" class="min-h-0 flex-1">
       <NEmpty v-if="!filteredItems.length" class="py-16" description="暂无媒体文件" />

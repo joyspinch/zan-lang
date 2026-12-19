@@ -398,11 +398,13 @@ onBeforeUnmount(() => {
               </template>
 
               <div class="endpoint-list">
-                <div
+                <button
                   v-for="ep in grp.items"
                   :key="ep.key"
+                  type="button"
                   class="endpoint-item"
                   :class="{ active: activeEndpoint?.key === ep.key }"
+                  :aria-pressed="activeEndpoint?.key === ep.key"
                   @click="selectedKey = ep.key"
                 >
                   <div class="endpoint-item-top">
@@ -417,7 +419,7 @@ onBeforeUnmount(() => {
                     <span class="endpoint-path" :title="ep.path">{{ ep.path }}</span>
                   </div>
                   <div class="endpoint-summary" :title="ep.title">{{ ep.title }}</div>
-                </div>
+                </button>
               </div>
             </NCollapseItem>
           </NCollapse>
@@ -635,11 +637,21 @@ onBeforeUnmount(() => {
 }
 
 .endpoint-item {
+  width: 100%;
   padding: 6px 8px;
   border-radius: 6px;
   cursor: pointer;
   border: 1px solid transparent;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  font: inherit;
   transition: background-color 0.15s, border-color 0.15s;
+}
+
+.endpoint-item:focus-visible {
+  outline: 2px solid var(--n-color-target, #6366f1);
+  outline-offset: -2px;
 }
 
 .endpoint-item:hover {

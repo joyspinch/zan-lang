@@ -10,8 +10,9 @@
 - `/api/shell/meta`：站点品牌、协议版本、能力自描述、多租户上下文与外部认证扩展
 - `/api/shell/menu`：按当前账号 RBAC 权限动态下发的路由与菜单树（统一 `view.vlist`）
 - `/api/shell/dict`：全局字典映射
-- `/api/shell/login` / `/api/shell/logout` / `/api/shell/me` / `/api/shell/prefs`：会话、MFA 与主题偏好同步
-- `PUT <route>/conf`：各业务控制器声明页面形态（`crud` 表格、`dashboard` 看板、`bi` 驾驶舱、`form` 表单、`api-docs`、`wiki`、`media`、`coder`）
+- `/api/shell/login` / `/api/shell/refresh` / `/api/shell/logout` / `/api/shell/me` / `/api/shell/prefs`：会话、401 单飞静默续期、MFA 与主题偏好同步
+- `PUT <route>/conf`：各业务控制器声明页面形态，由 [`src/components/zan-grid/page-type-registry.ts`](./src/components/zan-grid/page-type-registry.ts) 统一注册与分发（`crud` 表格、`dashboard` 看板、`bi` 驾驶舱、`form` 表单、`api-docs`、`wiki`、`media`、`coder`、`workflow`）
+- 安全基线：富文本预览经由 [`src/utils/sanitize-html.ts`](./src/utils/sanitize-html.ts) 严格标签/属性白名单消毒；任务 SSE 流（[`src/store/modules/task/index.ts`](./src/store/modules/task/index.ts)）改用 `fetch` + `Authorization: Bearer` 流式解析与指数退避重连，不在 URL 查询串暴露令牌
 
 ## Zan 工作台
 
@@ -84,19 +85,32 @@ pnpm run build:analyze
 # 类型检查与单元测试
 pnpm run typecheck
 pnpm run test
+
+# 跨平台构建并同步到内置服务端模板
+pnpm run sync:zan -- --all-templates
 ```
 
-浏览器回归使用本地构建和模拟接口。先在 `frontend/admin-ui` 安装依赖并执行 `pnpm run build:zan`，再在 `frontend/bi-zan-grid/packages/zan-grid` 安装依赖并执行 `pnpm exec playwright install chromium`。回到仓库根目录运行 `node --test tests/admin_ui_workbench.test.mjs`，检查窄屏分类、长列表键盘操作、六套皮肤的状态标签对比度、列表与详情和 BI 的字典显示、筛选项按需加载与请求复用，以及行内保存失败和延迟响应。Grid 用例还检查万行列表的跨屏选择和刷新前后的勾选状态。表单用例覆盖跨组校验、条件字段提交、下拉选项联动，以及保存失败重试和回读时的草稿保留。
+浏览器回归使用本地构建和模拟接口。先在 `frontend/admin-ui` 安装依赖并执行 `pnpm run build:zan`，再在 `frontend/bi-zan-grid/packages/zan-grid` 安装依赖并执行 `pnpm exec playwright install chromium`。回到仓库根目录运行 `node --test tests/admin_ui_workbench.test.mjs`，覆盖窄屏分类、长列表键盘操作、六套皮肤的状态标签对比度、列表与详情和 BI 的字典显示、筛选项按需加载与请求复用、行内保存失败和延迟响应、工作流画布（节点拖拽/属性编辑/撤销重做）、知识库 HTML 白名单消毒，以及监控看板 KPI 刷新。Grid 用例还检查万行列表的跨屏选择和刷新前后的勾选状态。表单用例覆盖跨组校验、条件字段提交、下拉选项联动，以及保存失败重试和回读时的草稿保留。
 
 ## 同步到服务端工程
 
-在仓库根目录执行：
+推荐使用跨平台 Node 脚本（macOS / Linux / Windows 通用），在仓库根目录执行：
 
-```powershell
+```bash
 # 构建并同步到指定服务端工程的 wwwroot/ui
-pwsh -File scripts/sync_admin_ui.ps1 -Target templates/server/server-iot
+node scripts/sync_admin_ui.mjs --target templates/server/server-iot
 
 # 或一次同步到全部内置服务端模板（wwwroot/ui 已 git-ignored）
+node scripts/sync_admin_ui.mjs --all-templates
+
+# 仅同步已有 dist 产物（跳过重新构建）
+node scripts/sync_admin_ui.mjs --all-templates --skip-build
+```
+
+Windows 环境也保留 PowerShell 入口：
+
+```powershell
+pwsh -File scripts/sync_admin_ui.ps1 -Target templates/server/server-iot
 pwsh -File scripts/sync_admin_ui.ps1 -AllTemplates
 ```
 

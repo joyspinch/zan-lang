@@ -366,9 +366,14 @@ onMounted(() => {
           <div
             v-for="sp in spaces"
             :key="sp.id"
-            class="group flex cursor-pointer items-center justify-between rounded px-2.5 py-2 text-xs transition-colors"
+            role="button"
+            tabindex="0"
+            :aria-current="activeSpaceId === sp.id ? 'true' : undefined"
+            class="group flex cursor-pointer items-center justify-between rounded px-2.5 py-2 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-primary"
             :class="activeSpaceId === sp.id ? 'bg-primary/12 text-primary font-medium' : 'hover:bg-black/4 dark:hover:bg-white/6'"
             @click="selectSpace(sp.id)"
+            @keydown.enter.self="selectSpace(sp.id)"
+            @keydown.space.self.prevent="selectSpace(sp.id)"
           >
             <div class="min-w-0 flex-1 truncate">
               <div>{{ sp.name }}</div>
@@ -398,10 +403,12 @@ onMounted(() => {
       <NSpin :show="loadingDocs" class="min-h-0 flex-1 overflow-auto">
         <NEmpty v-if="!docs.length" description="该空间下暂无文档" size="small" />
         <div v-else class="flex flex-col gap-1.5">
-          <div
+          <button
             v-for="doc in docs"
             :key="doc.id"
-            class="cursor-pointer rounded border p-2.5 text-xs transition-colors"
+            type="button"
+            :aria-current="currentDoc?.id === doc.id ? 'true' : undefined"
+            class="w-full cursor-pointer rounded border bg-transparent p-2.5 text-left text-xs text-inherit transition-colors focus-visible:outline-2 focus-visible:outline-primary"
             :class="currentDoc?.id === doc.id ? 'border-primary bg-primary/6' : 'border-black/8 hover:border-primary/40 dark:border-white/10'"
             @click="openDoc(doc.id)"
           >
@@ -411,7 +418,7 @@ onMounted(() => {
               <span>r{{ doc.rev }} · {{ doc.updatedBy || '—' }}</span>
               <span>{{ doc.updatedAt }}</span>
             </div>
-          </div>
+          </button>
         </div>
       </NSpin>
     </div>

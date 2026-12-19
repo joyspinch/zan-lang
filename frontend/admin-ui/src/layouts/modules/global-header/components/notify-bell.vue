@@ -166,16 +166,51 @@ watch(
     unreadCount.value = 0;
     items.value = [];
     if (!url || !loggedIn) return;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    let lastFetchAt = 0;
+
+    const pollIfNeeded = (force = false) => {
+      if (document.hidden) return;
+      const sseOpen = Boolean(eventSource && eventSource.readyState === EventSource.OPEN);
+      if (sseOpen && !force) return;
+      lastFetchAt = Date.now();
+      fetchUnread();
+    };
+
+    const stopTimer = () => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+
+    const startTimer = () => {
+      if (timer !== null || document.hidden) return;
+      timer = setInterval(() => pollIfNeeded(false), 60000);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        stopTimer();
+        return;
+      }
+      if (!eventSource || eventSource.readyState === EventSource.CLOSED) {
+        connectStream();
+      }
+      if (Date.now() - lastFetchAt >= 30000) {
+        pollIfNeeded(true);
+      }
+      startTimer();
+    };
+
+    lastFetchAt = Date.now();
     fetchUnread();
     connectStream();
-    const refresh = () => {
-      if (!document.hidden && (!eventSource || eventSource.readyState !== EventSource.OPEN)) fetchUnread();
-    };
-    const timer = setInterval(refresh, 60000);
-    document.addEventListener('visibilitychange', refresh);
+    startTimer();
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     onCleanup(() => {
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange', refresh);
+      stopTimer();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       pending?.abort();
       pending = null;
       closeStream();
@@ -230,10 +265,11 @@ watch(
         <NEmpty v-if="items.length === 0" size="small" description="暂无未读通知" class="py-20px" />
         <NScrollbar v-else style="max-height: 300px">
           <div class="flex flex-col gap-6px">
-            <div
+            <button
               v-for="item in items"
               :key="`${item.id}-${item.content}`"
-              class="cursor-pointer rounded-6px px-10px py-8px transition-colors hover:bg-black/5 dark:hover:bg-white/8"
+              type="button"
+              class="w-full cursor-pointer rounded-6px border-0 bg-transparent px-10px py-8px text-left text-inherit transition-colors hover:bg-black/5 focus-visible:outline-2 focus-visible:outline-primary dark:hover:bg-white/8"
               @click="handleItemClick(item)"
             >
               <div class="flex items-center justify-between gap-8px">
@@ -241,7 +277,7 @@ watch(
                 <span v-if="item.createdAt" class="text-11px opacity-55">{{ item.createdAt }}</span>
               </div>
               <div class="mt-4px text-13px leading-snug break-all">{{ item.content }}</div>
-            </div>
+            </button>
           </div>
         </NScrollbar>
       </NSpin>
