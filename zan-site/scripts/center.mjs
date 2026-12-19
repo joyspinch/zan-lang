@@ -59,7 +59,38 @@ export function requireAppendOnly(previous, next) {
   }
 }
 
-export async function catalog(languages, releases) {
+// Delisting preserves the signed history and the owner's claim on the name.
+// Follow exact version edges so older archives cannot reintroduce a hidden dependency.
+export function visibility(packages,releases,events) {
+  if (!Array.isArray(events)) throw Error('Invalid moderation history');
+  const hidden = new Set(), blocked = new Set();
+  const dependents = new Map();
+  for (const event of events) {
+    const {name,version,action,at} = event;
+    if (Object.keys(event).length!==4 || !['hide','restore'].includes(action) ||
+        !releases.some(p=>p.name===name && p.version===version) ||
+        typeof at!=='string' || new Date(at).toISOString()!==at ||
+        hidden.has(name)===(action==='hide')) throw Error('Invalid moderation history');
+    if (action==='hide') hidden.add(name);
+    else hidden.delete(name);
+  }
+  for (const pkg of releases) {
+    const key = `${pkg.name}@${pkg.version}`;
+    if (hidden.has(pkg.name)) blocked.add(key);
+    for (const dep of pkg.dependencies) {
+      if (!dependents.has(dep)) dependents.set(dep,[]);
+      dependents.get(dep).push(key);
+    }
+  }
+  for (const key of blocked) {
+    for (const dependent of dependents.get(key) ?? []) blocked.add(dependent);
+  }
+  const visible = packages.filter(pkg=>!blocked.has(`${pkg.name}@${pkg.version}`)).map(pkg=>
+    pkg.history ? {...pkg,history:pkg.history.filter(old=>!blocked.has(`${pkg.name}@${old.version}`))} : pkg);
+  return {hidden,blocked,visible};
+}
+
+export async function catalog(languages, releases, events) {
   const pinned = await json('../../tools/sdk_packages/zan.lock');
   const metadata = new Map((await json('../snapshots/packages.json')).packages.map(p => [p.name,p]));
   const entries = pinned.packages.map(pin => {
@@ -69,7 +100,10 @@ export async function catalog(languages, releases) {
   });
   const extra = await json('../snapshots/extensions.json');
   if (extra.some(p=>!p.name.startsWith('Zan.') || p.publisher)) throw Error('Use signed releases for third-party packages');
-  return reviewedIndex(entries.concat(extra), releases ?? await json('../snapshots/releases.json'), languages);
+  releases ??= await json('../snapshots/releases.json');
+  events ??= await json('../snapshots/moderation.json');
+  const packages = await reviewedIndex(entries.concat(extra), releases, languages);
+  return visibility(packages,releases,events).visible;
 }
 
 export async function buildCenter(output, languages, ensureDirectory) {

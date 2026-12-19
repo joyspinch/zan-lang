@@ -7,7 +7,9 @@ import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { catalogReceipt, checkUpdate, payload, verifyRelease, limit } from '../../zan-site/assets/release.js';
 import { review, verifyDependencies } from '../../scripts/package-release.mjs';
-import { reviewedIndex, requireAppendOnly } from '../../zan-site/scripts/center.mjs';
+import { reviewedIndex, requireAppendOnly, visibility } from '../../zan-site/scripts/center.mjs';
+import { desk } from '../../zan-site/scripts/reviews.mjs';
+import { reportId } from '../../zan-site/scripts/submissions.mjs';
 import { loadLocales } from '../../zan-site/scripts/locales.mjs';
 import worker from '../../zan-site/scripts/worker.mjs';
 
@@ -68,6 +70,43 @@ test('review checks nested package sources, commits and content against approved
   assert.throws(()=>verifyDependencies(app,[app,grid],catalog),/differs/);
 });
 
+test('delisting hides affected version chains without losing publisher history',async()=>{
+  const issue=author();
+  const releases=[issue(),issue({name:'Demo.Widget',dependencies:['Demo.Charts@1.0.0']}),
+    issue({name:'Demo.Widget',version:'2.0.0'}),issue({name:'Demo.App',dependencies:['Demo.Widget@1.0.0']}),
+    issue({name:'Demo.Live',dependencies:['Demo.Widget@2.0.0']})];
+  const rows=await reviewedIndex([],releases,await loadLocales());
+  const event={name:base.name,version:base.version,action:'hide',at:new Date().toISOString()};
+  const view=events=>visibility(rows,releases,events).visible;
+  assert.deepEqual(view([event]).map(row=>row.name),['Demo.Live','Demo.Widget']);
+  assert.deepEqual(view([event])[1].history,[]);
+  assert.deepEqual(view([event,{...event,action:'restore'}]),rows);
+  assert.throws(()=>view([event,event]));
+  assert.throws(()=>view([{...event,name:'Zan.Json'}]));
+  assert.throws(()=>view([{...event,note:'private'}]));
+});
+
+test('review desk separates public files, corrupt items and interrupted decisions',async t=>{
+  mkdirSync('_scratch',{recursive:true});
+  const root=mkdtempSync(resolve('_scratch','private-review-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  assert.throws(()=>desk(resolve('zan-site/assets')),/private inbox/);
+  for(const file of ['moderation.json','releases.json']) writeFileSync(join(root,file),'[]');
+  const panel=desk(root,root), pkg=author()();
+  const {id}=await panel.importItem(pkg);
+  const corrupt='0'.repeat(64)+'.json';
+  writeFileSync(join(root,corrupt),JSON.stringify(pkg));
+  const before=await panel.state();
+  assert.deepEqual(before.invalid,[corrupt]);
+  assert.equal(before.queue.length,1);
+  const request={action:'reject',revision:before.revision,id,note:'Missing terms'};
+  await assert.rejects(panel.decide({...request,note:''}),/处理说明/);
+  writeFileSync(join(root,'decisions.pending'),'[]');
+  assert.equal((await panel.state()).interrupted,true);
+  await assert.rejects(panel.decide(request),/恢复/);
+  assert.equal((await panel.state()).queue.length,1);
+});
+
 test('worker accepts only signed public metadata into a separate write-once review inbox', async()=>{
   const issue=author(), pkg=issue(), id=await verifyRelease(pkg);
   const saved=new Map(), packages=[{name:'Zan.Json',version:'1.0.0'}];
@@ -100,6 +139,16 @@ test('worker accepts only signed public metadata into a separate write-once revi
   assert.equal((await submit(pkg)).status,409);
   assert.equal((await submit(author()({version:'1.1.0'}))).status,409);
   assert.equal(saved.size,1);
+  const report={name:pkg.name,version:pkg.version,reason:'rights',detail:'Private report'};
+  const flag=data=>worker.fetch(new Request('https://site.example.org/api/v1/reports',{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}),env);
+  for(const change of [{email:'private'},{detail:' '},{detail:'x'.repeat(801)},{reason:'unknown'}]) {
+    assert.equal((await flag({...report,...change})).status,400);
+  }
+  assert.equal((await flag({...report,version:'2.0.0'})).status,409);
+  assert.equal((await flag(report)).status,202);
+  assert.equal((await flag(report)).status,200);
+  assert.deepEqual(JSON.parse(saved.get(`reports/report-${await reportId(report)}.json`)),report);
 });
 
 for (const pricing of ['free','paid']) test(`publisher and reviewer verify the same ${pricing} package using zan-pm`,async t=>{
@@ -108,7 +157,8 @@ for (const pricing of ['free','paid']) test(`publisher and reviewer verify the s
   t.after(()=>rmSync(root,{recursive:true,force:true}));
   const project=join(root,'consumer'), name=base.name;
   const origins=join(root,'origins'), repo=join(origins,'demo','charts.git');
-  const reviewer=join(root,'review');
+  const inbox=join(root,'inbox');
+  mkdirSync(inbox);
   mkdirSync(join(repo,'src'),{recursive:true});
   const env={...process.env,GIT_CONFIG_GLOBAL:join(root,'gitconfig'),GIT_CONFIG_NOSYSTEM:'1',
     GIT_CONFIG_COUNT:'0',GIT_ALLOW_PROTOCOL:'file',GIT_TERMINAL_PROMPT:'0'};
@@ -142,16 +192,19 @@ for (const pricing of ['free','paid']) test(`publisher and reviewer verify the s
   git('add','--',...Object.keys(files));
   git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','public release');
   const commit=git('rev-parse','HEAD');
-  for(const dir of [project,reviewer]) {
-    mkdirSync(dir);
+  function install(dir) {
+    mkdirSync(dir,{recursive:true});
     const pm=(...args)=>exec(process.env.ZAN_PM_PATH||resolve(process.platform==='win32'?'build/zan-pm.exe':'build/zan-pm'),
       [...args,'--project',dir,'--store',join(dir,'store')]);
     pm('init','Release.Check');
     pm('add',name,base.version,'--source',`github:demo/charts#${commit}`);
     pm('install','--registry','github:joyspinch');
   }
+  install(project);
   const cmd=['sign',key,project,name,output,...(pricing==='paid'?[base.purchase]:[])];
   const id=run(cmd);
+  const reviewer=join(inbox,'checks',id);
+  install(reviewer);
   const pkg=JSON.parse(readFileSync(output,'utf8'));
   assert.equal(await verifyRelease(pkg),id);
   assert.equal(pkg.publisher,publisher);
@@ -159,10 +212,32 @@ for (const pricing of ['free','paid']) test(`publisher and reviewer verify the s
   assert.equal(pkg.gitCommit,commit);
   assert.equal(JSON.parse(run(['review',output,reviewer])).receipt,id);
   const ledger=join(root,'reviewed.json');
+  writeFileSync(join(root,'moderation.json'),'[]\n');
   writeFileSync(ledger,'[]\n');
   await review(output,reviewer,true,ledger);
   await assert.rejects(review(output,reviewer,true,ledger),/version/);
   assert.deepEqual(JSON.parse(readFileSync(ledger,'utf8')),[pkg]);
+  const published=join(root,'releases.json');
+  writeFileSync(published,'[]\n');
+  writeFileSync(join(inbox,id+'.json'),JSON.stringify(pkg));
+  const panel=desk(inbox,root);
+  const {revision,queue}=await panel.state();
+  assert.equal(queue.length,1);
+  const decision={action:'approve',revision,id,note:'Internal review',verified:true,evidence:'https://github.com/demo/charts/issues/12'};
+  await panel.decide({...decision,action:'verify'});
+  await assert.rejects(panel.decide({...decision,verified:false}),/核对仓库/);
+  await assert.rejects(panel.decide({...decision,evidence:'https://github.com/another/charts/issues/12'}),/核对仓库/);
+  await panel.decide(decision);
+  await assert.rejects(panel.decide(decision),/刷新/);
+  assert.deepEqual(JSON.parse(readFileSync(published,'utf8')),[pkg]);
+  for (const action of ['hide','restore']) {
+    const state=await panel.state();
+    assert.equal(state.queue.length,0);
+    await panel.decide({id:state.packages[0].id,revision:state.revision,action,note:'Internal note'});
+    assert.equal((await panel.state()).packages[0].hidden,action==='hide');
+  }
+  assert.doesNotMatch(readFileSync(join(root,'moderation.json'),'utf8'),/Internal/);
+  assert.equal((await desk(inbox,root).state()).history.length,3);
   run(cmd,false);
   const stray=join(reviewer,'.zan-packages',name,'private.license');
   writeFileSync(stray,'fixture');

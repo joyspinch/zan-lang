@@ -47,6 +47,45 @@ for (const row of rows) {
 
 // Following a package stores only the last version opened on this browser.
 const labels = document.querySelector('section[data-watch]').dataset;
+const dialog = document.querySelector('#report');
+const report = dialog.querySelector('form');
+const feedback = dialog.querySelector('[role=status]');
+const sendReport = report.querySelector('[type=submit]');
+const messages = dialog.dataset;
+let target;
+dialog.querySelector('[type=button]').onclick=()=>dialog.close();
+dialog.onclose=()=>{target=null;report.reset();};
+async function reportVersion(row) {
+  const current = target = {name:row.id,version:row.dataset.version};
+  dialog.querySelector('strong').textContent=`${current.name} · v${current.version}`;
+  feedback.textContent=messages.loading;
+  sendReport.disabled=true;
+  dialog.showModal();
+  try {
+    const res=await fetch(messages.api,{cache:'no-store',redirect:'error',signal:AbortSignal.timeout(8000)});
+    const enabled=res.ok && (await res.json()).enabled===true;
+    if (current!==target) return;
+    sendReport.disabled=!enabled;
+    feedback.textContent=enabled?'':messages.offline;
+  } catch { if (current===target) feedback.textContent=messages.offline; }
+}
+report.onsubmit=async event=>{
+  event.preventDefault();
+  const current=target;
+  if (!current || sendReport.disabled) return;
+  const data={...current,reason:report.elements.reason.value,detail:report.elements.detail.value.trim()};
+  sendReport.disabled=true;
+  feedback.textContent=messages.loading;
+  try {
+    const res=await fetch(messages.api,{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(data),redirect:'error',signal:AbortSignal.timeout(12000)});
+    const body=await res.json();
+    if (!res.ok || !/^[a-f0-9]{64}$/.test(body.id)) throw Error();
+    if (current===target) { report.reset(); feedback.textContent=`${messages.done} · ${body.id}`; }
+  } catch {
+    if (current===target) { feedback.textContent=messages.error;sendReport.disabled=false; }
+  }
+};
 let historyRequest;
 async function showHistory(row) {
   if (row.dataset.historyLoaded) return;
@@ -81,6 +120,11 @@ for (const row of rows) {
   badge.hidden = true;
   row.querySelector('summary strong').after(badge);
   row.querySelector('.links').append(watch);
+  const flag=document.createElement('button');
+  flag.className='copy';
+  flag.textContent=messages.trigger;
+  flag.onclick=()=>reportVersion(row);
+  row.querySelector('.links').append(flag);
   function refresh(action) {
     try {
       const previous = localStorage.getItem(key);

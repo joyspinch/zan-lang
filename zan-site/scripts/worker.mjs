@@ -28,7 +28,7 @@ export function catalogResponse(url, origin, method) {
 export default {
   fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname==='/api/v1/submissions') {
+    if (['/api/v1/submissions','/api/v1/reports'].includes(url.pathname)) {
       return submission(request, env.RELEASE_INBOX && env.RELEASE_LIMITER ? {
         async allow() {
           const result = await env.RELEASE_LIMITER.limit({key:request.headers.get('CF-Connecting-IP') || 'unknown'});
@@ -42,7 +42,8 @@ export default {
           return body.packages;
         },
         async save(name,body) {
-          return !!await env.RELEASE_INBOX.put(`pending/${name}`,body,{onlyIf:{etagDoesNotMatch:'*'}});
+          const prefix = name.startsWith('report-')?'reports':'pending';
+          return !!await env.RELEASE_INBOX.put(`${prefix}/${name}`,body,{onlyIf:{etagDoesNotMatch:'*'}});
         }
       } : null);
     }

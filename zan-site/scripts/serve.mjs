@@ -1,5 +1,6 @@
 import { siteResponse, catalogResponse } from './worker.mjs';
 import { submission } from './submissions.mjs';
+import { privateInbox } from './inbox.mjs';
 import { Readable } from 'node:stream';
 import { locales } from './locales.mjs';
 import { createServer } from 'node:http';
@@ -21,7 +22,7 @@ function isWithin(base, target) {
 
 let inbox;
 if (process.env.ZAN_RELEASE_INBOX) {
-  const folder = await realpath(process.env.ZAN_RELEASE_INBOX);
+  const folder = privateInbox(process.env.ZAN_RELEASE_INBOX);
   if (host!=='127.0.0.1' || isWithin(realRoot,folder) || !(await stat(folder)).isDirectory()) {
     throw Error('Local inbox requires a private directory outside the site and HOST=127.0.0.1');
   }
@@ -77,7 +78,7 @@ const server = createServer(async (request, response) => {
   try {
     const candidate = safePath(request.url);
     const url = new URL(request.url, `http://${request.headers.host}`);
-    if (url.pathname==='/api/v1/submissions' && ['GET','POST'].includes(request.method)) {
+    if (['/api/v1/submissions','/api/v1/reports'].includes(url.pathname) && ['GET','POST'].includes(request.method)) {
       if (inbox && !['127.0.0.1','localhost'].includes(url.hostname)) throw httpError(403);
       const body = request.method==='POST' ? Readable.toWeb(request) : undefined;
       const result = await submission(new Request(url,{method:request.method,headers:request.headers,body,duplex:'half'}),inbox);

@@ -3,7 +3,7 @@
 import { createPrivateKey, createPublicKey, generateKeyPairSync, sign } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, existsSync, realpathSync, statSync, renameSync, unlinkSync, readdirSync, lstatSync } from 'node:fs';
-import { join, resolve, relative, isAbsolute, sep } from 'node:path';
+import { dirname, join, resolve, relative, isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkUpdate, limit, payload, verifyRelease } from '../zan-site/assets/release.js';
 
@@ -119,32 +119,43 @@ export function verifyDependencies(pkg, pins, catalog) {
   if (seen.size+1!==pins.length) fail('Use an isolated review project with only the requested package');
 }
 
-export async function review(file, project, approve, ledgerPath=ledger) {
+export function appendRecord(path,original,record) {
+  const tmp = path+'.pending';
+  writeFileSync(tmp,JSON.stringify([...JSON.parse(original),record],null,2)+'\n',exclusive);
+  try {
+    if (read(path)!==original) fail('Review ledger changed. Repeat verification.');
+    renameSync(tmp,path);
+  } catch (error) { unlinkSync(tmp); throw error; }
+}
+
+export async function review(file, project, approve, ledgerPath=ledger, options={}) {
   if (statSync(file).size>limit) fail('Oversized release request');
   const pkg = json(file);
   const receipt = await verifyRelease(pkg);
+  if (options.receipt && receipt!==options.receipt) fail('Request changed. Repeat verification.');
   const {release:actual,pins} = verifiedPackage(project,pkg.name,pkg.purchase);
   if (!Buffer.from(payload(actual)).equals(payload(pkg))) fail('Request differs from verified installation');
-  const {catalog} = await import('../zan-site/scripts/center.mjs');
+  const {catalog,visibility} = await import('../zan-site/scripts/center.mjs');
   const {loadLocales} = await import('../zan-site/scripts/locales.mjs');
   const languages = await loadLocales();
   const original = read(ledgerPath);
   const releases = JSON.parse(original);
-  const published = await catalog(languages,releases);
-  const prior = checkUpdate(pkg,published);
+  const moderation = join(dirname(ledgerPath),'moderation.json');
+  const snapshot = read(moderation);
+  const events = JSON.parse(snapshot);
+  const all = await catalog(languages,releases,[]);
+  const {visible:published,hidden} = visibility(all,releases,events);
+  const prior = checkUpdate(pkg,all);
+  if (hidden.has(pkg.name)) fail('Package is delisted');
+  checkUpdate(pkg,published);
   verifyDependencies(pkg,pins,published);
-  releases.push(pkg);
-  await catalog(languages,releases);
-  console.log(JSON.stringify({receipt,previous:prior?.version ?? null,release:pkg},null,2));
-  if (!approve) return;
-  // A competing review must not overwrite a newer ledger.
-  const tmp = ledgerPath+'.pending';
-  writeFileSync(tmp,JSON.stringify(releases,null,2)+'\n',exclusive);
-  try {
-    if (read(ledgerPath)!==original) fail('Review ledger changed. Repeat verification.');
-    renameSync(tmp,ledgerPath);
-  } catch (error) { unlinkSync(tmp); throw error; }
-  console.log('Appended to the local review ledger. Inspect and commit the diff before publication.');
+  await catalog(languages,[...releases,pkg],events);
+  if (!options.receipt) console.log(JSON.stringify({receipt,previous:prior?.version ?? null,release:pkg},null,2));
+  if (approve) {
+    if (read(moderation)!==snapshot) fail('Moderation changed. Repeat verification.');
+    appendRecord(ledgerPath,original,pkg);
+    if (!options.receipt) console.log('Appended to the local review ledger. Inspect and commit the diff before publication.');
+  }
 }
 
 async function main([action,file,project,name,output,purchase='',...extra]) {
