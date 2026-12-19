@@ -1879,13 +1879,15 @@ if(Python3_Interpreter_FOUND)
 endif()
 
 if(Python3_Interpreter_FOUND)
-  add_test(NAME tool_mcp_process_governance
-    COMMAND ${Python3_EXECUTABLE} -I -B ${CMAKE_SOURCE_DIR}/tests/mcp_process_governance.py
-      --zanc ${_zanc2_tool_compiler}
-      --exe ${CMAKE_BINARY_DIR}/cases/tool_mcp_process_governance${_exe_ext}
-      --root ${CMAKE_SOURCE_DIR}
-      --work ${CMAKE_BINARY_DIR}/test-out)
-  set_tests_properties(tool_mcp_process_governance PROPERTIES TIMEOUT 180)
+  if(ZAN_BUILD_SDK)
+    add_test(NAME tool_mcp_process_governance
+      COMMAND ${Python3_EXECUTABLE} -I -B ${CMAKE_SOURCE_DIR}/tests/mcp_process_governance.py
+        --zanc ${_zanc2_tool_compiler}
+        --exe ${CMAKE_BINARY_DIR}/cases/tool_mcp_process_governance${_exe_ext}
+        --root ${CMAKE_SOURCE_DIR}
+        --work ${CMAKE_BINARY_DIR}/test-out)
+    set_tests_properties(tool_mcp_process_governance PROPERTIES TIMEOUT 180)
+  endif()
 
   add_test(NAME tool_zanc_diagnostics_jsonl
     COMMAND ${Python3_EXECUTABLE} -I -B ${CMAKE_SOURCE_DIR}/tests/run_zanc_diagnostics.py

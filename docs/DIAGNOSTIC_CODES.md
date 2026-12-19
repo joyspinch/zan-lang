@@ -434,6 +434,7 @@ N 节点互引，报文为 "mutual strong-reference cycle detected"）；纯 Zan
 | D0007 | E | unresolved imported namespace(s) |
 | D0010 | E | package generator staging failed |
 | D0011 | E | package generator could not be located or run |
+| D0012 | E | package generator blocked by policy (`ZAN_DISABLE_GENERATORS`, unsafe tool name, or not in `ZAN_ALLOWED_GENERATORS`) |
 | D0020 | W | `--runtime-from-source`: runtime sources not found; the prebuilt runtime is linked |
 | D0021 | W | `--runtime-from-source`: a global program type shadows a name the runtime sources use; the prebuilt runtime is linked |
 | K0001 | E | native linking failed |

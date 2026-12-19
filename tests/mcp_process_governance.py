@@ -671,8 +671,9 @@ def main():
         source_dirs = ("tools/mcp_server", "tools/shared/gallery", "tools/shared/semantic_index")
         sources = [str(source.resolve()) for directory in source_dirs
                    for source in sorted((args.root / directory).glob("*.zan"))]
-        subprocess.run([str(host_zanc.resolve()), *sources, "--stdlib-path",
-                        str((args.root / "stdlib").resolve()), "-o", str(args.exe.resolve())],
+        subprocess.run([str(host_zanc.resolve()), *sources, "--auto-stdlib", "--stdlib-path",
+                        str((args.root / "stdlib").resolve()), "--package-project",
+                        str(args.root.resolve()), "-o", str(args.exe.resolve())],
                        cwd=args.root, check=True, timeout=120)
     args.work.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="mcp-process-", dir=args.work) as directory:
