@@ -592,6 +592,11 @@ public partial class TypeChecker {
         List<int> modes = this.CallArgumentModes(callNodeId);
         int resolved = imported ? this.ResolveStaticUsingCall(candidates, argTypes, methodTypeArgs, modes) :
             this.Symbols.ResolveOverloadSubst(ownerSymId, methodNameId, argTypes, ownerTpSyms, ownerTpArgs, methodTypeArgs, this.Types, modes);
+        if (resolved <= 0 && matchedCands.Count > 0) {
+            resolved = this.TryResolveOverloadWithLambdaReturnAdapt(
+                callNodeId, matchedCands, argTypes, ownerTpSyms, ownerTpArgs, methodTypeArgs, modes
+            );
+        }
         if (resolved <= 0) {
             if (this.TryEmitRefOutWidthMismatch(callNodeId, matchedCands, argTypes, ownerTpSyms, ownerTpArgs, methodTypeArgs)) {
                 outRetType = this.Types.TypeError;
@@ -624,6 +629,131 @@ public partial class TypeChecker {
         }
         outRetType = retType;
         return true;
+    }
+
+    private int TryResolveOverloadWithLambdaReturnAdapt(
+        int callNodeId,
+        List<int> candidates,
+        List<int> argTypes,
+        List<int> ownerTpSyms,
+        List<int> ownerTpArgs,
+        List<int> methodTypeArgs,
+        List<int> modes
+    ) {
+        AstNode callNode = this.Arena.GetNode(callNodeId);
+        bool hasLambdaArg = false;
+        for (int i = 0; i < callNode.ListLen; i = i + 1) {
+            if (this.Arena.GetNode(this.Arena.GetChild(callNodeId, i)).Kind == AstKind.LambdaExpr) {
+                hasLambdaArg = true;
+                break;
+            }
+        }
+        if (!hasLambdaArg || candidates == null || candidates.Count == 0) { return 0; }
+
+        int bestSym = 0;
+        int bestScore = 1000000;
+        List<int> bestAdaptedArgs = null;
+
+        for (int c = 0; c < candidates.Count; c = c + 1) {
+            int mid = candidates[c];
+            int pCount = this.Symbols.GetParamCount(mid);
+            if (pCount != callNode.ListLen) { continue; }
+            int mtpCount = this.Symbols.GetTypeParamCount(mid);
+            bool hasExplicit = methodTypeArgs != null && methodTypeArgs.Count > 0;
+            if (hasExplicit && mtpCount != methodTypeArgs.Count) { continue; }
+
+            List<int> effTpSyms = ownerTpSyms;
+            List<int> effTpArgs = ownerTpArgs;
+            if (mtpCount > 0) {
+                List<int> mtpSyms = this.Symbols.GetTypeParamList(mid);
+                List<int> mtpArgs = hasExplicit
+                    ? methodTypeArgs
+                    : this.Symbols.InferMethodTypeArgsForCall(mid, mtpSyms, argTypes, ownerTpSyms, ownerTpArgs, this.Types);
+                List<int> mergedSyms = new List<int>();
+                List<int> mergedArgs = new List<int>();
+                if (ownerTpSyms != null) {
+                    for (int k = 0; k < ownerTpSyms.Count; k = k + 1) { mergedSyms.Add(ownerTpSyms[k]); }
+                }
+                if (ownerTpArgs != null) {
+                    for (int k = 0; k < ownerTpArgs.Count; k = k + 1) { mergedArgs.Add(ownerTpArgs[k]); }
+                }
+                for (int k = 0; k < mtpSyms.Count; k = k + 1) { mergedSyms.Add(mtpSyms[k]); }
+                for (int k = 0; k < mtpArgs.Count; k = k + 1) { mergedArgs.Add(mtpArgs[k]); }
+                effTpSyms = mergedSyms;
+                effTpArgs = mergedArgs;
+            }
+
+            List<int> adaptedArgs = new List<int>();
+            int adaptPenalty = 0;
+            for (int i = 0; i < callNode.ListLen; i = i + 1) {
+                int argNodeId = this.Arena.GetChild(callNodeId, i);
+                int aTid = argTypes[i];
+                AstNode an = this.Arena.GetNode(argNodeId);
+                if (an.Kind == AstKind.LambdaExpr) {
+                    Symbol ps = this.Symbols.GetSymbol(this.Symbols.GetParam(mid, i));
+                    int pTid = this.Types.SubstituteType(ps.TypeId, effTpSyms, effTpArgs);
+                    int pFunc = this.ExtractFuncSignatureType(this.Types.UnwrapNullable(pTid));
+                    int aFunc = this.ExtractFuncSignatureType(aTid);
+                    if (pFunc > 0 && aFunc > 0) {
+                        SemaType pf = this.Types.GetType(pFunc);
+                        SemaType af = this.Types.GetType(aFunc);
+                        if (pf.ArgLen == af.ArgLen) {
+                            int pRet = pf.ElemTypeId;
+                            int aRet = af.ElemTypeId;
+                            if (pRet != aRet && !this.Types.IsError(pRet) && !this.Types.IsError(aRet) &&
+                                this.Types.GetType(pRet).Kind != TypeKind.TypeParam) {
+                                bool canAdapt = false;
+                                int retPenalty = 0;
+                                if (pRet == this.Types.TypeVoid && this.Types.GetType(aRet).Kind != TypeKind.Task &&
+                                    an.A >= 0 && this.Arena.GetNode(an.A).Kind != AstKind.Block) {
+                                    canAdapt = true;
+                                    retPenalty = 15;
+                                } else if (this.Types.CanImplicitWiden(aRet, pRet)) {
+                                    canAdapt = true;
+                                    retPenalty = 10;
+                                } else if (an.A >= 0 && this.Arena.GetNode(an.A).Kind != AstKind.Block &&
+                                           this.IsAssignableExpr(pRet, an.A, aRet)) {
+                                    canAdapt = true;
+                                    retPenalty = 20;
+                                } else if (this.Types.IsAssignable(pRet, aRet, this.Symbols)) {
+                                    canAdapt = true;
+                                    retPenalty = 20;
+                                }
+                                if (canAdapt) {
+                                    List<int> pList = new List<int>();
+                                    for (int pi = 0; pi < af.ArgLen; pi = pi + 1) {
+                                        pList.Add(this.Types.GetTypeArg(aFunc, pi));
+                                    }
+                                    aTid = this.Types.MakeFunc(pRet, pList);
+                                    adaptPenalty = adaptPenalty + retPenalty;
+                                }
+                            }
+                        }
+                    }
+                }
+                adaptedArgs.Add(aTid);
+            }
+            int score = this.Symbols.ScoreMethodCandidate(mid, adaptedArgs, ownerTpSyms, ownerTpArgs, methodTypeArgs, this.Types, 0, modes);
+            if (score >= 0) {
+                score = score + adaptPenalty;
+                if (score < bestScore) {
+                    bestScore = score;
+                    bestSym = mid;
+                    bestAdaptedArgs = adaptedArgs;
+                }
+            }
+        }
+
+        if (bestSym > 0 && bestAdaptedArgs != null) {
+            for (int i = 0; i < callNode.ListLen; i = i + 1) {
+                int argNodeId = this.Arena.GetChild(callNodeId, i);
+                if (this.Arena.GetNode(argNodeId).Kind == AstKind.LambdaExpr && bestAdaptedArgs[i] != argTypes[i]) {
+                    argTypes[i] = bestAdaptedArgs[i];
+                    this.RecordType(argNodeId, bestAdaptedArgs[i]);
+                }
+            }
+        }
+        return bestSym;
     }
 
     private int CheckCallableValueInvocation(int callNodeId, int callableTypeId) {
