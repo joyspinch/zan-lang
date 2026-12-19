@@ -35,6 +35,7 @@ static class RtTimerDiag {
 
 #if !WINDOWS
     static Buf4096 s_softLogDir;
+    static int s_softLogDirInit = 0;
 #endif
 
     static nint s_fatalHandler = (nint)0;
@@ -54,7 +55,7 @@ static class RtTimerDiag {
                 v = 0;
             }
             if (v == 0 && env == (nint)0) {
-                v = s_softStrict;
+                v = Atomic.Load(ref s_softStrict, MemoryOrder.Acquire);
             }
             Atomic.Store(ref s_softHard, v, MemoryOrder.Release);
         }
@@ -67,7 +68,7 @@ static class RtTimerDiag {
 
     [Export("zan_rt_set_strict")]
     public static void SetStrict() {
-        s_softStrict = 1;
+        Atomic.Store(ref s_softStrict, 1, MemoryOrder.Release);
     }
 
     // ---- Per-thread guarded soft-failure scratch ----
@@ -159,18 +160,37 @@ static class RtTimerDiag {
         if (buf != (nint)0) RtPlat.CFree(buf);
     }
 
+    static void SoftUnmap(nint scratch) {
+#if !WASM32
+        ulong page = SoftPageSize();
+        nint map = scratch - (nint)RtAbi.SOFT_PREFIX_SIZE - (nint)page;
+        ulong len = SoftMapLen(page);
+#if WINDOWS
+        RtPlat.WinVirtualFree(map, 0UL, RtPlat.MEM_RELEASE);
+#else
+        RtPlat.PosixMunmap(map, len);
+#endif
+#endif
+    }
+
     [Export("zan_rt_diag_soft_release")]
     [Visibility("hidden")]
     internal static void SoftRelease(nint scratch) {
         if (scratch == (nint)0) return;
-        if (!SoftWipe(scratch)) return;
+        if (!SoftWipe(scratch)) {
+            SoftUnmap(scratch);
+            return;
+        }
         EnsureTableOffLock(ref s_softPool, (ulong)SOFT_POOL_MAX, 8UL);
+        bool pooled = false;
         RtPlat.TimerLock();
         if (s_softPool != (nint)0 && s_softPoolN < SOFT_POOL_MAX) {
             NativeMemory.At<nint>(s_softPool, (long)s_softPoolN) = scratch;
             s_softPoolN++;
+            pooled = true;
         }
         RtPlat.TimerUnlock();
+        if (!pooled) SoftUnmap(scratch);
     }
 
     static nint SoftPoolTake() {
@@ -327,9 +347,19 @@ static class RtTimerDiag {
         RtPlat.BufAppendCStr(dir, 4096UL, cur, (nint)"logs");
     }
 
+    static void SoftEnsureLogDir() {
+        if (Atomic.Load(ref s_softLogDirInit, MemoryOrder.Acquire) != 0) return;
+        RtPlat.TimerLock();
+        if (Atomic.Load(ref s_softLogDirInit, MemoryOrder.Acquire) == 0) {
+            SoftInitLogDir();
+            Atomic.Store(ref s_softLogDirInit, 1, MemoryOrder.Release);
+        }
+        RtPlat.TimerUnlock();
+    }
+
     static void SoftLogPath(nint path, ulong cap) {
+        SoftEnsureLogDir();
         nint logdir = NativeMemory.AddressOf(ref s_softLogDir);
-        if (NativeMemory.At<byte>(logdir, 0L) == (byte)0) SoftInitLogDir();
         long now = RtPlat.PosixTime((nint)0);
         Buf64 tmBuf = new Buf64();
         nint tp = NativeMemory.AddressOf(ref tmBuf);
@@ -337,10 +367,13 @@ static class RtTimerDiag {
             RtPlat.BufAppendCStr(path, cap, 0UL, (nint)"zan_soft.log");
             return;
         }
-        // Linux struct tm: tm_sec(0), tm_min(4), tm_hour(8), tm_mday(12), tm_mon(16), tm_year(20)
+        // POSIX struct tm: tm_sec(0), tm_min(4), tm_hour(8), tm_mday(12), tm_mon(16), tm_year(20)
         int mday = NativeMemory.Read<int>(tp + (nint)12);
         int mon = NativeMemory.Read<int>(tp + (nint)16) + 1;
         int year = NativeMemory.Read<int>(tp + (nint)20) + 1900;
+        if (mday < 0) mday = 0;
+        if (mon < 0) mon = 0;
+        if (year < 0) year = 0;
 
         Buf4096 dirBuf = new Buf4096();
         nint dp = NativeMemory.AddressOf(ref dirBuf);
@@ -442,13 +475,22 @@ static class RtTimerDiag {
         Buf64 tmBuf = new Buf64();
         nint tp = NativeMemory.AddressOf(ref tmBuf);
         RtPlat.CMemset(tp, 0, 64UL);
-        RtPlat.PosixLocaltimeR(NativeMemory.AddressOf(ref now), tp);
-        lpos = AppendPadSep(path, 4096UL, lpos, (ulong)(NativeMemory.Read<int>(tp + (nint)20) + 1900), 4, (byte)45);
-        lpos = AppendPadSep(path, 4096UL, lpos, (ulong)(NativeMemory.Read<int>(tp + (nint)16) + 1), 2, (byte)45);
-        lpos = AppendPadSep(path, 4096UL, lpos, (ulong)NativeMemory.Read<int>(tp + (nint)12), 2, (byte)32);
-        lpos = AppendPadSep(path, 4096UL, lpos, (ulong)NativeMemory.Read<int>(tp + (nint)8), 2, (byte)58);
-        lpos = AppendPadSep(path, 4096UL, lpos, (ulong)NativeMemory.Read<int>(tp + (nint)4), 2, (byte)58);
-        lpos = AppendPadSep(path, 4096UL, lpos, (ulong)NativeMemory.Read<int>(tp), 2, (byte)0);
+        if (RtPlat.PosixLocaltimeR(NativeMemory.AddressOf(ref now), tp) != (nint)0) {
+            int yr = NativeMemory.Read<int>(tp + (nint)20) + 1900;
+            int mo = NativeMemory.Read<int>(tp + (nint)16) + 1;
+            int md = NativeMemory.Read<int>(tp + (nint)12);
+            int hr = NativeMemory.Read<int>(tp + (nint)8);
+            int mn = NativeMemory.Read<int>(tp + (nint)4);
+            int sc = NativeMemory.Read<int>(tp);
+            lpos = AppendPadSep(path, 4096UL, lpos, (ulong)(yr > 0 ? yr : 0), 4, (byte)45);
+            lpos = AppendPadSep(path, 4096UL, lpos, (ulong)(mo > 0 ? mo : 0), 2, (byte)45);
+            lpos = AppendPadSep(path, 4096UL, lpos, (ulong)(md > 0 ? md : 0), 2, (byte)32);
+            lpos = AppendPadSep(path, 4096UL, lpos, (ulong)(hr > 0 ? hr : 0), 2, (byte)58);
+            lpos = AppendPadSep(path, 4096UL, lpos, (ulong)(mn > 0 ? mn : 0), 2, (byte)58);
+            lpos = AppendPadSep(path, 4096UL, lpos, (ulong)(sc > 0 ? sc : 0), 2, (byte)0);
+        } else {
+            lpos = RtPlat.BufAppendCStr(path, 4096UL, lpos, (nint)"0000-00-00 00:00:00");
+        }
 #endif
         lpos = RtPlat.BufAppendCStr(path, 4096UL, lpos, (nint)" soft runtime error: ");
         RtPlat.CFwrite(path, 1UL, lpos, f);
@@ -564,7 +606,7 @@ static class RtTimerDiag {
 
     [Export("zan_rt_set_fatal_handler")]
     public static void SetFatalHandler(nint fn) {
-        s_fatalHandler = fn;
+        Atomic.Store(ref s_fatalHandler, fn, MemoryOrder.Release);
     }
 
     [Export("zan_rt_fatal")]
@@ -579,7 +621,7 @@ static class RtTimerDiag {
         pos = RtPlat.BufAppendChar(bp, 512UL, pos, (byte)10);
         RtPlat.WriteStderrBytes(bp, pos);
 
-        nint fn = s_fatalHandler;
+        nint fn = Atomic.Load(ref s_fatalHandler, MemoryOrder.Acquire);
         if (fn != (nint)0) {
             NativeMemory.InvokeVoidWithCC<nint, nint>("c", fn, category, message);
         }
@@ -595,6 +637,11 @@ static class RtTimerDiag {
     static int s_imgState = 0;
 
     static void MacImgSegmentsInit() {
+        RtPlat.TimerLock();
+        if (Atomic.Load(ref s_imgState, MemoryOrder.Acquire) != 0) {
+            RtPlat.TimerUnlock();
+            return;
+        }
         Buf32 diBuf = new Buf32();
         nint diP = NativeMemory.AddressOf(ref diBuf);
         RtPlat.CMemset(diP, 0, 32UL);
@@ -603,14 +650,18 @@ static class RtTimerDiag {
             nint mh = NativeMemory.Read<nint>(diP + (nint)8); // dli_fbase
             if (mh != (nint)0 && NativeMemory.Read<uint>(mh) == 0xFEEDFACFU) { // MH_MAGIC_64
                 uint ncmds = NativeMemory.Read<uint>(mh + (nint)16);
+                uint sizeofcmds = NativeMemory.Read<uint>(mh + (nint)20);
+                ulong endOff = (ulong)sizeofcmds;
                 nint lc = mh + (nint)32; // sizeof(mach_header_64)
+                ulong off = 0UL;
                 long slide = 0L;
                 bool haveSlide = false;
                 for (uint i = 0U; i < ncmds; i++) {
+                    if (off + 8UL > endOff) break;
                     uint cmd = NativeMemory.Read<uint>(lc);
                     uint cmdsize = NativeMemory.Read<uint>(lc + (nint)4);
-                    if (cmdsize < 8U) break;
-                    if (cmd == 0x19U) { // LC_SEGMENT_64
+                    if (cmdsize < 8U || (ulong)cmdsize > endOff - off) break;
+                    if (cmd == 0x19U && cmdsize >= 72U) { // LC_SEGMENT_64
                         ulong vmaddr = NativeMemory.Read<ulong>(lc + (nint)24);
                         ulong fileoff = NativeMemory.Read<ulong>(lc + (nint)40);
                         ulong filesize = NativeMemory.Read<ulong>(lc + (nint)48);
@@ -620,32 +671,40 @@ static class RtTimerDiag {
                         }
                     }
                     lc += (nint)cmdsize;
+                    off += (ulong)cmdsize;
                 }
                 lc = mh + (nint)32;
+                off = 0UL;
                 nint loArr = NativeMemory.AddressOf(ref s_imgSegLo);
                 nint hiArr = NativeMemory.AddressOf(ref s_imgSegHi);
                 for (uint i = 0U; haveSlide && i < ncmds && n < 8; i++) {
+                    if (off + 8UL > endOff) break;
                     uint cmd = NativeMemory.Read<uint>(lc);
                     uint cmdsize = NativeMemory.Read<uint>(lc + (nint)4);
-                    if (cmdsize < 8U) break;
-                    if (cmd == 0x19U) { // LC_SEGMENT_64
+                    if (cmdsize < 8U || (ulong)cmdsize > endOff - off) break;
+                    if (cmd == 0x19U && cmdsize >= 72U) { // LC_SEGMENT_64
                         ulong vmaddr = NativeMemory.Read<ulong>(lc + (nint)24);
                         ulong vmsize = NativeMemory.Read<ulong>(lc + (nint)32);
                         int initprot = NativeMemory.Read<int>(lc + (nint)60);
                         if ((initprot & 1) != 0 && vmsize != 0UL &&
                             RtPlat.CStrCmp(lc + (nint)8, (nint)"__LINKEDIT") != 0) {
                             ulong segLo = vmaddr + (ulong)slide;
-                            NativeMemory.At<ulong>(loArr, (long)n) = segLo;
-                            NativeMemory.At<ulong>(hiArr, (long)n) = segLo + vmsize;
-                            n++;
+                            ulong segHi = segLo + vmsize;
+                            if (segHi > segLo) {
+                                NativeMemory.At<ulong>(loArr, (long)n) = segLo;
+                                NativeMemory.At<ulong>(hiArr, (long)n) = segHi;
+                                n++;
+                            }
                         }
                     }
                     lc += (nint)cmdsize;
+                    off += (ulong)cmdsize;
                 }
             }
         }
         s_imgSegN = n;
         Atomic.Store(ref s_imgState, 1, MemoryOrder.Release);
+        RtPlat.TimerUnlock();
     }
 
     static bool InMacImage(ulong lo, ulong hi) {
