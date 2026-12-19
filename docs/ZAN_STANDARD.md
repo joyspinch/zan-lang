@@ -104,7 +104,7 @@ AI 工作循环收敛为：**改代码 → `zan check` → 应用 fix-it**。
 - `ref`/`out` 实参和 `params` 数组；
 - 数组元素的默认 null；
 - 构造函数结束时未赋值的非空字段（C# CS8618 的等价物）；
-- `stdlib` 与 `packages` 内部的未标注参数/字段仍按 oblivious 处理；`stdlib` 核心可能返回 null 的公开接口已首轮标注 `T?`（`StreamReader.ReadLine`/`ReadLineAsync`、`Guid.Parse`/`NewV4`、`TimeZoneInfo.FromPosixString`/`FromTzData`、`ProfileSession.GetMetric`、`ServiceProvider.GetService`，钉 `diag_null_flow_stdlib_default`/`diag_null_flow_stdlib_strict`），其余签名持续渐进标注。
+- `stdlib` 与 `packages` 内部的未标注参数/字段仍按 oblivious 处理；`stdlib` 核心可能返回 null 的公开接口已标注 `T?`（`StreamReader.ReadLine`/`ReadLineAsync`、`Guid.Parse`/`NewV4`、`TimeZoneInfo.FromPosixString`/`FromTzData`、`PosixRule.Parse`、`PosixTransitionRule.Parse`、`DateTime.ParseDate`、`ProcessSpawn.Spawn*`、`ProfileSession.GetMetric`、`ServiceProvider.GetService`，钉 `diag_null_flow_stdlib_default`/`diag_null_flow_stdlib_strict`），其余签名持续渐进标注。
 
 ### 2.4 S9 无未定义行为
 
