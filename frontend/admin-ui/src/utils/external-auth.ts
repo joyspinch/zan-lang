@@ -1,13 +1,16 @@
 import { request } from '@/service/request';
 import type { ShellExternalAuthConfig } from '@/store/modules/shell';
+import {
+  extractExternalToken,
+  isAdminLoginMode,
+  isSafeExternalRedirectUrl,
+  parseExternalAuthQuery,
+  parseQianniuContext,
+  stripQueryParamsFromUrl,
+  type QianniuContext
+} from './external-auth-helpers';
 
-export interface QianniuContext {
-  inQianniu: boolean;
-  userNick: string;
-  subuserNick: string;
-  sessionKey: string;
-  viaAppx?: boolean;
-}
+export { extractExternalToken, isAdminLoginMode, isSafeExternalRedirectUrl, type QianniuContext };
 
 export type ExternalAuthOutcome =
   | { status: 'disabled' }
@@ -39,14 +42,6 @@ const APPX_SCRIPT_URL = 'https://appx/web-view.min.js';
 
 let appxLoadPromise: Promise<boolean> | null = null;
 let inflightAutoAuth: Promise<ExternalAuthOutcome> | null = null;
-
-export function isAdminLoginMode(search = window.location.search): boolean {
-  try {
-    return new URLSearchParams(search).get('mode') === 'admin';
-  } catch {
-    return false;
-  }
-}
 
 export function clearExternalAuthAttemptFlag(): void {
   try {
@@ -82,30 +77,13 @@ export function notifyContainerUnauthorized(): void {
   }
 }
 
-export function extractExternalToken(payload: Record<string, any> | null | undefined): string {
-  if (!payload || typeof payload !== 'object') return '';
-  const tok = payload.AccessToken ?? payload.accessToken ?? payload.token;
-  return typeof tok === 'string' ? tok.trim() : '';
-}
-
 export function detectQianniuEnv(): QianniuContext {
-  const params = new URLSearchParams(window.location.search);
-  const hashQ = window.location.hash.includes('?')
-    ? new URLSearchParams(window.location.hash.split('?')[1])
-    : new URLSearchParams();
-
-  const nick = params.get('nick') || hashQ.get('nick') || params.get('taobao_user_nick') || '';
-  const subNick = params.get('sub_nick') || hashQ.get('sub_nick') || nick;
-  const sessionKey = params.get('sessionkey') || hashQ.get('sessionkey') || params.get('top_session') || '';
-  const ua = navigator.userAgent || '';
-  const inQianniu = Boolean(window.QN || window.my || /Qianniu|AliApp|taobao/i.test(ua) || sessionKey);
-
-  return {
-    inQianniu,
-    userNick: nick,
-    subuserNick: subNick,
-    sessionKey
-  };
+  return parseQianniuContext(
+    window.location.search,
+    window.location.hash,
+    navigator.userAgent || '',
+    Boolean(window.QN || window.my)
+  );
 }
 
 function ensureAppxBridgeLoaded(): Promise<boolean> {
@@ -229,20 +207,13 @@ export async function fetchQianniuAuthContext(allowAppxBridge = false): Promise<
 }
 
 function stripAuthQueryParams(keys: string[]) {
-  try {
-    const url = new URL(window.location.href);
-    let changed = false;
-    for (const k of keys) {
-      if (url.searchParams.has(k)) {
-        url.searchParams.delete(k);
-        changed = true;
-      }
+  const nextUrl = stripQueryParamsFromUrl(window.location.href, keys);
+  if (nextUrl) {
+    try {
+      window.history.replaceState(null, '', nextUrl);
+    } catch {
+      // ignore URL rewrite errors
     }
-    if (changed) {
-      window.history.replaceState(null, '', url.toString());
-    }
-  } catch {
-    // ignore URL rewrite errors
   }
 }
 
@@ -257,9 +228,7 @@ export async function runExternalAuthPipeline(
       return { status: 'disabled' };
     }
 
-    const params = new URLSearchParams(window.location.search);
-    const authError = (params.get('auth_error') || params.get('error_description') || '').trim();
-    const oauthCode = (params.get('oauth_code') || '').trim();
+    const { authError, oauthCode } = parseExternalAuthQuery(window.location.search);
 
     if (authError) {
       stripAuthQueryParams(['auth_error', 'error_description']);
@@ -323,7 +292,7 @@ export async function runExternalAuthPipeline(
           targetUrl = String(res.data.authorizeUrl || '').trim();
         }
       }
-      if (!resolvedMock && targetUrl && /^(?:\/(?!\/)|https?:\/\/)/i.test(targetUrl)) {
+      if (!resolvedMock && isSafeExternalRedirectUrl(targetUrl)) {
         markExternalAuthAttempted();
         window.location.assign(targetUrl);
         return { status: 'redirecting', url: targetUrl };
