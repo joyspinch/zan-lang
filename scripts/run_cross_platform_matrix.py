@@ -15,7 +15,7 @@ Modes:
       silently). Writes a deterministic JSON manifest with per-case SHA-256
       digests.
 
-  --compare [--require-os linux,macos,windows] <manifest1.json> <manifest2.json> [...]
+  [--require-os linux,macos,windows] --compare <manifest1.json> <manifest2.json> [...]
       Compare platform manifests from multiple OS runners and fail closed on
       any missing OS, missing case, failed link-time probe, non-zero exit code,
       or single-byte stdout SHA-256 divergence.
