@@ -2,24 +2,9 @@ import { computed, shallowRef, type Ref, type ShallowRef } from 'vue';
 import type { ColumnDef, GridApi } from 'zan-grid';
 import { fieldAsync } from '@/service/api/common';
 import { changedFields, createCellSaves } from '../cell-edits';
-import { inferColumnValueTypeFromSample } from '../column-helpers';
+import { collectInferredColumnTypes, resolveRowKey } from './table-cell-edits-helpers';
 
-const fallbackRowIds = new WeakMap<object, string>();
-let nextFallbackRowId = 1;
-
-export function resolveRowKey(row: any, key: string): string | number {
-  const rowId = row?.[key] ?? row?.id ?? row?.ID;
-  if (rowId !== undefined && rowId !== null && rowId !== '') return rowId;
-  if (row && typeof row === 'object') {
-    let assigned = fallbackRowIds.get(row);
-    if (!assigned) {
-      assigned = `__row_${nextFallbackRowId++}`;
-      fallbackRowIds.set(row, assigned);
-    }
-    return assigned;
-  }
-  return String(row ?? '');
-}
+export { resolveRowKey };
 
 export interface UseZanTableCellEditsOptions {
   gridRef: Ref<GridApi | null>;
@@ -44,20 +29,7 @@ export function useZanTableCellEdits(options: UseZanTableCellEditsOptions) {
   const getRowId = (row: any) => gridRowId.value(row);
 
   const updateInferredColumnTypes = (list: any[]) => {
-    if (!list.length || options.columnConfigs.value.length === 0) return;
-    const current = inferredColumnTypes.value;
-    let next: Record<string, ColumnDef['type']> | null = null;
-
-    for (const col of options.columnConfigs.value) {
-      const field = String(col?.field || col?.prop || '');
-      if (!field || field in current) continue;
-      const inferred = inferColumnValueTypeFromSample(list, field);
-      if (inferred) {
-        if (!next) next = { ...current };
-        next[field] = inferred;
-      }
-    }
-
+    const next = collectInferredColumnTypes(list, options.columnConfigs.value, inferredColumnTypes.value);
     if (next) {
       inferredColumnTypes.value = next;
     }
