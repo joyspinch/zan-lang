@@ -4,7 +4,14 @@ import { request } from '@/service/request';
 import { downloadUrlInPlace } from '@/utils/download';
 import { useVisiblePage } from '../composables/useVisiblePage';
 import type { HistoryQueryState } from './DashboardHistorySection.vue';
-import { fmtDurUs } from './monitor-formatters';
+import {
+  buildHistoryQueryParams,
+  buildHistoryRequestPayload,
+  extractSeriesPoints,
+  mergeOverviewMetricsSnapshot,
+  shouldShowServerMetrics,
+  unwrapRawOrEnvelope
+} from './dashboard-data-helpers';
 
 export interface DashboardChartHooks {
   renderOverviewChart: () => void;
@@ -22,13 +29,6 @@ export interface UseDashboardDataOptions {
   mode: ComputedRef<'overview' | 'monitor' | 'history'>;
   getCharts: () => DashboardChartHooks;
   cancelDrawerRequests: () => void;
-}
-
-function unwrapRawOrEnvelope(res: any): any {
-  if (!res) return null;
-  if (res.data && typeof res.data === 'object') return res.data;
-  if (res.response?.data && typeof res.response.data === 'object') return res.response.data;
-  return null;
 }
 
 export function useDashboardData(options: UseDashboardDataOptions) {
@@ -60,12 +60,7 @@ export function useDashboardData(options: UseDashboardDataOptions) {
   });
   const historyData = shallowRef<Record<string, any>>({});
 
-  const showServerMetrics = computed(() => {
-    const conf = getConf();
-    if (typeof conf?.showGlobalMetrics === 'boolean') return conf.showGlobalMetrics;
-    if (typeof overviewData.value?.showGlobalMetrics === 'boolean') return overviewData.value.showGlobalMetrics;
-    return Boolean(conf?.seriesUrl || conf?.streamUrl);
-  });
+  const showServerMetrics = computed(() => shouldShowServerMetrics(getConf(), overviewData.value));
 
   function stopUptimeTicker() {
     if (uptimeTimer) {
@@ -117,8 +112,7 @@ export function useDashboardData(options: UseDashboardDataOptions) {
       syncUptime(Number(d.uptimeMs));
     }
     if (serRes) {
-      const pts = Array.isArray(serRes) ? serRes : Array.isArray(serRes.points) ? serRes.points : [];
-      liveSeries.value = pts;
+      liveSeries.value = extractSeriesPoints(serRes);
     }
     await nextTick();
     if (signal.aborted) return;
@@ -162,8 +156,7 @@ export function useDashboardData(options: UseDashboardDataOptions) {
     }
     if (snapRes) snapshotData.value = snapRes;
     if (serRes) {
-      const pts = Array.isArray(serRes) ? serRes : Array.isArray(serRes.points) ? serRes.points : [];
-      liveSeries.value = pts;
+      liveSeries.value = extractSeriesPoints(serRes);
     }
     await nextTick();
     if (signal.aborted) return;
@@ -178,15 +171,7 @@ export function useDashboardData(options: UseDashboardDataOptions) {
       url,
       method: 'POST',
       signal,
-      data: {
-        h: Number(historyQuery.h) || 24,
-        d: historyQuery.d.trim(),
-        d2: historyQuery.d2.trim(),
-        g: historyQuery.g,
-        m: historyQuery.m,
-        route: historyQuery.route.trim(),
-        by: historyQuery.by
-      }
+      data: buildHistoryRequestPayload(historyQuery)
     });
     if (signal.aborted) return;
     const d = unwrapRawOrEnvelope(res);
@@ -215,17 +200,7 @@ export function useDashboardData(options: UseDashboardDataOptions) {
           const snap = JSON.parse(ev.data);
           snapshotData.value = snap;
           if (mode.value === 'overview' && snap?.requests) {
-            const reqCount = snap.requests.count ?? overviewData.value.requests;
-            const errCount = snap.requests.errors ?? overviewData.value.errors;
-            const errRate = reqCount > 0 ? `${((errCount / reqCount) * 100).toFixed(1)}%` : '0.0%';
-            overviewData.value = {
-              ...overviewData.value,
-              requests: reqCount,
-              errors: errCount,
-              errorRate: errRate,
-              avgUs: snap.requests.avg_us ?? overviewData.value.avgUs,
-              avg: fmtDurUs(snap.requests.avg_us ?? 0)
-            };
+            overviewData.value = mergeOverviewMetricsSnapshot(overviewData.value, snap);
             if (Number(snap.uptime_ms) > 0) {
               syncUptime(Number(snap.uptime_ms));
             }
@@ -238,7 +213,7 @@ export function useDashboardData(options: UseDashboardDataOptions) {
         if (es !== eventSource) return;
         try {
           const payload = JSON.parse(ev.data);
-          const pts = Array.isArray(payload) ? payload : Array.isArray(payload?.points) ? payload.points : [];
+          const pts = extractSeriesPoints(payload);
           if (pts.length) {
             liveSeries.value = pts;
             getCharts().scheduleSeriesChartRender();
@@ -260,13 +235,7 @@ export function useDashboardData(options: UseDashboardDataOptions) {
         : String(conf?.exportCsvUrl || 'export');
     const base = resolveCrudActionUrl(getApiObj(), rawBase);
     const sep = base.includes('?') ? '&' : '?';
-    const qs = new URLSearchParams();
-    if (historyQuery.h) qs.set('h', historyQuery.h);
-    if (historyQuery.d) qs.set('d', historyQuery.d);
-    if (historyQuery.d2) qs.set('d2', historyQuery.d2);
-    if (historyQuery.g) qs.set('g', historyQuery.g);
-    if (historyQuery.m) qs.set('m', historyQuery.m);
-    if (historyQuery.route) qs.set('route', historyQuery.route);
+    const qs = buildHistoryQueryParams(historyQuery);
     downloadUrlInPlace(`${base}${sep}${qs.toString()}`, `monitor-history.${kind}`);
   }
 
