@@ -134,6 +134,21 @@ static class RtSyncThread {
 
     // ---- Native OS thread spawn & current thread id ----
 
+    static int s_activeThreads = 0;
+    static int s_drainHookInstalled = 0;
+
+    [DllImport("crt", EntryPoint = "zan_core_set_thread_drain_hook")]
+    static extern void CoreSetThreadDrainHook(nint fn);
+
+    [Export("__zan_sync_wait_active_threads")]
+    [Visibility("hidden")]
+    static void WaitActiveThreadsOnExit() {
+        for (int i = 0; i < 65536; i++) {
+            if (Atomic.Load(ref s_activeThreads, MemoryOrder.Acquire) <= 0) return;
+            SyncPlat.OsYield();
+        }
+    }
+
 #if WINDOWS
     [Export("__zan_sync_win_thread_trampoline")]
     [Visibility("hidden")]
@@ -141,6 +156,7 @@ static class RtSyncThread {
         BackendDelegateInvoke(arg);
         BackendDelegateRelease(arg);
         ThreadDetach();
+        Atomic.FetchAdd(ref s_activeThreads, -1, MemoryOrder.Release);
         return 0U;
     }
 #else
@@ -150,6 +166,7 @@ static class RtSyncThread {
         BackendDelegateInvoke(arg);
         BackendDelegateRelease(arg);
         ThreadDetach();
+        Atomic.FetchAdd(ref s_activeThreads, -1, MemoryOrder.Release);
         return (nint)0;
     }
 #endif
@@ -157,10 +174,15 @@ static class RtSyncThread {
     [Export("zan_thread_start")]
     public static int ThreadStart(nint body) {
         if (body == (nint)0) return 0;
+        if (Atomic.Exchange(ref s_drainHookInstalled, 1, MemoryOrder.AcqRel) == 0) {
+            CoreSetThreadDrainHook(NativeMemory.FunctionPointer(WaitActiveThreadsOnExit));
+        }
         BackendDelegateRetain(body);
+        Atomic.FetchAdd(ref s_activeThreads, 1, MemoryOrder.AcqRel);
 #if WINDOWS
         nint h = SyncPlat.WinCreateThread((nint)0, 0UL, NativeMemory.FunctionPointer(WinThreadTrampoline), body, 0U, (nint)0);
         if (h == (nint)0) {
+            Atomic.FetchAdd(ref s_activeThreads, -1, MemoryOrder.Release);
             BackendDelegateRelease(body);
             return 0;
         }
@@ -170,6 +192,7 @@ static class RtSyncThread {
         ulong tid = 0UL;
         if (SyncPlat.PosixThreadCreate(NativeMemory.AddressOf(ref tid), (nint)0,
                                        NativeMemory.FunctionPointer(PosixThreadTrampoline), body) != 0) {
+            Atomic.FetchAdd(ref s_activeThreads, -1, MemoryOrder.Release);
             BackendDelegateRelease(body);
             return 0;
         }
