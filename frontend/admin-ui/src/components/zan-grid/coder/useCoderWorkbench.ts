@@ -3,6 +3,14 @@ import { useMessage } from 'naive-ui';
 import { resolveCrudActionUrl } from '@/service/protocol';
 import { request } from '@/service/request';
 import type { ColModalState, GenColumnItem, GenTableItem, TableModalState } from './coder-types';
+import {
+  buildColModalState,
+  buildColumnSavePayload,
+  buildTableModalState,
+  buildTableSavePayload,
+  encodeInlinePatchValue,
+  extractCheckedAiDrafts
+} from './coder-helpers';
 
 export interface UseCoderWorkbenchOptions {
   getApiObj: () => string;
@@ -21,46 +29,14 @@ export function useCoderWorkbench(options: UseCoderWorkbenchOptions) {
   const columns = ref<GenColumnItem[]>([]);
 
   const tableModal = reactive<TableModalState>({
-    visible: false,
-    id: 0,
-    tableName: '',
-    entityName: '',
-    title: '',
-    section: 'content',
-    pageSize: 20,
-    orderColumn: 'id',
-    orderDesc: 1,
-    menuIcon: '',
-    apiEnabled: true,
-    exportEnabled: true,
-    hasCreate: true,
-    hasEdit: true,
-    hasDelete: true,
-    menuEnabled: true
+    ...buildTableModalState(),
+    visible: false
   });
 
   const colModal = reactive<ColModalState>({
+    ...buildColModalState(0, 0),
     visible: false,
-    id: 0,
-    tableId: 0,
-    name: '',
-    label: '',
-    kind: 'string',
-    size: 255,
-    widget: 'text',
-    defValue: '',
-    dictType: '',
-    relTable: '',
-    relValue: 'id',
-    relLabel: 'name',
-    filterOp: 'auto',
-    sortOrder: 10,
-    inList: true,
-    inFilter: false,
-    inCreate: true,
-    inEdit: true,
-    required: false,
-    nullable: false
+    sortOrder: 10
   });
 
   const previewDrawer = reactive({
@@ -124,37 +100,14 @@ export function useCoderWorkbench(options: UseCoderWorkbenchOptions) {
   }
 
   function openTableModal(t?: GenTableItem) {
-    tableModal.id = t?.id || 0;
-    tableModal.tableName = t?.tableName || '';
-    tableModal.entityName = t?.entityName || '';
-    tableModal.title = t?.title || '';
-    tableModal.section = t?.section || 'content';
-    tableModal.pageSize = t?.pageSize || 20;
-    tableModal.orderColumn = t?.orderColumn || 'id';
-    tableModal.orderDesc = t?.orderDesc ?? 1;
-    tableModal.menuIcon = t?.menuIcon || '';
-    tableModal.apiEnabled = t ? t.apiEnabled === 1 : true;
-    tableModal.exportEnabled = t ? t.exportEnabled === 1 : true;
-    tableModal.hasCreate = t ? t.hasCreate === 1 : true;
-    tableModal.hasEdit = t ? t.hasEdit === 1 : true;
-    tableModal.hasDelete = t ? t.hasDelete === 1 : true;
-    tableModal.menuEnabled = t ? t.menuEnabled === 1 : true;
-    tableModal.visible = true;
+    Object.assign(tableModal, buildTableModalState(t));
   }
 
   async function saveTable() {
     const { error, response } = await request({
       url: apiUrl('tableSaveUrl', 'tablesave'),
       method: 'POST',
-      data: {
-        ...tableModal,
-        apiEnabled: tableModal.apiEnabled ? 1 : 0,
-        exportEnabled: tableModal.exportEnabled ? 1 : 0,
-        hasCreate: tableModal.hasCreate ? 1 : 0,
-        hasEdit: tableModal.hasEdit ? 1 : 0,
-        hasDelete: tableModal.hasDelete ? 1 : 0,
-        menuEnabled: tableModal.menuEnabled ? 1 : 0
-      }
+      data: buildTableSavePayload(tableModal)
     });
     if (!error) {
       message.success((response?.data as any)?.msg || '表信息已保存');
@@ -174,43 +127,14 @@ export function useCoderWorkbench(options: UseCoderWorkbenchOptions) {
 
   function openColModal(c?: GenColumnItem) {
     if (!activeTable.value) return;
-    colModal.id = c?.id || 0;
-    colModal.tableId = activeTable.value.id;
-    colModal.name = c?.name || '';
-    colModal.label = c?.label || '';
-    colModal.kind = c?.kind || 'string';
-    colModal.size = c?.size ?? 255;
-    colModal.widget = c?.widget || 'text';
-    colModal.defValue = c?.defValue || '';
-    colModal.dictType = c?.dictType || '';
-    colModal.relTable = c?.relTable || '';
-    colModal.relValue = c?.relValue || 'id';
-    colModal.relLabel = c?.relLabel || 'name';
-    colModal.filterOp = c?.filterOp || 'auto';
-    colModal.sortOrder = c?.sortOrder ?? (columns.value.length + 1) * 10;
-    colModal.inList = c ? c.inList === 1 : true;
-    colModal.inFilter = c ? c.inFilter === 1 : false;
-    colModal.inCreate = c ? c.inCreate === 1 : true;
-    colModal.inEdit = c ? c.inEdit === 1 : true;
-    colModal.required = c ? c.required === 1 : false;
-    colModal.nullable = c ? c.nullable === 1 : false;
-    colModal.visible = true;
+    Object.assign(colModal, buildColModalState(activeTable.value.id, columns.value.length, c));
   }
 
   async function saveColumn() {
     const { error, response } = await request({
       url: apiUrl('columnSaveUrl', 'columnsave'),
       method: 'POST',
-      data: {
-        ...colModal,
-        inList: colModal.inList ? 1 : 0,
-        inFilter: colModal.inFilter ? 1 : 0,
-        inCreate: colModal.inCreate ? 1 : 0,
-        inEdit: colModal.inEdit ? 1 : 0,
-        inQuick: 1,
-        required: colModal.required ? 1 : 0,
-        nullable: colModal.nullable ? 1 : 0
-      }
+      data: buildColumnSavePayload(colModal)
     });
     if (!error) {
       message.success((response?.data as any)?.msg || '字段已保存');
@@ -231,7 +155,7 @@ export function useCoderWorkbench(options: UseCoderWorkbenchOptions) {
     const { error } = await request({
       url: apiUrl('columnFieldUrl', 'columnfield'),
       method: 'POST',
-      data: { id: col.id, field, value: typeof value === 'boolean' ? (value ? '1' : '0') : String(value) }
+      data: { id: col.id, field, value: encodeInlinePatchValue(value) }
     });
     if (!error) {
       (col as any)[field] = typeof value === 'boolean' ? (value ? 1 : 0) : value;
@@ -327,7 +251,7 @@ export function useCoderWorkbench(options: UseCoderWorkbenchOptions) {
 
   async function applyAiDrafts() {
     if (!activeTable.value) return;
-    const picked = aiModal.drafts.filter(d => d._checked).map(({ _checked, ...rest }) => rest);
+    const picked = extractCheckedAiDrafts(aiModal.drafts);
     if (!picked.length) return;
     aiModal.applying = true;
     try {
