@@ -11,6 +11,14 @@ import {
   type TaskStatus,
   type TaskStepItem
 } from './sse-parser';
+import {
+  computeSseReconnectDelay,
+  computeTaskBadgeCount,
+  MAX_SSE_RETRIES,
+  mergeTaskEventLog,
+  resolveTaskActionUrl,
+  selectTrimmedFinishedTaskIds
+} from './task-helpers';
 
 export { normalizeTaskStatus, parseTaskPayload, type TaskStatus, type TaskStepItem };
 
@@ -61,34 +69,16 @@ export const useTaskStore = defineStore('task', () => {
   const doneCallbacks = new Map<string, () => void>();
   const reconnectTimers = new Map<string, number>();
   const reconnectAttempts = new Map<string, number>();
-  const MAX_SSE_RETRIES = 6;
-  const BASE_SSE_RETRY_MS = 1500;
-  const MAX_SSE_RETRY_MS = 30000;
-  const MAX_FINISHED_TASKS = 50;
 
   function trimFinishedTasks() {
-    let finishedCount = 0;
-    const toRemove: string[] = [];
-    for (const t of tasks.value) {
-      if (t.kind !== 'layer' && (t.status === 'completed' || t.status === 'error')) {
-        finishedCount += 1;
-        if (finishedCount > MAX_FINISHED_TASKS) {
-          toRemove.push(t.id);
-        }
-      }
-    }
-    for (const id of toRemove) {
+    for (const id of selectTrimmedFinishedTaskIds(tasks.value)) {
       removeTask(id);
     }
   }
 
   const minimizedLayers = computed(() => tasks.value.filter(t => t.kind === 'layer'));
   const backgroundTasks = computed(() => tasks.value.filter(t => t.kind === 'sse'));
-  const badgeCount = computed(
-    () =>
-      tasks.value.filter(t => t.kind === 'layer' || t.status === 'running' || t.status === 'pending').length +
-      externalBadgeCount.value
-  );
+  const badgeCount = computed(() => computeTaskBadgeCount(tasks.value, externalBadgeCount.value));
 
   function upsertTask(item: TaskItem) {
     const idx = tasks.value.findIndex(t => t.id === item.id);
@@ -199,15 +189,13 @@ export const useTaskStore = defineStore('task', () => {
     const seq = Number(payload?.seq ?? (task.lastSeq || 0) + 1);
     task.lastSeq = seq;
 
-    const events = task.events ? [...task.events] : [];
     const message = String(payload?.msg || payload?.message || payload?.error || eventType || '状态更新');
-    events.push({
+    task.events = mergeTaskEventLog(task.events, {
       seq,
       type: eventType || String(payload?.type || 'message'),
       message,
       time: new Date().toLocaleTimeString()
     });
-    task.events = events.slice(-60);
 
     const parsed = parseTaskPayload(payload?.task ? { task: payload.task } : { task: { ...payload, id: taskId } });
     if (parsed) {
@@ -260,7 +248,7 @@ export const useTaskStore = defineStore('task', () => {
       return;
     }
     reconnectAttempts.set(taskId, attempt);
-    const delay = Math.min(MAX_SSE_RETRY_MS, BASE_SSE_RETRY_MS * 2 ** (attempt - 1));
+    const delay = computeSseReconnectDelay(attempt);
     const timer = window.setTimeout(() => {
       reconnectTimers.delete(taskId);
       const stillRunning = tasks.value.find(t => t.id === taskId && (t.status === 'running' || t.status === 'pending'));
@@ -379,7 +367,7 @@ export const useTaskStore = defineStore('task', () => {
   async function runTaskAction(taskId: string, action: 'cancel' | 'retry' | 'rollback') {
     const task = tasks.value.find(t => t.id === taskId);
     if (!task) return;
-    const url = action === 'cancel' ? task.cancelUrl : action === 'retry' ? task.retryUrl : task.rollbackUrl;
+    const url = resolveTaskActionUrl(task, action);
     if (!url) return;
 
     const res = await request<any>({
