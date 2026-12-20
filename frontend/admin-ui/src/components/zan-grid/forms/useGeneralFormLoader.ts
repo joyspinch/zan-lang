@@ -18,35 +18,9 @@ import {
   buildLegacySchema as buildLegacyFormSchema,
   expandBatchRowsSchema as expandBatchSchema
 } from './general-form-schema';
+import { buildInitialSubmitBase, collectInitialVisibleValues, isSuccessfulResponse, parseArgsTemplate } from './general-form-loader-helpers';
 
-export function hasSectionFields(schema: ZanFormSchema): boolean {
-  if (schema.sections?.some(section => section.fields?.length)) return true;
-  if (schema.tabs?.some(tab => tab.sections?.some(section => section.fields?.length))) return true;
-  return false;
-}
-
-export function isSuccessfulResponse(result: any): boolean {
-  return Boolean(result && !result.error);
-}
-
-export function interpolateArgsTemplate(template: string, row: Record<string, any> = {}): string {
-  return template.replace(/\{([^}]+)\}/g, (_, key: string) => {
-    const val = row[key.trim()];
-    return val === undefined || val === null ? '' : String(val);
-  });
-}
-
-export function parseArgsTemplate(template: unknown, row: Record<string, any> = {}): Record<string, string> {
-  const out: Record<string, string> = {};
-  const raw = String(template || '').trim();
-  if (!raw) return out;
-  const resolved = interpolateArgsTemplate(raw, row).trim();
-  if (!resolved) return out;
-  new URLSearchParams(resolved).forEach((v, k) => {
-    out[k] = v;
-  });
-  return out;
-}
+export { hasSectionFields, interpolateArgsTemplate, isSuccessfulResponse, parseArgsTemplate } from './general-form-loader-helpers';
 
 export interface UseGeneralFormLoaderOptions {
   getProps: () => {
@@ -126,47 +100,7 @@ export function useGeneralFormLoader(options: UseGeneralFormLoaderOptions) {
 
   function buildInitialVisibleValues() {
     const props = getProps();
-    const initialValues: ZanFormData = {};
-    const firstRow = props.chooseRow?.[0] || {};
-    const isSingleEdit = String(props.data?.Action || '').toLowerCase() === 'edit' && props.chooseRow.length <= 1;
-
-    if (schemaConfig.value.sections?.length || schemaConfig.value.tabs?.length) {
-      const collectFields = (sections: ZanFormSchema['sections'] = []) => {
-        sections.forEach(section => {
-          (section.fields || []).forEach((field: any) => {
-            if (!field?.field || field.component === 'divider') return;
-
-            if (isSingleEdit && firstRow[field.field] !== undefined) {
-              initialValues[field.field] = firstRow[field.field];
-              return;
-            }
-
-            if (field.defaultValue !== undefined) {
-              initialValues[field.field] = cloneFormValue(field.defaultValue);
-            }
-          });
-        });
-      };
-
-      collectFields(schemaConfig.value.sections);
-      (schemaConfig.value.tabs || []).forEach(tab => collectFields(tab.sections));
-      return initialValues;
-    }
-
-    (formConfig.value.formItems || []).forEach(item => {
-      if (item.component === 'divider' || !item.field || item.show === false) return;
-
-      if (isSingleEdit && firstRow[item.field] !== undefined) {
-        initialValues[item.field] = normalizeFieldValue(item, firstRow[item.field]);
-        return;
-      }
-
-      if (item.defaultValue !== undefined) {
-        initialValues[item.field] = normalizeFieldValue(item, item.defaultValue);
-      }
-    });
-
-    return initialValues;
+    return collectInitialVisibleValues(schemaConfig.value, formConfig.value, props.chooseRow, props.data?.Action);
   }
 
   function applyInitialModel(values: ZanFormData, submitBase?: Record<string, any>) {
@@ -289,24 +223,15 @@ export function useGeneralFormLoader(options: UseGeneralFormLoaderOptions) {
         schemaConfig.value = expandBatchRowsSchema(buildLegacySchema(formConfig.value));
       }
 
-      const isEditAction = String(props.data?.Action || '').toLowerCase() === 'edit';
-      const hasCustomEdit = Boolean(props.data?.editUrl || props.data?.EditUrl);
-      const selectedIds = props.chooseRow
-        .map(row => row?.id ?? row?.ID ?? row?.Id ?? row?.[props.innerKey])
-        .filter(v => v !== undefined && v !== null && String(v).trim() !== '')
-        .map(v => String(v));
-
-      const initialSubmitBase: Record<string, any> = {
-        ...getContextParams(),
-        ...(props.params || {}),
-        ...presetPayload,
-        ...templateArgs,
-        ...((isEditAction || hasCustomEdit || props.data?.needRow) && selectedRow?.id !== undefined
-          ? { id: selectedRow.id }
-          : {}),
-        ...(selectedIds.length > 0 && !isEditAction && !hasCustomEdit ? { ids: selectedIds.join(',') } : {}),
-        data: props.data
-      };
+      const initialSubmitBase = buildInitialSubmitBase({
+        contextParams: getContextParams(),
+        propParams: props.params || {},
+        presetPayload,
+        templateArgs,
+        data: props.data,
+        chooseRow: props.chooseRow,
+        innerKey: props.innerKey
+      });
       applyInitialModel(buildInitialVisibleValues(), initialSubmitBase);
       await loadEditData();
       if (isUnmounted) return;
