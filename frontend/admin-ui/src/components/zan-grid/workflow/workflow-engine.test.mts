@@ -23,6 +23,7 @@ import {
   extractClipboardFragment,
   filterCompatibleTemplates,
   findEdgesCrossedByLine,
+  findSpliceableEdgeForNode,
   groupSelectedNodes,
   isLodOverview,
   isNodeInViewport,
@@ -31,6 +32,7 @@ import {
   segmentsIntersect,
   spliceNodeIntoEdge
 } from './workflow-interactions.ts';
+import { sampleCubicEdgePoints } from './workflow-editing-ops.ts';
 
 test('port type compatibility allows exact matches and any wildcard', () => {
   assert.equal(canConnectPortTypes('video', 'video'), true);
@@ -189,4 +191,28 @@ test('computeCollapsedGroupView hides child nodes and parseSseChunk decodes incr
   assert.equal(parsed.events[0].nodeId, 'n1');
   assert.equal(parsed.events[0].cacheHit, true);
   assert.ok(parsed.rest.includes('node_progress'));
+});
+
+test('sampleCubicEdgePoints handles forward and backward edges and findSpliceableEdgeForNode finds nearest compatible edge', () => {
+  const fwd = sampleCubicEdgePoints({ x: 0, y: 0 }, { x: 200, y: 100 }, 8);
+  assert.equal(fwd.length, 9);
+  assert.deepEqual(fwd[0], { x: 0, y: 0 });
+  assert.deepEqual(fwd[fwd.length - 1], { x: 200, y: 100 });
+
+  const bwd = sampleCubicEdgePoints({ x: 200, y: 0 }, { x: 0, y: 100 }, 8);
+  assert.equal(bwd.length, 9);
+  assert.ok(bwd[1].x > 200);
+
+  const g = createScenarioPreset('ai-agent');
+  const catalog = createDefaultNodeCatalog();
+  const textTpl = catalog.find(t => t.inputs.some(p => p.dataType === 'text') && t.outputs.some(p => p.dataType === 'text'))!;
+  const edge = g.edges[0];
+  const src = g.nodes.find(n => n.id === edge.fromNode)!;
+  const dst = g.nodes.find(n => n.id === edge.toNode)!;
+  const midX = (src.x + src.w + dst.x) / 2 - 110;
+  const midY = (src.y + dst.y) / 2;
+  const midNode = instantiateNode(textTpl, midX, midY, 101);
+  assert.equal(findSpliceableEdgeForNode(g, midNode, 180)?.id, edge.id);
+
+  assert.equal(pasteClipboardFragment('not-json'), null);
 });

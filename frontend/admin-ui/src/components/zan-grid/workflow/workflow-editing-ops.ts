@@ -40,6 +40,31 @@ export function segmentsIntersect(
   return false;
 }
 
+/** 采样三次贝塞尔连线折点（统一前向与回环连线控制点公式）。 */
+export function sampleCubicEdgePoints(
+  p0: { x: number; y: number },
+  p3: { x: number; y: number },
+  steps = 16
+): Array<{ x: number; y: number }> {
+  const dx = p3.x - p0.x;
+  const offset =
+    dx >= 0
+      ? Math.max(48, Math.min(220, Math.abs(dx) * 0.48))
+      : Math.max(84, Math.min(260, Math.abs(dx) * 0.45 + Math.abs(p3.y - p0.y) * 0.25));
+  const cx1 = p0.x + offset;
+  const cx2 = p3.x - offset;
+  const pts: Array<{ x: number; y: number }> = [{ x: p0.x, y: p0.y }];
+  for (let s = 1; s <= steps; s += 1) {
+    const t = s / steps;
+    const it = 1 - t;
+    pts.push({
+      x: it * it * it * p0.x + 3 * it * it * t * cx1 + 3 * it * t * t * cx2 + t * t * t * p3.x,
+      y: it * it * it * p0.y + 3 * it * it * t * p0.y + 3 * it * t * t * p3.y + t * t * t * p3.y
+    });
+  }
+  return pts;
+}
+
 /** 采样三次贝塞尔曲线为折线段，判断是否被“剪刀划断线段”穿过。 */
 export function findEdgesCrossedByLine(
   graph: ZanWorkflowGraph,
@@ -57,28 +82,12 @@ export function findEdgesCrossedByLine(
     if (!src || !dst) continue;
     const p0 = getPortAnchor(src, 'out', e.fromPort);
     const p3 = getPortAnchor(dst, 'in', e.toPort);
-    const dx = p3.x - p0.x;
-    const offset =
-      dx >= 0
-        ? Math.max(48, Math.min(220, Math.abs(dx) * 0.48))
-        : Math.max(84, Math.min(260, Math.abs(dx) * 0.45 + Math.abs(p3.y - p0.y) * 0.25));
-    const cx1 = p0.x + offset;
-    const cx2 = p3.x - offset;
-
-    let prevX = p0.x;
-    let prevY = p0.y;
-    const steps = 16;
-    for (let s = 1; s <= steps; s += 1) {
-      const t = s / steps;
-      const it = 1 - t;
-      const curX = it * it * it * p0.x + 3 * it * it * t * cx1 + 3 * it * t * t * cx2 + t * t * t * p3.x;
-      const curY = it * it * it * p0.y + 3 * it * it * t * p0.y + 3 * it * t * t * p3.y + t * t * t * p3.y;
-      if (segmentsIntersect(x1, y1, x2, y2, prevX, prevY, curX, curY)) {
+    const pts = sampleCubicEdgePoints(p0, p3, 16);
+    for (let i = 1; i < pts.length; i += 1) {
+      if (segmentsIntersect(x1, y1, x2, y2, pts[i - 1].x, pts[i - 1].y, pts[i].x, pts[i].y)) {
         hitIds.push(e.id);
         break;
       }
-      prevX = curX;
-      prevY = curY;
     }
   }
   return hitIds;
@@ -114,15 +123,9 @@ export function findSpliceableEdgeForNode(
 
     const p0 = getPortAnchor(src, 'out', e.fromPort);
     const p3 = getPortAnchor(dst, 'in', e.toPort);
-    const offset = Math.max(48, Math.min(220, Math.abs(p3.x - p0.x) * 0.48));
-    const cx1 = p0.x + offset;
-    const cx2 = p3.x - offset;
-    for (let s = 1; s < 16; s += 1) {
-      const t = s / 16;
-      const it = 1 - t;
-      const bx = it * it * it * p0.x + 3 * it * it * t * cx1 + 3 * it * t * t * cx2 + t * t * t * p3.x;
-      const by = it * it * it * p0.y + 3 * it * it * t * p0.y + 3 * it * t * t * p3.y + t * t * t * p3.y;
-      const d2 = (bx - cx) * (bx - cx) + (by - cy) * (by - cy);
+    const pts = sampleCubicEdgePoints(p0, p3, 16);
+    for (let i = 1; i < pts.length - 1; i += 1) {
+      const d2 = (pts[i].x - cx) * (pts[i].x - cx) + (pts[i].y - cy) * (pts[i].y - cy);
       if (d2 < bestD2) {
         bestD2 = d2;
         bestEdge = e;
