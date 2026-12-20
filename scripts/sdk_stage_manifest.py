@@ -283,26 +283,46 @@ def stage_posix_sources(repo, sdk):
     # scaffold files and native assets even if they match an ignore rule.
     paths = identity.git(repo, "ls-files", "--cached", "--others", "--exclude-standard", "-z",
                          "--", "VERSION", "stdlib", "templates", "examples", "src/runtime", "src/accel",
+                         "toolchain/hap-shell", "toolchain/ntdll.def",
                          "scripts/zan_installer.py", "scripts/zan_windows_installer.py",
                          "scripts/zan_unix_installer.py", "scripts/zan_mobile_installer.py",
                          "docs/APP_INSTALLER.md")
     canonical_paths = {}
-    package_paths = {p for p in identity.locked_package_paths(repo)
-                     if Path(os.fsdecode(p)).name not in EXCLUDED_FILES}
-    for raw in sorted((set(paths.split(b"\0")) | package_paths) - {b""}):
-        relative = os.fsdecode(raw)
-        if safe_relative(relative) != relative:
+    compiler_list = repo / "scripts/compiler_sources.txt"
+    include_bootstrap = compiler_list.is_file()
+
+    def copy_source(relative, dest_rel):
+        if safe_relative(relative) != relative or safe_relative(dest_rel) != dest_rel:
             raise ValueError("Invalid SDK source path: " + relative)
         source = repo / relative
-        dest_rel = relative[len("src/"):] if relative.startswith(("src/runtime/", "src/accel/")) else relative
-        if relative.startswith(("src/runtime/", "src/accel/")) and not relative.endswith((".zan", ".h", ".c", ".txt", ".md")):
-            continue
         check_posix_path_alias(dest_rel, canonical_paths)
         if not stat.S_ISREG(source.lstat().st_mode) or source.resolve(strict=True) != source:
             raise ValueError("SDK source must be a regular file without symlink ancestors: " + relative)
         target = sdk / dest_rel
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(source, target)
+
+    package_paths = {p for p in identity.locked_package_paths(repo)
+                     if Path(os.fsdecode(p)).name not in EXCLUDED_FILES}
+    for raw in sorted((set(paths.split(b"\0")) | package_paths) - {b""}):
+        relative = os.fsdecode(raw)
+        if safe_relative(relative) != relative:
+            raise ValueError("Invalid SDK source path: " + relative)
+        dest_rel = relative[len("src/"):] if relative.startswith(("src/runtime/", "src/accel/")) else relative
+        if relative.startswith(("src/runtime/", "src/accel/")) and not relative.endswith((".zan", ".h", ".c", ".txt", ".md")):
+            continue
+        copy_source(relative, dest_rel)
+        if include_bootstrap and relative.startswith("src/runtime/Core/"):
+            copy_source(relative, "bootstrap/" + dest_rel)
+
+    if include_bootstrap:
+        copy_source("scripts/compiler_sources.txt", "bootstrap/compiler_sources.txt")
+        for line in compiler_list.read_text(encoding="utf-8").splitlines():
+            entry = line.strip()
+            if not entry or entry.startswith("#"):
+                continue
+            rel = safe_relative(entry)
+            copy_source("src/" + rel + ".zan", "bootstrap/" + rel + ".zan")
 
 
 def check_posix_path_alias(relative, canonical_paths):

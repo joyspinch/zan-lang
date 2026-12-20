@@ -146,7 +146,7 @@ This bundle ships the Zan compiler and CLIs as an SDK:
   toolchain/zandoc       doc generator
   toolchain/zan-check    one-command check report (compile + leak gate, JSON)
   scripts/zan_installer.py  application installers (Python 3.11+, docs/APP_INSTALLER.md)
-  stdlib/ runtime/ accel/ templates/ examples/
+  stdlib/ runtime/ accel/ templates/ examples/ bootstrap/
 
 Build and run a program with the host C toolchain (cc on PATH):
   /path/to/${name}/toolchain/zanc hello.zan -o hello --auto-stdlib
