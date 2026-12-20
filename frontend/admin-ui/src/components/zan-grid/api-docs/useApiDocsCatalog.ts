@@ -1,142 +1,21 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch, type ComputedRef } from 'vue';
 import { request } from '@/service/request';
+import type { ApiEndpoint } from './api-docs-parser';
 import {
-  type ApiEndpoint,
-  type ParamItem,
-  buildBodyExample,
-  deriveBlock,
-  deriveSection,
-  extractOpenApiParams,
-  extractOpenApiResponses,
-  isApiEndpoint,
-  parseTextParams,
-  sectionSortRank
-} from './api-docs-parser';
+  type ApiDocsGroup,
+  type ApiDocsSectionTab,
+  buildApiDocsSectionTabs,
+  extractApiDocsListRows,
+  filterApiDocsEndpoints,
+  groupApiDocsEndpoints,
+  mergeApiDocsEndpoints
+} from './api-docs-catalog-helpers';
 
-export interface ApiDocsGroup {
-  block: string;
-  items: ApiEndpoint[];
-}
-
-export interface ApiDocsSectionTab {
-  value: string;
-  label: string;
-  count: number;
-}
+export { type ApiDocsGroup, type ApiDocsSectionTab, mergeApiDocsEndpoints } from './api-docs-catalog-helpers';
 
 export interface UseApiDocsCatalogOptions {
   listUrl: ComputedRef<string>;
   openapiUrl: ComputedRef<string>;
-}
-
-export function mergeApiDocsEndpoints(listRows: Record<string, any>[], specRes: Record<string, any> | null): ApiEndpoint[] {
-  // Index OpenAPI operations by "METHOD path"
-  const opMap = new Map<string, any>();
-  if (specRes?.paths && typeof specRes.paths === 'object') {
-    for (const [p, methodsObj] of Object.entries<any>(specRes.paths)) {
-      if (!methodsObj || typeof methodsObj !== 'object') continue;
-      for (const [m, op] of Object.entries<any>(methodsObj)) {
-        opMap.set(`${m.toUpperCase()} ${p}`, op);
-      }
-    }
-  }
-
-  const merged: ApiEndpoint[] = [];
-  const seen = new Set<string>();
-
-  for (const row of listRows) {
-    const method = String(row.method || 'GET').toUpperCase();
-    const path = String(row.path || '');
-    if (!isApiEndpoint(method, path)) continue;
-    const key = `${method} ${path}`;
-    seen.add(key);
-
-    const op = opMap.get(key);
-    let params: ParamItem[] = [];
-    if (Array.isArray(row.paramItems) && row.paramItems.length > 0) {
-      params = row.paramItems.map((p: any) => ({
-        name: String(p.name || ''),
-        in: String(p.in || 'query'),
-        type: String(p.type || 'string'),
-        required: Boolean(p.required),
-        defaultVal: String(p.default || ''),
-        description: String(p.description || '')
-      }));
-    } else if (op) {
-      params = extractOpenApiParams(op);
-    } else {
-      params = [
-        ...parseTextParams(row.params, 'query'),
-        ...parseTextParams(row.requestBody, 'body')
-      ];
-    }
-
-    // Also detect path placeholders like {id}
-    const placeholderMatches = path.match(/\{([^}]+)\}/g) || [];
-    for (const ph of placeholderMatches) {
-      const name = ph.slice(1, -1);
-      if (!params.some(p => p.name === name && p.in === 'path')) {
-        params.unshift({
-          name,
-          in: 'path',
-          type: 'string',
-          required: true,
-          defaultVal: '',
-          description: '路径参数'
-        });
-      }
-    }
-
-    merged.push({
-      key,
-      method,
-      path,
-      title: String(row.title && row.title !== '—' ? row.title : op?.summary || '未填写接口说明'),
-      authText: String(row.authText || (op?.['x-auth'] ? '需要权限' : op?.['x-login'] ? '需要登录' : '公开')),
-      section: String(row.section || deriveSection(path)),
-      block: String(row.block || deriveBlock(path)),
-      action: String(row.action || op?.operationId || ''),
-      params,
-      bodyExample: buildBodyExample(params),
-      responses: extractOpenApiResponses(op, String(row.responses || ''), String(row.sample || '')),
-      responsesText: String(row.responses || ''),
-      sample: String(row.sample || '')
-    });
-  }
-
-  // Fallback: include any OpenAPI operations not returned by list
-  for (const [key, op] of opMap.entries()) {
-    if (seen.has(key)) continue;
-    const spaceIdx = key.indexOf(' ');
-    const method = key.slice(0, spaceIdx);
-    const path = key.slice(spaceIdx + 1);
-    if (!isApiEndpoint(method, path)) continue;
-    const params = extractOpenApiParams(op);
-    merged.push({
-      key,
-      method,
-      path,
-      title: String(op?.summary || '未填写接口说明'),
-      authText: op?.['x-auth'] ? '需要权限' : op?.['x-login'] ? '需要登录' : '公开',
-      section: deriveSection(path),
-      block: deriveBlock(path),
-      action: String(op?.operationId || ''),
-      params,
-      bodyExample: buildBodyExample(params),
-      responses: extractOpenApiResponses(op, '', ''),
-      responsesText: '',
-      sample: ''
-    });
-  }
-
-  merged.sort((a, b) => {
-    const ra = sectionSortRank(a.section);
-    const rb = sectionSortRank(b.section);
-    if (ra !== rb) return ra - rb;
-    return a.path.localeCompare(b.path) || a.method.localeCompare(b.method);
-  });
-
-  return merged;
 }
 
 export function useApiDocsCatalog(options: UseApiDocsCatalogOptions) {
@@ -187,12 +66,7 @@ export function useApiDocsCatalog(options: UseApiDocsCatalogOptions) {
         };
       }
 
-      const listRows: Record<string, any>[] = Array.isArray(listRes?.data?.data)
-        ? listRes.data.data
-        : Array.isArray(listRes?.data)
-          ? listRes.data
-          : [];
-
+      const listRows = extractApiDocsListRows(listRes);
       const merged = mergeApiDocsEndpoints(listRows, specRes);
       endpoints.value = merged;
 
@@ -214,47 +88,18 @@ export function useApiDocsCatalog(options: UseApiDocsCatalogOptions) {
   }
 
   // Clean business-oriented top section tabs: 全部 / /api / /admin / 公开接口与探针
-  const sectionTabs = computed<ApiDocsSectionTab[]>(() => {
-    const apiCount = endpoints.value.filter(e => e.section === '/api').length;
-    const adminCount = endpoints.value.filter(e => e.section === '/admin').length;
-    const otherCount = endpoints.value.length - apiCount - adminCount;
+  const sectionTabs = computed<ApiDocsSectionTab[]>(() => buildApiDocsSectionTabs(endpoints.value));
 
-    const list: ApiDocsSectionTab[] = [{ value: '', label: '全部接口', count: endpoints.value.length }];
-    if (apiCount > 0) list.push({ value: '/api', label: '/api 开放与壳接口', count: apiCount });
-    if (adminCount > 0) list.push({ value: '/admin', label: '/admin 管理后台接口', count: adminCount });
-    if (otherCount > 0) list.push({ value: '__other__', label: '认证与健康探针', count: otherCount });
-    return list;
-  });
+  const filteredEndpoints = computed(() =>
+    filterApiDocsEndpoints(endpoints.value, {
+      keyword: keyword.value,
+      section: selectedSection.value,
+      method: selectedMethod.value,
+      auth: selectedAuth.value
+    })
+  );
 
-  const majorSectionSet = new Set(['/api', '/admin']);
-
-  const filteredEndpoints = computed(() => {
-    const kw = keyword.value.trim().toLowerCase();
-    return endpoints.value.filter(ep => {
-      if (selectedSection.value === '__other__') {
-        if (majorSectionSet.has(ep.section)) return false;
-      } else if (selectedSection.value && ep.section !== selectedSection.value) {
-        return false;
-      }
-      if (selectedMethod.value !== 'ALL' && ep.method !== selectedMethod.value) return false;
-      if (selectedAuth.value !== 'ALL' && ep.authText !== selectedAuth.value) return false;
-      if (kw) {
-        const hay = `${ep.method} ${ep.path} ${ep.title} ${ep.block} ${ep.action} ${ep.params.map(p => p.name).join(' ')}`.toLowerCase();
-        if (!hay.includes(kw)) return false;
-      }
-      return true;
-    });
-  });
-
-  const groupedEndpoints = computed<ApiDocsGroup[]>(() => {
-    const map = new Map<string, ApiEndpoint[]>();
-    for (const ep of filteredEndpoints.value) {
-      const arr = map.get(ep.block) || [];
-      arr.push(ep);
-      map.set(ep.block, arr);
-    }
-    return Array.from(map.entries()).map(([block, items]) => ({ block, items }));
-  });
+  const groupedEndpoints = computed<ApiDocsGroup[]>(() => groupApiDocsEndpoints(filteredEndpoints.value));
 
   const activeEndpoint = computed(() => {
     const found = filteredEndpoints.value.find(e => e.key === selectedKey.value);
