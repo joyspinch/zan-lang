@@ -6,6 +6,14 @@ import type { LegacySelectOption } from '../legacy-column-compat-core';
 import SvgIcon from '@/components/custom/svg-icon.vue';
 import { getButtonType } from '../column-helpers';
 import { matchesConditionRules } from '../protocol-normalizer';
+import {
+  clampProgressPercentage,
+  formatIconLabel,
+  isDestructiveActionName,
+  normalizeSwitchValue,
+  resolveInlineActionType,
+  splitInlineRowActions
+} from './cell-helpers';
 
 export const ActionButtonsCell = markRaw(
   defineComponent({
@@ -117,11 +125,9 @@ export const SwitchCell = markRaw(
       }
     },
     setup(cellProps) {
-      const normalizeValue = (value: any) => value === true || value === 1 || value === '1' || value === 'true';
-
       return () =>
         h(NSwitch, {
-          value: normalizeValue(cellProps.value),
+          value: normalizeSwitchValue(cellProps.value),
           disabled: cellProps.disabled,
           size: 'small',
           'onUpdate:value': (value: boolean) => {
@@ -179,23 +185,12 @@ export const InlineRowActionsCell = markRaw(
       }
     },
     setup(cellProps) {
-      const getLinkType = (btn: any): 'primary' | 'error' | 'warning' | 'success' | 'info' | 'default' => {
-        const t = String(btn?.Type || btn?.type || '').toLowerCase();
-        const name = String(btn?.Name || btn?.name || '');
-        if (t === 'danger' || t === 'error' || /删除|移除|移出|下线/.test(name)) return 'error';
-        if (t === 'warning' || /禁用|停用|重置/.test(name)) return 'warning';
-        if (t === 'success' || /启用/.test(name)) return 'success';
-        return 'primary';
-      };
-
       return () => {
-        const list = (Array.isArray(cellProps.actions) ? cellProps.actions : []).filter(btn =>
-          matchesConditionRules(cellProps.row as Record<string, any>, btn?.visibleWhen ?? btn?.VisibleWhen)
+        const { primaryButtons, overflowButtons } = splitInlineRowActions(
+          cellProps.actions,
+          cellProps.row as Record<string, any>
         );
-        if (list.length === 0) return null;
-
-        const primaryButtons = list.slice(0, 2);
-        const overflowButtons = list.slice(2);
+        if (primaryButtons.length === 0 && overflowButtons.length === 0) return null;
 
         const children: any[] = primaryButtons.map((btn, idx) =>
           h(
@@ -204,7 +199,7 @@ export const InlineRowActionsCell = markRaw(
               key: `inline-${btn.Action || btn.Name || idx}`,
               size: 'tiny',
               text: true,
-              type: getLinkType(btn),
+              type: resolveInlineActionType(btn),
               style: { fontSize: '12px', padding: '0 4px' },
               onClick: (e: MouseEvent) => {
                 e.stopPropagation();
@@ -219,7 +214,7 @@ export const InlineRowActionsCell = markRaw(
           const dropdownOptions = overflowButtons.map((btn, idx) => ({
             key: String(idx),
             label: btn.Name || btn.name || btn.Action || `操作${idx + 1}`,
-            props: /删除|移除|移出|下线/.test(String(btn.Name || btn.name || ''))
+            props: isDestructiveActionName(String(btn.Name || btn.name || ''))
               ? { style: { color: 'var(--zan-status-error-text)' } }
               : undefined
           }));
@@ -274,7 +269,7 @@ export const IconCell = markRaw(
         if (!cellProps.value || cellProps.value === '-') return h('span', { class: 'opacity-50' }, '—');
         return h('div', { class: 'inline-flex items-center gap-6px' }, [
           h(SvgIcon, { icon: cellProps.value, class: 'text-16px text-indigo-500 shrink-0' }),
-          h('span', { class: 'text-12px opacity-70 truncate' }, cellProps.value.replace(/^mdi:/, ''))
+          h('span', { class: 'text-12px opacity-70 truncate' }, formatIconLabel(cellProps.value))
         ]);
       };
     }
@@ -420,7 +415,7 @@ export const ProgressCell = markRaw(
     },
     setup(cellProps) {
       return () => {
-        const pct = Math.max(0, Math.min(100, Math.round(Number(cellProps.value) || 0)));
+        const pct = clampProgressPercentage(cellProps.value);
         return h('div', { class: 'flex items-center gap-8px w-full' }, [
           h(NProgress, {
             type: 'line',
@@ -436,4 +431,3 @@ export const ProgressCell = markRaw(
     }
   })
 );
-
