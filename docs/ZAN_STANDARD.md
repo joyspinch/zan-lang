@@ -1,8 +1,12 @@
 # Zan 生产级语言标准：AI 写、机器验
 
-状态：**主干已落地**（P1、P2、P3、P5 及 P4 核心项已落地；1.0 发行与三端验收红线归 `TASKS.md` `B-ID238`/`B-ID242`/`B-ID247`）。本文保留 S1–S33 的总览索引与**仍未收口的缺口**；各能力完整语义以 `docs/SPEC.md`、`docs/SPEC.zh-CN.md`、`docs/ZANC_CLI.md`、`docs/STDLIB.md`、`docs/DIAGNOSTIC_CODES.md` 为准（维护规则见 `docs/WORKSPACE_CONVENTIONS.md` 附录 §1/§4/§7）。
+状态：**主干已落地**（P1、P2、P3、P5 及 P4 核心项已落地；1.0 发行与三端验收红线归 `TASKS.md` `B-ID238`/`B-ID242`/`B-ID247`）。本文件是 Zan 的**总纲与 S1–S33 验收索引**（不另建第二份总纲，遵循 `docs/WORKSPACE_CONVENTIONS.md` 附录「不新增第八份规范」）。具体细则以各唯一权威文档为准，本文件不重复正文：
+- 语言语义：`docs/SPEC.md`、`docs/SPEC.zh-CN.md`
+- 工程、目录、代码机检与依赖纪律：`docs/WORKSPACE_CONVENTIONS.md`（尤见 §17/§18）
+- ABI 与二进制布局：`docs/OBJECT_LAYOUT.md`
+- 命令行、构建、标准库与诊断码：`docs/ZANC_CLI.md`、`docs/BUILD_TOOLCHAIN.md`、`docs/STDLIB.md`、`docs/DIAGNOSTIC_CODES.md`
 
-一句话定位：**像 C# 一样好写，像 Rust 一样可靠，第一门让 AI 写的 GUI 与游戏可以被机器证明正确的原生语言。**
+一句话定位：**像 C# 一样好写，像 Rust 一样可靠，全栈原生、跨平台、确定性 ARC、无 GC 停顿，且让 AI 写的 GUI 与游戏可被机器证明正确。**
 
 ## 0. 原则与边界
 
@@ -102,6 +106,17 @@ AI 工作循环已收敛为：**改代码 → `zan-check` → 应用 fix-it**；
 | **P4 安全与并发（S6–S9, S14–S19）** | 主干落地 | 仅剩 S8 其余 `stdlib`/`packages` 可空标注、S16 委托/类型参数/跨 `await` 换线程、S18 DAP 时间回溯 |
 | **P5 规范（S30–S33）** | 已落地 | 规范、锚点机检、泛型双路径差分与跨平台一致性矩阵全部收口 |
 
-## 9. 对外差异化验证（对应 `TASKS.md` `B-ID247`）
+## 9. 架构与领域边界（总纲原则）
 
-同一程序（JSON 服务 + GUI 小应用 + 模板游戏）与 C# NativeAOT 对比启动时间、常驻内存、HTTP QPS/P99、产物体积与帧时间抖动（依托 `tests/run_size_budget.cmake` 与性能基准套件，随 `B-ID238` / `B-ID247` 三端 Release 验收归档）。
+- **工程与代码纪律**：依赖严格无环（`stdlib/` 不引用 `packages/`）、按导入精确加载无级联、一文件一类型与 `Type.Role.zan` 命名、增量规模熔断及 `Zan.Gui` 分层棘轮，唯一正文见 `docs/WORKSPACE_CONVENTIONS.md` §17–§18，本文件不重复。
+- **跨端与清理原则**：平台差异一律下沉到 `stdlib/` 与包门面，业务层零平台分支；不合规的旧实现与过时文档应改尽改、应删尽删，不叠兼容补丁层。
+- **服务端标杆**：四层单向路径 `接入层 → 业务层 → 数据层 → DB/缓存`（调用链 `≤3` 跳），URL/控制器/视图/DAO/表同名同构。
+- **GUI / 3D / 游戏标杆**：UI 线程严格只做输入与渲染，IO/SQL/重计算异步可取消；布局收敛单轨 Flex + Float。
+
+## 10. 对外差异化验证与下一阶段路线图
+
+- **对外基准对比（当前目标，对应 `TASKS.md` `B-ID247` / `B-ID238`）**：同一程序（JSON 服务 + GUI 小应用 + 模板游戏）与 C# NativeAOT 对比启动时间、常驻内存、HTTP QPS/P99、产物体积与帧时间抖动，依托 `tests/run_size_budget.cmake` 与性能基准套件随三端 Release 验收归档。
+- **下一阶段演进目标（目标设计，落地前不为真）**：
+  - 生态与稳定契约：SemVer/ABI/LTS 契约、独立包仓与中心/私有 Registry（含 lockfile 与包签名）。
+  - 跨平台与渲染：macOS/Windows/Linux 真机 CI 矩阵；Retained Layer、CPU 2D 分条并行、统一 2D/3D RHI 与持久 LRU 图集。
+  - 可观测诊断工具：profiler、ARC 泄漏追踪与协程栈转储。
