@@ -1048,6 +1048,22 @@ add_test(NAME diag_null_flow_stdlib_strict
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_null_flow_stdlib_strict PROPERTIES TIMEOUT 60)
 
+# Compound TypeError in expected delegate return (e.g. Task<MissingType> / MissingType[])
+# must not overwrite the lambda body's inferred return type (731e661b).
+add_test(NAME diag_lambda_compound_error_return
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${_zanc2_tool_compiler}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/lambda_compound_error_return.zan
+    "-DZANC_ARGS=--auto-stdlib;--check-only"
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_lambda_compound_error_return${_exe_ext}
+    "-DEXPECT_REGEX=error: \\[S0110\\] cannot assign value of type '\\(\\) -> int\\[\\]' to variable 'ma' of type 'Diag\\.MakeArray'"
+    "-DEXPECT_ERROR_LINES=11"
+    "-DEXPECT_EXTRA_CODE=S0010"
+    "-DEXPECT_EXTRA_LINES=5;6"
+    "-DEXPECT_ERROR_COUNT=3"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
+set_tests_properties(diag_lambda_compound_error_return PROPERTIES TIMEOUT 60)
+
 # Source-level type and interface regressions: reject malformed inheritance,
 # mixed comparisons, invalid reference/delegate assignments, local mismatches,
 # narrowing conversions, and incomplete interface contracts before IR emission.
