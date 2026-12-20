@@ -40,7 +40,7 @@
 
 ## 0001–0999 语法/词法段（本段全部位于 C 前端）
 
-### 词法（历史 Stage0 C 前端 `lexer.c`）
+### 词法（冻结 E/W 号段）
 
 | 号  | 级 | 消息 |
 |-----|----|------|
@@ -76,7 +76,7 @@
 | W0030 | W | unterminated #if/#ifdef (missing #endif) |
 | E0031 | E | unexpected character '%c' (0x%02x) |
 
-### 语法（历史 Stage0 C 前端 `parser.c`）
+### 语法（冻结 E/W 号段）
 
 | 号  | 级 | 消息 |
 |-----|----|------|
@@ -113,7 +113,7 @@
 
 表中 `%s`/`%d` 等为文案里的格式占位符，非文档转义。
 
-### 名字/绑定（历史 Stage0 C 前端 `binder.c` + `nsresolve.c`，段 1000–1999）
+### 名字/绑定（冻结 E/W 号段 1000–1999）
 
 | 号  | 级 | 消息 |
 |-----|----|------|
@@ -138,7 +138,7 @@
 | E1018 | E | enum member '%.*s' initializer must be an integer constant expression |
 | E1019 | E | ambiguous type '%.*s'; qualify it with its namespace |
 
-### 类型/约束（历史 Stage0 C 前端 `checker.c` + `definite.c` + `irgen_builtins.c` + `irgen_expr_core.c`，段 2000–2999）
+### 类型/约束（冻结 E/W 号段 2000–2999）
 
 | 号  | 级 | 消息 |
 |-----|----|------|
@@ -260,7 +260,7 @@
 > E2022（窄化转换）为跨文件一号的首例：`checker.c` 与 `irgen_expr_core.c`
 > 的同文案站点共享同号（规则 3——号键在消息语义上，不在文件或站点上）。
 
-### 代码生成/后端（`src/compiler/` 代码生成单元 + `genrun.c`，段 3000–3999）
+### 代码生成/后端（`src/compiler/` 代码生成单元，冻结 E/W 号段 3000–3999）
 
 | 号  | 级 | 消息 |
 |-----|----|------|
@@ -371,7 +371,7 @@
 | E3105 | E | Binding.target is non-owning and cannot reference an owned temporary; keep the target in an owning local or field（显式 target 与自动 Binding 共用借用 ABI；赋值不 retain，也不释放旧借用，owner 必须活过 Get/Set；该 object 槽不提供 tracked weak 自动置 null） |
 | E3106 | E | argument %d of '%.*s' must be passed with 'ref'/'out' (or mismatched 'in' modifier) |
 
-### 互操作/运行时契约（历史 Stage0 C 前端 `irgen_abi.c` + `irgen_expr_core.c` + `checker.c`，段 4000–4999）
+### 互操作/运行时契约（冻结 E/W 号段 4000–4999）
 
 | 号  | 级 | 消息 |
 |-----|----|------|

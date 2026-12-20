@@ -112,7 +112,7 @@ mingw-w64 CRT/导入库（当前为 MSYS2 MINGW64：GCC 16.2.0、crt-git 13.0.0.
 曾经把 TDM-GCC 的 `libsupc++.a` 混进旧 CRT（B-ID71），它依赖 TDM 的
 `__eh_shmem3_gcc_tdm_*` 与 winpthreads，导致非 Windows 宿主的 win-x64 交叉链接
 连 hello 都失败。posix 线程模型的 libsupc++ 需要 `libwinpthread.a`：
-`linker_cross.c` 在包里有该归档时追加 `-l:libwinpthread.a`。MSYS2 winpthreads 以
+交叉链接器在包里有该归档时追加 `-l:libwinpthread.a`。MSYS2 winpthreads 以
 dllimport 调 `_set_errno`，而 msvcrt 版 CRT 只静态实现它，所以 `libwinpthread.a`
 额外带一个 `__imp__set_errno` 成员（源码 `toolchain/win-x64/mingw/zan_set_errno_imp.c`）。
 IO 模块引用的崩溃报告器由 Zan 运行时构建为 `libzancrash.a`，不在 MinGW 目录维护。
