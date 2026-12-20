@@ -26,9 +26,11 @@ public static class CoreStr {
         ulong hdrWord = (CoreAbi.StringTag << 32) | 1UL;
         NativeMemory.Write<ulong>(s + (nint)CoreAbi.HdrWordOff, hdrWord);
         NativeMemory.At<byte>(s, len) = (byte)0;
-        CoreArc.NotifyAllocBytes(total);
-        if (CoreArc.IsLeakCheckEnabled()) {
-            CoreArc.TrackAlloc(s, total, (nint)0, 2U);
+        if (CoreArc.DiagFlags() != 0) {
+            CoreArc.NotifyAllocBytes(total);
+            if (CoreArc.IsLeakCheckEnabled()) {
+                CoreArc.TrackAlloc(s, total, (nint)0, 2U);
+            }
         }
         return s;
     }
@@ -151,22 +153,36 @@ public static class CoreStr {
             return;
         }
         if (rc == CoreAbi.RcImmortal) return;
-        uint old = Atomic.FetchSubAt<uint>(s + (nint)CoreAbi.RcOff, 1U, MemoryOrder.AcqRel);
+        if (rc == 1U) {
+            // Sole owner (strings have no weak references): synchronize with prior releasers
+            // and avoid an atomic RMW.
+            Atomic.Fence(MemoryOrder.Acquire);
+            StrReleaseLastNoFence(s);
+            return;
+        }
+        uint old = Atomic.FetchSubAt<uint>(s + (nint)CoreAbi.RcOff, 1U, MemoryOrder.Release);
         if (old == 0U) {
             CoreMem.GuardFail((nint)"arc-guard", (nint)"concurrent over-release on string");
             return;
         }
         if (old == 1U) {
-            Atomic.Fence(MemoryOrder.Acquire);
-            if (CoreArc.IsLeakCheckEnabled()) {
+            StrReleaseLast(s);
+        }
+    }
+
+    [NoAlloc]
+    static void StrReleaseLastNoFence(nint s) {
+        int diag = CoreArc.DiagFlags();
+        if (diag != 0) {
+            if ((diag & 4) != 0 && CoreArc.IsLeakCheckEnabled()) {
                 CoreArc.TrackFree(s);
             }
-            if (CoreArc.IsArcGuardEnabled()) {
+            if ((diag & 8) != 0 && CoreArc.IsArcGuardEnabled()) {
                 Atomic.StoreAt<uint>(s + (nint)CoreAbi.RcOff, 0U, MemoryOrder.Release);
                 return;
             }
-            CoreMem.FreeRaw(s - (nint)CoreAbi.StrVbase);
         }
+        CoreMem.FreeRaw(s - (nint)CoreAbi.StrVbase);
     }
 
     // zanc2's inline release fast path (MirCodegen.ArcFast) decremented a heap string from a
@@ -175,14 +191,7 @@ public static class CoreStr {
     [NoAlloc]
     public static void StrReleaseLast(nint s) {
         Atomic.Fence(MemoryOrder.Acquire);
-        if (CoreArc.IsLeakCheckEnabled()) {
-            CoreArc.TrackFree(s);
-        }
-        if (CoreArc.IsArcGuardEnabled()) {
-            Atomic.StoreAt<uint>(s + (nint)CoreAbi.RcOff, 0U, MemoryOrder.Release);
-            return;
-        }
-        CoreMem.FreeRaw(s - (nint)CoreAbi.StrVbase);
+        StrReleaseLastNoFence(s);
     }
 
     // ---- Length, Concat, Comparison, Slice, Search ----
@@ -332,11 +341,21 @@ public static class CoreStr {
         long limit = hlen - nlen;
         if (nlen <= 16L) {
             byte first = NativeMemory.At<byte>(needle, 0L);
+            if (nlen == 1L) {
+                nint p1 = CoreCrt.CMemchr(hay + (nint)start, (int)first, (ulong)(limit - start + 1L));
+                return p1 == (nint)0 ? -1L : (long)(p1 - hay);
+            }
             byte last = NativeMemory.At<byte>(needle, nlen - 1L);
-            for (long i = start; i <= limit; i++) {
-                if (NativeMemory.At<byte>(hay, i) != first) continue;
-                if (nlen == 1L || (NativeMemory.At<byte>(hay, i + nlen - 1L) == last &&
-                    (nlen == 2L || CoreCrt.CMemcmp(hay + (nint)(i + 1L), needle + (nint)1, (ulong)(nlen - 2L)) == 0))) return i;
+            long i = start;
+            while (i <= limit) {
+                nint p = CoreCrt.CMemchr(hay + (nint)i, (int)first, (ulong)(limit - i + 1L));
+                if (p == (nint)0) return -1L;
+                i = (long)(p - hay);
+                if (NativeMemory.At<byte>(hay, i + nlen - 1L) == last &&
+                    (nlen == 2L || CoreCrt.CMemcmp(p + (nint)1, needle + (nint)1, (ulong)(nlen - 2L)) == 0)) {
+                    return i;
+                }
+                i++;
             }
             return -1L;
         }
@@ -468,13 +487,27 @@ public static class CoreStr {
 
     // ---- Primitive-to-String Conversions ----
 
+    [Export("zan_str_fmt_i64_buf")]
+    [NoAlloc]
+    public static long StrFmtI64Buf(long v, nint buf) {
+        if (buf == (nint)0) return 0L;
+        return CoreMem.FmtI64Direct(v, buf);
+    }
+
+    [Export("zan_str_fmt_u64_buf")]
+    [NoAlloc]
+    public static long StrFmtU64Buf(ulong v, nint buf) {
+        if (buf == (nint)0) return 0L;
+        return CoreMem.FmtU64Direct(v, buf);
+    }
+
     [Export("zan_str_from_i64")]
     [NoAlloc]
     public static nint StrFromI64(long v) {
         CoreBuf32 buf = new CoreBuf32();
         nint bp = NativeMemory.AddressOf(ref buf);
-        ulong n = CoreMem.BufAppendI64(bp, 32UL, 0UL, v);
-        return StrNew(bp, (long)n);
+        long n = CoreMem.FmtI64Direct(v, bp);
+        return StrNew(bp, n);
     }
 
     [Export("zan_str_from_u64")]
@@ -482,8 +515,8 @@ public static class CoreStr {
     public static nint StrFromU64(ulong v) {
         CoreBuf32 buf = new CoreBuf32();
         nint bp = NativeMemory.AddressOf(ref buf);
-        ulong n = CoreMem.BufAppendU64(bp, 32UL, 0UL, v);
-        return StrNew(bp, (long)n);
+        long n = CoreMem.FmtU64Direct(v, bp);
+        return StrNew(bp, n);
     }
 
     [NoAlloc]
@@ -702,6 +735,28 @@ public static class CoreStr {
         return 0;
     }
 
+    // C#/.NET 'E'/'e' scientific format always pads exponents to at least 3 digits (E+000).
+    // POSIX snprintf emits 2 digits for exponents < 100 (e.g. 3.14E+00); normalize in place.
+    [NoAlloc]
+    static long NormalizeExp3Digits(nint buf, long len, ulong cap) {
+        if (len < 4L || (ulong)(len + 1L) >= cap) return len;
+        byte eCh = NativeMemory.At<byte>(buf, len - 4L);
+        byte sCh = NativeMemory.At<byte>(buf, len - 3L);
+        byte d0 = NativeMemory.At<byte>(buf, len - 2L);
+        byte d1 = NativeMemory.At<byte>(buf, len - 1L);
+        if ((eCh == (byte)69 || eCh == (byte)101) &&
+            (sCh == (byte)43 || sCh == (byte)45) &&
+            d0 >= (byte)48 && d0 <= (byte)57 &&
+            d1 >= (byte)48 && d1 <= (byte)57) {
+            NativeMemory.At<byte>(buf, len) = d1;
+            NativeMemory.At<byte>(buf, len - 1L) = d0;
+            NativeMemory.At<byte>(buf, len - 2L) = (byte)48;
+            NativeMemory.At<byte>(buf, len + 1L) = (byte)0;
+            return len + 1L;
+        }
+        return len;
+    }
+
     [Export("zan_str_fmt_i64")]
     [NoAlloc]
     public static nint StrFmtI64(long v, nint fmt, int isUnsigned) {
@@ -716,6 +771,8 @@ public static class CoreStr {
         if (fn <= 0) {
             return isUnsigned != 0 ? StrFromU64((ulong)v) : StrFromI64(v);
         }
+        byte fmtCode = NativeMemory.At<byte>(fmt, 0L);
+        bool isExpFmt = wantFloat && (fmtCode == (byte)69 || fmtCode == (byte)101);
         nint fnSn = NativeMemory.FunctionPointer(CoreCrt.CSnprintf);
         CoreBuf64 outBuf = new CoreBuf64();
         nint bp = NativeMemory.AddressOf(ref outBuf);
@@ -727,8 +784,11 @@ public static class CoreStr {
             written = NativeMemory.InvokeVariadic<int>(fnSn, 3, bp, 64UL, fp, v);
         }
         if (written < 0) return isUnsigned != 0 ? StrFromU64((ulong)v) : StrFromI64(v);
-        if ((ulong)written < 64UL) return StrNew(bp, (long)written);
-        ulong need = (ulong)written + 1UL;
+        if ((ulong)written + (isExpFmt ? 1UL : 0UL) < 64UL) {
+            long outLen = isExpFmt ? NormalizeExp3Digits(bp, (long)written, 64UL) : (long)written;
+            return StrNew(bp, outLen);
+        }
+        ulong need = (ulong)written + (isExpFmt ? 2UL : 1UL);
         nint heap = CoreMem.AllocRaw(need);
         if (wantFloat) {
             double dv = isUnsigned != 0 ? (double)(ulong)v : (double)v;
@@ -736,7 +796,13 @@ public static class CoreStr {
         } else {
             written = NativeMemory.InvokeVariadic<int>(fnSn, 3, heap, need, fp, v);
         }
-        nint res = StrNew(heap, (long)written);
+        if (written < 0) {
+            CoreMem.FreeRaw(heap);
+            return isUnsigned != 0 ? StrFromU64((ulong)v) : StrFromI64(v);
+        }
+        long clamped = (ulong)written >= need ? (long)(need - 1UL) : (long)written;
+        long heapLen = isExpFmt ? NormalizeExp3Digits(heap, clamped, need) : clamped;
+        nint res = StrNew(heap, heapLen);
         CoreMem.FreeRaw(heap);
         return res;
     }
@@ -755,6 +821,19 @@ public static class CoreStr {
         if (fn <= 0) {
             return StrFromF64(v);
         }
+        byte fmtCode = NativeMemory.At<byte>(fmt, 0L);
+        // C#/.NET "F0"/"f0" rounds midpoints away from zero (2.5 -> "3"); POSIX snprintf("%.0f")
+        // uses round-half-to-even (2.5 -> "2"). Handle finite in-range F0/f0 deterministically.
+        if (flen == 2L && (fmtCode == (byte)70 || fmtCode == (byte)102) &&
+            NativeMemory.At<byte>(fmt, 1L) == (byte)48 &&
+            v == v && v >= -4503599627370496.0 && v <= 4503599627370496.0) {
+            long iv = (long)v;
+            double frac = v - (double)iv;
+            if (frac >= 0.5) { iv = iv + 1L; }
+            else if (frac <= -0.5) { iv = iv - 1L; }
+            return StrFromI64(iv);
+        }
+        bool isExpFmt = wantFloat && (fmtCode == (byte)69 || fmtCode == (byte)101);
         nint fnSn = NativeMemory.FunctionPointer(CoreCrt.CSnprintf);
         CoreBuf64 outBuf = new CoreBuf64();
         nint bp = NativeMemory.AddressOf(ref outBuf);
@@ -767,8 +846,11 @@ public static class CoreStr {
             written = NativeMemory.InvokeVariadic<int>(fnSn, 3, bp, 64UL, fp, rv);
         }
         if (written < 0) return StrFromF64(v);
-        if ((ulong)written < 64UL) return StrNew(bp, (long)written);
-        ulong need = (ulong)written + 1UL;
+        if ((ulong)written + (isExpFmt ? 1UL : 0UL) < 64UL) {
+            long outLen = isExpFmt ? NormalizeExp3Digits(bp, (long)written, 64UL) : (long)written;
+            return StrNew(bp, outLen);
+        }
+        ulong need = (ulong)written + (isExpFmt ? 2UL : 1UL);
         nint heap = CoreMem.AllocRaw(need);
         if (wantFloat) {
             written = NativeMemory.InvokeVariadic<int>(fnSn, 3, heap, need, fp, v);
@@ -776,7 +858,13 @@ public static class CoreStr {
             long rv = v >= 0.0 ? (long)(v + 0.5) : (long)(v - 0.5);
             written = NativeMemory.InvokeVariadic<int>(fnSn, 3, heap, need, fp, rv);
         }
-        nint res = StrNew(heap, (long)written);
+        if (written < 0) {
+            CoreMem.FreeRaw(heap);
+            return StrFromF64(v);
+        }
+        long clamped = (ulong)written >= need ? (long)(need - 1UL) : (long)written;
+        long heapLen = isExpFmt ? NormalizeExp3Digits(heap, clamped, need) : clamped;
+        nint res = StrNew(heap, heapLen);
         CoreMem.FreeRaw(heap);
         return res;
     }

@@ -53,12 +53,12 @@ partial class X : Form {
   `c.SetHandler("click", vm.OnOk)` 形态的方法组直调。当前运行期文档可通过
   `ModelBinder.Handle` 和 `HandleArg` 显式注册方法组。仅包含事件的窗口使用
   `Form.ShowStaticWith`，通过 `HandlerRegistry.Set` 和 `SetArg` 注册。
-  两种入口都在开窗前对账。规划中的 AOT 生成器将处理器缺失或拼写错误提前到生成或编译阶段。
+  两种入口都在开窗前对账。AOT 生成器将处理器缺失或拼写错误提前到生成或编译阶段。
 - **`bind`/`:prop` → `DeclareBinding` 直调**；`z-mount`/`slot` → `MountSlot` 直调。
 - **`data-for` 模板行**：行子树保留运行期构建——生成物只落
   "原型子树构建委托"（`RegisterTemplates` 的注册参数从"HTML 片段字符串"换成
   "构建委托"），keyed diff/`ScopeRow`/`Clone` 机制原样复用。
-- **`<include>`**：规划中的生成器沿用 `Html.ExpandIncludes` 的递归规则。
+- **`<include>`**：AOT 生成器沿用 `Html.ExpandIncludes` 的递归规则。
   显式发布入口按完整 VFS 资源名读取片段，开发入口通过 `Form.ReadDoc` 查找片段。
   金标回归覆盖展开结果。
 
@@ -67,7 +67,7 @@ partial class X : Form {
 - 编译期对文档 `<style>`/`<link>`/皮肤链跑 `Css` 解析与 `StyleSheet.Index`
   分桶，产物 = 序列化的样式集对象（规则已按 byType/anyType/anyUniversal 分桶、
   `var()` 已展开、`@layer` 已摊平），作为烘焙资源随 exe（沿 `gen.embed` 现成
-  键值表挂载点，main_sources.c:847——顺带让 `gen.embed` 从文档性键变成真消费）。
+  键值表挂载点）。
 - 运行期 `ApplyAppCss` 直接装填预索引样式集，跳过文本解析；**级联匹配、
   状态缓动、`@media` 求值、`Style.CacheGet` 键控不变**。收益 =
   省每次装载的解析 CPU + `@import`/`<link>` 的磁盘 IO（HtmlParser.zan:219-226），

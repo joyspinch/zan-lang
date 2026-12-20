@@ -119,4 +119,84 @@ foreach(_pat "S0133" "File" "zan\\.proj")
   endif()
 endforeach()
 
+# 6. Passing a pure dependency package before the entry file must not misattribute
+#    capabilities to method index 0 (TryGetValue out-default bug), and pure IEEE-754
+#    scalar bitcasts (BitConverter.DoubleToInt64Bits / NativeMemory.AsI64) must not
+#    require the Native capability.
+set(_order_dir "${CAP_DIR}/order_bitcast_proj")
+execute_process(
+  COMMAND "${ZANC2}" "${_order_dir}/packages/PkgPure/src/PkgPure.zan" "${_order_dir}/Main.zan"
+          --auto-stdlib --check-capabilities --check-only
+  WORKING_DIRECTORY "${_order_dir}"
+  RESULT_VARIABLE rc OUTPUT_VARIABLE outp ERROR_VARIABLE errp TIMEOUT 300)
+set(log "${outp}\n${errp}")
+if(NOT "${rc}" STREQUAL "0")
+  message(FATAL_ERROR "[S7] order_bitcast_proj --check-capabilities failed (rc=${rc}):\n${log}")
+endif()
+if("${log}" MATCHES "S0133")
+  message(FATAL_ERROR "[S7] order_bitcast_proj must not emit S0133:\n${log}")
+endif()
+
+# 7. Downstream virtual/interface overrides in another package (PkgPlug) must not
+#    bleed capabilities back into an upstream pure framework package (PkgFw), while
+#    still being enforced on PkgPlug and the entry zan.proj.
+set(_virt_dir "${CAP_DIR}/virt_downstream_proj")
+execute_process(
+  COMMAND "${ZANC2}" "${_virt_dir}/packages/PkgFw/src/PkgFw.zan"
+          "${_virt_dir}/packages/PkgPlug/src/PkgPlug.zan"
+          "${_virt_dir}/Main.zan"
+          --auto-stdlib --check-capabilities --check-only
+  WORKING_DIRECTORY "${_virt_dir}"
+  RESULT_VARIABLE rc OUTPUT_VARIABLE outp ERROR_VARIABLE errp TIMEOUT 300)
+set(log "${outp}\n${errp}")
+if(NOT "${rc}" STREQUAL "0")
+  message(FATAL_ERROR "[S7] virt_downstream_proj --check-capabilities failed (rc=${rc}):\n${log}")
+endif()
+if("${log}" MATCHES "S0133")
+  message(FATAL_ERROR "[S7] virt_downstream_proj must not emit S0133:\n${log}")
+endif()
+
+# 8. App directory containing both zan.proj (declaring capabilities) and zan.pkg
+#    (declaring only [dependencies], as in all shipped project templates) must
+#    resolve zan.proj rather than letting zan.pkg shadow it.
+set(_dual_dir "${CAP_DIR}/dual_manifest_proj")
+zanc2_cap_run("--check-capabilities" "${_dual_dir}" "${_dual_dir}/Main.zan" "" rc log)
+if(NOT "${rc}" STREQUAL "0")
+  message(FATAL_ERROR "[S7] dual_manifest_proj --check-capabilities failed (rc=${rc}):\n${log}")
+endif()
+if("${log}" MATCHES "S0133")
+  message(FATAL_ERROR "[S7] dual_manifest_proj must not emit S0133:\n${log}")
+endif()
+
+# 9. Using bounds-checked System.Buffer primitives (BlockCopy/Fill/IndexOf/CopyString/GetString/Crc32C)
+#    must NOT require the Native capability, so pure managed packages stay capabilities = [].
+set(_buf_pure_dir "${CAP_DIR}/buffer_pure_proj")
+zanc2_cap_run("--check-capabilities" "${_buf_pure_dir}" "${_buf_pure_dir}/Main.zan" "" rc log)
+if(NOT "${rc}" STREQUAL "0")
+  message(FATAL_ERROR "[S7] buffer_pure_proj --check-capabilities failed (rc=${rc}):\n${log}")
+endif()
+if("${log}" MATCHES "S0133")
+  message(FATAL_ERROR "[S7] buffer_pure_proj must not emit S0133:\n${log}")
+endif()
+
+# 10. A non-stdlib package calling NativeMemory.Copy directly must NOT poison
+#     the shared stdlib NativeMemory.Copy method and transitively infect an
+#     unrelated pure package calling System.Buffer.CopyString / Array.Copy.
+set(_buf_poison_dir "${CAP_DIR}/buffer_no_stdlib_poison")
+execute_process(
+  COMMAND "${ZANC2}"
+          "${_buf_poison_dir}/pure_pkg/PureHelper.zan"
+          "${_buf_poison_dir}/raw_pkg/RawHelper.zan"
+          "${_buf_poison_dir}/Main.zan"
+          --auto-stdlib --check-capabilities --check-only
+  WORKING_DIRECTORY "${_buf_poison_dir}"
+  RESULT_VARIABLE rc OUTPUT_VARIABLE outp ERROR_VARIABLE errp TIMEOUT 300)
+set(log "${outp}\n${errp}")
+if(NOT "${rc}" STREQUAL "0")
+  message(FATAL_ERROR "[S7] buffer_no_stdlib_poison --check-capabilities failed (rc=${rc}):\n${log}")
+endif()
+if("${log}" MATCHES "S0133")
+  message(FATAL_ERROR "[S7] buffer_no_stdlib_poison must not emit S0133:\n${log}")
+endif()
+
 message(STATUS "S7 capability manifest inference & --publish gate verified")

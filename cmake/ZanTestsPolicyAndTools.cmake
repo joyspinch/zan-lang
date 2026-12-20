@@ -985,8 +985,8 @@ add_test(NAME diag_null_flow_strict
     "-DZANC_ARGS=--auto-stdlib;--strict-null"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_null_flow_strict${_exe_ext}
     "-DEXPECT_REGEX=error: \\[E3108\\]"
-    "-DEXPECT_ERROR_LINES=22;26;32;37;38;40;41;42;56;60;64;68;72;78;84;88;92;97"
-    "-DEXPECT_ERROR_COUNT=18"
+    "-DEXPECT_ERROR_LINES=10;22;26;32;37;38;40;41;42;56;60;64;68;72;78;84;88;92;97"
+    "-DEXPECT_ERROR_COUNT=19"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_null_flow_strict PROPERTIES TIMEOUT 60)
 
@@ -999,8 +999,8 @@ add_test(NAME diag_null_flow_publish
     "-DZANC_ARGS=--auto-stdlib;--publish;--check-only"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_null_flow_publish${_exe_ext}
     "-DEXPECT_REGEX=error: \\[E3108\\]"
-    "-DEXPECT_ERROR_LINES=22;26;32;37;38;40;41;42;56;60;64;68;72;78;84;88;92;97"
-    "-DEXPECT_ERROR_COUNT=18"
+    "-DEXPECT_ERROR_LINES=10;22;26;32;37;38;40;41;42;56;60;64;68;72;78;84;88;92;97"
+    "-DEXPECT_ERROR_COUNT=19"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_null_flow_publish PROPERTIES TIMEOUT 60)
 add_test(NAME diag_sendable_publish
@@ -1024,6 +1024,45 @@ add_test(NAME diag_null_flow_publish_optout
     "-DEXPECT_WARN_LINES=22;32;37;40;56;60;64;68;72;78;84;88;92;97"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
 set_tests_properties(diag_null_flow_publish_optout PROPERTIES TIMEOUT 60)
+
+# S8 stdlib nullable return annotations (StreamReader/Guid/TimeZoneInfo/ProfileSession/ServiceProvider/DateTime/ProcessSpawn/PosixRule/Convert/ExclusiveFileWriter/Buffer/Marshal).
+add_test(NAME diag_null_flow_stdlib_default
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${_zanc2_tool_compiler}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/null_flow_stdlib.zan
+    "-DZANC_ARGS=--auto-stdlib;--check-only"
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_null_flow_stdlib_default${_exe_ext}
+    "-DEXPECT_REGEX=warning: \\[S0203\\]"
+    "-DEXPECT_WARN_LINES=12;20;23;31;34;41;48;55;62;69;72;79;86;93;100"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
+set_tests_properties(diag_null_flow_stdlib_default PROPERTIES TIMEOUT 60)
+add_test(NAME diag_null_flow_stdlib_strict
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${_zanc2_tool_compiler}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/null_flow_stdlib.zan
+    "-DZANC_ARGS=--auto-stdlib;--strict-null;--check-only"
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_null_flow_stdlib_strict${_exe_ext}
+    "-DEXPECT_REGEX=error: \\[E3108\\]"
+    "-DEXPECT_ERROR_LINES=12;20;23;31;34;41;48;55;62;69;72;79;86;93;100"
+    "-DEXPECT_ERROR_COUNT=15"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
+set_tests_properties(diag_null_flow_stdlib_strict PROPERTIES TIMEOUT 60)
+
+# Compound TypeError in expected delegate return (e.g. Task<MissingType> / MissingType[])
+# must not overwrite the lambda body's inferred return type (731e661b).
+add_test(NAME diag_lambda_compound_error_return
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${_zanc2_tool_compiler}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/lambda_compound_error_return.zan
+    "-DZANC_ARGS=--auto-stdlib;--check-only"
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_lambda_compound_error_return${_exe_ext}
+    "-DEXPECT_REGEX=error: \\[S0110\\] cannot assign value of type '\\(\\) -> int\\[\\]' to variable 'ma' of type 'Diag\\.MakeArray'"
+    "-DEXPECT_ERROR_LINES=11"
+    "-DEXPECT_EXTRA_CODE=S0010"
+    "-DEXPECT_EXTRA_LINES=5;6"
+    "-DEXPECT_ERROR_COUNT=3"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
+set_tests_properties(diag_lambda_compound_error_return PROPERTIES TIMEOUT 60)
 
 # Source-level type and interface regressions: reject malformed inheritance,
 # mixed comparisons, invalid reference/delegate assignments, local mismatches,

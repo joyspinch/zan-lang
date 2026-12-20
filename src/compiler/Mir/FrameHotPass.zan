@@ -15,6 +15,10 @@ namespace Zan.Compiler.Mir;
 /// </summary>
 public class FrameHotPass {
     public static void Run(MirModule mod, DiagEngine diag) {
+        FrameHotPass.Run(mod, diag, false);
+    }
+
+    public static void Run(MirModule mod, DiagEngine diag, bool strictFrameHot) {
         if (mod == null || mod.Symbols == null || diag == null || mod.Funcs.Count == 0) { return; }
 
         int nFuncs = mod.Funcs.Count;
@@ -37,7 +41,7 @@ public class FrameHotPass {
 
         for (int f = 0; f < nFuncs; f = f + 1) {
             if (!isFrameHot[f]) { continue; }
-            FrameHotPass.CheckFunc(mod, mod.Funcs[f], fnHasHeapAlloc, diag);
+            FrameHotPass.CheckFunc(mod, mod.Funcs[f], fnHasHeapAlloc, strictFrameHot, diag);
         }
     }
 
@@ -93,6 +97,51 @@ public class FrameHotPass {
         return mod.LookupFuncBySym(symId);
     }
 
+    private static bool IsContractedNoAlloc(MirModule mod, int symId) {
+        if (mod == null || mod.Symbols == null || symId <= 0) { return false; }
+        int mask = SymExtraFlags.NoAlloc() | SymExtraFlags.FrameHot() | SymExtraFlags.NoRuntime();
+        int cur = symId;
+        int guard = 0;
+        while (cur > 0 && guard < 32) {
+            Symbol s = mod.Symbols.GetSymbol(cur);
+            if (!s.IsValid()) { break; }
+            if ((s.ExtraFlags & mask) != 0) { return true; }
+            if (s.ParentSymId == cur) { break; }
+            cur = s.ParentSymId;
+            guard = guard + 1;
+        }
+        return false;
+    }
+
+    private static bool IsIndirectCalleeNoAlloc(MirModule mod, MirFunc fn, int calleeLocal) {
+        if (mod == null || mod.Types == null || fn == null || calleeLocal < 0 || calleeLocal >= fn.Locals.Count) {
+            return false;
+        }
+        int tid = mod.Types.UnwrapNullable(mod.Types.UnwrapRef(fn.Locals[calleeLocal].TypeId));
+        if (tid <= 0) { return false; }
+        SemaType ti = mod.Types.GetType(tid);
+        if (ti.Kind == TypeKind.Delegate && ti.SymId > 0) {
+            return FrameHotPass.IsContractedNoAlloc(mod, ti.SymId);
+        }
+        if (ti.Kind == TypeKind.GenericInst && ti.ElemTypeId > 0) {
+            SemaType def = mod.Types.GetType(ti.ElemTypeId);
+            if (def.Kind == TypeKind.Delegate && def.SymId > 0) {
+                return FrameHotPass.IsContractedNoAlloc(mod, def.SymId);
+            }
+        }
+        return false;
+    }
+
+    private static string SymDisplayName(MirModule mod, int symId) {
+        if (mod != null && mod.Symbols != null && mod.Interner != null && symId > 0) {
+            Symbol s = mod.Symbols.GetSymbol(symId);
+            if (s.IsValid() && s.NameId > 0) {
+                return mod.Interner.Get(s.NameId);
+            }
+        }
+        return "<method>";
+    }
+
     private static bool[] ComputeTransitiveHeapAllocs(MirModule mod) {
         int nFuncs = mod.Funcs.Count;
         bool[] hasAlloc = new bool[nFuncs];
@@ -103,10 +152,24 @@ public class FrameHotPass {
             for (int b = 0; b < fn.Blocks.Count && !hasAlloc[f]; b = b + 1) {
                 MirBlock blk = fn.Blocks[b];
                 for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-                    if (FrameHotPass.IsSurvivingHeapAllocInst(mod, fn, blk.Insts[i])) {
+                    MirInst inst = blk.Insts[i];
+                    if (FrameHotPass.IsSurvivingHeapAllocInst(mod, fn, inst)) {
                         hasAlloc[f] = true;
                         break;
                     }
+                    if (inst.Op == MirOp.CallVirtual && !FrameHotPass.IsContractedNoAlloc(mod, inst.SymId)) {
+                        hasAlloc[f] = true;
+                        break;
+                    }
+                    if (inst.Op == MirOp.CallIndirect && !FrameHotPass.IsIndirectCalleeNoAlloc(mod, fn, inst.SrcA)) {
+                        hasAlloc[f] = true;
+                        break;
+                    }
+                }
+                if (!hasAlloc[f] && blk.Term.Kind == MirTermKind.Invoke &&
+                    (blk.Term.Flags & MirInstFlags.VirtualCall()) != 0 &&
+                    !FrameHotPass.IsContractedNoAlloc(mod, blk.Term.CallSymId)) {
+                    hasAlloc[f] = true;
                 }
             }
         }
@@ -206,13 +269,21 @@ public class FrameHotPass {
         string kindTag,
         SourceSpan span,
         string message,
-        string fixHint
+        string fixHint,
+        bool strictFrameHot
     ) {
         if (!span.IsValid()) { return; }
         string key = kindTag + ":" + Convert.ToString(span.FileId) + ":" + Convert.ToString(span.Start);
         if (!seen.Add(key)) { return; }
+        DiagSeverity sev = DiagSeverity.Warning;
+        if (strictFrameHot) {
+            SourceMap sm = diag.GetSourceMap();
+            if (sm == null || NullFlowChecker.IsUserFile(sm, span.FileId)) {
+                sev = DiagSeverity.Error;
+            }
+        }
         diag.ReportRich(
-            DiagSeverity.Warning,
+            sev,
             "W2204",
             "frame-hot",
             message,
@@ -223,7 +294,7 @@ public class FrameHotPass {
         );
     }
 
-    private static void CheckFunc(MirModule mod, MirFunc fn, bool[] fnHasHeapAlloc, DiagEngine diag) {
+    private static void CheckFunc(MirModule mod, MirFunc fn, bool[] fnHasHeapAlloc, bool strictFrameHot, DiagEngine diag) {
         int nBlocks = fn.Blocks.Count;
         int nLocals = fn.Locals.Count;
         bool[] reachable = MirCfgUtil.ComputeReachability(fn);
@@ -251,7 +322,8 @@ public class FrameHotPass {
                         FrameHotPass.EmitOnce(
                             diag, seen, "newobj", inst.Span,
                             "heap object allocation in [FrameHot] method '" + fnName + "' (not stack-promoted)",
-                            "use a value-type struct, pre-allocate outside the frame loop, or keep the object non-escaping so escape analysis can stack-promote it"
+                            "use a value-type struct, pre-allocate outside the frame loop, or keep the object non-escaping so escape analysis can stack-promote it",
+                            strictFrameHot
                         );
                     }
                 } else if (inst.Op == MirOp.NewArray) {
@@ -260,20 +332,23 @@ public class FrameHotPass {
                         FrameHotPass.EmitOnce(
                             diag, seen, "newarr", inst.Span,
                             "heap array allocation in [FrameHot] method '" + fnName + "' (not stack-promoted)",
-                            "reuse a pre-allocated buffer / ArrayPool / InlineArray instead of allocating arrays per frame"
+                            "reuse a pre-allocated buffer / ArrayPool / InlineArray instead of allocating arrays per frame",
+                            strictFrameHot
                         );
                     }
                 } else if (inst.Op == MirOp.StrConcat) {
                     FrameHotPass.EmitOnce(
                         diag, seen, "str", inst.Span,
                         "string concatenation allocates on the heap in [FrameHot] method '" + fnName + "'",
-                        "reuse a StringBuilder or Span<byte> scratch buffer instead of concatenating strings per frame"
+                        "reuse a StringBuilder or Span<byte> scratch buffer instead of concatenating strings per frame",
+                        strictFrameHot
                     );
                 } else if (inst.Op == MirOp.MakeClosure) {
                     FrameHotPass.EmitOnce(
                         diag, seen, "closure", inst.Span,
                         "closure allocation in [FrameHot] method '" + fnName + "'",
-                        "pass a static method or explicit struct state instead of allocating a capturing closure"
+                        "pass a static method or explicit struct state instead of allocating a capturing closure",
+                        strictFrameHot
                     );
                 } else if (inLoop[b] && (inst.Op == MirOp.Retain || inst.Op == MirOp.Release)) {
                     int locId = inst.SrcA;
@@ -282,7 +357,8 @@ public class FrameHotPass {
                         FrameHotPass.EmitOnce(
                             diag, seen, "arc", inst.Span,
                             "ARC retain/release traffic inside loop in [FrameHot] method '" + fnName + "'",
-                            "borrow via value types / ref parameters or hoist reference copies out of the hot loop"
+                            "borrow via value types / ref parameters or hoist reference copies out of the hot loop",
+                            strictFrameHot
                         );
                     }
                 } else if (inst.Op == MirOp.Call) {
@@ -292,20 +368,51 @@ public class FrameHotPass {
                         FrameHotPass.EmitOnce(
                             diag, seen, "call:" + calleeName, inst.Span,
                             "[FrameHot] method '" + fnName + "' calls allocating method '" + calleeName + "'",
-                            "mark '" + calleeName + "' with [ZeroAlloc]/[FrameHot] and remove heap allocations on the hot call path"
+                            "mark '" + calleeName + "' with [ZeroAlloc]/[FrameHot] and remove heap allocations on the hot call path",
+                            strictFrameHot
+                        );
+                    }
+                } else if (inst.Op == MirOp.CallVirtual) {
+                    if (!FrameHotPass.IsContractedNoAlloc(mod, inst.SymId)) {
+                        string calleeName = FrameHotPass.SymDisplayName(mod, inst.SymId);
+                        FrameHotPass.EmitOnce(
+                            diag, seen, "vcall:" + calleeName, inst.Span,
+                            "[FrameHot] method '" + fnName + "' makes unannotated virtual/interface call to '" + calleeName + "' (conservatively treated as allocating)",
+                            "mark '" + calleeName + "' with [NoAlloc] or [FrameHot], or avoid virtual/interface dispatch on the frame hot path",
+                            strictFrameHot
+                        );
+                    }
+                } else if (inst.Op == MirOp.CallIndirect) {
+                    if (!FrameHotPass.IsIndirectCalleeNoAlloc(mod, fn, inst.SrcA)) {
+                        FrameHotPass.EmitOnce(
+                            diag, seen, "icall", inst.Span,
+                            "[FrameHot] method '" + fnName + "' invokes unannotated delegate/indirect call (conservatively treated as allocating)",
+                            "replace delegate/indirect call with a direct [NoAlloc]/[FrameHot] method call on the frame hot path",
+                            strictFrameHot
                         );
                     }
                 }
             }
 
-            if (blk.Term.Kind == MirTermKind.Invoke && (blk.Term.Flags & MirInstFlags.VirtualCall()) == 0) {
-                int cf = FrameHotPass.ResolveCalleeFid(mod, blk.Term.CallSymId, blk.Term.Flags);
-                if (cf >= 0 && cf < fnHasHeapAlloc.Length && fnHasHeapAlloc[cf]) {
-                    string calleeName = FrameHotPass.FuncDisplayName(mod, mod.Funcs[cf]);
+            if (blk.Term.Kind == MirTermKind.Invoke) {
+                if ((blk.Term.Flags & MirInstFlags.VirtualCall()) == 0) {
+                    int cf = FrameHotPass.ResolveCalleeFid(mod, blk.Term.CallSymId, blk.Term.Flags);
+                    if (cf >= 0 && cf < fnHasHeapAlloc.Length && fnHasHeapAlloc[cf]) {
+                        string calleeName = FrameHotPass.FuncDisplayName(mod, mod.Funcs[cf]);
+                        FrameHotPass.EmitOnce(
+                            diag, seen, "call:" + calleeName, blk.Term.Span,
+                            "[FrameHot] method '" + fnName + "' calls allocating method '" + calleeName + "'",
+                            "mark '" + calleeName + "' with [ZeroAlloc]/[FrameHot] and remove heap allocations on the hot call path",
+                            strictFrameHot
+                        );
+                    }
+                } else if (!FrameHotPass.IsContractedNoAlloc(mod, blk.Term.CallSymId)) {
+                    string calleeName = FrameHotPass.SymDisplayName(mod, blk.Term.CallSymId);
                     FrameHotPass.EmitOnce(
-                        diag, seen, "call:" + calleeName, blk.Term.Span,
-                        "[FrameHot] method '" + fnName + "' calls allocating method '" + calleeName + "'",
-                        "mark '" + calleeName + "' with [ZeroAlloc]/[FrameHot] and remove heap allocations on the hot call path"
+                        diag, seen, "vcall:" + calleeName, blk.Term.Span,
+                        "[FrameHot] method '" + fnName + "' makes unannotated virtual/interface call to '" + calleeName + "' (conservatively treated as allocating)",
+                        "mark '" + calleeName + "' with [NoAlloc] or [FrameHot], or avoid virtual/interface dispatch on the frame hot path",
+                        strictFrameHot
                     );
                 }
             }

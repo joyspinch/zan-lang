@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Interop;
 using System.Platform;
 using System.Text;
 
@@ -12,13 +13,56 @@ public class Directory {
 
     // 相对路径在工作目录不存在时依次回退 ZAN_PKG_DIR 与可执行目录，保证发布后仍可枚举随附资源。
     [DllImport("crt")]
-    static extern string zan_file_read_path(string path);
+    static extern nint zan_file_read_path(string path);
+
+    #if WINDOWS
+    [DllImport("kernel32", EntryPoint = "CreateFileW")]
+    static extern nint WinOpenDirectoryForId(nint path, int access, int share, nint security, int disposition, int flags, nint template);
+    [DllImport("kernel32", EntryPoint = "GetFileInformationByHandle")]
+    static extern int WinGetFileInfoByHandle(nint handle, byte[] info);
+    [DllImport("kernel32", EntryPoint = "CloseHandle")]
+    static extern int WinCloseDirHandle(nint handle);
+    #endif
+
+    // 获取目录的卷级唯一标识（Windows 返回 "win-file-id:<24-hex>"，POSIX 返回空串供调用方使用规范化路径）。
+    public static string GetVolumeIdentity(string path) {
+        if (path == null || path.Length == 0) { return ""; }
+        #if WINDOWS
+        nint wpath = Wide.Of(path);
+        if (wpath == 0) { return ""; }
+        nint handle = 0;
+        try {
+            handle = Directory.WinOpenDirectoryForId(wpath, 128, 7, 0, 3, 0x02000000, 0);
+            if (handle == (nint)(-1) || handle == 0) { return ""; }
+            byte[] info = new byte[52];
+            if (Directory.WinGetFileInfoByHandle(handle, info) == 0) { return ""; }
+            byte[] idBytes = new byte[12];
+            for (int i = 0; i < 4; i = i + 1) { idBytes[i] = info[28 + i]; }
+            for (int i = 0; i < 8; i = i + 1) { idBytes[4 + i] = info[44 + i]; }
+            string digits = "0123456789abcdef";
+            byte[] hex = new byte[24];
+            for (int i = 0; i < 12; i = i + 1) {
+                int b = idBytes[i] & 255;
+                hex[i * 2] = (byte)(digits[(b >> 4) & 15] & 255);
+                hex[i * 2 + 1] = (byte)(digits[b & 15] & 255);
+            }
+            return "win-file-id:" + Encoding.GetString(hex, 0, 24);
+        } finally {
+            if (handle != 0 && handle != (nint)(-1)) { Directory.WinCloseDirHandle(handle); }
+            Wide.Free(wpath);
+        }
+        #else
+        return "";
+        #endif
+    }
 
     public static string ReadPath(string path) {
         // 运行时 BuildAltPath 只为无根路径拼接候选目录。带根路径不必先查文件属性。
-        if (path.Length == 0 || Path.IsPathRooted(path)) { return path; }
-        string r = zan_file_read_path(path);
-        if (r == null || r.Length == 0) { return path; }
+        if (path == null || path.Length == 0 || Path.IsPathRooted(path)) { return path; }
+        nint p = zan_file_read_path(path);
+        if (p == 0) { return path; }
+        string r = Marshal.PtrToStringUtf8(p) ?? "";
+        if (r.Length == 0) { return path; }
         return r;
     }
 
@@ -102,15 +146,63 @@ public class Directory {
     public static void SetCurrentDirectory(string path) { Pal.FileSystem.SetCurrentDirectory(path); }
     public static bool IsSymlink(string path) { return Pal.FileSystem.IsSymlink(path); }
 
+    private static int CompareOrdinal(string a, string b) {
+        if (a == null) { return b == null ? 0 : -1; }
+        if (b == null) { return 1; }
+        int al = a.Length;
+        int bl = b.Length;
+        int n = al < bl ? al : bl;
+        for (int i = 0; i < n; i = i + 1) {
+            int ca = a[i] & 255;
+            int cb = b[i] & 255;
+            if (ca != cb) { return ca - cb; }
+        }
+        return al - bl;
+    }
+
+    private static void SiftDown(List<string> list, int start, int end) {
+        int root = start;
+        while (root * 2 + 1 < end) {
+            int child = root * 2 + 1;
+            int swap = root;
+            if (Directory.CompareOrdinal(list[swap], list[child]) < 0) { swap = child; }
+            if (child + 1 < end && Directory.CompareOrdinal(list[swap], list[child + 1]) < 0) {
+                swap = child + 1;
+            }
+            if (swap == root) { return; }
+            string tmp = list[root];
+            list[root] = list[swap];
+            list[swap] = tmp;
+            root = swap;
+        }
+    }
+
+    // 跨平台目录枚举确定性排序（原地堆排，消除 APFS/ext4 readdir 无序差异）。
+    private static void SortOrdinal(List<string> list) {
+        if (list == null || list.Count < 2) { return; }
+        int count = list.Count;
+        for (int start = count / 2 - 1; start >= 0; start = start - 1) {
+            Directory.SiftDown(list, start, count);
+        }
+        for (int end = count - 1; end > 0; end = end - 1) {
+            string tmp = list[0];
+            list[0] = list[end];
+            list[end] = tmp;
+            Directory.SiftDown(list, 0, end);
+        }
+    }
+
     static List<string> listSingle(string path, bool wantDirs, bool includeHidden) {
         List<string> result = new List<string>();
         if (wantDirs) { Pal.EnumerateNames(path, includeHidden, null, result); }
         else { Pal.EnumerateNames(path, includeHidden, result, null); }
+        Directory.SortOrdinal(result);
         return result;
     }
 
     public static List<string> ToPaths(List<string> names, string baseDir) {
         List<string> outp = new List<string>();
+        if (names == null) { return outp; }
         for (int i = 0; i < names.Count; i = i + 1) {
             outp.Add(baseDir + "/" + names[i]);
         }
@@ -137,6 +229,8 @@ public class Directory {
     private static void CollectEntryPaths(string path, List<string> files, List<string> dirs) {
         string resolved = Directory.ReadPath(path);
         Pal.EnumerateNames(resolved, true, files, dirs);
+        Directory.SortOrdinal(files);
+        Directory.SortOrdinal(dirs);
         Directory.MergeEntryPaths(files, path, resolved, false);
         Directory.MergeEntryPaths(dirs, path, resolved, true);
     }
@@ -252,6 +346,7 @@ public class Directory {
 
     // 线性回溯通配符匹配（最坏 O(N*M)，避免多 '*' 指数级递归回溯）。
     private static bool NameMatch(string pat, int pi, string name, int ni) {
+        if (pat == null || name == null) { return false; }
         int pLen = pat.Length;
         int nLen = name.Length;
         int starPi = -1;

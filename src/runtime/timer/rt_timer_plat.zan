@@ -277,6 +277,8 @@ static partial class RtPlat {
 
     [Export("zan_rt_stdout_setup")]
     public static void StdoutSetup(nint outFh, int mode, long size) {
+        if (outFh == (nint)0) return;
+        if (size < 0L) size = 0L;
         bool toFile = false;
 #if WINDOWS
         nint h = WinGetStdHandle(STD_OUTPUT_HANDLE);
@@ -379,8 +381,15 @@ static partial class RtPlat {
             Atomic.Store(ref s_tlsKeyState, st, MemoryOrder.Release);
             return st == 2;
         }
+        int spins = 0;
         while ((st = Atomic.Load(ref s_tlsKeyState, MemoryOrder.Acquire)) == 1) {
-            Atomic.Pause();
+            spins++;
+            if (spins < 64) {
+                Atomic.Pause();
+            } else {
+                OsYield();
+                spins = 0;
+            }
         }
         return st == 2;
 #endif
@@ -462,8 +471,11 @@ static partial class RtPlat {
                 return;
             }
             spins++;
-            if (spins >= 64) {
+            if (spins < 64) {
+                Atomic.Pause();
+            } else {
                 OsYield();
+                spins = 0;
             }
         }
     }
@@ -578,7 +590,9 @@ static partial class RtPlat {
         while (true) {
             byte c = NativeMemory.At<byte>(s, i);
             if (c < (byte)48 || c > (byte)57) break;
-            val = val * 10L + (long)(c - (byte)48);
+            if (val < 10000000000L) {
+                val = val * 10L + (long)(c - (byte)48);
+            }
             i++;
         }
         return neg ? (int)(-val) : (int)val;
@@ -589,7 +603,8 @@ static partial class RtPlat {
     [Export("zan_rt_plat_buf_char")]
     [Visibility("hidden")]
     internal static ulong BufAppendChar(nint buf, ulong cap, ulong pos, byte ch) {
-        if (cap == 0UL) return 0UL;
+        if (buf == (nint)0 || cap == 0UL) return 0UL;
+        if (pos >= cap) pos = cap - 1UL;
         if (pos + 1UL < cap) {
             NativeMemory.At<byte>(buf, (long)pos) = ch;
             pos++;
@@ -601,7 +616,9 @@ static partial class RtPlat {
     [Export("zan_rt_plat_buf_bytes")]
     [Visibility("hidden")]
     internal static ulong BufAppendBytes(nint buf, ulong cap, ulong pos, nint src, ulong len) {
-        if (cap == 0UL || src == (nint)0 || len == 0UL) return pos;
+        if (buf == (nint)0 || cap == 0UL) return 0UL;
+        if (pos >= cap) pos = cap - 1UL;
+        if (src == (nint)0 || len == 0UL) return pos;
         ulong avail = (pos + 1UL < cap) ? (cap - 1UL - pos) : 0UL;
         ulong n = (len < avail) ? len : avail;
         if (n > 0UL) {
@@ -712,7 +729,7 @@ static partial class RtPlat {
     internal static ulong BufAppendPaddedLeft(nint buf, ulong cap, ulong pos, nint s, int width) {
         ulong slen = CStrLen(s);
         pos = BufAppendBytes(buf, cap, pos, s, slen);
-        int pad = width - (int)slen;
+        int pad = (width > 0 && slen < (ulong)width) ? (int)((ulong)width - slen) : 0;
         while (pad > 0) {
             pos = BufAppendChar(buf, cap, pos, (byte)32);
             pad--;
@@ -727,7 +744,7 @@ static partial class RtPlat {
         nint np = NativeMemory.AddressOf(ref num);
         NativeMemory.At<byte>(np, 0L) = (byte)0;
         ulong nlen = BufAppendU64(np, 32UL, 0UL, v);
-        int pad = width - (int)nlen;
+        int pad = (width > 0 && nlen < (ulong)width) ? (int)((ulong)width - nlen) : 0;
         while (pad > 0) {
             pos = BufAppendChar(buf, cap, pos, (byte)32);
             pad--;
@@ -739,7 +756,7 @@ static partial class RtPlat {
     [Visibility("hidden")]
     internal static ulong BufAppendPaddedRightCStr(nint buf, ulong cap, ulong pos, nint s, int width) {
         ulong slen = CStrLen(s);
-        int pad = width - (int)slen;
+        int pad = (width > 0 && slen < (ulong)width) ? (int)((ulong)width - slen) : 0;
         while (pad > 0) {
             pos = BufAppendChar(buf, cap, pos, (byte)32);
             pad--;
@@ -831,7 +848,7 @@ static partial class RtPlat {
         for (int i = 0; i < cnt; i++) {
             nint slot = sitesBase + (nint)((long)i * 16L);
             if (CStrCmp(NativeMemory.Read<nint>(slot), site) == 0) {
-                NativeMemory.Write<int>(slot + (nint)8, count);
+                Atomic.StoreAt<int>(slot + (nint)8, count, MemoryOrder.Release);
                 SpinUnlockWord(NativeMemory.AddressOf(ref s_oomInitLock));
                 return;
             }
@@ -839,7 +856,7 @@ static partial class RtPlat {
         if (cnt < OOM_MAX_SITES) {
             nint slot = sitesBase + (nint)((long)cnt * 16L);
             NativeMemory.Write<nint>(slot, site);
-            NativeMemory.Write<int>(slot + (nint)8, count);
+            Atomic.StoreAt<int>(slot + (nint)8, count, MemoryOrder.Release);
             Atomic.Store(ref s_oomSiteCount, cnt + 1, MemoryOrder.Release);
         }
         SpinUnlockWord(NativeMemory.AddressOf(ref s_oomInitLock));
@@ -854,7 +871,7 @@ static partial class RtPlat {
         for (int i = 0; i < cnt; i++) {
             nint slot = sitesBase + (nint)((long)i * 16L);
             if (CStrCmp(NativeMemory.Read<nint>(slot), site) == 0) {
-                return NativeMemory.Read<int>(slot + (nint)8);
+                return Atomic.LoadAt<int>(slot + (nint)8, MemoryOrder.Acquire);
             }
         }
         return 0;
@@ -874,10 +891,16 @@ static partial class RtPlat {
         nint sitesBase = NativeMemory.AddressOf(ref s_oomSites);
         for (int i = 0; i < cnt; i++) {
             nint slot = sitesBase + (nint)((long)i * 16L);
-            int rem = NativeMemory.Read<int>(slot + (nint)8);
+            nint remPtr = slot + (nint)8;
+            int rem = Atomic.LoadAt<int>(remPtr, MemoryOrder.Acquire);
             if (rem > 0 && CStrCmp(NativeMemory.Read<nint>(slot), site) == 0) {
-                NativeMemory.Write<int>(slot + (nint)8, rem - 1);
-                return true;
+                while (rem > 0) {
+                    if (Atomic.CompareExchangeAt<int>(remPtr, rem, rem - 1, MemoryOrder.AcqRel, MemoryOrder.Acquire) == rem) {
+                        return true;
+                    }
+                    rem = Atomic.LoadAt<int>(remPtr, MemoryOrder.Acquire);
+                }
+                return false;
             }
         }
         return false;

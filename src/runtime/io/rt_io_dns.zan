@@ -50,6 +50,7 @@ static class IoDns {
     const ulong B_SIZE = 152UL;
 
     internal static int s_inflight = 0;
+    static int s_deadlineCount = 0;
 #if WINDOWS
     internal static int s_wakeLost = 0;
     static ulong s_dnsSrw = 0UL;
@@ -81,6 +82,7 @@ static class IoDns {
     static nint s_pending = (nint)0;
     static nint s_done = (nint)0;
     static nint s_queued = (nint)0;
+    static nint s_queuedTail = (nint)0;
     static int s_queuedN = 0;
     static int s_active = 0;
     static nint s_handoff = (nint)0;
@@ -138,6 +140,7 @@ static class IoDns {
         if (s_active >= ZAN_BLOCKING_MAX_ACTIVE || s_queued == (nint)0) return (nint)0;
         nint job = s_queued;
         s_queued = NativeMemory.AsRef<nint>((job) + (nint)(J_QNEXT));
+        if (s_queued == (nint)0) s_queuedTail = (nint)0;
         NativeMemory.AsRef<nint>((job) + (nint)(J_QNEXT)) = (nint)0;
         s_queuedN--;
         NativeMemory.AsRef<int>((job) + (nint)(J_STARTED)) = 1;
@@ -168,7 +171,7 @@ static class IoDns {
             if (out64 != (nint)0) NativeMemory.AsRef<long>(out64) = res;
             nint sabuf = NativeMemory.AsRef<nint>((job) + (nint)(J_SABUF));
             int sacap = NativeMemory.AsRef<int>((job) + (nint)(J_SACAP));
-            if (sabuf != (nint)0 && res > 0L && res <= (long)sacap) {
+            if (sabuf != (nint)0 && sacap > 0 && res > 0L && res <= (long)sacap && res <= 32L) {
                 IoPlat.CMemcpy(sabuf, job + (nint)D_STAGING, (ulong)res);
             }
         } else if (out32 != (nint)0) {
@@ -186,7 +189,11 @@ static class IoDns {
             nint sabuf = NativeMemory.AsRef<nint>((job) + (nint)(J_SABUF));
             if (sabuf != (nint)0) {
                 int cap = NativeMemory.AsRef<int>((job) + (nint)(J_SACAP));
-                if (cap < 0 || cap > 28) cap = 28;
+                if (cap <= 0) {
+                    NativeMemory.AsRef<long>((job) + (nint)(J_RESULT)) = 0L;
+                    return;
+                }
+                if (cap > 28) cap = 28;
                 int port = NativeMemory.AsRef<int>((job) + (nint)(J_PORT));
                 int r = IoAddr.ResolveSa(job + (nint)D_HOST, port, job + (nint)D_STAGING, cap);
                 NativeMemory.AsRef<long>((job) + (nint)(J_RESULT)) = (long)r;
@@ -242,6 +249,9 @@ static class IoDns {
                 nint next = NativeMemory.AsRef<nint>((job) + (nint)(J_NEXT));
                 if (prev != (nint)0) NativeMemory.AsRef<nint>((prev) + (nint)(J_NEXT)) = next;
                 else s_pending = next;
+                if (NativeMemory.AsRef<long>((job) + (nint)(J_DEADLINE)) > 0L) {
+                    Atomic.FetchAdd(ref s_deadlineCount, -1, MemoryOrder.AcqRel);
+                }
                 NativeMemory.AsRef<nint>((job) + (nint)(J_NEXT)) = s_done;
                 s_done = job;
                 notify = true;
@@ -342,19 +352,21 @@ static class IoDns {
             NativeMemory.AsRef<nint>((job) + (nint)(J_NEXT)) = s_pending;
             s_pending = job;
             Atomic.FetchAdd(ref s_inflight, 1, MemoryOrder.AcqRel);
+            if (NativeMemory.AsRef<long>((job) + (nint)(J_DEADLINE)) > 0L) {
+                Atomic.FetchAdd(ref s_deadlineCount, 1, MemoryOrder.AcqRel);
+            }
             if (s_active < ZAN_BLOCKING_MAX_ACTIVE) {
                 NativeMemory.AsRef<int>((job) + (nint)(J_STARTED)) = 1;
                 s_active++;
                 start = true;
             } else {
+                NativeMemory.AsRef<nint>((job) + (nint)(J_QNEXT)) = (nint)0;
                 if (s_queued == (nint)0) {
                     s_queued = job;
+                    s_queuedTail = job;
                 } else {
-                    nint tail = s_queued;
-                    while (NativeMemory.AsRef<nint>((tail) + (nint)(J_QNEXT)) != (nint)0) {
-                        tail = NativeMemory.AsRef<nint>((tail) + (nint)(J_QNEXT));
-                    }
-                    NativeMemory.AsRef<nint>((tail) + (nint)(J_QNEXT)) = job;
+                    NativeMemory.AsRef<nint>((s_queuedTail) + (nint)(J_QNEXT)) = job;
+                    s_queuedTail = job;
                 }
                 s_queuedN++;
             }
@@ -369,7 +381,7 @@ static class IoDns {
     }
 
     internal static long WaitMs(long callerMs) {
-        if (Atomic.Load(ref s_inflight, MemoryOrder.Acquire) <= 0) return callerMs;
+        if (Atomic.Load(ref s_deadlineCount, MemoryOrder.Acquire) <= 0) return callerMs;
         long now = IoPlat.NowMs();
         long nearest = -1L;
         Lock();
@@ -402,6 +414,7 @@ static class IoDns {
             }
             if (prev != (nint)0) NativeMemory.AsRef<nint>((prev) + (nint)(J_NEXT)) = next;
             else s_pending = next;
+            Atomic.FetchAdd(ref s_deadlineCount, -1, MemoryOrder.AcqRel);
 
             NativeMemory.AsRef<int>((cur) + (nint)(J_TIMED_OUT)) = 1;
             NativeMemory.AsRef<int>((cur) + (nint)(J_TO_DELIV)) = 1;
@@ -416,6 +429,7 @@ static class IoDns {
                     nint qnext = NativeMemory.AsRef<nint>((cur) + (nint)(J_QNEXT));
                     if (qprev != (nint)0) NativeMemory.AsRef<nint>((qprev) + (nint)(J_QNEXT)) = qnext;
                     else s_queued = qnext;
+                    if (s_queuedTail == cur) s_queuedTail = qprev;
                     s_queuedN--;
                 }
                 NativeMemory.AsRef<nint>((cur) + (nint)(J_QNEXT)) = (nint)0;
@@ -497,38 +511,29 @@ static class IoDns {
 
     internal static void ShutdownCleanup() {
         Lock();
-        nint j = s_done;
+        nint doneList = s_done;
         s_done = (nint)0;
-        while (j != (nint)0) {
-            nint n = NativeMemory.AsRef<nint>((j) + (nint)(J_NEXT));
-            IoPlat.CFree(j);
-            j = n;
-        }
-        nint queued = s_queued;
+        nint queuedList = s_queued;
         s_queued = (nint)0;
+        s_queuedTail = (nint)0;
         s_queuedN = 0;
-        while (queued != (nint)0) {
-            nint n = NativeMemory.AsRef<nint>((queued) + (nint)(J_QNEXT));
-            nint prev = (nint)0;
-            nint cur = s_pending;
-            while (cur != (nint)0 && cur != queued) {
-                prev = cur;
-                cur = NativeMemory.AsRef<nint>((cur) + (nint)(J_NEXT));
-            }
-            if (cur == queued) {
-                nint pnext = NativeMemory.AsRef<nint>((queued) + (nint)(J_NEXT));
-                if (prev != (nint)0) NativeMemory.AsRef<nint>((prev) + (nint)(J_NEXT)) = pnext;
-                else s_pending = pnext;
-            }
-            IoPlat.CFree(queued);
-            queued = n;
-        }
         for (nint p = s_pending; p != (nint)0; p = NativeMemory.AsRef<nint>((p) + (nint)(J_NEXT))) {
             NativeMemory.AsRef<int>((p) + (nint)(J_TIMED_OUT)) = 1;
         }
         s_pending = (nint)0;
         Atomic.Store(ref s_inflight, 0, MemoryOrder.Release);
+        Atomic.Store(ref s_deadlineCount, 0, MemoryOrder.Release);
         Unlock();
+        while (doneList != (nint)0) {
+            nint n = NativeMemory.AsRef<nint>((doneList) + (nint)(J_NEXT));
+            IoPlat.CFree(doneList);
+            doneList = n;
+        }
+        while (queuedList != (nint)0) {
+            nint n = NativeMemory.AsRef<nint>((queuedList) + (nint)(J_QNEXT));
+            IoPlat.CFree(queuedList);
+            queuedList = n;
+        }
     }
 
     static void CopyHost(nint dst, nint src) {

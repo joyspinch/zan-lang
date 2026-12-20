@@ -304,6 +304,8 @@ build/zanc tests/diag/diag_json_missing_semicolon.zan --diag=json -o out 2> diag
 | `file` `line` `col` `offset` | 位置：`line`/`col` 1 起，**`col` 按字节计**；`offset` 0 起字节偏移 |
 | `end` | 诊断所在 token 的结束位置（不含）`{line, col, offset}`：按源码就地量出的标识符/数字/字面量/运算符长度；成员诊断落在 `.` 上时延到后面的成员名（区间覆盖 `.名字`）；量不出（跨行）时省略 |
 | `fixits[]` | 机器可应用补丁：把 `[offset, offset+length)` 字节替换为 `text`，`length = 0` 即插入；可能为空数组 |
+| `spec` | 指向对应规范条款或诊断表条目的锚点链接（如 `docs/SPEC.md#spec-arc-07`、`docs/DIAGNOSTIC_CODES.md#e0032`）；未编号诊断省略 |
+| `conformance` | 指向锚定该诊断规则的 conformance / diag 测试用例路径（如 `tests/conformance/closure_cycle_warning.zan`）；无登记锚点时省略 |
 | summary `errors` `warnings` `suppressed` | 计数；`suppressed` = 错误上限与单行级联帽丢弃的条数；进程退出前输出 |
 
 当前带 fix-it 的诊断（文本格式的消息里同样带 "did you mean"，补丁只在 JSON 里）：
@@ -351,14 +353,10 @@ public class OrderLine  // A priced line in an order.
   接口与枚举成员全列。属性降解出的 `get_X`/`set_X` 不重复列。
 - 文档：声明上方紧邻注释块（`//`、`///`，跳过 `[特性]` 行）的第一句，剥 XML
   标签，截到第一个 `。` 或 `. `。
-- 效果列 `[throws …; uses …]`（方法与构造器，有才出）：与 §1.7a `--query` 同一
-  口径——可能逃出该成员的异常类型（扣除沿途 catch，rethrow 不计，每个成员最多
-  列 6 个、超出记 `...`）与用到的能力（Net/File/Process/Registry/Clipboard/
-  Native）。全程序一遍：调用图强连通分量定顺序，集合按方法记、分量内迭代到不动点。
-  分配不进摘要（几乎每个方法都分配，只是噪音）；契约列待 P4。
+- 契约与效果列 `[契约; throws …; uses …]`（有才出）：类型头与方法/构造器自动输出编译期契约标记（`ThreadSafe`、`UiThreadOnly`、`UiDispatch`、`Deterministic`（类型含命名空间继承）、`FrameHot`、`NoAlloc`、`~Copyable`）；方法与构造器同时沿用 §1.7a `--query` 口径输出可能逃出的异常类型（扣除沿途 catch，rethrow 不计）与用到的能力（Net/File/Process/Registry/Clipboard/Native）。分配不进摘要（几乎每个方法都分配，只是噪音）。
 - 首行 `// zan-summary 1: …` 是格式版本；末行给类型/成员计数。
 - 实测：独立包 `Zan.Gui` 源码 460 个类型、6350 个成员（1421 行带效果列），约 1.4 秒。
-- 钉：`summary_surface`（`tests/summary/`）。
+- 钉：`summary_surface`、`summary_contracts`（`tests/summary/`）。
 
 ### 1.7a 符号查询（`--query`，S2）
 
@@ -437,7 +435,7 @@ GUI 或常驻进程用 `--no-run` 只做编译诊断，或用 `--timeout` 给出
 | `--no-stdlib` | — | 关自动 stdlib **和**包发现；`--no-packages` 只关包 |
 | `--no-packages` | — | 只关包发现（stdlib 拉入照常）。回归锁 `conformance_gen_pkg_isolation`：包内库级调用不牵连父编译 |
 | `--no-pullin-filter` | 关 | 关闭拉入过滤（调试用；未给时回退读 `ZAN_NO_PULLIN_FILTER`，显式 CLI 优先） |
-| `--fast-alloc` | native 默认开 | 小对象分配器（`rt_mem.c`）。ELF/PE 以 `--wrap=malloc/free/calloc/realloc` 接管全镜像；Apple（ld64 无 `--wrap`）改为把 Zan 生成代码的分配调用改名指向 `zan_mem_*`，C 运行时/驱动仍用 libc，跨界的 `free`/`realloc` 由注册的 `zan_mem` malloc zone 回送（交叉 macOS/iOS 在 `<zanc>/macos/<arch>/`、`ios/arm64/` 有 `zanrt_mem.o` 时同样改名链入）。其余交叉目标不链；目标无分配器对象时告警并回退 CRT |
+| `--fast-alloc` | native 默认开 | 小对象分配器（纯 Zan 运行时 `src/runtime/mem/`）。ELF/PE 以 `--wrap=malloc/free/calloc/realloc` 接管全镜像；Apple（ld64 无 `--wrap`）改为把 Zan 生成代码的分配调用改名指向 `zan_mem_*`，C 运行时/驱动仍用 libc，跨界的 `free`/`realloc` 由注册的 `zan_mem` malloc zone 回送（交叉 macOS/iOS 在 `<zanc>/macos/<arch>/`、`ios/arm64/` 有 `zanrt_mem.o` 时同样改名链入）。其余交叉目标不链；目标无分配器对象时告警并回退 CRT |
 | `--no-fast-alloc` | — | 原生回退 CRT malloc——排查堆问题、或块需交还外部 CRT/驱动边界时用；与 `--fast-alloc` 同现时后写的生效 |
 | `-L<dir>` / `--libpath <dir>` | — | 追加原生库搜索目录（可重复） |
 | `--driver-dir <d>` | 内建目录 | 覆盖内建原生驱动目录（测试门指向新编的 zan_gui） |
@@ -454,7 +452,7 @@ GUI 或常驻进程用 `--no-run` 只做编译诊断，或用 `--timeout` 给出
 | `@<file>` | — | 响应文件（一行一个或空白分隔，带空格路径用引号，`#` 起注释，最多嵌套 8 层）——**超长命令行/含空格路径用它** |
 | （位置参数，文件/目录） | — | `.zan` 文件，或**目录**（递归展开 `*.zan`，按路径排序）。目录输入跳过 `.` 前缀与 `.git/build/publish/bin/obj/node_modules/_scratch/dist/out/vendor/.zan-packages` 等目录；目录里没有 `.zan` 报 "no .zan source files under '...'"。**只收 `.zan`**：显式给 `.html`/`.htm` 会被 "the compile-time HTML channel has been removed" 拒绝——界面用 Gui 组件搭骨架、运行期 `Gui.App.LoadHtml` 装载标记（内嵌资源走 `--embed`） |
 | （无旗标，按目标自动） | — | Windows/Linux/macOS 的 x64/arm64 目标自动链入多 worker 协程调度器（`zanrt_io_mt`）；worker 数解析顺序：`System.Threading.AsyncRuntime.SetWorkers`（Main 内设置）→ `ZAN_CO_WORKERS` 环境变量 → 逻辑核数。IO 分片与同步完成快路径同理由 `AsyncRuntime` 优先于 `ZAN_IO_SHARDS`/`ZAN_IO_SYNCFAST` |
-| （默认，native） | — | Windows/Linux 原生默认链入小对象分配器（`rt_mem.c`：≤2048B 尺寸分级无锁缓存、跨线程 free 分 8 条带，`ld --wrap` 全图接管 malloc/free/calloc/realloc）。Apple 原生与交叉（bundle 有对象时）经发射期改名 `zan_mem_*` 链入（ld64 无 `--wrap`）；Apple 链接一律 `-dead_strip`，未用到异步的程序不再调 `zan_co_sched_init`、不带 M:N 调度器；Android 交叉永不链（bionic TLS bootstrap 崩溃）；linux-musl 交叉 sysroot 有对象即自动链。Windows 链接自动改走捆绑 GNU ld（lld 的 PE `--wrap` 改写导入槽，程序加载即死 exit 127）。实测 win-x64：spawn k=1 -26%~-31%，k=32 分片后不劣。调试：`ZAN_LINK_ECHO=1` 回显链接命令 |
+| （默认，native） | — | Windows/Linux 原生默认链入小对象分配器（`src/runtime/mem/`：≤2048B 尺寸分级无锁缓存、跨线程 free 分 8 条带，`ld --wrap` 全图接管 malloc/free/calloc/realloc）。Apple 原生与交叉（bundle 有对象时）经发射期改名 `zan_mem_*` 链入（ld64 无 `--wrap`）；Apple 链接一律 `-dead_strip`，未用到异步的程序不再调 `zan_co_sched_init`、不带 M:N 调度器；Android 交叉永不链（bionic TLS bootstrap 崩溃）；linux-musl 交叉 sysroot 有对象即自动链。Windows 链接自动改走捆绑 GNU ld（lld 的 PE `--wrap` 改写导入槽，程序加载即死 exit 127）。实测 win-x64：spawn k=1 -26%~-31%，k=32 分片后不劣。调试：`ZAN_LINK_ECHO=1` 回显链接命令 |
 | `--version, -v` / `--help, -h` / `--help-internal` | — | 版本 / 帮助；`-h/--help` 收敛展示两套默认构建模式（`-g/--debug` 调试档与 `--publish` 发布档）及常用项；细粒度优化/运行期覆写/检视/二分旗标收归 `--help-internal`（所有原有参数 100% 保持兼容）。`--version` 输出 `zanc X.Y.Z (gen0)`——代次标记（B-ID189）由自举差分门盖进报告指纹；自举驱动（gen1）同旗标输出 `(gen1)`，字面量由 `bump_version.ps1` 与 VERSION 同步，漂移即门失败 |
 
 ### 2.2 发布（Publish）
@@ -778,7 +776,7 @@ private async void Save() {
 | `ZAN_NO_PUBLISH_REFLECT_DEMAND` | `=1` 时禁用发布反射需求裁剪，恢复全分配点元数据、既有可调用钩子及完整成员签名元数据；仅影响 `--publish` 且非调试、非库构建，用于同源体积对照和回归定位 |
 | `ZAN_NO_PUBLISH_VSLOT_DEMAND` | `=1` 时恢复完整虚表槽引用；默认发布构建按实际发射的虚调用槽保留实现。调试、库构建以及外部接口可能供应实例时采用保守保留，用于回归定位 |
 | `ZANC_DUMP_BAD_IR` | LLVM verifier 拒绝时 dump 挂掉函数的 IR（定位 verifier 错误第一工具） |
-| `ZANC_TRACE` | 编译器内部跟踪（diag.c 统一出口） |
+| `ZANC_TRACE` | 编译器内部跟踪 |
 | `ZAN_TRACE_SYNC` | 打印哪些外部符号把同步/协程运行时拉进来（排查"为什么带上了 co 调度器"） |
 | `ZAN_WARN_NARROW` | 收窄转换告警（默认静默） |
 | `ZAN_OBF` / `ZAN_NO_OBF` | `=1` 时默认开/关字符串混淆；CLI `--obfuscate-strings`/`--no-obfuscate-strings` 优先 |
@@ -1008,17 +1006,17 @@ Windows、Linux 和 macOS 的 `--publish` 或 `--release` 可执行文件默认�
 | 参数 | 取值 / 默认 | 说明 |
 |---|---|---|
 | `--emit-apk <f>` | — | 要求 `--target android-x64`/`android-arm64`；按共享库链接（ld.lld：`crtbegin_so` + 程序 + `android_native_app_glue.o` + bionic/NDK 系统库，`main` 保持动态导出），运行时从源码编入；写 `lib/<abi>/libmain.so`（STORE，16 KiB 对齐）、二进制 AXML 补丁后的 `AndroidManifest.xml`、`resources.arsc`（STORE，4 字节对齐）、`classes.dex`、图标、`assets/`；原生 APK Signature Scheme v2（ECDSA P-256 + SHA-256，自签 `CN=Zan Debug` 证书）；签名失败保留 `<f>.unsigned` 并报 `K0002` |
-| `--target android-arm64\|android-x64`（不带 `--emit-apk`） | — | 可执行文件同样由 ld.lld 对 `toolchain/android-*` 链接（运行时从源码编入）：没有原生库导入时静态链接（`crtbegin_static.o` + `libc.a`），否则动态 PIE（`crtbegin_dynamic.o`，解释器 `/system/bin/linker64`）；`--emit-lib -o x.so` 链共享库。Android 上线程局部变量一律走 emutls（`__emutls_get_address`，与 Stage0 一致），不依赖 API 29+ 的 ELF TLS |
+| `--target android-arm64\|android-x64`（不带 `--emit-apk`） | — | 可执行文件同样由 ld.lld 对 `toolchain/android-*` 链接（运行时从源码编入）：没有原生库导入时静态链接（`crtbegin_static.o` + `libc.a`），否则动态 PIE（`crtbegin_dynamic.o`，解释器 `/system/bin/linker64`）；`--emit-lib -o x.so` 链共享库。Android 上线程局部变量一律走 emutls（`__emutls_get_address`），不依赖 API 29+ 的 ELF TLS |
 | `--apk-package <id>` | `zan.proj` `androidPackage`，否则 `dev.zan.<名>` | 应用 ID |
 | `--apk-label <name>` | `zan.proj` `androidLabel`，否则入口名 | 应用名称（UTF-8） |
 | `--android-permission <p>` | 可重复；并入 `zan.proj` `androidPermissions` | 权限（裸名自动补 `android.permission.`） |
 | `--apk-assets <dir>` | 无 | 打进 `assets/` 的目录（附 `.zan_apk_assets.lst` / `.zan_apk_stamp`） |
 | `zan.proj` `androidVersionCode` / `androidVersionName` / `androidMinSdk` | 壳默认 | 改写清单 `versionCode`/`versionName`/`minSdkVersion`（minSdk ≥ 24） |
-| `--emit-ipa <f>` / `-o <f>.ipa` | — | 要求 `--target ios-arm64`、可执行文件；写 `Payload/<名>.app/`：二进制（0755）、`Info.plist`（含 `CADisableMinimumFrameDurationOnPhone`）、`PkgInfo`、12 个图标名 + `iTunesArtwork`、`assets/`；不签名（与 Stage0 一致，需自行 codesign / 重签） |
+| `--emit-ipa <f>` / `-o <f>.ipa` | — | 要求 `--target ios-arm64`、可执行文件；写 `Payload/<名>.app/`：二进制（0755）、`Info.plist`（含 `CADisableMinimumFrameDurationOnPhone`）、`PkgInfo`、12 个图标名 + `iTunesArtwork`、`assets/`；不签名（需自行 codesign / 重签） |
 | `--ipa-bundle-id <id>` | `dev.zan.<名>` | CFBundleIdentifier |
 | `--ipa-name <name>` | 输出文件名 | `.app` 名与显示名 |
 | `--icon <png\|ico>` | 工程根 `assets/icon.png`、`assets/icon.ico`、`icon.png`、`icon.ico`，再内建图标 | IPA 图标（ICO 取最宽的 PNG 帧）；`--emit-hap` 也用它（无项目图标时再取 hap 壳的 `resources/base/media/icon.png`，最后内建 `zan_ios_icon.png`）；APK 也按同一解析，找不到时用壳自带图标 |
-| `--emit-hap <f>` / `-o <f>.hap` | — | 要求 `--target ohos-arm64`/`ohos-x64`；按共享库链接（ld.lld 对 `toolchain/ohos-*`：`-shared`、`-soname libentry.so`、静态 `libc++abi.a`/`libunwind.a`/compiler-rt 并 `--exclude-libs ALL`，libc 符号留给设备 musl，另生成只含 `DT_SONAME libc.so` 的空壳 DSO 记下 `NEEDED libc.so`），运行时从源码编入；`Gui.Platform.Ohos.OhosHost.Boot` 经 `.init_array` 在 dlopen 期调 `napi_module_register` 自注册 NAPI 模块 `entry`。HAP 内容：`ets/modules.abc`（取自 hap 壳，见 `toolchain/hap-shell/README.md`）、`libs/<abi>/libentry.so` 与驱动库（STORE，16 KiB 对齐，`compressNativeLibs: false`）、`resources/base/media/{app_icon,icon,startIcon}.png`、`resources/base/profile/main_pages.json`（`pages/Index`）、`resources/rawfile/`（入口目录或其上级的 `assets/`）、restool 格式 `resources.index`、编译后 `module.json`（`app` + `module`，`$string:`/`$media:` 已解析出 `*Id`，EntryAbility + `entity.system.home` skill，API 12）、`pack.info`。找不到 `ets/modules.abc` 时照样输出并报 `K0003`；签名不是原生的：只在设置 `ZAN_OHOS_HAP_SIGN_TOOL`（见 §4）时调 hap-sign-tool，否则输出未签名 HAP 并报 `K0003`。`--emit-lib -o x.so --target ohos-*` 走同一条共享库链接，可执行文件按 Stage0 全静态链接（`crt1.o` + `libc.a`） |
+| `--emit-hap <f>` / `-o <f>.hap` | — | 要求 `--target ohos-arm64`/`ohos-x64`；按共享库链接（ld.lld 对 `toolchain/ohos-*`：`-shared`、`-soname libentry.so`、静态 `libc++abi.a`/`libunwind.a`/compiler-rt 并 `--exclude-libs ALL`，libc 符号留给设备 musl，另生成只含 `DT_SONAME libc.so` 的空壳 DSO 记下 `NEEDED libc.so`），运行时从源码编入；`Gui.Platform.Ohos.OhosHost.Boot` 经 `.init_array` 在 dlopen 期调 `napi_module_register` 自注册 NAPI 模块 `entry`。HAP 内容：`ets/modules.abc`（取自 hap 壳，见 `toolchain/hap-shell/README.md`）、`libs/<abi>/libentry.so` 与驱动库（STORE，16 KiB 对齐，`compressNativeLibs: false`）、`resources/base/media/{app_icon,icon,startIcon}.png`、`resources/base/profile/main_pages.json`（`pages/Index`）、`resources/rawfile/`（入口目录或其上级的 `assets/`）、restool 格式 `resources.index`、编译后 `module.json`（`app` + `module`，`$string:`/`$media:` 已解析出 `*Id`，EntryAbility + `entity.system.home` skill，API 12）、`pack.info`。找不到 `ets/modules.abc` 时照样输出并报 `K0003`；签名不是原生的：只在设置 `ZAN_OHOS_HAP_SIGN_TOOL`（见 §4）时调 hap-sign-tool，否则输出未签名 HAP 并报 `K0003`。`--emit-lib -o x.so --target ohos-*` 走同一条共享库链接，可执行文件全静态链接（`crt1.o` + `libc.a`） |
 | `--hap-bundle-name <id>` | `zan.proj` `ohosBundleName`，否则 `dev.zan.<名>`（小写） | bundleName（7..128 字符、反向域名） |
 | `--hap-label <name>` | `zan.proj` `ohosLabel`，否则入口名 | 应用 / EntryAbility 显示名 |
 | `--ohos-permission <p>` | 可重复；并入 `zan.proj` `ohosPermissions` | `module.requestPermissions`（裸名自动补 `ohos.permission.`） |

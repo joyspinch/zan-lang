@@ -14,8 +14,14 @@ import { SetupStoreId } from '@/enum';
 import { $t } from '@/locales';
 import { useRouteStore } from '../route';
 import { useTabStore } from '../tab';
-import { clearAuthStorage, getToken, setToken } from './shared';
+import { clearAuthStorage, getToken, setRefreshToken, setToken } from './shared';
 import { clearExternalAuthAttemptFlag, extractExternalToken, markExternalAuthAttempted } from '@/utils/external-auth';
+import {
+  buildExternalLoginToken,
+  extractRefreshToken,
+  shouldClearWorkspaceTabs,
+  shouldRedirectAfterAuth
+} from './auth-helpers';
 
 export const useAuthStore = defineStore(SetupStoreId.Auth, () => {
   const route = useRoute();
@@ -97,7 +103,7 @@ export const useAuthStore = defineStore(SetupStoreId.Auth, () => {
     const lastLoginUserId = getScopedLocalStorageItem<string>('lastLoginUserId');
 
     // Clear all tabs if current user is different from previous user
-    if (!lastLoginUserId || lastLoginUserId !== userInfo.UserID.toString()) {
+    if (shouldClearWorkspaceTabs(lastLoginUserId, userInfo.UserID)) {
       removeScopedLocalStorageItem('globalTabs');
       tabStore.resetTabs();
 
@@ -125,15 +131,8 @@ export const useAuthStore = defineStore(SetupStoreId.Auth, () => {
       const pass = await loginByToken(loginToken);
 
       if (pass) {
-        // Check if the tab needs to be cleared
         const isClear = checkTabClear();
-        let needRedirect = redirect;
-
-        if (isClear) {
-          // If the tab needs to be cleared,it means we don't need to redirect.
-          needRedirect = false;
-        }
-        await redirectFromLogin(needRedirect);
+        await redirectFromLogin(shouldRedirectAfterAuth(redirect, isClear));
 
         window.$notification?.success({
           title: $t('page.login.common.loginSuccess'),
@@ -171,9 +170,13 @@ export const useAuthStore = defineStore(SetupStoreId.Auth, () => {
     ]);
   }
 
-  async function loginByToken(loginToken: Api.Auth.LoginToken) {
+  async function loginByToken(loginToken: Api.Auth.LoginToken & { RefreshToken?: string; refreshToken?: string }) {
     // 1. stored in the localStorage, the later requests need it in headers
     setToken(loginToken.AccessToken);
+    const refreshToken = extractRefreshToken(loginToken);
+    if (refreshToken) {
+      setRefreshToken(refreshToken);
+    }
 
     // 2. get user info
     const pass = await getUserInfo();
@@ -192,19 +195,11 @@ export const useAuthStore = defineStore(SetupStoreId.Auth, () => {
     if (!extToken) return false;
     startLoading();
     try {
-      const pass = await loginByToken({
-        UserID: Number(payload.UserID || 0),
-        RoleID: Number(payload.RoleID || 0),
-        NickName: String(payload.NickName || ''),
-        UserName: String(payload.UserName || ''),
-        CreateAt: String(payload.CreateAt || ''),
-        AccessToken: extToken,
-        Expires: Number(payload.Expires || 0)
-      });
+      const pass = await loginByToken(buildExternalLoginToken(payload, extToken));
       if (pass) {
         clearExternalAuthAttemptFlag();
         const isClear = checkTabClear();
-        await redirectFromLogin(isClear ? false : redirect);
+        await redirectFromLogin(shouldRedirectAfterAuth(redirect, isClear));
         return true;
       }
       await resetStore();

@@ -49,7 +49,7 @@ class SdkStageTests(unittest.TestCase):
 
     def stage_fixture(self):
         build = self.base / "build"
-        names = ["zanc.exe", "zanc2.exe", "zanc2_stage2.exe", "zan-mvc.exe", "zan-lsp.exe", "zan-dap.exe", "zanfmt.exe",
+        names = ["zanc.exe", "zanc2.exe", "zanc2_stage2.exe", "zan-pm.exe", "zan-lsp.exe", "zan-dap.exe", "zanfmt.exe",
                  "zandoc.exe", "zan-check.exe", "zan-gui-aot.exe", "ld.exe", "ld.lld.exe", "llvm-ar.exe", "llvm-nm.exe", "opt.exe", "llc.exe",
                  "LLVM-C.dll"]
         names += ["mingw/lib/" + n for n in ("crt2.o", "libmingw32.a", "libkernel32.a")]
@@ -1003,8 +1003,12 @@ class SdkStageTests(unittest.TestCase):
         self.write(template / "scratch/upload.bin", "ignored local upload")
         self.write(repo / "src/runtime/Core/CoreAbi.zan", "runtime fixture")
         self.write(repo / "src/accel/HwAes.zan", "accel fixture")
+        self.write(repo / "toolchain/hap-shell/README.md", "hap shell fixture")
+        self.write(repo / "toolchain/ntdll.def", "EXPORTS\n")
+        self.write(repo / "scripts/compiler_sources.txt", "# bootstrap\ncompiler/Driver/Program\n")
+        self.write(repo / "src/compiler/Driver/Program.zan", "bootstrap program fixture")
         self.call("git", "-C", repo, "init", "-q")
-        self.call("git", "-C", repo, "add", ".gitignore", "VERSION", "stdlib", "templates", "src/runtime", "src/accel")
+        self.call("git", "-C", repo, "add", ".gitignore", "VERSION", "stdlib", "templates", "src/runtime", "src/accel", "toolchain/hap-shell", "toolchain/ntdll.def", "scripts/compiler_sources.txt", "src/compiler")
         self.call("git", "-C", repo, "add", "-f", "templates/console/console-args/seed.db")
         self.write(build / "llvm-ar", r"""#!/bin/sh
 set -eu
@@ -1052,6 +1056,11 @@ fi
         with tarfile.open(archive) as tar:
             names = set(tar.getnames())
             self.assertIn(f"{root}/toolchain/linux-riscv64/sysroot-marker", names)
+            self.assertIn(f"{root}/toolchain/hap-shell/README.md", names)
+            self.assertIn(f"{root}/toolchain/ntdll.def", names)
+            self.assertIn(f"{root}/bootstrap/compiler_sources.txt", names)
+            self.assertIn(f"{root}/bootstrap/compiler/Driver/Program.zan", names)
+            self.assertIn(f"{root}/bootstrap/runtime/Core/CoreAbi.zan", names)
             self.assertIn(f"{root}/examples/html_gallery/zan.proj", names)
             self.assertIn(f"{root}/templates/console/console-args/.gitignore", names)
             self.assertIn(f"{root}/templates/console/console-args/seed.db", names)

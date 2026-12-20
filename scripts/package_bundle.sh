@@ -39,7 +39,7 @@ elif [ -x "$build/zanc2" ]; then
 else
     cp "$build/zanc" "$stage/toolchain/zanc"
 fi
-for exe in zan-mvc zan-lsp zan-dap zanfmt zandoc zan-check; do
+for exe in zan-pm zan-lsp zan-dap zanfmt zandoc zan-check; do
     cp "$build/$exe" "$stage/toolchain/"
 done
 
@@ -139,14 +139,14 @@ Zan toolchain ${ver} (${os}-${arch})
 This bundle ships the Zan compiler and CLIs as an SDK:
 
   toolchain/zanc         the compiler        (toolchain/zanc --version)
-  toolchain/zan-mvc      MVC command-line tooling
+  toolchain/zan-pm       package manager
   toolchain/zan-lsp      language server
   toolchain/zan-dap      debug adapter
   toolchain/zanfmt       formatter
   toolchain/zandoc       doc generator
   toolchain/zan-check    one-command check report (compile + leak gate, JSON)
   scripts/zan_installer.py  application installers (Python 3.11+, docs/APP_INSTALLER.md)
-  stdlib/ runtime/ accel/ templates/ examples/
+  stdlib/ runtime/ accel/ templates/ examples/ bootstrap/
 
 Build and run a program with the host C toolchain (cc on PATH):
   /path/to/${name}/toolchain/zanc hello.zan -o hello --auto-stdlib

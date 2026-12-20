@@ -54,6 +54,8 @@ public partial class MirCodegen {
     private EhCodegen eh;
     private AsyncCodegen asyncCg;
     private TbaaBuilder tbaa;
+    private bool wholeProgramReadOnlyFields;
+    private HashSet<int> mutatedFields;
     private DebugInfoBuilder debugInfo;
     private IntrinsicCodegen intrinsics;
 
@@ -72,6 +74,7 @@ public partial class MirCodegen {
     private MirFunc curFunc;
     private bool curFuncIsDeterministic;
     private nint curLlvmFn;
+    private nint curEntryBb;
     private nint[] curLocalPtrs;
     private nint[] curStackObjBufs;
     private nint[] curStackArrBufs;
@@ -97,6 +100,8 @@ public partial class MirCodegen {
         this.eh = null;
         this.asyncCg = null;
         this.tbaa = null;
+        this.wholeProgramReadOnlyFields = false;
+        this.mutatedFields = new HashSet<int>();
         this.debugInfo = null;
         this.intrinsics = null;
         this.reflectCg = null;
@@ -135,6 +140,8 @@ public partial class MirCodegen {
         this.diag = diag;
         this.funcDecls.Clear();
         this.staticGlobals.Clear();
+        this.wholeProgramReadOnlyFields = false;
+        this.mutatedFields.Clear();
         this.ResetEmuTls();
         this.structArrRelFns.Clear();
         this.nestedArrRelFns.Clear();
@@ -192,6 +199,12 @@ public partial class MirCodegen {
             this.ctx = LlvmContext.Create();
             this.mod = LlvmModule.Create(this.ctx, "zan_module");
             this.tm.ConfigureModule(this.mod);
+            if (this.opts.RelocPic && !this.IsWindowsTriple(triple)) {
+                // LLVM's AArch64 ELF backend consults the module "PIC Level" flag (not only
+                // TargetMachine RelocModel) when classifying external globals like __stack_chk_guard.
+                nint picMd = this.ctx.ValueAsMetadata(this.ctx.ConstInt(this.ctx.Int32Type(), 2UL, false));
+                this.mod.AddModuleFlag(1, "PIC Level", picMd);
+            }
             this.builder = LlvmBuilder.Create(this.ctx);
 
             int ptrSize = mir.Target != null ? mir.Target.PointerSize() : 8;
@@ -211,6 +224,7 @@ public partial class MirCodegen {
             this.eh.DarwinTsdDirect = this.eh.TlsCache && this.darwinArm64Tsd && this.mir.RuntimeSourceFiles.Count > 0;
             this.asyncCg = new AsyncCodegen(this.ctx, this.mod, this.rt, this.isWindowsTarget);
             this.tbaa = new TbaaBuilder(this.ctx, this.mir.Types);
+            this.ComputeMutatedFields();
             // Codegen owns every access to CoreEhTls in this module unless the runtime itself is
             // compiled in (--runtime-from-source), whose typed field stores would alias it.
             if (this.mir.RuntimeSourceFiles.Count == 0) { this.eh.Tbaa = this.tbaa; }
@@ -264,7 +278,10 @@ public partial class MirCodegen {
             if (passPipeline.Length > 0) {
                 LlvmLib.ApplyCommandLineOptionsOnce(this.opts.LlvmCommandLineFlags());
             }
-            if (hasObj && !hasIr && !hasBc && this.opts.CodegenUnits != 1) {
+            string cgManifestPath = Environment.GetEnvironmentVariable("ZAN_CODEGEN_MANIFEST_JSON");
+            bool hasCgManifest = cgManifestPath != null && cgManifestPath.Length > 0 &&
+                !this.opts.EmitLib && this.mir.EntryFuncId >= 0;
+            if (hasObj && !hasIr && !hasBc && !hasCgManifest && this.opts.CodegenUnits != 1) {
                 int unitRc = 0;
                 int unit = this.TryForkCodegenUnits(out unitRc);
                 if (unit == -1) {
@@ -285,6 +302,9 @@ public partial class MirCodegen {
                 return false;
             }
             double msBodies = profCg ? Stopwatch.GetElapsedTimeMilliseconds(tCg0) : 0.0;
+            if (hasCgManifest) {
+                this.EmitCodegenManifest(cgManifestPath);
+            }
             this.ApplyPerFunctionSections();
             this.ApplySanitizerAttributes();
             this.EmitPgoProfileFilename();
@@ -307,7 +327,7 @@ public partial class MirCodegen {
             string earlyPasses = Environment.GetEnvironmentVariable("ZAN_EARLY_PASSES");
             string dumpOptIr = Environment.GetEnvironmentVariable("ZAN_DUMP_OPT_IR");
             string singleUnitKey = "";
-            if (hasObj && !hasIr && !hasBc && !this.opts.IsLtoEnabled() &&
+            if (hasObj && !hasIr && !hasBc && !hasCgManifest && !this.opts.IsLtoEnabled() &&
                 this.opts.CacheDir != null && this.opts.CacheDir.Length > 0 &&
                 (dumpOptIr == null || dumpOptIr.Length == 0)) {
                 string envFlags = Environment.GetEnvironmentVariable("ZAN_LLVM_FLAGS");
@@ -700,6 +720,63 @@ public partial class MirCodegen {
         }
     }
 
+    private void EmitCodegenManifest(string path) {
+        if (path == null || path.Length == 0 || this.funcDecls == null || this.mir == null) {
+            return;
+        }
+        if (LlvmLib.FnIsDeclaration == 0 || LlvmLib.FnGetFirstBasicBlock == 0 || LlvmLib.FnGetNextBasicBlock == 0 ||
+            LlvmLib.FnGetFirstInstruction == 0 || LlvmLib.FnGetNextInstruction == 0) {
+            return;
+        }
+        List<string> entries = new List<string>();
+        int count = this.funcDecls.Count;
+        for (int f = 0; f < count; f = f + 1) {
+            FuncDeclInfo decl = this.funcDecls[f];
+            MirFunc fn = this.mir.Funcs[f];
+            if (decl == null || fn == null || decl.FnVal == 0 || fn.IsPruned || fn.IsExtern) {
+                continue;
+            }
+            if (NativeMemory.Invoke<int>(LlvmLib.FnIsDeclaration, decl.FnVal) != 0) {
+                continue;
+            }
+            int insns = 0;
+            nint bb = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstBasicBlock, decl.FnVal);
+            while (bb != 0) {
+                nint ins = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstInstruction, bb);
+                while (ins != 0) {
+                    insns = insns + 1;
+                    ins = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextInstruction, ins);
+                }
+                bb = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextBasicBlock, bb);
+            }
+            string rawName = (this.mir.Interner != null && fn.NameId > 0) ? this.mir.Interner.Get(fn.NameId) : "";
+            int resumePos = rawName.IndexOf("_async_resume_");
+            string kind = "func";
+            string dispName = decl.MangledName != null ? decl.MangledName : rawName;
+            if (resumePos > 0) {
+                kind = "async-resume";
+                string baseMethod = rawName.Substring(0, resumePos);
+                string ownerPrefix = "";
+                if (fn.OwnerTypeSymId > 0 && this.mir.Symbols != null && this.mir.Interner != null) {
+                    Symbol osym = this.mir.Symbols.GetSymbol(fn.OwnerTypeSymId);
+                    if (osym.IsValid() && osym.NameId > 0) {
+                        ownerPrefix = this.mir.Interner.Get(osym.NameId) + "_";
+                    }
+                }
+                dispName = ownerPrefix + baseMethod + "$resume";
+            }
+            string escName = MirCodegen.EscapeJsonStr(dispName);
+            entries.Add("{\"name\":\"" + escName + "\",\"kind\":\"" + kind + "\",\"insns\":" + Convert.ToString(insns) + "}");
+        }
+        string json = "{\"schema\":\"zan-cg-manifest-v1\",\"functions\":[" + string.Join(",", entries) + "]}\n";
+        File.WriteAllText(path, json);
+    }
+
+    private static string EscapeJsonStr(string s) {
+        if (s == null || s.Length == 0) { return ""; }
+        return s.Replace("\\", "\\\\").Replace("\"", "\\\"");
+    }
+
     private void EmitPgoProfileFilename() {
         if (this.opts == null || !this.opts.PgoGenerate ||
             this.opts.PgoGeneratePath == null || this.opts.PgoGeneratePath.Length == 0) {
@@ -777,6 +854,70 @@ public partial class MirCodegen {
         return LlvmCodeGenOptLevel.Default;
     }
 
+    // Whole-program scan identifying class instance fields that are only ever written in
+    // constructors or on freshly-allocated NewObj locals (and never have their address taken).
+    // Placing such effectively-immutable fields under the `zan.ro` TBAA subtree prevents
+    // LLVM SLP vector stores of sibling mutable fields (merged to their scalar parent type)
+    // from aliasing and forcing redundant reloads.
+    private void ComputeMutatedFields() {
+        this.wholeProgramReadOnlyFields = false;
+        this.mutatedFields.Clear();
+        if (this.tbaa == null || !this.tbaa.IsEnabled || this.mir == null || this.mir.Symbols == null) {
+            return;
+        }
+        if (this.opts == null || this.opts.EmitLib || this.opts.EmitArchive || this.mir.EntryFuncId < 0) {
+            return;
+        }
+        int staticOrRaw = MirInstFlags.StaticField() | MirInstFlags.RawByteOffset();
+        for (int f = 0; f < this.mir.Funcs.Count; f = f + 1) {
+            MirFunc fn = this.mir.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+            bool isCtor = fn.SymId > 0 && this.mir.Symbols.GetSymbol(fn.SymId).Kind == SymbolKind.Ctor;
+            int lc = fn.Locals.Count;
+            int[] newObjState = null;
+            if (!isCtor && lc > 0) {
+                // 0 = unseen, 1 = sole def is NewObj (init-only), 2 = other/multiple def or addr-taken
+                newObjState = new int[lc];
+                for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                    List<MirInst> insts = fn.Blocks[b].Insts;
+                    for (int i = 0; i < insts.Count; i = i + 1) {
+                        MirInst inst = insts[i];
+                        if (inst.Op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < lc) {
+                            newObjState[inst.SrcA] = 2;
+                        }
+                        int d = inst.DstLocal;
+                        if (d >= 0 && d < lc) {
+                            if (inst.Op == MirOp.NewObj && newObjState[d] == 0) {
+                                newObjState[d] = 1;
+                            } else {
+                                newObjState[d] = 2;
+                            }
+                        }
+                    }
+                }
+            }
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                List<MirInst> insts = fn.Blocks[b].Insts;
+                for (int i = 0; i < insts.Count; i = i + 1) {
+                    MirInst inst = insts[i];
+                    if (inst.Op == MirOp.FieldAddr && inst.SymId > 0) {
+                        this.mutatedFields.Add(inst.SymId);
+                    } else if (inst.Op == MirOp.SetField && inst.SymId > 0) {
+                        if ((inst.Flags & staticOrRaw) != 0) {
+                            this.mutatedFields.Add(inst.SymId);
+                        } else if (!isCtor) {
+                            bool isFreshObj = newObjState != null && inst.SrcA >= 0 && inst.SrcA < lc && newObjState[inst.SrcA] == 1;
+                            if (!isFreshObj) {
+                                this.mutatedFields.Add(inst.SymId);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        this.wholeProgramReadOnlyFields = true;
+    }
+
     // ---- Function Body Lowering ----
 
     private void LowerAllFunctions() {
@@ -805,6 +946,8 @@ public partial class MirCodegen {
         this.curUsesErrOut = false;
         this.curErrOutParamIdx = -1;
         this.curEhPropBb = 0;
+        this.curEhCleanupBbIds.Clear();
+        this.curEhCleanupChain.Clear();
         this.curLlvmFn = 0;
     }
 
@@ -821,10 +964,17 @@ public partial class MirCodegen {
         this.curUsesErrOut = decl.UsesErrOut;
         this.curErrOutParamIdx = decl.UsesErrOut ? decl.ParamTypeIds.Count : -1;
         this.curEhPropBb = 0;
+        this.curEhCleanupBbIds.Clear();
+        this.curEhCleanupChain.Clear();
         this.curBlockIdx = -1;
         if (this.curFuncIdx >= 0 && this.funcCanThrow != null && this.curFuncIdx < this.funcCanThrow.Length &&
             !this.funcCanThrow[this.curFuncIdx] && !this.IsEhRuntimeSelfFunc(this.curFuncIdx)) {
             this.mod.AddFunctionAttr(this.curLlvmFn, "nounwind");
+            if (fn.EhFrameCount == 0 && this.funcReturnsNonNull != null && this.curFuncIdx < this.funcReturnsNonNull.Length &&
+                this.funcReturnsNonNull[this.curFuncIdx] &&
+                decl.RetTypeId > 0 && this.mapper.MapType(decl.RetTypeId) == this.ctx.PtrType()) {
+                this.mod.AddEnumAttr(this.curLlvmFn, 0U, "nonnull", false);
+            }
         }
 
         List<int>[] entryUnwindSlots = null;
@@ -853,6 +1003,7 @@ public partial class MirCodegen {
         }
 
         nint entryBb = this.mod.AppendBasicBlock(this.curLlvmFn, "entry");
+        this.curEntryBb = entryBb;
         this.curBlockHandles = new nint[fn.Blocks.Count];
         for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
             this.curBlockHandles[b] = this.mod.AppendBasicBlock(this.curLlvmFn, "bb" + Convert.ToString(b));

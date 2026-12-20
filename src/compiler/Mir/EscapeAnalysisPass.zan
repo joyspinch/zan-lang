@@ -112,7 +112,128 @@ public class EscapeAnalysisPass {
             if (fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
             stats.StackPromoted = stats.StackPromoted + EscapeAnalysisPass.AnalyzeFunc(mod, fn, paramSummaries, ws);
         }
+
+        // Whole-program single-threaded executable inference: when EntryFuncId >= 0 and no
+        // async/thread/unknown-extern concurrency primitives are reachable anywhere in the
+        // module, every heap NewObj is provably thread-confined (ObjTwNonAtomic), eliminating
+        // atomic RMWs and Acquire fences on ARC retain/release.
+        if (EscapeAnalysisPass.IsSingleThreadedModule(mod)) {
+            mod.IsSingleThreaded = true;
+            for (int f = 0; f < mod.Funcs.Count; f = f + 1) {
+                MirFunc fn = mod.Funcs[f];
+                if (fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+                for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                    MirBlock blk = fn.Blocks[b];
+                    for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                        MirInst inst = blk.Insts[i];
+                        if (inst.Op == MirOp.NewObj &&
+                            (inst.Flags & (MirInstFlags.AdtObj() | MirInstFlags.GctxSlot() | MirInstFlags.ThreadConfined())) == 0) {
+                            if (inst.DstLocal < 0 || inst.DstLocal >= fn.Locals.Count || !fn.Locals[inst.DstLocal].StackPromoted) {
+                                inst.Flags = inst.Flags | MirInstFlags.ThreadConfined();
+                                blk.Insts[i] = inst;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return stats;
+    }
+
+    private static bool IsSafeSingleThreadExtern(string sym) {
+        if (sym == null || sym.Length == 0) { return false; }
+        if (sym.StartsWith("zan_arc_") || sym.StartsWith("zan_arr_") || sym.StartsWith("zan_str_") ||
+            sym.StartsWith("zan_eh_") || sym.StartsWith("zan_core_") || sym.StartsWith("zan_weak_") ||
+            sym.StartsWith("zan_io_print") || sym.StartsWith("zan_io_eprint") ||
+            sym.StartsWith("zan_conv_") || sym.StartsWith("zan_fmt_") || sym.StartsWith("zan_math_") ||
+            sym.StartsWith("zan_time_") || sym.StartsWith("zan_env_") || sym.StartsWith("zan_fs_") ||
+            sym.StartsWith("zan_path_") || sym.StartsWith("zan_utf8_") || sym.StartsWith("zan_rand_") ||
+            sym.StartsWith("zan_rt_alloc") || sym.StartsWith("zan_rt_live") ||
+            sym.StartsWith("zan_rt_register") || sym.StartsWith("zan_rt_leak") ||
+            sym.StartsWith("zan_gc_") || sym.StartsWith("__zan_decimal_") || sym.StartsWith("zan_decimal_") ||
+            sym.StartsWith("llvm.")) {
+            return true;
+        }
+        return sym == "malloc" || sym == "calloc" || sym == "realloc" || sym == "free" ||
+               sym == "memcpy" || sym == "memmove" || sym == "memset" || sym == "memcmp" ||
+               sym == "strlen" || sym == "strcmp" || sym == "strncmp" || sym == "strchr" ||
+               sym == "strstr" || sym == "memchr" || sym == "printf" || sym == "fprintf" ||
+               sym == "snprintf" || sym == "vsnprintf" || sym == "puts" || sym == "putchar" ||
+               sym == "fwrite" || sym == "fread" || sym == "fopen" || sym == "fclose" ||
+               sym == "fflush" || sym == "fseek" || sym == "ftell" || sym == "exit" ||
+               sym == "_exit" || sym == "abort" || sym == "atexit" || sym == "getenv" ||
+               sym == "qsort" || sym == "clock_gettime" || sym == "gettimeofday" || sym == "time" ||
+               sym == "sin" || sym == "cos" || sym == "tan" || sym == "asin" || sym == "acos" ||
+               sym == "atan" || sym == "atan2" || sym == "sinh" || sym == "cosh" || sym == "tanh" ||
+               sym == "exp" || sym == "exp2" || sym == "log" || sym == "log2" || sym == "log10" ||
+               sym == "pow" || sym == "sqrt" || sym == "cbrt" || sym == "ceil" || sym == "floor" ||
+               sym == "trunc" || sym == "round" || sym == "fabs" || sym == "fmod" || sym == "fma" ||
+               sym == "hypot" || sym == "sinf" || sym == "cosf" || sym == "tanf" || sym == "sqrtf" ||
+               sym == "powf" || sym == "fabsf" || sym == "floorf" || sym == "ceilf" ||
+               sym == "roundf" || sym == "fmodf";
+    }
+
+    private static bool IsSafeSingleThreadIntrinsic(IntrinsicKind ik) {
+        if (ik == IntrinsicKind.None) { return false; }
+        if (IntrinsicCatalog.IsAsyncTask(ik) || IntrinsicCatalog.IsNativeMemoryInvoke(ik) ||
+            IntrinsicCatalog.IsInlineAsm(ik)) {
+            return false;
+        }
+        return IntrinsicCatalog.IsConsole(ik) || IntrinsicCatalog.IsHardware(ik) ||
+               IntrinsicCatalog.IsNativeMemoryCore(ik) || IntrinsicCatalog.IsCoreRt(ik) ||
+               IntrinsicCatalog.IsEnvironment(ik) || IntrinsicCatalog.IsReflect(ik) ||
+               ik == IntrinsicKind.ValueHashCode;
+    }
+
+    private static bool IsCalleeUnsafeExtern(MirModule mod, int callSymId, bool isDirectFuncId) {
+        int calleeFid = isDirectFuncId ? callSymId : mod.LookupFuncBySym(callSymId);
+        if (calleeFid < 0 || calleeFid >= mod.Funcs.Count) { return false; }
+        MirFunc callee = mod.Funcs[calleeFid];
+        if (callee == null || !callee.IsExtern) { return false; }
+        if (callee.SymId > 0 && mod.Symbols != null) {
+            IntrinsicKind ik = IntrinsicCatalog.ResolveSymbol(mod.Symbols, mod.Interner, callee.SymId);
+            if (ik != IntrinsicKind.None) {
+                return !EscapeAnalysisPass.IsSafeSingleThreadIntrinsic(ik);
+            }
+        }
+        string sym = "";
+        if (callee.ExternSymbolId > 0) { sym = mod.Interner.Get(callee.ExternSymbolId); }
+        if ((sym == null || sym.Length == 0) && callee.NameId > 0) { sym = mod.Interner.Get(callee.NameId); }
+        return !EscapeAnalysisPass.IsSafeSingleThreadExtern(sym);
+    }
+
+    private static bool IsSingleThreadedModule(MirModule mod) {
+        if (mod == null || mod.EntryFuncId < 0 || mod.Interner == null) { return false; }
+        for (int f = 0; f < mod.Funcs.Count; f = f + 1) {
+            MirFunc fn = mod.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsExtern) { continue; }
+            if (fn.IsAsync) { return false; }
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                MirBlock blk = fn.Blocks[b];
+                for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                    MirInst inst = blk.Insts[i];
+                    MirOp op = inst.Op;
+                    if (op == MirOp.BlockingStart || op == MirOp.Await || op == MirOp.AsyncFrameAlloc ||
+                        op == MirOp.AsyncSuspend || op == MirOp.AsyncComplete || op == MirOp.AsyncWait) {
+                        return false;
+                    }
+                    if (op == MirOp.Call) {
+                        bool directFid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0;
+                        if (EscapeAnalysisPass.IsCalleeUnsafeExtern(mod, inst.SymId, directFid)) {
+                            return false;
+                        }
+                    }
+                }
+                MirTerm t = blk.Term;
+                if (t.Kind == MirTermKind.Invoke && (t.Flags & MirInstFlags.VirtualCall()) == 0) {
+                    bool directFid = (t.Flags & MirInstFlags.DirectFuncId()) != 0;
+                    if (EscapeAnalysisPass.IsCalleeUnsafeExtern(mod, t.CallSymId, directFid)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
     }
 
     private static bool IsPureScalarNonPtrParam(MirModule mod, MirLocal loc) {
@@ -261,8 +382,14 @@ public class EscapeAnalysisPass {
         batchCallees.Clear();
         batchCalleeParams.Clear();
         ulong escapedMask = 0UL;
+        // Any parameter value stored into a heap-pinned async frame local escapes.
+        for (int v = 0; v < nLocals; v = v + 1) {
+            if (fn.Locals[v].AsyncFrameOffset >= 0) {
+                escapedMask = escapedMask | tracked[v];
+            }
+        }
 
-        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+        for (int b = 0; b < fn.Blocks.Count && escapedMask != allBitsMask; b = b + 1) {
             MirBlock blk = fn.Blocks[b];
             int instCount = blk.Insts.Count;
             for (int i = 0; i < instCount; i = i + 1) {
@@ -484,7 +611,7 @@ public class EscapeAnalysisPass {
         for (int l = 0; l < nLocals; l = l + 1) {
             if ((localFlags[l] & (byte)1) == (byte)0) { continue; }
             MirLocal loc = fn.Locals[l];
-            if (loc.IsParam || loc.StackPromoted || !loc.NeedsArc || defCount[l] != 1) {
+            if (loc.IsParam || loc.StackPromoted || !loc.NeedsArc || defCount[l] != 1 || loc.AsyncFrameOffset >= 0) {
                 localFlags[l] = (byte)(localFlags[l] | (byte)2);
                 continue;
             }
@@ -1041,6 +1168,13 @@ public class EscapeAnalysisPass {
     ) {
         int nLocals = fn.Locals.Count;
         ulong escaped = 0UL;
+        // Any allocation or interior pointer flowing into a heap-pinned async frame local escapes.
+        for (int v = 0; v < nLocals; v = v + 1) {
+            if (fn.Locals[v].AsyncFrameOffset >= 0) {
+                escaped = escaped | alias[v];
+            }
+        }
+        if (escaped == allCandMask) { return escaped; }
 
         for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
             MirBlock blk = fn.Blocks[b];

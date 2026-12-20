@@ -10,20 +10,17 @@ import { useShellStore } from '@/store/modules/shell';
 import { request } from '@/service/request';
 import { $t } from '@/locales';
 import SearchFooter from './search-footer.vue';
+import {
+  buildSearchEntries,
+  filterSearchMenus,
+  normalizeRemoteSearchHits,
+  stepSearchActiveIndex,
+  type RemoteSearchHit,
+  type SearchEntry
+} from './search-helpers';
 
 defineProps<{ placeholder: string }>();
 defineOptions({ name: 'SearchModal' });
-
-interface RemoteSearchHit {
-  module: string;
-  group: string;
-  title: string;
-  link: string;
-}
-
-type SearchEntry =
-  | { kind: 'menu'; id: string; menu: App.Global.Menu }
-  | { kind: 'remote'; id: string; hit: RemoteSearchHit };
 
 const router = useRouter();
 const appStore = useAppStore();
@@ -55,21 +52,9 @@ const displayedMenus = computed<App.Global.Menu[]>(() =>
 
 const isDefaultMode = computed(() => keyword.value.trim().length === 0);
 
-const flatEntries = computed<SearchEntry[]>(() => {
-  const list: SearchEntry[] = displayedMenus.value.map(menu => ({
-    kind: 'menu',
-    id: `menu:${menu.routePath}`,
-    menu
-  }));
-  remoteHits.value.forEach((hit, idx) => {
-    list.push({
-      kind: 'remote',
-      id: `remote:${hit.module}:${hit.link}:${idx}`,
-      hit
-    });
-  });
-  return list;
-});
+const flatEntries = computed<SearchEntry<App.Global.Menu>[]>(() =>
+  buildSearchEntries(displayedMenus.value, remoteHits.value)
+);
 
 watch(visible, open => {
   if (!open) resetSearchState();
@@ -95,13 +80,9 @@ watch(keyword, () => {
   remoteHits.value = [];
   remoteFailed.value = false;
   const trimKeyword = keyword.value.trim();
-  const lower = trimKeyword.toLocaleLowerCase();
-  resultOptions.value = lower
-    ? routeStore.searchMenus.filter(menu => {
-        const title = (menu.i18nKey ? $t(menu.i18nKey) : menu.label).toLocaleLowerCase();
-        return title.includes(lower) || menu.routePath.toLocaleLowerCase().includes(lower);
-      })
-    : [];
+  resultOptions.value = filterSearchMenus(routeStore.searchMenus, trimKeyword, menu =>
+    menu.i18nKey ? $t(menu.i18nKey) : menu.label
+  );
   activeIndex.value = 0;
 
   const searchUrl = shellStore.globalSearchUrl;
@@ -119,19 +100,7 @@ async function search(seq: number, searchUrl: string, trimKeyword: string) {
     });
     if (seq !== searchSeq) return;
     if (res.error) throw res.error;
-    const rawItems = Array.isArray(res?.data?.items)
-      ? res.data.items
-      : Array.isArray(res?.data)
-        ? (res.data as any[])
-        : [];
-    remoteHits.value = rawItems
-      .map((it: any) => ({
-        module: String(it?.module || ''),
-        group: String(it?.group || '业务'),
-        title: String(it?.title || '').trim(),
-        link: String(it?.link || '').trim()
-      }))
-      .filter(it => it.title && /^(?:\/(?!\/)|https?:\/\/)/i.test(it.link));
+    remoteHits.value = normalizeRemoteSearchHits(res?.data);
   } catch {
     if (seq === searchSeq) remoteFailed.value = true;
   } finally {
@@ -163,7 +132,7 @@ function openRemoteHit(hit: RemoteSearchHit) {
   }
 }
 
-function openEntry(entry?: SearchEntry) {
+function openEntry(entry?: SearchEntry<App.Global.Menu>) {
   if (!entry) return;
   if (entry.kind === 'menu') {
     openMenu(entry.menu);
@@ -190,7 +159,7 @@ function handleUp(ev: KeyboardEvent) {
   const { length } = flatEntries.value;
   if (length === 0) return;
   ev.preventDefault();
-  activeIndex.value = activeIndex.value <= 0 ? length - 1 : activeIndex.value - 1;
+  activeIndex.value = stepSearchActiveIndex(activeIndex.value, length, -1);
   scrollActiveIntoView();
 }
 
@@ -200,7 +169,7 @@ function handleDown(ev: KeyboardEvent) {
   const { length } = flatEntries.value;
   if (length === 0) return;
   ev.preventDefault();
-  activeIndex.value = activeIndex.value >= length - 1 ? 0 : activeIndex.value + 1;
+  activeIndex.value = stepSearchActiveIndex(activeIndex.value, length, 1);
   scrollActiveIntoView();
 }
 

@@ -203,20 +203,24 @@ public static class CoreEh {
         pos = JsonAppendEscapedCStr(jp, 4096UL, pos, msg != (nint)0 ? msg : (nint)"");
         pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)"\",\"code\":");
         pos = CoreMem.BufAppendI64(jp, 4096UL, pos, (long)code);
-        if (s_crashSchedSeedSet != 0) {
+        if (CrashHasSchedSeed() != 0) {
             pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)",\"sched_seed\":");
-            pos = CoreMem.BufAppendU64(jp, 4096UL, pos, s_crashSchedSeed);
+            pos = CoreMem.BufAppendU64(jp, 4096UL, pos, CrashGetSchedSeed());
         } else {
             pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)",\"sched_seed\":null");
         }
         pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)",\"recent_input_frames\":[");
-        int fCnt = s_inputFrameCount;
+        int fCnt = CrashGetInputFrameCount();
+        if (fCnt < 0) fCnt = 0;
+        if (fCnt > 8) fCnt = 8;
+        int emittedFrames = 0;
         for (int i = 0; i < fCnt; i = i + 1) {
-            if (i > 0) pos = CoreMem.BufAppendChar(jp, 4096UL, pos, (byte)44);
             ulong fid = 0UL;
             CoreBuf64 lblBuf = new CoreBuf64();
             nint lp = NativeMemory.AddressOf(ref lblBuf);
-            CrashGetInputFrame(i, NativeMemory.AddressOf(ref fid), lp, 64);
+            if (CrashGetInputFrame(i, NativeMemory.AddressOf(ref fid), lp, 64) == 0) continue;
+            if (emittedFrames > 0) pos = CoreMem.BufAppendChar(jp, 4096UL, pos, (byte)44);
+            emittedFrames = emittedFrames + 1;
             pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)"{\"frame\":");
             pos = CoreMem.BufAppendU64(jp, 4096UL, pos, fid);
             pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)",\"label\":\"");
@@ -345,12 +349,11 @@ public static class CoreEh {
         // may still reach the block through that cache, so it is parked on a never-freed list
         // instead of returned to the allocator: 32 bytes per exited thread, never a dangling
         // PendingExc/TryDepth/ArcReleaseDepth write. Link at [+0] (CurrentExc, cleared above).
-        while (!Atomic.CompareExchangeBool(ref s_ehRetiredLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
-            Atomic.Pause();
-        }
+        nint lk = NativeMemory.AddressOf(ref s_ehRetiredLock);
+        CoreCrt.SpinLockWord(lk);
         tls.CurrentExc = s_ehRetired;
         s_ehRetired = p;
-        Atomic.Store(ref s_ehRetiredLock, 0, MemoryOrder.Release);
+        CoreCrt.SpinUnlockWord(lk);
 #endif
     }
 
@@ -379,8 +382,14 @@ public static class CoreEh {
             Atomic.Store(ref s_ehTlsState, st, MemoryOrder.Release);
             return st == 2;
         }
+        int waitSpins = 0;
         while ((st = Atomic.Load(ref s_ehTlsState, MemoryOrder.Acquire)) == 1) {
             Atomic.Pause();
+            waitSpins++;
+            if (waitSpins >= 64) {
+                CoreCrt.OsYield();
+                waitSpins = 0;
+            }
         }
         return st == 2;
 #endif
@@ -629,6 +638,10 @@ public static class CoreEh {
                 CoreCrt.SpinUnlockWord(lockAddr);
                 return;
             }
+            if (cap >= 1048576) {
+                CoreCrt.SpinUnlockWord(lockAddr);
+                return;
+            }
             int newCap = (cap == 0) ? 32 : (cap * 2);
             CoreCrt.SpinUnlockWord(lockAddr);
 
@@ -776,9 +789,14 @@ public static class CoreEh {
             } else {
                 nint rawHead = NativeMemory.Read<nint>(exc + (nint)CoreAbi.ExcTypeOff);
                 if (rawHead != (nint)0) {
-                    ulong thdr = NativeMemory.Read<ulong>(rawHead + (nint)CoreAbi.HdrWordOff);
-                    ulong ttag = thdr >> 32;
-                    if (ttag == CoreAbi.StrLitTag || ttag == CoreAbi.StringTag) {
+                    if ((((ulong)rawHead) & 7UL) == 0UL && CoreStr.HdrOk(rawHead)) {
+                        ulong thdr = NativeMemory.Read<ulong>(rawHead + (nint)CoreAbi.HdrWordOff);
+                        ulong ttag = thdr >> 32;
+                        if (ttag == CoreAbi.StrLitTag || ttag == CoreAbi.StringTag) {
+                            tname = StripNamespacePrefix(rawHead);
+                            isException = true;
+                        }
+                    } else if (NativeMemory.At<byte>(rawHead, 0L) != (byte)0) {
                         tname = StripNamespacePrefix(rawHead);
                         isException = true;
                     }

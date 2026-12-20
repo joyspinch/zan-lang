@@ -24,8 +24,9 @@ public class MirVerifier {
         int errors = 0;
         List<MirFunc> funcs = mod.Funcs;
         int fc = funcs.Count;
+        int cc = mod.Closures != null ? mod.Closures.Count : -1;
         for (int i = 0; i < fc; i = i + 1) {
-            errors = errors + verifier.VerifyFuncInst(funcs[i], diag);
+            errors = errors + verifier.VerifyFuncInst(funcs[i], fc, cc, diag);
         }
         return errors == 0;
     }
@@ -33,10 +34,10 @@ public class MirVerifier {
     public static int VerifyFunc(MirFunc fn, DiagEngine diag) {
         if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { return 0; }
         MirVerifier verifier = new MirVerifier();
-        return verifier.VerifyFuncInst(fn, diag);
+        return verifier.VerifyFuncInst(fn, -1, -1, diag);
     }
 
-    private int VerifyFuncInst(MirFunc fn, DiagEngine diag) {
+    private int VerifyFuncInst(MirFunc fn, int nFuncs, int nClosures, DiagEngine diag) {
         if (fn == null || fn.IsPruned || fn.IsExtern) { return 0; }
         List<MirBlock> blocks = fn.Blocks;
         int nBlocks = blocks.Count;
@@ -153,6 +154,17 @@ public class MirVerifier {
                 }
                 if (op != MirOp.Phi) {
                     if (op != MirOp.Nop) { seenNonPhi = true; }
+                    if (op == MirOp.Call && nFuncs >= 0 && (inst.Flags & MirInstFlags.DirectFuncId()) != 0) {
+                        if ((uint)inst.SymId >= (uint)nFuncs) {
+                            MirVerifier.Report(diag, "M0008", "MIR direct Call funcId out of bounds in bb" + Convert.ToString(b), inst.Span);
+                            errors = errors + 1;
+                        }
+                    } else if (op == MirOp.MakeClosure && nClosures >= 0) {
+                        if ((uint)inst.FieldIdx >= (uint)nClosures) {
+                            MirVerifier.Report(diag, "M0008", "MIR MakeClosure closureId out of bounds in bb" + Convert.ToString(b), inst.Span);
+                            errors = errors + 1;
+                        }
+                    }
                     int alen = inst.ArgLen;
                     if (alen > 0 &&
                         (op == MirOp.Call || op == MirOp.CallVirtual || op == MirOp.CallIndirect ||
@@ -187,6 +199,9 @@ public class MirVerifier {
                             int inLoc = argPool[inst.ArgStart + pi + 1];
                             if ((uint)pb >= (uint)nBlocks) {
                                 MirVerifier.Report(diag, "M0004", "MIR Phi predecessor block out of bounds in bb" + Convert.ToString(b), inst.Span);
+                                errors = errors + 1;
+                            } else if (isReach && (nBlocks == 1 || vis[pb] == epoch) && !MirVerifier.HasCfgEdge(blocks[pb], switchCases, nCases, b)) {
+                                MirVerifier.Report(diag, "M0009", "MIR Phi predecessor bb" + Convert.ToString(pb) + " has no CFG edge to bb" + Convert.ToString(b), inst.Span);
                                 errors = errors + 1;
                             }
                             if ((uint)inLoc >= uLocals) {
@@ -255,6 +270,10 @@ public class MirVerifier {
                         MirVerifier.Report(diag, "M0005", "Invoke RetLocal out of bounds in bb" + Convert.ToString(b), t.Span);
                         errors = errors + 1;
                     }
+                    if (nFuncs >= 0 && (t.Flags & MirInstFlags.DirectFuncId()) != 0 && (uint)t.CallSymId >= (uint)nFuncs) {
+                        MirVerifier.Report(diag, "M0008", "MIR direct Invoke funcId out of bounds in bb" + Convert.ToString(b), t.Span);
+                        errors = errors + 1;
+                    }
                     if ((uint)t.TargetA >= (uint)nBlocks || (uint)t.TargetB >= (uint)nBlocks) {
                         MirVerifier.Report(diag, "M0004", "Invoke normal/unwind target out of bounds in bb" + Convert.ToString(b), t.Span);
                         errors = errors + 1;
@@ -274,6 +293,28 @@ public class MirVerifier {
             }
         }
         return errors;
+    }
+
+    private static bool HasCfgEdge(MirBlock pred, List<MirSwitchCase> switchCases, int nCases, int targetBlock) {
+        MirTerm pt = pred.Term;
+        switch (pt.Kind) {
+            case MirTermKind.Goto:
+                return pt.TargetA == targetBlock;
+            case MirTermKind.Branch:
+            case MirTermKind.Invoke:
+            case MirTermKind.TryEnter:
+                return pt.TargetA == targetBlock || pt.TargetB == targetBlock;
+            case MirTermKind.Switch:
+                if (pt.TargetA == targetBlock) { return true; }
+                for (int c = 0; c < pt.CaseLen; c = c + 1) {
+                    if (pt.CaseStart + c < nCases && switchCases[pt.CaseStart + c].TargetBlock == targetBlock) {
+                        return true;
+                    }
+                }
+                return false;
+            default:
+                return false;
+        }
     }
 
     private static int VerifyArgSlice(List<int> argPool, int start, int len, uint uLocals, int nArgs, int blockId, SourceSpan span, DiagEngine diag) {

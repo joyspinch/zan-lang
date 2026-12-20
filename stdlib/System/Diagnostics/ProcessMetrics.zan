@@ -1,0 +1,119 @@
+using System;
+using System.IO;
+
+namespace System.Diagnostics;
+
+// 当前进程自观测资源指标（CPU 累计耗时与常驻内存 RSS）。
+// 归属纯诊断子域（零 Native 能力），供服务端指标采集与健康检查复用。
+public class ProcessMetrics {
+#if WINDOWS
+    [DllImport("kernel32", EntryPoint = "GetCurrentProcess")]
+    private static extern nint GetCurrentProcess();
+
+    [DllImport("kernel32", EntryPoint = "GetProcessTimes")]
+    private static extern int GetProcessTimes(nint h, string cre, string ex, string kern, string usr);
+
+    [DllImport("psapi", EntryPoint = "GetProcessMemoryInfo")]
+    private static extern int GetProcessMemoryInfo(nint h, string counters, int cb);
+#endif
+#if MACOS
+    [DllImport("crt", EntryPoint = "getrusage")]
+    private static extern int getrusage(int who, string usage);
+
+    [DllImport("crt", EntryPoint = "proc_pid_rusage")]
+    private static extern int proc_pid_rusage(int pid, int flavor, string buffer);
+#endif
+
+    private static long ReadLeInt(byte[] buf, int off, int n) {
+        long v = 0L;
+        for (int k = 0; k < n && k < 8; k = k + 1) {
+            v = v | (((long)(buf[off + k] & 255)) << (k * 8));
+        }
+        return v;
+    }
+
+    private static List<string> SplitWs(string s) {
+        List<string> parts = new List<string>();
+        if (s == null) { return parts; }
+        int n = s.Length;
+        int start = 0;
+        bool inToken = false;
+        for (int i = 0; i < n; i = i + 1) {
+            int c = s[i] & 255;
+            if (c == 32 || c == 9 || c == 10 || c == 13) {
+                if (inToken) {
+                    parts.Add(s.Substring(start, i - start));
+                    inToken = false;
+                }
+            } else if (!inToken) {
+                start = i;
+                inToken = true;
+            }
+        }
+        if (inToken) { parts.Add(s.Substring(start, n - start)); }
+        return parts;
+    }
+
+    // 当前进程累计用户态+内核态 CPU 毫秒数；不可用时返回 -1。
+    public static long CpuMillis() {
+#if WINDOWS
+        nint h = ProcessMetrics.GetCurrentProcess();
+        byte[] cre = new byte[8];
+        byte[] ex = new byte[8];
+        byte[] kern = new byte[8];
+        byte[] usr = new byte[8];
+        int ok = ProcessMetrics.GetProcessTimes(h, cre, ex, kern, usr);
+        if (ok == 0) { return -1L; }
+        long k = ProcessMetrics.ReadLeInt(kern, 0, 8);
+        long u = ProcessMetrics.ReadLeInt(usr, 0, 8);
+        return (k + u) / 10000L;
+#elif LINUX
+        if (!File.Exists("/proc/self/stat")) { return -1L; }
+        string s = File.ReadAllText("/proc/self/stat");
+        int rp = s.LastIndexOf(")");
+        if (rp < 0 || rp + 2 >= s.Length) { return -1L; }
+        string rest = s.Substring(rp + 2, s.Length - (rp + 2));
+        List<string> f = ProcessMetrics.SplitWs(rest);
+        if (f.Count < 13) { return -1L; }
+        try {
+            long utime = Convert.ToInt64(f[11]);
+            long stime = Convert.ToInt64(f[12]);
+            return (utime + stime) * 10L;
+        } catch (Exception _ex) {
+            return -1L;
+        }
+#elif MACOS
+        byte[] ru = new byte[144];
+        if (ProcessMetrics.getrusage(0, ru) != 0) { return -1L; }
+        long us = ProcessMetrics.ReadLeInt(ru, 0, 8) * 1000000L + ProcessMetrics.ReadLeInt(ru, 8, 4)
+            + ProcessMetrics.ReadLeInt(ru, 16, 8) * 1000000L + ProcessMetrics.ReadLeInt(ru, 24, 4);
+        return us / 1000L;
+#else
+        return -1L;
+#endif
+    }
+
+    // 当前进程常驻内存集（RSS）字节数；不可用时返回 -1。
+    public static long MemoryRssBytes() {
+#if WINDOWS
+        nint h = ProcessMetrics.GetCurrentProcess();
+        byte[] c = new byte[72];
+        int ok = ProcessMetrics.GetProcessMemoryInfo(h, c, 72);
+        if (ok == 0) { return -1L; }
+        return ProcessMetrics.ReadLeInt(c, 16, 8);
+#elif LINUX
+        if (!File.Exists("/proc/self/statm")) { return -1L; }
+        string s = File.ReadAllText("/proc/self/statm");
+        List<string> f = ProcessMetrics.SplitWs(s);
+        if (f.Count < 2) { return -1L; }
+        long residentPages = Convert.ToInt64(f[1]);
+        return residentPages * 4096L;
+#elif MACOS
+        byte[] info = new byte[256];
+        if (ProcessMetrics.proc_pid_rusage(Environment.ProcessId, 0, info) != 0) { return -1L; }
+        return ProcessMetrics.ReadLeInt(info, 64, 8);
+#else
+        return -1L;
+#endif
+    }
+}

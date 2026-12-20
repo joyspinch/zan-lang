@@ -1,38 +1,22 @@
 import { stringifyQuery, type Router } from 'vue-router';
-import type { LastLevelRouteKey, RouteKey, RouteMap } from '@elegant-router/types';
+import type { LastLevelRouteKey, RouteMap } from '@elegant-router/types';
 import { $t } from '@/locales';
 import { getRoutePath } from '@/router/elegant/transform';
+import {
+  findTabByRouteName,
+  getAllTabs,
+  getFixedTabIds,
+  getFixedTabs,
+  reorderFixedTabs
+} from './tab-helpers';
 
-/**
- * Get all tabs
- *
- * @param tabs Tabs
- * @param homeTab Home tab
- */
-export function getAllTabs(tabs: App.Global.Tab[], homeTab?: App.Global.Tab) {
-  if (!homeTab) {
-    return [];
-  }
-
-  const filterHomeTabs = tabs.filter(tab => tab.id !== homeTab.id);
-
-  const fixedTabs = filterHomeTabs.filter(isFixedTab).sort((a, b) => a.fixedIndex! - b.fixedIndex!);
-
-  const remainTabs = filterHomeTabs.filter(tab => !isFixedTab(tab));
-
-  const allTabs = [homeTab, ...fixedTabs, ...remainTabs];
-
-  return updateTabsLabel(allTabs);
-}
-
-/**
- * Is fixed tab
- *
- * @param tab
- */
-function isFixedTab(tab: App.Global.Tab) {
-  return tab.fixedIndex !== undefined && tab.fixedIndex !== null;
-}
+export {
+  findTabByRouteName,
+  getAllTabs,
+  getFixedTabIds,
+  getFixedTabs,
+  reorderFixedTabs
+};
 
 /**
  * Get tab id by route
@@ -175,52 +159,6 @@ export function extractTabsByAllRoutes(router: Router, saved: App.Global.Tab[]) 
 }
 
 /**
- * Get fixed tabs
- *
- * @param tabs
- */
-export function getFixedTabs(tabs: App.Global.Tab[]) {
-  return tabs.filter(isFixedTab);
-}
-
-/**
- * Get fixed tab ids
- *
- * @param tabs
- */
-export function getFixedTabIds(tabs: App.Global.Tab[]) {
-  const fixedTabs = getFixedTabs(tabs);
-
-  return fixedTabs.map(tab => tab.id);
-}
-
-/**
- * Reorder fixed tabs fixedIndex
- *
- * @param tabs
- */
-export function reorderFixedTabs(tabs: App.Global.Tab[]) {
-  const fixedTabs = getFixedTabs(tabs);
-  fixedTabs.forEach((t, i) => {
-    t.fixedIndex = i;
-  });
-}
-
-/**
- * Update tabs label
- *
- * @param tabs
- */
-function updateTabsLabel(tabs: App.Global.Tab[]) {
-  const updated = tabs.map(tab => ({
-    ...tab,
-    label: tab.newLabel || tab.oldLabel || tab.label
-  }));
-
-  return updated;
-}
-
-/**
  * Update tab by i18n key
  *
  * @param tab
@@ -241,14 +179,4 @@ export function updateTabByI18nKey(tab: App.Global.Tab) {
  */
 export function updateTabsByI18nKey(tabs: App.Global.Tab[]) {
   return tabs.map(tab => updateTabByI18nKey(tab));
-}
-
-/**
- * find tab by route name
- *
- * @param name
- * @param tabs
- */
-export function findTabByRouteName(name: RouteKey, tabs: App.Global.Tab[]) {
-  return tabs.find(tab => tab.routeKey === name);
 }

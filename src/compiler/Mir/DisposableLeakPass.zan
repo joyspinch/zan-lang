@@ -16,6 +16,10 @@ namespace Zan.Compiler.Mir;
 /// </summary>
 public class DisposableLeakPass {
     public static void Run(MirModule mod, DiagEngine diag) {
+        DisposableLeakPass.Run(mod, diag, false);
+    }
+
+    public static void Run(MirModule mod, DiagEngine diag, bool strictDisposable) {
         if (mod == null || mod.Symbols == null || mod.Types == null || mod.Interner == null || diag == null) {
             return;
         }
@@ -35,7 +39,7 @@ public class DisposableLeakPass {
                 continue;
             }
             DisposableLeakPass.AnalyzeFunc(
-                mod, fn, diag,
+                mod, fn, diag, strictDisposable,
                 idispNameId, disposeNameId, disposeAsyncNameId, closeNameId, closeAsyncNameId,
                 dispCache
             );
@@ -101,6 +105,7 @@ public class DisposableLeakPass {
         MirModule mod,
         MirFunc fn,
         DiagEngine diag,
+        bool strictDisposable,
         int idispNameId,
         int disposeNameId,
         int disposeAsyncNameId,
@@ -179,8 +184,15 @@ public class DisposableLeakPass {
                     ? "wrap in 'using (" + typeName + " " + varName + " = ...)' or call '" + varName + ".Dispose()' in a finally block"
                     : "bind to a 'using (" + typeName + " res = ...)' declaration or transfer ownership";
 
+                DiagSeverity sev = DiagSeverity.Warning;
+                if (strictDisposable) {
+                    SourceMap sm = diag.GetSourceMap();
+                    if (sm == null || NullFlowChecker.IsUserFile(sm, allocInst.Span.FileId)) {
+                        sev = DiagSeverity.Error;
+                    }
+                }
                 diag.ReportRich(
-                    DiagSeverity.Warning,
+                    sev,
                     "W2203",
                     "disposable-leak",
                     msg,
@@ -432,6 +444,8 @@ internal class DisposablePath {
     private const int Address = 2;
     public const int TrueCondition = 3;
     public const int FalseCondition = 4;
+    private const int ZeroInt = 5;
+    private const int NonZeroInt = 6;
     private List<int> locals = new List<int>();
     private List<int> kinds = new List<int>();
 
@@ -467,12 +481,20 @@ internal class DisposablePath {
         int b = inst.SrcB;
         if (inst.Op == MirOp.Copy || inst.Op == MirOp.Move || inst.Op == MirOp.Cast || inst.Op == MirOp.AsInst) {
             kind = this.Get(a);
+        } else if (inst.Op == MirOp.ConstInt) {
+            kind = inst.IntVal == 0L ? ZeroInt : NonZeroInt;
         } else if (inst.Op == MirOp.AddrOfLocal && this.Get(a) == Resource) {
             kind = Address;
         } else if (inst.Op == MirOp.Cmp && (inst.TokenOp == TokenKind.BangEq || inst.TokenOp == TokenKind.EqEq)) {
-            if ((this.Get(a) == Resource && b >= 0 && b < isNullConst.Length && isNullConst[b]) ||
-                (this.Get(b) == Resource && a >= 0 && a < isNullConst.Length && isNullConst[a])) {
+            int ka = this.Get(a);
+            int kb = this.Get(b);
+            if ((ka == Resource && b >= 0 && b < isNullConst.Length && isNullConst[b]) ||
+                (kb == Resource && a >= 0 && a < isNullConst.Length && isNullConst[a])) {
                 kind = inst.TokenOp == TokenKind.BangEq ? TrueCondition : FalseCondition;
+            } else if ((ka == NonZeroInt && kb == ZeroInt) || (ka == ZeroInt && kb == NonZeroInt)) {
+                kind = inst.TokenOp == TokenKind.BangEq ? TrueCondition : FalseCondition;
+            } else if (ka == ZeroInt && kb == ZeroInt) {
+                kind = inst.TokenOp == TokenKind.EqEq ? TrueCondition : FalseCondition;
             }
         } else if (inst.Op == MirOp.Unary && inst.TokenOp == TokenKind.Bang) {
             if (this.Get(a) == TrueCondition) { kind = FalseCondition; }

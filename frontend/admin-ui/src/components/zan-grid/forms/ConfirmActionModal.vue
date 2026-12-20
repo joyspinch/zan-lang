@@ -9,6 +9,12 @@ import { request } from '@/service/request';
 import { useShellStore } from '@/store/modules/shell';
 import SvgIcon from '@/components/custom/svg-icon.vue';
 import ShowDataAlert from './ShowDataAlert.vue';
+import {
+  buildConfirmActionPayload,
+  isMathGuardAnswerValid,
+  isSessionSwitchPayload,
+  resolveConfirmActionTarget
+} from './confirm-action-helpers';
 
 interface Props {
   apiObj: string;
@@ -64,11 +70,9 @@ const confirmText = computed(
         : `确认对所选 ${props.chooseRow.length || 1} 条数据执行「${props.title}」吗？`)
 );
 
-const isAnswerCorrect = computed(() => {
-  if (!requireDangerGuard.value) return true;
-  const value = answer.value.trim();
-  return /^\d+$/.test(value) && Number(value) === mathQuestion.value.correctAnswer;
-});
+const isAnswerCorrect = computed(() =>
+  isMathGuardAnswerValid(answer.value, mathQuestion.value.correctAnswer, requireDangerGuard.value)
+);
 
 const canConfirm = computed(() => {
   if (!props.apiObj) return false;
@@ -83,68 +87,21 @@ function generateMathQuestion() {
   answer.value = '';
 }
 
-function interpolateTemplate(template: string, row: Record<string, any> = {}) {
-  return template.replace(/\{([^}]+)\}/g, (_, key: string) => {
-    const val = row[key.trim()];
-    return val === undefined || val === null ? '' : String(val);
-  });
-}
-
-function parseArgsTemplate(template: string, row: Record<string, any> = {}): Record<string, string> {
-  const out: Record<string, string> = {};
-  const resolved = interpolateTemplate(template, row).trim();
-  if (!resolved) return out;
-  new URLSearchParams(resolved).forEach((v, k) => {
-    out[k] = v;
-  });
-  return out;
-}
-
-function buildPayload() {
-  const firstRow = props.chooseRow[0] || {};
-  const ids = props.chooseRow
-    .map(row => row?.id ?? row?.ID ?? row?.Id ?? row?.[props.innerKey])
-    .filter(v => v !== undefined && v !== null && String(v).trim() !== '')
-    .map(v => String(v));
-
-  const presetPayload =
-    props.data?.payload && typeof props.data.payload === 'object' ? { ...props.data.payload } : {};
-  const templateArgs = props.data?.argsTemplate ? parseArgsTemplate(String(props.data.argsTemplate), firstRow) : {};
-
-  const body: Record<string, any> = {
-    ...shellStore.contextParams,
-    ...(props.params || {}),
-    ...presetPayload,
-    ...templateArgs
-  };
-
-  if (ids.length > 0) {
-    body.ids = ids.join(',');
-    if (ids.length === 1 && body.id === undefined) {
-      body.id = ids[0];
-    }
-    body.data = props.chooseRow;
-  }
-
-  return body;
-}
-
 async function handleConfirm() {
   if (!canConfirm.value || submitting.value) return;
 
   try {
     submitting.value = true;
-    const rawTarget = String(
-      props.data?.actionUrl ||
-        props.data?.ActionUrl ||
-        props.data?.deleteUrl ||
-        props.data?.DeleteUrl ||
-        props.data?.url ||
-        (normalizedAction.value === 'delete' ? 'batch' : normalizedAction.value)
-    ).trim();
+    const rawTarget = resolveConfirmActionTarget(props.data, normalizedAction.value);
     const targetUrl = resolveCrudActionUrl(props.apiObj, rawTarget);
     const method = String(props.data?.method || 'post').trim().toLowerCase();
-    const payload = buildPayload();
+    const payload = buildConfirmActionPayload({
+      chooseRow: props.chooseRow,
+      innerKey: props.innerKey,
+      data: props.data,
+      params: props.params,
+      contextParams: shellStore.contextParams
+    });
 
     const response =
       method === 'get'
@@ -152,14 +109,8 @@ async function handleConfirm() {
         : await postDataAsync(props.local, targetUrl, payload);
 
     if (!response?.error) {
-      const payloadData =
-        response?.data && typeof response.data === 'object' ? (response.data as Record<string, any>) : null;
-      const isSessionSwitch = Boolean(
-        payloadData &&
-          ((typeof payloadData.token === 'string' && payloadData.token.trim().length > 0) ||
-            payloadData.activeTenantId !== undefined)
-      );
-      if (isSessionSwitch && payloadData) {
+      const payloadData: unknown = response?.data;
+      if (isSessionSwitchPayload(payloadData)) {
         const switchMsg = payloadData.companyName
           ? `已切换至：${String(payloadData.companyName)}`
           : '租户会话已切换';

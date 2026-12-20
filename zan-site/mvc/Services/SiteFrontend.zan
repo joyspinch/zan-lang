@@ -1,0 +1,106 @@
+using System;
+using System.IO;
+using Zan.Mvc.Core;
+using Zan.Web;
+
+namespace Zan.Site.Services;
+
+// 公开前台静态资源直挂服务（单轨架构）：
+// 将构建后的官网前端产物（默认 Cfg.Server.staticDir / ZAN_FRONTEND_DIR）直接挂在根路径 /，
+// 所有动态数据统一走 Zan.Mvc 的 /api/v1/* JSON 接口；管理后台由 Boot.MountAdminSpa 挂在 /ui。
+public class SiteFrontend {
+    [DllImport("crt")]
+    static extern string getenv(string name);
+
+    private static string frontendDir = "";
+
+    private static string ResolveDir() {
+        if (frontendDir.Length > 0) { return frontendDir; }
+        string envDir = getenv("ZAN_FRONTEND_DIR");
+        if (envDir != null && envDir.Trim().Length > 0 && Directory.Exists(envDir.Trim())) {
+            frontendDir = envDir.Trim();
+            return frontendDir;
+        }
+        if (Cfg.Server != null && Cfg.Server.staticDir != null && Cfg.Server.staticDir.Length > 0) {
+            frontendDir = Cfg.Server.staticDir;
+            return frontendDir;
+        }
+        frontendDir = "../../build/zan-site";
+        return frontendDir;
+    }
+
+    private static bool IsReservedPrefix(string path, string prefix) {
+        if (!path.StartsWith(prefix)) { return false; }
+        int n = prefix.Length;
+        return path.Length == n || path[n] == '/';
+    }
+
+    private static bool IsBackendPath(string path) {
+        string spaUrl = Boot.SpaUrl();
+        if (spaUrl.Length > 1 && IsReservedPrefix(path, spaUrl)) { return true; }
+        if (IsReservedPrefix(path, "/api")
+            || IsReservedPrefix(path, "/admin")
+            || IsReservedPrefix(path, "/static")
+            || IsReservedPrefix(path, "/.well-known")) {
+            return true;
+        }
+        return path == "/health" || path == "/healthz"
+            || path == "/login" || path == "/register" || path == "/forgot"
+            || path == "/sitemap.xml" || path == "/robots.txt" || path == "/llms.txt";
+    }
+
+    public static bool Serve(HttpContext ctx) {
+        if (ctx == null) { return true; }
+        string method = ctx.Method();
+        if (method != "GET" && method != "HEAD") { return true; }
+
+        string path = ctx.Path();
+        if (path == null || path.Length == 0) { path = "/"; }
+        if (IsBackendPath(path)) { return true; }
+
+        /* 兼容旧英文路径 /en -> / */
+        if (path == "/en" || path.StartsWith("/en/")) {
+            string target = path.Length <= 3 ? "/" : path.Substring(3);
+            if (!target.StartsWith("/")) { target = "/" + target; }
+            string qs = ctx.Request() != null && ctx.Request().queryString != null ? ctx.Request().queryString : "";
+            if (qs.Length > 0) { target = target + "?" + qs; }
+            ctx.Status(301, "Moved Permanently");
+            ctx.SetHeader("Location", target);
+            ctx.Text("");
+            return false;
+        }
+
+        string root = ResolveDir();
+        if (root.Length == 0 || !Directory.Exists(root)) { return true; }
+
+        string rel = path == "/" ? "index.html" : path.Substring(1);
+        if (rel.EndsWith("/")) {
+            rel = rel + "index.html";
+        }
+        if (!StaticFiles.IsSafe(rel)) {
+            ctx.Status(404, "Not Found").Text("not found");
+            return false;
+        }
+
+        string full = Directory.ReadPath(root + "/" + rel);
+        if (File.Exists(full) || File.EmbedExists(full)) {
+            int maxAge = rel.EndsWith(".html") ? 0 : Cfg.Server.staticMaxAge;
+            return StaticFiles.ServeFile(ctx, rel, root, "/", maxAge);
+        }
+
+        /* 目录路径无尾斜杠时重定向补全斜杠（如 /packages -> /packages/） */
+        string dirIndex = rel + "/index.html";
+        if (StaticFiles.IsSafe(dirIndex)) {
+            string fullIdx = Directory.ReadPath(root + "/" + dirIndex);
+            if (File.Exists(fullIdx) || File.EmbedExists(fullIdx)) {
+                string target = path + "/";
+                string qs = ctx.Request() != null && ctx.Request().queryString != null ? ctx.Request().queryString : "";
+                if (qs.Length > 0) { target = target + "?" + qs; }
+                ctx.Redirect(target);
+                return false;
+            }
+        }
+
+        return true;
+    }
+}

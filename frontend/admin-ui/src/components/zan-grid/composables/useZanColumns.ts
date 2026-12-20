@@ -8,6 +8,11 @@ import {
   formatCellValue, resolveColumnAggFormula, resolveColumnAggFunc, resolveColumnComponentType, resolveColumnValueType
 } from '../column-helpers';
 import {
+  computeAutoActionColumnWidth,
+  isColumnEditableByType,
+  resolveColumnBaseWidth
+} from './columns-helpers';
+import {
   ActionButtonsCell,
   DictCell,
   IconCell,
@@ -43,12 +48,12 @@ export function useZanColumns(options: ColumnOptions) {
         const columnDef: ColumnDef = {
           field,
           header: column.headerName || column.label || field,
-          width: column.width || (column.flex ? Math.max(120, Number(column.flex) * 120) : 140),
+          width: resolveColumnBaseWidth(column),
           pinned: column.pinned,
           hide: defaultHiddenFields.value.has(field),
           sortable: column.sortable !== false,
           filterable: column.filter !== '' && column.filter !== false,
-          editable: Boolean(column.editable) && !['button', 'image', 'media-info', 'media', 'tag', 'tags', 'progress', 'switch', 'boolean', 'bool'].includes(type),
+          editable: isColumnEditableByType(column.editable, type),
           type: valueType,
           sparkline: column.sparkline,
           conditionalFormat: column.conditionalFormat,
@@ -154,21 +159,7 @@ export function useZanColumns(options: ColumnOptions) {
     const hasExplicitActionCol = dynamicColumns.some(col => col.cellRenderer === ActionButtonsCell);
     if (!hasExplicitActionCol && autoRowActions.value.length > 0) {
       const actionList = autoRowActions.value;
-      const primaryButtons = actionList.slice(0, 2);
-      const estimateLabelPx = (label: string) => {
-        let px = 8;
-        for (const ch of label) {
-          px += /[\u4e00-\u9fa5]/.test(ch) ? 12.5 : 7.2;
-        }
-        return px;
-      };
-      const primaryWidth = primaryButtons.reduce(
-        (sum, btn) => sum + estimateLabelPx(String(btn?.Name || btn?.name || btn?.Action || '操作')),
-        0
-      );
-      const overflowWidth = actionList.length > 2 ? 52 : 0;
-      const gapsWidth = Math.max(0, primaryButtons.length + (actionList.length > 2 ? 1 : 0) - 1) * 8;
-      const actionColWidth = Math.max(92, Math.min(280, Math.ceil(primaryWidth + overflowWidth + gapsWidth + 28)));
+      const actionColWidth = computeAutoActionColumnWidth(actionList);
       dynamicColumns.push({
         field: actionField,
         header: '操作',

@@ -45,9 +45,9 @@ static class IoGate {
         return w >= g + (nint)G_WAITERS && w < g + (nint)G_WAITERS + (nint)((long)GATE_POOL_N * (long)W_SIZE);
     }
 
-    // 取一个等待节点：先用内嵌池，池空才回落堆分配（并发度超过 GATE_POOL_N 时）。
+    // 仅从内嵌池取一个等待节点；池空返回 0，由调用方先解锁再做堆分配。
     // 调用方持门锁。空闲链的"下一跳"存放在空闲节点自己的 W_NEXT 域（-1 收尾）。
-    static nint WaiterTake(nint g) {
+    static nint WaiterTakeInlineLocked(nint g) {
         long idx = NativeMemory.AsRef<long>((g) + (nint)(G_POOL_FREE));
         if (idx >= 0L && idx < (long)GATE_POOL_N) {
             nint w = g + (nint)G_WAITERS + (nint)(idx * (long)W_SIZE);
@@ -56,14 +56,15 @@ static class IoGate {
             IoPlat.CMemset(w, 0, W_SIZE);
             return w;
         }
-        return IoPlat.CCalloc(1UL, W_SIZE);
+        return (nint)0;
     }
 
-    // 归还等待节点：内嵌节点清零后回池，堆节点才 CFree。调用方持门锁。
-    static void WaiterPut(nint g, nint w) {
+    // 归还等待节点：内嵌节点清零后回池，堆节点挂入 freeList 待解锁后统一 CFree。调用方持门锁。
+    static void WaiterPutLocked(nint g, nint w, ref nint freeList) {
         if (w == (nint)0) return;
         if (!WaiterIsInline(g, w)) {
-            IoPlat.CFree(w);
+            NativeMemory.AsRef<nint>(w + (nint)W_NEXT) = freeList;
+            freeList = w;
             return;
         }
         long idx = (long)((w - (g + (nint)G_WAITERS)) / (nint)((long)W_SIZE));
@@ -72,6 +73,14 @@ static class IoGate {
         long head = NativeMemory.AsRef<long>((g) + (nint)(G_POOL_FREE));
         NativeMemory.AsRef<long>(w + (nint)(W_NEXT)) = head;
         NativeMemory.AsRef<long>((g) + (nint)(G_POOL_FREE)) = idx;
+    }
+
+    static void FreeWaiterList(nint list) {
+        while (list != (nint)0) {
+            nint next = NativeMemory.AsRef<nint>(list + (nint)W_NEXT);
+            IoPlat.CFree(list);
+            list = next;
+        }
     }
 
     static void Destroy(nint g) {
@@ -120,7 +129,7 @@ static class IoGate {
         return NativeMemory.AsRef<nint>((w) + (nint)(W_GATE)) == g ? w : (nint)0;
     }
 
-    static void Retire(nint g, nint w) {
+    static void Retire(nint g, nint w, ref nint freeList) {
         if (NativeMemory.AsRef<int>((w) + (nint)(W_COMPLETED)) == 0 ||
             NativeMemory.AsRef<int>((w) + (nint)(W_PARKED)) == 0 ||
             NativeMemory.AsRef<int>((w) + (nint)(W_TIMER_DONE)) == 0 ||
@@ -130,17 +139,17 @@ static class IoGate {
             NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) = NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) - 1;
         }
         NativeMemory.AsRef<nint>((w) + (nint)(W_GATE)) = (nint)0;
-        WaiterPut(g, w);
+        WaiterPutLocked(g, w, ref freeList);
     }
 
-    static void Complete(nint g, nint w, ref nint ready) {
+    static void Complete(nint g, nint w, ref nint ready, ref nint freeList) {
         NativeMemory.AsRef<int>((w) + (nint)(W_COMPLETED)) = 1;
         if (NativeMemory.AsRef<int>((w) + (nint)(W_PARKED)) != 0) {
             NativeMemory.AsRef<int>((w) + (nint)(W_DISPATCHING)) = 1;
             NativeMemory.AsRef<nint>((w) + (nint)(W_NEXT)) = ready;
             ready = w;
         } else {
-            Retire(g, w);
+            Retire(g, w, ref freeList);
         }
     }
 
@@ -151,6 +160,7 @@ static class IoGate {
             nint frame = NativeMemory.AsRef<nint>((w) + (nint)(W_FRAME));
             nint step = NativeMemory.AsRef<nint>((w) + (nint)(W_STEP));
             long cancelId = 0L;
+            nint freeList = (nint)0;
             Lock(g);
             if (NativeMemory.AsRef<int>((w) + (nint)(W_TIMER_DONE)) == 0) {
                 long tid = NativeMemory.AsRef<long>((w) + (nint)(W_TIMER_ID));
@@ -163,16 +173,19 @@ static class IoGate {
             // the cancellation attempt finishes, even across the unlock.
             if (cancelId == 0L) {
                 NativeMemory.AsRef<int>(w + (nint)W_DISPATCHING) = 0;
-                Retire(g, w);
+                Retire(g, w, ref freeList);
             }
             Unlock(g);
+            FreeWaiterList(freeList);
             if (cancelId != 0L) {
                 int cancelled = TimerCancelCtx(cancelId);
+                freeList = (nint)0;
                 Lock(g);
                 NativeMemory.AsRef<int>(w + (nint)W_DISPATCHING) = 0;
                 if (cancelled != 0) NativeMemory.AsRef<int>((w) + (nint)(W_TIMER_DONE)) = 1;
-                Retire(g, w);
+                Retire(g, w, ref freeList);
                 Unlock(g);
+                FreeWaiterList(freeList);
             }
             IoPlat.WakeCo(frame, step);
         }
@@ -199,20 +212,35 @@ static class IoGate {
         nint g = (nint)handle;
         if (g == (nint)0) return 0L;
         Lock(g);
-        if (NativeMemory.AsRef<int>((g) + (nint)(G_CLOSED)) != 0) {
+        if (NativeMemory.AsRef<int>((g) + (nint)(G_CLOSED)) != 0 ||
+            NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) >= 2147483647) {
             Unlock(g);
             return 0L;
         }
-        nint w = WaiterTake(g);
+        nint w = WaiterTakeInlineLocked(g);
+        bool refAdded = false;
         if (w == (nint)0) {
+            NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) = NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) + 1;
+            refAdded = true;
             Unlock(g);
-            return 0L;
+            w = IoPlat.CCalloc(1UL, W_SIZE);
+            Lock(g);
+            if (w == (nint)0 || NativeMemory.AsRef<int>((g) + (nint)(G_CLOSED)) != 0) {
+                int rc = NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) - 1;
+                NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) = rc;
+                Unlock(g);
+                if (w != (nint)0) IoPlat.CFree(w);
+                if (rc == 0) Destroy(g);
+                return 0L;
+            }
         }
         NativeMemory.AsRef<nint>((w) + (nint)(W_GATE)) = g;
         long ticket = (long)w;
         NativeMemory.AsRef<long>((w) + (nint)(W_TICKET)) = ticket;
         NativeMemory.AsRef<int>((w) + (nint)(W_TIMER_DONE)) = timed != 0 ? 0 : 1;
-        NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) = NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) + 1;
+        if (!refAdded) {
+            NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) = NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) + 1;
+        }
         long surplus = NativeMemory.AsRef<long>((g) + (nint)(G_SURPLUS));
         if (surplus > 0L) {
             NativeMemory.AsRef<long>((g) + (nint)(G_SURPLUS)) = surplus - 1L;
@@ -271,10 +299,12 @@ static class IoGate {
             }
             Unlock(g);
             if (cancelNow && TimerCancelCtx(tid) != 0) {
+                nint freeList = (nint)0;
                 Lock(g);
                 NativeMemory.AsRef<int>((w) + (nint)(W_TIMER_DONE)) = 1;
-                Retire(g, w);
+                Retire(g, w, ref freeList);
                 Unlock(g);
+                FreeWaiterList(freeList);
             }
         }
         return ticket;
@@ -288,6 +318,7 @@ static class IoGate {
             return;
         }
         long cancelId = 0L;
+        nint freeList = (nint)0;
         Lock(g);
         nint w = Record(g, ticket);
         if (w == (nint)0 || NativeMemory.AsRef<int>((w) + (nint)(W_PARKED)) != 0) {
@@ -307,17 +338,20 @@ static class IoGate {
                 NativeMemory.AsRef<long>((w) + (nint)(W_TIMER_ID)) = 0L;
             }
         }
-        if (completed != 0 && cancelId == 0L) Retire(g, w);
+        if (completed != 0 && cancelId == 0L) Retire(g, w, ref freeList);
         bool destroy = NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) == 0;
         Unlock(g);
+        FreeWaiterList(freeList);
         if (cancelId != 0L) {
             int cancelled = TimerCancelCtx(cancelId);
+            freeList = (nint)0;
             Lock(g);
             NativeMemory.AsRef<int>(w + (nint)W_DISPATCHING) = 0;
             if (cancelled != 0) NativeMemory.AsRef<int>((w) + (nint)(W_TIMER_DONE)) = 1;
-            Retire(g, w);
+            Retire(g, w, ref freeList);
             destroy = NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) == 0;
             Unlock(g);
+            FreeWaiterList(freeList);
         }
         if (destroy) Destroy(g);
         if (completed != 0) IoPlat.WakeCo(frame, step);
@@ -339,11 +373,27 @@ static class IoGate {
             IoPlat.WakeCo(frame, step);
             return;
         }
-        nint w = WaiterTake(g);
+        nint w = WaiterTakeInlineLocked(g);
         if (w == (nint)0) {
+            NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) = NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) + 1;
             Unlock(g);
-            IoPlat.WakeCo(frame, step);
-            return;
+            w = IoPlat.CCalloc(1UL, W_SIZE);
+            Lock(g);
+            closed = NativeMemory.AsRef<int>((g) + (nint)(G_CLOSED));
+            surplus = NativeMemory.AsRef<long>((g) + (nint)(G_SURPLUS));
+            if (w == (nint)0 || closed != 0 || surplus > 0L) {
+                if (closed == 0 && surplus > 0L) {
+                    NativeMemory.AsRef<long>((g) + (nint)(G_SURPLUS)) = surplus - 1L;
+                }
+                int rc = NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) - 1;
+                NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) = rc;
+                Unlock(g);
+                if (w != (nint)0) IoPlat.CFree(w);
+                if (rc == 0) Destroy(g);
+                IoPlat.WakeCo(frame, step);
+                return;
+            }
+            NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) = NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) - 1;
         }
         NativeMemory.AsRef<nint>((w) + (nint)(W_FRAME)) = frame;
         NativeMemory.AsRef<nint>((w) + (nint)(W_STEP)) = step;
@@ -357,6 +407,7 @@ static class IoGate {
         nint g = (nint)handle;
         if (g == (nint)0) return;
         nint ready = (nint)0;
+        nint freeList = (nint)0;
         Lock(g);
         if (NativeMemory.AsRef<int>((g) + (nint)(G_CLOSED)) != 0) {
             Unlock(g);
@@ -365,13 +416,16 @@ static class IoGate {
         NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) = NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) + 1;
         nint head = NativeMemory.AsRef<nint>((g) + (nint)(G_HEAD));
         if (head == (nint)0) {
-            NativeMemory.AsRef<long>((g) + (nint)(G_SURPLUS)) = NativeMemory.AsRef<long>((g) + (nint)(G_SURPLUS)) + 1L;
+            long curSurplus = NativeMemory.AsRef<long>((g) + (nint)(G_SURPLUS));
+            if (curSurplus < 0x7FFFFFFFFFFFFFFFL) {
+                NativeMemory.AsRef<long>((g) + (nint)(G_SURPLUS)) = curSurplus + 1L;
+            }
         } else {
             for (;;) {
                 nint w = NativeMemory.AsRef<nint>((g) + (nint)(G_HEAD));
                 nint next = NativeMemory.AsRef<nint>((w) + (nint)(W_NEXT));
                 NativeMemory.AsRef<nint>((g) + (nint)(G_HEAD)) = next;
-                Complete(g, w, ref ready);
+                Complete(g, w, ref ready, ref freeList);
                 if (!all || next == (nint)0) break;
             }
             if (NativeMemory.AsRef<nint>((g) + (nint)(G_HEAD)) == (nint)0) {
@@ -379,6 +433,7 @@ static class IoGate {
             }
         }
         Unlock(g);
+        FreeWaiterList(freeList);
         Dispatch(g, ready);
         Release(g);
     }
@@ -398,6 +453,7 @@ static class IoGate {
         nint g = (nint)handle;
         if (g == (nint)0) return;
         nint ready = (nint)0;
+        nint freeList = (nint)0;
         Lock(g);
         if (NativeMemory.AsRef<int>((g) + (nint)(G_CLOSED)) != 0) {
             Unlock(g);
@@ -407,11 +463,12 @@ static class IoGate {
         while (NativeMemory.AsRef<nint>((g) + (nint)(G_HEAD)) != (nint)0) {
             nint w = NativeMemory.AsRef<nint>((g) + (nint)(G_HEAD));
             NativeMemory.AsRef<nint>((g) + (nint)(G_HEAD)) = NativeMemory.AsRef<nint>((w) + (nint)(W_NEXT));
-            Complete(g, w, ref ready);
+            Complete(g, w, ref ready, ref freeList);
         }
         NativeMemory.AsRef<nint>((g) + (nint)(G_TAIL)) = (nint)0;
         NativeMemory.AsRef<long>((g) + (nint)(G_SURPLUS)) = 0L;
         Unlock(g);
+        FreeWaiterList(freeList);
         Dispatch(g, ready);
         Release(g);
     }
@@ -421,19 +478,21 @@ static class IoGate {
         nint g = (nint)handle;
         if (g == (nint)0) return;
         nint ready = (nint)0;
+        nint freeList = (nint)0;
         Lock(g);
         nint w = Record(g, ticket);
         if (w != (nint)0 && NativeMemory.AsRef<int>((w) + (nint)(W_TIMER_DONE)) == 0) {
             NativeMemory.AsRef<int>((w) + (nint)(W_TIMER_DONE)) = 1;
             if (NativeMemory.AsRef<int>((w) + (nint)(W_COMPLETED)) == 0) {
                 Remove(g, w);
-                Complete(g, w, ref ready);
+                Complete(g, w, ref ready, ref freeList);
             } else {
-                Retire(g, w);
+                Retire(g, w, ref freeList);
             }
         }
         NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) = NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) + 1;
         Unlock(g);
+        FreeWaiterList(freeList);
         Dispatch(g, ready);
         Release(g);
     }

@@ -1,46 +1,29 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
-import { NButton, NDataTable, NDescriptions, NDescriptionsItem, NEmpty, NPopconfirm, NResult, NSpace, NSpin } from 'naive-ui';
+import {
+  NButton,
+  NDataTable,
+  NDescriptions,
+  NDescriptionsItem,
+  NEmpty,
+  NPopconfirm,
+  NResult,
+  NSpace,
+  NSpin
+} from 'naive-ui';
 import { resolveCrudActionUrl } from '@/service/protocol';
 import { request } from '@/service/request';
 import { copyText } from '@/utils/clipboard';
 import { DictCell } from '../cells';
-import { indexDictColumn, type LegacySelectOption } from '../legacy-column-compat-core';
-import { resolveColumnComponentType } from '../column-helpers';
 import { normalizeSummaryCards, type SummaryCardItem } from '../protocol-normalizer';
-
-interface DetailItem {
-  label: string;
-  value: any;
-  type?: 'text' | 'dict' | 'json' | 'date' | 'code';
-  dictKey?: string;
-  option?: LegacySelectOption;
-  tone?: string;
-  span?: number;
-}
-
-interface DetailSection {
-  title?: string;
-  columns?: number;
-  items: DetailItem[];
-}
-
-interface DetailTableSpec {
-  title?: string;
-  columns: Array<{ title: string; key: string; width?: number }>;
-  rows: any[];
-  emptyText?: string;
-}
-
-interface DetailActionSpec {
-  label: string;
-  url: string;
-  method?: 'get' | 'post';
-  type?: 'default' | 'primary' | 'info' | 'success' | 'warning' | 'error';
-  confirm?: string;
-  payload?: Record<string, any>;
-  closeOnSuccess?: boolean;
-}
+import {
+  buildDetailGetParams,
+  buildDetailSections,
+  normalizeDetailTables,
+  type DetailActionSpec,
+  type DetailSection,
+  type DetailTableSpec
+} from './detail-drawer-helpers';
 
 interface Props {
   apiObj: string;
@@ -66,107 +49,9 @@ const actionBusy = ref('');
 const error = ref('');
 const remoteDetail = ref<any>(null);
 
-function formatJsonValue(value: any): string {
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
-      try {
-        return JSON.stringify(JSON.parse(trimmed), null, 2);
-      } catch {
-        return value;
-      }
-    }
-    return value;
-  }
-  try {
-    return JSON.stringify(value, null, 2);
-  } catch {
-    return String(value ?? '');
-  }
-}
-
-function isJsonLike(value: any): boolean {
-  if (value && typeof value === 'object') return true;
-  if (typeof value !== 'string') return false;
-  const t = value.trim();
-  return (t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']'));
-}
-
-function formatDateValue(value: any): string {
-  if (value === undefined || value === null || value === '') return '-';
-  const num = Number(value);
-  if (Number.isFinite(num) && num > 1_000_000_000) {
-    const ms = num < 10_000_000_000 ? num * 1000 : num;
-    return new Date(ms).toLocaleString();
-  }
-  return String(value);
-}
-
-const sections = computed<DetailSection[]>(() => {
-  const payload = remoteDetail.value ?? props.chooseRow?.[0] ?? null;
-  if (!payload || typeof payload !== 'object') return [];
-
-  if (Array.isArray(payload.sections)) {
-    return payload.sections.map((sec: any) => ({
-      title: sec.title || '',
-      columns: Number(sec.columns) || 2,
-      items: Array.isArray(sec.items) ? sec.items : []
-    }));
-  }
-
-  const seen = new Set<string>();
-  const items: DetailItem[] = [];
-
-  (props.columns || []).forEach((col: any) => {
-    const field = String(col?.field || col?.prop || '').trim();
-    if (!field || seen.has(field)) return;
-    const colType = resolveColumnComponentType(col);
-    if (colType === 'button') return;
-    if (!(field in payload)) return;
-    seen.add(field);
-
-    const raw = payload[field];
-    const hasDict = col.context?.dict || col.dictKey || col.DictKey;
-    const dict = colType === 'dict' || hasDict || col.options || col.Options ? indexDictColumn(col) : undefined;
-    const option = dict?.byValue.get(String(raw));
-    const dictKey = colType === 'dict' ? dict?.dictKey : hasDict;
-
-    let type: DetailItem['type'] = 'text';
-    let displayValue: any = raw;
-
-    if (option || dictKey || colType === 'dict') {
-      type = 'dict';
-    } else if (colType === 'date' || colType === 'datetime') {
-      type = 'date';
-      displayValue = formatDateValue(raw);
-    } else if (isJsonLike(raw)) {
-      type = 'json';
-      displayValue = formatJsonValue(raw);
-    }
-
-    items.push({
-      label: String(col?.headerName || col?.label || field),
-      value: displayValue,
-      type,
-      dictKey, option,
-      span: type === 'json' || String(displayValue ?? '').length > 60 ? 2 : 1
-    });
-  });
-
-  Object.entries(payload).forEach(([key, raw]) => {
-    if (seen.has(key) || key.startsWith('__')) return;
-    seen.add(key);
-    const jsonLike = isJsonLike(raw);
-    items.push({
-      label: key,
-      value: jsonLike ? formatJsonValue(raw) : raw,
-      type: jsonLike ? 'json' : 'text',
-      span: jsonLike || String(raw ?? '').length > 60 ? 2 : 1
-    });
-  });
-
-  return [{ title: '', columns: 2, items }];
-});
+const sections = computed<DetailSection[]>(() =>
+  buildDetailSections(remoteDetail.value ?? props.chooseRow?.[0] ?? null, props.columns)
+);
 
 const summaryCards = computed<SummaryCardItem[]>(() => {
   const payload = remoteDetail.value;
@@ -174,25 +59,7 @@ const summaryCards = computed<SummaryCardItem[]>(() => {
   return normalizeSummaryCards(payload.summary ?? payload.Summary);
 });
 
-const detailTables = computed<DetailTableSpec[]>(() => {
-  const payload = remoteDetail.value;
-  if (!payload || typeof payload !== 'object') return [];
-  const raw = Array.isArray(payload.tables) ? payload.tables : payload.table ? [payload.table] : [];
-  return raw
-    .filter((t: any) => t && typeof t === 'object')
-    .map((t: any) => ({
-      title: t.title ? String(t.title) : undefined,
-      columns: Array.isArray(t.columns)
-        ? t.columns.map((c: any) => ({
-            title: String(c.title || c.headerName || c.label || c.key || c.field || ''),
-            key: String(c.key || c.field || c.prop || ''),
-            width: c.width ? Number(c.width) : undefined
-          }))
-        : [],
-      rows: Array.isArray(t.rows) ? t.rows : Array.isArray(t.data) ? t.data : [],
-      emptyText: t.emptyText ? String(t.emptyText) : '暂无数据'
-    }));
-});
+const detailTables = computed<DetailTableSpec[]>(() => normalizeDetailTables(remoteDetail.value));
 
 const detailActions = computed<DetailActionSpec[]>(() => {
   const payload = remoteDetail.value;
@@ -240,27 +107,6 @@ async function copyJson() {
   }
 }
 
-function buildDetailGetParams(row: Record<string, any>): Record<string, any> {
-  const params: Record<string, any> = {};
-  if (row.id !== undefined) params.id = row.id;
-  const tpl = String(props.data?.argsTemplate || props.data?.ArgsTemplate || '').trim();
-  if (tpl) {
-    tpl.split('&').forEach(pair => {
-      const idx = pair.indexOf('=');
-      if (idx <= 0) return;
-      const key = pair.slice(0, idx).trim();
-      const rawVal = pair.slice(idx + 1).trim();
-      if (!key) return;
-      const interpolated = rawVal.replace(/\{([^}]+)\}/g, (_m, field) => {
-        const v = row?.[String(field).trim()];
-        return v === undefined || v === null ? '' : String(v);
-      });
-      if (interpolated !== '') params[key] = interpolated;
-    });
-  }
-  return params;
-}
-
 async function loadRemoteDetail() {
   const detailUrl = String(props.data?.detailUrl || props.data?.DetailUrl || '').trim();
   if (!detailUrl) return;
@@ -273,7 +119,11 @@ async function loadRemoteDetail() {
     const row = props.chooseRow?.[0] || {};
     const res =
       method === 'get'
-        ? await request<Api.Common.Response<any>>({ url: targetUrl, method: 'get', params: buildDetailGetParams(row) })
+        ? await request<Api.Common.Response<any>>({
+            url: targetUrl,
+            method: 'get',
+            params: buildDetailGetParams(row, props.data?.argsTemplate || props.data?.ArgsTemplate)
+          })
         : await request<Api.Common.Response<any>>({ url: targetUrl, method: 'post', data: row });
     if (res?.error) {
       error.value = (res.error as any)?.response?.data?.msg || res.error.message || '加载详情失败';
@@ -326,8 +176,13 @@ onMounted(() => {
             :label="item.label"
             :span="item.span || 1"
           >
-            <DictCell v-if="item.type === 'dict'" :value="item.value" :dict-key="item.dictKey"
-              :option="item.option" :tone="item.tone" />
+            <DictCell
+              v-if="item.type === 'dict'"
+              :value="item.value"
+              :dict-key="item.dictKey"
+              :option="item.option"
+              :tone="item.tone"
+            />
             <pre v-else-if="item.type === 'json' || item.type === 'code'" class="detail-json">{{ item.value }}</pre>
             <span v-else class="detail-text">{{ item.value === '' || item.value == null ? '-' : item.value }}</span>
           </NDescriptionsItem>

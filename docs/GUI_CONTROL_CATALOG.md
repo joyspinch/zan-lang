@@ -16,7 +16,7 @@
 
 ## 落地实现
 
-- **合成**（原 Stage0 `zan_synth_control_catalog`，现由纯 Zan 编译器 `src/compiler/Driver/` 驱动）：编译单元含
+- **合成**（由纯 Zan 编译器 `src/compiler/Driver/` 驱动）：编译单元含
   `Gui.ControlFactory` 时，扫描全部类声明，凡 public（非 internal/private）、非抽象、
   非静态、继承链上有 `Gui.Control`、有可访问无参构造器（或未声明构造器）的类按
   类名入目录；生成 `__ZanControlCatalog.Create(kind)`（逐 kind 字符串比较）与 `Kinds()`。

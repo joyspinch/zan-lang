@@ -92,6 +92,9 @@ async function openWorkbench(t, mode, { width = 1440, size = 3, charts = [], con
   scripts.clear();
   await customers.click();
   if (config.pageType === 'form') await expect(page.locator('.dynamic-form-page')).toBeVisible();
+  else if (config.pageType === 'workflow' || config.pageType === 'canvas') await expect(page.locator('.wf-shell')).toBeVisible();
+  else if (config.pageType === 'wiki') await expect(page.locator('.wiki-space-page')).toBeVisible();
+  else if (config.pageType === 'dashboard') await expect(page.locator('.dynamic-dashboard-page')).toBeVisible();
   else if (config.pageType !== 'bi') await expect(page.locator('td[data-field=name]').first()).toHaveText('客户 1');
   return { page, reads, fixtures, departments, scripts, optionReads, writes, configurations };
 }
@@ -935,4 +938,98 @@ test('six skins update grid, chart, calendar, drawer, tree and pagination withou
   }
   assert.equal(collected.size, 5); // Compact and Porcelain share the same surface.
   assert.equal(reads.length, 1);
+});
+
+test('workflow canvas supports adding nodes from palette, editing inspector properties, and undo/redo', async t => {
+  const { page } = await openWorkbench(t, null, {
+    config: { pageType: 'workflow', scenario: 'ai-video' }
+  });
+  const nodes = page.locator('.wf-node');
+  const initialCount = await nodes.count();
+  assert.ok(initialCount > 0);
+
+  // Add a node from the left palette
+  await page.locator('.wf-palette-item').first().click();
+  await expect(nodes).toHaveCount(initialCount + 1);
+
+  // Edit node title in right inspector panel
+  const titleInput = page.locator('.wf-inspector input').first();
+  await titleInput.fill('自定义校验节点');
+  await expect(nodes.last()).toContainText('自定义校验节点');
+
+  // Undo removes the newly added node
+  await page.getByRole('button', { name: '撤销', exact: true }).click();
+  await expect(nodes).toHaveCount(initialCount);
+
+  // Redo restores it
+  await page.getByRole('button', { name: '重做', exact: true }).click();
+  await expect(nodes).toHaveCount(initialCount + 1);
+});
+
+test('wiki space page renders sanitized HTML and strips active XSS payloads', async t => {
+  const { page } = await openWorkbench(t, null, {
+    config: { pageType: 'wiki', canCreate: false, canUpdate: false, canDelete: false },
+    beforeList: async p => {
+      await p.route(url => /\/(spaces|docs|doc)$/.test(url.pathname), async route => {
+        const ep = new URL(route.request().url()).pathname.split('/').pop();
+        if (ep === 'spaces') {
+          return route.fulfill({ json: { code: 0, data: [{ id: 1, name: '研发规范', description: '内部知识库', count: 1 }] } });
+        }
+        if (ep === 'docs') {
+          return route.fulfill({ json: { code: 0, data: [{ id: 101, spaceId: 1, title: '安全基线', summary: '白名单测试', rev: 3, views: 12, status: 1, updatedBy: 'admin', updatedAt: '2026-12-19' }] } });
+        }
+        return route.fulfill({
+          json: {
+            code: 0,
+            data: {
+              id: 101,
+              spaceId: 1,
+              spaceName: '研发规范',
+              title: '安全基线',
+              rev: 3,
+              views: 13,
+              minutes: 2,
+              updatedBy: 'admin',
+              updatedAt: '2026-12-19',
+              tagList: ['安全'],
+              body: '安全正文',
+              bodyHtml: '<p style="color:red" id="x"><strong>安全正文</strong></p><script>window.__xss=1</script><svg onload="window.__xss=2"></svg><a href="javascript:alert(1)">恶意链接</a>'
+            }
+          }
+        });
+      });
+    }
+  });
+  await page.getByText('安全基线', { exact: true }).click();
+  const prose = page.locator('.wiki-prose');
+  await expect(prose).toContainText('安全正文');
+  await expect(prose.locator('script')).toHaveCount(0);
+  await expect(prose.locator('svg')).toHaveCount(0);
+  assert.equal(await prose.locator('p').first().getAttribute('style'), null);
+  assert.equal(await prose.locator('p').first().getAttribute('id'), null);
+  assert.equal(await prose.locator('a').first().getAttribute('href'), null);
+  assert.equal(await page.evaluate(() => window.__xss || 0), 0);
+});
+
+test('dynamic dashboard monitor mode renders KPI cards and refreshes cleanly', async t => {
+  let todayCalls = 0;
+  const { page } = await openWorkbench(t, null, {
+    config: { pageType: 'dashboard', mode: 'monitor', title: '实时监控中心' },
+    beforeList: async p => {
+      await p.route(url => /\/(today|snapshot|series)$/.test(url.pathname), async route => {
+        const ep = new URL(route.request().url()).pathname.split('/').pop();
+        if (ep === 'today') {
+          todayCalls += 1;
+          return route.fulfill({ json: { day: '2026-12-19', calls: 1200 + todayCalls, errors: 2, avgUs: 4200, points: [], top: [] } });
+        }
+        if (ep === 'snapshot') return route.fulfill({ json: { uptime_ms: 60000, requests: { count: 1200, errors: 2, avg_us: 4200 } } });
+        return route.fulfill({ json: { points: [] } });
+      });
+    }
+  });
+  await expect(page.locator('.dash-hero-title')).toHaveText('实时监控中心');
+  await expect.poll(() => todayCalls).toBeGreaterThanOrEqual(1);
+  const beforeRefresh = todayCalls;
+  await page.getByRole('button', { name: '查询 / 刷新' }).click();
+  await expect.poll(() => todayCalls).toBeGreaterThan(beforeRefresh);
 });

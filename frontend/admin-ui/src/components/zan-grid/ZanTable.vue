@@ -3,8 +3,6 @@ import {
   computed,
   defineAsyncComponent,
   nextTick,
-  onBeforeUnmount,
-  onMounted,
   reactive,
   ref,
   shallowRef,
@@ -13,73 +11,50 @@ import {
 import {
   NAlert,
   NButton,
-  NCheckbox,
-  NCheckboxGroup,
-  NDropdown,
-  NEmpty,
-  NForm,
-  NFormItem,
-  NInput,
-  NPagination,
-  NPopover,
   NRadioButton,
-  NRadioGroup,
-  NSkeleton,
-  NTag
+  NRadioGroup
 } from 'naive-ui';
 import { useResizeObserver } from '@vueuse/core';
-import type { ColumnDef, GridApi, GridColumnLayout, GridContextMenuContext, SortModelItem } from 'zan-grid';
+import type { GridApi, SortModelItem } from 'zan-grid';
 import { Grid } from 'zan-grid';
 import '@/styles/css/zan-grid.css';
-import { fieldAsync, getListAsync, listConfAsync } from '@/service/api/common';
-import { resolveCrudActionUrl } from '@/service/protocol';
 import { useAuthStore } from '@/store/modules/auth';
+import { tablePreferences } from './table-preferences';
+import { useZanTableCellEdits } from './composables/useZanTableCellEdits';
+import { syncServerSortParams, useZanTableData, type ZanTableConfState } from './composables/useZanTableData';
+import { useZanTableOverlays } from './composables/useZanTableOverlays';
+import { useZanTablePreferences } from './composables/useZanTablePreferences';
 import {
-  getCurrentAccountKey, getScopedLocalStorageItem, removeScopedLocalStorageItem, setScopedLocalStorageItem
-} from '@/utils/account';
-import { actionField, restoreTablePreferences, showDataColumns, tablePreferences, tableScopeKey, type TablePreferences } from './table-preferences';
+  getTabField,
+  getTabIndex,
+  replaceApiController,
+  useZanTableTabs
+} from './composables/useZanTableTabs';
+import { useZanTableTools } from './composables/useZanTableTools';
+import ZanTableColumnChooser from './table/ZanTableColumnChooser.vue';
+import ZanTableEmptyState from './table/ZanTableEmptyState.vue';
+import ZanTableFilterBar from './table/ZanTableFilterBar.vue';
+import ZanTablePagination from './table/ZanTablePagination.vue';
+import ZanTableSummaryStrip from './table/ZanTableSummaryStrip.vue';
+import ZanTableToolbar from './table/ZanTableToolbar.vue';
 import { useThemeStore } from '@/store/modules/theme';
 import { useShellStore } from '@/store/modules/shell';
-import { resolveContextChartCandidate as resolveGridContextChartCandidate } from './chart-adapter';
 import { useLayerScope } from './layer-helper';
 import { useZanColumns } from './composables/useZanColumns';
-import {
-  normalizeHeaderCharts,
-  normalizeSummaryCards,
-  normalizeTableConfResponse,
-  type ColumnPresetItem,
-  type HeaderChartSpec,
-  type LeftPanelSpec,
-  type RowSelectableRule,
-  type SummaryCardItem
+import type {
+  ColumnPresetItem,
+  HeaderChartSpec,
+  LeftPanelSpec,
+  SummaryCardItem
 } from './protocol-normalizer';
-import { getButtonType, inferColumnValueTypeFromSample } from './column-helpers';
-import {
-  SERVER_MENU_ACTION_KEY_PREFIX,
-  getServerMenuAction,
-  getServerMenuChildren,
-  isServerMenuSeparator,
-  resolveServerMenuRowRequirement,
-  useZanContextMenu
-} from './composables/useZanContextMenu';
-import {
-  filterControlValue,
-  getFilterPlaceholder,
-  getFormComponent,
-  isInstantFilterType,
-  useZanFilterBar
-} from './composables/useZanFilterBar';
-import { changedFields, createCellSaves } from './cell-edits';
-import { createPageQuery } from './page-query';
+import { useZanContextMenu } from './composables/useZanContextMenu';
+import { isInstantFilterType, useZanFilterBar } from './composables/useZanFilterBar';
 import { usePageActivity } from './composables/useVisiblePage';
 import { useZanActionDispatcher } from './composables/useZanActionDispatcher';
 import type { ZanTableFilterStrategyProvider } from './filter-strategy-storage';
-import { cloneFilterStrategyState, defaultFilterStrategyProvider } from './filter-strategy-storage';
 
 const HeaderChartStrip = defineAsyncComponent(() => import('./HeaderChartStrip.vue'));
 const LeftMasterPanel = defineAsyncComponent(() => import('./LeftMasterPanel.vue'));
-const FilterStrategyContent = defineAsyncComponent(() => import('./forms/FilterStrategyContent.vue'));
-const GridChartContent = defineAsyncComponent(() => import('./forms/GridChartContent.vue'));
 
 interface Props {
   tableName?: string;
@@ -108,6 +83,7 @@ const emit = defineEmits<{
 
 const authStore = useAuthStore();
 const shellStore = useShellStore();
+const themeStore = useThemeStore();
 const { openNaiveLayer } = useLayerScope();
 
 const gridRef = ref<GridApi | null>(null);
@@ -115,11 +91,12 @@ const formRef = ref<any>(null);
 const tableMainRef = ref<HTMLElement | null>(null);
 const pageRef = ref<HTMLElement | null>(null);
 const isPageActive = usePageActivity();
+const isUnmounted = ref(false);
 const pageWidth = ref(0);
 const tableWidth = ref(0);
 const tableHeight = ref(0);
 // Keep the last visible dimensions while KeepAlive detaches the page.
-useResizeObserver(() => isPageActive.value ? [pageRef.value, tableMainRef.value] : [], entries => {
+useResizeObserver(() => (isPageActive.value ? [pageRef.value, tableMainRef.value] : []), entries => {
   for (const { target, contentRect } of entries) {
     if (target === pageRef.value) pageWidth.value = contentRect.width;
     if (target === tableMainRef.value) {
@@ -129,35 +106,19 @@ useResizeObserver(() => isPageActive.value ? [pageRef.value, tableMainRef.value]
   }
 });
 const narrowPanel = computed(() => pageWidth.value < 840);
+const compact = computed(() => tableWidth.value < 700);
+const visibleFilterCount = computed(() => (compact.value ? 1 : tableWidth.value < 1040 ? 2 : 3));
 
-const loading = ref(false);
 const rows = shallowRef<any[]>([]);
-const inferredColumnTypes = shallowRef<Record<string, ColumnDef['type']>>({});
-const total = ref(0);
 const currentPage = ref(1);
 const searchExpanded = ref(false);
-const listError = ref('');
-const filteredResult = ref(false);
-const pending = ref(false);
-const compact = computed(() => tableWidth.value < 700);
-const visibleFilterCount = computed(() => compact.value ? 1 : tableWidth.value < 1040 ? 2 : 3);
-const tabs = ref<any[]>([]);
-const tabMode = ref<'pages' | 'tags'>('tags');
 const activeApiObj = ref('');
-const activePageTab = ref('');
 const tools = ref<any[]>([]);
 const menuItems = ref<any[] | Record<string, any[]>>([]);
 const summaryCards = ref<SummaryCardItem[]>([]);
 const columnPresets = ref<ColumnPresetItem[]>([]);
-const columnSearch = ref('');
-const preferences = shallowRef<TablePreferences>({});
-const layoutScope = ref('');
-const layoutSaved = ref(true);
-let accountKey = '';
 const memoryScope = `temporary-${Date.now()}-${Math.random()}`;
 const headerCharts = ref<HeaderChartSpec[]>([]);
-let configuredSummary: SummaryCardItem[] = [];
-let configuredCharts: HeaderChartSpec[] = [];
 const formItems = ref<any[]>([]);
 const rightFormItems = ref<any[]>([]);
 const columnConfigs = ref<any[]>([]);
@@ -165,32 +126,22 @@ const defaultHiddenFields = shallowRef(new Set<string>());
 const leftPanel = ref<LeftPanelSpec | null>(null);
 const leftPanelRef = ref<InstanceType<typeof LeftMasterPanel> | null>(null);
 const leftPanelSelectedValue = ref<string | number | null>(null);
-const columnPopoverVisible = ref(false);
 
 const params = reactive<Record<string, any>>({});
-const conf = reactive({
+const conf = reactive<ZanTableConfState>({
   showPages: true,
   pageSize: 20,
   pageSizes: '10,20,50,100',
-  rowHeight: undefined as number | undefined,
-  sharedFilterFields: [] as string[],
+  rowHeight: undefined,
+  sharedFilterFields: [],
   TreeData: false,
   Local: false,
   import: false,
   export: false,
   innerKey: 'id',
   innerName: '标题',
-  selectableWhen: null as RowSelectableRule | null
+  selectableWhen: null
 });
-
-type ListQuery = { apiObj: string; data: Record<string, any> };
-const listQuery = createPageQuery<ListQuery>();
-let interruptedQuery: ListQuery | undefined;
-let displayedKey = '';
-const refreshError = ref('');
-let confAbortController: AbortController | null = null;
-let navSeq = 0;
-let pendingContextRefresh = false;
 
 const pageSizesArray = computed(() =>
   String(conf.pageSizes || '10,20,50,100')
@@ -199,124 +150,63 @@ const pageSizesArray = computed(() =>
     .filter(item => !Number.isNaN(item))
 );
 
-const themeStore = useThemeStore();
-const gridHeight = computed(() => tableHeight.value ? `${Math.floor(tableHeight.value)}px` : '100%');
-const visibleFilters = computed(() => searchExpanded.value ? formItems.value : formItems.value.slice(0, visibleFilterCount.value));
+const gridHeight = computed(() => (tableHeight.value ? `${Math.floor(tableHeight.value)}px` : '100%'));
+const visibleFilters = computed(() =>
+  searchExpanded.value ? formItems.value : formItems.value.slice(0, visibleFilterCount.value)
+);
 const moreFilters = computed(() => formItems.value.slice(visibleFilterCount.value));
-const hiddenFilterNames = computed(() => moreFilters.value.filter(item => {
-  const value = params[item.Field || item.field];
-  return Array.isArray(value) ? value.length > 0 : value != null && value !== '';
-}).map(item => item.Name || item.label || item.Field || item.field));
-
-const isPageTabs = computed(() => tabMode.value === 'pages');
-const activeTabKey = computed(() => (isPageTabs.value ? activePageTab.value : String(params.tab || '')));
-
-const appendApiPath = (base: string, path: string) => resolveCrudActionUrl(base, path);
-
-const splitApiObj = (apiObj: string) => {
-  const source = String(apiObj || '').trim();
-  const hashIndex = source.indexOf('#');
-  const beforeHash = hashIndex >= 0 ? source.slice(0, hashIndex) : source;
-  const hash = hashIndex >= 0 ? source.slice(hashIndex) : '';
-  const queryIndex = beforeHash.indexOf('?');
-
-  return {
-    path: queryIndex >= 0 ? beforeHash.slice(0, queryIndex) : beforeHash,
-    query: queryIndex >= 0 ? beforeHash.slice(queryIndex + 1) : '',
-    hash
-  };
-};
+const hiddenFilterNames = computed(() =>
+  moreFilters.value
+    .filter(item => {
+      const value = params[item.Field || item.field];
+      return Array.isArray(value) ? value.length > 0 : value != null && value !== '';
+    })
+    .map(item => item.Name || item.label || item.Field || item.field)
+);
 
 const getCurrentApiRoot = () => props.apiObj;
 
-const replaceApiController = (apiObj: string, controllerName: string) => {
-  const { path, query, hash } = splitApiObj(apiObj);
-  const segments = path
-    .split('/')
-    .map(segment => segment.trim())
-    .filter(Boolean);
-
-  if (segments.length === 0) return '';
-
-  segments[segments.length - 1] = String(controllerName || '').trim();
-  const nextPath = `/${segments.join('/')}`;
-  return `${nextPath}${query ? `?${query}` : ''}${hash}`;
-};
-
-const getTabIndex = (tab: any) =>
-  String(tab?.Index ?? tab?.index ?? tab?.Value ?? tab?.value ?? '').trim();
-
-const getTabField = (tab: any) =>
-  String(tab?.Field ?? tab?.field ?? '').trim() || 'tab';
-
-const activeTabField = computed(() => {
-  if (tabs.value.length === 0) return 'tab';
-  return getTabField(tabs.value[0]);
+const {
+  tabs,
+  tabMode,
+  activePageTab,
+  isPageTabs,
+  activeTabKey,
+  activeTabField,
+  activeFilterTabValue,
+  handleFilterTabChange
+} = useZanTableTabs({
+  params,
+  currentPage,
+  onRefresh: () => refresh()
 });
 
-const activeFilterTabValue = computed(() => String(params[activeTabField.value] ?? params.tab ?? ''));
-
-const handleFilterTabChange = (val: string) => {
-  const matched = tabs.value.find(item => getTabIndex(item) === val);
-  const field = matched ? getTabField(matched) : activeTabField.value;
-  params[field] = val;
-  if (field !== 'tab') {
-    params.tab = val;
-  }
-  currentPage.value = 1;
-  refresh();
-};
-
-const resolveTabMode = (data: any): 'pages' | 'tags' => {
-  const mode = String(
-    data?.Conf?.tabMode ||
-      data?.Conf?.TabMode ||
-      data?.Conf?.tabsMode ||
-      data?.Conf?.TabsMode ||
-      data?.tabMode ||
-      data?.TabMode ||
-      ''
-  ).toLowerCase();
-
-  if (['1', 'page', 'pages', 'tab', 'tabs', 'view', 'views'].includes(mode)) {
-    return 'pages';
-  }
-
-  if (['0', 'tag', 'tags', 'param', 'params', 'query', 'filter'].includes(mode)) {
-    return 'tags';
-  }
-
-  return Array.isArray(data?.Tabs) && data.Tabs.length > 0 && (!Array.isArray(data?.Columns) || data.Columns.length === 0)
-    ? 'pages'
-    : 'tags';
-};
-
-const fallbackRowIds = new WeakMap<object, string>();
-let nextFallbackRowId = 1;
-
-const resolveRowKey = (row: any, key: string) => {
-  const rowId = row?.[key] ?? row?.id ?? row?.ID;
-  if (rowId !== undefined && rowId !== null && rowId !== '') return rowId;
-  if (row && typeof row === 'object') {
-    let assigned = fallbackRowIds.get(row);
-    if (!assigned) {
-      assigned = `__row_${nextFallbackRowId++}`;
-      fallbackRowIds.set(row, assigned);
-    }
-    return assigned;
-  }
-  return String(row ?? '');
-};
-const gridRowId = computed(() => {
-  const key = conf.innerKey;
-  return (row: any) => resolveRowKey(row, key);
+const {
+  inferredColumnTypes,
+  gridRowId,
+  getRowId,
+  updateInferredColumnTypes,
+  handleSwitchChange,
+  handleRowsUpdate,
+  detachCellSaves,
+  clearInferredColumnTypes
+} = useZanTableCellEdits({
+  gridRef,
+  rows,
+  columnConfigs,
+  conf,
+  params,
+  getApiObj: () => activeApiObj.value || props.apiObj,
+  getUserId: () => authStore.userInfo.UserID,
+  getTenantId: () => shellStore.tenantId,
+  getContextRevision: () => shellStore.contextRevision,
+  isUnmounted: () => isUnmounted.value
 });
-const getRowId = (row: any) => gridRowId.value(row);
 
 const selectedRowCount = ref(0);
 
 const syncRows = (list: any[]) => {
-  cellSaves.detach();
+  detachCellSaves();
   if (selectedRowCount.value) clearSelection();
   const nextList = Array.isArray(list) ? list : [];
   rows.value = nextList;
@@ -327,161 +217,27 @@ const handleSelectionChange = (selectedRows: any[]) => {
   selectedRowCount.value = Array.isArray(selectedRows) ? selectedRows.length : 0;
 };
 
-const handleCellClick = (matchedRow: any, column: ColumnDef, event: MouseEvent) => {
-  // Grid has already applied the row-number range on mousedown.
-  if (column.kind === 'rowNumber' || column.kind === 'selection') return;
-  const target = event.target as HTMLElement | null;
-  if (target?.closest('button, a, input, select, textarea, .n-switch, .n-checkbox, .is-editing-cell')) return;
-  if (event.ctrlKey || event.metaKey) {
-    const current = getSelection();
-    const clickedKey = getRowId(matchedRow);
-    const next = current.filter(item => getRowId(item) !== clickedKey);
-    if (next.length === current.length) next.push(matchedRow);
-    gridRef.value?.setSelectedRows(next);
-    return;
-  }
-  gridRef.value?.setSelectedRows([matchedRow]);
-};
-
-const handleGridCaptureDblClick = (event: MouseEvent) => {
-  const target = event?.target as HTMLElement | null;
-  if (!target) return;
-  if (target.closest('button, a, input, select, textarea, .n-switch, .n-checkbox')) {
-    return;
-  }
-  const td = target.closest('tbody td[data-row-id]') as HTMLElement | null;
-  if (!td) return;
-  if (td.classList.contains('is-selection-cell') || td.classList.contains('is-editing-cell')) {
-    return;
-  }
-  // Do not hijack inline-editable cells
-  const fieldName = td.getAttribute('data-field') || '';
-  if (fieldName) {
-    const colCfg = columnConfigs.value.find((c: any) => (c.field || c.prop) === fieldName);
-    if (colCfg?.editable) return;
-  }
-  const defaultAction = defaultRowDblClickAction.value;
-  if (!defaultAction) return;
-  const rowId = td.getAttribute('data-row-id');
-  const sourceIdxRaw = td.getAttribute('data-source-index');
-  const sourceIdx = sourceIdxRaw !== null ? Number(sourceIdxRaw) : -1;
-  const candidate = rows.value[sourceIdx];
-  const matchedRow = candidate && String(getRowId(candidate)) === rowId
-    ? candidate
-    : rows.value.find(item => String(getRowId(item)) === rowId) ?? candidate;
-  if (!matchedRow) return;
-  openActionLayer(String(defaultAction.Action || defaultAction.action || ''), defaultAction, [matchedRow]);
-};
-
-const isToolNeedRow = (item: any) => {
-  const layerConfig = item?.LayerConfig || item?.layerConfig || {};
-  return (
-    item?.needRow === true ||
-    item?.NeedRow === true ||
-    resolveServerMenuRowRequirement(item) ||
-    layerConfig.NeedRow === true ||
-    layerConfig.needRow === true
-  );
-};
-
-const isToolDisabled = (item: any) => isToolNeedRow(item) && selectedRowCount.value === 0;
-
-// Collect unique row-level actions for the auto-synthesized right pinned "操作" column
-const autoRowActions = computed<any[]>(() => {
-  const seen = new Set<string>();
-  const collected: any[] = [];
-  const skipNames = new Set(['刷新', '全选', '-']);
-  const skipActions = new Set(['refresh', 'selectall']);
-
-  const pushCandidate = (item: any) => {
-    if (!item || typeof item !== 'object') return;
-    const name = String(item.Name || item.name || '').trim();
-    const action = String(item.Action || item.action || '').trim();
-    if (!name || skipNames.has(name) || skipActions.has(action.toLowerCase())) return;
-    if (item.Tabs && Array.isArray(item.Tabs) && item.Tabs.length > 0 && !item.Tabs.includes(activeTabKey.value)) {
-      return;
-    }
-    const mode = String(item.LayerConfig?.mode || item.layerConfig?.mode || '').toLowerCase();
-    if (mode === 'download') return;
-    const dedupeKey = `${action.toLowerCase()}::${name}`;
-    if (seen.has(dedupeKey)) return;
-    seen.add(dedupeKey);
-    collected.push(item);
-  };
-
-  // 1) Row-level tools (NeedRow=true)
-  for (const t of tools.value || []) {
-    if (isToolNeedRow(t)) pushCandidate(t);
-  }
-  // 2) Server context menu items (e.g. 查看详情, 编辑, 删除)
-  for (const m of getCurrentServerMenuItems()) {
-    if (m && !isServerMenuSeparator(m) && getServerMenuChildren(m).length === 0) {
-      pushCandidate(m);
-    }
-  }
-
-  const rankOf = (item: any) => {
-    const name = String(item.Name || item.name || '');
-    const mode = String(item.LayerConfig?.mode || item.layerConfig?.mode || '').toLowerCase();
-    if (/^编辑|修改/.test(name)) return 10;
-    if (mode === 'detail' || /详情/.test(name)) return 20;
-    if (/权限|角色|执行|日志|历史|范围/.test(name)) return 30;
-    if (/启用|禁用|重置|下线/.test(name)) return 40;
-    if (/移出|删除|移除/.test(name)) return 90;
-    return 50;
-  };
-
-  return collected.sort((a, b) => rankOf(a) - rankOf(b));
-});
-
-const defaultRowDblClickAction = computed<any | null>(() => {
-  const list = autoRowActions.value;
-  if (list.length === 0) return null;
-  const editAct = list.find(it => /^编辑|修改/.test(String(it.Name || it.name || '')));
-  if (editAct) return editAct;
-  const detailAct = list.find(
-    it =>
-      String(it.LayerConfig?.mode || it.layerConfig?.mode || '').toLowerCase() === 'detail' ||
-      /详情/.test(String(it.Name || it.name || ''))
-  );
-  return detailAct || null;
-});
-
-const visibleToolbarTools = computed<any[]>(() =>
-  (tools.value || []).filter(item => !item.Tabs || item.Tabs.length === 0 || item.Tabs.includes(activeTabKey.value))
-);
-
-// Keep row commands reachable in the overflow menu until a selection makes them relevant.
-const primaryToolbarTools = computed(() => {
-  const tools = visibleToolbarTools.value;
-  const general = tools.filter(item => !isToolNeedRow(item));
-  const selected = selectedRowCount.value ? tools.filter(isToolNeedRow) : [];
-  return [...selected, ...general].slice(0, compact.value ? 2 : 4);
+const {
+  isToolDisabled,
+  autoRowActions,
+  defaultRowDblClickAction,
+  primaryToolbarTools,
+  overflowToolbarTools,
+  overflowToolbarDropdownOptions,
+  handleOverflowToolbarSelect
+} = useZanTableTools({
+  tools,
+  activeTabKey,
+  selectedRowCount,
+  compact,
+  getCurrentServerMenuItems: () => getCurrentServerMenuItems(),
+  onAction: (action, item) => openActionLayer(action, item)
 });
 
 function clearSelection() {
   gridRef.value?.setSelectedRows([]);
   selectedRowCount.value = 0;
 }
-
-const overflowToolbarTools = computed<any[]>(() => {
-  const primarySet = new Set(primaryToolbarTools.value);
-  return visibleToolbarTools.value.filter(it => !primarySet.has(it));
-});
-
-const overflowToolbarDropdownOptions = computed(() =>
-  overflowToolbarTools.value.map((item, idx) => ({
-    key: String(idx),
-    label: item.Name || item.Action || `操作${idx + 1}`,
-    disabled: isToolDisabled(item)
-  }))
-);
-
-const handleOverflowToolbarSelect = (key: string | number) => {
-  const item = overflowToolbarTools.value[Number(key)];
-  if (!item || isToolDisabled(item)) return;
-  openActionLayer(item.Action, item);
-};
 
 function queryList(event?: KeyboardEvent) {
   if (event?.isComposing || event?.keyCode === 229) return;
@@ -499,76 +255,6 @@ function handleFilterInputClear(item: any) {
 }
 
 const getSelection = () => gridRef.value?.getSelectedRows() || [];
-const resolvedFilterStrategyProvider = computed(() => props.filterStrategyProvider || defaultFilterStrategyProvider);
-const filterStrategyTableKey = computed(() => {
-  if (resolvedFilterStrategyProvider.value === defaultFilterStrategyProvider) {
-    return JSON.stringify([accountKey || memoryScope, layoutScope.value, activeTabKey.value]);
-  }
-  // External providers own their namespace and retain the existing table key contract.
-  return [
-    String(getCurrentApiRoot() || 'unknown-api'),
-    String(props.tableName || 'zan-table'),
-    String(props.tab || activeTabKey.value || 'default-tab')
-  ].join('::');
-});
-
-const getCurrentFilterStrategyState = () => {
-  const gridState = gridRef.value?.getState();
-  return cloneFilterStrategyState({
-    filterModel: gridState?.filterModel || [],
-    advancedFilterModel: gridState?.advancedFilterModel || null
-  });
-};
-
-const resolveContextChartCandidate = (context?: GridContextMenuContext | null) =>
-  resolveGridContextChartCandidate(gridRef.value, context);
-
-const openFilterStrategyLayer = () => {
-  const tableKey = filterStrategyTableKey.value;
-  openNaiveLayer({
-    title: '过滤策略',
-    component: FilterStrategyContent,
-    componentProps: {
-      provider: resolvedFilterStrategyProvider.value,
-      tableKey,
-      currentState: getCurrentFilterStrategyState(),
-      onApplyState: (state: any) => {
-        if (tableKey !== filterStrategyTableKey.value) return;
-        gridRef.value?.setFilterModel(state?.filterModel || []);
-        gridRef.value?.setAdvancedFilterModel(state?.advancedFilterModel || null);
-      }
-    },
-    area: ['880px', '620px'],
-    maxmin: true,
-    resize: true,
-    shade: true,
-    closeBtn: true,
-    onErrorContext: { action: 'FilterStrategy' }
-  });
-};
-
-const openContextChartLayer = (context?: GridContextMenuContext | null) => {
-  const candidate = resolveContextChartCandidate(context);
-  if (!candidate) {
-    window.$message?.warning('当前上下文没有可用图表数据');
-    return;
-  }
-
-  openNaiveLayer({
-    title: '数据图表',
-    component: GridChartContent,
-    componentProps: {
-      candidate,
-      title: `${props.tableName || '列表'} 图表`
-    },
-    area: ['980px', '720px'],
-    maxmin: true,
-    resize: true,
-    shade: true,
-    closeBtn: true,
-    onErrorContext: { action: 'ContextChart' }
-  });
-};
 
 const resetQueryParams = () => {
   formRef.value?.restoreValidation?.();
@@ -577,44 +263,12 @@ const resetQueryParams = () => {
   });
 };
 
-const { getCurrentServerMenuItems, getContextActionRows, findServerMenuItemByKey, buildContextMenuItems } =
-  useZanContextMenu({
-    menuItems,
-    activeTabKey,
-    rows,
-    loading,
-    getRowId,
-    getSelection,
-    getCurrentFilterStrategyState,
-    resolveContextChartCandidate
-  });
-
 const { initFormItemOptions, clearOptionsCache, getComponentProps } = useZanFilterBar({
   items: computed(() => [...visibleFilters.value, ...rightFormItems.value]),
   isLocal: () => conf.Local
 });
 
 watch([visibleFilters, rightFormItems], initFormItemOptions, { flush: 'post' });
-
-const updateInferredColumnTypes = (list: any[]) => {
-  if (!list.length || columnConfigs.value.length === 0) return;
-  const current = inferredColumnTypes.value;
-  let next: Record<string, ColumnDef['type']> | null = null;
-
-  for (const col of columnConfigs.value) {
-    const field = String(col?.field || col?.prop || '');
-    if (!field || field in current) continue;
-    const inferred = inferColumnValueTypeFromSample(list, field);
-    if (inferred) {
-      if (!next) next = { ...current };
-      next[field] = inferred;
-    }
-  }
-
-  if (next) {
-    inferredColumnTypes.value = next;
-  }
-};
 
 const { openActionLayer } = useZanActionDispatcher({
   openNaiveLayer,
@@ -652,372 +306,160 @@ const handleToolAction = (button: any, row: any) => {
   openActionLayer(button.Action, button, [row]);
 };
 
-// updateRow synchronously emits a new snapshot. A local patch must never submit that snapshot again.
-let patchingCell = false;
-function patchCell(id: string | number, field: string, value: unknown) {
-  patchingCell = true;
-  try {
-    gridRef.value?.updateRow(id, { [field]: value });
-  } finally {
-    patchingCell = false;
-  }
-}
-
-const cellSaves = createCellSaves(patchCell);
-function saveCell(row: any, field: string, previous: unknown, value: unknown, notify = false) {
-  const api = activeApiObj.value || props.apiObj;
-  const revision = shellStore.contextRevision;
-  const tenant = shellStore.tenantId;
-  const user = authStore.userInfo.UserID;
-  const sameContext = () => revision === shellStore.contextRevision && tenant === shellStore.tenantId && user === authStore.userInfo.UserID;
-  const local = conf.Local;
-  const payload = { data: row, field, value, tab: params.tab };
-  return cellSaves.save(getRowId(row), field, previous, value, async () => {
-    if (!sameContext()) return false;
-    const res = await fieldAsync(local, api, payload);
-    // The request service already displays the server error.
-    if (!res.error && notify && !isUnmounted && sameContext()) window.$message?.success('修改成功');
-    return !res.error;
-  });
-}
-
-function handleSwitchChange(row: any, field: string, value: number) {
-  const previous = row[field];
-  patchCell(getRowId(row), field, value);
-  return saveCell(row, field, previous, value, true);
-}
-
-function handleRowsUpdate(nextRows: any[]) {
-  const before = rows.value;
-  rows.value = nextRows;
-  if (patchingCell) return;
-  updateInferredColumnTypes(nextRows);
-  for (const change of changedFields(before, nextRows, getRowId)) {
-    void saveCell(change.row, change.field, change.previous, change.value);
-  }
-}
-
 const currentPageOffset = computed(() => {
   if (!conf.showPages) return 0;
   return Math.max(0, (currentPage.value - 1) * conf.pageSize);
 });
 
 const buildColumns = useZanColumns({
-  columnConfigs, inferredColumnTypes, defaultHiddenFields, autoRowActions, handleToolAction, handleSwitchChange
+  columnConfigs,
+  inferredColumnTypes,
+  defaultHiddenFields,
+  autoRowActions,
+  handleToolAction,
+  handleSwitchChange
 });
 
-const view = computed(() => restoreTablePreferences(buildColumns.value, preferences.value));
-const columnLabels = computed(() => new Map(buildColumns.value.map(column => [column.field, column.header || column.field])));
-const columnOptions = computed(() => {
-  const search = columnSearch.value.trim().toLowerCase();
-  return view.value.layout.map(({ field, pinned }) => ({ field, pinned, label: columnLabels.value.get(field) || field }))
-    .filter(item => !search || `${item.label} ${item.field}`.toLowerCase().includes(search));
-});
-const matchingDataFields = computed(() => columnOptions.value.map(item => item.field).filter(field => field !== actionField));
-const visibleFields = computed(() => view.value.layout.filter(item => !item.hide).map(item => item.field));
-const visibleDataFields = computed(() => visibleFields.value.filter(field => field !== actionField));
-const lastVisibleField = computed(() => visibleDataFields.value.length === 1 ? visibleDataFields.value[0] : undefined);
-const activeColumnPreset = computed(() => {
-  const visible = new Set(visibleDataFields.value);
-  return columnPresets.value.find(preset => preset.fields.length === visible.size && preset.fields.every(f => visible.has(f)))?.key;
-});
+const syncServerSort = (sortModel: SortModelItem[]) => syncServerSortParams(conf, params, sortModel);
 
-function loadPreferences(api: string) {
-  accountKey = '';
-  const userId = authStore.userInfo.UserID;
-  layoutScope.value = `grid:v1:${tableScopeKey({
-    userId, tenantId: shellStore.tenantId, companyCode: shellStore.companyCode,
-    context: shellStore.contextParams, api, table: props.tableName, tab: props.tab
-  })}`;
-  preferences.value = {};
-  try {
-    if (userId) accountKey = getCurrentAccountKey();
-    if (accountKey) {
-      const stored = getScopedLocalStorageItem(layoutScope.value, accountKey);
-      const restored = restoreTablePreferences(buildColumns.value, stored);
-      preferences.value = tablePreferences(buildColumns.value, restored.layout, restored.sort);
-    }
-    layoutSaved.value = !!accountKey;
-  } catch {
-    layoutSaved.value = false;
-  }
-  syncServerSort(view.value.sort);
-  columnPopoverVisible.value = false;
-}
-
-function savePreferences(next: TablePreferences) {
-  preferences.value = next;
-  if (!accountKey) return;
-  try {
-    if (Object.keys(next).length) setScopedLocalStorageItem(layoutScope.value, next, accountKey);
-    else removeScopedLocalStorageItem(layoutScope.value, accountKey);
-    layoutSaved.value = true;
-  } catch {
-    layoutSaved.value = false;
-  }
-}
-
-function handleLayoutChange(layout: GridColumnLayout[]) {
-  savePreferences(tablePreferences(buildColumns.value, layout, view.value.sort));
-}
-
-function setVisibleColumns(values: (string | number)[]) {
-  const visible = new Set(values);
-  handleLayoutChange(view.value.layout.map(item => ({ ...item, hide: !visible.has(item.field) })));
-}
-
-function pinColumn(field: string, event: Event) {
-  const value = (event.target as HTMLSelectElement).value;
-  const pinned = value === 'left' || value === 'right' ? value : undefined;
-  handleLayoutChange(view.value.layout.map(item => item.field === field ? { ...item, pinned } : item));
-}
-
-function resetLayout() {
-  const sorted = view.value.sort.length > 0;
-  savePreferences({});
-  columnSearch.value = '';
-  if (!sorted) return;
-  gridRef.value?.applyState({ sortModel: [] });
-  syncServerSort([]);
-  if (conf.showPages) {
+const {
+  accountKey,
+  columnSearch,
+  columnPopoverVisible,
+  layoutScope,
+  layoutSaved,
+  view,
+  columnOptions,
+  matchingDataFields,
+  visibleFields,
+  lastVisibleField,
+  activeColumnPreset,
+  loadPreferences,
+  savePreferences,
+  handleLayoutChange,
+  setVisibleColumns,
+  showMatchingColumns,
+  showAllColumns,
+  pinColumn,
+  applyColumnPreset,
+  resetLayout
+} = useZanTablePreferences({
+  buildColumns,
+  columnPresets,
+  gridRef,
+  getUserId: () => authStore.userInfo.UserID,
+  getTenantId: () => shellStore.tenantId,
+  getCompanyCode: () => shellStore.companyCode,
+  getContextParams: () => shellStore.contextParams,
+  getTableName: () => props.tableName,
+  getTab: () => props.tab,
+  isShowPages: () => conf.showPages,
+  syncServerSort,
+  onResetSortReload: () => {
     currentPage.value = 1;
     getData();
   }
-}
+});
 
-watch(columnPopoverVisible, open => { if (!open) columnSearch.value = ''; });
-watch(gridRef, grid => {
-  if (grid && view.value.sort.length) grid.applyState({ sortModel: view.value.sort });
-}, { flush: 'post' });
+const {
+  loading,
+  pending,
+  total,
+  listError,
+  refreshError,
+  filteredResult,
+  resettableFields,
+  getData,
+  refresh,
+  handleLeftPanelSelect,
+  switchPageTab,
+  handlePageSizeChange
+} = useZanTableData({
+  getApiObjRoot: () => props.apiObj,
+  getPropTab: () => props.tab,
+  getTableParams: () => props.tableParams,
+  getPrefetchedConf: () => props.prefetchedConf,
+  getContextParams: () => shellStore.contextParams,
+  getContextRevision: () => shellStore.contextRevision,
+  isPageActive,
+  isUnmounted,
+  params,
+  conf,
+  activeApiObj,
+  tabs,
+  tabMode,
+  activePageTab,
+  isPageTabs,
+  activeTabField,
+  tools,
+  menuItems,
+  summaryCards,
+  columnPresets,
+  headerCharts,
+  formItems,
+  rightFormItems,
+  columnConfigs,
+  defaultHiddenFields,
+  searchExpanded,
+  leftPanel,
+  leftPanelSelectedValue,
+  rows,
+  currentPage,
+  syncRows,
+  clearOptionsCache,
+  clearInferredColumnTypes,
+  detachCellSaves,
+  loadPreferences,
+  resetQueryParams,
+  onDataChange: (res, data) => emit('dataChange', res, data),
+  onDataReload: data => emit('dataReload', data)
+});
 
-let loadingDelayTimer: ReturnType<typeof setTimeout> | null = null;
-const clearLoadingDelayTimer = () => {
-  if (loadingDelayTimer !== null) {
-    clearTimeout(loadingDelayTimer);
-    loadingDelayTimer = null;
-  }
-};
+const { getCurrentServerMenuItems, getContextActionRows, findServerMenuItemByKey, buildContextMenuItems } =
+  useZanContextMenu({
+    menuItems,
+    activeTabKey,
+    rows,
+    loading,
+    getRowId,
+    getSelection,
+    getCurrentFilterStrategyState: () => getCurrentFilterStrategyState(),
+    resolveContextChartCandidate: context => resolveContextChartCandidate(context)
+  });
 
-function cancelListRead() {
-  clearLoadingDelayTimer();
-  pending.value = false;
-  loading.value = false;
-  return listQuery.cancel();
-}
-
-function getData(force = false) {
-  const apiObj = activeApiObj.value || props.apiObj;
-  if (!apiObj || isUnmounted) return;
-  if (leftPanel.value && leftPanelSelectedValue.value == null) return;
-  const data: Record<string, any> = {
-    ...shellStore.contextParams,
-    page: currentPage.value,
-    pageSize: conf.pageSize,
-    ...params,
-    ...props.tableParams
-  };
-  for (const [key, value] of Object.entries(data)) {
-    if (value === 'NaN') data[key] = undefined;
-    else if (Array.isArray(value)) data[key] = value.join(',');
-  }
-  return readPage({ apiObj, data }, force);
-}
-
-async function readPage(input: ListQuery, force = false) {
-  if (!isPageActive.value) {
-    interruptedQuery = input;
-    return;
-  }
-  const read = listQuery.start(input, force);
-  if (!read) return;
-  pending.value = true;
-  clearLoadingDelayTimer();
-  loadingDelayTimer = setTimeout(() => {
-    loading.value = true;
-  }, 120);
-
-  try {
-    const res: any = await getListAsync(conf.Local, input.apiObj, input.data, read.signal);
-    if (read.signal.aborted) return;
-    if (res?.error) throw res.error;
-    const responseData = res?.data ?? {};
-    const data = Array.isArray(responseData)
-      ? responseData
-      : responseData.data ?? responseData.Data ?? responseData.rows ?? responseData.items ?? [];
-
-    listError.value = '';
-    refreshError.value = '';
-    displayedKey = read.key;
-    filteredResult.value = resettableFields.value.some(field => input.data[field] != null && input.data[field] !== '');
-    syncRows(data);
-    total.value = responseData.total ?? responseData.Count ?? responseData.count ?? data.length;
-    if (Array.isArray(responseData.summary) || Array.isArray(responseData.Summary)) {
-      summaryCards.value = normalizeSummaryCards(responseData.summary ?? responseData.Summary);
-    }
-    if (Array.isArray(responseData.charts) || Array.isArray(responseData.Charts)) {
-      headerCharts.value = normalizeHeaderCharts(responseData.charts ?? responseData.Charts);
-    }
-
-    emit('dataChange', res, data);
-    emit('dataReload', data);
-  } catch (error: any) {
-    if (read.signal.aborted || error?.code === 'ERR_CANCELED') return;
-    const reason = error?.response?.data?.msg || error?.message || '请检查网络后重试';
-    if (displayedKey === read.key) {
-      refreshError.value = reason;
-    } else {
-      listError.value = reason;
-      refreshError.value = '';
-      displayedKey = '';
-      syncRows([]);
-      total.value = 0;
-    }
-  } finally {
-    if (read.finish()) {
-      clearLoadingDelayTimer();
-      pending.value = false;
-      loading.value = false;
-    }
-  }
-}
-
-const refresh = () => {
-  getData();
-};
-
-const clearLocalCaches = () => {
-  displayedKey = '';
-  filteredResult.value = false;
-  listError.value = '';
-  refreshError.value = '';
-  interruptedQuery = undefined;
-  clearOptionsCache();
-  inferredColumnTypes.value = {};
-  cellSaves.detach();
-};
-
-const applyColumnPreset = (presetKey: string) => {
-  const preset = columnPresets.value.find(p => p.key === presetKey);
-  if (!preset) return;
-  handleLayoutChange(showDataColumns(view.value.layout, preset.fields));
-};
-
-const loadTableConf = async (
-  apiObj: string,
-  options: { keepTabs?: boolean; rawConf?: Record<string, any> | null; confParams?: Record<string, any> } = {}
-) => {
-  clearLocalCaches();
-  confAbortController?.abort();
-  const controller = new AbortController();
-  confAbortController = controller;
-
-  const rawConf =
-    options.rawConf ??
-    (
-      await listConfAsync(
-        apiObj,
-        { ...shellStore.contextParams, ...props.tableParams, ...(options.confParams || {}) },
-        controller.signal
-      )
-    )?.data;
-  if (isUnmounted || controller.signal.aborted) return;
-  const normalized = normalizeTableConfResponse(rawConf);
-
-  if (normalized.conf) Object.assign(conf, normalized.conf);
-  else conf.rowHeight = undefined;
-
-  if (!options.keepTabs) {
-    tabs.value = normalized.tabs;
-    tabMode.value = resolveTabMode(normalized.raw);
-  }
-
-  tools.value = normalized.tools;
-  menuItems.value = normalized.menuItems;
-  configuredSummary = normalized.summary;
-  summaryCards.value = configuredSummary;
-  columnPresets.value = normalized.columnPresets;
-  configuredCharts = normalized.charts;
-  headerCharts.value = configuredCharts;
-  leftPanel.value = normalized.leftPanel;
-  searchExpanded.value = false;
-  formItems.value = normalized.filters;
-  rightFormItems.value = normalized.filterRight;
-  columnConfigs.value = normalized.columns;
-  const preset = columnPresets.value[0];
-  const fields = new Set(preset?.fields);
-  defaultHiddenFields.value = new Set(preset
-    ? normalized.columns.map(column => column.field || column.prop).filter(field => !fields.has(field))
-    : normalized.hiddenFields);
-
-  if (!isPageTabs.value && tabs.value.length > 0) {
-    const firstTab = tabs.value[0];
-    const initialVal = props.tab || getTabIndex(firstTab);
-    const field = getTabField(firstTab);
-    params[field] = initialVal;
-    params.tab = initialVal;
-  }
-
-  loadPreferences(apiObj);
-};
-
-function resetPanelResult() {
-  cancelListRead();
-  interruptedQuery = undefined;
-  displayedKey = '';
-  currentPage.value = 1;
-  filteredResult.value = false;
-  listError.value = '';
-  refreshError.value = '';
-  summaryCards.value = configuredSummary;
-  headerCharts.value = configuredCharts;
-  syncRows([]);
-  total.value = 0;
-}
-
-const handleLeftPanelSelect = (value: string | number | null) => {
-  if (!leftPanel.value) return;
-  if (leftPanelSelectedValue.value !== value) resetPanelResult();
-  leftPanelSelectedValue.value = value;
-  if (value == null) {
-    delete params[leftPanel.value.paramField];
-    return;
-  }
-  params[leftPanel.value.paramField] = value;
-  getData(true);
-};
+const {
+  getCurrentFilterStrategyState,
+  resolveContextChartCandidate,
+  handleCellClick,
+  handleGridCaptureDblClick,
+  handleCustomContextMenuItemClick
+} = useZanTableOverlays({
+  gridRef,
+  rows,
+  columnConfigs,
+  getRowId,
+  getSelection,
+  getCurrentApiRoot,
+  getTableName: () => props.tableName,
+  getPropTab: () => props.tab,
+  getFilterStrategyProvider: () => props.filterStrategyProvider,
+  accountKey,
+  layoutScope,
+  activeTabKey,
+  memoryScope,
+  defaultRowDblClickAction,
+  openNaiveLayer,
+  getCurrentServerMenuItems: () => getCurrentServerMenuItems(),
+  findServerMenuItemByKey,
+  getContextActionRows,
+  openActionLayer,
+  refresh: () => refresh(),
+  clearColumnFilters
+});
 
 const handleLeftPanelAction = (actionItem: Record<string, any>, selectedItem?: Record<string, any>) => {
   const rowsToPass = selectedItem ? [selectedItem] : [];
   openActionLayer(String(actionItem.Action || 'Edit'), actionItem, rowsToPass, 'panel');
-};
-
-const loadTable = async (initialRawConf?: Record<string, any> | null) => {
-  if (!props.apiObj || isUnmounted) return;
-  const currentNav = ++navSeq;
-  cancelListRead();
-  resetQueryParams();
-  currentPage.value = 1;
-  activePageTab.value = '';
-  leftPanelSelectedValue.value = null;
-  leftPanel.value = null;
-  activeApiObj.value = props.apiObj;
-  syncRows([]);
-  total.value = 0;
-
-  await loadTableConf(activeApiObj.value, { rawConf: initialRawConf });
-  if (isUnmounted || currentNav !== navSeq) return;
-
-  if (isPageTabs.value && tabs.value.length > 0) {
-    const firstTabIndex = getTabIndex(tabs.value[0]);
-    activePageTab.value = firstTabIndex;
-    activeApiObj.value = appendApiPath(getCurrentApiRoot(), firstTabIndex);
-    await loadTableConf(activeApiObj.value, { keepTabs: true });
-    if (isUnmounted || currentNav !== navSeq) return;
-  }
-
-  if (!leftPanel.value) {
-    await getData();
-  }
 };
 
 function clearColumnFilters() {
@@ -1025,105 +467,11 @@ function clearColumnFilters() {
   gridRef.value?.setAdvancedFilterModel(null);
 }
 
-const handleCustomContextMenuItemClick = async (key: string, context: GridContextMenuContext) => {
-  if (key.startsWith(SERVER_MENU_ACTION_KEY_PREFIX)) {
-    const serverItem = findServerMenuItemByKey(getCurrentServerMenuItems(), key);
-    if (!serverItem) return;
-
-    const action = getServerMenuAction(serverItem);
-    const normalizedAction = action.toLowerCase();
-    const contextRows = getContextActionRows(context);
-
-    if (normalizedAction === 'refresh') {
-      refresh();
-      return;
-    }
-
-    if (normalizedAction === 'selectall') {
-      gridRef.value?.setSelectedRows(rows.value);
-      return;
-    }
-
-    openActionLayer(action, serverItem, contextRows);
-    return;
-  }
-
-  if (key === 'selectAll') {
-    gridRef.value?.setSelectedRows(rows.value);
-    return;
-  }
-
-  if (key === 'refresh') {
-    refresh();
-    return;
-  }
-
-  if (key === 'saveFilterStrategy' || key === 'applyFilterStrategy') {
-    openFilterStrategyLayer();
-    return;
-  }
-
-  if (key === 'cancelFilterStrategy') {
-    clearColumnFilters();
-    return;
-  }
-
-  if (key === 'openChart') {
-    openContextChartLayer(context);
-  }
-};
-
-const switchPageTab = async (tabIndex: string, overrideParams?: Record<string, any>) => {
-  if (!tabIndex || isUnmounted) return;
-  const currentNav = ++navSeq;
-  cancelListRead();
-  leftPanel.value = null;
-  leftPanelSelectedValue.value = null;
-  syncRows([]);
-  total.value = 0;
-
-  const sharedSet = new Set(conf.sharedFilterFields || []);
-  const preserved: Record<string, any> = {};
-  sharedSet.forEach(k => {
-    if (params[k] !== undefined && params[k] !== null && params[k] !== '') {
-      preserved[k] = params[k];
-    }
-  });
-  Object.keys(params).forEach(key => {
-    params[key] = undefined;
-  });
-  Object.assign(params, preserved, overrideParams || {});
-
-  currentPage.value = 1;
-  activePageTab.value = tabIndex;
-  activeApiObj.value = appendApiPath(getCurrentApiRoot(), tabIndex);
-  await loadTableConf(activeApiObj.value, { keepTabs: true, confParams: { ...preserved, ...(overrideParams || {}) } });
-  if (isUnmounted || currentNav !== navSeq) return;
-  if (!leftPanel.value) await getData();
-};
-
-const resettableFields = computed(() => [...formItems.value, ...rightFormItems.value]
-  .map(item => item.Field || item.field)
-  .filter(field => field && !Object.prototype.hasOwnProperty.call(props.tableParams, field)
-    && field !== leftPanel.value?.paramField && (!tabs.value.length || field !== activeTabField.value)));
-
 const reset = () => {
   formRef.value?.restoreValidation?.();
   for (const field of resettableFields.value) delete params[field];
   queryList();
 };
-
-function syncServerSort(sortModel: SortModelItem[]) {
-  if (!conf.showPages) return;
-
-  if (sortModel.length > 0) {
-    params.sortField = sortModel.map(item => item.field).join(',');
-    params.sortOrder = sortModel.map(item => item.sort).join(',');
-  } else {
-    delete params.sortField;
-    delete params.sortOrder;
-  }
-}
 
 const handleSortChange = (sortModel: SortModelItem[]) => {
   savePreferences(tablePreferences(buildColumns.value, view.value.layout, sortModel));
@@ -1141,51 +489,6 @@ const exportCurrentPage = () => {
 
   gridRef.value?.exportCsv(`${props.tableName || 'zan-table'}.csv`);
 };
-
-const handlePageSizeChange = (size: number) => {
-  conf.pageSize = size;
-  currentPage.value = 1;
-  getData();
-};
-
-let isUnmounted = false;
-
-onMounted(() => loadTable(props.prefetchedConf));
-
-watch(
-  () => shellStore.contextRevision,
-  () => {
-    if (isUnmounted || !(activeApiObj.value || props.apiObj)) return;
-    if (!isPageActive.value) {
-      pendingContextRefresh = true;
-      return;
-    }
-    loadTable();
-  }
-);
-
-watch(isPageActive, active => {
-  if (!active) {
-    // Replay only the submitted read, never a filter draft.
-    interruptedQuery = cancelListRead() ?? interruptedQuery;
-    return;
-  }
-  if (pendingContextRefresh) {
-    pendingContextRefresh = false;
-    loadTable();
-  } else if (interruptedQuery) {
-    const input = interruptedQuery;
-    interruptedQuery = undefined;
-    readPage(input);
-  }
-});
-
-onBeforeUnmount(() => {
-  isUnmounted = true;
-  cancelListRead();
-  confAbortController?.abort();
-  clearLocalCaches();
-});
 </script>
 
 <template>
@@ -1202,274 +505,162 @@ onBeforeUnmount(() => {
       @action="handleLeftPanelAction"
     />
     <div class="zan-table-container flex-1 min-w-0">
-    <div v-if="summaryCards.length && !listError" class="zan-summary">
-      <div v-for="(card, idx) in summaryCards" :key="idx" class="summary-kpi-card" :data-tone="card.tone">
-        <div class="summary-kpi-label">{{ card.label }}</div>
-        <div class="summary-kpi-value tabular-nums">
-          {{ card.value }}<span v-if="card.suffix" class="summary-kpi-suffix">{{ card.suffix }}</span>
-        </div>
-      </div>
-    </div>
+      <ZanTableSummaryStrip v-if="summaryCards.length && !listError" :cards="summaryCards" />
 
-    <HeaderChartStrip
-      v-if="headerCharts.length > 0 && !listError"
-      :charts="headerCharts"
-      :rows="rows"
-      :columns="columnConfigs"
-    />
-
-    <div v-if="formItems.length" class="zan-table-header">
-      <NForm ref="formRef" :model="params" label-placement="left" label-width="auto" :show-feedback="false" size="small" class="inline-filter-form" @submit.prevent>
-        <NFormItem
-          v-for="item in visibleFilters"
-          :key="item.Field || item.field"
-          :label="item.Name || item.label"
-          :path="item.Field || item.field"
-          class="inline-filter-item"
-        >
-          <component
-            :is="getFormComponent(item.Type || item.type)"
-            :value="filterControlValue(item, params)"
-            v-bind="getComponentProps(item)"
-            size="small"
-            :placeholder="getFilterPlaceholder(item)"
-            class="w-full min-w-0"
-            @update:value="handleFilterFieldChange(item, $event)"
-            @clear="handleFilterInputClear(item)"
-            @keydown.enter="!isInstantFilterType(item.Type || item.type) && queryList($event)"
-          />
-        </NFormItem>
-        <div class="inline-filter-actions">
-          <NButton size="small" type="primary" secondary :loading="loading" @click="queryList()">查询</NButton>
-          <NButton size="small" quaternary @click="reset">重置</NButton>
-          <NButton v-if="moreFilters.length" size="small" text :aria-expanded="searchExpanded" @click="searchExpanded = !searchExpanded">
-            {{ searchExpanded ? '收起筛选' : '更多筛选' }}
-            <span v-if="!searchExpanded && hiddenFilterNames.length">（{{ hiddenFilterNames.length }}）</span>
-            <icon-lucide-chevron-down class="ml-4px" :class="{ 'rotate-180': searchExpanded }" />
-          </NButton>
-        </div>
-      </NForm>
-      <div v-if="!searchExpanded && hiddenFilterNames.length" class="active-filters">
-        已填写的其他条件 · {{ hiddenFilterNames.join('、') }}
-      </div>
-    </div>
-
-    <div v-if="tabs.length > 0" class="zan-table-tabs">
-      <NRadioGroup v-if="isPageTabs" v-model:value="activePageTab" size="small" @update:value="switchPageTab">
-        <NRadioButton
-          v-for="item in tabs"
-          :key="getTabIndex(item)"
-          :value="getTabIndex(item)"
-          :label="item.Name || item.name"
-        />
-      </NRadioGroup>
-      <NRadioGroup v-else :value="activeFilterTabValue" size="small" @update:value="handleFilterTabChange">
-        <NRadioButton
-          v-for="(item, idx) in tabs"
-          :key="`${getTabField(item)}:${getTabIndex(item)}:${idx}`"
-          :value="getTabIndex(item)"
-          :label="item.Name || item.name"
-        />
-      </NRadioGroup>
-    </div>
-
-    <div class="zan-table-toolbar" :class="{ selecting: selectedRowCount }">
-      <div class="left-panel">
-        <NButton
-          v-for="(item, index) in primaryToolbarTools"
-          :key="`${item.Action || item.Name || index}`"
-          size="small"
-          :type="getButtonType(item.Type)"
-          :secondary="(index > 0 && item.Type === 'primary') || item.Type === 'danger'"
-          :disabled="isToolDisabled(item)"
-          :title="isToolDisabled(item) ? '请先点击或勾选至少一条记录' : undefined"
-          @click="openActionLayer(item.Action, item)"
-        >
-          {{ item.Name }}
-        </NButton>
-        <NDropdown
-          v-if="overflowToolbarTools.length > 0"
-          trigger="click"
-          :options="overflowToolbarDropdownOptions"
-          @select="handleOverflowToolbarSelect"
-        >
-          <NButton size="small" secondary>
-            更多操作 ▾
-          </NButton>
-        </NDropdown>
-        <NTag v-if="selectedRowCount > 0" size="small" :bordered="false" type="info" closable @close="clearSelection">
-          已选 {{ selectedRowCount }} 项
-        </NTag>
-      </div>
-
-      <div class="right-panel">
-        <div v-if="rightFormItems.length > 0" class="right-form">
-          <div v-for="item in rightFormItems" :key="item.Field || item.field" class="right-form-item">
-            <component
-              :is="getFormComponent(item.Type || item.type)"
-              :value="filterControlValue(item, params)"
-              v-bind="getComponentProps(item)"
-              :placeholder="item.Name || item.placeholder"
-              class="right-form-component"
-              @update:value="handleFilterFieldChange(item, $event)"
-              @clear="handleFilterInputClear(item)"
-              @keydown.enter="!isInstantFilterType(item.Type || item.type) && queryList($event)"
-            />
-          </div>
-        </div>
-
-        <NButton v-if="rightFormItems.length && !formItems.length" type="primary" secondary size="small" @click="queryList()">
-          <template #icon>
-            <SvgIcon icon="carbon:search" />
-          </template>
-          查询
-        </NButton>
-
-        <NRadioGroup
-          v-if="columnPresets.length > 0"
-          :value="activeColumnPreset"
-          size="small"
-          @update:value="val => applyColumnPreset(String(val))"
-        >
-          <NRadioButton v-for="preset in columnPresets" :key="preset.key" :value="preset.key" :label="preset.label" />
-        </NRadioGroup>
-
-        <NButton v-if="conf.export" size="small" @click="exportCurrentPage">
-          <template #icon>
-            <SvgIcon icon="mdi:download-outline" />
-          </template>
-          导出
-        </NButton>
-
-        <NButton size="small" quaternary aria-label="刷新列表" title="刷新列表" :loading="loading" @click="refresh">
-          <template #icon>
-            <SvgIcon icon="mdi:refresh" />
-          </template>
-        </NButton>
-
-        <NPopover v-model:show="columnPopoverVisible" trigger="click" placement="bottom-end">
-          <template #trigger>
-            <NButton size="small" quaternary aria-label="显示列" title="显示/隐藏列">
-              <template #icon>
-                <SvgIcon icon="mdi:view-column-outline" />
-              </template>
-            </NButton>
-          </template>
-          <div class="column-chooser" @keydown.esc.stop="columnPopoverVisible = false">
-            <div class="column-heading">
-              <strong>显示列 · {{ visibleFields.length }}/{{ view.layout.length }}</strong>
-              <NButton text size="small" type="primary" title="重置列宽、顺序、固定、显示列及排序" @click="resetLayout">
-                恢复默认布局
-              </NButton>
-            </div>
-            <NInput v-model:value="columnSearch" clearable size="small" placeholder="搜索列名或字段" />
-            <div class="column-heading">
-              <span class="column-note">{{ columnSearch.trim() ? `匹配 ${columnOptions.length} 列` : '列名与固定位置' }}</span>
-              <NButton v-if="columnSearch.trim()" text size="small" type="primary" :disabled="!matchingDataFields.length"
-                @click="handleLayoutChange(showDataColumns(view.layout, matchingDataFields))">仅显示匹配列</NButton>
-              <NButton v-else text size="small" type="primary" :disabled="visibleFields.length === view.layout.length"
-                @click="setVisibleColumns(view.layout.map(item => item.field))">显示全部</NButton>
-            </div>
-            <NCheckboxGroup class="column-options" :value="visibleFields" @update:value="setVisibleColumns">
-              <div v-for="option in columnOptions" :key="option.field" class="column-option">
-                <NCheckbox :value="option.field" :title="option.label"
-                  :disabled="lastVisibleField === option.field" :aria-disabled="lastVisibleField === option.field">
-                  {{ option.label }}
-                </NCheckbox>
-                <select :aria-label="`${option.label}固定位置`" :value="option.pinned || ''" :class="{ pinned: option.pinned }"
-                  @change="pinColumn(option.field, $event)">
-                  <option value="">不固定</option>
-                  <option value="left">左固定</option>
-                  <option value="right">右固定</option>
-                </select>
-              </div>
-              <span v-if="!columnOptions.length" class="column-note">没有匹配的列</span>
-            </NCheckboxGroup>
-            <div class="column-note" role="status">{{ layoutSaved ? '列布局与排序自动保存在此浏览器' : '无法保存，改动仅本次有效' }}</div>
-          </div>
-        </NPopover>
-      </div>
-    </div>
-
-    <NAlert v-if="refreshError" type="warning" :bordered="false" class="refresh-warning" role="alert">
-      <span>刷新失败，仍显示上次结果。{{ refreshError }}</span>
-      <NButton size="small" text type="warning" :loading="loading" @click="refresh">重新加载</NButton>
-    </NAlert>
-    <div
-      ref="tableMainRef"
-      class="zan-table-main"
-      :aria-busy="pending"
-      @dblclick.capture="handleGridCaptureDblClick"
-    >
-      <div v-if="listError" class="h-full flex-center flex-col gap-10px" role="alert">
-        <strong>列表加载失败</strong>
-        <span>{{ listError }}</span>
-        <NButton size="small" :loading="loading" @click="refresh">重新加载</NButton>
-      </div>
-      <Grid
-        v-else
-        :key="layoutScope"
-        ref="gridRef"
-        :column-layout="view.layout"
-        :get-row-id="gridRowId"
-        @column-layout-change="handleLayoutChange"
-        @cell-click="handleCellClick"
-        :columns="buildColumns"
+      <HeaderChartStrip
+        v-if="headerCharts.length > 0 && !listError"
+        :charts="headerCharts"
         :rows="rows"
-        :height="gridHeight"
-        :row-height="conf.rowHeight ?? themeStore.gridRowHeight"
-        :show-row-numbers="true"
-        :row-number-offset="currentPageOffset"
-        row-selection="multiple"
-        :toolbar="false"
-        :status-bar="false"
-        :pagination="{ enabled: false }"
-        :quick-filter-text="''"
-        :custom-context-menu-items="buildContextMenuItems"
-        custom-context-menu-mode="replace"
-        :on-custom-context-menu-item-click="handleCustomContextMenuItemClick"
-        @selection-change="handleSelectionChange"
-        @sort-change="handleSortChange"
-        @update-rows="handleRowsUpdate"
-      >
-        <template #empty>
-          <div class="table-feedback" :style="{ width: `${Math.max(0, tableWidth - 18)}px` }">
-            <div v-if="pending && !rows.length" role="status" aria-label="正在加载列表">
-              <NSkeleton v-if="loading" text :repeat="4" />
-            </div>
-            <template v-else-if="leftPanel && leftPanelSelectedValue == null">
-              <NSkeleton v-if="!leftPanelRef || leftPanelRef.loading" text :repeat="4" />
-              <NEmpty v-else size="small" :description="leftPanelRef.failed
-                ? `请重试加载${leftPanel.title || '分类'}` : `暂无可用${leftPanel.title || '分类'}`" />
-            </template>
-            <NEmpty v-else-if="!rows.length && filteredResult" size="small" description="没有符合查询条件的记录">
-              <template #extra><NButton text type="primary" @click="reset">重置查询条件</NButton></template>
-            </NEmpty>
-            <NEmpty v-else-if="rows.length" size="small" description="没有符合表头筛选的记录">
-              <template #extra><NButton text type="primary" @click="clearColumnFilters">清除列筛选</NButton></template>
-            </NEmpty>
-            <NEmpty v-else size="small" description="暂无记录" />
-          </div>
-        </template>
-      </Grid>
-    </div>
+        :columns="columnConfigs"
+      />
 
-    <div v-if="conf.showPages && !listError" class="zan-table-pagination">
-      <span class="tabular-nums">共 {{ total }} 条</span>
-      <NPagination
+      <ZanTableFilterBar
+        v-if="formItems.length"
+        ref="formRef"
+        v-model:expanded="searchExpanded"
+        :params="params"
+        :visible-filters="visibleFilters"
+        :more-filters-count="moreFilters.length"
+        :hidden-filter-names="hiddenFilterNames"
+        :loading="loading"
+        :get-component-props="getComponentProps"
+        @field-change="handleFilterFieldChange"
+        @field-clear="handleFilterInputClear"
+        @query="queryList"
+        @reset="reset"
+      />
+
+      <div v-if="tabs.length > 0" class="zan-table-tabs">
+        <NRadioGroup v-if="isPageTabs" v-model:value="activePageTab" size="small" @update:value="switchPageTab">
+          <NRadioButton
+            v-for="item in tabs"
+            :key="getTabIndex(item)"
+            :value="getTabIndex(item)"
+            :label="item.Name || item.name"
+          />
+        </NRadioGroup>
+        <NRadioGroup v-else :value="activeFilterTabValue" size="small" @update:value="handleFilterTabChange">
+          <NRadioButton
+            v-for="(item, idx) in tabs"
+            :key="`${getTabField(item)}:${getTabIndex(item)}:${idx}`"
+            :value="getTabIndex(item)"
+            :label="item.Name || item.name"
+          />
+        </NRadioGroup>
+      </div>
+
+      <ZanTableToolbar
+        :primary-tools="primaryToolbarTools"
+        :overflow-tools-count="overflowToolbarTools.length"
+        :overflow-dropdown-options="overflowToolbarDropdownOptions"
+        :selected-row-count="selectedRowCount"
+        :is-tool-disabled="isToolDisabled"
+        :right-form-items="rightFormItems"
+        :show-right-query-button="Boolean(rightFormItems.length && !formItems.length)"
+        :params="params"
+        :get-component-props="getComponentProps"
+        :column-presets="columnPresets"
+        :active-column-preset="activeColumnPreset"
+        :show-export="conf.export"
+        :loading="loading"
+        @tool-click="item => openActionLayer(item.Action, item)"
+        @overflow-select="handleOverflowToolbarSelect"
+        @clear-selection="clearSelection"
+        @field-change="handleFilterFieldChange"
+        @field-clear="handleFilterInputClear"
+        @query="queryList"
+        @apply-preset="applyColumnPreset"
+        @export-csv="exportCurrentPage"
+        @refresh="refresh"
+      >
+        <ZanTableColumnChooser
+          v-model:show="columnPopoverVisible"
+          v-model:search="columnSearch"
+          :total-columns="view.layout.length"
+          :visible-fields="visibleFields"
+          :column-options="columnOptions"
+          :matching-count="matchingDataFields.length"
+          :last-visible-field="lastVisibleField"
+          :layout-saved="layoutSaved"
+          @reset-layout="resetLayout"
+          @show-matching="showMatchingColumns"
+          @show-all="showAllColumns"
+          @set-visible="setVisibleColumns"
+          @pin-column="pinColumn"
+        />
+      </ZanTableToolbar>
+
+      <NAlert v-if="refreshError" type="warning" :bordered="false" class="refresh-warning" role="alert">
+        <span>刷新失败，仍显示上次结果。{{ refreshError }}</span>
+        <NButton size="small" text type="warning" :loading="loading" @click="refresh">重新加载</NButton>
+      </NAlert>
+      <div
+        ref="tableMainRef"
+        class="zan-table-main"
+        :aria-busy="pending"
+        @dblclick.capture="handleGridCaptureDblClick"
+      >
+        <div v-if="listError" class="h-full flex-center flex-col gap-10px" role="alert">
+          <strong>列表加载失败</strong>
+          <span>{{ listError }}</span>
+          <NButton size="small" :loading="loading" @click="refresh">重新加载</NButton>
+        </div>
+        <Grid
+          v-else
+          :key="layoutScope"
+          ref="gridRef"
+          :column-layout="view.layout"
+          :get-row-id="gridRowId"
+          :columns="buildColumns"
+          :rows="rows"
+          :height="gridHeight"
+          :row-height="conf.rowHeight ?? themeStore.gridRowHeight"
+          :show-row-numbers="true"
+          :row-number-offset="currentPageOffset"
+          row-selection="multiple"
+          :toolbar="false"
+          :status-bar="false"
+          :pagination="{ enabled: false }"
+          :quick-filter-text="''"
+          :custom-context-menu-items="buildContextMenuItems"
+          custom-context-menu-mode="replace"
+          :on-custom-context-menu-item-click="handleCustomContextMenuItemClick"
+          @column-layout-change="handleLayoutChange"
+          @cell-click="handleCellClick"
+          @selection-change="handleSelectionChange"
+          @sort-change="handleSortChange"
+          @update-rows="handleRowsUpdate"
+        >
+          <template #empty>
+            <ZanTableEmptyState
+              :table-width="tableWidth"
+              :pending="pending"
+              :loading="loading"
+              :rows-length="rows.length"
+              :left-panel="leftPanel"
+              :left-panel-selected-value="leftPanelSelectedValue"
+              :left-panel-ready="Boolean(leftPanelRef)"
+              :left-panel-loading="Boolean(leftPanelRef?.loading)"
+              :left-panel-failed="Boolean(leftPanelRef?.failed)"
+              :filtered-result="filteredResult"
+              @reset="reset"
+              @clear-column-filters="clearColumnFilters"
+            />
+          </template>
+        </Grid>
+      </div>
+
+      <ZanTablePagination
+        v-if="conf.showPages && !listError"
         v-model:page="currentPage"
-        :simple="compact"
         :page-size="conf.pageSize"
         :page-sizes="pageSizesArray"
-        :item-count="total"
-        size="small"
-        :show-size-picker="!compact"
-        :show-quick-jumper="!compact"
+        :total="total"
+        :compact="compact"
         @update:page="getData()"
         @update:page-size="handlePageSizeChange"
       />
     </div>
-  </div>
   </div>
 </template>
 
@@ -1481,54 +672,11 @@ onBeforeUnmount(() => {
   min-height: 0;
   overflow: auto;
 }
-.zan-table-header, .zan-table-tabs, .zan-table-toolbar, .zan-summary {
+.zan-table-tabs {
   flex: none;
   padding: 12px var(--zan-gutter);
   border-bottom: 1px solid var(--zan-line);
-}
-.zan-table-tabs { overflow-x: auto; }
-.zan-summary { display: flex; overflow-x: auto; padding-block: 16px; }
-.summary-kpi-card { flex: 1 0 120px; padding-inline: var(--zan-gutter); }
-.summary-kpi-card:first-child { padding-left: 0; }
-.summary-kpi-card + .summary-kpi-card { border-left: 1px solid var(--zan-line); }
-.summary-kpi-label, .summary-kpi-suffix, .active-filters { font-size: 13px; color: var(--zan-muted); }
-.summary-kpi-suffix { margin-left: 4px; font-weight: 400; }
-.summary-kpi-value { font-size: 23px; font-weight: 650; line-height: 1.35; margin-top: 4px; }
-.summary-kpi-card:first-child, .summary-kpi-card[data-tone='primary'] { color: var(--zan-accent); }
-.summary-kpi-card[data-tone='warning'] { color: rgb(var(--warning-color)); }
-.summary-kpi-card[data-tone='error'] { color: rgb(var(--error-color)); }
-.summary-kpi-card[data-tone='success'] { color: rgb(var(--success-color)); }
-.inline-filter-form, .inline-filter-actions, .zan-table-toolbar, .left-panel, .right-panel {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-.inline-filter-form { column-gap: 16px; }
-.inline-filter-item { flex: 1 1 205px; max-width: 340px; min-width: 0; }
-.inline-filter-actions { flex: none; }
-.active-filters { margin-top: 8px; }
-.zan-table-header { max-height: 38vh; overflow-y: auto; }
-.zan-table-toolbar { padding-block: 10px; }
-.zan-table-toolbar.selecting { background: var(--zan-active); }
-.left-panel, .right-panel { min-width: 0; }
-.right-panel { margin-left: auto; gap: 4px; }
-.right-panel :deep(.n-radio-group) { overflow-x: auto; max-width: 100%; }
-.right-form {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-right: 4px;
-}
-
-.right-form-item {
-  display: flex;
-  align-items: center;
-}
-
-.right-form-component {
-  width: 180px;
+  overflow-x: auto;
 }
 
 .refresh-warning { flex: none; }
@@ -1557,74 +705,5 @@ onBeforeUnmount(() => {
 .zan-table-main :deep(.zan-grid-body) {
   min-height: 0;
 }
-.table-feedback {
-  position: sticky;
-  left: 0;
-  box-sizing: border-box;
-  padding: 24px 12px;
-  white-space: normal;
-  line-height: 1.5;
-}
 
-.zan-table-pagination {
-  flex: none;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  white-space: nowrap;
-  padding: 12px var(--zan-gutter);
-  color: var(--zan-muted);
-  font-size: 13px;
-  border-top: 1px solid var(--zan-line);
-}
-@media (max-width: 700px) {
-  .zan-summary { padding-block: 10px; }
-  .summary-kpi-card { flex-basis: 96px; }
-  .summary-kpi-value { font-size: 19px; }
-  .inline-filter-item { max-width: none; flex-basis: 100%; }
-}
-
-.column-chooser {
-  width: min(310px, calc(100vw - 64px));
-  max-height: calc(100dvh - 100px);
-  overflow-y: auto;
-  display: grid;
-  gap: 12px;
-}
-.column-heading { display: flex; align-items: center; justify-content: space-between; }
-.column-options {
-  display: grid;
-  gap: 2px;
-  max-height: min(320px, 40vh);
-  overflow: auto;
-  padding: 2px;
-}
-.column-note { font-size: 12px; color: var(--zan-muted); }
-.column-option {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 6px;
-  border-radius: var(--zan-control-radius);
-}
-.column-option:hover, .column-option:focus-within { background: var(--zan-subtle); }
-.column-option :deep(.n-checkbox__label) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.column-option select {
-  background: var(--zan-surface);
-  border: 1px solid var(--zan-line);
-  border-radius: var(--zan-control-radius);
-  color: var(--zan-muted);
-  font-size: 12px;
-  padding: 3px 5px;
-  cursor: pointer;
-}
-.column-option select.pinned { color: var(--zan-accent); }
-.column-option select:focus-visible { outline: 2px solid var(--zan-accent); }
-.column-chooser > .column-note {
-  border-top: 1px solid var(--zan-line);
-  padding-top: 10px;
-}
 </style>

@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, shallowRef } from 'vue';
 import {
   NButton,
   NCard,
@@ -12,187 +11,38 @@ import {
   NRadioGroup,
   NSpace,
   NSpin,
-  NTag,
-  useMessage
+  NTag
 } from 'naive-ui';
-import { resolveCrudActionUrl } from '@/service/protocol';
-import { request } from '@/service/request';
-import { copyText } from '@/utils/clipboard';
-import { downloadUrlInPlace } from '@/utils/download';
+import { useMediaGallery, type MediaGalleryProps } from './media/useMediaGallery';
 
-interface MediaItem {
-  id: number;
-  name: string;
-  path: string;
-  url: string;
-  ext: string;
-  size: number;
-  sizeText?: string;
-  isImage?: boolean;
-  uploadedBy?: string;
-  createdAt?: string;
-}
+const props = defineProps<MediaGalleryProps>();
 
-interface Props {
-  apiObj: string;
-  conf: Record<string, any>;
-}
-
-const props = defineProps<Props>();
-const message = useMessage();
-
-const loading = ref(false);
-const uploading = ref(false);
-const dragging = ref(false);
-const keyword = ref('');
-const filterKind = ref<'all' | 'image' | 'doc' | 'other'>('all');
-const viewMode = ref<'grid' | 'list'>('grid');
-const items = shallowRef<MediaItem[]>([]);
-const fileInputRef = ref<HTMLInputElement | null>(null);
-const previewItem = ref<MediaItem | null>(null);
-
-function isVideoItem(item: MediaItem) {
-  return ['mp4', 'webm', 'ogg', 'mov'].includes(String(item.ext || '').toLowerCase());
-}
-
-function isAudioItem(item: MediaItem) {
-  return ['mp3', 'wav', 'ogg', 'm4a', 'flac'].includes(String(item.ext || '').toLowerCase());
-}
-
-function openPreview(item: MediaItem) {
-  previewItem.value = item;
-}
-
-function downloadItem(item: MediaItem) {
-  downloadUrlInPlace(item.url, item.name);
-}
-
-const title = computed(() => String(props.conf?.title || '媒体库'));
-const listUrl = computed(() => resolveCrudActionUrl(props.apiObj, String(props.conf?.listUrl || 'list')));
-const uploadUrl = computed(() => resolveCrudActionUrl(props.apiObj, String(props.conf?.uploadUrl || 'upload')));
-const deleteUrl = computed(() => resolveCrudActionUrl(props.apiObj, String(props.conf?.deleteUrl || 'delete')));
-const allowedText = computed(() => String(props.conf?.allowed || ''));
-
-const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'ico', 'bmp']);
-const DOC_EXTS = new Set(['pdf', 'txt', 'md', 'csv', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'json']);
-
-function isImageItem(item: MediaItem) {
-  if (typeof item.isImage === 'boolean') return item.isImage;
-  return IMAGE_EXTS.has(String(item.ext || '').toLowerCase());
-}
-
-function formatSize(bytes: number) {
-  if (!Number.isFinite(bytes) || bytes < 1024) return `${bytes || 0} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-const filteredItems = computed(() => {
-  const kw = keyword.value.trim().toLowerCase();
-  return items.value.filter(it => {
-    if (filterKind.value === 'image' && !isImageItem(it)) return false;
-    if (filterKind.value === 'doc' && !DOC_EXTS.has(String(it.ext || '').toLowerCase())) return false;
-    if (filterKind.value === 'other' && (isImageItem(it) || DOC_EXTS.has(String(it.ext || '').toLowerCase()))) return false;
-    if (kw && !String(it.name || '').toLowerCase().includes(kw) && !String(it.ext || '').toLowerCase().includes(kw)) {
-      return false;
-    }
-    return true;
-  });
-});
-
-async function loadMedia() {
-  loading.value = true;
-  try {
-    const { data, error } = await request({
-      url: listUrl.value,
-      method: 'POST',
-      data: { page: 1, pageSize: 200 }
-    });
-    if (!error && data) {
-      const rows = Array.isArray(data)
-        ? data
-        : Array.isArray((data as any).Data)
-          ? (data as any).Data
-          : Array.isArray((data as any).data)
-            ? (data as any).data
-            : [];
-      items.value = rows;
-    }
-  } finally {
-    loading.value = false;
-  }
-}
-
-function triggerFilePick() {
-  fileInputRef.value?.click();
-}
-
-async function uploadFiles(files: FileList | File[]) {
-  const list = Array.from(files || []);
-  if (!list.length) return;
-  uploading.value = true;
-  let okCount = 0;
-  try {
-    for (const file of list) {
-      const target = `${uploadUrl.value}?name=${encodeURIComponent(file.name)}`;
-      const { error } = await request({
-        url: target,
-        method: 'POST',
-        data: file,
-        headers: {
-          'Content-Type': file.type || 'application/octet-stream'
-        }
-      });
-      if (!error) okCount += 1;
-    }
-    if (okCount > 0) {
-      message.success(`已上传 ${okCount} 个文件`);
-      await loadMedia();
-    }
-  } finally {
-    uploading.value = false;
-    if (fileInputRef.value) fileInputRef.value.value = '';
-  }
-}
-
-function onFileChange(event: Event) {
-  const input = event.target as HTMLInputElement;
-  if (input.files?.length) {
-    uploadFiles(input.files);
-  }
-}
-
-function onDrop(event: DragEvent) {
-  dragging.value = false;
-  if (event.dataTransfer?.files?.length) {
-    uploadFiles(event.dataTransfer.files);
-  }
-}
-
-async function copyUrl(url: string) {
-  const ok = await copyText(url);
-  if (ok) {
-    message.success('已复制访问链接');
-  } else {
-    message.info(url);
-  }
-}
-
-async function deleteItem(item: MediaItem) {
-  const { error } = await request({
-    url: deleteUrl.value,
-    method: 'POST',
-    data: { id: item.id }
-  });
-  if (!error) {
-    message.success('文件已删除');
-    await loadMedia();
-  }
-}
-
-onMounted(() => {
-  loadMedia();
-});
+const {
+  loading,
+  uploading,
+  dragging,
+  keyword,
+  filterKind,
+  viewMode,
+  items,
+  fileInputRef,
+  previewItem,
+  title,
+  allowedText,
+  filteredItems,
+  isImageItem,
+  isVideoItem,
+  isAudioItem,
+  formatSize,
+  openPreview,
+  downloadItem,
+  loadMedia,
+  triggerFilePick,
+  onFileChange,
+  onDrop,
+  copyUrl,
+  deleteItem
+} = useMediaGallery(props);
 </script>
 
 <template>
@@ -228,14 +78,15 @@ onMounted(() => {
       </NSpace>
     </div>
 
-    <div
-      class="cursor-pointer rounded-lg border-2 border-dashed p-3 text-center text-xs transition-colors"
+    <button
+      type="button"
+      class="w-full cursor-pointer rounded-lg border-2 border-dashed bg-transparent p-3 text-center text-xs text-inherit transition-colors focus-visible:outline-2 focus-visible:outline-primary"
       :class="dragging ? 'border-primary bg-primary/8' : 'border-black/15 opacity-75 hover:border-primary/60 dark:border-white/20'"
       @click="triggerFilePick"
     >
       拖拽文件到此区域，或点击「上传文件」批量上传
       <span v-if="allowedText" class="ml-1 opacity-65">（支持：{{ allowedText }}）</span>
-    </div>
+    </button>
 
     <NSpin :show="loading" class="min-h-0 flex-1">
       <NEmpty v-if="!filteredItems.length" class="py-16" description="暂无媒体文件" />

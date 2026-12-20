@@ -1,0 +1,316 @@
+using System;
+using System.Threading;
+
+namespace System.IO;
+
+// 跨平台随机访问文件句柄（POSIX pread/pwrite/fsync/ftruncate/flock，Windows _lseeki64/_read/_write/_commit/_chsize_s/_locking）。
+// 归属 File 能力域，供嵌入式存储引擎、WAL 与页文件安全复用，无需向业务包传染 Native 能力。
+public class RandomAccessFile {
+    public static int LOCK_TIMEOUT_MS = 60000;
+    public static long WIN_LOCK_OFFSET = 2147418112L;
+
+    private nint fp;
+    private int fd;
+    private string path;
+    private string lastError;
+    private object syncLock;
+
+    [DllImport("crt", EntryPoint = "zan_file_fopen")]
+    private static extern nint fopen(string path, string mode);
+
+    [DllImport("crt")]
+    private static extern int fclose(nint fp);
+
+    #if WINDOWS
+    [DllImport("crt", EntryPoint = "_fileno")]
+    private static extern int FileNo(nint fp);
+
+    [DllImport("crt", EntryPoint = "_commit")]
+    private static extern int SyncFd(int fd);
+
+    [DllImport("crt", EntryPoint = "_lseeki64")]
+    private static extern long SeekFd(int fd, long offset, int origin);
+
+    [DllImport("crt", EntryPoint = "_read")]
+    private static extern int ReadFd(int fd, nint buf, int count);
+
+    [DllImport("crt", EntryPoint = "_write")]
+    private static extern int WriteFd(int fd, nint buf, int count);
+
+    [DllImport("crt", EntryPoint = "_chsize_s")]
+    private static extern int TruncFd(int fd, long size);
+
+    [DllImport("crt", EntryPoint = "_locking")]
+    private static extern int LockFd(int fd, int mode, int length);
+    #else
+    [DllImport("crt", EntryPoint = "fileno")]
+    private static extern int FileNo(nint fp);
+
+    [DllImport("crt", EntryPoint = "fsync")]
+    private static extern int SyncFd(int fd);
+
+    [DllImport("crt", EntryPoint = "lseek")]
+    private static extern long SeekFd(int fd, long offset, int origin);
+
+    [DllImport("crt", EntryPoint = "pread")]
+    private static extern int PReadFd(int fd, nint buf, int count, long offset);
+
+    [DllImport("crt", EntryPoint = "pwrite")]
+    private static extern int PWriteFd(int fd, nint buf, int count, long offset);
+
+    [DllImport("crt", EntryPoint = "ftruncate")]
+    private static extern int TruncFd(int fd, long size);
+
+    [DllImport("crt", EntryPoint = "flock")]
+    private static extern int FlockFd(int fd, int op);
+    #endif
+
+    public RandomAccessFile() {
+        this.fp = 0;
+        this.fd = -1;
+        this.path = "";
+        this.lastError = "";
+        this.syncLock = new object();
+    }
+
+    public static RandomAccessFile Open(string path) {
+        return RandomAccessFile.OpenCore(path, true);
+    }
+
+    public static RandomAccessFile OpenExisting(string path) {
+        return RandomAccessFile.OpenCore(path, false);
+    }
+
+    private static bool HasNullByte(string path) {
+        for (int i = 0; i < path.Length; i = i + 1) {
+            if ((path[i] & 255) == 0) { return true; }
+        }
+        return false;
+    }
+
+    public static RandomAccessFile OpenReadOnly(string path) {
+        RandomAccessFile f = new RandomAccessFile();
+        if (path == null || path.Length == 0) {
+            f.lastError = "file path is empty";
+            return f;
+        }
+        if (RandomAccessFile.HasNullByte(path)) {
+            f.lastError = "file path contains NUL byte";
+            return f;
+        }
+        f.path = path;
+        f.fp = RandomAccessFile.fopen(path, "rb");
+        if (f.fp == 0) {
+            f.lastError = "cannot open read-only " + path;
+            return f;
+        }
+        f.fd = RandomAccessFile.FileNo(f.fp);
+        if (f.fd < 0) {
+            f.lastError = "cannot get descriptor for " + path;
+            f.Close();
+        }
+        return f;
+    }
+
+    public static RandomAccessFile OpenCore(string path, bool create) {
+        RandomAccessFile f = new RandomAccessFile();
+        if (path == null || path.Length == 0) {
+            f.lastError = "file path is empty";
+            return f;
+        }
+        if (RandomAccessFile.HasNullByte(path)) {
+            f.lastError = "file path contains NUL byte";
+            return f;
+        }
+        f.path = path;
+        f.fp = RandomAccessFile.fopen(path, "r+b");
+        if (f.fp == 0 && create) {
+            nint created = RandomAccessFile.fopen(path, "a+b");
+            if (created != 0) {
+                int rc = RandomAccessFile.fclose(created);
+                if (rc != 0) {
+                    f.lastError = "cannot close created file " + path;
+                    return f;
+                }
+                f.fp = RandomAccessFile.fopen(path, "r+b");
+            }
+        }
+        if (f.fp == 0) {
+            f.lastError = "cannot open " + path;
+            return f;
+        }
+        f.fd = RandomAccessFile.FileNo(f.fp);
+        if (f.fd < 0) {
+            f.lastError = "cannot get descriptor for " + path;
+            f.Close();
+        }
+        return f;
+    }
+
+    public bool IsOpen() { return this.fp != 0; }
+    public string Path() { return this.path; }
+    public string GetError() { lock (this.syncLock) { return this.lastError; } }
+
+    public int ReadRaw(long offset, nint raw, int count) {
+        if (offset < 0 || count < 0 || (count > 0 && raw == 0)) {
+            lock (this.syncLock) { this.lastError = "invalid read range"; }
+            return -1;
+        }
+        #if WINDOWS
+        lock (this.syncLock) {
+            if (this.fp == 0) { this.lastError = "file is closed"; return -1; }
+            if (RandomAccessFile.SeekFd(this.fd, offset, 0) < 0) {
+                this.lastError = "read seek failed";
+                return -1;
+            }
+            int n = RandomAccessFile.ReadFd(this.fd, raw, count);
+            if (n < 0) { this.lastError = "file read failed"; }
+            return n;
+        }
+        #else
+        int curFd = -1;
+        lock (this.syncLock) {
+            if (this.fp == 0) { this.lastError = "file is closed"; return -1; }
+            curFd = this.fd;
+        }
+        int n = RandomAccessFile.PReadFd(curFd, raw, count, offset);
+        if (n < 0) { lock (this.syncLock) { this.lastError = "file read failed"; } }
+        return n;
+        #endif
+    }
+
+    public int WriteRaw(long offset, nint raw, int count) {
+        if (offset < 0 || count < 0 || (count > 0 && raw == 0)) {
+            lock (this.syncLock) { this.lastError = "invalid write range"; }
+            return -1;
+        }
+        #if WINDOWS
+        lock (this.syncLock) {
+            if (this.fp == 0) { this.lastError = "file is closed"; return -1; }
+            if (RandomAccessFile.SeekFd(this.fd, offset, 0) < 0) {
+                this.lastError = "write seek failed";
+                return -1;
+            }
+            int n = RandomAccessFile.WriteFd(this.fd, raw, count);
+            if (n != count) { this.lastError = "file write failed"; }
+            return n;
+        }
+        #else
+        int curFd = -1;
+        lock (this.syncLock) {
+            if (this.fp == 0) { this.lastError = "file is closed"; return -1; }
+            curFd = this.fd;
+        }
+        int n = RandomAccessFile.PWriteFd(curFd, raw, count, offset);
+        if (n != count) { lock (this.syncLock) { this.lastError = "file write failed"; } }
+        return n;
+        #endif
+    }
+
+    public long AppendRaw(nint raw, int count) {
+        if (count < 0 || (count > 0 && raw == 0)) {
+            lock (this.syncLock) { this.lastError = "invalid write range"; }
+            return -1;
+        }
+        lock (this.syncLock) {
+            if (this.fp == 0) { this.lastError = "file is closed"; return -1; }
+            long end = RandomAccessFile.SeekFd(this.fd, 0, 2);
+            if (end < 0) { this.lastError = "file size failed"; return -1; }
+            #if WINDOWS
+            if (RandomAccessFile.SeekFd(this.fd, end, 0) < 0) { this.lastError = "write seek failed"; return -1; }
+            int n = RandomAccessFile.WriteFd(this.fd, raw, count);
+            #else
+            int n = RandomAccessFile.PWriteFd(this.fd, raw, count, end);
+            #endif
+            if (n != count) { this.lastError = "file write failed"; return -1; }
+            return end;
+        }
+    }
+
+    public long Size() {
+        lock (this.syncLock) {
+            if (this.fp == 0) { this.lastError = "file is closed"; return -1; }
+            long n = RandomAccessFile.SeekFd(this.fd, 0, 2);
+            if (n < 0) { this.lastError = "file size failed"; }
+            return n;
+        }
+    }
+
+    public bool Sync() {
+        lock (this.syncLock) {
+            if (this.fp == 0) { this.lastError = "file is closed"; return false; }
+            if (RandomAccessFile.SyncFd(this.fd) != 0) { this.lastError = "file sync failed"; return false; }
+            return true;
+        }
+    }
+
+    public bool Truncate(long size) {
+        lock (this.syncLock) {
+            if (this.fp == 0) { this.lastError = "file is closed"; return false; }
+            if (size < 0) { this.lastError = "invalid truncate size"; return false; }
+            if (RandomAccessFile.TruncFd(this.fd, size) != 0) { this.lastError = "file truncate failed"; return false; }
+            return true;
+        }
+    }
+
+    public bool LockExclusive() {
+        #if WINDOWS
+        for (int waited = 0; waited < RandomAccessFile.LOCK_TIMEOUT_MS; waited = waited + 1) {
+            bool closed = false;
+            bool locked = false;
+            lock (this.syncLock) {
+                if (this.fp == 0) { closed = true; }
+                else if (RandomAccessFile.SeekFd(this.fd, RandomAccessFile.WIN_LOCK_OFFSET, 0) >= 0
+                         && RandomAccessFile.LockFd(this.fd, 2, 1) == 0) { locked = true; }
+            }
+            if (closed) { return false; }
+            if (locked) { return true; }
+            Thread.Sleep(1);
+        }
+        return false;
+        #else
+        int curFd = -1;
+        lock (this.syncLock) {
+            if (this.fp == 0) { return false; }
+            curFd = this.fd;
+        }
+        return RandomAccessFile.FlockFd(curFd, 2) == 0;
+        #endif
+    }
+
+    public bool TryLockExclusive() {
+        lock (this.syncLock) {
+            if (this.fp == 0) { return false; }
+            #if WINDOWS
+            if (RandomAccessFile.SeekFd(this.fd, RandomAccessFile.WIN_LOCK_OFFSET, 0) < 0) { return false; }
+            return RandomAccessFile.LockFd(this.fd, 2, 1) == 0;
+            #else
+            return RandomAccessFile.FlockFd(this.fd, 6) == 0;
+            #endif
+        }
+    }
+
+    public bool Unlock() {
+        lock (this.syncLock) {
+            if (this.fp == 0) { return false; }
+            #if WINDOWS
+            if (RandomAccessFile.SeekFd(this.fd, RandomAccessFile.WIN_LOCK_OFFSET, 0) < 0) { return false; }
+            return RandomAccessFile.LockFd(this.fd, 0, 1) == 0;
+            #else
+            return RandomAccessFile.FlockFd(this.fd, 8) == 0;
+            #endif
+        }
+    }
+
+    public void Close() {
+        lock (this.syncLock) {
+            if (this.fp != 0) {
+                if (RandomAccessFile.fclose(this.fp) != 0 && this.lastError == "") {
+                    this.lastError = "file close failed";
+                }
+                this.fp = 0;
+                this.fd = -1;
+            }
+        }
+    }
+}

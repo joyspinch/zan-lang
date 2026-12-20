@@ -41,6 +41,7 @@ public class CompilerPipeline {
     private StringInterner interner;
     private AstArena arena;
     private List<int> unitRoots;
+    private string zmodContractsJson = "";
 
     public static CompileResult Run(CompileOptions opts) {
         CompilerPipeline pipeline = new CompilerPipeline();
@@ -169,9 +170,48 @@ public class CompilerPipeline {
         Dictionary<string, string> displayPaths = new Dictionary<string, string>();
         this.entryFiles = CompilerPipeline.ExpandInputFiles(opts, this.diag, displayPaths);
         this.metrics.InputFileCount = this.entryFiles.Count;
+        if (!this.diag.HasErrors() && this.entryFiles.Count == 0 && (opts.ZmodInputs == null || opts.ZmodInputs.Count == 0)) {
+            this.diag.Error("D0003", "no .zan source files found in input", SourceSpan.Invalid());
+        }
         if (this.diag.HasErrors()) {
             this.metrics.ModuleLoadMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
             return this.Fail(1);
+        }
+
+        // Resolve project strictness (zan.proj strictness = Learn | Standard | Production; CLI --strictness overrides).
+        string strictRoot = (opts.PackageProject != null && opts.PackageProject.Length > 0)
+            ? opts.PackageProject
+            : (this.entryFiles.Count > 0 ? this.entryFiles[0] : "");
+        if (strictRoot.Length > 0) {
+            string projStrictness = "";
+            string strictErr = "";
+            PackageDiscovery.TryReadProjectStrictness(strictRoot, out projStrictness, out strictErr);
+            if (strictErr.Length > 0) {
+                this.diag.Error("D0005", strictErr, SourceSpan.Invalid());
+                return this.Fail(1);
+            }
+            opts.ApplyEffectiveStrictness(projStrictness);
+        }
+        if (opts.IsLearnStrictness() && opts.WarnLevel != "error") {
+            this.diag.SuppressCode("S0134");
+            this.diag.SuppressCode("S0136");
+            this.diag.SuppressCode("S0202");
+            this.diag.SuppressCode("S0203");
+            this.diag.SuppressCode("S0204");
+            this.diag.SuppressCode("W2111");
+            this.diag.SuppressCode("W2201");
+            this.diag.SuppressCode("W2202");
+            this.diag.SuppressCode("W2203");
+            this.diag.SuppressCode("W2204");
+            this.diag.SuppressCode("W2205");
+            this.diag.SuppressCode("W2209");
+            this.diag.SuppressCode("W2210");
+            this.diag.SuppressCode("W2211");
+            this.diag.SuppressCode("W2212");
+            this.diag.SuppressCode("W2213");
+            this.diag.SuppressCode("W2214");
+            this.diag.SuppressCode("W2215");
+            this.diag.SuppressCode("W2216");
         }
 
         bool missingNamespacesFound = false;
@@ -283,18 +323,19 @@ public class CompilerPipeline {
 
         phaseStart = Stopwatch.GetTimestamp();
         MirOptStats stats = MirOptStats.Zero();
+        bool strictFlow = opts.IsProductionStrictness();
         if (opts.CheckOnly) {
             MirPrunePass.Run(mir);
             MirVerifier.Verify(mir, this.diag);
             if (!this.diag.HasErrors()) {
-                stats = FlowSafetyPass.Run(mir, this.diag);
-                DisposableLeakPass.Run(mir, this.diag);
+                stats = FlowSafetyPass.Run(mir, this.diag, strictFlow);
+                DisposableLeakPass.Run(mir, this.diag, strictFlow);
                 StaticArithmeticPass.Run(mir, this.diag, opts.StrictArithmetic);
                 stats = MirOptStats.Add(stats, StaticBoundsPass.Run(mir, this.diag, opts.StrictBounds));
             }
         } else {
             stats = MirPassRunner.RunAll(mir, this.diag, opts.StrictBounds, opts.OptimizeForSize,
-                opts.MinSize, opts.OptLevel, opts.StrictArithmetic, opts.EmitDebugInfo);
+                opts.MinSize, opts.OptLevel, opts.StrictArithmetic, opts.EmitDebugInfo, strictFlow);
             if (opts.RuntimeFromSourceActive && !RuntimeLocator.ProgramNeedsIoRuntime(mir)) {
                 // Archive-pull parity: the crash reporter only installs itself when the
                 // prebuilt link would have pulled it (via the IO reactor).
@@ -326,6 +367,11 @@ public class CompilerPipeline {
         // Fast AI inner-loop exit (--check-only skips LLVM codegen and linking).
         if (opts.CheckOnly) {
             return this.Finish("", "", "", false, mirDump, stats);
+        }
+        if (opts.EmitKind == "zmod") {
+            this.zmodContractsJson = SurfaceSummaryEmitter.ExportZmodContractsJson(
+                this.arena, this.interner, sema, this.sourceMap, this.unitRoots, this.entryFiles.Count
+            );
         }
         sema = null;
         return this.Emit(mir, mirDump, stats);
@@ -556,7 +602,7 @@ public class CompilerPipeline {
             Console.WriteLine("[sema] analyzing " + Convert.ToString(this.unitRoots.Count) + " compilation unit(s)");
         }
         long phaseStart = Stopwatch.GetTimestamp();
-        SemaResult sema = TypeChecker.Analyze(this.arena, this.interner, this.diag, this.target, this.unitRoots, this.sourceMap, opts.Publish, opts.StrictNull);
+        SemaResult sema = TypeChecker.Analyze(this.arena, this.interner, this.diag, this.target, this.unitRoots, this.sourceMap, opts.IsProductionStrictness(), opts.StrictNull);
         if (!this.diag.HasErrors()) {
             NoAllocChecker.Check(this.arena, sema, this.interner, this.diag, this.sourceMap, this.entryFiles);
         }
@@ -564,7 +610,7 @@ public class CompilerPipeline {
             DeterministicChecker.Check(this.arena, sema, this.interner, this.diag, this.sourceMap, this.entryFiles);
         }
         if (!this.diag.HasErrors()) {
-            ArcCycleChecker.Check(this.arena, sema, this.interner, this.diag);
+            ArcCycleChecker.Check(this.arena, sema, this.interner, this.diag, opts.IsProductionStrictness());
         }
         if (!this.diag.HasErrors()) {
             NullFlowChecker.Check(this.arena, sema, this.interner, this.diag, this.sourceMap, opts.StrictNull);
@@ -585,8 +631,8 @@ public class CompilerPipeline {
             this.metrics.AiGateMs = Stopwatch.GetElapsedTimeMilliseconds(aiStart);
         }
 
-        // 3a'. S7 package/project capability enforcement (--publish or --check-capabilities).
-        if (!this.diag.HasErrors() && (opts.Publish || opts.CheckCapabilities)) {
+        // 3a'. S7 package/project capability enforcement (--publish, Production strictness, or --check-capabilities).
+        if (!this.diag.HasErrors() && (opts.IsProductionStrictness() || opts.CheckCapabilities)) {
             SurfaceSummaryEmitter.CheckCapabilities(this.arena, this.interner, sema, this.sourceMap, this.unitRoots, this.entryFiles.Count, this.diag);
         }
 
@@ -784,9 +830,9 @@ public class CompilerPipeline {
                 depsSb.Append(this.sourceFiles[di]);
             }
             string depsText = depsSb.ToString();
-            string modKey = ZmodArtifact.ComputeDigest128(metaJson + "\n" + depsText);
+            string modKey = ZmodArtifact.ComputeDigest128(metaJson + "\n" + depsText + "\n" + this.zmodContractsJson);
             byte[] objBytes = File.Exists(objPath) ? File.ReadAllBytes(objPath) : new byte[0];
-            bool wroteZmod = ZmodArtifact.WriteArtifact(outPath, modKey, metaJson, depsText, objBytes);
+            bool wroteZmod = ZmodArtifact.WriteArtifact(outPath, modKey, metaJson, depsText, objBytes, this.zmodContractsJson);
             if (File.Exists(objPath)) { File.Delete(objPath); }
             if (!wroteZmod) {
                 this.diag.Error("D0010", "cannot write .zmod artifact '" + outPath + "'", SourceSpan.Invalid());
@@ -817,6 +863,9 @@ public class CompilerPipeline {
         List<string> zmodObjs = new List<string>();
         // Mobile packages link the native binary to a staging path and package it afterwards.
         string linkOut = this.mobilePackage ? MobilePostLink.LinkedPath(opts) : outPath;
+        string stageOut = (!this.mobilePackage && emitKind != "dll")
+            ? CompilerPipeline.MakeLinkStagePath(linkOut)
+            : linkOut;
         bool linkOk = false;
         bool attempted = false;
         try {
@@ -883,8 +932,19 @@ public class CompilerPipeline {
                 opts.LinkObjects.Add(staged);
             }
             attempted = true;
-            linkOk = NativeLinker.Link(objPath, opts, linkOut, this.target, mir, driverPlan, out linkErr);
+            linkOk = NativeLinker.Link(objPath, opts, stageOut, this.target, mir, driverPlan, out linkErr);
+            if (linkOk && stageOut != linkOut) {
+                try {
+                    File.Move(stageOut, linkOut, true);
+                } catch (Exception ex) {
+                    linkOk = false;
+                    linkErr = "cannot commit linked output '" + linkOut + "': " + ex.Message;
+                }
+            }
         } finally {
+            if (stageOut != linkOut && File.Exists(stageOut)) {
+                File.Delete(stageOut);
+            }
             opts.Subsystem = savedSubsystem;
             if (iconRes.Length > 0) { File.Delete(iconRes); }
             for (int zi = 0; zi < zmodObjs.Count; zi = zi + 1) {
@@ -924,6 +984,18 @@ public class CompilerPipeline {
         }
 
         return this.Finish(outPath, objPath, emitKind, true, mirDump, stats);
+    }
+
+    private static string MakeLinkStagePath(string linkOut) {
+        if (linkOut == null || linkOut.Length == 0) { return ""; }
+        string norm = linkOut.Replace("\\", "/");
+        string dir = Path.GetDirectoryName(norm);
+        string baseName = Path.GetFileName(norm);
+        if (baseName == null || baseName.Length == 0 || dir == "/dev") { return linkOut; }
+        byte[] nonce = new byte[8];
+        string tag = PkgFile.RandomBytes(nonce) ? ByteBuf.Hex(nonce) : Convert.ToString(Stopwatch.GetTimestamp());
+        string stageName = ".zanc-" + tag + "-" + baseName;
+        return (dir != null && dir.Length > 0) ? (dir + "/" + stageName) : stageName;
     }
 
     private static void CleanupLinkObject(string path, bool keep) {

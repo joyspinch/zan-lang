@@ -19,6 +19,7 @@ static class RtTimerLeak {
     }
 
     static void EmitCStr(nint logFh, nint s) {
+        if (s == (nint)0) return;
         EmitBytes(logFh, s, RtPlat.CStrLen(s));
     }
 
@@ -71,13 +72,16 @@ static class RtTimerLeak {
             if (kind == GcOff.KIND_REF_ARRAY) {
                 long count = NativeMemory.Read<long>(obj + (nint)RtAbi.ARR_COUNT_OFF);
                 ulong dataOff = NativeMemory.Read<ulong>(entry + (nint)GcOff.LE_DATA_OFF);
-                ulong bytes = size - (ulong)RtAbi.ARR_HDR_SIZE - dataOff;
-                if (count > 0L && (ulong)count <= bytes / 8UL) {
-                    nint elems = obj + (nint)dataOff;
-                    for (long i = 0L; i < count; i++) {
-                        nint el = NativeMemory.At<nint>(elems, i);
-                        if (el != (nint)0) {
-                            HandleEdgeTarget(el, 1, (uint)i, mode, nodes, ref map, queue, ref qtail, ref edges, ref ecount, ref ecap);
+                ulong hdr = (ulong)RtAbi.ARR_HDR_SIZE;
+                if (size >= hdr && size - hdr >= dataOff) {
+                    ulong bytes = size - hdr - dataOff;
+                    if (count > 0L && (ulong)count <= bytes / 8UL) {
+                        nint elems = obj + (nint)dataOff;
+                        for (long i = 0L; i < count; i++) {
+                            nint el = NativeMemory.At<nint>(elems, i);
+                            if (el != (nint)0) {
+                                HandleEdgeTarget(el, 1, (uint)i, mode, nodes, ref map, queue, ref qtail, ref edges, ref ecount, ref ecap);
+                            }
                         }
                     }
                 }
@@ -270,6 +274,7 @@ static class RtTimerLeak {
                     NativeMemory.At<ulong>(cursor, (long)u) = cur + 1UL;
                     nint edgePtr = edges + (nint)((long)cur * EDGE_SIZE);
                     int v = NativeMemory.Read<int>(edgePtr);
+                    if (v < 0 || (ulong)v >= n) continue;
                     int stv = NativeMemory.At<int>(state, (long)v);
                     if (stv == 0) {
                         NativeMemory.At<int>(state, (long)v) = 1;
@@ -280,6 +285,7 @@ static class RtTimerLeak {
                     } else if (stv == 1 && NativeMemory.At<byte>(reported, (long)v) == (byte)0) {
                         ulong start = sp;
                         while (start > 0UL && NativeMemory.At<int>(stack, (long)(start - 1UL)) != v) start--;
+                        if (start == 0UL) continue;
                         start--;
                         ulong len = sp - start;
                         EmitCStr(logFh, (nint)"  cycle: ");
@@ -316,48 +322,63 @@ static class RtTimerLeak {
 
     [Export("zan_rt_leak_cycles")]
     public static long LeakCycles(nint siteNames, nint fieldNames, long siteCount, nint logFh, int print) {
-        if (Atomic.Load(ref RtTimerGc.s_stripesInited, MemoryOrder.Acquire) == 0) return 0L;
-        RtTimerGc.LiveLockAll();
+        if (Atomic.Load(ref RtTimerGc.s_stripesInited, MemoryOrder.Acquire) != 2) return 0L;
 
+        // Phase 1: estimate live count per stripe without holding a global lock.
         ulong total = 0UL;
         for (int s = 0; s < GcOff.LIVE_STRIPES; s++) {
-            total += NativeMemory.Read<ulong>(RtTimerGc.StripeAt(s) + (nint)GcOff.STRIPE_COUNT);
+            nint st = RtTimerGc.StripeAt(s);
+            RtPlat.MutexLock(st);
+            total += NativeMemory.Read<ulong>(st + (nint)GcOff.STRIPE_COUNT);
+            RtPlat.MutexUnlock(st);
         }
 
+        nint entriesSnap = (nint)0;
         nint nodes = (nint)0;
         nint queue = (nint)0;
         long orphans = 0L;
         ObjMap map = new ObjMap();
         map.Entries = (nint)0; map.Capacity = 0UL; map.Mask = 0UL;
 
-        if (total > 0UL && total <= 0x7FFFFFFFUL && total <= RtAbi.SIZE_MAX_U64 / (ulong)GcOff.CN_SIZE) {
-            nodes = RtPlat.CMalloc(total * (ulong)GcOff.CN_SIZE);
-            queue = RtPlat.CMalloc(total * 4UL);
-            RtTimerGc.ObjMapInit(ref map, total);
-            if (nodes != (nint)0 && queue != (nint)0 && map.Entries != (nint)0) {
+        ulong snapCap = total + 64UL;
+        if (total > 0UL && snapCap >= total && snapCap <= 0x7FFFFFFFUL &&
+            snapCap <= RtAbi.SIZE_MAX_U64 / (ulong)GcOff.CN_SIZE &&
+            snapCap <= RtAbi.SIZE_MAX_U64 / (ulong)GcOff.LE_SIZE) {
+            // Phase 2: off-lock buffer allocation.
+            entriesSnap = RtPlat.CMalloc(snapCap * (ulong)GcOff.LE_SIZE);
+            nodes = RtPlat.CMalloc(snapCap * (ulong)GcOff.CN_SIZE);
+            queue = RtPlat.CMalloc(snapCap * 4UL);
+            RtTimerGc.ObjMapInit(ref map, snapCap);
+            if (entriesSnap != (nint)0 && nodes != (nint)0 && queue != (nint)0 && map.Entries != (nint)0) {
+                // Phase 3: brief per-stripe lock to copy live entry metadata.
                 ulong n = 0UL;
-                for (int s = 0; s < GcOff.LIVE_STRIPES; s++) {
+                for (int s = 0; s < GcOff.LIVE_STRIPES && n < snapCap; s++) {
                     nint st = RtTimerGc.StripeAt(s);
+                    RtPlat.MutexLock(st);
                     nint buckets = NativeMemory.Read<nint>(st + (nint)GcOff.STRIPE_BUCKETS);
                     ulong bcnt = NativeMemory.Read<ulong>(st + (nint)GcOff.STRIPE_BCNT);
-                    for (ulong b = 0UL; b < bcnt; b++) {
+                    for (ulong b = 0UL; b < bcnt && n < snapCap; b++) {
                         nint e = NativeMemory.At<nint>(buckets, (long)b);
-                        while (e != (nint)0 && n < total) {
+                        while (e != (nint)0 && n < snapCap) {
                             long rc = RtTimerGc.LiveReadRc(e);
                             if (rc != 0L) {
+                                nint snapE = entriesSnap + (nint)((long)n * GcOff.LE_SIZE);
+                                RtPlat.CMemcpy(snapE, e, (ulong)GcOff.LE_SIZE);
                                 nint nd = nodes + (nint)((long)n * GcOff.CN_SIZE);
-                                NativeMemory.Write<nint>(nd + (nint)GcOff.CN_ENTRY, e);
+                                NativeMemory.Write<nint>(nd + (nint)GcOff.CN_ENTRY, snapE);
                                 NativeMemory.Write<long>(nd + (nint)GcOff.CN_RC, rc);
                                 NativeMemory.Write<long>(nd + (nint)GcOff.CN_INTERNAL, 0L);
                                 NativeMemory.Write<int>(nd + (nint)GcOff.CN_MARKED, 0);
-                                RtTimerGc.ObjMapPut(ref map, NativeMemory.Read<nint>(e + (nint)GcOff.LE_OBJ), (int)n);
+                                RtTimerGc.ObjMapPut(ref map, NativeMemory.Read<nint>(snapE + (nint)GcOff.LE_OBJ), (int)n);
                                 n++;
                             }
                             e = NativeMemory.Read<nint>(e + (nint)GcOff.LE_NEXT);
                         }
                     }
+                    RtPlat.MutexUnlock(st);
                 }
 
+                // Phase 4: completely off-lock graph analysis & stdout/file reporting.
                 nint edges = (nint)0;
                 ulong ecount = 0UL;
                 ulong ecap = 0UL;
@@ -426,7 +447,7 @@ static class RtTimerLeak {
         RtTimerGc.ObjMapFree(ref map);
         RtPlat.CFree(queue);
         RtPlat.CFree(nodes);
-        RtTimerGc.LiveUnlockAll();
+        RtPlat.CFree(entriesSnap);
         if (logFh != (nint)0) RtPlat.CFflush(logFh);
         RtPlat.FlushStdout();
         return orphans;

@@ -3,14 +3,24 @@ import { defineStore } from 'pinia';
 import { getToken } from '@/store/modules/auth/shared';
 import { request } from '@/service/request';
 import { useShellStore } from '../shell';
+import {
+  buildTaskStreamUrl,
+  normalizeTaskStatus,
+  parseSseBuffer,
+  parseTaskPayload,
+  type TaskStatus,
+  type TaskStepItem
+} from './sse-parser';
+import {
+  computeSseReconnectDelay,
+  computeTaskBadgeCount,
+  MAX_SSE_RETRIES,
+  mergeTaskEventLog,
+  resolveTaskActionUrl,
+  selectTrimmedFinishedTaskIds
+} from './task-helpers';
 
-export interface TaskStepItem {
-  seq?: number;
-  label: string;
-  status: 'pending' | 'running' | 'completed' | 'error';
-  message?: string;
-  dependsOnSeq?: number;
-}
+export { normalizeTaskStatus, parseTaskPayload, type TaskStatus, type TaskStepItem };
 
 export interface TaskLogEvent {
   seq: number;
@@ -26,7 +36,7 @@ export interface TaskItem {
   msg: string;
   progress: number;
   createDate: string;
-  status: 'minimized' | 'pending' | 'running' | 'completed' | 'error';
+  status: TaskStatus;
   streamUrl?: string;
   cancelUrl?: string;
   retryUrl?: string;
@@ -46,74 +56,6 @@ export interface AttachTaskOptions {
   onDone?: () => void;
 }
 
-export function normalizeTaskStatus(raw?: string): TaskItem['status'] {
-  const s = String(raw || '').trim().toLowerCase();
-  if (['done', 'completed', 'success', 'succeeded', 'finished'].includes(s)) return 'completed';
-  if (['failed', 'error', 'cancelled', 'canceled'].includes(s)) return 'error';
-  if (['running', 'processing', 'in_progress', 'active'].includes(s)) return 'running';
-  return 'pending';
-}
-
-export function parseTaskPayload(value: any): {
-  id: string;
-  name: string;
-  msg: string;
-  progress: number;
-  status: TaskItem['status'];
-  streamUrl?: string;
-  cancelUrl?: string;
-  retryUrl?: string;
-  rollbackUrl?: string;
-  steps?: TaskStepItem[];
-} | null {
-  if (!value || typeof value !== 'object') return null;
-  const candidate = value.task || value.data?.task || (value.taskId || value.data?.taskId ? (value.data || value) : null);
-  if (!candidate || typeof candidate !== 'object') return null;
-
-  const id = String(candidate.taskId ?? candidate.id ?? '').trim();
-  if (!id) return null;
-
-  const total = Number(candidate.totalCount ?? candidate.total ?? 0);
-  const done = Number(candidate.doneCount ?? candidate.done ?? candidate.completedCount ?? 0);
-  const status = normalizeTaskStatus(candidate.status);
-  const explicitProgress = Number(candidate.progress);
-  let progress = Number.isFinite(explicitProgress) ? explicitProgress : 0;
-  if (!Number.isFinite(explicitProgress)) {
-    if (total > 0) progress = Math.max(0, Math.min(100, Math.round((done / total) * 100)));
-    else if (status === 'completed') progress = 100;
-  }
-
-  const msg = String(
-    candidate.errorMessage ||
-      candidate.msg ||
-      candidate.message ||
-      (total > 0 ? `${done}/${total}` : status === 'completed' ? '任务完成' : status === 'error' ? '任务失败' : '执行中')
-  );
-
-  const steps: TaskStepItem[] | undefined = Array.isArray(candidate.steps)
-    ? candidate.steps.map((s: any, idx: number) => ({
-        seq: Number(s?.seq ?? idx + 1),
-        label: String(s?.label || s?.title || s?.action || `步骤 ${idx + 1}`),
-        status: normalizeTaskStatus(s?.status) === 'minimized' ? 'pending' : (normalizeTaskStatus(s?.status) as TaskStepItem['status']),
-        message: s?.message || s?.error || undefined,
-        dependsOnSeq: s?.dependsOnSeq == null ? undefined : Number(s.dependsOnSeq)
-      }))
-    : undefined;
-
-  return {
-    id,
-    name: String(candidate.title || candidate.name || candidate.type || candidate.action || `后台任务 #${id}`).trim(),
-    msg,
-    progress: Math.max(0, Math.min(100, Math.round(progress))),
-    status,
-    streamUrl: candidate.streamUrl || value.streamUrl || value.data?.streamUrl || undefined,
-    cancelUrl: candidate.cancelUrl || value.cancelUrl || value.data?.cancelUrl || undefined,
-    retryUrl: candidate.retryUrl || value.retryUrl || value.data?.retryUrl || undefined,
-    rollbackUrl: candidate.rollbackUrl || value.rollbackUrl || value.data?.rollbackUrl || undefined,
-    steps
-  };
-}
-
 export const useTaskStore = defineStore('task', () => {
   const tasks = ref<TaskItem[]>([]);
   const drawerVisible = ref(false);
@@ -123,38 +65,20 @@ export const useTaskStore = defineStore('task', () => {
     externalBadgeCount.value = Math.max(0, Number(count || 0));
   }
 
-  const streams = new Map<string, EventSource>();
+  const streams = new Map<string, AbortController>();
   const doneCallbacks = new Map<string, () => void>();
   const reconnectTimers = new Map<string, number>();
   const reconnectAttempts = new Map<string, number>();
-  const MAX_SSE_RETRIES = 6;
-  const BASE_SSE_RETRY_MS = 1500;
-  const MAX_SSE_RETRY_MS = 30000;
-  const MAX_FINISHED_TASKS = 50;
 
   function trimFinishedTasks() {
-    let finishedCount = 0;
-    const toRemove: string[] = [];
-    for (const t of tasks.value) {
-      if (t.kind !== 'layer' && (t.status === 'completed' || t.status === 'error')) {
-        finishedCount += 1;
-        if (finishedCount > MAX_FINISHED_TASKS) {
-          toRemove.push(t.id);
-        }
-      }
-    }
-    for (const id of toRemove) {
+    for (const id of selectTrimmedFinishedTaskIds(tasks.value)) {
       removeTask(id);
     }
   }
 
   const minimizedLayers = computed(() => tasks.value.filter(t => t.kind === 'layer'));
   const backgroundTasks = computed(() => tasks.value.filter(t => t.kind === 'sse'));
-  const badgeCount = computed(
-    () =>
-      tasks.value.filter(t => t.kind === 'layer' || t.status === 'running' || t.status === 'pending').length +
-      externalBadgeCount.value
-  );
+  const badgeCount = computed(() => computeTaskBadgeCount(tasks.value, externalBadgeCount.value));
 
   function upsertTask(item: TaskItem) {
     const idx = tasks.value.findIndex(t => t.id === item.id);
@@ -179,9 +103,9 @@ export const useTaskStore = defineStore('task', () => {
       window.clearTimeout(timer);
       reconnectTimers.delete(taskId);
     }
-    const es = streams.get(taskId);
-    if (es) {
-      es.close();
+    const controller = streams.get(taskId);
+    if (controller) {
+      controller.abort();
       streams.delete(taskId);
     }
   }
@@ -265,15 +189,13 @@ export const useTaskStore = defineStore('task', () => {
     const seq = Number(payload?.seq ?? (task.lastSeq || 0) + 1);
     task.lastSeq = seq;
 
-    const events = task.events ? [...task.events] : [];
     const message = String(payload?.msg || payload?.message || payload?.error || eventType || '状态更新');
-    events.push({
+    task.events = mergeTaskEventLog(task.events, {
       seq,
       type: eventType || String(payload?.type || 'message'),
       message,
       time: new Date().toLocaleTimeString()
     });
-    task.events = events.slice(-60);
 
     const parsed = parseTaskPayload(payload?.task ? { task: payload.task } : { task: { ...payload, id: taskId } });
     if (parsed) {
@@ -309,72 +231,96 @@ export const useTaskStore = defineStore('task', () => {
     }
   }
 
+  function scheduleReconnect(taskId: string) {
+    const current = tasks.value.find(t => t.id === taskId);
+    if (!current || current.status === 'completed' || current.status === 'error') {
+      closeStream(taskId);
+      reconnectAttempts.delete(taskId);
+      return;
+    }
+    closeStream(taskId);
+    const attempt = (reconnectAttempts.get(taskId) || 0) + 1;
+    if (attempt > MAX_SSE_RETRIES) {
+      reconnectAttempts.delete(taskId);
+      doneCallbacks.delete(taskId);
+      current.status = 'error';
+      current.msg = '实时日志流连接中断，已停止自动重连';
+      return;
+    }
+    reconnectAttempts.set(taskId, attempt);
+    const delay = computeSseReconnectDelay(attempt);
+    const timer = window.setTimeout(() => {
+      reconnectTimers.delete(taskId);
+      const stillRunning = tasks.value.find(t => t.id === taskId && (t.status === 'running' || t.status === 'pending'));
+      if (stillRunning && stillRunning.streamUrl) {
+        openTaskStream(taskId, stillRunning.streamUrl);
+      }
+    }, delay);
+    reconnectTimers.set(taskId, timer);
+  }
+
   function openTaskStream(taskId: string, streamUrl: string) {
-    if (typeof EventSource === 'undefined' || !streamUrl) return;
+    if (typeof fetch === 'undefined' || !streamUrl) return;
     closeStream(taskId);
 
     const task = tasks.value.find(t => t.id === taskId);
     const afterSeq = task?.lastSeq || 0;
     const token = getToken();
-    const sep = streamUrl.includes('?') ? '&' : '?';
-    const query = new URLSearchParams();
-    query.set('taskId', taskId);
-    if (afterSeq > 0) query.set('after_seq', String(afterSeq));
-    if (token) query.set('token', token);
-    const fullUrl = `${streamUrl}${sep}${query.toString()}`;
+    const fullUrl = buildTaskStreamUrl(streamUrl, taskId, afterSeq);
+    const controller = new AbortController();
+    streams.set(taskId, controller);
 
-    const es = new EventSource(fullUrl, { withCredentials: true });
-    streams.set(taskId, es);
-
-    es.onopen = () => {
-      reconnectAttempts.delete(taskId);
+    const headers: Record<string, string> = {
+      Accept: 'text/event-stream'
     };
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
 
-    const namedEvents = [
-      'plan_created',
-      'batch_started',
-      'batch_done',
-      'rate_limited',
-      'batch_retry',
-      'batch_failed',
-      'task_done',
-      'progress',
-      'done',
-      'message'
-    ];
-    namedEvents.forEach(evName => {
-      es.addEventListener(evName, (evt: MessageEvent) => {
-        applySseEvent(taskId, evName, String(evt.data || ''));
-      });
-    });
-
-    es.onerror = () => {
-      const current = tasks.value.find(t => t.id === taskId);
-      if (!current || current.status === 'completed' || current.status === 'error') {
-        closeStream(taskId);
-        reconnectAttempts.delete(taskId);
-        return;
-      }
-      closeStream(taskId);
-      const attempt = (reconnectAttempts.get(taskId) || 0) + 1;
-      if (attempt > MAX_SSE_RETRIES) {
-        reconnectAttempts.delete(taskId);
-        doneCallbacks.delete(taskId);
-        current.status = 'error';
-        current.msg = '实时日志流连接中断，已停止自动重连';
-        return;
-      }
-      reconnectAttempts.set(taskId, attempt);
-      const delay = Math.min(MAX_SSE_RETRY_MS, BASE_SSE_RETRY_MS * 2 ** (attempt - 1));
-      const timer = window.setTimeout(() => {
-        reconnectTimers.delete(taskId);
-        const stillRunning = tasks.value.find(t => t.id === taskId && (t.status === 'running' || t.status === 'pending'));
-        if (stillRunning && stillRunning.streamUrl) {
-          openTaskStream(taskId, stillRunning.streamUrl);
+    void (async () => {
+      try {
+        const resp = await fetch(fullUrl, {
+          method: 'GET',
+          headers,
+          credentials: 'include',
+          cache: 'no-store',
+          signal: controller.signal
+        });
+        if (!resp.ok || !resp.body) {
+          throw new Error(`SSE stream HTTP ${resp.status}`);
         }
-      }, delay);
-      reconnectTimers.set(taskId, timer);
-    };
+        reconnectAttempts.delete(taskId);
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+        while (!controller.signal.aborted) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const parsed = parseSseBuffer(buffer);
+          buffer = parsed.rest;
+          for (const msg of parsed.messages) {
+            if (controller.signal.aborted) break;
+            applySseEvent(taskId, msg.event, msg.data);
+          }
+        }
+        if (buffer.trim() && !controller.signal.aborted) {
+          const flushed = parseSseBuffer(`${buffer}\n\n`);
+          for (const msg of flushed.messages) {
+            if (controller.signal.aborted) break;
+            applySseEvent(taskId, msg.event, msg.data);
+          }
+        }
+        if (!controller.signal.aborted && streams.get(taskId) === controller) {
+          scheduleReconnect(taskId);
+        }
+      } catch (err: any) {
+        if (controller.signal.aborted || err?.name === 'AbortError') return;
+        if (streams.get(taskId) === controller) {
+          scheduleReconnect(taskId);
+        }
+      }
+    })();
   }
 
   /** 从任意后端接口响应自动挂接异步任务并订阅 SSE */
@@ -421,7 +367,7 @@ export const useTaskStore = defineStore('task', () => {
   async function runTaskAction(taskId: string, action: 'cancel' | 'retry' | 'rollback') {
     const task = tasks.value.find(t => t.id === taskId);
     if (!task) return;
-    const url = action === 'cancel' ? task.cancelUrl : action === 'retry' ? task.retryUrl : task.rollbackUrl;
+    const url = resolveTaskActionUrl(task, action);
     if (!url) return;
 
     const res = await request<any>({

@@ -43,7 +43,7 @@ function(measure_throw_ir scale out_insns)
   file(REMOVE "${_exe}" "${_manifest}")
   execute_process(
     COMMAND "${CMAKE_COMMAND}" -E env "ZAN_CODEGEN_MANIFEST_JSON=${_manifest}"
-            "${ZANC}" "${_src}" --auto-stdlib --publish --no-strict-null --no-strict-sendable --check-leaks
+            "${ZANC}" "${_src}" --auto-stdlib --publish --no-strict-null --no-strict-sendable --no-strict-throws --check-leaks
             --package-project "${WORKDIR}" -o "${_exe}" ${ZANC_ARGS}
     WORKING_DIRECTORY "${WORKDIR}" RESULT_VARIABLE _compile_rc
     OUTPUT_VARIABLE _compile_out ERROR_VARIABLE _compile_err TIMEOUT 180)

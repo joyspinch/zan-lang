@@ -138,7 +138,7 @@ Escape sequences: `\n \r \t \\ \" \' \0 \xNNNN \uNNNN`（`\x`/`\u` 均为 4 位�
 | 15 | `=` `+=` `-=` `*=` `/=` `%=` `&=` `\|=` `^=` `<<=` `>>=` `>>>=` | Right | Assignment |
 | 16 | `=>` | Right | Lambda |
 
-Note: `?.`（null-conditional）**已实现**（2026-08-27 实测更正，此前本节写"未实现"）：
+Note: `?.`（null-conditional）已实现：
 `x?.y` 在 `x` 为 null 时求值为无值的可空类型，非 null 时取成员，与 C# 一致
 （`tests/conformance/nullable_reference_types.zan`）。
 
@@ -528,23 +528,7 @@ switch (value) {
 }
 ```
 
-// Switch
-switch (value) {
-    case 0:
-        ...
-        break;
-    case 1:
-    case 2:
-        ...                 // fallthrough is explicit
-        break;
-    default:
-        ...
-        break;
-}
-```
-
-switch 有语句与表达式两种形态（2026-08-27 复核更正，此前本节写"表达式形态与
-`when` 守卫未实现"）：语句形态支持常量 case、`case null:`、类型模式 `case T x:`
+switch 有语句与表达式两种形态：语句形态支持常量 case、`case null:`、类型模式 `case T x:`
 与 `when` 守卫；表达式形态 `value switch { <模式> when <守卫> => <结果>, ... }`
 支持常量/类型模式、`_` discard、`default`，无匹配时取零值
 （`cs_b06_switch_expr.zan`、`cs_b05_pattern_var.zan`、`pattern_value_types.zan`）。
@@ -562,8 +546,7 @@ conformance `async_finally_branch_capacity.zan`、
 return 是 Zan 的合法扩展，不是笔误。
 
 `if` / `while` / `do-while` / `for` 的条件必须是 bool；条件位置出现赋值
-（`if (x = 1)`）是编译错误（C# CS0029 同口径，Zan 曾仅警告，2026-10-23
-升级为错误）。
+（`if (x = 1)`）是编译错误（C# CS0029 同口径）。
 
 ### 5.3 Exception Handling
 
@@ -941,15 +924,7 @@ qualified_name  = IDENT { "." IDENT } ;
 
 以下特性已实现（有 conformance 用例）：`yield return` / `yield break`（急切降级为隐藏 `List<T>` 累加器，非惰性迭代器）、`fixed`、`lock`、`goto`、`record`、属性 `get`/`set`、运算符重载、可空值类型（`int?` 的 `.HasValue`/`.Value`）、命名空间限定调用、`--check-leaks`。
 
-> 2026-08-27 复核：下面这份清单有六项已经过时（`using` / `init` / 元组与解构 /
-> `?.` / LINQ 查询语法 / switch 表达式与 `when` 守卫都已实现并有 conformance
-> 用例），已移入"已实现"一节。清单只保留实测仍不可用的项。
-
-以下 C# 特性**尚未实现**，不要在 Zan 代码中使用：
-
-（当前无——曾列的 lazy iterators 已实现，见下）
-
-以下曾列为未实现、实测已可用（各带 conformance 用例）：
+以下曾列为未实现、当前已实现并有 conformance 用例：
 
 - lazy iterators（`IEnumerable<T>` 协议 + 状态机）：`IEnumerable<T>` 返回 +
   `yield return`/`yield break` 编译为合成迭代器类（`__Iter_*` 实现

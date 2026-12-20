@@ -1,0 +1,184 @@
+using System;
+using System.Text;
+using Zan.Data;
+using Zan.Data.Orm;
+using Zan.Json;
+using Zan.Mvc;
+using Zan.Mvc.Admin;
+using Zan.Mvc.Model;
+using Zan.Mvc.Security;
+using Zan.Web;
+using Zan.Site.Model;
+using Zan.Site.Services;
+
+namespace Zan.Site.Admin.Catalog;
+
+/* /admin/catalog/submissions 开发者投稿审核队列（AdminUI 配置驱动屏 + 批准/驳回动作）。 */
+[Custom(Authorization = CustomAuthorization.Grant, Group = "包中心管理", GroupOrder = 21, IsMenu = true, Icon = "mdi:inbox-arrow-down")]
+[Description("投稿审核")]
+public class SubmissionsController : CrudScreenController {
+    protected override CrudConf Def() {
+        return CrudConf.Of("site_package_submission", "投稿审核", "admin/catalog/submissions")
+            .Order("id", true)
+            .Label("name")
+
+            .Col("id", "ID").Int().W("70px").Ro()
+            .Col("receiptId", "回执号").W("140px").Ro().Search("搜索回执号")
+            .Col("name", "包名").W("170px").Req().Max(128).Search("搜索包名")
+            .Col("version", "版本").W("90px").Req().Max(32)
+            .Col("author", "作者").W("120px").Max(128)
+            .Col("pricing", "收费").Opts("free=免费|ok,paid=付费|warn").W("85px").Def("free")
+            .Col("status", "审核状态").Opts("0=待审|muted,1=已批准|ok,2=已驳回|err").W("95px")
+                .Def("0").Search("按状态筛选")
+            .Col("source", "来源仓库").W("200px").Max(255)
+            .Col("gitCommit", "提交号").W("130px").Max(64)
+            .Col("proofUrl", "核验依据链接").W("220px").Max(512)
+            .Col("reviewNote", "审核说明").Area().Span().Max(1024)
+            .Col("reviewedBy", "审核人").W("100px").Ro()
+            .Col("createdAt", "提交时间").Time().W("150px").Ro()
+
+            .TbarReload()
+            .OpsCustom("批准上架", "approve", "确认已独立核验仓库控制权与安装签名并批准上架？", "id={id}", "u")
+            .OpsCustom("驳回", "reject", "确认驳回该版本投稿？", "id={id}", "u")
+            .OpsEdit()
+            .Created("createdAt").Updated("updatedAt");
+    }
+
+    private static string ExtractDependencies(JsonValue payload) {
+        if (payload == null) { return ""; }
+        JsonValue arr = payload.Get("dependencies");
+        if (arr == null || !arr.IsArray() || arr.Count() == 0) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < arr.Count(); i = i + 1) {
+            JsonValue el = arr.At(i);
+            string s = (el != null && el.strVal != null) ? el.strVal.Trim() : "";
+            if (s.Length == 0) { continue; }
+            if (sb.Length > 0) { sb.Append(", "); }
+            sb.Append(s);
+        }
+        return sb.ToString();
+    }
+
+    [HttpPost]
+    [Custom(Perm = PermBit.Update)]
+    [Description("批准投稿上架")]
+    public async void Approve() {
+        int id = this.InAnyInt("id", 0);
+        IDbConnection db = await this.Conn();
+        if (db == null) { this.Fail(503, "2001", "数据库不可用"); return; }
+        IZanSql fsql = ZanSql.FromConnection(db);
+        SitePackageSubmission sub = await fsql.Select<SitePackageSubmission>()
+            .Where(a => a.id == id).FirstAsync();
+        if (sub == null) { this.Fail(404, "0404", "投稿记录不存在"); return; }
+        if (sub.status == 1) { this.Saved("该投稿已批准"); return; }
+
+        JsonValue payload = sub.payloadJson.Length > 0 ? JsonValue.Parse(sub.payloadJson) : null;
+        string desc = payload != null ? payload.Str("description", "").Trim() : "";
+        if (desc.Length == 0) { desc = sub.name; }
+        string deps = ExtractDependencies(payload);
+        string repoUrl = SiteCrypto.RepoUrlFromSource(sub.source);
+        string pubId = "third-party";
+        if (sub.publisher.Length == 130) {
+            string fp = SiteCrypto.Sha256OfHexBytes(sub.publisher);
+            if (fp.Length == 64) { pubId = fp; }
+        } else if (sub.publisher.Length > 0) {
+            pubId = sub.publisher;
+        }
+
+        long now = WebApp.NowSeconds();
+        string actor = this.Uid();
+
+        /* 若该发布者尚无展示资料，自动补建一条默认档案，确保 /api/v1/publishers/{id} 可查 */
+        SitePublisherProfile pub = await fsql.Select<SitePublisherProfile>()
+            .Where(a => a.publisherId == pubId).FirstAsync();
+        if (pub == null) {
+            SitePublisherProfile np = new SitePublisherProfile();
+            np.publisherId = pubId;
+            np.nameZh = sub.author.Length > 0 ? sub.author : pubId;
+            np.nameEn = sub.author.Length > 0 ? sub.author : pubId;
+            np.bioZh = "";
+            np.bioEn = "";
+            np.website = repoUrl;
+            np.status = 1;
+            np.createdAt = now;
+            np.updatedAt = now;
+            int _pid = await fsql.Insert<SitePublisherProfile>(np).ExecuteIdentityAsync();
+        }
+
+        SitePackageRelease existing = await fsql.Select<SitePackageRelease>()
+            .Where(a => a.name == sub.name).FirstAsync();
+        if (existing == null) {
+            SitePackageRelease rel = new SitePackageRelease();
+            rel.name = sub.name;
+            rel.version = sub.version;
+            rel.author = sub.author;
+            rel.publisherId = pubId;
+            rel.pricing = sub.pricing.Length > 0 ? sub.pricing : "free";
+            rel.license = sub.license.Length > 0 ? sub.license : "MIT";
+            rel.source = sub.source;
+            rel.repository = repoUrl;
+            rel.gitCommit = sub.gitCommit;
+            rel.integrity = sub.integrity;
+            rel.purchase = sub.purchase;
+            rel.summaryZh = desc;
+            rel.summaryEn = desc;
+            rel.dependencies = deps;
+            rel.isOfficial = 0;
+            rel.status = 1;
+            rel.createdAt = now;
+            rel.updatedAt = now;
+            int _rid = await fsql.Insert<SitePackageRelease>(rel).ExecuteIdentityAsync();
+        } else {
+            int _u = await fsql.Update<SitePackageRelease>()
+                .Set("version", sub.version)
+                .Set("publisherId", pubId)
+                .Set("repository", repoUrl)
+                .Set("gitCommit", sub.gitCommit)
+                .Set("integrity", sub.integrity)
+                .Set("purchase", sub.purchase)
+                .Set("summaryZh", desc)
+                .Set("summaryEn", desc)
+                .Set("dependencies", deps)
+                .Set("status", 1)
+                .Set("updatedAt", now)
+                .Where(a => a.id == existing.id)
+                .ExecuteAffrowsAsync();
+        }
+
+        int _s = await fsql.Update<SitePackageSubmission>()
+            .Set("status", 1)
+            .Set("reviewedBy", actor)
+            .Set("reviewedAt", now)
+            .Set("updatedAt", now)
+            .Where(a => a.id == id)
+            .ExecuteAffrowsAsync();
+
+        await PackageCatalog.ReloadFromDb(db);
+        await this.Note("批准包投稿", sub.name + "@" + sub.version, true, sub.receiptId);
+        this.Saved("已批准并同步到公开包目录");
+    }
+
+    [HttpPost]
+    [Custom(Perm = PermBit.Update)]
+    [Description("驳回投稿")]
+    public async void Reject() {
+        int id = this.InAnyInt("id", 0);
+        IDbConnection db = await this.Conn();
+        if (db == null) { this.Fail(503, "2001", "数据库不可用"); return; }
+        IZanSql fsql = ZanSql.FromConnection(db);
+        SitePackageSubmission sub = await fsql.Select<SitePackageSubmission>()
+            .Where(a => a.id == id).FirstAsync();
+        if (sub == null) { this.Fail(404, "0404", "投稿记录不存在"); return; }
+
+        long now = WebApp.NowSeconds();
+        int _s = await fsql.Update<SitePackageSubmission>()
+            .Set("status", 2)
+            .Set("reviewedBy", this.Uid())
+            .Set("reviewedAt", now)
+            .Set("updatedAt", now)
+            .Where(a => a.id == id)
+            .ExecuteAffrowsAsync();
+        await this.Note("驳回包投稿", sub.name + "@" + sub.version, true, sub.receiptId);
+        this.Saved("已驳回该投稿");
+    }
+}

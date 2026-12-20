@@ -350,6 +350,14 @@ checkout` / `git restore` / `git reset --hard` 抹掉报错、拿旧版本文件
    - 机检覆盖 `src/`、`stdlib/`、`packages/<包>/src/`、`templates/`、`examples/`、`tools/` 的 `.zan`。跳过 `tests/`、`fixtures/`、模板与示例的 `main.zan` 及类库模板的 `lib.zan`。模板项目名占位符按 `App` 处理。保留纯委托集合 `*Delegates` 和 `Models/*Models`。无可识别顶层类型时不推测。存在唯一公开非委托类型时优先核对它，其余多类型文件匹配一个候选只表示可定位主类型，独立职责是否需要拆分由评审判断。
    - 新增与重命名核对目标路径，原路径修改与 `HEAD` 比对，既有同一错配不阻断无关修复。`python -B scripts/check_code_standards.py --audit-names` 只读 Git 索引，列出错配路径和分区统计，可追加 `templates/game` 等路径。直接传文件名检查工作区文件。审计清单只作排查线索，迁移时逐模块核对依赖、兼容性并运行相关测试。
 
+8. **单层目录密度与职责分层（主仓与后续独立包通用）**：
+   - 单个目录下平铺的独立 `.zan` 文件建议 **≤ 15 个**（同一类型的 `partial` 分片按同一逻辑单元计；分片过多时可独立成子目录）。超过且包含 2 组以上独立职责时，必须按业务域或职责拆出子目录，避免把几十个文件堆在同一层反复通读。
+   - 子目录只按**明确职责**命名（如 `Lower/`、`Opt/`、`Analysis/`、`Verify/`、`Emit/`），**禁止**新建 `Misc/`、`Common/`、`Helpers/`、`Utils/` 充当杂物间。
+   - 贴合 §18 的 `using` 无级联契约：新模块与新独立包在设计期就划清目录与子命名空间；存量公开命名空间拆分时明确区分内部目录拆分（不破坏调用方 `using`）与公开子命名空间拆分（同步迁调用方）。
+
+9. **独立包仓（`zan-packages-split/*`）同步纳管**：
+   - 所有独立包仓与主仓遵守同一套总纲与 §17/§18 硬规则，通过 `scripts/setup_package_governance.py --apply` 统一将本地 `core.hooksPath` 指向共享钩子 `scripts/hooks/pkg`（不污染包仓工作树），由 `scripts/check_package_repos_standards.py` 负责 `--staged` 增量拦截与全量只读审计。
+
 ## 18. 按导入精确裁剪与模块化封装规范
 
 可执行体积与编译耗时的根本保障不是事后靠启发式剪枝或链接器猜死代码，而是**前端按导入精确加载**：

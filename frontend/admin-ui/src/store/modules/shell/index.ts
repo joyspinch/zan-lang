@@ -6,114 +6,46 @@ import { request } from '@/service/request';
 import { setToken } from '@/store/modules/auth/shared';
 import { useTabStore } from '@/store/modules/tab';
 import { removeScopedLocalStorageItem } from '@/utils/account';
+import {
+  buildActiveBlockingState,
+  normalizeContextOptions,
+  normalizeExternalAuthConfig,
+  normalizeHeaderBadges,
+  normalizeNotifyConfig,
+  normalizeTenantSwitcherConfig,
+  resolveDisplayBrand,
+  resolvePreferredContextValue,
+  sanitizeMetaText
+} from './shell-helpers';
+import type {
+  ActiveBlockingState,
+  ShellBlockingCodeRule,
+  ShellContextOption,
+  ShellContextSwitcherConfig,
+  ShellExternalAuthAgentConfig,
+  ShellExternalAuthConfig,
+  ShellExternalAuthMockConfig,
+  ShellHeaderBadge,
+  ShellNotifyConfig,
+  ShellTaskStreamConfig,
+  ShellTenantSwitcherConfig,
+  ShellTenantSwitcherOption
+} from './shell-helpers';
 
-export interface ShellContextOption {
-  label: string;
-  value: string;
-  meta?: Record<string, any>;
-}
-
-export interface ShellContextSwitcherConfig {
-  paramName: string;
-  label?: string;
-  defaultValue?: string;
-  options?: ShellContextOption[];
-  optionsUrl?: string;
-}
-
-export interface ShellBlockingCodeRule {
-  title?: string;
-  description?: string;
-  actionText?: string;
-  actionUrl?: string;
-  recheckUrl?: string;
-  recheckText?: string;
-}
-
-export interface ShellExternalAuthAgentConfig {
-  enabled: boolean;
-  url: string;
-  title?: string;
-  usernameLabel?: string;
-  usernamePlaceholder?: string;
-  passwordLabel?: string;
-  passwordPlaceholder?: string;
-}
-
-export interface ShellExternalAuthMockConfig {
-  enabled: boolean;
-  url: string;
-  title?: string;
-  nickLabel?: string;
-  defaultNick?: string;
-  autoOnPrimary?: boolean;
-  allowExpiredTest?: boolean;
-  expiredLabel?: string;
-}
-
-export interface ShellExternalAuthConfig {
-  enabled: boolean;
-  provider?: string;
-  modeLabel?: string;
-  primaryButtonText?: string;
-  authorizeEndpoint?: string;
-  authorizeUrl?: string;
-  exchangeUrl?: string;
-  autoRedirect?: boolean;
-  mockMode?: boolean;
-  containerBridges?: string[];
-  qianniuLoginUrl?: string;
-  qianniuAppxBridge?: boolean;
-  qianniuHint?: boolean;
-  agentLogin?: ShellExternalAuthAgentConfig;
-  mockQuickLogin?: ShellExternalAuthMockConfig;
-}
-
-export interface ShellTaskStreamConfig {
-  streamUrl?: string;
-  cancelUrl?: string;
-  retryUrl?: string;
-  rollbackUrl?: string;
-}
-
-export interface ActiveBlockingState {
-  code: string;
-  title: string;
-  description: string;
-  actionText?: string;
-  actionUrl?: string;
-  recheckUrl?: string;
-  recheckText?: string;
-}
-
-export interface ShellTenantSwitcherOption {
-  value: number;
-  label: string;
-  code?: string;
-}
-
-export interface ShellTenantSwitcherConfig {
-  label?: string;
-  switchUrl: string;
-  exitUrl: string;
-  currentId: number;
-  options: ShellTenantSwitcherOption[];
-}
-
-export interface ShellNotifyConfig {
-  pagePath?: string;
-  unreadUrl: string;
-  streamUrl?: string;
-  readUrl?: string;
-}
-
-export interface ShellHeaderBadge {
-  id?: string;
-  text: string;
-  type?: 'default' | 'info' | 'success' | 'warning' | 'error';
-  route?: string;
-  hideOnMobile?: boolean;
-}
+export type {
+  ActiveBlockingState,
+  ShellBlockingCodeRule,
+  ShellContextOption,
+  ShellContextSwitcherConfig,
+  ShellExternalAuthAgentConfig,
+  ShellExternalAuthConfig,
+  ShellExternalAuthMockConfig,
+  ShellHeaderBadge,
+  ShellNotifyConfig,
+  ShellTaskStreamConfig,
+  ShellTenantSwitcherConfig,
+  ShellTenantSwitcherOption
+};
 
 const CONTEXT_STORAGE_PREFIX = 'zan_shell_ctx_';
 
@@ -160,12 +92,9 @@ export const useShellStore = defineStore('shell', () => {
     () => contextOptions.value.find(opt => opt.value === contextValue.value) || null
   );
 
-  const displayBrand = computed(() => {
-    if ((tenantId.value > 0 || !isPlatformHost.value) && companyName.value) return companyName.value;
-    const st = siteTitle.value.trim();
-    if (st && st !== '{{NAME}}') return st;
-    return companyName.value || '';
-  });
+  const displayBrand = computed(() =>
+    resolveDisplayBrand(tenantId.value, isPlatformHost.value, siteTitle.value, companyName.value)
+  );
 
   function setContextValue(nextValue: string) {
     const normalized = String(nextValue ?? '').trim();
@@ -182,28 +111,13 @@ export const useShellStore = defineStore('shell', () => {
     contextRevision.value += 1;
   }
 
-  function normalizeOptions(raw: any): ShellContextOption[] {
-    const list = Array.isArray(raw) ? raw : Array.isArray(raw?.data) ? raw.data : Array.isArray(raw?.items) ? raw.items : [];
-    return list
-      .map((item: any) => {
-        if (typeof item === 'string' || typeof item === 'number') {
-          return { label: String(item), value: String(item) };
-        }
-        const value = String(item?.value ?? item?.code ?? item?.id ?? '').trim();
-        const label = String(item?.label ?? item?.name ?? item?.title ?? value).trim();
-        if (!value) return null;
-        return { label, value, meta: item };
-      })
-      .filter(Boolean) as ShellContextOption[];
-  }
-
   async function loadContextOptions(cfg: ShellContextSwitcherConfig, revision: number) {
-    let options = normalizeOptions(cfg.options);
+    let options = normalizeContextOptions(cfg.options);
     if (options.length === 0 && cfg.optionsUrl) {
       try {
         const res = await request<any>({ url: cfg.optionsUrl, method: 'get' });
         if (!res?.error) {
-          options = normalizeOptions(res?.data);
+          options = normalizeContextOptions(res?.data);
         }
       } catch {
         // keep empty fallback
@@ -218,13 +132,7 @@ export const useShellStore = defineStore('shell', () => {
     } catch {
       saved = '';
     }
-    const preferred =
-      (saved && options.some(o => o.value === saved) ? saved : '') ||
-      (cfg.defaultValue && options.some(o => o.value === cfg.defaultValue) ? cfg.defaultValue : '') ||
-      options[0]?.value ||
-      cfg.defaultValue ||
-      '';
-    contextValue.value = preferred;
+    contextValue.value = resolvePreferredContextValue(options, saved, cfg.defaultValue);
   }
 
   let metaRevision = 0;
@@ -246,65 +154,18 @@ export const useShellStore = defineStore('shell', () => {
         if (revision !== metaRevision || res?.error || !res?.data) return;
         const meta = res.data as Record<string, any>;
         protocolVersion.value = String(meta.protocolVersion || '1.1');
-        const rawSiteTitle = String(meta.siteTitle || '').trim();
-        siteTitle.value = rawSiteTitle === '{{NAME}}' ? '' : rawSiteTitle;
+        siteTitle.value = sanitizeMetaText(meta.siteTitle);
         loginSubtitle.value = String(meta.loginSubtitle || '').trim();
-        const rawFooterText = String(meta.footerText || '').trim();
-        footerText.value = rawFooterText === '{{NAME}}' ? '' : rawFooterText;
+        footerText.value = sanitizeMetaText(meta.footerText);
         profilePath.value = String(meta.profilePath || '').trim();
         profileLabel.value = String(meta.profileLabel || '').trim();
-        headerBadges.value = Array.isArray(meta.headerBadges)
-          ? meta.headerBadges
-              .filter((b: any) => b && typeof b === 'object' && String(b.text || '').trim())
-              .map((b: any) => ({
-                id: b.id ? String(b.id) : undefined,
-                text: String(b.text).trim(),
-                type: b.type || 'info',
-                route: b.route ? String(b.route).trim() : undefined,
-                hideOnMobile: Boolean(b.hideOnMobile)
-              }))
-          : [];
+        headerBadges.value = normalizeHeaderBadges(meta.headerBadges);
         globalSearchUrl.value = String(meta.globalSearchUrl || '').trim();
-        if (meta.notify && typeof meta.notify === 'object' && meta.notify.unreadUrl) {
-          notifyConfig.value = {
-            pagePath: String(meta.notify.pagePath || '').trim() || undefined,
-            unreadUrl: String(meta.notify.unreadUrl || '').trim(),
-            streamUrl: String(meta.notify.streamUrl || '').trim() || undefined,
-            readUrl: String(meta.notify.readUrl || '').trim() || undefined
-          };
-        } else {
-          notifyConfig.value = null;
-        }
-        capabilities.value = (meta.capabilities && typeof meta.capabilities === 'object') ? meta.capabilities : {};
-        blockingCodes.value = (meta.blockingCodes && typeof meta.blockingCodes === 'object') ? meta.blockingCodes : {};
-        taskStreamConfig.value = (meta.taskStream && typeof meta.taskStream === 'object') ? meta.taskStream : {};
-        if (meta.externalAuth && typeof meta.externalAuth === 'object' && meta.externalAuth.enabled) {
-          externalAuth.value = {
-            enabled: Boolean(meta.externalAuth.enabled),
-            provider: String(meta.externalAuth.provider || '').trim() || undefined,
-            modeLabel: String(meta.externalAuth.modeLabel || '').trim() || undefined,
-            primaryButtonText: String(meta.externalAuth.primaryButtonText || '').trim() || undefined,
-            authorizeEndpoint: String(meta.externalAuth.authorizeEndpoint || '').trim() || undefined,
-            authorizeUrl: String(meta.externalAuth.authorizeUrl || '').trim() || undefined,
-            exchangeUrl: String(meta.externalAuth.exchangeUrl || '').trim() || undefined,
-            autoRedirect: Boolean(meta.externalAuth.autoRedirect),
-            mockMode: Boolean(meta.externalAuth.mockMode),
-            containerBridges: Array.isArray(meta.externalAuth.containerBridges)
-              ? meta.externalAuth.containerBridges.map((s: any) => String(s).trim()).filter(Boolean)
-              : undefined,
-            qianniuLoginUrl: String(meta.externalAuth.qianniuLoginUrl || '').trim() || undefined,
-            qianniuAppxBridge: Boolean(meta.externalAuth.qianniuAppxBridge),
-            qianniuHint: Boolean(meta.externalAuth.qianniuHint),
-            agentLogin: meta.externalAuth.agentLogin && typeof meta.externalAuth.agentLogin === 'object'
-              ? meta.externalAuth.agentLogin
-              : undefined,
-            mockQuickLogin: meta.externalAuth.mockQuickLogin && typeof meta.externalAuth.mockQuickLogin === 'object'
-              ? meta.externalAuth.mockQuickLogin
-              : undefined
-          };
-        } else {
-          externalAuth.value = null;
-        }
+        notifyConfig.value = normalizeNotifyConfig(meta.notify);
+        capabilities.value = meta.capabilities && typeof meta.capabilities === 'object' ? meta.capabilities : {};
+        blockingCodes.value = meta.blockingCodes && typeof meta.blockingCodes === 'object' ? meta.blockingCodes : {};
+        taskStreamConfig.value = meta.taskStream && typeof meta.taskStream === 'object' ? meta.taskStream : {};
+        externalAuth.value = normalizeExternalAuthConfig(meta.externalAuth);
         extraMeta.value = meta;
 
         multiTenant.value = Boolean(capabilities.value.multiTenant || meta.isPlatformHost !== undefined || meta.tenantId !== undefined);
@@ -317,23 +178,7 @@ export const useShellStore = defineStore('shell', () => {
           meta.impersonationExitUrl || meta.impersonation?.exitUrl || ''
         ).trim();
         allowCompanyOverride.value = Boolean(meta.allowCompanyOverride);
-
-        const rawTs = meta.tenantSwitcher;
-        if (rawTs && typeof rawTs === 'object' && Array.isArray(rawTs.options) && rawTs.options.length > 0) {
-          tenantSwitcher.value = {
-            label: String(rawTs.label || '管理视角'),
-            switchUrl: String(rawTs.switchUrl || '').trim(),
-            exitUrl: String(rawTs.exitUrl || '').trim(),
-            currentId: Number(rawTs.currentId ?? tenantId.value ?? 0),
-            options: rawTs.options.map((opt: any) => ({
-              value: Number(opt?.value ?? 0),
-              label: String(opt?.label ?? ''),
-              code: opt?.code ? String(opt.code) : undefined
-            }))
-          };
-        } else {
-          tenantSwitcher.value = null;
-        }
+        tenantSwitcher.value = normalizeTenantSwitcherConfig(meta.tenantSwitcher, tenantId.value);
 
         if (meta.contextSwitcher && typeof meta.contextSwitcher === 'object' && meta.contextSwitcher.paramName) {
           contextSwitcher.value = meta.contextSwitcher as ShellContextSwitcherConfig;
@@ -375,18 +220,10 @@ export const useShellStore = defineStore('shell', () => {
 
   function triggerBlockingCode(code: string, fallbackMessage?: string, payload?: Record<string, any>): boolean {
     const key = String(code || '').trim();
-    if (!key) return false;
-    const rule = blockingCodes.value[key];
-    if (!rule) return false;
-    activeBlocking.value = {
-      code: key,
-      title: String(payload?.title || rule.title || '访问受限'),
-      description: String(fallbackMessage || payload?.msg || rule.description || '当前账号状态受限，请处理后重试。'),
-      actionText: String(payload?.actionText || rule.actionText || '').trim() || undefined,
-      actionUrl: String(payload?.actionUrl || payload?.renewUrl || rule.actionUrl || '').trim() || undefined,
-      recheckUrl: String(payload?.recheckUrl || rule.recheckUrl || '').trim() || undefined,
-      recheckText: String(payload?.recheckText || rule.recheckText || '').trim() || undefined
-    };
+    if (!key || !Object.prototype.hasOwnProperty.call(blockingCodes.value, key)) return false;
+    const next = buildActiveBlockingState(key, blockingCodes.value[key], fallbackMessage, payload);
+    if (!next) return false;
+    activeBlocking.value = next;
     return true;
   }
 

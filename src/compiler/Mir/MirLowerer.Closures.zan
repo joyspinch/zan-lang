@@ -127,6 +127,7 @@ public partial class MirLowerer {
         }
 
         List<int> parts = new List<int>();
+        bool multiPart = n.ListLen >= 2;
         for (int i = 0; i < n.ListLen; i = i + 1) {
             int childId = this.Arena.GetChild(nodeId, i);
             int partVal = this.LowerExpr(childId);
@@ -146,11 +147,39 @@ public partial class MirLowerer {
                 }
             }
             if (partStr < 0) {
-                partStr = this.EnsureStringLocal(partVal, partType, n.Span);
+                if (multiPart && this.TryPrepareInlineConcatPart(partVal, partType, n.Span, out partStr)) {
+                    // Formatted directly into a stack buffer by EmitStrConcatN (zero temp alloc).
+                } else {
+                    partStr = this.EnsureStringLocal(partVal, partType, n.Span);
+                }
             }
             parts.Add(partStr);
         }
         return this.EmitStringConcatParts(parts, n.Span);
+    }
+
+    private bool TryPrepareInlineConcatPart(int valLocal, int valType, SourceSpan span, out int outLocal) {
+        outLocal = -1;
+        if (valLocal < 0) { return false; }
+        if (valType == this.Sema.Types.TypeString || valType == this.Sema.Types.TypeBool) {
+            outLocal = valLocal;
+            return true;
+        }
+        int unwrapped = this.Sema.Types.UnwrapRef(valType);
+        if (unwrapped != valType) { return false; }
+        if (unwrapped != this.Sema.Types.TypeChar && this.Sema.Types.IsInteger(unwrapped)) {
+            outLocal = valLocal;
+            return true;
+        }
+        SemaType ti = this.Sema.Types.GetType(unwrapped);
+        if (ti.Kind == TypeKind.Enum) {
+            int under = this.EnumUnderlyingType(unwrapped);
+            int num = this.AllocTemp(under, span);
+            this.Emit(MirInst.MakeCast(num, under, valLocal, span));
+            outLocal = num;
+            return true;
+        }
+        return false;
     }
 
     private int FormatInterpPart(int valLocal, int valType, int fmtTextId, SourceSpan span) {
@@ -287,6 +316,9 @@ public partial class MirLowerer {
         s.LabelScopeDepths = this.curLabelScopeDepths;
         s.LabelArcMarks = this.curLabelArcMarks;
         s.BodyHasLabels = this.curBodyHasLabels;
+        s.ThrowCleanupBlocks = this.curThrowCleanupBlocks;
+        s.SharedThrowExLocal = this.curSharedThrowExLocal;
+        s.ThrowCleanupFunc = this.curThrowCleanupFunc;
         return s;
     }
 
@@ -323,6 +355,9 @@ public partial class MirLowerer {
         this.curLabelScopeDepths = s.LabelScopeDepths;
         this.curLabelArcMarks = s.LabelArcMarks;
         this.curBodyHasLabels = s.BodyHasLabels;
+        this.curThrowCleanupBlocks = s.ThrowCleanupBlocks;
+        this.curSharedThrowExLocal = s.SharedThrowExLocal;
+        this.curThrowCleanupFunc = s.ThrowCleanupFunc;
     }
 
     private int ExtractFuncRetType(int delegateOrFuncTypeId) {
@@ -502,6 +537,9 @@ public partial class MirLowerer {
         this.curLabelBlocks = new Dictionary<int, int>();
         this.curLabelScopeDepths = new Dictionary<int, int>();
         this.curLabelArcMarks = new Dictionary<int, int>();
+        this.curThrowCleanupBlocks = new Dictionary<string, int>();
+        this.curSharedThrowExLocal = -1;
+        this.curThrowCleanupFunc = wrapperFn;
         if (n.A >= 0 && this.Arena.GetNode(n.A).Kind == AstKind.Block) {
             this.PrescanLabelDepths(n.A, 0);
         }
@@ -832,6 +870,7 @@ public partial class MirLowerer {
 
         int siteId = 0x00200000 + this.module.Closures.Count + 1;
         MirClosureInfo cinfo = new MirClosureInfo(0, wrapperFid, delegateTypeId, siteId);
+        cinfo.IsMethodGroup = true;
 
         if (hasRecv) {
             cinfo.CaptureOffsets.Add(ptrSize);

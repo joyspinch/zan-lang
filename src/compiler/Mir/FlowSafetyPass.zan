@@ -143,6 +143,10 @@ public class FlowSafetyPass {
     private const int MaxInterBlockCondCells = 500000;
 
     public static MirOptStats Run(MirModule mod, DiagEngine diag) {
+        return FlowSafetyPass.Run(mod, diag, false);
+    }
+
+    public static MirOptStats Run(MirModule mod, DiagEngine diag, bool strictFlow) {
         MirOptStats stats = MirOptStats.Zero();
         if (mod == null) { return stats; }
 
@@ -158,9 +162,18 @@ public class FlowSafetyPass {
             if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fn.Locals.Count == 0) {
                 continue;
             }
-            FlowSafetyPass.AnalyzeFunc(mod, fn, typeIsNullTracked, ws, diag, ref stats);
+            FlowSafetyPass.AnalyzeFunc(mod, fn, typeIsNullTracked, ws, strictFlow, diag, ref stats);
         }
         return stats;
+    }
+
+    private static DiagSeverity SeverityFor(DiagEngine diag, SourceSpan span, bool strict) {
+        if (!strict) { return DiagSeverity.Warning; }
+        SourceMap sm = diag != null ? diag.GetSourceMap() : null;
+        if (sm != null && !NullFlowChecker.IsUserFile(sm, span.FileId)) {
+            return DiagSeverity.Warning;
+        }
+        return DiagSeverity.Error;
     }
 
     private static NullCondFact MakeTopFact() {
@@ -195,6 +208,7 @@ public class FlowSafetyPass {
         bool anyTrackInit,
         bool anyTrackNull,
         FlowSafetyWorkspace ws,
+        bool strictFlow,
         DiagEngine diag,
         ref MirOptStats stats
     ) {
@@ -221,11 +235,15 @@ public class FlowSafetyPass {
         for (int i = 0; i < instCount; i = i + 1) {
             MirInst inst = insts[i];
             FlowSafetyPass.CheckInstDiagnostics(
-                mod, fn, inst, isNullableRef, curInit, curNull, anyTrackInit, anyTrackNull, false, diag,
+                mod, fn, inst, isNullableRef, curInit, curNull, anyTrackInit, anyTrackNull, false, strictFlow, diag,
                 ref lastErrLocal, ref lastErrStart, ref stats
             );
             FlowSafetyPass.StepInst(fn, inst, nLocals, isNullableRef, null, null, 0, curInit, curNull, null);
         }
+        FlowSafetyPass.CheckTermDiagnostics(
+            mod, fn, fn.Blocks[0].Term, isNullableRef, curInit, curNull, anyTrackInit, anyTrackNull, false, strictFlow, diag,
+            ref lastErrLocal, ref lastErrStart, ref stats
+        );
     }
 
     private static void AnalyzeFunc(
@@ -233,6 +251,7 @@ public class FlowSafetyPass {
         MirFunc fn,
         bool[] typeIsNullTracked,
         FlowSafetyWorkspace ws,
+        bool strictFlow,
         DiagEngine diag,
         ref MirOptStats stats
     ) {
@@ -265,7 +284,7 @@ public class FlowSafetyPass {
 
         // Fast path for single-block acyclic functions (no inter-block branch edges exist).
         if (nBlocks == 1 && !FlowSafetyPass.TermCanLoopToZero(fn, blocks[0].Term)) {
-            FlowSafetyPass.AnalyzeSingleBlockFast(mod, fn, isNullableRef, anyTrackInit, anyTrackNull, ws, diag, ref stats);
+            FlowSafetyPass.AnalyzeSingleBlockFast(mod, fn, isNullableRef, anyTrackInit, anyTrackNull, ws, strictFlow, diag, ref stats);
             return;
         }
 
@@ -580,11 +599,15 @@ public class FlowSafetyPass {
             for (int i = 0; i < instCount; i = i + 1) {
                 MirInst inst = insts[i];
                 FlowSafetyPass.CheckInstDiagnostics(
-                    mod, fn, inst, isNullableRef, curInit, curNull, anyTrackInit, anyTrackNull, blockInTry, diag,
+                    mod, fn, inst, isNullableRef, curInit, curNull, anyTrackInit, anyTrackNull, blockInTry, strictFlow, diag,
                     ref lastErrLocal, ref lastErrStart, ref stats
                 );
                 FlowSafetyPass.StepInst(fn, inst, nLocals, isNullableRef, isCondTarget, condLocals, nCond, curInit, curNull, condFacts);
             }
+            FlowSafetyPass.CheckTermDiagnostics(
+                mod, fn, blocks[b].Term, isNullableRef, curInit, curNull, anyTrackInit, anyTrackNull, blockInTry, strictFlow, diag,
+                ref lastErrLocal, ref lastErrStart, ref stats
+            );
         }
     }
 
@@ -1221,6 +1244,7 @@ public class FlowSafetyPass {
         bool anyTrackInit,
         bool anyTrackNull,
         bool blockInTry,
+        bool strictFlow,
         DiagEngine diag,
         ref int lastErrLocal,
         ref int lastErrStart,
@@ -1295,7 +1319,7 @@ public class FlowSafetyPass {
                             string locName = FlowSafetyPass.FormatLocalName(mod, fn, derefLocal);
                             string ctxSuffix = blockInTry ? " (inside try block)" : "";
                             diag.ReportRich(
-                                DiagSeverity.Warning,
+                                FlowSafetyPass.SeverityFor(diag, inst.Span, strictFlow),
                                 "W2202",
                                 "null-safety",
                                 "definite null dereference of '" + locName + "' during " + derefKind + ctxSuffix,
@@ -1319,20 +1343,110 @@ public class FlowSafetyPass {
         bool skipSrcAUninit = op == MirOp.SetField && (inst.Flags & MirInstFlags.StaticField()) == 0 &&
                               inst.SrcA >= 0 && inst.SrcA < nLocals && !isNullableRef[inst.SrcA];
         if (!skipSrcAUninit) {
-            FlowSafetyPass.CheckUninitUse(mod, fn, inst.SrcA, nLocals, curInit, inst.Span, diag);
+            FlowSafetyPass.CheckUninitUse(mod, fn, inst.SrcA, nLocals, curInit, inst.Span, strictFlow, diag);
         }
-        FlowSafetyPass.CheckUninitUse(mod, fn, inst.SrcB, nLocals, curInit, inst.Span, diag);
-        FlowSafetyPass.CheckUninitUse(mod, fn, inst.SrcC, nLocals, curInit, inst.Span, diag);
+        FlowSafetyPass.CheckUninitUse(mod, fn, inst.SrcB, nLocals, curInit, inst.Span, strictFlow, diag);
+        FlowSafetyPass.CheckUninitUse(mod, fn, inst.SrcC, nLocals, curInit, inst.Span, strictFlow, diag);
+        int aLen = inst.ArgLen;
+        if (aLen > 0) {
+            int aStart = inst.ArgStart;
+            int poolLen = fn.ArgPool.Count;
+            for (int a = 0; a < aLen; a = a + 1) {
+                int ai = aStart + a;
+                if (ai >= 0 && ai < poolLen) {
+                    FlowSafetyPass.CheckUninitUse(mod, fn, fn.ArgPool[ai], nLocals, curInit, inst.Span, strictFlow, diag);
+                }
+            }
+        }
     }
 
-    private static void CheckUninitUse(MirModule mod, MirFunc fn, int localId, int nLocals, int[] curInit, SourceSpan span, DiagEngine diag) {
-        if (localId < 0 || localId >= nLocals || curInit[localId] != InitUninit) { return; }
+    private static void CheckTermDiagnostics(
+        MirModule mod,
+        MirFunc fn,
+        MirTerm t,
+        bool[] isNullableRef,
+        int[] curInit,
+        int[] curNull,
+        bool anyTrackInit,
+        bool anyTrackNull,
+        bool blockInTry,
+        bool strictFlow,
+        DiagEngine diag,
+        ref int lastErrLocal,
+        ref int lastErrStart,
+        ref MirOptStats stats
+    ) {
+        if (!t.Span.IsValid()) { return; }
+        int nLocals = fn.Locals.Count;
+        if (anyTrackNull && t.Kind == MirTermKind.Invoke && (t.Flags & MirInstFlags.VirtualCall()) != 0 &&
+            t.ArgLen > 0 && t.ArgStart >= 0 && t.ArgStart < fn.ArgPool.Count) {
+            int recv = fn.ArgPool[t.ArgStart];
+            if (recv >= 0 && recv < nLocals && isNullableRef[recv]) {
+                int nState = curNull[recv];
+                if (nState == NullDefNonNull) {
+                    stats.NullChecksProven = stats.NullChecksProven + 1;
+                } else if (nState == NullDefNull && !fn.Locals[recv].IsTemp) {
+                    if (recv != lastErrLocal || t.Span.Start != lastErrStart) {
+                        lastErrLocal = recv;
+                        lastErrStart = t.Span.Start;
+                        stats.DefiniteNullErrors = stats.DefiniteNullErrors + 1;
+                        if (diag != null) {
+                            string locName = FlowSafetyPass.FormatLocalName(mod, fn, recv);
+                            string ctxSuffix = blockInTry ? " (inside try block)" : "";
+                            diag.ReportRich(
+                                FlowSafetyPass.SeverityFor(diag, t.Span, strictFlow),
+                                "W2202",
+                                "null-safety",
+                                "definite null dereference of '" + locName + "' during virtual method call" + ctxSuffix,
+                                t.Span,
+                                "initialize '" + locName + "' or guard with 'if (" + locName + " != null)' before dereferencing",
+                                null,
+                                null
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if (!anyTrackInit) { return; }
+        switch (t.Kind) {
+            case MirTermKind.Branch:
+            case MirTermKind.Switch:
+                FlowSafetyPass.CheckUninitUse(mod, fn, t.CondLocal, nLocals, curInit, t.Span, strictFlow, diag);
+                break;
+            case MirTermKind.Return:
+            case MirTermKind.Throw:
+                FlowSafetyPass.CheckUninitUse(mod, fn, t.RetLocal, nLocals, curInit, t.Span, strictFlow, diag);
+                break;
+            case MirTermKind.Invoke: {
+                int aLen = t.ArgLen;
+                if (aLen > 0) {
+                    int aStart = t.ArgStart;
+                    int poolLen = fn.ArgPool.Count;
+                    for (int a = 0; a < aLen; a = a + 1) {
+                        int ai = aStart + a;
+                        if (ai >= 0 && ai < poolLen) {
+                            FlowSafetyPass.CheckUninitUse(mod, fn, fn.ArgPool[ai], nLocals, curInit, t.Span, strictFlow, diag);
+                        }
+                    }
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    private static void CheckUninitUse(MirModule mod, MirFunc fn, int localId, int nLocals, int[] curInit, SourceSpan span, bool strictFlow, DiagEngine diag) {
+        if (localId < 0 || localId >= nLocals) { return; }
+        int st = curInit[localId];
+        if (st != InitUninit && st != InitMaybe) { return; }
         MirLocal loc = fn.Locals[localId];
         if (loc.IsTemp || loc.IsParam || loc.NameId <= 0) { return; }
         if (diag != null) {
             string name = FlowSafetyPass.FormatLocalName(mod, fn, localId);
             diag.ReportRich(
-                DiagSeverity.Warning,
+                FlowSafetyPass.SeverityFor(diag, span, strictFlow),
                 "W2201",
                 "flow-safety",
                 "use of potentially uninitialized local variable '" + name + "'",

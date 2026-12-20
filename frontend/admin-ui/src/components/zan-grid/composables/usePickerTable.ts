@@ -3,6 +3,11 @@ import type { ComputedRef, Ref } from 'vue';
 import type { DataTableColumns, DataTableRowKey } from 'naive-ui';
 import { request } from '@/service/request';
 import { unwrapListPayload } from '@/utils/payload';
+import {
+  buildPickerDataColumns,
+  filterPickerRows,
+  resolvePickerRowKey
+} from './picker-table-helpers';
 
 export interface PickerTabItem {
   key: string;
@@ -43,42 +48,21 @@ export function usePickerTable(options: UsePickerTableOptions): UsePickerTableRe
   let fetchController: AbortController | null = null;
   let fetchSeq = 0;
 
-  const filteredRows = computed(() => {
-    const kw = keyword.value.trim().toLowerCase();
-    if (!kw) return rows.value;
-    return rows.value.filter(row =>
-      Object.values(row || {}).some(v => String(v ?? '').toLowerCase().includes(kw))
-    );
-  });
+  const filteredRows = computed(() => filterPickerRows(rows.value, keyword.value));
 
   const tableColumns = computed<DataTableColumns<any>>(() => {
     const selectionCol: any = { type: 'selection', multiple: options.multiple.value };
     if (options.selectionDisabled) {
       selectionCol.disabled = options.selectionDisabled;
     }
-    const cols: DataTableColumns<any> = [selectionCol];
-    const rawCols = Array.isArray(options.cfg.value.columns) ? options.cfg.value.columns : [];
-    if (rawCols.length > 0) {
-      rawCols.forEach((c: any) => {
-        cols.push({
-          title: String(c.title || c.headerName || c.label || c.key || c.field || ''),
-          key: String(c.key || c.field || ''),
-          width: c.width ? Number(c.width) : undefined,
-          ellipsis: { tooltip: true }
-        });
-      });
-    } else if (rows.value.length > 0) {
-      Object.keys(rows.value[0])
-        .slice(0, options.maxAutoColumns ?? 6)
-        .forEach(key => {
-          cols.push({ title: key, key, ellipsis: { tooltip: true } });
-        });
-    }
-    return cols;
+    return [
+      selectionCol,
+      ...buildPickerDataColumns(options.cfg.value.columns, rows.value, options.maxAutoColumns)
+    ];
   });
 
   function resolveRowKey(row: any): DataTableRowKey {
-    return row?.[options.rowKeyField.value] ?? row?.id ?? JSON.stringify(row);
+    return resolvePickerRowKey(row, options.rowKeyField.value);
   }
 
   async function loadRows() {

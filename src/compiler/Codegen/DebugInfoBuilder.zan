@@ -22,6 +22,7 @@ public class DebugInfoBuilder {
     private const uint DwAteBoolean = 2U;
     private const uint DwAteFloat = 4U;
     private const uint DwAteSigned = 5U;
+    private const uint DwAteSignedChar = 6U;
     private const uint DwAteUnsigned = 7U;
     private const uint DwAteUnsignedChar = 8U;
 
@@ -53,6 +54,9 @@ public class DebugInfoBuilder {
     private nint diU64;
     private nint diF32;
     private nint diF64;
+    private nint diChar;
+    private nint diString;
+    private nint diDecimal;
     private nint diPtr;
 
     private nint curSubprogram;
@@ -98,6 +102,9 @@ public class DebugInfoBuilder {
         this.diU64 = 0;
         this.diF32 = 0;
         this.diF64 = 0;
+        this.diChar = 0;
+        this.diString = 0;
+        this.diDecimal = 0;
         this.diPtr = 0;
 
         this.curSubprogram = 0;
@@ -167,9 +174,14 @@ public class DebugInfoBuilder {
         this.diU64 = this.dib.CreateBasicType("ulong", 64UL, DwAteUnsigned, 0U);
         this.diF32 = this.dib.CreateBasicType("float", 32UL, DwAteFloat, 0U);
         this.diF64 = this.dib.CreateBasicType("double", 64UL, DwAteFloat, 0U);
+        this.diChar = this.dib.CreateBasicType("char", 8UL, DwAteSignedChar, 0U);
 
         this.ptrBits = (this.mir != null && this.mir.Target != null) ? ((ulong)this.mir.Target.PointerSize() * 8UL) : 64UL;
         this.diPtr = this.dib.CreatePointerType(this.diU8, this.ptrBits, (uint)this.ptrBits, "ptr");
+        // Zan strings point directly at their NUL-terminated UTF-8 payload ([+0..]),
+        // so a char* DWARF type renders them natively as readable text in lldb/gdb.
+        this.diString = this.dib.CreatePointerType(this.diChar, this.ptrBits, (uint)this.ptrBits, "string");
+        if (this.diString == 0) { this.diString = this.diPtr; }
         this.emptyExprMd = this.dib.CreateExpression();
 
         this.enabled = true;
@@ -474,6 +486,65 @@ public class DebugInfoBuilder {
         return cachedHandle;
     }
 
+    private nint GetOrBuildDecimalDiType() {
+        if (this.diDecimal != 0) { return this.diDecimal; }
+        if (this.dib == null) { return this.diPtr; }
+        // Matches LlvmTypeMapper.GetDecimalStructType: { i32 flags, i32 hi, i64 lo } (16B, align 8).
+        nint[] fields = new nint[3];
+        fields[0] = this.dib.CreateMemberType(this.cuMd, "flags", this.primaryFileMd, 1U, 32UL, 32U, 0UL, 0U, this.diU32);
+        fields[1] = this.dib.CreateMemberType(this.cuMd, "hi", this.primaryFileMd, 1U, 32UL, 32U, 32UL, 0U, this.diU32);
+        fields[2] = this.dib.CreateMemberType(this.cuMd, "lo", this.primaryFileMd, 1U, 64UL, 64U, 64UL, 0U, this.diU64);
+        nint st = this.dib.CreateStructType(
+            this.cuMd, "decimal", this.primaryFileMd, 1U,
+            128UL, 64U, 0U, 0, fields, DwarfLangC, 0, "zan.di.decimal");
+        this.diDecimal = st != 0 ? st : this.diPtr;
+        return this.diDecimal;
+    }
+
+    private nint BuildNullableDiType(int typeId, SemaType ti) {
+        if (ti.ElemTypeId <= 0 || this.mir == null || this.mir.Types == null) {
+            return this.diPtr;
+        }
+        if (!this.mir.Types.IsValueType(ti.ElemTypeId)) {
+            nint refDi = this.MapDiType(ti.ElemTypeId);
+            if (refDi == 0) { refDi = this.diPtr; }
+            this.typeCache[typeId] = refDi;
+            return refDi;
+        }
+        if (this.dib == null) { return this.diPtr; }
+        // Matches LlvmTypeMapper.MapNullableType: { i8 HasValue, [align-1 x i8] pad, T Value }.
+        this.typeCache[typeId] = this.diPtr;
+        int elemAlign = this.mapper != null ? this.mapper.GetTypeAlignBytes(ti.ElemTypeId) : 1;
+        if (elemAlign < 1) { elemAlign = 1; }
+        int elemSize = this.mapper != null ? this.mapper.GetTypeSizeBytes(ti.ElemTypeId) : 1;
+        if (elemSize < 1) { elemSize = 1; }
+        int totalBytes = TypeInterner.AlignUp(elemAlign + elemSize, elemAlign);
+        nint elemDi = this.MapDiType(ti.ElemTypeId);
+        if (elemDi == 0) { elemDi = this.diPtr; }
+        nint[] fields = new nint[2];
+        fields[0] = this.dib.CreateMemberType(this.cuMd, "HasValue", this.primaryFileMd, 1U, 8UL, 8U, 0UL, 0U, this.diBool);
+        fields[1] = this.dib.CreateMemberType(this.cuMd, "Value", this.primaryFileMd, 1U, (ulong)elemSize * 8UL, (uint)elemAlign * 8U, (ulong)elemAlign * 8UL, 0U, elemDi);
+        nint st = this.dib.CreateStructType(
+            this.cuMd, "Nullable_" + Convert.ToString(ti.ElemTypeId), this.primaryFileMd, 1U,
+            (ulong)totalBytes * 8UL, (uint)elemAlign * 8U, 0U, 0, fields, DwarfLangC, 0, "zan.di.nul." + Convert.ToString(typeId));
+        nint res = st != 0 ? st : this.diPtr;
+        this.typeCache[typeId] = res;
+        return res;
+    }
+
+    private nint BuildPointerDiType(int typeId, SemaType ti) {
+        if (this.dib == null || ti.ElemTypeId <= 0) {
+            return this.diPtr;
+        }
+        this.typeCache[typeId] = this.diPtr;
+        nint elemDi = this.MapDiType(ti.ElemTypeId);
+        if (elemDi == 0) { elemDi = this.diU8; }
+        nint ptrMd = this.dib.CreatePointerType(elemDi, this.ptrBits, (uint)this.ptrBits, "");
+        nint res = ptrMd != 0 ? ptrMd : this.diPtr;
+        this.typeCache[typeId] = res;
+        return res;
+    }
+
     private nint MapDiType(int typeId) {
         if (this.mir == null || this.mir.Types == null || typeId <= 0) {
             return 0;
@@ -498,6 +569,8 @@ public class DebugInfoBuilder {
             case TypeKind.U64: return this.diU64;
             case TypeKind.F32: return this.diF32;
             case TypeKind.F64: return this.diF64;
+            case TypeKind.Decimal:
+                return this.GetOrBuildDecimalDiType();
             case TypeKind.NInt:
                 return this.ptrBits == 32UL ? this.diI32 : this.diI64;
             case TypeKind.NUInt:
@@ -511,13 +584,17 @@ public class DebugInfoBuilder {
             case TypeKind.Class:
             case TypeKind.GenericInst:
                 return this.BuildCompositeDiType(typeId, ti);
+            case TypeKind.Nullable:
+                return this.BuildNullableDiType(typeId, ti);
             case TypeKind.String:
-            case TypeKind.Interface:
-            case TypeKind.Array:
+                return this.diString;
             case TypeKind.Ptr:
+            case TypeKind.Ref:
+            case TypeKind.Array:
+                return this.BuildPointerDiType(typeId, ti);
+            case TypeKind.Interface:
             case TypeKind.Delegate:
             case TypeKind.Task:
-            case TypeKind.Ref:
                 return this.diPtr;
             default:
                 return this.diPtr;

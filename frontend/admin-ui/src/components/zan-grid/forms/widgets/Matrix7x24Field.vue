@@ -2,12 +2,17 @@
 import { computed, ref } from 'vue';
 import { NButton, NInputNumber, NSelect, NSpace, NTag } from 'naive-ui';
 import type { ZanFormField } from 'zan-admin-form/naive';
-
-interface MatrixPreset {
-  label: string;
-  matrix?: number[][];
-  fill?: { days: number[]; startHour: number; endHour: number; value: number }[];
-}
+import {
+  applyMatrixBatchFill,
+  applyMatrixPreset,
+  cycleMatrixCell,
+  DEFAULT_MATRIX_PRESETS,
+  MATRIX_DAY_LABELS,
+  MATRIX_HOURS,
+  normalizeMatrixData,
+  type MatrixDayMode,
+  type MatrixPreset
+} from './matrix-7x24-helpers';
 
 interface Props {
   field: ZanFormField;
@@ -26,9 +31,6 @@ const emit = defineEmits<{
   'update:modelValue': [value: number[][]];
 }>();
 
-const DAY_LABELS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
-const HOURS = Array.from({ length: 24 }, (_, i) => i);
-
 const cfg = computed<Record<string, any>>(() => (props.field?.props || {}) as Record<string, any>);
 const binaryOnly = computed(() => Boolean(cfg.value.binaryOnly));
 const maxValue = computed(() => {
@@ -41,55 +43,21 @@ const steps = computed<number[]>(() => {
   return Array.isArray(cfg.value.steps) && cfg.value.steps.length > 0 ? cfg.value.steps.map(Number) : [0, 50, 100, 120, 150];
 });
 const defaultCell = computed(() => Number(cfg.value.defaultValue ?? 100));
+const normalizeOpts = computed(() => ({
+  binaryOnly: binaryOnly.value,
+  maxValue: maxValue.value,
+  defaultCell: defaultCell.value
+}));
 
-function normalizeVal(val: number): number {
-  const n = Number(val);
-  if (binaryOnly.value) return n < 100 ? 0 : 100;
-  if (!Number.isFinite(n)) return defaultCell.value;
-  return Math.max(0, Math.min(maxValue.value, Math.round(n)));
-}
+const matrix = computed<number[][]>(() => normalizeMatrixData(props.modelValue, normalizeOpts.value));
 
-function makeEmptyMatrix(fill = defaultCell.value): number[][] {
-  const v = normalizeVal(fill);
-  return Array.from({ length: 7 }, () => Array.from({ length: 24 }, () => v));
-}
-
-const matrix = computed<number[][]>(() => {
-  const raw = props.modelValue;
-  if (Array.isArray(raw) && raw.length === 7 && Array.isArray(raw[0])) {
-    return raw.map(row => Array.from({ length: 24 }, (_, h) => normalizeVal(Number(row[h] ?? defaultCell.value))));
-  }
-  return makeEmptyMatrix();
-});
-
-const dayMode = ref<'all' | 'weekday' | 'weekend'>('all');
+const dayMode = ref<MatrixDayMode>('all');
 const startHour = ref(0);
 const endHour = ref(23);
 const fillValue = ref(100);
 
-const defaultPresets: MatrixPreset[] = [
-  { label: '全天 100%', fill: [{ days: [0, 1, 2, 3, 4, 5, 6], startHour: 0, endHour: 23, value: 100 }] },
-  {
-    label: '日间高峰',
-    fill: [
-      { days: [0, 1, 2, 3, 4, 5, 6], startHour: 0, endHour: 7, value: 50 },
-      { days: [0, 1, 2, 3, 4, 5, 6], startHour: 8, endHour: 22, value: 120 },
-      { days: [0, 1, 2, 3, 4, 5, 6], startHour: 23, endHour: 23, value: 80 }
-    ]
-  },
-  {
-    label: '晚间冲刺',
-    fill: [
-      { days: [0, 1, 2, 3, 4, 5, 6], startHour: 0, endHour: 8, value: 0 },
-      { days: [0, 1, 2, 3, 4, 5, 6], startHour: 9, endHour: 18, value: 100 },
-      { days: [0, 1, 2, 3, 4, 5, 6], startHour: 19, endHour: 23, value: 150 }
-    ]
-  },
-  { label: '全部清零', fill: [{ days: [0, 1, 2, 3, 4, 5, 6], startHour: 0, endHour: 23, value: 0 }] }
-];
-
 const presets = computed<MatrixPreset[]>(() =>
-  Array.isArray(cfg.value.presets) && cfg.value.presets.length > 0 ? cfg.value.presets : defaultPresets
+  Array.isArray(cfg.value.presets) && cfg.value.presets.length > 0 ? cfg.value.presets : DEFAULT_MATRIX_PRESETS
 );
 
 function updateMatrix(next: number[][]) {
@@ -99,44 +67,21 @@ function updateMatrix(next: number[][]) {
 
 function cycleCell(dayIdx: number, hourIdx: number) {
   if (props.disabled || props.readonly) return;
-  const next = matrix.value.map(r => [...r]);
-  const current = next[dayIdx][hourIdx];
-  const idx = steps.value.indexOf(current);
-  next[dayIdx][hourIdx] = steps.value[(idx + 1) % steps.value.length];
-  updateMatrix(next);
+  updateMatrix(cycleMatrixCell(matrix.value, dayIdx, hourIdx, steps.value));
 }
 
 function applyBatchFill() {
-  const days =
-    dayMode.value === 'weekday' ? [0, 1, 2, 3, 4] : dayMode.value === 'weekend' ? [5, 6] : [0, 1, 2, 3, 4, 5, 6];
-  const s = Math.max(0, Math.min(23, Number(startHour.value || 0)));
-  const e = Math.max(s, Math.min(23, Number(endHour.value ?? 23)));
-  const next = matrix.value.map(r => [...r]);
-  const v = normalizeVal(Number(fillValue.value ?? 100));
-  days.forEach(d => {
-    for (let h = s; h <= e; h += 1) {
-      next[d][h] = v;
-    }
-  });
-  updateMatrix(next);
+  updateMatrix(
+    applyMatrixBatchFill(
+      matrix.value,
+      { dayMode: dayMode.value, startHour: startHour.value, endHour: endHour.value, fillValue: fillValue.value },
+      normalizeOpts.value
+    )
+  );
 }
 
 function applyPreset(preset: MatrixPreset) {
-  if (preset.matrix && preset.matrix.length === 7) {
-    updateMatrix(preset.matrix.map(r => r.map(normalizeVal)));
-    return;
-  }
-  const next = makeEmptyMatrix();
-  (preset.fill || []).forEach(rule => {
-    const v = normalizeVal(rule.value);
-    rule.days.forEach(d => {
-      if (d < 0 || d > 6) return;
-      for (let h = Math.max(0, rule.startHour); h <= Math.min(23, rule.endHour); h += 1) {
-        next[d][h] = v;
-      }
-    });
-  });
-  updateMatrix(next);
+  updateMatrix(applyMatrixPreset(preset, normalizeOpts.value));
 }
 
 function cellStyle(val: number) {
@@ -199,18 +144,18 @@ function cellStyle(val: number) {
         <thead>
           <tr class="bg-gray-50 dark:bg-gray-800">
             <th class="px-1.5 py-1 border-b border-r border-gray-200 dark:border-gray-700 w-10">日\时</th>
-            <th v-for="h in HOURS" :key="h" class="px-0.5 py-1 border-b border-gray-200 dark:border-gray-700 font-normal">
+            <th v-for="h in MATRIX_HOURS" :key="h" class="px-0.5 py-1 border-b border-gray-200 dark:border-gray-700 font-normal">
               {{ h }}
             </th>
           </tr>
         </thead>
         <tbody>
-          <tr v-for="(dayLabel, dIdx) in DAY_LABELS" :key="dayLabel">
+          <tr v-for="(dayLabel, dIdx) in MATRIX_DAY_LABELS" :key="dayLabel">
             <td class="px-1.5 py-1 border-r border-b border-gray-200 dark:border-gray-700 font-medium whitespace-nowrap">
               {{ dayLabel }}
             </td>
             <td
-              v-for="h in HOURS"
+              v-for="h in MATRIX_HOURS"
               :key="h"
               class="px-0.5 py-1 border-b border-r border-gray-100 dark:border-gray-800 cursor-pointer transition-opacity hover:opacity-80"
               :style="cellStyle(matrix[dIdx][h])"

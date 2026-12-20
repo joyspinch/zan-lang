@@ -319,7 +319,7 @@ add_test(NAME case_zanc2_noalloc_diag_parity
     -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/noalloc_violations.zan
     -DOUT_DIR=${CMAKE_BINARY_DIR}/cases
-    -DEXPECT_COUNT=9
+    -DEXPECT_COUNT=10
     -P ${CMAKE_SOURCE_DIR}/tests/run_noalloc_diag_parity.cmake)
 set_tests_properties(case_zanc2_noalloc_diag_parity PROPERTIES TIMEOUT 300)
 add_test(NAME case_zanc2_noalloc_library_calls
@@ -1139,6 +1139,8 @@ if(WIN32)
 else()
   # Static-publish missing-driver stubbing is Windows-only (Unix links host/Homebrew -l<drv>).
   list(APPEND _conf_skip_cases static_publish_tls_stub)
+  # Win32 EnumWindows / GetWindowTextW callback contract is Windows-only.
+  list(APPEND _conf_skip_cases enum_windows_callback)
 endif()
 
 set(_stage2_smoke_cases case_async_cancel case_async_semaphore_select case_generic_constraints)
@@ -1506,6 +1508,11 @@ add_test(NAME case_fp_contract_flag
 # only be able to assert season-dependent invariants.
 set_tests_properties(case_datetime_now PROPERTIES
   ENVIRONMENT "TZ=EST5EDT,M3.2.0,M11.1.0")
+
+# math_pi_cpu_builtin checks Math.PI folding and the all-disabled CPU feature
+# baseline; pin ZAN_NO_HWACCEL=1 so host SIMD/NEON flags stay deterministic.
+set_tests_properties(case_math_pi_cpu_builtin PROPERTIES
+  ENVIRONMENT "ZAN_NO_HWACCEL=1")
 
 # Every globbed conformance case needs its golden <name>.out committed. A
 # missing golden used to fail the case inside run_case.cmake with "file failed

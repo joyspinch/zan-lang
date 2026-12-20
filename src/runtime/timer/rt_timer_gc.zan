@@ -114,12 +114,10 @@ static partial class RtTimerGc {
     [Export("zan_rt_heap_mutator_enter")]
     public static void HeapMutatorEnter() {
         nint tls = RtPlat.TimerTlsGet();
-        ulong prev = 0UL;
-        if (tls != (nint)0) {
-            ref TimerTls tlsRef = ref NativeMemory.AsRef<TimerTls>(tls);
-            prev = tlsRef.HeapMutatorDepth;
-            tlsRef.HeapMutatorDepth = prev + 1UL;
-        }
+        if (tls == (nint)0) return;
+        ref TimerTls tlsRef = ref NativeMemory.AsRef<TimerTls>(tls);
+        ulong prev = tlsRef.HeapMutatorDepth;
+        tlsRef.HeapMutatorDepth = prev + 1UL;
         if (prev != 0UL) return;
         GateLock();
         s_heapActiveMutators++;
@@ -155,8 +153,7 @@ static partial class RtTimerGc {
 
     // ---- 32-stripe live object registry ----
     static LiveStripe32 s_stripes;
-    internal static int s_stripesInited = 0;
-    static int s_stripesInitLock = 0;
+    internal static int s_stripesInited = 0; // 0=uninit, 1=initing, 2=ready
     static int s_liveEnabled = -1;
 
     internal static nint s_siteFieldGraphsReg = (nint)0;
@@ -183,18 +180,6 @@ static partial class RtTimerGc {
         return NativeMemory.AddressOf(ref s_stripes) + (nint)((long)idx * GcOff.STRIPE_SIZE);
     }
 
-    internal static void LiveLockAll() {
-        for (int i = 0; i < GcOff.LIVE_STRIPES; i++) {
-            RtPlat.MutexLock(StripeAt(i));
-        }
-    }
-
-    internal static void LiveUnlockAll() {
-        for (int i = GcOff.LIVE_STRIPES - 1; i >= 0; i--) {
-            RtPlat.MutexUnlock(StripeAt(i));
-        }
-    }
-
     internal static uint LiveHash(ulong ptr) {
         ulong x = ptr >> 4;
         x ^= x >> 16;
@@ -210,9 +195,9 @@ static partial class RtTimerGc {
     }
 
     static void LiveEnsureInit() {
-        if (Atomic.Load(ref s_stripesInited, MemoryOrder.Acquire) != 0) return;
-        RtPlat.SpinLockWord(NativeMemory.AddressOf(ref s_stripesInitLock));
-        if (s_stripesInited == 0) {
+        int st = Atomic.Load(ref s_stripesInited, MemoryOrder.Acquire);
+        if (st == 2) return;
+        if (st == 0 && Atomic.CompareExchangeBool(ref s_stripesInited, 0, 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
             for (int i = 0; i < GcOff.LIVE_STRIPES; i++) {
                 nint s = StripeAt(i);
                 RtPlat.MutexInit(s);
@@ -225,9 +210,19 @@ static partial class RtTimerGc {
             if (RtPlat.CGetenv((nint)"ZAN_DETECT_LEAKS") != (nint)0) {
                 RtPlat.CAtexit(NativeMemory.FunctionPointer(LiveAtexitDetector));
             }
-            Atomic.Store(ref s_stripesInited, 1, MemoryOrder.Release);
+            Atomic.Store(ref s_stripesInited, 2, MemoryOrder.Release);
+            return;
         }
-        RtPlat.SpinUnlockWord(NativeMemory.AddressOf(ref s_stripesInitLock));
+        int spins = 0;
+        while (Atomic.Load(ref s_stripesInited, MemoryOrder.Acquire) != 2) {
+            spins++;
+            if (spins < 64) {
+                Atomic.Pause();
+            } else {
+                RtPlat.TimerYield();
+                spins = 0;
+            }
+        }
     }
 
     [Export("zan_rt_live_enable")]
@@ -268,7 +263,8 @@ static partial class RtTimerGc {
         RtPlat.MutexLock(s);
         nint buckets = NativeMemory.Read<nint>(s + (nint)GcOff.STRIPE_BUCKETS);
         ulong bcnt = NativeMemory.Read<ulong>(s + (nint)GcOff.STRIPE_BCNT);
-        if (buckets == (nint)0) {
+        if (buckets == (nint)0 || bcnt == 0UL) {
+            if (buckets != (nint)0) RtPlat.CFree(buckets);
             buckets = RtPlat.CCalloc(64UL, 8UL);
             if (buckets == (nint)0) {
                 RtPlat.MutexUnlock(s);
@@ -358,19 +354,19 @@ static partial class RtTimerGc {
     [Export("zan_rt_live_unregister")]
     public static void LiveUnregister(nint obj) {
         if (obj == (nint)0) return;
-        if (Atomic.Load(ref s_stripesInited, MemoryOrder.Acquire) == 0) return;
+        if (Atomic.Load(ref s_stripesInited, MemoryOrder.Acquire) != 2) return;
         uint h = LiveHash((ulong)obj);
         int stripeIdx = (int)(h & (uint)(GcOff.LIVE_STRIPES - 1));
         nint s = StripeAt(stripeIdx);
 
         RtPlat.MutexLock(s);
         nint buckets = NativeMemory.Read<nint>(s + (nint)GcOff.STRIPE_BUCKETS);
+        ulong bcnt = NativeMemory.Read<ulong>(s + (nint)GcOff.STRIPE_BCNT);
         ulong cnt = NativeMemory.Read<ulong>(s + (nint)GcOff.STRIPE_COUNT);
-        if (buckets == (nint)0 || cnt == 0UL) {
+        if (buckets == (nint)0 || bcnt == 0UL || cnt == 0UL) {
             RtPlat.MutexUnlock(s);
             return;
         }
-        ulong bcnt = NativeMemory.Read<ulong>(s + (nint)GcOff.STRIPE_BCNT);
         ulong bIdx = ((ulong)(h / (uint)GcOff.LIVE_STRIPES)) & (bcnt - 1UL);
         nint prevPtr = buckets + (nint)((long)bIdx * GcOff.PTR_STRIDE);
         nint curr = NativeMemory.Read<nint>(prevPtr);
@@ -573,9 +569,9 @@ static partial class RtTimerGc {
     }
 
     internal static void ObjMapPut(ref ObjMap map, nint key, int val) {
-        if (key == (nint)0 || map.Entries == (nint)0) return;
+        if (key == (nint)0 || map.Entries == (nint)0 || map.Capacity == 0UL) return;
         ulong idx = ((ulong)LiveHash((ulong)key)) & map.Mask;
-        while (true) {
+        for (ulong probes = 0UL; probes < map.Capacity; probes++) {
             nint slot = map.Entries + (nint)((long)idx * 16L);
             nint k = NativeMemory.Read<nint>(slot);
             if (k == (nint)0 || k == key) {
@@ -588,15 +584,16 @@ static partial class RtTimerGc {
     }
 
     internal static int ObjMapGet(ref ObjMap map, nint key) {
-        if (key == (nint)0 || map.Entries == (nint)0) return -1;
+        if (key == (nint)0 || map.Entries == (nint)0 || map.Capacity == 0UL) return -1;
         ulong idx = ((ulong)LiveHash((ulong)key)) & map.Mask;
-        while (true) {
+        for (ulong probes = 0UL; probes < map.Capacity; probes++) {
             nint slot = map.Entries + (nint)((long)idx * 16L);
             nint k = NativeMemory.Read<nint>(slot);
             if (k == (nint)0) return -1;
             if (k == key) return NativeMemory.Read<int>(slot + (nint)8);
             idx = (idx + 1UL) & map.Mask;
         }
+        return -1;
     }
 
     // ---- Edge walking for detect_cycles ----
@@ -609,7 +606,8 @@ static partial class RtTimerGc {
             if (kind == GcOff.KIND_REF_ARRAY) {
                 long count = NativeMemory.Read<long>(obj + (nint)RtAbi.ARR_COUNT_OFF);
                 ulong dataOff = NativeMemory.Read<ulong>(entry + (nint)GcOff.LE_DATA_OFF);
-                ulong bytes = size - (ulong)RtAbi.ARR_HDR_SIZE - dataOff;
+                ulong arrHdr = (ulong)RtAbi.ARR_HDR_SIZE;
+                ulong bytes = (size >= arrHdr && size - arrHdr >= dataOff) ? (size - arrHdr - dataOff) : 0UL;
                 if (count > 0L && (ulong)count <= bytes / 8UL) {
                     nint elems = obj + (nint)dataOff;
                     for (long i = 0L; i < count; i++) {
@@ -739,7 +737,8 @@ static partial class RtTimerGc {
             if (kind == GcOff.KIND_REF_ARRAY) {
                 long count = NativeMemory.Read<long>(obj + (nint)RtAbi.ARR_COUNT_OFF);
                 ulong dataOff = NativeMemory.Read<ulong>(entry + (nint)GcOff.LE_DATA_OFF);
-                ulong bytes = size - (ulong)RtAbi.ARR_HDR_SIZE - dataOff;
+                ulong arrHdr = (ulong)RtAbi.ARR_HDR_SIZE;
+                ulong bytes = (size >= arrHdr && size - arrHdr >= dataOff) ? (size - arrHdr - dataOff) : 0UL;
                 if (count > 0L && (ulong)count <= bytes / 8UL) {
                     nint elems = obj + (nint)dataOff;
                     for (long i = 0L; i < count; i++) {
@@ -817,7 +816,7 @@ static partial class RtTimerGc {
     [Export("zan_gc_detect_cycles")]
     public static long GcDetectCycles() {
         if (!HeapScanTryBegin()) return -1L;
-        if (Atomic.Load(ref s_stripesInited, MemoryOrder.Acquire) == 0) {
+        if (Atomic.Load(ref s_stripesInited, MemoryOrder.Acquire) != 2) {
             GateUnlock();
             return 0L;
         }
@@ -858,6 +857,7 @@ static partial class RtTimerGc {
                         RtPlat.MutexLock(st);
                         nint buckets = NativeMemory.Read<nint>(st + (nint)GcOff.STRIPE_BUCKETS);
                         ulong bcnt = NativeMemory.Read<ulong>(st + (nint)GcOff.STRIPE_BCNT);
+                        if (buckets == (nint)0) bcnt = 0UL;
                         for (ulong b = 0UL; b < bcnt; b++) {
                             nint entry = NativeMemory.At<nint>(buckets, (long)b);
                             while (entry != (nint)0 && idx < snapCap) {

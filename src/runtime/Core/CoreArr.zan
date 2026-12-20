@@ -41,9 +41,11 @@ public static class CoreArr {
         ulong metaVal = (meta != 0L) ? (ulong)meta : CoreAbi.ArrayMagic;
         NativeMemory.Write<ulong>(arr + (nint)CoreAbi.ArrMetaOff, metaVal);
 #endif
-        CoreArc.NotifyAllocBytes(total);
-        if (CoreArc.IsLeakCheckEnabled()) {
-            CoreArc.TrackAlloc(arr, total, (nint)0, 1U);
+        if (CoreArc.DiagFlags() != 0) {
+            CoreArc.NotifyAllocBytes(total);
+            if (CoreArc.IsLeakCheckEnabled()) {
+                CoreArc.TrackAlloc(arr, total, (nint)0, 1U);
+            }
         }
         return arr;
     }
@@ -93,7 +95,12 @@ public static class CoreArr {
             CoreMem.GuardFail((nint)"arc-guard", (nint)"over-release / double-free on array");
             return;
         }
-        uint old = Atomic.FetchSubAt<uint>(arr + (nint)CoreAbi.ArrRcOff, 1U, MemoryOrder.AcqRel);
+        if (rc == 1U) {
+            // Sole owner: no other thread can hold a reference, so skip atomic RMW + Acquire fence.
+            ArrReleaseLastNoFence(arr, elemReleaseFn);
+            return;
+        }
+        uint old = Atomic.FetchSubAt<uint>(arr + (nint)CoreAbi.ArrRcOff, 1U, MemoryOrder.Release);
         if (old == 0U) {
             CoreMem.GuardFail((nint)"arc-guard", (nint)"concurrent over-release on array");
             return;
@@ -107,7 +114,11 @@ public static class CoreArr {
             CoreMem.GuardFail((nint)"arc-guard", (nint)"over-release / double-free on array");
             return;
         }
-        long old = Atomic.FetchSubAt<long>(arr + (nint)CoreAbi.ArrRcOff, 1L, MemoryOrder.AcqRel);
+        if (rc == 1L) {
+            ArrReleaseLastNoFence(arr, elemReleaseFn);
+            return;
+        }
+        long old = Atomic.FetchSubAt<long>(arr + (nint)CoreAbi.ArrRcOff, 1L, MemoryOrder.Release);
         if (old <= 0L) {
             CoreMem.GuardFail((nint)"arc-guard", (nint)"concurrent over-release on array");
             return;
@@ -117,13 +128,10 @@ public static class CoreArr {
 #endif
     }
 
-    // Final release after the RC reached 0: also the target of the inline fast path
-    // (zan_arr_release_fast) when its decrement from rc >= 2 races down to 0.
-    [Export("zan_arr_release_last")]
     [NoAlloc]
-    public static void ArrReleaseLast(nint arr, nint elemReleaseFn) {
-        Atomic.Fence(MemoryOrder.Acquire);
-        if (CoreArc.IsLeakCheckEnabled()) {
+    static void ArrReleaseLastNoFence(nint arr, nint elemReleaseFn) {
+        int diag = CoreArc.DiagFlags();
+        if (diag != 0 && CoreArc.IsLeakCheckEnabled()) {
             CoreArc.TrackFree(arr);
         }
         if (elemReleaseFn != (nint)0) {
@@ -135,7 +143,7 @@ public static class CoreArr {
                 }
             }
         }
-        if (CoreArc.IsArcGuardEnabled()) {
+        if (diag != 0 && CoreArc.IsArcGuardEnabled()) {
             // Quarantine freed array block so dangling retain/release sees rc == 0.
 #if ZAN_ARR_HDR_16
             Atomic.StoreAt<uint>(arr + (nint)CoreAbi.ArrRcOff, 0U, MemoryOrder.Release);
@@ -145,6 +153,15 @@ public static class CoreArr {
             return;
         }
         CoreMem.FreeRaw(arr - (nint)CoreAbi.ArrHdrSize);
+    }
+
+    // Final release after the RC reached 0: also the target of the inline fast path
+    // (zan_arr_release_fast) when its decrement from rc >= 2 races down to 0.
+    [Export("zan_arr_release_last")]
+    [NoAlloc]
+    public static void ArrReleaseLast(nint arr, nint elemReleaseFn) {
+        Atomic.Fence(MemoryOrder.Acquire);
+        ArrReleaseLastNoFence(arr, elemReleaseFn);
     }
 
     // Grows the array stored in `slot` to newCount elements, moving (not copying) its elements:
@@ -167,7 +184,7 @@ public static class CoreArr {
         if (rc != 1L) return 0;
 #endif
         long count = NativeMemory.Read<long>(arr + (nint)CoreAbi.ArrCountOff);
-        if (newCount <= count) return 0;
+        if (count < 0L || newCount <= count) return 0;
         ulong hdrBytes = (ulong)CoreAbi.ArrHdrSize;
         if ((ulong)newCount > (CoreAbi.SizeMaxU64 - hdrBytes) / (ulong)elemSize) CoreMem.PanicOom();
         ulong oldPayload = (ulong)count * (ulong)elemSize;

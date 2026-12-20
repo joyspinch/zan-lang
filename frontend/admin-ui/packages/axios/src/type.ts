@@ -59,6 +59,14 @@ export interface RequestOption<
     instance: AxiosInstance
   ) => Promise<AxiosResponse | null> | Promise<void>;
   /**
+   * Optional hook for HTTP-level errors (e.g. HTTP 401 silent token refresh + replay).
+   * Return a replayed AxiosResponse to recover seamlessly, or null to fall through to onError.
+   */
+  onHttpError?: (
+    error: AxiosError<ResponseData>,
+    instance: AxiosInstance
+  ) => Promise<AxiosResponse | null> | AxiosResponse | null;
+  /**
    * The hook to handle error
    *
    * For example: You can show error message in this hook

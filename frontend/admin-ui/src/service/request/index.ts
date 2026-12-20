@@ -1,19 +1,24 @@
-import type { AxiosResponse } from 'axios';
+import axios from 'axios';
+import type { AxiosError, AxiosInstance, AxiosResponse, InternalAxiosRequestConfig } from 'axios';
 import { BACKEND_ERROR_CODE, createFlatRequest } from '@sa/axios';
 import { useAuthStore } from '@/store/modules/auth';
+import { getRefreshToken, setRefreshToken, setToken } from '@/store/modules/auth/shared';
 import { useShellStore } from '@/store/modules/shell';
 import { useTaskStore } from '@/store/modules/task';
 import { getServiceBaseURL } from '@/utils/service';
 import { notifyContainerUnauthorized } from '@/utils/external-auth';
 import { $t } from '@/locales';
-import { joinAppBaseUrl } from '../protocol';
+import { joinAppBaseUrl, shellEndpoints } from '../protocol';
 import { getAuthorization, showErrorMsg } from './shared';
 import type { RequestInstanceState } from './type';
 
 const isHttpProxy = import.meta.env.DEV && import.meta.env.VITE_HTTP_PROXY === 'Y';
 const { baseURL } = getServiceBaseURL(import.meta.env, isHttpProxy);
 
+type RetriableRequestConfig = InternalAxiosRequestConfig & { _authRetried?: boolean };
+
 let logoutResetPromise: Promise<void> | null = null;
+let refreshTokenPromise: Promise<string | null> | null = null;
 
 function triggerSingleFlightLogout(): Promise<void> {
   if (logoutResetPromise) return logoutResetPromise;
@@ -29,6 +34,80 @@ function triggerSingleFlightLogout(): Promise<void> {
       logoutResetPromise = null;
     });
   return logoutResetPromise;
+}
+
+function isAuthEndpointUrl(url: string): boolean {
+  return /\/(?:login|logout|refresh)(?:\?|$)/i.test(url);
+}
+
+/**
+ * Single-flight silent token refresh on HTTP 401 when a refreshToken is available.
+ * Concurrent 401 responses await the same refresh request and replay seamlessly.
+ */
+async function trySingleFlightRefresh(): Promise<string | null> {
+  const refreshToken = getRefreshToken();
+  if (!refreshToken) return null;
+  if (refreshTokenPromise) return refreshTokenPromise;
+
+  const refreshUrl = String(import.meta.env.VITE_SERVICE_REFRESH_TOKEN_URL || shellEndpoints.refreshToken);
+  refreshTokenPromise = axios
+    .post(
+      refreshUrl,
+      { refreshToken },
+      {
+        baseURL,
+        timeout: 15_000,
+        withCredentials: true
+      }
+    )
+    .then(resp => {
+      const root = resp.data as Record<string, any> | undefined;
+      const payload = (root?.data && typeof root.data === 'object' ? root.data : root) as Record<string, any> | undefined;
+      const nextAccess = String(payload?.AccessToken || payload?.accessToken || payload?.token || '').trim();
+      if (!nextAccess) return null;
+      setToken(nextAccess);
+      const nextRefresh = String(payload?.RefreshToken || payload?.refreshToken || '').trim();
+      if (nextRefresh) {
+        setRefreshToken(nextRefresh);
+      }
+      try {
+        useAuthStore().token = nextAccess;
+      } catch {
+        // store may not be mounted yet
+      }
+      return nextAccess;
+    })
+    .catch(() => null)
+    .finally(() => {
+      refreshTokenPromise = null;
+    });
+
+  return refreshTokenPromise;
+}
+
+async function handleUnauthorizedReplay(
+  error: AxiosError<App.Service.Response<any>>,
+  instance: AxiosInstance
+): Promise<AxiosResponse | null> {
+  const httpStatus = Number(error.response?.status || 0);
+  const config = error.config as RetriableRequestConfig | undefined;
+  const reqUrl = String(config?.url || '');
+  if (httpStatus !== 401 || !config || config._authRetried || isAuthEndpointUrl(reqUrl)) {
+    return null;
+  }
+
+  const nextToken = await trySingleFlightRefresh();
+  if (!nextToken) {
+    return null;
+  }
+
+  config._authRetried = true;
+  if (config.headers && typeof (config.headers as any).set === 'function') {
+    (config.headers as any).set('Authorization', `Bearer ${nextToken}`);
+  } else {
+    config.headers = Object.assign({}, config.headers, { Authorization: `Bearer ${nextToken}` }) as any;
+  }
+  return instance(config);
 }
 
 export const request = createFlatRequest(
@@ -121,6 +200,9 @@ export const request = createFlatRequest(
 
       return null;
     },
+    onHttpError(error, instance) {
+      return handleUnauthorizedReplay(error, instance);
+    },
     onError(error) {
       if (error.code === 'ERR_CANCELED') {
         return;
@@ -139,7 +221,7 @@ export const request = createFlatRequest(
 
       const httpStatus = Number(error.response?.status || 0);
       const reqUrl = String(error.config?.url || '');
-      if (httpStatus === 401 && !/\/login(?:\?|$)/.test(reqUrl)) {
+      if (httpStatus === 401 && !isAuthEndpointUrl(reqUrl)) {
         void triggerSingleFlightLogout();
       }
 

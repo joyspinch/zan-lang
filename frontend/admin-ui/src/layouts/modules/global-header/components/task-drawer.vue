@@ -13,8 +13,17 @@ import {
   NTimelineItem
 } from 'naive-ui';
 import { useTaskStore } from '@/store/modules/task';
-import type { TaskItem } from '@/store/modules/task';
 import SvgIcon from '@/components/custom/svg-icon.vue';
+import {
+  canCancelTask,
+  canRetryTask,
+  canRollbackTask,
+  getTaskProgressStatus,
+  getTaskStatusText,
+  getTaskStatusType,
+  getTaskTimelineEventType,
+  isTaskFinished
+} from './task-drawer-helpers';
 
 interface Props {
   show: boolean;
@@ -32,6 +41,7 @@ const taskStore = useTaskStore();
 const minimizedLayers = computed(() => taskStore.minimizedLayers);
 const backgroundTasks = computed(() => taskStore.backgroundTasks);
 const totalCount = computed(() => taskStore.tasks.length);
+const hasFinishedTasks = computed(() => backgroundTasks.value.some(t => isTaskFinished(t.status)));
 
 const handleClose = () => {
   emit('update:show', false);
@@ -62,46 +72,6 @@ const handleCloseLayer = (id: string) => {
     }
   });
 };
-
-const getStatusType = (status: TaskItem['status']) => {
-  switch (status) {
-    case 'error':
-      return 'error';
-    case 'completed':
-      return 'success';
-    case 'running':
-      return 'info';
-    case 'pending':
-      return 'warning';
-    case 'minimized':
-      return 'primary';
-    default:
-      return 'default';
-  }
-};
-
-const getStatusText = (status: TaskItem['status']) => {
-  switch (status) {
-    case 'error':
-      return '失败';
-    case 'completed':
-      return '已完成';
-    case 'running':
-      return '执行中';
-    case 'pending':
-      return '排队中';
-    case 'minimized':
-      return '已最小化';
-    default:
-      return '未知';
-  }
-};
-
-const getProgressStatus = (status: TaskItem['status']) => {
-  if (status === 'error') return 'error';
-  if (status === 'completed') return 'success';
-  return 'default';
-};
 </script>
 
 <template>
@@ -116,7 +86,7 @@ const getProgressStatus = (status: TaskItem['status']) => {
             </NTag>
           </div>
           <NButton
-            v-if="backgroundTasks.some(t => t.status === 'completed' || t.status === 'error')"
+            v-if="hasFinishedTasks"
             size="tiny"
             quaternary
             @click="taskStore.clearFinishedTasks()"
@@ -174,11 +144,11 @@ const getProgressStatus = (status: TaskItem['status']) => {
               <div class="flex items-center justify-between gap-2 mb-2">
                 <span class="font-medium text-sm truncate">{{ task.name }}</span>
                 <NSpace :size="6" align="center" class="flex-shrink-0">
-                  <NTag size="tiny" :type="getStatusType(task.status)" :bordered="false">
-                    {{ getStatusText(task.status) }}
+                  <NTag size="tiny" :type="getTaskStatusType(task.status)" :bordered="false">
+                    {{ getTaskStatusText(task.status) }}
                   </NTag>
                   <NButton
-                    v-if="task.status === 'completed' || task.status === 'error'"
+                    v-if="isTaskFinished(task.status)"
                     size="tiny"
                     quaternary
                     @click="taskStore.removeTask(task.id)"
@@ -191,7 +161,7 @@ const getProgressStatus = (status: TaskItem['status']) => {
               <NProgress
                 type="line"
                 :percentage="task.progress"
-                :status="getProgressStatus(task.status)"
+                :status="getTaskProgressStatus(task.status)"
                 :processing="task.status === 'running'"
                 class="mb-2"
               />
@@ -203,7 +173,7 @@ const getProgressStatus = (status: TaskItem['status']) => {
 
               <NSpace v-if="task.cancelUrl || task.retryUrl || task.rollbackUrl" :size="6" class="mb-2">
                 <NButton
-                  v-if="task.cancelUrl && (task.status === 'running' || task.status === 'pending')"
+                  v-if="canCancelTask(task)"
                   size="tiny"
                   type="warning"
                   secondary
@@ -212,7 +182,7 @@ const getProgressStatus = (status: TaskItem['status']) => {
                   取消任务
                 </NButton>
                 <NButton
-                  v-if="task.retryUrl && task.status === 'error'"
+                  v-if="canRetryTask(task)"
                   size="tiny"
                   type="info"
                   secondary
@@ -221,7 +191,7 @@ const getProgressStatus = (status: TaskItem['status']) => {
                   重试失败
                 </NButton>
                 <NButton
-                  v-if="task.rollbackUrl && (task.status === 'completed' || task.status === 'error')"
+                  v-if="canRollbackTask(task)"
                   size="tiny"
                   type="error"
                   secondary
@@ -236,7 +206,7 @@ const getProgressStatus = (status: TaskItem['status']) => {
                   v-for="(step, idx) in task.steps"
                   :key="step.seq ?? idx"
                   size="tiny"
-                  :type="getStatusType(step.status)"
+                  :type="getTaskStatusType(step.status)"
                   :bordered="false"
                 >
                   #{{ step.seq ?? idx + 1 }} {{ step.label }}
@@ -247,7 +217,7 @@ const getProgressStatus = (status: TaskItem['status']) => {
                 <NTimelineItem
                   v-for="ev in task.events.slice(-8)"
                   :key="ev.seq"
-                  :type="ev.type.includes('fail') || ev.type.includes('error') ? 'error' : ev.type.includes('done') ? 'success' : 'info'"
+                  :type="getTaskTimelineEventType(ev.type)"
                   :title="ev.message"
                   :time="ev.time"
                 />
