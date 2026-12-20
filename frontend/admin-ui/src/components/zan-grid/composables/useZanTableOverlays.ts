@@ -7,6 +7,11 @@ import {
   type ZanTableFilterStrategyProvider
 } from '../filter-strategy-storage';
 import { getServerMenuAction, SERVER_MENU_ACTION_KEY_PREFIX } from './useZanContextMenu';
+import {
+  buildFilterStrategyTableKey,
+  resolveRowByDomMeta,
+  toggleRowInSelection
+} from './table-overlays-helpers';
 
 const FilterStrategyContent = defineAsyncComponent(() => import('../forms/FilterStrategyContent.vue'));
 const GridChartContent = defineAsyncComponent(() => import('../forms/GridChartContent.vue'));
@@ -40,17 +45,18 @@ export function useZanTableOverlays(options: UseZanTableOverlaysOptions) {
     () => options.getFilterStrategyProvider() || defaultFilterStrategyProvider
   );
 
-  const filterStrategyTableKey = computed(() => {
-    if (resolvedFilterStrategyProvider.value === defaultFilterStrategyProvider) {
-      return JSON.stringify([options.accountKey.value || options.memoryScope, options.layoutScope.value, options.activeTabKey.value]);
-    }
-    // External providers own their namespace and retain the existing table key contract.
-    return [
-      String(options.getCurrentApiRoot() || 'unknown-api'),
-      String(options.getTableName() || 'zan-table'),
-      String(options.getPropTab() || options.activeTabKey.value || 'default-tab')
-    ].join('::');
-  });
+  const filterStrategyTableKey = computed(() =>
+    buildFilterStrategyTableKey({
+      isDefaultProvider: resolvedFilterStrategyProvider.value === defaultFilterStrategyProvider,
+      accountKey: options.accountKey.value,
+      memoryScope: options.memoryScope,
+      layoutScope: options.layoutScope.value,
+      activeTabKey: options.activeTabKey.value,
+      currentApiRoot: options.getCurrentApiRoot(),
+      tableName: options.getTableName(),
+      propTab: options.getPropTab()
+    })
+  );
 
   const getCurrentFilterStrategyState = () => {
     const gridState = options.gridRef.value?.getState();
@@ -116,11 +122,9 @@ export function useZanTableOverlays(options: UseZanTableOverlaysOptions) {
     const target = event.target as HTMLElement | null;
     if (target?.closest('button, a, input, select, textarea, .n-switch, .n-checkbox, .is-editing-cell')) return;
     if (event.ctrlKey || event.metaKey) {
-      const current = options.getSelection();
-      const clickedKey = options.getRowId(matchedRow);
-      const next = current.filter(item => options.getRowId(item) !== clickedKey);
-      if (next.length === current.length) next.push(matchedRow);
-      options.gridRef.value?.setSelectedRows(next);
+      options.gridRef.value?.setSelectedRows(
+        toggleRowInSelection(options.getSelection(), matchedRow, options.getRowId)
+      );
       return;
     }
     options.gridRef.value?.setSelectedRows([matchedRow]);
@@ -145,14 +149,12 @@ export function useZanTableOverlays(options: UseZanTableOverlaysOptions) {
     }
     const defaultAction = options.defaultRowDblClickAction.value;
     if (!defaultAction) return;
-    const rowId = td.getAttribute('data-row-id');
-    const sourceIdxRaw = td.getAttribute('data-source-index');
-    const sourceIdx = sourceIdxRaw !== null ? Number(sourceIdxRaw) : -1;
-    const candidate = options.rows.value[sourceIdx];
-    const matchedRow =
-      candidate && String(options.getRowId(candidate)) === rowId
-        ? candidate
-        : options.rows.value.find(item => String(options.getRowId(item)) === rowId) ?? candidate;
+    const matchedRow = resolveRowByDomMeta(
+      options.rows.value,
+      options.getRowId,
+      td.getAttribute('data-row-id'),
+      td.getAttribute('data-source-index')
+    );
     if (!matchedRow) return;
     options.openActionLayer(String(defaultAction.Action || defaultAction.action || ''), defaultAction, [matchedRow]);
   };
