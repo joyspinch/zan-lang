@@ -137,7 +137,9 @@ declare module 'vue' {
     ZanSimpleGrid: typeof import('./../components/zan-grid/ZanSimpleGrid.vue')['default']
     ZanTable: typeof import('./../components/zan-grid/ZanTable.vue')['default']
     ZanTableColumnChooser: typeof import('./../components/zan-grid/table/ZanTableColumnChooser.vue')['default']
+    ZanTableEmptyState: typeof import('./../components/zan-grid/table/ZanTableEmptyState.vue')['default']
     ZanTableFilterBar: typeof import('./../components/zan-grid/table/ZanTableFilterBar.vue')['default']
+    ZanTablePagination: typeof import('./../components/zan-grid/table/ZanTablePagination.vue')['default']
     ZanTableSummaryStrip: typeof import('./../components/zan-grid/table/ZanTableSummaryStrip.vue')['default']
     ZanTableToolbar: typeof import('./../components/zan-grid/table/ZanTableToolbar.vue')['default']
   }
@@ -270,7 +272,9 @@ declare global {
   const ZanSimpleGrid: typeof import('./../components/zan-grid/ZanSimpleGrid.vue')['default']
   const ZanTable: typeof import('./../components/zan-grid/ZanTable.vue')['default']
   const ZanTableColumnChooser: typeof import('./../components/zan-grid/table/ZanTableColumnChooser.vue')['default']
+  const ZanTableEmptyState: typeof import('./../components/zan-grid/table/ZanTableEmptyState.vue')['default']
   const ZanTableFilterBar: typeof import('./../components/zan-grid/table/ZanTableFilterBar.vue')['default']
+  const ZanTablePagination: typeof import('./../components/zan-grid/table/ZanTablePagination.vue')['default']
   const ZanTableSummaryStrip: typeof import('./../components/zan-grid/table/ZanTableSummaryStrip.vue')['default']
   const ZanTableToolbar: typeof import('./../components/zan-grid/table/ZanTableToolbar.vue')['default']
 }
