@@ -607,7 +607,7 @@ public partial class MirLowerer {
         if (canUseIntSwitch) {
             int caseStart = this.curFunc.AppendSwitchCases(mirCases);
             this.Terminate(MirTerm.MakeSwitch(scrutLocal, defaultBB, caseStart, mirCases.Count, n.Span));
-        } else {
+        } else if (!this.TryEmitStringSwitch(nodeId, scrutLocal, scrutType, caseBlocks, defaultBB, n.Span)) {
             this.EmitSwitchBranchChain(nodeId, scrutLocal, scrutType, caseBlocks, caseBindNames, caseBindSyms, caseBindLocals, defaultBB, n.Span);
         }
 
@@ -662,6 +662,117 @@ public partial class MirLowerer {
         this.jumpStack.RemoveAt(this.jumpStack.Count - 1);
         this.SwitchToBlock(exitBB);
         this.PopScopeWithCleanup(n.Span);
+    }
+
+    // Length-bucketed jump-table dispatch for `switch (string)` with >= 4 string literal labels:
+    // checks null once, reads UTF-8 byte length once, jumps via `switch` on length to the
+    // matching bucket, and compares only literals of that exact byte length in source order.
+    private bool TryEmitStringSwitch(
+        int switchNodeId,
+        int scrutLocal,
+        int scrutType,
+        List<int> caseBlocks,
+        int defaultBB,
+        SourceSpan span
+    ) {
+        if (scrutType != this.Sema.Types.TypeString || this.Interner == null) { return false; }
+        AstNode n = this.Arena.GetNode(switchNodeId);
+        int nullTargetBB = defaultBB;
+        bool hasNullCase = false;
+        int totalStrLabels = 0;
+
+        List<int> bucketLens = new List<int>();
+        List<List<int>> bucketNameIds = new List<List<int>>();
+        List<List<int>> bucketTargetBBs = new List<List<int>>();
+        Dictionary<int, int> lenToBucket = new Dictionary<int, int>();
+        HashSet<string> seenTexts = new HashSet<string>();
+
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int cId = this.Arena.GetChild(switchNodeId, i);
+            AstNode sc = this.Arena.GetNode(cId);
+            if (sc.A >= 0) { return false; }
+            if (sc.B < 0) { continue; }
+            AstNode lbls = this.Arena.GetNode(sc.B);
+            for (int l = 0; l < lbls.ListLen; l = l + 1) {
+                int lblId = this.Arena.GetChild(sc.B, l);
+                AstNode lblNode = this.Arena.GetNode(lblId);
+                if (lblNode.Kind == AstKind.LitNull) {
+                    if (!hasNullCase) {
+                        hasNullCase = true;
+                        nullTargetBB = caseBlocks[i];
+                    }
+                    continue;
+                }
+                if (lblNode.Kind != AstKind.LitString) {
+                    return false;
+                }
+                totalStrLabels = totalStrLabels + 1;
+                string text = lblNode.NameId > 0 ? this.Interner.Get(lblNode.NameId) : "";
+                if (seenTexts.Contains(text)) {
+                    continue;
+                }
+                seenTexts.Add(text);
+                int byteLen = text.Length;
+                int bIdx = -1;
+                if (!lenToBucket.TryGetValue(byteLen, out bIdx)) {
+                    bIdx = bucketLens.Count;
+                    lenToBucket[byteLen] = bIdx;
+                    bucketLens.Add(byteLen);
+                    bucketNameIds.Add(new List<int>());
+                    bucketTargetBBs.Add(new List<int>());
+                }
+                bucketNameIds[bIdx].Add(lblNode.NameId);
+                bucketTargetBBs[bIdx].Add(caseBlocks[i]);
+            }
+        }
+
+        if (totalStrLabels < 4 || bucketLens.Count == 0) {
+            return false;
+        }
+
+        int lenBB = this.curFunc.AddBlock();
+        int isNonNull = this.EmitIsNonNullCheck(scrutLocal, scrutType, span);
+        this.Terminate(MirTerm.MakeBranch(isNonNull, lenBB, nullTargetBB, span));
+
+        this.SwitchToBlock(lenBB);
+        int lenLocal = this.AllocTemp(this.Sema.Types.TypeI32, span);
+        this.Emit(MirInst.MakeGetField(lenLocal, this.Sema.Types.TypeI32, scrutLocal, 0, -1, MirInstFlags.StringLength(), span));
+
+        List<int> bucketBBs = new List<int>();
+        List<MirSwitchCase> lenCases = new List<MirSwitchCase>();
+        for (int b = 0; b < bucketLens.Count; b = b + 1) {
+            if (bucketLens[b] == 0) {
+                bucketBBs.Add(-1);
+                lenCases.Add(new MirSwitchCase(0L, bucketTargetBBs[b][0]));
+            } else {
+                int bBB = this.curFunc.AddBlock();
+                bucketBBs.Add(bBB);
+                lenCases.Add(new MirSwitchCase((long)bucketLens[b], bBB));
+            }
+        }
+        int caseStart = this.curFunc.AppendSwitchCases(lenCases);
+        this.Terminate(MirTerm.MakeSwitch(lenLocal, defaultBB, caseStart, lenCases.Count, span));
+
+        for (int b = 0; b < bucketLens.Count; b = b + 1) {
+            if (bucketBBs[b] < 0) { continue; }
+            this.SwitchToBlock(bucketBBs[b]);
+            List<int> names = bucketNameIds[b];
+            List<int> targets = bucketTargetBBs[b];
+            for (int k = 0; k < names.Count; k = k + 1) {
+                int nameId = names[k];
+                if (nameId > 0) { this.module.RegisterString(nameId); }
+                int litLocal = this.AllocTemp(this.Sema.Types.TypeString, span);
+                this.Emit(MirInst.MakeConstString(litLocal, this.Sema.Types.TypeString, nameId, span));
+                int eqLocal = this.AllocTemp(this.Sema.Types.TypeBool, span);
+                this.Emit(MirInst.MakeCmp(eqLocal, this.Sema.Types.TypeBool, TokenKind.EqEq, scrutLocal, litLocal, MirInstFlags.StrValueEq(), span));
+                int nextBB = (k + 1 < names.Count) ? this.curFunc.AddBlock() : defaultBB;
+                this.Terminate(MirTerm.MakeBranch(eqLocal, targets[k], nextBB, span));
+                if (nextBB != defaultBB) {
+                    this.SwitchToBlock(nextBB);
+                }
+            }
+        }
+        return true;
     }
 
     private void EmitSwitchBranchChain(

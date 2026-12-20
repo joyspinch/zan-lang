@@ -276,18 +276,59 @@ public partial class MirCodegen {
         return this.builder.BuildCall2(this.strConcat3Ty, this.strConcat3Fn, args, "str.cat3");
     }
 
-    // N-way string concatenation (4..32 parts): sums lengths across all operands,
-    // performs one zan_str_alloc allocation, and copies each slice sequentially.
+    // N-way string concatenation (2..32 parts): formats primitive integers/bools into
+    // entry-block stack buffers (zero temp heap allocation), sums lengths across all
+    // operands, performs one zan_str_alloc allocation, and copies each slice sequentially.
     private nint EmitStrConcatN(int argStart, int argLen) {
         nint i64Ty = this.ctx.Int64Type();
         nint i8Ty = this.ctx.Int8Type();
         nint[] ps = new nint[argLen];
         nint[] ls = new nint[argLen];
         nint total = this.ctx.ConstInt(i64Ty, 0UL, false);
+        int strTy = this.mir.Types.TypeString;
+        int boolTy = this.mir.Types.TypeBool;
         for (int i = 0; i < argLen; i = i + 1) {
             int loc = this.curFunc.ArgPool[argStart + i];
-            ps[i] = this.LoadLocal(loc);
-            ls[i] = this.EmitStrLenCall(ps[i], "catn.l");
+            int tid = this.curFunc.Locals[loc].TypeId;
+            if (tid == strTy) {
+                ps[i] = this.LoadLocal(loc);
+                ls[i] = this.EmitStrLenCall(ps[i], "catn.l");
+            } else if (tid == boolTy) {
+                nint bv = this.LoadLocal(loc);
+                nint isT = this.builder.BuildICmp(LlvmIntPredicate.Ne, bv, this.ctx.ConstInt(i8Ty, 0UL, false), "catn.bt");
+                nint tPtr = this.mapper.EmitStringLiteralPtr(this.builder, "true");
+                nint fPtr = this.mapper.EmitStringLiteralPtr(this.builder, "false");
+                ps[i] = this.builder.BuildSelect(isT, tPtr, fPtr, "catn.bp");
+                ls[i] = this.builder.BuildSelect(isT, this.ctx.ConstInt(i64Ty, 4UL, false), this.ctx.ConstInt(i64Ty, 5UL, false), "catn.bl");
+            } else {
+                // Integer primitive: format into an entry-block [32 x i8] stack buffer.
+                nint savedBb = this.builder.GetInsertBlock();
+                nint entryTerm = this.mod.GetBasicBlockTerminator(this.curEntryBb);
+                if (entryTerm != 0) {
+                    this.builder.PositionBefore(entryTerm);
+                } else {
+                    this.builder.PositionAtEnd(this.curEntryBb);
+                }
+                nint bufPtr = this.builder.BuildAlloca(this.ctx.ArrayType(i8Ty, 32UL), "catn.buf");
+                this.builder.PositionAtEnd(savedBb);
+
+                nint iv = this.LoadLocal(loc);
+                bool isSigned = this.mapper.IsSignedIntType(tid);
+                int byteSz = this.mapper.GetTypeSizeBytes(tid);
+                nint v64 = iv;
+                if (byteSz < 8) {
+                    v64 = isSigned
+                        ? this.builder.BuildSExt(iv, i64Ty, "catn.sext")
+                        : this.builder.BuildZExt(iv, i64Ty, "catn.zext");
+                }
+                nint fmtTy = 0;
+                nint fmtFn = isSigned ? this.rt.GetStrFmtI64Buf(out fmtTy) : this.rt.GetStrFmtU64Buf(out fmtTy);
+                nint[] fArgs = new nint[2];
+                fArgs[0] = v64;
+                fArgs[1] = bufPtr;
+                ps[i] = bufPtr;
+                ls[i] = this.builder.BuildCall2(fmtTy, fmtFn, fArgs, "catn.fl");
+            }
             total = this.builder.BuildAdd(total, ls[i], "catn.t");
         }
         nint newTy = 0;
