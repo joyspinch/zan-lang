@@ -1,4 +1,4 @@
-﻿# Stage the Windows toolchain for local use or SDK packaging.
+# Stage the Windows toolchain for local use or SDK packaging.
 # Plan and validate every required input before touching the destination.
 param(
     [string]$Build = '',
@@ -56,7 +56,7 @@ if ($seededBuild) {
     }
 }
 Add-StageInput (Join-Path $SelfhostBuild $selfhostCompiler) 'zanc.exe' -Required
-foreach ($exe in @('zan-mvc.exe', 'zan-gui-aot.exe', 'zan-lsp.exe', 'zan-dap.exe', 'zanfmt.exe', 'zandoc.exe', 'zan-check.exe', 'ld.exe', 'ld.lld.exe')) {
+foreach ($exe in @('zan-pm.exe', 'zan-gui-aot.exe', 'zan-lsp.exe', 'zan-dap.exe', 'zanfmt.exe', 'zandoc.exe', 'zan-check.exe', 'ld.exe', 'ld.lld.exe')) {
     Add-StageInput (Join-Path $Build $exe) $exe -Required
 }
 if ($IncludeSelfhost -or $selfhostCompiler -ne 'zanc.exe') {

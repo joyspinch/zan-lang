@@ -49,7 +49,7 @@ class SdkStageTests(unittest.TestCase):
 
     def stage_fixture(self):
         build = self.base / "build"
-        names = ["zanc.exe", "zanc2.exe", "zanc2_stage2.exe", "zan-mvc.exe", "zan-lsp.exe", "zan-dap.exe", "zanfmt.exe",
+        names = ["zanc.exe", "zanc2.exe", "zanc2_stage2.exe", "zan-pm.exe", "zan-lsp.exe", "zan-dap.exe", "zanfmt.exe",
                  "zandoc.exe", "zan-check.exe", "zan-gui-aot.exe", "ld.exe", "ld.lld.exe", "llvm-ar.exe", "llvm-nm.exe", "opt.exe", "llc.exe",
                  "LLVM-C.dll"]
         names += ["mingw/lib/" + n for n in ("crt2.o", "libmingw32.a", "libkernel32.a")]

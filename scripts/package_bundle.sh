@@ -39,7 +39,7 @@ elif [ -x "$build/zanc2" ]; then
 else
     cp "$build/zanc" "$stage/toolchain/zanc"
 fi
-for exe in zan-mvc zan-lsp zan-dap zanfmt zandoc zan-check; do
+for exe in zan-pm zan-lsp zan-dap zanfmt zandoc zan-check; do
     cp "$build/$exe" "$stage/toolchain/"
 done
 
@@ -139,7 +139,7 @@ Zan toolchain ${ver} (${os}-${arch})
 This bundle ships the Zan compiler and CLIs as an SDK:
 
   toolchain/zanc         the compiler        (toolchain/zanc --version)
-  toolchain/zan-mvc      MVC command-line tooling
+  toolchain/zan-pm       package manager
   toolchain/zan-lsp      language server
   toolchain/zan-dap      debug adapter
   toolchain/zanfmt       formatter

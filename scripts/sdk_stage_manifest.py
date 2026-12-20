@@ -29,7 +29,7 @@ EXCLUDED_SUFFIXES = {".log", ".tmp", ".bak", ".swp", ".pdb", ".ilk", ".exp", ".p
 
 
 POSIX_SOURCE_DIRS = ("stdlib", "templates", "examples", "runtime", "accel")
-POSIX_COMMANDS = ("zanc", "zan-mvc", "zan-lsp", "zan-dap", "zanfmt", "zandoc", "zan-check", "llvm-ar")
+POSIX_COMMANDS = ("zanc", "zan-pm", "zan-lsp", "zan-dap", "zanfmt", "zandoc", "zan-check", "llvm-ar")
 POSIX_RUNTIME = ()
 CONSOLE_TEMPLATE = "console/console-args"
 
