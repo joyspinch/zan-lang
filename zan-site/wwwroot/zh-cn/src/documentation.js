@@ -13,7 +13,7 @@ export const documents = [
   { id: 'packages', title: '扩展包完整目录', description: 'SDK 第一方包的用途、实际命名空间、状态与许可，一页检索。', keywords: 'package zan.pkg namespace 包管理 生态', group: '应用与工具', icon: 'box', generated: true },
   { id: 'tooling', title: '工具链与发布', description: '纯 Zan 自举 zanc、调试/发布双档、孤儿环诊断、RequestProfiler、移动打包与 LSP/DAP。', keywords: 'CLI LSP DAP check-leaks strict-runtime emit-apk emit-ipa emit-hap api embed RequestProfiler', group: '应用与工具', icon: 'chip' },
   { id: 'platforms', title: '平台支持与边界', description: '按编译、运行、GUI 与打包维度，查看 7 大平台与 RISC-V 目标的实际支持进展。', keywords: 'Windows Linux macOS Android iOS OpenHarmony HAP APK IPA WASI RISC-V', group: '应用与工具', icon: 'chip', generated: true },
-  { id: 'ai', title: '让 AI 正确使用 Zan', description: '源码透明上下文、文档读取顺序、MCP 接入、真实 API 查询与编译运行验证闭环。', keywords: 'LLM llms.txt llms-full.txt agent MCP Cursor Claude Code Copilot', group: 'AI', icon: 'spark' },
+  { id: 'ai', title: '让 AI 正确使用 Zan', description: '源码透明上下文、文档读取顺序、MCP 接入、真实 API 查询与编译运行验证闭环。', keywords: 'LLM llms.txt llms-full.txt agent MCP ZCode Cursor Copilot', group: 'AI', icon: 'spark' },
 ];
 
 export function documentHref(id) {

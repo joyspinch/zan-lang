@@ -85,7 +85,7 @@
 
 - **`zan-lsp`**：基于 stdio LSP 协议，支持增量同步、补全、悬停、签名帮助、跳转定义/引用、重命名、折叠、格式化、导入整理、内联提示与语义标记。
 - **`zan-dap`**：基于 stdio DAP 协议，由随包或系统 `gdb`（支持 `ZAN_GDB` 覆盖）驱动原生断点、条件/日志断点、步进、调用栈与表达式求值。
-- **`zan-mcp`**：为 ZCode、Cursor、Claude Code、VS Code 等 AI 编辑器提供项目定位、真实 API 查询、源码窗口读取、编译诊断与 GUI 快照工具，详见[AI 协作开发](ai.md)。
+- **`zan-mcp`**：为 ZCode、Cursor、VS Code 等 AI 编辑器提供项目定位、真实 API 查询、源码窗口读取、编译诊断与 GUI 快照工具，详见[AI 协作开发](ai.md)。
 
 ## 核实来源
 

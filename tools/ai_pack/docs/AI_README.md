@@ -6,14 +6,14 @@
 
 ## 1. 一句话
 
-把 AI 编辑器（Claude Code / Cursor / Copilot / Windsurf…）指到你的**项目目录**
+把 AI 编辑器（ZCode / Cursor / Copilot / Windsurf…）指到你的**项目目录**
 （不是这个 SDK 目录），AI 就能通过 `tools\zan-mcp.exe` 查标准库真实签名、
 抄可编译的官方示例、编译验证、按规矩改代码——不猜 API、不编造接口。
 
 ## 2. 接入：三种方式任选其一
 
 三种方式都只是**写配置文件**，没有任何需要人工运行的常驻服务：MCP 走 stdio，
-客户端（Claude Code / Cursor / VS Code…）打开项目时会**自动把
+客户端（ZCode / Cursor / VS Code…）打开项目时会**自动把
 `tools\zan-mcp.exe --stdio <项目>` 当子进程拉起**，会话结束自动回收。
 首次连接多数客户端会让你确认一次，之后全自动。
 
@@ -29,7 +29,7 @@
 ```
 AGENTS.md            AI 在 Zan 项目里必须守的规矩（短，先读它）
 .agents\skills\      随 SDK 安装的技能和附册（见 §4）
-.mcp.json            Claude Code 等大多数客户端
+.mcp.json            标准 MCP 客户端
 .cursor\mcp.json     Cursor
 .vscode\mcp.json     VS Code / Copilot
 ```

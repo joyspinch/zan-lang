@@ -180,12 +180,10 @@
   结果对象**永远存在**，失败原因放在结果里（`error` 字段），而不是"返回
   null"。写契约时要把这两种语义**分别写清楚**，别让调用方猜。
 - **LLM 流的工具参数是分片到达的**（OpenAI 兼容：`delta.tool_calls[].
-  function.arguments`；Anthropic：`content_block_delta` 的
-  `input_json_delta.partial_json`）。拼装要**按服务方给的序号归位**
+  function.arguments`）。拼装要**按服务方给的序号归位**
   （`index`），**不能靠到达顺序**——服务方完全可能先发第 2 个工具的片段。
   参数片段是 JSON 文本的片段，拼完才是完整 JSON。
-- **用量在流里可能分几帧发**（Anthropic：输入 token 在 `message_start`，
-  输出 token 在 `message_delta`）——收到用量帧要**合并**，覆盖会把先到的
+- **用量在流里可能分几帧发**（部分后端会将输入与输出 token 分多帧下发）——收到用量帧要**合并**，覆盖会把先到的
   那一半抹掉。
 
 ### 几何检测：单次测量有偏，要按整簇聚合并用稳健统计（图像/定位类算法沉淀）

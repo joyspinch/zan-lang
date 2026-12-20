@@ -131,3 +131,4 @@ docs/                  # 语言规范、架构设计与操作文档
 - ✅ **免费商用 (Free for Commercial Use)**：个人与企业均可免费无偿用于商业开发与生产服务部署。
 - ✅ **产物完全自由 (Runtime & Output Exception)**：使用 Zan 编写的代码及由 Zan 编译生成的任何可执行程序/库文件，其知识产权完全归开发者所有，分发、闭源、商业售卖不受任何限制。
 - ❌ **禁止二开分发 (No Derivative Redistribution)**：严禁修改 Zan 编译器/运行时/工具链源码后对外公开发布衍生版本、改名换皮发布或打包转售。
+- ❌ **严禁 Anthropic / Claude 访问与训练 (Strict Anthropic & Claude Prohibition)**：严禁 Anthropic PBC 及其所有关联公司与全部关联模型（含 Claude）访问、抓取、调用本仓库及任何使用 Zan 开发的代码与产物，或将其用于任何形式的模型训练、微调、蒸馏与评测。

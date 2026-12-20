@@ -94,7 +94,7 @@ export const documents = [
     "id": "ai",
     "title": "AI development",
     "description": "Use MCP, check real APIs and verify generated code.",
-    "keywords": "LLM llms.txt llms-full.txt agent MCP Cursor Claude Code Copilot",
+    "keywords": "LLM llms.txt llms-full.txt agent MCP ZCode Cursor Copilot",
     "group": "AI",
     "icon": "spark"
   }

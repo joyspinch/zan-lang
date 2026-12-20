@@ -26,7 +26,7 @@ New-Item -ItemType Directory -Force "D:\work\hello-zan" | Out-Null
 & "D:\Zan\tools\zan-mcp.exe" --init-agent "D:\work\hello-zan"
 ```
 
-The target directory must exist. Initialization installs rules, skills and editor configuration for Claude Code, Cursor and VS Code. Existing files are normally skipped rather than merged. Review existing MCP settings and merge the Zan entry manually as needed. This does not create or build an app.
+The target directory must exist. Initialization installs rules, skills and editor configuration for ZCode, Cursor and VS Code. Existing files are normally skipped rather than merged. Review existing MCP settings and merge the Zan entry manually as needed. This does not create or build an app.
 
 Open the project folder and enable the local server. The editor normally launches the stdio process:
 

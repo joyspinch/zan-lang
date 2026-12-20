@@ -42,7 +42,7 @@ New-Item -ItemType Directory -Force "D:\work\hello-zan" | Out-Null
 | --- | --- |
 | `AGENTS.md` | 项目内的开发指导 |
 | `.agents/skills/` | 按任务读取的技能 |
-| `.mcp.json` | Claude Code 等客户端的 MCP 配置 |
+| `.mcp.json` | 标准 MCP 客户端配置 |
 | `.cursor/mcp.json` | Cursor 配置 |
 | `.vscode/mcp.json` | VS Code / Copilot 配置 |
 

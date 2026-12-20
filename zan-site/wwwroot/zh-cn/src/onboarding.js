@@ -44,7 +44,6 @@ export const setupCommand = String.raw`New-Item -ItemType Directory -Force "D:\w
 & "D:\Zan\tools\zan-mcp.exe" --init-agent "D:\work\hello-zan"`;
 
 export const editorConfigs = {
-  claude: { title: 'Claude Code', file: '.mcp.json', config: { mcpServers: { zan: { type: 'stdio', command: 'D:/Zan/tools/zan-mcp.exe', args: ['--stdio', '.'], env: {} } } } },
   cursor: { title: 'Cursor', file: '.cursor/mcp.json', config: { mcpServers: { zan: { command: 'D:/Zan/tools/zan-mcp.exe', args: ['--stdio', '.'] } } } },
   vscode: { title: 'VS Code / Copilot', file: '.vscode/mcp.json', config: { servers: { zan: { type: 'stdio', command: 'D:/Zan/tools/zan-mcp.exe', args: ['--stdio', '${workspaceFolder}'] } } } },
 };

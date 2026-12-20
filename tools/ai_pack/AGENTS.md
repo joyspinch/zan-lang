@@ -1,6 +1,6 @@
 # AGENTS.md — working in a Zan project
 
-Rules for any AI agent (Claude Code, Cursor, Copilot, Windsurf, Devin, …) that
+Rules for any AI agent (ZCode, Cursor, Copilot, Windsurf, Devin, …) that
 writes Zan code in this project. They are short on purpose: follow them and the
 compiler will agree with you on the first or second try.
 

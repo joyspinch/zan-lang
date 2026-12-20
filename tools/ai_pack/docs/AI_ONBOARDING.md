@@ -38,9 +38,9 @@ already there (`--force` overwrites):
 
 | Into the project    | Used by                                        |
 |---------------------|------------------------------------------------|
-| `AGENTS.md`         | Claude Code, Cursor, Copilot, Devin            |
+| `AGENTS.md`         | ZCode, Cursor, Copilot, Devin            |
 | `.agents\skills\`   | the same, as reusable workflows                |
-| `.mcp.json`         | Claude Code and most clients                   |
+| `.mcp.json`         | Standard MCP clients                   |
 | `.cursor\mcp.json`  | Cursor                                         |
 | `.vscode\mcp.json`  | VS Code + Copilot agent mode                   |
 
@@ -74,7 +74,7 @@ One JSON line back = connected.
 
 ## 2. What the installed rules are for
 
-`AGENTS.md` is read automatically by Claude Code, Cursor, Copilot and Devin: it
+`AGENTS.md` is read automatically by ZCode, Cursor, Copilot and Devin: it
 is the house style of Zan code, so the model stops inventing C#-isms.
 `.agents\skills\` holds the workflows worth having verbatim: `zan-development`
 (look up → edit → compile → run), `zan-debugging` (diagnostics → leak check →

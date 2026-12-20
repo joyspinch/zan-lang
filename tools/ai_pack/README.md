@@ -34,7 +34,7 @@ stay literal and the client would fail to launch the server.
 ## What the client then does
 
 The config starts `zan-mcp.exe --stdio <project>` (newline-delimited JSON-RPC on
-stdin/stdout, the transport Claude Code / Cursor / Copilot / Windsurf launch by
+stdin/stdout, the transport ZCode / Cursor / Copilot / Windsurf launch by
 default). The first call should be `zan_start_here`, which reports the project
 layout, entry point, build/test commands, coding rules and the tool catalog in
 one response — no tree crawling, no reading the SDK sources.

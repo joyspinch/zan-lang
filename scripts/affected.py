@@ -34,8 +34,8 @@ import subprocess
 import sys
 
 NATIVE_EXT = ('.c', '.h', '.cpp', '.hpp', '.cc', '.m', '.mm', '.inc')
-DOC_PREFIXES = ('docs/', '.agents/', 'tools/ai_pack/', '.claude/')
-DOC_FILES = ('TASKS.md', 'AGENTS.md', 'README.md', 'CLAUDE.md')
+DOC_PREFIXES = ('docs/', '.agents/', 'tools/ai_pack/')
+DOC_FILES = ('TASKS.md', 'AGENTS.md', 'README.md')
 
 ARG_RE = re.compile(r'\[=\[(.*?)\]=\]|"((?:[^"\\]|\\.)*)"|(\S+)', re.S)
 

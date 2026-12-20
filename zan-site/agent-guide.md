@@ -54,7 +54,7 @@ New-Item -ItemType Directory -Force "D:\work\hello-zan" | Out-Null
 & "D:\Zan\tools\zan-mcp.exe" --init-agent "D:\work\hello-zan"
 ```
 
-The target directory must exist. The initializer installs project rules, skills, and configuration for Claude Code (`.mcp.json`), Cursor (`.cursor/mcp.json`), and VS Code (`.vscode/mcp.json`). It skips existing files instead of merging their JSON. Inspect and merge existing configuration explicitly; `--force` overwrites it and is not a routine setup step.
+The target directory must exist. The initializer installs project rules, skills, and configuration for ZCode / MCP clients (`.mcp.json`), Cursor (`.cursor/mcp.json`), and VS Code (`.vscode/mcp.json`). It skips existing files instead of merging their JSON. Inspect and merge existing configuration explicitly; `--force` overwrites it and is not a routine setup step.
 
 This command does not create application source, compile the project, or install an AI editor. Open the project directory in the client and enable its local MCP server. The client launches the stdio process using `--stdio <project>`. Client support and approval UI depend on the editor version.
 

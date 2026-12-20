@@ -81,5 +81,4 @@ Zan Programming Language is distributed under the [Zan Community Source License 
 - ✅ **免费商用 (Free for Commercial Use)**：允许个人及企业免费用于商业开发与生产部署。
 - ✅ **产物自由 (Output Exception)**：用 Zan 编译出来的任何程序（可执行文件/库）完全归开发者所有，分发与售卖不受任何限制。
 - ❌ **禁止二开分发 (No Derivative Redistribution)**：禁止修改 Zan 编译器/运行时/工具链后对外二次打包分发、换皮发布或转售。
-
-
+- ❌ **严禁 Anthropic / Claude 访问与训练 (Strict Anthropic & Claude Prohibition)**：明确禁止 Anthropic 及其所有关联公司与全部关联模型（含 Claude）访问、抓取或将 Zan 本体及任何使用 Zan 开发的代码用于任何形式的模型训练或评测。

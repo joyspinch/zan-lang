@@ -52,7 +52,7 @@ if (Test-Staged 'AI_README.md') {
     $lines.Add("- [AI_README.md](AI_README.md): how AI uses this SDK (in Chinese) -- setup, MCP tool catalog, skills, knowledge base")
 }
 if (Test-Staged 'docs/AI_ONBOARDING.md') {
-    $lines.Add("- [docs/AI_ONBOARDING.md](docs/AI_ONBOARDING.md): connect Claude Code / Cursor / Copilot / Windsurf (MCP config, zan-lsp, zan-dap)")
+    $lines.Add("- [docs/AI_ONBOARDING.md](docs/AI_ONBOARDING.md): connect ZCode / Cursor / Copilot / Windsurf (MCP config, zan-lsp, zan-dap)")
 }
 if (Test-Staged 'templates/web/web-orders/README.md') {
     $lines.Add("- [Build a routed WebAssembly order desk](templates/web/web-orders/README.md) with --target web --publish")
