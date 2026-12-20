@@ -1,6 +1,6 @@
 import type { GlobalThemeOverrides } from 'naive-ui';
 import { defu } from 'defu';
-import { addColorAlpha, getColorPalette, getRgb } from '@sa/color';
+import { getColorPalette, getRgb } from '@sa/color';
 import { DARK_CLASS } from '@/constants/app';
 import { toggleHtmlClass } from '@/utils/common';
 import { getScopedLocalStorageItem, setScopedLocalStorageItem } from '@/utils/account';
@@ -8,6 +8,14 @@ import { mergeThemeSettings, overrideThemeSettings, themeSettings } from '@/them
 import { themeVars } from '@/theme/vars';
 import { accentText, controlForeground } from '@/theme/contrast';
 import { workbenchTheme } from '@/theme/workbench';
+import {
+  buildAuxiliaryColorFilter,
+  computeThemeRadiusMetrics,
+  createThemeToken,
+  getNaiveThemeColors
+} from './theme-helpers';
+
+export { createThemeToken };
 
 /** Init theme settings */
 export function initThemeSettings() {
@@ -32,42 +40,6 @@ export function initThemeSettings() {
   }
 
   return settings;
-}
-
-/**
- * create theme token css vars value by theme settings
- *
- * @param paletteColors Shared with the component theme
- */
-export function createThemeToken(paletteColors: App.Theme.ThemePaletteColor, tokens: App.Theme.ThemeSetting['tokens']) {
-  const { light, dark } = tokens;
-
-  const themeTokens: App.Theme.ThemeTokenCSSVars = {
-    colors: {
-      ...paletteColors,
-      nprogress: paletteColors.primary,
-      ...light.colors
-    },
-    boxShadow: {
-      ...light.boxShadow
-    }
-  };
-
-  const darkThemeTokens: App.Theme.ThemeTokenCSSVars = {
-    colors: {
-      ...themeTokens.colors,
-      ...dark?.colors
-    },
-    boxShadow: {
-      ...themeTokens.boxShadow,
-      ...dark?.boxShadow
-    }
-  };
-
-  return {
-    themeTokens,
-    darkThemeTokens
-  };
 }
 
 /**
@@ -193,24 +165,7 @@ export function toggleCssDarkMode(darkMode = false) {
  */
 export function toggleAuxiliaryColorModes(grayscaleMode = false, colourWeakness = false) {
   const htmlElement = document.documentElement;
-  htmlElement.style.filter = [grayscaleMode ? 'grayscale(100%)' : '', colourWeakness ? 'invert(80%)' : '']
-    .filter(Boolean)
-    .join(' ');
-}
-
-type NaiveColorScene = '' | 'Suppl' | 'Hover' | 'Pressed' | 'Active';
-type NaiveColorKey = `${App.Theme.ThemeColorKey}Color${NaiveColorScene}`;
-type NaiveThemeColor = Partial<Record<NaiveColorKey, string>>;
-function getNaiveThemeColors(colors: App.Theme.ThemeColor, palette: App.Theme.ThemePaletteColor) {
-  const themeColors: NaiveThemeColor = {};
-  for (const key of Object.keys(colors) as App.Theme.ThemeColorKey[]) {
-    themeColors[`${key}Color`] = colors[key];
-    themeColors[`${key}ColorSuppl`] = colors[key];
-    themeColors[`${key}ColorHover`] = palette[`${key}-500`];
-    themeColors[`${key}ColorPressed`] = palette[`${key}-700`];
-    themeColors[`${key}ColorActive`] = addColorAlpha(colors[key], 0.1);
-  }
-  return themeColors;
+  htmlElement.style.filter = buildAuxiliaryColorFilter(grayscaleMode, colourWeakness);
 }
 
 /**
@@ -234,6 +189,7 @@ export function getNaiveTheme(
   const surfaceBg = activeColors.container;
   const layoutBg = activeColors.layout;
   const workbench = workbenchTheme(surfaceBg, activeColors['base-text'], colors.primary, settings.compactLayout);
+  const radius = computeThemeRadiusMetrics(settings.themeRadius);
 
   const theme: GlobalThemeOverrides = {
     ...workbench,
@@ -245,8 +201,8 @@ export function getNaiveTheme(
       modalColor: surfaceBg,
       popoverColor: surfaceBg,
       tableColor: surfaceBg,
-      borderRadius: `${settings.themeRadius}px`,
-      borderRadiusSmall: `${Math.max(4, settings.themeRadius - 2)}px`,
+      borderRadius: radius.borderRadius,
+      borderRadiusSmall: radius.borderRadiusSmall,
       fontFamily:
         "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif",
       fontFamilyMono:
@@ -261,7 +217,7 @@ export function getNaiveTheme(
     Menu: {
       itemHeight: settings.compactLayout ? '34px' : '40px',
       itemIconSize: '18px',
-      itemBorderRadius: `${settings.themeRadius}px`,
+      itemBorderRadius: radius.borderRadius,
       itemColorActive: 'var(--zan-active)',
       itemColorActiveHover: 'var(--zan-active)',
       itemTextColorActive: 'var(--zan-accent)',
@@ -275,7 +231,7 @@ export function getNaiveTheme(
       tdColorHover: 'color-mix(in srgb, var(--zan-accent) 6%, var(--zan-surface))'
     },
     Card: {
-      borderRadius: `${Math.min(14, settings.themeRadius + 2)}px`,
+      borderRadius: radius.cardBorderRadius,
       color: surfaceBg,
       colorModal: surfaceBg,
       colorPopover: surfaceBg
@@ -285,7 +241,7 @@ export function getNaiveTheme(
     },
     Tag: {
       ...workbench.Tag,
-      borderRadius: `${Math.max(4, settings.themeRadius - 2)}px`
+      borderRadius: radius.borderRadiusSmall
     }
   };
 
