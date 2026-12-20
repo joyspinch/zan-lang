@@ -26,7 +26,7 @@ PUB_TYPE_RE = re.compile(
     re.M,
 )
 PUB_METHOD_RE = re.compile(
-    r'^\s*public\s+(?:static\s+|virtual\s+|override\s+|abstract\s+|async\s+|new\s+|extern\s+|unsafe\s+)*[\w<>\[\],.?]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]+>)?\s*\(',
+    r'^\s*public\s+(?:static\s+|virtual\s+|override\s+|abstract\s+|async\s+|new\s+|unsafe\s+)*[\w<>\[\],.?]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]+>)?\s*\(',
     re.M,
 )
 NAMESPACE_RE = re.compile(r'^\s*namespace\s+([A-Za-z_][A-Za-z0-9_.]*)\s*;', re.M)
