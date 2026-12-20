@@ -3,14 +3,14 @@ import { resolveCrudActionUrl } from '@/service/protocol';
 import { request } from '@/service/request';
 import { downloadUrlInPlace } from '@/utils/download';
 import { useVisiblePage } from '../composables/useVisiblePage';
-import type { HistoryQueryState } from './DashboardHistorySection.vue';
 import {
   buildHistoryQueryParams,
   buildHistoryRequestPayload,
   extractSeriesPoints,
   mergeOverviewMetricsSnapshot,
   shouldShowServerMetrics,
-  unwrapRawOrEnvelope
+  unwrapRawOrEnvelope,
+  type DashboardHistoryQuery
 } from './dashboard-data-helpers';
 
 export interface DashboardChartHooks {
@@ -49,7 +49,7 @@ export function useDashboardData(options: UseDashboardDataOptions) {
   const liveSeries = shallowRef<Array<Record<string, any>>>([]);
   const alerts = shallowRef<Array<{ msg: string }>>([]);
 
-  const historyQuery = reactive<HistoryQueryState>({
+  const historyQuery = reactive<DashboardHistoryQuery>({
     h: '24',
     d: '',
     d2: '',
