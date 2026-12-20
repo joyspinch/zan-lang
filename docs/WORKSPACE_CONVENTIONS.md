@@ -355,6 +355,9 @@ checkout` / `git restore` / `git reset --hard` 抹掉报错、拿旧版本文件
    - 子目录只按**明确职责**命名（如 `Lower/`、`Opt/`、`Analysis/`、`Verify/`、`Emit/`），**禁止**新建 `Misc/`、`Common/`、`Helpers/`、`Utils/` 充当杂物间。
    - 贴合 §18 的 `using` 无级联契约：新模块与新独立包在设计期就划清目录与子命名空间；存量公开命名空间拆分时明确区分内部目录拆分（不破坏调用方 `using`）与公开子命名空间拆分（同步迁调用方）。
 
+9. **独立包仓（`zan-packages-split/*`）同步纳管**：
+   - 所有独立包仓与主仓遵守同一套总纲与 §17/§18 硬规则，通过 `scripts/setup_package_governance.py --apply` 统一将本地 `core.hooksPath` 指向共享钩子 `scripts/hooks/pkg`（不污染包仓工作树），由 `scripts/check_package_repos_standards.py` 负责 `--staged` 增量拦截与全量只读审计。
+
 ## 18. 按导入精确裁剪与模块化封装规范
 
 可执行体积与编译耗时的根本保障不是事后靠启发式剪枝或链接器猜死代码，而是**前端按导入精确加载**：

@@ -259,13 +259,21 @@ class TypeTable:
         external: Set[str] = set()
         ns_internal: Dict[str, Set[str]] = {}
         ns_external: Set[str] = set()
-        packages = os.path.join(REPO_ROOT, "packages")
+        env_pkgs = os.environ.get("ZAN_PACKAGES_DIR")
+        candidates = []
+        if env_pkgs:
+            candidates.append(env_pkgs)
+        candidates.append(os.path.join(REPO_ROOT, "packages"))
+        candidates.append(os.path.join(os.path.dirname(REPO_ROOT), "zan-packages-split"))
+        packages = next((c for c in candidates if os.path.isdir(c)), None)
+        if packages is None:
+            return table
         for pkg in sorted(os.listdir(packages)):
             # Zan.Gui.* 命名空间按约定住在 src/Zan/Gui/ 下；只扫这一棵，pre-commit 才快得起来。
             src = os.path.join(packages, pkg, "src", "Zan", "Gui")
             if not os.path.isdir(src):
                 continue
-            own = pkg == "Zan.Gui"
+            own = pkg in ("Zan.Gui", "zan-gui")
             for dirpath, _dirs, files in os.walk(src):
                 for fname in files:
                     if not fname.endswith(".zan"):
@@ -276,7 +284,8 @@ class TypeTable:
                     ns_match = NAMESPACE_RE.search(text)
                     ns = ns_match.group(1) if ns_match else None
                     if own:
-                        layer = gui_layer_of(norm_rel(os.path.relpath(full, REPO_ROOT)))
+                        sub_rel = norm_rel(os.path.relpath(full, src))
+                        layer = gui_layer_of(GUI_ROOT + sub_rel)
                         if layer is None:
                             continue
                         if ns:
