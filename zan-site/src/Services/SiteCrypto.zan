@@ -1,0 +1,237 @@
+using System;
+using System.Collections.Generic;
+using Zan.Security.Cryptography;
+
+namespace ZanSite.Services;
+
+// 官网发布与举报共用的密码学校验、语义版本比对与仓库地址解析（与 wwwroot/assets/release.js 同构）。
+public class SiteCrypto {
+    private static string HttpsPrefix() {
+        return "https:" + "//";
+    }
+
+    public static string GithubOrigin() {
+        return SiteCrypto.HttpsPrefix() + "github.com/";
+    }
+
+    public static string OfficialRepoUrl() {
+        return SiteCrypto.GithubOrigin() + "joyspinch/zanlang";
+    }
+
+    // 对 UTF-8 字符串计算小写 64 位 SHA-256 十六进制摘要。
+    public static string Sha256Hex(string text) {
+        string s = text != null ? text : "";
+        return Hex.Encode(Sha256.Hash(s, s.Length));
+    }
+
+    // 对十六进制编码的原始字节（如 65 字节未压缩 P-256 公钥）计算 SHA-256 指纹。
+    public static string Sha256OfHexBytes(string hexStr) {
+        if (hexStr == null || hexStr.Length == 0 || (hexStr.Length % 2) != 0) { return ""; }
+        byte[] raw = Hex.Decode(hexStr);
+        if (raw.Length != hexStr.Length / 2) { return ""; }
+        return Hex.Encode(Sha256.Hash(raw, raw.Length));
+    }
+
+    public static bool IsLowerHex(string s, int expectedLen) {
+        if (s == null || s.Length != expectedLen) { return false; }
+        for (int i = 0; i < expectedLen; i = i + 1) {
+            int c = s[i] & 255;
+            bool ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+            if (!ok) { return false; }
+        }
+        return true;
+    }
+
+    // 校验 IEEE P1363 64 字节（r||s）格式下的 NIST P-256 ECDSA-SHA256 签名。
+    public static bool VerifyP256Release(string payloadText, string pubHex, string sigHex) {
+        if (payloadText == null || payloadText.Length == 0) { return false; }
+        if (!SiteCrypto.IsLowerHex(pubHex, 130) || !pubHex.StartsWith("04")) { return false; }
+        if (!SiteCrypto.IsLowerHex(sigHex, 128)) { return false; }
+        byte[] pub = Hex.Decode(pubHex);
+        if (pub.Length != 65 || !Ecdsa.ValidPublicKey(pub, 65)) { return false; }
+        byte[] rawSig = Hex.Decode(sigHex);
+        if (rawSig.Length != 64) { return false; }
+
+        byte[] rBytes = new byte[32];
+        byte[] sBytes = new byte[32];
+        Buffer.BlockCopy(rawSig, 0, rBytes, 0, 32);
+        Buffer.BlockCopy(rawSig, 32, sBytes, 0, 32);
+        BigInt r = BigInt.FromBytesBE(rBytes, 32);
+        BigInt s = BigInt.FromBytesBE(sBytes, 32);
+        if (r.IsZero() || s.IsZero()) { return false; }
+
+        List<int> derLen = new List<int>();
+        derLen.Add(0);
+        byte[] derSig = Ecdsa.EncodeSigDer(r, s, derLen);
+        byte[] px = new byte[32];
+        byte[] py = new byte[32];
+        Buffer.BlockCopy(pub, 1, px, 0, 32);
+        Buffer.BlockCopy(pub, 33, py, 0, 32);
+        return Ecdsa.VerifySha256(payloadText, payloadText.Length, derSig, derLen[0], px, py);
+    }
+
+    private static bool IsWordChar(int c) {
+        return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95;
+    }
+
+    // 校验第三方包名：A.B 格式、长度 <= 127、禁止占用 Zan.* 官方前缀与 Windows 设备保留字。
+    public static bool IsValidThirdPartyPackageName(string name) {
+        if (!SiteCrypto.IsValidCatalogPackageName(name) || name.IndexOf(".") < 0) { return false; }
+        string lower = name.ToLower();
+        if (lower.StartsWith("zan.") || lower.StartsWith("con.") || lower.StartsWith("prn.")
+            || lower.StartsWith("aux.") || lower.StartsWith("nul.")) {
+            return false;
+        }
+        if (lower.Length >= 5 && (lower.StartsWith("com") || lower.StartsWith("lpt"))) {
+            int d = lower[3] & 255;
+            if (d >= 49 && d <= 57 && (lower[4] & 255) == 46) { return false; }
+        }
+        return true;
+    }
+
+    public static bool IsValidCatalogPackageName(string name) {
+        if (name == null || name.Length == 0 || name.Length > 127) { return false; }
+        int first = name[0] & 255;
+        if (!((first >= 65 && first <= 90) || (first >= 97 && first <= 122))) { return false; }
+        bool afterDot = false;
+        for (int i = 1; i < name.Length; i = i + 1) {
+            int c = name[i] & 255;
+            if (c == 46) {
+                if (afterDot || i == name.Length - 1) { return false; }
+                afterDot = true;
+            } else if (SiteCrypto.IsWordChar(c)) {
+                afterDot = false;
+            } else {
+                return false;
+            }
+        }
+        return !afterDot;
+    }
+
+    private static bool ParseSemverPart(string part, out int val) {
+        val = 0;
+        if (part == null || part.Length == 0 || part.Length > 9) { return false; }
+        if (part.Length > 1 && (part[0] & 255) == 48) { return false; }
+        for (int i = 0; i < part.Length; i = i + 1) {
+            int c = part[i] & 255;
+            if (c < 48 || c > 57) { return false; }
+            val = val * 10 + (c - 48);
+        }
+        return true;
+    }
+
+    public static bool ParseSemver(string ver, out int major, out int minor, out int patch) {
+        major = 0;
+        minor = 0;
+        patch = 0;
+        if (ver == null || ver.Length < 5) { return false; }
+        List<string> parts = ver.Split(".");
+        if (parts.Count != 3) { return false; }
+        return SiteCrypto.ParseSemverPart(parts[0], out major)
+            && SiteCrypto.ParseSemverPart(parts[1], out minor)
+            && SiteCrypto.ParseSemverPart(parts[2], out patch);
+    }
+
+    public static bool IsNewerSemver(string nextVer, string curVer) {
+        int a0 = 0; int a1 = 0; int a2 = 0;
+        int b0 = 0; int b1 = 0; int b2 = 0;
+        if (!SiteCrypto.ParseSemver(nextVer, out a0, out a1, out a2)) { return false; }
+        if (!SiteCrypto.ParseSemver(curVer, out b0, out b1, out b2)) { return false; }
+        if (a0 != b0) { return a0 > b0; }
+        if (a1 != b1) { return a1 > b1; }
+        return a2 > b2;
+    }
+
+    public static string ExtractHttpsHost(string url) {
+        string prefix = SiteCrypto.HttpsPrefix();
+        if (url == null || !url.StartsWith(prefix)) { return ""; }
+        string rest = url.Substring(prefix.Length);
+        int slash = rest.IndexOf("/");
+        string authority = slash >= 0 ? rest.Substring(0, slash) : rest;
+        int colon = authority.IndexOf(":");
+        return colon >= 0 ? authority.Substring(0, colon) : authority;
+    }
+
+    public static bool IsValidHttpsPurchase(string url) {
+        string prefix = SiteCrypto.HttpsPrefix();
+        if (url == null || url.Length < 10 || url.Length > 1032 || !url.StartsWith(prefix)) {
+            return false;
+        }
+        string rest = url.Substring(prefix.Length);
+        int slash = rest.IndexOf("/");
+        string authority = slash >= 0 ? rest.Substring(0, slash) : rest;
+        if (authority.Length == 0 || authority.IndexOf(".") < 0 || authority.IndexOf("@") >= 0) {
+            return false;
+        }
+        for (int i = 0; i < url.Length; i = i + 1) {
+            int c = url[i] & 255;
+            if (c <= 32 || c == 92 || c == 64 || c == 127) { return false; }
+        }
+        return true;
+    }
+
+    public static bool IsValidGithubSource(string source) {
+        if (source == null || !source.StartsWith("github:") || !source.EndsWith("#main")) { return false; }
+        if (source.IndexOf("..") >= 0 || source.EndsWith(".#main")) { return false; }
+        string body = source.Substring(7, source.Length - 12);
+        int slash = body.IndexOf("/");
+        if (slash <= 0 || slash >= body.Length - 1 || body.IndexOf("/", slash + 1) >= 0) { return false; }
+        string owner = body.Substring(0, slash);
+        string repo = body.Substring(slash + 1);
+        if (owner.Length > 39 || repo.Length > 100) { return false; }
+        int o0 = owner[0] & 255;
+        if (!((o0 >= 48 && o0 <= 57) || (o0 >= 65 && o0 <= 90) || (o0 >= 97 && o0 <= 122))) { return false; }
+        for (int i = 0; i < owner.Length; i = i + 1) {
+            int c = owner[i] & 255;
+            bool ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45;
+            if (!ok) { return false; }
+        }
+        if (!SiteCrypto.IsWordChar(repo[0] & 255)) { return false; }
+        for (int i = 0; i < repo.Length; i = i + 1) {
+            int c = repo[i] & 255;
+            if (!SiteCrypto.IsWordChar(c) && c != 46 && c != 45) { return false; }
+        }
+        return true;
+    }
+
+    // 将 github:owner/repo#main 转为 GitHub HTTPS 仓库链接；无法识别时返回原值或空串。
+    public static string RepoUrlFromSource(string source) {
+        if (source == null || !source.StartsWith("github:")) { return source != null ? source : ""; }
+        string rest = source.Substring(7);
+        int hash = rest.IndexOf("#");
+        string slug = hash > 0 ? rest.Substring(0, hash) : rest;
+        if (slug.Length == 0) { return ""; }
+        return SiteCrypto.GithubOrigin() + slug;
+    }
+
+    // 将 github:owner/repo#main 与固定提交号拼成 zan-pm --source 参数。
+    public static string PinnedSource(string source, string gitCommit) {
+        if (source == null || source.Length == 0) { return ""; }
+        int hash = source.IndexOf("#");
+        string prefix = hash > 0 ? source.Substring(0, hash) : source;
+        if (gitCommit != null && gitCommit.Length > 0) {
+            return prefix + "#" + gitCommit;
+        }
+        return source;
+    }
+
+    // 与 wwwroot/assets/release.js payload() 保持字节级一致。
+    public static string BuildReleasePayloadText(JsonValue deps, string name, string version,
+        string source, string commit, string integrity, string author, string license,
+        string description, string pricing, string purchase, string publisher) {
+        JsonValue tuple = JsonValue.NewArray();
+        tuple.Append(JsonValue.NewStr(name));
+        tuple.Append(JsonValue.NewStr(version));
+        tuple.Append(JsonValue.NewStr(source));
+        tuple.Append(JsonValue.NewStr(commit));
+        tuple.Append(JsonValue.NewStr(integrity));
+        tuple.Append(deps != null ? deps : JsonValue.NewArray());
+        tuple.Append(JsonValue.NewStr(author));
+        tuple.Append(JsonValue.NewStr(license));
+        tuple.Append(JsonValue.NewStr(description));
+        tuple.Append(JsonValue.NewStr(pricing));
+        tuple.Append(JsonValue.NewStr(purchase));
+        tuple.Append(JsonValue.NewStr(publisher));
+        return "zan-package-release-v1\n" + tuple.ToJson();
+    }
+}

@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, existsSync, realpathSync, statSync, renameSync, unlinkSync, readdirSync, lstatSync } from 'node:fs';
 import { dirname, join, resolve, relative, isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkUpdate, limit, payload, verifyRelease } from '../zan-site/assets/release.js';
+import { checkUpdate, limit, payload, verifyRelease } from '../zan-site/wwwroot/assets/release.js';
 
 const sdk = fileURLToPath(new URL('../',import.meta.url));
 const pm = resolve(process.env.ZAN_PM_PATH || join(sdk,'build',process.platform==='win32'?'zan-pm.exe':'zan-pm'));
@@ -135,8 +135,8 @@ export async function review(file, project, approve, ledgerPath=ledger, options=
   if (options.receipt && receipt!==options.receipt) fail('Request changed. Repeat verification.');
   const {release:actual,pins} = verifiedPackage(project,pkg.name,pkg.purchase);
   if (!Buffer.from(payload(actual)).equals(payload(pkg))) fail('Request differs from verified installation');
-  const {catalog,visibility} = await import('../zan-site/scripts/center.mjs');
-  const {loadLocales} = await import('../zan-site/scripts/locales.mjs');
+  const {catalog,visibility} = await import('./package-catalog-verify.mjs');
+  const {loadLocales} = await import('./package-catalog-verify.mjs');
   const languages = await loadLocales();
   const original = read(ledgerPath);
   const releases = JSON.parse(original);

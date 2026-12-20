@@ -1,0 +1,298 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+using Zan.Data.Orm;
+using Zan.Json;
+using Zan.Web;
+using ZanSite.Services;
+
+namespace ZanSite.Model;
+
+/* 公开包目录与课程内存热缓存（cache-aside）：
+   启动与后台变更后统一从数据库重建，同时服务前台 SSR ViewData 与公开 JSON API。 */
+public class PackageCatalog {
+    public static PackageCatalog Current;
+    public static string CoursesJson = "";
+    public static Dictionary<string, string> DescEn = new Dictionary<string, string>();
+    public static Dictionary<string, string> DescZh = new Dictionary<string, string>();
+    public static Dictionary<string, string> NamespacesText = new Dictionary<string, string>();
+    public static Dictionary<string, bool> HasDocAnchor = new Dictionary<string, bool>();
+
+    private JsonValue packages;
+    private string body;
+    private bool loaded;
+    private HashSet<string> activePackages;
+    private HashSet<string> activePublishers;
+
+    public PackageCatalog() {
+        this.packages = JsonValue.NewArray();
+        JsonValue root = JsonValue.NewObject();
+        root.PutInt("schema", 1);
+        root.Put("packages", this.packages);
+        this.body = root.ToJson();
+        this.loaded = false;
+        this.activePackages = new HashSet<string>();
+        this.activePublishers = new HashSet<string>();
+    }
+
+    public static string DefaultCoursesJson() {
+        if (CoursesJson != null && CoursesJson.Length > 0) {
+            return CoursesJson;
+        }
+        JsonValue root = JsonValue.NewObject();
+        root.PutInt("schema", 1);
+        root.Put("courses", JsonValue.NewArray());
+        return root.ToJson();
+    }
+
+    public bool IsLoaded() { return this.loaded; }
+
+    public bool HasPackage(string name) {
+        if (name == null || name.Length == 0) { return false; }
+        return this.activePackages.Contains(name);
+    }
+
+    public bool HasPublisher(string publisherId) {
+        if (publisherId == null || publisherId.Length == 0) { return false; }
+        return this.activePublishers.Contains(publisherId);
+    }
+
+    public int Count() {
+        return this.packages != null ? this.packages.Count() : 0;
+    }
+
+    public void LoadJson(string jsonText) {
+        if (jsonText == null || jsonText.Length == 0) { return; }
+        JsonValue root = JsonValue.Parse(jsonText);
+        if (root == null) { return; }
+        JsonValue arr = root.Get("packages");
+        if (arr == null || !arr.IsArray()) { return; }
+        this.body = jsonText;
+        this.packages = arr;
+        this.activePackages = new HashSet<string>();
+        this.activePublishers = new HashSet<string>();
+        for (int i = 0; i < arr.Count(); i = i + 1) {
+            JsonValue pkg = arr.At(i);
+            string name = pkg.Str("name", "");
+            string pubId = pkg.Str("publisherId", "");
+            if (name.Length > 0) { this.activePackages.Add(name); }
+            if (pubId.Length > 0) { this.activePublishers.Add(pubId); }
+        }
+        this.loaded = true;
+    }
+
+    /* 生成 Packages.Index.(en|zh).html 所需的原生 Zan.Mvc ViewData（含 {{#each packages}}）。 */
+    public ViewData ToViewData(bool chinese) {
+        ViewData data = new ViewData();
+        int total = this.Count();
+        data.Set("total", Convert.ToString(total));
+        List<StrMap> rows = data.AddList("packages");
+        for (int i = 0; i < total; i = i + 1) {
+            JsonValue pkg = this.packages.At(i);
+            StrMap row = new StrMap();
+            row.Set("name", pkg.Str("name", ""));
+            row.Set("version", pkg.Str("version", ""));
+            row.Set("pricing", pkg.Str("pricing", "free"));
+            row.Set("search", pkg.Str("search", ""));
+            row.Set("summary", pkg.Str(chinese ? "zh" : "en", ""));
+            row.Set("publisherId", pkg.Str("publisherId", ""));
+            row.Set("author", pkg.Str("author", ""));
+            row.Set("license", pkg.Str("license", ""));
+            row.Set("requires", pkg.Str("requires", "—"));
+            row.Set("purchase", pkg.Str("purchase", ""));
+            row.Set("download", pkg.Str("download", ""));
+            row.Set("repository", pkg.Str("repository", ""));
+            row.Set("command", pkg.Str("command", ""));
+            rows.Add(row);
+        }
+        return data;
+    }
+
+    public static JsonValue SplitCsvArray(string csv) {
+        JsonValue arr = JsonValue.NewArray();
+        if (csv == null || csv.Length == 0 || csv == "—") { return arr; }
+        List<string> parts = csv.Split(",");
+        for (int i = 0; i < parts.Count; i = i + 1) {
+            string item = parts[i].Trim();
+            if (item.Length > 0 && item != "—") {
+                arr.Append(JsonValue.NewStr(item));
+            }
+        }
+        return arr;
+    }
+
+    public static int CompareCatalogName(string a, string b) {
+        int na = a != null ? a.Length : 0;
+        int nb = b != null ? b.Length : 0;
+        int n = na < nb ? na : nb;
+        for (int i = 0; i < n; i = i + 1) {
+            int ca = a[i] & 255;
+            int cb = b[i] & 255;
+            int la = (ca >= 65 && ca <= 90) ? (ca + 32) : ca;
+            int lb = (cb >= 65 && cb <= 90) ? (cb + 32) : cb;
+            if (la != lb) { return la - lb; }
+        }
+        if (na != nb) { return na - nb; }
+        for (int i = 0; i < n; i = i + 1) {
+            int ca = a[i] & 255;
+            int cb = b[i] & 255;
+            if (ca != cb) { return ca - cb; }
+        }
+        return 0;
+    }
+
+    public static void SortReleases(List<SitePackageRelease> rows) {
+        if (rows == null || rows.Count <= 1) { return; }
+        for (int i = 1; i < rows.Count; i = i + 1) {
+            SitePackageRelease cur = rows[i];
+            int j = i - 1;
+            while (j >= 0 && PackageCatalog.CompareCatalogName(rows[j].name, cur.name) > 0) {
+                rows[j + 1] = rows[j];
+                j = j - 1;
+            }
+            rows[j + 1] = cur;
+        }
+    }
+
+    public static string BuildInstallCommand(SitePackageRelease r) {
+        string pinned = SiteCrypto.PinnedSource(r.source, r.gitCommit);
+        if (pinned.Length > 0) {
+            return "zan-pm add " + r.name + " \"" + r.version + "\" --source \"" + pinned
+                + "\"\nzan-pm install --registry github:joyspinch\nzan-pm verify";
+        }
+        return "zan-pm add " + r.name + " \"" + r.version
+            + "\"\nzan-pm install --registry github:joyspinch\nzan-pm verify";
+    }
+
+    public static async void ReloadFromDb(IDbConnection db) {
+        if (db == null) { return; }
+        BaseRepository<SitePublisherProfile> pubRepo = new BaseRepository<SitePublisherProfile>(db);
+        BaseRepository<SitePackageRelease> pkgRepo = new BaseRepository<SitePackageRelease>(db);
+        BaseRepository<SiteCourse> courseRepo = new BaseRepository<SiteCourse>(db);
+
+        List<SitePublisherProfile> pubs = await pubRepo.Where(a => a.status == 1).ToListAsync();
+        HashSet<string> disabledPubs = new HashSet<string>();
+        List<SitePublisherProfile> inactivePubs = await pubRepo.Where(a => a.status == 0).ToListAsync();
+        if (inactivePubs != null) {
+            for (int i = 0; i < inactivePubs.Count; i = i + 1) {
+                string pid = inactivePubs[i].publisherId;
+                if (pid != null && pid.Length > 0) { disabledPubs.Add(pid); }
+            }
+        }
+
+        List<SitePackageRelease> rows = await pkgRepo.Where(a => a.status == 1).OrderBy(a => a.name).ToListAsync();
+        PackageCatalog.SortReleases(rows);
+
+        JsonValue arr = JsonValue.NewArray();
+        if (rows != null) {
+            for (int i = 0; i < rows.Count; i = i + 1) {
+                SitePackageRelease r = rows[i];
+                if (r.publisherId != null && disabledPubs.Contains(r.publisherId)) { continue; }
+                JsonValue item = JsonValue.NewObject();
+                item.PutStr("name", r.name);
+                item.PutStr("version", r.version);
+                item.PutStr("source", r.source);
+                item.PutStr("gitCommit", r.gitCommit);
+                item.PutStr("integrity", r.integrity);
+                item.Put("dependencies", PackageCatalog.SplitCsvArray(r.dependencies));
+                item.PutStr("author", r.author);
+                item.PutStr("license", r.license);
+                item.PutStr("pricing", r.pricing);
+                item.PutStr("purchase", r.purchase);
+                item.PutStr("publisherId", r.publisherId);
+                if (r.publisher != null && r.publisher.Length > 0) {
+                    item.PutStr("publisher", r.publisher);
+                    item.PutStr("signature", r.signature != null ? r.signature : "");
+                    item.PutStr("description", r.description != null ? r.description : "");
+                    JsonValue hist = (r.historyJson != null && r.historyJson.Length > 0)
+                        ? JsonValue.Parse(r.historyJson) : null;
+                    item.Put("history", (hist != null && hist.IsArray()) ? hist : JsonValue.NewArray());
+                }
+                item.PutStr("en", r.summaryEn);
+                item.PutStr("zh", r.summaryZh);
+                string search = (r.searchTerms != null && r.searchTerms.Length > 0)
+                    ? r.searchTerms
+                    : (r.name + " " + r.summaryEn + " " + r.summaryZh + " "
+                        + (r.description != null ? r.description : "") + " " + r.author).Trim().ToLower();
+                item.PutStr("search", search);
+                item.PutStr("command", PackageCatalog.BuildInstallCommand(r));
+                string repo = r.repository.Length > 0 ? r.repository : SiteCrypto.RepoUrlFromSource(r.source);
+                item.PutStr("repository", repo);
+                string dl = repo.Length > 0 && r.gitCommit.Length > 0
+                    ? repo + "/archive/" + r.gitCommit + ".zip" : "";
+                item.PutStr("download", dl);
+                item.PutStr("requires", r.dependencies.Length > 0 ? r.dependencies : "—");
+                arr.Append(item);
+            }
+        }
+        JsonValue root = JsonValue.NewObject();
+        root.PutInt("schema", 1);
+        root.Put("packages", arr);
+        PackageCatalog fresh = new PackageCatalog();
+        fresh.LoadJson(root.ToJson());
+        if (pubs != null) {
+            for (int i = 0; i < pubs.Count; i = i + 1) {
+                string pid = pubs[i].publisherId;
+                if (pid != null && pid.Length > 0 && fresh.HasPublisher(pid)) {
+                    fresh.activePublishers.Add(pid);
+                }
+            }
+        }
+        PackageCatalog.Current = fresh;
+
+        List<SiteCourse> courses = await courseRepo.Where(a => a.state == 1).OrderBy(a => a.sortOrder).ToListAsync();
+        JsonValue carr = JsonValue.NewArray();
+        if (courses != null) {
+            for (int i = 0; i < courses.Count; i = i + 1) {
+                SiteCourse c = courses[i];
+                JsonValue item = JsonValue.NewObject();
+                item.PutStr("id", c.slug);
+                item.PutStr("topic", c.topic);
+                item.PutStr("pricing", c.pricing);
+                JsonValue title = JsonValue.NewObject();
+                title.PutStr("zh", c.titleZh);
+                title.PutStr("en", c.titleEn);
+                item.Put("title", title);
+                JsonValue intro = JsonValue.NewObject();
+                intro.PutStr("zh", c.introZh);
+                intro.PutStr("en", c.introEn);
+                item.Put("intro", intro);
+                item.PutStr("sample", c.sample);
+                JsonValue rawPkgs = PackageCatalog.SplitCsvArray(c.packages);
+                JsonValue validPkgs = JsonValue.NewArray();
+                for (int j = 0; j < rawPkgs.Count(); j = j + 1) {
+                    JsonValue pel = rawPkgs.At(j);
+                    string pname = (pel != null && pel.strVal != null) ? pel.strVal : "";
+                    if (pname.Length > 0 && fresh.HasPackage(pname)) {
+                        validPkgs.Append(JsonValue.NewStr(pname));
+                    }
+                }
+                item.Put("packages", validPkgs);
+                item.PutStr("cover", c.cover);
+                item.PutStr("video", c.video);
+                JsonValue parsedLessons = SiteSeed.NormalizeCourseLessons(c.lessonsJson);
+                item.Put("lessons", parsedLessons);
+                carr.Append(item);
+            }
+        }
+        JsonValue croot = JsonValue.NewObject();
+        croot.PutInt("schema", 1);
+        croot.Put("courses", carr);
+        PackageCatalog.CoursesJson = croot.ToJson();
+    }
+
+    public string Search(string query, string pricing) {
+        if (query == "" && pricing == "") { return this.body; }
+        JsonValue result = JsonValue.NewObject();
+        JsonValue matches = JsonValue.NewArray();
+        string term = query.Trim().ToLower();
+        for (int i = 0; i < this.packages.Count(); i = i + 1) {
+            JsonValue pkg = this.packages.At(i);
+            if (pricing != "" && pricing != pkg.Str("pricing", "")) { continue; }
+            if (term == "" || pkg.Str("search", "").Contains(term)) { matches.Append(pkg); }
+        }
+        result.PutInt("schema", 1);
+        result.Put("packages", matches);
+        return result.ToJson();
+    }
+}

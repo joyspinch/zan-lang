@@ -2,23 +2,12 @@
 
 官网提供目录、版本信息、公开包下载链接和作者的购买入口。定价、签发、收款、退款、发票和售后由作者负责。下载或加入清单不产生订单。当前仅收录可公开下载的 GitHub 发布内容。公开许可条款和作者公钥随包发布，私有源码、客户信息、私钥、内容密钥和客户凭证须留在发行仓库之外。
 
-## 本机扩展制作工具
+## 作者工具链与目录边界
 
-在可信电脑上的 `zan-lang` 根目录运行以下命令。需要 Node.js 20+、Git 和 `build/zan-pm`，构建加密模块还需要 `build/zanc` 及对应目标工具链。可通过 `ZAN_PM_PATH` 和 `ZANC_PATH` 指定可信程序的绝对路径。
+作者在可信电脑上使用主仓提供的 `scripts/package-release.mjs`、`scripts/package-license.mjs`、`build/zan-pm` 与 `build/zanc` 完成密钥生成、模块加密保护、开发许可签发与公开发行元数据签名（可通过 `ZAN_PM_PATH` 和 `ZANC_PATH` 指定可信程序的绝对路径）：
 
-```powershell
-npm --prefix zan-site run studio
-```
-
-打开终端打印的本机链接。链接包含本次操作权限，请勿转发、截图分享或配置公网代理。用完按 Ctrl+C 停止。同一个工作区只启动一个实例。默认目录为 `$HOME/.zan-publisher`。如需更换，在启动前将 `ZAN_STUDIO_HOME` 设为仓库和项目之外的独立空目录绝对路径，父目录须存在。Windows 请检查访问控制列表，只允许本人读写。Unix 目录权限应为 `700`。
-
-1. **准备作者身份。** 首次使用时生成私钥。如果已有作者身份，在生成前将原 P-256 PEM 私钥安全放入工作区的 `keys/author.pem`，刷新页面，核对公钥。每位作者单独使用一个工作区。离线加密备份 `keys/`、`private/` 和签发记录，丢失密钥可能导致无法更新扩展或继续为旧版本发证。
-2. **创建项目。** 填写包名、版本和公开资料，选择免费源码、付费源码或付费加密模块。前两种都会公开源码。用编辑器替换 `exports/<包名>@<版本>/src/Api.zan` 中的示例，补齐 README、许可条款和依赖。`zan.pkg` 的基本信息须与 `private/<包名>@<版本>/project.json` 一致。
-3. **构建与检查。** 加密包的业务代码写在私有目录的 `Core.zan`，公开文件只保留对应的接口。为每个目标平台构建并测试。工具拒绝覆盖同平台已有模块，修订请新建版本。检查发行清单后再发证或签名。编辑过文件须重新检查。构建中断时请检查 `work/` 是否留下了明文中间文件。
-4. **签发授权。** 作者自行确认收款或试用资格，选择客户代号、试用、限期正式或永久正式授权。到期时间按本机时区输入。通过私密渠道只交付对应的 `grants/<记录号>/<包名>@<版本>.license`，不要发送整个目录。按代号可查签发记录。重新签发不会作废旧凭证，离线授权无法远程撤销。加密模块的试用和正式凭证都含内容密钥，详见下文「格式与保护边界」。
-5. **生成投稿。** 只将核对过的 `exports/<包名>@<版本>/` 内容推送到自己的公开 GitHub 仓库。输入 `owner/repo`、40 位小写提交号，付费包还要填写公开 HTTPS 购买页。工具会联网安装固定提交，逐文件比对本机预览和安装结果，文本统一换行后比较。成功后在官网发布中心第 03 步选择 `requests/<回执号>/release.json`，核对并提交。工具不会代为推送、收款或投稿。
-
-工作台支持 `zan.pkg`、`README.md`、`LICENSE`（可加 `.md` 或 `.txt`）、免费包的 `publisher.pub`、`src/` 和 `examples/` 内的 `.zan`、`docs/` 内的 `.md`，以及加密包的 `protected-zmod/<目标>.zmod`。检查会拒绝链接、未列出的文件和部分常见敏感内容。工具不检查 Git 历史，也不能识别所有私密信息，推送前须逐项核对。**严禁将整个作者工作区加入版本控制。**
+- **私钥与内容密钥隔离**：每位作者在源码、打包与站点目录之外的私有目录（Unix 权限 `700`，Windows 仅本人可读写）保管 P-256 PEM 私钥、`*.key` 模块内容密钥、私有实现源码与客户签发记录，离线加密备份。
+- **公开发行仓库最小集**：公开 GitHub 发行仓库只收录 `zan.pkg`、`README.md`、`LICENSE`、免费包的 `publisher.pub`、`src/` 公开接口与 `examples/`、`docs/`，以及付费加密包的 `protected-zmod/<目标>.zmod`。推送前须逐项核对文件与 Git 历史，**严禁将作者私有工作区、私钥或 `.license` 凭证加入版本控制**。
 
 ## 作者提交新包或版本
 
@@ -55,21 +44,22 @@ node scripts/package-release.mjs sign $key $verify.FullName Demo.Charts $file 'h
 
 ## 维护者审核与发布
 
-维护者可用[本机审核后台](../zan-site/README.md#本机审核后台)导入投稿、记录仓库控制权依据、验证安装、批准或驳回。后台保留私有处理记录。下列命令也能独立复核签名和写入目录，直接执行命令时需自行记录人工审核依据。
+维护者可通过 `zan-site` 内置的 [`Zan.Mvc` 管理后台](../zan-site/README.md#管理后台与生态治理)（`/ui/admin/catalog/submissions`、`/ui/admin/catalog/releases`、`/ui/admin/catalog/reports`）在线审核投稿、处理举报与管理包版本上下架；批准或下架后，官网 SSR 页面与公开 JSON 接口实时生效。若需将签名记录归档至仓库只追加账本，也可在隔离环境执行下列命令复核并写入快照：
 
-1. 从私有收件箱 `pending/<回执号>.json` 或公开议题取出 JSON，保存到站点以外的临时目录。首次发布需独立确认仓库控制权，例如让已核实的仓库所有者在仓库中确认回执号。验签只能证明签名者持有对应私钥。核对包名、作者、许可、购买域名及版本承诺，检查源码、生成器、原生库、外链和依赖来源。
+1. 首次发布需独立确认仓库控制权，例如让已核实的仓库所有者在仓库中确认回执号。验签只能证明签名者持有对应私钥。核对包名、作者、许可、购买域名及版本承诺，检查源码、生成器、原生库、外链和依赖来源。
 2. 在隔离环境中使用可信工具链和自己的全新验证项目，按上面第 3 步独立安装核对过的提交。不要使用投稿人提供的锁文件、缓存、验证项目或命令脚本。将 `$file` 指向收到的 JSON，`$verify` 指向自己新建的目录对象。先预览，再决定是否批准。
 
 ```powershell
 node scripts/package-release.mjs review $file $verify.FullName
 # 比对回执、版本、签名内容和人工审核结果后执行
 node scripts/package-release.mjs review $file $verify.FullName --approve
+node scripts/package-catalog-verify.mjs
 git diff -- zan-site/snapshots/releases.json
 ```
 
-3. `review` 比对独立安装得到的发行元数据、依赖仓库、提交号和内容摘要。`--approve` 再次校验并向本地 `zan-site/snapshots/releases.json` 追加签名记录。首个批准的版本绑定包名、仓库和公钥。保留所有旧记录，修订时追加新版本。检查变更并提交，按[站点说明](../zan-site/README.md)重新构建、部署并重启 MVC 实例。审核结束后由维护者清理已处理的收件箱条目。
+3. `review` 比对独立安装得到的发行元数据、依赖仓库、提交号和内容摘要。`--approve` 再次校验并向本地 `zan-site/snapshots/releases.json` 追加签名记录，`scripts/package-catalog-verify.mjs` 离线校验完整目录签名、版本递增与上下架可见性。首个批准的版本绑定包名、仓库和公钥。保留所有旧记录，修订时追加新版本。检查变更后按[站点说明](../zan-site/README.md)部署更新。
 
-SDK 记录来自 `tools/sdk_packages/zan.lock` 和 `zan-site/snapshots/packages.json`，`extensions.json` 只收录其他官方包。第三方包不随 SDK 默认安装。`GET /api/v1/packages.json` 返回 `schema=1`，每个包保留一条当前记录。第三方包的 `history` 提供旧版提交号和内容摘要。下载链接固定到 GitHub 提交，作者须保留历史版本。包中心的关注记录保存在当前浏览器，再次访问时提示版本变化。MVC 支持 `q`、`pricing=free|paid` 查询，静态站返回全量目录。
+SDK 初始种子记录来自 `tools/sdk_packages/zan.lock` 和 `zan-site/snapshots/packages.json`，`zan-site/snapshots/extensions.json` 收录其他官方扩展包。第三方包不随 SDK 默认安装。`GET /api/v1/packages.json` 返回 `schema=1`，支持 `q`、`pricing=free|paid` 查询，每个上架包保留一条当前记录，第三方包的 `history` 提供旧版提交号和内容摘要。
 
 在 ZanAgent 的“依赖包 → 包中心”中，官方包可直接下载。第三方包先点“预览安装”，核对作者指纹、仓库、提交、摘要、许可和依赖后确认。签名无法保证代码安全。默认只安装一次。逐包勾选并安装成功后，AI 可在本次进程、当前工程和任务权限内下载同一作者、仓库及许可条件下的该包。退出或点击“清除此工程的信任”会清除这项权限，已安装文件和付费凭证会保留。缺少指定版本的完整发行记录时无法自动安装。已有 `zan.lock` 的工程继续用 `zan-pm` 管理。
 

@@ -1,0 +1,515 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Json;
+using Zan.Web;
+using ZanSite.Model;
+
+namespace ZanSite.Services;
+
+/* 前台扩展详情页（/packages/{id}/）、发布者主页（/publishers/{id}/）与学习中心（/learn/）
+   动态 SSR ViewData 与 GEO Markdown 构建器：直接消费 SQLite 实时实体，后台审核/上下架即时生效。 */
+public class SiteViewBuilder {
+    private static string Esc(string text) {
+        return View.HtmlEscape(text != null ? text : "");
+    }
+
+    private static string PadTwo(int n) {
+        return n < 10 ? ("0" + Convert.ToString(n)) : Convert.ToString(n);
+    }
+
+    private static string DocAnchorSlug(string pkgName) {
+        StringBuilder sb = new StringBuilder();
+        string lower = pkgName.ToLower();
+        bool inDash = false;
+        for (int i = 0; i < lower.Length; i = i + 1) {
+            int c = lower[i] & 255;
+            bool alnum = (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
+            if (alnum) {
+                sb.Append(lower.Substring(i, 1));
+                inDash = false;
+            } else if (!inDash && sb.Length > 0) {
+                sb.Append("-");
+                inDash = true;
+            }
+        }
+        string s = sb.ToString();
+        if (s.EndsWith("-")) { s = s.Substring(0, s.Length - 1); }
+        return s;
+    }
+
+    private static string PriceBadge(string pricing, bool zh) {
+        string p = pricing == "paid" ? "paid" : "free";
+        string label = p == "paid" ? (zh ? "付费" : "Paid") : (zh ? "免费" : "Free");
+        return "<span class=\"price " + p + "\">" + label + "</span>";
+    }
+
+    private static string PublisherDisplayName(string publisherId, bool zh) {
+        if (publisherId == "official") {
+            return zh ? "Zan 官方" : "Zan official";
+        }
+        string shortFp = publisherId != null && publisherId.Length > 12
+            ? publisherId.Substring(0, 12) : (publisherId != null ? publisherId : "");
+        return (zh ? "第三方签名发布者 · " : "Third-party publisher · ") + SiteViewBuilder.Esc(shortFp);
+    }
+
+    private static string DisclosureHtml(string label, string codeText) {
+        return "<details><summary>" + SiteViewBuilder.Esc(label) + "</summary><code>"
+            + SiteViewBuilder.Esc(codeText) + "</code></details>";
+    }
+
+    private static string PackageRowHtml(SitePackageRelease pkg, bool zh, string ver, string tagHtml) {
+        bool older = ver != pkg.version;
+        string href = "../../packages/" + SiteViewBuilder.Esc(pkg.name) + "/"
+            + (older ? ("#v" + SiteViewBuilder.Esc(ver)) : "");
+        string sum = zh ? pkg.summaryZh : pkg.summaryEn;
+        return "<a class=\"row package\" href=\"" + href + "\"><span><strong>"
+            + SiteViewBuilder.Esc(pkg.name) + "</strong>" + tagHtml
+            + "<small>" + SiteViewBuilder.Esc(sum) + "</small></span><span class=\"version-label\">v"
+            + SiteViewBuilder.Esc(ver) + " ↗</span></a>";
+    }
+
+    private static string CourseListHtml(List<SiteCourse> courses, bool zh) {
+        if (courses == null || courses.Count == 0) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        string headingLabel = zh ? "相关课程" : "Related courses";
+        string lessonsLabel = zh ? "节" : "lessons";
+        sb.Append("<h2>" + headingLabel + " <span>" + Convert.ToString(courses.Count) + "</span></h2>");
+        for (int i = 0; i < courses.Count; i = i + 1) {
+            SiteCourse c = courses[i];
+            JsonValue lessons = SiteSeed.NormalizeCourseLessons(c.lessonsJson);
+            string title = zh ? c.titleZh : c.titleEn;
+            string pLabel = c.pricing == "paid" ? (zh ? "付费" : "Paid") : (zh ? "免费" : "Free");
+            sb.Append("<a class=\"row course\" href=\"../../learn/#course-" + SiteViewBuilder.Esc(c.slug)
+                + "\"><span><strong>" + SiteViewBuilder.Esc(title) + "</strong><small>"
+                + Convert.ToString(lessons.Count()) + " " + lessonsLabel + " · " + pLabel
+                + "</small></span>→</a>");
+        }
+        return sb.ToString();
+    }
+
+    private static bool CourseMentionsPackage(SiteCourse c, HashSet<string> pkgNames) {
+        if (c == null || c.packages == null || c.packages.Length == 0) { return false; }
+        List<string> parts = c.packages.Split(",");
+        for (int i = 0; i < parts.Count; i = i + 1) {
+            string p = parts[i].Trim();
+            if (p.Length > 0 && pkgNames.Contains(p)) { return true; }
+        }
+        return false;
+    }
+
+    private static bool ReleaseHasVersion(SitePackageRelease pkg, string ver) {
+        if (pkg == null || ver == null || ver.Length == 0) { return false; }
+        if (pkg.version == ver) { return true; }
+        if (pkg.historyJson != null && pkg.historyJson.Length > 0) {
+            JsonValue hist = JsonValue.Parse(pkg.historyJson);
+            if (hist != null && hist.IsArray()) {
+                for (int i = 0; i < hist.Count(); i = i + 1) {
+                    if (hist.At(i).Str("version", "") == ver) { return true; }
+                }
+            }
+        }
+        return false;
+    }
+
+    public static ViewData BuildPackageDetail(SitePackageRelease pkg,
+        List<SitePackageRelease> allActive,
+        List<SiteCourse> publishedCourses,
+        bool zh,
+        out string markdownOut) {
+        string extAttrs = "target=\"_blank\" rel=\"noopener noreferrer\"";
+        Dictionary<string, SitePackageRelease> lookup = new Dictionary<string, SitePackageRelease>();
+        for (int i = 0; i < allActive.Count; i = i + 1) {
+            lookup[allActive[i].name] = allActive[i];
+        }
+
+        string longDesc = "";
+        if (zh) {
+            if (!PackageCatalog.DescZh.TryGetValue(pkg.name, out longDesc) || longDesc.Length == 0) {
+                longDesc = pkg.summaryZh.Length > 0 ? pkg.summaryZh : pkg.description;
+            }
+        } else {
+            if (!PackageCatalog.DescEn.TryGetValue(pkg.name, out longDesc) || longDesc.Length == 0) {
+                longDesc = pkg.summaryEn.Length > 0 ? pkg.summaryEn : pkg.description;
+            }
+        }
+
+        string titleCenter = zh ? "包中心" : "Package center";
+        string eyebrow = "<a href=\"../../packages/\">" + titleCenter + "</a> / v"
+            + SiteViewBuilder.Esc(pkg.version) + " " + SiteViewBuilder.PriceBadge(pkg.pricing, zh);
+
+        string repo = pkg.repository.Length > 0 ? pkg.repository : SiteCrypto.RepoUrlFromSource(pkg.source);
+        string dl = repo.Length > 0 && pkg.gitCommit.Length > 0
+            ? (repo + "/archive/" + pkg.gitCommit + ".zip") : "";
+        string buyHtml = "";
+        if (pkg.pricing == "paid" && pkg.purchase.Length > 0) {
+            string host = SiteCrypto.ExtractHttpsHost(pkg.purchase);
+            string buyLabel = zh ? "向作者购买 ↗" : "Buy from author ↗";
+            buyHtml = "<a class=\"paid\" " + extAttrs + " href=\"" + SiteViewBuilder.Esc(pkg.purchase)
+                + "\">" + buyLabel + " · " + SiteViewBuilder.Esc(host) + "</a>";
+        }
+        bool hasDoc = false;
+        PackageCatalog.HasDocAnchor.TryGetValue(pkg.name, out hasDoc);
+        string docsHtml = hasDoc
+            ? ("<a href=\"../../docs/packages.html#" + SiteViewBuilder.DocAnchorSlug(pkg.name) + "\">"
+                + (zh ? "使用说明 →" : "Usage guide →") + "</a>")
+            : ("<a href=\"" + SiteViewBuilder.Esc(repo) + "/tree/" + SiteViewBuilder.Esc(pkg.gitCommit)
+                + "#readme\" " + extAttrs + ">README ↗</a>");
+
+        string actions = "<div class=\"actions\"><a class=\"primary\" href=\"" + SiteViewBuilder.Esc(dl) + "\">"
+            + (zh ? "下载发行包" : "Download release") + " ↓</a>" + buyHtml + docsHtml
+            + "<a href=\"" + SiteViewBuilder.Esc(repo) + "\" " + extAttrs + ">"
+            + (zh ? "代码仓库" : "Repository") + " ↗</a><a href=\"../#" + SiteViewBuilder.Esc(pkg.name) + "\">"
+            + (zh ? "关注更新或举报" : "Watch or report") + "</a></div>";
+        if (buyHtml.Length > 0) {
+            string terms = zh
+                ? "购买和售后由作者负责。开发或调试前请向作者获取授权，下载包不会自动获得授权。"
+                : "The author handles sales and support. Obtain a license from the author before development or debugging. Downloads do not include a license.";
+            actions = actions + "<p class=\"notice\">" + terms + "</p>";
+        }
+
+        /* 直接依赖 */
+        JsonValue depArr = PackageCatalog.SplitCsvArray(pkg.dependencies);
+        StringBuilder depSb = new StringBuilder();
+        for (int i = 0; i < depArr.Count(); i = i + 1) {
+            string dep = depArr.At(i).strVal != null ? depArr.At(i).strVal : "";
+            int at = dep.IndexOf("@");
+            string dName = at > 0 ? dep.Substring(0, at) : dep;
+            string dVer = at > 0 ? dep.Substring(at + 1) : "";
+            SitePackageRelease target = null;
+            if (dVer.Length > 0 && lookup.TryGetValue(dName, out target)
+                && SiteViewBuilder.ReleaseHasVersion(target, dVer)) {
+                depSb.Append(SiteViewBuilder.PackageRowHtml(target, zh, dVer, ""));
+            } else {
+                depSb.Append("<p>" + SiteViewBuilder.Esc(dep) + "</p>");
+            }
+        }
+        string depsContent = depSb.Length > 0
+            ? depSb.ToString()
+            : ("<p>" + (zh ? "此版本没有声明直接依赖。" : "This version declares no direct dependencies.") + "</p>");
+
+        /* 版本记录 */
+        StringBuilder relSb = new StringBuilder();
+        int relTotal = 1;
+        string shortCommit = pkg.gitCommit.Length > 9 ? pkg.gitCommit.Substring(0, 9) : pkg.gitCommit;
+        relSb.Append("<div class=\"version\" id=\"v" + SiteViewBuilder.Esc(pkg.version) + "\"><a href=\""
+            + SiteViewBuilder.Esc(repo) + "/archive/" + SiteViewBuilder.Esc(pkg.gitCommit) + ".zip\">v"
+            + SiteViewBuilder.Esc(pkg.version) + " ↓</a><span>" + (zh ? "当前" : "Current") + "</span>"
+            + SiteViewBuilder.PriceBadge(pkg.pricing, zh)
+            + "<a href=\"" + SiteViewBuilder.Esc(repo) + "/commit/" + SiteViewBuilder.Esc(pkg.gitCommit)
+            + "\" " + extAttrs + "><code>" + SiteViewBuilder.Esc(shortCommit) + " ↗</code></a></div>");
+
+        if (pkg.historyJson != null && pkg.historyJson.Length > 0) {
+            JsonValue hist = JsonValue.Parse(pkg.historyJson);
+            if (hist != null && hist.IsArray()) {
+                for (int i = 0; i < hist.Count(); i = i + 1) {
+                    JsonValue hItem = hist.At(i);
+                    string hVer = hItem.Str("version", "");
+                    string hCom = hItem.Str("gitCommit", "");
+                    string hInt = hItem.Str("integrity", "");
+                    string hPrc = hItem.Str("pricing", pkg.pricing);
+                    if (hVer.Length == 0) { continue; }
+                    relTotal = relTotal + 1;
+                    string hShort = hCom.Length > 9 ? hCom.Substring(0, 9) : hCom;
+                    relSb.Append("<div class=\"version\" id=\"v" + SiteViewBuilder.Esc(hVer) + "\"><a href=\""
+                        + SiteViewBuilder.Esc(repo) + "/archive/" + SiteViewBuilder.Esc(hCom) + ".zip\">v"
+                        + SiteViewBuilder.Esc(hVer) + " ↓</a>" + SiteViewBuilder.PriceBadge(hPrc, zh)
+                        + "<a href=\"" + SiteViewBuilder.Esc(repo) + "/commit/" + SiteViewBuilder.Esc(hCom)
+                        + "\" " + extAttrs + "><code>" + SiteViewBuilder.Esc(hShort) + " ↗</code></a></div>"
+                        + SiteViewBuilder.DisclosureHtml(zh ? "包内容摘要" : "Package content digest", hInt));
+                }
+            }
+        }
+
+        string cmd = PackageCatalog.BuildInstallCommand(pkg);
+        string body = "<h2>" + (zh ? "在有清单的项目中安装" : "Install in a project with a manifest") + "</h2>"
+            + "<div class=\"bar\">zan-pm<button hidden class=\"copy\" data-done=\""
+            + (zh ? "已复制" : "Copied") + "\" data-fail=\""
+            + (zh ? "请选中命令手动复制" : "Select and copy the commands manually") + "\">"
+            + (zh ? "复制命令" : "Copy commands") + "</button></div>"
+            + "<pre><code>" + SiteViewBuilder.Esc(cmd) + "</code></pre>"
+            + "<h2>" + (zh ? "依赖" : "Dependencies") + " <span>" + Convert.ToString(depArr.Count()) + "</span></h2>"
+            + depsContent
+            + "<h2>" + (zh ? "版本记录" : "Releases") + " <span>" + Convert.ToString(relTotal) + "</span></h2>"
+            + relSb.ToString();
+
+        /* 侧栏 */
+        HashSet<string> singleSet = new HashSet<string>();
+        singleSet.Add(pkg.name);
+        List<SiteCourse> related = new List<SiteCourse>();
+        if (publishedCourses != null) {
+            for (int i = 0; i < publishedCourses.Count; i = i + 1) {
+                if (SiteViewBuilder.CourseMentionsPackage(publishedCourses[i], singleSet)) {
+                    related.Add(publishedCourses[i]);
+                }
+            }
+        }
+        string assetsRel = zh ? "../../../assets" : "../../assets";
+        string iconHtml = (pkg.publisher != null && pkg.publisher.Length > 0)
+            ? ""
+            : ("<img alt=\"\" width=\"38\" height=\"38\" src=\"" + assetsRel + "/mark.svg\">");
+        string pubDisp = SiteViewBuilder.PublisherDisplayName(pkg.publisherId, zh);
+        string nsText = "";
+        PackageCatalog.NamespacesText.TryGetValue(pkg.name, out nsText);
+        string nsBlock = nsText.Length > 0
+            ? SiteViewBuilder.DisclosureHtml(zh ? "命名空间" : "Namespaces", nsText)
+            : "";
+        string fpBlock = (pkg.publisher != null && pkg.publisher.Length > 0)
+            ? SiteViewBuilder.DisclosureHtml(zh ? "签名公钥指纹" : "Signing key fingerprint", "sha256:" + pkg.publisherId)
+            : "";
+
+        string sidebar = "<h2>" + (zh ? "发布者" : "Publisher") + "</h2>"
+            + "<a class=\"publisher\" href=\"../../publishers/" + SiteViewBuilder.Esc(pkg.publisherId) + "/\">"
+            + iconHtml + "<span><b>" + pubDisp + "</b><small>"
+            + (zh ? "发布者主页 →" : "Publisher profile →") + "</small></span></a>"
+            + SiteViewBuilder.CourseListHtml(related, zh)
+            + "<h2>" + (zh ? "发行信息" : "Release details") + "</h2><dl>"
+            + "<dt>" + (zh ? "作者署名" : "Author credit") + "</dt><dd>" + SiteViewBuilder.Esc(pkg.author) + "</dd>"
+            + "<dt>" + (zh ? "当前版本" : "Current version") + "</dt><dd>v" + SiteViewBuilder.Esc(pkg.version) + "</dd>"
+            + "<dt>" + (zh ? "许可协议" : "License") + "</dt><dd>" + SiteViewBuilder.Esc(pkg.license) + "</dd>"
+            + "<dt>" + (zh ? "源码提交" : "Source commit") + "</dt><dd><a href=\"" + SiteViewBuilder.Esc(repo)
+            + "/commit/" + SiteViewBuilder.Esc(pkg.gitCommit) + "\" " + extAttrs + ">"
+            + SiteViewBuilder.Esc(shortCommit) + " ↗</a></dd></dl>"
+            + nsBlock
+            + SiteViewBuilder.DisclosureHtml(zh ? "包内容摘要" : "Package content digest", pkg.integrity)
+            + fpBlock;
+
+        string alternate = (zh ? "../../../packages/" : "../../zh-cn/packages/") + pkg.name + "/";
+        ViewData d = new ViewData();
+        d.Set("name", pkg.name);
+        d.Set("description", longDesc);
+        d.Set("alternate", alternate);
+        d.Set("seo", "");
+        d.Set("eyebrow", eyebrow);
+        d.Set("actions", actions);
+        d.Set("body", body);
+        d.Set("sidebar", sidebar);
+
+        markdownOut = "# " + pkg.name + " (v" + pkg.version + ")\n\n"
+            + longDesc + "\n\n"
+            + "- Author: " + pkg.author + "\n"
+            + "- License: " + pkg.license + "\n"
+            + "- Pricing: " + pkg.pricing + "\n\n"
+            + "```sh\n" + cmd + "\n```\n";
+        return d;
+    }
+
+    public static ViewData BuildPublisherDetail(string publisherId,
+        SitePublisherProfile profile,
+        List<SitePackageRelease> group,
+        List<SiteCourse> publishedCourses,
+        bool zh,
+        out string markdownOut) {
+        string extAttrs = "target=\"_blank\" rel=\"noopener noreferrer\"";
+        PackageCatalog.SortReleases(group);
+        SitePackageRelease first = group[0];
+        string dispName = SiteViewBuilder.PublisherDisplayName(publisherId, zh);
+        string bio = "";
+        if (profile != null) {
+            bio = zh ? profile.bioZh : profile.bioEn;
+        }
+        if (bio == null || bio.Length == 0) {
+            bio = zh
+                ? "以下扩展使用同一公钥签名。作者署名由发布者提供。"
+                : "These packages share a signing key. The publisher supplies the author credits.";
+        }
+
+        string actions = "";
+        if (profile != null && profile.website != null && profile.website.Length > 0) {
+            string host = SiteCrypto.ExtractHttpsHost(profile.website);
+            actions = "<div class=\"actions\"><a href=\"" + SiteViewBuilder.Esc(profile.website)
+                + "\" " + extAttrs + ">" + (zh ? "项目主页" : "Project website") + " ↗ "
+                + SiteViewBuilder.Esc(host) + "</a></div>";
+        }
+
+        StringBuilder bodySb = new StringBuilder();
+        string searchLabel = zh ? "在此发布者的扩展中搜索" : "Search this publisher’s packages";
+        string emptyLabel = zh ? "没有找到匹配的包。试试其他关键词或筛选条件。" : "No packages match. Try another search or filter.";
+        bodySb.Append("<h2>" + (zh ? "已发布扩展" : "Published packages")
+            + " <span id=\"total\" role=\"status\">" + Convert.ToString(group.Count) + "</span></h2>");
+        bodySb.Append("<input hidden id=\"filter\" type=\"search\" placeholder=\""
+            + SiteViewBuilder.Esc(searchLabel) + "\" aria-label=\"" + SiteViewBuilder.Esc(searchLabel)
+            + "\" maxlength=\"120\">");
+        bodySb.Append("<p hidden id=\"empty\">" + SiteViewBuilder.Esc(emptyLabel) + "</p>");
+
+        HashSet<string> pkgNames = new HashSet<string>();
+        List<string> authors = new List<string>();
+        HashSet<string> seenAuthors = new HashSet<string>();
+        for (int i = 0; i < group.Count; i = i + 1) {
+            SitePackageRelease r = group[i];
+            pkgNames.Add(r.name);
+            if (r.author != null && r.author.Length > 0 && seenAuthors.Add(r.author)) {
+                authors.Add(SiteViewBuilder.Esc(r.author));
+            }
+            string search = r.searchTerms != null && r.searchTerms.Length > 0
+                ? r.searchTerms : (r.name + " " + r.summaryEn + " " + r.summaryZh).ToLower();
+            bodySb.Append("<div data-search=\"" + SiteViewBuilder.Esc(search) + "\">"
+                + SiteViewBuilder.PackageRowHtml(r, zh, r.version, SiteViewBuilder.PriceBadge(r.pricing, zh))
+                + "</div>");
+        }
+
+        List<SiteCourse> related = new List<SiteCourse>();
+        if (publishedCourses != null) {
+            for (int i = 0; i < publishedCourses.Count; i = i + 1) {
+                if (SiteViewBuilder.CourseMentionsPackage(publishedCourses[i], pkgNames)) {
+                    related.Add(publishedCourses[i]);
+                }
+            }
+        }
+
+        StringBuilder authSb = new StringBuilder();
+        for (int i = 0; i < authors.Count; i = i + 1) {
+            if (i > 0) { authSb.Append(" · "); }
+            authSb.Append(authors[i]);
+        }
+        string fpBlock = (first.publisher != null && first.publisher.Length > 0)
+            ? SiteViewBuilder.DisclosureHtml(zh ? "签名公钥指纹" : "Signing key fingerprint", "sha256:" + publisherId)
+            : "";
+        string sidebar = "<h2>" + (zh ? "作者署名" : "Author credit") + "</h2><p>" + authSb.ToString() + "</p>"
+            + fpBlock + SiteViewBuilder.CourseListHtml(related, zh);
+
+        string alternate = (zh ? "../../../publishers/" : "../../zh-cn/publishers/") + publisherId + "/";
+        ViewData d = new ViewData();
+        d.Set("name", dispName);
+        d.Set("description", bio);
+        d.Set("alternate", alternate);
+        d.Set("seo", "");
+        d.Set("eyebrow", zh ? "发布者主页" : "Publisher profile");
+        d.Set("actions", actions);
+        d.Set("body", bodySb.ToString());
+        d.Set("sidebar", sidebar);
+
+        markdownOut = "# " + dispName + "\n\n" + bio + "\n\nPackages: " + Convert.ToString(group.Count) + "\n";
+        return d;
+    }
+
+    private static string TopicLabel(string topic, bool zh) {
+        if (topic == "start") { return zh ? "入门" : "First steps"; }
+        if (topic == "language") { return zh ? "语言基础" : "Language"; }
+        if (topic == "gui") { return zh ? "GUI 开发" : "Desktop GUI"; }
+        if (topic == "web") { return zh ? "Web 开发" : "Web"; }
+        if (topic == "data") { return zh ? "数据库" : "Databases"; }
+        if (topic == "game") { return zh ? "游戏开发" : "Games"; }
+        if (topic == "ai") { return zh ? "AI 协作" : "AI tools"; }
+        return topic;
+    }
+
+    public static ViewData BuildLearnIndex(List<SiteCourse> courses, bool zh, out string markdownOut) {
+        string extAttrs = "target=\"_blank\" rel=\"noopener noreferrer\"";
+        string httpsPrefix = "https:" + "//";
+        string rootRel = zh ? "../../" : "../";
+        PackageCatalog cat = PackageCatalog.Current != null ? PackageCatalog.Current : new PackageCatalog();
+
+        StringBuilder idxSb = new StringBuilder();
+        StringBuilder artSb = new StringBuilder();
+        StringBuilder mdSb = new StringBuilder();
+        mdSb.Append(zh ? "# Zan 学习中心\n\n" : "# Zan Learning Center\n\n");
+
+        int count = courses != null ? courses.Count : 0;
+        for (int i = 0; i < count; i = i + 1) {
+            SiteCourse c = courses[i];
+            JsonValue lessons = SiteSeed.NormalizeCourseLessons(c.lessonsJson);
+            int lCount = lessons.Count();
+            string title = zh ? c.titleZh : c.titleEn;
+            string intro = zh ? c.introZh : c.introEn;
+            string tLabel = SiteViewBuilder.TopicLabel(c.topic, zh);
+            string pLabel = c.pricing == "paid" ? (zh ? "付费" : "Paid") : (zh ? "免费" : "Free");
+            string unitsLabel = zh ? "节" : "lessons";
+            string num = SiteViewBuilder.PadTwo(i + 1);
+
+            if (i > 0) { idxSb.Append("\n"); artSb.Append("\n"); }
+            idxSb.Append("<a href=\"#course-" + SiteViewBuilder.Esc(c.slug) + "\"><span>" + num
+                + "</span><div><strong>" + SiteViewBuilder.Esc(title) + "</strong>\n      <small>"
+                + SiteViewBuilder.Esc(tLabel) + " · " + Convert.ToString(lCount) + " "
+                + unitsLabel + " · " + pLabel + "</small></div></a>");
+
+            string artUrl = c.cover != null && c.cover.Length > 0
+                ? c.cover : (c.topic == "start" ? (rootRel + "assets/zanzi-hero.png") : "");
+            string imgHtml = artUrl.Length > 0
+                ? ("<img class=\"" + (c.cover != null && c.cover.Length > 0 ? "cover" : "mascot")
+                    + "\" alt=\"\" loading=\"lazy\" referrerpolicy=\"no-referrer\" src=\""
+                    + SiteViewBuilder.Esc(artUrl) + "\">")
+                : "";
+
+            string watchHtml = "";
+            if (c.video != null && c.video.Length > 0) {
+                string vHost = SiteCrypto.ExtractHttpsHost(c.video);
+                string wLabel = c.pricing == "paid"
+                    ? (zh ? "前往订阅" : "Subscribe")
+                    : (zh ? "前往观看" : "Watch video");
+                string offLabel = zh
+                    ? "播放、购买和订阅由外部平台提供。"
+                    : "The external platform handles playback, purchases and subscriptions.";
+                watchHtml = "<div class=\"provider\"><a " + extAttrs + " href=\""
+                    + SiteViewBuilder.Esc(c.video) + "\">" + wLabel + " ↗</a>\n    <span>"
+                    + SiteViewBuilder.Esc(vHost) + " · " + offLabel + "</span></div>";
+            }
+
+            StringBuilder liSb = new StringBuilder();
+            for (int n = 0; n < lCount; n = n + 1) {
+                JsonValue lesson = lessons.At(n);
+                string lTitle = lesson.Str(zh ? "zh" : "en", "");
+                JsonValue hrefObj = lesson.Get("href");
+                string href = hrefObj != null ? hrefObj.Str(zh ? "zh" : "en", "") : "";
+                bool offsite = href.StartsWith(httpsPrefix);
+                string key = SiteCrypto.Sha256Hex(lesson.ToJson()).Substring(0, 20);
+                string compLabel = zh ? "标记完成" : "Mark complete";
+                string suffix = offsite
+                    ? (" · " + SiteViewBuilder.Esc(SiteCrypto.ExtractHttpsHost(href)) + " ↗")
+                    : " →";
+                if (n > 0) { liSb.Append("\n"); }
+                liSb.Append("<li><span>" + SiteViewBuilder.PadTwo(n + 1) + "</span><a href=\""
+                    + SiteViewBuilder.Esc(href) + "\" " + (offsite ? extAttrs : "") + ">"
+                    + SiteViewBuilder.Esc(lTitle) + suffix + "</a>\n      <input type=\"checkbox\" hidden data-key=\""
+                    + key + "\" title=\"" + compLabel + "\" aria-label=\""
+                    + SiteViewBuilder.Esc(compLabel + " · " + lTitle) + "\"></li>");
+            }
+
+            string srcHtml = "";
+            if (c.sample != null && c.sample.Length > 0) {
+                srcHtml = "<div class=\"resource\"><h3>" + (zh ? "SDK 示例源码" : "SDK example source")
+                    + "</h3><code>" + SiteViewBuilder.Esc(c.sample) + "</code><a href=\""
+                    + SiteCrypto.OfficialRepoUrl() + "\" " + extAttrs + ">"
+                    + (zh ? "下载 SDK" : "Download SDK") + " ↗</a></div>";
+            }
+
+            JsonValue rawPkgs = PackageCatalog.SplitCsvArray(c.packages);
+            StringBuilder relPkgSb = new StringBuilder();
+            for (int p = 0; p < rawPkgs.Count(); p = p + 1) {
+                string pname = rawPkgs.At(p).strVal != null ? rawPkgs.At(p).strVal : "";
+                if (pname.Length > 0 && cat.HasPackage(pname)) {
+                    relPkgSb.Append("<a href=\"../packages/" + SiteViewBuilder.Esc(pname) + "/\">"
+                        + SiteViewBuilder.Esc(pname) + " →</a>");
+                }
+            }
+            string relHtml = relPkgSb.Length > 0
+                ? ("<div class=\"resource\"><h3>" + (zh ? "关联扩展" : "Related packages") + "</h3>"
+                    + relPkgSb.ToString() + "</div>")
+                : "";
+
+            string modeLabel = (c.video != null && c.video.Length > 0)
+                ? (zh ? "外部视频" : "External video")
+                : (zh ? "实践指南" : "Practical guide");
+
+            artSb.Append("<article id=\"course-" + SiteViewBuilder.Esc(c.slug) + "\" data-id=\""
+                + SiteViewBuilder.Esc(c.slug) + "\" data-topic=\"" + SiteViewBuilder.Esc(c.topic)
+                + "\" data-price=\"" + SiteViewBuilder.Esc(c.pricing) + "\">\n    <div class=\"banner\"><div><span>"
+                + SiteViewBuilder.Esc(tLabel) + " &nbsp;/&nbsp; " + modeLabel + " &nbsp;/&nbsp; "
+                + pLabel + "</span>\n    <h2>" + SiteViewBuilder.Esc(title) + "</h2><p>"
+                + SiteViewBuilder.Esc(intro) + "</p></div>" + imgHtml + "</div>" + watchHtml
+                + "\n    <div class=\"heading\"><h3>" + (zh ? "课程章节" : "Lessons")
+                + "</h3><small aria-live=\"polite\"></small></div>\n    <ol>" + liSb.ToString()
+                + "</ol>" + srcHtml + relHtml + "</article>");
+
+            mdSb.Append("## " + title + "\n\n" + intro + "\n\n");
+        }
+
+        ViewData d = new ViewData();
+        d.Set("total", Convert.ToString(count));
+        d.Set("seo", "");
+        d.Set("index", idxSb.ToString());
+        d.Set("articles", artSb.ToString());
+        markdownOut = mdSb.ToString();
+        return d;
+    }
+}

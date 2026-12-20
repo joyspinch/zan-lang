@@ -1,0 +1,472 @@
+// zan-site 纯 Zan 进程内端到端回归测试（零端口绑定、零 Node/Bun 包装、开启 --check-leaks）：
+// 1) 数据库建表 + SiteSeed 纯 Zan 种子初始化（108 个官方扩展包、7 门双语课程、官方发布者）；
+// 2) 前台双语 SSR 视图（/、/zh-cn/、/packages/、/packages/{id}/、/publishers/{id}/、/developers/、/learn/、/docs/*、Markdown 协商与 404）；
+// 3) 公开 JSON API（/health、/api/region、/api/v1/site/summary、/api/v1/packages.json、/api/v1/courses.json 等）；
+// 4) 真实 NIST P-256 ECDSA-SHA256 签名投稿（202 入队、200 幂等去重、篡改/冒用 Zan.* 拦截）与私密举报；
+// 5) AdminUI 协议与审核上下架闭环（批准投稿 -> 前台 SSR 列表与新包/新发布者详情页即时 200 -> 下架即时 404 -> 新建课程即时渲染）。
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Data;
+using Zan.Data.Orm;
+using Zan.Data.Sqlite;
+using Zan.Diagnostics;
+using Zan.Json;
+using Zan.Mvc;
+using Zan.Mvc.Account;
+using Zan.Mvc.Admin;
+using Zan.Mvc.Admin.Dev;
+using Zan.Mvc.Admin.Media;
+using Zan.Mvc.Admin.Monitor;
+using Zan.Mvc.Admin.System;
+using Zan.Mvc.Admin.Wiki;
+using Zan.Mvc.Api;
+using Zan.Mvc.Core;
+using Zan.Mvc.Health;
+using Zan.Mvc.Security;
+using Zan.Mvc.Services;
+using Zan.Security.Cryptography;
+using Zan.Web;
+using ZanSite;
+using ZanSite.Model;
+using ZanSite.Services;
+
+class SiteMvcE2e {
+    static int failures;
+
+    static void Check(bool ok, string label) {
+        if (!ok) {
+            SiteMvcE2e.failures = SiteMvcE2e.failures + 1;
+            Console.WriteLine("FAIL: " + label);
+        }
+    }
+
+    static int CountOccurrences(string text, string needle) {
+        if (text == null || needle == null || needle.Length == 0) { return 0; }
+        int count = 0;
+        int pos = 0;
+        while (pos <= text.Length - needle.Length) {
+            int found = text.IndexOf(needle, pos);
+            if (found < 0) { break; }
+            count = count + 1;
+            pos = found + needle.Length;
+        }
+        return count;
+    }
+
+    static async string Dispatch(WebApp app, string rawHttp, string uid, out int statusOut, out string wireOut) {
+        HttpRequest req = HttpRequest.Parse(rawHttp);
+        HttpContext ctx = new HttpContext(req, "127.0.0.1");
+        ctx.SetApp(app);
+        if (uid != null && uid.Length > 0) {
+            ctx.SetUid(uid);
+        }
+        try {
+            if (!SiteHost.NormalizePublicPaths(ctx)) {
+                statusOut = ctx.GetStatus();
+                wireOut = ctx.BuildResponse(false);
+                return ctx.ResponseBody();
+            }
+            if (!StaticFiles.Serve(ctx)) {
+                statusOut = ctx.GetStatus();
+                wireOut = ctx.BuildResponse(false);
+                return ctx.BodyBytes() != null ? ctx.BodyBytes().ToStr(0, ctx.BodyLength()) : ctx.ResponseBody();
+            }
+            Route hit = app.Router().Match(ctx);
+            if (hit == null) {
+                statusOut = 404;
+                wireOut = "";
+                return "";
+            }
+            ctx.SetRouteAction(hit.Action());
+            if (hit.NeedsLogin() && ctx.Uid().Length == 0) {
+                statusOut = 401;
+                wireOut = "";
+                return "";
+            }
+            HttpHandler h = hit.Handler();
+            try {
+                await h(ctx);
+            } catch (ApiError ae) {
+                ctx.Status(ae.Status(), "Error");
+                ctx.Api(ae.Code(), ae.Message, "null");
+            }
+            statusOut = ctx.GetStatus();
+            wireOut = ctx.BuildResponse(false);
+            return ctx.ResponseBody();
+        } finally {
+            ctx.Dispose();
+        }
+    }
+
+    static string GetReq(string path, string extraHeaders = "") {
+        return "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1:4174\r\n" + extraHeaders + "\r\n";
+    }
+
+    static string JsonReq(string method, string path, string body, string extraHeaders = "") {
+        return method + " " + path + " HTTP/1.1\r\n"
+            + "Host: 127.0.0.1:4174\r\n"
+            + "Content-Type: application/json\r\n"
+            + extraHeaders
+            + "Content-Length: " + Convert.ToString(body.Length) + "\r\n\r\n"
+            + body;
+    }
+
+    static string SignReleaseP1363(string payloadText, byte[] priv32, out string pubHexOut) {
+        byte[] pub = Ecdsa.PublicKeyOf(priv32);
+        pubHexOut = Hex.Encode(pub);
+        List<int> derLen = new List<int>();
+        derLen.Add(0);
+        byte[] derSig = Ecdsa.SignSha256Det(payloadText, payloadText.Length, priv32, derLen);
+        List<BigInt> rs = new List<BigInt>();
+        bool parsed = Ecdsa.ParseSigDer(derSig, derLen[0], rs);
+        SiteMvcE2e.Check(parsed && rs.Count == 2, "Ecdsa.SignSha256Det produces valid DER signature");
+        byte[] r32 = rs[0].ToBytesBE(32);
+        byte[] s32 = rs[1].ToBytesBE(32);
+        byte[] raw64 = new byte[64];
+        Buffer.BlockCopy(r32, 0, raw64, 0, 32);
+        Buffer.BlockCopy(s32, 0, raw64, 32, 32);
+        return Hex.Encode(raw64);
+    }
+
+    static async void VerifyFrontSsrAndDocs(WebApp app) {
+        int st = 0;
+        string wire = "";
+
+        /* 1. 双语首页 SSR + SmartView Markdown */
+        string homeEn = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/"), "", out st, out wire);
+        SiteMvcE2e.Check(st == 200 && homeEn.Contains("(108)") && !homeEn.Contains("{{releaseCount}}"),
+            "GET / renders English homepage SSR with live releaseCount=108");
+
+        string homeZh = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/zh-cn/"), "", out st, out wire);
+        SiteMvcE2e.Check(st == 200 && homeZh.Contains("(108)") && homeZh.Contains("lang=\"zh-CN\""),
+            "GET /zh-cn/ renders Chinese homepage SSR with live releaseCount=108");
+
+        string homeMd = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/", "Accept: text/markdown\r\n"), "", out st, out wire);
+        SiteMvcE2e.Check(st == 200 && homeMd.Contains("# Zan Programming Language") && homeMd.Contains("108"),
+            "GET / with Accept: text/markdown serves SmartView Markdown");
+
+        // 2. 旧 /en/ 301 重定向与无尾斜杠规范跳转
+        string _enRedir = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/en/packages/"), "", out st, out wire);
+        SiteMvcE2e.Check(st == 301 && wire.Contains("Location: /packages/"),
+            "GET /en/packages/ redirects 301 to /packages/");
+
+        string _slashRedir = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/packages"), "", out st, out wire);
+        SiteMvcE2e.Check(st == 302 && wire.Contains("Location: /packages/"),
+            "GET /packages redirects to /packages/");
+
+        /* 3. 双语包中心列表 SSR ({{#each packages}}) */
+        string pkgsEn = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/packages/"), "", out st, out wire);
+        SiteMvcE2e.Check(st == 200
+            && SiteMvcE2e.CountOccurrences(pkgsEn, "<details ") == 108
+            && pkgsEn.Contains("Package center")
+            && pkgsEn.Contains("./Zan.Gui.Charts/")
+            && !pkgsEn.Contains("{{"),
+            "GET /packages/ renders all 108 package rows via Zan.Mvc View engine");
+
+        string pkgsZh = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/zh-cn/packages/"), "", out st, out wire);
+        SiteMvcE2e.Check(st == 200
+            && SiteMvcE2e.CountOccurrences(pkgsZh, "<details ") == 108
+            && pkgsZh.Contains("包中心")
+            && pkgsZh.Contains("业务图表控件"),
+            "GET /zh-cn/packages/ renders localized Chinese package summaries");
+
+        /* 4. 动态单包详情页与发布者主页 + 未知扩展 404 */
+        string detailEn = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/packages/Zan.Gui.Charts/"), "", out st, out wire);
+        SiteMvcE2e.Check(st == 200
+            && detailEn.Contains("<h1>Zan.Gui.Charts</h1>")
+            && detailEn.Contains("Zan.DataFrame")
+            && detailEn.Contains("../../learn/#course-charts"),
+            "GET /packages/Zan.Gui.Charts/ renders dynamic Showcase view with dependencies and related courses");
+
+        string pubZh = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/zh-cn/publishers/official/"), "", out st, out wire);
+        SiteMvcE2e.Check(st == 200
+            && pubZh.Contains("Zan 官方")
+            && pubZh.Contains("<span id=\"total\" role=\"status\">108</span>"),
+            "GET /zh-cn/publishers/official/ renders official publisher profile with 108 packages");
+
+        string missPkg = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/packages/Demo.Missing/"), "", out st, out wire);
+        SiteMvcE2e.Check(st == 404 && missPkg.Contains("HTTP 404"),
+            "GET /packages/Demo.Missing/ returns 404 NotFound view");
+
+        /* 5. 双语开发者发布中心与学习中心动态 SSR */
+        string devEn = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/developers/"), "", out st, out wire);
+        SiteMvcE2e.Check(st == 200 && devEn.Contains("Developer publishing center") && devEn.Contains("(108)"),
+            "GET /developers/ renders live package count (108)");
+
+        string learnZh = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/zh-cn/learn/"), "", out st, out wire);
+        SiteMvcE2e.Check(st == 200
+            && SiteMvcE2e.CountOccurrences(learnZh, "<article ") == 7
+            && learnZh.Contains("编译你的第一个 Zan 程序")
+            && learnZh.Contains("#1-获取完整的-sdk"),
+            "GET /zh-cn/learn/ renders 7 published courses with mapped Chinese doc anchors");
+
+        /* 6. 文档、静态资产与 AI 索引 */
+        string docOv = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/zh-cn/docs/overview.html"), "", out st, out wire);
+        SiteMvcE2e.Check(st == 200 && docOv.Contains("<html lang=\"zh-CN\">"),
+            "GET /zh-cn/docs/overview.html serves Chinese documentation chapter");
+
+        string docMd = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/docs/overview.md"), "", out st, out wire);
+        SiteMvcE2e.Check(st == 200 && wire.Contains("text/markdown") && docMd.Length > 1000,
+            "GET /docs/overview.md serves Markdown chapter with text/markdown Content-Type");
+
+        string llms = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/llms-full.txt"), "", out st, out wire);
+        SiteMvcE2e.Check(st == 200 && llms.Length > 50000,
+            "GET /llms-full.txt serves full LLM reference bundle");
+
+        string markSvg = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/assets/mark.svg"), "", out st, out wire);
+        SiteMvcE2e.Check(st == 200 && markSvg.Contains("<svg"),
+            "GET /assets/mark.svg serves static SVG brand asset from wwwroot/assets");
+    }
+
+    static async void VerifyPublicApisAndCryptoLifecycle(WebApp app, string adminId) {
+        int st = 0;
+        string wire = "";
+
+        /* 1. 框架内置健康探针与公开统计接口 */
+        string health = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/health"), "", out st, out wire);
+        SiteMvcE2e.Check(st == 200 && health.Contains("ok"), "GET /health succeeds via Zan.Mvc.Health");
+
+        string sumBody = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/api/v1/site/summary"), "", out st, out wire);
+        JsonDoc sumDoc = JsonDoc.Parse(sumBody);
+        SiteMvcE2e.Check(st == 200 && sumDoc != null
+            && sumDoc.PathInt("code", -1) == 0
+            && sumDoc.PathInt("data.packagesTotal", 0) == 108
+            && sumDoc.PathInt("data.coursesTotal", 0) == 7,
+            "GET /api/v1/site/summary returns accurate live counts");
+
+        string filtBody = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/api/v1/packages.json?q=WeChat&pricing=free"), "", out st, out wire);
+        SiteMvcE2e.Check(st == 200 && filtBody.Contains("Zan.Sdk.Wechat"),
+            "GET /api/v1/packages.json filters by q and pricing");
+
+        string badPricing = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/api/v1/packages.json?pricing=invalid"), "", out st, out wire);
+        SiteMvcE2e.Check(st == 400, "GET /api/v1/packages.json?pricing=invalid rejects with 400");
+
+        /* 2. 真实 P-256 签名第三方包投稿 -> 202 Accepted -> 重复投稿 200 -> 篡改签名 400 -> 冒用 Zan.* 400 */
+        byte[] priv = new byte[32];
+        for (int i = 0; i < 32; i = i + 1) { priv[i] = (byte)(i + 7); }
+        string commitHex = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4";
+        string integ = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        JsonValue deps = JsonValue.NewArray();
+        deps.Append(JsonValue.NewStr("Zan.Json@1.0.0"));
+
+        byte[] pubBytes = Ecdsa.PublicKeyOf(priv);
+        string pubHex = Hex.Encode(pubBytes);
+        string pubFp = SiteCrypto.Sha256OfHexBytes(pubHex);
+
+        string payloadText = SiteCrypto.BuildReleasePayloadText(
+            deps, "Demo.Charts", "1.0.0", "github:demo/demo-charts#main",
+            commitHex, integ, "Demo Author", "MIT", "High-speed native charting extension",
+            "free", "", pubHex);
+        string dummyPub = "";
+        string sigHex = SiteMvcE2e.SignReleaseP1363(payloadText, priv, out dummyPub);
+
+        JsonValue subReq = JsonValue.NewObject();
+        subReq.PutStr("name", "Demo.Charts");
+        subReq.PutStr("version", "1.0.0");
+        subReq.PutStr("source", "github:demo/demo-charts#main");
+        subReq.PutStr("gitCommit", commitHex);
+        subReq.PutStr("integrity", integ);
+        subReq.Put("dependencies", deps);
+        subReq.PutStr("author", "Demo Author");
+        subReq.PutStr("license", "MIT");
+        subReq.PutStr("description", "High-speed native charting extension");
+        subReq.PutStr("pricing", "free");
+        subReq.PutStr("purchase", "");
+        subReq.PutStr("publisher", pubHex);
+        subReq.PutStr("signature", sigHex);
+
+        string subRes1 = await SiteMvcE2e.Dispatch(app,
+            SiteMvcE2e.JsonReq("POST", "/api/v1/submissions", subReq.ToJson()), "", out st, out wire);
+        JsonDoc subDoc1 = JsonDoc.Parse(subRes1);
+        string receipt = subDoc1 != null ? subDoc1.PathStr("receipt", "") : "";
+        SiteMvcE2e.Check(st == 202 && receipt.Length == 64 && !subDoc1.PathBool("duplicate", true),
+            "POST /api/v1/submissions accepts valid P-256 signed release with 202");
+
+        string subRes2 = await SiteMvcE2e.Dispatch(app,
+            SiteMvcE2e.JsonReq("POST", "/api/v1/submissions", subReq.ToJson()), "", out st, out wire);
+        JsonDoc subDoc2 = JsonDoc.Parse(subRes2);
+        SiteMvcE2e.Check(st == 200 && subDoc2 != null
+            && subDoc2.PathStr("receipt", "") == receipt
+            && subDoc2.PathBool("duplicate", false),
+            "POST /api/v1/submissions deduplicates identical signed payload with 200");
+
+        JsonValue badSigReq = JsonValue.Parse(subReq.ToJson());
+        badSigReq.Set("description", JsonValue.NewStr("Tampered description"));
+        string _badSig = await SiteMvcE2e.Dispatch(app,
+            SiteMvcE2e.JsonReq("POST", "/api/v1/submissions", badSigReq.ToJson()), "", out st, out wire);
+        SiteMvcE2e.Check(st == 400, "POST /api/v1/submissions rejects tampered signature with 400");
+
+        JsonValue hijackReq = JsonValue.Parse(subReq.ToJson());
+        hijackReq.Set("name", JsonValue.NewStr("Zan.Hijack"));
+        string _hijack = await SiteMvcE2e.Dispatch(app,
+            SiteMvcE2e.JsonReq("POST", "/api/v1/submissions", hijackReq.ToJson()), "", out st, out wire);
+        SiteMvcE2e.Check(st == 400, "POST /api/v1/submissions rejects third-party Zan.* namespace hijack");
+
+        /* 3. 私密举报入队 + 幂等去重 + 未知版本 409 */
+        string repBody = "{\"name\":\"Zan.Gui.Charts\",\"version\":\"1.0.0\",\"reason\":\"safety\",\"detail\":\"Verify private report intake flow\"}";
+        string repRes1 = await SiteMvcE2e.Dispatch(app,
+            SiteMvcE2e.JsonReq("POST", "/api/v1/reports", repBody), "", out st, out wire);
+        SiteMvcE2e.Check(st == 202 && repRes1.Contains("\"duplicate\":false"),
+            "POST /api/v1/reports accepts valid package report with 202");
+
+        string repRes2 = await SiteMvcE2e.Dispatch(app,
+            SiteMvcE2e.JsonReq("POST", "/api/v1/reports", repBody), "", out st, out wire);
+        SiteMvcE2e.Check(st == 200 && repRes2.Contains("\"duplicate\":true"),
+            "POST /api/v1/reports deduplicates identical report with 200");
+
+        string repBadVer = "{\"name\":\"Zan.Gui.Charts\",\"version\":\"9.9.9\",\"reason\":\"safety\",\"detail\":\"Non-existent version\"}";
+        string _rep409 = await SiteMvcE2e.Dispatch(app,
+            SiteMvcE2e.JsonReq("POST", "/api/v1/reports", repBadVer), "", out st, out wire);
+        SiteMvcE2e.Check(st == 409, "POST /api/v1/reports rejects non-existent version with 409");
+
+        /* 4. AdminUI 审核闭环 + 前台 SSR 动态实时联动！ */
+        string anonAdmin = await SiteMvcE2e.Dispatch(app,
+            SiteMvcE2e.JsonReq("POST", "/admin/catalog/submissions/list", "{\"page\":1,\"pageSize\":20}"),
+            "", out st, out wire);
+        SiteMvcE2e.Check(st == 401 && anonAdmin.Length == 0,
+            "Admin endpoints enforce AdminGate authentication");
+
+        string dashBody = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/admin/dashboard/summary"), adminId, out st, out wire);
+        SiteMvcE2e.Check(st == 200 && dashBody.Contains("上架扩展包") && dashBody.Contains("待审投稿"),
+            "GET /admin/dashboard/summary includes Boot.OnSummary custom site metrics");
+
+        string subList = await SiteMvcE2e.Dispatch(app,
+            SiteMvcE2e.JsonReq("POST", "/admin/catalog/submissions/list", "{\"page\":1,\"pageSize\":20}"),
+            adminId, out st, out wire);
+        JsonDoc subListDoc = JsonDoc.Parse(subList);
+        int subId = subListDoc != null ? Filter.ToInt(subListDoc.PathStr("data.data[0].id", "0"), 0) : 0;
+        SiteMvcE2e.Check(st == 200 && subId > 0, "Admin submissions list returns queued Demo.Charts submission");
+
+        string approveRes = await SiteMvcE2e.Dispatch(app,
+            SiteMvcE2e.JsonReq("POST", "/admin/catalog/submissions/approve", "{\"id\":" + Convert.ToString(subId) + "}"),
+            adminId, out st, out wire);
+        SiteMvcE2e.Check(st == 200 && approveRes.Contains("0000"),
+            "POST /admin/catalog/submissions/approve approves Demo.Charts in [Tx] transaction");
+
+        /* 批准后立即请求前台 SSR 包列表、新包双语详情页与新发布者主页：必须无需任何静态构建即刻 200！ */
+        string pkgsAfterApprove = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/packages/"), "", out st, out wire);
+        SiteMvcE2e.Check(st == 200
+            && SiteMvcE2e.CountOccurrences(pkgsAfterApprove, "<details ") == 109
+            && pkgsAfterApprove.Contains("id=\"Demo.Charts\""),
+            "GET /packages/ immediately renders 109 SSR rows including newly approved Demo.Charts");
+
+        string newPkgPage = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/packages/Demo.Charts/"), "", out st, out wire);
+        SiteMvcE2e.Check(st == 200
+            && newPkgPage.Contains("<h1>Demo.Charts</h1>")
+            && newPkgPage.Contains("High-speed native charting extension")
+            && newPkgPage.Contains("sha256:" + pubFp),
+            "GET /packages/Demo.Charts/ dynamically renders SSR detail page for newly approved package");
+
+        string newPubPage = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/publishers/" + pubFp + "/"), "", out st, out wire);
+        SiteMvcE2e.Check(st == 200 && newPubPage.Contains("Demo.Charts"),
+            "GET /publishers/{sha256}/ dynamically renders SSR publisher page for new publisher");
+
+        /* 后台下架 Demo.Charts -> 前台详情页与列表立即联动下线 */
+        string relList = await SiteMvcE2e.Dispatch(app,
+            SiteMvcE2e.JsonReq("POST", "/admin/catalog/releases/list", "{\"kw\":\"Demo.Charts\",\"page\":1,\"pageSize\":20}"),
+            adminId, out st, out wire);
+        JsonDoc relDoc = JsonDoc.Parse(relList);
+        int relId = relDoc != null ? Filter.ToInt(relDoc.PathStr("data.data[0].id", "0"), 0) : 0;
+        SiteMvcE2e.Check(st == 200 && relId > 0, "Admin releases list locates Demo.Charts row");
+
+        string delistRes = await SiteMvcE2e.Dispatch(app,
+            SiteMvcE2e.JsonReq("POST", "/admin/catalog/releases/batch",
+                "{\"value\":\"0\",\"ids\":\"" + Convert.ToString(relId) + "\",\"data\":[{\"id\":" + Convert.ToString(relId) + "}]}"),
+            adminId, out st, out wire);
+        SiteMvcE2e.Check(st == 200 && delistRes.Contains("0000"),
+            "POST /admin/catalog/releases/batch delists Demo.Charts");
+
+        string _delistedDetail = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/packages/Demo.Charts/"), "", out st, out wire);
+        SiteMvcE2e.Check(st == 404, "GET /packages/Demo.Charts/ immediately returns 404 after delisting");
+
+        string pkgsAfterDelist = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/packages/"), "", out st, out wire);
+        SiteMvcE2e.Check(st == 200 && SiteMvcE2e.CountOccurrences(pkgsAfterDelist, "<details ") == 108,
+            "GET /packages/ immediately returns to 108 rows after delisting");
+
+        /* 后台新建已发布课程 -> /learn/ 与 /zh-cn/learn/ 即时渲染第 8 门课 */
+        string newCourseJson = "{\"slug\":\"mvc-fullstack\",\"titleZh\":\"用 Zan.Mvc 开发全栈官网\",\"titleEn\":\"Build a full-stack site with Zan.Mvc\",\"topic\":\"web\",\"pricing\":\"free\",\"state\":1,\"sortOrder\":80,\"sample\":\"zan-site\",\"packages\":\"Zan.Mvc, Zan.Web\",\"introZh\":\"使用 AppController 与 AdminUI 构建前后台一体应用。\",\"introEn\":\"Build unified SSR and AdminUI apps with Zan.Mvc.\",\"lessonsJson\":\"[{\\\"zh\\\":\\\"认识控制器与视图\\\",\\\"en\\\":\\\"Controllers and views\\\",\\\"link\\\":\\\"libraries#networking-web-services-and-workflows\\\"}]\"}";
+        string saveCourse = await SiteMvcE2e.Dispatch(app,
+            SiteMvcE2e.JsonReq("POST", "/admin/learn/courses/save", newCourseJson),
+            adminId, out st, out wire);
+        SiteMvcE2e.Check(st == 200 && saveCourse.Contains("0000"),
+            "POST /admin/learn/courses/save creates and publishes new course");
+
+        string learnAfter = await SiteMvcE2e.Dispatch(app, SiteMvcE2e.GetReq("/zh-cn/learn/"), "", out st, out wire);
+        SiteMvcE2e.Check(st == 200
+            && SiteMvcE2e.CountOccurrences(learnAfter, "<article ") == 8
+            && learnAfter.Contains("用 Zan.Mvc 开发全栈官网"),
+            "GET /zh-cn/learn/ immediately renders 8 courses including newly created course");
+
+        /* 后台举报结案 */
+        string repList = await SiteMvcE2e.Dispatch(app,
+            SiteMvcE2e.JsonReq("POST", "/admin/catalog/reports/list", "{\"page\":1,\"pageSize\":20}"),
+            adminId, out st, out wire);
+        JsonDoc repListDoc = JsonDoc.Parse(repList);
+        int repId = repListDoc != null ? Filter.ToInt(repListDoc.PathStr("data.data[0].id", "0"), 0) : 0;
+        string resRep = await SiteMvcE2e.Dispatch(app,
+            SiteMvcE2e.JsonReq("POST", "/admin/catalog/reports/resolve", "{\"id\":" + Convert.ToString(repId) + "}"),
+            adminId, out st, out wire);
+        SiteMvcE2e.Check(repId > 0 && st == 200 && resRep.Contains("0000"),
+            "POST /admin/catalog/reports/resolve marks report resolved");
+    }
+
+    static async int Main() {
+        Log.EchoToConsole(false);
+        string cwd = Directory.GetCurrentDirectory();
+        string fixture = Path.Combine(cwd, "_scratch/zan-site-mvc-e2e");
+        if (Directory.Exists(fixture)) {
+            Directory.DeleteRecursive(fixture);
+        }
+        Directory.CreateDirectoryRecursive(fixture);
+        string dbPath = Path.Combine(fixture, "zan-site-test.db");
+
+        Cfg.Auth.secret = "0123456789abcdef0123456789abcdef";
+        Cfg.Auth.iter = 1000;
+        Cfg.Auth.bootstrapPassword = "zan-site-e2e-bootstrap-pw";
+        Cfg.Server.viewsDir = Path.Combine(cwd, "zan-site/views");
+        Cfg.Server.staticDir = Path.Combine(cwd, "zan-site/wwwroot");
+
+        SiteHost.ConfigureHooks();
+
+        DbPool pool = SqliteConnector.Pool(dbPath, 1);
+        DbContext dbCtx = DbContext.Of(pool);
+        WebApp app = new WebApp("127.0.0.1", 0);
+        try {
+            bool ready = await Schema.Ensure(dbCtx, AppSchema.Models());
+            SiteMvcE2e.Check(ready, "Schema.Ensure + SiteSeed.SeedAndLoad succeeded");
+
+            AppServices services = new AppServices(dbCtx, null);
+            AppServices.Use(services);
+            Boot.MountLayeredViews(app);
+            SiteHost.WireApp(app);
+            MvcRoutes.RegisterApp(app);
+            MvcRoutes.RegisterFramework(app);
+            app.Router().InitRouteTableShared();
+            Geo.Register(app);
+            int raised = Boot.AdminGate(app);
+            SiteMvcE2e.Check(raised == 0, "Boot.AdminGate confirms zero anonymous admin endpoints");
+
+            WebHost.Use(app);
+            await Boot.InitPermissions(app, ready);
+            IZanSql orm = services.Orm();
+
+            string adminId = await orm.ExecuteScalarAsync("SELECT id FROM sys_user WHERE username = 'admin'");
+            SiteMvcE2e.Check(adminId.Length > 0, "bootstrap admin user exists");
+
+            await SiteMvcE2e.VerifyFrontSsrAndDocs(app);
+            await SiteMvcE2e.VerifyPublicApisAndCryptoLifecycle(app, adminId);
+        } finally {
+            WebHost.Use(null);
+            AppServices.Use(null);
+            app.Dispose();
+            pool.Close();
+            if (Directory.Exists(fixture)) {
+                Directory.DeleteRecursive(fixture);
+            }
+        }
+
+        Console.WriteLine("site_mvc_e2e failures=" + Convert.ToString(SiteMvcE2e.failures));
+        return SiteMvcE2e.failures != 0 ? 1 : 0;
+    }
+}

@@ -1,0 +1,478 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Zan.Data;
+using Zan.Data.Orm;
+using Zan.Json;
+using Zan.Web;
+using ZanSite.Model;
+
+namespace ZanSite.Services;
+
+/* 纯 Zan 原生站点种子服务：
+   无需任何 Node 预构建产物，直接读取项目 snapshots/、i18n/ 与 tools/sdk_packages/zan.lock
+   初始化发布者、108 个官方扩展包、第三方已审发行版与双语学习中心课程。 */
+public class SiteSeed {
+    private static string cachedRoot = "";
+    private static Dictionary<string, JsonValue> docFragmentCache = new Dictionary<string, JsonValue>();
+
+    public static string ProjectRoot() {
+        if (SiteSeed.cachedRoot.Length > 0 && Directory.Exists(SiteSeed.cachedRoot + "/snapshots")) {
+            return SiteSeed.cachedRoot;
+        }
+        string envRoot = Environment.GetEnvironmentVariable("ZAN_SITE_ROOT");
+        if (envRoot != null && envRoot.Trim().Length > 0 && Directory.Exists(envRoot.Trim() + "/snapshots")) {
+            SiteSeed.cachedRoot = envRoot.Trim();
+            return SiteSeed.cachedRoot;
+        }
+        string[] candidates = new string[] { ".", "zan-site", "..", "../zan-site", "../../zan-site" };
+        for (int i = 0; i < candidates.Length; i = i + 1) {
+            string c = candidates[i];
+            if (Directory.Exists(c + "/snapshots") && Directory.Exists(c + "/i18n")) {
+                SiteSeed.cachedRoot = c;
+                return c;
+            }
+        }
+        return ".";
+    }
+
+    private static string FindLockPath(string siteRoot) {
+        string[] candidates = new string[] {
+            siteRoot + "/../tools/sdk_packages/zan.lock",
+            "tools/sdk_packages/zan.lock",
+            "../tools/sdk_packages/zan.lock",
+            "../../tools/sdk_packages/zan.lock"
+        };
+        for (int i = 0; i < candidates.Length; i = i + 1) {
+            if (File.Exists(candidates[i])) { return candidates[i]; }
+        }
+        return "";
+    }
+
+    private static JsonValue ReadJsonFile(string path) {
+        if (path == null || path.Length == 0 || !File.Exists(path)) { return null; }
+        try {
+            return JsonValue.Parse(File.ReadAllText(path));
+        } catch (Exception) {
+            return null;
+        }
+    }
+
+    private static string JoinStringArray(JsonValue arr, string sep) {
+        if (arr == null || !arr.IsArray() || arr.Count() == 0) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < arr.Count(); i = i + 1) {
+            JsonValue el = arr.At(i);
+            string s = (el != null && el.strVal != null) ? el.strVal.Trim() : "";
+            if (s.Length == 0) { continue; }
+            if (sb.Length > 0) { sb.Append(sep); }
+            sb.Append(s);
+        }
+        return sb.ToString();
+    }
+
+    private static string OptionalSdkZhTitle(string name) {
+        if (name == "Zan.Sdk.Wechat") { return "微信支付、公众号、小程序与企业微信接口"; }
+        if (name == "Zan.Sdk.Jd") { return "京东开放平台接口"; }
+        if (name == "Zan.Sdk.OceanEngine") { return "巨量引擎营销接口"; }
+        if (name == "Zan.Sdk.Jushuitan") { return "聚水潭开放平台接口"; }
+        if (name == "Zan.Sdk.Taobao") { return "淘宝开放平台接口"; }
+        return "";
+    }
+
+    private static void LoadObjectMap(JsonValue obj, Dictionary<string, string> dest) {
+        dest.Clear();
+        if (obj == null || !obj.IsObject()) { return; }
+        for (int i = 0; i < obj.Count(); i = i + 1) {
+            string k = obj.KeyAt(i);
+            string v = obj.Str(k, "");
+            if (k != null && k.Length > 0 && v.Length > 0) {
+                dest[k] = v;
+            }
+        }
+    }
+
+    /* 解析 wwwroot/docs/<chapter>.html 内嵌的 <script type="application/json" id="fragments"> 锚点映射表，
+       将课程章节中的 "quickstart#1-get-the-complete-sdk" 映射为双语精准锚点。 */
+    private static string MapZhAnchor(string chapter, string enAnchor) {
+        string root = SiteSeed.ProjectRoot();
+        JsonValue map = null;
+        if (!SiteSeed.docFragmentCache.TryGetValue(chapter, out map)) {
+            string docPath = root + "/wwwroot/docs/" + chapter + ".html";
+            if (File.Exists(docPath)) {
+                try {
+                    string html = File.ReadAllText(docPath);
+                    string marker = "<script type=\"application/json\" id=\"fragments\">";
+                    int pos = html.IndexOf(marker);
+                    if (pos >= 0) {
+                        int start = pos + marker.Length;
+                        int end = html.IndexOf("</script>", start);
+                        if (end > start) {
+                            map = JsonValue.Parse(html.Substring(start, end - start));
+                        }
+                    }
+                } catch (Exception) {
+                    map = null;
+                }
+            }
+            if (map == null) { map = JsonValue.NewObject(); }
+            SiteSeed.docFragmentCache[chapter] = map;
+        }
+        JsonValue entry = map != null ? map.Get(enAnchor) : null;
+        if (entry != null && entry.IsObject()) {
+            string zh = entry.Str("zh-CN", "");
+            if (zh.Length > 0) { return zh; }
+        }
+        return enAnchor;
+    }
+
+    public static JsonValue NormalizeCourseLessons(string rawJson) {
+        JsonValue outArr = JsonValue.NewArray();
+        if (rawJson == null || rawJson.Length == 0) { return outArr; }
+        JsonValue arr = JsonValue.Parse(rawJson);
+        if (arr == null || !arr.IsArray()) { return outArr; }
+        string httpsPrefix = "https:" + "//";
+        for (int i = 0; i < arr.Count(); i = i + 1) {
+            JsonValue l = arr.At(i);
+            if (l == null || !l.IsObject()) { continue; }
+            string zh = l.Str("zh", "");
+            string en = l.Str("en", "");
+            JsonValue existingHref = l.Get("href");
+            JsonValue hrefObj = JsonValue.NewObject();
+            if (existingHref != null && existingHref.IsObject()) {
+                hrefObj.PutStr("zh", existingHref.Str("zh", ""));
+                hrefObj.PutStr("en", existingHref.Str("en", ""));
+            } else {
+                string link = l.Str("link", "").Trim();
+                if (link.StartsWith(httpsPrefix)) {
+                    hrefObj.PutStr("zh", link);
+                    hrefObj.PutStr("en", link);
+                } else {
+                    int hash = link.IndexOf("#");
+                    string chapter = hash > 0 ? link.Substring(0, hash) : link;
+                    string anchor = hash > 0 ? link.Substring(hash + 1) : "";
+                    if (anchor.Length > 0) {
+                        string zhAnchor = SiteSeed.MapZhAnchor(chapter, anchor);
+                        hrefObj.PutStr("zh", "../docs/" + chapter + ".html#" + zhAnchor);
+                        hrefObj.PutStr("en", "../docs/" + chapter + ".html#" + anchor);
+                    } else {
+                        string target = "../docs/" + chapter + ".html";
+                        hrefObj.PutStr("zh", target);
+                        hrefObj.PutStr("en", target);
+                    }
+                }
+            }
+            JsonValue item = JsonValue.NewObject();
+            item.PutStr("zh", zh);
+            item.PutStr("en", en);
+            item.Put("href", hrefObj);
+            outArr.Append(item);
+        }
+        return outArr;
+    }
+
+    private static void LoadI18nMetadata(string siteRoot,
+        Dictionary<string, string> titlesEn,
+        Dictionary<string, string> titlesZh) {
+        SiteSeed.LoadObjectMap(SiteSeed.ReadJsonFile(siteRoot + "/i18n/en/packages.json"), titlesEn);
+        SiteSeed.LoadObjectMap(SiteSeed.ReadJsonFile(siteRoot + "/i18n/zh-CN/packages.json"), titlesZh);
+        SiteSeed.LoadObjectMap(SiteSeed.ReadJsonFile(siteRoot + "/i18n/en/package-descriptions.json"), PackageCatalog.DescEn);
+        SiteSeed.LoadObjectMap(SiteSeed.ReadJsonFile(siteRoot + "/i18n/zh-CN/package-descriptions.json"), PackageCatalog.DescZh);
+    }
+
+    public static async bool SeedAndLoad(IDbConnection db) {
+        string siteRoot = SiteSeed.ProjectRoot();
+        Dictionary<string, string> titlesEn = new Dictionary<string, string>();
+        Dictionary<string, string> titlesZh = new Dictionary<string, string>();
+        SiteSeed.LoadI18nMetadata(siteRoot, titlesEn, titlesZh);
+
+        JsonValue snapPkgsRoot = SiteSeed.ReadJsonFile(siteRoot + "/snapshots/packages.json");
+        JsonValue snapPkgsArr = snapPkgsRoot != null ? snapPkgsRoot.Get("packages") : null;
+        Dictionary<string, JsonValue> metaByName = new Dictionary<string, JsonValue>();
+        PackageCatalog.NamespacesText.Clear();
+        PackageCatalog.HasDocAnchor.Clear();
+        if (snapPkgsArr != null && snapPkgsArr.IsArray()) {
+            for (int i = 0; i < snapPkgsArr.Count(); i = i + 1) {
+                JsonValue m = snapPkgsArr.At(i);
+                string mName = m.Str("name", "");
+                if (mName.Length > 0) {
+                    metaByName[mName] = m;
+                    PackageCatalog.HasDocAnchor[mName] = true;
+                    string nsText = SiteSeed.JoinStringArray(m.Get("namespaces"), " · ");
+                    if (nsText.Length > 0) {
+                        PackageCatalog.NamespacesText[mName] = nsText;
+                    }
+                }
+            }
+        }
+
+        if (db == null) { return true; }
+        BaseRepository<SitePublisherProfile> pubRepo = new BaseRepository<SitePublisherProfile>(db);
+        BaseRepository<SitePackageRelease> pkgRepo = new BaseRepository<SitePackageRelease>(db);
+        BaseRepository<SiteCourse> courseRepo = new BaseRepository<SiteCourse>(db);
+        long now = WebApp.NowSeconds();
+
+        /* 1. 发布者种子 */
+        int pubCount = await pubRepo.CountAsync();
+        if (pubCount == 0) {
+            bool seededOfficial = false;
+            JsonValue showcaseRoot = SiteSeed.ReadJsonFile(siteRoot + "/snapshots/showcase.json");
+            JsonValue profiles = showcaseRoot != null ? showcaseRoot.Get("profiles") : null;
+            if (profiles != null && profiles.IsObject()) {
+                for (int i = 0; i < profiles.Count(); i = i + 1) {
+                    string pid = profiles.KeyAt(i);
+                    JsonValue pobj = profiles.Get(pid);
+                    if (pid == null || pid.Length == 0 || pobj == null || !pobj.IsObject()) { continue; }
+                    SitePublisherProfile row = new SitePublisherProfile();
+                    row.publisherId = pid;
+                    row.nameZh = pid == "official" ? "Zan 官方团队" : pid;
+                    row.nameEn = pid == "official" ? "Zan Team" : pid;
+                    row.bioZh = pobj.Str("zh", "");
+                    row.bioEn = pobj.Str("en", "");
+                    row.website = pobj.Str("website", pid == "official" ? SiteCrypto.OfficialRepoUrl() : "");
+                    row.status = 1;
+                    row.createdAt = now;
+                    row.updatedAt = now;
+                    int _pid = await pubRepo.InsertIdentityAsync(row);
+                    if (pid == "official") { seededOfficial = true; }
+                }
+            }
+            if (!seededOfficial) {
+                SitePublisherProfile off = new SitePublisherProfile();
+                off.publisherId = "official";
+                off.nameZh = "Zan 官方团队";
+                off.nameEn = "Zan Team";
+                off.bioZh = "Zan 语言团队维护的 SDK 扩展和独立发布的官方包。可按包名、命名空间或功能查找。";
+                off.bioEn = "SDK packages and standalone extensions maintained by the Zan team. Search by name, namespace or feature.";
+                off.website = SiteCrypto.OfficialRepoUrl();
+                off.status = 1;
+                off.createdAt = now;
+                off.updatedAt = now;
+                int _pid = await pubRepo.InsertIdentityAsync(off);
+            }
+        }
+
+        /* 2. 包目录种子（直接由 tools/sdk_packages/zan.lock + snapshots/ 构建） */
+        int pkgCount = await pkgRepo.CountAsync();
+        if (pkgCount == 0) {
+            List<SitePackageRelease> toInsert = new List<SitePackageRelease>();
+            Dictionary<string, SitePackageRelease> byLower = new Dictionary<string, SitePackageRelease>();
+
+            string lockPath = SiteSeed.FindLockPath(siteRoot);
+            JsonValue lockRoot = SiteSeed.ReadJsonFile(lockPath);
+            JsonValue lockArr = lockRoot != null ? lockRoot.Get("packages") : null;
+            if (lockArr != null && lockArr.IsArray()) {
+                for (int i = 0; i < lockArr.Count(); i = i + 1) {
+                    JsonValue pin = lockArr.At(i);
+                    string pName = pin.Str("name", "");
+                    if (pName.Length == 0) { continue; }
+                    JsonValue meta = null;
+                    metaByName.TryGetValue(pName, out meta);
+                    SitePackageRelease r = SiteSeed.BuildOfficialRow(pName, pin, meta, titlesEn, titlesZh, now);
+                    toInsert.Add(r);
+                    byLower[pName.ToLower()] = r;
+                }
+            }
+
+            JsonValue extArr = SiteSeed.ReadJsonFile(siteRoot + "/snapshots/extensions.json");
+            if (extArr != null && extArr.IsArray()) {
+                for (int i = 0; i < extArr.Count(); i = i + 1) {
+                    JsonValue ext = extArr.At(i);
+                    string eName = ext.Str("name", "");
+                    if (eName.Length == 0 || byLower.ContainsKey(eName.ToLower())) { continue; }
+                    JsonValue meta = null;
+                    metaByName.TryGetValue(eName, out meta);
+                    SitePackageRelease r = SiteSeed.BuildOfficialRow(eName, ext, meta, titlesEn, titlesZh, now);
+                    toInsert.Add(r);
+                    byLower[eName.ToLower()] = r;
+                }
+            }
+
+            /* 合并 snapshots/releases.json 中的已审第三方签名包与 snapshots/moderation.json 上下架状态 */
+            JsonValue relArr = SiteSeed.ReadJsonFile(siteRoot + "/snapshots/releases.json");
+            if (relArr != null && relArr.IsArray()) {
+                for (int i = 0; i < relArr.Count(); i = i + 1) {
+                    JsonValue rel = relArr.At(i);
+                    string rName = rel.Str("name", "");
+                    string pub = rel.Str("publisher", "");
+                    string sig = rel.Str("signature", "");
+                    string ver = rel.Str("version", "");
+                    string src = rel.Str("source", "");
+                    string commit = rel.Str("gitCommit", "");
+                    string integ = rel.Str("integrity", "");
+                    string auth = rel.Str("author", "");
+                    string lic = rel.Str("license", "MIT");
+                    string desc = rel.Str("description", "");
+                    string prc = rel.Str("pricing", "free");
+                    string buy = rel.Str("purchase", "");
+                    JsonValue deps = rel.Get("dependencies");
+                    string payload = SiteCrypto.BuildReleasePayloadText(deps, rName, ver, src, commit, integ, auth, lic, desc, prc, buy, pub);
+                    if (!SiteCrypto.VerifyP256Release(payload, pub, sig)) { continue; }
+                    string pubId = SiteCrypto.Sha256OfHexBytes(pub);
+                    string lower = rName.ToLower();
+                    SitePackageRelease existing = null;
+                    if (byLower.TryGetValue(lower, out existing) && existing != null) {
+                        JsonValue hist = existing.historyJson.Length > 0 ? JsonValue.Parse(existing.historyJson) : JsonValue.NewArray();
+                        if (hist == null || !hist.IsArray()) { hist = JsonValue.NewArray(); }
+                        JsonValue nextHist = JsonValue.NewArray();
+                        JsonValue oldItem = JsonValue.NewObject();
+                        oldItem.PutStr("version", existing.version);
+                        oldItem.PutStr("gitCommit", existing.gitCommit);
+                        oldItem.PutStr("integrity", existing.integrity);
+                        oldItem.PutStr("pricing", existing.pricing);
+                        nextHist.Append(oldItem);
+                        for (int h = 0; h < hist.Count(); h = h + 1) { nextHist.Append(hist.At(h)); }
+                        existing.version = ver;
+                        existing.gitCommit = commit;
+                        existing.integrity = integ;
+                        existing.author = auth;
+                        existing.license = lic;
+                        existing.description = desc;
+                        existing.summaryEn = desc;
+                        existing.summaryZh = desc;
+                        existing.pricing = prc;
+                        existing.purchase = buy;
+                        existing.signature = sig;
+                        existing.dependencies = SiteSeed.JoinStringArray(deps, ", ");
+                        existing.searchTerms = (rName + " " + desc + " " + auth).Trim().ToLower();
+                        existing.historyJson = nextHist.ToJson();
+                    } else {
+                        SitePackageRelease tr = new SitePackageRelease();
+                        tr.name = rName;
+                        tr.version = ver;
+                        tr.author = auth;
+                        tr.publisherId = pubId;
+                        tr.publisher = pub;
+                        tr.signature = sig;
+                        tr.description = desc;
+                        tr.pricing = prc;
+                        tr.license = lic;
+                        tr.source = src;
+                        tr.repository = SiteCrypto.RepoUrlFromSource(src);
+                        tr.gitCommit = commit;
+                        tr.integrity = integ;
+                        tr.purchase = buy;
+                        tr.summaryEn = desc;
+                        tr.summaryZh = desc;
+                        tr.dependencies = SiteSeed.JoinStringArray(deps, ", ");
+                        tr.searchTerms = (rName + " " + desc + " " + auth).Trim().ToLower();
+                        tr.historyJson = "[]";
+                        tr.isOfficial = 0;
+                        tr.status = 1;
+                        tr.createdAt = now;
+                        tr.updatedAt = now;
+                        toInsert.Add(tr);
+                        byLower[lower] = tr;
+                    }
+                }
+            }
+
+            JsonValue modArr = SiteSeed.ReadJsonFile(siteRoot + "/snapshots/moderation.json");
+            if (modArr != null && modArr.IsArray()) {
+                HashSet<string> hiddenNames = new HashSet<string>();
+                for (int i = 0; i < modArr.Count(); i = i + 1) {
+                    JsonValue ev = modArr.At(i);
+                    string evName = ev.Str("name", "");
+                    string act = ev.Str("action", "");
+                    if (act == "hide") { hiddenNames.Add(evName); }
+                    else if (act == "restore") { hiddenNames.Remove(evName); }
+                }
+                for (int i = 0; i < toInsert.Count; i = i + 1) {
+                    if (hiddenNames.Contains(toInsert[i].name)) {
+                        toInsert[i].status = 0;
+                    }
+                }
+            }
+
+            PackageCatalog.SortReleases(toInsert);
+            if (toInsert.Count > 0) {
+                int _inserted = await pkgRepo.InsertBatchChunkedAsync(toInsert, 200);
+            }
+        }
+
+        /* 3. 学习中心课程种子 */
+        int crsCount = await courseRepo.CountAsync();
+        if (crsCount == 0) {
+            JsonValue crsArr = SiteSeed.ReadJsonFile(siteRoot + "/snapshots/courses.json");
+            if (crsArr != null && crsArr.IsArray()) {
+                for (int i = 0; i < crsArr.Count(); i = i + 1) {
+                    JsonValue c = crsArr.At(i);
+                    JsonValue title = c.Get("title");
+                    JsonValue intro = c.Get("intro");
+                    JsonValue lessons = c.Get("lessons");
+                    SiteCourse row = new SiteCourse();
+                    row.slug = c.Str("id", "");
+                    row.topic = c.Str("topic", "start");
+                    row.pricing = c.Str("pricing", "free");
+                    string st = c.Str("state", "published");
+                    row.state = st == "published" ? 1 : (st == "archived" ? 2 : 0);
+                    row.titleZh = title != null ? title.Str("zh", "") : "";
+                    row.titleEn = title != null ? title.Str("en", "") : "";
+                    row.introZh = intro != null ? intro.Str("zh", "") : "";
+                    row.introEn = intro != null ? intro.Str("en", "") : "";
+                    row.sample = c.Str("sample", "");
+                    row.packages = SiteSeed.JoinStringArray(c.Get("packages"), ", ");
+                    row.cover = c.Str("cover", "");
+                    row.video = c.Str("video", "");
+                    JsonValue normalizedLessons = SiteSeed.NormalizeCourseLessons(lessons != null ? lessons.ToJson() : "[]");
+                    row.lessonsJson = normalizedLessons.ToJson();
+                    row.sortOrder = (i + 1) * 10;
+                    row.createdAt = now;
+                    row.updatedAt = now;
+                    if (row.slug.Length > 0) {
+                        int _cid = await courseRepo.InsertIdentityAsync(row);
+                    }
+                }
+            }
+        }
+
+        await PackageCatalog.ReloadFromDb(db);
+        return true;
+    }
+
+    private static SitePackageRelease BuildOfficialRow(string name, JsonValue pin, JsonValue meta,
+        Dictionary<string, string> titlesEn, Dictionary<string, string> titlesZh, long now) {
+        string desc = meta != null ? meta.Str("description", "") : pin.Str("description", "");
+        string author = meta != null ? meta.Str("author", "Zan Team") : pin.Str("author", "Zan Team");
+        string license = meta != null ? meta.Str("license", "MIT") : pin.Str("license", "MIT");
+        string source = pin.Str("source", "");
+        string repo = SiteCrypto.RepoUrlFromSource(source);
+        string en = "";
+        if (!titlesEn.TryGetValue(name, out en) || en.Length == 0) { en = desc; }
+        string zh = "";
+        if (!titlesZh.TryGetValue(name, out zh) || zh.Length == 0) {
+            zh = SiteSeed.OptionalSdkZhTitle(name);
+            if (zh.Length == 0) { zh = desc; }
+        }
+        string nsSpace = meta != null ? SiteSeed.JoinStringArray(meta.Get("namespaces"), " ") : "";
+        string search = (name + " " + en + " " + zh + " " + desc + " " + author
+            + (nsSpace.Length > 0 ? (" " + nsSpace) : "")).Trim().ToLower();
+
+        SitePackageRelease r = new SitePackageRelease();
+        r.name = name;
+        r.version = pin.Str("version", meta != null ? meta.Str("version", "1.0.0") : "1.0.0");
+        r.author = author;
+        r.publisherId = "official";
+        r.publisher = "";
+        r.signature = "";
+        r.description = desc;
+        r.pricing = pin.Str("pricing", "free");
+        r.license = license;
+        r.source = source;
+        r.repository = repo;
+        r.gitCommit = pin.Str("gitCommit", "");
+        r.integrity = pin.Str("integrity", "");
+        r.purchase = pin.Str("purchase", "");
+        r.summaryZh = zh;
+        r.summaryEn = en;
+        r.dependencies = SiteSeed.JoinStringArray(pin.Get("dependencies"), ", ");
+        r.searchTerms = search;
+        r.historyJson = "";
+        r.isOfficial = 1;
+        r.status = 1;
+        r.createdAt = now;
+        r.updatedAt = now;
+        return r;
+    }
+}

@@ -1,0 +1,578 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data.Orm;
+using Zan.Json;
+using Zan.Mvc;
+using Zan.Web;
+using ZanSite.Model;
+using ZanSite.Services;
+
+namespace Zan.Mvc.Api;
+
+/* 公开数据与投稿 API 控制器：前台脚本与外部工具统一消费同一套 Zan.Mvc 服务与 SQLite 数据源。 */
+[Custom(Authorization = CustomAuthorization.None)]
+[Description("官网公开数据与投稿接口")]
+public class SiteApiController : ApiController {
+    private BaseRepository<SitePackageRelease> PackageRelease {
+        get { return this.Repo<SitePackageRelease>(); }
+    }
+
+    private BaseRepository<SitePublisherProfile> PublisherProfile {
+        get { return this.Repo<SitePublisherProfile>(); }
+    }
+
+    private BaseRepository<SiteCourse> Course {
+        get { return this.Repo<SiteCourse>(); }
+    }
+
+    private BaseRepository<SitePackageSubmission> PackageSubmission {
+        get { return this.Repo<SitePackageSubmission>(); }
+    }
+
+    private BaseRepository<SitePackageReport> PackageReport {
+        get { return this.Repo<SitePackageReport>(); }
+    }
+
+    private void ReplyJsonError(int statusCode, string statusText, string errCode) {
+        JsonValue err = JsonValue.NewObject();
+        err.PutStr("error", errCode);
+        this.Ctx().Status(statusCode, statusText);
+        this.Json(err.ToJson());
+    }
+
+    private void ReplyEnabled(bool enabled) {
+        this.Ctx().SetHeader("Cache-Control", "no-store");
+        this.Ctx().SetHeader("X-Content-Type-Options", "nosniff");
+        JsonValue obj = JsonValue.NewObject();
+        obj.PutBool("enabled", enabled);
+        this.Json(obj.ToJson());
+    }
+
+    private void ReplyReceipt(int statusCode, string statusText, string receipt, bool duplicate) {
+        if (statusCode != 200) {
+            this.Ctx().Status(statusCode, statusText);
+        }
+        JsonValue res = JsonValue.NewObject();
+        res.PutStr("id", receipt);
+        res.PutStr("receipt", receipt);
+        res.PutStr("status", "pending");
+        res.PutBool("duplicate", duplicate);
+        this.Json(res.ToJson());
+    }
+
+    private bool CheckJsonContentType() {
+        string ct = this.Ctx().Header("Content-Type");
+        if (ct == null || ct.Length == 0) { return false; }
+        int semi = ct.IndexOf(";");
+        string media = (semi >= 0 ? ct.Substring(0, semi) : ct).Trim().ToLower();
+        return media == "application/json";
+    }
+
+    private bool CheckSameOrigin() {
+        string origin = this.Ctx().Header("Origin");
+        if (origin == null || origin.Length == 0) { return true; }
+        string host = this.Ctx().Header("Host");
+        if (host == null || host.Length == 0) { return true; }
+        string httpScheme = "http:" + "//";
+        string httpsScheme = "https:" + "//";
+        return origin == (httpScheme + host) || origin == (httpsScheme + host);
+    }
+
+    [HttpGet]
+    [Route("/api/region")]
+    [Description("返回访客地区代码（本地开发可用 ZAN_COUNTRY 覆盖）")]
+    public void Region() {
+        string cc = Environment.GetEnvironmentVariable("ZAN_COUNTRY");
+        bool valid = cc != null && cc.Length == 2
+            && cc[0] >= 'A' && cc[0] <= 'Z'
+            && cc[1] >= 'A' && cc[1] <= 'Z'
+            && cc != "XX";
+        this.Ctx().SetHeader("Cache-Control", "private, no-store");
+        JsonValue obj = JsonValue.NewObject();
+        if (valid) {
+            obj.PutStr("country", cc);
+        } else {
+            obj.PutNull("country");
+        }
+        this.Json(obj.ToJson());
+    }
+
+    [HttpGet]
+    [Route("/api/v1/site/summary")]
+    [Description("官网首页与生态汇总统计")]
+    public async void Summary() {
+        if (!await this.DbOpen()) {
+            this.FailJson(503, "Service Unavailable", 503, "数据库暂不可用", JsonValue.NewNull().ToJson());
+            return;
+        }
+        int pkgTotal = await this.PackageRelease.Where(a => a.status == 1).CountAsync();
+        int officialTotal = await this.PackageRelease
+            .Where(a => a.status == 1 && a.isOfficial == 1).CountAsync();
+        int thirdPartyTotal = pkgTotal - officialTotal;
+        int courseTotal = await this.Course.Where(a => a.state == 1).CountAsync();
+        int publisherTotal = await this.PublisherProfile.Where(a => a.status == 1).CountAsync();
+
+        JsonValue data = JsonValue.NewObject();
+        data.PutInt("packagesTotal", pkgTotal);
+        data.PutInt("officialCount", officialTotal);
+        data.PutInt("thirdPartyCount", thirdPartyTotal);
+        data.PutInt("coursesTotal", courseTotal);
+        data.PutInt("publishersTotal", publisherTotal);
+        this.Ok(data.ToJson());
+    }
+
+    [HttpGet]
+    [Route("/api/v1/packages.json")]
+    [Description("公开包目录查询")]
+    public void Packages() {
+        string query = this.InRaw("q");
+        string pricing = this.InRaw("pricing");
+        if (query.Length > 256 || (pricing != "" && pricing != "free" && pricing != "paid")) {
+            this.ReplyJsonError(400, "Bad Request", "Expected q up to 256 bytes and pricing free or paid");
+            return;
+        }
+        this.Ctx().SetHeader("X-Content-Type-Options", "nosniff");
+        PackageCatalog cat = PackageCatalog.Current != null ? PackageCatalog.Current : new PackageCatalog();
+        this.Json(cat.Search(query, pricing));
+    }
+
+    [HttpGet]
+    [Route("/api/v1/packages/{name}")]
+    [Description("单个扩展包详情与发行记录")]
+    public async void PackageDetail() {
+        string name = this.In("name");
+        if (name.Length == 0 || name.Length > 128) {
+            this.FailJson(400, "Bad Request", 400, "包名参数无效", JsonValue.NewNull().ToJson());
+            return;
+        }
+        if (!await this.DbOpen()) {
+            this.FailJson(503, "Service Unavailable", 503, "数据库暂不可用", JsonValue.NewNull().ToJson());
+            return;
+        }
+        SitePackageRelease pkg = await this.PackageRelease
+            .Where(a => a.name == name && a.status == 1).FirstAsync();
+        if (pkg == null) {
+            this.FailJson(404, "Not Found", 404, "未找到已发布的扩展包", JsonValue.NewNull().ToJson());
+            return;
+        }
+        SitePublisherProfile pub = await this.PublisherProfile
+            .Where(a => a.publisherId == pkg.publisherId).FirstAsync();
+        if (pub != null && pub.status == 0) {
+            this.FailJson(404, "Not Found", 404, "未找到已发布的扩展包", JsonValue.NewNull().ToJson());
+            return;
+        }
+
+        JsonValue data = JsonValue.NewObject();
+        data.PutStr("name", pkg.name);
+        data.PutStr("version", pkg.version);
+        data.PutStr("author", pkg.author);
+        data.PutStr("publisherId", pkg.publisherId);
+        data.PutStr("pricing", pkg.pricing);
+        data.PutStr("license", pkg.license);
+        data.PutStr("source", pkg.source);
+        data.PutStr("repository", pkg.repository);
+        data.PutStr("gitCommit", pkg.gitCommit);
+        data.PutStr("integrity", pkg.integrity);
+        data.PutStr("purchase", pkg.purchase);
+        data.PutStr("summaryZh", pkg.summaryZh);
+        data.PutStr("summaryEn", pkg.summaryEn);
+        data.PutStr("dependencies", pkg.dependencies);
+        data.PutBool("isOfficial", pkg.isOfficial == 1);
+        if (pkg.historyJson != null && pkg.historyJson.Length > 0) {
+            JsonValue hist = JsonValue.Parse(pkg.historyJson);
+            if (hist != null && hist.IsArray()) { data.Put("history", hist); }
+        }
+        if (pub != null && pub.status == 1) {
+            JsonValue pubObj = JsonValue.NewObject();
+            pubObj.PutStr("publisherId", pub.publisherId);
+            pubObj.PutStr("nameZh", pub.nameZh);
+            pubObj.PutStr("nameEn", pub.nameEn);
+            pubObj.PutStr("bioZh", pub.bioZh);
+            pubObj.PutStr("bioEn", pub.bioEn);
+            pubObj.PutStr("website", pub.website);
+            data.Put("publisher", pubObj);
+        }
+        this.Ok(data.ToJson());
+    }
+
+    [HttpGet]
+    [Route("/api/v1/publishers/{id}")]
+    [Description("发布者主页资料与其已发布扩展包列表")]
+    public async void PublisherDetail() {
+        string pid = this.In("id");
+        if (pid.Length == 0 || pid.Length > 128) {
+            this.FailJson(400, "Bad Request", 400, "发布者标识无效", JsonValue.NewNull().ToJson());
+            return;
+        }
+        if (!await this.DbOpen()) {
+            this.FailJson(503, "Service Unavailable", 503, "数据库暂不可用", JsonValue.NewNull().ToJson());
+            return;
+        }
+        SitePublisherProfile pub = await this.PublisherProfile
+            .Where(a => a.publisherId == pid).FirstAsync();
+        if (pub != null && pub.status == 0) {
+            this.FailJson(404, "Not Found", 404, "未找到该发布者", JsonValue.NewNull().ToJson());
+            return;
+        }
+        List<SitePackageRelease> pkgs = await this.PackageRelease
+            .Where(a => a.publisherId == pid && a.status == 1)
+            .OrderBy(a => a.name).ToListAsync();
+        PackageCatalog.SortReleases(pkgs);
+        if (pub == null && pkgs.Count == 0) {
+            this.FailJson(404, "Not Found", 404, "未找到该发布者", JsonValue.NewNull().ToJson());
+            return;
+        }
+
+        JsonValue data = JsonValue.NewObject();
+        data.PutStr("publisherId", pid);
+        data.PutStr("nameZh", pub != null ? pub.nameZh : pid);
+        data.PutStr("nameEn", pub != null ? pub.nameEn : pid);
+        data.PutStr("bioZh", pub != null ? pub.bioZh : "");
+        data.PutStr("bioEn", pub != null ? pub.bioEn : "");
+        data.PutStr("website", pub != null ? pub.website : "");
+        JsonValue arr = JsonValue.NewArray();
+        for (int i = 0; i < pkgs.Count; i = i + 1) {
+            SitePackageRelease r = pkgs[i];
+            JsonValue item = JsonValue.NewObject();
+            item.PutStr("name", r.name);
+            item.PutStr("version", r.version);
+            item.PutStr("summaryZh", r.summaryZh);
+            item.PutStr("summaryEn", r.summaryEn);
+            item.PutStr("pricing", r.pricing);
+            item.PutStr("license", r.license);
+            item.PutBool("isOfficial", r.isOfficial == 1);
+            arr.Append(item);
+        }
+        data.Put("packages", arr);
+        this.Ok(data.ToJson());
+    }
+
+    [HttpGet]
+    [Route("/api/v1/courses.json")]
+    [Description("公开课程目录")]
+    public void Courses() {
+        this.Ctx().SetHeader("X-Content-Type-Options", "nosniff");
+        this.Json(PackageCatalog.DefaultCoursesJson());
+    }
+
+    [HttpGet]
+    [Route("/api/v1/courses/{slug}")]
+    [Description("单门公开课程详情")]
+    public async void CourseDetail() {
+        string slug = this.In("slug");
+        if (slug.Length == 0 || slug.Length > 128) {
+            this.FailJson(400, "Bad Request", 400, "课程标识无效", JsonValue.NewNull().ToJson());
+            return;
+        }
+        if (!await this.DbOpen()) {
+            this.FailJson(503, "Service Unavailable", 503, "数据库暂不可用", JsonValue.NewNull().ToJson());
+            return;
+        }
+        SiteCourse c = await this.Course
+            .Where(a => a.slug == slug && a.state == 1).FirstAsync();
+        if (c == null) {
+            this.FailJson(404, "Not Found", 404, "未找到已发布的课程", JsonValue.NewNull().ToJson());
+            return;
+        }
+        JsonValue data = JsonValue.NewObject();
+        data.PutStr("slug", c.slug);
+        data.PutStr("topic", c.topic);
+        data.PutStr("pricing", c.pricing);
+        data.PutStr("titleZh", c.titleZh);
+        data.PutStr("titleEn", c.titleEn);
+        data.PutStr("introZh", c.introZh);
+        data.PutStr("introEn", c.introEn);
+        data.PutStr("sample", c.sample);
+        data.PutStr("packages", c.packages);
+        data.PutStr("cover", c.cover);
+        data.PutStr("video", c.video);
+        data.PutStr("lessonsJson", c.lessonsJson);
+        this.Ok(data.ToJson());
+    }
+
+    [HttpGet]
+    [Route("/api/v1/submissions")]
+    [Description("查询投稿收件状态")]
+    public void SubmissionsStatus() {
+        this.ReplyEnabled(true);
+    }
+
+    private static bool ReleaseHasVersion(SitePackageRelease pkg, string ver) {
+        if (pkg == null || ver == null || ver.Length == 0) { return false; }
+        if (pkg.version == ver) { return true; }
+        if (pkg.historyJson != null && pkg.historyJson.Length > 0) {
+            JsonValue hist = JsonValue.Parse(pkg.historyJson);
+            if (hist != null && hist.IsArray()) {
+                for (int i = 0; i < hist.Count(); i = i + 1) {
+                    if (hist.At(i).Str("version", "") == ver) { return true; }
+                }
+            }
+        }
+        return false;
+    }
+
+    [HttpPost]
+    [Route("/api/v1/submissions")]
+    [Custom(ApiMax = 10)]
+    [Description("提交开发者扩展包发布申请")]
+    public async void SubmitRelease() {
+        this.Ctx().SetHeader("Cache-Control", "no-store");
+        this.Ctx().SetHeader("X-Content-Type-Options", "nosniff");
+        if (!this.CheckJsonContentType()) {
+            this.ReplyJsonError(415, "Unsupported Media Type", "format");
+            return;
+        }
+        if (!this.CheckSameOrigin()) {
+            this.ReplyJsonError(403, "Forbidden", "origin");
+            return;
+        }
+        string raw = this.Body();
+        if (raw == null || raw.Length == 0) {
+            this.ReplyJsonError(400, "Bad Request", "invalid");
+            return;
+        }
+        if (raw.Length > 16384) {
+            this.ReplyJsonError(413, "Content Too Large", "size");
+            return;
+        }
+        JsonValue body = JsonValue.Parse(raw);
+        if (body == null || !body.IsObject()) {
+            this.ReplyJsonError(400, "Bad Request", "invalid");
+            return;
+        }
+
+        string name = body.Str("name", "");
+        string version = body.Str("version", "");
+        string source = body.Str("source", "");
+        string commit = body.Str("gitCommit", "");
+        string integrity = body.Str("integrity", "");
+        string author = body.Str("author", "");
+        string license = body.Str("license", "");
+        string description = body.Str("description", "");
+        string pricing = body.Str("pricing", "");
+        string purchase = body.Str("purchase", "");
+        string publisher = body.Str("publisher", "");
+        string signature = body.Str("signature", "");
+        JsonValue deps = body.Get("dependencies");
+
+        int v0 = 0; int v1 = 0; int v2 = 0;
+        bool pricingValid = (pricing == "free" && purchase == "")
+            || (pricing == "paid" && SiteCrypto.IsValidHttpsPurchase(purchase));
+        bool integrityValid = integrity.Length == 71 && integrity.StartsWith("sha256:")
+            && SiteCrypto.IsLowerHex(integrity.Substring(7), 64);
+        if (!SiteCrypto.IsValidThirdPartyPackageName(name)
+            || !SiteCrypto.ParseSemver(version, out v0, out v1, out v2)
+            || !SiteCrypto.IsValidGithubSource(source)
+            || !SiteCrypto.IsLowerHex(commit, 40)
+            || !integrityValid
+            || !pricingValid
+            || author.Length == 0 || author.Length > 96 || author.Trim() != author
+            || license.Length == 0 || license.Length > 128 || license.Trim() != license
+            || description.Length == 0 || description.Length > 512 || description.Trim() != description
+            || deps == null || !deps.IsArray() || deps.Count() > 64) {
+            this.ReplyJsonError(400, "Bad Request", "invalid");
+            return;
+        }
+
+        HashSet<string> seenDeps = new HashSet<string>();
+        seenDeps.Add(name.ToLower());
+        List<string> depNames = new List<string>();
+        List<string> depVers = new List<string>();
+        for (int i = 0; i < deps.Count(); i = i + 1) {
+            JsonValue el = deps.At(i);
+            string d = (el != null && el.strVal != null) ? el.strVal : "";
+            int at = d.IndexOf("@");
+            if (at <= 0 || at >= d.Length - 1 || d.IndexOf("@", at + 1) >= 0) {
+                this.ReplyJsonError(400, "Bad Request", "invalid");
+                return;
+            }
+            string dName = d.Substring(0, at);
+            string dVer = d.Substring(at + 1);
+            int dv0 = 0; int dv1 = 0; int dv2 = 0;
+            string dLower = dName.ToLower();
+            if (!SiteCrypto.IsValidCatalogPackageName(dName)
+                || !SiteCrypto.ParseSemver(dVer, out dv0, out dv1, out dv2)
+                || seenDeps.Contains(dLower)) {
+                this.ReplyJsonError(400, "Bad Request", "invalid");
+                return;
+            }
+            seenDeps.Add(dLower);
+            depNames.Add(dName);
+            depVers.Add(dVer);
+        }
+
+        string payloadText = SiteCrypto.BuildReleasePayloadText(deps, name, version, source, commit,
+            integrity, author, license, description, pricing, purchase, publisher);
+        if (!SiteCrypto.VerifyP256Release(payloadText, publisher, signature)) {
+            this.ReplyJsonError(400, "Bad Request", "invalid");
+            return;
+        }
+
+        if (!await this.DbOpen()) {
+            this.ReplyJsonError(503, "Service Unavailable", "offline");
+            return;
+        }
+
+        List<SitePackageRelease> activeCatalog = await this.PackageRelease
+            .Where(a => a.status == 1).ToListAsync();
+        string lowerName = name.ToLower();
+        for (int i = 0; i < activeCatalog.Count; i = i + 1) {
+            SitePackageRelease prior = activeCatalog[i];
+            if (prior.name.ToLower() == lowerName) {
+                if (prior.name != name || prior.isOfficial == 1
+                    || prior.publisher != publisher || prior.source != source) {
+                    this.ReplyJsonError(409, "Conflict", "owner");
+                    return;
+                }
+                if (!SiteCrypto.IsNewerSemver(version, prior.version)) {
+                    this.ReplyJsonError(409, "Conflict", "version");
+                    return;
+                }
+            }
+        }
+        for (int i = 0; i < depNames.Count; i = i + 1) {
+            string reqName = depNames[i];
+            string reqVer = depVers[i];
+            bool foundDep = false;
+            for (int j = 0; j < activeCatalog.Count; j = j + 1) {
+                SitePackageRelease cand = activeCatalog[j];
+                if (cand.name == reqName && SiteApiController.ReleaseHasVersion(cand, reqVer)) {
+                    foundDep = true;
+                    break;
+                }
+            }
+            if (!foundDep) {
+                this.ReplyJsonError(409, "Conflict", "dependencies");
+                return;
+            }
+        }
+
+        string receipt = SiteCrypto.Sha256Hex(payloadText);
+        SitePackageSubmission dup = await this.PackageSubmission
+            .Where(a => a.receiptId == receipt).FirstAsync();
+        if (dup != null) {
+            this.ReplyReceipt(200, "OK", receipt, true);
+            return;
+        }
+        long now = WebApp.NowSeconds();
+        SitePackageSubmission row = new SitePackageSubmission();
+        row.receiptId = receipt;
+        row.name = name;
+        row.version = version;
+        row.author = author;
+        row.publisher = publisher;
+        row.source = source;
+        row.gitCommit = commit;
+        row.integrity = integrity;
+        row.pricing = pricing;
+        row.purchase = purchase;
+        row.license = license;
+        row.payloadJson = raw;
+        row.status = 0;
+        row.proofUrl = "";
+        row.reviewNote = "";
+        row.reviewedBy = "";
+        row.reviewedAt = 0;
+        row.createdAt = now;
+        row.updatedAt = now;
+        int _id = await this.PackageSubmission.InsertIdentityAsync(row);
+
+        this.ReplyReceipt(202, "Accepted", receipt, false);
+    }
+
+    [HttpGet]
+    [Route("/api/v1/reports")]
+    [Description("查询举报收件状态")]
+    public void ReportsStatus() {
+        this.ReplyEnabled(true);
+    }
+
+    [HttpPost]
+    [Route("/api/v1/reports")]
+    [Custom(ApiMax = 10)]
+    [Description("提交私密包举报")]
+    public async void SubmitReport() {
+        this.Ctx().SetHeader("Cache-Control", "no-store");
+        this.Ctx().SetHeader("X-Content-Type-Options", "nosniff");
+        if (!this.CheckJsonContentType()) {
+            this.ReplyJsonError(415, "Unsupported Media Type", "format");
+            return;
+        }
+        if (!this.CheckSameOrigin()) {
+            this.ReplyJsonError(403, "Forbidden", "origin");
+            return;
+        }
+        string raw = this.Body();
+        if (raw == null || raw.Length == 0) {
+            this.ReplyJsonError(400, "Bad Request", "invalid");
+            return;
+        }
+        if (raw.Length > 4096) {
+            this.ReplyJsonError(413, "Content Too Large", "size");
+            return;
+        }
+        JsonValue body = JsonValue.Parse(raw);
+        if (body == null || !body.IsObject()) {
+            this.ReplyJsonError(400, "Bad Request", "invalid");
+            return;
+        }
+        string pkgName = body.Str("name", "").Trim();
+        string version = body.Str("version", "").Trim();
+        string reason = body.Str("reason", "").Trim();
+        if (reason.Length == 0) { reason = body.Str("category", "").Trim(); }
+        string detail = body.Str("detail", "");
+        if (detail.Length == 0) { detail = body.Str("description", ""); }
+
+        int rv0 = 0; int rv1 = 0; int rv2 = 0;
+        if (!SiteCrypto.IsValidCatalogPackageName(pkgName)
+            || !SiteCrypto.ParseSemver(version, out rv0, out rv1, out rv2)
+            || detail.Trim().Length == 0 || detail.Trim() != detail || detail.Length > 800
+            || (reason != "safety" && reason != "rights" && reason != "misleading"
+                && reason != "other" && reason != "security")) {
+            this.ReplyJsonError(400, "Bad Request", "invalid");
+            return;
+        }
+
+        if (!await this.DbOpen()) {
+            this.ReplyJsonError(503, "Service Unavailable", "offline");
+            return;
+        }
+        SitePackageRelease targetPkg = await this.PackageRelease
+            .Where(a => a.name == pkgName && a.status == 1).FirstAsync();
+        if (!SiteApiController.ReleaseHasVersion(targetPkg, version)) {
+            this.ReplyJsonError(409, "Conflict", "version");
+            return;
+        }
+
+        JsonValue tuple = JsonValue.NewArray();
+        tuple.Append(JsonValue.NewStr(pkgName));
+        tuple.Append(JsonValue.NewStr(version));
+        tuple.Append(JsonValue.NewStr(reason));
+        tuple.Append(JsonValue.NewStr(detail));
+        string receipt = SiteCrypto.Sha256Hex(tuple.ToJson());
+
+        SitePackageReport dup = await this.PackageReport
+            .Where(a => a.receiptId == receipt).FirstAsync();
+        if (dup != null) {
+            this.ReplyReceipt(200, "OK", receipt, true);
+            return;
+        }
+
+        long now = WebApp.NowSeconds();
+        SitePackageReport row = new SitePackageReport();
+        row.receiptId = receipt;
+        row.packageName = pkgName;
+        row.version = version;
+        row.category = reason;
+        row.description = detail;
+        row.status = 0;
+        row.resolution = "";
+        row.handledBy = "";
+        row.handledAt = 0;
+        row.createdAt = now;
+        row.updatedAt = now;
+        int _id = await this.PackageReport.InsertIdentityAsync(row);
+
+        this.ReplyReceipt(202, "Accepted", receipt, false);
+    }
+}
