@@ -26,25 +26,27 @@ public class Timer : IDisposable {
     // 启动定时器。已在运行时为无操作。
     // 定时器处于运行状态时返回 true。
     public bool Start() {
+        bool startPump = false;
         Mutex.Lock(Timer.lockHandle);
-        if (this.running) {
+        try {
+            if (this.running) {
+                return true;
+            }
+            if (this.intervalMs < 1) {
+                return false;
+            }
+            this.running = true;
+            this.nextDue = Timer.Now() + this.intervalMs;
+            Timer.timers.Add(this);
+            startPump = !Timer.pumpRunning;
+            if (startPump) {
+                Timer.pumpRunning = true;
+            } else {
+                Timer.WakePumpLocked();
+            }
+        } finally {
             Mutex.Unlock(Timer.lockHandle);
-            return true;
         }
-        if (this.intervalMs < 1) {
-            Mutex.Unlock(Timer.lockHandle);
-            return false;
-        }
-        this.running = true;
-        this.nextDue = Timer.Now() + this.intervalMs;
-        Timer.timers.Add(this);
-        bool startPump = !Timer.pumpRunning;
-        if (startPump) {
-            Timer.pumpRunning = true;
-        } else {
-            Timer.WakePumpLocked();
-        }
-        Mutex.Unlock(Timer.lockHandle);
         if (startPump) {
             if (!Thread.Start(Timer.Pump)) {
                 Mutex.Lock(Timer.lockHandle);
@@ -104,9 +106,12 @@ public class Timer : IDisposable {
         if (this.IsDrained()) { return; }
         Gate g = new Gate();
         Mutex.Lock(Timer.lockHandle);
-        if (Timer.drainWaiters == null) { Timer.drainWaiters = new List<Gate>(); }
-        Timer.drainWaiters.Add(g);
-        Mutex.Unlock(Timer.lockHandle);
+        try {
+            if (Timer.drainWaiters == null) { Timer.drainWaiters = new List<Gate>(); }
+            Timer.drainWaiters.Add(g);
+        } finally {
+            Mutex.Unlock(Timer.lockHandle);
+        }
         try {
             while (!this.IsDrained()) {
                 // 使用有界超时注册运行时定时器保活（避免仅剩等待 OS 泵线程的协程时调度器误判空闲提前退出），
@@ -181,38 +186,40 @@ public class Timer : IDisposable {
     //   返回 == 0 表示本轮执行了回调，立即复核下一到期时间（不引入人工延迟）；
     //   返回 > 0 表示距最近到期定时器的精确等待毫秒数（无到期时不分配 due 列表）。
     private static int PumpBatch() {
-        Mutex.Lock(Timer.lockHandle);
-        if (Timer.timers == null || Timer.timers.Count == 0) {
-            if (Timer.wakePending && Timer.wakeSem != 0) {
-                Semaphore.WaitFor(Timer.wakeSem, 0);
-                Timer.wakePending = false;
-            }
-            Timer.pumpRunning = false;
-            Timer.NotifyDrainWaitersLocked();
-            Mutex.Unlock(Timer.lockHandle);
-            return -1;
-        }
-        long now = Timer.Now();
         List<Timer> due = Timer.dueScratch;
-        due.Clear();
         long minWait = 60000L;
-        int i = Timer.timers.Count - 1;
-        while (i >= 0) {
-            Timer t = Timer.timers[i];
-            if (t.running) {
-                if (now >= t.nextDue) {
-                    t.nextDue = now + t.intervalMs;
-                    t.tickCount = t.tickCount + 1;
-                    t.pendingTicks = t.pendingTicks + 1;
-                    due.Add(t);
-                } else {
-                    long rem = t.nextDue - now;
-                    if (rem < minWait) { minWait = rem; }
+        Mutex.Lock(Timer.lockHandle);
+        try {
+            if (Timer.timers == null || Timer.timers.Count == 0) {
+                if (Timer.wakePending && Timer.wakeSem != 0) {
+                    Semaphore.WaitFor(Timer.wakeSem, 0);
+                    Timer.wakePending = false;
                 }
+                Timer.pumpRunning = false;
+                Timer.NotifyDrainWaitersLocked();
+                return -1;
             }
-            i = i - 1;
+            long now = Timer.Now();
+            due.Clear();
+            int i = Timer.timers.Count - 1;
+            while (i >= 0) {
+                Timer t = Timer.timers[i];
+                if (t.running) {
+                    if (now >= t.nextDue) {
+                        t.nextDue = now + t.intervalMs;
+                        t.tickCount = t.tickCount + 1;
+                        t.pendingTicks = t.pendingTicks + 1;
+                        due.Add(t);
+                    } else {
+                        long rem = t.nextDue - now;
+                        if (rem < minWait) { minWait = rem; }
+                    }
+                }
+                i = i - 1;
+            }
+        } finally {
+            Mutex.Unlock(Timer.lockHandle);
         }
-        Mutex.Unlock(Timer.lockHandle);
         if (due.Count == 0) {
             if (minWait < 1L) { minWait = 1L; }
             return (int)minWait;
