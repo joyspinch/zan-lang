@@ -1,12 +1,35 @@
-# Zan 官网与文档
+# Zan 官网与生态管理台
 
-首页、包中心、开发者发布中心和学习中心使用 Zan.Web 的 Controller、ViewData 和 View 实现 MVC。文档、中英文资源及 AI 索引仍预生成。静态站可独立运行，动态服务提供同一批数据的服务端渲染和包筛选接口。作者签名和维护者审核流程见 [包中心与开发授权](../docs/PACKAGE_CENTER.md)。
+`zan-site` 采用**单轨统一 `Zan.Mvc` 架构**，基于独立包仓库的 `Zan.Mvc`（`zan-packages-split/zan-mvc`）与统一后台前端 `AdminUI`（`frontend/admin-ui/dist`）。前后端共用同一个原生服务进程与同一套接口规范，不再维护独立的 SSR 视图层或双端口反代：
 
-## MVC 源站
+- **公开前台（Zan 官网展示）**：由 `SiteFrontend` 将构建后的官网前端产物（`build/zan-site`，可用 `ZAN_FRONTEND_DIR` 指定）直接托管在 `/`，所有动态数据统一通过 `Zan.Mvc` 的 `ApiController` JSON 接口获取：
+  - `GET /api/v1/site/summary`：官网首页与生态汇总统计（`{code, msg, data}` 标准信封）
+  - `GET /api/v1/packages.json`、`GET /api/v1/packages/{name}`：公开包目录筛选与单包详情
+  - `GET /api/v1/publishers/{id}`：发布者主页资料与已发布扩展包列表
+  - `GET /api/v1/courses.json`、`GET /api/v1/courses/{slug}`：公开课程目录与课程详情
+  - `GET/POST /api/v1/submissions`、`GET/POST /api/v1/reports`、`GET /api/region`：开发者投稿、举报与地区识别
+- **管理后台（生态治理）**：由 `Zan.Mvc` 挂载统一 `AdminUI` SPA（`/ui`，访问 `/admin/*` 自动跳转至 `/ui/admin/*`），零手写后台 HTML 模板，所有管理屏基于 `CrudScreenController` 配置驱动：
+  - `/admin/catalog/releases`：包版本与上下架状态管理
+  - `/admin/catalog/submissions`：开发者投稿审核（支持批准 / 驳回）
+  - `/admin/catalog/reports`：包举报与合规处理（支持结案）
+  - `/admin/catalog/publishers`：发布者资料与官网主页管理
+  - `/admin/learn/courses`：学习中心双语课程管理
 
-在完整仓库运行，需要 Node.js 20+、已恢复的 SDK 包和 `build/zanc`（可用 `ZANC_PATH` 指定）。`npm --prefix zan-site run build:mvc` 同时生成静态站、`build/zan-site-mvc/views` 和原生服务。从仓库根目录运行 `build/zan-site-mvc/site.exe 4174`（Unix 去掉 `.exe`）。服务只监听环回地址，读取 `build/zan-site/api/v1/` 下的 `packages.json` 和 `courses.json`。发布时一同更新页面、视图和目录并重启实例。
+作者签名和维护者审核流程见 [包中心与开发授权](../docs/PACKAGE_CENTER.md)。
 
-生产环境由反向代理或隧道将源站接到 HTTPS。给 Worker 配置独立的 `ZAN_MVC_ORIGIN`，例如 `https://origin.example.org`，不要指回网站本身。只有中英文首页、包中心、开发者发布中心、学习中心以及 `/api/v1/packages.json` 和 `/api/v1/courses.json` 转发至只读 MVC。未配置时默认使用静态页面和全量 JSON。`npm run deploy` 仅部署 Worker 和静态资产，无法启动原生进程。
+## MVC 源站（单进程单端口）
+
+在完整仓库运行，需要 `build/zanc`、`build/zan-mvc`（可用 `ZANC_PATH` / `ZAN_MVC_PATH` 指定）、独立包目录（默认自动探测 `packages/` 或 `../zan-packages-split`，也可用 `ZAN_PKG_DIR` 指定）以及 `frontend/admin-ui/dist`（可用 `ZAN_SPA_DIR` 指定）。
+
+直接编译原生服务（`framework` 模式会一并注册 `Zan.Mvc` 框架内置的鉴权、RBAC、菜单、监控与系统管理路由，以及 `zan-site/mvc` 的前后台业务路由）：
+
+```sh
+./build/zan-mvc ./build/zanc framework zan-site/mvc --pkg-dir ../zan-packages-split --auto-stdlib -o build/zan-site-mvc/site
+```
+
+若使用 Node.js 20+ 流水线，运行 `npm --prefix zan-site run dev` 会构建前端产物、编译原生服务并直接在单端口（默认 `4174`，可用 `PORT` 或 `MVC_PORT` 指定）同时提供前台 `/`、公开接口 `/api/v1/*` 与后台 `/ui`。运行时数据库（`data/zan-site.db`）和日志（`logs/`）均落在 `build/zan-site-mvc/` 下，不会污染 `zan-site/mvc/` 源码树。首次启动需设置 32 位以上 `ZAN_AUTH_SECRET`（或修改 `config/app.json` 中的 `auth.secret`）和至少 12 位的 `ZAN_BOOTSTRAP_ADMIN_PASSWORD` 初始化 `admin` 账号，空库启动时会自动从 `zan-site/snapshots/` 导入初始官方发布者、包目录与课程数据。
+
+如仍需部署至纯静态 Cloudflare Workers/Pages（无原生进程），可使用 `npm --prefix zan-site run deploy` 托管静态资产，并通过 `ZAN_MVC_ORIGIN` 指向独立的 `Zan.Mvc` 源站；管理后台 `/ui` 与 `/admin/*` 应通过内网或独立鉴权域名访问。
 
 ## 学习中心与外部课程
 

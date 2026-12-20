@@ -1,0 +1,454 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+using Zan.Data.Orm;
+using Zan.Json;
+using Zan.Mvc;
+using Zan.Web;
+using Zan.Site.Model;
+using Zan.Site.Services;
+
+namespace Zan.Site.Api;
+
+// 单轨架构公开接口：前端展示与管理后台共享同一套 Zan.Mvc 服务与 SQLite 数据源。
+// - /api/v1/site/summary、/api/v1/packages/{name}、/api/v1/publishers/{id}、/api/v1/courses/{slug}
+//   严格遵循 ApiController 的 {code, msg, data, traceId} 统一信封；
+// - /api/v1/packages.json、/api/v1/courses.json、/api/v1/submissions、/api/v1/reports、/api/region
+//   与既有官网前端脚本（assets/center.js、assets/developers.js、scripts/submissions.mjs）保持 100% 契约兼容。
+[Custom(Authorization = CustomAuthorization.None)]
+[Description("官网公开数据与投稿接口")]
+public class SiteApiController : ApiController {
+    [DllImport("crt")]
+    static extern string getenv(string name);
+
+    [HttpGet]
+    [Route("/api/region")]
+    [Description("返回访客地区代码（本地开发可用 ZAN_COUNTRY 覆盖）")]
+    public void Region() {
+        string cc = getenv("ZAN_COUNTRY");
+        bool valid = cc != null && cc.Length == 2
+            && cc[0] >= 'A' && cc[0] <= 'Z'
+            && cc[1] >= 'A' && cc[1] <= 'Z'
+            && cc != "XX";
+        this.Ctx().SetHeader("Cache-Control", "private, no-store");
+        if (valid) {
+            JsonValue obj = JsonValue.NewObject();
+            obj.PutStr("country", cc);
+            this.Json(obj.ToJson());
+        } else {
+            this.Json("{\"country\":null}");
+        }
+    }
+
+    [HttpGet]
+    [Route("/api/v1/site/summary")]
+    [Description("官网首页与生态汇总统计")]
+    public async void Summary() {
+        IDbConnection db = await this.Conn();
+        if (db == null) {
+            this.FailJson(503, "Service Unavailable", 503, "数据库暂不可用", "null");
+            return;
+        }
+        IZanSql fsql = ZanSql.FromConnection(db);
+        int pkgTotal = await fsql.Select<SitePackageRelease>().Where(a => a.status == 1).CountAsync();
+        int officialTotal = await fsql.Select<SitePackageRelease>()
+            .Where(a => a.status == 1 && a.isOfficial == 1).CountAsync();
+        int thirdPartyTotal = pkgTotal - officialTotal;
+        int courseTotal = await fsql.Select<SiteCourse>().Where(a => a.state == 1).CountAsync();
+        int publisherTotal = await fsql.Select<SitePublisherProfile>().Where(a => a.status == 1).CountAsync();
+
+        JsonValue data = JsonValue.NewObject();
+        data.PutInt("packagesTotal", pkgTotal);
+        data.PutInt("officialCount", officialTotal);
+        data.PutInt("thirdPartyCount", thirdPartyTotal);
+        data.PutInt("coursesTotal", courseTotal);
+        data.PutInt("publishersTotal", publisherTotal);
+        this.Ok(data.ToJson());
+    }
+
+    [HttpGet]
+    [Route("/api/v1/packages.json")]
+    [Description("公开包目录查询")]
+    public void Packages() {
+        string query = this.InRaw("q");
+        string pricing = this.InRaw("pricing");
+        if (query.Length > 256 || (pricing != "" && pricing != "free" && pricing != "paid")) {
+            JsonValue error = JsonValue.NewObject();
+            error.PutStr("error", "Expected q up to 256 bytes and pricing free or paid");
+            this.Ctx().Status(400, "Bad Request");
+            this.Json(error.ToJson());
+            return;
+        }
+        this.Ctx().SetHeader("X-Content-Type-Options", "nosniff");
+        PackageCatalog cat = PackageCatalog.Current != null ? PackageCatalog.Current : new PackageCatalog();
+        this.Json(cat.Search(query, pricing));
+    }
+
+    [HttpGet]
+    [Route("/api/v1/packages/{name}")]
+    [Description("单个扩展包详情与发行记录")]
+    public async void PackageDetail() {
+        string name = this.In("name");
+        if (name.Length == 0 || name.Length > 128) {
+            this.FailJson(400, "Bad Request", 400, "包名参数无效", "null");
+            return;
+        }
+        IDbConnection db = await this.Conn();
+        if (db == null) {
+            this.FailJson(503, "Service Unavailable", 503, "数据库暂不可用", "null");
+            return;
+        }
+        IZanSql fsql = ZanSql.FromConnection(db);
+        SitePackageRelease pkg = await fsql.Select<SitePackageRelease>()
+            .Where(a => a.name == name && a.status == 1).FirstAsync();
+        if (pkg == null) {
+            this.FailJson(404, "Not Found", 404, "未找到已发布的扩展包", "null");
+            return;
+        }
+        SitePublisherProfile pub = await fsql.Select<SitePublisherProfile>()
+            .Where(a => a.publisherId == pkg.publisherId && a.status == 1).FirstAsync();
+
+        JsonValue data = JsonValue.NewObject();
+        data.PutStr("name", pkg.name);
+        data.PutStr("version", pkg.version);
+        data.PutStr("author", pkg.author);
+        data.PutStr("publisherId", pkg.publisherId);
+        data.PutStr("pricing", pkg.pricing);
+        data.PutStr("license", pkg.license);
+        data.PutStr("source", pkg.source);
+        data.PutStr("repository", pkg.repository);
+        data.PutStr("gitCommit", pkg.gitCommit);
+        data.PutStr("integrity", pkg.integrity);
+        data.PutStr("purchase", pkg.purchase);
+        data.PutStr("summaryZh", pkg.summaryZh);
+        data.PutStr("summaryEn", pkg.summaryEn);
+        data.PutStr("dependencies", pkg.dependencies);
+        data.PutBool("isOfficial", pkg.isOfficial == 1);
+        if (pub != null) {
+            JsonValue pubObj = JsonValue.NewObject();
+            pubObj.PutStr("publisherId", pub.publisherId);
+            pubObj.PutStr("nameZh", pub.nameZh);
+            pubObj.PutStr("nameEn", pub.nameEn);
+            pubObj.PutStr("bioZh", pub.bioZh);
+            pubObj.PutStr("bioEn", pub.bioEn);
+            pubObj.PutStr("website", pub.website);
+            data.Put("publisher", pubObj);
+        }
+        this.Ok(data.ToJson());
+    }
+
+    [HttpGet]
+    [Route("/api/v1/publishers/{id}")]
+    [Description("发布者主页资料与其已发布扩展包列表")]
+    public async void PublisherDetail() {
+        string pid = this.In("id");
+        if (pid.Length == 0 || pid.Length > 128) {
+            this.FailJson(400, "Bad Request", 400, "发布者标识无效", "null");
+            return;
+        }
+        IDbConnection db = await this.Conn();
+        if (db == null) {
+            this.FailJson(503, "Service Unavailable", 503, "数据库暂不可用", "null");
+            return;
+        }
+        IZanSql fsql = ZanSql.FromConnection(db);
+        SitePublisherProfile pub = await fsql.Select<SitePublisherProfile>()
+            .Where(a => a.publisherId == pid && a.status == 1).FirstAsync();
+        List<SitePackageRelease> pkgs = await fsql.Select<SitePackageRelease>()
+            .Where(a => a.publisherId == pid && a.status == 1)
+            .OrderBy(a => a.name).ToListAsync();
+        if (pub == null && pkgs.Count == 0) {
+            this.FailJson(404, "Not Found", 404, "未找到该发布者", "null");
+            return;
+        }
+
+        JsonValue data = JsonValue.NewObject();
+        data.PutStr("publisherId", pid);
+        data.PutStr("nameZh", pub != null ? pub.nameZh : pid);
+        data.PutStr("nameEn", pub != null ? pub.nameEn : pid);
+        data.PutStr("bioZh", pub != null ? pub.bioZh : "");
+        data.PutStr("bioEn", pub != null ? pub.bioEn : "");
+        data.PutStr("website", pub != null ? pub.website : "");
+        JsonValue arr = JsonValue.NewArray();
+        for (int i = 0; i < pkgs.Count; i = i + 1) {
+            SitePackageRelease r = pkgs[i];
+            JsonValue item = JsonValue.NewObject();
+            item.PutStr("name", r.name);
+            item.PutStr("version", r.version);
+            item.PutStr("summaryZh", r.summaryZh);
+            item.PutStr("summaryEn", r.summaryEn);
+            item.PutStr("pricing", r.pricing);
+            item.PutStr("license", r.license);
+            item.PutBool("isOfficial", r.isOfficial == 1);
+            arr.Append(item);
+        }
+        data.Put("packages", arr);
+        this.Ok(data.ToJson());
+    }
+
+    [HttpGet]
+    [Route("/api/v1/courses.json")]
+    [Description("公开课程目录")]
+    public void Courses() {
+        this.Ctx().SetHeader("X-Content-Type-Options", "nosniff");
+        this.Json(PackageCatalog.CoursesJson);
+    }
+
+    [HttpGet]
+    [Route("/api/v1/courses/{slug}")]
+    [Description("单门公开课程详情")]
+    public async void CourseDetail() {
+        string slug = this.In("slug");
+        if (slug.Length == 0 || slug.Length > 128) {
+            this.FailJson(400, "Bad Request", 400, "课程标识无效", "null");
+            return;
+        }
+        IDbConnection db = await this.Conn();
+        if (db == null) {
+            this.FailJson(503, "Service Unavailable", 503, "数据库暂不可用", "null");
+            return;
+        }
+        IZanSql fsql = ZanSql.FromConnection(db);
+        SiteCourse c = await fsql.Select<SiteCourse>()
+            .Where(a => a.slug == slug && a.state == 1).FirstAsync();
+        if (c == null) {
+            this.FailJson(404, "Not Found", 404, "未找到已发布的课程", "null");
+            return;
+        }
+        JsonValue data = JsonValue.NewObject();
+        data.PutStr("slug", c.slug);
+        data.PutStr("topic", c.topic);
+        data.PutStr("pricing", c.pricing);
+        data.PutStr("titleZh", c.titleZh);
+        data.PutStr("titleEn", c.titleEn);
+        data.PutStr("introZh", c.introZh);
+        data.PutStr("introEn", c.introEn);
+        data.PutStr("sample", c.sample);
+        data.PutStr("packages", c.packages);
+        data.PutStr("cover", c.cover);
+        data.PutStr("video", c.video);
+        data.PutStr("lessonsJson", c.lessonsJson);
+        this.Ok(data.ToJson());
+    }
+
+    [HttpGet]
+    [Route("/api/v1/submissions")]
+    [Description("查询投稿收件状态")]
+    public void SubmissionsStatus() {
+        this.Ctx().SetHeader("Cache-Control", "no-store");
+        this.Ctx().SetHeader("X-Content-Type-Options", "nosniff");
+        this.Json("{\"enabled\":true}");
+    }
+
+    // 与 assets/release.js payload() + receipt() 保持字节级一致，确保 developers.js 校验 result.id === id 通过。
+    private static string ComputeReleaseReceiptId(JsonValue body, string name, string version,
+        string source, string commit, string integrity, string author, string license,
+        string description, string pricing, string purchase, string publisher) {
+        JsonValue tuple = JsonValue.NewArray();
+        tuple.Append(JsonValue.NewStr(name));
+        tuple.Append(JsonValue.NewStr(version));
+        tuple.Append(JsonValue.NewStr(source));
+        tuple.Append(JsonValue.NewStr(commit));
+        tuple.Append(JsonValue.NewStr(integrity));
+        JsonValue deps = body.Get("dependencies");
+        if (deps != null && deps.IsArray()) {
+            tuple.Append(deps);
+        } else {
+            tuple.Append(JsonValue.NewArray());
+        }
+        tuple.Append(JsonValue.NewStr(author));
+        tuple.Append(JsonValue.NewStr(license));
+        tuple.Append(JsonValue.NewStr(description));
+        tuple.Append(JsonValue.NewStr(pricing));
+        tuple.Append(JsonValue.NewStr(purchase));
+        tuple.Append(JsonValue.NewStr(publisher));
+        return SiteCrypto.Sha256Hex("zan-package-release-v1\n" + tuple.ToJson());
+    }
+
+    [HttpPost]
+    [Route("/api/v1/submissions")]
+    [Custom(ApiMax = 10)]
+    [Description("提交开发者扩展包发布申请")]
+    public async void SubmitRelease() {
+        this.Ctx().SetHeader("Cache-Control", "no-store");
+        this.Ctx().SetHeader("X-Content-Type-Options", "nosniff");
+        IDbConnection db = await this.Conn();
+        if (db == null) {
+            this.Ctx().Status(503, "Service Unavailable");
+            this.Json("{\"error\":\"offline\"}");
+            return;
+        }
+        string raw = this.Ctx().Body();
+        if (raw == null || raw.Length == 0 || raw.Length > 16384) {
+            this.Ctx().Status(400, "Bad Request");
+            this.Json("{\"error\":\"format\"}");
+            return;
+        }
+        JsonValue body = JsonValue.Parse(raw);
+        if (body == null || !body.IsObject()) {
+            this.Ctx().Status(400, "Bad Request");
+            this.Json("{\"error\":\"format\"}");
+            return;
+        }
+        string name = body.Str("name", "").Trim();
+        string version = body.Str("version", "").Trim();
+        string source = body.Str("source", "").Trim();
+        string commit = body.Str("gitCommit", "").Trim();
+        string integrity = body.Str("integrity", "").Trim();
+        string author = body.Str("author", "").Trim();
+        string license = body.Str("license", "").Trim();
+        string description = body.Str("description", "").Trim();
+        string pricing = body.Str("pricing", "free").Trim();
+        string purchase = body.Str("purchase", "").Trim();
+        string publisher = body.Str("publisher", "").Trim();
+        if (name.Length == 0 || version.Length == 0 || source.Length == 0 || commit.Length != 40) {
+            this.Ctx().Status(400, "Bad Request");
+            this.Json("{\"error\":\"invalid\"}");
+            return;
+        }
+        string normPricing = pricing == "paid" ? "paid" : "free";
+        string receipt = ComputeReleaseReceiptId(body, name, version, source, commit, integrity,
+            author, license, description, normPricing, purchase, publisher);
+
+        IZanSql fsql = ZanSql.FromConnection(db);
+        SitePackageSubmission dup = await fsql.Select<SitePackageSubmission>()
+            .Where(a => a.receiptId == receipt).FirstAsync();
+        if (dup != null) {
+            JsonValue ok = JsonValue.NewObject();
+            ok.PutStr("id", receipt);
+            ok.PutStr("receipt", receipt);
+            ok.PutStr("status", "pending");
+            ok.PutBool("duplicate", true);
+            this.Json(ok.ToJson());
+            return;
+        }
+        long now = WebApp.NowSeconds();
+        SitePackageSubmission row = new SitePackageSubmission();
+        row.receiptId = receipt;
+        row.name = name;
+        row.version = version;
+        row.author = author;
+        row.publisher = publisher;
+        row.source = source;
+        row.gitCommit = commit;
+        row.integrity = integrity;
+        row.pricing = normPricing;
+        row.purchase = purchase;
+        row.license = license;
+        row.payloadJson = raw.Length <= 4000 ? raw : raw.Substring(0, 4000);
+        row.status = 0;
+        row.proofUrl = "";
+        row.reviewNote = "";
+        row.reviewedBy = "";
+        row.reviewedAt = 0;
+        row.createdAt = now;
+        row.updatedAt = now;
+        int _id = await fsql.Insert<SitePackageSubmission>(row).ExecuteIdentityAsync();
+
+        this.Ctx().Status(202, "Accepted");
+        JsonValue res = JsonValue.NewObject();
+        res.PutStr("id", receipt);
+        res.PutStr("receipt", receipt);
+        res.PutStr("status", "pending");
+        res.PutBool("duplicate", false);
+        this.Json(res.ToJson());
+    }
+
+    [HttpGet]
+    [Route("/api/v1/reports")]
+    [Description("查询举报收件状态")]
+    public void ReportsStatus() {
+        this.Ctx().SetHeader("Cache-Control", "no-store");
+        this.Ctx().SetHeader("X-Content-Type-Options", "nosniff");
+        this.Json("{\"enabled\":true}");
+    }
+
+    [HttpPost]
+    [Route("/api/v1/reports")]
+    [Custom(ApiMax = 10)]
+    [Description("提交私密包举报")]
+    public async void SubmitReport() {
+        this.Ctx().SetHeader("Cache-Control", "no-store");
+        this.Ctx().SetHeader("X-Content-Type-Options", "nosniff");
+        IDbConnection db = await this.Conn();
+        if (db == null) {
+            this.Ctx().Status(503, "Service Unavailable");
+            this.Json("{\"error\":\"offline\"}");
+            return;
+        }
+        string raw = this.Ctx().Body();
+        if (raw == null || raw.Length == 0 || raw.Length > 4096) {
+            this.Ctx().Status(400, "Bad Request");
+            this.Json("{\"error\":\"invalid\"}");
+            return;
+        }
+        JsonValue body = JsonValue.Parse(raw);
+        if (body == null || !body.IsObject()) {
+            this.Ctx().Status(400, "Bad Request");
+            this.Json("{\"error\":\"invalid\"}");
+            return;
+        }
+        /* 兼容官网 center.js（reason/detail）与外部直调（category/description）两种字段名 */
+        string pkgName = body.Str("name", "").Trim();
+        string version = body.Str("version", "").Trim();
+        string reason = body.Str("reason", "").Trim();
+        if (reason.Length == 0) { reason = body.Str("category", "other").Trim(); }
+        string detail = body.Str("detail", "").Trim();
+        if (detail.Length == 0) { detail = body.Str("description", "").Trim(); }
+        if (pkgName.Length == 0 || detail.Length == 0 || detail.Length > 800) {
+            this.Ctx().Status(400, "Bad Request");
+            this.Json("{\"error\":\"invalid\"}");
+            return;
+        }
+        if (reason != "safety" && reason != "rights" && reason != "misleading"
+            && reason != "other" && reason != "security") {
+            this.Ctx().Status(400, "Bad Request");
+            this.Json("{\"error\":\"invalid\"}");
+            return;
+        }
+
+        /* 与 scripts/submissions.mjs reportId() 保持字节级一致，返回 64 位小写 SHA-256 十六进制 id */
+        JsonValue tuple = JsonValue.NewArray();
+        tuple.Append(JsonValue.NewStr(pkgName));
+        tuple.Append(JsonValue.NewStr(version));
+        tuple.Append(JsonValue.NewStr(reason));
+        tuple.Append(JsonValue.NewStr(detail));
+        string receipt = SiteCrypto.Sha256Hex(tuple.ToJson());
+
+        IZanSql fsql = ZanSql.FromConnection(db);
+        SitePackageReport dup = await fsql.Select<SitePackageReport>()
+            .Where(a => a.receiptId == receipt).FirstAsync();
+        if (dup != null) {
+            JsonValue ok = JsonValue.NewObject();
+            ok.PutStr("id", receipt);
+            ok.PutStr("receipt", receipt);
+            ok.PutStr("status", "pending");
+            ok.PutBool("duplicate", true);
+            this.Json(ok.ToJson());
+            return;
+        }
+
+        long now = WebApp.NowSeconds();
+        SitePackageReport row = new SitePackageReport();
+        row.receiptId = receipt;
+        row.packageName = pkgName;
+        row.version = version;
+        row.category = reason;
+        row.description = detail;
+        row.status = 0;
+        row.resolution = "";
+        row.handledBy = "";
+        row.handledAt = 0;
+        row.createdAt = now;
+        row.updatedAt = now;
+        int _id = await fsql.Insert<SitePackageReport>(row).ExecuteIdentityAsync();
+
+        this.Ctx().Status(202, "Accepted");
+        JsonValue res = JsonValue.NewObject();
+        res.PutStr("id", receipt);
+        res.PutStr("receipt", receipt);
+        res.PutStr("status", "pending");
+        res.PutBool("duplicate", false);
+        this.Json(res.ToJson());
+    }
+}
