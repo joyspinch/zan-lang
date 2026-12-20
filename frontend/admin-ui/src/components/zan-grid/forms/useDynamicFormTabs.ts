@@ -6,49 +6,16 @@ import { request } from '@/service/request';
 import { mergeLiveValues, patchTabValues } from './form-interaction';
 import { applyDynamicFieldRules, collectAllSchemaFields } from './general-form-schema';
 import { buildZanFormFields, cloneFormValue, normalizeFormConfig } from './schema-adapter';
+import {
+  formatSubmitDetail,
+  mapToneTagType,
+  normalizeFormTabs,
+  normalizeSummaryCards
+} from './dynamic-form-tabs-helpers';
+import type { ExtraAction, FormTabSpec, PresetAction, SummaryCard } from './dynamic-form-tabs-helpers';
 
-export interface PresetAction {
-  label: string;
-  values: Record<string, any>;
-  link?: string;
-}
-
-export interface ExtraAction {
-  label: string;
-  url: string;
-  type?: 'default' | 'primary' | 'info' | 'success' | 'warning' | 'error';
-  promptField?: string;
-  promptLabel?: string;
-  promptPlaceholder?: string;
-  confirm?: string;
-}
-
-export interface FormTabSpec {
-  key: string;
-  label: string;
-  description?: string;
-  submitUrl?: string;
-  submitLabel?: string;
-  hideSubmit?: boolean;
-  resetAfterSubmit?: boolean;
-  presets?: PresetAction[];
-  actions?: ExtraAction[];
-  formItems: any[];
-}
-
-export interface SummaryCard {
-  label: string;
-  value: string;
-  tone?: string;
-}
-
-export function mapToneTagType(tone?: string): 'default' | 'primary' | 'info' | 'success' | 'warning' | 'error' {
-  if (tone === 'success' || tone === 'ok') return 'success';
-  if (tone === 'warning' || tone === 'warn') return 'warning';
-  if (tone === 'danger' || tone === 'error') return 'error';
-  if (tone === 'info' || tone === 'primary') return 'info';
-  return 'default';
-}
+export { mapToneTagType };
+export type { ExtraAction, FormTabSpec, PresetAction, SummaryCard };
 
 export interface UseDynamicFormTabsOptions {
   apiObj: ComputedRef<string>;
@@ -86,53 +53,8 @@ export function useDynamicFormTabs(options: UseDynamicFormTabsOptions) {
   const subtitle = computed(() => String(conf.value?.subtitle || conf.value?.description || ''));
   const defaultSubmitUrl = computed(() => String(conf.value?.submitUrl || 'save'));
   const dataUrl = computed(() => String(conf.value?.dataUrl || ''));
-  const summaryCards = computed<SummaryCard[]>(() =>
-    Array.isArray(conf.value?.summary)
-      ? conf.value.summary
-      : Array.isArray(conf.value?.Summary)
-        ? conf.value.Summary
-        : []
-  );
-
-  const tabs = computed<FormTabSpec[]>(() => {
-    const rawTabs = Array.isArray(conf.value?.tabs)
-      ? conf.value.tabs
-      : Array.isArray(conf.value?.Tabs)
-        ? conf.value.Tabs
-        : [];
-    if (rawTabs.length > 0) {
-      return rawTabs.map((t: any, idx: number) => ({
-        key: String(t.key || t.label || `tab-${idx}`),
-        label: String(t.label || t.key || `分组 ${idx + 1}`),
-        description: t.description ? String(t.description) : undefined,
-        submitUrl: t.submitUrl ? String(t.submitUrl) : undefined,
-        submitLabel: t.submitLabel ? String(t.submitLabel) : '保存',
-        hideSubmit: Boolean(t.hideSubmit),
-        resetAfterSubmit: Boolean(t.resetAfterSubmit),
-        presets: Array.isArray(t.presets) ? t.presets : [],
-        actions: Array.isArray(t.actions) ? t.actions : [],
-        formItems: Array.isArray(t.formItems) ? t.formItems : Array.isArray(t.FormItems) ? t.FormItems : []
-      }));
-    }
-    const flatItems = Array.isArray(conf.value?.formItems)
-      ? conf.value.formItems
-      : Array.isArray(conf.value?.FormItems)
-        ? conf.value.FormItems
-        : [];
-    return [
-      {
-        key: 'default',
-        label: title.value,
-        submitUrl: defaultSubmitUrl.value,
-        submitLabel: String(conf.value?.submitLabel || '保存'),
-        hideSubmit: Boolean(conf.value?.hideSubmit),
-        resetAfterSubmit: Boolean(conf.value?.resetAfterSubmit),
-        presets: Array.isArray(conf.value?.presets) ? conf.value.presets : [],
-        actions: Array.isArray(conf.value?.actions) ? conf.value.actions : [],
-        formItems: flatItems
-      }
-    ];
-  });
+  const summaryCards = computed<SummaryCard[]>(() => normalizeSummaryCards(conf.value));
+  const tabs = computed<FormTabSpec[]>(() => normalizeFormTabs(conf.value, title.value, defaultSubmitUrl.value));
 
   function buildTabSchema(tab: FormTabSpec): ZanFormSchema {
     const innerTitle = tabs.value.length === 1 && tab.label !== title.value ? tab.label : '';
@@ -296,11 +218,7 @@ export function useDynamicFormTabs(options: UseDynamicFormTabsOptions) {
       if (!error) {
         const msg = (response?.data as any)?.msg || '已保存';
         message.success(msg);
-        let detail = '';
-        if (data && typeof data === 'object' && Object.keys(data as Record<string, any>).length > 0) {
-          detail = JSON.stringify(data, null, 2);
-        }
-        lastResult.value = { type: 'success', title: msg, detail };
+        lastResult.value = { type: 'success', title: msg, detail: formatSubmitDetail(data) };
         if (tab.resetAfterSubmit) {
           for (const k of tab.keys) {
             formValues.value[k] = '';
