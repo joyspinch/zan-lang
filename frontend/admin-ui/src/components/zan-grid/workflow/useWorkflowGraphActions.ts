@@ -10,23 +10,23 @@ import {
   DEFAULT_NODE_WIDTH,
   addEdgeSafe,
   autoLayoutDag,
-  computeCubicEdgePath,
   createScenarioPreset,
-  findPort,
-  getPortAnchor,
   instantiateNode,
-  portTypeColor,
-  screenToWorld,
-  snapCoord
+  screenToWorld
 } from './workflow-engine';
 import {
   computeCollapsedGroupView,
   deleteNodesWithStitch,
   filterCompatibleTemplates,
   groupSelectedNodes,
-  isEdgeInViewport,
   isNodeInViewport
 } from './workflow-interactions';
+import {
+  buildRenderedEdges,
+  cloneSelectedNodes,
+  createDynamicOutputPort,
+  groupCatalogTemplates
+} from './workflow-graph-actions-helpers';
 
 export interface UseWorkflowGraphActionsOptions {
   stageRef: Ref<HTMLElement | null>;
@@ -84,22 +84,7 @@ export function useWorkflowGraphActions(options: UseWorkflowGraphActionsOptions)
     fitToView
   } = options;
 
-  const filteredCatalogGroups = computed(() => {
-    const kw = paletteSearch.value.trim().toLowerCase();
-    const map = new Map<string, { key: string; label: string; items: WorkflowNodeTemplate[] }>();
-    for (const item of catalog.value) {
-      if (kw && !item.title.toLowerCase().includes(kw) && !item.subtitle.toLowerCase().includes(kw) && !item.type.toLowerCase().includes(kw)) {
-        continue;
-      }
-      let grp = map.get(item.category);
-      if (!grp) {
-        grp = { key: item.category, label: item.categoryLabel || item.category, items: [] };
-        map.set(item.category, grp);
-      }
-      grp.items.push(item);
-    }
-    return Array.from(map.values());
-  });
+  const filteredCatalogGroups = computed(() => groupCatalogTemplates(catalog.value, paletteSearch.value));
 
   const selectedNode = computed<WorkflowNode | null>(() => {
     if (selectedNodeIds.value.size !== 1) return null;
@@ -131,37 +116,18 @@ export function useWorkflowGraphActions(options: UseWorkflowGraphActionsOptions)
     return activeNodes.filter(n => isNodeInViewport(n, graph.value.viewport, stageWidth.value, stageHeight.value, 220));
   });
 
-  const renderedEdges = computed(() => {
-    const cull = graph.value.edges.length > 120;
-    const grpMap = collapsedView.value.nodeToCollapsedGroup;
-    return graph.value.edges
-      .map(edge => {
-        const src = nodeById.value.get(edge.fromNode);
-        const dst = nodeById.value.get(edge.toNode);
-        if (!src || !dst) return null;
-        const srcGrp = grpMap.get(edge.fromNode);
-        const dstGrp = grpMap.get(edge.toNode);
-        if (srcGrp && dstGrp && srcGrp.id === dstGrp.id) return null;
-        if (cull && !srcGrp && !dstGrp && !isEdgeInViewport(src, dst, graph.value.viewport, stageWidth.value, stageHeight.value, 240)) {
-          return null;
-        }
-        const p1 = srcGrp ? { x: srcGrp.x + srcGrp.w, y: srcGrp.y + 21 } : getPortAnchor(src, 'out', edge.fromPort);
-        const p2 = dstGrp ? { x: dstGrp.x, y: dstGrp.y + 21 } : getPortAnchor(dst, 'in', edge.toPort);
-        const { d, midX, midY } = computeCubicEdgePath(p1.x, p1.y, p2.x, p2.y);
-        const srcPort = findPort(src, 'out', edge.fromPort);
-        const stroke = portTypeColor(srcPort?.dataType);
-        return {
-          edge,
-          d,
-          midX,
-          midY,
-          stroke,
-          selected: selectedEdgeId.value === edge.id,
-          spliceHighlight: spliceEdgeId.value === edge.id
-        };
-      })
-      .filter((item): item is NonNullable<typeof item> => item !== null);
-  });
+  const renderedEdges = computed(() =>
+    buildRenderedEdges({
+      graph: graph.value,
+      nodeById: nodeById.value,
+      nodeToCollapsedGroup: collapsedView.value.nodeToCollapsedGroup,
+      viewport: graph.value.viewport,
+      stageWidth: stageWidth.value,
+      stageHeight: stageHeight.value,
+      selectedEdgeId: selectedEdgeId.value,
+      spliceEdgeId: spliceEdgeId.value
+    })
+  );
 
   function createNodeFromQuickAdd(tpl: WorkflowNodeTemplate, targetPortId: string) {
     if (!quickAddPopup.value) return;
@@ -199,13 +165,7 @@ export function useWorkflowGraphActions(options: UseWorkflowGraphActionsOptions)
   function addDynamicOutputPort(node: WorkflowNode) {
     if (readOnly.value) return;
     pushHistory();
-    const idx = node.outputs.length + 1;
-    node.outputs.push({
-      id: `branch_${idx}`,
-      label: `分支 ${idx}`,
-      dataType: node.outputs[0]?.dataType || 'flow',
-      multiple: true
-    });
+    node.outputs.push(createDynamicOutputPort(node));
   }
 
   function removeDynamicOutputPort(node: WorkflowNode, portId: string) {
@@ -282,22 +242,9 @@ export function useWorkflowGraphActions(options: UseWorkflowGraphActionsOptions)
   function duplicateSelected() {
     if (readOnly.value || selectedNodeIds.value.size === 0) return;
     pushHistory();
-    const nextSel = new Set<string>();
-    const copies: WorkflowNode[] = [];
-    for (const id of selectedNodeIds.value) {
-      const src = nodeById.value.get(id);
-      if (!src) continue;
-      const copy = JSON.parse(JSON.stringify(src)) as WorkflowNode;
-      copy.id = `n_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-      copy.x = snapCoord(src.x + 40, snapEnabled.value);
-      copy.y = snapCoord(src.y + 40, snapEnabled.value);
-      copy.status = 'idle';
-      copy.progress = 0;
-      copies.push(copy);
-      nextSel.add(copy.id);
-    }
+    const { copies, nextSelectedIds } = cloneSelectedNodes(nodeById.value, selectedNodeIds.value, snapEnabled.value);
     graph.value.nodes.push(...copies);
-    selectedNodeIds.value = nextSel;
+    selectedNodeIds.value = nextSelectedIds;
   }
 
   function handleAutoLayout() {
