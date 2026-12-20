@@ -33,6 +33,8 @@ NAMESPACE_RE = re.compile(r'^\s*namespace\s+([A-Za-z_][A-Za-z0-9_.]*)\s*;', re.M
 SKIP_METHOD_NAMES = {'if', 'for', 'foreach', 'while', 'switch', 'return', 'new', 'using', 'lock', 'catch'}
 # Recognized external ABI / platform symbol prefixes allowed outside Zan internals
 ALLOWED_DUNDER_PREFIXES = ('__wasi_', '__NATIVE_XCOMPONENT_OBJ__', '__metadata__')
+# Compiler contract names mirrored from scripts/check_code_standards.py & AiStrictGate.zan
+COMPILER_CONTRACT_NAMES = ('__AttrRoutes', '__ZanControlCatalog', '__Conn')
 
 
 def strip_comments_and_strings(text):
@@ -119,16 +121,18 @@ def check_file_text(rel_path, text, is_new=False):
     raw_lines = text.splitlines()
     code = strip_comments_and_strings(text)
 
-    # Public type PascalCase (no underscore)
+    # Public type PascalCase (no underscore), exempting compiler contract types
     for m in PUB_TYPE_RE.finditer(code):
         kind, name = m.group(1), m.group(2)
+        if name in COMPILER_CONTRACT_NAMES:
+            continue
         if not name[0].isupper() or '_' in name:
             errors.append(f'{rel_path}: public {kind} `{name}` must be PascalCase without underscores (WC §17.3)')
 
-    # Public method PascalCase (no underscore), exempting language operator overloads `op_*`
+    # Public method PascalCase (no underscore), exempting operator overloads `op_*` & compiler contracts
     for m in PUB_METHOD_RE.finditer(code):
         name = m.group(1)
-        if name in SKIP_METHOD_NAMES or name.startswith('op_'):
+        if name in SKIP_METHOD_NAMES or name in COMPILER_CONTRACT_NAMES or name.startswith('op_'):
             continue
         if not name[0].isupper() or '_' in name:
             errors.append(f'{rel_path}: public method `{name}` must be PascalCase without underscores (WC §17.3)')
@@ -140,7 +144,7 @@ def check_file_text(rel_path, text, is_new=False):
             continue
         for m in DUNDER_RE.finditer(code_line):
             tok = m.group(0)
-            if tok.startswith(ALLOWED_DUNDER_PREFIXES):
+            if tok in COMPILER_CONTRACT_NAMES or tok.startswith(ALLOWED_DUNDER_PREFIXES):
                 continue
             errors.append(f'{rel_path}:{idx}: hand-written `__` identifier `{tok}` (WC §17.1)')
 
@@ -274,11 +278,13 @@ def run_audit(root):
                 code = strip_comments_and_strings(text)
                 for m in PUB_TYPE_RE.finditer(code):
                     kind, name = m.group(1), m.group(2)
+                    if name in COMPILER_CONTRACT_NAMES:
+                        continue
                     if not name[0].isupper() or '_' in name:
                         pub_bad.append((rel_fp, kind, name))
                 for m in PUB_METHOD_RE.finditer(code):
                     name = m.group(1)
-                    if name in SKIP_METHOD_NAMES or name.startswith('op_'):
+                    if name in SKIP_METHOD_NAMES or name in COMPILER_CONTRACT_NAMES or name.startswith('op_'):
                         continue
                     if not name[0].isupper() or '_' in name:
                         pub_method_bad.append((rel_fp, name))
@@ -289,7 +295,7 @@ def run_audit(root):
                         continue
                     for m in DUNDER_RE.finditer(code_line):
                         tok = m.group(0)
-                        if not tok.startswith(ALLOWED_DUNDER_PREFIXES):
+                        if tok not in COMPILER_CONTRACT_NAMES and not tok.startswith(ALLOWED_DUNDER_PREFIXES):
                             hits.append(tok)
                 if hits:
                     dunder_files.append((rel_fp, len(hits), sorted(set(hits))[:3]))
