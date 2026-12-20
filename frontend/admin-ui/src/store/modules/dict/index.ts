@@ -2,18 +2,18 @@ import { ref, shallowRef } from 'vue';
 import { defineStore } from 'pinia';
 import { getDictAsync } from '@/service/api/common';
 import { SetupStoreId } from '@/enum';
-import { dictTone, type DictTone } from '@/utils/dictColor';
+import { dictTone } from '@/utils/dictColor';
+import {
+  DEFAULT_DICT_DATA,
+  buildDictConfig,
+  getOwnDictEntry,
+  parseServerDictPayload,
+  resolveDictLabel,
+  type DictConfig,
+  type DictItem
+} from './dict-helpers';
 
-export interface DictItem {
-  label: string;
-  value: string | number;
-  color?: string;
-  type?: DictTone;
-}
-
-export interface DictConfig {
-  [key: string]: DictItem[];
-}
+export type { DictConfig, DictItem };
 
 export const useDictStore = defineStore(SetupStoreId.Dict, () => {
   // 字典数据（静态映射使用 shallowRef 避免深层代理开销）
@@ -73,91 +73,53 @@ export const useDictStore = defineStore(SetupStoreId.Dict, () => {
    * 处理从服务器获取的字典数据
    */
   function processDictData(data: any) {
-    // 处理实际 API 返回的数据结构
-    // 数据格式: { dictKey: { DictName: "显示名称", Content: { key: value } } }
-    if (typeof data === 'object' && data !== null) {
-      const processedData: Record<string, Record<string, string>> = {};
-
-      Object.keys(data).forEach(dictKey => {
-        const dictInfo = data[dictKey];
-        if (dictInfo && dictInfo.Content) {
-          processedData[dictKey] = dictInfo.Content;
-        }
-      });
-
-      dictData.value = processedData;
-
-      // 生成字典配置（包含颜色和类型信息）
-      generateDictConfig(processedData);
-    }
-  }
-
-  /**
-   * 生成字典配置
-   */
-  function generateDictConfig(data: Record<string, Record<string, string>>) {
-    const config: DictConfig = {};
-
-    Object.keys(data).forEach(dictName => {
-      const dictItems = data[dictName];
-      config[dictName] = Object.entries(dictItems).map(([value, label]) => ({
-        label, value, type: dictTone(value, label, undefined, dictName)
-      }));
-    });
-
-    dictConfig.value = config;
+    const processedData = parseServerDictPayload(data);
+    if (!processedData) return;
+    dictData.value = processedData;
+    dictConfig.value = buildDictConfig(processedData);
   }
 
   /**
    * 设置默认字典数据
    */
   function setDefaultDict() {
-    const defaultData = {
-      Status: {
-        '0': '禁用',
-        '1': '启用',
-        '2': '待审核'
-      }
-    };
-
-    dictData.value = defaultData;
-    generateDictConfig(defaultData);
+    dictData.value = DEFAULT_DICT_DATA;
+    dictConfig.value = buildDictConfig(DEFAULT_DICT_DATA);
   }
 
   /**
    * 获取字典数据
    */
   function getDict(dictName: string): Record<string, string> {
-    return dictData.value[dictName] || {};
+    return Object.prototype.hasOwnProperty.call(dictData.value, dictName) ? dictData.value[dictName] : {};
   }
 
   /**
    * 获取字典配置
    */
   function getDictConfig(dictName: string): DictItem[] {
-    return dictConfig.value[dictName] || [];
+    return Object.prototype.hasOwnProperty.call(dictConfig.value, dictName) ? dictConfig.value[dictName] : [];
   }
 
   /**
    * 获取字典项的显示文本
    */
   function getDictLabel(dictName: string, value: string | number): string {
-    const dict = getDict(dictName);
-    return dict[String(value)] || String(value);
+    return resolveDictLabel(dictData.value, dictName, value);
   }
 
   /**
    * 获取字典项的类型（用于标签颜色）
    */
   function getDictType(dictName: string, value: string | number): DictItem['type'] {
-    return dictTone(value, getDict(dictName)[String(value)], undefined, dictName);
+    return dictTone(value, getOwnDictEntry(dictData.value, dictName, value), undefined, dictName);
   }
 
   /**
    * 检查字典是否存在
    */
   function hasDict(dictName: string): boolean {
-    return dictName in dictData.value;
+    return Object.prototype.hasOwnProperty.call(dictData.value, dictName);
   }
 
   /**
