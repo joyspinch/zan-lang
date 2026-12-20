@@ -9,6 +9,14 @@ import type {
   WikiSpace,
   WikiSpaceModalState
 } from './wiki-types';
+import {
+  buildDeptOptions,
+  buildEditDocForm,
+  buildNewDocForm,
+  buildSpaceModalState,
+  normalizeHistoryResponse,
+  resolveInitialActiveSpaceId
+} from './wiki-helpers';
 
 export interface WikiSpaceProps {
   apiObj: string;
@@ -64,10 +72,7 @@ export function useWikiSpace(props: WikiSpaceProps) {
   const canUpdate = computed(() => Boolean(props.conf?.canUpdate));
   const canDelete = computed(() => Boolean(props.conf?.canDelete));
   const aiReady = computed(() => Boolean(props.conf?.aiReady));
-  const deptOptions = computed(() => {
-    const list = Array.isArray(props.conf?.departments) ? props.conf.departments : [];
-    return [{ label: '通用空间', value: 0 }, ...list.map((d: any) => ({ label: d.name, value: Number(d.id) }))];
-  });
+  const deptOptions = computed(() => buildDeptOptions(props.conf?.departments));
 
   function apiUrl(key: string, fallback: string) {
     return resolveCrudActionUrl(props.apiObj, String(props.conf?.[key] || fallback));
@@ -79,9 +84,7 @@ export function useWikiSpace(props: WikiSpaceProps) {
       const { data, error } = await request({ url: apiUrl('spacesUrl', 'spaces'), method: 'POST', data: {} });
       if (!error && Array.isArray(data)) {
         spaces.value = data;
-        if (!activeSpaceId.value && spaces.value.length > 0) {
-          activeSpaceId.value = spaces.value[0].id;
-        }
+        activeSpaceId.value = resolveInitialActiveSpaceId(activeSpaceId.value, spaces.value);
         await loadDocs();
       }
     } finally {
@@ -138,25 +141,13 @@ export function useWikiSpace(props: WikiSpaceProps) {
       message.warning('请先创建并选择一个知识库空间');
       return;
     }
-    docForm.id = 0;
-    docForm.spaceId = activeSpaceId.value;
-    docForm.title = '';
-    docForm.tags = '';
-    docForm.body = '';
-    docForm.note = '';
-    docForm.status = 1;
+    Object.assign(docForm, buildNewDocForm(activeSpaceId.value));
     editMode.value = true;
   }
 
   function startEditDoc() {
     if (!currentDoc.value) return;
-    docForm.id = currentDoc.value.id;
-    docForm.spaceId = currentDoc.value.spaceId;
-    docForm.title = currentDoc.value.title;
-    docForm.tags = currentDoc.value.tags || '';
-    docForm.body = currentDoc.value.body || '';
-    docForm.note = '';
-    docForm.status = currentDoc.value.status;
+    Object.assign(docForm, buildEditDocForm(currentDoc.value));
     editMode.value = true;
   }
 
@@ -228,8 +219,9 @@ export function useWikiSpace(props: WikiSpaceProps) {
         data: { id: currentDoc.value.id }
       });
       if (!error && data && typeof data === 'object') {
-        historyDrawer.revisions = Array.isArray((data as any).revisions) ? (data as any).revisions : [];
-        historyDrawer.canRollback = Boolean((data as any).canRollback);
+        const parsed = normalizeHistoryResponse(data);
+        historyDrawer.revisions = parsed.revisions;
+        historyDrawer.canRollback = parsed.canRollback;
       }
     } finally {
       historyDrawer.loading = false;
@@ -264,14 +256,7 @@ export function useWikiSpace(props: WikiSpaceProps) {
   }
 
   function openSpaceModal(space?: WikiSpace) {
-    spaceModal.id = space?.id || 0;
-    spaceModal.name = space?.name || '';
-    spaceModal.description = space?.description || '';
-    spaceModal.icon = space?.icon || 'mdi:folder-outline';
-    spaceModal.departmentId = space?.departmentId || 0;
-    spaceModal.sortOrder = space?.sortOrder || 1;
-    spaceModal.status = space?.status ?? 1;
-    spaceModal.visible = true;
+    Object.assign(spaceModal, buildSpaceModalState(space));
   }
 
   async function saveSpace() {
