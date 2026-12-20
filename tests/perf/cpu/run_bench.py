@@ -98,7 +98,7 @@ def build(bench, lang, tool):
     elif lang == "zan":
         # The default release profile users get (`--publish`) but tuned for throughput (-O2),
         # as docs/ZANC_CLI.md recommends for speed-critical builds.
-        cmd = [tool, src, "--auto-stdlib", "--no-packages", "--publish", "--no-strict-null", "--no-strict-sendable", "-O2", "-o", exe]
+        cmd = [tool, src, "--auto-stdlib", "--no-packages", "--publish", "--no-strict-null", "--no-strict-sendable", "--no-strict-parse", "-O2", "-o", exe]
     elif lang == "rust":
         cmd = [tool, "-C", "opt-level=3", "-o", exe, src]
     elif lang == "go":

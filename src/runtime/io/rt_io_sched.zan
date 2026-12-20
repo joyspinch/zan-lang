@@ -669,8 +669,8 @@ static partial class IoSched {
         }
         if (i < count) {
             LqPushBatch(w, tasks + (nint)((long)i * 16L), (long)(count - i));
+            CoNotify();
         }
-        CoNotify();
     }
 
     [Export("zan_co_ready_batch")]
@@ -723,11 +723,29 @@ static partial class IoSched {
     [Export("zan_co_ready")]
     public static void CoReady(nint frame, nint step) {
         if (step == (nint)0 || frame == (nint)0) return;
-        IoBuf16 t = new IoBuf16();
-        nint tp = NativeMemory.AddressOf(ref t);
-        NativeMemory.AsRef<nint>(tp) = frame;
-        NativeMemory.AsRef<nint>((tp) + (nint)(8L)) = step;
-        CoReadyBatch(tp, 1UL);
+        EnsureSchedInited();
+        bool queued = false;
+        for (;;) {
+            long s = Atomic.LoadAt<long>(frame + (nint)FH_SCHED, MemoryOrder.Acquire);
+            if ((s & CO_DEAD) != 0L) break;
+            if ((s & CO_QUEUED) != 0L) break;
+            if ((s & CO_RUNNING) != 0L) {
+                nint sw = CoSelf();
+                long selfq = (sw != (nint)0 && NativeMemory.AsRef<nint>((sw) + (nint)(WK_CUR)) == frame) ? CO_SELFQ : 0L;
+                Atomic.StoreAt<nint>(frame + (nint)FH_PENDING, step, MemoryOrder.Relaxed);
+                if (Atomic.CompareExchangeBoolAt<long>(frame + (nint)FH_SCHED, s, s | CO_NOTIFIED | selfq,
+                                                       MemoryOrder.AcqRel, MemoryOrder.Acquire))
+                    break;
+                continue;
+            }
+            if (Atomic.CompareExchangeBoolAt<long>(frame + (nint)FH_SCHED, s, s | CO_QUEUED,
+                                                   MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+                queued = true;
+                break;
+            }
+        }
+        if (queued) CoSubmit(frame, step);
+        PoolEnsure();
     }
 
     // ---- TLS Frame Pool ----
@@ -1035,7 +1053,7 @@ static partial class IoSched {
         int spinLimit = ExtSpinLimit();
         for (int i = 0; i < spinLimit; i++) {
             if (Atomic.LoadAt<int>(donePtr, MemoryOrder.Acquire) != 0) return;
-            if ((i & 63) == 63) IoPlat.YieldCpu();
+            if (i >= 192 && (i & 63) == 63) IoPlat.YieldCpu();
             else Atomic.Pause();
         }
         int slot = -1;

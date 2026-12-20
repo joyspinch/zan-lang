@@ -52,6 +52,7 @@ struct MemCache {
     public nint BumpEnd;
     public nint BumpCommitted;
     public ulong LastSlab;
+    public ulong LastSlab2;
     public int BumpDecommitted;
     public uint AllocBatch;
     public uint RemoteMask;
@@ -271,6 +272,7 @@ partial class ZanMemRuntime {
 
     static uint s_exitKey = 0U;
 #endif
+    static ulong s_exitKeyPlus1 = 0UL;
     static int s_exitKeyState = 0; // 0=uninit, 1=initing, 2=ready, 3=failed
     static InlineArray<16, ulong> s_initTids;
     static int s_initTidCount = 0;
@@ -303,12 +305,17 @@ partial class ZanMemRuntime {
 
     static nint CacheTlsGet() {
 #if WINDOWS
-        uint fls = Atomic.Load(ref s_fls, MemoryOrder.Acquire);
+        uint fls = Atomic.Load(ref s_fls, MemoryOrder.Relaxed);
         if (fls == FLS_OUT_OF_INDEXES) return (nint)0;
         return WinFlsGetValue(fls);
 #else
-        if (Atomic.Load(ref s_exitKeyState, MemoryOrder.Acquire) != 2) return (nint)0;
-        return PosixPthreadGetSpecific(s_exitKey);
+        ulong kp1 = Atomic.Load(ref s_exitKeyPlus1, MemoryOrder.Relaxed);
+        if (kp1 == 0UL) return (nint)0;
+#if APPLE
+        return PosixPthreadGetSpecific(kp1 - 1UL);
+#else
+        return PosixPthreadGetSpecific((uint)(kp1 - 1UL));
+#endif
 #endif
     }
 
@@ -615,7 +622,7 @@ partial class ZanMemRuntime {
     }
 
     static bool OwnsPtr(nint p) {
-        if (Atomic.Load(ref s_slabCount, MemoryOrder.Acquire) == 0UL) return false;
+        if (Atomic.Load(ref s_slabCount, MemoryOrder.Relaxed) == 0UL) return false;
         nint tblPtr = Atomic.Load(ref s_slabTbl, MemoryOrder.Acquire);
         if (tblPtr == (nint)0) return false;
         ulong baseAddr = (ulong)p & ~(ZAN_MEM_SLAB - 1UL);
@@ -857,6 +864,7 @@ partial class ZanMemRuntime {
 
     [Cold]
     static nint CacheGetSlow() {
+        EnsureClasses();
         nint cPtr = CacheTlsGet();
         if (cPtr != (nint)0) return cPtr;
 #if WINDOWS
@@ -872,6 +880,9 @@ partial class ZanMemRuntime {
             bool ok = PosixPthreadKeyCreate(
                 NativeMemory.AddressOf(ref s_exitKey),
                 NativeMemory.FunctionPointer(ThreadExitCallback)) == 0;
+            if (ok) {
+                Atomic.Store(ref s_exitKeyPlus1, (ulong)s_exitKey + 1UL, MemoryOrder.Release);
+            }
             Atomic.Store(ref s_exitKeyState, ok ? 2 : 3, MemoryOrder.Release);
             st = ok ? 2 : 3;
         } else {

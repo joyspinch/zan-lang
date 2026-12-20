@@ -54,6 +54,8 @@ public partial class MirCodegen {
     private EhCodegen eh;
     private AsyncCodegen asyncCg;
     private TbaaBuilder tbaa;
+    private bool wholeProgramReadOnlyFields;
+    private HashSet<int> mutatedFields;
     private DebugInfoBuilder debugInfo;
     private IntrinsicCodegen intrinsics;
 
@@ -97,6 +99,8 @@ public partial class MirCodegen {
         this.eh = null;
         this.asyncCg = null;
         this.tbaa = null;
+        this.wholeProgramReadOnlyFields = false;
+        this.mutatedFields = new HashSet<int>();
         this.debugInfo = null;
         this.intrinsics = null;
         this.reflectCg = null;
@@ -135,6 +139,8 @@ public partial class MirCodegen {
         this.diag = diag;
         this.funcDecls.Clear();
         this.staticGlobals.Clear();
+        this.wholeProgramReadOnlyFields = false;
+        this.mutatedFields.Clear();
         this.ResetEmuTls();
         this.structArrRelFns.Clear();
         this.nestedArrRelFns.Clear();
@@ -217,6 +223,7 @@ public partial class MirCodegen {
             this.eh.DarwinTsdDirect = this.eh.TlsCache && this.darwinArm64Tsd && this.mir.RuntimeSourceFiles.Count > 0;
             this.asyncCg = new AsyncCodegen(this.ctx, this.mod, this.rt, this.isWindowsTarget);
             this.tbaa = new TbaaBuilder(this.ctx, this.mir.Types);
+            this.ComputeMutatedFields();
             // Codegen owns every access to CoreEhTls in this module unless the runtime itself is
             // compiled in (--runtime-from-source), whose typed field stores would alias it.
             if (this.mir.RuntimeSourceFiles.Count == 0) { this.eh.Tbaa = this.tbaa; }
@@ -846,6 +853,70 @@ public partial class MirCodegen {
         return LlvmCodeGenOptLevel.Default;
     }
 
+    // Whole-program scan identifying class instance fields that are only ever written in
+    // constructors or on freshly-allocated NewObj locals (and never have their address taken).
+    // Placing such effectively-immutable fields under the `zan.ro` TBAA subtree prevents
+    // LLVM SLP vector stores of sibling mutable fields (merged to their scalar parent type)
+    // from aliasing and forcing redundant reloads.
+    private void ComputeMutatedFields() {
+        this.wholeProgramReadOnlyFields = false;
+        this.mutatedFields.Clear();
+        if (this.tbaa == null || !this.tbaa.IsEnabled || this.mir == null || this.mir.Symbols == null) {
+            return;
+        }
+        if (this.opts == null || this.opts.EmitLib || this.opts.EmitArchive || this.mir.EntryFuncId < 0) {
+            return;
+        }
+        int staticOrRaw = MirInstFlags.StaticField() | MirInstFlags.RawByteOffset();
+        for (int f = 0; f < this.mir.Funcs.Count; f = f + 1) {
+            MirFunc fn = this.mir.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+            bool isCtor = fn.SymId > 0 && this.mir.Symbols.GetSymbol(fn.SymId).Kind == SymbolKind.Ctor;
+            int lc = fn.Locals.Count;
+            int[] newObjState = null;
+            if (!isCtor && lc > 0) {
+                // 0 = unseen, 1 = sole def is NewObj (init-only), 2 = other/multiple def or addr-taken
+                newObjState = new int[lc];
+                for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                    List<MirInst> insts = fn.Blocks[b].Insts;
+                    for (int i = 0; i < insts.Count; i = i + 1) {
+                        MirInst inst = insts[i];
+                        if (inst.Op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < lc) {
+                            newObjState[inst.SrcA] = 2;
+                        }
+                        int d = inst.DstLocal;
+                        if (d >= 0 && d < lc) {
+                            if (inst.Op == MirOp.NewObj && newObjState[d] == 0) {
+                                newObjState[d] = 1;
+                            } else {
+                                newObjState[d] = 2;
+                            }
+                        }
+                    }
+                }
+            }
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                List<MirInst> insts = fn.Blocks[b].Insts;
+                for (int i = 0; i < insts.Count; i = i + 1) {
+                    MirInst inst = insts[i];
+                    if (inst.Op == MirOp.FieldAddr && inst.SymId > 0) {
+                        this.mutatedFields.Add(inst.SymId);
+                    } else if (inst.Op == MirOp.SetField && inst.SymId > 0) {
+                        if ((inst.Flags & staticOrRaw) != 0) {
+                            this.mutatedFields.Add(inst.SymId);
+                        } else if (!isCtor) {
+                            bool isFreshObj = newObjState != null && inst.SrcA >= 0 && inst.SrcA < lc && newObjState[inst.SrcA] == 1;
+                            if (!isFreshObj) {
+                                this.mutatedFields.Add(inst.SymId);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        this.wholeProgramReadOnlyFields = true;
+    }
+
     // ---- Function Body Lowering ----
 
     private void LowerAllFunctions() {
@@ -898,6 +969,11 @@ public partial class MirCodegen {
         if (this.curFuncIdx >= 0 && this.funcCanThrow != null && this.curFuncIdx < this.funcCanThrow.Length &&
             !this.funcCanThrow[this.curFuncIdx] && !this.IsEhRuntimeSelfFunc(this.curFuncIdx)) {
             this.mod.AddFunctionAttr(this.curLlvmFn, "nounwind");
+            if (fn.EhFrameCount == 0 && this.funcReturnsNonNull != null && this.curFuncIdx < this.funcReturnsNonNull.Length &&
+                this.funcReturnsNonNull[this.curFuncIdx] &&
+                decl.RetTypeId > 0 && this.mapper.MapType(decl.RetTypeId) == this.ctx.PtrType()) {
+                this.mod.AddEnumAttr(this.curLlvmFn, 0U, "nonnull", false);
+            }
         }
 
         List<int>[] entryUnwindSlots = null;

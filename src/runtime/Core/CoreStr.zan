@@ -26,9 +26,11 @@ public static class CoreStr {
         ulong hdrWord = (CoreAbi.StringTag << 32) | 1UL;
         NativeMemory.Write<ulong>(s + (nint)CoreAbi.HdrWordOff, hdrWord);
         NativeMemory.At<byte>(s, len) = (byte)0;
-        CoreArc.NotifyAllocBytes(total);
-        if (CoreArc.IsLeakCheckEnabled()) {
-            CoreArc.TrackAlloc(s, total, (nint)0, 2U);
+        if (CoreArc.DiagFlags() != 0) {
+            CoreArc.NotifyAllocBytes(total);
+            if (CoreArc.IsLeakCheckEnabled()) {
+                CoreArc.TrackAlloc(s, total, (nint)0, 2U);
+            }
         }
         return s;
     }
@@ -151,22 +153,36 @@ public static class CoreStr {
             return;
         }
         if (rc == CoreAbi.RcImmortal) return;
-        uint old = Atomic.FetchSubAt<uint>(s + (nint)CoreAbi.RcOff, 1U, MemoryOrder.AcqRel);
+        if (rc == 1U) {
+            // Sole owner (strings have no weak references): synchronize with prior releasers
+            // and avoid an atomic RMW.
+            Atomic.Fence(MemoryOrder.Acquire);
+            StrReleaseLastNoFence(s);
+            return;
+        }
+        uint old = Atomic.FetchSubAt<uint>(s + (nint)CoreAbi.RcOff, 1U, MemoryOrder.Release);
         if (old == 0U) {
             CoreMem.GuardFail((nint)"arc-guard", (nint)"concurrent over-release on string");
             return;
         }
         if (old == 1U) {
-            Atomic.Fence(MemoryOrder.Acquire);
-            if (CoreArc.IsLeakCheckEnabled()) {
+            StrReleaseLast(s);
+        }
+    }
+
+    [NoAlloc]
+    static void StrReleaseLastNoFence(nint s) {
+        int diag = CoreArc.DiagFlags();
+        if (diag != 0) {
+            if ((diag & 4) != 0 && CoreArc.IsLeakCheckEnabled()) {
                 CoreArc.TrackFree(s);
             }
-            if (CoreArc.IsArcGuardEnabled()) {
+            if ((diag & 8) != 0 && CoreArc.IsArcGuardEnabled()) {
                 Atomic.StoreAt<uint>(s + (nint)CoreAbi.RcOff, 0U, MemoryOrder.Release);
                 return;
             }
-            CoreMem.FreeRaw(s - (nint)CoreAbi.StrVbase);
         }
+        CoreMem.FreeRaw(s - (nint)CoreAbi.StrVbase);
     }
 
     // zanc2's inline release fast path (MirCodegen.ArcFast) decremented a heap string from a
@@ -175,14 +191,7 @@ public static class CoreStr {
     [NoAlloc]
     public static void StrReleaseLast(nint s) {
         Atomic.Fence(MemoryOrder.Acquire);
-        if (CoreArc.IsLeakCheckEnabled()) {
-            CoreArc.TrackFree(s);
-        }
-        if (CoreArc.IsArcGuardEnabled()) {
-            Atomic.StoreAt<uint>(s + (nint)CoreAbi.RcOff, 0U, MemoryOrder.Release);
-            return;
-        }
-        CoreMem.FreeRaw(s - (nint)CoreAbi.StrVbase);
+        StrReleaseLastNoFence(s);
     }
 
     // ---- Length, Concat, Comparison, Slice, Search ----
@@ -332,11 +341,21 @@ public static class CoreStr {
         long limit = hlen - nlen;
         if (nlen <= 16L) {
             byte first = NativeMemory.At<byte>(needle, 0L);
+            if (nlen == 1L) {
+                nint p1 = CoreCrt.CMemchr(hay + (nint)start, (int)first, (ulong)(limit - start + 1L));
+                return p1 == (nint)0 ? -1L : (long)(p1 - hay);
+            }
             byte last = NativeMemory.At<byte>(needle, nlen - 1L);
-            for (long i = start; i <= limit; i++) {
-                if (NativeMemory.At<byte>(hay, i) != first) continue;
-                if (nlen == 1L || (NativeMemory.At<byte>(hay, i + nlen - 1L) == last &&
-                    (nlen == 2L || CoreCrt.CMemcmp(hay + (nint)(i + 1L), needle + (nint)1, (ulong)(nlen - 2L)) == 0))) return i;
+            long i = start;
+            while (i <= limit) {
+                nint p = CoreCrt.CMemchr(hay + (nint)i, (int)first, (ulong)(limit - i + 1L));
+                if (p == (nint)0) return -1L;
+                i = (long)(p - hay);
+                if (NativeMemory.At<byte>(hay, i + nlen - 1L) == last &&
+                    (nlen == 2L || CoreCrt.CMemcmp(p + (nint)1, needle + (nint)1, (ulong)(nlen - 2L)) == 0)) {
+                    return i;
+                }
+                i++;
             }
             return -1L;
         }

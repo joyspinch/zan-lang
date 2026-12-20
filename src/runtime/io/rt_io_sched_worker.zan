@@ -308,8 +308,17 @@ static partial class IoSched {
                         PumpTimers();
                     }
                     CntAdd(w, 1, 1);
-                    InjPush(frame, nextStep);
-                    CoNotify();
+                    if (Atomic.Load(ref s_injLen, MemoryOrder.Relaxed) > 0) {
+                        InjPush(frame, nextStep);
+                        CoNotify();
+                    } else {
+                        LqPush(w, frame, nextStep);
+                        uint tail = (uint)Atomic.LoadAt<ulong>(w + (nint)WK_TAIL, MemoryOrder.Relaxed);
+                        uint steal = (uint)(Atomic.LoadAt<ulong>(w + (nint)WK_HEAD, MemoryOrder.Relaxed) >> 32);
+                        if ((uint)(tail - steal) > 1U || Atomic.LoadAt<int>(w + (nint)WK_LIFO_FULL, MemoryOrder.Relaxed) != 0) {
+                            CoNotify();
+                        }
+                    }
                 } else {
                     CoSubmit(frame, nextStep);
                 }
@@ -514,6 +523,23 @@ static partial class IoSched {
                 idleSeen = -1;
                 CoRun(w, frame, step);
                 continue;
+            }
+            if (idleSeen == -1) {
+                bool gotWork = false;
+                for (int sp = 0; sp < 64; sp++) {
+                    if (Atomic.Load(ref s_coStop, MemoryOrder.Relaxed) != 0) break;
+                    if (Atomic.Load(ref s_injLen, MemoryOrder.Relaxed) > 0 && CoNextTask(w, ref frame, ref step)) {
+                        gotWork = true;
+                        break;
+                    }
+                    Atomic.Pause();
+                }
+                if (gotWork) {
+                    SearchEnd(w, true);
+                    idleSeen = -1;
+                    CoRun(w, frame, step);
+                    continue;
+                }
             }
             SearchEnd(w, false);
             if (AllIdle()) {

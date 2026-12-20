@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Zan.Compiler.Sema;
 using Zan.Compiler.Llvm;
 
@@ -6,7 +7,7 @@ namespace Zan.Compiler.Codegen;
 
 /// <summary>
 /// Builds and caches a sound LLVM Type-Based Alias Analysis (TBAA) metadata tree
-/// and attaches `!tbaa` access tags to typed scalar and reference loads/stores.
+/// and attaches `!tbaa` access tags to typed scalar, reference, and per-field loads/stores.
 /// </summary>
 public class TbaaBuilder {
     private LlvmContext ctx;
@@ -17,6 +18,17 @@ public class TbaaBuilder {
     private nint mdZero;
     private nint mdRoot;
     private nint mdChar;
+    private nint mdBool;
+    private nint mdI16;
+    private nint mdI32;
+    private nint mdI64;
+    private nint mdF32;
+    private nint mdF64;
+    private nint mdAnyPtr;
+    private nint mdRef;
+    private nint mdStr;
+    private nint mdArr;
+    private nint mdRo;
 
     private nint tagChar;
     private nint tagBool;
@@ -32,6 +44,8 @@ public class TbaaBuilder {
     private nint tagEh;
     private nint tagArrLen;
 
+    private Dictionary<long, nint> fieldTags;
+
     public TbaaBuilder(LlvmContext ctx, TypeInterner types) {
         this.ctx = ctx;
         this.types = types;
@@ -40,6 +54,17 @@ public class TbaaBuilder {
         this.mdZero = 0;
         this.mdRoot = 0;
         this.mdChar = 0;
+        this.mdBool = 0;
+        this.mdI16 = 0;
+        this.mdI32 = 0;
+        this.mdI64 = 0;
+        this.mdF32 = 0;
+        this.mdF64 = 0;
+        this.mdAnyPtr = 0;
+        this.mdRef = 0;
+        this.mdStr = 0;
+        this.mdArr = 0;
+        this.mdRo = 0;
         this.tagChar = 0;
         this.tagBool = 0;
         this.tagI16 = 0;
@@ -51,7 +76,9 @@ public class TbaaBuilder {
         this.tagStr = 0;
         this.tagArr = 0;
         this.tagPtr = 0;
+        this.tagEh = 0;
         this.tagArrLen = 0;
+        this.fieldTags = new Dictionary<long, nint>();
 
         if (ctx != null && types != null && ctx.SupportsMetadata()) {
             this.InitializeTree();
@@ -78,27 +105,28 @@ public class TbaaBuilder {
         this.mdChar = this.MakeScalarTypeNode("omnipotent char", this.mdRoot);
         this.tagChar = this.MakeAccessTagValue(this.mdChar);
 
-        nint mdBool = this.MakeScalarTypeNode("bool", this.mdChar);
-        nint mdI16 = this.MakeScalarTypeNode("int16", this.mdChar);
-        nint mdI32 = this.MakeScalarTypeNode("int32", this.mdChar);
-        nint mdI64 = this.MakeScalarTypeNode("int64", this.mdChar);
-        nint mdF32 = this.MakeScalarTypeNode("float", this.mdChar);
-        nint mdF64 = this.MakeScalarTypeNode("double", this.mdChar);
-        nint mdAnyPtr = this.MakeScalarTypeNode("any pointer", this.mdChar);
-        nint mdRef = this.MakeScalarTypeNode("zan.ref", this.mdChar);
-        nint mdStr = this.MakeScalarTypeNode("zan.string", this.mdChar);
-        nint mdArr = this.MakeScalarTypeNode("zan.array", this.mdChar);
+        this.mdBool = this.MakeScalarTypeNode("bool", this.mdChar);
+        this.mdI16 = this.MakeScalarTypeNode("int16", this.mdChar);
+        this.mdI32 = this.MakeScalarTypeNode("int32", this.mdChar);
+        this.mdI64 = this.MakeScalarTypeNode("int64", this.mdChar);
+        this.mdF32 = this.MakeScalarTypeNode("float", this.mdChar);
+        this.mdF64 = this.MakeScalarTypeNode("double", this.mdChar);
+        this.mdAnyPtr = this.MakeScalarTypeNode("any pointer", this.mdChar);
+        this.mdRef = this.MakeScalarTypeNode("zan.ref", this.mdChar);
+        this.mdStr = this.MakeScalarTypeNode("zan.string", this.mdChar);
+        this.mdArr = this.MakeScalarTypeNode("zan.array", this.mdChar);
+        this.mdRo = this.MakeScalarTypeNode("zan.ro", this.mdChar);
 
-        this.tagBool = this.MakeAccessTagValue(mdBool);
-        this.tagI16 = this.MakeAccessTagValue(mdI16);
-        this.tagI32 = this.MakeAccessTagValue(mdI32);
-        this.tagI64 = this.MakeAccessTagValue(mdI64);
-        this.tagF32 = this.MakeAccessTagValue(mdF32);
-        this.tagF64 = this.MakeAccessTagValue(mdF64);
-        this.tagPtr = this.MakeAccessTagValue(mdAnyPtr);
-        this.tagRef = this.MakeAccessTagValue(mdRef);
-        this.tagStr = this.MakeAccessTagValue(mdStr);
-        this.tagArr = this.MakeAccessTagValue(mdArr);
+        this.tagBool = this.MakeAccessTagValue(this.mdBool);
+        this.tagI16 = this.MakeAccessTagValue(this.mdI16);
+        this.tagI32 = this.MakeAccessTagValue(this.mdI32);
+        this.tagI64 = this.MakeAccessTagValue(this.mdI64);
+        this.tagF32 = this.MakeAccessTagValue(this.mdF32);
+        this.tagF64 = this.MakeAccessTagValue(this.mdF64);
+        this.tagPtr = this.MakeAccessTagValue(this.mdAnyPtr);
+        this.tagRef = this.MakeAccessTagValue(this.mdRef);
+        this.tagStr = this.MakeAccessTagValue(this.mdStr);
+        this.tagArr = this.MakeAccessTagValue(this.mdArr);
         // CoreEhTls (pending exception / try depth): never the target of a typed object, array
         // or local access, so the error-return checks after inlined calls survive only across
         // real calls — GVN/LICM drop the ones a store-only path cannot change.
@@ -157,6 +185,45 @@ public class TbaaBuilder {
         }
     }
 
+    /// <summary>
+    /// Attaches a declaring-field-specific `!tbaa` access tag whose parent is the field's scalar
+    /// TBAA node. Distinct fields of the same or different types cannot alias each other, while
+    /// generic ref/pointer/byte accesses (ancestor nodes) and untagged memcpy still conservatively alias.
+    /// </summary>
+    public void AttachField(LlvmBuilder builder, nint loadOrStoreInst, int typeId, int fieldSymId) {
+        this.AttachField(builder, loadOrStoreInst, typeId, fieldSymId, false);
+    }
+
+    public void AttachField(LlvmBuilder builder, nint loadOrStoreInst, int typeId, int fieldSymId, bool isReadOnly) {
+        if (!this.enabled || builder == null || loadOrStoreInst == 0 || typeId <= 0) {
+            return;
+        }
+        if (fieldSymId <= 0) {
+            this.Attach(builder, loadOrStoreInst, typeId);
+            return;
+        }
+        int bucket = 0;
+        nint parentMd = this.GetScalarNodeForType(typeId, out bucket);
+        if (parentMd == 0) {
+            return;
+        }
+        bool useRo = isReadOnly && this.mdRo != 0 && parentMd != this.mdChar;
+        nint actualParent = useRo ? this.mdRo : parentMd;
+        long key = ((long)fieldSymId << 9) | ((long)bucket << 1) | (useRo ? 1L : 0L);
+        nint tagVal = 0;
+        if (!this.fieldTags.TryGetValue(key, out tagVal)) {
+            string nodeName = useRo
+                ? ("zan.f." + Convert.ToString(fieldSymId) + ".ro." + Convert.ToString(bucket))
+                : ("zan.f." + Convert.ToString(fieldSymId) + "." + Convert.ToString(bucket));
+            nint fldMd = this.MakeScalarTypeNode(nodeName, actualParent);
+            tagVal = this.MakeAccessTagValue(fldMd);
+            this.fieldTags[key] = tagVal;
+        }
+        if (tagVal != 0) {
+            builder.SetMetadata(loadOrStoreInst, this.tbaaKindId, tagVal);
+        }
+    }
+
     /// <summary>Tags a load/store of the thread's CoreEhTls block.</summary>
     public void AttachEhTls(LlvmBuilder builder, nint loadOrStoreInst) {
         if (this.enabled && builder != null && loadOrStoreInst != 0 && this.tagEh != 0) {
@@ -168,6 +235,73 @@ public class TbaaBuilder {
     public void AttachArrLen(LlvmBuilder builder, nint loadInst) {
         if (this.enabled && builder != null && loadInst != 0 && this.tagArrLen != 0) {
             builder.SetMetadata(loadInst, this.tbaaKindId, this.tagArrLen);
+        }
+    }
+
+    private nint GetScalarNodeForType(int typeId, out int bucket) {
+        SemaType ti = this.types.GetType(typeId);
+        switch (ti.Kind) {
+            case TypeKind.Bool:
+                bucket = 1;
+                return this.mdBool;
+            case TypeKind.I8:
+            case TypeKind.U8:
+                bucket = 2;
+                return this.mdChar;
+            case TypeKind.I16:
+            case TypeKind.U16:
+                bucket = 3;
+                return this.mdI16;
+            case TypeKind.Char:
+            case TypeKind.I32:
+            case TypeKind.U32:
+            case TypeKind.Enum:
+                bucket = 4;
+                return this.mdI32;
+            case TypeKind.I64:
+            case TypeKind.U64:
+            case TypeKind.NInt:
+            case TypeKind.NUInt:
+                bucket = 5;
+                return this.mdI64;
+            case TypeKind.F32:
+                bucket = 6;
+                return this.mdF32;
+            case TypeKind.F64:
+                bucket = 7;
+                return this.mdF64;
+            case TypeKind.String:
+                bucket = 8;
+                return this.mdStr;
+            case TypeKind.Array:
+                bucket = 9;
+                return this.mdArr;
+            case TypeKind.Class:
+            case TypeKind.Interface:
+            case TypeKind.Object:
+            case TypeKind.Delegate:
+            case TypeKind.Func:
+            case TypeKind.GenericInst:
+                if (this.types.IsValueType(typeId)) {
+                    bucket = 0;
+                    return 0;
+                }
+                bucket = 10;
+                return this.mdRef;
+            case TypeKind.Nullable:
+                if (this.types.IsValueType(ti.ElemTypeId)) {
+                    bucket = 0;
+                    return 0;
+                }
+                bucket = 10;
+                return this.mdRef;
+            case TypeKind.Ptr:
+            case TypeKind.Ref:
+                bucket = 11;
+                return this.mdAnyPtr;
+            default:
+                bucket = 0;
+                return 0;
         }
     }
 
