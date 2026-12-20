@@ -1,19 +1,16 @@
 import { computed, ref, type ComputedRef, type Ref } from 'vue';
 import { useEventListener } from '@vueuse/core';
-import {
-  PORT_TYPE_META,
-  type AlignmentGuide,
-  type WorkflowGroup,
-  type WorkflowNode,
-  type WorkflowPort,
-  type ZanWorkflowGraph
+import type {
+  AlignmentGuide,
+  WorkflowGroup,
+  WorkflowNode,
+  WorkflowPort,
+  ZanWorkflowGraph
 } from './workflow-types';
 import {
-  DEFAULT_NODE_WIDTH,
   addEdgeSafe,
   canConnectPortTypes,
   computeCubicEdgePath,
-  estimateNodeHeight,
   getPortAnchor,
   screenToWorld,
   snapCoord
@@ -24,6 +21,13 @@ import {
   findSpliceableEdgeForNode,
   spliceNodeIntoEdge
 } from './workflow-interactions';
+import {
+  clampPopupPosition,
+  collectGroupChildOrigins,
+  findNodesInMarquee,
+  formatMarqueeStyle,
+  formatPortIncompatibilityReason
+} from './workflow-pointer-helpers';
 
 export interface QuickAddPopupState {
   screenX: number;
@@ -119,14 +123,7 @@ export function useWorkflowPointerInteraction(options: UseWorkflowPointerInterac
     return computeCubicEdgePath(wiring.value.startX, wiring.value.startY, wiring.value.curX, wiring.value.curY).d;
   });
 
-  const marqueeStyle = computed(() => {
-    if (!marquee.value) return {};
-    const x = Math.min(marquee.value.startX, marquee.value.curX);
-    const y = Math.min(marquee.value.startY, marquee.value.curY);
-    const w = Math.abs(marquee.value.curX - marquee.value.startX);
-    const h = Math.abs(marquee.value.curY - marquee.value.startY);
-    return { left: `${x}px`, top: `${y}px`, width: `${w}px`, height: `${h}px` };
-  });
+  const marqueeStyle = computed(() => formatMarqueeStyle(marquee.value));
 
   function isPortCompatibleTarget(node: WorkflowNode, port: WorkflowPort): boolean {
     if (!wiring.value) return false;
@@ -185,9 +182,9 @@ export function useWorkflowPointerInteraction(options: UseWorkflowPointerInterac
       selectedNodeIds.value = new Set();
       selectedEdgeId.value = '';
     }
+    const pos = clampPopupPosition(sx, sy, rect.width, rect.height, 180, 220);
     contextMenu.value = {
-      screenX: Math.min(sx, Math.max(20, rect.width - 180)),
-      screenY: Math.min(sy, Math.max(20, rect.height - 220)),
+      ...pos,
       worldX: wpt.x,
       worldY: wpt.y,
       targetKind,
@@ -203,16 +200,7 @@ export function useWorkflowPointerInteraction(options: UseWorkflowPointerInterac
     selectedEdgeId.value = '';
     const pt = getStageLocalPoint(ev);
     const wpt = screenToWorld(pt.x, pt.y, graph.value.viewport);
-    const childOrigins = new Map<string, { x: number; y: number }>();
-    if (mode === 'move') {
-      for (const n of graph.value.nodes) {
-        const cx = n.x + (n.w || DEFAULT_NODE_WIDTH) / 2;
-        const cy = n.y + estimateNodeHeight(n) / 2;
-        if (cx >= grp.x && cx <= grp.x + grp.w && cy >= grp.y && cy <= grp.y + grp.h) {
-          childOrigins.set(n.id, { x: n.x, y: n.y });
-        }
-      }
-    }
+    const childOrigins = mode === 'move' ? collectGroupChildOrigins(graph.value.nodes, grp) : new Map<string, { x: number; y: number }>();
     groupDrag.value = {
       groupId: grp.id,
       mode,
@@ -289,11 +277,8 @@ export function useWorkflowPointerInteraction(options: UseWorkflowPointerInterac
     hoveredPort.value = { nodeId: node.id, portId: port.id, dir };
     if (dir === 'in' && wiring.value && !isPortCompatibleTarget(node, port)) {
       const pt = getStageLocalPoint(ev);
-      const reason =
-        wiring.value.fromNode === node.id
-          ? '不能连接到同一节点'
-          : `${PORT_TYPE_META[wiring.value.fromType as keyof typeof PORT_TYPE_META]?.label || wiring.value.fromType} 不可接入 ${PORT_TYPE_META[port.dataType]?.label || port.dataType}`;
-      wireWarning.value = { screenX: pt.x + 14, screenY: pt.y - 12, text: reason };
+      const text = formatPortIncompatibilityReason(wiring.value.fromNode, wiring.value.fromType, node.id, port.dataType);
+      wireWarning.value = { screenX: pt.x + 14, screenY: pt.y - 12, text };
     }
   }
 
@@ -428,9 +413,9 @@ export function useWorkflowPointerInteraction(options: UseWorkflowPointerInterac
         const sx = ev.clientX - rect.left;
         const sy = ev.clientY - rect.top;
         if (sx >= 0 && sy >= 0 && sx <= rect.width && sy <= rect.height) {
+          const pos = clampPopupPosition(sx, sy, rect.width, rect.height, 230, 240);
           quickAddPopup.value = {
-            screenX: Math.min(sx, Math.max(20, rect.width - 230)),
-            screenY: Math.min(sy, Math.max(20, rect.height - 240)),
+            ...pos,
             worldX: draft.curX,
             worldY: draft.curY,
             fromNode: draft.fromNode,
@@ -442,21 +427,7 @@ export function useWorkflowPointerInteraction(options: UseWorkflowPointerInterac
       }
     }
     if (marquee.value) {
-      const x1 = Math.min(marquee.value.startX, marquee.value.curX);
-      const y1 = Math.min(marquee.value.startY, marquee.value.curY);
-      const x2 = Math.max(marquee.value.startX, marquee.value.curX);
-      const y2 = Math.max(marquee.value.startY, marquee.value.curY);
-      const w1 = screenToWorld(x1, y1, graph.value.viewport);
-      const w2 = screenToWorld(x2, y2, graph.value.viewport);
-      const hit = new Set<string>();
-      for (const n of graph.value.nodes) {
-        const nw = n.w || DEFAULT_NODE_WIDTH;
-        const nh = estimateNodeHeight(n);
-        if (n.x + nw >= w1.x && n.x <= w2.x && n.y + nh >= w1.y && n.y <= w2.y) {
-          hit.add(n.id);
-        }
-      }
-      selectedNodeIds.value = hit;
+      selectedNodeIds.value = findNodesInMarquee(graph.value.nodes, marquee.value, graph.value.viewport);
       marquee.value = null;
     }
     alignmentGuides.value = [];
