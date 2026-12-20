@@ -104,7 +104,7 @@ AI 工作循环收敛为：**改代码 → `zan check` → 应用 fix-it**。
 - 泛型参数 `T`；
 - `ref`/`out` 实参和 `params` 数组；
 - 数组元素的默认 null；
-- `stdlib` 与 `packages` 内部的未标注参数/字段仍按 oblivious 处理；`stdlib` 核心可能返回 null 的公开接口已标注 `T?`（`StreamReader.ReadLine`/`ReadLineAsync`、`Guid.Parse`/`NewV4`、`TimeZoneInfo.FromPosixString`/`FromTzData`、`PosixRule.Parse`、`PosixTransitionRule.Parse`、`DateTime.ParseDate`、`ProcessSpawn.Spawn*`、`ProfileSession.GetMetric`、`ServiceProvider.GetService`、`Convert.FromBase64String`、`ExclusiveFileWriter.CreateNew`、`AnonymousFileStage.TryWrite`、`WindowsFileStage.TryWrite`、`Buffer.*Hardware`、`NativeMemory.Sha*/Sm3*/Base64Encode`、`Marshal.PtrToString*`，钉 `diag_null_flow_stdlib_default`/`diag_null_flow_stdlib_strict`），其余签名持续渐进标注。
+- `stdlib` 与 `packages` 内部的未标注参数/字段仍按 oblivious 处理；`stdlib` 核心可能返回 null 的公开接口已标注 `T?`（`StreamReader.ReadLine`/`ReadLineAsync`、`Guid.Parse`/`NewV4`、`TimeZoneInfo.FromPosixString`/`FromTzData`、`PosixRule.Parse`、`PosixTransitionRule.Parse`、`DateTime.ParseDate`、`ProcessSpawn.Spawn*`、`ProfileSession.GetMetric`、`ServiceProvider.GetService`、`Convert.FromBase64String`、`ExclusiveFileWriter.CreateNew`、`AnonymousFileStage.TryWrite`、`WindowsFileStage.TryWrite`、`Buffer.*Hardware`、`NativeMemory.Sha*/Sm3*/Base64Encode`、`Marshal.PtrToString*`，钉 `diag_null_flow_stdlib_default`/`diag_null_flow_stdlib_strict`），Round 56–58 已补齐 `RandomNumberGenerator.GetBytes`、`TaskJoin.AttachCancellation`、`TaskCompletionSource.AttachCancellationToken`、`TimeZoneInfo.GetBuiltinPosixRule`、`StreamReader.TryTakeBufferedLine`、`Guid.Normalize` 及 `AttributeReader` 的 `T?` 注解（钉 `tests/conformance/stdlib_s8_nullability.{zan,out}`），其余签名持续渐进标注。
 
 ### 2.4 S9 无未定义行为（已落地）
 

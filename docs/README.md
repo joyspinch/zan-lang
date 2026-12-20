@@ -24,7 +24,7 @@
 
 | 提案 | 状态 | 是什么 |
 |---|---|---|
-| [`ZAN_STANDARD.md`](ZAN_STANDARD.md) | 主干已落地（持续补齐 P4/S14–S15 细节） | 生产级语言标准：AI 写、机器验（S1–S33 语义、诊断与验证契约） |
+| [`ZAN_STANDARD.md`](ZAN_STANDARD.md) | 主干已落地（P1/P2/P3/P5 与 P4 核心已落地，S8 标准库可空标注持续推进） | 生产级语言标准：AI 写、机器验（S1–S33 语义、诊断与验证契约） |
 | [`GUI_REFACTOR.md`](GUI_REFACTOR.md) | 主干已落地（存量渐进收口） | Zan.Gui 深度改造：类型化、唯一事实来源、巨石拆解与分包 |
 | [`UI_AOT_DESIGN.md`](UI_AOT_DESIGN.md) | 主干已落地（存量渐进迁移） | UI AOT 通道契约：`[HtmlView]`、`zan-gui-aot` 与 `.rodata` ZCSS 预索引 |
 | [`OBJECT_LAYOUT.md`](OBJECT_LAYOUT.md) | 已定案（对应 `B-ID238` 1.0 冻结核） | 全仓唯一二进制 ABI：8B 类头、8B/12B 串头、16B 数组头、`"ZCOF"` 协程帧、`swifterror` 异常 ABI |
