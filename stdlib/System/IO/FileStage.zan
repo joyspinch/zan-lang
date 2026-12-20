@@ -9,10 +9,12 @@ namespace System.IO;
 public class FileStage {
     private string path;
     private nint handle;
+    private nint original;
     private bool active;
 
     private FileStage(string path) {
         this.path = path;
+        this.original = -1;
         this.active = false;
     }
 
@@ -21,6 +23,10 @@ public class FileStage {
 #if WINDOWS || (LINUX && !ANDROID && (X86_64 || ARM64))
         FileStage stage = new FileStage(path);
         try {
+            if (destination != null) {
+                stage.original = FileStage.Open(destination);
+                if (stage.original == -1) { throw new FilePermissionException("Cannot pin replacement destination"); }
+            }
             PlatformNewFile.Write(path, data, destination, stage);
             return stage;
         } catch (Exception) {
@@ -37,8 +43,8 @@ public class FileStage {
 
     internal void ExpectSecurity(byte[] applied) { this.security = applied; }
 
-    private nint Open() {
-        nint name = Wide.Of(this.path);
+    private static nint Open(string path) {
+        nint name = Wide.Of(path);
         if (name == 0) { return -1; }
         // READ_CONTROL | FILE_READ_ATTRIBUTES, share all, OPEN_REPARSE_POINT.
         nint file = PlatformNewFile.Create(name, 0x20080U, 7, 0, 3, 0x200000, 0);
@@ -71,12 +77,12 @@ public class FileStage {
     [DllImport("crt", EntryPoint = "fcntl", Variadic = true)]
     private static extern int Control(int fd, int command);
 
-    private nint Open() {
+    private static nint Open(string path) {
         // O_PATH | O_CLOEXEC | O_NOFOLLOW. Never open a substituted FIFO for I/O.
 #if ARM64
-        return (nint)FileStage.OpenFile(this.path, 0x288000);
+        return (nint)FileStage.OpenFile(path, 0x288000);
 #else
-        return (nint)FileStage.OpenFile(this.path, 0x2A0000);
+        return (nint)FileStage.OpenFile(path, 0x2A0000);
 #endif
     }
 
@@ -95,7 +101,7 @@ public class FileStage {
 #if WINDOWS || (LINUX && !ANDROID && (X86_64 || ARM64))
     internal void Attach(nint created) {
 #if WINDOWS
-        this.handle = this.Open();
+        this.handle = FileStage.Open(this.path);
 #else
         // F_DUPFD_CLOEXEC retains the original inode and permits flistxattr.
         // The separate O_PATH lookup is only used to compare the name.
@@ -122,7 +128,7 @@ public class FileStage {
     public bool IsCurrent() {
 #if WINDOWS || (LINUX && !ANDROID && (X86_64 || ARM64))
         if (!this.active) { return false; }
-        nint current = this.Open();
+        nint current = FileStage.Open(this.path);
         if (current == -1) { return false; }
         try {
             if (!FileStage.Same(this.handle, current)) { return false; }
@@ -140,6 +146,23 @@ public class FileStage {
 #endif
     }
 
+#if WINDOWS || (LINUX && !ANDROID && (X86_64 || ARM64))
+    // Call immediately before rename. Keep the ID pinned through the version
+    // and permission checks, then release it because Windows may block rename.
+    // This single-use check cannot make the following rename conditional.
+    public bool ConfirmReplacement(string destination) {
+        if (this.original == -1 || destination == null || destination == "" || !this.IsCurrent()) { return false; }
+        nint current = FileStage.Open(destination);
+        if (current == -1) { return false; }
+        try { return FileStage.Same(this.original, current); }
+        finally {
+            FileStage.Release(current);
+            FileStage.Release(this.original);
+            this.original = -1;
+        }
+    }
+#endif
+
 #if LINUX && !ANDROID && (X86_64 || ARM64)
     // Apply permissions through the original descriptor. A path opened again
     // here could belong to an unrelated file after the caller's last check.
@@ -148,7 +171,8 @@ public class FileStage {
             throw new ArgumentException("Invalid replacement destination");
         }
         if (!this.IsCurrent()) { return false; }
-        LinuxReplacement next = LinuxReplacement.PreparePinned((int)this.handle, destination, this.permissions);
+        LinuxReplacement next = LinuxReplacement.PreparePinned((int)this.handle, destination, this.permissions,
+            (int)this.original);
         if (next == null) { return false; }
         this.permissions = next;
         return this.IsCurrent();
@@ -157,6 +181,10 @@ public class FileStage {
 
     public void Close() {
 #if WINDOWS || (LINUX && !ANDROID && (X86_64 || ARM64))
+        if (this.original != -1) {
+            FileStage.Release(this.original);
+            this.original = -1;
+        }
         if (this.active) {
             this.active = false;
             FileStage.Release(this.handle);
