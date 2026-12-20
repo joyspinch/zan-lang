@@ -7,11 +7,19 @@ import {
   type RowSelectableRule
 } from '../protocol-normalizer';
 import {
-  NAVIGATE_ACTION_PREFIX,
+  buildActionDownloadUrl,
+  buildLeftPanelEffectiveItem,
+  resolveActionLayerDefaults,
+  resolveActionMode,
+  type ShellActionMode
+} from './action-dispatcher-helpers';
+import {
   buildNavigateParams,
   normalizeNavigateTarget,
   resolveServerMenuRowRequirement
 } from './useZanContextMenu';
+
+export { resolveActionMode, type ShellActionMode };
 
 const GeneralForm = defineAsyncComponent(() => import('../forms/GeneralForm.vue'));
 const ConfirmActionModal = defineAsyncComponent(() => import('../forms/ConfirmActionModal.vue'));
@@ -19,8 +27,6 @@ const DetailDrawer = defineAsyncComponent(() => import('../forms/DetailDrawer.vu
 const IframeModal = defineAsyncComponent(() => import('../forms/IframeModal.vue'));
 const SubTableModal = defineAsyncComponent(() => import('../forms/SubTableModal.vue'));
 const PickerModal = defineAsyncComponent(() => import('../forms/PickerModal.vue'));
-
-export type ShellActionMode = 'confirm' | 'detail' | 'iframe' | 'navigate' | 'picker' | 'download' | 'switchtab' | 'form';
 
 export interface UseZanActionDispatcherOptions {
   openNaiveLayer: (options: any) => any;
@@ -42,41 +48,6 @@ export interface UseZanActionDispatcherOptions {
   leftPanelSelectedValue: Ref<string | number | null>;
   refreshAfterAction: () => void;
   onSwitchTab?: (targetTab: string, nextParams: Record<string, any>) => void;
-}
-
-export function resolveActionMode(action: string, item: any = {}): ShellActionMode {
-  const explicitMode = String(item?.mode || item?.Mode || '').trim().toLowerCase();
-  if (
-    explicitMode === 'confirm' ||
-    explicitMode === 'detail' ||
-    explicitMode === 'iframe' ||
-    explicitMode === 'navigate' ||
-    explicitMode === 'picker' ||
-    explicitMode === 'download' ||
-    explicitMode === 'switchtab' ||
-    explicitMode === 'form'
-  ) {
-    return explicitMode;
-  }
-
-  const normalizedAction = String(action || item?.Action || '').trim().toLowerCase();
-  if (normalizedAction.startsWith(NAVIGATE_ACTION_PREFIX)) return 'navigate';
-  if (normalizedAction === 'switchtab') return 'switchtab';
-  if (
-    normalizedAction === 'delete' ||
-    normalizedAction === 'deleteform' ||
-    normalizedAction === 'confirm' ||
-    normalizedAction === 'batchconfirm'
-  ) {
-    return 'confirm';
-  }
-  if (normalizedAction === 'detail' || normalizedAction === 'detailform' || normalizedAction === 'view') {
-    return 'detail';
-  }
-  if (normalizedAction === 'iframe') return 'iframe';
-  if (normalizedAction === 'picker') return 'picker';
-  if (normalizedAction === 'download') return 'download';
-  return 'form';
 }
 
 export function useZanActionDispatcher(options: UseZanActionDispatcherOptions) {
@@ -124,13 +95,12 @@ export function useZanActionDispatcher(options: UseZanActionDispatcherOptions) {
       if (!rawTarget) return;
       const baseUrl = resolveCrudActionUrl(options.getActiveApiObj(), rawTarget);
       const navParams = item.argsTemplate ? buildNavigateParams(item, selectedRows) : {};
-      const query = new URLSearchParams();
-      Object.entries({ ...options.getContextParams(), ...options.params, ...navParams, ...(item.payload || {}) }).forEach(([k, v]) => {
-        if (v !== undefined && v !== null && String(v).trim() !== '') {
-          query.set(k, String(v));
-        }
+      const finalUrl = buildActionDownloadUrl(baseUrl, {
+        ...options.getContextParams(),
+        ...options.params,
+        ...navParams,
+        ...(item.payload || {})
       });
-      const finalUrl = query.toString() ? `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}${query.toString()}` : baseUrl;
       downloadUrlInPlace(finalUrl);
       return;
     }
@@ -176,25 +146,12 @@ export function useZanActionDispatcher(options: UseZanActionDispatcherOptions) {
     }
 
     const normalizedAction = action || item.Action || 'Edit';
-    const effectiveItem =
-      options.leftPanel.value &&
-      options.leftPanelSelectedValue.value !== null &&
-      options.leftPanelSelectedValue.value !== '' &&
-      source === 'table'
-        ? {
-            ...item,
-            payload: {
-              ...(options.leftPanel.value.paramField
-                ? { [options.leftPanel.value.paramField]: options.leftPanelSelectedValue.value }
-                : {}),
-              ...(options.leftPanel.value.defaultPayloadField
-                ? { [options.leftPanel.value.defaultPayloadField]: options.leftPanelSelectedValue.value }
-                : {}),
-              deptId: options.leftPanelSelectedValue.value,
-              ...(item.payload && typeof item.payload === 'object' ? item.payload : {})
-            }
-          }
-        : item;
+    const effectiveItem = buildLeftPanelEffectiveItem(
+      item,
+      options.leftPanel.value,
+      options.leftPanelSelectedValue.value,
+      source
+    );
 
     const component =
       mode === 'confirm'
@@ -207,17 +164,7 @@ export function useZanActionDispatcher(options: UseZanActionDispatcherOptions) {
               ? PickerModal
               : GeneralForm;
     const title = item.Name || normalizedAction;
-    const defaultWidth =
-      mode === 'confirm' ? '520px' : mode === 'iframe' ? '960px' : mode === 'picker' ? '860px' : '760px';
-    const defaultHeight = mode === 'iframe' ? '640px' : mode === 'picker' ? '620px' : 'auto';
-    const width = item.Width || item.width || layerConfig.width || layerConfig.Width || defaultWidth;
-    const height = item.Height || item.height || layerConfig.height || layerConfig.Height || defaultHeight;
-    const allowMaxMin =
-      layerConfig.maxmin !== undefined
-        ? Boolean(layerConfig.maxmin)
-        : layerConfig.Maxmin !== undefined
-          ? Boolean(layerConfig.Maxmin)
-          : mode !== 'confirm';
+    const layer = resolveActionLayerDefaults(mode, item, layerConfig);
 
     options.openNaiveLayer({
       title,
@@ -236,15 +183,15 @@ export function useZanActionDispatcher(options: UseZanActionDispatcherOptions) {
         data: effectiveItem,
         onRefresh: options.refreshAfterAction
       },
-      area: [width, height],
-      maxmin: allowMaxMin,
-      resize: layerConfig.resize !== false && layerConfig.Resize !== false,
-      shade: layerConfig.shade !== false && layerConfig.Shade !== false,
-      shadeClose: layerConfig.shadeClose === true || layerConfig.ShadeClose === true,
-      anim: layerConfig.anim ?? layerConfig.Anim ?? 5,
-      move: !(layerConfig.fixed === true || layerConfig.Fixed === true),
-      offset: layerConfig.offset || layerConfig.Offset,
-      closeBtn: layerConfig.showCloseButton !== false && layerConfig.ShowCloseButton !== false,
+      area: [layer.width, layer.height],
+      maxmin: layer.maxmin,
+      resize: layer.resize,
+      shade: layer.shade,
+      shadeClose: layer.shadeClose,
+      anim: layer.anim,
+      move: layer.move,
+      offset: layer.offset,
+      closeBtn: layer.closeBtn,
       onErrorContext: {
         action: normalizedAction,
         item: effectiveItem,
