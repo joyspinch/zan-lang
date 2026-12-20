@@ -1,4 +1,4 @@
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch, type ComputedRef, type Ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch, type ComputedRef, type Ref } from 'vue';
 import type { SortModelItem } from 'zan-grid';
 import { getListAsync, listConfAsync } from '@/service/api/common';
 import { createPageQuery } from '../page-query';
@@ -13,6 +13,13 @@ import {
   type SummaryCardItem
 } from '../protocol-normalizer';
 import { appendApiPath, getTabField, getTabIndex, resolveTabMode } from './useZanTableTabs';
+import {
+  buildListRequestParams,
+  computeDefaultHiddenFields,
+  extractListResponseData,
+  extractSharedFilterParams,
+  resolveListErrorMessage
+} from './table-data-helpers';
 
 export interface ZanTableConfState {
   showPages: boolean;
@@ -181,17 +188,13 @@ export function useZanTableData(options: UseZanTableDataOptions) {
     const apiObj = activeApiObj.value || getApiObjRoot();
     if (!apiObj || isUnmounted.value) return;
     if (leftPanel.value && leftPanelSelectedValue.value == null) return;
-    const data: Record<string, any> = {
-      ...getContextParams(),
-      page: currentPage.value,
-      pageSize: conf.pageSize,
-      ...params,
-      ...getTableParams()
-    };
-    for (const [key, value] of Object.entries(data)) {
-      if (value === 'NaN') data[key] = undefined;
-      else if (Array.isArray(value)) data[key] = value.join(',');
-    }
+    const data = buildListRequestParams(
+      getContextParams(),
+      currentPage.value,
+      conf.pageSize,
+      params,
+      getTableParams()
+    );
     return readPage({ apiObj, data }, force);
   }
 
@@ -213,16 +216,14 @@ export function useZanTableData(options: UseZanTableDataOptions) {
       if (read.signal.aborted) return;
       if (res?.error) throw res.error;
       const responseData = res?.data ?? {};
-      const data = Array.isArray(responseData)
-        ? responseData
-        : responseData.data ?? responseData.Data ?? responseData.rows ?? responseData.items ?? [];
+      const { rows: data, total: nextTotal } = extractListResponseData(responseData);
 
       listError.value = '';
       refreshError.value = '';
       displayedKey = read.key;
       filteredResult.value = resettableFields.value.some(field => input.data[field] != null && input.data[field] !== '');
       syncRows(data);
-      total.value = responseData.total ?? responseData.Count ?? responseData.count ?? data.length;
+      total.value = nextTotal;
       if (Array.isArray(responseData.summary) || Array.isArray(responseData.Summary)) {
         summaryCards.value = normalizeSummaryCards(responseData.summary ?? responseData.Summary);
       }
@@ -234,7 +235,7 @@ export function useZanTableData(options: UseZanTableDataOptions) {
       onDataReload(data);
     } catch (error: any) {
       if (read.signal.aborted || error?.code === 'ERR_CANCELED') return;
-      const reason = error?.response?.data?.msg || error?.message || '请检查网络后重试';
+      const reason = resolveListErrorMessage(error);
       if (displayedKey === read.key) {
         refreshError.value = reason;
       } else {
@@ -298,12 +299,10 @@ export function useZanTableData(options: UseZanTableDataOptions) {
     formItems.value = normalized.filters;
     rightFormItems.value = normalized.filterRight;
     columnConfigs.value = normalized.columns;
-    const preset = columnPresets.value[0];
-    const fields = new Set(preset?.fields);
-    defaultHiddenFields.value = new Set(
-      preset
-        ? normalized.columns.map(column => column.field || column.prop).filter(field => !fields.has(field))
-        : normalized.hiddenFields
+    defaultHiddenFields.value = computeDefaultHiddenFields(
+      normalized.columns,
+      columnPresets.value,
+      normalized.hiddenFields
     );
 
     if (!isPageTabs.value && tabs.value.length > 0) {
@@ -382,13 +381,7 @@ export function useZanTableData(options: UseZanTableDataOptions) {
     syncRows([]);
     total.value = 0;
 
-    const sharedSet = new Set(conf.sharedFilterFields || []);
-    const preserved: Record<string, any> = {};
-    sharedSet.forEach(k => {
-      if (params[k] !== undefined && params[k] !== null && params[k] !== '') {
-        preserved[k] = params[k];
-      }
-    });
+    const preserved = extractSharedFilterParams(params, conf.sharedFilterFields);
     Object.keys(params).forEach(key => {
       params[key] = undefined;
     });
