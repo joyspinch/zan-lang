@@ -15,12 +15,15 @@ import {
   type TablePreferences
 } from '../table-preferences';
 import type { ColumnPresetItem } from '../protocol-normalizer';
+import {
+  applyColumnPin,
+  applyVisibleColumnSet,
+  buildColumnChooserOptions,
+  resolveActiveColumnPresetKey,
+  type ColumnChooserOption
+} from './table-preferences-helpers';
 
-export interface ColumnChooserOption {
-  field: string;
-  pinned?: 'left' | 'right';
-  label: string;
-}
+export { type ColumnChooserOption };
 
 export interface UseZanTablePreferencesOptions {
   buildColumns: ComputedRef<ColumnDef[]>;
@@ -49,16 +52,9 @@ export function useZanTablePreferences(options: UseZanTablePreferencesOptions) {
   const columnLabels = computed(
     () => new Map(options.buildColumns.value.map(column => [column.field, column.header || column.field]))
   );
-  const columnOptions = computed<ColumnChooserOption[]>(() => {
-    const search = columnSearch.value.trim().toLowerCase();
-    return view.value.layout
-      .map(({ field, pinned }) => ({
-        field,
-        pinned,
-        label: columnLabels.value.get(field) || field
-      }))
-      .filter(item => !search || `${item.label} ${item.field}`.toLowerCase().includes(search));
-  });
+  const columnOptions = computed<ColumnChooserOption[]>(() =>
+    buildColumnChooserOptions(view.value.layout, columnLabels.value, columnSearch.value)
+  );
   const matchingDataFields = computed(() =>
     columnOptions.value.map(item => item.field).filter(field => field !== actionField)
   );
@@ -67,12 +63,9 @@ export function useZanTablePreferences(options: UseZanTablePreferencesOptions) {
   const lastVisibleField = computed(() =>
     visibleDataFields.value.length === 1 ? visibleDataFields.value[0] : undefined
   );
-  const activeColumnPreset = computed(() => {
-    const visible = new Set(visibleDataFields.value);
-    return options.columnPresets.value.find(
-      preset => preset.fields.length === visible.size && preset.fields.every(f => visible.has(f))
-    )?.key;
-  });
+  const activeColumnPreset = computed(() =>
+    resolveActiveColumnPresetKey(options.columnPresets.value, visibleDataFields.value)
+  );
 
   function loadPreferences(api: string) {
     accountKey.value = '';
@@ -119,8 +112,7 @@ export function useZanTablePreferences(options: UseZanTablePreferencesOptions) {
   }
 
   function setVisibleColumns(values: (string | number)[]) {
-    const visible = new Set(values);
-    handleLayoutChange(view.value.layout.map(item => ({ ...item, hide: !visible.has(item.field) })));
+    handleLayoutChange(applyVisibleColumnSet(view.value.layout, values));
   }
 
   function showMatchingColumns() {
@@ -132,8 +124,7 @@ export function useZanTablePreferences(options: UseZanTablePreferencesOptions) {
   }
 
   function pinColumn(field: string, value: string) {
-    const pinned = value === 'left' || value === 'right' ? value : undefined;
-    handleLayoutChange(view.value.layout.map(item => (item.field === field ? { ...item, pinned } : item)));
+    handleLayoutChange(applyColumnPin(view.value.layout, field, value));
   }
 
   function applyColumnPreset(presetKey: string) {
