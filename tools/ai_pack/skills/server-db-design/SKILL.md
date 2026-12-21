@@ -1,6 +1,6 @@
 ---
 name: server-db-design
-description: 服务端 DB 专属数据层细则——索引选择、两段式分页与深翻页、JOIN 的代价、慢查询治理、缓存旁路写法。优化慢查询、建索引、写分页/列表接口，或讨论 buffer pool/覆盖索引/limit 深翻页/缓存一致性时使用；通用数据建模见 data-modeling。 仓库内有同名项目级版本，会自动优先。
+description: 服务端 DB 专属数据层细则——索引选择、两段式分页与深翻页、JOIN 的代价、慢查询治理、缓存旁路写法。优化慢查询、建索引、写分页/列表接口，或讨论 buffer pool/覆盖索引/limit 深翻页/缓存一致性时使用；通用数据建模见 data-modeling。
 ---
 
 # 服务端 DB 专属数据层细则
@@ -34,11 +34,13 @@ description: 服务端 DB 专属数据层细则——索引选择、两段式分
 - 边界：这不是"拉全表到内存再聚合"——等值过滤、排序、LIMIT 必须留在 SQL
   （有索引支撑的），内存只做拼装+格式化。
 
-## 二、分页与深翻页
+## 二、分页与深翻页（`ToPageAuto` 三段式落地定式）
 
-- 两段式：第一遍只查 id 列（排序+分页），第二遍按 id 取全列，内存保持原序。
-- 深页码（超过总页一半）反向取再反转集合，避免 `LIMIT 100000,20` 的扫过式代价。
-- COUNT 只数索引列，不数 `*`。
+- 列表分页优先调用 `SelectQuery<T>.ToPageAuto(page, pageSize)` / `ToPageAutoAsync`：
+  1. **索引列计数**：计数统一走 `CountPk()`（单主键生成 `COUNT(pk)` 走主键/二级索引覆盖扫描，不数 `*`）。
+  2. **过半深页自动反向**：当 `offset > total / 2` 且存在显式 `ORDER BY` 时，自动翻转排序方向扫尾部短窗口并在内存原地反转结果集，消除 `LIMIT 100000, 20` 的深偏移扫表退化。
+  3. **两段式主键延迟关联**：单主键且未显式收窄投影列时，第一段仅查主键列（覆盖索引定位 ID 页），第二段 `WHERE pk IN (...)` 回表取整行并在内存按首段 ID 顺序还原。
+- **类型化字段选择器与批量 `CASE WHEN` 更新**：单列条件过滤优先用编译期静态降级的 `WherePk(id)`、`WhereEq(x => x.col, val)`、`WhereGt`/`WhereGe`/`WhereLt`/`WhereLe`/`WhereIn`（零反射直推物理列名并参数化，避免 `Update`/`Delete` 上黑盒 bool-lambda 的候选行物化）；多行异值批量更新统一用 `UpdateBatchCase(entities, "col1,col2")` 单条 `CASE pk WHEN ? THEN ? END` 收口，禁止循环逐条 `UPDATE`；`is_delete` 软删过滤与 `create_at`/`update_at` 时间戳由 `Meta.Seal()` 预计算槽位并在 `BaseRepository<T>` 统一收口。
 
 ## 三、索引与行宽
 
@@ -107,11 +109,12 @@ description: 服务端 DB 专属数据层细则——索引选择、两段式分
   是黑盒无法还原 SQL 文本，Zan.Data 按「候选行物化 → 内存谓词过滤 →
   命中主键 WhereIn/复合元组/SQLite rowid 下推」执行——语义正确但整表
   扫描且有 2000 参数上限。批量清扫/整表级更新**禁止** bool lambda，用
-  显式列谓词下推：`q.inner.W("ts < ?"); q.inner.Pl(cut);`。
+  显式列谓词下推：`q.inner.W("ts < ?"); q.inner.Pl(cut);`
+  （参 MetricsStore.Sweep）。
 - `await` 挂在 `async void` 方法上是火后不理：包装异步库调用的 facade
   方法签名必须 `async bool`/`async int`（调方才真正等得到完成）；
   `async void` 只留给事件/停机钩子出口。最小复现：扩展方法体内
-  `await` 异步建表，调用方看似完成实则未跑（某入库 facade 曾在
+  `await` 异步建表，调用方看似完成实则未跑（MetricsStore.Start 曾在
   建表完成前还池）。
 
 ## 十、RR 事务中的幂等重放
