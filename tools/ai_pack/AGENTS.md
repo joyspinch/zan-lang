@@ -131,32 +131,32 @@ Windows and controls come from the standard library's GUI components (designer
 `.html` + code-behind, or the immediate-mode loop — `zan_example("gui-window")`
 shows both). Do not hand-draw widgets, do not roll your own event loop.
 
-## 6. Server projects: routes and permissions are attributes
+## 6. Server projects: convention isomorphism and single-source attributes
 
-The `server-mvc` template generates its route table at compile time from
-attributes — there is no wiring file to maintain:
+Server projects project URLs directly from the domain directory/namespace,
+controller name (stripping any `Controller` suffix) and action name at compile
+time — there is no route wiring table to maintain, and redundant `[Route]`
+templates that merely repeat the convention path should be omitted:
 
 ```zan
-[Route("api/[controller]/[action]")]          // class-level prefix
+// Namespace/directory projects /api/orders/<action> automatically
 [Custom(Authorization = CustomAuthorization.ApiAuth)]   // class-level default
-class Orders : ApiController {
-    [HttpPost]
-    [Description("下单")]
-    async void Create() { … }                 // POST /api/orders/create
+public class OrdersController : ApiController {
+    [Api("POST", "下单", Lock = "user", Tx = true)]
+    public async void Create() { … }                    // POST /api/orders/create
 
-    [HttpGet]
-    [Custom(Authorization = CustomAuthorization.None)]   // method overrides class
-    void Public() { … }
+    [Api("GET", "公开状态", Auth = CustomAuthorization.None)]
+    public void Public() { … }                          // GET /api/orders/public
 }
 ```
 
-`CustomAuthorization` is the whole auth gate: `None` (public), `Auth` (optional
-sign-in), `Login` (must be signed in), `Grant` (signed in **and** granted this
-action), `ApiAuth` (same as Grant, for token callers). Grants live in the
-permission tables, not in `if` statements inside handlers. Keep the template's
-layout (`src/Controller`, `src/Model`, `src/Dao`, `src/Feature`,
-`src/Framework`, `views/`, `config/app.json`) rather than inventing your own —
-and read `zan_example("server-mvc")` before the first endpoint.
+`[Api(...)]` consolidates HTTP verb, title, menu, RBAC `Perm`, `Auth`, request
+`Lock`, `ApiMax` and `Tx` in one declaration (split `[Http*]` + `[Custom]` +
+`[Description]` attributes remain supported). `CustomAuthorization` is the auth
+gate: `None` (public), `Auth` (optional sign-in), `Login` (signed in), `Grant`
+(signed in **and** granted this action), `ApiAuth` (token callers). Never
+hardcode route/table guesses — inspect live project structure and verify with
+`zan_route_lookup`, `zan_orm_lookup`, `zan_api_search` and `zan_example`.
 
 ## 7. Keep the project clean
 
@@ -169,18 +169,26 @@ Report the command you ran and its outcome. Distinguish "compiled" from
 "tested" from "assumed". If something is unverified, say so — an unflagged
 assumption costs more than an admitted gap.
 
-## 9. Porting from another language: copy the behavior, not the idiom
+## 9. High-efficiency encapsulation & porting: keep behavior, strip ceremony
 
-Reimplementing a program originally written in C#, JS, Python, aardio …? The
-original source is a *behavioral specification* — what it does, in what order,
-with which edge cases — not an implementation template. User-visible behavior
-is 1:1; the code underneath is 100% Zan:
+Across GUI, games, 3D modeling, data layers, SDKs and servers, Zan favors
+high-efficiency encapsulation — 1-hop directory/type/state isomorphism,
+single-source compile-time derivation, base-class safety invariants, flat data
+layouts and tiered state placement:
 
-* Look the capability up before hand-rolling it (`zan_api_search`,
-  `zan_example`): collections, string APIs, HTTP, crypto, threads and
-  `async`/`await` already exist. A hand-rolled loop where a stdlib call belongs
-  is the old language's idiom wearing Zan syntax — slower and buggier.
-* Data shapes follow Zan conventions: typed classes with explicit fields, not
-  string-assembled records or dynamic property bags.
+* Look the capability up dynamically (`zan_api_search`, `zan_example`,
+  `zan_route_lookup`, `zan_orm_lookup`) rather than hardcoding parallel lists
+  or hand-rolling stdlib functionality.
+* Strip academic/enterprise ceremony in new code and ports alike: keep external
+  wire contracts, field names, error codes and user-visible behavior 1:1, but
+  flatten single-implementation `IXxx` / `*Provider` / `*Adapter` wrappers,
+  unvalidated `*Builder` / `*Factory` chains, pass-through `Service` /
+  `Presenter` / empty repository shells, `DTO` / `Mapper` copy chains,
+  in-process command buses, and stuttering codegen wrappers (`*ApisApi*` or 1–2
+  field `*Request` / `*Response` shells) into direct Zan calls, scalar
+  parameters and narrow typed models.
+* Data shapes follow Zan conventions: flat, fixed-width-first typed structures
+  with explicit fields and single-pass streaming boundaries, not dynamic
+  property bags or multi-layer object copies.
 * If a Zan equivalent genuinely does not exist, record the gap — don't bury a
-  private imitation of the old language's runtime in the codebase.
+  private imitation of another language's runtime in the codebase.

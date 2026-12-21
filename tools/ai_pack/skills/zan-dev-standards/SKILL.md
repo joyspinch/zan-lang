@@ -6,9 +6,10 @@ description: Zan 开发规范总纲——开发工作流闭环、代码规范（
 # Zan 开发规范总纲
 
 定位：给 AI 的可落地标准。每条规则都是"动作 + 为什么"，不含项目流水。
-领域细则：GUI 排版见 gui-design；游戏帧循环见 game-dev；服务端架构见
-server-dev-standards；数据建模见 data-modeling；SQL 细则见 server-db-design；
-版本提交/任务台账/会话卫生见 zan-workflow。
+领域细则：GUI 排版见 `gui-design`；游戏帧循环见 `game-dev`；服务端架构见
+`server-dev-standards`；数据建模见 `data-modeling`；SQL 细则见
+`server-db-design`；编译器内部契约见 `zan-compiler-internals`；
+版本提交/任务台账/会话卫生见 `zan-workflow`。
 
 ## 一、开发工作流（固定闭环）
 
@@ -18,9 +19,9 @@ server-dev-standards；数据建模见 data-modeling；SQL 细则见 server-db-d
    查到签名再落笔，禁止凭印象造接口。
 3. **编译-运行-验证**：`zanc <file.zan> --auto-stdlib -o out` 后必须运行
    并观察输出；"编译过了"不是完成标准。
-4. 应用测试使用项目的验证入口。选能直接观察改动的用例，核对输入、输出和失败分支。
-5. 疑似编译器或运行时缺陷，保留最小复现、SDK 版本、目标平台与诊断。能维护工具链时修根因并补回归。
-6. 包依赖见 `zan-development`。包源码和回归在对应开发仓维护，应用的 `.zan-packages/` 由包管理器安装。改公共 API 前查消费方，覆盖受影响的示例与模板。
+4. 主仓编译器、运行时和标准库行为修改补 `tests/conformance/` 回归。默认构建只需主仓源码。已有 `zanc` 独立输出可并行，共享构建用 `scripts/build.ps1`，Windows 上完整 SDK 须加 `-Sdk`。
+5. 编辑循环用探针与编译判定。收口时单跑 `ctest --test-dir build -R "^case_<name>$"`，确认命中。一轮验证一次，整档只在用户点名或发布门槛运行。编译器缺陷走最小复现、根因修复、回归和自然写法。
+6. 包实现和包测试在独立仓维护。主仓 `packages/` 由 `tools/sdk_packages/zan.lock` 恢复。改公共 API 核对独立包、`templates/`、`examples/` 的消费者，按 `zan-sdk-agent` 选择包仓回归或 SDK 集成检查。
 7. 模板验证复用项目脚手架，核对占位符、入口、目标与文件重命名。跳过生成步骤会把未展开的模板误判为编译失败。
 
 8. **跨平台模板不固化开发机目标，实例配置以用户选择为准**：通用模板省略
@@ -42,7 +43,7 @@ server-dev-standards；数据建模见 data-modeling；SQL 细则见 server-db-d
     为什么：反斜杠在 POSIX 是合法文件名字符，Windows 金样会误报；双 fork 只等
     中间子进程会把最终 exec 失败误报成功。交叉编译与目标实机运行分开报告。
 11. **新增 cmake 脚本的循环用 `foreach(... RANGE ...)`，不要用 `for(... RANGE ...)`**：
-    工具链是 CMake 4.x 时，`for()` 在脚本模式下不再解析（报 "Flow control
+    本仓库工具链是 CMake 4.x，`for()` 在脚本模式下不再解析（报 "Flow control
     statements are not properly nested" 或 "Unknown CMake command for"），
     `foreach(RANGE)` 在各版本都能用。
     为什么：`for()` 的报错指向 `endforeach()`，看起来像"括号没配平"，实际是命令
@@ -74,7 +75,7 @@ server-dev-standards；数据建模见 data-modeling；SQL 细则见 server-db-d
 - 组件写法与同目录既有组件保持一致：命名、事件命名、state 管理同构。
 - 注释只写代码看不出来的约束与"为什么"；不复述代码、不写日期流水、
   不写"本轮修改了什么"。
-  ① **注释与文档中的引用必须客观真实**：引用的仓库路径必须在磁盘真实存在，严禁残留历史搬迁重构前的前朝路径（如 `stdlib/Gui`、`stdlib/Game`、`stdlib/System/Data/ZanDb`、`stdlib/System/Configuration`）；门禁脚本 `scripts/check_doc_refs.py` 全局核验；
+  ① **注释与文档中的引用必须客观真实**：引用的仓库路径必须在磁盘真实存在，严禁残留历史搬迁重构前的前朝路径（如已迁入 `packages/` 的旧标准库路径）；门禁脚本 `scripts/check_doc_refs.py` 全局核验；
   ② **严禁脑补虚假类型契约**：类型是类（class）还是结构体（struct）、方法是独立重载还是转发包装，必须以代码实现为准，禁止在注释中臆造“别名”、“同一个结构体”等与编译器类型系统冲突的谎言；
   ③ **Markdown 围栏与示例必须闭合且语法完备**：禁止留下空代码围栏、花括号不平衡或未闭合括号的伪代码片段，示例必须可读可理解；
   ④ **标准库与包的依赖方向单向受控**：`stdlib` 为基石核心，严禁反向 `using` 位于 `packages/` 下的可选包，避免破坏生成器子编译闭包与 `--no-packages` 纯净环境。
@@ -89,10 +90,10 @@ server-dev-standards；数据建模见 data-modeling；SQL 细则见 server-db-d
   ⑥ 网络与通讯协议热路径（WebSocket、Redis RESP、HTTP 流）全面采用 AVX2/SSE2 向量化与 NativeMemory 零堆分配加速：WebSocket 数据帧 4 字节掩码在广播构造 64/128/256 位宽掩码向量后通过 `Vector256.Xor` / `Vector128.Xor` 单指令处理 32/16 字节，非对齐尾部按 4 字节整数步进异或；Redis RESP 文本行协议与 WebSocket HTTP 握手终止符（`\r\n` / `\r\n\r\n`）采用带界限限制的 `MemoryExtensions.IndexOf`（AVX2 `Equals` + `ExtractMostSignificantBits` + `TrailingZeroCount`）实现单周期 32 字节跳跃定位，杜绝逐字节标量比对与越界脏读；缓冲区扩容与搬移严禁使用 `for` 循环逐字节赋值，统一调用直接对接 libc `memmove`/`memcpy` 的 `NativeMemory.Copy` 与 `NativeMemory.PutString`。
   ⑦ 清除早期编译器/运行时受限遗留绕行：时间戳直调 `DateTime.GetCurrentUnixMilliseconds()` / `Stopwatch.GetMilliseconds()`（禁 `[DllImport("crt")] time`）；字符串长度直用 `.Length`（禁 `strlen`，且二进制安全）；解析游标用 `ref int`（禁单元素 `List<int>` 装箱）；多字段缓存/限流表用强类型条目配 `Dictionary<K, V>` 并在满容时先清过期项再淘汰最旧（禁平行 `List` 线性扫描与满容全表 `Clear()` 惊群）；TLS 流读取直调 `TlsStream.RecvBytesAsync(buf, offset, count)` 零中间拷贝落盘；热路径可选集合（如过期连接/405 Allow 列表）惰性按需分配，避免常规成功路径空分配；协议缓冲与密钥流用紧凑 `byte[]` + `NativeMemory.Copy`（禁 `List<int>` 逐字节扩容）。
   ⑧ 协程入口、异步锁与协议边界铁律：入口返回前显式等待必要的任务。异步入口可直接 `await`，同步 `Main` 中的 `await` 会阻塞当前线程；无 `Dispose()` 生命周期的对象串行化异步调用用 `lock (this)` + `Queue<AsyncGate>`（禁无归属 `AsyncRwLock` 泄漏 OS `Mutex`）；`AsyncTlsStream` 连接在池归还回滚时禁止降级同步 IO；不受信任的长度头/压缩流/PBKDF2 迭代数必设上下界，只读 JSON 响应优先 `JsonDoc`（`FirstChild`/`NextSibling` 线性遍历）；详见 `references/coding-details.md`。
-- **杜绝手拼 JSON 字符串与手拼 SQL 拼接（严禁裸字符串拼接与简陋的 Replace 引号）**：
-  ① JSON 序列化一律使用标准库 `System.Json.JsonValue` 构建器（`PutStr/PutInt/PutDouble/PutBool/PutNull/PutJson` 与 `Append`），字符串成员经原生转义安全处理特殊字符（引号、反斜杠、控制字符 `\n`/`\r`/`\t`），杜绝因换行或引号破坏 JSON 报文语法；嵌套片段利用 `PutJson`/`AppendJson` 原生嵌入，禁止通过文本剪裁与字符串拼接嵌入；
-  ② 数据库非查询/查询/聚合操作一律使用参数化 API（`DbParams` 与 `?` 占位符），禁止手写拼接 `Quote` 单引号或裸拼接变量（如 `"WHERE slot=" + key`），杜绝 SQL 注入漏洞并复用数据库预编译执行计划；
-  ③ 实体持久化与业务数据访问优先使用原生 ORM 表达式与模型映射（`Select<T>` / `Insert<T>` / `Update<T>` / `Delete<T>` / `DbTable.Of`），通过 lambda 强类型表达式（如 `a => a.slot == slot`）或类型化查询链，由编译器与 ORM 生成层自动完成列名白名单核验、类型绑定与参数化，从架构根源上根除手写裸 SQL 字符串的脆弱性。
+- **杜绝手拼 JSON 字符串与手拼 SQL 拼接（严禁裸字符串拼接与简陋的引号替换）**：
+  ① JSON 编解码（`Zan.Json` 扩展包，注意 `stdlib` 内不可反向依赖包）按场景分层：输出热路径优先使用 `JsonWriter` 单遍流式直写（零中间 DOM 树分配），只读解析优先使用 `JsonDoc` 扁平索引；需树形动态改写的配置/存档/视图模型才用 `JsonValue`（覆盖已有键用 `Set`，首次建键才用 `Put*`，防止重复键），严禁手拼 JSON 文本；
+  ② 数据库查询/写入/聚合一律使用参数化 API 或上下文感知插值（`SqlInterpolation` / `DbParams`），禁止手拼单引号或裸拼接变量；
+  ③ 实体持久化优先使用类型化字段选择器与模型映射，由编译器在静态期校验列名并完成参数绑定，根除裸 SQL 脆弱性。
 - **安全策略变更后，用例要把"意图"显式写出来，而不是改基准迁就实现**。
   fail-closed 类策略（未声明授权的端点一律要求登录）落地时，原来"隐式公开"的
   端点会变成需要登录；此时正确修法是让用例/调用方**显式声明**公开（如
@@ -136,7 +137,14 @@ server-dev-standards；数据建模见 data-modeling；SQL 细则见 server-db-d
 - **Zan 里 `base` 是保留字**：不能当参数名（编译报 "expected ')'"）。
   坑出处：写分批解析时把参数起名 `base`。
 
-- **集合操作**。`new List<T>(capacity)` 预留容量，初始 `Count` 为零。用 `Remove(item)` 按值删除，`RemoveRange(index, count)` 批量删除，`Sort()` 或 `Sort(comparison)` 原地排序。`List<T>.Count` 和 `Dictionary<K,V>.Count` 都是属性。见[集合与语言细节](../zan-development/references/language-facts.md)。
+- **全栈高能效封装六大母定律（跨编译器 / GUI / 游戏 / 3D 建模 / 服务端 / 数据 / SDK 通用总纲）**：**同构直达，单源派生；基座兜底，非二不抽；边界直通，状态归位。** 封装以**能效比**（最少概念、最低跳转层数、最小运行期税消灭整类缺陷）为唯一标尺，规范只锁死架构不变式，具体签名与路由/表映射一律经编译器及语义索引实时查证，禁在文档和代码中维护硬编码平行清单：
+  ① **拓扑同构，一跳直达**：外部入口（URL / 窗口面板 / 游戏系统与资产 / CLI / SDK 业务域）↔ 物理目录与 `namespace` ↔ 主类型文件 ↔ 状态/存储真源保持 $O(1)$ 同构，一跳反查，零路由注册表、零 IoC 容器迷宫、零 `Common/Utils/Misc` 杂物间；
+  ② **单源声明，编译派生**：同一事实（类型结构、标记布局、接口契约、配表 schema、仿真规则）只写一次，校验、绑定、序列化、样式预索引、权限、文档与结构同步一律由编译器 AOT/MIR 降级或声明式引擎自动派生；
+  ③ **横切下沉，基座兜底**：资源确定性释放（ARC + `IDisposable` 门禁 + 顶层 `finally`）、UI 线程隔离（`[UiThreadOnly]`）、帧预算零分配（`[FrameHot]`）、插值防注入、可空流收窄、惰性租约、默认拒绝鉴权、异常脱敏与耗时记账全部焊死在编译器与基座，业务只写规则差异；
+  ④ **非二不抽，扁平门面**：无第二个真实生产实现禁预抽 `IXxx/*Provider/*Adapter/*Strategy`；无复杂分阶段状态校验禁单类造 `*Builder/*Factory`；禁无逻辑增量的空壳透传层（`Service/Presenter/空壳仓储`）与打断静态调用链的进程内消息总线；组件库、建模器与外部 SDK 按领域暴露扁平门面 + 标量形参直传，禁生成器重复词缀长类名与 1–2 字段一次性请求/响应空壳类；
+  ⑤ **边界直通，紧凑布局**：契合原生编译与 ARC 特性，I/O、UI 与渲染边界坚持只读零 DOM 扁平直读、输出单遍流式直写、连续缓冲与 SIMD 批处理，禁 `Entity→BO→DTO→VO` 多层同构拷贝与反射 `Mapper`；主记录、布局盒、游戏实体与 3D 网格坚持 4/8 字节定长扁平结构优先，大载荷按键拆分、边缘键控批量缝合；
+  ⑥ **状态归位，自愈并发**：瞬时高频态（悬停动画、帧内碰撞、限流/互斥槽位、打点）留纯内存定长槽位或原子变量，热数据受控同步缓存（多键窄指针收敛单一主键真源），不可丢事实落持久层；防抖、冷却、租约锁与缓存失效优先用“单调钟 + 绝对到期戳惰性自愈”或“代际版本号比对” $O(1)$ 同步完成，禁起后台轮询协程，禁跨 `await` 持 OS 互斥锁。
+- **集合操作与零分配字典遍历**。`new List<T>(capacity)` 预留容量，初始 `Count` 为零。只读遍历 `Dictionary<K,V>` 一律直写 `foreach (K k in dict)` 配合 `TryGetValue`（编译器直扫底层槽位，零堆分配），禁止只读路径调 `dict.Keys` 分配临时 `List<K>`；仅在遍历期增删该字典键时才取 `dict.Keys` 快照。列表批量剔除用读写双游标单遍紧缩加尾部截断，禁止循环内 `RemoveAt(i)` 触发 $O(N^2)$ 搬移。见[集合与语言细节](../zan-development/references/language-facts.md)。
 
 - **一条消息/一条记录有两个字段时，用实体不用 `List<string[]>`**：
   `List<string[]>` 就是"靠下标对齐的平行数组"——谁也不知道 `[0]` 是角色
@@ -176,32 +184,30 @@ server-dev-standards；数据建模见 data-modeling；SQL 细则见 server-db-d
   具体文件路径——一律不进 skill 正文。教训先问"换个项目还成立吗"，
   不成立就扔。
 - 被推翻的旧规则在同一提交里删除，skill 里不留"可能也对"的僵尸条目。
-
 - 单个 skill 控制在约 300 行内：逐坑细节、长流程挪 `references/` 子文件，
   正文只留决策规则；description ≤2 行、只写真实触发场景。
 - 机器专属内容（本机路径/尺寸/环境限制）写进项目文档或注释，永不进 skill。
 
 ## 六、避免制造垃圾（开发过程中的克制）
 
-- **不加没被要求的抽象**：接口/配置项/泛型参数只在出现第二个消费者时引入。
+- **拒绝全栈各领域的学院派套娃封装（非二不抽）**：接口/配置项/泛型参数只在出现第二个真实生产消费者时引入。无论是桌面窗口、游戏子系统、3D 参数化建模、数据层还是服务端与 SDK，常规初始化直用构造函数或对象初始化器，禁止为单类/单窗口/单模型配 `*Builder/*Factory/*Presenter` 空壳；禁止造 `Entity→DTO→VO` 同构搬运层与反射 `Mapper`；类库与外部 SDK 禁止保留生成器重复词缀长类名及仅装 1–2 个标量参数的请求/响应碎片文件。
 - **不写没人读的文档**：注释、README、说明段落服务于"下一个改代码的人"，
   营销词、空话、复述代码的段落删掉。
 - **不留一次性文件**：探针脚本用完删，日志/截图不进源码树，临时方案
   不"先这样"——临时方案没有转化计划就会变成永久垃圾。
 - **重复即信号**：同一段逻辑出现第二遍就必须收拢（基类/工具函数/常量），
-  第三遍就是债。跨包小工具（如空安全 Trim/StartsWith）优先入 stdlib/System/Text/TextUtil，
-  数学钳制统一使用 stdlib/System.Numerics/MathUtil.Clamp，杜绝各包重复手写 O(n) 循环与 null 检查。
+  第三遍就是债。跨包小工具（如空安全 Trim/StartsWith）优先入 `stdlib/System/Text/TextUtil.zan`，
+  数学钳制统一使用 `Math.Clamp`（`System.Numerics`），杜绝各包重复手写 O(n) 循环与 null 检查。
 - **超长单体文件与巨函数拆分（WC §17.4 与 partial 规范）**：
-  单文件超过 1200 行红线或单函数超过 300 行严重侵占人类与 AI 上下文。
-  优先使用语言原生 partial class 特性（public partial class X），
-  按关注点切分为 X.切面.zan（同包同命名空间）；
-  严格遵循原位迁移（纯搬家零逻辑改动、相对顺序保留、断言首尾行）；
-  新拆出文件全部控制在 ≤ 1200 行门禁内，配合自动化用例一次性收口验证。
+  新建文件硬门禁为 ≤ 3000 行、单函数 ≤ 400 行（见 WC §17.4，不再死卡旧的 1200 行红线）；
+  仅当文件职责混杂、演变为跨领域巨石单体时才拆分，完整内聚的编解码/算法文件不必为了凑行数硬切。
+  确需拆分时优先按功能拆细子命名空间，用组合或扩展隔离可选功能。类型内部按职责分片才使用 `partial class`（`public partial class X` + `X.切面.zan`），
+  严格遵循原位迁移（纯搬家零逻辑改动、相对顺序保留），配合自动化用例一次性收口验证。
 - **编译器 fail-loud 纪律与唯一汇聚点（反静默失效）**：
   严禁"无法求值或类型不合时静默返回默认值/null"——所有异常分支必须 fail-loud。
-  类型转换与约束检查必须收拢在唯一汇聚点（如 emit_lambda_typed 处理 async 委托发 E3104），
-  杜绝散落布防导致的漏网；强转 (T)x 引用下转与拆箱失败统一抛出 InvalidCastException，
-  不可在 try 外静默回退默认值；引用型 as 表达式必须补齐运行时动态检查，不合时选 null。
+  类型转换与约束检查必须收拢在唯一汇聚点（如 `emit_lambda_typed` 处理 async 委托发 E3104），
+  杜绝散落布防导致的漏网；强转 `(T)x` 引用下转与拆箱失败统一抛出 `InvalidCastException`，
+  不可在 try 外静默回退默认值；引用型 `as` 表达式必须补齐运行时动态检查，不合时选 null。
 - **依赖最小化**：新外部依赖要有不可替代的理由；能 stdlib 解决的
   不引入第三方。
 
@@ -227,13 +233,7 @@ server-dev-standards；数据建模见 data-modeling；SQL 细则见 server-db-d
 2. 有没有绕过编译器缺陷的写法？有没有该进基类/常量的重复？
 3. 截图/断言锚定 PID 与窗口了吗？判断基于探针还是基于"看了一眼"？
 4. 本次新踩的坑，值得沉淀吗？按第五节标准过一遍，不合格不写。
-5. 有没有制造垃圾？（无用抽象、没人读的文档、一次性文件、重复逻辑）
+5. 有没有制造垃圾与学院派套娃？（单实现空接口、无校验 `*Builder/*Factory`、空壳 `Service/DTO/Mapper`、SDK `*ApisApi*` 或单参 `*Request` 碎片类、一次性文件、重复逻辑）
 6. 本次引入或发现的旧写法，挂账了吗？（见第七节）
 7. 删了该删的吗？（临时探针、废弃产物、被推翻的规则）
 8. 新增或改动目录是否有单层平铺堆积（建议 ≤ 15 个独立文件）或 `Misc`/`Common`/`Helpers`/`Utils` 杂物间？
-
-- **共享源码验证先协调稳定窗口，不复制包与工具链**：公共包处于语法破损的
-  中间态时，向 owner 报精确文件和诊断，等其合拢后再编译；编译期间暂停该组
-  共享文件编辑。探针仍用当前工程的工具链与公共包，并遵守工程的共享构建闸。
-  原因：复制包/stdlib/编译器会制造漂移与重复构建，半改树又会让多个无关回归
-  反复假红。一次失败保留证据并协调，不重复排队赌时间窗口。

@@ -79,7 +79,8 @@ description: 用 Zan.Gui 标准控件设计、实现和评审桌面窗口、表�
 3. 页面核对浅色、深色和目标皮肤。共享样式按 `Skin.BuiltInNames()` 遍历，组合样式后验证 `StyleBox` 与实际控件。交付说明列出实测范围和仍需实机确认的项目。
 4. 动画改动分别检查起始、中间、稳定画面和减少动效。背景循环另测关闭、重新开启与切换皮肤。用真实操作或冻结时间复现，静态截图只能验证单帧。
 
-## 五、维护 Zan.Gui 本身
+## 五、高能效组件封装与维护 Zan.Gui 本身
 
+- **界面封装遵循一跳同构与非二不抽**：窗口/面板视觉分区与同名 `.html`/`.css` 资产、同名窗口/组件类型及强类型视图状态一一对齐，优先走 `[HtmlView]` 编译期绑定校验；横切职责（`[UiThreadOnly]` 隔离、脏区合并、DPI 换算、焦点恢复）统一由基座兜底，**禁止**为单一窗口搭建无业务增量的多层 `IPresenter / ViewModelAdapter / CommandBus` 空壳套娃，也禁止单层目录堆积数十个无关控件文件（按明确组件族划分子目录与子命名空间，具体签名经 `zan_api_search` 实时查证）。
 - 在 `Zan.Gui` 独立包仓修改 `src/Zan/Gui/` 和 `skins/`。`Core/Styling/` 提供尺寸、动效和主题，`skins/base.css` 提供基础规则。主仓 `packages/` 是按锁恢复的构建输入。
 - 在包仓执行 `python -B tests/run.py --list`，按 `<zan-gui>/tests/cases.json` 选择受影响用例。例如表单检查 `conformance_gui_formgroup`，状态检查见 [内置皮肤](references/skin-materials.md)。附册中的 `<zan-gui>` 表示该包仓根目录。旧案例名只用于定位场景，运行前核对当前清单。

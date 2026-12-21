@@ -44,7 +44,7 @@ git hooks（`core.hooksPath`，`cmake -B build` 自动配置）每次 commit/mer
 15. **测试产物收口**：一用例 = 一条 ctest = 一个 exe，只进 `build\cases\`；日志归 `build\test-out\`；清扫用 `scripts/clean_build.ps1`。— §15
 16. **多任务并行走调度器**：`scripts/sched.ps1 register/heartbeat/finish`，同题拒重、超限排队；裸 ctest 也自动排队。— §16
 17. **代码规范机器硬拦截**：增量提交由 pre-commit 自动机检（禁手写 `__` 标识符、禁 stdlib 反向依赖 packages、公开 API 统一 PascalCase、新建文件 ≤3000 行、单函数 ≤400 行、生产源码文件名与主类型同名、包目录与命名空间对齐，按增量检查）；独立包仓 `zan-packages-split/*` 通过 `scripts/setup_package_governance.py --apply` 挂载共享钩子 `scripts/hooks/pkg` 执行同一标准。— §17
-18. **按导入精确裁剪（严禁级联吞并）**：`using X;` 只加载声明精确 `namespace X;` 的文件，绝不隐式拉入 `X.Y` 后代命名空间或兄弟包；全库与后续所有封装按功能拆细子命名空间、用组合/扩展替代巨石 `partial class`，用到哪块才 `using` 哪块。— §18
+18. **全栈高能效封装与按导入精确裁剪**：`using X;` 只加载精确声明 `namespace X;` 的文件，绝不隐式拉入后代命名空间或兄弟包；跨 GUI/游戏/3D/数据/网络/SDK/服务端统一恪守六大母定律（同构直达、单源编译派生、基座兜底、非二不抽、边界零搬运、状态三级归位），严禁单实现空接口、无校验 `*Builder/*Factory`、空壳透传层、`DTO/Mapper` 多层拷贝链及生成器重复词缀长名与单参请求/响应碎片类。— §18
 
 ## Build / dev quickstart
 

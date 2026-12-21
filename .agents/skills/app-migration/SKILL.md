@@ -19,8 +19,8 @@ description: 现有业务程序（特别是 C#/WinForms/WPF/Web 后端等）迁�
 
 ## 二、双账本先行机制（未对齐，不编码）
 
-1. **结构与页面映射账本**：
-   - 开工前盘点全部窗体/控制器/模块，建立 `原文件 (如 FormA.cs) ↔ 新文件 (src/.../FormA.zan)` 账本。
+1. **结构与拓扑同构账本**：
+   - 开工前盘点全部窗体/游戏场景/控制器/模块，建立 `原入口与文件 ↔ Zan 同构目录与主类型文件` 账本，保持“看入口（窗口/命令/URL）一跳定位源码与状态真源”的扁平拓扑，禁止迁入多层路由配置表或 `Common/Utils/Misc` 杂物间。
    - 新文件头部第一行注释显式声明对应原版类名，方便差距审计与调用追溯。
 2. **Schema 与协议契约账本**：
    - 实体字段命名直接照搬底层 DB 或接口原始命名（含大小写），中文仅作为界面展示文案。
@@ -34,12 +34,16 @@ description: 现有业务程序（特别是 C#/WinForms/WPF/Web 后端等）迁�
 2. **标准库能力优先，严禁手搓影子库**：
    - 动作：实现任何能力前，先用 `zan_api_search` / `zan_example` 查验；只要标准库已有（如网络请求、JSON 编解码、加密哈希、容器集合、异步定时器），严禁在应用层手写底层轮子。
    - 为什么：手造影子库不仅质量缺乏保障，还会带来维护割裂，导致后续维护者重复踩坑。
+3. **剥离原版学院派套娃外壳（全栈保业务契约，削平过度抽象）**：
+   - 动作：对外交互行为、报文协议、字段名、错误码与业务判断分支 1:1 保留，但跨桌面 GUI、游戏、SDK 与服务端迁移时，必须直接削平原版内部的单实现 `IXxx/*Provider/*Adapter` 接口、无分阶段状态校验的 `*Builder/*Factory`、桌面端冗余的空壳 `Presenter/Command/ServiceLocator` 转发层、`Entity→DTO→VO + AutoMapper` 多层搬运拷贝链及进程内 `MediatR/EventBus` 绕路；迁移类库与外部 SDK 时按领域合并为扁平门面方法，少量标量参数直接作为形参，严禁保留代码生成器产出的重复词缀超长类名及仅装 1–2 个标量参数的 `*Request/*Response` 空壳文件。
+   - 为什么：学院派多层空壳每多一道拷贝接缝就多一处漏赋值 Bug、堆分配与 ARC 引用计数开销，且打断 `zanc --query` 一跳定位；迁移是把原版业务灵魂落进 Zan 高能效基座，不是把源语言的企业级八股包袱搬进新仓。
+   - 适用边界：仅内部结构与调用链削平；外部线缆协议、存档/数据库物理列名及用户可见行为严禁改动。
 
 ## 四、C# 业务迁移核心映射规范
 
 1. **类型系统与容器映射**：
-   - `class` / `record` $\rightarrow$ Zan `class`，显式强类型字段，存取与加工分离。
-   - `List<T>` / `Dictionary<K,V>` / `HashSet<T>` $\rightarrow$ Zan 标准库 `List<T>` / `Map<K,V>` / `Set<T>`。
+   - `class` / `record` $\rightarrow$ Zan 强类型 `class` / `struct`（窄定长字段优先，存取与加工分离）。
+   - `List<T>` / `Dictionary<K, V>` / `HashSet<T>` $\rightarrow$ Zan 标准库同名 `List<T>` / `Dictionary<K, V>` / `HashSet<T>`（具体签名先经 `zan_api_search` 核实，严禁凭臆想编造 `Map<K,V>` 或 `Set<T>`；只读遍历字典直写 `foreach (K k in dict)` 零分配扫槽位）。
    - `async Task<T>` $\rightarrow$ Zan `async` 异步函数。
 2. **内存模型差异（CLR GC $\rightarrow$ Zan ARC）**：
    - 引用拓扑：父对象（窗口、全局控制器）持有子对象强引用；子对象反向引用父级必须声明为弱引用（`weak`）。
@@ -48,9 +52,10 @@ description: 现有业务程序（特别是 C#/WinForms/WPF/Web 后端等）迁�
    - 结构提取前置：先精读原版 `.Designer.cs` 或 XAML，提炼控件树层次与真实事件处理器，禁止盲目看截图抠坐标。
    - 绝对坐标淘汰：彻底弃用 `Point(x, y)` 绝对排版，改用 `Row`、`Column`、`Flex`、`Grow()` 等弹性容器；组件尺寸统一使用系统标准设计 Token。
    - 数据驱动解耦：严禁为了取业务数据而读取 `txtAge.Text`；控件只做展示和输入交互，所有计算必须依托强类型 `PageState` / `Model` 实体。
-4. **数据访问与持久层（EF Core/Dapper $\rightarrow$ Zan Data）**：
-   - 剥离 EF Core 的隐式行为：移除庞大的上下文跟踪（ChangeTracker）与惰性加载（Lazy Loading），所有查询明确显式化，避免 N+1 慢查询。
-   - 遵循三级状态放置：瞬时交互在内存、高频热数据进缓存、事实数据进持久层。
+4. **数据访问与服务端基座（EF Core / ASP.NET / PHP $\rightarrow$ Zan 高能效数据与 Web 基座）**：
+   - 剥离隐式重型 ORM：移除上下文变更跟踪（ChangeTracker）与惰性导航加载（Lazy Loading），持久层只做索引定位（主键覆盖计数、深页反向、两段式延迟关联），跨集展示字段在内存按键控批量缝合，杜绝跨表慢 `JOIN` 与 N+1 查询。
+   - 剥离重型宿主与中间件套娃：配置读取直落强类型结构体（不搬多层 `ConfigurationBuilder/Provider` 链），路由由目录同构直接投影，端点鉴权/锁/事务与入参校验走单源声明（不搬独立 `FluentValidation + DTO`），连接与外部 IO 统一走基座惰性租约与作用域池化。
+   - 遵循三级状态归位与自愈并发：瞬时限流/互斥/UI 交互态留进程内存定长槽位（用单调钟绝对到期戳自愈替代后台解锁协程），高频热数据同步缓存（多唯一键以 `key → pk` 窄指针收敛单一真源），事实数据落持久层。
 
 ## 五、精读核对四要素（消灭返工在动笔前）
 
