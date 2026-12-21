@@ -121,13 +121,39 @@ def check_file_text(rel_path, text, is_new=False):
     raw_lines = text.splitlines()
     code = strip_comments_and_strings(text)
 
-    # Public type PascalCase (no underscore), exempting compiler contract types
+    # Public type PascalCase (no underscore), exempting compiler contract types,
+    # plus Master Law #4 check against stuttered `*Apis*Api*` codegen type names.
     for m in PUB_TYPE_RE.finditer(code):
         kind, name = m.group(1), m.group(2)
         if name in COMPILER_CONTRACT_NAMES:
             continue
         if not name[0].isupper() or '_' in name:
             errors.append(f'{rel_path}: public {kind} `{name}` must be PascalCase without underscores (WC §17.3)')
+        if re.search(r'Apis[A-Z]\w*Api\b', name):
+            errors.append(
+                f'{rel_path}: public {kind} `{name}` contains stuttered `Apis...Api` codegen naming '
+                f'(ZAN_STANDARD 母定律四：非二不抽，扁平门面)'
+            )
+
+    # Master Law #4: block pure single-JsonValue `*Param.zan` wrapper classes
+    p = Path(rel_path)
+    if p.name.endswith('Param.zan') and 'class ' in code:
+        fields = re.findall(r'\b(?:public|private|internal)?\s*(JsonValue\??|[A-Za-z0-9_<>\[\].?]+)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;', code)
+        non_const_fields = [(t, n) for t, n in fields if t not in ('return', 'throw', 'using', 'namespace')]
+        if len(non_const_fields) == 1 and non_const_fields[0][0].startswith('JsonValue'):
+            errors.append(
+                f'{rel_path}: pure single-JsonValue `*Param` wrapper class is prohibited; '
+                f'pass scalar parameters or `JsonValue` directly (ZAN_STANDARD 母定律四)'
+            )
+
+    # Master Law #1: block stuttered `<Mod>/(Model|Models|Dao)/<Mod>` double-nested module directories
+    dir_parts_raw = p.parts[:-1]
+    for i in range(len(dir_parts_raw) - 2):
+        if dir_parts_raw[i + 1] in ('Model', 'Models', 'Dao') and dir_parts_raw[i] == dir_parts_raw[i + 2]:
+            errors.append(
+                f'{rel_path}: stuttered directory `{dir_parts_raw[i]}/{dir_parts_raw[i + 1]}/{dir_parts_raw[i + 2]}` '
+                f'violates topological isomorphism (ZAN_STANDARD 母定律一)'
+            )
 
     # Public method PascalCase (no underscore), exempting operator overloads `op_*` & compiler contracts
     for m in PUB_METHOD_RE.finditer(code):
@@ -149,7 +175,6 @@ def check_file_text(rel_path, text, is_new=False):
             errors.append(f'{rel_path}:{idx}: hand-written `__` identifier `{tok}` (WC §17.1)')
 
     # Directory namespace alignment check (soft warning for src/Zan/... layouts)
-    p = Path(rel_path)
     if len(p.parts) >= 3 and p.parts[0] == 'src' and p.suffix == '.zan':
         ns_match = NAMESPACE_RE.search(code)
         if ns_match:
@@ -240,6 +265,10 @@ def run_audit(root):
     dunder_files = []
     dense_sdk = []
     dense_non_sdk = []
+    stuttered_api_types = []
+    json_param_wrappers = []
+    split_model_dirs = []
+    stuttered_mod_dirs = []
 
     for repo in repos:
         rc, hp = git_out(repo, 'config', '--get', 'core.hooksPath')
@@ -252,6 +281,11 @@ def run_audit(root):
         for dp, dns, fns in os.walk(repo):
             dns[:] = [d for d in dns if d not in SKIP_DIRS]
             rel_dp = os.path.relpath(dp, root)
+            if 'Model' in dns and 'Models' in dns:
+                split_model_dirs.append(rel_dp)
+            dp_parts = Path(rel_dp).parts
+            if len(dp_parts) >= 3 and dp_parts[-2] in ('Model', 'Models', 'Dao') and dp_parts[-3] == dp_parts[-1]:
+                stuttered_mod_dirs.append(rel_dp)
             for d in dns:
                 if d in BAD_DIR_NAMES:
                     bad_dirs.append(os.path.join(rel_dp, d))
@@ -282,6 +316,16 @@ def run_audit(root):
                         continue
                     if not name[0].isupper() or '_' in name:
                         pub_bad.append((rel_fp, kind, name))
+                    if re.search(r'Apis[A-Z]\w*Api\b', name):
+                        stuttered_api_types.append((rel_fp, name))
+                if f.endswith('Param.zan') and 'class ' in code:
+                    fields = re.findall(
+                        r'\b(?:public|private|internal)?\s*(JsonValue\??|[A-Za-z0-9_<>\[\].?]+)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;',
+                        code,
+                    )
+                    non_const_fields = [(t, n) for t, n in fields if t not in ('return', 'throw', 'using', 'namespace')]
+                    if len(non_const_fields) == 1 and non_const_fields[0][0].startswith('JsonValue'):
+                        json_param_wrappers.append(rel_fp)
                 for m in PUB_METHOD_RE.finditer(code):
                     name = m.group(1)
                     if name in SKIP_METHOD_NAMES or name in COMPILER_CONTRACT_NAMES or name.startswith('op_'):
@@ -308,9 +352,21 @@ def run_audit(root):
     print(f'Disallowed catch-all dirs (Misc/Common/Helpers/Utils): {len(bad_dirs)}')
     for d in sorted(bad_dirs):
         print(f'  {d}')
+    print(f'Sibling Model/Models split dirs: {len(split_model_dirs)}')
+    for d in sorted(split_model_dirs):
+        print(f'  {d}')
+    print(f'Stuttered <Mod>/(Model|Dao)/<Mod> dirs: {len(stuttered_mod_dirs)}')
+    for d in sorted(stuttered_mod_dirs):
+        print(f'  {d}')
     print(f'Public types violating PascalCase: {len(pub_bad)}')
     for p, k, n in pub_bad:
         print(f'  {k} {n}  ({p})')
+    print(f'Stuttered Apis...Api public types: {len(stuttered_api_types)}')
+    for p, n in stuttered_api_types[:10]:
+        print(f'  {n}  ({p})')
+    print(f'Pure single-JsonValue *Param wrappers: {len(json_param_wrappers)}')
+    for p in json_param_wrappers[:10]:
+        print(f'  {p}')
     print(f'Public methods violating PascalCase (excl op_*): {len(pub_method_bad)}')
     for p, n in pub_method_bad[:10]:
         print(f'  {n}  ({p})')
