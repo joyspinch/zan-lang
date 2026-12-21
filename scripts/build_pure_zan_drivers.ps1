@@ -114,15 +114,15 @@ if ($isWinTarget) { $readobj = Resolve-InspectionTool 'llvm-readobj' }
 $specs = [ordered]@{
     zan_image = @{
         Source = 'src/drivers/Image/*.zan'
-        PackageDir = 'packages/Zan.Drawing/src/Zan/Drawing/Imaging/drivers'
+        PackageDir = '../zan-packages-split/zan-drawing/src/Zan/Drawing/Imaging/drivers'
     }
     zan_audio = @{
         Source = 'src/drivers/Audio/AudioAbi.zan'
-        PackageDir = 'packages/Zan.Desktop/src/Zan/Desktop/Media/drivers'
+        PackageDir = '../zan-packages-split/zan-desktop/src/Zan/Desktop/Media/drivers'
     }
     zan_video = @{
         Source = 'src/drivers/Video/VideoAbi.zan'
-        PackageDir = 'packages/Zan.Media/src/Zan/Media/drivers'
+        PackageDir = '../zan-packages-split/zan-media/src/Zan/Media/drivers'
     }
     zan_hw_accel = @{
         Source = 'src/accel/*.zan'

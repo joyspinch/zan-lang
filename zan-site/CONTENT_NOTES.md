@@ -24,7 +24,7 @@
 | 文件异步 | `stdlib/System/IO/File.zan` 的部分 Async 方法先 Yield 再同步读写；不承诺全部异步接口非阻塞 |
 | LSP | `src/lsp/lsp_main.c` 当前声明增量同步、内联提示与语义标记，旧 TOOLING 部分描述已过时 |
 | MCP 构建 | `tools/mcp_server/McpServer.zan` 当前 BuildProject 仅传入口；多文件项目需要完整构建输入 |
-| GUI 标记 | `packages/Zan.Gui/src/Gui/Markup/Html.zan` 的 Gui.Html.Load；HTML/CSS 子集不等于浏览器 |
+| GUI 标记 | `github:joyspinch/zan-gui/src/Gui/Markup/Html.zan` 的 Gui.Html.Load；HTML/CSS 子集不等于浏览器 |
 | 包拆并 | 当前 `packages/*/zan.pkg`；CSV/YAML/TOML 等归 Zan.Formats，不能使用旧独立包名 |
 | 命名空间 | 按源码 namespace 声明采集；Models 目录不自动生成新的命名空间 |
 | 许可 | 根 LICENSE 为 ZCSL v1 + Runtime & Output Exception；逐包元数据不等于工具链根许可 |

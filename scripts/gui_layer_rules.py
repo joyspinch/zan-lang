@@ -39,7 +39,7 @@ else:
     from staged_files import REPO_ROOT, git, git_batch_read, norm_rel, normalize, staged_entries
 
 BASELINE_REL = "scripts/gui_layers_baseline.json"
-GUI_ROOT = "packages/Zan.Gui/src/Zan/Gui/"
+GUI_ROOT = "../zan-packages-split/zan-gui/src/Zan/Gui/"
 SKIP_TOP = {"_scratch", "build", "dist", ".git", "node_modules", ".zan-packages"}
 DOC = "TASKS.md B-ID171～179"
 
@@ -53,7 +53,7 @@ CATEGORY_DESC = {
     "static_field": "Core/Widget/Component 静态可变字段",
 }
 
-# 目录（packages/Zan.Gui/src/Gui/ 下第一段；"" 为根目录文件）→ 层级。
+# 目录（../zan-packages-split/zan-gui/src/Gui/ 下第一段；"" 为根目录文件）→ 层级。
 # 同级之间允许互相引用；Testing 是旁路层：它可以依赖任何层，任何层都不得依赖它。
 LAYER_LEVELS = {
     "Gui": 0,
@@ -338,7 +338,7 @@ def file_metrics(rel: str, text: str, table: Optional[TypeTable]) -> Dict[str, C
     for m in UI_ACTIVATE_RE.finditer(code):
         metrics["arbitration"]["Ui." + m.group(1)] += 1
 
-    if not rel.startswith("packages/Zan.Gui/"):
+    if not rel.startswith("../zan-packages-split/zan-gui/"):
         for m in SIGNAL_NEW_RE.finditer(code):
             metrics["signal_new"][m.group(1) or "Signal." + m.group(2)] += 1
 

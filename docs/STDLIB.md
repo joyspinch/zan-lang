@@ -16,7 +16,7 @@
   right-hand expression when a value is already present.
 * A `switch` expression with no matching arm throws `SwitchExpressionException`.
   Use a discard arm for an explicit fallback. Set `required` members at creation.
-* [Configuration binding](../packages/Zan.Configuration/README.md) supports
+* [Configuration binding](https://github.com/joyspinch/zan-configuration/blob/main/README.md) supports
   `Config.Load<T>(path, section)` and `section.Get<T>(validate)`.
 
 ## 1. Design Principles
@@ -435,7 +435,7 @@ For one-off requests, `using Zan.Net.Http.Simple;` supplies `Http.GetAsync(url)`
 and `Http.SendAsync("GET", url)`. Dispose the response returned by `SendAsync`.
 Import `Zan.Net.Http.Typed` for `Http.GetJsonAsync<T>(url)` and
 `Http.PostJsonAsync<TRequest, TResponse>(url, data)` with status checking.
-See the [HTTP examples](../packages/Zan.Net/README.md#typed-json) for policy and token handling.
+See the [HTTP examples](https://github.com/joyspinch/zan-net/blob/main/README.md#typed-json) for policy and token handling.
 
 ```csharp
 // HttpClient: using Zan.Net.Http.Client;
@@ -1123,18 +1123,18 @@ overlays. Callers no longer use `Layer.RenderStack` or a public `QueueHost` to
 measure or draw those trees themselves. Replacing a window footer updates its
 actual adopted child; minimizing a window restricts hits to its taskbar bounds.
 
-Sources: [Control lifecycle](../packages/Zan.Gui/src/Gui/Core/Control/Control.Lifecycle.zan),
-[tree drawing](../packages/Zan.Gui/src/Gui/Core/Control/Control.Render.zan),
-[App preparation](../packages/Zan.Gui/src/Gui/Core/App/App.PreparationParticipants.zan),
-[measurement](../packages/Zan.Gui/src/Gui/Core/Control/Control.Layout.zan),
-[style resolution](../packages/Zan.Gui/src/Gui/Core/Control/Control.Style.zan),
-[selector context](../packages/Zan.Gui/src/Gui/Styling/Style/Style.zan),
-[selector matching](../packages/Zan.Gui/src/Gui/Styling/Models/Selector.zan),
-[Input](../packages/Zan.Gui/src/Gui/Widget/Input.zan),
-[Pagination](../packages/Zan.Gui/src/Gui/Widget/Pagination.zan),
-[borrowed root adapter](../packages/Zan.Gui/src/Gui/Core/InputRootAdapter.zan),
-[HUD input root](../packages/Zan.Game/src/Zan/Game/Foundation/Gui/HudInputRoot.zan),
-[HUD layer](../packages/Zan.Game/src/Zan/Game/Foundation/Gui/HudLayer.zan).
+Sources: [Control lifecycle](https://github.com/joyspinch/zan-gui/blob/main/src/Gui/Core/Control/Control.Lifecycle.zan),
+[tree drawing](https://github.com/joyspinch/zan-gui/blob/main/src/Gui/Core/Control/Control.Render.zan),
+[App preparation](https://github.com/joyspinch/zan-gui/blob/main/src/Gui/Core/App/App.PreparationParticipants.zan),
+[measurement](https://github.com/joyspinch/zan-gui/blob/main/src/Gui/Core/Control/Control.Layout.zan),
+[style resolution](https://github.com/joyspinch/zan-gui/blob/main/src/Gui/Core/Control/Control.Style.zan),
+[selector context](https://github.com/joyspinch/zan-gui/blob/main/src/Gui/Styling/Style/Style.zan),
+[selector matching](https://github.com/joyspinch/zan-gui/blob/main/src/Gui/Styling/Models/Selector.zan),
+[Input](https://github.com/joyspinch/zan-gui/blob/main/src/Gui/Widget/Input.zan),
+[Pagination](https://github.com/joyspinch/zan-gui/blob/main/src/Gui/Widget/Pagination.zan),
+[borrowed root adapter](https://github.com/joyspinch/zan-gui/blob/main/src/Gui/Core/InputRootAdapter.zan),
+[HUD input root](https://github.com/joyspinch/zan-game/blob/main/src/Zan/Game/Foundation/Gui/HudInputRoot.zan),
+[HUD layer](https://github.com/joyspinch/zan-game/blob/main/src/Zan/Game/Foundation/Gui/HudLayer.zan).
 
 ## 4. Module Resolution Rules
 

@@ -45,7 +45,7 @@ endforeach()
 
 if(_offences)
   message("A GUI example or template draws widget internals itself.")
-  message("Move the drawing into the component (packages/Zan.Gui/src/Zan/Gui/...) and let the")
+  message("Move the drawing into the component (github:joyspinch/zan-gui/src/Zan/Gui/...) and let the")
   message("consumer only instantiate it, configure it and feed it data:")
   foreach(_o ${_offences})
     message("  ${_o}")

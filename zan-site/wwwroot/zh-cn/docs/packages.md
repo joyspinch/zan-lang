@@ -20,7 +20,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Ai`、`Zan.Ai.Mcp`、`Zan.Ai.Rag`
 - 许可：MIT
-- 清单来源：`packages/Zan.Ai/zan.pkg`
+- 清单来源：`github:joyspinch/zan-ai/zan.pkg`
 
 ## Zan.AppUpdate
 
@@ -34,7 +34,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.AppUpdate`
 - 许可：MIT
-- 清单来源：`packages/Zan.AppUpdate/zan.pkg`
+- 清单来源：`github:joyspinch/zan-appupdate/zan.pkg`
 
 ## Zan.Barcode
 
@@ -48,7 +48,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Barcode`
 - 许可：MIT
-- 清单来源：`packages/Zan.Barcode/zan.pkg`
+- 清单来源：`github:joyspinch/zan-barcode/zan.pkg`
 
 ## Zan.Bench
 
@@ -62,7 +62,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Bench`
 - 许可：MIT
-- 清单来源：`packages/Zan.Bench/zan.pkg`
+- 清单来源：`github:joyspinch/zan-bench/zan.pkg`
 
 ## Zan.Bitable.Core
 
@@ -76,7 +76,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Bitable.Core`
 - 许可：MIT
-- 清单来源：`packages/Zan.Bitable.Core/zan.pkg`
+- 清单来源：`github:joyspinch/zan-bitable-core/zan.pkg`
 
 ## Zan.Bluetooth
 
@@ -90,7 +90,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Bluetooth`、`Zan.Bluetooth.Ble`、`Zan.Bluetooth.Ble.Peripheral`、`Zan.Bluetooth.Classic`、`Zan.Bluetooth.Native`、`Zan.Bluetooth.Testing`
 - 许可：MIT
-- 清单来源：`packages/Zan.Bluetooth/zan.pkg`
+- 清单来源：`github:joyspinch/zan-bluetooth/zan.pkg`
 
 ## Zan.Caching
 
@@ -104,7 +104,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Caching`
 - 许可：MIT
-- 清单来源：`packages/Zan.Caching/zan.pkg`
+- 清单来源：`github:joyspinch/zan-caching/zan.pkg`
 
 ## Zan.Can
 
@@ -118,7 +118,7 @@
 - 版本：0.1.0
 - 命名空间：`Zan.Can`、`Zan.Can.Testing`
 - 许可：MIT
-- 清单来源：`packages/Zan.Can/zan.pkg`
+- 清单来源：`github:joyspinch/zan-can/zan.pkg`
 
 ## Zan.Capture
 
@@ -132,7 +132,7 @@
 - 版本：0.1.0
 - 命名空间：`Zan.Capture`、`Zan.Capture.Testing`
 - 许可：MIT
-- 清单来源：`packages/Zan.Capture/zan.pkg`
+- 清单来源：`github:joyspinch/zan-capture/zan.pkg`
 
 ## Zan.Cli
 
@@ -146,7 +146,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Cli`
 - 许可：MIT
-- 清单来源：`packages/Zan.Cli/zan.pkg`
+- 清单来源：`github:joyspinch/zan-cli/zan.pkg`
 
 ## Zan.Com
 
@@ -160,7 +160,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Com`、`Zan.Com.Events`、`Zan.Com.Events.Named`、`Zan.Com.TypeLib`
 - 许可：MIT
-- 清单来源：`packages/Zan.Com/zan.pkg`
+- 清单来源：`github:joyspinch/zan-com/zan.pkg`
 
 ## Zan.Commercial
 
@@ -174,7 +174,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Commercial`
 - 许可：MIT
-- 清单来源：`packages/Zan.Commercial/zan.pkg`
+- 清单来源：`github:joyspinch/zan-commercial/zan.pkg`
 
 ## Zan.Companion
 
@@ -188,7 +188,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Companion`、`Zan.Companion.Appearance`、`Zan.Companion.Gameplay`、`Zan.Companion.Platform`、`Zan.Companion.Storage`、`Zan.Companion.Wellness`
 - 许可：MIT
-- 清单来源：`packages/Zan.Companion/zan.pkg`
+- 清单来源：`github:joyspinch/zan-companion/zan.pkg`
 
 ## Zan.Configuration
 
@@ -202,7 +202,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Configuration`
 - 许可：MIT
-- 清单来源：`packages/Zan.Configuration/zan.pkg`
+- 清单来源：`github:joyspinch/zan-configuration/zan.pkg`
 
 ## Zan.Data
 
@@ -216,7 +216,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Data`、`Zan.Data.Excel`、`Zan.Data.Firebird`、`Zan.Data.MySql`、`Zan.Data.Odbc`、`Zan.Data.Orm`、`Zan.Data.Postgres`、`Zan.Data.Redis`、`Zan.Data.Search`、`Zan.Data.SqlServer`、`Zan.Data.Sqlite`、`Zan.Data.TDengine`、`Zan.Data.ZanDb`、`Zan.Data.ZanDb.Server`
 - 许可：MIT
-- 清单来源：`packages/Zan.Data/zan.pkg`
+- 清单来源：`github:joyspinch/zan-data/zan.pkg`
 
 ## Zan.DataFrame
 
@@ -230,7 +230,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.DataFrame`
 - 许可：MIT
-- 清单来源：`packages/Zan.DataFrame/zan.pkg`
+- 清单来源：`github:joyspinch/zan-dataframe/zan.pkg`
 
 ## Zan.Desktop
 
@@ -244,7 +244,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Desktop.Automation`、`Zan.Desktop.Input`、`Zan.Desktop.Management`、`Zan.Desktop.Media`、`Zan.Desktop.Media.AudioEngine`、`Zan.Desktop.Windows`、`Zan.Desktop.Windows.Clipboard`、`Zan.Desktop.Windows.Clipboard.Native`
 - 许可：MIT
-- 清单来源：`packages/Zan.Desktop/zan.pkg`
+- 清单来源：`github:joyspinch/zan-desktop/zan.pkg`
 
 ## Zan.Diagnostics
 
@@ -258,7 +258,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Diagnostics`、`Zan.Diagnostics.ServiceProcess`
 - 许可：MIT
-- 清单来源：`packages/Zan.Diagnostics/zan.pkg`
+- 清单来源：`github:joyspinch/zan-diagnostics/zan.pkg`
 
 ## Zan.Discovery
 
@@ -272,7 +272,7 @@
 - 版本：0.1.0
 - 命名空间：`Zan.Discovery`、`Zan.Discovery.Mdns`、`Zan.Discovery.Ssdp`、`Zan.Discovery.Testing`
 - 许可：MIT
-- 清单来源：`packages/Zan.Discovery/zan.pkg`
+- 清单来源：`github:joyspinch/zan-discovery/zan.pkg`
 
 ## Zan.Dmx
 
@@ -286,7 +286,7 @@
 - 版本：0.1.0
 - 命名空间：`Zan.Dmx`、`Zan.Dmx.Testing`
 - 许可：MIT
-- 清单来源：`packages/Zan.Dmx/zan.pkg`
+- 清单来源：`github:joyspinch/zan-dmx/zan.pkg`
 
 ## Zan.Docx
 
@@ -300,7 +300,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Docx`
 - 许可：MIT
-- 清单来源：`packages/Zan.Docx/zan.pkg`
+- 清单来源：`github:joyspinch/zan-docx/zan.pkg`
 
 ## Zan.Drawing
 
@@ -314,7 +314,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Drawing`、`Zan.Drawing.Imaging`、`Zan.Drawing.Imaging.Codecs`、`Zan.Drawing.Printing`、`Zan.Drawing.Printing.EscPos`、`Zan.Drawing.Printing.Label`
 - 许可：MIT
-- 清单来源：`packages/Zan.Drawing/zan.pkg`
+- 清单来源：`github:joyspinch/zan-drawing/zan.pkg`
 
 ## Zan.Formats
 
@@ -328,7 +328,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Formats.Bson`、`Zan.Formats.Cbor`、`Zan.Formats.Csv`、`Zan.Formats.MsgPack`、`Zan.Formats.Protobuf`、`Zan.Formats.Toml`、`Zan.Formats.Yaml`
 - 许可：MIT
-- 清单来源：`packages/Zan.Formats/zan.pkg`
+- 清单来源：`github:joyspinch/zan-formats/zan.pkg`
 
 ## Zan.Game
 
@@ -342,7 +342,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Game.Animation`、`Zan.Game.Animation.Rigging`、`Zan.Game.Animation.Rigging.Humanoid`、`Zan.Game.Animation.Rigging.Humanoid.Seating`、`Zan.Game.Arcade2D`、`Zan.Game.Assets`、`Zan.Game.Audio`、`Zan.Game.Audio.Spatial`、`Zan.Game.AutoChess`、`Zan.Game.Combat3D`、`Zan.Game.Common`、`Zan.Game.Core`、`Zan.Game.Data`、`Zan.Game.Debug`、`Zan.Game.Ecs`、`Zan.Game.Foundation`、`Zan.Game.Graphics`、`Zan.Game.Graphics.Gpu`、`Zan.Game.HardcoreCombat`、`Zan.Game.Input`、`Zan.Game.Kit`、`Zan.Game.Lighting2D`、`Zan.Game.Match3`、`Zan.Game.Mobile`、`Zan.Game.Net`、`Zan.Game.Netcode`、`Zan.Game.Particles`、`Zan.Game.Pathfinding`、`Zan.Game.Physics2D`、`Zan.Game.Physics2D.Constraints`、`Zan.Game.Physics3D`、`Zan.Game.Procgen`、`Zan.Game.Profiler`、`Zan.Game.Render3D`、`Zan.Game.Render3D.Characters`、`Zan.Game.Render3D.Characters.Reference`、`Zan.Game.Render3D.Characters.Universal`、`Zan.Game.Render3D.Characters.Wardrobe`、`Zan.Game.Render3D.Modeling`、`Zan.Game.Render3D.Modeling.Strands`、`Zan.Game.Render3D.Software`、`Zan.Game.Render3D.Streaming`、`Zan.Game.Server.Aoi`、`Zan.Game.Server.Cluster`、`Zan.Game.Server.Core`、`Zan.Game.Server.Network`、`Zan.Game.Server.Room`、`Zan.Game.Server.Storage`、`Zan.Game.Tilemap`、`Zan.Game.Tools`、`Zan.Game.Tycoon`
 - 许可：MIT
-- 清单来源：`packages/Zan.Game/zan.pkg`
+- 清单来源：`github:joyspinch/zan-game/zan.pkg`
 
 ## Zan.Game.Arpg
 
@@ -356,7 +356,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Game.Arpg`、`Zan.Game.Arpg.Data`
 - 许可：MIT
-- 清单来源：`packages/Zan.Game.Arpg/zan.pkg`
+- 清单来源：`github:joyspinch/zan-game-arpg/zan.pkg`
 
 ## Zan.Game.Board
 
@@ -370,7 +370,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Game.Board`
 - 许可：MIT
-- 清单来源：`packages/Zan.Game.Board/zan.pkg`
+- 清单来源：`github:joyspinch/zan-game-board/zan.pkg`
 
 ## Zan.Game.Cards
 
@@ -384,7 +384,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Game.Cards`
 - 许可：MIT
-- 清单来源：`packages/Zan.Game.Cards/zan.pkg`
+- 清单来源：`github:joyspinch/zan-game-cards/zan.pkg`
 
 ## Zan.Game.Extraction
 
@@ -398,7 +398,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Game.Extraction`
 - 许可：MIT
-- 清单来源：`packages/Zan.Game.Extraction/zan.pkg`
+- 清单来源：`github:joyspinch/zan-game-extraction/zan.pkg`
 
 ## Zan.Game.Factory
 
@@ -412,7 +412,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Game.Factory`
 - 许可：MIT
-- 清单来源：`packages/Zan.Game.Factory/zan.pkg`
+- 清单来源：`github:joyspinch/zan-game-factory/zan.pkg`
 
 ## Zan.Game.Gui
 
@@ -426,7 +426,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Game.Assets`、`Zan.Game.Core`、`Zan.Game.Debug`、`Zan.Game.Foundation.Gui`、`Zan.Game.Graphics`、`Zan.Game.Graphics.Gpu`、`Zan.Game.Gui.Graphics.Streaming`、`Zan.Game.Kit`、`Zan.Game.Mobile.Gui`、`Zan.Game.Render3D`、`Zan.Game.Render3D.Software`
 - 许可：MIT
-- 清单来源：`packages/Zan.Game.Gui/zan.pkg`
+- 清单来源：`github:joyspinch/zan-game-gui/zan.pkg`
 
 ## Zan.Game.Idle
 
@@ -440,7 +440,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Game.Idle`
 - 许可：MIT
-- 清单来源：`packages/Zan.Game.Idle/zan.pkg`
+- 清单来源：`github:joyspinch/zan-game-idle/zan.pkg`
 
 ## Zan.Game.Net
 
@@ -454,7 +454,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Game.Net`
 - 许可：MIT
-- 清单来源：`packages/Zan.Game.Net/zan.pkg`
+- 清单来源：`github:joyspinch/zan-game-net/zan.pkg`
 
 ## Zan.Game.Tactics
 
@@ -468,7 +468,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Game.Tactics`
 - 许可：MIT
-- 清单来源：`packages/Zan.Game.Tactics/zan.pkg`
+- 清单来源：`github:joyspinch/zan-game-tactics/zan.pkg`
 
 ## Zan.Gamepad
 
@@ -482,7 +482,7 @@
 - 版本：0.1.0
 - 命名空间：`Zan.Gamepad`、`Zan.Gamepad.Testing`
 - 许可：MIT
-- 清单来源：`packages/Zan.Gamepad/zan.pkg`
+- 清单来源：`github:joyspinch/zan-gamepad/zan.pkg`
 
 ## Zan.Globalization
 
@@ -496,7 +496,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Globalization`
 - 许可：MIT
-- 清单来源：`packages/Zan.Globalization/zan.pkg`
+- 清单来源：`github:joyspinch/zan-globalization/zan.pkg`
 
 ## Zan.Gpio
 
@@ -510,7 +510,7 @@
 - 版本：0.1.0
 - 命名空间：`Zan.Gpio`、`Zan.Gpio.Testing`
 - 许可：MIT
-- 清单来源：`packages/Zan.Gpio/zan.pkg`
+- 清单来源：`github:joyspinch/zan-gpio/zan.pkg`
 
 ## Zan.Gui
 
@@ -524,7 +524,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Gui`、`Zan.Gui.Accessibility`、`Zan.Gui.Animation`、`Zan.Gui.Backend`、`Zan.Gui.Backend.Platform.Abstractions`、`Zan.Gui.Backend.Platform.Desktop`、`Zan.Gui.Backend.Platform.Mobile`、`Zan.Gui.Core`、`Zan.Gui.Core.App`、`Zan.Gui.Core.Binding`、`Zan.Gui.Core.Control`、`Zan.Gui.Core.Input`、`Zan.Gui.Core.Styling`、`Zan.Gui.Core.Styling.Models`、`Zan.Gui.Core.Styling.StyleSheet`、`Zan.Gui.Diagnostics`、`Zan.Gui.Dialogs`、`Zan.Gui.Engine`、`Zan.Gui.Engine.Core`、`Zan.Gui.Engine.Font`、`Zan.Gui.Frames`、`Zan.Gui.Graphics`、`Zan.Gui.Graphics.Cpu`、`Zan.Gui.Graphics.D3D12`、`Zan.Gui.Graphics.Font`、`Zan.Gui.Graphics.Gl`、`Zan.Gui.Graphics.Gpu`、`Zan.Gui.Graphics.Icons`、`Zan.Gui.Graphics.Metal`、`Zan.Gui.Graphics.Vector`、`Zan.Gui.Keymap`、`Zan.Gui.Math`、`Zan.Gui.Platform.Abstractions`、`Zan.Gui.Platform.Android`、`Zan.Gui.Platform.Common`、`Zan.Gui.Platform.Gles`、`Zan.Gui.Platform.Headless`、`Zan.Gui.Platform.Ios`、`Zan.Gui.Platform.Linux`、`Zan.Gui.Platform.MacOS`、`Zan.Gui.Platform.Ohos`、`Zan.Gui.Platform.Wasm`、`Zan.Gui.Platform.Wayland`、`Zan.Gui.Platform.Windows`、`Zan.Gui.Platform.Windows.Uia`、`Zan.Gui.Platform.X11`、`Zan.Gui.Tasks`、`Zan.Gui.Theme`、`Zan.Gui.Widget`、`Zan.Gui.Widget.Layer`
 - 许可：MIT
-- 清单来源：`packages/Zan.Gui/zan.pkg`
+- 清单来源：`github:joyspinch/zan-gui/zan.pkg`
 
 ## Zan.Gui.ActiveX
 
@@ -538,7 +538,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Gui.ActiveX`
 - 许可：MIT
-- 清单来源：`packages/Zan.Gui.ActiveX/zan.pkg`
+- 清单来源：`github:joyspinch/zan-gui-activex/zan.pkg`
 
 ## Zan.Gui.Barcode
 
@@ -552,7 +552,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Gui.Barcode`
 - 许可：MIT
-- 清单来源：`packages/Zan.Gui.Barcode/zan.pkg`
+- 清单来源：`github:joyspinch/zan-gui-barcode/zan.pkg`
 
 ## Zan.Gui.Browser
 
@@ -566,7 +566,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Gui.Browser`
 - 许可：MIT
-- 清单来源：`packages/Zan.Gui.Browser/zan.pkg`
+- 清单来源：`github:joyspinch/zan-gui-browser/zan.pkg`
 
 ## Zan.Gui.Cad
 
@@ -580,7 +580,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Gui.Cad`、`Zan.Gui.Cad.CanvasBridge`、`Zan.Gui.Cad.Gpu`
 - 许可：MIT
-- 清单来源：`packages/Zan.Gui.Cad/zan.pkg`
+- 清单来源：`github:joyspinch/zan-gui-cad/zan.pkg`
 
 ## Zan.Gui.Cef
 
@@ -594,7 +594,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Gui.Cef`
 - 许可：MIT
-- 清单来源：`packages/Zan.Gui.Cef/zan.pkg`
+- 清单来源：`github:joyspinch/zan-gui-cef/zan.pkg`
 
 ## Zan.Gui.Charts
 
@@ -608,7 +608,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Gui.Charts`
 - 许可：MIT
-- 清单来源：`packages/Zan.Gui.Charts/zan.pkg`
+- 清单来源：`github:joyspinch/zan-gui-charts/zan.pkg`
 
 ## Zan.Gui.DataTable
 
@@ -622,7 +622,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Gui.DataTable`
 - 许可：MIT
-- 清单来源：`packages/Zan.Gui.DataTable/zan.pkg`
+- 清单来源：`github:joyspinch/zan-gui-datatable/zan.pkg`
 
 ## Zan.Gui.DataTable.Office
 
@@ -636,7 +636,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Gui.DataTable.Office`、`Zan.Gui.DataTable.Office.Collab`、`Zan.Gui.DataTable.Office.Paging`、`Zan.Gui.DataTable.Office.Pivot`、`Zan.Gui.DataTable.Office.Pivot.Drill`、`Zan.Gui.DataTable.Office.Pivot.Fields`、`Zan.Gui.DataTable.Office.Pivot.Slicers`、`Zan.Gui.DataTable.Office.Printing`、`Zan.Gui.DataTable.Office.Sources`
 - 许可：MIT
-- 清单来源：`packages/Zan.Gui.DataTable.Office/zan.pkg`
+- 清单来源：`github:joyspinch/zan-gui-datatable-office/zan.pkg`
 
 ## Zan.Gui.Firefox
 
@@ -650,7 +650,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Gui.Firefox`
 - 许可：MIT
-- 清单来源：`packages/Zan.Gui.Firefox/zan.pkg`
+- 清单来源：`github:joyspinch/zan-gui-firefox/zan.pkg`
 
 ## Zan.Gui.Markup
 
@@ -664,7 +664,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Gui.Markup`、`Zan.Gui.Markup.Forms`、`Zan.Gui.Markup.Navigation`
 - 许可：MIT
-- 清单来源：`packages/Zan.Gui.Markup/zan.pkg`
+- 清单来源：`github:joyspinch/zan-gui-markup/zan.pkg`
 
 ## Zan.Gui.Media
 
@@ -678,7 +678,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Gui.Media`
 - 许可：MIT
-- 清单来源：`packages/Zan.Gui.Media/zan.pkg`
+- 清单来源：`github:joyspinch/zan-gui-media/zan.pkg`
 
 ## Zan.Gui.Testing
 
@@ -692,7 +692,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Gui.Testing`
 - 许可：MIT
-- 清单来源：`packages/Zan.Gui.Testing/zan.pkg`
+- 清单来源：`github:joyspinch/zan-gui-testing/zan.pkg`
 
 ## Zan.Gui.WebView
 
@@ -706,7 +706,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Gui.WebView`
 - 许可：MIT
-- 清单来源：`packages/Zan.Gui.WebView/zan.pkg`
+- 清单来源：`github:joyspinch/zan-gui-webview/zan.pkg`
 
 ## Zan.Gui.Workflow
 
@@ -720,7 +720,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Gui.Workflow`
 - 许可：MIT
-- 清单来源：`packages/Zan.Gui.Workflow/zan.pkg`
+- 清单来源：`github:joyspinch/zan-gui-workflow/zan.pkg`
 
 ## Zan.Gui.Workplace
 
@@ -734,7 +734,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Gui.Workplace`
 - 许可：MIT
-- 清单来源：`packages/Zan.Gui.Workplace/zan.pkg`
+- 清单来源：`github:joyspinch/zan-gui-workplace/zan.pkg`
 
 ## Zan.Hardware
 
@@ -748,7 +748,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Hardware`
 - 许可：MIT
-- 清单来源：`packages/Zan.Hardware/zan.pkg`
+- 清单来源：`github:joyspinch/zan-hardware/zan.pkg`
 
 ## Zan.Hosting
 
@@ -762,7 +762,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Hosting`
 - 许可：MIT
-- 清单来源：`packages/Zan.Hosting/zan.pkg`
+- 清单来源：`github:joyspinch/zan-hosting/zan.pkg`
 
 ## Zan.Industrial
 
@@ -776,7 +776,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Industrial`、`Zan.Industrial.Hmi`
 - 许可：MIT
-- 清单来源：`packages/Zan.Industrial/zan.pkg`
+- 清单来源：`github:joyspinch/zan-industrial/zan.pkg`
 
 ## Zan.IO
 
@@ -790,7 +790,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.IO`、`Zan.IO.Compression`、`Zan.IO.Compression.BZip2`、`Zan.IO.Compression.Lz4`、`Zan.IO.Compression.Zstd`、`Zan.IO.Watch`
 - 许可：MIT
-- 清单来源：`packages/Zan.IO/zan.pkg`
+- 清单来源：`github:joyspinch/zan-io/zan.pkg`
 
 ## Zan.Jobs
 
@@ -804,7 +804,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Jobs`
 - 许可：MIT
-- 清单来源：`packages/Zan.Jobs/zan.pkg`
+- 清单来源：`github:joyspinch/zan-jobs/zan.pkg`
 
 ## Zan.Json
 
@@ -818,7 +818,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Json`、`Zan.Json.Patch`、`Zan.Json.Path`、`Zan.Json.Schema`
 - 许可：MIT
-- 清单来源：`packages/Zan.Json/zan.pkg`
+- 清单来源：`github:joyspinch/zan-json/zan.pkg`
 
 ## Zan.Kafka
 
@@ -832,7 +832,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Kafka`
 - 许可：MIT
-- 清单来源：`packages/Zan.Kafka/zan.pkg`
+- 清单来源：`github:joyspinch/zan-kafka/zan.pkg`
 
 ## Zan.Keychain
 
@@ -846,7 +846,7 @@
 - 版本：0.1.0
 - 命名空间：`Zan.Keychain`、`Zan.Keychain.Testing`
 - 许可：MIT
-- 清单来源：`packages/Zan.Keychain/zan.pkg`
+- 清单来源：`github:joyspinch/zan-keychain/zan.pkg`
 
 ## Zan.Linq
 
@@ -860,7 +860,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Linq`
 - 许可：MIT
-- 清单来源：`packages/Zan.Linq/zan.pkg`
+- 清单来源：`github:joyspinch/zan-linq/zan.pkg`
 
 ## Zan.Mapping
 
@@ -874,7 +874,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Mapping`
 - 许可：MIT
-- 清单来源：`packages/Zan.Mapping/zan.pkg`
+- 清单来源：`github:joyspinch/zan-mapping/zan.pkg`
 
 ## Zan.Media
 
@@ -888,7 +888,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Media`、`Zan.Media.Engine`
 - 许可：MIT
-- 清单来源：`packages/Zan.Media/zan.pkg`
+- 清单来源：`github:joyspinch/zan-media/zan.pkg`
 
 ## Zan.Messaging
 
@@ -902,7 +902,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Messaging`
 - 许可：MIT
-- 清单来源：`packages/Zan.Messaging/zan.pkg`
+- 清单来源：`github:joyspinch/zan-messaging/zan.pkg`
 
 ## Zan.Midi
 
@@ -916,7 +916,7 @@
 - 版本：0.1.0
 - 命名空间：`Zan.Midi`、`Zan.Midi.File`、`Zan.Midi.Testing`
 - 许可：MIT
-- 清单来源：`packages/Zan.Midi/zan.pkg`
+- 清单来源：`github:joyspinch/zan-midi/zan.pkg`
 
 ## Zan.Modeling
 
@@ -930,7 +930,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Modeling`、`Zan.Modeling.Industrial`、`Zan.Modeling.Inspection`、`Zan.Modeling.Preview`
 - 许可：MIT
-- 清单来源：`packages/Zan.Modeling/zan.pkg`
+- 清单来源：`github:joyspinch/zan-modeling/zan.pkg`
 
 ## Zan.Mvc
 
@@ -944,7 +944,7 @@
 - 版本：1.1.0
 - 命名空间：`Zan.Mvc`、`Zan.Mvc.Account`、`Zan.Mvc.Admin`、`Zan.Mvc.Admin.Dev`、`Zan.Mvc.Admin.Media`、`Zan.Mvc.Admin.Monitor`、`Zan.Mvc.Admin.System`、`Zan.Mvc.Admin.Wiki`、`Zan.Mvc.AdminUi`、`Zan.Mvc.Ai`、`Zan.Mvc.Api`、`Zan.Mvc.Core`、`Zan.Mvc.Dao`、`Zan.Mvc.Health`、`Zan.Mvc.Index`、`Zan.Mvc.Live`、`Zan.Mvc.Model`、`Zan.Mvc.Model.Dev`、`Zan.Mvc.Modules.Crud.Controller.Admin.Dev`、`Zan.Mvc.Modules.Crud.Engine`、`Zan.Mvc.Modules.Sys.Controller.Admin.Monitor`、`Zan.Mvc.Odbc`、`Zan.Mvc.Security`、`Zan.Mvc.Services`
 - 许可：MIT
-- 清单来源：`packages/Zan.Mvc/zan.pkg`
+- 清单来源：`github:joyspinch/zan-mvc/zan.pkg`
 
 ## Zan.Net
 
@@ -958,7 +958,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Net`、`Zan.Net.Buffers`、`Zan.Net.Coap`、`Zan.Net.Dns`、`Zan.Net.External`、`Zan.Net.Http`、`Zan.Net.Http.Client`、`Zan.Net.Http.Download`、`Zan.Net.Http.Hpack`、`Zan.Net.Http.Http2`、`Zan.Net.Http.Proxy`、`Zan.Net.Http.Simple`、`Zan.Net.Http.Typed`、`Zan.Net.Https`、`Zan.Net.Mail`、`Zan.Net.Modbus`、`Zan.Net.Mqtt`、`Zan.Net.Ntp`、`Zan.Net.Sip`、`Zan.Net.Sockets`、`Zan.Net.Sse`、`Zan.Net.Tls`、`Zan.Net.WebDav`、`Zan.Net.WebSocket`、`Zan.Net.WebSocket.Secure`
 - 许可：MIT
-- 清单来源：`packages/Zan.Net/zan.pkg`
+- 清单来源：`github:joyspinch/zan-net/zan.pkg`
 
 ## Zan.Nfc
 
@@ -972,7 +972,7 @@
 - 版本：0.1.0
 - 命名空间：`Zan.Nfc`、`Zan.Nfc.Ndef`、`Zan.Nfc.SmartCard`、`Zan.Nfc.Testing`
 - 许可：MIT
-- 清单来源：`packages/Zan.Nfc/zan.pkg`
+- 清单来源：`github:joyspinch/zan-nfc/zan.pkg`
 
 ## Zan.Ocr
 
@@ -986,7 +986,7 @@
 - 版本：0.1.0
 - 命名空间：`Zan.Ocr`、`Zan.Ocr.Testing`
 - 许可：MIT
-- 清单来源：`packages/Zan.Ocr/zan.pkg`
+- 清单来源：`github:joyspinch/zan-ocr/zan.pkg`
 
 ## Zan.Office.Collab
 
@@ -1000,7 +1000,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Office.Collab`、`Zan.Office.Collab.Persistence`
 - 许可：MIT
-- 清单来源：`packages/Zan.Office.Collab/zan.pkg`
+- 清单来源：`github:joyspinch/zan-office-collab/zan.pkg`
 
 ## Zan.Office.Collab.Net
 
@@ -1014,7 +1014,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Office.Collab.Net`
 - 许可：MIT
-- 清单来源：`packages/Zan.Office.Collab.Net/zan.pkg`
+- 清单来源：`github:joyspinch/zan-office-collab-net/zan.pkg`
 
 ## Zan.Office.Core
 
@@ -1028,7 +1028,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Office.Core`、`Zan.Office.Core.Commands`
 - 许可：MIT
-- 清单来源：`packages/Zan.Office.Core/zan.pkg`
+- 清单来源：`github:joyspinch/zan-office-core/zan.pkg`
 
 ## Zan.Office.Format
 
@@ -1042,7 +1042,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Office.Format`
 - 许可：MIT
-- 清单来源：`packages/Zan.Office.Format/zan.pkg`
+- 清单来源：`github:joyspinch/zan-office-format/zan.pkg`
 
 ## Zan.Office.Pdf
 
@@ -1056,7 +1056,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Office.Pdf`
 - 许可：MIT
-- 清单来源：`packages/Zan.Office.Pdf/zan.pkg`
+- 清单来源：`github:joyspinch/zan-office-pdf/zan.pkg`
 
 ## Zan.Office.Workflow
 
@@ -1070,7 +1070,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Office.Workflow`
 - 许可：MIT
-- 清单来源：`packages/Zan.Office.Workflow/zan.pkg`
+- 清单来源：`github:joyspinch/zan-office-workflow/zan.pkg`
 
 ## Zan.Oss
 
@@ -1084,7 +1084,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Oss`
 - 许可：MIT
-- 清单来源：`packages/Zan.Oss/zan.pkg`
+- 清单来源：`github:joyspinch/zan-oss/zan.pkg`
 
 ## Zan.Pdf
 
@@ -1098,7 +1098,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Pdf`
 - 许可：MIT
-- 清单来源：`packages/Zan.Pdf/zan.pkg`
+- 清单来源：`github:joyspinch/zan-pdf/zan.pkg`
 
 ## Zan.Pptx
 
@@ -1112,7 +1112,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Pptx`
 - 许可：MIT
-- 清单来源：`packages/Zan.Pptx/zan.pkg`
+- 清单来源：`github:joyspinch/zan-pptx/zan.pkg`
 
 ## Zan.RabbitMQ
 
@@ -1126,7 +1126,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.RabbitMQ`
 - 许可：MIT
-- 清单来源：`packages/Zan.RabbitMQ/zan.pkg`
+- 清单来源：`github:joyspinch/zan-rabbitmq/zan.pkg`
 
 ## Zan.Render3D
 
@@ -1140,7 +1140,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Render3D.Abstractions`、`Zan.Render3D.Assets`、`Zan.Render3D.Embedding`、`Zan.Render3D.Quality`、`Zan.Render3D.Rhi`、`Zan.Render3D.Rhi.D3D12`、`Zan.Render3D.Rhi.Metal`、`Zan.Render3D.Rhi.OpenGl`、`Zan.Render3D.Rhi.Universal`、`Zan.Render3D.Rhi.Vulkan`、`Zan.Render3D.Rhi.WebGpu`、`Zan.Render3D.Software`
 - 许可：MIT
-- 清单来源：`packages/Zan.Render3D/zan.pkg`
+- 清单来源：`github:joyspinch/zan-render3d/zan.pkg`
 
 ## Zan.Resilience
 
@@ -1154,7 +1154,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Resilience`
 - 许可：MIT
-- 清单来源：`packages/Zan.Resilience/zan.pkg`
+- 清单来源：`github:joyspinch/zan-resilience/zan.pkg`
 
 ## Zan.Resources
 
@@ -1168,7 +1168,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Resources`
 - 许可：MIT
-- 清单来源：`packages/Zan.Resources/zan.pkg`
+- 清单来源：`github:joyspinch/zan-resources/zan.pkg`
 
 ## Zan.Scripting
 
@@ -1182,7 +1182,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Scripting`
 - 许可：MIT
-- 清单来源：`packages/Zan.Scripting/zan.pkg`
+- 清单来源：`github:joyspinch/zan-scripting/zan.pkg`
 
 ## Zan.Sdk.Core
 
@@ -1196,7 +1196,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Sdk.Core`、`Zan.Sdk.Core.Http`
 - 许可：MIT
-- 清单来源：`packages/Zan.Sdk.Core/zan.pkg`
+- 清单来源：`github:joyspinch/zan-sdk-core/zan.pkg`
 
 ## Zan.Sdk.Hikvision
 
@@ -1210,7 +1210,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Sdk.Hikvision`、`Zan.Sdk.Hikvision.Artemis`、`Zan.Sdk.Hikvision.Discovery`、`Zan.Sdk.Hikvision.GigEVision`、`Zan.Sdk.Hikvision.HCNet`、`Zan.Sdk.Hikvision.Isapi`、`Zan.Sdk.Hikvision.Mvs`、`Zan.Sdk.Hikvision.Rtsp`
 - 许可：MIT
-- 清单来源：`packages/Zan.Sdk.Hikvision/zan.pkg`
+- 清单来源：`github:joyspinch/zan-sdk-hikvision/zan.pkg`
 
 ## Zan.Sdk.Steam
 
@@ -1224,7 +1224,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Sdk.Steam`
 - 许可：MIT
-- 清单来源：`packages/Zan.Sdk.Steam/zan.pkg`
+- 清单来源：`github:joyspinch/zan-sdk-steam/zan.pkg`
 
 ## Zan.Security
 
@@ -1238,7 +1238,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Security`、`Zan.Security.Cryptography`、`Zan.Security.Permissions`
 - 许可：MIT
-- 清单来源：`packages/Zan.Security/zan.pkg`
+- 清单来源：`github:joyspinch/zan-security/zan.pkg`
 
 ## Zan.SerialPort
 
@@ -1252,7 +1252,7 @@
 - 版本：0.1.0
 - 命名空间：`Zan.SerialPort`、`Zan.SerialPort.Testing`
 - 许可：MIT
-- 清单来源：`packages/Zan.SerialPort/zan.pkg`
+- 清单来源：`github:joyspinch/zan-serialport/zan.pkg`
 
 ## Zan.Snmp
 
@@ -1266,7 +1266,7 @@
 - 版本：0.1.0
 - 命名空间：`Zan.Snmp`、`Zan.Snmp.Testing`
 - 许可：MIT
-- 清单来源：`packages/Zan.Snmp/zan.pkg`
+- 清单来源：`github:joyspinch/zan-snmp/zan.pkg`
 
 ## Zan.Speech
 
@@ -1280,7 +1280,7 @@
 - 版本：0.1.0
 - 命名空间：`Zan.Speech`、`Zan.Speech.Testing`
 - 许可：MIT
-- 清单来源：`packages/Zan.Speech/zan.pkg`
+- 清单来源：`github:joyspinch/zan-speech/zan.pkg`
 
 ## Zan.Ssh
 
@@ -1294,7 +1294,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Ssh`
 - 许可：MIT
-- 清单来源：`packages/Zan.Ssh/zan.pkg`
+- 清单来源：`github:joyspinch/zan-ssh/zan.pkg`
 
 ## Zan.Tensor
 
@@ -1308,7 +1308,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Tensor`
 - 许可：MIT
-- 清单来源：`packages/Zan.Tensor/zan.pkg`
+- 清单来源：`github:joyspinch/zan-tensor/zan.pkg`
 
 ## Zan.Testing
 
@@ -1322,7 +1322,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Testing`、`Zan.Testing.Fixtures`、`Zan.Testing.Mocks`
 - 许可：MIT
-- 清单来源：`packages/Zan.Testing/zan.pkg`
+- 清单来源：`github:joyspinch/zan-testing/zan.pkg`
 
 ## Zan.Text
 
@@ -1336,7 +1336,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Text`、`Zan.Text.CodePage`、`Zan.Text.Html`、`Zan.Text.RegularExpressions`
 - 许可：MIT
-- 清单来源：`packages/Zan.Text/zan.pkg`
+- 清单来源：`github:joyspinch/zan-text/zan.pkg`
 
 ## Zan.TextLayout
 
@@ -1350,7 +1350,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.TextLayout`
 - 许可：MIT
-- 清单来源：`packages/Zan.TextLayout/zan.pkg`
+- 清单来源：`github:joyspinch/zan-textlayout/zan.pkg`
 
 ## Zan.Usb
 
@@ -1364,7 +1364,7 @@
 - 版本：0.1.0
 - 命名空间：`Zan.Usb`、`Zan.Usb.Hid`、`Zan.Usb.Testing`
 - 许可：MIT
-- 清单来源：`packages/Zan.Usb/zan.pkg`
+- 清单来源：`github:joyspinch/zan-usb/zan.pkg`
 
 ## Zan.Validation
 
@@ -1378,7 +1378,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Validation`
 - 许可：MIT
-- 清单来源：`packages/Zan.Validation/zan.pkg`
+- 清单来源：`github:joyspinch/zan-validation/zan.pkg`
 
 ## Zan.Web
 
@@ -1392,7 +1392,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Web`、`Zan.Web.Docs`
 - 许可：MIT
-- 清单来源：`packages/Zan.Web/zan.pkg`
+- 清单来源：`github:joyspinch/zan-web/zan.pkg`
 
 ## Zan.Web3
 
@@ -1406,7 +1406,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Web3.AccountAbstraction`、`Zan.Web3.Chains`、`Zan.Web3.Contracts`、`Zan.Web3.Dex`、`Zan.Web3.Encoding`、`Zan.Web3.Rpc`、`Zan.Web3.Types`
 - 许可：MIT
-- 清单来源：`packages/Zan.Web3/zan.pkg`
+- 清单来源：`github:joyspinch/zan-web3/zan.pkg`
 
 ## Zan.Workflow
 
@@ -1420,7 +1420,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Workflow`
 - 许可：MIT
-- 清单来源：`packages/Zan.Workflow/zan.pkg`
+- 清单来源：`github:joyspinch/zan-workflow/zan.pkg`
 
 ## Zan.Xlsx
 
@@ -1434,7 +1434,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Xlsx`、`Zan.Xlsx.Formula`、`Zan.Xlsx.Paging`
 - 许可：MIT
-- 清单来源：`packages/Zan.Xlsx/zan.pkg`
+- 清单来源：`github:joyspinch/zan-xlsx/zan.pkg`
 
 ## Zan.Xml
 
@@ -1448,7 +1448,7 @@
 - 版本：1.0.0
 - 命名空间：`Zan.Xml`
 - 许可：MIT
-- 清单来源：`packages/Zan.Xml/zan.pkg`
+- 清单来源：`github:joyspinch/zan-xml/zan.pkg`
 
 ## 核实来源
 

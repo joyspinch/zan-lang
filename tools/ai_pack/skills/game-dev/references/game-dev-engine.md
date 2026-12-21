@@ -1,8 +1,8 @@
-# Zan 游戏开发——引擎定式（packages/Zan.Game 全子系统）
+# Zan 游戏开发——引擎定式（github:joyspinch/zan-game 全子系统）
 
 > 从 game-dev SKILL.md 拆出：现代引擎架构、基础设施、2D 物理、寻路、粒子、资源运行时、音频、程序化生成、公共基座、放置挂机、联机同步、基座引擎体系。
 
-## 现代游戏引擎架构与素材/混合方案（packages/Zan.Game）
+## 现代游戏引擎架构与素材/混合方案（github:joyspinch/zan-game）
 
 - **视差背景与贴图取景（Zan.Game.Kit）**：背景图放大到比视口宽（cover×1.2）后，
   按相机偏移**裁源矩形**取景（`CDraw.BlitImageSrc` / `CKitBackdrop.Draw`），
@@ -284,7 +284,7 @@
 
 - **渲染引擎与游戏引擎职责严格解耦**：
   - 渲染引擎（`<zan-gui>/src/Zan/Gui/Graphics`、GPU Quad Batcher `SpriteBatch`、纹理烘焙 `BakeSprite`、`Canvas`）只管 GPU 显存纹理、视口裁剪与着色器四边形极速绘制（实测 10,000 精灵仅 0.085ms/frame），不包含任何血量、碰撞或游戏业务概念。
-  - 游戏引擎（`packages/Zan.Game`）负责纯逻辑状态推进、定步时钟、空间检索、路径解算，向渲染引擎单向提交轻量绘制指令。
+  - 游戏引擎（`github:joyspinch/zan-game`）负责纯逻辑状态推进、定步时钟、空间检索、路径解算，向渲染引擎单向提交轻量绘制指令。
 - **L0 核心底座（Zan.Game.Core）**：
   - `GameClock`：固定时间步长（50Hz/60Hz），`InterpolationAlpha` 导出亚帧平滑插值比例，严格内置 `maxAccumulator` 熔断防止“螺旋死锁”。
   - `Camera2D`：支持阻尼指数衰减屏幕震颤（`Shake`）、平滑 Lerp 跟随及视锥矩形裁剪判定（`IsVisible`）。

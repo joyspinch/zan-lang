@@ -35,7 +35,7 @@
   `ZAN_UI_OUT` 指向临时输出目录。宿主若支持指定配置目录，将它指向临时目录，
   用待测工程的绝对路径初始化启动工程。命中区 id 每帧分配，判断视图是否
   切换时比较矩形集合。
-- 编译：`zanc <file>.zan --auto-stdlib -o out.exe`。`packages/Zan.Gui` 的
+- 编译：`zanc <file>.zan --auto-stdlib -o out.exe`。`github:joyspinch/zan-gui` 的
   Zan 源码随程序编入。
 - 跑起来真实看一眼,截图对照自查清单(截图必须锚定被调试窗口的 PID、按窗口
   截取并先验证再判断);交互(点击/拖拽/键盘)用

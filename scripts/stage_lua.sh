@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the Lua runtime that System.Scripting.Lua dlopen()s and stage it into
-# <repo>/packages/Zan.Scripting/src/Zan/Scripting/drivers/<target>. Run on the
+# <repo>/../zan-packages-split/zan-scripting/src/Zan/Scripting/drivers/<target>. Run on the
 # matching native host (linux-x64 / linux-arm64 / macos-x64 / macos-arm64).
 #
 #   scripts/stage_lua.sh linux-x64
@@ -13,7 +13,7 @@ set -euo pipefail
 TARGET="${1:?usage: stage_lua.sh <linux-x64|linux-arm64|macos-x64|macos-arm64|android-x64|android-arm64> [version]}"
 VERSION="${2:-5.4.6}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DEST="$ROOT/packages/Zan.Scripting/src/Zan/Scripting/drivers/$TARGET"
+DEST="$ROOT/../zan-packages-split/zan-scripting/src/Zan/Scripting/drivers/$TARGET"
 WORK="$ROOT/_scratch/zan-lua-$VERSION"
 SRC="$WORK/lua-$VERSION/src"
 

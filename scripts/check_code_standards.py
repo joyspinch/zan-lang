@@ -541,7 +541,7 @@ def _mvc_hygiene_findings(rel_path: str, text: str) -> List[Tuple[str, str]]:
     norm = rel_path.replace("\\", "/")
     if not norm.endswith(".zan"):
         return []
-    if not (norm.startswith("packages/Zan.Mvc/src/") or norm.startswith("templates/server/")):
+    if not (norm.startswith("../zan-packages-split/zan-mvc/src/") or norm.startswith("templates/server/")):
         return []
     findings: List[Tuple[str, str]] = []
     clean = declaration_text(text)
@@ -631,7 +631,7 @@ def mvc_hygiene_violations(rel_path: str, text: str, base: Optional[str] = None)
 
 
 def audit_mvc() -> int:
-    """Audit packages/Zan.Mvc and templates/server for Rule 10 MVC/ORM hygiene."""
+    """Audit ../zan-packages-split/zan-mvc and templates/server for Rule 10 MVC/ORM hygiene."""
     roots = [os.path.join(REPO_ROOT, "packages", "Zan.Mvc", "src"), os.path.join(REPO_ROOT, "templates", "server")]
     counts = {"files": 0, "shell_dao": 0, "redundant_route": 0, "self_url": 0}
     for root in roots:

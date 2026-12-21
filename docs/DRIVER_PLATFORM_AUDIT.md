@@ -59,7 +59,7 @@ python -B tests/driver_platform/audit.py --targets android-x64 android-arm64 --p
 | SQLite | Linux x64、ARM64 及两种 musl 目标改用静态归档，两个 macOS 目标也通过链接。iOS ARM64 使用系统 SQLite，IPA 中的可执行文件引用 `/usr/lib/libsqlite3.dylib` | 本表只验证普通 SQLite。macOS 已有动态库最低系统版本分别为 x64 的 15 和 ARM64 的 14，高于编译目标 11。OHOS 两个架构和 Wasm 仍缺 SQLite 链接支持 |
 | Lua | Windows、Linux、macOS 的 8 个桌面目标均附带库。Android 两种 ABI 的 APK 分别包含对应的 `liblua5.4.so`，均执行 `6*7` 得到 `42`。`lua_tolstring` 返回的字节在弹栈前按长度复制，测试覆盖内嵌 NUL 和关闭虚拟机后读取列表 | Linux 交叉工具链默认静态链接，随附 `.so` 不代表可以动态加载。未在 Linux、macOS、iOS、OHOS、Wasm 运行 Lua |
 
-[AndroidWebView](../packages/Zan.Gui.WebView/src/Zan/Gui/WebView/AndroidWebView.zan) 通过 JNI 注册 [ZanWeb](../toolchain/apk-shell/java/org/zan/app/ZanWeb.java) 回调。`NativeActivity` 把窗口表面交给 EGL，普通内容子视图有布局却无法显示。本轮在系统应用面板放置 WebView，不依赖旧 `libzan_gui.so`。更新 Java 后用 `scripts/build_apk_shell_dex.sh` 重建 `classes.dex`，同步到编译器旁的 `apk-shell`。重建 Android Lua 使用 `ANDROID_NDK_HOME` 指向 NDK，分别执行 `scripts/stage_lua.sh android-x64` 和 `scripts/stage_lua.sh android-arm64`。本次使用 NDK 27.2.12479018 和 Lua 5.4.6，发行时保留 [Lua 许可](../packages/Zan.Scripting/src/Zan/Scripting/drivers/LUA-LICENSE.txt)。
+[AndroidWebView](https://github.com/joyspinch/zan-gui-webview/blob/main/src/Zan/Gui/WebView/AndroidWebView.zan) 通过 JNI 注册 [ZanWeb](../toolchain/apk-shell/java/org/zan/app/ZanWeb.java) 回调。`NativeActivity` 把窗口表面交给 EGL，普通内容子视图有布局却无法显示。本轮在系统应用面板放置 WebView，不依赖旧 `libzan_gui.so`。更新 Java 后用 `scripts/build_apk_shell_dex.sh` 重建 `classes.dex`，同步到编译器旁的 `apk-shell`。重建 Android Lua 使用 `ANDROID_NDK_HOME` 指向 NDK，分别执行 `scripts/stage_lua.sh android-x64` 和 `scripts/stage_lua.sh android-arm64`。本次使用 NDK 27.2.12479018 和 Lua 5.4.6，发行时保留 [Lua 许可](https://github.com/joyspinch/zan-scripting/blob/main/src/Zan/Scripting/drivers/LUA-LICENSE.txt)。
 
 本轮定向 CTest 共 10 项，首轮 9 项通过，`case_lua_embed_smoke` 在驱动真正随包加载后触发 ARC 检查。修复字符串所有权并增加回归断言后，单项复跑通过。编译器两个自举阶段对环境标识、Lua 和 SQLite 参数三个用例的差分结果一致。未跑全量测试。
 
@@ -68,7 +68,7 @@ python -B tests/driver_platform/audit.py --targets android-x64 android-arm64 --p
 | 优先级 | 影响 | 证据和验收方式 |
 |---|---|---|
 | 高 | Android WebView 返回可用，实际没有网页 | 两次安装不同包名的离线探针，均得到 `Handle 1 bridge`，红色 HTML 页面没有出现，点击后显示 `JS []` 且没有标题。接通后应显示页面，执行 `6*7` 应得到 `42`，标题为 `Page` |
-| 高 | Windows x64 独立 WebView 应用缺加载器 | `WebAudit.exe` 已生成，旁边没有 `WebView2Loader.dll`。[WebView2](../packages/Zan.Gui.WebView/src/Zan/Gui/WebView/WebView2.zan) 需要动态加载它。未验证全局已有该 DLL 的机器 |
+| 高 | Windows x64 独立 WebView 应用缺加载器 | `WebAudit.exe` 已生成，旁边没有 `WebView2Loader.dll`。[WebView2](https://github.com/joyspinch/zan-gui-webview/blob/main/src/Zan/Gui/WebView/WebView2.zan) 需要动态加载它。未验证全局已有该 DLL 的机器 |
 | 高 | Android 和 OHOS 可能按 Linux 选择驱动 | Android x64 上 `OperatingSystem.Platform`、`RuntimeInformation.OSDescription`、`RuntimeInformation.RuntimeIdentifier` 依次输出 `android`、`Linux`、`linux-x64`。OHOS 同样会先命中 `LINUX`，仅做了源码核对 |
 | 高 | Windows ARM64 GUI、视频链接失败 | `lld` 找不到 `-lbcrypt`。独立 `VideoDecoder.Open` 可复现，单独编译 `File.Exists`、`ImageCodec.Width`、`AudioStream.Create`、`SpriteSheet.Create` 均成功。需同时复核工具链导入库与运行时附加库选择 |
 | 高 | 默认 OpenHarmony HAP 无法启动 | 两个架构的 GUI、媒体、Lua 共 6 个包都有 `libentry.so`，全部缺 `ets/modules.abc` 且未签名。补齐本地 ArkTS 壳和签名后还需设备启动验证 |
@@ -97,31 +97,31 @@ python -B tests/driver_platform/audit.py --targets android-x64 android-arm64 --p
 
 - API 35、1080×2400、无窗口只读 AVD、SwiftShader。x86_64 原生和 arm64-v8a 翻译执行的按钮截图在点击前后分别一致。x64 上 `Tap me → Clicks 1 → Home → 恢复后 Clicks 1 → Clicks 2`，进程号保持不变。未覆盖进程被回收后重建或 ARM 真机。
 - 三次强制停止再启动，`am start -W` 报告 107 至 178 ms，从启动到截图首次采到蓝色按钮分别约 5.42、5.34、4.72 秒。中间有黑屏。采样包含截图开销，不能据此判定真机帧耗时或根因。
-- 两个 GUI APK 只包含对应架构的 `libmain.so`，均可见全局 `main`、`android_main`、`ANativeActivity_onCreate`，动态依赖含 `libandroid`、EGL 和 GLESv2。`Platform/Common/Platform.zan` 选中 `AndroidPlatform`，[AndroidGlue](../packages/Zan.Gui/src/Zan/Gui/Platform/Android/AndroidGlue.zan) 接管 NDK glue。[AndroidPlatform](../packages/Zan.Gui/src/Zan/Gui/Platform/Android/AndroidPlatform.zan) 注册输入与生命周期回调。
-- APK 的 `classes.dex` 含 [ZanWeb](../toolchain/apk-shell/java/org/zan/app/ZanWeb.java)。[AndroidWebView](../packages/Zan.Gui.WebView/src/Zan/Gui/WebView/AndroidWebView.zan) 的 `Create` 只分配字典句柄，`SetFrame` 为空，`LoadHtml` 只记录 URL 与序号，`Eval` 恒返回空串，`HasBridge` 恒为真，没有调用 Java 桥或注册事件接收器。Windows 走 WebView2，macOS 走 WKWebView，Linux、iOS、OHOS、Wasm 在此 [WebViewBackend](../packages/Zan.Gui.WebView/src/Zan/Gui/WebView/WebViewBackend.zan) 返回 0。其他浏览器包不在此结论内。
+- 两个 GUI APK 只包含对应架构的 `libmain.so`，均可见全局 `main`、`android_main`、`ANativeActivity_onCreate`，动态依赖含 `libandroid`、EGL 和 GLESv2。`Platform/Common/Platform.zan` 选中 `AndroidPlatform`，[AndroidGlue](https://github.com/joyspinch/zan-gui/blob/main/src/Zan/Gui/Platform/Android/AndroidGlue.zan) 接管 NDK glue。[AndroidPlatform](https://github.com/joyspinch/zan-gui/blob/main/src/Zan/Gui/Platform/Android/AndroidPlatform.zan) 注册输入与生命周期回调。
+- APK 的 `classes.dex` 含 [ZanWeb](../toolchain/apk-shell/java/org/zan/app/ZanWeb.java)。[AndroidWebView](https://github.com/joyspinch/zan-gui-webview/blob/main/src/Zan/Gui/WebView/AndroidWebView.zan) 的 `Create` 只分配字典句柄，`SetFrame` 为空，`LoadHtml` 只记录 URL 与序号，`Eval` 恒返回空串，`HasBridge` 恒为真，没有调用 Java 桥或注册事件接收器。Windows 走 WebView2，macOS 走 WKWebView，Linux、iOS、OHOS、Wasm 在此 [WebViewBackend](https://github.com/joyspinch/zan-gui-webview/blob/main/src/Zan/Gui/WebView/WebViewBackend.zan) 返回 0。其他浏览器包不在此结论内。
 - x64 附加运行探针显示 `SQL 1 PCM 480 SVG 16 Lua no`。分别验证内存表插入一行、成功写入 480 帧静音、SVG 解码宽度 16 和 Lua 探测失败。没有验证扬声器发声、视频硬解或数据库加密。
 
 ### 宿主设备服务
 
-以下按源码调用链核对。`Platform.Device()` 由各平台 Shell 提供。[MobileBase](../packages/Zan.Gui/src/Zan/Gui/Platform/Common/MobileBase.zan) 同时被 Android、iOS、OHOS、Wasm 和原生 Wayland 继承。以下只列会影响具体功能的差异。
+以下按源码调用链核对。`Platform.Device()` 由各平台 Shell 提供。[MobileBase](https://github.com/joyspinch/zan-gui/blob/main/src/Zan/Gui/Platform/Common/MobileBase.zan) 同时被 Android、iOS、OHOS、Wasm 和原生 Wayland 继承。以下只列会影响具体功能的差异。
 
 | 功能 | 当前行为 |
 |---|---|
 | 传感器、定位、生物识别、网络、权限 | 基类读写缓存或模拟值，网络初值 1，权限未登记时返回 0，请求只再查一次。上述平台未发现相应的原生查询或授权弹窗实现 |
 | 通知和分享 | 基类 `NotificationSend`、`ShareText` 直接返回 0。Windows 的 `ShareText` 复制到剪贴板 |
-| `Zan.Hardware` 宿主 | [HardwareHost](../packages/Zan.Hardware/src/Zan/Hardware/HardwareHost.zan) 需要外部注册。仓库中仅找到 `hardware_headless` 的测试注册。无宿主时权限返回 `Unknown`，分享返回 `false`，通知返回 `-1`。直接适配 GUI 时要注意 `PermissionStatus.Granted` 为 0，不能把基类默认值当系统授权 |
+| `Zan.Hardware` 宿主 | [HardwareHost](https://github.com/joyspinch/zan-hardware/blob/main/src/Zan/Hardware/HardwareHost.zan) 需要外部注册。仓库中仅找到 `hardware_headless` 的测试注册。无宿主时权限返回 `Unknown`，分享返回 `false`，通知返回 `-1`。直接适配 GUI 时要注意 `PermissionStatus.Granted` 为 0，不能把基类默认值当系统授权 |
 | 触觉、亮度、键盘 | iOS 有触觉和亮度实现。Android 上触觉为空、亮度只写字段，已接入 IME 和安全区，但 `KeyboardHeight()` 仍读取初值 0。iOS 和 OHOS 有键盘高度更新路径 |
-| 文件选择 | `MobileBase.PickFile` 返回空串。独立的 [FileDialog](../packages/Zan.Gui/src/Zan/Gui/Dialogs/FileDialog.zan) 有各平台分支，Android 经 `ZanFiles` 和 JNI 走系统文件选择器。未实测选取和保存 |
-| 剪贴板 | [EnginePal](../packages/Zan.Gui/src/Zan/Gui/Platform/Common/EnginePal.zan) 给 iOS 和 OHOS 的 `NativeClipboard` 选择空实现，`Clipboard` 经 `Platform.Input()` 却有系统实现。Android 设置文本会忽略 JNI 返回值。Wayland 使用进程内文本槽，且静态初始化先选 `LinuxClipboard`，后续按 `IsActive` 选择的逻辑受空值判断限制 |
-| Linux Wayland 和无障碍 | [WaylandPlatform](../packages/Zan.Gui/src/Zan/Gui/Platform/Wayland/WaylandPlatform.zan) 明列 text-input-v3、拖放、指针锁定、分数缩放和多窗口等缺口。[PlatformAccessibility](../packages/Zan.Gui/src/Zan/Gui/Platform/Common/PlatformAccessibility.zan) 仅注册 Windows 和 macOS 桥 |
+| 文件选择 | `MobileBase.PickFile` 返回空串。独立的 [FileDialog](https://github.com/joyspinch/zan-gui/blob/main/src/Zan/Gui/Dialogs/FileDialog.zan) 有各平台分支，Android 经 `ZanFiles` 和 JNI 走系统文件选择器。未实测选取和保存 |
+| 剪贴板 | [EnginePal](https://github.com/joyspinch/zan-gui/blob/main/src/Zan/Gui/Platform/Common/EnginePal.zan) 给 iOS 和 OHOS 的 `NativeClipboard` 选择空实现，`Clipboard` 经 `Platform.Input()` 却有系统实现。Android 设置文本会忽略 JNI 返回值。Wayland 使用进程内文本槽，且静态初始化先选 `LinuxClipboard`，后续按 `IsActive` 选择的逻辑受空值判断限制 |
+| Linux Wayland 和无障碍 | [WaylandPlatform](https://github.com/joyspinch/zan-gui/blob/main/src/Zan/Gui/Platform/Wayland/WaylandPlatform.zan) 明列 text-input-v3、拖放、指针锁定、分数缩放和多窗口等缺口。[PlatformAccessibility](https://github.com/joyspinch/zan-gui/blob/main/src/Zan/Gui/Platform/Common/PlatformAccessibility.zan) 仅注册 Windows 和 macOS 桥 |
 
 ### 原生库与包内实现的区别
 
 - [TargetSpec](../src/compiler/Base/TargetSpec.zan) 为 Android 和 OHOS 同时定义 `LINUX`。标准库 [RuntimeInformation](../stdlib/System/RuntimeInformation.zan) 两处先判断 `LINUX`，且 Android RID 分支写死 ARM64，缺 OHOS 分支。`OperatingSystem.Platform` 与 GUI 平台选择已有专门判断。
-- [AudioDevice](../packages/Zan.Desktop/src/Zan/Desktop/Media/AudioEngine/AudioDevice.zan) 区分 Windows、Apple、AAudio、OHAudio、ALSA 和 WebAudio。[旧 AudioDevice](../src/drivers/Audio/AudioDevice.zan) 只分 Windows、Apple 和 Linux，Android 与 OHOS 会落到 ALSA。图片走 `ImageCacheEngine`。[VideoPlayer](../packages/Zan.Media/src/Zan/Media/Engine/VideoPlayer.zan) 有内置 Y4M、Windows MF、Apple AVFoundation/VideoToolbox、Android MediaCodec、OHOS RTSP、Linux GStreamer 和 FFmpeg 路径。`VideoNative.IsAvailable()` 仅表示 FFmpeg 探测结果。
+- [AudioDevice](https://github.com/joyspinch/zan-desktop/blob/main/src/Zan/Desktop/Media/AudioEngine/AudioDevice.zan) 区分 Windows、Apple、AAudio、OHAudio、ALSA 和 WebAudio。[旧 AudioDevice](../src/drivers/Audio/AudioDevice.zan) 只分 Windows、Apple 和 Linux，Android 与 OHOS 会落到 ALSA。图片走 `ImageCacheEngine`。[VideoPlayer](https://github.com/joyspinch/zan-media/blob/main/src/Zan/Media/Engine/VideoPlayer.zan) 有内置 Y4M、Windows MF、Apple AVFoundation/VideoToolbox、Android MediaCodec、OHOS RTSP、Linux GStreamer 和 FFmpeg 路径。`VideoNative.IsAvailable()` 仅表示 FFmpeg 探测结果。
 - 仓库保留 GUI、音频、图片、游戏、视频五组仅 Android ARM64 的 `libzan_*.so`。生产 Zan 源码未找到对这五个名字的直接 `DllImport` 或 `Interop.Load` 调用。[CMakeLists](../CMakeLists.txt) 也说明常规构建不生成这五个独立库。缺少 x64 旧库不能单独作为判定依据。
 - [独立驱动脚本](../scripts/build_pure_zan_drivers.ps1) 覆盖图片、音频、视频、硬件加速，安装目录仍用 `src/System/...`。不安装试构建 `zan_image`，Android ARM64 缺 `build/cross/android-arm64/libzantimer.a`，Windows x64 链接缺 `zan_arr_new`、`zan_str_release` 等。其余三个独立库未逐个构建，硬件指令路径未跑性能或正确性测试。
-- [NativeDriverLinker](../src/compiler/Driver/NativeDriverLinker.zan) 对 Wasm 直接返回。`BundleSharedDrivers` 在 `SharedDriverNames.Count == 0` 时提前退出，跳过下方运行时动态加载组件的条件清单扫描。WebView 已声明 `WebView2Loader if WebView`。Lua 通过 `Interop.Load` 查库，[清单](../packages/Zan.Scripting/src/Zan/Scripting/drivers/driver.manifest) 只有 `lua`，还缺动态加载条件。修复时需分别验证独立应用、与 SQLite 共用的应用及未引用时的裁剪。
+- [NativeDriverLinker](../src/compiler/Driver/NativeDriverLinker.zan) 对 Wasm 直接返回。`BundleSharedDrivers` 在 `SharedDriverNames.Count == 0` 时提前退出，跳过下方运行时动态加载组件的条件清单扫描。WebView 已声明 `WebView2Loader if WebView`。Lua 通过 `Interop.Load` 查库，[清单](https://github.com/joyspinch/zan-scripting/blob/main/src/Zan/Scripting/drivers/driver.manifest) 只有 `lua`，还缺动态加载条件。修复时需分别验证独立应用、与 SQLite 共用的应用及未引用时的裁剪。
 - Windows ARM64 的 I/O 依赖另见 [RuntimeLocator](../src/compiler/Driver/RuntimeLocator.zan) 和 [NativeLinker](../src/compiler/Driver/NativeLinker.zan)。前者会附加 `bcrypt`，后者的 MinGW 搜索目录里缺 `libbcrypt.a`。
 
 ## 复查方法

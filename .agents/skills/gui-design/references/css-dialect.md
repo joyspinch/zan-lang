@@ -2,7 +2,7 @@
 
 > 引擎认什么、不认什么，改皮肤/CSS 前先查本册；正文只保留排版规范。
 
-皮肤使用 CSS 子集。遇到规则没有生效，先核对 `Css.zan` 与 `StyleSheet/StyleSheet.zan` 的解析和应用逻辑。仓内路径为 `packages/Zan.Gui/src/Zan/Gui/Core/Styling/`。
+皮肤使用 CSS 子集。遇到规则没有生效，先核对 `Css.zan` 与 `StyleSheet/StyleSheet.zan` 的解析和应用逻辑。仓内路径为 `github:joyspinch/zan-gui/src/Zan/Gui/Core/Styling/`。
 
 - **八位十六进制是 `AARRGGBB`,alpha 在前**(`#22c9962f` = alpha 0x22 的金色)。
   按网页习惯写成 `#c9962f22` 会被读成 alpha=c9 的暗红——hover 一整块变不透明

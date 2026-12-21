@@ -48,7 +48,7 @@ using Gui.Widget;
 - **模块化浏览器与专业控件**：按需引入 `Zan.Gui.WebView`（WebView2/WKWebView/WebKitGTK）、`Zan.Gui.Cef`、`Zan.Gui.Firefox`，以及 `Zan.Gui.Charts`、`Zan.Gui.DataTable`、`Zan.Gui.CodeEditor`、`Zan.Gui.Designer`、`Zan.Gui.Workplace`、`Zan.Gui.Workflow`（无限画布工作流编辑器）。
 
 ```zan-fragment
-// 来自 packages/Zan.Gui.Markup/src/Gui/Markup/Html/Html.zan
+// 来自 github:joyspinch/zan-gui-markup/src/Gui/Markup/Html/Html.zan
 Control root = Html.Load(app, html, handlers, baseDir);
 ```
 
@@ -101,7 +101,7 @@ Zan 提供一整套**零 GUI 依赖、纯 Zan 实现**的办公文档处理与�
 ## 核实来源
 
 - `packages/*/zan.pkg`、`packages/*/README.md`：第一方包清单、命名空间与成熟度。
-- `packages/Zan.Gui/README.md`、`packages/Zan.Gui.Markup/src/Gui/Markup/Html/Html.zan`：138 控件 GUI 与声明式标记装载。
-- `packages/Zan.Render3D/`、`packages/Zan.Xlsx/`、`packages/Zan.Office.Collab/`、`packages/Zan.Media/`、`packages/Zan.Workflow/`：3D、无头 Office、媒体与工作流实现。
-- `packages/Zan.Web/README.md`、`packages/Zan.Mvc/README.md`、`packages/Zan.Data/README.md`、`packages/Zan.Ai/README.md`：服务端、数据库与 AI 能力。
+- `github:joyspinch/zan-gui/README.md`、`github:joyspinch/zan-gui-markup/src/Gui/Markup/Html/Html.zan`：138 控件 GUI 与声明式标记装载。
+- `github:joyspinch/zan-render3d/`、`github:joyspinch/zan-xlsx/`、`github:joyspinch/zan-office-collab/`、`github:joyspinch/zan-media/`、`github:joyspinch/zan-workflow/`：3D、无头 Office、媒体与工作流实现。
+- `github:joyspinch/zan-web/README.md`、`github:joyspinch/zan-mvc/README.md`、`github:joyspinch/zan-data/README.md`、`github:joyspinch/zan-ai/README.md`：服务端、数据库与 AI 能力。
 - `AGENTS.md` §18：按导入精确裁剪规则。

@@ -323,7 +323,7 @@
   （VEH）在检测到 `__SANITIZE_ADDRESS__` 或 `__has_feature(address_sanitizer)` 时必须跳过安装，
   避免进程在 CRT 析构（`__asan_unregister_globals`）退出时被 VEH 二次拦截并在未初始化的
   stdio 上 `fopen` 发生二次 access violation。
-- **AI 管线三件套的定式（`System.Ai`，坑出处：`packages/Zan.Ai` 落地）**：
+- **AI 管线三件套的定式（`System.Ai`，坑出处：`github:joyspinch/zan-ai` 落地）**：
   ① **失败用返回值不用异常**：网络失败是常态（超时、断网、5xx），
   `Complete` 返回 `null` + `client.lastError` 给出可读原因，比抛异常顺手——
   调用方不必到处包 try/catch，也不会漏掉一个异常分支。

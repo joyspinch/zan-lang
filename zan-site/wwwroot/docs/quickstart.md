@@ -132,4 +132,4 @@ These paths refer to the source repository or SDK, not necessarily the binary di
 - `zan-site/agent-guide.md`, `zan-site/src/onboarding.js`
 - `docs/ZANC_CLI.md`, `src/compiler/Driver/CompileOptions.zan`
 - `templates/console/console/src/main.zan`, `src/compiler/Sema/TypeChecker.Builtins.zan`
-- `docs/STDLIB.md`, `packages/Zan.Net/src/Zan/Net/Http/Client/HttpClient.zan`
+- `docs/STDLIB.md`, `github:joyspinch/zan-net/src/Zan/Net/Http/Client/HttpClient.zan`

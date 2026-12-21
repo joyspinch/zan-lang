@@ -38,7 +38,7 @@ using Gui.Widget;
 `Zan.Gui` provides 138 retained controls. `Zan.Gui.Markup` maps a supported HTML/CSS subset directly to native controls, not to a general browser DOM. Load a layout through the markup API:
 
 ```zan-fragment
-// Source: packages/Zan.Gui.Markup/src/Gui/Markup/Html/Html.zan
+// Source: github:joyspinch/zan-gui-markup/src/Gui/Markup/Html/Html.zan
 Control root = Html.Load(app, html, handlers, baseDir);
 ```
 
@@ -80,7 +80,7 @@ Combine `Zan.Office.Collab` with `Zan.Office.Collab.Net` for real-time collabora
 These paths refer to the source repository or SDK, not necessarily the binary distribution.
 
 - `packages/*/zan.pkg`, `packages/*/README.md`
-- `packages/Zan.Gui/README.md`, `packages/Zan.Gui.Markup/src/Gui/Markup/Html/Html.zan`
-- `packages/Zan.Render3D/`, `packages/Zan.Xlsx/`, `packages/Zan.Office.Collab/`, `packages/Zan.Media/`, `packages/Zan.Workflow/`
-- `packages/Zan.Web/README.md`, `packages/Zan.Mvc/README.md`, `packages/Zan.Data/README.md`, `packages/Zan.Ai/README.md`
+- `github:joyspinch/zan-gui/README.md`, `github:joyspinch/zan-gui-markup/src/Gui/Markup/Html/Html.zan`
+- `github:joyspinch/zan-render3d/`, `github:joyspinch/zan-xlsx/`, `github:joyspinch/zan-office-collab/`, `github:joyspinch/zan-media/`, `github:joyspinch/zan-workflow/`
+- `github:joyspinch/zan-web/README.md`, `github:joyspinch/zan-mvc/README.md`, `github:joyspinch/zan-data/README.md`, `github:joyspinch/zan-ai/README.md`
 - `AGENTS.md`

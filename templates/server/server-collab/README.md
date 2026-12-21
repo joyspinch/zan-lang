@@ -343,7 +343,7 @@ build/app.exe          # cwd = project root, so ./config/app.json and ./wwwroot 
 的是同一件事与同一份配方。
 
 上例的 `Zan.Mvc` 源码位于独立包仓库（`github:joyspinch/zan-mvc`）；
-独立项目通过 `zan-pm install --registry github:joyspinch` 安装到 `.zan-packages/Zan.Mvc/`（主仓 SDK 模式则恢复到 `packages/Zan.Mvc/`）。
+独立项目通过 `zan-pm install --registry github:joyspinch` 安装到 `.zan-github:joyspinch/zan-mvc/`（主仓 SDK 模式则恢复到 `github:joyspinch/zan-mvc/`）。
 
 全量编译约 620 个文件（163 业务源 + MVC 包 168 源 + stdlib 缓存）；编译器
 从控制器属性与 `In*`/`Need*` 调用派生路由表与 API 文档数据，无生成文件需要

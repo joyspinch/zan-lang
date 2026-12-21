@@ -96,4 +96,4 @@ build/game_asset_tool.exe
   ]
 }
 ```
-该数据可直接供 `packages/Zan.Game/src/Game/Tools/AssetPipeline.zan` 与 `Game.Arpg` 模块反序列化后使用。
+该数据可直接供 `github:joyspinch/zan-game/src/Game/Tools/AssetPipeline.zan` 与 `Game.Arpg` 模块反序列化后使用。

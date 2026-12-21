@@ -162,4 +162,4 @@ if ($LASTEXITCODE -eq 0) { & .\build\hello-debug.exe }
 - `zan-site/agent-guide.md`、`zan-site/src/onboarding.js`：发行入口、目录布局和接入约定。
 - `docs/ZANC_CLI.md`、`src/compiler/Driver/CompileOptions.zan`：输入集合、目录输入、调试/发布双档与移动打包选项。
 - `templates/console/console/src/main.zan`、`src/compiler/Sema/TypeChecker.Builtins.zan`：程序入口与控制台内建调用。
-- `docs/STDLIB.md`、`packages/Zan.Net/src/Zan/Net/Http/Client/HttpClient.zan`：标准库、包与命名空间边界。
+- `docs/STDLIB.md`、`github:joyspinch/zan-net/src/Zan/Net/Http/Client/HttpClient.zan`：标准库、包与命名空间边界。

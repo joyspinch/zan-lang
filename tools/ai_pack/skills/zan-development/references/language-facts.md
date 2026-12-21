@@ -113,7 +113,7 @@
   控件内部子按钮事件同理：owner 持有子按钮、Click 闭包再强捕获 owner 也成环。
   用专用 action 对象保存 `weak` owner，闭包只捕获 action，触发时判 owner 存活；
   辅助对象不能再用强字段指回 owner。Tabs 曾因此留住 1006 个对象，修法见
-  `packages/Zan.Gui/src/Zan/Gui/Widgets/Models/TabsAction.zan` 的 `weak Tabs owner`。
+  `github:joyspinch/zan-gui/src/Zan/Gui/Widgets/Models/TabsAction.zan` 的 `weak Tabs owner`。
   验收同时真实触发 select/close/add 三条 Click 并断言行为，再做泄漏检查；
   `case_tabs_set_label` 已通过，不能只验证创建/销毁或编译通过。
   **S12 起**（2026-11-24）：`+=` 目标以 `this` 为根（`Click`、`btn.Click` 中
@@ -366,7 +366,7 @@
 * 包若在清单头部声明 `namespace_root`，只为这个根和它的后代建索引。`namespace_layout = "directory"` 还要求 `src/` 下的路径与命名空间逐段匹配，注意大小写和 `Models/` 规则。目录布局不会改变精确导入语义。
 * **ORM 的 `Insert<T>` / `Select<T>` / `Update<T>` / `Delete<T>` 是扩展方法，
   不是 `IDbConnection` / `IDbExecutor` 的接口方法**：真身在纯反射 ORM 库
-  `packages/Zan.Data/src/Zan/Data/Orm/`（`DbExtensions.zan` 按反射物化
+  `github:joyspinch/zan-data/src/Zan/Data/Orm/`（`DbExtensions.zan` 按反射物化
   实体行），静态绑定——泛型基类模板体里的 `db.Select<T>()` 也直接解析。
   看到"接口上没有 `Insert`"**不要去补接口**——补了只是多一份要同步的
   空契约；泛型仓储按惯例继承使用，由派生类把 `T` 落成具体实体。

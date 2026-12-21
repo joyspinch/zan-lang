@@ -83,7 +83,7 @@ Signature Scheme v2（ECDSA P-256，调试密钥见 §8.2 移动端打包表）�
 `androidLabel`/`androidPermissions`（逗号分隔，裸名自动补
 `android.permission.` 前缀）只在缺省时被 CLI 覆盖项顶掉；`skins`/`skinlist`
 控制 GUI 皮肤资源内嵌。`skins = 1` 时按 `skinlist` 选择皮肤包（逗号分隔，`-` 表示不选皮肤包）。
-默认基线由 [`Zan.Gui` 包清单](../packages/Zan.Gui/zan.pkg) 声明，`base.css` 随皮肤资源内嵌。
+默认基线由 [`Zan.Gui` 包清单](https://github.com/joyspinch/zan-gui/blob/main/zan.pkg) 声明，`base.css` 随皮肤资源内嵌。
 直接构建和 `--emit-apk` 都使用这套包资源规则。
 
 ### 1.4 库与工具通道

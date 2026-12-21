@@ -315,6 +315,6 @@ RTS/动作游戏也遵守这条规则，高刷新率不是外部直绘 HUD 的�
 
 ### 从参考图制作可动角色
 
-先读 `packages/Zan.Game/CHARACTERS.md`。正面手工标注用 `Zan.Game.Animation.Rigging.Humanoid.BodyLandmarks3D.Measure`，同姿势的侧面可补前后方向的骨长分量。不同裁切先按头顶和鞋底对齐，侧图摆臂不同要分开量，不能把两套姿势拼成骨长。`HumanoidRig3D.Reset()` 同时清空两骨 IK 历史，适用于按独立时间点取样。分层透明部件用 `Zan.Game.Render3D.Characters.Reference.ReferencePart3D` 对齐直骨链并绑定，`SkinDeformation3D` 比较姿势与静态三角面面积，不能代替碰撞检查。发束用 `Zan.Game.Render3D.Modeling.Strands`，建模时 `Branch` 派生细束、`Append` 进常驻批次，播放时只写骨链矩阵。CPU 点位和矩阵对比回归见 `game_3d_core`，配准、形变及跨身材动画见 `game_character_pipeline`。
+先读 `github:joyspinch/zan-game/CHARACTERS.md`。正面手工标注用 `Zan.Game.Animation.Rigging.Humanoid.BodyLandmarks3D.Measure`，同姿势的侧面可补前后方向的骨长分量。不同裁切先按头顶和鞋底对齐，侧图摆臂不同要分开量，不能把两套姿势拼成骨长。`HumanoidRig3D.Reset()` 同时清空两骨 IK 历史，适用于按独立时间点取样。分层透明部件用 `Zan.Game.Render3D.Characters.Reference.ReferencePart3D` 对齐直骨链并绑定，`SkinDeformation3D` 比较姿势与静态三角面面积，不能代替碰撞检查。发束用 `Zan.Game.Render3D.Modeling.Strands`，建模时 `Branch` 派生细束、`Append` 进常驻批次，播放时只写骨链矩阵。CPU 点位和矩阵对比回归见 `game_3d_core`，配准、形变及跨身材动画见 `game_character_pipeline`。
 
 分层换装用 `Outfit3D` 在装配时裁剪，跨区面只在所有区域都被覆盖时删除，活动边界标 0。骨架与衣服按 `BodyProportions3D` 和 `LandmarkMap3D` 共用肩、髋、膝、踝锚点。坐姿照片不能直接量站高。分离多条轮廓可用 `ReferenceStrip3D` 的逐行种子并检查 `MaxErrorPixels`，工具示例见 `examples/image_to_profile`。

@@ -6,7 +6,7 @@
 base.css 和各皮肤包里手写的裸像素。相邻表面的内边距因此对不齐（同一个"卡片内衬"可能是 8 也可能是
 18），这是"看着不精致"最主要的来源。现在统一到一处：
 
-  * 规范：packages/Zan.Gui/src/Zan/Gui/Styling/{Space,Radius,WidgetSize,Motion}.zan
+  * 规范：../zan-packages-split/zan-gui/src/Zan/Gui/Styling/{Space,Radius,WidgetSize,Motion}.zan
   * 主题度量：Theme 默认值取自上面四份（padding 4/8/12/16、gap 4/8/12、
     radius 4/8/12、height 24/28/32/40、icon 16/20/24、动效 100/200/300）
   * CSS 令牌：Style.RootFromTheme 导出 --padding-*/--gap-*/--radius-*/
@@ -46,12 +46,12 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# 受管文件：产品壳的样式表。皮肤包（packages/Zan.Gui.Themes/skins/*）是
+# 受管文件：产品壳的样式表。皮肤包（../zan-packages-split/zan-gui/skins/*）是
 # 各皮肤自己的观感，允许更有个性，按需用 --all 一并报出。
 MANAGED = [
-    'packages/Zan.Gui/skins/base.css',
+    '../zan-packages-split/zan-gui/skins/base.css',
 ]
-SKINS = ['packages/Zan.Gui/skins/*/skin.css']
+SKINS = ['../zan-packages-split/zan-gui/skins/*/skin.css']
 
 # 间距阶梯：Space 的 8pt 网格（0/2/4/8/12/16/24/32/48）。
 LADDER = {0, 1, 2, 4, 8, 12, 16, 24, 32, 48}

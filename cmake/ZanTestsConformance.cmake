@@ -21,7 +21,7 @@ add_custom_target(stdlib_stamp ALL DEPENDS ${_stdlib_stamp})
 
 if(ZAN_BUILD_SDK)
 set(_mvc_tool ${CMAKE_BINARY_DIR}/zan-mvc${_exe_ext})
-file(GLOB _mvc_tools CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/packages/Zan.Mvc/tools/*.zan)
+file(GLOB _mvc_tools CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/github:joyspinch/zan-mvc/tools/*.zan)
 add_custom_command(OUTPUT ${_mvc_tool}
   COMMAND "${_zanc2_tool_compiler}" ${_mvc_tools} --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib"
     ${_zanc2_tool_rt_flags} --no-pkg-gen -O0 -o ${_mvc_tool}
@@ -34,7 +34,7 @@ if(_zanc2_tool_target_deps)
 endif()
 
 set(_gui_aot_tool ${CMAKE_BINARY_DIR}/zan-gui-aot${_exe_ext})
-file(GLOB _gui_aot_tools CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/packages/Zan.Gui.Markup/tools/*.zan)
+file(GLOB _gui_aot_tools CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/github:joyspinch/zan-gui-markup/tools/*.zan)
 add_custom_command(OUTPUT ${_gui_aot_tool}
   COMMAND "${_zanc2_tool_compiler}" ${_gui_aot_tools} --auto-stdlib --package-project "${CMAKE_SOURCE_DIR}"
     ${_zanc2_tool_rt_flags} --no-pkg-gen -D ZAN_GUI_CPU_ONLY -D ZAN_GUI_LEAN -O2 -o ${_gui_aot_tool}

@@ -12,8 +12,8 @@
 | 12–20 秒 | 芯片和轨道示意 [LLVM AOT 与 ARC](../../zan-site/docs/overview.md) 的原理 |
 | 20–26 秒 | Windows、Linux、macOS、Android、iOS、鸿蒙和 WebAssembly，目标说明见 [zanc 命令行文档](../../docs/ZANC_CLI.md) 第 3 节与第 8.2 节 |
 | 26–30 秒 | 同一份源码在 Windows x64 与 WebAssembly/WASI 的实际输出对比 |
-| 30–34 秒 | 齿轮装配示意游戏和 CAD 共用的 [Zan.Render3D](../../packages/Zan.Render3D/README.md) |
-| 34–38 秒 | 用真实波形的四个采样值示意 [Xlsx 公式计算](../../packages/Zan.Xlsx/README.md) 和 [Office 多人协作](../../packages/Zan.Office.Collab/README.md) |
+| 30–34 秒 | 齿轮装配示意游戏和 CAD 共用的 [Zan.Render3D](https://github.com/joyspinch/zan-render3d/blob/main/README.md) |
+| 34–38 秒 | 用真实波形的四个采样值示意 [Xlsx 公式计算](https://github.com/joyspinch/zan-xlsx/blob/main/README.md) 和 [Office 多人协作](https://github.com/joyspinch/zan-office-collab/blob/main/README.md) |
 | 38–42 秒 | 自举编译器的[实际入口](../../src/compiler/Driver/Program.zan) |
 | 42–48 秒 | 金星回到官方标志，[赞宝和大肥鹅](../../assets/brand/mascot/zanzi-hero.png) 邀请观众访问 [Zan 官网](https://www.zanlang.top/) |
 

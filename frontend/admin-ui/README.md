@@ -5,7 +5,7 @@
 
 ## 协议与架构
 
-前端通过唯一协议契约层 [`src/service/protocol.ts`](./src/service/protocol.ts) 对接后端 [`packages/Zan.Mvc`](../../packages/Zan.Mvc)：
+前端通过唯一协议契约层 [`src/service/protocol.ts`](./src/service/protocol.ts) 对接后端 [`github:joyspinch/zan-mvc`](../../github:joyspinch/zan-mvc)：
 
 - `/api/shell/meta`：站点品牌、协议版本、能力自描述、多租户上下文与外部认证扩展
 - `/api/shell/menu`：按当前账号 RBAC 权限动态下发的路由与菜单树（统一 `view.vlist`）
@@ -56,7 +56,7 @@
 
 换肤保留导航模式、搜索和语言开关、水印及无障碍选项。进入和退出高密工作台时会切换顶栏、页签、侧栏与底栏尺寸和底栏显隐。未指定行高的列表在高密模式下默认 30 px，常规模式下为 36 px。业务配置的 `rowHeight` 始终优先。
 
-内置 6 套与桌面端 [`packages/Zan.Gui`](../../packages/Zan.Gui) 同源的皮肤预设（[`src/theme/preset/`](./src/theme/preset)），表面色、卡片、表单、弹窗与 `ZanGrid` 数据表全部联动：
+内置 6 套与桌面端 [`github:joyspinch/zan-gui`](../../github:joyspinch/zan-gui) 同源的皮肤预设（[`src/theme/preset/`](./src/theme/preset)），表面色、卡片、表单、弹窗与 `ZanGrid` 数据表全部联动：
 
 | 预设 | 模式 | 适用场景 |
 |---|---|---|

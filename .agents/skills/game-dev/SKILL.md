@@ -5,7 +5,7 @@ description: Zan 游戏开发规范——Gui 美术风格一致性、帧循环�
 
 # Zan 游戏开发：美术风格、帧循环、HUD 与手感
 
-> 框架侧看 Gui App 帧循环（`packages/Zan.Gui/src/Zan/Gui/Core/App/App.zan`），
+> 框架侧看 Gui App 帧循环（`github:joyspinch/zan-gui/src/Zan/Gui/Core/App/App.zan`），
 > 范例看 `templates/game/` 各游戏。
 > 用代码生成 3D 道具、模块建筑或排查网格与材质时，同时使用 `zan-modeling`，在游戏镜头下复核模型。
 
@@ -36,7 +36,7 @@ description: Zan 游戏开发规范——Gui 美术风格一致性、帧循环�
   控件或只通过功能测试不算美术验收。默认桌面外观可作开发占位，交付前
   必须替换并复核发布后的游戏皮肤与素材是否加载。
 - **皮肤基线由编译器内嵌，磁盘上不要再放一份**：编译器对 GUI 程序按包清单自动内嵌
-  皮肤基线（见 `packages/Zan.Gui/zan.pkg` 与 `src/compiler/Driver/PackageEmbeds.zan`），
+  皮肤基线（见 `github:joyspinch/zan-gui/zan.pkg` 与 `src/compiler/Driver/PackageEmbeds.zan`），
   而 `embedres` 的过滤器只作用于 depth-1 的**皮肤包目录**——`base.css` 是
   文件，照内嵌。运行时 `Skin.BaseCss()` 是**磁盘优先、内嵌兜底**。所以项目
   只需把**自己的**皮肤包拷到 exe 同级 `skins/<名>/skin.css`（它被过滤器排
@@ -212,4 +212,4 @@ description: Zan 游戏开发规范——Gui 美术风格一致性、帧循环�
 - 门控渲染、合成契约、世界画布与 HUD 边界、资源内嵌、精灵合批：[game-dev-render.md](references/game-dev-render.md)
 - 设计稿界面方案、面板布局缩放、DPI 契约、输入事件、保留树点击排空、登录门、SceneRouter 迁移：[game-dev-ui.md](references/game-dev-ui.md)
 - WorkerW 桌面壁纸、GPU 档 3D（NVIDIA 死锁）、移动端与触屏：[game-dev-platform.md](references/game-dev-platform.md)
-- packages/Zan.Game 各子系统定式（基础设施/2D 物理/寻路/粒子/资源运行时/音频/Procgen/公共基座/放置挂机/联机/基座引擎体系）：[game-dev-engine.md](references/game-dev-engine.md)
+- github:joyspinch/zan-game 各子系统定式（基础设施/2D 物理/寻路/粒子/资源运行时/音频/Procgen/公共基座/放置挂机/联机/基座引擎体系）：[game-dev-engine.md](references/game-dev-engine.md)

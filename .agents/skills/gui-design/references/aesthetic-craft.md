@@ -76,7 +76,7 @@
 ## 四、非正常态与渐进披露（Edge States & Progressive Disclosure）
 
 ### 1. 空状态（Empty State）标准配方
-- **动作**：列表、画布或搜索无结果时，优先使用标准 `Empty` 控件（`packages/Zan.Gui/src/Zan/Gui/Widgets/Empty.zan`）：
+- **动作**：列表、画布或搜索无结果时，优先使用标准 `Empty` 控件（`github:joyspinch/zan-gui/src/Zan/Gui/Widgets/Empty.zan`）：
   - 图标：单色弱化图标（`empty-icon` 降对比度）；
   - 结论：`empty-title` 写明具体原因（如“暂无匹配记录”，不写空洞的“这里什么都没有”）；
   - 引导：`empty-desc` 用一行 `--text-secondary` 说明下一步怎么补救，限制行宽；
