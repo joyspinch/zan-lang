@@ -48,26 +48,74 @@ partial class CollabApi : ApiController {
     [Custom(Perm = PermBit.View)]
     public async void Conversations() {
         SysUser me = await this.Me();
+        int tid = Tenant.Cur();
         List<CollabMember> mine = await this.CollabMember
-            .Where(a => a.userId == me.id
-                && a.status == "active").ToListAsync();
+            .Where(a => a.userId == me.id && a.status == "active").ToListAsync();
+        List<int> cids = new List<int>();
+        for (int i = 0; i < mine.Count; i = i + 1) {
+            if (!cids.Contains(mine[i].conversationId)) { cids.Add(mine[i].conversationId); }
+        }
+        Dict<int, CollabConversation> convMap = new Dict<int, CollabConversation>();
+        List<int> activeCids = new List<int>();
+        if (cids.Count > 0) {
+            List<CollabConversation> convs = await this.CollabConversation
+                .Where(a => a.tenantId == tid && a.archivedAt == 0 && cids.Contains(a.id))
+                .ToListAsync();
+            for (int i = 0; i < convs.Count; i = i + 1) {
+                convMap[convs[i].id] = convs[i];
+                activeCids.Add(convs[i].id);
+            }
+        }
+        Dict<int, int> memberCounts = new Dict<int, int>();
+        Dict<int, CollabMessage> lastMap = new Dict<int, CollabMessage>();
+        if (activeCids.Count > 0) {
+            List<CollabMember> allActive = await this.CollabMember
+                .Where(a => activeCids.Contains(a.conversationId) && a.status == "active")
+                .ToListAsync();
+            for (int i = 0; i < allActive.Count; i = i + 1) {
+                int cid = allActive[i].conversationId;
+                int prev = 0;
+                memberCounts.TryGetValue(cid, out prev);
+                memberCounts[cid] = prev + 1;
+            }
+            Select mq = this.Held().Select<CollabMessage>().inner;
+            mq.WhereIn("conversationId", activeCids);
+            string cidCol = mq.RequireCol("conversationId");
+            string midCol = mq.RequireCol("id");
+            mq.GroupBy("conversationId");
+            Zan.Data.DbResult maxRows = await mq.AggRAsync(cidCol + ", MAX(" + midCol + ")");
+            List<int> lastMsgIds = new List<int>();
+            if (maxRows != null) {
+                for (int i = 0; i < maxRows.RowCount(); i = i + 1) {
+                    int mid = maxRows.GetInt(i, 1);
+                    if (mid > 0) { lastMsgIds.Add(mid); }
+                }
+            }
+            if (lastMsgIds.Count > 0) {
+                List<CollabMessage> lasts = await this.CollabMessage
+                    .Where(a => lastMsgIds.Contains(a.id)).ToListAsync();
+                for (int i = 0; i < lasts.Count; i = i + 1) {
+                    lastMap[lasts[i].conversationId] = lasts[i];
+                }
+            }
+        }
         JsonWriter w = new JsonWriter();
         w.WriteStartObject();
         w.WritePropertyName("conversations");
         w.WriteStartArray();
         for (int i = 0; i < mine.Count; i = i + 1) {
             CollabMember m = mine[i];
-            CollabConversation c = await Policy.Conversation(this.Held(),
-                Tenant.Cur(), m.conversationId);
-            if (c == null || c.archivedAt > 0) { continue; }
-            int members = await this.CollabMember
-                .Where(a => a.conversationId == c.id && a.status == "active").CountAsync();
-            CollabMessage last = await this.CollabMessage
-                .Where(a => a.conversationId == c.id)
-                .OrderByDescending(a => a.id).FirstAsync();
-            int unread = await this.CollabMessage
-                .Where(a => a.conversationId == c.id && a.id > m.lastReadMsgId
-                    && a.senderId != me.id).CountAsync();
+            if (!convMap.ContainsKey(m.conversationId)) { continue; }
+            CollabConversation c = convMap[m.conversationId];
+            int members = 0;
+            memberCounts.TryGetValue(c.id, out members);
+            CollabMessage last = lastMap.ContainsKey(c.id) ? lastMap[c.id] : null;
+            int unread = 0;
+            if (last != null && last.id > m.lastReadMsgId) {
+                unread = await this.CollabMessage
+                    .Where(a => a.conversationId == c.id && a.id > m.lastReadMsgId && a.senderId != me.id)
+                    .CountAsync();
+            }
             w.WriteStartObject();
             w.WriteProperty("id", c.id.ToString());
             w.WriteProperty("type", c.type);
@@ -75,10 +123,8 @@ partial class CollabApi : ApiController {
             w.WriteProperty("role", m.role);
             w.WriteProperty("members", members.ToString());
             w.WriteProperty("unread", unread.ToString());
-            w.WriteProperty("lastText", last == null
-                ? "" : WebFmt.Excerpt(last.body, 60));
-            w.WriteProperty("lastAt", last == null
-                ? "0" : last.createdAt.ToString());
+            w.WriteProperty("lastText", last == null ? "" : WebFmt.Excerpt(last.body, 60));
+            w.WriteProperty("lastAt", last == null ? "0" : last.createdAt.ToString());
             w.WriteProperty("createdAt", c.createdAt.ToString());
             w.WriteEndObject();
         }
@@ -119,22 +165,12 @@ partial class CollabApi : ApiController {
             await this.InsertMember(Tenant.Cur(), id, invitees[i].id, "member", now);
             added = added + 1;
         }
-        JsonWriter wev = new JsonWriter();
-        wev.WriteStartObject();
-        wev.WriteProperty("conversationId", id.ToString());
-        wev.WriteProperty("creatorId", me.id.ToString());
-        wev.WriteEndObject();
-        await this.InsertEvent("conversation.created", "conversation", id,
-            id, me.id, wev.ToJson());
-        JsonWriter w = new JsonWriter();
-        w.WriteStartObject();
-        w.WriteProperty("id", id.ToString());
-        w.WriteProperty("added", added.ToString());
-        w.WriteEndObject();
-        await this.IdemFinish(me.id, "conversation.create", crid,
-            "conversation", id, w.ToJson());
+        await this.InsertEvent("conversation.created", "conversation", id, id, me.id,
+            Json.Obj("conversationId", id.ToString(), "creatorId", me.id.ToString()));
+        string bodyJson = Json.Obj("id", id.ToString(), "added", added.ToString());
+        await this.IdemFinish(me.id, "conversation.create", crid, "conversation", id, bodyJson);
         await this.Commit();
-        this.Ok(w.ToJson());
+        this.Ok(bodyJson);
     }
 
     /* 成员列表（active）：仅会话成员可见；跨租户/不存在同答 404。 */
@@ -153,8 +189,13 @@ partial class CollabApi : ApiController {
         List<CollabMember> rows = await this.CollabMember
             .Where(a => a.conversationId == conversationId && a.status == "active")
             .OrderBy(a => a.id).ToListAsync();
-        List<SysUser> users = await this.SysUser
-            .ToListAsync();
+        List<int> uids = new List<int>();
+        for (int i = 0; i < rows.Count; i = i + 1) {
+            if (!uids.Contains(rows[i].userId)) { uids.Add(rows[i].userId); }
+        }
+        List<SysUser> users = uids.Count > 0
+            ? await this.SysUser.Where(a => uids.Contains(a.id)).ToListAsync()
+            : new List<SysUser>();
         JsonWriter w = new JsonWriter();
         w.WriteStartObject();
         w.WriteProperty("conversationId", conversationId.ToString());
@@ -201,23 +242,13 @@ partial class CollabApi : ApiController {
             int j = await this.Join(conversationId, invitees[i].id, now);
             if (j == 0) { continue; }
             added = added + j;
-            JsonWriter wev = new JsonWriter();
-            wev.WriteStartObject();
-            wev.WriteProperty("conversationId", conversationId.ToString());
-            wev.WriteProperty("userId", invitees[i].id.ToString());
-            wev.WriteEndObject();
-            await this.InsertEvent("member.joined", "conversation",
-                conversationId, conversationId, me.id, wev.ToJson());
+            await this.InsertEvent("member.joined", "conversation", conversationId, conversationId, me.id,
+                Json.Obj("conversationId", conversationId.ToString(), "userId", invitees[i].id.ToString()));
         }
-        JsonWriter w = new JsonWriter();
-        w.WriteStartObject();
-        w.WriteProperty("ok", "1");
-        w.WriteProperty("added", added.ToString());
-        w.WriteEndObject();
-        await this.IdemFinish(me.id, "member.invite", crid,
-            "conversation", conversationId, w.ToJson());
+        string bodyJson = Json.Obj("ok", "1", "added", added.ToString());
+        await this.IdemFinish(me.id, "member.invite", crid, "conversation", conversationId, bodyJson);
         await this.Commit();
-        this.Ok(w.ToJson());
+        this.Ok(bodyJson);
     }
 
     /* 退出会话：owner 需先转让；已不在会话按幂等成功。 */
@@ -234,11 +265,7 @@ partial class CollabApi : ApiController {
         CollabMember mine = await Policy.Member(this.Held(), Tenant.Cur(),
             conversationId, me.id);
         if (!Policy.IsActive(mine)) {
-            JsonWriter wgone = new JsonWriter();
-            wgone.WriteStartObject();
-            wgone.WriteProperty("ok", "1");
-            wgone.WriteEndObject();
-            this.Ok(wgone.ToJson());
+            this.Ok("ok", "1");
             return;
         }
         if (Policy.IsOwner(mine)) { this.Fail(403, "0403", "群主不能退出，请先转让群主"); }
@@ -251,21 +278,12 @@ partial class CollabApi : ApiController {
             .Set(a => a.leftAt, now)
             .Where(a => a.id == mine.id && a.status == "active")
             .ExecuteAffrowsAsync();
-        JsonWriter wev = new JsonWriter();
-        wev.WriteStartObject();
-        wev.WriteProperty("conversationId", conversationId.ToString());
-        wev.WriteProperty("userId", me.id.ToString());
-        wev.WriteEndObject();
-        await this.InsertEvent("member.left", "conversation",
-            conversationId, conversationId, me.id, wev.ToJson());
-        JsonWriter w = new JsonWriter();
-        w.WriteStartObject();
-        w.WriteProperty("ok", "1");
-        w.WriteEndObject();
-        await this.IdemFinish(me.id, "member.leave", crid,
-            "conversation", conversationId, w.ToJson());
+        await this.InsertEvent("member.left", "conversation", conversationId, conversationId, me.id,
+            Json.Obj("conversationId", conversationId.ToString(), "userId", me.id.ToString()));
+        string bodyJson = Json.Obj("ok", "1");
+        await this.IdemFinish(me.id, "member.leave", crid, "conversation", conversationId, bodyJson);
         await this.Commit();
-        this.Ok(w.ToJson());
+        this.Ok(bodyJson);
     }
 
     /* 移除成员：owner|admin；admin 只能移除 member；owner 不可被移除；
@@ -287,11 +305,7 @@ partial class CollabApi : ApiController {
         CollabMember target = await Policy.Member(this.Held(), Tenant.Cur(),
             conversationId, targetId);
         if (!Policy.IsActive(target)) {
-            JsonWriter wgone = new JsonWriter();
-            wgone.WriteStartObject();
-            wgone.WriteProperty("ok", "1");
-            wgone.WriteEndObject();
-            this.Ok(wgone.ToJson());
+            this.Ok("ok", "1");
             return;
         }
         if (Policy.IsOwner(target)) { this.Fail(403, "0403", "群主不能被移除"); }
@@ -308,22 +322,12 @@ partial class CollabApi : ApiController {
             .Set(a => a.leftAt, now)
             .Where(a => a.id == target.id && a.status == "active")
             .ExecuteAffrowsAsync();
-        JsonWriter wev = new JsonWriter();
-        wev.WriteStartObject();
-        wev.WriteProperty("conversationId", conversationId.ToString());
-        wev.WriteProperty("userId", targetId.ToString());
-        wev.WriteProperty("kicked", "1");
-        wev.WriteEndObject();
-        await this.InsertEvent("member.left", "conversation",
-            conversationId, conversationId, me.id, wev.ToJson());
-        JsonWriter w = new JsonWriter();
-        w.WriteStartObject();
-        w.WriteProperty("ok", "1");
-        w.WriteEndObject();
-        await this.IdemFinish(me.id, "member.kick", crid,
-            "conversation", conversationId, w.ToJson());
+        await this.InsertEvent("member.left", "conversation", conversationId, conversationId, me.id,
+            Json.Obj("conversationId", conversationId.ToString(), "userId", targetId.ToString(), "kicked", "1"));
+        string bodyJson = Json.Obj("ok", "1");
+        await this.IdemFinish(me.id, "member.kick", crid, "conversation", conversationId, bodyJson);
         await this.Commit();
-        this.Ok(w.ToJson());
+        this.Ok(bodyJson);
     }
 
     /* 发送消息（text）：成员闸；replyTo 必须本会话内既有消息，否则按 0 收下
@@ -419,23 +423,13 @@ partial class CollabApi : ApiController {
             .Set(a => a.updatedAt, now)
             .Where(a => a.id == conversationId)
             .ExecuteAffrowsAsync();
-        JsonWriter wev = new JsonWriter();
-        wev.WriteStartObject();
-        wev.WriteProperty("conversationId", conversationId.ToString());
-        wev.WriteProperty("messageId", msgId.ToString());
-        wev.WriteProperty("senderId", me.id.ToString());
-        wev.WriteProperty("excerpt", WebFmt.Excerpt(content, 50));
-        wev.WriteEndObject();
-        await this.InsertEvent("message.created", "message", msgId,
-            conversationId, me.id, wev.ToJson());
-        JsonWriter w = new JsonWriter();
-        w.WriteStartObject();
-        w.WriteProperty("id", msgId.ToString());
-        w.WriteProperty("at", now.ToString());
-        w.WriteEndObject();
-        await this.IdemFinish(me.id, "message.send", crid, "message", msgId, w.ToJson());
+        await this.InsertEvent("message.created", "message", msgId, conversationId, me.id,
+            Json.Obj("conversationId", conversationId.ToString(), "messageId", msgId.ToString(),
+                     "senderId", me.id.ToString(), "excerpt", WebFmt.Excerpt(content, 50)));
+        string bodyJson = Json.Obj("id", msgId.ToString(), "at", now.ToString());
+        await this.IdemFinish(me.id, "message.send", crid, "message", msgId, bodyJson);
         await this.Commit();
-        this.Ok(w.ToJson());
+        this.Ok(bodyJson);
     }
 
     /* 消息历史（游标分页）：before=起始消息 id（缺省=最新一页），limit ≤200
@@ -523,8 +517,17 @@ partial class CollabApi : ApiController {
                     && qids.Contains(a.id)).ToListAsync();
             for (int i = 0; i < qs.Count; i = i + 1) { quoted[qs[i].id] = qs[i]; }
         }
-        List<SysUser> users = await this.SysUser
-            .ToListAsync();
+        List<int> uids = new List<int>();
+        for (int i = 0; i < rows.Count; i = i + 1) {
+            if (!uids.Contains(rows[i].senderId)) { uids.Add(rows[i].senderId); }
+            if (rows[i].replyTo > 0 && quoted.ContainsKey(rows[i].replyTo)) {
+                int qs = quoted[rows[i].replyTo].senderId;
+                if (!uids.Contains(qs)) { uids.Add(qs); }
+            }
+        }
+        List<SysUser> users = uids.Count > 0
+            ? await this.SysUser.Where(a => uids.Contains(a.id)).ToListAsync()
+            : new List<SysUser>();
         JsonWriter w = new JsonWriter();
         w.WriteStartObject();
         w.WriteProperty("conversationId", conversationId.ToString());
@@ -602,12 +605,7 @@ partial class CollabApi : ApiController {
                 .Where(a => a.id == mine.id && a.lastReadMsgId < maxId)
                 .ExecuteAffrowsAsync();
         }
-        JsonWriter w = new JsonWriter();
-        w.WriteStartObject();
-        w.WriteProperty("ok", "1");
-        w.WriteProperty("readUpTo", maxId.ToString());
-        w.WriteEndObject();
-        this.Ok(w.ToJson());
+        this.Ok("ok", "1", "readUpTo", maxId.ToString());
     }
 
     /* 事件补拉（cursor）：after=客户端已见的最大事件 id，返回增量
@@ -668,12 +666,7 @@ partial class CollabApi : ApiController {
         HttpContext ctx = this.Ctx();
         WsSession ws = await WebWs.Upgrade(ctx);
         if (ws != null) {
-            JsonWriter w = new JsonWriter();
-            w.WriteStartObject();
-            w.WriteProperty("type", "collab.hello");
-            w.WriteProperty("userId", me.id.ToString());
-            w.WriteEndObject();
-            if (!await ws.SendText(w.ToJson())) { return; }
+            if (!await ws.SendText(Json.Obj("type", "collab.hello", "userId", me.id.ToString()))) { return; }
             Zan.Mvc.NotifyHub.JoinWs(me.id, ws);
             long started = WebApp.NowSeconds();
             while (ws.Open()) {
@@ -700,11 +693,7 @@ partial class CollabApi : ApiController {
         /* SSE 回退通道：与 WS 同一端点，按 Upgrade 头自动分流。 */
         if (!await ctx.SseOpen()) { return; }
         Zan.Mvc.NotifyHub.JoinSse(me.id, ctx);
-        JsonWriter whello = new JsonWriter();
-        whello.WriteStartObject();
-        whello.WriteProperty("userId", me.id.ToString());
-        whello.WriteEndObject();
-        if (!await ctx.SseSend("collab.hello", whello.ToJson())) {
+        if (!await ctx.SseSend("collab.hello", Json.Obj("userId", me.id.ToString()))) {
             Zan.Mvc.NotifyHub.LeaveSse(ctx);
             return;
         }
@@ -749,19 +738,12 @@ partial class CollabApi : ApiController {
             .Set(a => a.imgHeight, dim.height)
             .Set(a => a.scanStatus, "clean")
             .Where(a => a.id == id).ExecuteAffrowsAsync();
-        JsonWriter w = new JsonWriter();
-        w.WriteStartObject();
-        w.WriteProperty("id", id.ToString());
-        w.WriteProperty("name", name);
-        w.WriteProperty("size", size.ToString());
-        w.WriteProperty("mime", mime);
-        w.WriteProperty("width", dim.width.ToString());
-        w.WriteProperty("height", dim.height.ToString());
-        w.WriteEndObject();
-        await this.IdemFinish(me.id, "attachment.upload", crid,
-            "attachment", id, w.ToJson());
+        string bodyJson = Json.Obj(
+            "id", id.ToString(), "name", name, "size", size.ToString(),
+            "mime", mime, "width", dim.width.ToString(), "height", dim.height.ToString());
+        await this.IdemFinish(me.id, "attachment.upload", crid, "attachment", id, bodyJson);
         await this.Commit();
-        this.Ok(w.ToJson());
+        this.Ok(bodyJson);
     }
 
     /* 下载附件：授权链 = 租户闸（跨租户与不存在同 404，不泄露
@@ -843,14 +825,10 @@ partial class CollabApi : ApiController {
         if (n == 0) { this.Fail(409, "0409", "任务状态已变化，请刷新后重试"); }
         await this.TaskLog(t, t.id, eventType, me.id, toStatus, t.assigneeId,
             t.ownerId, t.progress, "", this.In("content"), crid);
-        JsonWriter w = new JsonWriter();
-        w.WriteStartObject();
-        w.WriteProperty("ok", "1");
-        w.WriteProperty("status", toStatus);
-        w.WriteEndObject();
-        await this.IdemFinish(me.id, op, crid, "task", t.id, w.ToJson());
+        string bodyJson = Json.Obj("ok", "1", "status", toStatus);
+        await this.IdemFinish(me.id, op, crid, "task", t.id, bodyJson);
         await this.Commit();
-        this.Ok(w.ToJson());
+        this.Ok(bodyJson);
     }
 
     /* 任务事件追加（只增不改）：from* 从迁移前快照取。 */
