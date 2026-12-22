@@ -4,7 +4,76 @@ using System.Interop;
 using System.Net;
 using System.Diagnostics;
 using System.Threading;
+using System.Collections.Concurrent;
 using System.DependencyInjection;
+
+class GenericTrackedBox<T> : IDisposable {
+    public static int liveBoxes = 0;
+    public static int disposeTotal = 0;
+    private nint buf;
+    public T payload;
+
+    public GenericTrackedBox(T val) {
+        this.payload = val;
+        this.buf = NativeMemory.Alloc(32);
+        GenericTrackedBox<T>.liveBoxes = GenericTrackedBox<T>.liveBoxes + 1;
+    }
+
+    public void Dispose() {
+        if (this.buf != 0) {
+            NativeMemory.Free(this.buf);
+            this.buf = 0;
+            GenericTrackedBox<T>.liveBoxes = GenericTrackedBox<T>.liveBoxes - 1;
+            GenericTrackedBox<T>.disposeTotal = GenericTrackedBox<T>.disposeTotal + 1;
+        }
+    }
+}
+
+class GenericVirtualBox<T> : IDisposable {
+    public static int virtualDisposeTotal = 0;
+    private nint buf;
+    public T payload;
+
+    public GenericVirtualBox(T val) {
+        this.payload = val;
+        this.buf = NativeMemory.Alloc(16);
+    }
+
+    public virtual void Dispose() {
+        if (this.buf != 0) {
+            NativeMemory.Free(this.buf);
+            this.buf = 0;
+            GenericVirtualBox<T>.virtualDisposeTotal = GenericVirtualBox<T>.virtualDisposeTotal + 1;
+        }
+    }
+}
+
+class DerivedGenericBox : GenericVirtualBox<string> {
+    public static int derivedHooks = 0;
+    public DerivedGenericBox(string s) : base(s) { }
+    public override void Dispose() {
+        DerivedGenericBox.derivedHooks = DerivedGenericBox.derivedHooks + 1;
+        base.Dispose();
+    }
+}
+
+struct GenericStructLease<T> : IDisposable {
+    public static int structDisposeTotal = 0;
+    public T tag;
+    public int released;
+
+    public GenericStructLease(T t) {
+        this.tag = t;
+        this.released = 0;
+    }
+
+    public void Dispose() {
+        if (this.released == 0) {
+            this.released = 1;
+            GenericStructLease<T>.structDisposeTotal = GenericStructLease<T>.structDisposeTotal + 1;
+        }
+    }
+}
 
 class TrackedNativeResource : IDisposable {
     public static int liveCount = 0;
@@ -526,12 +595,130 @@ class Program {
         Console.WriteLine("di-release-ok");
     }
 
+static int RunOpenGenericUsing<U>(U item, bool doThrow) {
+        using (GenericTrackedBox<U> box = new GenericTrackedBox<U>(item)) {
+            if (doThrow) {
+                throw new InvalidOperationException("open-generic-unwind");
+            }
+            return 7;
+        }
+    }
+
+    static void TestGenericUsingAndConcurrentUnwind() {
+        // 1. Direct generic class using: normal exit + exception unwind + BlockingQueue OS Mutex release
+        using (BlockingQueue<string> bq = new BlockingQueue<string>()) {
+            bq.Enqueue("alpha");
+            string got = bq.Dequeue();
+            Program.Assert(got == "alpha", "bq roundtrip");
+        }
+
+        bool caughtGeneric = false;
+        try {
+            using (GenericTrackedBox<int> b1 = new GenericTrackedBox<int>(42)) {
+                Program.Assert(GenericTrackedBox<int>.liveBoxes == 1, "b1 live inside using");
+                throw new InvalidOperationException("boom-b1");
+            }
+        } catch (InvalidOperationException) {
+            caughtGeneric = true;
+        }
+        Program.Assert(caughtGeneric, "generic using exception caught");
+        Program.Assert(GenericTrackedBox<int>.liveBoxes == 0 && GenericTrackedBox<int>.disposeTotal == 1, "b1 deterministically disposed on throw");
+
+        // 2. Open-generic method calling using (GenericTrackedBox<U>) on both normal return and throw
+        Program.Assert(Program.RunOpenGenericUsing<string>("hello", false) == 7, "open generic normal return");
+        bool caughtOpen = false;
+        try {
+            Program.RunOpenGenericUsing<string>("world", true);
+        } catch (InvalidOperationException) {
+            caughtOpen = true;
+        }
+        Program.Assert(caughtOpen, "open generic throw caught");
+        Program.Assert(GenericTrackedBox<string>.liveBoxes == 0 && GenericTrackedBox<string>.disposeTotal == 2, "open generic boxes disposed");
+
+        // 3. Virtual generic Dispose + non-generic derived subclass + explicit Dispose (verifies W2203=0 too)
+        using (GenericVirtualBox<int> vb = new GenericVirtualBox<int>(9)) {
+        }
+        using (DerivedGenericBox db = new DerivedGenericBox("sub")) {
+        }
+        GenericVirtualBox<int> explicitVb = new GenericVirtualBox<int>(10);
+        explicitVb.Dispose();
+        DerivedGenericBox explicitDb = new DerivedGenericBox("sub2");
+        explicitDb.Dispose();
+        Program.Assert(GenericVirtualBox<int>.virtualDisposeTotal == 2, "virtual generic int disposed twice");
+        Program.Assert(GenericVirtualBox<string>.virtualDisposeTotal == 2 && DerivedGenericBox.derivedHooks == 2, "derived generic override disposed twice");
+
+        // 4. Generic value-type struct using (must pass by ref so this.released mutates & specialized Dispose runs)
+        using (GenericStructLease<int> sl = new GenericStructLease<int>(100)) {
+        }
+        bool caughtStruct = false;
+        try {
+            using (GenericStructLease<string> sl2 = new GenericStructLease<string>("s")) {
+                throw new InvalidOperationException("struct-unwind");
+            }
+        } catch (InvalidOperationException) {
+            caughtStruct = true;
+        }
+        Program.Assert(caughtStruct && GenericStructLease<int>.structDisposeTotal == 1 && GenericStructLease<string>.structDisposeTotal == 1, "generic struct using disposed on normal and unwind");
+
+        // 5. ConcurrentQueue multi-grow + ToArray + Clear + generic using Dispose
+        ConcurrentQueue<string> cqRef = null;
+        using (ConcurrentQueue<string> cq = new ConcurrentQueue<string>()) {
+            cqRef = cq;
+            for (int i = 0; i < 40; i = i + 1) {
+                cq.Enqueue("item-" + Convert.ToString(i));
+            }
+            string[] snap = cq.ToArray();
+            Program.Assert(snap.Length == 40 && snap[0] == "item-0" && snap[39] == "item-39", "ConcurrentQueue grow + ToArray");
+            cq.Clear();
+            Program.Assert(cq.IsEmpty() && cq.ToArray().Length == 0, "ConcurrentQueue empty after Clear");
+        }
+        Program.Assert(cqRef != null && cqRef.Count() == 0, "ConcurrentQueue disposed by generic using");
+
+        // 6. ConcurrentDictionary + ConcurrentStripe exception unwind & post-dispose ObjectDisposedException unlock
+        ConcurrentDictionary<string, int> cdRef = null;
+        using (ConcurrentDictionary<string, int> cd = new ConcurrentDictionary<string, int>()) {
+            cdRef = cd;
+            for (int i = 0; i < 32; i = i + 1) {
+                Program.Assert(cd.TryAdd("k" + Convert.ToString(i), i), "ConcurrentDictionary TryAdd");
+            }
+            int v15 = -1;
+            Program.Assert(cd.TryGetValue("k15", out v15) && v15 == 15, "ConcurrentDictionary TryGetValue");
+            Program.Assert(cd.GetOrAdd("k15", 999) == 15 && cd.GetOrAdd("k99", 99) == 99, "ConcurrentDictionary GetOrAdd");
+            int rem = -1;
+            Program.Assert(cd.TryRemove("k99", out rem) && rem == 99, "ConcurrentDictionary TryRemove");
+        }
+        bool cdDisposedThrow = false;
+        try {
+            cdRef.TryAdd("after", 1);
+        } catch (ObjectDisposedException) {
+            cdDisposedThrow = true;
+        }
+        Program.Assert(cdDisposedThrow, "ConcurrentDictionary disposed by generic using and stripe unlocked on throw");
+
+        // 7. Activity CSPRNG lock & ProfileSession >16 slow-path metrics registration + export
+        string h8 = Activity.GenerateHexId(8);
+        string h16 = Activity.GenerateHexId(16);
+        Program.Assert(h8.Length == 16 && h16.Length == 32, "Activity hex id lengths");
+        ProfileSession ps = ProfileSession.Start("stdlib-release-check");
+        for (int i = 0; i < 22; i = i + 1) {
+            ps.RecordScope("metric_" + Convert.ToString(i), (long)(i + 1) * 10L);
+        }
+        ps.RecordScope("metric_0", 5L);
+        ProfileMetric? m0 = ps.GetMetric("metric_0");
+        ProfileMetric? m21 = ps.GetMetric("metric_21");
+        Program.Assert(m0 != null && m0.callCount == 2L && m21 != null && m21.callCount == 1L, "ProfileSession fast+slow lookup");
+        Program.Assert(ps.GenerateSummary().IndexOf("metric_21") >= 0 && ps.ExportTraceJson().IndexOf("traceEvents") >= 0 && ps.ExportSpeedscopeJson().IndexOf("profiles") >= 0, "ProfileSession exports");
+
+        Console.WriteLine("generic-using-concurrent-ok");
+    }
+
     static async Task RunAll() {
         Program.TestNativeAndInterop();
         Program.TestFileAndStages();
         Program.TestSocketAndProcess();
         await Program.TestSyncAndAsyncPrimitives();
         Program.TestServiceProviderUnwindAndDisposal();
+        Program.TestGenericUsingAndConcurrentUnwind();
         Console.WriteLine("stdlib-deterministic-release-all-ok");
     }
 

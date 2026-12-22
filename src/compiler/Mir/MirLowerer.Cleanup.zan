@@ -482,35 +482,90 @@ public partial class MirLowerer {
 
     private void TryEmitDisposeCall(int resLocal, SourceSpan span) {
         if (resLocal < 0 || this.symDispose <= 0) { return; }
-        int tid = this.curFunc.Locals[resLocal].TypeId;
-        SemaType ti = this.Sema.Types.GetType(tid);
+        int rawTid = this.curFunc.Locals[resLocal].TypeId;
+        int tid = this.SubstType(rawTid);
+        int unwrapped = this.Sema.Types.UnwrapRef(tid);
+        SemaType ti = this.Sema.Types.GetType(unwrapped);
         if (ti.SymId <= 0) { return; }
         int disposeSym = this.FindDisposeSym(ti.SymId, 0);
         if (disposeSym <= 0) { return; }
-        List<int> args = new List<int>();
-        args.Add(resLocal);
         // The resource may be typed as an interface (`using (IDbConnection c = …)`, Dispose
-        // inherited from IDisposable) or a base class with a virtual Dispose: dispatch dynamically.
+        // inherited from IDisposable), a generic instantiation (`using (BlockingQueue<string> q = …)`),
+        // a subclass of a generic class, a value-type struct, or a base class with virtual Dispose.
         Symbol ds = this.Sema.Symbols.GetSymbol(disposeSym);
-        bool ownerIsIface = ds.ParentSymId > 0 && this.Sema.Symbols.GetSymbol(ds.ParentSymId).Kind == SymbolKind.Interface;
+        int ownerSym = ds.ParentSymId;
+        bool ownerIsIface = ownerSym > 0 && this.Sema.Symbols.GetSymbol(ownerSym).Kind == SymbolKind.Interface;
         bool polyFlags = (ds.Flags & (AstFlags.Virtual() | AstFlags.Override() | AstFlags.Abstract())) != 0;
-        if (!this.Sema.Types.IsReferenceType(tid)) {
-            this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, disposeSym, args, false, false, -1, span);
+        bool isRefType = this.Sema.Types.IsReferenceType(unwrapped);
+        int ownerGenericTypeId = (ownerSym > 0 && this.Sema.Symbols.GetTypeParamCount(ownerSym) > 0)
+            ? MirGenericBuilder.ResolveAncestorTypeForOwner(this.Arena, this.Sema, this.Interner, unwrapped, ownerSym)
+            : 0;
+        if (!isRefType) {
+            this.EmitResolvedDisposeCall(resLocal, rawTid, unwrapped, ds, disposeSym, ownerSym, ownerGenericTypeId, false, ownerIsIface, polyFlags, span);
             return;
         }
         // A null resource skips Dispose for direct calls as well as virtual calls.
-        int isNonNull = this.EmitIsNonNullCheck(resLocal, tid, span);
+        int isNonNull = this.EmitIsNonNullCheck(resLocal, unwrapped, span);
         int callBB = this.curFunc.AddBlock();
         int doneBB = this.curFunc.AddBlock();
         this.Terminate(MirTerm.MakeBranch(isNonNull, callBB, doneBB, span));
         this.SwitchToBlock(callBB);
-        bool dynamicCall = polyFlags || ownerIsIface;
-        this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, disposeSym, args, dynamicCall, ownerIsIface, dynamicCall ? ds.SlotIndex : -1, span);
+        this.EmitResolvedDisposeCall(resLocal, rawTid, unwrapped, ds, disposeSym, ownerSym, ownerGenericTypeId, true, ownerIsIface, polyFlags, span);
         this.Terminate(MirTerm.MakeGoto(doneBB, span));
         this.SwitchToBlock(doneBB);
     }
 
-    // Parameterless Dispose() on the type, its base classes, then (for interfaces) its base interfaces.
+    private void EmitResolvedDisposeCall(
+        int resLocal,
+        int rawTid,
+        int unwrapped,
+        Symbol ds,
+        int disposeSym,
+        int ownerSym,
+        int ownerGenericTypeId,
+        bool isRefType,
+        bool ownerIsIface,
+        bool polyFlags,
+        SourceSpan span
+    ) {
+        int dispRecv = resLocal;
+        if (!isRefType && this.Sema.Types.GetType(rawTid).Kind != TypeKind.Ref) {
+            int refType = this.Sema.Types.MakeRef(unwrapped);
+            int refTmp = this.AllocTemp(refType, span);
+            this.Emit(MirInst.MakeAddrOfLocal(refTmp, refType, resLocal, span));
+            dispRecv = refTmp;
+        }
+        List<int> args = new List<int>();
+        args.Add(dispRecv);
+        if (ownerGenericTypeId > 0) {
+            int callGctxId = -1;
+            int specFid = this.EnsureGenericFuncSpecWithGctx(disposeSym, ownerGenericTypeId, null, out callGctxId);
+            bool virtualSpec = ownerIsIface || (polyFlags && ds.SlotIndex >= 0 && isRefType);
+            if (!virtualSpec) {
+                int openOwner = ownerGenericTypeId;
+                if (this.InGctxContext()) {
+                    int rawUnwrapped = this.Sema.Types.UnwrapRef(rawTid);
+                    int candOpen = MirGenericBuilder.ResolveAncestorTypeForOwner(this.Arena, this.Sema, this.Interner, rawUnwrapped, ownerSym);
+                    if (candOpen > 0) { openOwner = candOpen; }
+                }
+                this.AppendGctxArgForSpecCall(specFid, callGctxId, openOwner, null, disposeSym, args, span);
+            }
+            int argStart = this.curFunc.AppendArgs(args);
+            if (virtualSpec) {
+                MirInst vcall = MirInst.MakeCallVirtual(-1, this.Sema.Types.TypeVoid, disposeSym, specFid, argStart, args.Count, span);
+                vcall.Flags = MirInstFlags.DirectFuncId();
+                if (ownerIsIface) { vcall.Flags = vcall.Flags | MirInstFlags.InterfaceCall(); }
+                this.Emit(vcall);
+            } else {
+                this.Emit(MirInst.MakeCallDirectFunc(-1, this.Sema.Types.TypeVoid, specFid, argStart, args.Count, span));
+            }
+            return;
+        }
+        bool dynamicCall = isRefType && (polyFlags || ownerIsIface);
+        this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, disposeSym, args, dynamicCall, ownerIsIface, dynamicCall ? ds.SlotIndex : -1, span);
+    }
+
+    // Parameterless Dispose() on the type, its base classes, then (for interfaces/type-params) its base interfaces.
     private int FindDisposeSym(int typeSymId, int depth) {
         if (typeSymId <= 0 || depth > 32) { return 0; }
         int found = this.Sema.Symbols.ResolveOverload(typeSymId, this.symDispose, new List<int>(), this.Sema.Types);
@@ -520,7 +575,7 @@ public partial class MirLowerer {
             found = this.FindDisposeSym(ts.BaseSymId, depth + 1);
             if (found > 0) { return found; }
         }
-        if (ts.Kind == SymbolKind.Interface) {
+        if (ts.Kind == SymbolKind.Interface || ts.Kind == SymbolKind.TypeParam) {
             int ic = this.Sema.Symbols.GetInterfaceCount(typeSymId);
             for (int i = 0; i < ic; i = i + 1) {
                 int baseIfaceType = this.Sema.Symbols.GetInterface(typeSymId, i);
