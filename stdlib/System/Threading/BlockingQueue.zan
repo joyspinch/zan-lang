@@ -4,7 +4,8 @@ using System.Numerics;
 namespace System.Threading;
 
 // 跨 OS 线程有界/无界交接队列（capacity <= 0 为无界；empty 为空哨兵）。
-// 底层采用 2 的幂次环形缓冲区（T[]）实现稳态零堆分配，出队立即置 defaultVal 释放 ARC 引用。
+// 底层采用 2 的幂次环形缓冲区（T[]）实现稳态零堆分配，出队立即置 defaultVal 释放 ARC 引用；
+// 无竞争路径走内联硬件原子 TTAS 自旋锁（零 OS 互斥锁、零惰性前的信号量句柄分配）。
 [ThreadSafe]
 public class BlockingQueue<T> : IDisposable {
     public T[] items;
@@ -24,6 +25,9 @@ public class BlockingQueue<T> : IDisposable {
     public nint lockHandle;
     public nint sem;
     public nint slots;
+    private int spinLock;
+    private int semOps;
+    private bool disposed;
 
     public BlockingQueue() {
         this.Init(0);
@@ -56,15 +60,89 @@ public class BlockingQueue<T> : IDisposable {
         }
         this.ringCap = cap;
         this.items = new T[cap];
-        this.defaultVal = this.items[0];
-        this.lockHandle = Mutex.Create();
-        this.sem = Semaphore.Create(0, 1048576);
-        this.slots = this.capacity > 0 ? Semaphore.Create(0, 1048576) : 0;
+        this.defaultVal = ZanCoreRt.ArrAt<T>(this.items, 0);
+        this.lockHandle = 0;
+        this.sem = 0;
+        this.slots = 0;
+        this.spinLock = 0;
+        this.semOps = 0;
+        this.disposed = false;
     }
 
-    private void GrowItemsLocked() {
+    [AlwaysInline]
+    private void EnterSpin() {
+        if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            return;
+        }
+        this.EnterSpinContended();
+    }
+
+    [NoInline]
+    private void EnterSpinContended() {
+        int spins = 0;
+        while (true) {
+            if (Atomic.Load(ref this.spinLock, MemoryOrder.Relaxed) == 0 &&
+                Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+            spins += 1;
+            if (spins < 64) {
+                Atomic.Pause();
+            } else {
+                Thread.Sleep(0);
+            }
+        }
+    }
+
+    [AlwaysInline]
+    private void ExitSpin() {
+        Atomic.Store(ref this.spinLock, 0, MemoryOrder.Release);
+    }
+
+    [NoInline]
+    private nint EnsureSemLocked() {
+        if (this.sem == 0 && !this.disposed) {
+            this.sem = Semaphore.Create(0, 1048576);
+        }
+        return this.sem;
+    }
+
+    [NoInline]
+    private nint EnsureSlotsLocked() {
+        if (this.slots == 0 && !this.disposed) {
+            this.slots = Semaphore.Create(0, 1048576);
+        }
+        return this.slots;
+    }
+
+    [NoInline]
+    private void FinishSemOp() {
+        nint destroySem = 0;
+        nint destroySlots = 0;
+        this.EnterSpin();
+        if (this.semOps > 0) {
+            this.semOps = this.semOps - 1;
+        }
+        if (this.disposed && this.semOps == 0) {
+            destroySem = this.sem;
+            this.sem = 0;
+            destroySlots = this.slots;
+            this.slots = 0;
+        }
+        this.ExitSpin();
+        if (destroySem != 0) {
+            Semaphore.Destroy(destroySem);
+        }
+        if (destroySlots != 0) {
+            Semaphore.Destroy(destroySlots);
+        }
+    }
+
+    [NoInline]
+    private void GrowItemsOrUnlockThrow() {
         int maxCap = 1073741824;
         if (this.ringCap >= maxCap) {
+            this.ExitSpin();
             throw new InvalidOperationException("BlockingQueue: buffer capacity limit reached");
         }
         int newCap = this.ringCap * 2;
@@ -91,7 +169,7 @@ public class BlockingQueue<T> : IDisposable {
         if (this.items != null && this.count > 0) {
             int mask = this.ringCap - 1;
             for (int i = 0; i < this.count; i = i + 1) {
-                this.items[(this.head + i) & mask] = this.defaultVal;
+                ZanCoreRt.ArrSet<T>(this.items, (this.head + i) & mask, this.defaultVal);
             }
         }
         this.head = 0;
@@ -100,56 +178,68 @@ public class BlockingQueue<T> : IDisposable {
     }
 
     private static void ReleaseWaiters(nint semHandle, int count) {
-        if (semHandle == 0) { return; }
+        if (semHandle == 0 || count <= 0) { return; }
         for (int i = 0; i < count; i = i + 1) {
             Semaphore.Release(semHandle);
         }
     }
 
-    private T TakeAndCheckPosterLocked(out bool room) {
-        T v = this.TakeLocked();
-        room = this.posters > 0;
-        if (room) { this.posters = this.posters - 1; }
+    [AlwaysInline]
+    public T TakeLocked() {
+        if (this.count == 0) { return this.empty; }
+        int h = this.head;
+        T v = ZanCoreRt.ArrAt<T>(this.items, h);
+        ZanCoreRt.ArrSet<T>(this.items, h, this.defaultVal);
+        this.head = (h + 1) & (this.ringCap - 1);
+        this.count = this.count - 1;
         return v;
     }
 
-    private void PushAndCheckWaiterLocked(T item, out bool wake) {
+    [AlwaysInline]
+    private void PushLocked(T item) {
         if (this.count == this.ringCap) {
-            this.GrowItemsLocked();
+            this.GrowItemsOrUnlockThrow();
         }
-        this.items[this.tail] = item;
-        this.tail = (this.tail + 1) & (this.ringCap - 1);
+        int t = this.tail;
+        ZanCoreRt.ArrSet<T>(this.items, t, item);
+        this.tail = (t + 1) & (this.ringCap - 1);
         this.count = this.count + 1;
-        wake = this.waiters > 0;
-        if (wake) { this.waiters = this.waiters - 1; }
     }
 
+    [AlwaysInline]
     public bool Enqueue(T item) {
         while (true) {
-            nint lk = this.lockHandle;
-            if (lk == 0) { return false; }
-            Mutex.Lock(lk);
-            if (this.closed) {
-                Mutex.Unlock(lk);
+            this.EnterSpin();
+            if (this.closed || this.disposed) {
+                this.ExitSpin();
                 return false;
             }
             if (this.capacity > 0 && this.count >= this.capacity) {
+                nint sl = this.EnsureSlotsLocked();
+                if (sl == 0) {
+                    this.ExitSpin();
+                    return false;
+                }
                 this.posters = this.posters + 1;
-                nint sl = this.slots;
-                Mutex.Unlock(lk);
-                if (sl == 0) { return false; }
+                this.semOps = this.semOps + 1;
+                this.ExitSpin();
                 Semaphore.Wait(sl);
+                this.FinishSemOp();
                 continue;
             }
-            bool wake = false;
-            nint sm = 0;
-            try {
-                this.PushAndCheckWaiterLocked(item, out wake);
-                sm = this.sem;
-            } finally {
-                Mutex.Unlock(lk);
+            this.PushLocked(item);
+            if (this.waiters > 0) {
+                this.waiters = this.waiters - 1;
+                nint sm = this.sem;
+                if (sm != 0) {
+                    this.semOps = this.semOps + 1;
+                    this.ExitSpin();
+                    Semaphore.Release(sm);
+                    this.FinishSemOp();
+                    return true;
+                }
             }
-            if (wake && sm != 0) { Semaphore.Release(sm); }
+            this.ExitSpin();
             return true;
         }
     }
@@ -158,128 +248,184 @@ public class BlockingQueue<T> : IDisposable {
     public bool EnqueueFor(T item, int timeoutMs) {
         long deadline = timeoutMs >= 0 ? Stopwatch.GetMilliseconds() + (long)timeoutMs : -1L;
         while (true) {
-            nint lk = this.lockHandle;
-            if (lk == 0) { return false; }
-            Mutex.Lock(lk);
-            if (this.closed) {
-                Mutex.Unlock(lk);
+            this.EnterSpin();
+            if (this.closed || this.disposed) {
+                this.ExitSpin();
                 return false;
             }
             if (this.capacity <= 0 || this.count < this.capacity) {
-                bool wake = false;
-                nint sm = 0;
-                try {
-                    this.PushAndCheckWaiterLocked(item, out wake);
-                    sm = this.sem;
-                } finally {
-                    Mutex.Unlock(lk);
+                this.PushLocked(item);
+                if (this.waiters > 0) {
+                    this.waiters = this.waiters - 1;
+                    nint sm = this.sem;
+                    if (sm != 0) {
+                        this.semOps = this.semOps + 1;
+                        this.ExitSpin();
+                        Semaphore.Release(sm);
+                        this.FinishSemOp();
+                        return true;
+                    }
                 }
-                if (wake && sm != 0) { Semaphore.Release(sm); }
+                this.ExitSpin();
                 return true;
             }
             int waitMs = timeoutMs;
             if (deadline >= 0L) {
                 long rem = deadline - Stopwatch.GetMilliseconds();
                 if (rem <= 0L) {
-                    Mutex.Unlock(lk);
+                    this.ExitSpin();
                     return false;
                 }
                 waitMs = rem > 2147483647L ? 2147483647 : (int)rem;
             }
+            nint sl = this.EnsureSlotsLocked();
+            if (sl == 0) {
+                this.ExitSpin();
+                return false;
+            }
             this.posters = this.posters + 1;
-            nint sl = this.slots;
-            Mutex.Unlock(lk);
-            if (sl == 0) { return false; }
-            if (Semaphore.WaitFor(sl, waitMs)) { continue; }
-            lk = this.lockHandle;
-            if (lk == 0) { return false; }
-            Mutex.Lock(lk);
+            this.semOps = this.semOps + 1;
+            this.ExitSpin();
+            if (Semaphore.WaitFor(sl, waitMs)) {
+                this.FinishSemOp();
+                continue;
+            }
+            this.EnterSpin();
             bool parked = this.posters > 0;
             if (parked) { this.posters = this.posters - 1; }
-            Mutex.Unlock(lk);
-            if (parked) { return false; }
-            // 消费者已配对释放空位，吃掉令牌再重试
+            this.ExitSpin();
+            if (parked) {
+                this.FinishSemOp();
+                return false;
+            }
             Semaphore.Wait(sl);
+            this.FinishSemOp();
         }
     }
 
+    [AlwaysInline]
     public T TryDequeue() {
-        nint lk = this.lockHandle;
-        if (lk == 0) { return this.empty; }
-        Mutex.Lock(lk);
-        bool room = false;
-        T v = this.TakeAndCheckPosterLocked(out room);
-        nint sl = this.slots;
-        Mutex.Unlock(lk);
-        if (room && sl != 0) { Semaphore.Release(sl); }
+        this.EnterSpin();
+        if (this.disposed || this.count == 0) {
+            this.ExitSpin();
+            return this.empty;
+        }
+        T v = this.TakeLocked();
+        if (this.posters > 0) {
+            this.posters = this.posters - 1;
+            nint sl = this.slots;
+            if (sl != 0) {
+                this.semOps = this.semOps + 1;
+                this.ExitSpin();
+                Semaphore.Release(sl);
+                this.FinishSemOp();
+                return v;
+            }
+        }
+        this.ExitSpin();
         return v;
     }
 
     public T DequeueFor(int timeoutMs) {
         long deadline = timeoutMs >= 0 ? Stopwatch.GetMilliseconds() + (long)timeoutMs : -1L;
         while (true) {
-            nint lk = this.lockHandle;
-            if (lk == 0) { return this.empty; }
-            Mutex.Lock(lk);
+            this.EnterSpin();
+            if (this.disposed) {
+                this.ExitSpin();
+                return this.empty;
+            }
             if (this.count > 0) {
-                bool room = false;
-                T v = this.TakeAndCheckPosterLocked(out room);
-                nint sl = this.slots;
-                Mutex.Unlock(lk);
-                if (room && sl != 0) { Semaphore.Release(sl); }
+                T v = this.TakeLocked();
+                if (this.posters > 0) {
+                    this.posters = this.posters - 1;
+                    nint sl = this.slots;
+                    if (sl != 0) {
+                        this.semOps = this.semOps + 1;
+                        this.ExitSpin();
+                        Semaphore.Release(sl);
+                        this.FinishSemOp();
+                        return v;
+                    }
+                }
+                this.ExitSpin();
                 return v;
             }
             if (this.closed) {
-                Mutex.Unlock(lk);
+                this.ExitSpin();
                 return this.empty;
             }
             int waitMs = timeoutMs;
             if (deadline >= 0L) {
                 long rem = deadline - Stopwatch.GetMilliseconds();
                 if (rem <= 0L) {
-                    Mutex.Unlock(lk);
+                    this.ExitSpin();
                     return this.empty;
                 }
                 waitMs = rem > 2147483647L ? 2147483647 : (int)rem;
             }
-            this.waiters = this.waiters + 1;
-            nint sm = this.sem;
-            Mutex.Unlock(lk);
-            if (sm == 0) { return this.empty; }
-            if (Semaphore.WaitFor(sm, waitMs)) { continue; }
-            lk = this.lockHandle;
-            if (lk == 0) { return this.empty; }
-            Mutex.Lock(lk);
-            bool parked = this.waiters > 0;
-            if (parked) { this.waiters = this.waiters - 1; }
-            Mutex.Unlock(lk);
-            if (parked) { return this.empty; }
-            Semaphore.Wait(sm);
-        }
-    }
-
-    public T Dequeue() {
-        while (true) {
-            nint lk = this.lockHandle;
-            if (lk == 0) { return this.empty; }
-            Mutex.Lock(lk);
-            if (this.count > 0) {
-                bool room = false;
-                T v = this.TakeAndCheckPosterLocked(out room);
-                nint sl = this.slots;
-                Mutex.Unlock(lk);
-                if (room && sl != 0) { Semaphore.Release(sl); }
-                return v;
-            }
-            if (this.closed) {
-                Mutex.Unlock(lk);
+            nint sm = this.EnsureSemLocked();
+            if (sm == 0) {
+                this.ExitSpin();
                 return this.empty;
             }
             this.waiters = this.waiters + 1;
-            nint sm = this.sem;
-            Mutex.Unlock(lk);
-            if (sm == 0) { return this.empty; }
+            this.semOps = this.semOps + 1;
+            this.ExitSpin();
+            if (Semaphore.WaitFor(sm, waitMs)) {
+                this.FinishSemOp();
+                continue;
+            }
+            this.EnterSpin();
+            bool parked = this.waiters > 0;
+            if (parked) { this.waiters = this.waiters - 1; }
+            this.ExitSpin();
+            if (parked) {
+                this.FinishSemOp();
+                return this.empty;
+            }
             Semaphore.Wait(sm);
+            this.FinishSemOp();
+        }
+    }
+
+    [AlwaysInline]
+    public T Dequeue() {
+        while (true) {
+            this.EnterSpin();
+            if (this.disposed) {
+                this.ExitSpin();
+                return this.empty;
+            }
+            if (this.count > 0) {
+                T v = this.TakeLocked();
+                if (this.posters > 0) {
+                    this.posters = this.posters - 1;
+                    nint sl = this.slots;
+                    if (sl != 0) {
+                        this.semOps = this.semOps + 1;
+                        this.ExitSpin();
+                        Semaphore.Release(sl);
+                        this.FinishSemOp();
+                        return v;
+                    }
+                }
+                this.ExitSpin();
+                return v;
+            }
+            if (this.closed) {
+                this.ExitSpin();
+                return this.empty;
+            }
+            nint sm = this.EnsureSemLocked();
+            if (sm == 0) {
+                this.ExitSpin();
+                return this.empty;
+            }
+            this.waiters = this.waiters + 1;
+            this.semOps = this.semOps + 1;
+            this.ExitSpin();
+            Semaphore.Wait(sm);
+            this.FinishSemOp();
         }
     }
 
@@ -288,26 +434,37 @@ public class BlockingQueue<T> : IDisposable {
     }
 
     public void CompleteWithFault(string message) {
-        nint lk = this.lockHandle;
-        if (lk == 0) { return; }
-        Mutex.Lock(lk);
+        this.EnterSpin();
+        if (this.disposed) {
+            this.ExitSpin();
+            return;
+        }
         this.closed = true;
         this.fault = message;
         int wake = this.waiters;
         this.waiters = 0;
         int free = this.posters;
         this.posters = 0;
-        nint sm = this.sem;
-        nint sl = this.slots;
-        Mutex.Unlock(lk);
-        BlockingQueue<T>.ReleaseWaiters(sm, wake);
-        BlockingQueue<T>.ReleaseWaiters(sl, free);
+        nint sm = wake > 0 ? this.sem : 0;
+        nint sl = free > 0 ? this.slots : 0;
+        bool releasing = sm != 0 || sl != 0;
+        if (releasing) {
+            this.semOps = this.semOps + 1;
+        }
+        this.ExitSpin();
+        if (releasing) {
+            BlockingQueue<T>.ReleaseWaiters(sm, wake);
+            BlockingQueue<T>.ReleaseWaiters(sl, free);
+            this.FinishSemOp();
+        }
     }
 
     public void Cancel() {
-        nint lk = this.lockHandle;
-        if (lk == 0) { return; }
-        Mutex.Lock(lk);
+        this.EnterSpin();
+        if (this.disposed) {
+            this.ExitSpin();
+            return;
+        }
         this.canceled = true;
         this.closed = true;
         this.fault = "";
@@ -316,76 +473,100 @@ public class BlockingQueue<T> : IDisposable {
         this.waiters = 0;
         int free = this.posters;
         this.posters = 0;
-        nint sm = this.sem;
-        nint sl = this.slots;
-        Mutex.Unlock(lk);
-        BlockingQueue<T>.ReleaseWaiters(sm, wake);
-        BlockingQueue<T>.ReleaseWaiters(sl, free);
+        nint sm = wake > 0 ? this.sem : 0;
+        nint sl = free > 0 ? this.slots : 0;
+        bool releasing = sm != 0 || sl != 0;
+        if (releasing) {
+            this.semOps = this.semOps + 1;
+        }
+        this.ExitSpin();
+        if (releasing) {
+            BlockingQueue<T>.ReleaseWaiters(sm, wake);
+            BlockingQueue<T>.ReleaseWaiters(sl, free);
+            this.FinishSemOp();
+        }
     }
 
     public bool IsCanceled() {
-        nint lk = this.lockHandle;
-        if (lk == 0) { return this.canceled; }
-        Mutex.Lock(lk);
+        this.EnterSpin();
         bool v = this.canceled;
-        Mutex.Unlock(lk);
+        this.ExitSpin();
         return v;
     }
 
     public string GetFault() {
-        nint lk = this.lockHandle;
-        if (lk == 0) { return this.fault; }
-        Mutex.Lock(lk);
+        this.EnterSpin();
         string v = this.fault;
-        Mutex.Unlock(lk);
+        this.ExitSpin();
         return v;
     }
 
     public bool IsCompleted() {
-        nint lk = this.lockHandle;
-        if (lk == 0) { return true; }
-        Mutex.Lock(lk);
-        bool v = this.closed && this.count == 0;
-        Mutex.Unlock(lk);
+        this.EnterSpin();
+        bool v = this.disposed || (this.closed && this.count == 0);
+        this.ExitSpin();
         return v;
     }
 
+    [AlwaysInline]
     public int Count() {
-        nint lk = this.lockHandle;
-        if (lk == 0) { return 0; }
-        Mutex.Lock(lk);
-        int v = this.count;
-        Mutex.Unlock(lk);
+        this.EnterSpin();
+        int v = this.disposed ? 0 : this.count;
+        this.ExitSpin();
         return v;
     }
 
     public void Dispose() {
-        if (this.lockHandle != 0) {
-            this.Cancel();
+        nint destroySem = 0;
+        nint destroySlots = 0;
+        nint wakeSem = 0;
+        int wakeCount = 0;
+        nint wakeSlots = 0;
+        int freeCount = 0;
+        bool releasing = false;
+        this.EnterSpin();
+        if (this.disposed) {
+            this.ExitSpin();
+            return;
         }
-        if (this.sem != 0) {
-            nint sm = this.sem;
+        this.disposed = true;
+        this.canceled = true;
+        this.closed = true;
+        this.fault = "";
+        this.ClearItemsLocked();
+        if (this.semOps == 0) {
+            destroySem = this.sem;
             this.sem = 0;
-            Semaphore.Destroy(sm);
-        }
-        if (this.slots != 0) {
-            nint sl = this.slots;
+            destroySlots = this.slots;
             this.slots = 0;
-            Semaphore.Destroy(sl);
+        } else {
+            if (this.waiters > 0 && this.sem != 0) {
+                wakeSem = this.sem;
+                wakeCount = this.waiters;
+                this.waiters = 0;
+                releasing = true;
+            }
+            if (this.posters > 0 && this.slots != 0) {
+                wakeSlots = this.slots;
+                freeCount = this.posters;
+                this.posters = 0;
+                releasing = true;
+            }
+            if (releasing) {
+                this.semOps = this.semOps + 1;
+            }
         }
-        if (this.lockHandle != 0) {
-            nint lk = this.lockHandle;
-            this.lockHandle = 0;
-            Mutex.Destroy(lk);
+        this.ExitSpin();
+        if (releasing) {
+            BlockingQueue<T>.ReleaseWaiters(wakeSem, wakeCount);
+            BlockingQueue<T>.ReleaseWaiters(wakeSlots, freeCount);
+            this.FinishSemOp();
         }
-    }
-
-    public T TakeLocked() {
-        if (this.count == 0) { return this.empty; }
-        T v = this.items[this.head];
-        this.items[this.head] = this.defaultVal;
-        this.head = (this.head + 1) & (this.ringCap - 1);
-        this.count = this.count - 1;
-        return v;
+        if (destroySem != 0) {
+            Semaphore.Destroy(destroySem);
+        }
+        if (destroySlots != 0) {
+            Semaphore.Destroy(destroySlots);
+        }
     }
 }

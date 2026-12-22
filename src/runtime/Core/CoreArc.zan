@@ -28,8 +28,8 @@ internal struct WeakShard {
     public nint Buckets;
     public ulong Cap;
     public ulong Count;
-    public ulong Pad1;
-    public ulong Pad2;
+    public nint FreeHead;
+    public ulong FreeCount;
     public ulong Pad3;
     public ulong Pad4;
 }
@@ -1154,14 +1154,19 @@ public static class CoreArc {
                 break;
             }
 
-            if (preAllocCb == (nint)0) {
+            nint cbPtr = sh.FreeHead;
+            if (cbPtr != (nint)0) {
+                sh.FreeHead = NativeMemory.AsRef<WeakControlBlock>(cbPtr).Next;
+                if (sh.FreeCount > 0UL) sh.FreeCount--;
+            } else if (preAllocCb != (nint)0) {
+                cbPtr = preAllocCb;
+                preAllocCb = (nint)0;
+            } else {
                 CoreCrt.SpinUnlockWord(shardPtr);
                 preAllocCb = CoreMem.AllocRaw((ulong)sizeof(WeakControlBlock));
                 continue;
             }
 
-            nint cbPtr = preAllocCb;
-            preAllocCb = (nint)0;
             ref WeakControlBlock cb = ref NativeMemory.AsRef<WeakControlBlock>(cbPtr);
             cb.Target = target;
             cb.WeakRc = 1U;
@@ -1199,7 +1204,7 @@ public static class CoreArc {
         if (weakRef == (nint)0) return (nint)0;
 
         ref WeakControlBlock cb = ref NativeMemory.AsRef<WeakControlBlock>(weakRef);
-        nint shardPtr = WeakShardPtr(WeakGetShards(), cb.ShardIdx);
+        nint shardPtr = WeakShardPtr(s_weakShards, cb.ShardIdx);
         CoreCrt.SpinLockWord(shardPtr);
         nint target = (cb.Alive != 0U) ? cb.Target : (nint)0;
 
@@ -1259,6 +1264,7 @@ public static class CoreArc {
         nint shardPtr = WeakShardPtr(s_weakShards, shardIdx);
 
         nint toFree = (nint)0;
+        bool canPool = (Atomic.Load(ref s_diagFlags, MemoryOrder.Relaxed) & 8) == 0;
         CoreCrt.SpinLockWord(shardPtr);
         nint cbPtr = WeakUnlinkLocked(shardPtr, target);
         if (cbPtr != (nint)0) {
@@ -1266,7 +1272,14 @@ public static class CoreArc {
             cb.Target = (nint)0;
             cb.Alive = 0U;
             if (cb.WeakRc == 0U) {
-                toFree = cbPtr;
+                ref WeakShard sh = ref NativeMemory.AsRef<WeakShard>(shardPtr);
+                if (canPool && sh.FreeCount < 64UL) {
+                    cb.Next = sh.FreeHead;
+                    sh.FreeHead = cbPtr;
+                    sh.FreeCount++;
+                } else {
+                    toFree = cbPtr;
+                }
             }
         }
         CoreCrt.SpinUnlockWord(shardPtr);
@@ -1282,8 +1295,9 @@ public static class CoreArc {
         if (weakRef == (nint)0) return;
 
         ref WeakControlBlock cb = ref NativeMemory.AsRef<WeakControlBlock>(weakRef);
-        nint shardPtr = WeakShardPtr(WeakGetShards(), cb.ShardIdx);
+        nint shardPtr = WeakShardPtr(s_weakShards, cb.ShardIdx);
         bool shouldFree = false;
+        bool canPool = (Atomic.Load(ref s_diagFlags, MemoryOrder.Relaxed) & 8) == 0;
         CoreCrt.SpinLockWord(shardPtr);
         if (cb.WeakRc == CoreAbi.RcImmortal) {
             CoreCrt.SpinUnlockWord(shardPtr);
@@ -1292,11 +1306,31 @@ public static class CoreArc {
         if (cb.WeakRc <= 1U) {
             cb.WeakRc = 0U;
             if (cb.Alive != 0U && cb.Target != (nint)0) {
-                WeakUnlinkLocked(shardPtr, cb.Target);
+                nint liveTarget = cb.Target;
+                WeakUnlinkLocked(shardPtr, liveTarget);
                 cb.Target = (nint)0;
                 cb.Alive = 0U;
+                ulong hdr = Atomic.LoadAt<ulong>(liveTarget + (nint)CoreAbi.HdrWordOff, MemoryOrder.Acquire);
+                if ((uint)hdr != 0U && (long)hdr >= 0L) {
+                    uint tw = (uint)(hdr >> 32);
+                    if (!CoreAbi.IsHeapStrTag(tw) && (tw & CoreAbi.ObjTwImmortal) == 0U) {
+                        nint twAddr = liveTarget + (nint)CoreAbi.ObjTwOff;
+                        if ((tw & CoreAbi.ObjTwNonAtomic) != 0U) {
+                            NativeMemory.Write<uint>(twAddr, tw & ~CoreAbi.ObjTwHasWeak);
+                        } else {
+                            Atomic.FetchAndAt<uint>(twAddr, ~CoreAbi.ObjTwHasWeak, MemoryOrder.Release);
+                        }
+                    }
+                }
             }
-            shouldFree = true;
+            ref WeakShard sh = ref NativeMemory.AsRef<WeakShard>(shardPtr);
+            if (canPool && sh.FreeCount < 64UL) {
+                cb.Next = sh.FreeHead;
+                sh.FreeHead = weakRef;
+                sh.FreeCount++;
+            } else {
+                shouldFree = true;
+            }
         } else {
             cb.WeakRc = cb.WeakRc - 1U;
         }

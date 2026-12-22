@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
+using System.Threading;
 
 namespace System.Diagnostics;
 
@@ -8,108 +9,187 @@ namespace System.Diagnostics;
 // 支持将跟踪与执行指标导出为 Chrome Trace Event Format (Perfetto / Speedscope 原生兼容格式)。
 public class TraceExporter {
     public List<TraceEvent> events;
+    private int spinLock;
+    private static long s_freq = 0L;
 
     public TraceExporter() {
         this.events = new List<TraceEvent>();
+        this.spinLock = 0;
     }
 
     public static TraceExporter Create() {
         return new TraceExporter();
     }
 
-    // 从当前执行的 Activity 节点追加一条完整的跨度事件
-    public void AddActivity(Activity act) {
-        if (act == null) { return; }
-        // 转换为微秒
-        long freq = Stopwatch.Frequency();
-        long tsMicro = 0;
-        if (freq > 0) {
-            tsMicro = (long)(act.startTimeTicks * 1000000.0 / (double)freq);
-        } else {
-            tsMicro = act.startTimeTicks;
+    [AlwaysInline]
+    private void EnterLock() {
+        if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            return;
         }
-        long durMicro = act.durationMs * 1000;
-        if (durMicro < 0) { durMicro = 0; }
+        this.EnterLockContended();
+    }
 
-        TraceEvent evt = new TraceEvent(act.operationName, "trace", "X", tsMicro, 1);
-        evt.dur = durMicro;
-        if (act.tags != null) {
-            foreach (string k in act.tags.Keys) {
-                evt.args.Add(k, act.tags[k]);
+    [NoInline]
+    private void EnterLockContended() {
+        int spins = 0;
+        while (true) {
+            while (Atomic.Load(ref this.spinLock, MemoryOrder.Relaxed) != 0) {
+                Atomic.Pause();
+                spins = spins + 1;
+                if (spins >= 64) {
+                    Thread.Sleep(0);
+                    spins = 0;
+                }
             }
-        }
-        evt.args.Add("traceId", act.traceId != null ? act.traceId : "");
-        evt.args.Add("spanId", act.spanId != null ? act.spanId : "");
-        if (act.parentSpanId != null && act.parentSpanId.Length > 0) {
-            evt.args.Add("parentSpanId", act.parentSpanId);
-        }
-        lock (this) {
-            this.events.Add(evt);
+            if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
         }
     }
 
-    // 手动记录区间事件
-    public void RecordDuration(string name, string category, long startTicks, long endTicks, int tid) {
-        long freq = Stopwatch.Frequency();
-        long tsMicro = 0;
-        long durMicro = 0;
-        if (freq > 0) {
-            tsMicro = (long)(startTicks * 1000000.0 / (double)freq);
-            durMicro = (long)((endTicks - startTicks) * 1000000.0 / (double)freq);
-        } else {
-            tsMicro = startTicks;
-            durMicro = endTicks - startTicks;
-        }
-        if (durMicro < 0) { durMicro = 0; }
+    [AlwaysInline]
+    private void ExitLock() {
+        Atomic.Store(ref this.spinLock, 0, MemoryOrder.Release);
+    }
 
-        TraceEvent evt = new TraceEvent(name, category, "X", tsMicro, tid);
-        evt.dur = durMicro;
-        lock (this) {
+    [AlwaysInline]
+    private static long TicksToMicro(long ticks) {
+        long freq = TraceExporter.s_freq;
+        if (freq <= 0L) {
+            freq = Stopwatch.Frequency();
+            if (freq > 0L) { TraceExporter.s_freq = freq; }
+        }
+        if (freq == 1000000000L) { return ticks / 1000L; }
+        if (freq > 0L) {
+            if (ticks >= 0L && ticks <= 9223372036854L) { return (ticks * 1000000L) / freq; }
+            return (long)((double)ticks * 1000000.0 / (double)freq);
+        }
+        return ticks;
+    }
+
+    // 从当前执行的 Activity 节点追加一条完整的跨度事件
+    public void AddActivity(Activity act) {
+        if (act == null) { return; }
+        long tsMicro = TraceExporter.TicksToMicro(act.startTimeTicks);
+        long durMicro = act.durationMs * 1000L;
+        if (durMicro < 0L) { durMicro = 0L; }
+
+        int argCap = (act.tags != null ? act.tags.Count : 0) + 3;
+        Dictionary<string, string> args = new Dictionary<string, string>(argCap);
+        if (act.tags != null) {
+            foreach (string k in act.tags) {
+                string tv = "";
+                if (act.tags.TryGetValue(k, out tv)) {
+                    args.Add(k, tv);
+                }
+            }
+        }
+        args.Add("traceId", act.traceId != null ? act.traceId : "");
+        args.Add("spanId", act.spanId != null ? act.spanId : "");
+        if (act.parentSpanId != null && act.parentSpanId.Length > 0) {
+            args.Add("parentSpanId", act.parentSpanId);
+        }
+        TraceEvent evt = new TraceEvent(act.operationName, "trace", "X", tsMicro, durMicro, 1, args);
+        this.EnterLock();
+        try {
             this.events.Add(evt);
+        } finally {
+            this.ExitLock();
+        }
+    }
+
+    // 手动记录区间事件（零空字典堆分配）
+    public void RecordDuration(string name, string category, long startTicks, long endTicks, int tid) {
+        long tsMicro = TraceExporter.TicksToMicro(startTicks);
+        long durMicro = TraceExporter.TicksToMicro(endTicks - startTicks);
+        if (durMicro < 0L) { durMicro = 0L; }
+
+        TraceEvent evt = new TraceEvent(name, category, "X", tsMicro, durMicro, tid, null);
+        this.EnterLock();
+        try {
+            this.events.Add(evt);
+        } finally {
+            this.ExitLock();
         }
     }
 
     // 导出为 Perfetto / Speedscope / Chrome://tracing 兼容的标准 JSON 格式
     public string ToPerfettoJson() {
-        StringBuilder sb = new StringBuilder();
-        sb.Append("{\"traceEvents\":[");
-        lock (this) {
-            for (int i = 0; i < this.events.Count; i = i + 1) {
-                if (i > 0) { sb.Append(","); }
+        this.EnterLock();
+        StringBuilder sb = null;
+        try {
+#if ZAN_SPAN_BYTE_PTR
+            ReadOnlySpan<TraceEvent> evs = this.events.AsReadOnlySpan();
+            int n = evs.Length;
+#else
+            int n = this.events.Count;
+#endif
+            sb = new StringBuilder(n * 96 + 64);
+            sb.Append("{\"traceEvents\":[");
+            for (int i = 0; i < n; i = i + 1) {
+                if (i > 0) { sb.Append(','); }
+#if ZAN_SPAN_BYTE_PTR
+                TraceEvent e = evs[i];
+#else
                 TraceEvent e = this.events[i];
+#endif
                 sb.Append("{\"name\":\"");
                 Encoding.JsonEscapeTo(sb, e.name);
                 sb.Append("\",\"cat\":\"");
                 Encoding.JsonEscapeTo(sb, e.category);
                 sb.Append("\",\"ph\":\"");
-                Encoding.JsonEscapeTo(sb, e.phase);
+                string ph = e.phase;
+                bool isPhaseX = false;
+                if (ph != null && ph.Length == 1) {
+#if ZAN_SPAN_BYTE_PTR
+                    byte phb = NativeMemory.At<byte>((nint)ph, 0L);
+#else
+                    byte phb = (byte)(ph[0] & 255);
+#endif
+                    if (phb == (byte)88) {
+                        sb.Append('X');
+                        isPhaseX = true;
+                    } else if (phb >= (byte)32 && phb <= (byte)126 && phb != (byte)34 && phb != (byte)92) {
+                        sb.Append((char)phb);
+                    } else {
+                        Encoding.JsonEscapeTo(sb, ph);
+                    }
+                } else {
+                    Encoding.JsonEscapeTo(sb, ph);
+                }
                 sb.Append("\",\"ts\":");
-                sb.Append(Convert.ToString(e.ts));
-                if (e.phase == "X") {
+                sb.Append(e.ts);
+                if (isPhaseX) {
                     sb.Append(",\"dur\":");
-                    sb.Append(Convert.ToString(e.dur));
+                    sb.Append(e.dur);
                 }
                 sb.Append(",\"pid\":");
-                sb.Append(Convert.ToString(e.pid));
+                sb.Append(e.pid);
                 sb.Append(",\"tid\":");
-                sb.Append(Convert.ToString(e.tid));
+                sb.Append(e.tid);
 
-                if (e.args != null && e.args.Count > 0) {
+                Dictionary<string, string>? args = e.args;
+                if (args != null && args.Count > 0) {
                     sb.Append(",\"args\":{");
                     int aIdx = 0;
-                    foreach (string k in e.args.Keys) {
-                        if (aIdx > 0) { sb.Append(","); }
-                        sb.Append("\"");
-                        Encoding.JsonEscapeTo(sb, k);
-                        sb.Append("\":\"");
-                        Encoding.JsonEscapeTo(sb, e.args[k]);
-                        sb.Append("\"");
-                        aIdx = aIdx + 1;
+                    foreach (string k in args) {
+                        string av = "";
+                        if (args.TryGetValue(k, out av)) {
+                            if (aIdx > 0) { sb.Append(','); }
+                            sb.Append('"');
+                            Encoding.JsonEscapeTo(sb, k);
+                            sb.Append("\":\"");
+                            Encoding.JsonEscapeTo(sb, av);
+                            sb.Append('"');
+                            aIdx = aIdx + 1;
+                        }
                     }
-                    sb.Append("}");
+                    sb.Append('}');
                 }
-                sb.Append("}");
+                sb.Append('}');
             }
+        } finally {
+            this.ExitLock();
         }
         sb.Append("],\"displayTimeUnit\":\"ms\"}");
         return sb.ToString();

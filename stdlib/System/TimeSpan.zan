@@ -5,21 +5,29 @@ namespace System;
 // One tick is 100 ns. Keep the legacy truncated totals for date/time APIs.
 public class TimeSpan {
     private long ticks;
-    public long Ticks { get { return this.ticks; } }
+    public long Ticks { [AlwaysInline] get { return this.ticks; } }
     public long totalMs;
     public long total;
 
+    [AlwaysInline]
     public TimeSpan(long ticks) {
         this.ticks = ticks;
-        this.totalMs = ticks / 10000L;
-        this.total = ticks / 10000000L;
+        long ms = ticks / 10000L;
+        this.totalMs = ms;
+        this.total = ms / 1000L;
     }
 
+    [AlwaysInline]
     public static TimeSpan FromTicks(long ticks) { return new TimeSpan(ticks); }
+    [AlwaysInline]
     public static TimeSpan FromMilliseconds(long ms) { return new TimeSpan(checked(ms * 10000L)); }
+    [AlwaysInline]
     public static TimeSpan FromSeconds(long s) { return new TimeSpan(checked(s * 10000000L)); }
+    [AlwaysInline]
     public static TimeSpan FromMinutes(long m) { return new TimeSpan(checked(m * 600000000L)); }
+    [AlwaysInline]
     public static TimeSpan FromHours(long h) { return new TimeSpan(checked(h * 36000000000L)); }
+    [AlwaysInline]
     public static TimeSpan FromDays(long d) { return new TimeSpan(checked(d * 864000000000L)); }
 
     private static TimeSpan FromFraction(double ticks) {
@@ -41,17 +49,18 @@ public class TimeSpan {
         return (int)totalMs;
     }
 
-    public double TotalMilliseconds { get { return (double)this.ticks / 10000.0; } }
-    public double TotalSeconds { get { return (double)this.ticks / 10000000.0; } }
-    public double TotalMinutes { get { return (double)this.ticks / 600000000.0; } }
-    public double TotalHours { get { return (double)this.ticks / 36000000000.0; } }
-    public double TotalDays { get { return (double)this.ticks / 864000000000.0; } }
+    public double TotalMilliseconds { [AlwaysInline] get { return (double)this.ticks / 10000.0; } }
+    public double TotalSeconds { [AlwaysInline] get { return (double)this.ticks / 10000000.0; } }
+    public double TotalMinutes { [AlwaysInline] get { return (double)this.ticks / 600000000.0; } }
+    public double TotalHours { [AlwaysInline] get { return (double)this.ticks / 36000000000.0; } }
+    public double TotalDays { [AlwaysInline] get { return (double)this.ticks / 864000000000.0; } }
 
     // ---- 分量（按大小拆分；符号用 TotalSeconds） ----------
 
+    [AlwaysInline]
     private long AbsSeconds() {
-        long t = totalMs;
-        return t < 0L ? -(t / 1000L) : (t / 1000L);
+        long s = totalMs / 1000L;
+        return s < 0L ? -s : s;
     }
 
     // 天分量（日历式拆分，恒非负）。
@@ -74,11 +83,12 @@ public class TimeSpan {
     }
     // 毫秒分量（0-999，恒非负）。
     public int Milliseconds() {
-        long t = totalMs;
-        return (int)(t < 0L ? -(t % 1000L) : (t % 1000L));
+        long r = totalMs % 1000L;
+        return (int)(r < 0L ? -r : r);
     }
 
     // 时间间隔为负时返回 true。
+    [AlwaysInline]
     public bool IsNegative() { return this.ticks < 0; }
 
     // ---- 算术 ------------------------------------------------------
@@ -101,8 +111,103 @@ public class TimeSpan {
 
     // ---- 格式化 ------------------------------------------------------
 
-    // 文本格式为 "[-][D.]HH:MM:SS[.fff]"。
+    [AlwaysInline]
+    private static int CountDigitsU64(ulong v) {
+        if (v < 10UL) { return 1; }
+        if (v < 100UL) { return 2; }
+        if (v < 1000UL) { return 3; }
+        if (v < 10000UL) { return 4; }
+        if (v < 100000UL) { return 5; }
+        if (v < 1000000UL) { return 6; }
+        if (v < 10000000UL) { return 7; }
+        if (v < 100000000UL) { return 8; }
+        int n = 8;
+        ulong cur = v / 100000000UL;
+        while (cur > 0UL) {
+            cur = cur / 10UL;
+            n = n + 1;
+        }
+        return n;
+    }
+
+    [AlwaysInline]
+    private static void Write2Digits(nint p, int v) {
+        int q = v / 10;
+        NativeMemory.At<byte>(p, 0L) = (byte)(48 + q);
+        NativeMemory.At<byte>(p, 1L) = (byte)(48 + (v - q * 10));
+    }
+
+    // 文本格式为 "[-][D.]HH:MM:SS[.fff|.fffffff]"。
     public string ToString() {
+#if ZAN_SPAN_BYTE_PTR
+        bool neg = this.ticks < 0L;
+        long sec = this.AbsSeconds();
+        long d = sec / 86400L;
+        int remSec = (int)(sec - d * 86400L);
+        int h = remSec / 3600;
+        int remH = remSec - h * 3600;
+        int m = remH / 60;
+        int s = remH - m * 60;
+
+        long fraction = this.ticks % 10000000L;
+        if (fraction < 0L) { fraction = -fraction; }
+        bool hasSubMs = (fraction % 10000L) != 0L;
+        int ms = 0;
+        if (!hasSubMs) {
+            long r = this.totalMs % 1000L;
+            ms = (int)(r < 0L ? -r : r);
+        }
+
+        int dLen = d > 0L ? TimeSpan.CountDigitsU64((ulong)d) : 0;
+        int outLen = (neg ? 1 : 0) + (dLen > 0 ? dLen + 1 : 0) + 8 + (hasSubMs ? 8 : (ms > 0 ? 4 : 0));
+        string outStr = ZanCoreRt.StrAlloc((long)outLen);
+        nint dst = (nint)outStr;
+        int pos = 0;
+        if (neg) {
+            NativeMemory.At<byte>(dst, 0L) = (byte)45; // '-'
+            pos = 1;
+        }
+        if (dLen > 0) {
+            ulong dv = (ulong)d;
+            int idx = pos + dLen - 1;
+            while (dv >= 10UL) {
+                ulong q = dv / 10UL;
+                NativeMemory.At<byte>(dst, (long)idx) = (byte)(48UL + (dv - q * 10UL));
+                dv = q;
+                idx = idx - 1;
+            }
+            NativeMemory.At<byte>(dst, (long)idx) = (byte)(48UL + dv);
+            pos = pos + dLen;
+            NativeMemory.At<byte>(dst, (long)pos) = (byte)46; // '.'
+            pos = pos + 1;
+        }
+
+        TimeSpan.Write2Digits(dst + (nint)pos, h);
+        NativeMemory.At<byte>(dst, (long)(pos + 2)) = (byte)58; // ':'
+        TimeSpan.Write2Digits(dst + (nint)(pos + 3), m);
+        NativeMemory.At<byte>(dst, (long)(pos + 5)) = (byte)58; // ':'
+        TimeSpan.Write2Digits(dst + (nint)(pos + 6), s);
+        pos = pos + 8;
+
+        if (hasSubMs) {
+            NativeMemory.At<byte>(dst, (long)pos) = (byte)46; // '.'
+            int fv = (int)fraction;
+            for (int k = 7; k >= 1; k = k - 1) {
+                int q = fv / 10;
+                NativeMemory.At<byte>(dst, (long)(pos + k)) = (byte)(48 + (fv - q * 10));
+                fv = q;
+            }
+        } else if (ms > 0) {
+            NativeMemory.At<byte>(dst, (long)pos) = (byte)46; // '.'
+            int q100 = ms / 100;
+            int r100 = ms - q100 * 100;
+            int q10 = r100 / 10;
+            NativeMemory.At<byte>(dst, (long)(pos + 1)) = (byte)(48 + q100);
+            NativeMemory.At<byte>(dst, (long)(pos + 2)) = (byte)(48 + q10);
+            NativeMemory.At<byte>(dst, (long)(pos + 3)) = (byte)(48 + (r100 - q10 * 10));
+        }
+        return outStr;
+#else
         string sign = this.ticks < 0L ? "-" : "";
         long sec = this.AbsSeconds();
         long d = sec / 86400L;
@@ -125,5 +230,6 @@ public class TimeSpan {
         }
         if (d > 0) { return sign + Convert.ToString(d) + "." + hms; }
         return sign + hms;
+#endif
     }
 }

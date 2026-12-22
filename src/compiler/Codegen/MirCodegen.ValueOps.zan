@@ -190,8 +190,75 @@ public partial class MirCodegen {
 
     // ---- 128-bit Decimal Codegen Helpers ----
 
+    private bool TryFoldDecimalLiteral64(string rawText, out uint outFlags, out ulong outLo64) {
+        outFlags = 0U;
+        outLo64 = 0UL;
+        if (rawText == null || rawText.Length == 0) { return false; }
+        int len = rawText.Length;
+        int end = len;
+        int tail = (int)rawText[end - 1] & 255;
+        if (tail == 109 || tail == 77) { // 'm' or 'M'
+            end = end - 1;
+        }
+        int i = 0;
+        bool neg = false;
+        if (i < end) {
+            int fc = (int)rawText[i] & 255;
+            if (fc == 45) { neg = true; i = i + 1; }
+            else if (fc == 43) { i = i + 1; }
+        }
+        bool hasDot = false;
+        bool hasDigit = false;
+        int scale = 0;
+        ulong m64 = 0UL;
+        while (i < end) {
+            int c = (int)rawText[i] & 255;
+            if (c == 95) { // '_'
+                i = i + 1;
+                continue;
+            }
+            if (c == 46) { // '.'
+                if (hasDot) { return false; }
+                hasDot = true;
+                i = i + 1;
+                continue;
+            }
+            if (c >= 48 && c <= 57) {
+                hasDigit = true;
+                ulong d = (ulong)(c - 48);
+                if (m64 > 1844674407370955160UL) { return false; }
+                ulong next = m64 * 10UL + d;
+                if (next < m64) { return false; }
+                m64 = next;
+                if (hasDot) {
+                    scale = scale + 1;
+                    if (scale > 28) { return false; }
+                }
+                i = i + 1;
+                continue;
+            }
+            return false;
+        }
+        if (!hasDigit) { return false; }
+        outFlags = (((uint)scale) << 16) | (neg ? 0x80000000U : 0U);
+        outLo64 = m64;
+        return true;
+    }
+
     private nint EmitDecimalParseLiteral(string rawText) {
         nint decTy = this.mapper.GetDecimalStructType();
+        uint foldedFlags = 0U;
+        ulong foldedLo = 0UL;
+        if (this.TryFoldDecimalLiteral64(rawText, out foldedFlags, out foldedLo)) {
+            nint agg = this.ctx.ConstNull(decTy);
+            if (foldedFlags != 0U) {
+                agg = this.builder.BuildInsertValue(agg, this.ctx.ConstInt(this.ctx.Int32Type(), (ulong)foldedFlags, false), 0U, "dec.lf");
+            }
+            if (foldedLo != 0UL) {
+                agg = this.builder.BuildInsertValue(agg, this.ctx.ConstInt(this.ctx.Int64Type(), foldedLo, false), 2U, "dec.llo");
+            }
+            return agg;
+        }
         nint outSlot = this.builder.BuildEntryAlloca(decTy, "dec.lit");
         this.builder.BuildStore(this.ctx.ConstNull(decTy), outSlot);
         string text = rawText != null && rawText.Length > 0 ? rawText : "0";
@@ -208,16 +275,25 @@ public partial class MirCodegen {
 
     private nint EmitDecimalFromInt(nint val, int srcTypeId) {
         nint decTy = this.mapper.GetDecimalStructType();
-        nint outSlot = this.builder.BuildEntryAlloca(decTy, "dec.fi");
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
         bool isUnsigned = !this.mapper.IsSignedIntType(srcTypeId);
         nint i64Val = this.CoerceValue(val, srcTypeId, isUnsigned ? this.mir.Types.TypeU64 : this.mir.Types.TypeI64);
-        nint fnTy = 0;
-        nint fnVal = isUnsigned ? this.rt.GetDecimalFromU64(out fnTy) : this.rt.GetDecimalFromI64(out fnTy);
-        nint[] args = new nint[2];
-        args[0] = i64Val;
-        args[1] = outSlot;
-        this.builder.BuildCall2(fnTy, fnVal, args, "");
-        return this.builder.BuildLoad2(decTy, outSlot, "dec.iv");
+        nint agg = this.ctx.ConstNull(decTy);
+        if (isUnsigned) {
+            return this.builder.BuildInsertValue(agg, i64Val, 2U, "dec.u64");
+        }
+        nint zero64 = this.ctx.ConstInt(i64Ty, 0UL, false);
+        nint isNeg = this.builder.BuildICmp(LlvmIntPredicate.Slt, i64Val, zero64, "dec.ineg");
+        nint negVal = this.builder.BuildSub(zero64, i64Val, "dec.iabs");
+        nint mag = this.builder.BuildSelect(isNeg, negVal, i64Val, "dec.imag");
+        nint flags = this.builder.BuildSelect(
+            isNeg,
+            this.ctx.ConstInt(i32Ty, 0x80000000UL, false),
+            this.ctx.ConstInt(i32Ty, 0UL, false),
+            "dec.iflg");
+        agg = this.builder.BuildInsertValue(agg, flags, 0U, "dec.is0");
+        return this.builder.BuildInsertValue(agg, mag, 2U, "dec.is2");
     }
 
     private nint EmitDecimalFromFloat(nint val, int srcTypeId) {
@@ -323,17 +399,9 @@ public partial class MirCodegen {
     }
 
     private nint EmitDecimalNeg(nint val) {
-        nint decTy = this.mapper.GetDecimalStructType();
-        nint aSlot = this.builder.BuildEntryAlloca(decTy, "dec.na");
-        nint outSlot = this.builder.BuildEntryAlloca(decTy, "dec.no");
-        this.builder.BuildStore(val, aSlot);
-        nint fnTy = 0;
-        nint fnVal = this.rt.GetDecimalNeg(out fnTy);
-        nint[] args = new nint[2];
-        args[0] = aSlot;
-        args[1] = outSlot;
-        this.builder.BuildCall2(fnTy, fnVal, args, "");
-        return this.builder.BuildLoad2(decTy, outSlot, "dec.neg");
+        nint flags = this.builder.BuildExtractValue(val, 0U, "dec.nf0");
+        nint flipped = this.builder.BuildXor(flags, this.ctx.ConstInt(this.ctx.Int32Type(), 0x80000000UL, false), "dec.nf1");
+        return this.builder.BuildInsertValue(val, flipped, 0U, "dec.neg");
     }
 
     private nint EmitDecimalCmp(TokenKind op, nint lhs, nint rhs) {
@@ -1075,7 +1143,7 @@ public partial class MirCodegen {
         satArgs[0] = val;
         nint satRes = this.builder.BuildCall2(satFnTy, satFn, satArgs, "fp2i.sat");
 
-        if (this.curLlvmFn == 0 || this.curErrSlot == 0) {
+        if (this.curLlvmFn == 0 || this.curErrSlot == 0 || !this.curFuncMayRunInTry) {
             return satRes;
         }
 

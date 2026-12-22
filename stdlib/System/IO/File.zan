@@ -102,12 +102,44 @@ public class File {
     // "./config/app.json" 与 "config\\app.json" 都指向
     public static string EmbedName(string path) {
         if (path == null) { return ""; }
+        int len = path.Length;
+        if (len == 0) { return ""; }
+#if ZAN_SPAN_BYTE_PTR
+        nint p = (nint)path;
+        if (NativeMemory.IndexOf(p, len, (byte)92) < 0) {
+            int b0 = (int)NativeMemory.At<byte>(p, 0L);
+            if (b0 != 46) { return path; }
+            if (len == 1) { return ""; }
+            if ((int)NativeMemory.At<byte>(p, 1L) != 47) { return path; }
+            int off = 2;
+            while (off + 1 < len &&
+                (int)NativeMemory.At<byte>(p, (long)off) == 46 &&
+                (int)NativeMemory.At<byte>(p, (long)(off + 1)) == 47) {
+                off = off + 2;
+            }
+            if (off == len - 1 && (int)NativeMemory.At<byte>(p, (long)off) == 46) { return ""; }
+            return off >= len ? "" : ZanCoreRt.StrSlice(path, (long)off, (long)(len - off));
+        }
+        string s = path.Replace('\\', '/');
+        int slen = s.Length;
+        nint sp = (nint)s;
+        int soff = 0;
+        while (soff + 1 < slen &&
+            (int)NativeMemory.At<byte>(sp, (long)soff) == 46 &&
+            (int)NativeMemory.At<byte>(sp, (long)(soff + 1)) == 47) {
+            soff = soff + 2;
+        }
+        if (soff == slen - 1 && (int)NativeMemory.At<byte>(sp, (long)soff) == 46) { return ""; }
+        if (soff == 0) { return s; }
+        return soff >= slen ? "" : ZanCoreRt.StrSlice(s, (long)soff, (long)(slen - soff));
+#else
         string s = path.Replace("\\", "/");
         while (s.Length >= 2 && s.Substring(0, 2) == "./") {
             s = s.Substring(2, s.Length - 2);
         }
         if (s == ".") { return ""; }
         return s;
+#endif
     }
 
     // 列出以 <paramref name="prefix"/> 开头的内嵌资源名（"" 为
@@ -139,20 +171,39 @@ public class File {
     // 一例：选择器变成 \uFEFF:root，不等于 ":root"，变量全部丢弃）。
     public static string StripBom(string s) {
         if (s == null) { return ""; }
+#if ZAN_SPAN_BYTE_PTR
+        int len = s.Length;
+        if (len >= 3) {
+            nint p = (nint)s;
+            if (NativeMemory.At<byte>(p, 0L) == (byte)0xEF &&
+                NativeMemory.At<byte>(p, 1L) == (byte)0xBB &&
+                NativeMemory.At<byte>(p, 2L) == (byte)0xBF) {
+                return len == 3 ? "" : ZanCoreRt.StrSlice(s, 3L, (long)(len - 3));
+            }
+        }
+        return s;
+#else
         if (s.Length >= 3 && (int)s[0] == 0xEF && (int)s[1] == 0xBB && (int)s[2] == 0xBF) {
             return s.Substring(3, s.Length - 3);
         }
         return s;
+#endif
     }
 
     // 以字符串形式读取整个文件内容。
     // 文件无法打开时抛出 FileNotFoundException。
     private static bool HasNullByte(string path) {
         if (path == null) { return false; }
-        for (int i = 0; i < path.Length; i = i + 1) {
+        int len = path.Length;
+        if (len <= 0) { return false; }
+#if ZAN_SPAN_BYTE_PTR
+        return NativeMemory.IndexOf((nint)path, len, (byte)0) >= 0;
+#else
+        for (int i = 0; i < len; i = i + 1) {
             if ((path[i] & 255) == 0) { return true; }
         }
         return false;
+#endif
     }
 
     private static void RejectNullByte(string path) {
@@ -177,6 +228,25 @@ public class File {
         fseek(fp, 0, 0);
         if (fileLen > 0 && fileLen <= 2147483647) {
             int len = (int)fileLen;
+#if ZAN_SPAN_BYTE_PTR
+            string outStr = ZanCoreRt.StrAlloc((long)len);
+            nint dst = (nint)outStr;
+            int total = 0;
+            while (total < len) {
+                int got = (int)fread_ptr(dst + (nint)total, 1, len - total, fp);
+                if (got <= 0) { break; }
+                total = total + got;
+            }
+            fclose(fp);
+            if (total <= 0) { return ""; }
+            int off = (total >= 3 &&
+                NativeMemory.At<byte>(dst, 0L) == (byte)0xEF &&
+                NativeMemory.At<byte>(dst, 1L) == (byte)0xBB &&
+                NativeMemory.At<byte>(dst, 2L) == (byte)0xBF) ? 3 : 0;
+            if (total <= off) { return ""; }
+            if (off == 0 && total == len) { return outStr; }
+            return ZanCoreRt.StrSlice(outStr, (long)off, (long)(total - off));
+#else
             byte[] buf = new byte[len];
             int total = 0;
             while (total < len) {
@@ -190,6 +260,7 @@ public class File {
                 return buf.ToStr(off, total - off);
             }
             return "";
+#endif
         }
         StringBuilder sb = new StringBuilder();
         byte[] chunk = new byte[TEXT_CHUNK_SIZE];
@@ -562,9 +633,33 @@ public class File {
     }
 
     private static List<string> SplitLines(string content) {
-        List<string> lines = new List<string>();
-        if (content == null) { return lines; }
+        if (content == null) { return new List<string>(); }
         int len = content.Length;
+        if (len == 0) { return new List<string>(); }
+        List<string> lines = new List<string>(len / 48 + 8);
+#if ZAN_SPAN_BYTE_PTR
+        nint ptr = (nint)content;
+        int start = 0;
+        while (start < len) {
+            int rel = NativeMemory.IndexOf(ptr + (nint)start, len - start, (byte)10);
+            if (rel < 0) { break; }
+            int nl = start + rel;
+            int stop = nl;
+            if (stop > start && NativeMemory.At<byte>(ptr, (long)(stop - 1)) == (byte)13) {
+                stop = stop - 1;
+            }
+            lines.Add(stop > start ? ZanCoreRt.StrSlice(content, (long)start, (long)(stop - start)) : "");
+            start = nl + 1;
+        }
+        if (start < len) {
+            int stop = len;
+            if (NativeMemory.At<byte>(ptr, (long)(stop - 1)) == (byte)13) { stop = stop - 1; }
+            if (stop > start) {
+                lines.Add((start == 0 && stop == len) ? content : ZanCoreRt.StrSlice(content, (long)start, (long)(stop - start)));
+            }
+        }
+        return lines;
+#else
         int start = 0;
         for (int i = 0; i < len; i = i + 1) {
             if ((content[i] & 255) == 10) {
@@ -584,14 +679,12 @@ public class File {
             }
         }
         return lines;
+#endif
     }
 
     // 将字符串列表逐行写入文件。
     // 文件无法以写入方式打开时抛出 IOException。
-    // 二进制模式 + 按行长度 fwrite（与 WriteAllText 同一精确字节
-    // 语义）：文本模式 "w" 在 Windows 上把 '\n' 翻成
-    // "\r\n"，fputs 在首个 NUL 处停止——两者都会让写回内容偏离
-    // 传入的行（含 NUL 的行被截断、已带 \r\n 的行变成 \r\r\n）。
+    // 二进制模式 + 8KB 分块批量聚合写出（与 WriteAllText 同一精确字节语义，支持含 NUL 行）。
     public static void WriteAllLines(string path, List<string> lines) {
         File.RejectNullByte(path);
         if (lines == null) { throw new ArgumentNullException("lines"); }
@@ -599,13 +692,57 @@ public class File {
         if (fp == 0) {
             throw new IOException("Could not open file for writing: " + path);
         }
-        for (int i = 0; i < lines.Count; i = i + 1) {
-            string line = lines[i] != null ? lines[i] : "";
-            int len = line.Length;
-            bool bad = false;
-            if (len > 0 && (int)fwrite(line, 1, len, fp) != len) { bad = true; }
-            if (!bad && fputc(10, fp) < 0) { bad = true; }
-            if (bad) {
+        if (lines.Count > 0) {
+            byte[] stage = new byte[TEXT_CHUNK_SIZE];
+            nint sp = (nint)stage;
+            int used = 0;
+#if ZAN_SPAN_BYTE_PTR
+            ReadOnlySpan<string> span = lines.AsReadOnlySpan();
+            int count = span.Length;
+#else
+            int count = lines.Count;
+#endif
+            for (int i = 0; i < count; i = i + 1) {
+#if ZAN_SPAN_BYTE_PTR
+                string line = span[i];
+#else
+                string line = lines[i];
+#endif
+                int len = line != null ? line.Length : 0;
+                if (len + 1 <= TEXT_CHUNK_SIZE - used) {
+                    if (len > 0) {
+                        NativeMemory.Copy(sp + (nint)used, (nint)line, len);
+                        used = used + len;
+                    }
+                    NativeMemory.At<byte>(sp, (long)used) = (byte)10;
+                    used = used + 1;
+                } else {
+                    if (used > 0) {
+                        if ((int)WriteChunk(sp, 1L, (long)used, fp) != used) {
+                            fclose(fp);
+                            throw new IOException("Could not write file: " + path);
+                        }
+                        used = 0;
+                    }
+                    if (len + 1 <= TEXT_CHUNK_SIZE) {
+                        if (len > 0) {
+                            NativeMemory.Copy(sp, (nint)line, len);
+                            used = len;
+                        }
+                        NativeMemory.At<byte>(sp, (long)used) = (byte)10;
+                        used = used + 1;
+                    } else {
+                        bool bad = false;
+                        if (len > 0 && (int)WriteChunk((nint)line, 1L, (long)len, fp) != len) { bad = true; }
+                        if (!bad && fputc(10, fp) < 0) { bad = true; }
+                        if (bad) {
+                            fclose(fp);
+                            throw new IOException("Could not write file: " + path);
+                        }
+                    }
+                }
+            }
+            if (used > 0 && (int)WriteChunk(sp, 1L, (long)used, fp) != used) {
                 fclose(fp);
                 throw new IOException("Could not write file: " + path);
             }

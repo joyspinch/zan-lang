@@ -752,6 +752,563 @@ public partial class ConstFoldAndDcePass {
         return true;
     }
 
+    private static bool TermTargetsBlock(MirFunc fn, MirTerm t, int target) {
+        switch (t.Kind) {
+            case MirTermKind.Goto:
+                return t.TargetA == target;
+            case MirTermKind.Branch:
+            case MirTermKind.Invoke:
+            case MirTermKind.TryEnter:
+                return t.TargetA == target || t.TargetB == target;
+            case MirTermKind.Switch:
+                if (t.TargetA == target) { return true; }
+                for (int c = 0; c < t.CaseLen; c = c + 1) {
+                    if (t.CaseStart + c < fn.SwitchCases.Count &&
+                        fn.SwitchCases[t.CaseStart + c].TargetBlock == target) {
+                        return true;
+                    }
+                }
+                return false;
+            default:
+                return false;
+        }
+    }
+
+    private static void ReplacePhiPredInBlock(MirFunc fn, int succBlk, int oldPred, int newPred) {
+        if (succBlk < 0 || succBlk >= fn.Blocks.Count) { return; }
+        MirBlock blk = fn.Blocks[succBlk];
+        for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+            MirInst inst = blk.Insts[i];
+            if (inst.Op == MirOp.Nop) { continue; }
+            if (inst.Op != MirOp.Phi) { break; }
+            for (int pi = 0; pi + 1 < inst.ArgLen; pi = pi + 2) {
+                if (fn.ArgPool[inst.ArgStart + pi] == oldPred) {
+                    fn.ArgPool[inst.ArgStart + pi] = newPred;
+                }
+            }
+        }
+    }
+
+    private static void ReplacePhiPredForTerm(MirFunc fn, MirTerm t, int oldPred, int newPred) {
+        switch (t.Kind) {
+            case MirTermKind.Goto:
+                ConstFoldAndDcePass.ReplacePhiPredInBlock(fn, t.TargetA, oldPred, newPred);
+                break;
+            case MirTermKind.Branch:
+            case MirTermKind.Invoke:
+            case MirTermKind.TryEnter:
+                ConstFoldAndDcePass.ReplacePhiPredInBlock(fn, t.TargetA, oldPred, newPred);
+                if (t.TargetB != t.TargetA) {
+                    ConstFoldAndDcePass.ReplacePhiPredInBlock(fn, t.TargetB, oldPred, newPred);
+                }
+                break;
+            case MirTermKind.Switch:
+                ConstFoldAndDcePass.ReplacePhiPredInBlock(fn, t.TargetA, oldPred, newPred);
+                for (int c = 0; c < t.CaseLen; c = c + 1) {
+                    if (t.CaseStart + c < fn.SwitchCases.Count) {
+                        ConstFoldAndDcePass.ReplacePhiPredInBlock(fn, fn.SwitchCases[t.CaseStart + c].TargetBlock, oldPred, newPred);
+                    }
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    private static int CanonBoolLocal(int loc, int[] copySrc, int[] defCount, bool[] addrTaken) {
+        int cur = loc;
+        for (int hop = 0; hop < 8 && cur >= 0 && cur < defCount.Length; hop = hop + 1) {
+            if (defCount[cur] != 1 || addrTaken[cur]) { break; }
+            int next = copySrc[cur];
+            if (next < 0 || next == cur || next >= defCount.Length || defCount[next] != 1 || addrTaken[next]) { break; }
+            cur = next;
+        }
+        return cur;
+    }
+
+    private static bool DestPhisCompatibleForThread(MirFunc fn, int destBlk, int mBlk, int condLoc, int predBlk, int inLoc) {
+        MirBlock dBlk = fn.Blocks[destBlk];
+        for (int i = 0; i < dBlk.Insts.Count; i = i + 1) {
+            MirInst inst = dBlk.Insts[i];
+            if (inst.Op == MirOp.Nop) { continue; }
+            if (inst.Op != MirOp.Phi) { break; }
+            int valFromM = -1;
+            int existingFromP = -1;
+            for (int pi = 0; pi + 1 < inst.ArgLen; pi = pi + 2) {
+                int pb = fn.ArgPool[inst.ArgStart + pi];
+                int vl = fn.ArgPool[inst.ArgStart + pi + 1];
+                if (pb == mBlk) { valFromM = vl; }
+                else if (pb == predBlk) { existingFromP = vl; }
+            }
+            if (valFromM < 0) { return false; }
+            int mapped = valFromM == condLoc ? inLoc : valFromM;
+            if (existingFromP >= 0 && existingFromP != mapped) { return false; }
+        }
+        return true;
+    }
+
+    private static void AddThreadedIncomingToDestPhis(MirFunc fn, int destBlk, int mBlk, int condLoc, int predBlk, int inLoc) {
+        MirBlock dBlk = fn.Blocks[destBlk];
+        for (int i = 0; i < dBlk.Insts.Count; i = i + 1) {
+            MirInst inst = dBlk.Insts[i];
+            if (inst.Op == MirOp.Nop) { continue; }
+            if (inst.Op != MirOp.Phi) { break; }
+            int valFromM = -1;
+            bool hasP = false;
+            for (int pi = 0; pi + 1 < inst.ArgLen; pi = pi + 2) {
+                int pb = fn.ArgPool[inst.ArgStart + pi];
+                if (pb == mBlk) { valFromM = fn.ArgPool[inst.ArgStart + pi + 1]; }
+                else if (pb == predBlk) { hasP = true; }
+            }
+            if (!hasP && valFromM >= 0) {
+                int mapped = valFromM == condLoc ? inLoc : valFromM;
+                List<int> args = new List<int>(inst.ArgLen + 2);
+                for (int k = 0; k < inst.ArgLen; k = k + 1) {
+                    args.Add(fn.ArgPool[inst.ArgStart + k]);
+                }
+                args.Add(predBlk);
+                args.Add(mapped);
+                inst.ArgStart = fn.AppendArgs(args);
+                inst.ArgLen = args.Count;
+                dBlk.Insts[i] = inst;
+            }
+        }
+    }
+
+    private static int CountSuccPhiCondUses(MirFunc fn, int succBlk, int mBlk, int condLoc) {
+        if (succBlk < 0 || succBlk >= fn.Blocks.Count) { return 0; }
+        int cnt = 0;
+        MirBlock blk = fn.Blocks[succBlk];
+        for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+            MirInst inst = blk.Insts[i];
+            if (inst.Op == MirOp.Nop) { continue; }
+            if (inst.Op != MirOp.Phi) { break; }
+            for (int pi = 0; pi + 1 < inst.ArgLen; pi = pi + 2) {
+                if (fn.ArgPool[inst.ArgStart + pi] == mBlk && fn.ArgPool[inst.ArgStart + pi + 1] == condLoc) {
+                    cnt = cnt + 1;
+                }
+            }
+        }
+        return cnt;
+    }
+
+    private static int ThreadBooleanPhisRound(MirFunc fn, TypeInterner types, ref bool cfgChanged, ref int copyCount) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        if (nBlocks < 3 || nLocals == 0 || types == null) { return 0; }
+
+        int[] defCount = new int[nLocals];
+        bool[] addrTaken = new bool[nLocals];
+        int[] constBool = new int[nLocals];
+        int[] copySrc = new int[nLocals];
+        int[] notSrc = new int[nLocals];
+        int[] uses = new int[nLocals];
+        for (int l = 0; l < nLocals; l = l + 1) {
+            MirLocal loc = fn.Locals[l];
+            defCount[l] = (loc.IsParam || loc.AsyncFrameOffset >= 0) ? 1 : 0;
+            copySrc[l] = -1;
+            notSrc[l] = -1;
+            if (loc.DropFlag >= 0 && loc.DropFlag < nLocals) { uses[loc.DropFlag] = uses[loc.DropFlag] + 1; }
+        }
+
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                MirOp op = inst.Op;
+                if (op == MirOp.Nop) { continue; }
+                int d = inst.DstLocal;
+                if (d >= 0 && d < nLocals) {
+                    defCount[d] = defCount[d] + 1;
+                    if (defCount[d] == 1) {
+                        if (op == MirOp.ConstBool) {
+                            constBool[d] = inst.IntVal != 0L ? 2 : 1;
+                        } else if (op == MirOp.Copy && inst.SrcA >= 0 && inst.SrcA < nLocals &&
+                                   fn.Locals[d].TypeId == fn.Locals[inst.SrcA].TypeId) {
+                            copySrc[d] = inst.SrcA;
+                        } else if (op == MirOp.Unary && inst.TokenOp == TokenKind.Bang &&
+                                   (inst.Flags & MirInstFlags.Checked()) == 0 &&
+                                   inst.SrcA >= 0 && inst.SrcA < nLocals &&
+                                   fn.Locals[d].TypeId == types.TypeBool &&
+                                   fn.Locals[inst.SrcA].TypeId == types.TypeBool) {
+                            notSrc[d] = inst.SrcA;
+                        }
+                    }
+                }
+                if (op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                    addrTaken[inst.SrcA] = true;
+                }
+                if (inst.SrcA >= 0 && inst.SrcA < nLocals) { uses[inst.SrcA] = uses[inst.SrcA] + 1; }
+                if (inst.SrcB >= 0 && inst.SrcB < nLocals) { uses[inst.SrcB] = uses[inst.SrcB] + 1; }
+                if (inst.SrcC >= 0 && inst.SrcC < nLocals) { uses[inst.SrcC] = uses[inst.SrcC] + 1; }
+                if (inst.ArgLen > 0) {
+                    int step = op == MirOp.Phi ? 2 : 1;
+                    for (int a = step - 1; a < inst.ArgLen; a = a + step) {
+                        int al = fn.ArgPool[inst.ArgStart + a];
+                        if (al >= 0 && al < nLocals) {
+                            uses[al] = uses[al] + 1;
+                            if (op == MirOp.Call || op == MirOp.CallVirtual || op == MirOp.CallIndirect) {
+                                addrTaken[al] = addrTaken[al] || fn.Locals[al].IsRef;
+                            }
+                        }
+                    }
+                }
+                if (inst.EhCleanup > 0 && fn.EhCleanups != null && inst.EhCleanup <= fn.EhCleanups.Count) {
+                    int[] items = fn.EhCleanups[inst.EhCleanup - 1];
+                    for (int e = 0; items != null && e < items.Length; e = e + 1) {
+                        int c = items[e] >= 0 ? items[e] : -(items[e] + 1);
+                        if (c >= 0 && c < nLocals) { uses[c] = uses[c] + 1; }
+                    }
+                }
+            }
+            MirTerm t = blk.Term;
+            if ((t.Kind == MirTermKind.Branch || t.Kind == MirTermKind.Switch) && t.CondLocal >= 0 && t.CondLocal < nLocals) {
+                uses[t.CondLocal] = uses[t.CondLocal] + 1;
+            } else if ((t.Kind == MirTermKind.Return || t.Kind == MirTermKind.Throw) && t.RetLocal >= 0 && t.RetLocal < nLocals) {
+                uses[t.RetLocal] = uses[t.RetLocal] + 1;
+            } else if (t.Kind == MirTermKind.Invoke) {
+                if (t.RetLocal >= 0 && t.RetLocal < nLocals) { defCount[t.RetLocal] = defCount[t.RetLocal] + 1; }
+                for (int a = 0; a < t.ArgLen; a = a + 1) {
+                    int al = fn.ArgPool[t.ArgStart + a];
+                    if (al >= 0 && al < nLocals) { uses[al] = uses[al] + 1; }
+                }
+            }
+        }
+
+        bool[] reach = MirCfgUtil.ComputeReachability(fn);
+        bool[] touched = new bool[nBlocks];
+        int threadedCount = 0;
+
+        for (int m = 1; m < nBlocks; m = m + 1) {
+            if (!reach[m] || touched[m]) { continue; }
+            MirBlock blkM = fn.Blocks[m];
+            if (blkM.IsUnwind || blkM.Term.Kind != MirTermKind.Branch) { continue; }
+            int tTrue = blkM.Term.TargetA;
+            int tFalse = blkM.Term.TargetB;
+            if (tTrue < 0 || tTrue >= nBlocks || tFalse < 0 || tFalse >= nBlocks) { continue; }
+            if (tTrue == tFalse) {
+                blkM.SetTerm(MirTerm.MakeGoto(tTrue, blkM.Term.Span));
+                cfgChanged = true;
+                threadedCount = threadedCount + 1;
+                touched[m] = true;
+                continue;
+            }
+            if (tTrue == m || tFalse == m || touched[tTrue] || touched[tFalse]) { continue; }
+
+            int condLoc = blkM.Term.CondLocal;
+            if (condLoc < 0 || condLoc >= nLocals || defCount[condLoc] != 1 || addrTaken[condLoc] ||
+                fn.Locals[condLoc].TypeId != types.TypeBool) {
+                continue;
+            }
+
+            int phiIdx = -1;
+            bool onlySinglePhi = true;
+            for (int i = 0; i < blkM.Insts.Count; i = i + 1) {
+                MirOp op = blkM.Insts[i].Op;
+                if (op == MirOp.Nop) { continue; }
+                if (phiIdx < 0 && op == MirOp.Phi && blkM.Insts[i].DstLocal == condLoc && blkM.Insts[i].ArgLen >= 4) {
+                    phiIdx = i;
+                } else {
+                    onlySinglePhi = false;
+                    break;
+                }
+            }
+            if (!onlySinglePhi || phiIdx < 0) { continue; }
+
+            int succPhiUses = ConstFoldAndDcePass.CountSuccPhiCondUses(fn, tTrue, m, condLoc) +
+                              ConstFoldAndDcePass.CountSuccPhiCondUses(fn, tFalse, m, condLoc);
+            if (uses[condLoc] != 1 + succPhiUses) { continue; }
+
+            MirInst phiInst = blkM.Insts[phiIdx];
+            bool badPred = false;
+            for (int p1 = 0; p1 + 1 < phiInst.ArgLen && !badPred; p1 = p1 + 2) {
+                int pb1 = fn.ArgPool[phiInst.ArgStart + p1];
+                if (pb1 < 0 || pb1 >= nBlocks || !reach[pb1] ||
+                    !ConstFoldAndDcePass.TermTargetsBlock(fn, fn.Blocks[pb1].Term, m)) {
+                    badPred = true;
+                    break;
+                }
+                for (int p2 = p1 + 2; p2 + 1 < phiInst.ArgLen; p2 = p2 + 2) {
+                    if (fn.ArgPool[phiInst.ArgStart + p2] == pb1) { badPred = true; break; }
+                }
+            }
+            if (badPred) { continue; }
+
+            List<int> keptArgs = new List<int>(phiInst.ArgLen);
+            bool anyRedirected = false;
+            for (int pi = 0; pi + 1 < phiInst.ArgLen; pi = pi + 2) {
+                int predBlk = fn.ArgPool[phiInst.ArgStart + pi];
+                int inLoc = fn.ArgPool[phiInst.ArgStart + pi + 1];
+                bool canThread = false;
+                bool knownVal = false;
+
+                if (predBlk >= 0 && predBlk < nBlocks && predBlk != m &&
+                    reach[predBlk] && !touched[predBlk] && !fn.Blocks[predBlk].IsUnwind &&
+                    inLoc >= 0 && inLoc < nLocals) {
+                    MirTerm pTerm = fn.Blocks[predBlk].Term;
+                    bool isGotoToM = pTerm.Kind == MirTermKind.Goto && pTerm.TargetA == m;
+                    bool isSingleArmBranchToM = pTerm.Kind == MirTermKind.Branch &&
+                                                ((pTerm.TargetA == m) != (pTerm.TargetB == m));
+                    if (isGotoToM || isSingleArmBranchToM) {
+                        int cIn = ConstFoldAndDcePass.CanonBoolLocal(inLoc, copySrc, defCount, addrTaken);
+                        if (defCount[cIn] == 1 && !addrTaken[cIn] && constBool[cIn] != 0) {
+                            canThread = true;
+                            knownVal = constBool[cIn] == 2;
+                        } else if (isSingleArmBranchToM &&
+                                   pTerm.CondLocal >= 0 && pTerm.CondLocal < nLocals) {
+                            bool armIsTrue = pTerm.TargetA == m;
+                            int cCond = ConstFoldAndDcePass.CanonBoolLocal(pTerm.CondLocal, copySrc, defCount, addrTaken);
+                            if (defCount[cCond] == 1 && !addrTaken[cCond]) {
+                                if (cIn == cCond) {
+                                    canThread = true;
+                                    knownVal = armIsTrue;
+                                } else if (notSrc[cIn] >= 0) {
+                                    int cInner = ConstFoldAndDcePass.CanonBoolLocal(notSrc[cIn], copySrc, defCount, addrTaken);
+                                    if (cInner == cCond) {
+                                        canThread = true;
+                                        knownVal = !armIsTrue;
+                                    }
+                                } else if (notSrc[cCond] >= 0) {
+                                    int cCondInner = ConstFoldAndDcePass.CanonBoolLocal(notSrc[cCond], copySrc, defCount, addrTaken);
+                                    if (cCondInner == cIn) {
+                                        canThread = true;
+                                        knownVal = !armIsTrue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (canThread) {
+                    int dest = knownVal ? tTrue : tFalse;
+                    if (dest != predBlk &&
+                        ConstFoldAndDcePass.DestPhisCompatibleForThread(fn, dest, m, condLoc, predBlk, inLoc)) {
+                        MirBlock pBlk = fn.Blocks[predBlk];
+                        MirTerm pTerm = pBlk.Term;
+                        if (pTerm.Kind == MirTermKind.Goto) {
+                            pTerm.TargetA = dest;
+                            pBlk.Term = pTerm;
+                        } else {
+                            if (pTerm.TargetA == m) { pTerm.TargetA = dest; }
+                            if (pTerm.TargetB == m) { pTerm.TargetB = dest; }
+                            if (pTerm.TargetA == pTerm.TargetB) {
+                                pBlk.SetTerm(MirTerm.MakeGoto(dest, pTerm.Span));
+                            } else {
+                                pBlk.Term = pTerm;
+                            }
+                        }
+                        ConstFoldAndDcePass.AddThreadedIncomingToDestPhis(fn, dest, m, condLoc, predBlk, inLoc);
+                        touched[predBlk] = true;
+                        anyRedirected = true;
+                        threadedCount = threadedCount + 1;
+                        continue;
+                    }
+                }
+                keptArgs.Add(predBlk);
+                keptArgs.Add(inLoc);
+            }
+
+            if (anyRedirected) {
+                cfgChanged = true;
+                touched[m] = true;
+                touched[tTrue] = true;
+                touched[tFalse] = true;
+                if (keptArgs.Count == 0) {
+                    ConstFoldAndDcePass.RemovePhiPredFromBlock(fn, tTrue, m, ref copyCount);
+                    ConstFoldAndDcePass.RemovePhiPredFromBlock(fn, tFalse, m, ref copyCount);
+                    blkM.Insts[phiIdx] = MirInst.MakeConstBool(condLoc, phiInst.TypeId, false, phiInst.Span);
+                    blkM.SetTerm(MirTerm.MakeUnreachable(blkM.Term.Span));
+                } else if (keptArgs.Count == 2) {
+                    blkM.Insts[phiIdx] = MirInst.MakeCopy(condLoc, phiInst.TypeId, keptArgs[1], phiInst.Span);
+                    copyCount = copyCount + 1;
+                } else {
+                    phiInst.ArgStart = fn.AppendArgs(keptArgs);
+                    phiInst.ArgLen = keptArgs.Count;
+                    blkM.Insts[phiIdx] = phiInst;
+                }
+            }
+        }
+        return threadedCount;
+    }
+
+    private static void RemovePhiPredFromBlock(MirFunc fn, int succBlk, int deadPred, ref int copyCount) {
+        if (succBlk < 0 || succBlk >= fn.Blocks.Count) { return; }
+        MirBlock blk = fn.Blocks[succBlk];
+        for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+            MirInst inst = blk.Insts[i];
+            if (inst.Op == MirOp.Nop) { continue; }
+            if (inst.Op != MirOp.Phi) { break; }
+            bool found = false;
+            for (int pi = 0; pi + 1 < inst.ArgLen; pi = pi + 2) {
+                if (fn.ArgPool[inst.ArgStart + pi] == deadPred) { found = true; break; }
+            }
+            if (!found) { continue; }
+            List<int> kept = new List<int>(inst.ArgLen);
+            for (int pi = 0; pi + 1 < inst.ArgLen; pi = pi + 2) {
+                int pb = fn.ArgPool[inst.ArgStart + pi];
+                if (pb != deadPred) {
+                    kept.Add(pb);
+                    kept.Add(fn.ArgPool[inst.ArgStart + pi + 1]);
+                }
+            }
+            if (kept.Count == 2) {
+                blk.Insts[i] = MirInst.MakeCopy(inst.DstLocal, inst.TypeId, kept[1], inst.Span);
+                copyCount = copyCount + 1;
+            } else if (kept.Count >= 4) {
+                inst.ArgStart = fn.AppendArgs(kept);
+                inst.ArgLen = kept.Count;
+                blk.Insts[i] = inst;
+            }
+        }
+    }
+
+    private static int MergeSinglePredGotosRound(MirFunc fn, ref bool cfgChanged, ref int copyCount) {
+        int nBlocks = fn.Blocks.Count;
+        if (nBlocks < 2) { return 0; }
+        bool[] reach = MirCfgUtil.ComputeReachability(fn);
+        int[] predEdges = new int[nBlocks];
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            if (!reach[b]) { continue; }
+            MirBlock blk = fn.Blocks[b];
+            MirTerm t = blk.Term;
+            if (t.Kind == MirTermKind.Branch && t.TargetA == t.TargetB && t.TargetA >= 0 && t.TargetA < nBlocks) {
+                blk.SetTerm(MirTerm.MakeGoto(t.TargetA, t.Span));
+                t = blk.Term;
+                cfgChanged = true;
+            }
+            switch (t.Kind) {
+                case MirTermKind.Goto:
+                    if (t.TargetA >= 0 && t.TargetA < nBlocks) { predEdges[t.TargetA] = predEdges[t.TargetA] + 1; }
+                    break;
+                case MirTermKind.Branch:
+                case MirTermKind.Invoke:
+                case MirTermKind.TryEnter:
+                    if (t.TargetA >= 0 && t.TargetA < nBlocks) { predEdges[t.TargetA] = predEdges[t.TargetA] + 1; }
+                    if (t.TargetB >= 0 && t.TargetB < nBlocks) { predEdges[t.TargetB] = predEdges[t.TargetB] + 1; }
+                    break;
+                case MirTermKind.Switch:
+                    if (t.TargetA >= 0 && t.TargetA < nBlocks) { predEdges[t.TargetA] = predEdges[t.TargetA] + 1; }
+                    for (int c = 0; c < t.CaseLen; c = c + 1) {
+                        if (t.CaseStart + c < fn.SwitchCases.Count) {
+                            int tgt = fn.SwitchCases[t.CaseStart + c].TargetBlock;
+                            if (tgt >= 0 && tgt < nBlocks) { predEdges[tgt] = predEdges[tgt] + 1; }
+                        }
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        int merged = 0;
+        for (int a = 0; a < nBlocks; a = a + 1) {
+            if (!reach[a]) { continue; }
+            MirBlock blkA = fn.Blocks[a];
+            if (blkA.IsUnwind) { continue; }
+            while (blkA.Term.Kind == MirTermKind.Goto) {
+                int b = blkA.Term.TargetA;
+                if (b <= 0 || b >= nBlocks || b == a || !reach[b] || predEdges[b] != 1) { break; }
+                MirBlock blkB = fn.Blocks[b];
+                if (blkB.IsUnwind) { break; }
+                MirTerm termB = blkB.Term;
+                if (termB.Kind != MirTermKind.Goto && termB.Kind != MirTermKind.Branch &&
+                    termB.Kind != MirTermKind.Switch && termB.Kind != MirTermKind.Return &&
+                    termB.Kind != MirTermKind.Unreachable) {
+                    break;
+                }
+                if (ConstFoldAndDcePass.TermTargetsBlock(fn, termB, b) ||
+                    ConstFoldAndDcePass.TermTargetsBlock(fn, termB, a)) {
+                    break;
+                }
+                bool hasEhBoundary = false;
+                for (int i = 0; i < blkB.Insts.Count; i = i + 1) {
+                    MirOp op = blkB.Insts[i].Op;
+                    if (op == MirOp.LandingPad || op == MirOp.EhPop) { hasEhBoundary = true; break; }
+                }
+                if (hasEhBoundary) { break; }
+
+                for (int i = 0; i < blkB.Insts.Count; i = i + 1) {
+                    MirInst inst = blkB.Insts[i];
+                    if (inst.Op == MirOp.Nop) { continue; }
+                    if (inst.Op == MirOp.Phi) {
+                        int chosenLoc = -1;
+                        for (int pi = 0; pi + 1 < inst.ArgLen; pi = pi + 2) {
+                            if (fn.ArgPool[inst.ArgStart + pi] == a) {
+                                chosenLoc = fn.ArgPool[inst.ArgStart + pi + 1];
+                                break;
+                            }
+                        }
+                        if (chosenLoc < 0 && inst.ArgLen >= 2) {
+                            chosenLoc = fn.ArgPool[inst.ArgStart + 1];
+                        }
+                        if (chosenLoc >= 0) {
+                            blkA.Insts.Add(MirInst.MakeCopy(inst.DstLocal, inst.TypeId, chosenLoc, inst.Span));
+                            copyCount = copyCount + 1;
+                        }
+                    } else {
+                        blkA.Insts.Add(inst);
+                    }
+                }
+                blkA.Term = termB;
+                blkA.HasTerminator = blkB.HasTerminator;
+                ConstFoldAndDcePass.ReplacePhiPredForTerm(fn, termB, b, a);
+                blkB.Insts.Clear();
+                blkB.SetTerm(MirTerm.MakeUnreachable(termB.Span));
+                reach[b] = false;
+                predEdges[b] = 0;
+                cfgChanged = true;
+                merged = merged + 1;
+            }
+        }
+        return merged;
+    }
+
+    private static int ThreadBooleanPhisAndMergeGotos(
+        MirFunc fn, TypeInterner types, ref bool cfgChanged, ref int copyCount, ref bool hasPhi
+    ) {
+        int nBlocks = fn.Blocks.Count;
+        if (nBlocks < 2) { return 0; }
+        bool hasCand = false;
+        for (int b = 0; b < nBlocks && !hasCand; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            if (blk.IsUnwind) { continue; }
+            if (blk.Term.Kind == MirTermKind.Goto && blk.Term.TargetA > 0 && blk.Term.TargetA != b) {
+                hasCand = true;
+            } else if (b > 0 && blk.Term.Kind == MirTermKind.Branch) {
+                for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                    MirOp op = blk.Insts[i].Op;
+                    if (op == MirOp.Nop) { continue; }
+                    if (op == MirOp.Phi && blk.Insts[i].DstLocal == blk.Term.CondLocal) { hasCand = true; }
+                    break;
+                }
+            }
+        }
+        if (!hasCand) { return 0; }
+
+        int total = 0;
+        for (int round = 0; round < 12; round = round + 1) {
+            int t = hasPhi ? ConstFoldAndDcePass.ThreadBooleanPhisRound(fn, types, ref cfgChanged, ref copyCount) : 0;
+            int m = ConstFoldAndDcePass.MergeSinglePredGotosRound(fn, ref cfgChanged, ref copyCount);
+            int step = t + m;
+            if (step == 0) { break; }
+            total = total + step;
+        }
+        if (total > 0 && hasPhi) {
+            bool stillHasPhi = false;
+            for (int b = 0; b < fn.Blocks.Count && !stillHasPhi; b = b + 1) {
+                MirBlock blk = fn.Blocks[b];
+                for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                    MirOp op = blk.Insts[i].Op;
+                    if (op == MirOp.Phi) { stillHasPhi = true; break; }
+                    if (op != MirOp.Nop) { break; }
+                }
+            }
+            hasPhi = stillHasPhi;
+        }
+        return total;
+    }
+
     private static int PruneUnreachableBlocks(MirFunc fn, bool cfgChanged, DomGvnState ws) {
         int n = fn.Blocks.Count;
         if (n == 1) {

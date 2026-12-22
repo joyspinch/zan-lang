@@ -29,11 +29,12 @@ public static class HwCrc {
     const ulong FNV64_PRIME = 0x00000100000001B3UL;
     const uint  FNV32_PRIME = 0x01000193U;
 
-    // 8 x 256 slicing-by-8 lookup tables (8 KiB each, BSS, lazy-initialized once)
-    static InlineArray<2048, uint> s_crc32Table;
-    static InlineArray<2048, uint> s_crc32cTable;
-    static int s_crc32State  = 0;
-    static int s_crc32cState = 0;
+    // 16 x 256 slicing-by-16 lookup tables (16 KiB each, BSS, lazy-initialized once)
+    static InlineArray<4096, uint> s_crc32Table;
+    static InlineArray<4096, uint> s_crc32cTable;
+    static int s_crc32State      = 0;
+    static int s_crc32cState     = 0;
+    static int s_noHwAccelState  = 0;
 
     [NoAlloc]
     static uint Rotl32(uint x, int r) {
@@ -46,7 +47,7 @@ public static class HwCrc {
     }
 
     [NoAlloc]
-    static void InitSlice8Table(nint tbl, ref int state, uint polynomial) {
+    static void InitSlice16Table(nint tbl, ref int state, uint polynomial) {
         if (Atomic.Load(ref state, MemoryOrder.Acquire) == 2) return;
         if (!Atomic.CompareExchangeBool(ref state, 0, 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
             while (Atomic.Load(ref state, MemoryOrder.Acquire) != 2) {
@@ -61,7 +62,7 @@ public static class HwCrc {
             }
             NativeMemory.At<uint>(tbl, (long)i) = c;
         }
-        for (int k = 1; k < 8; k++) {
+        for (int k = 1; k < 16; k++) {
             long prevOff = (long)(k - 1) * 256L;
             long curOff = (long)k * 256L;
             for (long i = 0L; i < 256L; i++) {
@@ -74,19 +75,37 @@ public static class HwCrc {
     }
 
     [NoAlloc]
-    static uint CrcSlice8(nint tbl, uint crc, nint buf, long len) {
+    static uint CrcSlice16(nint tbl, uint crc, nint buf, long len) {
         uint c = crc;
         nint p = buf;
         long rem = len;
 
-        while (rem > 0L && (((ulong)p) & 7UL) != 0UL) {
-            byte b = NativeMemory.AsRef<byte>(p);
-            c = NativeMemory.At<uint>(tbl, (long)((c ^ (uint)b) & 0xFFU)) ^ (c >> 8);
-            p = p + (nint)1;
-            rem--;
+        while (rem >= 16L) {
+            uint w0 = NativeMemory.ReadUnaligned<uint>(p) ^ c;
+            uint w1 = NativeMemory.ReadUnaligned<uint>(p + (nint)4);
+            uint w2 = NativeMemory.ReadUnaligned<uint>(p + (nint)8);
+            uint w3 = NativeMemory.ReadUnaligned<uint>(p + (nint)12);
+            c = NativeMemory.At<uint>(tbl, 3840L + (long)(w0 & 0xFFU)) ^
+                NativeMemory.At<uint>(tbl, 3584L + (long)((w0 >> 8) & 0xFFU)) ^
+                NativeMemory.At<uint>(tbl, 3328L + (long)((w0 >> 16) & 0xFFU)) ^
+                NativeMemory.At<uint>(tbl, 3072L + (long)((w0 >> 24) & 0xFFU)) ^
+                NativeMemory.At<uint>(tbl, 2816L + (long)(w1 & 0xFFU)) ^
+                NativeMemory.At<uint>(tbl, 2560L + (long)((w1 >> 8) & 0xFFU)) ^
+                NativeMemory.At<uint>(tbl, 2304L + (long)((w1 >> 16) & 0xFFU)) ^
+                NativeMemory.At<uint>(tbl, 2048L + (long)((w1 >> 24) & 0xFFU)) ^
+                NativeMemory.At<uint>(tbl, 1792L + (long)(w2 & 0xFFU)) ^
+                NativeMemory.At<uint>(tbl, 1536L + (long)((w2 >> 8) & 0xFFU)) ^
+                NativeMemory.At<uint>(tbl, 1280L + (long)((w2 >> 16) & 0xFFU)) ^
+                NativeMemory.At<uint>(tbl, 1024L + (long)((w2 >> 24) & 0xFFU)) ^
+                NativeMemory.At<uint>(tbl, 768L  + (long)(w3 & 0xFFU)) ^
+                NativeMemory.At<uint>(tbl, 512L  + (long)((w3 >> 8) & 0xFFU)) ^
+                NativeMemory.At<uint>(tbl, 256L  + (long)((w3 >> 16) & 0xFFU)) ^
+                NativeMemory.At<uint>(tbl, (long)((w3 >> 24) & 0xFFU));
+            p = p + (nint)16;
+            rem -= 16L;
         }
 
-        while (rem >= 8L) {
+        if (rem >= 8L) {
             uint one = NativeMemory.ReadUnaligned<uint>(p) ^ c;
             uint two = NativeMemory.ReadUnaligned<uint>(p + (nint)4);
             c = NativeMemory.At<uint>(tbl, 1792L + (long)(one & 0xFFU)) ^
@@ -118,8 +137,10 @@ public static class HwCrc {
     public static long Crc32Update(uint crc, nint p, long len) {
         if (len < 0L || p == (nint)0) return -1L;
         nint tbl = NativeMemory.AddressOf(ref s_crc32Table);
-        InitSlice8Table(tbl, ref s_crc32State, POLY_CRC32);
-        uint res = CrcSlice8(tbl, crc ^ 0xFFFFFFFFU, p, len) ^ 0xFFFFFFFFU;
+        if (Atomic.Load(ref s_crc32State, MemoryOrder.Acquire) != 2) {
+            InitSlice16Table(tbl, ref s_crc32State, POLY_CRC32);
+        }
+        uint res = CrcSlice16(tbl, crc ^ 0xFFFFFFFFU, p, len) ^ 0xFFFFFFFFU;
         return (long)((ulong)res & 0xFFFFFFFFUL);
     }
 
@@ -129,18 +150,30 @@ public static class HwCrc {
     [DllImport("crt", EntryPoint = "getenv")]
     static extern nint CGetenv(nint name);
 
+    [NoAlloc]
+    static bool IsHwAccelDisabled() {
+        int st = Atomic.Load(ref s_noHwAccelState, MemoryOrder.Acquire);
+        if (st != 0) return st == 2;
+        int next = 1;
+        nint flag = CGetenv((nint)"ZAN_NO_HWACCEL");
+        if (flag != (nint)0) {
+            byte first = NativeMemory.AsRef<byte>(flag);
+            if (first != (byte)0 && first != (byte)'0') next = 2;
+        }
+        Atomic.Store(ref s_noHwAccelState, next, MemoryOrder.Release);
+        return next == 2;
+    }
+
     [Export("zan_hw_crc32c_update")]
     public static long Crc32cUpdate(uint crc, nint p, long len) {
         if (len < 0L || p == (nint)0) return -1L;
         // Preserve the disabled sentinel so callers can use their fallback.
-        nint flag = CGetenv((nint)"ZAN_NO_HWACCEL");
-        if (flag != (nint)0) {
-            byte first = NativeMemory.AsRef<byte>(flag);
-            if (first != (byte)0 && first != (byte)'0') return -1L;
-        }
+        if (IsHwAccelDisabled()) return -1L;
         nint tbl = NativeMemory.AddressOf(ref s_crc32cTable);
-        InitSlice8Table(tbl, ref s_crc32cState, POLY_CRC32C);
-        uint res = CrcSlice8(tbl, crc, p, len);
+        if (Atomic.Load(ref s_crc32cState, MemoryOrder.Acquire) != 2) {
+            InitSlice16Table(tbl, ref s_crc32cState, POLY_CRC32C);
+        }
+        uint res = CrcSlice16(tbl, crc, p, len);
         return (long)((ulong)res & 0xFFFFFFFFUL);
     }
 
@@ -159,8 +192,10 @@ public static class HwCrc {
         if (len <= 0L) return 0L;
         if (p == (nint)0) return -1L;
         nint tbl = NativeMemory.AddressOf(ref s_crc32cTable);
-        InitSlice8Table(tbl, ref s_crc32cState, POLY_CRC32C);
-        uint res = CrcSlice8(tbl, 0xFFFFFFFFU, p, len) ^ 0xFFFFFFFFU;
+        if (Atomic.Load(ref s_crc32cState, MemoryOrder.Acquire) != 2) {
+            InitSlice16Table(tbl, ref s_crc32cState, POLY_CRC32C);
+        }
+        uint res = CrcSlice16(tbl, 0xFFFFFFFFU, p, len) ^ 0xFFFFFFFFU;
         return (long)((ulong)res & 0xFFFFFFFFUL);
     }
 

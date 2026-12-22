@@ -23,9 +23,10 @@ namespace Zan.Compiler.Codegen;
 public partial class MirCodegen {
     // Require ObjTwMark (0x40000000) set AND Stack/NonAtomic/Immortal/Freed (0x96000000) clear:
     // excludes strings, 1D arrays, AND rank-tagged multi-dim arrays (high 32 bits == 0) in one mask+cmp.
-    private const ulong ArcFastFlagMask = 0xD6000000UL;      // ObjTwMark | Stack | NonAtomic | Immortal | Freed
-    private const ulong ArcFastFlagWant = 0x40000000UL;      // ObjTwMark only (shared heap class object)
-    private const ulong ArcFastNonAtomicWant = 0x50000000UL; // ObjTwMark | ObjTwNonAtomic (thread-confined class object)
+    private const ulong ArcFastFlagMask = 0xD6000000UL;             // ObjTwMark | Stack | NonAtomic | Immortal | Freed
+    private const ulong ArcFastSingleThreadFlagMask = 0xC6000000UL; // ObjTwMark | Stack | Immortal | Freed (unifies NonAtomic & Mark)
+    private const ulong ArcFastFlagWant = 0x40000000UL;             // ObjTwMark only (shared heap class object)
+    private const ulong ArcFastNonAtomicWant = 0x50000000UL;        // ObjTwMark | ObjTwNonAtomic (thread-confined class object)
     private const ulong ArcRcSaturate = 0xFFFF0000UL;
 
     private nint arcRetainFastFn;
@@ -68,8 +69,8 @@ public partial class MirCodegen {
         bool singleThreaded = this.mir != null && this.mir.IsSingleThreaded;
         nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
         nint chkBb = this.mod.AppendBasicBlock(fn, "chk");
-        nint chkAltBb = this.mod.AppendBasicBlock(fn, singleThreaded ? "chksh" : "chkna");
-        nint fastBb = this.mod.AppendBasicBlock(fn, "fast");
+        nint chkAltBb = singleThreaded ? 0 : this.mod.AppendBasicBlock(fn, "chkna");
+        nint fastBb = singleThreaded ? 0 : this.mod.AppendBasicBlock(fn, "fast");
         nint naFastBb = this.mod.AppendBasicBlock(fn, "nafast");
         nint slowBb = this.mod.AppendBasicBlock(fn, "slow");
         nint doneBb = this.mod.AppendBasicBlock(fn, "done");
@@ -84,28 +85,24 @@ public partial class MirCodegen {
         hIdx[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)(-8L)), true);
         nint hdrP = this.builder.BuildInBoundsGep2(i8Ty, p, hIdx, "hdrp");
         nint hdr = this.builder.BuildLoad2(i64Ty, hdrP, "hdr");
-        this.builder.SetOrdering(hdr, LlvmAtomicOrdering.Monotonic);
+        if (!singleThreaded) {
+            this.builder.SetOrdering(hdr, LlvmAtomicOrdering.Monotonic);
+        }
         this.builder.SetAlignment(hdr, 8U);
-        nint masked = this.builder.BuildAnd(hdr, this.ctx.ConstInt(i64Ty, ArcFastFlagMask << 32, false), "fmask");
+        ulong effMask = singleThreaded ? ArcFastSingleThreadFlagMask : ArcFastFlagMask;
+        nint masked = this.builder.BuildAnd(hdr, this.ctx.ConstInt(i64Ty, effMask << 32, false), "fmask");
         nint rc = this.builder.BuildTrunc(hdr, i32Ty, "rc");
         nint one = this.ctx.ConstInt(i32Ty, 1UL, false);
-        // retain: rc in [1, sat); release: shared needs [2, sat), non-atomic handles [1, sat).
-        ulong shLo = retain ? 1UL : 2UL;
 
         if (singleThreaded) {
-            nint naFlagsOk = this.builder.BuildICmp(LlvmIntPredicate.Eq, masked, this.ctx.ConstInt(i64Ty, ArcFastNonAtomicWant << 32, false), "naflagsok");
+            nint stFlagsOk = this.builder.BuildICmp(LlvmIntPredicate.Eq, masked, this.ctx.ConstInt(i64Ty, ArcFastFlagWant << 32, false), "stflagsok");
             nint naRcOff = this.builder.BuildSub(rc, one, "narcoff");
             nint naRcOk = this.builder.BuildICmp(LlvmIntPredicate.Ult, naRcOff, this.ctx.ConstInt(i32Ty, ArcRcSaturate - 1UL, false), "narcok");
-            nint naOk = this.builder.BuildAnd(naFlagsOk, naRcOk, "naok");
-            this.builder.BuildCondBr(naOk, naFastBb, chkAltBb);
-
-            this.builder.PositionAtEnd(chkAltBb);
-            nint flagsOk = this.builder.BuildICmp(LlvmIntPredicate.Eq, masked, this.ctx.ConstInt(i64Ty, ArcFastFlagWant << 32, false), "flagsok");
-            nint rcOff = this.builder.BuildSub(rc, this.ctx.ConstInt(i32Ty, shLo, false), "rcoff");
-            nint rcOk = this.builder.BuildICmp(LlvmIntPredicate.Ult, rcOff, this.ctx.ConstInt(i32Ty, ArcRcSaturate - shLo, false), "rcok");
-            nint ok = this.builder.BuildAnd(flagsOk, rcOk, "ok");
-            this.builder.BuildCondBr(ok, fastBb, slowBb);
+            nint naOk = this.builder.BuildAnd(stFlagsOk, naRcOk, "naok");
+            this.builder.BuildCondBr(naOk, naFastBb, slowBb);
         } else {
+            // retain: rc in [1, sat); release: shared needs [2, sat), non-atomic handles [1, sat).
+            ulong shLo = retain ? 1UL : 2UL;
             nint flagsOk = this.builder.BuildICmp(LlvmIntPredicate.Eq, masked, this.ctx.ConstInt(i64Ty, ArcFastFlagWant << 32, false), "flagsok");
             nint rcOff = this.builder.BuildSub(rc, this.ctx.ConstInt(i32Ty, shLo, false), "rcoff");
             nint rcOk = this.builder.BuildICmp(LlvmIntPredicate.Ult, rcOff, this.ctx.ConstInt(i32Ty, ArcRcSaturate - shLo, false), "rcok");
@@ -121,24 +118,24 @@ public partial class MirCodegen {
             }
             nint naOk = this.builder.BuildAnd(naFlagsOk, naRcOk, "naok");
             this.builder.BuildCondBr(naOk, naFastBb, slowBb);
-        }
 
-        this.builder.PositionAtEnd(fastBb);
-        if (retain) {
-            this.builder.BuildAtomicRmw(LlvmAtomicRmwBinOp.Add, hdrP, one, LlvmAtomicOrdering.Monotonic, false);
-            this.builder.BuildBr(doneBb);
-        } else {
-            nint old = this.builder.BuildAtomicRmw(LlvmAtomicRmwBinOp.Sub, hdrP, one, LlvmAtomicOrdering.Release, false);
-            nint last = this.builder.BuildICmp(LlvmIntPredicate.Eq, old, one, "last");
-            nint lastBb = this.mod.AppendBasicBlock(fn, "last");
-            this.builder.BuildCondBr(last, lastBb, doneBb);
-            this.builder.PositionAtEnd(lastBb);
-            nint lastTy = 0;
-            nint lastFn = this.rt.GetArcReleaseLast(out lastTy);
-            nint[] la = new nint[1];
-            la[0] = p;
-            this.builder.BuildCall2(lastTy, lastFn, la, "");
-            this.builder.BuildBr(doneBb);
+            this.builder.PositionAtEnd(fastBb);
+            if (retain) {
+                this.builder.BuildAtomicRmw(LlvmAtomicRmwBinOp.Add, hdrP, one, LlvmAtomicOrdering.Monotonic, false);
+                this.builder.BuildBr(doneBb);
+            } else {
+                nint old = this.builder.BuildAtomicRmw(LlvmAtomicRmwBinOp.Sub, hdrP, one, LlvmAtomicOrdering.Release, false);
+                nint last = this.builder.BuildICmp(LlvmIntPredicate.Eq, old, one, "last");
+                nint lastBb = this.mod.AppendBasicBlock(fn, "last");
+                this.builder.BuildCondBr(last, lastBb, doneBb);
+                this.builder.PositionAtEnd(lastBb);
+                nint lastTy = 0;
+                nint lastFn = this.rt.GetArcReleaseLast(out lastTy);
+                nint[] la = new nint[1];
+                la[0] = p;
+                this.builder.BuildCall2(lastTy, lastFn, la, "");
+                this.builder.BuildBr(doneBb);
+            }
         }
 
         // Thread-confined non-atomic fast path: no other thread can access this object.
@@ -223,6 +220,7 @@ public partial class MirCodegen {
         this.mod.AddFunctionAttr(fn, "noinline");
 
         nint savedBb = this.builder.GetInsertBlock();
+        bool singleThreaded = this.mir != null && this.mir.IsSingleThreaded;
         nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
         nint chkBb = this.mod.AppendBasicBlock(fn, "chk");
         nint litBb = this.mod.AppendBasicBlock(fn, "lit");
@@ -250,7 +248,9 @@ public partial class MirCodegen {
         hIdx[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)(-8L)), true);
         nint hdrP = this.builder.BuildInBoundsGep2(i8Ty, p, hIdx, "hdrp");
         nint hdr = this.builder.BuildLoad2(i64Ty, hdrP, "hdr");
-        this.builder.SetOrdering(hdr, LlvmAtomicOrdering.Monotonic);
+        if (!singleThreaded) {
+            this.builder.SetOrdering(hdr, LlvmAtomicOrdering.Monotonic);
+        }
         this.builder.SetAlignment(hdr, 8U);
         nint tag = this.builder.BuildLShr(hdr, this.ctx.ConstInt(i64Ty, 32UL, false), "tag");
         nint isStr = this.builder.BuildICmp(LlvmIntPredicate.Eq, tag, this.ctx.ConstInt(i64Ty, StrTagU32, false), "isstr");
@@ -267,7 +267,14 @@ public partial class MirCodegen {
 
         this.builder.PositionAtEnd(fastBb);
         nint one = this.ctx.ConstInt(i32Ty, 1UL, false);
-        if (retain) {
+        if (singleThreaded) {
+            nint newRc = retain
+                ? this.builder.BuildAdd(rc, one, "narc")
+                : this.builder.BuildSub(rc, one, "narc");
+            nint naStore = this.builder.BuildStore(newRc, hdrP);
+            this.builder.SetAlignment(naStore, 4U);
+            this.builder.BuildBr(doneBb);
+        } else if (retain) {
             this.builder.BuildAtomicRmw(LlvmAtomicRmwBinOp.Add, hdrP, one, LlvmAtomicOrdering.Monotonic, false);
             this.builder.BuildBr(doneBb);
         } else {
@@ -342,6 +349,7 @@ public partial class MirCodegen {
         this.mod.AddFunctionAttr(fn, "noinline");
 
         nint savedBb = this.builder.GetInsertBlock();
+        bool singleThreaded = this.mir != null && this.mir.IsSingleThreaded;
         nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
         nint chkBb = this.mod.AppendBasicBlock(fn, "chk");
         nint notFastBb = this.mod.AppendBasicBlock(fn, "notfast");
@@ -360,7 +368,9 @@ public partial class MirCodegen {
         rIdx[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)(-8L)), true);
         nint hdrP = this.builder.BuildInBoundsGep2(i8Ty, p, rIdx, "hdrp");
         nint hdr = this.builder.BuildLoad2(i64Ty, hdrP, "hdr");
-        this.builder.SetOrdering(hdr, LlvmAtomicOrdering.Monotonic);
+        if (!singleThreaded) {
+            this.builder.SetOrdering(hdr, LlvmAtomicOrdering.Monotonic);
+        }
         this.builder.SetAlignment(hdr, 8U);
         nint notStack = this.builder.BuildICmp(LlvmIntPredicate.Sge, hdr, this.ctx.ConstInt(i64Ty, 0UL, false), "ns");
         nint rc = this.builder.BuildTrunc(hdr, i32Ty, "rc");
@@ -377,7 +387,14 @@ public partial class MirCodegen {
 
         this.builder.PositionAtEnd(fastBb);
         nint one = this.ctx.ConstInt(i32Ty, 1UL, false);
-        if (retain) {
+        if (singleThreaded) {
+            nint newRc = retain
+                ? this.builder.BuildAdd(rc, one, "narc")
+                : this.builder.BuildSub(rc, one, "narc");
+            nint naStore = this.builder.BuildStore(newRc, hdrP);
+            this.builder.SetAlignment(naStore, 4U);
+            this.builder.BuildBr(doneBb);
+        } else if (retain) {
             this.builder.BuildAtomicRmw(LlvmAtomicRmwBinOp.Add, hdrP, one, LlvmAtomicOrdering.Monotonic, false);
             this.builder.BuildBr(doneBb);
         } else {

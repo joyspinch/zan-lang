@@ -1,4 +1,5 @@
 using System;
+using System.Numerics;
 using System.Platform;
 
 namespace System;
@@ -20,6 +21,7 @@ public class Marshal {
     // sizeof(T) 编译报错（对齐 C# 对引用类型抛 ArgumentException）。
     // 注意 Zan 的 char 是 8 字节码位、枚举底座是 long——尺寸按 Zan 的
     // 内存形态计，不是 C# 的位数。
+    [AlwaysInline]
     public static int SizeOf<T>() {
         return sizeof(T);
     }
@@ -42,6 +44,7 @@ public class Marshal {
     }
 
     // 从进程堆分配指定字节数的未托管内存。
+    [AlwaysInline]
     public static nint AllocHGlobal(int cb) {
         if (cb < 0) {
             throw new ArgumentException("Marshal.AllocHGlobal: negative size");
@@ -50,6 +53,7 @@ public class Marshal {
     }
 
     // 从进程堆分配指定字节数的未托管内存。
+    [AlwaysInline]
     public static nint AllocHGlobal(nint cb) {
         if ((long)cb < 0L || (long)cb > 2147483647L) {
             throw new ArgumentException("Marshal.AllocHGlobal: size out of range");
@@ -58,6 +62,7 @@ public class Marshal {
     }
 
     // 释放此前由 AllocHGlobal 分配的内存。
+    [AlwaysInline]
     public static void FreeHGlobal(nint hglobal) {
         if (hglobal != 0) {
             NativeMemory.Free(hglobal);
@@ -79,7 +84,7 @@ public class Marshal {
         return CrtRealloc(pv, cb);
     }
 
-    // 标量读取（ZanCoreRt 原语直接编译为单条内存访存，[AlwaysInline] 消除热循环调用开销）
+    // 标量读取（ZanCoreRt / NativeMemory 原语直接编译为单条非对齐内存访存，[AlwaysInline] 消除热循环调用开销）
     [AlwaysInline]
     public static byte ReadByte(nint ptr) {
         return ZanCoreRt.ReadByte(ptr, 0L);
@@ -99,19 +104,19 @@ public class Marshal {
 
     [AlwaysInline]
     public static short ReadInt16(nint ptr) {
-        return new Span<short>(ptr, 1)[0];
+        return NativeMemory.ReadUnaligned<short>(ptr);
     }
     [AlwaysInline]
     public static short ReadInt16(nint ptr, int ofs) {
-        return new Span<short>(ptr + ofs, 1)[0];
+        return NativeMemory.ReadUnaligned<short>(ptr + (nint)ofs);
     }
     [AlwaysInline]
     public static void WriteInt16(nint ptr, short val) {
-        new Span<short>(ptr, 1)[0] = val;
+        NativeMemory.WriteUnaligned<short>(ptr, val);
     }
     [AlwaysInline]
     public static void WriteInt16(nint ptr, int ofs, short val) {
-        new Span<short>(ptr + ofs, 1)[0] = val;
+        NativeMemory.WriteUnaligned<short>(ptr + (nint)ofs, val);
     }
 
     [AlwaysInline]
@@ -133,19 +138,19 @@ public class Marshal {
 
     [AlwaysInline]
     public static long ReadInt64(nint ptr) {
-        return new Span<long>(ptr, 1)[0];
+        return NativeMemory.ReadUnaligned<long>(ptr);
     }
     [AlwaysInline]
     public static long ReadInt64(nint ptr, int ofs) {
-        return new Span<long>(ptr + ofs, 1)[0];
+        return NativeMemory.ReadUnaligned<long>(ptr + (nint)ofs);
     }
     [AlwaysInline]
     public static void WriteInt64(nint ptr, long val) {
-        new Span<long>(ptr, 1)[0] = val;
+        NativeMemory.WriteUnaligned<long>(ptr, val);
     }
     [AlwaysInline]
     public static void WriteInt64(nint ptr, int ofs, long val) {
-        new Span<long>(ptr + ofs, 1)[0] = val;
+        NativeMemory.WriteUnaligned<long>(ptr + (nint)ofs, val);
     }
 
     [AlwaysInline]
@@ -158,11 +163,11 @@ public class Marshal {
     }
     [AlwaysInline]
     public static void WriteIntPtr(nint ptr, nint val) {
-        new Span<nint>(ptr, 1)[0] = val;
+        NativeMemory.WriteUnaligned<nint>(ptr, val);
     }
     [AlwaysInline]
     public static void WriteIntPtr(nint ptr, int ofs, nint val) {
-        new Span<nint>(ptr + ofs, 1)[0] = val;
+        NativeMemory.WriteUnaligned<nint>(ptr + (nint)ofs, val);
     }
 
     // 数组与非托管内存之间的批量拷贝（硬件向量化零开销复制）
@@ -218,10 +223,33 @@ public class Marshal {
         NativeMemory.Copy((nint)destination + (nint)((long)startIndex * 8L), source, (int)byteLen);
     }
 
+    // 页边界安全的 8 字节对齐 SWAR C 字符串求长：先单字节对齐至 8 字节边界（绝不跨 4KB 未映射页），
+    // 再按 64 位对齐字无分支检测 NUL 字节。
+    [AlwaysInline]
+    private static int FastCStrLen(nint ptr) {
+        nint cur = ptr;
+        while (((ulong)cur & 7UL) != 0UL) {
+            if (ZanCoreRt.ReadByte(cur, 0L) == (byte)0) {
+                return (int)((long)cur - (long)ptr);
+            }
+            cur = cur + (nint)1;
+        }
+        while (true) {
+            ulong w = NativeMemory.Read<ulong>(cur);
+            ulong hasZero = (w - 0x0101010101010101UL) & (~w) & 0x8080808080808080UL;
+            if (hasZero != 0UL) {
+                int byteOff = BitOperations.TrailingZeroCount(hasZero) >> 3;
+                return (int)((long)cur - (long)ptr) + byteOff;
+            }
+            cur = cur + (nint)8;
+        }
+    }
+
     // 字符串封送：Ansi 名下实际编解码一律 UTF-8——Zan 无 ANSI 代码页
     // 概念，字符串本身就是 UTF-8 字节串，故保留 C# 名字但 Ansi ≡ Utf8
     // 同族别名。对接按本地代码页解释 char* 的真 ANSI 接口（Win32 A 系）
     // 时不要用本族，请显式走 Wide.ToWide/ToMulti 转换。
+    [AlwaysInline]
     public static nint StringToHGlobalAnsi(string s) {
         if (s == null) { return 0; }
         int bytes = s.Length;
@@ -233,49 +261,66 @@ public class Marshal {
             throw new Exception("Marshal.StringToHGlobalAnsi: out of memory");
         }
         if (bytes > 0) {
-            NativeMemory.PutString(ptr, 0, s, bytes);
+            NativeMemory.Copy(ptr, (nint)s, bytes);
         }
-        new Span<byte>(ptr + (nint)bytes, 1)[0] = 0;
+        ZanCoreRt.WriteByte(ptr, (long)bytes, (byte)0);
         return ptr;
     }
 
     // StringToHGlobalAnsi 的别名（同块 UTF-8 + NUL，用 FreeHGlobal 释放）。
+    [AlwaysInline]
     public static nint StringToHGlobalUtf8(string s) {
         return StringToHGlobalAnsi(s);
     }
 
     // 读 NUL 结尾缓冲为 Zan 字符串（按 UTF-8 原样物化，见族注释）。
+    [AlwaysInline]
     public static string? PtrToStringAnsi(nint ptr) {
         if (ptr == 0) { return null; }
-        int len = 0;
-        while (new Span<byte>(ptr + len, 1)[0] != 0) {
-            len = len + 1;
-        }
+        int len = Marshal.FastCStrLen(ptr);
+        if (len <= 0) { return ""; }
+#if ZAN_SPAN_BYTE_PTR
+        string res = ZanCoreRt.StrAlloc((long)len);
+        NativeMemory.Copy((nint)res, ptr, len);
+        return res;
+#else
         return NativeMemory.GetString(ptr, 0, len);
+#endif
     }
 
     // 读定长缓冲为 Zan 字符串（不查 NUL，len 即字节数；UTF-8）。
+    [AlwaysInline]
     public static string? PtrToStringAnsi(nint ptr, int len) {
         if (ptr == 0) { return null; }
         if (len <= 0) { return ""; }
+#if ZAN_SPAN_BYTE_PTR
+        string res = ZanCoreRt.StrAlloc((long)len);
+        NativeMemory.Copy((nint)res, ptr, len);
+        return res;
+#else
         return NativeMemory.GetString(ptr, 0, len);
+#endif
     }
 
     // PtrToStringAnsi 的别名（UTF-8，见族注释）。
+    [AlwaysInline]
     public static string? PtrToStringUtf8(nint ptr) {
         return PtrToStringAnsi(ptr);
     }
 
     // PtrToStringAnsi(ptr, len) 的别名（UTF-8，见族注释）。
+    [AlwaysInline]
     public static string? PtrToStringUtf8(nint ptr, int len) {
         return PtrToStringAnsi(ptr, len);
     }
 
-    // 字符串封送：Unicode (UTF-16)
+    // 字符串封送：Unicode (UTF-16 / POSIX UTF-32)
+    [AlwaysInline]
     public static nint StringToHGlobalUni(string s) {
         return Wide.Of(s);
     }
 
+    [AlwaysInline]
     public static string PtrToStringUni(nint ptr) {
         return Wide.Read(ptr);
     }

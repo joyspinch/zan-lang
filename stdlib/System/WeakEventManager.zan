@@ -9,9 +9,11 @@ namespace System;
 // 彻底解决闭包/事件委托引用的循环引用与长常驻泄露问题。
 public class WeakEventManager<TTarget, TArgs> {
     private List<WeakSubscription<TTarget, TArgs>> subscriptions;
+    private int raiseDepth;
 
     public WeakEventManager() {
         this.subscriptions = new List<WeakSubscription<TTarget, TArgs>>();
+        this.raiseDepth = 0;
     }
 
     public static WeakEventManager<TTarget, TArgs> Create() {
@@ -19,6 +21,7 @@ public class WeakEventManager<TTarget, TArgs> {
     }
 
     // 添加弱引用事件监听（O(1)，已消亡项在 Raise/Purge 时批量回收）
+    [AlwaysInline]
     public void AddHandler(TTarget target, ActionRef<TTarget, TArgs> callback) {
         if (target == null || callback == null) { return; }
         this.subscriptions.Add(new WeakSubscription<TTarget, TArgs>(target, callback));
@@ -28,37 +31,72 @@ public class WeakEventManager<TTarget, TArgs> {
     public void Raise(TArgs args) {
         List<WeakSubscription<TTarget, TArgs>> snap = this.subscriptions;
         int snapCount = snap.Count;
+        if (snapCount == 0) { return; }
         bool hasDead = false;
-        for (int i = 0; i < snapCount; i = i + 1) {
-            WeakSubscription<TTarget, TArgs> sub = snap[i];
-            if (!sub.Invoke(args)) {
-                hasDead = true;
+        this.raiseDepth = this.raiseDepth + 1;
+        try {
+            for (int i = 0; i < snapCount; i = i + 1) {
+                WeakSubscription<TTarget, TArgs> sub = snap[i];
+                if (!sub.Invoke(args)) {
+                    hasDead = true;
+                }
             }
+        } finally {
+            this.raiseDepth = this.raiseDepth - 1;
         }
         if (hasDead) {
             this.Purge();
         }
     }
 
-    // 清理已释放的订阅项（全存活时零分配）
+    // 清理已释放的订阅项（非重入态下原地双游标紧缩零堆分配；重入态下新建快照列表保护外层遍历）
     public void Purge() {
-        int n = this.subscriptions.Count;
+        List<WeakSubscription<TTarget, TArgs>> subs = this.subscriptions;
+        int n = subs.Count;
+        if (n == 0) { return; }
         int firstDead = -1;
-        for (int i = 0; i < n; i = i + 1) {
-            if (!this.subscriptions[i].IsAlive) {
+#if ZAN_SPAN_BYTE_PTR
+        ReadOnlySpan<WeakSubscription<TTarget, TArgs>> ro = subs.AsReadOnlySpan();
+        int rlen = ro.Length;
+        for (int i = 0; i < rlen; i = i + 1) {
+            if (!ro[i].IsAlive) {
                 firstDead = i;
                 break;
             }
         }
+#else
+        for (int i = 0; i < n; i = i + 1) {
+            if (!subs[i].IsAlive) {
+                firstDead = i;
+                break;
+            }
+        }
+#endif
         if (firstDead < 0) { return; }
-        List<WeakSubscription<TTarget, TArgs>> alive = new List<WeakSubscription<TTarget, TArgs>>();
-        alive.Reserve(n - 1);
+
+        if (this.raiseDepth == 0) {
+            int writeIdx = firstDead;
+            for (int i = firstDead + 1; i < n; i = i + 1) {
+                WeakSubscription<TTarget, TArgs> item = subs[i];
+                if (item.IsAlive) {
+                    subs[writeIdx] = item;
+                    writeIdx = writeIdx + 1;
+                }
+            }
+            if (writeIdx < n) {
+                subs.RemoveRange(writeIdx, n - writeIdx);
+            }
+            return;
+        }
+
+        List<WeakSubscription<TTarget, TArgs>> alive = new List<WeakSubscription<TTarget, TArgs>>(n - 1);
         for (int i = 0; i < firstDead; i = i + 1) {
-            alive.Add(this.subscriptions[i]);
+            alive.Add(subs[i]);
         }
         for (int i = firstDead + 1; i < n; i = i + 1) {
-            if (this.subscriptions[i].IsAlive) {
-                alive.Add(this.subscriptions[i]);
+            WeakSubscription<TTarget, TArgs> item = subs[i];
+            if (item.IsAlive) {
+                alive.Add(item);
             }
         }
         this.subscriptions = alive;
@@ -66,14 +104,25 @@ public class WeakEventManager<TTarget, TArgs> {
 
     // 存活订阅者数量（只读计数，无列表分配）
     public int Count {
+        [AlwaysInline]
         get {
             int aliveCount = 0;
+#if ZAN_SPAN_BYTE_PTR
+            ReadOnlySpan<WeakSubscription<TTarget, TArgs>> ro = this.subscriptions.AsReadOnlySpan();
+            int n = ro.Length;
+            for (int i = 0; i < n; i = i + 1) {
+                if (ro[i].IsAlive) {
+                    aliveCount = aliveCount + 1;
+                }
+            }
+#else
             int n = this.subscriptions.Count;
             for (int i = 0; i < n; i = i + 1) {
                 if (this.subscriptions[i].IsAlive) {
                     aliveCount = aliveCount + 1;
                 }
             }
+#endif
             return aliveCount;
         }
     }

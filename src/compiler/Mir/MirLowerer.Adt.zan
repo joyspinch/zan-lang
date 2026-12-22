@@ -313,9 +313,120 @@ public partial class MirLowerer {
         this.jumpStack.Add(new JumpTarget(exitBB, -1, switchScopeDepth, false));
 
         int defaultIdx = -1;
+        bool canJumpTable = true;
+        int totalVariantLabels = 0;
+        HashSet<long> seenTags = new HashSet<long>();
         for (int i = 0; i < n.ListLen; i = i + 1) {
-            AstNode sc = this.Arena.GetNode(this.Arena.GetChild(nodeId, i));
-            if (sc.IntVal != 0L) { defaultIdx = i; }
+            int cId = this.Arena.GetChild(nodeId, i);
+            AstNode sc = this.Arena.GetNode(cId);
+            if (sc.IntVal != 0L) {
+                defaultIdx = i;
+                if (sc.A >= 0) { canJumpTable = false; }
+                continue;
+            }
+            if (sc.A >= 0 || sc.B < 0) {
+                canJumpTable = false;
+                continue;
+            }
+            AstNode lbls = this.Arena.GetNode(sc.B);
+            if (lbls.ListLen <= 0) {
+                canJumpTable = false;
+                continue;
+            }
+            for (int l = 0; l < lbls.ListLen; l = l + 1) {
+                int lblId = this.Arena.GetChild(sc.B, l);
+                int varSym = this.TryResolveAdtPatternVariantSym(lblId, scrutType);
+                if (varSym <= 0) {
+                    canJumpTable = false;
+                    break;
+                }
+                if (lbls.ListLen > 1 && this.Arena.GetNode(lblId).ListLen > 0) {
+                    canJumpTable = false;
+                    break;
+                }
+                if (!seenTags.Add(this.Sema.Symbols.GetSymbol(varSym).ConstValue)) {
+                    canJumpTable = false;
+                    break;
+                }
+                totalVariantLabels = totalVariantLabels + 1;
+            }
+        }
+
+        if (canJumpTable && totalVariantLabels >= 2) {
+            int tagLocal = this.AllocTemp(this.Sema.Types.TypeI64, n.Span);
+            this.Emit(MirInst.MakeGetField(tagLocal, this.Sema.Types.TypeI64, scrutLocal, 0, 0, MirInstFlags.RawByteOffset(), n.Span));
+            int defaultBB = defaultIdx >= 0 ? this.curFunc.AddBlock() : exitBB;
+            List<int> caseBBs = new List<int>(n.ListLen);
+            List<int> bindLblIds = new List<int>(n.ListLen);
+            List<int> bindVarSyms = new List<int>(n.ListLen);
+            List<MirSwitchCase> mirCases = new List<MirSwitchCase>(totalVariantLabels);
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                if (i == defaultIdx) {
+                    caseBBs.Add(defaultBB);
+                    bindLblIds.Add(-1);
+                    bindVarSyms.Add(0);
+                    continue;
+                }
+                int cId = this.Arena.GetChild(nodeId, i);
+                AstNode sc = this.Arena.GetNode(cId);
+                AstNode lbls = this.Arena.GetNode(sc.B);
+                int cBB = this.curFunc.AddBlock();
+                caseBBs.Add(cBB);
+                int firstLbl = this.Arena.GetChild(sc.B, 0);
+                int firstSym = this.TryResolveAdtPatternVariantSym(firstLbl, scrutType);
+                bindLblIds.Add(lbls.ListLen == 1 ? firstLbl : -1);
+                bindVarSyms.Add(lbls.ListLen == 1 ? firstSym : 0);
+                for (int l = 0; l < lbls.ListLen; l = l + 1) {
+                    int lblId = this.Arena.GetChild(sc.B, l);
+                    int vSym = this.TryResolveAdtPatternVariantSym(lblId, scrutType);
+                    mirCases.Add(new MirSwitchCase(this.Sema.Symbols.GetSymbol(vSym).ConstValue, cBB));
+                }
+            }
+            int csStart = this.curFunc.AppendSwitchCases(mirCases);
+            this.Terminate(MirTerm.MakeSwitch(tagLocal, defaultBB, csStart, mirCases.Count, n.Span));
+
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                if (i == defaultIdx) { continue; }
+                int cId = this.Arena.GetChild(nodeId, i);
+                AstNode sc = this.Arena.GetNode(cId);
+                this.SwitchToBlock(caseBBs[i]);
+                this.PushScope();
+                List<int> bSyms = new List<int>();
+                List<int> bNames = new List<int>();
+                List<bool> hSyms = new List<bool>();
+                List<int> pSyms = new List<int>();
+                List<bool> hNames = new List<bool>();
+                List<int> pNames = new List<int>();
+                if (bindVarSyms[i] > 0 && bindLblIds[i] >= 0) {
+                    this.BindAdtPatternPayloads(bindLblIds[i], scrutLocal, scrutType, bindVarSyms[i], bSyms, bNames, hSyms, pSyms, hNames, pNames, sc.Span);
+                }
+                for (int s = 0; s < sc.ListLen; s = s + 1) {
+                    if (this.IsCurTerminated()) { break; }
+                    this.LowerStmt(this.Arena.GetChild(cId, s));
+                }
+                this.PopScopeWithCleanup(sc.Span);
+                this.RestoreAdtPatternBindings(bSyms, bNames, hSyms, pSyms, hNames, pNames);
+                if (!this.IsCurTerminated()) {
+                    this.Terminate(MirTerm.MakeGoto(exitBB, sc.Span));
+                }
+            }
+            if (defaultIdx >= 0) {
+                int defId = this.Arena.GetChild(nodeId, defaultIdx);
+                AstNode dsc = this.Arena.GetNode(defId);
+                this.SwitchToBlock(defaultBB);
+                this.PushScope();
+                for (int s = 0; s < dsc.ListLen; s = s + 1) {
+                    if (this.IsCurTerminated()) { break; }
+                    this.LowerStmt(this.Arena.GetChild(defId, s));
+                }
+                this.PopScopeWithCleanup(dsc.Span);
+                if (!this.IsCurTerminated()) {
+                    this.Terminate(MirTerm.MakeGoto(exitBB, dsc.Span));
+                }
+            }
+            this.jumpStack.RemoveAt(this.jumpStack.Count - 1);
+            this.SwitchToBlock(exitBB);
+            return true;
         }
 
         for (int i = 0; i < n.ListLen; i = i + 1) {

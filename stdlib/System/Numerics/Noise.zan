@@ -1,11 +1,14 @@
 using System;
 using System.Collections.Generic;
+using System.Interop;
 
 namespace System.Numerics;
 
 // 确定性程序化噪声（同 seed 可复现），值域 [-1, 1]：
 // Value2D/3D（值噪声）、Perlin2D/3D（梯度噪声）、Fbm2D（分形叠加）、Ridged2D（脊状变体）。
 public class Noise {
+    private const double INV_127_5 = 1.0 / 127.5;
+
     // 置换表：前 256 项为 0..255 的一个排列，后 256 项复制前 256 项，
     // 扁平 int[512] 消除每格点多次 List<int> 索引与边界检查。
     private int[] perm = new int[512];
@@ -16,7 +19,7 @@ public class Noise {
     public Noise(long seed) {
         this.seed = seed;
         RandomExt rng = RandomExt.Seeded(seed);
-        List<int> tmp = new List<int>();
+        List<int> tmp = new List<int>(256);
         for (int i = 0; i < 256; i++) {
             tmp.Add(i);
         }
@@ -28,29 +31,50 @@ public class Noise {
         }
     }
 
+    // 纯 ALU 快速向下取整，常规坐标域零 libm floor FFI 调用；超界坐标自动回退 Math.Floor。
+    [AlwaysInline]
+    private static int FastFloor(double x, out double fx) {
+        if (x >= -2147483647.0 && x <= 2147483647.0) {
+            int xi = (int)x;
+            double d = (double)xi;
+            if (x < d) {
+                xi = xi - 1;
+                d = d - 1.0;
+            }
+            fx = d;
+            return xi;
+        }
+        double f = Math.Floor(x);
+        fx = f;
+        return (int)f;
+    }
+
     // 五次淡入淡出（Perlin 原版）：一阶、二阶导在格点处为 0，消除格点瑕疵。
+    [AlwaysInline]
     private static double Fade(double t) {
         return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
     }
 
+    [AlwaysInline]
     private static double Lerp(double a, double b, double t) {
         return a + (b - a) * t;
     }
 
-    // 二维梯度（8 个方向）。
+    // 二维梯度（8 个方向，平衡二叉树分支）。
+    [AlwaysInline]
     private static double Grad2(int hash, double x, double y) {
         int h = hash & 7;
-        if (h == 0) { return x + y; }
-        if (h == 1) { return -x + y; }
-        if (h == 2) { return x - y; }
-        if (h == 3) { return -x - y; }
-        if (h == 4) { return x; }
-        if (h == 5) { return -x; }
-        if (h == 6) { return y; }
-        return -y;
+        if (h < 4) {
+            double sx = ((h & 1) == 0) ? x : -x;
+            double sy = ((h & 2) == 0) ? y : -y;
+            return sx + sy;
+        }
+        double v = ((h & 2) == 0) ? x : y;
+        return ((h & 1) == 0) ? v : -v;
     }
 
     // 三维梯度（12 个方向）。
+    [AlwaysInline]
     private static double Grad3(int hash, double x, double y, double z) {
         int h = hash & 15;
         double u = h < 8 ? x : y;
@@ -62,65 +86,68 @@ public class Noise {
 
     // 二维格点哈希，返回 [-1, 1] 的值。
     private double Hash2(int x, int y) {
-        int h = this.perm[(this.perm[x & 255] + (y & 255)) & 255];
-        return (double)h / 127.5 - 1.0;
+        nint p = (nint)this.perm;
+        int h = NativeMemory.At<int>(p, (long)((NativeMemory.At<int>(p, (long)(x & 255)) + (y & 255)) & 255));
+        return (double)h * Noise.INV_127_5 - 1.0;
     }
 
     // 三维格点哈希，返回 [-1, 1] 的值。
     private double Hash3(int x, int y, int z) {
-        int h = this.perm[(this.perm[(this.perm[x & 255] + (y & 255)) & 255] + (z & 255)) & 255];
-        return (double)h / 127.5 - 1.0;
+        nint p = (nint)this.perm;
+        int hxy = NativeMemory.At<int>(p, (long)((NativeMemory.At<int>(p, (long)(x & 255)) + (y & 255)) & 255));
+        int h = NativeMemory.At<int>(p, (long)((hxy + (z & 255)) & 255));
+        return (double)h * Noise.INV_127_5 - 1.0;
     }
 
-    // 二维值噪声（复用格点 X/Y 置换，消除重复查表与 List 间接访问）。
+    // 二维值噪声（格点下标数学上界 <= 511，零越界检查直接寻址，保留 / 127.5 逐位精度）。
     public double Value2D(double x, double y) {
-        double fx = Math.Floor(x);
-        double fy = Math.Floor(y);
-        int xi = (int)fx;
-        int yi = (int)fy;
+        double fx;
+        double fy;
+        int xi = Noise.FastFloor(x, out fx);
+        int yi = Noise.FastFloor(y, out fy);
         double u = Noise.Fade(x - fx);
         double v = Noise.Fade(y - fy);
         int X = xi & 255;
         int Y = yi & 255;
-        Span<int> p = new Span<int>((nint)this.perm, 512);
-        int p0 = p[X] + Y;
-        int p1 = p[X + 1] + Y;
-        double a = (double)p[p0] / 127.5 - 1.0;
-        double b = (double)p[p1] / 127.5 - 1.0;
-        double c = (double)p[p0 + 1] / 127.5 - 1.0;
-        double d = (double)p[p1 + 1] / 127.5 - 1.0;
+        nint p = (nint)this.perm;
+        int p0 = NativeMemory.At<int>(p, (long)X) + Y;
+        int p1 = NativeMemory.At<int>(p, (long)(X + 1)) + Y;
+        double a = (double)NativeMemory.At<int>(p, (long)p0) / 127.5 - 1.0;
+        double b = (double)NativeMemory.At<int>(p, (long)p1) / 127.5 - 1.0;
+        double c = (double)NativeMemory.At<int>(p, (long)(p0 + 1)) / 127.5 - 1.0;
+        double d = (double)NativeMemory.At<int>(p, (long)(p1 + 1)) / 127.5 - 1.0;
         return Noise.Lerp(Noise.Lerp(a, b, u), Noise.Lerp(c, d, u), v);
     }
 
-    // 三维值噪声（将 24 次哈希表索引合并为 14 次定长 Span 索引）。
+    // 三维值噪声。
     public double Value3D(double x, double y, double z) {
-        double fx = Math.Floor(x);
-        double fy = Math.Floor(y);
-        double fz = Math.Floor(z);
-        int xi = (int)fx;
-        int yi = (int)fy;
-        int zi = (int)fz;
+        double fx;
+        double fy;
+        double fz;
+        int xi = Noise.FastFloor(x, out fx);
+        int yi = Noise.FastFloor(y, out fy);
+        int zi = Noise.FastFloor(z, out fz);
         double u = Noise.Fade(x - fx);
         double v = Noise.Fade(y - fy);
         double w = Noise.Fade(z - fz);
         int X = xi & 255;
         int Y = yi & 255;
         int Z = zi & 255;
-        Span<int> p = new Span<int>((nint)this.perm, 512);
-        int a = p[X] + Y;
-        int aa = p[a] + Z;
-        int ab = p[a + 1] + Z;
-        int b = p[X + 1] + Y;
-        int ba = p[b] + Z;
-        int bb = p[b + 1] + Z;
-        double a000 = (double)p[aa] / 127.5 - 1.0;
-        double a100 = (double)p[ba] / 127.5 - 1.0;
-        double a010 = (double)p[ab] / 127.5 - 1.0;
-        double a110 = (double)p[bb] / 127.5 - 1.0;
-        double a001 = (double)p[aa + 1] / 127.5 - 1.0;
-        double a101 = (double)p[ba + 1] / 127.5 - 1.0;
-        double a011 = (double)p[ab + 1] / 127.5 - 1.0;
-        double a111 = (double)p[bb + 1] / 127.5 - 1.0;
+        nint p = (nint)this.perm;
+        int a = NativeMemory.At<int>(p, (long)X) + Y;
+        int aa = NativeMemory.At<int>(p, (long)a) + Z;
+        int ab = NativeMemory.At<int>(p, (long)(a + 1)) + Z;
+        int b = NativeMemory.At<int>(p, (long)(X + 1)) + Y;
+        int ba = NativeMemory.At<int>(p, (long)b) + Z;
+        int bb = NativeMemory.At<int>(p, (long)(b + 1)) + Z;
+        double a000 = (double)NativeMemory.At<int>(p, (long)aa) / 127.5 - 1.0;
+        double a100 = (double)NativeMemory.At<int>(p, (long)ba) / 127.5 - 1.0;
+        double a010 = (double)NativeMemory.At<int>(p, (long)ab) / 127.5 - 1.0;
+        double a110 = (double)NativeMemory.At<int>(p, (long)bb) / 127.5 - 1.0;
+        double a001 = (double)NativeMemory.At<int>(p, (long)(aa + 1)) / 127.5 - 1.0;
+        double a101 = (double)NativeMemory.At<int>(p, (long)(ba + 1)) / 127.5 - 1.0;
+        double a011 = (double)NativeMemory.At<int>(p, (long)(ab + 1)) / 127.5 - 1.0;
+        double a111 = (double)NativeMemory.At<int>(p, (long)(bb + 1)) / 127.5 - 1.0;
         double x00 = Noise.Lerp(a000, a100, u);
         double x10 = Noise.Lerp(a010, a110, u);
         double x01 = Noise.Lerp(a001, a101, u);
@@ -129,37 +156,38 @@ public class Noise {
     }
 
     // 二维 Perlin 噪声。
+    [AlwaysInline]
     public double Perlin2D(double x, double y) {
-        double fx = Math.Floor(x);
-        double fy = Math.Floor(y);
-        int xi = (int)fx;
-        int yi = (int)fy;
+        double fx;
+        double fy;
+        int xi = Noise.FastFloor(x, out fx);
+        int yi = Noise.FastFloor(y, out fy);
         double xf = x - fx;
         double yf = y - fy;
         double u = Noise.Fade(xf);
         double v = Noise.Fade(yf);
         int X = xi & 255;
         int Y = yi & 255;
-        Span<int> p = new Span<int>((nint)this.perm, 512);
-        int a = p[X] + Y;
-        int b = p[X + 1] + Y;
+        nint p = (nint)this.perm;
+        int a = NativeMemory.At<int>(p, (long)X) + Y;
+        int b = NativeMemory.At<int>(p, (long)(X + 1)) + Y;
         double x1 = Noise.Lerp(
-            Noise.Grad2(p[a], xf, yf),
-            Noise.Grad2(p[b], xf - 1.0, yf), u);
+            Noise.Grad2(NativeMemory.At<int>(p, (long)a), xf, yf),
+            Noise.Grad2(NativeMemory.At<int>(p, (long)b), xf - 1.0, yf), u);
         double x2 = Noise.Lerp(
-            Noise.Grad2(p[a + 1], xf, yf - 1.0),
-            Noise.Grad2(p[b + 1], xf - 1.0, yf - 1.0), u);
+            Noise.Grad2(NativeMemory.At<int>(p, (long)(a + 1)), xf, yf - 1.0),
+            Noise.Grad2(NativeMemory.At<int>(p, (long)(b + 1)), xf - 1.0, yf - 1.0), u);
         return Noise.Lerp(x1, x2, v);
     }
 
     // 三维 Perlin 噪声。
     public double Perlin3D(double x, double y, double z) {
-        double fx = Math.Floor(x);
-        double fy = Math.Floor(y);
-        double fz = Math.Floor(z);
-        int xi = (int)fx;
-        int yi = (int)fy;
-        int zi = (int)fz;
+        double fx;
+        double fy;
+        double fz;
+        int xi = Noise.FastFloor(x, out fx);
+        int yi = Noise.FastFloor(y, out fy);
+        int zi = Noise.FastFloor(z, out fz);
         double xf = x - fx;
         double yf = y - fy;
         double zf = z - fz;
@@ -169,23 +197,23 @@ public class Noise {
         int X = xi & 255;
         int Y = yi & 255;
         int Z = zi & 255;
-        Span<int> p = new Span<int>((nint)this.perm, 512);
-        int a = p[X] + Y;
-        int aa = p[a] + Z;
-        int ab = p[a + 1] + Z;
-        int b = p[X + 1] + Y;
-        int ba = p[b] + Z;
-        int bb = p[b + 1] + Z;
+        nint p = (nint)this.perm;
+        int a = NativeMemory.At<int>(p, (long)X) + Y;
+        int aa = NativeMemory.At<int>(p, (long)a) + Z;
+        int ab = NativeMemory.At<int>(p, (long)(a + 1)) + Z;
+        int b = NativeMemory.At<int>(p, (long)(X + 1)) + Y;
+        int ba = NativeMemory.At<int>(p, (long)b) + Z;
+        int bb = NativeMemory.At<int>(p, (long)(b + 1)) + Z;
         double x1 = Noise.Lerp(
-            Noise.Lerp(Noise.Grad3(p[aa], xf, yf, zf),
-                       Noise.Grad3(p[ba], xf - 1.0, yf, zf), u),
-            Noise.Lerp(Noise.Grad3(p[ab], xf, yf - 1.0, zf),
-                       Noise.Grad3(p[bb], xf - 1.0, yf - 1.0, zf), u), v);
+            Noise.Lerp(Noise.Grad3(NativeMemory.At<int>(p, (long)aa), xf, yf, zf),
+                       Noise.Grad3(NativeMemory.At<int>(p, (long)ba), xf - 1.0, yf, zf), u),
+            Noise.Lerp(Noise.Grad3(NativeMemory.At<int>(p, (long)ab), xf, yf - 1.0, zf),
+                       Noise.Grad3(NativeMemory.At<int>(p, (long)bb), xf - 1.0, yf - 1.0, zf), u), v);
         double x2 = Noise.Lerp(
-            Noise.Lerp(Noise.Grad3(p[aa + 1], xf, yf, zf - 1.0),
-                       Noise.Grad3(p[ba + 1], xf - 1.0, yf, zf - 1.0), u),
-            Noise.Lerp(Noise.Grad3(p[ab + 1], xf, yf - 1.0, zf - 1.0),
-                       Noise.Grad3(p[bb + 1], xf - 1.0, yf - 1.0, zf - 1.0), u), v);
+            Noise.Lerp(Noise.Grad3(NativeMemory.At<int>(p, (long)(aa + 1)), xf, yf, zf - 1.0),
+                       Noise.Grad3(NativeMemory.At<int>(p, (long)(ba + 1)), xf - 1.0, yf, zf - 1.0), u),
+            Noise.Lerp(Noise.Grad3(NativeMemory.At<int>(p, (long)(ab + 1)), xf, yf - 1.0, zf - 1.0),
+                       Noise.Grad3(NativeMemory.At<int>(p, (long)(bb + 1)), xf - 1.0, yf - 1.0, zf - 1.0), u), v);
         return Noise.Lerp(x1, x2, w);
     }
 
@@ -195,16 +223,24 @@ public class Noise {
         double amplitude = 1.0;
         double frequency = 1.0;
         double maxValue = 0.0;
-        for (int i = 0; i < n; i++) {
-            double s = this.Perlin2D(x * frequency, y * frequency);
-            if (ridged) {
-                double v = 1.0 - Math.Abs(s);
-                s = v * v;
+        if (!ridged) {
+            for (int i = 0; i < n; i++) {
+                double s = this.Perlin2D(x * frequency, y * frequency);
+                total = total + s * amplitude;
+                maxValue = maxValue + amplitude;
+                amplitude = amplitude * persistence;
+                frequency = frequency * lacunarity;
             }
-            total = total + s * amplitude;
-            maxValue = maxValue + amplitude;
-            amplitude = amplitude * persistence;
-            frequency = frequency * lacunarity;
+        } else {
+            for (int i = 0; i < n; i++) {
+                double s = this.Perlin2D(x * frequency, y * frequency);
+                double absS = s < 0.0 ? -s : s;
+                double v = 1.0 - absS;
+                total = total + (v * v) * amplitude;
+                maxValue = maxValue + amplitude;
+                amplitude = amplitude * persistence;
+                frequency = frequency * lacunarity;
+            }
         }
         if (maxValue <= 0.0) { return 0.0; }
         return total / maxValue;

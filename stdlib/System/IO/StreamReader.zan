@@ -192,23 +192,49 @@ public class StreamReader : IDisposable {
         }
     }
 
-    // 尝试从当前缓冲直接切出完整一行（memchr 扫 '\n' 与行内 '\r'，零 StringBuilder 分配）；未命中 '\n' 返回 null。
+    // 尝试从当前缓冲直接切出完整一行（单次 memchr('\n') + 64 位 SWAR 融合拷贝与行内 '\r' 探测，零二次 memchr 调用）；未命中 '\n' 返回 null。
     private string? TryTakeBufferedLine() {
         int start = this.pos;
         nint basePtr = (nint)this.rawBuf;
         int nl = NativeMemory.Find(basePtr, start, 10, this.bufLen - start);
         if (nl < 0) { return null; }
         int lineEnd = nl;
-        if (lineEnd > start && (this.rawBuf[lineEnd - 1] & 255) == 13) {
+        if (lineEnd > start && NativeMemory.At<byte>(basePtr, (long)(lineEnd - 1)) == (byte)13) {
             lineEnd = lineEnd - 1;
         }
         this.pos = nl + 1;
-        if (lineEnd <= start) { return ""; }
-        int cr = NativeMemory.Find(basePtr, start, 13, lineEnd - start);
-        if (cr < 0) {
-            return this.rawBuf.ToStr(start, lineEnd - start);
+        int len = lineEnd - start;
+        if (len <= 0) { return ""; }
+#if ZAN_SPAN_BYTE_PTR
+        nint src = basePtr + (nint)start;
+        string res = ZanCoreRt.StrAlloc(len);
+        nint dst = (nint)res;
+        ulong crMask = 0UL;
+        int k = 0;
+        while (k + 8 <= len) {
+            ulong w = NativeMemory.ReadUnaligned<ulong>(src + (nint)k);
+            ulong x = w ^ 0x0D0D0D0D0D0D0D0DUL;
+            crMask = crMask | ((x - 0x0101010101010101UL) & ~x & 0x8080808080808080UL);
+            NativeMemory.WriteUnaligned<ulong>(dst + (nint)k, w);
+            k = k + 8;
         }
-        return this.rawBuf.ToStr(start, lineEnd - start).Replace("\r", "");
+        while (k < len) {
+            byte b = NativeMemory.At<byte>(src, (long)k);
+            if (b == (byte)13) { crMask = 1UL; }
+            NativeMemory.At<byte>(dst, (long)k) = b;
+            k = k + 1;
+        }
+        if (crMask == 0UL) {
+            return res;
+        }
+        return res.Replace("\r", "");
+#else
+        int cr = NativeMemory.Find(basePtr, start, 13, len);
+        if (cr < 0) {
+            return this.rawBuf.ToStr(start, len);
+        }
+        return this.rawBuf.ToStr(start, len).Replace("\r", "");
+#endif
     }
 
     // 从当前 buf 消费至 '\n'；命中返回 true（pos 跳过换行），未命中消费到 buf 尾返回 false。

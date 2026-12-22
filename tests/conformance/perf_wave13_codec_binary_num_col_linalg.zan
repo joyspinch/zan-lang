@@ -1,0 +1,194 @@
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.IO;
+using System.Interop;
+using System.Numerics;
+using System.Text;
+
+struct MsgSlot {
+    public int Id;
+    public string Tag;
+}
+
+class Program {
+    static void Check(bool cond, string label) {
+        if (!cond) {
+            Console.WriteLine("FAIL:" + label);
+            throw new InvalidOperationException(label);
+        }
+    }
+
+    static void TestHex() {
+        byte[] raw = new byte[19];
+        for (int i = 0; i < 19; i = i + 1) {
+            raw[i] = (byte)((i * 37 + 165) & 255);
+        }
+        string hex = Convert.ToHexString(raw);
+        Check(hex.Length == 38, "hex_len");
+        byte[] back = Convert.FromHexString(hex.ToLower());
+        Check(back.Length == 19, "hex_back_len");
+        for (int i = 0; i < 19; i = i + 1) {
+            Check(back[i] == raw[i], "hex_eq");
+        }
+        string sub = Convert.ToHexString(raw, 3, 9);
+        byte[] subBack = Convert.FromHexString(sub);
+        Check(subBack.Length == 9 && subBack[0] == raw[3] && subBack[8] == raw[11], "hex_sub");
+        bool badOdd = false;
+        try { byte[] x = Convert.FromHexString("ABC"); } catch (ArgumentException e) { badOdd = true; }
+        bool badCh = false;
+        try { byte[] y = Convert.FromHexString("12GZ"); } catch (Exception e) { badCh = true; }
+        Check(badOdd && badCh, "hex_err");
+        Console.WriteLine("HEX:OK");
+    }
+
+    static void TestBinary() {
+        byte[] buf = new byte[32];
+        Span<byte> sp = new Span<byte>(buf);
+        BinaryPrimitives.WriteInt16LittleEndian(sp.Slice(0, 2), (short)-12345);
+        BinaryPrimitives.WriteInt16BigEndian(sp.Slice(2, 2), (short)-12345);
+        BinaryPrimitives.WriteInt32LittleEndian(sp.Slice(4, 4), 0x12345678);
+        BinaryPrimitives.WriteInt32BigEndian(sp.Slice(8, 4), 0x12345678);
+        BinaryPrimitives.WriteInt64LittleEndian(sp.Slice(12, 8), 0x0102030405060708L);
+        BinaryPrimitives.WriteInt64BigEndian(sp.Slice(20, 8), 0x0102030405060708L);
+        BinaryPrimitives.WriteSingleLittleEndian(sp.Slice(28, 4), -3.25f);
+
+        ReadOnlySpan<byte> ro = new ReadOnlySpan<byte>(buf);
+        Check(BinaryPrimitives.ReadInt16LittleEndian(ro.Slice(0, 2)) == (short)-12345, "bp_i16le");
+        Check(BinaryPrimitives.ReadInt16BigEndian(ro.Slice(2, 2)) == (short)-12345, "bp_i16be");
+        Check(BinaryPrimitives.ReadInt32LittleEndian(ro.Slice(4, 4)) == 0x12345678, "bp_i32le");
+        Check(BinaryPrimitives.ReadInt32BigEndian(ro.Slice(8, 4)) == 0x12345678, "bp_i32be");
+        Check(BinaryPrimitives.ReadInt64LittleEndian(ro.Slice(12, 8)) == 0x0102030405060708L, "bp_i64le");
+        Check(BinaryPrimitives.ReadInt64BigEndian(ro.Slice(20, 8)) == 0x0102030405060708L, "bp_i64be");
+        Check(BinaryPrimitives.ReadSingleLittleEndian(ro.Slice(28, 4)) == -3.25f, "bp_f32le");
+
+        int shortOut = 0;
+        Check(!BinaryPrimitives.TryReadInt32LittleEndian(ro.Slice(30, 2), out shortOut), "bp_try_oob");
+
+        BinaryBufferWriter w = new BinaryBufferWriter(16);
+        w.WriteInt32BE(-987654321);
+        w.WriteInt64LE(72057594037927935L);
+        w.WriteVarint64(-9876543210123L, true);
+        w.WriteBit(true);
+        w.WriteBit(false);
+        w.WriteBit(true);
+        w.FlushBits();
+        BinaryBufferReader r = new BinaryBufferReader(w.ToArray());
+        Check(r.ReadInt32BE() == -987654321, "bb_i32be");
+        Check(r.ReadInt64LE() == 72057594037927935L, "bb_i64le");
+        Check(r.ReadVarint64(true) == -9876543210123L, "bb_varint");
+        Check(r.ReadBit() && !r.ReadBit() && r.ReadBit(), "bb_bits");
+
+        ByteBuffer bb = ByteBuffer.Alloc(16);
+        try {
+            bb.WriteU32(0xCAFEBABEL);
+            bb.WriteU64(0x0102030405060708L);
+            bb.WriteF64(-128.0625);
+            Check(bb.ReadU32() == 0xCAFEBABEL && bb.ReadU64() == 0x0102030405060708L && bb.ReadF64() == -128.0625, "bytebuf");
+        } finally {
+            bb.Free();
+        }
+        Console.WriteLine("BINARY:OK");
+    }
+
+    static void TestParseAndStr() {
+        int iv = 0;
+        Check(Int32.TryParse("-2147483648", out iv) && iv == -2147483648, "i32_min");
+        Check(Int32.TryParse("+2147483647", out iv) && iv == 2147483647, "i32_max");
+        Check(!Int32.TryParse("2147483648", out iv), "i32_ovf");
+        long lv = 0L;
+        Check(Int64.TryParse("  -9223372036854775808 ", out lv) && lv == long.MinValue, "i64_min");
+        Check(Int64.TryParse("+9007199254740991", out lv) && lv == 9007199254740991L, "i64_pos");
+
+        double dv = 0.0;
+        Check(Double.TryParse("3.14159265", out dv) && Math.Abs(dv - 3.14159265) < 1e-12, "f64_pi");
+        Check(Double.TryParse("-0.0", out dv) && NativeMemory.AsI64(dv) < 0L, "f64_negzero");
+        Check(Double.TryParse("1.25e-18", out dv) && Math.Abs(dv - 1.25e-18) < 1e-30, "f64_exp");
+        Check(Double.TryParse("1.7976931348623157e308", out dv) && dv > 1e307, "f64_huge");
+        Check(!Double.TryParse("12.3.4", out dv), "f64_bad");
+
+        Check("a\\b\\c\\d".Replace("\\", "/") == "a/b/c/d", "rep_1to1");
+        Check("foo_old_bar_old_baz".Replace("old", "new") == "foo_new_bar_new_baz", "rep_eq");
+        Check("x_a_y_a".Replace("a", "long") == "x_long_y_long", "rep_grow");
+
+        StringBuilder sb = new StringBuilder();
+        sb.Append(0.0);
+        sb.Append(",");
+        sb.Append(-0.0);
+        sb.Append(",");
+        sb.Append(42.0);
+        sb.Append(",");
+        sb.Append(-12.375);
+        Check(sb.ToString() == "0,-0,42,-12.375", "sb_f64:" + sb.ToString());
+        Console.WriteLine("PARSE_STR:OK");
+    }
+
+    static void TestCollections() {
+        Stack<int> st = new Stack<int>(4);
+        for (int i = 1; i <= 10; i = i + 1) { st.Push(i * 10); }
+        int sum = 0;
+        int first = 0;
+        foreach (int x in st) {
+            if (first == 0) { first = x; }
+            sum = sum + x;
+        }
+        Check(first == 100 && sum == 550 && st.Contains(40) && !st.Contains(99), "stack_foreach");
+        int popped = 0;
+        Check(st.TryPop(out popped) && popped == 100 && st.Count() == 9, "stack_pop");
+        bool modCaught = false;
+        try {
+            foreach (int x in st) { st.Push(999); }
+        } catch (InvalidOperationException e) {
+            modCaught = true;
+        }
+        Check(modCaught, "stack_mod_guard");
+
+        Stack<MsgSlot> ms = new Stack<MsgSlot>();
+        MsgSlot s1 = new MsgSlot(); s1.Id = 1; s1.Tag = "alpha_" + "1";
+        MsgSlot s2 = new MsgSlot(); s2.Id = 2; s2.Tag = "beta_" + "2";
+        ms.Push(s1); ms.Push(s2);
+        Check(ms.Pop().Tag == "beta_2", "stack_arc_pop");
+        ms.Clear();
+        Check(ms.IsEmpty(), "stack_arc_clear");
+
+        PriorityQueue<string, int> pq = new PriorityQueue<string, int>(4);
+        pq.Enqueue("p30_" + "x", 30);
+        pq.Enqueue("p10_" + "y", 10);
+        pq.Enqueue("p20_" + "z", 20);
+        pq.Enqueue("p05_" + "w", 5);
+        string e0 = ""; int p0 = 0;
+        Check(pq.TryDequeue(out e0, out p0) && e0 == "p05_w" && p0 == 5, "pq_0");
+        Check(pq.Dequeue() == "p10_y" && pq.Dequeue() == "p20_z", "pq_12");
+        pq.Clear();
+        Check(pq.IsEmpty(), "pq_clear");
+        Console.WriteLine("COLLECTIONS:OK");
+    }
+
+    static void TestLinalgAndPath() {
+        Quaternion q = Quaternion.Normalize(new Quaternion(0.1f, -0.2f, 0.3f, 0.9f));
+        Vector3 v = new Vector3(1.5f, -2.0f, 0.75f);
+        Vector3 vr1 = Quaternion.Rotate(v, q);
+        Vector3 vr2 = Matrix4x4.Transform(v, q.ToMatrix());
+        Check(Math.Abs((double)(vr1.X - vr2.X)) < 1e-5 &&
+              Math.Abs((double)(vr1.Y - vr2.Y)) < 1e-5 &&
+              Math.Abs((double)(vr1.Z - vr2.Z)) < 1e-5, "quat_mat_match");
+        Vector3 zNorm = Vector3.Normalize(new Vector3(0.0f, 0.0f, 0.0f));
+        Check(zNorm.X == 0.0f && zNorm.Y == 0.0f && zNorm.Z == 0.0f, "vec_zero_norm");
+
+        string p = Path.Combine("/usr/local", "src/MirLowerer.Foreach.zan");
+        Check(p == "/usr/local/src/MirLowerer.Foreach.zan", "path_combine");
+        Check(Path.GetExtension(p) == ".zan", "path_ext");
+        Check(Path.GetFileNameWithoutExtension(p) == "MirLowerer.Foreach", "path_stem");
+        Check(Path.GetExtension("/a.dir/Makefile") == "" && !Path.HasExtension("/a.dir/Makefile"), "path_noext");
+        Check(Path.HasExtension(p) && Path.ChangeExtension(p, ".ll") == "/usr/local/src/MirLowerer.Foreach.ll", "path_chg");
+        Console.WriteLine("LINALG_PATH:OK");
+    }
+
+    public static void Main() {
+        Program.TestHex();
+        Program.TestBinary();
+        Program.TestParseAndStr();
+        Program.TestCollections();
+        Program.TestLinalgAndPath();
+    }
+}

@@ -12,85 +12,142 @@ namespace System.Collections.Concurrent;
 public class ConcurrentQueue<T> : IDisposable, IEnumerable<T> {
     public Queue<T> inner;
     private T defaultVal;
+    private int gate;
     private bool disposed;
 
     public ConcurrentQueue() {
         this.inner = new Queue<T>();
+        this.gate = 0;
         this.disposed = false;
     }
 
-
-    public void Dispose() {
-        lock (this) {
-            if (this.disposed) { return; }
-            this.disposed = true;
-            if (this.inner != null) {
-                this.inner.Clear();
-                this.inner = null;
+    [NoInline]
+    private void LockContended() {
+        int spins = 0;
+        while (true) {
+            while (Atomic.Load(ref this.gate, MemoryOrder.Relaxed) != 0) {
+                if (spins < 64) {
+                    Atomic.Pause();
+                    spins = spins + 1;
+                } else {
+                    Thread.Sleep(0);
+                }
+            }
+            if (Atomic.CompareExchangeBool(ref this.gate, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
             }
         }
+    }
+
+    [AlwaysInline]
+    private void EnterLock() {
+        if (!Atomic.CompareExchangeBool(ref this.gate, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            this.LockContended();
+        }
+    }
+
+    [AlwaysInline]
+    private void ExitLock() {
+        Atomic.Store(ref this.gate, 0, MemoryOrder.Release);
+    }
+
+    public void Dispose() {
+        this.EnterLock();
+        if (this.disposed) {
+            this.ExitLock();
+            return;
+        }
+        this.disposed = true;
+        Queue<T> q = this.inner;
+        this.inner = null;
+        if (q != null) {
+            q.Clear();
+        }
+        this.ExitLock();
     }
 
     // 将项追加到队尾。
+    [AlwaysInline]
     public void Enqueue(T item) {
-        lock (this) {
-            if (this.disposed || this.inner == null) { return; }
-            this.inner.Enqueue(item);
+        this.EnterLock();
+        Queue<T> q = this.inner;
+        if (!this.disposed && q != null) {
+            q.Enqueue(item);
         }
+        this.ExitLock();
     }
 
     // 尝试从队首移除并获取项。若队列为空则返回 false。
+    [AlwaysInline]
     public bool TryDequeue(out T result) {
-        lock (this) {
-            if (this.disposed || this.inner == null) {
-                result = this.defaultVal;
-                return false;
-            }
-            return this.inner.TryDequeue(out result);
+        this.EnterLock();
+        Queue<T> q = this.inner;
+        if (this.disposed || q == null) {
+            this.ExitLock();
+            result = this.defaultVal;
+            return false;
         }
+        bool ok = q.TryDequeue(out result);
+        this.ExitLock();
+        return ok;
     }
 
     // 尝试查看队首项但不移除。若队列为空则返回 false。
+    [AlwaysInline]
     public bool TryPeek(out T result) {
-        lock (this) {
-            if (this.disposed || this.inner == null) {
-                result = this.defaultVal;
-                return false;
-            }
-            return this.inner.TryPeek(out result);
+        this.EnterLock();
+        Queue<T> q = this.inner;
+        if (this.disposed || q == null) {
+            this.ExitLock();
+            result = this.defaultVal;
+            return false;
         }
+        bool ok = q.TryPeek(out result);
+        this.ExitLock();
+        return ok;
     }
 
     // 队列中的当前元素数量。
+    [AlwaysInline]
     public int Count() {
-        lock (this) {
-            if (this.disposed || this.inner == null) { return 0; }
-            return this.inner.Count();
-        }
+        this.EnterLock();
+        Queue<T> q = this.inner;
+        int n = (this.disposed || q == null) ? 0 : q.Count();
+        this.ExitLock();
+        return n;
     }
 
     // 队列是否为空。
+    [AlwaysInline]
     public bool IsEmpty() {
-        lock (this) {
-            if (this.disposed || this.inner == null) { return true; }
-            return this.inner.IsEmpty();
-        }
+        this.EnterLock();
+        Queue<T> q = this.inner;
+        bool empty = (this.disposed || q == null) ? true : q.IsEmpty();
+        this.ExitLock();
+        return empty;
     }
 
     // 清空队列中所有元素。
     public void Clear() {
-        lock (this) {
-            if (this.disposed || this.inner == null) { return; }
-            this.inner.Clear();
+        this.EnterLock();
+        Queue<T> q = this.inner;
+        if (!this.disposed && q != null) {
+            q.Clear();
         }
+        this.ExitLock();
     }
 
     // 将队列当前快照复制为数组。
     public T[] ToArray() {
-        lock (this) {
-            if (this.disposed || this.inner == null) { return new T[0]; }
-            return this.inner.ToArray();
+        this.EnterLock();
+        Queue<T> q = this.inner;
+        if (this.disposed || q == null) {
+            this.ExitLock();
+            return new T[0];
         }
+        T[] snap = q.ToArray();
+        this.ExitLock();
+        return snap;
     }
 
     // 创建一个遍历当前快照的枚举器（锁内复制一次，foreach 降级入口）。

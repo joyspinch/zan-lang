@@ -6,6 +6,7 @@ namespace System.Platform;
 #if !WINDOWS
 // POSIX (Linux / macOS / WASI) 平台原生 UTF-32 (4 字节 wchar_t) 文本封送实现。
 public class PosixTextMarshaler : IPlatformTextMarshaler {
+    [AlwaysInline]
     public int CharSize() {
         return 4;
     }
@@ -13,20 +14,51 @@ public class PosixTextMarshaler : IPlatformTextMarshaler {
     public nint StringToWide(string s) {
         if (s == null) { return 0; }
         int len = s.Length;
+        if (len == 0) {
+            nint z = NativeMemory.Alloc(4);
+            if (z != 0) { NativeMemory.WriteUnaligned<int>(z, 0); }
+            return z;
+        }
+        nint sp = (nint)s;
+        if (len <= 536870896 && NativeMemory.IsAscii(sp, len)) {
+            nint dstAscii = NativeMemory.Alloc((len + 1) * 4);
+            if (dstAscii == 0) { return 0; }
+            int ai = 0;
+            while (ai + 4 <= len) {
+                uint b4 = NativeMemory.ReadUnaligned<uint>(sp + (nint)ai);
+                ulong lo2 = (ulong)(b4 & 0xFFU) | ((ulong)((b4 >> 8) & 0xFFU) << 32);
+                ulong hi2 = (ulong)((b4 >> 16) & 0xFFU) | ((ulong)(b4 >> 24) << 32);
+                NativeMemory.WriteUnaligned<ulong>(dstAscii + (nint)((long)ai * 4L), lo2);
+                NativeMemory.WriteUnaligned<ulong>(dstAscii + (nint)((long)(ai + 2) * 4L), hi2);
+                ai = ai + 4;
+            }
+            while (ai < len) {
+                NativeMemory.WriteUnaligned<int>(dstAscii + (nint)((long)ai * 4L), (int)NativeMemory.At<byte>(sp, (long)ai));
+                ai = ai + 1;
+            }
+            NativeMemory.WriteUnaligned<int>(dstAscii + (nint)((long)len * 4L), 0);
+            return dstAscii;
+        }
+
         int count = 0;
         int i = 0;
         while (i < len) {
-            int b0 = s[i] & 255;
+            int b0 = (int)NativeMemory.At<byte>(sp, (long)i);
             if (b0 < 128) {
                 count = count + 1;
                 i = i + 1;
-            } else if ((b0 & 224) == 192 && i + 1 < len && ((s[i + 1] & 192) == 128)) {
+            } else if ((b0 & 224) == 192 && i + 1 < len && (((int)NativeMemory.At<byte>(sp, (long)(i + 1)) & 192) == 128)) {
                 count = count + 1;
                 i = i + 2;
-            } else if ((b0 & 240) == 224 && i + 2 < len && ((s[i + 1] & 192) == 128) && ((s[i + 2] & 192) == 128)) {
+            } else if ((b0 & 240) == 224 && i + 2 < len &&
+                       (((int)NativeMemory.At<byte>(sp, (long)(i + 1)) & 192) == 128) &&
+                       (((int)NativeMemory.At<byte>(sp, (long)(i + 2)) & 192) == 128)) {
                 count = count + 1;
                 i = i + 3;
-            } else if ((b0 & 248) == 240 && i + 3 < len && ((s[i + 1] & 192) == 128) && ((s[i + 2] & 192) == 128) && ((s[i + 3] & 192) == 128)) {
+            } else if ((b0 & 248) == 240 && i + 3 < len &&
+                       (((int)NativeMemory.At<byte>(sp, (long)(i + 1)) & 192) == 128) &&
+                       (((int)NativeMemory.At<byte>(sp, (long)(i + 2)) & 192) == 128) &&
+                       (((int)NativeMemory.At<byte>(sp, (long)(i + 3)) & 192) == 128)) {
                 count = count + 1;
                 i = i + 4;
             } else {
@@ -39,49 +71,130 @@ public class PosixTextMarshaler : IPlatformTextMarshaler {
         if (bytesL <= 0L || bytesL > 2147483591L) { return 0; }
         nint dst = NativeMemory.Alloc((int)bytesL);
         if (dst == 0) { return 0; }
-        Span<int> sp = new Span<int>(dst, count + 1);
         int idx = 0;
         i = 0;
         while (i < len) {
-            int b0 = s[i] & 255;
+            int b0 = (int)NativeMemory.At<byte>(sp, (long)i);
             if (b0 < 128) {
-                sp[idx] = b0;
+                NativeMemory.WriteUnaligned<int>(dst + (nint)((long)idx * 4L), b0);
                 idx = idx + 1;
                 i = i + 1;
-            } else if ((b0 & 224) == 192 && i + 1 < len && ((s[i + 1] & 192) == 128)) {
-                int cp = ((b0 & 31) * 64) | (s[i + 1] & 63);
-                sp[idx] = cp >= 128 ? cp : 65533;
+            } else if ((b0 & 224) == 192 && i + 1 < len) {
+                int b1 = (int)NativeMemory.At<byte>(sp, (long)(i + 1));
+                if ((b1 & 192) == 128) {
+                    int cp = ((b0 & 31) << 6) | (b1 & 63);
+                    NativeMemory.WriteUnaligned<int>(dst + (nint)((long)idx * 4L), cp >= 128 ? cp : 65533);
+                    idx = idx + 1;
+                    i = i + 2;
+                    continue;
+                }
+                NativeMemory.WriteUnaligned<int>(dst + (nint)((long)idx * 4L), 65533);
                 idx = idx + 1;
-                i = i + 2;
-            } else if ((b0 & 240) == 224 && i + 2 < len && ((s[i + 1] & 192) == 128) && ((s[i + 2] & 192) == 128)) {
-                int cp = ((b0 & 15) * 4096) | ((s[i + 1] & 63) * 64) | (s[i + 2] & 63);
-                sp[idx] = (cp >= 2048 && !(cp >= 55296 && cp <= 57343)) ? cp : 65533;
+                i = i + 1;
+            } else if ((b0 & 240) == 224 && i + 2 < len) {
+                int b1 = (int)NativeMemory.At<byte>(sp, (long)(i + 1));
+                int b2 = (int)NativeMemory.At<byte>(sp, (long)(i + 2));
+                if ((b1 & 192) == 128 && (b2 & 192) == 128) {
+                    int cp = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63);
+                    NativeMemory.WriteUnaligned<int>(dst + (nint)((long)idx * 4L), (cp >= 2048 && !(cp >= 55296 && cp <= 57343)) ? cp : 65533);
+                    idx = idx + 1;
+                    i = i + 3;
+                    continue;
+                }
+                NativeMemory.WriteUnaligned<int>(dst + (nint)((long)idx * 4L), 65533);
                 idx = idx + 1;
-                i = i + 3;
-            } else if ((b0 & 248) == 240 && i + 3 < len && ((s[i + 1] & 192) == 128) && ((s[i + 2] & 192) == 128) && ((s[i + 3] & 192) == 128)) {
-                int cp = ((b0 & 7) * 262144) | ((s[i + 1] & 63) * 4096) | ((s[i + 2] & 63) * 64) | (s[i + 3] & 63);
-                sp[idx] = (cp >= 65536 && cp <= 1114111) ? cp : 65533;
+                i = i + 1;
+            } else if ((b0 & 248) == 240 && i + 3 < len) {
+                int b1 = (int)NativeMemory.At<byte>(sp, (long)(i + 1));
+                int b2 = (int)NativeMemory.At<byte>(sp, (long)(i + 2));
+                int b3 = (int)NativeMemory.At<byte>(sp, (long)(i + 3));
+                if ((b1 & 192) == 128 && (b2 & 192) == 128 && (b3 & 192) == 128) {
+                    int cp = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63);
+                    NativeMemory.WriteUnaligned<int>(dst + (nint)((long)idx * 4L), (cp >= 65536 && cp <= 1114111) ? cp : 65533);
+                    idx = idx + 1;
+                    i = i + 4;
+                    continue;
+                }
+                NativeMemory.WriteUnaligned<int>(dst + (nint)((long)idx * 4L), 65533);
                 idx = idx + 1;
-                i = i + 4;
+                i = i + 1;
             } else {
-                sp[idx] = 65533; // 0xFFFD replacement character
+                NativeMemory.WriteUnaligned<int>(dst + (nint)((long)idx * 4L), 65533);
                 idx = idx + 1;
                 i = i + 1;
             }
         }
-        sp[count] = 0;
+        NativeMemory.WriteUnaligned<int>(dst + (nint)((long)count * 4L), 0);
         return dst;
     }
 
     public string WideToString(nint p) {
         if (p == 0) { return ""; }
-        int count = this.WideLength(p);
+        int count = 0;
+        uint orMask = 0U;
+        if (((ulong)p & 3UL) == 0UL) {
+            if (((ulong)p & 7UL) != 0UL) {
+                int c0 = NativeMemory.Read<int>(p);
+                if (c0 == 0) { return ""; }
+                orMask = (uint)c0;
+                count = 1;
+            }
+            while (count + 4 <= 536870911) {
+                nint cur = p + (nint)((long)count * 4L);
+                ulong w0 = NativeMemory.Read<ulong>(cur);
+                uint a0 = (uint)w0;
+                if (a0 == 0U) { break; }
+                uint a1 = (uint)(w0 >> 32);
+                if (a1 == 0U) { orMask = orMask | a0; count = count + 1; break; }
+                ulong w1 = NativeMemory.Read<ulong>(cur + (nint)8);
+                uint a2 = (uint)w1;
+                if (a2 == 0U) { orMask = orMask | a0 | a1; count = count + 2; break; }
+                uint a3 = (uint)(w1 >> 32);
+                if (a3 == 0U) { orMask = orMask | a0 | a1 | a2; count = count + 3; break; }
+                orMask = orMask | a0 | a1 | a2 | a3;
+                count = count + 4;
+            }
+        }
+        while (count < 536870911) {
+            int cp = NativeMemory.ReadUnaligned<int>(p + (nint)((long)count * 4L));
+            if (cp == 0) { break; }
+            orMask = orMask | (uint)cp;
+            count = count + 1;
+        }
         if (count <= 0) { return ""; }
-        Span<int> sp = new Span<int>(p, count);
+
+        if (orMask <= 127U) {
+#if ZAN_SPAN_BYTE_PTR
+            string outAscii = ZanCoreRt.StrAlloc((long)count);
+            nint dstA = (nint)outAscii;
+            int k = 0;
+            while (k + 4 <= count) {
+                nint src = p + (nint)((long)k * 4L);
+                uint c0 = (uint)NativeMemory.ReadUnaligned<int>(src);
+                uint c1 = (uint)NativeMemory.ReadUnaligned<int>(src + (nint)4);
+                uint c2 = (uint)NativeMemory.ReadUnaligned<int>(src + (nint)8);
+                uint c3 = (uint)NativeMemory.ReadUnaligned<int>(src + (nint)12);
+                uint packed = (c0 & 0xFFU) | ((c1 & 0xFFU) << 8) | ((c2 & 0xFFU) << 16) | ((c3 & 0xFFU) << 24);
+                NativeMemory.WriteUnaligned<uint>(dstA + (nint)k, packed);
+                k = k + 4;
+            }
+            while (k < count) {
+                NativeMemory.At<byte>(dstA, (long)k) = (byte)NativeMemory.ReadUnaligned<int>(p + (nint)((long)k * 4L));
+                k = k + 1;
+            }
+            return outAscii;
+#else
+            byte[] abuf = new byte[count];
+            for (int k = 0; k < count; k = k + 1) {
+                abuf[k] = (byte)NativeMemory.ReadUnaligned<int>(p + (nint)((long)k * 4L));
+            }
+            return abuf.ToStr(0, count);
+#endif
+        }
 
         long byteCountL = 0L;
         for (int k = 0; k < count; k = k + 1) {
-            int cp = sp[k];
+            int cp = NativeMemory.ReadUnaligned<int>(p + (nint)((long)k * 4L));
             if (cp < 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343)) {
                 cp = 65533;
             }
@@ -98,10 +211,41 @@ public class PosixTextMarshaler : IPlatformTextMarshaler {
         if (byteCountL <= 0L || byteCountL > 2147483591L) { return ""; }
         int byteCount = (int)byteCountL;
 
+#if ZAN_SPAN_BYTE_PTR
+        string outStr = ZanCoreRt.StrAlloc((long)byteCount);
+        nint dst = (nint)outStr;
+        long outIdx = 0L;
+        for (int k = 0; k < count; k = k + 1) {
+            int cp = NativeMemory.ReadUnaligned<int>(p + (nint)((long)k * 4L));
+            if (cp < 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343)) {
+                cp = 65533;
+            }
+            if (cp <= 127) {
+                NativeMemory.At<byte>(dst, outIdx) = (byte)cp;
+                outIdx = outIdx + 1L;
+            } else if (cp <= 2047) {
+                NativeMemory.At<byte>(dst, outIdx) = (byte)(192 | (cp >> 6));
+                NativeMemory.At<byte>(dst, outIdx + 1L) = (byte)(128 | (cp & 63));
+                outIdx = outIdx + 2L;
+            } else if (cp <= 65535) {
+                NativeMemory.At<byte>(dst, outIdx) = (byte)(224 | (cp >> 12));
+                NativeMemory.At<byte>(dst, outIdx + 1L) = (byte)(128 | ((cp >> 6) & 63));
+                NativeMemory.At<byte>(dst, outIdx + 2L) = (byte)(128 | (cp & 63));
+                outIdx = outIdx + 3L;
+            } else {
+                NativeMemory.At<byte>(dst, outIdx) = (byte)(240 | (cp >> 18));
+                NativeMemory.At<byte>(dst, outIdx + 1L) = (byte)(128 | ((cp >> 12) & 63));
+                NativeMemory.At<byte>(dst, outIdx + 2L) = (byte)(128 | ((cp >> 6) & 63));
+                NativeMemory.At<byte>(dst, outIdx + 3L) = (byte)(128 | (cp & 63));
+                outIdx = outIdx + 4L;
+            }
+        }
+        return outStr;
+#else
         byte[] buf = new byte[byteCount];
         int outIdx = 0;
         for (int k = 0; k < count; k = k + 1) {
-            int cp = sp[k];
+            int cp = NativeMemory.ReadUnaligned<int>(p + (nint)((long)k * 4L));
             if (cp < 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343)) {
                 cp = 65533;
             }
@@ -109,34 +253,52 @@ public class PosixTextMarshaler : IPlatformTextMarshaler {
                 buf[outIdx] = (byte)cp;
                 outIdx = outIdx + 1;
             } else if (cp <= 2047) {
-                buf[outIdx] = (byte)(192 | (cp / 64));
+                buf[outIdx] = (byte)(192 | (cp >> 6));
                 buf[outIdx + 1] = (byte)(128 | (cp & 63));
                 outIdx = outIdx + 2;
             } else if (cp <= 65535) {
-                buf[outIdx] = (byte)(224 | (cp / 4096));
-                buf[outIdx + 1] = (byte)(128 | ((cp / 64) & 63));
+                buf[outIdx] = (byte)(224 | (cp >> 12));
+                buf[outIdx + 1] = (byte)(128 | ((cp >> 6) & 63));
                 buf[outIdx + 2] = (byte)(128 | (cp & 63));
                 outIdx = outIdx + 3;
             } else {
-                buf[outIdx] = (byte)(240 | (cp / 262144));
-                buf[outIdx + 1] = (byte)(128 | ((cp / 4096) & 63));
-                buf[outIdx + 2] = (byte)(128 | ((cp / 64) & 63));
+                buf[outIdx] = (byte)(240 | (cp >> 18));
+                buf[outIdx + 1] = (byte)(128 | ((cp >> 12) & 63));
+                buf[outIdx + 2] = (byte)(128 | ((cp >> 6) & 63));
                 buf[outIdx + 3] = (byte)(128 | (cp & 63));
                 outIdx = outIdx + 4;
             }
         }
         return buf.ToStr(0, byteCount);
+#endif
     }
 
     public int WideLength(nint p) {
         if (p == 0) { return 0; }
         int n = 0;
-        while (n < 536870911 && new Span<int>(p + (nint)((long)n * 4L), 1)[0] != 0) {
+        if (((ulong)p & 3UL) == 0UL) {
+            if (((ulong)p & 7UL) != 0UL) {
+                if (NativeMemory.Read<int>(p) == 0) { return 0; }
+                n = 1;
+            }
+            while (n + 4 <= 536870911) {
+                nint cur = p + (nint)((long)n * 4L);
+                ulong w0 = NativeMemory.Read<ulong>(cur);
+                if ((uint)w0 == 0U) { return n; }
+                if ((uint)(w0 >> 32) == 0U) { return n + 1; }
+                ulong w1 = NativeMemory.Read<ulong>(cur + (nint)8);
+                if ((uint)w1 == 0U) { return n + 2; }
+                if ((uint)(w1 >> 32) == 0U) { return n + 3; }
+                n = n + 4;
+            }
+        }
+        while (n < 536870911 && NativeMemory.ReadUnaligned<int>(p + (nint)((long)n * 4L)) != 0) {
             n = n + 1;
         }
         return n;
     }
 
+    [AlwaysInline]
     public void Free(nint p) {
         if (p != 0) {
             NativeMemory.Free(p);

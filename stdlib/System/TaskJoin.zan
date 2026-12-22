@@ -4,13 +4,16 @@ using System.Threading;
 namespace System;
 
 // 扇出汇合：Task.WhenAll / Task.WhenAny 的标准库实现（parser 将接收者 Task 改写为 TaskJoin）。
-// 快路径通过 Task.JoinNew/JoinBind/JoinWaitOwned 事件驱动唤醒；不可用时退回 Poll 轮询。
+// 已正常完成任务走零帧分配同步快路径；含运行中或已故障任务时走 Task.JoinNew/JoinBind/JoinWaitOwned 事件驱动唤醒与异常传播。
 public class TaskJoin {
     // 轮询退避上限（毫秒）——仅 Poll 回退路径使用。
     public static int MAX_BACKOFF = 4;
 
     // Poll 回退路径先用 Task.Yield 轮询的圈数上限；耗尽后改用 Delay 指数退避。
     public static int YIELD_SPINS = 8;
+
+    [DllImport("crt", EntryPoint = "zan_task_status")]
+    private static extern int zan_task_status(ulong token);
 
     // 登记期间持有 entry。同步登记不会在循环回边让出后被取消。
     private static long BindJoin(List<long> handles, int n, int any) {
@@ -27,11 +30,24 @@ public class TaskJoin {
         return entry;
     }
 
-    // 挂起直到 handles 全部完成并返回句柄数；空列表立即返回 0。
-    public static async int WhenAll(List<long> handles) {
-        if (handles == null) { return 0; }
+    // 挂起直到 handles 全部完成并返回句柄数；空列表或全部正常完成时零协程帧分配立即返回。
+    [AlwaysInline]
+    public static Task<int> WhenAll(List<long> handles) {
+        if (handles == null) { return Task.FromResult(0); }
         int n = handles.Count;
-        if (n == 0) { return 0; }
+        if (n == 0) { return Task.FromResult(0); }
+        bool allOk = true;
+        for (int i = 0; i < n; i = i + 1) {
+            if (TaskJoin.zan_task_status((ulong)handles[i]) != 1) {
+                allOk = false;
+                break;
+            }
+        }
+        if (allOk) { return Task.FromResult<int>(n); }
+        return TaskJoin.WhenAllSlow(handles, n);
+    }
+
+    private static async Task<int> WhenAllSlow(List<long> handles, int n) {
         long entry = TaskJoin.BindJoin(handles, n, 0);
         if (entry == 0) { return await TaskJoin.WhenAllPoll(handles); }
         int r = await Task.JoinWaitOwned(entry);
@@ -40,10 +56,21 @@ public class TaskJoin {
     }
 
     // 挂起直到 handles 中任一句柄完成并返回最小已完成下标；空列表返回 -1。
-    public static async int WhenAny(List<long> handles) {
-        if (handles == null) { return -1; }
+    // 若最小已完成句柄正常完成（status == 1），零协程帧分配直接返回；若故障（status == 2），走 Join 慢路径传播原异常。
+    [AlwaysInline]
+    public static Task<int> WhenAny(List<long> handles) {
+        if (handles == null) { return Task.FromResult(-1); }
         int n = handles.Count;
-        if (n == 0) { return -1; }
+        if (n == 0) { return Task.FromResult(-1); }
+        for (int i = 0; i < n; i = i + 1) {
+            int st = TaskJoin.zan_task_status((ulong)handles[i]);
+            if (st == 1) { return Task.FromResult<int>(i); }
+            if (st == 2) { break; }
+        }
+        return TaskJoin.WhenAnySlow(handles, n);
+    }
+
+    private static async Task<int> WhenAnySlow(List<long> handles, int n) {
         long entry = TaskJoin.BindJoin(handles, n, 1);
         if (entry == 0) { return await TaskJoin.WhenAnyPoll(handles); }
         int r = await Task.JoinWaitOwned(entry);
@@ -105,7 +132,8 @@ public class TaskJoin {
     // 协作式请求取消每个句柄（已完成句柄无副作用）。
     public static void CancelAll(List<long> handles) {
         if (handles == null) { return; }
-        for (int i = 0; i < handles.Count; i = i + 1) {
+        int n = handles.Count;
+        for (int i = 0; i < n; i = i + 1) {
             Task.Cancel(handles[i]);
         }
     }
@@ -114,7 +142,8 @@ public class TaskJoin {
     public static int DoneCount(List<long> handles) {
         if (handles == null) { return 0; }
         int done = 0;
-        for (int i = 0; i < handles.Count; i = i + 1) {
+        int n = handles.Count;
+        for (int i = 0; i < n; i = i + 1) {
             if (Task.IsDone(handles[i]) != 0) { done = done + 1; }
         }
         return done;
@@ -163,7 +192,7 @@ public class TaskJoin {
                     return false;
                 }
             }
-            List<long> waitBoth = new List<long>();
+            List<long> waitBoth = new List<long>(2);
             waitBoth.Add(handle);
             waitBoth.Add(timerH);
             int winner = await TaskJoin.WhenAnyPoll(waitBoth);

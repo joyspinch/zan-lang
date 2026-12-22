@@ -27,6 +27,7 @@ static partial class IoSched {
 
     const uint ZAN_CO_FRAME_MAGIC = 0x5A434F46U; // "ZCOF"
     const uint PFX_TRACKED = 0x80000000U;
+    const uint PFX_COLIVE = 0x40000000U;
     const uint PFX_CLASS_MASK = 0xFFU;
     const long CO_HDR_DONE = 20L;
     const long CO_HDR_CANCEL = 92L;
@@ -639,7 +640,13 @@ static partial class IoSched {
             CoNotify();
             return;
         }
-        if (Atomic.LoadAt<int>(w + (nint)WK_LIFO_FULL, MemoryOrder.Acquire) == 0) {
+        bool shareTracked = s_coWorkers > 1 &&
+            (Atomic.Load(ref s_coSearching, MemoryOrder.Relaxed) > 0 ||
+             Atomic.Load(ref s_coParked, MemoryOrder.Relaxed) > 0) &&
+            (((ulong)frame) & 4095UL) >= 16UL &&
+            NativeMemory.AsRef<uint>(frame - (nint)PFX_SIZE + (nint)PFX_MAGIC) == ZAN_CO_FRAME_MAGIC &&
+            (NativeMemory.AsRef<uint>(frame - (nint)PFX_SIZE + (nint)PFX_CLASS) & PFX_TRACKED) != 0U;
+        if (!shareTracked && Atomic.LoadAt<int>(w + (nint)WK_LIFO_FULL, MemoryOrder.Acquire) == 0) {
             NativeMemory.AsRef<nint>((w) + (nint)(WK_LIFO_F)) = frame;
             NativeMemory.AsRef<nint>((w) + (nint)(WK_LIFO_S)) = step;
             Atomic.StoreAt<int>(w + (nint)WK_LIFO_FULL, 1, MemoryOrder.Release);
@@ -841,20 +848,23 @@ static partial class IoSched {
     [Export("__zan_co_frame_free")]
     public static void CoFrameFree(nint frame) {
         if (frame == (nint)0) return;
+        nint pfx = frame - (nint)PFX_SIZE;
+        bool inCoLive = NativeMemory.AsRef<uint>((pfx) + (nint)(PFX_MAGIC)) != ZAN_CO_FRAME_MAGIC ||
+                        (NativeMemory.AsRef<uint>((pfx) + (nint)(PFX_CLASS)) & PFX_COLIVE) != 0U;
         for (;;) {
             long s = Atomic.LoadAt<long>(frame + (nint)FH_SCHED, MemoryOrder.Acquire);
             if ((s & CO_DEAD) != 0L) return;
             if ((s & (CO_QUEUED | CO_RUNNING)) != 0L) {
                 if (Atomic.CompareExchangeBoolAt<long>(frame + (nint)FH_SCHED, s, s | CO_DEAD,
                                                        MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
-                    IoPlat.CoLiveDel(frame);
+                    if (inCoLive) IoPlat.CoLiveDel(frame);
                     return;
                 }
                 continue;
             }
             if (Atomic.CompareExchangeBoolAt<long>(frame + (nint)FH_SCHED, s, CO_DEAD,
                                                    MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
-                IoPlat.CoLiveDel(frame);
+                if (inCoLive) IoPlat.CoLiveDel(frame);
                 break;
             }
         }
@@ -902,28 +912,35 @@ static partial class IoSched {
     [Export("__zan_co_frame_free_fast")]
     public static void CoFrameFreeFast(nint frame) {
         if (frame == (nint)0) return;
+        nint pfx = frame - (nint)PFX_SIZE;
+        if (NativeMemory.AsRef<uint>((pfx) + (nint)(PFX_MAGIC)) != ZAN_CO_FRAME_MAGIC) {
+            IoPlat.CAbort();
+        }
+        uint cls = NativeMemory.AsRef<uint>((pfx) + (nint)(PFX_CLASS));
+        if ((cls & (PFX_TRACKED | PFX_COLIVE)) == 0U && NativeMemory.AsRef<long>(frame + (nint)FH_SCHED) == 0L) {
+            NativeMemory.AsRef<long>(frame + (nint)FH_SCHED) = CO_DEAD | CO_FAST_DEAD;
+            FrameRecycle(frame);
+            return;
+        }
+        bool inCoLive = (cls & PFX_COLIVE) != 0U;
         for (;;) {
             long s = Atomic.LoadAt<long>(frame + (nint)FH_SCHED, MemoryOrder.Acquire);
             if ((s & CO_DEAD) != 0L) return;
             if ((s & (CO_QUEUED | CO_RUNNING)) != 0L) {
                 if (Atomic.CompareExchangeBoolAt<long>(frame + (nint)FH_SCHED, s, s | CO_DEAD | CO_FAST_DEAD,
                                                        MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
-                    IoPlat.CoLiveDel(frame);
+                    if (inCoLive) IoPlat.CoLiveDel(frame);
                     return;
                 }
                 continue;
             }
             if (Atomic.CompareExchangeBoolAt<long>(frame + (nint)FH_SCHED, s, CO_DEAD | CO_FAST_DEAD,
                                                    MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
-                IoPlat.CoLiveDel(frame);
+                if (inCoLive) IoPlat.CoLiveDel(frame);
                 break;
             }
         }
-        nint pfx = frame - (nint)PFX_SIZE;
-        if (NativeMemory.AsRef<uint>((pfx) + (nint)(PFX_MAGIC)) != ZAN_CO_FRAME_MAGIC) {
-            IoPlat.CAbort();
-        }
-        uint cls = NativeMemory.AsRef<uint>((pfx) + (nint)(PFX_CLASS));
+        cls = NativeMemory.AsRef<uint>((pfx) + (nint)(PFX_CLASS));
         if ((cls & PFX_TRACKED) == 0U) {
             FrameRecycle(frame);
         } else {
@@ -1002,6 +1019,11 @@ static partial class IoSched {
     }
 
     // ---- External root awaiter wake/wait ----
+    [Export("zan_co_ext_wake")]
+    public static void CoExtWake(nint frame) {
+        ExtWake(frame);
+    }
+
     static void ExtWake(nint frame) {
         if (Atomic.Load(ref s_extWaiters, MemoryOrder.SeqCst) <= 0) return;
         if (Atomic.Load(ref s_extOverflow, MemoryOrder.SeqCst) <= 0) {

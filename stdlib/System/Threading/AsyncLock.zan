@@ -8,63 +8,103 @@ namespace System.Threading;
 // 的等待是**线程级阻塞**——等待方会把执行协程的 worker 线程一起钉死。
 // 一旦持锁协程在锁内 await（哪怕只是 Task.Yield），持有者被挂起、
 // 后续等待方却占着 worker 同步死等：worker 数量被锁外的同步等待吃光，
-// 调度器整体停摆（p3 探针在 S18 单线程驱动下可确定性复现：进程直接钉死）。
-// 更糟的是这类死锁无法靠"换个时间点重试"自愈，也不抛异常，只是静默挂起。
+// 调度器整体停摆。
 //
 // AsyncLock 的等待方**真正挂起在调度器上**（底层是运行时 Gate 的
 // zan_gate_park，事件驱动唤醒，无 Task.Delay 轮询、无辅助协程）：
 //   * 等待期间不占 worker 线程，其他协程照常推进；
-//   * 全部临界区都短到"只改几个字段"，锁对象自身只做轻量互斥，
-//     且**临界区内绝无 await**（这正是护栏要守的不变式）；
+//   * 临界区绝无 await，采用内联硬件原子 TTAS 自旋锁保护状态切换，
+//     运行时 AsyncGate 仅在真正发生竞争挂起时惰性创建；
 //   * 退出采用接力补发（baton passing）：解锁时唤醒一个等待者，
 //     被唤醒者若发现还有排队者，再替后面补发一次信号——既不会丢唤醒，
 //     也不会在并发入队窗口出现幽灵盈余。
 [ThreadSafe]
 public class AsyncLock : IDisposable {
-    // 运行时协程门：等待/通知全部由调度器事件驱动。
+    // 运行时协程门：等待/通知全部由调度器事件驱动（惰性按需实例化）。
     public AsyncGate gate;
     // 1 = 已持有；0 = 空闲。只在轻量临界区内读写。
     public int held;
     // 正在排队（含已被唤醒、尚未重新抢到的）等待者数量。
     public int waiters;
+    private int spinLock;
     private bool closed;
 
     public AsyncLock() {
-        this.gate = new AsyncGate();
+        this.gate = null;
         this.held = 0;
         this.waiters = 0;
+        this.spinLock = 0;
         this.closed = false;
+    }
+
+    [AlwaysInline]
+    private void EnterLock() {
+        if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            return;
+        }
+        this.EnterLockContended();
+    }
+
+    [NoInline]
+    private void EnterLockContended() {
+        int spins = 0;
+        while (true) {
+            while (Atomic.Load(ref this.spinLock, MemoryOrder.Relaxed) != 0) {
+                Atomic.Pause();
+                spins = spins + 1;
+                if (spins >= 64) {
+                    Thread.Sleep(0);
+                    spins = 0;
+                }
+            }
+            if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+        }
+    }
+
+    [AlwaysInline]
+    private void ExitLock() {
+        Atomic.Store(ref this.spinLock, 0, MemoryOrder.Release);
+    }
+
+    [NoInline]
+    private static void ThrowDisposed() {
+        throw new ObjectDisposedException("AsyncLock");
     }
 
     // 当前是否被持有（仅供诊断/测试观测，不参与正确性）。
     public bool IsHeld() {
-        lock (this) {
-            return this.held != 0;
-        }
+        this.EnterLock();
+        bool h = this.held != 0;
+        this.ExitLock();
+        return h;
     }
 
     // 当前排队的等待者数量（含刚被唤醒、尚未重新抢到的）。
     public int WaiterCount() {
-        lock (this) {
-            return this.waiters;
-        }
+        this.EnterLock();
+        int w = this.waiters;
+        this.ExitLock();
+        return w;
     }
 
     // 获取互斥访问。空闲且未取消时走同步零分配快路径直接返回 Task.CompletedTask；
     // 否则挂起等待，绝不占 worker 线程。默认感知当前协程作用域的隐式取消信号。
+    [AlwaysInline]
     public Task Enter() {
         if (!TaskTree.IsCurrentCancelled()) {
             AsyncGate wake = null;
             bool acquired = false;
-            lock (this) {
-                if (!this.closed && this.held == 0) {
-                    this.held = 1;
-                    acquired = true;
-                    if (this.waiters > 0) {
-                        wake = this.gate;
-                    }
+            this.EnterLock();
+            if (!this.closed && this.held == 0) {
+                this.held = 1;
+                acquired = true;
+                if (this.waiters > 0) {
+                    wake = this.gate;
                 }
             }
+            this.ExitLock();
             if (acquired) {
                 if (wake != null) {
                     wake.Signal();
@@ -78,21 +118,30 @@ public class AsyncLock : IDisposable {
     private async Task EnterSlow() {
         while (true) {
             TaskTree.ThrowIfCurrentCancelled();
+            AsyncGate g = null;
             AsyncGate wake = null;
             bool acquired = false;
-            lock (this) {
-                if (this.closed) {
-                    throw new ObjectDisposedException("AsyncLock");
+            bool wasClosed = false;
+            this.EnterLock();
+            if (this.closed) {
+                wasClosed = true;
+            } else if (this.held == 0) {
+                this.held = 1;
+                acquired = true;
+                if (this.waiters > 0) {
+                    wake = this.gate;
                 }
-                if (this.held == 0) {
-                    this.held = 1;
-                    acquired = true;
-                    if (this.waiters > 0) {
-                        wake = this.gate;
-                    }
-                } else {
-                    this.waiters = this.waiters + 1;
+            } else {
+                if (this.gate == null) {
+                    this.gate = new AsyncGate();
                 }
+                g = this.gate;
+                this.waiters = this.waiters + 1;
+            }
+            this.ExitLock();
+
+            if (wasClosed) {
+                AsyncLock.ThrowDisposed();
             }
             if (acquired) {
                 // 仍有排队者：接力补发一次信号，防 SignalAll 前后并发入队丢唤醒。
@@ -103,16 +152,16 @@ public class AsyncLock : IDisposable {
             }
             bool ok = false;
             try {
-                ok = await this.gate.Wait();
+                ok = g != null && await g.Wait();
             } finally {
-                lock (this) {
-                    if (this.waiters > 0) {
-                        this.waiters = this.waiters - 1;
-                    }
+                this.EnterLock();
+                if (this.waiters > 0) {
+                    this.waiters = this.waiters - 1;
                 }
+                this.ExitLock();
             }
             if (!ok) {
-                throw new ObjectDisposedException("AsyncLock");
+                AsyncLock.ThrowDisposed();
             }
         }
     }
@@ -123,17 +172,17 @@ public class AsyncLock : IDisposable {
             AsyncGate wake = null;
             bool acquired = false;
             bool closedNow = false;
-            lock (this) {
-                if (this.closed) {
-                    closedNow = true;
-                } else if (this.held == 0) {
-                    this.held = 1;
-                    acquired = true;
-                    if (this.waiters > 0) {
-                        wake = this.gate;
-                    }
+            this.EnterLock();
+            if (this.closed) {
+                closedNow = true;
+            } else if (this.held == 0) {
+                this.held = 1;
+                acquired = true;
+                if (this.waiters > 0) {
+                    wake = this.gate;
                 }
             }
+            this.ExitLock();
             if (acquired) {
                 if (wake != null) {
                     wake.Signal();
@@ -155,78 +204,98 @@ public class AsyncLock : IDisposable {
         long start = Stopwatch.GetTimestamp();
         while (true) {
             TaskTree.ThrowIfCurrentCancelled();
+            AsyncGate g = null;
             AsyncGate wake = null;
-            bool acquired = false;
-            lock (this) {
-                if (this.closed) {
-                    throw new ObjectDisposedException("AsyncLock");
+            int state = 0; // 0=park, 1=acquired, 2=timeout, 3=closed
+            this.EnterLock();
+            if (this.closed) {
+                state = 3;
+            } else if (this.held == 0) {
+                this.held = 1;
+                state = 1;
+                if (this.waiters > 0) {
+                    wake = this.gate;
                 }
-                if (this.held == 0) {
-                    this.held = 1;
-                    acquired = true;
-                    if (this.waiters > 0) {
-                        wake = this.gate;
-                    }
+            } else {
+                if (timeoutMs == 0) {
+                    state = 2;
                 } else {
-                    if (timeoutMs == 0) { return false; }
                     double elapsed = Stopwatch.GetElapsedTimeMilliseconds(start);
-                    if (elapsed >= (double)timeoutMs) { return false; }
-                    this.waiters = this.waiters + 1;
+                    if (elapsed >= (double)timeoutMs) {
+                        state = 2;
+                    } else {
+                        if (this.gate == null) {
+                            this.gate = new AsyncGate();
+                        }
+                        g = this.gate;
+                        this.waiters = this.waiters + 1;
+                    }
                 }
             }
-            if (acquired) {
+            this.ExitLock();
+
+            if (state == 3) {
+                AsyncLock.ThrowDisposed();
+            }
+            if (state == 1) {
                 if (wake != null) {
                     wake.Signal();
                 }
                 return true;
+            }
+            if (state == 2) {
+                return false;
             }
             double spent = Stopwatch.GetElapsedTimeMilliseconds(start);
             int remaining = timeoutMs - (int)spent;
             if (remaining < 1) { remaining = 1; }
             bool ok = false;
             try {
-                ok = await this.gate.Wait(remaining);
+                ok = g != null && await g.Wait(remaining);
             } finally {
-                lock (this) {
-                    if (this.waiters > 0) {
-                        this.waiters = this.waiters - 1;
-                    }
+                this.EnterLock();
+                if (this.waiters > 0) {
+                    this.waiters = this.waiters - 1;
                 }
+                this.ExitLock();
             }
             if (!ok) {
-                throw new ObjectDisposedException("AsyncLock");
+                AsyncLock.ThrowDisposed();
             }
         }
     }
 
     // 非阻塞尝试：空闲立即获取并返回 true；忙则返回 false（不挂起、不排队）。
+    [AlwaysInline]
     public bool TryEnter() {
-        lock (this) {
-            if (this.closed) {
-                throw new ObjectDisposedException("AsyncLock");
-            }
-            if (this.held == 0) {
-                this.held = 1;
-                return true;
-            }
-            return false;
+        bool wasClosed = false;
+        bool got = false;
+        this.EnterLock();
+        if (this.closed) {
+            wasClosed = true;
+        } else if (this.held == 0) {
+            this.held = 1;
+            got = true;
         }
+        this.ExitLock();
+        if (wasClosed) {
+            AsyncLock.ThrowDisposed();
+        }
+        return got;
     }
 
     // 释放互斥访问；有排队等待者时唤醒其中一个（接力由其继续）。
+    [AlwaysInline]
     public void Exit() {
         AsyncGate wake = null;
-        lock (this) {
-            if (this.closed) {
-                return;
-            }
-            if (this.held == 1) {
-                this.held = 0;
-                if (this.waiters > 0) {
-                    wake = this.gate;
-                }
+        this.EnterLock();
+        if (!this.closed && this.held == 1) {
+            this.held = 0;
+            if (this.waiters > 0) {
+                wake = this.gate;
             }
         }
+        this.ExitLock();
         if (wake != null) {
             wake.Signal();
         }
@@ -235,19 +304,22 @@ public class AsyncLock : IDisposable {
     // 关闭并释放底层运行时门；此后 Enter 立即抛 ObjectDisposedException。
     public void Close() {
         AsyncGate g = null;
-        lock (this) {
-            if (this.closed) {
-                return;
-            }
-            this.closed = true;
-            g = this.gate;
+        this.EnterLock();
+        if (this.closed) {
+            this.ExitLock();
+            return;
         }
+        this.closed = true;
+        g = this.gate;
+        this.gate = null;
+        this.ExitLock();
         if (g != null) {
             g.Close();
         }
     }
 
     // 实现 IDisposable 接口，与 Close 语义对齐。
+    [AlwaysInline]
     public void Dispose() {
         this.Close();
     }

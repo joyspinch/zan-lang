@@ -11,48 +11,68 @@ public class TaskCompletionSource<T> : IDisposable {
     Exception error;
     bool isCompleted;
     bool closed;
+    int spinLock;
+    int stateFlag; // 0: pending, 1: completed-ok, 2: faulted/canceled, 3: closed
+    Gate firstWaiter;
     List<Gate> waiters;
 
     public TaskCompletionSource() {
         this.isCompleted = false;
         this.closed = false;
         this.error = null;
-        this.waiters = new List<Gate>();
+        this.spinLock = 0;
+        this.stateFlag = 0;
+        this.firstWaiter = null;
+        this.waiters = null;
     }
 
-    // 任务是否已经完成（成功、失败或取消）。
-    public bool IsCompleted {
-        get {
-            lock (this) {
-                return this.isCompleted;
+    [AlwaysInline]
+    private void EnterSpin() {
+        if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            return;
+        }
+        this.EnterSpinContended();
+    }
+
+    [NoInline]
+    private void EnterSpinContended() {
+        int spins = 0;
+        while (true) {
+            if (Atomic.Load(ref this.spinLock, MemoryOrder.Relaxed) == 0 &&
+                Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+            spins += 1;
+            if (spins < 64) {
+                Atomic.Pause();
+            } else {
+                Thread.Sleep(0);
             }
         }
     }
 
-    private static async Task<T> CompletedValue(T value) {
-        return value;
+    [AlwaysInline]
+    private void ExitSpin() {
+        Atomic.Store(ref this.spinLock, 0, MemoryOrder.Release);
+    }
+
+    // 任务是否已经完成（成功、失败或取消）。
+    public bool IsCompleted {
+        [AlwaysInline]
+        get {
+            int st = Atomic.Load(ref this.stateFlag, MemoryOrder.Acquire);
+            return st == 1 || st == 2;
+        }
     }
 
     // 将底层操作转换为可 await 的 Task<T>。
-    // 快路径：若已完成且无异常，直接走零 await 快路径（复用永生单例或无锁完成帧），
-    // 免去异步状态机帧与 Gate 分配。
-    // 多等待者安全：每个等待者在锁下登记一把私有门，完成方持锁快照并清空
-    // 登记列表、解锁后逐个唤醒——旧实现全部等待者共用单门且完成只 Signal
-    // 一次，N 个挂起者只有一个被唤醒拿到结果，其余永久挂死；登记与挂起之间
-    // 的窗口由私有门的暂存信号语义兜住（唤醒后锁下重查完成标志）。
-    // TCS 已 Close 且未完成时抛异常（此前会永久挂死）。
+    // 快路径：若已完成且无异常，无锁 Acquire 读取并直调 Task.FromResult<T>，
+    // 免去 OS 监视器锁、异步状态机协程帧与 List<Gate> 分配。
     public Task<T> Task {
+        [AlwaysInline]
         get {
-            bool fastOk = false;
-            T fastVal = default;
-            lock (this) {
-                if (this.isCompleted && this.error == null) {
-                    fastOk = true;
-                    fastVal = this.result;
-                }
-            }
-            if (fastOk) {
-                return TaskCompletionSource<T>.CompletedValue(fastVal);
+            if (Atomic.Load(ref this.stateFlag, MemoryOrder.Acquire) == 1) {
+                return System.Task.FromResult<T>(this.result);
             }
             return this.WaitTaskAsync();
         }
@@ -62,53 +82,68 @@ public class TaskCompletionSource<T> : IDisposable {
         Gate mine = null;
         bool waiting = false;
         bool wasClosed = false;
-        lock (this) {
-            if (!this.isCompleted) {
-                if (!this.closed) {
-                    mine = new Gate();
-                    this.waiters.Add(mine);
-                    waiting = true;
+        this.EnterSpin();
+        if (!this.isCompleted) {
+            if (!this.closed) {
+                mine = new Gate();
+                if (this.firstWaiter == null) {
+                    this.firstWaiter = mine;
                 } else {
-                    wasClosed = true;
+                    if (this.waiters == null) {
+                        this.waiters = new List<Gate>(4);
+                    }
+                    this.waiters.Add(mine);
                 }
+                waiting = true;
+            } else {
+                wasClosed = true;
             }
         }
+        this.ExitSpin();
         if (mine != null) {
             try {
                 while (waiting) {
                     await mine.Wait();
-                    lock (this) {
-                        if (this.isCompleted) {
-                            waiting = false;
-                        } else if (this.closed) {
-                            waiting = false;
-                            wasClosed = true;
-                        }
+                    this.EnterSpin();
+                    if (this.isCompleted) {
+                        waiting = false;
+                    } else if (this.closed) {
+                        waiting = false;
+                        wasClosed = true;
                     }
+                    this.ExitSpin();
                 }
             } finally {
-                lock (this) {
-                    if (this.waiters != null) {
-                        for (int i = 0; i < this.waiters.Count; i = i + 1) {
-                            if (this.waiters[i] == mine) {
-                                this.waiters.RemoveAt(i);
-                                break;
-                            }
+                this.EnterSpin();
+                if (this.firstWaiter == mine) {
+                    this.firstWaiter = null;
+                } else if (this.waiters != null) {
+                    for (int i = 0; i < this.waiters.Count; i = i + 1) {
+                        if (this.waiters[i] == mine) {
+                            this.waiters.RemoveAt(i);
+                            break;
                         }
                     }
                 }
+                this.ExitSpin();
                 mine.Close();
             }
         }
         Exception err = null;
-        lock (this) {
-            if (!this.isCompleted) {
-                wasClosed = true;
-            } else if (this.error != null) {
-                err = this.error;
-            } else {
-                return this.result;
-            }
+        T okVal = default;
+        bool hasOk = false;
+        this.EnterSpin();
+        if (!this.isCompleted) {
+            wasClosed = true;
+        } else if (this.error != null) {
+            err = this.error;
+        } else {
+            okVal = this.result;
+            hasOk = true;
+        }
+        this.ExitSpin();
+        if (hasOk) {
+            return okVal;
         }
         if (wasClosed) {
             throw new Exception("TaskCompletionSource was closed before completion.");
@@ -116,34 +151,35 @@ public class TaskCompletionSource<T> : IDisposable {
         throw err;
     }
 
-    // 须持锁调用：取走全部登记的私有等待门并重置登记列表。
-    List<Gate> TakeWaiters() {
-        List<Gate> taken = this.waiters;
-        this.waiters = new List<Gate>();
-        return taken;
-    }
-
-    // 解锁后调用：逐个 Signal 私有门——每个等待者恰好收到一次信号，
-    // 唤醒后锁下重查完成标志决定去留。
-    static void WakeAll(List<Gate> toWake) {
-        if (toWake == null) { return; }
-        for (int i = 0; i < toWake.Count; i = i + 1) {
-            toWake[i].Signal();
+    static void WakeAll(Gate first, List<Gate> more) {
+        if (first != null) {
+            first.Signal();
+        }
+        if (more != null) {
+            for (int i = 0; i < more.Count; i = i + 1) {
+                more[i].Signal();
+            }
         }
     }
 
     // 尝试将任务标记为已成功完成并设置结果。
     public bool TrySetResult(T value) {
-        List<Gate> toWake = null;
-        lock (this) {
-            if (this.isCompleted || this.closed) {
-                return false;
-            }
-            this.result = value;
-            this.isCompleted = true;
-            toWake = TakeWaiters();
+        this.EnterSpin();
+        if (this.isCompleted || this.closed) {
+            this.ExitSpin();
+            return false;
         }
-        WakeAll(toWake);
+        this.result = value;
+        this.isCompleted = true;
+        Gate w0 = this.firstWaiter;
+        this.firstWaiter = null;
+        List<Gate> ws = this.waiters;
+        this.waiters = null;
+        Atomic.Store(ref this.stateFlag, 1, MemoryOrder.Release);
+        this.ExitSpin();
+        if (w0 != null || ws != null) {
+            TaskCompletionSource<T>.WakeAll(w0, ws);
+        }
         return true;
     }
 
@@ -159,16 +195,22 @@ public class TaskCompletionSource<T> : IDisposable {
         if (exc == null) {
             throw new ArgumentNullException("exc");
         }
-        List<Gate> toWake = null;
-        lock (this) {
-            if (this.isCompleted || this.closed) {
-                return false;
-            }
-            this.error = exc;
-            this.isCompleted = true;
-            toWake = TakeWaiters();
+        this.EnterSpin();
+        if (this.isCompleted || this.closed) {
+            this.ExitSpin();
+            return false;
         }
-        WakeAll(toWake);
+        this.error = exc;
+        this.isCompleted = true;
+        Gate w0 = this.firstWaiter;
+        this.firstWaiter = null;
+        List<Gate> ws = this.waiters;
+        this.waiters = null;
+        Atomic.Store(ref this.stateFlag, 2, MemoryOrder.Release);
+        this.ExitSpin();
+        if (w0 != null || ws != null) {
+            TaskCompletionSource<T>.WakeAll(w0, ws);
+        }
         return true;
     }
 
@@ -201,17 +243,25 @@ public class TaskCompletionSource<T> : IDisposable {
         return reg;
     }
 
-    // 关闭并释放底层资源；挂起中的等待者被唤醒并以异常收场
-    // （Task getter 抛 "closed before completion"），不再永久挂死。
+    // 关闭并释放底层资源；挂起中的等待者被唤醒并以异常收场。
     public void Close() {
-        List<Gate> toWake = null;
-        lock (this) {
-            if (!this.closed) {
-                this.closed = true;
-                toWake = TakeWaiters();
-            }
+        this.EnterSpin();
+        if (this.closed) {
+            this.ExitSpin();
+            return;
         }
-        WakeAll(toWake);
+        this.closed = true;
+        if (!this.isCompleted) {
+            Atomic.Store(ref this.stateFlag, 3, MemoryOrder.Release);
+        }
+        Gate w0 = this.firstWaiter;
+        this.firstWaiter = null;
+        List<Gate> ws = this.waiters;
+        this.waiters = null;
+        this.ExitSpin();
+        if (w0 != null || ws != null) {
+            TaskCompletionSource<T>.WakeAll(w0, ws);
+        }
     }
 
     public void Dispose() {

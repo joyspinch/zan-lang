@@ -177,8 +177,7 @@ public partial class MirCodegen {
         int elemTid = ptrTi.ElemTypeId > 0 ? ptrTi.ElemTypeId : this.mir.Types.TypeI32;
         if ((inst.Flags & MirInstFlags.MultiDimArray()) != 0 && inst.ArgLen > 0) {
             nint arrPtr = this.LoadLocal(inst.SrcA);
-            nint flatIdx = 0;
-            this.EmitMultiDimBoundsAndFlatIndex(arrPtr, inst.ArgStart, inst.ArgLen, out flatIdx);
+            nint flatIdx = this.EmitMultiDimFlatIndexUnchecked(arrPtr, inst.SrcA, inst.ArgStart, inst.ArgLen);
             nint[] dOff = new nint[1];
             dOff[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)(inst.ArgLen * 8), false);
             nint dataPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), arrPtr, dOff, "md.data");
@@ -202,8 +201,10 @@ public partial class MirCodegen {
             this.EmitSafeGetElem(inst);
             return;
         }
-        if (inst.SrcA >= 0 && inst.SrcA < this.curFunc.Locals.Count &&
-            this.curFunc.Locals[inst.SrcA].TypeId == this.mir.Types.TypeString) {
+        int baseTid = (inst.SrcA >= 0 && inst.SrcA < this.curFunc.Locals.Count)
+            ? this.mir.Types.UnwrapNullable(this.curFunc.Locals[inst.SrcA].TypeId)
+            : 0;
+        if (baseTid == this.mir.Types.TypeString) {
             nint strPtr = this.LoadLocal(inst.SrcA);
             nint idxVal = this.LoadLocal(inst.SrcB);
             int idxTid = this.curFunc.Locals[inst.SrcB].TypeId;
@@ -221,13 +222,20 @@ public partial class MirCodegen {
         nint ePtr = this.ComputeElemPtr(inst.SrcA, inst.SrcB, inst.TypeId);
         nint elemTy = this.mapper.MapType(inst.TypeId);
         nint val = this.builder.BuildLoad2(elemTy, ePtr, "elem.ld");
-        if (this.tbaa != null) { this.tbaa.Attach(this.builder, val, inst.TypeId); }
+        if (this.tbaa != null) {
+            bool isArrBase = baseTid > 0 && this.mir.Types.GetType(baseTid).Kind == TypeKind.Array;
+            if (isArrBase) {
+                this.tbaa.AttachArrayElem(this.builder, val, inst.TypeId);
+            } else {
+                this.tbaa.Attach(this.builder, val, inst.TypeId);
+            }
+        }
         this.StoreLocalRaw(inst.DstLocal, val, inst.TypeId);
     }
 
     private void EmitSetElem(MirInst inst) {
         int baseTid = (inst.SrcA >= 0 && inst.SrcA < this.curFunc.Locals.Count)
-            ? this.curFunc.Locals[inst.SrcA].TypeId
+            ? this.mir.Types.UnwrapNullable(this.curFunc.Locals[inst.SrcA].TypeId)
             : 0;
         if (baseTid > 0 && this.mir.Types.GetType(baseTid).Kind == TypeKind.String) {
             this.EmitSafeStringSetElem(inst);
@@ -310,9 +318,9 @@ public partial class MirCodegen {
             }
         }
 
-        // Stack-promoted class allocation: write canonical 8B stack header (ObjTwStack | ObjTwMark)
+        // Stack-promoted class/tuple allocation: write canonical 8B stack header (ObjTwStack | ObjTwMark)
         // so even alias locals passing through zan_arc_retain/release skip RC in a single branch.
-        if (!isRawTupleObj && dstLoc.StackPromoted && this.curStackObjBufs[inst.DstLocal] != 0) {
+        if (dstLoc.StackPromoted && this.curStackObjBufs[inst.DstLocal] != 0) {
             nint rawPtr = this.curStackObjBufs[inst.DstLocal];
             // ObjTwStack (0x80000000) | ObjTwMark (0x40000000) | siteId in upper 32 bits, rc = 1 in lower 32 bits.
             ulong tw = 0xC0000000UL | (ulong)siteId;
@@ -414,12 +422,16 @@ public partial class MirCodegen {
             nint next = this.mod.AppendBasicBlock(this.curLlvmFn, "dim.cont");
             this.MarkUnlikelyTrue(this.builder.BuildCondBr(negative, bad, next));
             this.builder.PositionAtEnd(bad);
-            nint fn = this.GetOrCreateZeroArgGuardThrowFn("zan_rt_negative_array_length",
-                "System.Exception", "negative array length", ref this.fnNegativeArrayLength,
-                ref this.fnNegativeArrayLengthTy, "negative array length");
-            nint[] args = new nint[0];
-            nint negExc = this.builder.BuildCall2(this.fnNegativeArrayLengthTy, fn, args, "neg.ex");
-            this.EmitThrownExcCheck(negExc);
+            if (this.curErrSlot == 0 || !this.curFuncMayRunInTry) {
+                this.EmitCoreGuardReport("negative array length");
+            } else {
+                nint fn = this.GetOrCreateZeroArgGuardThrowFn("zan_rt_negative_array_length",
+                    "System.Exception", "negative array length", ref this.fnNegativeArrayLength,
+                    ref this.fnNegativeArrayLengthTy, "negative array length");
+                nint[] args = new nint[0];
+                nint negExc = this.builder.BuildCall2(this.fnNegativeArrayLengthTy, fn, args, "neg.ex");
+                this.EmitThrownExcCheck(negExc);
+            }
             this.builder.BuildBr(next);
             this.builder.PositionAtEnd(next);
         }
@@ -526,9 +538,472 @@ public partial class MirCodegen {
         this.StoreLocalRaw(inst.DstLocal, arrPtr, inst.TypeId);
     }
 
+    private void ResolveStackObjInfo(MirFunc fn, int localId, int locTypeId, int fallbackSymId, out int payloadBytes, out bool hasDtor) {
+        payloadBytes = this.mapper.GetClassPayloadSize(locTypeId, fallbackSymId);
+        if (payloadBytes < 8) { payloadBytes = 8; }
+        hasDtor = fallbackSymId > 0 && this.ClassNeedsDestructor(fallbackSymId);
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            List<MirInst> insts = fn.Blocks[b].Insts;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                MirInst inst = insts[i];
+                if (inst.DstLocal != localId) { continue; }
+                if (inst.Op == MirOp.NewObj) {
+                    if ((inst.Flags & MirInstFlags.AdtObj()) != 0) {
+                        payloadBytes = inst.FieldIdx > 0 ? inst.FieldIdx : 16;
+                        hasDtor = inst.SymId > 0 && this.AdtNeedsDestructor(inst.TypeId, inst.SymId);
+                    } else if ((inst.Flags & MirInstFlags.RawByteOffset()) != 0) {
+                        payloadBytes = inst.IntVal > 0L ? (int)inst.IntVal : 8;
+                        hasDtor = inst.FieldIdx > 0x00200000;
+                    } else if ((inst.Flags & MirInstFlags.GenericSpecObj()) != 0) {
+                        MirGenericSpec spec = this.mir.GetGenericSpecById(inst.FieldIdx);
+                        payloadBytes = (spec != null && spec.PayloadSize > 0)
+                            ? spec.PayloadSize
+                            : this.mapper.GetClassPayloadSize(inst.TypeId, inst.SymId);
+                        if (payloadBytes < 8) { payloadBytes = 8; }
+                        hasDtor = spec != null
+                            ? this.GenericClassNeedsDestructor(spec)
+                            : (inst.SymId > 0 && this.ClassNeedsDestructor(inst.SymId));
+                    } else {
+                        payloadBytes = this.mapper.GetClassPayloadSize(inst.TypeId, inst.SymId);
+                        if (payloadBytes < 8) { payloadBytes = 8; }
+                        hasDtor = inst.SymId > 0 && this.ClassNeedsDestructor(inst.SymId);
+                    }
+                    return;
+                }
+                if (inst.Op == MirOp.MakeClosure) {
+                    MirClosureInfo ci = this.mir.GetClosure(inst.FieldIdx);
+                    payloadBytes = (ci != null && ci.EnvPayloadSize >= 16) ? ci.EnvPayloadSize : 16;
+                    hasDtor = ci != null && this.ClosureNeedsDestructor(ci);
+                    return;
+                }
+            }
+        }
+    }
+
+    private bool IsPlainManagedPtrLocal(MirLocal loc) {
+        if (loc.TypeId <= 0 || loc.IsParam || loc.IsRef || loc.IsWeak || loc.DropFlag >= 0 || loc.AsyncFrameOffset >= 0) {
+            return false;
+        }
+        TypeKind k = this.mir.Types.GetType(loc.TypeId).Kind;
+        if (k == TypeKind.Ref || k == TypeKind.Ptr) { return false; }
+        return this.mapper.IsPointerLikeType(loc.TypeId) && !this.mapper.StructNeedsArc(loc.TypeId);
+    }
+
+    private bool IsPlainLocalSpanStruct(MirLocal loc) {
+        if (loc.TypeId <= 0 || loc.IsParam || loc.IsRef || loc.IsWeak || loc.DropFlag >= 0 || loc.AsyncFrameOffset >= 0) {
+            return false;
+        }
+        int elemTid = 0;
+        bool isRo = false;
+        return this.mir.Types.IsSpanType(loc.TypeId, out elemTid, out isRo);
+    }
+
+    private void ComputeStackOnlyAndSingleClosureLocals(MirFunc fn, int[] stackObjBytes, bool[] stackObjHasDtor) {
+        int n = fn.Locals.Count;
+        bool[] stackOnly = new bool[n];
+        bool[] isSpanLocal = new bool[n];
+        int[] singleClosure = new int[n];
+        bool[] addrTaken = new bool[n];
+        int[] nonNullDefCount = new int[n];
+        int[] copySrc = new int[n];
+        for (int l = 0; l < n; l = l + 1) {
+            singleClosure[l] = -1;
+            copySrc[l] = -1;
+            MirLocal loc = fn.Locals[l];
+            bool spanOk = this.IsPlainLocalSpanStruct(loc);
+            isSpanLocal[l] = spanOk;
+            stackOnly[l] = spanOk || this.IsPlainManagedPtrLocal(loc);
+        }
+
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            List<MirInst> insts = blk.Insts;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                MirInst inst = insts[i];
+                if ((inst.Op == MirOp.AddrOfLocal || inst.Op == MirOp.FieldAddr) && inst.SrcA >= 0 && inst.SrcA < n) {
+                    addrTaken[inst.SrcA] = true;
+                    stackOnly[inst.SrcA] = false;
+                }
+                int d = inst.DstLocal;
+                if (d < 0 || d >= n) { continue; }
+                if (inst.Op != MirOp.ConstNull) {
+                    nonNullDefCount[d] = nonNullDefCount[d] + 1;
+                    if (inst.Op == MirOp.MakeClosure) {
+                        singleClosure[d] = nonNullDefCount[d] == 1 ? inst.FieldIdx : -2;
+                    } else if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) && inst.SrcA >= 0 && inst.SrcA < n) {
+                        copySrc[d] = nonNullDefCount[d] == 1 ? inst.SrcA : -2;
+                        if (singleClosure[d] != -1) { singleClosure[d] = -2; }
+                    } else {
+                        singleClosure[d] = -2;
+                    }
+                }
+
+                if (!stackOnly[d]) { continue; }
+                if (inst.Op == MirOp.ConstNull) {
+                    continue;
+                }
+                if (isSpanLocal[d]) {
+                    if (inst.Op == MirOp.NewObj) { continue; }
+                    if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) && inst.SrcA >= 0 && inst.SrcA < n && isSpanLocal[inst.SrcA]) {
+                        continue;
+                    }
+                    if (inst.Op == MirOp.Phi) {
+                        bool okSpanPhi = true;
+                        for (int a = 1; a < inst.ArgLen; a = a + 2) {
+                            int inLoc = fn.ArgPool[inst.ArgStart + a];
+                            if (inLoc < 0 || inLoc >= n || !isSpanLocal[inLoc]) {
+                                okSpanPhi = false;
+                                break;
+                            }
+                        }
+                        if (okSpanPhi) { continue; }
+                    }
+                    stackOnly[d] = false;
+                    continue;
+                }
+                if (inst.Op == MirOp.NewArray && this.curStackArrBufs[d] != 0) {
+                    continue;
+                }
+                if ((inst.Op == MirOp.NewObj || inst.Op == MirOp.MakeClosure) &&
+                    stackObjBytes[d] > 0 && !stackObjHasDtor[d]) {
+                    continue;
+                }
+                if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) &&
+                    inst.SrcA >= 0 && inst.SrcA < n &&
+                    this.mapper.IsPointerLikeType(fn.Locals[inst.SrcA].TypeId) &&
+                    this.mir.Types.GetType(fn.Locals[inst.SrcA].TypeId).Kind != TypeKind.Ref &&
+                    this.mir.Types.GetType(fn.Locals[inst.SrcA].TypeId).Kind != TypeKind.Ptr) {
+                    continue;
+                }
+                if (inst.Op == MirOp.Phi) {
+                    bool okPhi = true;
+                    for (int a = 1; a < inst.ArgLen; a = a + 2) {
+                        int inLoc = fn.ArgPool[inst.ArgStart + a];
+                        if (inLoc < 0 || inLoc >= n ||
+                            !this.mapper.IsPointerLikeType(fn.Locals[inLoc].TypeId) ||
+                            this.mir.Types.GetType(fn.Locals[inLoc].TypeId).Kind == TypeKind.Ref ||
+                            this.mir.Types.GetType(fn.Locals[inLoc].TypeId).Kind == TypeKind.Ptr) {
+                            okPhi = false;
+                            break;
+                        }
+                    }
+                    if (okPhi) { continue; }
+                }
+                stackOnly[d] = false;
+            }
+            if (blk.Term.Kind == MirTermKind.Invoke && blk.Term.RetLocal >= 0 && blk.Term.RetLocal < n) {
+                nonNullDefCount[blk.Term.RetLocal] = nonNullDefCount[blk.Term.RetLocal] + 1;
+                singleClosure[blk.Term.RetLocal] = -2;
+                stackOnly[blk.Term.RetLocal] = false;
+            }
+        }
+
+        for (int l = 0; l < n; l = l + 1) {
+            if (addrTaken[l] || fn.Locals[l].IsParam || fn.Locals[l].IsRef || nonNullDefCount[l] != 1) {
+                if (singleClosure[l] >= 0) { singleClosure[l] = -1; }
+            } else if (singleClosure[l] == -1 && copySrc[l] >= 0) {
+                int cur = copySrc[l];
+                int hops = 0;
+                while (cur >= 0 && cur < n && hops < 8 && !addrTaken[cur] && !fn.Locals[cur].IsParam && nonNullDefCount[cur] == 1) {
+                    if (singleClosure[cur] >= 0) {
+                        singleClosure[l] = singleClosure[cur];
+                        break;
+                    }
+                    cur = copySrc[cur];
+                    hops = hops + 1;
+                }
+            }
+            if (singleClosure[l] < 0) { singleClosure[l] = -1; }
+        }
+        this.curLocalSingleClosureId = singleClosure;
+
+        bool changed = true;
+        int guard = 0;
+        int maxIter = n + 4;
+        while (changed && guard < maxIter) {
+            changed = false;
+            guard = guard + 1;
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                List<MirInst> insts = fn.Blocks[b].Insts;
+                for (int i = 0; i < insts.Count; i = i + 1) {
+                    MirInst inst = insts[i];
+                    if (inst.Op == MirOp.SetField && inst.SrcA >= 0 && inst.SrcA < n &&
+                        isSpanLocal[inst.SrcA] && stackOnly[inst.SrcA] &&
+                        this.mir.Types.GetType(inst.TypeId).Kind == TypeKind.Array &&
+                        (inst.SrcB < 0 || inst.SrcB >= n || !stackOnly[inst.SrcB])) {
+                        stackOnly[inst.SrcA] = false;
+                        changed = true;
+                        continue;
+                    }
+                    int d = inst.DstLocal;
+                    if (d < 0 || d >= n || !stackOnly[d]) { continue; }
+                    if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) &&
+                        (inst.SrcA < 0 || inst.SrcA >= n || !stackOnly[inst.SrcA])) {
+                        stackOnly[d] = false;
+                        changed = true;
+                    } else if (inst.Op == MirOp.Phi) {
+                        for (int a = 1; a < inst.ArgLen; a = a + 2) {
+                            int inLoc = fn.ArgPool[inst.ArgStart + a];
+                            if (inLoc < 0 || inLoc >= n || !stackOnly[inLoc]) {
+                                stackOnly[d] = false;
+                                changed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        this.curLocalIsNoDtorStackOnly = stackOnly;
+    }
+
+    private static bool InstReadsLocal(MirFunc fn, MirInst inst, int loc) {
+        if (loc < 0) { return false; }
+        if (inst.SrcA == loc || inst.SrcB == loc || inst.SrcC == loc) { return true; }
+        if (inst.Op == MirOp.Phi) {
+            for (int a = 1; a < inst.ArgLen; a = a + 2) {
+                if (fn.ArgPool[inst.ArgStart + a] == loc) { return true; }
+            }
+            return false;
+        }
+        if (inst.ArgLen > 0 &&
+            (inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect ||
+             inst.Op == MirOp.MakeClosure || inst.Op == MirOp.BlockingStart || inst.Op == MirOp.StrConcat ||
+             inst.Op == MirOp.NewObj || inst.Op == MirOp.NewArray)) {
+            for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                if (fn.ArgPool[inst.ArgStart + a] == loc) { return true; }
+            }
+        }
+        return false;
+    }
+
+    private static bool TermReadsLocal(MirFunc fn, MirTerm term, int loc) {
+        if (loc < 0) { return false; }
+        if (term.CondLocal == loc || term.RetLocal == loc) { return true; }
+        if (term.Kind == MirTermKind.Invoke && term.ArgLen > 0) {
+            for (int a = 0; a < term.ArgLen; a = a + 1) {
+                if (fn.ArgPool[term.ArgStart + a] == loc) { return true; }
+            }
+        }
+        return false;
+    }
+
+    // Coalesces mutually-exclusive branch-local no-dtor stack-promoted NewObj arms feeding an SSA Phi
+    // into a single shared entry-block stack buffer so LLVM SROA/GVN sees a uniform base address across
+    // the Phi (enabling full register scalarization of ADT/Result/Tuple variant fields), then allocates
+    // individual buffers for all remaining stack-promoted locals.
+    private void AllocateStackPromotedObjBuffers(MirFunc fn, int[] stackObjBytes) {
+        int n = fn.Locals.Count;
+        bool[] stackOnly = this.curLocalIsNoDtorStackOnly;
+        int[] defCount = new int[n];
+        int[] defBlk = new int[n];
+        int[] defIdx = new int[n];
+        MirOp[] defOp = new MirOp[n];
+        int[] copyParent = new int[n];
+        bool[] entersAnyPhi = new bool[n];
+        bool[] storedAsValue = new bool[n];
+        for (int l = 0; l < n; l = l + 1) {
+            defBlk[l] = -1;
+            defIdx[l] = -1;
+            defOp[l] = MirOp.Nop;
+            copyParent[l] = -1;
+        }
+
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            List<MirInst> insts = blk.Insts;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                MirInst inst = insts[i];
+                int d = inst.DstLocal;
+                if (d >= 0 && d < n) {
+                    defCount[d] = defCount[d] + 1;
+                    defBlk[d] = b;
+                    defIdx[d] = i;
+                    defOp[d] = inst.Op;
+                    if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) && inst.SrcA >= 0 && inst.SrcA < n) {
+                        copyParent[d] = inst.SrcA;
+                    }
+                }
+                if (inst.Op == MirOp.Phi) {
+                    for (int a = 1; a < inst.ArgLen; a = a + 2) {
+                        int inLoc = fn.ArgPool[inst.ArgStart + a];
+                        if (inLoc >= 0 && inLoc < n) { entersAnyPhi[inLoc] = true; }
+                    }
+                } else if ((inst.Op == MirOp.SetField || inst.Op == MirOp.Store) && inst.SrcB >= 0 && inst.SrcB < n) {
+                    storedAsValue[inst.SrcB] = true;
+                } else if (inst.Op == MirOp.SetElem && inst.SrcC >= 0 && inst.SrcC < n) {
+                    storedAsValue[inst.SrcC] = true;
+                } else if (inst.Op == MirOp.MakeClosure && inst.ArgLen > 0) {
+                    for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                        int capLoc = fn.ArgPool[inst.ArgStart + a];
+                        if (capLoc >= 0 && capLoc < n) { storedAsValue[capLoc] = true; }
+                    }
+                }
+            }
+            if (blk.Term.Kind == MirTermKind.Invoke && blk.Term.RetLocal >= 0 && blk.Term.RetLocal < n) {
+                defCount[blk.Term.RetLocal] = defCount[blk.Term.RetLocal] + 1;
+            }
+        }
+
+        if (stackOnly != null) {
+            for (int phiBlk = 0; phiBlk < fn.Blocks.Count; phiBlk = phiBlk + 1) {
+                List<MirInst> pInsts = fn.Blocks[phiBlk].Insts;
+                for (int pi = 0; pi < pInsts.Count; pi = pi + 1) {
+                    MirInst phiInst = pInsts[pi];
+                    if (phiInst.Op != MirOp.Phi) { break; }
+                    int phiDst = phiInst.DstLocal;
+                    if (phiDst < 0 || phiDst >= n || !stackOnly[phiDst] || defCount[phiDst] != 1 ||
+                        phiInst.ArgLen < 4) {
+                        continue;
+                    }
+
+                    // Verify phiDst and all transitive single-def Copy/Move aliases never enter any
+                    // outer Phi (e.g. a loop-carried Phi) and are never stored into fields/arrays/closures.
+                    bool dstSafe = !entersAnyPhi[phiDst] && !storedAsValue[phiDst];
+                    if (dstSafe) {
+                        for (int l = 0; l < n; l = l + 1) {
+                            if (copyParent[l] < 0) { continue; }
+                            int cur = l;
+                            int hops = 0;
+                            bool aliasesPhi = false;
+                            while (cur >= 0 && cur < n && hops < 12) {
+                                if (cur == phiDst) { aliasesPhi = true; break; }
+                                cur = copyParent[cur];
+                                hops = hops + 1;
+                            }
+                            if (aliasesPhi) {
+                                if (defCount[l] != 1 || !stackOnly[l] || entersAnyPhi[l] || storedAsValue[l]) {
+                                    dstSafe = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!dstSafe) { continue; }
+
+                    List<int> armRoots = new List<int>();
+                    List<int> armPreds = new List<int>();
+                    int maxBytes = 0;
+                    for (int a = 0; a + 1 < phiInst.ArgLen; a = a + 2) {
+                        int predBlk = fn.ArgPool[phiInst.ArgStart + a];
+                        int inLoc = fn.ArgPool[phiInst.ArgStart + a + 1];
+                        if (predBlk < 0 || predBlk >= fn.Blocks.Count || predBlk == phiBlk) { continue; }
+                        MirBlock pBlk = fn.Blocks[predBlk];
+                        if (pBlk.Term.Kind != MirTermKind.Goto || pBlk.Term.TargetA != phiBlk) { continue; }
+                        bool dupPred = false;
+                        for (int k = 0; k < armPreds.Count; k = k + 1) {
+                            if (armPreds[k] == predBlk) { dupPred = true; break; }
+                        }
+                        if (dupPred) { continue; }
+
+                        // Chase same-block Copy/Move chain back to NewObj root inside predBlk.
+                        int root = inLoc;
+                        int hops = 0;
+                        bool chainOk = true;
+                        while (root >= 0 && root < n && copyParent[root] >= 0 && hops < 8) {
+                            if (defCount[root] != 1 || defBlk[root] != predBlk || !stackOnly[root]) {
+                                chainOk = false;
+                                break;
+                            }
+                            root = copyParent[root];
+                            hops = hops + 1;
+                        }
+                        if (!chainOk || root < 0 || root >= n || this.curStackObjBufs[root] != 0) { continue; }
+                        if (stackObjBytes[root] <= 0 || !stackOnly[root] || defCount[root] != 1 ||
+                            defBlk[root] != predBlk || defOp[root] != MirOp.NewObj) {
+                            continue;
+                        }
+                        bool dupRoot = false;
+                        for (int k = 0; k < armRoots.Count; k = k + 1) {
+                            if (armRoots[k] == root) { dupRoot = true; break; }
+                        }
+                        if (dupRoot) { continue; }
+
+                        // Ensure neither root nor any intermediate alias in predBlk is read outside predBlk
+                        // (except inLoc inside phiInst), and no other stackOnly local is read at/after root's NewObj.
+                        bool armIsolated = true;
+                        int newIdx = defIdx[root];
+                        for (int ii = newIdx; ii < pBlk.Insts.Count; ii = ii + 1) {
+                            MirInst mi = pBlk.Insts[ii];
+                            for (int sl = 0; sl < n; sl = sl + 1) {
+                                if (sl == root || !stackOnly[sl]) { continue; }
+                                // Allow intermediate Copy/Move aliases derived from root in predBlk.
+                                int anc = sl;
+                                int ah = 0;
+                                bool fromRoot = false;
+                                while (anc >= 0 && anc < n && copyParent[anc] >= 0 && ah < 8) {
+                                    anc = copyParent[anc];
+                                    if (anc == root) { fromRoot = true; break; }
+                                    ah = ah + 1;
+                                }
+                                if (fromRoot) { continue; }
+                                if (MirCodegen.InstReadsLocal(fn, mi, sl)) {
+                                    armIsolated = false;
+                                    break;
+                                }
+                            }
+                            if (!armIsolated) { break; }
+                        }
+                        if (armIsolated) {
+                            for (int ob = 0; ob < fn.Blocks.Count; ob = ob + 1) {
+                                if (ob == predBlk) { continue; }
+                                MirBlock oBlk = fn.Blocks[ob];
+                                for (int oi = 0; oi < oBlk.Insts.Count; oi = oi + 1) {
+                                    if (ob == phiBlk && oi == pi) { continue; }
+                                    MirInst oiInst = oBlk.Insts[oi];
+                                    if (MirCodegen.InstReadsLocal(fn, oiInst, root) ||
+                                        (inLoc != root && MirCodegen.InstReadsLocal(fn, oiInst, inLoc))) {
+                                        armIsolated = false;
+                                        break;
+                                    }
+                                }
+                                if (!armIsolated) { break; }
+                                if (MirCodegen.TermReadsLocal(fn, oBlk.Term, root) ||
+                                    (inLoc != root && MirCodegen.TermReadsLocal(fn, oBlk.Term, inLoc))) {
+                                    armIsolated = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!armIsolated) { continue; }
+
+                        armRoots.Add(root);
+                        armPreds.Add(predBlk);
+                        if (stackObjBytes[root] > maxBytes) {
+                            maxBytes = stackObjBytes[root];
+                        }
+                    }
+
+                    if (armRoots.Count >= 2 && maxBytes > 0) {
+                        nint sharedTy = this.ctx.ArrayType(this.ctx.Int8Type(), (ulong)maxBytes);
+                        nint sharedBuf = this.builder.BuildAlloca(sharedTy, "stackobj.phi" + Convert.ToString(phiDst));
+                        this.builder.SetAlignment(sharedBuf, 8U);
+                        for (int k = 0; k < armRoots.Count; k = k + 1) {
+                            this.curStackObjBufs[armRoots[k]] = sharedBuf;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (int i = 0; i < n; i = i + 1) {
+            if (stackObjBytes[i] > 0 && this.curStackObjBufs[i] == 0) {
+                nint bufTy = this.ctx.ArrayType(this.ctx.Int8Type(), (ulong)stackObjBytes[i]);
+                nint bufAlloca = this.builder.BuildAlloca(bufTy, "stackobj" + Convert.ToString(i));
+                this.builder.SetAlignment(bufAlloca, 8U);
+                this.curStackObjBufs[i] = bufAlloca;
+            }
+        }
+    }
+
     private void EmitArcRetain(int localId) {
         if (localId < 0 || localId >= this.curFunc.Locals.Count) { return; }
+        if (this.curLocalIsNoDtorStackOnly != null && localId < this.curLocalIsNoDtorStackOnly.Length &&
+            this.curLocalIsNoDtorStackOnly[localId]) {
+            return;
+        }
         MirLocal loc = this.curFunc.Locals[localId];
+        if (!loc.NeedsArc) { return; }
         // Stack-promoted objects take part in RC too (the runtime runs their
         // destructor at zero without freeing), so their ARC fields get released.
         if (this.mapper.StructNeedsArc(loc.TypeId)) {
@@ -582,6 +1057,11 @@ public partial class MirCodegen {
             this.builder.PositionAtEnd(contBb);
             return;
         }
+        if (this.curLocalIsNoDtorStackOnly != null && localId < this.curLocalIsNoDtorStackOnly.Length &&
+            this.curLocalIsNoDtorStackOnly[localId]) {
+            return;
+        }
+        if (!loc.NeedsArc) { return; }
         // Stack-promoted objects take part in RC too (the runtime runs their
         // destructor at zero without freeing), so their ARC fields get released.
         if (this.mapper.StructNeedsArc(loc.TypeId)) {

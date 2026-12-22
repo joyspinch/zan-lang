@@ -24,6 +24,7 @@ public class Encoding {
     // 故字节数恒等于 <c>text.Length</c>（曾走 strlen，内嵌 NUL 时被
     // 截断少计——ZanDb 线框长度/哈希输入用 NUL 时出错）。null 收敛为 0。
     // extern 裸串（C 字符串）场景请直接用 strlen。
+    [AlwaysInline]
     public static int GetByteCount(string text) {
         if (text == null) { return 0; }
         return text.Length;
@@ -35,6 +36,7 @@ public class Encoding {
     // UTF-8 编码入口（C# Encoding.UTF8 的对应形态）。
     // 返回 Utf8Encoding 实例，提供面向对象的 GetBytes/GetString 实例调用。
     public static Utf8Encoding UTF8 {
+        [AlwaysInline]
         get {
             return Encoding.s_utf8;
         }
@@ -44,12 +46,14 @@ public class Encoding {
     // 返回 AsciiEncoding 实例，其 GetBytes/GetString/GetByteCount 实例方法
     // 遮蔽基类同签名静态成员；裸类静态 Encoding.GetBytes 仍为 UTF-8。
     public static AsciiEncoding ASCII {
+        [AlwaysInline]
         get {
             return Encoding.s_ascii;
         }
     }
 
     public static Encoding Default {
+        [AlwaysInline]
         get {
             return Encoding.s_utf8;
         }
@@ -57,9 +61,145 @@ public class Encoding {
 
     // 把字符串编码为 UTF-8 字节（等价 s.ToBytes()，null 收敛为
     // 空串）。返回的 byte[] 长度即字节数。
+    [AlwaysInline]
     public static byte[] GetBytes(string text) {
-        if (text == null) { text = ""; }
+        if (text == null) { return new byte[0]; }
         return text.ToBytes();
+    }
+
+    [AlwaysInline]
+    private static int FirstNonAscii(nint bp, int count) {
+        int i = 0;
+        ulong mask = 0x8080808080808080UL;
+        while (count - i >= 32) {
+            ulong w0 = NativeMemory.ReadUnaligned<ulong>(bp + (nint)i);
+            ulong w1 = NativeMemory.ReadUnaligned<ulong>(bp + (nint)(i + 8));
+            ulong w2 = NativeMemory.ReadUnaligned<ulong>(bp + (nint)(i + 16));
+            ulong w3 = NativeMemory.ReadUnaligned<ulong>(bp + (nint)(i + 24));
+            if (((w0 | w1 | w2 | w3) & mask) == 0UL) {
+                i = i + 32;
+                continue;
+            }
+            if ((w0 & mask) != 0UL) { return i + (BitOperations.TrailingZeroCount(w0 & mask) >> 3); }
+            if ((w1 & mask) != 0UL) { return i + 8 + (BitOperations.TrailingZeroCount(w1 & mask) >> 3); }
+            if ((w2 & mask) != 0UL) { return i + 16 + (BitOperations.TrailingZeroCount(w2 & mask) >> 3); }
+            return i + 24 + (BitOperations.TrailingZeroCount(w3 & mask) >> 3);
+        }
+        while (count - i >= 8) {
+            ulong w = NativeMemory.ReadUnaligned<ulong>(bp + (nint)i) & mask;
+            if (w != 0UL) { return i + (BitOperations.TrailingZeroCount(w) >> 3); }
+            i = i + 8;
+        }
+        while (i < count) {
+            if ((int)NativeMemory.At<byte>(bp, (long)i) >= 128) { return i; }
+            i = i + 1;
+        }
+        return count;
+    }
+
+    private static int ValidateUtf8From(nint bp, int count, int start) {
+        int i = start;
+        ulong mask = 0x8080808080808080UL;
+        while (i < count) {
+            int b0 = (int)NativeMemory.At<byte>(bp, (long)i);
+            if (b0 < 128) {
+                i = i + 1;
+                while (count - i >= 16) {
+                    ulong w0 = NativeMemory.ReadUnaligned<ulong>(bp + (nint)i);
+                    ulong w1 = NativeMemory.ReadUnaligned<ulong>(bp + (nint)(i + 8));
+                    if (((w0 | w1) & mask) != 0UL) { break; }
+                    i = i + 16;
+                }
+                while (count - i >= 8 && (NativeMemory.ReadUnaligned<ulong>(bp + (nint)i) & mask) == 0UL) {
+                    i = i + 8;
+                }
+                while (i < count && (int)NativeMemory.At<byte>(bp, (long)i) < 128) {
+                    i = i + 1;
+                }
+                continue;
+            }
+            if ((uint)(b0 - 225) <= 14U && b0 != 237) {
+                if (i + 2 < count) {
+                    int b1 = (int)NativeMemory.At<byte>(bp, (long)(i + 1));
+                    int b2 = (int)NativeMemory.At<byte>(bp, (long)(i + 2));
+                    if (((b1 ^ 128) | (b2 ^ 128)) < 64) {
+                        i = i + 3;
+                        while (count - i >= 6) {
+                            int c0 = (int)NativeMemory.At<byte>(bp, (long)i);
+                            int c1 = (int)NativeMemory.At<byte>(bp, (long)(i + 1));
+                            int c2 = (int)NativeMemory.At<byte>(bp, (long)(i + 2));
+                            int d0 = (int)NativeMemory.At<byte>(bp, (long)(i + 3));
+                            int d1 = (int)NativeMemory.At<byte>(bp, (long)(i + 4));
+                            int d2 = (int)NativeMemory.At<byte>(bp, (long)(i + 5));
+                            if ((uint)(c0 - 225) <= 14U && c0 != 237 && (uint)(d0 - 225) <= 14U && d0 != 237 &&
+                                (((c1 ^ 128) | (c2 ^ 128) | (d1 ^ 128) | (d2 ^ 128)) < 64)) {
+                                i = i + 6;
+                            } else {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                return i;
+            }
+            if (b0 >= 194 && b0 <= 223) {
+                if (i + 1 < count && (((int)NativeMemory.At<byte>(bp, (long)(i + 1)) ^ 128) < 64)) {
+                    i = i + 2;
+                    continue;
+                }
+                return i;
+            }
+            if (b0 == 224 || b0 == 237) {
+                if (i + 2 < count) {
+                    int b1 = (int)NativeMemory.At<byte>(bp, (long)(i + 1));
+                    int b2 = (int)NativeMemory.At<byte>(bp, (long)(i + 2));
+                    if (((b1 ^ 128) | (b2 ^ 128)) < 64 &&
+                        !((b0 == 224 && b1 < 160) || (b0 == 237 && b1 >= 160))) {
+                        i = i + 3;
+                        continue;
+                    }
+                }
+                return i;
+            }
+            if (b0 >= 240 && b0 <= 244) {
+                if (i + 3 < count) {
+                    int b1 = (int)NativeMemory.At<byte>(bp, (long)(i + 1));
+                    int b2 = (int)NativeMemory.At<byte>(bp, (long)(i + 2));
+                    int b3 = (int)NativeMemory.At<byte>(bp, (long)(i + 3));
+                    if (((b1 ^ 128) | (b2 ^ 128) | (b3 ^ 128)) < 64 &&
+                        !((b0 == 240 && b1 < 144) || (b0 == 244 && b1 >= 144))) {
+                        i = i + 4;
+                        continue;
+                    }
+                }
+                return i;
+            }
+            return i;
+        }
+        return count;
+    }
+
+    [NoInline]
+    private static string DecodeUtf8ReplaceSlow(byte[] bytes, int offset, int count, int firstInvalid) {
+        StringBuilder sb = new StringBuilder(count + 16);
+        string repl = Encoding.Utf8FromCodePoint(65533);
+        nint bp = (nint)bytes + (nint)offset;
+        if (firstInvalid > 0) {
+            sb.Append(new StringView(bp, firstInvalid));
+        }
+        sb.Append(repl);
+        int validStart = firstInvalid + 1;
+        while (validStart < count) {
+            int nextInvalid = Encoding.ValidateUtf8From(bp, count, validStart);
+            if (nextInvalid > validStart) {
+                sb.Append(new StringView(bp + (nint)validStart, nextInvalid - validStart));
+            }
+            if (nextInvalid >= count) { break; }
+            sb.Append(repl);
+            validStart = nextInvalid + 1;
+        }
+        return sb.ToString();
     }
 
     // 把 UTF-8 字节解码为字符串：从 <paramref name="offset"/>
@@ -77,96 +217,23 @@ public class Encoding {
         if (count > avail) { count = avail; }
         if (count == 0) { return ""; }
 
-        // 硬件加速 Fast-Path：利用 AVX2/SSE 向量化极速判定整块是否为纯 ASCII。
-        // 若为纯 ASCII（90% 以上文本/JSON/配置/网络包），直接底层单次 memcpy 物化字符串，
-        // 彻底消除 StringBuilder 循环与逐字字符串分配。
-        if (bytes.IsAscii(offset, count)) {
-            return bytes.ToStr(offset, count);
+        nint bp = (nint)bytes + (nint)offset;
+        int nonAscii = Encoding.FirstNonAscii(bp, count);
+        if (nonAscii >= count) {
+            return ZanCoreRt.BytesToStr(bytes, offset, count);
         }
-
-        // 零分配 UTF-8 合法性验证 + 批量 span 冲刷：
-        // 100% 合法 UTF-8（绝大多数中文业务报文/JSON/HTML）走零堆分配验证循环后单次 ToStr 整体拷贝；
-        // 仅在真正出现非法字节时才惰性创建 StringBuilder，并按连续合法区间用 StringView 批量冲刷。
-        StringBuilder sb = null;
-        string repl = null;
-        nint bp = (nint)bytes;
-        int validStart = offset;
-        int i = offset;
-        int end = offset + count;
-        while (i < end) {
-            int b0 = bytes[i] & 255;
-            if (b0 < 128) {
-                i = i + 1;
-                while (i < end && (bytes[i] & 255) < 128) {
-                    i = i + 1;
-                }
-                continue;
-            }
-            bool ok = false;
-            int step = 1;
-            if (b0 >= 194 && b0 <= 223) {
-                if (i + 1 < end) {
-                    int b1 = bytes[i + 1] & 255;
-                    if ((b1 & 192) == 128) {
-                        ok = true;
-                        step = 2;
-                    }
-                }
-            } else if (b0 >= 224 && b0 <= 239) {
-                if (i + 2 < end) {
-                    int b1 = bytes[i + 1] & 255;
-                    int b2 = bytes[i + 2] & 255;
-                    if ((b1 & 192) == 128 && (b2 & 192) == 128) {
-                        // 排除过短编码 (< 0x800: b0==0xE0 && b1<0xA0) 与 UTF-16 代理区 (0xD800..0xDFFF: b0==0xED && b1>=0xA0)
-                        if (!((b0 == 224 && b1 < 160) || (b0 == 237 && b1 >= 160))) {
-                            ok = true;
-                            step = 3;
-                        }
-                    }
-                }
-            } else if (b0 >= 240 && b0 <= 244) {
-                if (i + 3 < end) {
-                    int b1 = bytes[i + 1] & 255;
-                    int b2 = bytes[i + 2] & 255;
-                    int b3 = bytes[i + 3] & 255;
-                    if ((b1 & 192) == 128 && (b2 & 192) == 128 && (b3 & 192) == 128) {
-                        // 排除过短编码 (< 0x10000: b0==0xF0 && b1<0x90) 与超上限 (> 0x10FFFF: b0==0xF4 && b1>=0x90)
-                        if (!((b0 == 240 && b1 < 144) || (b0 == 244 && b1 >= 144))) {
-                            ok = true;
-                            step = 4;
-                        }
-                    }
-                }
-            }
-            if (ok) {
-                i = i + step;
-                continue;
-            }
-            // 非法字节：冲刷此前合法区间并写入 U+FFFD
-            if (sb == null) {
-                sb = new StringBuilder(count + 16);
-                repl = Utf8FromCodePoint(65533);
-            }
-            if (i > validStart) {
-                sb.Append(new StringView(bp + (nint)validStart, i - validStart));
-            }
-            sb.Append(repl);
-            i = i + 1;
-            validStart = i;
+        int invalidAt = Encoding.ValidateUtf8From(bp, count, nonAscii);
+        if (invalidAt >= count) {
+            return ZanCoreRt.BytesToStr(bytes, offset, count);
         }
-        if (sb == null) {
-            return bytes.ToStr(offset, count);
-        }
-        if (end > validStart) {
-            sb.Append(new StringView(bp + (nint)validStart, end - validStart));
-        }
-        return sb.ToString();
+        return Encoding.DecodeUtf8ReplaceSlow(bytes, offset, count, invalidAt);
     }
 
     // GetString(bytes, 0, bytes.Length) 的便捷形态。
+    [AlwaysInline]
     public static string GetString(byte[] bytes) {
         if (bytes == null) { return ""; }
-        return GetString(bytes, 0, bytes.Length);
+        return Encoding.GetString(bytes, 0, bytes.Length);
     }
 
     // 将字节值转换为十六进制字符串（两个字符）。
@@ -324,38 +391,89 @@ public class Encoding {
         return "";
     }
 
-    // 对字符串进行 URL 编码。单次字节缓冲直写，零中间 string 分配。
+    // RFC 3986 unreserved ASCII bitmask: A-Z, a-z, 0-9, '-', '.', '_', '~'.
+    [AlwaysInline]
+    private static bool IsUrlUnreserved(int c) {
+        if ((uint)c >= 128U) { return false; }
+        if (c < 64) {
+            return ((0x03FF600000000000UL >> c) & 1UL) != 0UL;
+        }
+        return ((0x47FFFFFE87FFFFFEUL >> (c - 64)) & 1UL) != 0UL;
+    }
+
+    [AlwaysInline]
+    private static bool HasPlusOrPercent64(ulong w) {
+        ulong xp = w ^ 0x2B2B2B2B2B2B2B2BUL; // '+'
+        ulong xm = w ^ 0x2525252525252525UL; // '%'
+        ulong hit = ((xp - 0x0101010101010101UL) & ~xp) | ((xm - 0x0101010101010101UL) & ~xm);
+        return (hit & 0x8080808080808080UL) != 0UL;
+    }
+
+    // 对字符串进行 URL 编码。精确计算长度后单次 StrAlloc 直写，零中间 byte[] 分配。
     public static string UrlEncode(string text) {
         if (text == null) { return ""; }
         int len = text.Length;
+        if (len == 0) { return ""; }
+        nint src = (nint)text;
         int i = 0;
         for (; i < len; i = i + 1) {
-            int c = text[i] & 255;
-            if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
-                  (c >= 48 && c <= 57) || c == 45 || c == 95 ||
-                  c == 46 || c == 126)) { break; }
+            if (!Encoding.IsUrlUnreserved((int)NativeMemory.At<byte>(src, (long)i))) { break; }
         }
         if (i == len) { return text; }
-        if ((long)len * 3L > 2147483591L) {
+
+        long extra = 0L;
+        for (int j = i; j < len; j = j + 1) {
+            int c = (int)NativeMemory.At<byte>(src, (long)j);
+            if (!Encoding.IsUrlUnreserved(c) && c != 32) {
+                extra = extra + 2L;
+            }
+        }
+        long outLen = (long)len + extra;
+        if (outLen > 2147483591L) {
             throw new ArgumentException("Encoding.UrlEncode: input too large");
         }
-        byte[] outBuf = new byte[len * 3];
-        if (i > 0) { NativeMemory.PutString((nint)outBuf, 0, text, i); }
+#if ZAN_SPAN_BYTE_PTR
+        string outStr = ZanCoreRt.StrAlloc(outLen);
+        nint dst = (nint)outStr;
+        if (i > 0) {
+            NativeMemory.Copy(dst, src, (ulong)i);
+        }
         int di = i;
         while (i < len) {
-            int c = text[i] & 255;
-            if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
-                (c >= 48 && c <= 57) || c == 45 || c == 95 ||
-                c == 46 || c == 126) {
-                outBuf[di] = (byte)c;
+            int c = (int)NativeMemory.At<byte>(src, (long)i);
+            if (Encoding.IsUrlUnreserved(c)) {
+                NativeMemory.At<byte>(dst, (long)di) = (byte)c;
                 di = di + 1;
             } else if (c == 32) {
-                outBuf[di] = 43;  // '+'
+                NativeMemory.At<byte>(dst, (long)di) = (byte)43; // '+'
                 di = di + 1;
             } else {
                 int hi = (c >> 4) & 15;
                 int lo = c & 15;
-                outBuf[di] = 37;  // '%'
+                NativeMemory.At<byte>(dst, (long)di) = (byte)37; // '%'
+                NativeMemory.At<byte>(dst, (long)(di + 1)) = (byte)(hi < 10 ? hi + 48 : hi + 87);
+                NativeMemory.At<byte>(dst, (long)(di + 2)) = (byte)(lo < 10 ? lo + 48 : lo + 87);
+                di = di + 3;
+            }
+            i = i + 1;
+        }
+        return outStr;
+#else
+        byte[] outBuf = new byte[(int)outLen];
+        if (i > 0) { NativeMemory.PutString((nint)outBuf, 0, text, i); }
+        int di = i;
+        while (i < len) {
+            int c = text[i] & 255;
+            if (Encoding.IsUrlUnreserved(c)) {
+                outBuf[di] = (byte)c;
+                di = di + 1;
+            } else if (c == 32) {
+                outBuf[di] = 43;
+                di = di + 1;
+            } else {
+                int hi = (c >> 4) & 15;
+                int lo = c & 15;
+                outBuf[di] = 37;
                 outBuf[di + 1] = (byte)(hi < 10 ? hi + 48 : hi + 87);
                 outBuf[di + 2] = (byte)(lo < 10 ? lo + 48 : lo + 87);
                 di = di + 3;
@@ -363,27 +481,95 @@ public class Encoding {
             i = i + 1;
         }
         return outBuf.ToStr(0, di);
+#endif
     }
 
     // 对 application/x-www-form-urlencoded 字符串进行 URL 解码：
     // '+' 变为空格，每个 %XX 转义解码为其对应字节。
-    // 格式错误的转义原样保留。单次字节缓冲直写，零中间 string 分配。
+    // 格式错误的转义原样保留。64 位 SWAR 跳跃扫描 + 精确单次 StrAlloc 直写。
     public static string UrlDecode(string text) {
         if (text == null) { return ""; }
         int len = text.Length;
+        if (len == 0) { return ""; }
+        nint src = (nint)text;
         int i = 0;
+        while (len - i >= 8) {
+            ulong w = NativeMemory.ReadUnaligned<ulong>(src + (nint)i);
+            if (Encoding.HasPlusOrPercent64(w)) { break; }
+            i = i + 8;
+        }
         for (; i < len; i = i + 1) {
-            int c = text[i] & 255;
+            int c = (int)NativeMemory.At<byte>(src, (long)i);
             if (c == 43 || c == 37) { break; }
         }
         if (i == len) { return text; }
+
+#if ZAN_SPAN_BYTE_PTR
+        int validPct = 0;
+        int scan = i;
+        while (scan < len) {
+            while (len - scan >= 8 && !Encoding.HasPlusOrPercent64(NativeMemory.ReadUnaligned<ulong>(src + (nint)scan))) {
+                scan = scan + 8;
+            }
+            if (scan >= len) { break; }
+            int c = (int)NativeMemory.At<byte>(src, (long)scan);
+            if (c == 37 && scan + 2 < len &&
+                Encoding.HexDigit((int)NativeMemory.At<byte>(src, (long)(scan + 1))) >= 0 &&
+                Encoding.HexDigit((int)NativeMemory.At<byte>(src, (long)(scan + 2))) >= 0) {
+                validPct = validPct + 1;
+                scan = scan + 3;
+            } else {
+                scan = scan + 1;
+            }
+        }
+        int outLen = len - validPct * 2;
+        string outStr = ZanCoreRt.StrAlloc((long)outLen);
+        nint dst = (nint)outStr;
+        if (i > 0) {
+            NativeMemory.Copy(dst, src, (ulong)i);
+        }
+        int di = i;
+        while (i < len) {
+            while (len - i >= 8) {
+                ulong w = NativeMemory.ReadUnaligned<ulong>(src + (nint)i);
+                if (Encoding.HasPlusOrPercent64(w)) { break; }
+                NativeMemory.WriteUnaligned<ulong>(dst + (nint)di, w);
+                i = i + 8;
+                di = di + 8;
+            }
+            if (i >= len) { break; }
+            int c = (int)NativeMemory.At<byte>(src, (long)i);
+            if (c == 43) {
+                NativeMemory.At<byte>(dst, (long)di) = (byte)32; // ' '
+                di = di + 1;
+                i = i + 1;
+            } else if (c == 37 && i + 2 < len) {
+                int h = Encoding.HexDigit((int)NativeMemory.At<byte>(src, (long)(i + 1)));
+                int l = Encoding.HexDigit((int)NativeMemory.At<byte>(src, (long)(i + 2)));
+                if (h >= 0 && l >= 0) {
+                    NativeMemory.At<byte>(dst, (long)di) = (byte)((h << 4) | l);
+                    di = di + 1;
+                    i = i + 3;
+                } else {
+                    NativeMemory.At<byte>(dst, (long)di) = (byte)37;
+                    di = di + 1;
+                    i = i + 1;
+                }
+            } else {
+                NativeMemory.At<byte>(dst, (long)di) = (byte)c;
+                di = di + 1;
+                i = i + 1;
+            }
+        }
+        return outStr;
+#else
         byte[] outBuf = new byte[len];
         if (i > 0) { NativeMemory.PutString((nint)outBuf, 0, text, i); }
         int di = i;
         while (i < len) {
             int c = text[i] & 255;
             if (c == 43) {
-                outBuf[di] = 32;  // ' '
+                outBuf[di] = 32;
                 di = di + 1;
                 i = i + 1;
             } else if (c == 37 && i + 2 < len) {
@@ -405,22 +591,116 @@ public class Encoding {
             }
         }
         return outBuf.ToStr(0, di);
+#endif
+    }
+
+    [AlwaysInline]
+    private static int FindHtmlSpecial(nint tp, int pos, int len) {
+        if (len - pos >= 16) {
+            Vector128 mFd = Vector128.Create((byte)0xFD);
+            Vector128 vLtGt = Vector128.Create((byte)60);
+            Vector128 mFb = Vector128.Create((byte)0xFB);
+            Vector128 vQuotAmp = Vector128.Create((byte)34);
+            Vector128 vApos = Vector128.Create((byte)39);
+            while (len - pos >= 16) {
+                Vector128 chunk = Vector128.Load(tp + (nint)pos);
+                Vector128 hit1 = Vector128.Equals(Vector128.And(chunk, mFd), vLtGt);
+                Vector128 hit2 = Vector128.Equals(Vector128.And(chunk, mFb), vQuotAmp);
+                Vector128 hit3 = Vector128.Equals(chunk, vApos);
+                int mask = Vector128.ExtractMostSignificantBits(Vector128.Or(Vector128.Or(hit1, hit2), hit3));
+                if (mask != 0) { return pos + BitOperations.TrailingZeroCount(mask); }
+                pos += 16;
+            }
+        }
+        while (pos < len) {
+            int c = (int)NativeMemory.At<byte>(tp, (long)pos);
+            if ((c & 0xFD) == 60 || (c & 0xFB) == 34 || c == 39) { return pos; }
+            pos += 1;
+        }
+        return len;
     }
 
     // 对文本转义，以便安全嵌入 HTML 元素或属性
-    // 内容（&lt; &gt; &amp; &quot; &#39;）。使用 StringView 切片，零中间子串分配。
+    // 内容（&lt; &gt; &amp; &quot; &#39;）。无特殊字符直返原串；含转义时单次精确分配直写。
     public static string HtmlEncode(string text) {
         if (text == null) { return ""; }
         int len = text.Length;
-        int i = 0;
-        for (; i < len; i = i + 1) {
-            int c = text[i] & 255;
-            if (c == 60 || c == 62 || c == 38 || c == 34 || c == 39) { break; }
-        }
-        if (i == len) { return text; }
-        StringBuilder sb = new StringBuilder(len + 32);
+        if (len == 0) { return ""; }
         nint tp = (nint)text;
-        if (i > 0) { sb.Append(new StringView(tp, i)); }
+        int first = Encoding.FindHtmlSpecial(tp, 0, len);
+        if (first == len) { return text; }
+#if ZAN_SPAN_BYTE_PTR
+        long extra = 0L;
+        int p = first;
+        while (p < len) {
+            int c = (int)NativeMemory.At<byte>(tp, (long)p);
+            if ((c & 0xFD) == 60) { extra += 3L; p += 1; }
+            else if (c == 38 || c == 39) { extra += 4L; p += 1; }
+            else if (c == 34) { extra += 5L; p += 1; }
+            else { p = Encoding.FindHtmlSpecial(tp, p + 1, len); }
+        }
+        string outStr = ZanCoreRt.StrAlloc((long)len + extra);
+        nint dp = (nint)outStr;
+        long di = 0L;
+        if (first > 0) {
+            NativeMemory.Copy(dp, tp, (long)first);
+            di = (long)first;
+        }
+        int i = first;
+        while (i < len) {
+            int c = (int)NativeMemory.At<byte>(tp, (long)i);
+            if (c == 60) {
+                NativeMemory.At<byte>(dp, di) = (byte)38;
+                NativeMemory.At<byte>(dp, di + 1L) = (byte)108;
+                NativeMemory.At<byte>(dp, di + 2L) = (byte)116;
+                NativeMemory.At<byte>(dp, di + 3L) = (byte)59;
+                di += 4L;
+                i += 1;
+            } else if (c == 62) {
+                NativeMemory.At<byte>(dp, di) = (byte)38;
+                NativeMemory.At<byte>(dp, di + 1L) = (byte)103;
+                NativeMemory.At<byte>(dp, di + 2L) = (byte)116;
+                NativeMemory.At<byte>(dp, di + 3L) = (byte)59;
+                di += 4L;
+                i += 1;
+            } else if (c == 38) {
+                NativeMemory.At<byte>(dp, di) = (byte)38;
+                NativeMemory.At<byte>(dp, di + 1L) = (byte)97;
+                NativeMemory.At<byte>(dp, di + 2L) = (byte)109;
+                NativeMemory.At<byte>(dp, di + 3L) = (byte)112;
+                NativeMemory.At<byte>(dp, di + 4L) = (byte)59;
+                di += 5L;
+                i += 1;
+            } else if (c == 34) {
+                NativeMemory.At<byte>(dp, di) = (byte)38;
+                NativeMemory.At<byte>(dp, di + 1L) = (byte)113;
+                NativeMemory.At<byte>(dp, di + 2L) = (byte)117;
+                NativeMemory.At<byte>(dp, di + 3L) = (byte)111;
+                NativeMemory.At<byte>(dp, di + 4L) = (byte)116;
+                NativeMemory.At<byte>(dp, di + 5L) = (byte)59;
+                di += 6L;
+                i += 1;
+            } else if (c == 39) {
+                NativeMemory.At<byte>(dp, di) = (byte)38;
+                NativeMemory.At<byte>(dp, di + 1L) = (byte)35;
+                NativeMemory.At<byte>(dp, di + 2L) = (byte)51;
+                NativeMemory.At<byte>(dp, di + 3L) = (byte)57;
+                NativeMemory.At<byte>(dp, di + 4L) = (byte)59;
+                di += 5L;
+                i += 1;
+            } else {
+                int next = Encoding.FindHtmlSpecial(tp, i + 1, len);
+                long runLen = (long)(next - i);
+                NativeMemory.Copy(dp + (nint)di, tp + (nint)i, runLen);
+                di += runLen;
+                i = next;
+            }
+        }
+        return outStr;
+#else
+        StringBuilder sb = new StringBuilder(len + 32);
+        if (first > 0) { sb.Append(new StringView(tp, first)); }
+        int i = first;
         while (i < len) {
             int c = text[i] & 255;
             if (c == 60) { sb.Append("&lt;"); }
@@ -429,12 +709,7 @@ public class Encoding {
             else if (c == 34) { sb.Append("&quot;"); }
             else if (c == 39) { sb.Append("&#39;"); }
             else {
-                int run = i + 1;
-                while (run < len) {
-                    int c2 = text[run] & 255;
-                    if (c2 == 60 || c2 == 62 || c2 == 38 || c2 == 34 || c2 == 39) { break; }
-                    run = run + 1;
-                }
+                int run = Encoding.FindHtmlSpecial(tp, i + 1, len);
                 sb.Append(new StringView(tp + (nint)i, run - i));
                 i = run;
                 continue;
@@ -442,16 +717,31 @@ public class Encoding {
             i = i + 1;
         }
         return sb.ToString();
+#endif
     }
 
     // 返回首个需要转义的字节偏移。UTF-8 高位字节不参与 JSON 转义。
-    private static int FindJsonEscape(string text, int pos, int len) {
+    [AlwaysInline]
+    private static int FindJsonEscapePtr(nint tp, int pos, int len) {
         if (len - pos >= 16) {
             Vector128 quote = Vector128.Create((byte)34);
             Vector128 backslash = Vector128.Create((byte)92);
             Vector128 highBits = Vector128.Create((byte)0xE0);
-            while (len - pos >= 16) {
-                Vector128 chunk = Vector128.Load((nint)text + (nint)pos);
+            while (len - pos >= 32) {
+                Vector128 c0 = Vector128.Load(tp + (nint)pos);
+                Vector128 c1 = Vector128.Load(tp + (nint)(pos + 16));
+                Vector128 h0 = Vector128.Or(Vector128.Or(Vector128.Equals(c0, quote), Vector128.Equals(c0, backslash)),
+                                            Vector128.Equals(Vector128.And(c0, highBits), Vector128.Zero));
+                Vector128 h1 = Vector128.Or(Vector128.Or(Vector128.Equals(c1, quote), Vector128.Equals(c1, backslash)),
+                                            Vector128.Equals(Vector128.And(c1, highBits), Vector128.Zero));
+                int m0 = Vector128.ExtractMostSignificantBits(h0);
+                if (m0 != 0) { return pos + BitOperations.TrailingZeroCount(m0); }
+                int m1 = Vector128.ExtractMostSignificantBits(h1);
+                if (m1 != 0) { return pos + 16 + BitOperations.TrailingZeroCount(m1); }
+                pos += 32;
+            }
+            if (len - pos >= 16) {
+                Vector128 chunk = Vector128.Load(tp + (nint)pos);
                 Vector128 special = Vector128.Or(Vector128.Equals(chunk, quote), Vector128.Equals(chunk, backslash));
                 Vector128 control = Vector128.Equals(Vector128.And(chunk, highBits), Vector128.Zero);
                 int mask = Vector128.ExtractMostSignificantBits(Vector128.Or(special, control));
@@ -459,18 +749,22 @@ public class Encoding {
                 pos += 16;
             }
         }
-        Span<byte> bytes = new Span<byte>((nint)text, len);
         while (pos < len) {
-            int c = bytes[pos];
+            int c = (int)NativeMemory.At<byte>(tp, (long)pos);
             if (c < 32 || c == 34 || c == 92) { break; }
             pos++;
         }
         return pos;
     }
 
+    private static int FindJsonEscape(string text, int pos, int len) {
+        return Encoding.FindJsonEscapePtr((nint)text, pos, len);
+    }
+
     private const string JsonShortEscapes = "\\\"\\\\\\n\\r\\t\\b\\f";
 
     // Offset into JsonShortEscapes, or -1 for a six-byte Unicode escape.
+    [AlwaysInline]
     private static int JsonEscapeOffset(int c) {
         if (c == 34) { return 0; }
         if (c == 92) { return 2; }
@@ -482,31 +776,46 @@ public class Encoding {
         return -1;
     }
 
+    [AlwaysInline]
+    private static byte JsonShortSecondByte(int c) {
+        if (c == 34) { return (byte)34; }
+        if (c == 92) { return (byte)92; }
+        if (c == 10) { return (byte)110; }
+        if (c == 13) { return (byte)114; }
+        if (c == 9) { return (byte)116; }
+        if (c == 8) { return (byte)98; }
+        if (c == 12) { return (byte)102; }
+        return (byte)0;
+    }
+
     private static void JsonEscapeRangeFrom(StringBuilder sb, string text, int start, int pos, int end) {
+        nint tp = (nint)text;
+        nint escPtr = (nint)JsonShortEscapes;
         while (pos < end) {
-            if (pos > start) { sb.Append(new StringView((nint)text + (nint)start, pos - start)); }
-            int c = text[pos] & 255;
+            if (pos > start) { sb.Append(new StringView(tp + (nint)start, pos - start)); }
+            int c = (int)NativeMemory.At<byte>(tp, (long)pos);
             int code = Encoding.JsonEscapeOffset(c);
             if (code >= 0) {
-                sb.Append(new StringView((nint)JsonShortEscapes + (nint)code, 2));
+                sb.Append(new StringView(escPtr + (nint)code, 2));
             } else {
                 sb.Append(c < 16 ? "\\u000" : "\\u001");
-                string digits = "0123456789abcdef";
-                sb.Append(new StringView((nint)digits + (nint)(c & 15), 1));
+                int nib = c & 15;
+                sb.Append((char)(nib < 10 ? (48 + nib) : (87 + nib)));
             }
             start = pos + 1;
-            pos = Encoding.FindJsonEscape(text, start, end);
+            pos = Encoding.FindJsonEscapePtr(tp, start, end);
         }
-        if (start < end) { sb.Append(new StringView((nint)text + (nint)start, end - start)); }
+        if (start < end) { sb.Append(new StringView(tp + (nint)start, end - start)); }
     }
 
     // 按 RFC 8259 写入字符串切片内容（零子串分配，SIMD 扫描并转义控制字符/引号/反斜杠）。
     public static void JsonEscapeSliceTo(StringBuilder sb, string text, int offset, int count) {
         if (sb == null || text == null || count <= 0 || offset < 0 || offset > text.Length - count) { return; }
         int end = offset + count;
-        int pos = Encoding.FindJsonEscape(text, offset, end);
+        nint tp = (nint)text;
+        int pos = Encoding.FindJsonEscapePtr(tp, offset, end);
         if (pos == end) {
-            sb.Append(new StringView((nint)text + (nint)offset, count));
+            sb.Append(new StringView(tp + (nint)offset, count));
             return;
         }
         Encoding.JsonEscapeRangeFrom(sb, text, offset, pos, end);
@@ -517,30 +826,35 @@ public class Encoding {
         if (dest == null || offset < 0 || offset > dest.Length) { throw new ArgumentException("Invalid JSON output offset"); }
         if (text == null || text.Length == 0) { return 0; }
         int len = text.Length;
+        nint tp = (nint)text;
+        nint dp = (nint)dest + (nint)offset;
         int start = 0;
-        long written = 0;
-        int available = dest.Length - offset;
+        long written = 0L;
+        long available = (long)(dest.Length - offset);
         while (start < len) {
-            int first = text[start] & 255;
-            int pos = (first < 32 || first == 34 || first == 92) ? start : Encoding.FindJsonEscape(text, start, len);
-            int run = pos - start;
-            if (run > 0 && written + run <= available) {
-                NativeMemory.Copy((nint)dest + (nint)offset + (nint)written, (nint)text + (nint)start, run);
+            int first = (int)NativeMemory.At<byte>(tp, (long)start);
+            int pos = (first < 32 || first == 34 || first == 92) ? start : Encoding.FindJsonEscapePtr(tp, start, len);
+            long run = (long)(pos - start);
+            if (run > 0L && written + run <= available) {
+                NativeMemory.Copy(dp + (nint)written, tp + (nint)start, run);
             }
             written += run;
             if (pos == len) { break; }
-            int c = text[pos] & 255;
-            int code = Encoding.JsonEscapeOffset(c);
-            int width = code < 0 ? 6 : 2;
+            int c = (int)NativeMemory.At<byte>(tp, (long)pos);
+            byte sec = Encoding.JsonShortSecondByte(c);
+            long width = sec == (byte)0 ? 6L : 2L;
             if (written + width <= available) {
-                int at = offset + (int)written;
-                dest[at] = 92;
-                dest[at + 1] = (byte)(code < 0 ? 117 : JsonShortEscapes[code + 1]);
-                if (width == 6) {
-                    dest[at + 2] = 48;
-                    dest[at + 3] = 48;
-                    dest[at + 4] = (byte)(c < 16 ? 48 : 49);
-                    dest[at + 5] = (byte)"0123456789abcdef"[c & 15];
+                nint outAt = dp + (nint)written;
+                NativeMemory.At<byte>(outAt, 0L) = (byte)92;
+                if (sec != (byte)0) {
+                    NativeMemory.At<byte>(outAt, 1L) = sec;
+                } else {
+                    int nib = c & 15;
+                    NativeMemory.At<byte>(outAt, 1L) = (byte)117;
+                    NativeMemory.At<byte>(outAt, 2L) = (byte)48;
+                    NativeMemory.At<byte>(outAt, 3L) = (byte)48;
+                    NativeMemory.At<byte>(outAt, 4L) = (byte)(c < 16 ? 48 : 49);
+                    NativeMemory.At<byte>(outAt, 5L) = (byte)(nib < 10 ? (48 + nib) : (87 + nib));
                 }
             }
             written += width;
@@ -554,7 +868,7 @@ public class Encoding {
     public static void JsonEscapeTo(StringBuilder sb, string text) {
         if (sb == null || text == null || text.Length == 0) { return; }
         int len = text.Length;
-        int pos = Encoding.FindJsonEscape(text, 0, len);
+        int pos = Encoding.FindJsonEscapePtr((nint)text, 0, len);
         if (pos == len) { sb.Append(text); return; }
         Encoding.JsonEscapeRangeFrom(sb, text, 0, pos, len);
     }
@@ -563,11 +877,103 @@ public class Encoding {
     public static string JsonEscape(string text) {
         if (text == null || text.Length == 0) { return ""; }
         int len = text.Length;
-        int pos = Encoding.FindJsonEscape(text, 0, len);
-        if (pos == len) { return text; }
+        nint tp = (nint)text;
+        int first = Encoding.FindJsonEscapePtr(tp, 0, len);
+        if (first == len) { return text; }
+#if ZAN_SPAN_BYTE_PTR
+        long extra = 0L;
+        int scan = first;
+        while (scan < len) {
+            int sc = (int)NativeMemory.At<byte>(tp, (long)scan);
+            if (sc < 32 || sc == 34 || sc == 92) {
+                extra += Encoding.JsonShortSecondByte(sc) != (byte)0 ? 1L : 5L;
+                scan += 1;
+            } else {
+                scan = Encoding.FindJsonEscapePtr(tp, scan + 1, len);
+            }
+        }
+        string outStr = ZanCoreRt.StrAlloc((long)len + extra);
+        nint dp = (nint)outStr;
+        long di = 0L;
+        if (first > 0) {
+            NativeMemory.Copy(dp, tp, (long)first);
+            di = (long)first;
+        }
+        int i = first;
+        while (i < len) {
+            int c = (int)NativeMemory.At<byte>(tp, (long)i);
+            if (c < 32 || c == 34 || c == 92) {
+                byte sec = Encoding.JsonShortSecondByte(c);
+                NativeMemory.At<byte>(dp, di) = (byte)92;
+                if (sec != (byte)0) {
+                    NativeMemory.At<byte>(dp, di + 1L) = sec;
+                    di += 2L;
+                } else {
+                    int nib = c & 15;
+                    NativeMemory.At<byte>(dp, di + 1L) = (byte)117;
+                    NativeMemory.At<byte>(dp, di + 2L) = (byte)48;
+                    NativeMemory.At<byte>(dp, di + 3L) = (byte)48;
+                    NativeMemory.At<byte>(dp, di + 4L) = (byte)(c < 16 ? 48 : 49);
+                    NativeMemory.At<byte>(dp, di + 5L) = (byte)(nib < 10 ? (48 + nib) : (87 + nib));
+                    di += 6L;
+                }
+                i += 1;
+            } else {
+                int next = Encoding.FindJsonEscapePtr(tp, i + 1, len);
+                long run = (long)(next - i);
+                NativeMemory.Copy(dp + (nint)di, tp + (nint)i, run);
+                di += run;
+                i = next;
+            }
+        }
+        return outStr;
+#else
         StringBuilder sb = new StringBuilder(len + 16);
-        Encoding.JsonEscapeRangeFrom(sb, text, 0, pos, len);
+        Encoding.JsonEscapeRangeFrom(sb, text, 0, first, len);
         return sb.ToString();
+#endif
+    }
+
+    [AlwaysInline]
+    private static int FindXmlSpecial(nint tp, int pos, int len, bool forAttribute, bool stripControls) {
+        if (len - pos >= 16) {
+            Vector128 mFd = Vector128.Create((byte)0xFD);
+            Vector128 vLtGt = Vector128.Create((byte)60);
+            Vector128 vAmp = Vector128.Create((byte)38);
+            Vector128 vQuot = Vector128.Create((byte)34);
+            Vector128 highBits = Vector128.Create((byte)0xE0);
+            while (len - pos >= 16) {
+                Vector128 chunk = Vector128.Load(tp + (nint)pos);
+                Vector128 hit = Vector128.Or(Vector128.Equals(Vector128.And(chunk, mFd), vLtGt),
+                                             Vector128.Equals(chunk, vAmp));
+                if (forAttribute) {
+                    hit = Vector128.Or(hit, Vector128.Equals(chunk, vQuot));
+                }
+                if (stripControls) {
+                    hit = Vector128.Or(hit, Vector128.Equals(Vector128.And(chunk, highBits), Vector128.Zero));
+                }
+                int mask = Vector128.ExtractMostSignificantBits(hit);
+                while (mask != 0) {
+                    int bit = BitOperations.TrailingZeroCount(mask);
+                    int c = (int)NativeMemory.At<byte>(tp, (long)(pos + bit));
+                    if ((c & 0xFD) == 60 || c == 38 || (forAttribute && c == 34) ||
+                        (stripControls && c < 32 && c != 9 && c != 10 && c != 13)) {
+                        return pos + bit;
+                    }
+                    mask &= mask - 1;
+                }
+                pos += 16;
+            }
+        }
+        while (pos < len) {
+            int c = (int)NativeMemory.At<byte>(tp, (long)pos);
+            if ((c & 0xFD) == 60 || c == 38 || (forAttribute && c == 34) ||
+                (stripControls && c < 32 && c != 9 && c != 10 && c != 13)) {
+                return pos;
+            }
+            pos += 1;
+        }
+        return len;
     }
 
     // 转义 XML/HTML 文本中的 & < >，以及双引号属性中的 "。
@@ -575,27 +981,94 @@ public class Encoding {
     // 无需转义时直接返回原字符串。
     public static string XmlEscape(string text, bool forAttribute, bool stripControls) {
         if (text == null || text.Length == 0) { return ""; }
-        StringBuilder sb = null;
-        int start = 0;
         int len = text.Length;
-        for (int i = 0; i < len; i = i + 1) {
-            int c = text[i] & 255;
-            string replacement = "";
-            if (c == 38) { replacement = "&amp;"; }
-            else if (c == 60) { replacement = "&lt;"; }
-            else if (c == 62) { replacement = "&gt;"; }
-            else if (forAttribute && c == 34) { replacement = "&quot;"; }
-            else if (stripControls && c < 32 && c != 9 && c != 10 && c != 13) { replacement = ""; }
-            else { continue; }
-
-            if (sb == null) { sb = new StringBuilder(); }
-            if (start < i) { sb.Append(new StringView((nint)text + (nint)start, i - start)); }
-            sb.Append(replacement);
-            start = i + 1;
+        nint tp = (nint)text;
+        int first = Encoding.FindXmlSpecial(tp, 0, len, forAttribute, stripControls);
+        if (first == len) { return text; }
+#if ZAN_SPAN_BYTE_PTR
+        long delta = 0L;
+        int p = first;
+        while (p < len) {
+            int c = (int)NativeMemory.At<byte>(tp, (long)p);
+            if ((c & 0xFD) == 60) { delta += 3L; p += 1; }
+            else if (c == 38) { delta += 4L; p += 1; }
+            else if (forAttribute && c == 34) { delta += 5L; p += 1; }
+            else if (stripControls && c < 32 && c != 9 && c != 10 && c != 13) { delta -= 1L; p += 1; }
+            else { p = Encoding.FindXmlSpecial(tp, p + 1, len, forAttribute, stripControls); }
         }
-        if (sb == null) { return text; }
-        if (start < len) { sb.Append(new StringView((nint)text + (nint)start, len - start)); }
+        long outLen = (long)len + delta;
+        if (outLen <= 0L) { return ""; }
+        string outStr = ZanCoreRt.StrAlloc(outLen);
+        nint dp = (nint)outStr;
+        long di = 0L;
+        if (first > 0) {
+            NativeMemory.Copy(dp, tp, (long)first);
+            di = (long)first;
+        }
+        int i = first;
+        while (i < len) {
+            int c = (int)NativeMemory.At<byte>(tp, (long)i);
+            if (c == 60) {
+                NativeMemory.At<byte>(dp, di) = (byte)38;
+                NativeMemory.At<byte>(dp, di + 1L) = (byte)108;
+                NativeMemory.At<byte>(dp, di + 2L) = (byte)116;
+                NativeMemory.At<byte>(dp, di + 3L) = (byte)59;
+                di += 4L;
+                i += 1;
+            } else if (c == 62) {
+                NativeMemory.At<byte>(dp, di) = (byte)38;
+                NativeMemory.At<byte>(dp, di + 1L) = (byte)103;
+                NativeMemory.At<byte>(dp, di + 2L) = (byte)116;
+                NativeMemory.At<byte>(dp, di + 3L) = (byte)59;
+                di += 4L;
+                i += 1;
+            } else if (c == 38) {
+                NativeMemory.At<byte>(dp, di) = (byte)38;
+                NativeMemory.At<byte>(dp, di + 1L) = (byte)97;
+                NativeMemory.At<byte>(dp, di + 2L) = (byte)109;
+                NativeMemory.At<byte>(dp, di + 3L) = (byte)112;
+                NativeMemory.At<byte>(dp, di + 4L) = (byte)59;
+                di += 5L;
+                i += 1;
+            } else if (forAttribute && c == 34) {
+                NativeMemory.At<byte>(dp, di) = (byte)38;
+                NativeMemory.At<byte>(dp, di + 1L) = (byte)113;
+                NativeMemory.At<byte>(dp, di + 2L) = (byte)117;
+                NativeMemory.At<byte>(dp, di + 3L) = (byte)111;
+                NativeMemory.At<byte>(dp, di + 4L) = (byte)116;
+                NativeMemory.At<byte>(dp, di + 5L) = (byte)59;
+                di += 6L;
+                i += 1;
+            } else if (stripControls && c < 32 && c != 9 && c != 10 && c != 13) {
+                i += 1;
+            } else {
+                int next = Encoding.FindXmlSpecial(tp, i + 1, len, forAttribute, stripControls);
+                long runLen = (long)(next - i);
+                NativeMemory.Copy(dp + (nint)di, tp + (nint)i, runLen);
+                di += runLen;
+                i = next;
+            }
+        }
+        return outStr;
+#else
+        StringBuilder sb = new StringBuilder(len + 16);
+        if (first > 0) { sb.Append(new StringView(tp, first)); }
+        int i = first;
+        while (i < len) {
+            int c = text[i] & 255;
+            if (c == 38) { sb.Append("&amp;"); i += 1; }
+            else if (c == 60) { sb.Append("&lt;"); i += 1; }
+            else if (c == 62) { sb.Append("&gt;"); i += 1; }
+            else if (forAttribute && c == 34) { sb.Append("&quot;"); i += 1; }
+            else if (stripControls && c < 32 && c != 9 && c != 10 && c != 13) { i += 1; }
+            else {
+                int next = Encoding.FindXmlSpecial(tp, i + 1, len, forAttribute, stripControls);
+                sb.Append(new StringView(tp + (nint)i, next - i));
+                i = next;
+            }
+        }
         return sb.ToString();
+#endif
     }
 
     // 对字符串进行 Base64 编码。

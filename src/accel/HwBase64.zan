@@ -3,6 +3,7 @@
 // Zero inline assembly, zero heap allocation, zero [ThreadStatic].
 
 using System;
+using System.Numerics;
 
 namespace Zan.Accel;
 
@@ -18,11 +19,36 @@ public static class HwBase64 {
     const long MAX_B64_GROUPS = (0x7FFFFFFFFFFFFFFFL - ZAN_ARR_HDR_SIZE - 1L) / 4L;
 #endif
 
+    static InlineArray<4096, ushort> s_b64StdPair;
+    static int s_b64EncPairState = 0;
+
     static InlineArray<256, byte> s_b64DecTable;
     static int s_b64DecState = 0;
 
     static InlineArray<256, byte> s_hexDecTable;
     static int s_hexDecState = 0;
+
+    [NoAlloc]
+    static void EnsureB64StdPair() {
+        if (Atomic.Load(ref s_b64EncPairState, MemoryOrder.Acquire) == 2) return;
+        if (!Atomic.CompareExchangeBool(ref s_b64EncPairState, 0, 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+            while (Atomic.Load(ref s_b64EncPairState, MemoryOrder.Acquire) != 2) {
+                Atomic.Pause();
+            }
+            return;
+        }
+        nint tbl = NativeMemory.AddressOf(ref s_b64StdPair);
+        nint enc = (nint)"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (long hi = 0L; hi < 64L; hi++) {
+            uint c0 = (uint)NativeMemory.At<byte>(enc, hi);
+            long row = hi << 6;
+            for (long lo = 0L; lo < 64L; lo++) {
+                uint c1 = (uint)NativeMemory.At<byte>(enc, lo);
+                NativeMemory.At<ushort>(tbl, row + lo) = (ushort)(c0 | (c1 << 8));
+            }
+        }
+        Atomic.Store(ref s_b64EncPairState, 2, MemoryOrder.Release);
+    }
 
     [NoAlloc]
     static void EnsureB64DecTable() {
@@ -73,7 +99,7 @@ public static class HwBase64 {
     }
 
     [NoAlloc]
-    static long Base64EncodeCore(nint src, long len, nint dst, nint alpha, bool emitPad) {
+    static long Base64EncodeCore(nint src, long len, nint dst, nint alpha, bool emitPad, bool isStdAlpha) {
         if (dst == (nint)0 || len < 0L) return 0L;
         if (len == 0L) {
             NativeMemory.AsRef<byte>(dst) = (byte)0;
@@ -84,56 +110,55 @@ public static class HwBase64 {
         nint d = dst;
         long rem = len;
 
-        while (rem >= 12L) {
-            uint w0 = ((uint)NativeMemory.At<byte>(s, 0) << 16) |
-                      ((uint)NativeMemory.At<byte>(s, 1) << 8) |
-                      (uint)NativeMemory.At<byte>(s, 2);
-            uint w1 = ((uint)NativeMemory.At<byte>(s, 3) << 16) |
-                      ((uint)NativeMemory.At<byte>(s, 4) << 8) |
-                      (uint)NativeMemory.At<byte>(s, 5);
-            uint w2 = ((uint)NativeMemory.At<byte>(s, 6) << 16) |
-                      ((uint)NativeMemory.At<byte>(s, 7) << 8) |
-                      (uint)NativeMemory.At<byte>(s, 8);
-            uint w3 = ((uint)NativeMemory.At<byte>(s, 9) << 16) |
-                      ((uint)NativeMemory.At<byte>(s, 10) << 8) |
-                      (uint)NativeMemory.At<byte>(s, 11);
+        if (isStdAlpha && rem >= 3L) {
+            EnsureB64StdPair();
+            nint pairTbl = NativeMemory.AddressOf(ref s_b64StdPair);
+            while (rem >= 12L) {
+                uint w0 = BitOperations.ReverseEndianness(NativeMemory.ReadUnaligned<uint>(s)) >> 8;
+                uint w1 = BitOperations.ReverseEndianness(NativeMemory.ReadUnaligned<uint>(s + (nint)3)) >> 8;
+                uint w2 = BitOperations.ReverseEndianness(NativeMemory.ReadUnaligned<uint>(s + (nint)6)) >> 8;
+                uint w3 = BitOperations.ReverseEndianness(NativeMemory.ReadUnaligned<uint>(s + (nint)8)) & 0xFFFFFFU;
 
-            NativeMemory.At<byte>(d, 0)  = NativeMemory.At<byte>(alpha, (long)((w0 >> 18) & 0x3FU));
-            NativeMemory.At<byte>(d, 1)  = NativeMemory.At<byte>(alpha, (long)((w0 >> 12) & 0x3FU));
-            NativeMemory.At<byte>(d, 2)  = NativeMemory.At<byte>(alpha, (long)((w0 >> 6) & 0x3FU));
-            NativeMemory.At<byte>(d, 3)  = NativeMemory.At<byte>(alpha, (long)(w0 & 0x3FU));
+                ulong p0 = (ulong)NativeMemory.At<ushort>(pairTbl, (long)(w0 >> 12));
+                ulong p1 = (ulong)NativeMemory.At<ushort>(pairTbl, (long)(w0 & 0xFFFU));
+                ulong p2 = (ulong)NativeMemory.At<ushort>(pairTbl, (long)(w1 >> 12));
+                ulong p3 = (ulong)NativeMemory.At<ushort>(pairTbl, (long)(w1 & 0xFFFU));
+                NativeMemory.WriteUnaligned<ulong>(d, p0 | (p1 << 16) | (p2 << 32) | (p3 << 48));
 
-            NativeMemory.At<byte>(d, 4)  = NativeMemory.At<byte>(alpha, (long)((w1 >> 18) & 0x3FU));
-            NativeMemory.At<byte>(d, 5)  = NativeMemory.At<byte>(alpha, (long)((w1 >> 12) & 0x3FU));
-            NativeMemory.At<byte>(d, 6)  = NativeMemory.At<byte>(alpha, (long)((w1 >> 6) & 0x3FU));
-            NativeMemory.At<byte>(d, 7)  = NativeMemory.At<byte>(alpha, (long)(w1 & 0x3FU));
+                ulong p4 = (ulong)NativeMemory.At<ushort>(pairTbl, (long)(w2 >> 12));
+                ulong p5 = (ulong)NativeMemory.At<ushort>(pairTbl, (long)(w2 & 0xFFFU));
+                ulong p6 = (ulong)NativeMemory.At<ushort>(pairTbl, (long)(w3 >> 12));
+                ulong p7 = (ulong)NativeMemory.At<ushort>(pairTbl, (long)(w3 & 0xFFFU));
+                NativeMemory.WriteUnaligned<ulong>(d + (nint)8, p4 | (p5 << 16) | (p6 << 32) | (p7 << 48));
 
-            NativeMemory.At<byte>(d, 8)  = NativeMemory.At<byte>(alpha, (long)((w2 >> 18) & 0x3FU));
-            NativeMemory.At<byte>(d, 9)  = NativeMemory.At<byte>(alpha, (long)((w2 >> 12) & 0x3FU));
-            NativeMemory.At<byte>(d, 10) = NativeMemory.At<byte>(alpha, (long)((w2 >> 6) & 0x3FU));
-            NativeMemory.At<byte>(d, 11) = NativeMemory.At<byte>(alpha, (long)(w2 & 0x3FU));
-
-            NativeMemory.At<byte>(d, 12) = NativeMemory.At<byte>(alpha, (long)((w3 >> 18) & 0x3FU));
-            NativeMemory.At<byte>(d, 13) = NativeMemory.At<byte>(alpha, (long)((w3 >> 12) & 0x3FU));
-            NativeMemory.At<byte>(d, 14) = NativeMemory.At<byte>(alpha, (long)((w3 >> 6) & 0x3FU));
-            NativeMemory.At<byte>(d, 15) = NativeMemory.At<byte>(alpha, (long)(w3 & 0x3FU));
-
-            s = s + (nint)12;
-            d = d + (nint)16;
-            rem -= 12L;
-        }
-
-        while (rem >= 3L) {
-            uint w = ((uint)NativeMemory.At<byte>(s, 0) << 16) |
-                     ((uint)NativeMemory.At<byte>(s, 1) << 8) |
-                     (uint)NativeMemory.At<byte>(s, 2);
-            NativeMemory.At<byte>(d, 0) = NativeMemory.At<byte>(alpha, (long)((w >> 18) & 0x3FU));
-            NativeMemory.At<byte>(d, 1) = NativeMemory.At<byte>(alpha, (long)((w >> 12) & 0x3FU));
-            NativeMemory.At<byte>(d, 2) = NativeMemory.At<byte>(alpha, (long)((w >> 6) & 0x3FU));
-            NativeMemory.At<byte>(d, 3) = NativeMemory.At<byte>(alpha, (long)(w & 0x3FU));
-            s = s + (nint)3;
-            d = d + (nint)4;
-            rem -= 3L;
+                s = s + (nint)12;
+                d = d + (nint)16;
+                rem -= 12L;
+            }
+            while (rem >= 3L) {
+                uint w = ((uint)NativeMemory.At<byte>(s, 0) << 16) |
+                         ((uint)NativeMemory.At<byte>(s, 1) << 8) |
+                         (uint)NativeMemory.At<byte>(s, 2);
+                uint lo16 = (uint)NativeMemory.At<ushort>(pairTbl, (long)(w >> 12));
+                uint hi16 = (uint)NativeMemory.At<ushort>(pairTbl, (long)(w & 0xFFFU));
+                NativeMemory.WriteUnaligned<uint>(d, lo16 | (hi16 << 16));
+                s = s + (nint)3;
+                d = d + (nint)4;
+                rem -= 3L;
+            }
+        } else {
+            while (rem >= 3L) {
+                uint w = ((uint)NativeMemory.At<byte>(s, 0) << 16) |
+                         ((uint)NativeMemory.At<byte>(s, 1) << 8) |
+                         (uint)NativeMemory.At<byte>(s, 2);
+                NativeMemory.At<byte>(d, 0) = NativeMemory.At<byte>(alpha, (long)((w >> 18) & 0x3FU));
+                NativeMemory.At<byte>(d, 1) = NativeMemory.At<byte>(alpha, (long)((w >> 12) & 0x3FU));
+                NativeMemory.At<byte>(d, 2) = NativeMemory.At<byte>(alpha, (long)((w >> 6) & 0x3FU));
+                NativeMemory.At<byte>(d, 3) = NativeMemory.At<byte>(alpha, (long)(w & 0x3FU));
+                s = s + (nint)3;
+                d = d + (nint)4;
+                rem -= 3L;
+            }
         }
 
         if (rem == 1L) {
@@ -170,13 +195,13 @@ public static class HwBase64 {
     [Export("zan_hw_base64_encode")]
     public static long Base64Encode(nint src, long len, nint dst) {
         nint stdAlpha = (nint)"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        return Base64EncodeCore(src, len, dst, stdAlpha, true);
+        return Base64EncodeCore(src, len, dst, stdAlpha, true, true);
     }
 
     [Export("zan_hw_base64url_encode")]
     public static long Base64UrlEncode(nint src, long len, nint dst, int pad) {
         nint urlAlpha = (nint)"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        return Base64EncodeCore(src, len, dst, urlAlpha, pad != 0);
+        return Base64EncodeCore(src, len, dst, urlAlpha, pad != 0, false);
     }
 
     [Export("zan_hw_base64_decode")]
@@ -205,47 +230,42 @@ public static class HwBase64 {
         long rem = fullQuads << 2;
 
         while (rem >= 16L) {
-            byte a0 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 0));
-            byte b0 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 1));
-            byte c0 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 2));
-            byte d0 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 3));
+            ulong in0 = NativeMemory.ReadUnaligned<ulong>(s);
+            ulong in1 = NativeMemory.ReadUnaligned<ulong>(s + (nint)8);
 
-            byte a1 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 4));
-            byte b1 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 5));
-            byte c1 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 6));
-            byte d1 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 7));
+            uint a0 = (uint)NativeMemory.At<byte>(tbl, (long)(in0 & 0xFFUL));
+            uint b0 = (uint)NativeMemory.At<byte>(tbl, (long)((in0 >> 8) & 0xFFUL));
+            uint c0 = (uint)NativeMemory.At<byte>(tbl, (long)((in0 >> 16) & 0xFFUL));
+            uint d0 = (uint)NativeMemory.At<byte>(tbl, (long)((in0 >> 24) & 0xFFUL));
 
-            byte a2 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 8));
-            byte b2 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 9));
-            byte c2 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 10));
-            byte d2 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 11));
+            uint a1 = (uint)NativeMemory.At<byte>(tbl, (long)((in0 >> 32) & 0xFFUL));
+            uint b1 = (uint)NativeMemory.At<byte>(tbl, (long)((in0 >> 40) & 0xFFUL));
+            uint c1 = (uint)NativeMemory.At<byte>(tbl, (long)((in0 >> 48) & 0xFFUL));
+            uint d1 = (uint)NativeMemory.At<byte>(tbl, (long)(in0 >> 56));
 
-            byte a3 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 12));
-            byte b3 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 13));
-            byte c3 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 14));
-            byte d3 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 15));
+            uint a2 = (uint)NativeMemory.At<byte>(tbl, (long)(in1 & 0xFFUL));
+            uint b2 = (uint)NativeMemory.At<byte>(tbl, (long)((in1 >> 8) & 0xFFUL));
+            uint c2 = (uint)NativeMemory.At<byte>(tbl, (long)((in1 >> 16) & 0xFFUL));
+            uint d2 = (uint)NativeMemory.At<byte>(tbl, (long)((in1 >> 24) & 0xFFUL));
 
-            byte err = (byte)(a0 | b0 | c0 | d0 | a1 | b1 | c1 | d1 |
-                              a2 | b2 | c2 | d2 | a3 | b3 | c3 | d3);
-            if ((err & (byte)0x80) != (byte)0) return -1L;
+            uint a3 = (uint)NativeMemory.At<byte>(tbl, (long)((in1 >> 32) & 0xFFUL));
+            uint b3 = (uint)NativeMemory.At<byte>(tbl, (long)((in1 >> 40) & 0xFFUL));
+            uint c3 = (uint)NativeMemory.At<byte>(tbl, (long)((in1 >> 48) & 0xFFUL));
+            uint d3 = (uint)NativeMemory.At<byte>(tbl, (long)(in1 >> 56));
 
-            uint n0 = ((uint)a0 << 18) | ((uint)b0 << 12) | ((uint)c0 << 6) | (uint)d0;
-            uint n1 = ((uint)a1 << 18) | ((uint)b1 << 12) | ((uint)c1 << 6) | (uint)d1;
-            uint n2 = ((uint)a2 << 18) | ((uint)b2 << 12) | ((uint)c2 << 6) | (uint)d2;
-            uint n3 = ((uint)a3 << 18) | ((uint)b3 << 12) | ((uint)c3 << 6) | (uint)d3;
+            uint err = a0 | b0 | c0 | d0 | a1 | b1 | c1 | d1 |
+                       a2 | b2 | c2 | d2 | a3 | b3 | c3 | d3;
+            if ((err & 0x80U) != 0U) return -1L;
 
-            NativeMemory.At<byte>(d, 0)  = (byte)(n0 >> 16);
-            NativeMemory.At<byte>(d, 1)  = (byte)(n0 >> 8);
-            NativeMemory.At<byte>(d, 2)  = (byte)n0;
-            NativeMemory.At<byte>(d, 3)  = (byte)(n1 >> 16);
-            NativeMemory.At<byte>(d, 4)  = (byte)(n1 >> 8);
-            NativeMemory.At<byte>(d, 5)  = (byte)n1;
-            NativeMemory.At<byte>(d, 6)  = (byte)(n2 >> 16);
-            NativeMemory.At<byte>(d, 7)  = (byte)(n2 >> 8);
-            NativeMemory.At<byte>(d, 8)  = (byte)n2;
-            NativeMemory.At<byte>(d, 9)  = (byte)(n3 >> 16);
-            NativeMemory.At<byte>(d, 10) = (byte)(n3 >> 8);
-            NativeMemory.At<byte>(d, 11) = (byte)n3;
+            uint n0 = BitOperations.ReverseEndianness((a0 << 26) | (b0 << 20) | (c0 << 14) | (d0 << 8));
+            uint n1 = BitOperations.ReverseEndianness((a1 << 26) | (b1 << 20) | (c1 << 14) | (d1 << 8));
+            uint n2 = BitOperations.ReverseEndianness((a2 << 26) | (b2 << 20) | (c2 << 14) | (d2 << 8));
+            uint n3 = BitOperations.ReverseEndianness((a3 << 26) | (b3 << 20) | (c3 << 14) | (d3 << 8));
+
+            ulong lo8 = (ulong)n0 | ((ulong)n1 << 24) | ((ulong)n2 << 48);
+            uint hi4 = (n2 >> 16) | (n3 << 8);
+            NativeMemory.WriteUnaligned<ulong>(d, lo8);
+            NativeMemory.WriteUnaligned<uint>(d + (nint)8, hi4);
 
             s = s + (nint)16;
             d = d + (nint)12;

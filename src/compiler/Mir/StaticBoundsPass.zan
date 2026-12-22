@@ -96,7 +96,7 @@ internal class BoundsModCache {
                     string full = mod.Interner.Get(owner.FullNameId);
                     if (full == "System.Span" || full == "System.ReadOnlySpan") {
                         string fname = mod.Interner.Get(fs.NameId);
-                        if (fname == "length") { tag = BoundsModCache.SpanFieldLength; }
+                        if (fname == "len" || fname == "length") { tag = BoundsModCache.SpanFieldLength; }
                         else if (fname == "arr") { tag = BoundsModCache.SpanFieldArr; }
                         else if (fname == "offset") { tag = BoundsModCache.SpanFieldOffset; }
                     }
@@ -241,6 +241,11 @@ internal class LocalLenScratch {
             } else if (inst.Op == MirOp.Cast && dst >= 0 && dst < nLocals &&
                        inst.SrcA >= 0 && inst.SrcA < nLocals && this.LocalLenOf[inst.SrcA] >= 0 &&
                        StaticBoundsPass.IsSafeLenIndexType(mod, fn, dst)) {
+                this.SetLen(dst, this.LocalLenOf[inst.SrcA], this.LocalLenIsList[inst.SrcA]);
+            } else if (inst.Op == MirOp.Binary && inst.TokenOp == TokenKind.Amp &&
+                       dst >= 0 && dst < nLocals && inst.SrcA >= 0 && inst.SrcA < nLocals &&
+                       this.LocalLenOf[inst.SrcA] >= 0 &&
+                       StaticBoundsPass.IsNonNegSignClampLocal(fn, defBlk, defPos, inst.SrcA, inst.SrcB)) {
                 this.SetLen(dst, this.LocalLenOf[inst.SrcA], this.LocalLenIsList[inst.SrcA]);
             }
         }
@@ -440,10 +445,16 @@ public partial class StaticBoundsPass {
     private static bool HasAccess(MirModule mod, MirFunc fn, BoundsModCache cache) {
         for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
             MirBlock blk = fn.Blocks[b];
+            bool blkSawSpanOff = false;
             for (int i = 0; i < blk.Insts.Count; i = i + 1) {
                 MirInst inst = blk.Insts[i];
                 MirOp iop = inst.Op;
                 if (iop == MirOp.GetElem || iop == MirOp.SetElem || iop == MirOp.IndexAddr) {
+                    return true;
+                }
+                if (iop == MirOp.GetField && !blkSawSpanOff && cache.IsSpanField(mod, inst, BoundsModCache.SpanFieldOffset)) {
+                    blkSawSpanOff = true;
+                } else if (blkSawSpanOff && (iop == MirOp.Load || iop == MirOp.Store)) {
                     return true;
                 }
                 if (iop == MirOp.Call && inst.ArgLen >= 2) {
@@ -577,6 +588,7 @@ public partial class StaticBoundsPass {
             bool isReach = reachable[b];
             bool blkAcc = false;
             bool blkLenCand = false;
+            bool blkSawSpanOff = false;
             for (int i = 0; i < blk.Insts.Count; i = i + 1) {
                 MirInst inst = blk.Insts[i];
                 int d = inst.DstLocal;
@@ -602,12 +614,17 @@ public partial class StaticBoundsPass {
                 if (isReach) {
                     if (iop == MirOp.Cmp) {
                         hasCmp = true;
-                    } else if (!blkAcc && (iop == MirOp.GetElem || iop == MirOp.SetElem || iop == MirOp.IndexAddr)) {
+                    } else if (!blkAcc && (iop == MirOp.GetElem || iop == MirOp.SetElem || iop == MirOp.IndexAddr ||
+                                           (blkSawSpanOff && (iop == MirOp.Load || iop == MirOp.Store)))) {
                         blkAcc = true;
-                    } else if (!blkLenCand && iop == MirOp.GetField && d >= 0 && d < nLocals) {
-                        if (((inst.Flags & MirInstFlags.ArrayLength()) != 0 && (inst.Flags & MirInstFlags.MultiDimArray()) == 0) ||
-                            (inst.Flags & MirInstFlags.StringLength()) != 0 ||
-                            cache.IsSpanField(mod, inst, BoundsModCache.SpanFieldLength)) {
+                    } else if (iop == MirOp.GetField && d >= 0 && d < nLocals) {
+                        if (!blkSawSpanOff && cache.IsSpanField(mod, inst, BoundsModCache.SpanFieldOffset)) {
+                            blkSawSpanOff = true;
+                        }
+                        if (!blkLenCand &&
+                            (((inst.Flags & MirInstFlags.ArrayLength()) != 0 && (inst.Flags & MirInstFlags.MultiDimArray()) == 0) ||
+                             (inst.Flags & MirInstFlags.StringLength()) != 0 ||
+                             cache.IsSpanField(mod, inst, BoundsModCache.SpanFieldLength))) {
                             blkLenCand = true;
                         }
                     } else if (iop == MirOp.Call && inst.ArgLen >= 1 && (!blkAcc || !blkLenCand)) {
@@ -799,6 +816,23 @@ public partial class StaticBoundsPass {
                     if (stepLattice && lattice != null && latState != null) { lattice.StepInst(latState, inst); }
                     continue;
                 }
+                if (inst.Op == MirOp.Load || inst.Op == MirOp.Store) {
+                    int spRecv = -1;
+                    int userIdx = -1;
+                    if (StaticBoundsPass.TryExtractBranchlessSpanPtrAccess(mod, fn, cache, defBlk, defPos, inst.SrcA, out spRecv, out userIdx)) {
+                        int canonSpan = StaticBoundsPass.ResolveLocalChain(fn, defBlk, defPos, spRecv, true, 0);
+                        bool reported = StaticBoundsPass.CheckContainerCallAccess(
+                            mod, fn, diag, strict, hasConstInt, constIntVal, defBlk, defPos,
+                            defs, addrTaken, lenOf, idom, branchFacts, loopFacts,
+                            idxHasBranchFact, blkHasLoopFact,
+                            b, redefinedStamp, blockStamp, bbHadMutCall, false,
+                            canonSpan, userIdx, inst.Span, ref stats);
+                        if (!reported && lattice != null && latState != null) {
+                            int trustedSp = (canonSpan >= 0 && canonSpan < nLocals && defs[canonSpan] <= 1) ? canonSpan : -1;
+                            lattice.CheckAccess(diag, strict, latState, bbHadMutCall, false, trustedSp, false, -1L, userIdx, inst.Span, ref stats);
+                        }
+                    }
+                }
                 if (inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect || inst.Op == MirOp.Store) {
                     bbHadMutCall = true;
                     StaticBoundsPass.InvalidateMutableContainerLens(bbLenOf, bbLenKind, activeBbLocals, inActiveBb, ref activeBbCount);
@@ -818,6 +852,10 @@ public partial class StaticBoundsPass {
                         StaticBoundsPass.SetBbLen(bbLenOf, bbLenKind, activeBbLocals, inActiveBb, ref activeBbCount, dst, bbLenOf[inst.SrcA], bbLenKind[inst.SrcA]);
                     } else if (inst.Op == MirOp.Cast && inst.SrcA >= 0 && inst.SrcA < nLocals &&
                                bbLenOf[inst.SrcA] >= 0 && StaticBoundsPass.IsSafeLenIndexType(mod, fn, dst)) {
+                        StaticBoundsPass.SetBbLen(bbLenOf, bbLenKind, activeBbLocals, inActiveBb, ref activeBbCount, dst, bbLenOf[inst.SrcA], bbLenKind[inst.SrcA]);
+                    } else if (inst.Op == MirOp.Binary && inst.TokenOp == TokenKind.Amp &&
+                               inst.SrcA >= 0 && inst.SrcA < nLocals && bbLenOf[inst.SrcA] >= 0 &&
+                               StaticBoundsPass.IsNonNegSignClampLocal(fn, defBlk, defPos, inst.SrcA, inst.SrcB)) {
                         StaticBoundsPass.SetBbLen(bbLenOf, bbLenKind, activeBbLocals, inActiveBb, ref activeBbCount, dst, bbLenOf[inst.SrcA], bbLenKind[inst.SrcA]);
                     } else {
                         StaticBoundsPass.InvalidateContainerReassigned(bbLenOf, bbLenKind, activeBbLocals, inActiveBb, ref activeBbCount, dst);
@@ -915,6 +953,17 @@ public partial class StaticBoundsPass {
                     } else if (inst.Op == MirOp.Cast && inst.SrcA >= 0 && inst.SrcA < nLocals) {
                         if (lenOf[inst.SrcA] >= 0) {
                             if (StaticBoundsPass.IsSafeLenIndexType(mod, fn, dst)) {
+                                lenOf[dst] = lenOf[inst.SrcA];
+                                changed = true;
+                                anyFound = true;
+                            }
+                        } else if (defs[inst.SrcA] == 1) {
+                            sawPending = true;
+                        }
+                    } else if (inst.Op == MirOp.Binary && inst.TokenOp == TokenKind.Amp &&
+                               inst.SrcA >= 0 && inst.SrcA < nLocals && inst.SrcB >= 0 && inst.SrcB < nLocals) {
+                        if (lenOf[inst.SrcA] >= 0) {
+                            if (StaticBoundsPass.IsNonNegSignClampLocal(fn, defBlk, defPos, inst.SrcA, inst.SrcB)) {
                                 lenOf[dst] = lenOf[inst.SrcA];
                                 changed = true;
                                 anyFound = true;
@@ -1115,6 +1164,94 @@ public partial class StaticBoundsPass {
         return full == "System.Span" || full == "System.ReadOnlySpan";
     }
 
+    internal static bool IsNonNegSignClampLocal(
+        MirFunc fn, int[] defBlk, int[] defPos, int rawLocal, int invMaskLocal
+    ) {
+        if (rawLocal < 0 || rawLocal >= fn.Locals.Count ||
+            invMaskLocal < 0 || invMaskLocal >= fn.Locals.Count || defBlk[invMaskLocal] < 0) {
+            return false;
+        }
+        MirInst invDef = fn.Blocks[defBlk[invMaskLocal]].Insts[defPos[invMaskLocal]];
+        if (invDef.Op != MirOp.Unary || invDef.TokenOp != TokenKind.Tilde) { return false; }
+        int smLocal = invDef.SrcA;
+        if (smLocal < 0 || smLocal >= fn.Locals.Count || defBlk[smLocal] < 0) { return false; }
+        MirInst smDef = fn.Blocks[defBlk[smLocal]].Insts[defPos[smLocal]];
+        if (smDef.Op != MirOp.Binary || smDef.TokenOp != TokenKind.GreaterGreater || smDef.SrcA != rawLocal) {
+            return false;
+        }
+        int shiftLocal = smDef.SrcB;
+        if (shiftLocal < 0 || shiftLocal >= fn.Locals.Count || defBlk[shiftLocal] < 0) { return false; }
+        MirInst cDef = fn.Blocks[defBlk[shiftLocal]].Insts[defPos[shiftLocal]];
+        return cDef.Op == MirOp.ConstInt && cDef.IntVal == 31L;
+    }
+
+    private static int UnwrapWideningToI64Cast(
+        MirModule mod, MirFunc fn, int[] defBlk, int[] defPos, int local
+    ) {
+        if (local < 0 || local >= fn.Locals.Count) { return local; }
+        if (MirCfgUtil.LocalTypeKind(mod, fn, local) != TypeKind.I64) { return local; }
+        int b = defBlk[local];
+        if (b < 0) { return local; }
+        MirInst inst = fn.Blocks[b].Insts[defPos[local]];
+        if (inst.Op != MirOp.Cast || inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count) { return local; }
+        TypeKind sk = MirCfgUtil.LocalTypeKind(mod, fn, inst.SrcA);
+        if (sk == TypeKind.I8 || sk == TypeKind.U8 || sk == TypeKind.I16 || sk == TypeKind.U16 ||
+            sk == TypeKind.Char || sk == TypeKind.I32 || sk == TypeKind.U32 ||
+            sk == TypeKind.I64 || sk == TypeKind.NInt) {
+            return inst.SrcA;
+        }
+        return local;
+    }
+
+    internal static bool TryExtractBranchlessSpanPtrAccess(
+        MirModule mod, MirFunc fn, BoundsModCache cache, int[] defBlk, int[] defPos,
+        int ptrLocal, out int spanLocal, out int userIdx
+    ) {
+        spanLocal = -1;
+        userIdx = -1;
+        int nLocals = fn.Locals.Count;
+        if (ptrLocal < 0 || ptrLocal >= nLocals || defBlk[ptrLocal] < 0) { return false; }
+        MirInst ptrDef = fn.Blocks[defBlk[ptrLocal]].Insts[defPos[ptrLocal]];
+        if (ptrDef.Op != MirOp.Binary || ptrDef.TokenOp != TokenKind.Plus) { return false; }
+        int effIdxLocal = ptrDef.SrcB;
+        if (effIdxLocal < 0 || effIdxLocal >= nLocals || defBlk[effIdxLocal] < 0) { return false; }
+        MirInst idxDef = fn.Blocks[defBlk[effIdxLocal]].Insts[defPos[effIdxLocal]];
+        if (idxDef.Op != MirOp.Binary || idxDef.TokenOp != TokenKind.Plus) { return false; }
+        int offLocal = StaticBoundsPass.UnwrapWideningToI64Cast(mod, fn, defBlk, defPos, idxDef.SrcA);
+        if (offLocal < 0 || offLocal >= nLocals || defBlk[offLocal] < 0) { return false; }
+        MirInst offDef = fn.Blocks[defBlk[offLocal]].Insts[defPos[offLocal]];
+        if (!cache.IsSpanField(mod, offDef, BoundsModCache.SpanFieldOffset)) { return false; }
+        int spOff = StaticBoundsPass.ResolveLocalChain(fn, defBlk, defPos, offDef.SrcA, true, 0);
+        if (spOff < 0) { return false; }
+
+        int basePtrLocal = ptrDef.SrcA;
+        if (basePtrLocal < 0 || basePtrLocal >= nLocals || defBlk[basePtrLocal] < 0) { return false; }
+        MirInst basePtrDef = fn.Blocks[defBlk[basePtrLocal]].Insts[defPos[basePtrLocal]];
+        if (basePtrDef.Op != MirOp.Cast) { return false; }
+        int baseNint = basePtrDef.SrcA;
+        if (baseNint < 0 || baseNint >= nLocals || defBlk[baseNint] < 0) { return false; }
+        MirInst pipeDef = fn.Blocks[defBlk[baseNint]].Insts[defPos[baseNint]];
+        if (pipeDef.Op != MirOp.Binary || pipeDef.TokenOp != TokenKind.Pipe) { return false; }
+        int maskedArr = pipeDef.SrcA;
+        if (maskedArr < 0 || maskedArr >= nLocals || defBlk[maskedArr] < 0) { return false; }
+        MirInst ampDef = fn.Blocks[defBlk[maskedArr]].Insts[defPos[maskedArr]];
+        if (ampDef.Op != MirOp.Binary || ampDef.TokenOp != TokenKind.Amp) { return false; }
+        int arrNint = ampDef.SrcA;
+        if (arrNint < 0 || arrNint >= nLocals || defBlk[arrNint] < 0) { return false; }
+        MirInst arrCastDef = fn.Blocks[defBlk[arrNint]].Insts[defPos[arrNint]];
+        if (arrCastDef.Op != MirOp.Cast) { return false; }
+        int arrLocal = arrCastDef.SrcA;
+        if (arrLocal < 0 || arrLocal >= nLocals || defBlk[arrLocal] < 0) { return false; }
+        MirInst arrDef = fn.Blocks[defBlk[arrLocal]].Insts[defPos[arrLocal]];
+        if (!cache.IsSpanField(mod, arrDef, BoundsModCache.SpanFieldArr)) { return false; }
+        int spArr = StaticBoundsPass.ResolveLocalChain(fn, defBlk, defPos, arrDef.SrcA, true, 0);
+        if (spArr != spOff) { return false; }
+
+        spanLocal = spOff;
+        userIdx = StaticBoundsPass.UnwrapWideningToI64Cast(mod, fn, defBlk, defPos, idxDef.SrcB);
+        return userIdx >= 0 && userIdx < nLocals;
+    }
+
     internal static bool TryExtractInlinedSpanAccessFast(
         MirModule mod, MirFunc fn, BoundsModCache cache, int[] defBlk, int[] defPos,
         int arrLocal, int idxLocal, out int spanLocal, out int userIdx
@@ -1129,7 +1266,7 @@ public partial class StaticBoundsPass {
         MirInst idxDef = fn.Blocks[iBlk].Insts[defPos[idxLocal]];
         if (!cache.IsSpanField(mod, arrDef, BoundsModCache.SpanFieldArr)) { return false; }
         if (idxDef.Op != MirOp.Binary || idxDef.TokenOp != TokenKind.Plus) { return false; }
-        int offLocal = idxDef.SrcA;
+        int offLocal = StaticBoundsPass.UnwrapWideningToI64Cast(mod, fn, defBlk, defPos, idxDef.SrcA);
         if (offLocal < 0 || offLocal >= fn.Locals.Count || defBlk[offLocal] < 0) { return false; }
         MirInst offDef = fn.Blocks[defBlk[offLocal]].Insts[defPos[offLocal]];
         if (!cache.IsSpanField(mod, offDef, BoundsModCache.SpanFieldOffset)) { return false; }
@@ -1137,7 +1274,7 @@ public partial class StaticBoundsPass {
         int spB = StaticBoundsPass.ResolveLocalChain(fn, defBlk, defPos, offDef.SrcA, true, 0);
         if (spA < 0 || spA != spB) { return false; }
         spanLocal = spA;
-        userIdx = idxDef.SrcB;
+        userIdx = StaticBoundsPass.UnwrapWideningToI64Cast(mod, fn, defBlk, defPos, idxDef.SrcB);
         return userIdx >= 0 && userIdx < fn.Locals.Count;
     }
 
@@ -1155,7 +1292,7 @@ public partial class StaticBoundsPass {
         MirInst idxDef = fn.Blocks[iBlk].Insts[defPos[idxLocal]];
         if (!StaticBoundsPass.IsSpanFieldNamed(mod, arrDef, "arr")) { return false; }
         if (idxDef.Op != MirOp.Binary || idxDef.TokenOp != TokenKind.Plus) { return false; }
-        int offLocal = idxDef.SrcA;
+        int offLocal = StaticBoundsPass.UnwrapWideningToI64Cast(mod, fn, defBlk, defPos, idxDef.SrcA);
         if (offLocal < 0 || offLocal >= fn.Locals.Count || defBlk[offLocal] < 0) { return false; }
         MirInst offDef = fn.Blocks[defBlk[offLocal]].Insts[defPos[offLocal]];
         if (!StaticBoundsPass.IsSpanFieldNamed(mod, offDef, "offset")) { return false; }
@@ -1163,7 +1300,7 @@ public partial class StaticBoundsPass {
         int spB = StaticBoundsPass.ResolveLocalChain(fn, defBlk, defPos, offDef.SrcA, true, 0);
         if (spA < 0 || spA != spB) { return false; }
         spanLocal = spA;
-        userIdx = idxDef.SrcB;
+        userIdx = StaticBoundsPass.UnwrapWideningToI64Cast(mod, fn, defBlk, defPos, idxDef.SrcB);
         return userIdx >= 0 && userIdx < fn.Locals.Count;
     }
 

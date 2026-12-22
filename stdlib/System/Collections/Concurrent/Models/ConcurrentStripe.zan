@@ -4,61 +4,90 @@ using System.Threading;
 
 namespace System.Collections.Concurrent;
 
-// 分段锁条带节点，封装单个字典分片与其互斥锁。
+// 分段锁条带节点：采用内联 TTAS 原子自旋锁 + 64 字节缓存行填充隔离伪共享，
+// 消除每条带 OS pthread_mutex 分配与跨 FFI 加解锁开销。
 public class ConcurrentStripe<TKey, TValue> : IDisposable {
-    public nint mtx;
-    public Dict<TKey, TValue> map;
+    private int gate;
     public bool disposed;
+    public Dict<TKey, TValue> map;
+    private long pad0;
+    private long pad1;
+    private long pad2;
+    private long pad3;
+    private long pad4;
+    private long pad5;
 
     public ConcurrentStripe() {
-        this.mtx = Mutex.Create();
-        this.map = new Dict<TKey, TValue>();
+        this.gate = 0;
         this.disposed = false;
+        this.map = new Dict<TKey, TValue>();
     }
 
+    [NoInline]
+    private void LockContended() {
+        int spins = 0;
+        while (true) {
+            while (Atomic.Load(ref this.gate, MemoryOrder.Relaxed) != 0) {
+                if (spins < 64) {
+                    Atomic.Pause();
+                    spins = spins + 1;
+                } else {
+                    Thread.Sleep(0);
+                }
+            }
+            if (Atomic.CompareExchangeBool(ref this.gate, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+        }
+    }
+
+    [AlwaysInline]
+    internal void RawLock() {
+        if (!Atomic.CompareExchangeBool(ref this.gate, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            this.LockContended();
+        }
+    }
+
+    [AlwaysInline]
+    public void Unlock() {
+        Atomic.Store(ref this.gate, 0, MemoryOrder.Release);
+    }
+
+    [NoInline]
+    private static void ThrowDisposed() {
+        throw new ObjectDisposedException("ConcurrentStripe");
+    }
+
+    [AlwaysInline]
+    public void Lock() {
+        if (this.disposed) {
+            ConcurrentStripe<TKey, TValue>.ThrowDisposed();
+        }
+        this.RawLock();
+        if (this.disposed || this.map == null) {
+            this.Unlock();
+            ConcurrentStripe<TKey, TValue>.ThrowDisposed();
+        }
+    }
 
     public void Dispose() {
-        nint m = 0;
-        lock (this) {
-            if (this.disposed) { return; }
-            this.disposed = true;
-            m = this.mtx;
+        if (this.disposed) { return; }
+        this.RawLock();
+        if (this.disposed) {
+            this.Unlock();
+            return;
         }
-        if (m != 0) {
-            Mutex.Lock(m);
-            if (this.map != null) {
-                this.map.Clear();
-                this.map = null;
-            }
-            this.mtx = 0;
-            Mutex.Unlock(m);
-            Mutex.Destroy(m);
-        } else if (this.map != null) {
-            this.map.Clear();
-            this.map = null;
+        this.disposed = true;
+        Dict<TKey, TValue> m = this.map;
+        this.map = null;
+        if (m != null) {
+            m.Clear();
         }
-    }
-
-    public void Lock() {
-        nint m = this.mtx;
-        if (m == 0 || this.disposed) {
-            throw new ObjectDisposedException("ConcurrentStripe");
-        }
-        Mutex.Lock(m);
-        if (this.disposed || this.map == null) {
-            Mutex.Unlock(m);
-            throw new ObjectDisposedException("ConcurrentStripe");
-        }
-    }
-
-    public void Unlock() {
-        nint m = this.mtx;
-        if (m != 0) {
-            Mutex.Unlock(m);
-        }
+        this.Unlock();
     }
 
     public Dict<TKey, TValue> Map {
+        [AlwaysInline]
         get { return this.map; }
     }
 }

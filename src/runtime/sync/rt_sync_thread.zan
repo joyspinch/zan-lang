@@ -5,28 +5,53 @@
 
 namespace Zan.Runtime.Sync;
 
-// Monitor bucket offsets (SyncMonBucket = 64 bytes):
-//  0..39: lock (Win64 SRWLOCK @ 0; Linux pthread_mutex_t 40B @ 0)
-//  40: nint Head
-//  48: nint FreeList
-//  56: uint FreeCount, 60: uint Gate (both +8 on Linux-arm64)
+// Monitor bucket offsets:
+//  Win64 / macOS (64 bytes):
+//    0..7:   lock (Win64 SRWLOCK 8B @ 0; macOS os_unfair_lock 4B @ 0)
+//    8..15:  ulong ThinObj   (0 = empty & Head==0; 2 = Head!=0; obj|[0..3] = thin-locked)
+//   16..23:  ulong ThinOwner (owner MonSelf())
+//   24..27:  uint  ThinRec   (owner recursion count >= 1)
+//   40: nint Head, 48: nint FreeList, 56: uint FreeCount, 60: uint Gate
+//  Linux-x64 (88 bytes) / Linux-arm64 (96 bytes):
+//    0..39 (47): pthread_mutex_t
+//   40 (48): Head, 48 (56): FreeList, 56 (64): FreeCount, 60 (68): Gate
+//   64 (72): ThinObj, 72 (80): ThinOwner, 80 (88): ThinRec
 static class MonOff {
     internal const int BUCKETS = 256;
     internal const uint FREE_CAP = 4U;
     internal const int SPIN = 128;
+    internal const ulong THIN_CONTENDED = 1UL;
+    internal const ulong THIN_HAS_HEAD = 2UL;
+    internal const ulong THIN_FLAGS_MASK = 3UL;
+    internal const ulong THIN_OWNER_SENTINEL = 0xFFFFFFFFFFFFFFFFUL;
 
-#if !WINDOWS && !APPLE && ARM64
-    internal const long B_SIZE = 72L;
+#if WINDOWS || APPLE
+    internal const long B_SIZE = 64L;
+    internal const long B_LOCK = 0L;
+    internal const long B_THIN_OBJ = 8L;
+    internal const long B_THIN_OWNER = 16L;
+    internal const long B_THIN_REC = 24L;
+    internal const long B_HEAD = 40L;
+    internal const long B_FREE_LIST = 48L;
+    internal const long B_FREE_COUNT = 56L;
+#elif ARM64
+    internal const long B_SIZE = 96L;
     internal const long B_LOCK = 0L;
     internal const long B_HEAD = 48L;
     internal const long B_FREE_LIST = 56L;
     internal const long B_FREE_COUNT = 64L;
+    internal const long B_THIN_OBJ = 72L;
+    internal const long B_THIN_OWNER = 80L;
+    internal const long B_THIN_REC = 88L;
 #else
-    internal const long B_SIZE = 64L;
+    internal const long B_SIZE = 88L;
     internal const long B_LOCK = 0L;
     internal const long B_HEAD = 40L;
     internal const long B_FREE_LIST = 48L;
     internal const long B_FREE_COUNT = 56L;
+    internal const long B_THIN_OBJ = 64L;
+    internal const long B_THIN_OWNER = 72L;
+    internal const long B_THIN_REC = 80L;
 #endif
 
     // Monitor block layout:
@@ -278,6 +303,9 @@ static class RtSyncThread {
         Atomic.FetchAdd(ref s_monBlocksAllocated, -1L, MemoryOrder.Relaxed);
     }
 
+    [DllImport("crt", EntryPoint = "zan_rt_oom_active")]
+    static extern int RtOomActive();
+
     [DllImport("crt", EntryPoint = "zan_rt_oom_hit")]
     static extern int RtOomHit(nint site);
 
@@ -328,42 +356,93 @@ static class RtSyncThread {
         return sb;
     }
 
-    [Export("zan_monitor_enter")]
-    public static void MonitorEnter(nint obj) {
-        if (obj == (nint)0) return;
+    // Maintain Invariant I1 under MonLock(b): whenever B_HEAD is non-empty, B_THIN_OBJ
+    // has THIN_HAS_HEAD (bit 1 = 2UL) set so B_THIN_OBJ can never equal 0UL or an
+    // unflagged thin pointer.
+    static void MonEnsureHeadFlaggedLocked(nint b) {
+        nint tp = b + (nint)MonOff.B_THIN_OBJ;
+        ulong cur = Atomic.LoadAt<ulong>(tp, MemoryOrder.Acquire);
+        while ((cur & MonOff.THIN_HAS_HEAD) == 0UL) {
+            ulong next = cur == 0UL ? MonOff.THIN_HAS_HEAD : (cur | MonOff.THIN_HAS_HEAD);
+            ulong prev = Atomic.CompareExchangeAt<ulong>(tp, cur, next, MemoryOrder.AcqRel, MemoryOrder.Acquire);
+            if (prev == cur) return;
+            cur = prev;
+        }
+    }
+
+    [NoInline]
+    static void MonitorEnterSlow(nint obj, nint b) {
         ulong self = MonSelf();
-        nint b = MonBucketAt(MonBucketIdx(obj));
+        ulong uobj = (ulong)obj;
+        ulong state = Atomic.LoadAt<ulong>(b + (nint)MonOff.B_THIN_OBJ, MemoryOrder.Acquire);
+        if ((uobj & 7UL) == 0UL && (state & ~MonOff.THIN_FLAGS_MASK) == uobj &&
+            Atomic.LoadAt<ulong>(b + (nint)MonOff.B_THIN_OWNER, MemoryOrder.Relaxed) == self) {
+            uint rec = NativeMemory.Read<uint>(b + (nint)MonOff.B_THIN_REC);
+            if (rec == 0xFFFFFFFFU) {
+                SyncPlat.RtFatal((nint)"monitor", (nint)"sync: monitor recursion overflow");
+            }
+            NativeMemory.Write<uint>(b + (nint)MonOff.B_THIN_REC, rec + 1U);
+            return;
+        }
 
         bool fast = MonLock(b);
-        nint sb = MonBucketFindLocked(b, obj);
         nint excess = (nint)0;
-
-        if (sb == (nint)0) {
-            sb = MonBlockPopFreeLocked(b);
-            if (sb == (nint)0) {
+        nint sb = (nint)0;
+        while (true) {
+            ulong curThin = Atomic.LoadAt<ulong>(b + (nint)MonOff.B_THIN_OBJ, MemoryOrder.Acquire);
+            bool objIsThin = (uobj & 7UL) == 0UL && (curThin & ~MonOff.THIN_FLAGS_MASK) == uobj;
+            sb = MonBucketFindLocked(b, obj);
+            if (sb != (nint)0) {
+                break;
+            }
+            nint cand = excess != (nint)0 ? excess : MonBlockPopFreeLocked(b);
+            if (cand == (nint)0) {
                 MonUnlock(b, fast);
                 nint fresh = MonBlockAllocNew();
                 if (fresh == (nint)0) {
                     SyncPlat.RtFatal((nint)"oom", (nint)"sync: monitor block alloc failed");
                 }
+                excess = fresh;
                 fast = MonLock(b);
-                sb = MonBucketFindLocked(b, obj);
-                if (sb == (nint)0) {
-                    sb = fresh;
-                } else if (!MonBlockRecycleLocked(b, fresh)) {
-                    excess = fresh;
+                continue;
+            }
+            if (cand == excess) excess = (nint)0;
+
+            if (objIsThin) {
+                ulong flagged = curThin | MonOff.THIN_FLAGS_MASK;
+                ulong prev = Atomic.CompareExchangeAt<ulong>(b + (nint)MonOff.B_THIN_OBJ, curThin, flagged, MemoryOrder.AcqRel, MemoryOrder.Acquire);
+                if (prev != curThin) {
+                    excess = cand;
+                    continue;
                 }
+                NativeMemory.Write<nint>(cand + (nint)MonOff.SB_OBJ, obj);
+                NativeMemory.Write<uint>(cand + (nint)MonOff.SB_REC, 1U);
+                NativeMemory.Write<uint>(cand + (nint)MonOff.SB_WAITERS, 0U);
+                Atomic.StoreAt<ulong>(cand + (nint)MonOff.SB_OWNER, MonOff.THIN_OWNER_SENTINEL, MemoryOrder.Relaxed);
+                NativeMemory.Write<nint>(cand + (nint)MonOff.SB_NEXT, NativeMemory.Read<nint>(b + (nint)MonOff.B_HEAD));
+                NativeMemory.Write<nint>(b + (nint)MonOff.B_HEAD, cand);
+                sb = cand;
+                break;
             }
-            if (NativeMemory.Read<nint>(sb + (nint)MonOff.SB_OBJ) != obj) {
-                NativeMemory.Write<nint>(sb + (nint)MonOff.SB_OBJ, obj);
-                NativeMemory.Write<uint>(sb + (nint)MonOff.SB_REC, 1U);
-                NativeMemory.Write<uint>(sb + (nint)MonOff.SB_WAITERS, 0U);
-                Atomic.StoreAt<ulong>(sb + (nint)MonOff.SB_OWNER, self, MemoryOrder.Relaxed);
-                NativeMemory.Write<nint>(sb + (nint)MonOff.SB_NEXT, NativeMemory.Read<nint>(b + (nint)MonOff.B_HEAD));
-                NativeMemory.Write<nint>(b + (nint)MonOff.B_HEAD, sb);
-                MonUnlock(b, fast);
-                return;
+
+            MonEnsureHeadFlaggedLocked(b);
+            ulong afterFlag = Atomic.LoadAt<ulong>(b + (nint)MonOff.B_THIN_OBJ, MemoryOrder.Acquire);
+            if ((uobj & 7UL) == 0UL && (afterFlag & ~MonOff.THIN_FLAGS_MASK) == uobj) {
+                excess = cand;
+                continue;
             }
+            NativeMemory.Write<nint>(cand + (nint)MonOff.SB_OBJ, obj);
+            NativeMemory.Write<uint>(cand + (nint)MonOff.SB_REC, 1U);
+            NativeMemory.Write<uint>(cand + (nint)MonOff.SB_WAITERS, 0U);
+            Atomic.StoreAt<ulong>(cand + (nint)MonOff.SB_OWNER, self, MemoryOrder.Relaxed);
+            NativeMemory.Write<nint>(cand + (nint)MonOff.SB_NEXT, NativeMemory.Read<nint>(b + (nint)MonOff.B_HEAD));
+            NativeMemory.Write<nint>(b + (nint)MonOff.B_HEAD, cand);
+            MonUnlock(b, fast);
+            return;
+        }
+
+        if (excess != (nint)0 && MonBlockRecycleLocked(b, excess)) {
+            excess = (nint)0;
         }
 
         ulong cur = Atomic.LoadAt<ulong>(sb + (nint)MonOff.SB_OWNER, MemoryOrder.Relaxed);
@@ -432,11 +511,77 @@ static class RtSyncThread {
         }
     }
 
-    [Export("zan_monitor_exit")]
-    public static void MonitorExit(nint obj) {
+    [Export("zan_monitor_enter")]
+    public static void MonitorEnter(nint obj) {
         if (obj == (nint)0) return;
-        ulong self = MonSelf();
         nint b = MonBucketAt(MonBucketIdx(obj));
+        ulong uobj = (ulong)obj;
+        if ((uobj & 7UL) == 0UL && RtOomActive() == 0 &&
+            Atomic.CompareExchangeAt<ulong>(b + (nint)MonOff.B_THIN_OBJ, 0UL, uobj, MemoryOrder.Acquire, MemoryOrder.Relaxed) == 0UL) {
+            NativeMemory.Write<uint>(b + (nint)MonOff.B_THIN_REC, 1U);
+            Atomic.StoreAt<ulong>(b + (nint)MonOff.B_THIN_OWNER, MonSelf(), MemoryOrder.Release);
+            return;
+        }
+        MonitorEnterSlow(obj, b);
+    }
+
+    [NoInline]
+    static void MonitorExitThinSlow(nint obj, nint b) {
+        bool fast = MonLock(b);
+        nint pp = b + (nint)MonOff.B_HEAD;
+        nint sb = NativeMemory.Read<nint>(pp);
+        while (sb != (nint)0 && NativeMemory.Read<nint>(sb + (nint)MonOff.SB_OBJ) != obj) {
+            pp = sb + (nint)MonOff.SB_NEXT;
+            sb = NativeMemory.Read<nint>(pp);
+        }
+        nint destroySb = (nint)0;
+        if (sb != (nint)0) {
+            Atomic.StoreAt<ulong>(sb + (nint)MonOff.SB_OWNER, 0UL, MemoryOrder.Relaxed);
+            if (NativeMemory.Read<uint>(sb + (nint)MonOff.SB_WAITERS) > 0U) {
+                Atomic.StoreAt<ulong>(b + (nint)MonOff.B_THIN_OBJ, MonOff.THIN_HAS_HEAD, MemoryOrder.Release);
+#if WINDOWS
+                SyncPlat.WinAcquireSrw(sb + (nint)MonOff.SB_PARK_LOCK);
+                NativeMemory.Write<uint>(sb + (nint)MonOff.SB_WAKE_SEQ, NativeMemory.Read<uint>(sb + (nint)MonOff.SB_WAKE_SEQ) + 1U);
+                SyncPlat.WinWakeCv(sb + (nint)MonOff.SB_PARK_CV);
+                SyncPlat.WinReleaseSrw(sb + (nint)MonOff.SB_PARK_LOCK);
+#else
+                SyncPlat.PosixMutexLock(sb + (nint)MonOff.SB_PARK_LOCK);
+                NativeMemory.Write<uint>(sb + (nint)MonOff.SB_WAKE_SEQ, NativeMemory.Read<uint>(sb + (nint)MonOff.SB_WAKE_SEQ) + 1U);
+                SyncPlat.PosixCondSignal(sb + (nint)MonOff.SB_PARK_CV);
+                SyncPlat.PosixMutexUnlock(sb + (nint)MonOff.SB_PARK_LOCK);
+#endif
+                MonUnlock(b, fast);
+                return;
+            }
+            NativeMemory.Write<nint>(pp, NativeMemory.Read<nint>(sb + (nint)MonOff.SB_NEXT));
+            if (!MonBlockRecycleLocked(b, sb)) destroySb = sb;
+        }
+        ulong nextThin = NativeMemory.Read<nint>(b + (nint)MonOff.B_HEAD) != (nint)0 ? MonOff.THIN_HAS_HEAD : 0UL;
+        Atomic.StoreAt<ulong>(b + (nint)MonOff.B_THIN_OBJ, nextThin, MemoryOrder.Release);
+        MonUnlock(b, fast);
+        if (destroySb != (nint)0) MonBlockDestroy(destroySb);
+    }
+
+    [NoInline]
+    static void MonitorExitSlow(nint obj, nint b) {
+        ulong self = MonSelf();
+        ulong uobj = (ulong)obj;
+        ulong state = Atomic.LoadAt<ulong>(b + (nint)MonOff.B_THIN_OBJ, MemoryOrder.Acquire);
+        if ((uobj & 7UL) == 0UL && (state & ~MonOff.THIN_FLAGS_MASK) == uobj &&
+            Atomic.LoadAt<ulong>(b + (nint)MonOff.B_THIN_OWNER, MemoryOrder.Relaxed) == self) {
+            uint rec = NativeMemory.Read<uint>(b + (nint)MonOff.B_THIN_REC);
+            if (rec > 1U) {
+                NativeMemory.Write<uint>(b + (nint)MonOff.B_THIN_REC, rec - 1U);
+                return;
+            }
+            Atomic.StoreAt<ulong>(b + (nint)MonOff.B_THIN_OWNER, 0UL, MemoryOrder.Relaxed);
+            if (state == uobj &&
+                Atomic.CompareExchangeAt<ulong>(b + (nint)MonOff.B_THIN_OBJ, uobj, 0UL, MemoryOrder.Release, MemoryOrder.Relaxed) == uobj) {
+                return;
+            }
+            MonitorExitThinSlow(obj, b);
+            return;
+        }
 
         bool fast = MonLock(b);
         nint pp = b + (nint)MonOff.B_HEAD;
@@ -450,9 +595,9 @@ static class RtSyncThread {
             MonUnlock(b, fast);
             return;
         }
-        uint rec = NativeMemory.Read<uint>(sb + (nint)MonOff.SB_REC) - 1U;
-        NativeMemory.Write<uint>(sb + (nint)MonOff.SB_REC, rec);
-        if (rec > 0U) {
+        uint rec2 = NativeMemory.Read<uint>(sb + (nint)MonOff.SB_REC) - 1U;
+        NativeMemory.Write<uint>(sb + (nint)MonOff.SB_REC, rec2);
+        if (rec2 > 0U) {
             MonUnlock(b, fast);
             return;
         }
@@ -475,9 +620,33 @@ static class RtSyncThread {
         }
 
         NativeMemory.Write<nint>(pp, NativeMemory.Read<nint>(sb + (nint)MonOff.SB_NEXT));
+        if (NativeMemory.Read<nint>(b + (nint)MonOff.B_HEAD) == (nint)0) {
+            Atomic.CompareExchangeAt<ulong>(b + (nint)MonOff.B_THIN_OBJ, MonOff.THIN_HAS_HEAD, 0UL, MemoryOrder.Release, MemoryOrder.Relaxed);
+        }
         if (MonBlockRecycleLocked(b, sb)) sb = (nint)0;
         MonUnlock(b, fast);
         if (sb != (nint)0) MonBlockDestroy(sb);
+    }
+
+    [Export("zan_monitor_exit")]
+    public static void MonitorExit(nint obj) {
+        if (obj == (nint)0) return;
+        nint b = MonBucketAt(MonBucketIdx(obj));
+        ulong uobj = (ulong)obj;
+        if (Atomic.LoadAt<ulong>(b + (nint)MonOff.B_THIN_OBJ, MemoryOrder.Relaxed) == uobj) {
+            uint rec = NativeMemory.Read<uint>(b + (nint)MonOff.B_THIN_REC);
+            if (rec > 1U) {
+                NativeMemory.Write<uint>(b + (nint)MonOff.B_THIN_REC, rec - 1U);
+                return;
+            }
+            Atomic.StoreAt<ulong>(b + (nint)MonOff.B_THIN_OWNER, 0UL, MemoryOrder.Relaxed);
+            if (Atomic.CompareExchangeAt<ulong>(b + (nint)MonOff.B_THIN_OBJ, uobj, 0UL, MemoryOrder.Release, MemoryOrder.Relaxed) == uobj) {
+                return;
+            }
+            MonitorExitThinSlow(obj, b);
+            return;
+        }
+        MonitorExitSlow(obj, b);
     }
 
     [Export("zan_monitor_debug_stats")]
@@ -486,6 +655,10 @@ static class RtSyncThread {
         for (uint i = 0U; i < (uint)MonOff.BUCKETS; i++) {
             nint b = MonBucketAt(i);
             bool fast = MonLock(b);
+            ulong thin = Atomic.LoadAt<ulong>(b + (nint)MonOff.B_THIN_OBJ, MemoryOrder.Acquire);
+            if ((thin & ~MonOff.THIN_FLAGS_MASK) != 0UL && (thin & MonOff.THIN_CONTENDED) == 0UL) {
+                used++;
+            }
             nint sb = NativeMemory.Read<nint>(b + (nint)MonOff.B_HEAD);
             while (sb != (nint)0) {
                 used++;

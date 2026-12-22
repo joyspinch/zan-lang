@@ -10,31 +10,55 @@ namespace System.Threading;
 // 4. 任务树监控：提供 ActiveCount、TotalCount、CompletedCount 与状态快照。
 [ThreadSafe]
 public class TaskGroup : IDisposable {
-    List<long> children;
-    int timeoutMs;
-    bool isCancelled;
-    bool isDisposed;
-    CancellationTokenRegistration parentReg;
+    private long c0;
+    private long c1;
+    private long c2;
+    private long c3;
+    private int childCount;
+    private List<long> extraChildren;
+    private int timeoutMs;
+    private int spinLock;
+    private bool isCancelled;
+    private bool isDisposed;
+    private CancellationTokenRegistration parentReg;
 
     public TaskGroup() {
-        this.children = new List<long>();
+        this.c0 = 0L;
+        this.c1 = 0L;
+        this.c2 = 0L;
+        this.c3 = 0L;
+        this.childCount = 0;
+        this.extraChildren = null;
         this.timeoutMs = 0;
+        this.spinLock = 0;
         this.isCancelled = false;
         this.isDisposed = false;
         this.parentReg = null;
     }
 
     public TaskGroup(int timeoutMs) {
-        this.children = new List<long>();
+        this.c0 = 0L;
+        this.c1 = 0L;
+        this.c2 = 0L;
+        this.c3 = 0L;
+        this.childCount = 0;
+        this.extraChildren = null;
         this.timeoutMs = timeoutMs;
+        this.spinLock = 0;
         this.isCancelled = false;
         this.isDisposed = false;
         this.parentReg = null;
     }
 
     public TaskGroup(CancellationToken token) {
-        this.children = new List<long>();
+        this.c0 = 0L;
+        this.c1 = 0L;
+        this.c2 = 0L;
+        this.c3 = 0L;
+        this.childCount = 0;
+        this.extraChildren = null;
         this.timeoutMs = 0;
+        this.spinLock = 0;
         this.isCancelled = false;
         this.isDisposed = false;
         this.parentReg = null;
@@ -42,23 +66,72 @@ public class TaskGroup : IDisposable {
     }
 
     public TaskGroup(CancellationToken token, int timeoutMs) {
-        this.children = new List<long>();
+        this.c0 = 0L;
+        this.c1 = 0L;
+        this.c2 = 0L;
+        this.c3 = 0L;
+        this.childCount = 0;
+        this.extraChildren = null;
         this.timeoutMs = timeoutMs;
+        this.spinLock = 0;
         this.isCancelled = false;
         this.isDisposed = false;
         this.parentReg = null;
         this.AttachToken(token);
     }
 
+    [AlwaysInline]
+    private void EnterLock() {
+        if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            return;
+        }
+        this.EnterLockContended();
+    }
+
+    [NoInline]
+    private void EnterLockContended() {
+        int spins = 0;
+        while (true) {
+            while (Atomic.Load(ref this.spinLock, MemoryOrder.Relaxed) != 0) {
+                Atomic.Pause();
+                spins = spins + 1;
+                if (spins >= 64) {
+                    Thread.Sleep(0);
+                    spins = 0;
+                }
+            }
+            if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+        }
+    }
+
+    [AlwaysInline]
+    private void ExitLock() {
+        Atomic.Store(ref this.spinLock, 0, MemoryOrder.Release);
+    }
+
+    [AlwaysInline]
+    private long GetChildLocked(int idx) {
+        if (idx == 0) { return this.c0; }
+        if (idx == 1) { return this.c1; }
+        if (idx == 2) { return this.c2; }
+        if (idx == 3) { return this.c3; }
+        return this.extraChildren[idx - 4];
+    }
+
     // 绑定外部取消令牌：当 token 触发取消时，向当前任务组广播取消。
     public void AttachToken(CancellationToken token) {
         if (token == null) { return; }
         CancellationTokenRegistration oldReg = null;
-        lock (this) {
-            if (this.isDisposed) { return; }
-            oldReg = this.parentReg;
-            this.parentReg = null;
+        this.EnterLock();
+        if (this.isDisposed) {
+            this.ExitLock();
+            return;
         }
+        oldReg = this.parentReg;
+        this.parentReg = null;
+        this.ExitLock();
         if (oldReg != null) {
             oldReg.Dispose();
         }
@@ -67,40 +140,52 @@ public class TaskGroup : IDisposable {
             self.CancelAll();
         });
         CancellationTokenRegistration toDispose = null;
-        lock (this) {
-            if (this.isDisposed) {
-                toDispose = newReg;
-            } else {
-                toDispose = this.parentReg;
-                this.parentReg = newReg;
-            }
+        this.EnterLock();
+        if (this.isDisposed) {
+            toDispose = newReg;
+        } else {
+            toDispose = this.parentReg;
+            this.parentReg = newReg;
         }
+        this.ExitLock();
         if (toDispose != null) {
             toDispose.Dispose();
         }
     }
 
     // 登记一个子任务句柄至当前任务树。
-    // B-ID239(6)：同时把它挂到"当前协程作用域"的运行时任务子链表上，
+    // B-ID239(6)：未完成子任务同时挂到"当前协程作用域"的运行时任务子链表上，
     // 之后取消父任务即结构化传播到本组全部子任务，父作用域收尾也不留孤儿。
     public long Add(long handle) {
-        if (handle == 0) { return 0; }
+        if (handle == 0L) { return 0L; }
         bool shouldCancel = false;
-        lock (this) {
-            if (this.isDisposed) {
-                shouldCancel = true;
-            } else {
-                this.children.Add(handle);
-                shouldCancel = this.isCancelled;
+        this.EnterLock();
+        if (this.isDisposed) {
+            shouldCancel = true;
+        } else {
+            int n = this.childCount;
+            if (n == 0) { this.c0 = handle; }
+            else if (n == 1) { this.c1 = handle; }
+            else if (n == 2) { this.c2 = handle; }
+            else if (n == 3) { this.c3 = handle; }
+            else {
+                if (this.extraChildren == null) {
+                    this.extraChildren = new List<long>(8);
+                }
+                this.extraChildren.Add(handle);
             }
+            this.childCount = n + 1;
+            shouldCancel = this.isCancelled;
         }
+        this.ExitLock();
         if (!shouldCancel) {
-            long parent = TaskTree.Current();
-            if (parent != 0) {
-                TaskTree.RegisterChild(parent, handle);
+            if (Task.IsDone(handle) == 0) {
+                long parent = TaskTree.Current();
+                if (parent != 0L) {
+                    TaskTree.RegisterChild(parent, handle);
+                }
             }
-        }
-        if (shouldCancel) {
+        } else if (Task.IsDone(handle) == 0) {
             Task.Cancel(handle);
         }
         return handle;
@@ -109,80 +194,105 @@ public class TaskGroup : IDisposable {
     // 当前任务组总纳管子任务数。
     public int TotalCount {
         get {
-            lock (this) {
-                if (this.isDisposed) { return 0; }
-                return this.children.Count;
-            }
+            this.EnterLock();
+            int n = this.isDisposed ? 0 : this.childCount;
+            this.ExitLock();
+            return n;
         }
     }
 
     // 当前处于活跃运行态的子任务数。
     public int ActiveCount {
         get {
-            lock (this) {
-                if (this.isDisposed) { return 0; }
-                int active = 0;
-                for (int i = 0; i < this.children.Count; i = i + 1) {
-                    if (Task.IsDone(this.children[i]) == 0) {
-                        active = active + 1;
-                    }
-                }
-                return active;
+            this.EnterLock();
+            if (this.isDisposed) {
+                this.ExitLock();
+                return 0;
             }
+            int active = 0;
+            int n = this.childCount;
+            for (int i = 0; i < n; i = i + 1) {
+                if (Task.IsDone(this.GetChildLocked(i)) == 0) {
+                    active = active + 1;
+                }
+            }
+            this.ExitLock();
+            return active;
         }
     }
 
     // 已完成的子任务数。
     public int CompletedCount {
         get {
-            lock (this) {
-                if (this.isDisposed) { return 0; }
-                int done = 0;
-                for (int i = 0; i < this.children.Count; i = i + 1) {
-                    if (Task.IsDone(this.children[i]) != 0) {
-                        done = done + 1;
-                    }
-                }
-                return done;
+            this.EnterLock();
+            if (this.isDisposed) {
+                this.ExitLock();
+                return 0;
             }
+            int done = 0;
+            int n = this.childCount;
+            for (int i = 0; i < n; i = i + 1) {
+                if (Task.IsDone(this.GetChildLocked(i)) != 0) {
+                    done = done + 1;
+                }
+            }
+            this.ExitLock();
+            return done;
         }
     }
 
     // 是否已被请求取消。
     public bool IsCancelled {
         get {
-            lock (this) {
-                return this.isCancelled;
-            }
+            this.EnterLock();
+            bool c = this.isCancelled;
+            this.ExitLock();
+            return c;
         }
     }
 
     // 获取所有子任务句柄列表副本。
     public List<long> GetChildren() {
-        List<long> list = new List<long>();
-        lock (this) {
-            if (this.isDisposed) { return list; }
-            for (int i = 0; i < this.children.Count; i = i + 1) {
-                list.Add(this.children[i]);
-            }
+        this.EnterLock();
+        if (this.isDisposed || this.childCount == 0) {
+            this.ExitLock();
+            return new List<long>();
         }
+        int n = this.childCount;
+        List<long> list = new List<long>(n);
+        for (int i = 0; i < n; i = i + 1) {
+            list.Add(this.GetChildLocked(i));
+        }
+        this.ExitLock();
         return list;
     }
 
     // 广播取消组内所有子任务。
     public void CancelAll() {
+        long t0 = 0L; long t1 = 0L; long t2 = 0L; long t3 = 0L;
+        int inlineCount = 0;
         List<long> targets = null;
-        lock (this) {
-            this.isCancelled = true;
-            if (this.isDisposed) { return; }
-            if (this.children.Count > 0) {
-                targets = new List<long>();
-                for (int i = 0; i < this.children.Count; i = i + 1) {
-                    targets.Add(this.children[i]);
-                }
+        this.EnterLock();
+        this.isCancelled = true;
+        if (this.isDisposed || this.childCount == 0) {
+            this.ExitLock();
+            return;
+        }
+        int n = this.childCount;
+        inlineCount = n <= 4 ? n : 4;
+        t0 = this.c0; t1 = this.c1; t2 = this.c2; t3 = this.c3;
+        if (n > 4) {
+            targets = new List<long>(n - 4);
+            for (int i = 4; i < n; i = i + 1) {
+                targets.Add(this.extraChildren[i - 4]);
             }
         }
+        this.ExitLock();
 
+        if (inlineCount >= 1) { Task.Cancel(t0); }
+        if (inlineCount >= 2) { Task.Cancel(t1); }
+        if (inlineCount >= 3) { Task.Cancel(t2); }
+        if (inlineCount >= 4) { Task.Cancel(t3); }
         if (targets != null) {
             for (int i = 0; i < targets.Count; i = i + 1) {
                 Task.Cancel(targets[i]);
@@ -195,18 +305,20 @@ public class TaskGroup : IDisposable {
     // 若设置了超时且超时到期，自动取消所有子任务并返回 false；若在时限内全部完成，返回 true。
     public Task<bool> WaitAll() {
         List<long> pending = null;
-        lock (this) {
-            if (this.isDisposed || this.children.Count == 0) {
-                return Task.FromResult(true);
-            }
-            for (int i = 0; i < this.children.Count; i = i + 1) {
-                long h = this.children[i];
-                if (Task.IsDone(h) == 0) {
-                    if (pending == null) { pending = new List<long>(); }
-                    pending.Add(h);
-                }
+        this.EnterLock();
+        if (this.isDisposed || this.childCount == 0) {
+            this.ExitLock();
+            return Task.FromResult(true);
+        }
+        int n = this.childCount;
+        for (int i = 0; i < n; i = i + 1) {
+            long h = this.GetChildLocked(i);
+            if (Task.IsDone(h) == 0) {
+                if (pending == null) { pending = new List<long>(n - i); }
+                pending.Add(h);
             }
         }
+        this.ExitLock();
         if (pending == null) {
             return Task.FromResult(true);
         }
@@ -230,25 +342,39 @@ public class TaskGroup : IDisposable {
 
     public void Dispose() {
         CancellationTokenRegistration reg = null;
-        List<long> targets = null;
-        lock (this) {
-            if (this.isDisposed) { return; }
-            this.isDisposed = true;
-            this.isCancelled = true;
-            reg = this.parentReg;
-            this.parentReg = null;
-            if (this.children != null && this.children.Count > 0) {
-                targets = this.children;
-                this.children = new List<long>();
-            }
+        long t0 = 0L; long t1 = 0L; long t2 = 0L; long t3 = 0L;
+        int inlineCount = 0;
+        List<long> extra = null;
+        this.EnterLock();
+        if (this.isDisposed) {
+            this.ExitLock();
+            return;
         }
+        this.isDisposed = true;
+        this.isCancelled = true;
+        reg = this.parentReg;
+        this.parentReg = null;
+        int n = this.childCount;
+        inlineCount = n <= 4 ? n : 4;
+        t0 = this.c0; t1 = this.c1; t2 = this.c2; t3 = this.c3;
+        extra = this.extraChildren;
+        this.c0 = 0L; this.c1 = 0L; this.c2 = 0L; this.c3 = 0L;
+        this.childCount = 0;
+        this.extraChildren = null;
+        this.ExitLock();
+
         if (reg != null) {
             reg.Dispose();
         }
-        if (targets != null) {
-            for (int i = 0; i < targets.Count; i = i + 1) {
-                if (Task.IsDone(targets[i]) == 0) {
-                    Task.Cancel(targets[i]);
+        if (inlineCount >= 1 && Task.IsDone(t0) == 0) { Task.Cancel(t0); }
+        if (inlineCount >= 2 && Task.IsDone(t1) == 0) { Task.Cancel(t1); }
+        if (inlineCount >= 3 && Task.IsDone(t2) == 0) { Task.Cancel(t2); }
+        if (inlineCount >= 4 && Task.IsDone(t3) == 0) { Task.Cancel(t3); }
+        if (extra != null) {
+            for (int i = 0; i < extra.Count; i = i + 1) {
+                long h = extra[i];
+                if (Task.IsDone(h) == 0) {
+                    Task.Cancel(h);
                 }
             }
         }

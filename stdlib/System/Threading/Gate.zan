@@ -9,11 +9,12 @@ namespace System.Threading;
 // <see cref="Signal"/> 时才经由就绪队列重新就绪。
 // 计数 / 条件变量语义：无等待方挂起时发出的 <see cref="Signal"/>
 // 会被暂存，因此下一次 <see cref="Wait"/>
-// 无需阻塞即可返回。这使得标准的重新检查写法安全：
+// 走同步零分配快路径无需阻塞即可立即返回。这使得标准的重新检查写法安全：
 // 既不会丢失唤醒，也不会忙轮询。
 [ThreadSafe]
 public class Gate : IDisposable {
     public long handle;
+    private int spinLock;
 
     [Intrinsic("task.gate_park")]
     public static extern Task Park(long handle);
@@ -22,94 +23,148 @@ public class Gate : IDisposable {
 
     public Gate() {
         this.handle = Gate.zan_gate_new();
+        this.spinLock = 0;
+    }
+
+    [AlwaysInline]
+    private void EnterLock() {
+        if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            return;
+        }
+        this.EnterLockContended();
+    }
+
+    [NoInline]
+    private void EnterLockContended() {
+        int spins = 0;
+        while (true) {
+            while (Atomic.Load(ref this.spinLock, MemoryOrder.Relaxed) != 0) {
+                Atomic.Pause();
+                spins = spins + 1;
+                if (spins >= 64) {
+                    Thread.Sleep(0);
+                    spins = 0;
+                }
+            }
+            if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+        }
+    }
+
+    [AlwaysInline]
+    private void ExitLock() {
+        Atomic.Store(ref this.spinLock, 0, MemoryOrder.Release);
     }
 
     // 门是否还持有一个可用的运行时句柄（即尚未 <see cref="Close"/>）。
     public bool IsValid() {
-        lock (this) {
-            return this.handle != 0;
-        }
+        this.EnterLock();
+        bool valid = this.handle != 0L;
+        this.ExitLock();
+        return valid;
     }
 
-    // 挂起直到有人 Signal（暂存信号可立即消费）；门已 Close 时返回 false。
-    public async bool Wait() {
-        long h = 0;
-        long ticket = 0;
-        lock (this) {
-            h = this.handle;
-            if (h == 0) { return false; }
-            ticket = Gate.zan_gate_prepare(h);
+    // 挂起直到有人 Signal（暂存信号走同步零分配快路径立即消费返回）；门已 Close 时返回 false。
+    [AlwaysInline]
+    public Task<bool> Wait() {
+        this.EnterLock();
+        long h = this.handle;
+        if (h == 0L) {
+            this.ExitLock();
+            return Task.FromResult(false);
         }
-        if (ticket == 0) { return false; }
-        await Gate.Park(h, ticket);
-        return true;
+        int fast = Gate.zan_gate_try_wait(h);
+        if (fast != 0) {
+            this.ExitLock();
+            return Task.FromResult(fast > 0);
+        }
+        long ticket = Gate.zan_gate_prepare(h);
+        this.ExitLock();
+        if (ticket == 0L) { return Task.FromResult(false); }
+        return Gate.WaitTicketSlow(h, ticket);
     }
 
     // 带超时的等待：至多 <paramref name="timeoutMs"/> 毫秒后必然恢复。
     // 超时由运行时定时器回调完成（zan_gate_arm_ms）：不再每次等待派生一个
     // 看门狗协程；到期后按票据精准唤醒，绝不向 surplus 写入幽灵盈余信号。
     // timeoutMs <= 0 时退化为无超时等待。
-    public async bool Wait(int timeoutMs) {
-        long h = 0;
-        long ticket = 0;
-        lock (this) {
-            h = this.handle;
-            if (h == 0) { return false; }
-            if (timeoutMs > 0) {
-                ticket = Gate.zan_gate_arm_ms(h, timeoutMs);
-            } else {
-                ticket = Gate.zan_gate_prepare(h);
-            }
+    [AlwaysInline]
+    public Task<bool> Wait(int timeoutMs) {
+        this.EnterLock();
+        long h = this.handle;
+        if (h == 0L) {
+            this.ExitLock();
+            return Task.FromResult(false);
         }
-        if (ticket == 0) { return false; }
+        int fast = Gate.zan_gate_try_wait(h);
+        if (fast != 0) {
+            this.ExitLock();
+            return Task.FromResult(fast > 0);
+        }
+        long ticket = timeoutMs > 0 ? Gate.zan_gate_arm_ms(h, (long)timeoutMs) : Gate.zan_gate_prepare(h);
+        this.ExitLock();
+        if (ticket == 0L) { return Task.FromResult(false); }
+        return Gate.WaitTicketSlow(h, ticket);
+    }
+
+    internal static async Task<bool> WaitTicketSlow(long h, long ticket) {
         await Gate.Park(h, ticket);
         return true;
     }
 
     // 唤醒一个等待者；无等待者时暂存一次信号（计数语义）。
+    [AlwaysInline]
     public void Signal() {
-        lock (this) {
-            if (this.handle != 0) {
-                Gate.zan_gate_signal(this.handle);
-            }
+        this.EnterLock();
+        long h = this.handle;
+        if (h != 0L) {
+            Gate.zan_gate_signal(h);
         }
+        this.ExitLock();
     }
 
     // 唤醒当前挂在门上的全部等待者（Monitor.PulseAll 口径）。
     // 无等待者时与 <see cref="Signal"/> 同口径暂存一次信号。
     public void SignalAll() {
-        lock (this) {
-            if (this.handle != 0) {
-                Gate.zan_gate_signal_all(this.handle);
-            }
+        this.EnterLock();
+        long h = this.handle;
+        if (h != 0L) {
+            Gate.zan_gate_signal_all(h);
         }
+        this.ExitLock();
     }
 
     // 释放运行时句柄；此后的 Wait 立即返回 false。
     public void Close() {
-        long h = 0;
-        lock (this) {
-            if (this.handle == 0) { return; }
+        long h = 0L;
+        this.EnterLock();
+        if (this.handle != 0L) {
             h = this.handle;
-            this.handle = 0;
+            this.handle = 0L;
         }
-        Gate.zan_gate_free(h);
+        this.ExitLock();
+        if (h != 0L) {
+            Gate.zan_gate_free(h);
+        }
     }
 
     // 实现 IDisposable 接口，与 Close 语义对齐
+    [AlwaysInline]
     public void Dispose() {
         this.Close();
     }
 
     // 运行时门句柄（0 = 已 Close）。
     public long Handle() {
-        lock (this) {
-            return this.handle;
-        }
+        this.EnterLock();
+        long h = this.handle;
+        this.ExitLock();
+        return h;
     }
 
     // 运行时 ABI（从 socket 异步 reactor 对象解析）。`Park` 是
-    // 编译器的 await 内建（见 irgen.c），故意没有函数体。
+    // 编译器的 await 内建，故意没有函数体。
     [DllImport("crt", EntryPoint = "zan_gate_new")]
     public static extern long zan_gate_new();
     [DllImport("crt", EntryPoint = "zan_gate_arm")]
@@ -118,6 +173,8 @@ public class Gate : IDisposable {
     internal static extern long zan_gate_arm_ms(long h, long ms);
     [DllImport("crt", EntryPoint = "zan_gate_prepare")]
     internal static extern long zan_gate_prepare(long h);
+    [DllImport("crt", EntryPoint = "zan_gate_try_wait")]
+    internal static extern int zan_gate_try_wait(long h);
     [DllImport("crt", EntryPoint = "zan_gate_signal")]
     public static extern void zan_gate_signal(long h);
     [DllImport("crt", EntryPoint = "zan_gate_signal_all")]

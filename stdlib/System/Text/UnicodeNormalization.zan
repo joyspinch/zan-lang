@@ -227,16 +227,44 @@ public class UnicodeNormalization {
         if (count == 0) { return ""; }
         int totalBytes = 0;
         for (int i = 0; i < count; i = i + 1) {
-            int cp = cps[i];
-            if (cp < 0x80) { totalBytes = totalBytes + 1; }
-            else if (cp < 0x800) { totalBytes = totalBytes + 2; }
-            else if (cp < 0x10000) { totalBytes = totalBytes + 3; }
-            else { totalBytes = totalBytes + 4; }
+            int cp = ZanCoreRt.ArrAt<int>(cps, i);
+            if (cp < 0x80) { totalBytes += 1; }
+            else if (cp < 0x800) { totalBytes += 2; }
+            else if (cp < 0x10000) { totalBytes += 3; }
+            else { totalBytes += 4; }
         }
+#if ZAN_SPAN_BYTE_PTR
+        string outStr = ZanCoreRt.StrAlloc((long)totalBytes);
+        nint dp = (nint)outStr;
+        long pos = 0L;
+        for (int i = 0; i < count; i = i + 1) {
+            int cp = ZanCoreRt.ArrAt<int>(cps, i);
+            if (cp < 0x80) {
+                NativeMemory.At<byte>(dp, pos) = (byte)cp;
+                pos += 1L;
+            } else if (cp < 0x800) {
+                NativeMemory.At<byte>(dp, pos) = (byte)(0xC0 | (cp >> 6));
+                NativeMemory.At<byte>(dp, pos + 1L) = (byte)(0x80 | (cp & 0x3F));
+                pos += 2L;
+            } else if (cp < 0x10000) {
+                NativeMemory.At<byte>(dp, pos) = (byte)(0xE0 | (cp >> 12));
+                NativeMemory.At<byte>(dp, pos + 1L) = (byte)(0x80 | ((cp >> 6) & 0x3F));
+                NativeMemory.At<byte>(dp, pos + 2L) = (byte)(0x80 | (cp & 0x3F));
+                pos += 3L;
+            } else {
+                NativeMemory.At<byte>(dp, pos) = (byte)(0xF0 | (cp >> 18));
+                NativeMemory.At<byte>(dp, pos + 1L) = (byte)(0x80 | ((cp >> 12) & 0x3F));
+                NativeMemory.At<byte>(dp, pos + 2L) = (byte)(0x80 | ((cp >> 6) & 0x3F));
+                NativeMemory.At<byte>(dp, pos + 3L) = (byte)(0x80 | (cp & 0x3F));
+                pos += 4L;
+            }
+        }
+        return outStr;
+#else
         byte[] buf = new byte[totalBytes];
         int pos = 0;
         for (int i = 0; i < count; i = i + 1) {
-            int cp = cps[i];
+            int cp = ZanCoreRt.ArrAt<int>(cps, i);
             if (cp < 0x80) {
                 buf[pos] = (byte)cp;
                 pos = pos + 1;
@@ -258,6 +286,7 @@ public class UnicodeNormalization {
             }
         }
         return buf.ToStr(0, pos);
+#endif
     }
 
     // UAX #15 QuickCheck 零分配快路径：
@@ -265,28 +294,29 @@ public class UnicodeNormalization {
     // U+0000..U+00BF 与 U+4E00..U+9FFF 内无任何规范分解。满足条件则原串已规范化，零分配直返。
     private static bool QuickCheckAlreadyNormalized(string s, int slen, NormalizationForm form) {
         nint ptr = (nint)s;
-        Span<byte> b = new Span<byte>(ptr, slen);
         int i = 0;
         // 两字节快路径的上界分别是 NFC U+02FF 和 NFD U+00BF。
         int lastLead = form == NormalizationForm.FormC ? 0xCB : 0xC2;
         while (i < slen) {
-            int c0 = b[i] & 255;
+            int c0 = (int)NativeMemory.At<byte>(ptr, (long)i);
             if (c0 < 0x80) {
                 if (slen - i >= 16 && Vector128.ExtractMostSignificantBits(Vector128.Load(ptr + (nint)i)) == 0) {
                     i += 16;
+                } else if (slen - i >= 8 && (NativeMemory.ReadUnaligned<ulong>(ptr + (nint)i) & 0x8080808080808080UL) == 0UL) {
+                    i += 8;
                 } else {
                     i++;
                 }
                 continue;
             }
-            if (c0 >= 0xC2 && c0 <= lastLead && i + 1 < slen && (b[i + 1] & 0xC0) == 0x80) {
+            if (c0 >= 0xC2 && c0 <= lastLead && i + 1 < slen && ((int)NativeMemory.At<byte>(ptr, (long)(i + 1)) & 0xC0) == 0x80) {
                 i += 2;
                 continue;
             }
             // U+4E00..U+9FFF 的 UTF-8 字节范围是 E4 B8 80 .. E9 BF BF。
             if (c0 < 0xE4 || c0 > 0xE9 || i + 2 >= slen) { return false; }
-            int c1 = b[i + 1] & 255;
-            if ((c1 & 0xC0) != 0x80 || (b[i + 2] & 0xC0) != 0x80) { return false; }
+            int c1 = (int)NativeMemory.At<byte>(ptr, (long)(i + 1));
+            if ((c1 & 0xC0) != 0x80 || ((int)NativeMemory.At<byte>(ptr, (long)(i + 2)) & 0xC0) != 0x80) { return false; }
             if (c0 == 0xE4 && c1 < 0xB8) { return false; }
             i += 3;
         }
@@ -298,24 +328,45 @@ public class UnicodeNormalization {
         if (s == null || s.Length == 0) { return s; }
 
         int slen = s.Length;
+        nint sPtr = (nint)s;
         // 快速检测纯 ASCII：纯 ASCII 字符串在 NFC/NFD 下恒为自身
-        if (NativeMemory.IsAscii((nint)s, slen)) { return s; }
+        if (NativeMemory.IsAscii(sPtr, slen)) { return s; }
         // UAX #15 QuickCheck 零分配快路径（CJK + Latin-1/ASCII 已规范化文本直接返回原串）
         if (QuickCheckAlreadyNormalized(s, slen, form)) { return s; }
 
-        // 步骤 1：规范分解（NFD），单 int[] 缓冲 + O(1) 跳过 ASCII/CJK
+        // 步骤 1：规范分解（NFD），单 int[] 缓冲 + O(1) 内联直通 ASCII/CJK
         int[] buf = new int[slen + 8];
         int dlen = 0;
         bool hasCombining = false;
         int idx = 0;
         while (idx < slen) {
+            int b0 = (int)NativeMemory.At<byte>(sPtr, (long)idx);
+            if (b0 < 0x80) {
+                if (dlen >= buf.Length) { buf = GrowIntBuf(buf, dlen, dlen + 8); }
+                ZanCoreRt.ArrSet<int>(buf, dlen, b0);
+                dlen += 1;
+                idx += 1;
+                continue;
+            }
+            if (b0 >= 0xE4 && b0 <= 0xE9 && idx + 2 < slen) {
+                int b1 = (int)NativeMemory.At<byte>(sPtr, (long)(idx + 1));
+                int b2 = (int)NativeMemory.At<byte>(sPtr, (long)(idx + 2));
+                if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && !(b0 == 0xE4 && b1 < 0xB8)) {
+                    int cjk = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+                    if (dlen >= buf.Length) { buf = GrowIntBuf(buf, dlen, dlen + 8); }
+                    ZanCoreRt.ArrSet<int>(buf, dlen, cjk);
+                    dlen += 1;
+                    idx += 3;
+                    continue;
+                }
+            }
             long res = Encoding.DecodeCodePointFast(s, idx);
             int cp = (int)(res & 0xFFFFFFFFL);
-            idx = idx + (int)(res >> 32);
+            idx += (int)(res >> 32);
             if (cp < 0xC0 || (cp >= 0x4E00 && cp <= 0x9FFF)) {
-                if (dlen >= buf.Length) { buf = GrowIntBuf(buf, dlen, dlen + 1); }
-                buf[dlen] = cp;
-                dlen = dlen + 1;
+                if (dlen >= buf.Length) { buf = GrowIntBuf(buf, dlen, dlen + 8); }
+                ZanCoreRt.ArrSet<int>(buf, dlen, cp);
+                dlen += 1;
             } else {
                 DecomposeRecursiveArr(cp, ref buf, ref dlen, ref hasCombining);
             }
@@ -336,40 +387,39 @@ public class UnicodeNormalization {
 
         int outLen = 1;
         int starterPos = 0;
-        int lastCcc = GetCombiningClass(buf[0]);
+        int lastCcc = GetCombiningClass(ZanCoreRt.ArrAt<int>(buf, 0));
         if (lastCcc != 0) {
             starterPos = -1;
         }
 
         for (int i = 1; i < dlen; i = i + 1) {
-            int ch = buf[i];
+            int ch = ZanCoreRt.ArrAt<int>(buf, i);
             if (ch < 0x300 || (ch >= 0x4E00 && ch <= 0x9FFF)) {
-                // combiner < 0x300 或 CJK 既非组合字符也不能作第二合成元，直接作为新 starter
                 starterPos = outLen;
-                buf[outLen] = ch;
-                outLen = outLen + 1;
+                ZanCoreRt.ArrSet<int>(buf, outLen, ch);
+                outLen += 1;
                 lastCcc = 0;
                 continue;
             }
             int chCcc = GetCombiningClass(ch);
             bool combined = false;
             if (starterPos >= 0 && (lastCcc < chCcc || lastCcc == 0)) {
-                int st = buf[starterPos];
+                int st = ZanCoreRt.ArrAt<int>(buf, starterPos);
                 int composite = GetComposite(st, ch);
                 if (composite != 0) {
-                    buf[starterPos] = composite;
+                    ZanCoreRt.ArrSet<int>(buf, starterPos, composite);
                     combined = true;
                 }
             }
             if (!combined) {
                 if (chCcc == 0) {
                     starterPos = outLen;
-                    buf[outLen] = ch;
-                    outLen = outLen + 1;
+                    ZanCoreRt.ArrSet<int>(buf, outLen, ch);
+                    outLen += 1;
                     lastCcc = 0;
                 } else {
-                    buf[outLen] = ch;
-                    outLen = outLen + 1;
+                    ZanCoreRt.ArrSet<int>(buf, outLen, ch);
+                    outLen += 1;
                     lastCcc = chCcc;
                 }
             }
@@ -380,6 +430,10 @@ public class UnicodeNormalization {
 
     // 判断字符串是否已符合指定的 Unicode 规范化形式。
     public static bool IsNormalized(string s, NormalizationForm form) {
+        if (s == null || s.Length == 0) { return true; }
+        int slen = s.Length;
+        if (NativeMemory.IsAscii((nint)s, slen)) { return true; }
+        if (QuickCheckAlreadyNormalized(s, slen, form)) { return true; }
         return Normalize(s, form) == s;
     }
 }

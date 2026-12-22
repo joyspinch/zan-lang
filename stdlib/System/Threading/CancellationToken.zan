@@ -8,6 +8,9 @@ namespace System.Threading;
 public class CancellationToken : IDisposable {
     bool isCancellationRequested;
     bool closed;
+    int spinLock;
+    long firstCallbackId;
+    Action firstCallback;
     List<CancellationTokenEntry> callbacks;
     List<Gate> waiters;
     long nextCallbackId;
@@ -17,13 +20,48 @@ public class CancellationToken : IDisposable {
     public CancellationToken() {
         this.isCancellationRequested = false;
         this.closed = false;
-        this.callbacks = new List<CancellationTokenEntry>();
-        this.waiters = new List<Gate>();
-        this.nextCallbackId = 0;
+        this.spinLock = 0;
+        this.firstCallbackId = 0L;
+        this.firstCallback = null;
+        this.callbacks = null;
+        this.waiters = null;
+        this.nextCallbackId = 0L;
+    }
+
+    [AlwaysInline]
+    private void EnterLock() {
+        if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            return;
+        }
+        this.EnterLockContended();
+    }
+
+    [NoInline]
+    private void EnterLockContended() {
+        int spins = 0;
+        while (true) {
+            while (Atomic.Load(ref this.spinLock, MemoryOrder.Relaxed) != 0) {
+                Atomic.Pause();
+                spins = spins + 1;
+                if (spins >= 64) {
+                    Thread.Sleep(0);
+                    spins = 0;
+                }
+            }
+            if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+        }
+    }
+
+    [AlwaysInline]
+    private void ExitLock() {
+        Atomic.Store(ref this.spinLock, 0, MemoryOrder.Release);
     }
 
     // 获取未取消且永不取消的空令牌单例。
     public static CancellationToken None {
+        [AlwaysInline]
         get {
             return CancellationToken.noneToken;
         }
@@ -31,22 +69,27 @@ public class CancellationToken : IDisposable {
 
     // 是否已收到取消请求。
     public bool IsCancellationRequested {
+        [AlwaysInline]
         get { return this.isCancellationRequested; }
     }
 
+    [NoInline]
+    private static void ThrowCanceled() {
+        throw new OperationCanceledException("The operation was canceled.");
+    }
+
     // 如果已请求取消，抛出异常或中断执行。
+    [AlwaysInline]
     public void ThrowIfCancellationRequested() {
         if (this.isCancellationRequested) {
-            throw new OperationCanceledException("The operation was canceled.");
+            CancellationToken.ThrowCanceled();
         }
     }
 
     // 挂起当前协程直到收到取消请求（完全非阻塞，不占用线程与渲染帧）。
     // 多等待者安全：每个等待者在锁下登记一把私有门，完成方持锁快照并清空
-    // 登记列表、解锁后逐个唤醒——旧实现全部等待者共用单门且取消只 Signal
-    // 一次，N 个挂起者只有一个被唤醒，其余永久挂死；登记与挂起之间的窗口
-    // 由私有门的暂存信号语义兜住（唤醒后锁下重查标志）。已取消返回 true；
-    // 令牌已 Close（未取消）返回 false 并唤醒挂起者，不再挂死。
+    // 登记列表、解锁后逐个唤醒——登记与挂起之间的窗口由私有门的暂存信号语义兜住。
+    // 已取消返回 true；令牌已 Close（未取消）返回 false 并唤醒挂起者。
     public Task<bool> WaitHandle() {
         if (this.isCancellationRequested) { return Task.FromResult(true); }
         if (this.closed) { return Task.FromResult(false); }
@@ -58,39 +101,43 @@ public class CancellationToken : IDisposable {
         Gate mine = null;
         bool waiting = false;
         bool canceled = false;
-        lock (this) {
-            if (this.isCancellationRequested) {
-                canceled = true;
-            } else if (!this.closed) {
-                mine = new Gate();
-                this.waiters.Add(mine);
-                waiting = true;
+        this.EnterLock();
+        if (this.isCancellationRequested) {
+            canceled = true;
+        } else if (!this.closed) {
+            mine = new Gate();
+            if (this.waiters == null) {
+                this.waiters = new List<Gate>();
             }
+            this.waiters.Add(mine);
+            waiting = true;
         }
+        this.ExitLock();
+
         if (mine != null) {
             try {
                 while (waiting) {
                     await mine.Wait();
-                    lock (this) {
-                        if (this.isCancellationRequested) {
-                            waiting = false;
-                            canceled = true;
-                        } else if (this.closed) {
-                            waiting = false;
-                        }
+                    this.EnterLock();
+                    if (this.isCancellationRequested) {
+                        waiting = false;
+                        canceled = true;
+                    } else if (this.closed) {
+                        waiting = false;
                     }
+                    this.ExitLock();
                 }
             } finally {
-                lock (this) {
-                    if (this.waiters != null) {
-                        for (int i = 0; i < this.waiters.Count; i = i + 1) {
-                            if (this.waiters[i] == mine) {
-                                this.waiters.RemoveAt(i);
-                                break;
-                            }
+                this.EnterLock();
+                if (this.waiters != null) {
+                    for (int i = 0; i < this.waiters.Count; i = i + 1) {
+                        if (this.waiters[i] == mine) {
+                            this.waiters.RemoveAt(i);
+                            break;
                         }
                     }
                 }
+                this.ExitLock();
                 mine.Close();
             }
         }
@@ -110,31 +157,35 @@ public class CancellationToken : IDisposable {
         if (this.isCancellationRequested) { return true; }
         Gate mine = null;
         bool canceled = false;
-        lock (this) {
-            if (this.isCancellationRequested) {
-                canceled = true;
-            } else if (!this.closed) {
-                mine = new Gate();
-                this.waiters.Add(mine);
+        this.EnterLock();
+        if (this.isCancellationRequested) {
+            canceled = true;
+        } else if (!this.closed) {
+            mine = new Gate();
+            if (this.waiters == null) {
+                this.waiters = new List<Gate>();
             }
+            this.waiters.Add(mine);
         }
+        this.ExitLock();
+
         if (mine != null) {
             try {
                 await mine.Wait(timeoutMs);
-                lock (this) {
-                    canceled = this.isCancellationRequested;
-                }
+                this.EnterLock();
+                canceled = this.isCancellationRequested;
+                this.ExitLock();
             } finally {
-                lock (this) {
-                    if (this.waiters != null) {
-                        for (int i = 0; i < this.waiters.Count; i = i + 1) {
-                            if (this.waiters[i] == mine) {
-                                this.waiters.RemoveAt(i);
-                                break;
-                            }
+                this.EnterLock();
+                if (this.waiters != null) {
+                    for (int i = 0; i < this.waiters.Count; i = i + 1) {
+                        if (this.waiters[i] == mine) {
+                            this.waiters.RemoveAt(i);
+                            break;
                         }
                     }
                 }
+                this.ExitLock();
                 mine.Close();
             }
         }
@@ -144,54 +195,54 @@ public class CancellationToken : IDisposable {
     // 注册当令牌被取消时执行的回调委托。若令牌已处于取消态，立即同步执行。
     public CancellationTokenRegistration Register(Action callback) {
         if (callback == null) {
-            return new CancellationTokenRegistration(this, 0);
+            return new CancellationTokenRegistration(this, 0L);
         }
         bool alreadyCanceled = false;
-        long regId = 0;
-        lock (this) {
-            if (this.isCancellationRequested) {
-                alreadyCanceled = true;
-            } else if (!this.closed) {
-                this.nextCallbackId = this.nextCallbackId + 1;
-                regId = this.nextCallbackId;
+        long regId = 0L;
+        this.EnterLock();
+        if (this.isCancellationRequested) {
+            alreadyCanceled = true;
+        } else if (!this.closed) {
+            this.nextCallbackId = this.nextCallbackId + 1L;
+            regId = this.nextCallbackId;
+            if (this.firstCallbackId == 0L) {
+                this.firstCallbackId = regId;
+                this.firstCallback = callback;
+            } else {
                 if (this.callbacks == null) {
                     this.callbacks = new List<CancellationTokenEntry>();
                 }
                 this.callbacks.Add(new CancellationTokenEntry(regId, callback));
             }
         }
+        this.ExitLock();
 
         if (alreadyCanceled) {
             TaskScheduler.TryCallback(callback, "cancellation");
-            return new CancellationTokenRegistration(this, 0);
+            return new CancellationTokenRegistration(this, 0L);
         }
         return new CancellationTokenRegistration(this, regId);
     }
 
     // 内部注销回调。
     public void Unregister(long id) {
-        if (id == 0) { return; }
-        lock (this) {
-            if (this.callbacks != null) {
-                for (int i = 0; i < this.callbacks.Count; i = i + 1) {
-                    if (this.callbacks[i].id == id) {
-                        this.callbacks.RemoveAt(i);
-                        break;
-                    }
+        if (id == 0L) { return; }
+        this.EnterLock();
+        if (this.firstCallbackId == id) {
+            this.firstCallbackId = 0L;
+            this.firstCallback = null;
+        } else if (this.callbacks != null) {
+            for (int i = 0; i < this.callbacks.Count; i = i + 1) {
+                if (this.callbacks[i].id == id) {
+                    this.callbacks.RemoveAt(i);
+                    break;
                 }
             }
         }
+        this.ExitLock();
     }
 
-    // 须持锁调用：取走全部登记的私有等待门并重置登记列表。
-    List<Gate> TakeWaiters() {
-        List<Gate> taken = this.waiters;
-        this.waiters = new List<Gate>();
-        return taken;
-    }
-
-    // 解锁后调用：逐个 Signal 私有门——每个等待者恰好收到一次信号，
-    // 唤醒后锁下重查标志决定去留。
+    // 解锁后调用：逐个 Signal 私有门——每个等待者恰好收到一次信号。
     static void WakeAll(List<Gate> toWake) {
         if (toWake == null) { return; }
         for (int i = 0; i < toWake.Count; i = i + 1) {
@@ -202,25 +253,36 @@ public class CancellationToken : IDisposable {
     // 触发取消（内部由 CancellationTokenSource 调用）。
     public void CancelInternal() {
         if (this == CancellationToken.noneToken) { return; }
+        Action firstCb = null;
         List<Action> toInvoke = null;
         List<Gate> toWake = null;
-        lock (this) {
-            if (this.isCancellationRequested) {
-                return;
-            }
-            this.isCancellationRequested = true;
-            toWake = TakeWaiters();
-            if (this.callbacks != null && this.callbacks.Count > 0) {
-                toInvoke = new List<Action>();
-                for (int i = 0; i < this.callbacks.Count; i = i + 1) {
-                    toInvoke.Add(this.callbacks[i].callback);
-                }
-                this.callbacks.Clear();
-            }
+        this.EnterLock();
+        if (this.isCancellationRequested) {
+            this.ExitLock();
+            return;
         }
+        this.isCancellationRequested = true;
+        toWake = this.waiters;
+        this.waiters = null;
+        firstCb = this.firstCallback;
+        this.firstCallback = null;
+        this.firstCallbackId = 0L;
+        if (this.callbacks != null && this.callbacks.Count > 0) {
+            int n = this.callbacks.Count;
+            toInvoke = new List<Action>(n);
+            for (int i = 0; i < n; i = i + 1) {
+                toInvoke.Add(this.callbacks[i].callback);
+            }
+            this.callbacks.Clear();
+        }
+        this.ExitLock();
 
-        WakeAll(toWake);
-
+        if (toWake != null) {
+            WakeAll(toWake);
+        }
+        if (firstCb != null) {
+            TaskScheduler.TryCallback(firstCb, "cancellation");
+        }
         if (toInvoke != null) {
             for (int i = 0; i < toInvoke.Count; i = i + 1) {
                 // 通知失败不能阻断后续回调、级联取消和宿主唤醒。
@@ -233,18 +295,24 @@ public class CancellationToken : IDisposable {
     public void Close() {
         if (this == CancellationToken.noneToken) { return; }
         List<Gate> toWake = null;
-        lock (this) {
-            if (!this.closed) {
-                this.closed = true;
-                toWake = TakeWaiters();
-                if (this.callbacks != null) {
-                    this.callbacks.Clear();
-                }
+        this.EnterLock();
+        if (!this.closed) {
+            this.closed = true;
+            toWake = this.waiters;
+            this.waiters = null;
+            this.firstCallbackId = 0L;
+            this.firstCallback = null;
+            if (this.callbacks != null) {
+                this.callbacks.Clear();
             }
         }
-        WakeAll(toWake);
+        this.ExitLock();
+        if (toWake != null) {
+            WakeAll(toWake);
+        }
     }
 
+    [AlwaysInline]
     public void Dispose() {
         this.Close();
     }

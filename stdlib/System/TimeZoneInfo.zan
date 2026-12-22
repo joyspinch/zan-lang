@@ -15,65 +15,100 @@ public class TimeZoneInfo {
     private string standardName;
     private string daylightName;
     private TimeSpan baseUtcOffset;
+    private TimeSpan altUtcOffset;
+    private int baseOffsetSec;
+    private int altOffsetSec;
+    private int preFirstOffsetSec;
+    private int lastTransitionOffset;
+    private int transitionCount;
+    private long firstTransitionTime;
+    private long lastTransitionTime;
+    private bool lastTransitionIsDst;
+    private bool hasAltOffset;
+    private bool isFixedOffset;
     private bool supportsDaylightSavingTime;
-    private List<long> transitionTimes;
-    private List<int> transitionOffsets;
-    private List<bool> transitionIsDst;
-    private List<string> transitionAbbrevs;
+    private long[] transitionTimes;
+    private int[] transitionOffsets;
+    private bool[] transitionIsDst;
+    private string[] transitionAbbrevs;
     private PosixRule? posixRule;
 
-    public string Id { get { return this.id; } }
-    public string DisplayName { get { return this.displayName; } }
-    public string StandardName { get { return this.standardName; } }
-    public string DaylightName { get { return this.daylightName; } }
-    public TimeSpan BaseUtcOffset { get { return this.baseUtcOffset; } }
-    public bool SupportsDaylightSavingTime { get { return this.supportsDaylightSavingTime; } }
+    public string Id { [AlwaysInline] get { return this.id; } }
+    public string DisplayName { [AlwaysInline] get { return this.displayName; } }
+    public string StandardName { [AlwaysInline] get { return this.standardName; } }
+    public string DaylightName { [AlwaysInline] get { return this.daylightName; } }
+    public TimeSpan BaseUtcOffset { [AlwaysInline] get { return this.baseUtcOffset; } }
+    public bool SupportsDaylightSavingTime { [AlwaysInline] get { return this.supportsDaylightSavingTime; } }
 
     private static TimeZoneInfo utc;
     private static TimeZoneInfo local;
     private static nint tzLock = Mutex.Create();
 
     public static TimeZoneInfo Utc {
+        [AlwaysInline]
         get {
             if (utc != null) { return utc; }
-            Mutex.Lock(TimeZoneInfo.tzLock);
-            try {
-                if (utc == null) {
-                    utc = CreateCustomTimeZone("UTC", TimeSpan.FromSeconds(0), "Coordinated Universal Time", "UTC");
-                }
-                return utc;
-            } finally {
-                Mutex.Unlock(TimeZoneInfo.tzLock);
+            return InitUtcSlow();
+        }
+    }
+
+    [NoInline]
+    private static TimeZoneInfo InitUtcSlow() {
+        Mutex.Lock(TimeZoneInfo.tzLock);
+        try {
+            if (utc == null) {
+                utc = CreateCustomTimeZone("UTC", TimeSpan.FromSeconds(0), "Coordinated Universal Time", "UTC");
             }
+            return utc;
+        } finally {
+            Mutex.Unlock(TimeZoneInfo.tzLock);
         }
     }
 
     public static TimeZoneInfo Local {
+        [AlwaysInline]
         get {
             if (local != null) { return local; }
-            Mutex.Lock(TimeZoneInfo.tzLock);
-            try {
-                if (local == null) {
-                    local = ResolveLocal();
-                }
-                return local;
-            } finally {
-                Mutex.Unlock(TimeZoneInfo.tzLock);
+            return InitLocalSlow();
+        }
+    }
+
+    [NoInline]
+    private static TimeZoneInfo InitLocalSlow() {
+        Mutex.Lock(TimeZoneInfo.tzLock);
+        try {
+            if (local == null) {
+                local = ResolveLocal();
             }
+            return local;
+        } finally {
+            Mutex.Unlock(TimeZoneInfo.tzLock);
         }
     }
 
     public TimeZoneInfo() {
+        TimeSpan zero = TimeSpan.FromSeconds(0);
         this.id = "UTC";
         this.displayName = "UTC";
         this.standardName = "UTC";
         this.daylightName = "UTC";
-        this.baseUtcOffset = TimeSpan.FromSeconds(0);
+        this.baseUtcOffset = zero;
+        this.altUtcOffset = zero;
+        this.baseOffsetSec = 0;
+        this.altOffsetSec = 0;
+        this.preFirstOffsetSec = 0;
+        this.lastTransitionOffset = 0;
+        this.transitionCount = 0;
+        this.firstTransitionTime = 0L;
+        this.lastTransitionTime = 0L;
+        this.lastTransitionIsDst = false;
+        this.hasAltOffset = false;
+        this.isFixedOffset = true;
         this.supportsDaylightSavingTime = false;
-        this.transitionTimes = new List<long>();
-        this.transitionOffsets = new List<int>();
-        this.transitionIsDst = new List<bool>();
-        this.transitionAbbrevs = new List<string>();
+        this.transitionTimes = null;
+        this.transitionOffsets = null;
+        this.transitionIsDst = null;
+        this.transitionAbbrevs = null;
         this.posixRule = null;
     }
 
@@ -83,12 +118,17 @@ public class TimeZoneInfo {
 
     public static TimeZoneInfo CreateCustomTimeZone(string id, TimeSpan baseUtcOffset, string displayName, string standardDisplayName, string daylightDisplayName, TimeSpan daylightDelta) {
         TimeZoneInfo tzi = new TimeZoneInfo();
+        int baseSec = (int)baseUtcOffset.total;
+        int deltaSec = (int)daylightDelta.total;
         tzi.id = id;
         tzi.displayName = displayName;
         tzi.standardName = standardDisplayName;
         tzi.daylightName = daylightDisplayName;
         tzi.baseUtcOffset = baseUtcOffset;
-        tzi.supportsDaylightSavingTime = daylightDelta.TotalSeconds() != 0;
+        tzi.baseOffsetSec = baseSec;
+        tzi.preFirstOffsetSec = baseSec;
+        tzi.supportsDaylightSavingTime = deltaSec != 0;
+        tzi.isFixedOffset = true;
         return tzi;
     }
 
@@ -100,8 +140,16 @@ public class TimeZoneInfo {
         tzi.displayName = id;
         tzi.standardName = rule.stdName;
         tzi.daylightName = rule.dstName;
+        tzi.baseOffsetSec = rule.stdOffsetSec;
+        tzi.preFirstOffsetSec = rule.stdOffsetSec;
         tzi.baseUtcOffset = TimeSpan.FromSeconds(rule.stdOffsetSec);
+        if (rule.hasDst) {
+            tzi.altOffsetSec = rule.dstOffsetSec;
+            tzi.altUtcOffset = TimeSpan.FromSeconds(rule.dstOffsetSec);
+            tzi.hasAltOffset = true;
+        }
         tzi.supportsDaylightSavingTime = rule.hasDst;
+        tzi.isFixedOffset = !rule.hasDst;
         tzi.posixRule = rule;
         return tzi;
     }
@@ -179,46 +227,43 @@ public class TimeZoneInfo {
             }
         }
 
-        List<long> times = new List<long>();
+        long[] times = new long[timecnt];
         for (int i = 0; i < timecnt; i++) {
             if (use64) {
-                times.Add(ReadInt64BE(data, p));
+                times[i] = ReadInt64BE(data, p);
                 p += 8;
             } else {
-                times.Add((long)ReadInt32BE(data, p));
+                times[i] = (long)ReadInt32BE(data, p);
                 p += 4;
             }
         }
 
-        List<int> typeIndices = new List<int>();
+        int[] typeIndices = new int[timecnt];
         for (int i = 0; i < timecnt; i++) {
             int ti = (int)data[p] & 0xFF;
             if (ti >= typecnt) { return null; }
-            typeIndices.Add(ti);
+            typeIndices[i] = ti;
             p += 1;
         }
 
-        List<int> utoffs = new List<int>();
-        List<bool> isdsts = new List<bool>();
-        List<int> desigidxs = new List<int>();
+        int[] utoffs = new int[typecnt];
+        bool[] isdsts = new bool[typecnt];
+        int[] desigidxs = new int[typecnt];
         for (int i = 0; i < typecnt; i++) {
-            int utoff = ReadInt32BE(data, p); p += 4;
-            bool isdst = data[p] != 0; p += 1;
-            int desig = (int)data[p] & 0xFF; p += 1;
-            utoffs.Add(utoff);
-            isdsts.Add(isdst);
-            desigidxs.Add(desig);
+            utoffs[i] = ReadInt32BE(data, p); p += 4;
+            isdsts[i] = data[p] != 0; p += 1;
+            desigidxs[i] = (int)data[p] & 0xFF; p += 1;
         }
 
         int charStart = p;
         p += charcnt;
         p += (use64 ? (leapcnt * 12) : (leapcnt * 8)) + ttisstdcnt + ttisutccnt;
 
-        List<string> abbrevs = new List<string>();
+        string[] abbrevs = new string[typecnt];
         for (int i = 0; i < typecnt; i++) {
             int dIdx = desigidxs[i];
             if (dIdx >= charcnt) {
-                abbrevs.Add("");
+                abbrevs[i] = "";
                 continue;
             }
             int s = charStart + dIdx;
@@ -226,7 +271,7 @@ public class TimeZoneInfo {
             while (e < charStart + charcnt && data[e] != 0) {
                 e++;
             }
-            abbrevs.Add(Encoding.GetString(data, s, e - s));
+            abbrevs[i] = Encoding.GetString(data, s, e - s);
         }
 
         PosixRule? posix = null;
@@ -245,22 +290,29 @@ public class TimeZoneInfo {
             }
         }
 
-        List<int> transOffsets = new List<int>();
-        List<bool> transIsDst = new List<bool>();
-        List<string> transAbbrevs = new List<string>();
+        int[] transOffsets = new int[timecnt];
+        bool[] transIsDst = new bool[timecnt];
+        string[] transAbbrevs = new string[timecnt];
         bool anyDst = false;
+        int altOff = 0;
+        bool foundAltOff = false;
         for (int i = 0; i < timecnt; i++) {
             int tIdx = typeIndices[i];
-            if (tIdx >= 0 && tIdx < utoffs.Count) {
-                transOffsets.Add(utoffs[tIdx]);
+            if (tIdx >= 0 && tIdx < typecnt) {
+                int off = utoffs[tIdx];
                 bool d = isdsts[tIdx];
-                transIsDst.Add(d);
-                if (d) { anyDst = true; }
-                transAbbrevs.Add(abbrevs[tIdx]);
+                transOffsets[i] = off;
+                transIsDst[i] = d;
+                if (d) {
+                    anyDst = true;
+                    altOff = off;
+                    foundAltOff = true;
+                }
+                transAbbrevs[i] = abbrevs[tIdx];
             } else {
-                transOffsets.Add(0);
-                transIsDst.Add(false);
-                transAbbrevs.Add("");
+                transOffsets[i] = 0;
+                transIsDst[i] = false;
+                transAbbrevs[i] = "";
             }
         }
 
@@ -276,14 +328,36 @@ public class TimeZoneInfo {
             baseOffset = utoffs[stdIdx];
             stdName = abbrevs[stdIdx];
             for (int i = 0; i < typecnt; i++) {
-                if (isdsts[i]) { dstName = abbrevs[i]; break; }
+                if (isdsts[i]) {
+                    dstName = abbrevs[i];
+                    if (!foundAltOff) {
+                        altOff = utoffs[i];
+                        foundAltOff = true;
+                    }
+                    break;
+                }
             }
         }
         if (posix != null) {
             anyDst = posix.hasDst;
             baseOffset = posix.stdOffsetSec;
+            if (posix.hasDst) {
+                altOff = posix.dstOffsetSec;
+                foundAltOff = true;
+            }
             if (posix.stdName != null && posix.stdName.Length > 0) { stdName = posix.stdName; }
             if (posix.dstName != null && posix.dstName.Length > 0) { dstName = posix.dstName; }
+        }
+
+        int preFirstOff = baseOffset;
+        if (timecnt > 0) {
+            preFirstOff = transOffsets[0];
+            for (int i = 0; i < timecnt; i++) {
+                if (!transIsDst[i]) {
+                    preFirstOff = transOffsets[i];
+                    break;
+                }
+            }
         }
 
         TimeZoneInfo tzi = new TimeZoneInfo();
@@ -291,8 +365,23 @@ public class TimeZoneInfo {
         tzi.displayName = id;
         tzi.standardName = stdName;
         tzi.daylightName = dstName;
+        tzi.baseOffsetSec = baseOffset;
+        tzi.preFirstOffsetSec = preFirstOff;
         tzi.baseUtcOffset = TimeSpan.FromSeconds(baseOffset);
+        if (foundAltOff) {
+            tzi.altOffsetSec = altOff;
+            tzi.altUtcOffset = TimeSpan.FromSeconds(altOff);
+            tzi.hasAltOffset = true;
+        }
         tzi.supportsDaylightSavingTime = anyDst;
+        tzi.transitionCount = timecnt;
+        if (timecnt > 0) {
+            tzi.firstTransitionTime = times[0];
+            tzi.lastTransitionTime = times[timecnt - 1];
+            tzi.lastTransitionOffset = transOffsets[timecnt - 1];
+            tzi.lastTransitionIsDst = transIsDst[timecnt - 1];
+        }
+        tzi.isFixedOffset = (timecnt == 0) && (posix == null || !posix.hasDst);
         tzi.transitionTimes = times;
         tzi.transitionOffsets = transOffsets;
         tzi.transitionIsDst = transIsDst;
@@ -301,54 +390,97 @@ public class TimeZoneInfo {
         return tzi;
     }
 
-    // 返回 >=0 为命中的转换表下标，-1 表示无表或超出表尾走 posixRule，-2 表示早于首条转换记录。
-    private int TransitionIndex(long unixSeconds) {
-        if (this.transitionTimes == null || this.transitionTimes.Count == 0) { return -1; }
-        if (unixSeconds < this.transitionTimes[0]) { return -2; }
+    // 在 [firstTransitionTime, lastTransitionTime) 范围内二分定位转换下标（返回 0 .. transitionCount - 2）。
+    [AlwaysInline]
+    private int FindTransitionInTable(long unixSeconds) {
+        long[] times = this.transitionTimes;
         int lo = 0;
-        int hi = this.transitionTimes.Count - 1;
+        int hi = this.transitionCount - 1;
         while (lo <= hi) {
-            int mid = (lo + hi) / 2;
-            if (this.transitionTimes[mid] <= unixSeconds) {
+            int mid = (lo + hi) >> 1;
+            if (ZanCoreRt.ArrAt<long>(times, mid) <= unixSeconds) {
                 lo = mid + 1;
             } else {
                 hi = mid - 1;
             }
         }
-        int idx = lo - 1;
-        if (idx == this.transitionTimes.Count - 1 && this.posixRule != null) { return -1; }
-        return idx;
+        return lo - 1;
     }
 
-    public TimeSpan GetUtcOffset(long unixSeconds) {
-        int idx = TransitionIndex(unixSeconds);
-        if (idx == -2) {
-            for (int i = 0; i < this.transitionOffsets.Count; i++) {
-                if (!this.transitionIsDst[i]) {
-                    return TimeSpan.FromSeconds(this.transitionOffsets[i]);
-                }
-            }
-            return TimeSpan.FromSeconds(this.transitionOffsets[0]);
+    [AlwaysInline]
+    private int GetUtcOffsetSeconds(long unixSeconds) {
+        if (this.isFixedOffset) {
+            return this.baseOffsetSec;
         }
-        if (idx >= 0 && idx < this.transitionOffsets.Count) {
-            return TimeSpan.FromSeconds(this.transitionOffsets[idx]);
+        return this.GetUtcOffsetSecondsVar(unixSeconds);
+    }
+
+    private int GetUtcOffsetSecondsVar(long unixSeconds) {
+        int n = this.transitionCount;
+        if (n > 0) {
+            if (unixSeconds >= this.lastTransitionTime) {
+                PosixRule? tailRule = this.posixRule;
+                if (tailRule != null) {
+                    return tailRule.GetUtcOffsetSeconds(unixSeconds);
+                }
+                return this.lastTransitionOffset;
+            }
+            if (unixSeconds < this.firstTransitionTime) {
+                return this.preFirstOffsetSec;
+            }
+            int idx = this.FindTransitionInTable(unixSeconds);
+            return ZanCoreRt.ArrAt<int>(this.transitionOffsets, idx);
         }
         PosixRule? rule = this.posixRule;
         if (rule != null) {
-            return TimeSpan.FromSeconds(rule.GetUtcOffsetSeconds(unixSeconds));
+            return rule.GetUtcOffsetSeconds(unixSeconds);
         }
-        return this.baseUtcOffset;
+        return this.baseOffsetSec;
     }
 
+    [AlwaysInline]
+    public TimeSpan GetUtcOffset(long unixSeconds) {
+        if (this.isFixedOffset) {
+            return this.baseUtcOffset;
+        }
+        int sec = this.GetUtcOffsetSecondsVar(unixSeconds);
+        if (sec == this.baseOffsetSec) {
+            return this.baseUtcOffset;
+        }
+        if (this.hasAltOffset && sec == this.altOffsetSec) {
+            return this.altUtcOffset;
+        }
+        return TimeSpan.FromSeconds(sec);
+    }
+
+    [AlwaysInline]
     public TimeSpan GetUtcOffset(DateTime dateTime) {
-        return GetUtcOffset(dateTime.ToUnixSeconds());
+        return GetUtcOffset(dateTime.epoch);
     }
 
+    [AlwaysInline]
     public bool IsDaylightSavingTime(long unixSeconds) {
-        int idx = TransitionIndex(unixSeconds);
-        if (idx == -2) { return false; }
-        if (idx >= 0 && idx < this.transitionIsDst.Count) {
-            return this.transitionIsDst[idx];
+        if (this.isFixedOffset) {
+            return false;
+        }
+        return this.IsDaylightSavingTimeVar(unixSeconds);
+    }
+
+    private bool IsDaylightSavingTimeVar(long unixSeconds) {
+        int n = this.transitionCount;
+        if (n > 0) {
+            if (unixSeconds >= this.lastTransitionTime) {
+                PosixRule? tailRule = this.posixRule;
+                if (tailRule != null) {
+                    return tailRule.IsDaylightSavingTime(unixSeconds);
+                }
+                return this.lastTransitionIsDst;
+            }
+            if (unixSeconds < this.firstTransitionTime) {
+                return false;
+            }
+            int idx = this.FindTransitionInTable(unixSeconds);
+            return ZanCoreRt.ArrAt<bool>(this.transitionIsDst, idx);
         }
         PosixRule? rule = this.posixRule;
         if (rule != null) {
@@ -357,39 +489,54 @@ public class TimeZoneInfo {
         return false;
     }
 
+    [AlwaysInline]
     public bool IsDaylightSavingTime(DateTime dateTime) {
-        return IsDaylightSavingTime(dateTime.ToUnixSeconds());
+        return IsDaylightSavingTime(dateTime.epoch);
     }
 
+    [AlwaysInline]
     public static DateTime ConvertTimeFromUtc(DateTime dateTime, TimeZoneInfo destinationTimeZone) {
         if (destinationTimeZone == null) { return dateTime; }
-        long utcSec = dateTime.ToUnixSeconds();
-        TimeSpan offset = destinationTimeZone.GetUtcOffset(utcSec);
-        long destSec = utcSec + offset.TotalSeconds();
-        return DateTime.FromUnixMilliseconds(destSec * 1000 + (long)dateTime.Millisecond());
+        int offSec = destinationTimeZone.GetUtcOffsetSeconds(dateTime.epoch);
+        return DateTime.FromUnixMilliseconds(dateTime.epochMs + (long)offSec * 1000L);
     }
 
+    [AlwaysInline]
     public static DateTime ConvertTimeToUtc(DateTime dateTime) {
         return ConvertTimeToUtc(dateTime, TimeZoneInfo.Local);
     }
 
+    [AlwaysInline]
     public static DateTime ConvertTimeToUtc(DateTime dateTime, TimeZoneInfo sourceTimeZone) {
         if (sourceTimeZone == null) { return dateTime; }
-        long localSec = dateTime.ToUnixSeconds();
-        TimeSpan baseOff = sourceTimeZone.BaseUtcOffset;
-        long approxUtc = localSec - baseOff.TotalSeconds();
-        TimeSpan exactOff = sourceTimeZone.GetUtcOffset(approxUtc);
-        long utcSec = localSec - exactOff.TotalSeconds();
-        return DateTime.FromUnixMilliseconds(utcSec * 1000 + (long)dateTime.Millisecond());
+        int exactOffSec = sourceTimeZone.isFixedOffset
+            ? sourceTimeZone.baseOffsetSec
+            : sourceTimeZone.GetUtcOffsetSecondsVar(dateTime.epoch - (long)sourceTimeZone.baseOffsetSec);
+        return DateTime.FromUnixMilliseconds(dateTime.epochMs - (long)exactOffSec * 1000L);
     }
 
+    [AlwaysInline]
     public static DateTime ConvertTime(DateTime dateTime, TimeZoneInfo destinationTimeZone) {
         return ConvertTime(dateTime, TimeZoneInfo.Local, destinationTimeZone);
     }
 
+    [AlwaysInline]
     public static DateTime ConvertTime(DateTime dateTime, TimeZoneInfo sourceTimeZone, TimeZoneInfo destinationTimeZone) {
-        DateTime utc = ConvertTimeToUtc(dateTime, sourceTimeZone);
-        return ConvertTimeFromUtc(utc, destinationTimeZone);
+        if (sourceTimeZone == null) {
+            return ConvertTimeFromUtc(dateTime, destinationTimeZone);
+        }
+        if (destinationTimeZone == null) {
+            return ConvertTimeToUtc(dateTime, sourceTimeZone);
+        }
+        long localSec = dateTime.epoch;
+        int srcOff = sourceTimeZone.isFixedOffset
+            ? sourceTimeZone.baseOffsetSec
+            : sourceTimeZone.GetUtcOffsetSecondsVar(localSec - (long)sourceTimeZone.baseOffsetSec);
+        long utcSec = localSec - (long)srcOff;
+        int dstOff = destinationTimeZone.isFixedOffset
+            ? destinationTimeZone.baseOffsetSec
+            : destinationTimeZone.GetUtcOffsetSecondsVar(utcSec);
+        return DateTime.FromUnixMilliseconds(dateTime.epochMs + (long)(dstOff - srcOff) * 1000L);
     }
 
     private static string? GetBuiltinPosixRule(string id) {
@@ -406,30 +553,14 @@ public class TimeZoneInfo {
         if (id == "Asia/Seoul" || id == "ROK") {
             return "KST-9";
         }
-        if (id == "Asia/Singapore") {
-            return "SGT-8";
+        if (id == "Asia/Singapore" || id == "Asia/Kuala_Lumpur" || id == "Asia/Manila") {
+            return "<+08>-8";
         }
         if (id == "Asia/Kolkata" || id == "Asia/Calcutta") {
             return "IST-5:30";
         }
-        if (id == "Asia/Bangkok" || id == "Asia/Jakarta") {
-            return "ICT-7";
-        }
         if (id == "Asia/Dubai") {
-            return "GST-4";
-        }
-        if (id == "Europe/London" || id == "GB" || id == "Europe/Belfast") {
-            return "GMT0BST,M3.5.0/1,M10.5.0/2";
-        }
-        if (id == "Europe/Paris" || id == "Europe/Berlin" || id == "Europe/Rome" || id == "Europe/Madrid" ||
-            id == "Europe/Amsterdam" || id == "Europe/Brussels" || id == "Europe/Vienna" || id == "Europe/Stockholm" || id == "CET") {
-            return "CET-1CEST,M3.5.0/2,M10.5.0/3";
-        }
-        if (id == "Europe/Athens" || id == "Europe/Helsinki" || id == "Europe/Kyiv" || id == "Europe/Bucharest" || id == "EET") {
-            return "EET-2EEST,M3.5.0/3,M10.5.0/4";
-        }
-        if (id == "Europe/Moscow") {
-            return "MSK-3";
+            return "<+04>-4";
         }
         if (id == "America/New_York" || id == "US/Eastern" || id == "EST5EDT") {
             return "EST5EDT,M3.2.0,M11.1.0";
@@ -440,20 +571,32 @@ public class TimeZoneInfo {
         if (id == "America/Denver" || id == "US/Mountain" || id == "MST7MDT") {
             return "MST7MDT,M3.2.0,M11.1.0";
         }
+        if (id == "America/Phoenix" || id == "US/Arizona") {
+            return "MST7";
+        }
         if (id == "America/Los_Angeles" || id == "US/Pacific" || id == "PST8PDT") {
             return "PST8PDT,M3.2.0,M11.1.0";
         }
         if (id == "America/Anchorage" || id == "US/Alaska") {
             return "AKST9AKDT,M3.2.0,M11.1.0";
         }
-        if (id == "America/Honolulu" || id == "US/Hawaii") {
+        if (id == "Pacific/Honolulu" || id == "US/Hawaii") {
             return "HST10";
         }
         if (id == "America/Sao_Paulo") {
-            return "BRT3";
+            return "<-03>3";
         }
-        if (id == "America/Argentina/Buenos_Aires") {
-            return "ART3";
+        if (id == "Europe/London" || id == "GB") {
+            return "GMT0BST,M3.5.0/1,M10.5.0";
+        }
+        if (id == "Europe/Paris" || id == "Europe/Berlin" || id == "Europe/Rome" || id == "Europe/Madrid" || id == "Europe/Amsterdam" || id == "Europe/Brussels" || id == "Europe/Vienna" || id == "Europe/Zurich" || id == "CET") {
+            return "CET-1CEST,M3.5.0,M10.5.0/3";
+        }
+        if (id == "Europe/Athens" || id == "Europe/Helsinki" || id == "Europe/Bucharest" || id == "EET") {
+            return "EET-2EEST,M3.5.0/3,M10.5.0/4";
+        }
+        if (id == "Europe/Moscow") {
+            return "MSK-3";
         }
         if (id == "Australia/Sydney" || id == "Australia/Melbourne") {
             return "AEST-10AEDT,M10.1.0,M4.1.0/3";
@@ -464,17 +607,8 @@ public class TimeZoneInfo {
         if (id == "Australia/Perth") {
             return "AWST-8";
         }
-        if (id == "Pacific/Auckland") {
+        if (id == "Pacific/Auckland" || id == "NZ") {
             return "NZST-12NZDT,M9.5.0,M4.1.0/3";
-        }
-
-        if (id.StartsWith("UTC+") || id.StartsWith("GMT+") || id.StartsWith("+")) {
-            string numStr = id.Substring(id.IndexOf('+') + 1);
-            return "UTC-" + numStr;
-        }
-        if (id.StartsWith("UTC-") || id.StartsWith("GMT-") || id.StartsWith("-")) {
-            string numStr = id.Substring(id.IndexOf('-') + 1);
-            return "UTC+" + numStr;
         }
         return null;
     }

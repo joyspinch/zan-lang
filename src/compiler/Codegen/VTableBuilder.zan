@@ -77,6 +77,15 @@ public partial class VTableBuilder {
     private Dictionary<int, bool> classHasVptrAtZero;
     private Dictionary<int, int> symToCompactSite;
     private int nextCompactSite;
+    private int[] classSubLo;
+    private int[] classSubHi;
+    private HashSet<int> classesWithGenericDesc;
+    private Dictionary<int, List<uint>> ifaceImplSites;
+    private Dictionary<int, uint[]> ifaceIntervalCache;
+    private Dictionary<int, nint[]> compactIfaceItables;
+    private Dictionary<int, nint> compactIfaceFallback;
+    private HashSet<int> ifaceHasSpecImpl;
+    private Dictionary<int, nint> directIfaceGlobals;
     private Dictionary<int, int> extraSiteIds = new Dictionary<int, int>();
     public List<int> ExtraSiteTypes = new List<int>();
     private Dictionary<int, nint> specVTables;
@@ -119,6 +128,7 @@ public partial class VTableBuilder {
     private int symToString;
     private int symEquals;
     private int symGetHashCode;
+    private bool closedWorld;
 
     public VTableBuilder(
         LlvmContext ctx,
@@ -139,6 +149,15 @@ public partial class VTableBuilder {
         this.classHasVptrAtZero = new Dictionary<int, bool>();
         this.symToCompactSite = new Dictionary<int, int>();
         this.nextCompactSite = 1;
+        this.classSubLo = null;
+        this.classSubHi = null;
+        this.classesWithGenericDesc = new HashSet<int>();
+        this.ifaceImplSites = new Dictionary<int, List<uint>>();
+        this.ifaceIntervalCache = new Dictionary<int, uint[]>();
+        this.compactIfaceItables = new Dictionary<int, nint[]>();
+        this.compactIfaceFallback = new Dictionary<int, nint>();
+        this.ifaceHasSpecImpl = new HashSet<int>();
+        this.directIfaceGlobals = new Dictionary<int, nint>();
         this.specVTables = new Dictionary<int, nint>();
         this.specVTableTypes = new Dictionary<int, nint>();
         this.specSlotCounts = new Dictionary<int, int>();
@@ -179,6 +198,7 @@ public partial class VTableBuilder {
         this.symGetHashCode = -1;
         this.symSystemObject = 0;
         this.symToString = -1;
+        this.closedWorld = false;
     }
 
     // Generic ADTs and boxed inline arrays have no MirGenericSpec of their own.
@@ -208,6 +228,10 @@ public partial class VTableBuilder {
         this.gctxGlobals = globals;
     }
 
+    public void SetClosedWorld(bool cw) {
+        this.closedWorld = cw;
+    }
+
     private int RegisterCompactSite(int symId) {
         if (symId <= 0) { return 0; }
         int existing = 0;
@@ -231,44 +255,80 @@ public partial class VTableBuilder {
             this.symGetHashCode = this.mir.Interner.Intern("GetHashCode");
         }
 
-        // Phase 1: Assign dense 1-based compact siteIds (1..N) for reachable non-static concrete
-        // classes, structs, and ADT enums, and declare VTable globals for classes/structs.
-        // Using dense siteIds keeps zan_rtti_direct, zan_dtor_table, zan_typeinfo_table, and
-        // zan_fg_table proportional to reachable concrete types (~300) instead of max symId (~20,000+).
+        // Phase 1: Assign dense 1-based compact siteIds (1..N) in DFS pre-order of the class
+        // inheritance hierarchy so every non-generic class subtree occupies a contiguous
+        // [classSubLo[sid], classSubHi[sid]] interval for O(1) header-word range checks.
         int symCount = this.mir.Symbols.SymbolCount();
+        this.classSubLo = new int[symCount];
+        this.classSubHi = new int[symCount];
+        bool[] isEligibleClass = new bool[symCount];
+        bool[] shouldRegisterClass = new bool[symCount];
         for (int sid = 1; sid < symCount; sid = sid + 1) {
             Symbol sym = this.mir.Symbols.GetSymbol(sid);
-            bool isClass = sym.Kind == SymbolKind.Class;
+            if (sym.Kind != SymbolKind.Class || (sym.Flags & AstFlags.Static()) != 0) { continue; }
+            if (MirGenericBuilder.IsGenericTemplate(this.mir.Symbols, sid, 0)) { continue; }
+            isEligibleClass[sid] = true;
+            bool alwaysKeep = sid == this.symSystemObject || sid == symSystemException;
+            if ((!alwaysKeep && this.mir.HasReachabilityInfo && !this.mir.IsTypeInstantiated(sid)) ||
+                this.mir.RuntimeSourceFlagsOfSym(sid) != 0) {
+                continue;
+            }
+            shouldRegisterClass[sid] = true;
+        }
+        List<int>[] classChildren = new List<int>[symCount];
+        int[] dfsParent = new int[symCount];
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            if (!isEligibleClass[sid]) { continue; }
+            int p = this.mir.Symbols.GetSymbol(sid).BaseSymId;
+            int guard = 0;
+            while (p > 0 && p < symCount && !isEligibleClass[p] && guard < 64) {
+                p = this.mir.Symbols.GetSymbol(p).BaseSymId;
+                guard = guard + 1;
+            }
+            if (p > 0 && p < symCount && p != sid && isEligibleClass[p]) {
+                dfsParent[sid] = p;
+                if (classChildren[p] == null) { classChildren[p] = new List<int>(); }
+                classChildren[p].Add(sid);
+            }
+        }
+        bool[] visitedClass = new bool[symCount];
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            if (isEligibleClass[sid] && dfsParent[sid] == 0 && !visitedClass[sid]) {
+                this.VisitClassDfs(sid, visitedClass, shouldRegisterClass, classChildren, 0);
+            }
+        }
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            if (isEligibleClass[sid] && !visitedClass[sid]) {
+                this.VisitClassDfs(sid, visitedClass, shouldRegisterClass, classChildren, 0);
+            }
+        }
+
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            Symbol sym = this.mir.Symbols.GetSymbol(sid);
             bool isStruct = sym.Kind == SymbolKind.Struct;
             bool isAdtEnum = sym.Kind == SymbolKind.Enum && MirLowerHelper.IsAdtEnumSym(this.mir.Symbols, sid);
-            if (!isClass && !isStruct && !isAdtEnum) { continue; }
-            if (isClass && (sym.Flags & AstFlags.Static()) != 0) { continue; }
+            if (!isStruct && !isAdtEnum) { continue; }
             if (MirGenericBuilder.IsGenericTemplate(this.mir.Symbols, sid, 0)) { continue; }
-            bool alwaysKeep = sid == this.symSystemObject || sid == symSystemException;
-            if (!alwaysKeep && this.mir.HasReachabilityInfo && !this.mir.IsTypeInstantiated(sid)) { continue; }
-            // Runtime types compiled into the program are never heap-allocated or boxed (the
-            // runtime only uses static classes and value structs), so they need no RTTI.
+            if (this.mir.HasReachabilityInfo && !this.mir.IsTypeInstantiated(sid)) { continue; }
             if (this.mir.RuntimeSourceFlagsOfSym(sid) != 0) { continue; }
 
             this.RegisterCompactSite(sid);
             if (isAdtEnum) { continue; }
-
-            int slots = isStruct ? 0 : this.ComputeTotalVirtualSlots(sid);
-            this.classSlotCounts[sid] = slots;
-            this.classHasVptrAtZero[sid] = isStruct ? false : this.ComputeHasVptrAtZero(sid);
-
-            nint vtTy = this.MakeVTableStructType(slots);
-            nint glob = this.mod.AddGlobal(vtTy, "zan_vtable_c" + Convert.ToString(sid));
-            this.mod.SetGlobalConstant(glob, true);
-            this.mod.SetLinkage(glob, LlvmLinkage.Internal);
-            this.mod.SetAlignment(glob, 8U);
-            this.classVTables[sid] = glob;
-            this.classVTableTypes[sid] = vtTy;
+            this.DeclareClassOrStructVTableGlobal(sid, true);
         }
 
         for (int i = 0; i < this.mir.GenericSpecs.Count; i = i + 1) {
             MirGenericSpec spec = this.mir.GenericSpecs[i];
             if (this.mir.HasReachabilityInfo && !this.mir.IsGenericSpecReachable(spec.SpecId)) { continue; }
+            if (!spec.IsStruct && spec.TemplateSymId > 0) {
+                int anc = this.mir.Symbols.GetSymbol(spec.TemplateSymId).BaseSymId;
+                int guard = 0;
+                while (anc > 0 && anc < symCount && guard < 64) {
+                    this.classesWithGenericDesc.Add(anc);
+                    anc = this.mir.Symbols.GetSymbol(anc).BaseSymId;
+                    guard = guard + 1;
+                }
+            }
             int slots = (spec.IsStruct || spec.TemplateSymId <= 0) ? 0 : this.ComputeTotalVirtualSlots(spec.TemplateSymId);
             this.specSlotCounts[spec.SpecId] = slots;
             nint vtTy = this.MakeVTableStructType(slots);
@@ -585,9 +645,75 @@ public partial class VTableBuilder {
         return builder.BuildLoad2(this.ctx.PtrType(), slotPtr, "vfn");
     }
 
+    private nint GetOrCreateDirectIfaceTable(int ifaceSymId) {
+        if (!this.closedWorld || ifaceSymId <= 0 || this.nextCompactSite <= 1 || this.nextCompactSite > 2048) {
+            return 0;
+        }
+        if (this.ifaceHasSpecImpl.Contains(ifaceSymId)) { return 0; }
+        nint cached = 0;
+        if (this.directIfaceGlobals.TryGetValue(ifaceSymId, out cached)) {
+            return cached;
+        }
+        nint[] map = null;
+        nint fallback = 0;
+        if (!this.compactIfaceItables.TryGetValue(ifaceSymId, out map) || map == null ||
+            !this.compactIfaceFallback.TryGetValue(ifaceSymId, out fallback) || fallback == 0) {
+            this.directIfaceGlobals[ifaceSymId] = 0;
+            return 0;
+        }
+        int tblLen = this.nextCompactSite;
+        nint[] elems = new nint[tblLen];
+        for (int i = 0; i < tblLen; i = i + 1) {
+            nint it = i < map.Length ? map[i] : 0;
+            elems[i] = it != 0 ? it : fallback;
+        }
+        nint ptrTy = this.ctx.PtrType();
+        nint arrTy = this.ctx.ArrayType(ptrTy, (ulong)tblLen);
+        nint glob = this.mod.AddGlobal(arrTy, "zan_idirect_i" + Convert.ToString(ifaceSymId));
+        this.mod.SetInitializer(glob, this.ctx.ConstArray(ptrTy, elems));
+        this.mod.SetGlobalConstant(glob, true);
+        this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+        this.mod.SetUnnamedAddr(glob, LlvmUnnamedAddr.Global);
+        this.mod.SetAlignment(glob, 8U);
+        this.directIfaceGlobals[ifaceSymId] = glob;
+        return glob;
+    }
+
     // Loads interface method implementation pointer for (objPtr, ifaceSymId, methodSymId).
     public nint EmitLoadInterfaceMethodPtr(LlvmBuilder builder, nint objPtr, int ifaceSymId, int methodSymId) {
         int slot = this.GetInterfaceMethodSlot(ifaceSymId, methodSymId);
+        nint directGlob = slot >= 0 ? this.GetOrCreateDirectIfaceTable(ifaceSymId) : 0;
+        if (directGlob != 0) {
+            nint i8Ty = this.ctx.Int8Type();
+            nint i32Ty = this.ctx.Int32Type();
+            nint i64Ty = this.ctx.Int64Type();
+            nint ptrTy = this.ctx.PtrType();
+            uint invKind = this.ctx.GetMDKindID("invariant.load");
+            nint emptyMd = this.ctx.MetadataAsValue(this.ctx.MDNode(new nint[0]));
+
+            nint[] off4 = new nint[1];
+            off4[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)(-4L)), true);
+            nint twPtr = builder.BuildInBoundsGep2(i8Ty, objPtr, off4, "id.twp");
+            nint tw = builder.BuildLoad2(i32Ty, twPtr, "id.tw");
+            builder.SetMetadata(tw, invKind, emptyMd);
+            nint site32 = builder.BuildAnd(tw, this.ctx.ConstInt(i32Ty, 0x00FFFFFFUL, false), "id.site");
+            nint inRng = builder.BuildICmp(LlvmIntPredicate.Ult, site32, this.ctx.ConstInt(i32Ty, (ulong)this.nextCompactSite, false), "id.ok");
+            nint safeSite32 = builder.BuildSelect(inRng, site32, this.ctx.ConstInt(i32Ty, 0UL, false), "id.ss");
+            nint site64 = builder.BuildZExt(safeSite32, i64Ty, "id.s64");
+
+            nint[] itIdxs = new nint[1];
+            itIdxs[0] = site64;
+            nint itSlotPtr = builder.BuildInBoundsGep2(ptrTy, directGlob, itIdxs, "id.itp");
+            nint itable = builder.BuildLoad2(ptrTy, itSlotPtr, "id.it");
+            builder.SetMetadata(itable, invKind, emptyMd);
+
+            nint[] fnIdxs = new nint[1];
+            fnIdxs[0] = this.ctx.ConstInt(i64Ty, (ulong)slot, false);
+            nint fnSlotPtr = builder.BuildInBoundsGep2(ptrTy, itable, fnIdxs, "id.fnp");
+            nint fnPtr = builder.BuildLoad2(ptrTy, fnSlotPtr, "ifn");
+            builder.SetMetadata(fnPtr, invKind, emptyMd);
+            return fnPtr;
+        }
         nint[] args = new nint[3];
         args[0] = objPtr;
         args[1] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)ifaceSymId, false);
@@ -603,6 +729,104 @@ public partial class VTableBuilder {
         nint[] args = new nint[1];
         args[0] = objPtr;
         return builder.BuildCall2(this.fnGetVTableTy, this.fnGetVTable, args, "vt.get");
+    }
+
+    // Emits an inline O(1) header-word check `(objPtr != null) && ((tw & mask) == expected)`.
+    private nint EmitInlineHeaderTagIs(LlvmBuilder builder, nint objPtr, uint mask, uint expected) {
+        nint i8Ty = this.ctx.Int8Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint curBb = builder.GetInsertBlock();
+        nint curFn = builder.GetBlockParent(curBb);
+        if (curBb == 0 || curFn == 0) {
+            return this.ctx.ConstInt(i8Ty, 0UL, false);
+        }
+        nint nonNull = builder.BuildICmp(
+            LlvmIntPredicate.Ne,
+            objPtr,
+            this.ctx.ConstPointerNull(this.ctx.PtrType()),
+            "is.nn"
+        );
+        nint tagBb = this.mod.AppendBasicBlock(curFn, "is.tag");
+        nint mergeBb = this.mod.AppendBasicBlock(curFn, "is.m");
+        builder.BuildCondBr(nonNull, tagBb, mergeBb);
+
+        builder.PositionAtEnd(tagBb);
+        nint[] twOff = new nint[1];
+        twOff[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)-4L), true);
+        nint twPtr = builder.BuildInBoundsGep2(i8Ty, objPtr, twOff, "is.twp");
+        nint tw = builder.BuildLoad2(i32Ty, twPtr, "is.tw");
+        nint masked = builder.BuildAnd(tw, this.ctx.ConstInt(i32Ty, (ulong)mask, false), "is.mk");
+        nint eq = builder.BuildICmp(LlvmIntPredicate.Eq, masked, this.ctx.ConstInt(i32Ty, (ulong)expected, false), "is.eq");
+        nint eq8 = builder.BuildZExt(eq, i8Ty, "is.eq8");
+        nint tagEndBb = builder.GetInsertBlock();
+        builder.BuildBr(mergeBb);
+
+        builder.PositionAtEnd(mergeBb);
+        nint phi = builder.BuildPhi(i8Ty, "is.r");
+        nint[] pVals = new nint[2];
+        pVals[0] = this.ctx.ConstInt(i8Ty, 0UL, false);
+        pVals[1] = eq8;
+        nint[] pBbs = new nint[2];
+        pBbs[0] = curBb;
+        pBbs[1] = tagEndBb;
+        builder.AddIncoming(phi, pVals, pBbs);
+        return phi;
+    }
+
+    // Emits an inline O(1) header-word check across 1..4 [lo, hi] siteId intervals.
+    private nint EmitInlineHeaderIntervalsIs(LlvmBuilder builder, nint objPtr, uint[] intervals) {
+        nint i8Ty = this.ctx.Int8Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint curBb = builder.GetInsertBlock();
+        nint curFn = builder.GetBlockParent(curBb);
+        if (curBb == 0 || curFn == 0 || intervals == null || intervals.Length == 0) {
+            return this.ctx.ConstInt(i8Ty, 0UL, false);
+        }
+        nint nonNull = builder.BuildICmp(
+            LlvmIntPredicate.Ne,
+            objPtr,
+            this.ctx.ConstPointerNull(this.ctx.PtrType()),
+            "is.nn"
+        );
+        nint tagBb = this.mod.AppendBasicBlock(curFn, "is.tag");
+        nint mergeBb = this.mod.AppendBasicBlock(curFn, "is.m");
+        builder.BuildCondBr(nonNull, tagBb, mergeBb);
+
+        builder.PositionAtEnd(tagBb);
+        nint[] twOff = new nint[1];
+        twOff[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)-4L), true);
+        nint twPtr = builder.BuildInBoundsGep2(i8Ty, objPtr, twOff, "is.twp");
+        nint tw = builder.BuildLoad2(i32Ty, twPtr, "is.tw");
+        nint masked = builder.BuildAnd(tw, this.ctx.ConstInt(i32Ty, 0x43FFFFFFUL, false), "is.mk");
+        nint anyMatch = 0;
+        for (int k = 0; k + 1 < intervals.Length; k = k + 2) {
+            uint loWord = 0x40000000U | (intervals[k] & 0x00FFFFFFU);
+            uint hiWord = 0x40000000U | (intervals[k + 1] & 0x00FFFFFFU);
+            nint cmp = 0;
+            if (loWord == hiWord) {
+                cmp = builder.BuildICmp(LlvmIntPredicate.Eq, masked, this.ctx.ConstInt(i32Ty, (ulong)loWord, false), "is.eq");
+            } else {
+                nint diff = builder.BuildSub(masked, this.ctx.ConstInt(i32Ty, (ulong)loWord, false), "is.df");
+                cmp = builder.BuildICmp(LlvmIntPredicate.Ule, diff, this.ctx.ConstInt(i32Ty, (ulong)(hiWord - loWord), false), "is.rg");
+            }
+            anyMatch = anyMatch == 0 ? cmp : builder.BuildOr(anyMatch, cmp, "is.or");
+        }
+        nint eq8 = builder.BuildZExt(anyMatch, i8Ty, "is.eq8");
+        nint tagEndBb = builder.GetInsertBlock();
+        builder.BuildBr(mergeBb);
+
+        builder.PositionAtEnd(mergeBb);
+        nint phi = builder.BuildPhi(i8Ty, "is.r");
+        nint[] pVals = new nint[2];
+        pVals[0] = this.ctx.ConstInt(i8Ty, 0UL, false);
+        pVals[1] = eq8;
+        nint[] pBbs = new nint[2];
+        pBbs[0] = curBb;
+        pBbs[1] = tagEndBb;
+        builder.AddIncoming(phi, pVals, pBbs);
+        return phi;
     }
 
     public nint EmitIsInst(LlvmBuilder builder, nint objPtr, int targetTypeId) {
@@ -626,6 +850,31 @@ public partial class VTableBuilder {
                 this.mir.Symbols.GetTypeParamCount(ti.SymId) == 0) {
                 return this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false);
             }
+            if (ti.Kind == TypeKind.Struct || this.IsLeafOrSealedClassSym(ti.SymId)) {
+                int cSite = this.GetCompactSiteId(ti.SymId);
+                if (cSite > 0) {
+                    return this.EmitInlineHeaderTagIs(builder, objPtr, 0x43FFFFFFU, 0x40000000U | ((uint)cSite & 0x00FFFFFFU));
+                }
+            }
+            if (this.closedWorld && ti.Kind == TypeKind.Class && ti.SymId != this.symSystemObject &&
+                this.classSubLo != null && ti.SymId < this.classSubLo.Length &&
+                !this.classesWithGenericDesc.Contains(ti.SymId) &&
+                this.mir.Symbols.GetTypeParamCount(ti.SymId) == 0) {
+                int lo = this.classSubLo[ti.SymId];
+                int hi = this.classSubHi[ti.SymId];
+                if (lo <= 0 || lo > hi) {
+                    return this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false);
+                }
+                if (lo == hi) {
+                    return this.EmitInlineHeaderTagIs(builder, objPtr, 0x43FFFFFFU, 0x40000000U | ((uint)lo & 0x00FFFFFFU));
+                }
+                if (hi < MirGenericBuilder.GenericSiteIdBase) {
+                    uint[] pair = new uint[2];
+                    pair[0] = (uint)lo;
+                    pair[1] = (uint)hi;
+                    return this.EmitInlineHeaderIntervalsIs(builder, objPtr, pair);
+                }
+            }
             nint[] args = new nint[2];
             args[0] = objPtr;
             args[1] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)ti.SymId, false);
@@ -634,6 +883,9 @@ public partial class VTableBuilder {
         if (ti.Kind == TypeKind.GenericInst) {
             MirGenericSpec spec = this.mir.FindGenericSpec(targetTypeId);
             if (spec != null) {
+                if (spec.SiteId > 0 && (spec.IsStruct || this.IsLeafOrSealedClassSym(spec.TemplateSymId))) {
+                    return this.EmitInlineHeaderTagIs(builder, objPtr, 0x43FFFFFFU, 0x40000000U | ((uint)spec.SiteId & 0x00FFFFFFU));
+                }
                 nint[] args = new nint[2];
                 args[0] = objPtr;
                 args[1] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)spec.SiteId, false);
@@ -649,15 +901,22 @@ public partial class VTableBuilder {
             }
         }
         if (ti.Kind == TypeKind.Interface && ti.SymId > 0) {
+            if (this.closedWorld && this.mir.Symbols.GetTypeParamCount(ti.SymId) == 0) {
+                uint[] ivs = this.GetClosedWorldIfaceIntervals(ti.SymId);
+                if (ivs != null) {
+                    if (ivs.Length == 0) {
+                        return this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false);
+                    }
+                    return this.EmitInlineHeaderIntervalsIs(builder, objPtr, ivs);
+                }
+            }
             nint[] args = new nint[2];
             args[0] = objPtr;
             args[1] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)ti.SymId, false);
             return builder.BuildCall2(this.fnIsIfaceTy, this.fnIsIface, args, "is.iface");
         }
         if (ti.Kind == TypeKind.String && this.fnIsString != 0) {
-            nint[] args = new nint[1];
-            args[0] = objPtr;
-            return builder.BuildCall2(this.fnIsStringTy, this.fnIsString, args, "is.str");
+            return this.EmitInlineHeaderTagIs(builder, objPtr, 0x7FFFFFFFU, 0x5A414E53U);
         }
         if (ti.Kind == TypeKind.Array) {
             return this.EmitIsArrayCheck(builder, objPtr, ti.Rank);
@@ -665,10 +924,7 @@ public partial class VTableBuilder {
         // `o is int` / `o is double`: the box's allocation-site tag names the primitive kind.
         uint primSite = ti.Kind == TypeKind.InlineArray ? this.ExtraSiteId(targetTypeId) : VTableBuilder.GetBoxPrimitiveSiteId(ti.Kind);
         if (primSite != (uint)(BoxPrimSiteIdBase + BoxPrimOther) && this.fnIsBoxPrim != 0) {
-            nint[] args = new nint[2];
-            args[0] = objPtr;
-            args[1] = this.ctx.ConstInt(this.ctx.Int32Type(), (ulong)primSite, false);
-            return builder.BuildCall2(this.fnIsBoxPrimTy, this.fnIsBoxPrim, args, "is.prim");
+            return this.EmitInlineHeaderTagIs(builder, objPtr, 0x43FFFFFFU, 0x40000000U | (primSite & 0x00FFFFFFU));
         }
 
         nint nonNull = builder.BuildICmp(
@@ -949,6 +1205,12 @@ public partial class VTableBuilder {
         List<int> ifaces = this.CollectAllImplementedInterfaces(classSymId);
         nint ifaceTablePtr = this.ctx.ConstPointerNull(this.ctx.PtrType());
         if (ifaces.Count > 0) {
+            int cSite = this.GetCompactSiteId(classSymId);
+            if (cSite > 0) {
+                for (int k = 0; k < ifaces.Count; k = k + 1) {
+                    this.RecordIfaceImplementorSite(ifaces[k], (uint)cSite);
+                }
+            }
             ifaceTablePtr = this.EmitInterfaceTableForClass(classSymId, ifaces);
         }
 
@@ -1015,6 +1277,12 @@ public partial class VTableBuilder {
             : new List<int>();
         nint ifaceTablePtr = this.ctx.ConstPointerNull(this.ctx.PtrType());
         if (ifaces.Count > 0) {
+            for (int k = 0; k < ifaces.Count; k = k + 1) {
+                this.ifaceHasSpecImpl.Add(ifaces[k]);
+                if (spec.SiteId > 0) {
+                    this.RecordIfaceImplementorSite(ifaces[k], (uint)spec.SiteId);
+                }
+            }
             ifaceTablePtr = this.EmitInterfaceTableForSpec(spec, ifaces, builder);
         }
 
@@ -1302,12 +1570,14 @@ public partial class VTableBuilder {
 
         nint nullPtr = this.ctx.ConstPointerNull(this.ctx.PtrType());
         nint[] fnPtrs = new nint[imethods.Count];
+        bool allNonNull = true;
         for (int i = 0; i < imethods.Count; i = i + 1) {
             int imSymId = imethods[i];
             nint fnVal = nullPtr;
             if (imSymId < 0) {
                 int pfid = this.FindInterfacePropImplFunc(classSymId, (-imSymId) / 4, (-imSymId) % 4);
                 if (pfid >= 0) { fnVal = this.funcVals[pfid]; }
+                if (fnVal == nullPtr) { allNonNull = false; }
                 fnPtrs[i] = fnVal;
                 continue;
             }
@@ -1318,6 +1588,7 @@ public partial class VTableBuilder {
                     fnVal = this.funcVals[fid];
                 }
             }
+            if (fnVal == nullPtr) { allNonNull = false; }
             fnPtrs[i] = fnVal;
         }
 
@@ -1328,10 +1599,53 @@ public partial class VTableBuilder {
         this.mod.SetGlobalConstant(glob, true);
         this.mod.SetLinkage(glob, LlvmLinkage.Internal);
         this.mod.SetAlignment(glob, 8U);
+
+        int cSite = this.GetCompactSiteId(classSymId);
+        if (cSite > 0 && this.nextCompactSite > 1 && this.nextCompactSite <= 2048 && cSite < this.nextCompactSite) {
+            nint[] map = null;
+            if (!this.compactIfaceItables.TryGetValue(ifaceSymId, out map) || map == null) {
+                map = new nint[this.nextCompactSite];
+                this.compactIfaceItables[ifaceSymId] = map;
+            }
+            if (cSite < map.Length) {
+                map[cSite] = glob;
+            }
+            if (allNonNull && !this.compactIfaceFallback.ContainsKey(ifaceSymId)) {
+                this.compactIfaceFallback[ifaceSymId] = glob;
+            }
+        }
         return glob;
     }
 
     private HashSet<int> classesWithSubclasses;
+
+    private void EnsureSubclassSet() {
+        if (this.classesWithSubclasses != null || this.mir.Symbols == null) { return; }
+        this.classesWithSubclasses = new HashSet<int>();
+        int symCount = this.mir.Symbols.SymbolCount();
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            Symbol sym = this.mir.Symbols.GetSymbol(sid);
+            if (sym.Kind == SymbolKind.Class && sym.BaseSymId > 0) {
+                this.classesWithSubclasses.Add(sym.BaseSymId);
+            }
+        }
+        for (int i = 0; i < this.mir.GenericSpecs.Count; i = i + 1) {
+            int tmpl = this.mir.GenericSpecs[i].TemplateSymId;
+            if (tmpl <= 0) { continue; }
+            int b = this.mir.Symbols.GetSymbol(tmpl).BaseSymId;
+            if (b > 0) { this.classesWithSubclasses.Add(b); }
+        }
+    }
+
+    private bool IsLeafOrSealedClassSym(int symId) {
+        if (symId <= 0 || symId == this.symSystemObject || this.mir.Symbols == null) { return false; }
+        Symbol cs = this.mir.Symbols.GetSymbol(symId);
+        if (!cs.IsValid() || cs.Kind != SymbolKind.Class) { return false; }
+        if ((cs.Flags & AstFlags.Sealed()) != 0) { return true; }
+        if (!this.closedWorld) { return false; }
+        this.EnsureSubclassSet();
+        return !this.classesWithSubclasses.Contains(symId);
+    }
 
     // Devirtualization: the function a virtual/interface call on a receiver of static class type
     // `recvTypeId` must reach, when no class (or generic template) derives from that class —
@@ -1344,20 +1658,7 @@ public partial class VTableBuilder {
         Symbol cs = this.mir.Symbols.GetSymbol(t.SymId);
         if (!cs.IsValid() || cs.Kind != SymbolKind.Class) { return -1; }
         if (MirGenericBuilder.IsGenericTemplate(this.mir.Symbols, t.SymId, 0)) { return -1; }
-        if (this.classesWithSubclasses == null) {
-            this.classesWithSubclasses = new HashSet<int>();
-            int symCount = this.mir.Symbols.SymbolCount();
-            for (int sid = 1; sid < symCount; sid = sid + 1) {
-                Symbol sym = this.mir.Symbols.GetSymbol(sid);
-                if (sym.Kind == SymbolKind.Class && sym.BaseSymId > 0) { this.classesWithSubclasses.Add(sym.BaseSymId); }
-            }
-            for (int i = 0; i < this.mir.GenericSpecs.Count; i = i + 1) {
-                int tmpl = this.mir.GenericSpecs[i].TemplateSymId;
-                if (tmpl <= 0) { continue; }
-                int b = this.mir.Symbols.GetSymbol(tmpl).BaseSymId;
-                if (b > 0) { this.classesWithSubclasses.Add(b); }
-            }
-        }
+        this.EnsureSubclassSet();
         if (this.classesWithSubclasses.Contains(t.SymId)) { return -1; }
         Symbol im = this.mir.Symbols.GetSymbol(methodSymId);
         if (!im.IsValid() || im.NameId <= 0) { return -1; }
@@ -1417,5 +1718,113 @@ public partial class VTableBuilder {
             return ifaceMethodSymId;
         }
         return 0;
+    }
+
+    private void DeclareClassOrStructVTableGlobal(int sid, bool isStruct) {
+        int slots = isStruct ? 0 : this.ComputeTotalVirtualSlots(sid);
+        this.classSlotCounts[sid] = slots;
+        this.classHasVptrAtZero[sid] = isStruct ? false : this.ComputeHasVptrAtZero(sid);
+        nint vtTy = this.MakeVTableStructType(slots);
+        nint glob = this.mod.AddGlobal(vtTy, "zan_vtable_c" + Convert.ToString(sid));
+        this.mod.SetGlobalConstant(glob, true);
+        this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+        this.mod.SetAlignment(glob, 8U);
+        this.classVTables[sid] = glob;
+        this.classVTableTypes[sid] = vtTy;
+    }
+
+    private void VisitClassDfs(
+        int sid,
+        bool[] visited,
+        bool[] shouldRegister,
+        List<int>[] children,
+        int depth
+    ) {
+        visited[sid] = true;
+        this.classSubLo[sid] = this.nextCompactSite;
+        if (shouldRegister[sid]) {
+            this.RegisterCompactSite(sid);
+            this.DeclareClassOrStructVTableGlobal(sid, false);
+        }
+        if (depth < 128 && children[sid] != null) {
+            List<int> kids = children[sid];
+            for (int i = 0; i < kids.Count; i = i + 1) {
+                int child = kids[i];
+                if (!visited[child]) {
+                    this.VisitClassDfs(child, visited, shouldRegister, children, depth + 1);
+                }
+            }
+        }
+        this.classSubHi[sid] = this.nextCompactSite - 1;
+    }
+
+    private void RecordIfaceImplementorSite(int ifaceSymId, uint siteId) {
+        if (ifaceSymId <= 0 || siteId == 0U) { return; }
+        List<uint> list = null;
+        if (!this.ifaceImplSites.TryGetValue(ifaceSymId, out list)) {
+            list = new List<uint>();
+            this.ifaceImplSites[ifaceSymId] = list;
+        }
+        list.Add(siteId);
+    }
+
+    private uint[] GetClosedWorldIfaceIntervals(int ifaceSymId) {
+        uint[] cached = null;
+        if (this.ifaceIntervalCache.TryGetValue(ifaceSymId, out cached)) {
+            return (cached != null && cached.Length == 1 && cached[0] == 0xFFFFFFFFU) ? null : cached;
+        }
+        List<uint> raw = null;
+        if (!this.ifaceImplSites.TryGetValue(ifaceSymId, out raw) || raw == null || raw.Count == 0) {
+            uint[] empty = new uint[0];
+            this.ifaceIntervalCache[ifaceSymId] = empty;
+            return empty;
+        }
+        int count = raw.Count;
+        uint[] sorted = new uint[count];
+        for (int i = 0; i < count; i = i + 1) {
+            uint s = raw[i];
+            if (s == 0U || s > 0x00FFFFFFU) {
+                this.ifaceIntervalCache[ifaceSymId] = new uint[] { 0xFFFFFFFFU };
+                return null;
+            }
+            int j = i - 1;
+            while (j >= 0 && sorted[j] > s) {
+                sorted[j + 1] = sorted[j];
+                j = j - 1;
+            }
+            sorted[j + 1] = s;
+        }
+        uint[] tmp = new uint[8];
+        int len = 0;
+        uint curLo = sorted[0];
+        uint curHi = sorted[0];
+        uint genBase = (uint)MirGenericBuilder.GenericSiteIdBase;
+        for (int i = 1; i < count; i = i + 1) {
+            uint s = sorted[i];
+            if (s == curHi) { continue; }
+            if (s == curHi + 1U && ((curHi < genBase) == (s < genBase))) {
+                curHi = s;
+            } else {
+                if (len + 2 > 8) {
+                    this.ifaceIntervalCache[ifaceSymId] = new uint[] { 0xFFFFFFFFU };
+                    return null;
+                }
+                tmp[len] = curLo;
+                tmp[len + 1] = curHi;
+                len = len + 2;
+                curLo = s;
+                curHi = s;
+            }
+        }
+        if (len + 2 > 8) {
+            this.ifaceIntervalCache[ifaceSymId] = new uint[] { 0xFFFFFFFFU };
+            return null;
+        }
+        uint[] res = new uint[len + 2];
+        for (int i = 0; i < len; i = i + 1) { res[i] = tmp[i]; }
+        res[len] = curLo;
+        res[len + 1] = curHi;
+        this.ifaceIntervalCache[ifaceSymId] = res;
+        return res;
     }
 }

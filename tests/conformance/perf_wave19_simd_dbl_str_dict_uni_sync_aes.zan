@@ -1,0 +1,376 @@
+using System;
+using System.Collections.Generic;
+using System.Interop;
+using System.Numerics;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+using System.Text;
+using System.Threading;
+
+public class PerfWave19Test {
+    static bool BytesEqual(byte[] a, byte[] b, int len) {
+        for (int i = 0; i < len; i++) {
+            if (a[i] != b[i]) { return false; }
+        }
+        return true;
+    }
+
+    static string TestB1SimdCrc() {
+        byte[] a = new byte[300];
+        byte[] b = new byte[300];
+        for (int i = 0; i < 300; i++) {
+            byte v = (byte)((i * 37 + 11) & 127);
+            a[i] = v;
+            b[i] = v;
+        }
+        bool eqSame = a.SequenceEqual(b);
+        b[291] = (byte)(b[291] ^ 0x11);
+        bool eqDiff = a.SequenceEqual(b);
+        b[291] = a[291];
+
+        a[173] = 251;
+        a[260] = 252;
+        int idx1 = a.IndexOf((byte)251, 10, 280);
+        int idx2 = a.LastIndexOf((byte)252);
+        int idxAny = a.IndexOfAny((byte)252, (byte)251, 100, 190);
+
+        byte[] lut = new byte[16];
+        byte[] msk = new byte[16];
+        byte[] out16 = new byte[16];
+        for (int i = 0; i < 16; i++) {
+            lut[i] = (byte)(0x80 + i);
+            msk[i] = (byte)((i & 1) == 0 ? (15 - i) : (0x80 | i));
+        }
+        Vector128 sh = Vector128.Shuffle(Vector128.Load(lut, 0), Vector128.Load(msk, 0));
+        int msb128 = Vector128.ExtractMostSignificantBits(sh);
+        Vector128.Store(out16, 0, sh);
+        bool shufOk = out16[0] == 0x8F && out16[1] == 0 && out16[2] == 0x8D && out16[3] == 0 && msb128 == 0x5555;
+
+        byte[] v32 = new byte[32];
+        for (int i = 0; i < 32; i++) {
+            v32[i] = (byte)((i % 3 == 0) ? 0x90 : 0x10);
+        }
+        int msb256 = Vector256.ExtractMostSignificantBits(Vector256.Load(v32, 0));
+        int expect256 = 0;
+        for (int i = 0; i < 32; i++) {
+            if ((v32[i] & 0x80) != 0) { expect256 |= (1 << i); }
+        }
+
+        // RFC 3720 CRC32C("123456789") == 0xE3069283
+        byte[] digits = new byte[9];
+        for (int i = 0; i < 9; i++) { digits[i] = (byte)(49 + i); }
+        ulong c64 = Sse42.Crc32(0xFFFFFFFFUL, NativeMemory.ReadUnaligned<ulong>((nint)digits));
+        uint crc9 = Sse42.Crc32((uint)c64, digits[8]) ^ 0xFFFFFFFFU;
+
+        uint cStep = 0xFFFFFFFFU;
+        cStep = Sse42.Crc32(cStep, NativeMemory.ReadUnaligned<uint>((nint)digits));
+        cStep = Sse42.Crc32(cStep, NativeMemory.ReadUnaligned<ushort>((nint)digits + (nint)4));
+        cStep = Sse42.Crc32(cStep, digits[6]);
+        cStep = Sse42.Crc32(cStep, NativeMemory.ReadUnaligned<ushort>((nint)digits + (nint)7));
+        cStep ^= 0xFFFFFFFFU;
+
+        bool ok = eqSame && !eqDiff && idx1 == 173 && idx2 == 260 && idxAny == 173 &&
+                  shufOk && msb256 == expect256 && crc9 == 0xE3069283U && cStep == 0xE3069283U;
+        return ok ? "B1:OK" : "B1:FAIL";
+    }
+
+    static string TestB2DoubleFloatFmt() {
+        double z = 0.0;
+        string sPos0 = z.ToString();
+        string sNeg0 = (-0.0).ToString();
+        double nan = z / z;
+        double pinf = 1.0 / z;
+        double ninf = -1.0 / z;
+        bool specOk = sPos0 == "0" && sNeg0 == "-0" &&
+                      nan.ToString() == "NaN" && pinf.ToString() == "Infinity" && ninf.ToString() == "-Infinity" &&
+                      (0.1).ToString() == "0.1" && (0.2).ToString() == "0.2" &&
+                      (0.1 + 0.2).ToString() == "0.30000000000000004" &&
+                      (100000000000000.0).ToString() == "100000000000000";
+
+        double[] dcases = new double[18];
+        dcases[0] = 1.0;
+        dcases[1] = -42.5;
+        dcases[2] = 0.0001;
+        dcases[3] = 0.00001;
+        dcases[4] = 1e15;
+        dcases[5] = 1e21;
+        dcases[6] = 3.141592653589793;
+        dcases[7] = -2.718281828459045;
+        dcases[8] = 1.0 / 3.0;
+        dcases[9] = -1.0 / 7.0;
+        dcases[10] = 2.675;
+        dcases[11] = 1.7976931348623157e308;
+        dcases[12] = 2.2250738585072014e-308;
+        dcases[13] = 5e-324;
+        dcases[14] = 9007199254740991.0;
+        dcases[15] = 9007199254740992.0;
+        dcases[16] = 6.02214076e23;
+        dcases[17] = -1.602176634e-19;
+
+        bool rtDbl = true;
+        for (int i = 0; i < dcases.Length; i++) {
+            string s = dcases[i].ToString();
+            double back = 0.0;
+            if (!double.TryParse(s, out back) || NativeMemory.AsI64(back) != NativeMemory.AsI64(dcases[i])) {
+                rtDbl = false;
+            }
+        }
+
+        float[] fcases = new float[8];
+        fcases[0] = 0.3f;
+        fcases[1] = 0.1f;
+        fcases[2] = 1.0f / 3.0f;
+        fcases[3] = -3.1415927f;
+        fcases[4] = 1e-45f;
+        fcases[5] = 3.4028235e38f;
+        fcases[6] = 16777216.0f;
+        fcases[7] = -0.00025f;
+
+        bool rtFlt = (0.3f).ToString() == "0.3";
+        for (int i = 0; i < fcases.Length; i++) {
+            string fs = fcases[i].ToString();
+            float fback = 0.0f;
+            if (!float.TryParse(fs, out fback) || NativeMemory.AsI32(fback) != NativeMemory.AsI32(fcases[i])) {
+                rtFlt = false;
+            }
+        }
+        return (specOk && rtDbl && rtFlt) ? "B2:OK" : "B2:FAIL";
+    }
+
+    static string TestB3StringCore() {
+        string s = "POST /api/v2/token/verify/token HTTP/1.1";
+        int i1 = s.IndexOf("token");
+        int l1 = s.LastIndexOf("token");
+        int lc = s.LastIndexOf('/');
+        bool sw = s.StartsWith("POST /api/v2/");
+        int cmp1 = string.CompareOrdinal("header.alpha", "header.beta");
+        int cmp2 = string.CompareOrdinal("same_key", "same_key");
+
+        string repEq = s.Replace("/", "|");
+        string repGrow = s.Replace("token", "auth_key");
+        string repShrink = repGrow.Replace("auth_key", "tk");
+        string repNone = s.Replace("nonexistent", "x");
+
+        string cleanLo = "already_lowercase_123";
+        string cleanUp = "ALREADY_UPPERCASE_456";
+        string mix = "Hello Zan 架构 ABC!";
+        bool caseOk = cleanLo.ToLower() == cleanLo &&
+                      cleanUp.ToUpper() == cleanUp &&
+                      mix.ToLower() == "hello zan 架构 abc!" &&
+                      mix.ToUpper() == "HELLO ZAN 架构 ABC!";
+
+        bool ok = i1 == 13 && l1 == 26 && lc == 36 && sw &&
+                  cmp1 < 0 && cmp2 == 0 &&
+                  repEq == "POST |api|v2|token|verify|token HTTP|1.1" &&
+                  repShrink == "POST /api/v2/tk/verify/tk HTTP/1.1" &&
+                  repNone == s && caseOk;
+        return ok ? "B3:OK" : "B3:FAIL";
+    }
+
+    static string TestB4DictSet() {
+        Dictionary<string, int> d = new Dictionary<string, int>(16);
+        HashSet<string> hs = new HashSet<string>(16);
+        for (int i = 0; i < 32; i++) {
+            string k = "key_" + i.ToString();
+            d[k] = i * 10;
+            hs.Add(k);
+        }
+        bool dupFalse = !hs.Add("key_5");
+        bool remOk = d.Remove("key_10") && hs.Remove("key_10") && !hs.Contains("key_10");
+        d["key_10"] = 999;
+        bool reAddOk = hs.Add("key_10") && hs.Contains("key_10");
+        int v10 = 0;
+        bool got10 = d.TryGetValue("key_10", out v10) && v10 == 999;
+
+        Dictionary<int, int> id = new Dictionary<int, int>();
+        HashSet<int> ihs = new HashSet<int>();
+        for (int i = 0; i < 50; i++) {
+            int k = i * 97;
+            id[k] = i;
+            ihs.Add(k);
+        }
+        for (int i = 0; i < 50; i += 2) {
+            id.Remove(i * 97);
+            ihs.Remove(i * 97);
+        }
+        for (int i = 0; i < 50; i += 2) {
+            id[i * 97] = i + 100;
+            ihs.Add(i * 97);
+        }
+        int sum = 0;
+        foreach (int k in id) {
+            int val = 0;
+            if (id.TryGetValue(k, out val)) { sum += val; }
+        }
+        bool ok = dupFalse && remOk && reAddOk && got10 &&
+                  d.Count == 32 && hs.Count() == 32 &&
+                  id.Count == 50 && ihs.Count() == 50 && sum == (50 * 49 / 2 + 25 * 100);
+        return ok ? "B4:OK" : "B4:FAIL";
+    }
+
+    static string TestB5TextUnicode() {
+        string clean = "Plain ASCII text 12345";
+        string dirty = "<tag attr=\"v\" s='q'>A & B</tag>";
+        string heClean = Encoding.HtmlEncode(clean);
+        string heDirty = Encoding.HtmlEncode(dirty);
+        string xeCtrl = Encoding.XmlEscape("A\u0001B&<C>", true, true);
+
+        string uUp = UnicodeCase.ToUpper("Café naïve");
+        string uLo = UnicodeCase.ToLower("CAFÉ NAÏVE");
+        string nfdSrc = "Cafe\u0301";
+        bool wasNfc = UnicodeNormalization.IsNormalized(nfdSrc, NormalizationForm.FormC);
+        string nfc = UnicodeNormalization.Normalize(nfdSrc, NormalizationForm.FormC);
+        bool nowNfc = UnicodeNormalization.IsNormalized(nfc, NormalizationForm.FormC);
+        string backNfd = UnicodeNormalization.Normalize(nfc, NormalizationForm.FormD);
+
+        bool ok = heClean == clean &&
+                  heDirty == "&lt;tag attr=&quot;v&quot; s=&#39;q&#39;&gt;A &amp; B&lt;/tag&gt;" &&
+                  xeCtrl == "AB&amp;&lt;C&gt;" &&
+                  uUp == "CAFÉ NAÏVE" && uLo == "café naïve" &&
+                  !wasNfc && nfc == "Café" && nowNfc && backNfd == nfdSrc;
+        return ok ? "B5:OK" : "B5:FAIL";
+    }
+
+    static async Task<string> TestB6SyncAsync() {
+        RwLock rw = new RwLock();
+        rw.EnterRead();
+        rw.EnterRead();
+        bool twoReaders = rw.readers == 2;
+        rw.ExitRead();
+        rw.ExitRead();
+        rw.EnterWrite();
+        bool oneWriter = rw.writer;
+        rw.ExitWrite();
+        rw.Dispose();
+
+        BlockingQueue<int> bq = new BlockingQueue<int>(0, 8);
+        BlockingQueue<int> done1 = new BlockingQueue<int>(0, 2);
+        Thread.Start(() => {
+            for (int i = 1; i <= 20; i++) {
+                bq.Enqueue(i);
+            }
+            bq.Complete();
+            done1.Enqueue(1);
+        });
+        int qSum = 0;
+        while (!bq.IsCompleted()) {
+            int item = bq.Dequeue();
+            qSum += item;
+        }
+        int ack1 = done1.Dequeue();
+        done1.Dispose();
+        bq.Dispose();
+
+        TaskCompletionSource<int> tcs = new TaskCompletionSource<int>();
+        bool set1 = tcs.TrySetResult(42);
+        bool set2 = tcs.TrySetResult(99);
+        int tcsVal = await tcs.Task;
+
+        ThreadLocal<string> tl = new ThreadLocal<string>(() => "init_" + "val");
+        bool beforeCreated = tl.IsValueCreated;
+        string mainV0 = tl.Value;
+        bool afterCreated = tl.IsValueCreated;
+        tl.Value = "main_" + "updated";
+        BlockingQueue<string> workerQ = new BlockingQueue<string>("", 2);
+        Thread.Start(() => {
+            string w0 = tl.Value;
+            tl.Value = w0 + "_w";
+            workerQ.Enqueue(tl.Value);
+        });
+        string workerRead = workerQ.Dequeue();
+        workerQ.Dispose();
+        int valsCount = tl.Values.Count;
+        tl.Dispose();
+        bool threwDisposed = false;
+        try {
+            string unused = tl.Value;
+        } catch (ObjectDisposedException) {
+            threwDisposed = true;
+        }
+
+        bool ok = twoReaders && oneWriter && ack1 == 1 &&
+                  qSum == 210 && set1 && !set2 && tcsVal == 42 &&
+                  !beforeCreated && mainV0 == "init_val" && afterCreated &&
+                  workerRead == "init_val_w" && valsCount == 2 && threwDisposed;
+        return ok ? "B6:OK" : "B6:FAIL";
+    }
+
+    static bool VerifyGcmLen(byte[] ctx, byte[] iv12, byte[] aad, int len) {
+        byte[] pt = new byte[len > 0 ? len : 1];
+        byte[] ct = new byte[len > 0 ? len : 1];
+        byte[] dec = new byte[len > 0 ? len : 1];
+        byte[] tag = new byte[16];
+        for (int i = 0; i < len; i++) { pt[i] = (byte)((i * 53 + 19) & 255); }
+        long e = NativeMemory.AesGcmEncryptCtx((nint)ctx, (nint)iv12, (nint)aad, (long)aad.Length, (nint)pt, (long)len, (nint)ct, (nint)tag);
+        long d = NativeMemory.AesGcmDecryptCtx((nint)ctx, (nint)iv12, (nint)aad, (long)aad.Length, (nint)ct, (long)len, (nint)tag, (nint)dec);
+        if (e != (long)len || d != (long)len || !BytesEqual(pt, dec, len)) {
+            return false;
+        }
+        // Fail-closed tampered tag check: must return -2 and write ZERO bytes to outPtr
+        for (int i = 0; i < len; i++) { dec[i] = 0xA5; }
+        tag[7] = (byte)(tag[7] ^ 0x01);
+        long dBad = NativeMemory.AesGcmDecryptCtx((nint)ctx, (nint)iv12, (nint)aad, (long)aad.Length, (nint)ct, (long)len, (nint)tag, (nint)dec);
+        if (dBad != -2L) { return false; }
+        for (int i = 0; i < len; i++) {
+            if (dec[i] != 0xA5) { return false; }
+        }
+        return true;
+    }
+
+    static bool VerifyCbcLen(byte[] key16, byte[] iv16, int len) {
+        byte[] pt = new byte[len];
+        byte[] ct = new byte[len + 16];
+        byte[] dec = new byte[len + 16];
+        for (int i = 0; i < len; i++) { pt[i] = (byte)((i * 29 + 7) & 255); }
+        long cLen = NativeMemory.AesCbcEncrypt((nint)ct, (nint)pt, (long)len, (nint)key16, 128, (nint)iv16);
+        long pLen = NativeMemory.AesCbcDecrypt((nint)dec, (nint)ct, cLen, (nint)key16, 128, (nint)iv16);
+        return pLen == (long)len && BytesEqual(pt, dec, len);
+    }
+
+    static string TestB7AesModes() {
+        // FIPS-197 Appendix C.1 AES-128 ECB known vector
+        byte[] fipsKey = new byte[16];
+        byte[] fipsIn = new byte[16];
+        byte[] fipsOut = new byte[16];
+        for (int i = 0; i < 16; i++) {
+            fipsKey[i] = (byte)i;
+            fipsIn[i] = (byte)((i << 4) | i);
+        }
+        NativeMemory.AesEcbBlock((nint)fipsKey, 128, (nint)fipsIn, (nint)fipsOut);
+        bool ecbOk = fipsOut[0] == 0x69 && fipsOut[1] == 0xC4 && fipsOut[2] == 0xE0 && fipsOut[3] == 0xD8 &&
+                     fipsOut[14] == 0xC5 && fipsOut[15] == 0x5A;
+
+        byte[] iv16 = new byte[16];
+        for (int i = 0; i < 16; i++) { iv16[i] = (byte)(0x3C ^ i); }
+        bool cbcOk = VerifyCbcLen(fipsKey, iv16, 31) &&
+                     VerifyCbcLen(fipsKey, iv16, 79) &&
+                     VerifyCbcLen(fipsKey, iv16, 256);
+
+        byte[] key32 = new byte[32];
+        byte[] iv12 = new byte[12];
+        byte[] aad = new byte[20];
+        for (int i = 0; i < 32; i++) { key32[i] = (byte)(i * 7 + 3); }
+        for (int i = 0; i < 12; i++) { iv12[i] = (byte)(0x91 + i); }
+        for (int i = 0; i < 20; i++) { aad[i] = (byte)(0x40 + i); }
+        byte[] ctx = new byte[512];
+        NativeMemory.AesGcmInit((nint)ctx, 512L, (nint)key32, 256);
+
+        bool gcmOk = VerifyGcmLen(ctx, iv12, aad, 17) &&
+                     VerifyGcmLen(ctx, iv12, aad, 48) &&
+                     VerifyGcmLen(ctx, iv12, aad, 77) &&
+                     VerifyGcmLen(ctx, iv12, aad, 112) &&
+                     VerifyGcmLen(ctx, iv12, aad, 193);
+
+        return (ecbOk && cbcOk && gcmOk) ? "B7:OK" : "B7:FAIL";
+    }
+
+    public static async Task Main() {
+        Console.WriteLine(TestB1SimdCrc());
+        Console.WriteLine(TestB2DoubleFloatFmt());
+        Console.WriteLine(TestB3StringCore());
+        Console.WriteLine(TestB4DictSet());
+        Console.WriteLine(TestB5TextUnicode());
+        Console.WriteLine(await TestB6SyncAsync());
+        Console.WriteLine(TestB7AesModes());
+    }
+}

@@ -10,8 +10,94 @@ namespace Zan.Compiler.Codegen;
 /// dispatched strictly by IntrinsicKind.
 /// </summary>
 public partial class IntrinsicCodegen {
+    public string BaseTargetFeatures = "";
+    private int cachedArchKind = 0; // 1 = ARM64, 2 = X86_64, 3 = other
+    private int cachedCrcKind = 0;  // 1 = ARM64 hw, 2 = X86_64 hw, -1 = software
+    private int cachedShufKind = 0; // 1 = ARM64 tbl1, 2 = X86_64 pshufb, -1 = software
+
+    private int GetArchKind() {
+        if (this.cachedArchKind != 0) { return this.cachedArchKind; }
+        string t = this.mod != null ? this.mod.GetTarget() : "";
+        string tl = t != null ? t.ToLower() : "";
+        if (tl.Contains("arm64") || tl.Contains("aarch64")) {
+            this.cachedArchKind = 1;
+        } else if (tl.Contains("x86_64") || tl.Contains("amd64")) {
+            this.cachedArchKind = 2;
+        } else {
+            this.cachedArchKind = 3;
+        }
+        return this.cachedArchKind;
+    }
+
+    private int GetHwCrcKind() {
+        if (this.cachedCrcKind != 0) { return this.cachedCrcKind; }
+        int arch = this.GetArchKind();
+        string feat = this.BaseTargetFeatures != null ? this.BaseTargetFeatures : "";
+        if (arch == 1) {
+            string t = this.mod != null ? this.mod.GetTarget() : "";
+            string tl = t != null ? t.ToLower() : "";
+            if ((tl.Contains("apple") || feat.Contains("+crc")) && !feat.Contains("-crc")) {
+                this.cachedCrcKind = 1;
+                return 1;
+            }
+        } else if (arch == 2) {
+            if (!feat.Contains("-crc32") && !feat.Contains("-sse4.2")) {
+                this.cachedCrcKind = 2;
+                return 2;
+            }
+        }
+        this.cachedCrcKind = -1;
+        return -1;
+    }
+
+    private int GetHwShufKind() {
+        if (this.cachedShufKind != 0) { return this.cachedShufKind; }
+        int arch = this.GetArchKind();
+        string feat = this.BaseTargetFeatures != null ? this.BaseTargetFeatures : "";
+        if (arch == 1 && !feat.Contains("-neon")) {
+            this.cachedShufKind = 1;
+            return 1;
+        }
+        if (arch == 2 && !feat.Contains("-ssse3")) {
+            this.cachedShufKind = 2;
+            return 2;
+        }
+        this.cachedShufKind = -1;
+        return -1;
+    }
+
+    private bool IsCanonicalVecI64Struct(int structTid, out uint lanes64) {
+        lanes64 = 0U;
+        if (!this.mapper.IsStructValueType(structTid)) { return false; }
+        SemaType st = this.mir.Types.GetType(structTid);
+        if (st.Kind != TypeKind.Struct) { return false; }
+        int mcnt = this.mir.Symbols.GetMemberCount(st.SymId);
+        if (mcnt != 2 && mcnt != 4) { return false; }
+        int sz = this.mapper.GetTypeSizeBytes(structTid);
+        if (sz != mcnt * 8) { return false; }
+        for (int i = 0; i < mcnt; i = i + 1) {
+            int off = 0;
+            int ft = 0;
+            if (!this.mapper.TryGetStoredField(st.SymId, null, i, out off, out ft)) { return false; }
+            if (off != i * 8 || this.mapper.GetIntBitWidth(ft) != 64 || this.mapper.IsFloatType(ft)) { return false; }
+        }
+        lanes64 = (uint)mcnt;
+        return true;
+    }
 
     private nint VecStructToLlvmVec(nint structVal, int structTid, nint vecTy) {
+        uint lanes64 = 0U;
+        if (this.IsCanonicalVecI64Struct(structTid, out lanes64)) {
+            nint i64Ty = this.ctx.Int64Type();
+            nint i32Ty = this.ctx.Int32Type();
+            nint vec64Ty = this.ctx.VectorType(i64Ty, lanes64);
+            nint acc = this.ctx.ConstNull(vec64Ty);
+            for (uint i = 0U; i < lanes64; i = i + 1U) {
+                nint f = this.builder.BuildExtractValue(structVal, i, "vec.f");
+                acc = this.builder.BuildInsertElement(acc, f, this.ctx.ConstInt(i32Ty, (ulong)i, false), "vec.p");
+            }
+            return vec64Ty == vecTy ? acc : this.builder.BuildBitCast(acc, vecTy, "vec.bc");
+        }
         nint structTy = this.mapper.MapType(structTid);
         nint slot = this.builder.BuildEntryAlloca(structTy, "vec.in");
         this.builder.BuildStore(structVal, slot);
@@ -21,11 +107,25 @@ public partial class IntrinsicCodegen {
     }
 
     private nint LlvmVecToVecStruct(nint vecVal, int structTid) {
-        nint structTy = this.mapper.MapType(structTid);
-        nint slot = this.builder.BuildEntryAlloca(structTy, "vec.out");
+        uint lanes64 = 0U;
+        if (this.IsCanonicalVecI64Struct(structTid, out lanes64)) {
+            nint structTy = this.mapper.MapType(structTid);
+            nint i64Ty = this.ctx.Int64Type();
+            nint i32Ty = this.ctx.Int32Type();
+            nint vec64Ty = this.ctx.VectorType(i64Ty, lanes64);
+            nint v64 = this.ctx.TypeOf(vecVal) == vec64Ty ? vecVal : this.builder.BuildBitCast(vecVal, vec64Ty, "vec.to64");
+            nint stAgg = this.ctx.ConstNull(structTy);
+            for (uint i = 0U; i < lanes64; i = i + 1U) {
+                nint lane = this.builder.BuildExtractElement(v64, this.ctx.ConstInt(i32Ty, (ulong)i, false), "vec.e");
+                stAgg = this.builder.BuildInsertValue(stAgg, lane, i, "vec.iv");
+            }
+            return stAgg;
+        }
+        nint sTy = this.mapper.MapType(structTid);
+        nint slot = this.builder.BuildEntryAlloca(sTy, "vec.out");
         nint st = this.builder.BuildStore(vecVal, slot);
         this.builder.SetAlignment(st, 1U);
-        return this.builder.BuildLoad2(structTy, slot, "vec.st");
+        return this.builder.BuildLoad2(sTy, slot, "vec.st");
     }
 
     private nint ResolveVectorMemPtr(nint baseVal, int baseTid, nint offVal, bool hasOffset) {
@@ -48,9 +148,14 @@ public partial class IntrinsicCodegen {
 
     private nint EmitVecBroadcast(nint scalarVal, nint elemTy, uint lanes) {
         nint vecTy = this.ctx.VectorType(elemTy, lanes);
-        nint acc = this.ctx.ConstNull(vecTy);
         nint i32Ty = this.ctx.Int32Type();
-        for (uint i = 0U; i < lanes; i = i + 1U) {
+        nint zeroVec = this.ctx.ConstNull(vecTy);
+        nint v0 = this.builder.BuildInsertElement(zeroVec, scalarVal, this.ctx.ConstInt(i32Ty, 0UL, false), "vec.ins0");
+        nint zeroMask = this.ctx.ConstNull(this.ctx.VectorType(i32Ty, lanes));
+        nint splat = this.builder.BuildShuffleVector(v0, zeroVec, zeroMask, "vec.splat");
+        if (splat != 0) { return splat; }
+        nint acc = v0;
+        for (uint i = 1U; i < lanes; i = i + 1U) {
             acc = this.builder.BuildInsertElement(acc, scalarVal, this.ctx.ConstInt(i32Ty, (ulong)i, false), "vec.splat");
         }
         return acc;
@@ -70,7 +175,72 @@ public partial class IntrinsicCodegen {
         return this.builder.BuildCall2(fnTy, fn, args, "vec.intr");
     }
 
+    private nint EmitArm64ExtractMsb16(nint v16) {
+        nint i8Ty = this.ctx.Int8Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint v8i8Ty = this.ctx.VectorType(i8Ty, 8U);
+        nint shift7 = this.EmitVecBroadcast(this.ctx.ConstInt(i8Ty, 7UL, false), i8Ty, 16U);
+        nint msb = this.builder.BuildLShr(v16, shift7, "msb.shr");
+        nint[] wConsts = new nint[16];
+        for (uint i = 0U; i < 16U; i = i + 1U) {
+            wConsts[(int)i] = this.ctx.ConstInt(i8Ty, 1UL << (int)(i & 7U), false);
+        }
+        nint weights = this.ctx.ConstVector(wConsts);
+        nint[] loIdx = new nint[8];
+        nint[] hiIdx = new nint[8];
+        for (uint i = 0U; i < 8U; i = i + 1U) {
+            loIdx[(int)i] = this.ctx.ConstInt(i32Ty, (ulong)i, false);
+            hiIdx[(int)i] = this.ctx.ConstInt(i32Ty, (ulong)(i + 8U), false);
+        }
+        nint loMask = this.ctx.ConstVector(loIdx);
+        nint hiMask = this.ctx.ConstVector(hiIdx);
+        nint[] ov = new nint[] { v8i8Ty };
+        nint redTy = 0;
+        nint redFn = this.mod.GetIntrinsic("llvm.vector.reduce.add", ov, out redTy);
+        if (weights == 0 || loMask == 0 || hiMask == 0 || redFn == 0 || redTy == 0) {
+            return 0;
+        }
+        nint weighted = this.builder.BuildMul(msb, weights, "msb.mul");
+        nint loVec = this.builder.BuildShuffleVector(weighted, weighted, loMask, "msb.lo8");
+        nint hiVec = this.builder.BuildShuffleVector(weighted, weighted, hiMask, "msb.hi8");
+        if (loVec == 0 || hiVec == 0) { return 0; }
+        nint loSum = this.builder.BuildCall2(redTy, redFn, new nint[] { loVec }, "msb.rlo");
+        nint hiSum = this.builder.BuildCall2(redTy, redFn, new nint[] { hiVec }, "msb.rhi");
+        nint lo32 = this.builder.BuildZExt(loSum, i32Ty, "msb.lo32");
+        nint hi32 = this.builder.BuildZExt(hiSum, i32Ty, "msb.hi32");
+        nint hiShl = this.builder.BuildShl(hi32, this.ctx.ConstInt(i32Ty, 8UL, false), "msb.hishl");
+        return this.builder.BuildOr(lo32, hiShl, "msb.res16");
+    }
+
     private nint EmitVecExtractMsb(nint vecVal, uint byteLanes) {
+        if (this.GetArchKind() == 1 && !(this.BaseTargetFeatures != null && this.BaseTargetFeatures.Contains("-neon"))) {
+            if (byteLanes == 16U) {
+                nint arm16 = this.EmitArm64ExtractMsb16(vecVal);
+                if (arm16 != 0) { return arm16; }
+            } else if (byteLanes == 32U) {
+                nint i32Ty = this.ctx.Int32Type();
+                nint[] lo16Idx = new nint[16];
+                nint[] hi16Idx = new nint[16];
+                for (uint i = 0U; i < 16U; i = i + 1U) {
+                    lo16Idx[(int)i] = this.ctx.ConstInt(i32Ty, (ulong)i, false);
+                    hi16Idx[(int)i] = this.ctx.ConstInt(i32Ty, (ulong)(i + 16U), false);
+                }
+                nint lo16Mask = this.ctx.ConstVector(lo16Idx);
+                nint hi16Mask = this.ctx.ConstVector(hi16Idx);
+                if (lo16Mask != 0 && hi16Mask != 0) {
+                    nint vLo = this.builder.BuildShuffleVector(vecVal, vecVal, lo16Mask, "msb.vlo16");
+                    nint vHi = this.builder.BuildShuffleVector(vecVal, vecVal, hi16Mask, "msb.vhi16");
+                    if (vLo != 0 && vHi != 0) {
+                        nint mLo = this.EmitArm64ExtractMsb16(vLo);
+                        nint mHi = this.EmitArm64ExtractMsb16(vHi);
+                        if (mLo != 0 && mHi != 0) {
+                            nint hiShl = this.builder.BuildShl(mHi, this.ctx.ConstInt(i32Ty, 16UL, false), "msb.hi16shl");
+                            return this.builder.BuildOr(mLo, hiShl, "msb.res32");
+                        }
+                    }
+                }
+            }
+        }
         nint i8Ty = this.ctx.Int8Type();
         nint vecI8Ty = this.ctx.VectorType(i8Ty, byteLanes);
         nint zeroVec = this.ctx.ConstNull(vecI8Ty);
@@ -104,8 +274,25 @@ public partial class IntrinsicCodegen {
 
     private nint EmitVecShuffle16(nint valVec, nint maskVec) {
         nint i8Ty = this.ctx.Int8Type();
-        nint i32Ty = this.ctx.Int32Type();
         nint vecTy = this.ctx.VectorType(i8Ty, 16U);
+        int sk = this.GetHwShufKind();
+        if (sk == 1) {
+            nint mask8F = this.EmitVecBroadcast(this.ctx.ConstInt(i8Ty, 0x8FUL, false), i8Ty, 16U);
+            nint idxVec = this.builder.BuildAnd(maskVec, mask8F, "shuf.m8f");
+            nint[] pt = new nint[] { vecTy, vecTy };
+            nint fty = this.ctx.FunctionType(vecTy, pt, false);
+            nint fn = this.mod.GetNamedFunction("llvm.aarch64.neon.tbl1.v16i8");
+            if (fn == 0) { fn = this.mod.AddFunction("llvm.aarch64.neon.tbl1.v16i8", fty); }
+            return this.builder.BuildCall2(fty, fn, new nint[] { valVec, idxVec }, "shuf.tbl");
+        }
+        if (sk == 2) {
+            nint[] pt = new nint[] { vecTy, vecTy };
+            nint fty = this.ctx.FunctionType(vecTy, pt, false);
+            nint fn = this.mod.GetNamedFunction("llvm.x86.ssse3.pshuf.b.128");
+            if (fn == 0) { fn = this.mod.AddFunction("llvm.x86.ssse3.pshuf.b.128", fty); }
+            return this.builder.BuildCall2(fty, fn, new nint[] { valVec, maskVec }, "shuf.x86");
+        }
+        nint i32Ty = this.ctx.Int32Type();
         nint zero8 = this.ctx.ConstInt(i8Ty, 0UL, false);
         nint maskLo = this.ctx.ConstInt(i8Ty, 15UL, false);
         nint acc = this.ctx.ConstNull(vecTy);
@@ -123,11 +310,21 @@ public partial class IntrinsicCodegen {
     }
 
     private nint EmitVecUnpack16(nint va, nint vb, bool highHalf) {
-        nint i8Ty = this.ctx.Int8Type();
         nint i32Ty = this.ctx.Int32Type();
+        uint baseIdx = highHalf ? 8U : 0U;
+        nint[] mConsts = new nint[16];
+        for (uint i = 0U; i < 8U; i = i + 1U) {
+            mConsts[(int)(i * 2U)] = this.ctx.ConstInt(i32Ty, (ulong)(baseIdx + i), false);
+            mConsts[(int)(i * 2U + 1U)] = this.ctx.ConstInt(i32Ty, (ulong)(16U + baseIdx + i), false);
+        }
+        nint mask = this.ctx.ConstVector(mConsts);
+        if (mask != 0) {
+            nint shuf = this.builder.BuildShuffleVector(va, vb, mask, "vec.unp");
+            if (shuf != 0) { return shuf; }
+        }
+        nint i8Ty = this.ctx.Int8Type();
         nint vecTy = this.ctx.VectorType(i8Ty, 16U);
         nint acc = this.ctx.ConstNull(vecTy);
-        uint baseIdx = highHalf ? 8U : 0U;
         for (uint i = 0U; i < 8U; i = i + 1U) {
             nint srcIdx = this.ctx.ConstInt(i32Ty, (ulong)(baseIdx + i), false);
             nint ea = this.builder.BuildExtractElement(va, srcIdx, "unp.a");
@@ -139,7 +336,50 @@ public partial class IntrinsicCodegen {
     }
 
     private nint EmitCrc32C(nint crcVal, nint dataVal, int dataBits, bool is64) {
-        nint ty = is64 ? this.ctx.Int64Type() : this.ctx.Int32Type();
+        int crcHw = this.GetHwCrcKind();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        if (crcHw == 1) {
+            nint crc32 = is64 ? this.builder.BuildTrunc(crcVal, i32Ty, "crc.tr") : crcVal;
+            if (dataBits == 64) {
+                nint d64 = dataVal;
+                nint[] pt = new nint[] { i32Ty, i64Ty };
+                nint fty = this.ctx.FunctionType(i32Ty, pt, false);
+                nint fn = this.mod.GetNamedFunction("llvm.aarch64.crc32cx");
+                if (fn == 0) { fn = this.mod.AddFunction("llvm.aarch64.crc32cx", fty); }
+                nint r32 = this.builder.BuildCall2(fty, fn, new nint[] { crc32, d64 }, "crc.hw64");
+                return is64 ? this.builder.BuildZExt(r32, i64Ty, "crc.ext64") : r32;
+            }
+            string armIntr = dataBits <= 8 ? "llvm.aarch64.crc32cb" : (dataBits == 16 ? "llvm.aarch64.crc32ch" : "llvm.aarch64.crc32cw");
+            nint d32 = dataBits < 32 ? this.builder.BuildZExt(dataVal, i32Ty, "crc.dz") : dataVal;
+            nint[] pt32 = new nint[] { i32Ty, i32Ty };
+            nint fty32 = this.ctx.FunctionType(i32Ty, pt32, false);
+            nint fn32 = this.mod.GetNamedFunction(armIntr);
+            if (fn32 == 0) { fn32 = this.mod.AddFunction(armIntr, fty32); }
+            nint res32 = this.builder.BuildCall2(fty32, fn32, new nint[] { crc32, d32 }, "crc.hw32");
+            return is64 ? this.builder.BuildZExt(res32, i64Ty, "crc.ext") : res32;
+        }
+        if (crcHw == 2) {
+            if (dataBits == 64) {
+                nint c64 = is64 ? crcVal : this.builder.BuildZExt(crcVal, i64Ty, "crc.c64");
+                nint[] pt = new nint[] { i64Ty, i64Ty };
+                nint fty = this.ctx.FunctionType(i64Ty, pt, false);
+                nint fn = this.mod.GetNamedFunction("llvm.x86.sse42.crc32.64.64");
+                if (fn == 0) { fn = this.mod.AddFunction("llvm.x86.sse42.crc32.64.64", fty); }
+                nint r64 = this.builder.BuildCall2(fty, fn, new nint[] { c64, dataVal }, "crc.x64");
+                return is64 ? r64 : this.builder.BuildTrunc(r64, i32Ty, "crc.tr32");
+            }
+            nint c32 = is64 ? this.builder.BuildTrunc(crcVal, i32Ty, "crc.tr") : crcVal;
+            string x86Intr = dataBits <= 8 ? "llvm.x86.sse42.crc32.32.8" : (dataBits == 16 ? "llvm.x86.sse42.crc32.32.16" : "llvm.x86.sse42.crc32.32.32");
+            nint dTy = dataBits <= 8 ? this.ctx.Int8Type() : (dataBits == 16 ? this.ctx.Int16Type() : i32Ty);
+            nint[] ptX = new nint[] { i32Ty, dTy };
+            nint ftyX = this.ctx.FunctionType(i32Ty, ptX, false);
+            nint fnX = this.mod.GetNamedFunction(x86Intr);
+            if (fnX == 0) { fnX = this.mod.AddFunction(x86Intr, ftyX); }
+            nint rX = this.builder.BuildCall2(ftyX, fnX, new nint[] { c32, dataVal }, "crc.x32");
+            return is64 ? this.builder.BuildZExt(rX, i64Ty, "crc.ext") : rX;
+        }
+        nint ty = is64 ? i64Ty : i32Ty;
         nint dataExt = dataBits < (is64 ? 64 : 32)
             ? this.builder.BuildZExt(dataVal, ty, "crc.zext")
             : dataVal;

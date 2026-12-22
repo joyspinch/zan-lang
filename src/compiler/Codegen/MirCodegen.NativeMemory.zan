@@ -112,17 +112,7 @@ public partial class MirCodegen {
             nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "nm.cp.done");
             this.builder.BuildCondBr(isPos, runBb, doneBb);
             this.builder.PositionAtEnd(runBb);
-            nint[] pTys = new nint[3];
-            pTys[0] = ptrTy;
-            pTys[1] = ptrTy;
-            pTys[2] = i64Ty;
-            nint fnTy = 0;
-            nint fnVal = this.GetOrDeclLibcFn("memmove", ptrTy, pTys, out fnTy);
-            nint[] args = new nint[3];
-            args[0] = dst;
-            args[1] = src;
-            args[2] = n;
-            this.builder.BuildCall2(fnTy, fnVal, args, "nm.mv");
+            this.EmitShortMemMove(this.curLlvmFn, dst, src, n);
             this.builder.BuildBr(doneBb);
             this.builder.PositionAtEnd(doneBb);
             return true;
@@ -274,6 +264,97 @@ public partial class MirCodegen {
         }
 
         return false;
+    }
+
+    // Overlap-safe memmove(dst, src, len) for len > 0: copies <= 32 bytes inline using
+    // two pre-loaded overlapping windows (all loads execute before any store) and calls
+    // libc memmove only when len > 32.
+    private void EmitShortMemMove(nint fn, nint dst, nint src, nint len) {
+        nint i64Ty = this.ctx.Int64Type();
+        nint ptrTy = this.ctx.PtrType();
+        nint bigBb = this.mod.AppendBasicBlock(fn, "mm.big");
+        nint le32Bb = this.mod.AppendBasicBlock(fn, "mm.le32");
+        nint w16Bb = this.mod.AppendBasicBlock(fn, "mm.w16");
+        nint lt16Bb = this.mod.AppendBasicBlock(fn, "mm.lt16");
+        nint w8Bb = this.mod.AppendBasicBlock(fn, "mm.w8");
+        nint lt8Bb = this.mod.AppendBasicBlock(fn, "mm.lt8");
+        nint w4Bb = this.mod.AppendBasicBlock(fn, "mm.w4");
+        nint w1Bb = this.mod.AppendBasicBlock(fn, "mm.w1");
+        nint doneBb = this.mod.AppendBasicBlock(fn, "mm.done");
+
+        this.builder.BuildCondBr(
+            this.builder.BuildICmp(LlvmIntPredicate.Ugt, len, this.ctx.ConstInt(i64Ty, 32UL, false), "mm.gt32"),
+            bigBb, le32Bb
+        );
+
+        this.builder.PositionAtEnd(bigBb);
+        nint[] pTys = new nint[3];
+        pTys[0] = ptrTy;
+        pTys[1] = ptrTy;
+        pTys[2] = i64Ty;
+        nint fnTy = 0;
+        nint fnVal = this.GetOrDeclLibcFn("memmove", ptrTy, pTys, out fnTy);
+        nint[] args = new nint[3];
+        args[0] = dst;
+        args[1] = src;
+        args[2] = len;
+        this.builder.BuildCall2(fnTy, fnVal, args, "nm.mm");
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(le32Bb);
+        this.builder.BuildCondBr(
+            this.builder.BuildICmp(LlvmIntPredicate.Uge, len, this.ctx.ConstInt(i64Ty, 16UL, false), "mm.ge16"),
+            w16Bb, lt16Bb
+        );
+
+        this.builder.PositionAtEnd(w16Bb);
+        this.EmitOverlapPair(dst, src, len, this.ctx.VectorType(this.ctx.Int8Type(), 16U), 16UL);
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(lt16Bb);
+        this.builder.BuildCondBr(
+            this.builder.BuildICmp(LlvmIntPredicate.Uge, len, this.ctx.ConstInt(i64Ty, 8UL, false), "mm.ge8"),
+            w8Bb, lt8Bb
+        );
+
+        this.builder.PositionAtEnd(w8Bb);
+        this.EmitOverlapPair(dst, src, len, i64Ty, 8UL);
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(lt8Bb);
+        this.builder.BuildCondBr(
+            this.builder.BuildICmp(LlvmIntPredicate.Uge, len, this.ctx.ConstInt(i64Ty, 4UL, false), "mm.ge4"),
+            w4Bb, w1Bb
+        );
+
+        this.builder.PositionAtEnd(w4Bb);
+        this.EmitOverlapPair(dst, src, len, this.ctx.Int32Type(), 4UL);
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(w1Bb);
+        nint i8Ty = this.ctx.Int8Type();
+        nint mid = this.builder.BuildLShr(len, this.ctx.ConstInt(i64Ty, 1UL, false), "mm.mid");
+        nint last = this.builder.BuildSub(len, this.ctx.ConstInt(i64Ty, 1UL, false), "mm.last");
+        nint[] offs = new nint[3];
+        offs[0] = this.ctx.ConstInt(i64Ty, 0UL, false);
+        offs[1] = mid;
+        offs[2] = last;
+        nint[] vals = new nint[3];
+        for (int k = 0; k < 3; k = k + 1) {
+            nint[] gi = new nint[1];
+            gi[0] = offs[k];
+            nint sp = this.builder.BuildInBoundsGep2(i8Ty, src, gi, "mm.sp");
+            vals[k] = this.builder.BuildLoad2(i8Ty, sp, "mm.b");
+        }
+        for (int k = 0; k < 3; k = k + 1) {
+            nint[] gi = new nint[1];
+            gi[0] = offs[k];
+            nint dp = this.builder.BuildInBoundsGep2(i8Ty, dst, gi, "mm.dp");
+            this.builder.BuildStore(vals[k], dp);
+        }
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(doneBb);
     }
 
     private bool TryEmitNativeMemoryTypedIntrinsic(int dstLocal, int retTypeId, IntrinsicKind kind, int argStart, int argLen) {

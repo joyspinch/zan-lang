@@ -799,64 +799,142 @@ static partial class RtSyncTable {
     [Export("zan_shared_table_rate_allow")]
     public static int TableRateAllow(long handle, nint key, long nowMs, long windowMs, long limit) {
         if (limit <= 0L) return 1;
-        if (handle == 0L || key == (nint)0 || windowMs <= 0L) return 0;
+        nint table = (nint)handle;
+        if (table == (nint)0 || key == (nint)0 || windowMs <= 0L) return 0;
         if (nowMs < 0L) nowMs = SyncPlat.TimeEpochMs();
         if (nowMs < 0L || windowMs > 0x7FFFFFFFFFFFFFFFL - nowMs) return 0;
 
-        SyncBuf24 winCtx = new SyncBuf24();
-        nint cp = NativeMemory.AddressOf(ref winCtx);
-        NativeMemory.Write<long>(cp, nowMs);
-        NativeMemory.Write<long>(cp + (nint)8, windowMs);
-        NativeMemory.Write<long>(cp + (nint)16, limit);
+        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
+        if (hdr == (nint)0) return 0;
+        nint colCnt = FindColumn(table, (nint)"count", ShmTblOff.COL_INT);
+        nint colWin = FindColumn(table, (nint)"window_start", ShmTblOff.COL_INT);
+        if (colCnt == (nint)0 || colWin == (nint)0 || colCnt == colWin) return 0;
 
-        SyncBuf16 cols = new SyncBuf16();
-        nint colp = NativeMemory.AddressOf(ref cols);
-        NativeMemory.At<nint>(colp, 0L) = (nint)"count";
-        NativeMemory.At<nint>(colp, 1L) = (nint)"window_start";
+        uint keySize = NativeMemory.Read<uint>(table + (nint)ShmTblOff.T_SNAP + (nint)ShmTblOff.H_KEY_SIZE);
+        ulong keyLen = 0UL;
+        ulong hash = HashKeyBounded(key, keySize, out keyLen);
 
-        return TableEditInts(handle, key, nowMs, ShmTblOff.PURGE_MAX_BATCH, colp, 2U,
-                             NativeMemory.FunctionPointer(ApplyRateWindow), cp);
-    }
+        StructLock(hdr);
+        PurgeExpiredLocked(hdr, nowMs, ShmTblOff.PURGE_MAX_BATCH);
+        if (hash == 0UL) {
+            StructUnlock(hdr);
+            return 0;
+        }
 
-    [Export("__zan_sync_insert_lease")]
-    [Visibility("hidden")]
-    static int InsertLease(nint ctx, int exists, nint values, nint expiresAtPtr) {
-        if (exists != 0) return ShmTblOff.EDIT_KEEP;
-        NativeMemory.At<long>(values, 0L) = NativeMemory.Read<long>(ctx);
-        NativeMemory.Write<long>(expiresAtPtr, NativeMemory.Read<long>(ctx + (nint)8));
-        return ShmTblOff.EDIT_WRITE;
+        uint offCnt = NativeMemory.Read<uint>(colCnt + (nint)ShmTblOff.COL_OFFSET);
+        uint offWin = NativeMemory.Read<uint>(colWin + (nint)ShmTblOff.COL_OFFSET);
+        long expTarget = nowMs + windowMs;
+        int committed = 0;
+
+        nint row = FindKeySlotLen(hdr, key, keyLen, keySize, hash, false);
+        if (row != (nint)0) {
+            RowLock(row);
+            long start = NativeMemory.Read<long>(row + (nint)offWin);
+            if (start <= 0L || nowMs - start >= windowMs) {
+                NativeMemory.Write<long>(row + (nint)offCnt, 1L);
+                NativeMemory.Write<long>(row + (nint)offWin, nowMs);
+                if (expTarget != NativeMemory.Read<long>(row + (nint)ShmTblOff.R_EXPIRES)) {
+                    ExpirySet(hdr, RowSlot(hdr, row), row, expTarget);
+                }
+                committed = 1;
+            } else {
+                long cnt = NativeMemory.Read<long>(row + (nint)offCnt);
+                if (cnt < limit) {
+                    NativeMemory.Write<long>(row + (nint)offCnt, cnt + 1L);
+                    committed = 1;
+                }
+            }
+            RowUnlock(row);
+        } else {
+            row = FindKeySlotLen(hdr, key, keyLen, keySize, hash, true);
+            if (row != (nint)0) {
+                RowLock(row);
+                PublishKeyRow(hdr, row, key, keyLen, hash);
+                NativeMemory.Write<long>(row + (nint)offCnt, 1L);
+                NativeMemory.Write<long>(row + (nint)offWin, nowMs);
+                ExpirySet(hdr, RowSlot(hdr, row), row, expTarget);
+                committed = 1;
+                RowUnlock(row);
+            }
+        }
+        StructUnlock(hdr);
+        return committed;
     }
 
     [Export("zan_shared_table_lock_acquire")]
     public static int TableLockAcquire(long handle, nint key, long owner, long nowMs, long leaseMs) {
-        if (handle == 0L || key == (nint)0 || owner == 0L || leaseMs <= 0L) return 0;
+        nint table = (nint)handle;
+        if (table == (nint)0 || key == (nint)0 || owner == 0L || leaseMs <= 0L) return 0;
         if (nowMs < 0L) nowMs = SyncPlat.TimeEpochMs();
         if (nowMs < 0L || leaseMs > 0x7FFFFFFFFFFFFFFFL - nowMs) return 0;
 
-        SyncBuf16 leaseCtx = new SyncBuf16();
-        nint lp = NativeMemory.AddressOf(ref leaseCtx);
-        NativeMemory.Write<long>(lp, owner);
-        NativeMemory.Write<long>(lp + (nint)8, nowMs + leaseMs);
+        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
+        if (hdr == (nint)0) return 0;
+        nint colOwner = FindColumn(table, (nint)"owner", ShmTblOff.COL_INT);
+        if (colOwner == (nint)0) return 0;
 
-        nint colOwner = (nint)"owner";
-        return TableEditInts(handle, key, nowMs, 0xFFFFFFFFFFFFFFFFUL,
-                             NativeMemory.AddressOf(ref colOwner), 1U,
-                             NativeMemory.FunctionPointer(InsertLease), lp);
-    }
+        uint keySize = NativeMemory.Read<uint>(table + (nint)ShmTblOff.T_SNAP + (nint)ShmTblOff.H_KEY_SIZE);
+        ulong keyLen = 0UL;
+        ulong hash = HashKeyBounded(key, keySize, out keyLen);
 
-    [Export("__zan_sync_delete_owned_lease")]
-    [Visibility("hidden")]
-    static int DeleteOwnedLease(nint ctx, int exists, nint values, nint expiresAtPtr) {
-        long owner = NativeMemory.Read<long>(ctx);
-        return (exists != 0 && NativeMemory.At<long>(values, 0L) == owner) ? ShmTblOff.EDIT_DELETE : ShmTblOff.EDIT_KEEP;
+        StructLock(hdr);
+        PurgeExpiredLocked(hdr, nowMs, 0xFFFFFFFFFFFFFFFFUL);
+        if (hash == 0UL) {
+            StructUnlock(hdr);
+            return 0;
+        }
+
+        int committed = 0;
+        nint existing = FindKeySlotLen(hdr, key, keyLen, keySize, hash, false);
+        if (existing == (nint)0) {
+            nint row = FindKeySlotLen(hdr, key, keyLen, keySize, hash, true);
+            if (row != (nint)0) {
+                RowLock(row);
+                PublishKeyRow(hdr, row, key, keyLen, hash);
+                uint offOwner = NativeMemory.Read<uint>(colOwner + (nint)ShmTblOff.COL_OFFSET);
+                NativeMemory.Write<long>(row + (nint)offOwner, owner);
+                ExpirySet(hdr, RowSlot(hdr, row), row, nowMs + leaseMs);
+                committed = 1;
+                RowUnlock(row);
+            }
+        }
+        StructUnlock(hdr);
+        return committed;
     }
 
     [Export("zan_shared_table_lock_release")]
     public static int TableLockRelease(long handle, nint key, long owner) {
         if (owner == 0L) return 0;
-        nint colOwner = (nint)"owner";
-        return TableEditInts(handle, key, -1L, ShmTblOff.PURGE_MAX_BATCH,
-                             NativeMemory.AddressOf(ref colOwner), 1U,
-                             NativeMemory.FunctionPointer(DeleteOwnedLease), NativeMemory.AddressOf(ref owner));
+        nint table = (nint)handle;
+        if (table == (nint)0 || key == (nint)0) return 0;
+        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
+        if (hdr == (nint)0) return 0;
+        nint colOwner = FindColumn(table, (nint)"owner", ShmTblOff.COL_INT);
+        if (colOwner == (nint)0) return 0;
+
+        uint keySize = NativeMemory.Read<uint>(table + (nint)ShmTblOff.T_SNAP + (nint)ShmTblOff.H_KEY_SIZE);
+        ulong keyLen = 0UL;
+        ulong hash = HashKeyBounded(key, keySize, out keyLen);
+
+        StructLock(hdr);
+        PurgeExpiredLocked(hdr, SyncPlat.TimeEpochMs(), ShmTblOff.PURGE_MAX_BATCH);
+        if (hash == 0UL) {
+            StructUnlock(hdr);
+            return 0;
+        }
+
+        int committed = 0;
+        nint row = FindKeySlotLen(hdr, key, keyLen, keySize, hash, false);
+        if (row != (nint)0) {
+            RowLock(row);
+            uint offOwner = NativeMemory.Read<uint>(colOwner + (nint)ShmTblOff.COL_OFFSET);
+            if (NativeMemory.Read<long>(row + (nint)offOwner) == owner) {
+                DeleteRowLocked(hdr, row);
+                committed = 1;
+            }
+            RowUnlock(row);
+        }
+        StructUnlock(hdr);
+        return committed;
     }
 }

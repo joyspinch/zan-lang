@@ -102,28 +102,25 @@ public class PosixFileSystem : IPlatformFileSystem {
     static int direntDirType() { return 4; }
     #endif
 
-    static string posixName(nint ent) {
-        if (ent == 0) { return ""; }
-        int nameOff = direntNameOffset();
-        Span<byte> sp = new Span<byte>(ent, nameOff + 256);
-        int n = 0;
-        while (n < 255 && (sp[nameOff + n] & 255) != 0) {
-            n = n + 1;
-        }
+    [AlwaysInline]
+    static string MaterializeDirentName(nint namePtr) {
+        int n = NativeMemory.IndexOf(namePtr, 255, (byte)0);
+        if (n < 0) { n = 255; }
         if (n == 0) { return ""; }
-        byte[] b = new byte[n];
-        for (int i = 0; i < n; i = i + 1) {
-            b[i] = sp[nameOff + i];
-        }
-        return b.ToStr(0, n);
+#if ZAN_SPAN_BYTE_PTR
+        string res = ZanCoreRt.StrAlloc((long)n);
+        NativeMemory.Copy((nint)res, namePtr, n);
+        return res;
+#else
+        return NativeMemory.GetString(namePtr, 0, n);
+#endif
     }
 
     private static bool HasNullByte(string s) {
         if (s == null) { return false; }
-        for (int i = 0; i < s.Length; i = i + 1) {
-            if ((s[i] & 255) == 0) { return true; }
-        }
-        return false;
+        int len = s.Length;
+        if (len <= 0) { return false; }
+        return NativeMemory.IndexOf((nint)s, len, (byte)0) >= 0;
     }
 
     public bool DirectoryExists(string path) {
@@ -147,8 +144,8 @@ public class PosixFileSystem : IPlatformFileSystem {
     public string GetCurrentDirectory() {
         byte[] b = new byte[PATH_MAX_BUFFER_SIZE];
         posix_getcwd(b, PATH_MAX_BUFFER_SIZE);
-        int n = 0;
-        for (; n < PATH_MAX_BUFFER_SIZE && (b[n] & 255) != 0; n = n + 1) { }
+        int n = NativeMemory.IndexOf((nint)b, PATH_MAX_BUFFER_SIZE, (byte)0);
+        if (n < 0) { n = PATH_MAX_BUFFER_SIZE; }
         return b.ToStr(0, n);
     }
 
@@ -176,41 +173,64 @@ public class PosixFileSystem : IPlatformFileSystem {
         if (dirp == 0) { return; }
         try {
             int typeOff = direntTypeOffset();
+            int nameOff = direntNameOffset();
             int dirType = direntDirType();
-            byte[] linkProbeBuf = new byte[256];
+            byte[]? linkProbeBuf = null;
 
             nint ent = readdir(dirp);
             while (ent != 0) {
-                string name = posixName(ent);
-                Span<byte> sp = new Span<byte>(ent, typeOff + 1);
-                int dt = sp[typeOff] & 255;
-
-                // 符号链接（Linux DT_LNK=10，Darwin/WASI=7）降级按普通文件处理，防止误递归
-                bool isSymlink = dt == 10 || dt == 7;
-                bool isDir = !isSymlink && (dt == dirType);
-                if (dt == 0 && name != "." && name != "..") {
-                    string fullPath = path + "/" + name;
-                    long sz = readlink(fullPath, linkProbeBuf, 256);
-                    if (sz > 0) {
-                        isSymlink = true;
-                        isDir = false;
-                    } else {
-                        // XFS/NFS/FUSE 等文件系统返回 DT_UNKNOWN(0)：回退 stat 判断目录位。
-                        int attrs = (int)zan_file_attributes(fullPath);
-                        isDir = (attrs != -1) && ((attrs & 4) != 0);
+                nint namePtr = ent + (nint)nameOff;
+                byte b0 = NativeMemory.At<byte>(namePtr, 0L);
+                if (b0 == (byte)0) {
+                    ent = readdir(dirp);
+                    continue;
+                }
+                bool hidden = b0 == (byte)46;
+                if (hidden) {
+                    byte b1 = NativeMemory.At<byte>(namePtr, 1L);
+                    if (b1 == (byte)0 || (b1 == (byte)46 && NativeMemory.At<byte>(namePtr, 2L) == (byte)0)) {
+                        ent = readdir(dirp);
+                        continue;
+                    }
+                    if (!includeHidden) {
+                        ent = readdir(dirp);
+                        continue;
                     }
                 }
 
-                bool hidden = name.Length > 0 && name[0] == '.';
-
-                if (name != "." && name != ".." && (includeHidden || !hidden)) {
+                int dt = (int)NativeMemory.At<byte>(ent, (long)typeOff);
+                if (dt != 0) {
+                    bool isSymlinkFast = dt == 10 || dt == 7;
+                    bool isDirFast = !isSymlinkFast && (dt == dirType);
                     if (entries == null) {
-                        List<string> names = isDir ? dirs : files;
-                        if (names != null) { names.Add(name); }
-                    } else if (isDir == wantDirs) {
-                        int normAttrs = (isDir ? 4 : 0) | (hidden ? 2 : 0);
-                        entries.Add(new PlatformFileEntry(name, normAttrs, 0, 0));
+                        List<string> targetFast = isDirFast ? dirs : files;
+                        if (targetFast != null) {
+                            targetFast.Add(PosixFileSystem.MaterializeDirentName(namePtr));
+                        }
+                    } else if (isDirFast == wantDirs) {
+                        int normAttrs = (isDirFast ? 4 : 0) | (hidden ? 2 : 0);
+                        entries.Add(new PlatformFileEntry(PosixFileSystem.MaterializeDirentName(namePtr), normAttrs, 0, 0));
                     }
+                    ent = readdir(dirp);
+                    continue;
+                }
+
+                string name = PosixFileSystem.MaterializeDirentName(namePtr);
+                string fullPath = path + "/" + name;
+                if (linkProbeBuf == null) { linkProbeBuf = new byte[256]; }
+                long sz = readlink(fullPath, linkProbeBuf, 256);
+                bool isDir = false;
+                if (sz <= 0L) {
+                    int attrs = (int)zan_file_attributes(fullPath);
+                    isDir = (attrs != -1) && ((attrs & 4) != 0);
+                }
+
+                if (entries == null) {
+                    List<string> names = isDir ? dirs : files;
+                    if (names != null) { names.Add(name); }
+                } else if (isDir == wantDirs) {
+                    int normAttrs = (isDir ? 4 : 0) | (hidden ? 2 : 0);
+                    entries.Add(new PlatformFileEntry(name, normAttrs, 0, 0));
                 }
                 ent = readdir(dirp);
             }

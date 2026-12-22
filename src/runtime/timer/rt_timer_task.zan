@@ -1011,6 +1011,7 @@ static class RtTimerTask {
     const long CO_HDR_DISCARD = 104L;
     const uint ZAN_CO_FRAME_MAGIC = 0x5A434F46U;
     const uint ZAN_CO_FRAME_TRACKED = 0x80000000U;
+    const uint ZAN_CO_FRAME_COLIVE = 0x40000000U;
 
     static bool FrameHasPrefix(nint frame) {
         return frame != (nint)0 && NativeMemory.Read<uint>(frame - (nint)16) == ZAN_CO_FRAME_MAGIC;
@@ -1027,6 +1028,9 @@ static class RtTimerTask {
             return;
         }
         uint prev = Atomic.FetchOrAt<uint>(frame - (nint)12, ZAN_CO_FRAME_TRACKED, MemoryOrder.AcqRel);
+        if ((prev & ZAN_CO_FRAME_COLIVE) == 0U) {
+            RtTimerCo.CoLiveAdd(frame);
+        }
         if ((prev & ZAN_CO_FRAME_TRACKED) == 0U) {
             FrameConfig(frame, done, cancel);
         }
@@ -1073,13 +1077,25 @@ static class RtTimerTask {
     [Export("zan_co_task_token")]
     public static ulong CoTaskToken(nint frame, nint done, nint cancel) {
         if (frame == (nint)0 || done == (nint)0) return 0UL;
-        FrameEnsureTracked(frame, done, cancel);
+        bool hasPrefix = FrameHasPrefix(frame);
+        if (hasPrefix) {
+            if ((NativeMemory.Read<uint>(frame - (nint)12) & ZAN_CO_FRAME_TRACKED) == 0U) {
+                FrameEnsureTracked(frame, done, cancel);
+            }
+        } else if (Atomic.Load(ref s_profileEnabled, MemoryOrder.Relaxed) != 0) {
+            FrameConfig(frame, done, cancel);
+        }
         nint sh = ShardOf(frame);
         TaskLock(sh);
         nint entry = TaskSlot(sh, frame);
         if (NativeMemory.Read<nint>(entry + (nint)TaskOff.E_RETIRE) != (nint)0) {
             TaskUnlock(sh);
             return 0UL;
+        }
+        if (!hasPrefix && NativeMemory.Read<int>(entry + (nint)TaskOff.E_CONFIGURED) == 0) {
+            NativeMemory.Write<nint>(entry + (nint)TaskOff.E_DONE, done);
+            if (cancel != (nint)0) NativeMemory.Write<nint>(entry + (nint)TaskOff.E_CANCEL, cancel);
+            NativeMemory.Write<int>(entry + (nint)TaskOff.E_CONFIGURED, 1);
         }
         ulong existing = NativeMemory.Read<ulong>(entry + (nint)TaskOff.E_GEN);
         if (existing != 0UL) {
@@ -1195,6 +1211,22 @@ static class RtTimerTask {
         }
         TaskUnlock(sh);
         return done;
+    }
+
+    // 返回底层帧状态码：0 = 运行中，1 = 正常完成（无异常），2 = 异常失败（须经 Join 传播异常）。
+    [Export("zan_task_status")]
+    public static int TaskStatus(ulong token) {
+        if (token == 0UL) return 1;
+        nint sh = ShardOfToken(token);
+        TaskLock(sh);
+        nint entry = TaskFind(sh, token);
+        int st = 1;
+        if (entry != (nint)0 && NativeMemory.Read<nint>(entry + (nint)TaskOff.E_RETIRE) == (nint)0) {
+            nint donePtr = NativeMemory.Read<nint>(entry + (nint)TaskOff.E_DONE);
+            st = donePtr != (nint)0 ? Atomic.LoadAt<int>(donePtr, MemoryOrder.Acquire) : 1;
+        }
+        TaskUnlock(sh);
+        return st;
     }
 
     [Export("zan_task_acquire")]

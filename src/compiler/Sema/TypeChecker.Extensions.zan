@@ -1007,6 +1007,111 @@ public partial class TypeChecker {
         return null;
     }
 
+    private List<int> UnifyTupleElemLists(List<int> a, List<int> b) {
+        if (a == null) { return b; }
+        if (b == null) { return a; }
+        if (a.Count != b.Count) { return a; }
+        List<int> res = new List<int>();
+        bool diffA = false;
+        bool diffB = false;
+        for (int i = 0; i < a.Count; i = i + 1) {
+            int ae = this.Types.UnwrapRef(a[i]);
+            int be = this.Types.UnwrapRef(b[i]);
+            int ue = ae;
+            if (ae == be) {
+                ue = ae;
+            } else if (ae == this.Types.TypeNull && (this.Types.IsNullableType(be) || this.Types.IsReferenceType(be))) {
+                ue = be;
+            } else if (be == this.Types.TypeNull && (this.Types.IsNullableType(ae) || this.Types.IsReferenceType(ae))) {
+                ue = ae;
+            } else if (this.Types.IsNumeric(ae) && this.Types.IsNumeric(be)) {
+                int cm = this.Types.CommonNumericType(ae, be);
+                ue = !this.Types.IsError(cm) ? cm : ae;
+            } else if (this.Types.IsAssignable(ae, be, this.Symbols)) {
+                ue = ae;
+            } else if (this.Types.IsAssignable(be, ae, this.Symbols)) {
+                ue = be;
+            }
+            if (ue != ae) { diffA = true; }
+            if (ue != be) { diffB = true; }
+            res.Add(ue);
+        }
+        if (!diffA) { return a; }
+        if (!diffB) { return b; }
+        return res;
+    }
+
+    private void PropagateExpectedTupleElemTypes(int exprNodeId, List<int> expectedElems, int expectedTypeNodeId) {
+        if (exprNodeId < 0 || expectedElems == null || expectedElems.Count == 0) { return; }
+        AstNode en = this.Arena.GetNode(exprNodeId);
+        bool hasTupleTypeNode = expectedTypeNodeId >= 0 &&
+            this.Arena.GetNode(expectedTypeNodeId).Kind == AstKind.TypeTuple &&
+            this.Arena.GetNode(expectedTypeNodeId).ListLen == expectedElems.Count;
+        if (en.Kind == AstKind.TupleExpr && en.ListLen == expectedElems.Count) {
+            List<int> curElems = null;
+            this.nodeTupleElemTypes.TryGetValue(exprNodeId, out curElems);
+            List<int> updated = new List<int>();
+            for (int i = 0; i < en.ListLen; i = i + 1) {
+                int childId = this.Arena.GetChild(exprNodeId, i);
+                int curEt = (curElems != null && i < curElems.Count)
+                    ? this.Types.UnwrapRef(curElems[i])
+                    : this.Types.UnwrapRef(this.NodeTypes[childId]);
+                int expEt = this.Types.UnwrapRef(expectedElems[i]);
+                int subTypeNode = hasTupleTypeNode ? this.Arena.GetChild(expectedTypeNodeId, i) : -1;
+                if (subTypeNode >= 0 && this.Arena.GetNode(subTypeNode).Kind == AstKind.TypeTuple) {
+                    List<int> subExp = this.ResolveTupleElementTypesFromTypeNode(subTypeNode);
+                    if (subExp != null) {
+                        this.PropagateExpectedTupleElemTypes(childId, subExp, subTypeNode);
+                    }
+                }
+                int chosen = curEt;
+                if (expEt > 0 && !this.Types.IsError(expEt) && expEt != this.Types.TypeNull &&
+                    expEt != curEt && this.IsAssignableExpr(expEt, childId, curEt)) {
+                    chosen = expEt;
+                }
+                updated.Add(chosen > 0 ? chosen : this.Types.TypeObject);
+            }
+            this.nodeTupleElemTypes[exprNodeId] = updated;
+            return;
+        }
+        if (en.Kind == AstKind.Ternary) {
+            this.PropagateExpectedTupleElemTypes(en.B, expectedElems, expectedTypeNodeId);
+            this.PropagateExpectedTupleElemTypes(en.C, expectedElems, expectedTypeNodeId);
+            this.nodeTupleElemTypes[exprNodeId] = expectedElems;
+            return;
+        }
+        if (en.Kind == AstKind.Binary && en.Op == TokenKind.QuestionQuestion) {
+            this.PropagateExpectedTupleElemTypes(en.A, expectedElems, expectedTypeNodeId);
+            this.PropagateExpectedTupleElemTypes(en.B, expectedElems, expectedTypeNodeId);
+            this.nodeTupleElemTypes[exprNodeId] = expectedElems;
+            return;
+        }
+        if (en.Kind == AstKind.SwitchExpr) {
+            for (int i = 0; i < en.ListLen; i = i + 1) {
+                AstNode arm = this.Arena.GetNode(this.Arena.GetChild(exprNodeId, i));
+                this.PropagateExpectedTupleElemTypes(arm.C >= 0 ? arm.C : arm.B, expectedElems, expectedTypeNodeId);
+            }
+            this.nodeTupleElemTypes[exprNodeId] = expectedElems;
+        }
+    }
+
+    private void PropagateSymbolTupleElemTypes(int symId, int exprNodeId) {
+        if (symId <= 0 || exprNodeId < 0) { return; }
+        List<int> expElems = this.ResolveTupleElementTypesForSymbol(symId);
+        if (expElems == null) { return; }
+        Symbol s = this.Symbols.GetSymbol(symId);
+        int typeNodeId = -1;
+        if (s.AstNodeId >= 0) {
+            AstNode dn = this.Arena.GetNode(s.AstNodeId);
+            if ((dn.Kind == AstKind.MethodDecl || dn.Kind == AstKind.FieldDecl ||
+                 dn.Kind == AstKind.PropertyDecl || dn.Kind == AstKind.ParamDecl || dn.Kind == AstKind.VarDecl) &&
+                dn.A >= 0 && this.Arena.GetNode(dn.A).Kind == AstKind.TypeTuple) {
+                typeNodeId = dn.A;
+            }
+        }
+        this.PropagateExpectedTupleElemTypes(exprNodeId, expElems, typeNodeId);
+    }
+
     private List<int> TryGetTupleElementTypes(int exprNodeId) {
         if (exprNodeId < 0) { return null; }
         List<int> elems = null;
@@ -1016,19 +1121,36 @@ public partial class TypeChecker {
         AstNode en = this.Arena.GetNode(exprNodeId);
         if (en.Kind == AstKind.Ternary) {
             List<int> tElems = this.TryGetTupleElementTypes(en.B);
-            if (tElems != null) { return tElems; }
-            return this.TryGetTupleElementTypes(en.C);
+            List<int> fElems = this.TryGetTupleElementTypes(en.C);
+            if (tElems != null && fElems != null) {
+                List<int> unified = this.UnifyTupleElemLists(tElems, fElems);
+                this.PropagateExpectedTupleElemTypes(exprNodeId, unified, -1);
+                return unified;
+            }
+            return tElems != null ? tElems : fElems;
         }
         if (en.Kind == AstKind.Binary && en.Op == TokenKind.QuestionQuestion) {
             List<int> lElems = this.TryGetTupleElementTypes(en.A);
-            if (lElems != null) { return lElems; }
-            return this.TryGetTupleElementTypes(en.B);
+            List<int> rElems = this.TryGetTupleElementTypes(en.B);
+            if (lElems != null && rElems != null) {
+                List<int> unified = this.UnifyTupleElemLists(lElems, rElems);
+                this.PropagateExpectedTupleElemTypes(exprNodeId, unified, -1);
+                return unified;
+            }
+            return lElems != null ? lElems : rElems;
         }
         if (en.Kind == AstKind.SwitchExpr) {
+            List<int> unified = null;
             for (int i = 0; i < en.ListLen; i = i + 1) {
                 AstNode arm = this.Arena.GetNode(this.Arena.GetChild(exprNodeId, i));
                 List<int> aElems = this.TryGetTupleElementTypes(arm.C >= 0 ? arm.C : arm.B);
-                if (aElems != null) { return aElems; }
+                if (aElems != null) {
+                    unified = unified == null ? aElems : this.UnifyTupleElemLists(unified, aElems);
+                }
+            }
+            if (unified != null) {
+                this.PropagateExpectedTupleElemTypes(exprNodeId, unified, -1);
+                return unified;
             }
         }
         if (en.Kind == AstKind.MemberAccess && en.A >= 0 && en.NameId > 0) {
@@ -1137,6 +1259,30 @@ public partial class TypeChecker {
             this.nodeTupleElemTypes[n.A] = rhsElemTypes;
         }
         this.CheckTupleDeconTargetList(n.A, rhsElemTypes, n.B);
+        if (fields == null && rhsElemTypes != null && n.A >= 0) {
+            AstNode lhsList = this.Arena.GetNode(n.A);
+            if (lhsList.ListLen == rhsElemTypes.Count) {
+                List<int> targetElems = new List<int>();
+                bool changed = false;
+                for (int i = 0; i < lhsList.ListLen; i = i + 1) {
+                    int tId = this.Arena.GetChild(n.A, i);
+                    AstNode tn = this.Arena.GetNode(tId);
+                    int chosen = rhsElemTypes[i];
+                    bool isDiscard = tn.Kind == AstKind.Ident && this.Interner.Get(tn.NameId) == "_";
+                    if (!isDiscard && (tn.Kind == AstKind.VarDecl || tn.Kind == AstKind.Ident)) {
+                        int tTid = this.Types.UnwrapRef(this.NodeTypes[tId]);
+                        if (tTid > 0 && !this.Types.IsError(tTid) && tTid != chosen) {
+                            chosen = tTid;
+                            changed = true;
+                        }
+                    }
+                    targetElems.Add(chosen);
+                }
+                if (changed) {
+                    this.PropagateExpectedTupleElemTypes(n.B, targetElems, -1);
+                }
+            }
+        }
         this.RecordType(n.A, rhsType);
         return rhsType;
     }

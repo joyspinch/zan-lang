@@ -1,12 +1,13 @@
 using System;
+using System.Interop;
 
 namespace System.IO;
 
-// 基于 Stream 的缓冲文本写入：写入先在内存缓冲，满限额或调用 Flush / Close 时刷入底层流。
+// 基于 Stream 的缓冲文本写入：写入先在紧凑连续字节缓冲聚合，满限额或调用 Flush / Close 时刷入底层流。
 public class StreamWriter : IDisposable {
     Stream stream;
     bool owns;
-    StringBuilder buf;
+    byte[] rawBuf;
     int buffered;
     int limit;
     string newline;
@@ -14,7 +15,7 @@ public class StreamWriter : IDisposable {
     public StreamWriter() {
         this.stream = null;
         this.owns = false;
-        this.buf = new StringBuilder(8192);
+        this.rawBuf = new byte[16384];
         this.buffered = 0;
         this.limit = 8192;
         this.newline = "\n";
@@ -44,57 +45,111 @@ public class StreamWriter : IDisposable {
     // 正在写入的流。
     public Stream BaseStream() { return this.stream; }
 
-    // 设置 WriteLine 追加的行终止符（默认
-    // 为 "\n"）。
+    // 设置 WriteLine 追加的行终止符（默认为 "\n"）。
     public StreamWriter SetNewLine(string nl) {
         this.newline = nl != null ? nl : "";
         return this;
     }
 
-    // 仅刷出内部缓冲到流，不强制触发底层设备 Flush；直接通过 BufferPtr 零拷贝写出并复用 StringBuilder 容量。
+    // 仅刷出内部缓冲到流，不强制触发底层设备 Flush；零拷贝直传连续缓冲地址。
     private void DrainBuffer() {
-        if (this.buffered > 0 && this.stream != null) {
-            this.stream.WriteFromAll(this.buf.BufferPtr(), this.buf.Length);
-            this.buf.Clear();
+        int n = this.buffered;
+        if (n > 0 && this.stream != null) {
+            this.buffered = 0;
+            this.stream.WriteFromAll((nint)this.rawBuf, n);
+        } else {
             this.buffered = 0;
         }
     }
 
     private async void DrainBufferAsync() {
-        if (this.buffered > 0 && this.stream != null) {
-            string data = this.buf.ToString();
-            this.buf.Clear();
+        int n = this.buffered;
+        if (n > 0 && this.stream != null) {
+            string data = this.rawBuf.ToStr(0, n);
             this.buffered = 0;
             await this.stream.WriteAsync(data);
+        } else {
+            this.buffered = 0;
         }
+    }
+
+    private void EnsureRawCapacity(int need) {
+        if (need <= this.rawBuf.Length) { return; }
+        int cap = this.rawBuf.Length * 2;
+        while (cap < need) { cap = cap * 2; }
+        byte[] bigger = new byte[cap];
+        if (this.buffered > 0) {
+            NativeMemory.Copy((nint)bigger, (nint)this.rawBuf, this.buffered);
+        }
+        this.rawBuf = bigger;
     }
 
     // 追加文本。
     public StreamWriter Write(string text) {
-        if (this.stream == null) { return this; }
-        if (text != null && text.Length > 0) {
-            this.buf.Append(text);
-            this.buffered = this.buffered + text.Length;
-            if (this.buffered >= this.limit) {
+        if (this.stream == null || text == null) { return this; }
+        int tLen = text.Length;
+        if (tLen <= 0) { return this; }
+        int cur = this.buffered;
+        if (cur + tLen <= this.rawBuf.Length) {
+            NativeMemory.Copy((nint)this.rawBuf + (nint)cur, (nint)text, tLen);
+            int next = cur + tLen;
+            this.buffered = next;
+            if (next >= this.limit) {
                 this.DrainBuffer();
             }
+            return this;
+        }
+        this.DrainBuffer();
+        if (tLen >= this.limit) {
+            this.stream.WriteFromAll((nint)text, tLen);
+        } else {
+            this.EnsureRawCapacity(tLen);
+            NativeMemory.Copy((nint)this.rawBuf, (nint)text, tLen);
+            this.buffered = tLen;
         }
         return this;
     }
 
-    // 追加文本，并附带行终止符（零临时拼接字符串分配）。
+    // 追加文本，并附带行终止符（单次容量判定 + 换行符单指令直写，零临时字符串或双次 Append）。
+    [AlwaysInline]
     public StreamWriter WriteLine(string text) {
         if (this.stream == null) { return this; }
-        if (text != null && text.Length > 0) {
-            this.buf.Append(text);
-            this.buffered = this.buffered + text.Length;
+        int tLen = text != null ? text.Length : 0;
+        string nl = this.newline;
+        int nlLen = nl != null ? nl.Length : 0;
+        int need = tLen + nlLen;
+        if (need <= 0) { return this; }
+        int cur = this.buffered;
+        if (cur + need <= this.rawBuf.Length) {
+            nint dst = (nint)this.rawBuf + (nint)cur;
+            if (tLen > 0) {
+                NativeMemory.Copy(dst, (nint)text, tLen);
+            }
+            if (nlLen == 1) {
+                NativeMemory.At<byte>(dst, (long)tLen) = NativeMemory.At<byte>((nint)nl, 0L);
+            } else if (nlLen == 2) {
+                NativeMemory.WriteUnaligned<ushort>(dst + (nint)tLen, NativeMemory.ReadUnaligned<ushort>((nint)nl));
+            } else if (nlLen > 2) {
+                NativeMemory.Copy(dst + (nint)tLen, (nint)nl, nlLen);
+            }
+            int next = cur + need;
+            this.buffered = next;
+            if (next >= this.limit) {
+                this.DrainBuffer();
+            }
+            return this;
         }
-        if (this.newline != null && this.newline.Length > 0) {
-            this.buf.Append(this.newline);
-            this.buffered = this.buffered + this.newline.Length;
+        return this.WriteLineSlow(text, tLen, nl, nlLen);
+    }
+
+    [NoInline]
+    private StreamWriter WriteLineSlow(string text, int tLen, string nl, int nlLen) {
+        this.DrainBuffer();
+        if (tLen > 0) {
+            this.Write(text);
         }
-        if (this.buffered >= this.limit) {
-            this.DrainBuffer();
+        if (nlLen > 0) {
+            this.Write(nl);
         }
         return this;
     }
@@ -124,8 +179,10 @@ public class StreamWriter : IDisposable {
     public async void WriteAsync(string text) {
         if (this.stream == null) { return; }
         if (text != null && text.Length > 0) {
-            this.buf.Append(text);
-            this.buffered = this.buffered + text.Length;
+            int tLen = text.Length;
+            this.EnsureRawCapacity(this.buffered + tLen);
+            NativeMemory.Copy((nint)this.rawBuf + (nint)this.buffered, (nint)text, tLen);
+            this.buffered = this.buffered + tLen;
             if (this.buffered >= this.limit) {
                 await this.DrainBufferAsync();
             }
@@ -135,21 +192,26 @@ public class StreamWriter : IDisposable {
     // 异步追加文本并附带行终止符（零临时拼接字符串分配）。
     public async void WriteLineAsync(string text) {
         if (this.stream == null) { return; }
-        if (text != null && text.Length > 0) {
-            this.buf.Append(text);
-            this.buffered = this.buffered + text.Length;
-        }
-        if (this.newline != null && this.newline.Length > 0) {
-            this.buf.Append(this.newline);
-            this.buffered = this.buffered + this.newline.Length;
+        int tLen = text != null ? text.Length : 0;
+        int nlLen = this.newline != null ? this.newline.Length : 0;
+        int need = tLen + nlLen;
+        if (need > 0) {
+            this.EnsureRawCapacity(this.buffered + need);
+            if (tLen > 0) {
+                NativeMemory.Copy((nint)this.rawBuf + (nint)this.buffered, (nint)text, tLen);
+                this.buffered = this.buffered + tLen;
+            }
+            if (nlLen > 0) {
+                NativeMemory.Copy((nint)this.rawBuf + (nint)this.buffered, (nint)this.newline, nlLen);
+                this.buffered = this.buffered + nlLen;
+            }
         }
         if (this.buffered >= this.limit) {
             await this.DrainBufferAsync();
         }
     }
 
-    // 刷新后，若本 writer 打开了底层
-    // 流，则关闭该流。
+    // 刷新后，若本 writer 打开了底层流，则关闭该流。
     public void Close() {
         try {
             this.Flush();

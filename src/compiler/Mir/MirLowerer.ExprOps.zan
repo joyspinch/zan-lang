@@ -184,12 +184,19 @@ public partial class MirLowerer {
         return this.EmitStringConcatParts(parts, span);
     }
 
-    private int EmitStringConcatParts(List<int> parts, SourceSpan span) {
+    private int EmitStringConcatParts(List<int> parts, SourceSpan span, bool hasFmtMarkers = false) {
         int strTy = this.Sema.Types.TypeString;
         if (parts.Count == 1) {
             int p0 = parts[0];
             int t0 = this.curFunc.Locals[p0].TypeId;
             return t0 == strTy ? p0 : this.EnsureStringLocal(p0, t0, span);
+        }
+        if (hasFmtMarkers && parts.Count >= 2 && parts.Count <= 32) {
+            int dstAll = this.AllocTemp(strTy, span);
+            int argStartAll = this.curFunc.AppendArgs(parts);
+            this.Emit(MirInst.MakeStrConcatN(dstAll, strTy, argStartAll, parts.Count, span));
+            this.TrackOwnedTemp(dstAll);
+            return dstAll;
         }
         int acc = parts[0];
         int i = 1;
@@ -274,6 +281,15 @@ public partial class MirLowerer {
         int userBinary = this.TryLowerUserBinaryOp(nodeId, exprType);
         if (userBinary >= 0) {
             return userBinary;
+        }
+
+        if ((n.Op == TokenKind.EqEq || n.Op == TokenKind.BangEq) &&
+            this.Arena.GetNode(n.A).Kind != AstKind.LitNull &&
+            this.Arena.GetNode(n.B).Kind != AstKind.LitNull) {
+            int subEq = this.TryLowerSubstringEq(n);
+            if (subEq >= 0) {
+                return subEq;
+            }
         }
 
         int lhs = this.LowerExpr(n.A);
@@ -902,7 +918,7 @@ public partial class MirLowerer {
             if (this.TryLowerSimdVecIndexWrite(targetNodeId, valLocal, valType, span)) {
                 return;
             }
-            int arrType = this.RecvTypeSubst(target.A);
+            int arrType = this.Sema.Types.UnwrapNullable(this.RecvTypeSubst(target.A));
             SemaType arrTi = this.Sema.Types.GetType(arrType);
             if (arrTi.Kind == TypeKind.InlineArray) {
                 int arrAddr = this.LowerAddrOf(target.A, this.Sema.Types.MakePtr(arrType), span);
@@ -1037,5 +1053,121 @@ public partial class MirLowerer {
             if (oldVal >= 0) { this.Emit(MirInst.MakeArcOp(MirOp.Release, oldVal, valType, span)); }
         }
         this.Emit(MirInst.MakeSetField(baseLoc, valLocal, valType, fieldSymId, fieldIdx, flags, span));
+    }
+
+    private bool IsSubstringCallNode(int exprId, out int recvNodeId, out int startNodeId, out int lenNodeId) {
+        recvNodeId = -1;
+        startNodeId = -1;
+        lenNodeId = -1;
+        if (exprId < 0 || this.Interner == null) { return false; }
+        AstNode cn = this.Arena.GetNode(exprId);
+        if (cn.Kind != AstKind.Call || (cn.ListLen != 1 && cn.ListLen != 2) || cn.A < 0) { return false; }
+        AstNode cal = this.Arena.GetNode(cn.A);
+        if (cal.Kind != AstKind.MemberAccess || cal.Op == TokenKind.QuestionDot || cal.A < 0 || cal.NameId <= 0) {
+            return false;
+        }
+        if (this.Interner.Get(cal.NameId) != "Substring") { return false; }
+        if (this.RecvTypeSubst(cal.A) != this.Sema.Types.TypeString) { return false; }
+        int strSym = this.GetSystemStringSym();
+        int csId = this.Sema.GetNodeSymbol(exprId);
+        if (strSym <= 0 || (csId > 0 && this.Sema.Symbols.GetSymbol(csId).ParentSymId != strSym)) {
+            return false;
+        }
+        int sArg = this.Arena.GetChild(exprId, 0);
+        if (sArg < 0 || this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(sArg)) != this.Sema.Types.TypeI32) {
+            return false;
+        }
+        int lArg = -1;
+        if (cn.ListLen == 2) {
+            lArg = this.Arena.GetChild(exprId, 1);
+            if (lArg < 0 || this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(lArg)) != this.Sema.Types.TypeI32) {
+                return false;
+            }
+        }
+        recvNodeId = cal.A;
+        startNodeId = sArg;
+        lenNodeId = lArg;
+        return true;
+    }
+
+    private bool IsTrivialNoSideEffectStringExpr(int exprId) {
+        if (exprId < 0) { return false; }
+        AstNode on = this.Arena.GetNode(exprId);
+        if (on.Kind == AstKind.LitString) { return true; }
+        if (on.Kind == AstKind.Ident) {
+            int sym = this.Sema.GetNodeSymbol(exprId);
+            if (sym > 0 && !this.IsCellCapturedSym(sym)) {
+                Symbol s = this.Sema.Symbols.GetSymbol(sym);
+                if (s.Kind == SymbolKind.EnumMember || (s.Kind == SymbolKind.Field && (s.Flags & AstFlags.Const()) != 0)) { return true; }
+                int loc = -1;
+                if ((s.Kind == SymbolKind.Local || s.Kind == SymbolKind.Param) &&
+                    this.symToLocal.TryGetValue(sym, out loc) && loc >= 0) {
+                    return this.Sema.Types.GetType(this.curFunc.Locals[loc].TypeId).Kind != TypeKind.Ref;
+                }
+            }
+        }
+        return false;
+    }
+
+    private int FindSubstringEqualsHelperSym(bool hasLength) {
+        int strSym = this.GetSystemStringSym();
+        if (strSym <= 0) { return 0; }
+        return hasLength
+            ? this.FindMethodByNameAndArity(strSym, "SubstringEquals", 4)
+            : this.FindMethodByNameAndArity(strSym, "SubstringEqualsFrom", 3);
+    }
+
+    private int EmitSubstringEqualsCall(int eqSym, int sLocal, int startLocal, int lenLocal, int otherLocal, SourceSpan span) {
+        List<int> args = new List<int>();
+        args.Add(sLocal);
+        args.Add(startLocal);
+        if (lenLocal >= 0) { args.Add(lenLocal); }
+        args.Add(otherLocal);
+        int dst = this.AllocTemp(this.Sema.Types.TypeBool, span);
+        int aStart = this.curFunc.AppendArgs(args);
+        this.Emit(MirInst.MakeCall(dst, this.Sema.Types.TypeBool, eqSym, aStart, args.Count, span));
+        return dst;
+    }
+
+    private int TryLowerSubstringEq(AstNode n) {
+        int recvN = -1;
+        int startN = -1;
+        int lenN = -1;
+        if (this.IsSubstringCallNode(n.A, out recvN, out startN, out lenN) &&
+            this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(n.B)) == this.Sema.Types.TypeString &&
+            this.IsTrivialNoSideEffectStringExpr(n.B)) {
+            int eqSym = this.FindSubstringEqualsHelperSym(lenN >= 0);
+            if (eqSym > 0) {
+                int sLoc = this.LowerExpr(recvN);
+                int stLoc = this.LowerExpr(startN);
+                int lnLoc = lenN >= 0 ? this.LowerExpr(lenN) : -1;
+                int otherLoc = this.LowerExpr(n.B);
+                int eqDst = this.EmitSubstringEqualsCall(eqSym, sLoc, stLoc, lnLoc, otherLoc, n.Span);
+                if (n.Op == TokenKind.BangEq) {
+                    int negDst = this.AllocTemp(this.Sema.Types.TypeBool, n.Span);
+                    this.Emit(MirInst.MakeUnary(negDst, this.Sema.Types.TypeBool, TokenKind.Bang, eqDst, n.Span));
+                    return negDst;
+                }
+                return eqDst;
+            }
+        }
+        if (this.IsSubstringCallNode(n.B, out recvN, out startN, out lenN) &&
+            this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(n.A)) == this.Sema.Types.TypeString) {
+            int eqSym = this.FindSubstringEqualsHelperSym(lenN >= 0);
+            if (eqSym > 0) {
+                int otherLoc = this.LowerExpr(n.A);
+                int sLoc = this.LowerExpr(recvN);
+                int stLoc = this.LowerExpr(startN);
+                int lnLoc = lenN >= 0 ? this.LowerExpr(lenN) : -1;
+                int eqDst = this.EmitSubstringEqualsCall(eqSym, sLoc, stLoc, lnLoc, otherLoc, n.Span);
+                if (n.Op == TokenKind.BangEq) {
+                    int negDst = this.AllocTemp(this.Sema.Types.TypeBool, n.Span);
+                    this.Emit(MirInst.MakeUnary(negDst, this.Sema.Types.TypeBool, TokenKind.Bang, eqDst, n.Span));
+                    return negDst;
+                }
+                return eqDst;
+            }
+        }
+        return -1;
     }
 }

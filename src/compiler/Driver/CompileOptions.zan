@@ -39,6 +39,7 @@ public class CompileOptions {
     public bool ReleaseMode;
     public bool EmitLibFlag;
     public bool Strip;
+    public bool StripSet;
     public bool EmitDebugInfo;
     public string Subsystem;
     public bool PreferHighPerformanceGpu;
@@ -130,8 +131,9 @@ public class CompileOptions {
     /// Set by the pipeline once the runtime really was compiled in (the linker then skips
     /// the prebuilt runtime objects).
     public bool RuntimeFromSourceActive;
-    /// Codegen units for executables: 0 = automatic by module size (default), 1 = off, N = exactly N.
+    /// Codegen units for executables: 1 = closed-world single unit (default; -g uses 0 = automatic), N = explicit.
     public int CodegenUnits;
+    public bool CodegenUnitsSet;
     /// Link-Time Optimization mode: "" (off), "thin", or "full".
     public string LtoMode;
     /// Profile-Guided Optimization flags.
@@ -186,13 +188,14 @@ public class CompileOptions {
         this.LinkMode = "shared";
         this.CompileOnly = false;
         this.OptLevel = 2;
-        this.OptimizeForSize = false;
+        this.OptimizeForSize = true;
         this.MinSize = false;
         this.OptExplicitlySet = false;
         this.Publish = false;
         this.ReleaseMode = false;
         this.EmitLibFlag = false;
         this.Strip = false;
+        this.StripSet = false;
         this.EmitDebugInfo = false;
         this.Subsystem = "";
         this.PreferHighPerformanceGpu = false;
@@ -276,6 +279,8 @@ public class CompileOptions {
         this.RuntimeFromSource = false;
         this.RuntimeFromSourceSet = false;
         this.RuntimeFromSourceActive = false;
+        this.CodegenUnits = 1;
+        this.CodegenUnitsSet = false;
         this.LtoMode = "";
         this.PgoGenerate = false;
         this.PgoGeneratePath = "";
@@ -510,23 +515,37 @@ public class CompileOptions {
             return null;
         }
 
-        if (opts.Publish && !opts.OptExplicitlySet) {
+        if (opts.ReleaseMode && !opts.OptExplicitlySet) {
             opts.OptLevel = 2;
-            opts.OptimizeForSize = !opts.ReleaseMode;
+            opts.OptimizeForSize = false;
+        } else if (opts.Publish && !opts.OptExplicitlySet) {
+            opts.OptLevel = 2;
+            opts.OptimizeForSize = true;
         }
 
-        // Per docs/ZANC_CLI.md §2.3 & ZAN_STANDARD S9: -g forces -O0 (unless explicit -O*) and,
-        // when not combined with --publish, enables --check-leaks, --arc-guard, and --checked unless overridden.
-        // -g never auto-enables --strict-runtime.
+        // Per docs/ZANC_CLI.md §2.3 & ZAN_STANDARD S9: -g forces -O0 (unless explicit -O*),
+        // enables parallel codegen units by default, keeps symbols, and (unless --publish)
+        // enables --check-leaks, --arc-guard, and --checked unless overridden.
+        // Non-debug builds default to compact optimal delivery (-Os, single codegen unit, stripped exe).
         if (opts.EmitDebugInfo) {
             if (!opts.OptExplicitlySet) {
                 opts.OptLevel = 0;
                 opts.OptimizeForSize = false;
             }
+            if (!opts.CodegenUnitsSet) {
+                opts.CodegenUnits = 0;
+            }
             if (!opts.Publish) {
                 if (!opts.CheckLeaksSet) { opts.CheckLeaks = true; }
                 if (!opts.ArcGuardSet) { opts.ArcGuard = true; }
                 if (!opts.CheckedArithSet) { opts.CheckedArith = true; }
+            }
+        } else {
+            if (!opts.CodegenUnitsSet && Environment.GetEnvironmentVariable("ZAN_SHARD") == "1") {
+                opts.CodegenUnits = 0;
+            }
+            if (!opts.StripSet && opts.EmitKind == "exe" && !opts.CompileOnly) {
+                opts.Strip = true;
             }
         }
         if (opts.SanitizeUndefined && !opts.CheckedArithSet) {
@@ -601,7 +620,8 @@ public class CompileOptions {
             opts.EmitDebugInfo = false;
             return true;
         }
-        if (arg == "--strip" || arg == "--strip-symbols") { opts.Strip = true; return true; }
+        if (arg == "--strip" || arg == "--strip-symbols") { opts.Strip = true; opts.StripSet = true; return true; }
+        if (arg == "--no-strip") { opts.Strip = false; opts.StripSet = true; return true; }
         if (arg == "-g" || arg == "--debug") { opts.EmitDebugInfo = true; return true; }
         if (arg == "--lto") { opts.LtoMode = "thin"; return true; }
         if (arg == "--pgo-generate") { opts.PgoGenerate = true; return true; }
@@ -1184,6 +1204,7 @@ public class CompileOptions {
                 return false;
             }
             opts.CodegenUnits = cuN;
+            opts.CodegenUnitsSet = true;
             matched = true;
             return true;
         }
@@ -1251,6 +1272,7 @@ public class CompileOptions {
             opts.InternalUnitIndex = uIdx;
             opts.InternalUnitCount = uCnt;
             opts.CodegenUnits = uCnt;
+            opts.CodegenUnitsSet = true;
             matched = true;
             return true;
         }
@@ -1464,16 +1486,16 @@ public class CompileOptions {
             "\n" +
             "Build Modes, Optimization & Linking Options:\n" +
             "  -O0 | -O1 | -O2 | -O3 | -Os | -Oz\n" +
-            "                          Optimization level (default: -O2; --publish defaults to -Os)\n" +
-            "  --publish               Release build (-Os default + link-time dead-stripping)\n" +
-            "  --release               Optimized release build (-O2 default + dead-stripping)\n" +
+            "                          Optimization level (default: -Os single-unit dead-stripped; -g defaults to -O0)\n" +
+            "  --publish               Production strictness gate + release packaging\n" +
+            "  --release               Speed-oriented production build (-O2 default + strictness gate)\n" +
             "  --lto[=thin|full|off]   Enable Link-Time Optimization (default mode: thin)\n" +
             "  --pgo-generate[=path]   Emit PGO instrumentation and link profile runtime\n" +
             "  --pgo-use=<path>        Optimize using a collected LLVM PGO profile (.profdata)\n" +
             "  --sanitize=<list>       Enable LLVM sanitizers: address, thread, undefined\n" +
             "  --reproducible          Emit deterministic archives and linker outputs (no UUID/build-id/timestamps)\n" +
-            "  --strip                 Strip debug symbols from linked output\n" +
-            "  -g, --debug             Emit DWARF/CodeView debug info (-O0; auto-enables --check-leaks, --arc-guard & --checked unless --publish)\n" +
+            "  --strip / --no-strip    Strip or retain symbol table on linked executables (default: stripped unless -g)\n" +
+            "  -g, --debug             Emit DWARF/CodeView debug info (-O0, parallel codegen; auto-enables --check-leaks, --arc-guard & --checked)\n" +
             "  --check-leaks           Track heap allocations during Main and report unfreed objects at exit\n" +
             "  --no-check-leaks        Disable exit leak reporting (overrides -g default)\n" +
             "  --arc-guard             Quarantine freed ARC blocks and detect retain/release after free\n" +

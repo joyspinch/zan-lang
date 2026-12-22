@@ -1,9 +1,10 @@
-// HwSm4.zan: Pure-Zan constant-time bitsliced SM4 implementation
-// (replaces the SM4 portion of src/accel_c/hw/rt_hw_sm.c; SM3 lives in HwHash.zan).
-// Uses SWAR Boyar-Peralta bitsliced SM4 S-box: zero lookup tables, zero
-// secret-dependent branches, 4-block parallel CBC decrypt, constant-time PKCS#7.
+// HwSm4.zan: Pure-Zan constant-time bitsliced SM4 implementation (GB/T 32907-2016 / RFC 8998).
+// Uses 64-bit SWAR Transpose8x8 + Boyar-Peralta bitsliced SM4 S-box:
+// zero lookup tables, zero secret-dependent branches, 8-block (128B) parallel
+// ECB / CTR / GCM / CBC-Decrypt, register-chained CBC-Encrypt, and hardware-GHASH SM4-GCM.
 
 using System;
+using System.Numerics;
 
 namespace Zan.Accel;
 
@@ -23,42 +24,114 @@ struct Sm4Block64 {
     public InlineArray<64, byte> Data;
 }
 
+struct Sm4Block128 {
+    public InlineArray<128, byte> Data;
+}
+
+struct Sm4Block256 {
+    public InlineArray<256, byte> Data;
+}
+
 public static class HwSm4 {
     const uint FK0 = 0xA3B1BAC6U;
     const uint FK1 = 0x56AA3350U;
     const uint FK2 = 0x677D9197U;
     const uint FK3 = 0xB27022DCU;
 
+    [DllImport("crt", EntryPoint = "zan_hw_ghash_block")]
+    static extern long ExtGhashBlock(nint h16, nint x16, nint y16);
+
+    [DllImport("crt", EntryPoint = "zan_hw_ghash_update")]
+    static extern long ExtGhashUpdate(nint h16, nint data, long len, nint y16);
+
+    // All Zan targets (x86-64, ARM64, WASM32) are little-endian.
+    [AlwaysInline]
+    [NoAlloc]
+    static uint BSwap32(uint v) {
+#if !WASM32
+        return BitOperations.ByteSwap(v);
+#else
+        return ((v & 0xFFU) << 24)
+             | ((v & 0xFF00U) << 8)
+             | ((v >> 8) & 0xFF00U)
+             | (v >> 24);
+#endif
+    }
+
+    [AlwaysInline]
+    [NoAlloc]
+    static ulong BSwap64(ulong v) {
+#if !WASM32
+        return BitOperations.ByteSwap(v);
+#else
+        return ((v & 0x00000000000000FFUL) << 56)
+             | ((v & 0x000000000000FF00UL) << 40)
+             | ((v & 0x0000000000FF0000UL) << 24)
+             | ((v & 0x00000000FF000000UL) << 8)
+             | ((v & 0x000000FF00000000UL) >> 8)
+             | ((v & 0x0000FF0000000000UL) >> 24)
+             | ((v & 0x00FF000000000000UL) >> 40)
+             | ((v & 0xFF00000000000000UL) >> 56);
+#endif
+    }
+
+    [AlwaysInline]
     [NoAlloc]
     static uint Rotl32(uint x, int n) {
         return (x << n) | (x >> (32 - n));
     }
 
+    [AlwaysInline]
     [NoAlloc]
     static uint Load32Be(nint p) {
-        uint b0 = (uint)NativeMemory.AsRef<byte>(p);
-        uint b1 = (uint)NativeMemory.AsRef<byte>(p + (nint)1);
-        uint b2 = (uint)NativeMemory.AsRef<byte>(p + (nint)2);
-        uint b3 = (uint)NativeMemory.AsRef<byte>(p + (nint)3);
-        return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+        return BSwap32(NativeMemory.ReadUnaligned<uint>(p));
     }
 
+    [AlwaysInline]
     [NoAlloc]
     static void Store32Be(nint p, uint v) {
-        NativeMemory.AsRef<byte>(p) = (byte)((v >> 24) & 0xFFU);
-        NativeMemory.AsRef<byte>(p + (nint)1) = (byte)((v >> 16) & 0xFFU);
-        NativeMemory.AsRef<byte>(p + (nint)2) = (byte)((v >> 8) & 0xFFU);
-        NativeMemory.AsRef<byte>(p + (nint)3) = (byte)(v & 0xFFU);
+        NativeMemory.WriteUnaligned<uint>(p, BSwap32(v));
     }
 
+    [AlwaysInline]
+    [NoAlloc]
+    static ulong Load64Be(nint p) {
+        return BSwap64(NativeMemory.ReadUnaligned<ulong>(p));
+    }
+
+    [AlwaysInline]
+    [NoAlloc]
+    static void Store64Be(nint p, ulong v) {
+        NativeMemory.WriteUnaligned<ulong>(p, BSwap64(v));
+    }
+
+    [AlwaysInline]
     [NoAlloc]
     static void Copy16(nint dst, nint src) {
-        for (int i = 0; i < 16; i++) {
-            NativeMemory.AsRef<byte>(dst + (nint)i) = NativeMemory.AsRef<byte>(src + (nint)i);
-        }
+        ulong lo = NativeMemory.ReadUnaligned<ulong>(src);
+        ulong hi = NativeMemory.ReadUnaligned<ulong>(src + (nint)8);
+        NativeMemory.WriteUnaligned<ulong>(dst, lo);
+        NativeMemory.WriteUnaligned<ulong>(dst + (nint)8, hi);
+    }
+
+    [AlwaysInline]
+    [NoAlloc]
+    static void Zero16(nint dst) {
+        NativeMemory.WriteUnaligned<ulong>(dst, 0UL);
+        NativeMemory.WriteUnaligned<ulong>(dst + (nint)8, 0UL);
+    }
+
+    [AlwaysInline]
+    [NoAlloc]
+    static void Xor16(nint dst, nint a, nint b) {
+        ulong lo = NativeMemory.ReadUnaligned<ulong>(a) ^ NativeMemory.ReadUnaligned<ulong>(b);
+        ulong hi = NativeMemory.ReadUnaligned<ulong>(a + (nint)8) ^ NativeMemory.ReadUnaligned<ulong>(b + (nint)8);
+        NativeMemory.WriteUnaligned<ulong>(dst, lo);
+        NativeMemory.WriteUnaligned<ulong>(dst + (nint)8, hi);
     }
 
     // GB/T 32907-2016 key schedule constant CK_i
+    [AlwaysInline]
     [NoAlloc]
     static uint Sm4Ck(int i) {
         uint b0 = ((uint)(i * 4 + 0) * 7U) & 0xFFU;
@@ -68,8 +141,22 @@ public static class HwSm4 {
         return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
     }
 
-    // Constant-time Boyar-Peralta bitsliced SM4 S-box core (4-bit or 16-bit lanes).
-    // Input/output: b0 = LSB .. b7 = MSB for each byte lane; ones = lane mask (0xF or 0xFFFF).
+    // Self-inverse 8x8 bit-matrix transpose on 64-bit word (15 ALU ops):
+    // swaps bit (8*r + c) <-> bit (8*c + r), turning 8 packed bytes into 8 bitplanes.
+    [AlwaysInline]
+    [NoAlloc]
+    static ulong Transpose8x8(ulong x) {
+        ulong t = (x ^ (x >> 7)) & 0x00AA00AA00AA00AAUL;
+        x = x ^ t ^ (t << 7);
+        t = (x ^ (x >> 14)) & 0x0000CCCC0000CCCCUL;
+        x = x ^ t ^ (t << 14);
+        t = (x ^ (x >> 28)) & 0x00000000F0F0F0F0UL;
+        return x ^ t ^ (t << 28);
+    }
+
+    // Constant-time Boyar-Peralta bitsliced SM4 S-box core (4-bit, 16-bit, or 32-bit lanes).
+    // Input/output: b0 = LSB .. b7 = MSB for each byte lane; ones = active lane mask.
+    [AlwaysInline]
     [NoAlloc]
     static void Sm4SboxBitslice(ref uint b0, ref uint b1, ref uint b2, ref uint b3,
                                 ref uint b4, ref uint b5, ref uint b6, ref uint b7,
@@ -139,89 +226,232 @@ public static class HwSm4 {
         b7 = s6 ^ s54 ^ s31 ^ s20;
     }
 
+    // Full 64-bit (64 S-boxes = 16 SM4 words in parallel!) constant-time Boyar-Peralta bitsliced S-box.
+    [AlwaysInline]
     [NoAlloc]
-    static uint ExtractNibble(uint a, int bit) {
-        return ((a >> bit) & 1U)
-             | ((a >> (bit + 7)) & 2U)
-             | ((a >> (bit + 14)) & 4U)
-             | ((a >> (bit + 21)) & 8U);
+    static void Sm4SboxBitslice64(ref ulong b0, ref ulong b1, ref ulong b2, ref ulong b3,
+                                  ref ulong b4, ref ulong b5, ref ulong b6, ref ulong b7) {
+        ulong x7 = ~(b1 ^ b2 ^ b5 ^ b6);
+        ulong x6 = b0 ^ b1 ^ b3 ^ b4 ^ b7;
+        ulong x5 = b0 ^ b2 ^ b3;
+        ulong x4 = b5 ^ b6;
+        ulong x3 = b1 ^ b3 ^ b7;
+        ulong x2 = b1 ^ b2 ^ b4;
+        ulong x1 = b1 ^ b2 ^ b3 ^ b5;
+        ulong x0 = b2 ^ b4;
+
+        ulong y14 = x3 ^ x5;  ulong y13 = x0 ^ x6;  ulong y9 = x0 ^ x3;   ulong y8 = x0 ^ x5;
+        ulong t0 = x1 ^ x2;   ulong y1 = t0 ^ x7;   ulong y4 = y1 ^ x3;   ulong y12 = y13 ^ y14;
+        ulong y2 = y1 ^ x0;   ulong y5 = y1 ^ x6;   ulong y3 = y5 ^ y8;   ulong t1 = x4 ^ y12;
+        ulong y15 = t1 ^ x5;  ulong y20 = t1 ^ x1;  ulong y6 = y15 ^ x7;  ulong y10 = y15 ^ t0;
+        ulong y11 = y20 ^ y9; ulong y7 = x7 ^ y11;  ulong y17 = y10 ^ y11; ulong y19 = y10 ^ y8;
+        ulong y16 = t0 ^ y11; ulong y21 = y13 ^ y16; ulong y18 = x0 ^ y16;
+
+        ulong t2 = y12 & y15; ulong t3 = y3 & y6;   ulong t4 = t3 ^ t2;   ulong t5 = y4 & x7;
+        ulong t6 = t5 ^ t2;   ulong t7 = y13 & y16; ulong t8 = y5 & y1;   ulong t9 = t8 ^ t7;
+        ulong t10 = y2 & y7;  ulong t11 = t10 ^ t7; ulong t12 = y9 & y11; ulong t13 = y14 & y17;
+        ulong t14 = t13 ^ t12; ulong t15 = y8 & y10; ulong t16 = t15 ^ t12; ulong t17 = t4 ^ t14;
+        ulong t18 = t6 ^ t16; ulong t19 = t9 ^ t14; ulong t20 = t11 ^ t16; ulong t21 = t17 ^ y20;
+        ulong t22 = t18 ^ y19; ulong t23 = t19 ^ y21; ulong t24 = t20 ^ y18;
+        ulong t25 = t21 ^ t22; ulong t26 = t21 & t23; ulong t27 = t24 ^ t26; ulong t28 = t25 & t27;
+        ulong t29 = t28 ^ t22; ulong t30 = t23 ^ t24; ulong t31 = t22 ^ t26; ulong t32 = t31 & t30;
+        ulong t33 = t32 ^ t24; ulong t34 = t23 ^ t33; ulong t35 = t27 ^ t33; ulong t36 = t24 & t35;
+        ulong t37 = t36 ^ t34; ulong t38 = t27 ^ t36; ulong t39 = t29 & t38; ulong t40 = t25 ^ t39;
+        ulong t41 = t40 ^ t37; ulong t42 = t29 ^ t33; ulong t43 = t29 ^ t40; ulong t44 = t33 ^ t37;
+        ulong t45 = t42 ^ t41;
+
+        ulong z0 = t44 & y15;  ulong z1 = t37 & y6;   ulong z2 = t33 & x7;
+        ulong z3 = t43 & y16;  ulong z4 = t40 & y1;   ulong z5 = t29 & y7;   ulong z6 = t42 & y11;
+        ulong z7 = t45 & y17;  ulong z8 = t41 & y10;  ulong z9 = t44 & y12;  ulong z10 = t37 & y3;
+        ulong z11 = t33 & y4;  ulong z12 = t43 & y13; ulong z13 = t40 & y5;  ulong z14 = t29 & y2;
+        ulong z15 = t42 & y9;  ulong z16 = t45 & y14; ulong z17 = t41 & y8;
+
+        ulong t46 = z15 ^ z16; ulong t47 = z10 ^ z11; ulong t48 = z5 ^ z13;  ulong t49 = z9 ^ z10;
+        ulong t50 = z2 ^ z12;  ulong t51 = z2 ^ z5;   ulong t52 = z7 ^ z8;   ulong t53 = z0 ^ z3;
+        ulong t54 = z6 ^ z7;   ulong t55 = z16 ^ z17; ulong t56 = z12 ^ t48; ulong t57 = t50 ^ t53;
+        ulong t58 = z4 ^ t46;  ulong t59 = z3 ^ t54;  ulong t60 = t46 ^ t57; ulong t61 = z14 ^ t57;
+        ulong t62 = t52 ^ t58; ulong t63 = t49 ^ t58; ulong t64 = z4 ^ t59;  ulong t65 = t61 ^ t62;
+        ulong t66 = z1 ^ t63;
+
+        ulong s0 = t59 ^ t63;
+        ulong s6 = t56 ^ (~t62);
+        ulong s7 = t48 ^ (~t60);
+        ulong t67 = t64 ^ t65;
+        ulong s3 = t53 ^ t66;
+        ulong s4 = t51 ^ t66;
+        ulong s5 = t47 ^ t65;
+        ulong s1 = t64 ^ (~s3);
+        ulong s2 = t55 ^ (~t67);
+
+        ulong s20 = s2 ^ s0;
+        ulong s54 = s5 ^ s4;
+        ulong s31 = s3 ^ s1;
+        b0 = s6 ^ s20 ^ s1;
+        b1 = s54 ^ s20;
+        b2 = ~(s7 ^ s4 ^ s31 ^ s20);
+        b3 = s7 ^ s6 ^ s5 ^ s31 ^ s20;
+        b4 = ~(s7 ^ s54 ^ s31 ^ s0);
+        b5 = ~(s7 ^ s6 ^ s54 ^ s20);
+        b6 = s5 ^ s31;
+        b7 = s6 ^ s54 ^ s31 ^ s20;
     }
 
-    [NoAlloc]
-    static uint RepackWord(uint r0, uint r1, uint r2, uint r3,
-                           uint r4, uint r5, uint r6, uint r7, int shift) {
-        uint c0 = ((r0 >> shift) & 1U) | (((r1 >> shift) & 1U) << 1)
-                | (((r2 >> shift) & 1U) << 2) | (((r3 >> shift) & 1U) << 3)
-                | (((r4 >> shift) & 1U) << 4) | (((r5 >> shift) & 1U) << 5)
-                | (((r6 >> shift) & 1U) << 6) | (((r7 >> shift) & 1U) << 7);
-        int s1 = shift + 1;
-        uint c1 = ((r0 >> s1) & 1U) | (((r1 >> s1) & 1U) << 1)
-                | (((r2 >> s1) & 1U) << 2) | (((r3 >> s1) & 1U) << 3)
-                | (((r4 >> s1) & 1U) << 4) | (((r5 >> s1) & 1U) << 5)
-                | (((r6 >> s1) & 1U) << 6) | (((r7 >> s1) & 1U) << 7);
-        int s2 = shift + 2;
-        uint c2 = ((r0 >> s2) & 1U) | (((r1 >> s2) & 1U) << 1)
-                | (((r2 >> s2) & 1U) << 2) | (((r3 >> s2) & 1U) << 3)
-                | (((r4 >> s2) & 1U) << 4) | (((r5 >> s2) & 1U) << 5)
-                | (((r6 >> s2) & 1U) << 6) | (((r7 >> s2) & 1U) << 7);
-        int s3 = shift + 3;
-        uint c3 = ((r0 >> s3) & 1U) | (((r1 >> s3) & 1U) << 1)
-                | (((r2 >> s3) & 1U) << 2) | (((r3 >> s3) & 1U) << 3)
-                | (((r4 >> s3) & 1U) << 4) | (((r5 >> s3) & 1U) << 5)
-                | (((r6 >> s3) & 1U) << 6) | (((r7 >> s3) & 1U) << 7);
-        return c0 | (c1 << 8) | (c2 << 16) | (c3 << 24);
-    }
-
-    // 4-byte parallel SM4 S-box (tau)
+    // 4-byte parallel SM4 S-box (1 word) via Transpose8x8
+    [AlwaysInline]
     [NoAlloc]
     static uint Sm4Tau(uint a) {
-        uint b0 = ExtractNibble(a, 0);
-        uint b1 = ExtractNibble(a, 1);
-        uint b2 = ExtractNibble(a, 2);
-        uint b3 = ExtractNibble(a, 3);
-        uint b4 = ExtractNibble(a, 4);
-        uint b5 = ExtractNibble(a, 5);
-        uint b6 = ExtractNibble(a, 6);
-        uint b7 = ExtractNibble(a, 7);
-        Sm4SboxBitslice(ref b0, ref b1, ref b2, ref b3, ref b4, ref b5, ref b6, ref b7, 15U);
-        return RepackWord(b0, b1, b2, b3, b4, b5, b6, b7, 0);
+        ulong u = Transpose8x8((ulong)a);
+        uint uLo = (uint)u;
+        uint uHi = (uint)(u >> 32);
+        uint b0 = uLo;
+        uint b1 = uLo >> 8;
+        uint b2 = uLo >> 16;
+        uint b3 = uLo >> 24;
+        uint b4 = uHi;
+        uint b5 = uHi >> 8;
+        uint b6 = uHi >> 16;
+        uint b7 = uHi >> 24;
+        Sm4SboxBitslice(ref b0, ref b1, ref b2, ref b3, ref b4, ref b5, ref b6, ref b7, 0x0FU);
+        uint vLo = (b0 & 0xFU) | ((b1 & 0xFU) << 8) | ((b2 & 0xFU) << 16) | ((b3 & 0xFU) << 24);
+        uint vHi = (b4 & 0xFU) | ((b5 & 0xFU) << 8) | ((b6 & 0xFU) << 16) | ((b7 & 0xFU) << 24);
+        return (uint)Transpose8x8((ulong)vLo | ((ulong)vHi << 32));
     }
 
-    // 16-byte parallel SM4 S-box (4 independent words simultaneously)
+    // 16-byte parallel SM4 S-box (4 independent words simultaneously) via Transpose8x8
+    [AlwaysInline]
     [NoAlloc]
     static void Sm4Tau4(ref uint a0, ref uint a1, ref uint a2, ref uint a3) {
-        uint b0 = ExtractNibble(a0, 0) | (ExtractNibble(a1, 0) << 4)
-                | (ExtractNibble(a2, 0) << 8) | (ExtractNibble(a3, 0) << 12);
-        uint b1 = ExtractNibble(a0, 1) | (ExtractNibble(a1, 1) << 4)
-                | (ExtractNibble(a2, 1) << 8) | (ExtractNibble(a3, 1) << 12);
-        uint b2 = ExtractNibble(a0, 2) | (ExtractNibble(a1, 2) << 4)
-                | (ExtractNibble(a2, 2) << 8) | (ExtractNibble(a3, 2) << 12);
-        uint b3 = ExtractNibble(a0, 3) | (ExtractNibble(a1, 3) << 4)
-                | (ExtractNibble(a2, 3) << 8) | (ExtractNibble(a3, 3) << 12);
-        uint b4 = ExtractNibble(a0, 4) | (ExtractNibble(a1, 4) << 4)
-                | (ExtractNibble(a2, 4) << 8) | (ExtractNibble(a3, 4) << 12);
-        uint b5 = ExtractNibble(a0, 5) | (ExtractNibble(a1, 5) << 4)
-                | (ExtractNibble(a2, 5) << 8) | (ExtractNibble(a3, 5) << 12);
-        uint b6 = ExtractNibble(a0, 6) | (ExtractNibble(a1, 6) << 4)
-                | (ExtractNibble(a2, 6) << 8) | (ExtractNibble(a3, 6) << 12);
-        uint b7 = ExtractNibble(a0, 7) | (ExtractNibble(a1, 7) << 4)
-                | (ExtractNibble(a2, 7) << 8) | (ExtractNibble(a3, 7) << 12);
+        ulong u0 = Transpose8x8((ulong)a0 | ((ulong)a1 << 32));
+        ulong u1 = Transpose8x8((ulong)a2 | ((ulong)a3 << 32));
+        uint u0l = (uint)u0; uint u0h = (uint)(u0 >> 32);
+        uint u1l = (uint)u1; uint u1h = (uint)(u1 >> 32);
+
+        uint b0 = (u0l & 0xFFU) | ((u1l & 0xFFU) << 8);
+        uint b1 = ((u0l >> 8) & 0xFFU) | (u1l & 0xFF00U);
+        uint b2 = ((u0l >> 16) & 0xFFU) | ((u1l >> 8) & 0xFF00U);
+        uint b3 = (u0l >> 24) | ((u1l >> 16) & 0xFF00U);
+        uint b4 = (u0h & 0xFFU) | ((u1h & 0xFFU) << 8);
+        uint b5 = ((u0h >> 8) & 0xFFU) | (u1h & 0xFF00U);
+        uint b6 = ((u0h >> 16) & 0xFFU) | ((u1h >> 8) & 0xFF00U);
+        uint b7 = (u0h >> 24) | ((u1h >> 16) & 0xFF00U);
 
         Sm4SboxBitslice(ref b0, ref b1, ref b2, ref b3, ref b4, ref b5, ref b6, ref b7, 0xFFFFU);
 
-        a0 = RepackWord(b0, b1, b2, b3, b4, b5, b6, b7, 0);
-        a1 = RepackWord(b0, b1, b2, b3, b4, b5, b6, b7, 4);
-        a2 = RepackWord(b0, b1, b2, b3, b4, b5, b6, b7, 8);
-        a3 = RepackWord(b0, b1, b2, b3, b4, b5, b6, b7, 12);
+        uint v0l = (b0 & 0xFFU) | ((b1 & 0xFFU) << 8) | ((b2 & 0xFFU) << 16) | (b3 << 24);
+        uint v0h = (b4 & 0xFFU) | ((b5 & 0xFFU) << 8) | ((b6 & 0xFFU) << 16) | (b7 << 24);
+        ulong r01 = Transpose8x8((ulong)v0l | ((ulong)v0h << 32));
+        a0 = (uint)r01;
+        a1 = (uint)(r01 >> 32);
+
+        uint v1l = ((b0 >> 8) & 0xFFU) | (b1 & 0xFF00U) | ((b2 & 0xFF00U) << 8) | ((b3 & 0xFF00U) << 16);
+        uint v1h = ((b4 >> 8) & 0xFFU) | (b5 & 0xFF00U) | ((b6 & 0xFF00U) << 8) | ((b7 & 0xFF00U) << 16);
+        ulong r23 = Transpose8x8((ulong)v1l | ((ulong)v1h << 32));
+        a2 = (uint)r23;
+        a3 = (uint)(r23 >> 32);
     }
 
-    // Linear diffusion L(B) for encryption/decryption
+    [AlwaysInline]
+    [NoAlloc]
+    static void Pack8WordsToPlanes32(uint t0, uint t1, uint t2, uint t3,
+                                     uint t4, uint t5, uint t6, uint t7,
+                                     out uint b0, out uint b1, out uint b2, out uint b3,
+                                     out uint b4, out uint b5, out uint b6, out uint b7) {
+        ulong u0 = Transpose8x8((ulong)t0 | ((ulong)t1 << 32));
+        ulong u1 = Transpose8x8((ulong)t2 | ((ulong)t3 << 32));
+        ulong u2 = Transpose8x8((ulong)t4 | ((ulong)t5 << 32));
+        ulong u3 = Transpose8x8((ulong)t6 | ((ulong)t7 << 32));
+
+        uint u0l = (uint)u0; uint u1l = (uint)u1; uint u2l = (uint)u2; uint u3l = (uint)u3;
+        uint u0h = (uint)(u0 >> 32); uint u1h = (uint)(u1 >> 32); uint u2h = (uint)(u2 >> 32); uint u3h = (uint)(u3 >> 32);
+
+        b0 = (u0l & 0xFFU) | ((u1l & 0xFFU) << 8) | ((u2l & 0xFFU) << 16) | (u3l << 24);
+        b1 = ((u0l >> 8) & 0xFFU) | (u1l & 0xFF00U) | ((u2l & 0xFF00U) << 8) | ((u3l & 0xFF00U) << 16);
+        b2 = ((u0l >> 16) & 0xFFU) | ((u1l >> 8) & 0xFF00U) | (u2l & 0xFF0000U) | ((u3l & 0xFF0000U) << 8);
+        b3 = (u0l >> 24) | ((u1l >> 16) & 0xFF00U) | ((u2l >> 8) & 0xFF0000U) | (u3l & 0xFF000000U);
+
+        b4 = (u0h & 0xFFU) | ((u1h & 0xFFU) << 8) | ((u2h & 0xFFU) << 16) | (u3h << 24);
+        b5 = ((u0h >> 8) & 0xFFU) | (u1h & 0xFF00U) | ((u2h & 0xFF00U) << 8) | ((u3h & 0xFF00U) << 16);
+        b6 = ((u0h >> 16) & 0xFFU) | ((u1h >> 8) & 0xFF00U) | (u2h & 0xFF0000U) | ((u3h & 0xFF0000U) << 8);
+        b7 = (u0h >> 24) | ((u1h >> 16) & 0xFF00U) | ((u2h >> 8) & 0xFF0000U) | (u3h & 0xFF000000U);
+    }
+
+    [AlwaysInline]
+    [NoAlloc]
+    static void UnpackPlanes32To8Words(uint b0, uint b1, uint b2, uint b3,
+                                       uint b4, uint b5, uint b6, uint b7,
+                                       out uint t0, out uint t1, out uint t2, out uint t3,
+                                       out uint t4, out uint t5, out uint t6, out uint t7) {
+        uint v0l = (b0 & 0xFFU) | ((b1 & 0xFFU) << 8) | ((b2 & 0xFFU) << 16) | (b3 << 24);
+        uint v0h = (b4 & 0xFFU) | ((b5 & 0xFFU) << 8) | ((b6 & 0xFFU) << 16) | (b7 << 24);
+        ulong r01 = Transpose8x8((ulong)v0l | ((ulong)v0h << 32));
+        t0 = (uint)r01; t1 = (uint)(r01 >> 32);
+
+        uint v1l = ((b0 >> 8) & 0xFFU) | (b1 & 0xFF00U) | ((b2 & 0xFF00U) << 8) | ((b3 & 0xFF00U) << 16);
+        uint v1h = ((b4 >> 8) & 0xFFU) | (b5 & 0xFF00U) | ((b6 & 0xFF00U) << 8) | ((b7 & 0xFF00U) << 16);
+        ulong r23 = Transpose8x8((ulong)v1l | ((ulong)v1h << 32));
+        t2 = (uint)r23; t3 = (uint)(r23 >> 32);
+
+        uint v2l = ((b0 >> 16) & 0xFFU) | ((b1 >> 8) & 0xFF00U) | (b2 & 0xFF0000U) | ((b3 & 0xFF0000U) << 8);
+        uint v2h = ((b4 >> 16) & 0xFFU) | ((b5 >> 8) & 0xFF00U) | (b6 & 0xFF0000U) | ((b7 & 0xFF0000U) << 8);
+        ulong r45 = Transpose8x8((ulong)v2l | ((ulong)v2h << 32));
+        t4 = (uint)r45; t5 = (uint)(r45 >> 32);
+
+        uint v3l = (b0 >> 24) | ((b1 >> 16) & 0xFF00U) | ((b2 >> 8) & 0xFF0000U) | (b3 & 0xFF000000U);
+        uint v3h = (b4 >> 24) | ((b5 >> 16) & 0xFF00U) | ((b6 >> 8) & 0xFF0000U) | (b7 & 0xFF000000U);
+        ulong r67 = Transpose8x8((ulong)v3l | ((ulong)v3h << 32));
+        t6 = (uint)r67; t7 = (uint)(r67 >> 32);
+    }
+
+    // 32-byte parallel SM4 S-box (8 independent words = 8 blocks simultaneously in full 32-bit lanes)
+    [AlwaysInline]
+    [NoAlloc]
+    static void Sm4Tau8(ref uint t0, ref uint t1, ref uint t2, ref uint t3,
+                        ref uint t4, ref uint t5, ref uint t6, ref uint t7) {
+        uint b0; uint b1; uint b2; uint b3; uint b4; uint b5; uint b6; uint b7;
+        Pack8WordsToPlanes32(t0, t1, t2, t3, t4, t5, t6, t7,
+                             out b0, out b1, out b2, out b3, out b4, out b5, out b6, out b7);
+        Sm4SboxBitslice(ref b0, ref b1, ref b2, ref b3, ref b4, ref b5, ref b6, ref b7, 0xFFFFFFFFU);
+        UnpackPlanes32To8Words(b0, b1, b2, b3, b4, b5, b6, b7,
+                               out t0, out t1, out t2, out t3, out t4, out t5, out t6, out t7);
+    }
+
+    // 64-byte parallel SM4 S-box (16 independent words = 16 blocks simultaneously in full 64-bit lanes!)
+    [AlwaysInline]
+    [NoAlloc]
+    static void Sm4Tau16(ref uint t0,  ref uint t1,  ref uint t2,  ref uint t3,
+                         ref uint t4,  ref uint t5,  ref uint t6,  ref uint t7,
+                         ref uint t8,  ref uint t9,  ref uint t10, ref uint t11,
+                         ref uint t12, ref uint t13, ref uint t14, ref uint t15) {
+        uint l0; uint l1; uint l2; uint l3; uint l4; uint l5; uint l6; uint l7;
+        uint h0; uint h1; uint h2; uint h3; uint h4; uint h5; uint h6; uint h7;
+        Pack8WordsToPlanes32(t0, t1, t2, t3, t4, t5, t6, t7,
+                             out l0, out l1, out l2, out l3, out l4, out l5, out l6, out l7);
+        Pack8WordsToPlanes32(t8, t9, t10, t11, t12, t13, t14, t15,
+                             out h0, out h1, out h2, out h3, out h4, out h5, out h6, out h7);
+        ulong b0 = (ulong)l0 | ((ulong)h0 << 32);
+        ulong b1 = (ulong)l1 | ((ulong)h1 << 32);
+        ulong b2 = (ulong)l2 | ((ulong)h2 << 32);
+        ulong b3 = (ulong)l3 | ((ulong)h3 << 32);
+        ulong b4 = (ulong)l4 | ((ulong)h4 << 32);
+        ulong b5 = (ulong)l5 | ((ulong)h5 << 32);
+        ulong b6 = (ulong)l6 | ((ulong)h6 << 32);
+        ulong b7 = (ulong)l7 | ((ulong)h7 << 32);
+        Sm4SboxBitslice64(ref b0, ref b1, ref b2, ref b3, ref b4, ref b5, ref b6, ref b7);
+        UnpackPlanes32To8Words((uint)b0, (uint)b1, (uint)b2, (uint)b3,
+                               (uint)b4, (uint)b5, (uint)b6, (uint)b7,
+                               out t0, out t1, out t2, out t3, out t4, out t5, out t6, out t7);
+        UnpackPlanes32To8Words((uint)(b0 >> 32), (uint)(b1 >> 32), (uint)(b2 >> 32), (uint)(b3 >> 32),
+                               (uint)(b4 >> 32), (uint)(b5 >> 32), (uint)(b6 >> 32), (uint)(b7 >> 32),
+                               out t8, out t9, out t10, out t11, out t12, out t13, out t14, out t15);
+    }
+
+    [AlwaysInline]
     [NoAlloc]
     static uint Sm4L(uint b) {
         return b ^ Rotl32(b, 2) ^ Rotl32(b, 10) ^ Rotl32(b, 18) ^ Rotl32(b, 24);
     }
 
-    // Linear diffusion L'(B) for key schedule
+    [AlwaysInline]
     [NoAlloc]
     static uint Sm4Lp(uint b) {
         return b ^ Rotl32(b, 13) ^ Rotl32(b, 23);
@@ -229,22 +459,26 @@ public static class HwSm4 {
 
     [NoAlloc]
     static void Sm4SetKey(nint rkPtr, nint keyPtr) {
-        Sm4K36 kBuf = new Sm4K36();
-        nint k = NativeMemory.AddressOf(ref kBuf);
-
-        NativeMemory.AsRef<uint>(k) = Load32Be(keyPtr) ^ FK0;
-        NativeMemory.AsRef<uint>(k + (nint)4) = Load32Be(keyPtr + (nint)4) ^ FK1;
-        NativeMemory.AsRef<uint>(k + (nint)8) = Load32Be(keyPtr + (nint)8) ^ FK2;
-        NativeMemory.AsRef<uint>(k + (nint)12) = Load32Be(keyPtr + (nint)12) ^ FK3;
+        uint k0 = Load32Be(keyPtr) ^ FK0;
+        uint k1 = Load32Be(keyPtr + (nint)4) ^ FK1;
+        uint k2 = Load32Be(keyPtr + (nint)8) ^ FK2;
+        uint k3 = Load32Be(keyPtr + (nint)12) ^ FK3;
 
         for (int i = 0; i < 32; i++) {
-            uint k0 = NativeMemory.AsRef<uint>(k + (nint)((long)i * 4L));
-            uint k1 = NativeMemory.AsRef<uint>(k + (nint)((long)(i + 1) * 4L));
-            uint k2 = NativeMemory.AsRef<uint>(k + (nint)((long)(i + 2) * 4L));
-            uint k3 = NativeMemory.AsRef<uint>(k + (nint)((long)(i + 3) * 4L));
             uint rki = k0 ^ Sm4Lp(Sm4Tau(k1 ^ k2 ^ k3 ^ Sm4Ck(i)));
-            NativeMemory.AsRef<uint>(k + (nint)((long)(i + 4) * 4L)) = rki;
             NativeMemory.AsRef<uint>(rkPtr + (nint)((long)i * 4L)) = rki;
+            k0 = k1;
+            k1 = k2;
+            k2 = k3;
+            k3 = rki;
+        }
+    }
+
+    [NoAlloc]
+    static void Sm4ReverseKey(nint rkDecPtr, nint rkEncPtr) {
+        for (int i = 0; i < 32; i++) {
+            NativeMemory.AsRef<uint>(rkDecPtr + (nint)((long)i * 4L)) =
+                NativeMemory.AsRef<uint>(rkEncPtr + (nint)((long)(31 - i) * 4L));
         }
     }
 
@@ -270,10 +504,10 @@ public static class HwSm4 {
         Store32Be(out16 + (nint)12, x0);
     }
 
-    // 4-block parallel SM4 ECB block transform (shares 16-byte bitsliced S-box)
+    // 4-block parallel SM4 block transform (64 bytes)
     [NoAlloc]
     static void Sm4Crypt4Blocks(nint rkPtr, nint in64, nint out64) {
-        uint a0 = Load32Be(in64);          uint a1 = Load32Be(in64 + (nint)4);
+        uint a0 = Load32Be(in64);            uint a1 = Load32Be(in64 + (nint)4);
         uint a2 = Load32Be(in64 + (nint)8);  uint a3 = Load32Be(in64 + (nint)12);
         uint b0 = Load32Be(in64 + (nint)16); uint b1 = Load32Be(in64 + (nint)20);
         uint b2 = Load32Be(in64 + (nint)24); uint b3 = Load32Be(in64 + (nint)28);
@@ -299,7 +533,7 @@ public static class HwSm4 {
             d0 = d1; d1 = d2; d2 = d3; d3 = nd;
         }
 
-        Store32Be(out64, a3);          Store32Be(out64 + (nint)4, a2);
+        Store32Be(out64, a3);            Store32Be(out64 + (nint)4, a2);
         Store32Be(out64 + (nint)8, a1);  Store32Be(out64 + (nint)12, a0);
         Store32Be(out64 + (nint)16, b3); Store32Be(out64 + (nint)20, b2);
         Store32Be(out64 + (nint)24, b1); Store32Be(out64 + (nint)28, b0);
@@ -309,7 +543,166 @@ public static class HwSm4 {
         Store32Be(out64 + (nint)56, d1); Store32Be(out64 + (nint)60, d0);
     }
 
-    // ---- Public SM4 exports ----
+    // 8-block parallel SM4 block transform (128 bytes in full 32-bit SWAR lanes)
+    [NoAlloc]
+    static void Sm4Crypt8Blocks(nint rkPtr, nint in128, nint out128) {
+        uint a0 = Load32Be(in128);             uint a1 = Load32Be(in128 + (nint)4);
+        uint a2 = Load32Be(in128 + (nint)8);   uint a3 = Load32Be(in128 + (nint)12);
+        uint b0 = Load32Be(in128 + (nint)16);  uint b1 = Load32Be(in128 + (nint)20);
+        uint b2 = Load32Be(in128 + (nint)24);  uint b3 = Load32Be(in128 + (nint)28);
+        uint c0 = Load32Be(in128 + (nint)32);  uint c1 = Load32Be(in128 + (nint)36);
+        uint c2 = Load32Be(in128 + (nint)40);  uint c3 = Load32Be(in128 + (nint)44);
+        uint d0 = Load32Be(in128 + (nint)48);  uint d1 = Load32Be(in128 + (nint)52);
+        uint d2 = Load32Be(in128 + (nint)56);  uint d3 = Load32Be(in128 + (nint)60);
+        uint e0 = Load32Be(in128 + (nint)64);  uint e1 = Load32Be(in128 + (nint)68);
+        uint e2 = Load32Be(in128 + (nint)72);  uint e3 = Load32Be(in128 + (nint)76);
+        uint f0 = Load32Be(in128 + (nint)80);  uint f1 = Load32Be(in128 + (nint)84);
+        uint f2 = Load32Be(in128 + (nint)88);  uint f3 = Load32Be(in128 + (nint)92);
+        uint g0 = Load32Be(in128 + (nint)96);  uint g1 = Load32Be(in128 + (nint)100);
+        uint g2 = Load32Be(in128 + (nint)104); uint g3 = Load32Be(in128 + (nint)108);
+        uint h0 = Load32Be(in128 + (nint)112); uint h1 = Load32Be(in128 + (nint)116);
+        uint h2 = Load32Be(in128 + (nint)120); uint h3 = Load32Be(in128 + (nint)124);
+
+        for (int i = 0; i < 32; i++) {
+            uint rki = NativeMemory.AsRef<uint>(rkPtr + (nint)((long)i * 4L));
+            uint t0 = a1 ^ a2 ^ a3 ^ rki;
+            uint t1 = b1 ^ b2 ^ b3 ^ rki;
+            uint t2 = c1 ^ c2 ^ c3 ^ rki;
+            uint t3 = d1 ^ d2 ^ d3 ^ rki;
+            uint t4 = e1 ^ e2 ^ e3 ^ rki;
+            uint t5 = f1 ^ f2 ^ f3 ^ rki;
+            uint t6 = g1 ^ g2 ^ g3 ^ rki;
+            uint t7 = h1 ^ h2 ^ h3 ^ rki;
+            Sm4Tau8(ref t0, ref t1, ref t2, ref t3, ref t4, ref t5, ref t6, ref t7);
+            uint na = a0 ^ Sm4L(t0); a0 = a1; a1 = a2; a2 = a3; a3 = na;
+            uint nb = b0 ^ Sm4L(t1); b0 = b1; b1 = b2; b2 = b3; b3 = nb;
+            uint nc = c0 ^ Sm4L(t2); c0 = c1; c1 = c2; c2 = c3; c3 = nc;
+            uint nd = d0 ^ Sm4L(t3); d0 = d1; d1 = d2; d2 = d3; d3 = nd;
+            uint ne = e0 ^ Sm4L(t4); e0 = e1; e1 = e2; e2 = e3; e3 = ne;
+            uint nf = f0 ^ Sm4L(t5); f0 = f1; f1 = f2; f2 = f3; f3 = nf;
+            uint ng = g0 ^ Sm4L(t6); g0 = g1; g1 = g2; g2 = g3; g3 = ng;
+            uint nh = h0 ^ Sm4L(t7); h0 = h1; h1 = h2; h2 = h3; h3 = nh;
+        }
+
+        Store32Be(out128, a3);             Store32Be(out128 + (nint)4, a2);
+        Store32Be(out128 + (nint)8, a1);   Store32Be(out128 + (nint)12, a0);
+        Store32Be(out128 + (nint)16, b3);  Store32Be(out128 + (nint)20, b2);
+        Store32Be(out128 + (nint)24, b1);  Store32Be(out128 + (nint)28, b0);
+        Store32Be(out128 + (nint)32, c3);  Store32Be(out128 + (nint)36, c2);
+        Store32Be(out128 + (nint)40, c1);  Store32Be(out128 + (nint)44, c0);
+        Store32Be(out128 + (nint)48, d3);  Store32Be(out128 + (nint)52, d2);
+        Store32Be(out128 + (nint)56, d1);  Store32Be(out128 + (nint)60, d0);
+        Store32Be(out128 + (nint)64, e3);  Store32Be(out128 + (nint)68, e2);
+        Store32Be(out128 + (nint)72, e1);  Store32Be(out128 + (nint)76, e0);
+        Store32Be(out128 + (nint)80, f3);  Store32Be(out128 + (nint)84, f2);
+        Store32Be(out128 + (nint)88, f1);  Store32Be(out128 + (nint)92, f0);
+        Store32Be(out128 + (nint)96, g3);  Store32Be(out128 + (nint)100, g2);
+        Store32Be(out128 + (nint)104, g1); Store32Be(out128 + (nint)108, g0);
+        Store32Be(out128 + (nint)112, h3); Store32Be(out128 + (nint)116, h2);
+        Store32Be(out128 + (nint)120, h1); Store32Be(out128 + (nint)124, h0);
+    }
+
+    // 16-block parallel SM4 block transform (256 bytes in full 64-bit SWAR lanes)
+    [NoAlloc]
+    static void Sm4Crypt16Blocks(nint rkPtr, nint in256, nint out256) {
+        uint a0 = Load32Be(in256);             uint a1 = Load32Be(in256 + (nint)4);
+        uint a2 = Load32Be(in256 + (nint)8);   uint a3 = Load32Be(in256 + (nint)12);
+        uint b0 = Load32Be(in256 + (nint)16);  uint b1 = Load32Be(in256 + (nint)20);
+        uint b2 = Load32Be(in256 + (nint)24);  uint b3 = Load32Be(in256 + (nint)28);
+        uint c0 = Load32Be(in256 + (nint)32);  uint c1 = Load32Be(in256 + (nint)36);
+        uint c2 = Load32Be(in256 + (nint)40);  uint c3 = Load32Be(in256 + (nint)44);
+        uint d0 = Load32Be(in256 + (nint)48);  uint d1 = Load32Be(in256 + (nint)52);
+        uint d2 = Load32Be(in256 + (nint)56);  uint d3 = Load32Be(in256 + (nint)60);
+        uint e0 = Load32Be(in256 + (nint)64);  uint e1 = Load32Be(in256 + (nint)68);
+        uint e2 = Load32Be(in256 + (nint)72);  uint e3 = Load32Be(in256 + (nint)76);
+        uint f0 = Load32Be(in256 + (nint)80);  uint f1 = Load32Be(in256 + (nint)84);
+        uint f2 = Load32Be(in256 + (nint)88);  uint f3 = Load32Be(in256 + (nint)92);
+        uint g0 = Load32Be(in256 + (nint)96);  uint g1 = Load32Be(in256 + (nint)100);
+        uint g2 = Load32Be(in256 + (nint)104); uint g3 = Load32Be(in256 + (nint)108);
+        uint h0 = Load32Be(in256 + (nint)112); uint h1 = Load32Be(in256 + (nint)116);
+        uint h2 = Load32Be(in256 + (nint)120); uint h3 = Load32Be(in256 + (nint)124);
+        uint i0 = Load32Be(in256 + (nint)128); uint i1 = Load32Be(in256 + (nint)132);
+        uint i2 = Load32Be(in256 + (nint)136); uint i3 = Load32Be(in256 + (nint)140);
+        uint j0 = Load32Be(in256 + (nint)144); uint j1 = Load32Be(in256 + (nint)148);
+        uint j2 = Load32Be(in256 + (nint)152); uint j3 = Load32Be(in256 + (nint)156);
+        uint k0 = Load32Be(in256 + (nint)160); uint k1 = Load32Be(in256 + (nint)164);
+        uint k2 = Load32Be(in256 + (nint)168); uint k3 = Load32Be(in256 + (nint)172);
+        uint l0 = Load32Be(in256 + (nint)176); uint l1 = Load32Be(in256 + (nint)180);
+        uint l2 = Load32Be(in256 + (nint)184); uint l3 = Load32Be(in256 + (nint)188);
+        uint m0 = Load32Be(in256 + (nint)192); uint m1 = Load32Be(in256 + (nint)196);
+        uint m2 = Load32Be(in256 + (nint)200); uint m3 = Load32Be(in256 + (nint)204);
+        uint n0 = Load32Be(in256 + (nint)208); uint n1 = Load32Be(in256 + (nint)212);
+        uint n2 = Load32Be(in256 + (nint)216); uint n3 = Load32Be(in256 + (nint)220);
+        uint o0 = Load32Be(in256 + (nint)224); uint o1 = Load32Be(in256 + (nint)228);
+        uint o2 = Load32Be(in256 + (nint)232); uint o3 = Load32Be(in256 + (nint)236);
+        uint p0 = Load32Be(in256 + (nint)240); uint p1 = Load32Be(in256 + (nint)244);
+        uint p2 = Load32Be(in256 + (nint)248); uint p3 = Load32Be(in256 + (nint)252);
+
+        for (int r = 0; r < 32; r++) {
+            uint rki = NativeMemory.AsRef<uint>(rkPtr + (nint)((long)r * 4L));
+            uint t0  = a1 ^ a2 ^ a3 ^ rki; uint t1  = b1 ^ b2 ^ b3 ^ rki;
+            uint t2  = c1 ^ c2 ^ c3 ^ rki; uint t3  = d1 ^ d2 ^ d3 ^ rki;
+            uint t4  = e1 ^ e2 ^ e3 ^ rki; uint t5  = f1 ^ f2 ^ f3 ^ rki;
+            uint t6  = g1 ^ g2 ^ g3 ^ rki; uint t7  = h1 ^ h2 ^ h3 ^ rki;
+            uint t8  = i1 ^ i2 ^ i3 ^ rki; uint t9  = j1 ^ j2 ^ j3 ^ rki;
+            uint t10 = k1 ^ k2 ^ k3 ^ rki; uint t11 = l1 ^ l2 ^ l3 ^ rki;
+            uint t12 = m1 ^ m2 ^ m3 ^ rki; uint t13 = n1 ^ n2 ^ n3 ^ rki;
+            uint t14 = o1 ^ o2 ^ o3 ^ rki; uint t15 = p1 ^ p2 ^ p3 ^ rki;
+            Sm4Tau16(ref t0, ref t1, ref t2, ref t3, ref t4, ref t5, ref t6, ref t7,
+                     ref t8, ref t9, ref t10, ref t11, ref t12, ref t13, ref t14, ref t15);
+            uint na = a0 ^ Sm4L(t0);  a0 = a1; a1 = a2; a2 = a3; a3 = na;
+            uint nb = b0 ^ Sm4L(t1);  b0 = b1; b1 = b2; b2 = b3; b3 = nb;
+            uint nc = c0 ^ Sm4L(t2);  c0 = c1; c1 = c2; c2 = c3; c3 = nc;
+            uint nd = d0 ^ Sm4L(t3);  d0 = d1; d1 = d2; d2 = d3; d3 = nd;
+            uint ne = e0 ^ Sm4L(t4);  e0 = e1; e1 = e2; e2 = e3; e3 = ne;
+            uint nf = f0 ^ Sm4L(t5);  f0 = f1; f1 = f2; f2 = f3; f3 = nf;
+            uint ng = g0 ^ Sm4L(t6);  g0 = g1; g1 = g2; g2 = g3; g3 = ng;
+            uint nh = h0 ^ Sm4L(t7);  h0 = h1; h1 = h2; h2 = h3; h3 = nh;
+            uint ni = i0 ^ Sm4L(t8);  i0 = i1; i1 = i2; i2 = i3; i3 = ni;
+            uint nj = j0 ^ Sm4L(t9);  j0 = j1; j1 = j2; j2 = j3; j3 = nj;
+            uint nk = k0 ^ Sm4L(t10); k0 = k1; k1 = k2; k2 = k3; k3 = nk;
+            uint nl = l0 ^ Sm4L(t11); l0 = l1; l1 = l2; l2 = l3; l3 = nl;
+            uint nm = m0 ^ Sm4L(t12); m0 = m1; m1 = m2; m2 = m3; m3 = nm;
+            uint nn = n0 ^ Sm4L(t13); n0 = n1; n1 = n2; n2 = n3; n3 = nn;
+            uint no = o0 ^ Sm4L(t14); o0 = o1; o1 = o2; o2 = o3; o3 = no;
+            uint np = p0 ^ Sm4L(t15); p0 = p1; p1 = p2; p2 = p3; p3 = np;
+        }
+
+        Store32Be(out256, a3);             Store32Be(out256 + (nint)4, a2);
+        Store32Be(out256 + (nint)8, a1);   Store32Be(out256 + (nint)12, a0);
+        Store32Be(out256 + (nint)16, b3);  Store32Be(out256 + (nint)20, b2);
+        Store32Be(out256 + (nint)24, b1);  Store32Be(out256 + (nint)28, b0);
+        Store32Be(out256 + (nint)32, c3);  Store32Be(out256 + (nint)36, c2);
+        Store32Be(out256 + (nint)40, c1);  Store32Be(out256 + (nint)44, c0);
+        Store32Be(out256 + (nint)48, d3);  Store32Be(out256 + (nint)52, d2);
+        Store32Be(out256 + (nint)56, d1);  Store32Be(out256 + (nint)60, d0);
+        Store32Be(out256 + (nint)64, e3);  Store32Be(out256 + (nint)68, e2);
+        Store32Be(out256 + (nint)72, e1);  Store32Be(out256 + (nint)76, e0);
+        Store32Be(out256 + (nint)80, f3);  Store32Be(out256 + (nint)84, f2);
+        Store32Be(out256 + (nint)88, f1);  Store32Be(out256 + (nint)92, f0);
+        Store32Be(out256 + (nint)96, g3);  Store32Be(out256 + (nint)100, g2);
+        Store32Be(out256 + (nint)104, g1); Store32Be(out256 + (nint)108, g0);
+        Store32Be(out256 + (nint)112, h3); Store32Be(out256 + (nint)116, h2);
+        Store32Be(out256 + (nint)120, h1); Store32Be(out256 + (nint)124, h0);
+        Store32Be(out256 + (nint)128, i3); Store32Be(out256 + (nint)132, i2);
+        Store32Be(out256 + (nint)136, i1); Store32Be(out256 + (nint)140, i0);
+        Store32Be(out256 + (nint)144, j3); Store32Be(out256 + (nint)148, j2);
+        Store32Be(out256 + (nint)152, j1); Store32Be(out256 + (nint)156, j0);
+        Store32Be(out256 + (nint)160, k3); Store32Be(out256 + (nint)164, k2);
+        Store32Be(out256 + (nint)168, k1); Store32Be(out256 + (nint)172, k0);
+        Store32Be(out256 + (nint)176, l3); Store32Be(out256 + (nint)180, l2);
+        Store32Be(out256 + (nint)184, l1); Store32Be(out256 + (nint)188, l0);
+        Store32Be(out256 + (nint)192, m3); Store32Be(out256 + (nint)196, m2);
+        Store32Be(out256 + (nint)200, m1); Store32Be(out256 + (nint)204, m0);
+        Store32Be(out256 + (nint)208, n3); Store32Be(out256 + (nint)212, n2);
+        Store32Be(out256 + (nint)216, n1); Store32Be(out256 + (nint)220, n0);
+        Store32Be(out256 + (nint)224, o3); Store32Be(out256 + (nint)228, o2);
+        Store32Be(out256 + (nint)232, o1); Store32Be(out256 + (nint)236, o0);
+        Store32Be(out256 + (nint)240, p3); Store32Be(out256 + (nint)244, p2);
+        Store32Be(out256 + (nint)248, p1); Store32Be(out256 + (nint)252, p0);
+    }
+
+    // ---- Public SM4 ECB & Iterative KAT helpers ----
 
     public static long HwSm4EcbBlock(nint key, nint in16, nint out16) {
         if (key == (nint)0 || in16 == (nint)0 || out16 == (nint)0) {
@@ -329,14 +722,153 @@ public static class HwSm4 {
         Sm4Rk32 rkBuf = new Sm4Rk32();
         nint rk = NativeMemory.AddressOf(ref rkBuf);
         Sm4SetKey(rk, key);
-        Sm4Block16 curBuf = new Sm4Block16();
-        nint cur = NativeMemory.AddressOf(ref curBuf);
-        Copy16(cur, in16);
+        uint x0 = Load32Be(in16);
+        uint x1 = Load32Be(in16 + (nint)4);
+        uint x2 = Load32Be(in16 + (nint)8);
+        uint x3 = Load32Be(in16 + (nint)12);
         for (long r = 0L; r < rounds; r++) {
-            Sm4CryptBlock(rk, cur, cur);
+            for (int i = 0; i < 32; i++) {
+                uint rki = NativeMemory.AsRef<uint>(rk + (nint)((long)i * 4L));
+                uint nx = x0 ^ Sm4L(Sm4Tau(x1 ^ x2 ^ x3 ^ rki));
+                x0 = x1; x1 = x2; x2 = x3; x3 = nx;
+            }
+            uint t0 = x3; uint t1 = x2; uint t2 = x1; uint t3 = x0;
+            x0 = t0; x1 = t1; x2 = t2; x3 = t3;
         }
-        Copy16(out16, cur);
+        Store32Be(out16, x0);
+        Store32Be(out16 + (nint)4, x1);
+        Store32Be(out16 + (nint)8, x2);
+        Store32Be(out16 + (nint)12, x3);
         return 0L;
+    }
+
+    [Export("zan_hw_sm4_ecb_crypt")]
+    public static long HwSm4EcbCrypt(nint inPtr, long len, nint key, long enc, nint outPtr) {
+        if (len < 0L || (len & 15L) != 0L || key == (nint)0) {
+            return -1L;
+        }
+        if (len == 0L) { return 0L; }
+        if (inPtr == (nint)0 || outPtr == (nint)0) { return -1L; }
+
+        Sm4Rk32 rkEncBuf = new Sm4Rk32();
+        Sm4Rk32 rkUseBuf = new Sm4Rk32();
+        nint rkEnc = NativeMemory.AddressOf(ref rkEncBuf);
+        nint rk = rkEnc;
+        Sm4SetKey(rkEnc, key);
+        if (enc == 0L) {
+            rk = NativeMemory.AddressOf(ref rkUseBuf);
+            Sm4ReverseKey(rk, rkEnc);
+        }
+
+        long off = 0L;
+        while (off + 256L <= len) {
+            Sm4Crypt16Blocks(rk, inPtr + (nint)off, outPtr + (nint)off);
+            off += 256L;
+        }
+        if (off + 128L <= len) {
+            Sm4Crypt8Blocks(rk, inPtr + (nint)off, outPtr + (nint)off);
+            off += 128L;
+        }
+        while (off + 64L <= len) {
+            Sm4Crypt4Blocks(rk, inPtr + (nint)off, outPtr + (nint)off);
+            off += 64L;
+        }
+        while (off < len) {
+            Sm4CryptBlock(rk, inPtr + (nint)off, outPtr + (nint)off);
+            off += 16L;
+        }
+        return len;
+    }
+
+    // ---- SM4-CBC (PKCS#7 and Raw) ----
+
+    [NoAlloc]
+    static void Sm4CbcEncryptBlocks(nint rk, ref uint c0, ref uint c1, ref uint c2, ref uint c3,
+                                    nint inPtr, long blocks, nint outPtr) {
+        for (long b = 0L; b < blocks; b++) {
+            nint pin = inPtr + (nint)(b * 16L);
+            nint pout = outPtr + (nint)(b * 16L);
+            uint x0 = c0 ^ Load32Be(pin);
+            uint x1 = c1 ^ Load32Be(pin + (nint)4);
+            uint x2 = c2 ^ Load32Be(pin + (nint)8);
+            uint x3 = c3 ^ Load32Be(pin + (nint)12);
+            for (int i = 0; i < 32; i++) {
+                uint rki = NativeMemory.AsRef<uint>(rk + (nint)((long)i * 4L));
+                uint nx = x0 ^ Sm4L(Sm4Tau(x1 ^ x2 ^ x3 ^ rki));
+                x0 = x1; x1 = x2; x2 = x3; x3 = nx;
+            }
+            c0 = x3; c1 = x2; c2 = x1; c3 = x0;
+            Store32Be(pout, c0);
+            Store32Be(pout + (nint)4, c1);
+            Store32Be(pout + (nint)8, c2);
+            Store32Be(pout + (nint)12, c3);
+        }
+    }
+
+    [NoAlloc]
+    static void Sm4CbcDecryptBlocks(nint rkDec, nint prev, nint inPtr, long blocks, nint outPtr) {
+        Sm4Block256 ct8Buf = new Sm4Block256();
+        Sm4Block256 dec8Buf = new Sm4Block256();
+        nint ct8 = NativeMemory.AddressOf(ref ct8Buf);
+        nint dec8 = NativeMemory.AddressOf(ref dec8Buf);
+
+        long b = 0L;
+        while (b + 16L <= blocks) {
+            long off = b * 16L;
+            for (long k = 0L; k < 16L; k++) {
+                Copy16(ct8 + (nint)(k * 16L), inPtr + (nint)(off + k * 16L));
+            }
+            Sm4Crypt16Blocks(rkDec, ct8, dec8);
+            Xor16(outPtr + (nint)off, dec8, prev);
+            for (long k = 1L; k < 16L; k++) {
+                long kOff = k * 16L;
+                Xor16(outPtr + (nint)(off + kOff), dec8 + (nint)kOff, ct8 + (nint)(kOff - 16L));
+            }
+            Copy16(prev, ct8 + (nint)240);
+            b += 16L;
+        }
+        if (b + 8L <= blocks) {
+            long off = b * 16L;
+            for (long k = 0L; k < 8L; k++) {
+                Copy16(ct8 + (nint)(k * 16L), inPtr + (nint)(off + k * 16L));
+            }
+            Sm4Crypt8Blocks(rkDec, ct8, dec8);
+            Xor16(outPtr + (nint)off, dec8, prev);
+            for (long k = 1L; k < 8L; k++) {
+                long kOff = k * 16L;
+                Xor16(outPtr + (nint)(off + kOff), dec8 + (nint)kOff, ct8 + (nint)(kOff - 16L));
+            }
+            Copy16(prev, ct8 + (nint)112);
+            b += 8L;
+        }
+
+        if (b + 4L <= blocks) {
+            long off = b * 16L;
+            for (long k = 0L; k < 4L; k++) {
+                Copy16(ct8 + (nint)(k * 16L), inPtr + (nint)(off + k * 16L));
+            }
+            Sm4Crypt4Blocks(rkDec, ct8, dec8);
+            Xor16(outPtr + (nint)off, dec8, prev);
+            for (long k = 1L; k < 4L; k++) {
+                long kOff = k * 16L;
+                Xor16(outPtr + (nint)(off + kOff), dec8 + (nint)kOff, ct8 + (nint)(kOff - 16L));
+            }
+            Copy16(prev, ct8 + (nint)48);
+            b += 4L;
+        }
+
+        Sm4Block16 curBuf = new Sm4Block16();
+        Sm4Block16 dec1Buf = new Sm4Block16();
+        nint cur = NativeMemory.AddressOf(ref curBuf);
+        nint dec1 = NativeMemory.AddressOf(ref dec1Buf);
+        while (b < blocks) {
+            long off = b * 16L;
+            Copy16(cur, inPtr + (nint)off);
+            Sm4CryptBlock(rkDec, cur, dec1);
+            Xor16(outPtr + (nint)off, dec1, prev);
+            Copy16(prev, cur);
+            b += 1L;
+        }
     }
 
     [Export("zan_hw_sm4_cbc_encrypt")]
@@ -349,39 +881,30 @@ public static class HwSm4 {
         nint rk = NativeMemory.AddressOf(ref rkBuf);
         Sm4SetKey(rk, key);
 
-        long blocks = len / 16L;
-        long rem = len % 16L;
+        long blocks = len >> 4;
+        long rem = len & 15L;
         byte padVal = (byte)(16L - rem);
-        long totalLen = (blocks + 1L) * 16L;
+        long totalLen = (blocks + 1L) << 4;
 
-        Sm4Block16 prevBuf = new Sm4Block16();
-        Sm4Block16 blkBuf = new Sm4Block16();
-        nint prev = NativeMemory.AddressOf(ref prevBuf);
-        nint blk = NativeMemory.AddressOf(ref blkBuf);
-        Copy16(prev, iv);
+        uint c0 = Load32Be(iv);
+        uint c1 = Load32Be(iv + (nint)4);
+        uint c2 = Load32Be(iv + (nint)8);
+        uint c3 = Load32Be(iv + (nint)12);
 
-        for (long b = 0L; b < blocks; b++) {
-            long off = b * 16L;
-            for (int i = 0; i < 16; i++) {
-                byte pv = NativeMemory.AsRef<byte>(inPtr + (nint)(off + (long)i));
-                byte cv = NativeMemory.AsRef<byte>(prev + (nint)i);
-                NativeMemory.AsRef<byte>(blk + (nint)i) = (byte)(pv ^ cv);
-            }
-            Sm4CryptBlock(rk, blk, outPtr + (nint)off);
-            Copy16(prev, outPtr + (nint)off);
+        if (blocks > 0L) {
+            Sm4CbcEncryptBlocks(rk, ref c0, ref c1, ref c2, ref c3, inPtr, blocks, outPtr);
         }
 
-        long tailOff = blocks * 16L;
+        Sm4Block16 tailBuf = new Sm4Block16();
+        nint tail = NativeMemory.AddressOf(ref tailBuf);
+        long tailOff = blocks << 4;
         for (long i = 0L; i < rem; i++) {
-            byte pv = NativeMemory.AsRef<byte>(inPtr + (nint)(tailOff + i));
-            byte cv = NativeMemory.AsRef<byte>(prev + (nint)i);
-            NativeMemory.AsRef<byte>(blk + (nint)i) = (byte)(pv ^ cv);
+            NativeMemory.AsRef<byte>(tail + (nint)i) = NativeMemory.AsRef<byte>(inPtr + (nint)(tailOff + i));
         }
         for (long i = rem; i < 16L; i++) {
-            byte cv = NativeMemory.AsRef<byte>(prev + (nint)i);
-            NativeMemory.AsRef<byte>(blk + (nint)i) = (byte)(padVal ^ cv);
+            NativeMemory.AsRef<byte>(tail + (nint)i) = padVal;
         }
-        Sm4CryptBlock(rk, blk, outPtr + (nint)tailOff);
+        Sm4CbcEncryptBlocks(rk, ref c0, ref c1, ref c2, ref c3, tail, 1L, outPtr + (nint)tailOff);
         return totalLen;
     }
 
@@ -396,64 +919,13 @@ public static class HwSm4 {
         nint rk = NativeMemory.AddressOf(ref rkBuf);
         nint rkDec = NativeMemory.AddressOf(ref rkDecBuf);
         Sm4SetKey(rk, key);
-        for (int i = 0; i < 32; i++) {
-            NativeMemory.AsRef<uint>(rkDec + (nint)((long)i * 4L)) =
-                NativeMemory.AsRef<uint>(rk + (nint)((long)(31 - i) * 4L));
-        }
+        Sm4ReverseKey(rkDec, rk);
 
-        long blocks = len / 16L;
         Sm4Block16 prevBuf = new Sm4Block16();
         nint prev = NativeMemory.AddressOf(ref prevBuf);
         Copy16(prev, iv);
 
-        Sm4Block64 ct4Buf = new Sm4Block64();
-        Sm4Block64 dec4Buf = new Sm4Block64();
-        nint ct4 = NativeMemory.AddressOf(ref ct4Buf);
-        nint dec4 = NativeMemory.AddressOf(ref dec4Buf);
-
-        long b = 0L;
-        while (b + 4L <= blocks) {
-            long off = b * 16L;
-            // Copy 4 ciphertext blocks first so in-place (inPtr == outPtr) is always safe
-            for (int i = 0; i < 64; i++) {
-                NativeMemory.AsRef<byte>(ct4 + (nint)i) = NativeMemory.AsRef<byte>(inPtr + (nint)(off + (long)i));
-            }
-            Sm4Crypt4Blocks(rkDec, ct4, dec4);
-
-            for (int i = 0; i < 16; i++) {
-                byte dv = NativeMemory.AsRef<byte>(dec4 + (nint)i);
-                byte pv = NativeMemory.AsRef<byte>(prev + (nint)i);
-                NativeMemory.AsRef<byte>(outPtr + (nint)(off + (long)i)) = (byte)(dv ^ pv);
-            }
-            for (int k = 1; k < 4; k++) {
-                long kOff = (long)k * 16L;
-                long pOff = (long)(k - 1) * 16L;
-                for (int i = 0; i < 16; i++) {
-                    byte dv = NativeMemory.AsRef<byte>(dec4 + (nint)(kOff + (long)i));
-                    byte pv = NativeMemory.AsRef<byte>(ct4 + (nint)(pOff + (long)i));
-                    NativeMemory.AsRef<byte>(outPtr + (nint)(off + kOff + (long)i)) = (byte)(dv ^ pv);
-                }
-            }
-            Copy16(prev, ct4 + (nint)48);
-            b += 4L;
-        }
-
-        Sm4Block16 curBuf = new Sm4Block16();
-        Sm4Block16 dec1Buf = new Sm4Block16();
-        nint cur = NativeMemory.AddressOf(ref curBuf);
-        nint dec1 = NativeMemory.AddressOf(ref dec1Buf);
-        while (b < blocks) {
-            long off = b * 16L;
-            Copy16(cur, inPtr + (nint)off);
-            Sm4CryptBlock(rkDec, cur, dec1);
-            for (int i = 0; i < 16; i++) {
-                byte dv = NativeMemory.AsRef<byte>(dec1 + (nint)i);
-                byte pv = NativeMemory.AsRef<byte>(prev + (nint)i);
-                NativeMemory.AsRef<byte>(outPtr + (nint)(off + (long)i)) = (byte)(dv ^ pv);
-            }
-            Copy16(prev, cur);
-            b += 1L;
-        }
+        Sm4CbcDecryptBlocks(rkDec, prev, inPtr, len >> 4, outPtr);
 
         // Constant-time branchless PKCS#7 padding validation
         uint padVal = (uint)NativeMemory.AsRef<byte>(outPtr + (nint)(len - 1L));
@@ -470,6 +942,333 @@ public static class HwSm4 {
         return len - (long)padVal;
     }
 
+    [Export("zan_hw_sm4_cbc_raw")]
+    public static long HwSm4CbcRaw(nint inPtr, long len, nint key, nint iv, long enc, nint outPtr) {
+        if (len < 0L || (len & 15L) != 0L || key == (nint)0 || iv == (nint)0) {
+            return -1L;
+        }
+        if (len == 0L) { return 0L; }
+        if (inPtr == (nint)0 || outPtr == (nint)0) { return -1L; }
+
+        Sm4Rk32 rkBuf = new Sm4Rk32();
+        nint rk = NativeMemory.AddressOf(ref rkBuf);
+        Sm4SetKey(rk, key);
+
+        if (enc != 0L) {
+            uint c0 = Load32Be(iv);
+            uint c1 = Load32Be(iv + (nint)4);
+            uint c2 = Load32Be(iv + (nint)8);
+            uint c3 = Load32Be(iv + (nint)12);
+            Sm4CbcEncryptBlocks(rk, ref c0, ref c1, ref c2, ref c3, inPtr, len >> 4, outPtr);
+        } else {
+            Sm4Rk32 rkDecBuf = new Sm4Rk32();
+            nint rkDec = NativeMemory.AddressOf(ref rkDecBuf);
+            Sm4ReverseKey(rkDec, rk);
+            Sm4Block16 prevBuf = new Sm4Block16();
+            nint prev = NativeMemory.AddressOf(ref prevBuf);
+            Copy16(prev, iv);
+            Sm4CbcDecryptBlocks(rkDec, prev, inPtr, len >> 4, outPtr);
+        }
+        return len;
+    }
+
+    // ---- SM4-CTR (128-bit big-endian counter updated in-place) ----
+
+    [Export("zan_hw_sm4_ctr_crypt")]
+    public static long HwSm4CtrCrypt(nint inPtr, long len, nint key, nint ctr16, nint outPtr) {
+        if (len < 0L || key == (nint)0 || ctr16 == (nint)0) {
+            return -1L;
+        }
+        if (len == 0L) { return 0L; }
+        if (inPtr == (nint)0 || outPtr == (nint)0) { return -1L; }
+
+        Sm4Rk32 rkBuf = new Sm4Rk32();
+        nint rk = NativeMemory.AddressOf(ref rkBuf);
+        Sm4SetKey(rk, key);
+
+        ulong ctrHi = Load64Be(ctr16);
+        ulong ctrLo = Load64Be(ctr16 + (nint)8);
+
+        Sm4Block256 cb8Buf = new Sm4Block256();
+        Sm4Block256 ks8Buf = new Sm4Block256();
+        nint cb8 = NativeMemory.AddressOf(ref cb8Buf);
+        nint ks8 = NativeMemory.AddressOf(ref ks8Buf);
+
+        long off = 0L;
+        while (off + 256L <= len) {
+            for (long k = 0L; k < 16L; k++) {
+                Store64Be(cb8 + (nint)(k * 16L), ctrHi);
+                Store64Be(cb8 + (nint)(k * 16L + 8L), ctrLo);
+                ctrLo += 1UL;
+                if (ctrLo == 0UL) { ctrHi += 1UL; }
+            }
+            Sm4Crypt16Blocks(rk, cb8, ks8);
+            for (long k = 0L; k < 16L; k++) {
+                long kOff = k * 16L;
+                Xor16(outPtr + (nint)(off + kOff), inPtr + (nint)(off + kOff), ks8 + (nint)kOff);
+            }
+            off += 256L;
+        }
+        if (off + 128L <= len) {
+            for (long k = 0L; k < 8L; k++) {
+                Store64Be(cb8 + (nint)(k * 16L), ctrHi);
+                Store64Be(cb8 + (nint)(k * 16L + 8L), ctrLo);
+                ctrLo += 1UL;
+                if (ctrLo == 0UL) { ctrHi += 1UL; }
+            }
+            Sm4Crypt8Blocks(rk, cb8, ks8);
+            for (long k = 0L; k < 8L; k++) {
+                long kOff = k * 16L;
+                Xor16(outPtr + (nint)(off + kOff), inPtr + (nint)(off + kOff), ks8 + (nint)kOff);
+            }
+            off += 128L;
+        }
+
+        if (off + 64L <= len) {
+            for (long k = 0L; k < 4L; k++) {
+                Store64Be(cb8 + (nint)(k * 16L), ctrHi);
+                Store64Be(cb8 + (nint)(k * 16L + 8L), ctrLo);
+                ctrLo += 1UL;
+                if (ctrLo == 0UL) { ctrHi += 1UL; }
+            }
+            Sm4Crypt4Blocks(rk, cb8, ks8);
+            for (long k = 0L; k < 4L; k++) {
+                long kOff = k * 16L;
+                Xor16(outPtr + (nint)(off + kOff), inPtr + (nint)(off + kOff), ks8 + (nint)kOff);
+            }
+            off += 64L;
+        }
+
+        while (off < len) {
+            Store64Be(cb8, ctrHi);
+            Store64Be(cb8 + (nint)8, ctrLo);
+            ctrLo += 1UL;
+            if (ctrLo == 0UL) { ctrHi += 1UL; }
+            Sm4CryptBlock(rk, cb8, ks8);
+            long avail = len - off;
+            if (avail >= 16L) {
+                Xor16(outPtr + (nint)off, inPtr + (nint)off, ks8);
+                off += 16L;
+            } else {
+                for (long j = 0L; j < avail; j++) {
+                    byte pv = NativeMemory.AsRef<byte>(inPtr + (nint)(off + j));
+                    byte kv = NativeMemory.AsRef<byte>(ks8 + (nint)j);
+                    NativeMemory.AsRef<byte>(outPtr + (nint)(off + j)) = (byte)(pv ^ kv);
+                }
+                off = len;
+            }
+        }
+
+        Store64Be(ctr16, ctrHi);
+        Store64Be(ctr16 + (nint)8, ctrLo);
+        return len;
+    }
+
+    // ---- SM4-GCM (RFC 8998 / NIST SP 800-38D, inc_32 GCTR + hardware GHASH) ----
+
+    [NoAlloc]
+    static void Sm4GcmComputeJ0(nint h16, nint iv, long ivLen, nint j0) {
+        if (ivLen == 12L) {
+            NativeMemory.WriteUnaligned<ulong>(j0, NativeMemory.ReadUnaligned<ulong>(iv));
+            NativeMemory.WriteUnaligned<uint>(j0 + (nint)8, NativeMemory.ReadUnaligned<uint>(iv + (nint)8));
+            Store32Be(j0 + (nint)12, 1U);
+            return;
+        }
+        Zero16(j0);
+        ExtGhashUpdate(h16, iv, ivLen, j0);
+        Sm4Block16 lenBuf = new Sm4Block16();
+        nint lenPtr = NativeMemory.AddressOf(ref lenBuf);
+        Store64Be(lenPtr, 0UL);
+        Store64Be(lenPtr + (nint)8, (ulong)ivLen * 8UL);
+        ExtGhashBlock(h16, lenPtr, j0);
+    }
+
+    [NoAlloc]
+    static void Sm4GctrFromJ0(nint rk, nint j0, nint inPtr, long inLen, nint outPtr) {
+        if (inLen <= 0L) { return; }
+        ulong ivLo = NativeMemory.ReadUnaligned<ulong>(j0);
+        uint iv2 = NativeMemory.ReadUnaligned<uint>(j0 + (nint)8);
+        uint ctr32 = Load32Be(j0 + (nint)12) + 1U;
+
+        Sm4Block256 cb8Buf = new Sm4Block256();
+        Sm4Block256 ks8Buf = new Sm4Block256();
+        nint cb8 = NativeMemory.AddressOf(ref cb8Buf);
+        nint ks8 = NativeMemory.AddressOf(ref ks8Buf);
+
+        long off = 0L;
+        while (off + 256L <= inLen) {
+            for (long k = 0L; k < 16L; k++) {
+                nint dst = cb8 + (nint)(k * 16L);
+                NativeMemory.WriteUnaligned<ulong>(dst, ivLo);
+                NativeMemory.WriteUnaligned<uint>(dst + (nint)8, iv2);
+                Store32Be(dst + (nint)12, ctr32);
+                ctr32 += 1U;
+            }
+            Sm4Crypt16Blocks(rk, cb8, ks8);
+            for (long k = 0L; k < 16L; k++) {
+                long kOff = k * 16L;
+                Xor16(outPtr + (nint)(off + kOff), inPtr + (nint)(off + kOff), ks8 + (nint)kOff);
+            }
+            off += 256L;
+        }
+        if (off + 128L <= inLen) {
+            for (long k = 0L; k < 8L; k++) {
+                nint dst = cb8 + (nint)(k * 16L);
+                NativeMemory.WriteUnaligned<ulong>(dst, ivLo);
+                NativeMemory.WriteUnaligned<uint>(dst + (nint)8, iv2);
+                Store32Be(dst + (nint)12, ctr32);
+                ctr32 += 1U;
+            }
+            Sm4Crypt8Blocks(rk, cb8, ks8);
+            for (long k = 0L; k < 8L; k++) {
+                long kOff = k * 16L;
+                Xor16(outPtr + (nint)(off + kOff), inPtr + (nint)(off + kOff), ks8 + (nint)kOff);
+            }
+            off += 128L;
+        }
+
+        if (off + 64L <= inLen) {
+            for (long k = 0L; k < 4L; k++) {
+                nint dst = cb8 + (nint)(k * 16L);
+                NativeMemory.WriteUnaligned<ulong>(dst, ivLo);
+                NativeMemory.WriteUnaligned<uint>(dst + (nint)8, iv2);
+                Store32Be(dst + (nint)12, ctr32);
+                ctr32 += 1U;
+            }
+            Sm4Crypt4Blocks(rk, cb8, ks8);
+            for (long k = 0L; k < 4L; k++) {
+                long kOff = k * 16L;
+                Xor16(outPtr + (nint)(off + kOff), inPtr + (nint)(off + kOff), ks8 + (nint)kOff);
+            }
+            off += 64L;
+        }
+
+        while (off < inLen) {
+            NativeMemory.WriteUnaligned<ulong>(cb8, ivLo);
+            NativeMemory.WriteUnaligned<uint>(cb8 + (nint)8, iv2);
+            Store32Be(cb8 + (nint)12, ctr32);
+            ctr32 += 1U;
+            Sm4CryptBlock(rk, cb8, ks8);
+            long avail = inLen - off;
+            if (avail >= 16L) {
+                Xor16(outPtr + (nint)off, inPtr + (nint)off, ks8);
+                off += 16L;
+            } else {
+                for (long j = 0L; j < avail; j++) {
+                    byte pv = NativeMemory.AsRef<byte>(inPtr + (nint)(off + j));
+                    byte kv = NativeMemory.AsRef<byte>(ks8 + (nint)j);
+                    NativeMemory.AsRef<byte>(outPtr + (nint)(off + j)) = (byte)(pv ^ kv);
+                }
+                off = inLen;
+            }
+        }
+    }
+
+    [Export("zan_hw_sm4_gcm_encrypt")]
+    public static long HwSm4GcmEncrypt(nint key, nint iv, long ivLen, nint aad, long aadLen,
+                                       nint inPtr, long inLen, nint outPtr, nint tag16) {
+        if (key == (nint)0 || iv == (nint)0 || ivLen <= 0L || tag16 == (nint)0) {
+            return -1L;
+        }
+        if (aadLen < 0L || inLen < 0L) { return -1L; }
+        if (aadLen > 0L && aad == (nint)0) { return -1L; }
+        if (inLen > 0L && (inPtr == (nint)0 || outPtr == (nint)0)) { return -1L; }
+
+        Sm4Rk32 rkBuf = new Sm4Rk32();
+        nint rk = NativeMemory.AddressOf(ref rkBuf);
+        Sm4SetKey(rk, key);
+
+        Sm4Block16 hBuf = new Sm4Block16();
+        Sm4Block16 j0Buf = new Sm4Block16();
+        Sm4Block16 ej0Buf = new Sm4Block16();
+        Sm4Block16 yBuf = new Sm4Block16();
+        Sm4Block16 lenBuf = new Sm4Block16();
+        nint h16 = NativeMemory.AddressOf(ref hBuf);
+        nint j0 = NativeMemory.AddressOf(ref j0Buf);
+        nint ej0 = NativeMemory.AddressOf(ref ej0Buf);
+        nint y16 = NativeMemory.AddressOf(ref yBuf);
+        nint lenBlk = NativeMemory.AddressOf(ref lenBuf);
+
+        Zero16(h16);
+        Sm4CryptBlock(rk, h16, h16);
+        Sm4GcmComputeJ0(h16, iv, ivLen, j0);
+        Sm4CryptBlock(rk, j0, ej0);
+
+        if (inLen > 0L) {
+            Sm4GctrFromJ0(rk, j0, inPtr, inLen, outPtr);
+        }
+
+        Zero16(y16);
+        if (aadLen > 0L) {
+            ExtGhashUpdate(h16, aad, aadLen, y16);
+        }
+        if (inLen > 0L) {
+            ExtGhashUpdate(h16, outPtr, inLen, y16);
+        }
+        Store64Be(lenBlk, (ulong)aadLen * 8UL);
+        Store64Be(lenBlk + (nint)8, (ulong)inLen * 8UL);
+        ExtGhashBlock(h16, lenBlk, y16);
+
+        Xor16(tag16, y16, ej0);
+        return inLen;
+    }
+
+    [Export("zan_hw_sm4_gcm_decrypt")]
+    public static long HwSm4GcmDecrypt(nint key, nint iv, long ivLen, nint aad, long aadLen,
+                                       nint inPtr, long inLen, nint tag16, nint outPtr) {
+        if (key == (nint)0 || iv == (nint)0 || ivLen <= 0L || tag16 == (nint)0) {
+            return -1L;
+        }
+        if (aadLen < 0L || inLen < 0L) { return -1L; }
+        if (aadLen > 0L && aad == (nint)0) { return -1L; }
+        if (inLen > 0L && (inPtr == (nint)0 || outPtr == (nint)0)) { return -1L; }
+
+        Sm4Rk32 rkBuf = new Sm4Rk32();
+        nint rk = NativeMemory.AddressOf(ref rkBuf);
+        Sm4SetKey(rk, key);
+
+        Sm4Block16 hBuf = new Sm4Block16();
+        Sm4Block16 j0Buf = new Sm4Block16();
+        Sm4Block16 ej0Buf = new Sm4Block16();
+        Sm4Block16 yBuf = new Sm4Block16();
+        Sm4Block16 lenBuf = new Sm4Block16();
+        nint h16 = NativeMemory.AddressOf(ref hBuf);
+        nint j0 = NativeMemory.AddressOf(ref j0Buf);
+        nint ej0 = NativeMemory.AddressOf(ref ej0Buf);
+        nint y16 = NativeMemory.AddressOf(ref yBuf);
+        nint lenBlk = NativeMemory.AddressOf(ref lenBuf);
+
+        Zero16(h16);
+        Sm4CryptBlock(rk, h16, h16);
+        Sm4GcmComputeJ0(h16, iv, ivLen, j0);
+        Sm4CryptBlock(rk, j0, ej0);
+
+        // Authenticate AAD + ciphertext BEFORE writing any plaintext bytes
+        Zero16(y16);
+        if (aadLen > 0L) {
+            ExtGhashUpdate(h16, aad, aadLen, y16);
+        }
+        if (inLen > 0L) {
+            ExtGhashUpdate(h16, inPtr, inLen, y16);
+        }
+        Store64Be(lenBlk, (ulong)aadLen * 8UL);
+        Store64Be(lenBlk + (nint)8, (ulong)inLen * 8UL);
+        ExtGhashBlock(h16, lenBlk, y16);
+
+        ulong expLo = NativeMemory.ReadUnaligned<ulong>(y16) ^ NativeMemory.ReadUnaligned<ulong>(ej0);
+        ulong expHi = NativeMemory.ReadUnaligned<ulong>(y16 + (nint)8) ^ NativeMemory.ReadUnaligned<ulong>(ej0 + (nint)8);
+        ulong diff = (expLo ^ NativeMemory.ReadUnaligned<ulong>(tag16))
+                   | (expHi ^ NativeMemory.ReadUnaligned<ulong>(tag16 + (nint)8));
+        if (diff != 0UL) {
+            return -2L;
+        }
+
+        if (inLen > 0L) {
+            Sm4GctrFromJ0(rk, j0, inPtr, inLen, outPtr);
+        }
+        return inLen;
+    }
+
     // ---- Ordinary Zan FFI entry points ----
 
     [Export("zan_hw_ffi_sm4_cbc_encrypt")]
@@ -480,5 +1279,32 @@ public static class HwSm4 {
     [Export("zan_hw_ffi_sm4_cbc_decrypt")]
     public static long HwFfiSm4CbcDecrypt(nint dst, nint src, long size, nint key, nint iv) {
         return HwSm4CbcDecrypt(src, size, key, iv, dst);
+    }
+
+    [Export("zan_hw_ffi_sm4_ecb_crypt")]
+    public static long HwFfiSm4EcbCrypt(nint dst, nint src, long size, nint key, long enc) {
+        return HwSm4EcbCrypt(src, size, key, enc, dst);
+    }
+
+    [Export("zan_hw_ffi_sm4_cbc_raw")]
+    public static long HwFfiSm4CbcRaw(nint dst, nint src, long size, nint key, nint iv, long enc) {
+        return HwSm4CbcRaw(src, size, key, iv, enc, dst);
+    }
+
+    [Export("zan_hw_ffi_sm4_ctr_crypt")]
+    public static long HwFfiSm4CtrCrypt(nint dst, nint src, long size, nint key, nint ctr16) {
+        return HwSm4CtrCrypt(src, size, key, ctr16, dst);
+    }
+
+    [Export("zan_hw_ffi_sm4_gcm_encrypt")]
+    public static long HwFfiSm4GcmEncrypt(nint key, nint iv, long ivLen, nint aad, long aadLen,
+                                          nint inBuf, long inLen, nint outBuf, nint tag16) {
+        return HwSm4GcmEncrypt(key, iv, ivLen, aad, aadLen, inBuf, inLen, outBuf, tag16);
+    }
+
+    [Export("zan_hw_ffi_sm4_gcm_decrypt")]
+    public static long HwFfiSm4GcmDecrypt(nint key, nint iv, long ivLen, nint aad, long aadLen,
+                                          nint inBuf, long inLen, nint tag16, nint outBuf) {
+        return HwSm4GcmDecrypt(key, iv, ivLen, aad, aadLen, inBuf, inLen, tag16, outBuf);
     }
 }

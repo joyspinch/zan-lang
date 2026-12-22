@@ -120,6 +120,8 @@ public partial class MirLowerer {
     private int fnOrmUpdateQuery;
     private int fnOrmInsertQuery;
     private int fnOrmSelectQuery;
+    private int fnOrmDeleteQuery;
+    private int fnOrmBaseRepository;
     private int fnJsonSerialize;
     private int fnJsonDeserialize;
     private int nameGetValueOrDefault;
@@ -251,6 +253,8 @@ public partial class MirLowerer {
             this.fnOrmUpdateQuery = interner.Intern("Zan.Data.Orm.UpdateQuery");
             this.fnOrmInsertQuery = interner.Intern("Zan.Data.Orm.InsertQuery");
             this.fnOrmSelectQuery = interner.Intern("Zan.Data.Orm.SelectQuery");
+            this.fnOrmDeleteQuery = interner.Intern("Zan.Data.Orm.DeleteQuery");
+            this.fnOrmBaseRepository = interner.Intern("Zan.Data.Orm.BaseRepository");
             this.fnJsonSerialize = interner.Intern("Zan.Json.Json.Serialize");
             this.fnJsonDeserialize = interner.Intern("Zan.Json.Json.Deserialize");
             this.nameGetValueOrDefault = interner.Intern("GetValueOrDefault");
@@ -1209,6 +1213,16 @@ public partial class MirLowerer {
                 return this.LowerMethodGroup(memSymId, recvLoc, ownerGen, exprType, n.Span, n.A);
             }
             if (ms.Kind == SymbolKind.Property) {
+                if (!ms.IsStatic()) {
+                    int spRType = this.RecvTypeSubst(n.A);
+                    int spElem0 = 0;
+                    bool spRo0 = false;
+                    if (this.IsSpanLikeType(spRType, out spElem0, out spRo0)) {
+                        int spTargetLoc = this.LowerExpr(n.A);
+                        int spMemRes = this.TryLowerSpanMemberRead(nodeId, spTargetLoc, spRType, exprType);
+                        if (spMemRes >= 0) { return spMemRes; }
+                    }
+                }
                 int pRecv = ms.IsStatic() ? -1 : this.LowerStructReceiverArg(n.A, n.Span);
                 int rType = this.RecvTypeSubst(n.A);
                 int ownerGen = rType > 0 ? MirGenericBuilder.ResolveAncestorTypeForOwner(this.Arena, this.Sema, this.Interner, rType, ms.ParentSymId) : 0;
@@ -1397,7 +1411,7 @@ public partial class MirLowerer {
     private int LowerSequenceIndex(int id, int receiver, int type) {
         AstNode index = this.Arena.GetNode(id);
         if (index.Kind != AstKind.Unary || index.Op != TokenKind.Caret) { return this.LowerExpr(id); }
-        SemaType seq = this.Sema.Types.GetType(type);
+        SemaType seq = this.Sema.Types.GetType(this.Sema.Types.UnwrapNullable(this.Sema.Types.UnwrapRef(type)));
         int number = this.Sema.Types.TypeI32;
         int distance = this.LowerExpr(index.A);
         int length = -1;
@@ -1444,7 +1458,7 @@ public partial class MirLowerer {
         if (vecElem >= 0) {
             return vecElem;
         }
-        int arrType = this.RecvTypeSubst(n.A);
+        int arrType = this.Sema.Types.UnwrapNullable(this.RecvTypeSubst(n.A));
         SemaType arrTi = this.Sema.Types.GetType(arrType);
         if (arrTi.Kind == TypeKind.InlineArray) {
             int arrAddr = this.LowerAddrOf(n.A, this.Sema.Types.MakePtr(arrType), n.Span);
@@ -1537,6 +1551,37 @@ public partial class MirLowerer {
             int iaLocal = this.AllocTemp(exprType, n.Span);
             this.Emit(MirInst.MakeNewObj(iaLocal, exprType, 0, n.Span));
             return iaLocal;
+        }
+        int spElem = 0;
+        bool spRo = false;
+        if (n.B < 0 && this.IsSpanLikeType(exprType, out spElem, out spRo) && spElem > 0 &&
+            (!this.InGctxContext() || !MirGenericBuilder.HasOpenTypeParam(this.Sema.Types, exprType))) {
+            if (n.ListLen == 0) {
+                MirGenericSpec spSpec = MirGenericBuilder.EnsureGenericSpec(this.module, exprType);
+                int spSpecId = spSpec != null ? spSpec.SpecId : 0;
+                int spEmpty = this.AllocTemp(exprType, n.Span);
+                this.Emit(MirInst.MakeNewGenericObj(spEmpty, exprType, objTi.SymId, spSpecId, n.Span));
+                this.TrackOwnedTemp(spEmpty);
+                return spEmpty;
+            }
+            if (n.ListLen == 1 || n.ListLen == 3) {
+                int arg0Node = this.Arena.GetChild(nodeId, 0);
+                int arg0Ty = this.GetNodeTypeSubst(arg0Node);
+                TypeKind arg0Kind = arg0Ty > 0 ? this.Sema.Types.GetType(arg0Ty).Kind : TypeKind.Error;
+                if (arg0Kind == TypeKind.Array || arg0Kind == TypeKind.Null) {
+                    int arrTy = arg0Kind == TypeKind.Array ? arg0Ty : this.Sema.Types.MakeArray(spElem, 1);
+                    int arrLoc = -1;
+                    if (arg0Kind == TypeKind.Null) {
+                        arrLoc = this.AllocTemp(arrTy, n.Span);
+                        this.Emit(MirInst.MakeConstNull(arrLoc, arrTy, n.Span));
+                    } else {
+                        arrLoc = this.LowerExpr(arg0Node);
+                    }
+                    int sLoc = n.ListLen == 3 ? this.LowerExpr(this.Arena.GetChild(nodeId, 1)) : -1;
+                    int lLoc = n.ListLen == 3 ? this.LowerExpr(this.Arena.GetChild(nodeId, 2)) : -1;
+                    return this.LowerConstructSpanFromArray(arrLoc, arrTy, sLoc, lLoc, n.ListLen == 3, n.ListLen == 3, spRo, n.Span);
+                }
+            }
         }
 
         int objLocal = this.AllocTemp(exprType, n.Span);
@@ -1811,7 +1856,7 @@ public partial class MirLowerer {
 
         if (n.B >= 0 && (n.Op == TokenKind.KwIs || this.Arena.GetNode(n.B).Kind == AstKind.PatternNode)) {
             AstNode pattern = this.Arena.GetNode(n.B);
-            if (pattern.Kind != AstKind.PatternNode || pattern.Op == TokenKind.LBrace || pattern.Op == TokenKind.LBracket || pattern.Op == TokenKind.Less || pattern.Op == TokenKind.LessEq ||
+            if (pattern.Kind != AstKind.PatternNode || pattern.Op == TokenKind.KwNot || pattern.Op == TokenKind.LBrace || pattern.Op == TokenKind.LBracket || pattern.Op == TokenKind.Less || pattern.Op == TokenKind.LessEq ||
                 pattern.Op == TokenKind.Greater || pattern.Op == TokenKind.GreaterEq || (pattern.A >= 0 && pattern.B >= 0)) {
                 int name = 0; int bound = 0; bool direct = false;
                 int test = this.EmitSwitchPatternTest(n.B, src, this.GetNodeTypeSubst(n.A), out name, out bound, out direct, n.Span);

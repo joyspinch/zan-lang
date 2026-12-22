@@ -6,7 +6,7 @@ namespace System.Collections.Concurrent;
 
 // 工业级分段锁并发字典（Striped-Lock ConcurrentDictionary）。
 // 通过多分片锁（Lock Striping）隔离并发热点，读写操作按键哈希仅锁对应条带，
-// 极大降低多线程高并发下的锁竞争与上下文切换开销。
+// 配合内联 TTAS 原子自旋锁、缓存行填充与单次哈希探测消除 FFI 锁及重复查表开销。
 [ThreadSafe]
 public class ConcurrentDictionary<TKey, TValue> : IDisposable {
     public ConcurrentStripe<TKey, TValue>[] stripes;
@@ -22,6 +22,16 @@ public class ConcurrentDictionary<TKey, TValue> : IDisposable {
         return p;
     }
 
+    [NoInline]
+    private static void ThrowDisposed() {
+        throw new ObjectDisposedException("ConcurrentDictionary");
+    }
+
+    [NoInline]
+    private static void ThrowKeyNotFound() {
+        throw new Exception("The given key was not present in the dictionary.");
+    }
+
     public ConcurrentDictionary() : this(16) {}
 
     public ConcurrentDictionary(int concurrencyLevel) {
@@ -34,7 +44,6 @@ public class ConcurrentDictionary<TKey, TValue> : IDisposable {
             this.stripes[i] = new ConcurrentStripe<TKey, TValue>();
         }
     }
-
 
     public void Dispose() {
         ConcurrentStripe<TKey, TValue>[] s = null;
@@ -53,24 +62,32 @@ public class ConcurrentDictionary<TKey, TValue> : IDisposable {
     }
 
     // 根据键计算所属条带序号（零分配 GetHashCode + 高低位混排 + 2 的幂位掩码）
+    [AlwaysInline]
     public int GetStripeIndex(TKey key) {
         int h = key.GetHashCode();
         return (h ^ (h >> 16)) & this.stripeMask;
     }
 
+    [AlwaysInline]
     private ConcurrentStripe<TKey, TValue>[] SnapshotStripes() {
         ConcurrentStripe<TKey, TValue>[] s = this.stripes;
         if (this.disposed || s == null) {
-            throw new ObjectDisposedException("ConcurrentDictionary");
+            ConcurrentDictionary<TKey, TValue>.ThrowDisposed();
         }
         return s;
     }
 
-    private ConcurrentStripe<TKey, TValue> RequireStripe(TKey key) {
+    [AlwaysInline]
+    private ConcurrentStripe<TKey, TValue> AcquireStripe(TKey key) {
         ConcurrentStripe<TKey, TValue>[] s = this.SnapshotStripes();
         ConcurrentStripe<TKey, TValue> stripe = s[this.GetStripeIndex(key)];
-        if (stripe == null) {
-            throw new ObjectDisposedException("ConcurrentDictionary");
+        if (stripe == null || stripe.disposed) {
+            ConcurrentDictionary<TKey, TValue>.ThrowDisposed();
+        }
+        stripe.RawLock();
+        if (this.disposed || stripe.disposed || stripe.map == null) {
+            stripe.Unlock();
+            ConcurrentDictionary<TKey, TValue>.ThrowDisposed();
         }
         return stripe;
     }
@@ -81,7 +98,7 @@ public class ConcurrentDictionary<TKey, TValue> : IDisposable {
             for (int i = 0; i < s.Length; i = i + 1) {
                 ConcurrentStripe<TKey, TValue> st = s[i];
                 if (st == null) {
-                    throw new ObjectDisposedException("ConcurrentDictionary");
+                    ConcurrentDictionary<TKey, TValue>.ThrowDisposed();
                 }
                 st.Lock();
                 locked = i + 1;
@@ -102,64 +119,52 @@ public class ConcurrentDictionary<TKey, TValue> : IDisposable {
         }
     }
 
-    // 尝试添加键值对。若键已存在则返回 false，不覆盖旧值。
+    // 尝试添加键值对（单次哈希探测）。若键已存在则返回 false，不覆盖旧值。
+    [AlwaysInline]
     public bool TryAdd(TKey key, TValue value) {
-        ConcurrentStripe<TKey, TValue> stripe = this.RequireStripe(key);
-        stripe.Lock();
+        ConcurrentStripe<TKey, TValue> stripe = this.AcquireStripe(key);
         try {
-            if (this.disposed || stripe.map == null) {
-                throw new ObjectDisposedException("ConcurrentDictionary");
-            }
-            if (!stripe.map.ContainsKey(key)) {
-                stripe.map[key] = value;
-                return true;
-            }
-            return false;
+            return stripe.map.TryAdd(key, value);
         } finally {
             stripe.Unlock();
         }
     }
 
     // 尝试获取指定键对应的值。
+    [AlwaysInline]
     public bool TryGetValue(TKey key, out TValue value) {
-        ConcurrentStripe<TKey, TValue> stripe = this.RequireStripe(key);
-        stripe.Lock();
+        ConcurrentStripe<TKey, TValue> stripe = this.AcquireStripe(key);
         try {
-            if (this.disposed || stripe.map == null) {
-                throw new ObjectDisposedException("ConcurrentDictionary");
-            }
             return stripe.map.TryGetValue(key, out value);
         } finally {
             stripe.Unlock();
         }
     }
 
-    // 尝试移除指定键并输出旧值。
+    // 尝试移除指定键并输出旧值（单次哈希探测）。
+    [AlwaysInline]
     public bool TryRemove(TKey key, out TValue value) {
-        ConcurrentStripe<TKey, TValue> stripe = this.RequireStripe(key);
-        stripe.Lock();
+        ConcurrentStripe<TKey, TValue> stripe = this.AcquireStripe(key);
         try {
-            if (this.disposed || stripe.map == null) {
-                throw new ObjectDisposedException("ConcurrentDictionary");
-            }
+#if ZAN_SPAN_BYTE_PTR
+            return stripe.map.Remove(key, out value);
+#else
             bool ok = stripe.map.TryGetValue(key, out value);
             if (ok) {
                 stripe.map.Remove(key);
             }
             return ok;
+#endif
         } finally {
             stripe.Unlock();
         }
     }
 
     // 判断是否包含指定键。
+    [AlwaysInline]
     public bool ContainsKey(TKey key) {
-        ConcurrentStripe<TKey, TValue> stripe = this.RequireStripe(key);
-        stripe.Lock();
+        ConcurrentStripe<TKey, TValue> stripe = this.AcquireStripe(key);
         try {
-            if (this.disposed || stripe.map == null) {
-                throw new ObjectDisposedException("ConcurrentDictionary");
-            }
             return stripe.map.ContainsKey(key);
         } finally {
             stripe.Unlock();
@@ -167,19 +172,16 @@ public class ConcurrentDictionary<TKey, TValue> : IDisposable {
     }
 
     // 若键不存在则插入，最终返回现有或新插入的值。
+    [AlwaysInline]
     public TValue GetOrAdd(TKey key, TValue value) {
-        ConcurrentStripe<TKey, TValue> stripe = this.RequireStripe(key);
-        stripe.Lock();
+        ConcurrentStripe<TKey, TValue> stripe = this.AcquireStripe(key);
         try {
-            if (this.disposed || stripe.map == null) {
-                throw new ObjectDisposedException("ConcurrentDictionary");
+            if (stripe.map.TryAdd(key, value)) {
+                return value;
             }
             TValue existing;
-            if (stripe.map.TryGetValue(key, out existing)) {
-                return existing;
-            }
-            stripe.map[key] = value;
-            return value;
+            stripe.map.TryGetValue(key, out existing);
+            return existing;
         } finally {
             stripe.Unlock();
         }
@@ -187,20 +189,19 @@ public class ConcurrentDictionary<TKey, TValue> : IDisposable {
 
     // 索引用法支持：读取或更新键值
     public TValue this[TKey key] {
+        [AlwaysInline]
         get {
             TValue v;
             if (this.TryGetValue(key, out v)) {
                 return v;
             }
-            throw new Exception("The given key was not present in the dictionary.");
+            ConcurrentDictionary<TKey, TValue>.ThrowKeyNotFound();
+            return v;
         }
+        [AlwaysInline]
         set {
-            ConcurrentStripe<TKey, TValue> stripe = this.RequireStripe(key);
-            stripe.Lock();
+            ConcurrentStripe<TKey, TValue> stripe = this.AcquireStripe(key);
             try {
-                if (this.disposed || stripe.map == null) {
-                    throw new ObjectDisposedException("ConcurrentDictionary");
-                }
                 stripe.map[key] = value;
             } finally {
                 stripe.Unlock();
@@ -269,7 +270,7 @@ public class ConcurrentDictionary<TKey, TValue> : IDisposable {
         }
     }
 
-    // 获取所有键的列表快照。
+    // 获取所有键的列表快照（直接扫描底层槽位，零每条带临时 List 分配）。
     public List<TKey> Keys() {
         ConcurrentStripe<TKey, TValue>[] s = this.SnapshotStripes();
         this.LockStripes(s);
@@ -280,14 +281,12 @@ public class ConcurrentDictionary<TKey, TValue> : IDisposable {
                     total = total + s[i].map.Count;
                 }
             }
-            List<TKey> list = new List<TKey>();
-            list.Reserve(total);
+            List<TKey> list = new List<TKey>(total > 4 ? total : 4);
             for (int i = 0; i < s.Length; i = i + 1) {
-                if (s[i].map == null || s[i].map.Count == 0) { continue; }
-                List<TKey> klist = s[i].map.Keys;
-                int count = klist.Count;
-                for (int j = 0; j < count; j = j + 1) {
-                    list.Add(klist[j]);
+                Dict<TKey, TValue> m = s[i].map;
+                if (m == null || m.Count == 0) { continue; }
+                foreach (TKey k in m) {
+                    list.Add(k);
                 }
             }
             return list;
@@ -296,7 +295,7 @@ public class ConcurrentDictionary<TKey, TValue> : IDisposable {
         }
     }
 
-    // 获取所有值的列表快照。
+    // 获取所有值的列表快照（直接扫描底层槽位，零每条带临时 List 分配）。
     public List<TValue> Values() {
         ConcurrentStripe<TKey, TValue>[] s = this.SnapshotStripes();
         this.LockStripes(s);
@@ -307,14 +306,14 @@ public class ConcurrentDictionary<TKey, TValue> : IDisposable {
                     total = total + s[i].map.Count;
                 }
             }
-            List<TValue> list = new List<TValue>();
-            list.Reserve(total);
+            List<TValue> list = new List<TValue>(total > 4 ? total : 4);
             for (int i = 0; i < s.Length; i = i + 1) {
-                if (s[i].map == null || s[i].map.Count == 0) { continue; }
-                List<TValue> vlist = s[i].map.Values;
-                int count = vlist.Count;
-                for (int j = 0; j < count; j = j + 1) {
-                    list.Add(vlist[j]);
+                Dict<TKey, TValue> m = s[i].map;
+                if (m == null || m.Count == 0) { continue; }
+                int raw = m.NextLiveIndex(-1);
+                while (raw >= 0) {
+                    list.Add(m.RawValueAt(raw));
+                    raw = m.NextLiveIndex(raw);
                 }
             }
             return list;

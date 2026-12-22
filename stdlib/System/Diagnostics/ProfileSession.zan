@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
+using System.Threading;
 
 namespace System.Diagnostics;
 
@@ -12,12 +13,49 @@ public class ProfileSession {
     public List<ProfileMetric> metrics;
     public List<string> metricNames;
     private Dictionary<string, ProfileMetric> metricIndex;
+    private string lastKey;
+    private ProfileMetric lastMetric;
+    private int spinLock;
 
     public ProfileSession(string sessionName) {
         this.sessionName = sessionName != null ? sessionName : "default";
         this.metrics = new List<ProfileMetric>();
         this.metricNames = new List<string>();
         this.metricIndex = new Dictionary<string, ProfileMetric>();
+        this.lastKey = null;
+        this.lastMetric = null;
+        this.spinLock = 0;
+    }
+
+    [AlwaysInline]
+    private void EnterLock() {
+        if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            return;
+        }
+        this.EnterLockContended();
+    }
+
+    [NoInline]
+    private void EnterLockContended() {
+        int spins = 0;
+        while (true) {
+            while (Atomic.Load(ref this.spinLock, MemoryOrder.Relaxed) != 0) {
+                Atomic.Pause();
+                spins = spins + 1;
+                if (spins >= 64) {
+                    Thread.Sleep(0);
+                    spins = 0;
+                }
+            }
+            if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+        }
+    }
+
+    [AlwaysInline]
+    private void ExitLock() {
+        Atomic.Store(ref this.spinLock, 0, MemoryOrder.Release);
     }
 
     public static ProfileSession Start(string sessionName) {
@@ -30,80 +68,101 @@ public class ProfileSession {
 
     public void RecordScope(string name, long elapsedUs) {
         string key = name != null ? name : "";
-        if (elapsedUs < 0) { elapsedUs = 0; }
-        lock (this) {
-            ProfileMetric metric = null;
-            if (!this.metricIndex.TryGetValue(key, out metric)) {
+        if (elapsedUs < 0L) { elapsedUs = 0L; }
+        this.EnterLock();
+        ProfileMetric metric = null;
+        if (this.lastMetric != null && (nint)this.lastKey == (nint)key) {
+            metric = this.lastMetric;
+        } else {
+            int n = this.metricNames.Count;
+            if (n <= 8) {
+                for (int i = 0; i < n; i = i + 1) {
+                    if ((nint)this.metricNames[i] == (nint)key) {
+                        metric = this.metrics[i];
+                        break;
+                    }
+                }
+            }
+            if (metric == null && !this.metricIndex.TryGetValue(key, out metric)) {
                 metric = new ProfileMetric(key);
                 this.metrics.Add(metric);
                 this.metricNames.Add(key);
                 this.metricIndex[key] = metric;
             }
-            metric.Record(elapsedUs);
+            this.lastKey = key;
+            this.lastMetric = metric;
         }
+        metric.Record(elapsedUs);
+        this.ExitLock();
     }
 
     // 根据名称获取指标
     public ProfileMetric? GetMetric(string name) {
         if (name == null) { return null; }
-        lock (this) {
-            ProfileMetric metric = null;
-            if (this.metricIndex.TryGetValue(name, out metric)) {
-                return metric;
-            }
-            return null;
-        }
+        this.EnterLock();
+        ProfileMetric metric = null;
+        bool ok = this.metricIndex.TryGetValue(name, out metric);
+        this.ExitLock();
+        return ok ? metric : null;
     }
 
     // 格式化输出人类可读的统计报表
     public string GenerateSummary() {
-        StringBuilder sb = new StringBuilder();
+        StringBuilder sb = new StringBuilder(256);
         sb.Append("=== Profile Summary: ");
         sb.Append(this.sessionName);
         sb.Append(" ===\n");
-        lock (this) {
-            for (int i = 0; i < this.metrics.Count; i = i + 1) {
+        this.EnterLock();
+        try {
+            int n = this.metrics.Count;
+            for (int i = 0; i < n; i = i + 1) {
                 ProfileMetric m = this.metrics[i];
                 sb.Append("  [");
                 sb.Append(m.name);
                 sb.Append("] calls: ");
-                sb.Append(Convert.ToString(m.callCount));
+                sb.Append(m.callCount);
                 sb.Append(", total: ");
-                sb.Append(Convert.ToString(m.totalMicroseconds));
+                sb.Append(m.totalMicroseconds);
                 sb.Append("us, avg: ");
-                sb.Append(Convert.ToString(m.AverageMicroseconds));
+                sb.Append(m.AverageMicroseconds);
                 sb.Append("us\n");
             }
+        } finally {
+            this.ExitLock();
         }
         return sb.ToString();
     }
 
     // 导出为 Chrome Trace Event / Perfetto (ui.perfetto.dev) 兼容的 JSON 格式
     public string ExportTraceJson() {
-        StringBuilder sb = new StringBuilder();
+        StringBuilder sb = new StringBuilder(256);
         sb.Append("{\"displayTimeUnit\":\"ms\",\"traceEvents\":[");
-        long currentTs = 0;
-        lock (this) {
-            for (int i = 0; i < this.metrics.Count; i = i + 1) {
-                if (i > 0) { sb.Append(","); }
+        long currentTs = 0L;
+        this.EnterLock();
+        try {
+            int n = this.metrics.Count;
+            for (int i = 0; i < n; i = i + 1) {
+                if (i > 0) { sb.Append(','); }
                 ProfileMetric m = this.metrics[i];
                 sb.Append("{\"name\":\"");
                 Encoding.JsonEscapeTo(sb, m.name);
                 sb.Append("\",\"cat\":\"profile\",\"ph\":\"X\",\"ts\":");
-                sb.Append(Convert.ToString(currentTs));
+                sb.Append(currentTs);
                 sb.Append(",\"dur\":");
-                sb.Append(Convert.ToString(m.totalMicroseconds));
+                sb.Append(m.totalMicroseconds);
                 sb.Append(",\"pid\":1,\"tid\":1,\"args\":{\"calls\":");
-                sb.Append(Convert.ToString(m.callCount));
+                sb.Append(m.callCount);
                 sb.Append(",\"avg_us\":");
-                sb.Append(Convert.ToString(m.AverageMicroseconds));
+                sb.Append(m.AverageMicroseconds);
                 sb.Append(",\"min_us\":");
-                sb.Append(Convert.ToString(m.minMicroseconds));
+                sb.Append(m.minMicroseconds);
                 sb.Append(",\"max_us\":");
-                sb.Append(Convert.ToString(m.maxMicroseconds));
+                sb.Append(m.maxMicroseconds);
                 sb.Append("}}");
                 currentTs = currentTs + m.totalMicroseconds;
             }
+        } finally {
+            this.ExitLock();
         }
         sb.Append("]}");
         return sb.ToString();
@@ -111,15 +170,17 @@ public class ProfileSession {
 
     // 导出为 Speedscope (speedscope.app) 兼容的 JSON 格式
     public string ExportSpeedscopeJson() {
-        StringBuilder sb = new StringBuilder();
+        StringBuilder sb = new StringBuilder(256);
         sb.Append("{\"$schema\":\"https://www.speedscope.app/file-format-spec.json\",");
         sb.Append("\"exporter\":\"ZanProfileSession\",");
         sb.Append("\"name\":\"");
         Encoding.JsonEscapeTo(sb, this.sessionName);
         sb.Append("\",\"shared\":{\"frames\":[");
-        lock (this) {
-            for (int i = 0; i < this.metrics.Count; i = i + 1) {
-                if (i > 0) { sb.Append(","); }
+        this.EnterLock();
+        try {
+            int n = this.metrics.Count;
+            for (int i = 0; i < n; i = i + 1) {
+                if (i > 0) { sb.Append(','); }
                 sb.Append("{\"name\":\"");
                 Encoding.JsonEscapeTo(sb, this.metrics[i].name);
                 sb.Append("\"}");
@@ -127,29 +188,29 @@ public class ProfileSession {
             sb.Append("]},\"profiles\":[{\"type\":\"evented\",\"name\":\"");
             Encoding.JsonEscapeTo(sb, this.sessionName);
             sb.Append("\",\"unit\":\"microseconds\",\"startValue\":0,\"endValue\":");
-            long totalDuration = 0;
-            for (int i = 0; i < this.metrics.Count; i = i + 1) {
+            long totalDuration = 0L;
+            for (int i = 0; i < n; i = i + 1) {
                 totalDuration = totalDuration + this.metrics[i].totalMicroseconds;
             }
-            sb.Append(Convert.ToString(totalDuration));
+            sb.Append(totalDuration);
             sb.Append(",\"events\":[");
-            long cur = 0;
-            bool firstEvent = true;
-            for (int i = 0; i < this.metrics.Count; i = i + 1) {
+            long cur = 0L;
+            for (int i = 0; i < n; i = i + 1) {
                 ProfileMetric m = this.metrics[i];
-                if (!firstEvent) { sb.Append(","); }
+                if (i > 0) { sb.Append(','); }
                 sb.Append("{\"type\":\"O\",\"frame\":");
-                sb.Append(Convert.ToString(i));
+                sb.Append(i);
                 sb.Append(",\"at\":");
-                sb.Append(Convert.ToString(cur));
+                sb.Append(cur);
                 sb.Append("},{\"type\":\"C\",\"frame\":");
-                sb.Append(Convert.ToString(i));
+                sb.Append(i);
                 sb.Append(",\"at\":");
-                sb.Append(Convert.ToString(cur + m.totalMicroseconds));
-                sb.Append("}");
+                sb.Append(cur + m.totalMicroseconds);
+                sb.Append('}');
                 cur = cur + m.totalMicroseconds;
-                firstEvent = false;
             }
+        } finally {
+            this.ExitLock();
         }
         sb.Append("]}]}");
         return sb.ToString();

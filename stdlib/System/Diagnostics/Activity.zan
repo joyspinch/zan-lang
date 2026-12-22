@@ -17,16 +17,66 @@ public class Activity {
     public Activity parent;
 
     private static ThreadLocal<Activity> currentLocal = new ThreadLocal<Activity>();
+    private static long s_freq = 0L;
+
+    // 批量预取 OS CSPRNG 密码学随机字节池，保持 100% 操作系统真随机熵源并摊薄内核系统调用与临时 byte[] 分配
+    private static byte[] s_rngPool = new byte[512];
+    private static int s_rngPos = 512;
+    private static int s_rngLock = 0;
+
+    [AlwaysInline]
+    private static void EnterRngLock() {
+        if (Atomic.CompareExchangeBool(ref Activity.s_rngLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            return;
+        }
+        Activity.EnterRngLockContended();
+    }
+
+    [NoInline]
+    private static void EnterRngLockContended() {
+        int spins = 0;
+        while (true) {
+            while (Atomic.Load(ref Activity.s_rngLock, MemoryOrder.Relaxed) != 0) {
+                Atomic.Pause();
+                spins = spins + 1;
+                if (spins >= 64) {
+                    Thread.Sleep(0);
+                    spins = 0;
+                }
+            }
+            if (Atomic.CompareExchangeBool(ref Activity.s_rngLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+        }
+    }
+
+    [AlwaysInline]
+    private static void ExitRngLock() {
+        Atomic.Store(ref Activity.s_rngLock, 0, MemoryOrder.Release);
+    }
+
+    [AlwaysInline]
+    private static long CachedFrequency() {
+        long f = Activity.s_freq;
+        if (f > 0L) { return f; }
+        f = Stopwatch.Frequency();
+        if (f > 0L) { Activity.s_freq = f; }
+        return f;
+    }
 
     // 当前线程活动的链路追踪节点（ThreadLocal 隔离，杜绝跨线程串链与 ARC 静态根泄漏）
     public static Activity Current {
+        [AlwaysInline]
         get {
-            if (Activity.currentLocal == null) { return null; }
-            return Activity.currentLocal.Value;
+            ThreadLocal<Activity> tl = Activity.currentLocal;
+            if (tl == null) { return null; }
+            return tl.Value;
         }
+        [AlwaysInline]
         set {
-            if (Activity.currentLocal != null) {
-                Activity.currentLocal.Value = value;
+            ThreadLocal<Activity> tl = Activity.currentLocal;
+            if (tl != null) {
+                tl.Value = value;
             }
         }
     }
@@ -35,44 +85,56 @@ public class Activity {
         this.operationName = operationName != null ? operationName : "";
         this.traceId = traceId != null ? traceId : "";
         this.parentSpanId = parentSpanId != null ? parentSpanId : "";
-        this.spanId = Activity.GenerateHexId(8);
+        this.spanId = Activity.GenerateHexId8();
         this.startTimeTicks = Stopwatch.NowTicks();
-        this.durationMs = 0;
+        this.durationMs = 0L;
         this.tags = null;
         this.parent = null;
     }
 
     private static bool IsValidLowerHex(string s, int start, int len, bool allowAllZero) {
         bool nonZero = false;
+#if ZAN_SPAN_BYTE_PTR
+        nint sp = (nint)s + (nint)start;
         for (int i = 0; i < len; i = i + 1) {
-            int c = s[start + i] & 255;
-            bool isDigit = (c >= 48 && c <= 57);
-            bool isHex = (c >= 97 && c <= 102);
-            if (!isDigit && !isHex) {
+            int c = (int)NativeMemory.At<byte>(sp, (long)i);
+            if ((uint)(c - 48) > 9U && (uint)(c - 97) > 5U) {
                 return false;
             }
             if (c != 48) {
                 nonZero = true;
             }
         }
+#else
+        for (int i = 0; i < len; i = i + 1) {
+            int c = s[start + i] & 255;
+            if ((uint)(c - 48) > 9U && (uint)(c - 97) > 5U) {
+                return false;
+            }
+            if (c != 48) {
+                nonZero = true;
+            }
+        }
+#endif
         return allowAllZero || nonZero;
     }
 
     // 启动新的链路追踪活动，自动继承当前上下文或创建新根链路。
     public static Activity Start(string operationName) {
-        string tId = "";
-        string pSpanId = "";
-        Activity parentAct = Activity.Current;
+        ThreadLocal<Activity> tl = Activity.currentLocal;
+        Activity parentAct = tl != null ? tl.Value : null;
+        string tId;
+        string pSpanId;
         if (parentAct != null && parentAct.traceId != null && parentAct.traceId.Length > 0) {
             tId = parentAct.traceId;
             pSpanId = parentAct.spanId != null ? parentAct.spanId : "";
         } else {
-            tId = Activity.GenerateHexId(16);
+            tId = Activity.GenerateHexId16();
             pSpanId = "";
         }
         Activity act = new Activity(operationName, tId, pSpanId);
         act.parent = parentAct;
-        Activity.Current = act;
+        if (tl != null) { tl.Value = act; }
         return act;
     }
 
@@ -82,7 +144,6 @@ public class Activity {
         string tId = "";
         string pSpanId = "";
         if (traceparent != null && traceparent.Length == 55) {
-            // "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
             if (traceparent[0] == 48 && traceparent[1] == 48 &&
                 traceparent[2] == 45 && traceparent[35] == 45 && traceparent[52] == 45 &&
                 Activity.IsValidLowerHex(traceparent, 3, 32, false) &&
@@ -93,29 +154,76 @@ public class Activity {
             }
         }
         if (tId.Length == 0) {
-            tId = Activity.GenerateHexId(16);
+            tId = Activity.GenerateHexId16();
         }
+        ThreadLocal<Activity> tl = Activity.currentLocal;
+        Activity parentAct = tl != null ? tl.Value : null;
         Activity act = new Activity(operationName, tId, pSpanId);
-        act.parent = Activity.Current;
-        Activity.Current = act;
+        act.parent = parentAct;
+        if (tl != null) { tl.Value = act; }
         return act;
     }
 
     // 停止当前活动，计算总耗时并恢复父上下文。
     public void Stop() {
         long endTicks = Stopwatch.NowTicks();
-        long freq = Stopwatch.Frequency();
-        if (freq > 0) {
-            this.durationMs = (long)((endTicks - this.startTimeTicks) * 1000.0 / (double)freq);
+        long freq = Activity.CachedFrequency();
+        if (freq > 0L) {
+            long delta = endTicks - this.startTimeTicks;
+            if (freq == 1000000000L) {
+                this.durationMs = delta / 1000000L;
+            } else if (delta >= 0L && delta <= 9223372036854775L) {
+                this.durationMs = (delta * 1000L) / freq;
+            } else {
+                this.durationMs = (long)((double)delta * 1000.0 / (double)freq);
+            }
         }
-        if (Activity.Current == this) {
-            Activity.Current = this.parent;
+        ThreadLocal<Activity> tl = Activity.currentLocal;
+        if (tl != null && tl.Value == this) {
+            tl.Value = this.parent;
         }
     }
 
     // 生成 W3C traceparent 出站请求头。
     public string ToTraceParent() {
+#if ZAN_SPAN_BYTE_PTR
+        string t = this.traceId != null ? this.traceId : "";
+        string s = this.spanId != null ? this.spanId : "";
+        int tLen = t.Length;
+        int sLen = s.Length;
+        int total = 7 + tLen + sLen;
+        string dst = ZanCoreRt.StrAlloc((long)total);
+        nint dp = (nint)dst;
+        NativeMemory.At<byte>(dp, 0L) = (byte)48;
+        NativeMemory.At<byte>(dp, 1L) = (byte)48;
+        NativeMemory.At<byte>(dp, 2L) = (byte)45;
+        if (tLen == 32) {
+            nint tp = (nint)t;
+            NativeMemory.WriteUnaligned<ulong>(dp + (nint)3, NativeMemory.ReadUnaligned<ulong>(tp));
+            NativeMemory.WriteUnaligned<ulong>(dp + (nint)11, NativeMemory.ReadUnaligned<ulong>(tp + (nint)8));
+            NativeMemory.WriteUnaligned<ulong>(dp + (nint)19, NativeMemory.ReadUnaligned<ulong>(tp + (nint)16));
+            NativeMemory.WriteUnaligned<ulong>(dp + (nint)27, NativeMemory.ReadUnaligned<ulong>(tp + (nint)24));
+        } else if (tLen > 0) {
+            NativeMemory.Copy(dp + (nint)3, (nint)t, (ulong)tLen);
+        }
+        int dashPos = 3 + tLen;
+        NativeMemory.At<byte>(dp, (long)dashPos) = (byte)45;
+        int spanPos = dashPos + 1;
+        if (sLen == 16) {
+            nint sp = (nint)s;
+            NativeMemory.WriteUnaligned<ulong>(dp + (nint)spanPos, NativeMemory.ReadUnaligned<ulong>(sp));
+            NativeMemory.WriteUnaligned<ulong>(dp + (nint)(spanPos + 8), NativeMemory.ReadUnaligned<ulong>(sp + (nint)8));
+        } else if (sLen > 0) {
+            NativeMemory.Copy(dp + (nint)spanPos, (nint)s, (ulong)sLen);
+        }
+        int endPos = spanPos + sLen;
+        NativeMemory.At<byte>(dp, (long)endPos) = (byte)45;
+        NativeMemory.At<byte>(dp, (long)(endPos + 1)) = (byte)48;
+        NativeMemory.At<byte>(dp, (long)(endPos + 2)) = (byte)49;
+        return dst;
+#else
         return "00-" + this.traceId + "-" + this.spanId + "-01";
+#endif
     }
 
     public Activity SetTag(string key, string value) {
@@ -136,8 +244,87 @@ public class Activity {
         return "";
     }
 
+#if ZAN_SPAN_BYTE_PTR
+    [AlwaysInline]
+    private static void WriteHexU64(nint dst, ulong w) {
+        for (int i = 0; i < 8; i = i + 1) {
+            uint b = (uint)(w & 255UL);
+            w = w >> 8;
+            uint hi = b >> 4;
+            uint lo = b & 15U;
+            byte c0 = (byte)(hi + (hi < 10U ? 48U : 87U));
+            byte c1 = (byte)(lo + (lo < 10U ? 48U : 87U));
+            NativeMemory.At<byte>(dst, (long)(i * 2)) = c0;
+            NativeMemory.At<byte>(dst, (long)(i * 2 + 1)) = c1;
+        }
+    }
+#endif
+
+    private static string GenerateHexId8() {
+#if ZAN_SPAN_BYTE_PTR
+        ulong w0 = 0UL;
+        bool ok = false;
+        Activity.EnterRngLock();
+        int pos = Activity.s_rngPos;
+        if (pos + 8 > 512) {
+            if (RandomNumberGenerator.Fill(Activity.s_rngPool, 512) == 512) {
+                pos = 0;
+            }
+        }
+        if (pos + 8 <= 512) {
+            w0 = NativeMemory.ReadUnaligned<ulong>((nint)Activity.s_rngPool + (nint)pos);
+            Activity.s_rngPos = pos + 8;
+            ok = true;
+        }
+        Activity.ExitRngLock();
+        if (!ok) { return Activity.GenerateHexIdSlow(8); }
+        string s = ZanCoreRt.StrAlloc(16L);
+        Activity.WriteHexU64((nint)s, w0);
+        return s;
+#else
+        return Activity.GenerateHexIdSlow(8);
+#endif
+    }
+
+    private static string GenerateHexId16() {
+#if ZAN_SPAN_BYTE_PTR
+        ulong w0 = 0UL;
+        ulong w1 = 0UL;
+        bool ok = false;
+        Activity.EnterRngLock();
+        int pos = Activity.s_rngPos;
+        if (pos + 16 > 512) {
+            if (RandomNumberGenerator.Fill(Activity.s_rngPool, 512) == 512) {
+                pos = 0;
+            }
+        }
+        if (pos + 16 <= 512) {
+            nint p = (nint)Activity.s_rngPool + (nint)pos;
+            w0 = NativeMemory.ReadUnaligned<ulong>(p);
+            w1 = NativeMemory.ReadUnaligned<ulong>(p + (nint)8);
+            Activity.s_rngPos = pos + 16;
+            ok = true;
+        }
+        Activity.ExitRngLock();
+        if (!ok) { return Activity.GenerateHexIdSlow(16); }
+        string s = ZanCoreRt.StrAlloc(32L);
+        nint dp = (nint)s;
+        Activity.WriteHexU64(dp, w0);
+        Activity.WriteHexU64(dp + (nint)16, w1);
+        return s;
+#else
+        return Activity.GenerateHexIdSlow(16);
+#endif
+    }
+
     // 生成指定字节长度（byteCount）的十六进制随机字符串。
     public static string GenerateHexId(int byteCount) {
+        if (byteCount == 8) { return Activity.GenerateHexId8(); }
+        if (byteCount == 16) { return Activity.GenerateHexId16(); }
+        return Activity.GenerateHexIdSlow(byteCount);
+    }
+
+    private static string GenerateHexIdSlow(int byteCount) {
         if (byteCount <= 0 || byteCount > 1073741795) { return ""; }
         byte[]? b = RandomNumberGenerator.GetBytes(byteCount);
         if (b == null || b.Length < byteCount) {
@@ -148,13 +335,27 @@ public class Activity {
             }
         }
         int outLen = byteCount * 2;
+#if ZAN_SPAN_BYTE_PTR
+        string dst = ZanCoreRt.StrAlloc((long)outLen);
+        nint dp = (nint)dst;
+        for (int i = 0; i < byteCount; i = i + 1) {
+            uint v = (uint)(b[i] & 255);
+            uint hi = v >> 4;
+            uint lo = v & 15U;
+            NativeMemory.At<byte>(dp, (long)(i * 2)) = (byte)(hi + (hi < 10U ? 48U : 87U));
+            NativeMemory.At<byte>(dp, (long)(i * 2 + 1)) = (byte)(lo + (lo < 10U ? 48U : 87U));
+        }
+        return dst;
+#else
         byte[] outBuf = new byte[outLen];
-        string hex = "0123456789abcdef";
         for (int i = 0; i < byteCount; i = i + 1) {
             int v = b[i] & 255;
-            outBuf[i * 2] = (byte)(hex[v >> 4] & 255);
-            outBuf[i * 2 + 1] = (byte)(hex[v & 15] & 255);
+            int hi = v >> 4;
+            int lo = v & 15;
+            outBuf[i * 2] = (byte)(hi + (hi < 10 ? 48 : 87));
+            outBuf[i * 2 + 1] = (byte)(lo + (lo < 10 ? 48 : 87));
         }
         return outBuf.ToStr(0, outLen);
+#endif
     }
 }

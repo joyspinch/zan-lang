@@ -2,11 +2,9 @@ using System;
 
 namespace System.Threading;
 
-// 协程读写锁：多个并发读者或一个独占
-// 写者。等待者真正挂起在调度器上（经由 AsyncGate）——
-// 无轮询。写者优先：一旦写者排队，新读者
-// 便需等待，持续的读流不会饿死写操作。
-// 内部状态由 Mutex 进行轻量互斥保护，确保多 Worker 调度下的绝对线程安全。
+// 协程读写锁：多个并发读者或一个独占写者。等待者真正挂起在调度器上（经由 AsyncGate）——
+// 无轮询。写者优先：一旦写者排队，新读者便需等待，持续的读流不会饿死写操作。
+// 内部状态由内联硬件原子 TTAS 自旋锁保护，读写门句柄惰性按需创建。
 [ThreadSafe]
 public class AsyncRwLock : IDisposable {
     public int readers;
@@ -15,35 +13,72 @@ public class AsyncRwLock : IDisposable {
     public int readersWaiting;
     public AsyncGate readGate;
     public AsyncGate writeGate;
+    private int spinLock;
     private bool closed;
-    private object syncLock;
 
     public AsyncRwLock() {
         this.readers = 0;
         this.writer = false;
         this.writersWaiting = 0;
         this.readersWaiting = 0;
-        this.readGate = new AsyncGate();
-        this.writeGate = new AsyncGate();
+        this.readGate = null;
+        this.writeGate = null;
+        this.spinLock = 0;
         this.closed = false;
-        this.syncLock = new object();
+    }
+
+    [AlwaysInline]
+    private void EnterLock() {
+        if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            return;
+        }
+        this.EnterLockContended();
+    }
+
+    [NoInline]
+    private void EnterLockContended() {
+        int spins = 0;
+        while (true) {
+            while (Atomic.Load(ref this.spinLock, MemoryOrder.Relaxed) != 0) {
+                Atomic.Pause();
+                spins = spins + 1;
+                if (spins >= 64) {
+                    Thread.Sleep(0);
+                    spins = 0;
+                }
+            }
+            if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+        }
+    }
+
+    [AlwaysInline]
+    private void ExitLock() {
+        Atomic.Store(ref this.spinLock, 0, MemoryOrder.Release);
+    }
+
+    [NoInline]
+    private static void ThrowDisposed() {
+        throw new ObjectDisposedException("AsyncRwLock");
     }
 
     // 获取共享（读）访问；当写者持有锁或正在等待锁时挂起。
     // 无竞争且未取消时走同步零分配快路径直接返回 Task.CompletedTask，默认感知隐式作用域取消。
+    [AlwaysInline]
     public Task EnterRead() {
         if (!TaskTree.IsCurrentCancelled()) {
             AsyncGate rgWake = null;
             bool acquired = false;
-            lock (this.syncLock) {
-                if (!this.closed && !this.writer && this.writersWaiting == 0) {
-                    this.readers = this.readers + 1;
-                    acquired = true;
-                    if (this.readersWaiting > 0) {
-                        rgWake = this.readGate;
-                    }
+            this.EnterLock();
+            if (!this.closed && !this.writer && this.writersWaiting == 0) {
+                this.readers = this.readers + 1;
+                acquired = true;
+                if (this.readersWaiting > 0) {
+                    rgWake = this.readGate;
                 }
             }
+            this.ExitLock();
             if (acquired) {
                 if (rgWake != null) {
                     rgWake.Signal();
@@ -60,20 +95,27 @@ public class AsyncRwLock : IDisposable {
             AsyncGate rg = null;
             AsyncGate rgWake = null;
             bool acquired = false;
-            lock (this.syncLock) {
-                if (this.closed) {
-                    throw new ObjectDisposedException("AsyncRwLock");
+            bool wasClosed = false;
+            this.EnterLock();
+            if (this.closed) {
+                wasClosed = true;
+            } else if (!this.writer && this.writersWaiting == 0) {
+                this.readers = this.readers + 1;
+                acquired = true;
+                if (this.readersWaiting > 0) {
+                    rgWake = this.readGate;
                 }
-                if (!this.writer && this.writersWaiting == 0) {
-                    this.readers = this.readers + 1;
-                    acquired = true;
-                    if (this.readersWaiting > 0) {
-                        rgWake = this.readGate;
-                    }
-                } else {
-                    this.readersWaiting = this.readersWaiting + 1;
-                    rg = this.readGate;
+            } else {
+                if (this.readGate == null) {
+                    this.readGate = new AsyncGate();
                 }
+                this.readersWaiting = this.readersWaiting + 1;
+                rg = this.readGate;
+            }
+            this.ExitLock();
+
+            if (wasClosed) {
+                AsyncRwLock.ThrowDisposed();
             }
             if (acquired) {
                 // 仅当仍有排队读者时接力补发信号，防止 SignalAll 前后并发入队丢失唤醒。
@@ -86,32 +128,30 @@ public class AsyncRwLock : IDisposable {
             try {
                 ok = rg != null && await rg.Wait();
             } finally {
-                lock (this.syncLock) {
-                    if (this.readersWaiting > 0) {
-                        this.readersWaiting = this.readersWaiting - 1;
-                    }
+                this.EnterLock();
+                if (this.readersWaiting > 0) {
+                    this.readersWaiting = this.readersWaiting - 1;
                 }
+                this.ExitLock();
             }
             if (!ok) {
-                throw new ObjectDisposedException("AsyncRwLock");
+                AsyncRwLock.ThrowDisposed();
             }
         }
     }
 
     // 释放共享访问。
+    [AlwaysInline]
     public void ExitRead() {
         AsyncGate wg = null;
-        lock (this.syncLock) {
-            if (this.closed) {
-                return;
-            }
-            if (this.readers > 0) {
-                this.readers = this.readers - 1;
-                if (this.readers == 0 && this.writersWaiting > 0) {
-                    wg = this.writeGate;
-                }
+        this.EnterLock();
+        if (!this.closed && this.readers > 0) {
+            this.readers = this.readers - 1;
+            if (this.readers == 0 && this.writersWaiting > 0) {
+                wg = this.writeGate;
             }
         }
+        this.ExitLock();
         if (wg != null) {
             wg.Signal();
         }
@@ -119,15 +159,16 @@ public class AsyncRwLock : IDisposable {
 
     // 获取排他（写）访问；无读者、无写者且无排队写者时走同步零分配单锁快路径，
     // 否则挂起直到所有读线程以及当前写线程都释放，默认感知隐式作用域取消。
+    [AlwaysInline]
     public Task EnterWrite() {
         if (!TaskTree.IsCurrentCancelled()) {
             bool acquired = false;
-            lock (this.syncLock) {
-                if (!this.closed && !this.writer && this.readers == 0 && this.writersWaiting == 0) {
-                    this.writer = true;
-                    acquired = true;
-                }
+            this.EnterLock();
+            if (!this.closed && !this.writer && this.readers == 0 && this.writersWaiting == 0) {
+                this.writer = true;
+                acquired = true;
             }
+            this.ExitLock();
             if (acquired) {
                 return Task.CompletedTask;
             }
@@ -137,45 +178,60 @@ public class AsyncRwLock : IDisposable {
 
     private async Task EnterWriteSlow() {
         TaskTree.ThrowIfCurrentCancelled();
-        lock (this.syncLock) {
-            if (this.closed) {
-                throw new ObjectDisposedException("AsyncRwLock");
-            }
+        bool wasClosed = false;
+        this.EnterLock();
+        if (this.closed) {
+            wasClosed = true;
+        } else {
             this.writersWaiting = this.writersWaiting + 1;
+        }
+        this.ExitLock();
+        if (wasClosed) {
+            AsyncRwLock.ThrowDisposed();
         }
         bool acquired = false;
         try {
             while (true) {
                 TaskTree.ThrowIfCurrentCancelled();
                 AsyncGate wg = null;
-                lock (this.syncLock) {
-                    if (this.closed) {
-                        throw new ObjectDisposedException("AsyncRwLock");
-                    }
-                    if (!this.writer && this.readers == 0) {
-                        this.writersWaiting = this.writersWaiting - 1;
-                        this.writer = true;
-                        acquired = true;
-                        return;
+                wasClosed = false;
+                this.EnterLock();
+                if (this.closed) {
+                    wasClosed = true;
+                } else if (!this.writer && this.readers == 0) {
+                    this.writersWaiting = this.writersWaiting - 1;
+                    this.writer = true;
+                    acquired = true;
+                } else {
+                    if (this.writeGate == null) {
+                        this.writeGate = new AsyncGate();
                     }
                     wg = this.writeGate;
                 }
+                this.ExitLock();
+
+                if (wasClosed) {
+                    AsyncRwLock.ThrowDisposed();
+                }
+                if (acquired) {
+                    return;
+                }
                 bool ok = wg != null && await wg.Wait();
                 if (!ok) {
-                    throw new ObjectDisposedException("AsyncRwLock");
+                    AsyncRwLock.ThrowDisposed();
                 }
             }
         } finally {
             if (!acquired) {
                 AsyncGate rg = null;
-                lock (this.syncLock) {
-                    if (this.writersWaiting > 0) {
-                        this.writersWaiting = this.writersWaiting - 1;
-                    }
-                    if (!this.closed && !this.writer && this.writersWaiting == 0 && this.readersWaiting > 0) {
-                        rg = this.readGate;
-                    }
+                this.EnterLock();
+                if (this.writersWaiting > 0) {
+                    this.writersWaiting = this.writersWaiting - 1;
                 }
+                if (!this.closed && !this.writer && this.writersWaiting == 0 && this.readersWaiting > 0) {
+                    rg = this.readGate;
+                }
+                this.ExitLock();
                 if (rg != null) {
                     rg.SignalAll();
                 }
@@ -184,24 +240,25 @@ public class AsyncRwLock : IDisposable {
     }
 
     // 尝试无阻塞立即获取排他（写）访问；仅在无读者、无写者且无排队写者时成功，用于热路径避免协程分配。
+    [AlwaysInline]
     public bool TryEnterWrite() {
-        lock (this.syncLock) {
-            if (this.closed || this.writer || this.readers > 0 || this.writersWaiting > 0) {
-                return false;
-            }
+        bool got = false;
+        this.EnterLock();
+        if (!this.closed && !this.writer && this.readers == 0 && this.writersWaiting == 0) {
             this.writer = true;
-            return true;
+            got = true;
         }
+        this.ExitLock();
+        return got;
     }
 
     // 释放排他访问：写者优先，有排队写者时仅唤醒写者；否则一次性 SignalAll 放行全部等待读者。
+    [AlwaysInline]
     public void ExitWrite() {
         AsyncGate wg = null;
         AsyncGate rg = null;
-        lock (this.syncLock) {
-            if (this.closed || !this.writer) {
-                return;
-            }
+        this.EnterLock();
+        if (!this.closed && this.writer) {
             this.writer = false;
             if (this.writersWaiting > 0) {
                 wg = this.writeGate;
@@ -209,6 +266,7 @@ public class AsyncRwLock : IDisposable {
                 rg = this.readGate;
             }
         }
+        this.ExitLock();
         if (wg != null) {
             wg.Signal();
         } else if (rg != null) {
@@ -218,38 +276,35 @@ public class AsyncRwLock : IDisposable {
 
     // 当前读线程数（诊断用）。
     public int ReaderCount() {
-        lock (this.syncLock) {
-            if (this.closed) {
-                return 0;
-            }
-            return this.readers;
-        }
+        this.EnterLock();
+        int r = this.closed ? 0 : this.readers;
+        this.ExitLock();
+        return r;
     }
 
     // 当前是否有写线程持有锁（诊断用）。
     public bool IsWriteLocked() {
-        lock (this.syncLock) {
-            if (this.closed) {
-                return false;
-            }
-            return this.writer;
-        }
+        this.EnterLock();
+        bool w = !this.closed && this.writer;
+        this.ExitLock();
+        return w;
     }
 
-    // 释放读/写两个门的底层句柄及互斥锁（锁废弃时调用）。
+    // 释放读/写两个门的底层句柄（锁废弃时调用）。
     public void Close() {
         AsyncGate rg = null;
         AsyncGate wg = null;
-        lock (this.syncLock) {
-            if (this.closed) {
-                return;
-            }
-            this.closed = true;
-            rg = this.readGate;
-            this.readGate = null;
-            wg = this.writeGate;
-            this.writeGate = null;
+        this.EnterLock();
+        if (this.closed) {
+            this.ExitLock();
+            return;
         }
+        this.closed = true;
+        rg = this.readGate;
+        this.readGate = null;
+        wg = this.writeGate;
+        this.writeGate = null;
+        this.ExitLock();
         if (rg != null) {
             rg.Close();
         }
@@ -259,6 +314,7 @@ public class AsyncRwLock : IDisposable {
     }
 
     // 实现 IDisposable 接口，与 Close 语义对齐
+    [AlwaysInline]
     public void Dispose() {
         this.Close();
     }

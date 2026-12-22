@@ -7,6 +7,9 @@ namespace System.Threading;
 public class CancellationTokenSource : IDisposable {
     CancellationToken token;
     bool isDisposed;
+    int spinLock;
+    CancellationTokenRegistration linked1;
+    CancellationTokenRegistration linked2;
     List<CancellationTokenRegistration> linkedRegistrations;
     Timer cancelTimer;
 
@@ -17,8 +20,42 @@ public class CancellationTokenSource : IDisposable {
     public CancellationTokenSource() {
         this.token = new CancellationToken();
         this.isDisposed = false;
-        this.linkedRegistrations = new List<CancellationTokenRegistration>();
+        this.spinLock = 0;
+        this.linked1 = null;
+        this.linked2 = null;
+        this.linkedRegistrations = null;
         this.cancelTimer = null;
+    }
+
+    [AlwaysInline]
+    private void EnterLock() {
+        if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            return;
+        }
+        this.EnterLockContended();
+    }
+
+    [NoInline]
+    private void EnterLockContended() {
+        int spins = 0;
+        while (true) {
+            while (Atomic.Load(ref this.spinLock, MemoryOrder.Relaxed) != 0) {
+                Atomic.Pause();
+                spins = spins + 1;
+                if (spins >= 64) {
+                    Thread.Sleep(0);
+                    spins = 0;
+                }
+            }
+            if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+        }
+    }
+
+    [AlwaysInline]
+    private void ExitLock() {
+        Atomic.Store(ref this.spinLock, 0, MemoryOrder.Release);
     }
 
     // 创建在指定毫秒后自动触发取消的 CancellationTokenSource。
@@ -28,20 +65,12 @@ public class CancellationTokenSource : IDisposable {
         return cts;
     }
 
-    private void StopTimerLocked() {
-        Timer t = this.cancelTimer;
-        if (t != null) {
-            this.cancelTimer = null;
-            t.Stop();
-        }
-    }
-
     private void OnCancelTimer() {
         Timer t = null;
-        lock (this) {
-            t = this.cancelTimer;
-            this.cancelTimer = null;
-        }
+        this.EnterLock();
+        t = this.cancelTimer;
+        this.cancelTimer = null;
+        this.ExitLock();
         if (t != null) {
             t.Stop();
         }
@@ -51,13 +80,20 @@ public class CancellationTokenSource : IDisposable {
     private void AddLinked(CancellationTokenRegistration reg) {
         if (reg == null) { return; }
         bool disposeNow = false;
-        lock (this) {
-            if (this.isDisposed || this.linkedRegistrations == null || this.token.IsCancellationRequested) {
-                disposeNow = true;
-            } else {
-                this.linkedRegistrations.Add(reg);
+        this.EnterLock();
+        if (this.isDisposed || this.token.IsCancellationRequested) {
+            disposeNow = true;
+        } else if (this.linked1 == null) {
+            this.linked1 = reg;
+        } else if (this.linked2 == null) {
+            this.linked2 = reg;
+        } else {
+            if (this.linkedRegistrations == null) {
+                this.linkedRegistrations = new List<CancellationTokenRegistration>();
             }
+            this.linkedRegistrations.Add(reg);
         }
+        this.ExitLock();
         if (disposeNow) {
             reg.Dispose();
         }
@@ -91,22 +127,40 @@ public class CancellationTokenSource : IDisposable {
 
     // 获取关联的 CancellationToken。
     public CancellationToken Token {
+        [AlwaysInline]
         get { return this.token; }
     }
 
     // 请求取消操作。
     public void Cancel() {
+        Timer oldTimer = null;
+        CancellationTokenRegistration r1 = null;
+        CancellationTokenRegistration r2 = null;
         List<CancellationTokenRegistration> regs = null;
-        lock (this) {
-            if (this.isDisposed) { return; }
-            this.StopTimerLocked();
-            if (this.linkedRegistrations != null && this.linkedRegistrations.Count > 0) {
-                regs = this.linkedRegistrations;
-                this.linkedRegistrations = new List<CancellationTokenRegistration>();
-            }
+        this.EnterLock();
+        if (this.isDisposed) {
+            this.ExitLock();
+            return;
+        }
+        oldTimer = this.cancelTimer;
+        this.cancelTimer = null;
+        r1 = this.linked1;
+        this.linked1 = null;
+        r2 = this.linked2;
+        this.linked2 = null;
+        if (this.linkedRegistrations != null && this.linkedRegistrations.Count > 0) {
+            regs = this.linkedRegistrations;
+            this.linkedRegistrations = null;
+        }
+        this.ExitLock();
+
+        if (oldTimer != null) {
+            oldTimer.Stop();
         }
         this.token.CancelInternal();
         // 联动源触发取消后，立即注销向所有父级注册的回调句柄，解除环形依赖与闭包生命周期悬挂
+        if (r1 != null) { r1.Dispose(); }
+        if (r2 != null) { r2.Dispose(); }
         if (regs != null) {
             for (int i = 0; i < regs.Count; i = i + 1) {
                 regs[i].Dispose();
@@ -119,37 +173,74 @@ public class CancellationTokenSource : IDisposable {
     public void CancelAfter(int delayMs) {
         if (delayMs < -1) { throw new ArgumentOutOfRangeException("delayMs"); }
         if (delayMs == -1) {
-            lock (this) { this.StopTimerLocked(); }
+            Timer old = null;
+            this.EnterLock();
+            old = this.cancelTimer;
+            this.cancelTimer = null;
+            this.ExitLock();
+            if (old != null) { old.Stop(); }
             return;
         }
         if (delayMs == 0) {
             this.Cancel();
             return;
         }
-        lock (this) {
-            if (this.isDisposed || this.token.IsCancellationRequested) { return; }
-            this.StopTimerLocked();
-            CancellationTokenSource self = this;
-            Timer t = new Timer(delayMs, () => {
-                self.OnCancelTimer();
-            });
+        CancellationTokenSource self = this;
+        Timer t = new Timer(delayMs, () => {
+            self.OnCancelTimer();
+        });
+        Timer oldTimer = null;
+        bool active = false;
+        this.EnterLock();
+        if (!this.isDisposed && !this.token.IsCancellationRequested) {
+            oldTimer = this.cancelTimer;
             this.cancelTimer = t;
-            if (!t.Start()) {
+            active = true;
+        }
+        this.ExitLock();
+        if (oldTimer != null) {
+            oldTimer.Stop();
+        }
+        if (!active) {
+            t.Stop();
+            return;
+        }
+        if (!t.Start()) {
+            this.EnterLock();
+            if (this.cancelTimer == t) {
                 this.cancelTimer = null;
             }
+            this.ExitLock();
         }
     }
 
     // 释放关联资源。
     public void Dispose() {
+        Timer oldTimer = null;
+        CancellationTokenRegistration r1 = null;
+        CancellationTokenRegistration r2 = null;
         List<CancellationTokenRegistration> regs = null;
-        lock (this) {
-            if (this.isDisposed) { return; }
-            this.isDisposed = true;
-            this.StopTimerLocked();
-            regs = this.linkedRegistrations;
-            this.linkedRegistrations = null;
+        this.EnterLock();
+        if (this.isDisposed) {
+            this.ExitLock();
+            return;
         }
+        this.isDisposed = true;
+        oldTimer = this.cancelTimer;
+        this.cancelTimer = null;
+        r1 = this.linked1;
+        this.linked1 = null;
+        r2 = this.linked2;
+        this.linked2 = null;
+        regs = this.linkedRegistrations;
+        this.linkedRegistrations = null;
+        this.ExitLock();
+
+        if (oldTimer != null) {
+            oldTimer.Stop();
+        }
+        if (r1 != null) { r1.Dispose(); }
+        if (r2 != null) { r2.Dispose(); }
         if (regs != null) {
             for (int i = 0; i < regs.Count; i = i + 1) {
                 regs[i].Dispose();
@@ -158,5 +249,4 @@ public class CancellationTokenSource : IDisposable {
         }
         this.token.Close();
     }
-
 }

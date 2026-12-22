@@ -190,6 +190,52 @@ static partial class RtSyncTable {
         return hash != 0UL ? hash : 1UL;
     }
 
+    [AlwaysInline]
+    internal static ulong HashKeyBounded(nint key, uint maxKeySize, out ulong outLen) {
+        outLen = 0UL;
+        if (key == (nint)0) return 0UL;
+        ulong hash = 1469598103934665603UL;
+        ulong limit = (ulong)maxKeySize;
+        ulong i = 0UL;
+        while (i <= limit) {
+            byte b = NativeMemory.At<byte>(key, (long)i);
+            if (b == (byte)0) {
+                if (i == 0UL) return 0UL;
+                outLen = i;
+                return hash != 0UL ? hash : 1UL;
+            }
+            hash ^= (ulong)b;
+            hash *= 1099511628211UL;
+            i++;
+        }
+        return 0UL;
+    }
+
+    [AlwaysInline]
+    internal static bool KeyEqualsLen(nint rowKey, nint key, ulong keyLen, uint keySize) {
+        ulong cmpBytes = keyLen < (ulong)keySize ? (keyLen + 1UL) : keyLen;
+        ulong off = 0UL;
+        while (off + 8UL <= cmpBytes) {
+            if (NativeMemory.ReadUnaligned<ulong>(rowKey + (nint)off) != NativeMemory.ReadUnaligned<ulong>(key + (nint)off)) {
+                return false;
+            }
+            off += 8UL;
+        }
+        if (off + 4UL <= cmpBytes) {
+            if (NativeMemory.ReadUnaligned<uint>(rowKey + (nint)off) != NativeMemory.ReadUnaligned<uint>(key + (nint)off)) {
+                return false;
+            }
+            off += 4UL;
+        }
+        while (off < cmpBytes) {
+            if (NativeMemory.At<byte>(rowKey, (long)off) != NativeMemory.At<byte>(key, (long)off)) {
+                return false;
+            }
+            off += 1UL;
+        }
+        return true;
+    }
+
     static ulong RoundCapacity(ulong cap) {
         ulong r = 1UL;
         while (r < cap && r < ShmTblOff.MAX_CAPACITY) r <<= 1;
@@ -362,15 +408,24 @@ static partial class RtSyncTable {
 
     internal static nint FindColumn(nint table, nint colName, uint colType) {
         if (table == (nint)0 || colName == (nint)0) return (nint)0;
+        byte c0 = NativeMemory.At<byte>(colName, 0L);
+        if (c0 == (byte)0) return (nint)0;
         nint snap = table + (nint)ShmTblOff.T_SNAP;
         uint cnt = NativeMemory.Read<uint>(snap + (nint)ShmTblOff.H_COLUMN_COUNT);
         if (cnt > ShmTblOff.MAX_COLUMNS) cnt = ShmTblOff.MAX_COLUMNS;
         nint cols = snap + (nint)ShmTblOff.H_COLUMNS;
         for (uint i = 0U; i < cnt; i++) {
             nint col = cols + (nint)((long)i * ShmTblOff.COL_SIZE);
-            if (NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_TYPE) == colType &&
-                SyncPlat.CStrCmp(col + (nint)ShmTblOff.COL_NAME, colName) == 0) {
-                return col;
+            if (NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_TYPE) != colType) continue;
+            nint cn = col + (nint)ShmTblOff.COL_NAME;
+            if (NativeMemory.At<byte>(cn, 0L) != c0) continue;
+            long k = 1L;
+            while (true) {
+                byte a = NativeMemory.At<byte>(cn, k);
+                byte b = NativeMemory.At<byte>(colName, k);
+                if (a != b) break;
+                if (a == (byte)0) return col;
+                k += 1L;
             }
         }
         return (nint)0;
@@ -400,6 +455,13 @@ static partial class RtSyncTable {
         if (NativeMemory.Read<ulong>(row + (nint)ShmTblOff.R_HASH) != hash) return false;
         if (key != (nint)0 && SyncPlat.CStrNCmp(row + (nint)ShmTblOff.R_KEY, key, (ulong)keySize) != 0) return false;
         return true;
+    }
+
+    [AlwaysInline]
+    internal static bool RowRevalidateFast(nint row, ulong hash, nint key, ulong keyLen, uint keySize) {
+        if (LoadState(row) != ShmTblOff.SLOT_USED) return false;
+        if (NativeMemory.Read<ulong>(row + (nint)ShmTblOff.R_HASH) != hash) return false;
+        return KeyEqualsLen(row + (nint)ShmTblOff.R_KEY, key, keyLen, keySize);
     }
 
     // ---- Min-expiry heap ----
@@ -539,20 +601,22 @@ static partial class RtSyncTable {
 
     // ---- Slot lookup & publish ----
 
-    static nint FindKeySlot(nint header, nint key, ulong hash, bool insert) {
+    static nint FindKeySlotLen(nint header, nint key, ulong keyLen, uint keySize, ulong hash, bool insert) {
         ulong cap = NativeMemory.Read<ulong>(header + (nint)ShmTblOff.H_CAPACITY);
         ulong cnt = NativeMemory.Read<ulong>(header + (nint)ShmTblOff.H_COUNT);
         if (insert && cnt >= cap - cap / 8UL) return (nint)0;
 
-        uint keySize = NativeMemory.Read<uint>(header + (nint)ShmTblOff.H_KEY_SIZE);
+        ulong stride = (ulong)NativeMemory.Read<uint>(header + (nint)ShmTblOff.H_ROW_STRIDE);
+        nint rowsBase = header + (nint)ShmTblOff.HDR_SIZE;
+        ulong mask = cap - 1UL;
         nint firstTomb = (nint)0;
         for (ulong probe = 0UL; probe < cap; probe++) {
-            ulong index = (hash + probe) & (cap - 1UL);
-            nint row = RowAt(header, index);
+            ulong index = (hash + probe) & mask;
+            nint row = rowsBase + (nint)(index * stride);
             uint st = LoadState(row);
             if (st == ShmTblOff.SLOT_USED) {
                 if (NativeMemory.Read<ulong>(row + (nint)ShmTblOff.R_HASH) == hash &&
-                    SyncPlat.CStrNCmp(row + (nint)ShmTblOff.R_KEY, key, (ulong)keySize) == 0) {
+                    KeyEqualsLen(row + (nint)ShmTblOff.R_KEY, key, keyLen, keySize)) {
                     return row;
                 }
                 continue;
@@ -567,6 +631,13 @@ static partial class RtSyncTable {
         return insert ? firstTomb : (nint)0;
     }
 
+    static nint FindKeySlot(nint header, nint key, ulong hash, bool insert) {
+        uint keySize = NativeMemory.Read<uint>(header + (nint)ShmTblOff.H_KEY_SIZE);
+        ulong keyLen = SyncPlat.StrNLen(key, (ulong)keySize + 1UL);
+        if (keyLen == 0UL || keyLen > (ulong)keySize) return (nint)0;
+        return FindKeySlotLen(header, key, keyLen, keySize, hash, insert);
+    }
+
     static void PublishKeyRow(nint header, nint row, nint key, ulong keyLen, ulong hash) {
         uint keySize = NativeMemory.Read<uint>(header + (nint)ShmTblOff.H_KEY_SIZE);
         NativeMemory.Write<ulong>(row + (nint)ShmTblOff.R_HASH, hash);
@@ -579,27 +650,41 @@ static partial class RtSyncTable {
         NativeMemory.Write<ulong>(header + (nint)ShmTblOff.H_COUNT, cnt + 1UL);
     }
 
-    static nint FindRow(nint header, nint key, bool create) {
-        if (key == (nint)0) return (nint)0;
-        uint keySize = NativeMemory.Read<uint>(header + (nint)ShmTblOff.H_KEY_SIZE);
-        ulong keyLen = SyncPlat.StrNLen(key, (ulong)keySize + 1UL);
-        if (keyLen == 0UL || keyLen > (ulong)keySize) return (nint)0;
-        ulong hash = HashBytes(key);
-        nint row = FindKeySlot(header, key, hash, create);
+    static nint FindRowPrehashed(nint header, nint key, ulong keyLen, uint keySize, ulong hash, bool create) {
+        nint row = FindKeySlotLen(header, key, keyLen, keySize, hash, create);
         if (create && row != (nint)0 && LoadState(row) != ShmTblOff.SLOT_USED) {
             PublishKeyRow(header, row, key, keyLen, hash);
         }
         return row;
     }
 
-    internal static nint RowFor(nint header, nint key, bool create) {
+    static nint FindRow(nint header, nint key, bool create) {
+        if (key == (nint)0) return (nint)0;
+        uint keySize = NativeMemory.Read<uint>(header + (nint)ShmTblOff.H_KEY_SIZE);
+        ulong keyLen = 0UL;
+        ulong hash = HashKeyBounded(key, keySize, out keyLen);
+        if (hash == 0UL) return (nint)0;
+        return FindRowPrehashed(header, key, keyLen, keySize, hash, create);
+    }
+
+    internal static nint RowForPrehashed(nint header, nint key, uint keySize, bool create, out ulong outHash, out ulong outKeyLen) {
+        outKeyLen = 0UL;
+        outHash = HashKeyBounded(key, keySize, out outKeyLen);
+        if (outHash == 0UL) return (nint)0;
         PurgeExpired(header);
-        nint row = FindRow(header, key, false);
+        nint row = FindRowPrehashed(header, key, outKeyLen, keySize, outHash, false);
         if (row != (nint)0 || !create) return row;
         StructLock(header);
-        row = FindRow(header, key, true);
+        row = FindRowPrehashed(header, key, outKeyLen, keySize, outHash, true);
         StructUnlock(header);
         return row;
+    }
+
+    internal static nint RowFor(nint header, nint key, bool create) {
+        uint keySize = NativeMemory.Read<uint>(header + (nint)ShmTblOff.H_KEY_SIZE);
+        ulong hash = 0UL;
+        ulong keyLen = 0UL;
+        return RowForPrehashed(header, key, keySize, create, out hash, out keyLen);
     }
 
     internal static nint FindRowHash(nint header, ulong hash, bool create) {

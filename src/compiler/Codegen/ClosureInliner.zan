@@ -22,13 +22,13 @@ public static class ClosureInliner {
     private const int MaxDelegateInsts = 12;
     private const int MaxDelegateSites = 8;
     private const int MaxProbeSitesPerFunction = 64;
-    private const int MaxArcInlineCallerInsts = 220;
-    private const int MaxArcInlineSitesPerFunction = 16;
+    private const int MaxArcInlineCallerInsts = 360;
+    private const int MaxArcInlineSitesPerFunction = 24;
     private const int MaxDtorArcInlineInsts = 48;
     private const int MaxDtorArcInlineSites = 4;
     private const uint FunctionIndex = 0xFFFFFFFFU;
     private const string CallerCleanup =
-        "function(sroa,early-cse<memssa>,gvn,instcombine<no-verify-fixpoint>,simplifycfg,loop-mssa(licm),indvars,simple-loop-unswitch,loop-vectorize,instcombine<no-verify-fixpoint>,simplifycfg)";
+        "function(sroa,early-cse<memssa>,gvn,instcombine<no-verify-fixpoint>,reassociate,simplifycfg,loop-mssa(licm),indvars,simple-loop-unswitch,loop-vectorize,reassociate,instcombine<no-verify-fixpoint>,simplifycfg)";
 
     public static int Run(LlvmModule mod, LlvmTargetMachine tm) {
         return ClosureInliner.Run(mod, tm, false);
@@ -57,12 +57,21 @@ public static class ClosureInliner {
         nint lenProbe = ClosureInliner.FindFunction(m, "zan_str_len_fast");
         nint idxProbe = ClosureInliner.FindFunction(m, "zan_str_idx_limit");
         nint ehTls = ClosureInliner.FindFunction(m, "zan_eh_tls_cached");
-        nint arcRet = optSize ? 0 : ClosureInliner.FindFunction(m, "zan_arc_retain_fast");
-        nint arcRel = optSize ? 0 : ClosureInliner.FindFunction(m, "zan_arc_release_fast");
-        nint strRet = optSize ? 0 : ClosureInliner.FindFunction(m, "zan_str_retain_fast");
-        nint strRel = optSize ? 0 : ClosureInliner.FindFunction(m, "zan_str_release_fast");
-        nint arrRet = optSize ? 0 : ClosureInliner.FindFunction(m, "zan_arr_retain_fast");
-        nint arrRel = optSize ? 0 : ClosureInliner.FindFunction(m, "zan_arr_release_fast");
+        nint arcRetAll = ClosureInliner.FindFunction(m, "zan_arc_retain_fast");
+        nint arcRelAll = ClosureInliner.FindFunction(m, "zan_arc_release_fast");
+        nint strRetAll = ClosureInliner.FindFunction(m, "zan_str_retain_fast");
+        nint strRelAll = ClosureInliner.FindFunction(m, "zan_str_release_fast");
+        nint arrRetAll = ClosureInliner.FindFunction(m, "zan_arr_retain_fast");
+        nint arrRelAll = ClosureInliner.FindFunction(m, "zan_arr_release_fast");
+        nint arcRet = optSize ? 0 : arcRetAll;
+        nint arcRel = optSize ? 0 : arcRelAll;
+        nint strRet = optSize ? 0 : strRetAll;
+        nint strRel = optSize ? 0 : strRelAll;
+        nint arrRet = optSize ? 0 : arrRetAll;
+        nint arrRel = optSize ? 0 : arrRelAll;
+        bool canEraseNullArc = LlvmLib.FnGetNumOperands != 0 && LlvmLib.FnGetOperand != 0 &&
+            LlvmLib.FnIsNull != 0 && LlvmLib.FnInstructionEraseFromParent != 0 &&
+            (arcRetAll != 0 || arcRelAll != 0 || strRetAll != 0 || strRelAll != 0 || arrRetAll != 0 || arrRelAll != 0);
         uint delegateKind = 0U;
         uint noInline = 0U;
         if (!optSize && LlvmLib.FnRunPassesOnFunction != 0 && LlvmLib.FnGetMetadata != 0 &&
@@ -73,8 +82,10 @@ public static class ClosureInliner {
             LlvmLib.FreeCString(attrName);
             if (noInline != 0U) { delegateKind = mod.Context.GetMDKindID("zan.delegate"); }
         }
-        if (delegateKind == 0U && smallCount == 0 && lenProbe == 0 && idxProbe == 0 && ehTls == 0 && arcRet == 0 && arcRel == 0 &&
-            strRet == 0 && strRel == 0 && arrRet == 0 && arrRel == 0) { return 0; }
+        if (!canEraseNullArc && delegateKind == 0U && smallCount == 0 && lenProbe == 0 && idxProbe == 0 && ehTls == 0 &&
+            arcRet == 0 && arcRel == 0 && strRet == 0 && strRel == 0 && arrRet == 0 && arrRel == 0) {
+            return 0;
+        }
 
         List<nint> callers = new List<nint>();
         int sites = 0;
@@ -95,9 +106,20 @@ public static class ClosureInliner {
                 while (bb != 0) {
                     nint ins = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstInstruction, bb);
                     while (ins != 0) {
-                        fnInsts = fnInsts + 1;
+                        nint nextIns = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextInstruction, ins);
                         if (NativeMemory.Invoke<nint>(LlvmLib.FnIsACallInst, ins) != 0) {
                             nint callee = NativeMemory.Invoke<nint>(LlvmLib.FnGetCalledValue, ins);
+                            if (canEraseNullArc && callee != 0 &&
+                                (callee == arcRetAll || callee == arcRelAll ||
+                                 callee == strRetAll || callee == strRelAll ||
+                                 callee == arrRetAll || callee == arrRelAll) &&
+                                NativeMemory.Invoke<int>(LlvmLib.FnGetNumOperands, ins) >= 2 &&
+                                NativeMemory.Invoke<int>(LlvmLib.FnIsNull, NativeMemory.Invoke<nint>(LlvmLib.FnGetOperand, ins, 0U)) != 0) {
+                                NativeMemory.InvokeVoid(LlvmLib.FnInstructionEraseFromParent, ins);
+                                ins = nextIns;
+                                continue;
+                            }
+                            fnInsts = fnInsts + 1;
                             if (callee != 0 && small.Contains((long)callee) &&
                                 mod.AddValueAttr(ins, FunctionIndex, "alwaysinline", 0UL, true)) {
                                 sites = sites + 1;
@@ -115,8 +137,10 @@ public static class ClosureInliner {
                                 sites++;
                                 hit = true;
                             }
+                        } else {
+                            fnInsts = fnInsts + 1;
                         }
-                        ins = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextInstruction, ins);
+                        ins = nextIns;
                     }
                     bb = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextBasicBlock, bb);
                 }

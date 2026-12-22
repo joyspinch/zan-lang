@@ -899,50 +899,111 @@ public class UnicodeCase {
         return buf.ToStr(0, pos);
     }
 
-    // 字符串 Unicode 大写转换，包含 1:N 完整扩张（如 'ß' -> "SS"）。
-    public static string ToUpper(string s) {
-        if (s == null || s.Length == 0) { return s; }
-
-        int slen = s.Length;
-        if (NativeMemory.IsAscii((nint)s, slen)) {
-            return s.ToUpperAscii();
-        }
-
-        byte[] buf = new byte[slen + 16];
-        int pos = 0;
-        nint sPtr = (nint)s;
-        Span<byte> sb = new Span<byte>(sPtr, slen);
+    // 零分配扫描首个大小写变化的字节偏移；若整串无需变化则返回 slen（直返原串，0 堆分配）。
+    private static int FindFirstCaseChange(string s, nint sPtr, int slen, bool toUpper) {
         int idx = 0;
         while (idx < slen) {
-            int b0 = sb[idx] & 255;
+            if (idx + 8 <= slen) {
+                ulong w = NativeMemory.ReadUnaligned<ulong>(sPtr + (nint)idx);
+                if ((w & 0x8080808080808080UL) == 0UL) {
+                    ulong m = toUpper
+                        ? (((w + 0x1F1F1F1F1F1F1F1FUL) ^ (w + 0x0505050505050505UL)) & 0x8080808080808080UL)
+                        : (((w + 0x3F3F3F3F3F3F3F3FUL) ^ (w + 0x2525252525252525UL)) & 0x8080808080808080UL);
+                    if (m == 0UL) {
+                        idx += 8;
+                        continue;
+                    }
+                }
+            }
+            int b0 = (int)NativeMemory.At<byte>(sPtr, (long)idx);
             if (b0 < 0x80) {
-                if (pos >= buf.Length) { buf = GrowByteBuf(buf, pos, pos + 16); }
-                if (b0 >= 97 && b0 <= 122) { b0 = b0 - 32; }
-                buf[pos] = (byte)b0;
-                pos = pos + 1;
-                idx = idx + 1;
+                if (toUpper ? (b0 >= 97 && b0 <= 122) : (b0 >= 65 && b0 <= 90)) {
+                    return idx;
+                }
+                idx += 1;
                 continue;
             }
             if (b0 >= 0xE4 && b0 <= 0xE9 && idx + 2 < slen) {
-                int b1 = sb[idx + 1] & 255;
-                int b2 = sb[idx + 2] & 255;
-                if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
-                    int cjk = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
-                    if (cjk >= 0x4E00 && cjk <= 0x9FFF) {
-                        if (pos + 3 > buf.Length) { buf = GrowByteBuf(buf, pos, pos + 16); }
-                        buf[pos] = (byte)b0;
-                        buf[pos + 1] = (byte)b1;
-                        buf[pos + 2] = (byte)b2;
-                        pos = pos + 3;
-                        idx = idx + 3;
-                        continue;
-                    }
+                int b1 = (int)NativeMemory.At<byte>(sPtr, (long)(idx + 1));
+                int b2 = (int)NativeMemory.At<byte>(sPtr, (long)(idx + 2));
+                if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && !(b0 == 0xE4 && b1 < 0xB8)) {
+                    idx += 3;
+                    continue;
                 }
             }
             long res = Encoding.DecodeCodePointFast(s, idx);
             int cp = (int)(res & 0xFFFFFFFFL);
             int step = (int)(res >> 32);
-            idx = idx + step;
+            if (toUpper) {
+                if (cp >= 223 && UnicodeTables.ToUpperMulti(cp).Length > 0) { return idx; }
+                if (!((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xAC00 && cp <= 0xD7A3)) && char.ToUpper(cp) != cp) {
+                    return idx;
+                }
+            } else {
+                if (!((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xAC00 && cp <= 0xD7A3)) && char.ToLower(cp) != cp) {
+                    return idx;
+                }
+            }
+            idx += step;
+        }
+        return slen;
+    }
+
+    // 字符串 Unicode 大写转换，包含 1:N 完整扩张（如 'ß' -> "SS"）。
+    public static string ToUpper(string s) {
+        if (s == null || s.Length == 0) { return s; }
+
+        int slen = s.Length;
+        nint sPtr = (nint)s;
+        if (NativeMemory.IsAscii(sPtr, slen)) {
+            return s.ToUpperAscii();
+        }
+        int first = FindFirstCaseChange(s, sPtr, slen, true);
+        if (first == slen) { return s; }
+
+        byte[] buf = new byte[slen + 16];
+        int pos = first;
+        if (first > 0) {
+            NativeMemory.Copy((nint)buf, sPtr, (long)first);
+        }
+        int idx = first;
+        while (idx < slen) {
+            if (idx + 8 <= slen && pos + 8 <= buf.Length) {
+                ulong w = NativeMemory.ReadUnaligned<ulong>(sPtr + (nint)idx);
+                if ((w & 0x8080808080808080UL) == 0UL) {
+                    ulong m = ((w + 0x1F1F1F1F1F1F1F1FUL) ^ (w + 0x0505050505050505UL)) & 0x8080808080808080UL;
+                    NativeMemory.WriteUnaligned<ulong>((nint)buf + (nint)pos, w ^ (m >> 2));
+                    pos += 8;
+                    idx += 8;
+                    continue;
+                }
+            }
+            int b0 = (int)NativeMemory.At<byte>(sPtr, (long)idx);
+            if (b0 < 0x80) {
+                if (pos >= buf.Length) { buf = GrowByteBuf(buf, pos, pos + 16); }
+                if (b0 >= 97 && b0 <= 122) { b0 = b0 - 32; }
+                ZanCoreRt.ArrSet<byte>(buf, pos, (byte)b0);
+                pos += 1;
+                idx += 1;
+                continue;
+            }
+            if (b0 >= 0xE4 && b0 <= 0xE9 && idx + 2 < slen) {
+                int b1 = (int)NativeMemory.At<byte>(sPtr, (long)(idx + 1));
+                int b2 = (int)NativeMemory.At<byte>(sPtr, (long)(idx + 2));
+                if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && !(b0 == 0xE4 && b1 < 0xB8)) {
+                    if (pos + 3 > buf.Length) { buf = GrowByteBuf(buf, pos, pos + 16); }
+                    nint bp = (nint)buf + (nint)pos;
+                    NativeMemory.At<byte>(bp, 0L) = (byte)b0;
+                    NativeMemory.At<byte>(bp, 1L) = (byte)b1;
+                    NativeMemory.At<byte>(bp, 2L) = (byte)b2;
+                    pos += 3;
+                    idx += 3;
+                    continue;
+                }
+            }
+            long res = Encoding.DecodeCodePointFast(s, idx);
+            int cp = (int)(res & 0xFFFFFFFFL);
+            idx += (int)(res >> 32);
 
             if (cp >= 223) {
                 string multi = UnicodeTables.ToUpperMulti(cp);
@@ -963,45 +1024,56 @@ public class UnicodeCase {
         if (s == null || s.Length == 0) { return s; }
 
         int slen = s.Length;
-        if (NativeMemory.IsAscii((nint)s, slen)) {
+        nint sPtr = (nint)s;
+        if (NativeMemory.IsAscii(sPtr, slen)) {
             return s.ToLowerAscii();
         }
+        int first = FindFirstCaseChange(s, sPtr, slen, false);
+        if (first == slen) { return s; }
 
         byte[] buf = new byte[slen + 16];
-        int pos = 0;
-        nint sPtr = (nint)s;
-        Span<byte> sb = new Span<byte>(sPtr, slen);
-        int idx = 0;
+        int pos = first;
+        if (first > 0) {
+            NativeMemory.Copy((nint)buf, sPtr, (long)first);
+        }
+        int idx = first;
         while (idx < slen) {
-            int b0 = sb[idx] & 255;
+            if (idx + 8 <= slen && pos + 8 <= buf.Length) {
+                ulong w = NativeMemory.ReadUnaligned<ulong>(sPtr + (nint)idx);
+                if ((w & 0x8080808080808080UL) == 0UL) {
+                    ulong m = ((w + 0x3F3F3F3F3F3F3F3FUL) ^ (w + 0x2525252525252525UL)) & 0x8080808080808080UL;
+                    NativeMemory.WriteUnaligned<ulong>((nint)buf + (nint)pos, w | (m >> 2));
+                    pos += 8;
+                    idx += 8;
+                    continue;
+                }
+            }
+            int b0 = (int)NativeMemory.At<byte>(sPtr, (long)idx);
             if (b0 < 0x80) {
                 if (pos >= buf.Length) { buf = GrowByteBuf(buf, pos, pos + 16); }
                 if (b0 >= 65 && b0 <= 90) { b0 = b0 + 32; }
-                buf[pos] = (byte)b0;
-                pos = pos + 1;
-                idx = idx + 1;
+                ZanCoreRt.ArrSet<byte>(buf, pos, (byte)b0);
+                pos += 1;
+                idx += 1;
                 continue;
             }
             if (b0 >= 0xE4 && b0 <= 0xE9 && idx + 2 < slen) {
-                int b1 = sb[idx + 1] & 255;
-                int b2 = sb[idx + 2] & 255;
-                if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
-                    int cjk = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
-                    if (cjk >= 0x4E00 && cjk <= 0x9FFF) {
-                        if (pos + 3 > buf.Length) { buf = GrowByteBuf(buf, pos, pos + 16); }
-                        buf[pos] = (byte)b0;
-                        buf[pos + 1] = (byte)b1;
-                        buf[pos + 2] = (byte)b2;
-                        pos = pos + 3;
-                        idx = idx + 3;
-                        continue;
-                    }
+                int b1 = (int)NativeMemory.At<byte>(sPtr, (long)(idx + 1));
+                int b2 = (int)NativeMemory.At<byte>(sPtr, (long)(idx + 2));
+                if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && !(b0 == 0xE4 && b1 < 0xB8)) {
+                    if (pos + 3 > buf.Length) { buf = GrowByteBuf(buf, pos, pos + 16); }
+                    nint bp = (nint)buf + (nint)pos;
+                    NativeMemory.At<byte>(bp, 0L) = (byte)b0;
+                    NativeMemory.At<byte>(bp, 1L) = (byte)b1;
+                    NativeMemory.At<byte>(bp, 2L) = (byte)b2;
+                    pos += 3;
+                    idx += 3;
+                    continue;
                 }
             }
             long res = Encoding.DecodeCodePointFast(s, idx);
             int cp = (int)(res & 0xFFFFFFFFL);
-            int step = (int)(res >> 32);
-            idx = idx + step;
+            idx += (int)(res >> 32);
 
             int low = (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xAC00 && cp <= 0xD7A3) ? cp : char.ToLower(cp);
             WriteUtf8CodePoint(ref buf, ref pos, low);
@@ -1149,24 +1221,54 @@ public class UnicodeCase {
             case StringComparison.OrdinalIgnoreCase:
             case StringComparison.InvariantCultureIgnoreCase:
             case StringComparison.CurrentCultureIgnoreCase:
-                if (a == b) { return true; }
+                nint pa = (nint)a;
+                nint pb = (nint)b;
+                if (pa == pb) { return true; }
                 int lenA = a.Length;
                 int lenB = b.Length;
-                if (NativeMemory.IsAscii((nint)a, lenA) && NativeMemory.IsAscii((nint)b, lenB)) {
-                    if (lenA != lenB) { return false; }
-                    Span<byte> sa = new Span<byte>((nint)a, lenA);
-                    Span<byte> sb = new Span<byte>((nint)b, lenB);
-                    for (int i = 0; i < lenA; i = i + 1) {
-                        int ca = sa[i] & 255;
-                        int cb = sb[i] & 255;
-                        if (ca == cb) { continue; }
-                        if (ca >= 65 && ca <= 90) { ca = ca + 32; }
-                        if (cb >= 65 && cb <= 90) { cb = cb + 32; }
-                        if (ca != cb) { return false; }
+                int minLen = lenA < lenB ? lenA : lenB;
+                int i = 0;
+                while (i + 8 <= minLen) {
+                    ulong wa = NativeMemory.ReadUnaligned<ulong>(pa + (nint)i);
+                    ulong wb = NativeMemory.ReadUnaligned<ulong>(pb + (nint)i);
+                    if (((wa | wb) & 0x8080808080808080UL) != 0UL) {
+                        return EqualsCaseFoldStreaming(a, b);
                     }
+                    if (wa != wb) {
+                        if (((wa ^ wb) & ~0x2020202020202020UL) != 0UL) {
+                            return false;
+                        }
+                        for (int k = 0; k < 8; k = k + 1) {
+                            uint ca = (uint)((wa >> (k << 3)) & 255UL);
+                            uint cb = (uint)((wb >> (k << 3)) & 255UL);
+                            if (ca != cb) {
+                                uint la = ca | 32U;
+                                if (la != (cb | 32U) || (la - 97U) > 25U) {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    i = i + 8;
+                }
+                while (i < minLen) {
+                    uint ca = (uint)NativeMemory.At<byte>(pa, (long)i);
+                    uint cb = (uint)NativeMemory.At<byte>(pb, (long)i);
+                    if (((ca | cb) & 128U) != 0U) {
+                        return EqualsCaseFoldStreaming(a, b);
+                    }
+                    if (ca != cb) {
+                        uint la = ca | 32U;
+                        if (la != (cb | 32U) || (la - 97U) > 25U) {
+                            return false;
+                        }
+                    }
+                    i = i + 1;
+                }
+                if (lenA == lenB) {
                     return true;
                 }
-                return EqualsCaseFoldStreaming(a, b);
+                return false;
             default:
                 return a == b;
         }

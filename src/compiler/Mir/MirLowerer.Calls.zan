@@ -75,15 +75,20 @@ public partial class MirLowerer {
         if (local < 0 || local >= this.curFunc.Locals.Count) { return local; }
         int typeId = this.curFunc.Locals[local].TypeId;
         if (!this.NeedsArcType(typeId)) { return local; }
-        if (this.ReceiverCanChange(callId, call.ListLen, receiver, kind)) {
-            int pin = this.AllocTemp(typeId, call.Span);
-            this.Emit(MirInst.MakeCopy(pin, typeId, local, call.Span));
-            this.Emit(MirInst.MakeArcOp(MirOp.Retain, pin, typeId, call.Span));
-            this.TrackOwnedTemp(pin);
-            local = pin;
-        } else if (kind != AstKind.Call || this.Sema.Types.IsValueType(typeId) ||
-            this.Sema.Types.GetType(typeId).Kind == TypeKind.Ref || !this.stmtOwnedTemps.Contains(local)) {
-            return local;
+        bool alreadyOwned = kind == AstKind.Call &&
+            !this.Sema.Types.IsValueType(typeId) &&
+            this.Sema.Types.GetType(typeId).Kind != TypeKind.Ref &&
+            this.stmtOwnedTemps.Contains(local);
+        if (!alreadyOwned) {
+            if (this.ReceiverCanChange(callId, call.ListLen, receiver, kind)) {
+                int pin = this.AllocTemp(typeId, call.Span);
+                this.Emit(MirInst.MakeCopy(pin, typeId, local, call.Span));
+                this.Emit(MirInst.MakeArcOp(MirOp.Retain, pin, typeId, call.Span));
+                this.TrackOwnedTemp(pin);
+                local = pin;
+            } else {
+                return local;
+            }
         }
         // Pins and owned chained receivers expire at the consuming call. Async calls
         // and ref returns can still borrow them, so keep their statement lifetime.
@@ -122,7 +127,7 @@ public partial class MirLowerer {
         return indirectCalleeLocal;
     }
 
-    private void LowerCallArguments(int nodeId, AstNode n, int callSymId, int indirectCalleeLocal,
+    private void LowerCallArguments(int nodeId, AstNode n, int callSymId, int ownerGenericTypeId, int indirectCalleeLocal,
         List<int> argLocals, List<int> actualArgTypes) {
         // Delegate invocation: parameter types come from the delegate's signature.
         List<int> indirectParamTypes = null;
@@ -133,6 +138,36 @@ public partial class MirLowerer {
                 indirectParamTypes = this.Sema.Types.GetTypeArgs(dSig);
             }
         }
+        List<int> ownerTpSyms = null;
+        List<int> ownerTpArgs = null;
+        List<int> methodTpSyms = null;
+        List<int> methodTpArgs = null;
+        if (callSymId > 0) {
+            Symbol csPre = this.Sema.Symbols.GetSymbol(callSymId);
+            int effOwnerGen = ownerGenericTypeId;
+            List<int> preArgs = null;
+            if (effOwnerGen <= 0 && csPre.ParentSymId > 0 && this.Sema.Symbols.GetTypeParamCount(csPre.ParentSymId) > 0) {
+                preArgs = new List<int>(n.ListLen);
+                for (int k = 0; k < n.ListLen; k++) {
+                    preArgs.Add(this.GetNodeTypeSubst(this.Arena.GetChild(nodeId, k)));
+                }
+                effOwnerGen = MirGenericBuilder.InferOwnerGenericType(this.Sema, callSymId, preArgs, this.GetNodeTypeSubst(nodeId));
+            }
+            if (effOwnerGen > 0 && csPre.ParentSymId > 0) {
+                ownerTpSyms = this.Sema.Symbols.GetTypeParamList(csPre.ParentSymId);
+                ownerTpArgs = this.Sema.Types.GetTypeArgs(effOwnerGen);
+            }
+            if (this.Sema.Symbols.GetTypeParamCount(callSymId) > 0) {
+                if (preArgs == null) {
+                    preArgs = new List<int>(n.ListLen);
+                    for (int k = 0; k < n.ListLen; k++) {
+                        preArgs.Add(this.GetNodeTypeSubst(this.Arena.GetChild(nodeId, k)));
+                    }
+                }
+                methodTpSyms = this.Sema.Symbols.GetTypeParamList(callSymId);
+                methodTpArgs = this.ResolveCallMethodTypeArgs(n, callSymId, effOwnerGen, preArgs);
+            }
+        }
         int count = callSymId > 0 ? this.Sema.Symbols.GetParamCount(callSymId) : 0;
         for (int i = 0; i < n.ListLen; i++) {
             int argNodeId = this.Arena.GetChild(nodeId, i);
@@ -141,7 +176,14 @@ public partial class MirLowerer {
             if (argNodeId >= 0 && (direct || (indirectParamTypes != null && i < indirectParamTypes.Count))) {
                 int param = direct ? this.Sema.Symbols.GetSymbol(this.Sema.Symbols.GetParam(callSymId, i)).TypeId
                                    : indirectParamTypes[i];
-                int pType = this.SubstType(param);
+                int pType = param;
+                if (direct && ownerTpSyms != null && ownerTpArgs != null && ownerTpSyms.Count == ownerTpArgs.Count) {
+                    pType = this.Sema.Types.SubstituteType(pType, ownerTpSyms, ownerTpArgs);
+                }
+                if (direct && methodTpSyms != null && methodTpArgs != null && methodTpSyms.Count == methodTpArgs.Count) {
+                    pType = this.Sema.Types.SubstituteType(pType, methodTpSyms, methodTpArgs);
+                }
+                pType = this.SubstType(pType);
                 int saElem = 0;
                 bool saRo = false;
                 int bindElem = 0;
@@ -369,7 +411,7 @@ public partial class MirLowerer {
             indirectCalleeLocal = this.LowerIndirectCallee(n, callee);
         }
 
-        this.LowerCallArguments(nodeId, n, callSymId, indirectCalleeLocal, argLocals, actualArgTypes);
+        this.LowerCallArguments(nodeId, n, callSymId, ownerGenericTypeId, indirectCalleeLocal, argLocals, actualArgTypes);
 
         int dst = -1;
         if (callSymId > 0) {

@@ -1,0 +1,198 @@
+using System;
+using System.Collections.Generic;
+
+struct PairVal {
+    public int A;
+    public int B;
+    public PairVal(int a, int b) {
+        this.A = a;
+        this.B = b;
+    }
+}
+
+class CounterBox {
+    public int CountField;
+    public CounterBox(int c) {
+        this.CountField = c;
+    }
+}
+
+class Program {
+    static int failures = 0;
+
+    static void Check(bool cond, string label) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + label);
+            failures = failures + 1;
+        }
+    }
+
+    static void BumpViaRef(ref int slot, int delta) {
+        slot = slot + delta;
+    }
+
+    static bool ParseViaOutParam(string src, int off, int len, out int dst) {
+        return int.TryParse(src.Substring(off, len), out dst);
+    }
+
+    static void TestTbaaAndListIndexer() {
+        List<int> xs = new List<int>();
+        for (int i = 0; i < 128; i = i + 1) {
+            xs.Add(i * 3 + 1);
+        }
+        long sum = 0;
+        int n = xs.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            xs[i] = (xs[i] * 5 + 7) & 65535;
+            sum = sum + (long)xs[i];
+        }
+        Check(sum == 123456L, "list indexed read-modify-write sum");
+
+        int oobCaught = 0;
+        try {
+            int bad = xs[xs.Count];
+            sum = sum + (long)bad;
+        } catch (IndexOutOfRangeException) {
+            oobCaught = oobCaught + 1;
+        }
+        try {
+            xs[-1] = 99;
+        } catch (IndexOutOfRangeException) {
+            oobCaught = oobCaught + 1;
+        }
+        Check(oobCaught == 2, "list indexer OOB throws IndexOutOfRangeException");
+
+        // Verify ref T aliases both class fields and array elements soundly.
+        CounterBox box = new CounterBox(10);
+        int[] arr = new int[] { 20, 30, 40 };
+        BumpViaRef(ref box.CountField, 5);
+        BumpViaRef(ref arr[1], 7);
+        Span<int> sp = arr.AsSpan();
+        sp[2] = sp[2] + box.CountField;
+        Check(box.CountField == 15 && arr[1] == 37 && arr[2] == 55, "ref and span alias class field and array elem");
+
+        // Verify struct array element writes and field accesses remain coherent.
+        PairVal[] pairs = new PairVal[4];
+        for (int i = 0; i < 4; i = i + 1) {
+            pairs[i] = new PairVal(i + 1, (i + 1) * 10);
+            pairs[i].A = pairs[i].A + pairs[i].B;
+        }
+        Check(pairs[0].A == 11 && pairs[3].A == 44, "struct array field coherence");
+    }
+
+    static void TestBorrowedSubstringOps() {
+        string row = "tag=alpha;num=48291;neg= -904 ;big=9223372036854775807;end=omega";
+        string dynExpect = FunctionSideEffectStr("alpha");
+        Check(row.Substring(4, 5) == "alpha", "substr eq lit");
+        Check(row.Substring(4, 5) != "beta", "substr ne lit");
+        Check("alpha" == row.Substring(4, 5), "lit eq substr");
+        Check(dynExpect == row.Substring(4, 5), "expr eq substr");
+        Check(row.Substring(59) == "omega", "substr1 eq lit");
+        Check("omega" == row.Substring(59), "lit eq substr1");
+        Check(row.Substring(4, 5).Equals("alpha"), "substr Equals");
+        Check(row.Substring(0, 0).Equals(null), "empty substr Equals null");
+
+        // Embedded NUL byte-exact equality parity
+        string withNul = "AB\0CD";
+        Check(withNul.Substring(1, 3) == "B\0C", "substr embedded NUL exact match");
+        Check(withNul.Substring(1, 3) != "B", "substr embedded NUL length mismatch");
+        Check(withNul.Substring(2) == "\0CD", "substr1 embedded NUL exact match");
+
+        // Integer TryParse / Parse on Substring (fast digits, whitespace/sign, limits, errors, out param)
+        int v1 = -1;
+        int v2 = 0;
+        int vOut = 0;
+        long lv1 = 0L;
+        long lvEnd = 0L;
+        Check(int.TryParse(row.Substring(14, 5), out v1) && v1 == 48291, "int.TryParse pure digits");
+        Check(int.TryParse(row.Substring(24, 6), out v2) && v2 == -904, "int.TryParse ws and sign");
+        Check(ParseViaOutParam(row, 14, 5, out vOut) && vOut == 48291, "int.TryParse out param");
+        Check(long.TryParse(row.Substring(35, 19), out lv1) && lv1 == 9223372036854775807L, "long.TryParse max");
+        Check(!int.TryParse(row.Substring(35, 19), out v1) && v1 == 0, "int.TryParse overflow resets out to 0");
+        Check(!int.TryParse(row.Substring(4, 5), out v1) && v1 == 0, "int.TryParse non-digits");
+        Check(int.Parse(row.Substring(14, 5)) == 48291, "int.Parse substr");
+        Check(long.Parse("id=-9223372036854775808".Substring(3)) == -9223372036854775807L - 1L, "long.Parse min substr1");
+        Check(long.TryParse("k=77412".Substring(2), out lvEnd) && lvEnd == 77412L, "long.TryParse substr1");
+
+        int parseEx = 0;
+        try {
+            int pBad = int.Parse(row.Substring(4, 5));
+            Check(pBad == 999, "unreachable");
+        } catch (FormatException) {
+            parseEx = parseEx + 1;
+        }
+        try {
+            int pOv = int.Parse("v=2147483648".Substring(2, 10));
+            Check(pOv == 999, "unreachable");
+        } catch (OverflowException) {
+            parseEx = parseEx + 1;
+        }
+        try {
+            long lOv = long.Parse("v=9223372036854775808".Substring(2));
+            Check(lOv == 999L, "unreachable");
+        } catch (OverflowException) {
+            parseEx = parseEx + 1;
+        }
+        Check(parseEx == 3, "Parse FormatException and OverflowException parity");
+
+        // StringBuilder.Append(s.Substring(...)) and 3-arg Append(s, start, len)
+        StringBuilder sb = new StringBuilder();
+        sb.Append(row.Substring(4, 5)).Append(':').Append(row, 14, 5).Append(':').Append(row.Substring(59));
+        Check(sb.ToString() == "alpha:48291:omega", "StringBuilder Append Substring and slice");
+
+        // Range failure parity inside try across all borrowed Substring consumers
+        int rangeEx = 0;
+        try {
+            bool b = row.Substring(-1, 3) == "tag";
+            if (b) { rangeEx = -100; }
+        } catch (IndexOutOfRangeException) {
+            rangeEx = rangeEx + 1;
+        }
+        try {
+            int x = 0;
+            if (int.TryParse(row.Substring(60, 20), out x)) { rangeEx = -100; }
+        } catch (IndexOutOfRangeException) {
+            rangeEx = rangeEx + 1;
+        }
+        try {
+            sb.Append(row.Substring(100));
+        } catch (IndexOutOfRangeException) {
+            rangeEx = rangeEx + 1;
+        }
+        Check(rangeEx == 3, "Substring OOB inside try throws IndexOutOfRangeException");
+    }
+
+    static int sideCalls = 0;
+    static string FunctionSideEffectStr(string s) {
+        sideCalls = sideCalls + 1;
+        return s;
+    }
+
+    static void TestStreamingQueryBounds() {
+        List<int> nums = new List<int>();
+        for (int i = 0; i < 32; i = i + 1) {
+            nums.Add(i + 1);
+        }
+        List<int> filtered = from x in nums where (x & 3) == 0 select x * 10;
+        Check(filtered.Count == 8 && filtered[0] == 40 && filtered[7] == 320, "streaming query materialize");
+
+        long total = 0;
+        foreach (long v in from x in nums where (x & 1) == 1 select (long)(x * 3)) {
+            total = total + v;
+        }
+        Check(total == 768L, "streaming foreach query sum");
+    }
+
+    static int Main() {
+        TestTbaaAndListIndexer();
+        TestBorrowedSubstringOps();
+        TestStreamingQueryBounds();
+        Check(sideCalls == 1, "side effect evaluated once");
+        if (failures == 0) {
+            Console.WriteLine("PASS foundational_tbaa_substr_linq");
+            return 0;
+        }
+        Console.WriteLine("FAILURES=" + Convert.ToString(failures));
+        return 1;
+    }
+}

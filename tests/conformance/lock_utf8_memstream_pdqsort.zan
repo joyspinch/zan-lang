@@ -1,0 +1,323 @@
+using System;
+using System.Collections.Generic;
+using System.Interop;
+using System.IO;
+using System.Text;
+using System.Threading;
+
+class InnerBox {
+    public int Val;
+    public InnerBox(int v) { this.Val = v; }
+    public int Add(int d) { return this.Val + d; }
+}
+
+class OuterHolder {
+    private int baseVal;
+    public OuterHolder(int b) { this.baseVal = b; }
+    public InnerBox FreshBox {
+        get { return new InnerBox(this.baseVal); }
+    }
+    public int BumpSelfLocked(int delta) {
+        lock (this) {
+            this.baseVal = this.baseVal + delta;
+            return this.baseVal;
+        }
+    }
+}
+
+class LockCell {
+    public int Value;
+    public LockCell(int v) { this.Value = v; }
+}
+
+class Program {
+    [DllImport("crt", EntryPoint = "zan_monitor_debug_stats")]
+    static extern void MonStats(nint inUseOut, nint allocOut);
+
+    static LockCell s_shared = new LockCell(0);
+    static LockCell[] s_pool = new LockCell[64];
+    static AtomicInt s_workersDone = new AtomicInt(0);
+
+    static void ContendSameWorker() {
+        for (int i = 0; i < 6000; i = i + 1) {
+            lock (s_shared) {
+                s_shared.Value = s_shared.Value + 1;
+                if ((i & 511) == 0) {
+                    lock (s_shared) {
+                        s_shared.Value = s_shared.Value + 1;
+                    }
+                }
+            }
+        }
+        s_workersDone.Increment();
+    }
+
+    static void ContendPoolWorker() {
+        for (int i = 0; i < 2000; i = i + 1) {
+            LockCell c = s_pool[i & 63];
+            lock (c) {
+                c.Value = c.Value + 1;
+            }
+        }
+        s_workersDone.Increment();
+    }
+
+    static void TestLockSemantics() {
+        LockCell g = new LockCell(10);
+        // 1. Uncontended non-throwing borrowed lock + thin-lock recursion
+        for (int i = 0; i < 100; i = i + 1) {
+            lock (g) {
+                g.Value = g.Value + 1;
+                lock (g) {
+                    lock (g) {
+                        g.Value = g.Value + 2;
+                    }
+                }
+            }
+        }
+
+        // 2. lock(this)
+        OuterHolder oh = new OuterHolder(5);
+        int selfRes = oh.BumpSelfLocked(7);
+
+        // 3. Reassigned local inside lock body MUST still unlock the original object
+        LockCell orig = new LockCell(1);
+        LockCell alt = new LockCell(2);
+        LockCell cur = orig;
+        lock (cur) {
+            cur.Value = cur.Value + 10;
+            cur = alt;
+        }
+
+        // 4. Exception unwind inside lock body MUST release monitor
+        int caught = 0;
+        try {
+            lock (orig) {
+                orig.Value = orig.Value + 100;
+                throw new InvalidOperationException("boom");
+            }
+        } catch (InvalidOperationException) {
+            caught = 1;
+        }
+
+        // Verify orig is NOT stuck locked by locking it from a background thread
+        for (int i = 0; i < 64; i = i + 1) {
+            s_pool[i] = new LockCell(0);
+        }
+        s_pool[0] = orig;
+        Thread.Start(ContendSameWorker);
+        Thread.Start(ContendSameWorker);
+        Thread.Start(ContendSameWorker);
+        Thread.Start(ContendSameWorker);
+        Thread.Start(ContendPoolWorker);
+        Thread.Start(ContendPoolWorker);
+        while (s_workersDone.Load() < 6) {
+            Thread.Sleep(1);
+        }
+
+        int poolSum = 0;
+        for (int i = 0; i < 64; i = i + 1) {
+            poolSum = poolSum + s_pool[i].Value;
+        }
+
+        long inUse = -1L;
+        long alloc = -1L;
+        MonStats(NativeMemory.AddressOf(ref inUse), NativeMemory.AddressOf(ref alloc));
+
+        Console.WriteLine("lock:" + Convert.ToString(g.Value) + "," +
+            Convert.ToString(selfRes) + "," +
+            Convert.ToString(caught) + "," +
+            Convert.ToString(s_shared.Value) + "," +
+            Convert.ToString(poolSum) + "," +
+            Convert.ToString(inUse));
+    }
+
+    static void TestChainedReceiversAndUtf8() {
+        OuterHolder h = new OuterHolder(40);
+        int c1 = h.FreshBox.Add(2);
+        Dictionary<string, InnerBox> map = new Dictionary<string, InnerBox>();
+        map["a"] = new InnerBox(99);
+        int c2 = map["a"].Add(1);
+
+        // Pure ASCII (> 64 bytes to exercise 32B SWAR loop + tail)
+        string ascii = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_+-=/:;.,!?";
+        byte[] ab = Encoding.UTF8.GetBytes(ascii);
+        string a2 = Encoding.UTF8.GetString(ab);
+
+        // Valid multi-byte UTF-8 after > 32B ASCII prefix (2B + 3B CJK + 4B emoji)
+        string multi = "0123456789abcdef0123456789ABCDEF_éΩ你好世界Zan高性能🚀🔥";
+        byte[] mb = Encoding.UTF8.GetBytes(multi);
+        string m2 = Encoding.UTF8.GetString(mb, 0, mb.Length);
+
+        // Invalid UTF-8 replacement (lone 0x80, overlong C0 AF, surrogate ED A0 80, truncated E4 BD)
+        byte[] bad = new byte[] {
+            65, 128, 66,
+            192, 175, 67,
+            237, 160, 128, 68,
+            228, 189
+        };
+        string decBad = Encoding.UTF8.GetString(bad);
+        byte[] reBad = Encoding.UTF8.GetBytes(decBad);
+
+        bool ok = c1 == 42 && c2 == 100 && a2 == ascii && m2 == multi && decBad.IndexOf("A") == 0 && reBad.Length > bad.Length;
+        Console.WriteLine("utf8:" + (ok ? "ok" : "fail") + "," + Convert.ToString(ab.Length) + "," + Convert.ToString(mb.Length) + "," + Convert.ToString(reBad.Length));
+    }
+
+    static void TestMemoryStreamAndShortCopy() {
+        using (MemoryStream ms = new MemoryStream(16)) {
+            for (int i = 0; i < 20; i = i + 1) {
+                ms.WriteByte(i + 1);
+            }
+            byte[] chunk = new byte[] { 100, 101, 102, 103, 104 };
+            ms.WriteBytes(chunk, 1, 3);
+            // Seek past end to create zero-filled gap
+            ms.SeekTo(26L);
+            ms.WriteByte(250);
+
+            ms.Seek(0L, 0);
+            int b0 = ms.ReadByte();
+            ms.SeekTo(20L);
+            byte[] rd = new byte[7];
+            int got = ms.ReadBytes(rd, 0, 7);
+            byte[] all = ms.ToArray();
+            bool gapOk = b0 == 1 && got == 7 && rd[0] == 101 && rd[1] == 102 && rd[2] == 103 &&
+                rd[3] == 0 && rd[4] == 0 && rd[5] == 0 && rd[6] == 250 && all.Length == 27;
+
+            // Disposed check
+            ms.Dispose();
+            int dispCaught = 0;
+            try {
+                ms.WriteByte(1);
+            } catch (ObjectDisposedException) {
+                dispCaught = 1;
+            }
+            Console.WriteLine("memstream:" + (gapOk ? "ok" : "fail") + "," + Convert.ToString(dispCaught));
+        }
+
+        // Overlapping NativeMemory.Copy across 0..129B (<= 32B EmitShortMemMove + > 32B memmove)
+        int[] sizes = new int[] { 0, 1, 2, 3, 4, 7, 8, 12, 15, 16, 17, 24, 31, 32, 33, 48, 64, 129 };
+        bool copyOk = true;
+        byte[] buf = new byte[256];
+        byte[] refBuf = new byte[256];
+        for (int si = 0; si < sizes.Length; si = si + 1) {
+            int sz = sizes[si];
+            // Forward overlap: src=10, dst=13
+            for (int i = 0; i < 256; i = i + 1) {
+                byte v = (byte)((i * 37 + 11) & 255);
+                buf[i] = v;
+                refBuf[i] = v;
+            }
+            for (int i = sz - 1; i >= 0; i = i - 1) { refBuf[13 + i] = refBuf[10 + i]; }
+            NativeMemory.Copy((nint)buf + (nint)13, (nint)buf + (nint)10, sz);
+            for (int i = 0; i < 256; i = i + 1) {
+                if (buf[i] != refBuf[i]) { copyOk = false; }
+            }
+
+            // Backward overlap: src=15, dst=11
+            for (int i = 0; i < 256; i = i + 1) {
+                byte v = (byte)((i * 53 + 7) & 255);
+                buf[i] = v;
+                refBuf[i] = v;
+            }
+            for (int i = 0; i < sz; i = i + 1) { refBuf[11 + i] = refBuf[15 + i]; }
+            NativeMemory.Copy((nint)buf + (nint)11, (nint)buf + (nint)15, sz);
+            for (int i = 0; i < 256; i = i + 1) {
+                if (buf[i] != refBuf[i]) { copyOk = false; }
+            }
+        }
+        Console.WriteLine("shortcopy:" + (copyOk ? "ok" : "fail"));
+    }
+
+    static bool IsSortedInt(int[] a) {
+        for (int i = 1; i < a.Length; i = i + 1) {
+            if (a[i] < a[i - 1]) { return false; }
+        }
+        return true;
+    }
+
+    static void TestSorting() {
+        bool sortOk = true;
+        uint st = 135792468U;
+
+        // 1. All small & medium sizes 0..36 + 129 + 513 (exercises Sort2/3/4/8/12/16 + Lomuto + Ninther)
+        int[] testLens = new int[] {
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 24, 31, 32, 36, 129, 513
+        };
+        for (int ti = 0; ti < testLens.Length; ti = ti + 1) {
+            int n = testLens[ti];
+            int[] arr = new int[n];
+            List<int> lst = new List<int>(n > 0 ? n : 4);
+            long sumBefore = 0L;
+            for (int i = 0; i < n; i = i + 1) {
+                st = st ^ (st << 13);
+                st = st ^ (st >> 17);
+                st = st ^ (st << 5);
+                int v = (int)(st % 997U) - 498;
+                arr[i] = v;
+                lst.Add(v);
+                sumBefore = sumBefore + (long)v;
+            }
+            Array.Sort<int>(arr);
+            lst.Sort();
+            if (!IsSortedInt(arr)) { sortOk = false; }
+            long sumAfter = 0L;
+            for (int i = 0; i < n; i = i + 1) {
+                sumAfter = sumAfter + (long)arr[i];
+                if (arr[i] != lst[i]) { sortOk = false; }
+            }
+            if (sumBefore != sumAfter) { sortOk = false; }
+        }
+
+        // 2. Presorted ascending, strictly descending, all-equal, and 3-value Dutch flag duplicates
+        int[] asc = new int[100];
+        int[] desc = new int[100];
+        int[] eq = new int[100];
+        int[] dutch = new int[150];
+        for (int i = 0; i < 100; i = i + 1) {
+            asc[i] = i * 3 - 50;
+            desc[i] = (99 - i) * 3 - 50;
+            eq[i] = 77;
+        }
+        for (int i = 0; i < 150; i = i + 1) {
+            dutch[i] = (i * 7) % 3 - 1;
+        }
+        Array.Sort<int>(asc);
+        Array.Sort<int>(desc);
+        Array.Sort<int>(eq);
+        Array.Sort<int>(dutch);
+        if (!IsSortedInt(asc) || !IsSortedInt(desc) || !IsSortedInt(eq) || !IsSortedInt(dutch)) {
+            sortOk = false;
+        }
+        for (int i = 0; i < 100; i = i + 1) {
+            if (asc[i] != desc[i] || eq[i] != 77) { sortOk = false; }
+        }
+        if (dutch[0] != -1 || dutch[75] != 0 || dutch[149] != 1) { sortOk = false; }
+
+        // 3. ARC string[] and List<string> sorting (exercises Sort16At + Lomuto ARC retain/release)
+        string[] words = new string[] {
+            "zebra", "alpha", "mango", "beta", "omega", "delta", "kappa", "gamma",
+            "epsilon", "iota", "theta", "lambda", "sigma", "tau", "pi", "rho",
+            "chi", "psi", "phi", "upsilon", "eta", "zeta", "nu", "xi", "mu", "omicron"
+        };
+        List<string> wlist = new List<string>();
+        for (int i = 0; i < words.Length; i = i + 1) {
+            wlist.Add(words[i] + "_" + Convert.ToString(i % 3));
+            words[i] = wlist[i];
+        }
+        Array.Sort<string>(words);
+        wlist.Sort();
+        for (int i = 0; i < words.Length; i = i + 1) {
+            if (words[i] != wlist[i]) { sortOk = false; }
+            if (i > 0 && words[i] < words[i - 1]) { sortOk = false; }
+        }
+
+        Console.WriteLine("sort:" + (sortOk ? "ok" : "fail") + "," + words[0] + "," + words[words.Length - 1]);
+    }
+
+    static void Main() {
+        TestLockSemantics();
+        TestChainedReceiversAndUtf8();
+        TestMemoryStreamAndShortCopy();
+        TestSorting();
+    }
+}

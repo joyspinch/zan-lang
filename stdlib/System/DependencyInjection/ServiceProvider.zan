@@ -12,14 +12,19 @@ public class ServiceProvider : IServiceProvider, IServiceScopeFactory, IDisposab
     private Dictionary<long, string> waitingOn;
     private Dictionary<string, List<Semaphore>> buildWaiters;
     private Dictionary<long, List<string>> transientStacks;
+    private long fastTransTid;
+    private string fastTransTop;
+    private List<string> fastTransStack;
+    private string fastScopedKey;
+    private object fastScopedVal;
     public ServiceProvider rootProvider;
     public nint syncLock;
-    private object gate;
+    private int spinGate;
     public bool isDisposed;
 
     public ServiceProvider(List<ServiceDescriptor> descriptors, ServiceProvider root) {
         this.syncLock = 0;
-        this.gate = new object();
+        this.spinGate = 0;
         this.isDisposed = false;
         this.rootProvider = root;
         this.building = null;
@@ -27,17 +32,28 @@ public class ServiceProvider : IServiceProvider, IServiceScopeFactory, IDisposab
         this.waitingOn = null;
         this.buildWaiters = null;
         this.transientStacks = null;
+        this.fastTransTid = 0L;
+        this.fastTransTop = null;
+        this.fastTransStack = null;
+        this.fastScopedKey = null;
+        this.fastScopedVal = null;
 
         if (descriptors == null && root != null) {
             // 子 scope 共享根容器只读描述表，零分配且 GetService 仅查一次
             this.descriptorMap = root.descriptorMap;
         } else {
-            this.descriptorMap = new Dictionary<string, ServiceDescriptor>();
+            int cap = descriptors != null && descriptors.Count > 4 ? descriptors.Count : 4;
+            this.descriptorMap = new Dictionary<string, ServiceDescriptor>(cap);
             if (descriptors != null) {
                 for (int i = 0; i < descriptors.Count; i = i + 1) {
                     ServiceDescriptor d = descriptors[i];
                     if (d != null && d.serviceType != null) {
-                        this.descriptorMap[d.serviceType] = d;
+                        if (root == null && d.lifetime == ServiceLifetime.Singleton && d.implementationInstance == null) {
+                            // 根容器私有克隆工厂型 Singleton 描述符，首次实例化后直接发布到 implementationInstance 实现单次查表无锁命中
+                            this.descriptorMap[d.serviceType] = new ServiceDescriptor(d.serviceType, d.lifetime, d.factory);
+                        } else {
+                            this.descriptorMap[d.serviceType] = d;
+                        }
                     }
                 }
             }
@@ -45,89 +61,181 @@ public class ServiceProvider : IServiceProvider, IServiceScopeFactory, IDisposab
 
         if (this.rootProvider == null) {
             this.singletons = new Dictionary<string, object>();
+            this.scopedInstances = null;
         } else {
-            this.scopedInstances = new Dictionary<string, object>();
+            this.singletons = null;
+            this.scopedInstances = null;
         }
+    }
+
+    [AlwaysInline]
+    private void EnterGate() {
+        if (!Atomic.CompareExchangeBool(ref this.spinGate, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            this.EnterGateContended();
+        }
+    }
+
+    [NoInline]
+    private void EnterGateContended() {
+        int spins = 0;
+        while (true) {
+            if (Atomic.Load(ref this.spinGate, MemoryOrder.Relaxed) == 0 &&
+                Atomic.CompareExchangeBool(ref this.spinGate, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+            if (spins < 64) {
+                Atomic.Pause();
+                spins = spins + 1;
+            } else {
+                Thread.Sleep(0);
+            }
+        }
+    }
+
+    [AlwaysInline]
+    private void ExitGate() {
+        Atomic.Store(ref this.spinGate, 0, MemoryOrder.Release);
     }
 
     public object? GetService(string serviceType) {
         if (serviceType == null) { return null; }
-        if (this.isDisposed || (this.rootProvider != null && this.rootProvider.isDisposed)) {
+        ServiceProvider root = this.rootProvider;
+        if (this.isDisposed || (root != null && root.isDisposed)) {
             throw new Exception("Cannot resolve service from a disposed ServiceProvider.");
         }
 
-        if (serviceType == "IServiceProvider") {
-            return this;
+        int slen = serviceType.Length;
+        if ((slen == 16 || slen == 20) && serviceType[0] == 'I') {
+            if (serviceType == "IServiceProvider" || serviceType == "IServiceScopeFactory") {
+                return this;
+            }
         }
-        if (serviceType == "IServiceScopeFactory") {
-            return this;
+
+        // 子 scope 首项已缓存 Scoped 服务零哈希直命中
+        if (root != null && this.fastScopedKey != null && this.fastScopedKey == serviceType) {
+            this.EnterGate();
+            if (this.isDisposed) {
+                this.ExitGate();
+                throw new Exception("Cannot resolve service from a disposed ServiceProvider.");
+            }
+            object hitScoped = this.fastScopedVal;
+            this.ExitGate();
+            if (hitScoped != null) {
+                return hitScoped;
+            }
         }
 
         ServiceDescriptor d = null;
         if (!this.descriptorMap.TryGetValue(serviceType, out d) &&
-            this.rootProvider != null && this.descriptorMap != this.rootProvider.descriptorMap) {
-            this.rootProvider.descriptorMap.TryGetValue(serviceType, out d);
+            root != null && this.descriptorMap != root.descriptorMap) {
+            root.descriptorMap.TryGetValue(serviceType, out d);
         }
 
         if (d == null) {
             return null;
         }
 
-        // 1. Singleton（工厂锁外调用，building 集合捕获依赖环）。
+        // 1. Singleton（已构造或预注册实例单次查表无锁直返；首次构造走双段环检测）。
         if (d.lifetime == ServiceLifetime.Singleton) {
-            if (d.implementationInstance != null) {
-                return d.implementationInstance;
+            object inst = d.implementationInstance;
+            if (inst != null) {
+                return inst;
             }
-            ServiceProvider targetRoot = this.rootProvider != null ? this.rootProvider : this;
-            return this.ResolveCached(targetRoot, targetRoot.singletons, serviceType, d);
+            ServiceProvider targetRoot = root != null ? root : this;
+            return this.ResolveCached(targetRoot, false, serviceType, d);
         }
 
-        // 2. Scoped（root 下回落到 singletons，子 scope 走 scopedInstances）。
+        // 2. Scoped（root 下回落到 singletons，子 scope 首项直存内联快槽，第 2 项惰性建字典）。
         if (d.lifetime == ServiceLifetime.Scoped) {
-            Dictionary<string, object> cache = this.rootProvider == null ? this.singletons : this.scopedInstances;
-            return this.ResolveCached(this, cache, serviceType, d);
+            return this.ResolveCached(this, root != null, serviceType, d);
         }
 
-        // 3. Transient（按线程记录解析栈，捕获循环依赖与超深递归）
+        // 3. Transient（主线程零层深度直走标量快槽 fastTransTop，嵌套或多线程惰性转列表）
         if (d.factory != null) {
             long tid = Thread.CurrentId();
-            if (tid == 0) { tid = 1; }
-            ServiceProvider stackOwner = this.rootProvider != null ? this.rootProvider : this;
-            lock (stackOwner.gate) {
+            if (tid == 0L) { tid = 1L; }
+            ServiceProvider stackOwner = root != null ? root : this;
+            bool usedFastTop = false;
+            stackOwner.EnterGate();
+            if (stackOwner.fastTransTid == 0L) {
+                stackOwner.fastTransTid = tid;
+            }
+            if (stackOwner.fastTransTid == tid) {
+                if (stackOwner.fastTransTop == null && (stackOwner.fastTransStack == null || stackOwner.fastTransStack.Count == 0)) {
+                    stackOwner.fastTransTop = serviceType;
+                    usedFastTop = true;
+                } else {
+                    if (stackOwner.fastTransTop == serviceType) {
+                        stackOwner.ExitGate();
+                        throw new InvalidOperationException(
+                            "A circular dependency was detected for the service of type '" + serviceType + "'.");
+                    }
+                    if (stackOwner.fastTransStack == null) {
+                        stackOwner.fastTransStack = new List<string>(8);
+                    }
+                    List<string> fs = stackOwner.fastTransStack;
+                    int fDepth = fs.Count + (stackOwner.fastTransTop != null ? 1 : 0);
+                    if (fDepth >= 64) {
+                        stackOwner.ExitGate();
+                        throw new InvalidOperationException(
+                            "Transient dependency resolution depth exceeded limit for service '" + serviceType + "'.");
+                    }
+                    for (int i = 0; i < fs.Count; i = i + 1) {
+                        if (fs[i] == serviceType) {
+                            stackOwner.ExitGate();
+                            throw new InvalidOperationException(
+                                "A circular dependency was detected for the service of type '" + serviceType + "'.");
+                        }
+                    }
+                    fs.Add(serviceType);
+                }
+            } else {
                 if (stackOwner.transientStacks == null) {
                     stackOwner.transientStacks = new Dictionary<long, List<string>>();
                 }
                 List<string> stack = null;
                 if (!stackOwner.transientStacks.TryGetValue(tid, out stack) || stack == null) {
-                    stack = new List<string>();
+                    stack = new List<string>(8);
                     stackOwner.transientStacks[tid] = stack;
                 }
-                if (stack.Count >= 64) {
+                int depth = stack.Count;
+                if (depth >= 64) {
+                    stackOwner.ExitGate();
                     throw new InvalidOperationException(
                         "Transient dependency resolution depth exceeded limit for service '" + serviceType + "'.");
                 }
-                for (int i = 0; i < stack.Count; i = i + 1) {
+                for (int i = 0; i < depth; i = i + 1) {
                     if (stack[i] == serviceType) {
+                        stackOwner.ExitGate();
                         throw new InvalidOperationException(
                             "A circular dependency was detected for the service of type '" + serviceType + "'.");
                     }
                 }
                 stack.Add(serviceType);
             }
+            stackOwner.ExitGate();
+
             try {
                 return d.factory(this);
             } finally {
-                lock (stackOwner.gate) {
-                    List<string> stack = null;
-                    if (stackOwner.transientStacks != null &&
-                        stackOwner.transientStacks.TryGetValue(tid, out stack) &&
-                        stack != null && stack.Count > 0) {
-                        stack.RemoveAt(stack.Count - 1);
-                        if (stack.Count == 0) {
+                stackOwner.EnterGate();
+                if (usedFastTop) {
+                    stackOwner.fastTransTop = null;
+                } else if (stackOwner.fastTransTid == tid) {
+                    List<string> fs = stackOwner.fastTransStack;
+                    if (fs != null && fs.Count > 0) {
+                        fs.RemoveAt(fs.Count - 1);
+                    }
+                } else if (stackOwner.transientStacks != null) {
+                    List<string> ts = null;
+                    if (stackOwner.transientStacks.TryGetValue(tid, out ts) && ts != null && ts.Count > 0) {
+                        ts.RemoveAt(ts.Count - 1);
+                        if (ts.Count == 0 && stackOwner.transientStacks.Count > 32) {
                             stackOwner.transientStacks.Remove(tid);
                         }
                     }
                 }
+                stackOwner.ExitGate();
             }
         }
         return null;
@@ -166,32 +274,97 @@ public class ServiceProvider : IServiceProvider, IServiceScopeFactory, IDisposab
         }
     }
 
-    private object ResolveCached(ServiceProvider owner, Dictionary<string, object> cache,
+    [AlwaysInline]
+    private static bool TryGetCachedLocked(ServiceProvider owner, bool isChildScope,
+                                           string serviceType, out object value) {
+        if (isChildScope) {
+            if (owner.fastScopedKey != null && owner.fastScopedKey == serviceType) {
+                value = owner.fastScopedVal;
+                return true;
+            }
+            if (owner.scopedInstances != null) {
+                return owner.scopedInstances.TryGetValue(serviceType, out value);
+            }
+            value = null;
+            return false;
+        }
+        if (owner.singletons != null) {
+            return owner.singletons.TryGetValue(serviceType, out value);
+        }
+        value = null;
+        return false;
+    }
+
+    private static void StoreCachedLocked(ServiceProvider owner, bool isChildScope,
+                                          string serviceType, ServiceDescriptor d, object created) {
+        if (isChildScope) {
+            if (owner.fastScopedKey == null || owner.fastScopedKey == serviceType) {
+                owner.fastScopedKey = serviceType;
+                owner.fastScopedVal = created;
+                return;
+            }
+            if (owner.scopedInstances == null) {
+                owner.scopedInstances = new Dictionary<string, object>(4);
+            }
+            owner.scopedInstances[serviceType] = created;
+            return;
+        }
+        if (owner.singletons == null) {
+            owner.singletons = new Dictionary<string, object>();
+        }
+        owner.singletons[serviceType] = created;
+        if (d != null && d.lifetime == ServiceLifetime.Singleton && owner.rootProvider == null) {
+            Atomic.Fence(MemoryOrder.Release);
+            d.implementationInstance = created;
+        }
+    }
+
+    private object ResolveCached(ServiceProvider owner, bool isChildScope,
                                  string serviceType, ServiceDescriptor d) {
+        owner.EnterGate();
+        if (owner.isDisposed) {
+            owner.ExitGate();
+            throw new Exception("Cannot resolve service from a disposed ServiceProvider.");
+        }
+        object fastHit = null;
+        if (ServiceProvider.TryGetCachedLocked(owner, isChildScope, serviceType, out fastHit)) {
+            owner.ExitGate();
+            return fastHit;
+        }
+        owner.ExitGate();
+
+        return this.ResolveCachedSlow(owner, isChildScope, serviceType, d);
+    }
+
+    [NoInline]
+    private object ResolveCachedSlow(ServiceProvider owner, bool isChildScope,
+                                     string serviceType, ServiceDescriptor d) {
         long tid = Thread.CurrentId();
-        if (tid == 0) { tid = 1; }
+        if (tid == 0L) { tid = 1L; }
         bool waiting = false;
         Semaphore waitSem = null;
         try {
             while (true) {
                 bool mustWait = false;
                 bool cycleDetected = false;
-                lock (owner.gate) {
-                    if (owner.isDisposed) {
-                        if (waiting && owner.waitingOn != null) {
-                            owner.waitingOn.Remove(tid);
-                            waiting = false;
-                        }
-                        throw new Exception("Cannot resolve service from a disposed ServiceProvider.");
+                bool disposedErr = false;
+                object hitVal = null;
+                bool hasHit = false;
+
+                owner.EnterGate();
+                if (owner.isDisposed) {
+                    if (waiting && owner.waitingOn != null) {
+                        owner.waitingOn.Remove(tid);
+                        waiting = false;
                     }
-                    object existing = null;
-                    if (cache.TryGetValue(serviceType, out existing)) {
-                        if (waiting && owner.waitingOn != null) {
-                            owner.waitingOn.Remove(tid);
-                            waiting = false;
-                        }
-                        return existing;
+                    disposedErr = true;
+                } else if (ServiceProvider.TryGetCachedLocked(owner, isChildScope, serviceType, out hitVal)) {
+                    if (waiting && owner.waitingOn != null) {
+                        owner.waitingOn.Remove(tid);
+                        waiting = false;
                     }
+                    hasHit = true;
+                } else {
                     if (owner.buildingThreads != null) {
                         long ownerTid = 0;
                         if (owner.buildingThreads.TryGetValue(serviceType, out ownerTid)) {
@@ -233,6 +406,14 @@ public class ServiceProvider : IServiceProvider, IServiceScopeFactory, IDisposab
                         owner.buildingThreads[serviceType] = tid;
                     }
                 }
+                owner.ExitGate();
+
+                if (disposedErr) {
+                    throw new Exception("Cannot resolve service from a disposed ServiceProvider.");
+                }
+                if (hasHit) {
+                    return hitVal;
+                }
                 if (cycleDetected) {
                     throw new InvalidOperationException(
                         "A circular dependency was detected for the service of type '" + serviceType + "'.");
@@ -245,25 +426,25 @@ public class ServiceProvider : IServiceProvider, IServiceScopeFactory, IDisposab
             }
         } finally {
             if (waiting || waitSem != null) {
-                lock (owner.gate) {
-                    if (waiting && owner.waitingOn != null) {
-                        owner.waitingOn.Remove(tid);
-                    }
-                    if (waitSem != null && owner.buildWaiters != null) {
-                        List<Semaphore> ws = null;
-                        if (owner.buildWaiters.TryGetValue(serviceType, out ws) && ws != null) {
-                            for (int i = ws.Count - 1; i >= 0; i = i - 1) {
-                                if (ws[i] == waitSem) {
-                                    ws.RemoveAt(i);
-                                    break;
-                                }
+                owner.EnterGate();
+                if (waiting && owner.waitingOn != null) {
+                    owner.waitingOn.Remove(tid);
+                }
+                if (waitSem != null && owner.buildWaiters != null) {
+                    List<Semaphore> ws = null;
+                    if (owner.buildWaiters.TryGetValue(serviceType, out ws) && ws != null) {
+                        for (int i = ws.Count - 1; i >= 0; i = i - 1) {
+                            if (ws[i] == waitSem) {
+                                ws.RemoveAt(i);
+                                break;
                             }
-                            if (ws.Count == 0) {
-                                owner.buildWaiters.Remove(serviceType);
-                            }
+                        }
+                        if (ws.Count == 0) {
+                            owner.buildWaiters.Remove(serviceType);
                         }
                     }
                 }
+                owner.ExitGate();
                 if (waitSem != null) {
                     waitSem.Dispose();
                 }
@@ -277,19 +458,19 @@ public class ServiceProvider : IServiceProvider, IServiceScopeFactory, IDisposab
                 created = d.factory(owner);
             }
         } finally {
-            lock (owner.gate) {
-                if (owner.buildingThreads != null) {
-                    owner.buildingThreads.Remove(serviceType);
-                }
-                if (created != null) {
-                    if (!owner.isDisposed) {
-                        cache[serviceType] = created;
-                    } else {
-                        disposedWhileBuilding = true;
-                    }
-                }
-                ServiceProvider.NotifyBuildWaitersLocked(owner, serviceType);
+            owner.EnterGate();
+            if (owner.buildingThreads != null) {
+                owner.buildingThreads.Remove(serviceType);
             }
+            if (created != null) {
+                if (!owner.isDisposed) {
+                    ServiceProvider.StoreCachedLocked(owner, isChildScope, serviceType, d, created);
+                } else {
+                    disposedWhileBuilding = true;
+                }
+            }
+            ServiceProvider.NotifyBuildWaitersLocked(owner, serviceType);
+            owner.ExitGate();
         }
         if (disposedWhileBuilding) {
             if (created is IDisposable) {
@@ -317,12 +498,12 @@ public class ServiceProvider : IServiceProvider, IServiceScopeFactory, IDisposab
     private Exception DisposeInstanceMap(Dictionary<string, object> map, Exception firstError) {
         if (map == null) { return firstError; }
         List<object> snapshot = null;
-        lock (this.gate) {
-            if (map.Count > 0) {
-                snapshot = map.Values;
-                map.Clear();
-            }
+        this.EnterGate();
+        if (map.Count > 0) {
+            snapshot = map.Values;
+            map.Clear();
         }
+        this.ExitGate();
         if (snapshot != null) {
             for (int i = 0; i < snapshot.Count; i = i + 1) {
                 object obj = snapshot[i];
@@ -342,24 +523,51 @@ public class ServiceProvider : IServiceProvider, IServiceScopeFactory, IDisposab
     }
 
     public void Dispose() {
-        lock (this.gate) {
-            if (this.isDisposed) { return; }
-            this.isDisposed = true;
-            if (this.buildWaiters != null && this.buildWaiters.Count > 0) {
-                List<List<Semaphore>> allLists = this.buildWaiters.Values;
-                this.buildWaiters.Clear();
-                for (int i = 0; i < allLists.Count; i = i + 1) {
-                    List<Semaphore> ws = allLists[i];
-                    if (ws != null) {
-                        for (int j = 0; j < ws.Count; j = j + 1) {
-                            ws[j].Release();
-                        }
+        object fastObj = null;
+        List<List<Semaphore>> allLists = null;
+        this.EnterGate();
+        if (this.isDisposed) {
+            this.ExitGate();
+            return;
+        }
+        this.isDisposed = true;
+        fastObj = this.fastScopedVal;
+        this.fastScopedKey = null;
+        this.fastScopedVal = null;
+        if (this.rootProvider == null && this.descriptorMap != null) {
+            foreach (string k in this.descriptorMap) {
+                ServiceDescriptor sd = null;
+                if (this.descriptorMap.TryGetValue(k, out sd) && sd != null && sd.factory != null) {
+                    sd.implementationInstance = null;
+                }
+            }
+        }
+        if (this.buildWaiters != null && this.buildWaiters.Count > 0) {
+            allLists = this.buildWaiters.Values;
+            this.buildWaiters.Clear();
+        }
+        this.ExitGate();
+
+        if (allLists != null) {
+            for (int i = 0; i < allLists.Count; i = i + 1) {
+                List<Semaphore> ws = allLists[i];
+                if (ws != null) {
+                    for (int j = 0; j < ws.Count; j = j + 1) {
+                        ws[j].Release();
                     }
                 }
             }
         }
 
         Exception firstError = null;
+        if (fastObj != null && fastObj is IDisposable) {
+            try {
+                IDisposable disp0 = (IDisposable)fastObj;
+                disp0.Dispose();
+            } catch (Exception ex0) {
+                firstError = ex0;
+            }
+        }
         firstError = this.DisposeInstanceMap(this.scopedInstances, firstError);
         firstError = this.DisposeInstanceMap(this.singletons, firstError);
         if (firstError != null) {

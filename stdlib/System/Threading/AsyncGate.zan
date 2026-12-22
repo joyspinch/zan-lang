@@ -6,81 +6,130 @@ namespace System.Threading;
 [ThreadSafe]
 public class AsyncGate : IDisposable {
     public long handle;
+    private int spinLock;
 
     public AsyncGate() {
         this.handle = Gate.zan_gate_new();
+        this.spinLock = 0;
+    }
+
+    [AlwaysInline]
+    private void EnterLock() {
+        if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            return;
+        }
+        this.EnterLockContended();
+    }
+
+    [NoInline]
+    private void EnterLockContended() {
+        int spins = 0;
+        while (true) {
+            while (Atomic.Load(ref this.spinLock, MemoryOrder.Relaxed) != 0) {
+                Atomic.Pause();
+                spins = spins + 1;
+                if (spins >= 64) {
+                    Thread.Sleep(0);
+                    spins = 0;
+                }
+            }
+            if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+        }
+    }
+
+    [AlwaysInline]
+    private void ExitLock() {
+        Atomic.Store(ref this.spinLock, 0, MemoryOrder.Release);
     }
 
     // 句柄是否仍可用（未 Close）；与"是否已 Signal"无关（Gate.IsValid 的旧名）。
     public bool IsOpen() {
-        lock (this) {
-            return this.handle != 0;
-        }
+        this.EnterLock();
+        bool open = this.handle != 0L;
+        this.ExitLock();
+        return open;
     }
 
-    // Close 之后的新等待返回 false，已经登记的等待仍会唤醒。
-    public async bool Wait() {
-        long h = 0;
-        long ticket = 0;
-        lock (this) {
-            h = this.handle;
-            if (h == 0) { return false; }
-            ticket = Gate.zan_gate_prepare(h);
+    // Close 之后的新等待返回 false，已经登记的等待仍会唤醒；已有盈余信号走零分配同步快路径返回。
+    [AlwaysInline]
+    public Task<bool> Wait() {
+        this.EnterLock();
+        long h = this.handle;
+        if (h == 0L) {
+            this.ExitLock();
+            return Task.FromResult(false);
         }
-        if (ticket == 0) { return false; }
-        await Gate.Park(h, ticket);
-        return true;
+        int fast = Gate.zan_gate_try_wait(h);
+        if (fast != 0) {
+            this.ExitLock();
+            return Task.FromResult(fast > 0);
+        }
+        long ticket = Gate.zan_gate_prepare(h);
+        this.ExitLock();
+        if (ticket == 0L) { return Task.FromResult(false); }
+        return Gate.WaitTicketSlow(h, ticket);
     }
 
     // 带超时的事件驱动等待：超时由运行时定时器按票据精准唤醒（零看门狗协程、无幽灵信号）。
     // timeoutMs <= 0 时退化为无超时等待；门已 Close 时返回 false。
-    public async bool Wait(int timeoutMs) {
-        long h = 0;
-        long ticket = 0;
-        lock (this) {
-            h = this.handle;
-            if (h == 0) { return false; }
-            if (timeoutMs > 0) {
-                ticket = Gate.zan_gate_arm_ms(h, timeoutMs);
-            } else {
-                ticket = Gate.zan_gate_prepare(h);
-            }
+    [AlwaysInline]
+    public Task<bool> Wait(int timeoutMs) {
+        this.EnterLock();
+        long h = this.handle;
+        if (h == 0L) {
+            this.ExitLock();
+            return Task.FromResult(false);
         }
-        if (ticket == 0) { return false; }
-        await Gate.Park(h, ticket);
-        return true;
+        int fast = Gate.zan_gate_try_wait(h);
+        if (fast != 0) {
+            this.ExitLock();
+            return Task.FromResult(fast > 0);
+        }
+        long ticket = timeoutMs > 0 ? Gate.zan_gate_arm_ms(h, (long)timeoutMs) : Gate.zan_gate_prepare(h);
+        this.ExitLock();
+        if (ticket == 0L) { return Task.FromResult(false); }
+        return Gate.WaitTicketSlow(h, ticket);
     }
 
     // 唤醒一个等待者；无等待者时暂存一次信号。
+    [AlwaysInline]
     public void Signal() {
-        lock (this) {
-            if (this.handle != 0) {
-                Gate.zan_gate_signal(this.handle);
-            }
+        this.EnterLock();
+        long h = this.handle;
+        if (h != 0L) {
+            Gate.zan_gate_signal(h);
         }
+        this.ExitLock();
     }
 
     // 唤醒全部等待者（Monitor.PulseAll 口径）；无等待者时暂存一次信号。
     public void SignalAll() {
-        lock (this) {
-            if (this.handle != 0) {
-                Gate.zan_gate_signal_all(this.handle);
-            }
+        this.EnterLock();
+        long h = this.handle;
+        if (h != 0L) {
+            Gate.zan_gate_signal_all(h);
         }
+        this.ExitLock();
     }
 
     // 释放运行时句柄；此后的 Wait 立即返回 false。
     public void Close() {
-        long h = 0;
-        lock (this) {
-            if (this.handle == 0) { return; }
+        long h = 0L;
+        this.EnterLock();
+        if (this.handle != 0L) {
             h = this.handle;
-            this.handle = 0;
+            this.handle = 0L;
         }
-        Gate.zan_gate_free(h);
+        this.ExitLock();
+        if (h != 0L) {
+            Gate.zan_gate_free(h);
+        }
     }
 
     // 实现 IDisposable 接口，与 Close 语义对齐
+    [AlwaysInline]
     public void Dispose() {
         this.Close();
     }

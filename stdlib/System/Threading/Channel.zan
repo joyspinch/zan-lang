@@ -6,8 +6,9 @@ namespace System.Threading;
 
 // 工业生产级 CSP 异步协程通信通道。
 // 支持有界背压（Bounded）与无界流转（Unbounded）；
-// 底层采用 2 的幂次环形缓冲区（T[]）实现稳态零堆分配，出队立即置 default(T) 释放 ARC 引用；
-// 读写两端基于运行时原生 AsyncGate 实现零忙轮询挂起与精准单播唤醒，Complete 时广播退出。
+// 底层采用 2 的幂次环形缓冲区（T[]）实现稳态零堆分配，出队立即释放 ARC 引用；
+// 临界区从不跨 await 阻塞，采用内联硬件原子 TTAS 自旋锁消除 OS Mutex FFI 开销；
+// 读写等待门（AsyncGate）惰性按需实例化，仅在协程真正挂起时创建。
 [ThreadSafe]
 public class Channel<T> : IDisposable {
     T[] buffer;
@@ -19,12 +20,12 @@ public class Channel<T> : IDisposable {
     int readWaiters;
     int writeWaiters;
     int inFlightWaits;
+    int spinLock;
     bool isClosed;
     bool disposed;
     AsyncGate readGate;
     AsyncGate writeGate;
     List<AsyncGate> selectWaiters;
-    nint mtx;
     private T defaultVal;
 
     // 创建无界通道（capacity <= 0 表示无上限）
@@ -44,7 +45,7 @@ public class Channel<T> : IDisposable {
             }
         }
         this.buffer = new T[cap];
-        this.defaultVal = this.buffer[0];
+        this.defaultVal = default(T);
         this.head = 0;
         this.tail = 0;
         this.count = 0;
@@ -52,19 +53,76 @@ public class Channel<T> : IDisposable {
         this.readWaiters = 0;
         this.writeWaiters = 0;
         this.inFlightWaits = 0;
+        this.spinLock = 0;
         this.isClosed = false;
         this.disposed = false;
-        this.readGate = new AsyncGate();
-        this.writeGate = new AsyncGate();
+        this.readGate = null;
+        this.writeGate = null;
         this.selectWaiters = null;
-        this.mtx = Mutex.Create();
+    }
+
+    [AlwaysInline]
+    private void EnterLock() {
+        if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            return;
+        }
+        this.EnterLockContended();
+    }
+
+    [NoInline]
+    private void EnterLockContended() {
+        int spins = 0;
+        while (true) {
+            while (Atomic.Load(ref this.spinLock, MemoryOrder.Relaxed) != 0) {
+                Atomic.Pause();
+                spins = spins + 1;
+                if (spins >= 64) {
+                    Thread.Sleep(0);
+                    spins = 0;
+                }
+            }
+            if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+        }
+    }
+
+    [AlwaysInline]
+    private void ExitLock() {
+        Atomic.Store(ref this.spinLock, 0, MemoryOrder.Release);
+    }
+
+    [NoInline]
+    private AsyncGate EnsureReadGateLocked() {
+        AsyncGate rg = this.readGate;
+        if (rg == null) {
+            rg = new AsyncGate();
+            this.readGate = rg;
+        }
+        return rg;
+    }
+
+    [NoInline]
+    private AsyncGate EnsureWriteGateLocked() {
+        AsyncGate wg = this.writeGate;
+        if (wg == null) {
+            wg = new AsyncGate();
+            this.writeGate = wg;
+        }
+        return wg;
     }
 
     private void ClearBufferLocked() {
         if (this.buffer != null && this.count > 0) {
-            int mask = this.ringCap - 1;
-            for (int i = 0; i < this.count; i = i + 1) {
-                this.buffer[(this.head + i) & mask] = this.defaultVal;
+            if (this.head < this.tail) {
+                ZanCoreRt.ArrDrop<T>(this.buffer, this.head, this.count);
+            } else {
+                int firstLen = this.ringCap - this.head;
+                ZanCoreRt.ArrDrop<T>(this.buffer, this.head, firstLen);
+                int rem = this.count - firstLen;
+                if (rem > 0) {
+                    ZanCoreRt.ArrDrop<T>(this.buffer, 0, rem);
+                }
             }
         }
         this.head = 0;
@@ -73,9 +131,8 @@ public class Channel<T> : IDisposable {
         this.buffer = null;
     }
 
-    private void FinishWait(nint m, bool isReader) {
-        nint toDestroy = 0;
-        Mutex.Lock(m);
+    private void FinishWait(bool isReader) {
+        this.EnterLock();
         if (isReader) {
             if (this.readWaiters > 0) {
                 this.readWaiters = this.readWaiters - 1;
@@ -88,28 +145,16 @@ public class Channel<T> : IDisposable {
         if (this.inFlightWaits > 0) {
             this.inFlightWaits = this.inFlightWaits - 1;
         }
-        if (this.disposed && this.inFlightWaits == 0 && this.mtx == m) {
-            this.mtx = 0;
-            toDestroy = m;
-        }
-        Mutex.Unlock(m);
-        if (toDestroy != 0) {
-            Mutex.Destroy(toDestroy);
-        }
+        this.ExitLock();
     }
 
     public void Dispose() {
-        nint m = this.mtx;
-        if (m == 0) {
-            return;
-        }
         this.Complete();
         AsyncGate rg = null;
         AsyncGate wg = null;
-        nint toDestroy = 0;
-        Mutex.Lock(m);
+        this.EnterLock();
         if (this.disposed) {
-            Mutex.Unlock(m);
+            this.ExitLock();
             return;
         }
         this.disposed = true;
@@ -119,32 +164,20 @@ public class Channel<T> : IDisposable {
         this.writeGate = null;
         this.selectWaiters = null;
         this.ClearBufferLocked();
-        if (this.inFlightWaits == 0 && this.mtx == m) {
-            this.mtx = 0;
-            toDestroy = m;
-        }
-        Mutex.Unlock(m);
+        this.ExitLock();
         if (rg != null) {
             rg.Close();
         }
         if (wg != null) {
             wg.Close();
         }
-        if (toDestroy != 0) {
-            Mutex.Destroy(toDestroy);
-        }
     }
 
     // 注册/注销多通道 Select 等待门（供 ChannelSelect 使用）
     public void AddSelectWaiter(AsyncGate gate) {
         if (gate == null) { return; }
-        nint m = this.mtx;
-        if (m == 0) {
-            gate.Signal();
-            return;
-        }
         bool ready = false;
-        Mutex.Lock(m);
+        this.EnterLock();
         try {
             if (this.disposed) {
                 ready = true;
@@ -156,7 +189,7 @@ public class Channel<T> : IDisposable {
                 ready = (this.count > 0) || this.isClosed;
             }
         } finally {
-            Mutex.Unlock(m);
+            this.ExitLock();
         }
         if (ready) {
             gate.Signal();
@@ -165,9 +198,7 @@ public class Channel<T> : IDisposable {
 
     public void RemoveSelectWaiter(AsyncGate gate) {
         if (gate == null) { return; }
-        nint m = this.mtx;
-        if (m == 0) { return; }
-        Mutex.Lock(m);
+        this.EnterLock();
         if (this.selectWaiters != null) {
             for (int i = this.selectWaiters.Count - 1; i >= 0; i = i - 1) {
                 if (this.selectWaiters[i] == gate) {
@@ -176,9 +207,10 @@ public class Channel<T> : IDisposable {
                 }
             }
         }
-        Mutex.Unlock(m);
+        this.ExitLock();
     }
 
+    [AlwaysInline]
     private void SignalSelectWaiters(AsyncGate singleGate, List<AsyncGate> snap, bool broadcast) {
         if (singleGate != null) {
             if (broadcast) {
@@ -201,20 +233,27 @@ public class Channel<T> : IDisposable {
         }
     }
 
+    [AlwaysInline]
     private void TakeSelectWaitersLocked(out AsyncGate singleGate, out List<AsyncGate> snap) {
         singleGate = null;
         snap = null;
-        if (this.selectWaiters == null || this.selectWaiters.Count == 0) {
+        List<AsyncGate> sw = this.selectWaiters;
+        if (sw == null || sw.Count == 0) {
             return;
         }
-        if (this.selectWaiters.Count == 1) {
-            singleGate = this.selectWaiters[0];
+        if (sw.Count == 1) {
+            singleGate = sw[0];
             return;
         }
+        this.CopySelectWaitersSlow(sw, out snap);
+    }
+
+    [NoInline]
+    private void CopySelectWaitersSlow(List<AsyncGate> sw, out List<AsyncGate> snap) {
         snap = new List<AsyncGate>();
-        snap.Reserve(this.selectWaiters.Count);
-        for (int i = 0; i < this.selectWaiters.Count; i = i + 1) {
-            snap.Add(this.selectWaiters[i]);
+        snap.Reserve(sw.Count);
+        for (int i = 0; i < sw.Count; i = i + 1) {
+            snap.Add(sw[i]);
         }
     }
 
@@ -229,29 +268,24 @@ public class Channel<T> : IDisposable {
     }
 
     // 当前缓冲区积压的消息数
+    [AlwaysInline]
     public int Count() {
-        nint m = this.mtx;
-        if (m == 0) {
-            return 0;
-        }
-        Mutex.Lock(m);
+        this.EnterLock();
         int c = this.disposed ? 0 : this.count;
-        Mutex.Unlock(m);
+        this.ExitLock();
         return c;
     }
 
     // 通道是否已关闭且缓冲区已排空
+    [AlwaysInline]
     public bool IsCompleted() {
-        nint m = this.mtx;
-        if (m == 0) {
-            return true;
-        }
-        Mutex.Lock(m);
+        this.EnterLock();
         bool comp = this.disposed || (this.isClosed && this.count == 0);
-        Mutex.Unlock(m);
+        this.ExitLock();
         return comp;
     }
 
+    [NoInline]
     private void GrowBufferLocked() {
         int maxCap = 1073741824;
         if (this.ringCap >= maxCap) {
@@ -264,11 +298,13 @@ public class Channel<T> : IDisposable {
         T[] newBuf = new T[newCap];
         if (this.count > 0) {
             if (this.head < this.tail) {
-                Array.Copy<T>(this.buffer, this.head, newBuf, 0, this.count);
+                ZanCoreRt.ArrCopy<T>(this.buffer, this.head, newBuf, 0, this.count);
             } else {
                 int firstLen = this.ringCap - this.head;
-                Array.Copy<T>(this.buffer, this.head, newBuf, 0, firstLen);
-                Array.Copy<T>(this.buffer, 0, newBuf, firstLen, this.tail);
+                ZanCoreRt.ArrCopy<T>(this.buffer, this.head, newBuf, 0, firstLen);
+                if (this.tail > 0) {
+                    ZanCoreRt.ArrCopy<T>(this.buffer, 0, newBuf, firstLen, this.tail);
+                }
             }
         }
         this.buffer = newBuf;
@@ -277,43 +313,47 @@ public class Channel<T> : IDisposable {
         this.ringCap = newCap;
     }
 
-    private void PushLocked(T item) {
-        if (this.count == this.ringCap) {
-            this.GrowBufferLocked();
-        }
-        this.buffer[this.tail] = item;
-        this.tail = (this.tail + 1) & (this.ringCap - 1);
+    [AlwaysInline]
+    private void PushNoGrowLocked(T item) {
+        int tl = this.tail;
+        ZanCoreRt.ArrSet<T>(this.buffer, tl, item);
+        this.tail = (tl + 1) & (this.ringCap - 1);
         this.count = this.count + 1;
     }
 
     // 尝试非阻塞写入一项。
     // 若通道已关闭或有界通道已满，则返回 false。
+    [AlwaysInline]
     public bool TryWrite(T item) {
-        nint m = this.mtx;
-        if (m == 0) {
-            return false;
-        }
-        Mutex.Lock(m);
+        this.EnterLock();
         if (this.disposed || this.isClosed) {
-            Mutex.Unlock(m);
+            this.ExitLock();
             return false;
         }
-        if (this.capacity > 0 && this.count >= this.capacity) {
-            Mutex.Unlock(m);
+        int cnt = this.count;
+        int cap = this.capacity;
+        if (cap > 0 && cnt >= cap) {
+            this.ExitLock();
             return false;
         }
-        AsyncGate rg = null;
+        if (cnt == this.ringCap) {
+            try {
+                this.GrowBufferLocked();
+            } catch {
+                this.ExitLock();
+                throw;
+            }
+        }
+        this.PushNoGrowLocked(item);
+        AsyncGate rg = (this.readWaiters > 0) ? this.readGate : null;
         AsyncGate swSingle = null;
         List<AsyncGate> swList = null;
-        try {
-            this.PushLocked(item);
-            rg = (this.readWaiters > 0) ? this.readGate : null;
-            this.TakeSelectWaitersLocked(out swSingle, out swList);
-        } finally {
-            Mutex.Unlock(m);
-        }
+        this.TakeSelectWaitersLocked(out swSingle, out swList);
+        this.ExitLock();
         if (rg != null) { rg.Signal(); }
-        this.SignalSelectWaiters(swSingle, swList, false);
+        if (swSingle != null || swList != null) {
+            this.SignalSelectWaiters(swSingle, swList, false);
+        }
         return true;
     }
 
@@ -323,37 +363,41 @@ public class Channel<T> : IDisposable {
     // 若通道已关闭，则返回 false；默认感知当前协程作用域的隐式取消。
     public Task<bool> Write(T item) {
         if (!TaskTree.IsCurrentCancelled()) {
-            nint m = this.mtx;
-            if (m == 0) {
-                return Task.FromResult(false);
-            }
-            Mutex.Lock(m);
+            this.EnterLock();
             if (this.disposed) {
-                Mutex.Unlock(m);
+                this.ExitLock();
                 return Task.FromResult(false);
             }
             if (this.isClosed) {
                 AsyncGate wgClose = (this.writeWaiters > 0) ? this.writeGate : null;
-                Mutex.Unlock(m);
+                this.ExitLock();
                 if (wgClose != null) { wgClose.Signal(); }
                 return Task.FromResult(false);
             }
-            if (this.capacity == 0 || this.count < this.capacity) {
-                AsyncGate rg = null;
+            int cnt = this.count;
+            int cap = this.capacity;
+            if (cap == 0 || cnt < cap) {
+                if (cnt == this.ringCap) {
+                    try {
+                        this.GrowBufferLocked();
+                    } catch {
+                        this.ExitLock();
+                        throw;
+                    }
+                }
+                this.PushNoGrowLocked(item);
+                AsyncGate rg = (this.readWaiters > 0) ? this.readGate : null;
                 AsyncGate swSingle = null;
                 List<AsyncGate> swList = null;
-                try {
-                    this.PushLocked(item);
-                    rg = (this.readWaiters > 0) ? this.readGate : null;
-                    this.TakeSelectWaitersLocked(out swSingle, out swList);
-                } finally {
-                    Mutex.Unlock(m);
-                }
+                this.TakeSelectWaitersLocked(out swSingle, out swList);
+                this.ExitLock();
                 if (rg != null) { rg.Signal(); }
-                this.SignalSelectWaiters(swSingle, swList, false);
+                if (swSingle != null || swList != null) {
+                    this.SignalSelectWaiters(swSingle, swList, false);
+                }
                 return Task.FromResult(true);
             }
-            Mutex.Unlock(m);
+            this.ExitLock();
         }
         return this.WriteSlow(item);
     }
@@ -361,46 +405,49 @@ public class Channel<T> : IDisposable {
     private async Task<bool> WriteSlow(T item) {
         while (true) {
             TaskTree.ThrowIfCurrentCancelled();
-            nint m = this.mtx;
-            if (m == 0) {
-                return false;
-            }
-            Mutex.Lock(m);
+            this.EnterLock();
             if (this.disposed) {
-                Mutex.Unlock(m);
+                this.ExitLock();
                 return false;
             }
             if (this.isClosed) {
                 AsyncGate wgClose = (this.writeWaiters > 0) ? this.writeGate : null;
-                Mutex.Unlock(m);
-                // 级联接力唤醒：仅当仍有挂起生产者时补发一次信号，保证全员感知关闭并退出
+                this.ExitLock();
                 if (wgClose != null) { wgClose.Signal(); }
                 return false;
             }
-            if (this.capacity == 0 || this.count < this.capacity) {
-                AsyncGate rg = null;
+            int cnt = this.count;
+            int cap = this.capacity;
+            if (cap == 0 || cnt < cap) {
+                if (cnt == this.ringCap) {
+                    try {
+                        this.GrowBufferLocked();
+                    } catch {
+                        this.ExitLock();
+                        throw;
+                    }
+                }
+                this.PushNoGrowLocked(item);
+                AsyncGate rg = (this.readWaiters > 0) ? this.readGate : null;
                 AsyncGate swSingle = null;
                 List<AsyncGate> swList = null;
-                try {
-                    this.PushLocked(item);
-                    rg = (this.readWaiters > 0) ? this.readGate : null;
-                    this.TakeSelectWaitersLocked(out swSingle, out swList);
-                } finally {
-                    Mutex.Unlock(m);
-                }
+                this.TakeSelectWaitersLocked(out swSingle, out swList);
+                this.ExitLock();
                 if (rg != null) { rg.Signal(); }
-                this.SignalSelectWaiters(swSingle, swList, false);
+                if (swSingle != null || swList != null) {
+                    this.SignalSelectWaiters(swSingle, swList, false);
+                }
                 return true;
             }
             this.writeWaiters = this.writeWaiters + 1;
             this.inFlightWaits = this.inFlightWaits + 1;
-            AsyncGate wg = this.writeGate;
-            Mutex.Unlock(m);
+            AsyncGate wg = this.EnsureWriteGateLocked();
+            this.ExitLock();
             bool ok = false;
             try {
                 ok = wg != null && await wg.Wait();
             } finally {
-                this.FinishWait(m, false);
+                this.FinishWait(false);
             }
             if (!ok) {
                 return false;
@@ -408,35 +455,34 @@ public class Channel<T> : IDisposable {
         }
     }
 
-    // 须持锁且 count > 0 时调用：弹出队头并立即置 default(T) 释放 ARC 引用，避免内存滞留。
+    // 须持锁且 count > 0 时调用：弹出队头并立即释放槽位 ARC 引用，避免内存滞留。
+    [AlwaysInline]
     private T PopLocked() {
-        T item = this.buffer[this.head];
-        this.buffer[this.head] = this.defaultVal;
-        this.head = (this.head + 1) & (this.ringCap - 1);
+        int hd = this.head;
+        T[] buf = this.buffer;
+        T item = ZanCoreRt.ArrAt<T>(buf, hd);
+        ZanCoreRt.ArrDrop<T>(buf, hd, 1);
+        this.head = (hd + 1) & (this.ringCap - 1);
         this.count = this.count - 1;
         return item;
     }
 
     // 尝试非阻塞读取一项。
     // 若缓冲区有数据则取出并返回 true；若通道为空则返回 false。
+    [AlwaysInline]
     public bool TryRead(out T item) {
-        nint m = this.mtx;
-        if (m == 0) {
-            item = this.defaultVal;
-            return false;
-        }
-        Mutex.Lock(m);
+        this.EnterLock();
         if (!this.disposed && this.count > 0) {
             item = this.PopLocked();
             AsyncGate wg = (this.capacity > 0 && this.writeWaiters > 0) ? this.writeGate : null;
-            Mutex.Unlock(m);
+            this.ExitLock();
             if (wg != null) {
                 wg.Signal();
             }
             return true;
         }
+        this.ExitLock();
         item = this.defaultVal;
-        Mutex.Unlock(m);
         return false;
     }
 
@@ -446,32 +492,27 @@ public class Channel<T> : IDisposable {
     // 若通道关闭且缓冲区排空，返回 false；正常读到项返回 true；默认感知隐式作用域取消。
     public Task<bool> Read(out T item) {
         if (!TaskTree.IsCurrentCancelled()) {
-            nint m = this.mtx;
-            if (m == 0) {
-                item = this.defaultVal;
-                return Task.FromResult(false);
-            }
-            Mutex.Lock(m);
+            this.EnterLock();
             if (this.disposed) {
-                Mutex.Unlock(m);
+                this.ExitLock();
                 item = this.defaultVal;
                 return Task.FromResult(false);
             }
             if (this.count > 0) {
                 item = this.PopLocked();
                 AsyncGate wg = (this.capacity > 0 && this.writeWaiters > 0) ? this.writeGate : null;
-                Mutex.Unlock(m);
+                this.ExitLock();
                 if (wg != null) { wg.Signal(); }
                 return Task.FromResult(true);
             }
             if (this.isClosed) {
                 item = this.defaultVal;
                 AsyncGate rgClose = (this.readWaiters > 0) ? this.readGate : null;
-                Mutex.Unlock(m);
+                this.ExitLock();
                 if (rgClose != null) { rgClose.Signal(); }
                 return Task.FromResult(false);
             }
-            Mutex.Unlock(m);
+            this.ExitLock();
         }
         return this.ReadSlow(out item);
     }
@@ -482,41 +523,35 @@ public class Channel<T> : IDisposable {
                 item = this.defaultVal;
                 throw new OperationCanceledException("The operation was canceled.");
             }
-            nint m = this.mtx;
-            if (m == 0) {
-                item = this.defaultVal;
-                return false;
-            }
-            Mutex.Lock(m);
+            this.EnterLock();
             if (this.disposed) {
-                Mutex.Unlock(m);
+                this.ExitLock();
                 item = this.defaultVal;
                 return false;
             }
             if (this.count > 0) {
                 item = this.PopLocked();
                 AsyncGate wg = (this.capacity > 0 && this.writeWaiters > 0) ? this.writeGate : null;
-                Mutex.Unlock(m);
+                this.ExitLock();
                 if (wg != null) { wg.Signal(); }
                 return true;
             }
             if (this.isClosed) {
                 item = this.defaultVal;
                 AsyncGate rgClose = (this.readWaiters > 0) ? this.readGate : null;
-                Mutex.Unlock(m);
-                // 级联接力唤醒：仅当仍有挂起消费者时补发一次信号，保证全员感知关闭并退出
+                this.ExitLock();
                 if (rgClose != null) { rgClose.Signal(); }
                 return false;
             }
             this.readWaiters = this.readWaiters + 1;
             this.inFlightWaits = this.inFlightWaits + 1;
-            AsyncGate rg = this.readGate;
-            Mutex.Unlock(m);
+            AsyncGate rg = this.EnsureReadGateLocked();
+            this.ExitLock();
             bool ok = false;
             try {
                 ok = rg != null && await rg.Wait();
             } finally {
-                this.FinishWait(m, true);
+                this.FinishWait(true);
             }
             if (!ok) {
                 item = this.defaultVal;
@@ -528,13 +563,9 @@ public class Channel<T> : IDisposable {
     // 关闭通道，通知不再有新数据到达。
     // 唤醒所有挂起的等待读取与写入协程。
     public void Complete() {
-        nint m = this.mtx;
-        if (m == 0) {
-            return;
-        }
-        Mutex.Lock(m);
+        this.EnterLock();
         if (this.disposed || this.isClosed) {
-            Mutex.Unlock(m);
+            this.ExitLock();
             return;
         }
         this.isClosed = true;
@@ -543,16 +574,16 @@ public class Channel<T> : IDisposable {
         AsyncGate swSingle = null;
         List<AsyncGate> swList = null;
         this.TakeSelectWaitersLocked(out swSingle, out swList);
-        Mutex.Unlock(m);
-        // 唤醒挂起的读取协程以便感知关闭退出
+        this.ExitLock();
         if (rg != null) {
             rg.SignalAll();
         }
-        // 唤醒挂起的写入协程以便感知拒绝退出
         if (wg != null) {
             wg.SignalAll();
         }
-        this.SignalSelectWaiters(swSingle, swList, true);
+        if (swSingle != null || swList != null) {
+            this.SignalSelectWaiters(swSingle, swList, true);
+        }
     }
 
     // 与 Complete 语义对齐的别名方法
@@ -569,33 +600,28 @@ public class Channel<T> : IDisposable {
             item = this.defaultVal;
             return false;
         }
-        nint mFast = this.mtx;
-        if (mFast == 0) {
-            item = this.defaultVal;
-            return false;
-        }
-        Mutex.Lock(mFast);
+        this.EnterLock();
         if (this.disposed) {
-            Mutex.Unlock(mFast);
+            this.ExitLock();
             item = this.defaultVal;
             return false;
         }
         if (this.count > 0) {
             item = this.PopLocked();
             AsyncGate wg = (this.capacity > 0 && this.writeWaiters > 0) ? this.writeGate : null;
-            Mutex.Unlock(mFast);
+            this.ExitLock();
             if (wg != null) { wg.Signal(); }
             return true;
         }
         if (this.isClosed) {
             AsyncGate rgClose = (this.readWaiters > 0) ? this.readGate : null;
-            Mutex.Unlock(mFast);
+            this.ExitLock();
             if (rgClose != null) { rgClose.Signal(); }
             item = this.defaultVal;
             return false;
         }
-        AsyncGate rgCap = this.readGate;
-        Mutex.Unlock(mFast);
+        AsyncGate rgCap = this.EnsureReadGateLocked();
+        this.ExitLock();
 
         CancellationTokenRegistration reg = token.Register(() => {
             if (rgCap != null) { rgCap.SignalAll(); }
@@ -606,45 +632,40 @@ public class Channel<T> : IDisposable {
                     item = this.defaultVal;
                     return false;
                 }
-                nint m = this.mtx;
-                if (m == 0) {
-                    item = this.defaultVal;
-                    return false;
-                }
-                Mutex.Lock(m);
+                this.EnterLock();
                 if (this.disposed) {
-                    Mutex.Unlock(m);
+                    this.ExitLock();
                     item = this.defaultVal;
                     return false;
                 }
                 if (this.count > 0) {
                     item = this.PopLocked();
                     AsyncGate wg = (this.capacity > 0 && this.writeWaiters > 0) ? this.writeGate : null;
-                    Mutex.Unlock(m);
+                    this.ExitLock();
                     if (wg != null) { wg.Signal(); }
                     return true;
                 }
                 if (this.isClosed) {
                     AsyncGate rgClose = (this.readWaiters > 0) ? this.readGate : null;
-                    Mutex.Unlock(m);
+                    this.ExitLock();
                     if (rgClose != null) { rgClose.Signal(); }
                     item = this.defaultVal;
                     return false;
                 }
                 if (token.IsCancellationRequested) {
-                    Mutex.Unlock(m);
+                    this.ExitLock();
                     item = this.defaultVal;
                     return false;
                 }
                 this.readWaiters = this.readWaiters + 1;
                 this.inFlightWaits = this.inFlightWaits + 1;
-                AsyncGate rg = this.readGate;
-                Mutex.Unlock(m);
+                AsyncGate rg = this.EnsureReadGateLocked();
+                this.ExitLock();
                 bool ok = false;
                 try {
                     ok = rg != null && await rg.Wait();
                 } finally {
-                    this.FinishWait(m, true);
+                    this.FinishWait(true);
                 }
                 if (!ok) {
                     item = this.defaultVal;

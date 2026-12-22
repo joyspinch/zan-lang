@@ -110,19 +110,20 @@ public class MemoryStream : Stream {
     }
 
     // 直接零分配单字节读取，流结束返回 -1。
+    [AlwaysInline]
     public override int ReadByte() {
-        if (this.closed || this.capacity == 0 || this.pos >= this.length) { return -1; }
-        int v = new Span<byte>(this.data + (nint)this.pos, 1)[0] & 255;
-        this.pos = this.pos + 1;
-        return v;
+        int p = this.pos;
+        if (this.closed || p >= this.length) { return -1; }
+        this.pos = p + 1;
+        return (int)NativeMemory.At<byte>(this.data, (long)p);
     }
 
-    // 直接零分配单字节写入（必要时扩容）。
-    public override void WriteByte(int b) {
+    [NoInline]
+    private void WriteByteSlow(int b) {
         if (this.closed) {
             throw new ObjectDisposedException("MemoryStream");
         }
-        long end = (long)this.pos + 1;
+        long end = (long)this.pos + 1L;
         if (end > 2147483647L) {
             throw new ArgumentException("MemoryStream: write would exceed the 2 GiB limit");
         }
@@ -130,18 +131,34 @@ public class MemoryStream : Stream {
         if (this.pos > this.length) {
             NativeMemory.Fill(this.data + (nint)this.length, 0, this.pos - this.length);
         }
-        new Span<byte>(this.data + (nint)this.pos, 1)[0] = (byte)(b & 255);
+        NativeMemory.At<byte>(this.data, (long)this.pos) = (byte)(b & 255);
         this.pos = this.pos + 1;
         if (this.pos > this.length) {
             this.length = this.pos;
         }
     }
 
+    // 直接零分配单字节写入（必要时扩容）。
+    [AlwaysInline]
+    public override void WriteByte(int b) {
+        int p = this.pos;
+        if (!this.closed && p < this.capacity && p <= this.length) {
+            NativeMemory.At<byte>(this.data, (long)p) = (byte)(b & 255);
+            int next = p + 1;
+            this.pos = next;
+            if (next > this.length) { this.length = next; }
+            return;
+        }
+        this.WriteByteSlow(b);
+    }
+
     // 底层缓冲区地址，用于零拷贝 FFI。写入导致缓冲区增长后
     // 以及 Close 之后失效。
+    [AlwaysInline]
     public nint Raw() { return this.data; }
 
-    // 扩容到至少 needed 字节（倍增策略）；分配失败或越过 2 GiB 上限抛 IOException。
+    // 扩容到至少 needed 字节（倍增策略，大块走 NativeMemory.Realloc 原地/页重映射扩容）；分配失败或越过 2 GiB 上限抛 IOException。
+    [NoInline]
     void Grow(int needed) {
         if (this.closed) {
             throw new ObjectDisposedException("MemoryStream");
@@ -159,43 +176,59 @@ public class MemoryStream : Stream {
         if (cap < (long)needed) {
             throw new IOException("MemoryStream: cannot grow beyond the 2 GiB limit");
         }
-        nint bigger = NativeMemory.Alloc((int)cap);
-        if (bigger == 0) {
+        if (this.data != 0 && this.capacity >= 512) {
+            nint bigger = NativeMemory.Realloc(this.data, (int)cap);
+            if (bigger == 0) {
+                throw new IOException("MemoryStream: out of memory growing to "
+                    + cap + " bytes");
+            }
+            this.data = bigger;
+            this.capacity = (int)cap;
+            return;
+        }
+        nint next = NativeMemory.Alloc((int)cap);
+        if (next == 0) {
             throw new IOException("MemoryStream: out of memory growing to "
                 + cap + " bytes");
         }
         if (this.length > 0 && this.data != 0) {
-            NativeMemory.Copy(bigger, this.data, this.length);
+            NativeMemory.Copy(next, this.data, this.length);
         }
         if (this.capacity > 0 && this.data != 0) {
             NativeMemory.Free(this.data);
         }
-        this.data = bigger;
+        this.data = next;
         this.capacity = (int)cap;
     }
 
     // 未 Close 时为 true。
+    [AlwaysInline]
     public override bool CanRead() { return !this.closed && this.capacity > 0; }
 
     // 未 Close 时为 true。
+    [AlwaysInline]
     public override bool CanWrite() { return !this.closed && this.capacity > 0; }
 
     // 未 Close 时为 true。
+    [AlwaysInline]
     public override bool CanSeek() { return !this.closed && this.capacity > 0; }
 
     // 已写入的最高水位字节数。
+    [AlwaysInline]
     public override long Length() { return this.length; }
 
     // 当前读写位置。
+    [AlwaysInline]
     public override long Position() { return this.pos; }
 
     // origin: 0=开头 1=当前 2=末尾；目标钳制到 >= 0，超过 int.MaxValue 抛 ArgumentException。
+    [AlwaysInline]
     public override long Seek(long offset, int origin) {
         long basePos = 0L;
         if (origin == 1) { basePos = (long)this.pos; }
         else if (origin == 2) { basePos = (long)this.length; }
         if (offset > 2147483647L - basePos) {
-            throw new ArgumentException("MemoryStream: seek position beyond int.MaxValue");
+            MemoryStream.ThrowSeekBeyondMax();
         }
         long target = basePos + offset;
         if (target < 0L) { target = 0L; }
@@ -203,26 +236,47 @@ public class MemoryStream : Stream {
         return this.pos;
     }
 
+    [NoInline]
+    private static void ThrowSeekBeyondMax() {
+        throw new ArgumentException("MemoryStream: seek position beyond int.MaxValue");
+    }
+
+    [AlwaysInline]
+    public long SeekTo(long position) {
+        if (position > 2147483647L) {
+            MemoryStream.ThrowSeekBeyondMax();
+        }
+        int target = position < 0L ? 0 : (int)position;
+        this.pos = target;
+        return (long)target;
+    }
+
     // 清空内容并回到开头；保留缓冲区。
+    [AlwaysInline]
     public void Clear() {
         this.length = 0;
         this.pos = 0;
     }
 
     // 读取最多 count 字节到 buf，返回实际读取数（末尾为 0）。
+    [AlwaysInline]
     public override int ReadInto(nint buf, int count) {
-        if (this.closed || this.capacity == 0 || buf == 0 || count <= 0) { return 0; }
-        int avail = this.length - this.pos;
+        if (this.closed || buf == 0 || count <= 0) { return 0; }
+        int p = this.pos;
+        int avail = this.length - p;
         if (avail <= 0) { return 0; }
-        int n = count;
-        if (n > avail) { n = avail; }
-        NativeMemory.Copy(buf, this.data + (nint)this.pos, n);
-        this.pos = this.pos + n;
-        return n;
+        if (count <= avail) {
+            NativeMemory.Copy(buf, this.data + (nint)p, count);
+            this.pos = p + count;
+            return count;
+        }
+        NativeMemory.Copy(buf, this.data + (nint)p, avail);
+        this.pos = p + avail;
+        return avail;
     }
 
-    // 从 buf 追加 count 字节（必要时扩容），推进位置与最高水位；超过 2 GiB 上限抛 ArgumentException。
-    public override int WriteFrom(nint buf, int count) {
+    [NoInline]
+    private int WriteFromSlow(nint buf, int count) {
         if (this.closed) {
             throw new ObjectDisposedException("MemoryStream");
         }
@@ -243,6 +297,69 @@ public class MemoryStream : Stream {
         return count;
     }
 
+    // 从 buf 追加 count 字节（必要时扩容），推进位置与最高水位；超过 2 GiB 上限抛 ArgumentException。
+    [AlwaysInline]
+    public override int WriteFrom(nint buf, int count) {
+        int p = this.pos;
+        if (!this.closed && buf != 0 && count > 0 && p <= this.length && count <= this.capacity - p) {
+            NativeMemory.Copy(this.data + (nint)p, buf, count);
+            int next = p + count;
+            this.pos = next;
+            if (next > this.length) { this.length = next; }
+            return count;
+        }
+        return this.WriteFromSlow(buf, count);
+    }
+
+    [AlwaysInline]
+    public int ReadBytes(byte[] buffer, int offset, int count) {
+        if (this.closed || buffer == null || count <= 0 || (uint)offset > (uint)buffer.Length || count > buffer.Length - offset) {
+            return 0;
+        }
+        int p = this.pos;
+        int avail = this.length - p;
+        if (avail <= 0) { return 0; }
+        nint dst = (nint)buffer + (nint)offset;
+        nint src = this.data + (nint)p;
+        if (count <= avail) {
+            NativeMemory.Copy(dst, src, count);
+            this.pos = p + count;
+            return count;
+        }
+        NativeMemory.Copy(dst, src, avail);
+        this.pos = p + avail;
+        return avail;
+    }
+
+    [AlwaysInline]
+    public int ReadBytes(byte[] buffer) {
+        if (buffer == null) { return 0; }
+        return this.ReadBytes(buffer, 0, buffer.Length);
+    }
+
+    [AlwaysInline]
+    public int WriteBytes(byte[] data, int offset, int count) {
+        if (data == null || count <= 0 || (uint)offset > (uint)data.Length || count > data.Length - offset) {
+            return 0;
+        }
+        int p = this.pos;
+        nint src = (nint)data + (nint)offset;
+        if (!this.closed && p <= this.length && count <= this.capacity - p) {
+            NativeMemory.Copy(this.data + (nint)p, src, count);
+            int next = p + count;
+            this.pos = next;
+            if (next > this.length) { this.length = next; }
+            return count;
+        }
+        return this.WriteFromSlow(src, count);
+    }
+
+    [AlwaysInline]
+    public int WriteBytes(byte[] data) {
+        if (data == null) { return 0; }
+        return this.WriteBytes(data, 0, data.Length);
+    }
+
     public override void Flush() { }
 
     // 释放缓冲区；重复调用安全。
@@ -257,6 +374,7 @@ public class MemoryStream : Stream {
         }
     }
 
+    [AlwaysInline]
     public override void Dispose() {
         this.Close();
     }

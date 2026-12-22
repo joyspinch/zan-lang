@@ -61,22 +61,18 @@ public class FileInfoEx {
                 nint block = Wide.Of("\\");
                 try {
                     if (root != 0 && lenCell != 0 && block != 0) {
-                        new Span<long>(root, 1)[0] = 0;
-                        new Span<long>(lenCell, 1)[0] = 0;
+                        NativeMemory.WriteUnaligned<long>(root, 0L);
+                        NativeMemory.WriteUnaligned<long>(lenCell, 0L);
                         if (FileInfoEx.VerQueryValueW(data, block, root, lenCell) != 0) {
-                            nint fixedInfo = new Span<nint>(root, 1)[0];
-                            int fixedLen = new Span<int>(lenCell, 1)[0];
+                            nint fixedInfo = NativeMemory.ReadUnaligned<nint>(root);
+                            int fixedLen = NativeMemory.ReadUnaligned<int>(lenCell);
                             if (fixedInfo != 0 && fixedLen >= 24) {
-                                // VS_FIXEDFILEINFO: dwSignature[0] dwStrucVersion[1]
-                                // dwFileVersionMS[2] dwFileVersionLS[3]
-                                // dwProductVersionMS[4] dwProductVersionLS[5]
                                 Span<int> ffi = new Span<int>(fixedInfo, 6);
                                 if (ffi[0] == 0xFEEF04BD) {
                                     int fileMs = ffi[2];
                                     int fileLs = ffi[3];
                                     int prodMs = ffi[4];
                                     int prodLs = ffi[5];
-                                    // 优先使用非零的产品版本。
                                     int ms = prodMs;
                                     int ls = prodLs;
                                     if (ms == 0 && ls == 0) { ms = fileMs; ls = fileLs; }
@@ -101,12 +97,53 @@ public class FileInfoEx {
         #endif
     }
 
-    // 把 VS_FIXEDFILEINFO 的高/低双字拼成 "major.minor.build.revision"。
+    [AlwaysInline]
+    private static int CountU16Digits(int v) {
+        if (v < 10) { return 1; }
+        if (v < 100) { return 2; }
+        if (v < 1000) { return 3; }
+        if (v < 10000) { return 4; }
+        return 5;
+    }
+
+    [AlwaysInline]
+    private static int WriteU16Dec(nint dst, int pos, int v, int digits) {
+        int end = pos + digits;
+        int cur = v;
+        int idx = end - 1;
+        while (cur >= 10) {
+            int q = cur / 10;
+            NativeMemory.At<byte>(dst, (long)idx) = (byte)(48 + (cur - q * 10));
+            cur = q;
+            idx = idx - 1;
+        }
+        NativeMemory.At<byte>(dst, (long)idx) = (byte)(48 + cur);
+        return end;
+    }
+
+    // 把 VS_FIXEDFILEINFO 的高/低双字拼成 "major.minor.build.revision"（单次分配零临时子串）。
     public static string JoinVersion(int ms, int ls) {
         int v0 = (ms >> 16) & 0xFFFF;
         int v1 = ms & 0xFFFF;
         int v2 = (ls >> 16) & 0xFFFF;
         int v3 = ls & 0xFFFF;
+#if ZAN_SPAN_BYTE_PTR
+        int d0 = FileInfoEx.CountU16Digits(v0);
+        int d1 = FileInfoEx.CountU16Digits(v1);
+        int d2 = FileInfoEx.CountU16Digits(v2);
+        int d3 = FileInfoEx.CountU16Digits(v3);
+        int totalLen = d0 + d1 + d2 + d3 + 3;
+        string res = ZanCoreRt.StrAlloc((long)totalLen);
+        nint dst = (nint)res;
+        int p = FileInfoEx.WriteU16Dec(dst, 0, v0, d0);
+        NativeMemory.At<byte>(dst, (long)p) = (byte)46;
+        p = FileInfoEx.WriteU16Dec(dst, p + 1, v1, d1);
+        NativeMemory.At<byte>(dst, (long)p) = (byte)46;
+        p = FileInfoEx.WriteU16Dec(dst, p + 1, v2, d2);
+        NativeMemory.At<byte>(dst, (long)p) = (byte)46;
+        FileInfoEx.WriteU16Dec(dst, p + 1, v3, d3);
+        return res;
+#else
         StringBuilder sb = new StringBuilder();
         sb.Append(Convert.ToString(v0));
         sb.Append(".");
@@ -116,6 +153,7 @@ public class FileInfoEx {
         sb.Append(".");
         sb.Append(Convert.ToString(v3));
         return sb.ToString();
+#endif
     }
 
     // 提取 `path` 的小型文件类型图标（exe 自带图标，或文件不存在时
@@ -138,7 +176,7 @@ public class FileInfoEx {
                       | FileInfoEx.ShgfiUseFileAttributes();
             nint result = FileInfoEx.SHGetFileInfoW(wpath, 0, sfi, 1024, flags);
             if (result != 0) {
-                icon = new Span<nint>(sfi, 1)[0];  // SHFILEINFO.hIcon
+                icon = NativeMemory.ReadUnaligned<nint>(sfi);
             }
         } finally {
             Wide.Free(wpath);
@@ -158,113 +196,185 @@ public class FileInfoEx {
         #endif
     }
 
-    private static string AsciiLower(string s) {
-        if (s == null || s.Length == 0) { return ""; }
-        int n = s.Length;
-        bool hasUpper = false;
-        for (int i = 0; i < n; i = i + 1) {
-            int c = s[i] & 255;
-            if (c >= 65 && c <= 90) { hasUpper = true; break; }
-        }
-        if (!hasUpper) { return s; }
-        byte[] buf = new byte[n];
-        for (int i = 0; i < n; i = i + 1) {
-            int c = s[i] & 255;
-            if (c >= 65 && c <= 90) { c = c + 32; }
-            buf[i] = (byte)c;
-        }
-        return buf.ToStr(0, n);
-    }
-
-    // 根据文件扩展名（转小写）猜测 MIME 类型。
+    // 根据文件扩展名（大小写不敏感，原地零分配打包匹配）猜测 MIME 类型。
     // 未知扩展名回退为“application/octet-stream”。
     public static string Mime(string path) {
-        string ext = FileInfoEx.AsciiLower(FileInfoEx.Extension(path));
-        if (ext.Length == 0) { return "application/octet-stream"; }
-        if (ext == ".png") { return "image/png"; }
-        if (ext == ".jpg" || ext == ".jpeg") { return "image/jpeg"; }
-        if (ext == ".gif") { return "image/gif"; }
-        if (ext == ".bmp") { return "image/bmp"; }
-        if (ext == ".webp") { return "image/webp"; }
-        if (ext == ".svg") { return "image/svg+xml"; }
-        if (ext == ".ico") { return "image/x-icon"; }
-        if (ext == ".tif" || ext == ".tiff") { return "image/tiff"; }
-        if (ext == ".txt") { return "text/plain"; }
-        if (ext == ".md" || ext == ".markdown") { return "text/markdown"; }
-        if (ext == ".html" || ext == ".htm") { return "text/html"; }
-        if (ext == ".css") { return "text/css"; }
-        if (ext == ".csv") { return "text/csv"; }
-        if (ext == ".xml") { return "application/xml"; }
-        if (ext == ".json") { return "application/json"; }
-        if (ext == ".pdf") { return "application/pdf"; }
-        if (ext == ".doc") { return "application/msword"; }
-        if (ext == ".docx") { return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"; }
-        if (ext == ".xls") { return "application/vnd.ms-excel"; }
-        if (ext == ".xlsx") { return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"; }
-        if (ext == ".ppt") { return "application/vnd.ms-powerpoint"; }
-        if (ext == ".pptx") { return "application/vnd.openxmlformats-officedocument.presentationml.presentation"; }
-        if (ext == ".zip") { return "application/zip"; }
-        if (ext == ".rar") { return "application/vnd.rar"; }
-        if (ext == ".7z") { return "application/x-7z-compressed"; }
-        if (ext == ".tar") { return "application/x-tar"; }
-        if (ext == ".gz") { return "application/gzip"; }
-        if (ext == ".bz2") { return "application/x-bzip2"; }
-        if (ext == ".xz") { return "application/x-xz"; }
-        if (ext == ".mp3") { return "audio/mpeg"; }
-        if (ext == ".wav") { return "audio/wav"; }
-        if (ext == ".ogg") { return "audio/ogg"; }
-        if (ext == ".flac") { return "audio/flac"; }
-        if (ext == ".mp4") { return "video/mp4"; }
-        if (ext == ".avi") { return "video/x-msvideo"; }
-        if (ext == ".mkv") { return "video/x-matroska"; }
-        if (ext == ".webm") { return "video/webm"; }
-        if (ext == ".mov") { return "video/quicktime"; }
-        if (ext == ".ttf") { return "font/ttf"; }
-        if (ext == ".otf") { return "font/otf"; }
-        if (ext == ".woff") { return "font/woff"; }
-        if (ext == ".woff2") { return "font/woff2"; }
-        if (ext == ".js") { return "text/javascript"; }
-        if (ext == ".ts") { return "application/typescript"; }
-        if (ext == ".java") { return "text/x-java-source"; }
-        if (ext == ".c") { return "text/x-c"; }
-        if (ext == ".h") { return "text/x-c"; }
-        if (ext == ".cpp") { return "text/x-c++src"; }
-        if (ext == ".hpp") { return "text/x-c++src"; }
-        if (ext == ".cs") { return "text/plain"; }
-        if (ext == ".py") { return "text/x-python"; }
-        if (ext == ".rs") { return "text/x-rust"; }
-        if (ext == ".go") { return "text/x-go"; }
-        if (ext == ".zan") { return "text/plain"; }
-        if (ext == ".exe" || ext == ".dll") { return "application/x-msdownload"; }
-        if (ext == ".so" || ext == ".dylib") { return "application/x-sharedlib"; }
-        return "application/octet-stream";
-    }
-
-    // `path` 的扩展名（含点、转小写），没有时返回“”
-    // （结尾是点或根本没有点）。
-    public static string Extension(string path) {
-        if (path == null) { return ""; }
-        int slash = FileInfoEx.LastIndexOfAny(path, "/\\");
+        if (path == null) { return "application/octet-stream"; }
+        int len = path.Length;
+        if (len < 2) { return "application/octet-stream"; }
+        nint p = (nint)path;
         int dot = -1;
-        int i = path.Length - 1;
-        while (i > slash) {
-            if ((path[i] & 255) == 46) { dot = i; break; }
+        int scanFloor = len > 10 ? len - 10 : 0;
+        int i = len - 1;
+        while (i >= scanFloor) {
+            int b = (int)NativeMemory.At<byte>(p, (long)i);
+            if (b == 46) { dot = i; break; }
+            if (b == 47 || b == 92) { return "application/octet-stream"; }
             i = i - 1;
         }
-        if (dot < 0) { return ""; }
-        return path.Substring(dot, path.Length - dot);
+        int extLen = len - dot - 1;
+        if (dot < 0 || extLen <= 0 || extLen > 8) {
+            return "application/octet-stream";
+        }
+
+        ulong key = 0UL;
+        for (int k = dot + 1; k < len; k = k + 1) {
+            uint c = (uint)NativeMemory.At<byte>(p, (long)k);
+            if (c - 65U <= 25U) { c = c + 32U; }
+            key = (key << 8) | (ulong)c;
+        }
+
+        switch (extLen) {
+            case 1:
+                if (key == 0x63UL || key == 0x68UL) { return "text/x-c"; } // c, h
+                return "application/octet-stream";
+            case 2:
+                switch ((int)key) {
+                    case 0x6D64: return "text/markdown";                // md
+                    case 0x377A: return "application/x-7z-compressed";  // 7z
+                    case 0x677A: return "application/gzip";             // gz
+                    case 0x787A: return "application/x-xz";             // xz
+                    case 0x6A73: return "text/javascript";              // js
+                    case 0x7473: return "application/typescript";       // ts
+                    case 0x6373: return "text/plain";                   // cs
+                    case 0x7079: return "text/x-python";                // py
+                    case 0x7273: return "text/x-rust";                  // rs
+                    case 0x676F: return "text/x-go";                    // go
+                    case 0x736F: return "application/x-sharedlib";      // so
+                    default: return "application/octet-stream";
+                }
+            case 3:
+                switch ((int)key) {
+                    case 0x706E67: return "image/png";                  // png
+                    case 0x6A7067: return "image/jpeg";                 // jpg
+                    case 0x676966: return "image/gif";                  // gif
+                    case 0x626D70: return "image/bmp";                  // bmp
+                    case 0x737667: return "image/svg+xml";              // svg
+                    case 0x69636F: return "image/x-icon";               // ico
+                    case 0x746966: return "image/tiff";                 // tif
+                    case 0x747874:                                      // txt
+                    case 0x7A616E: return "text/plain";                 // zan
+                    case 0x68746D: return "text/html";                  // htm
+                    case 0x637373: return "text/css";                   // css
+                    case 0x637376: return "text/csv";                   // csv
+                    case 0x786D6C: return "application/xml";            // xml
+                    case 0x706466: return "application/pdf";            // pdf
+                    case 0x646F63: return "application/msword";         // doc
+                    case 0x786C73: return "application/vnd.ms-excel";   // xls
+                    case 0x707074: return "application/vnd.ms-powerpoint"; // ppt
+                    case 0x7A6970: return "application/zip";            // zip
+                    case 0x726172: return "application/vnd.rar";        // rar
+                    case 0x746172: return "application/x-tar";          // tar
+                    case 0x627A32: return "application/x-bzip2";        // bz2
+                    case 0x6D7033: return "audio/mpeg";                 // mp3
+                    case 0x776176: return "audio/wav";                  // wav
+                    case 0x6F6767: return "audio/ogg";                  // ogg
+                    case 0x6D7034: return "video/mp4";                  // mp4
+                    case 0x617669: return "video/x-msvideo";            // avi
+                    case 0x6D6B76: return "video/x-matroska";           // mkv
+                    case 0x6D6F76: return "video/quicktime";            // mov
+                    case 0x747466: return "font/ttf";                   // ttf
+                    case 0x6F7466: return "font/otf";                   // otf
+                    case 0x637070:                                      // cpp
+                    case 0x687070: return "text/x-c++src";              // hpp
+                    case 0x657865:                                      // exe
+                    case 0x646C6C: return "application/x-msdownload";   // dll
+                    default: return "application/octet-stream";
+                }
+            case 4:
+                switch ((long)key) {
+                    case 0x6A706567L: return "image/jpeg";              // jpeg
+                    case 0x77656270L: return "image/webp";              // webp
+                    case 0x74696666L: return "image/tiff";              // tiff
+                    case 0x68746D6CL: return "text/html";               // html
+                    case 0x6A736F6EL: return "application/json";        // json
+                    case 0x646F6378L: return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"; // docx
+                    case 0x786C7378L: return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";       // xlsx
+                    case 0x70707478L: return "application/vnd.openxmlformats-officedocument.presentationml.presentation"; // pptx
+                    case 0x666C6163L: return "audio/flac";              // flac
+                    case 0x7765626DL: return "video/webm";              // webm
+                    case 0x776F6666L: return "font/woff";               // woff
+                    case 0x6A617661L: return "text/x-java-source";      // java
+                    default: return "application/octet-stream";
+                }
+            case 5:
+                if (key == 0x776F666632UL) { return "font/woff2"; }             // woff2
+                if (key == 0x64796C6962UL) { return "application/x-sharedlib"; } // dylib
+                return "application/octet-stream";
+            case 8:
+                if (key == 0x6D61726B646F776EUL) { return "text/markdown"; }    // markdown
+                return "application/octet-stream";
+            default:
+                return "application/octet-stream";
+        }
     }
 
-    // s 中最后出现 chars 里任一字符的下标；没有时返回 -1。
+    // `path` 的扩展名（含点），没有时返回“”（单遍逆向尾部直扫，遇到路径分隔符立即停止）。
+    [AlwaysInline]
+    public static string Extension(string path) {
+        if (path == null) { return ""; }
+        int len = path.Length;
+        if (len == 0) { return ""; }
+        nint p = (nint)path;
+        int i = len - 1;
+        while (i >= 0) {
+            int b = (int)NativeMemory.At<byte>(p, (long)i);
+            if (b == 46) {
+#if ZAN_SPAN_BYTE_PTR
+                return (i == 0) ? path : ZanCoreRt.StrSlice(path, (long)i, (long)(len - i));
+#else
+                return path.Substring(i, len - i);
+#endif
+            }
+            if (b == 47 || b == 92) { return ""; }
+            i = i - 1;
+        }
+        return "";
+    }
+
+    // s 中最后出现 chars 里任一字符的下标；没有时返回 -1（1/2 字节快路径 + 256 位位图单遍逆扫）。
+    [AlwaysInline]
     public static int LastIndexOfAny(string s, string chars) {
         if (s == null || chars == null) { return -1; }
-        int i = s.Length - 1;
-        while (i >= 0) {
-            int c = s[i] & 255;
-            for (int j = 0; j < chars.Length; j = j + 1) {
-                if (c == (chars[j] & 255)) { return i; }
+        int slen = s.Length;
+        int clen = chars.Length;
+        if (slen == 0 || clen == 0) { return -1; }
+        nint sp = (nint)s;
+        nint cp = (nint)chars;
+        if (clen == 1) {
+            byte c0 = NativeMemory.At<byte>(cp, 0L);
+            for (int i = slen - 1; i >= 0; i = i - 1) {
+                if (NativeMemory.At<byte>(sp, (long)i) == c0) { return i; }
             }
-            i = i - 1;
+            return -1;
+        }
+        if (clen == 2) {
+            byte c0 = NativeMemory.At<byte>(cp, 0L);
+            byte c1 = NativeMemory.At<byte>(cp, 1L);
+            for (int i = slen - 1; i >= 0; i = i - 1) {
+                byte b = NativeMemory.At<byte>(sp, (long)i);
+                if (b == c0 || b == c1) { return i; }
+            }
+            return -1;
+        }
+        ulong m0 = 0UL;
+        ulong m1 = 0UL;
+        ulong m2 = 0UL;
+        ulong m3 = 0UL;
+        for (int j = 0; j < clen; j = j + 1) {
+            int b = (int)NativeMemory.At<byte>(cp, (long)j);
+            int grp = b >> 6;
+            ulong bit = 1UL << (b & 63);
+            if (grp == 0) { m0 = m0 | bit; }
+            else if (grp == 1) { m1 = m1 | bit; }
+            else if (grp == 2) { m2 = m2 | bit; }
+            else { m3 = m3 | bit; }
+        }
+        for (int i = slen - 1; i >= 0; i = i - 1) {
+            int b = (int)NativeMemory.At<byte>(sp, (long)i);
+            int grp = b >> 6;
+            ulong mask = grp == 0 ? m0 : (grp == 1 ? m1 : (grp == 2 ? m2 : m3));
+            if ((mask & (1UL << (b & 63))) != 0UL) { return i; }
         }
         return -1;
     }

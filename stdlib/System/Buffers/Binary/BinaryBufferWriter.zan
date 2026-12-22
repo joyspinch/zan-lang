@@ -1,5 +1,6 @@
 using System;
 using System.Interop;
+using System.Numerics;
 
 namespace System.Buffers.Binary;
 
@@ -9,10 +10,10 @@ public class BinaryBufferWriter {
     private byte[] buffer;
     private int capacity;
     private int position;
-    private int bitMask;
-    private int bitPos;
-    private int lsbBitMask;
+    private int bitUsed;
     private int lsbBitPos;
+    private int bitMask;
+    private int lsbBitMask;
 
     public BinaryBufferWriter() {
         this.Init(256);
@@ -26,26 +27,20 @@ public class BinaryBufferWriter {
         this.capacity = cap;
         this.buffer = new byte[cap];
         this.position = 0;
-        this.bitMask = 0;
-        this.bitPos = 8;
-        this.lsbBitMask = 0;
+        this.bitUsed = 0;
         this.lsbBitPos = 0;
+        this.bitMask = 0;
+        this.lsbBitMask = 0;
     }
 
     public int Position() { return this.position; }
     public int Length() { return this.position; }
     public int Capacity() { return this.capacity; }
 
-    public void EnsureCapacity(int required) {
-        if (required <= 0) {
-            return;
-        }
-        long neededL = (long)this.position + (long)required;
+    [NoInline]
+    private void GrowSlow(long neededL) {
         if (neededL > 2147483591L) {
             throw new ArgumentOutOfRangeException("BinaryBufferWriter capacity overflow.");
-        }
-        if (neededL <= (long)this.capacity) {
-            return;
         }
         long nextCapL = (long)this.capacity * 2L;
         long minCapL = neededL + 64L;
@@ -67,13 +62,25 @@ public class BinaryBufferWriter {
         this.capacity = nextCap;
     }
 
+    [AlwaysInline]
+    public void EnsureCapacity(int required) {
+        if (required <= 0) {
+            return;
+        }
+        long neededL = (long)this.position + (long)required;
+        if (neededL > (long)this.capacity) {
+            this.GrowSlow(neededL);
+        }
+    }
+
+    [NoInline]
     public void FlushBits() {
-        if (this.bitPos < 8) {
+        if (this.bitUsed > 0) {
             this.EnsureCapacity(1);
             this.buffer[this.position] = (byte)this.bitMask;
             this.position = this.position + 1;
             this.bitMask = 0;
-            this.bitPos = 8;
+            this.bitUsed = 0;
         }
         if (this.lsbBitPos > 0) {
             this.EnsureCapacity(1);
@@ -84,6 +91,19 @@ public class BinaryBufferWriter {
         }
     }
 
+    [NoInline]
+    private int PrepareWriteSlow(int required) {
+        if ((this.bitUsed | this.lsbBitPos) != 0) {
+            this.FlushBits();
+        }
+        int p = this.position;
+        long neededL = (long)p + (long)required;
+        if (neededL > (long)this.capacity) {
+            this.GrowSlow(neededL);
+        }
+        return p;
+    }
+
     public void FlushBitsLSB() {
         this.FlushBits();
     }
@@ -92,20 +112,20 @@ public class BinaryBufferWriter {
         if (this.lsbBitPos > 0) {
             this.FlushBits();
         }
-        if (this.bitPos == 0) {
+        if (this.bitUsed == 8) {
             this.FlushBits();
         }
-        if (this.bitPos == 8) {
+        if (this.bitUsed == 0) {
             this.bitMask = 0;
         }
-        this.bitPos = this.bitPos - 1;
+        this.bitUsed = this.bitUsed + 1;
         if (bit) {
-            this.bitMask = this.bitMask | (1 << this.bitPos);
+            this.bitMask = this.bitMask | (1 << (8 - this.bitUsed));
         }
     }
 
     public void WriteBitLSB(bool bit) {
-        if (this.bitPos < 8) {
+        if (this.bitUsed > 0) {
             this.FlushBits();
         }
         if (this.lsbBitPos >= 8) {
@@ -121,10 +141,12 @@ public class BinaryBufferWriter {
     }
 
     public void WriteInt8(int v) {
-        this.FlushBits();
-        this.EnsureCapacity(1);
-        this.buffer[this.position] = (byte)(v & 255);
-        this.position = this.position + 1;
+        int p = this.position;
+        if ((this.bitUsed | this.lsbBitPos | ((this.capacity - p - 1) >> 31)) != 0) {
+            p = this.PrepareWriteSlow(1);
+        }
+        NativeMemory.WriteUnaligned<byte>((nint)this.buffer + (nint)p, (byte)(v & 255));
+        this.position = p + 1;
     }
 
     public void WriteUInt8(int v) {
@@ -133,135 +155,129 @@ public class BinaryBufferWriter {
 
     // ---- 大端写入 (Big-Endian) ----
 
+    [AlwaysInline]
     public void WriteInt16BE(int v) {
-        this.FlushBits();
-        this.EnsureCapacity(2);
-        this.buffer[this.position] = (byte)((v >> 8) & 255);
-        this.buffer[this.position + 1] = (byte)(v & 255);
-        this.position = this.position + 2;
+        int p = this.position;
+        if ((this.bitUsed | this.lsbBitPos | ((this.capacity - p - 2) >> 31)) != 0) {
+            p = this.PrepareWriteSlow(2);
+        }
+        NativeMemory.WriteUnaligned<ushort>((nint)this.buffer + (nint)p, BitOperations.ReverseEndianness((ushort)(v & 65535)));
+        this.position = p + 2;
     }
 
+    [AlwaysInline]
     public void WriteUInt16BE(int v) {
         this.WriteInt16BE(v);
     }
 
+    [AlwaysInline]
     public void WriteInt32BE(int v) {
-        this.FlushBits();
-        this.EnsureCapacity(4);
-        this.buffer[this.position] = (byte)((v >> 24) & 255);
-        this.buffer[this.position + 1] = (byte)((v >> 16) & 255);
-        this.buffer[this.position + 2] = (byte)((v >> 8) & 255);
-        this.buffer[this.position + 3] = (byte)(v & 255);
-        this.position = this.position + 4;
+        int p = this.position;
+        if ((this.bitUsed | this.lsbBitPos | ((this.capacity - p - 4) >> 31)) != 0) {
+            p = this.PrepareWriteSlow(4);
+        }
+        NativeMemory.WriteUnaligned<int>((nint)this.buffer + (nint)p, BitOperations.ReverseEndianness(v));
+        this.position = p + 4;
     }
 
+    [AlwaysInline]
     public void WriteUInt32BE(long v) {
-        this.FlushBits();
-        this.EnsureCapacity(4);
-        this.buffer[this.position] = (byte)((v >> 24) & 255L);
-        this.buffer[this.position + 1] = (byte)((v >> 16) & 255L);
-        this.buffer[this.position + 2] = (byte)((v >> 8) & 255L);
-        this.buffer[this.position + 3] = (byte)(v & 255L);
-        this.position = this.position + 4;
+        int p = this.position;
+        if ((this.bitUsed | this.lsbBitPos | ((this.capacity - p - 4) >> 31)) != 0) {
+            p = this.PrepareWriteSlow(4);
+        }
+        NativeMemory.WriteUnaligned<uint>((nint)this.buffer + (nint)p, BitOperations.ReverseEndianness(unchecked((uint)v)));
+        this.position = p + 4;
     }
 
+    [AlwaysInline]
     public void WriteInt64BE(long v) {
-        this.FlushBits();
-        this.EnsureCapacity(8);
-        this.buffer[this.position] = (byte)((v >> 56) & 255);
-        this.buffer[this.position + 1] = (byte)((v >> 48) & 255);
-        this.buffer[this.position + 2] = (byte)((v >> 40) & 255);
-        this.buffer[this.position + 3] = (byte)((v >> 32) & 255);
-        this.buffer[this.position + 4] = (byte)((v >> 24) & 255);
-        this.buffer[this.position + 5] = (byte)((v >> 16) & 255);
-        this.buffer[this.position + 6] = (byte)((v >> 8) & 255);
-        this.buffer[this.position + 7] = (byte)(v & 255);
-        this.position = this.position + 8;
+        int p = this.position;
+        if ((this.bitUsed | this.lsbBitPos | ((this.capacity - p - 8) >> 31)) != 0) {
+            p = this.PrepareWriteSlow(8);
+        }
+        NativeMemory.WriteUnaligned<long>((nint)this.buffer + (nint)p, BitOperations.ReverseEndianness(v));
+        this.position = p + 8;
     }
 
     // ---- 小端写入 (Little-Endian) ----
 
+    [AlwaysInline]
     public void WriteInt16LE(int v) {
-        this.FlushBits();
-        this.EnsureCapacity(2);
-        this.buffer[this.position] = (byte)(v & 255);
-        this.buffer[this.position + 1] = (byte)((v >> 8) & 255);
-        this.position = this.position + 2;
+        int p = this.position;
+        if ((this.bitUsed | this.lsbBitPos | ((this.capacity - p - 2) >> 31)) != 0) {
+            p = this.PrepareWriteSlow(2);
+        }
+        NativeMemory.WriteUnaligned<ushort>((nint)this.buffer + (nint)p, (ushort)(v & 65535));
+        this.position = p + 2;
     }
 
+    [AlwaysInline]
     public void WriteUInt16LE(int v) {
         this.WriteInt16LE(v);
     }
 
+    [AlwaysInline]
     public void WriteInt32LE(int v) {
-        if (this.bitPos < 8 || this.lsbBitPos > 0) { this.FlushBits(); }
         int p = this.position;
-        if (this.capacity - p < 4) { this.EnsureCapacity(4); }
-        Span<byte> b = new Span<byte>((nint)this.buffer, this.capacity);
-        b[p] = (byte)(v & 255);
-        b[p + 1] = (byte)((v >> 8) & 255);
-        b[p + 2] = (byte)((v >> 16) & 255);
-        b[p + 3] = (byte)((v >> 24) & 255);
+        if ((this.bitUsed | this.lsbBitPos | ((this.capacity - p - 4) >> 31)) != 0) {
+            p = this.PrepareWriteSlow(4);
+        }
+        NativeMemory.WriteUnaligned<int>((nint)this.buffer + (nint)p, v);
         this.position = p + 4;
     }
 
+    [AlwaysInline]
     public void WriteUInt32LE(long v) {
-        if (this.bitPos < 8 || this.lsbBitPos > 0) { this.FlushBits(); }
         int p = this.position;
-        if (this.capacity - p < 4) { this.EnsureCapacity(4); }
-        Span<byte> b = new Span<byte>((nint)this.buffer, this.capacity);
-        b[p] = (byte)(v & 255L);
-        b[p + 1] = (byte)((v >> 8) & 255L);
-        b[p + 2] = (byte)((v >> 16) & 255L);
-        b[p + 3] = (byte)((v >> 24) & 255L);
+        if ((this.bitUsed | this.lsbBitPos | ((this.capacity - p - 4) >> 31)) != 0) {
+            p = this.PrepareWriteSlow(4);
+        }
+        NativeMemory.WriteUnaligned<uint>((nint)this.buffer + (nint)p, unchecked((uint)v));
         this.position = p + 4;
     }
 
+    [AlwaysInline]
     public void WriteInt64LE(long v) {
-        if (this.bitPos < 8 || this.lsbBitPos > 0) { this.FlushBits(); }
         int p = this.position;
-        if (this.capacity - p < 8) { this.EnsureCapacity(8); }
-        Span<byte> b = new Span<byte>((nint)this.buffer, this.capacity);
-        b[p] = (byte)(v & 255);
-        b[p + 1] = (byte)((v >> 8) & 255);
-        b[p + 2] = (byte)((v >> 16) & 255);
-        b[p + 3] = (byte)((v >> 24) & 255);
-        b[p + 4] = (byte)((v >> 32) & 255);
-        b[p + 5] = (byte)((v >> 40) & 255);
-        b[p + 6] = (byte)((v >> 48) & 255);
-        b[p + 7] = (byte)((v >> 56) & 255);
+        if ((this.bitUsed | this.lsbBitPos | ((this.capacity - p - 8) >> 31)) != 0) {
+            p = this.PrepareWriteSlow(8);
+        }
+        NativeMemory.WriteUnaligned<long>((nint)this.buffer + (nint)p, v);
         this.position = p + 8;
     }
 
     // ---- 变长整数编码 (Varint / LEB128 / Zigzag) ----
 
     public void WriteVarint32(int v, bool zigzag) {
-        if (this.bitPos < 8 || this.lsbBitPos > 0) { this.FlushBits(); }
         int p = this.position;
-        if (this.capacity - p < 5) { this.EnsureCapacity(5); }
-        Span<byte> b = new Span<byte>((nint)this.buffer, this.capacity);
+        if ((this.bitUsed | this.lsbBitPos | ((this.capacity - p - 5) >> 31)) != 0) {
+            p = this.PrepareWriteSlow(5);
+        }
+        nint basePtr = (nint)this.buffer;
         int u = zigzag ? ((v << 1) ^ (v >> 31)) : v;
         while ((u & ~127) != 0) {
-            b[p] = (byte)((u & 127) | 128);
+            NativeMemory.WriteUnaligned<byte>(basePtr + (nint)p, (byte)((u & 127) | 128));
             p = p + 1;
             u = (int)((uint)u >> 7);
         }
-        b[p] = (byte)(u & 127);
+        NativeMemory.WriteUnaligned<byte>(basePtr + (nint)p, (byte)(u & 127));
         this.position = p + 1;
     }
 
     public void WriteVarint64(long v, bool zigzag) {
-        if (this.bitPos < 8 || this.lsbBitPos > 0) { this.FlushBits(); }
         int p = this.position;
-        if (this.capacity - p < 10) { this.EnsureCapacity(10); }
-        Span<byte> b = new Span<byte>((nint)this.buffer, this.capacity);
+        if ((this.bitUsed | this.lsbBitPos | ((this.capacity - p - 10) >> 31)) != 0) {
+            p = this.PrepareWriteSlow(10);
+        }
+        nint basePtr = (nint)this.buffer;
         long u = zigzag ? ((v << 1) ^ (v >> 63)) : v;
         while ((u & ~127L) != 0L) {
-            b[p] = (byte)((int)(u & 127L) | 128);
+            NativeMemory.WriteUnaligned<byte>(basePtr + (nint)p, (byte)((int)(u & 127L) | 128));
             p = p + 1;
             u = (long)((ulong)u >> 7);
         }
-        b[p] = (byte)(int)(u & 127L);
+        NativeMemory.WriteUnaligned<byte>(basePtr + (nint)p, (byte)(int)(u & 127L));
         this.position = p + 1;
     }
 
@@ -272,9 +288,9 @@ public class BinaryBufferWriter {
         if (offset < 0 || offset > data.Length || length > data.Length - offset) {
             throw new ArgumentOutOfRangeException("WriteBytes slice out of bounds.");
         }
-        if (this.bitPos < 8 || this.lsbBitPos > 0) { this.FlushBits(); }
+        if ((this.bitUsed | this.lsbBitPos) != 0) { this.FlushBits(); }
         int p = this.position;
-        if ((long)p + (long)length > (long)this.capacity) { this.EnsureCapacity(length); }
+        if ((long)p + (long)length > (long)this.capacity) { this.GrowSlow((long)p + (long)length); }
         NativeMemory.Copy((nint)this.buffer + (nint)p, (nint)data + (nint)offset, length);
         this.position = p + length;
     }
@@ -287,10 +303,10 @@ public class BinaryBufferWriter {
 
     public void WriteStringUtf8(string s) {
         if (s == null || s.Length == 0) { return; }
-        if (this.bitPos < 8 || this.lsbBitPos > 0) { this.FlushBits(); }
+        if ((this.bitUsed | this.lsbBitPos) != 0) { this.FlushBits(); }
         int len = s.Length;
         int p = this.position;
-        if ((long)p + (long)len > (long)this.capacity) { this.EnsureCapacity(len); }
+        if ((long)p + (long)len > (long)this.capacity) { this.GrowSlow((long)p + (long)len); }
         NativeMemory.PutString((nint)this.buffer, p, s, len);
         this.position = p + len;
     }
@@ -308,10 +324,10 @@ public class BinaryBufferWriter {
 
     public void Reset() {
         this.position = 0;
-        this.bitMask = 0;
-        this.bitPos = 8;
-        this.lsbBitMask = 0;
+        this.bitUsed = 0;
         this.lsbBitPos = 0;
+        this.bitMask = 0;
+        this.lsbBitMask = 0;
     }
 
     public byte[] Buffer() {
@@ -319,7 +335,9 @@ public class BinaryBufferWriter {
     }
 
     public byte[] ToArray() {
-        this.FlushBits();
+        if ((this.bitUsed | this.lsbBitPos) != 0) {
+            this.FlushBits();
+        }
         byte[] result = new byte[this.position];
         if (this.position > 0) {
             NativeMemory.Copy((nint)result, (nint)this.buffer, this.position);

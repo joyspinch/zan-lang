@@ -338,6 +338,13 @@ public class MirCfgUtil {
                 MirInst inst = blk.Insts[i];
                 if (inst.Op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < nLocals) {
                     addrTaken[inst.SrcA] = true;
+                } else if (inst.Op == MirOp.SetField && inst.SrcA >= 0 && inst.SrcA < nLocals &&
+                           mod != null && mod.Types != null) {
+                    int dummyE = 0;
+                    bool dummyRo = false;
+                    if (mod.Types.IsSpanType(fn.Locals[inst.SrcA].TypeId, out dummyE, out dummyRo)) {
+                        addrTaken[inst.SrcA] = true;
+                    }
                 }
             }
         }
@@ -406,6 +413,12 @@ public class MirCfgUtil {
                             arrLenOf[dst] = arrLenOf[inst.SrcA];
                             changed = true;
                         }
+                    } else if (inst.Op == MirOp.ConstString && mod != null && mod.Interner != null) {
+                        if (newArrLen[dst] < 0L) {
+                            string s = inst.StrId > 0 ? mod.Interner.Get(inst.StrId) : "";
+                            newArrLen[dst] = (long)s.Length;
+                            changed = true;
+                        }
                     } else if (inst.Op == MirOp.NewArray &&
                                inst.SrcA >= 0 && inst.SrcA < nLocals && !addrTaken[inst.SrcA] &&
                                (inst.Flags & MirInstFlags.MultiDimArray()) == 0) {
@@ -417,17 +430,85 @@ public class MirCfgUtil {
                             newArrLen[dst] = constIntVal[inst.SrcA];
                             changed = true;
                         }
-                    } else if (inst.Op == MirOp.GetField && (inst.Flags & MirInstFlags.ArrayLength()) != 0 &&
+                    } else if (inst.Op == MirOp.GetField &&
+                               (((inst.Flags & (MirInstFlags.ArrayLength() | MirInstFlags.StringLength())) != 0 &&
+                                 (inst.Flags & MirInstFlags.MultiDimArray()) == 0) ||
+                                MirCfgUtil.IsSpanLenGetField(mod, fn, inst)) &&
                                inst.SrcA >= 0 && inst.SrcA < nLocals && defs[inst.SrcA] <= 1 && !addrTaken[inst.SrcA]) {
                         if (arrLenOf[dst] < 0) {
                             arrLenOf[dst] = inst.SrcA;
                             changed = true;
                         }
+                        if (!hasConstInt[dst] && newArrLen[inst.SrcA] >= 0L &&
+                            MirCfgUtil.LocalIntValueFits(mod, fn, dst, newArrLen[inst.SrcA])) {
+                            hasConstInt[dst] = true;
+                            constIntVal[dst] = newArrLen[inst.SrcA];
+                            changed = true;
+                        }
+                    } else if (inst.Op == MirOp.Binary && inst.TokenOp == TokenKind.Amp &&
+                               inst.SrcA >= 0 && inst.SrcA < nLocals && inst.SrcB >= 0 && inst.SrcB < nLocals &&
+                               arrLenOf[inst.SrcA] >= 0 && arrLenOf[dst] < 0 &&
+                               MirCfgUtil.IsNonNegSignClampOf(fn, reachable, defs, hasConstInt, constIntVal, inst.SrcA, inst.SrcB)) {
+                        arrLenOf[dst] = arrLenOf[inst.SrcA];
+                        changed = true;
                     }
                 }
             }
             if (!changed) { break; }
         }
+    }
+
+    public static bool IsSpanLenGetField(MirModule mod, MirFunc fn, MirInst inst) {
+        if (inst.Op != MirOp.GetField || mod == null || mod.Types == null || mod.Symbols == null || mod.Interner == null) {
+            return false;
+        }
+        if (inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count || inst.SymId <= 0) { return false; }
+        int elemT = 0;
+        bool isRo = false;
+        if (!mod.Types.IsSpanType(fn.Locals[inst.SrcA].TypeId, out elemT, out isRo)) { return false; }
+        int nameId = mod.Symbols.GetSymbol(inst.SymId).NameId;
+        return nameId > 0 && mod.Interner.Get(nameId) == "len";
+    }
+
+    private static bool IsNonNegSignClampOf(
+        MirFunc fn,
+        bool[] reachable,
+        int[] defs,
+        bool[] hasConstInt,
+        long[] constIntVal,
+        int rawLocal,
+        int invMaskLocal
+    ) {
+        if (invMaskLocal < 0 || invMaskLocal >= fn.Locals.Count || defs[invMaskLocal] != 1) { return false; }
+        int signMaskLocal = -1;
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            if (!reachable[b]) { continue; }
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst u = blk.Insts[i];
+                if (u.DstLocal == invMaskLocal) {
+                    if (u.Op == MirOp.Unary && u.TokenOp == TokenKind.Tilde) {
+                        signMaskLocal = u.SrcA;
+                    }
+                    break;
+                }
+            }
+            if (signMaskLocal >= 0) { break; }
+        }
+        if (signMaskLocal < 0 || signMaskLocal >= fn.Locals.Count || defs[signMaskLocal] != 1) { return false; }
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            if (!reachable[b]) { continue; }
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst s = blk.Insts[i];
+                if (s.DstLocal == signMaskLocal) {
+                    return s.Op == MirOp.Binary && s.TokenOp == TokenKind.GreaterGreater &&
+                           s.SrcA == rawLocal && s.SrcB >= 0 && s.SrcB < fn.Locals.Count &&
+                           hasConstInt[s.SrcB] && constIntVal[s.SrcB] == 31L;
+                }
+            }
+        }
+        return false;
     }
 
     public static bool TermUsesLocal(MirFunc fn, MirTerm t, int targetLocal) {

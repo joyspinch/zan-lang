@@ -57,14 +57,16 @@ public class MirDevirtPass {
     }
 
     public static MirOptStats Run(MirModule mod) {
+        MirDevirtPass.RunAndCount(mod);
+        return MirOptStats.Zero();
+    }
+
+    public static int RunAndCount(MirModule mod) {
         if (mod == null || mod.Symbols == null || mod.Types == null || mod.Funcs.Count == 0) {
-            return MirOptStats.Zero();
+            return 0;
         }
         MirDevirtPass pass = new MirDevirtPass(mod);
-        int converted = pass.Execute();
-        // Reuse DeadInstsRemoved=0; devirt exposes follow-on optimizations tracked downstream.
-        if (converted < 0) { return MirOptStats.Zero(); }
-        return MirOptStats.Zero();
+        return pass.Execute();
     }
 
     private int Execute() {
@@ -85,15 +87,17 @@ public class MirDevirtPass {
     }
 
     private bool HasEligibleCallVirtual(MirFunc fn) {
-        int skipMask = MirInstFlags.DirectFuncId() | MirInstFlags.PropGetterCall() | MirInstFlags.PropSetterCall();
         int nb = fn.Blocks.Count;
         for (int b = 0; b < nb; b = b + 1) {
             List<MirInst> insts = fn.Blocks[b].Insts;
             int ni = insts.Count;
             for (int i = 0; i < ni; i = i + 1) {
                 MirInst inst = insts[i];
-                if (inst.Op == MirOp.CallVirtual && inst.ArgLen > 0 && inst.SymId > 0 && (inst.Flags & skipMask) == 0) {
-                    return true;
+                if (inst.Op == MirOp.CallVirtual && inst.ArgLen > 0 && inst.SymId > 0) {
+                    if ((inst.Flags & MirInstFlags.DirectFuncId()) == 0 ||
+                        (inst.Flags & MirInstFlags.InterfaceCall()) != 0) {
+                        return true;
+                    }
                 }
             }
         }
@@ -261,6 +265,44 @@ public class MirDevirtPass {
         }
     }
 
+    private bool IsIdentityThisCallee(int fid) {
+        if (fid < 0 || fid >= this.mod.Funcs.Count) { return false; }
+        MirFunc callee = this.mod.Funcs[fid];
+        if (callee == null || callee.IsStatic || callee.IsPruned || callee.IsExtern || callee.Blocks.Count != 1) {
+            return false;
+        }
+        if (callee.Locals.Count == 0 || !callee.Locals[0].IsParam) { return false; }
+        MirBlock b0 = callee.Blocks[0];
+        if (b0.Term.Kind != MirTermKind.Return || b0.Term.RetLocal < 0) { return false; }
+        int retLoc = b0.Term.RetLocal;
+        if (retLoc == 0) { return b0.Insts.Count == 0; }
+        int cur = retLoc;
+        for (int i = b0.Insts.Count - 1; i >= 0; i = i - 1) {
+            MirInst inst = b0.Insts[i];
+            if (inst.Op == MirOp.Nop || inst.Op == MirOp.Retain) { continue; }
+            if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) && inst.DstLocal == cur) {
+                cur = inst.SrcA;
+                continue;
+            }
+            return false;
+        }
+        return cur == 0;
+    }
+
+    private int ExtractNewObjConcreteClass(MirInst inst) {
+        if (inst.Op != MirOp.NewObj || (inst.Flags & (MirInstFlags.AdtObj() | MirInstFlags.GenericSpecObj())) != 0) {
+            return -1;
+        }
+        SemaType dt = this.mod.Types.GetType(inst.TypeId);
+        if (dt.Kind == TypeKind.Class && dt.SymId > 0) {
+            Symbol cs = this.mod.Symbols.GetSymbol(dt.SymId);
+            if (cs.IsValid() && (cs.Flags & AstFlags.Abstract()) == 0 && this.mod.Symbols.GetTypeParamCount(dt.SymId) == 0) {
+                return dt.SymId;
+            }
+        }
+        return -1;
+    }
+
     private int DevirtFunc(MirFunc fn) {
         int n = fn.Locals.Count;
         if (n == 0) { return 0; }
@@ -272,11 +314,64 @@ public class MirDevirtPass {
         int[] concreteSym = this.scratchConcreteSym;
         this.ComputeAddrTakenLocals(fn, addrTaken, n);
 
-        int converted = 0;
+        // Precompute function-wide concrete class symbols for single-definition locals
+        // so concrete types (e.g. iterators across foreach condBB/bodyBB) survive block boundaries.
+        int[] defCount = new int[n];
+        int[] singleConcrete = new int[n];
+        int[] copySrc = new int[n];
+        for (int l = 0; l < n; l = l + 1) {
+            singleConcrete[l] = -1;
+            copySrc[l] = -1;
+            if (fn.Locals[l].IsParam) { defCount[l] = 1; }
+        }
         int nb = fn.Blocks.Count;
         for (int b = 0; b < nb; b = b + 1) {
             MirBlock blk = fn.Blocks[b];
-            for (int l = 0; l < n; l = l + 1) { concreteSym[l] = -1; }
+            List<MirInst> insts = blk.Insts;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                MirInst inst = insts[i];
+                if (inst.Op == MirOp.ConstNull) { continue; }
+                int d = inst.DstLocal;
+                if (d < 0 || d >= n) { continue; }
+                defCount[d] = defCount[d] + 1;
+                if (defCount[d] == 1 && !addrTaken[d]) {
+                    int clsSym = this.ExtractNewObjConcreteClass(inst);
+                    if (clsSym > 0) {
+                        singleConcrete[d] = clsSym;
+                    } else if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) && inst.SrcA >= 0 && inst.SrcA < n) {
+                        copySrc[d] = inst.SrcA;
+                    }
+                } else {
+                    singleConcrete[d] = -1;
+                    copySrc[d] = -1;
+                }
+            }
+            if (blk.Term.Kind == MirTermKind.Invoke && blk.Term.RetLocal >= 0 && blk.Term.RetLocal < n) {
+                defCount[blk.Term.RetLocal] = defCount[blk.Term.RetLocal] + 1;
+                singleConcrete[blk.Term.RetLocal] = -1;
+                copySrc[blk.Term.RetLocal] = -1;
+            }
+        }
+        bool propChanged = true;
+        int propGuard = 0;
+        while (propChanged && propGuard < 8) {
+            propChanged = false;
+            propGuard = propGuard + 1;
+            for (int l = 0; l < n; l = l + 1) {
+                if (singleConcrete[l] < 0 && defCount[l] == 1 && !addrTaken[l] && copySrc[l] >= 0) {
+                    int src = copySrc[l];
+                    if (src >= 0 && src < n && !addrTaken[src] && singleConcrete[src] > 0) {
+                        singleConcrete[l] = singleConcrete[src];
+                        propChanged = true;
+                    }
+                }
+            }
+        }
+
+        int converted = 0;
+        for (int b = 0; b < nb; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int l = 0; l < n; l = l + 1) { concreteSym[l] = singleConcrete[l]; }
             List<MirInst> insts = blk.Insts;
             int ni = insts.Count;
             for (int i = 0; i < ni; i = i + 1) {
@@ -296,18 +391,26 @@ public class MirDevirtPass {
                 if (d < 0 || d >= n) { continue; }
                 if (addrTaken[d]) {
                     concreteSym[d] = -1;
-                } else if (inst.Op == MirOp.NewObj && (inst.Flags & MirInstFlags.AdtObj()) == 0) {
-                    SemaType dt = this.mod.Types.GetType(inst.TypeId);
-                    if (dt.Kind == TypeKind.Class && dt.SymId > 0) {
-                        Symbol cs = this.mod.Symbols.GetSymbol(dt.SymId);
-                        concreteSym[d] = (cs.IsValid() && (cs.Flags & AstFlags.Abstract()) == 0) ? dt.SymId : -1;
-                    } else {
-                        concreteSym[d] = -1;
-                    }
+                } else if (inst.Op == MirOp.NewObj) {
+                    concreteSym[d] = this.ExtractNewObjConcreteClass(inst);
                 } else if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) && inst.SrcA >= 0 && inst.SrcA < n) {
                     concreteSym[d] = addrTaken[inst.SrcA] ? -1 : concreteSym[inst.SrcA];
+                } else if (inst.Op == MirOp.Call && inst.ArgLen > 0) {
+                    int cfid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0
+                        ? inst.SymId
+                        : this.mod.LookupFuncBySym(inst.SymId);
+                    int recvLoc = fn.ArgPool[inst.ArgStart];
+                    if (recvLoc >= 0 && recvLoc < n && !addrTaken[recvLoc] && concreteSym[recvLoc] > 0 &&
+                        this.IsIdentityThisCallee(cfid)) {
+                        concreteSym[d] = concreteSym[recvLoc];
+                        if (defCount[d] == 1 && singleConcrete[d] < 0) {
+                            singleConcrete[d] = concreteSym[recvLoc];
+                        }
+                    } else {
+                        concreteSym[d] = singleConcrete[d];
+                    }
                 } else {
-                    concreteSym[d] = -1;
+                    concreteSym[d] = singleConcrete[d];
                 }
             }
         }
@@ -316,20 +419,34 @@ public class MirDevirtPass {
 
     private int TryResolveDirectTarget(MirFunc caller, MirInst inst, int[] concreteSym, bool[] addrTaken) {
         if (inst.ArgLen <= 0 || inst.SymId <= 0) { return -1; }
-        int skipMask = MirInstFlags.DirectFuncId() | MirInstFlags.PropGetterCall() | MirInstFlags.PropSetterCall();
-        if ((inst.Flags & skipMask) != 0) { return -1; }
+        bool hasDirectFlag = (inst.Flags & MirInstFlags.DirectFuncId()) != 0;
+        bool isIfaceCall = (inst.Flags & MirInstFlags.InterfaceCall()) != 0;
+        if (hasDirectFlag && !isIfaceCall) { return -1; }
+
+        int accessorKind = (inst.Flags & MirInstFlags.PropGetterCall()) != 0
+            ? 1
+            : ((inst.Flags & MirInstFlags.PropSetterCall()) != 0 ? 2 : 0);
         if (this.mod.Symbols.GetTypeParamCount(inst.SymId) != 0) { return -1; }
-        Symbol methodSym = this.mod.Symbols.GetSymbol(inst.SymId);
-        if (!methodSym.IsValid() || methodSym.IsStatic()) { return -1; }
-        if (methodSym.Kind != SymbolKind.Method) { return -1; }
+        Symbol memberSym = this.mod.Symbols.GetSymbol(inst.SymId);
+        if (!memberSym.IsValid() || memberSym.IsStatic()) { return -1; }
+        if (accessorKind > 0) {
+            if (memberSym.Kind != SymbolKind.Property || (memberSym.ExtraFlags & SymExtraFlags.IsIndexer()) != 0) {
+                return -1;
+            }
+        } else if (memberSym.Kind != SymbolKind.Method) {
+            return -1;
+        }
 
         int recvLocal = caller.ArgPool[inst.ArgStart];
         if (recvLocal < 0 || recvLocal >= caller.Locals.Count) { return -1; }
         int knownClassSym = (!addrTaken[recvLocal]) ? concreteSym[recvLocal] : -1;
         int targetFid = -1;
         if (knownClassSym > 0) {
-            targetFid = this.ResolveClassMethodBase(knownClassSym, inst.SymId);
+            targetFid = this.ResolveClassMemberBase(knownClassSym, inst.SymId, accessorKind);
             return this.CallsiteMatchesTarget(caller, inst, targetFid) ? targetFid : -1;
+        }
+        if (hasDirectFlag) {
+            return -1;
         }
 
         int recvTid = caller.Locals[recvLocal].TypeId;
@@ -338,25 +455,29 @@ public class MirDevirtPass {
 
         if (recvTy.Kind == TypeKind.Interface) {
             if (!this.allowClosedWorld) { return -1; }
-            targetFid = this.ResolveUniqueIfaceTarget(recvTy.SymId, inst.SymId);
+            targetFid = this.ResolveUniqueIfaceTarget(recvTy.SymId, inst.SymId, accessorKind);
             return this.CallsiteMatchesTarget(caller, inst, targetFid) ? targetFid : -1;
         }
         if (recvTy.Kind == TypeKind.Class) {
             Symbol cls = this.mod.Symbols.GetSymbol(recvTy.SymId);
             if (!cls.IsValid()) { return -1; }
             if ((cls.Flags & AstFlags.Sealed()) != 0 && (cls.Flags & AstFlags.Abstract()) == 0) {
-                targetFid = this.ResolveClassMethodBase(recvTy.SymId, inst.SymId);
+                targetFid = this.ResolveClassMemberBase(recvTy.SymId, inst.SymId, accessorKind);
                 return this.CallsiteMatchesTarget(caller, inst, targetFid) ? targetFid : -1;
             }
             if (!this.allowClosedWorld) { return -1; }
-            targetFid = this.ResolveUniqueClassTreeTarget(recvTy.SymId, inst.SymId);
+            targetFid = this.ResolveUniqueClassTreeTarget(recvTy.SymId, inst.SymId, accessorKind);
             return this.CallsiteMatchesTarget(caller, inst, targetFid) ? targetFid : -1;
         }
         return -1;
     }
 
-    private int ResolveUniqueIfaceTarget(int ifaceSymId, int ifaceMethodSymId) {
-        long cacheKey = ((long)ifaceSymId << 32) | ((long)ifaceMethodSymId & 4294967295L);
+    private static long MakeMemberCacheKey(int typeSymId, int memberSymId, int accessorKind) {
+        return (((long)typeSymId << 34) ^ ((long)accessorKind << 32)) | ((long)memberSymId & 4294967295L);
+    }
+
+    private int ResolveUniqueIfaceTarget(int ifaceSymId, int ifaceMemberSymId, int accessorKind) {
+        long cacheKey = MirDevirtPass.MakeMemberCacheKey(ifaceSymId, ifaceMemberSymId, accessorKind);
         int cached = -1;
         if (this.ifaceUniqueCache.TryGetValue(cacheKey, out cached)) {
             return cached;
@@ -368,7 +489,7 @@ public class MirDevirtPass {
         }
         int uniqueFid = -1;
         for (int i = 0; i < impls.Count; i = i + 1) {
-            int fid = this.ResolveClassMethodBase(impls[i], ifaceMethodSymId);
+            int fid = this.ResolveClassMemberBase(impls[i], ifaceMemberSymId, accessorKind);
             if (fid < 0) {
                 this.ifaceUniqueCache[cacheKey] = -1;
                 return -1;
@@ -384,8 +505,8 @@ public class MirDevirtPass {
         return uniqueFid;
     }
 
-    private int ResolveUniqueClassTreeTarget(int rootClassSymId, int methodSymId) {
-        long cacheKey = ((long)rootClassSymId << 32) | ((long)methodSymId & 4294967295L);
+    private int ResolveUniqueClassTreeTarget(int rootClassSymId, int memberSymId, int accessorKind) {
+        long cacheKey = MirDevirtPass.MakeMemberCacheKey(rootClassSymId, memberSymId, accessorKind);
         int cached = -1;
         if (this.classTreeUniqueCache.TryGetValue(cacheKey, out cached)) {
             return cached;
@@ -411,7 +532,7 @@ public class MirDevirtPass {
             }
             bool isAbstract = (cs.Flags & AstFlags.Abstract()) != 0;
             if (!isAbstract && this.mod.IsTypeInstantiated(cur)) {
-                int fid = this.ResolveClassMethodBase(cur, methodSymId);
+                int fid = this.ResolveClassMemberBase(cur, memberSymId, accessorKind);
                 if (fid < 0) {
                     this.classTreeUniqueCache[cacheKey] = -1;
                     return -1;
@@ -438,8 +559,66 @@ public class MirDevirtPass {
         return uniqueFid;
     }
 
+    private int ResolveClassMemberBase(int classSymId, int targetMemberSymId, int accessorKind) {
+        if (accessorKind > 0) {
+            return this.ResolveClassPropertyBase(classSymId, targetMemberSymId, accessorKind);
+        }
+        return this.ResolveClassMethodBase(classSymId, targetMemberSymId);
+    }
+
+    private int ResolveClassPropertyBase(int classSymId, int targetPropSymId, int accessorKind) {
+        long cacheKey = MirDevirtPass.MakeMemberCacheKey(classSymId, targetPropSymId, accessorKind);
+        int cached = -1;
+        if (this.classMethodCache.TryGetValue(cacheKey, out cached)) {
+            return cached;
+        }
+        Symbol targetSym = this.mod.Symbols.GetSymbol(targetPropSymId);
+        if (!targetSym.IsValid()) {
+            this.classMethodCache[cacheKey] = -1;
+            return -1;
+        }
+        int implSym = 0;
+        int cur = classSymId;
+        int guard = 0;
+        while (cur > 0 && guard < 32 && implSym == 0) {
+            int mc = this.mod.Symbols.GetMemberCount(cur);
+            for (int i = 0; i < mc; i = i + 1) {
+                int mid = this.mod.Symbols.GetMember(cur, i);
+                Symbol ms = this.mod.Symbols.GetSymbol(mid);
+                if (!ms.IsValid() || ms.Kind != SymbolKind.Property || ms.IsStatic()) { continue; }
+                if ((ms.ExtraFlags & SymExtraFlags.IsIndexer()) != 0) { continue; }
+                if (ms.NameId != targetSym.NameId) { continue; }
+                implSym = mid;
+                break;
+            }
+            cur = this.mod.Symbols.GetSymbol(cur).BaseSymId;
+            guard = guard + 1;
+        }
+        if (implSym <= 0) {
+            this.classMethodCache[cacheKey] = -1;
+            return -1;
+        }
+        Symbol implInfo = this.mod.Symbols.GetSymbol(implSym);
+        if (!implInfo.IsValid() || (implInfo.Flags & AstFlags.Abstract()) != 0) {
+            this.classMethodCache[cacheKey] = -1;
+            return -1;
+        }
+        int fid = this.mod.FindPropSlotFunc(implSym, accessorKind);
+        if (fid < 0 || fid >= this.mod.Funcs.Count) {
+            this.classMethodCache[cacheKey] = -1;
+            return -1;
+        }
+        MirFunc targetFn = this.mod.Funcs[fid];
+        if (targetFn == null || targetFn.IsPruned || targetFn.IsExtern || targetFn.Blocks.Count == 0 || targetFn.IsStatic) {
+            this.classMethodCache[cacheKey] = -1;
+            return -1;
+        }
+        this.classMethodCache[cacheKey] = fid;
+        return fid;
+    }
+
     private int ResolveClassMethodBase(int classSymId, int targetMethodSymId) {
-        long cacheKey = ((long)classSymId << 32) | ((long)targetMethodSymId & 4294967295L);
+        long cacheKey = MirDevirtPass.MakeMemberCacheKey(classSymId, targetMethodSymId, 0);
         int cached = -1;
         if (this.classMethodCache.TryGetValue(cacheKey, out cached)) {
             return cached;
@@ -450,12 +629,15 @@ public class MirDevirtPass {
             return -1;
         }
         int expectedParams = this.mod.Symbols.GetParamCount(targetMethodSymId);
+        bool targetOwnerGeneric = targetSym.ParentSymId > 0 && this.mod.Symbols.GetTypeParamCount(targetSym.ParentSymId) > 0;
 
         int implSym = 0;
         int cur = classSymId;
         int guard = 0;
         while (cur > 0 && guard < 32 && implSym == 0) {
             int mc = this.mod.Symbols.GetMemberCount(cur);
+            int arityFallback = 0;
+            int arityMatches = 0;
             for (int i = 0; i < mc; i = i + 1) {
                 int mid = this.mod.Symbols.GetMember(cur, i);
                 Symbol ms = this.mod.Symbols.GetSymbol(mid);
@@ -463,9 +645,17 @@ public class MirDevirtPass {
                 if (ms.NameId != targetSym.NameId) { continue; }
                 if (this.mod.Symbols.GetTypeParamCount(mid) != 0) { continue; }
                 if (this.mod.Symbols.GetParamCount(mid) != expectedParams) { continue; }
-                if (!this.ParamSignatureMatches(targetMethodSymId, mid, expectedParams)) { continue; }
-                implSym = mid;
-                break;
+                if (this.ParamSignatureMatches(targetMethodSymId, mid, expectedParams)) {
+                    implSym = mid;
+                    break;
+                }
+                if (targetOwnerGeneric) {
+                    arityFallback = mid;
+                    arityMatches = arityMatches + 1;
+                }
+            }
+            if (implSym == 0 && targetOwnerGeneric && arityMatches == 1) {
+                implSym = arityFallback;
             }
             cur = this.mod.Symbols.GetSymbol(cur).BaseSymId;
             guard = guard + 1;
@@ -523,10 +713,14 @@ public class MirDevirtPass {
             int al = caller.ArgPool[inst.ArgStart + p];
             if (al < 0 || al >= caller.Locals.Count) { return false; }
             if (p == 0) {
-                SemaType aTy = this.mod.Types.GetType(caller.Locals[al].TypeId);
-                SemaType pTy = this.mod.Types.GetType(pl.TypeId);
-                bool aRef = aTy.Kind == TypeKind.Class || aTy.Kind == TypeKind.Interface || aTy.Kind == TypeKind.Object;
-                bool pRef = pTy.Kind == TypeKind.Class || pTy.Kind == TypeKind.Interface || pTy.Kind == TypeKind.Object;
+                int aTid = caller.Locals[al].TypeId;
+                int pTid = pl.TypeId;
+                SemaType aTy = this.mod.Types.GetType(aTid);
+                SemaType pTy = this.mod.Types.GetType(pTid);
+                bool aRef = aTy.Kind == TypeKind.Class || aTy.Kind == TypeKind.Interface || aTy.Kind == TypeKind.Object ||
+                    (aTy.Kind == TypeKind.GenericInst && !this.mod.Types.IsValueType(aTid));
+                bool pRef = pTy.Kind == TypeKind.Class || pTy.Kind == TypeKind.Interface || pTy.Kind == TypeKind.Object ||
+                    (pTy.Kind == TypeKind.GenericInst && !this.mod.Types.IsValueType(pTid));
                 if (!aRef || !pRef) { return false; }
                 continue;
             }

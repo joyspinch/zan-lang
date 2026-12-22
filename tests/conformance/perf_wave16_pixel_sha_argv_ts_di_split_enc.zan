@@ -1,0 +1,242 @@
+using System;
+using System.Collections.Generic;
+using System.DependencyInjection;
+using System.Interop;
+using System.Text;
+
+class W16Disposable : IDisposable {
+    public string name;
+    public List<string> log;
+    public W16Disposable(string name, List<string> log) {
+        this.name = name;
+        this.log = log;
+    }
+    public void Dispose() {
+        this.log.Add("disp:" + this.name);
+    }
+}
+
+class W16Counter {
+    public int calls;
+    public W16Counter() { this.calls = 0; }
+    public int Step(int x) {
+        this.calls = this.calls + 1;
+        return x + this.calls;
+    }
+}
+
+class Program {
+    [DllImport("crt", EntryPoint = "zan_hw_pixel_blend_over")]
+    private static extern void HwBlendOver(nint dst, nint src, long count);
+    [DllImport("crt", EntryPoint = "zan_hw_pixel_swap_rb")]
+    private static extern void HwSwapRb(nint dst, nint src, long count);
+    [DllImport("crt", EntryPoint = "zan_hw_pixel_premultiply")]
+    private static extern void HwPremul(nint dst, nint src, long count);
+    [DllImport("crt", EntryPoint = "zan_hw_pixel_resample_bilinear_row")]
+    private static extern void HwBilerpRow(nint dst, nint src0, nint src1, nint xIdx, nint xWt, int wy, long width);
+    [DllImport("crt", EntryPoint = "zan_hw_hmac_sha256")]
+    private static extern long HwHmacSha256(nint key, long keyLen, nint data, long dataLen, nint outPtr);
+
+    static string BytesHex(byte[] b, int len) {
+        StringBuilder sb = new StringBuilder(len * 2);
+        for (int i = 0; i < len; i = i + 1) {
+            sb.Append(Encoding.ByteToHex(b[i] & 255));
+        }
+        return sb.ToString();
+    }
+
+    static string StrBytesHex(string s) {
+        StringBuilder sb = new StringBuilder(s.Length * 2);
+        for (int i = 0; i < s.Length; i = i + 1) {
+            sb.Append(Encoding.ByteToHex(s[i] & 255));
+        }
+        return sb.ToString();
+    }
+
+    static void TestPixelKernels() {
+        // 5 pixels (odd count covering 2-pixel pairs + 1-pixel tail; sa = 0, 255, 128, 1, 254)
+        uint[] src = new uint[] {
+            0x00123456U,
+            0xFFABCDEFU,
+            0x80FF0080U,
+            0x014080C0U,
+            0xFE102030U
+        };
+        uint[] dst = new uint[] {
+            0xFF112233U,
+            0x80445566U,
+            0xC0204060U,
+            0x80A0B0C0U,
+            0x40F0E0D0U
+        };
+        HwBlendOver((nint)dst, (nint)src, 5L);
+        Console.WriteLine($"px.blend={dst[0]:X8},{dst[1]:X8},{dst[2]:X8},{dst[3]:X8},{dst[4]:X8}");
+
+        uint[] sw = new uint[9];
+        for (int i = 0; i < 9; i = i + 1) {
+            sw[i] = 0xAA000000U | ((uint)(i + 1) << 16) | ((uint)(i + 16) << 8) | (uint)(i + 32);
+        }
+        HwSwapRb((nint)sw, (nint)sw, 9L);
+        Console.WriteLine($"px.swap={sw[0]:X8},{sw[7]:X8},{sw[8]:X8}");
+
+        uint[] pm = new uint[5];
+        HwPremul((nint)pm, (nint)src, 5L);
+        Console.WriteLine($"px.premul={pm[0]:X8},{pm[1]:X8},{pm[2]:X8},{pm[3]:X8},{pm[4]:X8}");
+
+        uint[] r0 = new uint[] { 0xFF102030U, 0x80506070U, 0x4090A0B0U, 0x00D0E0F0U };
+        uint[] r1 = new uint[] { 0x80F0E0D0U, 0xFF304050U, 0xC0708090U, 0xFF112233U };
+        int[] xIdx = new int[] { 0, 1, 2 };
+        int[] xWt = new int[] { 0, 128, 256 };
+        uint[] bOut = new uint[3];
+        HwBilerpRow((nint)bOut, (nint)r0, (nint)r1, (nint)xIdx, (nint)xWt, 96, 3L);
+        Console.WriteLine($"px.bilerp={bOut[0]:X8},{bOut[1]:X8},{bOut[2]:X8}");
+    }
+
+    static void TestShaAndHmac() {
+        byte[] empty = new byte[0];
+        string hEmpty = NativeMemory.Sha256((nint)empty, 0L) ?? "";
+        string abc = "abc";
+        string hAbc = NativeMemory.Sha256((nint)abc, 3L) ?? "";
+        // 56-byte two-block padding boundary
+        string b56 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        string h56 = NativeMemory.Sha256((nint)b56, (long)b56.Length) ?? "";
+        Console.WriteLine("sha256.empty=" + StrBytesHex(hEmpty));
+        Console.WriteLine("sha256.abc=" + StrBytesHex(hAbc));
+        Console.WriteLine("sha256.56=" + StrBytesHex(h56));
+
+        // RFC 4231 Test Case 2 (key = "Jefe", data = "what do ya want for nothing?")
+        string k2 = "Jefe";
+        string d2 = "what do ya want for nothing?";
+        byte[] mac2 = new byte[32];
+        HwHmacSha256((nint)k2, (long)k2.Length, (nint)d2, (long)d2.Length, (nint)mac2);
+        Console.WriteLine("hmac.rfc4231_2=" + BytesHex(mac2, 32));
+
+        // RFC 4231 Test Case 6 (131-byte key > 64B hashed down to 32B)
+        byte[] k6 = new byte[131];
+        for (int i = 0; i < 131; i = i + 1) { k6[i] = (byte)0xAA; }
+        string d6 = "Test Using Larger Than Block-Size Key - Hash Key First";
+        byte[] mac6 = new byte[32];
+        HwHmacSha256((nint)k6, 131L, (nint)d6, (long)d6.Length, (nint)mac6);
+        Console.WriteLine("hmac.rfc4231_6=" + BytesHex(mac6, 32));
+    }
+
+    static void TestArgvInterpolation() {
+        int n = 7;
+        long big = -9876543210L;
+        string empty = "";
+        string file = "dir with space/a\"b.zan";
+        ArgvInterpolation c1 = $"zanc --opt={n} --seed {big} --empty {empty} --msg=\"hello \\\"world\\\"\\\\ok\\nx\" 'single quoted' {file}";
+        Console.WriteLine($"argv1.cnt={c1.Count} exe={c1.Executable}");
+        List<string> av1 = c1.Argv;
+        for (int i = 0; i < av1.Count; i = i + 1) {
+            Console.WriteLine($"argv1[{i}]=<{av1[i]}>");
+        }
+        // >8 tokens overflow + 3-segment token spill
+        string a = "aa";
+        string b = "bb";
+        string c = "cc";
+        ArgvInterpolation c2 = $"t0 t1 t2 t3 t4 t5 t6 t7 t8 {a}-{b}-{c} \"\" {0}";
+        Console.WriteLine($"argv2.cnt={c2.Count} args={c2.Arguments.Count} s9={c2.Argv[9]} s10=<{c2.Argv[10]}> s11={c2.Argv[11]}");
+    }
+
+    static void TestTimeSpan() {
+        Console.WriteLine("ts.zero=" + TimeSpan.FromTicks(0L).ToString());
+        Console.WriteLine("ts.neg1tick=" + TimeSpan.FromTicks(-1L).ToString());
+        Console.WriteLine("ts.neg5ms=" + TimeSpan.FromMilliseconds(-5L).ToString());
+        Console.WriteLine("ts.posMs=" + TimeSpan.FromMilliseconds(3723045L).ToString());
+        TimeSpan multi = TimeSpan.FromDays(12L).Add(TimeSpan.FromHours(3L)).Add(TimeSpan.FromMinutes(4L)).Add(TimeSpan.FromSeconds(5L)).Add(TimeSpan.FromTicks(67890L));
+        Console.WriteLine("ts.multi=" + multi.ToString());
+        TimeSpan minTs = new TimeSpan(-9223372036854775807L - 1L);
+        Console.WriteLine("ts.min=" + minTs.ToString());
+    }
+
+    static void TestDiProvider() {
+        List<string> log = new List<string>();
+        ServiceCollection sc = new ServiceCollection();
+        int singBuilds = 0;
+        sc.AddSingleton("SingA", sp => {
+            singBuilds = singBuilds + 1;
+            return new W16Disposable("SingA#" + singBuilds.ToString(), log);
+        });
+        sc.AddScoped("Sc1", sp => new W16Disposable("Sc1", log));
+        sc.AddScoped("Sc2", sp => new W16Disposable("Sc2", log));
+        sc.AddTransient("TrLeaf", sp => "leaf-ok");
+        sc.AddTransient("TrOuter", sp => "outer+" + (string)sp.GetService("TrLeaf"));
+        sc.AddTransient("TrCycleA", sp => sp.GetService("TrCycleB"));
+        sc.AddTransient("TrCycleB", sp => sp.GetService("TrCycleA"));
+
+        // Two independent root providers built from the same ServiceCollection must NOT share Singleton instances
+        ServiceProvider root1 = sc.BuildServiceProvider();
+        ServiceProvider root2 = sc.BuildServiceProvider();
+        object? r1a = root1.GetService("SingA");
+        object? r1b = root1.GetService("SingA");
+        object? r2a = root2.GetService("SingA");
+        Console.WriteLine($"di.sing_iso={(r1a == r1b ? 1 : 0)},{(r1a != r2a ? 1 : 0)},builds={singBuilds}");
+
+        using (IServiceScope scope = root1.CreateScope()) {
+            IServiceProvider sp = scope.GetServiceProvider();
+            object s1a = sp.GetService("Sc1");
+            object s1b = sp.GetService("Sc1");
+            object s2a = sp.GetService("Sc2");
+            object s2b = sp.GetService("Sc2");
+            string tr = (string)sp.GetService("TrOuter");
+            bool trCyc = false;
+            try {
+                sp.GetService("TrCycleA");
+            } catch (InvalidOperationException) {
+                trCyc = true;
+            }
+            Console.WriteLine($"di.scope={(s1a == s1b ? 1 : 0)},{(s2a == s2b ? 1 : 0)},{(s1a != s2a ? 1 : 0)},tr={tr},cyc={(trCyc ? 1 : 0)}");
+        }
+        root1.Dispose();
+        root2.Dispose();
+        Console.WriteLine("di.log=" + string.Join(",", log));
+    }
+
+    static void TestSplitAndFormat() {
+        StringSplitOptions both = StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries;
+        List<string> p1 = " \talpha ,  , beta\r\n, \u00A0gamma\u3000 , delta ".Split(',', both);
+        Console.WriteLine("sp.opt=" + p1.Count.ToString() + ":" + string.Join("|", p1));
+
+        List<string> p2 = "a|b|c|d|e|f|g|h|i|j|k".Split('|');
+        Console.WriteLine($"sp.many={p2.Count}:{p2[0]},{p2[7]},{p2[8]},{p2[10]}");
+
+        List<string> p3 = "  x ::  :: y :: z  ".Split("::", both);
+        Console.WriteLine("sp.str=" + p3.Count.ToString() + ":" + string.Join("/", p3));
+
+        W16Counter ctr = new W16Counter();
+        string f4 = string.Format("a={0}|b={1}|c={2}|d={3}|a={0}|{{lit}}|{9}",
+            ctr.Step(10), ctr.Step(20), ctr.Step(30), ctr.Step(40));
+        Console.WriteLine($"fmt.4={f4} calls={ctr.calls}");
+    }
+
+    static void TestEncodingAndUrl() {
+        byte[] mixed = new byte[19];
+        for (int i = 0; i < 19; i = i + 1) {
+            mixed[i] = (byte)((i % 5 == 2) ? (128 + i) : (65 + i));
+        }
+        Console.WriteLine("ascii.mixed=" + Encoding.ASCII.GetString(mixed, 0, 19));
+
+        string pure = "Az09-_.~Unreserved";
+        string pureEnc = Encoding.UrlEncode(pure);
+        string pureDec = Encoding.UrlDecode(pure);
+        Console.WriteLine($"url.pure={(pureEnc == pure ? 1 : 0)},{(pureDec == pure ? 1 : 0)}");
+
+        string raw = "hello world+100%&k=订单#1~ok";
+        string enc = Encoding.UrlEncode(raw);
+        string dec = Encoding.UrlDecode(enc);
+        string bad = Encoding.UrlDecode("a+b%20c%2G%9%zz100%");
+        Console.WriteLine("url.enc=" + enc);
+        Console.WriteLine($"url.rt={(dec == raw ? 1 : 0)} bad={bad}");
+    }
+
+    static void Main() {
+        TestPixelKernels();
+        TestShaAndHmac();
+        TestArgvInterpolation();
+        TestTimeSpan();
+        TestDiProvider();
+        TestSplitAndFormat();
+        TestEncodingAndUrl();
+    }
+}

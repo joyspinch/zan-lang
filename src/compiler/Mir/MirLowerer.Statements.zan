@@ -51,7 +51,9 @@ public partial class MirLowerer {
                 this.LowerVarDecl(nodeId);
                 break;
             case AstKind.ExprStmt:
-                this.LowerExpr(n.A);
+                if (!this.TryLowerDirectTupleDeconStmt(n.A)) {
+                    this.LowerExpr(n.A);
+                }
                 this.FlushStmtTemps(n.Span);
                 break;
             case AstKind.IfStmt:
@@ -436,6 +438,20 @@ public partial class MirLowerer {
     private void LowerForeachStmt(int nodeId) {
         AstNode n = this.Arena.GetNode(nodeId);
         this.PushScope();
+        if (n.B >= 0 && this.Arena.GetNode(n.B).Kind == AstKind.QueryExpr &&
+            this.TryLowerForeachStreamingQuery(nodeId, n.B)) {
+            this.PopScopeWithCleanup(n.Span);
+            return;
+        }
+        if (n.B >= 0 && this.Arena.GetNode(n.B).Kind == AstKind.Call &&
+            this.TryLowerForeachMethodLinqChain(nodeId, n.B)) {
+            this.PopScopeWithCleanup(n.Span);
+            return;
+        }
+        if (n.B >= 0 && this.Arena.GetNode(n.B).Kind == AstKind.MemberAccess &&
+            this.TryLowerForeachPreludeDictKeysOrValues(nodeId, n.B)) {
+            return;
+        }
 
         int iterExprLocal = this.LowerExpr(n.B);
         int iterType = this.GetNodeTypeSubst(n.B);
@@ -458,10 +474,28 @@ public partial class MirLowerer {
         if (this.TryLowerForeachPreludeList(nodeId, iterLocal, iterType)) {
             return;
         }
+        if (this.TryLowerForeachReadOnlyCollection(nodeId, iterLocal, iterType)) {
+            return;
+        }
         if (this.TryLowerForeachPreludeDictionary(nodeId, iterLocal, iterType)) {
             return;
         }
         if (this.TryLowerForeachPreludeHashSet(nodeId, iterLocal, iterType)) {
+            return;
+        }
+        if (this.TryLowerForeachStdlibHashSet(nodeId, iterLocal, iterType)) {
+            return;
+        }
+        if (this.TryLowerForeachQueue(nodeId, iterLocal, iterType)) {
+            return;
+        }
+        if (this.TryLowerForeachStack(nodeId, iterLocal, iterType)) {
+            return;
+        }
+        if (this.TryLowerForeachSpan(nodeId, iterLocal, iterType)) {
+            return;
+        }
+        if (this.TryLowerForeachLinkedList(nodeId, iterLocal, iterType)) {
             return;
         }
         if (this.TryLowerForeachEnumerator(nodeId, iterLocal, iterType)) {
@@ -569,7 +603,9 @@ public partial class MirLowerer {
         int defaultBB = exitBB;
         List<int> caseBlocks = new List<int>();
         List<MirSwitchCase> mirCases = new List<MirSwitchCase>();
-        bool canUseIntSwitch = this.Sema.Types.IsInteger(scrutType) || this.Sema.Types.GetType(scrutType).Kind == TypeKind.Enum;
+        HashSet<long> seenSwitchVals = new HashSet<long>();
+        TypeKind scrutKind = this.Sema.Types.GetType(scrutType).Kind;
+        bool canUseIntSwitch = this.Sema.Types.IsInteger(scrutType) || scrutKind == TypeKind.Char || scrutKind == TypeKind.Enum;
 
         for (int i = 0; i < n.ListLen; i = i + 1) {
             int cId = this.Arena.GetChild(nodeId, i);
@@ -585,9 +621,13 @@ public partial class MirLowerer {
             if (canUseIntSwitch && sc.B >= 0) {
                 AstNode lbls = this.Arena.GetNode(sc.B);
                 for (int l = 0; l < lbls.ListLen; l = l + 1) {
-                    long cVal = 0L;
-                    if (this.TryExtractConstSwitchVal(this.Arena.GetChild(sc.B, l), out cVal)) {
-                        mirCases.Add(new MirSwitchCase(cVal, cBB));
+                    List<long> lblVals = new List<long>();
+                    if (this.TryExtractConstSwitchValues(this.Arena.GetChild(sc.B, l), lblVals) && lblVals.Count > 0) {
+                        for (int vi = 0; vi < lblVals.Count; vi = vi + 1) {
+                            if (seenSwitchVals.Add(lblVals[vi])) {
+                                mirCases.Add(new MirSwitchCase(lblVals[vi], cBB));
+                            }
+                        }
                     } else {
                         canUseIntSwitch = false;
                     }
@@ -695,46 +735,48 @@ public partial class MirLowerer {
             AstNode lbls = this.Arena.GetNode(sc.B);
             for (int l = 0; l < lbls.ListLen; l = l + 1) {
                 int lblId = this.Arena.GetChild(sc.B, l);
-                AstNode lblNode = this.Arena.GetNode(lblId);
-                if (lblNode.Kind == AstKind.LitNull) {
-                    if (!hasNullCase) {
-                        hasNullCase = true;
-                        nullTargetBB = caseBlocks[i];
-                    }
-                    continue;
-                }
-                if (lblNode.Kind != AstKind.LitString) {
+                List<int> strIds = new List<int>();
+                bool sawNull = false;
+                if (!this.TryExtractConstStringSwitchLabels(lblId, strIds, out sawNull)) {
                     return false;
                 }
-                totalStrLabels = totalStrLabels + 1;
-                string text = lblNode.NameId > 0 ? this.Interner.Get(lblNode.NameId) : "";
-                if (seenTexts.Contains(text)) {
-                    continue;
+                if (sawNull && !hasNullCase) {
+                    hasNullCase = true;
+                    nullTargetBB = caseBlocks[i];
                 }
-                seenTexts.Add(text);
-                int byteLen = text.Length;
-                int bIdx = -1;
-                if (!lenToBucket.TryGetValue(byteLen, out bIdx)) {
-                    bIdx = bucketLens.Count;
-                    lenToBucket[byteLen] = bIdx;
-                    bucketLens.Add(byteLen);
-                    bucketNameIds.Add(new List<int>());
-                    bucketTargetBBs.Add(new List<int>());
+                for (int si = 0; si < strIds.Count; si = si + 1) {
+                    int sNameId = strIds[si];
+                    totalStrLabels = totalStrLabels + 1;
+                    string text = sNameId > 0 ? this.Interner.Get(sNameId) : "";
+                    if (seenTexts.Contains(text)) {
+                        continue;
+                    }
+                    seenTexts.Add(text);
+                    int byteLen = text.Length;
+                    int bIdx = -1;
+                    if (!lenToBucket.TryGetValue(byteLen, out bIdx)) {
+                        bIdx = bucketLens.Count;
+                        lenToBucket[byteLen] = bIdx;
+                        bucketLens.Add(byteLen);
+                        bucketNameIds.Add(new List<int>());
+                        bucketTargetBBs.Add(new List<int>());
+                    }
+                    bucketNameIds[bIdx].Add(sNameId);
+                    bucketTargetBBs[bIdx].Add(caseBlocks[i]);
                 }
-                bucketNameIds[bIdx].Add(lblNode.NameId);
-                bucketTargetBBs[bIdx].Add(caseBlocks[i]);
             }
         }
 
-        if (totalStrLabels < 4 || bucketLens.Count == 0) {
+        if (totalStrLabels < 3 || bucketLens.Count == 0) {
             return false;
         }
 
-        int lenBB = this.curFunc.AddBlock();
-        int isNonNull = this.EmitIsNonNullCheck(scrutLocal, scrutType, span);
-        this.Terminate(MirTerm.MakeBranch(isNonNull, lenBB, nullTargetBB, span));
-
-        this.SwitchToBlock(lenBB);
+        if (hasNullCase || lenToBucket.ContainsKey(0)) {
+            int lenBB = this.curFunc.AddBlock();
+            int isNonNull = this.EmitIsNonNullCheck(scrutLocal, scrutType, span);
+            this.Terminate(MirTerm.MakeBranch(isNonNull, lenBB, nullTargetBB, span));
+            this.SwitchToBlock(lenBB);
+        }
         int lenLocal = this.AllocTemp(this.Sema.Types.TypeI32, span);
         this.Emit(MirInst.MakeGetField(lenLocal, this.Sema.Types.TypeI32, scrutLocal, 0, -1, MirInstFlags.StringLength(), span));
 
@@ -764,7 +806,7 @@ public partial class MirLowerer {
                 int litLocal = this.AllocTemp(this.Sema.Types.TypeString, span);
                 this.Emit(MirInst.MakeConstString(litLocal, this.Sema.Types.TypeString, nameId, span));
                 int eqLocal = this.AllocTemp(this.Sema.Types.TypeBool, span);
-                this.Emit(MirInst.MakeCmp(eqLocal, this.Sema.Types.TypeBool, TokenKind.EqEq, scrutLocal, litLocal, MirInstFlags.StrValueEq(), span));
+                this.Emit(MirInst.MakeCmp(eqLocal, this.Sema.Types.TypeBool, TokenKind.EqEq, scrutLocal, litLocal, MirInstFlags.StrValueEq() | MirInstFlags.StrSwitchSameLen(), span));
                 int nextBB = (k + 1 < names.Count) ? this.curFunc.AddBlock() : defaultBB;
                 this.Terminate(MirTerm.MakeBranch(eqLocal, targets[k], nextBB, span));
                 if (nextBB != defaultBB) {
@@ -956,6 +998,45 @@ public partial class MirLowerer {
                 val = s.ConstValue;
                 return true;
             }
+        }
+        return false;
+    }
+
+    private bool TryExtractConstSwitchValues(int exprNodeId, List<long> outVals) {
+        if (exprNodeId < 0) { return false; }
+        AstNode en = this.Arena.GetNode(exprNodeId);
+        if (en.Kind == AstKind.PatternNode && en.A >= 0 && en.B >= 0 && en.NameId > 0 && this.Interner != null &&
+            this.Interner.Get(en.NameId) == "or") {
+            return this.TryExtractConstSwitchValues(en.A, outVals) && this.TryExtractConstSwitchValues(en.B, outVals);
+        }
+        long val = 0L;
+        if (this.TryExtractConstSwitchVal(exprNodeId, out val)) {
+            outVals.Add(val);
+            return true;
+        }
+        return false;
+    }
+
+    private bool TryExtractConstStringSwitchLabels(int exprNodeId, List<int> outNameIds, out bool sawNull) {
+        sawNull = false;
+        if (exprNodeId < 0) { return false; }
+        AstNode en = this.Arena.GetNode(exprNodeId);
+        if (en.Kind == AstKind.LitNull) {
+            sawNull = true;
+            return true;
+        }
+        if (en.Kind == AstKind.LitString) {
+            outNameIds.Add(en.NameId);
+            return true;
+        }
+        if (en.Kind == AstKind.PatternNode && en.A >= 0 && en.B >= 0 && en.NameId > 0 && this.Interner != null &&
+            this.Interner.Get(en.NameId) == "or") {
+            bool n1 = false;
+            bool n2 = false;
+            if (!this.TryExtractConstStringSwitchLabels(en.A, outNameIds, out n1)) { return false; }
+            if (!this.TryExtractConstStringSwitchLabels(en.B, outNameIds, out n2)) { return false; }
+            sawNull = n1 || n2;
+            return true;
         }
         return false;
     }
@@ -1912,21 +1993,597 @@ public partial class MirLowerer {
         this.Emit(MirInst.MakeCallDirectFunc(-1, this.Sema.Types.TypeVoid, fnId, argStart, 1, span));
     }
 
+    private bool LhsMayTargetSym(int lhsNodeId, int targetSymId) {
+        if (lhsNodeId < 0) { return false; }
+        AstNode ln = this.Arena.GetNode(lhsNodeId);
+        if (ln.Kind == AstKind.Ident) {
+            return this.Sema.GetNodeSymbol(lhsNodeId) == targetSymId;
+        }
+        if (ln.Kind == AstKind.NodeList || ln.Kind == AstKind.TupleExpr) {
+            for (int i = 0; i < ln.ListLen; i = i + 1) {
+                if (this.LhsMayTargetSym(this.Arena.GetChild(lhsNodeId, i), targetSymId)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private bool StmtMayReassignSym(int nodeId, int targetSymId) {
+        if (nodeId < 0) { return false; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Kind == AstKind.LambdaExpr || n.Kind == AstKind.MethodDecl || n.Kind == AstKind.RefExpr) {
+            return true;
+        }
+        if (n.Kind == AstKind.Assign && this.LhsMayTargetSym(n.A, targetSymId)) {
+            return true;
+        }
+        if (n.Kind == AstKind.Unary &&
+            (n.Op == TokenKind.PlusPlus || n.Op == TokenKind.MinusMinus || n.Op == TokenKind.Amp) &&
+            this.LhsMayTargetSym(n.A, targetSymId)) {
+            return true;
+        }
+        if (this.StmtMayReassignSym(n.A, targetSymId) ||
+            this.StmtMayReassignSym(n.B, targetSymId) ||
+            this.StmtMayReassignSym(n.C, targetSymId) ||
+            this.StmtMayReassignSym(n.D, targetSymId)) {
+            return true;
+        }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            if (this.StmtMayReassignSym(this.Arena.GetChild(nodeId, i), targetSymId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private Dictionary<int, bool> immutableLockFieldCache;
+    private SemaResult immutableLockFieldSema;
+
+    private bool LhsMayTargetFieldSym(int lhsNodeId, int fieldSymId) {
+        if (lhsNodeId < 0) { return false; }
+        AstNode ln = this.Arena.GetNode(lhsNodeId);
+        if (ln.Kind == AstKind.Ident || ln.Kind == AstKind.MemberAccess) {
+            return this.Sema.GetNodeSymbol(lhsNodeId) == fieldSymId;
+        }
+        if (ln.Kind == AstKind.NodeList || ln.Kind == AstKind.TupleExpr) {
+            for (int i = 0; i < ln.ListLen; i = i + 1) {
+                if (this.LhsMayTargetFieldSym(this.Arena.GetChild(lhsNodeId, i), fieldSymId)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private bool AstMayMutateFieldSym(int nodeId, int fieldSymId) {
+        if (nodeId < 0) { return false; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Kind == AstKind.Assign && this.LhsMayTargetFieldSym(n.A, fieldSymId)) {
+            return true;
+        }
+        if (n.Kind == AstKind.RefExpr && this.LhsMayTargetFieldSym(n.A, fieldSymId)) {
+            return true;
+        }
+        if (n.Kind == AstKind.Unary &&
+            (n.Op == TokenKind.PlusPlus || n.Op == TokenKind.MinusMinus || n.Op == TokenKind.Amp) &&
+            this.LhsMayTargetFieldSym(n.A, fieldSymId)) {
+            return true;
+        }
+        if (this.AstMayMutateFieldSym(n.A, fieldSymId) ||
+            this.AstMayMutateFieldSym(n.B, fieldSymId) ||
+            this.AstMayMutateFieldSym(n.C, fieldSymId) ||
+            this.AstMayMutateFieldSym(n.D, fieldSymId)) {
+            return true;
+        }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            if (this.AstMayMutateFieldSym(this.Arena.GetChild(nodeId, i), fieldSymId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private bool CtorNestedLambdaMayMutateField(int nodeId, int fieldSymId) {
+        if (nodeId < 0) { return false; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Kind == AstKind.LambdaExpr) {
+            return this.AstMayMutateFieldSym(nodeId, fieldSymId);
+        }
+        if (this.CtorNestedLambdaMayMutateField(n.A, fieldSymId) ||
+            this.CtorNestedLambdaMayMutateField(n.B, fieldSymId) ||
+            this.CtorNestedLambdaMayMutateField(n.C, fieldSymId) ||
+            this.CtorNestedLambdaMayMutateField(n.D, fieldSymId)) {
+            return true;
+        }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            if (this.CtorNestedLambdaMayMutateField(this.Arena.GetChild(nodeId, i), fieldSymId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private bool IsImmutableInstanceLockField(int fieldSymId) {
+        if (fieldSymId <= 0 || this.Sema == null) { return false; }
+        Symbol fs = this.Sema.Symbols.GetSymbol(fieldSymId);
+        if (fs.Kind != SymbolKind.Field || fs.IsStatic() || (fs.Flags & AstFlags.Weak()) != 0 || fs.ParentSymId <= 0) {
+            return false;
+        }
+        if ((fs.Flags & (AstFlags.Readonly() | AstFlags.Const())) != 0) {
+            return true;
+        }
+        if ((fs.Flags & AstFlags.Private()) == 0) {
+            return false;
+        }
+        if (this.immutableLockFieldCache == null || this.immutableLockFieldSema != this.Sema) {
+            this.immutableLockFieldCache = new Dictionary<int, bool>();
+            this.immutableLockFieldSema = this.Sema;
+        }
+        bool cached = false;
+        if (this.immutableLockFieldCache.TryGetValue(fieldSymId, out cached)) {
+            return cached;
+        }
+        int ownerSym = fs.ParentSymId;
+        int mCount = this.Sema.Symbols.GetMemberCount(ownerSym);
+        bool immutable = true;
+        for (int i = 0; i < mCount; i = i + 1) {
+            int mid = this.Sema.Symbols.GetMember(ownerSym, i);
+            Symbol ms = this.Sema.Symbols.GetSymbol(mid);
+            if (ms.Kind == SymbolKind.Class || ms.Kind == SymbolKind.Struct) {
+                immutable = false;
+                break;
+            }
+            if (ms.Kind == SymbolKind.Field || ms.AstNodeId < 0) { continue; }
+            if (ms.Kind == SymbolKind.Ctor) {
+                if (this.CtorNestedLambdaMayMutateField(ms.AstNodeId, fieldSymId)) {
+                    immutable = false;
+                    break;
+                }
+                continue;
+            }
+            if (this.AstMayMutateFieldSym(ms.AstNodeId, fieldSymId)) {
+                immutable = false;
+                break;
+            }
+        }
+        this.immutableLockFieldCache[fieldSymId] = immutable;
+        return immutable;
+    }
+
+    private bool CanElideLockEhContext(int bodyNodeId) {
+        if (this.curChecked || this.curFunc == null || this.curFunc.IsAsync ||
+            this.curBodyHasLabels || this.StmtHasLabel(bodyNodeId)) {
+            return false;
+        }
+        for (int u = 0; u < this.unwindStack.Count; u = u + 1) {
+            if (this.unwindStack[u].FinallyNodeId >= 0) { return false; }
+        }
+        return true;
+    }
+
+    private bool IsBorrowableThisLocal() {
+        if (this.curThisLocal < 0 || this.curThisLocal >= this.curFunc.Locals.Count) {
+            return false;
+        }
+        MirLocal tl = this.curFunc.Locals[this.curThisLocal];
+        return !tl.IsRef && !tl.IsWeak && tl.DropFlag < 0 && this.NeedsArcType(tl.TypeId);
+    }
+
+    private bool TryBorrowLockTarget(int targetNodeId, int bodyNodeId, out int borrowedSymId, out int borrowedFieldSymId) {
+        borrowedSymId = 0;
+        borrowedFieldSymId = 0;
+        if (targetNodeId < 0 || !this.CanElideLockEhContext(bodyNodeId)) {
+            return false;
+        }
+        AstNode tn = this.Arena.GetNode(targetNodeId);
+        if (tn.Kind == AstKind.ThisExpr) {
+            return this.IsBorrowableThisLocal();
+        }
+        if (tn.Kind == AstKind.MemberAccess && tn.Op == TokenKind.Dot && tn.A >= 0 &&
+            this.Arena.GetNode(tn.A).Kind == AstKind.ThisExpr) {
+            if (!this.IsBorrowableThisLocal()) { return false; }
+            if (this.curFunc.SymId > 0 && this.Sema.Symbols.GetSymbol(this.curFunc.SymId).Kind == SymbolKind.Ctor) {
+                return false;
+            }
+            int fSym = this.Sema.GetNodeSymbol(targetNodeId);
+            int fTid = this.GetNodeTypeSubst(targetNodeId);
+            if (fSym <= 0 || fTid <= 0 || this.IsDropStructType(fTid) || !this.NeedsArcType(fTid)) {
+                return false;
+            }
+            if (!this.IsImmutableInstanceLockField(fSym)) { return false; }
+            borrowedFieldSymId = fSym;
+            return true;
+        }
+        if (tn.Kind != AstKind.Ident) { return false; }
+        int symId = this.Sema.GetNodeSymbol(targetNodeId);
+        if (symId <= 0) { return false; }
+        if (this.curEnvLocal >= 0 && this.curCaptureOffsets.ContainsKey(symId)) { return false; }
+        if (this.IsCellCapturedSym(symId) || this.curCellElemTypes.ContainsKey(symId)) { return false; }
+        int lid = -1;
+        if (!this.symToLocal.TryGetValue(symId, out lid)) {
+            if (this.IsBorrowableThisLocal() &&
+                !(this.curFunc.SymId > 0 && this.Sema.Symbols.GetSymbol(this.curFunc.SymId).Kind == SymbolKind.Ctor)) {
+                int fTid = this.GetNodeTypeSubst(targetNodeId);
+                if (fTid > 0 && !this.IsDropStructType(fTid) && this.NeedsArcType(fTid) &&
+                    this.IsImmutableInstanceLockField(symId)) {
+                    borrowedFieldSymId = symId;
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (lid < 0 || lid >= this.curFunc.Locals.Count) { return false; }
+        MirLocal loc = this.curFunc.Locals[lid];
+        if (loc.IsRef || loc.IsWeak || loc.DropFlag >= 0 || !this.NeedsArcType(loc.TypeId)) {
+            return false;
+        }
+        if (this.StmtMayReassignSym(bodyNodeId, symId)) { return false; }
+        borrowedSymId = symId;
+        return true;
+    }
+
+    private bool IsLockSafeScalarType(int tid) {
+        if (tid <= 0 || this.NeedsArcType(tid)) { return false; }
+        TypeKind k = this.Sema.Types.GetType(tid).Kind;
+        switch (k) {
+            case TypeKind.Bool:
+            case TypeKind.Char:
+            case TypeKind.I8:
+            case TypeKind.U8:
+            case TypeKind.I16:
+            case TypeKind.U16:
+            case TypeKind.I32:
+            case TypeKind.U32:
+            case TypeKind.I64:
+            case TypeKind.U64:
+            case TypeKind.NInt:
+            case TypeKind.NUInt:
+            case TypeKind.F32:
+            case TypeKind.F64:
+                return true;
+            case TypeKind.Enum:
+                return this.Sema.Types.IsValueType(tid);
+            default:
+                return false;
+        }
+    }
+
+    private bool IsLockSafeRefType(int tid) {
+        if (tid <= 0 || this.IsDropStructType(tid)) { return false; }
+        SemaType ti = this.Sema.Types.GetType(tid);
+        switch (ti.Kind) {
+            case TypeKind.String:
+            case TypeKind.Object:
+            case TypeKind.Array:
+            case TypeKind.Interface:
+            case TypeKind.Delegate:
+            case TypeKind.Null:
+            case TypeKind.Class:
+                return true;
+            case TypeKind.GenericInst:
+                return ti.SymId > 0 && this.Sema.Symbols.GetSymbol(ti.SymId).Kind == SymbolKind.Class;
+            default:
+                return false;
+        }
+    }
+
+    private bool IsLockSafeType(int tid) {
+        return this.IsLockSafeScalarType(tid) || this.IsLockSafeRefType(tid);
+    }
+
+    private bool IsLockSafeFieldReceiver(int recvNodeId, int safeLockSymId) {
+        if (recvNodeId < 0) { return false; }
+        AstNode rn = this.Arena.GetNode(recvNodeId);
+        if (rn.Kind == AstKind.ThisExpr) {
+            return this.curThisLocal >= 0;
+        }
+        if (rn.Kind == AstKind.Ident) {
+            int rSym = this.Sema.GetNodeSymbol(recvNodeId);
+            if (rSym <= 0) { return false; }
+            if (safeLockSymId > 0 && rSym == safeLockSymId) { return true; }
+            int rTid = this.GetNodeTypeSubst(recvNodeId);
+            if (rTid <= 0 || !this.Sema.Types.IsValueType(rTid) ||
+                this.Sema.Types.GetType(rTid).Kind == TypeKind.Nullable) {
+                return false;
+            }
+            int lid = -1;
+            if (!this.symToLocal.TryGetValue(rSym, out lid) || lid < 0 || lid >= this.curFunc.Locals.Count) {
+                return false;
+            }
+            MirLocal loc = this.curFunc.Locals[lid];
+            return !loc.IsRef && !loc.IsWeak && !this.curCellElemTypes.ContainsKey(rSym);
+        }
+        return false;
+    }
+
+    private bool IsLockSafeLValue(int nodeId, int safeLockSymId, int safeFieldSymId, ref int budget) {
+        if (nodeId < 0) { return false; }
+        budget = budget - 1;
+        if (budget <= 0) { return false; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        int et = this.GetNodeTypeSubst(nodeId);
+        if (!this.IsLockSafeType(et)) { return false; }
+        if (n.Kind == AstKind.Ident) {
+            int symId = this.Sema.GetNodeSymbol(nodeId);
+            if (symId <= 0) { return false; }
+            if (safeLockSymId > 0 && symId == safeLockSymId) { return false; }
+            if (safeFieldSymId > 0 && symId == safeFieldSymId) { return false; }
+            if (this.curEnvLocal >= 0 && this.curCaptureOffsets.ContainsKey(symId)) { return false; }
+            if (this.IsCellCapturedSym(symId) || this.curCellElemTypes.ContainsKey(symId)) { return false; }
+            int lid = -1;
+            if (this.symToLocal.TryGetValue(symId, out lid)) {
+                if (lid < 0 || lid >= this.curFunc.Locals.Count) { return false; }
+                MirLocal loc = this.curFunc.Locals[lid];
+                return !loc.IsRef && !loc.IsWeak && loc.DropFlag < 0;
+            }
+            Symbol s = this.Sema.Symbols.GetSymbol(symId);
+            return s.Kind == SymbolKind.Field && (s.Flags & AstFlags.Weak()) == 0 &&
+                (s.IsStatic() ? !this.InGctxContext() : this.curThisLocal >= 0);
+        }
+        if (n.Kind == AstKind.MemberAccess && n.Op == TokenKind.Dot) {
+            int memSym = this.Sema.GetNodeSymbol(nodeId);
+            if (memSym <= 0 || (safeFieldSymId > 0 && memSym == safeFieldSymId)) { return false; }
+            Symbol ms = this.Sema.Symbols.GetSymbol(memSym);
+            if (ms.Kind != SymbolKind.Field || (ms.Flags & AstFlags.Weak()) != 0) { return false; }
+            return ms.IsStatic() ? !this.InGctxContext() : this.IsLockSafeFieldReceiver(n.A, safeLockSymId);
+        }
+        return false;
+    }
+
+    private bool IsLockExprNoThrow(int nodeId, int safeLockSymId, int safeFieldSymId, ref int budget) {
+        if (nodeId < 0) { return true; }
+        budget = budget - 1;
+        if (budget <= 0) { return false; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        int et = this.GetNodeTypeSubst(nodeId);
+        if (!this.IsLockSafeType(et)) { return false; }
+
+        switch (n.Kind) {
+            case AstKind.LitInt:
+            case AstKind.LitFloat:
+            case AstKind.LitBool:
+            case AstKind.LitChar:
+                return this.IsLockSafeScalarType(et) && (n.Flags & TokenFlags.Decimal()) == 0;
+            case AstKind.LitString:
+                return et == this.Sema.Types.TypeString;
+            case AstKind.LitNull:
+                return this.IsLockSafeRefType(et);
+            case AstKind.ThisExpr:
+                return this.curThisLocal >= 0 && this.IsLockSafeRefType(et);
+            case AstKind.Ident: {
+                int symId = this.Sema.GetNodeSymbol(nodeId);
+                if (symId <= 0) { return false; }
+                if (this.curEnvLocal >= 0 && this.curCaptureOffsets.ContainsKey(symId)) {
+                    bool capIsCell = false;
+                    return !(this.curCaptureIsCell.TryGetValue(symId, out capIsCell) && capIsCell);
+                }
+                int lid = -1;
+                if (this.symToLocal.TryGetValue(symId, out lid)) {
+                    if (lid < 0 || lid >= this.curFunc.Locals.Count) { return false; }
+                    MirLocal loc = this.curFunc.Locals[lid];
+                    return !loc.IsRef && !loc.IsWeak && loc.DropFlag < 0 && !this.curCellElemTypes.ContainsKey(symId);
+                }
+                Symbol s = this.Sema.Symbols.GetSymbol(symId);
+                if (s.Kind == SymbolKind.EnumMember) { return this.IsLockSafeScalarType(et); }
+                return s.Kind == SymbolKind.Field && (s.Flags & AstFlags.Weak()) == 0 &&
+                    (s.IsStatic() ? !this.InGctxContext() : this.curThisLocal >= 0);
+            }
+            case AstKind.MemberAccess: {
+                if (n.Op != TokenKind.Dot) { return false; }
+                int memSym = this.Sema.GetNodeSymbol(nodeId);
+                if (memSym <= 0) {
+                    if (n.A >= 0 && et == this.Sema.Types.TypeI32 && n.NameId > 0 && this.Interner != null &&
+                        this.Interner.Get(n.NameId) == "Length") {
+                        int recvTid = this.GetNodeTypeSubst(n.A);
+                        TypeKind rk = recvTid > 0 ? this.Sema.Types.GetType(recvTid).Kind : TypeKind.Error;
+                        if (rk == TypeKind.String || rk == TypeKind.Array) {
+                            return this.IsLockExprNoThrow(n.A, safeLockSymId, safeFieldSymId, ref budget);
+                        }
+                    }
+                    return false;
+                }
+                Symbol ms = this.Sema.Symbols.GetSymbol(memSym);
+                if (ms.Kind == SymbolKind.EnumMember) { return this.IsLockSafeScalarType(et); }
+                if (ms.Kind != SymbolKind.Field || (ms.Flags & AstFlags.Weak()) != 0) { return false; }
+                return ms.IsStatic() ? !this.InGctxContext() : this.IsLockSafeFieldReceiver(n.A, safeLockSymId);
+            }
+            case AstKind.Unary: {
+                if (!this.IsLockSafeScalarType(et) || this.Sema.GetNodeSymbol(nodeId) > 0) { return false; }
+                if ((n.Flags & AstFlags.Postfix()) != 0 && n.Op == TokenKind.Question) { return false; }
+                if (n.Op == TokenKind.Amp || n.Op == TokenKind.Star) { return false; }
+                if (n.Op == TokenKind.PlusPlus || n.Op == TokenKind.MinusMinus) {
+                    return this.IsLockSafeLValue(n.A, safeLockSymId, safeFieldSymId, ref budget);
+                }
+                return this.IsLockSafeScalarType(this.GetNodeTypeSubst(n.A)) &&
+                    this.IsLockExprNoThrow(n.A, safeLockSymId, safeFieldSymId, ref budget);
+            }
+            case AstKind.Binary: {
+                if (!this.IsLockSafeScalarType(et) || this.Sema.GetNodeSymbol(nodeId) > 0) { return false; }
+                if (n.Op == TokenKind.Slash || n.Op == TokenKind.Percent || n.Op == TokenKind.QuestionQuestion) {
+                    return false;
+                }
+                if (n.Op != TokenKind.EqEq && n.Op != TokenKind.BangEq) {
+                    if (!this.IsLockSafeScalarType(this.GetNodeTypeSubst(n.A)) ||
+                        !this.IsLockSafeScalarType(this.GetNodeTypeSubst(n.B))) {
+                        return false;
+                    }
+                }
+                return this.IsLockExprNoThrow(n.A, safeLockSymId, safeFieldSymId, ref budget) &&
+                    this.IsLockExprNoThrow(n.B, safeLockSymId, safeFieldSymId, ref budget);
+            }
+            case AstKind.Assign: {
+                if (this.Sema.GetNodeSymbol(nodeId) > 0) { return false; }
+                if (n.Op == TokenKind.SlashEq || n.Op == TokenKind.PercentEq || n.Op == TokenKind.QuestionQuestionEq) {
+                    return false;
+                }
+                int rhsTid = this.GetNodeTypeSubst(n.B);
+                if (n.Op != TokenKind.Eq) {
+                    if (!this.IsLockSafeScalarType(et) || !this.IsLockSafeScalarType(rhsTid)) {
+                        return false;
+                    }
+                } else if (this.IsLockSafeRefType(et) && !this.IsLockSafeRefType(rhsTid)) {
+                    return false;
+                }
+                return this.IsLockSafeLValue(n.A, safeLockSymId, safeFieldSymId, ref budget) &&
+                    this.IsLockExprNoThrow(n.B, safeLockSymId, safeFieldSymId, ref budget);
+            }
+            case AstKind.Ternary: {
+                int tB = this.GetNodeTypeSubst(n.B);
+                int tC = this.GetNodeTypeSubst(n.C);
+                if (this.IsLockSafeRefType(et) && (!this.IsLockSafeRefType(tB) || !this.IsLockSafeRefType(tC))) {
+                    return false;
+                }
+                return this.IsLockSafeScalarType(this.GetNodeTypeSubst(n.A)) &&
+                    this.IsLockExprNoThrow(n.A, safeLockSymId, safeFieldSymId, ref budget) &&
+                    this.IsLockExprNoThrow(n.B, safeLockSymId, safeFieldSymId, ref budget) &&
+                    this.IsLockExprNoThrow(n.C, safeLockSymId, safeFieldSymId, ref budget);
+            }
+            case AstKind.Cast: {
+                if (!this.IsLockSafeScalarType(et) || this.Sema.GetNodeSymbol(nodeId) > 0 || n.B < 0) { return false; }
+                int srcTid = this.GetNodeTypeSubst(n.B);
+                if (!this.IsLockSafeScalarType(srcTid)) { return false; }
+                if (this.Sema.Types.IsFloat(srcTid) && !this.Sema.Types.IsFloat(et)) { return false; }
+                return this.IsLockExprNoThrow(n.B, safeLockSymId, safeFieldSymId, ref budget);
+            }
+            default:
+                return false;
+        }
+    }
+
+    private bool IsLockStmtNoThrow(int nodeId, int safeLockSymId, int safeFieldSymId, ref int budget) {
+        if (nodeId < 0) { return true; }
+        budget = budget - 1;
+        if (budget <= 0) { return false; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        switch (n.Kind) {
+            case AstKind.Block: {
+                if ((n.Flags & (AstFlags.Checked() | AstFlags.Unchecked())) != 0) { return false; }
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    if (!this.IsLockStmtNoThrow(this.Arena.GetChild(nodeId, i), safeLockSymId, safeFieldSymId, ref budget)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            case AstKind.VarDecl: {
+                if ((n.Flags & (AstFlags.Ref() | AstFlags.Weak())) != 0) { return false; }
+                int symId = this.Sema.GetNodeSymbol(nodeId);
+                if (symId > 0 && this.curMutableCaptureSyms != null && this.curMutableCaptureSyms.Contains(symId)) {
+                    return false;
+                }
+                int vt = this.GetNodeTypeSubst(nodeId);
+                if (vt <= 0 && symId > 0) {
+                    vt = this.SubstType(this.Sema.Symbols.GetSymbol(symId).TypeId);
+                }
+                if (!this.IsLockSafeType(vt)) { return false; }
+                if (n.B < 0) { return true; }
+                if (this.IsLockSafeRefType(vt) && !this.IsLockSafeRefType(this.GetNodeTypeSubst(n.B))) {
+                    return false;
+                }
+                return this.IsLockExprNoThrow(n.B, safeLockSymId, safeFieldSymId, ref budget);
+            }
+            case AstKind.ExprStmt:
+                return this.IsLockExprNoThrow(n.A, safeLockSymId, safeFieldSymId, ref budget);
+            case AstKind.IfStmt: {
+                if (this.CondHasPatternBinding(n.A)) { return false; }
+                return this.IsLockSafeScalarType(this.GetNodeTypeSubst(n.A)) &&
+                    this.IsLockExprNoThrow(n.A, safeLockSymId, safeFieldSymId, ref budget) &&
+                    this.IsLockStmtNoThrow(n.B, safeLockSymId, safeFieldSymId, ref budget) &&
+                    (n.C < 0 || this.IsLockStmtNoThrow(n.C, safeLockSymId, safeFieldSymId, ref budget));
+            }
+            case AstKind.WhileStmt:
+                return !this.CondHasPatternBinding(n.A) &&
+                    this.IsLockSafeScalarType(this.GetNodeTypeSubst(n.A)) &&
+                    this.IsLockExprNoThrow(n.A, safeLockSymId, safeFieldSymId, ref budget) &&
+                    this.IsLockStmtNoThrow(n.B, safeLockSymId, safeFieldSymId, ref budget);
+            case AstKind.DoWhileStmt:
+                return !this.CondHasPatternBinding(n.B) &&
+                    this.IsLockStmtNoThrow(n.A, safeLockSymId, safeFieldSymId, ref budget) &&
+                    this.IsLockSafeScalarType(this.GetNodeTypeSubst(n.B)) &&
+                    this.IsLockExprNoThrow(n.B, safeLockSymId, safeFieldSymId, ref budget);
+            case AstKind.ForStmt: {
+                if (n.B >= 0 && this.CondHasPatternBinding(n.B)) { return false; }
+                if (n.A >= 0) {
+                    AstNode initN = this.Arena.GetNode(n.A);
+                    if (initN.Kind == AstKind.VarDecl) {
+                        if (!this.IsLockStmtNoThrow(n.A, safeLockSymId, safeFieldSymId, ref budget)) { return false; }
+                    } else if (initN.Kind == AstKind.NodeList) {
+                        for (int i = 0; i < initN.ListLen; i = i + 1) {
+                            int cid = this.Arena.GetChild(n.A, i);
+                            bool ok = this.Arena.GetNode(cid).Kind == AstKind.VarDecl
+                                ? this.IsLockStmtNoThrow(cid, safeLockSymId, safeFieldSymId, ref budget)
+                                : this.IsLockExprNoThrow(cid, safeLockSymId, safeFieldSymId, ref budget);
+                            if (!ok) { return false; }
+                        }
+                    } else if (!this.IsLockExprNoThrow(n.A, safeLockSymId, safeFieldSymId, ref budget)) {
+                        return false;
+                    }
+                }
+                if (n.B >= 0 && (!this.IsLockSafeScalarType(this.GetNodeTypeSubst(n.B)) ||
+                    !this.IsLockExprNoThrow(n.B, safeLockSymId, safeFieldSymId, ref budget))) {
+                    return false;
+                }
+                if (n.C >= 0) {
+                    AstNode inc = this.Arena.GetNode(n.C);
+                    if (inc.Kind == AstKind.NodeList) {
+                        for (int i = 0; i < inc.ListLen; i = i + 1) {
+                            if (!this.IsLockExprNoThrow(this.Arena.GetChild(n.C, i), safeLockSymId, safeFieldSymId, ref budget)) {
+                                return false;
+                            }
+                        }
+                    } else if (!this.IsLockExprNoThrow(n.C, safeLockSymId, safeFieldSymId, ref budget)) {
+                        return false;
+                    }
+                }
+                return this.IsLockStmtNoThrow(n.D, safeLockSymId, safeFieldSymId, ref budget);
+            }
+            case AstKind.BreakStmt:
+            case AstKind.ContinueStmt:
+                return true;
+            case AstKind.ReturnStmt: {
+                if (n.A < 0) { return true; }
+                int effRet = this.EffectiveBodyReturnType(this.curFunc);
+                if (!this.IsLockSafeType(effRet)) { return false; }
+                if (this.IsLockSafeRefType(effRet) && !this.IsLockSafeRefType(this.GetNodeTypeSubst(n.A))) {
+                    return false;
+                }
+                return this.IsLockExprNoThrow(n.A, safeLockSymId, safeFieldSymId, ref budget);
+            }
+            default:
+                return false;
+        }
+    }
+
+    private bool IsLockBodyGuaranteedNoThrow(int bodyNodeId, int safeLockSymId, int safeFieldSymId) {
+        int budget = 96;
+        return this.IsLockStmtNoThrow(bodyNodeId, safeLockSymId, safeFieldSymId, ref budget);
+    }
+
     private void LowerLockStmt(int nodeId) {
         AstNode n = this.Arena.GetNode(nodeId);
         int objOwnerLocal = -1;
         int objType = this.Sema.Types.TypeObject;
+        int borrowedSymId = 0;
+        int borrowedFieldSymId = 0;
+        bool canBorrow = this.TryBorrowLockTarget(n.A, n.B, out borrowedSymId, out borrowedFieldSymId);
         if (n.A >= 0) {
             int rawObj = this.LowerExpr(n.A);
             objType = rawObj >= 0 ? this.curFunc.Locals[rawObj].TypeId : this.GetNodeTypeSubst(n.A);
             if (objType <= 0) { objType = this.Sema.Types.TypeObject; }
-            objOwnerLocal = this.AllocTemp(objType, n.Span);
-            this.Emit(MirInst.MakeCopy(objOwnerLocal, objType, rawObj, n.Span));
-            if (this.NeedsArcType(objType)) {
-                this.Emit(MirInst.MakeArcOp(MirOp.Retain, objOwnerLocal, objType, n.Span));
+            if (canBorrow && rawObj >= 0) {
+                objOwnerLocal = rawObj;
+            } else {
+                canBorrow = false;
+                objOwnerLocal = this.AllocTemp(objType, n.Span);
+                this.Emit(MirInst.MakeCopy(objOwnerLocal, objType, rawObj, n.Span));
+                if (this.NeedsArcType(objType)) {
+                    this.Emit(MirInst.MakeArcOp(MirOp.Retain, objOwnerLocal, objType, n.Span));
+                }
             }
             this.FlushStmtTemps(n.Span);
         } else {
+            canBorrow = false;
             objOwnerLocal = this.EmitDefaultValue(this.Sema.Types.TypeObject, n.Span);
         }
 
@@ -1935,13 +2592,25 @@ public partial class MirLowerer {
         this.Emit(MirInst.MakeCast(lockHandleLocal, this.Sema.Types.TypeNInt, objOwnerLocal, n.Span));
         this.EmitMonitorCall(true, lockHandleLocal, n.Span);
 
-        // Lock scope owns `lockHandleLocal` (released first) and `objOwnerLocal` (ARC-released after monitor exit).
+        // Lock scope owns `lockHandleLocal` (released first) and `objOwnerLocal` when not borrowed.
         this.PushScope();
         int lockScopeDepth = this.scopes.Count - 1;
         CleanupScope lockScope = this.scopes[lockScopeDepth];
         this.scopeLockHandles[lockScopeDepth] = lockHandleLocal;
-        if (this.NeedsArcType(objType)) {
+        if (!canBorrow && this.NeedsArcType(objType)) {
             this.RegisterArcLocal(objOwnerLocal);
+        }
+
+        if (this.CanElideLockEhContext(n.B) &&
+            this.IsLockBodyGuaranteedNoThrow(n.B, borrowedSymId, borrowedFieldSymId)) {
+            this.PushScope();
+            this.LowerStmt(n.B);
+            this.PopScopeWithCleanup(n.Span);
+            if (!this.IsCurTerminated()) {
+                this.EmitScopeCleanup(lockScope, lockHandleLocal, -1, n.Span);
+            }
+            this.PopScopeOnly();
+            return;
         }
 
         int frameSlotId = this.curFunc.AllocEhFrameSlot();

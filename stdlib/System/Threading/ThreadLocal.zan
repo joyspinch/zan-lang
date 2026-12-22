@@ -8,9 +8,9 @@ namespace System.Threading;
 // 支持通过工厂委托（valueFactory）实现懒加载初始化，
 // 提供零全局争用的线程级安全缓存与状态隔离。
 //
-// 快路径：每个线程首次使用时从全局计数领一个小编号（[ThreadStatic] int），每个实例按编号
-// 持有一张定长槽表；某线程的槽只被该线程自己读写，所以命中时无锁、无字典查找。字典仍是
-// 唯一事实来源（Values / IsValueCreated / Dispose），超出槽表的线程走原来的加锁路径。
+// 快路径：每个线程首次使用时从全局计数领一个小编号（1..Capacity-1），每个实例按编号
+// 持有一张定长槽表；某线程的槽只被该线程自己写入，因此读写与 IsValueCreated 均完全无锁、
+// 无 pthread_self 系统调用、无字典分配；Values 快照合并槽表与超界线程（>=Capacity）的惰性字典。
 [ThreadSafe]
 public class ThreadLocal<T> : IDisposable {
     private Func<T> valueFactory;
@@ -19,66 +19,111 @@ public class ThreadLocal<T> : IDisposable {
     private bool initialized;
     private bool disposed;
     private T[] slots;
-    private bool[] filled;
+    private int[] filled;
 
     public ThreadLocal() {
         this.valueFactory = null;
-        this.values = new Dict<long, T>();
+        this.values = null;
         this.initialized = true;
         this.disposed = false;
         this.slots = new T[ThreadLocalSlot.Capacity];
-        this.filled = new bool[ThreadLocalSlot.Capacity];
+        this.filled = new int[ThreadLocalSlot.Capacity];
     }
 
     public ThreadLocal(Func<T> valueFactory) {
         this.valueFactory = valueFactory;
-        this.values = new Dict<long, T>();
+        this.values = null;
         this.initialized = true;
         this.disposed = false;
         this.slots = new T[ThreadLocalSlot.Capacity];
-        this.filled = new bool[ThreadLocalSlot.Capacity];
+        this.filled = new int[ThreadLocalSlot.Capacity];
     }
 
     public static long CurrentThreadId() {
         long tid = Thread.CurrentId();
-        if (tid == 0) {
-            return 1;
-        }
-        return tid;
+        return tid == 0L ? 1L : tid;
     }
 
-    // 获取或设置当前线程的值。慢路径在锁内读写：valueFactory 回调也在锁内发生。
+    [NoInline]
+    private static void ThrowDisposed() {
+        throw new ObjectDisposedException("ThreadLocal");
+    }
+
+    // 获取或设置当前线程的值。
     public T Value {
+        [AlwaysInline]
         get {
             int slot = ThreadLocalSlot.Current();
-            if (slot > 0 && !this.disposed && this.filled[slot]) {
-                return this.slots[slot];
+            if (slot > 0 && !this.disposed && ZanCoreRt.ArrAt<int>(this.filled, slot) != 0) {
+                return ZanCoreRt.ArrAt<T>(this.slots, slot);
             }
             return this.GetSlow(slot);
         }
+        [AlwaysInline]
         set {
-            long tid = CurrentThreadId();
             int slot = ThreadLocalSlot.Current();
-            lock (this) {
-                if (this.disposed || this.values == null) {
-                    throw new ObjectDisposedException("ThreadLocal");
-                }
-                this.values[tid] = value;
-                if (slot > 0) {
-                    this.slots[slot] = value;
-                    this.filled[slot] = true;
-                }
+            if (slot > 0 && !this.disposed) {
+                ZanCoreRt.ArrSet<T>(this.slots, slot, value);
+                Atomic.Store(ref ZanCoreRt.ArrRef<int>(this.filled, slot), 1, MemoryOrder.Release);
+                return;
             }
+            this.SetValueSlow(slot, value);
         }
     }
 
-    // 锁与异常清理留在快路径之外：内联进调用方会让每次命中都背上保存寄存器与 EH 缓存的开销。
     [NoInline]
-    private T GetSlow(int slot) {
+    private void SetValueSlow(int slot, T value) {
+        if (this.disposed) {
+            ThreadLocal<T>.ThrowDisposed();
+        }
+        if (slot > 0) {
+            ZanCoreRt.ArrSet<T>(this.slots, slot, value);
+            Atomic.Store(ref ZanCoreRt.ArrRef<int>(this.filled, slot), 1, MemoryOrder.Release);
+            return;
+        }
         long tid = CurrentThreadId();
         lock (this) {
-            if (this.disposed || this.values == null) {
-                throw new ObjectDisposedException("ThreadLocal");
+            if (this.disposed) {
+                ThreadLocal<T>.ThrowDisposed();
+            }
+            if (this.values == null) {
+                this.values = new Dict<long, T>();
+            }
+            this.values[tid] = value;
+        }
+    }
+
+    [NoInline]
+    private T GetSlow(int slot) {
+        if (this.disposed) {
+            ThreadLocal<T>.ThrowDisposed();
+        }
+        if (slot > 0) {
+            if (ZanCoreRt.ArrAt<int>(this.filled, slot) != 0) {
+                return ZanCoreRt.ArrAt<T>(this.slots, slot);
+            }
+            Func<T> fn = this.valueFactory;
+            if (fn == null) {
+                return this.defaultVal;
+            }
+            T created = fn();
+            if (this.disposed) {
+                ThreadLocal<T>.ThrowDisposed();
+            }
+            ZanCoreRt.ArrSet<T>(this.slots, slot, created);
+            Atomic.Store(ref ZanCoreRt.ArrRef<int>(this.filled, slot), 1, MemoryOrder.Release);
+            return created;
+        }
+        long tid = CurrentThreadId();
+        lock (this) {
+            if (this.disposed) {
+                ThreadLocal<T>.ThrowDisposed();
+            }
+            if (this.values == null) {
+                if (this.valueFactory == null) {
+                    return this.defaultVal;
+                }
+                this.values = new Dict<long, T>();
             }
             T val;
             if (!this.values.TryGetValue(tid, out val)) {
@@ -88,23 +133,30 @@ public class ThreadLocal<T> : IDisposable {
                 val = this.valueFactory();
                 this.values[tid] = val;
             }
-            if (slot > 0) {
-                this.slots[slot] = val;
-                this.filled[slot] = true;
-            }
             return val;
         }
     }
 
-    // 当前线程是否已初始化值
+    [NoInline]
+    private bool IsValueCreatedSlow() {
+        long tid = CurrentThreadId();
+        lock (this) {
+            if (this.disposed || this.values == null) { return false; }
+            T val;
+            return this.values.TryGetValue(tid, out val);
+        }
+    }
+
+    // 当前线程是否已初始化值：槽位范围内直接走无锁线程私有槽读取，超界线程退回字典锁路径。
     public bool IsValueCreated {
+        [AlwaysInline]
         get {
-            long tid = CurrentThreadId();
-            lock (this) {
-                if (this.disposed || this.values == null) { return false; }
-                T val;
-                return this.values.TryGetValue(tid, out val);
+            if (this.disposed) { return false; }
+            int slot = ThreadLocalSlot.Current();
+            if (slot > 0) {
+                return ZanCoreRt.ArrAt<int>(this.filled, slot) != 0;
             }
+            return this.IsValueCreatedSlow();
         }
     }
 
@@ -112,8 +164,17 @@ public class ThreadLocal<T> : IDisposable {
     public List<T> Values {
         get {
             lock (this) {
-                if (this.disposed || this.values == null) { return new List<T>(); }
-                return this.values.Values;
+                if (this.disposed) { return new List<T>(); }
+                List<T> res = new List<T>();
+                for (int s = 1; s < ThreadLocalSlot.Capacity; s = s + 1) {
+                    if (Atomic.Load(ref ZanCoreRt.ArrRef<int>(this.filled, s), MemoryOrder.Acquire) != 0) {
+                        res.Add(ZanCoreRt.ArrAt<T>(this.slots, s));
+                    }
+                }
+                if (this.values != null) {
+                    res.AddRange(this.values.Values);
+                }
+                return res;
             }
         }
     }
@@ -122,12 +183,16 @@ public class ThreadLocal<T> : IDisposable {
         lock (this) {
             if (this.disposed) { return; }
             this.disposed = true;
+            for (int s = 1; s < ThreadLocalSlot.Capacity; s = s + 1) {
+                if (Atomic.Load(ref ZanCoreRt.ArrRef<int>(this.filled, s), MemoryOrder.Acquire) != 0) {
+                    ZanCoreRt.ArrSet<T>(this.slots, s, this.defaultVal);
+                    Atomic.Store(ref ZanCoreRt.ArrRef<int>(this.filled, s), 0, MemoryOrder.Release);
+                }
+            }
             if (this.values != null) {
                 this.values.Clear();
                 this.values = null;
             }
-            // 槽表不在这里清：其他线程可能正读自己的槽（读后再 retain），清空会与之竞争。
-            // 快路径先查 disposed；槽里的值随实例释放一起释放。
             this.valueFactory = null;
             this.initialized = false;
         }
@@ -143,16 +208,21 @@ internal static class ThreadLocalSlot {
     [ThreadStatic]
     private static int t_slot;
 
-    public static int Current() {
-        int s = ThreadLocalSlot.t_slot;
-        if (s != 0) { return s; }
+    [NoInline]
+    private static int AssignSlow() {
         if (Atomic.Load(ref ThreadLocalSlot.s_next, MemoryOrder.Relaxed) >= ThreadLocalSlot.Capacity) {
             ThreadLocalSlot.t_slot = -1;
             return -1;
         }
         int n = Atomic.FetchAdd(ref ThreadLocalSlot.s_next, 1, MemoryOrder.Relaxed) + 1;
-        s = (n > 0 && n < ThreadLocalSlot.Capacity) ? n : -1;
+        int s = (n > 0 && n < ThreadLocalSlot.Capacity) ? n : -1;
         ThreadLocalSlot.t_slot = s;
         return s;
+    }
+
+    [AlwaysInline]
+    public static int Current() {
+        int s = ThreadLocalSlot.t_slot;
+        return s != 0 ? s : ThreadLocalSlot.AssignSlow();
     }
 }

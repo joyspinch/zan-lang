@@ -56,8 +56,17 @@ static class ZanInflate {
     [DllImport("crt", EntryPoint = "memset")]
     static extern nint CMemset(nint dst, int c, ulong n);
 
-    // ---- Bitstream helpers ----
+    // ---- Bitstream helpers (64-bit unaligned bulk refill when >= 8 bytes remain) ----
     static bool FillBits(ref InfState st, int need) {
+        if (st.BitCnt >= need) return true;
+        if (st.SrcPos + 8UL <= st.SrcLen) {
+            ulong word = NativeMemory.ReadUnaligned<ulong>(st.Src + (nint)st.SrcPos);
+            st.BitBuf |= word << st.BitCnt;
+            int adv = (63 - st.BitCnt) >> 3;
+            st.SrcPos = st.SrcPos + (ulong)adv;
+            st.BitCnt += adv << 3;
+            if (st.BitCnt >= need) return true;
+        }
         while (st.BitCnt < need) {
             if (st.SrcPos >= st.SrcLen) return false;
             byte b = NativeMemory.AsRef<byte>(st.Src + (nint)st.SrcPos);
@@ -69,6 +78,15 @@ static class ZanInflate {
     }
 
     static void FillBitsRelaxed(ref InfState st, int want) {
+        if (st.BitCnt >= want) return;
+        if (st.SrcPos + 8UL <= st.SrcLen) {
+            ulong word = NativeMemory.ReadUnaligned<ulong>(st.Src + (nint)st.SrcPos);
+            st.BitBuf |= word << st.BitCnt;
+            int adv = (63 - st.BitCnt) >> 3;
+            st.SrcPos = st.SrcPos + (ulong)adv;
+            st.BitCnt += adv << 3;
+            return;
+        }
         while (st.BitCnt < want && st.SrcPos < st.SrcLen) {
             byte b = NativeMemory.AsRef<byte>(st.Src + (nint)st.SrcPos);
             st.SrcPos = st.SrcPos + 1UL;
@@ -181,21 +199,7 @@ static class ZanInflate {
         return true;
     }
 
-    static int DecodeHuff(ref InfState st, ref InfHuff h) {
-        FillBitsRelaxed(ref st, 15);
-        if (st.BitCnt == 0) return -1;
-
-        nint fastPtr = NativeMemory.AddressOf(ref h.Fast);
-        uint peek = (uint)st.BitBuf & FAST_MASK;
-        uint entry = NativeMemory.AsRef<uint>(fastPtr + (nint)((long)peek * 4L));
-        int fastLen = (int)(entry & 15U);
-        if (fastLen != 0 && fastLen <= st.BitCnt) {
-            st.BitBuf >>= fastLen;
-            st.BitCnt -= fastLen;
-            return (int)(entry >> 4);
-        }
-
-        // Canonical slow path (codes 10..15 bits, or near EOF where BitCnt < 9)
+    static int DecodeHuffSlow(ref InfState st, ref InfHuff h) {
         nint countPtr = NativeMemory.AddressOf(ref h.Count);
         nint symPtr = NativeMemory.AddressOf(ref h.SymA);
         int code = 0;
@@ -221,106 +225,281 @@ static class ZanInflate {
         return -1;
     }
 
-    // ---- RFC 1951 Length & Distance tables ----
-    static int LenBase(int sym) {
-        int i = sym - 257;
-        if (i < 8) return 3 + i;
-        if (i == 8) return 11;
-        if (i == 9) return 13;
-        if (i == 10) return 15;
-        if (i == 11) return 17;
-        if (i == 12) return 19;
-        if (i == 13) return 23;
-        if (i == 14) return 27;
-        if (i == 15) return 31;
-        if (i == 16) return 35;
-        if (i == 17) return 43;
-        if (i == 18) return 51;
-        if (i == 19) return 59;
-        if (i == 20) return 67;
-        if (i == 21) return 83;
-        if (i == 22) return 99;
-        if (i == 23) return 115;
-        if (i == 24) return 131;
-        if (i == 25) return 163;
-        if (i == 26) return 195;
-        if (i == 27) return 227;
-        return 258;
+    static int DecodeHuff(ref InfState st, ref InfHuff h) {
+        FillBitsRelaxed(ref st, 15);
+        if (st.BitCnt == 0) return -1;
+
+        nint fastPtr = NativeMemory.AddressOf(ref h.Fast);
+        uint peek = (uint)st.BitBuf & FAST_MASK;
+        uint entry = NativeMemory.At<uint>(fastPtr, (long)peek);
+        int fastLen = (int)(entry & 15U);
+        if (fastLen != 0 && fastLen <= st.BitCnt) {
+            st.BitBuf >>= fastLen;
+            st.BitCnt -= fastLen;
+            return (int)(entry >> 4);
+        }
+
+        return DecodeHuffSlow(ref st, ref h);
     }
 
+    // ---- RFC 1951 Length & Distance closed-form tables (branch-minimal) ----
+    [AlwaysInline]
     static int LenExtra(int sym) {
         int i = sym - 257;
         if (i < 8 || i == 28) return 0;
         return (i - 4) >> 2;
     }
 
-    static int DistBase(int sym) {
-        if (sym == 0) return 1;
-        if (sym == 1) return 2;
-        if (sym == 2) return 3;
-        if (sym == 3) return 4;
-        if (sym == 4) return 5;
-        if (sym == 5) return 7;
-        if (sym == 6) return 9;
-        if (sym == 7) return 13;
-        if (sym == 8) return 17;
-        if (sym == 9) return 25;
-        if (sym == 10) return 33;
-        if (sym == 11) return 49;
-        if (sym == 12) return 65;
-        if (sym == 13) return 97;
-        if (sym == 14) return 129;
-        if (sym == 15) return 193;
-        if (sym == 16) return 257;
-        if (sym == 17) return 385;
-        if (sym == 18) return 513;
-        if (sym == 19) return 769;
-        if (sym == 20) return 1025;
-        if (sym == 21) return 1537;
-        if (sym == 22) return 2049;
-        if (sym == 23) return 3073;
-        if (sym == 24) return 4097;
-        if (sym == 25) return 6145;
-        if (sym == 26) return 8193;
-        if (sym == 27) return 12289;
-        if (sym == 28) return 16385;
-        return 24577;
+    [AlwaysInline]
+    static int LenBaseWithExtra(int sym, int lex) {
+        int i = sym - 257;
+        if (i < 8) return 3 + i;
+        if (i == 28) return 258;
+        return 3 + ((4 + (i & 3)) << lex);
     }
 
+    [AlwaysInline]
     static int DistExtra(int sym) {
         if (sym < 4) return 0;
         return (sym - 2) >> 1;
     }
 
+    [AlwaysInline]
+    static int DistBaseWithExtra(int sym, int dex) {
+        if (sym < 4) return 1 + sym;
+        return 1 + ((2 + (sym & 1)) << dex);
+    }
+
     static int ClOrder(int i) {
-        if (i == 0) return 16;
-        if (i == 1) return 17;
-        if (i == 2) return 18;
-        if (i == 3) return 0;
-        if (i == 4) return 8;
-        if (i == 5) return 7;
-        if (i == 6) return 9;
-        if (i == 7) return 6;
-        if (i == 8) return 10;
-        if (i == 9) return 5;
-        if (i == 10) return 11;
-        if (i == 11) return 4;
-        if (i == 12) return 12;
-        if (i == 13) return 3;
-        if (i == 14) return 13;
-        if (i == 15) return 2;
-        if (i == 16) return 14;
-        if (i == 17) return 1;
-        return 15;
+        // Packed 19 x 8-bit permutation: 16,17,18,0,8,7,9,6 | 10,5,11,4,12,3,13,2 | 14,1,15
+        if (i < 8) {
+            return (int)((0x0609070800121110UL >> (i << 3)) & 0xFFUL);
+        }
+        if (i < 16) {
+            return (int)((0x020D030C040B050AUL >> ((i - 8) << 3)) & 0xFFUL);
+        }
+        return (int)((0x0F010EUL >> ((i - 16) << 3)) & 0xFFUL);
+    }
+
+    [AlwaysInline]
+    static void CopyMatchBytes(nint dstBase, nint srcBase, ulong dist, ulong matchLen, ulong remCap) {
+        if (dist == 1UL) {
+            byte rle = NativeMemory.AsRef<byte>(srcBase);
+            if (matchLen <= 16UL && remCap >= 16UL) {
+                ulong pat = (ulong)rle * 0x0101010101010101UL;
+                NativeMemory.WriteUnaligned<ulong>(dstBase, pat);
+                if (matchLen > 8UL) {
+                    NativeMemory.WriteUnaligned<ulong>(dstBase + (nint)8, pat);
+                }
+                return;
+            }
+            CMemset(dstBase, (int)rle, matchLen);
+            return;
+        }
+        if (dist >= 8UL) {
+            if (matchLen <= 16UL && remCap >= 16UL) {
+                NativeMemory.WriteUnaligned<ulong>(dstBase, NativeMemory.ReadUnaligned<ulong>(srcBase));
+                if (matchLen > 8UL) {
+                    NativeMemory.WriteUnaligned<ulong>(dstBase + (nint)8, NativeMemory.ReadUnaligned<ulong>(srcBase + (nint)8));
+                }
+                return;
+            }
+            if (dist >= matchLen && matchLen >= 32UL) {
+                CMemcpy(dstBase, srcBase, matchLen);
+                return;
+            }
+            ulong k = 0UL;
+            while (k + 8UL <= matchLen) {
+                NativeMemory.WriteUnaligned<ulong>(dstBase + (nint)k, NativeMemory.ReadUnaligned<ulong>(srcBase + (nint)k));
+                k += 8UL;
+            }
+            while (k < matchLen) {
+                NativeMemory.AsRef<byte>(dstBase + (nint)k) = NativeMemory.AsRef<byte>(srcBase + (nint)k);
+                k += 1UL;
+            }
+            return;
+        }
+        if (dist == 4UL) {
+            uint pat4 = NativeMemory.ReadUnaligned<uint>(srcBase);
+            ulong pat8 = (ulong)pat4 | ((ulong)pat4 << 32);
+            ulong k = 0UL;
+            while (k + 8UL <= matchLen) {
+                NativeMemory.WriteUnaligned<ulong>(dstBase + (nint)k, pat8);
+                k += 8UL;
+            }
+            while (k < matchLen) {
+                NativeMemory.AsRef<byte>(dstBase + (nint)k) = NativeMemory.AsRef<byte>(srcBase + (nint)k);
+                k += 1UL;
+            }
+            return;
+        }
+        if (dist == 2UL) {
+            ushort pat2 = NativeMemory.ReadUnaligned<ushort>(srcBase);
+            ulong pat8 = (ulong)pat2 * 0x0001000100010001UL;
+            ulong k = 0UL;
+            while (k + 8UL <= matchLen) {
+                NativeMemory.WriteUnaligned<ulong>(dstBase + (nint)k, pat8);
+                k += 8UL;
+            }
+            while (k < matchLen) {
+                NativeMemory.AsRef<byte>(dstBase + (nint)k) = NativeMemory.AsRef<byte>(srcBase + (nint)k);
+                k += 1UL;
+            }
+            return;
+        }
+        for (ulong k = 0UL; k < matchLen; k++) {
+            NativeMemory.AsRef<byte>(dstBase + (nint)k) = NativeMemory.AsRef<byte>(srcBase + (nint)k);
+        }
     }
 
     static bool DecodeCodes(ref InfState st, ref InfHuff litHuff, ref InfHuff distHuff) {
+        nint srcPtr = st.Src;
+        ulong srcLen = st.SrcLen;
+        nint dstPtr = st.Dst;
+        ulong dstCap = st.DstCap;
+        nint litFast = NativeMemory.AddressOf(ref litHuff.Fast);
+        nint distFast = NativeMemory.AddressOf(ref distHuff.Fast);
+
+        // Register-resident fast inner loop when >= 16 input bytes and >= 264 output bytes remain.
+        if (srcLen >= 16UL && dstCap >= 264UL) {
+            ulong srcFastLim = srcLen - 16UL;
+            ulong dstFastLim = dstCap - 264UL;
+            ulong srcPos = st.SrcPos;
+            ulong dstPos = st.DstPos;
+            ulong bitBuf = st.BitBuf;
+            int bitCnt = st.BitCnt;
+
+            while (srcPos <= srcFastLim && dstPos <= dstFastLim) {
+                if (bitCnt < 32) {
+                    bitBuf |= NativeMemory.ReadUnaligned<ulong>(srcPtr + (nint)srcPos) << bitCnt;
+                    int adv = (63 - bitCnt) >> 3;
+                    srcPos += (ulong)adv;
+                    bitCnt += adv << 3;
+                }
+
+                uint entry = NativeMemory.At<uint>(litFast, (long)((uint)bitBuf & FAST_MASK));
+                int fl = (int)(entry & 15U);
+                int sym;
+                if (fl != 0) {
+                    bitBuf >>= fl;
+                    bitCnt -= fl;
+                    sym = (int)(entry >> 4);
+                    if (sym < 256) {
+                        NativeMemory.AsRef<byte>(dstPtr + (nint)dstPos) = (byte)sym;
+                        dstPos += 1UL;
+                        // Opportunistic second literal decode without reloading bitbuffer
+                        uint entry2 = NativeMemory.At<uint>(litFast, (long)((uint)bitBuf & FAST_MASK));
+                        int fl2 = (int)(entry2 & 15U);
+                        int sym2 = (int)(entry2 >> 4);
+                        if (fl2 != 0 && sym2 < 256 && fl2 <= bitCnt) {
+                            bitBuf >>= fl2;
+                            bitCnt -= fl2;
+                            NativeMemory.AsRef<byte>(dstPtr + (nint)dstPos) = (byte)sym2;
+                            dstPos += 1UL;
+                        }
+                        continue;
+                    }
+                } else {
+                    st.SrcPos = srcPos;
+                    st.DstPos = dstPos;
+                    st.BitBuf = bitBuf;
+                    st.BitCnt = bitCnt;
+                    sym = DecodeHuffSlow(ref st, ref litHuff);
+                    if (sym < 0) return false;
+                    srcPos = st.SrcPos;
+                    bitBuf = st.BitBuf;
+                    bitCnt = st.BitCnt;
+                    if (sym < 256) {
+                        NativeMemory.AsRef<byte>(dstPtr + (nint)dstPos) = (byte)sym;
+                        dstPos += 1UL;
+                        continue;
+                    }
+                }
+
+                if (sym == 256) {
+                    st.SrcPos = srcPos;
+                    st.DstPos = dstPos;
+                    st.BitBuf = bitBuf;
+                    st.BitCnt = bitCnt;
+                    return true;
+                }
+                if (sym > 285) return false;
+
+                if (bitCnt < 32 && srcPos + 8UL <= srcLen) {
+                    bitBuf |= NativeMemory.ReadUnaligned<ulong>(srcPtr + (nint)srcPos) << bitCnt;
+                    int adv2 = (63 - bitCnt) >> 3;
+                    srcPos += (ulong)adv2;
+                    bitCnt += adv2 << 3;
+                }
+
+                int lex = LenExtra(sym);
+                int extra = 0;
+                if (lex > 0) {
+                    extra = (int)((uint)bitBuf & ((1U << lex) - 1U));
+                    bitBuf >>= lex;
+                    bitCnt -= lex;
+                }
+                ulong matchLen = (ulong)(LenBaseWithExtra(sym, lex) + extra);
+
+                uint dentry = NativeMemory.At<uint>(distFast, (long)((uint)bitBuf & FAST_MASK));
+                int dfl = (int)(dentry & 15U);
+                int dsym;
+                if (dfl != 0 && dfl <= bitCnt) {
+                    bitBuf >>= dfl;
+                    bitCnt -= dfl;
+                    dsym = (int)(dentry >> 4);
+                } else {
+                    st.SrcPos = srcPos;
+                    st.DstPos = dstPos;
+                    st.BitBuf = bitBuf;
+                    st.BitCnt = bitCnt;
+                    dsym = DecodeHuffSlow(ref st, ref distHuff);
+                    if (dsym < 0) return false;
+                    srcPos = st.SrcPos;
+                    bitBuf = st.BitBuf;
+                    bitCnt = st.BitCnt;
+                }
+                if (dsym > 29) return false;
+
+                int dex = DistExtra(dsym);
+                int dextra = 0;
+                if (dex > 0) {
+                    if (bitCnt < dex) {
+                        st.SrcPos = srcPos;
+                        st.BitBuf = bitBuf;
+                        st.BitCnt = bitCnt;
+                        dextra = ReadBits(ref st, dex);
+                        if (dextra < 0) return false;
+                        srcPos = st.SrcPos;
+                        bitBuf = st.BitBuf;
+                        bitCnt = st.BitCnt;
+                    } else {
+                        dextra = (int)((uint)bitBuf & ((1U << dex) - 1U));
+                        bitBuf >>= dex;
+                        bitCnt -= dex;
+                    }
+                }
+                ulong dist = (ulong)(DistBaseWithExtra(dsym, dex) + dextra);
+                if (dist == 0UL || dist > dstPos) return false;
+
+                nint dstBase = dstPtr + (nint)dstPos;
+                CopyMatchBytes(dstBase, dstBase - (nint)dist, dist, matchLen, dstCap - dstPos);
+                dstPos += matchLen;
+            }
+
+            st.SrcPos = srcPos;
+            st.DstPos = dstPos;
+            st.BitBuf = bitBuf;
+            st.BitCnt = bitCnt;
+        }
+
+        // Exact tail / boundary loop
         for (;;) {
             int sym = DecodeHuff(ref st, ref litHuff);
             if (sym < 0) return false;
             if (sym < 256) {
-                if (st.DstPos >= st.DstCap) return false;
-                NativeMemory.AsRef<byte>(st.Dst + (nint)st.DstPos) = (byte)sym;
+                if (st.DstPos >= dstCap) return false;
+                NativeMemory.AsRef<byte>(dstPtr + (nint)st.DstPos) = (byte)sym;
                 st.DstPos = st.DstPos + 1UL;
                 continue;
             }
@@ -330,23 +509,21 @@ static class ZanInflate {
             int lex = LenExtra(sym);
             int extra = lex > 0 ? ReadBits(ref st, lex) : 0;
             if (extra < 0) return false;
-            ulong matchLen = (ulong)(LenBase(sym) + extra);
+            ulong matchLen = (ulong)(LenBaseWithExtra(sym, lex) + extra);
 
             int dsym = DecodeHuff(ref st, ref distHuff);
             if (dsym < 0 || dsym > 29) return false;
             int dex = DistExtra(dsym);
             int dextra = dex > 0 ? ReadBits(ref st, dex) : 0;
             if (dextra < 0) return false;
-            ulong dist = (ulong)(DistBase(dsym) + dextra);
+            ulong dist = (ulong)(DistBaseWithExtra(dsym, dex) + dextra);
 
             if (dist == 0UL || dist > st.DstPos) return false;
-            if (matchLen > st.DstCap - st.DstPos) return false;
+            ulong remCap = dstCap - st.DstPos;
+            if (matchLen > remCap) return false;
 
-            nint dstBase = st.Dst + (nint)st.DstPos;
-            nint srcBase = dstBase - (nint)dist;
-            for (ulong k = 0UL; k < matchLen; k++) {
-                NativeMemory.AsRef<byte>(dstBase + (nint)k) = NativeMemory.AsRef<byte>(srcBase + (nint)k);
-            }
+            nint dstBase = dstPtr + (nint)st.DstPos;
+            CopyMatchBytes(dstBase, dstBase - (nint)dist, dist, matchLen, remCap);
             st.DstPos = st.DstPos + matchLen;
         }
     }

@@ -1,0 +1,287 @@
+using System;
+using System.Collections.Generic;
+using System.Collections.Concurrent;
+using System.IO;
+using System.Interop;
+using System.Numerics;
+using System.Runtime.InteropServices;
+
+class PerfWave15Conformance {
+    [DllImport("crt", EntryPoint = "zan_embed_decode")]
+    static extern nint ZanEmbedDecode(nint payload, ulong len);
+
+    [DllImport("crt", EntryPoint = "free")]
+    static extern void CFree(nint p);
+
+    static void Check(string name, bool ok) {
+        if (!ok) {
+            Console.WriteLine("FAIL: " + name);
+        }
+    }
+
+    static string? MakeNullableStr(bool nonNull) {
+        return nonNull ? "AlphaBetaZ" : null;
+    }
+
+    static int[]? MakeNullableArr(bool nonNull) {
+        return nonNull ? new int[] { 10, 20, 30, 40 } : null;
+    }
+
+    static void TestNullableSeqIndex() {
+        string? s = MakeNullableStr(true);
+        if (s != null) {
+            Check("nullable str len", s.Length == 10);
+            Check("nullable str idx 0", (s[0] & 255) == 65);
+            Check("nullable str idx 5", (s[5] & 255) == 66);
+            Check("nullable str caret 1", (s[^1] & 255) == 90);
+        }
+        string? sNull = MakeNullableStr(false);
+        Check("nullable str null-cond len", (sNull?.Length ?? -1) == -1);
+
+        int[]? a = MakeNullableArr(true);
+        if (a != null) {
+            Check("nullable arr len", a.Length == 4);
+            Check("nullable arr idx 0", a[0] == 10);
+            Check("nullable arr caret 1", a[^1] == 40);
+            a[1] = 99;
+            a[^2] = 77;
+            Check("nullable arr write", a[1] == 99 && a[2] == 77);
+        }
+        Console.WriteLine("OK: nullable_seq_index");
+    }
+
+    static void TestCrcSlice16() {
+        byte[] kat = new byte[] { 49, 50, 51, 52, 53, 54, 55, 56, 57 };
+        Check("crc32 kat 123456789", Buffer.Crc32(kat, 0, 9) == 3421780262L);
+        Check("crc32c kat 123456789", Buffer.Crc32C(kat, 0, 9) == 3808858755L);
+        Check("crc32 empty", Buffer.Crc32(kat, 0, 0) == 0L);
+        Check("crc32c empty", Buffer.Crc32C(kat, 0, 0) == 0L);
+
+        byte[] big = new byte[259];
+        for (int i = 0; i < big.Length; i = i + 1) {
+            big[i] = (byte)((i * 73 + 19) & 255);
+        }
+        // Incremental split at unaligned boundary 3 + 16 + 37 + 203 == full 259
+        long full32 = Buffer.Crc32(big, 0, 259);
+        int c32 = (int)Buffer.Crc32Update(0, big, 0, 3);
+        c32 = (int)Buffer.Crc32Update(c32, big, 3, 16);
+        c32 = (int)Buffer.Crc32Update(c32, big, 19, 37);
+        long inc32 = Buffer.Crc32Update(c32, big, 56, 203);
+        Check("crc32 slice16 incremental", full32 == inc32);
+
+        long full32c = Buffer.Crc32C(big, 0, 259);
+        int c32c = (int)Buffer.Crc32CUpdate(-1, big, 0, 5);
+        c32c = (int)Buffer.Crc32CUpdate(c32c, big, 5, 33);
+        long inc32c = (Buffer.Crc32CUpdate(c32c, big, 38, 221) ^ 4294967295L) & 4294967295L;
+        Check("crc32c slice16 incremental", full32c == inc32c);
+        Console.WriteLine("OK: crc_slice16");
+    }
+
+    static void TestDeflateInflate() {
+        ulong flag = 0x4000000000000000UL;
+
+        // 1. Stored block (btype=0, bfinal=1): "Zan!" (4 bytes)
+        byte[] stored = new byte[] {
+            4, 0, 0, 0, 9, 0, 0, 0,
+            1, 4, 0, 251, 255, 90, 97, 110, 33
+        };
+        nint out0 = ZanEmbedDecode((nint)stored, (ulong)stored.Length | flag);
+        Check("inflate stored non-null", out0 != (nint)0);
+        if (out0 != (nint)0) {
+            Check("inflate stored content", NativeMemory.GetString(out0, 0, 4) == "Zan!");
+            CFree(out0);
+        }
+
+        // 2. Fixed-Huffman block (btype=1) with dist=1 RLE + dist=4 + dist=16 (64 bytes)
+        byte[] fixed64 = new byte[] {
+            64, 0, 0, 0, 29, 0, 0, 0,
+            115, 116, 68, 5, 17, 145, 81, 225, 200, 216, 192, 208, 200, 216, 196, 212,
+            204, 220, 194, 210, 209, 201, 217, 197, 213, 13, 157, 15, 0
+        };
+        nint out1 = ZanEmbedDecode((nint)fixed64, (ulong)fixed64.Length | flag);
+        Check("inflate fixed non-null", out1 != (nint)0);
+        if (out1 != (nint)0) {
+            string s1 = NativeMemory.GetString(out1, 0, 64);
+            Check("inflate fixed content", s1 == "AAAAAAAAAAAAAAAAXYZWXYZWXYZWXYZW0123456789ABCDEF0123456789ABCDEF");
+            CFree(out1);
+        }
+
+        // 3. Dynamic-Huffman block (btype=2, 649 bytes, exercises fast register inner loop)
+        byte[] dyn649 = new byte[] {
+            137, 2, 0, 0, 117, 0, 0, 0,
+            141, 208, 173, 10, 128, 48, 20, 64, 225, 238, 99, 220, 172, 176, 187, 255,
+            173, 27, 12, 54, 31, 65, 131, 44, 8, 234, 210, 240, 221, 5, 219, 96, 120,
+            111, 255, 194, 225, 20, 216, 87, 136, 162, 135, 43, 101, 136, 48, 45, 227,
+            60, 8, 1, 61, 28, 9, 226, 125, 230, 237, 233, 202, 71, 92, 77, 176, 65, 80,
+            215, 70, 54, 140, 196, 218, 168, 150, 241, 181, 209, 13, 163, 12, 157, 172,
+            37, 221, 172, 3, 221, 108, 44, 221, 108, 21, 221, 236, 56, 155, 25, 159, 61,
+            227, 115, 96, 124, 14, 140, 207, 40, 24, 163, 17, 25, 167, 17, 127, 87, 191
+        };
+        nint out2 = ZanEmbedDecode((nint)dyn649, (ulong)dyn649.Length | flag);
+        Check("inflate dynamic non-null", out2 != (nint)0);
+        if (out2 != (nint)0) {
+            string s2 = NativeMemory.GetString(out2, 0, 649);
+            Check("inflate dynamic head", s2.StartsWith("{\"id\":0,\"sku\":\"ITEM-00\",\"ok\":true}\n"));
+            Check("inflate dynamic tail", s2.EndsWith("{\"id\":119,\"sku\":\"ITEM-02\",\"ok\":true}\n"));
+            CFree(out2);
+        }
+
+        // 4. Corrupt stored block nlen must fail cleanly
+        byte[] badStored = new byte[] {
+            4, 0, 0, 0, 9, 0, 0, 0,
+            1, 4, 0, 250, 255, 90, 97, 110, 33
+        };
+        Check("inflate corrupt rejected", ZanEmbedDecode((nint)badStored, (ulong)badStored.Length | flag) == (nint)0);
+        Console.WriteLine("OK: deflate_inflate");
+    }
+
+    static void TestSqlInterpolation() {
+        SqlInterpolation q0 = $"SELECT 1";
+        Check("sql 0 params", q0.ParameterCount == 0 && q0.Sql == "SELECT 1");
+
+        string? nullText = null;
+        int uid = 42;
+        double score = 9.5;
+        bool active = true;
+        SqlInterpolation q4 = $"SELECT * FROM t WHERE a={nullText} AND b={uid} AND c={score} AND d={active}";
+        Check("sql 4 count", q4.ParameterCount == 4);
+        Check("sql 4 text", q4.Sql == "SELECT * FROM t WHERE a=@p0 AND b=@p1 AND c=@p2 AND d=@p3");
+        Check("sql 4 qmark", q4.FormatSql("?", -1) == "SELECT * FROM t WHERE a=? AND b=? AND c=? AND d=?");
+        Check("sql 4 $10", q4.FormatSql("$", 9) == "SELECT * FROM t WHERE a=$9 AND b=$10 AND c=$11 AND d=$12");
+        Check("sql 4 kinds", q4.GetParamKind(0) == SqlInterpolation.KindNull &&
+                             q4.GetParamKind(1) == SqlInterpolation.KindInt &&
+                             q4.GetParamKind(2) == SqlInterpolation.KindDouble &&
+                             q4.GetParamKind(3) == SqlInterpolation.KindInt);
+        Check("sql 4 vals", q4.GetParamText(0) == "" && q4.GetParamInt(1) == 42L &&
+                            q4.GetParamDouble(2) == 9.5 && q4.GetParamInt(3) == 1L);
+
+        // Spill > 4 parameters (8 params)
+        int p1 = 1, p2 = 2, p3 = 3, p4 = 4, p5 = 5, p6 = 6;
+        string p7 = "sev";
+        double p8 = 8.25;
+        SqlInterpolation q8 = $"INSERT INTO x VALUES ({p1},{p2},{p3},{p4},{p5},{p6},{p7},{p8})";
+        Check("sql 8 count", q8.ParameterCount == 8);
+        Check("sql 8 fmt", q8.Sql == "INSERT INTO x VALUES (@p0,@p1,@p2,@p3,@p4,@p5,@p6,@p7)");
+        Check("sql 8 extra vals", q8.GetParamInt(5) == 6L && q8.GetParamText(6) == "sev" && q8.GetParamDouble(7) == 8.25);
+        Check("sql oob safe", q8.GetParamKind(-1) == SqlInterpolation.KindNull && q8.GetParamInt(99) == 0L);
+        Console.WriteLine("OK: sql_interpolation");
+    }
+
+    static void TestConcurrentCollections() {
+        using (ConcurrentDictionary<string, int> cd = new ConcurrentDictionary<string, int>(8)) {
+            Check("cd empty", cd.IsEmpty() && cd.Count() == 0);
+            Check("cd tryadd 1", cd.TryAdd("k1", 10) && !cd.TryAdd("k1", 99));
+            Check("cd getoradd", cd.GetOrAdd("k1", 55) == 10 && cd.GetOrAdd("k2", 20) == 20);
+            cd["k3"] = 30;
+            int v;
+            Check("cd tryget", cd.TryGetValue("k3", out v) && v == 30 && cd.ContainsKey("k2"));
+            Check("cd keys vals", cd.Keys().Count == 3 && cd.Values().Count == 3);
+            int rem;
+            Check("cd tryremove", cd.TryRemove("k2", out rem) && rem == 20 && !cd.TryRemove("k2", out rem));
+            Check("cd count 2", cd.Count() == 2);
+            cd.Clear();
+            Check("cd clear", cd.IsEmpty());
+        }
+        using (ConcurrentQueue<int> cq = new ConcurrentQueue<int>()) {
+            for (int i = 0; i < 50; i = i + 1) { cq.Enqueue(i); }
+            int pk;
+            Check("cq peek", cq.TryPeek(out pk) && pk == 0 && cq.Count() == 50);
+            int sum = 0;
+            foreach (int x in cq) { sum = sum + x; }
+            Check("cq foreach snap", sum == 1225);
+            int dq;
+            int dqSum = 0;
+            while (cq.TryDequeue(out dq)) { dqSum = dqSum + dq; }
+            Check("cq dequeue all", dqSum == 1225 && cq.IsEmpty());
+        }
+        Console.WriteLine("OK: concurrent_collections");
+    }
+
+    static void TestStringView() {
+        StringView sv = StringView.FromString("  \tX-Request-Id: -2147483648 ; max=9223372036854775807 \r\n").Trim();
+        Check("sv starts ends", sv.StartsWith("X-") && sv.StartsWith("X-Request") && sv.EndsWith("7") && sv.EndsWith("07"));
+        int c = sv.IndexOf((byte)58);
+        int s = sv.IndexOf((byte)59, c + 1);
+        StringView k = sv.Slice(0, c).Trim();
+        StringView v1 = sv.Slice(c + 1, s - c - 1).Trim();
+        StringView v2 = sv.Slice(sv.IndexOf("max=") + 4).Trim();
+        Check("sv equals", k.Equals("X-Request-Id") && !k.Equals("X-Request-Ix"));
+        Check("sv i32 min", v1.ToInt32(0) == -2147483648);
+        Check("sv i64 max", v2.ToInt64(0L) == 9223372036854775807L);
+        Check("sv i32 fast", StringView.FromString("123456789").ToInt32(-1) == 123456789);
+        Check("sv i32 ovf", StringView.FromString("2147483648").ToInt32(-7) == -7);
+        Check("sv i64 min", StringView.FromString("-9223372036854775808").ToInt64(0L) == -9223372036854775807L - 1L);
+        Check("sv i64 ovf", StringView.FromString("-92233720368547758081").ToInt64(-9L) == -9L);
+        Console.WriteLine("OK: string_view");
+    }
+
+    static void TestStreamReaderWriter() {
+        using (MemoryStream ms = new MemoryStream(64)) {
+            StreamWriter sw = StreamWriter.Wrap(ms);
+            sw.SetNewLine("\r\n");
+            sw.WriteLine("alpha");
+            sw.WriteLine("");
+            sw.SetNewLine("\n");
+            sw.WriteLine("mid\rstripped");
+            // Cross 8192-byte chunk boundary
+            string chunk = "0123456789ABCDEF0123456789ABCDEF";
+            for (int i = 0; i < 300; i = i + 1) {
+                sw.WriteLine(chunk);
+            }
+            sw.Flush();
+            ms.SeekTo(0L);
+            StreamReader sr = StreamReader.Wrap(ms);
+            Check("sr line 1", sr.ReadLine() == "alpha");
+            Check("sr line 2 empty", sr.ReadLine() == "");
+            Check("sr line 3 interior cr", sr.ReadLine() == "midstripped");
+            int cnt = 0;
+            while (true) {
+                string? l = sr.ReadLine();
+                if (l == null) { break; }
+                if (l == chunk) { cnt = cnt + 1; }
+            }
+            Check("sr 300 lines across chunks", cnt == 300);
+        }
+        Console.WriteLine("OK: stream_reader_writer");
+    }
+
+    static void TestNoiseAndBitConverter() {
+        Noise n = new Noise(42L);
+        // Check exact integer & negative fractional coordinates (FastFloor boundary points)
+        double a = n.Perlin2D(-1.0, 0.0);
+        double b = n.Perlin2D(-1.0001, -0.0001);
+        double c = n.Value3D(-2.5, 0.0, 3.75);
+        double d = n.Perlin3D(-0.5, -1.5, 2.25);
+        double e = n.Fbm2D(-3.25, 4.5, 4, 0.5, 2.0);
+        double f = n.Ridged2D(1.25, -2.75, 3, 0.5, 2.0);
+        Check("noise range", a >= -1.0 && a <= 1.0 && b >= -1.0 && b <= 1.0 &&
+                             c >= -1.0 && c <= 1.0 && d >= -1.0 && d <= 1.0 &&
+                             e >= -1.0 && e <= 1.0 && f >= 0.0 && f <= 1.0);
+
+        byte[] raw = new byte[24];
+        Span<byte> sp = raw.AsSpan();
+        BitConverter.TryWriteBytes(sp.Slice(0, 2), (short)-12345);
+        BitConverter.TryWriteBytes(sp.Slice(2, 4), -2023406815);
+        BitConverter.TryWriteBytes(sp.Slice(6, 8), -81985529216486896L);
+        BitConverter.TryWriteBytes(sp.Slice(14, 8), -3.125);
+        Check("bc i16", BitConverter.ToInt16(raw, 0) == (short)-12345);
+        Check("bc i32", BitConverter.ToInt32(raw, 2) == -2023406815);
+        Check("bc i64", BitConverter.ToInt64(raw, 6) == -81985529216486896L);
+        Check("bc f64", BitConverter.ToDouble(raw, 14) == -3.125);
+        byte[] h = new byte[] { 0x00, 0x0A, 0xFF, 0x9C };
+        Check("bc hex", BitConverter.ToString(h) == "00-0A-FF-9C" && BitConverter.ToString(h, 1, 2) == "0A-FF");
+        Console.WriteLine("OK: noise_bitconverter");
+    }
+
+    static int Main() {
+        TestNullableSeqIndex();
+        TestCrcSlice16();
+        TestDeflateInflate();
+        TestSqlInterpolation();
+        TestConcurrentCollections();
+        TestStringView();
+        TestStreamReaderWriter();
+        TestNoiseAndBitConverter();
+        return 0;
+    }
+}

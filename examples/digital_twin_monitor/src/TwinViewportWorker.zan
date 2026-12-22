@@ -1,0 +1,197 @@
+using System;
+using System.Numerics;
+using System.Threading;
+using Zan.Gui;
+using Zan.Modeling.Characters;
+using Zan.Modeling.Factory;
+using Zan.Modeling.Preview;
+using Zan.Modeling.Scene;
+
+namespace DigitalTwinMonitor;
+
+public sealed class TwinRenderRequest {
+    public int Generation;
+    public int Width;
+    public int Height;
+    public float YawDeg;
+    public float PitchDeg;
+    public float FovDeg;
+    public Vector3 FocusCenter;
+    public float FocusRadius;
+    public bool InteractiveFast;
+    public bool DarkBackdrop = true;
+    public int CraneBridgeZCm;
+    public int CraneTrolleyXCm;
+    public string HighlightSemanticId = "";
+    public string TelemetrySpec = "";
+}
+
+public delegate void TwinFrameReadyFn(int generation, int width, int height, int[] argb, bool interactiveFast, int elapsedMs);
+
+// Dedicated asynchronous 3D PBR rendering worker with its own isolated SceneBuilder instance.
+// Keeps UI thread event handling strictly < 1 ms while coalescing rapid mouse orbit / slider drags
+// onto Apple Metal GPU (1x interactive drag + 2x2 SSAA HQ settling refinement).
+[ThreadSafe]
+public sealed class TwinViewportWorker {
+    private object syncLock = new object();
+    private TwinRenderRequest pendingReq = null;
+    private int latestSubmittedGen = 0;
+    private int latestCompletedGen = 0;
+    private int stopping = 0;
+    private Semaphore wakeSem;
+    private Semaphore doneSem;
+    private bool started = false;
+    private weak App hostApp;
+    private TwinFrameReadyFn onFrameReady;
+
+    public void Start(App app, TwinFrameReadyFn callback) {
+        if (this.started) { return; }
+        this.hostApp = app;
+        this.onFrameReady = callback;
+        this.stopping = 0;
+        this.wakeSem = new Semaphore(0, 2147483647);
+        this.doneSem = new Semaphore(0, 1);
+        this.started = Thread.Start(this.WorkerLoop);
+        if (!this.started) {
+            this.wakeSem.Dispose();
+            this.doneSem.Dispose();
+            this.wakeSem = null;
+            this.doneSem = null;
+        }
+    }
+
+    public int Submit(TwinRenderRequest req) {
+        if (req == null) { return this.latestSubmittedGen; }
+        int gen = 0;
+        lock (this.syncLock) {
+            this.latestSubmittedGen = this.latestSubmittedGen + 1;
+            gen = this.latestSubmittedGen;
+            req.Generation = gen;
+            this.pendingReq = req;
+        }
+        if (this.started && this.wakeSem != null) {
+            this.wakeSem.Release();
+        }
+        return gen;
+    }
+
+    public bool IsIdle() {
+        lock (this.syncLock) {
+            return this.pendingReq == null && this.latestCompletedGen >= this.latestSubmittedGen;
+        }
+    }
+
+    public void WaitForIdle(App app, int timeoutMs) {
+        long deadline = Stopwatch.GetMilliseconds() + (long)Math.Max(50, timeoutMs);
+        while (Stopwatch.GetMilliseconds() < deadline) {
+            if (app != null) { app.DrainPosts(); }
+            if (this.IsIdle()) {
+                if (app != null) { app.DrainPosts(); }
+                return;
+            }
+            Thread.Sleep(5);
+        }
+        if (app != null) { app.DrainPosts(); }
+    }
+
+    public void Stop() {
+        if (!this.started) {
+            GpuPbrSceneRenderer.DisposePersistentCache();
+            MorphableWardrobe.DisposePersistentCache();
+            return;
+        }
+        if (Atomic.Exchange(ref this.stopping, 1, MemoryOrder.AcqRel) != 0) { return; }
+        lock (this.syncLock) {
+            this.pendingReq = null;
+        }
+        if (this.wakeSem != null) { this.wakeSem.Release(); }
+        if (this.doneSem != null) { this.doneSem.WaitOne(); }
+        if (this.wakeSem != null) { this.wakeSem.Dispose(); this.wakeSem = null; }
+        if (this.doneSem != null) { this.doneSem.Dispose(); this.doneSem = null; }
+        this.onFrameReady = null;
+        this.hostApp = null;
+        this.started = false;
+    }
+
+    private void WorkerLoop() {
+        SceneBuilder workerScene = null;
+        try {
+            GpuPbrSceneRenderer.SetPersistentCache(true);
+            MorphableWardrobe.SetPersistentCache(true);
+            workerScene = FactoryTwinBuilder.BuildSmartFactoryDemo(false);
+            TwinTelemetryState.AttachSelectionReticle(workerScene);
+            TwinTelemetryState reticleHelper = new TwinTelemetryState();
+            string appliedSpec = "";
+
+            while (Atomic.Load(ref this.stopping, MemoryOrder.Acquire) == 0) {
+                this.wakeSem.WaitOne();
+                if (Atomic.Load(ref this.stopping, MemoryOrder.Acquire) != 0) { break; }
+
+                TwinRenderRequest job = null;
+                lock (this.syncLock) {
+                    job = this.pendingReq;
+                    this.pendingReq = null;
+                }
+                if (job == null) { continue; }
+
+                long t0 = Stopwatch.GetMilliseconds();
+                if (job.TelemetrySpec != null && job.TelemetrySpec != "" && job.TelemetrySpec != appliedSpec) {
+                    workerScene.ApplyTelemetry(job.TelemetrySpec);
+                    appliedSpec = job.TelemetrySpec;
+                }
+                reticleHelper.CraneBridgeZCm = job.CraneBridgeZCm;
+                reticleHelper.CraneTrolleyXCm = job.CraneTrolleyXCm;
+                reticleHelper.SyncSelectionReticle(workerScene, job.HighlightSemanticId);
+
+                ModelViewOptions opt = new ModelViewOptions();
+                opt.Width = Math.Clamp(job.Width, 64, 1920);
+                opt.Height = Math.Clamp(job.Height, 64, 1280);
+                opt.YawDeg = job.YawDeg;
+                opt.PitchDeg = job.PitchDeg;
+                opt.FovDegrees = job.FovDeg;
+                opt.Perspective = true;
+                opt.FrameFill = 0.88f;
+                opt.HasFocus = true;
+                opt.FocusCenter = job.FocusCenter;
+                opt.FocusRadius = job.FocusRadius;
+                opt.CastShadows = true;
+                opt.ContactShadow = !job.InteractiveFast;
+                opt.DarkStudioBackdrop = job.DarkBackdrop;
+                opt.SkyGradient = !job.DarkBackdrop;
+                opt.InteractiveFast = job.InteractiveFast;
+                opt.HighlightSemanticId = job.HighlightSemanticId != null ? job.HighlightSemanticId : "";
+
+                int[] pixels = GpuPbrSceneRenderer.RenderSceneArgb(workerScene, opt, null);
+                int dtMs = (int)Math.Max(1L, Stopwatch.GetMilliseconds() - t0);
+
+                int gen = job.Generation;
+                int w = opt.Width;
+                int h = opt.Height;
+                bool fast = job.InteractiveFast;
+
+                if (Atomic.Load(ref this.stopping, MemoryOrder.Acquire) != 0) { break; }
+                App targetApp = this.hostApp;
+                TwinFrameReadyFn cb = this.onFrameReady;
+                if (targetApp != null && cb != null && pixels != null) {
+                    targetApp.Post(() => {
+                        if (Atomic.Load(ref this.stopping, MemoryOrder.Acquire) == 0) {
+                            cb(gen, w, h, pixels, fast, dtMs);
+                        }
+                    });
+                }
+                lock (this.syncLock) {
+                    if (gen > this.latestCompletedGen) {
+                        this.latestCompletedGen = gen;
+                    }
+                }
+            }
+        } catch (Exception ex) {
+            Console.ErrorWriteLine("TwinViewportWorker error: " + ex.Message);
+        } finally {
+            workerScene = null;
+            GpuPbrSceneRenderer.DisposePersistentCache();
+            MorphableWardrobe.DisposePersistentCache();
+            if (this.doneSem != null) { this.doneSem.Release(); }
+        }
+    }
+}

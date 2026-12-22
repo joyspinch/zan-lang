@@ -11,18 +11,48 @@ public static class HwPixel {
     // Bit-exact rounded division by 255 for all x in [0, 65025]:
     // ((x + 128) + ((x + 128) >> 8)) >> 8 == (x + 127) / 255.
     // Matches both the SSE2/AVX2 and scalar paths of src/accel_c/hw/rt_hw_pixel.c.
+    [AlwaysInline]
     [NoAlloc]
     static uint Div255Round(uint x) {
         uint t = x + 128U;
         return (t + (t >> 8)) >> 8;
     }
 
+    [AlwaysInline]
     [NoAlloc]
     static uint BilerpCh(uint c00, uint c01, uint c10, uint c11,
                          uint wx, uint invWx, uint wy, uint invWy) {
         uint top = (c00 * invWx + c01 * wx + 128U) >> 8;
         uint bot = (c10 * invWx + c11 * wx + 128U) >> 8;
         return (top * invWy + bot * wy + 128U) >> 8;
+    }
+
+    // Bit-exact 2-channel SWAR source-over blend for a single translucent pixel (0 < sa < 255).
+    // High/low 16-bit lanes hold (R, B) and (A, G) with max intermediate 255*255 + 128 + 254 = 65407 < 65536.
+    [AlwaysInline]
+    [NoAlloc]
+    static uint BlendTranslucent(uint sp, uint dp, uint sa) {
+        uint invA = 255U - sa;
+        uint rb = (sp & 0x00FF00FFU) * sa + (dp & 0x00FF00FFU) * invA + 0x00800080U;
+        rb = ((rb + ((rb >> 8) & 0x00FF00FFU)) >> 8) & 0x00FF00FFU;
+
+        uint sg = (sp >> 8) & 0xFFU;
+        uint ag = ((dp >> 8) & 0x00FF00FFU) * invA + (sg * sa) + 0x00800080U;
+        ag = ((ag + ((ag >> 8) & 0x00FF00FFU)) & 0xFF00FF00U) + (sa << 24);
+        return ag | rb;
+    }
+
+    [AlwaysInline]
+    [NoAlloc]
+    static uint PremulOne(uint p) {
+        uint a = p >> 24;
+        if (a == 0U) return 0U;
+        if (a == 255U) return p;
+        uint rb = (p & 0x00FF00FFU) * a + 0x00800080U;
+        rb = ((rb + ((rb >> 8) & 0x00FF00FFU)) >> 8) & 0x00FF00FFU;
+        uint g = ((p >> 8) & 0xFFU) * a + 128U;
+        g = ((g + (g >> 8)) >> 8) << 8;
+        return (a << 24) | rb | g;
     }
 
     // ---- Source-over alpha blend (straight-alpha source over destination) ----
@@ -32,29 +62,43 @@ public static class HwPixel {
     public static void PixelBlendOver(nint dst, nint src, long count) {
         if (count <= 0L || dst == (nint)0 || src == (nint)0) return;
 
-        for (long i = 0L; i < count; i++) {
-            long off = i * 4L;
-            uint sp = NativeMemory.ReadUnaligned<uint>(src + (nint)off);
-            uint dp = NativeMemory.ReadUnaligned<uint>(dst + (nint)off);
+        long i = 0L;
+        while (i + 2L <= count) {
+            nint off = (nint)(i * 4L);
+            ulong sp01 = NativeMemory.ReadUnaligned<ulong>(src + off);
+            ulong aMask = sp01 & 0xFF000000FF000000UL;
+            if (aMask != 0UL) {
+                if (aMask == 0xFF000000FF000000UL) {
+                    NativeMemory.WriteUnaligned<ulong>(dst + off, sp01);
+                } else {
+                    ulong dp01 = NativeMemory.ReadUnaligned<ulong>(dst + off);
+                    uint sp0 = (uint)sp01;
+                    uint dp0 = (uint)dp01;
+                    uint sa0 = sp0 >> 24;
+                    uint out0 = sa0 == 0U ? dp0 : (sa0 == 255U ? sp0 : BlendTranslucent(sp0, dp0, sa0));
 
-            uint sa = (sp >> 24) & 0xFFU;
-            uint da = (dp >> 24) & 0xFFU;
-            uint invA = 255U - sa;
+                    uint sp1 = (uint)(sp01 >> 32);
+                    uint dp1 = (uint)(dp01 >> 32);
+                    uint sa1 = sp1 >> 24;
+                    uint out1 = sa1 == 0U ? dp1 : (sa1 == 255U ? sp1 : BlendTranslucent(sp1, dp1, sa1));
 
-            uint outA = sa + Div255Round(da * invA);
-            uint sr = (sp >> 16) & 0xFFU;
-            uint dr = (dp >> 16) & 0xFFU;
-            uint sg = (sp >> 8) & 0xFFU;
-            uint dg = (dp >> 8) & 0xFFU;
-            uint sb = sp & 0xFFU;
-            uint db = dp & 0xFFU;
-
-            uint outR = Div255Round(sr * sa + dr * invA);
-            uint outG = Div255Round(sg * sa + dg * invA);
-            uint outB = Div255Round(sb * sa + db * invA);
-
-            uint outp = (outA << 24) | (outR << 16) | (outG << 8) | outB;
-            NativeMemory.WriteUnaligned<uint>(dst + (nint)off, outp);
+                    NativeMemory.WriteUnaligned<ulong>(dst + off, (ulong)out0 | ((ulong)out1 << 32));
+                }
+            }
+            i += 2L;
+        }
+        if (i < count) {
+            nint off = (nint)(i * 4L);
+            uint sp = NativeMemory.ReadUnaligned<uint>(src + off);
+            uint sa = sp >> 24;
+            if (sa != 0U) {
+                if (sa == 255U) {
+                    NativeMemory.WriteUnaligned<uint>(dst + off, sp);
+                } else {
+                    uint dp = NativeMemory.ReadUnaligned<uint>(dst + off);
+                    NativeMemory.WriteUnaligned<uint>(dst + off, BlendTranslucent(sp, dp, sa));
+                }
+            }
         }
     }
 
@@ -66,30 +110,36 @@ public static class HwPixel {
         if (count <= 0L || dst == (nint)0 || src == (nint)0) return;
 
         long i = 0L;
-        while (i + 4L <= count) {
-            long off = i * 4L;
-            uint p0 = NativeMemory.ReadUnaligned<uint>(src + (nint)off);
-            uint p1 = NativeMemory.ReadUnaligned<uint>(src + (nint)(off + 4L));
-            uint p2 = NativeMemory.ReadUnaligned<uint>(src + (nint)(off + 8L));
-            uint p3 = NativeMemory.ReadUnaligned<uint>(src + (nint)(off + 12L));
+        while (i + 8L <= count) {
+            nint off = (nint)(i * 4L);
+            ulong p0 = NativeMemory.ReadUnaligned<ulong>(src + off);
+            ulong p1 = NativeMemory.ReadUnaligned<ulong>(src + off + (nint)8);
+            ulong p2 = NativeMemory.ReadUnaligned<ulong>(src + off + (nint)16);
+            ulong p3 = NativeMemory.ReadUnaligned<ulong>(src + off + (nint)24);
 
-            uint s0 = (p0 & 0xFF00FF00U) | ((p0 & 0x00FF0000U) >> 16) | ((p0 & 0x000000FFU) << 16);
-            uint s1 = (p1 & 0xFF00FF00U) | ((p1 & 0x00FF0000U) >> 16) | ((p1 & 0x000000FFU) << 16);
-            uint s2 = (p2 & 0xFF00FF00U) | ((p2 & 0x00FF0000U) >> 16) | ((p2 & 0x000000FFU) << 16);
-            uint s3 = (p3 & 0xFF00FF00U) | ((p3 & 0x00FF0000U) >> 16) | ((p3 & 0x000000FFU) << 16);
+            ulong s0 = (p0 & 0xFF00FF00FF00FF00UL) | ((p0 & 0x00FF000000FF0000UL) >> 16) | ((p0 & 0x000000FF000000FFUL) << 16);
+            ulong s1 = (p1 & 0xFF00FF00FF00FF00UL) | ((p1 & 0x00FF000000FF0000UL) >> 16) | ((p1 & 0x000000FF000000FFUL) << 16);
+            ulong s2 = (p2 & 0xFF00FF00FF00FF00UL) | ((p2 & 0x00FF000000FF0000UL) >> 16) | ((p2 & 0x000000FF000000FFUL) << 16);
+            ulong s3 = (p3 & 0xFF00FF00FF00FF00UL) | ((p3 & 0x00FF000000FF0000UL) >> 16) | ((p3 & 0x000000FF000000FFUL) << 16);
 
-            NativeMemory.WriteUnaligned<uint>(dst + (nint)off, s0);
-            NativeMemory.WriteUnaligned<uint>(dst + (nint)(off + 4L), s1);
-            NativeMemory.WriteUnaligned<uint>(dst + (nint)(off + 8L), s2);
-            NativeMemory.WriteUnaligned<uint>(dst + (nint)(off + 12L), s3);
-            i += 4L;
+            NativeMemory.WriteUnaligned<ulong>(dst + off, s0);
+            NativeMemory.WriteUnaligned<ulong>(dst + off + (nint)8, s1);
+            NativeMemory.WriteUnaligned<ulong>(dst + off + (nint)16, s2);
+            NativeMemory.WriteUnaligned<ulong>(dst + off + (nint)24, s3);
+            i += 8L;
         }
-        while (i < count) {
-            long off = i * 4L;
-            uint p = NativeMemory.ReadUnaligned<uint>(src + (nint)off);
+        while (i + 2L <= count) {
+            nint off = (nint)(i * 4L);
+            ulong p = NativeMemory.ReadUnaligned<ulong>(src + off);
+            ulong s = (p & 0xFF00FF00FF00FF00UL) | ((p & 0x00FF000000FF0000UL) >> 16) | ((p & 0x000000FF000000FFUL) << 16);
+            NativeMemory.WriteUnaligned<ulong>(dst + off, s);
+            i += 2L;
+        }
+        if (i < count) {
+            nint off = (nint)(i * 4L);
+            uint p = NativeMemory.ReadUnaligned<uint>(src + off);
             uint swapped = (p & 0xFF00FF00U) | ((p & 0x00FF0000U) >> 16) | ((p & 0x000000FFU) << 16);
-            NativeMemory.WriteUnaligned<uint>(dst + (nint)off, swapped);
-            i++;
+            NativeMemory.WriteUnaligned<uint>(dst + off, swapped);
         }
     }
 
@@ -133,18 +183,57 @@ public static class HwPixel {
         uint uWy = (uint)wy;
         uint invWy = 256U - uWy;
 
+        if (uWy <= 256U) {
+            for (long c = 0L; c < width; c++) {
+                long sx = (long)NativeMemory.At<int>(xIdx, c);
+                uint wx = (uint)NativeMemory.At<int>(xWt, c);
+                nint off0 = (nint)(sx * 4L);
+
+                ulong pair0 = NativeMemory.ReadUnaligned<ulong>(src0 + off0);
+                ulong pair1 = NativeMemory.ReadUnaligned<ulong>(src1 + off0);
+                uint p00 = (uint)pair0;
+                uint p01 = (uint)(pair0 >> 32);
+                uint p10 = (uint)pair1;
+                uint p11 = (uint)(pair1 >> 32);
+
+                uint invWx = 256U - wx;
+                if (wx <= 256U) {
+                    // 2-channel SWAR: max lane sum is 255*256 + 128 = 65408 <= 65535 (zero cross-lane carry).
+                    uint topRb = (((p00 & 0x00FF00FFU) * invWx + (p01 & 0x00FF00FFU) * wx + 0x00800080U) >> 8) & 0x00FF00FFU;
+                    uint botRb = (((p10 & 0x00FF00FFU) * invWx + (p11 & 0x00FF00FFU) * wx + 0x00800080U) >> 8) & 0x00FF00FFU;
+                    uint outRb = ((topRb * invWy + botRb * uWy + 0x00800080U) >> 8) & 0x00FF00FFU;
+
+                    uint topAg = ((((p00 >> 8) & 0x00FF00FFU) * invWx + ((p01 >> 8) & 0x00FF00FFU) * wx + 0x00800080U) >> 8) & 0x00FF00FFU;
+                    uint botAg = ((((p10 >> 8) & 0x00FF00FFU) * invWx + ((p11 >> 8) & 0x00FF00FFU) * wx + 0x00800080U) >> 8) & 0x00FF00FFU;
+                    uint outAg = (topAg * invWy + botAg * uWy + 0x00800080U) & 0xFF00FF00U;
+
+                    NativeMemory.WriteUnaligned<uint>(dst + (nint)(c * 4L), outAg | outRb);
+                } else {
+                    uint a = BilerpCh((p00 >> 24) & 0xFFU, (p01 >> 24) & 0xFFU,
+                                      (p10 >> 24) & 0xFFU, (p11 >> 24) & 0xFFU, wx, invWx, uWy, invWy);
+                    uint r = BilerpCh((p00 >> 16) & 0xFFU, (p01 >> 16) & 0xFFU,
+                                      (p10 >> 16) & 0xFFU, (p11 >> 16) & 0xFFU, wx, invWx, uWy, invWy);
+                    uint g = BilerpCh((p00 >> 8) & 0xFFU, (p01 >> 8) & 0xFFU,
+                                      (p10 >> 8) & 0xFFU, (p11 >> 8) & 0xFFU, wx, invWx, uWy, invWy);
+                    uint b = BilerpCh(p00 & 0xFFU, p01 & 0xFFU,
+                                      p10 & 0xFFU, p11 & 0xFFU, wx, invWx, uWy, invWy);
+                    NativeMemory.WriteUnaligned<uint>(dst + (nint)(c * 4L), (a << 24) | (r << 16) | (g << 8) | b);
+                }
+            }
+            return;
+        }
+
         for (long c = 0L; c < width; c++) {
             long sx = (long)NativeMemory.At<int>(xIdx, c);
             uint wx = (uint)NativeMemory.At<int>(xWt, c);
             uint invWx = 256U - wx;
-
-            long off0 = sx * 4L;
-            long off1 = (sx + 1L) * 4L;
-
-            uint p00 = NativeMemory.ReadUnaligned<uint>(src0 + (nint)off0);
-            uint p01 = NativeMemory.ReadUnaligned<uint>(src0 + (nint)off1);
-            uint p10 = NativeMemory.ReadUnaligned<uint>(src1 + (nint)off0);
-            uint p11 = NativeMemory.ReadUnaligned<uint>(src1 + (nint)off1);
+            nint off0 = (nint)(sx * 4L);
+            ulong pair0 = NativeMemory.ReadUnaligned<ulong>(src0 + off0);
+            ulong pair1 = NativeMemory.ReadUnaligned<ulong>(src1 + off0);
+            uint p00 = (uint)pair0;
+            uint p01 = (uint)(pair0 >> 32);
+            uint p10 = (uint)pair1;
+            uint p11 = (uint)(pair1 >> 32);
 
             uint a = BilerpCh((p00 >> 24) & 0xFFU, (p01 >> 24) & 0xFFU,
                               (p10 >> 24) & 0xFFU, (p11 >> 24) & 0xFFU, wx, invWx, uWy, invWy);
@@ -154,9 +243,7 @@ public static class HwPixel {
                               (p10 >> 8) & 0xFFU, (p11 >> 8) & 0xFFU, wx, invWx, uWy, invWy);
             uint b = BilerpCh(p00 & 0xFFU, p01 & 0xFFU,
                               p10 & 0xFFU, p11 & 0xFFU, wx, invWx, uWy, invWy);
-
-            uint outp = (a << 24) | (r << 16) | (g << 8) | b;
-            NativeMemory.WriteUnaligned<uint>(dst + (nint)(c * 4L), outp);
+            NativeMemory.WriteUnaligned<uint>(dst + (nint)(c * 4L), (a << 24) | (r << 16) | (g << 8) | b);
         }
     }
 
@@ -166,15 +253,26 @@ public static class HwPixel {
     public static void PixelPremultiply(nint dst, nint src, long count) {
         if (count <= 0L || dst == (nint)0 || src == (nint)0) return;
 
-        for (long i = 0L; i < count; i++) {
-            long off = i * 4L;
-            uint p = NativeMemory.ReadUnaligned<uint>(src + (nint)off);
-            uint a = (p >> 24) & 0xFFU;
-            uint c2 = Div255Round(((p >> 16) & 0xFFU) * a);
-            uint c1 = Div255Round(((p >> 8) & 0xFFU) * a);
-            uint c0 = Div255Round((p & 0xFFU) * a);
-            uint outp = (a << 24) | (c2 << 16) | (c1 << 8) | c0;
-            NativeMemory.WriteUnaligned<uint>(dst + (nint)off, outp);
+        long i = 0L;
+        while (i + 2L <= count) {
+            nint off = (nint)(i * 4L);
+            ulong p01 = NativeMemory.ReadUnaligned<ulong>(src + off);
+            ulong aMask = p01 & 0xFF000000FF000000UL;
+            if (aMask == 0UL) {
+                NativeMemory.WriteUnaligned<ulong>(dst + off, 0UL);
+            } else if (aMask == 0xFF000000FF000000UL) {
+                NativeMemory.WriteUnaligned<ulong>(dst + off, p01);
+            } else {
+                uint out0 = PremulOne((uint)p01);
+                uint out1 = PremulOne((uint)(p01 >> 32));
+                NativeMemory.WriteUnaligned<ulong>(dst + off, (ulong)out0 | ((ulong)out1 << 32));
+            }
+            i += 2L;
+        }
+        if (i < count) {
+            nint off = (nint)(i * 4L);
+            uint p = NativeMemory.ReadUnaligned<uint>(src + off);
+            NativeMemory.WriteUnaligned<uint>(dst + off, PremulOne(p));
         }
     }
 
@@ -185,8 +283,8 @@ public static class HwPixel {
         if (count <= 0L || dst == (nint)0 || src == (nint)0) return;
 
         for (long i = 0L; i < count; i++) {
-            long off = i * 4L;
-            uint p = NativeMemory.ReadUnaligned<uint>(src + (nint)off);
+            nint off = (nint)(i * 4L);
+            uint p = NativeMemory.ReadUnaligned<uint>(src + off);
             uint a = (p >> 24) & 0xFFU;
             uint outp;
             if (a == 0U) {
@@ -203,7 +301,7 @@ public static class HwPixel {
                 if (c0 > 255U) c0 = 255U;
                 outp = (a << 24) | (c2 << 16) | (c1 << 8) | c0;
             }
-            NativeMemory.WriteUnaligned<uint>(dst + (nint)off, outp);
+            NativeMemory.WriteUnaligned<uint>(dst + off, outp);
         }
     }
 }

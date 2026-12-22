@@ -3,7 +3,7 @@ using System;
 namespace System.Threading;
 
 // 可动态调整并发上限的计数节流器（类似 C# SemaphoreSlim + SetLimit）。
-// 准入在 Mutex 下判定：同步 Wait 挂起在 OS Semaphore，异步 WaitAsync 挂起在事件驱动 AsyncGate（绝不阻塞 OS 工作线程）；
+// 准入在内联原子 TTAS 自旋锁下判定：同步阻塞挂起惰性创建 OS Semaphore，异步 WaitAsync 惰性创建事件驱动 AsyncGate（绝不阻塞 OS 工作线程）；
 // 降上限不打断已持有槽位者，Cancel 为一次性关闭并在 Dispose 前禁止并发 Release/SetLimit。
 [ThreadSafe]
 public class SemaphoreSlim : IDisposable {
@@ -14,23 +14,13 @@ public class SemaphoreSlim : IDisposable {
     int inFlightWaits;
     int asyncWaiters;
     int canceled;
+    int spinLock;
     bool disposed;
 
     nint sem;
     AsyncGate asyncGate;
 
-    public SemaphoreSlim() {
-        this.limit = 1;
-        this.active = 0;
-        this.waiters = 0;
-        this.signals = 0;
-        this.inFlightWaits = 0;
-        this.asyncWaiters = 0;
-        this.canceled = 0;
-        this.disposed = false;
-        this.sem = Semaphore.Create(0, 1048576);
-        this.asyncGate = null;
-    }
+    public SemaphoreSlim() : this(1) {}
 
     public SemaphoreSlim(int limit) {
         if (limit < 0) { limit = 0; }
@@ -41,29 +31,61 @@ public class SemaphoreSlim : IDisposable {
         this.inFlightWaits = 0;
         this.asyncWaiters = 0;
         this.canceled = 0;
+        this.spinLock = 0;
         this.disposed = false;
-        // OS 信号量仅用于同步阻塞等待；异步等待惰性创建 AsyncGate。
-        this.sem = Semaphore.Create(0, 1048576);
+        // OS 信号量与异步门均在首次真正竞争挂起时惰性创建。
+        this.sem = 0;
         this.asyncGate = null;
+    }
+
+    [AlwaysInline]
+    private void EnterLock() {
+        if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            return;
+        }
+        this.EnterLockContended();
+    }
+
+    [NoInline]
+    private void EnterLockContended() {
+        int spins = 0;
+        while (true) {
+            while (Atomic.Load(ref this.spinLock, MemoryOrder.Relaxed) != 0) {
+                Atomic.Pause();
+                spins = spins + 1;
+                if (spins >= 64) {
+                    Thread.Sleep(0);
+                    spins = 0;
+                }
+            }
+            if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+        }
+    }
+
+    [AlwaysInline]
+    private void ExitLock() {
+        Atomic.Store(ref this.spinLock, 0, MemoryOrder.Release);
     }
 
     private void FinishWait(bool gotSignal) {
         nint toDestroy = 0;
-        lock (this) {
-            if (gotSignal && this.signals > 0) {
-                this.signals = this.signals - 1;
-            }
-            if (this.waiters > 0) {
-                this.waiters = this.waiters - 1;
-            }
-            if (this.inFlightWaits > 0) {
-                this.inFlightWaits = this.inFlightWaits - 1;
-            }
-            if (this.disposed && this.inFlightWaits == 0 && this.sem != 0) {
-                toDestroy = this.sem;
-                this.sem = 0;
-            }
+        this.EnterLock();
+        if (gotSignal && this.signals > 0) {
+            this.signals = this.signals - 1;
         }
+        if (this.waiters > 0) {
+            this.waiters = this.waiters - 1;
+        }
+        if (this.inFlightWaits > 0) {
+            this.inFlightWaits = this.inFlightWaits - 1;
+        }
+        if (this.disposed && this.inFlightWaits == 0 && this.sem != 0) {
+            toDestroy = this.sem;
+            this.sem = 0;
+        }
+        this.ExitLock();
         if (toDestroy != 0) {
             Semaphore.Destroy(toDestroy);
         }
@@ -73,21 +95,28 @@ public class SemaphoreSlim : IDisposable {
     public void Wait() {
         while (true) {
             nint sm = 0;
-            lock (this) {
-                if (this.canceled != 0 || this.disposed) {
-                    return;
-                }
-                if (this.active < this.limit) {
-                    this.active = this.active + 1;
-                    return;
-                }
-                sm = this.sem;
-                if (sm == 0) {
-                    return;
-                }
-                this.waiters = this.waiters + 1;
-                this.inFlightWaits = this.inFlightWaits + 1;
+            this.EnterLock();
+            if (this.canceled != 0 || this.disposed) {
+                this.ExitLock();
+                return;
             }
+            if (this.active < this.limit) {
+                this.active = this.active + 1;
+                this.ExitLock();
+                return;
+            }
+            if (this.sem == 0) {
+                this.sem = Semaphore.Create(0, 1048576);
+            }
+            sm = this.sem;
+            if (sm == 0) {
+                this.ExitLock();
+                return;
+            }
+            this.waiters = this.waiters + 1;
+            this.inFlightWaits = this.inFlightWaits + 1;
+            this.ExitLock();
+
             bool got = false;
             try {
                 Semaphore.Wait(sm);
@@ -107,28 +136,36 @@ public class SemaphoreSlim : IDisposable {
         while (true) {
             nint sm = 0;
             int waitMs = -1;
-            lock (this) {
-                if (this.canceled != 0 || this.disposed) {
-                    return false;
-                }
-                if (this.active < this.limit) {
-                    this.active = this.active + 1;
-                    return true;
-                }
-                if (timeoutMs > 0) {
-                    long rem = deadline - Stopwatch.GetMilliseconds();
-                    if (rem <= 0L) {
-                        return false;
-                    }
-                    waitMs = rem > 2147483647L ? 2147483647 : (int)rem;
-                }
-                sm = this.sem;
-                if (sm == 0) {
-                    return false;
-                }
-                this.waiters = this.waiters + 1;
-                this.inFlightWaits = this.inFlightWaits + 1;
+            this.EnterLock();
+            if (this.canceled != 0 || this.disposed) {
+                this.ExitLock();
+                return false;
             }
+            if (this.active < this.limit) {
+                this.active = this.active + 1;
+                this.ExitLock();
+                return true;
+            }
+            if (timeoutMs > 0) {
+                long rem = deadline - Stopwatch.GetMilliseconds();
+                if (rem <= 0L) {
+                    this.ExitLock();
+                    return false;
+                }
+                waitMs = rem > 2147483647L ? 2147483647 : (int)rem;
+            }
+            if (this.sem == 0) {
+                this.sem = Semaphore.Create(0, 1048576);
+            }
+            sm = this.sem;
+            if (sm == 0) {
+                this.ExitLock();
+                return false;
+            }
+            this.waiters = this.waiters + 1;
+            this.inFlightWaits = this.inFlightWaits + 1;
+            this.ExitLock();
+
             bool got = false;
             try {
                 got = Semaphore.WaitFor(sm, waitMs);
@@ -137,12 +174,13 @@ public class SemaphoreSlim : IDisposable {
             }
             if (!got) {
                 // 超时后最后一次在锁下检查是否恰有空位可用
-                lock (this) {
-                    if (this.canceled == 0 && !this.disposed && this.active < this.limit) {
-                        this.active = this.active + 1;
-                        return true;
-                    }
+                this.EnterLock();
+                if (this.canceled == 0 && !this.disposed && this.active < this.limit) {
+                    this.active = this.active + 1;
+                    this.ExitLock();
+                    return true;
                 }
+                this.ExitLock();
                 return false;
             }
         }
@@ -150,17 +188,20 @@ public class SemaphoreSlim : IDisposable {
 
     // 非阻塞协程感知获取槽位（绝不阻塞 OS 工作线程）；有空位时零分配返回 Task.CompletedTask。
     // 默认感知当前协程作用域的隐式取消信号（TaskTree.ThrowIfCurrentCancelled）。
+    [AlwaysInline]
     public Task WaitAsync() {
         TaskTree.ThrowIfCurrentCancelled();
-        lock (this) {
-            if (this.canceled != 0 || this.disposed) {
-                return Task.CompletedTask;
-            }
-            if (this.active < this.limit) {
-                this.active = this.active + 1;
-                return Task.CompletedTask;
-            }
+        this.EnterLock();
+        if (this.canceled != 0 || this.disposed) {
+            this.ExitLock();
+            return Task.CompletedTask;
         }
+        if (this.active < this.limit) {
+            this.active = this.active + 1;
+            this.ExitLock();
+            return Task.CompletedTask;
+        }
+        this.ExitLock();
         return this.WaitAsyncSlow();
     }
 
@@ -170,23 +211,24 @@ public class SemaphoreSlim : IDisposable {
             AsyncGate gate = null;
             AsyncGate baton = null;
             bool done = false;
-            lock (this) {
-                if (this.canceled != 0 || this.disposed) {
-                    done = true;
-                } else if (this.active < this.limit) {
-                    this.active = this.active + 1;
-                    done = true;
-                    if (this.active < this.limit && this.asyncWaiters > 0 && this.asyncGate != null) {
-                        baton = this.asyncGate;
-                    }
-                } else {
-                    if (this.asyncGate == null) {
-                        this.asyncGate = new AsyncGate();
-                    }
-                    gate = this.asyncGate;
-                    this.asyncWaiters = this.asyncWaiters + 1;
+            this.EnterLock();
+            if (this.canceled != 0 || this.disposed) {
+                done = true;
+            } else if (this.active < this.limit) {
+                this.active = this.active + 1;
+                done = true;
+                if (this.active < this.limit && this.asyncWaiters > 0 && this.asyncGate != null) {
+                    baton = this.asyncGate;
                 }
+            } else {
+                if (this.asyncGate == null) {
+                    this.asyncGate = new AsyncGate();
+                }
+                gate = this.asyncGate;
+                this.asyncWaiters = this.asyncWaiters + 1;
             }
+            this.ExitLock();
+
             if (done) {
                 if (baton != null) { baton.Signal(); }
                 return;
@@ -195,11 +237,11 @@ public class SemaphoreSlim : IDisposable {
             try {
                 ok = await gate.Wait();
             } finally {
-                lock (this) {
-                    if (this.asyncWaiters > 0) {
-                        this.asyncWaiters = this.asyncWaiters - 1;
-                    }
+                this.EnterLock();
+                if (this.asyncWaiters > 0) {
+                    this.asyncWaiters = this.asyncWaiters - 1;
                 }
+                this.ExitLock();
             }
             if (!ok) { return; }
         }
@@ -212,15 +254,17 @@ public class SemaphoreSlim : IDisposable {
         if (timeoutMs == 0) {
             return Task.FromResult(this.TryWait());
         }
-        lock (this) {
-            if (this.canceled != 0 || this.disposed) {
-                return Task.FromResult(false);
-            }
-            if (this.active < this.limit) {
-                this.active = this.active + 1;
-                return Task.FromResult(true);
-            }
+        this.EnterLock();
+        if (this.canceled != 0 || this.disposed) {
+            this.ExitLock();
+            return Task.FromResult(false);
         }
+        if (this.active < this.limit) {
+            this.active = this.active + 1;
+            this.ExitLock();
+            return Task.FromResult(true);
+        }
+        this.ExitLock();
         return this.WaitAsyncTimeoutSlow(timeoutMs);
     }
 
@@ -232,33 +276,34 @@ public class SemaphoreSlim : IDisposable {
             AsyncGate baton = null;
             int waitMs = -1;
             int state = 0; // 0=park, 1=acquired, 2=failed
-            lock (this) {
-                if (this.canceled != 0 || this.disposed) {
-                    state = 2;
-                } else if (this.active < this.limit) {
-                    this.active = this.active + 1;
-                    state = 1;
-                    if (this.active < this.limit && this.asyncWaiters > 0 && this.asyncGate != null) {
-                        baton = this.asyncGate;
-                    }
-                } else {
-                    if (timeoutMs > 0) {
-                        long rem = deadline - Stopwatch.GetMilliseconds();
-                        if (rem <= 0L) {
-                            state = 2;
-                        } else {
-                            waitMs = rem > 2147483647L ? 2147483647 : (int)rem;
-                        }
-                    }
-                    if (state == 0) {
-                        if (this.asyncGate == null) {
-                            this.asyncGate = new AsyncGate();
-                        }
-                        gate = this.asyncGate;
-                        this.asyncWaiters = this.asyncWaiters + 1;
+            this.EnterLock();
+            if (this.canceled != 0 || this.disposed) {
+                state = 2;
+            } else if (this.active < this.limit) {
+                this.active = this.active + 1;
+                state = 1;
+                if (this.active < this.limit && this.asyncWaiters > 0 && this.asyncGate != null) {
+                    baton = this.asyncGate;
+                }
+            } else {
+                if (timeoutMs > 0) {
+                    long rem = deadline - Stopwatch.GetMilliseconds();
+                    if (rem <= 0L) {
+                        state = 2;
+                    } else {
+                        waitMs = rem > 2147483647L ? 2147483647 : (int)rem;
                     }
                 }
+                if (state == 0) {
+                    if (this.asyncGate == null) {
+                        this.asyncGate = new AsyncGate();
+                    }
+                    gate = this.asyncGate;
+                    this.asyncWaiters = this.asyncWaiters + 1;
+                }
             }
+            this.ExitLock();
+
             if (state == 1) {
                 if (baton != null) { baton.Signal(); }
                 return true;
@@ -270,11 +315,11 @@ public class SemaphoreSlim : IDisposable {
             try {
                 ok = waitMs > 0 ? await gate.Wait(waitMs) : await gate.Wait();
             } finally {
-                lock (this) {
-                    if (this.asyncWaiters > 0) {
-                        this.asyncWaiters = this.asyncWaiters - 1;
-                    }
+                this.EnterLock();
+                if (this.asyncWaiters > 0) {
+                    this.asyncWaiters = this.asyncWaiters - 1;
                 }
+                this.ExitLock();
             }
             if (!ok) {
                 return false;
@@ -282,32 +327,37 @@ public class SemaphoreSlim : IDisposable {
         }
     }
 
+    [AlwaysInline]
     public bool TryWait() {
-        lock (this) {
-            bool got = this.canceled == 0 && !this.disposed && this.active < this.limit;
-            if (got) { this.active = this.active + 1; }
-            return got;
-        }
+        this.EnterLock();
+        bool got = this.canceled == 0 && !this.disposed && this.active < this.limit;
+        if (got) { this.active = this.active + 1; }
+        this.ExitLock();
+        return got;
     }
 
     // 归还槽位并按上限唤醒等待者（Cancel 后仅递减 active 不再唤醒；active == 0 时忽略多余 Release 防虚假唤醒）。
+    [AlwaysInline]
     public void Release() {
         nint sm = 0;
         bool wakeOs = false;
         AsyncGate wakeAsync = null;
-        lock (this) {
-            if (this.active <= 0) { return; }
-            this.active = this.active - 1;
-            if (this.canceled == 0 && !this.disposed && this.active < this.limit) {
-                if (this.asyncWaiters > 0 && this.asyncGate != null) {
-                    wakeAsync = this.asyncGate;
-                } else if (this.waiters > this.signals && this.sem != 0) {
-                    this.signals = this.signals + 1;
-                    sm = this.sem;
-                    wakeOs = true;
-                }
+        this.EnterLock();
+        if (this.active <= 0) {
+            this.ExitLock();
+            return;
+        }
+        this.active = this.active - 1;
+        if (this.canceled == 0 && !this.disposed && this.active < this.limit) {
+            if (this.asyncWaiters > 0 && this.asyncGate != null) {
+                wakeAsync = this.asyncGate;
+            } else if (this.waiters > this.signals && this.sem != 0) {
+                this.signals = this.signals + 1;
+                sm = this.sem;
+                wakeOs = true;
             }
         }
+        this.ExitLock();
         if (wakeAsync != null) { wakeAsync.Signal(); }
         if (wakeOs) { Semaphore.Release(sm); }
     }
@@ -319,27 +369,27 @@ public class SemaphoreSlim : IDisposable {
         int wakeAsyncCount = 0;
         nint sm = 0;
         AsyncGate wakeAsync = null;
-        lock (this) {
-            this.limit = limit;
-            if (this.canceled == 0 && !this.disposed) {
-                int avail = this.limit - this.active;
-                if (avail > 0) {
-                    if (this.asyncWaiters > 0 && this.asyncGate != null) {
-                        wakeAsyncCount = avail < this.asyncWaiters ? avail : this.asyncWaiters;
-                        wakeAsync = this.asyncGate;
-                        avail = avail - wakeAsyncCount;
-                    }
-                    if (avail > 0 && this.sem != 0) {
-                        int need = this.waiters - this.signals;
-                        if (need > 0) {
-                            wakeOs = avail < need ? avail : need;
-                            this.signals = this.signals + wakeOs;
-                            sm = this.sem;
-                        }
+        this.EnterLock();
+        this.limit = limit;
+        if (this.canceled == 0 && !this.disposed) {
+            int avail = this.limit - this.active;
+            if (avail > 0) {
+                if (this.asyncWaiters > 0 && this.asyncGate != null) {
+                    wakeAsyncCount = avail < this.asyncWaiters ? avail : this.asyncWaiters;
+                    wakeAsync = this.asyncGate;
+                    avail = avail - wakeAsyncCount;
+                }
+                if (avail > 0 && this.sem != 0) {
+                    int need = this.waiters - this.signals;
+                    if (need > 0) {
+                        wakeOs = avail < need ? avail : need;
+                        this.signals = this.signals + wakeOs;
+                        sm = this.sem;
                     }
                 }
             }
         }
+        this.ExitLock();
         if (wakeAsync != null) {
             if (wakeAsyncCount > 1) {
                 wakeAsync.SignalAll();
@@ -358,17 +408,17 @@ public class SemaphoreSlim : IDisposable {
         int wake = 0;
         nint sm = 0;
         AsyncGate wakeAsync = null;
-        lock (this) {
-            this.canceled = 1;
-            if (this.sem != 0 && this.waiters > this.signals) {
-                wake = this.waiters - this.signals;
-                this.signals = this.signals + wake;
-                sm = this.sem;
-            }
-            if (this.asyncGate != null) {
-                wakeAsync = this.asyncGate;
-            }
+        this.EnterLock();
+        this.canceled = 1;
+        if (this.sem != 0 && this.waiters > this.signals) {
+            wake = this.waiters - this.signals;
+            this.signals = this.signals + wake;
+            sm = this.sem;
         }
+        if (this.asyncGate != null) {
+            wakeAsync = this.asyncGate;
+        }
+        this.ExitLock();
         if (wakeAsync != null) {
             wakeAsync.SignalAll();
         }
@@ -378,27 +428,31 @@ public class SemaphoreSlim : IDisposable {
     }
 
     public bool IsCanceled() {
-        lock (this) {
-            return this.canceled != 0;
-        }
+        this.EnterLock();
+        bool c = this.canceled != 0;
+        this.ExitLock();
+        return c;
     }
 
     public int Limit() {
-        lock (this) {
-            return this.limit;
-        }
+        this.EnterLock();
+        int l = this.limit;
+        this.ExitLock();
+        return l;
     }
 
     public int Active() {
-        lock (this) {
-            return this.active;
-        }
+        this.EnterLock();
+        int a = this.active;
+        this.ExitLock();
+        return a;
     }
 
     public int Waiting() {
-        lock (this) {
-            return this.waiters + this.asyncWaiters;
-        }
+        this.EnterLock();
+        int w = this.waiters + this.asyncWaiters;
+        this.ExitLock();
+        return w;
     }
 
     public void Dispose() {
@@ -406,27 +460,28 @@ public class SemaphoreSlim : IDisposable {
         nint smWake = 0;
         nint smDestroy = 0;
         AsyncGate gateClose = null;
-        lock (this) {
-            if (this.disposed) {
-                return;
-            }
-            this.disposed = true;
-            this.canceled = 1;
-            if (this.sem != 0) {
-                if (this.inFlightWaits == 0) {
-                    smDestroy = this.sem;
-                    this.sem = 0;
-                } else if (this.waiters > this.signals) {
-                    wake = this.waiters - this.signals;
-                    this.signals = this.signals + wake;
-                    smWake = this.sem;
-                }
-            }
-            if (this.asyncGate != null) {
-                gateClose = this.asyncGate;
-                this.asyncGate = null;
+        this.EnterLock();
+        if (this.disposed) {
+            this.ExitLock();
+            return;
+        }
+        this.disposed = true;
+        this.canceled = 1;
+        if (this.sem != 0) {
+            if (this.inFlightWaits == 0) {
+                smDestroy = this.sem;
+                this.sem = 0;
+            } else if (this.waiters > this.signals) {
+                wake = this.waiters - this.signals;
+                this.signals = this.signals + wake;
+                smWake = this.sem;
             }
         }
+        if (this.asyncGate != null) {
+            gateClose = this.asyncGate;
+            this.asyncGate = null;
+        }
+        this.ExitLock();
         if (gateClose != null) {
             gateClose.Close();
         }

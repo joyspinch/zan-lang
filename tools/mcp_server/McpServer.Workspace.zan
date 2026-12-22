@@ -1,10 +1,18 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Numerics;
 using Zan.Json;
 using System.Text;
 using System.Diagnostics;
+using Zan.Game.Render3D;
+using Zan.Game.Render3D.Modeling;
+using Zan.Modeling.Characters;
 using Zan.Modeling.Inspection;
+using Zan.Modeling.Pipe;
 using Zan.Modeling.Preview;
+using Zan.Modeling.Reconstruction;
+using Zan.Modeling.Scene;
 
 partial class McpServer {
     // Inspect data only. Return the PNG in the response so read-only hosts need no output directory.
@@ -33,6 +41,216 @@ partial class McpServer {
             return report;
         } catch (Exception e) {
             return "error: unable to process mesh: " + e.Message;
+        }
+    }
+
+    private static HumanoidParams SelectHumanoidPreset(string kind) {
+        string key = kind.Trim().ToLower();
+        if (key == "female" || key == "woman") { return HumanoidParams.AdultFemale(); }
+        if (key == "athletic" || key == "sport") { return HumanoidParams.Athletic(); }
+        if (key == "child" || key == "kid") { return HumanoidParams.Child(); }
+        if (key == "elder" || key == "senior") { return HumanoidParams.Elder(); }
+        if (key == "male" || key == "man") { return HumanoidParams.AdultMale(); }
+        throw new ArgumentException("unknown character preset '" + kind + "' (expected male|female|athletic|child|elder)");
+    }
+
+    private static List<Mesh3D> ApplyPipeColors(List<Mesh3D> raw, List<int> colors) {
+        List<Mesh3D> outParts = new List<Mesh3D>(raw.Count);
+        for (int i = 0; i < raw.Count; i = i + 1) {
+            Mesh3D src = raw[i];
+            int rgb = (colors != null && i < colors.Count) ? colors[i] : 0;
+            if (src.Colored() || rgb == 0) {
+                outParts.Add(src);
+                continue;
+            }
+            ScenePbrMaterial mat = ScenePbrMaterial.FromSrgb("Tint", rgb, 0.7f, 0.0f, false);
+            float[] v = src.VertexArray();
+            ushort[] ix = src.IndexArray();
+            Mesh3D dst = new Mesh3D();
+            for (int k = 0; k < v.Length; k = k + 8) {
+                dst.VertexC(v[k], v[k + 1], v[k + 2], v[k + 3], v[k + 4], v[k + 5],
+                            v[k + 6], v[k + 7], mat.BaseColorR, mat.BaseColorG, mat.BaseColorB, 1.0f);
+            }
+            for (int t = 0; t + 2 < ix.Length; t = t + 3) {
+                dst.Triangle((int)ix[t], (int)ix[t + 1], (int)ix[t + 2]);
+            }
+            outParts.Add(dst);
+        }
+        return outParts;
+    }
+
+    static string ModelEvalTool(JsonValue args, JsonValue? image) {
+        int size = args.Int("size", 320);
+        if (size < 128 || size > 512) { return "error: size must be 128..512"; }
+        string charPreset = args.Str("character", "");
+        string triviewPrev = args.Str("triview_preview", "");
+        string exportPipeRel = args.Str("export_pipe", "");
+        string src = args.Str("source", "");
+        string relFile = args.Str("file", "");
+        string exportGlbRel = args.Str("export_glb", "");
+
+        try {
+            List<Mesh3D> parts = null;
+            HumanoidModel humanoid = null;
+            ThreeViewResult tvReport = null;
+            if (triviewPrev != "") {
+                string tvFull = McpServer.Resolve(triviewPrev);
+                if (tvFull == "") { return McpServer.OutsideMsg(triviewPrev); }
+                if (!File.Exists(tvFull)) { return "error: file not found: " + triviewPrev; }
+                tvReport = ThreeViewPipeBuilder.ReconstructFromPreviewPng(File.ReadAllBytes(tvFull), 36, true);
+                parts = McpServer.ApplyPipeColors(tvReport.Parts, tvReport.Colors);
+                if (exportPipeRel != "") {
+                    if (!McpServer.Mutable()) { return McpServer.ReadOnlyMsg(); }
+                    string pipeFull = McpServer.Resolve(exportPipeRel);
+                    if (pipeFull == "") { return McpServer.OutsideMsg(exportPipeRel); }
+                    string whyPipe = McpServer.WriteFile(pipeFull, tvReport.PipeSource.ToBytes(), false);
+                    if (whyPipe != "") { return "error: " + whyPipe; }
+                }
+            } else if (charPreset != "") {
+                HumanoidParams hp = McpServer.SelectHumanoidPreset(charPreset);
+                double h = args.Double("height", 0.0);
+                if (h > 0.0) { hp.Height = (float)h; }
+                double det = args.Double("detail", 0.0);
+                if (det > 0.0) { hp.Detail = (float)det; }
+                humanoid = HumanoidBuilder.Build(hp, exportGlbRel != "");
+                double lod = args.Double("lod", 1.0);
+                if (lod > 0.0 && lod < 0.999) {
+                    humanoid = humanoid.BuildLod((float)lod);
+                }
+                parts = humanoid.Parts;
+            } else {
+                if (src == "") {
+                    if (relFile == "") {
+                        return "error: provide 'source', 'file', 'character', or 'triview_preview'";
+                    }
+                    string full = McpServer.Resolve(relFile);
+                    if (full == "") { return McpServer.OutsideMsg(relFile); }
+                    if (!File.Exists(full)) { return "error: file not found: " + relFile; }
+                    src = File.ReadAllText(full);
+                }
+                List<int> colors = new List<int>();
+                List<int> mats = new List<int>();
+                List<Mesh3D> raw = ModelingScript.Evaluate(src, colors, mats);
+                parts = McpServer.ApplyPipeColors(raw, colors);
+            }
+
+            MeshReport rep = MeshInspector.Check(parts);
+            if (!rep.Valid()) { return "error: " + rep.Error; }
+
+            if (exportGlbRel != "") {
+                if (!McpServer.Mutable()) { return McpServer.ReadOnlyMsg(); }
+                string glbFull = McpServer.Resolve(exportGlbRel);
+                if (glbFull == "") { return McpServer.OutsideMsg(exportGlbRel); }
+                byte[] glbBytes = null;
+                if (humanoid != null) {
+                    SceneBuilder sb = new SceneBuilder();
+                    sb.Name = humanoid.Name;
+                    sb.AddHumanoid(humanoid, Vector3.Zero, 0.0f, 1.0f, true);
+                    glbBytes = GlbExporter.Export(sb);
+                } else {
+                    glbBytes = GlbExporter.ExportParts(parts, null);
+                }
+                string why = McpServer.WriteFile(glbFull, glbBytes, false);
+                if (why != "") { return "error: " + why; }
+            }
+
+            if (image != null) {
+                byte[] png = ModelPreview.Render(parts, size);
+                image.PutStr("type", "image");
+                image.PutStr("mimeType", "image/png");
+                image.PutStr("data", Convert.ToBase64String(png));
+            }
+            return tvReport != null ? tvReport.ToJson() : rep.ToJson();
+        } catch (Exception e) {
+            return "error: " + e.Message;
+        }
+    }
+
+    static string ModelViewTool(JsonValue args, JsonValue? image) {
+        string rel = args.Str("file", "");
+        if (rel == "") { return "error: 'file' is required"; }
+        string full = McpServer.Resolve(rel);
+        if (full == "") { return McpServer.OutsideMsg(rel); }
+        if (!File.Exists(full)) { return "error: file not found: " + rel; }
+        int size = args.Int("size", 512);
+        if (size < 128 || size > 1024) { return "error: size must be 128..1024"; }
+
+        try {
+            List<Mesh3D> parts = null;
+            if (rel.ToLower().EndsWith(".pipe")) {
+                List<int> colors = new List<int>();
+                List<int> mats = new List<int>();
+                List<Mesh3D> raw = ModelingScript.Evaluate(File.ReadAllText(full), colors, mats);
+                parts = McpServer.ApplyPipeColors(raw, colors);
+            } else {
+                int bytes = McpServer.SizeOf(full);
+                if (bytes <= 0 || bytes > McpServer.maxRead) { return "error: empty mesh file or maxReadBytes exceeded"; }
+                byte[] data = McpServer.ReadSlice(full, 0, bytes);
+                MeshDocument doc = MeshDocument.Decode(data);
+                if (!doc.Report.Valid()) { return "error: " + doc.Report.Error; }
+                parts = doc.Parts;
+            }
+
+            MeshReport rep = MeshInspector.Check(parts);
+            if (!rep.Valid()) { return "error: " + rep.Error; }
+
+            ModelViewOptions opt = new ModelViewOptions();
+            opt.Width = size;
+            opt.Height = size;
+            opt.YawDeg = (float)args.Double("yaw", 32.0);
+            opt.PitchDeg = (float)args.Double("pitch", 18.0);
+            opt.ClayMode = args.Bool("clay", false);
+            double focusR = args.Double("focus_radius", 0.0);
+            if (focusR > 0.0) {
+                opt.HasFocus = true;
+                float midX = (rep.Min[0] + rep.Max[0]) * 0.5f;
+                float midZ = (rep.Min[2] + rep.Max[2]) * 0.5f;
+                float fy = (float)args.Double("focus_y", (double)((rep.Min[1] + rep.Max[1]) * 0.5f));
+                opt.FocusCenter = new Vector3(midX, fy, midZ);
+                opt.FocusRadius = (float)focusR;
+            }
+            if (args.Has("clip_max")) {
+                opt.HasClipPlane = true;
+                opt.ClipAxis = args.Int("clip_axis", 0);
+                opt.ClipMax = (float)args.Double("clip_max", 0.0);
+            }
+
+            if (image != null) {
+                byte[] png = ModelCameraPreview.Render(parts, opt);
+                image.PutStr("type", "image");
+                image.PutStr("mimeType", "image/png");
+                image.PutStr("data", Convert.ToBase64String(png));
+            }
+            return rep.ToJson();
+        } catch (Exception e) {
+            return "error: " + e.Message;
+        }
+    }
+
+    static string ModelDiffTool(JsonValue args, JsonValue? image) {
+        string renRel = args.Str("rendered", "");
+        string refRel = args.Str("reference", "");
+        if (renRel == "" || refRel == "") { return "error: 'rendered' and 'reference' are required"; }
+        string renFull = McpServer.Resolve(renRel);
+        string refFull = McpServer.Resolve(refRel);
+        if (renFull == "") { return McpServer.OutsideMsg(renRel); }
+        if (refFull == "") { return McpServer.OutsideMsg(refRel); }
+        if (!File.Exists(renFull)) { return "error: file not found: " + renRel; }
+        if (!File.Exists(refFull)) { return "error: file not found: " + refRel; }
+
+        try {
+            byte[] renBytes = File.ReadAllBytes(renFull);
+            byte[] refBytes = File.ReadAllBytes(refFull);
+            byte[] diffPng = null;
+            SilhouetteReport rep = SilhouetteDiff.ComparePng(renBytes, refBytes, out diffPng);
+            if (image != null) {
+                image.PutStr("type", "image");
+                image.PutStr("mimeType", "image/png");
+                image.PutStr("data", Convert.ToBase64String(diffPng));
+            }
+            return rep.ToJson();
+        } catch (Exception e) {
+            return "error: " + e.Message;
         }
     }
 

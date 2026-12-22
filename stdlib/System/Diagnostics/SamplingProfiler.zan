@@ -23,20 +23,24 @@ public class SamplingProfileSample {
 // 运行时采样 Profiler（S14）：支持显式采样与后台定时采样，可导出 Google pprof protobuf (.pb)
 // 与 Chrome Trace Event JSON（Perfetto / Speedscope 原生兼容）。
 public class SamplingProfiler {
+    private static long s_cachedFreq = 0L;
+
     public string SessionName;
     public int IntervalMs;
     public List<SamplingProfileSample> Samples;
     private long startTimestampUs;
     private long lastSampleTimestampUs;
+    private int spinLock;
     private bool running;
     private bool workerActive;
 
     public SamplingProfiler(string sessionName, int intervalMs = 10) {
         this.SessionName = sessionName != null ? sessionName : "zan-sampling";
         this.IntervalMs = intervalMs > 0 ? intervalMs : 10;
-        this.Samples = new List<SamplingProfileSample>();
-        this.startTimestampUs = CurrentTimeUs();
+        this.Samples = new List<SamplingProfileSample>(32);
+        this.startTimestampUs = SamplingProfiler.CurrentTimeUs();
         this.lastSampleTimestampUs = this.startTimestampUs;
+        this.spinLock = 0;
         this.running = false;
         this.workerActive = false;
     }
@@ -47,9 +51,49 @@ public class SamplingProfiler {
         return p;
     }
 
+    [AlwaysInline]
+    private void AcquireLock() {
+        if (Atomic.CompareExchange(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed) == 0) {
+            return;
+        }
+        this.AcquireLockSlow();
+    }
+
+    [NoInline]
+    private void AcquireLockSlow() {
+        int spins = 0;
+        while (true) {
+            if (Atomic.Load(ref this.spinLock, MemoryOrder.Relaxed) == 0 &&
+                Atomic.CompareExchange(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed) == 0) {
+                return;
+            }
+            spins = spins + 1;
+            if (spins < 32) {
+                Atomic.Pause();
+            } else {
+                Thread.Sleep(0);
+                spins = 0;
+            }
+        }
+    }
+
+    [AlwaysInline]
+    private void ReleaseLock() {
+        Atomic.Store(ref this.spinLock, 0, MemoryOrder.Release);
+    }
+
+    [AlwaysInline]
     private static long CurrentTimeUs() {
-        long freq = Stopwatch.Frequency();
+        long freq = Atomic.Load(ref SamplingProfiler.s_cachedFreq, MemoryOrder.Relaxed);
+        if (freq <= 0L) {
+            freq = Stopwatch.Frequency();
+            if (freq > 0L) {
+                Atomic.Store(ref SamplingProfiler.s_cachedFreq, freq, MemoryOrder.Relaxed);
+            }
+        }
         long now = Stopwatch.GetTimestamp();
+        if (freq == 1000000000L) { return now / 1000L; }
+        if (freq == 1000000L) { return now; }
         if (freq > 0L) {
             return (long)((double)now * 1000000.0 / (double)freq);
         }
@@ -57,93 +101,150 @@ public class SamplingProfiler {
     }
 
     public void StartBackgroundSampling() {
-        lock (this) {
-            if (this.running) { return; }
-            this.running = true;
-            this.workerActive = true;
+        this.AcquireLock();
+        if (this.running) {
+            this.ReleaseLock();
+            return;
         }
+        this.running = true;
+        this.workerActive = true;
+        this.ReleaseLock();
+
         int stepMs = this.IntervalMs;
         bool ok = Thread.Start(() => {
             while (true) {
-                bool active = false;
-                lock (this) { active = this.running; }
+                this.AcquireLock();
+                bool active = this.running;
+                this.ReleaseLock();
                 if (!active) { break; }
                 Thread.Sleep(stepMs);
-                lock (this) {
-                    if (!this.running) { break; }
-                    long nowUs = CurrentTimeUs();
-                    long dt = nowUs - this.lastSampleTimestampUs;
-                    if (dt < 0L) { dt = 0L; }
-                    this.lastSampleTimestampUs = nowUs;
-                    List<string> frames = new List<string>();
-                    frames.Add("runtime::sampler_tick");
-                    this.Samples.Add(new SamplingProfileSample(frames, dt, nowUs - this.startTimestampUs, 1));
+                this.AcquireLock();
+                if (!this.running) {
+                    this.ReleaseLock();
+                    break;
                 }
+                long nowUs = SamplingProfiler.CurrentTimeUs();
+                long dt = nowUs - this.lastSampleTimestampUs;
+                if (dt < 0L) { dt = 0L; }
+                this.lastSampleTimestampUs = nowUs;
+                List<string> frames = new List<string>(1);
+                frames.Add("runtime::sampler_tick");
+                this.Samples.Add(new SamplingProfileSample(frames, dt, nowUs - this.startTimestampUs, 1));
+                this.ReleaseLock();
             }
-            lock (this) { this.workerActive = false; }
+            this.AcquireLock();
+            this.workerActive = false;
+            this.ReleaseLock();
         });
         if (!ok) {
-            lock (this) {
-                this.running = false;
-                this.workerActive = false;
-            }
+            this.AcquireLock();
+            this.running = false;
+            this.workerActive = false;
+            this.ReleaseLock();
         }
     }
 
     public void Stop() {
-        lock (this) {
-            this.running = false;
-        }
+        this.AcquireLock();
+        this.running = false;
+        this.ReleaseLock();
         while (true) {
-            bool active = false;
-            lock (this) { active = this.workerActive; }
+            this.AcquireLock();
+            bool active = this.workerActive;
+            this.ReleaseLock();
             if (!active) { break; }
             Thread.Sleep(1);
         }
     }
 
     public void RecordSample(string frame, long weightUs = 1000L, int threadId = 1) {
-        List<string> frames = new List<string>();
+        if (weightUs < 0L) { weightUs = 0L; }
+        List<string> frames = new List<string>(1);
         frames.Add(frame != null ? frame : "<unknown>");
-        this.RecordSampleFrames(frames, weightUs, threadId);
+        long nowUs = SamplingProfiler.CurrentTimeUs();
+        SamplingProfileSample sample = new SamplingProfileSample(frames, weightUs, nowUs - this.startTimestampUs, threadId);
+        this.AcquireLock();
+        this.Samples.Add(sample);
+        this.ReleaseLock();
     }
 
     public void RecordSampleFrames(List<string> stackFrames, long weightUs = 1000L, int threadId = 1) {
         if (weightUs < 0L) { weightUs = 0L; }
-        List<string> copy = new List<string>();
-        if (stackFrames != null) {
-            for (int i = 0; i < stackFrames.Count; i = i + 1) {
+        int inCount = stackFrames != null ? stackFrames.Count : 0;
+        List<string> copy = new List<string>(inCount > 0 ? inCount : 1);
+        if (inCount > 0 && stackFrames != null) {
+#if ZAN_SPAN_BYTE_PTR
+            ReadOnlySpan<string> fspan = stackFrames.AsReadOnlySpan();
+            int flen = fspan.Length;
+            for (int i = 0; i < flen; i = i + 1) {
+                string f = fspan[i];
+                copy.Add(f != null ? f : "<unknown>");
+            }
+#else
+            for (int i = 0; i < inCount; i = i + 1) {
                 string f = stackFrames[i];
                 copy.Add(f != null ? f : "<unknown>");
             }
+#endif
         }
         if (copy.Count == 0) {
             copy.Add("<unknown>");
         }
-        lock (this) {
-            long nowUs = CurrentTimeUs();
-            this.Samples.Add(new SamplingProfileSample(copy, weightUs, nowUs - this.startTimestampUs, threadId));
-        }
+        long nowUs = SamplingProfiler.CurrentTimeUs();
+        SamplingProfileSample sample = new SamplingProfileSample(copy, weightUs, nowUs - this.startTimestampUs, threadId);
+        this.AcquireLock();
+        this.Samples.Add(sample);
+        this.ReleaseLock();
     }
 
     // 导出 Chrome Trace Event JSON（Perfetto / chrome://tracing 兼容）
     public string ExportChromeTraceJson() {
-        StringBuilder sb = new StringBuilder();
+        this.AcquireLock();
+        int n = this.Samples.Count;
+        StringBuilder sb = new StringBuilder(n * 112 + 64);
         sb.Append("{\"displayTimeUnit\":\"ms\",\"traceEvents\":[");
         long curTs = 0L;
-        lock (this) {
-            for (int i = 0; i < this.Samples.Count; i = i + 1) {
+        try {
+#if ZAN_SPAN_BYTE_PTR
+            ReadOnlySpan<SamplingProfileSample> sspan = this.Samples.AsReadOnlySpan();
+            int slen = sspan.Length;
+            for (int i = 0; i < slen; i = i + 1) {
+                if (i > 0) { sb.Append(","); }
+                SamplingProfileSample s = sspan[i];
+                ReadOnlySpan<string> fspan = s.StackFrames.AsReadOnlySpan();
+                int flen = fspan.Length;
+                string leaf = flen > 0 ? fspan[0] : "<unknown>";
+                sb.Append("{\"name\":\"");
+                Encoding.JsonEscapeTo(sb, leaf);
+                sb.Append("\",\"cat\":\"sample\",\"ph\":\"X\",\"ts\":");
+                sb.Append(curTs);
+                sb.Append(",\"dur\":");
+                sb.Append(s.WeightUs);
+                sb.Append(",\"pid\":1,\"tid\":");
+                sb.Append(s.ThreadId);
+                sb.Append(",\"args\":{\"stack\":[");
+                for (int j = 0; j < flen; j = j + 1) {
+                    if (j > 0) { sb.Append(","); }
+                    sb.Append("\"");
+                    Encoding.JsonEscapeTo(sb, fspan[j]);
+                    sb.Append("\"");
+                }
+                sb.Append("]}}");
+                curTs = curTs + s.WeightUs;
+            }
+#else
+            for (int i = 0; i < n; i = i + 1) {
                 if (i > 0) { sb.Append(","); }
                 SamplingProfileSample s = this.Samples[i];
                 string leaf = s.StackFrames.Count > 0 ? s.StackFrames[0] : "<unknown>";
                 sb.Append("{\"name\":\"");
                 Encoding.JsonEscapeTo(sb, leaf);
                 sb.Append("\",\"cat\":\"sample\",\"ph\":\"X\",\"ts\":");
-                sb.Append(Convert.ToString(curTs));
+                sb.Append(curTs);
                 sb.Append(",\"dur\":");
-                sb.Append(Convert.ToString(s.WeightUs));
+                sb.Append(s.WeightUs);
                 sb.Append(",\"pid\":1,\"tid\":");
-                sb.Append(Convert.ToString(s.ThreadId));
+                sb.Append(s.ThreadId);
                 sb.Append(",\"args\":{\"stack\":[");
                 for (int j = 0; j < s.StackFrames.Count; j = j + 1) {
                     if (j > 0) { sb.Append(","); }
@@ -154,118 +255,186 @@ public class SamplingProfiler {
                 sb.Append("]}}");
                 curTs = curTs + s.WeightUs;
             }
+#endif
+        } finally {
+            this.ReleaseLock();
         }
         sb.Append("]}");
         return sb.ToString();
     }
 
+    [AlwaysInline]
+    private static byte[] EnsurePbCap(byte[] buf, int pos, int need) {
+        if (pos + need <= buf.Length) { return buf; }
+        int cap = buf.Length * 2;
+        while (cap < pos + need) { cap = cap * 2; }
+        byte[] next = new byte[cap];
+        if (pos > 0) { NativeMemory.Copy((nint)next, (nint)buf, pos); }
+        return next;
+    }
+
+    [AlwaysInline]
+    private static int PutVarintRaw(nint dst, int pos, ulong val) {
+        ulong v = val;
+        int p = pos;
+        while (v >= 128UL) {
+            NativeMemory.At<byte>(dst, (long)p) = (byte)((v & 127UL) | 128UL);
+            p = p + 1;
+            v = v >> 7;
+        }
+        NativeMemory.At<byte>(dst, (long)p) = (byte)v;
+        return p + 1;
+    }
+
+    [AlwaysInline]
+    private static int PutVarintFieldRaw(nint dst, int pos, int fieldNum, ulong val) {
+        int p = SamplingProfiler.PutVarintRaw(dst, pos, (ulong)(fieldNum << 3));
+        return SamplingProfiler.PutVarintRaw(dst, p, val);
+    }
+
+    [AlwaysInline]
+    private static int PutBytesFieldRaw(nint dst, int pos, int fieldNum, nint src, int len) {
+        int p = SamplingProfiler.PutVarintRaw(dst, pos, (ulong)((fieldNum << 3) | 2));
+        p = SamplingProfiler.PutVarintRaw(dst, p, (ulong)len);
+        if (len > 0) {
+            NativeMemory.Copy(dst + (nint)p, src, len);
+            p = p + len;
+        }
+        return p;
+    }
+
     // 导出 Google pprof 兼容的二进制 protobuf (perftools.profiles.Profile)
     public byte[] ExportPprofBytes() {
-        List<string> strTable = new List<string>();
-        Dictionary<string, int> strIdx = new Dictionary<string, int>();
-        strTable.Add("");
-        strIdx[""] = 0;
-
-        List<string> fnNames = new List<string>();
-        Dictionary<string, int> fnIds = new Dictionary<string, int>();
-
-        List<SamplingProfileSample> snapshot = new List<SamplingProfileSample>();
-        lock (this) {
-            for (int i = 0; i < this.Samples.Count; i = i + 1) {
-                snapshot.Add(this.Samples[i]);
-            }
+        this.AcquireLock();
+        int sampleCount = this.Samples.Count;
+        SamplingProfileSample[] snapshot = new SamplingProfileSample[sampleCount];
+        int totalFrames = 0;
+        for (int i = 0; i < sampleCount; i = i + 1) {
+            SamplingProfileSample s = this.Samples[i];
+            ZanCoreRt.ArrSet<SamplingProfileSample>(snapshot, i, s);
+            totalFrames = totalFrames + s.StackFrames.Count;
         }
+        this.ReleaseLock();
 
-        int cpuStr = 1;
+        List<string> strTable = new List<string>(24);
+        strTable.Add("");
         strTable.Add("cpu");
-        strIdx["cpu"] = 1;
-        int usStr = 2;
         strTable.Add("microseconds");
-        strIdx["microseconds"] = 2;
-        int unknownFileStr = 3;
         strTable.Add("<zan>");
-        strIdx["<zan>"] = 3;
 
-        for (int i = 0; i < snapshot.Count; i = i + 1) {
-            SamplingProfileSample s = snapshot[i];
-            for (int j = 0; j < s.StackFrames.Count; j = j + 1) {
-                string key = s.StackFrames[j] != null ? s.StackFrames[j] : "<unknown>";
-                int existingFnId = 0;
-                if (!fnIds.TryGetValue(key, out existingFnId)) {
-                    int newId = fnNames.Count + 1;
+        List<string> fnNames = new List<string>(16);
+        List<int> fnStrIndices = new List<int>(16);
+        Dictionary<string, int> fnIds = new Dictionary<string, int>(16);
+        int[] resolvedFids = new int[totalFrames > 0 ? totalFrames : 1];
+        int fidCursor = 0;
+        int totalStrBytes = 24;
+
+        nint lastKeyPtr = (nint)0;
+        int lastFid = 0;
+
+        for (int i = 0; i < sampleCount; i = i + 1) {
+            SamplingProfileSample s = ZanCoreRt.ArrAt<SamplingProfileSample>(snapshot, i);
+            List<string> frames = s.StackFrames;
+            int fcnt = frames.Count;
+            for (int j = 0; j < fcnt; j = j + 1) {
+                string rawF = frames[j];
+                string key = rawF != null ? rawF : "<unknown>";
+                int fid = 0;
+                if ((nint)key == lastKeyPtr && lastFid > 0) {
+                    fid = lastFid;
+                } else if (!fnIds.TryGetValue(key, out fid)) {
+                    fid = fnNames.Count + 1;
                     fnNames.Add(key);
-                    fnIds[key] = newId;
-                    int sIdx = 0;
-                    if (!strIdx.TryGetValue(key, out sIdx)) {
+                    fnIds[key] = fid;
+                    int sIdx = -1;
+                    if (key.Length == 0) { sIdx = 0; }
+                    else if (key == "cpu") { sIdx = 1; }
+                    else if (key == "microseconds") { sIdx = 2; }
+                    else if (key == "<zan>") { sIdx = 3; }
+                    else {
                         sIdx = strTable.Count;
                         strTable.Add(key);
-                        strIdx[key] = sIdx;
+                        totalStrBytes = totalStrBytes + key.Length;
                     }
+                    fnStrIndices.Add(sIdx);
                 }
+                lastKeyPtr = (nint)key;
+                lastFid = fid;
+                ZanCoreRt.ArrSet<int>(resolvedFids, fidCursor, fid);
+                fidCursor = fidCursor + 1;
             }
         }
 
-        List<byte> pb = new List<byte>();
+        int fnCount = fnNames.Count;
+        int initCap = sampleCount * 16 + totalFrames * 3 + fnCount * 36 + totalStrBytes + strTable.Count * 4 + 128;
+        byte[] pb = new byte[initCap];
+        byte[] sub = new byte[128];
+        byte[] lnBuf = new byte[24];
+        byte[] vtBuf = new byte[16];
+        int vtLen = SamplingProfiler.PutVarintFieldRaw((nint)vtBuf, 0, 1, 1UL);
+        vtLen = SamplingProfiler.PutVarintFieldRaw((nint)vtBuf, vtLen, 2, 2UL);
 
-        // field 1: sample_type (ValueType { int64 type=1, int64 unit=2 })
-        List<byte> vt = new List<byte>();
-        WriteVarintField(vt, 1, (ulong)cpuStr);
-        WriteVarintField(vt, 2, (ulong)usStr);
-        WriteBytesField(pb, 1, vt);
+        int pos = 0;
+        pb = SamplingProfiler.EnsurePbCap(pb, pos, vtLen + 8);
+        pos = SamplingProfiler.PutBytesFieldRaw((nint)pb, pos, 1, (nint)vtBuf, vtLen);
 
-        // field 2: sample (Sample { repeated uint64 location_id=1, repeated int64 value=2 })
-        for (int i = 0; i < snapshot.Count; i = i + 1) {
-            SamplingProfileSample s = snapshot[i];
-            List<byte> sm = new List<byte>();
-            for (int j = 0; j < s.StackFrames.Count; j = j + 1) {
-                string key = s.StackFrames[j] != null ? s.StackFrames[j] : "<unknown>";
-                int fid = 1;
-                fnIds.TryGetValue(key, out fid);
-                WriteVarintField(sm, 1, (ulong)fid);
+        int readCursor = 0;
+        for (int i = 0; i < sampleCount; i = i + 1) {
+            SamplingProfileSample s = ZanCoreRt.ArrAt<SamplingProfileSample>(snapshot, i);
+            int fcnt = s.StackFrames.Count;
+            int maxSubNeed = fcnt * 6 + 16;
+            if (maxSubNeed > sub.Length) { sub = new byte[maxSubNeed * 2]; }
+            nint subPtr = (nint)sub;
+            int sp = 0;
+            for (int j = 0; j < fcnt; j = j + 1) {
+                int fid = ZanCoreRt.ArrAt<int>(resolvedFids, readCursor);
+                readCursor = readCursor + 1;
+                sp = SamplingProfiler.PutVarintFieldRaw(subPtr, sp, 1, (ulong)fid);
             }
-            WriteVarintField(sm, 2, (ulong)s.WeightUs);
-            WriteBytesField(pb, 2, sm);
+            sp = SamplingProfiler.PutVarintFieldRaw(subPtr, sp, 2, (ulong)s.WeightUs);
+            pb = SamplingProfiler.EnsurePbCap(pb, pos, sp + 12);
+            pos = SamplingProfiler.PutBytesFieldRaw((nint)pb, pos, 2, subPtr, sp);
         }
 
-        // field 4: location (Location { uint64 id=1, repeated Line line=4 { uint64 function_id=1, int64 line=2 } })
-        for (int i = 0; i < fnNames.Count; i = i + 1) {
+        nint lnPtr = (nint)lnBuf;
+        for (int i = 0; i < fnCount; i = i + 1) {
             ulong id = (ulong)(i + 1);
-            List<byte> ln = new List<byte>();
-            WriteVarintField(ln, 1, id);
-            WriteVarintField(ln, 2, 1UL);
-            List<byte> loc = new List<byte>();
-            WriteVarintField(loc, 1, id);
-            WriteBytesField(loc, 4, ln);
-            WriteBytesField(pb, 4, loc);
+            int lp = SamplingProfiler.PutVarintFieldRaw(lnPtr, 0, 1, id);
+            lp = SamplingProfiler.PutVarintFieldRaw(lnPtr, lp, 2, 1UL);
+            nint subPtr = (nint)sub;
+            int sp = SamplingProfiler.PutVarintFieldRaw(subPtr, 0, 1, id);
+            sp = SamplingProfiler.PutBytesFieldRaw(subPtr, sp, 4, lnPtr, lp);
+            pb = SamplingProfiler.EnsurePbCap(pb, pos, sp + 12);
+            pos = SamplingProfiler.PutBytesFieldRaw((nint)pb, pos, 4, subPtr, sp);
         }
 
-        // field 5: function (Function { uint64 id=1, int64 name=2, int64 system_name=3, int64 filename=4 })
-        for (int i = 0; i < fnNames.Count; i = i + 1) {
+        for (int i = 0; i < fnCount; i = i + 1) {
             ulong id = (ulong)(i + 1);
-            int nIdx = 0;
-            strIdx.TryGetValue(fnNames[i], out nIdx);
-            List<byte> fn = new List<byte>();
-            WriteVarintField(fn, 1, id);
-            WriteVarintField(fn, 2, (ulong)nIdx);
-            WriteVarintField(fn, 3, (ulong)nIdx);
-            WriteVarintField(fn, 4, (ulong)unknownFileStr);
-            WriteBytesField(pb, 5, fn);
+            ulong nIdx = (ulong)fnStrIndices[i];
+            nint subPtr = (nint)sub;
+            int sp = SamplingProfiler.PutVarintFieldRaw(subPtr, 0, 1, id);
+            sp = SamplingProfiler.PutVarintFieldRaw(subPtr, sp, 2, nIdx);
+            sp = SamplingProfiler.PutVarintFieldRaw(subPtr, sp, 3, nIdx);
+            sp = SamplingProfiler.PutVarintFieldRaw(subPtr, sp, 4, 3UL);
+            pb = SamplingProfiler.EnsurePbCap(pb, pos, sp + 12);
+            pos = SamplingProfiler.PutBytesFieldRaw((nint)pb, pos, 5, subPtr, sp);
         }
 
-        // field 6: string_table (repeated string)
-        for (int i = 0; i < strTable.Count; i = i + 1) {
-            byte[] utf8 = Encoding.GetBytes(strTable[i]);
-            WriteRawBytesField(pb, 6, utf8);
+        int strCount = strTable.Count;
+        for (int i = 0; i < strCount; i = i + 1) {
+            string st = strTable[i];
+            int slen = st.Length;
+            pb = SamplingProfiler.EnsurePbCap(pb, pos, slen + 12);
+            pos = SamplingProfiler.PutBytesFieldRaw((nint)pb, pos, 6, (nint)st, slen);
         }
 
-        // field 11: period_type, field 12: period (microseconds)
-        WriteBytesField(pb, 11, vt);
-        WriteVarintField(pb, 12, (ulong)((long)this.IntervalMs * 1000L));
+        pb = SamplingProfiler.EnsurePbCap(pb, pos, vtLen + 24);
+        pos = SamplingProfiler.PutBytesFieldRaw((nint)pb, pos, 11, (nint)vtBuf, vtLen);
+        pos = SamplingProfiler.PutVarintFieldRaw((nint)pb, pos, 12, (ulong)((long)this.IntervalMs * 1000L));
 
-        byte[] outArr = new byte[pb.Count];
-        for (int i = 0; i < pb.Count; i = i + 1) {
-            outArr[i] = pb[i];
-        }
+        if (pos == pb.Length) { return pb; }
+        byte[] outArr = new byte[pos];
+        if (pos > 0) { NativeMemory.Copy((nint)outArr, (nint)pb, pos); }
         return outArr;
     }
 
@@ -278,34 +447,5 @@ public class SamplingProfiler {
     public void WriteChromeTraceFile(string path) {
         if (path == null || path.Length == 0) { return; }
         File.WriteAllText(path, this.ExportChromeTraceJson());
-    }
-
-    private static void WriteVarint(List<byte> dst, ulong val) {
-        while (val >= 128UL) {
-            dst.Add((byte)((val & 127UL) | 128UL));
-            val = val >> 7;
-        }
-        dst.Add((byte)val);
-    }
-
-    private static void WriteVarintField(List<byte> dst, int fieldNum, ulong val) {
-        WriteVarint(dst, (ulong)((fieldNum << 3) | 0));
-        WriteVarint(dst, val);
-    }
-
-    private static void WriteBytesField(List<byte> dst, int fieldNum, List<byte> payload) {
-        WriteVarint(dst, (ulong)((fieldNum << 3) | 2));
-        WriteVarint(dst, (ulong)payload.Count);
-        for (int i = 0; i < payload.Count; i = i + 1) {
-            dst.Add(payload[i]);
-        }
-    }
-
-    private static void WriteRawBytesField(List<byte> dst, int fieldNum, byte[] payload) {
-        WriteVarint(dst, (ulong)((fieldNum << 3) | 2));
-        WriteVarint(dst, (ulong)payload.Length);
-        for (int i = 0; i < payload.Length; i = i + 1) {
-            dst.Add(payload[i]);
-        }
     }
 }

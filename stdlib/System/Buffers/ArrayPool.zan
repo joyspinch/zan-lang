@@ -9,15 +9,15 @@ namespace System.Buffers;
 public class ArrayPool : IDisposable {
     static ArrayPool shared = new ArrayPool();
 
-    public List<ByteArrayBucket> buckets;
+    public ByteArrayBucket[] buckets;
+    private int bucketCount;
 
     public ArrayPool() {
-        this.buckets = new List<ByteArrayBucket>();
-        // 阶梯容量梯度：16B 到 1MB 共 17 个 bucket
+        this.buckets = new ByteArrayBucket[17];
+        this.bucketCount = 17;
         int sz = 16;
         for (int i = 0; i < 17; i = i + 1) {
-            // 每桶最多缓存 32 个复用块
-            this.buckets.Add(new ByteArrayBucket(sz, 32));
+            this.buckets[i] = new ByteArrayBucket(sz, 32);
             sz = sz * 2;
         }
     }
@@ -29,30 +29,38 @@ public class ArrayPool : IDisposable {
         if (maxArraysPerBucket <= 0) {
             throw new ArgumentOutOfRangeException("maxArraysPerBucket", "maxArraysPerBucket must be positive");
         }
-        this.buckets = new List<ByteArrayBucket>();
+        int cnt = 0;
+        int probe = 16;
+        while (probe <= maxArrayLength) {
+            cnt = cnt + 1;
+            if (probe > 0x3fffffff) { break; }
+            probe = probe * 2;
+        }
+        this.buckets = new ByteArrayBucket[cnt];
+        this.bucketCount = cnt;
         int sz = 16;
-        while (sz <= maxArrayLength) {
-            this.buckets.Add(new ByteArrayBucket(sz, maxArraysPerBucket));
-            if (sz > 0x3fffffff) { break; }
+        for (int i = 0; i < cnt; i = i + 1) {
+            this.buckets[i] = new ByteArrayBucket(sz, maxArraysPerBucket);
             sz = sz * 2;
         }
     }
 
-
     public void Dispose() {
         if (this.buckets != null) {
-            for (int i = 0; i < this.buckets.Count; i = i + 1) {
+            for (int i = 0; i < this.bucketCount; i = i + 1) {
                 ByteArrayBucket b = this.buckets[i];
                 if (b != null) {
                     b.Dispose();
+                    this.buckets[i] = null;
                 }
             }
-            this.buckets.Clear();
+            this.bucketCount = 0;
         }
     }
 
     // 全局共享缓冲池单例。
     public static ArrayPool Shared {
+        [AlwaysInline]
         get {
             return ArrayPool.shared;
         }
@@ -70,9 +78,10 @@ public class ArrayPool : IDisposable {
 
     // 快速计算容量对应的桶下标。由于桶按 2 的整数次幂以 16B 起步倍增：
     // 16B -> 0, 32B -> 1, 64B -> 2, ..., 1MB -> 16
+    [AlwaysInline]
     public static int SelectBucketIndex(int bytes) {
         if (bytes <= 16) { return 0; }
-        return 32 - BitOperations.LeadingZeroCount(bytes - 1) - 4;
+        return 28 - BitOperations.LeadingZeroCount(bytes - 1);
     }
 
     // 租借长度不小于 minimumLength 字节的缓冲区。O(1) 单周期指令直通。
@@ -84,10 +93,9 @@ public class ArrayPool : IDisposable {
             minimumLength = 16;
         }
         int idx = ArrayPool.SelectBucketIndex(minimumLength);
-        if (idx >= 0 && idx < this.buckets.Count) {
+        if ((uint)idx < (uint)this.bucketCount) {
             return this.buckets[idx].Rent();
         }
-        // 超过梯度上限直接分配
         return new byte[minimumLength];
     }
 
@@ -106,9 +114,9 @@ public class ArrayPool : IDisposable {
     public void Return(byte[] array, bool clearArray) {
         if (array == null) { return; }
         int len = array.Length;
-        if (len >= 16 && BitOperations.IsPow2(len)) {
-            int idx = ArrayPool.SelectBucketIndex(len);
-            if (idx >= 0 && idx < this.buckets.Count) {
+        if (len >= 16 && (len & (len - 1)) == 0) {
+            int idx = 28 - BitOperations.LeadingZeroCount(len - 1);
+            if ((uint)idx < (uint)this.bucketCount) {
                 ByteArrayBucket b = this.buckets[idx];
                 if (b.bufferLength == len) {
                     b.Return(array, clearArray);
@@ -116,7 +124,6 @@ public class ArrayPool : IDisposable {
                 }
             }
         }
-        // 未入池（超规格或非 2 的幂）时，仍须履行 clearArray 机密擦除契约。
         if (clearArray && len > 0) {
             NativeMemory.Fill((nint)array, 0, len);
         }

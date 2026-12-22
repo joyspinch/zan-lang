@@ -8,8 +8,9 @@ namespace System.Buffers;
 public class ByteArrayBucket : IDisposable {
     public int bufferLength;
     public int maxCount;
-    public List<byte[]> buffers;
-    public nint syncLock;
+    private byte[][] slots;
+    private int count;
+    private int spinLock;
     private bool disposed;
 
     public ByteArrayBucket(int bufferLength, int maxCount) {
@@ -21,29 +22,56 @@ public class ByteArrayBucket : IDisposable {
         }
         this.bufferLength = bufferLength;
         this.maxCount = maxCount;
-        this.buffers = new List<byte[]>();
-        this.syncLock = 0;
+        this.slots = new byte[maxCount > 0 ? maxCount : 1][];
+        this.count = 0;
+        this.spinLock = 0;
         this.disposed = false;
     }
 
-    public void Dispose() {
-        lock (this) {
-            this.disposed = true;
-            if (this.buffers != null) {
-                this.buffers.Clear();
+    [AlwaysInline]
+    private void AcquireLock() {
+        if (Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            return;
+        }
+        this.AcquireLockSlow();
+    }
+
+    [NoInline]
+    private void AcquireLockSlow() {
+        while (!Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            while (Atomic.Load(ref this.spinLock, MemoryOrder.Relaxed) != 0) {
+                Atomic.Pause();
             }
         }
     }
 
-    public byte[] Rent() {
-        lock (this) {
-            if (!this.disposed && this.buffers != null && this.buffers.Count > 0) {
-                int lastIdx = this.buffers.Count - 1;
-                byte[] arr = this.buffers[lastIdx];
-                this.buffers.RemoveAt(lastIdx);
-                return arr;
-            }
+    [AlwaysInline]
+    private void ReleaseLock() {
+        Atomic.Store(ref this.spinLock, 0, MemoryOrder.Release);
+    }
+
+    public void Dispose() {
+        this.AcquireLock();
+        this.disposed = true;
+        int n = this.count;
+        for (int i = 0; i < n; i = i + 1) {
+            this.slots[i] = null;
         }
+        this.count = 0;
+        this.ReleaseLock();
+    }
+
+    public byte[] Rent() {
+        this.AcquireLock();
+        if (!this.disposed && this.count > 0) {
+            int lastIdx = this.count - 1;
+            this.count = lastIdx;
+            byte[] arr = this.slots[lastIdx];
+            this.slots[lastIdx] = null;
+            this.ReleaseLock();
+            return arr;
+        }
+        this.ReleaseLock();
         return new byte[this.bufferLength];
     }
 
@@ -54,19 +82,21 @@ public class ByteArrayBucket : IDisposable {
         if (clearArray) {
             NativeMemory.Fill((nint)array, 0, array.Length);
         }
-        lock (this) {
-            if (this.disposed || this.buffers == null) {
-                return;
-            }
-            if (this.buffers.Count >= this.maxCount) {
-                return;
-            }
-            for (int i = 0; i < this.buffers.Count; i = i + 1) {
-                if (this.buffers[i] == array) {
-                    return;
+        this.AcquireLock();
+        if (!this.disposed && this.count < this.maxCount) {
+            int n = this.count;
+            bool dup = false;
+            for (int i = 0; i < n; i = i + 1) {
+                if (this.slots[i] == array) {
+                    dup = true;
+                    break;
                 }
             }
-            this.buffers.Add(array);
+            if (!dup) {
+                this.slots[n] = array;
+                this.count = n + 1;
+            }
         }
+        this.ReleaseLock();
     }
 }

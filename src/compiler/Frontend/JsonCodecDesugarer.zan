@@ -16,7 +16,7 @@ internal class JsonFieldSpec {
     public string JsonName;
     public string TypeText;
     public string ShortType;
-    public int Kind; // 1=string, 2=int, 3=short, 4=byte, 5=sbyte, 6=ushort, 7=uint, 8=long, 9=double, 10=float, 11=bool, 12=JsonValue, 13=List/Dict, 14=NestedClass
+    public int Kind; // 1=string, 2=int, 3=short, 4=byte, 5=sbyte, 6=ushort, 7=uint, 8=long, 9=double, 10=float, 11=bool, 12=JsonValue, 13=List/Dict, 14=NestedClass, 15=ulong
     public bool Writable;
     public bool Required;
     public string DefaultValue;
@@ -40,6 +40,8 @@ public class JsonCodecDesugarer {
             || !JsonCodecDesugarer.HasJsonCodecInterface(arena, interner, unitRoots)) {
             return;
         }
+        bool hasDirectReader = interner.Contains("JsonDirectReader")
+            && JsonCodecDesugarer.HasDirectReaderHelper(arena, interner, unitRoots);
 
         // Pass 1: collect all declared class names and seed target DTO names from Json.*<T> calls / [JsonSerializable].
         HashSet<string> allClasses = new HashSet<string>();
@@ -73,7 +75,7 @@ public class JsonCodecDesugarer {
 
         // Pass 2: synthesize static codec methods on eligible target classes.
         for (int u = 0; u < unitRoots.Count; u = u + 1) {
-            JsonCodecDesugarer.RewriteNode(arena, interner, diag, target, sourceMap, parser, unitRoots[u], "", allClasses, targetNames);
+            JsonCodecDesugarer.RewriteNode(arena, interner, diag, target, sourceMap, parser, unitRoots[u], "", allClasses, targetNames, hasDirectReader);
         }
     }
 
@@ -81,6 +83,51 @@ public class JsonCodecDesugarer {
         for (int u = 0; u < unitRoots.Count; u = u + 1) {
             if (JsonCodecDesugarer.FindCodecInNode(arena, interner, unitRoots[u], "")) {
                 return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool HasDirectReaderHelper(AstArena arena, StringInterner interner, List<int> unitRoots) {
+        for (int u = 0; u < unitRoots.Count; u = u + 1) {
+            if (JsonCodecDesugarer.FindDirectReaderInNode(arena, interner, unitRoots[u], "")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool FindDirectReaderInNode(AstArena arena, StringInterner interner, int nodeId, string curNs) {
+        if (nodeId < 0) { return false; }
+        AstNode n = arena.GetNode(nodeId);
+        if (n.Kind == AstKind.ClassDecl && n.NameId > 0) {
+            if (curNs == "Zan.Json" && interner.Get(n.NameId) == "JsonDirectReader" && (n.Flags & AstFlags.Public()) != 0) {
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    AstNode mem = arena.GetNode(arena.GetChild(nodeId, i));
+                    if (mem.Kind == AstKind.MethodDecl && mem.NameId > 0 && interner.Get(mem.NameId) == "DirectOpenObject") {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if (n.Kind == AstKind.Unit || n.Kind == AstKind.Namespace) {
+            string activeNs = curNs;
+            if (n.Kind == AstKind.Namespace && n.NameId > 0) {
+                string nsPart = interner.Get(n.NameId);
+                activeNs = curNs.Length > 0 ? (curNs + "." + nsPart) : nsPart;
+            }
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                int cid = arena.GetChild(nodeId, i);
+                AstNode cn = arena.GetNode(cid);
+                if (cn.Kind == AstKind.Namespace && cn.ListLen == 0 && cn.NameId > 0) {
+                    string nsPart = interner.Get(cn.NameId);
+                    activeNs = curNs.Length > 0 ? (curNs + "." + nsPart) : nsPart;
+                    continue;
+                }
+                if (JsonCodecDesugarer.FindDirectReaderInNode(arena, interner, cid, activeNs)) {
+                    return true;
+                }
             }
         }
         return false;
@@ -218,7 +265,8 @@ public class JsonCodecDesugarer {
         int nodeId,
         string curNs,
         HashSet<string> allClasses,
-        HashSet<string> targetNames
+        HashSet<string> targetNames,
+        bool hasDirectReader
     ) {
         if (nodeId < 0) { return; }
         AstNode n = arena.GetNode(nodeId);
@@ -236,7 +284,7 @@ public class JsonCodecDesugarer {
                     activeNs = curNs.Length > 0 ? (curNs + "." + nsPart) : nsPart;
                     continue;
                 }
-                JsonCodecDesugarer.RewriteNode(arena, interner, diag, target, sourceMap, parser, cid, activeNs, allClasses, targetNames);
+                JsonCodecDesugarer.RewriteNode(arena, interner, diag, target, sourceMap, parser, cid, activeNs, allClasses, targetNames, hasDirectReader);
             }
             return;
         }
@@ -248,7 +296,7 @@ public class JsonCodecDesugarer {
         for (int i = 0; i < n.ListLen; i = i + 1) {
             int mid = arena.GetChild(nodeId, i);
             if (arena.GetNode(mid).Kind == AstKind.ClassDecl) {
-                JsonCodecDesugarer.RewriteNode(arena, interner, diag, target, sourceMap, parser, mid, curNs, allClasses, targetNames);
+                JsonCodecDesugarer.RewriteNode(arena, interner, diag, target, sourceMap, parser, mid, curNs, allClasses, targetNames, hasDirectReader);
             }
         }
 
@@ -267,7 +315,8 @@ public class JsonCodecDesugarer {
             AstNode mem = arena.GetNode(mid);
             if (mem.Kind == AstKind.MethodDecl && mem.NameId > 0) {
                 string mn = interner.Get(mem.NameId);
-                if (mn == "ZanJsonWriteTo" || mn == "ZanJsonSerialize" || mn == "ZanJsonReadFrom" || mn == "ZanJsonDeserialize") {
+                if (mn == "ZanJsonWriteTo" || mn == "ZanJsonSerialize" || mn == "ZanJsonReadFrom"
+                    || mn == "ZanJsonDeserialize" || mn == "ZanJsonTryReadDirect") {
                     return;
                 }
             }
@@ -312,8 +361,8 @@ public class JsonCodecDesugarer {
         AstNode newBases = new AstNode(AstKind.NodeList, n.Span);
         n.B = arena.AllocNodeWithChildren(newBases, bases);
 
-        // 2. Synthesize ZanJsonWriteTo, ZanJsonSerialize, ZanJsonReadFrom, ZanJsonDeserialize.
-        string src = JsonCodecDesugarer.EmitCodecSource(clsName, fields);
+        // 2. Synthesize ZanJsonWriteTo, ZanJsonSerialize, ZanJsonReadFrom, ZanJsonTryReadDirect, ZanJsonDeserialize.
+        string src = JsonCodecDesugarer.EmitCodecSource(clsName, fields, hasDirectReader);
         int fileId = sourceMap.AddFile("<json-codec:" + clsName + ">", src);
         Lexer lexer = new Lexer(fileId, src, interner, diag, target);
         List<Token> tokens = lexer.Tokenize();
@@ -427,6 +476,7 @@ public class JsonCodecDesugarer {
         else if (typeText.StartsWith("List<") || typeText.StartsWith("System.Collections.Generic.List<") ||
                  typeText.StartsWith("Dict<") || typeText.StartsWith("Dictionary<") ||
                  typeText.StartsWith("System.Collections.Generic.Dictionary<")) { spec.Kind = 13; }
+        else if (typeText == "ulong" || typeText == "System.UInt64") { spec.Kind = 15; }
         else if (allClasses.Contains(spec.ShortType) && !typeText.Contains("<") && !typeText.Contains("[") && !typeText.Contains("?")) {
             spec.Kind = 14;
         } else {
@@ -450,7 +500,164 @@ public class JsonCodecDesugarer {
         return sb.ToString();
     }
 
-    private static string EmitCodecSource(string clsName, List<JsonFieldSpec> fields) {
+    private static bool IsPlainJsonKey(string s) {
+        if (s == null) { return false; }
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int b = s[i] & 255;
+            if (b < 32 || b == 34 || b == 92) { return false; }
+        }
+        return true;
+    }
+
+    private static bool CanEmitDirectReader(List<JsonFieldSpec> fields, bool hasDirectReader) {
+        if (!hasDirectReader || fields.Count > 62) { return false; }
+        for (int i = 0; i < fields.Count; i = i + 1) {
+            JsonFieldSpec f = fields[i];
+            bool isScalar = (f.Kind >= 1 && f.Kind <= 11) || f.Kind == 15;
+            if (!isScalar || !JsonCodecDesugarer.IsPlainJsonKey(f.JsonName)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static string EmitDirectKeyMatchExpr(string jsonName) {
+        int n = jsonName.Length;
+        if (n == 0) { return "kLen == 0"; }
+        if (n <= 6) {
+            StringBuilder kb = new StringBuilder(96);
+            kb.Append("kLen == " + Convert.ToString(n));
+            for (int i = 0; i < n; i = i + 1) {
+                int b = jsonName[i] & 255;
+                if (i == 0) {
+                    kb.Append(" && (json[kStart] & 255) == " + Convert.ToString(b));
+                } else {
+                    kb.Append(" && (json[kStart + " + Convert.ToString(i) + "] & 255) == " + Convert.ToString(b));
+                }
+            }
+            return kb.ToString();
+        }
+        int b0 = jsonName[0] & 255;
+        return "kLen == " + Convert.ToString(n)
+            + " && (json[kStart] & 255) == " + Convert.ToString(b0)
+            + " && Zan.Json.JsonDirectReader.DirectKeyEquals(json, kStart, kLen, \""
+            + JsonCodecDesugarer.EscapeZanString(jsonName) + "\")";
+    }
+
+    private static void EmitMissingDefaultsAndRequired(StringBuilder sb, List<JsonFieldSpec> fields, bool useMask) {
+        for (int i = 0; i < fields.Count; i = i + 1) {
+            JsonFieldSpec f = fields[i];
+            string missCond = useMask
+                ? ("(seenMask & (1L << " + Convert.ToString(i) + ")) == 0L")
+                : ("!seen" + Convert.ToString(i));
+            if (f.Required) {
+                sb.Append("        if (" + missCond + ") { throw new System.Exception(\"Missing required JSON property: " + JsonCodecDesugarer.EscapeZanString(f.JsonName) + "\"); }\n");
+            } else if (f.HasDefault && f.Writable) {
+                string lhs = "obj." + f.MemberName;
+                string dv = JsonCodecDesugarer.EscapeZanString(f.DefaultValue);
+                if (f.Kind == 1) { sb.Append("        if (" + missCond + ") { " + lhs + " = \"" + dv + "\"; }\n"); }
+                else if (f.Kind == 2) { sb.Append("        if (" + missCond + ") { " + lhs + " = System.Convert.ToInt32(\"" + dv + "\"); }\n"); }
+                else if (f.Kind == 3) { sb.Append("        if (" + missCond + ") { " + lhs + " = (short)System.Convert.ToInt32(\"" + dv + "\"); }\n"); }
+                else if (f.Kind == 4) { sb.Append("        if (" + missCond + ") { " + lhs + " = (byte)System.Convert.ToInt32(\"" + dv + "\"); }\n"); }
+                else if (f.Kind == 5) { sb.Append("        if (" + missCond + ") { " + lhs + " = (sbyte)System.Convert.ToInt32(\"" + dv + "\"); }\n"); }
+                else if (f.Kind == 6) { sb.Append("        if (" + missCond + ") { " + lhs + " = (ushort)System.Convert.ToInt32(\"" + dv + "\"); }\n"); }
+                else if (f.Kind == 7) { sb.Append("        if (" + missCond + ") { " + lhs + " = (uint)System.Convert.ToInt64(\"" + dv + "\"); }\n"); }
+                else if (f.Kind == 8) { sb.Append("        if (" + missCond + ") { " + lhs + " = System.Convert.ToInt64(\"" + dv + "\"); }\n"); }
+                else if (f.Kind == 15) { sb.Append("        if (" + missCond + ") { " + lhs + " = (ulong)System.Convert.ToInt64(\"" + dv + "\"); }\n"); }
+                else if (f.Kind == 9) { sb.Append("        if (" + missCond + ") { " + lhs + " = System.Convert.ToDouble(\"" + dv + "\"); }\n"); }
+                else if (f.Kind == 10) { sb.Append("        if (" + missCond + ") { " + lhs + " = (float)System.Convert.ToDouble(\"" + dv + "\"); }\n"); }
+                else if (f.Kind == 11) {
+                    bool bv = f.DefaultValue == "true" || f.DefaultValue == "1";
+                    sb.Append("        if (" + missCond + ") { " + lhs + " = " + (bv ? "true" : "false") + "; }\n");
+                }
+            }
+        }
+    }
+
+    private static void EmitDirectReaderMethod(StringBuilder sb, string clsName, List<JsonFieldSpec> fields) {
+        sb.Append("    private static " + clsName + " ZanJsonTryReadDirect(string json) {\n");
+        sb.Append("        int len = 0;\n");
+        sb.Append("        int pos = Zan.Json.JsonDirectReader.DirectOpenObject(json, out len);\n");
+        sb.Append("        if (pos < 0) { return null; }\n");
+        sb.Append("        " + clsName + " obj = new " + clsName + "();\n");
+        sb.Append("        long seenMask = 0L;\n");
+        sb.Append("        if ((json[pos] & 255) == 125) {\n");
+        sb.Append("            pos = pos + 1;\n");
+        sb.Append("        } else {\n");
+        sb.Append("            bool done = false;\n");
+        sb.Append("            while (!done) {\n");
+        sb.Append("                int kStart = 0;\n");
+        sb.Append("                int kLen = 0;\n");
+        sb.Append("                pos = Zan.Json.JsonDirectReader.DirectReadKey(json, pos, len, out kStart, out kLen);\n");
+        sb.Append("                if (pos < 0) { return null; }\n");
+        for (int i = 0; i < fields.Count; i = i + 1) {
+            JsonFieldSpec f = fields[i];
+            string idxStr = Convert.ToString(i);
+            sb.Append(i == 0 ? "                if (" : "                } else if (");
+            sb.Append(JsonCodecDesugarer.EmitDirectKeyMatchExpr(f.JsonName) + ") {\n");
+            sb.Append("                    if ((seenMask & (1L << " + idxStr + ")) != 0L) { return null; }\n");
+            sb.Append("                    seenMask = seenMask | (1L << " + idxStr + ");\n");
+            if (!f.Writable) {
+                sb.Append("                    pos = Zan.Json.JsonDirectReader.DirectSkipScalar(json, pos, len);\n");
+                sb.Append("                    if (pos < 0) { return null; }\n");
+            } else {
+                sb.Append("                    int np = Zan.Json.JsonDirectReader.DirectTryNull(json, pos, len);\n");
+                sb.Append("                    if (np < 0) { return null; }\n");
+                sb.Append("                    if (np > 0) { pos = np; }\n");
+                sb.Append("                    else {\n");
+                string lhs = "obj." + f.MemberName;
+                if (f.Kind == 1) {
+                    sb.Append("                        string sv = \"\";\n");
+                    sb.Append("                        pos = Zan.Json.JsonDirectReader.DirectReadString(json, pos, len, out sv);\n");
+                    sb.Append("                        if (pos < 0) { return null; }\n");
+                    sb.Append("                        " + lhs + " = sv;\n");
+                } else if (f.Kind >= 2 && f.Kind <= 8 || f.Kind == 15) {
+                    sb.Append("                        long lv = 0L;\n");
+                    sb.Append("                        pos = Zan.Json.JsonDirectReader.DirectReadInt64(json, pos, len, out lv);\n");
+                    sb.Append("                        if (pos < 0) { return null; }\n");
+                    if (f.Kind == 2) { sb.Append("                        " + lhs + " = (int)lv;\n"); }
+                    else if (f.Kind == 3) { sb.Append("                        " + lhs + " = (short)lv;\n"); }
+                    else if (f.Kind == 4) { sb.Append("                        " + lhs + " = (byte)lv;\n"); }
+                    else if (f.Kind == 5) { sb.Append("                        " + lhs + " = (sbyte)lv;\n"); }
+                    else if (f.Kind == 6) { sb.Append("                        " + lhs + " = (ushort)lv;\n"); }
+                    else if (f.Kind == 7) { sb.Append("                        " + lhs + " = (uint)lv;\n"); }
+                    else if (f.Kind == 8) { sb.Append("                        " + lhs + " = lv;\n"); }
+                    else { sb.Append("                        " + lhs + " = (ulong)lv;\n"); }
+                } else if (f.Kind == 9 || f.Kind == 10) {
+                    sb.Append("                        double dv = 0.0;\n");
+                    sb.Append("                        pos = Zan.Json.JsonDirectReader.DirectReadDouble(json, pos, len, out dv);\n");
+                    sb.Append("                        if (pos < 0) { return null; }\n");
+                    if (f.Kind == 9) { sb.Append("                        " + lhs + " = dv;\n"); }
+                    else { sb.Append("                        " + lhs + " = (float)dv;\n"); }
+                } else if (f.Kind == 11) {
+                    sb.Append("                        bool bv = false;\n");
+                    sb.Append("                        pos = Zan.Json.JsonDirectReader.DirectReadBool(json, pos, len, out bv);\n");
+                    sb.Append("                        if (pos < 0) { return null; }\n");
+                    sb.Append("                        " + lhs + " = bv;\n");
+                }
+                sb.Append("                    }\n");
+            }
+        }
+        if (fields.Count > 0) {
+            sb.Append("                } else {\n");
+            sb.Append("                    pos = Zan.Json.JsonDirectReader.DirectSkipScalar(json, pos, len);\n");
+            sb.Append("                    if (pos < 0) { return null; }\n");
+            sb.Append("                }\n");
+        } else {
+            sb.Append("                pos = Zan.Json.JsonDirectReader.DirectSkipScalar(json, pos, len);\n");
+            sb.Append("                if (pos < 0) { return null; }\n");
+        }
+        sb.Append("                pos = Zan.Json.JsonDirectReader.DirectNextPropOrEnd(json, pos, len, out done);\n");
+        sb.Append("                if (pos < 0) { return null; }\n");
+        sb.Append("            }\n");
+        sb.Append("        }\n");
+        sb.Append("        if (!Zan.Json.JsonDirectReader.DirectCheckEof(json, pos, len)) { return null; }\n");
+        JsonCodecDesugarer.EmitMissingDefaultsAndRequired(sb, fields, true);
+        sb.Append("        return obj;\n");
+        sb.Append("    }\n");
+    }
+
+    private static string EmitCodecSource(string clsName, List<JsonFieldSpec> fields, bool hasDirectReader) {
         StringBuilder sb = new StringBuilder();
         sb.Append("class ZanJsonCodecStub {\n");
 
@@ -458,8 +665,10 @@ public class JsonCodecDesugarer {
         sb.Append("    public void ZanJsonWriteTo(System.StringBuilder sb, int depth) {\n");
         sb.Append("        if (depth > 512) { throw new System.InvalidOperationException(\"JSON serialization exceeded maximum depth of 512 (possible cyclic reference)\"); }\n");
         sb.Append("        sb.Append(\"{\");\n");
+        int estCap = 8;
         for (int i = 0; i < fields.Count; i = i + 1) {
             JsonFieldSpec f = fields[i];
+            estCap = estCap + f.JsonName.Length + (f.Kind == 1 ? 20 : 12);
             string prefix = (i > 0 ? ",\"" : "\"") + JsonCodecDesugarer.EscapeZanString(f.JsonName) + "\":";
             sb.Append("        sb.Append(\"");
             sb.Append(JsonCodecDesugarer.EscapeZanString(prefix));
@@ -471,7 +680,7 @@ public class JsonCodecDesugarer {
                 sb.Append("        sb.Append((int)" + acc + ");\n");
             } else if (f.Kind == 7) {
                 sb.Append("        sb.Append((long)" + acc + ");\n");
-            } else if (f.Kind == 8) {
+            } else if (f.Kind == 8 || f.Kind == 15) {
                 sb.Append("        sb.Append(" + acc + ");\n");
             } else if (f.Kind == 9) {
                 sb.Append("        Zan.Json.Json.WriteFiniteDouble(sb, " + acc + ");\n");
@@ -488,10 +697,13 @@ public class JsonCodecDesugarer {
         sb.Append("        sb.Append(\"}\");\n");
         sb.Append("    }\n");
 
+        if (estCap < 32) { estCap = 32; }
+        else if (estCap > 4096) { estCap = 4096; }
+
         // 2. ZanJsonSerialize
         sb.Append("    public static string ZanJsonSerialize(" + clsName + " obj) {\n");
         sb.Append("        if (obj == null) { return \"null\"; }\n");
-        sb.Append("        System.StringBuilder sb = new System.StringBuilder();\n");
+        sb.Append("        System.StringBuilder sb = new System.StringBuilder(" + Convert.ToString(estCap) + ");\n");
         sb.Append("        obj.ZanJsonWriteTo(sb, 0);\n");
         sb.Append("        return sb.ToString();\n");
         sb.Append("    }\n");
@@ -523,6 +735,7 @@ public class JsonCodecDesugarer {
                 else if (f.Kind == 6) { sb.Append("                        " + lhs + " = (ushort)doc.IntAt(fv, 0);\n"); }
                 else if (f.Kind == 7) { sb.Append("                        " + lhs + " = (uint)doc.LongAt(fv, 0L);\n"); }
                 else if (f.Kind == 8) { sb.Append("                        " + lhs + " = doc.LongAt(fv, 0L);\n"); }
+                else if (f.Kind == 15) { sb.Append("                        " + lhs + " = (ulong)doc.LongAt(fv, 0L);\n"); }
                 else if (f.Kind == 9) { sb.Append("                        " + lhs + " = doc.DoubleAt(fv, 0.0);\n"); }
                 else if (f.Kind == 10) { sb.Append("                        " + lhs + " = (float)doc.DoubleAt(fv, 0.0);\n"); }
                 else if (f.Kind == 11) { sb.Append("                        " + lhs + " = doc.BoolAt(fv, false);\n"); }
@@ -537,34 +750,21 @@ public class JsonCodecDesugarer {
         }
         sb.Append("            pCur = doc.NextProperty(pCur);\n");
         sb.Append("        }\n");
-        for (int i = 0; i < fields.Count; i = i + 1) {
-            JsonFieldSpec f = fields[i];
-            if (f.Required) {
-                sb.Append("        if (!seen" + Convert.ToString(i) + ") { throw new System.Exception(\"Missing required JSON property: " + JsonCodecDesugarer.EscapeZanString(f.JsonName) + "\"); }\n");
-            } else if (f.HasDefault && f.Writable) {
-                string lhs = "obj." + f.MemberName;
-                string dv = JsonCodecDesugarer.EscapeZanString(f.DefaultValue);
-                if (f.Kind == 1) { sb.Append("        if (!seen" + Convert.ToString(i) + ") { " + lhs + " = \"" + dv + "\"; }\n"); }
-                else if (f.Kind == 2) { sb.Append("        if (!seen" + Convert.ToString(i) + ") { " + lhs + " = System.Convert.ToInt32(\"" + dv + "\"); }\n"); }
-                else if (f.Kind == 3) { sb.Append("        if (!seen" + Convert.ToString(i) + ") { " + lhs + " = (short)System.Convert.ToInt32(\"" + dv + "\"); }\n"); }
-                else if (f.Kind == 4) { sb.Append("        if (!seen" + Convert.ToString(i) + ") { " + lhs + " = (byte)System.Convert.ToInt32(\"" + dv + "\"); }\n"); }
-                else if (f.Kind == 5) { sb.Append("        if (!seen" + Convert.ToString(i) + ") { " + lhs + " = (sbyte)System.Convert.ToInt32(\"" + dv + "\"); }\n"); }
-                else if (f.Kind == 6) { sb.Append("        if (!seen" + Convert.ToString(i) + ") { " + lhs + " = (ushort)System.Convert.ToInt32(\"" + dv + "\"); }\n"); }
-                else if (f.Kind == 7) { sb.Append("        if (!seen" + Convert.ToString(i) + ") { " + lhs + " = (uint)System.Convert.ToInt64(\"" + dv + "\"); }\n"); }
-                else if (f.Kind == 8) { sb.Append("        if (!seen" + Convert.ToString(i) + ") { " + lhs + " = System.Convert.ToInt64(\"" + dv + "\"); }\n"); }
-                else if (f.Kind == 9) { sb.Append("        if (!seen" + Convert.ToString(i) + ") { " + lhs + " = System.Convert.ToDouble(\"" + dv + "\"); }\n"); }
-                else if (f.Kind == 10) { sb.Append("        if (!seen" + Convert.ToString(i) + ") { " + lhs + " = (float)System.Convert.ToDouble(\"" + dv + "\"); }\n"); }
-                else if (f.Kind == 11) {
-                    bool bv = f.DefaultValue == "true" || f.DefaultValue == "1";
-                    sb.Append("        if (!seen" + Convert.ToString(i) + ") { " + lhs + " = " + (bv ? "true" : "false") + "; }\n");
-                }
-            }
-        }
+        JsonCodecDesugarer.EmitMissingDefaultsAndRequired(sb, fields, false);
         sb.Append("        return obj;\n");
         sb.Append("    }\n");
 
+        bool emitDirect = JsonCodecDesugarer.CanEmitDirectReader(fields, hasDirectReader);
+        if (emitDirect) {
+            JsonCodecDesugarer.EmitDirectReaderMethod(sb, clsName, fields);
+        }
+
         // 4. ZanJsonDeserialize
         sb.Append("    public static " + clsName + " ZanJsonDeserialize(string json) {\n");
+        if (emitDirect) {
+            sb.Append("        " + clsName + " direct = " + clsName + ".ZanJsonTryReadDirect(json);\n");
+            sb.Append("        if (direct != null) { return direct; }\n");
+        }
         sb.Append("        Zan.Json.JsonScratch sc = null;\n");
         sb.Append("        Zan.Json.JsonDoc doc = Zan.Json.Json.BorrowDocForStatic(json, out sc);\n");
         sb.Append("        try {\n");
