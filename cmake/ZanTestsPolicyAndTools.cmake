@@ -1926,6 +1926,14 @@ if(Python3_Interpreter_FOUND)
         --root ${CMAKE_SOURCE_DIR}
         --work ${CMAKE_BINARY_DIR}/test-out)
     set_tests_properties(tool_mcp_process_governance PROPERTIES TIMEOUT 180)
+
+    add_test(NAME tool_zan_model_cli
+      COMMAND ${Python3_EXECUTABLE} -I -B -X utf8 ${CMAKE_SOURCE_DIR}/tests/test_zan_model_cli.py
+        --zanc ${_zanc2_tool_compiler}
+        --exe ${CMAKE_BINARY_DIR}/cases/tool_zan_model_cli${_exe_ext}
+        --root ${CMAKE_SOURCE_DIR}
+        --work ${CMAKE_BINARY_DIR}/test-out)
+    set_tests_properties(tool_zan_model_cli PROPERTIES TIMEOUT 240)
   endif()
 
   add_test(NAME tool_zanc_diagnostics_jsonl
