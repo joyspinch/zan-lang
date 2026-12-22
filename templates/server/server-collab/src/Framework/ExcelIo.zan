@@ -167,32 +167,50 @@ public class ExcelIo {
                 fail = fail + 1;
                 if (errs.Count < ExcelIo.ERR_KEEP) { errs.Add(bad); }
             } else {
-                /* 批事务：每 BATCH 行一个事务，行级业务错误跳过不回滚。 */
+                /* 批事务：每 BATCH 行一个事务，行级业务错误跳过不回滚；
+                   若 handler 或底层 IO 意外抛错则回滚当前批次防悬挂事务污染连接池。 */
+                bool txOpenedNow = false;
                 if (batchLeft == 0) {
                     db.BeginTransaction();
+                    txOpenedNow = true;
                 }
-                /* 同步调用 handler（见 ImportRow 注：async delegate
-                   续体缺陷规避）。handler 不抛异常的约定不变。 */
-                string rowErr = handler(db, tenantId, me, rec);
-                if (rowErr != null && rowErr.Length > 0) {
-                    int eq = rowErr.IndexOf("=");
-                    string f = eq > 0 ? rowErr.Substring(0, eq) : "";
-                    string m = eq > 0 ? rowErr.Substring(eq + 1) : rowErr;
-                    fail = fail + 1;
-                    if (errs.Count < ExcelIo.ERR_KEEP) {
-                        errs.Add(ExcelIo.ErrJson(rowNo, f, m));
+                try {
+                    /* 同步调用 handler（见 ImportRow 注：async delegate
+                       续体缺陷规避）。handler 不抛异常的约定不变。 */
+                    string rowErr = handler(db, tenantId, me, rec);
+                    if (rowErr != null && rowErr.Length > 0) {
+                        int eq = rowErr.IndexOf("=");
+                        string f = eq > 0 ? rowErr.Substring(0, eq) : "";
+                        string m = eq > 0 ? rowErr.Substring(eq + 1) : rowErr;
+                        fail = fail + 1;
+                        if (errs.Count < ExcelIo.ERR_KEEP) {
+                            errs.Add(ExcelIo.ErrJson(rowNo, f, m));
+                        }
+                    } else {
+                        ok = ok + 1;
                     }
-                } else {
-                    ok = ok + 1;
-                }
-                batchLeft = batchLeft + 1;
-                if (batchLeft >= ExcelIo.BATCH) {
-                    db.Commit();
-                    batchLeft = 0;
+                    batchLeft = batchLeft + 1;
+                    if (batchLeft >= ExcelIo.BATCH) {
+                        db.Commit();
+                        batchLeft = 0;
+                    }
+                } catch (Exception _ex) {
+                    if (txOpenedNow || batchLeft > 0) {
+                        try { db.Rollback(); } catch (Exception _rb) {}
+                        batchLeft = 0;
+                    }
+                    throw;
                 }
             }
         }
-        if (batchLeft > 0) { db.Commit(); }
+        if (batchLeft > 0) {
+            try {
+                db.Commit();
+            } catch (Exception _ex) {
+                try { db.Rollback(); } catch (Exception _rb) {}
+                throw;
+            }
+        }
 
         /* 批次报告落库。 */
         string errJson = "[";

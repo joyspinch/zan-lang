@@ -121,32 +121,56 @@ public class Attachment {
            判定，affected=0 即超限（旧行为每传一次全租户附件表求和：慢路径且
            并发可同越配额）。DAO 绑定字节数、时间戳和租户，启动时由 EnsureQuotaRow 回填。 */
         long now = WebApp.NowSeconds();
-        int granted = await new OaAttachUsageDao(db).TryAcquireQuota(tenantId, size, quota, now);
-        if (granted <= 0) {
-            throw new ApiError(403, "0403", "租户附件空间已满（配额 "
-                + Convert.ToString(quota / 1048576) + " MB）");
+        int granted = 0;
+        bool moved = false;
+        string rel = "";
+        bool saved = false;
+        try {
+            granted = await new OaAttachUsageDao(db).TryAcquireQuota(tenantId, size, quota, now);
+            if (granted <= 0) {
+                throw new ApiError(403, "0403", "租户附件空间已满（配额 "
+                    + Convert.ToString(quota / 1048576) + " MB）");
+            }
+
+            DateTime d = DateTime.FromUnixSeconds(now
+                + (long)Fmt.OffsetMinutes() * 60);
+            string dir = "data/uploads/t" + Convert.ToString(tenantId)
+                + "/" + Fmt.Pad2(d.Year()) + Fmt.Pad2(d.Month());
+            if (!Directory.Exists(dir)) { Directory.CreateDirectoryRecursive(dir); }
+            rel = dir + "/" + Attachment.HexName() + "_"
+                + Convert.ToString(Attachment.seq.Increment()) + ".bin";
+            File.Move(spoolPath, rel);
+            moved = true;
+
+            OaAttachment a = new OaAttachment();
+            a.tenantId = tenantId;
+            a.module = module;
+            a.relatedId = relatedId;
+            a.fileName = Fmt.Text(fileName, "附件.bin");
+            a.path = rel;
+            a.mime = mime;
+            a.size = size;
+            a.uploaderId = uploaderId;
+            a.createdAt = now;
+            int id = await db.Insert<OaAttachment>(a).ExecuteIdentityAsync();
+            saved = true;
+            return id;
+        } finally {
+            if (!saved) {
+                if (moved) {
+                    if (rel.Length > 0 && File.Exists(rel)) {
+                        try { File.Delete(rel); } catch (Exception _e) {}
+                    }
+                } else {
+                    if (spoolPath != null && spoolPath.Length > 0 && File.Exists(spoolPath)) {
+                        try { File.Delete(spoolPath); } catch (Exception _e) {}
+                    }
+                }
+                if (granted > 0) {
+                    try { int _r = await new OaAttachUsageDao(db).ReleaseQuota(tenantId, size); } catch (Exception _e) {}
+                }
+            }
         }
-
-        DateTime d = DateTime.FromUnixSeconds(now
-            + (long)Fmt.OffsetMinutes() * 60);
-        string dir = "data/uploads/t" + Convert.ToString(tenantId)
-            + "/" + Fmt.Pad2(d.Year()) + Fmt.Pad2(d.Month());
-        if (!Directory.Exists(dir)) { Directory.CreateDirectoryRecursive(dir); }
-        string rel = dir + "/" + Attachment.HexName() + "_"
-            + Convert.ToString(Attachment.seq.Increment()) + ".bin";
-        File.Move(spoolPath, rel);
-
-        OaAttachment a = new OaAttachment();
-        a.tenantId = tenantId;
-        a.module = module;
-        a.relatedId = relatedId;
-        a.fileName = Fmt.Text(fileName, "附件.bin");
-        a.path = rel;
-        a.mime = mime;
-        a.size = size;
-        a.uploaderId = uploaderId;
-        a.createdAt = now;
-        return await db.Insert<OaAttachment>(a).ExecuteIdentityAsync();
     }
 
     /* 下载授权（软隔离的硬边在先）：附件租户须与当前租户一致（包代际
