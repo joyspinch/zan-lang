@@ -59,9 +59,13 @@ internal class PlatformNewFile {
     private static byte[] WritableSecurity(string path) {
         nint name = Wide.Of(path);
         if (name == 0) { throw new IOException("Invalid file path"); }
-        // READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_WRITE_DATA, OPEN_EXISTING, open the reparse point itself.
-        nint file = PlatformNewFile.Create(name, 0x20082U, 7, 0, 3, 0x200000, 0);
-        Wide.Free(name);
+        nint file = -1;
+        try {
+            // READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_WRITE_DATA, OPEN_EXISTING, open the reparse point itself.
+            file = PlatformNewFile.Create(name, 0x20082U, 7, 0, 3, 0x200000, 0);
+        } finally {
+            Wide.Free(name);
+        }
         if (file == -1 || file == 0) { throw new FilePermissionException("Cannot write replacement destination"); }
         try {
             PlatformNewFile.RequireReplaceable(file);
@@ -116,22 +120,30 @@ internal class PlatformNewFile {
         nint name = Wide.Of(path);
         if (name == 0) { throw new IOException("Invalid file path"); }
         uint access = destination == null ? 0x40000000U : 0x40060000U; // GENERIC_WRITE, optional READ_CONTROL | WRITE_DAC
-        nint file = PlatformNewFile.Create(name, access, 0, 0, 1, 0x80, 0);
-        Wide.Free(name);
+        nint file = -1;
+        try {
+            file = PlatformNewFile.Create(name, access, 0, 0, 1, 0x80, 0);
+        } finally {
+            Wide.Free(name);
+        }
         if (file == -1 || file == 0) { throw new IOException("Could not create new file: " + path); }
+        int result = 0;
+        int closed = 0;
+        bool finishedWrite = false;
         try {
             if (stage != null) { stage.Attach(file); }
             if (descriptor != null) {
                 PlatformNewFile.ApplySecurity(file, descriptor);
                 if (stage != null) { stage.ExpectSecurity(descriptor); }
             }
-        } catch (Exception) {
-            PlatformNewFile.Close(file);
-            PlatformNewFile.Cleanup(path, stage);
-            throw;
+            result = PlatformNewFile.WriteFile(file, data, data.Length, written, 0);
+            finishedWrite = true;
+        } finally {
+            closed = PlatformNewFile.Close(file);
+            if (!finishedWrite) {
+                PlatformNewFile.Cleanup(path, stage);
+            }
         }
-        int result = PlatformNewFile.WriteFile(file, data, data.Length, written, 0);
-        int closed = PlatformNewFile.Close(file);
         complete = result != 0 && closed != 0 && BitConverter.ToInt32(written, 0) == data.Length;
 #elif LINUX || ANDROID || APPLE
         // O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600 subject to umask.
@@ -142,21 +154,24 @@ internal class PlatformNewFile {
 #endif
         int fd = PlatformNewFile.Create(path, flags, 384);
         if (fd < 0) { throw new IOException("Could not create new file: " + path); }
-#if LINUX && !ANDROID && (X86_64 || ARM64)
-        // Some mounts report success but ignore 0600. Check the new handle
-        // before writing even one byte, including for a new recovery draft.
+        long count = -1L;
+        int closed = -1;
+        bool finishedWrite = false;
         try {
+#if LINUX && !ANDROID && (X86_64 || ARM64)
+            // Some mounts report success but ignore 0600. Check the new handle
+            // before writing even one byte, including for a new recovery draft.
             if (stage != null) { stage.Attach((nint)fd); }
             LinuxReplacement.RequirePrivate(fd);
-        }
-        catch (Exception) {
-            PlatformNewFile.Close(fd);
-            PlatformNewFile.Cleanup(path, stage);
-            throw;
-        }
 #endif
-        long count = PlatformNewFile.WriteFile(fd, data, (long)data.Length);
-        int closed = PlatformNewFile.Close(fd);
+            count = PlatformNewFile.WriteFile(fd, data, (long)data.Length);
+            finishedWrite = true;
+        } finally {
+            closed = PlatformNewFile.Close(fd);
+            if (!finishedWrite) {
+                PlatformNewFile.Cleanup(path, stage);
+            }
+        }
         complete = closed == 0 && count == (long)data.Length;
 #else
         throw new PlatformNotSupportedException("Exclusive file creation is unavailable");

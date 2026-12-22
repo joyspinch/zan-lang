@@ -50,18 +50,21 @@ public class Timer : IDisposable {
         if (startPump) {
             if (!Thread.Start(Timer.Pump)) {
                 Mutex.Lock(Timer.lockHandle);
-                Timer.pumpRunning = false;
-                this.running = false;
-                if (Timer.timers != null) {
-                    for (int i = 0; i < Timer.timers.Count; i = i + 1) {
-                        if (Timer.timers[i] == this) {
-                            Timer.timers.RemoveAt(i);
-                            break;
+                try {
+                    Timer.pumpRunning = false;
+                    this.running = false;
+                    if (Timer.timers != null) {
+                        for (int i = 0; i < Timer.timers.Count; i = i + 1) {
+                            if (Timer.timers[i] == this) {
+                                Timer.timers.RemoveAt(i);
+                                break;
+                            }
                         }
                     }
+                    Timer.NotifyDrainWaitersLocked();
+                } finally {
+                    Mutex.Unlock(Timer.lockHandle);
                 }
-                Timer.NotifyDrainWaitersLocked();
-                Mutex.Unlock(Timer.lockHandle);
                 return false;
             }
         }
@@ -72,25 +75,27 @@ public class Timer : IDisposable {
     // 会执行完；后续 tick 不再触发。未运行时为无操作。
     public void Stop() {
         Mutex.Lock(Timer.lockHandle);
-        if (!this.running) {
-            Mutex.Unlock(Timer.lockHandle);
-            return;
-        }
-        this.running = false;
-        if (Timer.timers != null) {
-            int i = 0;
-            while (i < Timer.timers.Count) {
-                if (Timer.timers[i] == this) {
-                    Timer.timers.RemoveAt(i);
-                    break;
-                }
-                i = i + 1;
+        try {
+            if (!this.running) {
+                return;
             }
+            this.running = false;
+            if (Timer.timers != null) {
+                int i = 0;
+                while (i < Timer.timers.Count) {
+                    if (Timer.timers[i] == this) {
+                        Timer.timers.RemoveAt(i);
+                        break;
+                    }
+                    i = i + 1;
+                }
+            }
+            if (Timer.pumpRunning && (Timer.timers == null || Timer.timers.Count == 0)) {
+                Timer.WakePumpLocked();
+            }
+        } finally {
+            Mutex.Unlock(Timer.lockHandle);
         }
-        if (Timer.pumpRunning && (Timer.timers == null || Timer.timers.Count == 0)) {
-            Timer.WakePumpLocked();
-        }
-        Mutex.Unlock(Timer.lockHandle);
     }
 
     // 释放定时器资源（停止触发）。
@@ -105,63 +110,82 @@ public class Timer : IDisposable {
         this.Stop();
         if (this.IsDrained()) { return; }
         Gate g = new Gate();
-        Mutex.Lock(Timer.lockHandle);
+        bool added = false;
         try {
-            if (Timer.drainWaiters == null) { Timer.drainWaiters = new List<Gate>(); }
-            Timer.drainWaiters.Add(g);
-        } finally {
-            Mutex.Unlock(Timer.lockHandle);
-        }
-        try {
+            Mutex.Lock(Timer.lockHandle);
+            try {
+                if (Timer.drainWaiters == null) { Timer.drainWaiters = new List<Gate>(); }
+                Timer.drainWaiters.Add(g);
+                added = true;
+            } finally {
+                Mutex.Unlock(Timer.lockHandle);
+            }
             while (!this.IsDrained()) {
                 // 使用有界超时注册运行时定时器保活（避免仅剩等待 OS 泵线程的协程时调度器误判空闲提前退出），
                 // 正常路径仍由 NotifyDrainWaitersLocked -> SignalAll() 事件驱动即时唤醒。
                 await g.Wait(60000);
             }
         } finally {
-            Mutex.Lock(Timer.lockHandle);
-            if (Timer.drainWaiters != null) {
-                for (int i = Timer.drainWaiters.Count - 1; i >= 0; i = i - 1) {
-                    if (Timer.drainWaiters[i] == g) {
-                        Timer.drainWaiters.RemoveAt(i);
-                        break;
+            try {
+                if (added) {
+                    Mutex.Lock(Timer.lockHandle);
+                    try {
+                        if (Timer.drainWaiters != null) {
+                            for (int i = Timer.drainWaiters.Count - 1; i >= 0; i = i - 1) {
+                                if (Timer.drainWaiters[i] == g) {
+                                    Timer.drainWaiters.RemoveAt(i);
+                                    break;
+                                }
+                            }
+                        }
+                    } finally {
+                        Mutex.Unlock(Timer.lockHandle);
                     }
                 }
+            } finally {
+                g.Close();
             }
-            Mutex.Unlock(Timer.lockHandle);
-            g.Close();
         }
     }
 
     private bool IsDrained() {
         Mutex.Lock(Timer.lockHandle);
-        bool done = this.pendingTicks == 0 &&
-            (Timer.timers == null || Timer.timers.Count > 0 || !Timer.pumpRunning);
-        Mutex.Unlock(Timer.lockHandle);
-        return done;
+        try {
+            return this.pendingTicks == 0 &&
+                (Timer.timers == null || Timer.timers.Count > 0 || !Timer.pumpRunning);
+        } finally {
+            Mutex.Unlock(Timer.lockHandle);
+        }
     }
 
     // 自 Start（或上次 Reset）以来已选中的 tick 数。
     public int TickCount() {
         Mutex.Lock(Timer.lockHandle);
-        int c = this.tickCount;
-        Mutex.Unlock(Timer.lockHandle);
-        return c;
+        try {
+            return this.tickCount;
+        } finally {
+            Mutex.Unlock(Timer.lockHandle);
+        }
     }
 
     // 将 tick 计数器重置为零。
     public void Reset() {
         Mutex.Lock(Timer.lockHandle);
-        this.tickCount = 0;
-        Mutex.Unlock(Timer.lockHandle);
+        try {
+            this.tickCount = 0;
+        } finally {
+            Mutex.Unlock(Timer.lockHandle);
+        }
     }
 
     // 定时器运行期间（Start 与 Stop 之间）为 true。
     public bool IsRunning() {
         Mutex.Lock(Timer.lockHandle);
-        bool r = this.running;
-        Mutex.Unlock(Timer.lockHandle);
-        return r;
+        try {
+            return this.running;
+        } finally {
+            Mutex.Unlock(Timer.lockHandle);
+        }
     }
 
     // 在持有 lockHandle 时唤醒所有等待 StopAsync 排空的协程。
@@ -230,8 +254,11 @@ public class Timer : IDisposable {
             try {
                 bool stillRunning = false;
                 Mutex.Lock(Timer.lockHandle);
-                stillRunning = t.running;
-                Mutex.Unlock(Timer.lockHandle);
+                try {
+                    stillRunning = t.running;
+                } finally {
+                    Mutex.Unlock(Timer.lockHandle);
+                }
                 if (stillRunning && t.callback != null) { t.callback(); }
             } catch (Exception e) {
                 TaskScheduler.PublishFailure(t, e, "timer");
@@ -240,9 +267,12 @@ public class Timer : IDisposable {
             } finally {
                 due.RemoveAt(j);
                 Mutex.Lock(Timer.lockHandle);
-                t.pendingTicks = t.pendingTicks - 1;
-                if (t.pendingTicks == 0) { Timer.NotifyDrainWaitersLocked(); }
-                Mutex.Unlock(Timer.lockHandle);
+                try {
+                    t.pendingTicks = t.pendingTicks - 1;
+                    if (t.pendingTicks == 0) { Timer.NotifyDrainWaitersLocked(); }
+                } finally {
+                    Mutex.Unlock(Timer.lockHandle);
+                }
             }
             j = j - 1;
         }
@@ -259,8 +289,11 @@ public class Timer : IDisposable {
                     bool signaled = Semaphore.WaitFor(Timer.wakeSem, waitMs);
                     if (signaled) {
                         Mutex.Lock(Timer.lockHandle);
-                        Timer.wakePending = false;
-                        Mutex.Unlock(Timer.lockHandle);
+                        try {
+                            Timer.wakePending = false;
+                        } finally {
+                            Mutex.Unlock(Timer.lockHandle);
+                        }
                     }
                 } else {
                     Thread.Sleep(waitMs);

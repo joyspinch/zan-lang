@@ -8,7 +8,7 @@ namespace System.Diagnostics;
 /// 写命令、非阻塞读输出、终止或等待退出。与 CaptureSafe（等子进程死再收
 /// 全部输出）互补，本类面向交互式子进程（REPL、长驻工具）及有界作业执行。
 /// SpawnManaged 将作业绑定到 Windows Job Object 或 POSIX 进程组。
-public class ProcessSpawn {
+public class ProcessSpawn : IDisposable {
     nint hProcess;
     nint hThread;
     int pid;
@@ -187,22 +187,21 @@ public class ProcessSpawn {
                 string arg = i == 0 ? exe : args[i - 1];
                 argv[i] = Marshal.StringToHGlobalUtf8(arg == null ? "" : arg);
             }
-            ProcessSpawn child = new ProcessSpawn((nint)0, (nint)0, 0, (nint)0, (nint)0);
             int processId;
+            nint groupHandle = 0;
             if (cgroupRoot != "") {
                 nint[] group = new nint[1];
                 processId = ProcessSpawn.PosixSpawnSandboxed(argv, cwd, readRoots,
                     writeRoot, cgroupRoot, fds, group);
-                child.sandboxGroup = group[0];
+                groupHandle = group[0];
             } else {
                 processId = managed ? ProcessSpawn.PosixSpawnManaged(argv, cwd, fds)
                     : ProcessSpawn.PosixSpawn(argv, cwd, fds);
             }
             if (processId < 0) { return null; }
-            child.pid = processId;
+            ProcessSpawn child = new ProcessSpawn((nint)0, (nint)0, processId, fds[0], fds[1]);
+            child.sandboxGroup = groupHandle;
             child.managed = managed;
-            child.stdinWrite = fds[0];
-            child.stdoutRead = fds[1];
             return child;
         } finally {
             for (int i = 0; i <= argc; i = i + 1) {
@@ -264,7 +263,6 @@ public class ProcessSpawn {
         byte[] outReadB = new byte[8];
         byte[] outWriteB = new byte[8];
         byte[] pi = new byte[32];
-        ProcessSpawn child = new ProcessSpawn((nint)0, (nint)0, 0, (nint)0, (nint)0);
         if (WinCreatePipe(inReadB, inWriteB, sa, 0) == 0) { return null; }
         if (WinCreatePipe(outReadB, outWriteB, sa, 0) == 0) {
             WinCloseHandle(WinHandleAt(inReadB, 0));
@@ -303,12 +301,10 @@ public class ProcessSpawn {
         }
 
         if (ok == 0) { return null; }
-        child.hProcess = WinHandleAt(pi, 0);
-        child.hThread = WinHandleAt(pi, 8);
-        child.pid = ReadIntLE(pi, 16);
-        child.stdinWrite = inWrite;
-        child.stdoutRead = outRead;
+        ProcessSpawn child = new ProcessSpawn(
+            WinHandleAt(pi, 0), WinHandleAt(pi, 8), ReadIntLE(pi, 16), inWrite, outRead);
         child.hJob = job;
+        child.managed = managed;
         return child;
     }
 
@@ -327,6 +323,7 @@ public class ProcessSpawn {
         handles[0] = inRead;
         handles[1] = outWrite;
         nint attributes = NativeMemory.Alloc((int)size[0]);
+        if (attributes == 0) { return 0; }
         try {
             initialized = WinInitAttributes(attributes, count, 0, size) != 0;
             if (!initialized) { return 0; }

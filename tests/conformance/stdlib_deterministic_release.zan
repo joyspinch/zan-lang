@@ -1,0 +1,547 @@
+using System;
+using System.IO;
+using System.Interop;
+using System.Net;
+using System.Diagnostics;
+using System.Threading;
+using System.DependencyInjection;
+
+class TrackedNativeResource : IDisposable {
+    public static int liveCount = 0;
+    public static int disposeCalls = 0;
+    private nint buffer;
+    private bool disposed;
+    public string tag;
+
+    public TrackedNativeResource(string tag) {
+        this.tag = tag;
+        this.buffer = NativeMemory.Alloc(64);
+        if (this.buffer != 0) {
+            Marshal.WriteInt32(this.buffer, 0, 12345678);
+        }
+        this.disposed = false;
+        TrackedNativeResource.liveCount = TrackedNativeResource.liveCount + 1;
+    }
+
+    public int ReadMagic() {
+        if (this.disposed || this.buffer == 0) { return -1; }
+        return Marshal.ReadInt32(this.buffer, 0);
+    }
+
+    public void Dispose() {
+        if (this.disposed) { return; }
+        this.disposed = true;
+        if (this.buffer != 0) {
+            NativeMemory.Free(this.buffer);
+            this.buffer = 0;
+        }
+        TrackedNativeResource.liveCount = TrackedNativeResource.liveCount - 1;
+        TrackedNativeResource.disposeCalls = TrackedNativeResource.disposeCalls + 1;
+    }
+}
+
+class Program {
+    static void Assert(bool cond, string msg) {
+        if (!cond) {
+            throw new Exception("ASSERT FAILED: " + msg);
+        }
+    }
+
+    static void TestNativeAndInterop() {
+        // 1. NativeMemory / Marshal / Wide unwind release
+        int unwound = 0;
+        try {
+            nint raw = NativeMemory.Alloc(128);
+            Program.Assert(raw != 0, "raw alloc");
+            try {
+                Marshal.WriteInt64(raw, 0, 9876543210L);
+                Program.Assert(Marshal.ReadInt64(raw, 0) == 9876543210L, "marshal i64");
+                throw new InvalidOperationException("unwind-raw");
+            } finally {
+                NativeMemory.Free(raw);
+                unwound = unwound + 1;
+            }
+        } catch (InvalidOperationException) {
+            unwound = unwound + 10;
+        }
+        Program.Assert(unwound == 11, "raw unwind count");
+
+        nint utf8Ptr = Marshal.StringToHGlobalUtf8("zan-stdlib-utf8");
+        nint uniPtr = Marshal.StringToHGlobalUni("zan-stdlib-uni");
+        nint widePtr = Wide.Of("zan-wide-path");
+        try {
+            Program.Assert((Marshal.PtrToStringUtf8(utf8Ptr) ?? "") == "zan-stdlib-utf8", "utf8 roundtrip");
+            Program.Assert(Marshal.PtrToStringUni(uniPtr) == "zan-stdlib-uni", "uni roundtrip");
+            Program.Assert(Wide.Read(widePtr) == "zan-wide-path", "wide roundtrip");
+        } finally {
+            Marshal.FreeHGlobal(utf8Ptr);
+            Marshal.ZeroFreeGlobalAllocUnicode(uniPtr);
+            Wide.Free(widePtr);
+        }
+
+        // 2. Interop.Entry missing symbol rollback & SafeLibraryHandle idempotent Dispose
+        nint missingSym = Interop.Entry("nonexistent_zan_wave12_mod", "missing_fn");
+        Program.Assert(missingSym == 0, "missing module entry");
+
+        SafeLibraryHandle safeLib = Interop.LoadLibrarySafe("nonexistent_zan_wave12_mod");
+        using (safeLib) {
+            Program.Assert(safeLib != null, "safe handle non-null");
+        }
+        safeLib.Dispose();
+
+        // 3. Environment.GetSystemLocale (dlopen + finally Interop.Unload on macOS)
+        string locale = Environment.GetSystemLocale();
+        Program.Assert(locale != null && locale.Length > 0, "locale non-empty");
+        Console.WriteLine("native-interop-ok");
+    }
+
+    static void TestFileAndStages() {
+        string root = Path.Combine(Path.GetTempPath(), "zan_stdlib_det_rel_" + Guid.New());
+        Directory.CreateDirectoryRecursive(root);
+        try {
+            string txtPath = Path.Combine(root, "sample.txt");
+            File.WriteAllText(txtPath, "alpha");
+            File.AppendAllText(txtPath, "-beta");
+            Program.Assert(File.ReadAllText(txtPath) == "alpha-beta", "text readback");
+            Program.Assert(File.GetSize(txtPath) == 10, "GetSize");
+            Program.Assert(File.GetSize64(txtPath) == 10L, "GetSize64");
+
+            List<string> lines = new List<string>();
+            lines.Add("line1");
+            lines.Add("line2");
+            string linesPath = Path.Combine(root, "lines.txt");
+            File.WriteAllLines(linesPath, lines);
+            List<string> readLines = File.ReadAllLines(linesPath);
+            Program.Assert(readLines.Count == 2 && readLines[1] == "line2", "lines readback");
+
+            byte[] bin = new byte[4];
+            bin[0] = 10; bin[1] = 0; bin[2] = 20; bin[3] = 250;
+            string binPath = Path.Combine(root, "bin.dat");
+            File.WriteAllBytes(binPath, bin);
+            File.AppendAllBytes(binPath, bin);
+            byte[] allBin = File.ReadAllBytes(binPath);
+            byte[] sliceBin = File.ReadBytes(binPath, 2, 4);
+            Program.Assert(allBin.Length == 8 && sliceBin.Length == 4 && sliceBin[0] == 20 && sliceBin[3] == 0, "binary readback");
+
+            string copyPath = Path.Combine(root, "copy.dat");
+            File.Copy(binPath, copyPath);
+            Program.Assert(File.GetSize(copyPath) == 8, "copy size");
+
+            // Copy failure to non-existent destination directory must close source FILE* cleanly
+            bool copyFailed = false;
+            try {
+                File.Copy(binPath, Path.Combine(Path.Combine(root, "missing_sub"), "out.dat"));
+            } catch (IOException) {
+                copyFailed = true;
+            }
+            Program.Assert(copyFailed, "copy failure closed source");
+
+            // ExclusiveFileWriter: IDisposable + exception unwind + duplicate rejection
+            string exclPath = Path.Combine(root, "exclusive.dat");
+            ExclusiveFileWriter? keptWriter = null;
+            bool exclThrew = false;
+            try {
+                using (ExclusiveFileWriter? writer = ExclusiveFileWriter.CreateNew(exclPath)) {
+                    if (writer == null) { throw new Exception("exclusive open null"); }
+                    Program.Assert(writer.IsOpen(), "exclusive open");
+                    keptWriter = writer;
+                    Program.Assert(ExclusiveFileWriter.CreateNew(exclPath) == null, "duplicate exclusive rejected");
+                    writer.Write(bin, 0, 4);
+                    throw new IOException("abort-exclusive");
+                }
+            } catch (IOException) {
+                exclThrew = true;
+            }
+            if (keptWriter == null) { throw new Exception("keptWriter null"); }
+            Program.Assert(exclThrew && !keptWriter.IsOpen(), "exclusive closed on unwind");
+            keptWriter.Dispose();
+
+            // RandomAccessFile: IDisposable + lock/read/write + exception unwind
+            string rafPath = Path.Combine(root, "raf.dat");
+            RandomAccessFile keptRaf = null;
+            bool rafThrew = false;
+            nint page = NativeMemory.Alloc(16);
+            try {
+                Marshal.WriteInt64(page, 0, 1122334455667788L);
+                try {
+                    using (RandomAccessFile raf = RandomAccessFile.Open(rafPath)) {
+                        keptRaf = raf;
+                        Program.Assert(raf.IsOpen(), "raf open");
+                        Program.Assert(raf.TryLockExclusive(), "raf lock");
+                        Program.Assert(raf.WriteRaw(0L, page, 8) == 8, "raf write");
+                        Marshal.WriteInt64(page, 8, 0L);
+                        Program.Assert(raf.ReadRaw(0L, page + (nint)8, 8) == 8, "raf read");
+                        Program.Assert(Marshal.ReadInt64(page, 8) == 1122334455667788L, "raf verify");
+                        Program.Assert(raf.Unlock(), "raf unlock");
+                        throw new InvalidOperationException("abort-raf");
+                    }
+                } catch (InvalidOperationException) {
+                    rafThrew = true;
+                }
+            } finally {
+                NativeMemory.Free(page);
+            }
+            Program.Assert(rafThrew && keptRaf != null && !keptRaf.IsOpen(), "raf closed on unwind");
+            keptRaf.Dispose();
+
+            // FileStream & MemoryStream: using + unwind + double Close
+            FileStream keptFs = FileStream.OpenRead(txtPath);
+            bool fsThrew = false;
+            try {
+                using (keptFs) {
+                    Program.Assert(keptFs != null && keptFs.CanRead(), "fs open");
+                    throw new IOException("abort-fs");
+                }
+            } catch (IOException) {
+                fsThrew = true;
+            }
+            if (keptFs != null) {
+                Program.Assert(fsThrew && keptFs.IsClosed(), "fs closed on unwind");
+                keptFs.Close();
+            }
+
+            MemoryStream keptMs = new MemoryStream(64);
+            bool msThrew = false;
+            try {
+                using (keptMs) {
+                    keptMs.WriteBytes(bin);
+                    Program.Assert(keptMs.Length() == 4L, "ms write");
+                    throw new IOException("abort-ms");
+                }
+            } catch (IOException) {
+                msThrew = true;
+            }
+            Program.Assert(msThrew && !keptMs.CanRead(), "ms closed on unwind");
+            keptMs.Dispose();
+        } finally {
+            Directory.DeleteRecursive(root);
+        }
+        Console.WriteLine("file-io-ok");
+    }
+
+    static void TestSocketAndProcess() {
+        UdpSocket keptSock = null;
+        bool sockThrew = false;
+        byte[] pkt = new byte[4];
+        pkt[0] = 90; pkt[1] = 65; pkt[2] = 78; pkt[3] = 33;
+        try {
+            using (UdpSocket sock = new UdpSocket()) {
+                keptSock = sock;
+                // Invalid IP exercises AllocSockAddrV4 failure & NativeMemory.Free(sa) rollback
+                int badSend = sock.SendTo("999.999.999.999", 9, pkt);
+                Program.Assert(badSend < 0, "invalid ip rejected");
+                bool _bc = sock.EnableBroadcast();
+                throw new InvalidOperationException("abort-udp");
+            }
+        } catch (InvalidOperationException) {
+            sockThrew = true;
+        }
+        Program.Assert(sockThrew && keptSock != null, "udp unwind caught");
+        keptSock.Dispose();
+        keptSock.Close();
+        Program.Assert(keptSock.SendTo("127.0.0.1", 9, pkt) < 0, "closed socket rejects send");
+
+        // ProcessSpawn missing binary early-return (exercises argv Marshal.FreeHGlobal in finally)
+        List<string> emptyArgs = new List<string>();
+        using (ProcessSpawn? missingChild = ProcessSpawn.Spawn("/nonexistent_zan_wave12_bin", emptyArgs)) {
+            Program.Assert(missingChild == null, "missing spawn returns null");
+        }
+
+        // ProcessSpawn live child with using + unwind + idempotent Close
+        ProcessSpawn? liveRef = null;
+        bool procThrew = false;
+        try {
+#if WINDOWS
+            using (ProcessSpawn? child = ProcessSpawn.SpawnCommandProcessor("echo ping", "")) {
+                if (child == null) { throw new Exception("win spawn null"); }
+                liveRef = child;
+                Program.Assert(child.Pid() > 0, "win spawn pid");
+                int rc = child.WaitExitCode(5000);
+                Program.Assert(rc == 0, "win spawn exit 0");
+                throw new InvalidOperationException("abort-spawn");
+            }
+#else
+            List<string> echoArgs = new List<string>();
+            echoArgs.Add("ping");
+            using (ProcessSpawn? child = ProcessSpawn.Spawn("/bin/echo", echoArgs)) {
+                if (child == null) { throw new Exception("posix spawn null"); }
+                liveRef = child;
+                Program.Assert(child.Pid() > 0, "posix spawn pid");
+                int rc = child.WaitExitCode(5000);
+                Program.Assert(rc == 0, "posix spawn exit 0");
+                throw new InvalidOperationException("abort-spawn");
+            }
+#endif
+        } catch (InvalidOperationException) {
+            procThrew = true;
+        }
+        if (liveRef == null) { throw new Exception("liveRef null"); }
+        Program.Assert(procThrew, "spawn unwind caught");
+        liveRef.Close();
+        Program.Assert(!liveRef.Write("x"), "closed spawn rejects write");
+        Console.WriteLine("net-process-ok");
+    }
+
+    static async Task TestSyncAndAsyncPrimitives() {
+        using (Mutex mtx = new Mutex()) {
+            mtx.WaitOne();
+            mtx.ReleaseMutex();
+        }
+        using (Semaphore sem = new Semaphore(1, 2)) {
+            Program.Assert(sem.WaitOne(100), "sem wait");
+            sem.Release();
+        }
+        using (SemaphoreSlim slim = new SemaphoreSlim(1)) {
+            await slim.WaitAsync();
+            slim.Release();
+        }
+        using (RwLock rw = new RwLock()) {
+            rw.EnterRead();
+            rw.ExitRead();
+            rw.EnterWrite();
+            rw.ExitWrite();
+        }
+        using (Gate g = new Gate()) {
+            g.Signal();
+            bool gw = await g.Wait(50);
+            Program.Assert(gw, "gate wait");
+        }
+        using (AsyncGate ag = new AsyncGate()) {
+            ag.Signal();
+            bool agw = await ag.Wait(50);
+            Program.Assert(agw, "async gate wait");
+        }
+        using (AsyncLock al = new AsyncLock()) {
+            await al.Enter();
+            al.Exit();
+        }
+        using (AsyncRwLock arw = new AsyncRwLock()) {
+            await arw.EnterRead();
+            arw.ExitRead();
+            await arw.EnterWrite();
+            arw.ExitWrite();
+        }
+
+        // BlockingQueue ring expansion (>16 items) + unwind disposal releasing ARC element refs
+        BlockingQueue<string> keptBq = new BlockingQueue<string>("", 0);
+        bool bqThrew = false;
+        try {
+            try {
+                for (int i = 0; i < 24; i = i + 1) {
+                    Program.Assert(keptBq.Enqueue("payload-" + Convert.ToString(i)), "bq enqueue");
+                }
+                Program.Assert(keptBq.Count() == 24, "bq count 24");
+                Program.Assert(keptBq.TryDequeue() == "payload-0", "bq dequeue 0");
+                throw new InvalidOperationException("abort-bq");
+            } finally {
+                keptBq.Dispose();
+            }
+        } catch (InvalidOperationException) {
+            bqThrew = true;
+        }
+        Program.Assert(bqThrew && keptBq.Count() == 0 && keptBq.IsCompleted(), "bq cleared on unwind");
+        keptBq.Dispose();
+
+        Channel<string> ch = Channel<string>.CreateBounded(4);
+        try {
+            Program.Assert(ch.TryWrite("msg-" + Convert.ToString(1)), "channel write");
+        } finally {
+            ch.Dispose();
+        }
+        ch.Dispose();
+
+        // SharedTable anonymous mapping + exception unwind untrack & close
+        int baseOpen = SharedTable.OpenCount();
+        SharedTable keptTbl = null;
+        bool tblThrew = false;
+        try {
+            using (SharedTable tbl = new SharedTable("", 16)) {
+                keptTbl = tbl;
+                tbl.Label("wave12-anon");
+                tbl.ColumnInt("hits");
+                Program.Assert(tbl.CreateAnonymous(), "anon shared table create");
+                Program.Assert(SharedTable.OpenCount() == baseOpen + 1, "shared table tracked");
+                Program.Assert(tbl.SetInt("k1", "hits", 42L), "shared table set");
+                long gotVal = 0L;
+                Program.Assert(tbl.TryGetInt("k1", "hits", out gotVal) && gotVal == 42L, "shared table get");
+                throw new InvalidOperationException("abort-tbl");
+            }
+        } catch (InvalidOperationException) {
+            tblThrew = true;
+        }
+        Program.Assert(tblThrew && keptTbl != null && !keptTbl.IsOpen(), "shared table closed on unwind");
+        Program.Assert(SharedTable.OpenCount() == baseOpen, "shared table untracked on unwind");
+        keptTbl.Dispose();
+
+        // Timer registration, reset, and unwind Stop
+        Timer keptTimer = null;
+        bool timerThrew = false;
+        try {
+            using (Timer tm = new Timer(20, () => {})) {
+                keptTimer = tm;
+                Program.Assert(tm.Start(), "timer start");
+                Program.Assert(tm.IsRunning(), "timer running");
+                tm.Reset();
+                throw new InvalidOperationException("abort-timer");
+            }
+        } catch (InvalidOperationException) {
+            timerThrew = true;
+        }
+        Program.Assert(timerThrew && keptTimer != null && !keptTimer.IsRunning(), "timer stopped on unwind");
+        keptTimer.Dispose();
+
+        // CancellationTokenSource with >3 linked tokens, timeout Gate wait, and cascade cleanup
+        using (CancellationTokenSource p1 = new CancellationTokenSource()) {
+            using (CancellationTokenSource p2 = new CancellationTokenSource()) {
+                using (CancellationTokenSource p3 = new CancellationTokenSource()) {
+                    List<CancellationToken> parents = new List<CancellationToken>();
+                    parents.Add(p1.Token);
+                    parents.Add(p2.Token);
+                    parents.Add(p3.Token);
+                    using (CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(parents)) {
+                        int cbHits = 0;
+                        CancellationTokenRegistration r1 = linked.Token.Register(() => { cbHits = cbHits + 1; });
+                        CancellationTokenRegistration r2 = linked.Token.Register(() => { cbHits = cbHits + 10; });
+                        bool timedOut = await linked.Token.WaitHandle(2);
+                        Program.Assert(!timedOut, "ct wait timeout false");
+                        r1.Dispose();
+                        p3.Cancel();
+                        Program.Assert(linked.Token.IsCancellationRequested && cbHits == 10, "linked cancel cascaded");
+                        r2.Dispose();
+                    }
+                }
+            }
+        }
+
+        // TaskCompletionSource & TaskGroup (>4 children to exercise extraChildren list)
+        TaskCompletionSource<string> tcs = new TaskCompletionSource<string>();
+        try {
+            Program.Assert(tcs.TrySetResult("done-ok"), "tcs set");
+            string tcsVal = await tcs.Task;
+            Program.Assert(tcsVal == "done-ok", "tcs await");
+        } finally {
+            tcs.Dispose();
+        }
+        tcs.Dispose();
+        using (TaskGroup tg = new TaskGroup()) {
+            for (int i = 0; i < 6; i = i + 1) {
+                long h = Task.Spawn(Task.Yield());
+                tg.Add(h);
+            }
+            Program.Assert(tg.TotalCount == 6 && tg.GetChildren().Count == 6, "tg 6 children");
+            bool allDone = await tg.WaitAll();
+            Program.Assert(allDone, "tg wait all");
+            tg.CancelAll();
+        }
+        Console.WriteLine("sync-async-ok");
+    }
+
+    static void TestServiceProviderUnwindAndDisposal() {
+        TrackedNativeResource.liveCount = 0;
+        TrackedNativeResource.disposeCalls = 0;
+
+        ServiceCollection sc = new ServiceCollection();
+        sc.AddSingleton("SingRes", (IServiceProvider sp) => {
+            return new TrackedNativeResource("singleton");
+        });
+        sc.AddScoped("ScopedA", (IServiceProvider sp) => {
+            return new TrackedNativeResource("scoped-a");
+        });
+        sc.AddScoped("ScopedB", (IServiceProvider sp) => {
+            return new TrackedNativeResource("scoped-b");
+        });
+        sc.AddTransient("TransInner", (IServiceProvider sp) => {
+            return new TrackedNativeResource("trans-inner");
+        });
+        string missingFactoryFile = Path.Combine(Path.GetTempPath(), "zan_missing_di_" + Guid.New());
+        sc.AddTransient("TransOuter", (IServiceProvider sp) => {
+            TrackedNativeResource inner = (TrackedNativeResource)sp.GetService("TransInner");
+            if (inner != null) {
+                inner.Dispose();
+            }
+            return File.ReadAllText(missingFactoryFile);
+        });
+        sc.AddSingleton("FaultySing", (IServiceProvider sp) => {
+            return File.ReadAllText(missingFactoryFile);
+        });
+        sc.AddTransient("CycleA", (IServiceProvider sp) => {
+            return sp.GetService("CycleB");
+        });
+        sc.AddTransient("CycleB", (IServiceProvider sp) => {
+            return sp.GetService("CycleA");
+        });
+
+        using (ServiceProvider root = sc.BuildServiceProvider()) {
+            TrackedNativeResource sing = (TrackedNativeResource)root.GetService("SingRes");
+            Program.Assert(sing != null && sing.ReadMagic() == 12345678, "singleton resolved");
+            Program.Assert(TrackedNativeResource.liveCount == 1, "live==1 after singleton");
+
+            // Scoped resolution covering both fastScopedVal (slot 1) and scopedInstances map (slot 2)
+            try {
+                using (IServiceScope scope = root.CreateScope()) {
+                    IServiceProvider ssp = scope.GetServiceProvider();
+                    TrackedNativeResource sa = (TrackedNativeResource)ssp.GetService("ScopedA");
+                    TrackedNativeResource sb = (TrackedNativeResource)ssp.GetService("ScopedB");
+                    Program.Assert(sa != null && sb != null && TrackedNativeResource.liveCount == 3, "live==3 in scope");
+                    throw new InvalidOperationException("abort-scope");
+                }
+            } catch (InvalidOperationException) {
+            }
+            Program.Assert(TrackedNativeResource.liveCount == 1, "scoped resources disposed on unwind");
+
+            // Factory throwing inside nested Transient and Singleton must unlock spinGate & clean building state
+            bool transBoom = false;
+            try {
+                root.GetService("TransOuter");
+            } catch (FileNotFoundException) {
+                transBoom = true;
+            }
+            Program.Assert(transBoom, "transient factory throw caught");
+
+            bool singBoom = false;
+            try {
+                root.GetService("FaultySing");
+            } catch (FileNotFoundException) {
+                singBoom = true;
+            }
+            Program.Assert(singBoom, "singleton factory throw caught");
+
+            // Circular dependency must throw InvalidOperationException and release spinGate
+            bool cycleBoom = false;
+            try {
+                root.GetService("CycleA");
+            } catch (InvalidOperationException) {
+                cycleBoom = true;
+            }
+            Program.Assert(cycleBoom, "cycle detected cleanly");
+
+            // Verify container remains healthy and unlocked after all exceptions
+            TrackedNativeResource innerOk = (TrackedNativeResource)root.GetService("TransInner");
+            Program.Assert(innerOk != null && innerOk.ReadMagic() == 12345678, "post-exception resolve ok");
+            innerOk.Dispose();
+        }
+
+        Program.Assert(TrackedNativeResource.liveCount == 0, "all native resources deterministically freed");
+        Program.Assert(TrackedNativeResource.disposeCalls == 5, "exact 5 dispose calls");
+        Console.WriteLine("di-release-ok");
+    }
+
+    static async Task RunAll() {
+        Program.TestNativeAndInterop();
+        Program.TestFileAndStages();
+        Program.TestSocketAndProcess();
+        await Program.TestSyncAndAsyncPrimitives();
+        Program.TestServiceProviderUnwindAndDisposal();
+        Console.WriteLine("stdlib-deterministic-release-all-ok");
+    }
+
+    static int Main() {
+        try {
+            await Program.RunAll();
+            return 0;
+        } catch (Exception ex) {
+            Console.WriteLine(ex.Message);
+            return 1;
+        }
+    }
+}

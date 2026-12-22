@@ -106,21 +106,29 @@ public partial class Process {
         byte[] pi = new byte[32];
         int CREATE_NO_WINDOW = 134217728;   // 0x08000000
         nint wcmd = Wide.Of(cmdline);
-        int ok = WinCreateProcess(0, wcmd, 0, 0, 0, CREATE_NO_WINDOW, 0, 0, si, pi);
-        Wide.Free(wcmd);
+        if (wcmd == 0) { return -1; }
+        int ok = 0;
+        try {
+            ok = WinCreateProcess(0, wcmd, 0, 0, 0, CREATE_NO_WINDOW, 0, 0, si, pi);
+        } finally {
+            Wide.Free(wcmd);
+        }
         int code = 0 - 1;
         if (ok != 0) {
             nint hProc = WinHandleAt(pi, 0);
             nint hThread = WinHandleAt(pi, 8);
-            code = 0;
-            if (waitFor) {
-                WinWaitForSingleObject(hProc, 0 - 1);   // INFINITE
-                byte[] cb = new byte[8];
-                WinGetExitCodeProcess(hProc, cb);
-                code = BitConverter.ToInt32(cb, 0);
+            try {
+                code = 0;
+                if (waitFor) {
+                    WinWaitForSingleObject(hProc, 0 - 1);   // INFINITE
+                    byte[] cb = new byte[8];
+                    WinGetExitCodeProcess(hProc, cb);
+                    code = BitConverter.ToInt32(cb, 0);
+                }
+            } finally {
+                WinCloseHandle(hProc);
+                WinCloseHandle(hThread);
             }
-            WinCloseHandle(hProc);
-            WinCloseHandle(hThread);
         }
         return code;
     }
@@ -186,47 +194,59 @@ public partial class Process {
         int CREATE_NO_WINDOW = 134217728;      // 0x08000000
         int flags = DETACHED_PROCESS;
         nint log = 0;
+        nint wcmd = 0;
+        int ok = 0;
         // 句柄继承一律开启：调用方（如 Worker 的共享统计表）需要把可继承的
         // 内核对象交给子进程，而这只有在 CreateProcess 的 bInheritHandles 为
         // TRUE 时才发生。只有显式标成可继承的句柄会被传下去，其余不受影响。
         int inherit = 1;
-        if (logPath != "") {
-            // bInheritHandle=TRUE }：句柄必须可继承，
-            // 子进程才能把它当作自己的 stdout。
-            byte[] sa = new byte[24];
-            WinPutInt(sa, 0, 24);
-            WinPutInt(sa, 16, 1);
-            // 追加而不是覆盖：只给 FILE_APPEND_DATA（不给 FILE_WRITE_DATA）时
-            // 每次写都落到文件末尾，多个子进程（以及本进程的日志写入）可以共写
-            // 同一个文件；若用 GENERIC_WRITE，文件指针从 0 开始，后启动的进程
-            // 会把先前的内容盖掉。
-            int FILE_APPEND_DATA = 4;          // 0x0004
-            int SYNCHRONIZE = 1048576;         // 0x00100000
-            int access = FILE_APPEND_DATA + SYNCHRONIZE;
-            int FILE_SHARE_RW = 3;
-            int OPEN_ALWAYS = 4;
-            int FILE_ATTRIBUTE_NORMAL = 128;
-            nint wlogPath = Wide.Of(logPath);
-            log = WinCreateFile(wlogPath, access, FILE_SHARE_RW,
-                                sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
-            Wide.Free(wlogPath);
-            if (log == 0 - 1) { log = 0; }
+        try {
+            if (logPath != "") {
+                // bInheritHandle=TRUE }：句柄必须可继承，
+                // 子进程才能把它当作自己的 stdout。
+                byte[] sa = new byte[24];
+                WinPutInt(sa, 0, 24);
+                WinPutInt(sa, 16, 1);
+                // 追加而不是覆盖：只给 FILE_APPEND_DATA（不给 FILE_WRITE_DATA）时
+                // 每次写都落到文件末尾，多个子进程（以及本进程的日志写入）可以共写
+                // 同一个文件；若用 GENERIC_WRITE，文件指针从 0 开始，后启动的进程
+                // 会把先前的内容盖掉。
+                int FILE_APPEND_DATA = 4;          // 0x0004
+                int SYNCHRONIZE = 1048576;         // 0x00100000
+                int access = FILE_APPEND_DATA + SYNCHRONIZE;
+                int FILE_SHARE_RW = 3;
+                int OPEN_ALWAYS = 4;
+                int FILE_ATTRIBUTE_NORMAL = 128;
+                nint wlogPath = Wide.Of(logPath);
+                if (wlogPath != 0) {
+                    try {
+                        log = WinCreateFile(wlogPath, access, FILE_SHARE_RW,
+                                            sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+                    } finally {
+                        Wide.Free(wlogPath);
+                    }
+                    if (log == 0 - 1) { log = 0; }
+                }
+            }
+            if (log != 0) {
+                int STARTF_USESTDHANDLES = 256;    // 0x00000100
+                WinPutInt(si, 60, STARTF_USESTDHANDLES);
+                WinPutHandle(si, 88, log);
+                WinPutHandle(si, 96, log);
+                inherit = 1;
+                // 有重定向就不必给子进程分配控制台，用 CREATE_NO_WINDOW 让
+                // 它保持控制台程序语义但没有窗口，也没有多余的 conhost。
+                flags = CREATE_NO_WINDOW;
+            }
+            wcmd = Wide.Of("\"" + exe + "\"");
+            if (wcmd != 0) {
+                ok = WinCreateProcess(0, wcmd, 0, 0, inherit, flags,
+                                      0, 0, si, pi);
+            }
+        } finally {
+            if (wcmd != 0) { Wide.Free(wcmd); }
+            if (log != 0) { WinCloseHandle(log); }
         }
-        if (log != 0) {
-            int STARTF_USESTDHANDLES = 256;    // 0x00000100
-            WinPutInt(si, 60, STARTF_USESTDHANDLES);
-            WinPutHandle(si, 88, log);
-            WinPutHandle(si, 96, log);
-            inherit = 1;
-            // 有重定向就不必给子进程分配控制台，用 CREATE_NO_WINDOW 让
-            // 它保持控制台程序语义但没有窗口，也没有多余的 conhost。
-            flags = CREATE_NO_WINDOW;
-        }
-        nint wcmd = Wide.Of("\"" + exe + "\"");
-        int ok = WinCreateProcess(0, wcmd, 0, 0, inherit, flags,
-                                  0, 0, si, pi);
-        Wide.Free(wcmd);
-        if (log != 0) { WinCloseHandle(log); }
         if (ok == 0) { return 0 - 1; }
         WinCloseHandle(WinHandleAt(pi, 0));
         WinCloseHandle(WinHandleAt(pi, 8));
@@ -238,6 +258,7 @@ public partial class Process {
         si[0] = 104;
         int flags = 134217728; // CREATE_NO_WINDOW
         int inherit = 0;
+        nint command = 0;
         try {
             if (inheritStreams) {
                 WinPutInt(si, 60, 256); // STARTF_USESTDHANDLES
@@ -253,11 +274,11 @@ public partial class Process {
                     WinPutHandle(si, 80 + stream * 8, WinHandleAt(duplicate, 0));
                 }
             }
-            nint command = Wide.Of(BuildCommandLine(exe, args));
-            int ok = WinCreateProcess(0, command, 0, 0, inherit, flags, 0, 0, si, pi);
-            Wide.Free(command);
-            return ok;
+            command = Wide.Of(BuildCommandLine(exe, args));
+            if (command == 0) { return 0; }
+            return WinCreateProcess(0, command, 0, 0, inherit, flags, 0, 0, si, pi);
         } finally {
+            if (command != 0) { Wide.Free(command); }
             if (inheritStreams) {
                 for (int stream = 0; stream < 3; stream++) {
                     nint handle = WinHandleAt(si, 80 + stream * 8);
@@ -298,8 +319,13 @@ public partial class Process {
         int CREATE_NO_WINDOW = 134217728;
         int DETACHED_PROCESS = 8;
         nint wcmd = Wide.Of(cmdline);
-        int ok = WinCreateProcess(0, wcmd, 0, 0, 0, CREATE_NO_WINDOW | DETACHED_PROCESS, 0, 0, si, pi);
-        Wide.Free(wcmd);
+        if (wcmd == 0) { return 0 - 1; }
+        int ok = 0;
+        try {
+            ok = WinCreateProcess(0, wcmd, 0, 0, 0, CREATE_NO_WINDOW | DETACHED_PROCESS, 0, 0, si, pi);
+        } finally {
+            Wide.Free(wcmd);
+        }
         if (ok == 0) { return 0 - 1; }
         nint hProc = WinHandleAt(pi, 0);
         nint hThread = WinHandleAt(pi, 8);
