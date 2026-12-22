@@ -45,7 +45,7 @@ ZAN_SPA_DIR="../frontend/admin-ui/dist" \
 - **AI 与 Markdown 入口**：`/llms.txt`、`/llms-full.txt`、`/zh-cn/llms.txt`、`/docs/<topic>.md`，以及对首页和文档路由携带 `Accept: text/markdown` 时的 Markdown 直出。
 - **管理后台 UI**：访问 `/ui`（访问 `/admin/*` 浏览器导航自动重定向至 `/ui/admin/*`）。
 
-空库首次启动时，`SiteSeed` 会自动读取 `tools/sdk_packages/zan.lock`、`zan-site/snapshots/` 与 `zan-site/i18n/` 初始化官方发布者、108 个官方包与 7 门双语课程；后续所有审批、上下架与课程发布均通过 SQLite 实时驱动前台 SSR 页面与公开 API。
+空库首次启动时，`SiteSeed` 会自动读取 `tools/sdk_packages/zan.lock`、`zan-site/snapshots/` 与 `zan-site/i18n/` 初始化官方发布者、110 个官方包与 7 门双语课程；后续所有审批、上下架与课程发布均通过 SQLite 实时驱动前台 SSR 页面与公开 API。
 
 ## 管理后台与生态治理
 
